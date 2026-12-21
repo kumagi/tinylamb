@@ -319,50 +319,103 @@ bool SafeToDeduplicateConjunct(const Expr& e) {  // NOLINT(misc-no-recursion)
          rg::all_of(ExpressionChildren(e), SafeToDeduplicateConjunct);
 }
 
-void PushOrLocalConditions(Memo& memo, const Expr& or_expr) {
+}  // namespace
+
+std::vector<std::pair<std::string, Expr>> ExtractOrLocalEnvelopes(
+    const Expr& or_expr,
+    const std::function<bool(const Expr&)>& is_safe_conjunct,
+    const std::function<std::optional<std::string>(const Expr&)>&
+        single_relation_of) {
+  std::vector<std::pair<std::string, Expr>> out;
   if (!or_expr || or_expr->Type() != TT::kBinaryExp ||
       or_expr->AsBinaryExpression().Op() != BO::kOr) {
-    return;
+    return out;
   }
   const auto branches = relational_detail::SplitDisjuncts(or_expr);
-  if (branches.size() < 2) {
-    return;
+  if (branches.size() < 2 || branches.size() > 64) {
+    return out;
   }
-  StrSet tables;
-  for (const Expr& br : branches) {
-    for (const Col& col : br->TouchedColumns()) {
-      if (!col.schema.empty()) {
-        tables.insert(col.schema);
+  // Pre-classify each branch's safe single-relation conjuncts.
+  std::vector<std::unordered_map<std::string, std::vector<Expr>>> per_branch(
+      branches.size());
+  std::vector<std::string> candidate_rels;
+  for (size_t bi = 0; bi < branches.size(); ++bi) {
+    for (const Expr& c : SplitConjuncts(branches[bi])) {
+      if (!c || !is_safe_conjunct(c)) {
+        continue;
       }
+      const auto rel = single_relation_of(c);
+      if (!rel || rel->empty()) {
+        continue;
+      }
+      auto& bucket = per_branch[bi][*rel];
+      if (bi == 0 && bucket.empty()) {
+        candidate_rels.push_back(*rel);
+      }
+      bucket.push_back(c);
+    }
+    if (bi == 0 && candidate_rels.empty()) {
+      return out;
     }
   }
-  for (const std::string& tbl : tables) {
-    if (!memo.ContainsRelation({tbl})) {
-      continue;
-    }
+  rg::sort(candidate_rels);
+  for (const std::string& tbl : candidate_rels) {
     std::vector<Expr> locals;
+    StrSet seen_locals;
     locals.reserve(branches.size());
-    for (const Expr& br : branches) {
-      std::vector<Expr> cur;
-      for (const Expr& c : SplitConjuncts(br)) {
-        if (!SafePlannerExpression(memo, c)) {
-          continue;
-        }
-        const auto cols = c->TouchedColumns();
-        if (!cols.empty() &&
-            rg::all_of(cols, [&](const Col& x) { return x.schema == tbl; })) {
-          cur.push_back(c);
-        }
-      }
-      if (cur.empty()) {
+    bool all_branches = true;
+    for (size_t bi = 0; bi < branches.size(); ++bi) {
+      const auto it = per_branch[bi].find(tbl);
+      if (it == per_branch[bi].end() || it->second.empty()) {
+        all_branches = false;
         break;
       }
-      locals.push_back(CombineConjuncts(cur));
+      Expr combined = CombineConjuncts(it->second);
+      if (seen_locals.insert(ExpressionIdentity(combined)).second) {
+        locals.push_back(std::move(combined));
+      }
     }
-    if (locals.size() == branches.size()) {
-      memo.MergeScanFilter(memo.EnsureGroup({tbl}),
-                           relational_detail::CombineDisjuncts(locals));
+    if (all_branches && !locals.empty()) {
+      out.emplace_back(tbl, locals.size() == 1
+                                ? std::move(locals.front())
+                                : relational_detail::CombineDisjuncts(locals));
     }
+  }
+  return out;
+}
+
+namespace {
+
+void PushOrLocalConditions(Memo& memo, const Expr& or_expr) {
+  if (!or_expr) {
+    return;
+  }
+  StrSet all_rels;
+  for (const Col& col : or_expr->TouchedColumns()) {
+    if (!col.schema.empty()) {
+      all_rels.insert(col.schema);
+    }
+  }
+  if (all_rels.size() < 2) {
+    return;
+  }
+  const auto envs = ExtractOrLocalEnvelopes(
+      or_expr, [&](const Expr& c) { return SafePlannerExpression(memo, c); },
+      [&](const Expr& c) -> std::optional<std::string> {
+        const auto cols = c->TouchedColumns();
+        if (cols.empty()) {
+          return std::nullopt;
+        }
+        const std::string& first = cols.begin()->schema;
+        if (first.empty() || !memo.ContainsRelation({first}) ||
+            !rg::all_of(cols,
+                        [&](const Col& x) { return x.schema == first; })) {
+          return std::nullopt;
+        }
+        return first;
+      });
+  for (const auto& [tbl, env] : envs) {
+    memo.MergeScanFilter(memo.EnsureGroup({tbl}), env);
   }
 }
 
@@ -2307,8 +2360,9 @@ bool PlannerCmpCompat(const Memo& m, const Col& col, const Value& v) {
     }
     return true;
   }
-  return OneOf(*ct, VT::kInt64, VT::kDouble) &&
-         OneOf(v.type, VT::kInt64, VT::kDouble) && !v.IsInterval();
+  return OneOf(*ct, VT::kInt64, VT::kDouble, VT::kNumeric) &&
+         OneOf(v.type, VT::kInt64, VT::kDouble, VT::kNumeric) &&
+         !v.IsInterval();
 }
 
 bool SchemaFreeSafe(const Memo& m,
@@ -4606,6 +4660,13 @@ const RuleSet& RuleSet::Default() {
                          SelectionMayStrengthenSharedScans(m, g) &&
                          !subtree_blocks_scan_push(m, g)) {
                        InferJoinPredicates(m, *e.predicate);
+                       for (const Expr& c : SplitConjuncts(*e.predicate)) {
+                         if (c && c->Type() == TT::kBinaryExp &&
+                             c->AsBinaryExpression().Op() == BO::kOr &&
+                             SafePlannerExpression(m, c)) {
+                           PushOrLocalConditions(m, c);
+                         }
+                       }
                      }
                    }));
     add("merge_limits", Limit(Limit(Any(), "inner")), RuleMergeLimits);

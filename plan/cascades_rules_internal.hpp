@@ -238,6 +238,16 @@ bool HavingConjunctRejectsUnmatchedGroup(const Expression& resolved_conjunct);
 bool IsPureImmutableExpr(const Expression& expression);
 bool SafePlannerExpression(const Memo& memo, const Expression& expression);
 bool GroupSubtreeHasVolatileOrSample(const Memo& memo, GroupId root);
+// Extracts sound single-relation disjunctive envelope predicates from a
+// cross-relation OR expression (2..64 branches) using exact original
+// sub-conjuncts (preserving 3VL/NULL, NaN, and collation). Callers must verify
+// `or_expr` itself is pure and non-throwing so dropping rows cannot suppress an
+// error or alter volatile evaluation.
+std::vector<std::pair<std::string, Expression>> ExtractOrLocalEnvelopes(
+    const Expression& or_expr,
+    const std::function<bool(const Expression&)>& is_safe_conjunct,
+    const std::function<std::optional<std::string>(const Expression&)>&
+        single_relation_of);
 std::optional<ValueType> ResolveMemoColumnType(const Memo& memo,
                                                const ColumnName& col);
 std::string PredicateTag(const std::optional<Expression>& predicate);

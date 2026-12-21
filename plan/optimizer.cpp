@@ -430,7 +430,8 @@ bool PredCannotThrow(const Expr& e, const Tables& tables, bool outer_on) {
 
 std::vector<CrossEq> InferCommonOrJoinEqs(const Exprs& conjs,
                                           const Tables& tables,
-                                          const StrSet& blocked) {
+                                          const StrSet& blocked,
+                                          const cascades::Memo& memo) {
   std::set<CrossEqKey> known;
   for (const Expr& c : conjs) {
     if (const auto eq = DirectCrossEq(c, tables, blocked)) {
@@ -439,8 +440,9 @@ std::vector<CrossEq> InferCommonOrJoinEqs(const Exprs& conjs,
   }
   std::vector<CrossEq> inferred;
   for (const Expr& c : conjs) {
-    if (!IsBin(c, BO::kOr) || !SafeToReduceEvaluationCount(c) ||
-        !PredCannotThrow(c, tables, false)) {
+    if (!IsBin(c, BO::kOr) || !(rd::SafePlannerExpression(memo, c) ||
+                                (SafeToReduceEvaluationCount(c) &&
+                                 PredCannotThrow(c, tables, false)))) {
       continue;
     }
     const Exprs brs = SplitOr(c);
@@ -2925,8 +2927,97 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     return IsConst(c) && ValOf(c).Truthy();
   };
   std::vector<cascades::ConjunctInfo> conjs;
+  std::vector<std::pair<Str, Expr>> or_envelopes;
   bool need_root_sel = false;
   const Exprs pred_conjs = SplitConjuncts(eff_pred);
+  // Build a schema-only view once so SafePlannerExpression can prove
+  // single-table OR envelopes safe for VARCHAR/IN/NUMERIC as well as INT64/
+  // DOUBLE/DATE without restoring `rels.size() == 1` to `need_root_sel`.
+  std::unordered_map<Str, Schema> schemas;
+  std::unordered_map<Str, std::vector<std::vector<Str>>> unique_keys;
+  for (const auto& [rel, tbl] : rctx.tables) {
+    const Schema& tsc = tbl->GetSchema();
+    schemas.emplace(rel, tsc);
+    std::vector<std::vector<Str>> ukeys;
+    for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
+      const Index& idx = tbl->GetIndex(ii);
+      if (!idx.IsUnique()) {
+        continue;
+      }
+      std::vector<Str> cols;
+      bool all_not_null = !idx.sc_.key_.empty();
+      for (slot_t s : idx.sc_.key_) {
+        if (s >= tsc.ColumnCount() || !tsc.GetColumn(s).IsNotNull()) {
+          all_not_null = false;
+          break;
+        }
+        cols.push_back(tsc.GetColumn(s).Name().name);
+      }
+      if (all_not_null && !cols.empty()) {
+        ukeys.push_back(std::move(cols));
+      }
+    }
+    if (!ukeys.empty()) {
+      unique_keys.emplace(rel, std::move(ukeys));
+    }
+  }
+  for (const auto& [rel, der] : q.derived_plans_) {
+    if (der != nullptr && der->NodeKind() == PlanKind::kRelationRename &&
+        static_cast<const RelationRenamePlan*>(der.get())->IsSharedCte()) {
+      schemas.emplace(rel, der->GetSchema());
+    }
+  }
+  cascades::Memo memo;
+  memo.SetTableSchemas(schemas);
+  const auto collect_or_envelopes = [&](const Exprs& list,
+                                        const StrSet* allowed_rels) {
+    for (const Expr& c : list) {
+      if (!IsBin(c, BO::kOr) || HasQuery(c) ||
+          !rd::SafePlannerExpression(memo, c)) {
+        continue;
+      }
+      StrSet crels;
+      if (!ConjunctRels(c, rctx.tables, opaque, &crels) || crels.size() < 2) {
+        continue;
+      }
+      if (allowed_rels != nullptr && !rg::all_of(crels, [&](const Str& r) {
+            return allowed_rels->contains(r);
+          })) {
+        continue;
+      }
+      const auto envs = rd::ExtractOrLocalEnvelopes(
+          c,
+          [&](const Expr& term) {
+            return rd::SafePlannerExpression(memo, term);
+          },
+          [&](const Expr& term) -> Opt<Str> {
+            StrSet trels;
+            if (!ConjunctRels(term, rctx.tables, opaque, &trels) ||
+                trels.size() != 1) {
+              return nullopt;
+            }
+            const Str& rel = *trels.begin();
+            if (blocked.contains(rel) ||
+                (allowed_rels != nullptr && !allowed_rels->contains(rel))) {
+              return nullopt;
+            }
+            return rel;
+          });
+      for (const auto& [rel, env] : envs) {
+        const Str env_id = rd::ExpressionIdentity(env);
+        const bool dup_conj = rg::any_of(conjs, [&](const auto& ci) {
+          return ci.relations.size() == 1 && ci.relations[0] == rel &&
+                 rd::ExpressionIdentity(ci.conjunct) == env_id;
+        });
+        const bool dup_env = rg::any_of(or_envelopes, [&](const auto& kv) {
+          return kv.first == rel && rd::ExpressionIdentity(kv.second) == env_id;
+        });
+        if (!dup_conj && !dup_env) {
+          or_envelopes.emplace_back(rel, env);
+        }
+      }
+    }
+  };
   if (!is_outer) {
     for (const Expr& c : pred_conjs) {
       if (is_true(c)) {
@@ -2942,11 +3033,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       conjs.push_back({c, {rels.begin(), rels.end()}});
     }
     for (const CrossEq& eq :
-         InferCommonOrJoinEqs(pred_conjs, rctx.tables, blocked)) {
+         InferCommonOrJoinEqs(pred_conjs, rctx.tables, blocked, memo)) {
       conjs.push_back({BinaryExpressionExp(ColumnValueExp(eq.left), BO::kEquals,
                                            ColumnValueExp(eq.right)),
                        {eq.left_rel, eq.right_rel}});
     }
+    collect_or_envelopes(pred_conjs, nullptr);
   } else {
     const auto classify = [&](const Exprs& list, bool is_on, auto&& allow) {
       for (const Expr& c : list) {
@@ -2982,6 +3074,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       (void)classify(pred_conjs, false, [&](const StrSet& rels) {
         return rg::all_of(rels, [&](const Str& r) { return pres.contains(r); });
       });
+      collect_or_envelopes(pred_conjs, &pres);
     } else if (q.outer_joins_.size() == 1 && q.from_.size() == 2) {
       const uint8_t okind = q.outer_joins_.front().join_kind;
       const auto is_only = [&](const Str& tgt) {
@@ -3014,7 +3107,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
     prof_t0 = now;
   };
-  cascades::Memo memo;
   for (const auto& [rel, st] : rctx.statistics) {
     const Schema sc =
         BuildRelSchema(rctx.tables.at(rel)->GetSchema(), rel, true, nullptr);
@@ -3022,6 +3114,11 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     for (const auto& ci : conjs) {
       if (ci.relations.size() == 1 && ci.relations[0] == rel) {
         local.push_back(ci.conjunct);
+      }
+    }
+    for (const auto& [erel, env] : or_envelopes) {
+      if (erel == rel) {
+        local.push_back(env);
       }
     }
     rel_rows.emplace(rel,
@@ -3041,46 +3138,19 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                ? BuildJoinTree(memo, q, *q.join_tree_, join_tree_ons, nullptr)
                : BuildOuterChain(memo, q, outer_ons, nullptr);
   }
+  // Merge extracted cross-table OR envelopes directly into base scan filters
+  // (keeping memo.conjuncts_ aligned with the original WHERE conjuncts for
+  // CeFeedbackCache kJoin keys and avoiding root-selection double counting).
+  for (const auto& [rel, env] : or_envelopes) {
+    if (memo.ContainsRelation({rel})) {
+      (void)memo.MergeScanFilter(memo.EnsureGroup({rel}), env);
+    }
+  }
   for (const auto& lf : lifted) {
     if (lf.expr.operation != Op::kScan && memo.ContainsRelation({lf.alias})) {
       memo.AddExpression(memo.EnsureGroup({lf.alias}), lf.expr);
     }
   }
-  std::unordered_map<Str, Schema> schemas;
-  std::unordered_map<Str, std::vector<std::vector<Str>>> unique_keys;
-  for (const auto& [rel, tbl] : rctx.tables) {
-    const Schema& tsc = tbl->GetSchema();
-    schemas.emplace(rel, tsc);
-    std::vector<std::vector<Str>> ukeys;
-    for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
-      const Index& idx = tbl->GetIndex(ii);
-      if (!idx.IsUnique()) {
-        continue;
-      }
-      std::vector<Str> cols;
-      bool all_not_null = !idx.sc_.key_.empty();
-      for (slot_t s : idx.sc_.key_) {
-        if (s >= tsc.ColumnCount() || !tsc.GetColumn(s).IsNotNull()) {
-          all_not_null = false;
-          break;
-        }
-        cols.push_back(tsc.GetColumn(s).Name().name);
-      }
-      if (all_not_null && !cols.empty()) {
-        ukeys.push_back(std::move(cols));
-      }
-    }
-    if (!ukeys.empty()) {
-      unique_keys.emplace(rel, std::move(ukeys));
-    }
-  }
-  for (const auto& [rel, der] : q.derived_plans_) {
-    if (der != nullptr && der->NodeKind() == PlanKind::kRelationRename &&
-        static_cast<const RelationRenamePlan*>(der.get())->IsSharedCte()) {
-      schemas.emplace(rel, der->GetSchema());
-    }
-  }
-  memo.SetTableSchemas(schemas);
   if (!unique_keys.empty()) {
     memo.SetTableUniqueKeys(std::move(unique_keys));
   }
