@@ -2540,8 +2540,8 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       if (!is_root_consumer) {
         for (const auto& [wn, wb] : st.WithQueries()) {
           (void)wn;
-          if (wb && !wb->WithQueries().contains(name)) {
-            self(self, *wb, true, true);
+          if (wb) {
+            self(self, *wb, false, true);
           }
         }
       }
@@ -2744,8 +2744,8 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       if (!is_root) {
         for (const auto& [wn, wb] : st.WithQueries()) {
           (void)wn;
-          if (wb && !wb->WithQueries().contains(name)) {
-            self(self, *wb, true, {});
+          if (wb) {
+            self(self, *wb, false, {});
           }
         }
       }

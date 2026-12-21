@@ -3383,6 +3383,18 @@ TEST_F(SelectRewritesTest,
   EXPECT_EQ(nw_stmt->WithQueries().at("c")->WhereClause(), nullptr);
   EXPECT_EQ(nw_stmt->WithQueries().at("c")->SelectList().size(), 3U);
 
+  auto nw2_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x, pad FROM psh_a) "
+      "SELECT c1.id FROM c c1 "
+      "JOIN (WITH d AS (WITH e AS (SELECT id, pad FROM c) SELECT id FROM e) "
+      "      SELECT id FROM d) sub ON c1.id = sub.id "
+      "JOIN c c2 ON c1.id = c2.id "
+      "WHERE c1.x = 1 AND c2.x = 2");
+  ASSERT_NE(nw2_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(nw2_stmt.get(), *ctx_), 0U);
+  EXPECT_EQ(nw2_stmt->WithQueries().at("c")->WhereClause(), nullptr);
+  EXPECT_EQ(nw2_stmt->WithQueries().at("c")->SelectList().size(), 3U);
+
   // 10. Grouped SetOp with non-shadowing clause subquery blocks pushdown.
   auto gso_stmt = ParseSelect(
       "WITH c AS (SELECT id, x, pad FROM psh_a) "
