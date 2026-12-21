@@ -755,12 +755,24 @@ class CodegenBuilder {
     emit(ptr);
   }
 
-  Val* PhysicalRow(Val* rows, Val* lane) {
-    return rows ? u.b.CreateZExt(u.LoadAt(u.i32, rows, lane), u.i64) : lane;
+  static void TagAlias(llvm::Instruction* inst, llvm::MDNode* scope,
+                       llvm::MDNode* noalias) {
+    if (scope) inst->setMetadata(llvm::LLVMContext::MD_alias_scope, scope);
+    if (noalias) inst->setMetadata(llvm::LLVMContext::MD_noalias, noalias);
   }
 
-  Val* IsNull(Val* bitmap, Val* physical) {
+  Val* PhysicalRow(Val* rows, Val* lane, llvm::MDNode* scope = nullptr,
+                   llvm::MDNode* noalias = nullptr) {
+    if (!rows) return lane;
+    auto* ld = u.LoadAt(u.i32, rows, lane);
+    TagAlias(ld, scope, noalias);
+    return u.b.CreateZExt(ld, u.i64);
+  }
+
+  Val* IsNull(Val* bitmap, Val* physical, llvm::MDNode* scope = nullptr,
+              llvm::MDNode* noalias = nullptr) {
     auto* word = u.LoadAt(u.i64, bitmap, u.b.CreateLShr(physical, u.I64(6)));
+    TagAlias(word, scope, noalias);
     auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(physical, u.I64(63)));
     return u.b.CreateTrunc(bit, u.i1);
   }
@@ -2714,21 +2726,81 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
   }
 }
 
+// Cap direct-pointer expansion into `internal noinline` inner kernels (M2).
+// Wider stages keep hoisted descriptor loads in the outer entry block and
+// attach !alias.scope / !noalias metadata instead of spilling huge arg lists.
+constexpr size_t kMaxInnerKernelArgs = 64;
+
+struct InnerArgBuilder {
+  vector<Ty*> types;
+  vector<Val*> call_args;
+  vector<Val**> slots;
+  vector<unsigned> noalias, readonly, writeonly, nocapture;
+
+  void Add(Val** slot, bool is_noalias = false, bool is_readonly = false,
+           bool is_writeonly = false, bool is_nocapture = false) {
+    if (!*slot) return;
+    const auto idx = static_cast<unsigned>(types.size());
+    types.push_back((*slot)->getType());
+    call_args.push_back(*slot);
+    slots.push_back(slot);
+    if (is_noalias) noalias.push_back(idx);
+    if (is_readonly) readonly.push_back(idx);
+    if (is_writeonly) writeonly.push_back(idx);
+    if (is_nocapture) nocapture.push_back(idx);
+  }
+  [[nodiscard]] size_t Size() const noexcept { return types.size(); }
+  LFn* EmitTrampoline(IrUnit& u, Ty* ret_ty, string_view name) {
+    auto* inner = u.CreateFn(ret_ty, types, name, LFn::InternalLinkage, noalias,
+                             readonly, writeonly, nocapture);
+    inner->addFnAttr(llvm::Attribute::NoInline);
+    inner->addFnAttr(llvm::Attribute::NoUnwind);
+    inner->addFnAttr(llvm::Attribute::WillReturn);
+    auto* call = u.b.CreateCall(inner, call_args);
+    if (ret_ty->isVoidTy())
+      RetV(u);
+    else
+      Ret(u, call);
+    for (size_t i = 0; i < slots.size(); ++i)
+      *slots[i] = inner->getArg(static_cast<unsigned>(i));
+    u.Entry(inner);
+    return inner;
+  }
+};
+
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
                                span<const JitPackedLayout> layouts,
                                span<const uint8_t> input_columns,
                                const LambScalar::Dominance& links) {
   const bool packed = !layouts.empty();
-  auto* fn =
+  auto has_slice_literal = [](const LambScalar* program) {
+    return program &&
+           std::any_of(program->code.begin(), program->code.end(),
+                       [](const auto& inst) {
+                         return inst.kind == LambScalar::Kind::kLiteral &&
+                                LambScalar::SliceInput(inst.type);
+                       });
+  };
+  vector<unsigned> outer_nc;
+  if (packed) {
+    outer_nc = {0, 3};
+    if (!has_slice_literal(filter)) outer_nc.push_back(1);
+  } else {
+    outer_nc = {0, 1, 3, 5, 6};
+    if (!has_slice_literal(filter)) outer_nc.push_back(4);
+  }
+  auto* outer =
       packed
           ? u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr},
                        "tinylamb_scalar_stage", LFn::ExternalLinkage, {3},
-                       {0, 1})
+                       {0, 1}, {3}, outer_nc)
           : u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
-                       "tinylamb_scalar_stage", LFn::ExternalLinkage, {5},
-                       {0, 1, 3, 4});
-  u.Entry(fn);
+                       "tinylamb_scalar_stage", LFn::ExternalLinkage, {5, 6},
+                       {0, 1, 3, 4}, {5}, outer_nc);
+  outer->addFnAttr(llvm::Attribute::NoUnwind);
+  outer->addFnAttr(llvm::Attribute::WillReturn);
+  u.Entry(outer);
   auto has_call = [](const LambScalar* program) {
     return program &&
            std::any_of(program->code.begin(), program->code.end(),
@@ -2739,6 +2811,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                 LambScalar::SliceInput(inst.type);
                        });
   };
+  const bool any_call = has_call(filter) ||
+                        std::any_of(programs.begin(), programs.end(), has_call);
   auto* word_res_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64});
   auto* ptr_res_ty = llvm::StructType::get(*u.ctx, {u.ptr, u.i64});
   auto* null_ptr = llvm::ConstantPointerNull::get(u.b.getPtrTy());
@@ -2752,7 +2826,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       llvm::ModRefInfo::Ref, llvm::ModRefInfo::Ref);
   const auto write_arg_read_other_mem = jit_detail::HelperMemoryEffects(
       llvm::ModRefInfo::ModRef, llvm::ModRefInfo::Ref);
-  auto* overflow = u.BB(fn, "overflow");
+  BB* outer_overflow = nullptr;
   auto literal_like = [](const LambScalar& program,
                          const LambScalar::Inst& inst) {
     return inst.kind == LambScalar::Kind::kBinary &&
@@ -2780,15 +2854,50 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       auto* set = u.b.CreateCall(
           callee, {literals, u.I32(inst.rhs),
                    u.I32(static_cast<uint32_t>(program.code[inst.lhs].type))});
-      auto* valid = u.BB(fn, "bound_in");
-      CBr(u, u.b.CreateIsNull(set), overflow, valid);
+      if (!outer_overflow) outer_overflow = u.BB(outer, "overflow");
+      auto* valid = u.BB(outer, "bound_in");
+      CBr(u, u.b.CreateIsNull(set), outer_overflow, valid);
       SetIP(u, valid);
       invariants.push_back(set);
     }
     return invariants;
   };
-  auto* filter_literals = fn->getArg(packed ? 1 : 4);
-  const auto filter_invariants =
+  struct InputBinding {
+    Val* data{};
+    Val* bitmap{};
+    bool is_slice{};
+  };
+  // Hoist Input {values, nulls} descriptors once in the outer entry block.
+  auto load_inputs = [&](const LambScalar& program, Val* inputs_ptr,
+                         span<const uint32_t> sources) {
+    using Input = LambScalar::Input;
+    static_assert(sizeof(Input) == 2 * sizeof(void*) &&
+                  offsetof(Input, nulls) == sizeof(void*));
+    vector<InputBinding> cols;
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      const auto& inst = program.code[id];
+      if (inst.kind != LambScalar::Kind::kInput) continue;
+      if (inst.lhs >= cols.size()) cols.resize(inst.lhs + 1);
+      if (!sources.empty() && sources[id]) continue;
+      if (cols[inst.lhs].data) continue;
+      const auto base = uint64_t{inst.lhs} * 2;
+      cols[inst.lhs] = {u.LoadAt(u.ptr, inputs_ptr, u.I64(base)),
+                        u.LoadAt(u.ptr, inputs_ptr, u.I64(base + 1)),
+                        LambScalar::SliceInput(inst.type)};
+    }
+    return cols;
+  };
+  Val* count_arg = outer->getArg(2);
+  Val* selection_arg = packed ? nullptr : outer->getArg(1);
+  Val* logical_rows_arg = filter ? outer->getArg(packed ? 3 : 5) : nullptr;
+  Val* arena_arg = (!packed && any_call) ? outer->getArg(6) : nullptr;
+  Val* filter_literals = (filter && filter->RequiredBindings().query)
+                             ? outer->getArg(packed ? 1 : 4)
+                             : nullptr;
+  auto filter_cols = (filter && !packed)
+                         ? load_inputs(*filter, outer->getArg(3), {})
+                         : vector<InputBinding>{};
+  auto filter_invariants =
       filter ? bind_invariants(*filter, filter_literals) : vector<Val*>{};
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
@@ -2797,23 +2906,32 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 offsetof(Output, values) == 2 * sizeof(void*) &&
                 offsetof(Output, nulls) == 3 * sizeof(void*));
   struct Binding {
-    Val *inputs, *literals, *values, *nulls;
+    vector<InputBinding> cols;
+    Val *literals{}, *values{}, *nulls{};
     vector<Val*> invariants;
+    llvm::MDNode *val_scope{}, *val_noalias{};
+    llvm::MDNode *null_scope{}, *null_noalias{};
   };
   vector<Binding> bindings;
   const size_t output_count = StageOutputCount(programs);
   bindings.reserve(output_count);
   for (size_t i = 0; i < output_count; ++i) {
     auto field = [&](size_t slot) {
-      return u.LoadAt(u.ptr, fn->getArg(0), u.I64(4 * i + slot));
+      return u.LoadAt(u.ptr, outer->getArg(0), u.I64(4 * i + slot));
     };
     // Only the first output binds operands for a multi-root graph.
     if (i >= programs.size()) {
-      bindings.push_back({nullptr, nullptr, field(2), field(3), {}});
+      bindings.push_back({{}, nullptr, field(2), field(3), {}});
       continue;
     }
-    auto* literals = field(1);
-    bindings.push_back({field(0), literals, field(2), field(3),
+    const auto req = programs[i]->RequiredBindings();
+    const span<const uint32_t> src =
+        links.sources.empty() ? span<const uint32_t>{}
+                              : span<const uint32_t>{links.sources[i]};
+    auto cols = req.row ? load_inputs(*programs[i], field(0), src)
+                        : vector<InputBinding>{};
+    Val* literals = req.query ? field(1) : nullptr;
+    bindings.push_back({std::move(cols), literals, field(2), field(3),
                         bind_invariants(*programs[i], literals)});
   }
   using Column = JitInt64Kernels::Impl::PackedColumn;
@@ -2822,22 +2940,128 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 offsetof(Column, base) == 24 && offsetof(Column, first) == 32 &&
                 offsetof(Column, bytes) == 40);
   struct PackedBinding {
-    Val *codes, *nulls, *entries, *base, *first, *bytes;
+    Val *codes{}, *nulls{}, *entries{}, *base{}, *first{}, *bytes{};
   };
-  array<PackedBinding, kMaxJitCols> columns;
+  array<PackedBinding, kMaxJitCols> columns{};
   for (size_t i = 0; i < layouts.size(); ++i) {
+    const auto& layout = layouts[i];
     auto field = [&](auto* type, size_t slot) {
-      return u.LoadAt(type, fn->getArg(0), u.I64(6 * i + slot));
+      return u.LoadAt(type, outer->getArg(0), u.I64(6 * i + slot));
     };
-    columns[i] = {field(u.ptr, 0), field(u.ptr, 1), field(u.ptr, 2),
-                  field(u.i64, 3), field(u.i64, 4), field(u.i64, 5)};
+    auto& col = columns[i];
+    if (layout.bits > 0) {
+      col.codes = field(u.ptr, 0);
+      col.first = field(u.i64, 4);
+      col.bytes = field(u.i64, 5);
+    }
+    col.nulls = field(u.ptr, 1);
+    if (layout.dictionary) col.entries = field(u.ptr, 2);
+    if (layout.dictionary || !layout.raw_double) col.base = field(u.i64, 3);
   }
+
+  // Forward hoisted pointers into an `internal noinline` inner kernel so LLVM
+  // sees direct `noalias writeonly` outputs and `readonly` inputs (inputs may
+  // alias each other, so never put `noalias` on inputs; slice pointers and
+  // slice-bearing literal frames may be borrowed into arena/output, so omit
+  // `nocapture` on them).
+  InnerArgBuilder inner_args;
+  inner_args.Add(&count_arg);
+  inner_args.Add(&selection_arg, false, true, false, true);
+  inner_args.Add(&logical_rows_arg, true, false, true, true);
+  inner_args.Add(&arena_arg, true, false, false, true);
+  auto add_program_args = [&](const LambScalar& program,
+                              vector<InputBinding>& cols, Val** literals,
+                              vector<Val*>& invariants) {
+    for (auto& col : cols) {
+      inner_args.Add(&col.data, false, true, false, !col.is_slice);
+      inner_args.Add(&col.bitmap, false, true, false, true);
+    }
+    inner_args.Add(literals, false, true, false, !has_slice_literal(&program));
+    for (auto& inv : invariants) {
+      const bool is_ptr = inv->getType()->isPointerTy();
+      inner_args.Add(&inv, false, is_ptr, false, is_ptr);
+    }
+  };
+  if (filter)
+    add_program_args(*filter, filter_cols, &filter_literals, filter_invariants);
+  for (size_t i = 0; i < layouts.size(); ++i) {
+    auto& col = columns[i];
+    inner_args.Add(&col.codes, false, true, false, true);
+    inner_args.Add(&col.nulls, false, true, false, true);
+    inner_args.Add(&col.entries, false, true, false, true);
+    inner_args.Add(&col.base);
+    inner_args.Add(&col.first);
+    inner_args.Add(&col.bytes);
+  }
+  for (size_t i = 0; i < output_count; ++i) {
+    auto& b = bindings[i];
+    if (i < programs.size())
+      add_program_args(*programs[i], b.cols, &b.literals, b.invariants);
+    inner_args.Add(&b.values, true, false, true, true);
+    inner_args.Add(&b.nulls, true, false, true, true);
+  }
+
+  LFn* fn = outer;
+  BB* overflow = nullptr;
+  llvm::MDNode* in_scope_md = nullptr;
+  llvm::MDNode* all_out_md = nullptr;
+  if (inner_args.Size() <= kMaxInnerKernelArgs) {
+    fn = inner_args.EmitTrampoline(u, u.i64, "tinylamb_scalar_stage_inner");
+    if (!any_call) {
+      jit_detail::SetFunctionMemoryEffects(
+          fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
+    }
+    if (outer_overflow) {
+      auto* inner_entry = u.b.GetInsertBlock();
+      SetIP(u, outer_overflow);
+      Ret(u, u.I64(UINT64_MAX));
+      SetIP(u, inner_entry);
+    }
+    overflow = u.BB(fn, "overflow");
+  } else {
+    overflow = outer_overflow ? outer_overflow : u.BB(fn, "overflow");
+    if (output_count > 0) {
+      llvm::MDBuilder mdb(*u.ctx);
+      auto* domain = mdb.createAliasScopeDomain("tinylamb.stage");
+      auto* in_scope = mdb.createAliasScope("in", domain);
+      vector<llvm::Metadata*> out_scopes;
+      out_scopes.reserve(output_count * 2);
+      for (size_t i = 0; i < output_count; ++i) {
+        out_scopes.push_back(mdb.createAliasScope("out.val." + Str(i), domain));
+        out_scopes.push_back(
+            mdb.createAliasScope("out.null." + Str(i), domain));
+      }
+      in_scope_md = llvm::MDNode::get(*u.ctx, {in_scope});
+      all_out_md = llvm::MDNode::get(*u.ctx, out_scopes);
+      auto make_other = [&](size_t self) {
+        vector<llvm::Metadata*> others;
+        others.reserve(out_scopes.size());
+        others.push_back(in_scope);
+        for (size_t k = 0; k < out_scopes.size(); ++k)
+          if (k != self) others.push_back(out_scopes[k]);
+        return llvm::MDNode::get(*u.ctx, others);
+      };
+      for (size_t i = 0; i < output_count; ++i) {
+        bindings[i].val_scope = llvm::MDNode::get(*u.ctx, {out_scopes[2 * i]});
+        bindings[i].val_noalias = make_other(2 * i);
+        bindings[i].null_scope =
+            llvm::MDNode::get(*u.ctx, {out_scopes[2 * i + 1]});
+        bindings[i].null_noalias = make_other(2 * i + 1);
+      }
+    }
+  }
+  Val* const arena_val = arena_arg ? arena_arg : static_cast<Val*>(null_ptr);
+  auto load_in = [&](Ty* ty, Val* base, Val* idx) {
+    auto* ld = u.LoadAt(ty, base, idx);
+    TagAlias(ld, in_scope_md, all_out_md);
+    return ld;
+  };
   struct Checked {
     SsaLane value;
     Val* failed;
   };
-  auto evaluate = [&](const LambScalar& program, Val* inputs, Val* literals,
-                      span<Val* const> invariants, Val* physical,
+  auto evaluate = [&](const LambScalar& program, span<const InputBinding> cols,
+                      Val* literals, span<Val* const> invariants, Val* physical,
                       span<const Checked> cached, span<const uint8_t> hoist,
                       const SsaLane* decoded = nullptr,
                       Val* invalid_code = nullptr,
@@ -2907,7 +3131,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 "TinylambNumericLeaf", u.ptr, {u.ptr, u.ptr, u.i64, u.i32},
                 llvm::MemoryEffects::unknown(), {1}, {0, 1});
             return u.b.CreateCall(callee,
-                                  {fn->getArg(6), base, index, u.I32(literal)});
+                                  {arena_val, base, index, u.I32(literal)});
           },
           [&] { return null_ptr; });
       auto* absent = u.b.CreateIsNull(number);
@@ -2978,7 +3202,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               auto* call = u.b.CreateCall(
                   callee, {u.I32(tags), u.I32(signature), left.value.bits,
                            right.value.bits, u.Z64(left.value.is_null),
-                           u.Z64(right.value.is_null), fn->getArg(6)});
+                           u.Z64(right.value.is_null), arena_val});
               if (!allocates_numeric)
                 jit_detail::SetCallMemoryEffects(call,
                                                  write_arg_read_other_mem);
@@ -3001,15 +3225,13 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             value = decoded[input_columns[inst.lhs]];
             break;
           }
-          using Input = LambScalar::Input;
-          static_assert(sizeof(Input) == 2 * sizeof(void*) &&
-                        offsetof(Input, nulls) == sizeof(void*));
-          const auto base = uint64_t{inst.lhs} * 2;
-          auto* data = u.LoadAt(u.ptr, inputs, u.I64(base));
-          auto* bitmap = u.LoadAt(u.ptr, inputs, u.I64(base + 1));
+          auto* data = cols[inst.lhs].data;
+          auto* bitmap = cols[inst.lhs].bitmap;
           auto* missing = u.IfElse(
               u.b.CreateIsNull(bitmap), "nulls", [&] { return BFalse(u); },
-              [&] { return IsNull(bitmap, physical); });
+              [&] {
+                return IsNull(bitmap, physical, in_scope_md, all_out_md);
+              });
           if (inst.type == ValueType::kNumeric) {
             value = numeric_leaf(data, physical, missing, false);
             break;
@@ -3024,7 +3246,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 missing};
             break;
           }
-          value = {u.LoadAt(u.i64, data, physical), missing,
+          value = {load_in(u.i64, data, physical), missing,
                    inst.type == ValueType::kDouble};
           break;
         }
@@ -3034,7 +3256,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             break;
           }
           if (LambScalar::SliceInput(inst.type)) {
-            auto* offset = u.LoadAt(u.i64, literals, u.I64(inst.lhs));
+            auto* offset = load_in(u.i64, literals, u.I64(inst.lhs));
             value = {Gep(u, u.i64, literals, offset), BFalse(u)};
             if (program.MaterializeLiteral(
                     values.size(),
@@ -3049,7 +3271,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                     auto* callee = u.DeclareHelper(
                         "TinylambLiteralSlice", u.ptr, {u.ptr, u.ptr},
                         llvm::MemoryEffects::unknown(), {1}, {0});
-                    return u.b.CreateCall(callee, {fn->getArg(6), value.bits});
+                    return u.b.CreateCall(callee, {arena_val, value.bits});
                   },
                   [&] { return null_ptr; });
               auto* absent = u.b.CreateIsNull(slice);
@@ -3058,7 +3280,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             }
             break;
           }
-          value = {u.LoadAt(u.i64, literals, u.I64(inst.lhs)), BFalse(u),
+          value = {load_in(u.i64, literals, u.I64(inst.lhs)), BFalse(u),
                    inst.type == ValueType::kDouble};
           break;
         case kNull:
@@ -3091,7 +3313,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                        u.I32(static_cast<uint32_t>(inst.type) |
                              (inst.rhs << 8) |
                              (inst.predicate_result ? kPredicateCast : 0U)),
-                       fn->getArg(6)});
+                       arena_val});
                   if (!allocates_numeric)
                     jit_detail::SetCallMemoryEffects(call,
                                                      write_arg_read_other_mem);
@@ -3212,7 +3434,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           auto* active = call_active(missing_arg, child_failed);
           const auto source = program.code[inst.lhs].type;
           auto fixed_call = [&] {
-            Val* arena = packed ? static_cast<Val*>(null_ptr) : fn->getArg(6);
+            Val* arena = arena_val;
             auto* res = u.IfElse(
                 active, "call_builtin",
                 [&]() -> Val* {
@@ -3286,8 +3508,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                         llvm::MemoryEffects::unknown(), {3, 4, 7}, {0});
                     return u.b.CreateCall(
                         callee,
-                        {fn->getArg(6),
-                         u.I32(static_cast<uint32_t>(inst.builtin)),
+                        {arena_val, u.I32(static_cast<uint32_t>(inst.builtin)),
                          u.I32(flags | third_flags), arg.value.bits,
                          text_rhs ? values[inst.rhs].value.bits : null_ptr,
                          inst.arity >= 2 && !text_rhs
@@ -3535,7 +3756,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   auto precompute = [&](const LambScalar& program, Val* literals) {
     const auto mask = program.InvariantMask();
     return !mask.empty()
-               ? evaluate(program, nullptr, literals, {}, nullptr, {}, mask)
+               ? evaluate(program, {}, literals, {}, nullptr, {}, mask)
                : vector<Checked>{};
   };
   const auto filter_cache =
@@ -3551,7 +3772,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                          programs, [](auto* p) { return p->BorrowsOutput(); });
   auto emit_loop = [&](Val* optional_rows) {
     auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
-      Val* physical = PhysicalRow(optional_rows, lane);
+      Val* physical = PhysicalRow(optional_rows, lane, in_scope_md, all_out_md);
       Val* lane_dirty = BFalse(u);
       auto finish_lane = [&](Val* dirty) {
         // Rewind only when an arena-allocating helper actually ran on this
@@ -3564,13 +3785,13 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         SetIP(u, rewind);
         auto* callee = u.DeclareHelper("TinylambFinishLane", u.void_ty, {u.ptr},
                                        llvm::MemoryEffects::unknown(), {}, {0});
-        u.b.CreateCall(callee, {fn->getArg(6)});
+        u.b.CreateCall(callee, {arena_val});
         Br(u, cont);
         SetIP(u, cont);
       };
       auto record = [&] {
-        u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32),
-                  fn->getArg(packed ? 3 : 5), cursor[0]);
+        u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
+                  cursor[0]);
       };
       vector<Checked> passing;
       auto project = [&](Val** dirty_io) {
@@ -3578,7 +3799,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& out = bindings[i];
           const auto& program = *programs[i];
           const auto values = evaluate(
-              program, out.inputs, out.literals, out.invariants, physical,
+              program, out.cols, out.literals, out.invariants, physical,
               precomputed[i], {}, nullptr, nullptr, passing,
               links.sources.empty() ? span<const uint32_t>{}
                                     : span<const uint32_t>{links.sources[i]},
@@ -3587,8 +3808,11 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             auto result = values[id].value;
             if (LambScalar::SliceInput(program.code[id].type))
               result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
-            u.StoreAt(u.i64, result.bits, dest.values, cursor[0]);
-            u.StoreAt(u.i8, u.Z8(result.is_null), dest.nulls, cursor[0]);
+            TagAlias(u.StoreAt(u.i64, result.bits, dest.values, cursor[0]),
+                     dest.val_scope, dest.val_noalias);
+            TagAlias(
+                u.StoreAt(u.i8, u.Z8(result.is_null), dest.nulls, cursor[0]),
+                dest.null_scope, dest.null_noalias);
           };
           if (program.outputs.empty())
             store(values.size() - 1, out);
@@ -3610,9 +3834,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       for (size_t i = 0; i < layouts.size(); ++i) {
         const auto& col = columns[i];
         const auto& layout = layouts[i];
-        auto* code = EmitBitUnpackCode(u, col.codes, u.Add(col.first, lane),
-                                       col.bytes, u.Sub(col.bytes, u.I64(1)),
-                                       layout.bits, layout.msb_first);
+        Val* code =
+            layout.bits == 0
+                ? u.I64(0)
+                : EmitBitUnpackCode(u, col.codes, u.Add(col.first, lane),
+                                    col.bytes, u.Sub(col.bytes, u.I64(1)),
+                                    layout.bits, layout.msb_first);
         auto* missing = u.IfElse(
             u.b.CreateIsNull(col.nulls), "nulls", [&] { return BFalse(u); },
             [&] { return u.Ne(u.LoadAt(u.i8, col.nulls, lane), I8(u, 0)); });
@@ -3627,10 +3854,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           decoded[i] = {u.Add(col.base, code), missing};
         }
       }
-      passing = evaluate(*filter, packed ? nullptr : fn->getArg(3),
-                         filter_literals, filter_invariants, physical,
-                         filter_cache, {}, packed ? decoded.data() : nullptr,
-                         invalid_code, {}, {}, reuse ? &lane_dirty : nullptr);
+      passing = evaluate(*filter, filter_cols, filter_literals,
+                         filter_invariants, physical, filter_cache, {},
+                         packed ? decoded.data() : nullptr, invalid_code, {},
+                         {}, reuse ? &lane_dirty : nullptr);
       auto test = passing.back().value;
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
       if (programs.empty()) {
@@ -3663,14 +3890,14 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       return {next_cursor};
     };
-    auto end = u.ForLoop(fn, u.I64(0), fn->getArg(2), u.I64(1), {u.I64(0)},
-                         nullptr, "scalar_stage", body);
+    auto end = u.ForLoop(fn, u.I64(0), count_arg, u.I64(1), {u.I64(0)}, nullptr,
+                         "scalar_stage", body);
     Ret(u, end[0]);
   };
   if (packed)
     emit_loop(nullptr);
   else
-    SplitPointer(fn, fn->getArg(1), emit_loop);
+    SplitPointer(fn, selection_arg, emit_loop);
   SetIP(u, overflow);
   Ret(u, u.I64(UINT64_MAX));
 }
@@ -4707,9 +4934,15 @@ struct JitProbe::Module {
 #ifdef TINYLAMB_HAS_LLVM
 namespace {
 void EmitLink(IrUnit& u, LFn* lookup) {
+  // heads/keys/entries are disjoint arrays (heads and keys are read-modify-
+  // written; entries is write-only); key points to a caller stack local.
   auto* fn = u.CreateFn(
       u.i64, {u.ptr, u.i64, u.ptr, u.ptr, u.i64, u.i64, u.i64, u.ptr, u.i64},
-      "tinylamb_link");
+      "tinylamb_link", LFn::ExternalLinkage, {0, 2, 3}, {7}, {3}, {0, 2, 3, 7});
+  fn->addFnAttr(llvm::Attribute::NoUnwind);
+  fn->addFnAttr(llvm::Attribute::WillReturn);
+  jit_detail::SetFunctionMemoryEffects(
+      fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
   auto it = fn->arg_begin();
   Val *heads = it++, *mask = it++, *keys = it++, *entries = it++, *entry = it++,
       *row = it++, *hash = it++, *key = it++, *limit = it++;
@@ -4732,10 +4965,17 @@ void EmitLink(IrUnit& u, LFn* lookup) {
   Ret(u, u.Z64(u.Eq(prev, u.I64(UINT64_MAX))));
 }
 void EmitProbeBatch(IrUnit& u, LFn* lookup) {
+  // Inputs may alias each other (readonly only); out is disjoint and
+  // write-only.
   auto* fn = u.CreateFn(
       u.void_ty,
       {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.i64, u.i64, u.i64, u.ptr},
-      "tinylamb_probe_batch");
+      "tinylamb_probe_batch", LFn::ExternalLinkage, {8}, {0, 2, 3, 4}, {8},
+      {0, 2, 3, 4, 8});
+  fn->addFnAttr(llvm::Attribute::NoUnwind);
+  fn->addFnAttr(llvm::Attribute::WillReturn);
+  jit_detail::SetFunctionMemoryEffects(
+      fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
   auto it = fn->arg_begin();
   Val *heads = it++, *mask = it++, *keys = it++, *column = it++,
       *selection = it++, *base = it++, *begin = it++, *count = it++,
@@ -4776,9 +5016,18 @@ void EmitProbeBatch(IrUnit& u, LFn* lookup) {
 
 void CodegenBuilder::EmitProbe(LowProbe probe) {
   using Layout = LowProbe::Layout;
+  // Callers may alias needle with keys or the byte arena; readonly + nocapture
+  // only (never noalias).
   auto* fn = u.CreateFn(
       u.i64, {u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.i64},
-      "tinylamb_probe");
+      "tinylamb_probe", LFn::ExternalLinkage, {}, {0, 3, 4, 5, 6}, {},
+      {0, 3, 4, 5, 6});
+  fn->addFnAttr(llvm::Attribute::NoUnwind);
+  fn->addFnAttr(llvm::Attribute::WillReturn);
+  jit_detail::SetFunctionMemoryEffects(
+      fn, probe.layout == Layout::kPackedGroup
+              ? llvm::MemoryEffects::readOnly()
+              : llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
   auto* it = fn->arg_begin();
   Val *heads = it++, *mask = it++, *hash = it++, *keys = it++, *needle = it++,
       *hashes = it++, *nulls = it++, *nm = it++, *limit = it++;
@@ -5058,18 +5307,62 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
 bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                                   string_view fn_name) {
   auto* slot_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64, u.i64});
-  auto* fn = u.CreateFn(
+  // slots and tags are disjoint read-modify-write arrays; input arrays may
+  // alias each other (e.g. SUM(x) and MIN(x)), so inputs get readonly only.
+  auto* outer = u.CreateFn(
       u.i64,
       {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.i64},
-      fn_name, LFn::ExternalLinkage, {}, {0, 2, 3});
-  auto* it = fn->arg_begin();
+      fn_name, LFn::ExternalLinkage, {4, 5}, {0, 2, 3, 6, 8}, {},
+      {0, 2, 3, 4, 5, 6, 8});
+  outer->addFnAttr(llvm::Attribute::NoUnwind);
+  outer->addFnAttr(llvm::Attribute::WillReturn);
+  auto* it = outer->arg_begin();
   Val *gids = it++, *count = it++, *values = it++, *nulls = it++, *slots = it++,
       *tags = it++, *mapping = it++, *offset = it++, *weights = it++,
       *packed = it++;
-  BB *entry = u.BB(fn, "entry"), *loop = u.BB(fn, "loop"),
+  u.Entry(outer);
+  // Hoist per-aggregate column descriptors once outside the row loop, loading
+  // only slots actually referenced so callers may pass null for unused arrays.
+  vector<Val*> col_vals(specs.size(), nullptr);
+  vector<Val*> col_nulls(specs.size(), nullptr);
+  bool uses_tags = false;
+  bool has_sum_double = false;
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    if (spec.nullable && spec.kind != Agg::kCountStar)
+      col_nulls[a] = u.LoadAt(u.ptr, nulls, u.I64(a));
+    if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr) {
+      col_vals[a] = u.LoadAt(u.ptr, values, u.I64(a));
+      uses_tags |= spec.meta_kind_byte != 0 ||
+                   (spec.kind == Agg::kSumDouble && spec.lazy_exact_f64);
+    }
+    has_sum_double |= spec.kind == Agg::kSumDouble;
+  }
+  if (!uses_tags) tags = nullptr;
+  InnerArgBuilder inner_args;
+  inner_args.Add(&gids, false, true, false, true);
+  inner_args.Add(&count);
+  inner_args.Add(&slots, true, false, false, true);
+  inner_args.Add(&tags, true, false, false, true);
+  inner_args.Add(&mapping, false, true, false, true);
+  inner_args.Add(&offset);
+  inner_args.Add(&weights, false, true, false, true);
+  inner_args.Add(&packed);
+  for (size_t a = 0; a < specs.size(); ++a) {
+    inner_args.Add(&col_vals[a], false, true, false, true);
+    inner_args.Add(&col_nulls[a], false, true, false, true);
+  }
+  LFn* fn = outer;
+  if (inner_args.Size() <= kMaxInnerKernelArgs) {
+    fn = inner_args.EmitTrampoline(u, u.i64, string(fn_name) + "_inner");
+    if (!has_sum_double) {
+      jit_detail::SetFunctionMemoryEffects(
+          fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
+    }
+  }
+  BB *entry = u.b.GetInsertBlock(), *loop = u.BB(fn, "loop"),
      *body = u.BB(fn, "body"), *store = u.BB(fn, "commit"),
      *error = u.BB(fn, "reject"), *done = u.BB(fn, "done");
-  SetIP(u, entry);
   auto* dense = u.Eq(mapping, llvm::ConstantPointerNull::get(u.b.getPtrTy()));
   Br(u, loop);
   SetIP(u, loop);
@@ -5109,7 +5402,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     auto* row = spec.logical ? logical : physical;
     Val* valid = BTrue(u);
     if (spec.nullable && spec.kind != Agg::kCountStar)
-      valid = u.Not(IsNull(u.LoadAt(u.ptr, nulls, column), row));
+      valid = u.Not(IsNull(col_nulls[a], row));
     auto* cnt = u.Load(u.i64, addr(0));
     auto [updated, overflow] = EmitOvf(u, Intr::sadd_with_overflow, cnt,
                                        u.Sel(valid, weight, u.I64(0)));
@@ -5117,7 +5410,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     commit([&] { u.Store(updated, addr(0)); });
     if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) continue;
 
-    auto* raw = u.LoadAt(u.i64, u.LoadAt(u.ptr, values, column), row);
+    auto* raw = u.LoadAt(u.i64, col_vals[a], row);
     // Load ExactF64Sum* directly as ptr (never via i64 + inttoptr) to keep
     // pointer provenance intact and avoid GVN forwarding i64 into ptr.
     Val* old = spec.kind == Agg::kSumDouble ? nullptr : u.Load(u.i64, addr(1));
