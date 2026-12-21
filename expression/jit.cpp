@@ -167,6 +167,59 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
   return result;
 }
 
+namespace {
+struct SignedDivMagicI64 {
+  int64_t mul{};
+  uint64_t shift_and_flags{};
+};
+
+// Granlund-Montgomery / Hacker's Delight (2nd ed., Fig. 10-1) signed 64-bit
+// division magic for truncating-toward-zero division x / d. Kept outside
+// TINYLAMB_HAS_LLVM so PopulateLambDerivedFrame and JIT codegen share it.
+[[nodiscard]] SignedDivMagicI64 ComputeSignedDivMagicI64(int64_t d) noexcept {
+  if (d == 0) {
+    return {0, static_cast<uint64_t>(LambScalar::kDerivedErrSql)
+                   << LambScalar::kDivMagicErrShift};
+  }
+  if (d == 1) return {0, LambScalar::kDivMagicPosOne};
+  if (d == -1) return {0, LambScalar::kDivMagicNegOne};
+  constexpr uint64_t kTwo63 = uint64_t{1} << 63U;
+  const uint64_t ud = std::bit_cast<uint64_t>(d);
+  const uint64_t ad = d < 0 ? (uint64_t{0} - ud) : ud;
+  const uint64_t t = kTwo63 + (ud >> 63U);
+  const uint64_t anc = t - 1U - (t % ad);
+  uint64_t p = 63U;
+  uint64_t q1 = kTwo63 / anc;
+  uint64_t r1 = kTwo63 - q1 * anc;
+  uint64_t q2 = kTwo63 / ad;
+  uint64_t r2 = kTwo63 - q2 * ad;
+  uint64_t delta = 0;
+  do {
+    ++p;
+    q1 *= 2U;
+    r1 *= 2U;
+    if (r1 >= anc) {
+      ++q1;
+      r1 -= anc;
+    }
+    q2 *= 2U;
+    r2 *= 2U;
+    if (r2 >= ad) {
+      ++q2;
+      r2 -= ad;
+    }
+    delta = ad - r2;
+  } while (q1 < delta || (q1 == delta && r1 == 0));
+  const uint64_t mag = q2 + 1U;
+  const int64_t mul = std::bit_cast<int64_t>(d < 0 ? (uint64_t{0} - mag) : mag);
+  uint64_t flags = (p - 64U) & LambScalar::kDivMagicShiftMask;
+  if (d > 0 && mul < 0) flags |= LambScalar::kDivMagicAdd;
+  if (d < 0 && mul > 0) flags |= LambScalar::kDivMagicSub;
+  if (d > 1 && (ud & (ud - 1U)) == 0) flags |= LambScalar::kDivMagicPow2;
+  return {mul, flags};
+}
+}  // namespace
+
 bool PopulateLambDerivedFrame(const LambScalar& program,
                               std::span<int64_t> words) noexcept {
   if (program.num_derived == 0) return true;
@@ -251,6 +304,13 @@ bool PopulateLambDerivedFrame(const LambScalar& program,
         }
         words[dst] = w0;
         words[dst + 1] = w1;
+        break;
+      }
+      case DK::kDivMagicI64: {
+        const SignedDivMagicI64 magic =
+            ComputeSignedDivMagicI64(words[inst.rhs]);
+        words[dst] = magic.mul;
+        words[dst + 1] = std::bit_cast<int64_t>(magic.shift_and_flags);
         break;
       }
       default:

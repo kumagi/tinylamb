@@ -112,14 +112,38 @@ struct LambScalar {
     kLikeDesc = 0,      // w0 = exact/prefix len or UINT64_MAX, w1 = err_tag
     kInSetDesc = 1,     // w0 = const CompiledInConstantSet*, w1 = err_tag
     kSliceHeader8 = 2,  // len<=12: 16B StringSlice; else {len,pfx4}, body_off
+    kDivMagicI64 = 3,   // w0 = signed GM mul (i64), w1 = shift_and_flags (u64)
   };
-  static constexpr uint8_t kDerivedKindCount = 3;
+  static constexpr uint8_t kDerivedKindCount = 4;
   static constexpr uint32_t kDerivedSlotWords = 2;
-  // Deferred err_tag values in word 1 of kLikeDesc / kInSetDesc; checked only
-  // on active non-NULL lanes so empty batches and skipped arms never fail.
+  // Deferred err_tag values in word 1 of kLikeDesc / kInSetDesc (and bits
+  // [8..9] of kDivMagicI64); checked only on active non-NULL lanes so empty
+  // batches and skipped arms never fail.
   static constexpr int64_t kDerivedErrOk = 0;
   static constexpr int64_t kDerivedErrSql = 1;
   static constexpr int64_t kDerivedErrReplay = 2;
+  // Bit layout of word 1 (shift_and_flags, stored via bit_cast<int64_t>) for
+  // DerivedKind::kDivMagicI64 (Granlund-Montgomery signed 64-bit division):
+  //   bits [0..5]:  post-mulhi arithmetic right shift `s` (0..62; 0 when
+  //   d∈{-1,0,1}) bits [8..9]:  deferred err_tag (kDerivedErrSql when d == 0,
+  //   else kDerivedErrOk) bit  10:      kDivMagicAdd    (d > 0 && mul < 0: add
+  //   dividend before shift) bit  11:      kDivMagicSub    (d < 0 && mul > 0:
+  //   sub dividend before shift) bit  12:      kDivMagicPosOne (d == 1:
+  //   quotient is x, remainder is 0) bit  13:      kDivMagicNegOne (d == -1:
+  //   INT64_MIN overflows; else q = -x, r = 0) bit  14:      kDivMagicPow2   (d
+  //   == +2^k, 1 <= k <= 62; s == k - 1)
+  // For all |d| >= 2 (including d == +2^k), word 0 and shift/add/sub form a
+  // valid signed GM pair, so branchless codegen can apply one uniform sequence
+  // while compile-time callers may emit shifts directly when kDivMagicPow2 is
+  // set.
+  static constexpr uint64_t kDivMagicShiftMask = 0x3FULL;
+  static constexpr unsigned kDivMagicErrShift = 8U;
+  static constexpr uint64_t kDivMagicErrMask = 0x3ULL << kDivMagicErrShift;
+  static constexpr uint64_t kDivMagicAdd = 1ULL << 10U;
+  static constexpr uint64_t kDivMagicSub = 1ULL << 11U;
+  static constexpr uint64_t kDivMagicPosOne = 1ULL << 12U;
+  static constexpr uint64_t kDivMagicNegOne = 1ULL << 13U;
+  static constexpr uint64_t kDivMagicPow2 = 1ULL << 14U;
   // G1 for direct sources only. A binding describes the lifetime of the
   // external operand, not permission to move or omit the instruction.
   // In particular IN reads a query-bound set even for a row-varying probe.
@@ -418,7 +442,7 @@ struct LambScalar {
 
   // Visits (DerivedKind, source_frame_slot) pairs that instruction `id` may
   // consume from a kDerivedFrame descriptor (kInSetDesc is mandatory;
-  // kLikeDesc and kSliceHeader8 are optional accelerators).
+  // kLikeDesc, kSliceHeader8, and kDivMagicI64 are optional accelerators).
   template <class Visit>
   void ForEachDerivedUse(uint32_t id, Visit&& visit) const {
     const auto& op = code[id];
@@ -433,6 +457,15 @@ struct LambScalar {
         visit(DerivedKind::kSliceHeader8, code[op.lhs].lhs);
       if (code[op.rhs].kind == Kind::kFrameSlot)
         visit(DerivedKind::kSliceHeader8, code[op.rhs].lhs);
+    } else if (((op.kind == Kind::kBinary &&
+                 op.op == BinaryOperation::kModulo) ||
+                (op.kind == Kind::kCallBuiltin && op.arity == 2 &&
+                 (op.builtin == ScalarFunctionId::kDiv ||
+                  op.builtin == ScalarFunctionId::kMod))) &&
+               code[op.lhs].type == ValueType::kInt64 &&
+               code[op.rhs].type == ValueType::kInt64 &&
+               code[op.rhs].kind == Kind::kFrameSlot) {
+      visit(DerivedKind::kDivMagicI64, code[op.rhs].lhs);
     }
   }
   [[nodiscard]] static constexpr uint64_t DerivedUseKey(
@@ -1556,6 +1589,9 @@ struct LambScalar {
               break;
             case DerivedKind::kSliceHeader8:
               if (!SliceInput(inst.type)) return false;
+              break;
+            case DerivedKind::kDivMagicI64:
+              if (inst.type != ValueType::kInt64) return false;
               break;
           }
           break;
