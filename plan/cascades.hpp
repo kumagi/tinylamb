@@ -171,9 +171,6 @@ struct Group {
   uint64_t filter_version{0};
   uint64_t relation_mask{0};
   std::string tag{};
-  // Retained until C.0-plan-impl removes implementation_rules.cpp's reader
-  // (replaced by CanAcceptDynamicFilterProbe).
-  std::vector<ColumnName> dynamic_filter_keys{};
   bool sample_barrier{false};
   bool branch_local{false};
   // True on a tagged derived group (e.g. join-project-join:) whose cardinality

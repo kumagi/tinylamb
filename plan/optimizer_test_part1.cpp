@@ -2345,7 +2345,6 @@ TEST_F(OptimizerTest, OuterHashResidualPadsWhenAllKeyMatchesFail) {
   ASSERT_SUCCESS(query.Rewrite(context));
   OptimizerOptions options = OptimizerOptions::Default();
   options.disabled_implementation_rules = {"merge_join", "outer_nested_loop",
-                                           "batch_nested_loop_outer",
                                            "index_join", "band_join"};
   const StatusOr<Plan> plan = Optimizer::Optimize(query, context, options);
   ASSERT_TRUE(plan.HasValue()) << plan.GetStatus().GetMessage();

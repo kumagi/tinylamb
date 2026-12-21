@@ -3098,7 +3098,6 @@ TEST(CascadesTest, OperatorMemoryBudgetAndSchemaWidthSteerSortWindowAndJoin) {
     rules.Remove("merge_join");
     rules.Remove("index_join");
     rules.Remove("nested_loop_join");
-    rules.Remove("batch_nested_loop");
     RuleSet empty_rules;
     SearchEngine search(std::move(memo), empty_rules);
     const auto best = search.Optimize(root, PhysicalProperties{}, rules, rc);

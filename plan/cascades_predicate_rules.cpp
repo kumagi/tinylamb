@@ -307,7 +307,6 @@ bool ValuesColumnCompatible(const Column& bc, const Column& fc,
                             const Value* val) {
   const bool col_ok = bc.Type() == fc.Type() &&
                       bc.IsUnsigned() == fc.IsUnsigned() &&
-                      bc.IsInterval() == fc.IsInterval() &&
                       bc.GetCollation() == fc.GetCollation();
   const bool val_ok =
       val == nullptr || val->IsNull() ||

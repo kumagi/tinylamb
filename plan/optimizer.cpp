@@ -3336,9 +3336,9 @@ StatusOr<Plan> OptimizeNoFrom(const QueryData& q, const Nameds& exp_sel,
   Plan src = std::make_shared<DummyScanPlan>();
   Expr pred = True();
   if (q.where_) {
-    ASSIGN_OR_RETURN(
-        Expr, rw,
-        (ExpressionRewriter(opts.expression_rules).TryRewrite(q.where_)));
+    ASSIGN_OR_RETURN(Expr, rw,
+                     (ExpressionRewriter(opts.expression_rules)
+                          .TryRewrite(q.where_, RewriteContext::kPredicate)));
     pred = std::move(rw);
   }
   if (IsConst(pred) && (ValOf(pred).IsNull() || !ValOf(pred).Truthy())) {
@@ -4113,7 +4113,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                                     ? NotComparisonFreeRules()
                                     : opts.expression_rules);
     rewriter.set_schema(&in_sc);
-    ASSIGN_OR_RETURN(Expr, rw, (rewriter.TryRewrite(raw)));
+    ASSIGN_OR_RETURN(Expr, rw,
+                     (rewriter.TryRewrite(raw, RewriteContext::kPredicate)));
     return simp ? SimplifyFilter(RewriteTypedArithmetic(rw, in_sc), in_sc) : rw;
   };
   const auto build_ec_memo = [&](const QueryData& cur) {

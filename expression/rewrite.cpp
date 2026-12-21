@@ -2299,9 +2299,10 @@ E R_PruneInWithCompare(const E& expr) {
     return {};
   }
   // Strictly fail-closed: only prune when the target and every literal share
-  // an exact, non-coercing domain (signed INT64, DATE, or plain byte-ordered
-  // VARCHAR). Rejects DOUBLE (2^53 rounding, NaN, -0.0), mixed INT64/DOUBLE,
-  // DATE vs VARCHAR, JSON, INTERVAL, and und:ci.
+  // an exact, non-coercing domain (signed INT64, DATE, TIMESTAMP, DATETIME,
+  // TIME, native INTERVAL, or plain byte-ordered VARCHAR). Rejects DOUBLE
+  // (2^53 rounding, NaN, -0.0), unsigned, mixed INT64/DOUBLE, DATE vs VARCHAR,
+  // JSON, and und:ci.
   const auto resolve_prune_domain = [&](const E& target) -> OSB {
     if (!target || IsConst(target) || !SafeDup(target)) {
       return std::nullopt;

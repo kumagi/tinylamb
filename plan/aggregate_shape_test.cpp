@@ -50,6 +50,7 @@
 #include "plan/full_scan_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "plan/parallel_thresholds.hpp"
 #include "plan/plan.hpp"
 #include "plan/sort_plan.hpp"
@@ -424,17 +425,17 @@ TEST_F(AggregateShapeTest, CountOfNullSupplyingOuterColumnKeepsItsArgument) {
                   .target_list = {NamedExpression(
                       "n", AggregateExpressionExp(AggregationType::kCount,
                                                   ColumnValueExp("r.id")))}}));
+    ASSIGN_OR_ASSERT_FAIL(normalize::NormalizedMemoRoot, norm,
+                          normalize::NormalizeMemoRoot(memo, root));
     cascades::SearchEngine search(std::move(memo),
                                   cascades::RuleSet::Default());
-    search.Explore(root);
-    EXPECT_FALSE(
-        search.AppliedRuleNames().contains("count_star_rewrite_on_not_null"));
-    const auto best = search.Optimize(root, PhysicalProperties{},
+    const auto best = search.Optimize(norm.root, PhysicalProperties{},
                                       DefaultImplementationRules());
     ASSERT_TRUE(best.has_value());
     if (!best.has_value()) {
       return;
     }
+    EXPECT_EQ(best->plan->ToString().find("COUNT(*)"), std::string::npos);
     auto context = database_->BeginContext();
     const auto executor = best->plan->EmitExecutor(context);
     Row row;
@@ -473,16 +474,16 @@ TEST_F(AggregateShapeTest, ReplacingANotNullColumnWithNullDoesNotRewriteCount) {
                 .target_list = {NamedExpression(
                     "n", AggregateExpressionExp(AggregationType::kCount,
                                                 ColumnValueExp("t.id")))}}));
+  ASSIGN_OR_ASSERT_FAIL(normalize::NormalizedMemoRoot, norm,
+                        normalize::NormalizeMemoRoot(memo, root));
   cascades::SearchEngine search(std::move(memo), cascades::RuleSet::Default());
-  search.Explore(root);
-  EXPECT_FALSE(
-      search.AppliedRuleNames().contains("count_star_rewrite_on_not_null"));
-  const auto best =
-      search.Optimize(root, PhysicalProperties{}, DefaultImplementationRules());
+  const auto best = search.Optimize(norm.root, PhysicalProperties{},
+                                    DefaultImplementationRules());
   ASSERT_TRUE(best.has_value());
   if (!best.has_value()) {
     return;
   }
+  EXPECT_EQ(best->plan->ToString().find("COUNT(*)"), std::string::npos);
   auto context = database_->BeginContext();
   const auto executor = best->plan->EmitExecutor(context);
   Row row;
