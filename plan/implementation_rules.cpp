@@ -2150,8 +2150,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           bl ? ShouldUseHybridHashJoinForPlan(rr, rchild->GetSchema(), ctx)
              : pref_h;
       pp->SetJoinNotes(eq.null_safe, residual);
-      if (kind == JK::kInner && mode == HashJoinMode::kInMemory && !any_ns &&
-          df_key_ok) {
+      const bool df_can_build_left =
+          kind == JK::kInner || kind == JK::kLeftOuter;
+      const bool df_can_build_right =
+          kind == JK::kInner || kind == JK::kSemi || kind == JK::kRightOuter;
+      if ((df_can_build_left || df_can_build_right) &&
+          mode == HashJoinMode::kInMemory && !any_ns && df_key_ok) {
         const auto try_df = [&](bool build_l, const Plan& bp, const Cols& bc,
                                 double b_r, const Plan& qp, const Cols& qc,
                                 double q_r) {
@@ -2180,9 +2184,10 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
              KeysMatchAnnotation(memo.Get(right.group).dynamic_filter_keys,
                                  eq.rcols, true)) ||
             FilterProbeKind(right.plan) != FilterProbe::kOther;
-        if (!(r_ann && try_df(true, left.plan, eq.lcols, lr, right.plan,
-                              eq.rcols, rr)) &&
-            !r_hyb &&
+        if (!(df_can_build_left && r_ann &&
+              try_df(true, left.plan, eq.lcols, lr, right.plan, eq.rcols,
+                     rr)) &&
+            df_can_build_right && !r_hyb &&
             (left.plan->NodeKind() == PlanKind::kProduct ||
              FilterProbeKind(left.plan) != FilterProbe::kOther)) {
           try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
