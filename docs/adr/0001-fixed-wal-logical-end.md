@@ -11,7 +11,7 @@ fdatasyncが約0.1–3msと大きく変動し、更新のp95/p99とスループ�
 ## 方式
 
 新規のサーバ用WALに限り、セグメントの物理サイズをS+64に固定する。
-[0,S)はLSNデータ領域である。レコード形式はその後 v9（`kValueChunk` / `kValueSeal` 追加、v8 以前は拒否）へ更新済み（wal_format.md 参照）。
+[0,S)はLSNデータ領域である。レコード形式はその後 v9（`kValueChunk` / `kValueSeal` 追加、v8 以前は拒否）以降も更新されており、現行の版数と詳細は [wal_format.md](../wal_format.md) および `recovery/log_record.hpp`（`LogRecord::kCurrentVersion`）を参照。
 末尾64バイトに32バイトの論理終端スロットを2個置く。
 各スロットはbig-endianのmagic(u32)、segment index(u64)、generation(u64)、
 logical end(u64)、CRC32C(u32、先頭28バイト対象)を持つ。

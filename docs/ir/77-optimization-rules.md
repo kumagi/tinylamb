@@ -247,7 +247,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | Tier | 対象 | パス構成 |
 |:---:|---|---|
 | **C0** | 薄い制御ラッパ（旧 `JitBatchKernel` 等） | JIT せず C++ ループで直接実行する |
-| **A** | `M1` で明示 SIMD 化した融合ステージ、および自動ベクトル化不要の単一行カーネル（例: 単一行 `JitProbe`） | 軽量パス列（`SROA → EarlyCSE → InstCombine → SimplifyCFG → LICM → GVN → DSE → ADCE → InstCombine → SimplifyCFG` を候補とし、`LoopVectorize`/`SLPVectorize` を除外。実パス列を記録する） |
+| **A** | `M1` で明示 SIMD 化した融合ステージ、および自動ベクトル化不要の単一行カーネル（例: 単一行 `JitProbe`） | 軽量パス列（`AlwaysInline → SROA → EarlyCSE → InstCombine → SimplifyCFG → LICM → GVN → DSE → ADCE → InstCombine → SimplifyCFG` を候補とし、`LoopVectorize`/`SLPVectorize` を除外。実パス列を記録する） |
 | **B** | スカラー中心・自動ベクトル化委譲 | `OptimizationLevel::O2` |
 | **D** | 診断・差分試験 | `M2`/`M3`/`M7` の任意属性・メタデータを全除去し、同じ領域から単一レーンで生成＋入口で入出力ポインタ非重複を実測検査する |
 
