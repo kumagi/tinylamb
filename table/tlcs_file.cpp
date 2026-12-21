@@ -5395,6 +5395,7 @@ struct WriteAccum {
               : std::string_view{},
           &states[c], &stats, c));
     }
+    stats.EndRow();
     ++cur_rows;
     return Flush();
   }
@@ -5490,6 +5491,7 @@ Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
                  : std::string_view{},
               &ctx.states[c], &ctx.stats, c));
         }
+        ctx.stats.EndRow();
         ++ctx.cur_rows;
       }
       RETURN_IF_FAIL(ctx.Flush(true));

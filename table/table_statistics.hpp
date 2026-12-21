@@ -40,6 +40,18 @@ inline constexpr size_t kMaxRowSampleChunkBytes = size_t{256} << 10;
 inline constexpr size_t kMaxRowSampleTotalBytes = size_t{1} << 20;
 inline constexpr size_t kMaxRowSampleChunks = 8;
 
+// Stats v8 wire-format magic tags (ADR-0011: fail closed on mismatch).
+inline constexpr uint64_t kStatsMetaMagicV8 =
+    0x544C53544D455438ULL;  // "TLSTMET8"
+inline constexpr uint64_t kStatsColMagicV8 =
+    0x544C5354434F4C38ULL;  // "TLSTCOL8"
+inline constexpr uint64_t kStatsFdMagicV8 =
+    0x544C535446443038ULL;  // "TLSTFD08"
+inline constexpr uint64_t kStatsSampleMagicV8 =
+    0x544C5354534D5038ULL;  // "TLSTSMP8"
+inline constexpr uint64_t kTlcsStatsMagicV8 =
+    0x544C435353543038ULL;  // "TLCSST08"
+
 struct ValueFrequency {
   Value value;
   size_t count{0};
@@ -217,13 +229,13 @@ class ColumnStats {
                                      const std::optional<Value>& upper,
                                      bool upper_inclusive) const;
 
+  [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
+
   ColumnStats& operator*=(double multiplier);
   bool operator==(const ColumnStats& other) const;
 
   friend Encoder& operator<<(Encoder& encoder, const ColumnStats& stats);
   friend Decoder& operator>>(Decoder& decoder, ColumnStats& stats);
-  friend Encoder& operator<<(Encoder& encoder, const TableStatistics& stats);
-  friend Decoder& operator>>(Decoder& decoder, TableStatistics& stats);
   friend std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
       std::string_view encoded, size_t column_count);
   friend std::optional<TlcsStatsBundle> DecodeTlcsStats(
@@ -236,14 +248,6 @@ class ColumnStats {
 
   [[nodiscard]] double EstimateLessThan(const Value& value) const;
   void Duplicate(size_t multiplier);
-  void EncodeFixedFieldsAndCorrelation(Encoder& encoder) const;
-  // Reads everything through most_common_values_.  The correlation tail is
-  // the caller's job: a standalone payload probes Decoder::AtEnd(), while
-  // the TableStatistics vector decode knows the record version.
-  void DecodeFixedFields(Decoder& decoder);
-  void DecodeTail(Decoder& decoder, bool has_correlation, bool has_vector_stats,
-                  bool vector_has_presence_flag, bool has_degree_norms,
-                  bool has_width_and_collation = false);
 
   ValueType type_{ValueType::kNull};
   size_t non_null_count_{0};
@@ -275,11 +279,7 @@ class TableStatistics {
   TableStatistics(TableStatistics&&) = default;
   TableStatistics& operator=(const TableStatistics&) = default;
   TableStatistics& operator=(TableStatistics&&) = default;
-  bool operator==(const TableStatistics& other) const {
-    // layout_generation_ is only a freshness handle, not statistical content:
-    // the same ANALYZE result read in another incarnation must compare equal.
-    return row_count_ == other.row_count_ && *stats_ == *other.stats_;
-  }
+  bool operator==(const TableStatistics& other) const;
   ~TableStatistics() = default;
 
   Status Update(Transaction& txn, const Table& target,
@@ -386,8 +386,8 @@ class TableStatistics {
       std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
           functional_deps = nullptr);
 
-  friend Encoder& operator<<(Encoder& encoder, const TableStatistics& stats);
-  friend Decoder& operator>>(Decoder& decoder, TableStatistics& stats);
+  [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
+
   friend std::ostream& operator<<(std::ostream& out,
                                   const TableStatistics& stats);
 
@@ -423,6 +423,7 @@ class StreamingStatsCollector {
 
   void AddRow(const Row& row);
   void BeginRow();
+  void EndRow();
   void AddNull(slot_t col);
   void AddInt(slot_t col, int64_t val, bool is_unsigned = false);
   void AddDouble(slot_t col, double val);
@@ -446,7 +447,22 @@ struct TlcsStatsBundle {
   bool is_measured{true};
 };
 
-// Decode the stats blob written in the checked TLCS directory.
+// Stats v8 codecs for functional dependencies (TLSTFD08) and chunked row
+// samples (TLSTSMP8), shared by Database catalog persistence and TLCSST08.
+[[nodiscard]] StatusOr<std::string> EncodeFunctionalDepsV8(
+    const std::vector<stats::FunctionalDependencyStat>& fds,
+    size_t column_count);
+[[nodiscard]] StatusOr<std::vector<stats::FunctionalDependencyStat>>
+DecodeFunctionalDepsV8(std::string_view encoded, size_t column_count);
+[[nodiscard]] StatusOr<std::vector<std::string>> EncodeRowSampleChunksV8(
+    const RowSampleData& sample, size_t column_count);
+[[nodiscard]] Status DecodeRowSampleChunkV8(
+    std::string_view encoded, size_t column_count,
+    const std::vector<ValueType>& expected_types, RowSampleData* out);
+
+// Encode/decode the TLCSST08 stats blob stored in the TLCS directory.
+[[nodiscard]] StatusOr<std::string> EncodeTlcsStats(
+    const TlcsStatsBundle& bundle);
 [[nodiscard]] std::optional<TlcsStatsBundle> DecodeTlcsStats(
     std::string_view encoded, size_t column_count);
 

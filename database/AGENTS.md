@@ -14,6 +14,14 @@ Facade over everything below: DDL/catalog, statistics persistence, and the
   staleness; per-DB disjoint epoch ranges so a new DB never replays a
   destroyed predecessor's plans). `catalog_mu_` is held across the
   read→insert chain to prevent orphan page allocation on double registration.
+  Catalog statistics use the split v8 layout (`TLSTMET8` at `<table>`, tagged
+  subkeys `<table>\0C<u16_be>`, `<table>\0F`, `<table>\0S<u16_be>`; see
+  `docs/page_format.md`), cached in a `Database`-scoped byte-bounded LRU
+  (256 entries / 32 MiB, leaf lock `shared_stats_cache_mu_`, keyed by
+  `(schema_epoch_, last_catalog_commit_ts_)`) so immutable `shared_ptr`
+  payloads (`row_sample_`, `HllSketch`, distributions) are shared across
+  threads. `stats_freshness_mu_` is a strict leaf lock guarding Auto-ANALYZE
+  freshness (`pending_auto_analyze_hint_` and `dirty_tables_hint_`).
 - `page_storage.{hpp,cpp}` — owns
   `Logger/PageManager/RecoveryManager/TransactionManager/CheckpointManager`.
   **Member declaration order is load-bearing**: logger first, checkpoint

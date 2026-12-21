@@ -9,6 +9,7 @@
 #include <functional>
 #include <iosfwd>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -347,6 +348,24 @@ class Database final : public CatalogReader {
   detail::BoundedLruCache<Table, detail::CaseInsensitiveHash,
                           detail::CaseInsensitiveEqual>
       shared_table_cache_{512};
+
+  // Database-scoped byte-bounded LRU of deserialized TableStatistics (shares
+  // immutable shared_ptr payloads across threads instead of duplicating
+  // row_sample_/HllSketch per thread). Strict leaf lock.
+  static constexpr size_t kMaxSharedStatsCacheEntries = 256;
+  static constexpr size_t kMaxSharedStatsCacheBytes = size_t{32} << 20;
+  struct SharedStatsCacheEntry {
+    std::string key;
+    TableStatistics stats;
+    size_t bytes{0};
+  };
+  mutable std::mutex shared_stats_cache_mu_;
+  uint64_t shared_stats_cache_epoch_{0};
+  uint64_t shared_stats_cache_commit_ts_{0};
+  size_t shared_stats_cache_bytes_{0};
+  std::list<SharedStatsCacheEntry> shared_stats_cache_lru_;
+  std::unordered_map<std::string, std::list<SharedStatsCacheEntry>::iterator>
+      shared_stats_cache_index_;
 
   StatusOr<std::string> ReadTableCatalogEntry(TransactionContext& ctx,
                                               std::string_view name);

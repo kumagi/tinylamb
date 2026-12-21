@@ -155,23 +155,63 @@ query grant when available. If the grant cannot cover it or there is no
 limited grant, the scan requests space from the process query pool. The
 transient charge ends when the iterator releases the block.
 
-## Catalog Statistics Format (`TLSTATS v7` / `TLSTMET7`)
+## Catalog Statistics Format (v8: `TLSTMET8` / `TLSTCOL8` / `TLSTFD08` / `TLSTSMP8` / `TLCSST08`)
 
-Table and column statistics persisted in the catalog follow ADR-0011
-(fail-closed on version mismatch; no backward-compatibility shims):
+Table and column statistics persisted in the `statistics_` catalog LSM index
+and embedded inside `.tlcs` directories follow ADR-0011 (no backward
+compatibility; legacy `TLSTMET7`, monolithic `TLSTATS` v7, and
+`kTlcsStatsNormsMagic` are retired). Every record carries its own `uint64_t`
+magic tag, enforces bounded lengths and finite/in-range scalars, and must end at
+exact EOF (wrong magic, truncation, trailing bytes, unknown flag bits,
+non-finite floats, or missing/unexpected subkeys fail closed with `kCorrupt`).
+`SublimeSketch` is transient during collection and is never persisted.
 
-- **Table statistics metadata (`TLSTMET7`)**:
-  - `magic` (`uint64_t` = `0x544C53544D455437`, ASCII `"TLSTMET7"`),
-    `row_count` (`uint64_t`), `page_count` (`uint64_t`),
-    `analyzed_at_ms` (`int64_t`, epoch ms), `modification_count` (`uint64_t`),
-    `column_count` (`uint32_t`).
-  - Old `TLSTMETA` payloads are rejected fail-closed so the table is
-    re-analyzed cleanly.
-- **Full serialized `TableStatistics` (`TLSTATS` v7)**:
-  - `magic` (`uint64_t` = `0x544C535441545300`), `version` (`uint32_t` = `7`),
-    `row_count`, `page_count`, `analyzed_at_ms`, `modification_count`,
-    followed by per-column `ColumnStats` records carrying `non_null_count`,
-    `null_count`, `distinct`, `mcv`, equi-depth `histogram`, `avg_width_bytes`,
-    `collation_id`, degree norms (`l2`, `linf`, `norms_exact_upper`), and
-    optional `VectorColumnStatistics` / `SublimeSketch`.
-  - Any payload with `version != 7` is rejected fail-closed (`kCorrupt`).
+Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
+`<table>\0` (never colliding with `<table>_x` since `'\0' < '_'`):
+
+- **`<table>` — metadata (`TLSTMET8`, `0x544C53544D455438`)**:
+  `magic` (`u64`), `flags` (`u8`: bit 0 `is_measured`, bits 1–7 must be 0),
+  `column_count` (`u32`, `<= 4096`), `row_count` (`u64`),
+  `layout_generation` (`u64`), `analyzed_at_ms` (`i64`, epoch ms),
+  `modification_count` (`u64`), `sample_rows` (`u32`, `<= 2048`),
+  `sample_chunks` (`u16`, `<= 8`; zero iff `sample_rows == 0`),
+  `fd_count` (`u32`, `<= 128`). `CreateTable` writes `is_measured = false`.
+- **`<table>\0C<u16_be col>` — column (`TLSTCOL8`, `0x544C5354434F4C38`)**:
+  `magic` (`u64`), `type` (`ValueType` `u8`), `flags` (`u8`: bit 0
+  `is_measured`, bit 1 `norms_exact_upper`, bit 2 `is_non_decreasing`, bit 3
+  `has_truncated_values`, bit 4 `has_vector_stats`, bit 5 `has_hll`; bits 6–7
+  must be 0), `collation` (`u8`, `0..2`, must be `0` unless `kVarChar`),
+  `non_null_count` (`u64`), `null_count` (`u64`), `distinct_count` (`u64`,
+  `<= non_null_count`), `base_domain_ndv` (`u64`), `histogram` (`u32` len
+  `<= 128`, each `{lower: Value, upper: Value, count: u64, distinct: u64,
+  repeat_count: u64}` with `repeat_count <= count`), `lowest` (`u32` len
+  `<= 5`), `highest` (`u32` len `<= 5`), `mcv` (`u32` len `<= 100`, each
+  `{value: Value, count: u64, truncated: u8 in {0, 1}}`), `pearson_corr`
+  (`f64` in `[-1, 1]`), `degree_l2_norm` (`f64 >= 0`), `degree_linf_norm`
+  (`f64 >= 0`), `avg_width_bytes` (`f64 >= 0`), optional `vector_stats`
+  (`u32` total len `1..1 MiB` split into `<= 32 KiB` `Encoder` string slices),
+  and optional `HllSketch` (`mode: u8`; `0` = sparse `u16 count <= 256` +
+  strictly increasing `u64[count]`; `1` = dense `4096` `u8` registers each
+  `<= 53`).
+- **`<table>\0F` — functional dependencies (`TLSTFD08`, `0x544C535446443038`,
+  present iff `fd_count > 0`)**:
+  `magic` (`u64`), `fd_count` (`u32`, `<= 128`), each `{det_len: u16 (1..16),
+  det_cols: u16[det_len] (strictly increasing, < column_count), dep_col: u16
+  (< column_count, not in det_cols), degree: f64 in [0, 1]}`, with no duplicate
+  `(det_cols, dep_col)` pairs (total `<= 64 KiB`).
+- **`<table>\0S<u16_be idx>` — row sample chunk (`TLSTSMP8`,
+  `0x544C5354534D5038`, `0 <= idx < sample_chunks`)**:
+  `magic` (`u64`), `chunk_rows` (`u32`, `1..2048`), `mask_bytes` (`u16`,
+  `== ceil(column_count / 8)`), `truncated_col_mask` (`u8[mask_bytes]`, unused
+  high bits must be 0), followed by `chunk_rows * column_count`
+  `Encoder`-serialized `Value` cells (preserving per-`Value` tags; each cell
+  must be `NULL` or match the column's `ValueType`). Each chunk is `<= 256 KiB`
+  and total sample bytes are `<= 1 MiB` across at most 8 chunks.
+- **Embedded `.tlcs` directory stats (`TLCSST08`, `0x544C435353543038`)**:
+  self-versioned inside `serialized_column_stats` (`TlcsFile::kFormatVersion`
+  stays `3` until the `U3` bump; `DecodeTlcsStats` returns `std::nullopt` on
+  mismatch so `TableStatistics::Update` falls back to scanning): `magic`
+  (`u64`), `flags` (`u8`: bit 0 `is_measured`, bit 1 `has_fds`, bit 2
+  `has_sample`), `column_count` (`u32`), `column_count` × `TLSTCOL8`, optional
+  `{fd_len: u32, TLSTFD08 bytes}`, and optional `{sample_chunks: u16 (1..8),
+  sample_chunks × {chunk_len: u32, TLSTSMP8 bytes}}`.

@@ -38,24 +38,29 @@ and removed).
   `IteratorBase::SetRuntimeFilter` installs one
   after construction (a full scan has already seeked, so the iterator re-seeks)
   and is a no-op for iterators that cannot prune.
-- `table_statistics.{hpp,cpp}` — persistent stats:
-  row count + per-column NULL/non-NULL/distinct counts, 64 equi-depth
-  histogram buckets (`kHistogramBucketCount`), 5 top/bottom boundary values
-  (`kBoundaryValueCount`), 16 MCVs (`kMostCommonValueCount`), and a 16,384-row
-  per-column reservoir (`kStatSampleSize`). `EstimateEqual/Range/LessThan`,
-  `ReductionFactor` with explicit AND/OR/XOR/IN/IS-NULL probability rules.
-  `Update()` also stamps `LayoutGeneration()` (the table's row-layout
-  generation) and drops that stamp when the chain moved while it scanned; the
-  stamp is the only freshness handle a *physical* order claim gets
-  (`plan/full_scan_plan.hpp::ClusteredOrderColumn`), it persists in the
-  per-table statistics meta record, and every derived estimate
-  (Filter/TransformBy/ScaleToRows/ScaleCardinality/Concat/`operator*`) clears
-  it. Payload format is TLSTATS v7 (adds `norms_exact_upper_`, `avg_width_bytes_`,
-  `collation_`, `analyzed_at_ms_`, `modification_count_`, and LpBound `degree_l2_norm_` /
-  `degree_linf_norm_` via `kTlcsStatsNormsMagic` on top of v4 optional
-  `VectorColumnStatistics`); older versions are rejected per ADR-0011
-  (`Database` writes the split `TLSTMET7` metadata record;
-  `TINYLAMB_DISABLE_SUBLIME_SKETCH` disables Sublime Sketch collection).
+- `table_statistics.{hpp,cpp}` — persistent stats (v8):
+  explicit `is_measured_` flag (distinguishing un-analyzed from measured 0-row
+  or all-NULL tables), row count + per-column NULL/non-NULL/distinct and
+  `base_domain_ndv_` counts, 128 gap-free MCV-separated hybrid histogram
+  buckets (`kHistogramBucketCount`, carrying `repeat_count`), 5 top/bottom
+  boundary values (`kBoundaryValueCount`), up to 100 significance-gated MCVs
+  (`kMostCommonValueCount`, Bonferroni Poisson-Chernoff gate in sampled mode;
+  truncated 64-byte string prefixes excluded), a decoupled 16,384-row
+  per-column reservoir (`kStatSampleSize`), persisted `stats::HllSketch`
+  (`table/stats/hll_sketch.hpp`, `p=12`, sparse `<= 256` / dense 4 KiB),
+  unbiased cell-compacted `row_sample_` (up to 2,048 rows / 1 MiB with
+  `truncated_col_mask`), and `functional_deps_` (up to 128, `group_size >= 2`).
+  Collection charges `QueryMemoryGrant` / `ProcessMemoryBudget` (`kQuery`) in
+  64 KiB batches, clamps workers and shrinks `sample_cap` down to 1,024 before
+  failing closed with `kMemoryLimitExceeded`, checks statement timeouts, and
+  block-samples non-vector heap tables above 4,096 morsels (1,024 morsels,
+  disabling exact proofs). `Update()` stamps `LayoutGeneration()` (dropped on
+  concurrent mutation, block sampling, or any derived estimate). Payload format
+  is stats v8 (`TLSTMET8`/`TLSTCOL8`/`TLSTFD08`/`TLSTSMP8` in `Database`,
+  `TLCSST08` in `.tlcs` directories; see `docs/page_format.md`); legacy
+  `TLSTATS` v7, `TLSTMET7`, and `kTlcsStatsNormsMagic` are retired and rejected
+  fail-closed per ADR-0011 (`TINYLAMB_DISABLE_SUBLIME_SKETCH` disables transient
+  `SublimeSketch` collection).
 - `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `pax_chunk/`, `fuzz/` —
   native `tinylamb` LSM/PAX columnar storage components (`LSTableStore` reserved
   under `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
@@ -116,6 +121,8 @@ bounded reservoir row samples (`row_sample_`) handle correlated `AND`/`OR` and
 substring `LIKE '%...%'` predicates. Neither is a semantic proof of uniqueness
 or emptiness.
 
-`ClusteringStrength()` derives direction-independent range-I/O locality from the
-stored adjacency fraction. Keep it separate from `Correlation() == 1`, the
-ascending-order proof used by FullScanPlan with the layout-generation gate.
+`Correlation()` stores Spearman/Pearson rank correlation in `[-1, 1]` and
+`ClusteringStrength()` returns `|Correlation()|` for direction-independent
+range-I/O locality costing only. Keep it separate from `IsNonDecreasing()`, the
+exact full-scan ascending-order proof used by FullScanPlan with the
+layout-generation gate.
