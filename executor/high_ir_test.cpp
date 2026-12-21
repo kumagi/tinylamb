@@ -15951,5 +15951,136 @@ TEST(HighProgramTest, B3StageProgramWiredAcrossFilterMapAndReduce) {
       LambStage{tampered.back().inputs.front().Rows(), std::move(forged)};
   EXPECT_FALSE(VerifyLamb(tampered, upper_high.Output()).ok());
 }
+
+TEST(HighProgramTest, B3MergeDoesNotWidenNestedMaskToRootMask) {
+  using Op = BinaryOperation;
+  using UO = UnaryOperation;
+  const Schema schema(
+      "t", {Column("p", ValueType::kInt64), Column("q", ValueType::kInt64),
+            Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const auto p_nn = UnaryExpressionExp(ColumnValueExp("t.p"), UO::kIsNotNull);
+  const auto q_nn = UnaryExpressionExp(ColumnValueExp("t.q"), UO::kIsNotNull);
+  const auto heavy = FunctionCallExp(
+      "byte_length", {FunctionCallExp("upper", {ColumnValueExp("t.s")})});
+  const auto div_ab =
+      FunctionCallExp("div", {ColumnValueExp("t.a"), ColumnValueExp("t.b")});
+  const auto c0 = ConstantValueExp(Value(int64_t{0}));
+  const auto c1 = ConstantValueExp(Value(int64_t{1}));
+  const auto c2 = ConstantValueExp(Value(int64_t{2}));
+  const auto c3 = ConstantValueExp(Value(int64_t{3}));
+  const auto c4 = ConstantValueExp(Value(int64_t{4}));
+  const auto c99 = ConstantValueExp(Value(int64_t{99}));
+
+  const std::string big(8192, 'x');
+  // Row 0: p=1, q=NULL, a=1, b=0 (all 3 inner heavy ops skipped).
+  // Row 1: p=1, q=1,    a=1, b=0 (case 1 & 3 trigger heavy -> OOM).
+  // Row 2: p=1, q=1,    a=1, b=1 (case 2 triggers heavy -> OOM).
+  DataChunk input(schema);
+  input.Append(Row({Value(int64_t{1}), Value(), Value(int64_t{1}),
+                    Value(int64_t{0}), Value(big + "Y")}));
+  input.Append(Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{1}),
+                    Value(int64_t{0}), Value(big + "Y")}));
+  input.Append(Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{1}),
+                    Value(int64_t{1}), Value(big + "Y")}));
+
+  struct Case {
+    const char* name;
+    Expression e0;
+    Expression e1;
+    int64_t skip_v0;
+    int64_t skip_v1;
+    uint32_t active_row;
+  };
+  const Case cases[] = {
+      {"kIsTrue_under_kIsTrue", FunctionCallExp("if", {p_nn, c1, c2}),
+       FunctionCallExp("if",
+                       {q_nn, FunctionCallExp("if", {p_nn, heavy, c3}), c4}),
+       1, 4, 1U},
+      {"kIsTrue_under_kOnOk", FunctionCallExp("if", {p_nn, c1, c2}),
+       FunctionCallExp(
+           "iferror",
+           {BinaryExpressionExp(div_ab, Op::kAdd,
+                                FunctionCallExp("if", {p_nn, heavy, c0})),
+            c99}),
+       1, 99, 2U},
+      {"kOnError_under_kIsTrue", FunctionCallExp("iferror", {div_ab, c1}),
+       FunctionCallExp("if",
+                       {q_nn, FunctionCallExp("iferror", {div_ab, heavy}), c2}),
+       1, 2, 1U},
+  };
+
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    LambProjectionStage::Bound b0{}, b1{};
+    auto m0 = LambProjectionStage::Match(0, tc.e0, schema, &b0.literals);
+    auto m1 = LambProjectionStage::Match(1, tc.e1, schema, &b1.literals);
+    ASSERT_TRUE(m0 && m1);
+    b0.stage = *m0;
+    b1.stage = *m1;
+    const LambProjectionStage::Bound* items[] = {&b0, &b1};
+    auto dag = LambProjectionStage::Merge(items);
+    ASSERT_TRUE(dag);
+    const auto& prog = dag->stage.program;
+    ASSERT_TRUE(prog.Valid());
+
+    // UPPER must stay under a nested kMask (parent != kRootMask).
+    bool saw_upper = false;
+    for (size_t id = 0; id < prog.code.size(); ++id) {
+      if (prog.code[id].kind == LambScalar::Kind::kCallBuiltin &&
+          prog.code[id].builtin == ScalarFunctionId::kUpper) {
+        saw_upper = true;
+        const uint32_t m = prog.MaskOf(static_cast<uint32_t>(id));
+        ASSERT_NE(m, LambScalar::kRootMask);
+        EXPECT_NE(prog.MaskOf(m - 1U), LambScalar::kRootMask);
+      }
+    }
+    EXPECT_TRUE(saw_upper);
+
+    for (bool native : {false, true}) {
+      if (native && !JitInt64Kernels::Available()) continue;
+      SCOPED_TRACE(native ? "LLVM" : "C++");
+      std::optional<JitInt64Kernels> kernel;
+      if (native) {
+        kernel = JitInt64Kernels::CompileStage(prog);
+        ASSERT_TRUE(kernel);
+      }
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(4096, 4096));
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics, &grant);
+      for (uint32_t row : {0U, tc.active_row}) {
+        input.SetSelection(std::array<uint32_t, 1>{row});
+        std::vector<LambScalar::Input> views;
+        ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
+        int64_t ov[2][1]{};
+        uint8_t on[2][1]{};
+        const LambScalar::Output outs[] = {
+            {views.data(), dag->literals.data(), ov[0], on[0]},
+            {nullptr, nullptr, ov[1], on[1]}};
+        LambStageArena arena(&grant);
+        Status st = Status::kSuccess;
+        if (native) {
+          const uint64_t done =
+              kernel->RunStage(outs, input.Selection().data(), 1, nullptr,
+                               nullptr, nullptr, &arena);
+          if (done == UINT64_MAX) st = arena.GetStatus();
+        } else {
+          st = InterpretNumericRoots(input, *dag, outs, &arena);
+        }
+        if (row == 0U) {
+          ASSERT_SUCCESS(st);
+          EXPECT_EQ(on[0][0], 0U);
+          EXPECT_EQ(on[1][0], 0U);
+          EXPECT_EQ(ov[0][0], tc.skip_v0);
+          EXPECT_EQ(ov[1][0], tc.skip_v1);
+        } else {
+          EXPECT_EQ(st, Status::kMemoryLimitExceeded);
+        }
+      }
+    }
+  }
+}
 }  // namespace
 }  // namespace tinylamb

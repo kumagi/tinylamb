@@ -1013,7 +1013,9 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
             inst.rhs = ids[inst.rhs];
           }
         }
-        if (dst_m != LambScalar::kRootMask) {
+        // A kMask refines dst_m (`dst_m & cond(lhs)`), so never reuse a
+        // root-level kMask and widen a nested guard out of dst_m.
+        if (dst_m != LambScalar::kRootMask && inst.kind != kMask) {
           if (auto rit =
                   definitions.find(DefKey{inst, LambScalar::kRootMask, e0, e1});
               rit != definitions.end()) {

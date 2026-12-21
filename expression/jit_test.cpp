@@ -11009,6 +11009,38 @@ TEST(JitTest, B3StageProgramValidationExplainAndErrorBarrier) {
     EXPECT_EQ(out[0], 2);
     EXPECT_EQ(k_lane->RunStage(&in, &one, nullptr, 2, out, nulls), UINT64_MAX);
   }
+
+  // Non-kStrict ErrorRegime is rejected by ValidFor / CompileStage until
+  // implemented so cache entries never alias kStrict codegen.
+  const auto sp_sup = StageProgram::Build(nullptr, pure_arr, {}, {}, {},
+                                          ErrorRegime::kSuppressed);
+  const auto sp_perm = StageProgram::Build(nullptr, pure_arr, {}, {}, {},
+                                           ErrorRegime::kPermissiveConj);
+  EXPECT_FALSE(sp_sup.ValidFor(nullptr, pure_arr));
+  EXPECT_FALSE(sp_perm.ValidFor(nullptr, pure_arr));
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(pure_proj, nullptr, {}, &sp_sup));
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(pure_proj, nullptr, {}, &sp_perm));
+
+  // PopulateLambDerivedFrame rejects slice offsets inside [0, FrameHeaderWords)
+  // and unknown DerivedKind tags.
+  {
+    LambScalar slice_prog;
+    slice_prog.code = {
+        {LambScalar::Kind::kInput, 0, 0, {}, ValueType::kVarChar},
+        {LambScalar::Kind::kFrameSlot, 0, 0, {}, ValueType::kVarChar},
+        LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kSliceHeader8, 0,
+                                      0, ValueType::kVarChar),
+        {LambScalar::Kind::kBinary, 0, 1, Op::kEquals, ValueType::kInt64},
+    };
+    slice_prog.SyncSlotCounts();
+    slice_prog.num_derived = 1;
+    ASSERT_TRUE(slice_prog.Valid());
+    int64_t bad_words[4] = {1, 13, 0, 0};  // offset 1 < FrameHeaderWords() == 3
+    EXPECT_FALSE(PopulateLambDerivedFrame(slice_prog, bad_words));
+    slice_prog.code[2].unary = static_cast<UnaryOperation>(250);
+    int64_t words[5] = {3, 0, 0, 1, 'a'};
+    EXPECT_FALSE(PopulateLambDerivedFrame(slice_prog, words));
+  }
 }
 
 }  // namespace tinylamb

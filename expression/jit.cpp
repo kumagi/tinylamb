@@ -175,7 +175,9 @@ bool PopulateLambDerivedFrame(const LambScalar& program,
                         std::string_view* text_out) noexcept -> bool {
     if (slot >= program.num_frame_slots) return false;
     const int64_t off = words[slot];
-    if (off < 0 || static_cast<uint64_t>(off) >= words.size()) return false;
+    if (off < 0 || static_cast<uint64_t>(off) < program.FrameHeaderWords() ||
+        static_cast<uint64_t>(off) >= words.size())
+      return false;
     const size_t uoff = static_cast<size_t>(off);
     const int64_t len = words[uoff];
     if (len < 0) return false;
@@ -251,6 +253,8 @@ bool PopulateLambDerivedFrame(const LambScalar& program,
         words[dst + 1] = w1;
         break;
       }
+      default:
+        return false;
     }
   }
   return true;

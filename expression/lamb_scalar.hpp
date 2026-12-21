@@ -683,15 +683,16 @@ struct LambScalar {
     }
     if (has_mask_inst) {
       std::vector<uint32_t> tin(n + 1, 0), tout(n + 1, 0);
-      if (ComputeMaskEulerTour(tin.data(), tout.data())) {
-        for (size_t id = 0; id < n; ++id) {
-          const uint32_t m = MaskOf(id);
-          meta[id].mask_id = m;
-          const uint32_t node =
-              code[id].kind == kMask ? static_cast<uint32_t>(id + 1) : m;
-          meta[id].dom_in = tin[node];
-          meta[id].dom_out = tout[node];
-        }
+      if (!ComputeMaskEulerTour(tin.data(), tout.data())) {
+        throw std::bad_alloc();
+      }
+      for (size_t id = 0; id < n; ++id) {
+        const uint32_t m = MaskOf(id);
+        meta[id].mask_id = m;
+        const uint32_t node =
+            code[id].kind == kMask ? static_cast<uint32_t>(id + 1) : m;
+        meta[id].dom_in = tin[node];
+        meta[id].dom_out = tout[node];
       }
     } else {
       for (size_t id = 0; id < n; ++id) {

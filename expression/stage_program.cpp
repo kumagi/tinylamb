@@ -208,6 +208,7 @@ bool StageProgram::ValidFor(
   bool saw_filter = false;
   size_t proj_idx = 0;
   for (const Op& op : ops) {
+    if (op.regime != ErrorRegime::kStrict) return false;
     if (op.kind == OpKind::kFilter) {
       if (filter == nullptr || op.aux != filter->code.size() - 1U) return false;
       saw_filter = true;
