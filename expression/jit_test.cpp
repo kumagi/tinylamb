@@ -4790,7 +4790,8 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
              false);
   check_decl("TinylambNumericLeaf", "ptr @TinylambNumericLeaf(", false);
   check_decl("TinylambStoreNumeric", "ptr @TinylambStoreNumeric(", false);
-  check_decl("TinylambNumericOp", "{ i64, i64 } @TinylambNumericOp(", false);
+  check_decl("TinylambNumericOpPtr", "{ i64, i64 } @TinylambNumericOpPtr(",
+             false);
   check_decl("TinylambFixedBuiltin", "{ i64, i64 } @TinylambFixedBuiltin(",
              true);
   check_decl("TinylambFinishLane", "void @TinylambFinishLane(", false);
@@ -5755,6 +5756,7 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
       saw_text_helper |=
           pre_files[i].find("@TinylambCompareText(") != std::string::npos;
       saw_numeric_helper |=
+          pre_files[i].find("@TinylambNumericOpPtr(") != std::string::npos ||
           pre_files[i].find("@TinylambNumericOp(") != std::string::npos;
       ++total_checked;
     }
@@ -9034,7 +9036,8 @@ TEST(JitTest, B3StageProgramValidationExplainAndErrorBarrier) {
   EXPECT_TRUE(sp_arena.ValidFor(nullptr, arena_arr));
   EXPECT_FALSE(sp_arena.CanSinkErrors());
   EXPECT_EQ(sp_arena.Explain(),
-            "stage(domains=1,scan=0,project=1,barrier=per_lane,regime=strict)");
+            "stage(domains=1,scan=0,project=1,call_tile=1,barrier=per_lane,"
+            "regime=strict)");
 
   const auto sp_in = StageProgram::Build(&in_filter, {});
   EXPECT_TRUE(sp_in.ValidFor(&in_filter, {}));
