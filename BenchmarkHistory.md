@@ -90,6 +90,23 @@ The 8T median winner changed on Q13. TinyLamb measured 26.947 ms and
 DuckDB 26.896 ms with overlapping sample ranges. The number of 8T wins
 with disjoint sample ranges remained four. Shared-host timing is indicative.
 
+### Cascades v2 through b811f8fb and LambIR NUMERIC calls
+
+At `116c309d`, both native runs matched all 22 nonempty TPC-H SF1 results
+against DuckDB 1.5.5. The LLVM binary had SHA-256 prefix `af973c0ced9a`.
+CPUs 0–7, two warmups and seven samples per query as above. Selection JIT
+batches totaled 15,291 / 15,238 and projection batches 99 / 99. Neither run
+spilled. Wins and ratios include preparation.
+
+| Threads | Exec ms | Native ms | DuckDB ms | Wins | Geo ratio | Median ratio | p90 | Geo without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3068.75 | 3073.25 | 1650.39 | 1/22 | 1.978 | 1.753 | 3.455 | 2.126 |
+| 8 | 515.94 | 519.91 | 361.05 | 4/22 | 1.421 | 1.366 | 2.706 | 1.512 |
+
+TinyLamb won Q21 at 1T and Q2, Q11, Q21 and Q22 at 8T. Q19 and Q7
+accounted for the two largest gaps at both thread counts. These shared-host
+measurements include optimizer changes and cannot isolate NUMERIC costs.
+
 ## 2026-12-21 — LambIR calendar ABI and shared projections
 
 Thunder, native TPC-H SF1 at `643f9bb6`, DuckDB 1.5.5. Both runs used the
