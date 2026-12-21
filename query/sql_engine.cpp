@@ -7321,7 +7321,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     (void)FlattenDerivedSources(&sel, ctx, &lifted);
     (void)DecorrelateSingleTableLaterals(&sel, ctx);
   }
-  if ((features & SF::kHasDistinct) != 0U) {
+  const bool defer_agg_to_stage1b =
+      !HasSetOps(sel) && sel.WithQueries().empty() &&
+      IsSimpleGroupedMemoShape(sel, sel.Sources().size());
+  if ((features & SF::kHasDistinct) != 0U && !defer_agg_to_stage1b) {
     (void)StripIdempotentDistinctAggregates(&sel);
   }
   if (has_all(features, SF::kHasDerivedSource | SF::kHasMultiSource)) {
@@ -7330,7 +7333,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       clear_plan_cache_candidate();
     }
   }
-  if ((features & SF::kHasHaving) != 0U) {
+  if ((features & SF::kHasHaving) != 0U && !defer_agg_to_stage1b) {
     (void)PushHavingExtremumBounds(&sel, ctx);
   }
   if ((features & SF::kHasOuterJoin) != 0U) {
@@ -11050,53 +11053,58 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if (has_grouping && !simple_count_star && !has_windows &&
         sel.WithQueries().empty() && sources_effectively_plain &&
         outer_bridge_slice_eff && !has_star_modifiers) {
-      if (rg::none_of(sel.Sources(), [](const SelSrc& s) {
-            return IsOuterJoinType(s.join_type);
-          })) {
-        vector<NamedExpr> sel_items = sel.SelectList();
-        bool rewrote_nn_count = false;
-        for (NamedExpr& item : sel_items) {
-          if (!item.expression ||
-              item.expression->Type() != TT::kAggregateExp) {
-            continue;
-          }
-          const auto& agg = AsAgg(item.expression);
-          if (agg.GetType() != AggregationType::kCount || agg.Distinct() ||
-              agg.HasWhereFilter() || agg.HasInnerGroupBy() ||
-              agg.NeedsGroupContext() || !agg.Child() || !IsCol(agg.Child())) {
-            continue;
-          }
-          const CN& col = AsCol(agg.Child());
-          if (col.name.empty() || col.name == "*") {
-            continue;
-          }
-          int matches = 0;
-          bool is_not_null = false;
-          for (const SelSrc& src : sel.Sources()) {
-            if (!col.schema.empty() &&
-                !SourceMatchesQualifier(src, col.schema)) {
+      if (HasSetOps(sel) ||
+          !IsSimpleGroupedMemoShape(sel, sel.Sources().size())) {
+        if (rg::none_of(sel.Sources(), [](const SelSrc& s) {
+              return IsOuterJoinType(s.join_type);
+            })) {
+          vector<NamedExpr> sel_items = sel.SelectList();
+          bool rewrote_nn_count = false;
+          for (NamedExpr& item : sel_items) {
+            if (!item.expression ||
+                item.expression->Type() != TT::kAggregateExp) {
               continue;
             }
-            shared_ptr<Table> holder;
-            const Schema* s =
-                ResolveSourceSchema(src, ctx, &lifted, &derived_plans, &holder);
-            if (!s) {
+            const auto& agg = AsAgg(item.expression);
+            if (agg.GetType() != AggregationType::kCount || agg.Distinct() ||
+                agg.HasWhereFilter() || agg.HasInnerGroupBy() ||
+                agg.NeedsGroupContext() || !agg.Child() ||
+                !IsCol(agg.Child())) {
               continue;
             }
-            const int off = s->Offset(CN("", col.name));
-            if (off >= 0) {
-              ++matches;
-              is_not_null = s->GetColumn(static_cast<size_t>(off)).IsNotNull();
+            const CN& col = AsCol(agg.Child());
+            if (col.name.empty() || col.name == "*") {
+              continue;
+            }
+            int matches = 0;
+            bool is_not_null = false;
+            for (const SelSrc& src : sel.Sources()) {
+              if (!col.schema.empty() &&
+                  !SourceMatchesQualifier(src, col.schema)) {
+                continue;
+              }
+              shared_ptr<Table> holder;
+              const Schema* s = ResolveSourceSchema(src, ctx, &lifted,
+                                                    &derived_plans, &holder);
+              if (!s) {
+                continue;
+              }
+              const int off = s->Offset(CN("", col.name));
+              if (off >= 0) {
+                ++matches;
+                is_not_null =
+                    s->GetColumn(static_cast<size_t>(off)).IsNotNull();
+              }
+            }
+            if (matches == 1 && is_not_null) {
+              item.expression =
+                  AggregateExpressionExp(AggregationType::kCount, Expr{});
+              rewrote_nn_count = true;
             }
           }
-          if (matches == 1 && is_not_null) {
-            item.expression =
-                AggregateExpressionExp(AggregationType::kCount, Expr{});
-            rewrote_nn_count = true;
+          if (rewrote_nn_count) {
+            sel.SetSelectList(std::move(sel_items));
           }
-        }
-        if (rewrote_nn_count) {
-          sel.SetSelectList(std::move(sel_items));
         }
       }
       return ExecuteGroupedSelect(sel, ctx, &lifted, &derived_plans,

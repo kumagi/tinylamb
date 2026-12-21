@@ -10,7 +10,7 @@
 //   plus aggregate_union_transpose, which needs kUnionAll under kAggregation
 //   in one memo).
 // - Stage 1a RBO: 7/7 fire via SqlEngine.
-// - Stage 1b RBO: 11/16 fire via SqlEngine (5 are currently shadowed by
+// - Stage 1b RBO: 12/16 fire via SqlEngine (4 are currently shadowed by
 //   query/sql_normalizer.cpp, query/join_reduction.cpp, or Stage 1a).
 // - Physical implementation operators: checked via EXPLAIN `Rule:` and plan
 //   tree labels (mark_single_join remains pending Wave D).
@@ -252,6 +252,8 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "SELECT t.k, MIN(t.v) FROM t JOIN u ON t.id = u.id GROUP BY t.k",
       "SELECT d.k, COUNT(*) FROM d JOIN u ON d.k = u.k GROUP BY d.k",
       "SELECT v, COUNT(k) FROM d GROUP BY v",
+      "SELECT MIN(DISTINCT v) FROM t",
+      "SELECT k, MAX(v) FROM t GROUP BY k HAVING MAX(v) > 10",
       "SELECT k, COUNT(*) FROM t GROUP BY k HAVING k > 1",
       // Sort, limit, topN, window, unnest, sample, set ops, recursive CTE.
       "SELECT id, v FROM t ORDER BY id, v",
@@ -317,11 +319,12 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   // Stage 1b passes currently shadowed before NormalizeLogicalTree sees them
   // (by query/sql_normalizer.cpp, query/join_reduction.cpp, or Stage 1a).
   const std::set<std::string> kShadowedStage1b = {
-      "outer_join_reduce_tree",    "tree_equivalence_propagate",
-      "simplify_projections",      "simplify_aggregates",
+      "outer_join_reduce_tree",
+      "tree_equivalence_propagate",
+      "simplify_projections",
       "simplify_sorts_and_limits",
   };
-  ASSERT_EQ(kShadowedStage1b.size(), 5U);
+  ASSERT_EQ(kShadowedStage1b.size(), 4U);
 
   const auto& rbo_names = normalize::DefaultLogicalRboPassNames();
   ASSERT_EQ(rbo_names.size(), 16U);
