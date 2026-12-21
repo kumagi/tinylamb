@@ -26,6 +26,7 @@
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
+#include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
 #include "plan/cascades.hpp"
 #include "plan/empty_plan.hpp"
@@ -40,6 +41,7 @@
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "plan/window_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
@@ -928,6 +930,53 @@ TEST_F(ImplementationRulesTest, OrResidualDiscountsAlreadyAppliedEnvelopes) {
   EXPECT_GE(est_filtered->rows, 1.5);
   EXPECT_LE(est_filtered->rows, 2.5);
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ImplementationRulesTest, WindowRankingLimitLowersWithBoundedCost) {
+  Memo memo;
+  const GroupId leaf = memo.Build({"t"});
+  const GroupId win_g = memo.EnsureDerivedGroup({"t"}, "win_rn");
+  const Plan lp = MakeValuesLeaf("t");
+  auto win_fn = std::make_shared<WindowFunctionCallExpression>();
+  win_fn->function = "ROW_NUMBER";
+  win_fn->order_by = {WindowOrderTerm{
+      .expression = ColumnValueExp(ColumnName("t", "k")), .ascending = true}};
+  const std::vector<NamedExpression> outs{NamedExpression("rn", win_fn)};
+  LogicalExpression le{.operation = LogicalOperator::kWindow,
+                       .children = {leaf},
+                       .target_list = outs};
+  LogicalExpression le_k2 = le;
+  le_k2.ranking_limit = 2;
+  LogicalExpression le_k5 = le;
+  le_k5.ranking_limit = 5;
+  EXPECT_NE(le.Fingerprint(), le_k2.Fingerprint());
+  EXPECT_NE(le_k2.Fingerprint(), le_k5.Fingerprint());
+  ASSERT_TRUE(memo.AddExpression(win_g, le));
+
+  const ImplementationRule& rule = FindRule("window");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = lp, .estimated_rows = 1000.0}};
+  RuleContext ctx;
+  ctx.operator_memory_budget_bytes = size_t{1} << 30;
+
+  const auto unbounded =
+      rule.Apply(memo, win_g, le, children, PhysicalProperties{}, ctx);
+  le.ranking_limit = 2;
+  const auto k2 =
+      rule.Apply(memo, win_g, le, children, PhysicalProperties{}, ctx);
+  le.ranking_limit = 0;
+  const auto k0 =
+      rule.Apply(memo, win_g, le, children, PhysicalProperties{}, ctx);
+
+  ASSERT_EQ(unbounded.size(), 1U);
+  ASSERT_EQ(k2.size(), 1U);
+  ASSERT_EQ(k0.size(), 1U);
+  EXPECT_EQ(static_cast<const WindowPlan&>(*k2[0].plan).RankingLimit(),
+            std::optional<size_t>{2});
+  EXPECT_LT(k2[0].local_cost, unbounded[0].local_cost);
+  EXPECT_EQ(static_cast<const WindowPlan&>(*k0[0].plan).RankingLimit(),
+            std::optional<size_t>{0});
+  EXPECT_DOUBLE_EQ(k0[0].local_cost, 0.0);
 }
 
 }  // namespace

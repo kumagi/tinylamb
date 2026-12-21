@@ -2123,4 +2123,127 @@ TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapFunctionalDeps) {
   EXPECT_EQ(proj_dropped.GetStats().FunctionalDeps(), nullptr);
 }
 
+TEST(PlanExtraTest, MarkSingleSchemaStatsAndCardinalityCap) {
+  const Schema lsc(
+      "l", {Column("lk", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("lv", ValueType::kVarChar)});
+  const Schema rsc(
+      "r",
+      {Column("rk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("rv", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  const Plan left = std::make_shared<ValuesPlan>(
+      lsc, std::vector<Row>{Row({Value(int64_t{1}), Value(std::string("a"))}),
+                            Row({Value(int64_t{2}), Value(std::string("b"))}),
+                            Row({Value(int64_t{3}), Value(std::string("c"))})});
+  const Plan right = std::make_shared<ValuesPlan>(
+      rsc, std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                            Row({Value(int64_t{1}), Value(int64_t{20})})});
+
+  ProductPlan mark_keyed(left, {ColumnName("l", "lk")}, right,
+                         {ColumnName("r", "rk")}, JoinKind::kMark);
+  EXPECT_EQ(mark_keyed.GetSchema().ColumnCount(), 3U);
+  EXPECT_EQ(mark_keyed.GetSchema().GetColumn(2).Name().name, "__mark");
+  EXPECT_TRUE(mark_keyed.GetSchema().GetColumn(2).IsBool());
+  EXPECT_TRUE(mark_keyed.GetSchema().GetColumn(2).IsNotNull());
+  EXPECT_EQ(mark_keyed.GetStats().Columns(), 3U);
+  EXPECT_EQ(mark_keyed.EmitRowCount(), 3U);
+  mark_keyed.SetMarkMetadata(ColumnName("", "in_flag"), true);
+  EXPECT_EQ(mark_keyed.GetSchema().GetColumn(2).Name().name, "in_flag");
+  EXPECT_FALSE(mark_keyed.GetSchema().GetColumn(2).IsNotNull());
+  EXPECT_TRUE(mark_keyed.MarkNullAware());
+  EXPECT_EQ(mark_keyed.GetStats().Columns(), 3U);
+  mark_keyed.ApplyJoinCardinality(99, std::nullopt, std::nullopt, false, false);
+  EXPECT_EQ(mark_keyed.EmitRowCount(), 3U);
+
+  const ProductPlan mark_cross(left, right, JoinKind::kMark);
+  EXPECT_EQ(mark_cross.GetSchema().ColumnCount(), 3U);
+  EXPECT_EQ(mark_cross.GetStats().Columns(), 3U);
+  EXPECT_EQ(mark_cross.EmitRowCount(), 3U);
+
+  ProductPlan single_keyed(left, {ColumnName("l", "lk")}, right,
+                           {ColumnName("r", "rk")}, JoinKind::kSingle);
+  ASSERT_EQ(single_keyed.GetSchema().ColumnCount(), 4U);
+  EXPECT_TRUE(single_keyed.GetSchema().GetColumn(0).IsNotNull());
+  EXPECT_FALSE(single_keyed.GetSchema().GetColumn(2).IsNotNull());
+  EXPECT_FALSE(single_keyed.GetSchema().GetColumn(3).IsNotNull());
+  EXPECT_EQ(single_keyed.GetSchema().GetColumn(2).GetConstraint().ctype,
+            Constraint::kNothing);
+  EXPECT_EQ(single_keyed.EmitRowCount(), 3U);
+  single_keyed.ApplyJoinCardinality(42, std::nullopt, std::nullopt, false,
+                                    false);
+  EXPECT_EQ(single_keyed.EmitRowCount(), 3U);
+}
+
+TEST(PlanExtraTest, OptionalLimitAndTopNDistinguishZeroFromUnlimited) {
+  const Schema sc("t", {Column("x", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(5);
+  for (int64_t i = 0; i < 5; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(i)});
+  }
+  const Plan src = std::make_shared<ValuesPlan>(sc, std::move(rows));
+
+  const LimitPlan lim_zero(src, std::optional<size_t>{0}, 0);
+  const LimitPlan lim_unbounded(src, std::nullopt, 2);
+  const LimitPlan lim_legacy_zero(src, size_t{0}, 2);
+  EXPECT_EQ(lim_zero.LimitCountOpt(), std::optional<size_t>{0});
+  EXPECT_EQ(lim_zero.EmitRowCount(), 0U);
+  EXPECT_TRUE(lim_zero.EnforcesDistinct());
+  EXPECT_TRUE(lim_zero.EnforcesLimit(std::optional<size_t>{0}, 0));
+  EXPECT_FALSE(lim_zero.EnforcesLimit(std::nullopt, 0));
+  EXPECT_EQ(lim_zero.ToString(), "Limit: 0 offset 0");
+
+  EXPECT_EQ(lim_unbounded.LimitCountOpt(), std::nullopt);
+  EXPECT_EQ(lim_unbounded.LimitCount(), 0U);
+  EXPECT_EQ(lim_unbounded.EmitRowCount(), 3U);
+  EXPECT_FALSE(lim_unbounded.EnforcesDistinct());
+  EXPECT_TRUE(lim_unbounded.EnforcesLimit(std::nullopt, 2));
+  EXPECT_FALSE(lim_unbounded.EnforcesLimit(std::optional<size_t>{0}, 2));
+  EXPECT_EQ(lim_unbounded.ToString(), "Limit: unlimited offset 2");
+
+  EXPECT_EQ(lim_legacy_zero.LimitCountOpt(), std::nullopt);
+  EXPECT_EQ(lim_legacy_zero.EmitRowCount(), 3U);
+
+  const std::vector<TopNKey> keys{
+      TopNKey{.expression = ColumnValueExp(ColumnName("t", "x")),
+              .ascending = true,
+              .nulls_first = std::nullopt}};
+  const TopNPlan topn_zero_legacy(src, keys, size_t{0}, 0);
+  const TopNPlan topn_zero_opt(src, keys, std::optional<size_t>{0}, 0);
+  const TopNPlan topn_unbounded(src, keys, std::nullopt, 2);
+  EXPECT_EQ(topn_zero_legacy.LimitOpt(), std::optional<size_t>{0});
+  EXPECT_EQ(topn_zero_legacy.EmitRowCount(), 0U);
+  EXPECT_TRUE(topn_zero_legacy.EnforcesDistinct());
+  EXPECT_EQ(topn_zero_opt.EmitRowCount(), 0U);
+  EXPECT_TRUE(topn_zero_opt.EnforcesLimit(std::optional<size_t>{0}, 0));
+  EXPECT_FALSE(topn_zero_opt.EnforcesLimit(std::nullopt, 0));
+
+  EXPECT_EQ(topn_unbounded.LimitOpt(), std::nullopt);
+  EXPECT_EQ(topn_unbounded.Limit(), 0U);
+  EXPECT_EQ(topn_unbounded.EmitRowCount(), 3U);
+  EXPECT_FALSE(topn_unbounded.EnforcesDistinct());
+  EXPECT_NE(topn_unbounded.ToString().find("limit=unlimited"),
+            std::string::npos);
+}
+
+TEST(PlanExtraTest, WindowPlanRankingLimitMetadataAndFingerprint) {
+  const Schema sc(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Plan src = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  auto win_fn = std::make_shared<WindowFunctionCallExpression>();
+  win_fn->function = "ROW_NUMBER";
+  win_fn->partition_by = {ColumnValueExp(ColumnName("t", "p"))};
+  win_fn->order_by = {WindowOrderTerm{
+      .expression = ColumnValueExp(ColumnName("t", "v")), .ascending = true}};
+  const std::vector<NamedExpression> outs{NamedExpression("rn", win_fn)};
+
+  const WindowPlan unbounded(src, outs, WindowMemoryPolicy{});
+  const WindowPlan bounded(src, outs, WindowMemoryPolicy{},
+                           std::optional<size_t>{3});
+  EXPECT_EQ(unbounded.RankingLimit(), std::nullopt);
+  EXPECT_EQ(unbounded.ToString().find("ranking_limit="), std::string::npos);
+  EXPECT_EQ(bounded.RankingLimit(), std::optional<size_t>{3});
+  EXPECT_NE(bounded.ToString().find("ranking_limit=3"), std::string::npos);
+}
+
 }  // namespace tinylamb
