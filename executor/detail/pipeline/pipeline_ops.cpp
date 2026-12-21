@@ -4399,7 +4399,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         break;
       }
       case kInProbe:
-        values[id] = values[inst.lhs];
+        if (!LambScalar::SliceInput(inst.type)) values[id] = values[inst.lhs];
         break;
       case kEmptyIn:
         values[id] = Value(false);
@@ -4499,7 +4499,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               if (src.kind == kLiteral) return ScalarCell{};
               return ScalarCell{.value = &values[i]};
             };
-            const auto left = text_cell(inst.lhs);
+            const auto left_id = stage.program.ProbeSource(inst.lhs);
+            const auto left = text_cell(left_id);
             if (inst.kind == kUnary)
               return Value(left.Missing() ==
                            (inst.unary == UnaryOperation::kIsNull));
@@ -4547,7 +4548,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                 (!binary ||
                  (integer_arg ? signed_integer(*right.value)
                               : right.PlainText(code[inst.rhs].type)))) {
-              const auto lhs = view(left, inst.lhs);
+              const auto lhs = view(left, left_id);
               if (LambScalar::IsCast(inst.kind)) {
                 auto parsed = TryCastNumericText(
                     lhs, inst.type, NumericCastSpec::Decode(inst.rhs));
@@ -4598,17 +4599,16 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          ? Value::Bytes(view(cell, i))
                          : Value(std::string(view(cell, i)));
             };
-            if (LambScalar::IsCast(inst.kind))
-              return cast(read(left, inst.lhs));
+            if (LambScalar::IsCast(inst.kind)) return cast(read(left, left_id));
             if (inst.kind == kCallBuiltin) {
-              std::vector<Value> args{read(left, inst.lhs)};
+              std::vector<Value> args{read(left, left_id)};
               if (binary) args.push_back(read(right, inst.rhs));
               if (length) args.push_back(*length);
               if (text_third) args.push_back(read(replacement, third));
               return ExecuteFunction(
                   std::string(ScalarFunctionName(inst.builtin)), args);
             }
-            return TryEvaluateBinary(inst.op, read(left, inst.lhs),
+            return TryEvaluateBinary(inst.op, read(left, left_id),
                                      read(right, inst.rhs));
           }
           if (inst.kind == kUnary) return TryEvaluateUnary(inst.unary, arg);

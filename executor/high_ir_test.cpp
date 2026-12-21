@@ -3600,6 +3600,118 @@ TEST(HighProgramTest, DynamicInStopsOnlyOnTrueAndChecksEmptyProbe) {
   EXPECT_FALSE(program.Valid());
 }
 
+TEST(HighProgramTest, DynamicStringInKeepsProbeAcrossNullableCandidates) {
+  ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("p", ValueType::kVarChar),
+            Column("n", ValueType::kInt64)});
+  const auto s = ColumnValueExp("t.s"), p = ColumnValueExp("t.p"),
+             n = ColumnValueExp("t.n");
+  const auto missing = ConstantValueExp(Value());
+  const Value key(std::string(48, 'q') + std::string("\0end", 4));
+  const auto literal = ConstantValueExp(key);
+  const auto q = ConstantValueExp(Value("q"));
+  const auto checked = FunctionCallExp("repeat", {q, n});
+  const auto computed = FunctionCallExp("lower", {s});
+  DataChunk input(schema);
+  input.Append(Row({Value("hit"), Value("hit"), Value(-1)}));
+  input.Append(Row({Value("miss"), Value("other"), Value(-1)}));
+  input.Append(Row({Value(), Value("other"), Value(-1)}));
+  input.Append(Row({key, Value(), Value(-1)}));
+  input.Append(Row({Value("qq"), Value("x"), Value(2)}));
+  input.Append(Row({Value("QQ"), key, Value(2)}));
+  input.Append(Row({Value(), Value(), Value(1)}));
+  input.Append(Row({key, Value("x"), Value(1)}));
+  input.Append(Row({Value("no"), Value("x"), Value(1)}));
+
+  // A successful comparison after UNKNOWN still suppresses the failing tail.
+  for (const auto& probe : {s, computed}) {
+    auto expr = InExpressionExp(probe, {p, missing, literal, checked});
+    CheckBuiltinStage(schema, input, expr, {3, 0, 7, 6, 5, 4, 8, 3}, {1, 2});
+    CheckBuiltinStage(schema, input, InExpressionExp(probe, {p, q, checked}),
+                      {0, 4, 5, 6, 7, 8, 0}, {1, 2, 3});
+  }
+  CheckBuiltinStage(schema, input,
+                    InExpressionExp(literal, {p, missing, s, checked}),
+                    {3, 7, 5, 6, 4, 8, 3}, {0, 1, 2});
+  CheckBuiltinStage(schema, input,
+                    InExpressionExp(missing, {missing, s, checked}),
+                    {7, 6, 4, 5}, {0, 1, 2, 3});
+  CheckBuiltinStage(schema, input, InExpressionExp(checked, {}), {7, 6, 4, 5},
+                    {0, 1, 2, 3});
+  CheckBuiltinStage(schema, input, InExpressionExp(s, {}), {2, 0, 3, 2}, {});
+
+  Column ci("p", ValueType::kVarChar);
+  ci.SetCollation(2);
+  const Schema collated("t", {Column("s", ValueType::kVarChar), ci});
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, InExpressionExp(p, {s, missing, literal}), collated));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, InExpressionExp(s, {literal, missing, p}), collated));
+}
+
+TEST(HighProgramTest, DynamicStringInRebindsProbeAndDefersCollationConflict) {
+  ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
+  const Schema schema("t", {Column("a", ValueType::kVarChar),
+                            Column("b", ValueType::kVarChar)});
+  const auto a = ColumnValueExp("a"), b = ColumnValueExp("b");
+  const auto literal = [](const char* text) {
+    return ConstantValueExp(Value(text));
+  };
+  const auto predicate = [&](const char* text) {
+    return InExpressionExp(literal(text), {a, literal("other"), b});
+  };
+  auto item = LambProjectionStage::Match(0, predicate("initial"), schema);
+  ASSERT_TRUE(item);
+  LambProjectionStage::Bound bound{};
+  bound.stage = *item;
+  if (JitInt64Kernels::Available()) {
+    bound.kernel = JitInt64Kernels::CompileStage(item->program);
+    ASSERT_TRUE(bound.kernel);
+  }
+  DataChunk plain(schema);
+  plain.Append(Row({Value("x"), Value("y")}));
+
+  for (auto text : {"a long probe outside inline storage", "y", "z"}) {
+    {
+      LambLiteralFrame frame;
+      ASSERT_EQ(LambProjectionStage::Match(0, predicate(text), schema, &frame),
+                item);
+      bound.literals = frame;
+    }
+    bool attempted = false;
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
+                          bound.Evaluate(plain, schema, &attempted));
+
+    EXPECT_EQ(attempted, bound.kernel.has_value());
+    EXPECT_EQ(output.ValueAt(0), Value(std::string_view(text) == "y"));
+  }
+
+  const auto expr = InExpressionExp(a, {literal("hit"), b});
+  item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  bound.stage = *item;
+  bound.kernel = JitInt64Kernels::CompileStage(item->program);
+  for (auto text : {"HIT", "miss"}) {
+    DataChunk input(schema);
+    input.Append(
+        Row({Value(text).WithCollation(2), Value("other").WithCollation(1)}));
+
+    const auto ast = expr->TryEvaluate(input.RowAt(0), schema);
+    bool attempted = false;
+    auto result = bound.Evaluate(input, schema, &attempted);
+
+    EXPECT_FALSE(attempted);
+    ASSERT_EQ(result.GetStatus().GetCode(), ast.GetStatus().GetCode());
+    if (std::string_view(text) == "HIT") {
+      ASSERT_TRUE(result.HasValue());
+      EXPECT_EQ(result.Value().ValueAt(0), Value(true));
+    } else {
+      EXPECT_EQ(result.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+    }
+  }
+}
+
 TEST(HighProgramTest, DynamicInComparesMixedNumbersAndNullableDates) {
   using enum ValueType;
   const Schema schema("t", {Column("n", kInt64), Column("x", kDouble),

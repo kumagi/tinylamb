@@ -319,6 +319,11 @@ struct LambScalar {
   [[nodiscard]] std::vector<InstMeta> ControlMeta() const {
     return HasShortCircuit() ? Analyze() : std::vector<InstMeta>{};
   }
+  // A dynamic IN probe is an alias, including its physical representation.
+  // Valid() requires a direct reference to the first comparison's operand.
+  [[nodiscard]] uint32_t ProbeSource(uint32_t id) const noexcept {
+    return code[id].kind == Kind::kInProbe ? code[id].lhs : id;
+  }
   // Slice results and control-flow merges require descriptors. Other
   // consumers read the literal's frame-relative bytes directly.
   [[nodiscard]] bool MaterializeLiteral(size_t id,
@@ -882,7 +887,9 @@ struct LambScalar {
         case Kind::kEmptyIn:
         case Kind::kInProbe:
           if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
-              Predicate(code[inst.lhs]) || SliceInput(code[inst.lhs].type))
+              Predicate(code[inst.lhs]) ||
+              code[inst.lhs].type == ValueType::kBytes ||
+              code[inst.lhs].kind == Kind::kInProbe)
             return false;
           if (inst.kind == Kind::kEmptyIn) {
             if (inst.type != ValueType::kInt64 || inst.lhs != id - 1)
@@ -1004,7 +1011,7 @@ struct LambScalar {
                   left.op == BinaryOperation::kOr ? code[left.rhs] : left;
               if (prev.kind != Kind::kBinary ||
                   prev.op != BinaryOperation::kEquals ||
-                  code[right.lhs].lhs != prev.lhs ||
+                  code[right.lhs].lhs != ProbeSource(prev.lhs) ||
                   (left.op == BinaryOperation::kOr &&
                    code[prev.lhs].kind != Kind::kInProbe))
                 return false;

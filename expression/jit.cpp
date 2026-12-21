@@ -2760,7 +2760,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     const auto meta = masked && has_call(&program)
                           ? program.Analyze()
                           : vector<LambScalar::InstMeta>{};
-    auto raw_literal = [&](size_t id) {
+    auto raw_literal = [&](uint32_t operand) {
+      const auto id = program.ProbeSource(operand);
       return program.code[id].kind == LambScalar::Kind::kLiteral &&
              !program.MaterializeLiteral(id,
                                          meta.empty() ? 0 : meta[id].parent);

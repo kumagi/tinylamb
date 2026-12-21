@@ -147,7 +147,7 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 **W2.2 の NULL 定数**。比較と NULLIF の左右を共通の手順で束縛し、[型なし NULL の左右入れ替え](../../executor/high_ir_test.cpp) で数値・DATE・STRING、DISTINCT 判定、選択された剰余演算の失敗を照合する。
 
-**W2.2 の動的 IN**。[固定幅の左辺を一度評価](73-execution-contract.md)し、定数集合の索引を使えない列や計算式の候補を、既存の等値比較と短絡 OR に変換する。通常評価と LLVM が同じ定義を参照する。動的な文字列比較と照合順序の解決は残る。
+**W2.2 の動的 IN**。[動的な左辺を一度評価](73-execution-contract.md)し、定数集合の索引を使えない列や計算式の候補を、既存の等値比較と短絡 OR に変換する。通常評価と LLVM が同じ定義を参照する。照合指定のない STRING にも適用し、[長さの異なるリテラルの再束縛](78-verification.md) を検査する。照合指定のある比較の LLVM 化は残る。
 
 **W2.2 の DATE**。日付の分岐とエラー回復を既存の制御命令に接続した。[DateBranchesKeepDaysAndRecoverOnlySelectedErrors](../../executor/high_ir_test.cpp) は日付の上下限、型付き NULL、未選択時のエラー抑止、選択時の失敗と回復を AST に照合する。専用命令を使うため組込み ID の増減はない。
 

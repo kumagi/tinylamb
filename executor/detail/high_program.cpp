@@ -242,7 +242,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       const auto& in = expr->AsInExpression();
       const auto& set = in.CompiledSetPtr();
       if (InExpression::FastInDisabled()) return false;
-      if (null_literal(in.child_))
+      const bool static_null = null_literal(in.child_);
+      if (static_null)
         code.push_back({kNull});
       else if (!self(self, in.child_) || boolean(code.back()))
         return false;
@@ -256,7 +257,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         literals.push_back(std::bit_cast<int64_t>(&in));
         return true;
       }
-      if (LambScalar::SliceInput(domain)) return false;
+      if (domain == ValueType::kBytes || collated(code.back())) return false;
+      const auto original = probe;
       if (in.List().empty()) {
         code.push_back({kEmptyIn, probe});
         return true;
@@ -267,17 +269,24 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         if (code.size() > UINT32_MAX - 4) return false;
         const auto previous = static_cast<uint32_t>(code.size() - 1);
         if (i) {
-          code.push_back({kInProbe, probe, 0, {}, domain});
+          if (static_null)
+            code.push_back({kNull});
+          else
+            code.push_back({kInProbe, original, 0, {}, domain});
           probe = previous + 1;
         }
         const auto& candidate = in.List()[i];
         if (null_literal(candidate))
           code.push_back({kNull, 0, 0, {}, domain});
-        else if (!self(self, candidate) || boolean(code.back()))
+        else if (!self(self, candidate) || boolean(code.back()) ||
+                 collated(code.back()))
           return false;
+        // A syntactic NULL has no evaluation to share. Give each use its
+        // candidate's type, even after leading NULLs in the list.
+        if (static_null) code[probe].type = code.back().type;
         if (code.size() > UINT32_MAX - 2 ||
-            !LambScalar::BinaryResult(BinaryOperation::kEquals, domain,
-                                      code.back().type))
+            !LambScalar::BinaryResult(BinaryOperation::kEquals,
+                                      code[probe].type, code.back().type))
           return false;
         const auto rhs = static_cast<uint32_t>(code.size() - 1);
         code.push_back({kBinary, probe, rhs, BinaryOperation::kEquals});
