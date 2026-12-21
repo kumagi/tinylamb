@@ -6953,6 +6953,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         auto* bc = std::get_if<BatchExpression::Bytecode>(&binding);
         if (!bc) {
           outputs.clear();
+          compiled->tile_stage.reset();
           break;
         }
         outputs.emplace_back(std::move(*bc));
@@ -7326,7 +7327,7 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
           &out_desc, err_mask.data(), &arena, ActiveThreadEvaluationContext(),
           &first_err);
       if (rc != kTileBuiltinOk) {
-        return Status(TileResultToStatusCode(rc));
+        return !first_err.ok() ? first_err : Status(TileResultToStatusCode(rc));
       }
       for (const uint64_t w : err_mask) {
         if (w != 0) {
