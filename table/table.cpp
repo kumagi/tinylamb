@@ -3053,9 +3053,4 @@ Decoder& operator>>(Decoder& d, Table& t) {
   return TableInternal::DecodeTail(d, t);
 }
 
-Decoder& DecodeLegacyTable(Decoder& d, Table& t) {
-  DecodeLegacySchema(d, t.schema_);
-  return TableInternal::DecodeTail(d, t);
-}
-
 }  // namespace tinylamb

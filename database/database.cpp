@@ -1197,21 +1197,12 @@ bool Deserialize(std::string_view from, Deserializable* dst) {
 }
 
 bool Deserialize(std::string_view from, Table* dst) {
-  const auto decode = [&](bool legacy) {
-    Table decoded;
-    if (!RunDecoder(from, [&](Decoder& ext) {
-          if (legacy) {
-            DecodeLegacyTable(ext, decoded);
-          } else {
-            ext >> decoded;
-          }
-        })) {
-      return false;
-    }
-    *dst = std::move(decoded);
-    return true;
-  };
-  return decode(/*legacy=*/false) || decode(/*legacy=*/true);
+  Table decoded;
+  if (!RunDecoder(from, [&](Decoder& ext) { ext >> decoded; })) {
+    return false;
+  }
+  *dst = std::move(decoded);
+  return true;
 }
 
 std::string StatisticsSubkeyPrefix(std::string_view table) {

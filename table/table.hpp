@@ -337,7 +337,6 @@ class Table {
 
   friend Encoder& operator<<(Encoder& e, const Table& t);
   friend Decoder& operator>>(Decoder& d, Table& t);
-  friend Decoder& DecodeLegacyTable(Decoder& d, Table& t);
   friend std::ostream& operator<<(std::ostream& o, const Table& t);
   bool operator==(const Table& rhs) const;
   [[nodiscard]] const Index& GetIndex(size_t offset) const {
