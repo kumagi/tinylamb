@@ -96,9 +96,9 @@
 
 ### W1.1 の先行検証　前方解析の失効
 
-[incremental_rows](../../lean/TinylambOpt/Execution/LambDomain.lean) は、依存先がすべて先行し、失効が全利用先へ伝わり、未変更の命令が同じ規則と入力情報を使うなら、再利用と再計算を混ぜた結果が全件再計算と一致することを示す。依存情報には入力から参照する統計も含める。この証明は C++ の失効範囲の実装を前提とする。[HighProgramTest](../../executor/high_ir_test.cpp) の `IncrementalRowsJoinPendingChangesAtSharedUsers` と `ForwardAndBackwardShrinksCommitOneRevision` で、複数回の付け替え、共有辺、変更拒否、R3 と R7 の同時適用について全件再計算との一致と再計算数を比較する。
+[incremental_rows](../../lean/TinylambOpt/Execution/LambDomain.lean) は、依存先がすべて先行し、失効が全利用先へ伝わり、未変更の命令が同じ規則と入力情報を使うなら、再利用と再計算を混ぜた結果が全件再計算と一致することを示す。依存情報には入力から参照する統計も含める。この証明は C++ の失効範囲の実装を前提とする。[HighProgramTest](../../executor/high_ir_test.cpp) の `IncrementalRowsJoinPendingChangesAtSharedUsers` と `ForwardAndBackwardShrinksCommitOneRevision` で、複数回の付け替え、共有辺、変更拒否、R3 と R7b（旧 R7）の同時適用について全件再計算との一致と再計算数を比較する。
 
-### R4 の最大 1 行の入力
+### R4a（旧 R4）の最大 1 行の入力
 
 [sort_at_most_one と keep_first_at_most_one](../../lean/TinylambOpt/Execution/DistinctOnTop1.lean) は長さ 0 または 1 のリストで、並べ替えと正規化キーごとの初出の選択が入力と一致することを証明する。比較には反射性を含む正しい等値判定が必要である。キー評価の成功、上限、先行する観測可能な評価の維持、OFFSET と LIMIT の条件は [C++ の適用判定](73-execution-contract.md) に残る。Lean の全体検証は 16,281 宣言を監査し、226 モジュールの静的検査と 4 件の試験を通過した。
 
@@ -108,7 +108,7 @@
 
 退避時の入力位置の復元は [OocDistinctSink](../../executor/detail/pipeline/ooc_sort_distinct_sink.cpp)、キーの照合と共有境界の判定は [AnalyzeOrder](../../executor/detail/high_program.cpp) の責務である。SQL の NULL・照合・比較の正規化と C++ の実装自体は定理の前提に残る。[OrderedDistinctKeepsItsPrefixAcrossSpill](../../executor/high_ir_test.cpp) は通常と強制退避の実行を検査する。Lean 全体検証は 16,277 宣言の監査、226 モジュールの静的検査とスクリプト試験 4 件を通過した。PaxChunk の未参照 Goal 100 件は別途残る。
 
-### R3 と R7 の合成
+### R3 と R7b（旧 R7）の合成
 
 [prior_gt_implies_weaker と prior_gt_disjoint_lt](../../lean/TinylambOpt/Optimizer/AvgMinMaxHavingDistinct.lean) は、先行する `x > lo` を通った NULL 許容整数に対し、弱い下限の成立と `hi ≤ lo + 1` のときの `x < hi` の不成立を示す。後者は先行エラーも保存する。数学的整数と純粋な比較を仮定する。全比較方向、機械整数への変換、型と効果の検査は証明の範囲外。[OnlyAcceptedIntegerBoundsCanEliminateLaterFilters](../../executor/high_ir_test.cpp) で端点、異なる型・列、NULL、入力変更を検査する。
 

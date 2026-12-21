@@ -55,7 +55,7 @@ Cascades が物理プランを選び、LambIR がその実現方法を決める�
 | [74-lambir.md](74-lambir.md) | **LambIR（設計案）**。上位の IR を HighProgram を土台にした 1 層にまとめ、関係・ステージ・圧縮列を同じ IR の命令の種類として持つ。行対応と MVCC 可視性、状態の公開、編集と分析の無効化、見積もり、キャッシュと実行の寿命、実行中の再最適化と JIT フック（4.12、4.13）、物理特性と CPU キャッシュを考慮した計画（4.14〜4.17）、書き込みと並列ハッシュ構築（4.18〜4.20）、LLVM IR の直接生成・スカラー式の完全対応・圧縮列の 2 段境界・ウォーム実行基盤とブロッキング演算高速化（6.1〜6.7）、分野別の完了条件（10〜10.4）、決定事項と今後の評価（11） |
 | [75-distributed.md](75-distributed.md) | **分散実行（設計案）**。S3 上の不変データを対象に、スピルと交換で共通の論理区画、ステージごとの台数選択、1 台での完遂、プールのスケジューラ、断片の再実行、移行順序、TPC-DS SF10000 の試算 |
 | [76-lambir-proposal.md](76-lambir-proposal.md) | 単機 OOC と HTAP の設計レビュー記録 |
-| [77-optimization-rules.md](77-optimization-rules.md) | 共有解析、上流 3 規則と LambIR 48 規則、停止条件 |
+| [77-optimization-rules.md](77-optimization-rules.md) | 共有解析、上流 3 規則と LambIR 86 原子規則（維持 38・分割 24・新規 24、7 直交軸・6 フェーズ）、停止条件 |
 | [78-verification.md](78-verification.md) | Lean・TLA+、差分試験、LLVM IR と性能の確認 |
 | [79-lambir-roadmap.md](79-lambir-roadmap.md) | **実装順と進捗**。Wave 0〜5 の依存関係、削除対象、完了条件 |
 | [80-low-spec-v0.1.md](80-low-spec-v0.1.md) | **旧案・実装記録**。汎用 Low IR は移植しない。現行の設計は [74 §6](74-lambir.md) を参照 |
@@ -119,6 +119,7 @@ Cascades が物理プランを選び、LambIR がその実現方法を決める�
 | 2026-12-20 | Cascades と LambIR は `executor/detail/` に置く `PhysicalFacts`・`AggregateCapabilities`・データ移動コスト式を共有し、分散の小表結合は `adaptive_exchange(broadcast \| shuffle)` で `D*` と同時に最終選択する。`SUM(INT64)` は途中 `Int128` 累積＋最終 `INT64` 範囲検査に統一する。分散では S3 メタデータ（`DirGroup` スライス記述子）の断片同梱、全体ソート用の `range(bounds)` 交換、連続区画塊での移管を入れる。バルク DML は書き込みシンクまで `DataChunk` のまま流して `Row` 変換を極力なくす。形式検証は `DomainId`・`Guard` を Lean、公開順序と分散の封印単位併合・リースを TLA+ で扱い、旧 68 方式の痕跡はコードと文書から段階的に消す | [74 §3、4.15、4.18、6.6、7、8、11.1](74-lambir.md)、[75 §3、4.2、4.4、4.5、7、9](75-distributed.md) |
 | 2026-12-20 | ウォーム実行（2 回目以降）で外部エンジンに対する構造的死角をなくす 6 項目を計画に組み込む: ①上流 Cascades の単一 `Memo` 統合（`EagerAggOverJoin`・`groupjoin`）と Neumann-Kemper 一般非相関化＋Magic Sets、②`ProcessMemoryBudget`（`kQuery`）配下のフォールト済み大判スラブ再利用プール（`ScopedReclaimHook` 回収）、③`TlcsFile` ウォーム狭幅キャッシュ・全型＋値域 1/2/4B パック対応 `TupleRowLayout`（Compressed Materialization）・`Decimal64`/`Decimal128` 固定小数点、④高 NDV 2 段 Radix Partitioned GroupAgg・JIT 正規化キー Radix Sort・Window Segment Tree＋単一区画内並列（50 §1 の「Proxy のまま」を更新）、⑤`StageWaveEnd` 全体バリア廃止と `kDone` 駆動の細粒度 Work-Stealing、⑥`StringSlice` 先頭 8B `i64` JIT 比較＋salt タグ・TLCS mmap／辞書からのゼロコピー文字列ピン留め・定数 `LIKE` の AVX2/NEON SIMD 走査 | [50 §0](50-pipeline-layer.md)、[74 §3、4.9、4.10、4.14、6.5、6.7、8、10、11.1](74-lambir.md)、[optimizer_improvements.md Phase 10](../optimizer_improvements.md) |
 | 2026-12-20 | 並列化は、別々のモーセル、行のタイル、非同期の境界の順に使う。非同期の境界は I/O など待つ資源や並列度が違う箇所に限り、スレッドを段階に固定せず、容量を限ったキューと共通の Work-Stealing で動かす。列・式ごとの分割は実測で必要になるまで実装しない | [74 §4.10](74-lambir.md) |
+| 2026-12-21 | [77](77-optimization-rules.md) を 48 規則から 86 原子規則（維持 38・10 規則の分割 24・新規 24、ID 再利用ゼロ・親 10 ID 永久予約、7 直交軸・6 フェーズ）へ改訂。Wave A（`56b4afab`）実測を受け、W2.2 残余 152 組込みの個別移植を一時停止して Step 0–2 を前倒しし、残余は汎用タイル ABI `call_builtin`（`M4`）で一括収容する。`U3` の時刻・期間は 9 桁 ns（16 B/8 B）と 24 B `IntervalValue` を維持、`K5b` を `E10` より先行、セッション内 `CeFeedbackCache` を正式採用 | [77](77-optimization-rules.md)、[79](79-lambir-roadmap.md)、[74 §4.12](74-lambir.md) |
 
 ## 未決・実測待ち
 
