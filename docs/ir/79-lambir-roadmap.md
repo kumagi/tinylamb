@@ -142,7 +142,7 @@
 
 **W2.3 の述語を返す分岐**。CASE・IF と NULL・エラー回復の合流で、述語の結果と整数値を区別した。[PredicateBranchesKeepUnknownAndMaskCheckedErrors](../../executor/high_ir_test.cpp) は UNKNOWN、FALSE、除算系のエラー、非選択枝を照合し、合流時に述語の印を失った命令を拒否する。
 
-**W2.3 の論理演算**。AND・OR に直接渡す符号付き整数列を [厳密な真偽値検査](73-execution-contract.md) に束縛する。[通常評価とワーカー複製](../../executor/executor_extra_test.cpp) で左右 25 組の選択と回復を照合し、[LLVM カーネル](../../expression/jit_test.cpp) で不正値を持つ非選択枝と有効な失敗を区別する。
+**W2.3 の論理演算**。XOR では両辺の評価後に値を検査する。AND・OR に直接渡す符号付き整数列を [厳密な真偽値検査](73-execution-contract.md) に束縛する。[通常評価とワーカー複製](../../executor/executor_extra_test.cpp) で左右 25 組の選択と回復を照合し、[LLVM カーネル](../../expression/jit_test.cpp) で不正値を持つ非選択枝と有効な失敗を区別する。
 
 **W2.3 の単独列**。[単一の入力命令](../../expression/lamb_scalar.hpp) を独立したバッチ式の出力にできるようにした。[SingleInputRootsFollowTheSelectedRowDomain と InputStagePromotionStaysLocalAndReadsSelectedRows](../../executor/high_ir_test.cpp) で INT64・DOUBLE・DATE・STRING・BYTES・NUMERIC の選択順と、ワーカーごとの LLVM 昇格を検査する。
 
@@ -192,6 +192,9 @@ STRING と BYTES の定数も既存のスライス結果の規約で出力する
 | `dda4e0de` 述語の合流と回復 | 7,011 | 100 | 3,592 | 10 |
 | `e59f9c9b` UPPER・LOWER | 7,013 | 101 | 3,316 | 12 |
 | `9b8b446c` 同一型 CAST | 7,014 | 122 | 5,024 | 15 |
+| `2b2b46ec` XOR と `775dd616` 型なし NULL の算術 | 7,016 | 99 | 3,408 | 18 |
+
+`2b2b46ec` では [XOR の検査順](78-verification.md) を Lean に追加し 16,274 宣言を監査した。`775dd616` で [型なし NULL の算術](../../executor/high_ir_test.cpp) を含む対象試験は LLVM 有効で 462 件成功、無効で 369 件成功・93 件スキップ。
 
 `9b8b446c` の対象試験は LLVM 有効で 460 件成功、無効で 367 件成功・93 件スキップ。6 種類の lint はすべて成功。
 
