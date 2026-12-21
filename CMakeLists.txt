@@ -1495,6 +1495,7 @@ endif()
 add_simple_test(server/postgres_protocol_test.cpp LIBS tinylamb::postgres_server)
 add_simple_test(server/postgres_server_test.cpp LIBS tinylamb::postgres_server)
 add_simple_test(benchmark/tpcc_workload_test.cpp LIBS tinylamb::tpcc)
+add_simple_test(benchmark/tpch_standard_test.cpp)
 
 # Coverage-focused tests.
 add_simple_test(benchmark/tpcc_workload_extra_test.cpp LIBS tinylamb::tpcc)

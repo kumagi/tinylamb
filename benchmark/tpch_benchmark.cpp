@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "benchmark/tpch_queries.hpp"
+#include "benchmark/tpch_standard_queries.hpp"
 #include "common/constants.hpp"
 #include "common/digest.hpp"
 #include "common/platform/process.hpp"
@@ -156,6 +157,7 @@ struct Options {
   bool reuse_database{false};
   bool generate_only{false};
   bool load_only{false};
+  bool standard_tpch{false};
 };
 
 void Usage(std::ostream& output, std::string_view program) {
@@ -170,6 +172,8 @@ void Usage(std::ostream& output, std::string_view program) {
       << "  --load-workers N   parallel table loaders (default: min(#tables, "
          "hardware concurrency))\n"
       << "  --query N          run only query 1..22\n"
+      << "  --standard-tpch    use standard PK/FK/NOT NULL DDL and unmodified "
+         "Q19/Q20/Q21\n"
       << "  --generate-only    stop after DBGEN and cardinality validation\n"
       << "  --load-only        stop after loading all eight tables\n"
       << "  --reuse-database   query an already loaded benchmark database\n"
@@ -233,6 +237,10 @@ ParseStatus ParseOptions(int argc, char** argv, Options* options,
     }
     if (argument == "--load-only") {
       options->load_only = true;
+      continue;
+    }
+    if (argument == "--standard-tpch") {
+      options->standard_tpch = true;
       continue;
     }
     const bool known_value_option =
@@ -684,10 +692,14 @@ bool RunSql(tinylamb::Database& database, tinylamb::TransactionContext& context,
   return true;
 }
 
-bool CreateSchema(tinylamb::Database& database, std::string* error) {
+bool CreateSchema(tinylamb::Database& database, bool standard_tpch,
+                  std::string* error) {
+  static_assert(tinylamb::kTpchStandardDdl.size() == 8);
   tinylamb::TransactionContext context = database.BeginContext();
-  for (const TableSpec& table : Tables()) {
-    if (!RunSql(database, context, table.ddl, error)) {
+  for (size_t i = 0; i < Tables().size(); ++i) {
+    const std::string_view ddl =
+        standard_tpch ? tinylamb::kTpchStandardDdl[i] : Tables()[i].ddl;
+    if (!RunSql(database, context, ddl, error)) {
       const tinylamb::Status abort_status = context.Abort();
       static_cast<void>(abort_status);
       return false;
@@ -1057,6 +1069,23 @@ bool ValidateReusedDatabase(tinylamb::Database& database,
   for (size_t i = 0; i < Tables().size(); ++i) {
     const TableSpec& spec = Tables()[i];
     const std::string table_name(spec.name);
+    tinylamb::StatusOr<tinylamb::Table> table_or =
+        database.GetTable(context, spec.name);
+    if (!table_or.HasValue()) {
+      *error = "reused database validation failed for table '" + table_name +
+               "': " + table_or.GetStatus().GetMessage();
+      return abort_validation();
+    }
+    const bool has_not_null =
+        table_or.Value().GetSchema().ColumnCount() > 0 &&
+        table_or.Value().GetSchema().GetColumn(0).IsNotNull();
+    if (has_not_null != options.standard_tpch) {
+      *error = "reused database schema for table '" + table_name +
+               "' does not match " +
+               (options.standard_tpch ? "--standard-tpch" : "default") +
+               " variant";
+      return abort_validation();
+    }
     const std::string sql = "SELECT COUNT(*) FROM " + table_name + ";";
     tinylamb::StatusOr<tinylamb::QueryResult> result =
         engine.Execute(context, sql);
@@ -1137,12 +1166,15 @@ bool AnalyzeAllTables(tinylamb::Database& database, std::string* error) {
 }
 
 bool RunQuery(tinylamb::Database& database, size_t query, double scale_factor,
-              QueryProfile* profile, std::string* error) {
+              bool standard_tpch, QueryProfile* profile, std::string* error) {
   tinylamb::TransactionContext context = database.BeginReadOnlyContext();
   tinylamb::SqlEngine engine(database);
+  const std::string sql =
+      standard_tpch ? tinylamb::TpchStandardQueryText(query - 1, scale_factor)
+                    : tinylamb::TpchBenchmarkQueryText(query - 1, scale_factor);
   const Clock::time_point begin = Clock::now();
-  tinylamb::StatusOr<tinylamb::QueryResult> result = engine.Execute(
-      context, tinylamb::TpchBenchmarkQueryText(query - 1, scale_factor));
+  tinylamb::StatusOr<tinylamb::QueryResult> result =
+      engine.Execute(context, sql);
   if (!result.HasValue()) {
     *error = "Q" + std::to_string(query) + ": " + engine.LastError();
     static_cast<void>(
@@ -1228,6 +1260,9 @@ int main(int argc, char** argv) {
                     ? "true"
                     : "false")
             << '\n';
+  if (options.standard_tpch) {
+    std::cout << "variant=standard\n";
+  }
 
   std::string error;
   const Clock::time_point generation_begin = Clock::now();
@@ -1301,7 +1336,7 @@ int main(int argc, char** argv) {
   }
   tinylamb::Database& database = *database_or_status.Value();
   if (!options.reuse_database) {
-    if (!CreateSchema(database, &error)) {
+    if (!CreateSchema(database, options.standard_tpch, &error)) {
       std::cerr << "schema initialization failed: " << error << '\n';
       return 1;
     }
@@ -1344,7 +1379,8 @@ int main(int argc, char** argv) {
   bool any_failed = false;
   for (size_t query = first_query; query <= last_query; ++query) {
     QueryProfile profile;
-    if (!RunQuery(database, query, options.scale_factor, &profile, &error)) {
+    if (!RunQuery(database, query, options.scale_factor, options.standard_tpch,
+                  &profile, &error)) {
       std::cerr << "query failed: " << error << '\n';
       any_failed = true;
       continue;
