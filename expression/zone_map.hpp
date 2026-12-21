@@ -46,6 +46,17 @@ class ZoneMap {
   [[nodiscard]] const std::optional<Value>& Maximum() const { return maximum_; }
   [[nodiscard]] size_t NullCount() const { return null_count_; }
   [[nodiscard]] size_t ValueCount() const { return value_count_; }
+  // True when a DOUBLE NaN was observed or the envelope was invalidated.
+  [[nodiscard]] bool HasNan() const noexcept { return has_nan_; }
+  // True iff at least one row was observed, the envelope has not been
+  // invalidated by mixed types or reversed bounds, and either no non-NULL
+  // value was seen or [minimum_, maximum_] holds the scalar envelope
+  // (excluding DOUBLE NaN, which callers must inspect via HasNan()).
+  [[nodiscard]] bool EnvelopeTrusted() const noexcept {
+    return initialized_ && !envelope_untrusted_ &&
+           (value_count_ == 0 ||
+            (minimum_.has_value() && maximum_.has_value()));
+  }
 
  private:
   void InvalidateEnvelope();
