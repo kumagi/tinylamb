@@ -1992,6 +1992,22 @@ E R_RegexPrefix(const E& expr) {
              ? Bin(in, BO::kLike, Lit(Value(prefix + "%")))
              : E{};
 }
+E R_LikeMatchAll(const E& expr) {
+  const auto& bin = AsBin(expr);
+  if (bin.Op() != BO::kLike || !bin.Left() || !IsConst(bin.Right())) {
+    return {};
+  }
+  const Value& pat = CVal(bin.Right());
+  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
+      !IsPlainStr(bin.Left()) || IsConst(bin.Left())) {
+    return {};
+  }
+  const std::string_view sv = pat.value.varchar_value;
+  if (sv.empty() || !std::ranges::all_of(sv, [](char c) { return c == '%'; })) {
+    return {};
+  }
+  return Un(bin.Left(), UO::kIsNotNull);
+}
 E R_StartsWithToLike(const E& expr) {
   const auto& fn = AsFn(expr);
   if (AsciiToLower(fn.FuncName()) != "starts_with" || fn.Args().size() != 2 ||
@@ -2410,6 +2426,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("predicate_pushdown_case", Any(), R_PushCase);
     a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true,
        true);
+    a1("like_match_all_to_is_not_null", lc(BO::kLike, "pattern"),
+       R_LikeMatchAll, false, true);
     a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
     a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
     a1("deterministic_function_cse", Any(), R_DetCse);

@@ -4411,6 +4411,21 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
                       ConstantValueExp(Value(std::string("a%b")))});
   const Expression rewritten_wild = rewriter.Rewrite(sw_wild);
   EXPECT_EQ(rewritten_wild->Type(), TypeTag::kFunctionCallExp);
+
+  // Predicate-only: col LIKE '%' -> col IS NOT NULL in predicate context,
+  // but preserved in value context (3VL NULL != FALSE).
+  const Expression like_all = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t", "s")), BinaryOperation::kLike,
+      ConstantValueExp(Value(std::string("%"))));
+  const Expression pred_rw = rewriter.Rewrite(like_all);
+  ASSERT_EQ(pred_rw->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(pred_rw->AsUnaryExpression().Op(), UnaryOperation::kIsNotNull);
+
+  ExpressionRewriter val_rewriter(ExpressionRuleSet::DefaultValueContext());
+  val_rewriter.set_schema(&schema);
+  const Expression val_rw = val_rewriter.Rewrite(like_all);
+  ASSERT_EQ(val_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(val_rw->AsBinaryExpression().Op(), BinaryOperation::kLike);
 }
 
 }  // namespace tinylamb

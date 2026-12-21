@@ -132,7 +132,10 @@ void ZoneMap::AddDoubleRange(double mn, double mx, bool has_bounds,
   if (saw_nan) {
     has_nan_ = true;
   }
-  if (!has_bounds) {
+  if (!has_bounds || std::isnan(mn) || std::isnan(mx)) {
+    if (std::isnan(mn) || std::isnan(mx)) {
+      has_nan_ = true;
+    }
     initialized_ = true;
     value_count_ += count;
     return;
