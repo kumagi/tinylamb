@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+#include "expression/tile_builtin.hpp"
+
 namespace tinylamb {
 namespace {
 
@@ -36,6 +38,25 @@ namespace {
 
 [[nodiscard]] size_t RootCount(const LambScalar& program) noexcept {
   return program.outputs.empty() ? 1U : program.outputs.size();
+}
+
+void EmitCallTileOps(const LambScalar& frame, uint32_t domain,
+                     ErrorRegime regime, std::vector<StageProgram::Op>& ops) {
+  for (size_t i = 0; i < frame.code.size(); ++i) {
+    const LambScalar::Inst& inst = frame.code[i];
+    if (inst.kind != LambScalar::Kind::kCallBuiltin ||
+        frame.IsInlineBuiltin(i) || !SupportsTileBuiltin(inst.builtin)) {
+      continue;
+    }
+    ops.push_back(StageProgram::Op{
+        .kind = StageProgram::OpKind::kCallTile,
+        .regime = regime,
+        .domain_in = domain,
+        .domain_out = domain,
+        .scalar_id = static_cast<uint32_t>(inst.builtin),
+        .aux = inst.arity,
+    });
+  }
 }
 
 [[nodiscard]] bool ValidCutReason(StageProgram::CutReason reason) noexcept {
@@ -106,6 +127,7 @@ StageProgram StageProgram::Build(const LambScalar* filter,
   bool can_sink = true;
   if (filter != nullptr) {
     can_sink = can_sink && filter->CanSinkErrors();
+    EmitCallTileOps(*filter, cur_domain, regime, stage.ops);
     const uint32_t next_domain = static_cast<uint32_t>(stage.domains.size());
     stage.domains.push_back(
         Domain{cur_domain, DomainKind::kSubset, LambScalar::kRootMask});
@@ -137,6 +159,9 @@ StageProgram StageProgram::Build(const LambScalar* filter,
         .scalar_id = frame_base + static_cast<uint32_t>(i),
         .aux = roots,
     });
+    if (proj != nullptr) {
+      EmitCallTileOps(*proj, cur_domain, regime, stage.ops);
+    }
   }
 
   const auto mode = can_sink ? BarrierMode::kPostLoop : BarrierMode::kPerLane;
@@ -197,6 +222,13 @@ bool StageProgram::Valid() const noexcept {
           return false;
         total_roots += op.aux;
         saw_project = true;
+        break;
+      case OpKind::kCallTile:
+        if (saw_barrier || op.domain_in != cur_domain ||
+            op.domain_out != cur_domain ||
+            !SupportsTileBuiltin(static_cast<ScalarFunctionId>(op.scalar_id)) ||
+            op.aux > UINT8_MAX)
+          return false;
         break;
       case OpKind::kErrorBarrier:
         if (op.domain_in != cur_domain || op.domain_out != cur_domain ||
@@ -303,6 +335,7 @@ std::string StageProgram::Explain() const {
   size_t scans = 0;
   size_t filters = 0;
   size_t projects = 0;
+  size_t call_tiles = 0;
   size_t roots = 0;
   ErrorRegime regime = ErrorRegime::kStrict;
   for (const Op& op : ops) {
@@ -316,6 +349,9 @@ std::string StageProgram::Explain() const {
       case OpKind::kProject:
         ++projects;
         roots += op.aux;
+        break;
+      case OpKind::kCallTile:
+        ++call_tiles;
         break;
       case OpKind::kErrorBarrier:
         regime = op.regime;
@@ -333,6 +369,10 @@ std::string StageProgram::Explain() const {
   if (projects > 0) {
     out += ",project=";
     out += std::to_string(roots);
+  }
+  if (call_tiles > 0) {
+    out += ",call_tile=";
+    out += std::to_string(call_tiles);
   }
   if (!passthrough.empty()) {
     out += ",pass=";

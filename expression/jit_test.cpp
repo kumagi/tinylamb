@@ -52,6 +52,7 @@
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/stage_program.hpp"
+#include "expression/tile_builtin.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/zone_map.hpp"
 #include "gtest/gtest.h"
@@ -11002,6 +11003,144 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
     const LambScalar::Input add_ins[] = {{is.data(), nm.data()},
                                          {is.data(), nullptr}};
     check_pair(add_stage, add_ins, is.size());
+  }
+}
+
+TEST(JitTest, M4CallTileOrcIrActiveMaskAndFatal) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using SF = ScalarFunctionId;
+  IrDumpCapture dump;
+
+  // Dedicated control builtins stay on dedicated IR ops, not kCallTile.
+  for (const TileBuiltinInfo& info : TileBuiltinRegistry::Entries()) {
+    if (info.kind == TileBuiltinKind::kDedicatedControl) {
+      EXPECT_FALSE(JitInt64Kernels::CompileCallTile(info.id, 1, false));
+    }
+  }
+  EXPECT_FALSE(JitInt64Kernels::CompileCallTile(SF::kUnknown, 0, false));
+  EXPECT_FALSE(JitInt64Kernels::CompileCallTile(SF::kDateAdd, 1, false));
+
+  // Verify non-spec and with-spec ORC stubs emit zero inttoptr and preserve
+  // nounwind/willreturn attributes.
+  auto k_err = JitInt64Kernels::CompileCallTile(SF::kError, 1, false);
+  auto k_rand = JitInt64Kernels::CompileCallTile(SF::kRand, 0, false);
+  auto k_date_add = JitInt64Kernels::CompileCallTile(SF::kDateAdd, 1, true);
+  ASSERT_TRUE(k_err);
+  ASSERT_TRUE(k_rand);
+  ASSERT_TRUE(k_date_add);
+
+  bool saw_no_spec = false;
+  bool saw_with_spec = false;
+  for (const auto& pre : dump.ReadMatching("tinylamb_call_tile-", ".pre.ll")) {
+    ExpectCommonIrInvariants(pre, "call_tile.pre");
+    if (pre.find("@TinylambCallBuiltinTile(") != std::string::npos) {
+      const auto decl = ExtractIrDeclare(pre, "TinylambCallBuiltinTile");
+      const auto attrs = ExtractAttrGroup(pre, decl);
+      EXPECT_NE(attrs.find("nounwind"), std::string::npos) << attrs;
+      EXPECT_NE(attrs.find("willreturn"), std::string::npos) << attrs;
+      saw_no_spec = true;
+    }
+    if (pre.find("@TinylambCallBuiltinTileWithSpec(") != std::string::npos) {
+      const auto decl =
+          ExtractIrDeclare(pre, "TinylambCallBuiltinTileWithSpec");
+      const auto attrs = ExtractAttrGroup(pre, decl);
+      EXPECT_NE(attrs.find("nounwind"), std::string::npos) << attrs;
+      EXPECT_NE(attrs.find("willreturn"), std::string::npos) << attrs;
+      saw_with_spec = true;
+    }
+  }
+  EXPECT_TRUE(saw_no_spec);
+  EXPECT_TRUE(saw_with_spec);
+
+  // active_mask == 0 never evaluates ERROR() or RAND().
+  {
+    const StringSlice msg = StringSlice::MakeInline("boom");
+    const TileColView arg{.data = &msg,
+                          .null_bitmap = nullptr,
+                          .type = ValueType::kVarChar,
+                          .encoding = TileColEncoding::kStringSlice};
+    int64_t out_val = 77;
+    uint64_t out_null = 0;
+    uint64_t err_mask = ~uint64_t{0};
+    TileColOut out{.data = &out_val,
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kInt64,
+                   .encoding = TileColEncoding::kInt64};
+    uint64_t active = 0;
+    EXPECT_EQ(k_err->RunCallTile(&arg, 1, &active, 1, &out, &err_mask),
+              kTileBuiltinOk);
+    EXPECT_EQ(err_mask, 0U);
+    EXPECT_EQ(out_null & 1U, 1U);
+
+    double r_out = -1.0;
+    uint64_t r_null = 0;
+    uint64_t r_err = ~uint64_t{0};
+    TileColOut rout{.data = &r_out,
+                    .null_bitmap = &r_null,
+                    .type = ValueType::kDouble,
+                    .encoding = TileColEncoding::kDouble};
+    EXPECT_EQ(k_rand->RunCallTile(nullptr, 0, &active, 1, &rout, &r_err),
+              kTileBuiltinOk);
+    EXPECT_EQ(r_err, 0U);
+    EXPECT_EQ(r_null & 1U, 1U);
+    EXPECT_DOUBLE_EQ(r_out, 0.0);
+  }
+
+  // Active row ERROR() records SQL error in err_mask (returns ok).
+  {
+    const StringSlice msgs[2] = {StringSlice::MakeInline("a"),
+                                 StringSlice::MakeInline("boom")};
+    const TileColView arg{.data = msgs,
+                          .null_bitmap = nullptr,
+                          .type = ValueType::kVarChar,
+                          .encoding = TileColEncoding::kStringSlice};
+    int64_t out_vals[2] = {1, 2};
+    uint64_t out_null = 0;
+    uint64_t err_mask = 0;
+    TileColOut out{.data = out_vals,
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kInt64,
+                   .encoding = TileColEncoding::kInt64};
+    uint64_t active = 0b10U;
+    EXPECT_EQ(k_err->RunCallTile(&arg, 1, &active, 2, &out, &err_mask),
+              kTileBuiltinOk);
+    EXPECT_EQ(err_mask, 0b10U);
+    EXPECT_EQ(out_null, 0b11U);
+  }
+
+  // With-spec DATE_ADD executes via ORC stub; missing spec returns fatal rc
+  // directly without setting err_mask.
+  {
+    const int64_t days[2] = {0, 10};
+    const TileColView arg{.data = days,
+                          .null_bitmap = nullptr,
+                          .type = ValueType::kDate,
+                          .encoding = TileColEncoding::kInt64};
+    int64_t out_days[2] = {};
+    uint64_t out_null = 0;
+    uint64_t err_mask = 0;
+    TileColOut out{.data = out_days,
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kDate,
+                   .encoding = TileColEncoding::kInt64};
+    const TileBuiltinSpec spec{.interval_unit = "day",
+                               .interval_amount = 3,
+                               .flags = kTileSpecConstInterval};
+    Status first_err;
+    EXPECT_EQ(k_date_add->RunCallTile(&arg, 1, nullptr, 2, &out, &err_mask,
+                                      nullptr, nullptr, &spec, &first_err),
+              kTileBuiltinOk);
+    EXPECT_EQ(err_mask, 0U);
+    EXPECT_EQ(out_null, 0U);
+    EXPECT_EQ(out_days[0], 3);
+    EXPECT_EQ(out_days[1], 13);
+
+    err_mask = 0;
+    const uint32_t bad_rc =
+        k_date_add->RunCallTile(&arg, 1, nullptr, 2, &out, &err_mask, nullptr,
+                                nullptr, nullptr, &first_err);
+    EXPECT_EQ(TileResultToStatusCode(bad_rc), StatusCode::kInvalidArgument);
+    EXPECT_EQ(err_mask, 0U);
   }
 }
 

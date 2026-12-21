@@ -1029,5 +1029,58 @@ TEST(StageOptTest, L5aCacheAwareTileSizingAndK5bClamp) {
   EXPECT_FALSE(bad_k5b.Valid());
 }
 
+TEST(StageOptTest, KCallTileValidationExplainAndCut4Boundary) {
+  const LambScalar filter_err{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       {Kind::kBinary, 3, 2, Op::kGreaterThan}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  const LambScalar proj_upper{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kVarChar,
+        {},
+        ScalarFunctionId::kUpper,
+        1}},
+  };
+  const LambScalar* projs[] = {&proj_upper};
+  const size_t cols[] = {0};
+
+  StageProgram sp = StageProgram::Build(&filter_err, projs, cols);
+
+  ASSERT_TRUE(sp.Valid());
+  ASSERT_FALSE(sp.CanSinkErrors());
+  EXPECT_NE(sp.Explain().find("call_tile=1"), std::string::npos);
+  const LambScalar* frames[] = {&filter_err, &proj_upper};
+  PlanStageRegions(sp, frames);
+  ASSERT_EQ(sp.regions.size(), 2U);
+  EXPECT_EQ(sp.regions[1].entry_cut, Cut::kExternalOrBarrier);
+
+  StageProgram bad_control = sp;
+  for (auto& op : bad_control.ops) {
+    if (op.kind == StageProgram::OpKind::kCallTile) {
+      op.scalar_id = static_cast<uint32_t>(ScalarFunctionId::kIf);
+    }
+  }
+  EXPECT_FALSE(bad_control.Valid());
+
+  StageProgram bad_unknown = sp;
+  for (auto& op : bad_unknown.ops) {
+    if (op.kind == StageProgram::OpKind::kCallTile) {
+      op.scalar_id = static_cast<uint32_t>(ScalarFunctionId::kUnknown);
+    }
+  }
+  EXPECT_FALSE(bad_unknown.Valid());
+}
+
 }  // namespace
 }  // namespace tinylamb

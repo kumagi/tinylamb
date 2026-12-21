@@ -1509,12 +1509,20 @@ void PlanStageRegions(StageProgram& stage,
   std::vector<FrameCost> costs(n);
   for (size_t i = 0; i < n; ++i) {
     const StageProgram::Op& op = stage.ops[i];
-    const LambScalar* frame = frame_at(op);
-    const StageOptResult* precomputed =
-        (frame != nullptr && op.scalar_id < options.frame_analyses.size())
-            ? &options.frame_analyses[op.scalar_id]
-            : nullptr;
-    costs[i] = EstimateFrameCost(frame, options.guards, op.regime, precomputed);
+    if (op.kind == StageProgram::OpKind::kCallTile) {
+      costs[i].external = true;
+      costs[i].may_error = true;
+      costs[i].heavy = true;
+      costs[i].icache_bytes += 96;
+    } else {
+      const LambScalar* frame = frame_at(op);
+      const StageOptResult* precomputed =
+          (frame != nullptr && op.scalar_id < options.frame_analyses.size())
+              ? &options.frame_analyses[op.scalar_id]
+              : nullptr;
+      costs[i] =
+          EstimateFrameCost(frame, options.guards, op.regime, precomputed);
+    }
     const StageOpPlanHint h = hint_at(i);
     costs[i].gprs += h.extra_live_gprs;
     costs[i].vecs += h.extra_live_vecs;
@@ -1562,7 +1570,8 @@ void PlanStageRegions(StageProgram& stage,
     const StageOpPlanHint h = hint_at(i);
     const FrameCost& c = costs[i];
     const bool is_compute = op.kind == StageProgram::OpKind::kFilter ||
-                            op.kind == StageProgram::OpKind::kProject;
+                            op.kind == StageProgram::OpKind::kProject ||
+                            op.kind == StageProgram::OpKind::kCallTile;
 
     // Never emit scan-only leading regions or split off the trailing barrier.
     if (reg_has_compute && is_compute) {
@@ -1604,8 +1613,14 @@ void PlanStageRegions(StageProgram& stage,
         cut = kExpand;
       }
       // Cut 4: external/arena call or irreversible sink after a may-error op,
-      // or a non-sinkable barrier crossing into a projection.
-      if (cut == kNone && reg_may_error &&
+      // or a non-sinkable barrier crossing into a projection. Keep a kProject
+      // grouped with the immediately-following kCallTile emitted for that same
+      // projection frame so we don't split a single external frame in two.
+      const bool same_external_project_call =
+          op.kind == StageProgram::OpKind::kCallTile && i > 0 &&
+          stage.ops[i - 1].kind == StageProgram::OpKind::kProject &&
+          costs[i - 1].external;
+      if (cut == kNone && reg_may_error && !same_external_project_call &&
           (c.external ||
            (!can_sink_stage && op.kind == StageProgram::OpKind::kProject))) {
         cut = kExternalOrBarrier;

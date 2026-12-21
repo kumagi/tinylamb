@@ -31,6 +31,8 @@ struct StageProgram {
                         // idx, aux = root count >= 1).
     kErrorBarrier = 3,  // Error-commit point before publication (aux =
                         // BarrierMode).
+    kCallTile = 4,      // Generic tile builtin ABI call on current domain
+                        // (scalar_id = ScalarFunctionId, aux = arity).
   };
 
   enum class BarrierMode : uint32_t {
