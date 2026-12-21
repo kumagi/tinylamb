@@ -282,7 +282,8 @@ Str EncodeTopNKeySignature(const TVec& keys, const std::vector<bool>& asc,
   rg::for_each(nf, [&](auto v) { sig.push_back(v ? (*v ? '1' : '0') : '?'); });
   return sig;
 }
-std::optional<size_t> ValidTotalLimit(const LE& e, bool is_topn) {
+std::optional<size_t> ValidTotalLimit(const Memo& m, const LE& e,
+                                      bool is_topn) {
   if (e.limit_count == 0 || e.prior_limit_offset != 0 ||
       (is_topn && e.with_ties) ||
       e.limit_offset > std::numeric_limits<size_t>::max() - e.limit_count) {
@@ -292,9 +293,9 @@ std::optional<size_t> ValidTotalLimit(const LE& e, bool is_topn) {
   const bool bad_topn =
       is_topn && (e.target_list.empty() ||
                   e.target_list.size() != e.sort_ascending.size() ||
-                  rg::any_of(e.target_list, [](const NE& k) {
+                  rg::any_of(e.target_list, [&](const NE& k) {
                     return !k.expression ||
-                           !SafeToReduceEvaluationCount(k.expression);
+                           !SafePlannerExpression(m, k.expression);
                   }));
   return (total == 0 || bad_topn) ? std::nullopt : std::optional(total);
 }
@@ -362,7 +363,7 @@ bool IsProvenOneToOneJoinSide(const Memo& m, GId pid, GId oid, const Str& prel,
 }
 template <bool IsTopN>
 void Push1To1(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  const auto total = ValidTotalLimit(expr, IsTopN);
+  const auto total = ValidTotalLimit(m, expr, IsTopN);
   const GId in_id = bd.at("input");
   constexpr SV in_pfx = IsTopN ? "topn_proven_join:" : "limit_proven_join:";
   constexpr SV s_pfx =
@@ -719,9 +720,12 @@ std::optional<Expression> RemapUnionExprToBranch(
   }
   const Expr& rep =
       branch_cols[static_cast<size_t>(it - union_col_names.begin())].expression;
-  return rep && (!require_safe_eval || SafeToReduceEvaluationCount(rep))
-             ? OptExpr(rep)
-             : std::nullopt;
+  const bool rep_safe =
+      rep &&
+      (rep->Type() == Tag::kColumnValue ||
+       (rep->Type() == Tag::kConstantValue && !ContainsParameterSlot(rep)) ||
+       (IsPureImmutableExpr(rep) && ExpressionCannotThrowForPlanner(rep)));
+  return rep && (!require_safe_eval || rep_safe) ? OptExpr(rep) : std::nullopt;
 }
 
 void EmitSelectionPushThroughAggregation(
@@ -886,18 +890,24 @@ void NoOpWinElim(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
     const auto& call = t.expression->AsWindowFunctionCallExpression();
     const Str fn = AsciiToUpper(call.function);
     const bool lead_lag = OneOf(SV(fn), "LEAD", "LAG");
+    const bool needs_order = OneOf(SV(fn), "RANK", "DENSE_RANK", "PERCENT_RANK",
+                                   "CUME_DIST", "LAG", "LEAD");
+    if (needs_order && call.order_by.empty()) {
+      return false;
+    }
     const bool safe_fn =
         OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK",
               "CUME_DIST", "COUNT", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE",
               "ANY_VALUE", "LOGICAL_AND", "LOGICAL_OR", "BIT_AND", "BIT_OR",
               "BIT_XOR") ||
-        (lead_lag && (call.args.size() == 1 ||
-                      (call.args.size() >= 2 && IsConst(call.args[1]) &&
-                       !ContainsParameterSlot(call.args[1]) &&
-                       (ValOf(call.args[1]).IsNull() ||
-                        (ValOf(call.args[1]).type == VT::kInt64 &&
-                         !ValOf(call.args[1]).IsUnsigned() &&
-                         ValOf(call.args[1]).value.int_value >= 0)))));
+        (lead_lag &&
+         (call.args.size() == 1 ||
+          (call.args.size() >= 2 && call.args.size() <= 3 &&
+           IsConst(call.args[1]) && !ContainsParameterSlot(call.args[1]) &&
+           !ValOf(call.args[1]).IsNull() &&
+           ValOf(call.args[1]).type == VT::kInt64 &&
+           !ValOf(call.args[1]).IsUnsigned() &&
+           ValOf(call.args[1]).value.int_value >= 0)));
     if (!safe_fn || !call.inner_order_by.empty() || call.inner_limit) {
       return false;
     }
@@ -908,7 +918,8 @@ void NoOpWinElim(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
       if (!fb.offset) {
         return true;
       }
-      if (!IsConst(fb.offset) || ContainsParameterSlot(fb.offset)) {
+      if (call.frame_unit != WindowFrameUnit::kRows || !IsConst(fb.offset) ||
+          ContainsParameterSlot(fb.offset)) {
         return false;
       }
       const Value& v = ValOf(fb.offset);
@@ -1841,7 +1852,7 @@ void DistEagerOverJoin(const Bindings& bd, Memo& m, GId g, const LE& /*expr*/) {
 }
 
 void TopNPushUnionAll(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  const auto total = ValidTotalLimit(expr, true);
+  const auto total = ValidTotalLimit(m, expr, true);
   if (!total) {
     return;
   }
@@ -2213,8 +2224,9 @@ void PushExtSelThruAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return rg::any_of(x->TouchedColumns(), [&](const Col& col) {
         return !col.schema.empty()
                    ? ColumnHasNonBinaryCollation(m, col)
-                   : (arels.size() == 1 &&
-                      ColumnHasNonBinaryCollation(m, Col(arels[0], col.name)));
+                   : rg::any_of(arels, [&](const auto& r) {
+                       return ColumnHasNonBinaryCollation(m, Col(r, col.name));
+                     });
       });
     };
     for (const Expr& c : conjs) {

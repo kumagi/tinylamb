@@ -544,7 +544,9 @@ void DisjointUnionAggBypass(const Bindings& bd, Memo& m, GId g,
         return x.operation == Op::kProjection &&
                x.target_list.size() == ucols->size();
       });
-      if (it == ex.end()) {
+      if (it == ex.end() || !rg::all_of(it->target_list, [](const NE& t) {
+            return t.expression && IsPureImmutableExpr(t.expression);
+          })) {
         return;
       }
       btgts.push_back(it->target_list);
@@ -732,9 +734,81 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return s == sk && (bb.schema == br || bb.schema.empty()) &&
              bb.name == gkc.name;
     };
+    std::optional<Schema> win_sc;
+    if (const auto sit = schemas.find(sr); sit != schemas.end()) {
+      const Column* src_col = nullptr;
+      if (IsCol(single->Child())) {
+        const Col& cc = ColOf(single->Child());
+        if (const auto bit = schemas.find(cc.schema.empty() ? br : cc.schema);
+            bit != schemas.end()) {
+          const int off = bit->second.Offset(Col("", cc.name));
+          if (off >= 0 &&
+              static_cast<size_t>(off) < bit->second.ColumnCount()) {
+            src_col = &bit->second.GetColumn(static_cast<size_t>(off));
+          }
+        }
+      }
+      std::optional<Column> agg_col;
+      switch (single->GetType()) {
+        case AT::kAvg:
+          if (src_col != nullptr) {
+            if (src_col->Type() == VT::kNumeric) {
+              agg_col.emplace(Col(br, out_name), VT::kNumeric);
+            } else if (OneOf(src_col->Type(), VT::kInt64, VT::kDouble)) {
+              agg_col.emplace(Col(br, out_name), VT::kDouble);
+            }
+          }
+          break;
+        case AT::kCount:
+          agg_col.emplace(Col(br, out_name), VT::kInt64);
+          break;
+        case AT::kSum:
+          if (src_col != nullptr &&
+              OneOf(src_col->Type(), VT::kInt64, VT::kDouble, VT::kNumeric)) {
+            Column sc(Col(br, out_name), src_col->Type());
+            if (src_col->IsUnsigned()) {
+              sc.SetUnsigned(true);
+            }
+            agg_col = std::move(sc);
+          }
+          break;
+        case AT::kMin:
+        case AT::kMax:
+          if (src_col != nullptr) {
+            agg_col = src_col->Projected(Col(br, out_name));
+          }
+          break;
+        default:
+          break;
+      }
+      if (agg_col.has_value()) {
+        std::vector<Column> cols;
+        cols.reserve(sit->second.ColumnCount() + 1);
+        for (size_t ci = 0; ci < sit->second.ColumnCount(); ++ci) {
+          Column c = sit->second.GetColumn(ci);
+          c.Name() = Col(sr, c.Name().name);
+          cols.push_back(std::move(c));
+        }
+        cols.push_back(std::move(*agg_col));
+        win_sc.emplace("", std::move(cols));
+      }
+    }
+    auto pred_safe = [&](const Expr& c) {
+      if (!c) {
+        return false;
+      }
+      if (SafePlannerExpression(m, c)) {
+        return true;
+      }
+      if (!win_sc.has_value() || !IsPureImmutableExpr(c)) {
+        return false;
+      }
+      const ScopedActiveRewriteSchema guard(&*win_sc);
+      return ExpressionCannotThrowForPlanner(c);
+    };
     auto add_pred = [&](const Expr& p) {
       return rg::all_of(SplitConjuncts(p), [&](const Expr& c) {
-        if (!c || !SafePlannerExpression(m, c)) {
+        if (!pred_safe(c)) {
           return false;
         }
         if (const auto eq = MatchColEq(c);

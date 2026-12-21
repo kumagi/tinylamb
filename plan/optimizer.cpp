@@ -1021,7 +1021,7 @@ Expr RewritePrefixLike(const Expr& e, const Schema& sc) {
       rg::any_of(
           text, [](char c) { return static_cast<unsigned char>(c) >= 0x80; }) ||
       (IsConst(b.Left()) && ValOf(b.Left()).IsCaseInsensitive()) ||
-      !SafeToReduceEvaluationCount(b.Left())) {
+      !SafeToReduceEvaluationCountWithSchema(b.Left(), sc)) {
     return e;
   }
   const std::string_view pfx = text.substr(0, text.size() - 1);
@@ -2433,6 +2433,7 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
                  cascades::LogicalExpression{
                      .operation = cascades::LogicalOperator::kDerivedPlan,
                      .derived_plan = children[ci],
+                     .output_schema = csc,
                  })
              .HasValue()) {
       return Status::kNotImplemented;

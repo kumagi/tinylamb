@@ -1113,10 +1113,26 @@ Expr CanonicalizeConjuncts(const Expr& pred) {
     }
     safe_prefix.push_back(c);
   }
-  if (!safe_prefix.empty() &&
-      (ConjunctionIsContradictory(safe_prefix) ||
-       rg::any_of(safe_prefix, ExpressionIsAlwaysFalse))) {
-    return ConstantValueExp(Value(false));
+  if (!safe_prefix.empty()) {
+    // When unsafe/volatile conjuncts follow, NULL does NOT short-circuit AND
+    // (NeedsBooleanRight returns true on NULL), so only a guaranteed non-null
+    // boolean FALSE may hide the tail; when the whole conjunction is safe,
+    // NULL-or-FALSE contradictions (e.g. x = 1 AND x = 2) also collapse.
+    const bool proven_false =
+        safe_prefix.size() == dedup.size()
+            ? (ConjunctionIsContradictory(safe_prefix) ||
+               rg::any_of(safe_prefix, ExpressionIsAlwaysFalse))
+            : rg::any_of(safe_prefix, [](const Expr& c) {
+                if (!c || !IsConst(c) || ContainsParameterSlot(c)) {
+                  return false;
+                }
+                const Value& v = ValOf(c);
+                return !v.IsNull() && v.type == VT::kInt64 && !v.IsUnsigned() &&
+                       v.value.int_value == 0;
+              });
+    if (proven_false) {
+      return ConstantValueExp(Value(false));
+    }
   }
   return CombineConjuncts(dedup);
 }
@@ -2340,7 +2356,8 @@ Expr SubstUnmatchedAggs(const Expr& e) {  // NOLINT(misc-no-recursion)
 
 bool PlannerCmpCompat(const Memo& m, const Col& col, const Value& v) {
   const auto ct = ResolveMemoColumnType(m, col);
-  if (v.type == VT::kStruct || (ct && *ct == VT::kStruct)) {
+  if (OneOf(v.type, VT::kStruct, VT::kArray) ||
+      (ct && OneOf(*ct, VT::kStruct, VT::kArray))) {
     return false;
   }
   if (!ct) {
@@ -2567,6 +2584,10 @@ bool GroupSubtreeHasVolatileOrSample(const Memo& m, GroupId root) {
     }
     for (const LE& ce : grp.expressions) {
       if (OneOf(ce.operation, LO::kSample, LO::kLimit, LO::kApply) ||
+          (ce.operation == LO::kTopN && !ce.with_ties) ||
+          (ce.operation == LO::kDerivedPlan &&
+           (!ce.derived_plan ||
+            ce.derived_plan->NodeKind() != PlanKind::kValues)) ||
           (HasPred(ce) && ContainsVolatileCall(*ce.predicate)) ||
           (ce.sample_size && ContainsVolatileCall(ce.sample_size)) ||
           (ce.sample_seed && *ce.sample_seed &&
@@ -2862,7 +2883,10 @@ void RuleSemiLeftRotate(const Bindings& b, Memo& m, GroupId g, const LE& e) {
 
 void RulePushFilterPastSetop(const Bindings& b, Memo& m, GroupId g,
                              const LE& e) {
-  if (!HasPred(e) || !SafePlannerExpression(m, *e.predicate)) {
+  // Check purity up front; error-safety is verified per branch after positional
+  // remapping so unqualified union output columns (ambiguous across branches in
+  // table_schemas_) resolve to their concrete branch column types.
+  if (!HasPred(e) || !IsPureImmutableExpr(*e.predicate)) {
     return;
   }
   auto br_outs = [&](const Group& br) -> std::optional<std::vector<NE>> {
@@ -2928,7 +2952,8 @@ void RulePushFilterPastSetop(const Bindings& b, Memo& m, GroupId g,
         bpreds.push_back(std::move(*rm));
       } else {
         const Group& cg = m.Get(c);
-        if (!rg::all_of(touched,
+        if (!SafePlannerExpression(m, *e.predicate) ||
+            !rg::all_of(touched,
                         [&](const Col& x) { return resolves(cg, x); })) {
           break;
         }
@@ -3194,8 +3219,9 @@ void RulePushSelThroughAgg(const Bindings& b, Memo& m, GroupId g, const LE& e) {
           return ColumnHasNonBinaryCollation(m, col);
         }
         const auto& rels = m.Get(agg.children[0]).relations;
-        return rels.size() == 1 &&
-               ColumnHasNonBinaryCollation(m, Col(rels[0], col.name));
+        return rg::any_of(rels, [&](const auto& r) {
+          return ColumnHasNonBinaryCollation(m, Col(r, col.name));
+        });
       });
     };
     std::vector<Expr> pushed, residual;
@@ -3920,8 +3946,9 @@ void RulePushSelThroughWindow(const Bindings& b, Memo& m, GroupId g,
             const bool non_bin =
                 !col.schema.empty()
                     ? ColumnHasNonBinaryCollation(m, col)
-                    : (wrels.size() == 1 &&
-                       ColumnHasNonBinaryCollation(m, Col(wrels[0], col.name)));
+                    : rg::any_of(wrels, [&](const auto& r) {
+                        return ColumnHasNonBinaryCollation(m, Col(r, col.name));
+                      });
             return !non_bin && !outs.contains(AsciiToLower(col.name)) &&
                    HasColRef(pcols, col);
           });
@@ -4243,7 +4270,8 @@ void RuleWindowHaloTopN(const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (col.schema.empty() && rels.size() == 1) {
             col.schema = rels[0];
           }
-          if (ResolveMemoColumnType(m, col) == VT::kDouble) {
+          const auto ct = ResolveMemoColumnType(m, col);
+          if (!ct || *ct == VT::kDouble) {
             continue;
           }
           const std::string cs = col.ToString();
@@ -4544,55 +4572,94 @@ const RuleSet& RuleSet::Default() {
             }
             if (!all_in_safe) {
               // Any volatile or potentially-throwing inner output may only be
-              // merged when forwarded bare exactly once, in original order,
-              // without other unsafe outer expressions preceding/interleaving.
-              std::vector<size_t> refs(in.target_list.size(), 0);
-              std::vector<uint8_t> bare_only(in.target_list.size(), 1);
-              size_t last_unsafe = 0;
-              bool saw_unsafe = false;
-              auto count_refs = [&](auto& self, const Expr& x,
-                                    bool is_root) -> void {
-                if (!x) return;
+              // merged when every such output is evaluated strictly (not under
+              // a short-circuiting or conditional branch), exactly once, in its
+              // original left-to-right order, and before any volatile or
+              // potentially-throwing outer operation (preserving evaluation
+              // count and first-error order).
+              const auto advance = [&](size_t from) {
+                while (from < in_safe.size() && in_safe[from] != 0) {
+                  ++from;
+                }
+                return from;
+              };
+              size_t next_unsafe = advance(0);
+              bool seen_outer_unsafe = false;
+              bool order_ok = true;
+              const auto outer_safe = [&](const Expr& x) {
+                const auto rw = RewriteThroughOutputs(x, in.target_list);
+                return rw.has_value() && SafePlannerExpression(m, *rw);
+              };
+              auto visit = [&](auto& self, const Expr& x, bool strict) -> void {
+                if (!order_ok || !x) {
+                  order_ok = false;
+                  return;
+                }
                 if (IsCol(x)) {
                   const auto it = rg::find_if(in.target_list, [&](const NE& o) {
                     return OutputMatchesColumn(o, ColOf(x));
                   });
-                  if (it != in.target_list.end()) {
-                    const auto idx =
-                        static_cast<size_t>(it - in.target_list.begin());
-                    ++refs[idx];
-                    if (!is_root) bare_only[idx] = 0;
+                  if (it == in.target_list.end()) {
+                    return;
+                  }
+                  if (rg::find_if(it + 1, in.target_list.end(),
+                                  [&](const NE& o) {
+                                    return OutputMatchesColumn(o, ColOf(x));
+                                  }) != in.target_list.end()) {
+                    order_ok = false;
+                    return;
+                  }
+                  const auto idx =
+                      static_cast<size_t>(it - in.target_list.begin());
+                  if (in_safe[idx] == 0) {
+                    if (!strict || seen_outer_unsafe || idx != next_unsafe) {
+                      order_ok = false;
+                      return;
+                    }
+                    next_unsafe = advance(idx + 1);
+                  }
+                  return;
+                }
+                if (x->Type() == TT::kConstantValue) {
+                  return;
+                }
+                if (x->Type() == TT::kUnaryExp) {
+                  const auto& u = x->AsUnaryExpression();
+                  self(self, u.Child(), strict);
+                  if (!OneOf(u.Op(), UO::kIsNull, UO::kIsNotNull) &&
+                      !outer_safe(x)) {
+                    seen_outer_unsafe = true;
+                  }
+                  return;
+                }
+                if (x->Type() == TT::kBinaryExp) {
+                  const auto& bin = x->AsBinaryExpression();
+                  const bool sc = OneOf(bin.Op(), BO::kAnd, BO::kOr);
+                  self(self, bin.Left(), strict);
+                  if (sc && !outer_safe(x)) {
+                    seen_outer_unsafe = true;
+                  }
+                  self(self, bin.Right(), strict && !sc);
+                  if (!outer_safe(x)) {
+                    seen_outer_unsafe = true;
                   }
                   return;
                 }
                 for (const Expr& ch : ExpressionChildren(x)) {
                   self(self, ch, false);
                 }
+                if (!outer_safe(x)) {
+                  seen_outer_unsafe = true;
+                }
               };
               for (const NE& out : e.target_list) {
-                if (!out.expression) return;
-                count_refs(count_refs, out.expression, true);
-                if (IsCol(out.expression)) {
-                  const auto it = rg::find_if(in.target_list, [&](const NE& o) {
-                    return OutputMatchesColumn(o, ColOf(out.expression));
-                  });
-                  if (it != in.target_list.end()) {
-                    const auto idx =
-                        static_cast<size_t>(it - in.target_list.begin());
-                    if (in_safe[idx] == 0) {
-                      if (saw_unsafe && idx < last_unsafe) return;
-                      saw_unsafe = true;
-                      last_unsafe = idx;
-                    }
-                  }
-                } else if (!SafePlannerExpression(m, out.expression)) {
+                visit(visit, out.expression, true);
+                if (!order_ok) {
                   return;
                 }
               }
-              for (size_t i = 0; i < in.target_list.size(); ++i) {
-                if (in_safe[i] == 0 && (refs[i] != 1 || bare_only[i] == 0)) {
-                  return;
-                }
+              if (next_unsafe != in_safe.size()) {
+                return;
               }
             }
             std::vector<NE> comp;
