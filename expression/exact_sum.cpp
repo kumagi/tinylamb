@@ -252,9 +252,12 @@ void ExactF64Sum::Normalize() noexcept {
 }
 
 void ExactF64Sum::Merge(const ExactF64Sum& other) {
-  flags_ |= other.flags_;
-  if (other.base_ == kEmpty) return;
+  if (other.base_ == kEmpty) {
+    flags_ |= other.flags_;
+    return;
+  }
   Cover(other.base_, other.last_);
+  flags_ |= other.flags_;
   Normalize();
   auto dest = Parts().subspan(static_cast<size_t>(other.base_ - base_));
   const auto src = other.Parts();
