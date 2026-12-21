@@ -249,6 +249,9 @@ TEST_F(SqlExplainFormatCoverageTest,
   EXPECT_TRUE(join_plan.find("build_side=left") != std::string::npos ||
               join_plan.find("build_side=right") != std::string::npos)
       << join_plan;
+  EXPECT_TRUE(join_plan.find("join_keys=[o.c=c.id]") != std::string::npos ||
+              join_plan.find("join_keys=[c.id=o.c]") != std::string::npos)
+      << join_plan;
 
   EXPECT_NE(zero_zero.find("q_error=0/0"), std::string::npos) << zero_zero;
   EXPECT_NE(zero_est.find("q_error=zero_est(0/3)"), std::string::npos)
@@ -268,6 +271,10 @@ TEST_F(SqlExplainFormatCoverageTest,
   EXPECT_NE(json_plan.find("\"search_incomplete\":"), std::string::npos)
       << json_plan;
   EXPECT_NE(json_plan.find("\"build_side\":"), std::string::npos) << json_plan;
+  EXPECT_TRUE(
+      json_plan.find("\"join_keys\":[\"o.c=c.id\"]") != std::string::npos ||
+      json_plan.find("\"join_keys\":[\"c.id=o.c\"]") != std::string::npos)
+      << json_plan;
 }
 
 TEST(SqlExplainEstimatedRowsTest,

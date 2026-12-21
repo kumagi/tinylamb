@@ -599,6 +599,7 @@ struct PlanNodeExplain {
   optional<double> cumulative_cost;
   optional<bool> build_left;
   bool dynamic_filter{false};
+  vector<Str> join_keys;
   bool row_preserving_unary{false};
   bool shares_root_rows{false};
   Str truncation_reason;
@@ -822,12 +823,30 @@ vector<PlanNodeExplain> SnapshotPlanNodes(const PlanBase* root,
     entry.est_rows = ExplainEstimatedRows(p);
     entry.local_cost = pi.local_cost;
     entry.cumulative_cost = pi.cumulative_cost;
+    auto append_join_keys = [&](const vector<ColumnName>& left,
+                                const vector<ColumnName>& right,
+                                const vector<bool>* null_safe) {
+      if (left.empty() || left.size() != right.size()) {
+        return;
+      }
+      entry.join_keys.reserve(left.size());
+      for (size_t i = 0; i < left.size(); ++i) {
+        const bool is_ns =
+            null_safe != nullptr && i < null_safe->size() && (*null_safe)[i];
+        entry.join_keys.push_back(left[i].ToString() + (is_ns ? "<=>" : "=") +
+                                  right[i].ToString());
+      }
+    };
     if (kind == PlanKind::kProduct) {
       const auto& prod = static_cast<const ProductPlan&>(p);
       if (prod.Right() != nullptr && !prod.LeftKeys().empty()) {
         entry.build_left = prod.BuildLeft();
       }
       entry.dynamic_filter = prod.PrefersDynamicFilter();
+      append_join_keys(prod.LeftKeys(), prod.RightKeys(), &prod.KeyNullSafe());
+    } else if (kind == PlanKind::kMergeJoin) {
+      const auto& mj = static_cast<const MergeJoinPlan&>(p);
+      append_join_keys(mj.LeftKeys(), mj.RightKeys(), nullptr);
     }
     entry.row_preserving_unary =
         kind == PlanKind::kProjection || kind == PlanKind::kRelationRename ||
@@ -943,6 +962,16 @@ class PlannedExplainExecutor final : public ExecutorBase {
         }
         if (n.dynamic_filter) {
           out << " dynamic_filter=true";
+        }
+        if (!n.join_keys.empty()) {
+          out << " join_keys=[";
+          for (size_t ki = 0; ki < n.join_keys.size(); ++ki) {
+            if (ki > 0) {
+              out << ',';
+            }
+            out << n.join_keys[ki];
+          }
+          out << ']';
         }
         if (observed_root_rows_.has_value()) {
           if (n.shares_root_rows) {
@@ -4738,6 +4767,14 @@ ExecOr SqlEngine::ExecuteExplain(
         }
         if (n.dynamic_filter) {
           js << ",\"dynamic_filter\":true";
+        }
+        if (!n.join_keys.empty()) {
+          js << ",\"join_keys\":[";
+          for (size_t ki = 0; ki < n.join_keys.size(); ++ki) {
+            if (ki > 0) js << ',';
+            js << '"' << json_escape(n.join_keys[ki]) << '"';
+          }
+          js << ']';
         }
         if (explain.analyze) {
           if (n.shares_root_rows) {
