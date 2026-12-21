@@ -4,6 +4,7 @@
 
 #include "common/exception_status.hpp"
 #include "common/platform/process.hpp"
+#include "expression/padded_text.hpp"
 #include "expression/repeated_text.hpp"
 #include "expression/replaced_text.hpp"
 #include "expression/reversed_text.hpp"
@@ -2948,38 +2949,19 @@ ValOr EvalSubstr(const Vals& av, bool byte_fn) {
 }
 ValOr EvalLpadRpad(const string& name, const Vals& av, bool is_lpad) {
   PREPR(2, 3, name);
-  const string s = Raw(av[0]);
-  const int64_t tlen = SatI64(av[1], 0);
-  FAIL_IF(tlen < 0,
-          "Second argument (output size) for LPAD/RPAD cannot be negative");
-  FAIL_IF(tlen > 1000000,
-          "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
-  const bool is_b = IsByt(av[0]);
-  RET_IF(tlen == 0, MakeTextVal({}, is_b));
-  const string pad = av.size() == 3 ? Raw(av[2]) : " ";
-  FAIL_IF(pad.empty(), "Pattern in LPAD/RPAD cannot be empty");
-  const size_t total = is_b ? s.size() : Utf8Len(s);
-  auto sub = [&](SV x, size_t n) {
-    return string(is_b ? x.substr(0, n) : Utf8Substr(x, 0, n));
-  };
-  RET_IF(std::cmp_less_equal(tlen, total),
-         MakeTextVal(sub(s, ToSz(tlen)), is_b));
-  const size_t pad_u = is_b ? pad.size() : Utf8Len(pad);
-  FAIL_IF(pad_u == 0, "Pattern in LPAD/RPAD contains no characters");
-  const size_t need = ToSz(tlen) - total, full = need / pad_u,
-               rem = need % pad_u;
-  const string tail = rem != 0 ? sub(pad, rem) : "";
-  FAIL_IF(!is_b && (s.size() > kMaxGen || tail.size() > kMaxGen - s.size() ||
-                    (full > 0 &&
-                     pad.size() > (kMaxGen - s.size() - tail.size()) / full)),
-          "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
-  string p;
-  p.reserve((full * pad.size()) + tail.size());
-  for (size_t i = 0; i < full; ++i) {
-    p += pad;
-  }
-  p += tail;
-  return MakeTextVal(is_lpad ? p + s : s + p, is_b);
+  string input_storage, pattern_storage;
+  const SV input = RawV(av[0], input_storage);
+  const int64_t length = SatI64(av[1], 0);
+  const bool bytes = IsByt(av[0]);
+  const SV pattern =
+      av.size() == 3 && length > 0 && std::cmp_less_equal(length, kMaxGen)
+          ? RawV(av[2], pattern_storage)
+          : SV(" ");
+  LET(PaddedText, text,
+      PaddedText::Prepare(input, bytes, length, pattern, is_lpad));
+  string result(text.Size(), '\0');
+  text.WriteTo(result.data());
+  return MakeTextVal(std::move(result), bytes);
 }
 ValOr EvalTranslate(const Vals& av) {
   PREP(3, "TRANSLATE");
@@ -4989,6 +4971,49 @@ void TextEncoding::WriteTo(char* out) const noexcept {
   }
 }
 
+StatusOr<PaddedText> PaddedText::Prepare(SV input, bool bytes, int64_t length,
+                                         SV pattern, bool left) {
+  constexpr auto too_long =
+      "Output of LPAD/RPAD exceeds max allowed output size of 1MB";
+  FAIL_IF(length < 0,
+          "Second argument (output size) for LPAD/RPAD cannot be negative");
+  FAIL_IF(std::cmp_greater(length, kMaxGen), too_long);
+  if (length == 0) return PaddedText({}, left);
+  FAIL_IF(pattern.empty(), "Pattern in LPAD/RPAD cannot be empty");
+  const auto units = [bytes](SV s) { return bytes ? s.size() : Utf8Len(s); };
+  const auto prefix = [bytes](SV s, size_t count) {
+    return bytes ? s.substr(0, count) : Utf8Substr(s, 0, count);
+  };
+  const size_t total = units(input), target = ToSz(length);
+  if (target <= total) return PaddedText(prefix(input, target), left);
+  const size_t width = units(pattern);
+  FAIL_IF(width == 0, "Pattern in LPAD/RPAD contains no characters");
+  PaddedText text(input, left);
+  text.pattern_ = pattern;
+  text.repeats_ = (target - total) / width;
+  text.tail_ = prefix(pattern, (target - total) % width);
+  FAIL_IF(input.size() > kMaxGen ||
+              text.tail_.size() > kMaxGen - input.size() ||
+              (text.repeats_ &&
+               pattern.size() > (kMaxGen - input.size() - text.tail_.size()) /
+                                    text.repeats_),
+          too_long);
+  return text;
+}
+
+void PaddedText::WriteTo(char* dst) const noexcept {
+  auto copy = [&](SV s) {
+    if (!s.empty()) {
+      std::memcpy(dst, s.data(), s.size());
+      dst += s.size();
+    }
+  };
+  if (!left_) copy(input_);
+  for (size_t i = 0; i < repeats_; ++i) copy(pattern_);
+  copy(tail_);
+  if (left_) copy(input_);
+}
+
 StatusOr<SV> TrimView(SV input, bool bytes, SF id, optional<SV> cutset) {
   const bool lead = id != SF::kRtrim, trail = id != SF::kLtrim;
   const SV cut = cutset.value_or(kDefaultTrimCutset);
@@ -5845,9 +5870,9 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
   // ADD_MONTHS preserves a trailing time component on string inputs.
   RET_IF(id == SF::kAddMonths && first_t().GetType() == TT::kDate, {TT::kDate});
-  if (In(id, SF::kReverse, SF::kRepeat, SF::kReplace, SF::kSubstr,
-         SF::kSubstring, SF::kLeft, SF::kRight, SF::kTrim, SF::kLtrim,
-         SF::kRtrim, SF::kUpper, SF::kLower))
+  if (In(id, SF::kReverse, SF::kRepeat, SF::kReplace, SF::kLpad, SF::kRpad,
+         SF::kSubstr, SF::kSubstring, SF::kLeft, SF::kRight, SF::kTrim,
+         SF::kLtrim, SF::kRtrim, SF::kUpper, SF::kLower))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
     bool bytes = false;

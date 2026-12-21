@@ -48,6 +48,7 @@
 #include "expression/jit_runtime.hpp"
 #include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
+#include "expression/padded_text.hpp"
 #include "expression/repeated_text.hpp"
 #include "expression/replaced_text.hpp"
 #include "expression/reversed_text.hpp"
@@ -111,6 +112,12 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
   } else if (id == ScalarFunctionId::kReplace && second && replacement) {
     ASSIGN_OR_RETURN(ReplacedText, text,
                      ReplacedText::Prepare(input, *second, *replacement));
+    result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
+  } else if (id == ScalarFunctionId::kLpad || id == ScalarFunctionId::kRpad) {
+    ASSIGN_OR_RETURN(
+        PaddedText, text,
+        PaddedText::Prepare(input, bytes, arg, replacement.value_or(" "),
+                            id == ScalarFunctionId::kLpad));
     result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
   } else if (id == ScalarFunctionId::kRepeat) {
     ASSIGN_OR_RETURN(RepeatedText, text, RepeatedText::Prepare(input, arg));

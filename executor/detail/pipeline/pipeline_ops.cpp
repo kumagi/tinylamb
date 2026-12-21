@@ -4468,9 +4468,9 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                            (inst.unary == UnaryOperation::kIsNull));
             const bool binary =
                 inst.kind == kBinary || inst.kind == kNullIf || inst.arity >= 2;
-            const bool repeat = inst.builtin == ScalarFunctionId::kRepeat;
-            const bool substring = LambScalar::IsSubstring(inst.builtin);
-            const bool integer_arg = repeat || substring;
+            const bool integer_arg = inst.kind == kCallBuiltin &&
+                                     inst.arity >= 2 &&
+                                     code[inst.rhs].type == ValueType::kInt64;
             const auto right = integer_arg
                                    ? ScalarCell{.value = &values[inst.rhs]}
                                : binary ? text_cell(inst.rhs)

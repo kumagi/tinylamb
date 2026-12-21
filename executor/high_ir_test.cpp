@@ -2060,7 +2060,7 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
     EXPECT_EQ(item->program.code.back(),
               (LambScalar::Inst{LambScalar::Kind::kCallBuiltin,
                                 0,
-                                arity == 2 ? 1U + nested : 0U,
+                                arity >= 2 ? 1U + nested : 0U,
                                 {},
                                 result_type,
                                 {},
@@ -4270,6 +4270,62 @@ TEST(HighProgramTest, RepeatStagesPreserveCountErrorsAndShortCircuit) {
                     ScalarFunctionId::kRepeat, ValueType::kVarChar);
   EXPECT_FALSE(
       LambProjectionStage::Match(0, FunctionCallExp("repeat", {s, s}), schema));
+}
+
+TEST(HighProgramTest, PaddingUsesInputUnitsAndPreservesErrorOrder) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using enum ValueType;
+  const Schema schema(
+      "t", {Column("s", kVarChar), Column("b", kBytes), Column("n", kInt64),
+            Column("p", kVarChar), Column("q", kBytes)});
+  const auto n = ColumnValueExp("t.n");
+  const auto p = ColumnValueExp("t.p"), q = ColumnValueExp("t.q");
+  DataChunk input(schema);
+  auto add = [&](std::string s, Value count, std::string pad) {
+    input.Append(Row({Value(std::string(s)), Value::Bytes(s), count,
+                      Value(std::string(pad)), Value::Bytes(pad)}));
+  };
+  add("é", Value(6), "猫a");
+  add("猫é", Value(1), "ab");
+  add("", Value(3), std::string("a\0", 2));
+  add("abc", Value(0), "");
+  add("abc", Value(-1), "xy");
+  add("abc", Value(1), "");
+  add("x", Value(3), "\x80");
+  add("x", Value(1000001), "a");
+  add("abc", Value(), "");
+  input.Append(
+      Row({Value(), Value(), Value(-1), Value("a"), Value::Bytes("a")}));
+  input.Append(
+      Row({Value("z"), Value::Bytes("z"), Value(4), Value(), Value()}));
+  add("x", Value(400000), "猫");
+  const std::vector<uint32_t> all{5, 6, 4, 0, 1, 2, 3, 7, 8, 9, 10, 11, 0};
+
+  for (const auto& [name, id] : {std::pair{"lpad", ScalarFunctionId::kLpad},
+                                 std::pair{"rpad", ScalarFunctionId::kRpad}}) {
+    SCOPED_TRACE(name);
+    for (const auto& [column, type] :
+         {std::pair{ColumnValueExp("t.s"), kVarChar},
+          std::pair{ColumnValueExp("t.b"), kBytes}}) {
+      SCOPED_TRACE(type == kBytes ? "BYTES" : "STRING");
+      CheckBuiltinStage(schema, input, FunctionCallExp(name, {column, n}),
+                        {0, 1, 2, 3, 5, 6, 8, 9, 10, 0}, {4, 7}, id, type);
+      std::vector<uint32_t> safe{0, 2, 1, 3, 8, 9, 10, 0}, bad{4, 5, 7};
+      auto& variable = type == kBytes ? safe : bad;
+      variable.push_back(6);
+      variable.push_back(11);
+      for (const auto& pattern : {p, q}) {
+        const auto pad = FunctionCallExp(name, {column, n, pattern});
+        CheckBuiltinStage(schema, input, pad, safe, bad, id, type);
+        CheckBuiltinStage(schema, input, FunctionCallExp("nulliferror", {pad}),
+                          all, {});
+      }
+      EXPECT_FALSE(LambProjectionStage::Match(
+          0, FunctionCallExp(name, {column, p}), schema));
+      EXPECT_FALSE(LambProjectionStage::Match(
+          0, FunctionCallExp(name, {column, n, n}), schema));
+    }
+  }
 }
 
 TEST(HighProgramTest, ReplaceSharesDynamicArgumentsAndBindsLiteralReplacement) {

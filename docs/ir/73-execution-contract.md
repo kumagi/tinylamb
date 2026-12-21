@@ -480,6 +480,8 @@ UPPER・LOWER は STRING なら AST と同じ ICU の変換を文字列全体に
 
 `REVERSE` は STRING と BYTES で入力型を保ち、`BYTE_REVERSE` は BYTES のみを受け付ける。AST とステージで [ReversedText](../../expression/reversed_text.hpp) を共有する。BYTES は全バイトを逆順にする。STRING は先頭の孤立した UTF-8 継続バイトを除き、各非継続バイトと後続の継続バイトを一組として逆順にする。出力長の確定後、ステージではアリーナの領域に直接書く。TRIM、LTRIM、RTRIM も入力型を保つ。
 
+2・3 引数の `LPAD` と `RPAD` は第 1 引数の型を維持し、STRING は UTF-8 の文字数、BYTES はバイト数で切り詰め・補充する。第 2 引数は符号付き INT64、第 3 引数は省略時に空白 1 個。明示した NULL は NULL を返す。長さ 0 では空のパターンも許す。正の長さでは切り詰めでも空パターンを拒否する。AST と通常ステージ・LLVM は [PaddedText](../../expression/padded_text.hpp) で長さと拡張時のバイト上限を検査し、出力先に直接書き出す。
+
 3 引数の `REPLACE` は STRING と BYTES の混在を許し、第 1 引数の型で返す。いずれかが NULL なら NULL、空の検索語なら入力を返す。元のバイト列で左から重ならない一致を置換し、置換した部分を再検索しない。AST と通常ステージ・LLVM は [ReplacedText](../../expression/replaced_text.hpp) で結果長を検査して書き込む。UINT32_MAX バイトを超える結果は確保前に kTooBigData で拒否する。ステージは第 3 引数の整数とテキストを区別し、可変長の出力をバッチのアリーナに保存する。
 
 2 引数の `CONCAT` は STRING 同士または BYTES 同士を連結する。片方が空で他方に既存のスライスがあるときは、呼び出し中だけそれを借用する。`REPEAT` は STRING または BYTES と INT64 の回数を受け取り、入力と同じ型で返す。AST とステージで [出力長の検査と書き込み](../../expression/repeated_text.hpp) を共有する。回数が負の場合と結果が 1,000,000 バイトを超える場合は、領域を確保する前に SQL エラーとする。`IFERROR` などの捕捉対象になる。
