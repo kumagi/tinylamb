@@ -672,19 +672,29 @@ struct SqlEngine::PrecomputedTemplateArg {
 
 class CeFeedbackObserverExecutor final : public ExecutorBase {
  public:
-  CeFeedbackObserverExecutor(Executor inner,
-                             std::shared_ptr<feedback::CeFeedbackCache> cache,
-                             feedback::FeedbackKey key, double estimated_rows)
+  CeFeedbackObserverExecutor(
+      Executor inner, std::shared_ptr<feedback::CeFeedbackCache> cache,
+      feedback::FeedbackKey key, double estimated_rows,
+      uint64_t expected_generation,
+      std::shared_ptr<const std::atomic<bool>> cancel_signal)
       : inner_(std::move(inner)),
         cache_(std::move(cache)),
         key_(key),
-        estimated_rows_(estimated_rows) {}
+        estimated_rows_(estimated_rows),
+        expected_generation_(expected_generation),
+        cancel_signal_(std::move(cancel_signal)) {}
 
   size_t NextBatch(DataChunk* dst, size_t max_rows) override {
     const size_t n = inner_->NextBatch(dst, max_rows);
+    if (inner_->GetStatus() != Status::kSuccess || IsCanceled()) {
+      aborted_ = true;
+      return n;
+    }
     if (n > 0) {
       observed_rows_ += n;
-    } else {
+    } else if (max_rows > 0) {
+      // A zero-row pull request does not prove EOF (docs/ir/74-lambir.md
+      // §4.12).
       RecordOnCleanEof();
     }
     return n;
@@ -702,12 +712,19 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
   [[nodiscard]] ExecutorBase* Inner() const noexcept { return inner_.get(); }
 
  private:
+  [[nodiscard]] bool IsCanceled() const noexcept {
+    return cancel_signal_ != nullptr &&
+           cancel_signal_->load(std::memory_order_acquire);
+  }
+
   void RecordOnCleanEof() {
-    if (!recorded_ && cache_ != nullptr &&
-        inner_->GetStatus() == Status::kSuccess) {
+    if (!recorded_ && !aborted_ && cache_ != nullptr &&
+        inner_->GetStatus() == Status::kSuccess && !IsCanceled() &&
+        Transaction::CheckThreadStatementTimeout().ok()) {
       recorded_ = true;
-      cache_->Record(key_, estimated_rows_,
-                     static_cast<double>(observed_rows_));
+      cache_->RecordIfGeneration(
+          key_, estimated_rows_, static_cast<double>(observed_rows_),
+          expected_generation_, feedback::ObservationKind::kComplete);
     }
   }
 
@@ -715,9 +732,153 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
   std::shared_ptr<feedback::CeFeedbackCache> cache_;
   feedback::FeedbackKey key_{};
   double estimated_rows_{0.0};
+  uint64_t expected_generation_{0};
+  std::shared_ptr<const std::atomic<bool>> cancel_signal_;
   size_t observed_rows_{0};
   bool recorded_{false};
+  bool aborted_{false};
 };
+
+const ExecutorBase* UnwrapCeFeedbackObserver(
+    const ExecutorBase* exec) noexcept {
+  if (const auto* w = dynamic_cast<const CeFeedbackObserverExecutor*>(exec)) {
+    return w->Inner();
+  }
+  return nullptr;
+}
+
+namespace {
+class CeFeedbackAbortClearHook final : public TransactionFinishHook {
+ public:
+  explicit CeFeedbackAbortClearHook(
+      std::weak_ptr<feedback::CeFeedbackCache> cache)
+      : cache_(std::move(cache)) {}
+
+  void OnTransactionFinished(TransactionStatus status) noexcept override {
+    if (status != TransactionStatus::kCommitted) {
+      if (auto c = cache_.lock()) {
+        c->Clear();
+      }
+    }
+  }
+
+ private:
+  std::weak_ptr<feedback::CeFeedbackCache> cache_;
+};
+
+optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
+    const QueryData& query, TxnCtx& ctx, const OptimizerOptions& opt_options,
+    const unordered_map<string, Plan>& inherited_shared_ctes) {
+  if (query.from_.empty()) {
+    return nullopt;
+  }
+  vector<std::pair<string, uint64_t>> rel_gens;
+  rel_gens.reserve(query.from_.size());
+  Schema in_sc;
+  for (const string& rel : query.from_) {
+    const auto ait = query.aliases_.find(rel);
+    const string& phys = ait != query.aliases_.end() ? ait->second : rel;
+    if (inherited_shared_ctes.contains(phys) ||
+        inherited_shared_ctes.contains(rel)) {
+      return nullopt;
+    }
+    auto tbl_or = ctx.GetTable(phys);
+    if (!tbl_or.HasValue() || !tbl_or.Value()) {
+      return nullopt;
+    }
+    const Table& tbl = *tbl_or.Value();
+    const string tbl_name(tbl.GetSchema().Name());
+    string canon =
+        IdentifierEquals(rel, tbl_name) ? rel : (rel + "=" + tbl_name);
+    rel_gens.emplace_back(std::move(canon), tbl.LayoutGeneration());
+    in_sc = in_sc + rd::QualifySchema(tbl.GetSchema(), rel);
+  }
+  rg::sort(rel_gens,
+           [](const auto& a, const auto& b) { return a.first < b.first; });
+  rel_gens.erase(std::unique(rel_gens.begin(), rel_gens.end(),
+                             [](const auto& a, const auto& b) {
+                               return a.first == b.first;
+                             }),
+                 rel_gens.end());
+  vector<string> canon_rels;
+  canon_rels.reserve(rel_gens.size());
+  uint64_t layout_hash = 0;
+  for (const auto& [canon, gen] : rel_gens) {
+    canon_rels.push_back(canon);
+    layout_hash = feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(gen));
+  }
+
+  string pred_text;
+  if (query.where_) {
+    const Expr& raw = query.where_;
+    if (rd::ContainsQuery(raw) || rd::ContainsAggregate(raw) ||
+        ContainsVolatileCall(raw)) {
+      return nullopt;
+    }
+    const bool has_window_or_prepared_slot =
+        sr::AnyExpressionNode(raw, [](const Expr& n) {
+          if (n != nullptr && n->Type() == TT::kWindowFunctionExp) {
+            return true;
+          }
+          const auto* ps = dynamic_cast<const ParameterSlot*>(n.get());
+          return ps != nullptr && ps->UsesPreparedValues();
+        });
+    if (has_window_or_prepared_slot) {
+      return nullopt;
+    }
+    const ScopedActiveRewriteSchema schema_guard(&in_sc);
+    const auto rewrite_once = [&](const Expr& e) -> StatusOr<Expr> {
+      ExpressionRewriter rw(ContainsNotOfOrderedDoubleComparison(e, in_sc)
+                                ? NotComparisonFreeRules()
+                                : opt_options.expression_rules);
+      rw.set_schema(&in_sc);
+      return rw.TryRewrite(e);
+    };
+    auto rw1 = rewrite_once(raw);
+    if (!rw1.HasValue() || !rw1.Value()) {
+      return nullopt;
+    }
+    auto rw2 = rewrite_once(rw1.Value());
+    if (!rw2.HasValue() || !rw2.Value()) {
+      return nullopt;
+    }
+    const Expr rewritten = RewriteTypedArithmetic(rw2.Value(), in_sc);
+    if (!rewritten) {
+      return nullopt;
+    }
+    vector<string> parts;
+    for (const Expr& c : SplitConjuncts(rewritten)) {
+      if (!c) {
+        continue;
+      }
+      if (c->Type() == TT::kConstantValue &&
+          c->AsConstantValue().GetValue().Truthy()) {
+        continue;
+      }
+      // Zero-relation conjuncts (e.g. WHERE false) stay in a root kSelection
+      // rather than a scan/join group's pushed filter.
+      if (c->TouchedColumns().empty()) {
+        return nullopt;
+      }
+      parts.push_back(c->ToString());
+    }
+    rg::sort(parts);
+    parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (i > 0) {
+        pred_text.push_back('\x1f');
+      }
+      pred_text += parts[i];
+    }
+  }
+  const uint8_t root_op = static_cast<uint8_t>(
+      canon_rels.size() == 1 ? cascades::LogicalOperator::kScan
+                             : cascades::LogicalOperator::kJoin);
+  return feedback::FeedbackKey{
+      feedback::MakePlanFeedbackSignature(root_op, canon_rels, pred_text),
+      layout_hash};
+}
+}  // namespace
 
 StatusOr<QueryResult> SqlEngine::Execute(TxnCtx& ctx, string_view sql) {
   return ExecutePreparedQuery(
@@ -1129,13 +1290,17 @@ SubqFn SqlEngine::MakeSubqueryExecutor(
     };
   }
   fn.bind = [db = database_, captured, visible,
-             proof = allow_snapshot_proof_scans_](
+             proof = allow_snapshot_proof_scans_,
+             ce_fb = std::weak_ptr<feedback::CeFeedbackCache>(ce_feedback_)](
                 TxnCtx& ctx, const SelStmt& stmt, HighRegion& region,
                 const Schema& work_schema,
                 HighRegionScope& nested) -> StatusOr<shared_ptr<HighProgram>> {
     if (!db) return Status::kInvalidArgument;
     SqlEngine binder(*db);
     binder.allow_snapshot_proof_scans_ = proof;
+    if (auto fb = ce_fb.lock()) {
+      binder.ce_feedback_ = std::move(fb);
+    }
     if (captured) {
       for (const auto& [name, plan] : *captured)
         if (visible(stmt, name, plan))
@@ -3419,12 +3584,14 @@ Expr CloneColumnValuesForDisplay(const Expr& expr) {
 namespace {
 class DmlFreshnessTrackerExecutor final : public ExecutorBase {
  public:
-  DmlFreshnessTrackerExecutor(Executor inner, Database* db, TxnCtx* ctx,
-                              string table_name)
+  DmlFreshnessTrackerExecutor(
+      Executor inner, Database* db, TxnCtx* ctx, string table_name,
+      std::shared_ptr<feedback::CeFeedbackCache> ce_feedback = nullptr)
       : inner_(std::move(inner)),
         db_(db),
         ctx_(ctx),
-        table_name_(std::move(table_name)) {}
+        table_name_(std::move(table_name)),
+        ce_feedback_(std::move(ce_feedback)) {}
 
   size_t NextBatch(DataChunk* dst,
                    size_t max_rows = kDefaultVectorSize) override {
@@ -3451,6 +3618,9 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
       if (!is_summary_row) {
         mutated_rows_ += n;
       }
+      if (mutated_rows_ > 0 && ce_feedback_ != nullptr) {
+        ce_feedback_->Clear();
+      }
       ++batches_seen_;
     } else if (!recorded_ && inner_->ok() && mutated_rows_ > 0 &&
                db_ != nullptr && ctx_ != nullptr && !table_name_.empty()) {
@@ -3475,6 +3645,7 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   Database* db_{nullptr};
   TxnCtx* ctx_{nullptr};
   string table_name_;
+  std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_;
   uint64_t mutated_rows_{0};
   size_t batches_seen_{0};
   bool recorded_{false};
@@ -3490,8 +3661,8 @@ StatusOr<Executor> SqlEngine::Prepare(TxnCtx& ctx, string_view sql) {
        *last_statement_type_ == StatementType::kDelete ||
        *last_statement_type_ == StatementType::kMerge)) {
     return Executor(make_shared<DmlFreshnessTrackerExecutor>(
-        std::move(res.Value()), database_, &ctx,
-        AsciiToLower(last_dml_table_)));
+        std::move(res.Value()), database_, &ctx, AsciiToLower(last_dml_table_),
+        ce_feedback_));
   }
   return res;
 }
@@ -3563,6 +3734,9 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   if (begin_timer) {
     ctx.txn_.BeginStatementTimer();
   }
+  if (database_ != nullptr && ce_feedback_ != nullptr) {
+    (void)ce_feedback_->SyncSchemaEpoch(database_->SchemaEpoch());
+  }
   const uint64_t write_epoch = ctx.txn_.WriteEpoch();
   const lsn_t log_end = ctx.txn_.PrevRecordEndLSN();
   const bool catalog_was_dirty = ctx.txn_.IsCatalogDirty();
@@ -3571,6 +3745,12 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
         ctx.txn_.WriteEpoch() != write_epoch ||
         ctx.txn_.PrevRecordEndLSN() != log_end ||
         (ctx.txn_.IsCatalogDirty() && !catalog_was_dirty);
+    if (wrote_during_prepare && ce_feedback_ != nullptr) {
+      ce_feedback_->Clear();
+      if (database_ != nullptr) {
+        (void)ce_feedback_->SyncSchemaEpoch(database_->SchemaEpoch());
+      }
+    }
     return FinishPrepareWithTimeout(ctx.txn_, std::move(result),
                                     wrote_during_prepare, &last_error_);
   };
@@ -3612,6 +3792,12 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
         auto executed = PipelineGraph::ExecuteCommand(
             {ST::kAnalyze}, ctx,
             [&](ST) { return ExecuteAnalyze(*database_, ctx, *analyze); });
+        if (ce_feedback_ != nullptr) {
+          ce_feedback_->Clear();
+          if (database_ != nullptr) {
+            (void)ce_feedback_->SyncSchemaEpoch(database_->SchemaEpoch());
+          }
+        }
         if (!executed.HasValue()) {
           const Status& f = executed.GetStatus();
           last_error_ = "ANALYZE failed: " +
@@ -3940,6 +4126,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       }
       SqlEngine cte_engine(*database_);
       cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+      cte_engine.ce_feedback_ = ce_feedback_;
       cte_engine.inherited_shared_ctes_ = preplanned_ctes;
       Plan cte_plan;
       if (cte_engine.BuildSelectPlan(ctx, std::move(body_copy), &cte_plan)
@@ -4023,6 +4210,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     // the enclosing statement's CTE identities and execute under one graph.
     SqlEngine branch_engine(*database_);
     branch_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+    branch_engine.ce_feedback_ = ce_feedback_;
     branch_engine.inherited_shared_ctes_ = preplanned_ctes;
     for (const auto& [wn, body] : select.WithQueries()) {
       if (preplanned_ctes.contains(wn))
@@ -6345,6 +6533,9 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
   }
 
   const HighCommand command{statement->Type()};
+  if (command.opcode != ST::kSelect && ce_feedback_ != nullptr) {
+    ce_feedback_->Clear();
+  }
   auto inputs =
       command.opcode == ST::kSelect ? SubqFn{} : MakeSubqueryExecutor();
   return PipelineGraph::ExecuteCommand(
@@ -8720,6 +8911,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           }
           SqlEngine cte_engine(*database_);
           cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+          cte_engine.ce_feedback_ = ce_feedback_;
           cte_engine.inherited_shared_ctes_ = planned_ctes;
           Plan cte_plan;
           if (!cte_engine
@@ -8781,6 +8973,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             SqlEngine derived_engine(*database_);
             derived_engine.allow_snapshot_proof_scans_ =
                 allow_snapshot_proof_scans_;
+            derived_engine.ce_feedback_ = ce_feedback_;
             derived_engine.inherited_shared_ctes_ = planned_ctes;
             Plan inner_plan;
             if (!derived_engine
@@ -8900,6 +9093,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       } else {
         SqlEngine cte_engine(*database_);
         cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+        cte_engine.ce_feedback_ = ce_feedback_;
         cte_engine.inherited_shared_ctes_ = planned_ctes;
         Plan cte_plan;
         if (!cte_engine
@@ -8968,6 +9162,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       SqlEngine derived_engine(*database_);
       derived_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+      derived_engine.ce_feedback_ = ce_feedback_;
       derived_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
       Plan inner_plan;
       if (!derived_engine
@@ -9516,6 +9711,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         inner_agg.SetSelectList(std::move(inner_select));
         SqlEngine agg_engine(*database_);
         agg_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+        agg_engine.ce_feedback_ = ce_feedback_;
         agg_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
         for (const auto& [da, dp] : derived_plans) {
           if (dp) {
@@ -10220,28 +10416,37 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     return plan_or.GetStatus();
   }
   Plan plan = std::move(plan_or.Value());
-  if (!sel.Distinct() && sel.Limit() == 0 && !query.from_.empty()) {
-    uint64_t layout_hash = 0;
-    for (const string& rel : query.from_) {
-      auto it = query.aliases_.find(rel);
-      const string& phys = it != query.aliases_.end() ? it->second : rel;
-      if (auto tbl_or = ctx.GetTable(phys);
-          tbl_or.HasValue() && tbl_or.Value()) {
-        layout_hash = feedback::MixHash64(
-            layout_hash,
-            std::hash<uint64_t>{}(tbl_or.Value()->LayoutGeneration()));
-      }
+  struct LocalPendingCeFeedback {
+    feedback::FeedbackKey key{};
+    double estimated_rows{0.0};
+    uint64_t generation{0};
+  };
+  optional<LocalPendingCeFeedback> pending_ce_feedback;
+  const bool ce_feedback_eligible =
+      derived_plan_out == nullptr && !suppress_ce_feedback_record_ &&
+      ce_feedback_ != nullptr && !dml_fold_applied_ && !sel.Distinct() &&
+      !sel.HasDistinctOn() && !sel.HasLimit() && sel.Offset() == 0 &&
+      !sel.WithTies() && !has_aggregate && sel.GroupBy().empty() &&
+      !sel.IsGroupAll() && !sel.Having() && !sel.Qualify() && !query.qualify_ &&
+      !rd::HasWindowFunctions(sel) && !query.from_.empty() &&
+      query.samples_.empty() && query.outer_joins_.empty() &&
+      query.join_tree_ == nullptr && query.derived_plans_.empty() &&
+      query.lifted_ctes_.cells.empty() &&
+      query.lifted_ctes_.recursive.empty() &&
+      rg::all_of(sel.Sources(), [](const SelSrc& s) {
+        return !s.table.empty() && !s.query && !s.unnest && !s.is_lateral &&
+               !s.sample.has_value() && !s.vector_search.has_value() &&
+               !IsOuterJoinType(s.join_type);
+      });
+  if (ce_feedback_eligible) {
+    if (auto key = TryBuildCeFeedbackKey(query, ctx, opt_options,
+                                         inherited_shared_ctes_)) {
+      pending_ce_feedback = LocalPendingCeFeedback{
+          .key = *key,
+          .estimated_rows = static_cast<double>(plan->EmitRowCount()),
+          .generation = ce_feedback_->Generation(),
+      };
     }
-    const string pred_text = query.where_ ? query.where_->ToString() : string{};
-    const uint8_t root_op = static_cast<uint8_t>(
-        query.where_ ? cascades::LogicalOperator::kSelection
-                     : cascades::LogicalOperator::kScan);
-    pending_ce_feedback_ = PendingCeFeedback{
-        .key = feedback::FeedbackKey{feedback::MakePlanFeedbackSignature(
-                                         root_op, query.from_, pred_text),
-                                     layout_hash},
-        .estimated_rows = static_cast<double>(plan->EmitRowCount()),
-    };
   }
   const bool needs_distinct =
       sel.Distinct() &&
@@ -10348,14 +10553,23 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   if (derived_plan_out) {
-    pending_ce_feedback_.reset();
     return Executor{};
   }
-  if (pending_ce_feedback_.has_value() && executor) {
+  if (pending_ce_feedback.has_value() && executor) {
+    if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty()) {
+      const txn_id_t tid = ctx.txn_.ID();
+      if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
+        ctx.txn_.AddFinishHook(
+            make_shared<CeFeedbackAbortClearHook>(ce_feedback_));
+        if (tid != 0) {
+          ce_feedback_abort_hook_txn_ = tid;
+        }
+      }
+    }
     executor = make_shared<CeFeedbackObserverExecutor>(
-        std::move(executor), ce_feedback_, pending_ce_feedback_->key,
-        pending_ce_feedback_->estimated_rows);
-    pending_ce_feedback_.reset();
+        std::move(executor), ce_feedback_, pending_ce_feedback->key,
+        pending_ce_feedback->estimated_rows, pending_ce_feedback->generation,
+        ctx.txn_.CancelSignal());
   }
   if (prepared_select) {
     auto shape = make_shared<CompiledPlan::SelectShape>();
@@ -10642,12 +10856,18 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           if (compiled->insert_shape) {
             last_dml_table_ = compiled->insert_shape->schema.Name();
           }
+          if (ce_feedback_ != nullptr) {
+            ce_feedback_->Clear();
+          }
           return finish_replay(std::move(*served));
         });
       case CompiledPlan::Kind::kUpdate:
         return replay(ST::kUpdate, [&]() -> optional<Executor> {
           last_statement_type_ = ST::kUpdate;
           last_dml_table_ = compiled->table->GetSchema().Name();
+          if (ce_feedback_ != nullptr) {
+            ce_feedback_->Clear();
+          }
           auto fk = ResolveForeignKeyChecks(ctx, *compiled->table);
           auto ref =
               ResolveReferencedByChecks(database_, ctx, *compiled->table);
@@ -10665,6 +10885,9 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
         return replay(ST::kDelete, [&]() -> optional<Executor> {
           last_statement_type_ = ST::kDelete;
           last_dml_table_ = compiled->table->GetSchema().Name();
+          if (ce_feedback_ != nullptr) {
+            ce_feedback_->Clear();
+          }
           auto ref =
               ResolveReferencedByChecks(database_, ctx, *compiled->table);
           if (!ref.HasValue()) {

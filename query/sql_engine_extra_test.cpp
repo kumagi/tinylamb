@@ -4566,6 +4566,192 @@ TEST_F(SqlEngineExtraTest, CeFeedbackRecordsObservedRowsOnSelectExecution) {
   EXPECT_GE(engine_->CeFeedback().Size(), 1U);
 }
 
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackHitsAcrossSessionQueriesAndChildEnginesAndInvalidates) {
+  // Commit the fixture's catalog-dirty SetUp txn so CREATE INDEX below does
+  // not see an unrelated in-flight DDL transaction.
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE fbh_t (id INT64, v INT64)");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO fbh_t VALUES (1, 10), (2, 20), (3, 30), (4, 40)");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+  engine_->CeFeedback().Clear();
+  const uint64_t hits_before = engine_->CeFeedback().HitCount();
+
+  auto ctx1 = database_->BeginReadOnlyContext();
+  const auto r1 = RunSql(engine_.get(), &ctx1, "SELECT id FROM fbh_t");
+  const uint64_t hits_after_fill = engine_->CeFeedback().HitCount();
+  // Different projection bypasses the compiled plan cache and re-runs Cascades.
+  const auto r2 = RunSql(engine_.get(), &ctx1, "SELECT v FROM fbh_t");
+  const uint64_t hits_after_second = engine_->CeFeedback().HitCount();
+  // Child SqlEngine for UNION ALL branches shares the session cache.
+  const auto r3 = RunSql(engine_.get(), &ctx1,
+                         "SELECT id FROM fbh_t UNION ALL SELECT v FROM fbh_t");
+  const uint64_t hits_after_child = engine_->CeFeedback().HitCount();
+  // Separate SqlEngine session stays isolated.
+  SqlEngine other_session(*database_);
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+
+  EXPECT_EQ(r1.size(), 4U);
+  EXPECT_EQ(r2.size(), 4U);
+  EXPECT_EQ(r3.size(), 8U);
+  EXPECT_EQ(hits_after_fill, hits_before);
+  EXPECT_GT(hits_after_second, hits_after_fill);
+  EXPECT_GT(hits_after_child, hits_after_second);
+  EXPECT_EQ(other_session.CeFeedback().Size(), 0U);
+
+  // DML invalidates the session cache.
+  auto ctx_dml = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_dml, "INSERT INTO fbh_t VALUES (5, 50)");
+  ASSERT_EQ(ctx_dml.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+
+  // Re-populate, then verify ANALYZE invalidates.
+  auto ctx2 = database_->BeginReadOnlyContext();
+  (void)RunSql(engine_.get(), &ctx2, "SELECT id, v FROM fbh_t");
+  ASSERT_EQ(ctx2.PreCommit(), Status::kSuccess);
+  EXPECT_GE(engine_->CeFeedback().Size(), 1U);
+  auto ctx_an = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_an, "ANALYZE fbh_t");
+  ASSERT_EQ(ctx_an.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+
+  // Re-populate, then verify DDL from another session invalidates via
+  // SchemaEpoch sync on the next prepare.
+  auto ctx3 = database_->BeginReadOnlyContext();
+  (void)RunSql(engine_.get(), &ctx3, "SELECT v, id FROM fbh_t");
+  ASSERT_EQ(ctx3.PreCommit(), Status::kSuccess);
+  EXPECT_GE(engine_->CeFeedback().Size(), 1U);
+  auto ctx_ddl = database_->BeginContext();
+  RunSql(&other_session, &ctx_ddl, "CREATE INDEX fbh_idx ON fbh_t(v)");
+  ASSERT_EQ(ctx_ddl.PreCommit(), Status::kSuccess);
+  const uint64_t hits_pre_epoch = engine_->CeFeedback().HitCount();
+  auto ctx4 = database_->BeginReadOnlyContext();
+  (void)RunSql(engine_.get(), &ctx4, "EXPLAIN SELECT id FROM fbh_t");
+  ASSERT_EQ(ctx4.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+  EXPECT_EQ(engine_->CeFeedback().HitCount(), hits_pre_epoch);
+
+  // Uncommitted dirty-txn observation is discarded on rollback.
+  auto ctx_abort = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_abort, "INSERT INTO fbh_t VALUES (6, 60)");
+  (void)RunSql(engine_.get(), &ctx_abort, "SELECT id + 1 FROM fbh_t");
+  EXPECT_GE(engine_->CeFeedback().Size(), 1U);
+  ASSERT_EQ(ctx_abort.Abort(), Status::kSuccess);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+}
+
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackExcludesTruncatedSampledAggregatePartialAndExplain) {
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE fbx_t (id INT64, v INT64)");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO fbx_t VALUES (1, 10), (2, 20), (3, 20), (4, 40)");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+  engine_->CeFeedback().Clear();
+
+  auto ctx1 = database_->BeginReadOnlyContext();
+  for (const char* sql : {
+           "SELECT id FROM fbx_t LIMIT 0",
+           "SELECT id FROM fbx_t WHERE v >= 20 LIMIT 0",
+           "SELECT id FROM fbx_t LIMIT 2",
+           "SELECT id FROM fbx_t LIMIT 10 OFFSET 1",
+           "SELECT DISTINCT v FROM fbx_t",
+           "SELECT DISTINCT ON (v) id, v FROM fbx_t ORDER BY v, id",
+           "SELECT id FROM fbx_t TABLESAMPLE BERNOULLI (50 PERCENT)",
+           "SELECT COUNT(*) FROM fbx_t",
+           "SELECT v, COUNT(*) FROM fbx_t GROUP BY v",
+           "EXPLAIN ANALYZE SELECT id FROM fbx_t WHERE v >= 20",
+       }) {
+    (void)RunSql(engine_.get(), &ctx1, sql);
+    EXPECT_EQ(engine_->CeFeedback().Size(), 0U) << sql;
+  }
+
+  // Partial consumption (stopping after the first batch without EOF) and
+  // zero-row pulls must not record an observation.
+  {
+    auto prepared = engine_->Prepare(ctx1, "SELECT id FROM fbx_t");
+    ASSERT_TRUE(prepared.HasValue()) << engine_->LastError();
+    DataChunk chunk;
+    EXPECT_EQ(prepared.Value()->NextBatch(&chunk, 0), 0U);
+    EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+    EXPECT_EQ(prepared.Value()->NextBatch(&chunk, 1), 1U);
+    EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+  }
+  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+
+  // Runtime error during scan/projection must not record an observation.
+  {
+    auto res = engine_->Execute(ctx1, "SELECT 1 / (id - 2) FROM fbx_t");
+    if (res.HasValue()) {
+      QueryResult qr = res.MoveValue();
+      qr.Drain();
+      EXPECT_NE(qr.GetStatus(), Status::kSuccess);
+    }
+    EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+  }
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest, CeFeedbackLruRefreshAndCanonicalSignature) {
+  feedback::CeFeedbackCache cache(/*max_entries=*/2);
+  const feedback::FeedbackKey k1{1, 0};
+  const feedback::FeedbackKey k2{2, 0};
+  const feedback::FeedbackKey k3{3, 0};
+
+  cache.Record(k1, 10.0, 100.0, feedback::ObservationKind::kPartial);
+  cache.Record(k1, 10.0, 100.0, feedback::ObservationKind::kSampled);
+  EXPECT_EQ(cache.Size(), 0U);
+
+  cache.Record(k1, 10.0, 100.0);
+  cache.Record(k2, 10.0, 200.0);
+  ASSERT_TRUE(cache.Lookup(k1).has_value());
+  cache.Record(k3, 10.0, 300.0);
+
+  EXPECT_TRUE(cache.Lookup(k1).has_value());
+  EXPECT_FALSE(cache.Lookup(k2).has_value());
+  EXPECT_TRUE(cache.Lookup(k3).has_value());
+  EXPECT_EQ(cache.HitCount(), 3U);
+  EXPECT_EQ(cache.MissCount(), 1U);
+
+  // Stale in-flight generation is dropped after Clear().
+  const uint64_t gen = cache.Generation();
+  cache.Clear();
+  cache.RecordIfGeneration(k1, 10.0, 100.0, gen);
+  EXPECT_EQ(cache.Size(), 0U);
+
+  // Relation-order independence and relation/predicate domain separation.
+  const std::vector<std::string> ab{"a", "b"};
+  const std::vector<std::string> ba{"b", "a"};
+  const std::vector<std::string> a_only{"a"};
+  EXPECT_EQ(feedback::MakePlanFeedbackSignature(1, ab, "a.x = b.x"),
+            feedback::MakePlanFeedbackSignature(1, ba, "a.x = b.x"));
+  EXPECT_NE(feedback::MakePlanFeedbackSignature(1, ab, ""),
+            feedback::MakePlanFeedbackSignature(1, a_only, "b"));
+}
+
+TEST_F(SqlEngineExtraTest, ExplainPipelinePrintsRealPipelineOnPlainSelect) {
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE ep_t (id INT64, v INT64)");
+  RunSql(engine_.get(), &ctx0, "INSERT INTO ep_t VALUES (1, 10), (2, 20)");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+
+  auto ctx1 = database_->BeginReadOnlyContext();
+  const auto rows = RunSql(engine_.get(), &ctx1,
+                           "EXPLAIN PIPELINE SELECT id FROM ep_t WHERE v > 5");
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+
+  std::string text;
+  for (const Row& r : rows) {
+    text += r[0].AsString();
+    text += '\n';
+  }
+  EXPECT_EQ(text.find("not lowered to pipeline executor"), std::string::npos)
+      << text;
+  EXPECT_NE(text.find("Pipeline: stages="), std::string::npos) << text;
+}
+
 TEST_F(SqlEngineExtraTest, RightSemiAndRightAntiBuildSmallLeftOverLargeRight) {
   auto ctx0 = database_->BeginContext();
   RunSql(engine_.get(), &ctx0, "CREATE TABLE rs_small (id INT64, tag INT64)");

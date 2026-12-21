@@ -647,8 +647,16 @@ class PlannedExplainExecutor final : public ExecutorBase {
   Executor inner_;
 };
 const PipelineExecutor* UnwrapPipeline(const ExecutorBase* exec) {
-  if (const auto* w = dynamic_cast<const PlannedExplainExecutor*>(exec)) {
-    exec = w->Inner().get();
+  while (exec != nullptr) {
+    if (const auto* w = dynamic_cast<const PlannedExplainExecutor*>(exec)) {
+      exec = w->Inner().get();
+      continue;
+    }
+    if (const ExecutorBase* inner = UnwrapCeFeedbackObserver(exec)) {
+      exec = inner;
+      continue;
+    }
+    break;
   }
   return dynamic_cast<const PipelineExecutor*>(exec);
 }
@@ -4093,13 +4101,18 @@ ExecOr SqlEngine::ExecuteExplain(
                         auto&& fn) {
     OocQueryScope ooc_scope(&ooc_metrics);
     const bool prev = CapturePipelineExplain();
+    const bool prev_suppress_fb = suppress_ce_feedback_record_;
     if (cap_pipe) {
       SetCapturePipelineExplain(true);
     }
+    // EXPLAIN [ANALYZE] may read session CE feedback for inspection, but must
+    // not record new observations into it.
+    suppress_ce_feedback_record_ = true;
     const ScopeExit restore([&] {
       if (cap_pipe) {
         SetCapturePipelineExplain(prev);
       }
+      suppress_ce_feedback_record_ = prev_suppress_fb;
     });
     Transaction::ScopedThreadStatementDeadline dl(
         ctx.txn_.StatementDeadlineNs(), cancel);

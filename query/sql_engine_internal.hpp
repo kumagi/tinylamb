@@ -86,6 +86,9 @@ std::vector<Column> SchemaColumns(const Schema& schema);
 Executor WithPlanExplain(Executor executor, Plan plan,
                          std::vector<ValueType>* output_types = nullptr,
                          std::vector<Column>* output_columns = nullptr);
+// Returns the wrapped inner executor when `exec` is a
+// CeFeedbackObserverExecutor, or nullptr otherwise.
+const ExecutorBase* UnwrapCeFeedbackObserver(const ExecutorBase* exec) noexcept;
 
 struct AnalyzeRequest {
   std::vector<std::string> tables;
