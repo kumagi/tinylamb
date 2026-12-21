@@ -2863,8 +2863,11 @@ void HighProgram::AnalyzeOrder() {
         if (auto slots = AdjacentKeys(n, input)) {
           n.op = HighOp::kUniqueAdjacent;
           n.inputs.front().keys = std::move(*slots);
-          order = keys;
         }
+        // Both adjacent elimination and the ordered OOC sink emit a
+        // subsequence of the input, including after spill and replay.
+        if (distinct.ordered && !n.shared_cte && !input.shared_cte)
+          order = keys;
         break;
       }
       case HighOp::kWindow:

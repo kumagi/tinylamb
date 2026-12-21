@@ -9384,6 +9384,53 @@ TEST(HighProgramTest, SortBoundsRequireMatchingPayloadAndKeepExplicitZero) {
   EXPECT_FALSE(ImportHigh(source, {op}).Valid());
 }
 
+TEST(HighProgramTest, OrderedDistinctKeepsItsPrefixAcrossSpill) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("distinct_order_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  std::vector<Row> input;
+  for (int i = 63; i >= 0; --i)
+    for (int x : {4, 2, 4}) input.emplace_back(Row({Value(i), Value(x)}));
+  auto source = std::make_shared<ValuesPlan>(schema, std::move(input));
+  const auto k = ColumnValueExp("t.k");
+  auto sorted = std::make_shared<SortPlan>(
+      source, std::vector<SortKey>{
+                  {.expression = k, .ascending = true, .nulls_first = true}});
+  auto all = std::make_shared<DistinctPlan>(sorted);
+  Plan plan = std::make_shared<DistinctPlan>(all, std::vector<Expression>{k});
+  auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto* inner = FindInstruction(high, all.get());
+  ASSERT_NE(inner, nullptr);
+  ASSERT_EQ(inner->op, HighOp::kDistinct);
+  EXPECT_TRUE(inner->Distinct()->ordered);
+  ASSERT_EQ(inner->provided_order.size(), 1U);
+  EXPECT_EQ(inner->provided_order.front().slot, 0U);
+  EXPECT_EQ(high.Instructions().back().op, HighOp::kUniqueAdjacent);
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&] { budget.SetTestAlwaysSpill(false); });
+  for (bool spill : {false, true}) {
+    budget.SetTestAlwaysSpill(spill);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, ctx));
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    int next = 0;
+    while (exec.NextBatch(&batch))
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        EXPECT_EQ(batch.RowAt(i)[0], Value(next));
+        ++next;
+      }
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(next, 64);
+    if (spill) EXPECT_GT(exec.Metrics().ooc.spill_bytes, 0U);
+  }
+}
+
 TEST(HighProgramTest, PhysicalSortDistinctRechecksContiguityAfterEditing) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("distinct_edit_" + RandomString()));
