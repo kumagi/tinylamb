@@ -401,6 +401,9 @@ bool BlockedBloomRuntimeFilter::MergeOr(
   if (disabled_) {
     return false;
   }
+  if (this == &other) {
+    return true;
+  }
   if (other.disabled_ || split_block_ != other.split_block_ ||
       blocks_.size() != other.blocks_.size()) {
     DisableAndRelease();

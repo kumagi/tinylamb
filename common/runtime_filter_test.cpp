@@ -990,6 +990,10 @@ TEST(RuntimeFilterTest, BudgetedSplitBlockBloomMergeOrGrantAndSaturation) {
   EXPECT_TRUE(a->disabled());
   auto d = BlockedBloomRuntimeFilter::CreateBudgeted(10, 128, nullptr, true);
   ASSERT_NE(d, nullptr);
+  d->Insert(42);
+  EXPECT_TRUE(d->MergeOr(*d));
+  EXPECT_EQ(d->DistinctKeys(), 1U);
+  EXPECT_FALSE(d->Reject(42));
   EXPECT_FALSE(d->MergeOr(*c));
   EXPECT_TRUE(d->disabled());
   auto e = BlockedBloomRuntimeFilter::CreateBudgeted(10, 128, nullptr, true);
