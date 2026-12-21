@@ -785,6 +785,101 @@ TEST(RptTransferGraphTest, KeepsBackwardForStarChainAndSmallerSource) {
   EXPECT_EQ(smaller_src.backward_edges, 1U);
 }
 
+TEST(RptTransferGraphTest, SolvesAllComponentsCyclePassAndBudgetNdvGate) {
+  // Two disconnected components: (0: 10000 -- 1: 100) and (2: 5000 -- 3: 50).
+  const std::vector<RptGraphNode> two_comp_nodes = {
+      {.est_rows = 10000},
+      {.est_rows = 100, .has_selective_pred = true},
+      {.est_rows = 5000},
+      {.est_rows = 50, .has_selective_pred = true},
+  };
+  const std::vector<RptGraphEdge> two_comp_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+      {.u = 2,
+       .v = 3,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+  };
+  const auto two_comp = SolveRptTransferGraph(two_comp_nodes, two_comp_edges);
+
+  EXPECT_EQ(two_comp.components_solved, 2U);
+  EXPECT_EQ(two_comp.forward_edges, 2U);
+
+  // Triangle: 0 (5000) -- 1 (200) -- 2 (20) -- 0 (5000).
+  const std::vector<RptGraphNode> tri_nodes = {
+      {.est_rows = 5000},
+      {.est_rows = 200},
+      {.est_rows = 20, .has_selective_pred = true},
+  };
+  const std::vector<RptGraphEdge> tri_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+      {.u = 0,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+      {.u = 1,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+  };
+  const auto tri = SolveRptTransferGraph(tri_nodes, tri_edges);
+
+  EXPECT_EQ(tri.forward_edges, 2U);
+  EXPECT_EQ(tri.cycle_edges, 1U);
+  ASSERT_EQ(tri.edges.back().direction, RptTransferDirection::kCycle);
+  EXPECT_EQ(tri.edges.back().src_node, 2U);
+  EXPECT_EQ(tri.edges.back().dst_node, 1U);
+
+  RptGraphSolveOptions no_cycle;
+  no_cycle.enable_cycle_pass = false;
+  const auto tri_no_cycle =
+      SolveRptTransferGraph(tri_nodes, tri_edges, no_cycle);
+  EXPECT_EQ(tri_no_cycle.cycle_edges, 0U);
+
+  // Large (> 2097152 rows) source is allowed when bloom_budget_bytes fits and
+  // NDV proves savings > scan cost; blocked when budget saturates or NDV has
+  // no domain reduction.
+  const std::vector<RptGraphNode> big_nodes = {
+      {.est_rows = 50'000'000, .est_ndv = 50'000'000},
+      {.est_rows = 3'000'000, .has_selective_pred = true, .est_ndv = 3'000'000},
+  };
+  const std::vector<RptGraphEdge> big_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+  };
+  RptGraphSolveOptions generous;
+  generous.bloom_budget_bytes = size_t{8} << 20;
+  const auto big_ok = SolveRptTransferGraph(big_nodes, big_edges, generous);
+  EXPECT_EQ(big_ok.forward_edges, 1U);
+
+  RptGraphSolveOptions tight;
+  tight.bloom_budget_bytes = 4096;
+  const auto big_blocked = SolveRptTransferGraph(big_nodes, big_edges, tight);
+  EXPECT_EQ(big_blocked.forward_edges, 0U);
+
+  const std::vector<RptGraphNode> full_overlap_nodes = {
+      {.est_rows = 100'000, .est_ndv = 10'000},
+      {.est_rows = 50'000, .has_selective_pred = true, .est_ndv = 10'000},
+  };
+  const auto no_gain =
+      SolveRptTransferGraph(full_overlap_nodes, big_edges, generous);
+  EXPECT_EQ(no_gain.forward_edges, 0U);
+}
+
 TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
   using relational_detail::AggregateAccumulator;
   using relational_detail::AggregateInput;

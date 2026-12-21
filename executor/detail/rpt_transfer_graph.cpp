@@ -2,15 +2,19 @@
 #include "executor/detail/rpt_transfer_graph.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <queue>
 #include <ranges>
+#include <tuple>
 #include <utility>
 
 namespace tinylamb {
 
 namespace {
+
 RptSolvedEdge MakeSolvedEdge(size_t src, size_t dst, size_t ge_idx,
                              bool u_is_src, const RptGraphEdge& ge,
                              size_t src_rows, size_t dst_rows, uint32_t depth,
@@ -30,6 +34,90 @@ RptSolvedEdge MakeSolvedEdge(size_t src, size_t dst, size_t ge_idx,
       .direction = dir,
   };
 }
+
+bool MeetsRatio(size_t src_rows, size_t dst_rows, size_t ratio) noexcept {
+  if (src_rows == 0 || ratio == 0) {
+    return false;
+  }
+  return src_rows <= dst_rows / ratio;
+}
+
+double EstimatedSplitBlockBloomFpr(size_t distinct_keys,
+                                   size_t budget_bytes) noexcept {
+  constexpr size_t kBlockBytes = 64;
+  if (budget_bytes == 0 || distinct_keys == 0) {
+    return 0.0;
+  }
+  const size_t blocks = budget_bytes / kBlockBytes;
+  if (blocks == 0) {
+    return 1.0;
+  }
+  const size_t usable_bytes = std::bit_floor(blocks) * kBlockBytes;
+  const double total_bits = static_cast<double>(usable_bytes) * 8.0;
+  const double fill =
+      -std::expm1((-8.0 * static_cast<double>(distinct_keys)) / total_bits);
+  const double f2 = fill * fill;
+  const double f4 = f2 * f2;
+  return f4 * f4;
+}
+
+size_t ResolveEdgeNdv(const RptGraphNode& node, size_t edge_ndv) noexcept {
+  return edge_ndv > 0 ? edge_ndv : node.est_ndv;
+}
+
+struct TransferEval {
+  bool allowed{false};
+  bool has_ndv{false};
+  double reduction{0.0};
+};
+
+TransferEval EvaluateStandaloneTransfer(size_t src_rows, size_t dst_rows,
+                                        size_t src_ndv, size_t dst_ndv,
+                                        size_t legacy_cap,
+                                        const RptGraphSolveOptions& opt,
+                                        bool is_cycle) noexcept {
+  TransferEval ev;
+  if (legacy_cap != 0 && src_rows > legacy_cap) {
+    return ev;
+  }
+  const size_t eff_keys = src_ndv > 0 ? src_ndv : src_rows;
+  const double fpr =
+      EstimatedSplitBlockBloomFpr(eff_keys, opt.bloom_budget_bytes);
+  if (opt.bloom_budget_bytes > 0 && eff_keys > 0 && fpr > opt.max_bloom_fpr) {
+    return ev;
+  }
+  if (src_ndv > 0 && dst_ndv > 0) {
+    ev.has_ndv = true;
+    const double raw_pass = std::min(
+        1.0, static_cast<double>(src_ndv) / static_cast<double>(dst_ndv));
+    const double eff_pass = raw_pass + ((1.0 - raw_pass) * fpr);
+    ev.reduction = 1.0 - eff_pass;
+    if (is_cycle && ev.reduction < opt.min_cycle_reduction) {
+      return ev;
+    }
+    if (src_rows > 0 && dst_rows > 0) {
+      const double saved = static_cast<double>(dst_rows) * ev.reduction;
+      const double scan_cost =
+          static_cast<double>(src_rows) * opt.standalone_scan_cost_factor;
+      if (saved <= scan_cost) {
+        return ev;
+      }
+    }
+  }
+  ev.allowed = true;
+  return ev;
+}
+
+bool HasPair(const std::vector<std::pair<size_t, size_t>>& pairs, size_t src,
+             size_t dst) noexcept {
+  for (const auto& [s, d] : pairs) {
+    if (s == src && d == dst) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 RptGraphSolveResult SolveRptTransferGraph(
@@ -41,13 +129,6 @@ RptGraphSolveResult SolveRptTransferGraph(
   if (n < 2 || edges.empty()) {
     return out;
   }
-  size_t root = 0;
-  for (size_t i = 1; i < n; ++i) {
-    if (nodes[i].est_rows > nodes[root].est_rows) {
-      root = i;
-    }
-  }
-  out.root_node = root;
 
   struct AdjItem {
     size_t to;
@@ -64,222 +145,400 @@ RptGraphSolveResult SolveRptTransferGraph(
   }
 
   constexpr size_t kNoNode = std::numeric_limits<size_t>::max();
-  std::vector<bool> visited(n, false);
-  std::vector<size_t> parent(n, kNoNode), parent_edge(n, kNoNode),
-      sole_fwd_child(n, kNoNode), fwd_pruning_children(n, 0);
-  std::vector<bool> parent_edge_u_is_child(n, true), subtree_pruned(n, false);
-  std::vector<std::vector<size_t>> children(n);
-  std::vector<size_t> bfs_order;
-  bfs_order.reserve(n);
-
-  std::queue<size_t> q;
-  visited[root] = true;
-  q.push(root);
-  while (!q.empty()) {
-    const size_t cur = q.front();
-    q.pop();
-    bfs_order.push_back(cur);
-    std::vector<AdjItem> neighbors = adj[cur];
-    std::ranges::sort(neighbors, [&](const AdjItem& a, const AdjItem& b) {
-      const auto &na = nodes[a.to], &nb = nodes[b.to];
-      return std::tie(nb.has_selective_pred, na.est_rows, a.to) <
-             std::tie(na.has_selective_pred, nb.est_rows, b.to);
-    });
-    for (const AdjItem& nb : neighbors) {
-      if (visited[nb.to]) {
-        continue;
-      }
-      visited[nb.to] = true;
-      parent[nb.to] = cur;
-      parent_edge[nb.to] = nb.edge_idx;
-      parent_edge_u_is_child[nb.to] = !nb.forward_uv;
-      children[cur].push_back(nb.to);
-      q.push(nb.to);
-    }
-  }
-
+  std::vector<size_t> comp_of(n, kNoNode);
+  std::vector<size_t> parent(n, kNoNode);
+  std::vector<size_t> parent_edge(n, kNoNode);
+  std::vector<size_t> sole_fwd_child(n, kNoNode);
+  std::vector<size_t> fwd_pruning_children(n, 0);
+  std::vector<bool> parent_edge_u_is_child(n, true);
+  std::vector<bool> subtree_pruned(n, false);
+  std::vector<bool> bwd_pruned(n, false);
+  std::vector<bool> needs_standalone_inputs(n, false);
+  std::vector<bool> in_tree(edges.size(), false);
   std::vector<uint32_t> subtree_depth(n, 0);
+  std::vector<uint32_t> bwd_depth(n, 0);
+  std::vector<std::vector<size_t>> children(n);
+  std::vector<std::optional<RptSolvedEdge>> fwd_edge_for_child(n);
+  std::vector<std::optional<RptSolvedEdge>> covered_fwd_candidate(n);
   for (size_t i = 0; i < n; ++i) {
     subtree_pruned[i] = nodes[i].has_selective_pred;
   }
-  std::vector<std::optional<RptSolvedEdge>> fwd_edge_for_child(n),
-      covered_fwd_candidate(n);
 
-  size_t emitted_in_comp = 0;
-  for (unsigned long u : std::ranges::reverse_view(bfs_order)) {
-    if (u == root || parent[u] == kNoNode) {
-      continue;
+  bool set_primary_root = false;
+  while (true) {
+    // Pick the unvisited node with largest est_rows that participates in at
+    // least one valid edge (tie-break by lowest index).
+    size_t root = kNoNode;
+    for (size_t i = 0; i < n; ++i) {
+      if (comp_of[i] != kNoNode || adj[i].empty()) {
+        continue;
+      }
+      if (root == kNoNode || nodes[i].est_rows > nodes[root].est_rows) {
+        root = i;
+      }
     }
-    if (emitted_in_comp >= options.max_edges_per_component) {
+    if (root == kNoNode) {
       break;
     }
-    const size_t p = parent[u];
-    const auto& src_node = nodes[u];
-    const auto& dst_node = nodes[p];
-    if (!src_node.eligible_src || !dst_node.eligible_dst) {
-      continue;
+    const size_t cid = out.components_solved++;
+    if (!set_primary_root) {
+      out.root_node = root;
+      set_primary_root = true;
     }
-    const size_t ge_idx = parent_edge[u];
-    const RptGraphEdge& ge = edges[ge_idx];
-    const bool u_is_src = parent_edge_u_is_child[u];
-    if (!(u_is_src ? ge.allow_u_to_v : ge.allow_v_to_u)) {
-      continue;
-    }
-    const bool can_piggyback =
-        u_is_src ? ge.can_piggyback_u_to_v : ge.can_piggyback_v_to_u;
-    const bool smaller =
-        src_node.est_rows > 0 &&
-        src_node.est_rows * options.min_reduction_ratio <= dst_node.est_rows;
-    // A large unfiltered table with no incoming pruning filter has full key
-    // domain coverage against a foreign-key fact table; never spawn a
-    // standalone RptTransferBuild scan for it (tiny unfiltered tables <= 4096
-    // rows still allow standalone pre-scans when strictly smaller).
-    const bool allow_unfiltered_standalone =
-        smaller && src_node.est_rows <= 4096;
-    if (!subtree_pruned[u] && !can_piggyback && !allow_unfiltered_standalone) {
-      ++out.edges_pruned_unselective;
-      continue;
-    }
-    if (!subtree_pruned[u] && !smaller) {
-      ++out.edges_pruned_unselective;
-      continue;
-    }
-    const bool covered_by_df = u_is_src ? ge.covered_by_existing_df_u_to_v
-                                        : ge.covered_by_existing_df_v_to_u;
-    RptSolvedEdge solved = MakeSolvedEdge(
-        u, p, ge_idx, u_is_src, ge, src_node.est_rows, dst_node.est_rows,
-        subtree_depth[u] + 1, RptTransferDirection::kForward, false);
-    auto mark_pruning = [&](uint32_t depth) {
-      subtree_pruned[p] = true;
-      subtree_depth[p] = std::max(subtree_depth[p], depth);
-      ++fwd_pruning_children[p];
-      sole_fwd_child[p] = u;
-    };
-    if (covered_by_df && subtree_depth[u] == 0) {
-      covered_fwd_candidate[u] = std::move(solved);
-      mark_pruning(1);
-      continue;
-    }
-    if (!can_piggyback && src_node.est_rows > options.max_standalone_src_rows) {
-      continue;
-    }
-    solved.piggyback = can_piggyback;
-    fwd_edge_for_child[u] = std::move(solved);
-    ++emitted_in_comp;
-    mark_pruning(subtree_depth[u] + 1);
-  }
 
-  std::vector<RptSolvedEdge> bwd_edges;
-  std::vector<bool> bwd_pruned(n, false), needs_standalone_inputs(n, false);
-  std::vector<uint32_t> bwd_depth(n, 0);
-  if (options.enable_backward) {
-    for (const size_t p : bfs_order) {
+    std::vector<size_t> bfs_order;
+    std::queue<size_t> q;
+    comp_of[root] = cid;
+    q.push(root);
+    while (!q.empty()) {
+      const size_t cur = q.front();
+      q.pop();
+      bfs_order.push_back(cur);
+      std::vector<AdjItem> neighbors = adj[cur];
+      std::ranges::sort(neighbors, [&](const AdjItem& a, const AdjItem& b) {
+        const auto &na = nodes[a.to], &nb = nodes[b.to];
+        return std::tie(nb.has_selective_pred, na.est_rows, a.to) <
+               std::tie(na.has_selective_pred, nb.est_rows, b.to);
+      });
+      for (const AdjItem& nb : neighbors) {
+        if (comp_of[nb.to] != kNoNode) {
+          continue;
+        }
+        comp_of[nb.to] = cid;
+        parent[nb.to] = cur;
+        parent_edge[nb.to] = nb.edge_idx;
+        parent_edge_u_is_child[nb.to] = !nb.forward_uv;
+        in_tree[nb.edge_idx] = true;
+        children[cur].push_back(nb.to);
+        q.push(nb.to);
+      }
+    }
+
+    std::vector<std::pair<size_t, size_t>> emitted_pairs;
+    size_t emitted_in_comp = 0;
+
+    // 3. Forward pass (bottom-up toward component root).
+    for (size_t u : std::ranges::reverse_view(bfs_order)) {
+      if (u == root || parent[u] == kNoNode) {
+        continue;
+      }
       if (emitted_in_comp >= options.max_edges_per_component) {
         break;
       }
-      const auto& src_node = nodes[p];
-      if (!src_node.eligible_src ||
-          src_node.est_rows > options.max_backward_src_rows) {
+      const size_t p = parent[u];
+      const auto& src_node = nodes[u];
+      const auto& dst_node = nodes[p];
+      if (!src_node.eligible_src || !dst_node.eligible_dst) {
         continue;
       }
-      for (const size_t u : children[p]) {
+      const size_t ge_idx = parent_edge[u];
+      const RptGraphEdge& ge = edges[ge_idx];
+      const bool u_is_src = parent_edge_u_is_child[u];
+      if (!(u_is_src ? ge.allow_u_to_v : ge.allow_v_to_u)) {
+        continue;
+      }
+      const bool can_piggyback =
+          u_is_src ? ge.can_piggyback_u_to_v : ge.can_piggyback_v_to_u;
+      const size_t src_ndv =
+          ResolveEdgeNdv(src_node, u_is_src ? ge.u_est_ndv : ge.v_est_ndv);
+      const size_t dst_ndv =
+          ResolveEdgeNdv(dst_node, u_is_src ? ge.v_est_ndv : ge.u_est_ndv);
+      const bool has_ndv_reduction =
+          src_ndv > 0 && dst_ndv > 0 && src_ndv < dst_ndv;
+      const bool smaller = MeetsRatio(src_node.est_rows, dst_node.est_rows,
+                                      options.min_reduction_ratio) ||
+                           has_ndv_reduction;
+      // An unpruned large table with unknown NDV has full key domain coverage
+      // against an FK fact table; allow standalone pre-scan when tiny (<= 4096)
+      // or when explicit NDV proves genuine domain reduction.
+      const bool allow_unfiltered_standalone =
+          smaller && (src_node.est_rows <= 4096 || has_ndv_reduction);
+      if (!subtree_pruned[u] && !can_piggyback &&
+          !allow_unfiltered_standalone) {
+        ++out.edges_pruned_unselective;
+        continue;
+      }
+      if (!subtree_pruned[u] && !smaller) {
+        ++out.edges_pruned_unselective;
+        continue;
+      }
+      const bool covered_by_df = u_is_src ? ge.covered_by_existing_df_u_to_v
+                                          : ge.covered_by_existing_df_v_to_u;
+      RptSolvedEdge solved = MakeSolvedEdge(
+          u, p, ge_idx, u_is_src, ge, src_node.est_rows, dst_node.est_rows,
+          subtree_depth[u] + 1, RptTransferDirection::kForward, false);
+      auto mark_pruning = [&](uint32_t depth) {
+        subtree_pruned[p] = true;
+        subtree_depth[p] = std::max(subtree_depth[p], depth);
+        ++fwd_pruning_children[p];
+        sole_fwd_child[p] = u;
+      };
+      if (covered_by_df && subtree_depth[u] == 0) {
+        covered_fwd_candidate[u] = std::move(solved);
+        mark_pruning(1);
+        continue;
+      }
+      if (!can_piggyback) {
+        const TransferEval ev = EvaluateStandaloneTransfer(
+            src_node.est_rows, dst_node.est_rows, src_ndv, dst_ndv,
+            options.max_standalone_src_rows, options, /*is_cycle=*/false);
+        if (!ev.allowed) {
+          continue;
+        }
+      }
+      solved.piggyback = can_piggyback;
+      fwd_edge_for_child[u] = std::move(solved);
+      emitted_pairs.emplace_back(u, p);
+      ++emitted_in_comp;
+      mark_pruning(subtree_depth[u] + 1);
+    }
+
+    // 4. Backward pass (top-down from component root to child nodes).
+    std::vector<RptSolvedEdge> bwd_edges;
+    if (options.enable_backward) {
+      for (const size_t p : bfs_order) {
         if (emitted_in_comp >= options.max_edges_per_component) {
           break;
         }
-        const bool external_pruning =
-            bwd_pruned[p] || fwd_pruning_children[p] >= 2 ||
-            (fwd_pruning_children[p] == 1 && sole_fwd_child[p] != u);
-        const bool pruned_outside_u =
-            src_node.has_selective_pred || external_pruning;
-        if (!pruned_outside_u) {
+        const auto& src_node = nodes[p];
+        if (!src_node.eligible_src) {
           continue;
         }
-        const auto& dst_node = nodes[u];
-        if (!dst_node.eligible_dst ||
-            dst_node.est_rows < options.min_backward_dst_rows) {
-          continue;
+        for (const size_t u : children[p]) {
+          if (emitted_in_comp >= options.max_edges_per_component) {
+            break;
+          }
+          const bool external_pruning =
+              bwd_pruned[p] || fwd_pruning_children[p] >= 2 ||
+              (fwd_pruning_children[p] == 1 && sole_fwd_child[p] != u);
+          const bool pruned_outside_u =
+              src_node.has_selective_pred || external_pruning;
+          if (!pruned_outside_u) {
+            continue;
+          }
+          const auto& dst_node = nodes[u];
+          if (!dst_node.eligible_dst ||
+              dst_node.est_rows < options.min_backward_dst_rows) {
+            continue;
+          }
+          // Skip a standalone backward pre-scan from a larger (or equal) node
+          // p into a leaf child u whose forward edge u -> p is already
+          // attached to the join build (native dynamic filter or piggyback)
+          // when p receives no pruning from outside (p, u). Emitting p -> u
+          // would also promote u -> p to a standalone pre-scan in step 5,
+          // scanning both tables twice only to filter a smaller leaf with a
+          // larger key set.
+          const bool u_fwd_build_attached =
+              covered_fwd_candidate[u].has_value() ||
+              (fwd_edge_for_child[u].has_value() &&
+               fwd_edge_for_child[u]->piggyback);
+          if (!external_pruning && children[u].empty() &&
+              u_fwd_build_attached && src_node.est_rows >= dst_node.est_rows) {
+            continue;
+          }
+          const size_t ge_idx = parent_edge[u];
+          const bool bwd_u_is_src = !parent_edge_u_is_child[u];
+          const RptGraphEdge& bwd_ge = edges[ge_idx];
+          if (!(bwd_u_is_src ? bwd_ge.allow_u_to_v : bwd_ge.allow_v_to_u)) {
+            continue;
+          }
+          const bool bwd_covered_by_df =
+              bwd_u_is_src ? bwd_ge.covered_by_existing_df_u_to_v
+                           : bwd_ge.covered_by_existing_df_v_to_u;
+          if (bwd_covered_by_df) {
+            continue;
+          }
+          const size_t src_ndv = ResolveEdgeNdv(
+              src_node, bwd_u_is_src ? bwd_ge.u_est_ndv : bwd_ge.v_est_ndv);
+          const size_t dst_ndv = ResolveEdgeNdv(
+              dst_node, bwd_u_is_src ? bwd_ge.v_est_ndv : bwd_ge.u_est_ndv);
+          const TransferEval ev = EvaluateStandaloneTransfer(
+              src_node.est_rows, dst_node.est_rows, src_ndv, dst_ndv,
+              options.max_backward_src_rows, options, /*is_cycle=*/false);
+          if (!ev.allowed) {
+            continue;
+          }
+          bwd_edges.push_back(MakeSolvedEdge(
+              p, u, ge_idx, bwd_u_is_src, bwd_ge, src_node.est_rows,
+              dst_node.est_rows, bwd_depth[p] + 1,
+              RptTransferDirection::kBackward, false));
+          emitted_pairs.emplace_back(p, u);
+          ++emitted_in_comp;
+          bwd_pruned[u] = true;
+          bwd_depth[u] = bwd_depth[p] + 1;
+          needs_standalone_inputs[p] = true;
         }
-        // Skip a standalone backward pre-scan from a larger (or equal) node p
-        // into a leaf child u whose forward edge u -> p is already attached to
-        // the join build (native dynamic filter or piggyback) when p receives
-        // no pruning from outside (p, u). Emitting p -> u would also promote
-        // u -> p to a standalone pre-scan in step 5, scanning both tables
-        // twice only to filter a smaller leaf with a larger key set.
-        const bool u_fwd_build_attached =
-            covered_fwd_candidate[u].has_value() ||
-            (fwd_edge_for_child[u].has_value() &&
-             fwd_edge_for_child[u]->piggyback);
-        if (!external_pruning && children[u].empty() && u_fwd_build_attached &&
-            src_node.est_rows >= dst_node.est_rows) {
-          continue;
-        }
-        const size_t ge_idx = parent_edge[u];
-        const bool bwd_u_is_src = !parent_edge_u_is_child[u];
-        const RptGraphEdge& bwd_ge = edges[ge_idx];
-        if (!(bwd_u_is_src ? bwd_ge.allow_u_to_v : bwd_ge.allow_v_to_u)) {
-          continue;
-        }
-        const bool bwd_covered_by_df =
-            bwd_u_is_src ? bwd_ge.covered_by_existing_df_u_to_v
-                         : bwd_ge.covered_by_existing_df_v_to_u;
-        if (bwd_covered_by_df) {
-          continue;
-        }
-        bwd_edges.push_back(MakeSolvedEdge(
-            p, u, ge_idx, bwd_u_is_src, bwd_ge, src_node.est_rows,
-            dst_node.est_rows, bwd_depth[p] + 1,
-            RptTransferDirection::kBackward, false));
-        ++emitted_in_comp;
-        bwd_pruned[u] = true;
-        bwd_depth[u] = bwd_depth[p] + 1;
-        needs_standalone_inputs[p] = true;
       }
     }
-  }
 
-  // 5. Standalone promotion for Forward inputs of any standalone Forward or
-  // Backward source (e.g. region -> nation -> customer in TPC-H Q5).
-  for (size_t u = 0; u < n; ++u) {
-    if (fwd_edge_for_child[u].has_value() &&
-        !fwd_edge_for_child[u]->piggyback) {
-      needs_standalone_inputs[u] = true;
+    // 4b. Cycle-closing 2nd pass over unvisited non-tree edges in this
+    // component whose expected reduction exceeds threshold.
+    std::vector<RptSolvedEdge> cycle_edges;
+    if (options.enable_cycle_pass &&
+        emitted_in_comp < options.max_edges_per_component) {
+      struct CycleCand {
+        size_t src{0};
+        size_t dst{0};
+        size_t ge_idx{0};
+        bool u_is_src{true};
+        bool src_pruned{false};
+        double reduction{0.0};
+      };
+      std::vector<CycleCand> cands;
+      auto eval_dir = [&](size_t ei, size_t src, size_t dst,
+                          bool u_is_src) -> std::optional<CycleCand> {
+        const RptGraphEdge& ge = edges[ei];
+        if (!(u_is_src ? ge.allow_u_to_v : ge.allow_v_to_u)) {
+          return std::nullopt;
+        }
+        if (u_is_src ? ge.covered_by_existing_df_u_to_v
+                     : ge.covered_by_existing_df_v_to_u) {
+          return std::nullopt;
+        }
+        if (!nodes[src].eligible_src || !nodes[dst].eligible_dst) {
+          return std::nullopt;
+        }
+        const size_t src_ndv =
+            ResolveEdgeNdv(nodes[src], u_is_src ? ge.u_est_ndv : ge.v_est_ndv);
+        const size_t dst_ndv =
+            ResolveEdgeNdv(nodes[dst], u_is_src ? ge.v_est_ndv : ge.u_est_ndv);
+        const TransferEval ev = EvaluateStandaloneTransfer(
+            nodes[src].est_rows, nodes[dst].est_rows, src_ndv, dst_ndv,
+            options.max_standalone_src_rows, options, /*is_cycle=*/true);
+        if (!ev.allowed) {
+          return std::nullopt;
+        }
+        double reduction = ev.reduction;
+        if (!ev.has_ndv) {
+          if (!MeetsRatio(nodes[src].est_rows, nodes[dst].est_rows,
+                          options.min_cycle_reduction_ratio)) {
+            return std::nullopt;
+          }
+          reduction = 1.0 - (static_cast<double>(nodes[src].est_rows) /
+                             static_cast<double>(nodes[dst].est_rows));
+        }
+        return CycleCand{
+            .src = src,
+            .dst = dst,
+            .ge_idx = ei,
+            .u_is_src = u_is_src,
+            .src_pruned = subtree_pruned[src] || bwd_pruned[src],
+            .reduction = reduction,
+        };
+      };
+      for (size_t ei = 0; ei < edges.size(); ++ei) {
+        if (in_tree[ei]) {
+          continue;
+        }
+        const RptGraphEdge& ge = edges[ei];
+        if (ge.u >= n || ge.v >= n || ge.u == ge.v || ge.key_types.empty() ||
+            comp_of[ge.u] != cid || comp_of[ge.v] != cid) {
+          continue;
+        }
+        const auto c_uv = eval_dir(ei, ge.u, ge.v, true);
+        const auto c_vu = eval_dir(ei, ge.v, ge.u, false);
+        if (c_uv && c_vu) {
+          const bool pick_uv = std::tie(c_uv->src_pruned, c_uv->reduction,
+                                        nodes[c_vu->src].est_rows, c_vu->src) >=
+                               std::tie(c_vu->src_pruned, c_vu->reduction,
+                                        nodes[c_uv->src].est_rows, c_uv->src);
+          cands.push_back(pick_uv ? *c_uv : *c_vu);
+        } else if (c_uv) {
+          cands.push_back(*c_uv);
+        } else if (c_vu) {
+          cands.push_back(*c_vu);
+        }
+      }
+      std::ranges::sort(cands, [&](const CycleCand& a, const CycleCand& b) {
+        return std::tie(b.src_pruned, b.reduction, nodes[a.src].est_rows,
+                        a.ge_idx) < std::tie(a.src_pruned, a.reduction,
+                                             nodes[b.src].est_rows, b.ge_idx);
+      });
+      for (const CycleCand& cc : cands) {
+        if (emitted_in_comp >= options.max_edges_per_component) {
+          break;
+        }
+        if (HasPair(emitted_pairs, cc.src, cc.dst) ||
+            HasPair(emitted_pairs, cc.dst, cc.src)) {
+          continue;
+        }
+        if (parent[cc.src] == cc.dst &&
+            covered_fwd_candidate[cc.src].has_value()) {
+          continue;
+        }
+        const uint32_t depth =
+            std::max(subtree_depth[cc.src], bwd_depth[cc.src]) + 1;
+        cycle_edges.push_back(MakeSolvedEdge(
+            cc.src, cc.dst, cc.ge_idx, cc.u_is_src, edges[cc.ge_idx],
+            nodes[cc.src].est_rows, nodes[cc.dst].est_rows, depth,
+            RptTransferDirection::kCycle, false));
+        emitted_pairs.emplace_back(cc.src, cc.dst);
+        ++emitted_in_comp;
+        needs_standalone_inputs[cc.src] = true;
+      }
     }
-  }
-  for (const size_t p : bfs_order) {
-    if (!needs_standalone_inputs[p]) {
-      continue;
+
+    // 5. Standalone promotion for Forward inputs of any standalone Forward,
+    // Backward, or Cycle source (e.g. region -> nation -> customer in TPC-H
+    // Q5).
+    for (const size_t u : bfs_order) {
+      if (fwd_edge_for_child[u].has_value() &&
+          !fwd_edge_for_child[u]->piggyback) {
+        needs_standalone_inputs[u] = true;
+      }
     }
-    for (const size_t c : children[p]) {
-      if (fwd_edge_for_child[c].has_value()) {
-        if (fwd_edge_for_child[c]->piggyback) {
-          if (nodes[c].est_rows <= options.max_standalone_src_rows) {
-            fwd_edge_for_child[c]->piggyback = false;
+    for (const size_t p : bfs_order) {
+      if (!needs_standalone_inputs[p]) {
+        continue;
+      }
+      for (const size_t c : children[p]) {
+        auto can_promote = [&]() {
+          const RptGraphEdge& ge = edges[parent_edge[c]];
+          const bool u_is_src = parent_edge_u_is_child[c];
+          return EvaluateStandaloneTransfer(
+                     nodes[c].est_rows, nodes[p].est_rows,
+                     ResolveEdgeNdv(nodes[c],
+                                    u_is_src ? ge.u_est_ndv : ge.v_est_ndv),
+                     ResolveEdgeNdv(nodes[p],
+                                    u_is_src ? ge.v_est_ndv : ge.u_est_ndv),
+                     options.max_standalone_src_rows, options,
+                     /*is_cycle=*/false)
+              .allowed;
+        };
+        if (fwd_edge_for_child[c].has_value()) {
+          if (fwd_edge_for_child[c]->piggyback) {
+            if (can_promote()) {
+              fwd_edge_for_child[c]->piggyback = false;
+              needs_standalone_inputs[c] = true;
+            }
+          } else {
             needs_standalone_inputs[c] = true;
           }
-        } else {
+        } else if (covered_fwd_candidate[c].has_value() && can_promote() &&
+                   emitted_in_comp < options.max_edges_per_component) {
+          fwd_edge_for_child[c] = std::move(covered_fwd_candidate[c]);
+          fwd_edge_for_child[c]->piggyback = false;
+          ++emitted_in_comp;
           needs_standalone_inputs[c] = true;
         }
-      } else if (covered_fwd_candidate[c].has_value() &&
-                 nodes[c].est_rows <= options.max_standalone_src_rows &&
-                 emitted_in_comp < options.max_edges_per_component) {
-        fwd_edge_for_child[c] = std::move(covered_fwd_candidate[c]);
-        fwd_edge_for_child[c]->piggyback = false;
-        ++emitted_in_comp;
-        needs_standalone_inputs[c] = true;
       }
     }
-  }
 
-  // 6. Emit Forward edges bottom-up, then Backward edges top-down.
-  for (unsigned long u : std::ranges::reverse_view(bfs_order)) {
-    if (fwd_edge_for_child[u].has_value()) {
-      out.edges.push_back(std::move(*fwd_edge_for_child[u]));
-      ++out.forward_edges;
+    // 6. Emit Forward bottom-up, Backward top-down, then Cycle-closing edges.
+    for (size_t u : std::ranges::reverse_view(bfs_order)) {
+      if (fwd_edge_for_child[u].has_value()) {
+        out.edges.push_back(std::move(*fwd_edge_for_child[u]));
+        ++out.forward_edges;
+      }
     }
-  }
-  for (RptSolvedEdge& bwd : bwd_edges) {
-    out.edges.push_back(std::move(bwd));
-    ++out.backward_edges;
+    for (RptSolvedEdge& bwd : bwd_edges) {
+      out.edges.push_back(std::move(bwd));
+      ++out.backward_edges;
+    }
+    for (RptSolvedEdge& cyc : cycle_edges) {
+      out.edges.push_back(std::move(cyc));
+      ++out.cycle_edges;
+    }
   }
   return out;
 }

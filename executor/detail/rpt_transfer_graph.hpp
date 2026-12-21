@@ -14,6 +14,7 @@ namespace tinylamb {
 enum class RptTransferDirection : uint8_t {
   kForward = 0,
   kBackward = 1,
+  kCycle = 2,
 };
 
 struct RptGraphNode {
@@ -21,6 +22,7 @@ struct RptGraphNode {
   bool has_selective_pred{false};
   bool eligible_src{true};
   bool eligible_dst{true};
+  size_t est_ndv{0};  // 0 = unknown (falls back to est_rows)
 };
 
 struct RptGraphEdge {
@@ -37,6 +39,9 @@ struct RptGraphEdge {
   // Directional transfer permissions (e.g. LEFT OUTER allows u->v only).
   bool allow_u_to_v{true};
   bool allow_v_to_u{true};
+  // Optional key-column NDV estimates (0 = unknown; falls back to node NDV).
+  size_t u_est_ndv{0};
+  size_t v_est_ndv{0};
 };
 
 struct RptSolvedEdge {
@@ -55,29 +60,52 @@ struct RptSolvedEdge {
 };
 
 struct RptGraphSolveOptions {
-  // Cap estimated rows for a standalone (non-piggyback) Forward pre-scan.
-  size_t max_standalone_src_rows{2097152};
+  // Optional legacy upper cap for standalone Forward source rows (0 = disabled;
+  // standalone gating uses cost/NDV + `bloom_budget_bytes`).
+  size_t max_standalone_src_rows{0};
   // Minimum estimated dst/src row ratio required for an unselective source to
-  // trigger a Forward pre-scan.
+  // trigger a Forward pre-scan when NDV is unavailable.
   size_t min_reduction_ratio{2};
-  // Upper bound on emitted edges (Forward + Backward) per join component.
+  // Upper bound on emitted edges (Forward + Backward + Cycle) per join
+  // component (planning-time guard).
   size_t max_edges_per_component{16};
-  // Enable Backward pass (top-down from LargestRoot to child nodes).
+  // Enable Backward pass (top-down from component root to child nodes).
   bool enable_backward{true};
-  // Cap estimated rows of a Backward transfer source scan.
-  size_t max_backward_src_rows{2097152};
+  // Optional legacy upper cap for Backward source rows (0 = disabled;
+  // standalone gating uses cost/NDV + `bloom_budget_bytes`).
+  size_t max_backward_src_rows{0};
   // Minimum estimated rows of a Backward transfer destination node.
   size_t min_backward_dst_rows{1024};
+  // Filter memory budget in bytes for rejecting standalone transfers whose
+  // split-block Bloom filter would saturate (FPR > `max_bloom_fpr`).
+  // 0 disables the budget saturation gate.
+  size_t bloom_budget_bytes{size_t{4} << 20};
+  // Maximum estimated Bloom FPR before suppressing a standalone transfer.
+  double max_bloom_fpr{0.5};
+  // Cost multiplier comparing standalone source scan rows against expected
+  // destination rows eliminated when both source and destination NDVs are
+  // known.
+  double standalone_scan_cost_factor{1.0};
+  // Enable cycle-closing 2nd pass over unvisited non-tree edges after MST
+  // Forward and Backward passes.
+  bool enable_cycle_pass{true};
+  // Minimum expected fractional reduction (1 - pass_rate) for a cycle-closing
+  // edge when both NDVs are known.
+  double min_cycle_reduction{0.25};
+  // Minimum dst/src row ratio for a cycle-closing edge when NDV is unknown.
+  size_t min_cycle_reduction_ratio{2};
 };
 
 struct RptGraphSolveResult {
   size_t root_node{0};
-  // Ordered [Forward bottom-up..., Backward top-down...] for topological
-  // execution.
+  // Ordered per component as [Forward bottom-up..., Backward top-down...,
+  // Cycle-closing 2nd pass...] for topological execution.
   std::vector<RptSolvedEdge> edges;
   size_t edges_pruned_unselective{0};
   size_t forward_edges{0};
   size_t backward_edges{0};
+  size_t cycle_edges{0};
+  size_t components_solved{0};
 };
 
 // Pure graph-level Robust Predicate Transfer (RPT) solver shared by
