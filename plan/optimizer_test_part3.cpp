@@ -4367,4 +4367,50 @@ TEST_F(OptimizerTest, Stage1bRboAntiJoinRegressions) {
   EXPECT_TRUE(false_sel_rows.empty());
 }
 
+TEST_F(OptimizerTest, DecorrelatedSelfJoinAliasKeepsOuterResidual) {
+  {
+    TransactionContext w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, orders,
+        rs_->CreateTable(
+            w, Schema("SelfOrders", {Column("id", ValueType::kInt64),
+                                     Column("k", ValueType::kInt64),
+                                     Column("x", ValueType::kInt64),
+                                     Column("y", ValueType::kInt64)})));
+    ASSERT_SUCCESS(
+        orders
+            .Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{1}),
+                                 Value(int64_t{1}), Value(int64_t{10})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        orders
+            .Insert(w.txn_, Row({Value(int64_t{2}), Value(int64_t{1}),
+                                 Value(int64_t{8}), Value(int64_t{5})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        orders
+            .Insert(w.txn_, Row({Value(int64_t{3}), Value(int64_t{2}),
+                                 Value(int64_t{4}), Value(int64_t{2})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        orders
+            .Insert(w.txn_, Row({Value(int64_t{4}), Value(int64_t{2}),
+                                 Value(int64_t{1}), Value(int64_t{3})}))
+            .GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  // Row 1 (k=1, y=10) must NOT match row 2 (a.x=8, a.y=5): outer
+  // SelfOrders.y must stay bound to the outer table, not inner $sub_0.y.
+  const std::vector<Row> rows = ExecSqlRows(
+      *rs_,
+      "SELECT id FROM SelfOrders WHERE EXISTS ("
+      "SELECT 1 FROM SelfOrders a "
+      "WHERE a.k = SelfOrders.k AND a.x > SelfOrders.y) ORDER BY id");
+
+  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(int64_t{2})}),
+                                    Row({Value(int64_t{3})}),
+                                    Row({Value(int64_t{4})})}));
+}
+
 }  // namespace tinylamb
