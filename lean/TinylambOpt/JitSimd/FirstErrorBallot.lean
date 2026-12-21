@@ -555,6 +555,39 @@ theorem strict_failure_mask (l r : LeftResult) (isOr : Bool) :
         then leftFailure r else none) := by
   cases isOr <;> cases l <;> cases r <;> rfl
 
+/-- A raw word is checked only after evaluating both operands of XOR.
+Execution errors remain distinct from the later domain check. The JIT
+needs only the failure bit and the nullable result on successful lanes.
+The two error values model ordered replay, not kernel diagnostics. -/
+theorem eager_xor (l r : Except ErrKind LeftResult) :
+    let result : Except ErrKind LeftResult := l.bind fun a => r.bind fun b =>
+      Except.ok (match a, b with
+        | .fail e, _ | _, .fail e => LeftResult.fail e
+        | .unknown, _ | _, .unknown => .unknown
+        | .pass, .reject | .reject, .pass => .pass
+        | _, _ => .reject)
+    let failure : Except ErrKind LeftResult → Option ErrKind := fun x : Except ErrKind LeftResult =>
+      match x with
+      | .error e => some e
+      | .ok v => leftFailure v
+    let word : Except ErrKind LeftResult → LeftResult := fun x : Except ErrKind LeftResult =>
+      match x with
+      | .ok v => v
+      | .error e => LeftResult.fail e
+    failure result = (match l, r with
+      | .error e, _ | _, .error e => some e
+      | .ok a, .ok b => (leftFailure a).or (leftFailure b)) ∧
+    (failure result).isSome = ((failure l).isSome || (failure r).isSome) ∧
+    (failure result = none →
+      word result = if word l = .unknown ∨ word r = .unknown then .unknown
+                    else if word l = word r then .reject else .pass) := by
+  cases l with
+  | error e => cases r <;> simp [Except.bind]
+  | ok a =>
+    cases r with
+    | error e => cases a <;> simp [Except.bind, leftFailure]
+    | ok b => cases a <;> cases b <;> simp [Except.bind, leftFailure]
+
 end Demand
 
 /-! The speculative interpreter publishes only complete batches. Here E

@@ -116,7 +116,8 @@ struct LambScalar {
   [[nodiscard]] static bool IsLogical(BinaryOperation op) noexcept {
     return op == BinaryOperation::kAnd || op == BinaryOperation::kOr;
   }
-  // XOR consumes two predicates but never guards its right operand.
+  // XOR checks both INT64 payloads at the operation, after both children
+  // have run. Only short-circuit operators need prechecked predicates.
   [[nodiscard]] static bool TakesPredicates(BinaryOperation op) noexcept {
     return IsLogical(op) || op == BinaryOperation::kXor;
   }
@@ -922,8 +923,9 @@ struct LambScalar {
           [[fallthrough]];
         case Kind::kBinary:
           if (inst.lhs >= id || inst.rhs >= id ||
-              Predicate(code[inst.lhs]) != TakesPredicates(inst.op) ||
-              Predicate(code[inst.rhs]) != TakesPredicates(inst.op) ||
+              (inst.op != BinaryOperation::kXor &&
+               (Predicate(code[inst.lhs]) != IsLogical(inst.op) ||
+                Predicate(code[inst.rhs]) != IsLogical(inst.op))) ||
               (tree &&
                (inst.rhs != id - 1 || first(inst.rhs) != inst.lhs + 1)) ||
               BinaryResult(inst.op, code[inst.lhs].type, code[inst.rhs].type) !=

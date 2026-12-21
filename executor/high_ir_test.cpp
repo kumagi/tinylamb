@@ -2179,6 +2179,43 @@ TEST(HighProgramTest, ConditionalNumericPromotionRetainsIntegerScale) {
   }
 }
 
+TEST(HighProgramTest, XorValidatesRawWordsAfterBothChildrenRun) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b");
+  const auto zero = ConstantValueExp(Value(0));
+  const auto missing = ConstantValueExp(Value());
+  const auto exclusive = BinaryExpressionExp(a, kXor, b);
+  DataChunk input(schema);
+  std::vector<uint32_t> good, bad, all;
+  const std::array<Value, 5> words{Value(), Value(0), Value(1), Value(-1),
+                                   Value(2)};
+  for (size_t i = 0; i < words.size(); ++i) {
+    for (size_t j = 0; j < words.size(); ++j) {
+      all.push_back(input.Size());
+      (i < 3 && j < 3 ? good : bad).push_back(input.Size());
+      input.Append(Row({words[i], words[j]}));
+    }
+  }
+
+  CheckBuiltinStage(schema, input, exclusive, good, bad);
+  CheckBuiltinStage(schema, input, BinaryExpressionExp(missing, kXor, b),
+                    {0, 1, 2}, {3, 4});
+  CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {exclusive}), all,
+                    {});
+  CheckBuiltinStage(schema, input, BinaryExpressionExp(zero, kAnd, exclusive),
+                    all, {});
+  // An invalid left word must not preempt division by zero on the right.
+  const auto quotient =
+      BinaryExpressionExp(ConstantValueExp(Value(1)), kDivide, b);
+  const auto positive = BinaryExpressionExp(quotient, kGreaterThan, zero);
+  CheckBuiltinStage(schema, input, BinaryExpressionExp(a, kXor, positive),
+                    {2, 5, 12}, {16, 21, 17});
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, BinaryExpressionExp(a, kXor, quotient), schema));
+}
+
 TEST(HighProgramTest, FullWidthIdentityCastsKeepTheOperandAndItsErrors) {
   const Schema schema(
       "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});

@@ -135,7 +135,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     auto operand = [&](const Expression& e) {
       if (code.size() >= UINT32_MAX) return false;
       const bool logical = LambScalar::IsLogical(op);
-      if ((compare || logical) && null_literal(e))
+      if ((compare || LambScalar::TakesPredicates(op)) && null_literal(e))
         code.push_back({kNull});
       else if (!emit(emit, e))
         return false;

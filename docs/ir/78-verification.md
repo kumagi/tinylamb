@@ -118,6 +118,8 @@
 
 [PassingRows.Demand](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) は真、偽、NULL、エラーを区別する。`and_pass` と `or_reject` は両辺に伝えられる真偽を、`not_demand` は反転を示す。`skipped_right` は真の OR が右辺の失敗を隠す反例である。[PassingRowsReuseOnlyDemandedShortCircuitOperands](../../executor/high_ir_test.cpp) は定義の対応、NULL、選択順、未評価の乗算と回復で飛ばされる入力を検査する。Lean の命題は個々の論理演算を対象とし、C++ のメタデータ生成全体の証明は含まない。
 
+`eager_xor` では子の評価失敗と評価後の型検査失敗を区別し、再実行の失敗順、両辺の失敗ビットの論理和、成功時の三値の一致を示した。入力ワードの分類は前提であり、[XorValidatesRawWordsAfterBothChildrenRun](../../executor/high_ir_test.cpp) で NULL・0・1・−1・2 の全組合せと、右辺のゼロ除算、回復と短絡を検査する。
+
 同じモジュールの `strict_word` は、64 ビット語の符号なし値が 1 以下かを検査して下位 1 ビットを渡すと、NULL・0・1・不正値の判定が保たれ、親での再検査に失敗しないことを示す。`strict_failure_mask` は AND・OR の最初の SQL エラーが左辺の失敗と要求された右辺の失敗から決まることを示す。診断内容と資源エラーは証明の対象外。[JIT](../../expression/jit_test.cpp) で有効行の失敗と短絡を、[バッチ評価](../../executor/executor_extra_test.cpp) で AST のエラー文と回復結果を照合する。
 
 [PassingRows.Batch](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) の `published` と `commit_or_replay` は、決定的な行単位の選択・射影を仮実行し、成功したバッチだけを公開して SQL エラー時に元の演算子順で再実行すると、先に全行を選択してから射影する評価と一致することを示す。射影を行内の単一関数として扱う。複数列の先頭エラーは ProjectionReplay の検証範囲で、資源不足・キャンセルはこのモデルから除く。`HighProgramTest.FilterProductFeedsSharedProjectionRootsOnPassingRows` は起動行数の前後、重複行、行位置、予約拒否、失敗時の出力・観測行数の保持を検査する。`PassingRowReplayReportsLaterFilterFailureFirst` は先頭行の射影のゼロ除算より後続行のフィルタの乗算オーバーフローを優先することをパイプラインで確認する。
