@@ -862,6 +862,47 @@ TEST(SetOpTemporalCoercionSqlTest, CoercesStringArmsAndRejectsInvalid) {
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST(RecursiveCteTemporalCoercionSqlTest, CoercesStringTermToTemporalAnchor) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_rcte_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto run = [&](std::string_view sql) -> StatusOr<std::vector<Row>> {
+    ASSIGN_OR_RETURN(QueryResult, res, engine.Execute(ctx, sql));
+    std::vector<Row> rows = res.Collect();
+    if (!res.GetStatus().ok()) {
+      return res.GetStatus();
+    }
+    return rows;
+  };
+
+  const auto ts = run(
+      "WITH RECURSIVE r AS (SELECT TIMESTAMP '2026-01-01 00:00:00+00' AS ts, "
+      "0 AS n UNION ALL SELECT '2026-01-02 00:00:00+00', n + 1 FROM r "
+      "WHERE n < 1) SELECT ts FROM r ORDER BY ts");
+  const auto iv =
+      run("WITH RECURSIVE r AS (SELECT INTERVAL 1 DAY AS v, 0 AS n UNION ALL "
+          "SELECT '0-0 2 0:0:0', n + 1 FROM r WHERE n < 1) "
+          "SELECT v FROM r ORDER BY n");
+  const auto bad = run(
+      "WITH RECURSIVE r AS (SELECT TIMESTAMP '2026-01-01 00:00:00+00' AS ts, "
+      "0 AS n UNION ALL SELECT 'not-a-ts', n + 1 FROM r WHERE n < 1) "
+      "SELECT ts FROM r");
+
+  ASSERT_TRUE(ts.HasValue()) << ts.GetStatus();
+  EXPECT_EQ(ts.Value(),
+            (std::vector<Row>{Row({Value::Timestamp(*ParseTimestampText(
+                                  "2026-01-01 00:00:00+00"))}),
+                              Row({Value::Timestamp(*ParseTimestampText(
+                                  "2026-01-02 00:00:00+00"))})}));
+  ASSERT_TRUE(iv.HasValue()) << iv.GetStatus();
+  EXPECT_EQ(iv.Value(),
+            (std::vector<Row>{Row({Value::Interval(IntervalValue{0, 1, 0})}),
+                              Row({Value::Interval(IntervalValue{0, 2, 0})})}));
+  EXPECT_FALSE(bad.HasValue());
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb
 

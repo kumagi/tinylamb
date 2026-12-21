@@ -16,6 +16,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/work_table_index.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 
@@ -3096,6 +3097,14 @@ StatusOr<Row> CoerceCteTermRow(const Row& row, size_t wcols,
       } else if (t == ValueType::kDate && v.type == ValueType::kVarChar) {
         ASSIGN_OR_RETURN(Value, dv, Value::TryDate(v.value.varchar_value));
         v = std::move(dv);
+      } else if ((t == ValueType::kTimestamp || t == ValueType::kDatetime ||
+                  t == ValueType::kTime || t == ValueType::kInterval) &&
+                 v.type == ValueType::kVarChar && !v.IsJson()) {
+        // Same STRING -> temporal coercion as set operations (sql_engine.cpp
+        // CommonSetValueType); invalid text fails closed.
+        ASSIGN_OR_RETURN(Value, tv,
+                         TryCastScalarText(v.value.varchar_value, t));
+        v = std::move(tv);
       } else if (t == ValueType::kVarChar &&
                  (v.type == ValueType::kInt64 || v.type == ValueType::kDouble ||
                   v.type == ValueType::kDate)) {
