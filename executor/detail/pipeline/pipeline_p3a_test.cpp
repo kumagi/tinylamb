@@ -5374,5 +5374,51 @@ TEST(PipelineP3aTest, ScanResidualFusesWithDownstreamProjectAndKeepsSimple) {
   }
 }
 
+TEST(PipelineP3aTest, ProjectOpTryRunStageTransfersOwnedColumnsBeforeAdopt) {
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Expression proj_expr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{2}))),
+      BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{1})));
+  const Expression proj_expr2 =
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{10})));
+  const std::vector<NamedExpression> cols{
+      {"a", ColumnValueExp("a")}, {"b", proj_expr}, {"c", proj_expr2}};
+  DataChunk input(schema);
+  input.Append(Row({Value(int64_t{10}), Value(int64_t{3})}));
+  input.Append(Row({Value(), Value(int64_t{5})}));
+  input.Append(Row({Value(int64_t{30}), Value()}));
+  input.SetPositionAt(0, RowPosition(7, 1));
+  input.SetPositionAt(2, RowPosition(9, 4));
+  const int64_t* const orig_a_ptr = input.ColumnAt(0).IntegerData().data();
+  const std::array<uint8_t, 2> last_use{1, 1};
+  ProjectOp project(cols, schema, last_use);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{1} << 20, size_t{1} << 20));
+  PipelineContext ctx(nullptr, std::move(grant));
+  DataChunk out;
+  bool exhausted = false;
+  bool passed = true;
+
+  ASSERT_SUCCESS(static_cast<PipelineOperator&>(project).ProcessOwned(
+      &ctx, &input, &out, &exhausted, &passed));
+
+  EXPECT_FALSE(exhausted);
+  EXPECT_FALSE(passed);
+  ASSERT_EQ(out.Size(), 3U);
+  EXPECT_EQ(out.ColumnAt(0).IntegerData().data(), orig_a_ptr);
+  EXPECT_EQ(out.RowAt(0),
+            Row({Value(int64_t{10}), Value(int64_t{7}), Value(int64_t{13})}));
+  EXPECT_EQ(out.RowAt(1),
+            Row({Value(), Value(int64_t{11}), Value(int64_t{15})}));
+  EXPECT_EQ(out.RowAt(2), Row({Value(int64_t{30}), Value(), Value()}));
+  EXPECT_EQ(out.PositionAt(0), RowPosition(7, 1));
+  EXPECT_EQ(out.PositionAt(2), RowPosition(9, 4));
+}
+
 }  // namespace
 }  // namespace tinylamb

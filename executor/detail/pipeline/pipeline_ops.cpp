@@ -6554,16 +6554,16 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       cols.push_back(StageResult(type, result.values, result.nulls, count));
     }
   }
+  RETURN_IF_FAIL(check());
+  if (owned)
+    for (auto [dst, src] : projection.transfers)
+      cols[dst] = std::move(owned->ColumnAt(src));
   DataChunk batch;
   batch.AdoptColumns(std::move(cols), count, nullptr, false);
   for (size_t i = 0; i < count; ++i) {
     const auto& pos = input.PositionAt(logical[i]);
     if (pos != RowPosition{}) batch.SetPositionAt(i, pos);
   }
-  RETURN_IF_FAIL(check());
-  if (owned)
-    for (auto [dst, src] : projection.transfers)
-      batch.ColumnAt(dst) = std::move(owned->ColumnAt(src));
   *output = std::move(batch);
   return true;
 }
