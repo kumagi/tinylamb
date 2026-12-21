@@ -2393,7 +2393,9 @@ Schema MakeQualifiedNullSchema(const string& alias,
     cols.emplace_back(CN(alias, item.name), VT::kNull);
   }
   if (depth != nullptr) {
-    cols.emplace_back(CN(alias, depth->column), VT::kInt64);
+    Column depth_col(CN(alias, depth->column), VT::kInt64);
+    depth_col.SetNotNull(true);
+    cols.push_back(std::move(depth_col));
   }
   return {alias, std::move(cols)};
 }
@@ -2959,6 +2961,168 @@ optional<Executor> ServeCompiledSelect(TxnCtx& ctx,
 }
 
 }  // namespace
+
+// Infers a recursive CTE's output schema from its anchor term (and widens any
+// kNull anchor columns from recursive terms when they agree). Non-depth
+// columns drop PK/UNIQUE/NOT NULL because recursive terms may emit duplicates
+// or NULLs; the WITH DEPTH column is always INT64 NOT NULL. Falls back to
+// MakeQualifiedNullSchema if the anchor cannot be safely planned.
+Schema SqlEngine::InferRecursiveCteAnchorSchema(
+    TxnCtx& ctx, const string& cte_name, const string& alias,
+    const SelStmt& body, const RecursiveDepthSpec* depth,
+    const unordered_map<string, Plan>& preplanned_ctes,
+    const unordered_map<string, shared_ptr<SelStmt>>* sibling_with,
+    const SelStmt* outer_for_rec_check) const {
+  Schema fallback = MakeQualifiedNullSchema(alias, body.SelectList(), depth);
+  if (database_ == nullptr) {
+    return fallback;
+  }
+  const auto& tree = body.GetSetOperationTree();
+  unique_ptr<SelStmt> anchor;
+  vector<shared_ptr<SelStmt>> rec_branches;
+  if (tree && tree->grouped && tree->first) {
+    anchor = make_unique<SelStmt>(*tree->first);
+    rec_branches = tree->branches;
+  } else if (!body.UnionAll().empty() || tree) {
+    anchor = make_unique<SelStmt>(body);
+    rec_branches = tree ? tree->branches : body.UnionAll();
+    anchor->ClearUnionAll();
+    anchor->SetSetOperationTree(nullptr);
+    anchor->ClearUnionDistinct();
+    anchor->SetOrderBy({});
+    anchor->SetLimit(nullopt);
+    anchor->SetOffset(0);
+    anchor->SetWithTies(false);
+  } else {
+    return fallback;
+  }
+  if (!anchor || anchor->IsRecursiveWith(cte_name)) {
+    return fallback;
+  }
+  const unordered_set<string> self_set{cte_name};
+  unordered_map<string, size_t> self_refs;
+  sr::CountCteReferencesInStatement(*anchor, self_set, &self_refs);
+  if (self_refs[cte_name] > 0) {
+    return fallback;
+  }
+  if (sibling_with != nullptr) {
+    for (const auto& [sn, sbody] : *sibling_with) {
+      if (sn == cte_name || !sbody || preplanned_ctes.contains(sn) ||
+          anchor->WithQueries().contains(sn) ||
+          (outer_for_rec_check != nullptr &&
+           outer_for_rec_check->IsRecursiveWith(sn))) {
+        continue;
+      }
+      unordered_map<string, size_t> sib_self_refs;
+      sr::CountCteReferencesInStatement(*sbody, self_set, &sib_self_refs);
+      if (sib_self_refs[cte_name] == 0) {
+        anchor->AddWithQuery(sn, sbody);
+      }
+    }
+  }
+  SqlEngine anchor_engine(*database_);
+  anchor_engine.allow_snapshot_proof_scans_ = false;
+  anchor_engine.ce_feedback_ = nullptr;
+  anchor_engine.inherited_shared_ctes_ = preplanned_ctes;
+  anchor_engine.inherited_shared_ctes_.erase(cte_name);
+  const bool has_star = sr::SelectListHasStarOrModifiers(*anchor);
+  Plan anchor_plan;
+  if (!anchor_engine.BuildSelectPlan(ctx, std::move(anchor), &anchor_plan)
+           .ok() ||
+      !anchor_plan || anchor_plan->GetSchema().ColumnCount() == 0) {
+    return fallback;
+  }
+  const Schema& asc = anchor_plan->GetSchema();
+  if (!has_star && !body.SelectList().empty() &&
+      asc.ColumnCount() != body.SelectList().size()) {
+    return fallback;
+  }
+  vector<Column> cols;
+  cols.reserve(asc.ColumnCount() + ((depth != nullptr) ? 1 : 0));
+  vector<bool> was_null(asc.ColumnCount(), false);
+  bool any_null = false;
+  for (size_t i = 0; i < asc.ColumnCount(); ++i) {
+    const Column& src = asc.GetColumn(i);
+    const string col_name = (!has_star && i < body.SelectList().size() &&
+                             !body.SelectList()[i].name.empty())
+                                ? body.SelectList()[i].name
+                                : src.Name().name;
+    cols.push_back(src.Projected(CN(alias, col_name)));
+    if (cols.back().Type() == VT::kNull) {
+      was_null[i] = true;
+      any_null = true;
+    }
+  }
+  if (any_null && !rec_branches.empty()) {
+    Schema probe_schema(alias, cols);
+    auto base_env = preplanned_ctes;
+    base_env[cte_name] = make_shared<ValuesPlan>(probe_schema, vector<Row>{});
+    auto widen_type = [](VT a, VT b) -> optional<VT> {
+      if (a == VT::kNull) return b;
+      if (b == VT::kNull || a == b) return a;
+      if ((a == VT::kInt64 && b == VT::kDouble) ||
+          (a == VT::kDouble && b == VT::kInt64) ||
+          (a == VT::kNumeric && b == VT::kDouble) ||
+          (a == VT::kDouble && b == VT::kNumeric)) {
+        return VT::kDouble;
+      }
+      if ((a == VT::kInt64 && b == VT::kNumeric) ||
+          (a == VT::kNumeric && b == VT::kInt64)) {
+        return VT::kNumeric;
+      }
+      for (const VT tv : {VT::kDate, VT::kTimestamp, VT::kDatetime, VT::kTime,
+                          VT::kInterval}) {
+        if ((a == tv && b == VT::kVarChar) || (b == tv && a == VT::kVarChar)) {
+          return tv;
+        }
+      }
+      return nullopt;
+    };
+    for (const auto& br : rec_branches) {
+      if (!br) {
+        continue;
+      }
+      auto br_copy = make_unique<SelStmt>(*br);
+      SqlEngine rec_engine(*database_);
+      rec_engine.allow_snapshot_proof_scans_ = false;
+      rec_engine.ce_feedback_ = nullptr;
+      rec_engine.inherited_shared_ctes_ = base_env;
+      Plan br_plan;
+      if (!rec_engine.BuildSelectPlan(ctx, std::move(br_copy), &br_plan).ok() ||
+          !br_plan || br_plan->GetSchema().ColumnCount() != cols.size()) {
+        continue;
+      }
+      const Schema& bsc = br_plan->GetSchema();
+      for (size_t i = 0; i < cols.size(); ++i) {
+        if (!was_null[i]) {
+          continue;
+        }
+        const Column& bc = bsc.GetColumn(i);
+        if (bc.Type() == VT::kNull) {
+          continue;
+        }
+        if (cols[i].Type() == VT::kNull) {
+          cols[i] = bc.Projected(cols[i].Name());
+        } else if (const auto w = widen_type(cols[i].Type(), bc.Type())) {
+          if (*w == bc.Type()) {
+            cols[i] = bc.Projected(cols[i].Name());
+          } else if (*w != cols[i].Type()) {
+            cols[i] = Column(cols[i].Name(), *w);
+          }
+        } else {
+          cols[i] = Column(cols[i].Name(), VT::kNull);
+          was_null[i] = false;
+        }
+      }
+    }
+  }
+  if (depth != nullptr) {
+    Column depth_col(CN(alias, depth->column), VT::kInt64);
+    depth_col.SetNotNull(true);
+    cols.push_back(std::move(depth_col));
+  }
+  return {alias, std::move(cols)};
+}
 
 Executor RetainCompiledPlan(Executor executor, const CompiledPlanPtr& plan) {
   return make_shared<RetainedExecutor>(std::move(executor), plan);
@@ -6112,8 +6276,9 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
                     .children = {},
                     .table = alias,
                     .relational_statement = it->second,
-                    .output_schema = MakeQualifiedNullSchema(
-                        alias, it->second->SelectList(), depth),
+                    .output_schema = InferRecursiveCteAnchorSchema(
+                        ctx, cte_name, alias, *it->second, depth,
+                        inherited_shared_ctes_, &select.WithQueries(), &select),
                     .cte_name = cte_name,
                     .depth_limit = (depth != nullptr) && depth->upper > 0
                                        ? static_cast<size_t>(depth->upper)
@@ -7137,7 +7302,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       cte_restriction_pushdowns_ += pushed;
       plan_cache_exact_only_ = true;
     }
-    LiftRecursiveCtes(&sel, &lifted);
+    LiftRecursiveCtes(ctx, &sel, &lifted);
   } else {
     lifted.fully_covered = true;
   }
@@ -9387,7 +9552,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             depth != nullptr ? optional<RecursiveDepthSpec>(*depth) : nullopt;
         Plan rp = make_shared<RecursiveCtePlan>(
             nullptr, name, body, depth_opt,
-            MakeQualifiedNullSchema(name, body->SelectList(), depth));
+            InferRecursiveCteAnchorSchema(ctx, name, name, *body, depth,
+                                          planned_ctes, &sel.WithQueries(),
+                                          &sel));
         planned_ctes[name] = rp;
         local_planned[name] = std::move(rp);
       } else {
@@ -11385,7 +11552,8 @@ uint32_t ComputeStatementFeatures(  // NOLINT(misc-no-recursion)
   return flags;
 }
 
-void SqlEngine::LiftRecursiveCtes(SelStmt* outer, LiftedCtes* lifted) {
+void SqlEngine::LiftRecursiveCtes(TxnCtx& ctx, SelStmt* outer,
+                                  LiftedCtes* lifted) {
   auto seal_coverage = [&] {
     if (!lifted) {
       return;
@@ -11424,8 +11592,9 @@ void SqlEngine::LiftRecursiveCtes(SelStmt* outer, LiftedCtes* lifted) {
     RecursiveCteRef ref;
     ref.body = body;
     const RecursiveDepthSpec* depth = outer->RecursiveDepthOf(name);
-    ref.output_schema =
-        MakeQualifiedNullSchema(alias, body->SelectList(), depth);
+    ref.output_schema = InferRecursiveCteAnchorSchema(
+        ctx, name, alias, *body, depth, inherited_shared_ctes_,
+        &outer->WithQueries(), outer);
     if (depth != nullptr) {
       ref.depth_spec = *depth;
     }

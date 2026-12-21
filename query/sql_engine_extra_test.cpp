@@ -5182,4 +5182,79 @@ TEST_F(SqlEngineExtraTest, RightSemiAndRightAntiBuildSmallLeftOverLargeRight) {
   EXPECT_EQ(anti_rows[1][1], Value(int64_t{99}));
 }
 
+TEST_F(SqlEngineExtraTest, RecursiveCteInfersAnchorSchemaAndNullablePromotion) {
+  auto ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE rec_seed (id INT64 PRIMARY KEY, tag STRING NOT NULL)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO rec_seed VALUES (1, 'root'), (2, 'leaf')");
+
+  // Real anchor types replace kNull while stripping PK/NOT NULL so recursive
+  // terms may emit NULLs and duplicates without violating schema metadata.
+  const std::string rec_sql =
+      "WITH RECURSIVE r AS ("
+      "  SELECT id, tag FROM rec_seed "
+      "  UNION ALL "
+      "  SELECT id + 10, CAST(NULL AS STRING) FROM r WHERE id < 10"
+      ") SELECT id, tag FROM r ORDER BY id";
+  StatusOr<Executor> explain = engine_->Prepare(ctx, "EXPLAIN " + rec_sql);
+  ASSERT_TRUE(explain.HasValue()) << engine_->LastError();
+  std::string plan_text;
+  Row exp_row;
+  while (explain.Value()->Next(&exp_row, nullptr)) {
+    plan_text += exp_row[0].AsString() + "\n";
+  }
+  const std::vector<Row> rows = RunSql(engine_.get(), &ctx, rec_sql);
+
+  EXPECT_NE(plan_text.find("project_i64="), std::string::npos) << plan_text;
+  EXPECT_NE(plan_text.find("project_string="), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("NULL"), std::string::npos) << plan_text;
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value("root")}));
+  EXPECT_EQ(rows[1], Row({Value(int64_t{2}), Value("leaf")}));
+  EXPECT_EQ(rows[2][0], Value(int64_t{11}));
+  EXPECT_TRUE(rows[2][1].IsNull());
+  EXPECT_EQ(rows[3][0], Value(int64_t{12}));
+  EXPECT_TRUE(rows[3][1].IsNull());
+
+  // kNull anchor column widens from the recursive term's concrete type.
+  const std::string widen_sql =
+      "WITH RECURSIVE w AS ("
+      "  SELECT NULL AS x, 0 AS n "
+      "  UNION ALL "
+      "  SELECT n + 1, n + 1 FROM w WHERE n < 2"
+      ") SELECT x, n FROM w ORDER BY n";
+  StatusOr<Executor> widen_explain =
+      engine_->Prepare(ctx, "EXPLAIN " + widen_sql);
+  ASSERT_TRUE(widen_explain.HasValue()) << engine_->LastError();
+  std::string widen_plan;
+  while (widen_explain.Value()->Next(&exp_row, nullptr)) {
+    widen_plan += exp_row[0].AsString() + "\n";
+  }
+  const std::vector<Row> widen_rows = RunSql(engine_.get(), &ctx, widen_sql);
+
+  EXPECT_EQ(widen_plan.find("w.x:NULL"), std::string::npos) << widen_plan;
+  const size_t step_pos = widen_plan.find("op=delta");
+  ASSERT_NE(step_pos, std::string::npos) << widen_plan;
+  const size_t first_i64 = widen_plan.find("project_i64=", step_pos);
+  ASSERT_NE(first_i64, std::string::npos) << widen_plan;
+  EXPECT_NE(widen_plan.find("project_i64=", first_i64 + 1), std::string::npos)
+      << widen_plan;
+  ASSERT_EQ(widen_rows.size(), 3U);
+  EXPECT_TRUE(widen_rows[0][0].IsNull());
+  EXPECT_EQ(widen_rows[1], Row({Value(int64_t{1}), Value(int64_t{1})}));
+  EXPECT_EQ(widen_rows[2], Row({Value(int64_t{2}), Value(int64_t{2})}));
+
+  // WITH DEPTH column stays INT64 NOT NULL.
+  const std::string depth_sql =
+      "WITH RECURSIVE d AS ("
+      "  SELECT 0 AS n UNION ALL SELECT n + 1 FROM d WHERE n < 1"
+      ") WITH DEPTH BETWEEN 0 AND 1 SELECT n, depth FROM d ORDER BY depth";
+  const std::vector<Row> depth_rows = RunSql(engine_.get(), &ctx, depth_sql);
+  ASSERT_EQ(depth_rows.size(), 2U);
+  EXPECT_EQ(depth_rows[0], Row({Value(int64_t{0}), Value(int64_t{0})}));
+  EXPECT_EQ(depth_rows[1], Row({Value(int64_t{1}), Value(int64_t{1})}));
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

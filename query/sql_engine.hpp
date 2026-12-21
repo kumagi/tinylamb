@@ -244,7 +244,16 @@ class SqlEngine {
       const std::unordered_map<std::string, Plan>* scope = nullptr) const;
   StatusOr<Expression> DecorateDmlWhere(TransactionContext& ctx,
                                         const Expression& expression);
-  void LiftRecursiveCtes(SelectStatement* outer, LiftedCtes* lifted);
+  void LiftRecursiveCtes(TransactionContext& ctx, SelectStatement* outer,
+                         LiftedCtes* lifted);
+  [[nodiscard]] Schema InferRecursiveCteAnchorSchema(
+      TransactionContext& ctx, const std::string& cte_name,
+      const std::string& alias, const SelectStatement& body,
+      const RecursiveDepthSpec* depth,
+      const std::unordered_map<std::string, Plan>& preplanned_ctes,
+      const std::unordered_map<std::string, std::shared_ptr<SelectStatement>>*
+          sibling_with = nullptr,
+      const SelectStatement* outer_for_rec_check = nullptr) const;
   StatusOr<Executor> ExecuteSetOperation(const SelectStatement& select,
                                          TransactionContext& ctx, Plan* output);
   StatusOr<Executor> ExecuteGroupedSelect(
