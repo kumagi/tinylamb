@@ -1823,9 +1823,6 @@ E R_PruneInWithCompare(const E& expr) {
     }
     cmps.push_back({i, *tgt, op, v});
   }
-  if (cmps.empty()) {
-    return {};
-  }
   auto satisfies = [](const Value& item, BO op, const Value& bound) -> bool {
     if (item.type != bound.type || item.IsNull() || item.IsUnsigned() ||
         item.IsCaseInsensitive() || item.IsInterval()) {
@@ -1847,61 +1844,110 @@ E R_PruneInWithCompare(const E& expr) {
         return true;
     }
   };
-  VE out = conjs;
-  bool changed = false;
-  for (size_t i = 0; i < conjs.size(); ++i) {
-    if (!HasType(conjs[i], TT::kInExp)) continue;
-    const auto& in_exp = AsIn(conjs[i]);
-    if (!in_exp.child_ || IsConst(in_exp.child_) || in_exp.list_.size() < 2 ||
+  auto is_plain_const_in = [&](const E& e) -> bool {
+    if (!HasType(e, TT::kInExp)) return false;
+    const auto& in_exp = AsIn(e);
+    if (!in_exp.child_ || IsConst(in_exp.child_) || in_exp.list_.empty() ||
         !SafeDup(in_exp.child_)) {
-      continue;
+      return false;
     }
     if (ActS() != nullptr && CollationOfExpression(in_exp.child_, *ActS()) ==
                                  Collation::kCaseInsensitive) {
-      continue;
+      return false;
     }
-    bool all_plain_const = true;
     for (const E& item : in_exp.list_) {
       if (!IsConst(item) || CVal(item).IsNull() || CVal(item).IsUnsigned() ||
           CVal(item).IsCaseInsensitive() || CVal(item).IsInterval()) {
-        all_plain_const = false;
-        break;
+        return false;
       }
     }
-    if (!all_plain_const) continue;
-    VE kept;
-    kept.reserve(in_exp.list_.size());
-    for (const E& item : in_exp.list_) {
-      const Value& iv = CVal(item);
-      bool ok = true;
-      for (const CmpConstraint& cc : cmps) {
-        if (!Same(in_exp.child_, cc.target)) continue;
-        const size_t lo = std::min(i, cc.conj_idx);
-        const size_t hi = std::max(i, cc.conj_idx);
-        bool safe_span = true;
-        for (size_t k = lo; k <= hi; ++k) {
-          if (!ExpressionCannotThrowForPlanner(conjs[k]) ||
-              !SafeToReduceEvaluationCount(conjs[k])) {
-            safe_span = false;
-            break;
-          }
-        }
-        if (safe_span && !satisfies(iv, cc.op, cc.bound)) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        kept.push_back(item);
+    return true;
+  };
+  auto span_is_safe = [&](size_t a, size_t b) -> bool {
+    const size_t lo = std::min(a, b);
+    const size_t hi = std::max(a, b);
+    for (size_t k = lo; k <= hi; ++k) {
+      if (!ExpressionCannotThrowForPlanner(conjs[k]) ||
+          !SafeToReduceEvaluationCount(conjs[k])) {
+        return false;
       }
     }
-    if (!kept.empty() && kept.size() < in_exp.list_.size()) {
-      out[i] = kept.size() == 1 ? Bin(in_exp.child_, BO::kEquals, kept[0])
-                                : InExp(in_exp.child_, kept);
+    return true;
+  };
+  VE out = conjs;
+  std::vector<bool> drop(conjs.size(), false);
+  bool changed = false;
+  for (size_t i = 0; i < conjs.size(); ++i) {
+    if (drop[i] || !is_plain_const_in(out[i])) continue;
+    const auto& in_i = AsIn(out[i]);
+    VE cur = in_i.list_;
+    bool merged_any = false;
+    for (size_t j = i + 1; j < conjs.size(); ++j) {
+      if (drop[j] || !is_plain_const_in(out[j])) continue;
+      const auto& in_j = AsIn(out[j]);
+      if (!Same(in_i.child_, in_j.child_) || !span_is_safe(i, j)) continue;
+      VE inter;
+      for (const E& item : cur) {
+        const Value& iv = CVal(item);
+        const bool in_other = AnyOf(in_j.list_, [&](const E& o) {
+          const Value& ov = CVal(o);
+          return iv.type == ov.type && CompareForOrderBy(iv, ov) == 0;
+        });
+        if (in_other) {
+          inter.push_back(item);
+        }
+      }
+      if (!inter.empty()) {
+        cur = std::move(inter);
+        drop[j] = true;
+        merged_any = true;
+      }
+    }
+    if (merged_any) {
+      out[i] = cur.size() == 1 ? Bin(in_i.child_, BO::kEquals, cur[0])
+                               : InExp(in_i.child_, cur);
       changed = true;
     }
   }
-  return changed ? CombineConjuncts(out) : E{};
+  if (!cmps.empty()) {
+    for (size_t i = 0; i < conjs.size(); ++i) {
+      if (drop[i] || !is_plain_const_in(out[i])) continue;
+      const auto& in_exp = AsIn(out[i]);
+      if (in_exp.list_.size() < 2) continue;
+      VE kept;
+      kept.reserve(in_exp.list_.size());
+      for (const E& item : in_exp.list_) {
+        const Value& iv = CVal(item);
+        bool ok = true;
+        for (const CmpConstraint& cc : cmps) {
+          if (!Same(in_exp.child_, cc.target)) continue;
+          if (span_is_safe(i, cc.conj_idx) && !satisfies(iv, cc.op, cc.bound)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          kept.push_back(item);
+        }
+      }
+      if (!kept.empty() && kept.size() < in_exp.list_.size()) {
+        out[i] = kept.size() == 1 ? Bin(in_exp.child_, BO::kEquals, kept[0])
+                                  : InExp(in_exp.child_, kept);
+        changed = true;
+      }
+    }
+  }
+  if (!changed) {
+    return {};
+  }
+  VE final_conjs;
+  final_conjs.reserve(out.size());
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (!drop[i]) {
+      final_conjs.push_back(std::move(out[i]));
+    }
+  }
+  return CombineConjuncts(final_conjs);
 }
 E ToIvExpr(StatusOr<IntervalValue> iv) {
   StatusOr<std::string> t = iv.HasValue()

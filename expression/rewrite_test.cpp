@@ -4590,6 +4590,19 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
                 .List()
                 .size(),
             2U);
+
+  // IN ∩ IN intersection: a IN (1, 2, 3) AND a IN (2, 3, 4) -> a IN (2, 3).
+  const Expression in_inter = BinaryExpressionExp(
+      InExpressionExp(col_a, {ConstantValueExp(Value(int64_t{1})),
+                              ConstantValueExp(Value(int64_t{2})),
+                              ConstantValueExp(Value(int64_t{3}))}),
+      BinaryOperation::kAnd,
+      InExpressionExp(col_a, {ConstantValueExp(Value(int64_t{2})),
+                              ConstantValueExp(Value(int64_t{3})),
+                              ConstantValueExp(Value(int64_t{4}))}));
+  const Expression in_inter_rw = ab_rw.Rewrite(in_inter);
+  ASSERT_EQ(in_inter_rw->Type(), TypeTag::kInExp);
+  EXPECT_EQ(in_inter_rw->AsInExpression().List().size(), 2U);
 }
 
 }  // namespace tinylamb

@@ -910,19 +910,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     Plan bm = make_shared<BitmapScanPlan>(tbl, st, std::move(br), comb,
                                           scan_pred, RowEstimate(br_rows),
                                           RowEstimate(acc + br_rows));
-    out.push_back(MkAlt(fin(std::move(bm), true),
-                        std::max(1.0, (acc * 0.25) + (br_rows * 0.25)),
-                        br_rows));
-  };
-  const auto push_pts = [&](const Index& idx, std::vector<KeyRange> rs,
-                            std::optional<double> er) {
-    Plan p = fin(make_shared<IndexScanPlan>(tbl, idx, st, std::move(rs), true,
-                                            scan_pred, IndexKeyNames(idx, sc),
-                                            req.require_row_position,
-                                            req.wait_for_write_intent),
-                 true);
-    push(p, er.value_or(ToD(p->AccessRowCount())),
-         er.value_or(ToD(p->EmitRowCount())));
+    const double sort_cost = acc * std::log2(std::max(2.0, acc)) * 0.01;
+    // BitmapScan fetches heap pages in sorted RowPosition order (sequential
+    // page locality rather than random per-tuple seeks).
+    const double cost =
+        std::max(1.0, (acc * 0.25) + sort_cost + (br_rows * 0.25));
+    out.push_back(MkAlt(fin(std::move(bm), true), cost, br_rows));
   };
   const bool wants_desc =
       !req.ordering.empty() &&
@@ -931,6 +924,22 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
            : (ctx.query != nullptr &&
               ctx.query->order_ascending_.size() >= req.ordering.size() &&
               !ctx.query->order_ascending_.front()));
+  const auto push_pts = [&](const Index& idx, std::vector<KeyRange> rs,
+                            std::optional<double> er) {
+    const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
+    for (const bool asc : {true, false}) {
+      if (!asc && !wants_desc) {
+        break;
+      }
+      Plan p = fin(make_shared<IndexScanPlan>(
+                       tbl, idx, st, rs, asc, scan_pred, IndexKeyNames(idx, sc),
+                       req.require_row_position, req.wait_for_write_intent),
+                   true);
+      const double acc_est = er.value_or(ToD(p->AccessRowCount()));
+      const double emit_est = er.value_or(ToD(p->EmitRowCount()));
+      push(std::move(p), std::max(1.0, acc_est * heap_fetch), emit_est);
+    }
+  };
   std::unordered_map<slot_t, Vals> pt_sets;
   Exprs disjs, rpreds;
   const FilterRangeMap ranges =

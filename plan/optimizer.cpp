@@ -2412,6 +2412,8 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
   }
   cascades::RuleContext rctx;
   rctx.transaction = &ctx;
+  rctx.operator_memory_budget_bytes =
+      cascades::DefaultPlannerOperatorMemoryBudgetBytes();
   cascades::SearchEngine eng(memo, cascades::RuleSet::Default());
   auto best = eng.Optimize(top_group, req, DefaultImplementationRules(), rctx);
   if (!best || !best->plan) {
