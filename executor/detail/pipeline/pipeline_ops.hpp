@@ -510,9 +510,8 @@ class ParallelTableScanSource final : public PipelineSource {
   uint64_t lstable_snapshot_ts_{};
   std::optional<SearchHint> search_hint_;
   bool used_search_index_{false};
-  std::vector<Row> search_rows_;
   std::vector<RowPosition> search_positions_;
-  size_t search_cursor_{0};
+  std::optional<QueryMemoryGrant::LocalBatchCache> search_positions_charge_;
   bool opened_{false};
   size_t active_workers_{1};
   std::vector<WorkerState> workers_;

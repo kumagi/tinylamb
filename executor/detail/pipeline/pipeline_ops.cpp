@@ -2570,9 +2570,8 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   use_full_scan_tlcs_ = false;
   lstable_fast_path_ = false;
   used_search_index_ = false;
-  search_rows_.clear();
-  search_positions_.clear();
-  search_cursor_ = 0;
+  std::vector<RowPosition>().swap(search_positions_);
+  search_positions_charge_.reset();
   next_lstable_block_.store(0, std::memory_order_relaxed);
   lstable_snapshot_ = {};
   if (search_hint_.has_value() && table_ != nullptr && ctx != nullptr &&
@@ -2595,12 +2594,18 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
           candidates.positions.size() * kLikeCandidateShare > approx_rows) {
         candidates.over_budget = true;
       }
-      if (!candidates.over_budget && !ctx->grant.Unlimited()) {
-        const size_t granted = ctx->grant.GrantedBytes();
-        const size_t used = ctx->grant.UsedBytes();
-        const size_t avail = granted > used ? granted - used : 0;
-        if (candidates.positions.size() > avail / sizeof(RowPosition)) {
-          candidates.over_budget = true;
+      if (!candidates.over_budget) {
+        const size_t pos_bytes =
+            candidates.positions.size() > SIZE_MAX / sizeof(RowPosition)
+                ? SIZE_MAX
+                : candidates.positions.size() * sizeof(RowPosition);
+        if (pos_bytes > 0) {
+          QueryMemoryGrant::LocalBatchCache charge(&ctx->grant, 0);
+          if (!charge.Reserve(pos_bytes)) {
+            candidates.over_budget = true;
+          } else {
+            search_positions_charge_.emplace(std::move(charge));
+          }
         }
       }
       if (!candidates.over_budget) {
@@ -2666,9 +2671,8 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   use_full_scan_tlcs_ = false;
   lstable_fast_path_ = false;
   used_search_index_ = false;
-  search_rows_.clear();
-  search_positions_.clear();
-  search_cursor_ = 0;
+  std::vector<RowPosition>().swap(search_positions_);
+  search_positions_charge_.reset();
   next_lstable_block_.store(0, std::memory_order_relaxed);
   lstable_snapshot_ = {};
   morsel_status_ = Status::kSuccess;
