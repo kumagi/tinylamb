@@ -60,6 +60,9 @@
 #ifdef TINYLAMB_HAS_LLVM
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcpp"
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/AliasAnalysis.h>
+#include <llvm/Analysis/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Verifier.h>
@@ -216,7 +219,168 @@ bool OkOrConsume(llvm::Expected<T>& exp) {
 }
 #endif
 CachedEnvBool g_disable_fast_compose_env{"TINYLAMB_DISABLE_FAST_COMPOSE"};
+
+inline constexpr uint8_t kNoTierOverride = 0xFFU;
+std::atomic<uint8_t> g_test_tier_override{kNoTierOverride};
+
+uint8_t ParseJitTierEnv(const char* raw) noexcept {
+  if (raw == nullptr || raw[0] == '\0' || raw[1] != '\0') {
+    return kNoTierOverride;
+  }
+  switch (raw[0]) {
+    case 'a':
+    case 'A':
+      return static_cast<uint8_t>(JitCompileTier::kTierA);
+    case 'b':
+    case 'B':
+      return static_cast<uint8_t>(JitCompileTier::kTierB);
+    case 'd':
+    case 'D':
+      return static_cast<uint8_t>(JitCompileTier::kTierD);
+    default:
+      return kNoTierOverride;
+  }
+}
+
+struct CachedEnvTier {
+  // Packed atomic state: ((observed_gen + 1) << 8) | tier_or_0xFF.
+  // Adding 1 ensures state == 0 always forces an initial lookup even if
+  // EnvGeneration() starts at 0.
+  std::atomic<uint64_t> state{0};
+  [[nodiscard]] uint8_t Get() noexcept {
+    uint64_t gen = platform::EnvGeneration();
+    uint64_t snap = state.load(std::memory_order_acquire);
+    for (;;) {
+      const uint64_t tag = gen + 1ULL;
+      if ((snap >> 8) == tag) {
+        return static_cast<uint8_t>(snap & 0xFFULL);
+      }
+      const uint8_t parsed =
+          ParseJitTierEnv(platform::GetEnv("TINYLAMB_JIT_TIER"));
+      if (const uint64_t post = platform::EnvGeneration(); post != gen) {
+        gen = post;
+        continue;
+      }
+      const uint64_t desired = (tag << 8) | parsed;
+      while ((snap >> 8) < tag) {
+        if (state.compare_exchange_weak(snap, desired,
+                                        std::memory_order_release,
+                                        std::memory_order_acquire)) {
+          return parsed;
+        }
+      }
+      if ((snap >> 8) != tag) {
+        gen = platform::EnvGeneration();
+      }
+    }
+  }
+};
+CachedEnvTier g_jit_tier_env;
+
+#ifdef TINYLAMB_HAS_LLVM
+// Lean middle-end pipeline for Tier A (M5): simplifies explicit-SIMD and
+// single-row kernels without running LoopVectorize or SLPVectorize. Using
+// PassBuilder's textual parser avoids pass-constructor drift across LLVM
+// 19/21/23; `no-verify-fixpoint` matches `default<O2>` because textual
+// `instcombine` defaults to verifying a 1-iteration fixpoint via fatal error.
+inline constexpr llvm::StringLiteral kTierAPipeline =
+    "function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,"
+    "loop-mssa(licm),gvn,dse,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
+inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
+
+void DisableLoopVectorization(llvm::Function& fn) {
+  llvm::SmallVector<std::pair<const llvm::BasicBlock*, const llvm::BasicBlock*>,
+                    8>
+      backedges;
+  llvm::FindFunctionBackedges(fn, backedges);
+  if (backedges.empty()) {
+    return;
+  }
+  auto& ctx = fn.getContext();
+  auto* disable_vec = llvm::MDNode::get(
+      ctx, {llvm::MDString::get(ctx, "llvm.loop.vectorize.enable"),
+            llvm::ConstantAsMetadata::get(llvm::ConstantInt::getFalse(ctx))});
+  auto* no_interleave = llvm::MDNode::get(
+      ctx, {llvm::MDString::get(ctx, "llvm.loop.interleave.count"),
+            llvm::ConstantAsMetadata::get(
+                llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx), 1))});
+  // Share one distinct MDNode across all latches of the same loop header so
+  // LoopInfo::getLoopID() recognizes it on multi-latch loops.
+  std::unordered_map<const llvm::BasicBlock*, const llvm::BasicBlock*>
+      latch_to_header;
+  std::unordered_map<const llvm::BasicBlock*, llvm::MDNode*> loop_ids;
+  for (const auto& [latch, header] : backedges) {
+    latch_to_header.try_emplace(latch, header);
+    auto& loop_id = loop_ids[header];
+    if (loop_id == nullptr) {
+      loop_id =
+          llvm::MDNode::getDistinct(ctx, {nullptr, disable_vec, no_interleave});
+      loop_id->replaceOperandWith(0, loop_id);
+    }
+  }
+  for (auto& bb : fn) {
+    const auto it = latch_to_header.find(&bb);
+    if (it == latch_to_header.end()) {
+      continue;
+    }
+    if (auto* term = bb.getTerminator()) {
+      term->setMetadata(llvm::LLVMContext::MD_loop, loop_ids[it->second]);
+    }
+  }
+}
+
+void StripForDiagnosticTier(llvm::Module& module) {
+  for (auto& fn : module) {
+    // Intrinsic declarations must keep their canonical LLVM attributes to
+    // satisfy verifyModule.
+    if (fn.isIntrinsic()) {
+      continue;
+    }
+    RemoveOptionalFnAttrs(&fn);
+    RemoveOptionalRetAttrs(&fn);
+    for (unsigned i = 0; i < fn.arg_size(); ++i) {
+      const bool keep_align =
+          fn.hasParamAttribute(i, llvm::Attribute::ByVal) ||
+          fn.hasParamAttribute(i, llvm::Attribute::StructRet);
+      RemoveOptionalParamAttrs(&fn, i, keep_align);
+    }
+    if (fn.getMetadata(llvm::LLVMContext::MD_prof) != nullptr) {
+      fn.setMetadata(llvm::LLVMContext::MD_prof, nullptr);
+    }
+    if (fn.isDeclaration()) {
+      continue;
+    }
+    for (auto& bb : fn) {
+      for (auto& inst : bb) {
+        DropOptionalInstructionAnnotations(inst);
+      }
+    }
+    DisableLoopVectorization(fn);
+  }
+}
+#endif
 }  // namespace
+
+JitCompileTier ResolveJitCompileTier(JitCompileTier default_tier) noexcept {
+  const uint8_t test_ov = g_test_tier_override.load(std::memory_order_acquire);
+  if (test_ov < kJitCompileTierCount) {
+    return static_cast<JitCompileTier>(test_ov);
+  }
+  const uint8_t env_ov = g_jit_tier_env.Get();
+  if (env_ov < kJitCompileTierCount) {
+    return static_cast<JitCompileTier>(env_ov);
+  }
+  return default_tier;
+}
+
+ScopedJitCompileTierForTest::ScopedJitCompileTierForTest(
+    JitCompileTier tier) noexcept
+    : prev_(g_test_tier_override.exchange(static_cast<uint8_t>(tier),
+                                          std::memory_order_acq_rel)) {}
+
+ScopedJitCompileTierForTest::~ScopedJitCompileTierForTest() noexcept {
+  g_test_tier_override.store(prev_, std::memory_order_release);
+}
 JitCacheRegistry& JitCacheRegistry::Global() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const instance = new JitCacheRegistry();
@@ -281,11 +445,7 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   if (!OkOrConsume(target)) {
     return;
   }
-#if LLVM_VERSION_MAJOR >= 18
-  target->setCodeGenOptLevel(llvm::CodeGenOptLevel::Default);
-#else
-  target->setCodeGenOptLevel(llvm::CodeGenOpt::Default);
-#endif
+  SetCodeGenOptLevel(*target, JitCompileTier::kTierB);
   auto tm = target->createTargetMachine();
   if (!OkOrConsume(tm)) {
     return;
@@ -305,7 +465,7 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
 }
 std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     unique_ptr<llvm::Module> input, unique_ptr<llvm::LLVMContext> context,
-    std::string_view dump_tag) {
+    std::string_view dump_tag, JitCompileTier tier) {
   // All exits must destroy the module before its context, independent of
   // the compiler's parameter destruction order.
   auto module = std::move(input);
@@ -322,7 +482,17 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
        budget.Limit() < JitCacheRegistry::kMinGlobalBudgetBytes)) {
     return nullptr;
   }
-  auto machine = jtmb_->createTargetMachine();
+  if (static_cast<size_t>(tier) >= kJitCompileTierCount) {
+    return nullptr;
+  }
+  auto machine = [&] {
+    if (tier != JitCompileTier::kTierD) {
+      return jtmb_->createTargetMachine();
+    }
+    llvm::orc::JITTargetMachineBuilder diag_jtmb(*jtmb_);
+    SetCodeGenOptLevel(diag_jtmb, tier);
+    return diag_jtmb.createTargetMachine();
+  }();
   if (!OkOrConsume(machine)) {
     return nullptr;
   }
@@ -340,6 +510,12 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   }
   if (llvm::verifyModule(*module, &llvm::errs())) {
     return nullptr;
+  }
+  if (tier == JitCompileTier::kTierD) {
+    StripForDiagnosticTier(*module);
+    if (llvm::verifyModule(*module, &llvm::errs())) {
+      return nullptr;
+    }
   }
   const uint64_t seq = module_seq_.fetch_add(1, kRelaxed);
   string dump_prefix;
@@ -370,13 +546,27 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     llvm::CGSCCAnalysisManager cgam;
     llvm::ModuleAnalysisManager mam;
     llvm::PassBuilder pb(machine->get());
+    if (tier == JitCompileTier::kTierA) {
+      fam.registerPass([&] { return pb.buildDefaultAAPipeline(); });
+    }
     pb.registerModuleAnalyses(mam);
     pb.registerCGSCCAnalyses(cgam);
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
-    pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
-        .run(*module, mam);
+    if (tier == JitCompileTier::kTierB) {
+      pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
+          .run(*module, mam);
+    } else {
+      llvm::ModulePassManager mpm;
+      const llvm::StringRef pipeline =
+          tier == JitCompileTier::kTierA ? kTierAPipeline : kTierDPipeline;
+      if (llvm::Error err = pb.parsePassPipeline(mpm, pipeline)) {
+        llvm::consumeError(std::move(err));
+        return nullptr;
+      }
+      mpm.run(*module, mam);
+    }
     if (llvm::verifyModule(*module, &llvm::errs())) return nullptr;
   }
   dump_ir(".ll");
@@ -445,6 +635,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     }
   }
   total_compiles_.fetch_add(1, kRelaxed);
+  compiles_by_tier_[static_cast<size_t>(tier)].fetch_add(1, kRelaxed);
   return std::make_shared<CompiledModuleHandle>(
       std::move(rt), std::move(resolved), charge, true);
 }
@@ -463,6 +654,15 @@ uint64_t TotalJitCompilesForTest() noexcept {
   const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
   return engine ? engine->TotalCompilesForTest() : 0;
 #else
+  return 0;
+#endif
+}
+uint64_t TotalJitCompilesByTierForTest(JitCompileTier tier) noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  return engine ? engine->TotalCompilesByTierForTest(tier) : 0;
+#else
+  (void)tier;
   return 0;
 #endif
 }
@@ -596,6 +796,7 @@ struct JitInt64Kernels::Impl {
   ProcessMemoryCharge output_charge{MemoryPoolKind::kColumnar};
   vector<LambScalar::Bindings> output_bindings;
   bool filtered{};
+  jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
   double compile_ms{0};
 };
 namespace {
@@ -832,7 +1033,10 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
       (filter && (!filter->outputs.empty() || !filter->Valid() ||
                   !filter->IsPredicate())))
     return std::nullopt;
+  const auto tier =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
   string key;
+  key.push_back(static_cast<char>(tier));
   bool needs_arena = filter && filter->NeedsArena();
   // A constant FOR input (width zero) still uses the compressed ABI.
   key.push_back(static_cast<char>(layouts.size()));
@@ -916,7 +1120,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         IrUnit unit(sym);
         CodegenBuilder(unit).EmitStage(programs, filter, layouts, input_columns,
                                        links);
-        auto jit = unit.Compile(sym);
+        auto jit = unit.Compile(sym, tier);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
         if (!layouts.empty()) {
@@ -944,6 +1148,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         for (size_t i = 0; i < programs.size(); ++i)
           impl->output_bindings[i] = programs[i]->RequiredBindings();
         impl->filtered = filter != nullptr;
+        impl->tier = tier;
         impl->compile_ms = ElapsedMs(t0);
         return impl;
       },
@@ -1811,6 +2016,7 @@ struct JitBranchlessProgram::Impl {
   array<shared_ptr<const jit_detail::CompiledModuleHandle>, 8> variant_handles_;
 #endif
   ValidatedProgram spec;
+  jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
   [[nodiscard]] void* EnsureVariant(bool nullable_cols, bool filter_only,
                                     bool checked);
 };
@@ -4413,7 +4619,7 @@ void* JitBranchlessProgram::Impl::EnsureVariant(bool nullable_cols,
                                   kSyms[idx])) {
       return reject();
     }
-    auto handle = u.Compile("tinylamb_branchless_bc");
+    auto handle = u.Compile("tinylamb_branchless_bc", tier);
     fn = handle ? handle->LookupRaw(kSyms[idx]) : nullptr;
     if (fn == nullptr) {
       return reject();
@@ -4488,6 +4694,12 @@ OptB JitBranchlessProgram::CompileForChunk(const BytecodeProgram& program,
 }
 OptB JitBranchlessProgram::Impl::Bind(optional<ValidatedProgram> validated) {
   if (!validated) return std::nullopt;
+  // Capture the tier at bind time so lazy EnsureVariant compiles stay on the
+  // same tier and spec.cache_key matches AddEntryBytes().
+  const auto tier =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+  validated->cache_key.append(";t=");
+  validated->cache_key.append(Str(tier));
   // Equivalent expressions share code, but not source slots or pool values.
   vector<uint16_t> refs = validated->referenced_columns;
   vector<int64_t> bound_consts = validated->bound_consts;
@@ -4499,6 +4711,7 @@ OptB JitBranchlessProgram::Impl::Bind(optional<ValidatedProgram> validated) {
       [&]() -> BranchlessImplPtr {
         auto p = std::make_shared<Impl>();
         p->spec = std::move(*validated);
+        p->tier = tier;
         return p;
       },
       [](const BranchlessImplPtr& p) {
@@ -5023,6 +5236,7 @@ struct JitProbe::Module {
   Fn fn{};
   BatchFn batch{};
   LinkFn link{};
+  jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
 };
 
 #ifdef TINYLAMB_HAS_LLVM
@@ -5299,21 +5513,30 @@ JitProbe::JitProbe(LowProbe probe) {
   using Handle = shared_ptr<const Module>;
   static auto* const cache =
       new jit_detail::SingleflightJitCache<size_t, Handle>(32, 2U << 20);
+  const bool batch = probe.SupportsBatch();
+  // Single-row probes have no batch loop to auto-vectorize, so they use the
+  // lean Tier A pipeline by default; batch probes keep Tier B (O2).
+  const auto tier = jit_detail::ResolveJitCompileTier(
+      batch ? jit_detail::JitCompileTier::kTierB
+            : jit_detail::JitCompileTier::kTierA);
+  static_assert(jit_detail::kJitCompileTierCount <= 4);
+  const size_t key =
+      ((probe.width * 4 + static_cast<size_t>(probe.layout)) * 4) +
+      static_cast<size_t>(tier);
   module_ = cache->GetOrCompile(
-      probe.width * 4 + static_cast<size_t>(probe.layout),
+      key,
       [&]() -> Handle {
         InitializeLlvm();
         IrUnit u("tinylamb_probe");
         CodegenBuilder(u).EmitProbe(probe);
-        const bool batch = probe.SupportsBatch();
-        auto code = u.Compile("tinylamb_probe");
+        auto code = u.Compile("tinylamb_probe", tier);
         auto entry_fn = code ? code->Lookup<Fn>("tinylamb_probe") : nullptr;
         if (!entry_fn) return nullptr;
         auto batch_fn =
             batch ? code->Lookup<BatchFn>("tinylamb_probe_batch") : nullptr;
-        return std::make_shared<Module>(
-            Module{code, entry_fn, batch_fn,
-                   batch ? code->Lookup<LinkFn>("tinylamb_link") : nullptr});
+        return std::make_shared<Module>(Module{
+            code, entry_fn, batch_fn,
+            batch ? code->Lookup<LinkFn>("tinylamb_link") : nullptr, tier});
       },
       [](const Handle& h) { return h->code->ChargedBytes(); });
   if (module_) fn_ = module_->fn;
@@ -5379,6 +5602,7 @@ struct JitGroupAggKernel::Impl {
   ExecFn fn{nullptr};
   size_t agg_count{0};
   bool uses_two_sum{};
+  jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
   double compile_ms{0.0};
 };
 #ifdef TINYLAMB_HAS_LLVM
@@ -5735,8 +5959,10 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
   if (specs.empty() || specs.size() > 32) {
     return std::nullopt;
   }
-  string key = "GA;";
-  key.reserve(specs.size() * 8 + 8);
+  const auto tier =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+  string key = "GA;t=" + Str(tier) + ";";
+  key.reserve(specs.size() * 8 + 16);
   for (const auto& sp : specs) {
     key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
                (sp.nullable ? '1' : '0') + (sp.logical ? '1' : '0') +
@@ -5751,7 +5977,7 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
         if (!CodegenBuilder(u).EmitGroupAgg(specs, "tinylamb_group_agg_exec")) {
           return nullptr;
         }
-        auto jit = u.Compile("tinylamb_group_agg");
+        auto jit = u.Compile("tinylamb_group_agg", tier);
         auto fn = jit ? jit->Lookup<Impl::ExecFn>("tinylamb_group_agg_exec")
                       : nullptr;
         if (fn == nullptr) {
@@ -5763,6 +5989,7 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
         out->agg_count = specs.size();
         out->uses_two_sum =
             std::ranges::any_of(specs, &JitGroupAggSpec::lazy_exact_f64);
+        out->tier = tier;
         out->compile_ms = ElapsedMs(t0);
         return out;
       },

@@ -3,6 +3,7 @@
 #define TINYLAMB_EXPRESSION_JIT_RUNTIME_HPP
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -34,9 +35,12 @@
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstrTypes.h>
+#include <llvm/IR/Instruction.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/MDBuilder.h>
+#include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/ModRef.h>
 #pragma GCC diagnostic pop
@@ -114,10 +118,45 @@ class JitCacheRegistry {
   alignas(64) std::atomic<size_t> test_budget_override_bytes_{0};
 };
 
+// Tiered LLVM middle-end and codegen policy (M5). Tier C0 (JitBatchKernel)
+// executes directly in C++ without LLVM compilation and has no entry here.
+enum class JitCompileTier : uint8_t {
+  kTierA = 0,  // Lean pipeline (no LoopVectorize/SLPVectorize) + Default CG.
+  kTierB = 1,  // Default: OptimizationLevel::O2 + Default CG.
+  kTierD = 2,  // Diagnostic: stripped optional attrs/MD, 1-lane, None CG,
+               // plus runtime pointer-disjointness checks at kernel entry.
+};
+inline constexpr size_t kJitCompileTierCount = 3;
+
+// Resolves the effective tier for a newly compiled or looked-up kernel:
+// ScopedJitCompileTierForTest takes precedence, then TINYLAMB_JIT_TIER
+// ("a"/"b"/"d", case-insensitive), otherwise `default_tier`.
+[[nodiscard]] JitCompileTier ResolveJitCompileTier(
+    JitCompileTier default_tier) noexcept;
+
+// Process-wide RAII override for tests and differential harnesses (avoids
+// mutating process environment variables). Restores the prior override on exit.
+class ScopedJitCompileTierForTest {
+ public:
+  explicit ScopedJitCompileTierForTest(JitCompileTier tier) noexcept;
+  ScopedJitCompileTierForTest(const ScopedJitCompileTierForTest&) = delete;
+  ScopedJitCompileTierForTest& operator=(const ScopedJitCompileTierForTest&) =
+      delete;
+  ScopedJitCompileTierForTest(ScopedJitCompileTierForTest&&) = delete;
+  ScopedJitCompileTierForTest& operator=(ScopedJitCompileTierForTest&&) =
+      delete;
+  ~ScopedJitCompileTierForTest() noexcept;
+
+ private:
+  uint8_t prev_;
+};
+
 // Process-wide ORC compile/removal counters for tests. Declared outside
 // TINYLAMB_HAS_LLVM (which is PRIVATE to tinylamb_expression) so test binaries
 // can observe them without pulling in LLVM headers; return 0 when LLVM is off.
 [[nodiscard]] uint64_t TotalJitCompilesForTest() noexcept;
+[[nodiscard]] uint64_t TotalJitCompilesByTierForTest(
+    JitCompileTier tier) noexcept;
 [[nodiscard]] uint64_t TotalJitRemovalsForTest() noexcept;
 
 // Keyed singleflight + bounded LRU cache; compile_fn and eviction dtors run
@@ -393,7 +432,8 @@ class CompiledModuleHandle {
   bool charged_to_budget_{false};
 };
 
-// Shared host LLJIT: parallel O2/MC codegen, locked link per ResourceTracker.
+// Shared host LLJIT: parallel tiered IR/MC codegen, locked link per
+// ResourceTracker.
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 class SharedOrcJitEngine {
  public:
@@ -405,10 +445,18 @@ class SharedOrcJitEngine {
   [[nodiscard]] std::shared_ptr<const CompiledModuleHandle> CompileModule(
       std::unique_ptr<llvm::Module> module,
       std::unique_ptr<llvm::LLVMContext> context,
-      std::string_view dump_tag = {});
+      std::string_view dump_tag = {},
+      JitCompileTier tier = JitCompileTier::kTierB);
   void RemoveTracker(const llvm::orc::ResourceTrackerSP& tracker) noexcept;
   [[nodiscard]] uint64_t TotalCompilesForTest() const noexcept {
     return total_compiles_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t TotalCompilesByTierForTest(
+      JitCompileTier tier) const noexcept {
+    const auto idx = static_cast<size_t>(tier);
+    return idx < kJitCompileTierCount
+               ? compiles_by_tier_[idx].load(std::memory_order_relaxed)
+               : 0;
   }
   [[nodiscard]] uint64_t TotalRemovalsForTest() const noexcept {
     return total_removals_.load(std::memory_order_relaxed);
@@ -423,6 +471,8 @@ class SharedOrcJitEngine {
   alignas(64) std::mutex link_mu_;
   alignas(64) std::atomic<uint64_t> module_seq_{0};
   alignas(64) std::atomic<uint64_t> total_compiles_{0};
+  alignas(64) std::array<std::atomic<uint64_t>,
+                         kJitCompileTierCount> compiles_by_tier_{};
   alignas(64) std::atomic<uint64_t> total_removals_{0};
 };
 
@@ -436,6 +486,18 @@ inline llvm::Function* IntrinsicDecl(llvm::Module* module,
 #endif
 }
 
+inline void SetCodeGenOptLevel(llvm::orc::JITTargetMachineBuilder& jtmb,
+                               JitCompileTier tier) {
+  const bool diag = tier == JitCompileTier::kTierD;
+#if LLVM_VERSION_MAJOR >= 18
+  jtmb.setCodeGenOptLevel(diag ? llvm::CodeGenOptLevel::None
+                               : llvm::CodeGenOptLevel::Default);
+#else
+  jtmb.setCodeGenOptLevel(diag ? llvm::CodeGenOpt::None
+                               : llvm::CodeGenOpt::Default);
+#endif
+}
+
 // LLVM 21 replaced Attribute::NoCapture with captures(none).
 inline void AddNoCaptureParamAttr(llvm::Function* fn, unsigned idx) {
 #if LLVM_VERSION_MAJOR >= 21
@@ -444,6 +506,124 @@ inline void AddNoCaptureParamAttr(llvm::Function* fn, unsigned idx) {
 #else
   fn->addParamAttr(idx, llvm::Attribute::NoCapture);
 #endif
+}
+
+template <typename AttrOwner>
+inline void RemoveNoCaptureParamAttr(AttrOwner* owner, unsigned idx) {
+#if LLVM_VERSION_MAJOR >= 21
+  owner->removeParamAttr(idx, llvm::Attribute::Captures);
+#else
+  owner->removeParamAttr(idx, llvm::Attribute::NoCapture);
+#endif
+}
+
+// Removes optional M2/M3 parameter attributes (leaving ABI attributes such as
+// byval/sret and their required alignment intact).
+template <typename AttrOwner>
+inline void RemoveOptionalParamAttrs(AttrOwner* owner, unsigned idx,
+                                     bool keep_align) {
+  using A = llvm::Attribute;
+  static constexpr A::AttrKind kKinds[] = {
+      A::NoAlias,         A::ReadOnly,
+      A::WriteOnly,       A::ReadNone,
+      A::NonNull,         A::NoUndef,
+      A::Dereferenceable, A::DereferenceableOrNull,
+      A::NoFree,
+#if LLVM_VERSION_MAJOR >= 19
+      A::Range,           A::Writable,
+      A::DeadOnUnwind,
+#endif
+#if LLVM_VERSION_MAJOR >= 23
+      A::DeadOnReturn,
+#endif
+  };
+  for (A::AttrKind kind : kKinds) {
+    owner->removeParamAttr(idx, kind);
+  }
+  RemoveNoCaptureParamAttr(owner, idx);
+  if (!keep_align) {
+    owner->removeParamAttr(idx, A::Alignment);
+  }
+}
+
+template <typename AttrOwner>
+inline void RemoveOptionalRetAttrs(AttrOwner* owner) {
+  using A = llvm::Attribute;
+  static constexpr A::AttrKind kKinds[] = {
+      A::NoAlias,
+      A::NonNull,
+      A::NoUndef,
+      A::Dereferenceable,
+      A::DereferenceableOrNull,
+      A::Alignment,
+#if LLVM_VERSION_MAJOR >= 19
+      A::Range,
+#endif
+  };
+  for (A::AttrKind kind : kKinds) {
+    owner->removeRetAttr(kind);
+  }
+}
+
+// Removes optional alias/effect function or call-site attributes while keeping
+// NoUnwind (all runtime helpers are noexcept), NoInline, and target attrs.
+template <typename AttrOwner>
+inline void RemoveOptionalFnAttrs(AttrOwner* owner) {
+  using A = llvm::Attribute;
+  static constexpr A::AttrKind kKinds[] = {
+      A::Memory,     A::ReadOnly, A::WriteOnly, A::ReadNone,
+      A::WillReturn, A::NoFree,   A::NoSync,
+  };
+  for (A::AttrKind kind : kKinds) {
+    owner->removeFnAttr(kind);
+  }
+}
+
+// Drops poison-generating flags (nsw/nuw/exact/inbounds/disjoint/nneg/...) and
+// optional M2/M3/M7 metadata from an instruction. Preserves LoadInst/StoreInst
+// alignment (e.g. `align 1` for unaligned accesses) and MD_loop (handled
+// separately per loop header).
+inline void DropOptionalInstructionAnnotations(llvm::Instruction& inst) {
+#if LLVM_VERSION_MAJOR >= 18
+  inst.dropPoisonGeneratingAnnotations();
+#else
+  inst.dropPoisonGeneratingFlags();
+  inst.dropPoisonGeneratingMetadata();
+#endif
+  static constexpr unsigned kOptionalMd[] = {
+      llvm::LLVMContext::MD_tbaa,
+      llvm::LLVMContext::MD_tbaa_struct,
+      llvm::LLVMContext::MD_prof,
+      llvm::LLVMContext::MD_range,
+      llvm::LLVMContext::MD_invariant_load,
+      llvm::LLVMContext::MD_alias_scope,
+      llvm::LLVMContext::MD_noalias,
+      llvm::LLVMContext::MD_nonnull,
+      llvm::LLVMContext::MD_dereferenceable,
+      llvm::LLVMContext::MD_dereferenceable_or_null,
+      llvm::LLVMContext::MD_align,
+      llvm::LLVMContext::MD_noundef,
+#if LLVM_VERSION_MAJOR >= 20
+      llvm::LLVMContext::MD_noalias_addrspace,
+#endif
+  };
+  for (unsigned kind : kOptionalMd) {
+    if (inst.getMetadata(kind) != nullptr) {
+      inst.setMetadata(kind, nullptr);
+    }
+  }
+  if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+    const llvm::Function* callee = cb->getCalledFunction();
+    if (callee == nullptr || !callee->isIntrinsic()) {
+      RemoveOptionalFnAttrs(cb);
+      RemoveOptionalRetAttrs(cb);
+      for (unsigned i = 0; i < cb->arg_size(); ++i) {
+        const bool keep_align = cb->paramHasAttr(i, llvm::Attribute::ByVal) ||
+                                cb->paramHasAttr(i, llvm::Attribute::StructRet);
+        RemoveOptionalParamAttrs(cb, i, keep_align);
+      }
+    }
+  }
 }
 
 inline void SetFunctionMemoryEffects(llvm::Function* fn,
@@ -667,9 +847,10 @@ struct IrUnit {
     return out;
   }
   std::shared_ptr<const CompiledModuleHandle> Compile(
-      std::string_view dump_tag = {}) {
-    return SharedOrcJitEngine::Global().CompileModule(std::move(mod),
-                                                      std::move(ctx), dump_tag);
+      std::string_view dump_tag = {},
+      JitCompileTier tier = JitCompileTier::kTierB) {
+    return SharedOrcJitEngine::Global().CompileModule(
+        std::move(mod), std::move(ctx), dump_tag, tier);
   }
 };
 
