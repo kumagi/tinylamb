@@ -195,6 +195,9 @@ STRING と BYTES の定数も既存のスライス結果の規約で出力する
 | `e59f9c9b` UPPER・LOWER | 7,013 | 101 | 3,316 | 12 |
 | `9b8b446c` 同一型 CAST | 7,014 | 122 | 5,024 | 15 |
 | `2b2b46ec` XOR と `775dd616` 型なし NULL の算術 | 7,016 | 99 | 3,408 | 18 |
+| `e0f9bec9` NUMERIC 中間値の共有 | 7,019 | 102 | 3,729 | 14 |
+
+`e0f9bec9` では LLVM 有効で式・JIT の対象試験 464 件成功、無効で 371 件成功・93 件スキップ。PipelineP3b は両構成とも 179 件成功。[ReductionSharesDecimalBeforeFixedWidthTransitions](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) で同一の NUMERIC 加算から整数と浮動小数の集約入力を作り、入力・加算・二つの変換が計 4 定義になること、選択行の重複と NULL、消費後のメモリ返却を確認した。
 
 `2b2b46ec` では [XOR の検査順](78-verification.md) を Lean に追加し 16,274 宣言を監査した。`775dd616` で [型なし NULL の算術](../../executor/high_ir_test.cpp) を含む対象試験は LLVM 有効で 462 件成功、無効で 369 件成功・93 件スキップ。
 
