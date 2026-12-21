@@ -49,6 +49,7 @@
 #include "executor/detail/query_memory.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/proto_schema.hpp"
 #include "full_scan_plan.hpp"
@@ -3027,6 +3028,115 @@ TEST_F(PlanTest, ProductPlanBuildLeftIncludesFixedRowHeader) {
   ProductPlan join(left, {ColumnName("l", "k")}, right, {ColumnName("r", "k")},
                    HashJoinMode::kInMemory, JoinKind::kInner);
   EXPECT_FALSE(join.BuildLeft());
+}
+
+TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
+  auto make_search_tbl = [&](const std::string& name, size_t nrows,
+                             size_t body_len, bool ci_col) {
+    Column id("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    Column body("body", ValueType::kVarChar);
+    if (ci_col) {
+      body.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    }
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                          rs_->CreateTable(ctx, Schema(name, {id, body})));
+    const std::string pad(body_len, 'x');
+    for (size_t i = 0; i < nrows; ++i) {
+      std::string text = pad;
+      text += (i % 7 == 0) ? " alpha" : " beta";
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(static_cast<int64_t>(i)),
+                                               Value(std::move(text))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, name,
+        IndexSchema(name + "_sidx", {1}, {}, IndexMode::kSearchBigram)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+    TransactionContext sctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(sctx, name));
+    ASSERT_SUCCESS(sctx.PreCommit());
+  };
+
+  make_search_tbl("SearchCboTbl", 1000, 100, false);
+  make_search_tbl("SearchWideTbl", 400, 600, false);
+  make_search_tbl("SearchCiTbl", 1000, 100, true);
+
+  const cascades::ImplementationRule* scan_rule = nullptr;
+  for (const auto& rule : DefaultImplementationRules().Rules()) {
+    if (rule.Name() == "full_scan") {
+      scan_rule = &rule;
+      break;
+    }
+  }
+  ASSERT_NE(scan_rule, nullptr);
+
+  auto cost_for = [&](const std::string& rel, const Expression& pred,
+                      size_t dop = 1) {
+    TransactionContext ctx = rs_->BeginContext();
+    auto tbl = ctx.GetTable(rel);
+    auto st = ctx.GetStats(rel);
+    EXPECT_TRUE(tbl.HasValue());
+    EXPECT_TRUE(st.HasValue());
+    cascades::Memo memo;
+    const cascades::GroupId root = memo.Build({rel});
+    if (pred) {
+      EXPECT_TRUE(memo.MergeScanFilter(root, pred));
+    }
+    const cascades::LogicalExpression le = memo.Get(root).expressions.front();
+    cascades::RuleContext rctx;
+    rctx.tables[rel] = tbl.Value();
+    rctx.statistics[rel] = st.Value();
+    rctx.effective_dop = dop;
+    const auto alts = scan_rule->Apply(memo, root, le, {},
+                                       cascades::PhysicalProperties{}, rctx);
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+    return alts;
+  };
+
+  // Baseline unindexed cost for SearchCboTbl.
+  const auto base = cost_for("SearchCboTbl", Expression());
+  ASSERT_EQ(base.size(), 1U);
+  EXPECT_TRUE(base[0].has_startup_cost);
+  EXPECT_LE(base[0].startup_cost, base[0].local_cost);
+
+  // High-selectivity multi-bigram SEARCH_SUBSTRING beats FullScan.
+  const Expression rare_search = FunctionCallExp(
+      "SEARCH_SUBSTRING", {ColumnValueExp(ColumnName("SearchCboTbl", "body")),
+                           ConstantValueExp(Value("rare_unique_token_xyz"))});
+  const auto rare_alts = cost_for("SearchCboTbl", rare_search);
+  ASSERT_EQ(rare_alts.size(), 1U);
+  EXPECT_TRUE(rare_alts[0].has_startup_cost);
+  EXPECT_LE(rare_alts[0].startup_cost, rare_alts[0].local_cost);
+  EXPECT_LT(rare_alts[0].local_cost, base[0].local_cost);
+
+  // 1-char query yields zero bigrams -> falls back to FullScan cost.
+  const Expression short_search = FunctionCallExp(
+      "SEARCH_SUBSTRING", {ColumnValueExp(ColumnName("SearchCboTbl", "body")),
+                           ConstantValueExp(Value("a"))});
+  const auto short_alts = cost_for("SearchCboTbl", short_search);
+  ASSERT_EQ(short_alts.size(), 1U);
+  EXPECT_DOUBLE_EQ(short_alts[0].local_cost, base[0].local_cost);
+
+  // Low-selectivity LIKE on a wide column (est_sel > 0.25) falls back.
+  const auto wide_base = cost_for("SearchWideTbl", Expression());
+  ASSERT_EQ(wide_base.size(), 1U);
+  const Expression broad_like = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("SearchWideTbl", "body")),
+      BinaryOperation::kLike, ConstantValueExp(Value("%ab%")));
+  const auto wide_like = cost_for("SearchWideTbl", broad_like);
+  ASSERT_EQ(wide_like.size(), 1U);
+  EXPECT_DOUBLE_EQ(wide_like[0].local_cost, wide_base[0].local_cost);
+
+  // Collated und:ci column skips non-exact LIKE search-index costing.
+  const auto ci_base = cost_for("SearchCiTbl", Expression());
+  ASSERT_EQ(ci_base.size(), 1U);
+  const Expression ci_like = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("SearchCiTbl", "body")), BinaryOperation::kLike,
+      ConstantValueExp(Value("%rare_unique_token_xyz%")));
+  const auto ci_alts = cost_for("SearchCiTbl", ci_like);
+  ASSERT_EQ(ci_alts.size(), 1U);
+  EXPECT_DOUBLE_EQ(ci_alts[0].local_cost, ci_base[0].local_cost);
 }
 
 }  // namespace tinylamb

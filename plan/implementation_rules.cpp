@@ -13,6 +13,7 @@
 #include "apply_plan.hpp"
 #include "band_join_plan.hpp"
 #include "bitmap_scan_plan.hpp"
+#include "common/fulltext_analyzer.hpp"
 #include "common/join_kind.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
@@ -26,6 +27,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/detail/search_predicate.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
@@ -293,10 +295,11 @@ size_t EffectivePlannerDop(const RC& ctx, double rows, bool allow_parallel) {
   return ParallelWorkerCount(work);
 }
 
-double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
-                                const FullScanPlan& base, size_t access_rows,
-                                bool narrow, const PP& req, size_t scan_limit,
-                                const RC& ctx) {
+cost_model::PlanCost ComputeFullScanPlanCost(const Table& tbl, const TS& st,
+                                             const FullScanPlan& base,
+                                             size_t access_rows, bool narrow,
+                                             const PP& req, size_t scan_limit,
+                                             const RC& ctx) {
   const size_t tb =
       std::max<size_t>(1, c::EstimateSchemaRowBytes(tbl.GetSchema(), 0));
   const size_t rb =
@@ -333,12 +336,115 @@ double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
           : 1;
   const double dfac =
       dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
-  const cost_model::PlanCost scan_cost{
+  const double scan_work = ToD(access_rows) * wscale * pfac * tfac * dfac;
+  return cost_model::PlanCost{
       .startup = 16.0,
-      .total = 16.0 + (ToD(access_rows) * wscale * pfac * tfac * dfac),
-      .seq_io = ToD(access_rows) * wscale * pfac * tfac * dfac,
+      .total = 16.0 + scan_work,
+      .seq_io = scan_work,
   };
-  return scan_cost.total;
+}
+
+struct SearchIndexEstimate {
+  size_t distinct_bigrams{0};
+  double selectivity{1.0};
+};
+
+SearchIndexEstimate EstimateSearchIndexSelectivity(const TS& st,
+                                                   slot_t col_slot,
+                                                   std::string_view query) {
+  std::set<std::string> bigrams;
+  for (const std::string& term : fulltext::SplitTerms(query)) {
+    for (std::string& g : fulltext::TermBigrams(fulltext::FoldAscii(term))) {
+      bigrams.insert(std::move(g));
+    }
+  }
+  if (bigrams.empty()) {
+    return {};
+  }
+  double avg_len = 64.0;
+  if (col_slot < st.Columns()) {
+    const double w = st.Column(col_slot).AvgWidthBytes();
+    if (std::isfinite(w) && w > 0.0) {
+      avg_len = w;
+    }
+  }
+  constexpr double kBigramDomain = 1024.0;
+  const double clamped_len = std::clamp(avg_len, 2.0, 4096.0);
+  const double p_gram =
+      std::clamp((clamped_len - 1.0) / kBigramDomain, 0.005, 0.85);
+  // Adjacent bigrams are correlated, so attenuate additional grams with 0.5
+  // weight capped to avoid collapsing selectivity on long literals.
+  const double w_eff = 1.0 + (0.5 * std::min(6.0, ToD(bigrams.size() - 1)));
+  const double rows = std::max(1.0, ToD(st.Rows()));
+  const double min_sel = std::max(1.0 / rows, 0.0005);
+  return SearchIndexEstimate{
+      .distinct_bigrams = bigrams.size(),
+      .selectivity = std::clamp(std::pow(p_gram, w_eff), min_sel, 1.0)};
+}
+
+std::optional<cost_model::PlanCost> ComputeSearchIndexPlanCost(
+    const Table& tbl, const TS& st, const Expr& filter, const PP& req,
+    const RC& ctx) {
+  if (tbl.SearchIndexCount() == 0 || !filter || req.require_row_position ||
+      st.Rows() == 0 || platform::EnvTruthy("TINYLAMB_DISABLE_SEARCH_INDEX")) {
+    return std::nullopt;
+  }
+  const Schema& sc = tbl.GetSchema();
+  std::optional<cost_model::PlanCost> best;
+  for (const Expr& conj : SplitConjuncts(filter)) {
+    const auto matched = relational_detail::MatchSearchIndexPredicate(conj);
+    if (!matched) {
+      continue;
+    }
+    const int off = sc.Offset(matched->column);
+    if (off < 0) {
+      continue;
+    }
+    const slot_t tcol = ToSlot(off);
+    if (!matched->exact && sc.GetColumn(tcol).GetCollation() != 0) {
+      continue;
+    }
+    bool has_idx = false;
+    for (size_t i = 0; i < tbl.SearchIndexCount(); ++i) {
+      const auto& keys = tbl.GetSearchIndex(i).sc_.key_;
+      if (!keys.empty() && keys.front() == tcol) {
+        has_idx = true;
+        break;
+      }
+    }
+    if (!has_idx) {
+      continue;
+    }
+    const SearchIndexEstimate est =
+        EstimateSearchIndexSelectivity(st, tcol, matched->query);
+    if (est.distinct_bigrams == 0 || est.selectivity >= 1.0) {
+      continue;
+    }
+    // Mirrors kLikeCandidateShare = 4 in ParallelTableScanSource::OpenParallel:
+    // non-exact LIKE falls back to full scan when candidates exceed 25% of
+    // rows.
+    if (!matched->exact && est.selectivity > 0.25) {
+      continue;
+    }
+    const double cand_rows = std::max(1.0, ToD(st.Rows()) * est.selectivity);
+    const double startup = 16.0 + (ToD(est.distinct_bigrams) * 4.0) +
+                           (cand_rows * ToD(est.distinct_bigrams) * 0.15);
+    const bool can_parallel =
+        !req.require_row_position && cand_rows >= 256.0 &&
+        !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN");
+    const size_t dop = EffectivePlannerDop(ctx, cand_rows, can_parallel);
+    const double dfac =
+        dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
+    const double fetch_cost =
+        cand_rows * CalibratedHeapFetchCost(ctx, sc) * dfac;
+    const cost_model::PlanCost cand{.startup = startup,
+                                    .total = startup + fetch_cost,
+                                    .rand_io = fetch_cost};
+    if (!best.has_value() || cand.total < best->total) {
+      best = cand;
+    }
+  }
+  return best;
 }
 
 bool JoinCardinalityDebug() {
@@ -879,17 +985,31 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
       (!filter && ctx.cardinality_override.has_value())
           ? std::min(lim, RowEstimate(*ctx.cardinality_override))
           : fs->AccessRowCount();
-  double cost = ComputeFullScanLocalCost(tbl, st, *base, fs_access_rows, narrow,
-                                         req, lim, ctx);
-  cost = req.require_row_position ? 2.0 * std::max(1.0, cost) : cost;
-  cost *= (req.access_method == c::AccessMethod::kPreferIndex &&
-           tbl.IndexCount() > 0)
-              ? 2.0
-              : 1.0;
+  cost_model::PlanCost scan_cost = ComputeFullScanPlanCost(
+      tbl, st, *base, fs_access_rows, narrow, req, lim, ctx);
+  scan_cost.total = req.require_row_position
+                        ? 2.0 * std::max(1.0, scan_cost.total)
+                        : scan_cost.total;
+  scan_cost.total *= (req.access_method == c::AccessMethod::kPreferIndex &&
+                      tbl.IndexCount() > 0)
+                         ? 2.0
+                         : 1.0;
+  cost_model::PlanCost chosen = scan_cost;
+  if (const auto search_cost =
+          ComputeSearchIndexPlanCost(tbl, st, filter, req, ctx);
+      search_cost.has_value() && search_cost->total < scan_cost.total) {
+    chosen = *search_cost;
+  }
+  double cost = chosen.total;
   const double rows = ctx.cardinality_override.value_or(
       ctx.group_rows.value_or(ToD(fs->GetStats().Rows())));
   ApplyLimitHint(fs, req, ctx, fsel, &cost);
-  return MkAlt(std::move(fs), cost, rows);
+  c::PlanAlternative alt = MkAlt(std::move(fs), cost, rows);
+  if (std::isfinite(cost) && cost >= 0.0) {
+    alt.startup_cost = std::clamp(chosen.startup, 0.0, cost);
+    alt.has_startup_cost = true;
+  }
+  return alt;
 }
 
 Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
