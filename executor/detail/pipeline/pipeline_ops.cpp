@@ -4982,7 +4982,7 @@ Status EvaluateStageLane(
     const auto& src = code[u];
     if (LambScalar::SliceInput(src.type)) {
       if (src.kind == kInput) return load(stage.inputs[src.lhs]).Missing();
-      if (src.kind == kLiteral) return false;
+      if (LambScalar::IsLiteralLeaf(src.kind)) return false;
     }
     return values[u].IsNull();
   };
@@ -5121,20 +5121,27 @@ Status EvaluateStageLane(
         }
         values[id] = reused ? *reused : load(stage.inputs[inst.lhs]).Read();
         break;
-      case kLiteral: {
+      case kFrameSlot:
+      case kImm: {
+        const bool is_imm = inst.kind == kImm;
         if (inst.type == ValueType::kNumeric) {
-          values[id] = LambNumericLiteral(literals.data() + literals[inst.lhs]);
+          values[id] =
+              LambNumericLiteral(is_imm ? program.imm_words.data() + inst.lhs
+                                        : literals.data() + literals[inst.lhs]);
           break;
         }
         if (!LambScalar::SliceInput(inst.type)) {
-          values[id] = inst.LiteralValue(literals[inst.lhs]);
+          values[id] = inst.LiteralValue(is_imm ? program.imm_words[inst.lhs]
+                                                : literals[inst.lhs]);
           break;
         }
         const bool need_desc = meta.empty() ? program.MaterializeLiteral(id)
                                             : meta[id].NeedsSliceDesc();
         if (!need_desc) break;
         const auto text =
-            LambScalar::LiteralText(literals.data() + literals[inst.lhs]);
+            is_imm
+                ? program.ImmText(inst)
+                : LambScalar::LiteralText(literals.data() + literals[inst.lhs]);
         const auto* slice = storage().Borrow(text);
         if (!slice) return storage().GetStatus();
         values[id] = inst.type == ValueType::kBytes
@@ -5276,9 +5283,11 @@ Status EvaluateStageLane(
               if (LambScalar::SliceInput(src.type)) {
                 if (src.kind == kInput)
                   return load(stage.inputs[src.lhs]).Read();
-                if (src.kind == kLiteral) {
-                  auto text = LambScalar::LiteralText(literals.data() +
-                                                      literals[src.lhs]);
+                if (LambScalar::IsLiteralLeaf(src.kind)) {
+                  auto text = src.kind == kImm
+                                  ? program.ImmText(src)
+                                  : LambScalar::LiteralText(literals.data() +
+                                                            literals[src.lhs]);
                   return src.type == ValueType::kBytes
                              ? Value::Bytes(text)
                              : Value(std::string(text));
@@ -5295,7 +5304,7 @@ Status EvaluateStageLane(
             auto text_cell = [&](uint32_t i) {
               const auto& src = code[i];
               if (src.kind == kInput) return load(stage.inputs[src.lhs]);
-              if (src.kind == kLiteral) return ScalarCell{};
+              if (LambScalar::IsLiteralLeaf(src.kind)) return ScalarCell{};
               return ScalarCell{.value = &values[i]};
             };
             const auto left_id = inst.lhs;
@@ -5335,6 +5344,7 @@ Status EvaluateStageLane(
               if (cell.value)
                 return std::string_view(cell.value->value.varchar_value);
               if (cell.column) return cell.column->StringViewAt(cell.physical);
+              if (code[i].kind == kImm) return program.ImmText(code[i]);
               return LambScalar::LiteralText(literals.data() +
                                              literals[code[i].lhs]);
             };
@@ -6573,6 +6583,16 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
                   std::get_if<LambProjectionStage::Bound>(&output))
             maps.push_back(map);
         compiled->dag = LambProjectionStage::Merge(maps);
+        // E8 rebind guard: if a rebound frame's literal eq_group partition
+        // differs from the retained template stage, fall back to the single
+        // unshared DAG (eq_group = slot) so each stage compiles at most two
+        // versions (shared vs unshared).
+        if (matches && !stage->result_slots.empty() &&
+            stage->items.size() == 1 && compiled->dag &&
+            compiled->dag->stage != stage->items.front()) {
+          compiled->dag =
+              LambProjectionStage::Merge(maps, /*share_equal_literals=*/false);
+        }
         if (compiled->dag) {
           const auto& roots = compiled->dag->stage.program.outputs;
           size_t next = 0;

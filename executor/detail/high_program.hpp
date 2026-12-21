@@ -232,8 +232,14 @@ struct LambProjectionStage {
   };
   // In output order. The returned program has one binding frame and
   // explicit result IDs, including repeated uses of the same result.
+  // When `share_equal_literals` is true (E8), bit-identical kFrameSlot values
+  // (distinguishing -0.0/+0.0, NaN payloads, Numeric128 scale, and
+  // kVarChar/kBytes + collation) share a canonical eq_group and frame slot so
+  // expressions like `1 - x` CSE across outputs. Pass false for the unshared
+  // fallback (eq_group = slot) when a rebound frame splits an eq_group,
+  // capping each stage at two compiled versions.
   [[nodiscard]] static std::optional<Bound> Merge(
-      std::span<const Bound* const> items);
+      std::span<const Bound* const> items, bool share_equal_literals = true);
   std::vector<Item> items;
   // A shared DAG has one item. Each explicit root targets a separate
   // logical output, interleaved with any direct passthrough columns.

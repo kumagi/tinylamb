@@ -770,7 +770,7 @@ TEST(BytecodeTest,
     const ColumnVector bytecode_out = op_program.EvaluateBatch(chunk);
 
     using enum LambScalar::Kind;
-    const LambScalar stage{{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
+    const LambScalar stage{{{kInput, 0}, {kFrameSlot, 0}, {kBinary, 0, 1, op}}};
     auto jit = JitInt64Kernels::CompileStage(stage);
     ASSERT_EQ(jit.has_value(), JitInt64Kernels::Available());
     std::vector<int64_t> values(chunk.Size());

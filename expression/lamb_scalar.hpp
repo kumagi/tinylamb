@@ -67,7 +67,8 @@ struct LambScalar {
   // lhs = operand SSA ID) refining its own enclosing mask MaskOf(id).
   enum class Kind : uint8_t {
     kInput,
-    kLiteral,
+    kFrameSlot,
+    kImm,
     kMask,
     kBinary,
     kNull,
@@ -146,7 +147,7 @@ struct LambScalar {
     }
     [[nodiscard]] BindingScope Binding() const noexcept {
       if (kind == Kind::kInput) return BindingScope::kRow;
-      if (kind == Kind::kLiteral || kind == Kind::kInSet)
+      if (kind == Kind::kFrameSlot || kind == Kind::kInSet)
         return BindingScope::kQuery;
       return BindingScope::kStatic;  // No external operand of its own.
     }
@@ -363,7 +364,7 @@ struct LambScalar {
   void ForEachOperand(uint32_t id, Visit&& visit) const {
     using enum Kind;
     const auto& op = code[id];
-    if (op.kind == kInput || op.kind == kLiteral || op.kind == kNull) return;
+    if (op.kind == kInput || IsLiteralLeaf(op.kind) || op.kind == kNull) return;
     visit(op.lhs, Mask::kAll);
     if (op.kind == kSelect) {
       visit(SelectThen(id), Mask::kThen);
@@ -441,7 +442,8 @@ struct LambScalar {
     const auto& inst = code[id];
     switch (inst.kind) {
       case kInput:
-      case kLiteral:
+      case kFrameSlot:
+      case kImm:
       case kNull:
       case kMask:
       case kEmptyIn:
@@ -526,8 +528,10 @@ struct LambScalar {
     switch (inst.kind) {
       case kInput:
         return inst.type == ValueType::kNumeric;
-      case kLiteral:
+      case kFrameSlot:
         return inst.type == ValueType::kNumeric || needs_slice_desc;
+      case kImm:
+        return needs_slice_desc;
       case kCast:
       case kSafeCast:
       case kPromoteNumeric:
@@ -636,7 +640,7 @@ struct LambScalar {
       }
     }
     auto mark_slice_desc = [&](uint32_t u) {
-      if (code[u].kind == kLiteral && SliceInput(code[u].type))
+      if (IsLiteralLeaf(code[u].kind) && SliceInput(code[u].type))
         meta[u].flags |= InstMeta::kNeedsSliceDesc;
     };
     if (outputs.empty()) {
@@ -715,7 +719,7 @@ struct LambScalar {
   // Slice results and control-flow merges require StringSlice descriptors.
   // One definition has one representation across all consumers.
   [[nodiscard]] bool MaterializeLiteral(size_t id) const noexcept {
-    if (id >= code.size() || code[id].kind != Kind::kLiteral ||
+    if (id >= code.size() || !IsLiteralLeaf(code[id].kind) ||
         !SliceInput(code[id].type))
       return false;
     if (outputs.empty()) {
@@ -741,7 +745,7 @@ struct LambScalar {
   [[nodiscard]] bool NeedsArena() const noexcept {
     if (!outputs.empty() && BorrowsOutput()) return true;
     auto is_slice_lit = [&](uint32_t u) noexcept {
-      return u < code.size() && code[u].kind == Kind::kLiteral &&
+      return u < code.size() && IsLiteralLeaf(code[u].kind) &&
              SliceInput(code[u].type);
     };
     if (outputs.empty() && !code.empty() &&
@@ -788,7 +792,7 @@ struct LambScalar {
     for (size_t id = 0; id < code.size(); ++id) {
       const auto& op = code[id];
       if (MaskOf(id) != kRootMask || !FixedWidth(op.type)) continue;
-      if (op.kind == kLiteral || op.kind == kNull) {
+      if (IsLiteralLeaf(op.kind) || op.kind == kNull) {
         if (ready.empty()) ready.resize(code.size());
         ready[id] = 1;
       } else if (!ready.empty() && (op.kind == kBinary || op.kind == kUnary) &&
@@ -818,11 +822,12 @@ struct LambScalar {
   LambScalar() = default;
   LambScalar(std::vector<Inst> ops, std::vector<uint32_t> roots = {},
              std::vector<uint32_t> inst_masks = {},
-             std::vector<uint32_t> extra = {})
+             std::vector<uint32_t> extra = {}, std::vector<int64_t> imms = {})
       : code(std::move(ops)),
         outputs(std::move(roots)),
         masks(std::move(inst_masks)),
-        extra_operands(std::move(extra)) {
+        extra_operands(std::move(extra)),
+        imm_words(std::move(imms)) {
     SyncSlotCounts();
   }
   // Sets num_inputs and num_frame_slots to cover the highest referenced
@@ -853,6 +858,11 @@ struct LambScalar {
   // Flat side table for 3+ operand instructions (kSelect and kCallBuiltin with
   // arity >= 3).
   std::vector<uint32_t> extra_operands{};
+  // Compile-time static immediate pool for kImm (1 word for FixedWidth,
+  // 3 words {hi, lo, scale} for kNumeric, ceil(byte_len / 8) words for slices).
+  // Serialized in the JIT cache key; kFrameSlot (lhs = slot, rhs = eq_group)
+  // remains query-bound for SqlTemplate-rebindable literals.
+  std::vector<int64_t> imm_words{};
   // Explicit binding-frame sizes; ordinals may appear in any order, repeat, or
   // leave slots unused as long as every reference is strictly below the bound.
   uint32_t num_inputs{};
@@ -880,10 +890,25 @@ struct LambScalar {
     return {reinterpret_cast<const char*>(body + 1),
             static_cast<size_t>(*body)};
   }
-  // A static NULL needs no external binding. Like a query literal it can
-  // be a complete projection, but cannot hide preceding checked work.
+  [[nodiscard]] static size_t ImmWordCount(ValueType type,
+                                           uint32_t byte_len) noexcept {
+    if (FixedWidth(type)) return 1;
+    if (type == ValueType::kNumeric) return 3;
+    if (SliceInput(type)) return (static_cast<size_t>(byte_len) + 7U) / 8U;
+    return 0;
+  }
+  [[nodiscard]] std::string_view ImmText(const Inst& inst) const noexcept {
+    if (inst.rhs == 0) return {};
+    return {reinterpret_cast<const char*>(imm_words.data() + inst.lhs),
+            inst.rhs};
+  }
+  [[nodiscard]] static bool IsLiteralLeaf(Kind kind) noexcept {
+    return kind == Kind::kFrameSlot || kind == Kind::kImm;
+  }
+  // A static NULL or immediate needs no external binding. Like a query frame
+  // slot it can be a complete projection, but cannot hide preceding work.
   [[nodiscard]] static bool ConstantLeaf(const Inst& inst) noexcept {
-    return inst.kind == Kind::kLiteral || inst.kind == Kind::kNull;
+    return IsLiteralLeaf(inst.kind) || inst.kind == Kind::kNull;
   }
   // Fused filters and maps consume the same lane. Borrowed results must
   // remain live until publication in either execution mode.
@@ -1251,6 +1276,11 @@ struct LambScalar {
         if (inst.kind == kInput) {
           column = columns[frame][inst.lhs];
           inst.lhs = 0;
+        } else if (inst.kind == kImm && FixedWidth(inst.type)) {
+          static_assert(sizeof(size_t) >= sizeof(uint64_t));
+          column = static_cast<size_t>(
+              std::bit_cast<uint64_t>(program->imm_words[inst.lhs]));
+          inst.lhs = 0;
         }
         if (!DagValue(inst)) continue;
         if (!frame && !links.filter_meta.empty()) {
@@ -1260,7 +1290,8 @@ struct LambScalar {
             continue;
         }
         uint32_t third = 0;
-        if (inst.kind != kInput && inst.kind != kNull) {
+        if (inst.kind != kInput && inst.kind != kNull &&
+            !(inst.kind == kImm && FixedWidth(inst.type))) {
           const auto arity = EagerArity(inst);
           if (!arity || !ids[inst.lhs]) continue;
           inst.lhs = ids[inst.lhs] - 1;
@@ -1299,8 +1330,8 @@ struct LambScalar {
   [[nodiscard]] bool Valid() const noexcept {
     uint32_t id = 0;
     if (code.empty() || code.size() >= UINT32_MAX ||
-        extra_operands.size() > UINT32_MAX || num_inputs > kMaxInputSlots ||
-        num_frame_slots > kMaxFrameSlots)
+        extra_operands.size() > UINT32_MAX || imm_words.size() > UINT32_MAX ||
+        num_inputs > kMaxInputSlots || num_frame_slots > kMaxFrameSlots)
       return false;
     if (!masks.empty() && masks.size() != code.size()) return false;
     // Track per-slot (type, predicate_result) for kInput and (kind, type) for
@@ -1436,7 +1467,7 @@ struct LambScalar {
           // rhs indexes the execution frame rather than another definition.
           if (!is_val(inst.lhs) || inst.type != ValueType::kInt64 ||
               inst.op != BinaryOperation{} || Predicate(code[inst.lhs]) ||
-              code[inst.lhs].kind == Kind::kLiteral)
+              IsLiteralLeaf(code[inst.lhs].kind))
             return false;
           const auto domain = code[inst.lhs].type;
           if (domain != ValueType::kInt64 && domain != ValueType::kDate &&
@@ -1480,11 +1511,31 @@ struct LambScalar {
           if (inst.lhs) return false;
           [[fallthrough]];
         case Kind::kInput:
-        case Kind::kLiteral:
           if (!ScalarType(inst.type) || inst.rhs != 0 ||
               inst.op != BinaryOperation{})
             return false;
           break;
+        case Kind::kFrameSlot:
+          // lhs is the frame slot (< num_frame_slots, checked above); rhs is
+          // the canonical equivalence-group ID used by Merge CSE & rebind.
+          if (!ScalarType(inst.type) || inst.rhs >= num_frame_slots ||
+              inst.op != BinaryOperation{})
+            return false;
+          break;
+        case Kind::kImm: {
+          if (!ScalarType(inst.type) || inst.op != BinaryOperation{} ||
+              (!SliceInput(inst.type) && inst.rhs != 0))
+            return false;
+          const size_t words = ImmWordCount(inst.type, inst.rhs);
+          if (inst.lhs > imm_words.size() ||
+              imm_words.size() - inst.lhs < words)
+            return false;
+          if (inst.type == ValueType::kNumeric) {
+            const int64_t sc = imm_words[inst.lhs + 2];
+            if (sc < 0 || sc > Numeric128::kMaxScale) return false;
+          }
+          break;
+        }
         case Kind::kIfError:
         case Kind::kSelect:
         case Kind::kCoalesce: {
@@ -1570,7 +1621,8 @@ struct LambScalar {
         using enum Kind;
         switch (inst.kind) {
           case kInput:
-          case kLiteral:
+          case kFrameSlot:
+          case kImm:
           case kNull:
             break;
           case kSelect:

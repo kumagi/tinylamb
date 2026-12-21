@@ -201,13 +201,14 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         code.size() > UINT32_MAX - 3)
       return false;
     // NUMERIC compares exactly with integer zero. Floating inequality
-    // accepts NaN and rejects both signs of zero.
-    push({kLiteral,
-          static_cast<uint32_t>(literals.size()),
+    // accepts NaN and rejects both signs of zero. Emit as a static kImm so
+    // synthetic truthiness checks never consume a rebindable frame slot.
+    if (item.program.imm_words.empty()) item.program.imm_words.push_back(0);
+    push({kImm,
+          0,
           0,
           {},
           type == ValueType::kDouble ? type : ValueType::kInt64});
-    literals.push_back(0);
     push({kBinary, root, root + 1, BinaryOperation::kNotEquals});
     return true;
   };
@@ -282,11 +283,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     } else if (expr->Type() == TypeTag::kConstantValue) {
       const auto& literal = expr->AsConstantValue().GetValue();
       if (literal.type == ValueType::kNumeric && !literal.IsNull()) {
-        push({LambScalar::Kind::kLiteral,
-              static_cast<uint32_t>(literals.size()),
-              0,
-              {},
-              literal.type});
+        const auto slot = static_cast<uint32_t>(literals.size());
+        push({LambScalar::Kind::kFrameSlot, slot, slot, {}, literal.type});
         if (bound) decimals.emplace_back(literals.size(), literal.AsNumeric());
         literals.push_back(0);
         return true;
@@ -294,11 +292,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (LambScalar::SliceInput(literal.type) && !literal.IsNull() &&
           !literal.IsInterval() && !literal.IsJson() && !literal.IsVector() &&
           !literal.Collation()) {
-        push({LambScalar::Kind::kLiteral,
-              static_cast<uint32_t>(literals.size()),
-              0,
-              {},
-              literal.type});
+        const auto slot = static_cast<uint32_t>(literals.size());
+        push({LambScalar::Kind::kFrameSlot, slot, slot, {}, literal.type});
         if (bound)
           text.emplace_back(literals.size(), literal.value.varchar_value);
         literals.push_back(0);
@@ -307,11 +302,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (!LambScalar::FixedWidth(literal.type) || literal.IsUnsigned() ||
           literal.IsInterval() || literal.IsNull())
         return false;
-      push({LambScalar::Kind::kLiteral,
-            static_cast<uint32_t>(literals.size()),
-            0,
-            {},
-            literal.type});
+      const auto slot = static_cast<uint32_t>(literals.size());
+      push({LambScalar::Kind::kFrameSlot, slot, slot, {}, literal.type});
       literals.push_back(
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
@@ -332,7 +324,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       uint32_t probe = static_cast<uint32_t>(code.size() - 1);
       const auto domain = code.back().type;
       if (set && set->ValidForSize(in.List().size()) &&
-          domain == set->domain_type && code.back().kind != kLiteral) {
+          domain == set->domain_type &&
+          !LambScalar::IsLiteralLeaf(code.back().kind)) {
         push({kInSet, probe, static_cast<uint32_t>(literals.size())});
         if (bound) frame.sets.emplace_back(expr, &in);
         literals.push_back(std::bit_cast<int64_t>(&in));
@@ -696,7 +689,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
 }
 
 std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
-    std::span<const Bound* const> items) {
+    std::span<const Bound* const> items, bool share_equal_literals) {
   if (items.size() < 2 || !items.front()) return {};
   Bound merged{};
   merged.stage.output = items.front()->stage.output;
@@ -710,6 +703,12 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   std::map<DefKey, uint32_t> definitions;
   std::map<std::pair<size_t, bool>, std::pair<uint32_t, ValueType>> col_slots;
   std::map<std::tuple<size_t, bool, uint32_t>, uint32_t> col_defs;
+  // Exact literal equivalence key: (ValueType, collation=0, raw payload).
+  // Distinguishes -0.0 vs +0.0, NaN bit payloads, Numeric128 scale, and
+  // kVarChar vs kBytes + full byte contents.
+  std::map<std::string, std::pair<uint32_t, uint32_t>> eq_slots;
+  std::map<std::pair<uint32_t, uint32_t>, uint32_t> lit_defs;
+  std::map<std::string, uint32_t> imm_pool;
   std::vector<uint32_t> ids;
   auto append_inst = [&](const LambScalar::Inst& inst, uint32_t m) -> bool {
     if (program.code.size() >= UINT32_MAX - 1) return false;
@@ -734,6 +733,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
     // Validate referenced slice and decimal bodies independently of ordinal
     // appearance order; distinct source slots must not overlap in the tail.
     std::vector<uint32_t> slot_map(slots, UINT32_MAX);
+    std::vector<uint32_t> slot_eq(slots, UINT32_MAX);
     std::vector<std::pair<size_t, size_t>> body_spans;
     ids.clear();
     ids.reserve(stage.program.code.size());
@@ -768,13 +768,13 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
           continue;
         }
         inst.lhs = sit->second.first;
-      } else if (inst.kind == kLiteral) {
+      } else if (inst.kind == kFrameSlot) {
         const uint32_t src_slot = inst.lhs;
         if (slot_map[src_slot] == UINT32_MAX) {
-          const auto dst_slot =
-              static_cast<uint32_t>(merged.literals.words.size());
-          // Pack bodies after all dense query slots. Source frames have
-          // independent offsets and may go away before execution.
+          std::string_view slice_bytes;
+          std::optional<Numeric128> dec_val;
+          // Validate and read source body before any eq_group deduplication so
+          // malformed rebound frames always fail closed.
           if (LambScalar::SliceInput(inst.type)) {
             const int64_t off = frame[src_slot];
             if (off < 0 || static_cast<size_t>(off) < slots ||
@@ -786,8 +786,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
             const size_t payload = length / 8 + (length % 8 != 0);
             if (payload > frame.size() - uoff - 1) return {};
             body_spans.emplace_back(uoff, uoff + 1 + payload);
-            text.emplace_back(dst_slot,
-                              LambScalar::LiteralText(frame.data() + uoff));
+            slice_bytes = LambScalar::LiteralText(frame.data() + uoff);
           } else if (inst.type == ValueType::kNumeric) {
             const int64_t off = frame[src_slot];
             if (off < 0 || static_cast<size_t>(off) < slots ||
@@ -798,16 +797,102 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
             if (frame[uoff + 2] < 0 || frame[uoff + 2] > Numeric128::kMaxScale)
               return {};
             body_spans.emplace_back(uoff, uoff + 3);
-            decimals.emplace_back(
-                dst_slot,
-                Numeric128::FromRaw(frame[uoff],
-                                    std::bit_cast<uint64_t>(frame[uoff + 1]),
-                                    static_cast<uint8_t>(frame[uoff + 2])));
+            dec_val = Numeric128::FromRaw(
+                frame[uoff], std::bit_cast<uint64_t>(frame[uoff + 1]),
+                static_cast<uint8_t>(frame[uoff + 2]));
           }
-          slot_map[src_slot] = dst_slot;
-          merged.literals.words.push_back(frame[src_slot]);
+          auto alloc_slot = [&]() -> uint32_t {
+            const auto dst =
+                static_cast<uint32_t>(merged.literals.words.size());
+            if (LambScalar::SliceInput(inst.type))
+              text.emplace_back(dst, slice_bytes);
+            else if (dec_val)
+              decimals.emplace_back(dst, *dec_val);
+            merged.literals.words.push_back(frame[src_slot]);
+            return dst;
+          };
+          if (share_equal_literals) {
+            std::string eq_key;
+            eq_key.push_back(static_cast<char>(inst.type));
+            eq_key.push_back(static_cast<char>(Collation::kNone));
+            if (LambScalar::SliceInput(inst.type)) {
+              eq_key.append(slice_bytes);
+            } else if (dec_val) {
+              const int64_t hi = dec_val->RawHi();
+              const uint64_t lo = dec_val->RawLo();
+              const uint8_t sc = dec_val->Scale();
+              eq_key.append(reinterpret_cast<const char*>(&hi), sizeof(hi));
+              eq_key.append(reinterpret_cast<const char*>(&lo), sizeof(lo));
+              eq_key.push_back(static_cast<char>(sc));
+            } else {
+              const int64_t bits = frame[src_slot];
+              eq_key.append(reinterpret_cast<const char*>(&bits), sizeof(bits));
+            }
+            if (auto eit = eq_slots.find(eq_key); eit != eq_slots.end()) {
+              slot_eq[src_slot] = eit->second.first;
+              slot_map[src_slot] = eit->second.second;
+            } else {
+              const auto grp = static_cast<uint32_t>(eq_slots.size());
+              const auto dst = alloc_slot();
+              eq_slots.emplace(std::move(eq_key), std::pair{grp, dst});
+              slot_eq[src_slot] = grp;
+              slot_map[src_slot] = dst;
+            }
+          } else {
+            const auto dst = alloc_slot();
+            slot_map[src_slot] = dst;
+            slot_eq[src_slot] = dst;
+          }
         }
         inst.lhs = slot_map[src_slot];
+        inst.rhs = slot_eq[src_slot];
+        // Fixed-width frame slots are pure and safe at kRootMask; keep NUMERIC
+        // and slice slots under their mask (a slice slot reused from kRootMask
+        // into a conditional branch could force eager arena materialization).
+        if (LambScalar::FixedWidth(inst.type)) dst_m = LambScalar::kRootMask;
+        if (inst.type == ValueType::kNumeric &&
+            dst_m != LambScalar::kRootMask) {
+          if (auto rit = lit_defs.find({inst.lhs, LambScalar::kRootMask});
+              rit != lit_defs.end()) {
+            ids.push_back(rit->second);
+            continue;
+          }
+        }
+        auto [lit_it, lit_fresh] = lit_defs.try_emplace(
+            {inst.lhs, dst_m}, static_cast<uint32_t>(program.code.size()));
+        if (!lit_fresh) {
+          ids.push_back(lit_it->second);
+          continue;
+        }
+      } else if (inst.kind == kImm) {
+        const size_t wc = LambScalar::ImmWordCount(inst.type, inst.rhs);
+        std::string ikey;
+        ikey.push_back(static_cast<char>(inst.type));
+        if (LambScalar::SliceInput(inst.type)) {
+          ikey.append(stage.program.ImmText(inst));
+        } else {
+          ikey.append(reinterpret_cast<const char*>(
+                          stage.program.imm_words.data() + inst.lhs),
+                      wc * sizeof(int64_t));
+        }
+        if (auto iit = imm_pool.find(ikey); iit != imm_pool.end()) {
+          inst.lhs = iit->second;
+        } else {
+          if (wc > UINT32_MAX - program.imm_words.size()) return {};
+          const auto off = static_cast<uint32_t>(program.imm_words.size());
+          for (size_t w = 0; w < wc; ++w)
+            program.imm_words.push_back(stage.program.imm_words[inst.lhs + w]);
+          imm_pool.emplace(std::move(ikey), off);
+          inst.lhs = off;
+        }
+        if (!LambScalar::SliceInput(inst.type)) dst_m = LambScalar::kRootMask;
+        auto [it, fresh] =
+            definitions.try_emplace(DefKey{inst, dst_m, UINT32_MAX, UINT32_MAX},
+                                    static_cast<uint32_t>(program.code.size()));
+        if (!fresh) {
+          ids.push_back(it->second);
+          continue;
+        }
       } else {
         uint32_t e0 = UINT32_MAX, e1 = UINT32_MAX;
         bool has_extra = false;
@@ -913,7 +998,8 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
           new_extra.push_back(remap[program.CallArg(i, 1)]);
           new_extra.push_back(remap[program.CallArg(i, 2)]);
           inst.rhs = off;
-        } else if (inst.kind != kInput && inst.kind != kLiteral &&
+        } else if (inst.kind != kInput &&
+                   !LambScalar::IsLiteralLeaf(inst.kind) &&
                    inst.kind != kNull) {
           inst.lhs = remap[inst.lhs];
           if (inst.kind == kBinary || inst.kind == kNullIf ||
@@ -1320,6 +1406,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(item.program.outputs.capacity(), sizeof(uint32_t));
       add(item.program.masks.capacity(), sizeof(uint32_t));
       add(item.program.extra_operands.capacity(), sizeof(uint32_t));
+      add(item.program.imm_words.capacity(), sizeof(int64_t));
     };
     if (auto f = n.FilterStage(); f && f->predicate) {
       add(1, sizeof(LambProjectionStage::Item));

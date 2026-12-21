@@ -276,8 +276,11 @@ TEST(HighProgramTest, FusionRequiresCompleteComputedAndDirectOutputCoverage) {
   ASSERT_EQ(fused->OutputCount(), 3U);
   EXPECT_EQ(fused->OutputSlot(2), 3U);
   ASSERT_EQ(fused->items.size(), 1U);
-  EXPECT_EQ(fused->items[0].program.code.back().kind,
-            LambScalar::Kind::kLiteral);
+  // Equal-literal CSE shares "constant"'s 0 with "a = k - 0"'s kFrameSlot.
+  ASSERT_EQ(fused->items[0].program.outputs.size(), 3U);
+  EXPECT_EQ(
+      fused->items[0].program.code[fused->items[0].program.outputs.back()].kind,
+      LambScalar::Kind::kFrameSlot);
 
   Value unsigned_literal(1);
   unsigned_literal.SetUnsigned();
@@ -435,7 +438,11 @@ TEST(HighProgramTest, FixedLiteralOutputsRebindIndependentlyWithoutRowInputs) {
   a.stage = *first;
   b.stage = *last;
   const LambProjectionStage::Bound* bindings[] = {&a, &b};
-  const auto dag = LambProjectionStage::Merge(bindings);
+  const auto shared = LambProjectionStage::Merge(bindings);
+  ASSERT_TRUE(shared);
+  EXPECT_EQ(shared->stage.program.outputs, (std::vector<uint32_t>{0, 0}));
+  const auto dag =
+      LambProjectionStage::Merge(bindings, /*share_equal_literals=*/false);
   ASSERT_TRUE(dag);
   const auto& program = dag->stage.program;
   ASSERT_EQ(program.outputs, (std::vector<uint32_t>{0, 1}));
@@ -1166,7 +1173,14 @@ TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
   };
   auto left = bind(0, 3), right = bind(1, 3);
   const LambProjectionStage::Bound* items[] = {&left, &right};
-  auto first = LambProjectionStage::Merge(items);
+  // Default E8 merge shares bit-identical literals (a + 3, a + 3 -> 1 add).
+  auto shared = LambProjectionStage::Merge(items);
+  ASSERT_TRUE(shared);
+  EXPECT_EQ(shared->literals.words, (std::vector<int64_t>{3}));
+  EXPECT_EQ(shared->stage.program.outputs, (std::vector<uint32_t>{2, 2}));
+  // Unshared fallback keeps independent frame slots across rebinding.
+  auto first =
+      LambProjectionStage::Merge(items, /*share_equal_literals=*/false);
   ASSERT_TRUE(first);
   auto& graph = first->stage.program;
   ASSERT_TRUE(graph.Valid());
@@ -1178,6 +1192,7 @@ TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
   auto second = LambProjectionStage::Merge(items);
   ASSERT_TRUE(second);
   EXPECT_EQ(first->stage, second->stage);
+  EXPECT_NE(shared->stage, second->stage);
   EXPECT_EQ(second->literals.words, (std::vector<int64_t>{3, 8}));
   right.literals.words.clear();
   EXPECT_FALSE(LambProjectionStage::Merge(items));
@@ -2181,7 +2196,7 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
     ASSERT_EQ(item->program.code.size(), 1U);
     ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kInput);
   } else if (expr->Type() == TypeTag::kConstantValue) {
-    ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kLiteral);
+    ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kFrameSlot);
   } else if (expr->Type() == TypeTag::kCastExp) {
     ASSERT_TRUE(LambScalar::IsCast(item->program.code.back().kind));
   } else if (expr->Type() == TypeTag::kInExp) {
@@ -3811,7 +3826,7 @@ TEST(HighProgramTest, SliceNullIfPreservesSharedLiteralAndComputedLeft) {
   ASSERT_TRUE(dag);
   auto& graph = dag->stage.program;
   const auto literal = graph.code[graph.outputs[0]].lhs;
-  ASSERT_EQ(graph.code[literal].kind, LambScalar::Kind::kLiteral);
+  ASSERT_EQ(graph.code[literal].kind, LambScalar::Kind::kFrameSlot);
   auto use = graph.code.back();
   use.lhs = literal;
   graph.outputs.push_back(literal);
@@ -5514,8 +5529,8 @@ TEST(HighProgramTest, ReplaceSharesDynamicArgumentsAndBindsLiteralReplacement) {
 TEST(HighProgramTest, TernaryDagValidatesAndTracksTheLengthDependency) {
   using enum LambScalar::Kind;
   LambScalar graph{{{kInput, 0},
-                    {kLiteral, 0, 0, {}, ValueType::kVarChar},
-                    {kLiteral, 1},
+                    {kFrameSlot, 0, 0, {}, ValueType::kVarChar},
+                    {kFrameSlot, 1},
                     {kCallBuiltin,
                      1,
                      0,
@@ -15644,6 +15659,128 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
   for (size_t ci : {size_t{0}, size_t{1}, size_t{2}, size_t{4}, size_t{5}}) {
     EXPECT_TRUE(chunks[ci].ColumnAt(0).NestedData().empty()) << ci;
   }
+}
+
+TEST(HighProgramTest, B3MergeLiteralCseEqGroupAndRebindGuard) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using Op = BinaryOperation;
+  using Kind = LambScalar::Kind;
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  auto bind_expr = [&](size_t slot, const Expression& expr) {
+    LambProjectionStage::Bound b{};
+    auto item = LambProjectionStage::Match(slot, expr, schema, &b.literals);
+    EXPECT_TRUE(item);
+    if (item) b.stage = std::move(*item);
+    return b;
+  };
+
+  // Synthetic truthiness check `x != 0` emits static kImm with 0 frame slots.
+  {
+    LambLiteralFrame f;
+    auto cond = LambFilterStage::Match(ColumnValueExp("t.x"), schema, &f);
+    ASSERT_TRUE(cond && cond->predicate);
+    EXPECT_EQ(cond->predicate->program.num_frame_slots, 0U);
+    EXPECT_TRUE(f.words.empty());
+    EXPECT_EQ(std::ranges::count(cond->predicate->program.code, Kind::kImm,
+                                 &LambScalar::Inst::kind),
+              1);
+  }
+
+  // `1 - x` and `(1 - x) * y` merge into 1 kFrameSlot and 1 kSubtract.
+  {
+    auto one_minus_x = [&] {
+      return BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                 Op::kSubtract, ColumnValueExp("t.x"));
+    };
+    auto a = bind_expr(0, one_minus_x());
+    auto b = bind_expr(1, BinaryExpressionExp(one_minus_x(), Op::kMultiply,
+                                              ColumnValueExp("t.y")));
+    const LambProjectionStage::Bound* items[] = {&a, &b};
+    auto dag = LambProjectionStage::Merge(items);
+    ASSERT_TRUE(dag);
+    EXPECT_EQ(dag->stage.program.num_frame_slots, 1U);
+    EXPECT_EQ(std::ranges::count(dag->stage.program.code, Kind::kFrameSlot,
+                                 &LambScalar::Inst::kind),
+              1);
+    EXPECT_EQ(std::ranges::count_if(dag->stage.program.code,
+                                    [](const auto& inst) {
+                                      return inst.kind == Kind::kBinary &&
+                                             inst.op == Op::kSubtract;
+                                    }),
+              1);
+  }
+
+  // eq_group distinguishes -0.0 vs +0.0, distinct NaN payloads, Numeric128
+  // scale (1.0 vs 1.00), and kVarChar vs kBytes (and shares exact matches).
+  auto count_slots = [&](const Value& v0, const Value& v1) {
+    auto a = bind_expr(0, ConstantValueExp(v0));
+    auto b = bind_expr(1, ConstantValueExp(v1));
+    const LambProjectionStage::Bound* items[] = {&a, &b};
+    auto dag = LambProjectionStage::Merge(items);
+    EXPECT_TRUE(dag);
+    return dag ? dag->stage.program.num_frame_slots : 0U;
+  };
+  EXPECT_EQ(count_slots(Value(0.0), Value(-0.0)), 2U);
+  EXPECT_EQ(count_slots(Value(-0.0), Value(-0.0)), 1U);
+  const double nan1 = std::bit_cast<double>(uint64_t{0x7ff8000000000001});
+  const double nan2 = std::bit_cast<double>(uint64_t{0x7ff8000000000002});
+  EXPECT_EQ(count_slots(Value(nan1), Value(nan2)), 2U);
+  EXPECT_EQ(count_slots(Value(nan1), Value(nan1)), 1U);
+  EXPECT_EQ(count_slots(Value::Numeric(Numeric128::FromRaw(0, 10, 1)),
+                        Value::Numeric(Numeric128::FromRaw(0, 100, 2))),
+            2U);
+  EXPECT_EQ(count_slots(Value::Numeric(Numeric128::FromRaw(0, 10, 1)),
+                        Value::Numeric(Numeric128::FromRaw(0, 10, 1))),
+            1U);
+  EXPECT_EQ(count_slots(Value(std::string("abc")), Value::Bytes("abc")), 2U);
+  EXPECT_EQ(count_slots(Value(std::string("abc")), Value(std::string("abc"))),
+            1U);
+
+  // ProjectOp rebind guard: (1, 1, 2) -> (5, 5, 9) keeps the shared 5-inst
+  // DAG; (1, 2, 2) and (1, 2, 1) both fall back to the single unshared 7-inst
+  // DAG (max 2 versions per stage) and compute exact results.
+  auto make_outputs = [](int64_t c0, int64_t c1, int64_t c2) {
+    auto add = [](int64_t c) {
+      return BinaryExpressionExp(ColumnValueExp("t.x"), Op::kAdd,
+                                 ConstantValueExp(Value(c)));
+    };
+    return std::vector<NamedExpression>{
+        {"o0", add(c0)}, {"o1", add(c1)}, {"o2", add(c2)}};
+  };
+  const auto tmpl_high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(
+          schema,
+          std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{2})})}),
+      make_outputs(1, 1, 2)));
+  ASSERT_SUCCESS(tmpl_high.GetStatus());
+  const auto tmpl_stage = tmpl_high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(tmpl_stage);
+  ASSERT_EQ(tmpl_stage->items.size(), 1U);
+  EXPECT_EQ(tmpl_stage->items[0].program.code.size(), 5U);
+
+  DataChunk in(schema);
+  in.Append(Row({Value(int64_t{10}), Value(int64_t{0})}));
+  auto check_rebind = [&](int64_t c0, int64_t c1, int64_t c2,
+                          size_t expect_insts) {
+    ProjectOp op(make_outputs(c0, c1, c2), schema, {}, tmpl_stage);
+    std::ostringstream oss;
+    op.DumpExplain(oss, 0);
+    EXPECT_NE(oss.str().find("instructions=" + std::to_string(expect_insts)),
+              std::string::npos)
+        << oss.str();
+    DataChunk out;
+    bool exhausted = false;
+    ASSERT_SUCCESS(op.Process(nullptr, in, &out, &exhausted));
+    ASSERT_EQ(out.Size(), 1U);
+    EXPECT_EQ(out.RowAt(0)[0], Value(10 + c0));
+    EXPECT_EQ(out.RowAt(0)[1], Value(10 + c1));
+    EXPECT_EQ(out.RowAt(0)[2], Value(10 + c2));
+  };
+  check_rebind(5, 5, 9, 5U);
+  check_rebind(1, 2, 2, 7U);
+  check_rebind(1, 2, 1, 7U);
+  check_rebind(1, 2, 3, 7U);
 }
 }  // namespace
 }  // namespace tinylamb

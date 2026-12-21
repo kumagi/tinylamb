@@ -1485,7 +1485,7 @@ TEST(DifferentialTest,
   const Schema filter_schema("filter", {Column("i", ValueType::kInt64)});
   for (const auto& [op_name, op] : operations) {
     using enum LambScalar::Kind;
-    const LambScalar stage{{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
+    const LambScalar stage{{{kInput, 0}, {kFrameSlot, 0}, {kBinary, 0, 1, op}}};
     const auto jit = JitInt64Kernels::CompileSelection(stage);
     ASSERT_EQ(jit.has_value(), JitInt64Kernels::Available());
     const Expression expr = BinaryExpressionExp(
@@ -1524,9 +1524,9 @@ TEST(DifferentialTest,
   if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT unavailable";
   using enum LambScalar::Kind;
   const LambScalar stage{{{kInput, 0},
-                          {kLiteral, 0},
+                          {kFrameSlot, 0},
                           {kBinary, 0, 1, BinaryOperation::kMultiply},
-                          {kLiteral, 1},
+                          {kFrameSlot, 1},
                           {kBinary, 2, 3, BinaryOperation::kAdd}}};
   const auto jit = JitInt64Kernels::CompileStage(stage);
   ASSERT_TRUE(jit);
@@ -1742,7 +1742,7 @@ TEST(DifferentialTest, CheckedJitKernels_OverflowMatchesAstThrow) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT unavailable";
   using enum LambScalar::Kind;
   const LambScalar stage{{{kInput, 0},
-                          {kLiteral, 0},
+                          {kFrameSlot, 0},
                           {kBinary, 0, 1, BinaryOperation::kMultiply}}};
   const auto proj = JitInt64Kernels::CompileStage(stage);
   ASSERT_TRUE(proj);

@@ -64,6 +64,7 @@
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -1474,7 +1475,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     return std::nullopt;
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
-  constexpr uint8_t kStageAbiVersion = 2;
+  constexpr uint8_t kStageAbiVersion = 3;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -1510,6 +1511,10 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
                sizeof(extra_count));
     for (auto id : program->extra_operands)
       key.append(reinterpret_cast<const char*>(&id), sizeof(id));
+    const auto imm_count = program->imm_words.size();
+    key.append(reinterpret_cast<const char*>(&imm_count), sizeof(imm_count));
+    for (auto w : program->imm_words)
+      key.append(reinterpret_cast<const char*>(&w), sizeof(w));
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
       key.push_back(static_cast<char>(inst.predicate_result));
@@ -3630,7 +3635,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     return program &&
            std::any_of(program->code.begin(), program->code.end(),
                        [](const auto& inst) {
-                         return inst.kind == LambScalar::Kind::kLiteral &&
+                         return inst.kind == LambScalar::Kind::kFrameSlot &&
                                 LambScalar::SliceInput(inst.type);
                        });
   };
@@ -3683,7 +3688,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                          const LambScalar::Inst& inst) {
     return inst.kind == LambScalar::Kind::kBinary &&
            LambScalar::IsLike(inst.op) &&
-           program.code[inst.rhs].kind == LambScalar::Kind::kLiteral;
+           program.code[inst.rhs].kind == LambScalar::Kind::kFrameSlot;
   };
   // IN and literal LIKE consume their invocation-local bindings in SSA order.
   auto bind_invariants = [&](const LambScalar& program, Val* literals) {
@@ -3920,10 +3925,17 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   // (shared by both dense and selected loops) so packed Decimal64/Decimal128
   // inputs and numeric literals avoid per-row TinylambNumericLeaf arena calls.
   auto* num_slot_ty = llvm::ArrayType::get(u.i8, sizeof(Numeric128));
-  auto alloc_num_slot = [&](optional<uint8_t> fixed_scale) -> Val* {
+  auto alloc_num_slot = [&](optional<uint8_t> fixed_scale,
+                            optional<std::pair<uint64_t, uint64_t>> init_hilo =
+                                std::nullopt) -> Val* {
     llvm::IRBuilder<> eb(&fn->getEntryBlock(), fn->getEntryBlock().begin());
     auto* slot = eb.CreateAlloca(num_slot_ty);
     slot->setAlignment(llvm::Align(alignof(Numeric128)));
+    if (init_hilo) {
+      eb.CreateStore(eb.getInt64(init_hilo->first), slot);
+      eb.CreateStore(eb.getInt64(init_hilo->second),
+                     eb.CreateGEP(u.i8, slot, eb.getInt64(8)));
+    }
     // Zero scale + 7 trailing padding bytes once so by-value copies of
     // Numeric128 never touch uninitialized stack bytes.
     auto* tail = eb.CreateGEP(u.i8, slot, eb.getInt64(16));
@@ -3940,16 +3952,41 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     }
     for (size_t id = 0; id < program.code.size(); ++id) {
       const auto& inst = program.code[id];
-      if (inst.kind == LambScalar::Kind::kLiteral &&
+      if (inst.kind == LambScalar::Kind::kFrameSlot &&
           inst.type == ValueType::kNumeric) {
         if (lit_slots.empty()) lit_slots.resize(program.code.size());
         lit_slots[id] = alloc_num_slot(std::nullopt);
+      } else if (inst.kind == LambScalar::Kind::kImm &&
+                 inst.type == ValueType::kNumeric) {
+        if (lit_slots.empty()) lit_slots.resize(program.code.size());
+        const auto hi = std::bit_cast<uint64_t>(program.imm_words[inst.lhs]);
+        const auto lo =
+            std::bit_cast<uint64_t>(program.imm_words[inst.lhs + 1]);
+        const auto sc = static_cast<uint8_t>(program.imm_words[inst.lhs + 2]);
+        lit_slots[id] = alloc_num_slot(sc, std::pair{hi, lo});
+      } else if (inst.kind == LambScalar::Kind::kImm &&
+                 LambScalar::SliceInput(inst.type)) {
+        if (lit_slots.empty()) lit_slots.resize(program.code.size());
+        // Match the frame-literal {int64_t len, bytes...} layout so
+        // EmitSliceView and StageTextView read kImm slices uniformly.
+        const auto text = program.ImmText(inst);
+        vector<uint8_t> buf(sizeof(int64_t) + text.size(), 0);
+        const auto len = static_cast<int64_t>(text.size());
+        std::memcpy(buf.data(), &len, sizeof(len));
+        if (!text.empty())
+          std::memcpy(buf.data() + sizeof(len), text.data(), text.size());
+        auto* init = llvm::ConstantDataArray::get(*u.ctx, buf);
+        auto* gv = new llvm::GlobalVariable(
+            *fn->getParent(), init->getType(), /*isConstant=*/true,
+            llvm::GlobalValue::PrivateLinkage, init, "lamb.imm.str");
+        gv->setAlignment(llvm::Align(alignof(int64_t)));
+        gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        lit_slots[id] = gv;
       }
     }
   };
   vector<Val*> filter_num_lit_slots;
-  if (filter && !packed)
-    init_num_slots(*filter, filter_cols, filter_num_lit_slots);
+  if (filter) init_num_slots(*filter, filter_cols, filter_num_lit_slots);
   for (size_t i = 0; i < programs.size(); ++i)
     init_num_slots(*programs[i], bindings[i].cols, bindings[i].num_lit_slots);
   auto call_store_numeric = [&](Val* word) -> Val* {
@@ -3997,7 +4034,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         uncaught_error = u.Or(uncaught_error, err);
     };
     auto raw_literal = [&](uint32_t operand) {
-      return program.code[operand].kind == LambScalar::Kind::kLiteral &&
+      return LambScalar::IsLiteralLeaf(program.code[operand].kind) &&
              (meta.empty() || !meta[operand].NeedsSliceDesc());
     };
     Val* runtime_failure = BFalse(u);
@@ -4179,8 +4216,17 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                    inst.type == ValueType::kDouble};
           break;
         }
-        case kLiteral:
+        case kFrameSlot:
+        case kImm: {
+          const bool is_imm = inst.kind == kImm;
           if (inst.type == ValueType::kNumeric) {
+            if (is_imm) {
+              // Valid() guarantees 0 <= scale <= kMaxScale; entry block wrote
+              // the immutable {hi, lo, scale} triple into num_lit_slots[id].
+              value = {u.b.CreatePtrToInt(num_lit_slots[id], u.i64), BFalse(u)};
+              stack_numeric = true;
+              break;
+            }
             auto* active = call_active(BFalse(u), BFalse(u));
             Val* slot = num_lit_slots[id];
             auto* number = u.IfElse(
@@ -4216,8 +4262,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             break;
           }
           if (LambScalar::SliceInput(inst.type)) {
-            auto* offset = load_in(u.i64, literals, u.I64(inst.lhs));
-            value = {Gep(u, u.i64, literals, offset), BFalse(u)};
+            Val* body = is_imm ? num_lit_slots[id]
+                               : Gep(u, u.i64, literals,
+                                     load_in(u.i64, literals, u.I64(inst.lhs)));
+            value = {body, BFalse(u)};
             if (!meta.empty() && meta[id].NeedsSliceDesc()) {
               auto* active = call_active(value.is_null, failed);
               mark_arena_dirty(active);
@@ -4238,9 +4286,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             }
             break;
           }
-          value = {load_in(u.i64, literals, u.I64(inst.lhs)), BFalse(u),
-                   inst.type == ValueType::kDouble};
+          Val* bits = is_imm ? static_cast<Val*>(u.I64(std::bit_cast<uint64_t>(
+                                   program.imm_words[inst.lhs])))
+                             : load_in(u.i64, literals, u.I64(inst.lhs));
+          value = {bits, BFalse(u), inst.type == ValueType::kDouble};
           break;
+        }
         case kNull:
           value = {LambScalar::SliceInput(inst.type)
                        ? llvm::Constant::getNullValue(u.ptr)

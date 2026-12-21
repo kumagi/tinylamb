@@ -58,15 +58,15 @@ namespace tinylamb {
 static LambScalar AffineStage() {
   using enum LambScalar::Kind;
   return {{{kInput, 0},
-           {kLiteral, 0},
+           {kFrameSlot, 0},
            {kBinary, 0, 1, BinaryOperation::kMultiply},
-           {kLiteral, 1},
+           {kFrameSlot, 1},
            {kBinary, 2, 3, BinaryOperation::kAdd}}};
 }
 
 static LambScalar PredicateStage(BinaryOperation op) {
   using enum LambScalar::Kind;
-  return {{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
+  return {{{kInput, 0}, {kFrameSlot, 0}, {kBinary, 0, 1, op}}};
 }
 
 TEST(JitTest, DumpPairsStageAndGroupIRBeforeAndAfterOptimization) {
@@ -143,12 +143,12 @@ TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
                            {kInput, 1},
                            {kBinary, 0, 1, Op::kDivide, real},
                            Inst::MakeMask(MaskOp::kOnError, 2),
-                           {kLiteral, 0},
-                           {kLiteral, 1},
+                           {kFrameSlot, 0},
+                           {kFrameSlot, 1},
                            {kBinary, 4, 5, Op::kDivide, real},
                            {kIfError, 2, 6, {}, real},
                            Inst::MakeMask(MaskOp::kOnError, 7),
-                           {kLiteral, 2},
+                           {kFrameSlot, 2},
                            {kIfError, 7, 9, {}, real}},
                           {},
                           {0, 0, 0, 0, 4, 4, 4, 0, 0, 9, 0}};
@@ -177,8 +177,8 @@ TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
   EXPECT_FALSE(LambScalar::MaskDominates(meta, 4, 9));
   EXPECT_FALSE(LambScalar::MaskDominates(meta, 9, 4));
 
-  const LambScalar eager{{{kLiteral, 0},
-                          {kLiteral, 1},
+  const LambScalar eager{{{kFrameSlot, 0},
+                          {kFrameSlot, 1},
                           {kBinary, 0, 1, Op::kAdd},
                           {kInput, 0},
                           {kBinary, 2, 3, Op::kMultiply}},
@@ -195,8 +195,9 @@ TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
 
 TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
   using enum LambScalar::Kind;
-  const LambScalar add{
-      {{kLiteral, 0}, {kLiteral, 1}, {kBinary, 0, 1, BinaryOperation::kAdd}}};
+  const LambScalar add{{{kFrameSlot, 0},
+                        {kFrameSlot, 1},
+                        {kBinary, 0, 1, BinaryOperation::kAdd}}};
   auto filter = add;
   filter.code.back().op = BinaryOperation::kGreaterThan;
   ASSERT_TRUE(add.Valid());
@@ -237,10 +238,10 @@ TEST(JitTest, SparseCheckedDefinitionsRetainAllFailureBits) {
   using Op = BinaryOperation;
   const LambScalar map{
       {{kInput, 0},
-       {kLiteral, 0},
+       {kFrameSlot, 0},
        {kUnary, 1, 0, {}, ValueType::kInt64, UnaryOperation::kMinus},
        {kBinary, 0, 2, Op::kAdd},
-       {kLiteral, 1},
+       {kFrameSlot, 1},
        {kBinary, 2, 4, Op::kModulo},
        {kBinary, 5, 4, Op::kShiftRight},
        {kBinary, 6, 0, Op::kEquals}},
@@ -278,16 +279,16 @@ TEST(JitTest, SparseCheckedDefinitionsRetainAllFailureBits) {
 TEST(JitTest, CheckedInvariantOverflowRequiresAPassingRow) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
-  const LambScalar map{{{kLiteral, 0},
+  const LambScalar map{{{kFrameSlot, 0},
                         {kInput, 0},
-                        {kLiteral, 1},
+                        {kFrameSlot, 1},
                         {kBinary, 0, 2, Op::kAdd},
-                        {kLiteral, 2},
+                        {kFrameSlot, 2},
                         {kBinary, 3, 4, Op::kMultiply},
                         {kBinary, 5, 1, Op::kSubtract}},
                        {5, 6}};
   const LambScalar filter{
-      {{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, Op::kGreaterThan}}};
+      {{kInput, 0}, {kFrameSlot, 0}, {kBinary, 0, 1, Op::kGreaterThan}}};
   ASSERT_TRUE(map.Valid());
   ASSERT_EQ(map.InvariantMask(), (std::vector<uint8_t>{1, 0, 1, 1, 1, 1}));
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
@@ -443,7 +444,7 @@ TEST(JitTest, TypedNullRootsCannotHideUnreachableCheckedWork) {
 
 TEST(JitTest, SharedSliceLiteralUsesCurrentFrameAndRetainsPublishedResults) {
   using enum LambScalar::Kind;
-  LambScalar graph{{{kLiteral, 0, 0, {}, ValueType::kVarChar},
+  LambScalar graph{{{kFrameSlot, 0, 0, {}, ValueType::kVarChar},
                     {kCallBuiltin,
                      0,
                      0,
@@ -578,11 +579,11 @@ TEST(JitTest, PassingRowsLinkPhysicalDefinitionsAndRecheckBindings) {
   const LambScalar filter{{{kInput, 0},
                            {kInput, 1},
                            {kBinary, 0, 1, Op::kMultiply},
-                           {kLiteral, 0},
+                           {kFrameSlot, 0},
                            {kBinary, 2, 3, Op::kGreaterThan}}};
   const LambScalar project{{{kInput, 0},
                             {kBinary, 0, 0, Op::kMultiply},
-                            {kLiteral, 0},
+                            {kFrameSlot, 0},
                             {kBinary, 1, 2, Op::kAdd}},
                            {1, 3}};
   const LambScalar* programs[] = {&project};
@@ -674,7 +675,7 @@ TEST(JitTest, SharedStageBindsOrderedRootsAndCachesTheirOrder) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
   LambScalar graph{{{kInput, 0},
-                    {kLiteral, 0},
+                    {kFrameSlot, 0},
                     {kBinary, 0, 1, Op::kAdd},
                     {kBinary, 2, 1, Op::kDivide, ValueType::kDouble}}};
   graph.outputs = {2, 3, 3};
@@ -857,7 +858,7 @@ TEST(JitTest, UnaryStageMasksOnlySkippedCaseAndBooleanBranches) {
                            {kUnary, 0, 0, {}, kInt64, U::kIsTrue},
                            {kInput, 1},
                            {kUnary, 2, 0, {}, kInt64, U::kMinus},
-                           {kLiteral, 0},
+                           {kFrameSlot, 0},
                            {kSelect, 1, 0}},
                           {},
                           {},
@@ -1004,13 +1005,13 @@ TEST(JitTest, ConditionalAndCoalesceStagesMatchLazyAstBranches) {
   const auto second = FunctionCallExp(
       "ifnull", {FunctionCallExp("if", {condition, missing, v}), inc});
   LambScalar program{{{kInput, 0},
-                      {kLiteral, 0},
+                      {kFrameSlot, 0},
                       {kBinary, 0, 1, Op::kGreaterThan},
                       {kNull, 0},
                       {kInput, 1},
                       {kSelect, 2, 0},
                       {kInput, 2},
-                      {kLiteral, 1},
+                      {kFrameSlot, 1},
                       {kBinary, 6, 7, Op::kAdd},
                       {kCoalesce, 5, 8}},
                      {},
@@ -1056,9 +1057,9 @@ TEST(JitTest, DoubleSelectMasksOnlyUnchosenErrorsAndPreservesBits) {
   constexpr auto dbl = ValueType::kDouble;
   // IF(p > 0, IFNULL(1 / x, y), NULL) with a typed NULL else arm.
   LambScalar program{{{kInput, 0},
-                      {kLiteral, 0},
+                      {kFrameSlot, 0},
                       {kBinary, 0, 1, Op::kGreaterThan},
-                      {kLiteral, 1},
+                      {kFrameSlot, 1},
                       {kInput, 1},
                       {kBinary, 3, 4, Op::kDivide, dbl},
                       {kInput, 2, 0, {}, dbl},
@@ -1145,9 +1146,9 @@ TEST(JitTest, MixedBranchPromotesCheckedIntegersOnlyAtTheJoin) {
   using ValueType::kInt64;
   // IFERROR(x + 1, -0.0) must detect overflow and round only the sum.
   LambScalar program{{{kInput, 0},
-                      {kLiteral, 0},
+                      {kFrameSlot, 0},
                       {kBinary, 0, 1, BinaryOperation::kAdd},
-                      {kLiteral, 1, 0, {}, kDouble},
+                      {kFrameSlot, 1, 0, {}, kDouble},
                       {kIfError, 2, 3, {}, kDouble}}};
   ASSERT_TRUE(program.Valid());
   auto invalid = program;
@@ -1202,7 +1203,7 @@ TEST(JitTest, SelectStageChecksPredicateAndKeysNullSeparatelyFromLiteral) {
   int64_t out[2]{};
   uint8_t nulls[2]{};
   program.num_frame_slots = 1;
-  for (auto kind : {kNull, kLiteral}) {
+  for (auto kind : {kNull, kFrameSlot}) {
     program.code[5].kind = kind;
     auto kernel = JitInt64Kernels::CompileStage(program);
     ASSERT_TRUE(kernel);
@@ -1210,7 +1211,7 @@ TEST(JitTest, SelectStageChecksPredicateAndKeysNullSeparatelyFromLiteral) {
 
     ASSERT_EQ(kernel->RunStage(inputs, literals, nullptr, 1, out, nulls), 1U);
     EXPECT_EQ(nulls[0], kind == kNull);
-    if (kind == kLiteral) {
+    if (kind == kFrameSlot) {
       EXPECT_EQ(out[0], literal);
     }
     EXPECT_EQ(kernel->RunStage(inputs, literals, nullptr, 2, out, nulls),
@@ -1234,10 +1235,10 @@ TEST(JitTest, LogicalStagesMatchThreeValuedTruthTablesAndSelectionOrder) {
   uint32_t rows[count]{};
   for (auto op : {Op::kAnd, Op::kOr}) {
     LambScalar predicate{{{kInput, 0},
-                          {kLiteral, 0},
+                          {kFrameSlot, 0},
                           {kBinary, 0, 1, Op::kGreaterThan},
                           {kInput, 1},
-                          {kLiteral, 1},
+                          {kFrameSlot, 1},
                           {kBinary, 3, 4, Op::kGreaterThan},
                           {kBinary, 2, 5, op}}};
     auto project = JitInt64Kernels::CompileStage(predicate);
@@ -1293,15 +1294,15 @@ TEST(JitTest, LogicalStageMasksOnlyInactiveRightSubtreeErrors) {
             positive(BinaryExpressionExp(ConstantValueExp(Value(1)),
                                          Op::kDivide, ColumnValueExp("z")))));
     LambScalar predicate{{{kInput, 0},
-                          {kLiteral, 0},
+                          {kFrameSlot, 0},
                           {kBinary, 0, 1, Op::kGreaterThan},
                           {kInput, 1},
-                          {kLiteral, 1},
+                          {kFrameSlot, 1},
                           {kBinary, 3, 4, Op::kGreaterThan},
-                          {kLiteral, 2},
+                          {kFrameSlot, 2},
                           {kInput, 2},
                           {kBinary, 6, 7, Op::kDivide, ValueType::kDouble},
-                          {kLiteral, 3},
+                          {kFrameSlot, 3},
                           {kBinary, 8, 9, Op::kGreaterThan},
                           {kBinary, 5, 10, inner},
                           {kBinary, 2, 11, outer}}};
@@ -1351,12 +1352,12 @@ TEST(JitTest, LogicalStageNeverMasksAnOverflowInTheLeftOperand) {
   for (auto op : {Op::kAnd, Op::kOr}) {
     const int64_t literals[] = {1, 0, op == Op::kAnd ? INT64_MAX : 0};
     LambScalar test{{{kInput, 0},
-                     {kLiteral, 0},
+                     {kFrameSlot, 0},
                      {kBinary, 0, 1, Op::kAdd},
-                     {kLiteral, 1},
+                     {kFrameSlot, 1},
                      {kBinary, 2, 3, Op::kGreaterThan},
                      {kInput, 1},
-                     {kLiteral, 2},
+                     {kFrameSlot, 2},
                      {kBinary, 5, 6, Op::kGreaterThan},
                      {kBinary, 4, 7, op}}};
     auto kernel = JitInt64Kernels::CompileSelection(test);
@@ -1372,10 +1373,10 @@ TEST(JitTest, LogicalStageRequiresIndependentContiguousOperands) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
   LambScalar program{{{kInput, 0},
-                      {kLiteral, 0},
+                      {kFrameSlot, 0},
                       {kBinary, 0, 1, Op::kEquals},
                       {kInput, 1},
-                      {kLiteral, 1},
+                      {kFrameSlot, 1},
                       {kBinary, 3, 4, Op::kLessThan},
                       {kBinary, 2, 5, Op::kOr}}};
   ASSERT_TRUE(program.Valid());
@@ -1406,7 +1407,7 @@ TEST(JitTest, DateBranchesRequireMatchingTypes) {
   using Op = BinaryOperation;
   using U = UnaryOperation;
   const LambScalar::Inst date{kInput, 0, 0, {}, kDate};
-  const LambScalar::Inst literal{kLiteral, 0, 0, {}, kDate};
+  const LambScalar::Inst literal{kFrameSlot, 0, 0, {}, kDate};
   EXPECT_EQ(literal.LiteralValue(INT64_MIN).type, kDate);
   EXPECT_EQ(literal.LiteralValue(INT64_MAX).DateDays(), kDateMaxDays);
 
@@ -1443,7 +1444,7 @@ TEST(JitTest, DateBranchesRequireMatchingTypes) {
         LambScalar{{date,
                     {kUnary, 0, 0, {}, kInt64, U::kIsNull},
                     {kInput, 1, 0, {}, kDate},
-                    {kLiteral, 0, 0, {}, kDouble},
+                    {kFrameSlot, 0, 0, {}, kDouble},
                     {kSelect, 1, 0, {}, kDate}},
                    {},
                    {},
@@ -1510,7 +1511,7 @@ TEST(JitTest, DateComparisonsAndNullTestsMatchAstOnSelectedRows) {
     const LambScalar::Inst compare{kBinary, 0, 1, op};
     check({{date, {kInput, 1, 0, {}, kDate}, compare}}, nullptr);
     for (const int64_t cutoff : {int64_t{-1}, int64_t{INT64_MAX}})
-      check({{date, {kLiteral, 0, 0, {}, kDate}, compare}}, &cutoff);
+      check({{date, {kFrameSlot, 0, 0, {}, kDate}, compare}}, &cutoff);
   }
   for (auto op : {U::kIsNull, U::kIsNotNull})
     check({{date, {kUnary, 0, 0, {}, kInt64, op}}}, nullptr);
@@ -1735,7 +1736,7 @@ TEST(JitTest, StageDivisionHonorsSelectionAndFusedFilter) {
                      {kBinary, 0, 1, Op::kDivide, ValueType::kDouble}}};
   const auto nonzero = PredicateStage(Op::kNotEquals);
   auto fused = JitInt64Kernels::CompileStage(divide, &nonzero);
-  divide.code.push_back({kLiteral, 0});
+  divide.code.push_back({kFrameSlot, 0});
   divide.code.push_back({kBinary, 2, 3, Op::kGreaterThan});
   divide.num_frame_slots = 1;
   auto select = JitInt64Kernels::CompileSelection(divide);
@@ -1807,7 +1808,7 @@ TEST(JitTest, ScalarStageComparesArithmeticForProjectionSelectionAndFusion) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
   LambScalar test{{{kInput, 0},
-                   {kLiteral, 0},
+                   {kFrameSlot, 0},
                    {kBinary, 0, 1, Op::kAdd},
                    {kInput, 1},
                    {kBinary, 2, 3, Op::kLessThan}}};
@@ -1885,7 +1886,7 @@ TEST(JitTest, ScalarStagePreservesChildErrorsAndValidatesOperands) {
   using Op = BinaryOperation;
   LambScalar program{{{kInput, 0},
                       {kInput, 1},
-                      {kLiteral, 0},
+                      {kFrameSlot, 0},
                       {kBinary, 0, 2, Op::kAdd},
                       {kBinary, 3, 1, Op::kSubtract}}};
   auto invalid = program;
@@ -1919,7 +1920,7 @@ TEST(JitTest, ScalarDagRejectsDeadErroringOrFatalInstructions) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
   const LambScalar dead_add{{{kInput, 0},
-                             {kLiteral, 0},
+                             {kFrameSlot, 0},
                              {kBinary, 0, 1, Op::kAdd},
                              {kBinary, 0, 1, Op::kSubtract}}};
   const LambScalar dead_numeric{{{kInput, 0},
@@ -2227,7 +2228,7 @@ TEST(JitTest, PackedSelectionRepeatedColumnChecksOnlyLiveArithmetic) {
   const LambScalar predicate{{{kInput, 0},
                               {kInput, 1},
                               {kBinary, 0, 1, BinaryOperation::kAdd},
-                              {kLiteral, 0},
+                              {kFrameSlot, 0},
                               {kBinary, 2, 3, BinaryOperation::kGreaterThan}}};
   auto kernel = JitInt64Kernels::CompilePackedSelection(
       predicate, std::array{JitPackedLayout{8}}, std::array<uint8_t, 2>{0, 0});
@@ -3252,7 +3253,7 @@ TEST(JitTest, PackedDateSelectionMatchesFlatAndClampsSignedDays) {
   using ValueType::kDate;
   using Op = BinaryOperation;
   const LambScalar predicate{{{kInput, 0, 0, {}, kDate},
-                              {kLiteral, 0, 0, {}, kDate},
+                              {kFrameSlot, 0, 0, {}, kDate},
                               {kBinary, 0, 1, Op::kLessThan}}};
   auto flat = JitInt64Kernels::CompileSelection(predicate);
   auto packed = JitInt64Kernels::CompilePackedSelection(
@@ -3301,12 +3302,12 @@ TEST(JitTest, PackedDateGuardMasksOnlySkippedArithmeticOverflow) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
   const LambScalar predicate{{{kInput, 0, 0, {}, ValueType::kDate},
-                              {kLiteral, 0, 0, {}, ValueType::kDate},
+                              {kFrameSlot, 0, 0, {}, ValueType::kDate},
                               {kBinary, 0, 1, Op::kLessThan},
                               {kInput, 1},
-                              {kLiteral, 1},
+                              {kFrameSlot, 1},
                               {kBinary, 3, 4, Op::kAdd},
-                              {kLiteral, 2},
+                              {kFrameSlot, 2},
                               {kBinary, 5, 6, Op::kGreaterThan},
                               {kBinary, 2, 7, Op::kAnd}}};
   EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(
@@ -3341,7 +3342,7 @@ TEST(JitTest, PackedSelectionRespectsPhysicalColumnBudgetAndLastLayout) {
       code.push_back({kBinary, sum, sum + 1, Op::kAdd});
       sum += 2;
     }
-    code.push_back({kLiteral, 0});
+    code.push_back({kFrameSlot, 0});
     code.push_back({kBinary, sum, sum + 1, Op::kGreaterThan});
     predicate.SyncSlotCounts();
     return predicate;
@@ -6313,7 +6314,7 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
       {{kInput, 0, 0, {}, ValueType::kDouble},
        {kInput, 1, 0, {}, ValueType::kDouble},
        {kBinary, 0, 1, BinaryOperation::kMultiply, ValueType::kDouble},
-       {kLiteral, 0, 0, {}, ValueType::kDouble},
+       {kFrameSlot, 0, 0, {}, ValueType::kDouble},
        {kBinary, 2, 3, BinaryOperation::kAdd, ValueType::kDouble}}};
   const JitPackedLayout layout{.bits = 12};
   const uint8_t col_map[] = {0};
@@ -6459,7 +6460,7 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
        {kBinary, 0, 1, BinaryOperation::kLessThan, ValueType::kInt64}}};
   const LambScalar text_like{
       {{kInput, 0, 0, {}, ValueType::kVarChar},
-       {kLiteral, 0, 0, {}, ValueType::kVarChar},
+       {kFrameSlot, 0, 0, {}, ValueType::kVarChar},
        {kBinary, 0, 1, BinaryOperation::kLike, ValueType::kInt64}}};
   const LambScalar in_set{{{kInput, 0}, {kInSet, 0, 0}}};
   const LambScalar cast_int{{{kInput, 0, 0, {}, ValueType::kVarChar},
@@ -6469,11 +6470,11 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
        {kCallBuiltin, 0, 0, {}, ValueType::kVarChar, {}, SF::kUpper, 1},
        {kCallBuiltin, 1, 0, {}, ValueType::kInt64, {}, SF::kLength, 1}}};
   const LambScalar lit_coalesce{{{kInput, 0, 0, {}, ValueType::kVarChar},
-                                 {kLiteral, 0, 0, {}, ValueType::kVarChar},
+                                 {kFrameSlot, 0, 0, {}, ValueType::kVarChar},
                                  {kCoalesce, 0, 1, {}, ValueType::kVarChar}}};
   const LambScalar num_add{
       {{kInput, 0, 0, {}, ValueType::kNumeric},
-       {kLiteral, 0, 0, {}, ValueType::kNumeric},
+       {kFrameSlot, 0, 0, {}, ValueType::kNumeric},
        {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kNumeric}}};
   const LambScalar sqrt_dbl{
       {{kInput, 0, 0, {}, ValueType::kDouble},
@@ -6718,7 +6719,7 @@ TEST(JitTest, Step0StageParityAcrossBoundaryLengthsSpecialFloatsAndErrors) {
       {{kInput, 0, 0, {}, ValueType::kDouble},
        {kInput, 1, 0, {}, ValueType::kDouble},
        {kBinary, 0, 1, BO::kDivide, ValueType::kDouble},
-       {kLiteral, 0, 0, {}, ValueType::kDouble},
+       {kFrameSlot, 0, 0, {}, ValueType::kDouble},
        {kIfError, 2, 3, {}, ValueType::kDouble}}};
   auto k_div = JitInt64Kernels::CompileStage(div_prog);
   auto k_dist = JitInt64Kernels::CompileStage(dist_prog);
@@ -7607,7 +7608,7 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
                           ConstantValueExp(Value(int64_t{3}))),
       BO::kAdd, ColumnValueExp("b"));
   const LambScalar i_prog{{{kInput, 0},
-                           {kLiteral, 0},
+                           {kFrameSlot, 0},
                            {kBinary, 0, 1, BO::kMultiply},
                            {kInput, 1},
                            {kBinary, 2, 3, BO::kAdd}}};
@@ -7640,7 +7641,7 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
       {{kInput, 0, 0, {}, ValueType::kDouble},
        {kInput, 1, 0, {}, ValueType::kDouble},
        {kBinary, 0, 1, BO::kDivide, ValueType::kDouble},
-       {kLiteral, 0, 0, {}, ValueType::kDouble},
+       {kFrameSlot, 0, 0, {}, ValueType::kDouble},
        {kIfError, 2, 3, {}, ValueType::kDouble}}};
   const JitPackedLayout packed_layout{.bits = 8};
   const uint8_t packed_map[] = {0};
@@ -8348,7 +8349,7 @@ TEST(JitTest, U3NativeTimeTypingAndUnsupportedTemporalsFailClosed) {
   constexpr int64_t kSampleNanos = 45'296'789'012'345LL;
   EXPECT_EQ(LambScalar::FixedValue(VT::kTime, kSampleNanos),
             Value::TimeFromNanos(kSampleNanos));
-  const LambScalar::Inst time_lit{kLiteral, 0, 0, {}, VT::kTime};
+  const LambScalar::Inst time_lit{kFrameSlot, 0, 0, {}, VT::kTime};
   EXPECT_EQ(time_lit.LiteralValue(kTimeMaxNanos),
             Value::TimeFromNanos(kTimeMaxNanos));
 
@@ -8405,7 +8406,7 @@ TEST(JitTest, U3NativeTimeTypingAndUnsupportedTemporalsFailClosed) {
     EXPECT_FALSE(LambScalar::UnaryResult(UO::kIsNull, vt));
     EXPECT_FALSE(LambScalar::BranchResult(vt, vt));
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, vt, vt));
-    for (const auto kind : {kInput, kLiteral, kNull}) {
+    for (const auto kind : {kInput, kFrameSlot, kNull}) {
       const LambScalar leaf{{{kind, 0, 0, {}, vt}}};
       EXPECT_FALSE(leaf.Valid());
       EXPECT_FALSE(JitInt64Kernels::CompileStage(leaf));
@@ -8485,7 +8486,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
                            {kInput, 1, 0, {}, VT::kTime},
                            {kBinary, 0, 1, op, VT::kInt64}}};
       const LambScalar cl{{{kInput, 0, 0, {}, VT::kTime},
-                           {kLiteral, 0, 0, {}, VT::kTime},
+                           {kFrameSlot, 0, 0, {}, VT::kTime},
                            {kBinary, 0, 1, op, VT::kInt64}}};
       ASSERT_TRUE(cc.Valid());
       ASSERT_TRUE(cl.Valid());
@@ -8529,7 +8530,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
     const LambScalar select_p{{{kInput, 0, 0, {}, VT::kTime},
                                {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNotNull},
                                {kInput, 1, 0, {}, VT::kTime},
-                               {kLiteral, 0, 0, {}, VT::kTime},
+                               {kFrameSlot, 0, 0, {}, VT::kTime},
                                {kSelect, 1, 0, {}, VT::kTime}},
                               {},
                               {},
@@ -8613,10 +8614,10 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
 
     const LambScalar filter{
         {{kInput, 0, 0, {}, VT::kTime},
-         {kLiteral, 0, 0, {}, VT::kTime},
+         {kFrameSlot, 0, 0, {}, VT::kTime},
          {kBinary, 0, 1, Op::kGreaterThanEquals, VT::kInt64}}};
     const LambScalar proj{{{kInput, 0, 0, {}, VT::kTime},
-                           {kLiteral, 0, 0, {}, VT::kTime},
+                           {kFrameSlot, 0, 0, {}, VT::kTime},
                            {kCoalesce, 0, 1, {}, VT::kTime}}};
     const LambScalar* projs[] = {&proj};
     const size_t f_cols[] = {0};
@@ -8698,13 +8699,13 @@ TEST(JitTest, U3PackedDecimalDirectLoadIrAndZeroArenaLeafAlloc) {
   using VT = ValueType;
 
   const LambScalar cmp_lit{{{kInput, 0, 0, {}, VT::kNumeric},
-                            {kLiteral, 0, 0, {}, VT::kNumeric},
+                            {kFrameSlot, 0, 0, {}, VT::kNumeric},
                             {kBinary, 0, 1, Op::kGreaterThan, VT::kInt64}}};
   const LambScalar cmp_pair{{{kInput, 0, 0, {}, VT::kNumeric},
                              {kInput, 1, 0, {}, VT::kNumeric},
                              {kBinary, 0, 1, Op::kLessThanEquals, VT::kInt64}}};
   const LambScalar add_lit{{{kInput, 0, 0, {}, VT::kNumeric},
-                            {kLiteral, 0, 0, {}, VT::kNumeric},
+                            {kFrameSlot, 0, 0, {}, VT::kNumeric},
                             {kBinary, 0, 1, Op::kAdd, VT::kNumeric}}};
   const LambScalar passthrough{{{kInput, 0, 0, {}, VT::kNumeric}}};
   const DI d64_s2[] = {{DecimalLayout::kDec64, 2}};
@@ -8780,7 +8781,7 @@ TEST(JitTest, U3PackedDecimalDirectLoadIrAndZeroArenaLeafAlloc) {
   // Corrupt numeric literal scale records kCorrupt and is not caught by
   // ISERROR.
   const LambScalar is_err_lit{
-      {{kLiteral, 0, 0, {}, VT::kNumeric}, {kIsError, 0}}};
+      {{kFrameSlot, 0, 0, {}, VT::kNumeric}, {kIsError, 0}}};
   auto k_err = JitInt64Kernels::CompileStage(is_err_lit);
   ASSERT_TRUE(k_err);
   for (const int64_t bad_scale : {int64_t{-1}, int64_t{39}}) {
@@ -8829,7 +8830,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
   const uint64_t d128_nulls = 1ULL << 3;
 
   const LambScalar cmp_lit{{{kInput, 0, 0, {}, VT::kNumeric},
-                            {kLiteral, 0, 0, {}, VT::kNumeric},
+                            {kFrameSlot, 0, 0, {}, VT::kNumeric},
                             {kBinary, 0, 1, Op::kLessThan, VT::kInt64}}};
   const LambScalar cast_dbl{
       {{kInput, 0, 0, {}, VT::kNumeric}, {kCast, 0, 0, {}, VT::kDouble}}};
@@ -8840,21 +8841,21 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
                               {kBinary, 2, 3, Op::kEquals, VT::kInt64}}};
 
   const LambScalar coalesce_p{{{kInput, 0, 0, {}, VT::kNumeric},
-                               {kLiteral, 0, 0, {}, VT::kNumeric},
+                               {kFrameSlot, 0, 0, {}, VT::kNumeric},
                                {kCoalesce, 0, 1, {}, VT::kNumeric}}};
   const LambScalar nullif_p{{{kInput, 0, 0, {}, VT::kNumeric},
-                             {kLiteral, 0, 0, {}, VT::kNumeric},
+                             {kFrameSlot, 0, 0, {}, VT::kNumeric},
                              {kNullIf, 0, 1, Op::kEquals, VT::kNumeric}}};
   const LambScalar case_p{{{kInput, 0, 0, {}, VT::kNumeric},
                            {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNotNull},
                            {kInput, 1, 0, {}, VT::kNumeric},
-                           {kLiteral, 0, 0, {}, VT::kNumeric},
+                           {kFrameSlot, 0, 0, {}, VT::kNumeric},
                            {kSelect, 1, 0, {}, VT::kNumeric}},
                           {},
                           {},
                           {2, 3}};
   const LambScalar gt_filter{{{kInput, 0, 0, {}, VT::kNumeric},
-                              {kLiteral, 0, 0, {}, VT::kNumeric},
+                              {kFrameSlot, 0, 0, {}, VT::kNumeric},
                               {kBinary, 0, 1, Op::kGreaterThan, VT::kInt64}}};
 
   for (const auto tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
@@ -9127,7 +9128,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
   EXPECT_FALSE(JitInt64Kernels::LookupStage(key_prog, nullptr, f64_4));
   EXPECT_FALSE(JitInt64Kernels::LookupStage(key_prog, nullptr, f128_2));
   const LambScalar sel_key{{{kInput, 0, 0, {}, VT::kNumeric},
-                            {kLiteral, 0, 0, {}, VT::kNumeric},
+                            {kFrameSlot, 0, 0, {}, VT::kNumeric},
                             {kBinary, 0, 1, Op::kNotEquals, VT::kInt64}}};
   EXPECT_FALSE(JitInt64Kernels::LookupSelection(sel_key, k_64_4));
   ASSERT_TRUE(JitInt64Kernels::CompileSelection(sel_key, k_64_4));
@@ -9223,7 +9224,7 @@ TEST(JitTest, U3VarCharDirectSliceCompareIrAvoidsCompareTextHelper) {
                          {kInput, 1, 0, {}, VT::kVarChar},
                          {kBinary, 0, 1, op, VT::kInt64}}};
     const LambScalar cl{{{kInput, 0, 0, {}, VT::kVarChar},
-                         {kLiteral, 0, 0, {}, VT::kVarChar},
+                         {kFrameSlot, 0, 0, {}, VT::kVarChar},
                          {kBinary, 0, 1, op, VT::kInt64}}};
     ASSERT_TRUE(cc.Valid());
     ASSERT_TRUE(cl.Valid());
@@ -9234,10 +9235,10 @@ TEST(JitTest, U3VarCharDirectSliceCompareIrAvoidsCompareTextHelper) {
                               {kInput, 1, 0, {}, VT::kVarChar},
                               {kNullIf, 0, 1, Op::kEquals, VT::kVarChar}}};
   const LambScalar nullif_cl{{{kInput, 0, 0, {}, VT::kVarChar},
-                              {kLiteral, 0, 0, {}, VT::kVarChar},
+                              {kFrameSlot, 0, 0, {}, VT::kVarChar},
                               {kNullIf, 0, 1, Op::kEquals, VT::kVarChar}}};
-  const LambScalar lit_lit{{{kLiteral, 0, 0, {}, VT::kVarChar},
-                            {kLiteral, 1, 0, {}, VT::kVarChar},
+  const LambScalar lit_lit{{{kFrameSlot, 0, 0, {}, VT::kVarChar},
+                            {kFrameSlot, 1, 0, {}, VT::kVarChar},
                             {kBinary, 0, 1, Op::kLessThan, VT::kInt64}}};
   ASSERT_TRUE(JitInt64Kernels::CompileStage(nullif_cc));
   ASSERT_TRUE(JitInt64Kernels::CompileStage(nullif_cl));
@@ -9275,7 +9276,7 @@ TEST(JitTest, U3VarCharDirectSliceCompareIrAvoidsCompareTextHelper) {
                             {kInput, 1, 0, {}, VT::kVarChar},
                             {kBinary, 0, 1, Op::kLike, VT::kInt64}}};
   const LambScalar not_like_cl{{{kInput, 0, 0, {}, VT::kVarChar},
-                                {kLiteral, 0, 0, {}, VT::kVarChar},
+                                {kFrameSlot, 0, 0, {}, VT::kVarChar},
                                 {kBinary, 0, 1, Op::kNotLike, VT::kInt64}}};
   ASSERT_TRUE(JitInt64Kernels::CompileStage(like_cc));
   ASSERT_TRUE(JitInt64Kernels::CompileStage(not_like_cl));
@@ -9490,9 +9491,9 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
     // Col-vs-literal and literal-vs-col (raw_literal path).
     for (const auto op : kOps) {
       const LambScalar cl{{{kInput, 0, 0, {}, VT::kVarChar},
-                           {kLiteral, 0, 0, {}, VT::kVarChar},
+                           {kFrameSlot, 0, 0, {}, VT::kVarChar},
                            {kBinary, 0, 1, op, VT::kInt64}}};
-      const LambScalar lc{{{kLiteral, 0, 0, {}, VT::kVarChar},
+      const LambScalar lc{{{kFrameSlot, 0, 0, {}, VT::kVarChar},
                            {kInput, 0, 0, {}, VT::kVarChar},
                            {kBinary, 0, 1, op, VT::kInt64}}};
       auto kcl = JitInt64Kernels::CompileStage(cl);
@@ -9598,10 +9599,10 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
 
     // LIKE continues to work, including trailing unescaped backslash errors.
     const LambScalar like_p{{{kInput, 0, 0, {}, VT::kVarChar},
-                             {kLiteral, 0, 0, {}, VT::kVarChar},
+                             {kFrameSlot, 0, 0, {}, VT::kVarChar},
                              {kBinary, 0, 1, Op::kLike, VT::kInt64}}};
     const LambScalar like_err{{{kInput, 0, 0, {}, VT::kVarChar},
-                               {kLiteral, 0, 0, {}, VT::kVarChar},
+                               {kFrameSlot, 0, 0, {}, VT::kVarChar},
                                {kBinary, 0, 1, Op::kLike, VT::kInt64},
                                {kIsError, 2}}};
     auto k_like = JitInt64Kernels::CompileStage(like_p);
@@ -9638,10 +9639,10 @@ TEST(JitTest, B3LambScalarArbitraryDuplicateAndSparseOrdinals) {
 
   // Out-of-order, duplicate, and sparse input/frame ordinals.
   LambScalar sparse{{{kInput, 2},
-                     {kLiteral, 2},
+                     {kFrameSlot, 2},
                      {kBinary, 0, 1, Op::kMultiply},
                      {kInput, 0},
-                     {kLiteral, 0},
+                     {kFrameSlot, 0},
                      {kBinary, 3, 4, Op::kAdd},
                      {kInput, 2},
                      {kBinary, 2, 5, Op::kAdd},
@@ -9665,7 +9666,7 @@ TEST(JitTest, B3LambScalarArbitraryDuplicateAndSparseOrdinals) {
   bad.num_frame_slots = LambScalar::kMaxFrameSlots + 1;
   EXPECT_FALSE(bad.Valid());
   EXPECT_FALSE((LambScalar{{{kInput, UINT32_MAX}}}).Valid());
-  EXPECT_FALSE((LambScalar{{{kLiteral, UINT32_MAX}}}).Valid());
+  EXPECT_FALSE((LambScalar{{{kFrameSlot, UINT32_MAX}}}).Valid());
 
   // Duplicate kInput must agree on type and predicate_result (both inline <=64
   // and >64 slot-bound paths).
@@ -9682,13 +9683,13 @@ TEST(JitTest, B3LambScalarArbitraryDuplicateAndSparseOrdinals) {
     pred_mismatch.code[0].predicate_result = true;
     EXPECT_FALSE(pred_mismatch.Valid()) << slot;
 
-    const LambScalar lit_mismatch{{{kLiteral, slot, 0, {}, VT::kInt64},
-                                   {kLiteral, slot, 0, {}, VT::kDouble},
+    const LambScalar lit_mismatch{{{kFrameSlot, slot, 0, {}, VT::kInt64},
+                                   {kFrameSlot, slot, 0, {}, VT::kDouble},
                                    {kBinary, 0, 1, Op::kAdd, VT::kDouble}}};
     EXPECT_FALSE(lit_mismatch.Valid()) << slot;
 
     const LambScalar in_vs_lit{{{kInput, 0},
-                                {kLiteral, slot},
+                                {kFrameSlot, slot},
                                 {kBinary, 0, 1, Op::kAdd},
                                 {kInSet, 2, slot}}};
     EXPECT_FALSE(in_vs_lit.Valid()) << slot;
@@ -9829,12 +9830,12 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
                          Inst::MakeMask(MaskOp::kIsNotTrue, 1),
                          {kInput, 1},
                          Inst::MakeMask(MaskOp::kIsNull, 4),
-                         {kLiteral, 0},
-                         {kLiteral, 1},
-                         {kLiteral, 2},
+                         {kFrameSlot, 0},
+                         {kFrameSlot, 1},
+                         {kFrameSlot, 2},
                          {kBinary, 7, 8, Op::kAdd},
                          {kCoalesce, 4, 6},
-                         {kLiteral, 3},
+                         {kFrameSlot, 3},
                          {kBinary, 9, 11, Op::kDivide, VT::kDouble},
                          {kSelect, 1, 0, {}, VT::kDouble}},
                         {},
@@ -9918,8 +9919,8 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
     // Ternary kCallBuiltin with reversed operand order (arg2 < arg1 < arg0),
     // OOB extra_operands, and invalid kOnOk referencing a non-earlier arg.
     const LambScalar rev_substr{
-        {{kLiteral, 0},
-         {kLiteral, 1},
+        {{kFrameSlot, 0},
+         {kFrameSlot, 1},
          {kInput, 0, 0, {}, VT::kVarChar},
          {kCallBuiltin, 2, 0, {}, VT::kVarChar, {}, Fn::kSubstr, 3}},
         {},
@@ -9946,7 +9947,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
     // Shared slice literal consumed by both kByteLength and kSelect must set
     // NeedsSliceDesc() == true.
     const LambScalar shared_lit{
-        {{kLiteral, 0, 0, {}, VT::kVarChar},
+        {{kFrameSlot, 0, 0, {}, VT::kVarChar},
          {kInput, 0},
          {kUnary, 1, 0, {}, VT::kInt64, UO::kIsTrue},
          {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, Fn::kByteLength, 1},
@@ -9964,12 +9965,12 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
   // kSelect / kCoalesce / kIfError / kAnd.
   const LambScalar shared_or{
       {{kInput, 0},
-       {kLiteral, 0},
+       {kFrameSlot, 0},
        {kBinary, 0, 1, Op::kAdd},     // 2: shared probe x + 1
-       {kLiteral, 1},                 // 3: 5
+       {kFrameSlot, 1},               // 3: 5
        {kBinary, 2, 3, Op::kEquals},  // 4: probe == 5
        Inst::MakeMask(MaskOp::kOrRight, 4),
-       {kLiteral, 2},                 // 6: 9
+       {kFrameSlot, 2},               // 6: 9
        {kBinary, 2, 6, Op::kEquals},  // 7: probe == 9 (reuses 2!)
        {kBinary, 4, 7, Op::kOr}},
       {},
@@ -9980,7 +9981,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
       {{kInput, 0},                                  // 0: x
        {kInput, 1},                                  // 1: y (nullable)
        {kUnary, 0, 0, {}, VT::kInt64, UO::kIsTrue},  // 2: p
-       {kLiteral, 0},                                // 3: 100
+       {kFrameSlot, 0},                              // 3: 100
        {kSelect, 2, 0},    // 4: p ? 100 : 100 (shared arm)
        {kCoalesce, 1, 3},  // 5: coalesce(y, 100)
        {kBinary, 3, 0, Op::kDivide, VT::kDouble},  // 6: 100 / x
@@ -10039,8 +10040,8 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
     // Reversed-operand ternary SUBSTR("abcdef", 2, 3) == "bcd".
     {
       const LambScalar rev_substr{
-          {{kLiteral, 0},
-           {kLiteral, 1},
+          {{kFrameSlot, 0},
+           {kFrameSlot, 1},
            {kInput, 0, 0, {}, VT::kVarChar},
            {kCallBuiltin, 2, 0, {}, VT::kVarChar, {}, Fn::kSubstr, 3}},
           {},
@@ -10125,7 +10126,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
            Inst::MakeMask(mop, 1),
            {kCallBuiltin, 2, 0, {}, VT::kVarChar, {}, Fn::kUpper, 1},
            {kCallBuiltin, 4, 0, {}, VT::kInt64, {}, Fn::kByteLength, 1},
-           {kLiteral, 0},
+           {kFrameSlot, 0},
            {kSelect, 1, 0}},
           {},
           {0, 0, 0, 0, 4, 4, 0, 0},
@@ -10179,7 +10180,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
     // kOnError (IFERROR)
     {
       const LambScalar p{
-          {{kLiteral, 0},
+          {{kFrameSlot, 0},
            {kInput, 0},
            {kBinary, 0, 1, Op::kDivide, VT::kDouble},
            {kInput, 1, 0, {}, VT::kVarChar},
@@ -10197,7 +10198,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
     // kOnOk (strict RHS inside ISERROR: failing LHS skips UPPER on RHS)
     {
       const LambScalar p{
-          {{kLiteral, 0},
+          {{kFrameSlot, 0},
            {kInput, 0},
            {kBinary, 0, 1, Op::kDivide, VT::kDouble},
            {kInput, 1, 0, {}, VT::kVarChar},
@@ -10217,7 +10218,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
     // uncaught SQL error with an arena OOM.
     {
       const LambScalar p{
-          {{kLiteral, 0},
+          {{kFrameSlot, 0},
            {kInput, 0},
            {kBinary, 0, 1, Op::kDivide, VT::kDouble},
            {kInput, 1, 0, {}, VT::kVarChar},
@@ -10241,6 +10242,237 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
       EXPECT_EQ(grant.UsedBytes(), 0U);
       arena.Reset();
     }
+  }
+}
+
+TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  auto pack_imm_bytes = [](std::string_view text) {
+    std::vector<int64_t> words((text.size() + 7U) / 8U, 0);
+    if (!text.empty()) std::memcpy(words.data(), text.data(), text.size());
+    return words;
+  };
+
+  // Validation: kImm bounds, non-slice rhs, numeric scale, and kInSet probe.
+  EXPECT_FALSE((LambScalar{{{kImm, 0}}}).Valid());
+  EXPECT_FALSE((LambScalar{{{kImm, 0, 1}}, {}, {}, {}, {42}}).Valid());
+  EXPECT_FALSE((LambScalar{{{kImm, 1}}, {}, {}, {}, {42}}).Valid());
+  EXPECT_TRUE((LambScalar{{{kImm, 0, 0, {}, VT::kVarChar}}}).Valid());
+  EXPECT_FALSE(
+      (LambScalar{{{kImm, 0, 9, {}, VT::kVarChar}}, {}, {}, {}, {0}}).Valid());
+  EXPECT_FALSE(
+      (LambScalar{{{kImm, 0, 0, {}, VT::kNumeric}}, {}, {}, {}, {0, 1}})
+          .Valid());
+  EXPECT_FALSE(
+      (LambScalar{{{kImm, 0, 0, {}, VT::kNumeric}}, {}, {}, {}, {0, 1, -1}})
+          .Valid());
+  EXPECT_FALSE((LambScalar{{{kImm, 0, 0, {}, VT::kNumeric}},
+                           {},
+                           {},
+                           {},
+                           {0, 1, Numeric128::kMaxScale + 1}})
+                   .Valid());
+  EXPECT_FALSE(
+      (LambScalar{{{kImm, 0}, {kInSet, 0, 0}}, {}, {}, {}, {7}}).Valid());
+
+  // kFrameSlot eq_group (rhs) must be < num_frame_slots.
+  EXPECT_FALSE((LambScalar{{{kFrameSlot, 0, 1}}}).Valid());
+  const LambScalar eq_shared{
+      {{kFrameSlot, 0, 0}, {kFrameSlot, 1, 0}, {kBinary, 0, 1, Op::kAdd}}};
+  const LambScalar eq_split{
+      {{kFrameSlot, 0, 0}, {kFrameSlot, 1, 1}, {kBinary, 0, 1, Op::kAdd}}};
+  ASSERT_TRUE(eq_shared.Valid());
+  ASSERT_TRUE(eq_split.Valid());
+
+  // kImm is static (no query binding) and links across filter -> projection
+  // when exact bits match (distinguishing +0.0 from -0.0).
+  const auto pos_zero = std::bit_cast<int64_t>(0.0);
+  const auto neg_zero = std::bit_cast<int64_t>(-0.0);
+  const LambScalar imm_filter{{{kInput, 0, 0, {}, VT::kDouble},
+                               {kImm, 0, 0, {}, VT::kDouble},
+                               {kBinary, 0, 1, Op::kNotEquals}},
+                              {},
+                              {},
+                              {},
+                              {pos_zero}};
+  ASSERT_TRUE(imm_filter.Valid());
+  EXPECT_EQ(imm_filter.code[1].Binding(), LambScalar::BindingScope::kStatic);
+  EXPECT_FALSE(imm_filter.RequiredBindings().query);
+  EXPECT_EQ(imm_filter.Analyze()[1].value_scope, FreqScopeTag::kStatic);
+
+  const LambScalar imm_proj_same{{{kInput, 0, 0, {}, VT::kDouble},
+                                  {kImm, 0, 0, {}, VT::kDouble},
+                                  {kBinary, 0, 1, Op::kNotEquals}},
+                                 {},
+                                 {},
+                                 {},
+                                 {pos_zero}};
+  const LambScalar imm_proj_neg{{{kInput, 0, 0, {}, VT::kDouble},
+                                 {kImm, 0, 0, {}, VT::kDouble},
+                                 {kBinary, 0, 1, Op::kNotEquals}},
+                                {},
+                                {},
+                                {},
+                                {neg_zero}};
+  const LambScalar* projs[] = {&imm_proj_same, &imm_proj_neg};
+  const size_t col0[] = {0};
+  const std::span<const size_t> cmap[] = {col0, col0, col0};
+  const auto links = imm_filter.LinkPassingRows(projs, cmap);
+  ASSERT_TRUE(links);
+  EXPECT_EQ(links->sources[0][1], 2U);
+  EXPECT_EQ(links->sources[0][2], 3U);
+  EXPECT_EQ(links->sources[1][1], 0U);
+  EXPECT_EQ(links->sources[1][2], 0U);
+
+  if (!JitInt64Kernels::Available()) return;
+
+  // Cache-key isolation on imm_words (incl. +0.0 vs -0.0) and eq_group.
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(imm_proj_same));
+  EXPECT_TRUE(JitInt64Kernels::LookupStage(imm_proj_same));
+  EXPECT_FALSE(JitInt64Kernels::LookupStage(imm_proj_neg));
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(eq_shared));
+  EXPECT_TRUE(JitInt64Kernels::LookupStage(eq_shared));
+  EXPECT_FALSE(JitInt64Kernels::LookupStage(eq_split));
+
+  // Execute kImm across fixed-width, kNumeric, and slice (empty/short/long)
+  // with literals == nullptr on Tiers A/B/D.
+  const int64_t nan_bits = std::bit_cast<int64_t>(uint64_t{0x7ff8000000001234});
+  const int64_t time_ns = 3'661'000'000'000LL;
+  const LambScalar imm_fixed{{{kInput, 0},
+                              {kImm, 0},
+                              {kBinary, 0, 1, Op::kNotEquals},
+                              {kImm, 1, 0, {}, VT::kDouble},
+                              {kImm, 2, 0, {}, VT::kDate},
+                              {kImm, 3, 0, {}, VT::kTime}},
+                             {2, 3, 4, 5},
+                             {},
+                             {},
+                             {0, nan_bits, 19723, time_ns}};
+  ASSERT_TRUE(imm_fixed.Valid());
+
+  const int64_t dec_hi = -1;
+  const uint64_t dec_lo = UINT64_MAX - 424ULL;
+  const uint8_t dec_scale = 2;
+  const Numeric128 dec_val = Numeric128::FromRaw(dec_hi, dec_lo, dec_scale);
+  const LambScalar imm_num{{{kImm, 0, 0, {}, VT::kNumeric}},
+                           {},
+                           {},
+                           {},
+                           {dec_hi, std::bit_cast<int64_t>(dec_lo), dec_scale}};
+  ASSERT_TRUE(imm_num.Valid());
+
+  const std::string long_text = "immediate_slice_longer_than_12_bytes";
+  const auto long_words = pack_imm_bytes(long_text);
+  const LambScalar imm_str_out{
+      {{kImm, 0, static_cast<uint32_t>(long_text.size()), {}, VT::kVarChar}},
+      {},
+      {},
+      {},
+      long_words};
+  const LambScalar imm_str_cmp{
+      {{kInput, 0, 0, {}, VT::kVarChar},
+       {kImm, 0, static_cast<uint32_t>(long_text.size()), {}, VT::kVarChar},
+       {kBinary, 0, 1, Op::kEquals}},
+      {},
+      {},
+      {},
+      long_words};
+  const LambScalar imm_empty_cmp{{{kInput, 0, 0, {}, VT::kBytes},
+                                  {kImm, 0, 0, {}, VT::kBytes},
+                                  {kBinary, 0, 1, Op::kEquals}}};
+  ASSERT_TRUE(imm_str_out.Valid());
+  ASSERT_TRUE(imm_str_cmp.Valid());
+  ASSERT_TRUE(imm_empty_cmp.Valid());
+
+  for (const auto tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    const ScopedTier force(tier);
+
+    auto kf = JitInt64Kernels::CompileStage(imm_fixed);
+    ASSERT_TRUE(kf);
+    const int64_t xs[] = {0, 5};
+    const LambScalar::Input xin{xs, nullptr};
+    int64_t ov[4][2]{};
+    uint8_t on[4][2]{};
+    const LambScalar::Output outs[] = {{&xin, nullptr, ov[0], on[0]},
+                                       {nullptr, nullptr, ov[1], on[1]},
+                                       {nullptr, nullptr, ov[2], on[2]},
+                                       {nullptr, nullptr, ov[3], on[3]}};
+    ASSERT_EQ(kf->RunStage(outs, nullptr, 2), 2U);
+    EXPECT_EQ(ov[0][0], 0);
+    EXPECT_EQ(ov[0][1], 1);
+    EXPECT_EQ(ov[1][0], nan_bits);
+    EXPECT_EQ(ov[2][0], 19723);
+    EXPECT_EQ(ov[3][0], time_ns);
+
+    auto kn = JitInt64Kernels::CompileStage(imm_num);
+    ASSERT_TRUE(kn);
+    LambStageArena arena;
+    int64_t nv{};
+    uint8_t nn{};
+    ASSERT_EQ(kn->RunStage(nullptr, nullptr, nullptr, 1, &nv, &nn, nullptr,
+                           nullptr, nullptr, &arena),
+              1U);
+    EXPECT_EQ(nn, 0U);
+    EXPECT_EQ(*std::bit_cast<const Numeric128*>(nv), dec_val);
+    arena.Reset();
+
+    auto ks = JitInt64Kernels::CompileStage(imm_str_out);
+    ASSERT_TRUE(ks);
+    int64_t sv{};
+    uint8_t sn{};
+    ASSERT_EQ(ks->RunStage(nullptr, nullptr, nullptr, 1, &sv, &sn, nullptr,
+                           nullptr, nullptr, &arena),
+              1U);
+    EXPECT_EQ(sn, 0U);
+    EXPECT_EQ(std::bit_cast<const StringSlice*>(sv)->View(), long_text);
+
+    auto kc = JitInt64Kernels::CompileStage(imm_str_cmp);
+    auto ke = JitInt64Kernels::CompileStage(imm_empty_cmp);
+    ASSERT_TRUE(kc && ke);
+    const StringSlice slices[] = {
+        StringSlice::MakePointer(long_text.data(),
+                                 static_cast<uint32_t>(long_text.size())),
+        StringSlice::MakeInline("")};
+    const LambScalar::Input sin{slices, nullptr};
+    int64_t cv[2]{};
+    uint8_t cn[2]{};
+    ASSERT_EQ(kc->RunStage(&sin, nullptr, nullptr, 2, cv, cn), 2U);
+    EXPECT_EQ(cv[0], 1);
+    EXPECT_EQ(cv[1], 0);
+    ASSERT_EQ(ke->RunStage(&sin, nullptr, nullptr, 2, cv, cn), 2U);
+    EXPECT_EQ(cv[0], 0);
+    EXPECT_EQ(cv[1], 1);
+  }
+
+  // IR check: a shared-literal `1 - x` DAG emits a single ssub per loop (2
+  // total across dense + selected loops) and zero inttoptr.
+  {
+    IrDumpCapture dump;
+    const LambScalar cse_sub{{{kFrameSlot, 0, 0},
+                              {kInput, 0},
+                              {kBinary, 0, 1, Op::kSubtract},
+                              {kInput, 1},
+                              {kBinary, 2, 3, Op::kMultiply}},
+                             {2, 4}};
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(cse_sub));
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    ExpectCommonIrInvariants(pres[0], "cse_sub.pre");
+    size_t count = 0;
+    for (size_t pos = 0;
+         (pos = pres[0].find("call { i64, i1 } @llvm.ssub.with.overflow.i64",
+                             pos)) != std::string::npos;
+         ++pos) {
+      ++count;
+    }
+    EXPECT_EQ(count, 2U);  // 1 in dense loop + 1 in selected loop
   }
 }
 
