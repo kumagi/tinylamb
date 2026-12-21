@@ -17,11 +17,22 @@ waiting on an outer one.
    `tlcs_attach_mu_` before `catalog_mu_`.
 1c. Database `VsplitCheckpointMutexFor(db_name)` (16-shard static array in
     `database/database.cpp`, serializing `.vsplit` split-vector file
-    publication per database during `WriteCheckpoint`) and
+    publication per database during `WriteCheckpoint`),
     `TransactionContext::cache_mutex_` (per-context table/index/stats cache
-    guard in `database/transaction_context.hpp`): leaf locks with respect to
+    guard in `database/transaction_context.hpp`), and
+    `Database::stats_freshness_mu_` (with `stats_freshness_cv_`, in
+    `database/database.hpp`, guarding `stats_freshness_` and
+    `next_auto_analyze_token_`): leaf locks with respect to
     `CheckpointManager::checkpoint_mu_`, `catalog_mu_`,
-    `table_incarnations_mu_`, and `tlcs_attach_mu_`.
+    `table_incarnations_mu_`, and `tlcs_attach_mu_`. `stats_freshness_mu_` is
+    a strict leaf lock: never hold it across `GetStatistics`,
+    `TransactionContext::EraseCachedRelation`, `Transaction::Abort`,
+    `test_hook_mu_`, or any catalog, page, index, or transaction lock.
+    `stats_freshness_cv_.notify_all()` runs after releasing it;
+    `RefreshStatistics` waits on `stats_freshness_cv_` only when
+    `ctx.txn_.WriteSetEmpty()` with no outer lock held; `DropTable` /
+    `RenameTable` commit finish hooks and `WriteCheckpoint` auto-compaction
+    deferral acquire it only briefly for map updates.
 1d. Table / TLCS leaf locks (`table/lstable_bridge.hpp`, `table/tlcs_file.hpp`,
     `table/tlcs_file.cpp`): `LSTableBridge::full_pax_mutex_` (guards lazy
     `GetOrBuildFullPaxChunk` rebuild/cache), `TlcsFile::CacheReclaimBridge::mu`
