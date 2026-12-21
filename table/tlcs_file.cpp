@@ -5014,7 +5014,8 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
   }
   uint64_t est =
       sizeof(LSTableStore) +
-      (block_count_ * (sizeof(page_id_t) + sizeof(LSTablePageBlock)));
+      (block_count_ * (sizeof(page_id_t) + sizeof(LSTablePageBlock))) +
+      serialized_column_stats_.size();
   std::vector<ColumnDecodePlan> plans(column_count_);
   for (slot_t c : cols) {
     if (c >= column_count_) {
@@ -5041,7 +5042,8 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
   store->lstable_schema = schema;
   store->is_persistent_tlcs = true;
   store->backing_mmap = mmap;
-  store->serialized_column_stats = serialized_column_stats_;
+  store->owned_column_stats = serialized_column_stats_;
+  store->serialized_column_stats = store->owned_column_stats;
   store->has_unsigned_column =
       std::ranges::any_of(col_unsigned_, [](uint8_t u) { return u != 0; });
   store->dictionaries = dicts_;

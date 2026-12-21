@@ -592,6 +592,9 @@ struct LSTableStore {
   bool is_persistent_tlcs{false};
   std::shared_ptr<const platform::MemoryMap> backing_mmap;
   std::shared_ptr<ProcessMemoryCharge> memory_charge;
+  // Owned backing for `serialized_column_stats` when built directly from a
+  // TlcsFile; assembled views borrow `layout_owner->owned_column_stats`.
+  std::string owned_column_stats;
   std::string_view serialized_column_stats;
   bool is_block_lazy{false};
 

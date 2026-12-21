@@ -2729,9 +2729,12 @@ void Table::RefillBackingTLCSStore(
   }
   std::shared_ptr<const LSTableStore> res =
       store != nullptr ? store->ResidentStore() : nullptr;
-  incarnation_state_->SetBackingTLCSStoreRaw(std::move(store));
   incarnation_state_->SetProjectedLSTableStoreRaw(nullptr);
-  incarnation_state_->SetLSTableStoreRaw(std::move(res));
+  incarnation_state_->SetLSTableStoreRaw(nullptr);
+  incarnation_state_->SetBackingTLCSStoreRaw(std::move(store));
+  if (res != nullptr) {
+    incarnation_state_->SetLSTableStoreRaw(std::move(res));
+  }
 }
 
 uint64_t Table::BackingColumnarRowCount() const {

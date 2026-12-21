@@ -42,7 +42,9 @@
 #include "expression/expression.hpp"
 #include "gtest/gtest.h"
 #include "page/page_manager.hpp"
+#include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
+#include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "transaction/transaction_manager.hpp"
 #include "type/collation.hpp"
@@ -2021,6 +2023,45 @@ TEST_F(TableStatisticsTest,
   EXPECT_GT(late, 2000.0);
   EXPECT_LT(late, 3100.0);
   EXPECT_LT(early, late);
+}
+
+TEST_F(TableStatisticsTest,
+       ResidentLSTableStoreOwnsSerializedColumnStatsAfterTlcsDrop) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "Sc1", true, false));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  std::shared_ptr<const LSTableStore> resident;
+  std::string expected_stats;
+  std::weak_ptr<const TlcsFile> weak_tlcs;
+  {
+    TransactionContext ctx = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "Sc1"));
+    std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    weak_tlcs = tlcs;
+    expected_stats = std::string(tlcs->SerializedColumnStats());
+    ASSERT_FALSE(expected_stats.empty());
+    resident = tlcs->ResidentStore();
+    if (resident == nullptr) {
+      resident = tlcs->BuildProjectedResidentStore(
+          tbl.GetSchema(), nullptr, LSTableStore::kBuildByteLimit);
+    }
+    ASSERT_NE(resident, nullptr);
+    EXPECT_EQ(resident->serialized_column_stats.data(),
+              resident->owned_column_stats.data());
+    tlcs.reset();
+    tbl.SetBackingTLCSStore(nullptr);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  EXPECT_TRUE(weak_tlcs.expired());
+  EXPECT_EQ(resident->serialized_column_stats, expected_stats);
+  const auto decoded =
+      DecodeTlcsColumnStats(resident->serialized_column_stats, 3);
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(decoded->size(), 3U);
 }
 
 }  // namespace tinylamb
