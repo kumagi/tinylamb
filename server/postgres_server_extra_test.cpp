@@ -47,6 +47,7 @@
 #include "gtest/gtest.h"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "recovery/logger.hpp"
 #include "server/postgres_protocol.hpp"
@@ -8043,6 +8044,157 @@ TEST(PostgresServerExtraTest,
                   Row({Value(int64_t{10}), Value(std::string("it's $1"))}))),
               std::string::npos);
     EXPECT_NE(reply.find("SELECT 0"), std::string::npos);
+  }
+
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
+}
+
+TEST(PostgresServerExtraTest,
+     ExtendedQueryParseAndDescribeDummyProbesDoNotFillPlanCache) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string path = "postgres_server_probe_cache-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 2;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    std::jthread server_thread([&] { (void)server.Run(&run_error); });
+    StopGuard guard(&server);
+
+    const int fd = ConnectClient(server.BoundPort());
+    ASSERT_GE(fd, 0);
+    FdGuard fd_guard(fd);
+
+    auto has_pgwire_frame = [](std::string_view wire, char target_tag) {
+      size_t cursor = 0;
+      while (cursor + 5 <= wire.size()) {
+        const uint32_t length =
+            (static_cast<uint32_t>(static_cast<uint8_t>(wire[cursor + 1]))
+             << 24) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(wire[cursor + 2]))
+             << 16) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(wire[cursor + 3]))
+             << 8) |
+            static_cast<uint32_t>(static_cast<uint8_t>(wire[cursor + 4]));
+        if (length < 4 || cursor + 1 + length > wire.size()) {
+          return false;
+        }
+        if (wire[cursor] == target_tag) {
+          return true;
+        }
+        cursor += 1 + length;
+      }
+      return false;
+    };
+
+    ASSERT_TRUE(SendAll(
+        fd,
+        QueryMessage("CREATE TABLE t_probe (id INT64, label VARCHAR); "
+                     "INSERT INTO t_probe VALUES (1, 'one'), (2, 'two');")));
+    const std::string setup_reply = ReadUntilReady(fd);
+    ASSERT_FALSE(has_pgwire_frame(setup_reply, 'E')) << setup_reply;
+    ASSERT_EQ(ReadyForQueryStatus(setup_reply), 'I');
+
+    auto make_parse = [](std::string_view name, std::string_view sql,
+                         std::optional<uint32_t> oid) {
+      std::string body(name);
+      body.push_back('\0');
+      body.append(sql);
+      body.push_back('\0');
+      if (oid.has_value()) {
+        pgwire::AppendUint16(&body, 1);
+        pgwire::AppendUint32(&body, *oid);
+      } else {
+        pgwire::AppendUint16(&body, 0);
+      }
+      return MakePgFrontendFrame('P', body);
+    };
+    auto make_desc_stmt = [](std::string_view name) {
+      std::string body(1, 'S');
+      body.append(name);
+      body.push_back('\0');
+      return MakePgFrontendFrame('D', body);
+    };
+    auto make_bind_one = [](std::string_view stmt, std::string_view val) {
+      std::string body;
+      body.push_back('\0');
+      body.append(stmt);
+      body.push_back('\0');
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, 1);
+      pgwire::AppendUint32(&body, static_cast<uint32_t>(val.size()));
+      body.append(val);
+      pgwire::AppendUint16(&body, 0);
+      return MakePgFrontendFrame('B', body);
+    };
+    auto make_exec = []() {
+      std::string body;
+      body.push_back('\0');
+      pgwire::AppendUint32(&body, 0);
+      return MakePgFrontendFrame('E', body);
+    };
+
+    const uint64_t probes_before =
+        PlanCacheStats().pgwire_probe_executions.load(
+            std::memory_order_relaxed);
+    const uint64_t fills_before =
+        PlanCacheStats().fills.load(std::memory_order_relaxed);
+    const uint64_t tmpl_fills_before =
+        PlanCacheStats().template_fills.load(std::memory_order_relaxed);
+    const uint64_t replays_before =
+        PlanCacheStats().replays.load(std::memory_order_relaxed);
+
+    ASSERT_TRUE(SendAll(
+        fd,
+        make_parse("p_typed", "SELECT id, label FROM t_probe WHERE id = $1",
+                   20U) +
+            make_desc_stmt("p_typed") +
+            make_parse("p_untyped", "SELECT label FROM t_probe WHERE id = $1",
+                       std::nullopt) +
+            make_desc_stmt("p_untyped") + MakePgFrontendFrame('S', {})));
+    const std::string probe_reply = ReadUntilReady(fd);
+
+    ASSERT_FALSE(has_pgwire_frame(probe_reply, 'E')) << probe_reply;
+    EXPECT_EQ(ReadyForQueryStatus(probe_reply), 'I');
+    EXPECT_GT(PlanCacheStats().pgwire_probe_executions.load(
+                  std::memory_order_relaxed),
+              probes_before);
+    EXPECT_EQ(PlanCacheStats().fills.load(std::memory_order_relaxed),
+              fills_before);
+    EXPECT_EQ(PlanCacheStats().template_fills.load(std::memory_order_relaxed),
+              tmpl_fills_before);
+    EXPECT_EQ(PlanCacheStats().replays.load(std::memory_order_relaxed),
+              replays_before);
+
+    ASSERT_TRUE(SendAll(fd, make_bind_one("p_typed", "1") + make_exec() +
+                                MakePgFrontendFrame('S', {})));
+    const std::string first_reply = ReadUntilReady(fd);
+    const uint64_t replays_after_first =
+        PlanCacheStats().replays.load(std::memory_order_relaxed);
+
+    ASSERT_TRUE(SendAll(fd, make_bind_one("p_typed", "2") + make_exec() +
+                                MakePgFrontendFrame('S', {})));
+    const std::string second_reply = ReadUntilReady(fd);
+
+    EXPECT_FALSE(has_pgwire_frame(first_reply, 'E')) << first_reply;
+    EXPECT_NE(first_reply.find(pgwire::DataRow(
+                  Row({Value(int64_t{1}), Value(std::string("one"))}))),
+              std::string::npos);
+    EXPECT_EQ(replays_after_first, replays_before);
+    EXPECT_FALSE(has_pgwire_frame(second_reply, 'E')) << second_reply;
+    EXPECT_NE(second_reply.find(pgwire::DataRow(
+                  Row({Value(int64_t{2}), Value(std::string("two"))}))),
+              std::string::npos);
+    EXPECT_GT(PlanCacheStats().replays.load(std::memory_order_relaxed),
+              replays_after_first);
   }
 
   auto database = Database::Create(path).MoveValue();
