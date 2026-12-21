@@ -81,23 +81,6 @@ struct TransparentStringEqual {
   }
 };
 
-struct SharedBaseRelationCache {
-  SharedBaseRelationCache();
-  ~SharedBaseRelationCache();
-  SharedBaseRelationCache(const SharedBaseRelationCache&) = delete;
-  SharedBaseRelationCache& operator=(const SharedBaseRelationCache&) = delete;
-  SharedBaseRelationCache(SharedBaseRelationCache&&) = delete;
-  SharedBaseRelationCache& operator=(SharedBaseRelationCache&&) = delete;
-
-  bool AcquireBaseSlot(const std::string& key, RelationPtr* out_hit);
-  void PublishBase(const std::string& key, RelationPtr rel);
-  void AbandonBase(const std::string& key);
-
- private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
-};
-
 struct CorrelatedIndex {
   Schema schema;
   RelationPtr source_cte;
@@ -110,9 +93,6 @@ struct CorrelatedIndex {
   size_t cached_results_bytes{0};
   static constexpr size_t kMaxCachedResultsEntries = 8192;
   static constexpr size_t kMaxTrackedParamKeys = 16384;
-  static size_t MaxCachedResultsBytes() noexcept;
-  bool TryCacheResult(const std::string& key, RelationPtr rel);
-  bool TryCacheExistsResult(const std::string& key, bool matched);
 
   std::unordered_set<std::string> parameter_keys_seen;
   std::unordered_set<int64_t> parameter_int_keys_seen;
@@ -144,10 +124,6 @@ struct CorrelatedIndex {
   std::array<slot_t, 2> cached_outer_slots{};
   bool cached_outer_slots_valid{false};
 };
-
-inline std::string TableKeyFilterKey(const SelectSource& source) {
-  return source.alias.empty() ? source.table : source.alias;
-}
 
 struct TableKeyFilter {
   std::shared_ptr<const RuntimeFilterGroup> filter;
@@ -269,70 +245,19 @@ struct ExecutionRuntime {
     size_t limit{0};
   };
   std::optional<GroupingRankLimit> grouping_rank_limit;
-  std::shared_ptr<SharedBaseRelationCache> shared_base_cache;
 };
 
 double ElapsedMs(std::chrono::steady_clock::time_point begin);
-std::string UncorrelatedCacheKey(const SelectStatement& statement,
-                                 const CteMap& ctes, bool exists_only);
-StatusOr<std::string> CorrelatedApplyCacheKey(const SelectStatement& statement,
-                                              const Scope* outer,
-                                              const CteMap& ctes,
-                                              bool exists_only);
 bool StatementContainsVolatileFunction(const SelectStatement& statement);
 bool StatementContainsVolatileFunctionCached(ExecutionRuntime* runtime,
                                              const SelectStatement& statement);
 void CountStatementTables(const SelectStatement& statement,
                           std::unordered_map<std::string, size_t>* counts);
-void EnsureReusableProjections(TransactionContext& context,
-                               ExecutionRuntime* runtime);
-const std::vector<slot_t>* ReusableProjection(TransactionContext& context,
-                                              std::string_view table);
-std::shared_ptr<SelectStatement> PushSharedGroupedCtePredicates(
-    TransactionContext& context, const SelectStatement& consumer,
-    const std::string& name);
-std::shared_ptr<SelectStatement> PushGroupedCteJoinDomains(
-    TransactionContext& context, const SelectStatement& consumer,
-    const std::string& name, const CteMap& ctes);
-std::shared_ptr<SelectStatement> GroupPresenceOnlyCte(
-    const SelectStatement& consumer, const std::string& name,
-    TransactionContext* context = nullptr);
 std::shared_ptr<SelectStatement> PushSingleUseCtePredicates(
     TransactionContext& context, const SelectStatement& consumer,
     const std::string& name);
-bool HasSelectiveIndexRange(TransactionContext& context,
-                            const ::tinylamb::Table& table,
-                            const ::tinylamb::TableStatistics& statistics,
-                            const Schema& filter_schema,
-                            const std::vector<slot_t>* projection,
-                            const std::vector<Expression>& predicates);
-
-class ScopedCorrelatedOuter {
- public:
-  ScopedCorrelatedOuter(TransactionContext& context, const Relation& relation);
-  ~ScopedCorrelatedOuter();
-  ScopedCorrelatedOuter(const ScopedCorrelatedOuter&) = delete;
-  ScopedCorrelatedOuter& operator=(const ScopedCorrelatedOuter&) = delete;
-  ScopedCorrelatedOuter(ScopedCorrelatedOuter&&) = delete;
-  ScopedCorrelatedOuter& operator=(ScopedCorrelatedOuter&&) = delete;
-
- private:
-  TransactionContext* context_;
-  const Relation* saved_relation_{nullptr};
-  uint64_t saved_serial_{0};
-};
-
-std::optional<ScanRuntimeFilter> CorrelationDomainFilter(
-    const Schema& source_schema, slot_t local_column,
-    const ColumnName& outer_column, const std::vector<slot_t>& projection,
-    const ExecutionRuntime& runtime);
 
 // Subquery/CTE analysis helpers shared with PipelineExecutor and SqlEngine.
-StatusOr<Relation> ExecuteRecursiveCte(
-    TransactionContext& context, const std::string& name,
-    const SelectStatement& body, const Scope* outer,
-    const CteMap& inherited_ctes,
-    const RecursiveDepthSpec* depth_spec = nullptr);
 void CollectStatementTableRefs(const SelectStatement& statement,
                                const std::unordered_set<std::string>& shadowed,
                                std::unordered_set<std::string>* names);
@@ -341,47 +266,8 @@ void CollectCteBodyOuterRefs(const SelectStatement& statement,
                              std::unordered_set<std::string>* names);
 Status CteCycleStatus(std::vector<std::string> names);
 Status ValidateCteDependencies(const SelectStatement& statement);
-std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
-    const SelectStatement& statement, const CteMap& inherited_ctes,
-    TransactionContext* context = nullptr);
-StatusOr<Relation> FinishQuery(TransactionContext& context,
-                               const SelectStatement& statement, Relation input,
-                               const Scope* outer, const CteMap& ctes,
-                               bool apply_where = true,
-                               size_t hidden_columns = 0);
-std::shared_ptr<SelectStatement> ResolveGroupingAliases(
-    const SelectStatement& statement, const Schema& input_schema);
 Value ProjectSubqueryRow(const Row& row, bool as_struct,
                          const Schema* schema = nullptr);
-
-std::optional<Relation> ExecuteCorrelatedSingleSource(
-    TransactionContext& context, const SelectStatement& statement,
-    const Scope& outer, const CteMap& ctes, bool exists_only = false,
-    std::optional<bool>* exists_answer = nullptr,
-    std::optional<Value>* scalar_answer = nullptr,
-    Status* scalar_error = nullptr);
-const Relation* ExecuteCachedUncorrelated(TransactionContext& context,
-                                          const SelectStatement& statement,
-                                          const CteMap& inherited_ctes,
-                                          bool exists_only = false);
-bool ExpressionUsesOnlyScopes(TransactionContext& context,
-                              const Expression& expression,
-                              const std::vector<Relation>& sources,
-                              const CteMap& ctes);
-bool StatementUsesOnlyScopes(TransactionContext& context,
-                             const SelectStatement& statement,
-                             const std::vector<Relation>& outer_sources,
-                             const CteMap& ctes);
-bool ContainsOnlyUncorrelatedQueries(TransactionContext& context,
-                                     const Expression& expression,
-                                     const CteMap& ctes);
-bool ExpressionsAreLocal(TransactionContext& context,
-                         const SelectStatement& statement,
-                         const std::vector<Relation>& sources,
-                         const CteMap& ctes);
-bool CacheEntryIsCurrent(const SelectStatement& statement,
-                         ExecutionRuntime& runtime);
-void DropCacheEntry(ExecutionRuntime& runtime, const SelectStatement* key);
 
 }  // namespace tinylamb::relational_detail
 
