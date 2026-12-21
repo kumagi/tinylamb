@@ -36,6 +36,7 @@ struct PlanExplainInfo {
   std::string fallback_reason{};
   std::optional<double> local_cost{};
   std::optional<double> cumulative_cost{};
+  std::optional<double> estimated_rows{};
   std::optional<size_t> memo_groups{};
   std::optional<size_t> pruned_branches{};
   std::optional<size_t> consumed_steps{};

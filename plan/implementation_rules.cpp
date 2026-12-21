@@ -852,14 +852,18 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
     fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
   }
   fs = RenameToRelation(std::move(fs), rel, sc.Name());
-  double cost = ComputeFullScanLocalCost(tbl, st, *base, fs->AccessRowCount(),
-                                         narrow, req, lim);
+  const size_t fs_access_rows =
+      (!filter && ctx.cardinality_override.has_value())
+          ? std::min(lim, RowEstimate(*ctx.cardinality_override))
+          : fs->AccessRowCount();
+  double cost = ComputeFullScanLocalCost(tbl, st, *base, fs_access_rows, narrow,
+                                         req, lim);
   cost = req.require_row_position ? 2.0 * std::max(1.0, cost) : cost;
   cost *= (req.access_method == c::AccessMethod::kPreferIndex &&
            tbl.IndexCount() > 0)
               ? 2.0
               : 1.0;
-  double rows = ToD(fs->GetStats().Rows());
+  double rows = ctx.cardinality_override.value_or(ToD(fs->GetStats().Rows()));
   ApplyLimitHint(fs, req, ctx, fsel, &cost, &rows);
   return MkAlt(std::move(fs), cost, rows);
 }
@@ -889,7 +893,11 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       fb_sel.emplace_back(sc.GetColumn(i).Name());
     }
   }
-  const double fsel = Selectivity(st, sc, filter);
+  const std::optional<double> card_ov = ctx.cardinality_override;
+  const double raw_fsel = Selectivity(st, sc, filter);
+  const double fsel = (filter && card_ov.has_value() && st.Rows() > 0)
+                          ? std::clamp(*card_ov / ToD(st.Rows()), 0.0, 1.0)
+                          : raw_fsel;
   if (!inc_idx) {
     return inc_fs ? Alts{BuildFullScanAlt(tbl, st, filter, fb_sel, fsel, rel,
                                           req, ctx)}
@@ -907,7 +915,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     out.push_back(MkAlt(std::move(p), cost, rows));
   };
   const auto push_bm = [&](std::vector<BitmapIndexRange> br, BitmapCombine comb,
-                           double br_rows, double acc) {
+                           double br_rows, double acc,
+                           bool covers_filter = false) {
+    if (card_ov.has_value()) {
+      br_rows = covers_filter ? *card_ov : std::max(br_rows, *card_ov);
+      acc = std::max(acc, br_rows);
+    }
     Plan bm = make_shared<BitmapScanPlan>(tbl, st, std::move(br), comb,
                                           scan_pred, RowEstimate(br_rows),
                                           RowEstimate(acc + br_rows));
@@ -936,8 +949,18 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                        tbl, idx, st, rs, asc, scan_pred, IndexKeyNames(idx, sc),
                        req.require_row_position, req.wait_for_write_intent),
                    true);
-      const double acc_est = er.value_or(ToD(p->AccessRowCount()));
-      const double emit_est = er.value_or(ToD(p->EmitRowCount()));
+      double acc_est = er.value_or(ToD(p->AccessRowCount()));
+      double emit_est = er.value_or(ToD(p->EmitRowCount()));
+      if (card_ov.has_value()) {
+        const bool covers_all =
+            !filter || rg::all_of(filter->TouchedColumns(), [&](const CN& col) {
+              const int off = sc.Offset(col);
+              return off >= 0 &&
+                     rg::find(idx.sc_.key_, ToSlot(off)) != idx.sc_.key_.end();
+            });
+        acc_est = covers_all ? *card_ov : std::max(acc_est, *card_ov);
+        emit_est = *card_ov;
+      }
       push(std::move(p), std::max(1.0, acc_est * heap_fetch), emit_est);
     }
   };
@@ -965,14 +988,20 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         Plan p = BuildIndexScan(tbl, idx, st, {}, {}, asc, scan_pred, fb_sel,
                                 req, full_ord, req.limit_hint);
         const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
-        double cost = ToD(st.Rows()) *
-                      (cov ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
+        const double base_rows =
+            (!filter && card_ov.has_value()) ? *card_ov : ToD(st.Rows());
+        double cost =
+            base_rows * (cov ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
         if (cov && !ks.empty()) {
           // Calibrated LSM distinct-key navigation cost for unfiltered full
           // IndexOnlyScan (selective range scans do not enter this branch).
-          cost += 4.0 * st.EstimateDistinctRows({ks.begin(), ks.end()});
+          const double ndv = st.EstimateDistinctRows({ks.begin(), ks.end()});
+          cost +=
+              4.0 * ((!filter && card_ov.has_value()) ? std::min(ndv, base_rows)
+                                                      : ndv);
         }
-        push(fin(std::move(p), false), cost, ToD(st.Rows()) * fsel);
+        const double out_rows = card_ov.value_or(ToD(st.Rows()) * fsel);
+        push(fin(std::move(p), false), cost, out_rows);
       }
     }
     if (!and_bm_done && !req.require_row_position && filter &&
@@ -1110,14 +1139,25 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       p = fin(std::move(p), true);
       const size_t acc = p->AccessRowCount();
       const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
-      double cost =
+      const bool range_covers_filter =
+          fcov ||
+          (one_disj && rg::all_of(filter->TouchedColumns(), [&](const CN& col) {
+             const int off = sc.Offset(col);
+             return off >= 0 && consumed.contains(ToSlot(off));
+           }));
+      double eff_acc =
           (has_rng && acc > 0)
-              ? ToD(acc) * (cov ? 1.0 : rpen * heap_fetch)
+              ? ToD(acc)
               : std::max(1.0, std::min(std::max(1.0, ToD(acc)),
-                                       EqualityPrefixRows(st, idx, eq_vals))) *
-                    (cov ? 1.0 : heap_fetch);
+                                       EqualityPrefixRows(st, idx, eq_vals)));
+      if (card_ov.has_value()) {
+        eff_acc = range_covers_filter ? *card_ov : std::max(eff_acc, *card_ov);
+      }
+      double cost = (has_rng && (acc > 0 || card_ov.has_value()))
+                        ? eff_acc * (cov ? 1.0 : rpen * heap_fetch)
+                        : std::max(1.0, eff_acc) * (cov ? 1.0 : heap_fetch);
       cost = std::max(1.0, cost * (cov ? kCoveringIndexCostFactor : 1.0));
-      const double rows = ToD(p->GetStats().Rows());
+      const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
       push(std::move(p), cost, rows);
     }
   }
@@ -2194,8 +2234,14 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     }
     card_res.push_back(conj);
   }
-  const double equi_est = JoinCardinality(
+  const double raw_equi_est = JoinCardinality(
       left, right, eq.pairs, CombineOrNull(card_res), &eq.null_safe);
+  const double equi_est =
+      ctx.cardinality_override.has_value()
+          ? (residual == nullptr
+                 ? *ctx.cardinality_override
+                 : std::max(raw_equi_est, *ctx.cardinality_override))
+          : raw_equi_est;
   const std::optional<size_t> equi_rows = RowEstimate(equi_est);
   const bool any_ns = rg::any_of(eq.null_safe, [](bool b) { return b; });
 
@@ -2465,7 +2511,8 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
                     })) {
       continue;
     }
-    double est = JoinCardinality(left, right, eqs, eff);
+    double est = ctx.cardinality_override.value_or(
+        JoinCardinality(left, right, eqs, eff));
     const bool uniq = idx.StoresSingleValue() &&
                       probe->right_columns.size() == idx.sc_.key_.size();
     const bool has_stats = rst->Rows() > 0;
@@ -2597,9 +2644,13 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   const bool ro =
       EnsureOrderedInput(&rp, right.estimated_rows, {ColumnValueExp(rc)},
                          nullptr, bin_ord, ctx, &cost);
-  const size_t out = EstimatedJoinRowCount(
-      kind, RowEstimate(left.estimated_rows), RowEstimate(right.estimated_rows),
-      RowEstimate(left.estimated_rows * right.estimated_rows * 0.5));
+  const size_t out =
+      ctx.cardinality_override.has_value()
+          ? RowEstimate(*ctx.cardinality_override)
+          : EstimatedJoinRowCount(
+                kind, RowEstimate(left.estimated_rows),
+                RowEstimate(right.estimated_rows),
+                RowEstimate(left.estimated_rows * right.estimated_rows * 0.5));
   cost = (cost + ToD(out)) * ((lo && ro) ? 0.8 : 1.0);
   return One(make_shared<BandJoinPlan>(std::move(lp), Cols{lc}, std::move(rp),
                                        Cols{rc}, kind, cmp, *cond, out),
@@ -3219,7 +3270,8 @@ Alts ImplSelection(const RuleArgs& a) {
   if (s.get() == ch.plan.get()) {
     return One(ch.plan, 0, ch.estimated_rows);
   }
-  const double out = ToD(s->EmitRowCount());
+  const double out =
+      a.ctx.cardinality_override.value_or(ToD(s->EmitRowCount()));
   return One(std::move(s), ch.estimated_rows, out);
 }
 Alts ImplProjection(const RuleArgs& a) {
@@ -3697,6 +3749,9 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           dp = make_shared<SelectionPlan>(std::move(dp), gf, stats);
           emit = std::max(1.0, emit * 0.25);
         }
+      }
+      if (a.ctx.cardinality_override.has_value()) {
+        emit = *a.ctx.cardinality_override;
       }
       return One(std::move(dp), access, emit);
     });

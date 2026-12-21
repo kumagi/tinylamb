@@ -2505,13 +2505,26 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         }
       }
     }
-    rctx.layout_generation_hash ^=
-        std::hash<uint64_t>{}(tbl->LayoutGeneration()) + 0x9e3779b97f4a7c15ULL +
-        (rctx.layout_generation_hash << 6U) +
-        (rctx.layout_generation_hash >> 2U);
     in_sc = in_sc + BuildRelSchema(tbl->GetSchema(), rel, true, &input_query);
     rctx.tables.emplace(rel, std::move(tbl));
     rctx.statistics.emplace(rel, std::move(st));
+  }
+  {
+    std::vector<std::pair<Str, uint64_t>> rel_gens;
+    rel_gens.reserve(rctx.tables.size());
+    for (const auto& [rel, tbl] : rctx.tables) {
+      if (tbl == nullptr) {
+        continue;
+      }
+      const std::string_view phys = tbl->GetSchema().Name();
+      Str canon = IdentifierEquals(rel, phys) ? rel : (rel + "=" + Str(phys));
+      rel_gens.emplace_back(std::move(canon), tbl->LayoutGeneration());
+    }
+    rg::sort(rel_gens, {}, &std::pair<Str, uint64_t>::first);
+    for (const auto& [_, gen] : rel_gens) {
+      rctx.layout_generation_hash = feedback::MixHash64(
+          rctx.layout_generation_hash, std::hash<uint64_t>{}(gen));
+    }
   }
   in_sc = in_sc + lifted_sc;
 

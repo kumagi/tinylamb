@@ -326,6 +326,21 @@ class Memo {
   [[nodiscard]] const std::vector<uint64_t>& ConjunctMasks() const {
     return conjunct_masks_;
   }
+  [[nodiscard]] std::vector<Expression> ConjunctsWithin(
+      uint64_t relation_mask) const {
+    std::vector<Expression> out;
+    for (size_t i = 0; i < conjuncts_.size() && i < conjunct_masks_.size();
+         ++i) {
+      if (i < conjunct_root_only_.size() && conjunct_root_only_[i] != 0U) {
+        continue;
+      }
+      const uint64_t m = conjunct_masks_[i];
+      if (m != 0 && (m & ~relation_mask) == 0 && conjuncts_[i]) {
+        out.push_back(conjuncts_[i]);
+      }
+    }
+    return out;
+  }
   void SetConflictRules(std::vector<ConflictRule> rules) {
     conflict_rules_ = std::move(rules);
   }
@@ -617,6 +632,10 @@ struct RuleContext {
       cardinality_oracle;
   const feedback::CeFeedbackCache* ce_feedback{nullptr};
   uint64_t layout_generation_hash{0};
+  // Per-group/expression output cardinality override resolved from
+  // cardinality_oracle or ce_feedback BEFORE invoking implementation rules so
+  // local_cost reflects the overridden cardinality.
+  std::optional<double> cardinality_override{};
 
   static const RuleContext& Empty();
 };

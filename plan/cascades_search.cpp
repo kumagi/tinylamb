@@ -2032,32 +2032,132 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
         any_pruned = true;
         continue;
       }
+      // Resolve cardinality_oracle / CeFeedbackCache BEFORE invoking
+      // implementation rules so local_cost reflects the overridden cardinality.
+      std::optional<double> card_override;
+      const bool is_card_target_op =
+          OneOf(e.operation, LO::kScan, LO::kJoin, LO::kOuterJoin,
+                LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin,
+                LO::kDerivedPlan) ||
+          (e.operation == LO::kSelection && mg.tag != "having" &&
+           mg.tag != "qualify");
+      if (ctx.cardinality_oracle && is_card_target_op) {
+        if (const auto ov = ctx.cardinality_oracle(mg.relations);
+            ov && std::isfinite(*ov) && *ov >= 0.0) {
+          card_override = *ov;
+        }
+      } else if (ctx.ce_feedback != nullptr && !mg.sample_barrier &&
+                 !mg.relations.empty()) {
+        const bool fb_scan = e.operation == LO::kScan && mg.tag.empty() &&
+                             mg.relations.size() == 1;
+        const bool fb_join =
+            e.operation == LO::kJoin && mg.tag.empty() && e.join_type == 0;
+        const bool fb_sel = e.operation == LO::kSelection &&
+                            mg.tag != "having" && mg.tag != "qualify";
+        if (fb_scan || fb_join || fb_sel) {
+          std::vector<std::pair<std::string, uint64_t>> rel_gens;
+          rel_gens.reserve(mg.relations.size());
+          bool all_tables_known = true;
+          for (const std::string& rel : mg.relations) {
+            const auto tit = ctx.tables.find(rel);
+            if (tit == ctx.tables.end() || tit->second == nullptr) {
+              all_tables_known = false;
+              break;
+            }
+            const std::string_view phys = tit->second->GetSchema().Name();
+            std::string canon = IdentifierEquals(rel, phys)
+                                    ? rel
+                                    : (rel + "=" + std::string(phys));
+            rel_gens.emplace_back(std::move(canon),
+                                  tit->second->LayoutGeneration());
+          }
+          if (all_tables_known) {
+            rg::sort(rel_gens, {}, &std::pair<std::string, uint64_t>::first);
+            const auto [uf, ul] = rg::unique(
+                rel_gens, {}, &std::pair<std::string, uint64_t>::first);
+            rel_gens.erase(uf, ul);
+            std::vector<std::string> canon_rels;
+            canon_rels.reserve(rel_gens.size());
+            uint64_t layout_hash = 0;
+            for (const auto& [cr, gen] : rel_gens) {
+              canon_rels.push_back(cr);
+              layout_hash =
+                  feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(gen));
+            }
+            std::vector<std::string> conj_texts;
+            const auto add_pred = [&](const Expr& p) {
+              if (!p) {
+                return;
+              }
+              for (const Expr& c : SplitConjuncts(p)) {
+                if (!c) {
+                  continue;
+                }
+                if (c->Type() == TT::kConstantValue &&
+                    !ContainsParameterSlot(c)) {
+                  const Value& v = c->AsConstantValue().GetValue();
+                  if (!v.IsNull() && v.Truthy()) {
+                    continue;
+                  }
+                }
+                conj_texts.push_back(c->ToString());
+              }
+            };
+            if (fb_scan) {
+              add_pred(mg.filter);
+            } else if (fb_join) {
+              for (const Expr& c : memo_.ConjunctsWithin(mg.relation_mask)) {
+                add_pred(c);
+              }
+            } else if (e.predicate.has_value()) {
+              add_pred(*e.predicate);
+            }
+            rg::sort(conj_texts);
+            const auto [cf, cl] = rg::unique(conj_texts);
+            conj_texts.erase(cf, cl);
+            std::string pred_text;
+            for (size_t ci = 0; ci < conj_texts.size(); ++ci) {
+              if (ci > 0) {
+                pred_text.push_back('\x1f');
+              }
+              pred_text.append(conj_texts[ci]);
+            }
+            const uint64_t sig = feedback::MakePlanFeedbackSignature(
+                static_cast<uint8_t>(e.operation), canon_rels, pred_text);
+            if (const auto obs = ctx.ce_feedback->Lookup(
+                    feedback::FeedbackKey{sig, layout_hash});
+                obs.has_value() && std::isfinite(obs->observed_rows) &&
+                obs->observed_rows >= 0.0) {
+              card_override = obs->observed_rows;
+            }
+          }
+        }
+      }
+      std::optional<RuleContext> overridden_ctx;
+      const RuleContext* impl_ctx = &ctx;
+      if (card_override.has_value()) {
+        overridden_ctx = ctx;
+        overridden_ctx->cardinality_override = card_override;
+        impl_ctx = &*overridden_ctx;
+      } else if (ctx.cardinality_override.has_value()) {
+        overridden_ctx = ctx;
+        overridden_ctx->cardinality_override.reset();
+        impl_ctx = &*overridden_ctx;
+      }
       RunGuarded(
           "implementation for", static_cast<unsigned>(e.operation),
           &rule_failure_count_, [&] {
-            for (PlanAlternative alt : impl(g, memo_, e, kids, props, ctx)) {
+            for (PlanAlternative alt :
+                 impl(g, memo_, e, kids, props, *impl_ctx)) {
               if (!alt.plan || !std::isfinite(alt.local_cost)) {
                 continue;
               }
-              if (ctx.cardinality_oracle) {
-                if (const auto ov =
-                        ctx.cardinality_oracle(memo_.Get(g).relations);
-                    ov && std::isfinite(*ov) && *ov >= 0.0) {
-                  alt.estimated_rows = *ov;
-                }
-              } else if (ctx.ce_feedback != nullptr) {
-                const std::string pred_text =
-                    (e.predicate.has_value() && *e.predicate)
-                        ? (*e.predicate)->ToString()
-                        : std::string{};
-                const uint64_t sig = feedback::MakePlanFeedbackSignature(
-                    static_cast<uint8_t>(e.operation), memo_.Get(g).relations,
-                    pred_text);
-                if (const auto obs = ctx.ce_feedback->Lookup(
-                        feedback::FeedbackKey{sig, ctx.layout_generation_hash});
-                    obs.has_value() && std::isfinite(obs->observed_rows) &&
-                    obs->observed_rows >= 0.0) {
-                  alt.estimated_rows = obs->observed_rows;
+              if (card_override.has_value() && !is_empty &&
+                  alt.plan->NodeKind() != PlanKind::kEmpty) {
+                const bool limit_capped = props.limit_hint != kMaxSize &&
+                                          alt.estimated_rows < *card_override;
+                if (!limit_capped) {
+                  alt.estimated_rows = *card_override;
                 }
               }
               const double acc = alt.child_cost_override.value_or(ccost);
@@ -2186,10 +2286,19 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
                                 .group = g,
                                 .expression_index = idx};
                 if (alt.plan != nullptr && !is_root) {
-                  PlanExplainInfo node_info = alt.plan->ExplainInfo();
-                  node_info.local_cost = alt.local_cost;
-                  node_info.cumulative_cost = cost;
-                  alt.plan->SetExplainInfo(std::move(node_info));
+                  // Do not clobber cached ExplainInfo on a shared pass-through
+                  // child PlanBase (e.g. elided Sort or identity Projection).
+                  const bool is_passthrough =
+                      rg::any_of(kids, [&](const BestPlan& kp) {
+                        return kp.plan.get() == alt.plan.get();
+                      });
+                  if (!is_passthrough) {
+                    PlanExplainInfo node_info = alt.plan->ExplainInfo();
+                    node_info.local_cost = alt.local_cost;
+                    node_info.cumulative_cost = cost;
+                    node_info.estimated_rows = alt.estimated_rows;
+                    alt.plan->SetExplainInfo(std::move(node_info));
+                  }
                 }
                 if (is_root) {
                   best_alt = std::move(alt);
@@ -2205,18 +2314,24 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
       PlanExplainInfo info = best->plan->ExplainInfo();
       info.local_cost = best_alt->local_cost;
       info.cumulative_cost = best->cost;
+      info.estimated_rows = best->estimated_rows;
       info.memo_groups = memo_.GroupCount();
       info.pruned_branches = pruned_branches_;
       info.consumed_steps = steps_;
       info.step_budget = effective_step_budget_;
       info.query_complexity_score = query_complexity_score_;
       info.truncation_reason = TruncationReason();
-      if (memo_.JoinEnumerationDegraded() && info.fallback_reason.empty()) {
-        info.fallback_reason = "join_enumeration_degraded";
+      if (info.fallback_reason.empty()) {
+        if (memo_.JoinEnumerationDegraded()) {
+          info.fallback_reason = "join_enumeration_degraded";
+        } else if (memo_.Degraded()) {
+          info.fallback_reason = "memo_degraded";
+        }
       }
       best->plan->SetExplainInfo(std::move(info));
       if (budget_exhausted_ || explore_limit_reached_ ||
-          optimize_limit_reached_) {
+          optimize_limit_reached_ || memo_.Degraded() ||
+          memo_.JoinEnumerationDegraded()) {
         best->plan->MarkSearchIncomplete();
       }
     }
