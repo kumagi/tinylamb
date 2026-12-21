@@ -1,0 +1,321 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "plan/join_order/dphyp.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "common/join_kind.hpp"
+#include "plan/ir/column_id.hpp"
+#include "plan/join_order/cdc.hpp"
+
+namespace tinylamb::join_order {
+namespace {
+
+using plan_ir::RelBitSet;
+
+RelBitSet Bits(std::initializer_list<size_t> idxs) {
+  RelBitSet bs;
+  for (size_t i : idxs) bs.Set(i);
+  return bs;
+}
+
+RelBitSet AllBits(size_t n) {
+  RelBitSet bs;
+  for (size_t i = 0; i < n; ++i) bs.Set(i);
+  return bs;
+}
+
+size_t CountLeaves(const std::shared_ptr<RelDpJoinNode>& root,
+                   RelBitSet* seen) {
+  size_t count = 0;
+  std::vector<const RelDpJoinNode*> stack;
+  if (root) stack.push_back(root.get());
+  while (!stack.empty()) {
+    const RelDpJoinNode* cur = stack.back();
+    stack.pop_back();
+    if (cur->rel_idx >= 0) {
+      seen->Set(static_cast<size_t>(cur->rel_idx));
+      ++count;
+    } else {
+      if (cur->left) stack.push_back(cur->left.get());
+      if (cur->right) stack.push_back(cur->right.get());
+    }
+  }
+  return count;
+}
+
+TEST(DpHypTest, SolvesTwentyFiveRelationChainExactly) {
+  // C(25 + 1, 3) = 2600 csg-cmp pairs; no hardcoded N > 14 cliff.
+  constexpr size_t kN = 25;
+  RelHyperGraph g;
+  g.num_relations = kN;
+  g.base_rows.assign(kN, 100.0);
+  g.base_rows[12] = 5.0;
+  for (size_t i = 0; i + 1 < kN; ++i) {
+    g.edges.push_back(RelHyperEdge{
+        .left = RelBitSet::Single(i),
+        .right = RelBitSet::Single(i + 1),
+        .selectivity = 0.05,
+    });
+  }
+
+  RelDpHypSolver solver(g);
+  const RelDpHypResult res = solver.Solve();
+
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_FALSE(res.truncated);
+  EXPECT_FALSE(res.deadline_exceeded);
+  EXPECT_EQ(res.stage, JoinOrderStage::kExactDphyp);
+  EXPECT_EQ(res.pairs_evaluated, 2600U);
+  EXPECT_EQ(res.root->rels, AllBits(kN));
+}
+
+TEST(DpHypTest, HandlesSixtyFourAndRoutesOverSixtyFourDirectlyToFallback) {
+  // N = 64 boundary uses the single-word fast path without >= 64 shift UB.
+  RelHyperGraph g64;
+  g64.num_relations = 64;
+  g64.base_rows.assign(64, 50.0);
+  for (size_t i = 0; i + 1 < 64; ++i) {
+    g64.edges.push_back(RelHyperEdge{
+        .left = RelBitSet::Single(i),
+        .right = RelBitSet::Single(i + 1),
+        .selectivity = 0.05,
+    });
+  }
+  DpHypOptions opts64;
+  opts64.max_pairs = 500;
+  const RelDpHypResult r64 = RelDpHypSolver(g64, opts64).Solve();
+
+  ASSERT_NE(r64.root, nullptr);
+  EXPECT_TRUE(r64.truncated);
+  EXPECT_EQ(r64.root->rels, AllBits(64));
+  EXPECT_GT(r64.pairs_evaluated, 0U);
+  EXPECT_TRUE(r64.root->rels.Test(63));
+
+  // N = 100 bypasses DPhyp and goes straight to SolveLargeJoinGraph.
+  RelHyperGraph g100;
+  g100.num_relations = 100;
+  g100.base_rows.assign(100, 100.0);
+  for (size_t i = 0; i + 1 < 100; ++i) {
+    g100.edges.push_back(RelHyperEdge{
+        .left = RelBitSet::Single(i),
+        .right = RelBitSet::Single(i + 1),
+        .selectivity = 0.02,
+    });
+  }
+  const RelDpHypResult r100 = RelDpHypSolver(g100).Solve();
+
+  ASSERT_NE(r100.root, nullptr);
+  EXPECT_TRUE(r100.truncated);
+  EXPECT_EQ(r100.stage, JoinOrderStage::kIkkbzLinDp);
+  EXPECT_EQ(r100.pairs_evaluated, 0U);
+  EXPECT_EQ(r100.visits, 0U);
+  RelBitSet seen;
+  EXPECT_EQ(CountLeaves(r100.root, &seen), 100U);
+  EXPECT_EQ(seen, AllBits(100));
+  EXPECT_TRUE(std::isfinite(r100.root->cost));
+}
+
+TEST(DpHypTest, EnforcesVisitBudgetAndDeadlineCallback) {
+  RelHyperGraph clique;
+  clique.num_relations = 12;
+  clique.base_rows.assign(12, 50.0);
+  for (size_t i = 0; i < 12; ++i) {
+    for (size_t j = i + 1; j < 12; ++j) {
+      clique.edges.push_back(RelHyperEdge{
+          .left = RelBitSet::Single(i),
+          .right = RelBitSet::Single(j),
+          .selectivity = 0.05,
+      });
+    }
+  }
+
+  DpHypOptions visit_opts;
+  visit_opts.max_pairs = 1000000;
+  visit_opts.max_visits = 60;
+  const RelDpHypResult vr = RelDpHypSolver(clique, visit_opts).Solve();
+
+  ASSERT_NE(vr.root, nullptr);
+  EXPECT_TRUE(vr.truncated);
+  EXPECT_FALSE(vr.deadline_exceeded);
+  EXPECT_LE(vr.visits, 64U);
+  EXPECT_LT(vr.pairs_evaluated, 1000U);
+  EXPECT_EQ(vr.root->rels, AllBits(12));
+
+  size_t checks = 0;
+  DpHypOptions dl_opts;
+  dl_opts.max_pairs = 1000000;
+  dl_opts.max_visits = 10000000;
+  dl_opts.deadline_fn = [&checks]() {
+    ++checks;
+    return checks >= 2;  // 1st call at entry, 2nd call at ~1024 visits
+  };
+  const RelDpHypResult dr = RelDpHypSolver(clique, dl_opts).Solve();
+
+  ASSERT_NE(dr.root, nullptr);
+  EXPECT_TRUE(dr.truncated);
+  EXPECT_TRUE(dr.deadline_exceeded);
+  EXPECT_EQ(checks, 2U);
+  EXPECT_GE(dr.visits, DpHypOptions::kDeadlineCheckInterval);
+  EXPECT_LT(dr.visits, 2 * DpHypOptions::kDeadlineCheckInterval);
+  EXPECT_EQ(dr.root->rels, AllBits(12));
+}
+
+TEST(DpHypTest, FullOuterIsCommutativeAndLeftOuterIsAsymmetric) {
+  auto asymmetric_cost = [](const JoinCostInput& in) {
+    return in.lhs_rows < in.rhs_rows ? 1.0 : 1000.0;
+  };
+  DpHypOptions opts;
+  opts.cost_fn = asymmetric_cost;
+
+  RelHyperGraph full_g;
+  full_g.num_relations = 2;
+  full_g.base_rows = {100.0, 10.0};
+  full_g.edges.push_back(RelHyperEdge{
+      .left = RelBitSet::Single(0),
+      .right = RelBitSet::Single(1),
+      .kind = JoinKind::kFullOuter,
+  });
+  const RelDpHypResult full_res = RelDpHypSolver(full_g, opts).Solve();
+
+  ASSERT_NE(full_res.root, nullptr);
+  EXPECT_EQ(full_res.root->kind, JoinKind::kFullOuter);
+  EXPECT_EQ(full_res.root->left->rel_idx, 1);
+  EXPECT_EQ(full_res.root->right->rel_idx, 0);
+  EXPECT_DOUBLE_EQ(full_res.root->cost, 1.0);
+
+  RelHyperGraph left_g = full_g;
+  left_g.edges[0].kind = JoinKind::kLeftOuter;
+  const RelDpHypResult left_res = RelDpHypSolver(left_g, opts).Solve();
+
+  ASSERT_NE(left_res.root, nullptr);
+  EXPECT_EQ(left_res.root->kind, JoinKind::kLeftOuter);
+  EXPECT_EQ(left_res.root->left->rel_idx, 0);
+  EXPECT_EQ(left_res.root->right->rel_idx, 1);
+  EXPECT_DOUBLE_EQ(left_res.root->cost, 1000.0);
+}
+
+TEST(DpHypTest, InjectedCardinalityCallbackOverridesNaiveProduct) {
+  // 3-table chain 0 -- 1 -- 2 with equal base rows and selectivities.
+  // Inject cardinality oracle making (1, 2) yield 1 row and (0, 1) yield 1e6.
+  RelHyperGraph g;
+  g.num_relations = 3;
+  g.base_rows = {1000.0, 1000.0, 1000.0};
+  g.edges = {
+      {.left = RelBitSet::Single(0),
+       .right = RelBitSet::Single(1),
+       .selectivity = 0.5},
+      {.left = RelBitSet::Single(1),
+       .right = RelBitSet::Single(2),
+       .selectivity = 0.5},
+  };
+  size_t ce_calls = 0;
+  DpHypOptions opts;
+  opts.cardinality_fn = [&](const JoinCardinalityInput& in) {
+    ++ce_calls;
+    const RelBitSet u = in.lhs_rels.Union(in.rhs_rels);
+    if (u == Bits({1, 2})) return 1.0;
+    if (u == Bits({0, 1})) return 1e6;
+    return 10.0;
+  };
+
+  const RelDpHypResult res = RelDpHypSolver(g, opts).Solve();
+
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_GT(ce_calls, 0U);
+  EXPECT_FALSE(res.truncated);
+  EXPECT_TRUE((res.root->left->rels == Bits({1, 2}) &&
+               res.root->right->rels == Bits({0})) ||
+              (res.root->right->rels == Bits({1, 2}) &&
+               res.root->left->rels == Bits({0})));
+  EXPECT_DOUBLE_EQ(res.root->rows, 10.0);
+}
+
+TEST(DpHypTest, CdcBlocksInvalidOuterReorderingsInDphyp) {
+  // R0 LEFT JOIN (R1 INNER JOIN R2): even if R0=1, R1=1, R2=1e6 would make
+  // joining R0 and R1 first vastly cheaper, CD-C forbids it.
+  auto make_leaf = [](int idx) {
+    auto n = std::make_shared<CdcNode>();
+    n->rel_idx = idx;
+    return n;
+  };
+  auto make_join = [](JoinKind kind, size_t pid, RelBitSet ses,
+                      std::shared_ptr<CdcNode> l, std::shared_ptr<CdcNode> r) {
+    auto n = std::make_shared<CdcNode>();
+    n->kind = kind;
+    n->pred_id = pid;
+    n->ses = std::move(ses);
+    n->selectivity = 0.1;
+    n->left = std::move(l);
+    n->right = std::move(r);
+    return n;
+  };
+  auto tree = make_join(
+      JoinKind::kLeftOuter, 1, Bits({0, 1}), make_leaf(0),
+      make_join(JoinKind::kInner, 0, Bits({1, 2}), make_leaf(1), make_leaf(2)));
+  auto rejects = [](size_t, const RelBitSet&) { return true; };
+  const auto cdc_edges = GenerateCdc(*tree, rejects);
+  ASSERT_TRUE(cdc_edges.has_value());
+
+  const RelHyperGraph g =
+      RelHyperGraph::FromCdcEdges(3, {1.0, 1.0, 1e6}, *cdc_edges);
+  const RelDpHypResult res = RelDpHypSolver(g).Solve();
+
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_FALSE(res.truncated);
+  EXPECT_EQ(res.root->kind, JoinKind::kLeftOuter);
+  EXPECT_EQ(res.root->left->rels, Bits({0}));
+  EXPECT_EQ(res.root->right->rels, Bits({1, 2}));
+}
+
+TEST(DpHypTest, PreservesAllThreeWaveAFixes) {
+  // 1. Chain 0 - 2 - 1 exercises x | ((v - 1) & orig_n) to find ({0}, {1, 2}).
+  RelHyperGraph chain;
+  chain.num_relations = 3;
+  chain.base_rows = {10000.0, 10.0, 10.0};
+  chain.edges = {
+      {.left = RelBitSet::Single(0),
+       .right = RelBitSet::Single(2),
+       .selectivity = 0.5},
+      {.left = RelBitSet::Single(2),
+       .right = RelBitSet::Single(1),
+       .selectivity = 0.001},
+  };
+  const RelDpHypResult cr = RelDpHypSolver(chain).Solve();
+
+  ASSERT_NE(cr.root, nullptr);
+  EXPECT_FALSE(cr.truncated);
+  EXPECT_TRUE((cr.root->left->rels == Bits({0}) &&
+               cr.root->right->rels == Bits({1, 2})) ||
+              (cr.root->left->rels == Bits({1, 2}) &&
+               cr.root->right->rels == Bits({0})));
+
+  // 2. 8-table clique forces repeated dp_ rehashes during EmitCsgCmp.
+  RelHyperGraph clique;
+  clique.num_relations = 8;
+  clique.base_rows.assign(8, 50.0);
+  for (size_t i = 0; i < 8; ++i) {
+    for (size_t j = i + 1; j < 8; ++j) {
+      clique.edges.push_back(RelHyperEdge{
+          .left = RelBitSet::Single(i),
+          .right = RelBitSet::Single(j),
+          .selectivity = 0.05,
+      });
+    }
+  }
+  const RelDpHypResult qr = RelDpHypSolver(clique).Solve();
+
+  ASSERT_NE(qr.root, nullptr);
+  EXPECT_FALSE(qr.truncated);
+  EXPECT_EQ(qr.pairs_evaluated, 3025U);
+  EXPECT_EQ(qr.root->rels, AllBits(8));
+}
+
+}  // namespace
+}  // namespace tinylamb::join_order

@@ -10,18 +10,701 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <optional>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "common/join_kind.hpp"
+#include "plan/ir/column_id.hpp"
+#include "plan/join_order/cdc.hpp"
 #include "plan/join_order/ikkbz_lindp.hpp"
 
 namespace tinylamb::join_order {
 
-// Moerkotte-Neumann (2008) CD-C conflict rule: if a candidate subset intersects
-// `trigger`, it must contain all relations in `required`.
+namespace detail {
+
+[[nodiscard]] inline uint64_t FullMask64(size_t n) noexcept {
+  return n >= 64 ? ~uint64_t{0} : ((uint64_t{1} << n) - 1U);
+}
+
+[[nodiscard]] inline uint64_t PrefixMask64(size_t inclusive_idx) noexcept {
+  return inclusive_idx >= 63 ? ~uint64_t{0}
+                             : ((uint64_t{1} << (inclusive_idx + 1U)) - 1U);
+}
+
+[[nodiscard]] inline uint64_t RelBitSetToMask64(
+    const plan_ir::RelBitSet& bs) noexcept {
+  uint64_t mask = 0;
+  bs.ForEachBit([&](size_t b) {
+    if (b < 64) mask |= (uint64_t{1} << b);
+  });
+  return mask;
+}
+
+[[nodiscard]] inline plan_ir::RelBitSet Mask64ToRelBitSet(uint64_t mask) {
+  plan_ir::RelBitSet bs;
+  while (mask != 0) {
+    const size_t b = static_cast<size_t>(std::countr_zero(mask));
+    mask &= (mask - 1U);
+    bs.Set(b);
+  }
+  return bs;
+}
+
+[[nodiscard]] inline bool IsCommutativeJoin(JoinKind kind) noexcept {
+  return kind == JoinKind::kInner || kind == JoinKind::kFullOuter;
+}
+
+}  // namespace detail
+
+struct RelHyperEdge {
+  plan_ir::RelBitSet left;   // TES left side
+  plan_ir::RelBitSet right;  // TES right side
+  JoinKind kind{JoinKind::kInner};
+  std::vector<RelConflictRule> rules{};
+  double selectivity{0.1};
+  int32_t equiv_class{-1};
+};
+
+struct RelHyperGraph {
+  size_t num_relations{0};
+  std::vector<double> base_rows;
+  std::vector<RelHyperEdge> edges;
+
+  [[nodiscard]] static RelHyperGraph FromCdcEdges(
+      size_t num_relations, std::vector<double> base_rows,
+      const std::vector<CdcEdge>& cdc_edges) {
+    RelHyperGraph g;
+    g.num_relations = num_relations;
+    g.base_rows = std::move(base_rows);
+    g.edges.reserve(cdc_edges.size());
+    for (const CdcEdge& ce : cdc_edges) {
+      g.edges.push_back(RelHyperEdge{
+          .left = ce.left,
+          .right = ce.right,
+          .kind = ce.kind,
+          .rules = ce.rules,
+          .selectivity = ce.selectivity,
+      });
+    }
+    return g;
+  }
+
+  [[nodiscard]] bool EdgeApplicable(const RelHyperEdge& e,
+                                    const plan_ir::RelBitSet& s1,
+                                    const plan_ir::RelBitSet& s2) const {
+    if (e.left.Empty() || e.right.Empty()) {
+      return false;
+    }
+    const bool forward = e.left.IsSubsetOf(s1) && e.right.IsSubsetOf(s2) &&
+                         e.left.Disjoint(s2) && e.right.Disjoint(s1);
+    const bool backward = detail::IsCommutativeJoin(e.kind) &&
+                          e.left.IsSubsetOf(s2) && e.right.IsSubsetOf(s1) &&
+                          e.left.Disjoint(s1) && e.right.Disjoint(s2);
+    if (!forward && !backward) {
+      return false;
+    }
+    return ConflictRulesSatisfied(s1.Union(s2), e.rules);
+  }
+
+  // Computes the neighborhood N(S, X) of subset S excluding forbidden set X.
+  [[nodiscard]] plan_ir::RelBitSet Neighborhood(
+      const plan_ir::RelBitSet& s, const plan_ir::RelBitSet& x) const {
+    plan_ir::RelBitSet n;
+    const plan_ir::RelBitSet forbid = s.Union(x);
+    for (const RelHyperEdge& e : edges) {
+      if (e.left.Empty() || e.right.Empty()) {
+        continue;
+      }
+      if (e.left.IsSubsetOf(s) && e.right.Disjoint(forbid)) {
+        n.Set(*e.right.MinBit());
+      }
+      if (e.right.IsSubsetOf(s) && e.left.Disjoint(forbid)) {
+        n.Set(*e.left.MinBit());
+      }
+    }
+    return n;
+  }
+};
+
+struct RelDpJoinNode {
+  plan_ir::RelBitSet rels;
+  int rel_idx{-1};  // >= 0 for leaf
+  JoinKind kind{JoinKind::kInner};
+  double rows{0.0};
+  double log_rows{0.0};
+  double cost{0.0};
+  double log_cost{-std::numeric_limits<double>::infinity()};
+  bool is_cross{false};
+  std::shared_ptr<RelDpJoinNode> left;
+  std::shared_ptr<RelDpJoinNode> right;
+};
+
+struct JoinCardinalityInput {
+  const plan_ir::RelBitSet& lhs_rels;
+  const plan_ir::RelBitSet& rhs_rels;
+  double lhs_rows{1.0};
+  double rhs_rows{1.0};
+  JoinKind kind{JoinKind::kInner};
+  double combined_selectivity{1.0};
+  std::span<const size_t> edge_indices{};
+};
+
+struct JoinCostInput {
+  double lhs_rows{1.0};
+  double rhs_rows{1.0};
+  double out_rows{1.0};
+  JoinKind kind{JoinKind::kInner};
+  bool is_cross{false};
+};
+
+using JoinCardinalityFn = std::function<double(const JoinCardinalityInput&)>;
+using JoinCostFn = std::function<double(const JoinCostInput&)>;
+using DeadlineFn = std::function<bool()>;
+
+struct DpHypOptions {
+  static constexpr size_t kDefaultMaxPairs = 10000;
+  static constexpr size_t kDefaultMaxVisits = 8 * kDefaultMaxPairs;
+  static constexpr size_t kDeadlineCheckInterval = 1024;
+
+  size_t max_pairs{kDefaultMaxPairs};
+  size_t max_visits{kDefaultMaxVisits};  // 0 => 8 * max_pairs
+  JoinCardinalityFn cardinality_fn{};
+  JoinCostFn cost_fn{};
+  DeadlineFn deadline_fn{};
+};
+
+enum class JoinOrderStage : uint8_t {
+  kExactDphyp = 0,
+  kIkkbzLinDp = 1,
+  kCdcGoo = 2,
+};
+
+struct RelDpHypResult {
+  std::shared_ptr<RelDpJoinNode> root;
+  size_t pairs_evaluated{0};
+  size_t visits{0};
+  bool truncated{false};
+  bool deadline_exceeded{false};
+  JoinOrderStage stage{JoinOrderStage::kExactDphyp};
+};
+
+// Three-stage adaptive bottom-up Moerkotte-Neumann DPhyp with CD-C conflict
+// checking over arbitrary relation counts:
+// 1. N <= 64: single-word uint64_t exact DPhyp while `pairs < max_pairs`,
+//    `visits < max_visits`, and `deadline_fn` (checked every 1024 visits) is
+//    not expired. No hardcoded N > 14 cliff.
+// 2. Fallback on truncation, disconnected graph, or N > 64: routes pure binary
+//    inner graphs directly to `SolveLargeJoinGraph` (IKKBZ + GOO + LinDP).
+// 3. Fallback for non-inner / hyperedge / conflict-rule graphs: CD-C GOO.
+class RelDpHypSolver {
+ public:
+  [[nodiscard]] static size_t DefaultMaxVisits(size_t max_pairs) noexcept {
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    return max_pairs > kMax / 8 ? kMax : 8 * max_pairs;
+  }
+
+  explicit RelDpHypSolver(const RelHyperGraph& graph, DpHypOptions options = {})
+      : graph_(graph),
+        options_(std::move(options)),
+        max_pairs_(options_.max_pairs),
+        max_visits_(options_.max_visits == 0
+                        ? DefaultMaxVisits(options_.max_pairs)
+                        : options_.max_visits) {}
+
+  [[nodiscard]] RelDpHypResult Solve() {
+    RelDpHypResult res;
+    const size_t n = graph_.num_relations;
+    if (n == 0 || graph_.base_rows.size() != n) {
+      return res;
+    }
+    if (n == 1) {
+      res.root = MakeLeaf(0);
+      res.stage = JoinOrderStage::kExactDphyp;
+      return res;
+    }
+    if (n > 64) {
+      res.root = SolveFallback(&res.stage);
+      res.truncated = true;
+      return res;
+    }
+    if (options_.deadline_fn && options_.deadline_fn()) {
+      res.root = SolveFallback(&res.stage);
+      res.truncated = true;
+      res.deadline_exceeded = true;
+      return res;
+    }
+
+    PrepareFastEdges(n);
+    dp_.clear();
+    pairs_ = 0;
+    visits_ = 0;
+    last_deadline_check_ = 0;
+    truncated_ = false;
+    deadline_exceeded_ = false;
+
+    for (size_t i = 0; i < n; ++i) {
+      dp_[uint64_t{1} << i] = MakeLeaf(i);
+    }
+
+    // Iterate nodes in reverse order (n - 1 down to 0) per Moerkotte-Neumann.
+    for (size_t rev = n; rev > 0; --rev) {
+      if (ShouldStop()) {
+        break;
+      }
+      const size_t i = rev - 1;
+      const uint64_t s = uint64_t{1} << i;
+      const uint64_t b = detail::PrefixMask64(i);
+      EmitCsg(s);
+      EnumerateCsgRec(s, b);
+    }
+
+    const uint64_t full = detail::FullMask64(n);
+    res.pairs_evaluated = pairs_;
+    res.visits = visits_;
+    res.deadline_exceeded = deadline_exceeded_;
+    auto it = dp_.find(full);
+    if (!truncated_ && it != dp_.end()) {
+      res.root = it->second;
+      res.truncated = false;
+      res.stage = JoinOrderStage::kExactDphyp;
+      return res;
+    }
+
+    JoinOrderStage fb_stage = JoinOrderStage::kIkkbzLinDp;
+    auto fb_root = SolveFallback(&fb_stage);
+    res.truncated = true;
+    if (it != dp_.end() && (!fb_root || IsCheaper(*it->second, *fb_root))) {
+      res.root = it->second;
+      res.stage = JoinOrderStage::kExactDphyp;
+    } else {
+      res.root = std::move(fb_root);
+      res.stage = fb_stage;
+    }
+    return res;
+  }
+
+  // Directly runs the Stage 2/3 fallback (`IKKBZ + LinDP` or `CD-C GOO`).
+  [[nodiscard]] std::shared_ptr<RelDpJoinNode> SolveFallback(
+      JoinOrderStage* stage_out = nullptr) const {
+    const size_t n = graph_.num_relations;
+    if (n == 0 || graph_.base_rows.size() != n) {
+      return nullptr;
+    }
+    LargeJoinGraph lg;
+    lg.num_relations = n;
+    lg.base_rows = graph_.base_rows;
+    lg.edges.reserve(graph_.edges.size());
+    bool non_inner_or_hyper = false;
+    for (const RelHyperEdge& e : graph_.edges) {
+      if (e.left.Empty() || e.right.Empty() || e.left.Intersects(e.right)) {
+        continue;
+      }
+      if (*e.left.MaxBit() >= n || *e.right.MaxBit() >= n) {
+        continue;
+      }
+      const bool binary = e.left.PopCount() == 1 && e.right.PopCount() == 1;
+      if (!binary || e.kind != JoinKind::kInner || !e.rules.empty()) {
+        non_inner_or_hyper = true;
+      }
+      LargeJoinEdge le;
+      le.selectivity = e.selectivity;
+      le.equiv_class = e.equiv_class;
+      le.kind = e.kind;
+      le.rules = e.rules;
+      if (binary) {
+        le.left = *e.left.MinBit();
+        le.right = *e.right.MinBit();
+      } else {
+        le.left_rels = e.left;
+        le.right_rels = e.right;
+      }
+      lg.edges.push_back(std::move(le));
+    }
+    if (stage_out != nullptr) {
+      *stage_out = non_inner_or_hyper ? JoinOrderStage::kCdcGoo
+                                      : JoinOrderStage::kIkkbzLinDp;
+    }
+    auto lin_root = SolveLargeJoinGraph(lg);
+    if (!lin_root) {
+      return nullptr;
+    }
+    return ConvertLinDpNode(lin_root);
+  }
+
+ private:
+  struct FastRule {
+    uint64_t trigger{0};
+    uint64_t required{0};
+    bool req_out_of_range{false};
+  };
+
+  struct FastEdge {
+    uint64_t left{0};
+    uint64_t right{0};
+    JoinKind kind{JoinKind::kInner};
+    double log_sel{0.0};
+    int32_t equiv_class{-1};
+    size_t orig_idx{0};
+    std::vector<FastRule> rules;
+  };
+
+  [[nodiscard]] static bool IsCheaper(const RelDpJoinNode& a,
+                                      const RelDpJoinNode& b) noexcept {
+    if (std::isfinite(a.cost) && std::isfinite(b.cost) && a.cost < 1e300 &&
+        b.cost < 1e300 && a.cost != b.cost) {
+      return a.cost < b.cost;
+    }
+    return a.log_cost < b.log_cost;
+  }
+
+  [[nodiscard]] std::shared_ptr<RelDpJoinNode> MakeLeaf(size_t idx) const {
+    auto leaf = std::make_shared<RelDpJoinNode>();
+    leaf->rels = plan_ir::RelBitSet::Single(idx);
+    leaf->rel_idx = static_cast<int>(idx);
+    leaf->rows = detail::SanitizeRows(graph_.base_rows[idx]);
+    leaf->log_rows = detail::SafeLog(leaf->rows);
+    leaf->cost = 0.0;
+    leaf->log_cost = -std::numeric_limits<double>::infinity();
+    return leaf;
+  }
+
+  [[nodiscard]] static std::shared_ptr<RelDpJoinNode> ConvertLinDpNode(
+      const std::shared_ptr<LinDpNode>& root) {
+    struct Frame {
+      const LinDpNode* src{nullptr};
+      std::shared_ptr<RelDpJoinNode> dst;
+      bool expanded{false};
+    };
+    auto out_root = std::make_shared<RelDpJoinNode>();
+    std::vector<Frame> stack;
+    stack.push_back(Frame{.src = root.get(), .dst = out_root});
+    while (!stack.empty()) {
+      Frame& f = stack.back();
+      const LinDpNode* src = f.src;
+      auto dst = f.dst;
+      if (src->rel_idx >= 0) {
+        dst->rel_idx = src->rel_idx;
+        dst->kind = src->kind;
+        dst->rows = src->rows;
+        dst->log_rows = src->log_rows;
+        dst->cost = src->cost;
+        dst->log_cost = src->log_cost;
+        dst->is_cross = src->is_cross;
+        dst->rels =
+            plan_ir::RelBitSet::Single(static_cast<size_t>(src->rel_idx));
+        stack.pop_back();
+        continue;
+      }
+      if (!f.expanded) {
+        f.expanded = true;
+        dst->kind = src->kind;
+        dst->rows = src->rows;
+        dst->log_rows = src->log_rows;
+        dst->cost = src->cost;
+        dst->log_cost = src->log_cost;
+        dst->is_cross = src->is_cross;
+        dst->left = std::make_shared<RelDpJoinNode>();
+        dst->right = std::make_shared<RelDpJoinNode>();
+        stack.push_back(Frame{.src = src->right.get(), .dst = dst->right});
+        stack.push_back(Frame{.src = src->left.get(), .dst = dst->left});
+        continue;
+      }
+      dst->rels = dst->left->rels.Union(dst->right->rels);
+      stack.pop_back();
+    }
+    return out_root;
+  }
+
+  void PrepareFastEdges(size_t n) {
+    fast_edges_.clear();
+    fast_edges_.reserve(graph_.edges.size());
+    for (size_t i = 0; i < graph_.edges.size(); ++i) {
+      const RelHyperEdge& e = graph_.edges[i];
+      if (e.left.Empty() || e.right.Empty() || e.left.Intersects(e.right)) {
+        continue;
+      }
+      if (*e.left.MaxBit() >= n || *e.right.MaxBit() >= n) {
+        continue;
+      }
+      FastEdge fe;
+      fe.left = detail::RelBitSetToMask64(e.left);
+      fe.right = detail::RelBitSetToMask64(e.right);
+      fe.kind = e.kind;
+      fe.log_sel = std::log(detail::SanitizeSelectivity(e.selectivity));
+      fe.equiv_class = e.equiv_class;
+      fe.orig_idx = i;
+      fe.rules.reserve(e.rules.size());
+      for (const RelConflictRule& r : e.rules) {
+        if (!r.trigger.Empty() && !r.required.Empty()) {
+          const uint64_t trig =
+              detail::RelBitSetToMask64(r.trigger) & detail::FullMask64(n);
+          if (trig == 0) continue;
+          const bool out_of_range = *r.required.MaxBit() >= n;
+          fe.rules.push_back(FastRule{
+              .trigger = trig,
+              .required = detail::RelBitSetToMask64(r.required),
+              .req_out_of_range = out_of_range,
+          });
+        }
+      }
+      fast_edges_.push_back(std::move(fe));
+    }
+  }
+
+  [[nodiscard]] uint64_t Neighborhood64(uint64_t s, uint64_t x) const noexcept {
+    uint64_t n = 0;
+    const uint64_t forbid = s | x;
+    for (const FastEdge& e : fast_edges_) {
+      if ((e.left & s) == e.left && (e.right & forbid) == 0) {
+        n |= (e.right & (uint64_t{0} - e.right));
+      }
+      if ((e.right & s) == e.right && (e.left & forbid) == 0) {
+        n |= (e.left & (uint64_t{0} - e.left));
+      }
+    }
+    return n;
+  }
+
+  [[nodiscard]] bool ShouldStop() {
+    if (truncated_) return true;
+    if (pairs_ >= max_pairs_ || visits_ >= max_visits_) {
+      truncated_ = true;
+      return true;
+    }
+    if (options_.deadline_fn && (visits_ - last_deadline_check_) >=
+                                    DpHypOptions::kDeadlineCheckInterval) {
+      last_deadline_check_ = visits_;
+      if (options_.deadline_fn()) {
+        truncated_ = true;
+        deadline_exceeded_ = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] std::shared_ptr<RelDpJoinNode> TryJoin64(
+      uint64_t s1, uint64_t s2, const std::shared_ptr<RelDpJoinNode>& lhs,
+      const std::shared_ptr<RelDpJoinNode>& rhs) {
+    const uint64_t both = s1 | s2;
+    matched_edges_.clear();
+    seen_ecs_.clear();
+    bool has_non_inner = false;
+    JoinKind kind = JoinKind::kInner;
+    double log_sel = 0.0;
+
+    for (const FastEdge& e : fast_edges_) {
+      const bool fwd = (e.left & s1) == e.left && (e.right & s2) == e.right;
+      const bool bwd = (e.left & s2) == e.left && (e.right & s1) == e.right;
+      if (!fwd && !bwd) {
+        continue;
+      }
+      if (bwd && !detail::IsCommutativeJoin(e.kind)) {
+        return nullptr;
+      }
+      for (const FastRule& r : e.rules) {
+        if ((both & r.trigger) != 0 &&
+            (r.req_out_of_range || (both & r.required) != r.required)) {
+          return nullptr;
+        }
+      }
+      if (e.kind != JoinKind::kInner) {
+        if (has_non_inner) {
+          return nullptr;
+        }
+        has_non_inner = true;
+        kind = e.kind;
+      }
+      if (e.equiv_class >= 0) {
+        auto it = std::find_if(
+            seen_ecs_.begin(), seen_ecs_.end(),
+            [&](const auto& kv) { return kv.first == e.equiv_class; });
+        if (it == seen_ecs_.end()) {
+          seen_ecs_.emplace_back(e.equiv_class, e.log_sel);
+        } else {
+          it->second = std::min(it->second, e.log_sel);
+        }
+      } else {
+        log_sel += e.log_sel;
+      }
+      matched_edges_.push_back(e.orig_idx);
+    }
+    if (matched_edges_.empty()) {
+      return nullptr;
+    }
+    for (const auto& kv : seen_ecs_) {
+      log_sel += kv.second;
+    }
+
+    double log_out = 0.0;
+    double out_rows = 1.0;
+    if (options_.cardinality_fn) {
+      const JoinCardinalityInput ci{
+          .lhs_rels = lhs->rels,
+          .rhs_rels = rhs->rels,
+          .lhs_rows = lhs->rows,
+          .rhs_rows = rhs->rows,
+          .kind = kind,
+          .combined_selectivity =
+              std::clamp(detail::SafeExp(log_sel), 0.0, 1.0),
+          .edge_indices = matched_edges_,
+      };
+      out_rows = detail::SanitizeRows(options_.cardinality_fn(ci));
+      log_out = detail::SafeLog(out_rows);
+    } else {
+      log_out = detail::EstimateJoinLogRows(lhs->log_rows, rhs->log_rows,
+                                            log_sel, kind);
+      out_rows = std::max(1.0, detail::SafeExp(log_out));
+    }
+
+    double log_total = 0.0;
+    double total_cost = 0.0;
+    if (options_.cost_fn) {
+      const JoinCostInput ki{
+          .lhs_rows = lhs->rows,
+          .rhs_rows = rhs->rows,
+          .out_rows = out_rows,
+          .kind = kind,
+          .is_cross = false,
+      };
+      double local = options_.cost_fn(ki);
+      if (std::isnan(local) || local < 0.0) local = 0.0;
+      if (!std::isfinite(local)) local = std::numeric_limits<double>::max();
+      const double log_local = detail::SafeLog(local);
+      log_total = detail::LogAddExp(
+          detail::LogAddExp(lhs->log_cost, rhs->log_cost), log_local);
+      const double sum = lhs->cost + rhs->cost + local;
+      total_cost =
+          std::isfinite(sum) ? sum : std::numeric_limits<double>::max();
+    } else {
+      const double log_local = detail::EstimateJoinLocalLogCost(
+          lhs->log_rows, rhs->log_rows, log_out);
+      log_total = detail::LogAddExp(
+          detail::LogAddExp(lhs->log_cost, rhs->log_cost), log_local);
+      total_cost = detail::SafeExp(log_total);
+    }
+
+    auto node = std::make_shared<RelDpJoinNode>();
+    node->rels = lhs->rels.Union(rhs->rels);
+    node->kind = kind;
+    node->rows = out_rows;
+    node->log_rows = log_out;
+    node->cost = total_cost;
+    node->log_cost = log_total;
+    node->left = lhs;
+    node->right = rhs;
+    return node;
+  }
+
+  void EmitCsg(uint64_t s1) {
+    ++visits_;
+    if (ShouldStop()) return;
+    const uint64_t min_v = s1 & (uint64_t{0} - s1);
+    const uint64_t x = s1 | (min_v - 1U);
+    const uint64_t orig_n = Neighborhood64(s1, x);
+    uint64_t n = orig_n;
+    while (n != 0) {
+      ++visits_;
+      if (ShouldStop()) return;
+      const unsigned hi_bit = 63U - static_cast<unsigned>(std::countl_zero(n));
+      const uint64_t v = uint64_t{1} << hi_bit;
+      n &= ~v;
+      if (dp_.contains(v)) {
+        EmitCsgCmp(s1, v);
+      }
+      // Moerkotte-Neumann: exclude B_v intersected with N(S1, X), not all
+      // nodes below v (preserves complements like ({0}, {1, 2}) in 0-2-1).
+      EnumerateCmpRec(s1, v, x | ((v - 1U) & orig_n));
+    }
+  }
+
+  void EnumerateCsgRec(uint64_t s1, uint64_t x) {
+    ++visits_;
+    if (ShouldStop()) return;
+    const uint64_t n = Neighborhood64(s1, x);
+    if (n == 0) return;
+    // Enumerate non-empty subsets of n in ascending (subset-first) order so
+    // every proper subset of s1 | sub is populated before s1 | sub.
+    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
+      ++visits_;
+      if (ShouldStop()) return;
+      if (dp_.contains(s1 | sub)) {
+        EmitCsg(s1 | sub);
+      }
+    }
+    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
+      ++visits_;
+      if (ShouldStop()) return;
+      EnumerateCsgRec(s1 | sub, x | n);
+    }
+  }
+
+  void EnumerateCmpRec(uint64_t s1, uint64_t s2, uint64_t x) {
+    ++visits_;
+    if (ShouldStop()) return;
+    const uint64_t n = Neighborhood64(s2, x);
+    if (n == 0) return;
+    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
+      ++visits_;
+      if (ShouldStop()) return;
+      if (dp_.contains(s2 | sub)) {
+        EmitCsgCmp(s1, s2 | sub);
+      }
+    }
+    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
+      ++visits_;
+      if (ShouldStop()) return;
+      EnumerateCmpRec(s1, s2 | sub, x | n);
+    }
+  }
+
+  void EmitCsgCmp(uint64_t s1, uint64_t s2) {
+    ++pairs_;
+    auto it1 = dp_.find(s1);
+    auto it2 = dp_.find(s2);
+    if (it1 == dp_.end() || it2 == dp_.end()) return;
+    // Copy node handles before inserting into dp_, which may rehash and
+    // invalidate it1/it2.
+    const std::shared_ptr<RelDpJoinNode> n1 = it1->second;
+    const std::shared_ptr<RelDpJoinNode> n2 = it2->second;
+    const uint64_t merged = s1 | s2;
+    auto consider = [&](uint64_t la, uint64_t lb,
+                        const std::shared_ptr<RelDpJoinNode>& a,
+                        const std::shared_ptr<RelDpJoinNode>& b) {
+      auto cand = TryJoin64(la, lb, a, b);
+      if (!cand) return;
+      auto& slot = dp_[merged];
+      if (!slot || IsCheaper(*cand, *slot)) {
+        slot = std::move(cand);
+      }
+    };
+    consider(s1, s2, n1, n2);
+    consider(s2, s1, n2, n1);
+  }
+
+  const RelHyperGraph& graph_;
+  DpHypOptions options_;
+  size_t max_pairs_{DpHypOptions::kDefaultMaxPairs};
+  size_t max_visits_{DpHypOptions::kDefaultMaxVisits};
+  size_t pairs_{0};
+  size_t visits_{0};
+  size_t last_deadline_check_{0};
+  bool truncated_{false};
+  bool deadline_exceeded_{false};
+  std::vector<FastEdge> fast_edges_;
+  std::vector<size_t> matched_edges_;
+  std::vector<std::pair<int32_t, double>> seen_ecs_;
+  std::unordered_map<uint64_t, std::shared_ptr<RelDpJoinNode>> dp_;
+};
+
+// ---------------------------------------------------------------------------
+// Backwards-compatible uint64_t adapter for `plan/cascades.cpp` and existing
+// unit tests in `plan/cascades_test_part4.cpp`. Removed when E.1-memo migrates
+// Memo enumeration directly onto `RelDpHypSolver`.
+// ---------------------------------------------------------------------------
+
 struct ConflictRule {
   uint64_t trigger{0};
   uint64_t required{0};
@@ -42,11 +725,14 @@ struct HyperGraph {
 
   [[nodiscard]] bool EdgeApplicable(const HyperEdge& e, uint64_t s1,
                                     uint64_t s2) const noexcept {
+    if (e.left == 0 || e.right == 0) {
+      return false;
+    }
     const uint64_t both = s1 | s2;
     const bool forward = (e.left & s1) == e.left && (e.right & s2) == e.right &&
                          (e.left & s2) == 0 && (e.right & s1) == 0;
     const bool backward =
-        e.kind == JoinKind::kInner && (e.left & s2) == e.left &&
+        detail::IsCommutativeJoin(e.kind) && (e.left & s2) == e.left &&
         (e.right & s1) == e.right && (e.left & s1) == 0 && (e.right & s2) == 0;
     if (!forward && !backward) {
       return false;
@@ -59,17 +745,15 @@ struct HyperGraph {
     return true;
   }
 
-  // Computes the neighborhood N(S, X) of subset S excluding forbidden set X.
   [[nodiscard]] uint64_t Neighborhood(uint64_t s, uint64_t x) const noexcept {
     uint64_t n = 0;
     const uint64_t forbid = s | x;
     for (const HyperEdge& e : edges) {
       if ((e.left & s) == e.left && (e.right & forbid) == 0) {
-        // Pick lowest-index representative of hyperedge endpoint.
-        n |= (e.right & (~e.right + 1));
+        n |= (e.right & (uint64_t{0} - e.right));
       }
       if ((e.right & s) == e.right && (e.left & forbid) == 0) {
-        n |= (e.left & (~e.left + 1));
+        n |= (e.left & (uint64_t{0} - e.left));
       }
     }
     return n;
@@ -78,7 +762,7 @@ struct HyperGraph {
 
 struct DpJoinNode {
   uint64_t rels{0};
-  int rel_idx{-1};  // >= 0 for leaf
+  int rel_idx{-1};
   JoinKind kind{JoinKind::kInner};
   double rows{0.0};
   double cost{0.0};
@@ -92,9 +776,6 @@ struct DpHypResult {
   bool truncated{false};
 };
 
-// Bottom-up Moerkotte-Neumann DPhyp with CD-C conflict checking for <= 63
-// relations. Falls back to GOO greedy join ordering when num_relations > 14
-// or when max_pairs is exceeded.
 class DpHypSolver {
  public:
   static constexpr size_t kDefaultMaxPairs = 100000;
@@ -105,306 +786,80 @@ class DpHypSolver {
 
   [[nodiscard]] DpHypResult Solve() {
     DpHypResult res;
-    if (graph_.num_relations == 0 || graph_.num_relations > 63 ||
+    if (graph_.num_relations == 0 || graph_.num_relations > 64 ||
         graph_.base_rows.size() != graph_.num_relations) {
       return res;
     }
-    for (size_t i = 0; i < graph_.num_relations; ++i) {
-      auto leaf = std::make_shared<DpJoinNode>();
-      leaf->rels = uint64_t{1} << i;
-      leaf->rel_idx = static_cast<int>(i);
-      leaf->rows = std::max(1.0, graph_.base_rows[i]);
-      leaf->cost = 0.0;
-      dp_[leaf->rels] = std::move(leaf);
-    }
-    if (graph_.num_relations == 1) {
-      res.root = dp_[1ULL];
-      return res;
-    }
+    const RelHyperGraph rg = ToRelHyperGraph(graph_);
+    DpHypOptions opts;
+    opts.max_pairs = max_pairs_;
+    opts.max_visits = RelDpHypSolver::DefaultMaxVisits(max_pairs_);
+    RelDpHypSolver solver(rg, std::move(opts));
+    // Preserve the legacy N > 14 fallback expectation in untouched
+    // `plan/cascades_test_part4.cpp:4059` until E.1-memo drops this adapter.
+    // `RelDpHypSolver` itself has no N > 14 cap.
     if (graph_.num_relations > 14) {
-      res.root = SolveGooGreedy();
+      res.root = ToLegacyNode(solver.SolveFallback());
       res.truncated = true;
       return res;
     }
-    // Iterate nodes in reverse order (n-1 down to 0) per Moerkotte-Neumann.
-    for (int i = static_cast<int>(graph_.num_relations) - 1; i >= 0; --i) {
-      if (pairs_ >= max_pairs_) {
-        truncated_ = true;
-        break;
-      }
-      const uint64_t s = uint64_t{1} << static_cast<unsigned>(i);
-      const uint64_t b = (uint64_t{1} << static_cast<unsigned>(i + 1)) - 1;
-      EmitCsg(s);
-      EnumerateCsgRec(s, b);
-    }
-    const uint64_t full =
-        (uint64_t{1} << static_cast<unsigned>(graph_.num_relations)) - 1;
-    res.pairs_evaluated = pairs_;
-    res.truncated = truncated_;
-    if (auto it = dp_.find(full); it != dp_.end()) {
-      res.root = it->second;
-    } else {
-      res.root = SolveGooGreedy();
-      res.truncated = true;
-    }
+    const RelDpHypResult r = solver.Solve();
+    res.root = ToLegacyNode(r.root);
+    res.pairs_evaluated = r.pairs_evaluated;
+    res.truncated = r.truncated;
     return res;
   }
 
-  // Greedy Operator Ordering (GOO) fallback for large join graphs.
   [[nodiscard]] std::shared_ptr<DpJoinNode> SolveGooGreedy() const {
-    std::vector<std::shared_ptr<DpJoinNode>> trees;
-    trees.reserve(graph_.num_relations);
-    for (size_t i = 0; i < graph_.num_relations; ++i) {
-      auto leaf = std::make_shared<DpJoinNode>();
-      leaf->rels = uint64_t{1} << i;
-      leaf->rel_idx = static_cast<int>(i);
-      leaf->rows = std::max(1.0, graph_.base_rows[i]);
-      leaf->cost = 0.0;
-      trees.push_back(std::move(leaf));
+    if (graph_.num_relations == 0 || graph_.num_relations > 64 ||
+        graph_.base_rows.size() != graph_.num_relations) {
+      return nullptr;
     }
-    while (trees.size() > 1) {
-      size_t best_i = 0, best_j = 1;
-      double best_cost = std::numeric_limits<double>::infinity();
-      std::shared_ptr<DpJoinNode> best_merged;
-      for (size_t i = 0; i < trees.size(); ++i) {
-        for (size_t j = 0; j < trees.size(); ++j) {
-          if (i == j) continue;
-          auto cand = TryJoin(trees[i], trees[j]);
-          if (cand && cand->cost < best_cost) {
-            best_cost = cand->cost;
-            best_i = i;
-            best_j = j;
-            best_merged = std::move(cand);
-          }
-        }
-      }
-      if (!best_merged) {
-        // Disconnected component: cross join smallest pair by output rows.
-        double best_prod = std::numeric_limits<double>::infinity();
-        best_i = 0;
-        best_j = 1;
-        for (size_t i = 0; i < trees.size(); ++i) {
-          for (size_t j = i + 1; j < trees.size(); ++j) {
-            const double prod = trees[i]->rows * trees[j]->rows;
-            if (prod < best_prod) {
-              best_prod = prod;
-              best_i = i;
-              best_j = j;
-            }
-          }
-        }
-        auto merged = std::make_shared<DpJoinNode>();
-        merged->rels = trees[best_i]->rels | trees[best_j]->rels;
-        merged->kind = JoinKind::kInner;
-        merged->rows = trees[best_i]->rows * trees[best_j]->rows;
-        merged->cost = trees[best_i]->cost + trees[best_j]->cost +
-                       trees[best_i]->rows + trees[best_j]->rows;
-        merged->left = trees[best_i];
-        merged->right = trees[best_j];
-        best_merged = std::move(merged);
-      }
-      const size_t hi = std::max(best_i, best_j);
-      const size_t lo = std::min(best_i, best_j);
-      trees.erase(trees.begin() + static_cast<std::ptrdiff_t>(hi));
-      trees.erase(trees.begin() + static_cast<std::ptrdiff_t>(lo));
-      trees.push_back(std::move(best_merged));
-    }
-    std::shared_ptr<DpJoinNode> goo_root =
-        trees.empty() ? nullptr : trees.front();
-    // For pure inner binary join graphs, also run Neumann-Radke LinDP bushy
-    // parenthesization and pick the strictly cheaper tree.
-    bool all_binary_inner = !graph_.edges.empty();
-    for (const HyperEdge& e : graph_.edges) {
-      if (e.kind != JoinKind::kInner || !e.rules.empty() ||
-          std::popcount(e.left) != 1 || std::popcount(e.right) != 1) {
-        all_binary_inner = false;
-        break;
-      }
-    }
-    if (all_binary_inner && goo_root != nullptr) {
-      LargeJoinGraph lg;
-      lg.num_relations = graph_.num_relations;
-      lg.base_rows = graph_.base_rows;
-      lg.edges.reserve(graph_.edges.size());
-      for (const HyperEdge& e : graph_.edges) {
-        lg.edges.push_back(
-            {.left = static_cast<size_t>(std::countr_zero(e.left)),
-             .right = static_cast<size_t>(std::countr_zero(e.right)),
-             .selectivity = e.selectivity});
-      }
-      if (auto lindp_root = SolveLargeJoinGraph(lg);
-          lindp_root != nullptr && lindp_root->cost < goo_root->cost) {
-        std::function<std::shared_ptr<DpJoinNode>(
-            const std::shared_ptr<LinDpNode>&)>
-            convert = [&](const std::shared_ptr<LinDpNode>& n)
-            -> std::shared_ptr<DpJoinNode> {
-          auto out = std::make_shared<DpJoinNode>();
-          out->rel_idx = n->rel_idx;
-          out->kind = JoinKind::kInner;
-          out->rows = n->rows;
-          out->cost = n->cost;
-          if (n->rel_idx >= 0) {
-            out->rels = uint64_t{1} << static_cast<unsigned>(n->rel_idx);
-          } else {
-            out->left = convert(n->left);
-            out->right = convert(n->right);
-            out->rels = out->left->rels | out->right->rels;
-          }
-          return out;
-        };
-        return convert(lindp_root);
-      }
-    }
-    return goo_root;
+    const RelHyperGraph rg = ToRelHyperGraph(graph_);
+    RelDpHypSolver solver(rg);
+    return ToLegacyNode(solver.SolveFallback());
   }
 
  private:
-  [[nodiscard]] std::shared_ptr<DpJoinNode> TryJoin(
-      const std::shared_ptr<DpJoinNode>& lhs,
-      const std::shared_ptr<DpJoinNode>& rhs) const {
-    double combined_sel = 1.0;
-    bool found_edge = false;
-    JoinKind kind = JoinKind::kInner;
-    for (const HyperEdge& e : graph_.edges) {
-      if (graph_.EdgeApplicable(e, lhs->rels, rhs->rels)) {
-        found_edge = true;
-        combined_sel *= std::clamp(e.selectivity, 1e-9, 1.0);
-        if (e.kind != JoinKind::kInner) {
-          kind = e.kind;
-        }
+  [[nodiscard]] static RelHyperGraph ToRelHyperGraph(const HyperGraph& g) {
+    RelHyperGraph rg;
+    rg.num_relations = g.num_relations;
+    rg.base_rows = g.base_rows;
+    rg.edges.reserve(g.edges.size());
+    for (const HyperEdge& e : g.edges) {
+      RelHyperEdge re;
+      re.left = detail::Mask64ToRelBitSet(e.left);
+      re.right = detail::Mask64ToRelBitSet(e.right);
+      re.kind = e.kind;
+      re.selectivity = e.selectivity;
+      re.rules.reserve(e.rules.size());
+      for (const ConflictRule& r : e.rules) {
+        re.rules.push_back(RelConflictRule{
+            .trigger = detail::Mask64ToRelBitSet(r.trigger),
+            .required = detail::Mask64ToRelBitSet(r.required),
+        });
       }
+      rg.edges.push_back(std::move(re));
     }
-    if (!found_edge) {
-      return nullptr;
-    }
-    double out_rows = std::max(1.0, lhs->rows * rhs->rows * combined_sel);
-    if (kind == JoinKind::kLeftOuter) {
-      out_rows = std::max(lhs->rows, out_rows);
-    } else if (kind == JoinKind::kRightOuter) {
-      out_rows = std::max(rhs->rows, out_rows);
-    } else if (kind == JoinKind::kSemi || kind == JoinKind::kAnti) {
-      out_rows = std::min(lhs->rows, out_rows);
-    }
-    const double local_cost =
-        std::min(lhs->rows, rhs->rows) * 1.5 + std::max(lhs->rows, rhs->rows);
-    auto node = std::make_shared<DpJoinNode>();
-    node->rels = lhs->rels | rhs->rels;
-    node->kind = kind;
-    node->rows = out_rows;
-    node->cost = lhs->cost + rhs->cost + local_cost;
-    node->left = lhs;
-    node->right = rhs;
-    return node;
+    return rg;
   }
 
-  void EmitCsg(uint64_t s1) {
-    if (pairs_ >= max_pairs_) {
-      truncated_ = true;
-      return;
-    }
-    const uint64_t min_v = s1 & (~s1 + 1);
-    const uint64_t x = s1 | (min_v - 1);
-    const uint64_t orig_n = graph_.Neighborhood(s1, x);
-    uint64_t n = orig_n;
-    while (n != 0) {
-      if (pairs_ >= max_pairs_) {
-        truncated_ = true;
-        return;
-      }
-      // Highest bit first so subsets are visited cleanly.
-      const unsigned hi_bit = 63U - static_cast<unsigned>(std::countl_zero(n));
-      const uint64_t v = uint64_t{1} << hi_bit;
-      n &= ~v;
-      if (dp_.contains(v)) {
-        EmitCsgCmp(s1, v);
-      }
-      // Moerkotte-Neumann: exclude B_v intersected with N(S1, X), not all
-      // nodes below v (which would miss complements like ({0}, {1, 2}) in
-      // chain 0-2-1).
-      EnumerateCmpRec(s1, v, x | ((v - 1) & orig_n));
-    }
-  }
-
-  void EnumerateCsgRec(uint64_t s1, uint64_t x) {
-    if (pairs_ >= max_pairs_) {
-      truncated_ = true;
-      return;
-    }
-    const uint64_t n = graph_.Neighborhood(s1, x);
-    if (n == 0) return;
-    // Enumerate non-empty subsets of n in ascending (subset-first) order so
-    // every proper subset of s1 | sub is populated before s1 | sub.
-    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
-      if (pairs_ >= max_pairs_) {
-        truncated_ = true;
-        return;
-      }
-      if (dp_.contains(s1 | sub)) {
-        EmitCsg(s1 | sub);
-      }
-    }
-    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
-      if (pairs_ >= max_pairs_) {
-        truncated_ = true;
-        return;
-      }
-      EnumerateCsgRec(s1 | sub, x | n);
-    }
-  }
-
-  void EnumerateCmpRec(uint64_t s1, uint64_t s2, uint64_t x) {
-    if (pairs_ >= max_pairs_) {
-      truncated_ = true;
-      return;
-    }
-    const uint64_t n = graph_.Neighborhood(s2, x);
-    if (n == 0) return;
-    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
-      if (pairs_ >= max_pairs_) {
-        truncated_ = true;
-        return;
-      }
-      if (dp_.contains(s2 | sub)) {
-        EmitCsgCmp(s1, s2 | sub);
-      }
-    }
-    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
-      if (pairs_ >= max_pairs_) {
-        truncated_ = true;
-        return;
-      }
-      EnumerateCmpRec(s1, s2 | sub, x | n);
-    }
-  }
-
-  void EmitCsgCmp(uint64_t s1, uint64_t s2) {
-    ++pairs_;
-    auto it1 = dp_.find(s1);
-    auto it2 = dp_.find(s2);
-    if (it1 == dp_.end() || it2 == dp_.end()) return;
-    // Copy node handles before inserting into dp_, which may rehash and
-    // invalidate it1/it2.
-    const std::shared_ptr<DpJoinNode> n1 = it1->second;
-    const std::shared_ptr<DpJoinNode> n2 = it2->second;
-    const uint64_t merged = s1 | s2;
-    auto consider = [&](const std::shared_ptr<DpJoinNode>& a,
-                        const std::shared_ptr<DpJoinNode>& b) {
-      auto cand = TryJoin(a, b);
-      if (!cand) return;
-      auto& slot = dp_[merged];
-      if (!slot || cand->cost < slot->cost) {
-        slot = std::move(cand);
-      }
-    };
-    consider(n1, n2);
-    consider(n2, n1);
+  [[nodiscard]] static std::shared_ptr<DpJoinNode> ToLegacyNode(
+      const std::shared_ptr<RelDpJoinNode>& node) {
+    if (!node) return nullptr;
+    auto out = std::make_shared<DpJoinNode>();
+    out->rels = detail::RelBitSetToMask64(node->rels);
+    out->rel_idx = node->rel_idx;
+    out->kind = node->kind;
+    out->rows = node->rows;
+    out->cost = node->cost;
+    out->left = ToLegacyNode(node->left);
+    out->right = ToLegacyNode(node->right);
+    return out;
   }
 
   const HyperGraph& graph_;
   size_t max_pairs_{kDefaultMaxPairs};
-  size_t pairs_{0};
-  bool truncated_{false};
-  std::unordered_map<uint64_t, std::shared_ptr<DpJoinNode>> dp_;
 };
 
 }  // namespace tinylamb::join_order
