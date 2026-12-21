@@ -48,6 +48,7 @@
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "index/index.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -656,9 +657,15 @@ TEST(SemiReductionGateTest, MissingStatisticsOnlyMakeTheEstimateCoarser) {
                                        {ColumnName("r", "k")}));
   // A null plan is a hard no rather than a guess.
   EXPECT_FALSE(SemiReductionProfitable(left, key, nullptr, key));
-  // And the per-key domain estimate is 0 for an unknown column, which the
-  // profitability test treats as "no information", never as "infinite".
-  EXPECT_DOUBLE_EQ(JoinKeyDomainEstimate(left, ColumnName("l", "k")), 0.0);
+  // Small ValuesPlan (<= 1024 rows) now collects exact column statistics; an
+  // unmeasured scan or unknown column still reports 0 ("no information").
+  const Schema unmeasured_schema("u", {Column("k", ValueType::kInt64)});
+  const Table unmeasured_table(unmeasured_schema, 1);
+  const Plan unmeasured = std::make_shared<FullScanPlan>(
+      unmeasured_table, TableStatistics(unmeasured_schema));
+  EXPECT_DOUBLE_EQ(JoinKeyDomainEstimate(left, ColumnName("l", "k")), 1.0);
+  EXPECT_DOUBLE_EQ(JoinKeyDomainEstimate(unmeasured, ColumnName("u", "k")),
+                   0.0);
   EXPECT_DOUBLE_EQ(JoinKeyDomainEstimate(left, ColumnName("l", "nope")), 0.0);
   EXPECT_DOUBLE_EQ(JoinKeyDomainEstimate(nullptr, key), 0.0);
 }

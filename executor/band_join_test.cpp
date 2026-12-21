@@ -97,7 +97,7 @@ TEST(BandJoinTest, PlanRuleAddsSortsAndFixedOutputContract) {
       band->IsOrderedBy({ColumnValueExp(ColumnName("l", "x"))}, {true}));
   EXPECT_EQ(band->GetSchema().ColumnCount(), 2U);
   EXPECT_EQ(band->Comparison(), BinaryOperation::kLessThan);
-  EXPECT_EQ(alternatives.front().estimated_rows, 5.0);
+  EXPECT_EQ(alternatives.front().estimated_rows, 3.0);
 
   Plan left_plan = left;
   Plan right_plan = right;

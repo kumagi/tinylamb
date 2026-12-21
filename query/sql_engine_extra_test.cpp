@@ -2457,7 +2457,7 @@ TEST_F(SqlEngineExtraTest,
       << cascades_plan;
   EXPECT_NE(fallback_plan.find("BatchNestedLoopJoin"), std::string::npos)
       << fallback_plan;
-  EXPECT_NE(fallback_plan.find("Estimated rows: rows~9"), std::string::npos)
+  EXPECT_NE(fallback_plan.find("Estimated rows: rows~3"), std::string::npos)
       << fallback_plan;
   EXPECT_NE(fallback_plan.find("Planning Time:"), std::string::npos)
       << fallback_plan;

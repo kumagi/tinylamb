@@ -9512,7 +9512,7 @@ TEST(HighProgramTest, RemovedPredicateRefreshesGroupedDomainsAcrossMaps) {
   EXPECT_EQ(fresh.Instructions()[5].ReduceSpec()->group_domain, 0U);
 
   auto unknown =
-      LambEditor(nodes, {{2, Input("t")->GetStats().ScaleToRows(100)}})
+      LambEditor(nodes, {{2, TableStatistics(schema).ScaleToRows(100)}})
           .Finish();
   ASSERT_SUCCESS(unknown.GetStatus());
   EXPECT_EQ(unknown.Cardinality(5).rows, 2U);
