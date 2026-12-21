@@ -333,7 +333,7 @@ ColumnPlan<T> AnalyzeColumnPlan(const ColumnVector& col, uint32_t row_count,
 bool IsNestedOrHetero(const ColumnVector& col) noexcept {
   const ValueType vt = col.Type();
   if (col.IsHeterogeneous() || vt == ValueType::kArray ||
-      vt == ValueType::kStruct) {
+      vt == ValueType::kStruct || vt == ValueType::kInterval) {
     return true;
   }
   return vt == ValueType::kNumeric &&
@@ -352,8 +352,13 @@ Status ValidateChunkColumns(const DataChunk& chunk) {
         (!col.IsHeterogeneous() &&
          (((vt == ValueType::kVarChar || vt == ValueType::kBytes) &&
            col.StringData().size() != chunk.Size()) ||
-          ((vt == ValueType::kInt64 || vt == ValueType::kDate) &&
+          ((vt == ValueType::kInt64 || vt == ValueType::kDate ||
+            vt == ValueType::kTime) &&
            col.IntegerData().size() != chunk.Size()) ||
+          ((vt == ValueType::kTimestamp || vt == ValueType::kDatetime) &&
+           col.TimestampData().size() != chunk.Size()) ||
+          (vt == ValueType::kInterval && !col.IsConstant() &&
+           col.NestedData().size() != chunk.Size()) ||
           (vt == ValueType::kDouble &&
            col.DoubleData().size() != chunk.Size()) ||
           (vt == ValueType::kNumeric &&
@@ -454,7 +459,8 @@ Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
     ColumnPlan<std::string_view> str_plan;
     ColumnEncoding col_encoding = ColumnEncoding::kFlat;
     if (!use_fallback && row_count >= kMinCompactRows) {
-      if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
+      if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+          vt == ValueType::kTime) {
         const int64_t* vals = col.IntegerData().data();
         int_plan = AnalyzeColumnPlan<int64_t>(
             col, row_count, any_null, allow_for_bp,
@@ -496,7 +502,8 @@ Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
       case ValueType::kNull:
         break;
       case ValueType::kInt64:
-      case ValueType::kDate: {
+      case ValueType::kDate:
+      case ValueType::kTime: {
         const int64_t* vals = col.IntegerData().data();
         if (col_encoding == ColumnEncoding::kConstant) {
           AppendPod(int_plan.constant_val, dst);
@@ -610,24 +617,49 @@ Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
         }
         break;
       }
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime: {
+        const TimestampValue* vals = col.TimestampData().data();
+        const size_t off = dst->size();
+        dst->resize(
+            off + (static_cast<size_t>(row_count) * kTimestampSerializedSize));
+        char* out = dst->data() + off;
+        for (uint32_t r = 0; r < row_count; ++r) {
+          int64_t seconds = 0;
+          int32_t nanos = 0;
+          if (!any_null || !col.IsNull(r)) {
+            if (!vals[r].IsValid()) {
+              return InvalidArg(vt == ValueType::kTimestamp
+                                    ? "out-of-range TIMESTAMP in spill input"
+                                    : "out-of-range DATETIME in spill input");
+            }
+            seconds = vals[r].seconds;
+            nanos = vals[r].nanos;
+          }
+          std::memcpy(out, &seconds, sizeof(seconds));
+          std::memcpy(out + sizeof(seconds), &nanos, sizeof(nanos));
+          out += kTimestampSerializedSize;
+        }
+        break;
+      }
       case ValueType::kArray:
       case ValueType::kStruct:
-        break;
-      case ValueType::kTimestamp:
-      case ValueType::kDatetime:
-      case ValueType::kTime:
       case ValueType::kInterval:
-        return StatusError(
-            StatusCode::kNotImplemented,
-            "native temporal DataChunk encoding not yet implemented");
+        break;
     }
   }
   return Status::kSuccess;
 }
 
-Status ValidateDateRange(int64_t days) {
-  if (Value::DateFromDays(days).DateDays() != days) {
-    return Corrupt("out-of-range DATE in DataChunk frame");
+Status ValidateIntLikeRange(ValueType vt, int64_t val) {
+  if (vt == ValueType::kDate) {
+    if (Value::DateFromDays(val).DateDays() != val) {
+      return Corrupt("out-of-range DATE in DataChunk frame");
+    }
+  } else if (vt == ValueType::kTime) {
+    if (!IsValidTimeNanos(val)) {
+      return Corrupt("out-of-range TIME in DataChunk frame");
+    }
   }
   return Status::kSuccess;
 }
@@ -760,8 +792,9 @@ Status DecodeForBitPackedInts(std::string_view* src, uint32_t row_count,
       }
     }
     const auto val = static_cast<int64_t>(base_u + delta);
-    if (vt == ValueType::kDate && (nulls_ptr == nullptr || nulls_ptr[r] == 0)) {
-      RETURN_IF_FAIL(ValidateDateRange(val));
+    if ((vt == ValueType::kDate || vt == ValueType::kTime) &&
+        (nulls_ptr == nullptr || nulls_ptr[r] == 0)) {
+      RETURN_IF_FAIL(ValidateIntLikeRange(vt, val));
     }
     (*out)[r] = val;
   }
@@ -835,13 +868,14 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
   std::vector<int64_t> ints_scratch;
   std::vector<double> doubles_scratch;
   std::vector<Decimal128Bits> dec128_scratch;
+  std::vector<TimestampValue> ts_scratch;
   std::vector<std::string_view> sv_scratch;
 
   for (uint32_t c = 0; c < col_count; ++c) {
     uint8_t raw_type = 0, flags = 0;
     RETURN_IF_FAIL(ReadPod(src, &raw_type));
     RETURN_IF_FAIL(ReadPod(src, &flags));
-    if (raw_type > static_cast<uint8_t>(ValueType::kNumeric)) {
+    if (raw_type > static_cast<uint8_t>(kMaxValueType)) {
       return Corrupt("invalid ValueType in DataChunk frame");
     }
     const auto vt = static_cast<ValueType>(raw_type);
@@ -854,7 +888,8 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
     if (col_encoding != ColumnEncoding::kFlat &&
         (use_fallback || row_count == 0 ||
          (vt != ValueType::kInt64 && vt != ValueType::kDate &&
-          vt != ValueType::kVarChar && vt != ValueType::kBytes))) {
+          vt != ValueType::kTime && vt != ValueType::kVarChar &&
+          vt != ValueType::kBytes))) {
       return Corrupt("invalid compact column encoding in DataChunk frame");
     }
 
@@ -865,6 +900,12 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
         static_cast<Collation>((flags >> kCollationShift) & kCollationMask);
     if (collation > Collation::kCaseInsensitive) {
       return Corrupt("invalid collation in DataChunk frame");
+    }
+    if (!is_hetero &&
+        (vt == ValueType::kTimestamp || vt == ValueType::kDatetime ||
+         vt == ValueType::kTime || vt == ValueType::kInterval) &&
+        (is_unsigned || collation != Collation::kNone)) {
+      return Corrupt("invalid flags on temporal column in DataChunk frame");
     }
     if (is_hetero) {
       col.SetAllowHeterogeneous(true);
@@ -916,12 +957,15 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
         col.AppendNullBatch(row_count, zm);
         break;
       case ValueType::kInt64:
-      case ValueType::kDate: {
+      case ValueType::kDate:
+      case ValueType::kTime: {
+        const bool check_range =
+            vt == ValueType::kDate || vt == ValueType::kTime;
         if (col_encoding == ColumnEncoding::kConstant) {
           int64_t val = 0;
           RETURN_IF_FAIL(ReadPod(src, &val));
-          if (vt == ValueType::kDate) {
-            RETURN_IF_FAIL(ValidateDateRange(val));
+          if (check_range) {
+            RETURN_IF_FAIL(ValidateIntLikeRange(vt, val));
           }
           ints_scratch.assign(row_count, val);
         } else if (col_encoding == ColumnEncoding::kDictionary) {
@@ -937,9 +981,9 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
                 }
                 std::memcpy(dict->data(), src->data(), dict_bytes);
                 src->remove_prefix(dict_bytes);
-                if (vt == ValueType::kDate) {
+                if (check_range) {
                   for (uint16_t i = 0; i < dict_size; ++i) {
-                    RETURN_IF_FAIL(ValidateDateRange((*dict)[i]));
+                    RETURN_IF_FAIL(ValidateIntLikeRange(vt, (*dict)[i]));
                   }
                 }
                 return Status::kSuccess;
@@ -958,8 +1002,8 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
                 &ints_scratch,
                 [&](int64_t* val) -> Status {
                   RETURN_IF_FAIL(ReadPod(src, val));
-                  return vt == ValueType::kDate ? ValidateDateRange(*val)
-                                                : Status::kSuccess;
+                  return check_range ? ValidateIntLikeRange(vt, *val)
+                                     : Status::kSuccess;
                 },
                 "truncated RLE integer column in DataChunk frame"));
           }
@@ -967,10 +1011,10 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
           RETURN_IF_FAIL(
               ReadRawPodArray(src, row_count, &ints_scratch,
                               "truncated integer column in DataChunk frame"));
-          if (vt == ValueType::kDate) {
+          if (check_range) {
             for (uint32_t r = 0; r < row_count; ++r) {
               if (nulls_ptr == nullptr || nulls_ptr[r] == 0) {
-                RETURN_IF_FAIL(ValidateDateRange(ints_scratch[r]));
+                RETURN_IF_FAIL(ValidateIntLikeRange(vt, ints_scratch[r]));
               }
             }
           }
@@ -1089,14 +1133,43 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
         }
         break;
       }
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime: {
+        const size_t bytes =
+            static_cast<size_t>(row_count) * kTimestampSerializedSize;
+        if (src->size() < bytes) {
+          return Corrupt("truncated temporal column in DataChunk frame");
+        }
+        ts_scratch.resize(row_count);
+        const char* in = src->data();
+        for (uint32_t r = 0; r < row_count; ++r) {
+          if (nulls_ptr != nullptr && nulls_ptr[r] != 0) {
+            ts_scratch[r] = TimestampValue{};
+          } else {
+            int64_t seconds = 0;
+            int32_t nanos = 0;
+            std::memcpy(&seconds, in, sizeof(seconds));
+            std::memcpy(&nanos, in + sizeof(seconds), sizeof(nanos));
+            const TimestampValue ts{
+                .seconds = seconds, .nanos = nanos, .reserved = 0};
+            if (!ts.IsValid()) {
+              return Corrupt(vt == ValueType::kTimestamp
+                                 ? "out-of-range TIMESTAMP in DataChunk frame"
+                                 : "out-of-range DATETIME in DataChunk frame");
+            }
+            ts_scratch[r] = ts;
+          }
+          in += kTimestampSerializedSize;
+        }
+        src->remove_prefix(bytes);
+        col.AppendTimestampBatch(vt, ts_scratch.data(), nulls_ptr, row_count,
+                                 zm);
+        break;
+      }
       case ValueType::kArray:
       case ValueType::kStruct:
-        return Corrupt("unexpected non-fallback nested column");
-      case ValueType::kTimestamp:
-      case ValueType::kDatetime:
-      case ValueType::kTime:
       case ValueType::kInterval:
-        return Corrupt("unexpected non-fallback temporal column");
+        return Corrupt("unexpected non-fallback nested column");
     }
   }
 
@@ -1130,9 +1203,6 @@ size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
       case ValueType::kDatetime:
         bytes += kTimestampSerializedSize;
         break;
-      case ValueType::kInterval:
-        bytes += kIntervalSerializedSize;
-        break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
         bytes += 4 + (col.IsNull(r) ? 0 : col.StringViewAt(r).size());
@@ -1145,6 +1215,7 @@ size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
       case ValueType::kNull:
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kInterval:
         break;
     }
   }
@@ -1251,6 +1322,9 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
         total += EstimateValueMemoryBytes(col.NestedData().front());
       else if (col.GetDecimalLayout() == DecimalLayout::kDec128)
         total += sizeof(Decimal128Bits);
+      else if (col.Type() == ValueType::kTimestamp ||
+               col.Type() == ValueType::kDatetime)
+        total += sizeof(TimestampValue);
       else if (col.Type() == ValueType::kVarChar ||
                col.Type() == ValueType::kBytes)
         total += sizeof(StringSlice) + col.StringViewAt(0).size();
@@ -1290,11 +1364,6 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
       case ValueType::kDatetime:
         total += col.TimestampData().size() * sizeof(TimestampValue);
         break;
-      case ValueType::kInterval:
-        for (const Value& v : col.NestedData()) {
-          total += EstimateValueMemoryBytes(v);
-        }
-        break;
       case ValueType::kDouble:
         total += col.DoubleData().size() * sizeof(double);
         break;
@@ -1312,6 +1381,7 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
       case ValueType::kNull:
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kInterval:
         break;
     }
   }

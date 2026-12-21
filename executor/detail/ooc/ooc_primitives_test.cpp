@@ -3497,5 +3497,217 @@ TEST(TupleRowLayoutTest, PackedDecimal64And128WidthKeysAndAtomicReject) {
   EXPECT_EQ(tail.ColumnAt(1).NumericAt(1), twelve_half_s2);
 }
 
+TEST(ChunkCodecTest, NativeTemporalRoundTripEncodingsAndValidation) {
+  const Schema schema(
+      "t",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval)});
+  const TimestampValue ts_min{
+      .seconds = kTimestampMinSeconds, .nanos = 0, .reserved = 0};
+  const TimestampValue ts_pre{
+      .seconds = -1, .nanos = 999'999'999, .reserved = 0};
+  const TimestampValue ts_max{
+      .seconds = kTimestampMaxSeconds, .nanos = 999'999'999, .reserved = 0};
+  const IntervalValue iv_neg{.months = -14, .days = -3, .nanos = -123'456'789};
+  const IntervalValue iv_big{
+      .months = 12000, .days = 400, .nanos = 86'400'000'000'001LL};
+
+  DataChunk src(schema, 6);
+  src.Append(
+      Row({Value::Timestamp(ts_min), Value::Datetime(ts_pre),
+           Value::TimeFromNanos(kTimeMinNanos), Value::Interval(iv_neg)}),
+      RowPosition(1, 0));
+  src.Append(Row({Value(), Value(), Value(), Value()}), RowPosition(1, 1));
+  src.Append(Row({Value::Timestamp(ts_pre), Value::Datetime(ts_max),
+                  Value::TimeFromNanos(3'600'000'000'000LL + 42),
+                  Value::Interval(IntervalValue{})}),
+             RowPosition(1, 2));
+  src.Append(
+      Row({Value::Timestamp(ts_max), Value::Datetime(ts_min),
+           Value::TimeFromNanos(kTimeMaxNanos), Value::Interval(iv_big)}),
+      RowPosition(1, 3));
+  src.Append(Row({Value::Timestamp(TimestampValue{}), Value(),
+                  Value::TimeFromNanos(1'000'000'000LL), Value()}),
+             RowPosition(1, 4));
+  src.Append(Row({Value(), Value::Datetime(TimestampValue{1700000000, 500, 0}),
+                  Value(), Value::Interval(iv_neg)}),
+             RowPosition(1, 5));
+
+  std::string wire;
+  ASSERT_SUCCESS(EncodeDataChunk(src, &wire));
+  DataChunk decoded;
+  std::string_view sv(wire);
+  ASSERT_SUCCESS(DecodeDataChunk(&sv, &decoded, {.populate_zone_maps = true}));
+  EXPECT_TRUE(sv.empty());
+  ASSERT_EQ(decoded.Size(), src.Size());
+  ASSERT_EQ(decoded.ColumnCount(), 4U);
+  for (size_t c = 0; c < 4; ++c) {
+    EXPECT_EQ(decoded.ColumnAt(c).Type(), schema.GetColumn(c).Type());
+    EXPECT_FALSE(decoded.ColumnAt(c).IsHeterogeneous());
+  }
+  for (size_t r = 0; r < src.Size(); ++r) {
+    EXPECT_EQ(decoded.RowAt(r), src.RowAt(r));
+    EXPECT_EQ(decoded.PositionAt(r), src.PositionAt(r));
+    if (!decoded.ColumnAt(0).IsNull(r)) {
+      EXPECT_EQ(decoded.ColumnAt(0).TimestampAt(r).reserved, 0U);
+    }
+    if (!decoded.ColumnAt(1).IsNull(r)) {
+      EXPECT_EQ(decoded.ColumnAt(1).TimestampAt(r).reserved, 0U);
+    }
+  }
+
+  // Empty chunk, constant-vector sizing (without expanding), and constant
+  // round-trip across all 4 native temporal types.
+  DataChunk empty(schema, 0);
+  std::string empty_wire;
+  ASSERT_SUCCESS(EncodeDataChunk(empty, &empty_wire));
+  DataChunk empty_out;
+  std::string_view empty_sv(empty_wire);
+  ASSERT_SUCCESS(DecodeDataChunk(&empty_sv, &empty_out));
+  EXPECT_EQ(empty_out.Size(), 0U);
+  ASSERT_EQ(empty_out.ColumnCount(), 4U);
+  for (size_t c = 0; c < 4; ++c) {
+    EXPECT_EQ(empty_out.ColumnAt(c).Type(), schema.GetColumn(c).Type());
+  }
+
+  const Value iv_val = Value::Interval(iv_big);
+  std::vector<ColumnVector> const_cols;
+  const_cols.emplace_back(ValueType::kTimestamp, 0);
+  const_cols[0].SetConstant(Value::Timestamp(ts_pre), 32);
+  const_cols.emplace_back(ValueType::kDatetime, 0);
+  const_cols[1].SetConstant(Value::Datetime(ts_max), 32);
+  const_cols.emplace_back(ValueType::kTime, 0);
+  const_cols[2].SetConstant(Value::TimeFromNanos(12345), 32);
+  const_cols.emplace_back(ValueType::kInterval, 0);
+  const_cols[3].SetConstant(iv_val, 32);
+  DataChunk const_chunk;
+  const_chunk.AdoptColumns(std::move(const_cols), 32);
+  const size_t expected_const_bytes =
+      sizeof(DataChunk) + 32 * sizeof(RowPosition) + 4 * sizeof(ColumnVector) +
+      2 * sizeof(TimestampValue) + sizeof(int64_t) +
+      EstimateValueMemoryBytes(iv_val);
+  EXPECT_EQ(EstimateChunkMemoryBytes(const_chunk), expected_const_bytes);
+  for (size_t c = 0; c < 4; ++c) {
+    EXPECT_TRUE(const_chunk.ColumnAt(c).IsConstant());
+  }
+  std::string const_wire;
+  ASSERT_SUCCESS(EncodeDataChunk(const_chunk, &const_wire));
+  DataChunk const_out;
+  std::string_view const_sv(const_wire);
+  ASSERT_SUCCESS(DecodeDataChunk(&const_sv, &const_out));
+  ASSERT_EQ(const_out.Size(), 32U);
+  for (size_t r = 0; r < 32; ++r) {
+    EXPECT_EQ(const_out.RowAt(r), const_chunk.RowAt(r));
+  }
+
+  // Exercise kTime compact encodings: FOR bit-packing, RLE, and dictionary.
+  const Schema tm_schema("tm", {Column("tm", ValueType::kTime)});
+  auto check_time_roundtrip = [&](const std::vector<std::optional<int64_t>>& vs,
+                                  bool expect_smaller_than_flat) {
+    DataChunk ch(tm_schema, vs.size());
+    for (const auto& v : vs) {
+      ch.Append(Row({v ? Value::TimeFromNanos(*v) : Value()}));
+    }
+    std::string buf;
+    ASSERT_SUCCESS(EncodeDataChunk(ch, &buf));
+    if (expect_smaller_than_flat) {
+      EXPECT_LT(buf.size(), vs.size() * sizeof(int64_t));
+    }
+    DataChunk out;
+    std::string_view view(buf);
+    ASSERT_SUCCESS(DecodeDataChunk(&view, &out));
+    ASSERT_EQ(out.Size(), vs.size());
+    for (size_t i = 0; i < vs.size(); ++i) {
+      EXPECT_EQ(out.RowAt(i), ch.RowAt(i));
+    }
+  };
+  std::vector<std::optional<int64_t>> for_vals(64);
+  for (size_t i = 0; i < 64; ++i) {
+    if (i % 11 != 0) for_vals[i] = 10'000'000'000LL + static_cast<int64_t>(i);
+  }
+  check_time_roundtrip(for_vals, true);
+  std::vector<std::optional<int64_t>> rle_vals(64);
+  for (size_t i = 0; i < 64; ++i) {
+    if (i % 17 != 0) rle_vals[i] = (i < 32) ? 0 : kTimeMaxNanos;
+  }
+  check_time_roundtrip(rle_vals, true);
+  std::vector<std::optional<int64_t>> dict_vals(64);
+  for (size_t i = 0; i < 64; ++i) {
+    if (i % 13 != 0) dict_vals[i] = (i % 3) * (kTimeMaxNanos / 3);
+  }
+  check_time_roundtrip(dict_vals, true);
+
+  // SpillSegmentWriter/Reader frame splitting with tight max_frame_bytes.
+  SpillStore store;
+  SpillSegmentWriter writer(&store, 4096);
+  ASSERT_SUCCESS(WriteDataChunk(&writer, src, nullptr, 128));
+  ASSIGN_OR_ASSERT_FAIL(SpillSegmentId, seg_id, writer.Finish());
+  SpillSegmentReader reader(&store, seg_id, 4096);
+  std::vector<Row> spilled;
+  DataChunk frame;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, ReadDataChunk(&reader, &frame));
+    if (!got) break;
+    for (size_t r = 0; r < frame.Size(); ++r) spilled.push_back(frame.RowAt(r));
+  }
+  ASSERT_EQ(spilled.size(), src.Size());
+  for (size_t r = 0; r < src.Size(); ++r) {
+    EXPECT_EQ(spilled[r], src.RowAt(r));
+  }
+
+  // Fail-closed corruption checks: OOB TIME, OOB TIMESTAMP/DATETIME nanos and
+  // seconds, invalid flags, non-fallback INTERVAL, and ValueType > max.
+  auto make_single_col_frame = [](uint8_t raw_type, uint8_t flags,
+                                  std::string_view payload) {
+    std::string f;
+    const uint32_t rows = 1, cols = 1;
+    const uint8_t has_pos = 0;
+    f.append(reinterpret_cast<const char*>(&rows), sizeof(rows));
+    f.append(reinterpret_cast<const char*>(&cols), sizeof(cols));
+    f.push_back(static_cast<char>(has_pos));
+    f.push_back(static_cast<char>(raw_type));
+    f.push_back(static_cast<char>(flags));
+    f.append(payload);
+    return f;
+  };
+  auto expect_corrupt = [](const std::string& f) {
+    DataChunk out;
+    std::string_view view(f);
+    EXPECT_EQ(DecodeDataChunk(&view, &out).GetCode(), StatusCode::kCorrupt);
+  };
+  const int64_t bad_time_neg = -1;
+  const int64_t bad_time_hi = kTimeMaxNanos + 1;
+  expect_corrupt(make_single_col_frame(
+      static_cast<uint8_t>(ValueType::kTime), 0,
+      {reinterpret_cast<const char*>(&bad_time_neg), sizeof(bad_time_neg)}));
+  expect_corrupt(make_single_col_frame(
+      static_cast<uint8_t>(ValueType::kTime), 0,
+      {reinterpret_cast<const char*>(&bad_time_hi), sizeof(bad_time_hi)}));
+  auto pack_ts = [](int64_t sec, int32_t ns) {
+    std::string p(kTimestampSerializedSize, '\0');
+    std::memcpy(p.data(), &sec, sizeof(sec));
+    std::memcpy(p.data() + sizeof(sec), &ns, sizeof(ns));
+    return p;
+  };
+  expect_corrupt(make_single_col_frame(
+      static_cast<uint8_t>(ValueType::kTimestamp), 0, pack_ts(0, -1)));
+  expect_corrupt(
+      make_single_col_frame(static_cast<uint8_t>(ValueType::kDatetime), 0,
+                            pack_ts(0, kNanosPerSecond)));
+  expect_corrupt(
+      make_single_col_frame(static_cast<uint8_t>(ValueType::kTimestamp), 0,
+                            pack_ts(kTimestampMaxSeconds + 1, 0)));
+  expect_corrupt(make_single_col_frame(
+      static_cast<uint8_t>(ValueType::kTimestamp), 0, "short"));
+  expect_corrupt(make_single_col_frame(
+      static_cast<uint8_t>(ValueType::kTimestamp), 1U, pack_ts(0, 0)));
+  expect_corrupt(make_single_col_frame(
+      static_cast<uint8_t>(ValueType::kDatetime), 1U << 5, pack_ts(0, 0)));
+  expect_corrupt(make_single_col_frame(
+      static_cast<uint8_t>(ValueType::kInterval), 0, std::string(24, '\0')));
+  expect_corrupt(
+      make_single_col_frame(static_cast<uint8_t>(kMaxValueType) + 1U, 0, ""));
+}
+
 }  // namespace
 }  // namespace tinylamb
