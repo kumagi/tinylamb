@@ -2742,27 +2742,6 @@ TEST(JitTest, ProbeRejectsInvalidLayoutsBeforeCacheLookup) {
   }
 }
 
-TEST(JitTest, GroupProbeChecksHashNullsAndEveryKeyWord) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const JitProbe probe({LowProbe::Layout::kGroupId, 3});
-  ASSERT_TRUE(probe);
-  const uint32_t heads[] = {2, 1, 0, UINT32_MAX};
-  const uint64_t hashes[] = {4, 4, 8};
-  const uint16_t nulls[] = {0, 1, 0};
-  const int64_t keys[] = {7, 8, 9, 7, 8, 9, 7, 8, 9};
-  int64_t needle[] = {7, 8, 9};
-  auto find = [&] {
-    return probe.Bucket(heads, 3, 4, keys, needle, hashes, nulls, 0);
-  };
-
-  EXPECT_EQ(find(), 2U);
-  for (auto& part : needle) {
-    ++part;
-    EXPECT_EQ(find(), 3U);
-    --part;
-  }
-}
-
 TEST(JitTest, BatchProbeUsesPhysicalRowMappingAndBase) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   JitProbe probe({LowProbe::Layout::kInline, 1});
@@ -2776,47 +2755,6 @@ TEST(JitTest, BatchProbeUsesPhysicalRowMappingAndBase) {
   EXPECT_EQ(out[0], 11U);
   EXPECT_EQ(out[1], SIZE_MAX);
   EXPECT_EQ(out[2], 11U);
-}
-
-TEST(JitTest, HashLinkHonorsPartitionBoundaryAndDuplicateChain) {
-  using Result = LowProbe::InsertResult;
-  for (bool native : {false, true}) {
-    const auto probe =
-        native ? JitProbe({LowProbe::Layout::kInline, 1}) : JitProbe{};
-    size_t heads[] = {SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
-    int64_t keys[4]{};
-    LowProbe::Entry entries[3]{};
-
-    ASSERT_EQ(probe.Link(heads, 3, keys, entries, 0, 9, 3, 22, 4),
-              Result::kNew);
-    ASSERT_EQ(probe.Link(heads, 3, keys, entries, 1, 11, 3, 22, 4),
-              Result::kExisting);
-    ASSERT_EQ(probe.Link(heads, 3, keys, entries, 2, 12, 3, 23, 4),
-              Result::kOverflow);
-
-    EXPECT_EQ(heads[0], SIZE_MAX);
-    EXPECT_EQ(heads[3], 1U);
-    EXPECT_EQ(entries[1].next, 0U);
-    EXPECT_EQ(entries[0].next, SIZE_MAX);
-    EXPECT_EQ(entries[2].row, 0U);
-    ASSERT_EQ(probe.Link(heads, 3, keys, entries, 2, 12, 3, 23), Result::kNew);
-    EXPECT_EQ(heads[0], 2U);
-    EXPECT_EQ(keys[0], 23);
-    EXPECT_EQ(entries[2].row, 12U);
-  }
-}
-
-TEST(JitTest, ByteProbeUsesLengthAndEmbeddedZeros) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  JitProbe probe({LowProbe::Layout::kBytes, 1});
-  ASSERT_TRUE(probe);
-  const size_t heads[] = {1, 2, SIZE_MAX, 0};
-  const LowProbe::Slice spans[] = {{3, 3}, {6, 0}, {0, 0}, {0, 3}};
-  const char arena[] = "a\0ba\0c";
-
-  EXPECT_EQ(probe.ByteBucket(heads, 3, 3, spans, arena, {arena + 3, 3}), 0U);
-  EXPECT_EQ(probe.ByteBucket(heads, 3, 3, spans, arena, {}), 1U);
-  EXPECT_EQ(probe.ByteBucket(heads, 3, 3, spans, arena, "a"), 2U);
 }
 
 TEST(JitTest, JitRowThresholdEnvRejectsNegativeLeadingSpaceAndOverflow) {
@@ -3664,16 +3602,10 @@ TEST(JitTest, DisableEnvFlagsTreatFalsyZeroAsEnabled) {
 TEST(JitTest, FullProbeStopsAfterOneCycleWithoutWriting) {
   size_t heads[] = {0, 1};
   int64_t keys[] = {11, 22};
-  LowProbe::Entry entries[3]{};
   const int64_t miss = 33;
   const JitProbe compiled({LowProbe::Layout::kInline, 1});
 
-  EXPECT_EQ(compiled.Link(heads, 1, keys, entries, 2, 7, 1, miss, 0),
-            LowProbe::InsertResult::kOverflow);
-  EXPECT_EQ(JitProbe().Link(heads, 1, keys, entries, 2, 7, 1, miss, 0),
-            LowProbe::InsertResult::kOverflow);
   if (compiled) {
-    EXPECT_EQ(compiled.Bucket(heads, 1, 1, keys, &miss), SIZE_MAX);
     size_t out = 0;
     ASSERT_TRUE(
         compiled.FindBatch(heads, 1, keys, &miss, nullptr, 0, 0, 1, &out));
@@ -3681,29 +3613,6 @@ TEST(JitTest, FullProbeStopsAfterOneCycleWithoutWriting) {
   }
   EXPECT_EQ(heads[0], 0U);
   EXPECT_EQ(heads[1], 1U);
-}
-
-TEST(JitTest, HashProbeWrapsAndResolvesNullAndKeyCollisions) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const JitProbe direct({LowProbe::Layout::kInline, 1});
-  const JitProbe indirect({LowProbe::Layout::kGroupId, 2});
-  ASSERT_TRUE(direct);
-  ASSERT_TRUE(indirect);
-  const uint64_t heads[] = {1, UINT64_MAX, UINT64_MAX, 0};
-  const int64_t keys[] = {22, 0, 0, 11};
-  const int64_t hit = 22, miss = 33;
-  const uint32_t ids[] = {1, 2, UINT32_MAX, 0};
-  const int64_t tuples[] = {0, 1, 0, 3, 0, 3};
-  const uint64_t hashes[] = {3, 3, 3};
-  uint16_t nulls[] = {1, 0, 1};
-
-  EXPECT_EQ(direct.Bucket(heads, 3, 3, keys, &hit), 0U);
-  EXPECT_EQ(direct.Bucket(heads, 3, 3, keys, &miss), 1U);
-  EXPECT_EQ(indirect.Bucket(ids, 3, 3, tuples, tuples + 4, hashes, nulls, 1),
-            1U);
-  nulls[2] = 0;
-  EXPECT_EQ(indirect.Bucket(ids, 3, 3, tuples, tuples + 4, hashes, nulls, 1),
-            2U);
 }
 
 TEST(JitTest, WeightedRowsComposeSelectionAndCommitWholeRuns) {
@@ -4930,17 +4839,6 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
       }
       EXPECT_NE(bp[8].find("noalias"), std::string::npos) << bp[8];
       EXPECT_NE(bp[8].find("writeonly"), std::string::npos) << bp[8];
-
-      const auto link_pre = ExtractIrFunction(pr_pre[i], "tinylamb_link");
-      const auto lp = ExtractIrParams(link_pre.substr(0, link_pre.find('\n')));
-      ASSERT_EQ(lp.size(), 9U);
-      EXPECT_NE(lp[0].find("noalias"), std::string::npos) << lp[0];
-      EXPECT_EQ(lp[0].find("writeonly"), std::string::npos) << lp[0];
-      EXPECT_NE(lp[2].find("noalias"), std::string::npos) << lp[2];
-      EXPECT_EQ(lp[2].find("writeonly"), std::string::npos) << lp[2];
-      EXPECT_NE(lp[3].find("noalias"), std::string::npos) << lp[3];
-      EXPECT_NE(lp[3].find("writeonly"), std::string::npos) << lp[3];
-      EXPECT_NE(lp[7].find("readonly"), std::string::npos) << lp[7];
     }
   }
   EXPECT_TRUE(saw_batch);
@@ -5187,12 +5085,26 @@ TEST(JitTest, Step0ArenaStageStopsBeforeLaterOomAndRewindsDirtyLanes) {
   }
 }
 
-TEST(JitTest, Step0ProbeBatchPrefetchAndWideByteCompareBoundaries) {
+TEST(JitTest, Step0ProbeBatchPrefetchBoundaries) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const JitProbe int_probe({LowProbe::Layout::kInline, 1});
-  const JitProbe byte_probe({LowProbe::Layout::kBytes, 1});
   ASSERT_TRUE(int_probe);
-  ASSERT_TRUE(byte_probe);
+
+  auto link_key = [](std::vector<size_t>& heads, size_t mask,
+                     std::vector<int64_t>& keys,
+                     std::vector<LowProbe::Entry>& entries, size_t entry,
+                     size_t row, uint64_t hash, int64_t key) {
+    const size_t start = hash & mask;
+    size_t pos = start;
+    while (heads[pos] != SIZE_MAX && keys[pos] != key) {
+      pos = (pos + 1) & mask;
+      ASSERT_NE(pos, start);
+    }
+    const size_t head = heads[pos];
+    keys[pos] = key;
+    entries[entry] = {row, head};
+    heads[pos] = entry;
+  };
 
   for (size_t mask : {size_t{15}, size_t{4095}}) {
     const size_t cap = mask + 1;
@@ -5201,9 +5113,8 @@ TEST(JitTest, Step0ProbeBatchPrefetchAndWideByteCompareBoundaries) {
     std::vector<LowProbe::Entry> entries(cap / 2);
     for (size_t e = 0; e < entries.size(); ++e) {
       const int64_t k = static_cast<int64_t>(e * 7 - 100);
-      ASSERT_NE(int_probe.Link(heads.data(), mask, keys.data(), entries.data(),
-                               e, e, MixJoinHash(static_cast<uint64_t>(k)), k),
-                LowProbe::InsertResult::kOverflow);
+      link_key(heads, mask, keys, entries, e, e,
+               MixJoinHash(static_cast<uint64_t>(k)), k);
     }
     auto expected_head = [&](int64_t k) -> size_t {
       const size_t start = MixJoinHash(static_cast<uint64_t>(k)) & mask;
@@ -5260,44 +5171,6 @@ TEST(JitTest, Step0ProbeBatchPrefetchAndWideByteCompareBoundaries) {
                                     misses.data(), nullptr, 0, 0, 17,
                                     out.data()));
     for (size_t v : out) EXPECT_EQ(v, SIZE_MAX);
-  }
-
-  // Exact-sized buffers for every wide compare_bytes length class (0, 1..3,
-  // 4..7, 8, 8k+r), including nullptr for length 0 and every single-byte flip.
-  const size_t b_heads[] = {0, SIZE_MAX};
-  const LowProbe::Slice empty_spans[] = {{0, 0}, {0, 0}};
-  EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, empty_spans, nullptr, {}), 0U);
-  EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, empty_spans, nullptr, "x"),
-            1U);
-
-  for (size_t len :
-       {size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5}, size_t{6},
-        size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17},
-        size_t{31}, size_t{32}, size_t{63}, size_t{64}, size_t{65}}) {
-    std::vector<char> arena(len + 1);
-    arena[0] = '!';
-    for (size_t i = 0; i < len; ++i) {
-      arena[1 + i] = static_cast<char>((i * 37) & 0xff);
-    }
-    const LowProbe::Slice spans[] = {{1, len}, {0, 0}};
-    std::vector<char> needle(arena.begin() + 1, arena.end());
-
-    EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, spans, arena.data(),
-                                    {needle.data(), len}),
-              0U)
-        << "len=" << len;
-    EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, spans, arena.data(),
-                                    {needle.data(), len - 1}),
-              1U)
-        << "len=" << len;
-    for (size_t pos = 0; pos < len; ++pos) {
-      needle[pos] ^= 1;
-      EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, spans, arena.data(),
-                                      {needle.data(), len}),
-                1U)
-          << "len=" << len << " pos=" << pos;
-      needle[pos] ^= 1;
-    }
   }
 }
 
@@ -6074,42 +5947,31 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
     }
   }
 
-  // Probe (incl. mask=4095 prefetch path and aliased needle==keys) & GroupAgg.
+  // Probe (incl. mask=4095 prefetch path) & GroupAgg.
   constexpr size_t kBucketMask = 4095;
   std::vector<int64_t> probe_col(64);
   for (size_t i = 0; i < probe_col.size(); ++i) {
     probe_col[i] = static_cast<int64_t>(i * 17 - 100);
   }
   std::array<std::vector<size_t>, 3> found;
-  const std::string arena = "alpha_beta_gamma_delta";
-  const LowProbe::Slice slices[] = {{0, arena.size()}};
-  const size_t byte_heads[] = {0, SIZE_MAX};
   for (size_t t = 0; t < kTiers.size(); ++t) {
     std::vector<size_t> heads(kBucketMask + 1, SIZE_MAX);
     std::vector<int64_t> keys(kBucketMask + 1, 0);
     std::vector<LowProbe::Entry> entries(32);
     for (size_t i = 0; i < 32; ++i) {
       const int64_t k = probe_col[i * 2];
-      EXPECT_EQ(bundles[t].probe_inline1.Link(heads.data(), kBucketMask,
-                                              keys.data(), entries.data(), i,
-                                              i + 10, MixProbeKey(k), k),
-                LowProbe::InsertResult::kNew);
+      size_t pos = MixProbeKey(k) & kBucketMask;
+      while (heads[pos] != SIZE_MAX && keys[pos] != k) {
+        pos = (pos + 1) & kBucketMask;
+      }
+      keys[pos] = k;
+      entries[i] = {i + 10, heads[pos]};
+      heads[pos] = i;
     }
     found[t].assign(probe_col.size(), 0);
     ASSERT_TRUE(bundles[t].probe_inline1.FindBatch(
         heads.data(), kBucketMask, keys.data(), probe_col.data(), nullptr, 0, 0,
         probe_col.size(), found[t].data()));
-    const size_t slot0 = MixProbeKey(probe_col[0]) & kBucketMask;
-    EXPECT_NE(bundles[t].probe_inline1.Bucket(heads.data(), kBucketMask,
-                                              MixProbeKey(keys[slot0]),
-                                              keys.data(), &keys[slot0]),
-              SIZE_MAX);
-    EXPECT_EQ(bundles[t].probe_bytes.ByteBucket(byte_heads, 1, 0, slices,
-                                                arena.data(), arena),
-              0U);
-    EXPECT_EQ(bundles[t].probe_bytes.ByteBucket(byte_heads, 1, 0, slices,
-                                                arena.data(), "nope"),
-              1U);
 
     if (ExactF64Sum::CanUseTwoSum()) {
       const uint32_t gids[] = {0, 0, 0};
@@ -6329,10 +6191,9 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
             expected_violations);
 
-  // JitProbe::{FindBatch, Link}.
+  // JitProbe::FindBatch.
   std::array<size_t, 4> heads{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
   std::array<int64_t, 4> keys{0, 0, 0, 0};
-  std::array<LowProbe::Entry, 4> entries{};
   std::array<int64_t, 8> pcol{1, 2, 3, 4, 5, 6, 7, 8};
   alignas(8) std::array<uint32_t, 4> psel{0, 1, 2, 3};
   expect_violation(
@@ -6366,34 +6227,6 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   EXPECT_TRUE(probe.FindBatch(heads.data(), 3, keys.data(), pcol.data(),
                               nullptr, 0, 4, 2,
                               reinterpret_cast<size_t*>(pcol.data())));
-  expect_violation(
-      [&] {
-        EXPECT_EQ(probe.Link(heads.data(), 3,
-                             reinterpret_cast<int64_t*>(heads.data()),
-                             entries.data(), 0, 1, 0, 42),
-                  LowProbe::InsertResult::kOverflow);
-      },
-      "link heads==keys");
-  expect_violation(
-      [&] {
-        EXPECT_EQ(probe.Link(heads.data(), 3, keys.data(),
-                             reinterpret_cast<LowProbe::Entry*>(heads.data()),
-                             0, 1, 0, 42),
-                  LowProbe::InsertResult::kOverflow);
-      },
-      "link entries==heads");
-  expect_violation(
-      [&] {
-        EXPECT_EQ(probe.Link(heads.data(), 3, keys.data(),
-                             reinterpret_cast<LowProbe::Entry*>(keys.data()), 0,
-                             1, 0, 42),
-                  LowProbe::InsertResult::kOverflow);
-      },
-      "link entries==keys");
-  EXPECT_EQ(heads[0], SIZE_MAX);
-  EXPECT_EQ(
-      probe.Link(heads.data(), 3, keys.data(), entries.data(), 0, 1, 0, 42),
-      LowProbe::InsertResult::kNew);
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
             expected_violations);
 

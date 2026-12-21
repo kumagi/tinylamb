@@ -1379,23 +1379,6 @@ bool CheckProbeBatchDisjoint(const size_t* heads, size_t mask,
   }
   return true;
 }
-bool CheckProbeLinkDisjoint(const size_t* heads, size_t mask,
-                            const int64_t* keys, const LowProbe::Entry* entries,
-                            size_t entry) noexcept {
-  if (mask == std::numeric_limits<size_t>::max()) {
-    return FailOverlap();
-  }
-  const uint64_t buckets = uint64_t{mask} + 1;
-  ByteSpan h_sp{}, k_sp{}, e_sp{};
-  if (!MakeByteSpan(heads, 0, buckets, sizeof(size_t), &h_sp) ||
-      !MakeByteSpan(keys, 0, buckets, sizeof(int64_t), &k_sp) ||
-      !MakeByteSpan(entries, entry, 1, sizeof(LowProbe::Entry), &e_sp) ||
-      ByteSpansOverlap(h_sp, k_sp) || ByteSpansOverlap(h_sp, e_sp) ||
-      ByteSpansOverlap(k_sp, e_sp)) {
-    return FailOverlap();
-  }
-  return true;
-}
 bool CheckGroupAggDisjoint(span<const JitGroupAggSpec> specs, bool uses_tags,
                            const uint32_t* gids, size_t count,
                            const int64_t* const* col_vals,
@@ -1565,10 +1548,9 @@ inline Val* I8(IrUnit& u, uint8_t v) { return u.b.getInt8(v); }
 inline Val* BFalse(IrUnit& u) { return u.b.getFalse(); }
 inline Val* BTrue(IrUnit& u) { return u.b.getTrue(); }
 Int64KernelCache& Int64KernelsCache() {
-  // Rebalanced after retiring the 8 MiB JitBatchKernel and 16 MiB
-  // BranchlessCache caches: per-cache caps sum to 32 + 8 + 2 = 42 MiB <=
-  // kDefaultGlobalBudgetBytes (64 MiB), governed by JitCacheRegistry's
-  // ScopedReclaimHook and kColumnar budget (M8).
+  // Per-cache caps sum to 32 + 8 + 2 = 42 MiB <= kDefaultGlobalBudgetBytes
+  // (64 MiB), governed by JitCacheRegistry's ScopedReclaimHook and kColumnar
+  // budget (M8).
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const cache = new Int64KernelCache(512, size_t{32} << 20);
   return *cache;
@@ -8003,43 +7985,11 @@ struct JitProbe::Module {
 #endif
   Fn fn{};
   BatchFn batch{};
-  LinkFn link{};
   jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
 };
 
 #ifdef TINYLAMB_HAS_LLVM
 namespace {
-void EmitLink(IrUnit& u, LFn* lookup) {
-  // heads/keys/entries are disjoint arrays (heads and keys are read-modify-
-  // written; entries is write-only); key points to a caller stack local.
-  auto* fn = u.CreateFn(
-      u.i64, {u.ptr, u.i64, u.ptr, u.ptr, u.i64, u.i64, u.i64, u.ptr, u.i64},
-      "tinylamb_link", LFn::ExternalLinkage, {0, 2, 3}, {7}, {3}, {0, 2, 3, 7});
-  fn->addFnAttr(llvm::Attribute::NoUnwind);
-  fn->addFnAttr(llvm::Attribute::WillReturn);
-  jit_detail::SetFunctionMemoryEffects(
-      fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
-  auto it = fn->arg_begin();
-  Val *heads = it++, *mask = it++, *keys = it++, *entries = it++, *entry = it++,
-      *row = it++, *hash = it++, *key = it++, *limit = it++;
-  u.Entry(fn);
-  auto* nil = llvm::Constant::getNullValue(u.ptr);
-  auto* pos = u.b.CreateCall(
-      lookup, {heads, mask, hash, keys, key, nil, nil, u.I64(0), limit});
-  auto* full = u.BB(fn, "partition_overflow");
-  auto* write = u.BB(fn, "link");
-  CBr(u, u.Eq(pos, u.I64(UINT64_MAX)), full, write, u.UnlikelyWeights());
-  SetIP(u, full);
-  Ret(u, u.I64(static_cast<uint64_t>(LowProbe::InsertResult::kOverflow)));
-  SetIP(u, write);
-  auto* prev = u.LoadAt(u.i64, heads, pos);
-  auto* base = u.Mul(entry, u.I64(2));
-  u.StoreAt(u.i64, u.Load(u.i64, key), keys, pos);
-  u.StoreAt(u.i64, row, entries, base);
-  u.StoreAt(u.i64, prev, entries, u.Add(base, u.I64(1)));
-  u.StoreAt(u.i64, entry, heads, pos);
-  Ret(u, u.Z64(u.Eq(prev, u.I64(UINT64_MAX))));
-}
 void EmitProbeBatch(IrUnit& u, LFn* lookup) {
   // Match the scalar probe threshold (4096 buckets * 16B = 64 KiB, above L1)
   // and keep a power-of-two ring of 8 in-flight (heads, keys) prefetches so
@@ -8268,7 +8218,6 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
   SetIP(u, done);
   Ret(u, pos);
   if (probe.SupportsBatch()) {
-    EmitLink(u, fn);
     EmitProbeBatch(u, fn);
   }
 }
@@ -8302,28 +8251,13 @@ JitProbe::JitProbe(LowProbe probe) {
         if (!entry_fn) return nullptr;
         auto batch_fn =
             batch ? code->Lookup<BatchFn>("tinylamb_probe_batch") : nullptr;
-        return std::make_shared<Module>(Module{
-            code, entry_fn, batch_fn,
-            batch ? code->Lookup<LinkFn>("tinylamb_link") : nullptr, tier});
+        return std::make_shared<Module>(Module{code, entry_fn, batch_fn, tier});
       },
       [](const Handle& h) { return h->code->ChargedBytes(); });
   if (module_) fn_ = module_->fn;
 #else
   (void)probe;
 #endif
-}
-size_t JitProbe::Bucket(const void* heads, size_t mask, uint64_t hash,
-                        const int64_t* keys, const int64_t* needle,
-                        const uint64_t* hashes, const uint16_t* nulls,
-                        uint16_t null_mask) const noexcept {
-  return CallJit(fn_, heads, U64(mask), hash, keys, needle, hashes, nulls,
-                 U64(null_mask), U64(0));
-}
-size_t JitProbe::ByteBucket(const size_t* heads, size_t mask, uint64_t hash,
-                            const LowProbe::Slice* slices, const char* arena,
-                            std::string_view key) const noexcept {
-  return CallJit(fn_, heads, U64(mask), hash, slices, key.data(), arena,
-                 nullptr, U64(key.size()), U64(0));
 }
 bool JitProbe::FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
                          const int64_t* column, const uint32_t* selection,
@@ -8338,34 +8272,6 @@ bool JitProbe::FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
   CallJit(module_->batch, heads, U64(mask), keys, column, selection, U64(base),
           U64(begin), U64(count), out);
   return true;
-}
-
-LowProbe::InsertResult JitProbe::Link(size_t* heads, size_t mask, int64_t* keys,
-                                      LowProbe::Entry* entries, size_t entry,
-                                      size_t row, uint64_t hash, int64_t key,
-                                      size_t limit) const noexcept {
-  using Result = LowProbe::InsertResult;
-  if (module_ && module_->link) {
-    if (module_->tier == jit_detail::JitCompileTier::kTierD &&
-        !CheckProbeLinkDisjoint(heads, mask, keys, entries, entry)) {
-      return Result::kOverflow;
-    }
-    return static_cast<Result>(CallJit(module_->link, heads, U64(mask), keys,
-                                       entries, U64(entry), U64(row), hash,
-                                       &key, U64(limit)));
-  }
-  const size_t start = hash & mask;
-  size_t pos = start;
-  while (heads[pos] != SIZE_MAX && keys[pos] != key) {
-    if (pos + 1 == limit) return Result::kOverflow;
-    pos = (pos + 1) & mask;
-    if (pos == start) return Result::kOverflow;
-  }
-  const size_t head = heads[pos];
-  keys[pos] = key;
-  entries[entry] = {row, head};
-  heads[pos] = entry;
-  return head == SIZE_MAX ? Result::kNew : Result::kExisting;
 }
 
 struct JitGroupAggKernel::Impl {
