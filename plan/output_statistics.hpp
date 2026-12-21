@@ -2,7 +2,9 @@
 #ifndef TINYLAMB_PLAN_OUTPUT_STATISTICS_HPP
 #define TINYLAMB_PLAN_OUTPUT_STATISTICS_HPP
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "common/join_kind.hpp"
@@ -11,6 +13,13 @@
 #include "type/column_name.hpp"
 
 namespace tinylamb::plan_detail {
+// Remaps `src` functional dependencies through a projection where
+// `out_to_src[i]` is the passthrough source column index for output slot `i`,
+// or -1 when slot `i` is computed/non-passthrough. Drops any FD referencing a
+// dropped or non-passthrough column; returns nullptr when no FD survives.
+std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
+RemapFunctionalDeps(const std::vector<stats::FunctionalDependencyStat>* src,
+                    std::span<const int> out_to_src);
 // Shared by physical plans and bound instructions exposed to a parent memo.
 TableStatistics ProjectedStats(const TableStatistics& input,
                                const Schema& source,

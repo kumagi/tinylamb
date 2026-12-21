@@ -12,6 +12,7 @@
 #include "database/transaction_context.hpp"
 #include "expression/column_value.hpp"
 #include "index/index.hpp"
+#include "plan/output_statistics.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
 
@@ -88,19 +89,25 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
       projection_(std::move(projection)) {
   std::vector<Column> cols;
   std::vector<ColumnStats> cstats;
+  std::vector<int> out_to_src;
   cols.reserve(projection_->size());
   cstats.reserve(projection_->size());
+  out_to_src.reserve(projection_->size());
   const Schema& src = table_.GetSchema();
   for (const slot_t s : *projection_) {
     const Column& col = src.GetColumn(s);
     cols.push_back(col);
-    cstats.push_back(s < base.stats_.Columns() ? base.stats_.Column(s)
-                                               : ColumnStats(col.Type()));
+    const bool has_stats = s < base.stats_.Columns();
+    cstats.push_back(has_stats ? base.stats_.Column(s)
+                               : ColumnStats(col.Type()));
+    out_to_src.push_back(has_stats ? static_cast<int>(s) : -1);
   }
   projected_schema_ = Schema(src.Name(), std::move(cols));
   projected_stats_.Assign(base.stats_.Rows(), std::move(cstats),
                           base.stats_.LayoutGeneration(),
-                          base.stats_.IsMeasured());
+                          base.stats_.IsMeasured(), /*row_sample=*/nullptr,
+                          plan_detail::RemapFunctionalDeps(
+                              base.stats_.FunctionalDeps(), out_to_src));
 }
 
 bool AnyResolvedTableHasClusteredOrder(const TransactionContext& ctx) {

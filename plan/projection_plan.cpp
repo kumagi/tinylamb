@@ -5,6 +5,7 @@
 #include <array>
 #include <exception>
 #include <ostream>
+#include <unordered_map>
 
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -125,16 +126,77 @@ bool IsNullPreservingInjective(const Expression& e, const Schema& sc,
 }
 }  // namespace
 
+std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
+plan_detail::RemapFunctionalDeps(
+    const std::vector<stats::FunctionalDependencyStat>* src,
+    std::span<const int> out_to_src) {
+  if (src == nullptr || src->empty() || out_to_src.size() < 2) {
+    return nullptr;
+  }
+  std::unordered_map<size_t, size_t> src_to_out;
+  src_to_out.reserve(out_to_src.size());
+  for (size_t i = 0; i < out_to_src.size(); ++i) {
+    if (out_to_src[i] >= 0) {
+      src_to_out.try_emplace(static_cast<size_t>(out_to_src[i]), i);
+    }
+  }
+  if (src_to_out.size() < 2) {
+    return nullptr;
+  }
+  std::vector<stats::FunctionalDependencyStat> out;
+  out.reserve(src->size());
+  for (const auto& fd : *src) {
+    if (fd.determinant_cols.empty()) {
+      continue;
+    }
+    const auto dep_it = src_to_out.find(fd.dependent_col);
+    if (dep_it == src_to_out.end()) {
+      continue;
+    }
+    stats::FunctionalDependencyStat mapped;
+    mapped.dependent_col = dep_it->second;
+    mapped.degree = fd.degree;
+    mapped.determinant_cols.reserve(fd.determinant_cols.size());
+    bool ok = true;
+    for (const size_t det : fd.determinant_cols) {
+      const auto det_it = src_to_out.find(det);
+      if (det_it == src_to_out.end()) {
+        ok = false;
+        break;
+      }
+      mapped.determinant_cols.push_back(det_it->second);
+    }
+    if (!ok) {
+      continue;
+    }
+    std::ranges::sort(mapped.determinant_cols);
+    const auto dup = std::ranges::unique(mapped.determinant_cols);
+    mapped.determinant_cols.erase(dup.begin(), dup.end());
+    if (std::ranges::binary_search(mapped.determinant_cols,
+                                   mapped.dependent_col)) {
+      continue;
+    }
+    out.push_back(std::move(mapped));
+  }
+  if (out.empty()) {
+    return nullptr;
+  }
+  return std::make_shared<const std::vector<stats::FunctionalDependencyStat>>(
+      std::move(out));
+}
+
 TableStatistics plan_detail::ProjectedStats(
     const TableStatistics& src, const Schema& src_sc,
     const std::vector<NamedExpression>& targets, const Schema& out_sc) {
   std::vector<ColumnStats> cols;
   cols.reserve(targets.size());
+  std::vector<int> out_to_src(targets.size(), -1);
   for (size_t i = 0; i < targets.size(); ++i) {
     const Expression& e = targets[i].expression;
     if (const int off = ColOffset(e, src_sc);
         off >= 0 && static_cast<size_t>(off) < src.Columns()) {
       cols.push_back(src.Column(static_cast<size_t>(off)));
+      out_to_src[i] = off;
       continue;
     }
     if (e) {
@@ -158,7 +220,9 @@ TableStatistics plan_detail::ProjectedStats(
   }
   TableStatistics res(out_sc);
   res.Assign(src.Rows(), std::move(cols), /*layout_generation=*/0,
-             src.IsMeasured() ? std::optional<bool>(true) : std::nullopt);
+             src.IsMeasured() ? std::optional<bool>(true) : std::nullopt,
+             /*row_sample=*/nullptr,
+             RemapFunctionalDeps(src.FunctionalDeps(), out_to_src));
   return res;
 }
 

@@ -64,6 +64,7 @@
 #include "plan/unnest_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "table/stats/extended_stats.hpp"
 #include "table/stats/hll_sketch.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -1955,6 +1956,76 @@ TEST(PlanExtraTest, NativeTemporalTypesAcrossPlanNodesAndBounds) {
   EXPECT_TRUE(tm_vs_ts.BuildLeft());
   EXPECT_TRUE(ts_vs_iv.BuildLeft());
   EXPECT_FALSE(iv_vs_tm.BuildLeft());
+}
+
+TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapFunctionalDeps) {
+  const Schema sc(
+      "t",
+      {Column("id", ValueType::kInt64), Column("state", ValueType::kInt64),
+       Column("city", ValueType::kInt64), Column("other", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  TableStatistics st(sc);
+  st.Assign(4000,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 4000, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 10, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 50, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 200, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0)},
+            0, true);
+  st.SetFunctionalDepsForTesting(
+      {stats::FunctionalDependencyStat{
+           .determinant_cols = {2}, .dependent_col = 1, .degree = 1.0},
+       stats::FunctionalDependencyStat{
+           .determinant_cols = {3}, .dependent_col = 1, .degree = 1.0}});
+  const auto full = std::make_shared<FullScanPlan>(tbl, st);
+  const Index idx("t_city_state", std::vector<slot_t>{2, 1}, 0);
+
+  const auto narrowed =
+      std::make_shared<FullScanPlan>(*full, std::vector<slot_t>{1, 2});
+  const DistinctPlan distinct_narrowed(narrowed);
+  const FullScanPlan single_col(*full, std::vector<slot_t>{2});
+  const IndexOnlyScanPlan ios(tbl, idx, st, {}, {}, true, nullptr, {});
+  const ProjectionPlan proj_reordered(
+      full, std::vector<ColumnName>{ColumnName("t", "city"),
+                                    ColumnName("t", "state")});
+  const ProjectionPlan proj_computed(
+      full,
+      std::vector<NamedExpression>{
+          NamedExpression(
+              "city_plus",
+              BinaryExpressionExp(ColumnValueExp(ColumnName("t", "city")),
+                                  BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(int64_t{1})))),
+          NamedExpression("state", ColumnValueExp(ColumnName("t", "state")))});
+  const ProjectionPlan proj_dropped(
+      full,
+      std::vector<ColumnName>{ColumnName("t", "id"), ColumnName("t", "city")});
+
+  ASSERT_NE(narrowed->GetStats().FunctionalDeps(), nullptr);
+  ASSERT_EQ(narrowed->GetStats().FunctionalDeps()->size(), 1U);
+  EXPECT_EQ((*narrowed->GetStats().FunctionalDeps())[0].determinant_cols,
+            (std::vector<size_t>{1}));
+  EXPECT_EQ((*narrowed->GetStats().FunctionalDeps())[0].dependent_col, 0U);
+  EXPECT_DOUBLE_EQ((*narrowed->GetStats().FunctionalDeps())[0].degree, 1.0);
+  EXPECT_EQ(distinct_narrowed.EmitRowCount(), 50U);
+  EXPECT_EQ(single_col.GetStats().FunctionalDeps(), nullptr);
+  ASSERT_NE(ios.GetStats().FunctionalDeps(), nullptr);
+  ASSERT_EQ(ios.GetStats().FunctionalDeps()->size(), 1U);
+  EXPECT_EQ((*ios.GetStats().FunctionalDeps())[0].determinant_cols,
+            (std::vector<size_t>{0}));
+  EXPECT_EQ((*ios.GetStats().FunctionalDeps())[0].dependent_col, 1U);
+  ASSERT_NE(proj_reordered.GetStats().FunctionalDeps(), nullptr);
+  ASSERT_EQ(proj_reordered.GetStats().FunctionalDeps()->size(), 1U);
+  EXPECT_EQ((*proj_reordered.GetStats().FunctionalDeps())[0].determinant_cols,
+            (std::vector<size_t>{0}));
+  EXPECT_EQ((*proj_reordered.GetStats().FunctionalDeps())[0].dependent_col, 1U);
+  EXPECT_DOUBLE_EQ(proj_reordered.GetStats().EstimateDistinctRows({0, 1}),
+                   50.0);
+  EXPECT_EQ(proj_computed.GetStats().FunctionalDeps(), nullptr);
+  EXPECT_EQ(proj_dropped.GetStats().FunctionalDeps(), nullptr);
 }
 
 }  // namespace tinylamb

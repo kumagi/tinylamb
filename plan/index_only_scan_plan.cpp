@@ -9,6 +9,7 @@
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/output_statistics.hpp"
 #include "table/table.hpp"
 
 namespace tinylamb {
@@ -38,18 +39,24 @@ void ForEachSlot(const Index& idx, Fn&& fn) {
 
 TableStatistics IndexOnlyStats(const TableStatistics& src, const Schema& sc,
                                const Index& idx) {
+  const size_t cap = idx.sc_.key_.size() + idx.sc_.include_.size();
   std::vector<ColumnStats> cols;
-  cols.reserve(idx.sc_.key_.size() + idx.sc_.include_.size());
+  std::vector<int> out_to_src;
+  cols.reserve(cap);
+  out_to_src.reserve(cap);
   ForEachSlot(idx, [&](slot_t s) {
     const bool in_sc = s < sc.ColumnCount();
-    cols.push_back(
-        (in_sc && s < src.Columns())
-            ? src.Column(s)
-            : ColumnStats(in_sc ? sc.GetColumn(s).Type() : ValueType::kNull));
+    const bool has_stats = in_sc && s < src.Columns();
+    cols.push_back(has_stats ? src.Column(s)
+                             : ColumnStats(in_sc ? sc.GetColumn(s).Type()
+                                                 : ValueType::kNull));
+    out_to_src.push_back(has_stats ? static_cast<int>(s) : -1);
   });
   TableStatistics res(Schema("", {}));
-  res.Assign(src.Rows(), std::move(cols), /*layout_generation=*/0,
-             src.IsMeasured());
+  res.Assign(
+      src.Rows(), std::move(cols), /*layout_generation=*/0, src.IsMeasured(),
+      /*row_sample=*/nullptr,
+      plan_detail::RemapFunctionalDeps(src.FunctionalDeps(), out_to_src));
   return res;
 }
 
