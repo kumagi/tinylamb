@@ -1388,6 +1388,7 @@ void HighProgram::BindRegions(TransactionContext& ctx,
                   rg::any_of(nodes_, [](const LambOp& n) {
                     return !n.regions.empty();
                   }))) {
+    BindBlockingStages();
     // Binding captures replaces conservative all-column demand with exact uses.
     AnalyzeLiveness();
     BindScalarStages(nullptr);
@@ -1903,6 +1904,17 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     const auto slice = ins.Bounds();
     out->operators.push_back(MakeState<LimitOp>(
         graph, slice.limit.value_or(0), slice.offset, slice.limit.has_value()));
+    out->scan_origin.reset();
+    return Status::kSuccess;
+  }
+  if (ins.singleton_identity) {
+    if (ins.Distinct()) {
+      RETURN_IF_FAIL(lower.Input(out));
+      out->schema = ins.schema;
+    } else {
+      RETURN_IF_FAIL(lower.Input(out, output_slots));
+      RETURN_IF_FAIL(ToSortKeySpecs(ins.OrderKeys(), output_slots).GetStatus());
+    }
     out->scan_origin.reset();
     return Status::kSuccess;
   }

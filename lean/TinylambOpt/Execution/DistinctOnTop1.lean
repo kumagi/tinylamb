@@ -377,6 +377,31 @@ theorem sound : Goal := by
               · simpa [hyEq]
     simp [sorted, hfind, hmSome]
 
+/-- R4: a proven upper bound of one row makes every permutation, including
+the result of a full ORDER BY, the identity. LIMIT and OFFSET are separate
+operations. The caller must still justify eliding the key evaluations. -/
+theorem sort_at_most_one {R : Type} {rows sorted : List R}
+    (bound : rows.length ≤ 1) (perm : sorted.Perm rows) : sorted = rows := by
+  match rows with
+  | [] => exact perm.eq_nil
+  | [_] => exact List.perm_singleton.mp perm
+  | _ :: _ :: _ => simp at bound
+
+/-- R4: enumerate canonical group keys in first-occurrence order and select
+the first payload for each key. With at most one input row this is the
+identity for full-row DISTINCT and DISTINCT ON, including NULL keys.
+The key is a total pure function and its equality must be reflexive. -/
+theorem keep_first_at_most_one {R K : Type} [BEq K] [LawfulBEq K]
+    (key : R → K) (rows : List R) (bound : rows.length ≤ 1) :
+    (rows.map key).eraseDups.filterMap
+      (fun k => rows.find? (fun row => key row == k)) = rows := by
+  match rows with
+  | [] => rfl
+  | [r] =>
+    change [key r].filterMap (fun k => [r].find? (fun row => key row == k)) = [r]
+    simp
+  | _ :: _ :: _ => simp at bound
+
 /-- In a successfully evaluated projection, a direct key retains the
 input's run boundaries even if arbitrary payloads were computed alongside
 it. Equality is SQL grouping equality via canonical keys. The input order

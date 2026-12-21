@@ -1393,6 +1393,46 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
   }
 }
 
+// Removing a blocking operator also removes its obligation to drain the
+// input before the first output. Even a downstream LIMIT 0 must not hide
+// an error or an effect. Recheck the structural witness on public IR too.
+bool CanForwardSingleton(std::span<const LambOp> code, const LambOp& node) {
+  using enum HighOp;
+  if (node.inputs.size() != 1 || !node.regions.empty() || node.shared_cte ||
+      node.ContainsParameterSlots())
+    return false;
+  if (node.op == kOrder || node.op == kTopN) {
+    if (node.Bounds().offset || node.OrderKeys().empty() ||
+        (node.TopN() && (!node.TopN()->limit || node.TopN()->with_ties)))
+      return false;
+    for (const auto& key : node.OrderKeys())
+      if (!key.column_slot) return false;
+  } else if ((node.op != kDistinct && node.op != kUniqueAdjacent) ||
+             !node.Distinct()->Readers().empty()) {
+    return false;
+  }
+  size_t id = node.inputs.front().producer;
+  if (node.schema != code[id].schema) return false;
+  bool bounded = false;
+  for (;;) {
+    const auto& src = code[id];
+    if (src.shared_cte || !src.regions.empty() || src.ContainsParameterSlots())
+      return false;
+    if (src.op == kDummyScan || src.op == kEmpty) return true;
+    if (src.op == kValues) return bounded || src.Values()->size() <= 1;
+    if (src.inputs.size() != 1) return false;
+    id = src.inputs.front().producer;
+    if (src.singleton_identity) return true;
+    if (src.op == kSlice) {
+      bounded |= src.Bounds().limit.value_or(SIZE_MAX) <= 1;
+    } else if ((src.op != kAlias && src.op != kMap && src.op != kFilter) ||
+               !src.Evaluation(code[id].schema)
+                    .CanDiscard(LambEvaluation::Scope::kRow)) {
+      return false;
+    }
+  }
+}
+
 bool ProvidesPrefix(const LambOp& input, std::span<const HighOrderKey> prefix) {
   if (prefix.empty() || prefix.size() > input.provided_order.size())
     return false;
@@ -1716,6 +1756,9 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         if (key >= width) return invalid("key outside producer");
     }
     RETURN_IF_FAIL(VerifyShape(code, i));
+    if (n.singleton_identity &&
+        (!CanForwardSingleton(code, n) || n.working_set_bytes != 0))
+      return invalid("unproven singleton identity");
     if (n.op == HighOp::kIncrementalSort &&
         !ProvidesPrefix(code[n.inputs.front().producer], n.OrderKeys()))
       return invalid("unproven incremental sort prefix");
@@ -1917,6 +1960,7 @@ LambEditor::LambEditor(HighProgram::Tail code, FilterInputs filters,
         node.attrs = LambOrdering{std::move(top->keys), top->offset};
       }
     }
+    node.singleton_identity = false;
     // Adjacency is a result of order analysis for this revision only.
     if (node.op == HighOp::kUniqueAdjacent) node.op = HighOp::kDistinct;
     const auto& inputs = nodes_[i].inputs;
@@ -1986,9 +2030,19 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
   AnalyzeOrder();
   PlanConsumerHints(edit);
   BindScalarStages(&edit);
-  for (size_t i = 0; i < nodes_.size(); ++i)
-    nodes_[i].working_set_bytes = WorkingSet(*this, i);
+  BindBlockingStages();
   status_ = VerifyLamb(nodes_, output_);
+}
+
+void HighProgram::BindBlockingStages() {
+  for (size_t i = 0; i < nodes_.size(); ++i) {
+    auto& node = nodes_[i];
+    node.singleton_identity = node.inputs.size() == 1 &&
+                              Cardinality(node.inputs.front().producer)
+                                      .upper_bound.value_or(SIZE_MAX) <= 1 &&
+                              CanForwardSingleton(nodes_, node);
+    node.working_set_bytes = node.singleton_identity ? 0 : WorkingSet(*this, i);
+  }
 }
 
 void HighProgram::BindScalarStages(const LambEditor* edit) {
@@ -3371,6 +3425,7 @@ std::string HighProgram::Explain() const {
       const LambHashBuild build{i};
       out << " state=%" << i << "." << build.State().result;
     }
+    if (n.singleton_identity) out << " singleton_identity";
     if (auto done = n.Completion(i)) {
       auto ready = LambValue::ReadyAfter(done);
       out << " ready=%" << ready->producer << "." << ready->result << " done=%"

@@ -9323,6 +9323,89 @@ TEST(HighProgramTest, DriverNeverPublishesAfterAStageFailure) {
   }
 }
 
+TEST(HighProgramTest, SingletonBlockersForwardRowsAndLoseTheirCompletion) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("singleton_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const auto source = Input("t");
+  const auto key = ColumnValueExp("t.k");
+  for (size_t expected : {0U, 1U}) {
+    SCOPED_TRACE(expected);
+    const auto one = std::make_shared<LimitPlan>(source, 1, 3 - expected);
+    auto sorted = std::make_shared<SortPlan>(
+        one, std::vector<SortKey>{
+                 {.expression = key, .ascending = true, .nulls_first = true}});
+    Plan plan = std::make_shared<DistinctPlan>(sorted);
+    const auto high = ImportHigh(plan);
+    ASSERT_SUCCESS(high.GetStatus());
+    auto code = high.Instructions();
+    ASSERT_EQ(code.size(), 4U);
+    for (size_t i : {2U, 3U}) {
+      EXPECT_TRUE(code[i].singleton_identity);
+      EXPECT_EQ(code[i].working_set_bytes, 0U);
+      EXPECT_FALSE(code[i].Completion(i));
+      EXPECT_FALSE(code[i].ResultType(1));
+    }
+    EXPECT_NE(high.Explain().find("singleton_identity"), std::string::npos);
+    HighProgram::Tail stale(code.begin(), code.end());
+    stale[2].inputs.front().producer = 0;
+    EXPECT_FALSE(VerifyLamb(stale, high.Output()).ok());
+    LambEditor edit(HighProgram::Tail(code.begin(), code.end()));
+    ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
+    auto restored = std::move(edit).Finish();
+    ASSERT_SUCCESS(restored.GetStatus());
+    for (size_t i : {2U, 3U}) {
+      EXPECT_FALSE(restored.Instructions()[i].singleton_identity);
+      EXPECT_TRUE(restored.Instructions()[i].Completion(i));
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, ctx));
+    ASSERT_SUCCESS(graph.Verify());
+    ASSERT_EQ(graph.stages.size(), 1U);
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    EXPECT_EQ(exec.NextBatch(&batch), expected);
+    if (expected) EXPECT_EQ(batch.RowAt(0), Row({Value(), Value(2), Value(9)}));
+    EXPECT_EQ(exec.NextBatch(&batch), 0U);
+    ASSERT_SUCCESS(exec.GetStatus());
+  }
+}
+
+TEST(HighProgramTest, SingletonElisionRequiresAnInputProofAndTotalKeys) {
+  const auto source = Input("t");
+  const auto one = std::make_shared<LimitPlan>(source, 1, 0);
+  const auto k = ColumnValueExp("t.k");
+  const auto checked = BinaryExpressionExp(k, BinaryOperation::kDivide,
+                                           ConstantValueExp(Value(0)));
+  const auto check = [&](const Plan& child, Expression key, size_t limit,
+                         size_t offset, bool identity) {
+    const auto high = ImportHigh(std::make_shared<TopNPlan>(
+        child,
+        std::vector<TopNKey>{
+            {.expression = key, .ascending = true, .nulls_first = true}},
+        limit, offset));
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto& top = high.Instructions().back();
+    EXPECT_EQ(top.singleton_identity, identity);
+    EXPECT_EQ(top.CompletionIndex().has_value(), !identity);
+  };
+
+  check(one, k, 1, 0, true);
+  check(source, k, 1, 0, false);
+  check(one, k, 0, 0, false);
+  check(one, k, 1, 1, false);
+  check(one, checked, 1, 0, false);
+  auto map = std::make_shared<ProjectionPlan>(
+      one, std::vector<NamedExpression>{{"x", checked}});
+  check(map, ColumnValueExp("x"), 1, 0, false);
+  const auto distinct = ImportHigh(
+      std::make_shared<DistinctPlan>(one, std::vector<Expression>{checked}));
+  ASSERT_SUCCESS(distinct.GetStatus());
+  EXPECT_FALSE(distinct.Instructions().back().singleton_identity);
+}
+
 TEST(HighProgramTest, BlockingStagesRejectAnotherWritersCompletion) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("high_writers_" + RandomString()));

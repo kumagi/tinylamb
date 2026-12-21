@@ -496,6 +496,8 @@ struct LambOp {
   std::vector<LambOrderKey> provided_order;
   Expression predicate;
   bool predicate_enforced{};
+  // R4 is local to this binding. Keep the logical operator for future edits.
+  bool singleton_identity{};
   // Reasons belong to a single analysis revision, never to execution.
   enum class PrefixStop : uint8_t {
     kNone,
@@ -646,6 +648,7 @@ struct LambOp {
 
   // One completion covers all updates, including a key-only reduction.
   [[nodiscard]] std::optional<size_t> CompletionIndex() const {
+    if (singleton_identity) return {};
     if (HasHashBuild()) return LambHashBuild{0}.Done().result;
     if (op == HighOp::kReduce) {
       if (auto r = Reduction(); r && r->bindings)
@@ -746,6 +749,7 @@ class HighProgram {
   void AnalyzeLiveness();
   void BindScalarStages(const LambEditor* edit);
   void AnalyzeOrder();
+  void BindBlockingStages();
   void PlanConsumerHints(const LambEditor& edit);
   void Propagate(LambOp& node);
   Status BindOperands(LambOp& node);

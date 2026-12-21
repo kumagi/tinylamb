@@ -86,6 +86,10 @@
 
 [incremental_rows](../../lean/TinylambOpt/Execution/LambDomain.lean) は、依存先がすべて先行し、失効が全利用先へ伝わり、未変更の命令が同じ規則と入力情報を使うなら、再利用と再計算を混ぜた結果が全件再計算と一致することを示す。依存情報には入力から参照する統計も含める。この証明は C++ の失効範囲の実装を前提とする。[HighProgramTest](../../executor/high_ir_test.cpp) の `IncrementalRowsJoinPendingChangesAtSharedUsers` と `ForwardAndBackwardShrinksCommitOneRevision` で、複数回の付け替え、共有辺、変更拒否、R3 と R7 の同時適用について全件再計算との一致と再計算数を比較する。
 
+### R4 の最大 1 行の入力
+
+[sort_at_most_one と keep_first_at_most_one](../../lean/TinylambOpt/Execution/DistinctOnTop1.lean) は長さ 0 または 1 のリストで、並べ替えと正規化キーごとの初出の選択が入力と一致することを証明する。比較には反射性を含む正しい等値判定が必要である。キー評価の成功、上限、先行する観測可能な評価の維持、OFFSET と LIMIT の条件は [C++ の適用判定](73-execution-contract.md) に残る。Lean の全体検証は 16,281 宣言を監査し、226 モジュールの静的検査と 4 件の試験を通過した。
+
 ### R5 の順序付き DISTINCT
 
 [ordered_distinct_run_head](../../lean/TinylambOpt/Execution/DistinctOnTop1.lean) は、正規化後の接頭辞キーで入力の各行対が順序を満たし、比較関係が反対称で、出力が入力の部分列であると仮定する。出力が同じ順序を保つことと、その出力で先頭または直前と異なるキーの行だけを選べばキーごとの初出を得ることを示した。
