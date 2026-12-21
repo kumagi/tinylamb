@@ -2221,6 +2221,88 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   }
 }
 
+TEST(HighProgramTest, RegexReplacementChecksSelectedPatternsAndBackreferences) {
+  using enum ScalarFunctionId;
+  for (const bool bytes : {false, true}) {
+    const auto type = bytes ? ValueType::kBytes : ValueType::kVarChar;
+    const Schema schema(
+        "t", {Column("s", type), Column("p", type), Column("r", type)});
+    auto text = [bytes](std::string_view s) {
+      return bytes ? Value::Bytes(s) : Value(std::string(s));
+    };
+    DataChunk input(schema);
+    input.Append(Row({text("é42a9"), text("([0-9]+)"), text(R"(<\1>)")}));
+    input.Append(Row({text("abc"), text("["), text("invalid")}));
+    input.Append(Row({text("abc"), text("a"), text(R"(\1)")}));
+    input.Append(Row({text("abc"), text("b"), text("\\")}));
+    input.Append(Row({Value(), text("["), text("\\")}));
+    input.Append(Row({text("abc"), Value(), text("\\")}));
+    input.Append(Row({text("abc"), text("["), Value()}));
+    input.Append(Row({text("abc"), text("^(a)(bc)$"), text(R"(\2\1\0)")}));
+    input.Append(Row({text(std::string_view("a\0b", 3)), text("b"),
+                      text(std::string_view("\0x", 2))}));
+    input.Append(Row({text("unchanged"), text("z"), text("")}));
+    input.Append(Row({text("aaa"), text("a"), text("")}));
+    input.Append(
+        Row({text("repeat"), text("e"), text("expanded-replacement")}));
+
+    for (auto id : {kRegexpReplace, kByteRegexpReplace}) {
+      if (!bytes && id == kByteRegexpReplace) continue;
+      const std::string name(ScalarFunctionName(id));
+      SCOPED_TRACE(name);
+      const auto s = ColumnValueExp("t.s");
+      const auto expr = FunctionCallExp(
+          name, {s, ColumnValueExp("t.p"), ColumnValueExp("t.r")});
+
+      CheckBuiltinStage(schema, input, expr, {11, 0, 4, 5, 6, 7, 8, 9, 10, 0},
+                        {1, 2, 3}, id, type);
+      CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {expr, s}),
+                        {3, 1, 2, 7, 10, 11, 0, 2}, {});
+    }
+  }
+}
+
+TEST(HighProgramTest, RegexReplacementRebindsPatternAndRewriteTogether) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  DataChunk input(schema);
+  input.Append(Row({Value("a12b")}));
+  auto bind = [&](const char* pattern, const char* rewrite) {
+    return FunctionCallExp(
+        "regexp_replace",
+        {ColumnValueExp("t.s"), ConstantValueExp(Value(pattern)),
+         ConstantValueExp(Value(rewrite))});
+  };
+  for (bool jit : {false, true}) {
+    if (jit && !JitInt64Kernels::Available()) break;
+    LambProjectionStage::Bound bound{};
+    auto item = LambProjectionStage::Match(0, bind("([0-9]+)", R"([\1])"),
+                                           schema, &bound.literals);
+    ASSERT_TRUE(item);
+    bound.stage = *item;
+    if (jit) {
+      bound.kernel = JitInt64Kernels::CompileStage(item->program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    bool attempted = false;
+
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, first,
+                          bound.Evaluate(input, schema, &attempted));
+    EXPECT_EQ(attempted, jit);
+    LambLiteralFrame frame;
+    auto next = LambProjectionStage::Match(0, bind("[ab]", "replacement"),
+                                           schema, &frame);
+    ASSERT_TRUE(next);
+    ASSERT_EQ(*item, *next);
+    bound.literals = std::move(frame);
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, second,
+                          bound.Evaluate(input, schema, &attempted));
+
+    EXPECT_EQ(attempted, jit);
+    EXPECT_EQ(first.ValueAt(0), Value("a[12]b"));
+    EXPECT_EQ(second.ValueAt(0), Value("replacement12replacement"));
+  }
+}
+
 TEST(HighProgramTest, RegexBuiltinsRespectMasksNullsAndRecovery) {
   using enum ScalarFunctionId;
   for (const bool bytes : {false, true}) {
@@ -5093,6 +5175,8 @@ TEST(HighProgramTest,
   const auto text = ColumnValueExp("t.text");
   for (const auto& encode :
        {FunctionCallExp("to_hex", {ColumnValueExp("t.b")}),
+        FunctionCallExp("regexp_replace", {text, ConstantValueExp(Value("x")),
+                                           ConstantValueExp(Value("xxxx"))}),
         FunctionCallExp("upper", {text}), FunctionCallExp("lower", {text})}) {
     const auto expr =
         FunctionCallExp("iferror", {FunctionCallExp("ifnull", {s, encode}), s});

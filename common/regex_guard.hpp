@@ -149,6 +149,17 @@ StatusOr<std::string> ReplaceCheckedRegex(std::string_view input,
 [[nodiscard]] RegexTlsCacheSnapshot
 CurrentThreadRegexCacheStatsForTest() noexcept;
 
+// Called at most once with the exact nonzero output size. The allocator
+// must provide independent storage and must not reenter regex evaluation.
+// A borrowed result may instead refer directly to the original input.
+struct RegexOutput {
+  void* context;
+  StatusOr<char*> (*allocate)(void*, size_t);
+};
+[[nodiscard]] StatusOr<std::string_view> ReplaceCheckedRegexInto(
+    std::string_view input, std::string_view pattern,
+    std::string_view replacement, bool byte_mode, RegexOutput output);
+
 // Zero-copy variant: returns a view into `input` when the result is a slice of
 // `input`; otherwise writes into `*scratch` (`scratch` must be non-null).
 StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,

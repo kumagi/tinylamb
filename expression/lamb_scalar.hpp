@@ -486,6 +486,9 @@ struct LambScalar {
     if (SliceInput(input) && second == input) {
       using enum ScalarFunctionId;
       const bool bytes = input == ValueType::kBytes;
+      if (third == input && (builtin == kRegexpReplace ||
+                             (bytes && builtin == kByteRegexpReplace)))
+        return input;
       if (!third &&
           ((builtin == kRegexpContains && !bytes) || builtin == kRegexpMatch ||
            (bytes && builtin == kByteRegexpMatch)))

@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/statement_deadline.hpp"
 #include "common/status_or.hpp"
 
 namespace tinylamb {
@@ -149,6 +150,77 @@ TEST(RegexGuardCompileTest, OneCacheMissPreservesOtherPrograms) {
                   "cache-capacity-" + std::to_string(run) + "-1")
                   .HasValue());
   EXPECT_EQ(compiles, before + 9);
+}
+
+TEST(RegexGuardCompileTest,
+     OutputMeasuresBeforeAllocationAndPreservesBorrowing) {
+  struct Buffer {
+    std::string storage;
+    size_t calls{};
+  } buf;
+  RegexOutput output{&buf, [](void* ctx, size_t size) -> StatusOr<char*> {
+                       auto& b = *static_cast<Buffer*>(ctx);
+                       ++b.calls;
+                       if (size > 32) return Status::kMemoryLimitExceeded;
+                       b.storage.resize(size);
+                       return b.storage.data();
+                     }};
+  const std::string input = "ab12ab34";
+
+  ASSIGN_OR_ASSERT_FAIL(std::string_view, borrowed,
+                        ReplaceCheckedRegexInto(input, "^ab([0-9]+)ab[0-9]+$",
+                                                R"(\1)", false, output));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::string_view, unchanged,
+      ReplaceCheckedRegexInto(input, "Z", "_", false, output));
+
+  EXPECT_EQ(borrowed, "12");
+  EXPECT_EQ(borrowed.data(), input.data() + 2);
+  EXPECT_EQ(unchanged.data(), input.data());
+  EXPECT_EQ(buf.calls, 0U);
+  ASSIGN_OR_ASSERT_FAIL(
+      std::string_view, expanded,
+      ReplaceCheckedRegexInto(input, "([0-9]+)", R"(<\1|\0>)", false, output));
+  EXPECT_EQ(expanded, "ab<12|12>ab<34|34>");
+  EXPECT_EQ(expanded, buf.storage);
+  EXPECT_EQ(buf.calls, 1U);
+  EXPECT_EQ(ReplaceCheckedRegexInto(input, "[ab]", "12345678", false, output)
+                .GetStatus(),
+            Status::kMemoryLimitExceeded);
+  EXPECT_EQ(buf.calls, 2U);
+  const std::string block(65536, 'a');
+  EXPECT_EQ(
+      ReplaceCheckedRegexInto(block, "a", block, false, output).GetStatus(),
+      Status::kTooBigData);
+  EXPECT_EQ(buf.calls, 2U);
+}
+
+TEST(RegexGuardCompileTest, ReplacementHonorsCancellationBeforeAllocation) {
+  const std::atomic<bool> cancel{true};
+  const ScopedStatementDeadline scope(0, &cancel);
+
+  const auto result = ReplaceCheckedRegex("abc", "(b)", R"(\1\1)");
+
+  EXPECT_EQ(result.GetStatus(), Status::kQueryCanceled);
+}
+
+TEST(RegexGuardCompileTest, GlobalCapturesMatchStandardReplacementIteration) {
+  const std::vector<std::string> inputs{
+      "", "a", "ab", "aba", "baab", "éé", std::string("a\0b", 3)};
+
+  for (const auto& input : inputs) {
+    for (const auto* pattern :
+         {"(a)?b", "(a*)", "(a|b)+", "(b?)", "([ab]+)", "(a)|b", "(^a|b$)"}) {
+      SCOPED_TRACE(input);
+      SCOPED_TRACE(pattern);
+      ASSIGN_OR_ASSERT_FAIL(
+          std::string, result,
+          ReplaceCheckedRegex(input, pattern, R"(<\1|\0>$)", true));
+
+      EXPECT_EQ(result,
+                std::regex_replace(input, std::regex(pattern), "<$01|$&>$$"));
+    }
+  }
 }
 
 TEST(RegexGuardCompileTest, ReplacementUsesGoogleSqlCaptures) {

@@ -5914,10 +5914,10 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
   RET_IF(In(id, SF::kAddMonths, SF::kDateTrunc) &&
              first_t().GetType() == TT::kDate,
          {TT::kDate});
-  if (In(id, SF::kRegexpExtract, SF::kRegexpSubstr, SF::kReverse, SF::kRepeat,
-         SF::kReplace, SF::kLpad, SF::kRpad, SF::kSubstr, SF::kSubstring,
-         SF::kLeft, SF::kRight, SF::kTrim, SF::kLtrim, SF::kRtrim, SF::kUpper,
-         SF::kLower))
+  if (In(id, SF::kRegexpExtract, SF::kRegexpSubstr, SF::kRegexpReplace,
+         SF::kReverse, SF::kRepeat, SF::kReplace, SF::kLpad, SF::kRpad,
+         SF::kSubstr, SF::kSubstring, SF::kLeft, SF::kRight, SF::kTrim,
+         SF::kLtrim, SF::kRtrim, SF::kUpper, SF::kLower))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
     bool bytes = false;

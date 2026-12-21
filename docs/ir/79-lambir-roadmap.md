@@ -139,9 +139,9 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 **W2.2 の固定幅結果**。文字列入力専用の LLVM 呼出しを統合し、[最大 3 引数と型情報](73-execution-contract.md) を渡す。DATE_DIFF、DATE_TRUNC、NEXT_DAY、2 引数の LAST_DAY の評価で AST の日付処理を共有する。
 
-**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。125 ID の 322 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 154 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
+**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。127 ID の 325 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 152 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
-**W2.2 の正規表現**。照合・抽出・位置検索の 8 ID、20 通りの引数型を [共通呼出規約](73-execution-contract.md) に移行した。[通常評価と LLVM の差分](78-verification.md) は抽出の NULL と空文字列を区別する。置換の一時出力の予算管理と配列を返す関数は未移行。
+**W2.2 の正規表現**。照合・抽出・位置検索の 8 ID、20 通りの引数型を [共通呼出規約](73-execution-contract.md) に移行した。[通常評価と LLVM の差分](78-verification.md) は抽出の NULL と空文字列を区別する。置換の 2 ID、3 通りは出力長を先に求め、[割当済みの領域に直接書く](73-execution-contract.md)。配列を返す 3 ID は未移行。
 
 **W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、NULLIF、エラー回復を含む。精度・小数桁を指定した CAST・SAFE_CAST、文字列からの変換、NUMERIC の再スケールを通常評価と LLVM に接続した。[NUMERIC を含む複数出力](../../executor/high_ir_test.cpp) から、射影と [グループなしの SUM・AVG・MIN・MAX・COUNT](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) に値を渡す。グループ付き集約の compact 状態と圧縮列の直接入力は残る。
 

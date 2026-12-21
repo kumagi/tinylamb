@@ -1045,6 +1045,29 @@ TEST(DifferentialTest, Evaluate_LikePatterns_MatchesAcrossPaths) {
   tally.Summarize("like");
 }
 
+TEST(DifferentialTest, RegexReplacementMasksInvalidRewritesAndPatterns) {
+  const auto s = ColumnValueExp("s"), pattern = ColumnValueExp("t");
+  const auto replace = FunctionCallExp(
+      "regexp_replace", {s, pattern, ConstantValueExp(TextValue(R"(<\1>)"))});
+  const auto skip = BinaryExpressionExp(s, BinaryOperation::kEquals,
+                                        ConstantValueExp(TextValue("skip")));
+  const std::vector<Row> rows{Row({TextValue("a12b"), TextValue("([0-9]+)")}),
+                              Row({TextValue("猫猫"), TextValue("(猫)")}),
+                              Row({TextValue("none"), TextValue("(z)")}),
+                              Row({TextValue("skip"), TextValue("[")}),
+                              Row({TextValue("skip"), TextValue("s")}),
+                              Row({TextValue("bad"), TextValue("b")}),
+                              Row({Value(), TextValue("[")}),
+                              Row({TextValue("abc"), Value()})};
+
+  for (const auto& expr : {replace, FunctionCallExp("iferror", {replace, s}),
+                           FunctionCallExp("if", {skip, s, replace}),
+                           FunctionCallExp("iserror", {replace})}) {
+    SCOPED_TRACE(expr->ToString());
+    CheckScalarStage(expr, StringSchema(), rows);
+  }
+}
+
 TEST(DifferentialTest, RegexStagesRespectNullsGuardsAndRecovery) {
   using enum BinaryOperation;
   const auto s = ColumnValueExp("s"), pattern = ColumnValueExp("t");

@@ -34,6 +34,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
+#include "common/regex_guard.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
@@ -122,6 +123,21 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
   } else if (id == ScalarFunctionId::kRepeat) {
     ASSIGN_OR_RETURN(RepeatedText, text, RepeatedText::Prepare(input, arg));
     result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
+  } else if ((id == ScalarFunctionId::kRegexpReplace ||
+              id == ScalarFunctionId::kByteRegexpReplace) &&
+             second && replacement) {
+    // Allocate only the measured output. Borrow also handles an unchanged
+    // input or a direct capture, without copying into a temporary string.
+    const RegexOutput output{
+        this, [](void* context, size_t size) -> StatusOr<char*> {
+          auto& arena = *static_cast<LambStageArena*>(context);
+          if (auto* dst = arena.Allocate(size)) return dst;
+          return arena.GetStatus();
+        }};
+    ASSIGN_OR_RETURN(
+        std::string_view, part,
+        ReplaceCheckedRegexInto(input, *second, *replacement, bytes, output));
+    result = Borrow(part);
   } else if ((id == ScalarFunctionId::kRegexpExtract ||
               id == ScalarFunctionId::kByteRegexpExtract ||
               id == ScalarFunctionId::kRegexpSubstr) &&

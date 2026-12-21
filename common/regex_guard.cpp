@@ -6,6 +6,7 @@
 #include <bit>
 #include <bitset>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "common/statement_deadline.hpp"
 #include "common/string_util.hpp"
 #ifdef TINYLAMB_HAVE_RE2
 #include <re2/re2.h>
@@ -838,10 +840,9 @@ StatusOr<std::regex> CompileModeRegex(std::string_view pattern,
 
 struct ReplacementProgram {
   std::optional<std::regex> compiled;
-  std::string format;
   std::vector<RewritePiece> rewrite_pieces;
   std::optional<uint8_t> single_capture;
-  uint8_t nsubmatch = 0;
+  uint8_t nsubmatch = 1;
   std::optional<LinearPrefixVM> prefix_vm;
   bool has_dot = false;
 #ifdef TINYLAMB_HAVE_RE2
@@ -850,28 +851,68 @@ struct ReplacementProgram {
 #endif
 };
 
-StatusOr<std::string_view> ApplyRewriteOrCapture(
-    const ReplacementProgram& prog,
-    const std::array<std::string_view, 10>& captures, std::string* out) {
-  if (prog.single_capture.has_value()) {
-    return captures[*prog.single_capture];
+using Captures = std::array<std::string_view, 10>;
+
+// Enumerate matches using the same engine on both passes. Capture views point
+// into the input, so neither pass needs a list of matches or an output buffer.
+template <typename Visit>
+Status VisitReplacements(ReplacementProgram& program, std::string_view input,
+                         std::string_view pattern, bool byte_mode,
+                         Visit visit) {
+  const bool linear_ok = byte_mode || !program.has_dot || IsAllAscii(input);
+  Captures captures{};
+  if (program.prefix_vm && linear_ok) {
+    if (program.prefix_vm->Match(input, captures))
+      return visit(0, input.size(), captures);
+    return Status::kSuccess;
   }
-  out->clear();
-  size_t total = 0;
-  for (const RewritePiece& p : prog.rewrite_pieces) {
-    const size_t bytes =
-        p.is_capture ? captures[p.capture_index].size() : p.literal.size();
-    if (bytes > out->max_size() - total) {
-      return StatusError(StatusCode::kTooBigData,
-                         "regular expression replacement is too large");
+#ifdef TINYLAMB_HAVE_RE2
+  if (program.linear && linear_ok) {
+    std::array<absl::string_view, 10> groups{};
+    const absl::string_view text(input.data(), input.size());
+    const auto anchor =
+        program.anchored_both ? RE2::ANCHOR_BOTH : RE2::UNANCHORED;
+    size_t pos = 0, last_end = std::string_view::npos;
+    while (program.linear->Match(text, pos, input.size(), anchor, groups.data(),
+                                 program.nsubmatch)) {
+      const size_t begin = groups[0].data() - text.data();
+      const size_t end = begin + groups[0].size();
+      // GlobalReplace suppresses a second empty match at the same boundary.
+      // The RE2 program uses Latin1, so advancing consumes exactly one byte.
+      if (begin == end && begin == last_end) {
+        if (end == input.size()) break;
+        pos = end + 1;
+        continue;
+      }
+      for (size_t i = 0; i < program.nsubmatch; ++i) {
+        const auto g = groups[i];
+        captures[i] = g.empty() ? input.substr(begin, 0)
+                                : std::string_view(g.data(), g.size());
+      }
+      RETURN_IF_FAIL(visit(begin, end, captures));
+      if (program.anchored_both) break;
+      pos = last_end = end;
     }
-    total += bytes;
+    return Status::kSuccess;
   }
-  out->reserve(total);
-  for (const RewritePiece& p : prog.rewrite_pieces) {
-    out->append(p.is_capture ? captures[p.capture_index] : p.literal);
+#endif
+  if (!program.compiled) {
+    ASSIGN_OR_RETURN(std::regex, re, CompileModeRegex(pattern, byte_mode));
+    program.compiled.emplace(std::move(re));
   }
-  return std::string_view(*out);
+  for (std::cregex_iterator
+           it(input.data(), input.data() + input.size(), *program.compiled),
+       end;
+       it != end; ++it) {
+    for (size_t i = 0; i < program.nsubmatch; ++i) {
+      const auto& part = (*it)[i];
+      captures[i] =
+          std::string_view(part.first, static_cast<size_t>(part.length()));
+    }
+    const size_t begin = captures[0].data() - input.data();
+    RETURN_IF_FAIL(visit(begin, begin + captures[0].size(), captures));
+  }
+  return Status::kSuccess;
 }
 
 StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
@@ -910,35 +951,28 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
     compiled.emplace(std::move(re));
   }
 
-  std::string format;
-  format.reserve(replacement.size() * 2);
   std::vector<RewritePiece> pieces;
-  pieces.reserve(replacement.size());
-  uint8_t nsubmatch = 0;
+  uint8_t nsubmatch = 1;
   for (size_t i = 0; i < replacement.size(); ++i) {
     const char c = replacement[i];
     char lit = c;
-    if (c == '$') {
-      format += "$$";
-    } else if (c != '\\') {
-      format.push_back(c);
-    } else if (++i == replacement.size()) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "trailing backslash in regular expression replacement");
-    } else if (const char esc = replacement[i]; esc == '\\') {
-      format.push_back('\\');
-      lit = '\\';
-    } else if (esc >= '0' && esc <= '9' &&
-               std::cmp_less_equal(esc - '0', mark_count)) {
-      const auto idx = static_cast<uint8_t>(esc - '0');
-      nsubmatch = std::max<uint8_t>(nsubmatch, idx + 1U);
-      pieces.push_back({true, idx, {}});
-      format += (esc == '0') ? "$&" : (std::string("$0") + esc);
-      continue;
-    } else {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "invalid regular expression replacement escape");
+    if (c == '\\') {
+      if (++i == replacement.size()) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "trailing backslash in regular expression replacement");
+      } else if (const char esc = replacement[i]; esc == '\\') {
+        lit = '\\';
+      } else if (esc >= '0' && esc <= '9' &&
+                 std::cmp_less_equal(esc - '0', mark_count)) {
+        const auto idx = static_cast<uint8_t>(esc - '0');
+        nsubmatch = std::max<uint8_t>(nsubmatch, idx + 1U);
+        pieces.push_back({true, idx, {}});
+        continue;
+      } else {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid regular expression replacement escape");
+      }
     }
     if (!pieces.empty() && !pieces.back().is_capture) {
       pieces.back().literal.push_back(lit);
@@ -960,7 +994,6 @@ StatusOr<ReplacementProgram> CompileReplacement(std::string_view pattern,
   }
   return ReplacementProgram{
       .compiled = std::move(compiled),
-      .format = std::move(format),
       .rewrite_pieces = std::move(pieces),
       .single_capture = single_capture,
       .nsubmatch = nsubmatch,
@@ -996,8 +1029,7 @@ StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
                    CompileReplacement(pattern, replacement, byte_mode));
   ++g_replacement_full_compiles;
   size_t bytes = EstimateEntryBytes(
-      sizeof(ReplacementCacheEntry),
-      pattern.size() + replacement.size() + compiled.format.size(),
+      sizeof(ReplacementCacheEntry), pattern.size() + replacement.size(),
       compiled.compiled.has_value() ? pattern.size() : 0);
   for (const RewritePiece& p : compiled.rewrite_pieces) {
     AddSat(bytes, sizeof(RewritePiece) + p.literal.size());
@@ -1940,70 +1972,89 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
                                        "REGEXP_INSTR failed");
 }
 
-StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
+StatusOr<std::string_view> ReplaceCheckedRegexInto(std::string_view input,
                                                    std::string_view pattern,
                                                    std::string_view replacement,
-                                                   std::string* scratch,
-                                                   bool byte_mode) try {
-  if (scratch == nullptr) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "null scratch buffer in regular expression replacement");
-  }
-  if (input.empty()) {
-    input = "";
-  }
+                                                   bool byte_mode,
+                                                   RegexOutput output) try {
+  if (!output.allocate) return Status::kInvalidArgument;
+  if (input.empty()) input = "";
   std::optional<ReplacementProgram> temporary;
   ASSIGN_OR_RETURN(
       ReplacementProgram*, program,
       LookupOrCompileReplacement(pattern, replacement, byte_mode, &temporary));
-  if (program->prefix_vm.has_value() &&
-      (byte_mode || !program->has_dot || IsAllAscii(input))) {
-    std::array<std::string_view, 10> captures{};
-    if (!program->prefix_vm->Match(input, captures)) {
-      return input;
-    }
-    return ApplyRewriteOrCapture(*program, captures, scratch);
-  }
-#ifdef TINYLAMB_HAVE_RE2
-  if (program->linear &&
-      (byte_mode || !program->has_dot || IsAllAscii(input))) {
-    const absl::string_view input_sp(input.data(), input.size());
-    if (program->anchored_both) {
-      std::array<absl::string_view, 10> submatches{};
-      if (!program->linear->Match(input_sp, 0, input_sp.size(),
-                                  RE2::ANCHOR_BOTH, submatches.data(),
-                                  program->nsubmatch)) {
-        return input;
+  size_t size = 0;
+  char* buffer = nullptr;
+  for (int pass = 0; pass < 2; ++pass) {
+    size_t written = 0, previous = 0, matches = 0;
+    std::optional<std::string_view> borrowed;
+    auto append = [&](std::string_view part) -> Status {
+      if (part.size() > UINT32_MAX - written) return Status::kTooBigData;
+      if (buffer && !part.empty()) {
+        if (part.size() > size - written) return Status::kCorrupt;
+        std::memcpy(buffer + written, part.data(), part.size());
       }
-      std::array<std::string_view, 10> captures{};
-      for (size_t i = 0; i < program->nsubmatch; ++i) {
-        const absl::string_view sub = submatches[i];
-        captures[i] = sub.empty() ? std::string_view("")
-                                  : std::string_view(sub.data(), sub.size());
+      written += part.size();
+      return Status::kSuccess;
+    };
+    auto match = [&](size_t begin, size_t end,
+                     const Captures& groups) -> Status {
+      if ((matches++ & 1023U) == 0) {
+        const auto* flag = ThreadStatementCancelFlag();
+        const auto deadline = ThreadStatementDeadlineNs();
+        if ((flag && flag->load(std::memory_order_acquire)) ||
+            (deadline &&
+             std::chrono::duration_cast<std::chrono::nanoseconds>(
+                 std::chrono::steady_clock::now().time_since_epoch())
+                     .count() >= deadline))
+          return Status::kQueryCanceled;
       }
-      return ApplyRewriteOrCapture(*program, captures, scratch);
-    }
-    scratch->assign(input.data(), input.size());
-    if (RE2::GlobalReplace(
-            scratch, *program->linear,
-            absl::string_view(replacement.data(), replacement.size())) == 0) {
-      return input;
-    }
-    return std::string_view(*scratch);
+      RETURN_IF_FAIL(append(input.substr(previous, begin - previous)));
+      if (begin == 0 && end == input.size() && program->single_capture)
+        borrowed = groups[*program->single_capture];
+      for (const auto& piece : program->rewrite_pieces)
+        RETURN_IF_FAIL(append(piece.is_capture
+                                  ? groups[piece.capture_index]
+                                  : std::string_view(piece.literal)));
+      previous = end;
+      return Status::kSuccess;
+    };
+    RETURN_IF_FAIL(
+        VisitReplacements(*program, input, pattern, byte_mode, match));
+    if (!matches) return input;
+    if (matches == 1 && borrowed) return *borrowed;
+    RETURN_IF_FAIL(append(input.substr(previous)));
+    if (pass == 0) {
+      if (!written) return input.substr(0, 0);
+      size = written;
+      ASSIGN_OR_RETURN(char*, data, output.allocate(output.context, size));
+      if (!data) return Status::kMemoryLimitExceeded;
+      buffer = data;
+    } else if (written != size)
+      return Status::kCorrupt;
   }
-#endif
-  if (!program->compiled.has_value()) {
-    ASSIGN_OR_RETURN(std::regex, re, CompileModeRegex(pattern, byte_mode));
-    program->compiled.emplace(std::move(re));
-  }
-  scratch->clear();
-  std::regex_replace(std::back_inserter(*scratch), input.begin(), input.end(),
-                     *program->compiled, program->format);
-  return std::string_view(*scratch);
+  return std::string_view(buffer, size);
 } catch (...) {
   return CurrentRegexExceptionToStatus(
       "regular expression replacement ran out of memory",
       "regular expression replacement failed unexpectedly");
+}
+
+StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
+                                                   std::string_view pattern,
+                                                   std::string_view replacement,
+                                                   std::string* scratch,
+                                                   bool byte_mode) {
+  if (!scratch)
+    return StatusError(StatusCode::kInvalidArgument,
+                       "null scratch buffer in regular expression replacement");
+  return ReplaceCheckedRegexInto(
+      input, pattern, replacement, byte_mode,
+      {scratch, [](void* ctx, size_t n) -> StatusOr<char*> {
+         auto& out = *static_cast<std::string*>(ctx);
+         out.resize(n);
+         return out.data();
+       }});
 }
 
 StatusOr<std::string> ReplaceCheckedRegex(std::string_view input,

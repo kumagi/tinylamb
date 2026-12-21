@@ -2310,6 +2310,23 @@ TEST(FunctionCallTest, ReplaceUsesFirstArgumentTypeForMixedTextAndBytes) {
   }
 }
 
+TEST(FunctionCallTest, RegexReplacementRetainsBytesType) {
+  const Schema schema;
+  auto bytes = [](std::string_view text) {
+    return ConstantValueExp(Value::Bytes(text));
+  };
+
+  for (auto name : {"regexp_replace", "byte_regexp_replace"}) {
+    const auto expr =
+        FunctionCallExp(name, {bytes("abab"), bytes("a"), bytes("z")});
+    ASSIGN_OR_ASSERT_FAIL(Value, out, expr->TryEvaluate(Row{}, schema));
+
+    EXPECT_EQ(out, Value::Bytes("zbzb"));
+    EXPECT_EQ(expr->ResultType(schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(expr->ResultType(schema, schema).GetType(), TypeTag::kBytes);
+  }
+}
+
 TEST(FunctionCallTest, RegexExtractionPreservesInputDomainAndEmptyMatches) {
   const Schema schema;
   for (bool bytes : {false, true}) {
