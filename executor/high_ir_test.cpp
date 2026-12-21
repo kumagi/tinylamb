@@ -34,6 +34,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
@@ -188,6 +189,7 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
     }
     EXPECT_EQ(copy.Size(), std::min(count, size_t{42}));
   };
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   run(*a);
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), 0U);
   run(*b);
@@ -223,6 +225,9 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
   if (calls)
     EXPECT_NE(complete.str().find("lamb_select_jit_batches=1"),
               std::string::npos);
+  // Evict the shared JIT cache so R4b cache-hit promotion does not mask the
+  // check that a separate activation keeps its own cold warmup counter.
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   run(next);
   ASSERT_TRUE(next.ObservedRows());
   EXPECT_EQ(next.ObservedRows()->input, count);

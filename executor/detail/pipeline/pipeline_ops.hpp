@@ -220,6 +220,8 @@ class TupleCollectionSource final : public PipelineSource {
 // code is shared. Input pointers and output rows belong to the caller.
 struct LambSelectionKernel {
   std::atomic<size_t> rows{};
+  std::atomic<bool> lookup_done{false};
+  std::atomic<bool> promoted{false};
   std::once_flag promote;
   std::optional<JitInt64Kernels> kernel;
 };
@@ -647,6 +649,7 @@ class FilterOp final : public PipelineOperator {
   bool worker_{};
   std::optional<JitInt64Kernels> fused_;
   std::weak_ptr<const void> fused_project_;
+  std::weak_ptr<const void> fused_lookup_project_;
 
   Expression predicate_;
   Schema input_schema_;
@@ -729,7 +732,8 @@ class ProjectOp final : public PipelineOperator {
   Projection* EnsureProjection();
   StatusOr<bool> TryRunStage(PipelineContext* ctx, const DataChunk& input,
                              DataChunk* output, DataChunk* owned,
-                             FilterOp* filter, bool native = true);
+                             FilterOp* filter, bool native = true,
+                             bool* ran_native = nullptr);
   Status EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                          DataChunk* output, DataChunk* owned);
   Status ProcessOwned(PipelineContext* ctx, DataChunk* input, DataChunk* output,

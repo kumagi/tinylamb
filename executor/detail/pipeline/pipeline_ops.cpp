@@ -1781,15 +1781,38 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
 }
 
 namespace {
-template <typename Compile>
+template <typename Lookup, typename Compile>
 const JitInt64Kernels* BindSelectionKernel(LambSelectionKernel& binding,
                                            size_t rows, size_t threshold,
-                                           Compile compile) {
+                                           Lookup lookup, Compile compile) {
+  if (threshold == SIZE_MAX) return nullptr;
+  // Keep counting up to threshold even after an R4b cache hit so callers
+  // sharing this counter (e.g. FilterOp::TrySelectProject) still observe
+  // true row volume when deciding whether to compile an uncached fused kernel.
+  bool reached = true;
   if (binding.rows.load(std::memory_order_relaxed) < threshold) {
     const auto before = binding.rows.fetch_add(rows, std::memory_order_relaxed);
-    if (before < threshold && rows < threshold - before) return nullptr;
+    reached = before >= threshold || rows >= threshold - before;
+  }
+  if (binding.promoted.load(std::memory_order_acquire))
+    return binding.kernel ? &*binding.kernel : nullptr;
+  if (!reached) {
+    // R4b: probe the process-wide JIT cache once per binding without
+    // compiling or blocking so already-resident kernels skip warmup.
+    if (rows > 0 &&
+        !binding.lookup_done.exchange(true, std::memory_order_relaxed) &&
+        !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+      if (auto cached = lookup()) {
+        std::call_once(binding.promote,
+                       [&] { binding.kernel = std::move(cached); });
+        binding.promoted.store(true, std::memory_order_release);
+        return binding.kernel ? &*binding.kernel : nullptr;
+      }
+    }
+    return nullptr;
   }
   std::call_once(binding.promote, [&] { binding.kernel = compile(); });
+  binding.promoted.store(true, std::memory_order_release);
   return binding.kernel ? &*binding.kernel : nullptr;
 }
 
@@ -1809,11 +1832,17 @@ const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
     if (!std::ranges::equal(layouts,
                             std::span(binding.layouts).first(slot_count)))
       continue;
-    return BindSelectionKernel(binding.selection, rows, threshold, [&] {
-      return JitInt64Kernels::CompilePackedSelection(
-          cold.stage.program, std::span(binding.layouts).first(slot_count),
-          input_columns);
-    });
+    const auto bound_layouts = std::span(binding.layouts).first(slot_count);
+    return BindSelectionKernel(
+        binding.selection, rows, threshold,
+        [&] {
+          return JitInt64Kernels::LookupPackedSelection(
+              cold.stage.program, bound_layouts, input_columns);
+        },
+        [&] {
+          return JitInt64Kernels::CompilePackedSelection(
+              cold.stage.program, bound_layouts, input_columns);
+        });
   }
   return nullptr;
 }
@@ -5051,9 +5080,12 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
       (require_names ? input.HasNamedLayout(schema)
                      : input.HasLayout(schema)) &&
       BindStageInputs(input, filter.stage, views)) {
-    const auto* kernel = BindSelectionKernel(binding, n, threshold, [&] {
-      return JitInt64Kernels::CompileSelection(filter.stage.program);
-    });
+    const auto* kernel = BindSelectionKernel(
+        binding, n, threshold,
+        [&] { return JitInt64Kernels::LookupSelection(filter.stage.program); },
+        [&] {
+          return JitInt64Kernels::CompileSelection(filter.stage.program);
+        });
     if (kernel) {
       rows.resize(n);
       const auto count = kernel->RunSelection(
@@ -5227,18 +5259,20 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
 
   // Only the path that publishes a batch may consume eligibility credit.
   const size_t before = compiled_->flat.rows.load(std::memory_order_relaxed);
-  const bool native =
-      JitInt64Kernels::Available() &&
-      (before >= compiled_->threshold || n >= compiled_->threshold - before);
-  ASSIGN_OR_RETURN(
-      bool, ran,
-      project.TryRunStage(ctx, input, output, nullptr, this, native));
+  const bool allow_jit =
+      JitInt64Kernels::Available() && compiled_->threshold != SIZE_MAX;
+  const bool native = allow_jit && (before >= compiled_->threshold ||
+                                    n >= compiled_->threshold - before);
+  bool ran_native = false;
+  ASSIGN_OR_RETURN(bool, ran,
+                   project.TryRunStage(ctx, input, output, nullptr, this,
+                                       native, &ran_native));
   if (!ran) return false;
   const size_t count = output->Size();
-  if (before < compiled_->threshold)
+  if (compiled_->threshold != SIZE_MAX && before < compiled_->threshold)
     compiled_->flat.rows.fetch_add(n, std::memory_order_relaxed);
   RecordBatch(n, count);
-  if (!native) return true;
+  if (!ran_native) return true;
   compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
   if (ctx) ctx->lamb_fused_jit_batches.fetch_add(1, std::memory_order_relaxed);
   return true;
@@ -5335,7 +5369,8 @@ struct ProjectOp::StageScratch {
 StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                                       const DataChunk& input, DataChunk* output,
                                       DataChunk* owned, FilterOp* filter,
-                                      bool native) {
+                                      bool native, bool* ran_native) {
+  if (ran_native) *ran_native = false;
   const size_t n = input.Size();
   if (!n || n > kDefaultVectorSize || input.PhysicalSize() > UINT32_MAX ||
       !input.HasNamedLayout(input_schema_))
@@ -5364,6 +5399,45 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     } else if (const auto* slot = std::get_if<size_t>(&binding);
                slot && input.ColumnAt(*slot).Size() != input.PhysicalSize()) {
       return false;
+    }
+  }
+  // Workers share the standalone kernel. An adjacent filter owns its
+  // fused binding and may be paired with a different projection on replay.
+  auto bind = [&](auto&& consume) {
+    std::vector<const LambScalar*> programs;
+    std::vector<std::span<const size_t>> columns;
+    if (stage) columns.emplace_back(stage->stage.inputs);
+    auto append = [&](const LambProjectionStage::Item& item) {
+      programs.push_back(&item.program);
+      if (stage) columns.emplace_back(item.inputs);
+    };
+    if (projection.dag)
+      append(projection.dag->stage);
+    else
+      for (const auto& binding : projection.outputs)
+        if (auto* item = std::get_if<LambProjectionStage::Bound>(&binding))
+          append(item->stage);
+    return consume(programs, columns);
+  };
+  // R4b: promote a fused filter-project pair immediately when its compiled
+  // stage is already resident in the JIT cache, without compiling or blocking.
+  if (!native && filter && stage && JitInt64Kernels::Available() &&
+      filter->compiled_->threshold != SIZE_MAX) {
+    if (filter->fused_project_.lock() == compiled_) {
+      if (filter->fused_) native = true;
+    } else if (filter->fused_lookup_project_.lock() != compiled_) {
+      filter->fused_lookup_project_ = compiled_;
+      if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+        auto cached = bind([&](const auto& programs, const auto& columns) {
+          return JitInt64Kernels::LookupStage(programs, &stage->stage.program,
+                                              columns);
+        });
+        if (cached) {
+          filter->fused_ = std::move(cached);
+          filter->fused_project_ = compiled_;
+          native = true;
+        }
+      }
     }
   }
   if (!native && (!ctx || !stage)) return false;
@@ -5439,24 +5513,6 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
          item ? item->literals.data() : nullptr, scratch.values.data(),
          scratch.nulls.data()});
   }
-  // Workers share the standalone kernel. An adjacent filter owns its
-  // fused binding and may be paired with a different projection on replay.
-  auto bind = [&](auto&& consume) {
-    std::vector<const LambScalar*> programs;
-    std::vector<std::span<const size_t>> columns;
-    if (stage) columns.emplace_back(stage->stage.inputs);
-    auto append = [&](const LambProjectionStage::Item& item) {
-      programs.push_back(&item.program);
-      if (stage) columns.emplace_back(item.inputs);
-    };
-    if (projection.dag)
-      append(projection.dag->stage);
-    else
-      for (const auto& binding : projection.outputs)
-        if (auto* item = std::get_if<LambProjectionStage::Bound>(&binding))
-          append(item->stage);
-    return consume(programs, columns);
-  };
   auto compile = [&] {
     return bind([&](const auto& programs, const auto& columns) {
       return JitInt64Kernels::CompileStage(
@@ -5533,6 +5589,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
   RETURN_IF_FAIL(check());
   if (count > n) return false;  // Includes the checked overflow sentinel.
+  if (ran_native) *ran_native = native;
   for (size_t i = 0; i < count; ++i) {
     if (!filter) logical[i] = static_cast<uint32_t>(i);
     if (logical[i] >= n) return Status::kInvalidArgument;

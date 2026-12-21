@@ -1139,7 +1139,9 @@ TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
                                      ColumnValueExp("lv"));
   // The first four candidates run cold at threshold eight. Later batches
   // promote the same predicate, even when a previous pair failed to match.
-  for (const char* limit : {"1", "8", "1000"}) {
+  // Run coldest threshold first so R4b cache-hit promotion from an earlier
+  // iteration does not mask the cold warmup checks at 1000 and 8.
+  for (const char* limit : {"1000", "8", "1"}) {
     ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
     SCOPED_TRACE(limit);
     for (bool exhaust : {false, true}) {
@@ -3984,6 +3986,194 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesDoubleKeysNanNegZeroAndNull) {
     }
   }
   EXPECT_TRUE(saw_zero && saw_nan && saw_null && saw_pos);
+}
+
+TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
+  if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum BinaryOperation;
+  const std::string kDisable = std::to_string(SIZE_MAX);
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const auto x = ColumnValueExp("t.x");
+  DataChunk input(schema, 5);
+  for (int64_t i = 0; i < 5; ++i) input.Append(Row({Value(i)}));
+
+  // 1. LookupSelection (FilterOp and SelectStageRows).
+  {
+    const auto sq = BinaryExpressionExp(x, kMultiply, x);
+    const auto pred = BinaryExpressionExp(
+        BinaryExpressionExp(BinaryExpressionExp(sq, kAdd, sq), kSubtract, x),
+        kGreaterThan, ConstantValueExp(Value(int64_t{10})));
+    LambLiteralFrame literals;
+    const auto fstage = LambFilterStage::Match(pred, schema, &literals);
+    ASSERT_TRUE(fstage && fstage->predicate);
+    ASSERT_FALSE(JitInt64Kernels::LookupSelection(fstage->predicate->program));
+
+    auto run_filter = [&](const char* limit) {
+      ScopedEnvVar env("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
+      FilterOp op(pred, schema, fstage);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      DataChunk out;
+      bool exhausted = false;
+      EXPECT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+      EXPECT_EQ(out.Size(), 2U);
+      if (out.Size() == 2U) {
+        EXPECT_EQ(out.RowAt(0), Row({Value(int64_t{3})}));
+        EXPECT_EQ(out.RowAt(1), Row({Value(int64_t{4})}));
+      }
+      return ctx.lamb_select_jit_batches.load();
+    };
+
+    EXPECT_EQ(run_filter("100000"), 0U);
+    EXPECT_FALSE(JitInt64Kernels::LookupSelection(fstage->predicate->program));
+    EXPECT_EQ(run_filter("1"), 1U);
+    EXPECT_EQ(run_filter("100000"), 1U);
+    EXPECT_EQ(run_filter(kDisable.c_str()), 0U);
+    {
+      ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+      EXPECT_EQ(run_filter("100000"), 0U);
+    }
+
+    // Direct SelectStageRows with threshold == SIZE_MAX also skips lookup.
+    LambProjectionStage::Bound bound{*fstage->predicate, std::move(literals),
+                                     std::nullopt};
+    LambSelectionKernel binding;
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    std::vector<uint32_t> rows;
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, used_jit,
+        SelectStageRows(&ctx, input, schema, bound, binding, SIZE_MAX, rows));
+    EXPECT_FALSE(used_jit);
+    EXPECT_EQ(ctx.lamb_select_jit_batches.load(), 0U);
+    EXPECT_EQ(rows, (std::vector<uint32_t>{3, 4}));
+  }
+
+  // 2. LookupStage(span) (fused FilterOp::TrySelectProject).
+  {
+    const auto base =
+        BinaryExpressionExp(BinaryExpressionExp(x, kMultiply, x), kSubtract, x);
+    const auto pred = BinaryExpressionExp(
+        BinaryExpressionExp(base, kAdd, BinaryExpressionExp(x, kAdd, x)),
+        kGreaterThan, ConstantValueExp(Value(int64_t{10})));
+    const auto proj_expr = BinaryExpressionExp(
+        BinaryExpressionExp(base, kAdd, ConstantValueExp(Value(int64_t{7}))),
+        kSubtract, ConstantValueExp(Value(int64_t{0})));
+    const auto fstage = LambFilterStage::Match(pred, schema);
+    const auto pitem = LambProjectionStage::Match(0, proj_expr, schema);
+    ASSERT_TRUE(fstage && fstage->predicate && pitem);
+    constexpr LambOrigin kOrigin{7, 3};
+    auto pstage = std::make_shared<LambProjectionStage>();
+    pstage->items = {*pitem};
+    pstage->filter_origin = kOrigin;
+    const std::vector<NamedExpression> cols{{"y", proj_expr}};
+
+    auto run_fused = [&](const char* limit, size_t batches) {
+      ScopedEnvVar env("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
+      FilterOp filter(pred, schema, fstage, FilterOp::Estimate{kOrigin, 5, 2});
+      ProjectOp project(cols, schema, {}, pstage);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      for (size_t b = 0; b < batches; ++b) {
+        DataChunk out;
+        auto ran = filter.TrySelectProject(&ctx, input, project, &out);
+        EXPECT_SUCCESS(ran.GetStatus());
+        if (ran.HasValue() && ran.Value()) {
+          EXPECT_EQ(out.Size(), 2U);
+          if (out.Size() == 2U) {
+            EXPECT_EQ(out.RowAt(0), Row({Value(int64_t{13})}));
+            EXPECT_EQ(out.RowAt(1), Row({Value(int64_t{19})}));
+          }
+        }
+      }
+      EXPECT_EQ(filter.FusedJitBatches(), ctx.lamb_fused_jit_batches.load());
+      return ctx.lamb_fused_jit_batches.load();
+    };
+
+    EXPECT_EQ(run_fused("100000", 2), 0U);
+    EXPECT_EQ(run_fused("1", 1), 1U);
+    EXPECT_EQ(run_fused("100000", 2), 2U);
+    EXPECT_EQ(run_fused(kDisable.c_str(), 2), 0U);
+    {
+      ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+      EXPECT_EQ(run_fused("100000", 2), 0U);
+    }
+  }
+
+  // 3. LookupPackedSelection (ParallelTableScanSource::ScanPredicate).
+  {
+    ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", "for");
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create("r4b_packed_" + RandomString()));
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    const Schema scan_schema("t", {Column("k", ValueType::kInt64)});
+    {
+      auto w = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, scan_schema));
+      for (int64_t i = 0; i < 257; ++i) {
+        ASSERT_SUCCESS(tbl.Insert(w.txn_, Row({Value(i % 100)})).GetStatus());
+      }
+      ASSERT_SUCCESS(w.PreCommit());
+    }
+    {
+      auto compact = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+      ASSERT_SUCCESS(compact.PreCommit());
+    }
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+    const auto k = ColumnValueExp("k");
+    const auto pred = BinaryExpressionExp(
+        BinaryExpressionExp(
+            BinaryExpressionExp(
+                BinaryExpressionExp(BinaryExpressionExp(k, kAdd, k), kMultiply,
+                                    k),
+                kSubtract, k),
+            kAdd, ConstantValueExp(Value(int64_t{1}))),
+        kGreaterThan, ConstantValueExp(Value(int64_t{50})));
+    size_t expected_count = 0;
+    for (int64_t i = 0; i < 257; ++i) {
+      const int64_t v = i % 100;
+      if (2 * v * v - v + 1 > 50) ++expected_count;
+    }
+
+    auto run_scan = [&](const char* limit) -> std::pair<uint64_t, uint64_t> {
+      ScopedEnvVar env("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
+      std::vector<Expression> clauses{pred};
+      auto compiled = relational_detail::CompileScanFilter(
+          clauses, scan_schema, nullptr, /*compile_residual=*/false);
+      ParallelTableScanSource scan(&tbl, scan_schema, std::nullopt);
+      scan.SetRowFilter(std::move(clauses), std::move(compiled), {});
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      EXPECT_SUCCESS(scan.Open(&ctx));
+      size_t seen = 0;
+      DataChunk batch;
+      for (;;) {
+        auto more = scan.NextBatch(&ctx, &batch, 64);
+        EXPECT_SUCCESS(more.GetStatus());
+        if (!more.HasValue() || !more.Value()) break;
+        seen += batch.Size();
+      }
+      EXPECT_EQ(seen, expected_count);
+      return {ctx.lamb_for_jit_batches.load(),
+              ctx.lamb_select_jit_batches.load()};
+    };
+
+    const auto cold = run_scan("100000");
+    EXPECT_EQ(cold.first, 0U);
+    EXPECT_EQ(cold.second, 0U);
+    const auto warm = run_scan("1");
+    EXPECT_GT(warm.first, 0U);
+    const auto hit = run_scan("100000");
+    EXPECT_GT(hit.first, 0U);
+    const auto disabled = run_scan(kDisable.c_str());
+    EXPECT_EQ(disabled.first, 0U);
+    EXPECT_EQ(disabled.second, 0U);
+    {
+      ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT", "1");
+      const auto stage_off = run_scan("100000");
+      EXPECT_EQ(stage_off.first, 0U);
+      EXPECT_EQ(stage_off.second, 0U);
+    }
+    ASSERT_SUCCESS(ro.Abort());
+  }
 }
 
 }  // namespace
