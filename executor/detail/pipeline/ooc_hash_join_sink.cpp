@@ -2446,6 +2446,11 @@ size_t EstimateChunkMemBytes(const DataChunk& chunk, size_t n) noexcept {
           bytes += s.length;
         }
       }
+    } else if (col.Type() == ValueType::kTimestamp ||
+               col.Type() == ValueType::kDatetime) {
+      bytes += n * sizeof(TimestampValue);
+    } else if (col.Type() == ValueType::kInterval) {
+      bytes += n * (sizeof(Value) + sizeof(IntervalValue));
     } else {
       bytes += n * sizeof(int64_t);
     }

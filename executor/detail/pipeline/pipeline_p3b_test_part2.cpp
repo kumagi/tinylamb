@@ -13478,5 +13478,52 @@ TEST(PipelineP3bTest, NativeTemporalWindowInMemoryAndForcedSpill) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3bTest, HashBuildColumnarGrantSizesNativeTemporalPayloads) {
+  const Schema l_schema("l", {Column("k", ValueType::kInt64)});
+  const Schema r_schema(
+      "r",
+      {Column("k", ValueType::kInt64), Column("ts", ValueType::kTimestamp),
+       Column("dt", ValueType::kDatetime), Column("iv", ValueType::kInterval)});
+  constexpr size_t kBatches = 4;
+  constexpr size_t kBatchRows = 1024;
+  constexpr size_t kTotalRows = kBatches * kBatchRows;
+  constexpr size_t kMinRowBytes = sizeof(RowPosition) + sizeof(int64_t) +
+                                  2 * sizeof(TimestampValue) + sizeof(Value) +
+                                  sizeof(IntervalValue);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(size_t{4} << 20, 0));
+  PipelineContext ctx(nullptr, std::move(grant));
+  {
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = l_schema;
+    spec.right_schema = r_schema;
+    spec.kind = JoinKind::kInner;
+    spec.key_null_safe = {false};
+    spec.build_left = false;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build = std::make_shared<OocHashBuildSink>(jctx, "Build");
+    ASSERT_SUCCESS(build->Init(&ctx, 1));
+
+    for (size_t b = 0; b < kBatches; ++b) {
+      DataChunk chunk(r_schema, kBatchRows);
+      for (size_t i = 0; i < kBatchRows; ++i) {
+        const auto id = static_cast<int64_t>(b * kBatchRows + i);
+        chunk.Append(Row({Value(id), Value::Timestamp({id, 123, 0}),
+                          Value::Datetime({id, 456, 0}),
+                          Value::Interval({0, id % 30, 7})}));
+      }
+      ASSERT_SUCCESS(build->Consume(&ctx, 0, chunk));
+    }
+
+    EXPECT_FALSE(jctx->spilled);
+    EXPECT_GE(ctx.grant.UsedBytes(), kTotalRows * kMinRowBytes);
+  }
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb
