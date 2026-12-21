@@ -20,6 +20,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -40,6 +41,7 @@
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
+#include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "table/table.hpp"
@@ -977,6 +979,99 @@ TEST_F(ImplementationRulesTest, WindowRankingLimitLowersWithBoundedCost) {
   EXPECT_EQ(static_cast<const WindowPlan&>(*k0[0].plan).RankingLimit(),
             std::optional<size_t>{0});
   EXPECT_DOUBLE_EQ(k0[0].local_cost, 0.0);
+}
+
+TEST_F(ImplementationRulesTest,
+       MarkSingleJoinPrefersHashWithEquiKeysAndCrossOtherwise) {
+  const ImplementationRule& rule = FindRule("mark_single_join");
+  const Plan lp = MakeValuesLeaf("l");
+  const Plan rp = MakeValuesLeaf("r");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = lp, .estimated_rows = 10.0},
+      BestPlan{.plan = rp, .estimated_rows = 10.0}};
+  const Expression equi = MakeEq("l", "k", "r", "k");
+  const Expression non_equi =
+      MakeEq("l", "k", "r", "k", BinaryOperation::kLessThan);
+
+  for (const JoinKind kind : {JoinKind::kMark, JoinKind::kSingle}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    Memo memo;
+    const GroupId root = memo.Build({"l", "r"});
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.join_type = static_cast<uint8_t>(kind);
+
+    le.predicate = equi;
+    const auto hash_alts = rule.Apply(
+        memo, root, le, children, PhysicalProperties{}, RuleContext::Empty());
+    ASSERT_EQ(hash_alts.size(), 1U);
+    const auto hash_prod =
+        std::dynamic_pointer_cast<ProductPlan>(hash_alts[0].plan);
+    ASSERT_NE(hash_prod, nullptr);
+    EXPECT_EQ(hash_prod->Kind(), kind);
+    EXPECT_FALSE(hash_prod->LeftKeys().empty());
+
+    le.predicate = non_equi;
+    const auto cross_alts = rule.Apply(
+        memo, root, le, children, PhysicalProperties{}, RuleContext::Empty());
+    ASSERT_EQ(cross_alts.size(), 1U);
+    const auto cross_prod =
+        std::dynamic_pointer_cast<ProductPlan>(cross_alts[0].plan);
+    ASSERT_NE(cross_prod, nullptr);
+    EXPECT_EQ(cross_prod->Kind(), kind);
+    EXPECT_TRUE(cross_prod->LeftKeys().empty());
+  }
+}
+
+TEST_F(ImplementationRulesTest, StreamAggregateGuardMatchesLoweringSupport) {
+  const ImplementationRule& rule = FindRule("aggregation");
+  const Expression kcol = ColumnValueExp(ColumnName("fact", "k"));
+  const Expression vcol = ColumnValueExp(ColumnName("fact", "v"));
+  const Plan ordered = std::make_shared<BufferedSortPlan>(
+      MakeValuesLeaf("fact"),
+      std::vector<SortKey>{
+          SortKey{.expression = kcol, .ascending = true, .nulls_first = true}});
+  Memo memo;
+  const GroupId leaf = memo.Build({"fact"});
+  const GroupId agg_g = memo.EnsureDerivedGroup({"fact"}, "agg");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = ordered, .estimated_rows = 200.0}};
+
+  auto run_agg = [&](std::vector<NamedExpression> targets) {
+    LogicalExpression le{.operation = LogicalOperator::kAggregation,
+                         .children = {leaf},
+                         .target_list = std::move(targets),
+                         .partition_by = {kcol}};
+    return rule.Apply(memo, agg_g, le, children, PhysicalProperties{},
+                      RuleContext::Empty());
+  };
+  auto has_stream = [](const std::vector<PlanAlternative>& alts) {
+    return std::ranges::any_of(alts, [](const PlanAlternative& alt) {
+      return alt.plan &&
+             alt.plan->ToString().find("StreamAggregate") != std::string::npos;
+    });
+  };
+
+  EXPECT_TRUE(has_stream(
+      run_agg({NamedExpression("k", kcol),
+               NamedExpression("total", AggregateExpressionExp(
+                                            AggregationType::kSum, vcol))})));
+  EXPECT_FALSE(has_stream(
+      run_agg({NamedExpression("k", kcol),
+               NamedExpression(
+                   "cd", AggregateExpressionExp(AggregationType::kCount, vcol,
+                                                /*distinct=*/true))})));
+  EXPECT_FALSE(has_stream(run_agg(
+      {NamedExpression("k", kcol),
+       NamedExpression(
+           "sa", AggregateExpressionExp(AggregationType::kStringAgg, vcol))})));
+  EXPECT_FALSE(has_stream(run_agg(
+      {NamedExpression("k", kcol),
+       NamedExpression(
+           "plus1",
+           BinaryExpressionExp(
+               AggregateExpressionExp(AggregationType::kSum, vcol),
+               BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{1}))))})));
 }
 
 }  // namespace

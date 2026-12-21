@@ -23,6 +23,7 @@
 #include "distinct_plan.hpp"
 #include "empty_plan.hpp"
 #include "executor/detail/cost_model.hpp"
+#include "executor/detail/expression_eval.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
@@ -3893,7 +3894,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   const std::optional<size_t> equi_rows = RowEstimate(equi_est);
 
   Alts out;
-  if (cross) {
+  if (cross && !(hash && (kind == JK::kMark || kind == JK::kSingle) &&
+                 !eq.equi.empty())) {
     out.push_back(make_cross_alt());
   }
   if (eq.equi.empty()) {
@@ -4925,6 +4927,39 @@ Alts ImplProjection(const RuleArgs& a) {
   return One(RemoveIdentityProjection(std::move(in), targets),
              ch.estimated_rows, ch.estimated_rows);
 }
+// Mirrors pipeline_lowering.cpp CanStreamCombineAggregates (plus rejecting
+// compound non-group-key target expressions that lower through finalizers) so
+// StreamAggregatePlan is not offered when it would silently demote to
+// OocGroupAggSink + OocSortSink.
+bool CanStreamCombineTargets(const NEs& targets, const Exprs& gkeys,
+                             const Schema& input_schema) {
+  const StrSet key_texts = ExprTextSet(gkeys);
+  for (const NE& target : targets) {
+    const Expr& expr = target.expression;
+    if (!expr) {
+      return false;
+    }
+    if (expr->Type() != TT::kAggregateExp) {
+      if (key_texts.contains(expr->ToString())) {
+        continue;
+      }
+      return false;
+    }
+    const AggregateExpression& ae = expr->AsAggregateExpression();
+    if (ae.Distinct() || ae.NeedsGroupContext() || ae.HasInnerGroupBy() ||
+        !ae.InnerOrderBy().empty()) {
+      return false;
+    }
+    const auto shape = relational_detail::AggregateAccumulator::AnalyzeShape(
+        &ae, &input_schema);
+    if (!relational_detail::AggregateAccumulator(&ae, shape)
+             .CanSerializePartial()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Alts ImplAggregation(const RuleArgs& a) {
   if (a.req.require_row_position) {
     return {};
@@ -4995,7 +5030,8 @@ Alts ImplAggregation(const RuleArgs& a) {
   Alts alts{
       MkAlt(std::move(hash_plan), hcost + carg, emit_rows),
   };
-  if (gkeys.empty() || ChildDeliversGroupKeyOrder(ch, gkeys)) {
+  if (gkeys.empty() || (ChildDeliversGroupKeyOrder(ch, gkeys) &&
+                        CanStreamCombineTargets(targets, gkeys, csc))) {
     alts.push_back(MkAlt(make_shared<StreamAggregatePlan>(in, pl),
                          (rows * 0.8) + carg, emit_rows));
   }
