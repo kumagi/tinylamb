@@ -8408,8 +8408,10 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   if (inner_args.Size() <= kMaxInnerKernelArgs) {
     fn = inner_args.EmitTrampoline(u, u.i64, string(fn_name) + "_inner");
     if (!has_sum_double) {
+      // llvm.prefetch is inaccessiblemem_or_argmemonly.
       jit_detail::SetFunctionMemoryEffects(
-          fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
+          fn, llvm::MemoryEffects::inaccessibleOrArgMemOnly(
+                  llvm::ModRefInfo::ModRef));
     }
   }
   BB *single_check = u.BB(fn, "single.check"),
@@ -8420,6 +8422,10 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   auto* is_single = u.b.CreateIsNull(gids);
   auto* unit_weight = u.b.CreateIsNull(weights);
   auto* dense = u.b.CreateIsNull(mapping);
+  constexpr uint64_t kGroupAggPrefetchDistance = 8;
+  auto* prefetch_fn = u.Intrinsic(Intr::prefetch, {u.ptr});
+  Val* can_pf = u.And(u.Not(is_single), unit_weight);
+  Val* pf_dist = u.I64(kGroupAggPrefetchDistance);
   auto* f64 = u.b.getDoubleTy();
   auto* wide = u.b.getInt128Ty();
   auto* null_ptr = llvm::ConstantPointerNull::get(u.b.getPtrTy());
@@ -9020,6 +9026,28 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       is_single, "gid", [&]() -> Val* { return u.I64(0); },
       [&] { return u.Z64(u.LoadAt(u.i32, gids, i)); });
   auto* base = u.Mul(gid, u.I64(specs.size()));
+  // Software-prefetch the upcoming group's slots (and tags) ahead of `gids`.
+  // Guarded on `gids != nullptr && weights == nullptr && i + dist < count`
+  // so weighted non-head entries and single-group runs are never read.
+  BB* pf_bb = u.BB(fn, "ga.pf");
+  BB* pf_cont = u.BB(fn, "ga.pf.cont");
+  CBr(u, u.And(can_pf, u.Ult(pf_dist, u.Sub(count, i))), pf_bb, pf_cont);
+  SetIP(u, pf_bb);
+  Val* pf_gid = u.Z64(u.LoadAt(u.i32, gids, u.Add(i, pf_dist)));
+  Val* pf_base = u.Mul(pf_gid, u.I64(specs.size()));
+  u.b.CreateCall(prefetch_fn, {Gep(u, slot_ty, slots, pf_base), u.I32(1),
+                               u.I32(3), u.I32(1)});
+  if (specs.size() >= 4) {
+    u.b.CreateCall(prefetch_fn, {Gep(u, slot_ty, slots,
+                                     u.Add(pf_base, u.I64(specs.size() - 1))),
+                                 u.I32(1), u.I32(3), u.I32(1)});
+  }
+  if (uses_tags) {
+    u.b.CreateCall(prefetch_fn,
+                   {Gep(u, u.i8, tags, pf_base), u.I32(1), u.I32(3), u.I32(1)});
+  }
+  Br(u, pf_cont);
+  SetIP(u, pf_cont);
 
   // Append stores to a separate block chain. Its only incoming edge is
   // emitted after the last fallible transition has been checked.

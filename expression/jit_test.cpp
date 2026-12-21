@@ -4764,6 +4764,10 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
     ExpectCommonIrInvariants(ga_opt[i], "ga.ll." + std::to_string(i));
     EXPECT_NE(ga_pre[i].find("!prof"), std::string::npos);
     EXPECT_NE(ga_opt[i].find("!prof"), std::string::npos);
+    EXPECT_NE(ga_pre[i].find("@llvm.prefetch"), std::string::npos)
+        << "ga.pre." << i;
+    EXPECT_NE(ga_opt[i].find("@llvm.prefetch"), std::string::npos)
+        << "ga.ll." << i;
     const auto inner =
         ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec_inner");
     ASSERT_FALSE(inner.empty());
@@ -11686,6 +11690,124 @@ TEST(JitTest, E11E12E13LikeDecomposeConcat3AndMultiExtractFuse) {
       ExpectCommonIrInvariants(opt, "e11_e12_e13.opt");
   }
   EXPECT_TRUE(saw_concat3);
+}
+
+TEST(JitTest, GroupAggPrefetchMatchesScalarAcrossEdgeLengths) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP();
+  }
+  IrDumpCapture dump;
+  const std::array<JitGroupAggSpec, 4> specs{{
+      {.kind = JitStageAggKind::kCountStar},
+      {.kind = JitStageAggKind::kSumInt64,
+       .meta_kind_byte = 1,
+       .nullable = true},
+      {.kind = JitStageAggKind::kMaxInt64,
+       .meta_kind_byte = 1,
+       .nullable = true},
+      {.kind = JitStageAggKind::kMinDouble,
+       .meta_kind_byte = 3,
+       .nullable = true},
+  }};
+  const auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel.has_value());
+
+  const auto pre_files = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+  ASSERT_EQ(pre_files.size(), 1U);
+  ExpectCommonIrInvariants(pre_files[0], "group_agg_pf.pre");
+  size_t pf_calls = 0;
+  for (size_t pos = pre_files[0].find("call void @llvm.prefetch");
+       pos != std::string::npos;
+       pos = pre_files[0].find("call void @llvm.prefetch", pos + 1)) {
+    ++pf_calls;
+  }
+  // slots[base], slots[base + 3] (specs.size() >= 4), and tags[base].
+  EXPECT_EQ(pf_calls, 3U);
+
+  constexpr size_t kGroups = 16;
+  constexpr size_t kMaxRows = 1024;
+  std::vector<uint32_t> gids(kMaxRows);
+  std::vector<int64_t> ivals(kMaxRows);
+  std::vector<double> dvals(kMaxRows);
+  std::vector<uint64_t> nulls((kMaxRows + 63) / 64, 0);
+  for (size_t i = 0; i < kMaxRows; ++i) {
+    gids[i] = static_cast<uint32_t>((i * 7 + 3) % kGroups);
+    ivals[i] = static_cast<int64_t>((i % 19) - 9) * 11;
+    dvals[i] = static_cast<double>(static_cast<int64_t>(i % 23) - 11) * 0.5;
+    if (i % 5 == 0) nulls[i / 64] |= (uint64_t{1} << (i % 64));
+  }
+  const int64_t* col_vals[4] = {nullptr, ivals.data(), ivals.data(),
+                                reinterpret_cast<const int64_t*>(dvals.data())};
+  const uint64_t* col_nulls[4] = {nullptr, nulls.data(), nulls.data(),
+                                  nulls.data()};
+
+  for (const size_t n : {0U, 1U, 7U, 8U, 9U, 15U, 16U, 63U, 64U, 65U, 1024U}) {
+    std::vector<JitGroupAggSlot> got(kGroups * specs.size());
+    std::vector<uint8_t> got_meta(kGroups * specs.size(), 0);
+    std::vector<int64_t> ref_cnt(kGroups * specs.size(), 0);
+    std::vector<int64_t> ref_sum(kGroups, 0);
+    std::vector<int64_t> ref_max(kGroups, 0);
+    std::vector<double> ref_min(kGroups, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+      const size_t g = gids[i];
+      ++ref_cnt[g * specs.size() + 0];
+      if ((nulls[i / 64] >> (i % 64)) & 1U) continue;
+      if (ref_cnt[g * specs.size() + 2] == 0 || ivals[i] > ref_max[g])
+        ref_max[g] = ivals[i];
+      if (ref_cnt[g * specs.size() + 3] == 0 || dvals[i] < ref_min[g])
+        ref_min[g] = dvals[i];
+      ref_sum[g] += ivals[i];
+      ++ref_cnt[g * specs.size() + 1];
+      ++ref_cnt[g * specs.size() + 2];
+      ++ref_cnt[g * specs.size() + 3];
+    }
+    ASSERT_EQ(kernel->Execute(gids.data(), n, col_vals, col_nulls, got.data(),
+                              got_meta.data()),
+              n)
+        << "n=" << n;
+    for (size_t g = 0; g < kGroups; ++g) {
+      EXPECT_EQ(got[g * specs.size() + 0].count, ref_cnt[g * specs.size() + 0]);
+      EXPECT_EQ(got[g * specs.size() + 1].count, ref_cnt[g * specs.size() + 1]);
+      if (ref_cnt[g * specs.size() + 1] > 0) {
+        EXPECT_EQ(got[g * specs.size() + 1].IntTotal(), ref_sum[g]);
+        EXPECT_EQ(got_meta[g * specs.size() + 1], 1U);
+      }
+      if (ref_cnt[g * specs.size() + 2] > 0) {
+        EXPECT_EQ(got[g * specs.size() + 2].value, ref_max[g]);
+        EXPECT_EQ(got_meta[g * specs.size() + 2], 1U);
+      }
+      if (ref_cnt[g * specs.size() + 3] > 0) {
+        EXPECT_DOUBLE_EQ(got[g * specs.size() + 3].f64, ref_min[g]);
+        EXPECT_EQ(got_meta[g * specs.size() + 3], 3U);
+      }
+    }
+  }
+
+  // Weighted runs (gids != nullptr, weights != nullptr) must skip prefetching
+  // non-head gids (sentinel UINT32_MAX at non-head entries).
+  std::vector<uint32_t> w_gids(20, UINT32_MAX);
+  std::vector<uint32_t> weights(20, 0);
+  w_gids[0] = 0;
+  weights[0] = 10;
+  w_gids[10] = 1;
+  weights[10] = 10;
+  std::vector<JitGroupAggSlot> w_got(kGroups * specs.size());
+  std::vector<uint8_t> w_meta(kGroups * specs.size(), 0);
+  ASSERT_EQ(
+      kernel->Execute(w_gids.data(), w_gids.size(), col_vals, col_nulls,
+                      w_got.data(), w_meta.data(), nullptr, 0, weights.data(),
+                      JitGroupAggKernel::Encoding::kExpanded),
+      w_gids.size());
+  EXPECT_EQ(w_got[0].count, 10);
+  EXPECT_EQ(w_got[specs.size()].count, 10);
+
+  // Single-group (gids == nullptr) skips prefetching cleanly.
+  std::vector<JitGroupAggSlot> s_got(specs.size());
+  std::vector<uint8_t> s_meta(specs.size(), 0);
+  ASSERT_EQ(kernel->Execute(nullptr, 64, col_vals, col_nulls, s_got.data(),
+                            s_meta.data()),
+            64U);
+  EXPECT_EQ(s_got[0].count, 64);
 }
 
 }  // namespace tinylamb
