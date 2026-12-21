@@ -34,15 +34,18 @@ TEST(CascadesTest, TopNProjectionVariantsUseDistinctGroups) {
                  .with_ties = i == 3}));
     tops.push_back(top);
   }
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  for (const auto top : tops) {
-    search.Explore(top);
-  }
   std::vector<GroupId> pushed;
   for (const auto top : tops) {
-    for (const auto& expr : search.GetMemo().Get(top).expressions) {
+    const normalize::NormalizedMemoRoot norm = RunRbo(memo, top);
+    EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_proj"));
+    for (const auto& expr : memo.Get(norm.root).expressions) {
       if (expr.operation == LogicalOperator::kProjection &&
-          !expr.children.empty()) {
+          !expr.children.empty() &&
+          std::ranges::any_of(memo.Get(expr.children[0]).expressions,
+                              [](const LogicalExpression& child) {
+                                return child.operation ==
+                                       LogicalOperator::kTopN;
+                              })) {
         pushed.push_back(expr.children[0]);
       }
     }
@@ -74,17 +77,13 @@ TEST(CascadesTest, SortMergePreservesStrongerInnerOrder) {
                                .target_list = {a},
                                .sort_ascending = {true},
                                .sort_nulls_first = {false}}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, outer);
 
-  search.Explore(outer);
-
-  EXPECT_TRUE(
-      search.AppliedRuleNames().contains("sort_merge_of_compatible_orders"));
-  EXPECT_TRUE(std::ranges::any_of(search.GetMemo().Get(outer).expressions,
-                                  [&](const LogicalExpression& expr) {
-                                    return expr.Fingerprint() ==
-                                           stronger.Fingerprint();
-                                  }));
+  EXPECT_TRUE(RboPassFired(norm, "simplify_sorts_and_limits"));
+  EXPECT_TRUE(std::ranges::any_of(
+      memo.Get(norm.root).expressions, [&](const LogicalExpression& expr) {
+        return expr.Fingerprint() == stronger.Fingerprint();
+      }));
 }
 
 TEST(CascadesTest, EliminateDoubleSortRequiresSameKeyExpressions) {
@@ -109,25 +108,25 @@ TEST(CascadesTest, EliminateDoubleSortRequiresSameKeyExpressions) {
                                         "b", ColumnValueExp("t.b"))},
                                     .sort_ascending = {true},
                                     .sort_nulls_first = {false}}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(outer_sort);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, outer_sort);
 
+  EXPECT_FALSE(RboPassFired(norm, "simplify_sorts_and_limits"));
+  EXPECT_EQ(norm.root, outer_sort);
   // The outer sort should NOT have been eliminated because the keys differ.
   const bool eliminated = std::ranges::any_of(
-      search.GetMemo().Get(outer_sort).expressions,
-      [&](const LogicalExpression& expr) {
+      memo.Get(norm.root).expressions, [&](const LogicalExpression& expr) {
         if (expr.operation != LogicalOperator::kSort ||
             expr.children.size() != 1) {
           return false;
         }
         // If the child is the scan directly, the sort was eliminated.
-        return search.GetMemo().Get(expr.children[0]).relations ==
+        return memo.Get(expr.children[0]).relations ==
                    std::vector<std::string>{"t"} &&
-               std::ranges::none_of(
-                   search.GetMemo().Get(expr.children[0]).expressions,
-                   [](const LogicalExpression& e) {
-                     return e.operation == LogicalOperator::kSort;
-                   });
+               std::ranges::none_of(memo.Get(expr.children[0]).expressions,
+                                    [](const LogicalExpression& e) {
+                                      return e.operation ==
+                                             LogicalOperator::kSort;
+                                    });
       });
   EXPECT_FALSE(eliminated);
 }
@@ -154,24 +153,24 @@ TEST(CascadesTest, EliminateDoubleSortRequiresSameNullsFirst) {
                                         "a", ColumnValueExp("t.a"))},
                                     .sort_ascending = {true},
                                     .sort_nulls_first = {false}}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(outer_sort);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, outer_sort);
 
-  // The outer sort should NOT be eliminated because nulls_first differs.
+  EXPECT_FALSE(RboPassFired(norm, "simplify_sorts_and_limits"));
+  EXPECT_EQ(norm.root, outer_sort);
+  // The outer sort should NOT have been eliminated because nulls_first differs.
   const bool eliminated = std::ranges::any_of(
-      search.GetMemo().Get(outer_sort).expressions,
-      [&](const LogicalExpression& expr) {
+      memo.Get(norm.root).expressions, [&](const LogicalExpression& expr) {
         if (expr.operation != LogicalOperator::kSort ||
             expr.children.size() != 1) {
           return false;
         }
-        return search.GetMemo().Get(expr.children[0]).relations ==
+        return memo.Get(expr.children[0]).relations ==
                    std::vector<std::string>{"t"} &&
-               std::ranges::none_of(
-                   search.GetMemo().Get(expr.children[0]).expressions,
-                   [](const LogicalExpression& e) {
-                     return e.operation == LogicalOperator::kSort;
-                   });
+               std::ranges::none_of(memo.Get(expr.children[0]).expressions,
+                                    [](const LogicalExpression& e) {
+                                      return e.operation ==
+                                             LogicalOperator::kSort;
+                                    });
       });
   EXPECT_FALSE(eliminated);
 }
@@ -231,13 +230,18 @@ TEST(CascadesTest, OuterToAntiJoinRequiresNullCheckOnAllRightColumns) {
       sel, LogicalExpression{.operation = LogicalOperator::kSelection,
                              .children = {join_group},
                              .predicate = combined}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel);
+  // Disable outer_join_reduce_tree so outer_to_anti directly inspects the
+  // LEFT JOIN rather than having b.name = 'foo' demote it to INNER JOIN first.
+  normalize::RboOptions opts;
+  opts.disabled_passes.insert("outer_join_reduce_tree");
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel, opts);
 
+  EXPECT_FALSE(RboPassFired(norm, "outer_to_anti"));
+  EXPECT_EQ(norm.root, sel);
   // The rule should NOT have created an AntiJoin because b.name = 'foo'
   // still needs right-side data.
   const bool has_anti_join = std::ranges::any_of(
-      search.GetMemo().Get(sel).expressions, [](const LogicalExpression& expr) {
+      memo.Get(norm.root).expressions, [](const LogicalExpression& expr) {
         return expr.operation == LogicalOperator::kAntiJoin;
       });
   EXPECT_FALSE(has_anti_join);
@@ -367,13 +371,24 @@ TEST(CascadesTest, PushFilterPastSetopRejectsUnresolvedQualifier) {
                                        ColumnValueExp(ColumnName("t1", "a")),
                                        BinaryOperation::kGreaterThan,
                                        ConstantValueExp(Value(0)))});
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
+
+  EXPECT_FALSE(RboPassFired(norm, "push_filter_through_ops"));
+  EXPECT_EQ(norm.root, sel_group);
   // The t1-qualified predicate must not be pushed into the t2 branch.
   bool pushed_into_right = false;
-  for (const auto& expr : search.GetMemo().Get(right).expressions) {
-    if (expr.operation == LogicalOperator::kSelection && expr.predicate) {
+  for (size_t i = 0; i < memo.GroupCount(); ++i) {
+    const Group& group = memo.Get(i);
+    if (group.relations != std::vector<std::string>{"t2"}) {
+      continue;
+    }
+    if (group.filter) {
       pushed_into_right = true;
+    }
+    for (const auto& expr : group.expressions) {
+      if (expr.operation == LogicalOperator::kSelection && expr.predicate) {
+        pushed_into_right = true;
+      }
     }
   }
   EXPECT_FALSE(pushed_into_right);
@@ -403,15 +418,66 @@ TEST(CascadesTest, PushFilterPastSetopRejectsUnqualifiedColumnMissingInBranch) {
                                            ColumnValueExp(ColumnName("x")),
                                            BinaryOperation::kGreaterThan,
                                            ConstantValueExp(Value(0)))});
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
-  const bool pushed_into_right = std::ranges::any_of(
-      search.GetMemo().Get(right).expressions,
-      [](const LogicalExpression& expr) {
-        return expr.operation == LogicalOperator::kSelection &&
-               expr.predicate.has_value();
-      });
-  EXPECT_FALSE(pushed_into_right);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
+
+  // Equal-arity UNION ALL remaps positionally (x -> b.y) in a branch-local
+  // derived group; it must never push the un-remapped missing column `x` into
+  // branch `b` or mutate the base `b` group.
+  EXPECT_TRUE(RboPassFired(norm, "push_filter_through_ops"));
+  EXPECT_FALSE(memo.Get(right).filter);
+  EXPECT_TRUE(std::ranges::none_of(
+      memo.Get(right).expressions, [](const LogicalExpression& expr) {
+        return expr.operation == LogicalOperator::kSelection;
+      }));
+  const auto touches_col = [](const Expression& pred, std::string_view name) {
+    return pred && std::ranges::any_of(
+                       pred->TouchedColumns(),
+                       [name](const ColumnName& c) { return c.name == name; });
+  };
+  bool remapped_to_y = false;
+  for (size_t i = 0; i < memo.GroupCount(); ++i) {
+    const Group& group = memo.Get(i);
+    if (group.relations != std::vector<std::string>{"b"}) {
+      continue;
+    }
+    EXPECT_FALSE(touches_col(group.filter, "x"));
+    remapped_to_y |= touches_col(group.filter, "y");
+    for (const LogicalExpression& expr : group.expressions) {
+      if (expr.operation == LogicalOperator::kSelection && expr.predicate) {
+        EXPECT_FALSE(touches_col(*expr.predicate, "x"));
+        remapped_to_y |= touches_col(*expr.predicate, "y");
+      }
+    }
+  }
+  EXPECT_TRUE(remapped_to_y);
+
+  // Without positional remapping (mismatched branch arity), `x > 0` must not
+  // be pushed into the branch missing `x`.
+  Memo mismatch_memo;
+  (void)mismatch_memo.Build({"a", "b"});
+  mismatch_memo.SetTableSchemas(
+      {{"a", Schema("a", {Column("x", ValueType::kInt64)})},
+       {"b", Schema("b", {Column("y", ValueType::kInt64),
+                          Column("z", ValueType::kInt64)})}});
+  const GroupId mm_union =
+      mismatch_memo.EnsureDerivedGroup({"a", "b"}, "union_branch");
+  ASSERT_TRUE(mismatch_memo.AddExpression(
+      mm_union,
+      LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                        .children = {mismatch_memo.EnsureGroup({"a"}),
+                                     mismatch_memo.EnsureGroup({"b"})}}));
+  const GroupId mm_sel =
+      mismatch_memo.EnsureDerivedGroup({"a", "b"}, "sel_over_union");
+  ASSERT_TRUE(mismatch_memo.AddExpression(
+      mm_sel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                .children = {mm_union},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("x")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(0)))}));
+  const normalize::NormalizedMemoRoot mm_norm = RunRbo(mismatch_memo, mm_sel);
+  EXPECT_FALSE(RboPassFired(mm_norm, "push_filter_through_ops"));
+  EXPECT_EQ(mm_norm.root, mm_sel);
 }
 
 TEST(CascadesTest, LimitPushThroughSortKeepsOffsetOnTop) {
@@ -436,14 +502,16 @@ TEST(CascadesTest, LimitPushThroughSortKeepsOffsetOnTop) {
                                        .children = {sort_group},
                                        .limit_count = 10,
                                        .limit_offset = 5});
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+
+  EXPECT_FALSE(RboPassFired(norm, "simplify_sorts_and_limits"));
+  EXPECT_EQ(norm.root, limit_group);
   // With OFFSET 5 the rule must not push Limit(10, 5) below the sort (that
-  // would skip pre-sort rows). Every Sort alternative in the top group must
-  // still read from the sort group, and the offset must survive on a Limit.
+  // would skip pre-sort rows). The offset must survive on a Limit above Sort.
   bool offset_preserved = false;
-  for (const auto& expr : search.GetMemo().Get(limit_group).expressions) {
-    if (expr.operation == LogicalOperator::kLimit && expr.limit_offset == 5) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
+    if (expr.operation == LogicalOperator::kLimit && expr.limit_offset == 5 &&
+        expr.children == std::vector<GroupId>{sort_group}) {
       offset_preserved = true;
     }
   }
@@ -463,11 +531,15 @@ TEST(CascadesTest, JoinOnFalseToEmptyPreservesRelationSet) {
       join_group, LogicalExpression{.operation = LogicalOperator::kJoin,
                                     .children = {left, right},
                                     .predicate = ConstantValueExp(Value(0))});
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(join_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
+
+  EXPECT_TRUE(RboPassFired(norm, "simplify_selections_and_joins"));
+  EXPECT_EQ(memo.Get(norm.root).relations,
+            (std::vector<std::string>{"t1", "t2"}));
   bool found_empty = false;
-  for (const auto& expr : search.GetMemo().Get(join_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     if (expr.operation == LogicalOperator::kEmpty) {
+      EXPECT_EQ(expr.children.size(), 1U);
       found_empty = true;
     }
   }
@@ -498,9 +570,11 @@ TEST(CascadesTest, SelfJoinEliminationRejectsDistinctRealTables) {
                           ColumnValueExp(ColumnName("orders_1", "id"))),
                       .target_list = {NamedExpression(
                           "id", ColumnValueExp(ColumnName("orders", "id")))}});
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(join_group);
-  for (const auto& expr : search.GetMemo().Get(join_group).expressions) {
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
+
+  EXPECT_FALSE(RboPassFired(norm, "simplify_selections_and_joins"));
+  EXPECT_EQ(norm.root, join_group);
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     EXPECT_NE(expr.operation, LogicalOperator::kScan)
         << "distinct real tables must not collapse to a single scan";
   }
@@ -680,19 +754,21 @@ TEST(CascadesTest, PushDownLimitThroughJoinOnUniqueKey) {
                                        .limit_count = 10,
                                        .limit_offset = 0});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
 
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_EQ(norm.root, limit_group);
   bool found_limit_pushed = false;
-  for (const auto& expr : search.GetMemo().Get(limit_group).expressions) {
-    if (expr.operation == LogicalOperator::kJoin && expr.children.size() == 2) {
-      const Group& child_group = search.GetMemo().Get(expr.children[0]);
-      for (const auto& child_expr : child_group.expressions) {
-        if (child_expr.operation == LogicalOperator::kLimit) {
-          found_limit_pushed = true;
-          break;
-        }
-      }
+  for (size_t i = 0; i < memo.GroupCount(); ++i) {
+    const Group& group = memo.Get(i);
+    if (group.relations != std::vector<std::string>{"orders"}) {
+      continue;
+    }
+    if (std::ranges::any_of(group.expressions, [](const LogicalExpression& e) {
+          return e.operation == LogicalOperator::kLimit;
+        })) {
+      found_limit_pushed = true;
+      break;
     }
   }
   EXPECT_FALSE(found_limit_pushed);
@@ -724,18 +800,21 @@ TEST(CascadesTest, AuditOuterJoinProofKeepsSuffixedRelationsDistinct) {
           .predicate = BinaryExpressionExp(
               ColumnValueExp(ColumnName("audit_t", "val")),
               BinaryOperation::kGreaterThan, ConstantValueExp(Value(10)))});
-  RuleSet rules;
-  for (const auto& rule : RuleSet::Default().Rules()) {
-    if (rule.Name() == "outer_to_inner_join_on_null_rejecting_filter") {
-      rules.Add(rule);
+  normalize::RboOptions opts;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "outer_join_reduce_tree") {
+      opts.disabled_passes.insert(name);
     }
   }
-  ASSERT_EQ(rules.Rules().size(), 1U);
+  ASSERT_EQ(opts.disabled_passes.size(),
+            normalize::DefaultLogicalRboPassNames().size() - 1U);
   const size_t before = memo.GroupCount();
-  SearchEngine search(std::move(memo), rules);
-  search.Explore(selected);
-  EXPECT_EQ(search.GetMemo().GroupCount(), before);
-  EXPECT_EQ(search.GetMemo().Get(selected).expressions.size(), 1U);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, selected, opts);
+
+  EXPECT_FALSE(RboPassFired(norm, "outer_join_reduce_tree"));
+  EXPECT_EQ(norm.root, selected);
+  EXPECT_EQ(memo.GroupCount(), before);
+  EXPECT_EQ(memo.Get(norm.root).expressions.size(), 1U);
 }
 
 TEST(CascadesTest, OuterToInnerJoinOnNullRejectingFilter) {
@@ -762,20 +841,17 @@ TEST(CascadesTest, OuterToInnerJoinOnNullRejectingFilter) {
                                        BinaryOperation::kGreaterThan,
                                        ConstantValueExp(Value(10L)))});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
 
+  EXPECT_TRUE(RboPassFired(norm, "outer_join_reduce_tree"));
   bool found_inner_join = false;
-  for (const auto& expr : search.GetMemo().Get(sel_group).expressions) {
-    if (expr.operation == LogicalOperator::kSelection &&
-        expr.children.size() == 1) {
-      const Group& child_group = search.GetMemo().Get(expr.children[0]);
-      for (const auto& child_expr : child_group.expressions) {
-        if (child_expr.operation == LogicalOperator::kJoin) {
-          found_inner_join = true;
-          break;
-        }
-      }
+  for (const auto& expr : memo.Get(norm.root).expressions) {
+    if (expr.operation == LogicalOperator::kJoin && expr.children.size() == 2 &&
+        memo.Get(expr.children[1]).filter &&
+        memo.Get(expr.children[1]).filter->ToString().find("t2.val") !=
+            std::string::npos) {
+      found_inner_join = true;
+      break;
     }
   }
   EXPECT_TRUE(found_inner_join);
@@ -805,20 +881,17 @@ TEST(CascadesTest, OuterToInnerJoinOnNullRejectingIsNotNull) {
                                        ColumnValueExp(ColumnName("t2", "val")),
                                        UnaryOperation::kIsNotNull)});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
 
+  EXPECT_TRUE(RboPassFired(norm, "outer_join_reduce_tree"));
   bool found_inner_join = false;
-  for (const auto& expr : search.GetMemo().Get(sel_group).expressions) {
-    if (expr.operation == LogicalOperator::kSelection &&
-        expr.children.size() == 1) {
-      const Group& child_group = search.GetMemo().Get(expr.children[0]);
-      for (const auto& child_expr : child_group.expressions) {
-        if (child_expr.operation == LogicalOperator::kJoin) {
-          found_inner_join = true;
-          break;
-        }
-      }
+  for (const auto& expr : memo.Get(norm.root).expressions) {
+    if (expr.operation == LogicalOperator::kJoin && expr.children.size() == 2 &&
+        memo.Get(expr.children[1]).filter &&
+        memo.Get(expr.children[1]).filter->ToString().find("t2.val") !=
+            std::string::npos) {
+      found_inner_join = true;
+      break;
     }
   }
   EXPECT_TRUE(found_inner_join);
@@ -970,14 +1043,19 @@ TEST(CascadesTest, OuterToInnerJoinNullAllowingPredicateDoesNotRewrite) {
                                        ColumnValueExp(ColumnName("t2", "val")),
                                        UnaryOperation::kIsNull)});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
 
+  EXPECT_FALSE(RboPassFired(norm, "outer_join_reduce_tree"));
+  EXPECT_EQ(norm.root, sel_group);
   bool found_inner_join = false;
-  for (const auto& expr : search.GetMemo().Get(sel_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
+    if (expr.operation == LogicalOperator::kJoin) {
+      found_inner_join = true;
+      break;
+    }
     if (expr.operation == LogicalOperator::kSelection &&
         expr.children.size() == 1) {
-      const Group& child_group = search.GetMemo().Get(expr.children[0]);
+      const Group& child_group = memo.Get(expr.children[0]);
       for (const auto& child_expr : child_group.expressions) {
         if (child_expr.operation == LogicalOperator::kJoin) {
           found_inner_join = true;
@@ -1018,14 +1096,19 @@ TEST(CascadesTest, OuterToInnerJoinCoalesceDoesNotRewrite) {
                                ConstantValueExp(Value(0L))}),
               BinaryOperation::kEquals, ConstantValueExp(Value(0L)))});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
 
+  EXPECT_FALSE(RboPassFired(norm, "outer_join_reduce_tree"));
+  EXPECT_EQ(norm.root, sel_group);
   bool found_inner_join = false;
-  for (const auto& expr : search.GetMemo().Get(sel_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
+    if (expr.operation == LogicalOperator::kJoin) {
+      found_inner_join = true;
+      break;
+    }
     if (expr.operation == LogicalOperator::kSelection &&
         expr.children.size() == 1) {
-      const Group& child_group = search.GetMemo().Get(expr.children[0]);
+      const Group& child_group = memo.Get(expr.children[0]);
       for (const auto& child_expr : child_group.expressions) {
         if (child_expr.operation == LogicalOperator::kJoin) {
           found_inner_join = true;
@@ -1066,21 +1149,32 @@ TEST(CascadesTest, NonRejectingRightFilterKeepsEveryOuterKind) {
                                  ConstantValueExp(Value(int64_t{0}))}),
                 BinaryOperation::kEquals,
                 ConstantValueExp(Value(int64_t{0})))});
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(selection);
+    const normalize::NormalizedMemoRoot norm = RunRbo(memo, selection);
+    EXPECT_FALSE(RboPassFired(norm, "outer_join_reduce_tree"));
+    EXPECT_EQ(norm.root, selection);
     bool found_inner = false;
+    bool kept_outer_kind = false;
     for (const LogicalExpression& expression :
-         search.GetMemo().Get(selection).expressions) {
+         memo.Get(norm.root).expressions) {
+      if (expression.operation == LogicalOperator::kJoin) {
+        found_inner = true;
+        continue;
+      }
       if (expression.operation != LogicalOperator::kSelection ||
           expression.children.size() != 1) {
         continue;
       }
       for (const LogicalExpression& child :
-           search.GetMemo().Get(expression.children[0]).expressions) {
+           memo.Get(expression.children[0]).expressions) {
         found_inner = found_inner || child.operation == LogicalOperator::kJoin;
+        if (child.operation == LogicalOperator::kOuterJoin &&
+            child.join_type == kind) {
+          kept_outer_kind = true;
+        }
       }
     }
     EXPECT_FALSE(found_inner);
+    EXPECT_TRUE(kept_outer_kind);
   }
 }
 
@@ -1169,13 +1263,14 @@ TEST(CascadesTest, PushSelectionThroughWindowOnPartitionColumns) {
   (void)memo.Build({"t1"});
   const GroupId scan = memo.EnsureGroup({"t1"});
   const GroupId win_group = memo.EnsureDerivedGroup({"t1"}, "win");
+  const Expression rn_call = WindowFunctionCallExp(
+      "row_number", {}, {ColumnValueExp(ColumnName("t1", "part_col"))}, {});
   memo.AddExpression(
       win_group,
       LogicalExpression{
           .operation = LogicalOperator::kWindow,
           .children = {scan},
-          .target_list = {
-              NamedExpression("rn", ColumnValueExp(ColumnName("t1", "id")))},
+          .target_list = {NamedExpression("rn", rn_call)},
           .partition_by = {ColumnValueExp(ColumnName("t1", "part_col"))}});
 
   const GroupId sel_group = memo.EnsureDerivedGroup({"t1"}, "sel_win");
@@ -1193,24 +1288,27 @@ TEST(CascadesTest, PushSelectionThroughWindowOnPartitionColumns) {
                                   BinaryOperation::kLessThanEquals,
                                   ConstantValueExp(Value(int64_t{5}))))});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
 
+  EXPECT_TRUE(RboPassFired(norm, "push_filter_through_ops"));
   bool found_pushed_selection = false;
-  for (const auto& expr : search.GetMemo().Get(sel_group).expressions) {
-    if (expr.operation == LogicalOperator::kSelection &&
-        expr.children.size() == 1) {
-      const Group& win_g = search.GetMemo().Get(expr.children[0]);
-      for (const auto& win_expr : win_g.expressions) {
-        if (win_expr.operation == LogicalOperator::kWindow &&
-            win_expr.children.size() == 1) {
-          const Group& child_g = search.GetMemo().Get(win_expr.children[0]);
-          for (const auto& c_expr : child_g.expressions) {
-            if (c_expr.operation == LogicalOperator::kSelection) {
-              found_pushed_selection = true;
-              break;
-            }
-          }
+  for (const auto& expr : memo.Get(norm.root).expressions) {
+    if (expr.operation != LogicalOperator::kSelection ||
+        expr.children.size() != 1 || !expr.predicate || !*expr.predicate) {
+      continue;
+    }
+    const std::string outer_pred = (*expr.predicate)->ToString();
+    EXPECT_NE(outer_pred.find("rn"), std::string::npos);
+    EXPECT_EQ(outer_pred.find("part_col"), std::string::npos);
+    const Group& win_g = memo.Get(expr.children[0]);
+    for (const auto& win_expr : win_g.expressions) {
+      if (win_expr.operation == LogicalOperator::kWindow &&
+          win_expr.children.size() == 1) {
+        const Group& child_g = memo.Get(win_expr.children[0]);
+        if (child_g.filter && child_g.filter->ToString().find("t1.part_col") !=
+                                  std::string::npos) {
+          found_pushed_selection = true;
+          break;
         }
       }
     }
@@ -1235,29 +1333,31 @@ TEST(CascadesTest, PushLimitThroughUnionAll) {
                                        .limit_count = 5,
                                        .limit_offset = 2});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
 
+  EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_union_all"));
   bool found_pushed_limit = false;
-  for (const auto& expr : search.GetMemo().Get(limit_group).expressions) {
-    if (expr.operation == LogicalOperator::kLimit &&
-        expr.children.size() == 1) {
-      const Group& ug = search.GetMemo().Get(expr.children[0]);
+  for (const auto& expr : memo.Get(norm.root).expressions) {
+    if (expr.operation == LogicalOperator::kLimit && expr.limit_count == 5 &&
+        expr.limit_offset == 2 && expr.children.size() == 1) {
+      const Group& ug = memo.Get(expr.children[0]);
       for (const auto& u_expr : ug.expressions) {
         if (u_expr.operation == LogicalOperator::kUnionAll &&
             u_expr.children.size() == 2) {
-          const Group& c1 = search.GetMemo().Get(u_expr.children[0]);
-          const Group& c2 = search.GetMemo().Get(u_expr.children[1]);
+          const Group& c1 = memo.Get(u_expr.children[0]);
+          const Group& c2 = memo.Get(u_expr.children[1]);
           bool c1_limited = false;
           bool c2_limited = false;
           for (const auto& e : c1.expressions) {
-            if (e.operation == LogicalOperator::kLimit && e.limit_count == 7) {
+            if (e.operation == LogicalOperator::kLimit && e.limit_count == 7 &&
+                e.limit_offset == 0) {
               c1_limited = true;
               break;
             }
           }
           for (const auto& e : c2.expressions) {
-            if (e.operation == LogicalOperator::kLimit && e.limit_count == 7) {
+            if (e.operation == LogicalOperator::kLimit && e.limit_count == 7 &&
+                e.limit_offset == 0) {
               c2_limited = true;
               break;
             }
@@ -1304,11 +1404,13 @@ TEST(CascadesTest, LimitWithTiesIsNeitherPushedNorMerged) {
                                          .children = {input},
                                          .limit_count = 3,
                                          .with_ties = !inner_ties});
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(with_ties);
-    search.Explore(root);
-    EXPECT_FALSE(search.AppliedRuleNames().contains("union_all_push_limit"));
-    EXPECT_FALSE(search.AppliedRuleNames().contains("merge_limits"));
+    const normalize::NormalizedMemoRoot norm_ties = RunRbo(memo, with_ties);
+    const normalize::NormalizedMemoRoot norm_root = RunRbo(memo, root);
+    EXPECT_FALSE(RboPassFired(norm_ties, "push_limit_topn_through_union_all"));
+    EXPECT_FALSE(RboPassFired(norm_root, "push_limit_topn_through_union_all"));
+    EXPECT_FALSE(RboPassFired(norm_root, "simplify_sorts_and_limits"));
+    EXPECT_EQ(norm_ties.root, with_ties);
+    EXPECT_EQ(norm_root.root, root);
   }
 }
 
@@ -1337,11 +1439,23 @@ TEST(CascadesTest, InferFilterFromEquivalenceClass) {
                                        BinaryOperation::kGreaterThan,
                                        ConstantValueExp(Value(int64_t{10})))});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  // Keep the selection above the join to isolate equivalence-class inference.
+  normalize::RboOptions opts;
+  opts.disabled_passes.insert("push_filter_to_scan");
 
+  // Stage 1b tree_equivalence_propagate fails closed when schemas are absent.
+  const normalize::NormalizedMemoRoot missing_norm =
+      RunRbo(memo, sel_group, opts);
+  EXPECT_FALSE(RboPassFired(missing_norm, "tree_equivalence_propagate"));
+
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("id", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("id", ValueType::kInt64)})}});
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group, opts);
+
+  EXPECT_TRUE(RboPassFired(norm, "tree_equivalence_propagate"));
   bool found_inferred_predicate = false;
-  for (const auto& expr : search.GetMemo().Get(sel_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     if (expr.operation == LogicalOperator::kSelection && expr.predicate &&
         *expr.predicate) {
       const std::string pred_str = (*expr.predicate)->ToString();
@@ -1394,11 +1508,17 @@ TEST(CascadesTest, InferFilterFromEquivalenceClassTransitiveChain) {
                                        BinaryOperation::kGreaterThan,
                                        ConstantValueExp(Value(int64_t{10})))});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("id", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("id", ValueType::kInt64)})},
+       {"t3", Schema("t3", {Column("id", ValueType::kInt64)})}});
+  normalize::RboOptions opts;
+  opts.disabled_passes.insert("push_filter_to_scan");
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group, opts);
 
+  EXPECT_TRUE(RboPassFired(norm, "tree_equivalence_propagate"));
   bool found_t3_inferred = false;
-  for (const auto& expr : search.GetMemo().Get(sel_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     if (expr.operation == LogicalOperator::kSelection && expr.predicate &&
         *expr.predicate) {
       const std::string pred_str = (*expr.predicate)->ToString();
@@ -1489,19 +1609,19 @@ TEST(CascadesTest, PushLimitThroughLeftJoinRejectsUnprovenComparisonTypes) {
                                        .limit_count = 5,
                                        .limit_offset = 0});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
 
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_EQ(norm.root, limit_group);
   bool found_pushed_limit = false;
-  for (const auto& expr : search.GetMemo().Get(limit_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     if (expr.operation == LogicalOperator::kLimit &&
         expr.children.size() == 1) {
-      const Group& ojoin_child = search.GetMemo().Get(expr.children[0]);
+      const Group& ojoin_child = memo.Get(expr.children[0]);
       for (const auto& ojoin_expr : ojoin_child.expressions) {
         if (ojoin_expr.operation == LogicalOperator::kOuterJoin &&
             ojoin_expr.children.size() == 2) {
-          const Group& left_child =
-              search.GetMemo().Get(ojoin_expr.children[0]);
+          const Group& left_child = memo.Get(ojoin_expr.children[0]);
           for (const auto& left_expr : left_child.expressions) {
             if (left_expr.operation == LogicalOperator::kLimit &&
                 left_expr.limit_count == 5 &&
@@ -1519,12 +1639,16 @@ TEST(CascadesTest, PushLimitThroughLeftJoinRejectsUnprovenComparisonTypes) {
   EXPECT_FALSE(found_pushed_limit);
 }
 
-TEST(CascadesTest, PushLimitThroughLeftJoinRequiresContainmentProof) {
+TEST(CascadesTest, PushLimitThroughLeftJoinWithoutContainmentProof) {
+  // Stage 1b relaxes push_limit_through_left_join: every left row yields >= 1
+  // output row, so capping the left input to (count + offset) while retaining
+  // the outer Limit is sound without uniqueness or 1:1 containment when ON is
+  // safe and non-throwing.
+  const Schema left_schema("t1", {Column("fk", ValueType::kInt64)});
+  const Schema right_schema("t2", {Column("id", ValueType::kInt64)});
   Memo memo;
   (void)memo.Build({"t1", "t2"});
-  const Schema keyed("t2", {Column("id", ValueType::kInt64,
-                                   Constraint(Constraint::kPrimaryKey))});
-  memo.SetTableSchemas({{"t2", keyed}});
+  memo.SetTableSchemas({{"t1", left_schema}, {"t2", right_schema}});
   const GroupId left = memo.EnsureGroup({"t1"});
   const GroupId right = memo.EnsureGroup({"t2"});
   const GroupId ojoin_group =
@@ -1546,61 +1670,98 @@ TEST(CascadesTest, PushLimitThroughLeftJoinRequiresContainmentProof) {
                                      .limit_count = 5,
                                      .limit_offset = 0}));
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
-  for (const LogicalExpression& limit :
-       search.GetMemo().Get(limit_group).expressions) {
-    if (limit.operation != LogicalOperator::kLimit ||
-        limit.children.size() != 1) {
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+
+  EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_join"));
+  bool found_pushed_limit = false;
+  for (const LogicalExpression& limit : memo.Get(norm.root).expressions) {
+    if (limit.operation != LogicalOperator::kLimit || limit.limit_count != 5 ||
+        limit.limit_offset != 0 || limit.children.size() != 1) {
       continue;
     }
-    const Group& child = search.GetMemo().Get(limit.children.front());
+    const Group& child = memo.Get(limit.children.front());
     for (const LogicalExpression& outer : child.expressions) {
       if (outer.operation != LogicalOperator::kOuterJoin ||
-          outer.children.size() != 2) {
+          outer.join_type != 0 || outer.children.size() != 2) {
         continue;
       }
-      const Group& left_child = search.GetMemo().Get(outer.children[0]);
-      EXPECT_TRUE(std::ranges::none_of(
-          left_child.expressions, [](const LogicalExpression& item) {
-            return item.operation == LogicalOperator::kLimit;
-          }));
+      const Group& left_child = memo.Get(outer.children[0]);
+      if (std::ranges::any_of(
+              left_child.expressions, [&](const LogicalExpression& item) {
+                return item.operation == LogicalOperator::kLimit &&
+                       item.limit_count == 5 && item.limit_offset == 0 &&
+                       item.children == std::vector<GroupId>{left};
+              })) {
+        found_pushed_limit = true;
+      }
     }
   }
+  EXPECT_TRUE(found_pushed_limit);
+
+  // Must still refuse when ON may throw (e.g. unchecked INT64 addition).
+  Memo unsafe_memo;
+  (void)unsafe_memo.Build({"t1", "t2"});
+  unsafe_memo.SetTableSchemas({{"t1", left_schema}, {"t2", right_schema}});
+  const GroupId unsafe_oj =
+      unsafe_memo.EnsureDerivedGroup({"t1", "t2"}, "left_join_unsafe_on");
+  ASSERT_TRUE(unsafe_memo.AddExpression(
+      unsafe_oj,
+      LogicalExpression{
+          .operation = LogicalOperator::kOuterJoin,
+          .children = {unsafe_memo.EnsureGroup({"t1"}),
+                       unsafe_memo.EnsureGroup({"t2"})},
+          .predicate = BinaryExpressionExp(
+              BinaryExpressionExp(ColumnValueExp(ColumnName("t1", "fk")),
+                                  BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(int64_t{1}))),
+              BinaryOperation::kEquals, ColumnValueExp(ColumnName("t2", "id"))),
+          .join_type = 0}));
+  const GroupId unsafe_limit =
+      unsafe_memo.EnsureDerivedGroup({"t1", "t2"}, "limit_unsafe_on");
+  ASSERT_TRUE(unsafe_memo.AddExpression(
+      unsafe_limit, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                      .children = {unsafe_oj},
+                                      .limit_count = 5,
+                                      .limit_offset = 0}));
+
+  const normalize::NormalizedMemoRoot unsafe_norm =
+      RunRbo(unsafe_memo, unsafe_limit);
+
+  EXPECT_FALSE(RboPassFired(unsafe_norm, "push_limit_topn_through_join"));
+  EXPECT_EQ(unsafe_norm.root, unsafe_limit);
 }
 
 TEST(CascadesTest, MergeAdjacentWindows) {
   Memo memo;
   const GroupId scan = memo.Build({"t"});
   const GroupId inner_win = memo.EnsureDerivedGroup({"t"}, "inner_win");
+  const Expression dept = ColumnValueExp(ColumnName("t", "dept"));
+  const Expression w1 = WindowFunctionCallExp(
+      "sum", {ColumnValueExp(ColumnName("t", "v1"))}, {dept}, {});
+  const Expression w2 = WindowFunctionCallExp(
+      "sum", {ColumnValueExp(ColumnName("t", "v2"))}, {dept}, {});
   memo.AddExpression(
-      inner_win,
-      LogicalExpression{
-          .operation = LogicalOperator::kWindow,
-          .children = {scan},
-          .target_list = {
-              NamedExpression("w1", ColumnValueExp(ColumnName("t", "v1")))},
-          .sort_ascending = {true},
-          .sort_nulls_first = {false},
-          .partition_by = {ColumnValueExp(ColumnName("t", "dept"))}});
+      inner_win, LogicalExpression{.operation = LogicalOperator::kWindow,
+                                   .children = {scan},
+                                   .target_list = {NamedExpression("w1", w1)},
+                                   .sort_ascending = {true},
+                                   .sort_nulls_first = {false},
+                                   .partition_by = {dept}});
 
   const GroupId outer_win = memo.EnsureDerivedGroup({"t"}, "outer_win");
   memo.AddExpression(
-      outer_win,
-      LogicalExpression{
-          .operation = LogicalOperator::kWindow,
-          .children = {inner_win},
-          .target_list = {
-              NamedExpression("w2", ColumnValueExp(ColumnName("t", "v2")))},
-          .sort_ascending = {true},
-          .sort_nulls_first = {false},
-          .partition_by = {ColumnValueExp(ColumnName("t", "dept"))}});
+      outer_win, LogicalExpression{.operation = LogicalOperator::kWindow,
+                                   .children = {inner_win},
+                                   .target_list = {NamedExpression("w2", w2)},
+                                   .sort_ascending = {true},
+                                   .sort_nulls_first = {false},
+                                   .partition_by = {dept}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(outer_win);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, outer_win);
 
+  EXPECT_TRUE(RboPassFired(norm, "simplify_and_schedule_windows"));
   bool found_merged = false;
-  for (const auto& expr : search.GetMemo().Get(outer_win).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     if (expr.operation == LogicalOperator::kWindow &&
         expr.children == std::vector<GroupId>{scan} &&
         expr.target_list.size() == 2) {
@@ -1622,13 +1783,13 @@ TEST(CascadesTest, JoinIdentityDummyEliminatesDummySide) {
   ASSERT_TRUE(memo.AddExpression(
       cross, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
                                .children = {left, dummy}}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(cross);
-  // The DummyScan side contributes one row with no columns, so the scan
-  // alternatives of {a} must appear in the cross group.
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, cross);
+
+  EXPECT_TRUE(RboPassFired(norm, "simplify_selections_and_joins"));
+  // The DummyScan side contributes one row with no columns, so the normalized
+  // root collapses directly to the {a} scan group.
   const bool scan_present = std::ranges::any_of(
-      search.GetMemo().Get(cross).expressions,
-      [](const LogicalExpression& expression) {
+      memo.Get(norm.root).expressions, [](const LogicalExpression& expression) {
         return expression.operation == LogicalOperator::kScan;
       });
   EXPECT_TRUE(scan_present);
@@ -1650,11 +1811,11 @@ TEST(CascadesTest, CountStarRewriteOnNotNullColumn) {
                             "n", AggregateExpressionExp(
                                      AggregationType::kCount,
                                      ColumnValueExp(ColumnName("t", "c"))))}}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, agg);
+
+  EXPECT_TRUE(RboPassFired(norm, "simplify_aggregates"));
   bool found_star = false;
-  for (const LogicalExpression& expression :
-       search.GetMemo().Get(agg).expressions) {
+  for (const LogicalExpression& expression : memo.Get(norm.root).expressions) {
     if (expression.operation != LogicalOperator::kAggregation) {
       continue;
     }
@@ -1686,11 +1847,12 @@ TEST(CascadesTest, CountStarRewriteKeepsNullableColumn) {
                             "n", AggregateExpressionExp(
                                      AggregationType::kCount,
                                      ColumnValueExp(ColumnName("t", "c"))))}}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, agg);
+
+  EXPECT_FALSE(RboPassFired(norm, "simplify_aggregates"));
+  EXPECT_EQ(norm.root, agg);
   const bool found_star = std::ranges::any_of(
-      search.GetMemo().Get(agg).expressions,
-      [](const LogicalExpression& expression) {
+      memo.Get(norm.root).expressions, [](const LogicalExpression& expression) {
         if (expression.operation != LogicalOperator::kAggregation) {
           return false;
         }
@@ -1739,20 +1901,20 @@ TEST(CascadesTest, TopNPushThroughInnerJoinOnForeignKey) {
                 .sort_ascending = {true},
                 .limit_count = 5,
                 .limit_offset = 0}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(topn);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, topn);
+
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
   bool found_pushed = false;
-  for (const LogicalExpression& expression :
-       search.GetMemo().Get(topn).expressions) {
-    if (expression.operation != LogicalOperator::kJoin ||
-        expression.children.size() != 2) {
+  for (size_t i = 0; i < memo.GroupCount(); ++i) {
+    const Group& group = memo.Get(i);
+    if (group.relations != std::vector<std::string>{"orders"}) {
       continue;
     }
-    for (const LogicalExpression& child :
-         search.GetMemo().Get(expression.children[0]).expressions) {
-      if (child.operation == LogicalOperator::kTopN) {
-        found_pushed = true;
-      }
+    if (std::ranges::any_of(group.expressions, [](const LogicalExpression& e) {
+          return e.operation == LogicalOperator::kTopN;
+        })) {
+      found_pushed = true;
+      break;
     }
   }
   EXPECT_FALSE(found_pushed);
@@ -1776,19 +1938,19 @@ TEST(CascadesTest, SplitWindowSeparatesPartitionSpecs) {
                   .target_list = {NamedExpression("s1", first),
                                   NamedExpression("s2", second)},
                   .partition_by = {ColumnValueExp(ColumnName("t", "p"))}}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(window);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, window);
+
+  EXPECT_TRUE(RboPassFired(norm, "simplify_and_schedule_windows"));
   // The outer alternative keeps one spec; the other spec must appear in a
   // stacked window below it.
   bool found_stacked = false;
-  for (const LogicalExpression& expression :
-       search.GetMemo().Get(window).expressions) {
+  for (const LogicalExpression& expression : memo.Get(norm.root).expressions) {
     if (expression.operation != LogicalOperator::kWindow ||
         expression.children.size() != 1 || expression.target_list.size() != 1) {
       continue;
     }
     for (const LogicalExpression& child :
-         search.GetMemo().Get(expression.children[0]).expressions) {
+         memo.Get(expression.children[0]).expressions) {
       if (child.operation == LogicalOperator::kWindow &&
           child.target_list.size() == 1) {
         found_stacked = true;
@@ -1816,11 +1978,11 @@ TEST(CascadesTest, ValuesFoldIntoUnionAll) {
   ASSERT_TRUE(memo.AddExpression(
       union_group, LogicalExpression{.operation = LogicalOperator::kUnionAll,
                                      .children = {left, right}}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(union_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, union_group);
+
+  EXPECT_TRUE(RboPassFired(norm, "simplify_setops_unnest_cte"));
   bool found_folded = false;
-  for (const LogicalExpression& expression :
-       search.GetMemo().Get(union_group).expressions) {
+  for (const LogicalExpression& expression : memo.Get(norm.root).expressions) {
     if (expression.operation == LogicalOperator::kValues &&
         expression.values.size() == 2) {
       found_folded = true;
@@ -1969,20 +2131,16 @@ TEST(CascadesTest, SpillCostIsMonotone) {
 
 TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinWithForeignKey) {
   TopNProvenJoinFixture fixture(/*fk=*/true, /*mark=*/false);
-  const GroupId topn = fixture.topn;
-  SearchEngine search(std::move(fixture.memo), RuleSet::Default());
-  search.Explore(topn);
-  EXPECT_TRUE(search.AppliedRuleNames().contains(
-      "topn_push_through_proven_one_to_one_join"));
-  EXPECT_TRUE(fixture.HasPushedTopN(search.GetMemo()));
+  const normalize::NormalizedMemoRoot norm = RunRbo(fixture.memo, fixture.topn);
+  EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_TRUE(fixture.HasPushedTopN(fixture.memo));
 }
 
 TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinRejectsNullableForeignKey) {
   TopNProvenJoinFixture fixture(true, false, "dim(id)", false);
-  const GroupId topn = fixture.topn;
-  SearchEngine search(std::move(fixture.memo), RuleSet::Default());
-  search.Explore(topn);
-  EXPECT_FALSE(fixture.HasPushedTopN(search.GetMemo()));
+  const normalize::NormalizedMemoRoot norm = RunRbo(fixture.memo, fixture.topn);
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
 }
 
 TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinRejectsFilteredOtherSide) {
@@ -1994,12 +2152,9 @@ TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinRejectsFilteredOtherSide) {
                                 /*fk_reference=*/"dim(id)",
                                 /*filter_null=*/true, /*residual=*/false,
                                 /*other_side_filter=*/true);
-  const GroupId topn = fixture.topn;
-  SearchEngine search(std::move(fixture.memo), RuleSet::Default());
-  search.Explore(topn);
-  EXPECT_FALSE(search.AppliedRuleNames().contains(
-      "topn_push_through_proven_one_to_one_join"));
-  EXPECT_FALSE(fixture.HasPushedTopN(search.GetMemo()));
+  const normalize::NormalizedMemoRoot norm = RunRbo(fixture.memo, fixture.topn);
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
 }
 
 TEST(CascadesTest,
@@ -2008,14 +2163,11 @@ TEST(CascadesTest,
                                 /*fk_reference=*/"dim(id)",
                                 /*filter_null=*/true, /*residual=*/false,
                                 /*other_side_filter=*/true);
-  const GroupId topn = fixture.topn;
 
-  SearchEngine search(std::move(fixture.memo), RuleSet::Default());
-  search.Explore(topn);
+  const normalize::NormalizedMemoRoot norm = RunRbo(fixture.memo, fixture.topn);
 
-  EXPECT_FALSE(search.AppliedRuleNames().contains(
-      "topn_push_through_proven_one_to_one_join"));
-  EXPECT_FALSE(fixture.HasPushedTopN(search.GetMemo()));
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
 }
 
 TEST(CascadesTest, InListToSemiJoinRejectsCaseInsensitiveColumn) {
@@ -2058,40 +2210,71 @@ TEST(CascadesTest, InListToSemiJoinRejectsCaseInsensitiveColumn) {
 TEST(CascadesTest,
      TopNPushThroughProvenOneToOneJoinRejectsWrongForeignKeyColumn) {
   TopNProvenJoinFixture fixture(true, false, "dim(code)");
-  const GroupId topn = fixture.topn;
-  SearchEngine search(std::move(fixture.memo), RuleSet::Default());
-  search.Explore(topn);
-  EXPECT_FALSE(fixture.HasPushedTopN(search.GetMemo()));
+  const normalize::NormalizedMemoRoot norm = RunRbo(fixture.memo, fixture.topn);
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
 }
 
 TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinRejectsResidual) {
-  TopNProvenJoinFixture fixture(false, true, "dim(id)", true, true);
-  const GroupId topn = fixture.topn;
-  SearchEngine search(std::move(fixture.memo), RuleSet::Default());
-  search.Explore(topn);
-  EXPECT_FALSE(fixture.HasPushedTopN(search.GetMemo()));
+  {
+    TopNProvenJoinFixture fixture(false, true, "dim(id)", true, true);
+    const normalize::RboOptions opts{
+        .disabled_passes = {"push_filter_to_scan"}};
+    const normalize::NormalizedMemoRoot norm =
+        RunRbo(fixture.memo, fixture.topn, opts);
+    EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+    EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
+  }
+  {
+    // A cross-side residual cannot be pushed to either scan, so full Stage 1b
+    // RBO must still refuse pushing TopN onto the fact side.
+    TopNProvenJoinFixture fixture(false, true, "dim(id)", true, false);
+    const Expression cross_pred = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("fact", "dim_id")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("dim", "id"))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("fact", "payload")),
+                            BinaryOperation::kGreaterThan,
+                            ColumnValueExp(ColumnName("dim", "val"))));
+    const GroupId join =
+        fixture.memo.EnsureDerivedGroup({"fact", "dim"}, "cross_res_join");
+    ASSERT_TRUE(fixture.memo.AddExpression(
+        join, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                .children = {fixture.fact, fixture.dim},
+                                .predicate = cross_pred}));
+    const GroupId topn =
+        fixture.memo.EnsureDerivedGroup({"fact", "dim"}, "cross_res_topn");
+    ASSERT_TRUE(fixture.memo.AddExpression(
+        topn,
+        LogicalExpression{.operation = LogicalOperator::kTopN,
+                          .children = {join},
+                          .target_list = {NamedExpression(
+                              "", ColumnValueExp(ColumnName("fact", "id")))},
+                          .sort_ascending = {true},
+                          .sort_nulls_first = {std::nullopt},
+                          .limit_count = 5,
+                          .limit_offset = 0}));
+    const normalize::NormalizedMemoRoot norm = RunRbo(fixture.memo, topn);
+    EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+    EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
+  }
 }
 
 TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinWithSnapshotProof) {
   TopNProvenJoinFixture fixture(/*fk=*/false, /*mark=*/true);
-  const GroupId topn = fixture.topn;
-  SearchEngine search(std::move(fixture.memo), RuleSet::Default());
-  search.Explore(topn);
-  EXPECT_TRUE(search.AppliedRuleNames().contains(
-      "topn_push_through_proven_one_to_one_join"));
-  EXPECT_TRUE(fixture.HasPushedTopN(search.GetMemo()));
+  const normalize::NormalizedMemoRoot norm = RunRbo(fixture.memo, fixture.topn);
+  EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_TRUE(fixture.HasPushedTopN(fixture.memo));
 }
 
 TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsWithoutProof) {
   // Uniqueness on dim.id alone must NOT fire the rule (the D5 disabled-rule
   // counterexample: an unmatched fact row inside the TopN prefix).
   TopNProvenJoinFixture fixture(/*fk=*/false, /*mark=*/false);
-  const GroupId topn = fixture.topn;
-  SearchEngine search(std::move(fixture.memo), RuleSet::Default());
-  search.Explore(topn);
-  EXPECT_FALSE(search.AppliedRuleNames().contains(
-      "topn_push_through_proven_one_to_one_join"));
-  EXPECT_FALSE(fixture.HasPushedTopN(search.GetMemo()));
+  const normalize::NormalizedMemoRoot norm = RunRbo(fixture.memo, fixture.topn);
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
 }
 
 TEST(CascadesTest, TopNPushThroughProvenKeepsJoinPredicatesSeparate) {
@@ -2099,44 +2282,64 @@ TEST(CascadesTest, TopNPushThroughProvenKeepsJoinPredicatesSeparate) {
   // share one pushed-join group, or the best plan could pair a TopN with the
   // wrong predicate's rows.
   TopNProvenJoinFixture fixture(/*fk=*/false, /*mark=*/true);
+  const GroupId fact = fixture.fact;
+  const GroupId dim = fixture.dim;
   Memo memo = std::move(fixture.memo);
-  const GroupId join =
-      memo.EnsureDerivedGroup({"fact", "dim"}, "two_pred_joins");
+  std::unordered_set<GroupId> pushed_join_groups;
+  std::unordered_set<std::string> pushed_join_tags;
+  std::unordered_set<std::string> pushed_join_preds;
   for (const char* outer_col : {"dim_id", "payload"}) {
-    memo.AddExpression(
+    const std::string suffix(outer_col);
+    const GroupId join =
+        memo.EnsureDerivedGroup({"fact", "dim"}, "pred_join_" + suffix);
+    ASSERT_TRUE(memo.AddExpression(
         join,
         LogicalExpression{.operation = LogicalOperator::kJoin,
-                          .children = {fixture.fact, fixture.dim},
+                          .children = {fact, dim},
                           .predicate = BinaryExpressionExp(
                               ColumnValueExp(ColumnName("fact", outer_col)),
                               BinaryOperation::kEquals,
-                              ColumnValueExp(ColumnName("dim", "id")))});
-  }
-  const GroupId topn = memo.EnsureDerivedGroup({"fact", "dim"}, "topn_two");
-  memo.AddExpression(
-      topn,
-      LogicalExpression{.operation = LogicalOperator::kTopN,
-                        .children = {join},
-                        .target_list = {NamedExpression(
-                            "", ColumnValueExp(ColumnName("fact", "id")))},
-                        .sort_ascending = {true},
-                        .sort_nulls_first = {std::nullopt},
-                        .limit_count = 5,
-                        .limit_offset = 0});
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(topn);
-  std::unordered_set<std::string> pushed_join_tags;
-  pushed_join_tags.reserve(search.GetMemo().GroupCount());
-  for (size_t i = 0; i < search.GetMemo().GroupCount(); ++i) {
-    const Group& group = search.GetMemo().Get(i);
-    if (group.tag.starts_with("topn_proven_join:5:fact:")) {
-      pushed_join_tags.insert(group.tag);
+                              ColumnValueExp(ColumnName("dim", "id")))}));
+    const GroupId topn =
+        memo.EnsureDerivedGroup({"fact", "dim"}, "topn_" + suffix);
+    ASSERT_TRUE(memo.AddExpression(
+        topn,
+        LogicalExpression{.operation = LogicalOperator::kTopN,
+                          .children = {join},
+                          .target_list = {NamedExpression(
+                              "", ColumnValueExp(ColumnName("fact", "id")))},
+                          .sort_ascending = {true},
+                          .sort_nulls_first = {std::nullopt},
+                          .limit_count = 5,
+                          .limit_offset = 0}));
+    const normalize::NormalizedMemoRoot norm = RunRbo(memo, topn);
+    EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_join"));
+    for (const auto& expr : memo.Get(norm.root).expressions) {
+      if (expr.operation != LogicalOperator::kTopN ||
+          expr.children.size() != 1) {
+        continue;
+      }
+      const GroupId jid = expr.children[0];
+      const Group& jgroup = memo.Get(jid);
+      if (!jgroup.tag.starts_with("topn_proven_join:")) {
+        continue;
+      }
+      pushed_join_groups.insert(jid);
+      pushed_join_tags.insert(jgroup.tag);
+      ASSERT_EQ(jgroup.expressions.size(), 1U);
+      const LogicalExpression& jexpr = jgroup.expressions.front();
+      ASSERT_EQ(jexpr.operation, LogicalOperator::kJoin);
+      ASSERT_TRUE(jexpr.predicate.has_value());
+      ASSERT_TRUE(*jexpr.predicate != nullptr);
+      pushed_join_preds.insert((*jexpr.predicate)->ToString());
     }
   }
   // fact.payload is not a foreign key and has no snapshot mark issues here
   // (the mark covers the pair, both predicates share it), so both fire and
-  // each keeps its own predicate group.
+  // each gets its own distinct pushed-join group and predicate.
+  EXPECT_EQ(pushed_join_groups.size(), 2U);
   EXPECT_EQ(pushed_join_tags.size(), 2U);
+  EXPECT_EQ(pushed_join_preds.size(), 2U);
 }
 
 TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsNonLocalKeys) {
@@ -2166,13 +2369,14 @@ TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsNonLocalKeys) {
           .sort_nulls_first = {std::nullopt, std::nullopt},
           .limit_count = 5,
           .limit_offset = 0});
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(wide_topn);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, wide_topn);
+
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
   // No pushed TopN over the fact side may appear for the wide key set.
   bool pushed = false;
-  for (size_t i = 0; i < search.GetMemo().GroupCount(); ++i) {
-    const Group& group = search.GetMemo().Get(i);
-    if (!group.tag.starts_with("topn_proven_one_to_one:5:fact:")) {
+  for (size_t i = 0; i < memo.GroupCount(); ++i) {
+    const Group& group = memo.Get(i);
+    if (!group.tag.starts_with("topn_proven_one_to_one:")) {
       continue;
     }
     for (const auto& expr : group.expressions) {
@@ -2422,24 +2626,44 @@ TEST(CascadesTest, UnionBranchTopNUsesProjectedKeys) {
                                NamedExpression("", ColumnValueExp("renamed"))},
                .sort_ascending = {false, true},
                .limit_count = 3}));
-  SearchEngine search(std::move(memo), RuleSet::Default());
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, top);
 
-  search.Explore(top);
-
+  EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_union_all"));
   size_t checked = 0;
-  for (size_t i = 0; i < search.GetMemo().GroupCount(); ++i) {
-    const Group& g = search.GetMemo().Get(i);
-    if (!g.tag.starts_with("topn_union_child:")) continue;
-    for (const auto& e : g.expressions) {
-      if (e.operation != LogicalOperator::kTopN || e.children.front() != branch)
+  for (const auto& root_expr : memo.Get(norm.root).expressions) {
+    if (root_expr.operation != LogicalOperator::kTopN ||
+        root_expr.children.size() != 1) {
+      continue;
+    }
+    for (const auto& u_expr : memo.Get(root_expr.children[0]).expressions) {
+      if (u_expr.operation != LogicalOperator::kUnionAll) {
         continue;
-      ASSERT_EQ(e.target_list.size(), 2);
-      EXPECT_EQ(e.target_list[0].expression->ToString(), "computed");
-      EXPECT_EQ(e.target_list[1].expression->ToString(), "renamed");
-      ++checked;
+      }
+      for (const GroupId child_id : u_expr.children) {
+        const Group& g = memo.Get(child_id);
+        if (!g.tag.starts_with("topn_union_child:")) {
+          continue;
+        }
+        for (const auto& e : g.expressions) {
+          if (e.operation != LogicalOperator::kTopN || e.children.empty()) {
+            continue;
+          }
+          const Group& proj_g = memo.Get(e.children.front());
+          if (!std::ranges::any_of(
+                  proj_g.expressions, [](const LogicalExpression& pe) {
+                    return pe.operation == LogicalOperator::kProjection;
+                  })) {
+            continue;
+          }
+          ASSERT_EQ(e.target_list.size(), 2U);
+          EXPECT_EQ(e.target_list[0].expression->ToString(), "computed");
+          EXPECT_EQ(e.target_list[1].expression->ToString(), "renamed");
+          ++checked;
+        }
+      }
     }
   }
-  EXPECT_GT(checked, 0);
+  EXPECT_EQ(checked, 2U);
 }
 
 TEST(CascadesTest, TopNPushThroughUnionAllCapsBranches) {
@@ -2476,33 +2700,39 @@ TEST(CascadesTest, TopNPushThroughUnionAllCapsBranches) {
                               .sort_nulls_first = {std::nullopt},
                               .limit_count = 5,
                               .limit_offset = 0});
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(topn);
-  EXPECT_TRUE(
-      search.AppliedRuleNames().contains("topn_push_through_union_all"));
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, topn);
+
+  EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_union_all"));
   size_t capped_branches = 0;
-  for (size_t i = 0; i < search.GetMemo().GroupCount(); ++i) {
-    const Group& group = search.GetMemo().Get(i);
-    if (!group.tag.starts_with("topn_union_child:")) {
+  bool found_capped_union = false;
+  for (const auto& expr : memo.Get(norm.root).expressions) {
+    if (expr.operation != LogicalOperator::kTopN || expr.children.size() != 1) {
       continue;
     }
-    for (const auto& expr : group.expressions) {
-      if (expr.operation == LogicalOperator::kTopN && expr.limit_count == 5 &&
-          expr.limit_offset == 0) {
-        ++capped_branches;
+    const Group& child = memo.Get(expr.children[0]);
+    if (!child.tag.starts_with("topn_union_pushed:")) {
+      continue;
+    }
+    found_capped_union = true;
+    for (const auto& u_expr : child.expressions) {
+      if (u_expr.operation != LogicalOperator::kUnionAll) {
+        continue;
+      }
+      for (const GroupId branch_id : u_expr.children) {
+        const Group& group = memo.Get(branch_id);
+        if (!group.tag.starts_with("topn_union_child:")) {
+          continue;
+        }
+        for (const auto& b_expr : group.expressions) {
+          if (b_expr.operation == LogicalOperator::kTopN &&
+              b_expr.limit_count == 5 && b_expr.limit_offset == 0) {
+            ++capped_branches;
+          }
+        }
       }
     }
   }
   EXPECT_EQ(capped_branches, 2U);
-  bool found_capped_union = false;
-  for (const auto& expr : search.GetMemo().Get(topn).expressions) {
-    if (expr.operation == LogicalOperator::kTopN && expr.children.size() == 1) {
-      const Group& child = search.GetMemo().Get(expr.children[0]);
-      if (child.tag.starts_with("topn_union_pushed:5:")) {
-        found_capped_union = true;
-      }
-    }
-  }
   EXPECT_TRUE(found_capped_union);
 }
 
@@ -2525,10 +2755,10 @@ TEST(CascadesTest, TopNPushThroughUnionAllSkipsWithTies) {
                               .limit_count = 5,
                               .limit_offset = 0,
                               .with_ties = true});
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(topn);
-  EXPECT_FALSE(
-      search.AppliedRuleNames().contains("topn_push_through_union_all"));
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, topn);
+
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_union_all"));
+  EXPECT_EQ(norm.root, topn);
 }
 
 TEST(CascadesTest, EliminateTrueSelectionPreservesInputScanFilter) {
@@ -2554,15 +2784,18 @@ TEST(CascadesTest, EliminateTrueSelectionPreservesInputScanFilter) {
       root, LogicalExpression{.operation = LogicalOperator::kSelection,
                               .children = {filtered},
                               .predicate = ConstantValueExp(Value(true))});
-  RuleSet rules = RuleSet::Default();
-  for (const std::string& name : rules.Names()) {
-    if (name != "eliminate_true_selection") {
-      rules.Remove(name);
+  normalize::RboOptions opts;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "simplify_selections_and_joins") {
+      opts.disabled_passes.insert(name);
     }
   }
-  SearchEngine search(std::move(memo), rules);
-  search.Explore(root);
-  const Group& after = search.GetMemo().Get(root);
+  ASSERT_EQ(opts.disabled_passes.size(),
+            normalize::DefaultLogicalRboPassNames().size() - 1U);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, root, opts);
+
+  EXPECT_TRUE(RboPassFired(norm, "simplify_selections_and_joins"));
+  const Group& after = memo.Get(norm.root);
   ASSERT_TRUE(after.filter);
   EXPECT_NE(after.filter->ToString().find("t.v"), std::string::npos);
   bool copied_scan = false;
@@ -2621,24 +2854,20 @@ TEST(CascadesTest, WindowHaloTopNPushesSliceAndPreservesOffset) {
                         .limit_offset = 1000,
                         .with_ties = false}));
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(topn_group);
-  EXPECT_TRUE(search.AppliedRuleNames().contains("window_halo_topn"));
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, topn_group);
 
+  EXPECT_TRUE(RboPassFired(norm, "simplify_and_schedule_windows"));
   bool found_outer_slice = false;
-  for (const auto& expr : search.GetMemo().Get(topn_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     if (expr.operation == LogicalOperator::kTopN && !expr.children.empty() &&
-        search.GetMemo()
-            .Get(expr.children[0])
-            .tag.starts_with("window-halo-window:")) {
+        memo.Get(expr.children[0]).tag.starts_with("window-halo-window:")) {
       EXPECT_EQ(expr.limit_count, 50U);
       EXPECT_EQ(expr.limit_offset, 2U);
       const GroupId halo_win_id = expr.children[0];
-      for (const auto& hw : search.GetMemo().Get(halo_win_id).expressions) {
+      for (const auto& hw : memo.Get(halo_win_id).expressions) {
         if (hw.operation == LogicalOperator::kWindow && !hw.children.empty()) {
           const GroupId halo_topn_id = hw.children[0];
-          for (const auto& ht :
-               search.GetMemo().Get(halo_topn_id).expressions) {
+          for (const auto& ht : memo.Get(halo_topn_id).expressions) {
             if (ht.operation == LogicalOperator::kTopN) {
               EXPECT_EQ(ht.limit_count, 55U);
               EXPECT_EQ(ht.limit_offset, 998U);
@@ -2691,9 +2920,9 @@ TEST(CascadesTest, WindowHaloTopNPushesSliceAndPreservesOffset) {
                           .sort_ascending = {true},
                           .limit_count = 50,
                           .limit_offset = 1000}));
-    SearchEngine bad_search(std::move(bad_memo), RuleSet::Default());
-    bad_search.Explore(bad_topn);
-    EXPECT_FALSE(bad_search.AppliedRuleNames().contains("window_halo_topn"));
+    const normalize::NormalizedMemoRoot bad_norm = RunRbo(bad_memo, bad_topn);
+    EXPECT_FALSE(RboPassFired(bad_norm, "simplify_and_schedule_windows"));
+    EXPECT_EQ(bad_norm.root, bad_topn);
   }
 }
 
@@ -2725,28 +2954,22 @@ TEST(CascadesTest, OuterFetchTiesPushesThroughLeftJoin) {
                           .limit_offset = 2,
                           .with_ties = with_ties}));
 
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(topn);
-    EXPECT_TRUE(search.AppliedRuleNames().contains(
-        "push_topn_with_ties_through_left_join"));
+    const normalize::NormalizedMemoRoot norm = RunRbo(memo, topn);
 
+    EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_join"));
     bool found_pushed_left_ties = false;
-    for (const auto& expr : search.GetMemo().Get(topn).expressions) {
+    for (const auto& expr : memo.Get(norm.root).expressions) {
       if (expr.operation == LogicalOperator::kTopN && !expr.children.empty() &&
-          search.GetMemo()
-              .Get(expr.children[0])
-              .tag.starts_with("ojoin_topn_ties_join:")) {
+          memo.Get(expr.children[0]).tag.starts_with("ojoin_topn_ties_join:")) {
         EXPECT_EQ(expr.with_ties, with_ties);
         EXPECT_EQ(expr.limit_count, 5U);
         EXPECT_EQ(expr.limit_offset, 2U);
         const GroupId pushed_join_id = expr.children[0];
-        for (const auto& je :
-             search.GetMemo().Get(pushed_join_id).expressions) {
+        for (const auto& je : memo.Get(pushed_join_id).expressions) {
           if (je.operation == LogicalOperator::kOuterJoin &&
               !je.children.empty()) {
             const GroupId pushed_left_id = je.children[0];
-            for (const auto& le :
-                 search.GetMemo().Get(pushed_left_id).expressions) {
+            for (const auto& le : memo.Get(pushed_left_id).expressions) {
               if (le.operation == LogicalOperator::kTopN) {
                 EXPECT_TRUE(le.with_ties);
                 EXPECT_EQ(le.limit_count, 7U);
@@ -2787,10 +3010,9 @@ TEST(CascadesTest, OuterFetchTiesPushesThroughLeftJoin) {
                         .limit_count = 5,
                         .limit_offset = 0,
                         .with_ties = true}));
-  SearchEngine bad_search(std::move(bad_memo), RuleSet::Default());
-  bad_search.Explore(bad_topn);
-  EXPECT_FALSE(bad_search.AppliedRuleNames().contains(
-      "push_topn_with_ties_through_left_join"));
+  const normalize::NormalizedMemoRoot bad_norm = RunRbo(bad_memo, bad_topn);
+  EXPECT_FALSE(RboPassFired(bad_norm, "push_limit_topn_through_join"));
+  EXPECT_EQ(bad_norm.root, bad_topn);
 }
 
 TEST(CascadesTest, EquivalenceClassDoesNotMergeMismatchedCollations) {
@@ -2836,11 +3058,14 @@ TEST(CascadesTest, EquivalenceClassDoesNotMergeMismatchedCollations) {
   EXPECT_FALSE(memo.Get(sel_ab).logical_properties.AreEqual("a.x", "b.x"));
   EXPECT_TRUE(memo.Get(join_ac).logical_properties.AreEqual("a.x", "c.x"));
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_ab);
-
+  // Exercise both infer_filter_from_equivalence_class (with scan pushdown
+  // disabled) and infer_join_predicates (with full RBO).
+  normalize::RboOptions opts;
+  opts.disabled_passes.insert("push_filter_to_scan");
+  const normalize::NormalizedMemoRoot sel_norm = RunRbo(memo, sel_ab, opts);
+  EXPECT_FALSE(RboPassFired(sel_norm, "tree_equivalence_propagate"));
   bool inferred_on_b = false;
-  for (const auto& expr : search.GetMemo().Get(sel_ab).expressions) {
+  for (const auto& expr : memo.Get(sel_norm.root).expressions) {
     if (expr.operation == LogicalOperator::kSelection && expr.predicate &&
         *expr.predicate) {
       for (const auto& conjunct : SplitConjuncts(*expr.predicate)) {
@@ -2852,6 +3077,15 @@ TEST(CascadesTest, EquivalenceClassDoesNotMergeMismatchedCollations) {
     }
   }
   EXPECT_FALSE(inferred_on_b);
+
+  const normalize::NormalizedMemoRoot full_norm = RunRbo(memo, sel_ab);
+  EXPECT_FALSE(RboPassFired(full_norm, "tree_equivalence_propagate"));
+  for (size_t i = 0; i < memo.GroupCount(); ++i) {
+    const Group& group = memo.Get(i);
+    if (group.relations == std::vector<std::string>{"b"}) {
+      EXPECT_FALSE(group.filter);
+    }
+  }
 }
 
 TEST(CascadesTest, RecursiveCteFingerprintIncludesStatement) {
@@ -3109,11 +3343,12 @@ TEST(CascadesTest, ValuesFoldIntoUnionRejectsUnsignedAndCollationMismatch) {
       u, LogicalExpression{.operation = LogicalOperator::kUnionAll,
                            .children = {g1, g2}}));
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(u);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, u);
 
+  EXPECT_FALSE(RboPassFired(norm, "simplify_setops_unnest_cte"));
+  EXPECT_EQ(norm.root, u);
   const bool folded = std::ranges::any_of(
-      search.GetMemo().Get(u).expressions, [](const LogicalExpression& e) {
+      memo.Get(norm.root).expressions, [](const LogicalExpression& e) {
         return e.operation == LogicalOperator::kValues;
       });
   EXPECT_FALSE(folded);
@@ -3190,11 +3425,10 @@ TEST(CascadesTest, PushTopNWithTiesThroughLeftJoinDeclinesThrowingOnPredicate) {
                           .limit_offset = 0,
                           .with_ties = true}));
 
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(topn);
+    const normalize::NormalizedMemoRoot norm = RunRbo(memo, topn);
 
-    EXPECT_FALSE(search.AppliedRuleNames().contains(
-        "push_topn_with_ties_through_left_join"));
+    EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+    EXPECT_EQ(norm.root, topn);
   };
 
   test_predicate(BinaryExpressionExp(

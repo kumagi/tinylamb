@@ -32,6 +32,7 @@
 #include "gtest/gtest.h"
 #include "plan/cascades.hpp"
 #include "plan/implementation_rules.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -44,6 +45,25 @@ namespace tinylamb::cascades {
 inline Expression EqExp(std::string_view column, const Value& value) {
   return BinaryExpressionExp(ColumnValueExp(column), BinaryOperation::kEquals,
                              ConstantValueExp(value));
+}
+
+inline normalize::NormalizedMemoRoot RunRbo(
+    Memo& memo, GroupId root, const normalize::RboOptions& opts = {},
+    bool allow_strengthen_base_scans = false) {
+  auto res = normalize::NormalizeMemoRoot(memo, root, opts,
+                                          allow_strengthen_base_scans);
+  EXPECT_EQ(res.GetStatus(), Status::kSuccess);
+  if (!res.HasValue()) {
+    return normalize::NormalizedMemoRoot{.root = root};
+  }
+  return res.MoveValue();
+}
+
+inline bool RboPassFired(const normalize::NormalizedMemoRoot& res,
+                         std::string_view name) {
+  return std::ranges::any_of(res.stats, [&](const normalize::PassStats& ps) {
+    return ps.name == name && ps.rewrites > 0;
+  });
 }
 
 inline std::shared_ptr<WindowFunctionCallExpression> PrefixWindowCall(
@@ -204,13 +224,15 @@ struct TopNProvenJoinFixture {
   [[nodiscard]] bool HasPushedTopN(const Memo& searched) const {
     for (size_t i = 0; i < searched.GroupCount(); ++i) {
       const Group& group = searched.Get(i);
-      if (!group.tag.starts_with("topn_proven_one_to_one:5:fact:")) {
+      if (!group.tag.starts_with("topn_proven_one_to_one:") ||
+          group.relations != std::vector<std::string>{"fact"}) {
         continue;
       }
       for (const auto& expr : group.expressions) {
         if (expr.operation == LogicalOperator::kTopN && expr.limit_count == 5 &&
             expr.limit_offset == 0 && expr.children.size() == 1 &&
-            expr.children[0] == fact) {
+            searched.Get(expr.children[0]).relations ==
+                std::vector<std::string>{"fact"}) {
           return true;
         }
       }

@@ -209,8 +209,6 @@ std::shared_ptr<AggregateExpression> CloneAggregate(
     const std::optional<Expression>& child_override = std::nullopt);
 bool TreeContainsWindowCall(const Expression& expression);
 Expression CanonicalizeConjuncts(const Expression& predicate);
-bool SelectionMayStrengthenSharedScans(const Memo& memo,
-                                       GroupId selection_group);
 void InheritBranchLocal(Memo& memo, GroupId derived, GroupId source);
 // Attaches `predicate` (combined with `input`'s existing scan filter) directly
 // to a CBO-created derived group `derived` and copies `kScan` expressions from
@@ -250,8 +248,6 @@ bool RelationHasNonBinaryCollation(const Memo& memo,
                                    const std::string& relation);
 bool ColumnIsDeclaredNonNull(const Memo& memo, const std::string& relation,
                              const ColumnName& column);
-Expression QualifyScanConjunct(const Memo& memo, GroupId input,
-                               const Expression& conjunct);
 bool SafeExtendedScanConjunct(const Memo& memo, const Expression& expr);
 std::string ExpressionIdentity(const Expression& expression);
 bool IsMultiplicityInsensitiveAggregate(const AggregateExpression& agg);
@@ -262,8 +258,17 @@ void CollectAggregatesAndValidate(  // NOLINT(misc-no-recursion)
     bool* ok);
 void CollectNonAggregateColumns(  // NOLINT(misc-no-recursion)
     const Expression& expr, std::vector<ColumnName>* cols, bool* ok);
+std::optional<Expression> RewriteThroughOutputs(
+    const Expression& expr, const std::vector<NamedExpression>& outputs);
 std::optional<Expression> ResolveHavingThroughOutputs(
     const Expression& expr, const std::vector<NamedExpression>& outputs);
+std::optional<std::string> SingleUniqueKeyEquality(const Memo& memo,
+                                                   const Expression& pred,
+                                                   const std::string& r1,
+                                                   const std::string& r2,
+                                                   const std::string& urel);
+bool ValuesColumnCompatible(const Column& branch_col, const Column& first_col,
+                            const Value* value);
 bool HavingConjunctRejectsUnmatchedGroup(const Expression& resolved_conjunct);
 bool IsPureImmutableExpr(const Expression& expression);
 bool SafePlannerExpression(const Memo& memo, const Expression& expression);
@@ -281,7 +286,8 @@ std::vector<std::pair<std::string, Expression>> ExtractOrLocalEnvelopes(
 std::optional<ValueType> ResolveMemoColumnType(const Memo& memo,
                                                const ColumnName& col);
 std::string PredicateTag(const std::optional<Expression>& predicate);
-void CopyChildGroupAlternatives(Memo& memo, GroupId dest, GroupId src);
+std::optional<std::vector<NamedExpression>> ExprOutputColumns(
+    const LogicalExpression& expr);
 std::optional<std::vector<NamedExpression>> BranchOutputColumns(
     const Memo& memo, const Group& branch);
 std::optional<std::vector<std::string>> UnionOutputColumnNames(
@@ -290,17 +296,6 @@ std::optional<Expression> RemapUnionExprToBranch(
     const Expression& node, const std::vector<std::string>& union_col_names,
     const std::vector<NamedExpression>& branch_cols, bool require_safe_eval,
     const std::vector<NamedExpression>* allowed_agg_aliases = nullptr);
-void EmitSelectionPushThroughAggregation(
-    Memo& memo, GroupId group, const LogicalExpression& aggregation,
-    const std::vector<Expression>& pushed,
-    const std::vector<Expression>& residual);
-bool ClassifyOuterToAntiConjuncts(
-    const Memo& memo, const Expression& sel_predicate,
-    const LogicalExpression& outer_join, GroupId null_side_id,
-    const std::unordered_set<std::string>& kept_rels,
-    const std::unordered_set<std::string>& null_rels,
-    const std::unordered_set<std::string>* excluded_residual_rels,
-    std::vector<Expression>* residuals_out);
 
 inline Expression Canon(const auto& v) {
   return CanonicalizeConjuncts(CombineConjuncts(v));
@@ -332,10 +327,6 @@ struct RuleBuilder {
                                   bool inherit = true) const {
     return Derive(rels, std::string(pfx) + GroupIdsTag({c}) + p->ToString(),
                   MakeLE(LogicalOperator::kSelection, {c}, p), forbid, inherit);
-  }
-  [[nodiscard]] GroupId DeriveSel(std::string_view pfx, GroupId c,
-                                  const Expression& p) const {
-    return DeriveSel(m.Get(c).relations, pfx, c, p, {c}, /*inherit=*/true);
   }
   [[nodiscard]] GroupId DeriveBin(const std::vector<std::string>& rels,
                                   std::string_view pfx, LogicalOperator op,

@@ -31,11 +31,11 @@ TEST(CascadesTest, EliminateSortUnderAggregationKeepsGroupingSets) {
                                                          /*distinct=*/false))},
                      .grouping_sets = {ColumnValueExp("t.k")}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, agg_group);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_sorts_and_limits"));
 
   bool found_lowered_with_grouping = false;
-  for (const auto& expr : search.GetMemo().Get(agg_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     if (expr.operation == LogicalOperator::kAggregation &&
         expr.children.size() == 1 && expr.children[0] == scan) {
       EXPECT_EQ(expr.grouping_sets.size(), 1U)
@@ -71,10 +71,10 @@ TEST(CascadesTest, EliminateSortSkipsOrderSensitiveAggregate) {
                                                ColumnValueExp("t.v"),
                                                /*distinct=*/false))}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, agg_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_sorts_and_limits"));
 
-  for (const auto& expr : search.GetMemo().Get(agg_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     ASSERT_FALSE(expr.operation == LogicalOperator::kAggregation &&
                  expr.children.size() == 1 && expr.children[0] == scan)
         << "order-sensitive aggregate lost its ordering input";
@@ -95,10 +95,10 @@ TEST(CascadesTest, DistinctOverDistinctElimination) {
                      LogicalExpression{.operation = LogicalOperator::kDistinct,
                                        .children = {inner_distinct}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(outer_distinct);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, outer_distinct);
+  EXPECT_TRUE(RboPassFired(norm, "eliminate_redundant_distinct"));
 
-  const auto& exprs = search.GetMemo().Get(outer_distinct).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_direct = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kDistinct &&
@@ -130,10 +130,10 @@ TEST(CascadesTest, CrossToInnerWithPredicate) {
                                        .children = {cross},
                                        .predicate = pred});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_selections_and_joins"));
 
-  const auto& exprs = search.GetMemo().Get(sel).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_inner = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kJoin && expr.children.size() == 2 &&
@@ -161,10 +161,10 @@ TEST(CascadesTest, JoinEmptySimplification) {
                      LogicalExpression{.operation = LogicalOperator::kJoin,
                                        .children = {empty_group, right}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(join_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_selections_and_joins"));
 
-  const auto& exprs = search.GetMemo().Get(join_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_empty = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kEmpty) {
@@ -268,21 +268,21 @@ TEST(CascadesTest, SetopEmptySimplificationRequiresEmptyLeftForExcept) {
   const GroupId left = memo.EnsureGroup({"t1"});
   const GroupId right = memo.EnsureGroup({"t2"});
   const GroupId except_group = memo.EnsureDerivedGroup({"t1", "t2"}, "except");
+  const GroupId empty_right = memo.EnsureDerivedGroup({"t2"}, "empty_r");
+  memo.AddExpression(empty_right,
+                     LogicalExpression{.operation = LogicalOperator::kEmpty,
+                                       .children = {right}});
   memo.AddExpression(
       except_group,
       LogicalExpression{
           .operation = LogicalOperator::kExcept,
-          .children = {left, right},
+          .children = {left, empty_right},
           .output_schema = Schema("t1", {Column("id", ValueType::kInt64)})});
-  const GroupId empty_base_right = memo.EnsureDerivedGroup({"t2"}, "empty_r");
-  memo.AddExpression(right,
-                     LogicalExpression{.operation = LogicalOperator::kEmpty,
-                                       .children = {empty_base_right}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(except_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, except_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_setops_unnest_cte"));
 
-  for (const auto& expr : search.GetMemo().Get(except_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     ASSERT_FALSE(expr.operation == LogicalOperator::kEmpty);
   }
 }
@@ -293,22 +293,22 @@ TEST(CascadesTest, SetopEmptySimplificationCollapsesEmptyLeftExcept) {
   const GroupId left = memo.EnsureGroup({"t1"});
   const GroupId right = memo.EnsureGroup({"t2"});
   const GroupId except_group = memo.EnsureDerivedGroup({"t1", "t2"}, "except");
+  const GroupId empty_left = memo.EnsureDerivedGroup({"t1"}, "empty_l");
+  memo.AddExpression(empty_left,
+                     LogicalExpression{.operation = LogicalOperator::kEmpty,
+                                       .children = {left}});
   memo.AddExpression(
       except_group,
       LogicalExpression{
           .operation = LogicalOperator::kExcept,
-          .children = {left, right},
+          .children = {empty_left, right},
           .output_schema = Schema("t1", {Column("id", ValueType::kInt64)})});
-  const GroupId empty_base_left = memo.EnsureDerivedGroup({"t1"}, "empty_l");
-  memo.AddExpression(left,
-                     LogicalExpression{.operation = LogicalOperator::kEmpty,
-                                       .children = {empty_base_left}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(except_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, except_group);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_setops_unnest_cte"));
 
   bool found_empty = false;
-  for (const auto& expr : search.GetMemo().Get(except_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     if (expr.operation == LogicalOperator::kEmpty) {
       found_empty = true;
       break;
@@ -408,10 +408,10 @@ TEST(CascadesTest, SelfJoinEliminationReplacesJoinWithSingleScan) {
                         .target_list = {NamedExpression(
                             "id", ColumnValueExp(ColumnName("t1_1", "id")))}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(join_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_selections_and_joins"));
 
-  const auto& exprs = search.GetMemo().Get(join_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_scan = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kScan && expr.table == "t1") {
@@ -452,10 +452,10 @@ TEST(CascadesTest, SelfJoinEliminationRequiresProvenUniqueKey) {
                         .target_list = {NamedExpression(
                             "id", ColumnValueExp(ColumnName("t1_1", "id")))}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(join_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_selections_and_joins"));
 
-  const auto& exprs = search.GetMemo().Get(join_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   const bool found_scan = std::ranges::any_of(exprs, [](const auto& expr) {
     return expr.operation == LogicalOperator::kScan && expr.table == "t1";
   });
@@ -494,10 +494,10 @@ TEST(CascadesTest, SelfJoinEliminationRejectsNullableUniqueKey) {
                         .target_list = {NamedExpression(
                             "id", ColumnValueExp(ColumnName("t1_1", "id")))}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(join_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, join_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_selections_and_joins"));
 
-  const auto& exprs = search.GetMemo().Get(join_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   const bool found_scan = std::ranges::any_of(exprs, [](const auto& expr) {
     return expr.operation == LogicalOperator::kScan && expr.table == "t1";
   });
@@ -569,10 +569,10 @@ TEST(CascadesTest, OuterToAntiJoinRewrite) {
                                        ColumnValueExp(ColumnName("t2", "id")),
                                        UnaryOperation::kIsNull)});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
+  EXPECT_TRUE(RboPassFired(norm, "outer_to_anti"));
 
-  const auto& exprs = search.GetMemo().Get(sel_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_anti = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kAntiJoin &&
@@ -617,10 +617,10 @@ TEST(CascadesTest, OuterToAntiJoinFiresOnNullableJoinKeyRejectedByOn) {
                                        ColumnValueExp(ColumnName("t2", "id")),
                                        UnaryOperation::kIsNull)});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
+  EXPECT_TRUE(RboPassFired(norm, "outer_to_anti"));
 
-  const auto& exprs = search.GetMemo().Get(sel_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   const bool found_anti =
       std::ranges::any_of(exprs, [](const LogicalExpression& expr) {
         return expr.operation == LogicalOperator::kAntiJoin;
@@ -660,10 +660,10 @@ TEST(CascadesTest, OuterToAntiJoinRefusesNullableNonJoinColumn) {
                                        ColumnValueExp(ColumnName("t2", "note")),
                                        UnaryOperation::kIsNull)});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
+  EXPECT_FALSE(RboPassFired(norm, "outer_to_anti"));
 
-  const auto& exprs = search.GetMemo().Get(sel_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   const bool found_anti =
       std::ranges::any_of(exprs, [](const LogicalExpression& expr) {
         return expr.operation == LogicalOperator::kAntiJoin;
@@ -701,10 +701,10 @@ TEST(CascadesTest, OuterToAntiJoinRefusesNullSafeOnForNullableColumn) {
                                        ColumnValueExp(ColumnName("t2", "id")),
                                        UnaryOperation::kIsNull)});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
+  EXPECT_FALSE(RboPassFired(norm, "outer_to_anti"));
 
-  const auto& exprs = search.GetMemo().Get(sel_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   const bool found_anti =
       std::ranges::any_of(exprs, [](const LogicalExpression& expr) {
         return expr.operation == LogicalOperator::kAntiJoin;
@@ -751,10 +751,10 @@ TEST(CascadesTest, OuterToAntiJoinPreservesLeftResidualConjunct) {
                                        .children = {outer_join_group},
                                        .predicate = residual});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
+  EXPECT_TRUE(RboPassFired(norm, "outer_to_anti"));
 
-  const auto& exprs = search.GetMemo().Get(sel_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   const bool found_bare_anti =
       std::ranges::any_of(exprs, [](const LogicalExpression& expr) {
         return expr.operation == LogicalOperator::kAntiJoin;
@@ -763,14 +763,14 @@ TEST(CascadesTest, OuterToAntiJoinPreservesLeftResidualConjunct) {
   const bool found_filtered_anti =
       std::ranges::any_of(exprs, [&](const LogicalExpression& expr) {
         if (expr.operation != LogicalOperator::kSelection ||
-            expr.children.size() != 1) {
+            expr.children.size() != 1 || !expr.predicate || !*expr.predicate) {
           return false;
         }
-        return std::ranges::any_of(
-            search.GetMemo().Get(expr.children[0]).expressions,
-            [](const LogicalExpression& child_expr) {
-              return child_expr.operation == LogicalOperator::kAntiJoin;
-            });
+        return std::ranges::any_of(memo.Get(expr.children[0]).expressions,
+                                   [](const LogicalExpression& child_expr) {
+                                     return child_expr.operation ==
+                                            LogicalOperator::kAntiJoin;
+                                   });
       });
   EXPECT_TRUE(found_filtered_anti);
 }
@@ -882,19 +882,23 @@ TEST(CascadesTest, PushDownLimitThroughJoin) {
                                        .limit_count = 10,
                                        .limit_offset = 5});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
 
-  // The rule is disabled: no Limit should be pushed into the join's left.
-  const auto& exprs = search.GetMemo().Get(limit_group).expressions;
+  // Without a proven 1:1 / FK containment certificate, no Limit may be pushed
+  // into the inner join's children (either replacing or under the outer Limit).
   bool found_limit_pushed = false;
-  for (const auto& expr : exprs) {
-    if (expr.operation == LogicalOperator::kJoin && expr.children.size() == 2) {
-      const Group& child_group = search.GetMemo().Get(expr.children[0]);
-      for (const auto& child_expr : child_group.expressions) {
-        if (child_expr.operation == LogicalOperator::kLimit) {
-          found_limit_pushed = true;
-          break;
+  for (size_t id = 0; id < memo.GroupCount(); ++id) {
+    for (const auto& expr : memo.Get(GroupId(id)).expressions) {
+      if (expr.operation != LogicalOperator::kJoin) {
+        continue;
+      }
+      for (const GroupId child : expr.children) {
+        for (const auto& child_expr : memo.Get(child).expressions) {
+          if (child_expr.operation == LogicalOperator::kLimit) {
+            found_limit_pushed = true;
+            break;
+          }
         }
       }
     }
@@ -914,10 +918,10 @@ TEST(CascadesTest, NoOpWindowElimination) {
                         .target_list = {NamedExpression(
                             "c1", ColumnValueExp(ColumnName("t1", "id")))}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(win_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, win_group);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_and_schedule_windows"));
 
-  const auto& exprs = search.GetMemo().Get(win_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_proj = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kProjection &&
@@ -966,24 +970,17 @@ TEST(CascadesTest, LimitPrefixThroughUnorderedWindowFires) {
                                        .limit_count = 3,
                                        .limit_offset = 2});
 
-  RuleSet rules;
-  for (const auto& rule : RuleSet::Default().Rules()) {
-    if (rule.Name() == "limit_prefix_unordered_window") {
-      rules.Add(rule);
-    }
-  }
-  SearchEngine search(std::move(memo), rules);
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_and_schedule_windows"));
 
-  const auto& all = search.GetMemo();
-  EXPECT_TRUE(GroupHasLimitWithDifferentChild(all, limit_group, win_group));
-  EXPECT_TRUE(AnyWindowHasLimitedChild(all));
+  EXPECT_TRUE(GroupHasLimitWithDifferentChild(memo, norm.root, win_group));
+  EXPECT_TRUE(AnyWindowHasLimitedChild(memo));
   // The inner cut under the window is a prefix: it must keep offset+count
   // rows from the start (OFFSET applied once, by the outer Limit). Skipping
   // the OFFSET twice would drop rows and renumber the survivors.
   bool saw_prefix_cut = false;
-  for (size_t g = 0; g < all.GroupCount(); ++g) {
-    for (const LogicalExpression& expr : all.Get(GroupId(g)).expressions) {
+  for (size_t g = 0; g < memo.GroupCount(); ++g) {
+    for (const LogicalExpression& expr : memo.Get(GroupId(g)).expressions) {
       if (expr.operation == LogicalOperator::kLimit && !expr.children.empty() &&
           expr.children[0] == scan) {
         EXPECT_EQ(expr.limit_count, 5U);
@@ -994,14 +991,12 @@ TEST(CascadesTest, LimitPrefixThroughUnorderedWindowFires) {
   }
   EXPECT_TRUE(saw_prefix_cut);
 
-  // And costing must prefer the transformed shape once the base relation is
-  // non-trivial: the window only materializes the kept prefix. The rendered
-  // tree nests the window BETWEEN two limits; the untransformed shape keeps
-  // the window above the single limit.
+  // Lowering the normalized root nests the window BETWEEN two limits so the
+  // window only materializes the kept prefix.
   const RuleSet empty_rules;
-  SearchEngine costing(all, empty_rules);
+  SearchEngine costing(std::move(memo), empty_rules);
   const std::optional<BestPlan> best = costing.Optimize(
-      limit_group, PhysicalProperties{}, DefaultImplementationRules());
+      norm.root, PhysicalProperties{}, DefaultImplementationRules());
   ASSERT_TRUE(best.has_value());
   if (!best.has_value()) {
     return;
@@ -1047,28 +1042,21 @@ TEST(CascadesTest, LimitPrefixThroughOrderedWindowFusesTopN) {
                                        .children = {win_group},
                                        .limit_count = 3});
 
-  RuleSet rules;
-  for (const auto& rule : RuleSet::Default().Rules()) {
-    if (rule.Name() == "limit_prefix_ordered_window") {
-      rules.Add(rule);
-    }
-  }
-  SearchEngine search(std::move(memo), rules);
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_and_schedule_windows"));
 
-  ASSERT_TRUE(AnyWindowHasLimitedChild(search.GetMemo()));
+  ASSERT_TRUE(AnyWindowHasLimitedChild(memo));
   // Sharpen it: some kWindow's child group holds the fused TopN with the
   // original limit count.
   bool found_fused_topn = false;
-  const Memo& after = search.GetMemo();
-  for (size_t id = 0; id < after.GroupCount(); ++id) {
-    for (const LogicalExpression& window : after.Get(GroupId(id)).expressions) {
+  for (size_t id = 0; id < memo.GroupCount(); ++id) {
+    for (const LogicalExpression& window : memo.Get(GroupId(id)).expressions) {
       if (window.operation != LogicalOperator::kWindow ||
           window.children.size() != 1) {
         continue;
       }
       for (const LogicalExpression& limited :
-           after.Get(window.children[0]).expressions) {
+           memo.Get(window.children[0]).expressions) {
         if (limited.operation == LogicalOperator::kTopN &&
             limited.limit_count == 3) {
           found_fused_topn = true;
@@ -1102,12 +1090,12 @@ TEST(CascadesTest, DefaultFrameWindowKeepsLimitAbove) {
                                        .children = {win_group},
                                        .limit_count = 3});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_and_schedule_windows"));
 
   // The default frame spans the whole partition, so truncating the input
   // would change every value: the exception must not fire.
-  EXPECT_FALSE(AnyWindowHasLimitedChild(search.GetMemo()));
+  EXPECT_FALSE(AnyWindowHasLimitedChild(memo));
 }
 
 TEST(CascadesTest, MixedFrameWindowKeepsLimitAbove) {
@@ -1143,9 +1131,9 @@ TEST(CascadesTest, MixedFrameWindowKeepsLimitAbove) {
                                        .children = {win_group},
                                        .limit_count = 3});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
-  EXPECT_FALSE(AnyWindowHasLimitedChild(search.GetMemo()));
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_and_schedule_windows"));
+  EXPECT_FALSE(AnyWindowHasLimitedChild(memo));
 }
 
 TEST(CascadesTest, CumeDistWindowKeepsLimitAbove) {
@@ -1178,12 +1166,12 @@ TEST(CascadesTest, CumeDistWindowKeepsLimitAbove) {
                                        .children = {win_group},
                                        .limit_count = 3});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_and_schedule_windows"));
 
   // CUME_DIST divides by the partition size, so truncating the input
   // changes the surviving values even though the sort delivers the spec.
-  EXPECT_FALSE(AnyWindowHasLimitedChild(search.GetMemo()));
+  EXPECT_FALSE(AnyWindowHasLimitedChild(memo));
 }
 
 TEST(CascadesTest, AuditFrameIgnoringWindowsKeepLimitAbove) {
@@ -1223,12 +1211,12 @@ TEST(CascadesTest, AuditFrameIgnoringWindowsKeepLimitAbove) {
                                          .children = {win_group},
                                          .limit_count = 3});
 
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(limit_group);
+    const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+    EXPECT_FALSE(RboPassFired(norm, "simplify_and_schedule_windows"));
 
     // Each of these window functions depends on rows beyond a truncated prefix
     // or on the full partition size, so the limit must remain above the window.
-    EXPECT_FALSE(AnyWindowHasLimitedChild(search.GetMemo()));
+    EXPECT_FALSE(AnyWindowHasLimitedChild(memo));
   }
 }
 
@@ -1263,12 +1251,12 @@ TEST(CascadesTest, OrderedWindowRejectsMismatchedSortKeys) {
                                        .children = {win_group},
                                        .limit_count = 3});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_and_schedule_windows"));
 
   // The sort below the window does not deliver the window's order; the
   // truncated stream would not be a partition-order prefix.
-  EXPECT_FALSE(AnyWindowHasLimitedChild(search.GetMemo()));
+  EXPECT_FALSE(AnyWindowHasLimitedChild(memo));
 }
 
 TEST(CascadesTest, NestedWindowLayerRefusesLimitPrefix) {
@@ -1304,13 +1292,13 @@ TEST(CascadesTest, NestedWindowLayerRefusesLimitPrefix) {
                                        .children = {outer_group},
                                        .limit_count = 3});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_and_schedule_windows"));
 
   // The outer call is prefix-stable, but truncating between the layers
   // would also cut the inner whole-partition window; refusing is the safe
   // stance until the gate learns to check the layers recursively.
-  EXPECT_FALSE(AnyWindowHasLimitedChild(search.GetMemo()));
+  EXPECT_FALSE(AnyWindowHasLimitedChild(memo));
 }
 
 TEST(CascadesTest, UnorderedRuleRefusesOrderedWindow) {
@@ -1340,9 +1328,9 @@ TEST(CascadesTest, UnorderedRuleRefusesOrderedWindow) {
                                        .children = {win_group},
                                        .limit_count = 2});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(limit_group);
-  EXPECT_FALSE(AnyWindowHasLimitedChild(search.GetMemo()));
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, limit_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_and_schedule_windows"));
+  EXPECT_FALSE(AnyWindowHasLimitedChild(memo));
 }
 
 TEST(CascadesTest, ProjectionCseAndPruning) {
@@ -1361,10 +1349,10 @@ TEST(CascadesTest, ProjectionCseAndPruning) {
               NamedExpression("c2",
                               ColumnValueExp(ColumnName("t1", "score")))}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(proj_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, proj_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_projections"));
 
-  const auto& exprs = search.GetMemo().Get(proj_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_reduced_arity = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kProjection &&
@@ -1399,16 +1387,10 @@ TEST(CascadesTest, MergeProjectionsPropagatesConstants) {
                                      BinaryOperation::kAdd,
                                      ConstantValueExp(Value(int64_t{1}))))}});
 
-  RuleSet rules;
-  for (const auto& rule : RuleSet::Default().Rules()) {
-    if (rule.Name() == "merge_projections") {
-      rules.Add(rule);
-    }
-  }
-  SearchEngine search(std::move(memo), rules);
-  search.Explore(outer_proj);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, outer_proj);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_projections"));
 
-  const auto& exprs = search.GetMemo().Get(outer_proj).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_prop = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kProjection &&
@@ -1512,10 +1494,10 @@ TEST(CascadesTest, MergeProjectionsCompose) {
                                        BinaryOperation::kMultiply,
                                        ConstantValueExp(Value(int64_t{2}))))}});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(outer_proj);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, outer_proj);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_projections"));
 
-  const auto& exprs = search.GetMemo().Get(outer_proj).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_composed = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kProjection &&
@@ -1757,17 +1739,15 @@ TEST(CascadesTest, RemovedDeadAndDuplicateLogicalRulesAreAbsent) {
   EXPECT_TRUE(rules.Contains("semi_join_inner_join_reorder"));
   EXPECT_TRUE(rules.Contains("eager_distinct_below_join"));
   EXPECT_TRUE(rules.Contains("aggregate_union_transpose"));
-  EXPECT_TRUE(rules.Contains("count_star_rewrite_on_not_null"));
-  EXPECT_EQ(rules.Rules().size(), 84U);
+  EXPECT_FALSE(rules.Contains("count_star_rewrite_on_not_null"));
+  EXPECT_EQ(rules.Rules().size(), 22U);
 }
 
 TEST(CascadesTest, JoinPredicateTransitivity) {
-  Memo memo;
-  (void)memo.Build({"t1", "t2", "t3"});
-  const GroupId g3 = memo.EnsureGroup({"t3"});
-  const GroupId join12 = memo.EnsureGroup({"t1", "t2"});
-  const GroupId root = memo.EnsureDerivedGroup({"t1", "t2", "t3"}, "root");
-
+  // Stage 1b does not synthesize a redundant 3rd `t1.a = t3.c` edge on the
+  // same kJoin (Stage 1a handles edge synthesis); instead,
+  // tree_equivalence_propagate transfers filters transitively across an
+  // equality chain and fails closed when table schemas are missing.
   const Expression p1 = BinaryExpressionExp(
       ColumnValueExp(ColumnName("t1", "a")), BinaryOperation::kEquals,
       ColumnValueExp(ColumnName("t2", "b")));
@@ -1776,34 +1756,67 @@ TEST(CascadesTest, JoinPredicateTransitivity) {
       ColumnValueExp(ColumnName("t3", "c")));
   const Expression joint_predicate =
       BinaryExpressionExp(p1, BinaryOperation::kAnd, p2);
+  const Expression t1_filter = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t1", "a")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{7})));
 
+  {
+    Memo no_schema_memo;
+    (void)no_schema_memo.Build({"t1", "t2", "t3"});
+    const GroupId g1 = no_schema_memo.EnsureGroup({"t1"});
+    const GroupId g3 = no_schema_memo.EnsureGroup({"t3"});
+    const GroupId join12 = no_schema_memo.EnsureGroup({"t1", "t2"});
+    const GroupId root =
+        no_schema_memo.EnsureDerivedGroup({"t1", "t2", "t3"}, "root");
+    no_schema_memo.MergeScanFilter(g1, t1_filter);
+    no_schema_memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                .children = {join12, g3},
+                                .predicate = joint_predicate});
+
+    const normalize::NormalizedMemoRoot norm =
+        RunRbo(no_schema_memo, root, {}, /*allow_strengthen_base_scans=*/true);
+    EXPECT_FALSE(RboPassFired(norm, "tree_equivalence_propagate"));
+    EXPECT_FALSE(no_schema_memo.Get(g3).filter);
+  }
+
+  Memo memo;
+  (void)memo.Build({"t1", "t2", "t3"});
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("a", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("b", ValueType::kInt64)})},
+       {"t3", Schema("t3", {Column("c", ValueType::kInt64)})}});
+  const GroupId g1 = memo.EnsureGroup({"t1"});
+  const GroupId g2 = memo.EnsureGroup({"t2"});
+  const GroupId g3 = memo.EnsureGroup({"t3"});
+  const GroupId join12 = memo.EnsureGroup({"t1", "t2"});
+  const GroupId root = memo.EnsureDerivedGroup({"t1", "t2", "t3"}, "root");
+  memo.MergeScanFilter(g1, t1_filter);
   memo.AddExpression(root,
                      LogicalExpression{.operation = LogicalOperator::kJoin,
                                        .children = {join12, g3},
                                        .predicate = joint_predicate});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  const normalize::NormalizedMemoRoot norm =
+      RunRbo(memo, root, {}, /*allow_strengthen_base_scans=*/true);
+  EXPECT_TRUE(RboPassFired(norm, "tree_equivalence_propagate"));
 
-  const auto& exprs = search.GetMemo().Get(root).expressions;
-  bool found_inferred = false;
-  for (const auto& expr : exprs) {
-    if (expr.operation == LogicalOperator::kJoin && expr.predicate &&
-        *expr.predicate) {
-      const std::string pred_str = (*expr.predicate)->ToString();
-      if (pred_str.find("t1.a = t3.c") != std::string::npos ||
-          pred_str.find("t3.c = t1.a") != std::string::npos) {
-        found_inferred = true;
-        break;
-      }
-    }
-  }
-  EXPECT_TRUE(found_inferred);
+  const Expression t2_filter = memo.Get(g2).filter;
+  const Expression t3_filter = memo.Get(g3).filter;
+  ASSERT_TRUE(t2_filter);
+  ASSERT_TRUE(t3_filter);
+  EXPECT_NE(t2_filter->ToString().find("t2.b = 7"), std::string::npos)
+      << t2_filter->ToString();
+  EXPECT_NE(t3_filter->ToString().find("t3.c = 7"), std::string::npos)
+      << t3_filter->ToString();
 }
 
 TEST(CascadesTest, InferredInequalityPushdown) {
   Memo memo;
   (void)memo.Build({"t1", "t2"});
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("x", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("y", ValueType::kInt64)})}});
   const GroupId g1 = memo.EnsureGroup({"t1"});
   const GroupId g2 = memo.EnsureGroup({"t2"});
   const GroupId join_group = memo.EnsureDerivedGroup({"t1", "t2"}, "root_join");
@@ -1824,10 +1837,11 @@ TEST(CascadesTest, InferredInequalityPushdown) {
               ColumnValueExp(ColumnName("t1", "x")), BinaryOperation::kEquals,
               ColumnValueExp(ColumnName("t2", "y")))});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(join_group);
+  const normalize::NormalizedMemoRoot norm =
+      RunRbo(memo, join_group, {}, /*allow_strengthen_base_scans=*/true);
+  EXPECT_TRUE(RboPassFired(norm, "tree_equivalence_propagate"));
 
-  const Expression t2_filter = search.GetMemo().Get(g2).filter;
+  const Expression t2_filter = memo.Get(g2).filter;
   ASSERT_TRUE(t2_filter);
   const std::string filter_str = t2_filter->ToString();
   EXPECT_NE(filter_str.find("t2.y > 10"), std::string::npos);
@@ -1836,6 +1850,10 @@ TEST(CascadesTest, InferredInequalityPushdown) {
 TEST(CascadesTest, RedundantJoinPredicateElimination) {
   Memo memo;
   (void)memo.Build({"t1", "t2", "t3"});
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("a", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("b", ValueType::kInt64)})},
+       {"t3", Schema("t3", {Column("c", ValueType::kInt64)})}});
   const GroupId g12 = memo.EnsureGroup({"t1", "t2"});
   const GroupId g3 = memo.EnsureGroup({"t3"});
   const GroupId root = memo.EnsureDerivedGroup({"t1", "t2", "t3"}, "root");
@@ -1859,10 +1877,10 @@ TEST(CascadesTest, RedundantJoinPredicateElimination) {
                                        .children = {g12, g3},
                                        .predicate = joint_predicate});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, root);
+  EXPECT_TRUE(RboPassFired(norm, "tree_equivalence_propagate"));
 
-  const auto& exprs = search.GetMemo().Get(root).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_reduced = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kJoin && expr.predicate &&
@@ -2028,16 +2046,17 @@ TEST(CascadesTest, UnnestFilterPushdown) {
                                        .children = {unnest_group},
                                        .predicate = pred});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  normalize::RboOptions opts;
+  opts.disabled_passes.insert("push_filter_to_scan");
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group, opts);
+  EXPECT_TRUE(RboPassFired(norm, "push_filter_through_ops"));
 
-  const auto& exprs = search.GetMemo().Get(sel_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_pushed = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kUnnest &&
         expr.children.size() == 1 && expr.children[0] != unnest_group) {
-      const auto& child_exprs =
-          search.GetMemo().Get(expr.children[0]).expressions;
+      const auto& child_exprs = memo.Get(expr.children[0]).expressions;
       for (const auto& child_expr : child_exprs) {
         if (child_expr.operation == LogicalOperator::kSelection &&
             child_expr.children.size() == 1 && child_expr.children[0] == scan) {
@@ -2070,12 +2089,11 @@ TEST(CascadesTest, ConstantUnnestArrayFoldsToValues) {
           .unnest_alias = "x",
           .offset_alias = "o"});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(unnest_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, unnest_group);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_setops_unnest_cte"));
 
   const LogicalExpression* folded = nullptr;
-  for (const LogicalExpression& expression :
-       search.GetMemo().Get(unnest_group).expressions) {
+  for (const LogicalExpression& expression : memo.Get(norm.root).expressions) {
     if (expression.operation == LogicalOperator::kValues) {
       folded = &expression;
     }
@@ -2105,11 +2123,14 @@ TEST(CascadesTest, ConstantUnnestKeepsRuntimeWhenNotFoldable) {
   Memo memo;
   (void)memo.Build({"t1"});
   const GroupId scan = memo.EnsureGroup({"t1"});
+  const GroupId dummy_two = memo.EnsureDerivedGroup({}, "dummy_two");
+  memo.AddExpression(
+      dummy_two, LogicalExpression{.operation = LogicalOperator::kDummyScan});
   const GroupId scalar_group = memo.EnsureDerivedGroup({}, "unnest_scalar");
   memo.AddExpression(
       scalar_group,
       LogicalExpression{.operation = LogicalOperator::kUnnest,
-                        .children = {memo.EnsureDerivedGroup({}, "dummy_two")},
+                        .children = {dummy_two},
                         .predicate = ConstantValueExp(Value(int64_t{5})),
                         .unnest_alias = "x"});
   const GroupId scan_group = memo.EnsureDerivedGroup({"t1"}, "unnest_scan");
@@ -2121,13 +2142,13 @@ TEST(CascadesTest, ConstantUnnestKeepsRuntimeWhenNotFoldable) {
                             {Value(int64_t{9}), Value(int64_t{7})}, "INT64")),
                         .unnest_alias = "x"});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(scalar_group);
-  search.Explore(scan_group);
+  const normalize::NormalizedMemoRoot scalar_norm = RunRbo(memo, scalar_group);
+  const normalize::NormalizedMemoRoot scan_norm = RunRbo(memo, scan_group);
+  EXPECT_FALSE(RboPassFired(scalar_norm, "simplify_setops_unnest_cte"));
+  EXPECT_FALSE(RboPassFired(scan_norm, "simplify_setops_unnest_cte"));
 
-  for (const GroupId group : {scalar_group, scan_group}) {
-    for (const LogicalExpression& expression :
-         search.GetMemo().Get(group).expressions) {
+  for (const GroupId group : {scalar_norm.root, scan_norm.root}) {
+    for (const LogicalExpression& expression : memo.Get(group).expressions) {
       EXPECT_NE(expression.operation, LogicalOperator::kValues);
     }
   }
@@ -2156,10 +2177,10 @@ TEST(CascadesTest, RecursiveTerminationPredicatePushdown) {
                                        .children = {cte_group},
                                        .predicate = term_pred});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel_group);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_setops_unnest_cte"));
 
-  const auto& exprs = search.GetMemo().Get(sel_group).expressions;
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_narrowed = false;
   for (const auto& expr : exprs) {
     if (expr.operation == LogicalOperator::kRecursiveCte &&
@@ -2173,9 +2194,15 @@ TEST(CascadesTest, RecursiveTerminationPredicatePushdown) {
 
 TEST(CascadesTest, TransitiveInferencePropagatesInIsNotNullAndLike) {
   Memo memo;
-  const GroupId root = memo.Build({"t1", "t2"});
+  (void)memo.Build({"t1", "t2"});
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("id", ValueType::kInt64),
+                            Column("name", ValueType::kVarChar)})},
+       {"t2", Schema("t2", {Column("id", ValueType::kInt64),
+                            Column("name", ValueType::kVarChar)})}});
   const GroupId g1 = memo.EnsureGroup({"t1"});
   const GroupId g2 = memo.EnsureGroup({"t2"});
+  const GroupId root = memo.EnsureDerivedGroup({"t1", "t2"}, "join_root");
   memo.MergeScanFilter(
       g1, CombineConjuncts(
               {InExpressionExp(ColumnValueExp(ColumnName("t1", "id")),
@@ -2200,10 +2227,11 @@ TEST(CascadesTest, TransitiveInferencePropagatesInIsNotNullAndLike) {
                    BinaryOperation::kEquals,
                    ColumnValueExp(ColumnName("t2", "name")))})});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  const normalize::NormalizedMemoRoot norm =
+      RunRbo(memo, root, {}, /*allow_strengthen_base_scans=*/true);
+  EXPECT_TRUE(RboPassFired(norm, "tree_equivalence_propagate"));
 
-  const Expression t2_filter = search.GetMemo().Get(g2).filter;
+  const Expression t2_filter = memo.Get(g2).filter;
   ASSERT_NE(t2_filter, nullptr);
   const std::string filter_text = t2_filter->ToString();
   EXPECT_NE(filter_text.find("t2.id IN"), std::string::npos) << filter_text;
@@ -2268,11 +2296,11 @@ TEST(CascadesTest,
           .output_schema = Schema("t1", {Column("id", ValueType::kInt64),
                                          Column("c1", ValueType::kInt64)})});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(win_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, win_group);
+  EXPECT_FALSE(RboPassFired(norm, "simplify_and_schedule_windows"));
 
   bool found_proj = false;
-  for (const auto& expr : search.GetMemo().Get(win_group).expressions) {
+  for (const auto& expr : memo.Get(norm.root).expressions) {
     if (expr.operation == LogicalOperator::kProjection) {
       found_proj = true;
       break;

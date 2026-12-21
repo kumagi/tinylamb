@@ -293,8 +293,7 @@ inline std::vector<int64_t> RunTopNOneToOneJoin(Database* db, bool disable_rule,
   }
   OptimizerOptions options = OptimizerOptions::Default();
   if (disable_rule) {
-    EXPECT_TRUE(options.relational_rules.Remove(
-        "topn_push_through_proven_one_to_one_join"));
+    options.disabled_rbo_passes.insert("push_limit_topn_through_join");
   }
   auto plan_or = Optimizer::Optimize(query, context, options);
   EXPECT_EQ(plan_or.GetStatus(), Status::kSuccess);

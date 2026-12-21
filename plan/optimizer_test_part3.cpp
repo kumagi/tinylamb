@@ -3088,8 +3088,14 @@ TEST_F(OptimizerTest, WindowHaloTopNFiresOnPrimaryKeyAndSkipsTiedKeyRealSql) {
       "EXPLAIN SELECT id, AVG(val) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING "
       "AND 3 FOLLOWING) FROM wh_dup ORDER BY id LIMIT 8 OFFSET 10");
 
-  EXPECT_NE(pk_plan.find("window_halo_topn"), std::string::npos) << pk_plan;
-  EXPECT_EQ(dup_plan.find("window_halo_topn"), std::string::npos) << dup_plan;
+  EXPECT_NE(pk_plan.find("rbo:simplify_and_schedule_windows"),
+            std::string::npos)
+      << pk_plan;
+  EXPECT_NE(pk_plan.find("Limit: 13 offset 8"), std::string::npos) << pk_plan;
+  EXPECT_EQ(dup_plan.find("rbo:simplify_and_schedule_windows"),
+            std::string::npos)
+      << dup_plan;
+  EXPECT_EQ(dup_plan.find("Limit: 13 offset 8"), std::string::npos) << dup_plan;
 }
 
 TEST_F(OptimizerTest, IndexJoinPreservesUnpushedSelectionAndGuardsCycles) {
@@ -4312,6 +4318,53 @@ TEST_F(OptimizerTest, Stage1aEcKeepsSelfEqualityAheadOfThrowingConjunct) {
   ASSERT_EQ(i_rows.size(), 1U);
   EXPECT_EQ(i_rows[0][0], Value(int64_t{3}));
   EXPECT_TRUE(d_rows.empty());
+}
+
+TEST_F(OptimizerTest, Stage1bRboAntiJoinRegressions) {
+  {
+    TransactionContext w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, al,
+        rs_->CreateTable(w,
+                         Schema("AntiL", {Column("id", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ar,
+        rs_->CreateTable(w, Schema("AntiR", {Column("id", ValueType::kInt64),
+                                             Column("x", ValueType::kInt64)})));
+    ASSERT_SUCCESS(al.Insert(w.txn_, Row({Value(int64_t{1})})).GetStatus());
+    ASSERT_SUCCESS(al.Insert(w.txn_, Row({Value(int64_t{2})})).GetStatus());
+    ASSERT_SUCCESS(
+        ar.Insert(w.txn_, Row({Value(int64_t{2}), Value(int64_t{10})}))
+            .GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  // Item 2: having_extremum_bound_pushdown must not push r.x bounds below
+  // Aggregation once outer_to_anti has dropped r from the AntiJoin schema.
+  const std::vector<Row> having_max_rows = ExecSqlRows(
+      *rs_,
+      "SELECT MAX(r.x) FROM AntiL l LEFT JOIN AntiR r ON l.id = r.id "
+      "WHERE r.id IS NULL HAVING MAX(r.x) > 5");
+  const std::vector<Row> having_min_rows = ExecSqlRows(
+      *rs_,
+      "SELECT MIN(r.x) FROM AntiL l LEFT JOIN AntiR r ON l.id = r.id "
+      "WHERE r.id IS NULL HAVING MIN(r.x) < 5");
+
+  // Item 3: simplify_selections_and_joins must not wrap kAntiJoin in kEmpty
+  // beneath a Projection referencing the folded-to-NULL right side.
+  const std::vector<Row> empty_join_rows =
+      ExecSqlRows(*rs_,
+                  "SELECT r.x FROM AntiL l1 JOIN AntiL l2 ON FALSE "
+                  "LEFT JOIN AntiR r ON l1.id = r.id WHERE r.id IS NULL");
+  const std::vector<Row> false_sel_rows = ExecSqlRows(
+      *rs_,
+      "SELECT l.id, r.x FROM AntiL l LEFT JOIN AntiR r ON l.id = r.id "
+      "WHERE r.id IS NULL AND l.id = 1 AND l.id = 2");
+
+  EXPECT_TRUE(having_max_rows.empty());
+  EXPECT_TRUE(having_min_rows.empty());
+  EXPECT_TRUE(empty_join_rows.empty());
+  EXPECT_TRUE(false_sel_rows.empty());
 }
 
 }  // namespace tinylamb

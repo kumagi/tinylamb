@@ -26,6 +26,7 @@ struct OptimizerOptions {
   ExpressionRuleSet expression_rules;
   std::vector<cascades::ImplementationRule> extra_implementation_rules;
   std::unordered_set<std::string> disabled_implementation_rules;
+  std::unordered_set<std::string> disabled_rbo_passes;
   cascades::AccessMethod access_method{cascades::AccessMethod::kAny};
   bool dump_memo{false};
   size_t search_step_budget{0};  // 0 = unlimited (still bounded by cap)

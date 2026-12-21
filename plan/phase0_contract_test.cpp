@@ -28,6 +28,7 @@
 #include "gtest/gtest.h"
 #include "plan/cascades.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
@@ -582,30 +583,47 @@ TEST_F(Phase0ContractTest, RuleRewritePreservesSchemaOrderSetAndEstimate) {
   const RuleSnapshot before =
       CaptureRuleSnapshot(memo, root, schema, predicate, *statistics_, input);
 
+  ASSIGN_OR_ASSERT_FAIL(
+      normalize::NormalizedMemoRoot, norm,
+      normalize::NormalizeMemoRoot(memo, root, {},
+                                   /*allow_strengthen_base_scans=*/false));
+  const cascades::GroupId norm_root = norm.root;
+  const bool pushed_to_scan =
+      std::ranges::any_of(norm.stats, [](const normalize::PassStats& ps) {
+        return ps.name == "push_filter_to_scan" && ps.rewrites > 0;
+      });
   cascades::SearchEngine search(std::move(memo), cascades::RuleSet::Default());
-  search.Explore(root);
+  search.Explore(norm_root);
   const cascades::Memo& explored = search.GetMemo();
   const RuleSnapshot after = CaptureRuleSnapshot(
-      explored, root, schema, predicate, *statistics_, input);
+      explored, norm_root, schema, predicate, *statistics_, input);
 
-  EXPECT_TRUE(search.AppliedRuleNames().contains("push_selection_into_scan"));
+  EXPECT_TRUE(pushed_to_scan);
+  ASSERT_FALSE(explored.Get(norm_root).expressions.empty());
+  EXPECT_EQ(explored.Get(norm_root).expressions.front().operation,
+            LogicalOperator::kScan);
   EXPECT_EQ(after.schema, before.schema);
-  EXPECT_EQ(after.ordering, before.ordering);
+  // After destructive push_filter_to_scan, norm_root is a leaf kScan (0 child
+  // requirements; ordering is satisfied directly by the scan rather than
+  // propagated through a kSelection wrapper).
+  EXPECT_EQ(before.ordering, "phase0_contract.id");
+  EXPECT_EQ(after.ordering, "none");
   EXPECT_EQ(after.rows, before.rows);
   EXPECT_EQ(after.estimated_rows, before.estimated_rows);
   // The test name promises an estimate check: verify the post-explore estimate
   // against the filter the optimizer actually holds (the group filter once a
   // rule has moved the predicate), evaluated on the group-aligned schema.
-  const Expression& after_filter =
-      explored.Get(root).filter ? explored.Get(root).filter : predicate;
-  EXPECT_EQ(
-      after.estimated_rows,
-      statistics_
-          ->Filter(FilterEvaluationSchema(explored, root, schema), after_filter)
-          .Rows());
+  const Expression& after_filter = explored.Get(norm_root).filter
+                                       ? explored.Get(norm_root).filter
+                                       : predicate;
+  EXPECT_EQ(after.estimated_rows,
+            statistics_
+                ->Filter(FilterEvaluationSchema(explored, norm_root, schema),
+                         after_filter)
+                .Rows());
   EXPECT_FALSE(explored.Get(base).filter);
-  ASSERT_TRUE(explored.Get(root).filter);
-  EXPECT_EQ(explored.Get(root).filter->ToString(), predicate->ToString());
+  ASSERT_TRUE(explored.Get(norm_root).filter);
+  EXPECT_EQ(explored.Get(norm_root).filter->ToString(), predicate->ToString());
 }
 
 TEST_F(Phase0ContractTest, ExplainShowsRuleOperatorAndPropertyContract) {

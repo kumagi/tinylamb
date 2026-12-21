@@ -692,6 +692,8 @@ tinylamb_add_layer(tinylamb_executor
         plan/selection_plan.cpp
         plan/product_plan.cpp
         plan/optimizer.cpp
+        plan/normalize/logical_tree.cpp
+        plan/normalize/rbo_passes.cpp
         plan/cascades.cpp
         plan/cascades_predicate_rules.cpp
         plan/cascades_aggregate_rules.cpp

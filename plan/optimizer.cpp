@@ -37,7 +37,9 @@
 #include "plan/empty_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/pass_manager.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
@@ -215,11 +217,7 @@ cascades::RuleSet BuildSampleSafeRuleSet(const cascades::RuleSet& base) {
   for (const std::string_view name :
        {"join_enumeration", "join_associativity_left",
         "join_associativity_right", "or_to_union",
-        "full_outer_join_decomposition", "self_join_elimination",
-        "self_join_agg_to_window", "topn_push_through_proven_one_to_one_join",
-        "limit_push_through_proven_one_to_one_join",
-        "setop_empty_simplification", "setop_empty_identity",
-        "join_empty_simplification", "join_on_false_to_empty"}) {
+        "full_outer_join_decomposition", "self_join_agg_to_window"}) {
     safe.Remove(name);
   }
   return safe;
@@ -3828,9 +3826,9 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     req_slots.push_back(static_cast<size_t>(off));
   }
   cascades::Memo memo;
-  std::vector<cascades::GroupId> kid_groups;
+  std::vector<std::unique_ptr<normalize::LogicalNode>> kid_nodes;
   std::vector<std::string> all_rels;
-  kid_groups.reserve(children.size());
+  kid_nodes.reserve(children.size());
   all_rels.reserve(children.size());
   for (size_t ci = 0; ci < children.size(); ++ci) {
     if (children[ci] == nullptr) {
@@ -3853,33 +3851,19 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
       return Status::kNotImplemented;
     }
     all_rels.push_back(rel);
-    const cascades::GroupId g =
-        memo.EnsureDerivedGroup({rel}, "setop_leaf:" + std::to_string(ci));
-    if (g == cascades::kInvalidGroup ||
-        !memo.TryAddExpression(
-                 g,
-                 cascades::LogicalExpression{
-                     .operation = cascades::LogicalOperator::kDerivedPlan,
-                     .derived_plan = children[ci],
-                     .output_schema = csc,
-                 })
-             .HasValue()) {
-      return Status::kNotImplemented;
-    }
-    kid_groups.push_back(g);
+    kid_nodes.push_back(normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kDerivedPlan,
+            .derived_plan = children[ci],
+            .output_schema = csc,
+        },
+        {}, {rel}, "setop_leaf:" + std::to_string(ci)));
   }
-  const cascades::GroupId u_group =
-      memo.EnsureDerivedGroup(all_rels, "setop_union_all");
-  if (u_group == cascades::kInvalidGroup ||
-      !memo.TryAddExpression(
-               u_group,
-               cascades::LogicalExpression{
-                   .operation = cascades::LogicalOperator::kUnionAll,
-                   .children = std::move(kid_groups),
-               })
-           .HasValue()) {
-    return Status::kNotImplemented;
-  }
+  auto top_node = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kUnionAll,
+      },
+      std::move(kid_nodes), all_rels, "setop_union_all");
   const bool use_topn = limit_count != 0;
   Nameds ord_targets;
   ord_targets.reserve(order_expressions.size());
@@ -3889,7 +3873,6 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
   cascades::LogicalExpression ord_le{
       .operation = use_topn ? cascades::LogicalOperator::kTopN
                             : cascades::LogicalOperator::kSort,
-      .children = {u_group},
       .target_list = std::move(ord_targets),
       .sort_ascending = order_ascending,
       .sort_nulls_first = order_nulls_first,
@@ -3897,21 +3880,30 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
       .limit_offset = use_topn ? limit_offset : 0,
       .with_ties = use_topn && with_ties,
   };
-  cascades::GroupId top_group =
-      memo.EnsureDerivedGroup(all_rels, use_topn ? "setop_topn" : "setop_sort");
-  memo.AddExpression(top_group, std::move(ord_le));
+  top_node =
+      normalize::MakeUnaryLogicalNode(std::move(ord_le), std::move(top_node),
+                                      use_topn ? "setop_topn" : "setop_sort");
   if (!use_topn && limit_offset != 0) {
-    const cascades::GroupId lim_group =
-        memo.EnsureDerivedGroup(all_rels, "setop_limit");
-    memo.AddExpression(lim_group,
-                       cascades::LogicalExpression{
-                           .operation = cascades::LogicalOperator::kLimit,
-                           .children = {top_group},
-                           .limit_count = 0,
-                           .limit_offset = limit_offset,
-                       });
-    top_group = lim_group;
+    top_node = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kLimit,
+            .limit_count = 0,
+            .limit_offset = limit_offset,
+        },
+        std::move(top_node), "setop_limit");
   }
+  normalize::LogicalTree ltree;
+  ltree.root = std::move(top_node);
+  ltree.context_memo = &memo;
+  auto rbo_or = normalize::NormalizeLogicalTree(ltree);
+  if (!rbo_or.HasValue()) {
+    return Status::kNotImplemented;
+  }
+  auto top_or = normalize::ImportLogicalTreeIntoMemo(ltree, memo);
+  if (!top_or.HasValue()) {
+    return Status::kNotImplemented;
+  }
+  const cascades::GroupId top_group = top_or.Value();
   cascades::PhysicalProperties req;
   req.ordering = std::move(req_cols);
   req.sort_ascending = order_ascending;
@@ -3934,6 +3926,25 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     return Status::kNotImplemented;
   }
   RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+  {
+    Strs names = SortedAppliedRules(eng);
+    for (const auto& ps : rbo_or.Value()) {
+      if (ps.rewrites > 0) {
+        names.push_back("rbo:" + ps.name);
+      }
+    }
+    if (!names.empty()) {
+      rg::sort(names);
+      const auto dup = rg::unique(names);
+      names.erase(dup.begin(), dup.end());
+      PlanExplainInfo info = best->plan->ExplainInfo();
+      info.applied_rules.clear();
+      for (size_t i = 0; i < names.size(); ++i) {
+        info.applied_rules += (i > 0 ? "," : "") + names[i];
+      }
+      best->plan->SetExplainInfo(std::move(info));
+    }
+  }
   return best->plan;
 }
 
@@ -4747,11 +4758,15 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     MarkProvenOneToOneJoins(q, ctx, memo, opts.allow_snapshot_proof_scans);
   }
 
+  ASSIGN_OR_RETURN(normalize::LogicalTree, ltree,
+                   normalize::ExportLogicalTreeFromMemo(memo, root));
+  ltree.allow_strengthen_base_scans = q.samples_.empty() && !is_outer;
   Strs root_rels = q.from_;
   const auto wrap = [&](const Str& tag, LE e) {
-    root = WrapUnary(memo, root_rels, tag, root, std::move(e));
+    ltree.root = normalize::MakeUnaryLogicalNode(std::move(e),
+                                                 std::move(ltree.root), tag);
   };
-  if (need_root_sel) {
+  if (need_root_sel && root_sel_pred) {
     wrap("selection",
          {.operation = Op::kSelection, .predicate = root_sel_pred});
   }
@@ -4974,10 +4989,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         *search_sc = *search_sc + stripped;
         schemas.emplace(item.sub_rel, std::move(stripped));
       }
-      const cascades::GroupId sub_g = memo.EnsureDerivedGroup(
+      auto sub_node = normalize::MakeLogicalNode(
+          LE{.operation = Op::kDerivedPlan, .derived_plan = item.plan}, {},
           {item.sub_rel}, "decorr_sub:" + std::to_string(pi));
-      memo.AddExpression(
-          sub_g, LE{.operation = Op::kDerivedPlan, .derived_plan = item.plan});
       Exprs join_preds;
       Cols corr_cols;
       for (size_t ki = 0;
@@ -4993,23 +5007,25 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         join_preds.push_back(rewrite_inner_cols(rc, item.inner_col_map));
       }
       root_rels.push_back(item.sub_rel);
-      const cascades::GroupId apply_g = memo.EnsureDerivedGroup(
-          root_rels, "decorr_apply:" + std::to_string(pi));
       const uint8_t apply_jt =
           item.spec.kind == SemiJoinKind()
               ? uint8_t{4}
               : (item.spec.kind == NullAwareAntiJoinKind()
                      ? static_cast<uint8_t>(NullAwareAntiJoinKind())
                      : uint8_t{5});
-      memo.AddExpression(
-          apply_g, LE{.operation = Op::kApply,
-                      .children = {root, sub_g},
-                      .predicate = join_preds.empty()
-                                       ? std::optional<Expr>(std::nullopt)
-                                       : std::optional<Expr>(And(join_preds)),
-                      .join_type = apply_jt,
-                      .correlated_columns = std::move(corr_cols)});
-      root = apply_g;
+      std::vector<std::unique_ptr<normalize::LogicalNode>> apply_kids;
+      apply_kids.reserve(2);
+      apply_kids.push_back(std::move(ltree.root));
+      apply_kids.push_back(std::move(sub_node));
+      ltree.root = normalize::MakeLogicalNode(
+          LE{.operation = Op::kApply,
+             .predicate = join_preds.empty()
+                              ? std::optional<Expr>(std::nullopt)
+                              : std::optional<Expr>(And(join_preds)),
+             .join_type = apply_jt,
+             .correlated_columns = std::move(corr_cols)},
+          std::move(apply_kids), root_rels,
+          "decorr_apply:" + std::to_string(pi));
     }
     memo.SetTableSchemas(schemas);
   }
@@ -5077,6 +5093,21 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                      .limit_offset = q.limit_offset_});
     }
   }
+  {
+    Opt<ScopedActiveRewriteSchema> rbo_schema_guard;
+    if (search_sc.has_value()) {
+      rbo_schema_guard.emplace(&*search_sc);
+    }
+    normalize::RboOptions rbo_opts;
+    rbo_opts.sample_safe = !q.samples_.empty();
+    rbo_opts.disabled_passes = opts.disabled_rbo_passes;
+    ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
+                     normalize::NormalizeLogicalTree(ltree, rbo_opts));
+    record_rbo_stats(s1b_stats);
+  }
+  ASSIGN_OR_RETURN(GroupId, imported_root,
+                   normalize::ImportLogicalTreeIntoMemo(ltree, memo));
+  root = imported_root;
 
   cascades::PhysicalProperties props;
   props.require_row_position = q.require_row_position_;

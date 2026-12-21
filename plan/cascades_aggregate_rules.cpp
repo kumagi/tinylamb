@@ -117,82 +117,6 @@ OptExpr TransformExpr(const Expr& e, const auto& map_col,
   return changed ? WithExpressionChildren(e, std::move(kids)) : e;
 }
 
-void ForEachHavingAgg(const Bindings& bd, Memo& m, GId g, const LE& expr,
-                      SV agg_tag, SV child_tag, bool with_keys, auto&& fn) {
-  const GId agg_id = bd.at("agg");
-  if (!expr.predicate.has_value() || !*expr.predicate || agg_id == g ||
-      Tagged(m, agg_id, agg_tag)) {
-    return;
-  }
-  const Bld b{m, g};
-  const Expr h_pred = *expr.predicate;
-  const TVec s_tgt = expr.target_list;
-  const Schema s_sch = expr.output_schema;
-  ForEachOp(m, agg_id, Op::kAggregation, 1, [&](const LE& agg) {
-    const GId cid = agg.children[0];
-    const auto res =
-        (HasPred(agg) || cid == g || cid == agg_id || Tagged(m, cid, child_tag))
-            ? OptExpr{}
-            : ResolveHavingThroughOutputs(h_pred, agg.target_list);
-    if (!res || !*res) {
-      return;
-    }
-    bool ok = true;
-    AggVec aggs;
-    std::vector<Col> bare;
-    auto visit = [&](const Expr& e) {
-      CollectAggregatesAndValidate(e, &aggs, &ok);
-      CollectNonAggregateColumns(e, &bare, &ok);
-    };
-    rg::for_each(agg.target_list, visit, &NE::expression);
-    visit(*res);
-    const auto keys = ColKeys(agg.grouping_sets);
-    const bool in_keys =
-        ok && rg::all_of(bare, [&](const Col& uc) {
-          return rg::any_of(keys, [&](const Col& gk) {
-            return uc == gk || ((uc.schema.empty() || gk.schema.empty()) &&
-                                IdentifierEquals(uc.name, gk.name));
-          });
-        });
-    if (in_keys && with_keys) {
-      rg::for_each(agg.grouping_sets, visit);
-      rg::for_each(agg.partition_by, visit);
-    }
-    if (!in_keys || !ok || aggs.empty()) {
-      return;
-    }
-    std::optional<Str> fp;
-    auto emit = [&](GId nc) {
-      if (nc != kInvalidGroup) {
-        const Str& f =
-            fp ? *fp : fp.emplace(TargetListFingerprint(agg.target_list));
-        const GId na =
-            b.Derive(m.Get(g).relations, Str(agg_tag) + GroupIdsTag({nc}) + f,
-                     WithChild(agg, nc), {nc}, true);
-        b.Emit(MakeLE(Op::kSelection, {na}, h_pred, s_tgt, s_sch));
-      }
-    };
-    fn(b, agg_id, cid, *res, aggs, bare, emit);
-  });
-}
-
-void DistinctIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  if (expr.target_list.empty() || bd.at("input") == g) {
-    return;
-  }
-  bool changed = false;
-  LE out = expr;
-  rg::for_each(out.target_list, [&](NE& t) {
-    t.expression = StripRedundantDistinctInExpr(t.expression, &changed);
-  });
-  if (out.predicate.has_value() && *out.predicate) {
-    out.predicate = StripRedundantDistinctInExpr(*out.predicate, &changed);
-  }
-  if (changed) {
-    m.AddExpression(g, std::move(out));
-  }
-}
-
 void JoinToSemiIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   if (expr.target_list.empty() || in_id == g ||
@@ -235,88 +159,6 @@ void JoinToSemiIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       }
     }
   });
-}
-
-void HavingExtremumPush(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  ForEachHavingAgg(
-      bd, m, g, expr,
-      "agg-having-extremum-pushed:", "sel-having-extremum:", false,
-      [&](const Bld& b, GId agg_id, GId in_id, const Expr& res,
-          const AggVec& aggs, const std::vector<Col>&, const auto& emit) {
-        const AT ext = aggs[0]->GetType();
-        if ((ext != AT::kMax && ext != AT::kMin) || !IsCol(aggs[0]->Child())) {
-          return;
-        }
-        const Col col = ColOf(aggs[0]->Child());
-        const auto dom = ResolveMemoColumnType(m, col);
-        if (!dom || !ScalarDom(*dom) || !rg::all_of(aggs, [&](const auto* a) {
-              return a->GetType() == ext && SimpleAgg(*a) &&
-                     IsCol(a->Child()) && ColOf(a->Child()) == col;
-            })) {
-          return;
-        }
-        std::vector<Expr> bounds;
-        for (const Expr& conj : SplitConjuncts(res)) {
-          if (!conj || conj->Type() != Tag::kBinaryExp) {
-            continue;
-          }
-          const auto& bin = conj->AsBinaryExpression();
-          const bool sw = IsConst(bin.Left());
-          const Expr& lhs = sw ? bin.Right() : bin.Left();
-          const Expr& rhs = sw ? bin.Left() : bin.Right();
-          const BO op = sw ? MirrorCmp(bin.Op()) : bin.Op();
-          const bool ok_b =
-              (ext == AT::kMax &&
-               (op == BO::kGreaterThan || op == BO::kGreaterThanEquals)) ||
-              (ext == AT::kMin &&
-               (op == BO::kLessThan || op == BO::kLessThanEquals));
-          if (ok_b && lhs && lhs->Type() == Tag::kAggregateExp &&
-              IsConst(rhs) && !ContainsParameterSlot(rhs)) {
-            const Value& cv = rhs->AsConstantValue().GetValue();
-            if (!cv.IsNull() && cv.type == *dom && cv.Collation() == 0 &&
-                CollationOfExpression(lhs) == Collation::kNone &&
-                CollationOfExpression(rhs) == Collation::kNone) {
-              bounds.push_back(
-                  BinaryExpressionExp(ColumnValueExp(col), op, rhs));
-            }
-          }
-        }
-        if (!bounds.empty()) {
-          emit(b.DeriveSel(m.Get(in_id).relations, "sel-having-extremum:",
-                           in_id, Canon(bounds), {agg_id, in_id}, true));
-        }
-      });
-}
-
-void OuterToInnerHaving(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  ForEachHavingAgg(
-      bd, m, g, expr, "agg-over-demoted-outer:", "demoted_outer_having:", true,
-      [&](const Bld& b, GId agg_id, GId j_gid, const Expr& res,
-          const AggVec& aggs, const std::vector<Col>& bare, const auto& emit) {
-        if (!rg::any_of(SplitConjuncts(res),
-                        HavingConjunctRejectsUnmatchedGroup)) {
-          return;
-        }
-        ForEachOp(m, j_gid, Op::kOuterJoin, 2, [&](const LE& j) {
-          const GId l = j.children[0], r = j.children[1];
-          const StrVec& rv = m.Get(r).relations;
-          auto bad = [&](const Col& c) {
-            return c.schema.empty() || c.name == "*" || Has(rv, c.schema);
-          };
-          if (j.join_type == 0 && !rv.empty() && !rg::any_of(bare, bad) &&
-              rg::all_of(aggs, [&](const auto* a) {
-                return SimpleAgg(*a) && a->Child() &&
-                       !BasicAggName(a->GetType()).empty() &&
-                       SafePlannerExpression(m, a->Child()) &&
-                       IsStrictOnRelations(a->Child(), rv);
-              })) {
-            const bool hp = HasPred(j);
-            emit(b.DeriveBin(m.Get(j_gid).relations, "demoted_outer_having:",
-                             hp ? Op::kJoin : Op::kCrossJoin, l, r,
-                             hp ? j.predicate : std::nullopt, {agg_id, j_gid}));
-          }
-        });
-      });
 }
 
 void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
@@ -708,64 +550,6 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                              {in_id}, true);
     LE final_agg = WithChild(expr, uoa, ft);
     b.Emit(std::move(final_agg));
-  });
-}
-
-void OuterToAntiThru(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  const GId in_id = bd.at("input");
-  if (!expr.predicate.has_value() || !*expr.predicate ||
-      (expr.output_schema.ColumnCount() > 0 && expr.target_list.empty()) ||
-      in_id == g || Tagged(m, in_id, "outer_to_anti_base:") ||
-      Tagged(m, in_id, "outer_to_anti_base_thru:")) {
-    return;
-  }
-  const Bld b{m, g};
-  const Expr s_pred = *expr.predicate;
-  const TVec s_tgt = expr.target_list;
-  const Schema s_sch = expr.output_schema;
-  auto try_oj = [&](const LE& jc, GId c_id, const LE& oj) {
-    const GId a_id = oj.children[0], b_id = oj.children[1];
-    StrVec ac_vec = m.Get(a_id).relations;
-    const StrSet br = RelSet(m.Get(b_id).relations);
-    StrSet acr = RelSet(ac_vec);
-    for (const Str& r : m.Get(c_id).relations) {
-      if (acr.insert(r).second) {
-        ac_vec.push_back(r);
-      }
-    }
-    auto in_ac = [&](const Col& c) {
-      return !c.schema.empty() && acr.contains(c.schema) &&
-             !br.contains(c.schema);
-    };
-    std::vector<Expr> res;
-    if ((HasPred(jc) &&
-         (!SafeScalar(m, *jc.predicate) ||
-          !rg::all_of((*jc.predicate)->TouchedColumns(), in_ac))) ||
-        !ClassifyOuterToAntiConjuncts(m, s_pred, oj, b_id, acr, br, &br,
-                                      &res)) {
-      return;
-    }
-    const GId ac = b.DeriveBin(ac_vec, "anti_thru_inner_ac:", Op::kJoin, a_id,
-                               c_id, jc.predicate, {in_id});
-    b.Emit(res.empty()
-               ? MakeLE(Op::kAntiJoin, {ac, b_id}, oj.predicate, s_tgt, s_sch)
-               : MakeLE(Op::kSelection,
-                        {b.DeriveBin(m.Get(in_id).relations,
-                                     "outer_to_anti_base_thru:", Op::kAntiJoin,
-                                     ac, b_id, oj.predicate, {in_id})},
-                        Canon(res), s_tgt, s_sch));
-  };
-  ForEachOp(m, in_id, Op::kJoin, 2, [&](const LE& jc) {
-    if (jc.join_type != 0) {
-      return;
-    }
-    for (int side : {0, 1}) {
-      ForEachOp(m, jc.children[side], Op::kOuterJoin, 2, [&](const LE& oj) {
-        if (oj.join_type == 0) {
-          try_oj(jc, jc.children[1 - side], oj);
-        }
-      });
-    }
   });
 }
 
@@ -1209,125 +993,19 @@ void EagerDistinctBelowJoin(const Bindings& bd, Memo& m, GId g,
   });
 }
 
-// Helper: test whether an expression or any expression in a Memo group
-// references any relation in `outer_set` (full depth across all expression
-// fields).
-bool ExprRefsOuter(const Expr& e, const StrSet& outer_set) {
-  if (!e) {
-    return false;
-  }
-  for (const Col& c : e->TouchedColumns()) {
-    if (!c.schema.empty() && outer_set.contains(c.schema)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool GroupRefsOuter(const Memo& m, GId gid, const StrSet& outer_set,
-                    std::unordered_set<GId>& visited) {
-  if (!visited.insert(gid).second) {
-    return false;
-  }
-  const auto& grp = m.Get(gid);
-  if (grp.filter && ExprRefsOuter(grp.filter, outer_set)) {
-    return true;
-  }
-  for (const LE& e : grp.expressions) {
-    if (e.predicate && ExprRefsOuter(*e.predicate, outer_set)) {
-      return true;
-    }
-    for (const NE& t : e.target_list) {
-      if (ExprRefsOuter(t.expression, outer_set)) {
-        return true;
-      }
-    }
-    for (const Expr& k : e.grouping_sets) {
-      if (ExprRefsOuter(k, outer_set)) {
-        return true;
-      }
-    }
-    for (const Expr& k : e.partition_by) {
-      if (ExprRefsOuter(k, outer_set)) {
-        return true;
-      }
-    }
-    for (const Col& cc : e.correlated_columns) {
-      if (!cc.schema.empty() && outer_set.contains(cc.schema)) {
-        return true;
-      }
-    }
-    for (GId ch : e.children) {
-      if (GroupRefsOuter(m, ch, outer_set, visited)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-// Phase 10.2: decorrelate a dependent join (kApply) into a regular join when
-// the inner group does not reference any outer relation.
-void ApplyDecorrelateToJoin(const Bindings& bd, Memo& m, GId g,
-                            const LE& expr) {
-  const GId outer = bd.at("outer");
-  const GId inner = bd.at("inner");
-  if (outer == g || inner == g || expr.derived_plan != nullptr) {
-    return;
-  }
-  const auto& outer_rels = m.Get(outer).relations;
-  StrSet outer_set(outer_rels.begin(), outer_rels.end());
-  std::unordered_set<GId> visited;
-  if (GroupRefsOuter(m, inner, outer_set, visited)) {
-    return;
-  }
-  Op target_op = expr.predicate && *expr.predicate ? Op::kJoin : Op::kCrossJoin;
-  uint8_t target_join_type = 0;
-  if (expr.join_type == 1) {
-    target_op = Op::kOuterJoin;
-    target_join_type = 0;  // LEFT OUTER
-  } else if (expr.join_type == 4) {
-    target_op = Op::kSemiJoin;
-  } else if (expr.join_type == 5) {
-    target_op = Op::kAntiJoin;
-  } else if (expr.join_type == static_cast<uint8_t>(JoinKind::kNullAwareAnti)) {
-    target_op = Op::kAntiJoin;
-    target_join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
-  } else if (expr.join_type == static_cast<uint8_t>(JoinKind::kMark) ||
-             expr.join_type == static_cast<uint8_t>(JoinKind::kSingle)) {
-    target_op = Op::kJoin;
-    target_join_type = expr.join_type;
-  } else if (expr.join_type != 0) {
-    return;
-  }
-  LE out = expr;
-  out.operation = target_op;
-  out.join_type = target_join_type;
-  out.children = {outer, inner};
-  out.correlated_columns.clear();
-  m.AddExpression(g, std::move(out));
-}
-
 }  // namespace
 
 void RegisterAggregateAndDistinctRules(RuleSet& built) {
   using namespace dsl;
   const Pattern in = Any("input"), ai = Aggregation(in);
-  const Pattern sa = Selection(Aggregation(Any(), "agg"));
   auto add = [&](const char* n, Pattern p, Rule::Transform f) {
     built.Add(Rule(n, std::move(p), std::move(f)));
   };
-  add("distinct_idempotent_aggregate_elimination", ai, &DistinctIdemAgg);
   add("inner_join_to_semijoin_idempotent_aggs", ai, &JoinToSemiIdemAgg);
-  add("having_extremum_bound_pushdown", sa, &HavingExtremumPush);
-  add("outer_to_inner_join_on_null_rejecting_having", sa, &OuterToInnerHaving);
   add("eager_aggregation_over_join", ai, &EagerAggOverJoin);
   add("aggregate_union_transpose", ai, &AggUnionTranspose);
-  add("outer_to_anti_join_through_inner_join", Selection(in), &OuterToAntiThru);
   add("self_join_agg_to_window", Projection(in), &SelfJoinAggToWin);
   add("eager_distinct_below_join", Distinct(in), &EagerDistinctBelowJoin);
-  add("apply_decorrelate_to_join", Apply(Any("outer"), Any("inner")),
-      &ApplyDecorrelateToJoin);
 }
 
 }  // namespace tinylamb::cascades::rule_detail

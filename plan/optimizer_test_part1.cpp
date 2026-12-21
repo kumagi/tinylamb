@@ -17,6 +17,7 @@
 #include "common/statement_deadline.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "plan/optimizer_test.hpp"
 
 namespace tinylamb {
@@ -2743,8 +2744,12 @@ TEST_F(OptimizerTest,
                          .children = {join_g},
                          .predicate = combined});
 
+  ASSIGN_OR_ASSERT_FAIL(
+      normalize::NormalizedMemoRoot, norm,
+      normalize::NormalizeMemoRoot(memo, root, {},
+                                   /*allow_strengthen_base_scans=*/true));
   cascades::SearchEngine engine(std::move(memo), cascades::RuleSet::Default());
-  engine.Explore(root);
+  engine.Explore(norm.root);
 
   const cascades::Memo& out = engine.GetMemo();
   ASSERT_NE(out.Get(g1).filter, nullptr);

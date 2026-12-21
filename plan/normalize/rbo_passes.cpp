@@ -1,0 +1,4386 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "plan/normalize/rbo_passes.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "common/container_util.hpp"
+#include "common/join_kind.hpp"
+#include "common/platform/process.hpp"
+#include "common/string_util.hpp"
+#include "common/value_type.hpp"
+#include "expression/aggregate_expression.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/collation.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
+#include "expression/named_expression.hpp"
+#include "expression/parameter_slot.hpp"
+#include "expression/rewrite.hpp"
+#include "expression/unary_expression.hpp"
+#include "expression/window_function_expression.hpp"
+#include "plan/cascades_rules_internal.hpp"
+#include "type/collation.hpp"
+#include "type/column.hpp"
+#include "type/column_name.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb::normalize {
+namespace {
+
+namespace rg = std::ranges;
+namespace rd = cascades::rule_detail;
+using LO = cascades::LogicalOperator;
+using LE = cascades::LogicalExpression;
+using LP = cascades::LogicalProperties;
+using Memo = cascades::Memo;
+using TT = TypeTag;
+using BO = BinaryOperation;
+using UO = UnaryOperation;
+using AT = AggregationType;
+using VT = ValueType;
+using Expr = Expression;
+using OptExpr = std::optional<Expr>;
+using Col = ColumnName;
+using NE = NamedExpression;
+using TVec = std::vector<NE>;
+using Str = std::string;
+using SV = std::string_view;
+using StrVec = std::vector<Str>;
+using StrSet = std::unordered_set<Str>;
+using NodePtr = std::unique_ptr<LogicalNode>;
+using AggVec = std::vector<const AggregateExpression*>;
+
+// Keep larger constant UNNESTs on the lazy runtime path to avoid memo bloat.
+constexpr size_t kConstantUnnestValuesThreshold = 1024;
+
+const Memo& ContextMemo(const LogicalTree& tree) {
+  static const Memo kEmptyMemo;
+  return tree.context_memo != nullptr ? *tree.context_memo : kEmptyMemo;
+}
+
+// Lazy per-pass cache of LogicalProperties computed through the single
+// canonical Memo::DeriveLogicalProperties implementation.
+class PropCache {
+ public:
+  PropCache(const LogicalTree& tree, const Memo& memo)
+      : tree_(tree), memo_(memo) {}
+
+  const LP& Get(const LogicalNode& node) {
+    if (!valid_) {
+      props_ = tree_.root != nullptr
+                   ? ComputeLogicalTreeProperties(*tree_.root, memo_)
+                   : std::unordered_map<const LogicalNode*, LP>{};
+      valid_ = true;
+    }
+    const auto it = props_.find(&node);
+    return it != props_.end() ? it->second : kEmpty_;
+  }
+
+  void Invalidate() {
+    props_.clear();
+    valid_ = false;
+  }
+
+ private:
+  static inline const LP kEmpty_{};
+  const LogicalTree& tree_;
+  const Memo& memo_;
+  std::unordered_map<const LogicalNode*, LP> props_{};
+  bool valid_{false};
+};
+
+enum class ConstTruth : uint8_t { kNotConst, kTrue, kFalseOrNull };
+
+ConstTruth EvalConstPred(const OptExpr& p) {
+  if (!p || !rd::IsConst(*p) || ContainsParameterSlot(*p)) {
+    return ConstTruth::kNotConst;
+  }
+  return (!rd::ValOf(*p).IsNull() && rd::ValOf(*p).Truthy())
+             ? ConstTruth::kTrue
+             : ConstTruth::kFalseOrNull;
+}
+
+bool HasQuery(const Expr& e) {  // NOLINT(misc-no-recursion)
+  return e && (e->Type() == TT::kQueryExp ||
+               rg::any_of(ExpressionChildren(e), HasQuery));
+}
+
+bool IsSetOp(LO op) {
+  return rd::OneOf(op, LO::kUnion, LO::kUnionAll, LO::kIntersect,
+                   LO::kIntersectAll, LO::kExcept, LO::kExceptAll);
+}
+
+bool SameColRef(const Col& a, const Col& b) {
+  return (a.schema.empty() || b.schema.empty()
+              ? (a.schema.empty() && b.schema.empty())
+              : IdentifierEquals(a.schema, b.schema)) &&
+         IdentifierEquals(a.name, b.name);
+}
+
+std::vector<Col> ExtractCols(const std::vector<Expr>& exprs) {
+  std::vector<Col> out;
+  for (const Expr& e : exprs) {
+    if (rd::IsCol(e)) {
+      out.push_back(rd::ColOf(e));
+    }
+  }
+  return out;
+}
+
+bool HasColRef(const std::vector<Col>& cols, const Col& tgt) {
+  return rg::any_of(cols, [&](const Col& c) { return SameColRef(tgt, c); });
+}
+
+bool MatchesGroupKey(const Expr& k, const Expr& p) {
+  if (!k || !p) {
+    return false;
+  }
+  if (rd::IsCol(k) && rd::IsCol(p)) {
+    const Col& kc = rd::ColOf(k);
+    const Col& pc = rd::ColOf(p);
+    return kc == pc ||
+           ((kc.schema.empty() || pc.schema.empty()) && kc.name == pc.name);
+  }
+  return k.get() == p.get() || k->ToString() == p->ToString();
+}
+
+void PropagateFlags(LogicalNode& dst, bool branch_local, bool sample_barrier) {
+  if (branch_local) {
+    dst.branch_local = true;
+    dst.is_base_group = false;
+  }
+  if (sample_barrier) {
+    dst.sample_barrier = true;
+  }
+}
+
+NodePtr MakeEmpty(NodePtr child, bool branch_local = false,
+                  bool sample_barrier = false) {
+  const bool bl = branch_local || (child != nullptr && child->branch_local);
+  const bool sb = sample_barrier || (child != nullptr && child->sample_barrier);
+  NodePtr out = MakeUnaryLogicalNode(LE{.operation = LO::kEmpty},
+                                     std::move(child), "empty");
+  out->branch_local = bl;
+  out->sample_barrier = sb;
+  return out;
+}
+
+NodePtr MakeSelNode(NodePtr child, Expr pred, Str tag_hint = "sel",
+                    bool branch_local = false, TVec tl = {}, Schema sc = {}) {
+  const bool bl = branch_local || (child != nullptr && child->branch_local);
+  NodePtr out =
+      MakeUnaryLogicalNode(rd::MakeLE(LO::kSelection, {}, std::move(pred),
+                                      std::move(tl), std::move(sc)),
+                           std::move(child), std::move(tag_hint));
+  out->branch_local = bl;
+  return out;
+}
+
+NodePtr MakeLimitNode(NodePtr child, size_t count, size_t offset,
+                      Str tag_hint = "limit", bool branch_local = false,
+                      size_t prior_offset = 0) {
+  const bool bl = branch_local || (child != nullptr && child->branch_local);
+  LE le{.operation = LO::kLimit,
+        .limit_count = count,
+        .limit_offset = offset,
+        .prior_limit_offset = prior_offset};
+  NodePtr out = MakeUnaryLogicalNode(std::move(le), std::move(child),
+                                     std::move(tag_hint));
+  out->branch_local = bl;
+  return out;
+}
+
+LE MakeTopNExpr(const LE& src, size_t count, size_t offset, bool ties,
+                size_t prior = 0, Schema sc = {},
+                std::optional<TVec> keys = std::nullopt) {
+  return {.operation = LO::kTopN,
+          .target_list = std::move(keys).value_or(src.target_list),
+          .sort_ascending = src.sort_ascending,
+          .sort_nulls_first = src.sort_nulls_first,
+          .limit_count = count,
+          .limit_offset = offset,
+          .prior_limit_offset = prior,
+          .with_ties = ties,
+          .output_schema = std::move(sc)};
+}
+
+std::vector<NodePtr> PairKids(NodePtr a, NodePtr b) {
+  std::vector<NodePtr> kids;
+  kids.reserve(2);
+  kids.push_back(std::move(a));
+  kids.push_back(std::move(b));
+  return kids;
+}
+
+const Schema* FindSchemaByKeyOrName(const Memo& m, const Str& rel) {
+  const auto& schemas = m.GetTableSchemas();
+  if (const auto it = schemas.find(rel); it != schemas.end()) {
+    return &it->second;
+  }
+  const auto it = rg::find_if(
+      schemas, [&](const auto& kv) { return kv.second.Name() == rel; });
+  return it == schemas.end() ? nullptr : &it->second;
+}
+
+TVec SchemaToTargets(const Schema& s, SV def_schema = {}) {
+  TVec cols;
+  cols.reserve(s.ColumnCount());
+  for (size_t i = 0; i < s.ColumnCount(); ++i) {
+    Col cn = s.GetColumn(i).Name();
+    if (cn.schema.empty() && !def_schema.empty()) {
+      cn.schema = Str(def_schema);
+    }
+    cols.emplace_back(cn.name, ColumnValueExp(cn));
+  }
+  return cols;
+}
+
+std::optional<TVec> NodeOutputColumns(const Memo& m, const LogicalNode& node,
+                                      bool allow_schema_name_fallback = false) {
+  if (auto out = rd::ExprOutputColumns(node.expr)) {
+    return out;
+  }
+  if (node.relations.size() == 1) {
+    const auto& sc = m.GetTableSchemas();
+    if (const auto it = sc.find(node.relations[0]); it != sc.end()) {
+      return SchemaToTargets(it->second, node.relations[0]);
+    }
+    if (allow_schema_name_fallback) {
+      if (const Schema* s = FindSchemaByKeyOrName(m, node.relations[0])) {
+        return SchemaToTargets(*s, node.relations[0]);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<StrVec> NodeUnionOutputNames(
+    const Memo& m, const LogicalNode& setop,
+    bool allow_schema_name_fallback = false) {
+  std::optional<TVec> src;
+  if (setop.expr.output_schema.ColumnCount() > 0) {
+    src = SchemaToTargets(setop.expr.output_schema);
+  } else if (!setop.expr.target_list.empty()) {
+    src = setop.expr.target_list;
+  } else if (!setop.kids.empty() && setop.kids[0] != nullptr) {
+    src = NodeOutputColumns(m, *setop.kids[0], allow_schema_name_fallback);
+  }
+  if (!src) {
+    return std::nullopt;
+  }
+  StrVec out;
+  out.reserve(src->size());
+  for (const NE& t : *src) {
+    out.push_back(t.name);
+  }
+  return out;
+}
+
+// Mirrors implementation_rules.cpp CollectAntiRelations: walks only through
+// kSelection to find right-side relations of an immediately underlying
+// kAntiJoin whose dropped columns rely on TryFoldAntiTargets in an enclosing
+// kProjection/kAggregation.
+void CollectDirectAntiRightRels(const LogicalNode& node, StrSet* out) {
+  const LogicalNode* cur = &node;
+  while (cur != nullptr && cur->expr.operation == LO::kSelection &&
+         cur->kids.size() == 1) {
+    cur = cur->kids[0].get();
+  }
+  if (cur != nullptr && cur->expr.operation == LO::kAntiJoin &&
+      cur->kids.size() == 2 && cur->kids[1] != nullptr) {
+    for (const Str& r : cur->kids[1]->relations) {
+      out->insert(r);
+    }
+  }
+}
+
+bool ExprTouchesRels(const Expr& e, const StrSet& rels) {
+  if (!e || rels.empty()) {
+    return false;
+  }
+  return rg::any_of(e->TouchedColumns(), [&](const Col& c) {
+    return !c.schema.empty() && rels.contains(c.schema);
+  });
+}
+
+bool TargetsTouchRels(const TVec& targets, const StrSet& rels) {
+  return !rels.empty() && rg::any_of(targets, [&](const NE& t) {
+    return ExprTouchesRels(t.expression, rels);
+  });
+}
+
+bool SubtreeBlocksScanPush(
+    const LogicalNode& node) {  // NOLINT(misc-no-recursion)
+  if (node.sample_barrier) {
+    return true;
+  }
+  const LO op = node.expr.operation;
+  if (rd::OneOf(op, LO::kOuterJoin, LO::kAntiJoin, LO::kWindow,
+                LO::kAggregation, LO::kLimit, LO::kTopN, LO::kSample,
+                LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
+                LO::kExcept, LO::kExceptAll, LO::kRecursiveCte, LO::kApply,
+                LO::kUnnest, LO::kEmpty) ||
+      (op == LO::kJoin && node.expr.join_type != 0)) {
+    return true;
+  }
+  for (const auto& kid : node.kids) {
+    if (kid != nullptr && SubtreeBlocksScanPush(*kid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Finds the unique single-relation kScan node for `rel` reachable purely
+// through row-preserving/filtering inner operators (never through kProjection
+// or the right side of kSemiJoin). Returns nullptr if absent or ambiguous.
+void FindScanNodeSlot(NodePtr& node,
+                      const Str& rel,  // NOLINT(misc-no-recursion)
+                      NodePtr** found, bool* ambiguous) {
+  if (!node || *ambiguous || node->sample_barrier) {
+    return;
+  }
+  const LO op = node->expr.operation;
+  if (op == LO::kScan) {
+    if (node->relations.size() == 1 && node->relations[0] == rel) {
+      if (*found != nullptr) {
+        *ambiguous = true;
+      } else {
+        *found = &node;
+      }
+    }
+    return;
+  }
+  if (rd::OneOf(op, LO::kJoin, LO::kCrossJoin)) {
+    if (op == LO::kJoin && node->expr.join_type != 0) {
+      return;
+    }
+    for (auto& kid : node->kids) {
+      FindScanNodeSlot(kid, rel, found, ambiguous);
+    }
+  } else if (op == LO::kSemiJoin && !node->kids.empty()) {
+    FindScanNodeSlot(node->kids[0], rel, found, ambiguous);
+  } else if (rd::OneOf(op, LO::kSelection, LO::kSort, LO::kDistinct) &&
+             node->kids.size() == 1) {
+    FindScanNodeSlot(node->kids[0], rel, found, ambiguous);
+  }
+}
+
+NodePtr* LookupUniqueScanSlot(NodePtr& root, const Str& rel) {
+  NodePtr* found = nullptr;
+  bool ambiguous = false;
+  FindScanNodeSlot(root, rel, &found, &ambiguous);
+  return ambiguous ? nullptr : found;
+}
+
+enum class MergeScanResult : uint8_t {
+  kRejected,
+  kUnchanged,
+  kMerged,
+  kFoldedFalse,
+};
+
+MergeScanResult MergeFilterIntoScanSlot(NodePtr& slot, const Expr& pred,
+                                        bool branch_local) {
+  if (!slot || slot->expr.operation != LO::kScan ||
+      slot->relations.size() != 1 || slot->sample_barrier || !pred ||
+      HasQuery(pred)) {
+    return MergeScanResult::kRejected;
+  }
+  const Expr next = rd::CanonicalizeConjuncts(
+      slot->scan_filter ? BinaryExpressionExp(slot->scan_filter, BO::kAnd, pred)
+                        : pred);
+  if (!next) {
+    return MergeScanResult::kRejected;
+  }
+  const ConstTruth ct = EvalConstPred(next);
+  if (ct == ConstTruth::kFalseOrNull) {
+    // Leave scan_filter intact inside kEmpty's schema-bearing child.
+    slot = MakeEmpty(std::move(slot), branch_local, false);
+    return MergeScanResult::kFoldedFalse;
+  }
+  if (ct == ConstTruth::kTrue) {
+    return MergeScanResult::kUnchanged;
+  }
+  if (slot->scan_filter && rd::ExpressionIdentity(slot->scan_filter) ==
+                               rd::ExpressionIdentity(next)) {
+    return MergeScanResult::kUnchanged;
+  }
+  slot->scan_filter = next;
+  if (branch_local) {
+    slot->branch_local = true;
+    slot->is_base_group = false;
+  }
+  return MergeScanResult::kMerged;
+}
+
+size_t PushOrEnvelopesIntoSubtree(const Memo& m, NodePtr& subtree,
+                                  const Expr& or_expr, bool branch_local) {
+  if (!or_expr) {
+    return 0;
+  }
+  StrSet all_rels;
+  for (const Col& col : or_expr->TouchedColumns()) {
+    if (!col.schema.empty()) {
+      all_rels.insert(col.schema);
+    }
+  }
+  if (all_rels.size() < 2) {
+    return 0;
+  }
+  const StrVec& scope = subtree->relations;
+  const auto envs = rd::ExtractOrLocalEnvelopes(
+      or_expr, [&](const Expr& c) { return rd::SafePlannerExpression(m, c); },
+      [&](const Expr& c) -> std::optional<Str> {
+        const auto cols = c->TouchedColumns();
+        if (cols.empty()) {
+          return std::nullopt;
+        }
+        const Str& first = cols.begin()->schema;
+        if (first.empty() || !rd::Has(scope, first) ||
+            !rg::all_of(cols,
+                        [&](const Col& x) { return x.schema == first; })) {
+          return std::nullopt;
+        }
+        return first;
+      });
+  size_t rewrites = 0;
+  for (const auto& [tbl, env] : envs) {
+    if (NodePtr* slot = LookupUniqueScanSlot(subtree, tbl)) {
+      const auto r = MergeFilterIntoScanSlot(*slot, env, branch_local);
+      if (r == MergeScanResult::kMerged || r == MergeScanResult::kFoldedFalse) {
+        ++rewrites;
+      }
+    }
+  }
+  return rewrites;
+}
+
+OptExpr RewriteColumnsWithMap(const Expr& e, const auto& map_col,
+                              size_t depth = 0) {
+  if (!e || depth > 64) {
+    return std::nullopt;
+  }
+  const TT t = e->Type();
+  if (t == TT::kConstantValue) {
+    return e;
+  }
+  if (t == TT::kColumnValue) {
+    return map_col(rd::ColOf(e));
+  }
+  if (!rd::OneOf(t, TT::kUnaryExp, TT::kBinaryExp, TT::kInExp,
+                 TT::kFunctionCallExp)) {
+    return std::nullopt;
+  }
+  auto kids = ExpressionChildren(e);
+  if (kids.empty()) {
+    return e;
+  }
+  for (Expr& k : kids) {
+    auto rk = RewriteColumnsWithMap(k, map_col, depth + 1);
+    if (!rk) {
+      return std::nullopt;
+    }
+    k = std::move(*rk);
+  }
+  return WithExpressionChildren(e, std::move(kids));
+}
+
+Expr QualifyConjunct(const Memo& m, const StrVec& rels, const Expr& conjunct) {
+  const auto& schemas = m.GetTableSchemas();
+  auto rw = RewriteColumnsWithMap(conjunct, [&](const Col& col) -> OptExpr {
+    if (!col.schema.empty()) {
+      return ColumnValueExp(col);
+    }
+    std::optional<Str> owner;
+    for (const Str& rel : rels) {
+      const auto it = schemas.find(rel);
+      if (it == schemas.end()) {
+        return std::nullopt;
+      }
+      if (it->second.Offset(Col("", col.name)) >= 0) {
+        if (owner && *owner != rel) {
+          return std::nullopt;
+        }
+        owner = rel;
+      }
+    }
+    return owner ? OptExpr(ColumnValueExp(Col(*owner, col.name)))
+                 : std::nullopt;
+  });
+  return rw ? *rw : Expr{};
+}
+
+struct HavingAggInfo {
+  Expr resolved{};
+  AggVec aggs{};
+  std::vector<Col> bare{};
+};
+
+std::optional<HavingAggInfo> AnalyzeHavingAgg(const LE& sel, const LE& agg,
+                                              bool with_keys) {
+  if (!rd::HasPred(sel) || rd::HasPred(agg)) {
+    return std::nullopt;
+  }
+  auto res = rd::ResolveHavingThroughOutputs(*sel.predicate, agg.target_list);
+  if (!res || !*res) {
+    return std::nullopt;
+  }
+  HavingAggInfo info;
+  info.resolved = std::move(*res);
+  bool ok = true;
+  const auto visit = [&](const Expr& e) {
+    rd::CollectAggregatesAndValidate(e, &info.aggs, &ok);
+    rd::CollectNonAggregateColumns(e, &info.bare, &ok);
+  };
+  rg::for_each(agg.target_list, visit, &NE::expression);
+  visit(info.resolved);
+  const auto keys = ExtractCols(agg.grouping_sets);
+  const bool in_keys =
+      ok && rg::all_of(info.bare, [&](const Col& uc) {
+        return rg::any_of(keys, [&](const Col& gk) {
+          return uc == gk || ((uc.schema.empty() || gk.schema.empty()) &&
+                              IdentifierEquals(uc.name, gk.name));
+        });
+      });
+  if (in_keys && with_keys) {
+    rg::for_each(agg.grouping_sets, visit);
+    rg::for_each(agg.partition_by, visit);
+  }
+  if (!in_keys || !ok || info.aggs.empty()) {
+    return std::nullopt;
+  }
+  return info;
+}
+
+std::optional<size_t> ValidTotalLimit(const Memo& m, const LE& e,
+                                      bool is_topn) {
+  if (e.limit_count == 0 || e.prior_limit_offset != 0 || e.with_ties ||
+      e.limit_offset > std::numeric_limits<size_t>::max() - e.limit_count) {
+    return std::nullopt;
+  }
+  const size_t total = e.limit_count + e.limit_offset;
+  const bool bad_topn =
+      is_topn && (e.target_list.empty() ||
+                  e.target_list.size() != e.sort_ascending.size() ||
+                  rg::any_of(e.target_list, [&](const NE& k) {
+                    return !k.expression ||
+                           !rd::SafePlannerExpression(m, k.expression);
+                  }));
+  return (total == 0 || bad_topn) ? std::nullopt : std::optional(total);
+}
+
+// ============================================================================
+// Pass 1: apply_decorrelate (apply_decorrelate_to_join)
+// ============================================================================
+
+bool NodeRefsOuter(const LogicalNode& node,  // NOLINT(misc-no-recursion)
+                   const StrSet& outer_set) {
+  if (node.scan_filter && ExprTouchesRels(node.scan_filter, outer_set)) {
+    return true;
+  }
+  const LE& e = node.expr;
+  if (e.predicate && ExprTouchesRels(*e.predicate, outer_set)) {
+    return true;
+  }
+  if (TargetsTouchRels(e.target_list, outer_set)) {
+    return true;
+  }
+  for (const Expr& k : e.grouping_sets) {
+    if (ExprTouchesRels(k, outer_set)) {
+      return true;
+    }
+  }
+  for (const Expr& k : e.partition_by) {
+    if (ExprTouchesRels(k, outer_set)) {
+      return true;
+    }
+  }
+  for (const Col& cc : e.correlated_columns) {
+    if (!cc.schema.empty() && outer_set.contains(cc.schema)) {
+      return true;
+    }
+  }
+  return rg::any_of(node.kids, [&](const NodePtr& k) {
+    return k != nullptr && NodeRefsOuter(*k, outer_set);
+  });
+}
+
+size_t ApplyDecorrelateRec(NodePtr& node) {  // NOLINT(misc-no-recursion)
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += ApplyDecorrelateRec(kid);
+  }
+  LE& e = node->expr;
+  if (e.operation != LO::kApply || node->kids.size() != 2 ||
+      e.derived_plan != nullptr) {
+    return rw;
+  }
+  const auto& outer = *node->kids[0];
+  const auto& inner = *node->kids[1];
+  if (!rd::RelsDisjoint(outer.relations, inner.relations) ||
+      rd::UnionRels(outer.relations, inner.relations) != node->relations) {
+    return rw;
+  }
+  const StrSet outer_set(outer.relations.begin(), outer.relations.end());
+  if (NodeRefsOuter(inner, outer_set)) {
+    return rw;
+  }
+  LO target_op = rd::HasPred(e) ? LO::kJoin : LO::kCrossJoin;
+  uint8_t target_jt = 0;
+  if (e.join_type == 1) {
+    target_op = LO::kOuterJoin;
+    target_jt = 0;
+  } else if (e.join_type == 4) {
+    target_op = LO::kSemiJoin;
+  } else if (e.join_type == 5) {
+    target_op = LO::kAntiJoin;
+  } else if (e.join_type == static_cast<uint8_t>(JoinKind::kNullAwareAnti)) {
+    target_op = LO::kAntiJoin;
+    target_jt = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
+  } else if (e.join_type == static_cast<uint8_t>(JoinKind::kMark) ||
+             e.join_type == static_cast<uint8_t>(JoinKind::kSingle)) {
+    target_op = LO::kJoin;
+    target_jt = e.join_type;
+  } else if (e.join_type != 0) {
+    return rw;
+  }
+  e.operation = target_op;
+  e.join_type = target_jt;
+  e.correlated_columns.clear();
+  node->is_base_group = false;
+  return rw + 1;
+}
+
+// ============================================================================
+// Pass 2: simplify_selections_and_joins (9 rules)
+// ============================================================================
+
+bool AreFiltersEquivalent(const Memo& m, const Expr& f1, const Str& r1,
+                          const Expr& f2, const Str& r2) {
+  if (!f1 || !f2) {
+    return !f1 && !f2;
+  }
+  if (!rd::SafePlannerExpression(m, f1) || !rd::SafePlannerExpression(m, f2) ||
+      ContainsParameterSlot(f1) || ContainsParameterSlot(f2)) {
+    return false;
+  }
+  auto rebind = [](auto& self, const Expr& e,  // NOLINT(misc-no-recursion)
+                   const Str& from) -> Expr {
+    if (!e) {
+      return e;
+    }
+    if (e->Type() == TT::kColumnValue) {
+      Col c = rd::ColOf(e);
+      if (c.schema == from || (c.schema.empty() && !from.empty())) {
+        c.schema = "$T";
+      }
+      return ColumnValueExp(c);
+    }
+    auto kids = ExpressionChildren(e);
+    if (kids.empty()) {
+      return e;
+    }
+    for (Expr& ch : kids) {
+      ch = self(self, ch, from);
+    }
+    return WithExpressionChildren(e, std::move(kids));
+  };
+  return rd::ExpressionIdentity(rebind(rebind, f1, r1)) ==
+         rd::ExpressionIdentity(rebind(rebind, f2, r2));
+}
+
+bool ExprMayRefNullRels(const Memo& m, const Expr& e, const StrSet& null_rels);
+
+bool EnclosingFoldRefsAnti(const Memo& m, const LogicalNode* enclosing_fold,
+                           const LogicalNode& node) {
+  if (enclosing_fold == nullptr) {
+    return false;
+  }
+  StrSet anti_rels;
+  CollectDirectAntiRightRels(node, &anti_rels);
+  if (anti_rels.empty()) {
+    return false;
+  }
+  const LE& fe = enclosing_fold->expr;
+  return (rd::HasPred(fe) && ExprMayRefNullRels(m, *fe.predicate, anti_rels)) ||
+         rg::any_of(fe.target_list,
+                    [&](const NE& t) {
+                      return ExprMayRefNullRels(m, t.expression, anti_rels);
+                    }) ||
+         rg::any_of(fe.grouping_sets,
+                    [&](const Expr& x) {
+                      return ExprMayRefNullRels(m, x, anti_rels);
+                    }) ||
+         rg::any_of(fe.partition_by, [&](const Expr& x) {
+           return ExprMayRefNullRels(m, x, anti_rels);
+         });
+}
+
+size_t SimplifySelAndJoinsRec(const Memo& m,
+                              NodePtr& node,  // NOLINT(misc-no-recursion)
+                              bool sample_safe,
+                              const LogicalNode* enclosing_fold = nullptr) {
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  const LogicalNode* child_fold =
+      rd::OneOf(node->expr.operation, LO::kProjection, LO::kAggregation)
+          ? node.get()
+          : (node->expr.operation == LO::kSelection ? enclosing_fold : nullptr);
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += SimplifySelAndJoinsRec(m, kid, sample_safe, child_fold);
+  }
+  if (node->expr.operation == LO::kSelection && node->kids.size() == 1) {
+    // merge_selections
+    while (node->kids[0]->expr.operation == LO::kSelection &&
+           node->kids[0]->kids.size() == 1 && rd::HasPred(node->expr) &&
+           rd::HasPred(node->kids[0]->expr)) {
+      NodePtr inner = std::move(node->kids[0]);
+      node->expr.predicate = rd::CanonicalizeConjuncts(BinaryExpressionExp(
+          *inner->expr.predicate, BO::kAnd, *node->expr.predicate));
+      PropagateFlags(*node, inner->branch_local, inner->sample_barrier);
+      node->kids[0] = std::move(inner->kids[0]);
+      node->is_base_group = false;
+      ++rw;
+    }
+    const ConstTruth ct = EvalConstPred(node->expr.predicate);
+    if (ct == ConstTruth::kFalseOrNull &&
+        !EnclosingFoldRefsAnti(m, enclosing_fold, *node)) {
+      // eliminate_false_selection
+      node = MakeEmpty(std::move(node->kids[0]), node->branch_local,
+                       node->sample_barrier);
+      return rw + 1;
+    }
+    if (ct == ConstTruth::kTrue) {
+      // eliminate_true_selection
+      const bool bl = node->branch_local;
+      const bool sb = node->sample_barrier;
+      node = std::move(node->kids[0]);
+      PropagateFlags(*node, bl, sb);
+      return rw + 1;
+    }
+    // cross_to_inner_with_predicate
+    if (node->kids[0]->expr.operation == LO::kCrossJoin &&
+        node->kids[0]->kids.size() == 2 && rd::HasPred(node->expr)) {
+      NodePtr cj = std::move(node->kids[0]);
+      cj->expr.operation = LO::kJoin;
+      cj->expr.join_type = 0;
+      cj->expr.predicate = std::move(node->expr.predicate);
+      cj->is_base_group = false;
+      PropagateFlags(*cj, node->branch_local, node->sample_barrier);
+      node = std::move(cj);
+      ++rw;
+    }
+  }
+
+  const LO op = node->expr.operation;
+  // join_to_cross_if_no_predicate
+  if (op == LO::kJoin && node->expr.join_type == 0 &&
+      !rd::HasPred(node->expr) && node->kids.size() == 2) {
+    node->expr.operation = LO::kCrossJoin;
+    node->expr.predicate.reset();
+    node->is_base_group = false;
+    ++rw;
+  }
+  // join_identity_dummy
+  if (node->expr.operation == LO::kCrossJoin && node->kids.size() == 2) {
+    const bool ld = node->kids[0]->expr.operation == LO::kDummyScan;
+    const bool rd_ = node->kids[1]->expr.operation == LO::kDummyScan;
+    if (ld != rd_) {
+      NodePtr& surv = ld ? node->kids[1] : node->kids[0];
+      if (surv->relations == node->relations) {
+        const bool bl = node->branch_local;
+        const bool sb = node->sample_barrier;
+        node = std::move(surv);
+        PropagateFlags(*node, bl, sb);
+        return rw + 1;
+      }
+    }
+  }
+  if (!sample_safe && node->kids.size() == 2) {
+    // join_on_false_to_empty
+    if (node->expr.operation == LO::kJoin && node->expr.join_type == 0 &&
+        EvalConstPred(node->expr.predicate) == ConstTruth::kFalseOrNull) {
+      node = MakeEmpty(std::move(node));
+      return rw + 1;
+    }
+    // join_empty_simplification
+    if (rd::OneOf(node->expr.operation, LO::kJoin, LO::kCrossJoin,
+                  LO::kSemiJoin, LO::kAntiJoin) &&
+        !EnclosingFoldRefsAnti(m, enclosing_fold, *node)) {
+      const bool preserves_left =
+          node->expr.operation == LO::kAntiJoin ||
+          (node->expr.operation == LO::kJoin && node->expr.join_type != 0);
+      if (node->kids[0]->expr.operation == LO::kEmpty ||
+          (!preserves_left && node->kids[1]->expr.operation == LO::kEmpty)) {
+        node = MakeEmpty(std::move(node));
+        return rw + 1;
+      }
+    }
+    // self_join_elimination
+    if (node->expr.operation == LO::kJoin && node->expr.join_type == 0 &&
+        !node->expr.target_list.empty()) {
+      const LogicalNode& ln = *node->kids[0];
+      const LogicalNode& rn = *node->kids[1];
+      if (ln.expr.operation == LO::kScan && rn.expr.operation == LO::kScan &&
+          !ln.sample_barrier && !rn.sample_barrier &&
+          ln.relations.size() == 1 && rn.relations.size() == 1) {
+        const Str& r1 = ln.relations[0];
+        const Str& r2 = rn.relations[0];
+        const auto phys_of = [&](const LogicalNode& sn, const Str& rel) {
+          if (!sn.expr.table.empty()) {
+            return sn.expr.table;
+          }
+          return rel;
+        };
+        const Str t1 = phys_of(ln, r1);
+        const Str t2 = phys_of(rn, r2);
+        const auto uk =
+            (t1 == t2 &&
+             AreFiltersEquivalent(m, ln.scan_filter, r1, rn.scan_filter, r2))
+                ? rd::SingleUniqueKeyEquality(
+                      m, node->expr.predicate.value_or(Expr{}), r1, r2, r1)
+                : std::nullopt;
+        const bool no_r2_ref =
+            uk && rd::ColumnIsDeclaredNonNull(m, r1, Col("", *uk)) &&
+            rd::ResolveMemoColumnType(m, Col(r1, *uk)) != VT::kDouble &&
+            rg::none_of(node->expr.target_list, [&](const NE& t) {
+              return t.expression &&
+                     rg::any_of(
+                         t.expression->TouchedColumns(), [&](const Col& c) {
+                           return (!c.schema.empty() && c.schema == r2) ||
+                                  (c.schema.empty() && !c.name.empty());
+                         });
+            });
+        if (no_r2_ref) {
+          const bool bl = node->branch_local;
+          const bool sb = node->sample_barrier;
+          const Expr lf = ln.scan_filter;
+          TVec tl = std::move(node->expr.target_list);
+          Schema sc = std::move(node->expr.output_schema);
+          LE scan_le{.operation = LO::kScan,
+                     .table = t1,
+                     .target_list = tl,
+                     .output_schema = sc};
+          NodePtr scan_node = MakeLogicalNode(
+              std::move(scan_le), {}, node->relations, "self_join_scan:" + t1);
+          PropagateFlags(*scan_node, bl, sb);
+          if (lf) {
+            node = MakeSelNode(std::move(scan_node), lf, "self_join_sel", bl,
+                               std::move(tl), std::move(sc));
+          } else {
+            node = std::move(scan_node);
+          }
+          return rw + 1;
+        }
+      }
+    }
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 3: outer_join_reduce_tree (2 rules + FULL -> LEFT/RIGHT)
+// ============================================================================
+
+bool IsBasicAgg(AT t) {
+  return rd::OneOf(t, AT::kSum, AT::kAvg, AT::kMin, AT::kMax, AT::kCount);
+}
+
+size_t OuterJoinReduceRec(const Memo& m,
+                          NodePtr& node) {  // NOLINT(misc-no-recursion)
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  if (node->expr.operation == LO::kSelection && node->kids.size() == 1 &&
+      rd::HasPred(node->expr)) {
+    LogicalNode& child = *node->kids[0];
+    // outer_to_inner_join_on_null_rejecting_filter (+ FULL -> LEFT/RIGHT)
+    if (child.expr.operation == LO::kOuterJoin && child.kids.size() == 2 &&
+        child.expr.join_type <= 2) {
+      const uint8_t jt = child.expr.join_type;
+      const Expr& pred = *node->expr.predicate;
+      const bool rej_l = jt != 0 && cascades::ExpressionRejectsNullsOnRelations(
+                                        pred, child.kids[0]->relations);
+      const bool rej_r = jt != 1 && cascades::ExpressionRejectsNullsOnRelations(
+                                        pred, child.kids[1]->relations);
+      if ((jt == 0 && rej_r) || (jt == 1 && rej_l) ||
+          (jt == 2 && rej_l && rej_r)) {
+        child.expr.operation =
+            rd::HasPred(child.expr) ? LO::kJoin : LO::kCrossJoin;
+        child.expr.join_type = 0;
+        child.is_base_group = false;
+        child.tag_hint = "outer_to_inner:";
+        ++rw;
+      } else if (jt == 2 && rej_l) {
+        child.expr.join_type = 0;  // FULL -> LEFT
+        child.is_base_group = false;
+        child.tag_hint = "full_to_left:";
+        ++rw;
+      } else if (jt == 2 && rej_r) {
+        child.expr.join_type = 1;  // FULL -> RIGHT
+        child.is_base_group = false;
+        child.tag_hint = "full_to_right:";
+        ++rw;
+      }
+    } else if (child.expr.operation == LO::kAggregation &&
+               child.kids.size() == 1 &&
+               child.kids[0]->expr.operation == LO::kOuterJoin &&
+               child.kids[0]->kids.size() == 2 &&
+               child.kids[0]->expr.join_type == 0) {
+      // outer_to_inner_join_on_null_rejecting_having
+      if (const auto info =
+              AnalyzeHavingAgg(node->expr, child.expr, /*with_keys=*/true);
+          info && rg::any_of(SplitConjuncts(info->resolved),
+                             rd::HavingConjunctRejectsUnmatchedGroup)) {
+        LogicalNode& oj = *child.kids[0];
+        const StrVec& rv = oj.kids[1]->relations;
+        const auto bad = [&](const Col& c) {
+          return c.schema.empty() || c.name == "*" || rd::Has(rv, c.schema);
+        };
+        if (!rv.empty() && !rg::any_of(info->bare, bad) &&
+            rg::all_of(info->aggs, [&](const AggregateExpression* a) {
+              return rd::SimpleAgg(*a) && a->Child() &&
+                     IsBasicAgg(a->GetType()) &&
+                     rd::SafePlannerExpression(m, a->Child()) &&
+                     cascades::IsStrictOnRelations(a->Child(), rv);
+            })) {
+          const bool hp = rd::HasPred(oj.expr);
+          oj.expr.operation = hp ? LO::kJoin : LO::kCrossJoin;
+          oj.expr.join_type = 0;
+          if (!hp) {
+            oj.expr.predicate.reset();
+          }
+          oj.is_base_group = false;
+          oj.tag_hint = "demoted_outer_having:";
+          child.is_base_group = false;
+          child.tag_hint = "agg-over-demoted-outer:";
+          ++rw;
+        }
+      }
+    }
+  }
+  for (auto& kid : node->kids) {
+    rw += OuterJoinReduceRec(m, kid);
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 4: outer_to_anti (2 rules)
+// ============================================================================
+
+bool ClassifyOuterToAnti(const Memo& m, const Expr& sel_pred, const LE& oj,
+                         const LP& null_props, size_t null_rel_count,
+                         const StrSet& kept_rels, const StrSet& null_rels,
+                         const StrSet* excluded_residual_rels,
+                         std::vector<Expr>* residuals_out) {
+  size_t null_checks = 0;
+  residuals_out->clear();
+  for (const Expr& conj : SplitConjuncts(sel_pred)) {
+    if (!conj) {
+      return false;
+    }
+    if (conj->Type() == TT::kUnaryExp &&
+        conj->AsUnaryExpression().Op() == UO::kIsNull &&
+        rd::IsCol(conj->AsUnaryExpression().Child())) {
+      const Col& col = rd::ColOf(conj->AsUnaryExpression().Child());
+      if (!col.schema.empty() && null_rels.contains(col.schema) &&
+          (null_props.IsNotNull(col.ToString()) ||
+           (null_rel_count == 1 &&
+            rd::ColumnIsDeclaredNonNull(m, col.schema, col)) ||
+           (rd::HasPred(oj) &&
+            ExpressionRejectsNullsWhere(
+                *oj.predicate, [&](const Col& c) { return c == col; },
+                false)))) {
+        ++null_checks;
+        continue;
+      }
+    }
+    if (rd::ContainsAggregate(conj) || rd::TreeContainsWindowCall(conj) ||
+        !rd::SafePlannerExpression(m, conj)) {
+      return false;
+    }
+    const auto touched = conj->TouchedColumns();
+    if (touched.empty() || !rg::all_of(touched, [&](const Col& c) {
+          return !c.schema.empty() && kept_rels.contains(c.schema) &&
+                 (excluded_residual_rels == nullptr ||
+                  !excluded_residual_rels->contains(c.schema));
+        })) {
+      return false;
+    }
+    residuals_out->push_back(conj);
+  }
+  return null_checks > 0;
+}
+
+bool ColMayRefNullRels(const Memo& m, const Col& c, const StrSet& null_rels) {
+  if (c.name == "*") {
+    return c.schema.empty() || null_rels.contains(c.schema);
+  }
+  if (!c.schema.empty()) {
+    return null_rels.contains(c.schema);
+  }
+  const auto& sc = m.GetTableSchemas();
+  if (sc.empty()) {
+    return true;
+  }
+  return rg::any_of(null_rels, [&](const Str& r) {
+    const auto it = sc.find(r);
+    return it == sc.end() || it->second.Offset(Col("", c.name)) >= 0;
+  });
+}
+
+bool ExprMayRefNullRels(const Memo& m, const Expr& e, const StrSet& null_rels) {
+  return e && rg::any_of(e->TouchedColumns(), [&](const Col& c) {
+           return ColMayRefNullRels(m, c, null_rels);
+         });
+}
+
+// Mirrors implementation_rules.cpp FoldAntiColsToNull: verifies that every
+// reference to `null_rels` in a kProjection/kAggregation target or key can be
+// folded to a typed NULL once the LEFT JOIN is replaced with kAntiJoin.
+bool CanFoldAntiExpr(const Memo& m, const Expr& e,  // NOLINT(misc-no-recursion)
+                     const StrSet& null_rels) {
+  if (!e) {
+    return true;
+  }
+  if (e->Type() == TT::kColumnValue) {
+    const Col& c = rd::ColOf(e);
+    if (!ColMayRefNullRels(m, c, null_rels)) {
+      return true;
+    }
+    if (c.name == "*" || c.schema.empty()) {
+      return false;
+    }
+    return rd::LookupMemoCol(m, c) != nullptr;
+  }
+  if (e->Type() == TT::kAggregateExp) {
+    const auto& agg = e->AsAggregateExpression();
+    if (!agg.Child() || agg.NeedsGroupContext() || agg.HasWhereFilter() ||
+        !agg.InnerGroupBy().empty()) {
+      return !ExprMayRefNullRels(m, e, null_rels);
+    }
+    return CanFoldAntiExpr(m, agg.Child(), null_rels);
+  }
+  if (rd::OneOf(e->Type(), TT::kWindowFunctionExp, TT::kQueryExp)) {
+    return !ExprMayRefNullRels(m, e, null_rels);
+  }
+  return rg::all_of(ExpressionChildren(e), [&](const Expr& ch) {
+    return CanFoldAntiExpr(m, ch, null_rels);
+  });
+}
+
+struct AntiAncestor {
+  const LogicalNode* node{nullptr};
+  size_t child_idx{0};
+};
+
+bool NodeMayRefNullRelsOrOpaque(
+    const Memo& m,
+    const LogicalNode& n,  // NOLINT(misc-no-recursion)
+    const StrSet& null_rels) {
+  const LE& e = n.expr;
+  if (e.operation == LO::kDerivedPlan ||
+      (n.scan_filter && ExprMayRefNullRels(m, n.scan_filter, null_rels)) ||
+      (rd::HasPred(e) && ExprMayRefNullRels(m, *e.predicate, null_rels)) ||
+      rg::any_of(e.target_list,
+                 [&](const NE& t) {
+                   return ExprMayRefNullRels(m, t.expression, null_rels);
+                 }) ||
+      rg::any_of(
+          e.grouping_sets,
+          [&](const Expr& x) { return ExprMayRefNullRels(m, x, null_rels); }) ||
+      rg::any_of(
+          e.partition_by,
+          [&](const Expr& x) { return ExprMayRefNullRels(m, x, null_rels); }) ||
+      rg::any_of(e.correlated_columns, [&](const Col& cc) {
+        return ColMayRefNullRels(m, cc, null_rels);
+      })) {
+    return true;
+  }
+  return rg::any_of(n.kids, [&](const NodePtr& k) {
+    return k != nullptr && NodeMayRefNullRelsOrOpaque(m, *k, null_rels);
+  });
+}
+
+bool AncestorsAllowAntiJoin(const Memo& m,
+                            const std::vector<AntiAncestor>& ancestors,
+                            const StrSet& null_rels) {
+  // CollectAntiRelations only walks through kSelection into kAntiJoin.
+  bool direct_for_fold = true;
+  for (size_t i = ancestors.size(); i-- > 0;) {
+    const LogicalNode& an = *ancestors[i].node;
+    const LE& ae = an.expr;
+    const LO op = ae.operation;
+    if (op == LO::kSelection) {
+      if (rd::HasPred(ae) && ExprMayRefNullRels(m, *ae.predicate, null_rels)) {
+        return false;
+      }
+      continue;
+    }
+    if (rd::OneOf(op, LO::kProjection, LO::kAggregation)) {
+      if (rd::HasPred(ae) && ExprMayRefNullRels(m, *ae.predicate, null_rels)) {
+        return false;
+      }
+      const auto ok_expr = [&](const Expr& x) {
+        if (!ExprMayRefNullRels(m, x, null_rels)) {
+          return true;
+        }
+        return direct_for_fold && CanFoldAntiExpr(m, x, null_rels);
+      };
+      if (!rg::all_of(ae.target_list, ok_expr, &NE::expression) ||
+          !rg::all_of(ae.grouping_sets, ok_expr) ||
+          !rg::all_of(ae.partition_by, ok_expr)) {
+        return false;
+      }
+      // This Projection/Aggregation defines the output schema for all higher
+      // ancestors (folding any referenced null_rels columns to typed NULL).
+      return true;
+    }
+    if (op == LO::kApply) {
+      if (rg::any_of(ae.correlated_columns, [&](const Col& cc) {
+            return ColMayRefNullRels(m, cc, null_rels);
+          })) {
+        return false;
+      }
+      if (ancestors[i].child_idx == 0 && an.kids.size() == 2 &&
+          an.kids[1] != nullptr &&
+          NodeMayRefNullRelsOrOpaque(m, *an.kids[1], null_rels)) {
+        return false;
+      }
+    }
+    direct_for_fold = false;
+    if ((rd::HasPred(ae) && ExprMayRefNullRels(m, *ae.predicate, null_rels)) ||
+        rg::any_of(ae.target_list,
+                   [&](const NE& t) {
+                     return ExprMayRefNullRels(m, t.expression, null_rels);
+                   }) ||
+        rg::any_of(ae.grouping_sets,
+                   [&](const Expr& x) {
+                     return ExprMayRefNullRels(m, x, null_rels);
+                   }) ||
+        rg::any_of(ae.partition_by, [&](const Expr& x) {
+          return ExprMayRefNullRels(m, x, null_rels);
+        })) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t OuterToAntiRec(const Memo& m, PropCache& props,
+                      NodePtr& node,  // NOLINT(misc-no-recursion)
+                      std::vector<AntiAncestor>& ancestors) {
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (size_t i = 0; i < node->kids.size(); ++i) {
+    ancestors.push_back(AntiAncestor{.node = node.get(), .child_idx = i});
+    rw += OuterToAntiRec(m, props, node->kids[i], ancestors);
+    ancestors.pop_back();
+  }
+
+  if (node->expr.operation != LO::kSelection || node->kids.size() != 1 ||
+      !rd::HasPred(node->expr)) {
+    return rw;
+  }
+  LogicalNode& child = *node->kids[0];
+  const Expr sp = *node->expr.predicate;
+  const bool bl = node->branch_local;
+
+  // outer_to_anti_join: Selection(LeftJoin(l, r))
+  if (child.expr.operation == LO::kOuterJoin && child.kids.size() == 2 &&
+      child.expr.join_type == 0 && rd::HasPred(child.expr) &&
+      !HasQuery(*child.expr.predicate)) {
+    const StrSet lrels = rd::RelSet(child.kids[0]->relations);
+    const StrSet rrels = rd::RelSet(child.kids[1]->relations);
+    const LP& rprops = props.Get(*child.kids[1]);
+    std::vector<Expr> res;
+    if (ClassifyOuterToAnti(m, sp, child.expr, rprops,
+                            child.kids[1]->relations.size(), lrels, rrels,
+                            nullptr, &res) &&
+        AncestorsAllowAntiJoin(m, ancestors, rrels)) {
+      const TVec& at = node->expr.target_list.empty() ? child.expr.target_list
+                                                      : node->expr.target_list;
+      if (!TargetsTouchRels(at, rrels)) {
+        TVec st = std::move(node->expr.target_list);
+        Schema ss = std::move(node->expr.output_schema);
+        NodePtr oj = std::move(node->kids[0]);
+        if (res.empty()) {
+          oj->expr.operation = LO::kAntiJoin;
+          oj->expr.join_type = 0;
+          if (!st.empty()) {
+            oj->expr.target_list = std::move(st);
+          }
+          oj->expr.output_schema = std::move(ss);
+          oj->is_base_group = false;
+          oj->tag_hint = "outer_to_anti_base:";
+          PropagateFlags(*oj, bl, node->sample_barrier);
+          node = std::move(oj);
+        } else {
+          oj->expr.operation = LO::kAntiJoin;
+          oj->expr.join_type = 0;
+          oj->expr.output_schema = Schema{};
+          oj->is_base_group = false;
+          oj->tag_hint = "outer_to_anti_base:";
+          node = MakeSelNode(std::move(oj), rd::Canon(res), "outer_to_anti_sel",
+                             bl, std::move(st), std::move(ss));
+        }
+        props.Invalidate();
+        return rw + 1;
+      }
+    }
+  }
+
+  // outer_to_anti_join_through_inner_join: Selection(Join(LeftJoin(a, b), c))
+  if (child.expr.operation == LO::kJoin && child.expr.join_type == 0 &&
+      child.kids.size() == 2 &&
+      !(node->expr.output_schema.ColumnCount() > 0 &&
+        node->expr.target_list.empty())) {
+    const auto safe_scalar = [&](const Expr& x) {
+      return x && !rd::ContainsAggregate(x) && !rd::TreeContainsWindowCall(x) &&
+             rd::SafePlannerExpression(m, x);
+    };
+    for (int side : {0, 1}) {
+      LogicalNode& oj_ref = *child.kids[static_cast<size_t>(side)];
+      LogicalNode& c_ref = *child.kids[static_cast<size_t>(1 - side)];
+      if (oj_ref.expr.operation != LO::kOuterJoin || oj_ref.kids.size() != 2 ||
+          oj_ref.expr.join_type != 0 || !rd::HasPred(oj_ref.expr) ||
+          HasQuery(*oj_ref.expr.predicate)) {
+        continue;
+      }
+      const StrVec ac_rels =
+          rd::UnionRels(oj_ref.kids[0]->relations, c_ref.relations);
+      const StrSet acr = rd::RelSet(ac_rels);
+      const StrSet br = rd::RelSet(oj_ref.kids[1]->relations);
+      const auto in_ac = [&](const Col& c) {
+        return !c.schema.empty() && acr.contains(c.schema) &&
+               !br.contains(c.schema);
+      };
+      if (rd::HasPred(child.expr) &&
+          (!safe_scalar(*child.expr.predicate) ||
+           !rg::all_of((*child.expr.predicate)->TouchedColumns(), in_ac))) {
+        continue;
+      }
+      if (TargetsTouchRels(node->expr.target_list, br) ||
+          !AncestorsAllowAntiJoin(m, ancestors, br)) {
+        continue;
+      }
+      const LP& bprops = props.Get(*oj_ref.kids[1]);
+      std::vector<Expr> res;
+      if (!ClassifyOuterToAnti(m, sp, oj_ref.expr, bprops,
+                               oj_ref.kids[1]->relations.size(), acr, br, &br,
+                               &res)) {
+        continue;
+      }
+      TVec st = std::move(node->expr.target_list);
+      Schema ss = std::move(node->expr.output_schema);
+      const StrVec all_rels = node->relations;
+      NodePtr jnode = std::move(node->kids[0]);
+      NodePtr oj_node = std::move(jnode->kids[static_cast<size_t>(side)]);
+      NodePtr c_node = std::move(jnode->kids[static_cast<size_t>(1 - side)]);
+      NodePtr a_node = std::move(oj_node->kids[0]);
+      NodePtr b_node = std::move(oj_node->kids[1]);
+      const bool jbl = bl || jnode->branch_local || oj_node->branch_local;
+      NodePtr ac = MakeLogicalNode(
+          rd::MakeLE(rd::HasPred(jnode->expr) ? LO::kJoin : LO::kCrossJoin, {},
+                     jnode->expr.predicate),
+          PairKids(std::move(a_node), std::move(c_node)), ac_rels,
+          "anti_thru_inner_ac:");
+      ac->branch_local = jbl;
+      if (res.empty()) {
+        NodePtr anti = MakeLogicalNode(
+            rd::MakeLE(LO::kAntiJoin, {}, oj_node->expr.predicate,
+                       std::move(st), std::move(ss)),
+            PairKids(std::move(ac), std::move(b_node)), all_rels,
+            "outer_to_anti_base_thru:");
+        anti->branch_local = jbl;
+        node = std::move(anti);
+      } else {
+        NodePtr anti = MakeLogicalNode(
+            rd::MakeLE(LO::kAntiJoin, {}, oj_node->expr.predicate),
+            PairKids(std::move(ac), std::move(b_node)), all_rels,
+            "outer_to_anti_base_thru:");
+        anti->branch_local = jbl;
+        node = MakeSelNode(std::move(anti), rd::Canon(res),
+                           "outer_to_anti_thru_sel", jbl, std::move(st),
+                           std::move(ss));
+      }
+      props.Invalidate();
+      return rw + 1;
+    }
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 5: push_filter_through_ops (9 rules)
+// ============================================================================
+
+bool FreeOfDataDepErrors(const Expr& e) {  // NOLINT(misc-no-recursion)
+  if (!e) {
+    return false;
+  }
+  const TT t = e->Type();
+  if (rd::OneOf(t, TT::kConstantValue, TT::kColumnValue)) {
+    return true;
+  }
+  if (t == TT::kUnaryExp) {
+    const auto& u = e->AsUnaryExpression();
+    return rd::OneOf(u.Op(), UO::kIsNull, UO::kIsNotNull, UO::kNot, UO::kIsTrue,
+                     UO::kIsNotTrue, UO::kIsFalse, UO::kIsNotFalse) &&
+           FreeOfDataDepErrors(u.Child());
+  }
+  if (t == TT::kBinaryExp) {
+    const auto& b = e->AsBinaryExpression();
+    return (rd::IsAnyCmp(b.Op()) ||
+            rd::OneOf(b.Op(), BO::kAnd, BO::kOr, BO::kXor)) &&
+           FreeOfDataDepErrors(b.Left()) && FreeOfDataDepErrors(b.Right());
+  }
+  if (t == TT::kInExp) {
+    const auto& in = e->AsInExpression();
+    return FreeOfDataDepErrors(in.child_) &&
+           rg::all_of(in.list_, FreeOfDataDepErrors);
+  }
+  return false;
+}
+
+bool ExprHasNonBinaryCollation(const Memo& m, const StrVec& rels,
+                               const Expr& x) {
+  if (CollationOfExpression(x) != Collation::kNone) {
+    return true;
+  }
+  return rg::any_of(x->TouchedColumns(), [&](const Col& col) {
+    return !col.schema.empty()
+               ? rd::ColumnHasNonBinaryCollation(m, col)
+               : rg::any_of(rels, [&](const Str& r) {
+                   return rd::ColumnHasNonBinaryCollation(m, Col(r, col.name));
+                 });
+  });
+}
+
+bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
+  if (!node || node->expr.operation != LO::kSelection ||
+      node->kids.size() != 1 || !rd::HasPred(node->expr)) {
+    return false;
+  }
+  const Expr pred = *node->expr.predicate;
+  const bool bl = node->branch_local;
+  LogicalNode& child = *node->kids[0];
+  const LO cop = child.expr.operation;
+
+  // push_selection_through_projection
+  if (cop == LO::kProjection && child.kids.size() == 1) {
+    if (!rg::all_of(child.expr.target_list, [&](const NE& ne) {
+          return ne.expression && rd::SafePlannerExpression(m, ne.expression);
+        })) {
+      return false;
+    }
+    auto rw = rd::RewriteThroughOutputs(pred, child.expr.target_list);
+    if (!rw || !*rw || !rd::SafePlannerExpression(m, *rw)) {
+      return false;
+    }
+    StrSet anti_rels;
+    CollectDirectAntiRightRels(*child.kids[0], &anti_rels);
+    if (ExprTouchesRels(*rw, anti_rels)) {
+      return false;
+    }
+    NodePtr proj = std::move(node->kids[0]);
+    proj->kids[0] = MakeSelNode(std::move(proj->kids[0]), std::move(*rw),
+                                "sel-below-proj:", bl);
+    proj->is_base_group = false;
+    PropagateFlags(*proj, bl, node->sample_barrier);
+    node = std::move(proj);
+    return true;
+  }
+
+  // Unified push_selection_through_aggregation +
+  // push_extended_selection_through_aggregation
+  if (cop == LO::kAggregation && child.kids.size() == 1 &&
+      !child.expr.grouping_sets.empty()) {
+    const LE& agg = child.expr;
+    const auto gcols = ExtractCols(agg.grouping_sets);
+    if (gcols.empty()) {
+      return false;
+    }
+    const auto col_matches = [](const Col& a, const Col& b) {
+      return a.name == b.name &&
+             (a.schema.empty() || b.schema.empty() || a.schema == b.schema);
+    };
+    TVec grouping;
+    for (const NE& out : agg.target_list) {
+      if (!out.expression || rd::ContainsAggregate(out.expression)) {
+        continue;
+      }
+      const auto tc = out.expression->TouchedColumns();
+      if (!tc.empty() && rg::all_of(tc, [&](const Col& c) {
+            return HasColRef(gcols, c) || rg::any_of(gcols, [&](const Col& k) {
+                     return col_matches(k, c);
+                   });
+          })) {
+        grouping.push_back(out);
+      }
+    }
+    ReserveGeometric(grouping, gcols.size() * 2);
+    for (const Expr& k : agg.grouping_sets) {
+      if (!rd::IsCol(k)) {
+        continue;
+      }
+      const Col& kc = rd::ColOf(k);
+      if (rg::none_of(grouping, [&](const NE& o) {
+            return rd::OutputMatchesColumn(o, kc);
+          })) {
+        grouping.emplace_back(kc.ToString(), k);
+      }
+      if (!kc.schema.empty() &&
+          rg::count_if(
+              gcols, [&](const Col& gc) { return gc.name == kc.name; }) == 1 &&
+          rg::none_of(agg.target_list,
+                      [&](const NE& o) { return o.name == kc.name; }) &&
+          rg::none_of(grouping, [&](const NE& o) {
+            return rd::OutputMatchesColumn(o, Col("", kc.name));
+          })) {
+        grouping.emplace_back(kc.name, k);
+      }
+    }
+    const auto map_col = [&](const Col& col) -> OptExpr {
+      const auto it = rg::find_if(grouping, [&](const NE& o) {
+        return rd::OutputMatchesColumn(o, col);
+      });
+      if (it != grouping.end()) {
+        return it->expression;
+      }
+      if (!col.schema.empty()) {
+        return std::nullopt;
+      }
+      // Do not shadow an aggregate output alias with a same-named group key.
+      if (rg::any_of(agg.target_list, [&](const NE& o) {
+            return !o.name.empty() && o.name == col.name &&
+                   rd::ContainsAggregate(o.expression);
+          })) {
+        return std::nullopt;
+      }
+      OptExpr uniq;
+      for (const NE& o : grouping) {
+        if ((!o.name.empty() && o.name == col.name) ||
+            (rd::IsCol(o.expression) &&
+             rd::ColOf(o.expression).name == col.name)) {
+          if (uniq && (*uniq)->ToString() != o.expression->ToString()) {
+            return std::nullopt;
+          }
+          uniq = o.expression;
+        }
+      }
+      return uniq;
+    };
+    StrSet anti_rels;
+    CollectDirectAntiRightRels(*child.kids[0], &anti_rels);
+    const StrVec& arels = child.kids[0]->relations;
+    std::vector<Expr> pushed, residual;
+    for (const Expr& c : SplitConjuncts(pred)) {
+      OptExpr rw;
+      if (c && rd::IsPureImmutableExpr(c)) {
+        rw = rd::RewriteThroughOutputs(c, grouping);
+        if (!rw) {
+          rw = RewriteColumnsWithMap(c, map_col);
+        }
+      }
+      if (rw && *rw && !rd::ContainsAggregate(*rw) &&
+          !ExprTouchesRels(*rw, anti_rels) &&
+          !ExprHasNonBinaryCollation(m, arels, *rw) &&
+          (rd::SafePlannerExpression(m, *rw) ||
+           rd::SafeExtendedScanConjunct(m, *rw))) {
+        pushed.push_back(std::move(*rw));
+      } else {
+        residual.push_back(c);
+      }
+    }
+    if (pushed.empty()) {
+      return false;
+    }
+    child.kids[0] = MakeSelNode(std::move(child.kids[0]),
+                                CombineConjuncts(pushed), "sel-below-agg:", bl);
+    child.is_base_group = false;
+    if (residual.empty()) {
+      const bool sb = node->sample_barrier;
+      node = std::move(node->kids[0]);
+      PropagateFlags(*node, bl, sb);
+    } else {
+      child.tag_hint = "agg-after-sel-push:";
+      node->expr.predicate = CombineConjuncts(residual);
+      node->is_base_group = false;
+    }
+    return true;
+  }
+
+  // push_selection_through_window
+  if (cop == LO::kWindow && child.kids.size() == 1 &&
+      !child.expr.partition_by.empty()) {
+    const LE& win = child.expr;
+    auto pcols = ExtractCols(win.partition_by);
+    auto intersect = [&](auto& self,
+                         const Expr& x) -> void {  // NOLINT(misc-no-recursion)
+      if (!x) {
+        return;
+      }
+      if (x->Type() == TT::kWindowFunctionExp) {
+        const auto cc =
+            ExtractCols(x->AsWindowFunctionCallExpression().partition_by);
+        std::erase_if(pcols, [&](const Col& c) { return !HasColRef(cc, c); });
+        return;
+      }
+      for (const Expr& ch : ExpressionChildren(x)) {
+        self(self, ch);
+      }
+    };
+    StrSet outs;
+    if (!rg::all_of(win.target_list,
+                    [&](const NE& t) {
+                      if (!t.expression) {
+                        return false;
+                      }
+                      intersect(intersect, t.expression);
+                      outs.insert(AsciiToLower(t.name));
+                      return true;
+                    }) ||
+        pcols.empty()) {
+      return false;
+    }
+    const StrVec& wrels = child.kids[0]->relations;
+    std::vector<Expr> push, rem;
+    for (const Expr& c : SplitConjuncts(pred)) {
+      if (!c) {
+        continue;
+      }
+      const auto tc = c->TouchedColumns();
+      const bool ok = rd::SafePlannerExpression(m, c) &&
+                      !ExprHasNonBinaryCollation(m, wrels, c) && !tc.empty() &&
+                      rg::all_of(tc, [&](const Col& col) {
+                        return !outs.contains(AsciiToLower(col.name)) &&
+                               HasColRef(pcols, col);
+                      });
+      (ok ? push : rem).push_back(c);
+    }
+    if (push.empty()) {
+      return false;
+    }
+    child.kids[0] = MakeSelNode(std::move(child.kids[0]),
+                                CombineConjuncts(push), "win_part_push:", bl);
+    child.is_base_group = false;
+    if (rem.empty()) {
+      const bool sb = node->sample_barrier;
+      node = std::move(node->kids[0]);
+      PropagateFlags(*node, bl, sb);
+    } else {
+      child.tag_hint = "win_pushed:";
+      node->expr.predicate = CombineConjuncts(rem);
+      node->is_base_group = false;
+    }
+    return true;
+  }
+
+  // push_filter_through_distinct
+  if (cop == LO::kDistinct && child.kids.size() == 1) {
+    if (!rd::SafePlannerExpression(m, pred)) {
+      return false;
+    }
+    NodePtr dist = std::move(node->kids[0]);
+    dist->kids[0] = MakeSelNode(std::move(dist->kids[0]), pred,
+                                "filter-before-distinct:", bl);
+    dist->is_base_group = false;
+    PropagateFlags(*dist, bl, node->sample_barrier);
+    node = std::move(dist);
+    return true;
+  }
+
+  // push_filter_through_sort
+  if (cop == LO::kSort && child.kids.size() == 1) {
+    NodePtr srt = std::move(node->kids[0]);
+    srt->kids[0] =
+        MakeSelNode(std::move(srt->kids[0]), pred, "filter-before-sort:", bl);
+    srt->is_base_group = false;
+    PropagateFlags(*srt, bl, node->sample_barrier);
+    node = std::move(srt);
+    return true;
+  }
+
+  // push_filter_past_setop
+  if (IsSetOp(cop) && !child.kids.empty()) {
+    if (!rd::IsPureImmutableExpr(pred)) {
+      return false;
+    }
+    const auto names =
+        NodeUnionOutputNames(m, child, /*allow_schema_name_fallback=*/true);
+    const bool pos = names && rg::all_of(child.kids, [&](const NodePtr& k) {
+                       const auto bo = NodeOutputColumns(
+                           m, *k, /*allow_schema_name_fallback=*/true);
+                       return bo && bo->size() == names->size();
+                     });
+    const auto resolves = [&](const LogicalNode& br, const Col& col) {
+      const auto has_col = [&](const Str& rel) {
+        const Schema* s = FindSchemaByKeyOrName(m, rel);
+        return s != nullptr && s->Offset(Col("", col.name)) >= 0;
+      };
+      return !col.schema.empty()
+                 ? (rd::Has(br.relations, col.schema) && has_col(col.schema))
+                 : (!m.GetTableSchemas().empty() &&
+                    rg::count_if(br.relations, has_col) == 1);
+    };
+    const auto touched = pred->TouchedColumns();
+    std::vector<Expr> bpreds;
+    bpreds.reserve(child.kids.size());
+    for (const NodePtr& k : child.kids) {
+      if (pos && names.has_value()) {
+        const auto bo =
+            NodeOutputColumns(m, *k, /*allow_schema_name_fallback=*/true);
+        auto rm = bo ? rd::RemapUnionExprToBranch(pred, *names, *bo, false)
+                     : std::nullopt;
+        if (!rm || !rd::SafePlannerExpression(m, *rm)) {
+          return false;
+        }
+        bpreds.push_back(std::move(*rm));
+      } else {
+        if (!rd::SafePlannerExpression(m, pred) ||
+            !rg::all_of(touched,
+                        [&](const Col& x) { return resolves(*k, x); })) {
+          return false;
+        }
+        bpreds.push_back(pred);
+      }
+    }
+    NodePtr setop = std::move(node->kids[0]);
+    for (size_t i = 0; i < setop->kids.size(); ++i) {
+      setop->kids[i] =
+          MakeSelNode(std::move(setop->kids[i]), std::move(bpreds[i]),
+                      "setop-filter:", /*branch_local=*/true);
+    }
+    setop->is_base_group = false;
+    PropagateFlags(*setop, bl, node->sample_barrier);
+    node = std::move(setop);
+    return true;
+  }
+
+  // push_filter_through_left_join_left_side (removes pushed L-only conjuncts)
+  if (cop == LO::kOuterJoin && child.kids.size() == 2 &&
+      child.expr.join_type == 0) {
+    if (!rd::SafePlannerExpression(m, pred) ||
+        (rd::HasPred(child.expr) &&
+         !rd::SafePlannerExpression(m, *child.expr.predicate))) {
+      return false;
+    }
+    const StrSet lset = rd::RelSet(child.kids[0]->relations);
+    if (lset.empty()) {
+      return false;
+    }
+    std::vector<Expr> push, rem;
+    for (const Expr& c : SplitConjuncts(pred)) {
+      if (c && ReferencesOnly(c, lset)) {
+        push.push_back(c);
+      } else {
+        rem.push_back(c);
+      }
+    }
+    if (push.empty()) {
+      return false;
+    }
+    child.kids[0] =
+        MakeSelNode(std::move(child.kids[0]), CombineConjuncts(push),
+                    "left-join-filter:", bl);
+    child.is_base_group = false;
+    child.tag_hint = "left-join-filtered-join:";
+    if (rem.empty()) {
+      const bool sb = node->sample_barrier;
+      node = std::move(node->kids[0]);
+      PropagateFlags(*node, bl, sb);
+    } else {
+      node->expr.predicate = CombineConjuncts(rem);
+      node->is_base_group = false;
+    }
+    return true;
+  }
+
+  // unnest_filter_pushdown
+  if (cop == LO::kUnnest && child.kids.size() == 1) {
+    if (!FreeOfDataDepErrors(pred) || !rd::SafePlannerExpression(m, pred)) {
+      return false;
+    }
+    const Str alias =
+        child.expr.unnest_alias.empty() ? "unnest" : child.expr.unnest_alias;
+    const auto touched = pred->TouchedColumns();
+    if (rg::any_of(touched, [&](const Col& c) {
+          return c.name == "*" || IdentifierEquals(c.name, alias) ||
+                 (!c.schema.empty() && IdentifierEquals(c.schema, alias)) ||
+                 (!child.expr.offset_alias.empty() &&
+                  IdentifierEquals(c.name, child.expr.offset_alias));
+        })) {
+      return false;
+    }
+    NodePtr un = std::move(node->kids[0]);
+    Schema csc = un->kids[0]->expr.output_schema;
+    un->kids[0] = MakeSelNode(std::move(un->kids[0]), pred,
+                              "sel_unnest_child:", bl, {}, std::move(csc));
+    un->is_base_group = false;
+    PropagateFlags(*un, bl, node->sample_barrier);
+    node = std::move(un);
+    return true;
+  }
+
+  return false;
+}
+
+size_t PushFilterThroughOpsRec(const Memo& m,
+                               NodePtr& node) {  // NOLINT(misc-no-recursion)
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  if (TryPushFilterOnce(m, node)) {
+    ++rw;
+  }
+  for (auto& kid : node->kids) {
+    rw += PushFilterThroughOpsRec(m, kid);
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 6: push_filter_to_scan (2 rules)
+// ============================================================================
+
+void PushSingleRelConjunctsIntoJoin(const Memo& m, NodePtr& join,
+                                    const Expr& pred, bool bl,
+                                    std::vector<Expr>* residual,
+                                    bool* changed) {
+  for (const Expr& c : SplitConjuncts(pred)) {
+    if (!c) {
+      continue;
+    }
+    const auto cols = c->TouchedColumns();
+    const bool unqual =
+        rg::any_of(cols, [](const Col& x) { return x.schema.empty(); });
+    const Expr cand = unqual ? QualifyConjunct(m, join->relations, c) : c;
+    if (cand) {
+      StrSet touched;
+      for (const Col& x : unqual ? cand->TouchedColumns() : cols) {
+        touched.insert(x.schema);
+      }
+      if (touched.size() == 1 && rd::Has(join->relations, *touched.begin()) &&
+          ((!unqual && rd::SafePlannerExpression(m, cand)) ||
+           rd::SafeExtendedScanConjunct(m, cand))) {
+        if (NodePtr* slot = LookupUniqueScanSlot(join, *touched.begin())) {
+          const auto res = MergeFilterIntoScanSlot(*slot, cand, bl);
+          if (res != MergeScanResult::kRejected) {
+            *changed = true;
+            continue;
+          }
+        }
+      } else if (!unqual && touched.size() > 1 && c->Type() == TT::kBinaryExp &&
+                 c->AsBinaryExpression().Op() == BO::kOr &&
+                 rd::SafePlannerExpression(m, c)) {
+        if (PushOrEnvelopesIntoSubtree(m, join, c, bl) > 0) {
+          *changed = true;
+        }
+      }
+    }
+    residual->push_back(c);
+  }
+}
+
+size_t PushFilterToScanRec(const Memo& m,
+                           NodePtr& node) {  // NOLINT(misc-no-recursion)
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  if (node->expr.operation == LO::kSelection && node->kids.size() == 1 &&
+      rd::HasPred(node->expr) && !node->sample_barrier) {
+    const Expr pred = *node->expr.predicate;
+    const bool bl = node->branch_local;
+    NodePtr& child = node->kids[0];
+
+    // push_selection_into_scan
+    if (child->expr.operation == LO::kScan && child->relations.size() == 1 &&
+        !child->sample_barrier && !HasQuery(pred)) {
+      const Str& rel = child->relations[0];
+      const bool within = rg::all_of(pred->TouchedColumns(), [&](const Col& c) {
+        return c.schema.empty() || c.schema == rel;
+      });
+      if (within) {
+        const auto res = MergeFilterIntoScanSlot(child, pred, bl);
+        if (res != MergeScanResult::kRejected) {
+          Str hint = std::move(node->tag_hint);
+          node = std::move(child);
+          if (node->tag_hint.empty() && !hint.empty()) {
+            node->tag_hint = std::move(hint);
+          }
+          if (bl) {
+            PropagateFlags(*node, true, false);
+          }
+          return rw + 1;
+        }
+      }
+    }
+
+    // split_selection_over_join
+    if (child->expr.operation == LO::kJoin && child->expr.join_type == 0 &&
+        child->kids.size() == 2 && !SubtreeBlocksScanPush(*child)) {
+      std::vector<Expr> residual;
+      bool changed = false;
+      PushSingleRelConjunctsIntoJoin(m, child, pred, bl, &residual, &changed);
+      if (changed) {
+        ++rw;
+        if (residual.empty()) {
+          node = std::move(child);
+          if (bl) {
+            PropagateFlags(*node, true, false);
+          }
+        } else {
+          node->expr.predicate = CombineConjuncts(residual);
+          node->is_base_group = false;
+        }
+      }
+    }
+  } else if (!node->is_base_group && node->expr.operation == LO::kJoin &&
+             node->expr.join_type == 0 && node->kids.size() == 2 &&
+             rd::HasPred(node->expr) && !node->sample_barrier &&
+             !SubtreeBlocksScanPush(*node)) {
+    // Also split single-relation conjuncts out of non-base inner join
+    // predicates (e.g. after simplify_selections_and_joins absorbs a Selection
+    // into CrossJoin, or after outer_join_reduce_tree demotes an outer join).
+    std::vector<Expr> residual;
+    bool changed = false;
+    PushSingleRelConjunctsIntoJoin(m, node, *node->expr.predicate,
+                                   node->branch_local, &residual, &changed);
+    if (changed) {
+      ++rw;
+      if (residual.empty()) {
+        node->expr.operation = LO::kCrossJoin;
+        node->expr.predicate.reset();
+      } else {
+        node->expr.predicate = CombineConjuncts(residual);
+      }
+    }
+  }
+  if (node->expr.operation == LO::kEmpty) {
+    return rw;
+  }
+  for (auto& kid : node->kids) {
+    rw += PushFilterToScanRec(m, kid);
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 7: tree_equivalence_propagate (3 rules; transitive edge synthesis lives
+// in Stage 1a equivalence_class_propagate when pure_inner; fail-closed on
+// schema/type)
+// ============================================================================
+
+bool CanTransferConjunct(const Memo& m, const Expr& fc, const Col& from,
+                         const Col& to) {
+  if (!fc || !rd::ColumnsProvenSameEcType(m, from, to)) {
+    return false;
+  }
+  if (fc->Type() == TT::kUnaryExp &&
+      fc->AsUnaryExpression().Op() == UO::kIsNotNull &&
+      rd::ColumnIsDeclaredNonNull(m, to.schema, to)) {
+    return false;
+  }
+  if (fc->Type() == TT::kBinaryExp &&
+      fc->AsBinaryExpression().Op() == BO::kLike) {
+    const Column* cm = rd::LookupMemoCol(m, from);
+    const Expr& rhs = fc->AsBinaryExpression().Right();
+    if (cm == nullptr || cm->GetCollation() != 0 || !rd::IsConst(rhs) ||
+        rd::ValOf(rhs).Collation() != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t TreeEquivPropRec(const Memo& m,
+                        PropCache& props,  // NOLINT(misc-no-recursion)
+                        NodePtr& node) {
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += TreeEquivPropRec(m, props, kid);
+  }
+
+  // infer_join_predicates + OR envelope + redundant_join_predicate_elimination
+  if (node->expr.operation == LO::kJoin && node->expr.join_type == 0 &&
+      rd::HasPred(node->expr)) {
+    const bool bl = node->branch_local;
+    if (!node->sample_barrier && !SubtreeBlocksScanPush(*node)) {
+      const auto transfer = [&](const Col& from, const Col& to) {
+        if (from.schema.empty() || to.schema.empty() ||
+            !rd::ColumnsProvenSameEcType(m, from, to)) {
+          return;
+        }
+        NodePtr* fs = LookupUniqueScanSlot(node, from.schema);
+        NodePtr* ts = LookupUniqueScanSlot(node, to.schema);
+        if (fs == nullptr || ts == nullptr || !(*fs)->scan_filter) {
+          return;
+        }
+        const Expr f = (*fs)->scan_filter;
+        bool inferred_eq = false;
+        for (const Expr& fc : SplitConjuncts(f)) {
+          rd::ForEachTransferableFilter(
+              fc, /*norm_eq_left=*/true,
+              [&](const Col& col, bool is_eq, const auto& mk) {
+                if (col == from && !(is_eq && inferred_eq) &&
+                    CanTransferConjunct(m, fc, from, to)) {
+                  const auto res = MergeFilterIntoScanSlot(*ts, mk(to), bl);
+                  if (res == MergeScanResult::kMerged ||
+                      res == MergeScanResult::kFoldedFalse) {
+                    inferred_eq |= is_eq;
+                    ++rw;
+                    props.Invalidate();
+                  } else if (res == MergeScanResult::kUnchanged) {
+                    inferred_eq |= is_eq;
+                  }
+                }
+              });
+        }
+      };
+      for (const Expr& c : SplitConjuncts(*node->expr.predicate)) {
+        if (const auto eq = rd::MatchColEq(c);
+            eq && rd::ColumnsProvenSameEcType(m, eq->first, eq->second)) {
+          transfer(eq->first, eq->second);
+          transfer(eq->second, eq->first);
+        } else if (c && c->Type() == TT::kBinaryExp &&
+                   c->AsBinaryExpression().Op() == BO::kOr &&
+                   rd::SafePlannerExpression(m, c)) {
+          const size_t env_rw = PushOrEnvelopesIntoSubtree(m, node, c, bl);
+          if (env_rw > 0) {
+            rw += env_rw;
+            props.Invalidate();
+          }
+        }
+      }
+    }
+
+    // Only prune redundant equalities on non-base joins so untagged base joins
+    // preserve HasCanonicalStoredJoinPred for EnumerateJoinGroup.
+    if (!node->is_base_group) {
+      const auto conjs = SplitConjuncts(*node->expr.predicate);
+      if (conjs.size() >= 2) {
+        std::unordered_map<Str, Str> parent;
+        StrSet constrained;
+        auto root = [&](auto& self, const Str& x) -> Str {
+          auto it = parent.find(x);
+          return (it == parent.end() || it->second == x)
+                     ? x
+                     : (it->second = self(self, it->second));
+        };
+        // SQL `=` is not reflexive on NULL/NaN; keep self-eq unless
+        // constrained.
+        auto unite = [&](const Str& a, const Str& b) {
+          if (a == b) {
+            return constrained.insert(a).second;
+          }
+          const Str ra = root(root, a), rb = root(root, b);
+          constrained.insert(a);
+          constrained.insert(b);
+          if (ra != rb) {
+            parent[ra] = rb;
+          }
+          return ra != rb;
+        };
+        std::vector<Expr> kept;
+        kept.reserve(conjs.size());
+        bool removed = false;
+        for (const Expr& c : conjs) {
+          const auto eq = rd::MatchColEq(c);
+          if (eq && rd::ColumnsProvenSameEcType(m, eq->first, eq->second) &&
+              !unite(eq->first.ToString(), eq->second.ToString())) {
+            removed = true;
+          } else {
+            kept.push_back(c);
+          }
+        }
+        if (removed && !kept.empty()) {
+          node->expr.predicate = rd::Canon(kept);
+          ++rw;
+          props.Invalidate();
+        }
+      }
+    }
+  }
+
+  // infer_filter_from_equivalence_class
+  if (node->expr.operation == LO::kSelection && node->kids.size() == 1 &&
+      rd::HasPred(node->expr)) {
+    const auto& ecs = props.Get(*node->kids[0]).equivalence_classes;
+    if (!ecs.empty()) {
+      std::unordered_map<Str, size_t> nodes;
+      std::vector<Str> names;
+      std::vector<size_t> parent;
+      const auto root = [&](size_t n) {
+        while (parent[n] != n) {
+          n = parent[n] = parent[parent[n]];
+        }
+        return n;
+      };
+      const auto id_of = [&](const Str& s) {
+        const auto [it, ins] = nodes.emplace(s, parent.size());
+        if (ins) {
+          names.push_back(s);
+          parent.push_back(parent.size());
+        }
+        return it->second;
+      };
+      for (const auto& ec : ecs) {
+        if (ec.size() < 2) {
+          continue;
+        }
+        StrVec sorted(ec.begin(), ec.end());
+        rg::sort(sorted);
+        const Col c0(sorted[0]);
+        // Require the entire class to share one exact EC type so two compatible
+        // columns can never be bridged through a lossy or untyped member.
+        if (!rg::all_of(sorted, [&](const Str& s) {
+              return rd::ColumnsProvenSameEcType(m, c0, Col(s));
+            })) {
+          continue;
+        }
+        const size_t first = id_of(sorted[0]);
+        for (size_t j = 1; j < sorted.size(); ++j) {
+          const size_t ri = root(first);
+          const size_t rj = root(id_of(sorted[j]));
+          if (ri != rj) {
+            parent[ri] = rj;
+          }
+        }
+      }
+      if (!names.empty()) {
+        StrVec sorted_names = names;
+        rg::sort(sorted_names);
+        auto existing = SplitConjuncts(*node->expr.predicate);
+        StrSet known;
+        for (const Expr& x : existing) {
+          if (x) {
+            known.insert(rd::ExpressionIdentity(x));
+          }
+        }
+        std::vector<Expr> inf;
+        for (const Expr& c : existing) {
+          rd::ForEachTransferableFilter(
+              c, /*norm_eq_left=*/false,
+              [&](const Col& col, bool, const auto& mk) {
+                const Str cs = col.ToString();
+                const auto it = nodes.find(cs);
+                if (it == nodes.end()) {
+                  return;
+                }
+                const size_t r = root(it->second);
+                for (const Str& mem : sorted_names) {
+                  if (mem == cs || root(nodes.at(mem)) != r) {
+                    continue;
+                  }
+                  const Col to(mem);
+                  if (!CanTransferConjunct(m, c, col, to)) {
+                    continue;
+                  }
+                  Expr cand = mk(to);
+                  if (!cand) {
+                    continue;
+                  }
+                  const Str cand_id = rd::ExpressionIdentity(cand);
+                  if (!known.insert(cand_id).second) {
+                    continue;
+                  }
+                  if (!to.schema.empty()) {
+                    if (NodePtr* slot =
+                            LookupUniqueScanSlot(node->kids[0], to.schema);
+                        slot != nullptr && *slot != nullptr &&
+                        (*slot)->scan_filter) {
+                      const bool on_scan = rg::any_of(
+                          SplitConjuncts((*slot)->scan_filter),
+                          [&](const Expr& sc) {
+                            return sc && rd::ExpressionIdentity(sc) == cand_id;
+                          });
+                      if (on_scan) {
+                        continue;
+                      }
+                    }
+                  }
+                  inf.push_back(std::move(cand));
+                }
+              });
+        }
+        if (!inf.empty()) {
+          ReserveGeometric(existing, inf.size());
+          existing.insert(existing.end(), std::make_move_iterator(inf.begin()),
+                          std::make_move_iterator(inf.end()));
+          node->expr.predicate = CombineConjuncts(existing);
+          node->is_base_group = false;
+          ++rw;
+          props.Invalidate();
+        }
+      }
+    }
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 8: simplify_projections (3 rules)
+// ============================================================================
+
+bool CanMergeProjections(const Memo& m, const LE& outer, const LE& inner) {
+  std::vector<uint8_t> in_safe(inner.target_list.size(), 0);
+  bool all_in_safe = true;
+  for (size_t i = 0; i < inner.target_list.size(); ++i) {
+    const bool s =
+        inner.target_list[i].expression &&
+        rd::SafePlannerExpression(m, inner.target_list[i].expression);
+    in_safe[i] = s ? 1U : 0U;
+    all_in_safe = all_in_safe && s;
+  }
+  if (all_in_safe) {
+    return true;
+  }
+  // Any volatile or potentially-throwing inner output may only be merged when
+  // every such output is evaluated strictly (not under a short-circuiting or
+  // conditional branch), exactly once, in its original left-to-right order, and
+  // before any volatile or potentially-throwing outer operation (preserving
+  // evaluation count and first-error order).
+  const auto advance = [&](size_t from) {
+    while (from < in_safe.size() && in_safe[from] != 0) {
+      ++from;
+    }
+    return from;
+  };
+  size_t next_unsafe = advance(0);
+  bool seen_outer_unsafe = false;
+  bool order_ok = true;
+  const auto outer_safe = [&](const Expr& x) {
+    const auto rw = rd::RewriteThroughOutputs(x, inner.target_list);
+    return rw.has_value() && rd::SafePlannerExpression(m, *rw);
+  };
+  auto visit = [&](auto& self, const Expr& x, bool strict) -> void {
+    if (!order_ok || !x) {
+      order_ok = false;
+      return;
+    }
+    if (rd::IsCol(x)) {
+      const auto it = rg::find_if(inner.target_list, [&](const NE& o) {
+        return rd::OutputMatchesColumn(o, rd::ColOf(x));
+      });
+      if (it == inner.target_list.end()) {
+        return;
+      }
+      if (rg::find_if(it + 1, inner.target_list.end(), [&](const NE& o) {
+            return rd::OutputMatchesColumn(o, rd::ColOf(x));
+          }) != inner.target_list.end()) {
+        order_ok = false;
+        return;
+      }
+      const auto idx = static_cast<size_t>(it - inner.target_list.begin());
+      if (in_safe[idx] == 0) {
+        if (!strict || seen_outer_unsafe || idx != next_unsafe) {
+          order_ok = false;
+          return;
+        }
+        next_unsafe = advance(idx + 1);
+      }
+      return;
+    }
+    if (x->Type() == TT::kConstantValue) {
+      return;
+    }
+    if (x->Type() == TT::kUnaryExp) {
+      const auto& u = x->AsUnaryExpression();
+      self(self, u.Child(), strict);
+      if (!rd::OneOf(u.Op(), UO::kIsNull, UO::kIsNotNull) && !outer_safe(x)) {
+        seen_outer_unsafe = true;
+      }
+      return;
+    }
+    if (x->Type() == TT::kBinaryExp) {
+      const auto& bin = x->AsBinaryExpression();
+      const bool sc = rd::OneOf(bin.Op(), BO::kAnd, BO::kOr);
+      self(self, bin.Left(), strict);
+      if (sc && !outer_safe(x)) {
+        seen_outer_unsafe = true;
+      }
+      self(self, bin.Right(), strict && !sc);
+      if (!outer_safe(x)) {
+        seen_outer_unsafe = true;
+      }
+      return;
+    }
+    for (const Expr& ch : ExpressionChildren(x)) {
+      self(self, ch, false);
+    }
+    if (!outer_safe(x)) {
+      seen_outer_unsafe = true;
+    }
+  };
+  for (const NE& out : outer.target_list) {
+    visit(visit, out.expression, true);
+    if (!order_ok) {
+      return false;
+    }
+  }
+  return next_unsafe == in_safe.size();
+}
+
+size_t SimplifyProjectionsRec(const Memo& m,
+                              NodePtr& node) {  // NOLINT(misc-no-recursion)
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += SimplifyProjectionsRec(m, kid);
+  }
+  if (node->expr.operation != LO::kProjection || node->kids.size() != 1) {
+    return rw;
+  }
+
+  // merge_projections
+  while (node->kids[0]->expr.operation == LO::kProjection &&
+         node->kids[0]->kids.size() == 1 &&
+         CanMergeProjections(m, node->expr, node->kids[0]->expr)) {
+    TVec comp;
+    comp.reserve(node->expr.target_list.size());
+    bool ok = true;
+    for (const NE& out : node->expr.target_list) {
+      auto mapped = rd::RewriteThroughOutputs(out.expression,
+                                              node->kids[0]->expr.target_list);
+      if (!mapped) {
+        ok = false;
+        break;
+      }
+      comp.emplace_back(out.name, std::move(*mapped));
+    }
+    if (!ok || comp.empty()) {
+      break;
+    }
+    NodePtr inner = std::move(node->kids[0]);
+    node->expr.target_list = std::move(comp);
+    PropagateFlags(*node, inner->branch_local, inner->sample_barrier);
+    node->kids[0] = std::move(inner->kids[0]);
+    node->is_base_group = false;
+    ++rw;
+  }
+
+  LogicalNode& child = *node->kids[0];
+
+  // push_projection_through_aggregation
+  if (child.expr.operation == LO::kAggregation && child.kids.size() == 1 &&
+      !node->expr.target_list.empty() &&
+      (child.rbo_flags & kRboProjBelowAggPushed) == 0 &&
+      !child.kids[0]->tag_hint.starts_with("proj_below_agg:") &&
+      rg::all_of(node->expr.target_list,
+                 [](const NE& t) { return rd::IsCol(t.expression); })) {
+    const LE& agg = child.expr;
+    const StrVec& arels = child.kids[0]->relations;
+    bool having_ok = true;
+    if (rd::HasPred(agg)) {
+      const auto& schemas = m.GetTableSchemas();
+      for (const Col& c : (*agg.predicate)->TouchedColumns()) {
+        if (c.name == "*") {
+          continue;
+        }
+        const bool is_agg_alias = rg::any_of(agg.target_list, [&](const NE& t) {
+          return !t.name.empty() && rd::ContainsAggregate(t.expression) &&
+                 (t.name == c.ToString() ||
+                  (c.schema.empty() && IdentifierEquals(t.name, c.name)));
+        });
+        if (is_agg_alias) {
+          having_ok = false;
+          break;
+        }
+        if (!schemas.empty()) {
+          const bool resolved =
+              !c.schema.empty()
+                  ? (rd::LookupMemoCol(m, c) != nullptr)
+                  : rg::any_of(arels, [&](const Str& r) {
+                      return rd::LookupMemoCol(m, Col(r, c.name)) != nullptr;
+                    });
+          if (!resolved) {
+            having_ok = false;
+            break;
+          }
+        }
+      }
+    }
+    if (having_ok) {
+      std::unordered_set<Col> needed;
+      const auto collect = [&](const Expr& x) {
+        if (x) {
+          for (const Col& c : x->TouchedColumns()) {
+            if (c.name != "*") {
+              needed.insert(c);
+            }
+          }
+        }
+      };
+      rg::for_each(agg.grouping_sets, collect);
+      rg::for_each(agg.partition_by, collect);
+      for (const NE& t : agg.target_list) {
+        collect(t.expression);
+      }
+      if (rd::HasPred(agg)) {
+        collect(*agg.predicate);
+      }
+      StrSet anti_rels;
+      CollectDirectAntiRightRels(*child.kids[0], &anti_rels);
+      const bool touches_anti = rg::any_of(needed, [&](const Col& c) {
+        return !c.schema.empty() && anti_rels.contains(c.schema);
+      });
+      if (!needed.empty() && !touches_anti) {
+        std::vector<Col> sorted(needed.begin(), needed.end());
+        rg::sort(sorted, [](const Col& x, const Col& y) {
+          return x.schema != y.schema ? x.schema < y.schema : x.name < y.name;
+        });
+        TVec below;
+        below.reserve(sorted.size());
+        for (const Col& c : sorted) {
+          below.emplace_back("", ColumnValueExp(c));
+        }
+        const bool bl = node->branch_local || child.branch_local;
+        NodePtr pb = MakeUnaryLogicalNode(
+            rd::MakeLE(LO::kProjection, {}, {}, std::move(below)),
+            std::move(child.kids[0]), "proj_below_agg:");
+        pb->branch_local = pb->branch_local || bl;
+        child.kids[0] = std::move(pb);
+        child.rbo_flags |= kRboProjBelowAggPushed;
+        child.is_base_group = false;
+        return rw + 1;
+      }
+    }
+  }
+
+  // push_projection_through_union
+  if (child.expr.operation == LO::kUnionAll && !child.kids.empty()) {
+    const auto names = NodeUnionOutputNames(m, child);
+    std::vector<TVec> branch_tls;
+    branch_tls.reserve(child.kids.size());
+    bool ok = true;
+    for (const NodePtr& k : child.kids) {
+      TVec tl = node->expr.target_list;
+      if (names) {
+        const auto bo = NodeOutputColumns(m, *k);
+        if (!bo || bo->size() != names->size()) {
+          ok = false;
+          break;
+        }
+        for (NE& t : tl) {
+          auto rm =
+              rd::RemapUnionExprToBranch(t.expression, *names, *bo, false);
+          if (!rm) {
+            ok = false;
+            break;
+          }
+          t.expression = std::move(*rm);
+        }
+        if (!ok) {
+          break;
+        }
+      }
+      branch_tls.push_back(std::move(tl));
+    }
+    if (ok) {
+      const bool bl = node->branch_local;
+      const bool sb = node->sample_barrier;
+      Schema out_sc = std::move(node->expr.output_schema);
+      NodePtr setop = std::move(node->kids[0]);
+      for (size_t i = 0; i < setop->kids.size(); ++i) {
+        NodePtr p = MakeUnaryLogicalNode(
+            rd::MakeLE(LO::kProjection, {}, {}, std::move(branch_tls[i])),
+            std::move(setop->kids[i]), "setop-projection:");
+        p->branch_local = p->branch_local || bl;
+        setop->kids[i] = std::move(p);
+      }
+      setop->expr.output_schema = std::move(out_sc);
+      setop->is_base_group = false;
+      PropagateFlags(*setop, bl, sb);
+      node = std::move(setop);
+      return rw + 1;
+    }
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 9: simplify_aggregates (3 rules)
+// ============================================================================
+
+bool ScalarExtremumDom(VT t) {
+  // Excludes kDouble because NaN breaks extremum bound equivalence.
+  return rd::OneOf(t, VT::kInt64, VT::kDate, VT::kVarChar, VT::kTimestamp,
+                   VT::kDatetime, VT::kTime, VT::kInterval);
+}
+
+size_t SimplifyAggregatesRec(const Memo& m,
+                             PropCache& props,  // NOLINT(misc-no-recursion)
+                             NodePtr& node) {
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += SimplifyAggregatesRec(m, props, kid);
+  }
+
+  if (node->expr.operation == LO::kAggregation && node->kids.size() == 1 &&
+      !node->expr.target_list.empty()) {
+    // distinct_idempotent_aggregate_elimination
+    bool dchanged = false;
+    for (NE& t : node->expr.target_list) {
+      t.expression = rd::StripRedundantDistinctInExpr(t.expression, &dchanged);
+    }
+    if (rd::HasPred(node->expr)) {
+      node->expr.predicate =
+          rd::StripRedundantDistinctInExpr(*node->expr.predicate, &dchanged);
+    }
+    if (dchanged) {
+      node->is_base_group = false;
+      ++rw;
+      props.Invalidate();
+    }
+
+    // count_star_rewrite_on_not_null
+    const bool has_count_col =
+        rg::any_of(node->expr.target_list, [](const NE& t) {
+          if (!t.expression || t.expression->Type() != TT::kAggregateExp) {
+            return false;
+          }
+          const auto& a = t.expression->AsAggregateExpression();
+          return a.GetType() == AT::kCount && !a.Distinct() &&
+                 rd::SimpleAgg(a) && rd::IsCol(a.Child());
+        });
+    if (has_count_col) {
+      const LP& lp = props.Get(*node->kids[0]);
+      bool cchanged = false;
+      for (NE& t : node->expr.target_list) {
+        if (!t.expression || t.expression->Type() != TT::kAggregateExp) {
+          continue;
+        }
+        const auto& a = t.expression->AsAggregateExpression();
+        if (a.GetType() == AT::kCount && !a.Distinct() && rd::SimpleAgg(a) &&
+            rd::IsCol(a.Child()) &&
+            (!rd::ColOf(a.Child()).schema.empty() || lp.single_relation) &&
+            lp.IsNotNull(rd::ColOf(a.Child()).ToString())) {
+          t.expression = AggregateExpressionExp(AT::kCount, nullptr, false);
+          cchanged = true;
+        }
+      }
+      if (cchanged) {
+        node->is_base_group = false;
+        ++rw;
+        props.Invalidate();
+      }
+    }
+  }
+
+  // having_extremum_bound_pushdown
+  if (node->expr.operation == LO::kSelection && node->kids.size() == 1 &&
+      node->kids[0]->expr.operation == LO::kAggregation &&
+      node->kids[0]->kids.size() == 1 &&
+      (node->kids[0]->rbo_flags & kRboHavingExtremumPushed) == 0 &&
+      !node->kids[0]->kids[0]->tag_hint.starts_with("sel-having-extremum:")) {
+    LogicalNode& agg_node = *node->kids[0];
+    if (const auto info =
+            AnalyzeHavingAgg(node->expr, agg_node.expr, /*with_keys=*/false)) {
+      const AT ext = info->aggs[0]->GetType();
+      if ((ext == AT::kMax || ext == AT::kMin) &&
+          rd::IsCol(info->aggs[0]->Child())) {
+        const Col col = rd::ColOf(info->aggs[0]->Child());
+        StrSet anti_rels;
+        CollectDirectAntiRightRels(*agg_node.kids[0], &anti_rels);
+        const Column* cm = rd::LookupMemoCol(m, col);
+        const auto dom = rd::ResolveMemoColumnType(m, col);
+        if (!ColMayRefNullRels(m, col, anti_rels) && dom &&
+            ScalarExtremumDom(*dom) &&
+            rg::all_of(info->aggs, [&](const AggregateExpression* a) {
+              return a->GetType() == ext && rd::SimpleAgg(*a) &&
+                     rd::IsCol(a->Child()) && rd::ColOf(a->Child()) == col;
+            })) {
+          std::vector<Expr> bounds;
+          for (const Expr& conj : SplitConjuncts(info->resolved)) {
+            if (!conj || conj->Type() != TT::kBinaryExp) {
+              continue;
+            }
+            const auto& bin = conj->AsBinaryExpression();
+            const bool sw = rd::IsConst(bin.Left());
+            const Expr& lhs = sw ? bin.Right() : bin.Left();
+            const Expr& rhs = sw ? bin.Left() : bin.Right();
+            const BO op = sw ? rd::MirrorCmp(bin.Op()) : bin.Op();
+            const bool ok_b =
+                (ext == AT::kMax &&
+                 (op == BO::kGreaterThan || op == BO::kGreaterThanEquals)) ||
+                (ext == AT::kMin &&
+                 (op == BO::kLessThan || op == BO::kLessThanEquals));
+            if (ok_b && lhs && lhs->Type() == TT::kAggregateExp &&
+                rd::IsConst(rhs) && !ContainsParameterSlot(rhs)) {
+              const Value& cv = rd::ValOf(rhs);
+              if (!cv.IsNull() && cv.type == *dom && cv.Collation() == 0 &&
+                  (cm == nullptr || cm->IsUnsigned() == cv.IsUnsigned()) &&
+                  CollationOfExpression(lhs) == Collation::kNone &&
+                  CollationOfExpression(rhs) == Collation::kNone) {
+                bounds.push_back(
+                    BinaryExpressionExp(ColumnValueExp(col), op, rhs));
+              }
+            }
+          }
+          if (!bounds.empty()) {
+            const bool bl = node->branch_local || agg_node.branch_local;
+            agg_node.kids[0] =
+                MakeSelNode(std::move(agg_node.kids[0]), rd::Canon(bounds),
+                            "sel-having-extremum:", bl);
+            agg_node.tag_hint = "agg-having-extremum-pushed:";
+            agg_node.rbo_flags |= kRboHavingExtremumPushed;
+            agg_node.is_base_group = false;
+            ++rw;
+            props.Invalidate();
+          }
+        }
+      }
+    }
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 10: eliminate_redundant_distinct (3 rules)
+// ============================================================================
+
+size_t ElimRedundantDistinctRec(const Memo& m,
+                                PropCache& props,  // NOLINT(misc-no-recursion)
+                                NodePtr& node) {
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += ElimRedundantDistinctRec(m, props, kid);
+  }
+  if (node->expr.operation != LO::kDistinct || node->kids.size() != 1) {
+    return rw;
+  }
+
+  // distinct_over_distinct
+  while (node->kids[0]->expr.operation == LO::kDistinct &&
+         node->kids[0]->kids.size() == 1) {
+    const bool bl = node->branch_local;
+    const bool sb = node->sample_barrier;
+    node = std::move(node->kids[0]);
+    PropagateFlags(*node, bl, sb);
+    ++rw;
+    props.Invalidate();
+  }
+
+  LogicalNode& child = *node->kids[0];
+
+  // distinct_over_group_by
+  if (child.expr.operation == LO::kAggregation) {
+    const LE& agg = child.expr;
+    const auto& keys =
+        agg.grouping_sets.empty() ? agg.partition_by : agg.grouping_sets;
+    if (!keys.empty()) {
+      std::vector<bool> used(agg.target_list.size(), false);
+      const bool all = rg::all_of(keys, [&](const Expr& k) {
+        if (!k) {
+          return false;
+        }
+        for (size_t j = 0; j < agg.target_list.size(); ++j) {
+          if (!used[j] && MatchesGroupKey(k, agg.target_list[j].expression)) {
+            used[j] = true;
+            return true;
+          }
+        }
+        return false;
+      });
+      if (all) {
+        const bool bl = node->branch_local;
+        const bool sb = node->sample_barrier;
+        node = std::move(node->kids[0]);
+        PropagateFlags(*node, bl, sb);
+        props.Invalidate();
+        return rw + 1;
+      }
+    }
+  }
+
+  // pk_unique_distinct_elimination
+  const LogicalNode* prop_node = &child;
+  StrSet cols;
+  if (child.expr.operation == LO::kProjection && child.kids.size() == 1) {
+    prop_node = child.kids[0].get();
+    for (const NE& t : child.expr.target_list) {
+      if (rd::IsCol(t.expression)) {
+        cols.insert(rd::ColOf(t.expression).ToString());
+      }
+    }
+  } else {
+    const auto& sc = m.GetTableSchemas();
+    const Schema* sch = &child.expr.output_schema;
+    if (child.expr.operation == LO::kScan && sch->ColumnCount() == 0) {
+      auto it = sc.find(child.expr.table);
+      if (it == sc.end() && child.relations.size() == 1) {
+        it = sc.find(child.relations[0]);
+      }
+      if (it != sc.end()) {
+        sch = &it->second;
+      }
+    }
+    for (size_t i = 0; i < sch->ColumnCount(); ++i) {
+      cols.insert(sch->GetColumn(i).Name().ToString());
+    }
+  }
+  if (!cols.empty() && props.Get(*prop_node).IsUniqueOn(cols)) {
+    const bool bl = node->branch_local;
+    const bool sb = node->sample_barrier;
+    node = std::move(node->kids[0]);
+    PropagateFlags(*node, bl, sb);
+    props.Invalidate();
+    return rw + 1;
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 11: simplify_sorts_and_limits (4 rules)
+// ============================================================================
+
+bool ExprOrderInsensitive(const Expr& e) {  // NOLINT(misc-no-recursion)
+  static constexpr std::array<AT, 29> kSafe{AT::kCount,
+                                            AT::kSum,
+                                            AT::kAvg,
+                                            AT::kMin,
+                                            AT::kMax,
+                                            AT::kLogicalAnd,
+                                            AT::kLogicalOr,
+                                            AT::kCountIf,
+                                            AT::kVarSamp,
+                                            AT::kVarPop,
+                                            AT::kStddevSamp,
+                                            AT::kStddevPop,
+                                            AT::kCovarSamp,
+                                            AT::kCovarPop,
+                                            AT::kCorr,
+                                            AT::kBitAnd,
+                                            AT::kBitOr,
+                                            AT::kBitXor,
+                                            AT::kApproxCountDistinct,
+                                            AT::kMode,
+                                            AT::kRegrSlope,
+                                            AT::kRegrIntercept,
+                                            AT::kRegrCount,
+                                            AT::kRegrR2,
+                                            AT::kRegrAvgX,
+                                            AT::kRegrAvgY,
+                                            AT::kRegrSxx,
+                                            AT::kRegrSyy,
+                                            AT::kRegrSxy};
+  if (!e) {
+    return true;
+  }
+  if (e->Type() == TT::kAggregateExp) {
+    const auto& a = e->AsAggregateExpression();
+    if (!a.InnerOrderBy().empty() || !rd::Has(kSafe, a.GetType())) {
+      return false;
+    }
+  }
+  return rg::all_of(ExpressionChildren(e), ExprOrderInsensitive);
+}
+
+bool IsSortPrefix(const LE& p, const LE& f) {
+  if (p.target_list.size() > f.target_list.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < p.target_list.size(); ++i) {
+    if (!p.target_list[i].expression || !f.target_list[i].expression ||
+        p.target_list[i].expression->ToString() !=
+            f.target_list[i].expression->ToString() ||
+        p.sort_ascending[i] != f.sort_ascending[i] ||
+        rd::NullsAt(p.sort_nulls_first, i) !=
+            rd::NullsAt(f.sort_nulls_first, i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t SimplifySortsAndLimitsRec(NodePtr& node) {  // NOLINT(misc-no-recursion)
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += SimplifySortsAndLimitsRec(kid);
+  }
+  if (node->kids.size() != 1) {
+    return rw;
+  }
+
+  // sort_merge_of_compatible_orders
+  if (node->expr.operation == LO::kSort &&
+      node->kids[0]->expr.operation == LO::kSort &&
+      node->kids[0]->kids.size() == 1 &&
+      node->expr.target_list.size() == node->expr.sort_ascending.size() &&
+      node->kids[0]->expr.target_list.size() ==
+          node->kids[0]->expr.sort_ascending.size()) {
+    if (IsSortPrefix(node->expr, node->kids[0]->expr)) {
+      const bool bl = node->branch_local;
+      const bool sb = node->sample_barrier;
+      node = std::move(node->kids[0]);
+      PropagateFlags(*node, bl, sb);
+      return rw + 1;
+    }
+    if (IsSortPrefix(node->kids[0]->expr, node->expr)) {
+      NodePtr inner = std::move(node->kids[0]);
+      PropagateFlags(*node, inner->branch_local, inner->sample_barrier);
+      node->kids[0] = std::move(inner->kids[0]);
+      node->is_base_group = false;
+      return rw + 1;
+    }
+  }
+
+  // eliminate_sort_under_unordered_consumer
+  if (node->expr.operation == LO::kAggregation &&
+      node->kids[0]->expr.operation == LO::kSort &&
+      node->kids[0]->kids.size() == 1) {
+    const LE& e = node->expr;
+    if ((!rd::HasPred(e) || ExprOrderInsensitive(*e.predicate)) &&
+        rg::all_of(e.target_list, [](const NE& t) {
+          return ExprOrderInsensitive(t.expression);
+        })) {
+      NodePtr srt = std::move(node->kids[0]);
+      PropagateFlags(*node, srt->branch_local, srt->sample_barrier);
+      node->kids[0] = std::move(srt->kids[0]);
+      node->is_base_group = false;
+      return rw + 1;
+    }
+  }
+
+  if (node->expr.operation == LO::kLimit) {
+    // merge_limits
+    while (node->kids[0]->expr.operation == LO::kLimit &&
+           node->kids[0]->kids.size() == 1 &&
+           node->expr.prior_limit_offset == 0 && !node->expr.with_ties &&
+           node->kids[0]->expr.prior_limit_offset == 0 &&
+           !node->kids[0]->expr.with_ties) {
+      const LE& in = node->kids[0]->expr;
+      size_t off = 0;
+      if (__builtin_add_overflow(in.limit_offset, node->expr.limit_offset,
+                                 &off)) {
+        break;
+      }
+      NodePtr inner = std::move(node->kids[0]);
+      const bool bl = node->branch_local || inner->branch_local;
+      const bool sb = node->sample_barrier || inner->sample_barrier;
+      if (inner->expr.limit_count != 0 &&
+          node->expr.limit_offset >= inner->expr.limit_count) {
+        node = MakeEmpty(std::move(inner->kids[0]), bl, sb);
+        return rw + 1;
+      }
+      const size_t rem =
+          inner->expr.limit_count == 0
+              ? 0
+              : inner->expr.limit_count - node->expr.limit_offset;
+      const size_t cnt = inner->expr.limit_count == 0 ? node->expr.limit_count
+                         : node->expr.limit_count == 0
+                             ? rem
+                             : std::min(node->expr.limit_count, rem);
+      node->expr.limit_count = cnt;
+      node->expr.limit_offset = off;
+      node->kids[0] = std::move(inner->kids[0]);
+      node->is_base_group = false;
+      PropagateFlags(*node, bl, sb);
+      ++rw;
+    }
+
+    // limit_push_through_sort
+    if (node->expr.limit_count != 0 && node->expr.limit_offset == 0 &&
+        node->expr.prior_limit_offset == 0 &&
+        node->kids[0]->expr.operation == LO::kSort &&
+        node->kids[0]->kids.size() == 1) {
+      NodePtr srt = std::move(node->kids[0]);
+      const bool bl = node->branch_local || srt->branch_local;
+      const bool sb = node->sample_barrier || srt->sample_barrier;
+      LE topn = MakeTopNExpr(srt->expr, node->expr.limit_count, 0,
+                             node->expr.with_ties, 0, srt->expr.output_schema);
+      node = MakeUnaryLogicalNode(std::move(topn), std::move(srt->kids[0]),
+                                  "topn");
+      PropagateFlags(*node, bl, sb);
+      return rw + 1;
+    }
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 12: push_limit_topn_through_proj (2 rules)
+// ============================================================================
+
+size_t PushLimitTopNThroughProjRec(
+    const Memo& m, NodePtr& node) {  // NOLINT(misc-no-recursion)
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  if (node->kids.size() == 1 &&
+      node->kids[0]->expr.operation == LO::kProjection &&
+      node->kids[0]->kids.size() == 1) {
+    const LogicalNode& proj_ref = *node->kids[0];
+    StrSet anti_rels;
+    CollectDirectAntiRightRels(*proj_ref.kids[0], &anti_rels);
+    const bool proj_needs_anti_fold =
+        TargetsTouchRels(proj_ref.expr.target_list, anti_rels);
+
+    // push_limit_through_projection
+    if (node->expr.operation == LO::kLimit && !node->expr.with_ties &&
+        !proj_needs_anti_fold) {
+      const bool bl = node->branch_local;
+      const bool sb = node->sample_barrier;
+      const size_t cnt = node->expr.limit_count;
+      const size_t off = node->expr.limit_offset;
+      const size_t prior = node->expr.prior_limit_offset;
+      NodePtr proj = std::move(node->kids[0]);
+      proj->kids[0] = MakeLimitNode(std::move(proj->kids[0]), cnt, off,
+                                    "lim-below-proj:", bl, prior);
+      proj->is_base_group = false;
+      PropagateFlags(*proj, bl, sb);
+      node = std::move(proj);
+      ++rw;
+    } else if (node->expr.operation == LO::kTopN && !proj_needs_anti_fold &&
+               rg::all_of(proj_ref.expr.target_list, [&](const NE& ne) {
+                 return ne.expression &&
+                        rd::SafePlannerExpression(m, ne.expression);
+               })) {
+      // topn_push_through_projection
+      TVec keys;
+      keys.reserve(node->expr.target_list.size());
+      bool ok = true;
+      for (const NE& k : node->expr.target_list) {
+        auto t =
+            rd::RewriteThroughOutputs(k.expression, proj_ref.expr.target_list);
+        if (!t || !*t || !rd::SafePlannerExpression(m, *t) ||
+            ExprTouchesRels(*t, anti_rels)) {
+          ok = false;
+          break;
+        }
+        keys.emplace_back("", std::move(*t));
+      }
+      if (ok && !keys.empty()) {
+        const bool bl = node->branch_local;
+        const bool sb = node->sample_barrier;
+        LE topn =
+            MakeTopNExpr(node->expr, node->expr.limit_count,
+                         node->expr.limit_offset, node->expr.with_ties,
+                         node->expr.prior_limit_offset, {}, std::move(keys));
+        NodePtr proj = std::move(node->kids[0]);
+        NodePtr tn = MakeUnaryLogicalNode(
+            std::move(topn), std::move(proj->kids[0]), "topn-below-proj:");
+        tn->branch_local = tn->branch_local || bl;
+        proj->kids[0] = std::move(tn);
+        proj->is_base_group = false;
+        PropagateFlags(*proj, bl, sb);
+        node = std::move(proj);
+        ++rw;
+      }
+    }
+  }
+  for (auto& kid : node->kids) {
+    rw += PushLimitTopNThroughProjRec(m, kid);
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 13: push_limit_topn_through_union_all (2 rules)
+// ============================================================================
+
+size_t PushLimitTopNThroughUnionAllRec(
+    const Memo& m,  // NOLINT(misc-no-recursion)
+    NodePtr& node) {
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  if (node->kids.size() == 1 &&
+      node->kids[0]->expr.operation == LO::kUnionAll &&
+      node->kids[0]->kids.size() >= 2) {
+    LogicalNode& u = *node->kids[0];
+    // union_all_push_limit
+    if (node->expr.operation == LO::kLimit && !node->expr.with_ties &&
+        node->expr.limit_count != 0 &&
+        (node->rbo_flags & kRboUnionLimitPushed) == 0 &&
+        !u.tag_hint.starts_with("union-limit-setop:")) {
+      size_t cap = 0;
+      if (!__builtin_add_overflow(node->expr.limit_offset,
+                                  node->expr.limit_count, &cap)) {
+        const bool all_capped = rg::all_of(u.kids, [&](const NodePtr& k) {
+          return k->expr.operation == LO::kLimit && k->expr.limit_offset == 0 &&
+                 k->expr.limit_count != 0 && k->expr.limit_count <= cap;
+        });
+        if (!all_capped) {
+          for (auto& k : u.kids) {
+            k = MakeLimitNode(std::move(k), cap, 0,
+                              "union-limit:", node->branch_local);
+          }
+          u.tag_hint = "union-limit-setop:";
+          u.is_base_group = false;
+          node->rbo_flags |= kRboUnionLimitPushed;
+          ++rw;
+        }
+      }
+    } else if (node->expr.operation == LO::kTopN &&
+               (node->rbo_flags & kRboUnionTopNPushed) == 0 &&
+               !u.tag_hint.starts_with("topn_union_pushed:")) {
+      // topn_push_through_union_all
+      if (const auto total = ValidTotalLimit(m, node->expr, /*is_topn=*/true)) {
+        const auto ucols = NodeUnionOutputNames(m, u);
+        const auto& asc = node->expr.sort_ascending;
+        const auto& nf = node->expr.sort_nulls_first;
+        const auto keys_match = [&](const LE& c, const TVec& expected) {
+          return c.sort_ascending == asc && c.sort_nulls_first == nf &&
+                 rg::equal(c.target_list, expected,
+                           [](const NE& a, const NE& b) {
+                             return a.name == b.name &&
+                                    rd::ExprText(a.expression) ==
+                                        rd::ExprText(b.expression);
+                           });
+        };
+        std::vector<TVec> all_bkeys;
+        all_bkeys.reserve(u.kids.size());
+        bool ok = true;
+        for (const NodePtr& k : u.kids) {
+          TVec bkeys = node->expr.target_list;
+          const auto bo = ucols ? NodeOutputColumns(m, *k) : std::nullopt;
+          if (bo) {
+            if (bo->size() != ucols->size()) {
+              ok = false;
+              break;
+            }
+            for (NE& bk : bkeys) {
+              auto rm =
+                  rd::RemapUnionExprToBranch(bk.expression, *ucols, *bo, false);
+              if (!rm) {
+                ok = false;
+                break;
+              }
+              bk.expression = std::move(*rm);
+            }
+            if (!ok) {
+              break;
+            }
+          }
+          if (k->expr.operation == LO::kTopN && k->expr.limit_offset == 0 &&
+              k->expr.limit_count <= *total && keys_match(k->expr, bkeys)) {
+            ok = false;
+            break;
+          }
+          all_bkeys.push_back(std::move(bkeys));
+        }
+        if (ok) {
+          for (size_t i = 0; i < u.kids.size(); ++i) {
+            LE tn = MakeTopNExpr(node->expr, *total, 0, false, 0, {},
+                                 std::move(all_bkeys[i]));
+            u.kids[i] = MakeUnaryLogicalNode(
+                std::move(tn), std::move(u.kids[i]), "topn_union_child:");
+          }
+          u.tag_hint = "topn_union_pushed:";
+          u.is_base_group = false;
+          node->rbo_flags |= kRboUnionTopNPushed;
+          ++rw;
+        }
+      }
+    }
+  }
+  for (auto& kid : node->kids) {
+    rw += PushLimitTopNThroughUnionAllRec(m, kid);
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 14: push_limit_topn_through_join (4 rules)
+// ============================================================================
+
+bool IsPureJoinSideExpr(const Expr& e) {  // NOLINT(misc-no-recursion)
+  if (!e) {
+    return false;
+  }
+  switch (e->Type()) {
+    case TT::kColumnValue:
+      return true;
+    case TT::kConstantValue:
+      return dynamic_cast<const ParameterSlot*>(e.get()) == nullptr;
+    case TT::kBinaryExp: {
+      const auto& b = e->AsBinaryExpression();
+      return (rd::IsAnyCmp(b.Op()) ||
+              rd::OneOf(b.Op(), BO::kAnd, BO::kOr, BO::kXor)) &&
+             IsPureJoinSideExpr(b.Left()) && IsPureJoinSideExpr(b.Right());
+    }
+    case TT::kUnaryExp:
+      return e->AsUnaryExpression().Op() != UO::kMinus &&
+             IsPureJoinSideExpr(e->AsUnaryExpression().Child());
+    case TT::kInExp:
+    case TT::kCaseExp: {
+      const auto ch = ExpressionChildren(e);
+      return !ch.empty() && rg::all_of(ch, IsPureJoinSideExpr);
+    }
+    default:
+      return false;
+  }
+}
+
+bool IsProvenOneToOneSide(const Memo& m, PropCache& props,
+                          const LogicalNode& pnode, const LogicalNode& onode,
+                          const Str& prel, const Str& orel, const Expr& jpred) {
+  if (onode.expr.operation != LO::kScan || onode.scan_filter ||
+      onode.sample_barrier) {
+    return false;
+  }
+  const auto conjs = SplitConjuncts(jpred);
+  StrSet pcols, ocols;
+  size_t eq_cnt = 0;
+  for (const Expr& c : conjs) {
+    const auto eq = rd::MatchColEq(c);
+    if (!eq) {
+      continue;
+    }
+    const bool l2r = eq->first.schema == prel && eq->second.schema == orel;
+    if (!l2r && !(eq->first.schema == orel && eq->second.schema == prel)) {
+      continue;
+    }
+    rd::InsertColumnMatcherNames(pcols, l2r ? eq->first : eq->second);
+    rd::InsertColumnMatcherNames(ocols, l2r ? eq->second : eq->first);
+    ++eq_cnt;
+  }
+  if (pcols.empty() || ocols.empty() || eq_cnt != conjs.size()) {
+    return false;
+  }
+  const LP& olp = props.Get(onode);
+  if (!olp.IsUniqueOn(ocols) ||
+      !rg::all_of(ocols, [&](const Str& c) { return olp.IsNotNull(c); })) {
+    return false;
+  }
+  if (m.IsProvenOneToOne(prel, orel)) {
+    return true;
+  }
+  Str o_phys = !onode.expr.output_schema.Name().empty()
+                   ? Str(onode.expr.output_schema.Name())
+                   : onode.expr.table;
+  if (o_phys.empty()) {
+    return false;
+  }
+  const Schema* psc = pnode.expr.output_schema.ColumnCount() > 0
+                          ? &pnode.expr.output_schema
+                          : nullptr;
+  if (psc == nullptr &&
+      rd::OneOf(pnode.expr.operation, LO::kScan, LO::kSelection)) {
+    if (const auto it = m.GetTableSchemas().find(prel);
+        it != m.GetTableSchemas().end()) {
+      psc = &it->second;
+    }
+  }
+  if (psc == nullptr || conjs.size() != 1) {
+    return false;
+  }
+  const LP& plp = props.Get(pnode);
+  for (size_t i = 0; i < psc->ColumnCount(); ++i) {
+    const Column& col = psc->GetColumn(i);
+    Str rt;
+    StrVec rcs;
+    if ((pcols.contains(col.Name().ToString()) ||
+         pcols.contains(col.Name().name)) &&
+        col.GetConstraint().ctype == Constraint::kForeign &&
+        ParseForeignKeyReference(col.GetConstraint(), &rt, &rcs) &&
+        rt == o_phys && rcs.size() == 1 && ocols.contains(rcs[0])) {
+      return plp.IsNotNull(col.Name().ToString()) ||
+             plp.IsNotNull(col.Name().name);
+    }
+  }
+  return false;
+}
+
+size_t PushLimitTopNThroughJoinRec(
+    const Memo& m, PropCache& props,  // NOLINT(misc-no-recursion)
+    NodePtr& node, bool sample_safe) {
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  if (node->kids.size() == 1 && node->kids[0]->kids.size() == 2) {
+    LogicalNode& j = *node->kids[0];
+    const LE& e = node->expr;
+
+    // push_limit_through_left_join: every left row yields >= 1 output row in
+    // L LEFT JOIN R, so capping L to (count + offset) while retaining the outer
+    // Limit is sound without a 1:1 or right-uniqueness proof whenever ON is
+    // pure and non-throwing.
+    if (e.operation == LO::kLimit && j.expr.operation == LO::kOuterJoin &&
+        j.expr.join_type == 0 &&
+        (node->rbo_flags & kRboLeftJoinLimitPushed) == 0 && !e.with_ties &&
+        e.limit_count != 0 && e.prior_limit_offset == 0 &&
+        e.sort_ascending.empty() && e.sort_nulls_first.empty() &&
+        e.target_list.empty()) {
+      size_t total = 0;
+      if (!__builtin_add_overflow(e.limit_count, e.limit_offset, &total) &&
+          total != 0 &&
+          (!rd::HasPred(j.expr) ||
+           rd::SafePlannerExpression(m, *j.expr.predicate))) {
+        const LogicalNode& l = *j.kids[0];
+        const bool already = l.expr.operation == LO::kLimit &&
+                             l.expr.limit_count != 0 &&
+                             l.expr.limit_count <= total;
+        if (!already) {
+          j.kids[0] = MakeLimitNode(std::move(j.kids[0]), total, 0,
+                                    "ojoin_limit_left:", node->branch_local);
+          j.tag_hint = "ojoin_limited_left:";
+          j.is_base_group = false;
+          node->rbo_flags |= kRboLeftJoinLimitPushed;
+          ++rw;
+          props.Invalidate();
+        }
+      }
+    }
+
+    // push_topn_with_ties_through_left_join
+    if (e.operation == LO::kTopN && j.expr.operation == LO::kOuterJoin &&
+        j.expr.join_type == 0 &&
+        (node->rbo_flags & kRboLeftJoinTopNPushed) == 0 &&
+        !j.tag_hint.starts_with("ojoin_topn_ties_join:") &&
+        !platform::EnvTruthy("TINYLAMB_DISABLE_OUTER_FETCH_TIES") &&
+        e.limit_count != 0 && e.prior_limit_offset == 0 &&
+        !e.target_list.empty() &&
+        e.target_list.size() == e.sort_ascending.size() &&
+        rd::HasPred(j.expr) && IsPureJoinSideExpr(*j.expr.predicate)) {
+      size_t total = 0;
+      if (!__builtin_add_overflow(e.limit_count, e.limit_offset, &total) &&
+          total != 0) {
+        const LogicalNode& l = *j.kids[0];
+        const bool already =
+            l.tag_hint.starts_with("ojoin_topn_ties_left:") ||
+            (l.expr.limit_offset == 0 && l.expr.limit_count != 0 &&
+             l.expr.limit_count <= total &&
+             (l.expr.operation == LO::kLimit ||
+              (l.expr.operation == LO::kTopN && l.expr.with_ties)));
+        const auto has_ci = [](const StrVec& rels, const Str& s) {
+          return rg::any_of(
+              rels, [&](const Str& r) { return IdentifierEquals(r, s); });
+        };
+        const StrVec& lr = l.relations;
+        const StrVec& rr = j.kids[1]->relations;
+        bool any = false;
+        const bool left_only =
+            !already && rg::all_of(e.target_list, [&](const NE& k) {
+              return IsPureJoinSideExpr(k.expression) &&
+                     rg::all_of(
+                         k.expression->TouchedColumns(), [&](const Col& c) {
+                           any = true;
+                           return !c.schema.empty() && has_ci(lr, c.schema) &&
+                                  !has_ci(rr, c.schema);
+                         });
+            });
+        if (left_only && any) {
+          NodePtr tl = MakeUnaryLogicalNode(MakeTopNExpr(e, total, 0, true),
+                                            std::move(j.kids[0]),
+                                            "ojoin_topn_ties_left:");
+          tl->branch_local = tl->branch_local || node->branch_local;
+          j.kids[0] = std::move(tl);
+          j.tag_hint = "ojoin_topn_ties_join:";
+          j.is_base_group = false;
+          node->rbo_flags |= kRboLeftJoinTopNPushed;
+          ++rw;
+          props.Invalidate();
+        }
+      }
+    }
+
+    // limit_push_through_proven_one_to_one_join &
+    // topn_push_through_proven_one_to_one_join
+    if (!sample_safe && rd::OneOf(e.operation, LO::kLimit, LO::kTopN) &&
+        j.expr.operation == LO::kJoin && j.expr.join_type == 0 &&
+        rd::HasPred(j.expr) && j.kids[0]->relations.size() == 1 &&
+        j.kids[1]->relations.size() == 1) {
+      const bool is_topn = e.operation == LO::kTopN;
+      const uint32_t flag =
+          is_topn ? kRboOneToOneTopNPushed : kRboOneToOneLimitPushed;
+      const SV in_pfx = is_topn ? "topn_proven_join:" : "limit_proven_join:";
+      const SV s_pfx =
+          is_topn ? "topn_proven_one_to_one:" : "limit_proven_one_to_one:";
+      const auto total =
+          ((node->rbo_flags & flag) == 0 && !j.tag_hint.starts_with(in_pfx) &&
+           (is_topn ||
+            (!j.kids[0]->sample_barrier && !j.kids[1]->sample_barrier)))
+              ? ValidTotalLimit(m, e, is_topn)
+              : std::nullopt;
+      if (total) {
+        for (int s : {0, 1}) {
+          const auto si = static_cast<size_t>(s);
+          const auto oi = static_cast<size_t>(1 - s);
+          const LogicalNode& pn = *j.kids[si];
+          const LogicalNode& on = *j.kids[oi];
+          const Str& pr = pn.relations[0];
+          const Str& or_ = on.relations[0];
+          const auto local = [&](const NE& k) {
+            return k.expression && rg::all_of(k.expression->TouchedColumns(),
+                                              [&](const Col& c) {
+                                                return !c.schema.empty() &&
+                                                       c.schema == pr;
+                                              });
+          };
+          if (pn.tag_hint.starts_with(s_pfx) ||
+              (is_topn && !rg::all_of(e.target_list, local)) ||
+              !IsProvenOneToOneSide(m, props, pn, on, pr, or_,
+                                    *j.expr.predicate)) {
+            continue;
+          }
+          if (is_topn) {
+            NodePtr pl =
+                MakeUnaryLogicalNode(MakeTopNExpr(e, *total, 0, false),
+                                     std::move(j.kids[si]), Str(s_pfx));
+            pl->branch_local = pl->branch_local || node->branch_local;
+            j.kids[si] = std::move(pl);
+          } else {
+            j.kids[si] = MakeLimitNode(std::move(j.kids[si]), *total, 0,
+                                       Str(s_pfx), node->branch_local);
+          }
+          j.tag_hint = Str(in_pfx);
+          j.is_base_group = false;
+          node->rbo_flags |= flag;
+          ++rw;
+          props.Invalidate();
+          break;
+        }
+      }
+    }
+  }
+  for (auto& kid : node->kids) {
+    rw += PushLimitTopNThroughJoinRec(m, props, kid, sample_safe);
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 15: simplify_and_schedule_windows (6 rules)
+// ============================================================================
+
+std::optional<size_t> TryNonNegInt64Const(const Expr& e) {
+  if (!rd::IsConst(e) || ContainsParameterSlot(e)) {
+    return std::nullopt;
+  }
+  const Value& v = rd::ValOf(e);
+  return (!v.IsNull() && v.type == VT::kInt64 && !v.IsUnsigned() &&
+          v.value.int_value >= 0)
+             ? std::optional(static_cast<size_t>(v.value.int_value))
+             : std::nullopt;
+}
+
+Str WindowSpecSig(const WindowFunctionCallExpression& call) {
+  Str sig = std::to_string(call.partition_by.size()) + ":";
+  for (const Expr& k : call.partition_by) {
+    rd::AppendLen(sig, rd::ExprText(k), '/');
+    sig.push_back(';');
+  }
+  sig += std::to_string(call.order_by.size()) + ":";
+  for (const auto& t : call.order_by) {
+    rd::AppendLen(sig, rd::ExprText(t.expression), '/');
+    sig += t.ascending ? "/a1/n" : "/a0/n";
+    sig += !t.nulls_first ? "d;" : (*t.nulls_first ? "1;" : "0;");
+  }
+  sig += (call.has_frame ? "frame:1:" : "frame:0:") +
+         std::to_string(static_cast<int>(call.frame_unit)) + ":";
+  for (const auto* b : {&call.frame_start, &call.frame_end}) {
+    sig += std::to_string(static_cast<int>(b->type)) + "/";
+    rd::AppendLen(sig, rd::ExprText(b->offset), '/');
+    sig.push_back(';');
+  }
+  return sig + std::to_string(static_cast<int>(call.exclusion)) + ":";
+}
+
+bool WindowStableUnderTrunc(const WindowFunctionCallExpression& call) {
+  const Str fn = AsciiToUpper(call.function);
+  if (rd::OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK", "LAG")) {
+    return true;
+  }
+  if (rd::OneOf(SV(fn), "NTILE", "PERCENT_RANK", "CUME_DIST", "LEAD",
+                "PERCENTILE_CONT", "PERCENTILE_DISC") ||
+      !call.has_frame || call.frame_unit != WindowFrameUnit::kRows) {
+    return false;
+  }
+  const auto ok = [](const WindowFrameBound& b) {
+    return rd::OneOf(b.type, WindowFrameBoundType::kUnboundedPreceding,
+                     WindowFrameBoundType::kCurrentRow) ||
+           (b.type == WindowFrameBoundType::kOffsetPreceding &&
+            TryNonNegInt64Const(b.offset).has_value());
+  };
+  return ok(call.frame_start) && ok(call.frame_end);
+}
+
+struct WindowPrefixGateInfo {
+  size_t order_terms{0};
+  bool stable{true};
+};
+
+std::optional<WindowPrefixGateInfo> CheckWindowPrefixGate(const LE& win) {
+  if (win.target_list.empty()) {
+    return std::nullopt;
+  }
+  WindowPrefixGateInfo gate;
+  Str first_spec;
+  for (const NE& t : win.target_list) {
+    if (!t.expression || t.expression->Type() != TT::kWindowFunctionExp) {
+      return std::nullopt;
+    }
+    const auto& call = t.expression->AsWindowFunctionCallExpression();
+    const Str spec = WindowSpecSig(call);
+    if (first_spec.empty()) {
+      first_spec = spec;
+      gate.order_terms = call.order_by.size();
+    } else if (first_spec != spec) {
+      return std::nullopt;
+    }
+    gate.stable = gate.stable && WindowStableUnderTrunc(call);
+  }
+  return gate;
+}
+
+bool SortDeliversWindowSpec(const LE& sort,
+                            const WindowFunctionCallExpression& call) {
+  const size_t np = call.partition_by.size();
+  if (sort.target_list.size() != sort.sort_ascending.size() ||
+      sort.target_list.size() != np + call.order_by.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < np; ++i) {
+    if (!sort.target_list[i].expression ||
+        sort.target_list[i].expression->ToString() !=
+            rd::ExprText(call.partition_by[i])) {
+      return false;
+    }
+  }
+  for (size_t j = 0; j < call.order_by.size(); ++j) {
+    const auto& t = call.order_by[j];
+    const size_t i = np + j;
+    if (!t.expression || !sort.target_list[i].expression ||
+        t.expression->ToString() !=
+            sort.target_list[i].expression->ToString() ||
+        t.ascending != sort.sort_ascending[i] ||
+        t.nulls_first.value_or(t.ascending) !=
+            rd::NullsAt(sort.sort_nulls_first, i)
+                .value_or(sort.sort_ascending[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool SubtreeHasWindow(const LogicalNode& node) {  // NOLINT(misc-no-recursion)
+  if (node.expr.operation == LO::kWindow) {
+    return true;
+  }
+  return rg::any_of(node.kids, [](const NodePtr& k) {
+    return k != nullptr && SubtreeHasWindow(*k);
+  });
+}
+
+std::optional<std::vector<std::pair<Str, TVec>>> PartitionWindowRuns(
+    const TVec& targets) {
+  if (targets.size() < 2) {
+    return std::nullopt;
+  }
+  std::vector<std::pair<Str, TVec>> runs;
+  for (const NE& t : targets) {
+    if (!t.expression || t.expression->Type() != TT::kWindowFunctionExp) {
+      return std::nullopt;
+    }
+    const auto& call = t.expression->AsWindowFunctionCallExpression();
+    Str spec = IntegerToString(call.partition_by.size()) + ':';
+    for (const Expr& p : call.partition_by) {
+      const Str text = rd::ExprText(p);
+      spec += IntegerToString(text.size()) + '/' + text + ';';
+    }
+    if (runs.empty() || runs.back().first != spec) {
+      runs.emplace_back(std::move(spec), TVec{t});
+    } else {
+      runs.back().second.push_back(t);
+    }
+  }
+  return runs.size() >= 2 ? std::optional(std::move(runs)) : std::nullopt;
+}
+
+bool WindowTargetSafeToDrop(const Memo& m, const NE& t) {
+  if (t.name.empty() || !t.expression) {
+    return false;
+  }
+  if (t.expression->Type() != TT::kWindowFunctionExp) {
+    return rd::SafePlannerExpression(m, t.expression);
+  }
+  const auto& call = t.expression->AsWindowFunctionCallExpression();
+  const Str fn = AsciiToUpper(call.function);
+  const bool lead_lag = rd::OneOf(SV(fn), "LEAD", "LAG");
+  const bool needs_order = rd::OneOf(
+      SV(fn), "RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST", "LAG", "LEAD");
+  if (needs_order && call.order_by.empty()) {
+    return false;
+  }
+  const bool safe_fn =
+      rd::OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK",
+                "CUME_DIST", "COUNT", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE",
+                "ANY_VALUE", "LOGICAL_AND", "LOGICAL_OR", "BIT_AND", "BIT_OR",
+                "BIT_XOR") ||
+      (lead_lag && (call.args.size() == 1 ||
+                    (call.args.size() >= 2 && call.args.size() <= 3 &&
+                     TryNonNegInt64Const(call.args[1]).has_value())));
+  if (!safe_fn || !call.inner_order_by.empty() || call.inner_limit) {
+    return false;
+  }
+  const auto expr_ok = [&](const Expr& x) {
+    return !x || rd::SafePlannerExpression(m, x);
+  };
+  const auto bound_ok = [&](const WindowFrameBound& fb) {
+    if (!fb.offset) {
+      return true;
+    }
+    return call.frame_unit == WindowFrameUnit::kRows &&
+           TryNonNegInt64Const(fb.offset).has_value();
+  };
+  return rg::all_of(call.args, expr_ok) &&
+         rg::all_of(call.partition_by, expr_ok) &&
+         rg::all_of(call.order_by,
+                    [&](const auto& o) { return expr_ok(o.expression); }) &&
+         expr_ok(call.where_filter) &&
+         (!call.has_frame ||
+          (bound_ok(call.frame_start) && bound_ok(call.frame_end)));
+}
+
+size_t SimplifyWindowsRec(const Memo& m,
+                          PropCache& props,  // NOLINT(misc-no-recursion)
+                          NodePtr& node) {
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += SimplifyWindowsRec(m, props, kid);
+  }
+  if (node->kids.size() != 1) {
+    return rw;
+  }
+
+  // no_op_window_elimination (kWindow)
+  if (node->expr.operation == LO::kWindow) {
+    if (node->expr.target_list.empty()) {
+      const bool bl = node->branch_local;
+      const bool sb = node->sample_barrier;
+      node = std::move(node->kids[0]);
+      PropagateFlags(*node, bl, sb);
+      props.Invalidate();
+      return rw + 1;
+    }
+    if (rg::none_of(node->expr.target_list, [](const NE& t) {
+          return t.expression && rd::TreeContainsWindowCall(t.expression);
+        })) {
+      auto cc = NodeOutputColumns(m, *node->kids[0]);
+      if (cc || rd::OneOf(node->expr.output_schema.ColumnCount(), size_t{0},
+                          node->expr.target_list.size())) {
+        TVec pt = cc ? std::move(*cc) : TVec{};
+        ReserveGeometric(pt, node->expr.target_list.size());
+        pt.insert(pt.end(), node->expr.target_list.begin(),
+                  node->expr.target_list.end());
+        node->expr = rd::MakeLE(LO::kProjection, {}, {}, std::move(pt),
+                                std::move(node->expr.output_schema));
+        node->is_base_group = false;
+        props.Invalidate();
+        return rw + 1;
+      }
+    }
+
+    // split_window (homogeneous call.partition_by runs)
+    if (auto runs = PartitionWindowRuns(node->expr.target_list)) {
+      const bool bl = node->branch_local;
+      const bool sb = node->sample_barrier;
+      LE outer_tmpl = std::move(node->expr);
+      NodePtr cur = std::move(node->kids[0]);
+      for (size_t s = 0; s < runs->size(); ++s) {
+        TVec& lt = (*runs)[s].second;
+        auto lp =
+            lt[0].expression->AsWindowFunctionCallExpression().partition_by;
+        if (s + 1 == runs->size()) {
+          outer_tmpl.target_list = std::move(lt);
+          outer_tmpl.partition_by = std::move(lp);
+          cur = MakeUnaryLogicalNode(std::move(outer_tmpl), std::move(cur),
+                                     "window-split-outer:");
+        } else {
+          cur = MakeUnaryLogicalNode(LE{.operation = LO::kWindow,
+                                        .target_list = std::move(lt),
+                                        .partition_by = std::move(lp)},
+                                     std::move(cur), "window-split:");
+        }
+        cur->branch_local = cur->branch_local || bl;
+      }
+      PropagateFlags(*cur, bl, sb);
+      node = std::move(cur);
+      ++rw;
+      props.Invalidate();
+    }
+
+    // merge_adjacent_windows (non-oscillating: only merge when the combined
+    // target list would not be re-split by PartitionWindowRuns)
+    while (node->kids[0]->expr.operation == LO::kWindow &&
+           node->kids[0]->kids.size() == 1) {
+      const LE& in = node->kids[0]->expr;
+      const LE& e = node->expr;
+      if (e.sort_ascending != in.sort_ascending ||
+          e.sort_nulls_first != in.sort_nulls_first ||
+          !rg::equal(e.partition_by, in.partition_by, {}, rd::ExprText,
+                     rd::ExprText)) {
+        break;
+      }
+      StrSet outs;
+      for (const NE& t : in.target_list) {
+        if (!t.name.empty()) {
+          outs.insert(AsciiToLower(t.name));
+        }
+      }
+      if (rg::any_of(e.target_list, [&](const NE& t) {
+            return t.expression &&
+                   rg::any_of(t.expression->TouchedColumns(),
+                              [&](const Col& c) {
+                                return outs.contains(AsciiToLower(c.name));
+                              });
+          })) {
+        break;
+      }
+      TVec combined = in.target_list;
+      ReserveGeometric(combined, e.target_list.size());
+      combined.insert(combined.end(), e.target_list.begin(),
+                      e.target_list.end());
+      if (PartitionWindowRuns(combined).has_value()) {
+        break;
+      }
+      NodePtr inner = std::move(node->kids[0]);
+      node->expr.target_list = std::move(combined);
+      node->rbo_flags |=
+          (inner->rbo_flags & (kRboWindowPrefixPushed | kRboWindowHaloPushed));
+      PropagateFlags(*node, inner->branch_local, inner->sample_barrier);
+      node->kids[0] = std::move(inner->kids[0]);
+      node->is_base_group = false;
+      ++rw;
+      props.Invalidate();
+    }
+    return rw;
+  }
+
+  // no_op_window_elimination (kProjection over unused safe kWindow)
+  if (node->expr.operation == LO::kProjection &&
+      !node->expr.target_list.empty()) {
+    while (node->kids[0]->expr.operation == LO::kWindow &&
+           node->kids[0]->kids.size() == 1) {
+      const LE& win = node->kids[0]->expr;
+      if (!rg::all_of(win.target_list, [&](const NE& t) {
+            return WindowTargetSafeToDrop(m, t);
+          })) {
+        break;
+      }
+      StrSet outs;
+      for (const NE& t : win.target_list) {
+        if (!t.name.empty()) {
+          outs.insert(AsciiToLower(t.name));
+        }
+      }
+      const bool used = rg::any_of(node->expr.target_list, [&](const NE& t) {
+        return t.expression &&
+               (rd::TreeContainsWindowCall(t.expression) ||
+                rg::any_of(t.expression->TouchedColumns(), [&](const Col& c) {
+                  return c.name == "*" || outs.contains(AsciiToLower(c.name));
+                }));
+      });
+      if (used) {
+        break;
+      }
+      NodePtr wn = std::move(node->kids[0]);
+      PropagateFlags(*node, wn->branch_local, wn->sample_barrier);
+      node->kids[0] = std::move(wn->kids[0]);
+      node->is_base_group = false;
+      ++rw;
+      props.Invalidate();
+    }
+    return rw;
+  }
+
+  // limit_prefix_unordered_window & limit_prefix_ordered_window
+  if (node->expr.operation == LO::kLimit && !node->expr.with_ties &&
+      node->expr.limit_count != 0 &&
+      node->kids[0]->expr.operation == LO::kWindow &&
+      node->kids[0]->kids.size() == 1) {
+    LogicalNode& win_node = *node->kids[0];
+    size_t prefix = 0;
+    if ((win_node.rbo_flags & kRboWindowPrefixPushed) == 0 &&
+        !win_node.tag_hint.starts_with("window-prefix-window:") &&
+        !__builtin_add_overflow(node->expr.limit_count, node->expr.limit_offset,
+                                &prefix)) {
+      const auto gate = CheckWindowPrefixGate(win_node.expr);
+      LogicalNode& in_node = *win_node.kids[0];
+      if (gate && gate->stable &&
+          !in_node.tag_hint.starts_with("window-prefix-limit:") &&
+          !SubtreeHasWindow(in_node)) {
+        const bool bl = node->branch_local || win_node.branch_local;
+        if (gate->order_terms == 0) {
+          win_node.kids[0] = MakeLimitNode(std::move(win_node.kids[0]), prefix,
+                                           0, "window-prefix-limit:", bl);
+          win_node.tag_hint = "window-prefix-window:";
+          win_node.rbo_flags |= kRboWindowPrefixPushed;
+          win_node.is_base_group = false;
+          props.Invalidate();
+          return rw + 1;
+        }
+        if (in_node.expr.operation == LO::kSort && in_node.kids.size() == 1) {
+          const auto rit =
+              rg::find_if(win_node.expr.target_list,
+                          [](const NE& t) { return t.expression != nullptr; });
+          if (rit != win_node.expr.target_list.end() &&
+              SortDeliversWindowSpec(
+                  in_node.expr,
+                  rit->expression->AsWindowFunctionCallExpression())) {
+            NodePtr srt = std::move(win_node.kids[0]);
+            NodePtr tn = MakeUnaryLogicalNode(
+                MakeTopNExpr(srt->expr, prefix, 0, false),
+                std::move(srt->kids[0]), "window-prefix-limit:");
+            tn->branch_local = tn->branch_local || bl;
+            win_node.kids[0] = std::move(tn);
+            win_node.tag_hint = "window-prefix-window:";
+            win_node.rbo_flags |= kRboWindowPrefixPushed;
+            win_node.is_base_group = false;
+            props.Invalidate();
+            return rw + 1;
+          }
+        }
+      }
+    }
+    return rw;
+  }
+
+  // window_halo_topn
+  if (node->expr.operation == LO::kTopN &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_WINDOW_HALO") &&
+      !node->expr.with_ties && node->expr.limit_count != 0 &&
+      node->expr.prior_limit_offset == 0 && !node->expr.target_list.empty() &&
+      node->expr.target_list.size() == node->expr.sort_ascending.size() &&
+      node->kids[0]->expr.operation == LO::kWindow &&
+      node->kids[0]->kids.size() == 1) {
+    LogicalNode& win_node = *node->kids[0];
+    size_t end_excl = 0;
+    if ((win_node.rbo_flags &
+         (kRboWindowHaloPushed | kRboWindowPrefixPushed)) != 0 ||
+        win_node.tag_hint.starts_with("window-halo-window:") ||
+        win_node.tag_hint.starts_with("window-prefix-window:") ||
+        !win_node.expr.partition_by.empty() ||
+        win_node.expr.target_list.empty() ||
+        __builtin_add_overflow(node->expr.limit_offset, node->expr.limit_count,
+                               &end_excl)) {
+      return rw;
+    }
+    LogicalNode& in_node = *win_node.kids[0];
+    if (in_node.tag_hint.starts_with("window-halo-topn:") ||
+        SubtreeHasWindow(in_node)) {
+      return rw;
+    }
+    const StrVec& rels = in_node.relations;
+    const auto cmatch = [&](const Col& x, const Col& y) {
+      return SameColRef(x, y) ||
+             (rels.size() == 1 && (x.schema.empty() || y.schema.empty()) &&
+              (x.schema.empty() || IdentifierEquals(x.schema, rels[0])) &&
+              (y.schema.empty() || IdentifierEquals(y.schema, rels[0])) &&
+              IdentifierEquals(x.name, y.name));
+    };
+    size_t max_p = 0, max_f = 0;
+    const auto bound_ok = [&](const WindowFrameBound& fb) {
+      if (fb.type == WindowFrameBoundType::kCurrentRow) {
+        return true;
+      }
+      if (!rd::OneOf(fb.type, WindowFrameBoundType::kOffsetPreceding,
+                     WindowFrameBoundType::kOffsetFollowing)) {
+        return false;
+      }
+      const auto off = TryNonNegInt64Const(fb.offset);
+      if (!off) {
+        return false;
+      }
+      size_t& dst =
+          fb.type == WindowFrameBoundType::kOffsetPreceding ? max_p : max_f;
+      dst = std::max(dst, *off);
+      return true;
+    };
+    const LE& topn = node->expr;
+    const bool ok = rg::all_of(win_node.expr.target_list, [&](const NE& t) {
+      if (!t.expression || t.expression->Type() != TT::kWindowFunctionExp) {
+        return false;
+      }
+      const auto& call = t.expression->AsWindowFunctionCallExpression();
+      const Str fn = AsciiToUpper(call.function);
+      if (!call.partition_by.empty() || !call.has_frame ||
+          call.frame_unit != WindowFrameUnit::kRows ||
+          call.exclusion != WindowFrameExclusion::kNone || call.where_filter ||
+          !call.inner_order_by.empty() || call.inner_limit ||
+          !rd::OneOf(SV(fn), "SUM", "COUNT", "AVG", "MIN", "MAX") ||
+          call.order_by.size() != topn.target_list.size() ||
+          !rg::all_of(call.args,
+                      [&](const Expr& a) {
+                        return a && rd::SafePlannerExpression(m, a);
+                      }) ||
+          !bound_ok(call.frame_start) || !bound_ok(call.frame_end)) {
+        return false;
+      }
+      for (size_t j = 0; j < call.order_by.size(); ++j) {
+        const auto& wt = call.order_by[j];
+        const Expr& tk = topn.target_list[j].expression;
+        if (!wt.expression || !tk) {
+          return false;
+        }
+        const bool eq = (rd::IsCol(wt.expression) && rd::IsCol(tk))
+                            ? cmatch(rd::ColOf(wt.expression), rd::ColOf(tk))
+                            : wt.expression->ToString() == tk->ToString();
+        if (!eq || wt.ascending != topn.sort_ascending[j] ||
+            wt.nulls_first.value_or(wt.ascending) !=
+                rd::NullsAt(topn.sort_nulls_first, j).value_or(wt.ascending) ||
+            CollationOfExpression(wt.expression) != CollationOfExpression(tk)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    if (!ok || !rg::all_of(topn.target_list, [&](const NE& tk) {
+          return tk.expression && rd::SafePlannerExpression(m, tk.expression);
+        })) {
+      return rw;
+    }
+    const size_t lo = topn.limit_offset > max_p ? topn.limit_offset - max_p : 0;
+    size_t hi = 0;
+    if (__builtin_add_overflow(end_excl, max_f, &hi) || hi == lo) {
+      return rw;
+    }
+    // When boundary halo rows exist, require proven uniqueness of the sort
+    // keys (non-null, no explicit COLLATE override, no DOUBLE -0.0/NaN ties)
+    // so an outer TopN cannot reorder ties and promote a frame-truncated halo
+    // row into the output slice.
+    if (lo < topn.limit_offset || max_f > 0) {
+      const LP& lp = props.Get(in_node);
+      if (!lp.max_1_row) {
+        StrSet uniq_cols;
+        for (const NE& tk : topn.target_list) {
+          if (!rd::IsCol(tk.expression) ||
+              CollationOfExpression(tk.expression) != Collation::kNone) {
+            continue;
+          }
+          Col col = rd::ColOf(tk.expression);
+          if (col.schema.empty() && rels.size() == 1) {
+            col.schema = rels[0];
+          }
+          const auto ct = rd::ResolveMemoColumnType(m, col);
+          if (!ct || *ct == VT::kDouble) {
+            continue;
+          }
+          const Str cs = col.ToString();
+          if (lp.IsNotNull(cs)) {
+            uniq_cols.insert(cs);
+          }
+        }
+        if (!lp.IsUniqueOn(uniq_cols)) {
+          return rw;
+        }
+      }
+    }
+    const bool bl = node->branch_local || win_node.branch_local;
+    NodePtr ht =
+        MakeUnaryLogicalNode(MakeTopNExpr(topn, hi - lo, lo, false),
+                             std::move(win_node.kids[0]), "window-halo-topn:");
+    ht->branch_local = ht->branch_local || bl;
+    win_node.kids[0] = std::move(ht);
+    win_node.tag_hint = "window-halo-window:";
+    win_node.rbo_flags |= kRboWindowHaloPushed;
+    win_node.is_base_group = false;
+    node->expr.limit_offset = topn.limit_offset - lo;
+    node->expr.prior_limit_offset = lo;
+    node->is_base_group = false;
+    props.Invalidate();
+    return rw + 1;
+  }
+  return rw;
+}
+
+// ============================================================================
+// Pass 16: simplify_setops_unnest_cte (6 rules)
+// ============================================================================
+
+bool IsSmallConstScalarArg(const Expr& e,
+                           size_t depth = 0) {  // NOLINT(misc-no-recursion)
+  if (!e || depth > 8 || ContainsParameterSlot(e)) {
+    return false;
+  }
+  const TT t = e->Type();
+  if (t == TT::kConstantValue) {
+    return true;
+  }
+  if (t == TT::kUnaryExp || t == TT::kBinaryExp) {
+    return rg::all_of(ExpressionChildren(e), [&](const Expr& c) {
+      return IsSmallConstScalarArg(c, depth + 1);
+    });
+  }
+  return false;
+}
+
+bool GenerateSeriesWithinThreshold(const FunctionCallExpression& fn,
+                                   size_t limit) {
+  const auto& args = fn.Args();
+  if (args.size() < 2 || args.size() > 3 ||
+      !rg::all_of(args,
+                  [](const Expr& a) { return IsSmallConstScalarArg(a); })) {
+    return false;
+  }
+  std::vector<Value> vals;
+  vals.reserve(args.size());
+  for (const Expr& a : args) {
+    const StatusOr<Value> ev = a->TryEvaluate(Row(), Schema());
+    if (!ev.HasValue() || ev.Value().IsNull() ||
+        !rd::OneOf(ev.Value().type, VT::kInt64, VT::kDouble)) {
+      return false;
+    }
+    vals.push_back(ev.Value());
+  }
+  const bool all_int =
+      rg::all_of(vals, [](const Value& v) { return v.type == VT::kInt64; });
+  if (all_int) {
+    const Value step_v = vals.size() == 3 ? vals[2] : Value(int64_t{1});
+    const bool any_u =
+        rg::any_of(vals, [](const Value& v) { return v.IsUnsigned(); });
+    const auto is_neg = [](const Value& v) {
+      return !v.IsUnsigned() && v.value.int_value < 0;
+    };
+    const bool desc = is_neg(step_v);
+    if (any_u) {
+      if (is_neg(vals[0]) || is_neg(vals[1])) {
+        return false;
+      }
+      const auto s = static_cast<uint64_t>(vals[0].value.int_value);
+      const auto e = static_cast<uint64_t>(vals[1].value.int_value);
+      const auto raw_st = static_cast<uint64_t>(step_v.value.int_value);
+      if (raw_st == 0) {
+        return false;
+      }
+      const uint64_t abs_st = desc ? (uint64_t{0} - raw_st) : raw_st;
+      if (desc ? (s < e) : (e < s)) {
+        return true;
+      }
+      const uint64_t diff = desc ? (s - e) : (e - s);
+      return diff / abs_st < limit;
+    }
+    const int64_t s = vals[0].value.int_value;
+    const int64_t e = vals[1].value.int_value;
+    const int64_t st = step_v.value.int_value;
+    if (st == 0) {
+      return false;
+    }
+    if (desc ? (s < e) : (e < s)) {
+      return true;
+    }
+    const uint64_t diff =
+        desc ? (static_cast<uint64_t>(s) - static_cast<uint64_t>(e))
+             : (static_cast<uint64_t>(e) - static_cast<uint64_t>(s));
+    const uint64_t abs_st = desc ? (uint64_t{0} - static_cast<uint64_t>(st))
+                                 : static_cast<uint64_t>(st);
+    return diff / abs_st < limit;
+  }
+  const auto as_dbl = [](const Value& v) -> double {
+    if (v.type == VT::kDouble) {
+      return v.value.double_value;
+    }
+    return v.IsUnsigned()
+               ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+               : static_cast<double>(v.value.int_value);
+  };
+  const double s = as_dbl(vals[0]);
+  const double e = as_dbl(vals[1]);
+  const double st = vals.size() == 3 ? as_dbl(vals[2]) : 1.0;
+  if (!std::isfinite(s) || !std::isfinite(e) || !std::isfinite(st) ||
+      st == 0.0) {
+    return false;
+  }
+  if ((st > 0.0 && e < s) || (st < 0.0 && s < e)) {
+    return true;
+  }
+  const long double span =
+      std::fabsl(static_cast<long double>(e) - static_cast<long double>(s));
+  const long double abs_st = std::fabsl(static_cast<long double>(st));
+  return std::isfinite(span) && abs_st > 0.0L &&
+         (span / abs_st) < static_cast<long double>(limit);
+}
+
+size_t SimplifySetopsUnnestCteRec(
+    NodePtr& node, bool sample_safe) {  // NOLINT(misc-no-recursion)
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += SimplifySetopsUnnestCteRec(kid, sample_safe);
+  }
+  const LO op = node->expr.operation;
+
+  // union_all_merge
+  if (op == LO::kUnionAll && node->kids.size() >= 2 &&
+      rg::any_of(node->kids, [](const NodePtr& k) {
+        return k->expr.operation == LO::kUnionAll;
+      })) {
+    std::vector<NodePtr> flat;
+    for (auto& k : node->kids) {
+      if (k->expr.operation == LO::kUnionAll) {
+        for (auto& gk : k->kids) {
+          flat.push_back(std::move(gk));
+        }
+      } else {
+        flat.push_back(std::move(k));
+      }
+    }
+    node->kids = std::move(flat);
+    node->is_base_group = false;
+    ++rw;
+  }
+
+  // setop_empty_simplification + setop_empty_identity
+  if (!sample_safe && IsSetOp(node->expr.operation) && node->kids.size() >= 2) {
+    const LO sop = node->expr.operation;
+    const auto is_empty = [](const NodePtr& k) {
+      return k->expr.operation == LO::kEmpty;
+    };
+    if (rd::OneOf(sop, LO::kIntersect, LO::kIntersectAll)) {
+      if (rg::any_of(node->kids, is_empty)) {
+        node = MakeEmpty(std::move(node));
+        return rw + 1;
+      }
+    } else if (rd::OneOf(sop, LO::kExcept, LO::kExceptAll)) {
+      if (is_empty(node->kids.front())) {
+        node = MakeEmpty(std::move(node));
+        return rw + 1;
+      }
+      // Drop only empty RHS branches so A EXCEPT B EXCEPT EMPTY becomes
+      // A EXCEPT B rather than discarding B.
+      StrVec srels = node->kids.front()->relations;
+      size_t keep_cnt = 1;
+      for (size_t i = 1; i < node->kids.size(); ++i) {
+        if (!is_empty(node->kids[i])) {
+          ++keep_cnt;
+          srels = rd::UnionRels(srels, node->kids[i]->relations);
+        }
+      }
+      if (keep_cnt < node->kids.size() && srels == node->relations) {
+        std::vector<NodePtr> surv;
+        surv.reserve(keep_cnt);
+        surv.push_back(std::move(node->kids.front()));
+        for (size_t i = 1; i < node->kids.size(); ++i) {
+          if (!is_empty(node->kids[i])) {
+            surv.push_back(std::move(node->kids[i]));
+          }
+        }
+        const bool bl = node->branch_local;
+        const bool sb = node->sample_barrier;
+        if (surv.size() == 1) {
+          node = sop == LO::kExceptAll
+                     ? std::move(surv[0])
+                     : MakeUnaryLogicalNode(LE{.operation = LO::kDistinct},
+                                            std::move(surv[0]),
+                                            "setop-empty-distinct");
+          PropagateFlags(*node, bl, sb);
+        } else {
+          node->kids = std::move(surv);
+          node->is_base_group = false;
+        }
+        return rw + 1;
+      }
+    } else if (rd::OneOf(sop, LO::kUnion, LO::kUnionAll) &&
+               rg::any_of(node->kids, is_empty)) {
+      StrVec srels;
+      size_t keep_cnt = 0;
+      for (const auto& k : node->kids) {
+        if (!is_empty(k)) {
+          ++keep_cnt;
+          srels = rd::UnionRels(srels, k->relations);
+        }
+      }
+      if (keep_cnt == 0) {
+        node = MakeEmpty(std::move(node));
+        return rw + 1;
+      }
+      if (srels == node->relations) {
+        std::vector<NodePtr> surv;
+        surv.reserve(keep_cnt);
+        for (auto& k : node->kids) {
+          if (!is_empty(k)) {
+            surv.push_back(std::move(k));
+          }
+        }
+        const bool bl = node->branch_local;
+        const bool sb = node->sample_barrier;
+        if (surv.size() == 1) {
+          node = sop == LO::kUnionAll
+                     ? std::move(surv[0])
+                     : MakeUnaryLogicalNode(LE{.operation = LO::kDistinct},
+                                            std::move(surv[0]),
+                                            "setop-empty-distinct");
+          PropagateFlags(*node, bl, sb);
+          return rw + 1;
+        }
+        if (sop == LO::kUnionAll) {
+          node->kids = std::move(surv);
+          node->is_base_group = false;
+          ++rw;
+        } else {
+          NodePtr ua = MakeLogicalNode(
+              LE{.operation = LO::kUnionAll,
+                 .output_schema = std::move(node->expr.output_schema)},
+              std::move(surv), node->relations, "setop-empty-union-all:");
+          node = MakeUnaryLogicalNode(LE{.operation = LO::kDistinct},
+                                      std::move(ua), "setop-empty-distinct");
+          PropagateFlags(*node, bl, sb);
+          return rw + 1;
+        }
+      }
+    }
+  }
+
+  // values_fold_into_union
+  if (node->expr.operation == LO::kUnionAll && node->kids.size() >= 2 &&
+      rg::all_of(node->kids, [](const NodePtr& k) {
+        return k->expr.operation == LO::kValues;
+      })) {
+    std::vector<Row> folded;
+    folded.reserve(node->kids.size());
+    Schema fsch = node->kids[0]->expr.output_schema;
+    const size_t w = fsch.ColumnCount();
+    bool ok = true;
+    for (const NodePtr& k : node->kids) {
+      const auto& rows = k->expr.ValuesRows();
+      if (k->expr.output_schema.ColumnCount() != w || rows.size() != 1) {
+        ok = false;
+        break;
+      }
+      for (size_t c = 0; c < w; ++c) {
+        const Value* vp = c < rows[0].Count() ? &rows[0][c] : nullptr;
+        if (!rd::ValuesColumnCompatible(k->expr.output_schema.GetColumn(c),
+                                        fsch.GetColumn(c), vp)) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        break;
+      }
+      folded.push_back(rows[0]);
+    }
+    if (ok) {
+      node->expr.operation = LO::kValues;
+      node->expr.shared_values.reset();
+      node->expr.values = std::move(folded);
+      node->expr.output_schema = std::move(fsch);
+      node->kids.clear();
+      node->is_base_group = false;
+      return rw + 1;
+    }
+  }
+
+  // constant_unnest_to_values
+  if (node->expr.operation == LO::kUnnest && node->kids.size() == 1 &&
+      node->expr.join_type == 0 &&
+      node->kids[0]->expr.operation == LO::kDummyScan &&
+      rd::HasPred(node->expr) &&
+      !ContainsParameterSlot(*node->expr.predicate)) {
+    const Expr& pred = *node->expr.predicate;
+    const TT pt = pred->Type();
+    bool ok_shape = false;
+    if (pt == TT::kConstantValue) {
+      ok_shape = true;
+    } else if (pt == TT::kFunctionCallExp &&
+               IdentifierEquals("GENERATE_SERIES",
+                                pred->AsFunctionCallExpression().FuncName())) {
+      // Bound output cardinality and require pure constant scalar args BEFORE
+      // TryEvaluate to prevent plan-time OOM or freezing volatile calls.
+      ok_shape = GenerateSeriesWithinThreshold(pred->AsFunctionCallExpression(),
+                                               kConstantUnnestValuesThreshold);
+    } else if (pt == TT::kArrayExp) {
+      const auto kids = ExpressionChildren(pred);
+      ok_shape = kids.size() <= kConstantUnnestValuesThreshold &&
+                 rg::all_of(kids, rd::IsConst);
+    }
+    if (ok_shape) {
+      const StatusOr<Value> eval = pred->TryEvaluate(Row(), Schema());
+      if (eval.HasValue() && eval.Value().IsArray() &&
+          eval.Value().ArrayElements().size() <=
+              kConstantUnnestValuesThreshold &&
+          rg::none_of(eval.Value().ArrayElements(),
+                      [](const Value& v) { return v.IsArray(); })) {
+        const auto& elems = eval.Value().ArrayElements();
+        const bool with_off = !node->expr.offset_alias.empty();
+        const Str rel = node->expr.unnest_alias.empty()
+                            ? "unnest"
+                            : node->expr.unnest_alias;
+        Schema sec = node->expr.output_schema;
+        bool schema_ok = false;
+        if (sec.ColumnCount() == (with_off ? 2U : 1U)) {
+          schema_ok = true;
+          for (size_t i = 0; i < sec.ColumnCount(); ++i) {
+            if (!IdentifierEquals(sec.GetColumn(i).Name().schema, rel)) {
+              schema_ok = false;
+              break;
+            }
+          }
+        } else if (sec.ColumnCount() == 0) {
+          const auto it =
+              rg::find_if(elems, [](const Value& v) { return !v.IsNull(); });
+          std::vector<Column> cols{
+              Column(Col(rel, rel), it != elems.end() ? it->type : VT::kNull)};
+          if (with_off) {
+            cols.emplace_back(Col(rel, node->expr.offset_alias), VT::kInt64);
+          }
+          sec = Schema(rel, std::move(cols));
+          schema_ok = true;
+        }
+        if (schema_ok) {
+          std::vector<Row> folded;
+          folded.reserve(elems.size());
+          for (size_t i = 0; i < elems.size(); ++i) {
+            folded.emplace_back(
+                with_off ? Row({elems[i], Value(static_cast<int64_t>(i))})
+                         : Row({elems[i]}));
+          }
+          node->expr = LE{.operation = LO::kValues,
+                          .values = std::move(folded),
+                          .output_schema = std::move(sec)};
+          node->kids.clear();
+          node->is_base_group = false;
+          return rw + 1;
+        }
+      }
+    }
+  }
+
+  // recursive_termination_predicate_pushdown
+  if (node->expr.operation == LO::kSelection && node->kids.size() == 1 &&
+      rd::HasPred(node->expr) &&
+      !ContainsParameterSlot(*node->expr.predicate) &&
+      node->kids[0]->expr.operation == LO::kRecursiveCte &&
+      node->kids[0]->kids.empty() && node->kids[0]->expr.depth_spec) {
+    const LE& cte = node->kids[0]->expr;
+    const RecursiveDepthSpec& spec = *cte.depth_spec;
+    int64_t lo = spec.lower, hi = spec.upper;
+    bool narrowed = false;
+    const bool ok =
+        rg::all_of(SplitConjuncts(*node->expr.predicate), [&](const Expr& c) {
+          if (!c || c->Type() != TT::kBinaryExp) {
+            return false;
+          }
+          const auto& bin = c->AsBinaryExpression();
+          const bool l = rd::IsCol(bin.Left()) && rd::IsConst(bin.Right());
+          const bool r =
+              !l && rd::IsCol(bin.Right()) && rd::IsConst(bin.Left());
+          if (!l && !r) {
+            return false;
+          }
+          const Col& col = rd::ColOf(l ? bin.Left() : bin.Right());
+          const Value& val = rd::ValOf(l ? bin.Right() : bin.Left());
+          const BO bop = l ? bin.Op() : rd::MirrorCmp(bin.Op());
+          if (!rd::IsRangeCmp(bop) ||
+              !IdentifierEquals(col.name, spec.column) ||
+              (!col.schema.empty() &&
+               !IdentifierEquals(col.schema, cte.cte_name)) ||
+              val.IsNull() || val.type != VT::kInt64 || val.IsUnsigned()) {
+            return false;
+          }
+          const bool is_lt = rd::OneOf(bop, BO::kLessThan, BO::kLessThanEquals);
+          const bool strict = rd::OneOf(bop, BO::kLessThan, BO::kGreaterThan);
+          const int64_t n = val.value.int_value;
+          const int64_t lim = is_lt ? std::numeric_limits<int64_t>::min()
+                                    : std::numeric_limits<int64_t>::max();
+          if (strict && n == lim) {
+            return false;
+          }
+          const int64_t b = strict ? (is_lt ? n - 1 : n + 1) : n;
+          if (is_lt ? (b < hi) : (b > lo)) {
+            (is_lt ? hi : lo) = b;
+            narrowed = true;
+          }
+          return true;
+        });
+    if (ok && narrowed && lo <= hi) {
+      const bool bl = node->branch_local;
+      const bool sb = node->sample_barrier;
+      NodePtr cn = std::move(node->kids[0]);
+      cn->expr.depth_spec =
+          RecursiveDepthSpec{.column = spec.column, .lower = lo, .upper = hi};
+      cn->is_base_group = false;
+      PropagateFlags(*cn, bl, sb);
+      node = std::move(cn);
+      return rw + 1;
+    }
+  }
+  return rw;
+}
+
+}  // namespace
+
+const std::vector<std::string>& DefaultLogicalRboPassNames() {
+  static const std::vector<std::string> kNames = {
+      "apply_decorrelate",
+      "simplify_selections_and_joins",
+      "outer_join_reduce_tree",
+      "outer_to_anti",
+      "push_filter_through_ops",
+      "push_filter_to_scan",
+      "tree_equivalence_propagate",
+      "simplify_projections",
+      "simplify_aggregates",
+      "eliminate_redundant_distinct",
+      "simplify_sorts_and_limits",
+      "push_limit_topn_through_proj",
+      "push_limit_topn_through_union_all",
+      "push_limit_topn_through_join",
+      "simplify_and_schedule_windows",
+      "simplify_setops_unnest_cte",
+  };
+  return kNames;
+}
+
+PassManager<LogicalTree> BuildLogicalTreePassManager(
+    const RboOptions& options) {
+  PassManager<LogicalTree> pm;
+  pm.SetVerifier(&VerifyLogicalTree);
+  const bool sample_safe = options.sample_safe;
+  const auto add = [&](const char* name, PassManager<LogicalTree>::PassFn fn) {
+    if (!options.disabled_passes.contains(name)) {
+      pm.AddPass(name, std::move(fn));
+    }
+  };
+  add("apply_decorrelate", [](LogicalTree& t) -> StatusOr<size_t> {
+    return ApplyDecorrelateRec(t.root);
+  });
+  add("simplify_selections_and_joins",
+      [sample_safe](LogicalTree& t) -> StatusOr<size_t> {
+        return SimplifySelAndJoinsRec(ContextMemo(t), t.root, sample_safe);
+      });
+  add("outer_join_reduce_tree", [](LogicalTree& t) -> StatusOr<size_t> {
+    return OuterJoinReduceRec(ContextMemo(t), t.root);
+  });
+  add("outer_to_anti", [](LogicalTree& t) -> StatusOr<size_t> {
+    const Memo& m = ContextMemo(t);
+    PropCache props(t, m);
+    std::vector<AntiAncestor> ancestors;
+    return OuterToAntiRec(m, props, t.root, ancestors);
+  });
+  add("push_filter_through_ops", [](LogicalTree& t) -> StatusOr<size_t> {
+    return PushFilterThroughOpsRec(ContextMemo(t), t.root);
+  });
+  add("push_filter_to_scan", [](LogicalTree& t) -> StatusOr<size_t> {
+    return PushFilterToScanRec(ContextMemo(t), t.root);
+  });
+  add("tree_equivalence_propagate", [](LogicalTree& t) -> StatusOr<size_t> {
+    const Memo& m = ContextMemo(t);
+    PropCache props(t, m);
+    return TreeEquivPropRec(m, props, t.root);
+  });
+  add("simplify_projections", [](LogicalTree& t) -> StatusOr<size_t> {
+    return SimplifyProjectionsRec(ContextMemo(t), t.root);
+  });
+  add("simplify_aggregates", [](LogicalTree& t) -> StatusOr<size_t> {
+    const Memo& m = ContextMemo(t);
+    PropCache props(t, m);
+    return SimplifyAggregatesRec(m, props, t.root);
+  });
+  add("eliminate_redundant_distinct", [](LogicalTree& t) -> StatusOr<size_t> {
+    const Memo& m = ContextMemo(t);
+    PropCache props(t, m);
+    return ElimRedundantDistinctRec(m, props, t.root);
+  });
+  add("simplify_sorts_and_limits", [](LogicalTree& t) -> StatusOr<size_t> {
+    return SimplifySortsAndLimitsRec(t.root);
+  });
+  add("push_limit_topn_through_proj", [](LogicalTree& t) -> StatusOr<size_t> {
+    return PushLimitTopNThroughProjRec(ContextMemo(t), t.root);
+  });
+  add("push_limit_topn_through_union_all",
+      [](LogicalTree& t) -> StatusOr<size_t> {
+        return PushLimitTopNThroughUnionAllRec(ContextMemo(t), t.root);
+      });
+  add("push_limit_topn_through_join",
+      [sample_safe](LogicalTree& t) -> StatusOr<size_t> {
+        const Memo& m = ContextMemo(t);
+        PropCache props(t, m);
+        return PushLimitTopNThroughJoinRec(m, props, t.root, sample_safe);
+      });
+  add("simplify_and_schedule_windows", [](LogicalTree& t) -> StatusOr<size_t> {
+    const Memo& m = ContextMemo(t);
+    PropCache props(t, m);
+    return SimplifyWindowsRec(m, props, t.root);
+  });
+  add("simplify_setops_unnest_cte",
+      [sample_safe](LogicalTree& t) -> StatusOr<size_t> {
+        return SimplifySetopsUnnestCteRec(t.root, sample_safe);
+      });
+  return pm;
+}
+
+StatusOr<std::vector<PassStats>> NormalizeLogicalTree(
+    LogicalTree& tree, const RboOptions& options) {
+  const PassManager<LogicalTree> pm = BuildLogicalTreePassManager(options);
+  return pm.Run(tree, options.max_rounds);
+}
+
+StatusOr<NormalizedMemoRoot> NormalizeMemoRoot(
+    cascades::Memo& memo, cascades::GroupId root, const RboOptions& options,
+    bool allow_strengthen_base_scans) {
+  ASSIGN_OR_RETURN(LogicalTree, tree, ExportLogicalTreeFromMemo(memo, root));
+  tree.allow_strengthen_base_scans = allow_strengthen_base_scans;
+  ASSIGN_OR_RETURN(std::vector<PassStats>, stats,
+                   NormalizeLogicalTree(tree, options));
+  size_t total = 0;
+  for (const PassStats& ps : stats) {
+    total += ps.rewrites;
+  }
+  NormalizedMemoRoot out;
+  out.root = root;
+  out.total_rewrites = total;
+  out.stats = std::move(stats);
+  if (total > 0) {
+    ASSIGN_OR_RETURN(cascades::GroupId, imported,
+                     ImportLogicalTreeIntoMemo(tree, memo));
+    out.root = imported;
+  }
+  return out;
+}
+
+}  // namespace tinylamb::normalize
