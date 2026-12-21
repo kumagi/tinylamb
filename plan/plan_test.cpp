@@ -3009,4 +3009,24 @@ TEST_F(PlanTest, WaveE2DefaultBudgetPoolFallbackAndFloor) {
   EXPECT_GE(b_huge, size_t{256} << 10);
 }
 
+TEST_F(PlanTest, ProductPlanBuildLeftIncludesFixedRowHeader) {
+  Schema narrow("l", {Column("k", ValueType::kInt64)});
+  Schema wide("r",
+              {Column("k", ValueType::kInt64), Column("a", ValueType::kInt64),
+               Column("b", ValueType::kInt64)});
+  // 4 narrow rows: 4 * (16 + 8) = 96B > 2 wide rows: 2 * (16 + 24) = 80B.
+  auto left = std::make_shared<ValuesPlan>(
+      narrow,
+      std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                       Row({Value(int64_t{3})}), Row({Value(int64_t{4})})});
+  auto right = std::make_shared<ValuesPlan>(
+      wide,
+      std::vector<Row>{
+          Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{20})}),
+          Row({Value(int64_t{2}), Value(int64_t{30}), Value(int64_t{40})})});
+  ProductPlan join(left, {ColumnName("l", "k")}, right, {ColumnName("r", "k")},
+                   HashJoinMode::kInMemory, JoinKind::kInner);
+  EXPECT_FALSE(join.BuildLeft());
+}
+
 }  // namespace tinylamb

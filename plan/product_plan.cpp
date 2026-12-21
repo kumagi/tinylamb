@@ -985,7 +985,10 @@ bool ProductPlan::BuildLeft() const noexcept {
   auto estimated_row_bytes = [](const Plan& side) -> size_t {
     const Schema& sc = side->GetSchema();
     const TableStatistics& st = side->GetStats();
-    size_t bytes = 0;
+    // Match EstimateSchemaRowBytes' 16-byte fixed row/hash-entry header so
+    // tiny narrow build sides do not look artificially smaller than fewer
+    // wider rows.
+    size_t bytes = 16;
     for (size_t i = 0; i < sc.ColumnCount(); ++i) {
       if (i < st.Columns() && st.Column(i).AvgWidthBytes() > 0.0) {
         bytes = SatAdd(bytes,
