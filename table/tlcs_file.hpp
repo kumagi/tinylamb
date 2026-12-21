@@ -355,7 +355,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     return resident_store_;
   }
   [[nodiscard]] std::string_view SerializedColumnStats() const noexcept {
-    return serialized_column_stats_;
+    return serialized_column_stats_ != nullptr
+               ? std::string_view(*serialized_column_stats_)
+               : std::string_view{};
   }
   [[nodiscard]] bool HasColumnSynopses() const noexcept {
     return has_col_synopses_;
@@ -650,7 +652,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // DecodeBlockColumnsWithOptions never calls GetEnv/PhysicalMemoryBytes.
   bool stream_cache_disabled_from_env_{false};
   std::optional<uint64_t> stream_cache_env_bytes_;
-  std::string serialized_column_stats_;
+  std::shared_ptr<const std::string> serialized_column_stats_;
   uint64_t stats_file_offset_{0};
   uint64_t stats_file_size_{0};
   std::vector<ColumnSynopsis> col_synopses_;

@@ -3212,9 +3212,8 @@ struct TlcsFile::Helper {
 
   static void InitReclaimAndMmap(const std::shared_ptr<TlcsFile>& f,
                                  const Schema* expected_schema) {
-    const size_t meta_est = sizeof(TlcsFile) +
-                            (f->dir_groups_.size() * sizeof(DirGroupMeta)) +
-                            f->serialized_column_stats_.size();
+    const size_t meta_est =
+        sizeof(TlcsFile) + (f->dir_groups_.size() * sizeof(DirGroupMeta));
     if (Budget::Global().TryReserve(MemoryPoolKind::kColumnar, meta_est,
                                     true)) {
       f->meta_reserved_bytes_ = meta_est;
@@ -5138,8 +5137,7 @@ std::shared_ptr<const LSTableBlockLayout> TlcsFile::BuildBlockLayout(
   const size_t est =
       sizeof(LSTableBlockLayout) +
       (block_count_ *
-       (sizeof(page_id_t) + (sizeof(uint32_t) * 2) + sizeof(uint8_t))) +
-      serialized_column_stats_.size();
+       (sizeof(page_id_t) + (sizeof(uint32_t) * 2) + sizeof(uint8_t)));
   auto charge =
       std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
   if (!charge->TryAdd(est, true)) {
@@ -5158,7 +5156,7 @@ std::shared_ptr<const LSTableBlockLayout> TlcsFile::BuildBlockLayout(
   layout->has_unsigned_column =
       std::ranges::any_of(col_unsigned_, [](uint8_t u) { return u != 0; });
   layout->owned_column_stats = serialized_column_stats_;
-  layout->serialized_column_stats = layout->owned_column_stats;
+  layout->serialized_column_stats = SerializedColumnStats();
   layout->memory_charge = std::move(charge);
   layout->block_row_counts.reserve(block_count_);
   for (const auto& g : groups) {
@@ -5607,8 +5605,7 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
   }
   uint64_t est =
       sizeof(LSTableStore) +
-      (block_count_ * (sizeof(page_id_t) + sizeof(LSTablePageBlock))) +
-      serialized_column_stats_.size();
+      (block_count_ * (sizeof(page_id_t) + sizeof(LSTablePageBlock)));
   std::vector<ColumnDecodePlan> plans(column_count_);
   for (slot_t c : cols) {
     if (c >= column_count_) {
@@ -5636,7 +5633,7 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
   store->is_persistent_tlcs = true;
   store->backing_mmap = mmap;
   store->owned_column_stats = serialized_column_stats_;
-  store->serialized_column_stats = store->owned_column_stats;
+  store->serialized_column_stats = SerializedColumnStats();
   store->has_unsigned_column =
       std::ranges::any_of(col_unsigned_, [](uint8_t u) { return u != 0; });
   store->dictionaries = dicts_;
@@ -5840,8 +5837,39 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
               "tlcs corrupt stats size"));
   f->stats_file_offset_ = ph.dir_off + pos;
   f->stats_file_size_ = stats_sz;
-  f->serialized_column_stats_.assign(
-      reinterpret_cast<const char*>(dir.data() + pos), stats_sz);
+  if (stats_sz > 0) {
+    // Keep the single kColumnar reservation tied to the shared stats buffer so
+    // LSTableBlockLayout / LSTableStore share it with zero copy and zero
+    // double-charge, even when outliving the parent TlcsFile.
+    struct ChargedStatsBlob {
+      std::string bytes;
+      size_t reserved{0};
+      bool emergency{false};
+      ChargedStatsBlob(const char* data, size_t len) : bytes(data, len) {
+        if (Budget::Global().TryReserve(MemoryPoolKind::kColumnar, len, true)) {
+          reserved = len;
+        } else if (Budget::Global().ReserveEmergency(MemoryPoolKind::kColumnar,
+                                                     len)) {
+          reserved = len;
+          emergency = true;
+        }
+      }
+      ~ChargedStatsBlob() {
+        if (reserved > 0) {
+          if (emergency) {
+            Budget::Global().ReleaseEmergency(MemoryPoolKind::kColumnar,
+                                              reserved);
+          } else {
+            Budget::Global().Release(MemoryPoolKind::kColumnar, reserved);
+          }
+        }
+      }
+    };
+    auto holder = std::make_shared<ChargedStatsBlob>(
+        reinterpret_cast<const char*>(dir.data() + pos), stats_sz);
+    f->serialized_column_stats_ =
+        std::shared_ptr<const std::string>(holder, &holder->bytes);
+  }
   pos += stats_sz;
 
   f->col_synopses_.resize(f->column_count_);

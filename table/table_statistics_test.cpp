@@ -2185,8 +2185,17 @@ TEST_F(TableStatisticsTest,
           tbl.GetSchema(), nullptr, LSTableStore::kBuildByteLimit);
     }
     ASSERT_NE(resident, nullptr);
+    ASSERT_NE(resident->owned_column_stats, nullptr);
     EXPECT_EQ(resident->serialized_column_stats.data(),
-              resident->owned_column_stats.data());
+              resident->owned_column_stats->data());
+    EXPECT_EQ(resident->serialized_column_stats.data(),
+              tlcs->SerializedColumnStats().data());
+    const auto layout =
+        tlcs->BuildBlockLayout(tbl.GetSchema(), tlcs->LayoutGeneration());
+    ASSERT_NE(layout, nullptr);
+    EXPECT_EQ(layout->owned_column_stats, resident->owned_column_stats);
+    EXPECT_EQ(layout->serialized_column_stats.data(),
+              tlcs->SerializedColumnStats().data());
     tlcs.reset();
     tbl.SetBackingTLCSStore(nullptr);
     ASSERT_SUCCESS(ctx.PreCommit());

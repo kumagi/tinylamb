@@ -2574,6 +2574,7 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
   store->lstable_schema = layout->lstable_schema;
   store->has_unsigned_column = layout->has_unsigned_column;
   store->is_persistent_tlcs = layout->is_persistent_tlcs;
+  store->owned_column_stats = layout->owned_column_stats;
   store->serialized_column_stats = layout->serialized_column_stats;
   store->backing_mmap = layout->backing_mmap;
   if (!store->backing_mmap) {

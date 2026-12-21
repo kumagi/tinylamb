@@ -603,7 +603,7 @@ struct LSTableBlockLayout {
   std::vector<uint32_t> flat_page_to_block;
   std::unordered_map<page_id_t, size_t> page_to_block;
   std::shared_ptr<const platform::MemoryMap> backing_mmap;
-  std::string owned_column_stats;
+  std::shared_ptr<const std::string> owned_column_stats;
   std::string_view serialized_column_stats;
   std::shared_ptr<ProcessMemoryCharge> memory_charge;
 };
@@ -764,9 +764,9 @@ struct LSTableStore {
   bool is_persistent_tlcs{false};
   std::shared_ptr<const platform::MemoryMap> backing_mmap;
   std::shared_ptr<ProcessMemoryCharge> memory_charge;
-  // Owned backing for `serialized_column_stats` when built directly from a
-  // TlcsFile; assembled views borrow `layout_owner->owned_column_stats`.
-  std::string owned_column_stats;
+  // Shared immutable backing (and single kColumnar charge) for
+  // `serialized_column_stats`, shared with TlcsFile and LSTableBlockLayout.
+  std::shared_ptr<const std::string> owned_column_stats;
   std::string_view serialized_column_stats;
   bool is_block_lazy{false};
 
