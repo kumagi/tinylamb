@@ -33,7 +33,9 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/log_message.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
+#include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
@@ -2985,6 +2987,26 @@ TEST_F(PlanTest, WaveE1SearchReviewRuleAndIndexFixes) {
     EXPECT_TRUE(std::isfinite(mj_nan[0].local_cost));
     ASSERT_SUCCESS(ctx.Abort());
   }
+}
+
+TEST_F(PlanTest, WaveE2DefaultBudgetPoolFallbackAndFloor) {
+  const auto& pb = ProcessMemoryBudget::Global();
+  const size_t ov = pb.OpMemoryOverrideBytes();
+  const size_t qlim = QueryMemoryBudget::Global().Limit();
+  const size_t b1 = cascades::DefaultPlannerOperatorMemoryBudgetBytes(1);
+  const size_t b4 = cascades::DefaultPlannerOperatorMemoryBudgetBytes(4);
+  const size_t b_huge =
+      cascades::DefaultPlannerOperatorMemoryBudgetBytes(100000000);
+
+  if (!pb.AlwaysSpillEnabled() && ov == 0 && qlim == 0) {
+    const size_t coord = QueryMemoryCoordinator::Global().MaxGrantFromEnv();
+    const size_t pool =
+        coord > 0 ? coord : pb.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+    const size_t expected_base = pool > 0 ? pool : (size_t{64} << 20);
+    EXPECT_EQ(b1, std::max<size_t>(size_t{256} << 10, expected_base));
+    EXPECT_EQ(b4, std::max<size_t>(size_t{256} << 10, expected_base / 4));
+  }
+  EXPECT_GE(b_huge, size_t{256} << 10);
 }
 
 }  // namespace tinylamb

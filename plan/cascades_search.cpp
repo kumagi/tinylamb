@@ -2638,7 +2638,12 @@ size_t DefaultPlannerOperatorMemoryBudgetBytes(
   if (qlim > 0) {
     return std::max<size_t>(size_t{256} << 10, qlim / ops);
   }
-  return std::max<size_t>(size_t{256} << 10, (size_t{64} << 20) / ops);
+  const size_t coord_lim = QueryMemoryCoordinator::Global().MaxGrantFromEnv();
+  const size_t pool_lim =
+      coord_lim > 0 ? coord_lim
+                    : pb.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  const size_t base_lim = pool_lim > 0 ? pool_lim : (size_t{64} << 20);
+  return std::max<size_t>(size_t{256} << 10, base_lim / ops);
 }
 
 const RuleContext& RuleContext::Empty() {

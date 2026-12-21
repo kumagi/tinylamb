@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "common/log_message.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
@@ -3963,15 +3964,24 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
              (input_query.distinct_ ? 1U : 0U));
   rctx.query_memory_budget_bytes = opts.query_memory_budget_bytes;
   rctx.concurrent_blocking_ops = blocking_ops;
-  rctx.operator_memory_budget_bytes =
-      opts.operator_memory_budget_bytes > 0
-          ? opts.operator_memory_budget_bytes
-          : (opts.query_memory_budget_bytes > 0
-                 ? std::max<size_t>(
-                       size_t{256} << 10,
-                       opts.query_memory_budget_bytes / blocking_ops)
-                 : cascades::DefaultPlannerOperatorMemoryBudgetBytes(
-                       blocking_ops));
+  if (opts.operator_memory_budget_bytes > 0) {
+    rctx.operator_memory_budget_bytes = opts.operator_memory_budget_bytes;
+  } else if (opts.query_memory_budget_bytes > 0) {
+    const auto& pb = ProcessMemoryBudget::Global();
+    const size_t ov = pb.OpMemoryOverrideBytes();
+    const size_t split = std::max<size_t>(
+        size_t{256} << 10, opts.query_memory_budget_bytes / blocking_ops);
+    if (pb.AlwaysSpillEnabled()) {
+      constexpr size_t kSpill = size_t{256} << 10;
+      rctx.operator_memory_budget_bytes =
+          ov > 0 ? std::min({ov, kSpill, split}) : std::min(kSpill, split);
+    } else {
+      rctx.operator_memory_budget_bytes = ov > 0 ? std::min(ov, split) : split;
+    }
+  } else {
+    rctx.operator_memory_budget_bytes =
+        cascades::DefaultPlannerOperatorMemoryBudgetBytes(blocking_ops);
+  }
   rctx.effective_dop = opts.effective_dop;
   rctx.cardinality_oracle = opts.cardinality_oracle;
   rctx.ce_feedback = opts.ce_feedback;
