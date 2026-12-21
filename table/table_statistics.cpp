@@ -4605,12 +4605,11 @@ Value CompactSampleCell(const Value& v, bool is_vector, bool* truncated_out) {
     return Value{};
   }
   CompactResult cr = CompactValueWithInfo(v, kMaxRowSampleCellBytes);
-  if (cr.omitted) {
+  if (cr.omitted || cr.truncated) {
+    // Columns marked in truncated_col_mask are declined by both sample
+    // evaluation and FD detection; elide their bytes to keep samples compact.
     *truncated_out = true;
     return Value{};
-  }
-  if (cr.truncated) {
-    *truncated_out = true;
   }
   return std::move(cr.value);
 }
@@ -4653,6 +4652,35 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
     return nullptr;
   }
   const size_t max_single_row = kMaxRowSampleChunkBytes - header_bytes;
+  // Elide remaining shorter cells in any column whose truncation bit is set so
+  // unreadable columns neither bloat TLSTSMP8/TLCSST08 nor squeeze out rows of
+  // non-truncated columns under the 1 MiB budget.
+  auto is_trunc = [&](size_t c) noexcept {
+    const size_t byte = c >> 3U;
+    return byte < truncated_mask.size() &&
+           (truncated_mask[byte] & static_cast<uint8_t>(1U << (c & 7U))) != 0;
+  };
+  size_t trunc_cols = 0;
+  for (size_t c = 0; c < col_count; ++c) {
+    if (is_trunc(c)) {
+      ++trunc_cols;
+    }
+  }
+  if (trunc_cols == col_count) {
+    return nullptr;
+  }
+  if (trunc_cols > 0) {
+    for (Row& r : rows) {
+      if (r.Count() != col_count) {
+        return nullptr;
+      }
+      for (size_t c = 0; c < col_count; ++c) {
+        if (is_trunc(c) && !r.values_[c].IsNull()) {
+          r.values_[c] = Value{};
+        }
+      }
+    }
+  }
   std::vector<size_t> row_bytes;
   row_bytes.reserve(rows.size());
   std::string scratch;
@@ -7024,24 +7052,15 @@ void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
     return;
   }
   if (impl_->pending_sample_active) {
-    if (impl_->is_vector_col[col]) {
+    if (impl_->is_vector_col[col] || val.size() > kMaxRowSampleCellBytes) {
       MarkMaskBit(&impl_->row_sample_trunc_mask, col);
       impl_->pending_sample_cells[col] = Value{};
     } else {
       const bool is_bytes = impl_->types[col] == ValueType::kBytes;
-      const bool trunc = val.size() > kMaxRowSampleCellBytes;
-      const std::string_view prefix =
-          trunc ? val.substr(0, is_bytes ? kMaxRowSampleCellBytes
-                                         : Utf8SafePrefixLength(
-                                               val, kMaxRowSampleCellBytes))
-                : val;
-      Value cell = is_bytes ? Value::Bytes(std::string(prefix))
-                            : Value(std::string(prefix));
+      Value cell =
+          is_bytes ? Value::Bytes(std::string(val)) : Value(std::string(val));
       if (!is_bytes && impl_->collations[col] != 0) {
         cell.SetCollation(impl_->collations[col]);
-      }
-      if (trunc) {
-        MarkMaskBit(&impl_->row_sample_trunc_mask, col);
       }
       impl_->pending_sample_cells[col] = std::move(cell);
     }

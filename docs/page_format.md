@@ -205,7 +205,10 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   `== ceil(column_count / 8)`), `truncated_col_mask` (`u8[mask_bytes]`, unused
   high bits must be 0), followed by `chunk_rows * column_count`
   `Encoder`-serialized `Value` cells (preserving per-`Value` tags; each cell
-  must be `NULL` or match the column's `ValueType`). Each chunk is `<= 256 KiB`
+  must be `NULL` or match the column's `ValueType`; cells of columns marked in
+  `truncated_col_mask` are elided as `NULL` at finalization because sample
+  evaluation and FD detection skip those columns, and all-truncated samples are
+  omitted). Each chunk is `<= 256 KiB`
   and total sample bytes are `<= 1 MiB` across at most 8 chunks.
 - **Embedded `.tlcs` directory stats (`TLCSST08`, `0x544C435353543038`)**:
   self-versioned inside `serialized_column_stats` (`TlcsFile::kFormatVersion`
