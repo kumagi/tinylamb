@@ -609,6 +609,62 @@ theorem total_map_demand {α β : Type} (rows : List α) (project : α → β)
       ((rows.take (off + lim)).map project).drop off := by
   rw [List.take_drop, List.map_take]
 
+/-- R7 may truncate a shared, ordered input at the maximum finite demand
+when every reader is accounted for. A reader requests a prefix of the
+same occurrence sequence, so duplicate values and short inputs are valid. -/
+theorem shared_prefix_demand {α : Type} (rows : List α) (demands : List Nat)
+    {need : Nat} (reader : need ∈ demands) :
+    (rows.take (demands.max (List.ne_nil_of_mem reader))).take need =
+      rows.take need := by
+  rw [List.take_take, Nat.min_eq_left (List.le_max_of_mem reader)]
+
+/-- Each reader includes its own OFFSET in its finite demand before the
+maximum is computed. The common input has already applied its own OFFSET. -/
+theorem shared_slice_demand {α : Type} (rows : List α) (demands : List Nat)
+    (off lim : Nat) (reader : off + lim ∈ demands) :
+    ((rows.take (demands.max (List.ne_nil_of_mem reader))).drop off).take lim =
+      (rows.drop off).take lim := by
+  rw [List.take_drop, shared_prefix_demand rows demands reader, List.take_drop]
+
+/-- A smaller cap loses a row for the larger reader on any input long
+enough to exceed the cap. Thus a minimum or first-reader cap is unsafe. -/
+theorem smaller_shared_demand_counterexample {α : Type} (rows : List α)
+    {small large : Nat} (lt : small < large) (enough : small < rows.length) :
+    (rows.take small).take large ≠ rows.take large := by
+  intro eq
+  have lengths := congrArg List.length eq
+  simp only [List.length_take] at lengths
+  omega
+
+/-- R7 on UNION ALL in fixed input order. Each input can contribute at
+most the requested prefix, including empty inputs and repeated rows.
+This assumes plain concatenation, with no interleaving or deduplication. -/
+theorem union_all_prefix_demand {α : Type} (inputs : List (List α)) (need : Nat) :
+    ((inputs.map (List.take need)).flatten).take need = inputs.flatten.take need := by
+  induction inputs with
+  | nil => rfl
+  | cons head rest ih =>
+    have tail := congrArg (List.take (need - head.length)) ih
+    simp only [List.take_take, Nat.min_eq_left (Nat.sub_le need head.length)] at tail
+    simp only [List.map_cons, List.flatten_cons, List.take_append, List.take_take,
+      Nat.min_self, List.length_take]
+    rw [show need - min need head.length = need - head.length by omega, tail]
+
+/-- Apply OFFSET once after concatenation. Every input retains the full
+OFFSET + LIMIT prefix, since all preceding inputs might be empty. -/
+theorem union_all_slice_demand {α : Type} (inputs : List (List α)) (off lim : Nat) :
+    (((inputs.map (List.take (off + lim))).flatten).drop off).take lim =
+      (inputs.flatten.drop off).take lim := by
+  rw [List.take_drop, union_all_prefix_demand, List.take_drop]
+
+/-- UNION DISTINCT may need a value beyond the retained duplicates even
+when only two distinct outputs are requested. -/
+theorem union_distinct_demand_counterexample :
+    let inputs : List (List Nat) := [[1, 1, 2], [1]]
+    (inputs.map (List.take 2)).flatten.eraseDups.take 2 ≠
+      inputs.flatten.eraseDups.take 2 := by
+  decide
+
 /-- Checking only the retained rows can suppress a projection error. -/
 theorem partial_map_counterexample :
     let check := fun n : Nat => if n == 0 then none else some n

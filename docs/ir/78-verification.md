@@ -108,6 +108,10 @@
 
 [discharged_filter_demand](../../lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean) は、ソート済みの各行で全条件が成立するなら、フィルタ後の OFFSET と LIMIT が、先頭の OFFSET + LIMIT 行から OFFSET 行を除いた結果に等しいことを示す。`residual_demand_counterexample` は先頭行が残余条件で除外される反例。条件の評価を省略してよいことは R3 側で検査する。[HighProgramTest](../../executor/high_ir_test.cpp) の `SortDemandPreservesBothOffsetsAcrossSpill` と `SortDemandStopsAtResidualAfterDuplicateRemoval` で、ソート両側の重複述語、二つのオフセット、強制退避と残余条件を検査する。さらに同じテスト群の `RewiringSortInputInvalidatesPredicateAndPrefixProofs` は、ソート入力が先行フィルタを迂回するように辺を張り替える。全削除・一部削除の両方で元の述語が復元され、古い上限が消えること、明示的な述語の置換が失われないことを検査する。
 
+[shared_prefix_demand と shared_slice_demand](../../lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean) は、全読者が同じ順序の列を読み、各読者の OFFSET + LIMIT が要求一覧に含まれるとき、最大の要求まで残せば全読者の結果が変わらないことを示す。`smaller_shared_demand_counterexample` は小さい側で切ると行が失われる例を一般化した。[SharedSortNeedsEveryReadersPrefixAndRestoresOnEdit](../../executor/high_ir_test.cpp) は利用者の順序の入れ替えと、編集後に全件を要求する辺が増えたときの再解析を検査する。
+
+[union_all_prefix_demand と union_all_slice_demand](../../lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean) は、任意個の入力を順に連結するとき、各入力を同じ必要件数まで切っても全体の接頭辞が変わらないことを示す。`union_distinct_demand_counterexample` は重複排除への拡張を否定する。[ConcatSortDemandKeepsOffsetsAndRejectsOtherSets](../../executor/high_ir_test.cpp) は枝と連結後の OFFSET、後続入力からの実出力、重複排除・整列マージ・異なる列型での停止を検査する。
+
 ### G2 の先行検証　集合演算と結合の行数
 
 [RowBounds](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) では、入力列の連結の長さ、出現数の最小値と減算、重複除去、各同値類または左行の上限を合計するときの単調性を証明する。SQL の同値類の構成と各結合の出力契約は前提に置く。[HighProgramTest](../../executor/high_ir_test.cpp) の `SetBoundsCountEdgesAndKeepEstimatesSeparate` と `OnlyNonExpandingJoinsInheritLeftRowBound` で、共有辺、推定値、未知の入力、空集合、合計の桁あふれ、入力を複製し得る結合を区別する。

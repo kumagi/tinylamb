@@ -9415,6 +9415,106 @@ TEST(HighProgramTest, SortDemandStopsAtUnsafeConsumersAndTies) {
   check("shared");
 }
 
+TEST(HighProgramTest, SharedSortNeedsEveryReadersPrefixAndRestoresOnEdit) {
+  const auto sorted = ImportHigh(std::make_shared<SortPlan>(
+      Input("t"), std::vector<SortKey>{{.expression = ColumnValueExp("t.x"),
+                                        .ascending = true,
+                                        .nulls_first = false}}));
+  ASSERT_SUCCESS(sorted.GetStatus());
+  ASSERT_EQ(sorted.Instructions().size(), 2U);
+  HighProgram::Tail code(sorted.Instructions().begin(),
+                         sorted.Instructions().end());
+  for (size_t offset : {0U, 2U}) {
+    LambOp slice;
+    slice.op = HighOp::kSlice;
+    slice.schema = code[1].schema;
+    slice.attrs = LambSlice{1, offset};
+    slice.inputs = {{1, {}, {}}};
+    code.push_back(std::move(slice));
+  }
+  LambOp both;
+  both.op = HighOp::kSet;
+  both.schema = code[1].schema;
+  both.attrs.emplace<LambSet>().operation = SetOperationKind::kUnionAll;
+  both.inputs = {{2, {}, {}}, {3, {}, {}}};
+  code.push_back(std::move(both));
+
+  for (bool reverse : {false, true}) {
+    if (reverse) std::swap(code[2].attrs, code[3].attrs);
+    const HighProgram bounded(code);
+    ASSERT_SUCCESS(bounded.GetStatus());
+    auto nodes = bounded.Instructions();
+    ASSERT_TRUE(nodes[1].TopN()) << bounded.Explain();
+    EXPECT_EQ(nodes[1].TopN()->limit, 3U);
+    EXPECT_EQ(bounded.Cardinality(4).upper_bound, 2U);
+    EXPECT_EQ(bounded.Explain().find("R7=stop(shared)"), std::string::npos);
+
+    LambEditor edit(HighProgram::Tail(nodes.begin(), nodes.end()));
+    ASSERT_SUCCESS(edit.ReplaceOperand({4, 1}, 1));
+    const auto restored = std::move(edit).Finish();
+    ASSERT_SUCCESS(restored.GetStatus());
+    EXPECT_TRUE(restored.Instructions()[1].Ordering());
+    EXPECT_NE(restored.Explain().find("R7=stop(shared)"), std::string::npos);
+    EXPECT_EQ(restored.Cardinality(4).upper_bound, 4U);
+  }
+}
+
+TEST(HighProgramTest, ConcatSortDemandKeepsOffsetsAndRejectsOtherSets) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("concat_prefix_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  auto sorted = [](const char* name, const char* key) {
+    return std::make_shared<SortPlan>(
+        Input(name), std::vector<SortKey>{{.expression = ColumnValueExp(key),
+                                           .ascending = false,
+                                           .nulls_first = false}});
+  };
+  auto first = sorted("a", "a.x"), second = sorted("b", "b.x");
+  auto left = std::make_shared<LimitPlan>(first, 1, 1);
+  auto plan = [&](SetOperationKind op) {
+    auto both =
+        std::make_shared<SetOperationPlan>(std::vector<Plan>{left, second}, op);
+    return std::make_shared<LimitPlan>(both, 2, 1);
+  };
+  const auto concat = plan(SetOperationKind::kUnionAll);
+  const auto high = ImportHigh(concat);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto* a = FindInstruction(high, first.get());
+  const auto* b = FindInstruction(high, second.get());
+  ASSERT_TRUE(a && a->TopN()) << high.Explain();
+  ASSERT_TRUE(b && b->TopN()) << high.Explain();
+  EXPECT_EQ(a->TopN()->limit, 2U);
+  EXPECT_EQ(b->TopN()->limit, 3U);
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(concat, tx));
+  DataChunk batch;
+  std::vector<int64_t> values;
+  while (exec->NextBatch(&batch, 1))
+    values.push_back(batch.RowAt(0)[2].value.int_value);
+  ASSERT_SUCCESS(exec->GetStatus());
+  EXPECT_EQ(values, std::vector<int64_t>({9, 7}));
+
+  auto check = [](const HighProgram& other) {
+    ASSERT_SUCCESS(other.GetStatus());
+    EXPECT_NE(other.Explain().find("R7=stop(barrier)"), std::string::npos);
+    EXPECT_EQ(other.Cardinality(other.Output().producer).upper_bound, 2U);
+  };
+  check(ImportHigh(plan(SetOperationKind::kUnion)));
+  auto code = high.Instructions();
+  HighProgram::Tail changed(code.begin(), code.end());
+  auto& set = changed[changed.size() - 2];
+  auto& keys = std::get<LambSet>(set.attrs).keys;
+  keys.push_back({{}, false, false, Collation::kBinary, 2});
+  check(HighProgram(changed));
+  keys.clear();
+  set.schema = changed.back().schema = Schema(
+      "c", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64),
+            Column("x", ValueType::kDouble)});
+  check(HighProgram(changed));
+}
+
 TEST(HighProgramTest, EstimatedZeroAndTiesDoNotProveCardinality) {
   HighProgram::Tail nodes(3);
   nodes[0].op = HighOp::kDelta;

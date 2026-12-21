@@ -2589,6 +2589,26 @@ bool TotalMap(const LambOp& map, const Schema& source) {
     return TotalMapColumn(col.expression, source);
   });
 }
+
+// Only plain concatenation preserves both column domains and occurrence
+// order. A merge or a coercion can inspect rows beyond a requested prefix.
+bool CanForwardConcatDemand(const LambOp& node, std::span<const LambOp> code) {
+  const auto* set = node.Set();
+  if (!set || set->operation != SetOperationKind::kUnionAll ||
+      !node.OrderKeys().empty())
+    return false;
+  for (const auto& edge : node.inputs) {
+    const auto& src = code[edge.producer].schema;
+    if (src.ColumnCount() != node.schema.ColumnCount()) return false;
+    for (size_t i = 0; i < src.ColumnCount(); ++i) {
+      const auto& col = src.GetColumn(i);
+      if (!high_detail::SameSetDomain(col, node.schema.GetColumn(i)) ||
+          src.Offset(col.Name()) != static_cast<int>(i))
+        return false;
+    }
+  }
+  return true;
+}
 }  // namespace
 
 bool LambOp::RetainMapOutput(size_t slot, const Schema& input) const {
@@ -2619,7 +2639,19 @@ void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) {
   for (size_t i = nodes_.size(); i-- > 0;) {
     auto& node = nodes_[i];
     node.prefix_stop = Stop::kNone;
-    size_t need = demand.empty() ? kMaxSizeT : demand[i];
+    // A consumer forwards the same prefix to every operand. All users
+    // have been visited by now, including repeated uses by one UNION ALL.
+    const auto users = Users(i);
+    size_t need = kMaxSizeT;
+    if (!demand.empty() && !users.empty()) {
+      need = 0;
+      for (auto use : users) need = std::max(need, demand[use.user]);
+      if (need == kMaxSizeT && users.size() > 1) {
+        for (auto use : users)
+          if (demand[use.user] != kMaxSizeT)
+            nodes_[use.user].prefix_stop = Stop::kShared;
+      }
+    }
     if (node.op == HighOp::kSlice)
       need = std::min(need, node.Bounds().limit.value_or(kMaxSizeT));
     if (need == kMaxSizeT) continue;
@@ -2629,6 +2661,17 @@ void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) {
     }
     if (!node.regions.empty()) {
       node.prefix_stop = Stop::kRegion;
+      continue;
+    }
+    if (node.op == HighOp::kSet) {
+      if (!CanForwardConcatDemand(node, nodes_)) {
+        node.prefix_stop = Stop::kBarrier;
+        continue;
+      }
+      // Never subtract estimated rows of earlier inputs. A short or empty
+      // branch can leave the entire request for any subsequent branch.
+      if (demand.empty()) demand.resize(nodes_.size(), kMaxSizeT);
+      demand[i] = need;
       continue;
     }
     if (node.inputs.size() != 1) {
@@ -2681,12 +2724,8 @@ void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) {
       node.prefix_stop = Stop::kBarrier;
       continue;
     }
-    if (Users(src).size() != 1) {
-      node.prefix_stop = Stop::kShared;
-      continue;
-    }
     if (demand.empty()) demand.resize(nodes_.size(), kMaxSizeT);
-    demand[src] = need;
+    demand[i] = need;
   }
 }
 
@@ -3359,29 +3398,14 @@ void HighProgram::Propagate(LambOp& node) {
       read_all(node.Window()->spec->outputs);
       return;
     }
-    case HighOp::kSet: {
-      if (node.Set()->operation != SetOperationKind::kUnionAll ||
-          !node.OrderKeys().empty())
+    case HighOp::kSet:
+      if (!CanForwardConcatDemand(node, nodes_) ||
+          std::ranges::any_of(node.inputs, [&](const auto& edge) {
+            return edge.required.size() != node.live.size();
+          }))
         break;
-      for (const auto& edge : node.inputs) {
-        const auto& src = nodes_[edge.producer].schema;
-        if (edge.required.size() != node.live.size()) {
-          for (auto& input : node.inputs) All(input.required);
-          return;
-        }
-        for (size_t i = 0; i < node.live.size(); ++i) {
-          const auto& col = src.GetColumn(i);
-          const auto& target = node.schema.GetColumn(i);
-          if (!high_detail::SameSetDomain(col, target) ||
-              src.Offset(col.Name()) != static_cast<int>(i)) {
-            for (auto& input : node.inputs) All(input.required);
-            return;
-          }
-        }
-      }
       for (auto& edge : node.inputs) edge.required = node.live;
       return;
-    }
     case HighOp::kReduce: {
       const auto& spec = *node.ReduceSpec();
       read_all(spec.groups);
