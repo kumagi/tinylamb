@@ -2053,6 +2053,66 @@ E R_StartsWithToLike(const E& expr) {
   }
   return Bin(in, BO::kLike, Lit(Value(std::string(prefix) + "%")));
 }
+E R_LeftOrSubstrPrefixToLike(const E& expr) {
+  const auto& bin = AsBin(expr);
+  if (bin.Op() != BO::kEquals) {
+    return {};
+  }
+  const E* fn_side = nullptr;
+  const E* lit_side = nullptr;
+  if (HasType(bin.Left(), TT::kFunctionCallExp) && IsConst(bin.Right())) {
+    fn_side = &bin.Left();
+    lit_side = &bin.Right();
+  } else if (HasType(bin.Right(), TT::kFunctionCallExp) &&
+             IsConst(bin.Left())) {
+    fn_side = &bin.Right();
+    lit_side = &bin.Left();
+  } else {
+    return {};
+  }
+  const auto& fn = AsFn(*fn_side);
+  const std::string low = AsciiToLower(fn.FuncName());
+  const E* in_ptr = nullptr;
+  const E* len_ptr = nullptr;
+  if (low == "left" && fn.Args().size() == 2) {
+    in_ptr = &fn.Args()[0];
+    len_ptr = &fn.Args()[1];
+  } else if ((low == "substr" || low == "substring") && fn.Args().size() == 3 &&
+             IsConst(fn.Args()[1]) && CVal(fn.Args()[1]).type == VT::kInt64 &&
+             !CVal(fn.Args()[1]).IsUnsigned() &&
+             CVal(fn.Args()[1]).value.int_value == 1) {
+    in_ptr = &fn.Args()[0];
+    len_ptr = &fn.Args()[2];
+  } else {
+    return {};
+  }
+  if (!*in_ptr || !IsConst(*len_ptr) || CVal(*len_ptr).type != VT::kInt64 ||
+      CVal(*len_ptr).IsUnsigned() || CVal(*len_ptr).value.int_value <= 0) {
+    return {};
+  }
+  const Value& pat = CVal(*lit_side);
+  const E& in = *in_ptr;
+  if (pat.IsNull() || pat.type != VT::kVarChar || !IsPlainStr(in) ||
+      pat.IsCaseInsensitive() ||
+      (ActS() != nullptr
+           ? CollationOfExpression(in, *ActS())
+           : CollationOfExpression(in)) == Collation::kCaseInsensitive ||
+      (IsConst(in) && CVal(in).IsCaseInsensitive())) {
+    return {};
+  }
+  const std::string_view prefix = pat.value.varchar_value;
+  if (prefix.empty() ||
+      prefix.size() != static_cast<size_t>(CVal(*len_ptr).value.int_value) ||
+      HasLikeWildcard(prefix) || HasLikeEscape(prefix)) {
+    return {};
+  }
+  for (const char ch : prefix) {
+    if (static_cast<unsigned char>(ch) >= 0x80) {
+      return {};
+    }
+  }
+  return Bin(in, BO::kLike, Lit(Value(std::string(prefix) + "%")));
+}
 E R_DetCse(const E& expr) {
   if (HasType(expr, TT::kFunctionCallExp)) {
     const auto& fn = AsFn(expr);
@@ -2454,6 +2514,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("is_distinct_from_simplify", ab(), R_IsDistinctSimplify);
     a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
     a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
+    a1("left_or_substr_prefix_to_like", ab(), R_LeftOrSubstrPrefixToLike);
     a1("deterministic_function_cse", Any(), R_DetCse);
     a1("abs_of_abs", fn(), R_AbsAbs);
     a1("canonicalize_boolean", ab(), R_CanonBool);

@@ -1998,4 +1998,29 @@ TEST_F(TableStatisticsTest,
   EXPECT_NEAR(stats.EstimateSelectivity(sc, pred), 0.01, 0.002);
 }
 
+TEST_F(TableStatisticsTest,
+       LcpStrippedVarCharInterpolationHandlesSharedPrefix) {
+  const std::vector<HistogramBucket> buckets{HistogramBucket{
+      .lower = Value(std::string("2024-01-01 00:00:00")),
+      .upper = Value(std::string("2024-01-31 00:00:00")),
+      .count = 3100,
+      .distinct = 31,
+  }};
+  const ColumnStats cs = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 3100, 0, 31, buckets, {}, {}, {}, 1.0);
+
+  // Without LCP stripping, the first 8 bytes "2024-01-" are identical so
+  // EstimateRange would fall back to 0.5 * 3100 = 1550.
+  const double early = cs.EstimateRange(
+      std::nullopt, false, Value(std::string("2024-01-04 00:00:00")), false);
+  const double late = cs.EstimateRange(
+      std::nullopt, false, Value(std::string("2024-01-28 00:00:00")), false);
+
+  EXPECT_GT(early, 0.0);
+  EXPECT_LT(early, 200.0);
+  EXPECT_GT(late, 2000.0);
+  EXPECT_LT(late, 3100.0);
+  EXPECT_LT(early, late);
+}
+
 }  // namespace tinylamb

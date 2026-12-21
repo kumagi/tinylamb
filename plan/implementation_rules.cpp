@@ -759,14 +759,20 @@ std::optional<Alt> BuildMultiIndexCovering(const Table& tbl, const TS& st,
   };
   rg::stable_sort(chosen, {}, rrows);
   const double crows = std::max(1.0, ToD(st.Rows()) * fsel);
-  const double access = std::max(1.0, crows * ToD(chosen.size()));
+  double access = 0.0;
+  for (const BitmapIndexRange& r : chosen) {
+    access += std::max(1.0, rrows(r));
+  }
+  access = std::max(access, crows * ToD(chosen.size()));
   Plan cov = make_shared<MultiIndexCoveringScanPlan>(
       tbl, st, std::move(chosen), scan_pred, RowEstimate(crows),
       RowEstimate(access + crows));
   cov = RenameToRelation(RemoveIdentityProjection(std::move(cov), fb_sel), rel,
                          sc.Name());
+  const double sort_merge = access * std::log2(std::max(2.0, access)) * 0.05;
   const double cost =
-      std::max(1.0, (access * 0.25 + crows * 0.25) * kCoveringIndexCostFactor);
+      std::max(1.0, (access * 0.25 + sort_merge + crows * 0.25) *
+                        kCoveringIndexCostFactor);
   return MkAlt(std::move(cov), cost, crows);
 }
 
@@ -1076,11 +1082,13 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       p = fin(std::move(p), true);
       const size_t acc = p->AccessRowCount();
       const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
-      double cost = (has_rng && acc > 0)
-                        ? ToD(acc) * (cov ? 1.0 : rpen * heap_fetch)
-                        : std::min(std::max(1.0, ToD(acc)),
-                                   EqualityPrefixRows(st, idx, eq_vals));
-      cost *= cov ? kCoveringIndexCostFactor : 1.0;
+      double cost =
+          (has_rng && acc > 0)
+              ? ToD(acc) * (cov ? 1.0 : rpen * heap_fetch)
+              : std::max(1.0, std::min(std::max(1.0, ToD(acc)),
+                                       EqualityPrefixRows(st, idx, eq_vals))) *
+                    (cov ? 1.0 : heap_fetch);
+      cost = std::max(1.0, cost * (cov ? kCoveringIndexCostFactor : 1.0));
       const double rows = ToD(p->GetStats().Rows());
       push(std::move(p), cost, rows);
     }

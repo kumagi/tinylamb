@@ -4447,6 +4447,35 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
   const Expression ndf_self_rw = val_rewriter.Rewrite(ndf_self);
   ASSERT_EQ(ndf_self_rw->Type(), TypeTag::kConstantValue);
   EXPECT_EQ(ndf_self_rw->AsConstantValue().GetValue(), Value(int64_t{1}));
+
+  // LEFT(s, 3) = 'abc' and SUBSTR(s, 1, 3) = 'abc' -> s LIKE 'abc%'.
+  const Expression left_eq = BinaryExpressionExp(
+      FunctionCallExp("left", {col_s, ConstantValueExp(Value(int64_t{3}))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value(std::string("abc"))));
+  const Expression left_rw = rewriter.Rewrite(left_eq);
+  ASSERT_EQ(left_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(left_rw->AsBinaryExpression().Op(), BinaryOperation::kLike);
+  EXPECT_EQ(left_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
+            Value(std::string("abc%")));
+
+  const Expression substr_eq = BinaryExpressionExp(
+      ConstantValueExp(Value(std::string("xyz"))), BinaryOperation::kEquals,
+      FunctionCallExp("substr", {col_s, ConstantValueExp(Value(int64_t{1})),
+                                 ConstantValueExp(Value(int64_t{3}))}));
+  const Expression substr_rw = rewriter.Rewrite(substr_eq);
+  ASSERT_EQ(substr_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(substr_rw->AsBinaryExpression().Op(), BinaryOperation::kLike);
+  EXPECT_EQ(
+      substr_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
+      Value(std::string("xyz%")));
+
+  // Length mismatch or wildcard literal must not rewrite.
+  const Expression bad_len = BinaryExpressionExp(
+      FunctionCallExp("left", {col_s, ConstantValueExp(Value(int64_t{4}))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value(std::string("abc"))));
+  const Expression bad_len_rw = rewriter.Rewrite(bad_len);
+  ASSERT_EQ(bad_len_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(bad_len_rw->AsBinaryExpression().Op(), BinaryOperation::kEquals);
 }
 
 }  // namespace tinylamb
