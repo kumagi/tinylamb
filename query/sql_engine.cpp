@@ -672,10 +672,11 @@ struct SqlEngine::PrecomputedTemplateArg {
 
 class CeFeedbackObserverExecutor final : public ExecutorBase {
  public:
-  CeFeedbackObserverExecutor(Executor inner, feedback::CeFeedbackCache* cache,
+  CeFeedbackObserverExecutor(Executor inner,
+                             std::shared_ptr<feedback::CeFeedbackCache> cache,
                              feedback::FeedbackKey key, double estimated_rows)
       : inner_(std::move(inner)),
-        cache_(cache),
+        cache_(std::move(cache)),
         key_(key),
         estimated_rows_(estimated_rows) {}
 
@@ -695,6 +696,9 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
   void Dump(std::ostream& o, int indent) const override {
     inner_->Dump(o, indent);
   }
+  void Explain(std::ostream& o, int indent) const override {
+    inner_->Explain(o, indent);
+  }
   [[nodiscard]] ExecutorBase* Inner() const noexcept { return inner_.get(); }
 
  private:
@@ -708,7 +712,7 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
   }
 
   Executor inner_;
-  feedback::CeFeedbackCache* cache_{nullptr};
+  std::shared_ptr<feedback::CeFeedbackCache> cache_;
   feedback::FeedbackKey key_{};
   double estimated_rows_{0.0};
   size_t observed_rows_{0};
@@ -3495,19 +3499,6 @@ StatusOr<Executor> SqlEngine::Prepare(TxnCtx& ctx, string_view sql) {
 StatusOr<Executor> SqlEngine::PrepareParameterized(
     TxnCtx& ctx, string_view sql_with_dollar_params,
     const vector<Value>& parameters) {
-  auto wrap_dml = [&](StatusOr<Executor> res) -> StatusOr<Executor> {
-    if (res.HasValue() && database_ != nullptr && !last_dml_table_.empty() &&
-        last_statement_type_.has_value() &&
-        (*last_statement_type_ == StatementType::kInsert ||
-         *last_statement_type_ == StatementType::kUpdate ||
-         *last_statement_type_ == StatementType::kDelete ||
-         *last_statement_type_ == StatementType::kMerge)) {
-      return Executor(make_shared<DmlFreshnessTrackerExecutor>(
-          std::move(res.Value()), database_, &ctx,
-          AsciiToLower(last_dml_table_)));
-    }
-    return res;
-  };
   ResetPrepareMeta(last_error_, last_dml_table_, last_parse_input_offset_,
                    last_parse_failure_retryable_, last_statement_type_,
                    last_query_is_literal_constant_, result_column_names_,
@@ -3526,7 +3517,7 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
                       .templatable = true},
         .bind_parsed_literals = rebind};
     on_ready();
-    return wrap_dml(PrepareImpl(ctx, parse_sql, /*begin_timer=*/true, &arg));
+    return PrepareImpl(ctx, parse_sql, /*begin_timer=*/true, &arg);
   };
   const string types_sig = ParamTypesSignature(parameters);
   auto& spec_cache = ThreadParameterizedSpecCache();
@@ -3544,8 +3535,7 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
     expanded.templatable = false;
   }
   if (!expanded.templatable) {
-    return wrap_dml(
-        PrepareImpl(ctx, expanded.expanded_sql, /*begin_timer=*/true));
+    return PrepareImpl(ctx, expanded.expanded_sql, /*begin_timer=*/true);
   }
   AppendTemplateFingerprintSuffixes(
       expanded.parse_sql, true, for_update_wait_mode_, &expanded.fingerprint);
@@ -5394,7 +5384,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   OptimizerOptions core_opt_options = OptimizerOptions::Default();
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
-  core_opt_options.ce_feedback = &ce_feedback_;
+  core_opt_options.ce_feedback = ce_feedback_.get();
   optional<StatusOr<Plan>> cached_core_plan;
   const auto optimize_core_once = [&]() -> const StatusOr<Plan>& {
     if (!cached_core_plan.has_value()) {
@@ -10221,7 +10211,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   // Clustered order is a revocable proof; never cache plans that rely on it.
   OptimizerOptions opt_options = OptimizerOptions::Default();
   opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
-  opt_options.ce_feedback = &ce_feedback_;
+  opt_options.ce_feedback = ce_feedback_.get();
   StatusOr<Plan> plan_or = Optimizer::Optimize(query, ctx, opt_options);
   if (!plan_or.HasValue()) {
     WarnOnUnexpectedOptimizerFailure(plan_or.GetStatus(),
@@ -10363,7 +10353,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   if (pending_ce_feedback_.has_value() && executor) {
     executor = make_shared<CeFeedbackObserverExecutor>(
-        std::move(executor), &ce_feedback_, pending_ce_feedback_->key,
+        std::move(executor), ce_feedback_, pending_ce_feedback_->key,
         pending_ce_feedback_->estimated_rows);
     pending_ce_feedback_.reset();
   }

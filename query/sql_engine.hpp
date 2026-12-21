@@ -115,10 +115,10 @@ class SqlEngine {
   static void SetThreadRuntimeProfiling(bool enabled);
   [[nodiscard]] static SqlRuntimeStats ThreadRuntimeStats();
   [[nodiscard]] feedback::CeFeedbackCache& CeFeedback() noexcept {
-    return ce_feedback_;
+    return *ce_feedback_;
   }
   [[nodiscard]] const feedback::CeFeedbackCache& CeFeedback() const noexcept {
-    return ce_feedback_;
+    return *ce_feedback_;
   }
   [[nodiscard]] const std::string& LastError() const { return last_error_; }
   [[nodiscard]] std::optional<size_t> LastParseInputOffset() const {
@@ -358,7 +358,8 @@ class SqlEngine {
 
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
   std::vector<SharedGroupingCore> shared_grouping_cores_;
-  feedback::CeFeedbackCache ce_feedback_{512};
+  std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_ =
+      std::make_shared<feedback::CeFeedbackCache>(512);
   std::optional<PendingCeFeedback> pending_ce_feedback_;
 
   static auto TieStmtState(SqlEngine& e) {
