@@ -4426,6 +4426,27 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
   const Expression val_rw = val_rewriter.Rewrite(like_all);
   ASSERT_EQ(val_rw->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(val_rw->AsBinaryExpression().Op(), BinaryOperation::kLike);
+
+  // IS [NOT] DISTINCT FROM NULL -> IS [NOT] NULL; x IS NOT DISTINCT FROM x
+  // -> 1.
+  const Expression col_s = ColumnValueExp(ColumnName("t", "s"));
+  const Expression ndf_null = BinaryExpressionExp(
+      col_s, BinaryOperation::kIsNotDistinctFrom, ConstantValueExp(Value()));
+  const Expression ndf_rw = val_rewriter.Rewrite(ndf_null);
+  ASSERT_EQ(ndf_rw->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(ndf_rw->AsUnaryExpression().Op(), UnaryOperation::kIsNull);
+
+  const Expression df_null = BinaryExpressionExp(
+      ConstantValueExp(Value()), BinaryOperation::kIsDistinctFrom, col_s);
+  const Expression df_rw = val_rewriter.Rewrite(df_null);
+  ASSERT_EQ(df_rw->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(df_rw->AsUnaryExpression().Op(), UnaryOperation::kIsNotNull);
+
+  const Expression ndf_self =
+      BinaryExpressionExp(col_s, BinaryOperation::kIsNotDistinctFrom, col_s);
+  const Expression ndf_self_rw = val_rewriter.Rewrite(ndf_self);
+  ASSERT_EQ(ndf_self_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_EQ(ndf_self_rw->AsConstantValue().GetValue(), Value(int64_t{1}));
 }
 
 }  // namespace tinylamb
