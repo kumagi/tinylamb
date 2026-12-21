@@ -77,11 +77,21 @@ TEST_F(LateMaterializationQueryTest,
     RunSql(setup, *database_,
            "INSERT INTO lm_fact (k, fact_value) VALUES " + values + ";");
   }
-  RunSql(setup, *database_,
-         "INSERT INTO lm_dim (k, a, b, c, d, e, f) VALUES (1, 10, 20, "
-         "30, 40, 50, 60), (2, 11, 21, 31, 41, 51, 61), (3, 12, 22, "
-         "32, 42, 52, 62), (4, 13, 23, 33, 43, 53, 63), (NULL, 99, 99, "
-         "99, 99, 99, 99);");
+  {
+    // Add non-matching wide payload rows so selective index probing + heap
+    // re-reads genuinely beat full-scanning lm_dim for HashJoin.
+    std::string dim_values =
+        "(1, 10, 20, 30, 40, 50, 60), (2, 11, 21, 31, 41, 51, 61), "
+        "(3, 12, 22, 32, 42, 52, 62), (4, 13, 23, 33, 43, 53, 63), "
+        "(NULL, 99, 99, 99, 99, 99, 99)";
+    for (int64_t k = 100; k < 300; ++k) {
+      dim_values += ", (" + std::to_string(k) + ", " + std::to_string(k) +
+                    ", 2, 3, 4, 5, 6)";
+    }
+    RunSql(
+        setup, *database_,
+        "INSERT INTO lm_dim (k, a, b, c, d, e, f) VALUES " + dim_values + ";");
+  }
   ASSERT_SUCCESS(database_->CreateIndex(
       setup, "lm_dim",
       IndexSchema("lm_dim_k", {0}, {}, IndexMode::kNonUnique)));

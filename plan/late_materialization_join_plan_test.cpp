@@ -89,6 +89,15 @@ class LateMaterializationPlanTest : public ::testing::Test {
                                                   Value(60 + i)}))
                          .GetStatus());
     }
+    // Add non-matching wide payload rows so selective index probing + heap
+    // re-reads genuinely beat full-scanning LMPRight for HashJoin.
+    for (int64_t k = 100; k < 300; ++k) {
+      ASSERT_SUCCESS(
+          right
+              .Insert(setup.txn_, Row({Value(k), Value(k), Value(2), Value(3),
+                                       Value(4), Value(5), Value(6)}))
+              .GetStatus());
+    }
     ASSERT_SUCCESS(database_->CreateIndex(
         setup, "LMPRight",
         IndexSchema("lmp_right_k", {0}, {}, IndexMode::kNonUnique)));
