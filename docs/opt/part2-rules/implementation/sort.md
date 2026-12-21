@@ -38,7 +38,7 @@ graph TD
 適用判定（guard）は以下の整合性を確認します。
 1. **単一入力**: 子ノード数が厳密に 1 であること。
 2. **キーと方向ベクトルの整合**: ソート対象属性配列（`target_list`）と昇順・降順指定フラグ配列（`sort_ascending`）の要素数が完全に一致していること。
-3. **バッファ容量境界**: 推定行数に対する `SortStrategyForRows` が `kBuffered` の場合のみ適用します。容量を超える形は `sort_external_merge` が担当します。
+3. **バッファ容量境界**: （`C.0-plan-impl` 以降の現行実装では単一の `sort` ルールが `PrepareSortShape` / `MakeSortPlan` で `BufferedSortPlan` と `ExternalMergeSortPlan` の一方を直接出力する。旧 `sort_external_merge` は統合済み。）
 
 ## 意味論的根拠と順序充足判定
 
@@ -91,7 +91,7 @@ $$\text{cost} = N \cdot \log_2(\max(2.0, N))$$
 
 ## 関連 Rule との相互作用
 
-- `sort_external_merge`: 推定行数が `SortRowCapacity(SortMemoryPolicy)` を超える場合に排他的に発火する外部マージ版（`plan/sort_plan.hpp`, `plan/sort_shape_test.cpp`）。
+- `sort_external_merge`（retired → `sort` に統合済み）: `C.0-plan-impl` で単一 `sort` ルールへ統合され、`PrepareSortShape` / `MakeSortPlan` が `SortRowCapacity(SortMemoryPolicy)` に応じて `BufferedSortPlan` と `ExternalMergeSortPlan` の一方を出力する（`plan/sort_plan.hpp`, `plan/sort_shape_test.cpp`）。
 - `sort_incremental`: 接頭キーが整列済みの場合の増分整列。
 - `index_scan`: キー順序の提供者（`provided_order`）として機能し、本 Rule のバイパス判定を誘発します。
 - `topn`: ORDER BY と LIMIT が併存する場合に用いられる複合 Rule であり、全ソートを伴わない有界ヒープ処理を担います。

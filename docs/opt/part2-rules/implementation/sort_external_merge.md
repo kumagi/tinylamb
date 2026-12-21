@@ -1,8 +1,9 @@
-# sort_external_merge
+# sort_external_merge (retired -> `sort`)
 
-- 状態: draft / 更新基準: `9ce7837` 上の作業ツリー (2026-10-06)
+- 状態: retired (統合済み: `sort` へ一本化、Wave C.0 `C.0-plan-impl`)
 - 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()`
-  (`ImplementExternalMergeSort`)
+  内 `"sort"`（`PrepareSortShape` / `MakeSortPlan` で `BufferedSortPlan` または
+  `ExternalMergeSortPlan` の一方だけを出力）
 - 実行器: `PipelineLowering` 経由の `OocSortSink` / `ExternalSorter`
   （`executor/detail/pipeline/ooc_sort_distinct_sink.cpp`,
   `executor/detail/ooc/external_sorter.cpp`; `executor/relational_factory.cpp` の

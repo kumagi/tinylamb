@@ -89,8 +89,7 @@ graph TD
 
 ## 関連 Rule との相互作用
 
-- `outer_nested_loop`: 非等値結合条件を持つ LEFT OUTER JOIN を処理する物理実装 Rule です。
-- `batch_nested_loop_outer`: 残余述語を含む RIGHT および FULL OUTER JOIN に対するブロックネステッドループ実装 Rule です。
+- `outer_nested_loop`（旧 `batch_nested_loop_outer` を統合済み）: LEFT/RIGHT/FULL の非等値・残余述語を含む外部結合をまとめて処理する物理実装 Rule です。
 - `right_to_left_outer_join`: 論理層において RIGHT OUTER JOIN を LEFT OUTER JOIN へ正規化し、物理オペレータの選定を単純化します。
 - `outer_to_inner_join_on_null_rejecting_filter`: 上位フィルタの Null-rejection 特性に基づき、外部結合を内部結合へ昇格させて `hash_join` へのマッピングを可能にします。
 

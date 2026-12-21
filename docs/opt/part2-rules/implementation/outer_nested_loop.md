@@ -124,7 +124,7 @@ graph TD
 ## 関連 Rule との相互作用
 
 - `outer_hash_join`: 等値キーを持つ外部結合を処理する物理実装 Rule です。等値結合において本 Rule と競合し、通常ハッシュ側が低コストとして採択されます。
-- `batch_nested_loop_outer`: ブロック化実行器により RIGHT および FULL 外部結合を処理する実装 Rule です。LEFT 結合については本 Rule との競合（tie）を避けるため、本 Rule に委ねる設計となっています。
+- `batch_nested_loop_outer`（retired → `outer_nested_loop` に統合済み）: `C.0-plan-impl` で本 Rule へ統合され、LEFT/RIGHT/FULL の外部結合をまとめて扱います。
 - `right_to_left_outer_join`: 論理層で RIGHT 外部結合を LEFT 外部結合へ反転し、本 Rule の適用対象へと導きます。
 - `outer_to_anti_join`: 述語の特性に基づいて外部結合をアンチ結合へと変換する論理 Rule です。
 

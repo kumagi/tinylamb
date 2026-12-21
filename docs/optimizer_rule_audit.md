@@ -11,7 +11,9 @@
 
 2026-12-21 更新: write-only だった論理ルール `semi_reduction_pushdown_semi_join` / `semi_reduction_pushdown_anti_join` と物理ルール `zigzag_join`（および `SortAggregatePlan`）を撤去し、`apply_decorrelate_to_join`・`mark_single_join` を一覧へ反映しました。当時は論理 94、物理 46 登録でした。
 
-2026-12-21 更新（Wave C.0 Part 1）: `C.0-plan-impl`（`eaee47ad..169c849e`）で物理ルールを **46 → 44** へ整理しました（`sort_external_merge` を `sort` へ統合、`batch_nested_loop` を `nested_loop_join` へ統合、`batch_nested_loop_outer` を LEFT/RIGHT/FULL 対応の `outer_nested_loop` へ統合、`batch_nested_loop_{semi,anti}` を `{semi,anti}_nested_loop` へ改名、`outer_merge_join` を `outer_hash_join` から分離。ハッシュ結合の `Group::dynamic_filter_keys` 読取を `CanAcceptDynamicFilterProbe` へ置換し、`HashJoinMode` は単一候補出力へ一本化。一覧内の旧名 `relational_ir` も実コードの `derived_plan` へ同期済み）。あわせて `C.0-expr-rw`（`196b569c..107cc921`）で `ExpressionRuleSet::Default()` を **76 → 55 → 62** へ整理しました（`predicate_only=19`、`root_only=3`、`allows_param=8`、`DefaultValueContext()=43`、無型 `Any()` ルート 0、`RewriteContext{kValue, kPredicate}` 既定 `kValue`、`trust_not_null` 既定 `false`）。論理ルール（94 本、RBO/CBO 分離および `dynamic_filter_pushdown_join` / `Group::dynamic_filter_keys` 撤去を含む）は `C.0-plan-rbo` マージ後の Part 2 で更新します。
+2026-12-21 更新（Wave C.0 Part 1）: `C.0-plan-impl`（`eaee47ad..169c849e`）で物理ルールを **46 → 44** へ整理しました（`sort_external_merge` を `sort` へ統合、`batch_nested_loop` を `nested_loop_join` へ統合、`batch_nested_loop_outer` を LEFT/RIGHT/FULL 対応の `outer_nested_loop` へ統合、`batch_nested_loop_{semi,anti}` を `{semi,anti}_nested_loop` へ改名、`outer_merge_join` を `outer_hash_join` から分離。ハッシュ結合の `Group::dynamic_filter_keys` 読取を `CanAcceptDynamicFilterProbe` へ置換し、`HashJoinMode` は単一候補出力へ一本化。一覧内の旧名 `relational_ir` も実コードの `derived_plan` へ同期済み）。あわせて `C.0-expr-rw`（`196b569c..5ee38062` / `wave-c/c0-plan-stack`）で `ExpressionRuleSet::Default()` を **76 → 55 → 62** へ整理しました（`predicate_only=19`、`root_only=3`、`allows_param=8`、`DefaultValueContext()=43`、無型 `Any()` ルート 0、`RewriteContext{kValue, kPredicate}` 既定 `kValue`、`trust_not_null` 既定 `false`）。
+
+2026-12-21 更新（Wave C.0 Part 2 — `wave-c/c0-plan-stack` `81d3034b` 照合）: `C.0-plan-rbo` により `RuleSet::Default()` を **94 → 21 CBO ルール**へ分離・整理しました（`cascades.cpp` 14・`cascades_predicate_rules.cpp` 2・`cascades_aggregate_rules.cpp` 5、うち 3 本は Wave D 単一 Memo 待ち）。あわせて重複統合（`94 → 90`）、スカラー 6 本撤去（`90 → 84`、`C.0-expr-rw` 側へ集約）、RBO 62 本の決定論的 Stage 1b `LogicalTree` `PassManager`（16 パス、`plan/normalize/rbo_passes.cpp`）への移管（`84 → 22`）、`dynamic_filter_pushdown_join` および write-only `Group::dynamic_filter_keys` の完全撤去（`22 → 21`）を実施しました。Stage 1a（`plan/optimizer.cpp`）は 7 パスの `PassManager`（`QueryData` 5 + `PlacementState` 2）で構成されます。物理ルール **44 本**・式ルール **62 本**は Part 1 と同一です。
 
 ## 判定と修正
 
@@ -114,14 +116,7 @@ volatile 関数の定数畳み込み禁止とゼロ除算の扱いは実際の�
   scan のコピーは filter を伴います。skip_scan_distinct は射影後の列 0 の統計を使い、
   DISTINCT の子にも無制約 index-only scan を候補として渡します。
 - grouped executor の EXPLAIN に実際の入力行数と出力 group 数を表示します。
-- 既定の grouped SQL は手書きの relational 経路（`OptimizeRelational`）を優先します。
-  `TINYLAMB_GROUPED_ROUTE=cascades` 指定時（または relational 経路が不成立の場合）に
-  Cascades 経路へ入り、単一表・列キー・直接 COUNT/SUM/AVG/MIN/MAX の単純 GROUP BY は
-  `Optimizer::OptimizeGrouping` により走査と集約を同じ Memo で計画します
-  （別名と SELECT 順は最終 Projection で復元、group key を SELECT しない場合も全キーで
-  重複除去してから出力射影）。aggregate modifier、HAVING、ORDER/LIMIT、複雑な式などは
-  既存の grouped finish を使います。また OOC 制約（メモリ上限縮小・always-spill・
-  `TINYLAMB_GROUPED_ROUTE=cascades`）下では `TryLowerGroupedStatementToPipeline` を試行します。
+- 既定の grouped SQL は `TryLowerGroupedStatementToPipeline`（条件成立時）および `Optimizer::OptimizeGrouping`（単純 GROUP BY の Memo 計画）または `GroupByPlan` を用いて実行します（旧手書き `OptimizeRelational` / `RelationalPlan` は撤去済み）。`TINYLAMB_GROUPED_ROUTE=cascades` 指定時も Cascades 経路へ入り、単一表・列キー・直接 COUNT/SUM/AVG/MIN/MAX の単純 GROUP BY は `Optimizer::OptimizeGrouping` により走査と集約を同じ Memo で計画します（別名と SELECT 順は最終 Projection で復元、group key を SELECT しない場合も全キーで重複除去してから出力射影）。aggregate modifier、HAVING、ORDER/LIMIT、複雑な式などは既存の grouped finish を使います。また OOC 制約（メモリ上限縮小・always-spill・`TINYLAMB_GROUPED_ROUTE=cascades`）下では `TryLowerGroupedStatementToPipeline` を試行します。
 - 通常の二子 join、window、scalar aggregate と、それらの派生形状は
   引き続き Memo 上で扱います（SQL の set operation はまず `MergeCompatibleUnionBranches` で
   同表 UNION 枝の 1 スキャン統合を試行し、残る set operation のうち `WithQueries()` が空・
@@ -220,102 +215,73 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 他ルールの生成する派生形状にも適用します。個別の guard と payload は登録本体が正です。
 物理登録では、単なる候補の生成と最終選択は区別します。
 
-### 論理
+### 論理 CBO（`RuleSet::Default()`、21 本）
+
+`plan/cascades.cpp`（14 本）:
 
 1. `join_enumeration`
 2. `join_commutativity`
 3. `join_associativity_left`
 4. `join_associativity_right`
-5. `join_to_cross_if_no_predicate`
-6. `eliminate_false_selection`
-7. `merge_selections`
-8. `push_selection_into_scan`
-9. `split_selection_over_join`
-10. `push_filter_past_setop`
-11. `push_filter_through_distinct`
-12. `push_projection_through_union`
-13. `push_projection_through_join`
-14. `merge_projections`
-15. `push_selection_through_projection`
-16. `push_limit_through_projection`
-17. `topn_push_through_projection`
-18. `union_all_push_limit`
-19. `push_selection_through_aggregation`
-20. `infer_join_predicates`
-21. `merge_limits`
-22. `sort_merge_of_compatible_orders`
-23. `eliminate_true_selection`
-24. `setop_empty_simplification`
-25. `setop_empty_identity`
-26. `union_to_union_all_plus_distinct`
-27. `union_all_merge`
-28. `push_filter_through_left_join_left_side`
-29. `join_on_false_to_empty`
-30. `distinct_over_group_by`
-31. `push_projection_through_aggregation`
-32. `limit_push_through_sort`
-33. `limit_prefix_unordered_window`
-34. `limit_prefix_ordered_window`
-35. `push_filter_through_sort`
-36. `eliminate_sort_under_unordered_consumer`
-37. `distinct_over_distinct`
-38. `cross_to_inner_with_predicate`
-39. `join_empty_simplification`
-40. `setop_to_existence_join`
-41. `distinct_and_group_by_interchange`
-42. `self_join_elimination`
-43. `unique_semi_to_inner`
-44. `outer_to_anti_join`
-45. `right_to_left_outer_join`
-46. `full_outer_join_decomposition`
-47. `outer_to_inner_join_on_null_rejecting_filter`
-48. `outer_join_associativity`
-49. `semi_join_inner_join_reorder`
-50. `semi_join_commutativity`
-51. `push_selection_through_window`
-52. `infer_filter_from_equivalence_class`
-53. `push_semi_join_through_inner_join`
-54. `push_limit_through_left_join`
-55. `window_halo_topn`
-56. `push_topn_with_ties_through_left_join`
-57. `merge_adjacent_windows`
-58. `push_not_through_expression`
-59. `no_op_window_elimination`
-60. `dynamic_filter_pushdown_join`
-61. `join_predicate_transitivity`
-62. `redundant_join_predicate_elimination`
-63. `unnest_filter_pushdown`
-64. `constant_unnest_to_values`
-65. `recursive_termination_predicate_pushdown`
-66. `in_list_to_semi_join`
-67. `functional_dependency_filter_reduction`
-68. `filter_aggregate_pushdown`
-69. `aggregate_union_transpose`
-70. `pk_unique_distinct_elimination`
-71. `not_null_is_not_null_elimination`
-72. `join_identity_dummy`
-73. `count_star_rewrite_on_not_null`
-74. `topn_push_through_proven_one_to_one_join`
-75. `limit_push_through_proven_one_to_one_join`
-76. `or_to_union`
-77. `distinct_eager_over_join`
-78. `topn_push_through_union_all`
-79. `split_window`
-80. `values_fold_into_union`
-81. `cast_pushdown_on_comparison`
-82. `extract_year_sargable`
-83. `comparison_self_predicates`
-84. `push_extended_selection_through_aggregation`
-85. `distinct_idempotent_aggregate_elimination`
-86. `inner_join_to_semijoin_idempotent_aggs`
-87. `having_extremum_bound_pushdown`
-88. `outer_to_inner_join_on_null_rejecting_having`
-89. `eager_aggregation_over_join`
-90. `disjoint_union_group_by_bypass`
-91. `outer_to_anti_join_through_inner_join`
-92. `self_join_agg_to_window`
-93. `eager_distinct_fact_keys_before_join`
-94. `apply_decorrelate_to_join`
+5. `push_projection_through_join`
+6. `union_to_union_all_plus_distinct` *(Wave D 単一 Memo 待ち)*
+7. `setop_to_existence_join` *(Wave D 単一 Memo 待ち)*
+8. `distinct_and_group_by_interchange`
+9. `unique_semi_to_inner`
+10. `right_to_left_outer_join`
+11. `full_outer_join_decomposition`
+12. `outer_join_associativity`
+13. `semi_join_inner_join_reorder`
+14. `semi_join_commutativity`
+
+`plan/cascades_predicate_rules.cpp`（2 本）:
+
+15. `in_list_to_semi_join`
+16. `or_to_union`
+
+`plan/cascades_aggregate_rules.cpp`（5 本）:
+
+17. `inner_join_to_semijoin_idempotent_aggs`
+18. `eager_aggregation_over_join`
+19. `aggregate_union_transpose`
+20. `self_join_agg_to_window` *(Wave D 単一 Memo 待ち)*
+21. `eager_distinct_below_join`
+
+### RBO Stage 1a（`plan/optimizer.cpp`、7 パス）
+
+`Stage1aState` `PassManager`（5 パス）:
+
+1. `outer_join_reduce`
+2. `unused_join_elim`
+3. `scalar_and_filter_simplify`
+4. `equivalence_class_propagate`
+5. `order_by_normalize`
+
+`PlacementState` `PassManager`（2 パス）:
+
+6. `outer_join_on_pushdown`
+7. `disjunctive_envelope`
+
+### RBO Stage 1b（`plan/normalize/rbo_passes.cpp`、16 パス）
+
+1. `apply_decorrelate`
+2. `simplify_selections_and_joins`
+3. `outer_join_reduce_tree`
+4. `outer_to_anti`
+5. `push_filter_through_ops`
+6. `push_filter_to_scan`
+7. `tree_equivalence_propagate`
+8. `simplify_projections`
+9. `simplify_aggregates`
+10. `eliminate_redundant_distinct`
+11. `simplify_sorts_and_limits`
+12. `push_limit_topn_through_proj`
+13. `push_limit_topn_through_union_all`
+14. `push_limit_topn_through_join`
+15. `simplify_and_schedule_windows`
+16. `simplify_setops_unnest_cte`
+
+*(旧 94 論理ルールの内訳: 4 本統合（`push_semi_join_through_inner_join` → `semi_join_inner_join_reorder`、`disjoint_union_group_by_bypass` → `aggregate_union_transpose`、`distinct_eager_over_join` + `eager_distinct_fact_keys_before_join` → `eager_distinct_below_join`、`filter_aggregate_pushdown` 撤去）、6 本スカラー撤去（`push_not_through_expression`、`functional_dependency_filter_reduction`、`not_null_is_not_null_elimination`、`cast_pushdown_on_comparison`、`extract_year_sargable`、`comparison_self_predicates`）、62 本 Stage 1b RBO 移管、1 本撤去（`dynamic_filter_pushdown_join` + write-only `Group::dynamic_filter_keys`）。)*
 
 ### 物理（44 本）
 

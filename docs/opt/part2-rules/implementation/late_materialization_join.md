@@ -53,7 +53,7 @@ hash join の build 材料が列数に比例するのを、キー列のみに抑
 ## 関連 Rule との相互作用
 
 `hash_join` と同じ形状で競合し、推定コストで比較されます。
-動的フィルタ (`dynamic_filter_pushdown_join`) との併用は
+動的フィルタ (`hash_join` の `CanAcceptDynamicFilterProbe` / `PreferDynamicFilter`) との併用は
 scan filter が右 group にあると不発火 (上記の適用条件)。
 
 ## 検証テスト

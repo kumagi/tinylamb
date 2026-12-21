@@ -1,7 +1,7 @@
-# relational_ir
+# relational_ir (renamed -> `derived_plan`)
 
-- 状態: done   /   執筆基準リビジョン: `3880673` (2026-09-12)
-- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内の登録 `"relational_ir"`（パターンは `c::Pattern::Op(c::LogicalOperator::kRelational, {})`）
+- 状態: renamed (`derived_plan` へ同期済み、Wave C.0 `C.0-plan-impl`)
+- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内の登録 `"derived_plan"`（パターンは `c::LogicalOperator::kDerivedPlan`）
 
 ## 概要
 

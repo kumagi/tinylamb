@@ -16,8 +16,11 @@ implementations; changes to physical operators may touch both.
 
 
 The current audit and complete registry are in [optimizer_rule_audit.md](optimizer_rule_audit.md).
-There are 94 logical (RBO/CBO split pending Wave C.0 Part 2), 44 physical, and
-62 expression registrations (`ExpressionRuleSet::Default()`). Normal single-table queries
+There are 21 logical CBO rules (`RuleSet::Default()`, 3 pending Wave D single
+Memo), 7 Stage 1a RBO passes (`plan/optimizer.cpp`), 16 Stage 1b RBO passes
+(`plan/normalize/rbo_passes.cpp`), 44 physical registrations
+(`DefaultImplementationRules()`), and 62 expression registrations
+(`ExpressionRuleSet::Default()`). Normal single-table queries
 use the same memo as joins; only exact MIN/MAX index endpoint retrieval retains
 its specialized shortcut. For multi-table GROUP BY without WITH,
 HAVING, QUALIFY, ORDER BY, LIMIT or DISTINCT, `SqlEngine` first tries
@@ -69,33 +72,26 @@ pure optimization there. Single-table predicates are also exposed as Selection e
 rewrites. A pushed scan is added to the Selection result group; it must not
 mutate the shared input group. Scan bounds must remain semantically exact.
 
-The built-in logical rules include (see `RuleSet::Default` in
-`plan/cascades.cpp` for the authoritative list):
+The built-in logical CBO rules (`RuleSet::Default()`, 21 total; see
+`plan/cascades.cpp`, `plan/cascades_predicate_rules.cpp`, and
+`plan/cascades_aggregate_rules.cpp` for the authoritative list) cover join
+reordering, projection/aggregate pushdown, semi/anti/outer rewrites, and
+disjunction/IN transformations (62 former logical RBO rules moved into the
+16 deterministic Stage 1b `LogicalTree` passes in
+`plan/normalize/rbo_passes.cpp`, and 7 Stage 1a `PassManager` passes live in
+`plan/optimizer.cpp`):
 
-- `join_commutativity`
-- `join_enumeration`
-- `join_associativity_left`
-- `join_associativity_right`
-- `merge_selections`
-- `push_selection_into_scan`
-- `split_selection_over_join`
-- `merge_projections`
-- `push_selection_through_projection`
-- `push_limit_through_projection`
-- `push_selection_through_aggregation`
-- `infer_join_predicates`
-- `merge_limits`
-- `eliminate_true_selection`
-- `push_filter_past_setop` (only when the predicate resolves in every branch)
-- `push_filter_through_sort` / `limit_push_through_sort` (offset-free only)
-- `push_projection_through_join` / `push_projection_through_union` (`UNION ALL` only)
-- `self_join_elimination`, `unique_semi_to_inner` (key-equality gated),
-  `outer_to_anti_join`, `union_all_push_limit`, `sort_merge_of_compatible_orders`,
-  `join_identity_dummy`, `count_star_rewrite_on_not_null`,
-  `split_window`, `values_fold_into_union`, `cast_pushdown_on_comparison`,
-  `extract_year_sargable`, `comparison_self_predicates`,
-  `push_topn_with_ties_through_left_join` (immutable keys only),
-  and subquery/aggregate lowering rules
+- `join_enumeration`, `join_commutativity`, `join_associativity_left`,
+  `join_associativity_right`, `push_projection_through_join`
+- `union_to_union_all_plus_distinct`, `setop_to_existence_join`,
+  `self_join_agg_to_window` (3 pending Wave D single Memo)
+- `distinct_and_group_by_interchange`, `unique_semi_to_inner`,
+  `right_to_left_outer_join`, `full_outer_join_decomposition`,
+  `outer_join_associativity`, `semi_join_inner_join_reorder`,
+  `semi_join_commutativity`
+- `in_list_to_semi_join`, `or_to_union`
+- `inner_join_to_semijoin_idempotent_aggs`, `eager_aggregation_over_join`,
+  `aggregate_union_transpose`, `eager_distinct_below_join`
 
 The built-in physical rules include (see `plan/implementation_rules.cpp`):
 
@@ -401,7 +397,7 @@ lives in `executor/executor_test_part*.cpp` (`executor_test`: `OptimizerAndRelat
 | `or_to_union` | Selection over any relation set; 2–8 stable disjuncts (no subquery/agg/window/volatile function), skipped only when every branch is a same-column `col = const` equality (or_to_in territory) | Gated: UNION DISTINCT keeps the OR multiset under overlap and three-valued logic; branch tags content-addressed | `OrToUnion{SplitsTwoBranchDisjunction,SkipsSameColumnEqualities,SplitsThreeBranchDisjunction,SplitsMultiRelationDisjunction}` |
 | `distinct_eager_over_join` | full-row DISTINCT directly over inner join (either side) or LEFT join (preserved side only), other-side equi keys unique | Gated: ≤1 match per row makes pre-join dedup multiplicity-preserving; no containment needed; pushed-join tags carry the predicate | `DistinctEagerOverJoin{PushesDistinctBelowJoin,SkipsNonUniqueSide}` |
 | `topn_push_through_union_all` | TopN (no WITH TIES, finite) over UnionAll; per-branch same-keys TopN cap not already present | Gated: branch top-(limit+offset) provably contains global candidates; parent TopN re-establishes output; branch keys reference projected output slots by ordinal, including renamed and computed columns. Projection pushdown alone substitutes the underlying expressions. Branch tags carry the branch GroupId | `TopNPushThroughUnionAll{CapsBranches,SkipsWithTies}` |
-| `dynamic_filter_pushdown_join` / `hash_join` (`PreferDynamicFilter`) | derived probe group keeps the probe group's residual filter; `hash_join` no longer reads `Group::dynamic_filter_keys` and instead checks probe eligibility directly via symmetric `CanAcceptDynamicFilterProbe(memo, probe)` (accepting scans, inner/`!BuildLeft()` semi joins, and grouped/union-all probes; rejecting `sample_barrier` and shared CTEs). Removal of the now write-only `Group::dynamic_filter_keys` field and `dynamic_filter_pushdown_join` logical rule is pending `C.0-plan-rbo` | Gated: `CanAcceptDynamicFilterProbe` mirrors `pipeline_lowering.cpp` scan-origin producers; `hash_join` sets `ProductPlan::PreferDynamicFilter(build_left)` when a non-hybrid, non-NULL-safe equi-join has a profitable build side, and the executor publishes a sound `RuntimeFilterGroup` (exact set / min-max / Bloom) to the probe scan | `DynamicFilterPushdownJoin`, `OptimizerTest.DynamicFilterMarkerFollowsTheAnnotatedProfitableShape`, `OptimizerTest.DynamicFilterMarkerEngagesOnAProbeHeavyShape`, `implementation_rules_test` |
+| `hash_join` (`PreferDynamicFilter`) | `hash_join` checks probe eligibility directly via symmetric `CanAcceptDynamicFilterProbe(memo, probe)` (accepting scans, inner/`!BuildLeft()` semi joins, and grouped/union-all probes; rejecting `sample_barrier` and shared CTEs). The former `dynamic_filter_pushdown_join` logical rule and write-only `Group::dynamic_filter_keys` field have been removed in `C.0-plan-rbo` (`wave-c/c0-plan-stack` `81d3034b`) | Gated: `CanAcceptDynamicFilterProbe` mirrors `pipeline_lowering.cpp` scan-origin producers; `hash_join` sets `ProductPlan::PreferDynamicFilter(build_left)` when a non-hybrid, non-NULL-safe equi-join has a profitable build side, and the executor publishes a sound `RuntimeFilterGroup` (exact set / min-max / Bloom) to the probe scan | `OptimizerTest.DynamicFilterMarkerFollowsTheAnnotatedProfitableShape`, `OptimizerTest.DynamicFilterMarkerEngagesOnAProbeHeavyShape`, `implementation_rules_test` |
 | `semi_hash_join` / `anti_hash_join` (`PreferSemiReduction`) | semi/anti equi-join with non-NULL-safe key whose build side `SemiReductionIsProfitable` says probe-domain reduction would shrink (the former write-only `Group::semi_reduction_probe_keys` annotation and `semi_reduction_pushdown_{semi,anti}_join` logical rules have been removed) | Gated directly in `plan/implementation_rules.cpp`: sets `ProductPlan::PreferSemiReduction()`; the OOC hash join filters the build by the probe key domain (deduplicating by key only when there is no residual), falling back to unrestricted intake when the domain outgrows its cap | `HashSemiReductionSqlTest.*`, `HashSemiReductionExecutorTest.*`, `SemiReductionGateTest.*` |
 | `late_materialization_join` | inner `kJoin` only; no row-position requirement; right child is a filter-free base scan; at least one same-typed equi column on a signed INT64/DATE index prefix; payload columns survive the right projection; no NULL-safe key, ARRAY, retained-versioned index, subquery, or volatile expression | Gated (2026-09): unsupported shapes return no alternative and the existing hash/index/outer implementations keep ownership; a stale index read set falls back in the relational factory to a predicate join | `LateMaterializationPlanTest.RulePublishesLogicalPlanForWideSmallBuild`, `LateMaterializationPlanTest.RuleRejectsRowPositionOuterAndArrayShapes`, `LateMaterializationQueryTest.OuterJoinFallsBackAndNullKeysNeverMatch`, `LateMaterializationJoinTest.StaleIndexFallsBackToPredicateJoin` |
 | `outer_hash_join` / `outer_merge_join` | LEFT/RIGHT/FULL with an equality key (`outer_merge_join` is registered separately from `outer_hash_join`); a non-equality ON residual is evaluated per candidate before match marking and NULL padding; a residual is never placed in a post-join Selection for an outer kind | Gated: residual-aware hash/merge execution; NULL/UNKNOWN failures remain unmatched and preserve the outer side | `OptimizerTest.OuterHashResidualPadsWhenAllKeyMatchesFail`, `HashJoinOuterTest.NonRejectingResidualPadsEveryOuterKind` |
@@ -430,9 +426,8 @@ lives in `executor/executor_test_part*.cpp` (`executor_test`: `OptimizerAndRelat
 | `push_selection_through_window` / `split_window` / `no_op_window_elimination` | `push_selection_through_window` intersects `partition_by` across EVERY `WindowFunctionCallExpression` in `target_list`; `split_window` splits into maximal contiguous length-prefixed partition runs so output column positions never swap; `no_op_window_elimination` checks `*` and qualified output names | Gated (Lean-audited: `lean/TinylambOpt/WindowTopNDecorrelate.lean`) | `WindowRulesRespectMixedPartitionsContiguousOrderAndStars` |
 | `push_projection_through_aggregation` | collects `needed_cols` across `grouping_sets`, `partition_by`, `target_list`, AND `predicate` (`HAVING`) so `HAVING`-only columns are never pruned below `kAggregation` | Gated (Lean-audited: `lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean`) | `PushProjectionThroughAggregationKeepsHavingColumns` |
 | `unnest_filter_pushdown` | treats empty `unnest_alias` as default `"unnest"`, checks both column name and schema against `eff_alias`, and requires `ExpressionCannotThrowForPlanner` + `SafeToReduceEvaluationCount` so empty arrays never gain division-by-zero throws | Gated (Lean-audited: `lean/TinylambOpt/WindowTopNDecorrelate.lean`) | `UnnestFilterPushdownBlocksDefaultAliasAndThrowingPredicates` |
-| `dynamic_filter_pushdown_join` | synthesizes `kScan` on the derived probe group ONLY when `probe_id` is a non-`sample_barrier` single-relation group that already contains a plain `kScan` (never erasing `Limit`/`Sample`/`Aggregation` subplans) | Gated (Lean-audited: `lean/TinylambOpt/WindowTopNDecorrelate.lean`) | `DynamicFilterAndParameterSlotsPreserveSemantics` |
-| `infer_join_predicates` / equivalence classes | restricts inequality pushdown to `{!=, <, <=, >, >=}` and refuses cross-type `=` edges (e.g. `INT64` vs `DOUBLE` non-transitivity around $2^{53}$) when catalog schemas are present | Gated (Lean-audited: `lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean`) | `LateralSelectStarAndCrossTypeJoinPreserveExactSemantics` |
-| `ParameterSlot` non-freezing | `ExpressionIsAlwaysFalse`, `eliminate_{false,true}_selection`, `join_on_false_to_empty`, `constant_unnest_to_values`, `recursive_termination_predicate_pushdown`, `in_list_to_semi_join`, `cast_pushdown_on_comparison`, `extract_year_sargable`, and `having_extremum_bound_pushdown` refuse `ContainsParameterSlot` | Gated (Lean-audited: `lean/TinylambOpt/WindowTopNDecorrelate.lean`) | `DynamicFilterAndParameterSlotsPreserveSemantics` |
+| `equivalence_class_propagate` / `tree_equivalence_propagate` (former `infer_join_predicates`) | restricts inequality pushdown to `{!=, <, <=, >, >=}` and refuses cross-type `=` edges (e.g. `INT64` vs `DOUBLE` non-transitivity around $2^{53}$) when catalog schemas are present | Gated (moved from `RuleSet::Default()` to Stage 1a/1b RBO in `C.0-plan-rbo`; Lean-audited: `lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean`) | `LateralSelectStarAndCrossTypeJoinPreserveExactSemantics` |
+| `ParameterSlot` non-freezing (retired `dynamic_filter_pushdown_join` removed in `C.0-plan-rbo`) | `ExpressionIsAlwaysFalse`, `eliminate_{false,true}_selection`, `join_on_false_to_empty`, `constant_unnest_to_values`, `recursive_termination_predicate_pushdown`, `in_list_to_semi_join`, and `having_extremum_bound_pushdown` refuse `ContainsParameterSlot` | Gated (Lean-audited: `lean/TinylambOpt/WindowTopNDecorrelate.lean`) | `DynamicFilterAndParameterSlotsPreserveSemantics` |
 | `push_limit_through_left_join` | LIMIT without ORDER BY (any subset of the join output is acceptable); re-introduces the limit-through-join family ONLY under unordered semantics — must not be enabled once a required ordering can attach to a kLimit expression | Gated (recorded 2026-09) | — |
 | `Memo::AddExpression` | schema/arity/child-group/relation-set contract | Violations are `CHECK` aborts (fast-fail, no exceptions); rule bodies must probe with `Memo::ContainsRelation` / uniqueness checks instead of relying on throws. `ExploreGroup` skips a rule whose alternative is declined, and keeps a legacy `std::invalid_argument` containment for the remaining planning-path throws | memo contract tests in `plan/cascades_test_part1.cpp` / `_part2.cpp` / `_part3.cpp` |
 

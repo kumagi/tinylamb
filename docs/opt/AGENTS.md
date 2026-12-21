@@ -79,7 +79,7 @@ tinylamb の最適化は 3 層の独立した Rule セットで構成される
 | 層 | 定義場所 | 本数 | 役割 |
 |---|---|---|---|
 | 式書き換え `ExpressionRuleSet` | `expression/rewrite.cpp` の `ExpressionRuleSet::Default()` | 62 | 定数畳み込み・比較の正規化・ブール恒等式・SARGable 変換などスカラー式の正規化（`predicate_only` 19、`root_only` 3、`allows_param` 8、値文脈 43） |
-| 論理同値 `cascades::RuleSet` | `plan/cascades.cpp` の `RuleSet::Default()` | 94 | Memo へ同値な論理式を追加(探索; RBO/CBO 分離は Wave C.0 Part 2 で反映) |
+| 論理同値 `cascades::RuleSet` | `plan/cascades.cpp` の `RuleSet::Default()` | 21 CBO | Memo へ同値な論理式を追加(探索; うち 3 本は Wave D 単一 Memo 待ち。Stage 1a RBO 7 パス・Stage 1b `LogicalTree` RBO 16 パスは `plan/optimizer.cpp` / `plan/normalize/rbo_passes.cpp`) |
 | 物理 `cascades::ImplementationRuleSet` | `plan/implementation_rules.cpp` の `DefaultImplementationRules()` | 44 | 論理式を物理プランへ実装(コスト評価の対象) |
 
 第1部で説明すべきインフラ要素:
@@ -124,7 +124,7 @@ docs/opt/
     60-rule-governance.md          Rule 追加・無効化・事前条件ゲート(D5)
     70-expression-rewrite.md       式書き換え: フレームワークと自明な Rule の一括解説
   part2-rules/                     第2部 Rule リファレンス(辞書向け)
-    logical/<rule-name>.md         論理 Rule 94 本(1 ルール 1 ファイル)
+    logical/<rule-name>.md         論理 CBO Rule 21 本解説 + 旧 RBO 解説資料
     implementation/<rule-name>.md  実装 Rule 44 本(1 ルール 1 ファイル)
     expression/<rule-name>.md      式書き換え Rule の非自明なもの(個別章)
 ```
@@ -235,9 +235,11 @@ docs/opt/
 権威ある一覧はコード。執筆順はこの分類にこだわらず、第1部で必要になる概念から
 先に解説してよい。各 Rule の進捗は 00-index.md のトラッカーで管理する。
 
-### 論理 Rule(94 本)
+### 論理 CBO Rule(21 本)
 
-`join_enumeration`, `join_commutativity`, `join_associativity_left`, `join_associativity_right`, `join_to_cross_if_no_predicate`, `eliminate_false_selection`, `merge_selections`, `push_selection_into_scan`, `split_selection_over_join`, `push_filter_past_setop`, `push_filter_through_distinct`, `push_projection_through_union`, `push_projection_through_join`, `merge_projections`, `push_selection_through_projection`, `push_limit_through_projection`, `topn_push_through_projection`, `union_all_push_limit`, `push_selection_through_aggregation`, `infer_join_predicates`, `merge_limits`, `sort_merge_of_compatible_orders`, `eliminate_true_selection`, `setop_empty_simplification`, `setop_empty_identity`, `union_to_union_all_plus_distinct`, `union_all_merge`, `push_filter_through_left_join_left_side`, `join_on_false_to_empty`, `distinct_over_group_by`, `push_projection_through_aggregation`, `limit_push_through_sort`, `limit_prefix_unordered_window`, `limit_prefix_ordered_window`, `push_filter_through_sort`, `eliminate_sort_under_unordered_consumer`, `distinct_over_distinct`, `cross_to_inner_with_predicate`, `join_empty_simplification`, `setop_to_existence_join`, `distinct_and_group_by_interchange`, `self_join_elimination`, `unique_semi_to_inner`, `outer_to_anti_join`, `right_to_left_outer_join`, `full_outer_join_decomposition`, `outer_to_inner_join_on_null_rejecting_filter`, `outer_join_associativity`, `semi_join_inner_join_reorder`, `semi_join_commutativity`, `push_selection_through_window`, `infer_filter_from_equivalence_class`, `push_semi_join_through_inner_join`, `push_limit_through_left_join`, `window_halo_topn`, `push_topn_with_ties_through_left_join`, `merge_adjacent_windows`, `push_not_through_expression`, `no_op_window_elimination`, `dynamic_filter_pushdown_join`, `join_predicate_transitivity`, `redundant_join_predicate_elimination`, `unnest_filter_pushdown`, `constant_unnest_to_values`, `recursive_termination_predicate_pushdown`, `in_list_to_semi_join`, `functional_dependency_filter_reduction`, `filter_aggregate_pushdown`, `aggregate_union_transpose`, `pk_unique_distinct_elimination`, `not_null_is_not_null_elimination`, `join_identity_dummy`, `count_star_rewrite_on_not_null`, `topn_push_through_proven_one_to_one_join`, `limit_push_through_proven_one_to_one_join`, `or_to_union`, `distinct_eager_over_join`, `topn_push_through_union_all`, `split_window`, `values_fold_into_union`, `cast_pushdown_on_comparison`, `extract_year_sargable`, `comparison_self_predicates`, `push_extended_selection_through_aggregation`, `distinct_idempotent_aggregate_elimination`, `inner_join_to_semijoin_idempotent_aggs`, `having_extremum_bound_pushdown`, `outer_to_inner_join_on_null_rejecting_having`, `eager_aggregation_over_join`, `disjoint_union_group_by_bypass`, `outer_to_anti_join_through_inner_join`, `self_join_agg_to_window`, `eager_distinct_fact_keys_before_join`, `apply_decorrelate_to_join`
+`join_enumeration`, `join_commutativity`, `join_associativity_left`, `join_associativity_right`, `push_projection_through_join`, `union_to_union_all_plus_distinct`, `setop_to_existence_join`, `distinct_and_group_by_interchange`, `unique_semi_to_inner`, `right_to_left_outer_join`, `full_outer_join_decomposition`, `outer_join_associativity`, `semi_join_inner_join_reorder`, `semi_join_commutativity`, `in_list_to_semi_join`, `or_to_union`, `inner_join_to_semijoin_idempotent_aggs`, `eager_aggregation_over_join`, `aggregate_union_transpose`, `self_join_agg_to_window`, `eager_distinct_below_join`
+
+*(Stage 1a RBO 7 パス: `outer_join_reduce`, `unused_join_elim`, `scalar_and_filter_simplify`, `equivalence_class_propagate`, `order_by_normalize`, `outer_join_on_pushdown`, `disjunctive_envelope`。Stage 1b RBO 16 パス: `apply_decorrelate`, `simplify_selections_and_joins`, `outer_join_reduce_tree`, `outer_to_anti`, `push_filter_through_ops`, `push_filter_to_scan`, `tree_equivalence_propagate`, `simplify_projections`, `simplify_aggregates`, `eliminate_redundant_distinct`, `simplify_sorts_and_limits`, `push_limit_topn_through_proj`, `push_limit_topn_through_union_all`, `push_limit_topn_through_join`, `simplify_and_schedule_windows`, `simplify_setops_unnest_cte`。)*
 
 ### 実装 Rule(44 本)
 

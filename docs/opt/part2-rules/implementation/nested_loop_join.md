@@ -82,7 +82,7 @@ graph TD
 ```
 
 - **局所コスト計算**: $(|L| \times |R|) + |L| + |R|$。
-- **ブロック化ネステッドループとの優先関係**: `batch_nested_loop` は直積ペア部分に 0.8 の係数を適用するため、同じ入力ではタプル版より低コストになります。勝者は登録順ではなくコスト比較で決まります。
+- **ブロック化ネステッドループとの統合**: （`C.0-plan-impl` にて旧 `batch_nested_loop` を `nested_loop_join` へ統合済み。非自明述語では BNL、述語なし/`TRUE` では通常の直積を出力します。）
 
 ## 最適化効果
 
@@ -91,7 +91,7 @@ graph TD
 ## 関連 Rule との相互作用
 
 - `hash_join` / `merge_join` / `index_join`: 等値条件を利用する結合実装 Rule 群。
-- `batch_nested_loop`: タプルネステッドループと同一形状を生成するブロック化版の実装 Rule。本 Rule が無効化された場合のフォールバックとして機能します。
+- `batch_nested_loop`（retired → `nested_loop_join` に統合済み）: `C.0-plan-impl` で本 Rule に統合されました。
 - `join_to_cross_if_no_predicate` / `cross_to_inner_with_predicate`: 結合述語の有無に応じて論理演算子の種別を変換し、本 Rule と直積 Rule（`cross_join`）の責務分界を整理します。
 
 ## 検証テスト

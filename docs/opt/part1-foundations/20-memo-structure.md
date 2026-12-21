@@ -173,7 +173,6 @@ struct Group {
   // Non-empty for derived root-layer groups (Selection/Projection/
   // Aggregation/Limit chains); distinguishes groups that share a relation set.
   std::string tag{};
-  std::vector<ColumnName> dynamic_filter_keys{};
   bool sample_barrier{false};
   bool branch_local{false};
   LogicalProperties logical_properties{};

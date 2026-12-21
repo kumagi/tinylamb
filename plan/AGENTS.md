@@ -13,9 +13,7 @@ Wave 10, resolving V4 layering debt).
   distinct / collation / EXPLAIN metadata) + one `*_plan.{hpp,cpp}` per operator
   (full/index/index-only/bitmap/minmax/multi-index-covering scan, projection,
   selection, product, merge-join, sort, topn, limit, aggregation, distinct,
-  set-op, values, unnest, apply, recursive-cte, …) + `relational_plan.hpp`
-  (`RelationalPlan{SelectStatement + output_schema}` — the un-lowered physical
-  shape chosen through the memo). Every `PlanBase` subclass overrides
+  set-op, values, unnest, apply, recursive-cte, …). Every `PlanBase` subclass overrides
   `NodeKind()` so callers (`pipeline_lowering`, `rpt_transfer_pass`) dispatch
   via `PlanKind` without RTTI `dynamic_cast`s.
 - `full_scan_plan.{hpp,cpp}` — `FullScanPlan` plus the **clustered index
@@ -163,9 +161,10 @@ Wave 10, resolving V4 layering debt).
   guard for EVERY participant, acquired in one index-root order.
 - Rule families: `ExpressionRuleSet::Default` (62 rules; `RewriteContext`
   `kValue`/`kPredicate`, folds, De Morgan, comparison canonicalization, SARGable
-  rewrites…) → `cascades::RuleSet::Default` (94 logical equivalences:
-  join commutativity/associativity/enumeration, selection merge/pushdown,
-  set-op transparency…; RBO/CBO split pending `C.0-plan-rbo`) →
+  rewrites…) → Stage 1a RBO (`plan/optimizer.cpp`, 7 `PassManager` passes) →
+  Stage 1b RBO (`plan/normalize/rbo_passes.cpp`, 16 `LogicalTree` passes) →
+  `cascades::RuleSet::Default` (21 logical CBO rules, 3 pending Wave D single
+  Memo) →
   `implementation_rules.{hpp,cpp}` (`DefaultImplementationRules`, 44 physical
   registrations: range-sliced Index/Bitmap/MinMax, Hash [single `HashJoinMode`
   candidate]/Merge/`outer_merge_join`/NL/`outer_nested_loop` [LEFT/RIGHT/FULL]/
@@ -188,10 +187,9 @@ Wave 10, resolving V4 layering debt).
   `ProductPlan::PreferDynamicFilter` directly via symmetric
   `CanAcceptDynamicFilterProbe(memo, probe)` (accepting scans, inner /
   `!BuildLeft()` semi joins, and grouped/union-all probes; rejecting
-  `sample_barrier` and shared CTEs) and no longer reads
-  `Group::dynamic_filter_keys` (the now write-only field and
-  `dynamic_filter_pushdown_join` logical rule remain until `C.0-plan-rbo`
-  removes them). Hash semi reduction is decided directly by the
+  `sample_barrier` and shared CTEs). The former `dynamic_filter_pushdown_join`
+  logical rule and write-only `Group::dynamic_filter_keys` field have been
+  removed. Hash semi reduction is decided directly by the
   hash-join implementation rule via `SemiReductionProfitable` (calling
   `ProductPlan::PreferSemiReduction`, after checking
   `CanBuildLeftForExistence()` so `RightSemi`/`RightAnti` remain eligible); the

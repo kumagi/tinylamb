@@ -11,7 +11,7 @@
 - 第2部のファイルパスは `part2-rules/<種別>/<rule-name>.md`(表では種別列で省略)。
 - 分類(A〜K など)は暫定。執筆時に前後してもよい(AGENTS.md §11)。
 
-進捗サマリ: 全 186 ファイル（基礎編 7、第 2 部 177 [論理解説 96（現行 93 本 + 統合済み旧解説 3 本）・実装解説 45（うち統合・改名済み旧章 5 本を含む）・式個別 36]、管理文書 2。2026-12-21 Wave C.0 Part 1 照合）の原稿を保持。現行コードの登録数は **94 論理・44 物理・62 式**ルールです（`batch_nested_loop{,_outer}.md` は統合済み retired、`batch_nested_loop_{semi,anti}.md` は `{semi,anti}_nested_loop` へ改名済みとして注記、`sort_external_merge` は `sort` へ統合、`outer_merge_join` は分離新設。`apply_decorrelate_to_join`・`mark_single_join`・`outer_merge_join`・`semi_nested_loop`・`anti_nested_loop` の新規章、旧章リネーム／整理、論理 RBO/CBO 分離の反映は Part 2 で実施）。
+進捗サマリ: 全 186 ファイル（基礎編 7、第 2 部 177、管理文書 2。2026-12-21 Wave C.0 Part 2 — `wave-c/c0-plan-stack` `81d3034b` 照合）の原稿を保持。現行コードの登録数は **21 論理 CBO**（うち 3 本は Wave D 単一 Memo 待ち）**+ Stage 1a RBO 7 パス + Stage 1b RBO 16 パス・44 物理・62 式**ルールです（旧 94 論理ルールの内訳: 4 本統合/撤去、6 本スカラー撤去、62 本 Stage 1b RBO 移管、`dynamic_filter_pushdown_join` および write-only `Group::dynamic_filter_keys` 撤去。`batch_nested_loop{,_outer}.md`・`sort_external_merge.md` は統合済み retired、`batch_nested_loop_{semi,anti}.md` は `{semi,anti}_nested_loop` へ改名済み、`relational_ir.md` は `derived_plan` へ同期済みとして注記）。
 2026-09-20 に全原稿の日本語を再点検し、敬体の統一、重複の削除、直訳調・冗長表現の修正を実施した。内容とコード引用のレビュー状況は、以下の表にある各章の状態で管理する。
 
 ## 第1部 基礎編(`part1-foundations/`)
@@ -49,104 +49,33 @@
 - [limit_prefix_ordered_window](part2-rules/logical/limit_prefix_ordered_window.md)
 - [json_family_constant_fold](part2-rules/expression/json_family_constant_fold.md)
 
-### 論理 Rule(94 本)
+### 論理 CBO Rule(21 本; Stage 1a 7 パス + Stage 1b 16 パスは [optimizer_rule_audit.md](../optimizer_rule_audit.md) 参照)
 
 | Rule 名 | 分類 | 状態 |
 |---|---|---|
-| `join_commutativity` | A 結合順序 | draft |
 | `join_enumeration` | A 結合順序 | draft |
+| `join_commutativity` | A 結合順序 | draft |
 | `join_associativity_left` | A 結合順序 | draft |
 | `join_associativity_right` | A 結合順序 | draft |
-| `join_to_cross_if_no_predicate` | A 結合順序 | draft |
-| `cross_to_inner_with_predicate` | A 結合順序 | draft |
-| `outer_join_associativity` | A 結合順序 | draft |
-| `semi_join_commutativity` | A 結合順序 | draft |
-| `semi_join_inner_join_reorder` | A 結合順序 | draft |
-| `merge_selections` | B フィルタ | draft |
-| `push_selection_into_scan` | B フィルタ | draft |
-| `split_selection_over_join` | B フィルタ | draft |
-| `push_filter_through_distinct` | B フィルタ | draft |
-| `push_filter_through_sort` | B フィルタ | draft |
-| `push_filter_through_left_join_left_side` | B フィルタ | draft |
-| `push_selection_through_projection` | B フィルタ | draft |
-| `push_selection_through_aggregation` | B フィルタ | draft |
-| `infer_join_predicates` | B フィルタ | [統合後](part2-rules/logical/infer_join_predicates.md)（旧: [範囲ほか](part2-rules/logical/inferred_inequality_pushdown.md)） |
-| `infer_filter_from_equivalence_class` | B フィルタ | draft |
-| `join_predicate_transitivity` | B フィルタ | draft |
-| `dynamic_filter_pushdown_join` | B フィルタ | draft |
-| `functional_dependency_filter_reduction` | B フィルタ | draft |
-| `unnest_filter_pushdown` | B フィルタ | draft |
-| `recursive_termination_predicate_pushdown` | B フィルタ | draft |
-| `cast_pushdown_on_comparison` | B フィルタ | draft |
-| `extract_year_sargable` | B フィルタ | draft |
-| `comparison_self_predicates` | B フィルタ | draft |
-| `eliminate_false_selection` | C 削除・簡約 | draft |
-| `eliminate_true_selection` | C 削除・簡約 | draft |
-| `join_on_false_to_empty` | C 削除・簡約 | draft |
-| `join_empty_simplification` | C 削除・簡約 | draft |
-| `setop_empty_simplification` | C 削除・簡約 | draft |
-| `setop_empty_identity` | C 削除・簡約 | draft |
-| `eliminate_sort_under_unordered_consumer` | C 削除・簡約 | draft |
-| `no_op_window_elimination` | C 削除・簡約 | draft |
-| `self_join_elimination` | C 削除・簡約 | draft |
-| `redundant_join_predicate_elimination` | C 削除・簡約 | draft |
-| `pk_unique_distinct_elimination` | C 削除・簡約 | draft |
-| `not_null_is_not_null_elimination` | C 削除・簡約 | draft |
-| `join_identity_dummy` | C 削除・簡約 | draft |
-| `merge_projections` | D Projection | draft |
 | `push_projection_through_join` | D Projection | draft |
-| `push_projection_through_union` | D Projection | draft |
-| `push_projection_through_aggregation` | D Projection | draft |
-| `merge_limits` | E LIMIT/SORT | draft |
-| `push_limit_through_projection` | E LIMIT/SORT | draft |
-| `topn_push_through_projection` | E LIMIT/SORT | draft |
-| `union_all_push_limit` | E LIMIT/SORT | draft |
-| `push_limit_through_left_join` | E LIMIT/SORT | draft |
-| `limit_push_through_sort` | E LIMIT/SORT | draft |
-| `sort_merge_of_compatible_orders` | E LIMIT/SORT | draft |
-| `distinct_over_group_by` | F 集約 | draft |
-| `distinct_over_distinct` | F 集約 | draft |
+| `union_to_union_all_plus_distinct` | J 集合演算（Wave D 待ち） | draft |
+| `setop_to_existence_join` | H 結合種別（Wave D 待ち） | [統合後](part2-rules/logical/setop_to_existence_join.md)（旧: [INTERSECT](part2-rules/logical/intersect_to_semijoin.md)・[EXCEPT](part2-rules/logical/except_to_antijoin.md)） |
 | `distinct_and_group_by_interchange` | F 集約 | draft |
-| `count_star_rewrite_on_not_null` | F 集約 | draft |
-| `aggregate_union_transpose` | F 集約 | draft |
-| `filter_aggregate_pushdown` | F 集約 | draft |
-| `split_window` | G ウィンドウ | draft |
-| `merge_adjacent_windows` | G ウィンドウ | draft |
-| `push_selection_through_window` | G ウィンドウ | draft |
 | `unique_semi_to_inner` | H 結合種別 | draft |
-| `outer_to_anti_join` | H 結合種別 | draft |
 | `right_to_left_outer_join` | H 結合種別 | draft |
 | `full_outer_join_decomposition` | H 結合種別 | draft |
-| `outer_to_inner_join_on_null_rejecting_filter` | H 結合種別 | draft |
+| `outer_join_associativity` | A 結合順序 | draft |
+| `semi_join_inner_join_reorder` | A 結合順序（旧 `push_semi_join_through_inner_join` 統合） | draft |
+| `semi_join_commutativity` | A 結合順序 | draft |
 | `in_list_to_semi_join` | H 結合種別 | draft |
-| `setop_to_existence_join` | H 結合種別 | [統合後](part2-rules/logical/setop_to_existence_join.md)（旧: [INTERSECT](part2-rules/logical/intersect_to_semijoin.md)・[EXCEPT](part2-rules/logical/except_to_antijoin.md)） |
-| `push_semi_join_through_inner_join` | H 結合種別 | draft |
-| `push_filter_past_setop` | J 集合演算 | draft |
-| `union_to_union_all_plus_distinct` | J 集合演算 | draft |
-| `union_all_merge` | J 集合演算 | draft |
-| `values_fold_into_union` | J 集合演算 | draft |
-| `push_not_through_expression` | K その他 | draft |
-| `apply_decorrelate_to_join` | 現行登録 | 未執筆 |
-| `topn_push_through_proven_one_to_one_join` | 現行登録 | draft |
 | `or_to_union` | 現行登録 | draft |
-| `distinct_eager_over_join` | 現行登録 | draft |
-| `topn_push_through_union_all` | 現行登録 | draft |
-| `window_halo_topn` | 現行登録 | draft |
-| `push_topn_with_ties_through_left_join` | 現行登録 | draft |
-| `distinct_idempotent_aggregate_elimination` | F 集約 | draft |
 | `inner_join_to_semijoin_idempotent_aggs` | F 集約 | draft |
-| `having_extremum_bound_pushdown` | F 集約 | draft |
-| `outer_to_inner_join_on_null_rejecting_having` | H 結合種別 | draft |
 | `eager_aggregation_over_join` | F 集約 | draft |
-| `constant_unnest_to_values` | 現行登録 | draft |
-| `limit_prefix_ordered_window` | 現行登録 | draft |
-| `limit_prefix_unordered_window` | 現行登録 | draft |
-| `disjoint_union_group_by_bypass` | F 集約 | [draft](part2-rules/logical/disjoint_union_group_by_bypass.md) |
-| `outer_to_anti_join_through_inner_join` | H 結合種別 | [draft](part2-rules/logical/outer_to_anti_join_through_inner_join.md) |
-| `self_join_agg_to_window` | G ウィンドウ | [draft](part2-rules/logical/self_join_agg_to_window.md) |
-| `eager_distinct_fact_keys_before_join` | F 集約 | [draft](part2-rules/logical/eager_distinct_fact_keys_before_join.md) |
-| `limit_push_through_proven_one_to_one_join` | E LIMIT/SORT | [draft](part2-rules/logical/limit_push_through_proven_one_to_one_join.md) |
-| `push_extended_selection_through_aggregation` | B フィルタ | [draft](part2-rules/logical/push_extended_selection_through_aggregation.md) |
+| `aggregate_union_transpose` | F 集約（旧 `disjoint_union_group_by_bypass` 統合） | draft |
+| `self_join_agg_to_window` | G ウィンドウ（Wave D 待ち） | [draft](part2-rules/logical/self_join_agg_to_window.md) |
+| `eager_distinct_below_join` | F 集約（旧 `distinct_eager_over_join` + `eager_distinct_fact_keys_before_join` 統合） | draft |
+
+*(Stage 1a RBO 7 パス（`plan/optimizer.cpp`）: `outer_join_reduce`, `unused_join_elim`, `scalar_and_filter_simplify`, `equivalence_class_propagate`, `order_by_normalize`, `outer_join_on_pushdown`, `disjunctive_envelope`。Stage 1b RBO 16 パス（`plan/normalize/rbo_passes.cpp`）: `apply_decorrelate`, `simplify_selections_and_joins`, `outer_join_reduce_tree`, `outer_to_anti`, `push_filter_through_ops`, `push_filter_to_scan`, `tree_equivalence_propagate`, `simplify_projections`, `simplify_aggregates`, `eliminate_redundant_distinct`, `simplify_sorts_and_limits`, `push_limit_topn_through_proj`, `push_limit_topn_through_union_all`, `push_limit_topn_through_join`, `simplify_and_schedule_windows`, `simplify_setops_unnest_cte`。旧 62 本の論理 RBO 章 `part2-rules/logical/*.md` は Stage 1b の解説資料として保持。撤去済み: `dynamic_filter_pushdown_join`、`filter_aggregate_pushdown`、スカラー 6 本。)*
 
 ### 実装 Rule(44 本)
 
