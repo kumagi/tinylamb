@@ -1461,30 +1461,24 @@ size_t CountNestedCteRefs(  // NOLINT(misc-no-recursion)
   }
   return cnt;
 }
-Expr FoldSimpleIntArith(const Expr& e) {  // NOLINT(misc-no-recursion)
-  if (!e || e->Type() != TT::kBinaryExp) {
+// Folds closed constant subexpressions (e.g. `2001 + 1`) with the canonical
+// expression rewriter's AST-evaluating fold rules. Subtrees that read a
+// ParameterSlot, overflow, or otherwise fail to evaluate stay unfolded.
+Expr FoldClosedConstants(const Expr& e) {
+  static const ExpressionRuleSet kFoldRules = [] {
+    ExpressionRuleSet rules;
+    for (const auto& rule : ExpressionRuleSet::Default().Rules()) {
+      if (rule.Name() == "fold_binary" || rule.Name() == "fold_unary") {
+        rules.Add(rule);
+      }
+    }
+    return rules;
+  }();
+  if (!e) {
     return e;
   }
-  const auto& b = e->AsBinaryExpression();
-  Expr l = FoldSimpleIntArith(b.Left()), r = FoldSimpleIntArith(b.Right());
-  if (IsNonParamConstant(l) && IsNonParamConstant(r)) {
-    const auto &lv = l->AsConstantValue().GetValue(),
-               &rv = r->AsConstantValue().GetValue();
-    int64_t out = 0;
-    if (!lv.IsNull() && !rv.IsNull() && !lv.IsUnsigned() && !rv.IsUnsigned() &&
-        lv.type == VT::kInt64 && rv.type == VT::kInt64 &&
-        ((b.Op() == BO::kAdd &&
-          !__builtin_add_overflow(lv.value.int_value, rv.value.int_value,
-                                  &out)) ||
-         (b.Op() == BO::kSubtract &&
-          !__builtin_sub_overflow(lv.value.int_value, rv.value.int_value,
-                                  &out)))) {
-      return ConstantValueExp(Value(out));
-    }
-  }
-  return (l.get() != b.Left().get() || r.get() != b.Right().get())
-             ? BinExp(std::move(l), b.Op(), std::move(r))
-             : e;
+  auto folded = ExpressionRewriter(kFoldRules).TryRewrite(e);
+  return folded.HasValue() && folded.Value() ? folded.MoveValue() : e;
 }
 bool CteBodyTakesRestriction(Stmt& body, vector<Stmt*>* targets,
                              StrSet* outputs, vector<Str>* tables_out) {
@@ -1687,8 +1681,8 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
         bop != BO::kGreaterThanEquals) {
       return false;
     }
-    const Expr lhs = FoldSimpleIntArith(bin.Left());
-    const Expr rhs = FoldSimpleIntArith(bin.Right());
+    const Expr lhs = FoldClosedConstants(bin.Left());
+    const Expr rhs = FoldClosedConstants(bin.Right());
     auto try_side = [&](const Expr& c_expr, const Expr& v_expr,
                         BO eff_op) -> bool {
       if (!IsCol(c_expr) || !IsNonParamConstant(v_expr)) {
@@ -2439,7 +2433,7 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx) {
             ContainsParameterSlot(conj)) {
           continue;
         }
-        Expr stripped = FoldSimpleIntArith(MapExpression(
+        Expr stripped = FoldClosedConstants(MapExpression(
             conj, [](const Expr& e) { return e->Type() != TT::kQueryExp; },
             [&](const Expr& e) -> Expr {
               return (IsCol(e) && Col(e).schema == alias)
