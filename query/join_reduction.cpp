@@ -1774,8 +1774,9 @@ bool ReduceNestedJoinList(  // NOLINT(misc-no-recursion)
     Src& s = (*srcs)[i];
     StrSet right;
     CollectSourceNames(s, &right);
-    const bool reducible =
-        IsNestedJoinGroup(s) || (!s.query && !s.unnest && !s.from_nested_join);
+    const bool reducible = (IsNestedJoinGroup(s) ||
+                            (!s.query && !s.unnest && !s.from_nested_join)) &&
+                           (!IsRF(s.join_type) || s.using_columns.empty());
     if (i > 0 && reducible) {
       const JT jt = ReducedOuterJoinType(
           s.join_type, [&] { return rej(prefix); }, [&] { return rej(right); });
@@ -1801,8 +1802,10 @@ bool ReduceOuterJoins(Stmt* st, Txn* ctx) {
   auto usable = [](const Expr& e) { return e && !ContainsQueryExpression(e); };
   bool has_w = usable(st->WhereClause()), has_h = usable(st->Having());
   auto is_outer = [](const Src& s) {
-    return (s.join_type == JT::kLeft || IsRF(s.join_type)) && !s.query &&
-           !s.unnest && (!s.from_nested_join || IsNestedJoinGroup(s));
+    return (s.join_type == JT::kLeft ||
+            (IsRF(s.join_type) && s.using_columns.empty())) &&
+           !s.query && !s.unnest &&
+           (!s.from_nested_join || IsNestedJoinGroup(s));
   };
   auto has_group = [](const Src& s) { return IsNestedJoinGroup(s); };
   const bool any_group = rg::any_of(st->Sources(), has_group);

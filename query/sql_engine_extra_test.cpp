@@ -136,10 +136,12 @@ TEST_F(SqlEngineExtraTest, GroupedBudgetedSearchUsesSessionOnly) {
   PreparedPlanSessionCache cache;
   ScopedPreparedPlanSession scope(&cache);
   const std::string sql =
-      "SELECT a.k, COUNT(*) FROM t a JOIN t b ON a.k=b.k "
-      "JOIN t c ON a.k=c.k JOIN t d ON a.k=d.k JOIN t e ON a.k=e.k "
-      "JOIN t f ON a.k=f.k "
-      "WHERE a.k <= 1 GROUP BY a.k";
+      "SELECT a.k, COUNT(*) FROM t a "
+      "LEFT JOIN t b ON a.k=b.k LEFT JOIN t c ON b.k=c.k "
+      "LEFT JOIN t d ON c.k=d.k LEFT JOIN t e ON d.k=e.k "
+      "LEFT JOIN t f ON e.k=f.k LEFT JOIN t g ON f.k=g.k "
+      "LEFT JOIN t h ON g.k=h.k LEFT JOIN t i ON h.k=i.k "
+      "LEFT JOIN t j ON i.k=j.k WHERE a.k <= 1 GROUP BY a.k";
   const auto key = ExtractSqlTemplate(sql).fingerprint;
   const std::vector<Row> rows = {Row({Value(1), Value(1)})};
 
@@ -161,15 +163,21 @@ TEST_F(SqlEngineExtraTest, BudgetedSearchReplaysOnlyTheSameSessionStatement) {
   *context_ = database_->BeginContext();
   PreparedPlanSessionCache cache;
   ScopedPreparedPlanSession scope(&cache);
-  // Six independent sources exercise the join search cap with one output
-  // row per source. Their aggregates must still read the current snapshot.
+  // Ten sources chained with LEFT JOIN hit the Cascades step budget cap
+  // (step_budget_exhausted) via outer-join associativity without triggering
+  // join_enum_degraded. Their aggregates must still read the current snapshot.
   const auto query = [](int first_limit) {
     std::string sql = "SELECT * FROM ";
-    for (int i = 1; i <= 6; ++i) {
-      if (i != 1) sql += ", ";
+    for (int i = 1; i <= 10; ++i) {
+      if (i != 1) sql += " LEFT JOIN ";
       sql += "(SELECT COUNT(DISTINCT k) AS n" + std::to_string(i) +
              " FROM t WHERE k <= " + std::to_string(i == 1 ? first_limit : i) +
              ") AS src" + std::to_string(i);
+      if (i != 1) {
+        sql += " ON src" + std::to_string(i - 1) + ".n" +
+               std::to_string(i - 1) + " <= src" + std::to_string(i) + ".n" +
+               std::to_string(i);
+      }
     }
     return sql;
   };
@@ -181,8 +189,8 @@ TEST_F(SqlEngineExtraTest, BudgetedSearchReplaysOnlyTheSameSessionStatement) {
                                   database_->SchemaEpoch());
   };
 
-  ExpectQuery(
-      sql, {Row({Value(1), Value(2), Value(3), Value(3), Value(3), Value(3)})});
+  ExpectQuery(sql, {Row({Value(1), Value(2), Value(3), Value(3), Value(3),
+                         Value(3), Value(3), Value(3), Value(3), Value(3)})});
   auto cached = lookup();
   ASSERT_TRUE(cached && cached->program && cached->select_shape);
   EXPECT_EQ(cached->select_shape->bounded_search_sql, sql);
@@ -201,13 +209,13 @@ TEST_F(SqlEngineExtraTest, BudgetedSearchReplaysOnlyTheSameSessionStatement) {
   ASSERT_SUCCESS(context_->PreCommit());
   *context_ = database_->BeginContext();
   const auto before = PlanCacheStats().replays.load();
-  ExpectQuery(
-      sql, {Row({Value(1), Value(2), Value(3), Value(4), Value(4), Value(4)})});
+  ExpectQuery(sql, {Row({Value(1), Value(2), Value(3), Value(4), Value(4),
+                         Value(4), Value(4), Value(4), Value(4), Value(4)})});
   EXPECT_EQ(PlanCacheStats().replays.load(), before + 1);
   EXPECT_EQ(lookup(), cached);
-  ExpectQuery(
-      query(2),
-      {Row({Value(2), Value(2), Value(3), Value(4), Value(4), Value(4)})});
+  ExpectQuery(query(2),
+              {Row({Value(2), Value(2), Value(3), Value(4), Value(4), Value(4),
+                    Value(4), Value(4), Value(4), Value(4)})});
   EXPECT_EQ(PlanCacheStats().replays.load(), before + 1);
   EXPECT_NE(lookup(), cached);
 

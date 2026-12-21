@@ -1538,7 +1538,8 @@ TEST_F(SelectRewritesTest, WindowHaloAndOuterFetchTiesSqlParity) {
       explain_text += r.ToString();
       explain_text += '\n';
     }
-    EXPECT_NE(explain_text.find("window_halo_topn"), std::string::npos)
+    EXPECT_NE(explain_text.find("rbo:simplify_and_schedule_windows"),
+              std::string::npos)
         << explain_text;
     EXPECT_TRUE(explain_text.find("TopN (limit=13, offset=8)") !=
                     std::string::npos ||

@@ -82,6 +82,7 @@
 #include "plan/implementation_rules.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/plan.hpp"
 #include "plan/projection_plan.hpp"
@@ -868,7 +869,7 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
                                 ? NotComparisonFreeRules()
                                 : opt_options.expression_rules);
       rw.set_schema(&in_sc);
-      return rw.TryRewrite(e);
+      return rw.TryRewrite(e, RewriteContext::kPredicate);
     };
     auto rw1 = rewrite_once(raw);
     if (!rw1.HasValue() || !rw1.Value()) {
@@ -2853,7 +2854,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
   const bool need_distinct = distinct && !plan->EnforcesDistinct();
   const bool need_sort =
       !order_expressions.empty() &&
-      !plan->IsOrderedBy(order_expressions, order_ascending, order_nulls_first);
+      !plan->SatisfiesOrder(order_expressions, order_ascending,
+                            order_nulls_first);
   const bool need_limit =
       (has_limit && limit == 0) ||
       ((has_limit || offset != 0) && !plan->EnforcesLimit(limit, offset));
@@ -6139,6 +6141,19 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
   }
 
   const auto optimize_memo = [&]() -> optional<cas::BestPlan> {
+    normalize::RboOptions rbo_opts;
+    // All callers wrap `best->plan` in enclosing Projection/GroupBy/Window/
+    // QUALIFY/DISTINCT ON outside `memo`; disable outer_to_anti because
+    // AncestorsAllowAntiJoin treats empty ancestors as allowing anti-join.
+    rbo_opts.disabled_passes.insert("outer_to_anti");
+    auto normalized =
+        normalize::NormalizeMemoRoot(memo, current_group, rbo_opts);
+    if (!normalized.HasValue()) {
+      LOG(WARN) << "NormalizeMemoRoot failed: "
+                << ToString(normalized.GetStatus());
+      return nullopt;
+    }
+    current_group = normalized.Value().root;
     cas::RuleContext rc;
     rc.transaction = &ctx;
     for (const string& rel : table_relations) {
