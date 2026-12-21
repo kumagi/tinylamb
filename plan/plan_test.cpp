@@ -445,6 +445,56 @@ TEST_F(PlanTest, HashBuildCostIgnoresLayoutGenerationSeed) {
   EXPECT_EQ(b->EmitRowCount(), 5000U);
 }
 
+TEST_F(PlanTest, ExistenceBuildPreservesResidualShortCircuitAndProbeRows) {
+  auto ctx = rs_->BeginReadOnlyContext();
+  const auto left = std::make_shared<ValuesPlan>(
+      Schema("a", {Column("k", ValueType::kInt64),
+                   Column("tag", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(1), Value(10)}), Row({Value(1), Value(11)}),
+                       Row({Value(2), Value(12)}), Row({Value(), Value(13)})});
+  const auto right = std::make_shared<ValuesPlan>(
+      Schema("b",
+             {Column("k", ValueType::kInt64), Column("d", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(1), Value(2)}), Row({Value(1), Value(0)}),
+                       Row({Value(1), Value(3)})});
+  // Both traversal directions encounter a match before the zero divisor.
+  // A left build would evaluate every pair, including the failing middle row.
+  const auto residual = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a.k"), BinaryOperation::kModulo,
+                          ColumnValueExp("b.d")),
+      BinaryOperation::kEquals, ConstantValueExp(Value(1)));
+  enum class Mode { kPlain, kResidual, kReduced };
+  for (auto kind : {JoinKind::kSemi, JoinKind::kAnti}) {
+    for (auto mode : {Mode::kPlain, Mode::kResidual, Mode::kReduced}) {
+      SCOPED_TRACE(static_cast<int>(kind));
+      SCOPED_TRACE(static_cast<int>(mode));
+      ProductPlan join(left, {ColumnName("a.k")}, right, {ColumnName("b.k")},
+                       HashJoinMode::kHybrid, kind);
+      if (mode == Mode::kReduced) join.PreferSemiReduction();
+      join.PreferBuildLeft();
+      if (mode == Mode::kResidual) join.SetJoinNotes({}, residual);
+
+      EXPECT_EQ(join.CanBuildLeftForExistence(), mode == Mode::kPlain);
+      EXPECT_EQ(join.BuildLeft(), mode == Mode::kPlain);
+      auto exec = join.EmitExecutor(ctx);
+      std::vector<int64_t> tags;
+      Row row;
+      while (exec->Next(&row, nullptr)) {
+        ASSERT_EQ(row.Count(), 2U);
+        ASSERT_EQ(row[1].type, ValueType::kInt64);
+        tags.push_back(row[1].value.int_value);
+      }
+
+      ASSERT_SUCCESS(exec->GetStatus());
+      std::sort(tags.begin(), tags.end());
+      const std::vector<int64_t> expected = kind == JoinKind::kSemi
+                                                ? std::vector<int64_t>{10, 11}
+                                                : std::vector<int64_t>{12, 13};
+      EXPECT_EQ(tags, expected);
+    }
+  }
+}
+
 TEST_F(PlanTest, UnknownJoinRowsDoNotMakeTheWiderBuildFree) {
   auto ctx = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left, ctx.GetTable("Sc1"));

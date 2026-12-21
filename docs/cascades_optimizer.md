@@ -372,6 +372,12 @@ must survive, including when the domain exceeds its cap. Key-only
 deduplication could discard the only witness. See
 `HashSemiReductionSqlTest.ResidualNeedsLaterRowsWithTheSameKey`.
 
+A left build for SEMI or ANTI preserves each left row until all probes
+finish. Cascades only offers it for equijoins without residuals or
+semi-reduction. A residual could raise an error after the first match,
+and reducing the output side could discard duplicates or unmatched rows.
+`ProductPlan::BuildLeft` checks the same conditions for explicit preferences.
+
 ## Rule precondition gates and D5 audit (docs/design.md D5)
 
 Every logical equivalence rule must carry a precondition gate that proves the

@@ -513,11 +513,18 @@ size_t ProductPlan::BuildRows(const Plan& side) {
   return rows;
 }
 
+bool ProductPlan::CanBuildLeftForExistence() const noexcept {
+  // A left build scans every matching pair. A residual may fail or have
+  // effects after the first match would have ended a left probe. Semi
+  // reduction may also drop unmatched build rows and collapse duplicates,
+  // which is only sound when the build contributes no output rows.
+  return (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti) &&
+         !right_tbl_ && !left_cols_.empty() && !residual_note_ &&
+         !semi_reduction_;
+}
+
 bool ProductPlan::BuildLeft() const noexcept {
-  if (prefer_build_left_ && right_tbl_ == nullptr && !left_cols_.empty() &&
-      (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti)) {
-    return true;
-  }
+  if (prefer_build_left_ && CanBuildLeftForExistence()) return true;
   if (ForcesRightBuild(kind_, right_tbl_, left_cols_.empty())) return false;
   if (dynamic_filter_) return dynamic_filter_build_left_;
   auto weight = [](const Plan& side) {

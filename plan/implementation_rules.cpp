@@ -2156,6 +2156,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         pp->PreferSemiReduction();
         cost = std::max(0.0, cost + ((lr * 0.25) + (rr * 0.25) - (rr - kept)));
       }
+      const bool offer_left_build = mode == HashJoinMode::kHybrid && !any_ns &&
+                                    lr * 4.0 < rr && rr >= 256.0 &&
+                                    pp->CanBuildLeftForExistence();
       Plan p =
           (residual && kind == JK::kInner && !ContainsVolatileCall(residual))
               ? WrapSel(std::move(pp), residual)
@@ -2172,16 +2175,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                   << rd.str() << "]";
       }
       out.push_back(MkAlt(std::move(p), cost, est));
-      // Phase 4A: RightSemi / RightAnti (build_left=true) candidate when left
-      // is much smaller than right and semi-reduction is not already active.
-      const bool semi_red_active =
-          (kind == JK::kSemi || kind == JK::kAnti ||
-           kind == JK::kNullAwareAnti) &&
-          !any_ns &&
-          SemiReductionProfitable(left.plan, eq.lcols, right.plan, eq.rcols);
-      if ((kind == JK::kSemi || kind == JK::kAnti) && !any_ns &&
-          !semi_red_active && lr * 4.0 < rr && rr >= 256.0 &&
-          mode == HashJoinMode::kHybrid) {
+      if (offer_left_build) {
         auto rpp = make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
                                             mode, kind, equi_rows);
         rpp->PreferBuildLeft();
