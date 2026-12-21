@@ -1271,6 +1271,15 @@ optional<llvm::CmpInst::Predicate> CmpPred(BO op) noexcept {
                                         static_cast<size_t>(BO::kEquals)])
                           : std::nullopt;
 }
+optional<llvm::CmpInst::Predicate> UCmpPred(BO op) noexcept {
+  using P = llvm::CmpInst;
+  static constexpr array<P::Predicate, 6> kP{P::ICMP_EQ,  P::ICMP_NE,
+                                             P::ICMP_ULT, P::ICMP_ULE,
+                                             P::ICMP_UGT, P::ICMP_UGE};
+  return IsComparison(op) ? optional(kP[static_cast<size_t>(op) -
+                                        static_cast<size_t>(BO::kEquals)])
+                          : std::nullopt;
+}
 pair<Val*, Val*> EmitOvf(IrUnit& u, Intr::ID id, Val* a, Val* b) {
   auto* p = u.b.CreateCall(u.Intrinsic(id, {u.i64}), {a, b});
   return {u.b.CreateExtractValue(p, 0), u.b.CreateExtractValue(p, 1)};
@@ -3110,8 +3119,20 @@ Val* EmitAffixMatch(IrUnit& u, SliceViewIr text, SliceViewIr needle,
   return u.Phi2(u.i64, u.I64(1), hit, u.I64(0), miss);
 }
 
-// BYTES has unsigned lexicographic order. Only read the common prefix,
-// then use the lengths to break a tie. Neither input needs a terminator.
+Val* EmitMemcmp(IrUnit& u, Val* lhs, Val* rhs, Val* len) {
+  static_assert(sizeof(int) == 4);
+  auto* size_type = u.b.getIntNTy(8 * sizeof(size_t));
+  auto* callee = u.DeclareHelper(
+      "memcmp", u.i32, {u.ptr, u.ptr, size_type},
+      llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref), {0, 1}, {0, 1});
+  return u.b.CreateCall(callee,
+                        {lhs, rhs, u.b.CreateZExtOrTrunc(len, size_type)});
+}
+
+// BYTES and uncollated VARCHAR (Collation::kNone) use unsigned lexicographic
+// byte order. Only read the common prefix, then use the lengths to break a
+// tie. Neither input needs a terminator. Used when either side is a raw
+// frame-relative literal (not a 16B zero-padded StringSlice).
 Val* EmitBytesComparison(IrUnit& u, BO op, SliceViewIr left,
                          SliceViewIr right) {
   if (op == BO::kEquals || op == BO::kNotEquals) {
@@ -3121,21 +3142,107 @@ Val* EmitBytesComparison(IrUnit& u, BO op, SliceViewIr left,
   auto* n = u.Sel(u.Ule(left.length, right.length), left.length, right.length);
   auto* cmp = u.IfElse(
       u.Eq(n, u.I64(0)), "bytes.empty", [&] { return u.I32(0); },
-      [&] {
-        static_assert(sizeof(int) == 4);
-        auto* size_type = u.b.getIntNTy(8 * sizeof(size_t));
-        auto* callee = u.DeclareHelper(
-            "memcmp", u.i32, {u.ptr, u.ptr, size_type},
-            llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref), {0, 1},
-            {0, 1});
-        return u.b.CreateCall(callee, {left.data, right.data,
-                                       u.b.CreateZExtOrTrunc(n, size_type)});
-      });
-  const auto pred = *CmpPred(op);
+      [&] { return EmitMemcmp(u, left.data, right.data, n); });
+  const auto spred = *CmpPred(op);
+  const auto upred = *UCmpPred(op);
   auto* zero = u.I32(0);
   return u.Z64(u.Sel(u.Eq(cmp, zero),
-                     u.b.CreateICmp(pred, left.length, right.length),
-                     u.b.CreateICmp(pred, cmp, zero)));
+                     u.b.CreateICmp(upred, left.length, right.length),
+                     u.b.CreateICmp(spred, cmp, zero)));
+}
+
+// Direct unsigned lexicographic comparison of two 16B zero-padded StringSlice
+// descriptors (8B-aligned, active non-NULL lanes only).
+Val* EmitStringSliceComparison(IrUnit& u, BO op, Val* lhs_slot, Val* rhs_slot) {
+  static_assert(sizeof(StringSlice) == 16 && alignof(StringSlice) == 8 &&
+                offsetof(StringSlice, length) == 0 &&
+                offsetof(StringSlice, prefix) == 4 &&
+                offsetof(StringSlice, tail) == 8 &&
+                StringSlice::kInlineLimit == 12);
+  static_assert(std::endian::native == std::endian::little ||
+                std::endian::native == std::endian::big);
+  if (op == BO::kEquals || op == BO::kNotEquals) {
+    // Word 0 holds {uint32_t length, char prefix[4]} (zero-padded).
+    Val* l_w0 = u.Load(u.i64, lhs_slot);
+    Val* r_w0 = u.Load(u.i64, rhs_slot);
+    Val* eq = u.IfElse(
+        u.Eq(l_w0, r_w0), "slice.eq.head",
+        [&]() -> Val* {
+          Val* len = u.Load(u.i32, lhs_slot);
+          Val* l_tail = Gep(u, u.i8, lhs_slot, u.I64(8));
+          Val* r_tail = Gep(u, u.i8, rhs_slot, u.I64(8));
+          return u.IfElse(
+              u.Ule(len, u.I32(StringSlice::kInlineLimit)), "slice.eq.inline",
+              [&]() -> Val* {
+                // Zero-padded inlined_tail[8] compares in one 8B word.
+                return u.Eq(u.Load(u.i64, l_tail), u.Load(u.i64, r_tail));
+              },
+              [&]() -> Val* {
+                // len > 12 => len - 4 >= 9 > 0; prefix[0..3] already matched.
+                Val* lp = Gep(u, u.i8, u.Load(u.ptr, l_tail), u.I64(4));
+                Val* rp = Gep(u, u.i8, u.Load(u.ptr, r_tail), u.I64(4));
+                return u.Eq(EmitMemcmp(u, lp, rp, u.Sub(len, u.I32(4))),
+                            u.I32(0));
+              });
+        },
+        [&]() -> Val* { return BFalse(u); });
+    return u.Z64(op == BO::kEquals ? eq : u.Not(eq));
+  }
+  auto to_be = [&](Val* v) -> Val* {
+    if constexpr (std::endian::native == std::endian::little) {
+      return u.b.CreateCall(u.Intrinsic(Intr::bswap, {v->getType()}), {v});
+    }
+    return v;
+  };
+  const auto spred = *CmpPred(op);
+  const auto upred = *UCmpPred(op);
+  // Zero-padded prefix[4] (and inlined_tail[8] below): if the first differing
+  // byte index k >= min(ll, rl), the shorter side holds 0x00 at k while the
+  // longer side holds a non-zero byte, so unsigned big-endian order still
+  // yields shorter < longer. Ties break on length to handle embedded NULs.
+  Val* lp = to_be(u.Load(u.i32, Gep(u, u.i8, lhs_slot, u.I64(4))));
+  Val* rp = to_be(u.Load(u.i32, Gep(u, u.i8, rhs_slot, u.I64(4))));
+  Val* res = u.IfElse(
+      u.Ne(lp, rp), "slice.ord.pfx",
+      [&]() -> Val* { return u.b.CreateICmp(upred, lp, rp); },
+      [&]() -> Val* {
+        Val* ll = u.Load(u.i32, lhs_slot);
+        Val* rl = u.Load(u.i32, rhs_slot);
+        Val* min_len = u.Sel(u.Ule(ll, rl), ll, rl);
+        return u.IfElse(
+            u.Ule(min_len, u.I32(4)), "slice.ord.short",
+            [&]() -> Val* { return u.b.CreateICmp(upred, ll, rl); },
+            [&]() -> Val* {
+              Val* l_inl = u.Ule(ll, u.I32(StringSlice::kInlineLimit));
+              Val* r_inl = u.Ule(rl, u.I32(StringSlice::kInlineLimit));
+              Val* l_tail = Gep(u, u.i8, lhs_slot, u.I64(8));
+              Val* r_tail = Gep(u, u.i8, rhs_slot, u.I64(8));
+              return u.IfElse(
+                  u.And(l_inl, r_inl), "slice.ord.inline",
+                  [&]() -> Val* {
+                    Val* lt = to_be(u.Load(u.i64, l_tail));
+                    Val* rt = to_be(u.Load(u.i64, r_tail));
+                    return u.Sel(u.Eq(lt, rt), u.b.CreateICmp(upred, ll, rl),
+                                 u.b.CreateICmp(upred, lt, rt));
+                  },
+                  [&]() -> Val* {
+                    // min_len > 4 => min_len - 4 >= 1. Non-inbounds GEP on
+                    // the unselected inline tail is never dereferenced.
+                    Val* l_rest =
+                        u.Sel(l_inl, l_tail,
+                              Gep(u, u.i8, u.Load(u.ptr, l_tail), u.I64(4)));
+                    Val* r_rest =
+                        u.Sel(r_inl, r_tail,
+                              Gep(u, u.i8, u.Load(u.ptr, r_tail), u.I64(4)));
+                    Val* cmp =
+                        EmitMemcmp(u, l_rest, r_rest, u.Sub(min_len, u.I32(4)));
+                    return u.Sel(u.Eq(cmp, u.I32(0)),
+                                 u.b.CreateICmp(upred, ll, rl),
+                                 u.b.CreateICmp(spred, cmp, u.I32(0)));
+                  });
+            });
+      });
+  return u.Z64(res);
 }
 
 // Fixed-width calls return a tag separately from the result word. No bit
@@ -3558,8 +3665,9 @@ bool CanSinkStageErrors(const LambScalar* program) noexcept {
   for (const auto& inst : program->code) {
     if (inst.kind == kCallBuiltin && !IsInlineStageBuiltin(*program, inst))
       return false;
-    if ((inst.kind == kBinary || inst.kind == kNullIf) &&
-        program->code[inst.lhs].type == ValueType::kVarChar)
+    if (inst.kind == kBinary &&
+        program->code[inst.lhs].type == ValueType::kVarChar &&
+        LambScalar::IsLike(inst.op))
       return false;
   }
   return true;
@@ -4599,15 +4707,23 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               like_length = invariants.front();
               invariants = invariants.subspan(1);
             }
-            const bool is_bytes =
-                program.code[inst.lhs].type == ValueType::kBytes;
+            // EmitStage only binds Collation::kNone, non-JSON, non-interval
+            // VARCHAR slices (enforced by BindStageInputs / high_program).
+            // Only LIKE/NOT LIKE still calls TinylambCompareText.
+            const bool direct_slice_cmp =
+                program.code[inst.lhs].type == ValueType::kBytes ||
+                !LambScalar::IsLike(compare);
             auto* result = u.IfElse(
                 active, "compare_text",
                 [&]() -> Val* {
-                  if (is_bytes)
+                  if (direct_slice_cmp) {
+                    if (mask == 0)
+                      return EmitStringSliceComparison(u, compare, lhs.bits,
+                                                       rhs.bits);
                     return EmitBytesComparison(
                         u, compare, EmitSliceView(u, lhs.bits, mask & 1),
                         EmitSliceView(u, rhs.bits, mask & 2));
+                  }
                   if (!like_length) return runtime_compare();
                   return u.IfElse(
                       u.Eq(like_length, u.I64(UINT64_MAX)), "like.runtime",
@@ -4622,8 +4738,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       });
                 },
                 [&] { return u.I64(0); });
-            if (is_bytes) {
-              // EmitBytesComparison is total and only returns 0 or 1.
+            if (direct_slice_cmp) {
+              // Direct bytewise comparison is total and only returns 0 or 1.
               failed = child_failed;
             } else {
               runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
@@ -5518,21 +5634,7 @@ bool TryEvaluateChunkWithJit(const JitBranchlessProgram& jit,
         return false;
       }
       auto& lut = dict_luts[dpred_idx];
-      // Resolve timestamp semantics once per dictionary entry, before LLVM
-      // sees only the lookup table and codes.
-      const bool timestamp =
-          IsComparison(dpred->op) && LooksLikeTimestampText(dpred->pattern);
-      const Value rhs = timestamp ? Value(string(dpred->pattern)) : Value();
       for (size_t e = 0; e < entries.size(); ++e) {
-        if (timestamp && LooksLikeTimestampText(entries[e])) {
-          auto result =
-              TryEvaluateBinary(dpred->op, Value(string(entries[e])), rhs);
-          if (!result.HasValue() || result.Value().IsNull()) {
-            return false;
-          }
-          lut[e] = result.Value().AsInt64();
-          continue;
-        }
         lut[e] =
             EvalDictVarcharPred(dpred->op, entries[e], dpred->pattern) ? 1 : 0;
       }

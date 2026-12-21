@@ -7451,7 +7451,7 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
   const LambScalar text_cmp{
       {{kInput, 0, 0, {}, ValueType::kVarChar},
        {kInput, 1, 0, {}, ValueType::kVarChar},
-       {kBinary, 0, 1, BinaryOperation::kEquals, ValueType::kInt64}}};
+       {kBinary, 0, 1, BinaryOperation::kLike, ValueType::kInt64}}};
   const LambScalar num_cmp{
       {{kInput, 0, 0, {}, ValueType::kNumeric},
        {kInput, 1, 0, {}, ValueType::kNumeric},
@@ -9149,6 +9149,428 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
                        out_n.data(), nullptr, nullptr, nullptr, &da),
       UINT64_MAX);
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(), ++expected_v);
+}
+
+TEST(JitTest, U3VarCharDirectSliceCompareIrAvoidsCompareTextHelper) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+
+  constexpr std::array kOps{Op::kEquals,         Op::kNotEquals,
+                            Op::kLessThan,       Op::kLessThanEquals,
+                            Op::kGreaterThan,    Op::kGreaterThanEquals,
+                            Op::kIsDistinctFrom, Op::kIsNotDistinctFrom};
+
+  IrDumpCapture dump;
+  for (const auto op : kOps) {
+    const LambScalar cc{{{kInput, 0, 0, {}, VT::kVarChar},
+                         {kInput, 1, 0, {}, VT::kVarChar},
+                         {kBinary, 0, 1, op, VT::kInt64}}};
+    const LambScalar cl{{{kInput, 0, 0, {}, VT::kVarChar},
+                         {kLiteral, 0, 0, {}, VT::kVarChar},
+                         {kBinary, 0, 1, op, VT::kInt64}}};
+    ASSERT_TRUE(cc.Valid());
+    ASSERT_TRUE(cl.Valid());
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(cc));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(cl));
+  }
+  const LambScalar nullif_cc{{{kInput, 0, 0, {}, VT::kVarChar},
+                              {kInput, 1, 0, {}, VT::kVarChar},
+                              {kNullIf, 0, 1, Op::kEquals, VT::kVarChar}}};
+  const LambScalar nullif_cl{{{kInput, 0, 0, {}, VT::kVarChar},
+                              {kLiteral, 0, 0, {}, VT::kVarChar},
+                              {kNullIf, 0, 1, Op::kEquals, VT::kVarChar}}};
+  const LambScalar lit_lit{{{kLiteral, 0, 0, {}, VT::kVarChar},
+                            {kLiteral, 1, 0, {}, VT::kVarChar},
+                            {kBinary, 0, 1, Op::kLessThan, VT::kInt64}}};
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(nullif_cc));
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(nullif_cl));
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(lit_lit));
+
+  const auto pre_files = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  const auto opt_files = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+  ASSERT_EQ(pre_files.size(), kOps.size() * 2 + 3);
+  ASSERT_EQ(opt_files.size(), pre_files.size());
+  bool saw_eq_head = false;
+  bool saw_ord_pfx = false;
+  bool saw_bswap = false;
+  bool saw_memcmp = false;
+  for (size_t i = 0; i < pre_files.size(); ++i) {
+    ExpectCommonIrInvariants(pre_files[i], "vc.pre." + std::to_string(i));
+    ExpectCommonIrInvariants(opt_files[i], "vc.ll." + std::to_string(i));
+    EXPECT_EQ(pre_files[i].find("TinylambCompareText"), std::string::npos) << i;
+    EXPECT_EQ(opt_files[i].find("TinylambCompareText"), std::string::npos) << i;
+    saw_eq_head |= pre_files[i].find("slice.eq.head") != std::string::npos;
+    saw_ord_pfx |= pre_files[i].find("slice.ord.pfx") != std::string::npos;
+    saw_bswap |= pre_files[i].find("llvm.bswap.i32") != std::string::npos &&
+                 pre_files[i].find("llvm.bswap.i64") != std::string::npos;
+    saw_memcmp |= pre_files[i].find("@memcmp(") != std::string::npos;
+  }
+  EXPECT_TRUE(saw_eq_head);
+  EXPECT_TRUE(saw_ord_pfx);
+  if constexpr (std::endian::native == std::endian::little) {
+    EXPECT_TRUE(saw_bswap);
+  }
+  EXPECT_TRUE(saw_memcmp);
+
+  // LIKE still routes through TinylambCompareText.
+  IrDumpCapture like_dump;
+  const LambScalar like_cc{{{kInput, 0, 0, {}, VT::kVarChar},
+                            {kInput, 1, 0, {}, VT::kVarChar},
+                            {kBinary, 0, 1, Op::kLike, VT::kInt64}}};
+  const LambScalar not_like_cl{{{kInput, 0, 0, {}, VT::kVarChar},
+                                {kLiteral, 0, 0, {}, VT::kVarChar},
+                                {kBinary, 0, 1, Op::kNotLike, VT::kInt64}}};
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(like_cc));
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(not_like_cl));
+  const auto like_pre =
+      like_dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  ASSERT_EQ(like_pre.size(), 2U);
+  for (const auto& ir : like_pre) {
+    EXPECT_NE(ir.find("@TinylambCompareText("), std::string::npos);
+  }
+}
+
+TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  const auto make_slice = [](std::string_view s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+  const auto make_text_lit = [](std::string_view s) {
+    const size_t body_words = (s.size() + 7) / 8;
+    std::vector<int64_t> frame(2 + body_words, 0);
+    frame[0] = 1;
+    frame[1] = static_cast<int64_t>(s.size());
+    if (!s.empty()) std::memcpy(frame.data() + 2, s.data(), s.size());
+    return frame;
+  };
+  const auto byte_cmp = [](std::string_view a, std::string_view b) -> int {
+    const size_t n = std::min(a.size(), b.size());
+    if (n > 0) {
+      const int c = std::memcmp(a.data(), b.data(), n);
+      if (c != 0) return c < 0 ? -1 : 1;
+    }
+    return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
+  };
+  const auto eval_op = [&](Op op, std::string_view a, bool an,
+                           std::string_view b,
+                           bool bn) -> std::pair<int64_t, uint8_t> {
+    if (op == Op::kIsDistinctFrom || op == Op::kIsNotDistinctFrom) {
+      const bool same = (an && bn) || (!an && !bn && byte_cmp(a, b) == 0);
+      return {(op == Op::kIsDistinctFrom ? !same : same) ? 1 : 0, 0};
+    }
+    if (an || bn) return {0, 1};
+    const int c = byte_cmp(a, b);
+    bool r = false;
+    switch (op) {
+      case Op::kEquals:
+        r = c == 0;
+        break;
+      case Op::kNotEquals:
+        r = c != 0;
+        break;
+      case Op::kLessThan:
+        r = c < 0;
+        break;
+      case Op::kLessThanEquals:
+        r = c <= 0;
+        break;
+      case Op::kGreaterThan:
+        r = c > 0;
+        break;
+      case Op::kGreaterThanEquals:
+        r = c >= 0;
+        break;
+      default:
+        break;
+    }
+    return {r ? 1 : 0, 0};
+  };
+
+  using namespace std::string_literals;
+  const std::vector<std::string> corpus{
+      ""s,
+      "\0"s,
+      "\0\0"s,
+      "a"s,
+      "a\0"s,
+      "a\0b"s,
+      "a\x01"s,
+      "ab"s,
+      "abc"s,
+      "abcd"s,
+      "abcd\0"s,
+      "abcde"s,
+      "abcde\0"s,
+      "abcdefgh"s,
+      "abcdefghijk"s,
+      "abcdefghijk\0"s,
+      "abcdefghijkl"s,
+      "abcdefghijkl\0"s,
+      "abcdefghijklm"s,
+      "abcdefghijkln"s,
+      "abcdXefghijkl"s,
+      "abcdefghijklmnop"s,
+      std::string(64, 'a'),
+      std::string(16, 'a') + std::string(48, 'b'),
+      "\x7f"s,
+      "\x80"s,
+      "\xff"s,
+      "abc\x7f"s,
+      "abc\x80"s,
+      "abc\xff"s,
+      "abcdefghijk\x7f"s,
+      "abcdefghijk\x80"s,
+      "abcdefghijkl\x80"s,
+      "abcdefghijkl\xff"s,
+      // Timestamp-like strings must compare in pure unsigned byte order.
+      "2026-01-01 00:00:00.5+00"s,
+      "2026-01-01 00:00:00.500+00"s,
+      "2021-01-01 00:00:00+05:30"s,
+      "2020-12-31 18:30:00Z"s,
+  };
+  constexpr size_t kTimestampStart = 34;
+  ASSERT_EQ(corpus.size(), kTimestampStart + 4);
+
+  const size_t m = corpus.size();
+  const size_t total = m * m + 3;
+  std::vector<StringSlice> lhs_s(total), rhs_s(total);
+  std::vector<uint64_t> lhs_bm((total + 63) / 64, 0);
+  std::vector<uint64_t> rhs_bm((total + 63) / 64, 0);
+  for (size_t i = 0; i < m; ++i) {
+    for (size_t j = 0; j < m; ++j) {
+      lhs_s[i * m + j] = make_slice(corpus[i]);
+      rhs_s[i * m + j] = make_slice(corpus[j]);
+    }
+  }
+  const auto set_null = [](std::vector<uint64_t>& bm, size_t r) {
+    bm[r >> 6] |= 1ULL << (r & 63);
+  };
+  set_null(lhs_bm, m * m);
+  rhs_s[m * m] = make_slice(corpus[3]);
+  lhs_s[m * m + 1] = make_slice(corpus[18]);
+  set_null(rhs_bm, m * m + 1);
+  set_null(lhs_bm, m * m + 2);
+  set_null(rhs_bm, m * m + 2);
+
+  const LambScalar::Input pair_in[] = {{lhs_s.data(), lhs_bm.data()},
+                                       {rhs_s.data(), rhs_bm.data()}};
+  std::vector<StringSlice> single_s(m + 1);
+  for (size_t i = 0; i < m; ++i) single_s[i] = make_slice(corpus[i]);
+  std::vector<uint64_t> single_bm((m + 1 + 63) / 64, 0);
+  set_null(single_bm, m);
+  const LambScalar::Input single_in{single_s.data(), single_bm.data()};
+
+  constexpr std::array kOps{Op::kEquals,         Op::kNotEquals,
+                            Op::kLessThan,       Op::kLessThanEquals,
+                            Op::kGreaterThan,    Op::kGreaterThanEquals,
+                            Op::kIsDistinctFrom, Op::kIsNotDistinctFrom};
+  const std::vector<size_t> lit_indices{0,  1,  3,  4,  9,  11, 16,
+                                        17, 18, 22, 25, 34, 35};
+
+  for (const auto tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    const ScopedTier force(tier);
+    std::vector<int64_t> out(total);
+    std::vector<uint8_t> nulls(total);
+    for (const auto vt : {VT::kVarChar, VT::kBytes}) {
+      SCOPED_TRACE(ValueTypeToString(vt));
+      for (const auto op : kOps) {
+        SCOPED_TRACE(static_cast<int>(op));
+        const LambScalar cc{{{kInput, 0, 0, {}, vt},
+                             {kInput, 1, 0, {}, vt},
+                             {kBinary, 0, 1, op, VT::kInt64}}};
+        auto kcc = JitInt64Kernels::CompileStage(cc);
+        ASSERT_TRUE(kcc);
+        ASSERT_EQ(kcc->RunStage(pair_in, nullptr, nullptr, total, out.data(),
+                                nulls.data()),
+                  total);
+        for (size_t r = 0; r < total; ++r) {
+          const bool ln = (lhs_bm[r >> 6] >> (r & 63)) & 1U;
+          const bool rn = (rhs_bm[r >> 6] >> (r & 63)) & 1U;
+          const std::string_view lv = ln ? std::string_view{} : lhs_s[r].View();
+          const std::string_view rv = rn ? std::string_view{} : rhs_s[r].View();
+          const auto [ev, en] = eval_op(op, lv, ln, rv, rn);
+          ASSERT_EQ(nulls[r], en) << r;
+          if (!en) ASSERT_EQ(out[r], ev) << r;
+        }
+      }
+    }
+
+    // Check AST parity on non-timestamp VARCHAR pairs for Tier B once.
+    if (tier == Tier::kTierB) {
+      for (const auto op : kOps) {
+        for (size_t i = 0; i < kTimestampStart; i += 3) {
+          for (size_t j = 0; j < kTimestampStart; j += 3) {
+            ASSIGN_OR_ASSERT_FAIL(
+                Value, ast,
+                TryEvaluateBinary(op, Value(std::string(corpus[i])),
+                                  Value(std::string(corpus[j]))));
+            const auto [ev, en] =
+                eval_op(op, corpus[i], false, corpus[j], false);
+            EXPECT_EQ(en, 0U);
+            EXPECT_EQ(ast.AsInt64(), ev) << i << " vs " << j;
+          }
+        }
+      }
+    }
+
+    // Explicit timestamp-like pure byte-order check.
+    const size_t ts_a = kTimestampStart, ts_b = kTimestampStart + 1;
+    EXPECT_LT(byte_cmp(corpus[ts_a], corpus[ts_b]), 0);  // '+' < '0'
+    const size_t tz_a = kTimestampStart + 2, tz_b = kTimestampStart + 3;
+    EXPECT_GT(byte_cmp(corpus[tz_a], corpus[tz_b]), 0);  // "2021-..." > "2020-"
+
+    // Col-vs-literal and literal-vs-col (raw_literal path).
+    for (const auto op : kOps) {
+      const LambScalar cl{{{kInput, 0, 0, {}, VT::kVarChar},
+                           {kLiteral, 0, 0, {}, VT::kVarChar},
+                           {kBinary, 0, 1, op, VT::kInt64}}};
+      const LambScalar lc{{{kLiteral, 0, 0, {}, VT::kVarChar},
+                           {kInput, 0, 0, {}, VT::kVarChar},
+                           {kBinary, 0, 1, op, VT::kInt64}}};
+      auto kcl = JitInt64Kernels::CompileStage(cl);
+      auto klc = JitInt64Kernels::CompileStage(lc);
+      ASSERT_TRUE(kcl);
+      ASSERT_TRUE(klc);
+      std::vector<int64_t> sv(m + 1);
+      std::vector<uint8_t> sn(m + 1);
+      for (const size_t li : lit_indices) {
+        const auto frame = make_text_lit(corpus[li]);
+        ASSERT_EQ(kcl->RunStage(&single_in, frame.data(), nullptr, m + 1,
+                                sv.data(), sn.data()),
+                  m + 1);
+        for (size_t i = 0; i <= m; ++i) {
+          const bool in_n = i == m;
+          const auto [ev, en] =
+              eval_op(op, in_n ? std::string_view{} : corpus[i], in_n,
+                      corpus[li], false);
+          ASSERT_EQ(sn[i], en) << i << " lit=" << li;
+          if (!en) ASSERT_EQ(sv[i], ev) << i << " lit=" << li;
+        }
+        ASSERT_EQ(klc->RunStage(&single_in, frame.data(), nullptr, m + 1,
+                                sv.data(), sn.data()),
+                  m + 1);
+        for (size_t i = 0; i <= m; ++i) {
+          const bool in_n = i == m;
+          const auto [ev, en] =
+              eval_op(op, corpus[li], false,
+                      in_n ? std::string_view{} : corpus[i], in_n);
+          ASSERT_EQ(sn[i], en) << i << " lit=" << li;
+          if (!en) ASSERT_EQ(sv[i], ev) << i << " lit=" << li;
+        }
+      }
+    }
+
+    // NULLIF, kNull literal, and arena-produced UPPER() slice (incl. NULL).
+    const LambScalar nullif_p{{{kInput, 0, 0, {}, VT::kVarChar},
+                               {kInput, 1, 0, {}, VT::kVarChar},
+                               {kNullIf, 0, 1, Op::kEquals, VT::kVarChar}}};
+    const LambScalar eq_null{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kNull, 0, 0, {}, VT::kVarChar},
+         {kBinary, 0, 1, Op::kIsNotDistinctFrom, VT::kInt64}}};
+    const LambScalar upper_eq{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kCallBuiltin, 0, 0, {}, VT::kVarChar, {}, SF::kUpper, 1},
+         {kInput, 1, 0, {}, VT::kVarChar},
+         {kBinary, 1, 2, Op::kEquals, VT::kInt64}}};
+    auto k_nullif = JitInt64Kernels::CompileStage(nullif_p);
+    auto k_eqn = JitInt64Kernels::CompileStage(eq_null);
+    auto k_up = JitInt64Kernels::CompileStage(upper_eq);
+    ASSERT_TRUE(k_nullif);
+    ASSERT_TRUE(k_eqn);
+    ASSERT_TRUE(k_up);
+
+    for (const size_t n :
+         {size_t{0}, size_t{1}, size_t{63}, size_t{64}, size_t{65}}) {
+      std::vector<uint32_t> rev(n);
+      for (size_t i = 0; i < n; ++i) rev[i] = static_cast<uint32_t>(n - 1 - i);
+      for (const bool use_sel : {false, true}) {
+        const uint32_t* s = (use_sel && n > 0) ? rev.data() : nullptr;
+        ASSERT_EQ(k_nullif->RunStage(pair_in, nullptr, s, n, out.data(),
+                                     nulls.data()),
+                  n);
+        for (size_t i = 0; i < n; ++i) {
+          const size_t p = s ? s[i] : i;
+          const bool same = lhs_s[p].View() == rhs_s[p].View();
+          ASSERT_EQ(nulls[i], same ? 1U : 0U);
+          if (!same) {
+            EXPECT_EQ(std::bit_cast<const StringSlice*>(out[i])->View(),
+                      lhs_s[p].View());
+          }
+        }
+      }
+    }
+
+    ASSERT_EQ(k_eqn->RunStage(&single_in, nullptr, nullptr, m + 1, out.data(),
+                              nulls.data()),
+              m + 1);
+    for (size_t i = 0; i <= m; ++i) {
+      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ(out[i], i == m ? 1 : 0);
+    }
+
+    const std::string lo_long = "hello_world_12345";
+    const std::string hi_long = "HELLO_WORLD_12345";
+    const std::array<StringSlice, 3> u_lhs{make_slice("ab"),
+                                           make_slice(lo_long), StringSlice{}};
+    const std::array<StringSlice, 3> u_rhs{
+        make_slice("AB"), make_slice(hi_long), make_slice("X")};
+    const uint64_t u_bm = 1ULL << 2;
+    const LambScalar::Input u_in[] = {{u_lhs.data(), &u_bm},
+                                      {u_rhs.data(), nullptr}};
+    LambStageArena arena;
+    ASSERT_EQ(k_up->RunStage(u_in, nullptr, nullptr, 3, out.data(),
+                             nulls.data(), nullptr, nullptr, nullptr, &arena),
+              3U);
+    EXPECT_EQ(nulls[0], 0U);
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(nulls[1], 0U);
+    EXPECT_EQ(out[1], 1);
+    EXPECT_EQ(nulls[2], 1U);
+
+    // LIKE continues to work, including trailing unescaped backslash errors.
+    const LambScalar like_p{{{kInput, 0, 0, {}, VT::kVarChar},
+                             {kLiteral, 0, 0, {}, VT::kVarChar},
+                             {kBinary, 0, 1, Op::kLike, VT::kInt64}}};
+    const LambScalar like_err{{{kInput, 0, 0, {}, VT::kVarChar},
+                               {kLiteral, 0, 0, {}, VT::kVarChar},
+                               {kBinary, 0, 1, Op::kLike, VT::kInt64},
+                               {kIsError, 2}}};
+    auto k_like = JitInt64Kernels::CompileStage(like_p);
+    auto k_lerr = JitInt64Kernels::CompileStage(like_err);
+    ASSERT_TRUE(k_like);
+    ASSERT_TRUE(k_lerr);
+    const StringSlice hay = make_slice("abcdef");
+    const LambScalar::Input h_in{&hay, nullptr};
+    const auto pat_mid = make_text_lit("%cd%");
+    const auto pat_bad = make_text_lit("abc\\");
+    ASSERT_EQ(k_like->RunStage(&h_in, pat_mid.data(), nullptr, 1, out.data(),
+                               nulls.data()),
+              1U);
+    EXPECT_EQ(nulls[0], 0U);
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(k_like->RunStage(&h_in, pat_bad.data(), nullptr, 1, out.data(),
+                               nulls.data()),
+              UINT64_MAX);
+    ASSERT_EQ(k_lerr->RunStage(&h_in, pat_bad.data(), nullptr, 1, out.data(),
+                               nulls.data()),
+              1U);
+    EXPECT_EQ(nulls[0], 0U);
+    EXPECT_EQ(out[0], 1);
+  }
 }
 
 }  // namespace tinylamb
