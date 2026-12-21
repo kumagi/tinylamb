@@ -5592,8 +5592,8 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   const auto c2 = counts();
-  EXPECT_EQ(c2[0] - c1[0], 0U);
-  EXPECT_EQ(c2[1] - c1[1], 3U);
+  EXPECT_EQ(c2[0] - c1[0], 2U);
+  EXPECT_EQ(c2[1] - c1[1], 1U);
   EXPECT_EQ(c2[2] - c1[2], 0U);
 
   // All three caches partition by tier.
@@ -5618,17 +5618,18 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   EXPECT_EQ(counts(), c3);
 
-  // TINYLAMB_JIT_TIER=a forces Tier A onto a stage and isolates it from B/D.
+  // TINYLAMB_JIT_TIER=b forces Tier B onto a stage/group-agg and isolates it
+  // from A/D.
   {
-    const ScopedEnvVar env_a("TINYLAMB_JIT_TIER", "a");
+    const ScopedEnvVar env_b("TINYLAMB_JIT_TIER", "b");
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
     EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   }
   const auto c4 = counts();
-  EXPECT_EQ(c4[0] - c3[0], 2U);
-  EXPECT_EQ(c4[1] - c3[1], 0U);
+  EXPECT_EQ(c4[0] - c3[0], 0U);
+  EXPECT_EQ(c4[1] - c3[1], 2U);
   EXPECT_EQ(c4[2] - c3[2], 0U);
 }
 

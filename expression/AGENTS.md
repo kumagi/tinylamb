@@ -52,10 +52,12 @@ after clearing null-supplying columns via `Column::Projected`.
   C++ control loop with general `kStage` / `kTryStage` span callbacks and no
   LLVM codegen). It runs the tiered M5 LLVM middle-end (`TINYLAMB_JIT_TIER=a|b|d`
   overrides; `tier` is part of all 3 JIT cache keys, with pre/post
-  `verifyModule`): Tier A (`always-inline` + lean `PassBuilder` pipeline, no
-  `LoopVectorize`/`SLPVectorize`, default for single-row `JitProbe`), Tier B
-  (target-aware `O2`, `CodeGenOptLevel::Default`, default for stages/batch
-  probe/group-agg), and Tier D (diagnostic: strips optional
+  `verifyModule`): Tier A (`always-inline` + lean `PassBuilder` pipeline with
+  `loop-rotate` + `licm`, no `LoopVectorize`/`SLPVectorize`, default for
+  single-row `JitProbe`, flat error-sinkable/explicit-SIMD stages, and
+  `JitGroupAggKernel`), Tier B (target-aware `O2`, `CodeGenOptLevel::Default`,
+  default for packed/non-sinkable stages and batch probe), and Tier D
+  (diagnostic: strips optional
   attrs/metadata/poison flags, disables loop vectorization, `mem2reg`,
   `CodeGenOptLevel::None`, plus entry-point pointer-disjointness checks);
   `TINYLAMB_JIT_DISABLE_OPT=1` disables opt passes and `TINYLAMB_JIT_DUMP_DIR`

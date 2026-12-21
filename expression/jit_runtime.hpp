@@ -863,7 +863,8 @@ struct IrUnit {
   template <typename BodyFn>
   std::vector<V> ForLoop(F fn, V start, V end, V step, llvm::ArrayRef<V> inits,
                          B done_bb, const std::string& tag, BodyFn&& body,
-                         bool nuw_step = false) {
+                         bool nuw_step = false,
+                         bool disable_vec_unroll = false) {
     auto* pred = b.GetInsertBlock();
     auto *hdr = BB(fn, tag + ".h"), *body_bb = BB(fn, tag + ".b");
     const bool own_done = (done_bb == nullptr);
@@ -893,7 +894,24 @@ struct IrUnit {
     for (size_t i = 0; i < phis.size(); ++i) {
       phis[i]->addIncoming(next_vals[i], latch);
     }
-    b.CreateBr(hdr);
+    auto* back_br = b.CreateBr(hdr);
+    if (disable_vec_unroll) {
+      auto& lctx = *ctx;
+      auto* no_vec = llvm::MDNode::get(
+          lctx,
+          {llvm::MDString::get(lctx, "llvm.loop.vectorize.enable"),
+           llvm::ConstantAsMetadata::get(llvm::ConstantInt::getFalse(lctx))});
+      auto* no_interleave = llvm::MDNode::get(
+          lctx,
+          {llvm::MDString::get(lctx, "llvm.loop.interleave.count"),
+           llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, 1))});
+      auto* no_unroll = llvm::MDNode::get(
+          lctx, {llvm::MDString::get(lctx, "llvm.loop.unroll.disable")});
+      auto* loop_id = llvm::MDNode::getDistinct(
+          lctx, {nullptr, no_vec, no_interleave, no_unroll});
+      loop_id->replaceOperandWith(0, loop_id);
+      back_br->setMetadata(llvm::LLVMContext::MD_loop, loop_id);
+    }
     if (own_done) {
       b.SetInsertPoint(done_bb);
     }

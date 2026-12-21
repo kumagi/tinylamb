@@ -444,7 +444,8 @@ CachedEnvTier g_jit_tier_env;
 inline constexpr llvm::StringLiteral kTierAPipeline =
     "always-inline,"
     "function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,"
-    "loop-mssa(licm),gvn,dse,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
+    "loop(loop-rotate),loop-mssa(licm),gvn,dse,adce,"
+    "instcombine<no-verify-fixpoint>,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
 
 void DisableLoopVectorization(llvm::Function& fn) {
@@ -1726,9 +1727,11 @@ OptK JitInt64Kernels::Impl::Compile(
                          layouts.empty() && columns.empty() &&
                          stage_ir->CanSinkErrors() &&
                          CanEmitSimdStage(programs, filter);
+  const bool lean_stage =
+      want_simd || (layouts.empty() && stage_ir->CanSinkErrors());
   const auto tier = jit_detail::ResolveJitCompileTier(
-      want_simd ? jit_detail::JitCompileTier::kTierA
-                : jit_detail::JitCompileTier::kTierB);
+      lean_stage ? jit_detail::JitCompileTier::kTierA
+                 : jit_detail::JitCompileTier::kTierB);
   unsigned simd_width = 0;
   if (want_simd && tier != jit_detail::JitCompileTier::kTierD) {
     if (compile_on_miss) InitializeLlvm();
@@ -6519,7 +6522,7 @@ void CodegenBuilder::EmitStage(
                     return {u.Or(st[0], load_in(u.i64, bm, w,
                                                 /*inbounds=*/true))};
                   },
-                  /*nuw_step=*/true);
+                  /*nuw_step=*/true, /*disable_vec_unroll=*/true);
               Val* tail_bits = u.IfElse(
                   has_tail, "bm.tail",
                   [&]() -> Val* {
@@ -8061,7 +8064,7 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
     return std::nullopt;
   }
   const auto tier =
-      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
   string key = "GA;t=" + Str(tier) + ";";
   key.reserve(specs.size() * 8 + 16);
   for (const auto& sp : specs) {
