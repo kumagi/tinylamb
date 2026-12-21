@@ -1391,13 +1391,6 @@ struct JitInt64Kernels::Impl {
   jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
   double compile_ms{0};
 };
-namespace {
-bool IsPair(span<const JitBatchKernel::Input> inputs, size_t i) noexcept {
-  using Input = JitBatchKernel::Input;
-  return inputs[i] == Input::kFilterProject && i + 1 < inputs.size() &&
-         (inputs[i + 1] == Input::kDense || inputs[i + 1] == Input::kSelection);
-}
-}  // namespace
 #ifdef TINYLAMB_HAS_LLVM
 namespace {
 using jit_detail::IrUnit;
@@ -10010,16 +10003,17 @@ void JitBatchKernel::Run(void* frame, const Calls& calls) const noexcept {
       const auto nonempty = calls[kNonEmpty](frame, 0);
       if (nonempty < 0) return;
       if (nonempty == 0) break;
-      if (IsPair(inputs_, i)) {
-        const auto result = calls[kTryPair](frame, i);
-        if (result < 0) return;
-        if (result == 0) {
-          ++i;
+      if (inputs_[i] == Input::kStage) {
+        const auto consumed = calls[kTryStage](frame, i);
+        if (consumed < 0) return;
+        if (consumed > 0) {
+          const uint32_t span = static_cast<uint32_t>(consumed);
+          if (span > inputs_.size() - i) return;
+          i += span - 1U;
           continue;
         }
       }
-      if (inputs_[i] == Input::kSelection ||
-          inputs_[i] == Input::kFilterProject) {
+      if (inputs_[i] == Input::kSelection || inputs_[i] == Input::kStage) {
         const auto result = calls[kSelect](frame, i);
         if (result < 0) return;
         if (result == 0) continue;

@@ -1951,7 +1951,7 @@ const JitInt64Kernels* BindSelectionSlot(std::atomic<size_t>& row_counter,
                                          Compile compile) {
   if (threshold == SIZE_MAX) return nullptr;
   // Keep counting up to threshold even after an R4b cache hit so callers
-  // sharing this counter (e.g. FilterOp::TrySelectProject) still observe
+  // sharing this counter (e.g. ProjectOp::TryRunFusedStage) still observe
   // true row volume when deciding whether to compile an uncached fused kernel.
   bool reached = true;
   if (row_counter.load(std::memory_order_relaxed) < threshold) {
@@ -5952,22 +5952,19 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   return col;
 }
 
-bool FilterOp::CanFuse(const ProjectOp& project) const {
-  // Both descriptors have been matched against the bound expression and its
-  // physical input layout in the operator constructors.
-  return compiled_->stage && compiled_->estimate &&
-         project.compiled_->filter_origin == compiled_->estimate->origin &&
-         project.compiled_->bound_count != 0 &&
-         project.input_schema_ == input_schema_;
+bool ProjectOp::CanFuseFilter(const FilterOp& filter) const {
+  return filter.compiled_->stage && filter.compiled_->estimate &&
+         compiled_->fused_stage && compiled_->bound_count != 0 &&
+         input_schema_ == filter.input_schema_;
 }
 
-StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
-                                          const DataChunk& input,
-                                          ProjectOp& project,
-                                          DataChunk* output) {
+StatusOr<bool> ProjectOp::TryRunFusedStage(PipelineContext* ctx,
+                                           const DataChunk& input,
+                                           FilterOp& filter,
+                                           DataChunk* output) {
   const size_t n = input.Size();
   if (!output || &input == output || !n || n > kDefaultVectorSize ||
-      input.PhysicalSize() > UINT32_MAX || !CanFuse(project))
+      input.PhysicalSize() > UINT32_MAX || !CanFuseFilter(filter))
     return false;
   auto check = [&]() {
     return ctx ? ctx->CheckCancelled()
@@ -5976,22 +5973,24 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   RETURN_IF_FAIL(check());
 
   // Only the path that publishes a batch may consume eligibility credit.
-  const size_t before = compiled_->flat.rows.load(std::memory_order_relaxed);
+  const size_t before =
+      filter.compiled_->flat.rows.load(std::memory_order_relaxed);
   const bool allow_jit =
-      JitInt64Kernels::Available() && compiled_->threshold != SIZE_MAX;
-  const bool native = allow_jit && (before >= compiled_->threshold ||
-                                    n >= compiled_->threshold - before);
+      JitInt64Kernels::Available() && filter.compiled_->threshold != SIZE_MAX;
+  const bool native = allow_jit && (before >= filter.compiled_->threshold ||
+                                    n >= filter.compiled_->threshold - before);
   bool ran_native = false;
-  ASSIGN_OR_RETURN(bool, ran,
-                   project.TryRunStage(ctx, input, output, nullptr, this,
-                                       native, &ran_native));
+  ASSIGN_OR_RETURN(
+      bool, ran,
+      TryRunStage(ctx, input, output, nullptr, &filter, native, &ran_native));
   if (!ran) return false;
   const size_t count = output->Size();
-  if (compiled_->threshold != SIZE_MAX && before < compiled_->threshold)
-    compiled_->flat.rows.fetch_add(n, std::memory_order_relaxed);
-  RecordBatch(n, count);
+  if (filter.compiled_->threshold != SIZE_MAX &&
+      before < filter.compiled_->threshold)
+    filter.compiled_->flat.rows.fetch_add(n, std::memory_order_relaxed);
+  filter.RecordBatch(n, count);
   if (!ran_native) return true;
-  compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
+  filter.compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
   if (ctx) ctx->lamb_fused_jit_batches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
@@ -6872,7 +6871,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         }
         compiled->stage_program =
             StageProgram::Build(nullptr, projs, in_cols, out_slots, pass);
-        if (stage && !stage->filter_origin &&
+        if (stage && !stage->HasFusedFilter() &&
             stage->stage_program.rof_planned &&
             compiled->stage_program == stage->stage_program) {
           compiled->stage_program.regions = stage->stage_program.regions;
@@ -6889,10 +6888,11 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
       if (matches && !stage->result_slots.empty())
         matches = stage->items.size() == 1 && compiled->dag &&
                   compiled->dag->stage == stage->items.front();
-      if (matches && compiled->bound_count == stage->OutputCount() &&
+      if (matches && stage->HasFusedFilter() &&
+          compiled->bound_count == stage->OutputCount() &&
           compiled->bound_count + direct == outputs.size() &&
           outputs.size() == expressions_.size())
-        compiled->filter_origin = stage->filter_origin;
+        compiled->fused_stage = true;
       if (!outputs.empty() && last_use.size() == input_schema_.ColumnCount()) {
         // Repeated references copy all but the last output. No input moves
         // until every expression has succeeded.
@@ -6916,7 +6916,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         compiled->outputs.clear();
         compiled->bound_count = 0;
         compiled->wide = false;
-        compiled->filter_origin.reset();
+        compiled->fused_stage = false;
         compiled->transfers.clear();
       }
     }

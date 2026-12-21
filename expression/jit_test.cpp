@@ -2368,11 +2368,11 @@ TEST(JitTest, FilterProjectCommitsOrFallsBackIndependentlyPerBatch) {
   calls[K::kNonEmpty] = [](void* p, uint32_t) noexcept {
     return static_cast<Frame*>(p)->empty ? 0 : 1;
   };
-  calls[K::kTryPair] = [](void* p, uint32_t slot) noexcept {
+  calls[K::kTryStage] = [](void* p, uint32_t slot) noexcept {
     auto& f = *static_cast<Frame*>(p);
-    f.events.emplace_back(K::kTryPair, slot);
+    f.events.emplace_back(K::kTryStage, slot);
     const auto& batch = f.remaining.front();
-    if (!batch.pair) f.empty = batch.empty_after;
+    if (batch.pair > 0) f.empty = batch.empty_after;
     return batch.pair;
   };
   calls[K::kSelect] = [](void* p, uint32_t slot) noexcept {
@@ -2395,57 +2395,60 @@ TEST(JitTest, FilterProjectCommitsOrFallsBackIndependentlyPerBatch) {
     f.remaining = f.remaining.subspan(1);
     return 0;
   };
-  const std::array inputs{K::Input::kPassThrough, K::Input::kFilterProject,
+  const std::array inputs{K::Input::kPassThrough, K::Input::kStage,
                           K::Input::kDense, K::Input::kDense};
   const K kernel(inputs, true, true);
-  const std::array batches{Batch{0, -1},
-                           Batch{1, 1},
-                           Batch{1, 0},
+  const std::array batches{Batch{2, -1},
+                           Batch{0, 1},
+                           Batch{0, 0},
                            Batch{-1, -1, true},
-                           Batch{0, -1, false, true},
-                           Batch{1, 0, false, true},
+                           Batch{2, -1, false, true},
+                           Batch{0, 0, false, true},
                            Batch{-1, -1},
-                           Batch{0, 0}};
+                           Batch{2, 0}};
   Frame frame{batches, {}};
   frame.events.reserve(batches.size() * 6);
 
   kernel.Run(&frame, calls);
 
   EXPECT_FALSE(kernel.Native());
-  const Event pair{K::kTryPair, 1}, select{K::kSelect, 1},
+  const Event stage{K::kTryStage, 1}, select{K::kSelect, 1},
       filter{K::kTransform, 1}, project{K::kTransform, 2},
       next{K::kTransform, 3}, publish{K::kPublish, 1};
   const std::vector<Event> expected{
-      pair,    next,    publish,  // Both slots committed.
-      pair,    select,  filter,  project, next,    publish,
-      pair,    select,  project, next,    publish,  // Filter handled.
+      stage,   next,    publish,  // Both slots committed.
+      stage,   select,  filter,  project, next,    publish,
+      stage,   select,  project, next,    publish,  // Filter handled.
       publish,                                      // Empty input.
-      pair,    publish,                             // Empty fused result.
-      pair,    select,  publish,                    // Empty fallback selection.
-      pair};  // Error stops before publication.
+      stage,   publish,                             // Empty fused result.
+      stage,   select,  publish,                    // Empty fallback selection.
+      stage};  // Error stops before publication.
   EXPECT_EQ(frame.events, expected);
   EXPECT_EQ(frame.remaining.size(), 2U);
 
-  // Only the second marker has a valid partner. The others must behave
-  // as ordinary filters even if a later pair falls back.
+  // A 3-op fused stage skips all 3 slots; an out-of-bounds span stops safely.
+  const std::array multi_batches{Batch{3, -1}, Batch{4, -1}};
+  Frame multi{multi_batches, {}};
+  kernel.Run(&multi, calls);
+  EXPECT_EQ(multi.events, (std::vector<Event>{stage, publish, stage}));
+  EXPECT_EQ(multi.remaining.size(), 1U);
+
+  // Non-adjacent or declined kStage markers fall back to ordinary selection.
   using I = K::Input;
-  const std::array malformed{I::kFilterProject, I::kFilterProject,
-                             I::kSelection,     I::kFilterProject,
-                             I::kPassThrough,   I::kFilterProject};
-  const K overlapping(malformed, true, true);
-  const std::array attempts{Batch{0, 0}, Batch{1, 0}};
+  const std::array fallback{I::kStage, I::kSelection, I::kPassThrough,
+                            I::kStage};
+  const K declined(fallback, true, true);
+  const std::array attempts{Batch{0, 0}};
   Frame retry{attempts, {}};
-  retry.events.reserve(12);
+  retry.events.reserve(8);
 
-  overlapping.Run(&retry, calls);
+  declined.Run(&retry, calls);
 
-  EXPECT_FALSE(overlapping.Native());
-  const Event first{K::kSelect, 0}, second{K::kSelect, 2},
-      before_pass{K::kSelect, 3}, last{K::kSelect, 5};
-  const std::vector<Event> valid_only{
-      first, pair,   before_pass, last,        publish, first,
-      pair,  select, second,      before_pass, last,    publish};
-  EXPECT_EQ(retry.events, valid_only);
+  EXPECT_FALSE(declined.Native());
+  const std::vector<Event> expected_retry{{K::kTryStage, 0}, {K::kSelect, 0},
+                                          {K::kSelect, 1},   {K::kTryStage, 3},
+                                          {K::kSelect, 3},   publish};
+  EXPECT_EQ(retry.events, expected_retry);
 }
 
 TEST(JitTest, BatchLoopYieldsAfterEmptyPublicationAndAbortsOnError) {

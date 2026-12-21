@@ -258,7 +258,7 @@ TEST(HighProgramTest, FusionRequiresCompleteComputedAndDirectOutputCoverage) {
   ASSERT_SUCCESS(high.GetStatus());
   auto code = high.Instructions();
   auto stage = code.back().ProjectionStage();
-  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
   ASSERT_EQ(stage->OutputCount(), 2U);
   EXPECT_EQ(stage->OutputSlot(1), 2U);
 
@@ -273,7 +273,7 @@ TEST(HighProgramTest, FusionRequiresCompleteComputedAndDirectOutputCoverage) {
       ImportHigh(std::make_shared<ProjectionPlan>(filter, columns));
   ASSERT_SUCCESS(with_constant.GetStatus());
   auto fused = with_constant.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(fused && fused->filter_origin);
+  ASSERT_TRUE(fused && fused->HasFusedFilter());
   ASSERT_EQ(fused->OutputCount(), 3U);
   EXPECT_EQ(fused->OutputSlot(2), 3U);
   ASSERT_EQ(fused->items.size(), 1U);
@@ -290,7 +290,7 @@ TEST(HighProgramTest, FusionRequiresCompleteComputedAndDirectOutputCoverage) {
   ASSERT_SUCCESS(partial.GetStatus());
   auto subset = partial.Instructions().back().ProjectionStage();
   ASSERT_TRUE(subset);
-  EXPECT_FALSE(subset->filter_origin);
+  EXPECT_FALSE(subset->HasFusedFilter());
 }
 
 TEST(HighProgramTest, TypedNullOutputsNeedNoRowOrLiteralBindings) {
@@ -535,10 +535,10 @@ TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
   ASSERT_TRUE(retained);
   const auto view = retained->program.Instructions();
   auto stage = view.back().ProjectionStage();
-  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
   HighProgram::Tail broken(view.begin(), view.end());
   auto invalid = std::make_shared<LambProjectionStage>(*stage);
-  ++invalid->filter_origin->operation;
+  invalid->stage_program.domains.push_back({});
   broken.back().Stage()->attrs = invalid;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
 
@@ -1233,11 +1233,11 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
   ASSERT_SUCCESS(high.GetStatus());
   const auto stage = high.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
   ASSERT_EQ(stage->items.size(), 1U);
   ASSERT_EQ(stage->items[0].program.outputs.size(), 2U);
   FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
-                  FilterOp::Estimate{*stage->filter_origin, 4, 2});
+                  FilterOp::Estimate{high.Instructions()[1].origin, 4, 2});
   ProjectOp project(outputs, schema, {}, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk warm(schema), input(schema), out;
@@ -1248,7 +1248,7 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   input.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 1});
 
   ASSIGN_OR_ASSERT_FAIL(bool, ran,
-                        select.TrySelectProject(&ctx, input, project, &out));
+                        project.TryRunFusedStage(&ctx, input, select, &out));
 
   ASSERT_TRUE(ran);
   ASSERT_EQ(out.Size(), 2U);
@@ -1266,7 +1266,7 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, small, coord.AcquireGrant(1));
   PipelineContext tight(nullptr, std::move(small));
   ASSIGN_OR_ASSERT_FAIL(bool, admitted,
-                        select.TrySelectProject(&tight, input, project, &out));
+                        project.TryRunFusedStage(&tight, input, select, &out));
   EXPECT_FALSE(admitted);
   EXPECT_EQ(tight.grant.UsedBytes(), 0U);
 
@@ -1274,7 +1274,7 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   bad.Append(Row({Value(INT64_MAX), Value(1)}));
   bad.Append(Row({Value(INT64_MAX), Value(2)}));
   ASSIGN_OR_ASSERT_FAIL(bool, committed,
-                        select.TrySelectProject(&ctx, bad, project, &out));
+                        project.TryRunFusedStage(&ctx, bad, select, &out));
   EXPECT_FALSE(committed);
   ASSERT_EQ(out.Size(), 2U);
   EXPECT_EQ(out.RowAt(0), Row({Value(12), Value(13)}));
@@ -1288,7 +1288,7 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
     ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
   ASSIGN_OR_ASSERT_FAIL(bool, again,
-                        select.TrySelectProject(&ctx, input, project, &out));
+                        project.TryRunFusedStage(&ctx, input, select, &out));
   ASSERT_TRUE(again);
   ASSERT_EQ(out.Size(), 2U);
   EXPECT_EQ(out.RowAt(1), Row({Value(12), Value(13)}));
@@ -1343,10 +1343,10 @@ TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
     auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
     ASSERT_SUCCESS(high.GetStatus());
     const auto stage = high.Instructions().back().ProjectionStage();
-    ASSERT_TRUE(stage && stage->filter_origin);
+    ASSERT_TRUE(stage && stage->HasFusedFilter());
     FilterOp select(predicate, schema,
                     LambFilterStage::Match(predicate, schema),
-                    FilterOp::Estimate{*stage->filter_origin, 4, 2});
+                    FilterOp::Estimate{high.Instructions()[1].origin, 4, 2});
     ProjectOp project(outputs, schema, {}, stage);
     PipelineContext ctx(nullptr, QueryMemoryGrant{});
     DataChunk warm(schema), out;
@@ -1359,7 +1359,7 @@ TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
         ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
       }
       ASSIGN_OR_ASSERT_FAIL(
-          bool, ran, select.TrySelectProject(&ctx, input, project, &out));
+          bool, ran, project.TryRunFusedStage(&ctx, input, select, &out));
       ASSERT_TRUE(ran);
       EXPECT_EQ(select.FusedJitBatches(), native ? 1U : 0U);
       ASSERT_EQ(out.Size(), expected.size());
@@ -1404,10 +1404,10 @@ TEST(HighProgramTest, PassingRowReplayReportsLaterFilterFailureFirst) {
   auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
   ASSERT_SUCCESS(high.GetStatus());
   const auto stage = high.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
   auto select = std::make_shared<FilterOp>(
       predicate, schema, LambFilterStage::Match(predicate, schema),
-      FilterOp::Estimate{*stage->filter_origin, 2, 1});
+      FilterOp::Estimate{high.Instructions()[1].origin, 2, 1});
   auto project = std::make_shared<ProjectOp>(outputs, schema,
                                              std::span<const uint8_t>{}, stage);
   std::vector<std::shared_ptr<PipelineOperator>> ops{select, project};
@@ -1459,14 +1459,14 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
   ASSERT_SUCCESS(high.GetStatus());
   const auto stage = high.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
   ASSERT_EQ(stage->items.size(), 1U);
   ASSERT_EQ(stage->OutputCount(), 3U);
   EXPECT_EQ(stage->OutputSlot(0), 1U);
   EXPECT_EQ(stage->OutputSlot(1), 4U);
   EXPECT_EQ(stage->OutputSlot(2), 5U);
   FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
-                  FilterOp::Estimate{*stage->filter_origin, 6, 4});
+                  FilterOp::Estimate{high.Instructions()[1].origin, 6, 4});
   ProjectOp project(outputs, schema, std::array<uint8_t, 4>{1, 1, 1, 1}, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk warm(schema), out;
@@ -1493,13 +1493,13 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, small, coord.AcquireGrant(1));
   PipelineContext tight(nullptr, std::move(small));
   ASSIGN_OR_ASSERT_FAIL(bool, admitted,
-                        select.TrySelectProject(&tight, input, project, &out));
+                        project.TryRunFusedStage(&tight, input, select, &out));
   EXPECT_FALSE(admitted);
   EXPECT_EQ(tight.grant.UsedBytes(), 0U);
   EXPECT_EQ(select.FusedJitBatches(), 0U);
 
   ASSIGN_OR_ASSERT_FAIL(bool, fused,
-                        select.TrySelectProject(&ctx, input, project, &out));
+                        project.TryRunFusedStage(&ctx, input, select, &out));
 
   const bool jit = BytecodeEnabled() && JitInt64Kernels::Available();
   ASSERT_EQ(fused, BytecodeEnabled());
@@ -1528,7 +1528,7 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   const auto previous = out;
   input.SetSelection(std::array<uint32_t, 3>{3, 5, 2});
   ASSIGN_OR_ASSERT_FAIL(bool, committed,
-                        select.TrySelectProject(&ctx, input, project, &out));
+                        project.TryRunFusedStage(&ctx, input, select, &out));
 
   EXPECT_FALSE(committed);
   ASSERT_EQ(out.Size(), previous.Size());
@@ -1572,12 +1572,12 @@ TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {
   ASSERT_SUCCESS(high.GetStatus());
   const auto view = high.Instructions();
   auto stage = view.back().ProjectionStage();
-  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
   ASSERT_EQ(stage->items.size(), 1U);
   EXPECT_EQ(stage->items[0].program.code.back().type, ValueType::kDouble);
   EXPECT_NE(high.Explain().find("project_f64="), std::string::npos);
   FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
-                  FilterOp::Estimate{*stage->filter_origin, 4, 2});
+                  FilterOp::Estimate{view[1].origin, 4, 2});
   ProjectOp project({{"v", expr(3.5)}}, schema, {}, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), out;
@@ -1602,7 +1602,7 @@ TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {
       ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
     input.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 1});
     ASSIGN_OR_ASSERT_FAIL(bool, fused,
-                          select.TrySelectProject(&ctx, input, project, &out));
+                          project.TryRunFusedStage(&ctx, input, select, &out));
     ASSERT_TRUE(fused);
     ASSERT_EQ(out.Size(), 3U);
     EXPECT_EQ(out.RowAt(0)[0], Value(1.25));
@@ -1722,11 +1722,11 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
     const auto item = LambProjectionStage::Match(0, increment, schema);
     ASSERT_TRUE(item);
     auto project = std::make_shared<LambProjectionStage>();
-    project->filter_origin = LambOrigin{3, 7};
     project->items.push_back(*item);
+    project->stage_program = project->BuildStageProgram(&*filter->predicate);
     ProjectOp map({{"v", increment}}, schema, {}, project);
     FilterOp select(predicate, schema, filter,
-                    FilterOp::Estimate{*project->filter_origin, 36, 12});
+                    FilterOp::Estimate{LambOrigin{3, 7}, 36, 12});
     PipelineContext ctx(nullptr, QueryMemoryGrant{});
     bool exhausted = false, handled = false;
     DataChunk output;
@@ -1734,7 +1734,7 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
     for (size_t i = 0; i < JitDefaultThresholdRows(); i += safe.size())
       ASSERT_SUCCESS(select.Process(&ctx, input, &output, &exhausted));
     ASSIGN_OR_ASSERT_FAIL(bool, fused,
-                          select.TrySelectProject(&ctx, input, map, &output));
+                          map.TryRunFusedStage(&ctx, input, select, &output));
     ASSERT_TRUE(fused);
     ASSERT_EQ(output.Size(), passed.size());
     ASSERT_SUCCESS(
@@ -3515,7 +3515,7 @@ TEST(HighProgramTest,
   auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
   ASSERT_SUCCESS(high.GetStatus());
   auto stage = high.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
   ASSERT_EQ(stage->items.size(), 1U);
   const auto& map = stage->items.front();
   const auto& roots = map.program.outputs;
@@ -3537,7 +3537,7 @@ TEST(HighProgramTest,
   EXPECT_NE(ids[roots[3]], 0U);
 
   FilterOp select(predicate, schema, match,
-                  FilterOp::Estimate{*stage->filter_origin, 5, 3});
+                  FilterOp::Estimate{high.Instructions()[1].origin, 5, 3});
   ProjectOp project(outputs, schema, {}, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), warm(schema), out;
@@ -3555,7 +3555,7 @@ TEST(HighProgramTest,
     }
 
     ASSIGN_OR_ASSERT_FAIL(bool, ran,
-                          select.TrySelectProject(&ctx, input, project, &out));
+                          project.TryRunFusedStage(&ctx, input, select, &out));
 
     ASSERT_TRUE(ran);
     ASSERT_EQ(out.Size(), 3U);
@@ -3589,7 +3589,7 @@ TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
   auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
   ASSERT_SUCCESS(high.GetStatus());
   const auto stage = high.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
   ASSERT_EQ(stage->items.size(), 1U);
   const auto& map = stage->items.front();
   ASSERT_TRUE(map.program.BorrowsOutput());
@@ -3607,7 +3607,7 @@ TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
   EXPECT_EQ(links->sources[0][map.program.outputs[0]], sum_id + 1U);
 
   FilterOp select(predicate, schema, match,
-                  FilterOp::Estimate{*stage->filter_origin, 6, 4});
+                  FilterOp::Estimate{high.Instructions()[1].origin, 6, 4});
   ProjectOp project(outputs, schema, {}, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), warm(schema), out;
@@ -3628,7 +3628,7 @@ TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
     }
 
     ASSIGN_OR_ASSERT_FAIL(bool, ran,
-                          select.TrySelectProject(&ctx, input, project, &out));
+                          project.TryRunFusedStage(&ctx, input, select, &out));
 
     ASSERT_TRUE(ran);
     ASSERT_EQ(out.Size(), 4U);
@@ -3675,7 +3675,7 @@ TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
   auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
   ASSERT_SUCCESS(high.GetStatus());
   auto stage = high.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
   ASSERT_EQ(stage->items.size(), 1U);
   const auto& map = stage->items.front();
   ASSERT_EQ(map.program.outputs.size(), 6U);
@@ -3692,7 +3692,7 @@ TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
   EXPECT_EQ(links->sources[0][map.program.outputs[0]], 2U);
 
   FilterOp select(predicate, schema, match,
-                  FilterOp::Estimate{*stage->filter_origin, 5, 3});
+                  FilterOp::Estimate{high.Instructions()[1].origin, 5, 3});
   ProjectOp project(outputs, schema, {}, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), warm(schema), out;
@@ -3710,7 +3710,7 @@ TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
     }
 
     ASSIGN_OR_ASSERT_FAIL(bool, ran,
-                          select.TrySelectProject(&ctx, input, project, &out));
+                          project.TryRunFusedStage(&ctx, input, select, &out));
 
     ASSERT_TRUE(ran);
     ASSERT_EQ(out.Size(), 3U);
@@ -7383,7 +7383,7 @@ TEST(HighProgramTest,
       columns));
   ASSERT_SUCCESS(high.GetStatus());
   const auto stage = high.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(stage && !stage->filter_origin);
+  ASSERT_TRUE(stage && !stage->HasFusedFilter());
   ASSERT_EQ(stage->OutputCount(), 2U);
   DataChunk input(schema), out;
   const Value text("a long string beyond inline storage");
@@ -15539,7 +15539,7 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
     EXPECT_EQ(wctx.lamb_project_jit_batches.load(), chunks.size());
   }
 
-  // 4. Fused FilterOp::TrySelectProject (+ R4b lookup across transitions).
+  // 4. Fused ProjectOp::TryRunFusedStage (+ R4b lookup across transitions).
   {
     const auto fstage = LambFilterStage::Match(pred, schema);
     const auto pitem = LambProjectionStage::Match(0, p1, schema);
@@ -15547,7 +15547,7 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
     constexpr LambOrigin kOrigin{19, 4};
     auto pstage = std::make_shared<LambProjectionStage>();
     pstage->items = {*pitem};
-    pstage->filter_origin = kOrigin;
+    pstage->stage_program = pstage->BuildStageProgram(&*fstage->predicate);
     auto check_fused = [&](const char* limit, std::span<const size_t> order) {
       const ScopedEnvVar env("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
       FilterOp filter(pred, schema, fstage, FilterOp::Estimate{kOrigin, 4, 2});
@@ -15558,7 +15558,7 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
         DataChunk out;
         ASSIGN_OR_ASSERT_FAIL(
             bool, ran,
-            filter.TrySelectProject(&ctx, chunks[ci], project, &out));
+            project.TryRunFusedStage(&ctx, chunks[ci], filter, &out));
         ASSERT_TRUE(ran);
         const auto sel = expected_selected(chunks[ci]);
         ASSERT_EQ(out.Size(), sel.size());
@@ -15905,7 +15905,7 @@ TEST(HighProgramTest, B3StageProgramWiredAcrossFilterMapAndReduce) {
       << explain;
 
   const auto map_stage = high.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(map_stage && map_stage->filter_origin);
+  ASSERT_TRUE(map_stage && map_stage->HasFusedFilter());
   ProjectOp project(outs, schema, {}, map_stage);
   std::ostringstream pex;
   project.DumpExplain(pex, 0);
@@ -16109,7 +16109,7 @@ TEST(HighProgramTest, C1StageOptWiringPlansRofAndCanonicalizesMergedDag) {
 
   ASSERT_SUCCESS(high.GetStatus());
   const auto map_stage = high.Instructions().back().ProjectionStage();
-  ASSERT_TRUE(map_stage && map_stage->filter_origin);
+  ASSERT_TRUE(map_stage && map_stage->HasFusedFilter());
   ASSERT_EQ(map_stage->items.size(), 1U);
   // E1 + E6 canonicalizes `b + a` to `a + b` and shares the single root.
   EXPECT_EQ(map_stage->items.front().program.outputs.size(), 2U);

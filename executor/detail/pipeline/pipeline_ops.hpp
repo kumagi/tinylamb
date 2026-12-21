@@ -591,13 +591,6 @@ class FilterOp final : public PipelineOperator {
   [[nodiscard]] size_t FusedJitBatches() const {
     return compiled_->fused_batches.load(std::memory_order_relaxed);
   }
-  [[nodiscard]] bool CanFuse(const ProjectOp& project) const;
-  // False leaves both chunks and row observations untouched for ordinary
-  // replay.
-  [[nodiscard]] StatusOr<bool> TrySelectProject(PipelineContext* ctx,
-                                                const DataChunk& input,
-                                                ProjectOp& project,
-                                                DataChunk* output);
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
@@ -714,6 +707,13 @@ class ProjectOp final : public PipelineOperator {
   [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool CanFuseFilter(const FilterOp& filter) const;
+  // Executes a fused FilterOp + ProjectOp StageProgram. Returns false without
+  // mutating `output` or `filter`'s row observations so ordinary replay runs.
+  [[nodiscard]] StatusOr<bool> TryRunFusedStage(PipelineContext* ctx,
+                                                const DataChunk& input,
+                                                FilterOp& filter,
+                                                DataChunk* output);
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
       const override;
 
@@ -757,7 +757,7 @@ class ProjectOp final : public PipelineOperator {
     mutable std::optional<GuardedStage> guarded_stage;
     mutable std::once_flag init_wide_decimal;
     mutable std::unique_ptr<LambDecimalKernelCache> wide_decimal_kernels;
-    std::optional<LambOrigin> filter_origin;
+    bool fused_stage{false};
     std::vector<std::pair<size_t, size_t>> transfers;
     std::shared_ptr<const Projection> explain_projection;
   };

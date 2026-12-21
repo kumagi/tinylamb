@@ -595,19 +595,19 @@ struct BatchFrame {
     source_eof = !pulled && !skipped;
     return pulled;
   }
-  StatusOr<bool> TryPair(uint32_t slot) {
+  StatusOr<int32_t> TryStage(uint32_t slot) {
     // A reusable frame can have different bindings from the prototype.
-    if (weights || slot + 1 >= ops.size()) return true;
+    if (weights || slot + 1 >= ops.size()) return 0;
     auto* filter = dynamic_cast<FilterOp*>(ops[slot].get());
     auto* project = dynamic_cast<ProjectOp*>(ops[slot + 1].get());
-    if (!filter || !project) return true;
+    if (!filter || !project) return 0;
     scratch->Reset();
     ASSIGN_OR_RETURN(bool, committed,
-                     filter->TrySelectProject(ctx, *batch, *project, scratch));
-    if (!committed) return true;
+                     project->TryRunFusedStage(ctx, *batch, *filter, scratch));
+    if (!committed) return 0;
     std::swap(*batch, *scratch);
     scratch->Reset();
-    return false;
+    return 2;
   }
   StatusOr<bool> Select(uint32_t slot) {
     bool handled = false;
@@ -720,7 +720,13 @@ constexpr JitBatchKernel::Calls kBatchCalls{
     BatchFrame::Invoke<&BatchFrame::Transform>,
     BatchFrame::Invoke<&BatchFrame::Publish>,
     BatchFrame::Invoke<&BatchFrame::Yield>,
-    BatchFrame::Invoke<&BatchFrame::TryPair>};
+    [](void* p, uint32_t slot) noexcept -> int32_t {
+      auto& frame = *static_cast<BatchFrame*>(p);
+      auto result = frame.TryStage(slot);
+      if (result.HasValue()) return result.Value();
+      frame.status = result.GetStatus();
+      return -1;
+    }};
 
 JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
                           bool reusable = false) {
@@ -740,8 +746,8 @@ JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
       continue;
     auto* filter = dynamic_cast<const FilterOp*>(ops[i - 1].get());
     auto* project = dynamic_cast<const ProjectOp*>(ops[i].get());
-    if (filter && project && filter->CanFuse(*project))
-      inputs[i - 1] = Input::kFilterProject;
+    if (filter && project && project->CanFuseFilter(*filter))
+      inputs[i - 1] = Input::kStage;
   }
   return JitBatchKernel(inputs, pull, dense);
 }

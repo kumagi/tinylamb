@@ -4055,7 +4055,7 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
     EXPECT_EQ(rows, (std::vector<uint32_t>{3, 4}));
   }
 
-  // 2. LookupStage(span) (fused FilterOp::TrySelectProject).
+  // 2. LookupStage(span) (fused ProjectOp::TryRunFusedStage).
   {
     const auto base =
         BinaryExpressionExp(BinaryExpressionExp(x, kMultiply, x), kSubtract, x);
@@ -4071,7 +4071,7 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
     constexpr LambOrigin kOrigin{7, 3};
     auto pstage = std::make_shared<LambProjectionStage>();
     pstage->items = {*pitem};
-    pstage->filter_origin = kOrigin;
+    pstage->stage_program = pstage->BuildStageProgram(&*fstage->predicate);
     const std::vector<NamedExpression> cols{{"y", proj_expr}};
 
     auto run_fused = [&](const char* limit, size_t batches) {
@@ -4081,7 +4081,7 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
       PipelineContext ctx(nullptr, QueryMemoryGrant{});
       for (size_t b = 0; b < batches; ++b) {
         DataChunk out;
-        auto ran = filter.TrySelectProject(&ctx, input, project, &out);
+        auto ran = project.TryRunFusedStage(&ctx, input, filter, &out);
         EXPECT_SUCCESS(ran.GetStatus());
         if (ran.HasValue() && ran.Value()) {
           EXPECT_EQ(out.Size(), 2U);
@@ -5264,7 +5264,7 @@ TEST(PipelineP3aTest, ScanResidualFusesWithDownstreamProjectAndKeepsSimple) {
     const auto* pop = dynamic_cast<const ProjectOp*>(stage.operators[1].get());
     ASSERT_NE(fop, nullptr);
     ASSERT_NE(pop, nullptr);
-    EXPECT_TRUE(fop->CanFuse(*pop));
+    EXPECT_TRUE(pop->CanFuseFilter(*fop));
     PipelineExecutor exec(&reader, std::move(graph));
     const auto rows = DrainExecutor(&exec);
     ASSERT_SUCCESS(exec.GetStatus());
@@ -5298,7 +5298,7 @@ TEST(PipelineP3aTest, ScanResidualFusesWithDownstreamProjectAndKeepsSimple) {
     const auto* pop = dynamic_cast<const ProjectOp*>(stage.operators[1].get());
     ASSERT_NE(fop, nullptr);
     ASSERT_NE(pop, nullptr);
-    EXPECT_TRUE(fop->CanFuse(*pop));
+    EXPECT_TRUE(pop->CanFuseFilter(*fop));
     PipelineExecutor exec(&reader, std::move(graph));
     const auto rows = DrainExecutor(&exec);
     ASSERT_SUCCESS(exec.GetStatus());
@@ -5328,7 +5328,7 @@ TEST(PipelineP3aTest, ScanResidualFusesWithDownstreamProjectAndKeepsSimple) {
   }
 
   // Pure residual with fusible ProjectOp: skipped from scan so FilterOp +
-  // ProjectOp fuse into one TrySelectProject stage.
+  // ProjectOp fuse into one StageProgram.
   {
     const auto plan = std::make_shared<ProjectionPlan>(
         std::make_shared<SelectionPlan>(scan, residual, stats), outs);
@@ -5345,7 +5345,7 @@ TEST(PipelineP3aTest, ScanResidualFusesWithDownstreamProjectAndKeepsSimple) {
     const auto* pop = dynamic_cast<const ProjectOp*>(stage.operators[1].get());
     ASSERT_NE(fop, nullptr);
     ASSERT_NE(pop, nullptr);
-    EXPECT_TRUE(fop->CanFuse(*pop));
+    EXPECT_TRUE(pop->CanFuseFilter(*fop));
     // Re-run without k = -1 to confirm exact outputs.
     ASSERT_SUCCESS(reader.Abort());
     auto w2 = db->BeginContext();

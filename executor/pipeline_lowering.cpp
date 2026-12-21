@@ -1815,7 +1815,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             }
             const auto proj_stage = unique_user->ProjectionStage();
             if (!proj_stage || proj_stage->items.empty() ||
-                proj_stage->filter_origin != ins.origin) {
+                !proj_stage->HasFusedFilter()) {
               return false;
             }
             const FusionNodeDesc prod_desc{
@@ -1841,7 +1841,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           if (consumer_fuses_filter && has_residual(filter)) {
             // Keep simple conjuncts on the scan for ZoneMap/peek/block
             // pruning while leaving the full filter for FilterOp+ProjectOp
-            // fusion via TrySelectProject.
+            // fusion via StageProgram (ProjectOp::TryRunFusedStage).
             if (conjuncts.size() > 1) {
               vector<Expression> simple_conjuncts;
               for (const auto& c : conjuncts) {

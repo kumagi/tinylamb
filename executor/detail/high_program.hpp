@@ -252,13 +252,16 @@ struct LambProjectionStage {
     return result_slots.empty() ? items[i].output : result_slots[i];
   }
   // Stage-level domain/op/barrier IR built for this map (or fused filter+map
-  // when filter_origin is set).
+  // when StageProgram contains a kFilter op).
   StageProgram stage_program{};
+  [[nodiscard]] bool HasFusedFilter() const noexcept {
+    for (const auto& op : stage_program.ops)
+      if (op.kind == StageProgram::OpKind::kFilter) return true;
+    return false;
+  }
   [[nodiscard]] StageProgram BuildStageProgram(
       const Item* filter = nullptr,
       std::span<const StageProgram::Passthrough> passthrough = {}) const;
-  // A fusion candidate, identified before lowering can absorb a predicate.
-  std::optional<LambOrigin> filter_origin{};
   // The guard and the bound call are the two operands of output zero.
   // The active mask belongs to the call site, never to the shared region.
   std::optional<BinaryOperation> masked_call{};

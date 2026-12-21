@@ -2325,14 +2325,15 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         if (n.op != HighOp::kMap || !n.projection.empty() || !map ||
             (map->items.empty() && !map->masked_call))
           return invalid("invalid projection stage");
-        if (map->masked_call && (!map->items.empty() || map->filter_origin ||
+        if (map->masked_call && (!map->items.empty() || map->HasFusedFilter() ||
                                  map->masked_call != n.MatchMaskedCall(input)))
           return invalid("invalid masked call");
-        if (map->filter_origin) {
+        const bool fused_filter = map->HasFusedFilter();
+        if (fused_filter) {
           const auto& src = code[n.inputs.front().producer];
-          if (!src.FilterStage() || src.origin != *map->filter_origin ||
-              !CoversProjection(*map, n, input) || n.shared_cte ||
-              src.shared_cte || !src.regions.empty() || !n.regions.empty())
+          if (!src.FilterStage() || !CoversProjection(*map, n, input) ||
+              n.shared_cte || src.shared_cte || !src.regions.empty() ||
+              !n.regions.empty())
             return invalid("invalid selection for projection");
         }
         const auto expected = MatchProjection(n.columns, input, &n);
@@ -2343,11 +2344,10 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
           std::vector<const LambScalar*> projs;
           projs.reserve(map->items.size());
           for (const auto& item : map->items) projs.push_back(&item.program);
-          const LambScalar* fp = map->filter_origin
-                                     ? &code[n.inputs.front().producer]
-                                            .FilterStage()
-                                            ->predicate->program
-                                     : nullptr;
+          const LambScalar* fp = fused_filter ? &code[n.inputs.front().producer]
+                                                     .FilterStage()
+                                                     ->predicate->program
+                                              : nullptr;
           if (!map->stage_program.ValidFor(fp, projs))
             return invalid("invalid projection stage program");
         }
@@ -3908,7 +3908,7 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         // Region binding preserves the data-flow edges. Only a previously
         // proved single-use selection can remain fused after rebinding.
         const bool single = edit ? edit->Users(src).size() == 1
-                                 : prior && prior->filter_origin.has_value();
+                                 : prior && prior->HasFusedFilter();
         const FusionNodeDesc prod_desc{
             .domain_kind = DomainKind::kSubset,
             .producer = FusionNodeDesc::kNoProducer,
@@ -3930,7 +3930,6 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         const LambProjectionStage::Item* fused_filter = nullptr;
         std::optional<size_t> fused_filter_idx;
         if (CanFuseStageEdge(prod_desc, cons_desc)) {
-          stage->filter_origin = filter.origin;
           fused_filter = filter.FilterStage()->predicate.get();
           fused_filter_idx = src;
         }
@@ -4553,7 +4552,7 @@ LambStage::Project LambOp::RebindProjection(
   if (!stage || retained.empty()) return stage;
   auto bound = MatchProjection(retained, input);
   if (bound.items.empty()) return {};
-  bound.filter_origin = stage->filter_origin;
+  if (stage->HasFusedFilter()) bound.stage_program = stage->stage_program;
   return std::make_shared<LambProjectionStage>(std::move(bound));
 }
 
@@ -5626,11 +5625,6 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
       for (auto& t : local->transitions) t.state.producer += region.begin;
       n.Stage()->attrs = std::move(local);
     }
-    if (auto map = n.ProjectionStage(); map && map->filter_origin) {
-      auto local = std::make_shared<LambProjectionStage>(*map);
-      local->filter_origin->region += region_base;
-      n.Stage()->attrs = std::move(local);
-    }
     if (auto* feedback = std::get_if<LambFeedback>(&n.attrs))
       feedback->loop += region.begin;
     for (auto& call : n.regions) {
@@ -5733,7 +5727,7 @@ std::string HighProgram::Explain() const {
     }
     if (auto map = n.ProjectionStage(); map && map->masked_call)
       out << " masked_call=%" << i << ".1";
-    if (auto map = n.ProjectionStage(); map && map->filter_origin)
+    if (auto map = n.ProjectionStage(); map && map->HasFusedFilter())
       out << " select_project=%" << n.inputs.front().producer << ".1";
     bool floating = false;
     auto describe_domain = [&](const LambScalar& program) {

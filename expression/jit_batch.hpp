@@ -13,12 +13,7 @@ namespace tinylamb {
 // than invoking LLVM codegen or occupying JIT code-cache budget.
 class JitBatchKernel {
  public:
-  enum class Input : uint8_t {
-    kPassThrough,
-    kDense,
-    kSelection,
-    kFilterProject
-  };
+  enum class Input : uint8_t { kPassThrough, kDense, kSelection, kStage };
   enum Callback : uint8_t {
     kBegin,
     kPull,
@@ -27,8 +22,9 @@ class JitBatchKernel {
     kTransform,
     kPublish,
     kYield,
-    // Zero commits the pair. Positive resumes at the original filter.
-    kTryPair,
+    // Positive returns the number of consecutive operator slots committed by
+    // the fused stage. Zero resumes at the original operator. Negative stops.
+    kTryStage,
     kCount
   };
   using Call = int32_t (*)(void*, uint32_t) noexcept;
