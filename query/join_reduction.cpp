@@ -843,7 +843,7 @@ bool CollectDistinctTags(const vector<StmtPtr>& brs, size_t ci, bool chk_param,
   out->clear();
   for (const auto& br : brs) {
     const Expr& e = br->SelectList()[ci].expression;
-    if (!IsConst(e) || (chk_param && TpcdsExprHasParam(e))) {
+    if (!IsConst(e) || (chk_param && ExprUsesPreparedValues(e))) {
       return false;
     }
     const Value& v = Val(e);
@@ -1289,7 +1289,7 @@ bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, const CteDefMap& cte_defs,
     }
     Str al;
     do {
-      al = "__tpch_corr_sum_" + to_string((*seq)++);
+      al = "__tinylamb_corr_agg_" + to_string((*seq)++);
     } while (!used->insert(Low(al)).second);
     vector<ColRef> keys;
     vector<NE> sel;
@@ -2578,7 +2578,7 @@ bool RewriteDistributeJoinOverUnionAll(Stmt* st, Txn& ctx) {
 bool BypassDisjointUnionGroupBy(Stmt* select) {
   if ((select == nullptr) || !SimpleSingleSrc(*select) ||
       select->GroupBy().empty() || rd::HasWindowFunctions(*select) ||
-      TpcdsStmtHasParam(*select)) {
+      StmtUsesPreparedValues(*select)) {
     return false;
   }
   const Src& foo = select->Sources()[0];

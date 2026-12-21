@@ -340,7 +340,7 @@ bool VisitSetOpLeavesAndSync(  // NOLINT(misc-no-recursion)
 bool StmtOwnClausesHaveParam(const Stmt& s) {
   bool found = false;
   VisitStatementClauses(
-      s, [&](const Expr& e) { found = found || TpcdsExprHasParam(e); });
+      s, [&](const Expr& e) { found = found || ExprUsesPreparedValues(e); });
   return found;
 }
 void CountCteRefsImpl(  // NOLINT(misc-no-recursion)
@@ -692,7 +692,7 @@ bool ExprAstEquals(const Expr& a, const Expr& b) {  // NOLINT(misc-no-recursion)
       return false;
   }
 }
-bool TpcdsExprHasParam(const Expr& e) {  // NOLINT(misc-no-recursion)
+bool ExprUsesPreparedValues(const Expr& e) {  // NOLINT(misc-no-recursion)
   if (!e) {
     return false;
   }
@@ -702,21 +702,22 @@ bool TpcdsExprHasParam(const Expr& e) {  // NOLINT(misc-no-recursion)
   }
   if (e->Type() == TT::kQueryExp) {
     const auto& q = e->AsQueryExpression();
-    return TpcdsExprHasParam(q.Test()) ||
+    return ExprUsesPreparedValues(q.Test()) ||
            (q.Query() && StmtOwnClausesHaveParam(*q.Query()));
   }
-  return rg::any_of(ExpressionChildren(e), TpcdsExprHasParam);
+  return rg::any_of(ExpressionChildren(e), ExprUsesPreparedValues);
 }
-bool TpcdsStmtHasParam(const Stmt& s) {  // NOLINT(misc-no-recursion)
+bool StmtUsesPreparedValues(const Stmt& s) {  // NOLINT(misc-no-recursion)
   if (StmtOwnClausesHaveParam(s) || rg::any_of(s.Sources(), [](const Src& src) {
-        return TpcdsExprHasParam(src.join_condition) ||
-               TpcdsExprHasParam(src.unnest);
+        return ExprUsesPreparedValues(src.join_condition) ||
+               ExprUsesPreparedValues(src.unnest);
       })) {
     return true;
   }
   bool found = false;
-  ForEachDirectChildStatement(
-      s, true, [&](const Stmt& c) { found = found || TpcdsStmtHasParam(c); });
+  ForEachDirectChildStatement(s, true, [&](const Stmt& c) {
+    found = found || StmtUsesPreparedValues(c);
+  });
   return found;
 }
 Str ExplicitOrColumnOutputName(const NE& item) {
@@ -3881,7 +3882,7 @@ bool HoistDuplicateDerivedTablesToCte(Stmt* select) {
     }
     const auto& q = *src.query;
     if (!q.WithQueries().empty() || IsSetOp(q) || q.SelectList().empty() ||
-        q.Sources().empty() || HasStar(q) || TpcdsStmtHasParam(q) ||
+        q.Sources().empty() || HasStar(q) || StmtUsesPreparedValues(q) ||
         rd::StatementContainsVolatileFunction(q) ||
         (q.GroupBy().empty() && !q.Having() &&
          !ContainsQueryExpression(q.WhereClause()))) {
@@ -4159,7 +4160,7 @@ bool CanonTwoValuedStmt(Stmt* s,  // NOLINT(misc-no-recursion)
 }
 bool CanonAliasGroupByLeaf(Stmt* leaf, const CteMap& ctes, Txn& ctx) {
   if (leaf->GroupBy().empty() || leaf->IsGroupAll() || leaf->HasDistinctOn() ||
-      leaf->WithTies() || HasStar(*leaf) || TpcdsStmtHasParam(*leaf) ||
+      leaf->WithTies() || HasStar(*leaf) || StmtUsesPreparedValues(*leaf) ||
       leaf->Sources().empty()) {
     return false;
   }
