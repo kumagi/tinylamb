@@ -1058,6 +1058,50 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
   }
 }
 
+TEST(PipelineP3aTest, BuildMatchFlagsMustFitBeforePublication) {
+  using Index = PipelineJoinHashIndex;
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  DataChunk input(schema);
+  for (int64_t i = 0; i < 128; ++i) input.Append(Row({Value(i)}));
+  const size_t index =
+      Index::EstimateFixedBytes(input.Size(), Index::KeyMode::kInt64);
+
+  for (const auto kind :
+       {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kLeftOuter}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(192U << 10, 192U << 10));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = schema;
+    spec.left_cols = spec.right_cols = {0};
+    spec.kind = kind;
+    spec.build_left = true;
+    auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink sink(join);
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSERT_TRUE(join->build_chunk);
+    join->resident_grant_cache->FlushUnusedCache();
+    const size_t available = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    ASSERT_GT(available, index);
+    const size_t held = available - index;
+    ASSERT_TRUE(ctx.grant.TryConsume(held));
+
+    ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+
+    EXPECT_TRUE(join->spilled);
+    EXPECT_TRUE(join->build_matched.empty());
+    size_t spilled = 0;
+    for (const auto& bucket : join->build_buckets) spilled += bucket.row_count;
+    EXPECT_EQ(spilled, input.Size());
+    EXPECT_EQ(ctx.grant.UsedBytes(), held);
+    ctx.grant.ReleaseConsumed(held);
+  }
+}
+
 TEST(PipelineP3aTest, TupleResidualLeavesSliceGatherAfterProbe) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   OocHashJoinSpec spec;

@@ -329,6 +329,8 @@ LLVM 有効・無効で退避窓を含む PipelineP3b は各 178 件、真偽判
 
 **W3.1 の状態共有**。同じ符号付き INT64 列の単純な SUM と AVG を compact 集約の一つの更新に束縛した。出力順に依存せず、SUM の範囲検査と AVG の一度の丸めは個別に行う。[LN-14](78-verification.md) で部分状態の共有条件を確認した。compact の部分状態は更新単位で一度だけ直列化する。[SpillMergesSharedAndDemotedPartialLayouts](../../executor/detail/pipeline/pipeline_p3a_test.cpp) で通常集約へ移行した後の退避行との混在を検査する。全ワーカーが compact 形式を保った場合は復元先でも共有する。[SharedStateRestoresAcrossSkewSortRuns](../../executor/detail/pipeline/pipeline_p3a_test.cpp) で偏ったキーの外部ソートと共有状態数を確認する。汎用形式との混在時は出力ごとに復元する。行変換の撤去は残っている。
 
+**W3.2 の構築と公開**。左ビルドの SEMI・ANTI は [残余条件と半結合削減](../../plan/plan_test.cpp) があるときに候補から外す。外部結合と共通の一致記録を索引と一括予約し、[索引だけが収まる予算](../../executor/detail/pipeline/pipeline_p3a_test.cpp) でも全行を退避し、予約を返却することを検査する。
+
 **W3.3 の区間木**。通常の区画では符号付き整数 AVG の RANGE・GROUPS を ROWS と同じ集約状態に接続した。[同順位と境界の試験](../../executor/window_coeval_test.cpp) で昇順・降順、NULL の順序キー、区間木の予約可否を照合する。[最小値の除去と相殺](../../executor/executor_extra_test.cpp) は 3 種類のフレームで共通の期待値を使う。明示した窓の EXCLUDE は同じ区間木で処理し、[部分的な同順位と窓外の現在行](../../executor/window_coeval_test.cpp) を行ごとの判定と照合する。
 
 **W3.3 の退避窓**。単一巨大区画の SUM・AVG で、[符号付き整数を確認した列](73-execution-contract.md) を既存の移動窓と末尾までの窓の増減処理に接続した。[LN-14](78-verification.md) と退避試験で複数行の除去と最終変換を検査する。検査のために対象区画を一度走査する。型の混在、計算式、DISTINCT、FILTER、EXCLUDE は従来の評価を使う。退避した巨大区画の MIN・MAX は、符号付き INT64 と DATE の直接列に対して [退避先の区間木](73-execution-contract.md) でフレーム全行の保持を省く。EXCLUDE の区間分割を通常窓と共有し、[全 12 通りの比較](78-verification.md) で検査する。計算式、他の型、FILTER と DISTINCT を伴う場合の拡張は残る。
