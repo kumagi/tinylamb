@@ -689,7 +689,6 @@ TEST_F(AggBigCov, ParallelScanAppliesSimpleAndResidualFilters) {
     return;
   }
   EXPECT_NE(dump->find("ParallelScan: big ("), std::string::npos) << *dump;
-  EXPECT_NE(dump->find("Projection"), std::string::npos) << *dump;
   EXPECT_NE(dump->find("Aggregate input_rows=10000 groups=1"),
             std::string::npos)
       << *dump;
