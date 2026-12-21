@@ -1033,5 +1033,48 @@ TEST(RuntimeFilterTest, CanonicalDoubleAndBytesHashes) {
             BlockedBloomRuntimeFilter::HashBytesKey(with_nul_b, false));
 }
 
+TEST(RuntimeFilterTest, FromBlockedBloomStringZeroFalseNegativesAndCiFolding) {
+  auto bb = BlockedBloomRuntimeFilter::CreateBudgeted(4096, 4096, nullptr,
+                                                      /*split_block=*/true);
+  ASSERT_NE(bb, nullptr);
+  for (int i = 0; i < 200; ++i) {
+    bb->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+        "Key_" + std::to_string(i), /*case_insensitive=*/true));
+  }
+  ASSERT_TRUE(
+      bb->FinalizeOrDisable(BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr));
+  const auto grp = RuntimeFilterGroup::FromBlockedBloomString(
+      std::move(bb), /*case_insensitive=*/true, 200);
+  ASSERT_NE(grp, nullptr);
+
+  EXPECT_NE(grp->Describe().find("string_blocked_bloom(ci)"),
+            std::string::npos);
+  EXPECT_GT(grp->MemoryBytes(), 4096U);
+  for (int i = 0; i < 200; ++i) {
+    EXPECT_FALSE(grp->RejectString("key_" + std::to_string(i)));
+    EXPECT_FALSE(grp->RejectString("KEY_" + std::to_string(i)));
+  }
+  size_t rejected = 0;
+  for (int i = 10000; i < 10500; ++i) {
+    if (grp->RejectString("miss_" + std::to_string(i))) {
+      ++rejected;
+    }
+  }
+  EXPECT_GT(rejected, 450U);
+
+  auto disabled = BlockedBloomRuntimeFilter::CreateBudgeted(
+      64, 64, nullptr, /*split_block=*/true);
+  ASSERT_NE(disabled, nullptr);
+  for (int i = 0; i < 2000; ++i) {
+    disabled->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+        "sat_" + std::to_string(i), /*case_insensitive=*/false));
+  }
+  EXPECT_FALSE(disabled->FinalizeOrDisable(
+      BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr));
+  EXPECT_EQ(RuntimeFilterGroup::FromBlockedBloomString(
+                std::move(disabled), /*case_insensitive=*/false, 2000),
+            nullptr);
+}
+
 }  // namespace
 }  // namespace tinylamb

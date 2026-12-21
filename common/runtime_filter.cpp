@@ -760,6 +760,9 @@ size_t RuntimeFilterGroup::DistinctKeys() const {
 size_t RuntimeFilterGroup::MemoryBytes() const {
   size_t bytes = sizeof(*this) + (dense_bits_.size() * sizeof(uint64_t)) +
                  (string_bloom_bits_.size() * sizeof(uint64_t));
+  if (string_blocked_bloom_ != nullptr) {
+    bytes += string_blocked_bloom_->MemoryBytes();
+  }
   for (const auto& s : string_exact_) {
     bytes += sizeof(std::string) + s.capacity();
   }
@@ -772,7 +775,9 @@ size_t RuntimeFilterGroup::MemoryBytes() const {
 std::string RuntimeFilterGroup::Describe() const {
   std::string out;
   if (has_string_filter_) {
-    out = string_use_bloom_ ? "string_bloom" : "string_exact";
+    out = string_blocked_bloom_ != nullptr ? "string_blocked_bloom"
+          : string_use_bloom_              ? "string_bloom"
+                                           : "string_exact";
     if (string_case_insensitive_) {
       out += "(ci)";
     }
@@ -892,12 +897,31 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::FromKeys(
   return builder.Build(false, max_exact_keys);
 }
 
+std::shared_ptr<const RuntimeFilterGroup>
+RuntimeFilterGroup::FromBlockedBloomString(
+    std::unique_ptr<BlockedBloomRuntimeFilter> bloom, bool case_insensitive,
+    size_t distinct_keys) {
+  if (bloom == nullptr || bloom->disabled() || bloom->Blocks().empty()) {
+    return nullptr;
+  }
+  auto grp = std::make_shared<RuntimeFilterGroup>();
+  grp->has_string_filter_ = true;
+  grp->string_case_insensitive_ = case_insensitive;
+  grp->string_distinct_keys_ = distinct_keys;
+  grp->string_blocked_bloom_ = std::move(bloom);
+  return grp;
+}
+
 bool RuntimeFilterGroup::RejectString(std::string_view key) const noexcept {
   if (reject_all_) [[unlikely]] {
     return true;
   }
   if (!has_string_filter_) {
     return false;
+  }
+  if (string_blocked_bloom_ != nullptr) {
+    return string_blocked_bloom_->RejectHash(
+        BlockedBloomRuntimeFilter::HashBytesKey(key, string_case_insensitive_));
   }
   if (string_use_bloom_) {
     return !VisitStringBloomBits(HashStringBase(key, string_case_insensitive_),

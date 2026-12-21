@@ -470,6 +470,9 @@ class
   [[nodiscard]] bool StringCaseInsensitive() const noexcept {
     return string_case_insensitive_;
   }
+  [[nodiscard]] static std::shared_ptr<const RuntimeFilterGroup>
+  FromBlockedBloomString(std::unique_ptr<BlockedBloomRuntimeFilter> bloom,
+                         bool case_insensitive, size_t distinct_keys);
   [[nodiscard]] bool RejectString(std::string_view key) const noexcept;
   [[nodiscard]] const uint64_t* BlockedBloomWords() const noexcept {
     return blocked_bloom_words_;
@@ -593,6 +596,7 @@ class
   std::unordered_set<std::string> string_exact_;
   std::vector<uint64_t> string_bloom_bits_;
   size_t string_bloom_mask_{0};
+  std::unique_ptr<BlockedBloomRuntimeFilter> string_blocked_bloom_;
   size_t string_distinct_keys_{0};
   mutable std::atomic<uint8_t> adaptive_mode_{0};
   mutable std::atomic<uint32_t> adaptive_sample_window_{2048};

@@ -1184,11 +1184,13 @@ class OocTransferFilterBuildSink final : public PipelineSink {
     bool saw_null{false};
     bool int_overflowed{false};
     bool str_overflowed{false};
+    bool bloom_failed{false};
     bool has_minmax{false};
     int64_t lo{0};
     int64_t hi{0};
     std::vector<int64_t> int_keys;
     std::unordered_set<std::string> str_keys;
+    std::unique_ptr<BlockedBloomRuntimeFilter> bloom;
     size_t int_key_cap{RuntimeFilterBuilder::kMaxTrackedKeys};
   };
   struct alignas(64) WorkerState {
@@ -1196,7 +1198,9 @@ class OocTransferFilterBuildSink final : public PipelineSink {
     bool tuple_compatible{false};
     bool tuple_saw_null{false};
     bool tuple_overflowed{false};
+    bool tuple_bloom_failed{false};
     std::unordered_set<std::string> tuple_keys;
+    std::unique_ptr<BlockedBloomRuntimeFilter> tuple_bloom;
     std::string tuple_scratch;
     uint64_t rows_consumed{0};
     size_t mem_bytes{0};
@@ -1206,7 +1210,14 @@ class OocTransferFilterBuildSink final : public PipelineSink {
     std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
   };
   void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
-  static void SpillWorkerExactSets(WorkerState* w) noexcept;
+  void ReleaseWorkerExactMem(WorkerState* w, size_t bytes) noexcept;
+  void DemoteColumnIntToBloom(PipelineContext* ctx, WorkerState* w,
+                              WorkerColumnState* col) noexcept;
+  void DemoteColumnStrToBloom(PipelineContext* ctx, WorkerState* w,
+                              WorkerColumnState* col) noexcept;
+  void DemoteTupleToBloom(PipelineContext* ctx, WorkerState* w) noexcept;
+  void SpillWorkerExactSets(PipelineContext* ctx, WorkerState* w) noexcept;
+  static void ClearWorkerState(WorkerState* w) noexcept;
   [[nodiscard]] static bool ReserveWorkerBytes(WorkerState* w,
                                                size_t add_bytes);
   std::vector<slot_t> src_key_slots_;
@@ -1223,6 +1234,7 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   bool combined_{false};
   size_t worker_count_{1};
   size_t budget_bytes_{0};
+  size_t bloom_max_bytes_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   uint64_t rows_consumed_{0};
   size_t keys_published_{0};

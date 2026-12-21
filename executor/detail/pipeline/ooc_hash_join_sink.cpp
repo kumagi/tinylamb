@@ -2746,8 +2746,19 @@ std::optional<Value> FilterKey(const JoinCtx& jc, size_t i, slot_t col) {
   return {};
 }
 
+constexpr size_t kDefaultMaxBloomBytes = size_t{256} << 10;
+
+size_t ComputeBudgetedBloomBytes(size_t budget_bytes) noexcept {
+  const size_t cap = budget_bytes > 0
+                         ? std::min(kDefaultMaxBloomBytes, budget_bytes)
+                         : kDefaultMaxBloomBytes;
+  return cap >= BlockedBloomRuntimeFilter::kSplitBlockBytes
+             ? std::bit_floor(cap)
+             : 0;
+}
+
 StatusOr<std::optional<RfGroupPtr>> BuildStringRuntimeFilter(
-    const PipelineContext* ctx, const JoinCtx& jc, slot_t bcol) {
+    PipelineContext* ctx, const JoinCtx& jc, slot_t bcol) {
   // Always fold ASCII case so probe-only CI collation never drops valid
   // matches.
   StringRuntimeFilterBuilder sb(/*case_insensitive=*/true);
@@ -2766,7 +2777,43 @@ StatusOr<std::optional<RfGroupPtr>> BuildStringRuntimeFilter(
       sb.Observe(v.value.varchar_value);
     }
   }
-  return std::optional<RfGroupPtr>{sb.Build(/*allow_reject_all=*/true)};
+  RfGroupPtr exact_or_bloom = sb.Build(/*allow_reject_all=*/true);
+  if (exact_or_bloom != nullptr || !sb.overflowed()) {
+    return std::optional<RfGroupPtr>{std::move(exact_or_bloom)};
+  }
+  const size_t budget =
+      ctx != nullptr ? ctx->OperatorBudgetBytes() / 4 : kDefaultMaxBloomBytes;
+  const size_t max_bytes = ComputeBudgetedBloomBytes(budget);
+  if (max_bytes == 0) {
+    return std::optional<RfGroupPtr>{nullptr};
+  }
+  auto bb = BlockedBloomRuntimeFilter::CreateBudgeted(
+      max_bytes, max_bytes, ctx != nullptr ? &ctx->grant : nullptr,
+      /*split_block=*/true);
+  if (bb == nullptr) {
+    return std::optional<RfGroupPtr>{nullptr};
+  }
+  for (size_t i = 0; i < jc.BuildRowCount(); ++i) {
+    RETURN_IF_FAIL(PollCancel(ctx, i));
+    auto key = FilterKey(jc, i, bcol);
+    if (!key) {
+      return std::optional<RfGroupPtr>{std::nullopt};
+    }
+    if (!key->IsNull()) {
+      if (key->type != ValueType::kVarChar) {
+        return std::optional<RfGroupPtr>{std::nullopt};
+      }
+      bb->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+          key->value.varchar_value, /*case_insensitive=*/true));
+    }
+  }
+  if (!bb->FinalizeOrDisable(
+          BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+    return std::optional<RfGroupPtr>{nullptr};
+  }
+  const size_t distinct_est = bb->DistinctKeys();
+  return std::optional<RfGroupPtr>{RuntimeFilterGroup::FromBlockedBloomString(
+      std::move(bb), /*case_insensitive=*/true, distinct_est)};
 }
 
 bool AttachPrimaryAndBindings(const OocHashJoinSpec& spec, const RfGroupPtr& rf,
@@ -2793,7 +2840,7 @@ bool AttachPrimaryAndBindings(const OocHashJoinSpec& spec, const RfGroupPtr& rf,
   return pushed;
 }
 
-Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
+Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
                              bool collect_rf, ValueType first_t,
                              RuntimeFilterBuilder& rf_builder) {
   const OocHashJoinSpec& spec = jc.spec;
@@ -2952,6 +2999,41 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
           }
         }
         RfGroupPtr trf = ok ? tb.Build(/*allow_reject_all=*/true) : nullptr;
+        if (ok && trf == nullptr && tb.overflowed()) {
+          const size_t budget = ctx != nullptr ? ctx->OperatorBudgetBytes() / 4
+                                               : kDefaultMaxBloomBytes;
+          const size_t max_bytes = ComputeBudgetedBloomBytes(budget);
+          auto bb = max_bytes > 0 ? BlockedBloomRuntimeFilter::CreateBudgeted(
+                                        max_bytes, max_bytes,
+                                        ctx != nullptr ? &ctx->grant : nullptr,
+                                        /*split_block=*/true)
+                                  : nullptr;
+          if (bb != nullptr) {
+            for (size_t i = 0; i < jc.BuildRowCount() && ok; ++i) {
+              RETURN_IF_FAIL(PollCancel(ctx, i));
+              buf.clear();
+              bool any_null = false;
+              for (const auto& b : spec.runtime_filter_bindings) {
+                if (ok && b.key_index < build_cols.size() && !any_null) {
+                  const slot_t bcol = build_cols[b.key_index];
+                  auto key = FilterKey(jc, i, bcol);
+                  ok = key &&
+                       AppendTupleKeyValue(*key, b.probe_type, &buf, &any_null);
+                }
+              }
+              if (ok && !any_null) {
+                bb->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+                    buf, /*case_insensitive=*/false));
+              }
+            }
+            if (ok && bb->FinalizeOrDisable(
+                          BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+              const size_t distinct_est = bb->DistinctKeys();
+              trf = RuntimeFilterGroup::FromBlockedBloomString(
+                  std::move(bb), /*case_insensitive=*/false, distinct_est);
+            }
+          }
+        }
         if (trf && !trf->empty() &&
             primary->AttachCompositeRuntimeFilter(trf, t_cols, t_types, t_ci)) {
           record(trf, "tuple(" + trf->Describe() + ")");
@@ -5204,8 +5286,7 @@ OocTransferFilterBuildSink::OocTransferFilterBuildSink(
 
 OocTransferFilterBuildSink::~OocTransferFilterBuildSink() {
   for (WorkerState& w : workers_) {
-    SpillWorkerExactSets(&w);
-    w.grant_cache.reset();
+    ClearWorkerState(&w);
   }
   workers_.clear();
   consumer_guard_.reset();
@@ -5238,18 +5319,139 @@ void OocTransferFilterBuildSink::EnsureWorkerInitialized(PipelineContext* ctx,
   }
 }
 
-void OocTransferFilterBuildSink::SpillWorkerExactSets(WorkerState* w) noexcept {
-  auto drop = [](auto& c, bool& ovf) noexcept {
-    if (!c.empty()) {
-      ovf = true;
-      FreeContainer(c);
-    }
-  };
+void OocTransferFilterBuildSink::ClearWorkerState(WorkerState* w) noexcept {
   for (auto& col : w->columns) {
-    drop(col.int_keys, col.int_overflowed);
-    drop(col.str_keys, col.str_overflowed);
+    FreeContainer(col.int_keys);
+    FreeContainer(col.str_keys);
+    col.bloom.reset();
   }
-  drop(w->tuple_keys, w->tuple_overflowed);
+  FreeContainer(w->tuple_keys);
+  w->tuple_bloom.reset();
+  w->mem_bytes = 0;
+  ReleaseCache(CachePtr(w->grant_cache));
+  w->grant_cache.reset();
+}
+
+void OocTransferFilterBuildSink::ReleaseWorkerExactMem(WorkerState* w,
+                                                       size_t bytes) noexcept {
+  const size_t drop = std::min(w->mem_bytes, bytes);
+  w->mem_bytes -= drop;
+  if (w->grant_cache.has_value() && drop > 0) {
+    w->grant_cache->Release(drop);
+  }
+}
+
+void OocTransferFilterBuildSink::DemoteColumnIntToBloom(
+    PipelineContext* ctx, WorkerState* w, WorkerColumnState* col) noexcept {
+  if (col->int_overflowed) {
+    return;
+  }
+  const size_t freed = col->int_keys.capacity() * sizeof(int64_t);
+  std::vector<int64_t> drained;
+  drained.swap(col->int_keys);
+  ReleaseWorkerExactMem(w, freed);
+  if (w->grant_cache.has_value()) {
+    w->grant_cache->FlushUnusedCache();
+  }
+  col->int_overflowed = true;
+  if (col->bloom_failed || col->bloom != nullptr || bloom_max_bytes_ == 0) {
+    return;
+  }
+  // split_block=false enables RuntimeFilterGroup's inline blocked_bloom_only_
+  // fast path for INT64/DATE keys.
+  auto bb = BlockedBloomRuntimeFilter::CreateBudgeted(
+      bloom_max_bytes_, bloom_max_bytes_,
+      ctx != nullptr ? &ctx->grant : nullptr, /*split_block=*/false);
+  if (bb == nullptr) {
+    col->bloom_failed = true;
+    return;
+  }
+  for (const int64_t k : drained) {
+    bb->Insert(k);
+  }
+  col->bloom = std::move(bb);
+}
+
+void OocTransferFilterBuildSink::DemoteColumnStrToBloom(
+    PipelineContext* ctx, WorkerState* w, WorkerColumnState* col) noexcept {
+  if (col->str_overflowed) {
+    return;
+  }
+  size_t freed = 0;
+  for (const std::string& s : col->str_keys) {
+    freed += s.capacity() + 48;
+  }
+  std::unordered_set<std::string> drained;
+  drained.swap(col->str_keys);
+  ReleaseWorkerExactMem(w, freed);
+  if (w->grant_cache.has_value()) {
+    w->grant_cache->FlushUnusedCache();
+  }
+  col->str_overflowed = true;
+  if (col->bloom_failed || col->bloom != nullptr || bloom_max_bytes_ == 0) {
+    return;
+  }
+  auto bb = BlockedBloomRuntimeFilter::CreateBudgeted(
+      bloom_max_bytes_, bloom_max_bytes_,
+      ctx != nullptr ? &ctx->grant : nullptr, /*split_block=*/true);
+  if (bb == nullptr) {
+    col->bloom_failed = true;
+    return;
+  }
+  for (const std::string& s : drained) {
+    bb->InsertHash(
+        BlockedBloomRuntimeFilter::HashBytesKey(s, /*case_insensitive=*/true));
+  }
+  col->bloom = std::move(bb);
+}
+
+void OocTransferFilterBuildSink::DemoteTupleToBloom(PipelineContext* ctx,
+                                                    WorkerState* w) noexcept {
+  if (w->tuple_overflowed) {
+    return;
+  }
+  size_t freed = 0;
+  for (const std::string& s : w->tuple_keys) {
+    freed += s.size() + 48;
+  }
+  std::unordered_set<std::string> drained;
+  drained.swap(w->tuple_keys);
+  ReleaseWorkerExactMem(w, freed);
+  if (w->grant_cache.has_value()) {
+    w->grant_cache->FlushUnusedCache();
+  }
+  w->tuple_overflowed = true;
+  if (w->tuple_bloom_failed || w->tuple_bloom != nullptr ||
+      bloom_max_bytes_ == 0) {
+    return;
+  }
+  auto bb = BlockedBloomRuntimeFilter::CreateBudgeted(
+      bloom_max_bytes_, bloom_max_bytes_,
+      ctx != nullptr ? &ctx->grant : nullptr, /*split_block=*/true);
+  if (bb == nullptr) {
+    w->tuple_bloom_failed = true;
+    return;
+  }
+  for (const std::string& s : drained) {
+    bb->InsertHash(
+        BlockedBloomRuntimeFilter::HashBytesKey(s, /*case_insensitive=*/false));
+  }
+  w->tuple_bloom = std::move(bb);
+}
+
+void OocTransferFilterBuildSink::SpillWorkerExactSets(PipelineContext* ctx,
+                                                      WorkerState* w) noexcept {
+  for (auto& col : w->columns) {
+    if (!col.int_keys.empty()) {
+      DemoteColumnIntToBloom(ctx, w, &col);
+    }
+    if (!col.str_keys.empty()) {
+      DemoteColumnStrToBloom(ctx, w, &col);
+    }
+  }
+  if (!w->tuple_keys.empty()) {
+    DemoteTupleToBloom(ctx, w);
+  }
   w->mem_bytes = 0;
   ReleaseCache(CachePtr(w->grant_cache));
 }
@@ -5290,6 +5492,10 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
   }
   const size_t pwb =
       PipelineContext::WorkerBudgetBytes(budget_bytes_, worker_count_);
+  const size_t bloom_denom = std::max<size_t>(
+      1, column_metas_.size() + static_cast<size_t>(track_tuple_));
+  // Deterministic per-column bloom byte size across workers so MergeOr matches.
+  bloom_max_bytes_ = ComputeBudgetedBloomBytes(pwb > 0 ? pwb / bloom_denom : 0);
   InitWorkers(workers_, worker_count_, pwb,
               ComputeOocGrantRefillBytes(pwb, 16384));
   rows_consumed_ = keys_published_ = targets_attached_ = 0;
@@ -5297,19 +5503,19 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
-Status OocTransferFilterBuildSink::OnSpillRequested(PipelineContext* /*ctx*/) {
+Status OocTransferFilterBuildSink::OnSpillRequested(PipelineContext* ctx) {
   for (WorkerState& w : workers_) {
     if (w.initialized) {
-      SpillWorkerExactSets(&w);
+      SpillWorkerExactSets(ctx, &w);
     }
   }
   return Status::kSuccess;
 }
 
-Status OocTransferFilterBuildSink::OnSpillRequested(PipelineContext* /*ctx*/,
+Status OocTransferFilterBuildSink::OnSpillRequested(PipelineContext* ctx,
                                                     size_t worker_id) {
   if (worker_id < workers_.size() && workers_[worker_id].initialized) {
-    SpillWorkerExactSets(&workers_[worker_id]);
+    SpillWorkerExactSets(ctx, &workers_[worker_id]);
   }
   return Status::kSuccess;
 }
@@ -5339,31 +5545,59 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
   auto obs_int = [&](WorkerColumnState& col, int64_t kv) {
     UpdateMinMax(col.has_minmax, col.lo, col.hi, kv);
     if (col.int_overflowed) {
+      if (col.bloom != nullptr) {
+        col.bloom->Insert(kv);
+      }
       return;
     }
     if (col.int_keys.size() >= col.int_key_cap) {
-      col.int_overflowed = true;
-      FreeContainer(col.int_keys);
+      DemoteColumnIntToBloom(ctx, &w, &col);
+      if (col.bloom != nullptr) {
+        col.bloom->Insert(kv);
+      }
     } else if (!ReserveWorkerBytes(&w, VecGrowthBytes(col.int_keys))) {
-      SpillWorkerExactSets(&w);
+      SpillWorkerExactSets(ctx, &w);
+      if (!col.int_overflowed) {
+        DemoteColumnIntToBloom(ctx, &w, &col);
+      }
+      if (col.bloom != nullptr) {
+        col.bloom->Insert(kv);
+      }
     } else {
       col.int_keys.push_back(kv);
     }
   };
   auto obs_str = [&](WorkerColumnState& col, std::string_view sv) -> bool {
     if (col.str_overflowed) {
+      if (col.bloom != nullptr) {
+        col.bloom->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+            sv, /*case_insensitive=*/true));
+        return true;
+      }
       return false;
     }
     if (col.str_keys.size() >=
         StringRuntimeFilterBuilder::kMaxTrackedStringKeys) {
-      col.str_overflowed = true;
-      FreeContainer(col.str_keys);
+      DemoteColumnStrToBloom(ctx, &w, &col);
+      if (col.bloom != nullptr) {
+        col.bloom->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+            sv, /*case_insensitive=*/true));
+        return true;
+      }
       return false;
     }
     std::string key_str(sv);
     if (!col.str_keys.contains(key_str)) {
       if (!ReserveWorkerBytes(&w, key_str.capacity() + 48)) {
-        SpillWorkerExactSets(&w);
+        SpillWorkerExactSets(ctx, &w);
+        if (!col.str_overflowed) {
+          DemoteColumnStrToBloom(ctx, &w, &col);
+        }
+        if (col.bloom != nullptr) {
+          col.bloom->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+              sv, /*case_insensitive=*/true));
+          return true;
+        }
         return false;
       }
       col.str_keys.insert(std::move(key_str));
@@ -5399,7 +5633,7 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
     if (meta.type == Vt::kVarChar && IsDirectStrCol(cv, phys_rows)) {
       const StringSlice* sdata = cv.StringSlices().data();
       str_ptrs[ci] = sdata;
-      if (col.str_overflowed) {
+      if (col.str_overflowed && col.bloom == nullptr) {
         continue;
       }
       for (size_t r = 0; r < n_rows; ++r) {
@@ -5429,22 +5663,27 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
     }
   }
 
-  if (track_tuple_ && w.tuple_compatible && !w.tuple_overflowed) {
+  if (track_tuple_ && w.tuple_compatible &&
+      (!w.tuple_overflowed || w.tuple_bloom != nullptr)) {
     for (size_t ci = 0; ci < num_key_cols; ++ci) {
       if (!w.columns[ci].compatible || col_vecs[ci] == nullptr) {
         w.tuple_compatible = false;
         FreeContainer(w.tuple_keys);
+        w.tuple_bloom.reset();
         break;
       }
     }
     for (size_t r = 0; w.tuple_compatible && r < n_rows; ++r) {
       RETURN_IF_FAIL(PollCancel(ctx, r));
-      if (w.rows_consumed > StringRuntimeFilterBuilder::kMaxTrackedStringKeys ||
-          w.tuple_keys.size() >=
-              StringRuntimeFilterBuilder::kMaxTrackedStringKeys) {
-        w.tuple_overflowed = true;
-        FreeContainer(w.tuple_keys);
-        break;
+      if (!w.tuple_overflowed &&
+          (w.rows_consumed >
+               StringRuntimeFilterBuilder::kMaxTrackedStringKeys ||
+           w.tuple_keys.size() >=
+               StringRuntimeFilterBuilder::kMaxTrackedStringKeys)) {
+        DemoteTupleToBloom(ctx, &w);
+        if (w.tuple_bloom == nullptr) {
+          break;
+        }
       }
       const size_t pr = input.MapRowIndex(r);
       w.tuple_scratch.clear();
@@ -5472,17 +5711,26 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
       }
       if (!w.tuple_compatible) {
         FreeContainer(w.tuple_keys);
+        w.tuple_bloom.reset();
         break;
       }
       if (any_null) {
         w.tuple_saw_null = true;
+      } else if (w.tuple_bloom != nullptr) {
+        w.tuple_bloom->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+            w.tuple_scratch, /*case_insensitive=*/false));
       } else if (!w.tuple_keys.contains(w.tuple_scratch)) {
         if (!ReserveWorkerBytes(&w, w.tuple_scratch.size() + 48)) {
-          w.tuple_overflowed = true;
-          FreeContainer(w.tuple_keys);
-          break;
+          DemoteTupleToBloom(ctx, &w);
+          if (w.tuple_bloom != nullptr) {
+            w.tuple_bloom->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+                w.tuple_scratch, /*case_insensitive=*/false));
+          } else {
+            break;
+          }
+        } else {
+          w.tuple_keys.insert(w.tuple_scratch);
         }
-        w.tuple_keys.insert(w.tuple_scratch);
       }
     }
   }
@@ -5508,8 +5756,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
   }
   ScopeExit release_workers([&]() {
     for (WorkerState& w : workers_) {
-      SpillWorkerExactSets(&w);
-      w.grant_cache.reset();
+      ClearWorkerState(&w);
     }
     workers_.clear();
     consumer_guard_.reset();
@@ -5539,7 +5786,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
   for (size_t ci = 0; ci < column_metas_.size(); ++ci) {
     const ColumnMeta& meta = column_metas_[ci];
     bool compat = meta.initial_compatible, saw_null = false, int_ovf = false,
-         str_ovf = false, has_mm = false;
+         str_ovf = false, has_mm = false, any_bloom = false,
+         any_bloom_failed = false;
     int64_t lo = 0, hi = 0;
     for (const WorkerState& w : workers_) {
       if (!w.initialized) {
@@ -5550,6 +5798,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
       saw_null |= wc.saw_null;
       int_ovf |= wc.int_overflowed;
       str_ovf |= wc.str_overflowed;
+      any_bloom |= (wc.bloom != nullptr);
+      any_bloom_failed |= wc.bloom_failed;
       if (wc.has_minmax) {
         UpdateMinMax(has_mm, lo, hi, wc.lo);
         UpdateMinMax(has_mm, lo, hi, wc.hi);
@@ -5560,31 +5810,108 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
     }
     RfGroupPtr rf;
     if (IsIntOrDate(meta.type)) {
-      // max_tracked_keys=1 with two observations forces MinMax-only enclosure.
-      RuntimeFilterBuilder ib(int_ovf ? 1
-                                      : RuntimeFilterBuilder::kMaxTrackedKeys);
-      if (saw_null) {
-        ib.ObserveNull();
-      }
-      if (int_ovf) {
-        if (has_mm) {
-          ib.Observe(lo);
-          ib.Observe(hi);
-        }
-      } else {
+      if (int_ovf && any_bloom && !any_bloom_failed) {
+        std::unique_ptr<BlockedBloomRuntimeFilter> merged;
+        bool merge_ok = true;
         for (WorkerState& w : workers_) {
-          if (w.initialized && !w.columns[ci].int_keys.empty()) {
-            ib.Observe(std::span<const int64_t>(w.columns[ci].int_keys));
-            FreeContainer(w.columns[ci].int_keys);
+          if (!w.initialized) continue;
+          auto& wc = w.columns[ci];
+          if (wc.bloom != nullptr) {
+            if (merged == nullptr) {
+              merged = std::move(wc.bloom);
+            } else {
+              merge_ok &= merged->MergeOr(*wc.bloom);
+              wc.bloom.reset();
+            }
+          } else if (wc.int_overflowed) {
+            merge_ok = false;
+          }
+        }
+        if (merge_ok && merged != nullptr) {
+          for (WorkerState& w : workers_) {
+            if (!w.initialized) continue;
+            auto& wc = w.columns[ci];
+            for (const int64_t k : wc.int_keys) {
+              merged->Insert(k);
+            }
+            FreeContainer(wc.int_keys);
+          }
+          if (merged->FinalizeOrDisable(
+                  BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+            std::vector<std::unique_ptr<RuntimeFilter>> parts;
+            if (has_mm) {
+              parts.push_back(std::make_unique<MinMaxRuntimeFilter>(
+                  lo, hi, merged->DistinctKeys()));
+            }
+            parts.push_back(std::move(merged));
+            rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
           }
         }
       }
-      rf = ib.Build(/*allow_reject_all=*/true);
-    } else if (meta.type == ValueType::kVarChar && !str_ovf) {
-      rf = DrainStringSetsToFilter(
-          workers_,
-          [&](WorkerState& w) -> auto& { return w.columns[ci].str_keys; },
-          saw_null);
+      if (!rf) {
+        // max_tracked_keys=1 with two observations forces MinMax-only
+        // enclosure.
+        RuntimeFilterBuilder ib(
+            int_ovf ? 1 : RuntimeFilterBuilder::kMaxTrackedKeys);
+        if (saw_null) {
+          ib.ObserveNull();
+        }
+        if (int_ovf) {
+          if (has_mm) {
+            ib.Observe(lo);
+            ib.Observe(hi);
+          }
+        } else {
+          for (WorkerState& w : workers_) {
+            if (w.initialized && !w.columns[ci].int_keys.empty()) {
+              ib.Observe(std::span<const int64_t>(w.columns[ci].int_keys));
+              FreeContainer(w.columns[ci].int_keys);
+            }
+          }
+        }
+        rf = ib.Build(/*allow_reject_all=*/true);
+      }
+    } else if (meta.type == ValueType::kVarChar) {
+      if (!str_ovf) {
+        rf = DrainStringSetsToFilter(
+            workers_,
+            [&](WorkerState& w) -> auto& { return w.columns[ci].str_keys; },
+            saw_null);
+      } else if (any_bloom && !any_bloom_failed) {
+        std::unique_ptr<BlockedBloomRuntimeFilter> merged;
+        bool merge_ok = true;
+        for (WorkerState& w : workers_) {
+          if (!w.initialized) continue;
+          auto& wc = w.columns[ci];
+          if (wc.bloom != nullptr) {
+            if (merged == nullptr) {
+              merged = std::move(wc.bloom);
+            } else {
+              merge_ok &= merged->MergeOr(*wc.bloom);
+              wc.bloom.reset();
+            }
+          } else if (wc.str_overflowed) {
+            merge_ok = false;
+          }
+        }
+        if (merge_ok && merged != nullptr) {
+          for (WorkerState& w : workers_) {
+            if (!w.initialized) continue;
+            auto& wc = w.columns[ci];
+            for (const std::string& s : wc.str_keys) {
+              merged->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+                  s, /*case_insensitive=*/true));
+            }
+            FreeContainer(wc.str_keys);
+          }
+          if (merged->FinalizeOrDisable(
+                  BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+            const size_t distinct_est = merged->DistinctKeys();
+            rf = RuntimeFilterGroup::FromBlockedBloomString(
+                std::move(merged), /*case_insensitive=*/true, distinct_est);
+          }
+        }
+      }
     }
     if (!rf || rf->empty()) {
       continue;
@@ -5601,18 +5928,56 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
   }
 
   if (track_tuple_ && column_metas_.size() >= 2) {
-    bool ok = true, saw_null = false, ovf = false;
+    bool ok = true, saw_null = false, ovf = false, any_bloom = false,
+         any_bloom_failed = false;
     for (const WorkerState& w : workers_) {
       if (w.initialized) {
         ok &= w.tuple_compatible;
         saw_null |= w.tuple_saw_null;
         ovf |= w.tuple_overflowed;
+        any_bloom |= (w.tuple_bloom != nullptr);
+        any_bloom_failed |= w.tuple_bloom_failed;
       }
     }
-    if (ok && !ovf) {
-      RfGroupPtr trf = DrainStringSetsToFilter(
-          workers_, [&](WorkerState& w) -> auto& { return w.tuple_keys; },
-          saw_null);
+    if (ok) {
+      RfGroupPtr trf;
+      if (!ovf) {
+        trf = DrainStringSetsToFilter(
+            workers_, [&](WorkerState& w) -> auto& { return w.tuple_keys; },
+            saw_null);
+      } else if (any_bloom && !any_bloom_failed) {
+        std::unique_ptr<BlockedBloomRuntimeFilter> merged;
+        bool merge_ok = true;
+        for (WorkerState& w : workers_) {
+          if (!w.initialized) continue;
+          if (w.tuple_bloom != nullptr) {
+            if (merged == nullptr) {
+              merged = std::move(w.tuple_bloom);
+            } else {
+              merge_ok &= merged->MergeOr(*w.tuple_bloom);
+              w.tuple_bloom.reset();
+            }
+          } else if (w.tuple_overflowed) {
+            merge_ok = false;
+          }
+        }
+        if (merge_ok && merged != nullptr) {
+          for (WorkerState& w : workers_) {
+            if (!w.initialized) continue;
+            for (const std::string& s : w.tuple_keys) {
+              merged->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
+                  s, /*case_insensitive=*/false));
+            }
+            FreeContainer(w.tuple_keys);
+          }
+          if (merged->FinalizeOrDisable(
+                  BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr)) {
+            const size_t distinct_est = merged->DistinctKeys();
+            trf = RuntimeFilterGroup::FromBlockedBloomString(
+                std::move(merged), /*case_insensitive=*/false, distinct_est);
+          }
+        }
+      }
       if (trf && !trf->empty()) {
         std::vector<bool> ci_flags;
         ci_flags.reserve(key_types_.size());

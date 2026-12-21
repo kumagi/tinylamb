@@ -14366,5 +14366,111 @@ TEST(PipelineP3bTest, RankingLimitAdmitsOnlyPrefixClosedRunningAggregates) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3bTest, TransferFilterSpillDemotesToBlockedBloomAcrossWorkers) {
+  class CaptureFilterSource final : public PipelineSource {
+   public:
+    Status Open(PipelineContext*) override { return Status::kSuccess; }
+    StatusOr<bool> NextBatch(PipelineContext*, DataChunk*, size_t) override {
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& rf, slot_t col,
+        ValueType) override {
+      single_[col] = rf;
+      return true;
+    }
+    bool AttachCompositeRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& rf,
+        const std::vector<slot_t>&, const std::vector<ValueType>&,
+        const std::vector<bool>&) override {
+      composite_ = rf;
+      return true;
+    }
+    std::string Describe() const override { return "CaptureFilter"; }
+    std::map<slot_t, std::shared_ptr<const RuntimeFilterGroup>> single_;
+    std::shared_ptr<const RuntimeFilterGroup> composite_;
+  };
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{2} << 20, size_t{64} << 10));
+  PipelineContext ctx(nullptr, std::move(grant), 2);
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  auto target = std::make_shared<CaptureFilterSource>();
+  {
+    OocTransferFilterBuildSink sink(
+        std::vector<slot_t>{0, 1},
+        std::vector<ValueType>{ValueType::kInt64, ValueType::kVarChar});
+    sink.AddTarget(target, std::vector<slot_t>{0, 1});
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+
+    DataChunk w0_pre(schema, 256);
+    for (int64_t i = 1; i <= 150; ++i) {
+      w0_pre.Append(Row({Value(i), Value("Pre_" + std::to_string(i))}));
+    }
+    w0_pre.Append(Row({Value(), Value()}));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, w0_pre));
+    // Demote only worker 0 while worker 1 stays exact.
+    ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+
+    DataChunk w0_post(schema, 128);
+    for (int64_t i = 151; i <= 250; ++i) {
+      w0_post.Append(Row({Value(i), Value("Post_" + std::to_string(i))}));
+    }
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, w0_post));
+
+    DataChunk w1_exact(schema, 128);
+    for (int64_t i = 500; i <= 600; ++i) {
+      w1_exact.Append(Row({Value(i), Value("Exact_" + std::to_string(i))}));
+    }
+    ASSERT_SUCCESS(sink.Consume(&ctx, 1, w1_exact));
+
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                          sink.Finalize(&ctx));
+    EXPECT_NE(sink.FilterDescription().find("bloom"), std::string::npos)
+        << sink.FilterDescription();
+    EXPECT_NE(sink.FilterDescription().find("string_blocked_bloom(ci)"),
+              std::string::npos)
+        << sink.FilterDescription();
+  }
+
+  ASSERT_TRUE(target->single_.contains(0));
+  ASSERT_TRUE(target->single_.contains(1));
+  const auto& int_rf = target->single_[0];
+  const auto& str_rf = target->single_[1];
+  EXPECT_TRUE(int_rf->IsInlineBlockedBloom());
+  for (int64_t i = 1; i <= 250; ++i) {
+    EXPECT_FALSE(int_rf->Reject(i));
+  }
+  for (int64_t i = 500; i <= 600; ++i) {
+    EXPECT_FALSE(int_rf->Reject(i));
+  }
+  size_t int_rejected = 0;
+  for (int64_t i = 2000; i < 2500; ++i) {
+    if (int_rf->Reject(i)) ++int_rejected;
+  }
+  EXPECT_GT(int_rejected, 450U);
+
+  for (int64_t i = 1; i <= 150; ++i) {
+    EXPECT_FALSE(str_rf->RejectString("pre_" + std::to_string(i)));
+  }
+  for (int64_t i = 151; i <= 250; ++i) {
+    EXPECT_FALSE(str_rf->RejectString("POST_" + std::to_string(i)));
+  }
+  for (int64_t i = 500; i <= 600; ++i) {
+    EXPECT_FALSE(str_rf->RejectString("exact_" + std::to_string(i)));
+  }
+  size_t str_rejected = 0;
+  for (int64_t i = 10000; i < 10500; ++i) {
+    if (str_rf->RejectString("missing_" + std::to_string(i))) ++str_rejected;
+  }
+  EXPECT_GT(str_rejected, 450U);
+
+  target.reset();
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb
