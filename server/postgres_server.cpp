@@ -163,6 +163,10 @@ std::string PgTypeVirtualSubquery() {
          "UNION ALL SELECT 1042, 'bpchar', -1, 'b', 'S', 1014, 0, 11 "
          "UNION ALL SELECT 1043, 'varchar', -1, 'b', 'S', 1015, 0, 11 "
          "UNION ALL SELECT 1082, 'date', 4, 'b', 'D', 1182, 0, 11 "
+         "UNION ALL SELECT 1083, 'time', 8, 'b', 'D', 1183, 0, 11 "
+         "UNION ALL SELECT 1114, 'timestamp', 8, 'b', 'D', 1115, 0, 11 "
+         "UNION ALL SELECT 1184, 'timestamptz', 8, 'b', 'D', 1185, 0, 11 "
+         "UNION ALL SELECT 1186, 'interval', 16, 'b', 'T', 1187, 0, 11 "
          "UNION ALL SELECT 1700, 'numeric', -1, 'b', 'N', 1231, 0, 11 "
          "UNION ALL SELECT " +
          std::to_string(pgwire::kPgVectorTypeOid) +
@@ -2392,6 +2396,14 @@ class PostgresServer::Impl {
         return ValueType::kVarChar;
       case TypeTag::kDate:
         return ValueType::kDate;
+      case TypeTag::kTimestamp:
+        return ValueType::kTimestamp;
+      case TypeTag::kDatetime:
+        return ValueType::kDatetime;
+      case TypeTag::kTime:
+        return ValueType::kTime;
+      case TypeTag::kInterval:
+        return ValueType::kInterval;
       case TypeTag::kBytes:
         return ValueType::kBytes;
       case TypeTag::kArray:
@@ -2503,6 +2515,7 @@ class PostgresServer::Impl {
                (cv.IntegerData().capacity() * sizeof(int64_t)) +
                (cv.DoubleData().capacity() * sizeof(double)) +
                (cv.Decimal128Data().capacity() * sizeof(Decimal128Bits)) +
+               (cv.TimestampData().capacity() * sizeof(TimestampValue)) +
                (cv.StringData().capacity() * sizeof(std::string)) +
                (cv.NestedData().capacity() * sizeof(Value)) + 64;
       for (const std::string& s : cv.StringData()) {
@@ -6313,6 +6326,18 @@ class PostgresServer::Impl {
     } else if (col.Type() == ValueType::kBytes) {
       out->pg_type_oid = 17;
       out->pg_type_length = -1;
+    } else if (col.Type() == ValueType::kTime) {
+      out->pg_type_oid = pgwire::kPgTimeTypeOid;
+      out->pg_type_length = 8;
+    } else if (col.Type() == ValueType::kDatetime) {
+      out->pg_type_oid = pgwire::kPgTimestampTypeOid;
+      out->pg_type_length = 8;
+    } else if (col.Type() == ValueType::kTimestamp) {
+      out->pg_type_oid = pgwire::kPgTimestamptzTypeOid;
+      out->pg_type_length = 8;
+    } else if (col.Type() == ValueType::kInterval) {
+      out->pg_type_oid = pgwire::kPgIntervalTypeOid;
+      out->pg_type_length = 16;
     } else {
       return;
     }

@@ -37,6 +37,10 @@ constexpr uint32_t kGSSEncRequestCode = 80877104;
 // via RowDescription or pg_catalog.pg_type lookup).
 inline constexpr uint32_t kPgVectorTypeOid = 16385;
 inline constexpr uint32_t kPgBoolTypeOid = 16;
+inline constexpr uint32_t kPgTimeTypeOid = 1083;
+inline constexpr uint32_t kPgTimestampTypeOid = 1114;
+inline constexpr uint32_t kPgTimestamptzTypeOid = 1184;
+inline constexpr uint32_t kPgIntervalTypeOid = 1186;
 inline constexpr uint32_t kPgNumericTypeOid = 1700;
 
 struct StartupPacket {

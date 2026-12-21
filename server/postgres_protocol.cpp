@@ -27,6 +27,7 @@
 #include "common/value_type.hpp"
 #include "server/sql_scanner.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 #include "type/vector.hpp"
@@ -41,6 +42,10 @@ constexpr auto kMin = std::numeric_limits<T>::min();
 
 constexpr size_t kMaxPgPayloadBytes = static_cast<size_t>(kMax<uint32_t>) - 4U;
 constexpr int64_t kPgDateEpochOffsetDays = 10957;  // 2000-01-01 - 1970-01-01.
+constexpr int64_t kPgEpochOffsetSeconds =
+    kPgDateEpochOffsetDays * kSecondsPerDay;
+constexpr int64_t kMicrosPerSecond = 1'000'000;
+constexpr int64_t kNanosPerMicro = 1'000;
 constexpr const char* kCellTooBig =
     "PostgreSQL DataRow cell exceeds uint32 length";
 constexpr const char* kBinCellTooBig =
@@ -163,23 +168,27 @@ struct PgOidMeta {
   bool is_numeric;
 };
 
-constexpr std::array<PgOidMeta, 17> kPgOids = {{{kPgBoolTypeOid, 1, false},
-                                                {17, -1, false},
-                                                {20, 8, true},
-                                                {21, 2, true},
-                                                {23, 4, true},
-                                                {25, -1, false},
-                                                {114, -1, false},
-                                                {700, 4, true},
-                                                {701, 8, true},
-                                                {1042, -1, false},
-                                                {1043, -1, false},
-                                                {1082, 4, false},
-                                                {1114, 8, false},
-                                                {1184, 8, false},
-                                                {kPgNumericTypeOid, -1, true},
-                                                {3802, -1, false},
-                                                {kPgVectorTypeOid, -1, false}}};
+constexpr std::array<PgOidMeta, 19> kPgOids = {{
+    {kPgBoolTypeOid, 1, false},
+    {17, -1, false},
+    {20, 8, true},
+    {21, 2, true},
+    {23, 4, true},
+    {25, -1, false},
+    {114, -1, false},
+    {700, 4, true},
+    {701, 8, true},
+    {1042, -1, false},
+    {1043, -1, false},
+    {1082, 4, false},
+    {kPgTimeTypeOid, 8, false},
+    {kPgTimestampTypeOid, 8, false},
+    {kPgTimestamptzTypeOid, 8, false},
+    {kPgIntervalTypeOid, 16, false},
+    {kPgNumericTypeOid, -1, true},
+    {3802, -1, false},
+    {kPgVectorTypeOid, -1, false},
+}};
 
 constexpr const PgOidMeta* FindPgOidMeta(uint32_t oid) noexcept {
   for (const auto& e : kPgOids) {
@@ -304,6 +313,35 @@ StatusOr<int32_t> ToPgDateDays(int64_t unix_days) {
     return InfinityErr("date exceeds PostgreSQL binary date range");
   }
   return static_cast<int32_t>(unix_days - kPgDateEpochOffsetDays);
+}
+
+// Converts a normalized TimestampValue (nanos in [0, 1e9)) to PostgreSQL binary
+// microseconds since 2000-01-01 00:00:00. Sub-microsecond nanoseconds are
+// floored (truncated in the fractional-second field, preserving order and
+// avoiding rollover across midnight/9999-12-31, including pre-2000 instants).
+// INT64_MIN/INT64_MAX are reserved for PostgreSQL -/+infinity.
+StatusOr<int64_t> ToPgTimestampMicros(TimestampValue ts) {
+  if (!ts.IsValid()) {
+    return InfinityErr("timestamp exceeds PostgreSQL binary timestamp range");
+  }
+  int64_t pg_sec = 0;
+  int64_t sec_usec = 0;
+  int64_t pg_usec = 0;
+  const int64_t sub_usec = static_cast<int64_t>(ts.nanos) / kNanosPerMicro;
+  if (__builtin_sub_overflow(ts.seconds, kPgEpochOffsetSeconds, &pg_sec) ||
+      __builtin_mul_overflow(pg_sec, kMicrosPerSecond, &sec_usec) ||
+      __builtin_add_overflow(sec_usec, sub_usec, &pg_usec) ||
+      pg_usec == kMin<int64_t> || pg_usec == kMax<int64_t>) {
+    return InfinityErr("timestamp exceeds PostgreSQL binary timestamp range");
+  }
+  return pg_usec;
+}
+
+StatusOr<int64_t> ToPgTimeMicros(int64_t nanos) {
+  if (!IsValidTimeNanos(nanos)) {
+    return InfinityErr("time exceeds PostgreSQL binary time range");
+  }
+  return nanos / kNanosPerMicro;
 }
 
 bool NullBitmapRangeHasNull(const std::vector<uint64_t>& nulls, size_t lo,
@@ -811,6 +849,39 @@ Status AppendBinaryDate(std::string* out, int64_t udays) {
   return Status::kSuccess;
 }
 
+Status AppendBinaryTimestamp(std::string* out, TimestampValue ts) {
+  ASSIGN_OR_RETURN(int64_t, pg_usec, ToPgTimestampMicros(ts));
+  AppendBinaryCell<uint64_t>(out, std::bit_cast<uint64_t>(pg_usec));
+  return Status::kSuccess;
+}
+
+Status AppendBinaryTime(std::string* out, int64_t nanos) {
+  ASSIGN_OR_RETURN(int64_t, pg_usec, ToPgTimeMicros(nanos));
+  AppendBinaryCell<uint64_t>(out, std::bit_cast<uint64_t>(pg_usec));
+  return Status::kSuccess;
+}
+
+// PostgreSQL interval_send: 16B = BE int64 usec + BE int32 days + BE int32
+// months. Sub-microsecond nanos truncate toward zero; |nanos / 1000| stays
+// strictly inside (INT64_MIN, INT64_MAX), so it never collides with PG's
+// +/-infinity sentinels.
+Status AppendBinaryInterval(std::string* out, const IntervalValue& iv) {
+  if (iv.days < kMin<int32_t> || iv.days > kMax<int32_t> ||
+      iv.months < kMin<int32_t> || iv.months > kMax<int32_t>) {
+    return InfinityErr("interval exceeds PostgreSQL binary interval range");
+  }
+  const int64_t usec = iv.nanos / kNanosPerMicro;
+  std::array<char, 20> cell{};
+  WriteBe<uint32_t>(cell.data(), 16U);
+  WriteBe<uint64_t>(cell.data() + 4, std::bit_cast<uint64_t>(usec));
+  WriteBe<uint32_t>(cell.data() + 12,
+                    std::bit_cast<uint32_t>(static_cast<int32_t>(iv.days)));
+  WriteBe<uint32_t>(cell.data() + 16,
+                    std::bit_cast<uint32_t>(static_cast<int32_t>(iv.months)));
+  out->append(cell.data(), cell.size());
+  return Status::kSuccess;
+}
+
 Status TryAppendBinaryValue(std::string* out, const Value& v,
                             uint32_t oid = 0) {
   if (v.IsNull()) {
@@ -828,11 +899,13 @@ Status TryAppendBinaryValue(std::string* out, const Value& v,
     case ValueType::kDate:
       return AppendBinaryDate(out, v.DateDays());
     case ValueType::kTimestamp:
+      return AppendBinaryTimestamp(out, v.AsTimestamp());
     case ValueType::kDatetime:
+      return AppendBinaryTimestamp(out, v.AsDatetime());
     case ValueType::kTime:
+      return AppendBinaryTime(out, v.AsTimeNanos());
     case ValueType::kInterval:
-      return StatusError(StatusCode::kNotImplemented,
-                         "binary temporal encoding not yet implemented");
+      return AppendBinaryInterval(out, v.AsInterval());
     case ValueType::kVarChar:
       return AppendSizedPayload(out, v.value.varchar_value, kBinCellTooBig);
     case ValueType::kBytes:
@@ -1069,6 +1142,14 @@ uint32_t ValueTypeToPgTypeOid(ValueType type) {
       return 701;
     case ValueType::kDate:
       return 1082;
+    case ValueType::kTime:
+      return kPgTimeTypeOid;
+    case ValueType::kDatetime:
+      return kPgTimestampTypeOid;
+    case ValueType::kTimestamp:
+      return kPgTimestamptzTypeOid;
+    case ValueType::kInterval:
+      return kPgIntervalTypeOid;
     case ValueType::kBytes:
       return 17;
     case ValueType::kNumeric:
@@ -2039,6 +2120,11 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
         st = AppendBinaryDouble(wire_out, col.DoubleData()[row_idx], oid);
       } else if (hom && col.Type() == ValueType::kDate) {
         st = AppendBinaryDate(wire_out, col.IntegerData()[row_idx]);
+      } else if (hom && (col.Type() == ValueType::kTimestamp ||
+                         col.Type() == ValueType::kDatetime)) {
+        st = AppendBinaryTimestamp(wire_out, col.TimestampAt(row_idx));
+      } else if (hom && col.Type() == ValueType::kTime) {
+        st = AppendBinaryTime(wire_out, col.IntegerData()[row_idx]);
       } else if (hom && ((col.Type() == ValueType::kBytes &&
                           oid != kPgVectorTypeOid) ||
                          col.Type() == ValueType::kVarChar)) {
@@ -2119,7 +2205,13 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
                         oid != kPgNumericTypeOid;
     const bool is_date = ok_base && col.Type() == ValueType::kDate &&
                          col.IntegerData().size() >= row_end;
-    if (!is_i64 && !is_f64 && !is_date) {
+    const bool is_time = ok_base && col.Type() == ValueType::kTime &&
+                         col.IntegerData().size() >= row_end;
+    const bool is_ts = ok_base &&
+                       (col.Type() == ValueType::kTimestamp ||
+                        col.Type() == ValueType::kDatetime) &&
+                       col.TimestampData().size() >= row_end;
+    if (!is_i64 && !is_f64 && !is_date && !is_time && !is_ts) {
       fast = false;
     } else {
       row_bytes += is_date ? 8U : 12U;
@@ -2134,10 +2226,21 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
       count = std::min(avail, std::max<size_t>(1, rem / row_bytes));
     }
     for (size_t c = 0; c < ncols; ++c) {
-      if (chunk.ColumnAt(c).Type() == ValueType::kDate) {
+      const ValueType ct = chunk.ColumnAt(c).Type();
+      if (ct == ValueType::kDate) {
         const auto& days = chunk.ColumnAt(c).IntegerData();
         for (size_t r = row_begin; r < row_begin + count; ++r) {
           RETURN_IF_FAIL(ToPgDateDays(days[r]).GetStatus());
+        }
+      } else if (ct == ValueType::kTime) {
+        const auto& nanos = chunk.ColumnAt(c).IntegerData();
+        for (size_t r = row_begin; r < row_begin + count; ++r) {
+          RETURN_IF_FAIL(ToPgTimeMicros(nanos[r]).GetStatus());
+        }
+      } else if (ct == ValueType::kTimestamp || ct == ValueType::kDatetime) {
+        const auto& ts = chunk.ColumnAt(c).TimestampData();
+        for (size_t r = row_begin; r < row_begin + count; ++r) {
+          RETURN_IF_FAIL(ToPgTimestampMicros(ts[r]).GetStatus());
         }
       }
     }
@@ -2153,18 +2256,31 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
       dst += 6;
       for (size_t c = 0; c < ncols; ++c) {
         const ColumnVector& col = chunk.ColumnAt(c);
-        if (col.Type() == ValueType::kDate) {
+        const ValueType ct = col.Type();
+        if (ct == ValueType::kDate) {
           WriteBe<uint32_t>(dst, 4);
           WriteBe<uint32_t>(
               dst + 4, std::bit_cast<uint32_t>(static_cast<int32_t>(
                            col.IntegerData()[r] - kPgDateEpochOffsetDays)));
           dst += 8;
         } else {
+          uint64_t bits = 0;
+          if (ct == ValueType::kInt64) {
+            bits = std::bit_cast<uint64_t>(col.IntegerData()[r]);
+          } else if (ct == ValueType::kDouble) {
+            bits = std::bit_cast<uint64_t>(col.DoubleData()[r]);
+          } else if (ct == ValueType::kTime) {
+            bits =
+                std::bit_cast<uint64_t>(col.IntegerData()[r] / kNanosPerMicro);
+          } else {
+            const TimestampValue tv = col.TimestampData()[r];
+            const int64_t usec =
+                ((tv.seconds - kPgEpochOffsetSeconds) * kMicrosPerSecond) +
+                (static_cast<int64_t>(tv.nanos) / kNanosPerMicro);
+            bits = std::bit_cast<uint64_t>(usec);
+          }
           WriteBe<uint32_t>(dst, 8);
-          WriteBe<uint64_t>(dst + 4,
-                            col.Type() == ValueType::kInt64
-                                ? std::bit_cast<uint64_t>(col.IntegerData()[r])
-                                : std::bit_cast<uint64_t>(col.DoubleData()[r]));
+          WriteBe<uint64_t>(dst + 4, bits);
           dst += 12;
         }
       }

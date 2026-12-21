@@ -33,6 +33,8 @@
 #include "server/select_result_names.hpp"
 #include "server/sql_scanner.hpp"
 #include "type/column.hpp"
+#include "type/date.hpp"
+#include "type/interval.hpp"
 
 namespace tinylamb {
 namespace {
@@ -186,6 +188,10 @@ ArrowType ArrowTypeFor(ValueType type, const Column* col) noexcept {
          : type == ValueType::kDouble ? NANOARROW_TYPE_DOUBLE
          : type == ValueType::kBytes  ? NANOARROW_TYPE_BINARY
          : type == ValueType::kDate   ? NANOARROW_TYPE_DATE32
+         : (type == ValueType::kTimestamp || type == ValueType::kDatetime)
+             ? NANOARROW_TYPE_TIMESTAMP
+         : type == ValueType::kTime     ? NANOARROW_TYPE_TIME64
+         : type == ValueType::kInterval ? NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO
          : (type == ValueType::kVarChar || type == ValueType::kNumeric ||
             type == ValueType::kStruct || type == ValueType::kArray)
              ? NANOARROW_TYPE_STRING
@@ -368,8 +374,13 @@ AdbcStatusCode SetResultSchema(StreamState& s, std::string_view sql,
     }
     const std::string fn(nm);
     ArrowSchema* ch = s.schema->children[i];
-    if (ArrowSchemaSetType(ch, at) != 0 ||
-        ArrowSchemaSetName(ch, fn.c_str()) != 0) {
+    const int type_rc =
+        (at == NANOARROW_TYPE_TIMESTAMP || at == NANOARROW_TYPE_TIME64)
+            ? ArrowSchemaSetTypeDateTime(
+                  ch, at, NANOARROW_TIME_UNIT_NANO,
+                  type == ValueType::kTimestamp ? "UTC" : nullptr)
+            : ArrowSchemaSetType(ch, at);
+    if (type_rc != 0 || ArrowSchemaSetName(ch, fn.c_str()) != 0) {
       return Err(e, ADBC_STATUS_INTERNAL, "Could not allocate Arrow field");
     }
     s.columns.push_back({.type = type, .arrow_type = at});
@@ -385,12 +396,15 @@ int AppendArrowColumn(const ColumnVector& col, const OutputColumn& out,
   }
   const bool het = col.IsHeterogeneous();
   const bool is_num = !het && out.type == ValueType::kNumeric;
+  const bool is_ts = !het && (out.type == ValueType::kTimestamp ||
+                              out.type == ValueType::kDatetime);
+  const bool is_iv = !het && out.type == ValueType::kInterval;
   const bool nest = het || out.type == ValueType::kNumeric ||
                     out.type == ValueType::kStruct ||
                     out.type == ValueType::kArray;
   const bool bin = at == NANOARROW_TYPE_STRING || at == NANOARROW_TYPE_BINARY;
-  const size_t avail = is_num                        ? n
-                       : nest                        ? col.NestedData().size()
+  const size_t avail = (is_num || is_ts)             ? n
+                       : (nest || is_iv)             ? col.NestedData().size()
                        : bin                         ? col.StringData().size()
                        : at == NANOARROW_TYPE_DOUBLE ? col.DoubleData().size()
                                                      : col.IntegerData().size();
@@ -416,6 +430,43 @@ int AppendArrowColumn(const ColumnVector& col, const OutputColumn& out,
       bv.data.data = sv.data();
       bv.size_bytes = static_cast<int64_t>(sv.size());
       c = ArrowArrayAppendBytes(arr, bv);
+    } else if (is_ts) {
+      const TimestampValue ts = col.TimestampAt(i);
+      if (!ts.IsValid()) {
+        return EINVAL;
+      }
+      // Rewrite negative seconds with positive nanos as
+      // (seconds + 1) * 1e9 - (1e9 - nanos) so INT64_MIN (1677-09-21) fits
+      // without overflowing the intermediate product.
+      int64_t sec_ns = 0;
+      int64_t total_ns = 0;
+      const bool overflow =
+          (ts.seconds < 0 && ts.nanos > 0)
+              ? (__builtin_mul_overflow(ts.seconds + 1,
+                                        int64_t{kNanosPerSecond}, &sec_ns) ||
+                 __builtin_sub_overflow(
+                     sec_ns, int64_t{kNanosPerSecond - ts.nanos}, &total_ns))
+              : (__builtin_mul_overflow(ts.seconds, int64_t{kNanosPerSecond},
+                                        &sec_ns) ||
+                 __builtin_add_overflow(sec_ns, int64_t{ts.nanos}, &total_ns));
+      if (overflow) {
+        return ERANGE;
+      }
+      c = ArrowArrayAppendInt(arr, total_ns);
+    } else if (is_iv) {
+      const IntervalValue& iv = col.NestedData()[i].AsInterval();
+      if (iv.months < std::numeric_limits<int32_t>::min() ||
+          iv.months > std::numeric_limits<int32_t>::max() ||
+          iv.days < std::numeric_limits<int32_t>::min() ||
+          iv.days > std::numeric_limits<int32_t>::max()) {
+        return ERANGE;
+      }
+      ArrowInterval aiv{};
+      ArrowIntervalInit(&aiv, NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO);
+      aiv.months = static_cast<int32_t>(iv.months);
+      aiv.days = static_cast<int32_t>(iv.days);
+      aiv.ns = iv.nanos;
+      c = ArrowArrayAppendInterval(arr, &aiv);
     } else if (at == NANOARROW_TYPE_DOUBLE) {
       c = ArrowArrayAppendDouble(arr, col.DoubleData()[i]);
     } else if (at == NANOARROW_TYPE_UINT64) {
@@ -426,6 +477,9 @@ int AppendArrowColumn(const ColumnVector& col, const OutputColumn& out,
       if (at == NANOARROW_TYPE_DATE32 &&
           (v < std::numeric_limits<int32_t>::min() ||
            v > std::numeric_limits<int32_t>::max())) {
+        return EINVAL;
+      }
+      if (at == NANOARROW_TYPE_TIME64 && !IsValidTimeNanos(v)) {
         return EINVAL;
       }
       c = ArrowArrayAppendInt(arr, v);

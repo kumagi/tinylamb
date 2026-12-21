@@ -12,11 +12,15 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/value_type.hpp"
 #include "expression/data_chunk.hpp"
 #include "gtest/gtest.h"
+#include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -1546,9 +1550,26 @@ TEST(PostgresProtocolTest,
 
 TEST(PostgresProtocolTest,
      IsSupportedPgTypeOidRecognizesKnownAndRejectsUnknown) {
-  for (const uint32_t oid :
-       {0U, 16U, 17U, 20U, 21U, 23U, 25U, 114U, 700U, 701U, 1042U, 1043U, 1082U,
-        1114U, 1184U, 1700U, 3802U, kPgVectorTypeOid}) {
+  for (const uint32_t oid : {0U,
+                             16U,
+                             17U,
+                             20U,
+                             21U,
+                             23U,
+                             25U,
+                             114U,
+                             700U,
+                             701U,
+                             1042U,
+                             1043U,
+                             1082U,
+                             kPgTimeTypeOid,
+                             kPgTimestampTypeOid,
+                             kPgTimestamptzTypeOid,
+                             kPgIntervalTypeOid,
+                             1700U,
+                             3802U,
+                             kPgVectorTypeOid}) {
     EXPECT_TRUE(IsSupportedPgTypeOid(oid)) << "oid=" << oid;
   }
   for (const uint32_t oid : {1U, 999U, 99999U}) {
@@ -2151,6 +2172,202 @@ TEST(PostgresProtocolTest,
   EXPECT_FALSE(DecodeAndValidateBoundSqlParameters("SELECT $1,$1,$1;", {25U},
                                                    {0U}, {"abcdefgh"}, 16U)
                    .HasValue());
+}
+
+TEST(PostgresProtocolTest,
+     NativeTemporalOidsRowDescriptionTextAndBinaryEncoding) {
+  EXPECT_EQ(ValueTypeToPgTypeOid(ValueType::kTime), 1083U);
+  EXPECT_EQ(ValueTypeToPgTypeOid(ValueType::kDatetime), 1114U);
+  EXPECT_EQ(ValueTypeToPgTypeOid(ValueType::kTimestamp), 1184U);
+  EXPECT_EQ(ValueTypeToPgTypeOid(ValueType::kInterval), 1186U);
+
+  const std::vector<ColumnDescription> cols = {
+      {.name = "ts", .type = ValueType::kTimestamp},
+      {.name = "dt", .type = ValueType::kDatetime},
+      {.name = "tm", .type = ValueType::kTime},
+      {.name = "iv", .type = ValueType::kInterval},
+  };
+  const std::string rd = RowDescription(cols, {1U});
+  ASSERT_EQ(rd[0], 'T');
+  ASSERT_EQ(ReadUint16(rd, 5).Value(), 4U);
+  const std::array<std::pair<uint32_t, uint16_t>, 4> expected_meta = {{
+      {1184U, 8U},
+      {1114U, 8U},
+      {1083U, 8U},
+      {1186U, 16U},
+  }};
+  size_t cur = 7;
+  for (size_t i = 0; i < expected_meta.size(); ++i) {
+    const size_t nul = rd.find('\0', cur);
+    ASSERT_NE(nul, std::string::npos);
+    cur = nul + 1 + 6;  // table oid (4) + attr num (2)
+    EXPECT_EQ(ReadUint32(rd, cur).Value(), expected_meta[i].first) << i;
+    EXPECT_EQ(ReadUint16(rd, cur + 4).Value(), expected_meta[i].second) << i;
+    EXPECT_EQ(ReadUint16(rd, cur + 10).Value(), 1U) << i;
+    cur += 12;
+  }
+
+  auto read_be64 = [](std::string_view s, size_t off) -> int64_t {
+    const uint64_t hi = ReadUint32(s, off).Value();
+    const uint64_t lo = ReadUint32(s, off + 4).Value();
+    return std::bit_cast<int64_t>((hi << 32U) | lo);
+  };
+  auto read_be32 = [](std::string_view s, size_t off) -> int32_t {
+    return std::bit_cast<int32_t>(ReadUint32(s, off).Value());
+  };
+  auto parse_cells = [](std::string_view frame) {
+    std::vector<std::optional<std::string>> cells;
+    const uint16_t n = ReadUint16(frame, 5).Value();
+    size_t pos = 7;
+    for (uint16_t i = 0; i < n; ++i) {
+      const uint32_t len = ReadUint32(frame, pos).Value();
+      pos += 4;
+      if (len == 0xFFFFFFFFU) {
+        cells.emplace_back(std::nullopt);
+      } else {
+        cells.emplace_back(std::string(frame.substr(pos, len)));
+        pos += len;
+      }
+    }
+    return cells;
+  };
+
+  constexpr int64_t kPgEpochSec = 10957LL * 86400LL;  // 2000-01-01T00:00:00Z
+  const Value ts_ns = Value::TryTimestamp(kPgEpochSec + 1, 123'456'789).Value();
+  const Value dt_pre2000 =
+      Value::TryDatetime(kPgEpochSec - 1, 999'999'999).Value();
+  const Value tm_max = Value::TryTimeFromNanos(kTimeMaxNanos).Value();
+  const Value iv_neg =
+      Value::Interval(IntervalValue{.months = -14, .days = -3, .nanos = -1500});
+  const Row row({ts_ns, dt_pre2000, tm_max, iv_neg});
+
+  const auto text_frame = TryDataRow(row, {0U}, cols);
+  ASSERT_TRUE(text_frame.HasValue()) << text_frame.GetStatus();
+  const auto text_cells = parse_cells(text_frame.Value());
+  ASSERT_EQ(text_cells.size(), 4U);
+  EXPECT_EQ(text_cells[0], "2000-01-01 00:00:01.123456789+00");
+  EXPECT_EQ(text_cells[1], "1999-12-31 23:59:59.999999999");
+  EXPECT_EQ(text_cells[2], "23:59:59.999999999");
+  EXPECT_EQ(text_cells[3], "-1-2 -3 -0:0:0.0000015");
+
+  const auto bin_frame = TryDataRow(row, {1U}, cols);
+  ASSERT_TRUE(bin_frame.HasValue()) << bin_frame.GetStatus();
+  const auto bin_cells = parse_cells(bin_frame.Value());
+  ASSERT_EQ(bin_cells.size(), 4U);
+  ASSERT_EQ(bin_cells[0]->size(), 8U);
+  EXPECT_EQ(read_be64(*bin_cells[0], 0), 1'123'456LL);
+  // Pre-2000 sub-microsecond nanos floor to 1999-12-31 23:59:59.999999 (-1 us),
+  // never rolling up to 2000-01-01 00:00:00 (0).
+  ASSERT_EQ(bin_cells[1]->size(), 8U);
+  EXPECT_EQ(read_be64(*bin_cells[1], 0), -1LL);
+  ASSERT_EQ(bin_cells[2]->size(), 8U);
+  EXPECT_EQ(read_be64(*bin_cells[2], 0), 86'399'999'999LL);
+  ASSERT_EQ(bin_cells[3]->size(), 16U);
+  EXPECT_EQ(read_be64(*bin_cells[3], 0), -1LL);
+  EXPECT_EQ(read_be32(*bin_cells[3], 8), -3);
+  EXPECT_EQ(read_be32(*bin_cells[3], 12), -14);
+
+  // Pre-1970, epoch, and extreme valid TimestampValue bounds + INT32 interval
+  // extremes.
+  const Value ts_pre1970 = Value::TryTimestamp(-1, 1'000).Value();
+  const Value ts_min = Value::TryTimestamp(kTimestampMinSeconds, 0).Value();
+  const Value ts_max =
+      Value::TryTimestamp(kTimestampMaxSeconds, 999'999'999).Value();
+  const Value iv_lim = Value::Interval(
+      IntervalValue{.months = std::numeric_limits<int32_t>::min(),
+                    .days = std::numeric_limits<int32_t>::max(),
+                    .nanos = std::numeric_limits<int64_t>::min()});
+  const auto edge_bin =
+      TryDataRow(Row({ts_pre1970, ts_min, ts_max, iv_lim}), {1U});
+  ASSERT_TRUE(edge_bin.HasValue()) << edge_bin.GetStatus();
+  const auto edge_cells = parse_cells(edge_bin.Value());
+  EXPECT_EQ(read_be64(*edge_cells[0], 0),
+            ((-1LL - kPgEpochSec) * 1'000'000LL) + 1LL);
+  EXPECT_EQ(read_be64(*edge_cells[1], 0),
+            (kTimestampMinSeconds - kPgEpochSec) * 1'000'000LL);
+  EXPECT_EQ(read_be64(*edge_cells[2], 0),
+            ((kTimestampMaxSeconds - kPgEpochSec) * 1'000'000LL) + 999'999LL);
+  EXPECT_EQ(read_be64(*edge_cells[3], 0),
+            std::numeric_limits<int64_t>::min() / 1'000LL);
+  EXPECT_EQ(read_be32(*edge_cells[3], 8), std::numeric_limits<int32_t>::max());
+  EXPECT_EQ(read_be32(*edge_cells[3], 12), std::numeric_limits<int32_t>::min());
+
+  // Columnar fast path (non-null kTimestamp/kDatetime/kTime) matches
+  // AppendDataRowFromChunk and TryDataRow byte-for-byte, including NULL/const
+  // fallback with kInterval.
+  DataChunk fixed_chunk;
+  fixed_chunk.Initialize(
+      {ValueType::kTimestamp, ValueType::kDatetime, ValueType::kTime});
+  const Row r0({ts_ns, dt_pre2000, tm_max});
+  const Row r1({ts_pre1970, Value::TryDatetime(kPgEpochSec, 0).Value(),
+                Value::TryTimeFromNanos(0).Value()});
+  fixed_chunk.Append(r0);
+  fixed_chunk.Append(r1);
+  std::string fast_wire;
+  size_t written = 0;
+  ASSERT_EQ(
+      AppendDataRowsFromChunk(&fast_wire, fixed_chunk, 0, 2, 0, {1U}, &written),
+      Status::kSuccess);
+  EXPECT_EQ(written, 2U);
+  EXPECT_EQ(fast_wire, DataRow(r0, {1U}) + DataRow(r1, {1U}));
+
+  DataChunk mixed_chunk;
+  mixed_chunk.Initialize({ValueType::kTimestamp, ValueType::kDatetime,
+                          ValueType::kTime, ValueType::kInterval});
+  mixed_chunk.Append(row);
+  mixed_chunk.Append(Row({Value(), Value(), Value(), Value()}));
+  std::string row_wire;
+  ASSERT_EQ(AppendDataRowFromChunk(&row_wire, mixed_chunk, 0, {1U}, cols),
+            Status::kSuccess);
+  EXPECT_EQ(row_wire, bin_frame.Value());
+  std::string null_wire;
+  ASSERT_EQ(AppendDataRowFromChunk(&null_wire, mixed_chunk, 1, {1U}, cols),
+            Status::kSuccess);
+  const auto null_cells = parse_cells(null_wire);
+  ASSERT_EQ(null_cells.size(), 4U);
+  for (const auto& c : null_cells) {
+    EXPECT_FALSE(c.has_value());
+  }
+
+  // Constant vector path (no prior materialization) in binary & text.
+  std::vector<ColumnVector> const_cols(2);
+  const_cols[0].SetConstant(ts_ns, 2);
+  const_cols[1].SetConstant(iv_neg, 2);
+  DataChunk const_chunk;
+  const_chunk.AdoptColumns(std::move(const_cols), 2);
+  std::string const_wire;
+  ASSERT_EQ(AppendDataRowFromChunk(&const_wire, const_chunk, 1, {1U}),
+            Status::kSuccess);
+  EXPECT_EQ(const_wire, DataRow(Row({ts_ns, iv_neg}), {1U}));
+
+  // Out-of-range interval months/days fail closed with kIsInfinity.
+  for (const IntervalValue& bad : {
+           IntervalValue{.months =
+                             int64_t{std::numeric_limits<int32_t>::max()} + 1},
+           IntervalValue{.months =
+                             int64_t{std::numeric_limits<int32_t>::min()} - 1},
+           IntervalValue{.days =
+                             int64_t{std::numeric_limits<int32_t>::max()} + 1},
+           IntervalValue{.days =
+                             int64_t{std::numeric_limits<int32_t>::min()} - 1},
+       }) {
+    const auto res = TryDataRow(Row({Value::Interval(bad)}), {1U});
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  }
+
+  // Out-of-range kTime and invalid TimestampValue fail closed with kIsInfinity
+  // (mutate scalar storage after construction to bypass Value/ColumnVector
+  // construction-time CHECK/assert invariants in Debug builds).
+  for (const int64_t bad_ns : {int64_t{-1}, kTimeMaxNanos + 1}) {
+    Value bad_tm = Value::TimeFromNanos(0);
+    bad_tm.value.int_value = bad_ns;
+    EXPECT_EQ(TryDataRow(Row({bad_tm}), {1U}).GetStatus().GetCode(),
+              StatusCode::kIsInfinity);
+  }
+  Value bad_ts = Value::Timestamp({});
+  bad_ts.value.timestamp_value.seconds = kTimestampMaxSeconds + 1;
+  EXPECT_EQ(TryDataRow(Row({bad_ts}), {1U}).GetStatus().GetCode(),
+            StatusCode::kIsInfinity);
 }
 
 }  // namespace tinylamb::pgwire
