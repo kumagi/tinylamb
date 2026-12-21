@@ -4233,6 +4233,13 @@ bool BindStageInputs(const DataChunk& input,
       views.push_back({view.doubles, view.null_bitmap});
     } else {
       if (col.IntegerData().size() != rows) return false;
+      // An untrusted BOOL payload must retain its original value. Let the
+      // scalar evaluator apply the consuming operation's checks in order.
+      if (inst.predicate_result) {
+        for (size_t row = 0; row < rows; ++row)
+          if (!col.IsNull(row) && static_cast<uint64_t>(view.ints[row]) > 1)
+            return false;
+      }
       views.push_back({view.ints, view.null_bitmap});
     }
   }

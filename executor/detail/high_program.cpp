@@ -90,6 +90,14 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
            (value.kind == LambScalar::Kind::kInput &&
             schema.GetColumn(item.inputs[value.lhs]).IsBool());
   };
+  // A BOOL column is stored in an integer word. Mark only an arm that
+  // supplies a predicate result. Logical operands retain their own checks.
+  auto predicate_arm = [&] {
+    auto& arm = code.back();
+    if (arm.kind == LambScalar::Kind::kInput)
+      arm.predicate_result = boolean(arm);
+    return LambScalar::Predicate(arm);
+  };
   auto collated = [&](const LambScalar::Inst& operand) {
     return operand.type == ValueType::kVarChar &&
            operand.kind == LambScalar::Kind::kInput &&
@@ -351,13 +359,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                type != ValueType::kNumeric))
             return false;
           const bool test = call->FuncId() == F::kIserror;
+          const bool returns_predicate = !test && predicate_arm();
           code.push_back({test ? kIsError : kNullIfError,
                           child,
                           0,
                           {},
                           test ? ValueType::kInt64 : type});
-          code.back().predicate_result =
-              !test && LambScalar::Predicate(code[child]);
+          code.back().predicate_result = returns_predicate;
           return true;
         }
         if (boolean(code[child])) return false;
@@ -433,10 +441,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           return true;
         }
         if (!self(self, e)) return false;
-        const bool test = LambScalar::Predicate(code.back());
-        if ((!test && boolean(code.back())) ||
-            (type != ValueType::kNull && predicate != test))
-          return false;
+        const bool test = predicate_arm();
+        if (type != ValueType::kNull && predicate != test) return false;
         predicate = test;
         if ((target == TypeTag::kNumeric &&
              code.back().type == ValueType::kInt64) ||

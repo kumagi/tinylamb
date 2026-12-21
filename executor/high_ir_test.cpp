@@ -2362,11 +2362,54 @@ TEST(HighProgramTest, PredicateBranchesKeepUnknownAndMaskCheckedErrors) {
                                CastExpressionExp(missing, "INT64")})
     EXPECT_FALSE(LambProjectionStage::Match(
         0, FunctionCallExp("if", {positive, checked, fallback}), schema));
-  Column flag("n", ValueType::kInt64);
+}
+
+TEST(HighProgramTest, BooleanColumnArmsKeepTheirDomainAcrossRecovery) {
+  Column flag("b", ValueType::kInt64);
   flag.SetBool(true);
-  EXPECT_FALSE(LambProjectionStage::Match(
-      0, FunctionCallExp("ifnull", {checked, n}),
-      Schema("t", {flag, Column("d", ValueType::kInt64)})));
+  const Schema schema("t", {flag, Column("d", ValueType::kInt64)});
+  const auto b = ColumnValueExp("t.b"), d = ColumnValueExp("t.d");
+  const auto zero = ConstantValueExp(Value(0));
+  const auto checked =
+      BinaryExpressionExp(BinaryExpressionExp(ConstantValueExp(Value(1)),
+                                              BinaryOperation::kModulo, d),
+                          BinaryOperation::kEquals, zero);
+  DataChunk input(schema);
+  input.Append(Row({Value(0), Value(0)}));
+  input.Append(Row({Value(1), Value(0)}));
+  input.Append(Row({Value(), Value(1)}));
+  input.Append(Row({Value(), Value(0)}));
+  input.Append(Row({Value(1), Value()}));
+
+  const auto choose = FunctionCallExp("ifnull", {b, checked});
+  CheckBuiltinStage(schema, input, choose, {2, 0, 1, 4, 0}, {3});
+  CheckBuiltinStage(schema, input, FunctionCallExp("ifnull", {checked, b}),
+                    {2, 4, 2}, {1});
+  for (const auto& expr : {FunctionCallExp("iferror", {checked, b}),
+                           FunctionCallExp("nulliferror", {b}),
+                           CaseExpressionExp({{b, b}}, nullptr)})
+    CheckBuiltinStage(schema, input, expr, {3, 1, 2, 0, 4, 1}, {});
+
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, FunctionCallExp("ifnull", {b, d}), schema));
+  LambProjectionStage::Bound bound{};
+  auto item = LambProjectionStage::Match(0, choose, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  ASSERT_TRUE(item->program.IsPredicate());
+  ASSERT_TRUE(item->program.code.front().predicate_result);
+  DataChunk invalid(schema);
+  invalid.Append(Row({Value(2), Value(0)}));
+  std::vector<LambScalar::Input> views;
+  EXPECT_FALSE(BindStageInputs(invalid, *item, views));
+  bound.stage = *item;
+  bound.kernel = JitInt64Kernels::CompileStage(item->program);
+  bool attempted = false;
+  ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
+                        bound.Evaluate(invalid, schema, &attempted));
+  EXPECT_FALSE(attempted);
+  EXPECT_EQ(output.ValueAt(0), Value(2));
+  item->program.code.front().predicate_result = false;
+  EXPECT_FALSE(item->program.Valid());
 }
 
 TEST(HighProgramTest, NumericOperandsKeepEveryDigitAndScale) {

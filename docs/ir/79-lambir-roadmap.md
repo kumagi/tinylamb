@@ -177,6 +177,8 @@ G2 の二入力結合では、両側の上限から [内部・外部結合の最
 
 **W2.3 の述語を返す分岐**。CASE・IF と NULL・エラー回復の合流で、述語の結果と整数値を区別した。[PredicateBranchesKeepUnknownAndMaskCheckedErrors](../../executor/high_ir_test.cpp) は UNKNOWN、FALSE、除算系のエラー、非選択枝を照合し、合流時に述語の印を失った命令を拒否する。
 
+[BooleanColumnArmsKeepTheirDomainAcrossRecovery](../../executor/high_ir_test.cpp) では、BOOL 列を返す枝と比較結果を同じ述語として束縛し、FALSE・NULL・評価失敗を区別する。両実行方式で選択順と同じ行の再訪を検査する。通常の整数と混在する場合は束縛せず、BOOL の値域が壊れている場合は JIT に渡さない。
+
 **W2.3 の論理演算**。XOR では両辺の評価後に値を検査する。AND・OR に直接渡す符号付き整数列を [厳密な真偽値検査](73-execution-contract.md) に束縛する。[通常評価とワーカー複製](../../executor/executor_extra_test.cpp) で左右 25 組の選択と回復を照合し、[LLVM カーネル](../../expression/jit_test.cpp) で不正値を持つ非選択枝と有効な失敗を区別する。
 
 **W2.3 の単独列**。[単一の入力命令](../../expression/lamb_scalar.hpp) を独立したバッチ式の出力にできるようにした。[SingleInputRootsFollowTheSelectedRowDomain と InputStagePromotionStaysLocalAndReadsSelectedRows](../../executor/high_ir_test.cpp) で INT64・DOUBLE・DATE・STRING・BYTES・NUMERIC の選択順と、ワーカーごとの LLVM 昇格を検査する。
@@ -241,8 +243,12 @@ STRING と BYTES の定数も既存のスライス結果の規約で出力する
 | `b68f0f53` 集合演算の値域と型検査 | 7,042 | 106 | 3,426 | 10 |
 | `1e9d1847` 選択・射影の可変長値と NUMERIC の共有 | 7,044 | 69 | 2,324 | 12 |
 | `643f9bb6` 日付関数と固定長結果の共通 ABI | 7,046 | 62 | 2,077 | 13 |
+| `1078cd80` 二入力結合の行数上限 | 7,048 | 105 | 3,834 | 7 |
 
-上の 2 版では LLVM 有効の対象試験が順に 668・670 件成功、無効では 575・577 件成功、各 93 件スキップ。非 scale 全体は各 3 件スキップで失敗なし。`643f9bb6` の [TPC-H SF1](../../BenchmarkHistory.md) は 1・8 スレッドで各 22 問の多重集合が一致し、選択・射影の JIT を確認した。並行負荷下の測定なので W0.4 の無負荷時の比較は残る。
+`1078cd80` は LLVM 有効の対象試験が 672 件成功、無効では 579 件成功、93 件スキップ。非 scale 全体は 3 件スキップ、失敗なし。退避オラクルは最後の入力が完了するまで計 240 秒を要した。
+
+
+`1e9d1847` と `643f9bb6` では LLVM 有効の対象試験が順に 668・670 件成功、無効では 575・577 件成功、各 93 件スキップ。非 scale 全体は各 3 件スキップで失敗なし。`643f9bb6` の [TPC-H SF1](../../BenchmarkHistory.md) は 1・8 スレッドで各 22 問の多重集合が一致し、選択・射影の JIT を確認した。並行負荷下の測定なので W0.4 の無負荷時の比較は残る。
 
 
 `af47dc1d` と `b68f0f53` の対象試験は LLVM 有効で 665 件、666 件成功、無効で各 93 件スキップ。非 scale 全体は各 3 件スキップ、失敗なし。

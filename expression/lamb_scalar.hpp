@@ -91,7 +91,7 @@ struct LambScalar {
     // In a single expression, the third operand immediately precedes the call.
     // A shared second operand can have ID zero or precede the first.
     uint8_t arity{};
-    // Control-flow joins use the same physical words for integers and
+    // Inputs and control-flow joins use the same words for integers and
     // predicates. Preserve the distinction for downstream consumers.
     bool predicate_result{};
     auto operator<=>(const Inst&) const = default;
@@ -833,7 +833,8 @@ struct LambScalar {
         return false;
       if (inst.predicate_result &&
           (inst.type != ValueType::kInt64 ||
-           (inst.kind != Kind::kSelect && inst.kind != Kind::kCoalesce &&
+           (!(tree && inst.kind == Kind::kInput) &&
+            inst.kind != Kind::kSelect && inst.kind != Kind::kCoalesce &&
             inst.kind != Kind::kIfError && inst.kind != Kind::kNullIfError)))
         return false;
       // Outside a control-flow tree a boolean can only feed another
