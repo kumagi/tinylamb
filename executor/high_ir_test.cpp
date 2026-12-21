@@ -2159,6 +2159,97 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   }
 }
 
+TEST(HighProgramTest, CalendarUnitsPreserveNullDefaultsAndErrors) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using enum ValueType;
+  using Id = ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("a", kDate), Column("b", kDate), Column("part", kVarChar),
+            Column("weekday", kVarChar)});
+  const auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b");
+  const auto part = ColumnValueExp("t.part"),
+             weekday = ColumnValueExp("t.weekday");
+  const auto unit = FunctionCallExp("lower", {part});
+  const auto leap = Value::Date("2024-02-29"), jan = Value::Date("2023-01-01");
+  DataChunk rows(schema);
+  rows.Append(Row({leap, jan, Value("MONTH"), Value("THU")}));
+  rows.Append(Row({jan, leap, Value("quarter"), Value("Friday")}));
+  rows.Append(Row({leap, jan, Value(), Value()}));
+  rows.Append(Row({Value(), jan, Value("bad"), Value("bad")}));
+  rows.Append(Row({leap, Value(), Value("bad"), Value("bad")}));
+  rows.Append(Row({jan, leap, Value("bad"), Value("bad")}));
+  const std::vector<uint32_t> safe{1, 0, 3, 2, 1}, all{4, 1, 2, 0, 5, 3, 0};
+
+  const auto trunc = FunctionCallExp("date_trunc", {a, unit});
+  const auto last = FunctionCallExp("last_day", {a, unit});
+  const auto next = FunctionCallExp("next_day", {a, weekday});
+  const auto diff = FunctionCallExp("date_diff", {a, b, unit});
+  CheckBuiltinStage(schema, rows, trunc, safe, {5, 4}, Id::kDateTrunc, kDate);
+  CheckBuiltinStage(schema, rows, last, safe, {5, 4}, Id::kLastDay, kDate);
+  CheckBuiltinStage(schema, rows, next, safe, {5, 4}, Id::kNextDay, kDate);
+  CheckBuiltinStage(schema, rows,
+                    BinaryExpressionExp(diff, BinaryOperation::kAdd,
+                                        ConstantValueExp(Value(0))),
+                    {4, 1, 2, 0, 3, 1}, {5});
+  for (const auto& expr : {trunc, last, next, diff}) {
+    CheckBuiltinStage(schema, rows, FunctionCallExp("nulliferror", {expr}), all,
+                      {});
+  }
+  // Even a qualified column in a unit position denotes the name token.
+  for (const auto& token : {FunctionCallExp("date_trunc", {a, part}),
+                            FunctionCallExp("last_day", {a, part}),
+                            FunctionCallExp("date_diff", {a, b, part})})
+    EXPECT_FALSE(LambProjectionStage::Match(0, token, schema));
+}
+
+TEST(HighProgramTest, CalendarThirdArgumentRebindsWithoutRecompilation) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema(
+      "t", {Column("a", ValueType::kDate), Column("b", ValueType::kDate)});
+  const auto diff = [](const char* unit) {
+    return FunctionCallExp("date_diff",
+                           {ColumnValueExp("t.a"), ColumnValueExp("t.b"),
+                            ConstantValueExp(Value(unit))});
+  };
+  DataChunk rows(schema);
+  rows.Append(Row({Value::Date("2024-02-29"), Value::Date("2024-01-01")}));
+  rows.Append(Row({Value(), Value::Date("2024-01-01")}));
+  rows.SetSelection(std::array<uint32_t, 3>{0, 1, 0});
+  LambProjectionStage::Bound bound{};
+  auto item =
+      LambProjectionStage::Match(0, diff("month"), schema, &bound.literals);
+  ASSERT_TRUE(item);
+  LambLiteralFrame other;
+  auto rebound = LambProjectionStage::Match(0, diff("day"), schema, &other);
+  ASSERT_TRUE(rebound);
+  ASSERT_EQ(item->program, rebound->program);
+  bound.stage = *item;
+  for (bool native : {false, true}) {
+    if (native) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    bool attempted = false;
+
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, months,
+                          bound.Evaluate(rows, schema, &attempted));
+    EXPECT_EQ(attempted, native);
+    std::swap(bound.literals, other);
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, days,
+                          bound.Evaluate(rows, schema, &attempted));
+    std::swap(bound.literals, other);
+
+    EXPECT_EQ(attempted, native);
+    EXPECT_TRUE(months.ValueAt(1).IsNull());
+    EXPECT_TRUE(days.ValueAt(1).IsNull());
+    for (size_t lane : {0U, 2U}) {
+      EXPECT_EQ(months.ValueAt(lane), Value(1));
+      EXPECT_EQ(days.ValueAt(lane), Value(59));
+    }
+  }
+}
+
 TEST(HighProgramTest, CaseIfAndFilterUseTheSameValueTruthiness) {
   using enum ValueType;
   const auto condition = ColumnValueExp("t.c");

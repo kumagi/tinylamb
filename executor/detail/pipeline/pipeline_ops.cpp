@@ -4457,8 +4457,26 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           if (inst.kind == kCallBuiltin && !LambScalar::SliceInput(source)) {
             if (inst.arity == 1)
               return ExecuteFixedBuiltin(inst.builtin, {&arg, 1});
-            const Value args[] = {arg, values[inst.rhs]};
-            return ExecuteFixedBuiltin(inst.builtin, args);
+            auto argument = [&](uint32_t i) {
+              const auto& src = code[i];
+              if (LambScalar::SliceInput(src.type)) {
+                if (src.kind == kInput)
+                  return load(stage.inputs[src.lhs]).Read();
+                if (src.kind == kLiteral) {
+                  auto text = LambScalar::LiteralText(literals.data() +
+                                                      literals[src.lhs]);
+                  return src.type == ValueType::kBytes
+                             ? Value::Bytes(text)
+                             : Value(std::string(text));
+                }
+              }
+              return values[i];
+            };
+            const Value args[] = {arg, argument(inst.rhs),
+                                  inst.arity == 3
+                                      ? argument(stage.program.ThirdOperand(id))
+                                      : Value()};
+            return ExecuteFixedBuiltin(inst.builtin, {args, inst.arity});
           }
           if (LambScalar::SliceInput(source)) {
             auto text_cell = [&](uint32_t i) {

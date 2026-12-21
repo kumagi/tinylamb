@@ -500,7 +500,7 @@ ABI の戻り値は 0 が成功、1 が SQL エラー、2 が実行失敗。呼�
 
 照合指定のない STRING の `LIKE` と `NOT LIKE` では、右辺がリテラルなら、ステージを呼ぶたびに現在のフレームのパターンを行ループの外で分類する。エスケープのない完全一致と末尾の `%` だけを持つ前方一致は、長さの検査と接頭辞比較を直接生成する。ほかのパターンと列の右辺は通常の比較関数で処理する。パターンの不正は分類時には報告せず、評価対象の行でのみ SQL エラーにする。
 
-`STRPOS`、`BYTE_STRPOS`、2 引数の `INSTR` と `CONTAINS_SUBSTR`、`UNICODE` は、引数の型と個数を検証してから通常評価と共通の関数を呼ぶ。固定幅の結果を返す `TinylambSliceBuiltin`、`TinylambFixedBuiltin`、`TinylambCastNumericText` は、結果の 64 ビットと状態を別々に返す。状態 0 は成功、1 は捕捉可能な SQL エラー、2 は内部失敗または資源不足、3 は SQL NULL を表す。0 のときだけ結果型を照合した値を使う。−1 と −2 も有効な整数値である。状態 2 は式内で捕捉できず、バッチの仮出力を破棄する。アリーナに記録した資源不足などは呼び出し側で返す。記録がない場合は通常評価で順に再実行する。固定幅の一時領域だけを予約するタプル結合では、可変長入力を集めずにプローブ後に評価する。
+`STRPOS`、`BYTE_STRPOS`、2 引数の `INSTR` と `CONTAINS_SUBSTR`、`UNICODE` は、引数の型と個数を検証してから通常評価と共通の関数を呼ぶ。固定幅の結果を返す `TinylambFixedBuiltin`、`TinylambCastNumericText` は、結果の 64 ビットと状態を別々に返す。状態 0 は成功、1 は捕捉可能な SQL エラー、2 は内部失敗または資源不足、3 は SQL NULL を表す。0 のときだけ結果型を照合した値を使う。−1 と −2 も有効な整数値である。状態 2 は式内で捕捉できず、バッチの仮出力を破棄する。アリーナに記録した資源不足などは呼び出し側で返す。記録がない場合は通常評価で順に再実行する。固定幅の一時領域だけを予約するタプル結合では、可変長入力を集めずにプローブ後に評価する。
 
 数値関数の `call_builtin` は型付きの子を一つか二つ持つ。二項では左の子、右の子の順に評価し、片方の NULL で他方のエラーを隠さない。関数 ID は生成コードのキャッシュキーに全幅を含める。
 
@@ -516,7 +516,9 @@ ABI の戻り値は 0 が成功、1 が SQL エラー、2 が実行失敗。呼�
 
 符号付き INT64・DOUBLE 間および DATE 同士の `IS [NOT] DISTINCT FROM` は、通常 SSA と LLVM で非 NULL の真偽値を返す。両方が NULL なら同じ値、片側だけが NULL なら異なる値とする。DOUBLE の NaN 同士はペイロードにかかわらず等しく、正負のゼロは等しい。比較の前に生じた入力式のエラーは隠さない。
 
-固定幅の組込み呼出しは、引数二つと結果の型を各 1 バイトで渡し、単項の第 2 引数は型番号 `kNull` とする。行の NULL は別のマスクで判定する。通常評価と JIT は [ExecuteFixedBuiltin](../../expression/function_call_expression.cpp) を共有する。日数の DATE と符号付き INT64 を区別し、`UNIX_DATE(DATE)` の結果は INT64、`DATE_FROM_UNIX_DATE(INT64)`、`LAST_DAY(DATE)` と `ADD_MONTHS(DATE, INT64)` は DATE、`MONTHS_BETWEEN(DATE, DATE)` は DOUBLE とする。月数は加算前に西暦 1 年から 9999 年までの範囲を検査する。時刻付き文字列の月加算は既存の文字列処理で時刻を保持する。
+DATE 入力では DATE_TRUNC・LAST_DAY・NEXT_DAY は DATE、DATE_DIFF は INT64 を返す。DATE_TRUNC と DATE_DIFF の単位が NULL の場合は DAY。LAST_DAY と NEXT_DAY は NULL を伝播する。単位を列名トークンとして扱う構文は AST と同じ判定を使う。定数化されていないトークンを実行時の列として読まない。NEXT_DAY の曜日は列からも読める。
+
+固定幅の結果を返す組込み呼出しは、最大 3 引数と結果の型を各 1 バイトで渡す。未使用位置の型は `kNull`。各引数は 64 ビットで、文字列の参照は関数 ID の上位の印でスライス記述子と定数フレームを区別する。行の NULL は型とは別のマスクで扱う。NULL を許す文字列引数はゼロのポインタで渡す。通常評価と JIT は [ExecuteFixedBuiltin](../../expression/function_call_expression.cpp) を共有する。日数の DATE と符号付き INT64 を区別し、`UNIX_DATE(DATE)` の結果は INT64、`DATE_FROM_UNIX_DATE(INT64)`、`LAST_DAY(DATE)` と `ADD_MONTHS(DATE, INT64)` は DATE、`MONTHS_BETWEEN(DATE, DATE)` は DOUBLE とする。月数は加算前に西暦 1 年から 9999 年までの範囲を検査する。時刻付き文字列の月加算は既存の文字列処理で時刻を保持する。
 
 DATE から整数を取り出す単一引数の `EXTRACT` は、固定の 16 項目を SSA で扱う。LLVM は符号付きの日数からグレゴリオ暦の年、四半期、月、日、年内通算日、曜日、週番号を直接計算する。`WEEK` は日曜始まりで年初の第 0 週を許し、ISO 年・週は同じ週の木曜日で年を決める。時刻の各項目は DATE の午前 0 時を表す。どの項目も入力の NULL と子式のエラーを保持する。週の開始曜日を指定する式とタイムゾーン付きの式は対象外。
 

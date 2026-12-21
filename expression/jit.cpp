@@ -2384,18 +2384,6 @@ uint64_t FixedResult(ValueType expected, uint64_t* bits, LambStageArena* arena,
   }
 }
 
-extern "C" uint64_t TinylambSliceBuiltin(uint32_t id, uint32_t flags,
-                                         const void* lhs, const void* rhs,
-                                         uint64_t* bits,
-                                         LambStageArena* arena) noexcept {
-  return FixedResult(ValueType::kInt64, bits, arena, [&] {
-    return ExecuteSliceBuiltin(
-        static_cast<ScalarFunctionId>(id), flags & 4,
-        StageTextView(lhs, flags & 1),
-        rhs ? StageTextView(rhs, flags & 2) : std::string_view{});
-  });
-}
-
 extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
                                             uint32_t target, uint64_t* bits,
                                             LambStageArena* arena) noexcept {
@@ -2406,8 +2394,8 @@ extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
   });
 }
 
-// Each validated fixed-width type occupies one byte. A missing second
-// argument uses kNull. Actual SQL NULLs are handled by the lane mask.
+// Low three bytes encode the first two arguments and result. Builtins
+// use the remaining byte for the optional third argument.
 constexpr uint32_t FixedSignature(ValueType lhs, ValueType rhs,
                                   ValueType result) {
   return static_cast<uint32_t>(lhs) | (static_cast<uint32_t>(rhs) << 8) |
@@ -2470,19 +2458,40 @@ extern "C" uint64_t TinylambNumericOp(uint32_t tags, uint32_t signature,
   });
 }
 
-extern "C" uint64_t TinylambFixedBuiltin(uint32_t id, uint32_t signature,
+// Three argument words. The low 16 bits name the function and the next
+// three bits identify raw literal payloads. A NULL slice has a zero word.
+// Absent arguments instead carry the kNull type in the signature.
+extern "C" uint64_t TinylambFixedBuiltin(uint32_t tag, uint32_t signature,
                                          uint64_t lhs, uint64_t rhs,
-                                         uint64_t* bits,
+                                         uint64_t third, uint64_t* bits,
                                          LambStageArena* arena) noexcept {
+  const auto id = static_cast<ScalarFunctionId>(tag & 0xffff);
   const auto first = static_cast<ValueType>(signature & 255);
   const auto second = static_cast<ValueType>((signature >> 8) & 255);
-  const auto result = static_cast<ValueType>(signature >> 16);
+  const auto result = static_cast<ValueType>((signature >> 16) & 255);
+  const auto last = static_cast<ValueType>(signature >> 24);
   return FixedResult(result, bits, arena, [&] {
-    const Value args[] = {
-        LambScalar::FixedValue(first, std::bit_cast<int64_t>(lhs)),
-        LambScalar::FixedValue(second, std::bit_cast<int64_t>(rhs))};
-    return ExecuteFixedBuiltin(static_cast<ScalarFunctionId>(id),
-                               {args, second == ValueType::kNull ? 1U : 2U});
+    auto view = [&](uint64_t word, unsigned i) {
+      return StageTextView(std::bit_cast<const void*>(word),
+                           tag & (1u << (16 + i)));
+    };
+    if (LambScalar::SliceInput(first))
+      return ExecuteSliceBuiltin(id, first == ValueType::kBytes, view(lhs, 0),
+                                 rhs ? view(rhs, 1) : std::string_view{});
+    auto read = [&](ValueType type, uint64_t word, unsigned i) {
+      if (type == ValueType::kNull) return Value();
+      if (!LambScalar::SliceInput(type))
+        return LambScalar::FixedValue(type, std::bit_cast<int64_t>(word));
+      if (!word) return Value();
+      auto data = view(word, i);
+      return type == ValueType::kBytes ? Value::Bytes(data)
+                                       : Value(std::string(data));
+    };
+    const Value args[] = {read(first, lhs, 0), read(second, rhs, 1),
+                          read(last, third, 2)};
+    return ExecuteFixedBuiltin(id, {args, last != ValueType::kNull     ? 3U
+                                          : second != ValueType::kNull ? 2U
+                                                                       : 1U});
   });
 }
 
@@ -3035,14 +3044,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           auto* child_failed = arg.failed;
           if (inst.arity >= 2) {
             const auto& right = values[inst.rhs];
-            missing_arg = u.Or(missing_arg, right.value.is_null);
+            if (inst.builtin != ScalarFunctionId::kDateTrunc)
+              missing_arg = u.Or(missing_arg, right.value.is_null);
             child_failed = u.Or(child_failed, right.failed);
           }
           const auto* third = inst.arity == 3
                                   ? &values[program.ThirdOperand(values.size())]
                                   : nullptr;
           if (third) {
-            missing_arg = u.Or(missing_arg, third->value.is_null);
+            if (inst.builtin != ScalarFunctionId::kDateDiff)
+              missing_arg = u.Or(missing_arg, third->value.is_null);
             child_failed = u.Or(child_failed, third->failed);
           }
           if (auto direct = EmitNumericBuiltin(
@@ -3056,22 +3067,44 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           }
           auto* active = call_active(missing_arg, child_failed);
           const auto source = program.code[inst.lhs].type;
-          auto fixed_call = [&](uintptr_t address, uint32_t flags, Val* rhs) {
-            auto* lhs = arg.value.bits;
-            auto* sig = llvm::FunctionType::get(
-                u.i64,
-                {u.i32, u.i32, lhs->getType(), rhs->getType(), u.ptr, u.ptr},
-                false);
+          auto fixed_call = [&] {
             Val* arena = llvm::Constant::getNullValue(u.ptr);
             if (!packed) arena = fn->getArg(6);
             auto* code = u.IfElse(
                 active, "call_builtin",
                 [&]() -> Val* {
-                  auto* callee = u.b.CreateIntToPtr(u.I64(address), u.ptr);
+                  auto* sig = llvm::FunctionType::get(
+                      u.i64, {u.i32, u.i32, u.i64, u.i64, u.i64, u.ptr, u.ptr},
+                      false);
+                  auto* callee = u.b.CreateIntToPtr(
+                      u.I64(reinterpret_cast<uintptr_t>(&TinylambFixedBuiltin)),
+                      u.ptr);
+                  uint32_t tag = static_cast<uint32_t>(inst.builtin);
+                  const uint32_t ids[] = {
+                      inst.lhs, inst.rhs,
+                      third ? program.ThirdOperand(values.size()) : 0U};
+                  Val* words[] = {u.I64(0), u.I64(0), u.I64(0)};
+                  for (unsigned i = 0; i < inst.arity; ++i) {
+                    const auto& lane = values[ids[i]].value;
+                    words[i] = lane.bits;
+                    if (!LambScalar::SliceInput(program.code[ids[i]].type))
+                      continue;
+                    if (raw_literal(ids[i])) tag |= 1u << (16 + i);
+                    words[i] = u.Sel(lane.is_null, u.I64(0),
+                                     u.b.CreatePtrToInt(lane.bits, u.i64));
+                  }
+                  const auto second = inst.arity >= 2
+                                          ? program.code[inst.rhs].type
+                                          : ValueType::kNull;
+                  const auto last =
+                      third ? program.code[ids[2]].type : ValueType::kNull;
+                  const auto signature =
+                      FixedSignature(source, second, inst.type) |
+                      (static_cast<uint32_t>(last) << 24);
                   return u.b.CreateCall(
                       sig, callee,
-                      {u.I32(static_cast<uint32_t>(inst.builtin)), u.I32(flags),
-                       lhs, rhs, call_result, arena});
+                      {u.I32(tag), u.I32(signature), words[0], words[1],
+                       words[2], call_result, arena});
                 },
                 [&] { return u.I64(3); });
             runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
@@ -3143,10 +3176,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 inst.builtin == kStartsWith || inst.builtin == kEndsWith;
             if (!byte_length && !characters && !affix &&
                 inst.builtin != kAscii) {
-              fixed_call(reinterpret_cast<uintptr_t>(&TinylambSliceBuiltin),
-                         flags,
-                         inst.arity >= 2 ? values[inst.rhs].value.bits
-                                         : llvm::Constant::getNullValue(u.ptr));
+              fixed_call();
               break;
             }
             auto* result = u.IfElse(
@@ -3174,12 +3204,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             if (!masked) eager_error = u.Or(eager_error, failed);
             break;
           }
-          const bool binary = inst.arity == 2;
-          const auto second =
-              binary ? program.code[inst.rhs].type : ValueType::kNull;
-          fixed_call(reinterpret_cast<uintptr_t>(&TinylambFixedBuiltin),
-                     FixedSignature(source, second, inst.type),
-                     binary ? values[inst.rhs].value.bits : u.I64(0));
+          fixed_call();
           break;
         }
         case kUnary: {

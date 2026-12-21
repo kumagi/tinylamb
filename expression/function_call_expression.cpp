@@ -3759,7 +3759,8 @@ ValOr EvalExtractTemporal(SF id, SV name_view, std::span<const Value> av) {
   return ErrArg("unsupported EXTRACT field: " +
                 AsciiToUpper(name_view.substr(sizeof("extract_") - 1)));
 }
-ValOr EvalDatetimeOrTimestampDiff(const string& name, const Vals& av) {
+ValOr EvalDatetimeOrTimestampDiff(const string& name,
+                                  std::span<const Value> av) {
   TRY(CheckArity(av, 3, name));
   NULL_IF(av[0].IsNull() || av[1].IsNull());
   const string unit = av[2].IsNull() ? "day" : AsciiToLower(Raw(av[2]));
@@ -3803,7 +3804,7 @@ ValOr EvalDatetimeOrTimestampDiff(const string& name, const Vals& av) {
               "nanosecond diff out of int64 range");
   return Value(ToI64(diff_ns / To128(scale_ns)));
 }
-ValOr EvalTemporalTrunc(SF id, const string& name, const Vals& av) {
+ValOr EvalTemporalTrunc(SF id, const string& name, std::span<const Value> av) {
   TRY(CheckArityRange(av, 2, 3, name));
   const Value& d = av[0];
   NULL_IF(d.IsNull() || (av.size() == 3 && av[2].IsNull()));
@@ -5125,6 +5126,24 @@ ValOr ExecuteDatePartBuiltin(SF id, const Value& input) {
 }
 
 ValOr ExecuteFixedBuiltin(SF id, std::span<const Value> args) {
+  // Let the AST helpers decide NULL semantics. DATE_DIFF and DATE_TRUNC
+  // default a NULL unit to DAY, whereas LAST_DAY and NEXT_DAY return NULL.
+  if (In(id, SF::kDateDiff, SF::kDateTrunc, SF::kNextDay) ||
+      (id == SF::kLastDay && args.size() == 2)) {
+    if (args.size() != (id == SF::kDateDiff ? 3U : 2U))
+      return Status::kInvalidArgument;
+    for (const auto& date : args.first(args.size() - 1)) {
+      if (!date.IsNull() && !IsDat(date)) return Status::kInvalidArgument;
+    }
+    const auto& unit = args.back();
+    if (!unit.IsNull() && (!IsStr(unit) || unit.IsInterval()))
+      return Status::kInvalidArgument;
+    const auto name = ScalarFunctionName(id);
+    if (id == SF::kDateDiff)
+      return EvalDatetimeOrTimestampDiff(string(name), args);
+    if (id == SF::kDateTrunc) return EvalTemporalTrunc(id, string(name), args);
+    return EvalDateMonthOps(id, name, args);
+  }
   if (args.empty() || args.size() > 2) return Status::kInvalidArgument;
   if (IsIntegerDatePart(id)) {
     if (args.size() != 1) return Status::kInvalidArgument;
@@ -5628,7 +5647,6 @@ string EncodeStructMemberJson(const Value& value) {
   return ExcShimUnwrap(TryEncodeStructMemberJson(value),
                        "EncodeStructMemberJson");
 }
-namespace {
 bool IsRawDatePartTokenArg(SF id, size_t arg_index, const Expression& arg) {
   if (!arg || arg->Type() != TT::kColumnValue) {
     return false;
@@ -5639,7 +5657,6 @@ bool IsRawDatePartTokenArg(SF id, size_t arg_index, const Expression& arg) {
                      SF::kTimeDiff);
   return (tp && arg_index == 1) || (dp && arg_index == 2);
 }
-}  // namespace
 
 FunctionCallExpression::FunctionCallExpression(std::string func_name,
                                                std::vector<Expression> args)
@@ -5783,15 +5800,10 @@ ValOr EvalCall(const FunctionCallExpression& call, EvalArgFn&& eval_arg,
     LET(Value, up, EvalBin(BO::kLessThanEquals, lhs, hi));
     return EvalBin(BO::kAnd, low, up);
   }
-  const bool tp = In(id, SF::kDateTrunc, SF::kDatetimeTrunc,
-                     SF::kTimestampTrunc, SF::kTimeTrunc, SF::kLastDay);
-  const bool dp = In(id, SF::kDateDiff, SF::kDatetimeDiff, SF::kTimestampDiff,
-                     SF::kTimeDiff);
   Vals vals;
   vals.reserve(a.size());
   for (const auto& arg : a) {
-    if (((tp && vals.size() == 1) || (dp && vals.size() == 2)) && arg &&
-        arg->Type() == TT::kColumnValue) {
+    if (IsRawDatePartTokenArg(id, vals.size(), arg)) {
       vals.emplace_back(string(arg->AsColumnValue().GetColumnName().name));
       continue;
     }
@@ -5868,8 +5880,10 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     return {TT::kInvalid};
   }
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
-  // ADD_MONTHS preserves a trailing time component on string inputs.
-  RET_IF(id == SF::kAddMonths && first_t().GetType() == TT::kDate, {TT::kDate});
+  // Civil text inputs can retain a time component.
+  RET_IF(In(id, SF::kAddMonths, SF::kDateTrunc) &&
+             first_t().GetType() == TT::kDate,
+         {TT::kDate});
   if (In(id, SF::kReverse, SF::kRepeat, SF::kReplace, SF::kLpad, SF::kRpad,
          SF::kSubstr, SF::kSubstring, SF::kLeft, SF::kRight, SF::kTrim,
          SF::kLtrim, SF::kRtrim, SF::kUpper, SF::kLower))

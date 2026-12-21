@@ -69,6 +69,10 @@ class FunctionCallExpression;
 [[nodiscard]] StatusOr<Value> ExecuteMathBuiltin(ScalarFunctionId id,
                                                  std::span<const Value> args);
 
+// An unresolved calendar part is syntax, even when qualified.
+[[nodiscard]] bool IsRawDatePartTokenArg(ScalarFunctionId id, size_t arg_index,
+                                         const Expression& arg);
+
 // Typed fixed-width stages share the AST calendar and math implementations.
 [[nodiscard]] StatusOr<Value> ExecuteFixedBuiltin(ScalarFunctionId id,
                                                   std::span<const Value> args);

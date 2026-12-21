@@ -383,6 +383,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           }
           return true;
         }
+        for (size_t i = 1; i < args.size(); ++i)
+          if (IsRawDatePartTokenArg(call->FuncId(), i, args[i])) return false;
         uint32_t rhs = 0;
         std::optional<ValueType> second, third;
         if (args.size() >= 2) {

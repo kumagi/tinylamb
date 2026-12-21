@@ -129,7 +129,9 @@
 
 **W2.2 の LPAD・RPAD**。通常ステージの第 2 引数を命令の型で判定する。整数の長さと任意の文字列パターンを LLVM と同じ可変長結果の呼出規約で渡す。[意味と上限](73-execution-contract.md) を AST と共有する。
 
-**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。114 ID の 255 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 165 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
+**W2.2 の固定幅結果**。文字列入力専用の LLVM 呼出しを統合し、[最大 3 引数と型情報](73-execution-contract.md) を渡す。DATE_DIFF、DATE_TRUNC、NEXT_DAY、2 引数の LAST_DAY の評価で AST の日付処理を共有する。
+
+**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。117 ID の 259 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 162 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
 **W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、NULLIF、エラー回復を含む。精度・小数桁を指定した CAST・SAFE_CAST、文字列からの変換、NUMERIC の再スケールを通常評価と LLVM に接続した。[NUMERIC を含む複数出力](../../executor/high_ir_test.cpp) から、射影と [グループなしの SUM・AVG・MIN・MAX・COUNT](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) に値を渡す。グループ付き集約の compact 状態と圧縮列の直接入力は残る。
 

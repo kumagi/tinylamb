@@ -455,6 +455,15 @@ struct LambScalar {
       ScalarFunctionId builtin, ValueType input,
       std::optional<ValueType> second = {},
       std::optional<ValueType> third = {}) noexcept {
+    if (input == ValueType::kDate) {
+      using enum ScalarFunctionId;
+      if (builtin == kDateDiff && second == ValueType::kDate &&
+          third == ValueType::kVarChar)
+        return ValueType::kInt64;
+      if (!third && second == ValueType::kVarChar &&
+          (builtin == kDateTrunc || builtin == kLastDay || builtin == kNextDay))
+        return ValueType::kDate;
+    }
     if ((builtin == ScalarFunctionId::kLpad ||
          builtin == ScalarFunctionId::kRpad) &&
         SliceInput(input) && second == ValueType::kInt64 &&
