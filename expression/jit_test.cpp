@@ -118,6 +118,7 @@ TEST(JitTest, QueryBindingsAreIndependentOfRowAndStaticOperands) {
   const LambScalar stage{{{kInput, 0}, {kNull}, {kCoalesce, 0, 1}}};
   auto probe = stage;
   probe.code.emplace_back(kInSet, 2, 0);
+  probe.num_frame_slots = 1;
 
   ASSERT_TRUE(stage.Valid());
   EXPECT_EQ(stage.code[0].Binding(), Scope::kRow);
@@ -347,6 +348,7 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
                                 third    ? 3
                                 : second ? 2
                                          : 1);
+      program.SyncSlotCounts();
 
       ASSERT_TRUE(program.Valid());
       if (JitInt64Kernels::Available())
@@ -1170,6 +1172,7 @@ TEST(JitTest, SelectStageChecksPredicateAndKeysNullSeparatelyFromLiteral) {
   const int64_t literal = 7;
   int64_t out[2]{};
   uint8_t nulls[2]{};
+  program.num_frame_slots = 1;
   for (auto kind : {kNull, kLiteral}) {
     program.code[5].kind = kind;
     auto kernel = JitInt64Kernels::CompileStage(program);
@@ -1695,6 +1698,7 @@ TEST(JitTest, StageDivisionHonorsSelectionAndFusedFilter) {
   auto fused = JitInt64Kernels::CompileStage(divide, &nonzero);
   divide.code.push_back({kLiteral, 0});
   divide.code.push_back({kBinary, 2, 3, Op::kGreaterThan});
+  divide.num_frame_slots = 1;
   auto select = JitInt64Kernels::CompileSelection(divide);
   ASSERT_TRUE(fused);
   ASSERT_TRUE(select);
@@ -3296,6 +3300,7 @@ TEST(JitTest, PackedSelectionRespectsPhysicalColumnBudgetAndLastLayout) {
     }
     code.push_back({kLiteral, 0});
     code.push_back({kBinary, sum, sum + 1, Op::kGreaterThan});
+    predicate.SyncSlotCounts();
     return predicate;
   };
   std::array<JitPackedLayout, kMaxJitCols + 1> layouts{};
@@ -9571,6 +9576,177 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
     EXPECT_EQ(nulls[0], 0U);
     EXPECT_EQ(out[0], 1);
   }
+}
+
+TEST(JitTest, B3LambScalarArbitraryDuplicateAndSparseOrdinals) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  using DI = LambScalar::DecimalInput;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  // Out-of-order, duplicate, and sparse input/frame ordinals.
+  LambScalar sparse{{{kInput, 2},
+                     {kLiteral, 2},
+                     {kBinary, 0, 1, Op::kMultiply},
+                     {kInput, 0},
+                     {kLiteral, 0},
+                     {kBinary, 3, 4, Op::kAdd},
+                     {kInput, 2},
+                     {kBinary, 2, 5, Op::kAdd},
+                     {kBinary, 7, 6, Op::kSubtract}}};
+  EXPECT_EQ(sparse.num_inputs, 3U);
+  EXPECT_EQ(sparse.num_frame_slots, 3U);
+  sparse.num_frame_slots = 4;  // Trailing unused frame slot.
+  ASSERT_TRUE(sparse.Valid());
+
+  // Out-of-bounds and UINT32_MAX ordinals fail closed.
+  auto bad = sparse;
+  bad.num_inputs = 2;
+  EXPECT_FALSE(bad.Valid());
+  bad = sparse;
+  bad.num_frame_slots = 2;
+  EXPECT_FALSE(bad.Valid());
+  bad = sparse;
+  bad.num_inputs = LambScalar::kMaxInputSlots + 1;
+  EXPECT_FALSE(bad.Valid());
+  bad = sparse;
+  bad.num_frame_slots = LambScalar::kMaxFrameSlots + 1;
+  EXPECT_FALSE(bad.Valid());
+  EXPECT_FALSE((LambScalar{{{kInput, UINT32_MAX}}}).Valid());
+  EXPECT_FALSE((LambScalar{{{kLiteral, UINT32_MAX}}}).Valid());
+
+  // Duplicate kInput must agree on type and predicate_result (both inline <=64
+  // and >64 slot-bound paths).
+  for (const uint32_t slot : {uint32_t{1}, uint32_t{100}}) {
+    const LambScalar type_mismatch{{{kInput, slot, 0, {}, VT::kInt64},
+                                    {kInput, slot, 0, {}, VT::kDouble},
+                                    {kBinary, 0, 1, Op::kAdd, VT::kDouble}}};
+    EXPECT_FALSE(type_mismatch.Valid()) << slot;
+
+    LambScalar pred_mismatch{
+        {{kInput, slot},
+         {kInput, slot},
+         {kUnary, 0, 0, {}, VT::kInt64, UnaryOperation::kIsNull}}};
+    pred_mismatch.code[0].predicate_result = true;
+    EXPECT_FALSE(pred_mismatch.Valid()) << slot;
+
+    const LambScalar lit_mismatch{{{kLiteral, slot, 0, {}, VT::kInt64},
+                                   {kLiteral, slot, 0, {}, VT::kDouble},
+                                   {kBinary, 0, 1, Op::kAdd, VT::kDouble}}};
+    EXPECT_FALSE(lit_mismatch.Valid()) << slot;
+
+    const LambScalar in_vs_lit{{{kInput, 0},
+                                {kLiteral, slot},
+                                {kBinary, 0, 1, Op::kAdd},
+                                {kInSet, 2, slot}}};
+    EXPECT_FALSE(in_vs_lit.Valid()) << slot;
+
+    const LambScalar ok_dup{
+        {{kInput, slot}, {kInput, slot}, {kBinary, 0, 1, Op::kAdd}}};
+    EXPECT_TRUE(ok_dup.Valid()) << slot;
+  }
+
+  // LinkPassingRows indexes columns[frame][inst.lhs] and omits self-aliases.
+  const LambScalar filter{{{kInput, 2},
+                           {kInput, 2},
+                           {kBinary, 0, 1, Op::kAdd},
+                           {kInput, 0},
+                           {kBinary, 2, 3, Op::kGreaterThan}}};
+  const LambScalar proj{
+      {{kInput, 1}, {kInput, 0}, {kBinary, 0, 1, Op::kSubtract}}};
+  const LambScalar* projs[] = {&proj};
+  const size_t f_cols[] = {10, 99, 20};
+  const size_t p_cols[] = {10, 20};
+  const std::span<const size_t> cmap[] = {f_cols, p_cols};
+  const auto links = filter.LinkPassingRows(projs, cmap);
+  ASSERT_TRUE(links);
+  ASSERT_EQ(links->sources.size(), 1U);
+  EXPECT_EQ(links->sources[0][0], 1U);  // proj slot 1 (col 20) -> filter id 0
+  EXPECT_EQ(links->sources[0][1], 4U);  // proj slot 0 (col 10) -> filter id 3
+  for (const auto& alias : links->aliases) {
+    EXPECT_TRUE(alias.frame != 0 || alias.slot != alias.filter_slot);
+  }
+  const size_t short_f[] = {10, 20};
+  const std::span<const size_t> bad_cmap[] = {short_f, p_cols};
+  EXPECT_FALSE(filter.LinkPassingRows(projs, bad_cmap));
+
+  if (!JitInt64Kernels::Available()) return;
+
+  // Execute sparse/duplicate stage and verify Tier D ignores unused slot 1.
+  const std::array<int64_t, 3> c0{1, 2, 3};
+  const std::array<int64_t, 3> c2{10, 20, 30};
+  std::array<int64_t, 3> out{};
+  std::array<uint8_t, 3> nulls{};
+  const std::array<int64_t, 4> lits{5, 999999, 3, 888888};
+  // Unused slot 1 intentionally points at `out` to verify Tier D skips it.
+  const LambScalar::Input ins[] = {
+      {c0.data(), nullptr}, {out.data(), nullptr}, {c2.data(), nullptr}};
+  const uint64_t v_before = jit_detail::TotalJitOverlapViolationsForTest();
+  for (const auto tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
+    const ScopedTier force(tier);
+    auto k = JitInt64Kernels::CompileStage(sparse);
+    ASSERT_TRUE(k);
+    ASSERT_EQ(
+        k->RunStage(ins, lits.data(), nullptr, 3, out.data(), nulls.data()),
+        3U);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ(out[i], c2[i] * 3 + (c0[i] + 5) - c2[i]);
+    }
+  }
+  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(), v_before);
+
+  // Cache-key isolation on num_inputs and num_frame_slots.
+  auto wider_in = sparse;
+  wider_in.num_inputs = 4;
+  EXPECT_FALSE(JitInt64Kernels::LookupStage(wider_in));
+  auto wider_lit = sparse;
+  wider_lit.num_frame_slots = 5;
+  EXPECT_FALSE(JitInt64Kernels::LookupStage(wider_lit));
+
+  // Packed selection with out-of-order, duplicate, and unused input slot.
+  const JitPackedLayout layouts[] = {{8}, {8}};
+  const uint8_t map[] = {1, 0,
+                         0};  // slot 0 -> col 1, slot 1 unused, slot 2 -> col 0
+  auto pk = JitInt64Kernels::CompilePackedSelection(filter, layouts, map);
+  ASSERT_TRUE(pk);
+  EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(
+      filter, layouts, std::array<uint8_t, 2>{1, 0}));
+  EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(
+      filter, layouts, std::array<uint8_t, 3>{1, 2, 0}));
+  const uint8_t codes0[] = {2, 5, 1};   // 2*c2 = 4, 10, 2
+  const uint8_t codes1[] = {4, 9, 10};  // c0   = 4, 9, 10
+  const JitPackedInput pins[] = {{codes0, 0, nullptr, 0},
+                                 {codes1, 0, nullptr, 0}};
+  std::array<uint32_t, 3> kept{};
+  ASSERT_EQ(pk->RunPackedSelection(pins, 3, nullptr, kept.data()), 1U);
+  EXPECT_EQ(kept[0], 1U);
+
+  // Sparse + duplicate kDec64 decimal_inputs validation and execution.
+  const LambScalar dec_dup{{{kInput, 1, 0, {}, VT::kNumeric},
+                            {kInput, 1, 0, {}, VT::kNumeric},
+                            {kBinary, 0, 1, Op::kEquals, VT::kInt64}}};
+  const DI ok_dec[] = {{DecimalLayout::kNone, kUnspecifiedDecimalScale},
+                       {DecimalLayout::kDec64, 2}};
+  const DI bad_unused_dec[] = {{DecimalLayout::kDec64, 2},
+                               {DecimalLayout::kDec64, 2}};
+  const std::span<const DI> f_ok[] = {ok_dec};
+  const std::span<const DI> f_bad[] = {bad_unused_dec};
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(dec_dup, nullptr, f_bad));
+  auto dk = JitInt64Kernels::CompileStage(dec_dup, nullptr, f_ok);
+  ASSERT_TRUE(dk);
+  const int64_t dv = -425;
+  const LambScalar::Input dins[] = {{nullptr, nullptr}, {&dv, nullptr}};
+  LambStageArena arena;
+  int64_t dov{};
+  uint8_t don{};
+  ASSERT_EQ(dk->RunStage(dins, nullptr, nullptr, 1, &dov, &don, nullptr,
+                         nullptr, nullptr, &arena),
+            1U);
+  EXPECT_EQ(don, 0U);
+  EXPECT_EQ(dov, 1);
 }
 
 }  // namespace tinylamb

@@ -258,32 +258,34 @@ struct LambProjectionStage {
                                    LambLiteralFrame* bound = nullptr);
 };
 
-// Appends one DecimalInput per kInput instruction in `stage.program` from the
-// declared schema types (kNone when unspecified, non-NUMERIC, or BIGNUMERIC).
-// Returns true if any appended slot uses a packed layout (kDec64/kDec128).
+// Appends one DecimalInput per input slot (stage.program.num_inputs) from the
+// declared schema types (kNone when unused, unspecified, non-NUMERIC, or
+// BIGNUMERIC). Returns true if any appended slot uses a packed layout.
 inline bool AppendDeclaredStageDecimals(
     const Schema& schema, const LambProjectionStage::Item& stage,
     std::vector<LambScalar::DecimalInput>& out) {
+  const size_t base = out.size();
+  out.resize(base + stage.program.num_inputs);
   bool packed = false;
   for (const auto& inst : stage.program.code) {
-    if (inst.kind != LambScalar::Kind::kInput) continue;
-    LambScalar::DecimalInput spec{};
+    if (inst.kind != LambScalar::Kind::kInput ||
+        inst.lhs >= stage.program.num_inputs)
+      continue;
     if (inst.type == ValueType::kNumeric && inst.lhs < stage.inputs.size() &&
         stage.inputs[inst.lhs] < schema.ColumnCount()) {
       uint8_t scale = kUnspecifiedDecimalScale;
       const DecimalLayout dl = DeclaredDecimalLayout(
           schema.GetColumn(stage.inputs[inst.lhs]), &scale);
       if (dl != DecimalLayout::kNone && scale <= Numeric128::kMaxNumericScale) {
-        spec = {dl, scale};
+        out[base + inst.lhs] = {dl, scale};
         packed = true;
       }
     }
-    out.push_back(spec);
   }
   return packed;
 }
 
-// Appends one DecimalInput per kInput instruction in `stage.program` from
+// Appends one DecimalInput per input slot (stage.program.num_inputs) from
 // `input`'s live column layouts without expanding constants or materializing
 // NestedData(). Returns false (rolling back `out`) if a NUMERIC input slot is
 // out of range or carries a packed scale outside Numeric128::kMaxNumericScale.
@@ -292,10 +294,14 @@ inline bool AppendChunkStageDecimals(const DataChunk& input,
                                      std::vector<LambScalar::DecimalInput>& out,
                                      bool* has_packed = nullptr) {
   const size_t base = out.size();
+  out.resize(base + stage.program.num_inputs);
   bool packed = false;
   for (const auto& inst : stage.program.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
-    LambScalar::DecimalInput spec{};
+    if (inst.lhs >= stage.program.num_inputs) {
+      out.resize(base);
+      return false;
+    }
     if (inst.type == ValueType::kNumeric) {
       if (inst.lhs >= stage.inputs.size() ||
           stage.inputs[inst.lhs] >= input.ColumnCount()) {
@@ -311,12 +317,11 @@ inline bool AppendChunkStageDecimals(const DataChunk& input,
             out.resize(base);
             return false;
           }
-          spec = {dl, scale};
+          out[base + inst.lhs] = {dl, scale};
           packed = true;
         }
       }
     }
-    out.push_back(spec);
   }
   if (has_packed && packed) *has_packed = true;
   return true;

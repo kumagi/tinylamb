@@ -3,6 +3,7 @@
 #define TINYLAMB_EXPRESSION_LAMB_SCALAR_HPP
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <compare>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <span>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -443,6 +445,33 @@ struct LambScalar {
   [[nodiscard]] bool HasShortCircuit() const noexcept {
     return NeedsPostorder(false);
   }
+  // Upper bounds on explicit slot counts so untrusted sparse ordinals cannot
+  // trigger unbounded descriptor-table allocations during compilation.
+  static constexpr uint32_t kMaxInputSlots = 65536;
+  static constexpr uint32_t kMaxFrameSlots = 1U << 20;
+
+  LambScalar() = default;
+  LambScalar(std::vector<Inst> ops, std::vector<uint32_t> roots = {})
+      : code(std::move(ops)), outputs(std::move(roots)) {
+    SyncSlotCounts();
+  }
+  // Sets num_inputs and num_frame_slots to cover the highest referenced
+  // ordinal. UINT32_MAX is intentionally left uncovered so Valid() rejects it.
+  void SyncSlotCounts() noexcept {
+    num_inputs = 0;
+    num_frame_slots = 0;
+    for (const auto& inst : code) {
+      if (inst.Binding() == BindingScope::kRow) {
+        if (inst.lhs < UINT32_MAX)
+          num_inputs = std::max(num_inputs, inst.lhs + 1);
+      } else if (inst.Binding() == BindingScope::kQuery) {
+        const uint32_t slot = inst.kind == Kind::kInSet ? inst.rhs : inst.lhs;
+        if (slot < UINT32_MAX)
+          num_frame_slots = std::max(num_frame_slots, slot + 1);
+      }
+    }
+  }
+
   std::vector<Inst> code;
   // The implicit single output is code.back(). Explicit outputs share one
   // input and literal frame. Result order need not match definition order.
@@ -450,6 +479,10 @@ struct LambScalar {
   // Only multi-root programs with ternary calls allocate this side table.
   // An operand can have ID zero, repeat another operand or precede both.
   std::vector<uint32_t> third_operands{};
+  // Explicit binding-frame sizes; ordinals may appear in any order, repeat, or
+  // leave slots unused as long as every reference is strictly below the bound.
+  uint32_t num_inputs{};
+  uint32_t num_frame_slots{};
   [[nodiscard]] uint32_t ThirdOperand(size_t id) const noexcept {
     return outputs.empty() ? static_cast<uint32_t>(id - 1) : third_operands[id];
   }
@@ -821,16 +854,16 @@ struct LambScalar {
     links.filter_meta = ControlMeta();
     for (size_t frame = 0; frame < columns.size(); ++frame) {
       const auto* program = frame ? projections[frame - 1] : this;
-      if (!program || (frame && !program->Valid())) return {};
+      if (!program || (frame && !program->Valid()) ||
+          columns[frame].size() != program->num_inputs)
+        return {};
       std::vector<uint32_t> ids(program->code.size());
-      size_t slots = 0;
       for (uint32_t id = 0; id < ids.size(); ++id) {
         auto inst = program->code[id];
         using enum Kind;
         size_t column = 0;
         if (inst.kind == kInput) {
-          if (slots == columns[frame].size()) return {};
-          column = columns[frame][slots++];
+          column = columns[frame][inst.lhs];
           inst.lhs = 0;
         }
         if (!DagValue(inst)) continue;
@@ -864,22 +897,51 @@ struct LambScalar {
           if (it == defs.end()) continue;
           ids[id] = it->second;
         }
-        if (inst.kind == kInput)
-          links.aliases.push_back(
-              {frame, program->code[id].lhs, code[ids[id] - 1].lhs});
+        if (inst.kind == kInput) {
+          const uint32_t slot = program->code[id].lhs;
+          const uint32_t filter_slot = code[ids[id] - 1].lhs;
+          if (frame || slot != filter_slot)
+            links.aliases.push_back({frame, slot, filter_slot});
+        }
       }
-      if (slots != columns[frame].size()) return {};
       if (frame) links.sources.push_back(std::move(ids));
     }
     return links;
   }
   [[nodiscard]] bool Valid() const noexcept {
-    uint32_t inputs = 0, literals = 0, id = 0;
+    uint32_t id = 0;
     uint32_t pending_probes = 0;
-    if (code.empty() || code.size() > UINT32_MAX) return false;
+    if (code.empty() || code.size() > UINT32_MAX ||
+        num_inputs > kMaxInputSlots || num_frame_slots > kMaxFrameSlots)
+      return false;
     if (!third_operands.empty() &&
         (outputs.empty() || third_operands.size() != code.size()))
       return false;
+    // Track per-slot (type, predicate_result) for kInput and (kind, type) for
+    // query frame slots without allocating O(num_inputs) for sparse frames.
+    constexpr uint32_t kInlineSlots = 64;
+    std::array<uint8_t, kInlineSlots> small_in{};
+    std::array<uint8_t, kInlineSlots> small_frame{};
+    std::unique_ptr<std::pair<uint32_t, uint8_t>[]> big_in;
+    std::unique_ptr<std::pair<uint32_t, uint8_t>[]> big_frame;
+    size_t big_in_count = 0, big_frame_count = 0;
+    auto record_slot = [&](uint32_t slot, uint8_t tag, uint32_t bound,
+                           std::array<uint8_t, kInlineSlots>& small,
+                           std::unique_ptr<std::pair<uint32_t, uint8_t>[]>& big,
+                           size_t& big_count) noexcept -> bool {
+      if (slot >= bound) return false;
+      if (bound <= kInlineSlots) {
+        if (small[slot] != 0 && small[slot] != tag) return false;
+        small[slot] = tag;
+        return true;
+      }
+      if (!big) {
+        big.reset(new (std::nothrow) std::pair<uint32_t, uint8_t>[code.size()]);
+        if (!big) return false;
+      }
+      big[big_count++] = {slot, tag};
+      return true;
+    };
     bool has_third = false;
     // A predicate may precede a complete right subtree, even for eager
     // XOR. Fixed-width DAGs may still share operands.
@@ -902,17 +964,34 @@ struct LambScalar {
       if (!third_operands.empty() && inst.arity != 3 &&
           third_operands[id] != UINT32_MAX)
         return false;
-      // Row and query slots are independent dense ordinal spaces.
+      // Row and query slots are independent ordinal spaces; arbitrary order,
+      // duplicate references (with identical tag), and unused slots are valid.
+      static_assert(kValueTypeCount < 64);
       switch (inst.Binding()) {
         case BindingScope::kStatic:
           break;
-        case BindingScope::kQuery:
-          if ((inst.kind == Kind::kInSet ? inst.rhs : inst.lhs) != literals++)
+        case BindingScope::kQuery: {
+          const bool is_in = inst.kind == Kind::kInSet;
+          const uint32_t slot = is_in ? inst.rhs : inst.lhs;
+          if (!is_in && static_cast<uint8_t>(inst.type) >= kValueTypeCount)
+            return false;
+          const auto tag = static_cast<uint8_t>(
+              is_in ? 0x80U : (static_cast<uint8_t>(inst.type) + 1U));
+          if (!record_slot(slot, tag, num_frame_slots, small_frame, big_frame,
+                           big_frame_count))
             return false;
           break;
-        case BindingScope::kRow:
-          if (inst.lhs != inputs++) return false;
+        }
+        case BindingScope::kRow: {
+          if (static_cast<uint8_t>(inst.type) >= kValueTypeCount) return false;
+          const auto tag = static_cast<uint8_t>(
+              ((static_cast<uint8_t>(inst.type) + 1U) << 1U) |
+              (inst.predicate_result ? 1U : 0U));
+          if (!record_slot(inst.lhs, tag, num_inputs, small_in, big_in,
+                           big_in_count))
+            return false;
           break;
+        }
       }
       if (inst.kind != Kind::kUnary && inst.unary != UnaryOperation{})
         return false;
@@ -1113,6 +1192,19 @@ struct LambScalar {
       ++id;
     }
     if (pending_probes) return false;
+    auto consistent = [](std::pair<uint32_t, uint8_t>* data,
+                         size_t count) noexcept {
+      if (count <= 1) return true;
+      std::sort(data, data + count);
+      for (size_t i = 1; i < count; ++i)
+        if (data[i].first == data[i - 1].first &&
+            data[i].second != data[i - 1].second)
+          return false;
+      return true;
+    };
+    if (!consistent(big_in.get(), big_in_count) ||
+        !consistent(big_frame.get(), big_frame_count))
+      return false;
     if (!outputs.empty()) {
       // Prove reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.

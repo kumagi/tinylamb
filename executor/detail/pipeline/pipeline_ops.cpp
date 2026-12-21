@@ -1912,11 +1912,14 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
   const auto implied = peeks.subspan(scan.base_peek_compare_count_);
   for (const auto& peek : peeks.first(scan.base_peek_compare_count_))
     if (std::ranges::find(implied, peek) == implied.end()) return;
-  input_columns.reserve(item.inputs.size());
+  if (item.inputs.size() != item.program.num_inputs) return;
+  input_columns.assign(item.inputs.size(), 0);
   size_t count = 0;
   for (const auto& inst : item.program.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
-    if (!JitPackedLayout::SupportsSelection(inst.type)) return;
+    if (!JitPackedLayout::SupportsSelection(inst.type) ||
+        inst.lhs >= item.inputs.size())
+      return;
     const auto column = item.inputs[inst.lhs];
     if (column >= scan.OutputColumnCount()) return;
     const auto slot = scan.TableColumnSlot(column);
@@ -1931,7 +1934,7 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
       if (count == slots.size()) return;
       slots[count++] = slot;
     }
-    input_columns.push_back(static_cast<uint8_t>(index));
+    input_columns[inst.lhs] = static_cast<uint8_t>(index);
   }
   slot_count = count;
 }
@@ -4749,6 +4752,8 @@ bool BindStageInputs(const DataChunk& input,
                      const LambProjectionStage::Item& stage,
                      std::vector<LambScalar::Input>& views,
                      std::vector<LambScalar::DecimalInput>* decimals) {
+  if (stage.inputs.size() != stage.program.num_inputs) return false;
+  const size_t n_slots = stage.program.num_inputs;
   const size_t views_base = views.size();
   const size_t decimals_base = decimals ? decimals->size() : 0;
   auto fail = [&]() noexcept {
@@ -4756,11 +4761,20 @@ bool BindStageInputs(const DataChunk& input,
     if (decimals) decimals->resize(decimals_base);
     return false;
   };
-  views.reserve(stage.inputs.size());
-  if (decimals) decimals->reserve(stage.inputs.size());
+  views.resize(views_base + n_slots);
+  if (decimals) decimals->resize(decimals_base + n_slots);
+  std::array<uint8_t, 64> small_seen{};
+  std::vector<uint8_t> big_seen;
+  if (n_slots > small_seen.size()) big_seen.assign(n_slots, 0);
+  uint8_t* seen =
+      n_slots <= small_seen.size() ? small_seen.data() : big_seen.data();
   const size_t rows = input.PhysicalSize();
   for (const auto& inst : stage.program.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
+    if (inst.lhs >= n_slots || stage.inputs[inst.lhs] >= input.ColumnCount())
+      return fail();
+    if (seen[inst.lhs]) continue;
+    seen[inst.lhs] = 1;
     const auto& col = input.ColumnAt(stage.inputs[inst.lhs]);
     const auto view = col.ToUnifiedFormat(&input);
     if (view.format != stage.guard.format || view.type != inst.type ||
@@ -4768,12 +4782,13 @@ bool BindStageInputs(const DataChunk& input,
         col.Size() != rows ||
         (view.null_bitmap && view.null_words < (rows + 63) / 64))
       return fail();
+    LambScalar::Input bound_view{};
     LambScalar::DecimalInput decimal_spec{};
     if (LambScalar::SliceInput(inst.type)) {
       if (col.StringSlices().size() != rows || col.HasMixedCollation() ||
           col.ColumnCollation() != Collation::kNone)
         return fail();
-      views.push_back({view.strings, view.null_bitmap});
+      bound_view = {view.strings, view.null_bitmap};
     } else if (inst.type == ValueType::kNumeric) {
       // Check the packed layout before NestedData().size() so 0-row packed
       // columns retain their (layout, scale) instead of looking like kNone.
@@ -4783,19 +4798,19 @@ bool BindStageInputs(const DataChunk& input,
         if (decimals == nullptr || col.IntegerData().size() != rows ||
             scale > Numeric128::kMaxNumericScale)
           return fail();
-        views.push_back({view.ints, view.null_bitmap});
+        bound_view = {view.ints, view.null_bitmap};
         decimal_spec = {dl, scale};
       } else if (dl == DecimalLayout::kDec128) {
         const uint8_t scale = col.DecimalScale();
         if (decimals == nullptr || col.Decimal128Data().size() != rows ||
             scale > Numeric128::kMaxNumericScale)
           return fail();
-        views.push_back({col.Decimal128Data().data(), view.null_bitmap});
+        bound_view = {col.Decimal128Data().data(), view.null_bitmap};
         decimal_spec = {dl, scale};
       } else {
         const auto& cells = col.NestedData();
         if (cells.size() == rows) {
-          views.push_back({cells.data(), view.null_bitmap});
+          bound_view = {cells.data(), view.null_bitmap};
         } else if (cells.empty() && view.null_bitmap != nullptr) {
           // Uncommitted kNumeric column: verify every physical row is NULL
           // before passing a null payload pointer (JIT reads only non-NULL
@@ -4807,14 +4822,14 @@ bool BindStageInputs(const DataChunk& input,
             const uint64_t mask = (uint64_t{1} << rem) - 1;
             if ((view.null_bitmap[rows / 64] & mask) != mask) return fail();
           }
-          views.push_back({nullptr, view.null_bitmap});
+          bound_view = {nullptr, view.null_bitmap};
         } else {
           return fail();
         }
       }
     } else if (inst.type == ValueType::kDouble) {
       if (col.DoubleData().size() != rows) return fail();
-      views.push_back({view.doubles, view.null_bitmap});
+      bound_view = {view.doubles, view.null_bitmap};
     } else {
       if ((inst.type != ValueType::kInt64 && inst.type != ValueType::kDate &&
            inst.type != ValueType::kTime) ||
@@ -4857,9 +4872,10 @@ bool BindStageInputs(const DataChunk& input,
           if (bits > 1) return fail();
         }
       }
-      views.push_back({view.ints, view.null_bitmap});
+      bound_view = {view.ints, view.null_bitmap};
     }
-    if (decimals) decimals->push_back(decimal_spec);
+    views[views_base + inst.lhs] = bound_view;
+    if (decimals) (*decimals)[decimals_base + inst.lhs] = decimal_spec;
   }
   return true;
 }

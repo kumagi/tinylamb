@@ -1390,28 +1390,29 @@ namespace {
 bool ValidatePackedSelection(const LambScalar& predicate,
                              span<const JitPackedLayout> layouts,
                              span<const uint8_t> input_columns) noexcept {
-  if (layouts.empty() || layouts.size() > kMaxJitCols) return false;
+  if (layouts.empty() || layouts.size() > kMaxJitCols ||
+      input_columns.size() != predicate.num_inputs)
+    return false;
   for (const auto& layout : layouts)
     if (layout.bits > 64 ||
         (layout.raw_double && (layout.bits != 64 || layout.dictionary)))
       return false;
+  for (const auto col : input_columns)
+    if (col >= layouts.size()) return false;
   array<ValueType, kMaxJitCols> used{};
-  size_t inputs = 0;
   for (const auto& inst : predicate.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
-    if (!JitPackedLayout::SupportsSelection(inst.type) || inst.lhs != inputs ||
-        inputs >= input_columns.size() ||
-        input_columns[inputs] >= layouts.size())
+    if (!JitPackedLayout::SupportsSelection(inst.type) ||
+        inst.lhs >= input_columns.size())
       return false;
-    const auto column = input_columns[inputs++];
+    const auto column = input_columns[inst.lhs];
     if (layouts[column].raw_double != (inst.type == ValueType::kDouble))
       return false;
     auto& type = used[column];
     if (type != ValueType::kNull && type != inst.type) return false;
     type = inst.type;
   }
-  return inputs == input_columns.size() &&
-         std::find(used.begin(), used.begin() + layouts.size(),
+  return std::find(used.begin(), used.begin() + layouts.size(),
                    ValueType::kNull) == used.begin() + layouts.size();
 }
 }  // namespace
@@ -1473,7 +1474,9 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     return std::nullopt;
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+  constexpr uint8_t kStageAbiVersion = 1;
   string key;
+  key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
   bool needs_arena = filter && filter->NeedsArena();
   // A constant FOR input (width zero) still uses the compressed ABI.
@@ -1484,13 +1487,16 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     key.push_back(static_cast<char>(layout.dictionary));
     key.push_back(static_cast<char>(layout.raw_double));
   }
-  // Input ordinals are dense so the existing program length delimits the map.
-  // Length-prefix the optional filter and each projection in order.
-  // The full key determines the output count but excludes all bindings.
+  // Length-prefix the optional filter, input_columns map, and each projection
+  // in order. The full key determines the output count but excludes bindings.
   auto append = [&](const LambScalar* program) {
     const auto n = program ? static_cast<uint32_t>(program->code.size()) : 0U;
     key.append(reinterpret_cast<const char*>(&n), sizeof(n));
     if (!program) return;
+    key.append(reinterpret_cast<const char*>(&program->num_inputs),
+               sizeof(program->num_inputs));
+    key.append(reinterpret_cast<const char*>(&program->num_frame_slots),
+               sizeof(program->num_frame_slots));
     const auto roots = program->outputs.size();
     key.append(reinterpret_cast<const char*>(&roots), sizeof(roots));
     for (auto id : program->outputs)
@@ -1518,6 +1524,9 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
   key.append(reinterpret_cast<const char*>(&program_count),
              sizeof(program_count));
   append(filter);
+  const size_t input_col_count = input_columns.size();
+  key.append(reinterpret_cast<const char*>(&input_col_count),
+             sizeof(input_col_count));
   for (auto col : input_columns) key.push_back(static_cast<char>(col));
   for (const auto* program : programs) {
     if (!program || !program->Valid() ||
@@ -1544,25 +1553,27 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     auto validate_frame = [&](const LambScalar& program,
                               span<const LambScalar::DecimalInput> specs) {
       if (specs.empty()) return true;
-      size_t slots = 0;
+      if (specs.size() != program.num_inputs) return false;
+      vector<uint8_t> is_numeric(specs.size(), 0);
       for (const auto& inst : program.code) {
-        if (inst.kind != LambScalar::Kind::kInput) continue;
-        if (inst.lhs >= specs.size()) return false;
-        ++slots;
-        const auto& spec = specs[inst.lhs];
+        if (inst.kind == LambScalar::Kind::kInput &&
+            inst.type == ValueType::kNumeric)
+          is_numeric[inst.lhs] = 1;
+      }
+      for (size_t s = 0; s < specs.size(); ++s) {
+        const auto& spec = specs[s];
         if (spec.layout == DecimalLayout::kNone) {
           if (spec.scale != kUnspecifiedDecimalScale) return false;
         } else if (spec.layout == DecimalLayout::kDec64 ||
                    spec.layout == DecimalLayout::kDec128) {
-          if (inst.type != ValueType::kNumeric ||
-              spec.scale > Numeric128::kMaxNumericScale)
+          if (!is_numeric[s] || spec.scale > Numeric128::kMaxNumericScale)
             return false;
           has_packed_decimal = true;
         } else {
           return false;
         }
       }
-      return slots == specs.size();
+      return true;
     };
     if (filter && !validate_frame(*filter, decimal_inputs[0]))
       return std::nullopt;
@@ -1604,9 +1615,8 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
   if (has_packed_decimal) {
     auto append_decimals = [&](const LambScalar& program,
                                span<const LambScalar::DecimalInput> specs) {
-      for (const auto& inst : program.code) {
-        if (inst.kind != LambScalar::Kind::kInput) continue;
-        const auto spec = decimal_at(specs, inst.lhs);
+      for (uint32_t s = 0; s < program.num_inputs; ++s) {
+        const auto spec = decimal_at(specs, s);
         key.push_back(static_cast<char>(spec.layout));
         key.push_back(static_cast<char>(spec.scale));
       }

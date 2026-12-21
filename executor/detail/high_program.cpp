@@ -544,6 +544,11 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   };
   if (!(output ? emit(emit, expression) : condition(emit, expression)))
     return {};
+  if (item.inputs.size() > LambScalar::kMaxInputSlots ||
+      literals.size() > LambScalar::kMaxFrameSlots)
+    return {};
+  item.program.num_inputs = static_cast<uint32_t>(item.inputs.size());
+  item.program.num_frame_slots = static_cast<uint32_t>(literals.size());
   if (!item.program.Valid()) return {};
   PackLiteralBodies(literals, text, decimals);
   if (bound) *bound = std::move(frame);
@@ -568,23 +573,16 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
     if (!item || !item->literals.sets.empty()) return {};
     const auto& stage = item->stage;
     if (stage.guard != LambInputGuard{} || !stage.program.outputs.empty() ||
-        !stage.program.Valid())
+        !stage.program.Valid() ||
+        stage.inputs.size() != stage.program.num_inputs)
       return {};
-    size_t rows = 0, words = 0;
     const auto& frame = item->literals.words;
-    const size_t slots =
-        std::ranges::count(stage.program.code, LambScalar::Kind::kLiteral,
-                           &LambScalar::Inst::kind);
-    // Each source frame stores dense slots, then all slices, then
-    // decimal triples. Validate the two tails independently of SQL order.
-    const size_t count =
-        std::ranges::count_if(stage.program.code, [](const auto& inst) {
-          return inst.kind == LambScalar::Kind::kLiteral &&
-                 inst.type == ValueType::kNumeric;
-        });
-    if (slots > frame.size() || count > (frame.size() - slots) / 3) return {};
-    const size_t text_end = frame.size() - count * 3;
-    size_t body = slots, decimal = text_end;
+    const size_t slots = stage.program.num_frame_slots;
+    if (slots > frame.size()) return {};
+    // Validate referenced slice and decimal bodies independently of ordinal
+    // appearance order; distinct source slots must not overlap in the tail.
+    std::vector<uint32_t> slot_map(slots, UINT32_MAX);
+    std::vector<std::pair<size_t, size_t>> body_spans;
     ids.clear();
     ids.reserve(stage.program.code.size());
     for (auto inst : stage.program.code) {
@@ -592,8 +590,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
       if (!LambScalar::DagValue(inst)) return {};
       uint32_t third = UINT32_MAX;
       if (inst.kind == kInput) {
-        if (rows == stage.inputs.size()) return {};
-        const auto column = stage.inputs[rows++];
+        const auto column = stage.inputs[inst.lhs];
         auto [it, fresh] = columns.try_emplace(
             std::pair{column, inst.predicate_result}, program.code.size());
         if (!fresh) {
@@ -604,34 +601,45 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
         inst.lhs = static_cast<uint32_t>(merged.stage.inputs.size());
         merged.stage.inputs.push_back(column);
       } else if (inst.kind == kLiteral) {
-        // Equal words today can be rebound independently on the next run.
-        if (words == item->literals.words.size()) return {};
-        inst.lhs = static_cast<uint32_t>(merged.literals.words.size());
-        // Pack bodies after all dense query slots. Source frames have
-        // independent offsets and may go away before execution.
-        if (LambScalar::SliceInput(inst.type)) {
-          if (body >= text_end || !std::cmp_equal(frame[words], body) ||
-              frame[body] < 0)
-            return {};
-          const auto length = static_cast<size_t>(frame[body]);
-          const size_t payload = length / 8 + (length % 8 != 0);
-          if (payload > text_end - body - 1) return {};
-          text.emplace_back(inst.lhs,
-                            LambScalar::LiteralText(frame.data() + body));
-          body += 1 + payload;
-        } else if (inst.type == ValueType::kNumeric) {
-          if (!std::cmp_equal(frame[words], decimal) ||
-              frame[decimal + 2] < 0 ||
-              frame[decimal + 2] > Numeric128::kMaxScale)
-            return {};
-          decimals.emplace_back(
-              inst.lhs,
-              Numeric128::FromRaw(frame[decimal],
-                                  std::bit_cast<uint64_t>(frame[decimal + 1]),
-                                  static_cast<uint8_t>(frame[decimal + 2])));
-          decimal += 3;
+        const uint32_t src_slot = inst.lhs;
+        if (slot_map[src_slot] == UINT32_MAX) {
+          const auto dst_slot =
+              static_cast<uint32_t>(merged.literals.words.size());
+          // Pack bodies after all dense query slots. Source frames have
+          // independent offsets and may go away before execution.
+          if (LambScalar::SliceInput(inst.type)) {
+            const int64_t off = frame[src_slot];
+            if (off < 0 || static_cast<size_t>(off) < slots ||
+                static_cast<size_t>(off) >= frame.size())
+              return {};
+            const auto uoff = static_cast<size_t>(off);
+            if (frame[uoff] < 0) return {};
+            const auto length = static_cast<size_t>(frame[uoff]);
+            const size_t payload = length / 8 + (length % 8 != 0);
+            if (payload > frame.size() - uoff - 1) return {};
+            body_spans.emplace_back(uoff, uoff + 1 + payload);
+            text.emplace_back(dst_slot,
+                              LambScalar::LiteralText(frame.data() + uoff));
+          } else if (inst.type == ValueType::kNumeric) {
+            const int64_t off = frame[src_slot];
+            if (off < 0 || static_cast<size_t>(off) < slots ||
+                static_cast<size_t>(off) > frame.size() ||
+                frame.size() - static_cast<size_t>(off) < 3)
+              return {};
+            const auto uoff = static_cast<size_t>(off);
+            if (frame[uoff + 2] < 0 || frame[uoff + 2] > Numeric128::kMaxScale)
+              return {};
+            body_spans.emplace_back(uoff, uoff + 3);
+            decimals.emplace_back(
+                dst_slot,
+                Numeric128::FromRaw(frame[uoff],
+                                    std::bit_cast<uint64_t>(frame[uoff + 1]),
+                                    static_cast<uint8_t>(frame[uoff + 2])));
+          }
+          slot_map[src_slot] = dst_slot;
+          merged.literals.words.push_back(frame[src_slot]);
         }
-        merged.literals.words.push_back(frame[words++]);
+        inst.lhs = slot_map[src_slot];
       } else {
         if (inst.kind != kNull) {
           const auto arity = LambScalar::EagerArity(inst);
@@ -655,11 +663,16 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
         program.third_operands.push_back(third);
       program.code.push_back(inst);
     }
-    if (rows != stage.inputs.size() || words != slots || body != text_end ||
-        decimal != frame.size())
-      return {};
+    std::sort(body_spans.begin(), body_spans.end());
+    for (size_t s = 1; s < body_spans.size(); ++s)
+      if (body_spans[s].first < body_spans[s - 1].second) return {};
     program.outputs.push_back(ids.back());
   }
+  if (merged.stage.inputs.size() > LambScalar::kMaxInputSlots ||
+      merged.literals.words.size() > LambScalar::kMaxFrameSlots)
+    return {};
+  program.num_inputs = static_cast<uint32_t>(merged.stage.inputs.size());
+  program.num_frame_slots = static_cast<uint32_t>(merged.literals.words.size());
   if (!program.Valid()) return {};
   PackLiteralBodies(merged.literals.words, text, decimals);
   return merged;
