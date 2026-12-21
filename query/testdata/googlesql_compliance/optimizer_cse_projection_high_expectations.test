@@ -27,7 +27,7 @@ ARRAY<STRUCT<id INT64, x INT64, y INT64, z INT64>>[
 ==
 
 [mode=explain]
-[plan_contains=ComputeScalar CASE uses=2]
+[plan_contains=lamb_scalar_dag outputs=2 inputs=3 instructions=8]
 [name=repeated_case_expression_computed_once]
 SELECT id,
        CASE WHEN keep THEN a ELSE b END AS x,
