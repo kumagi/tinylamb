@@ -4913,6 +4913,231 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptivePreAggBypassAndResample) {
   }
 }
 
+TEST(PipelineP3aTest,
+     CompactGroupAggR7dLimitStopUpdatesExistingAndRefusesErrors) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_r7d_limit_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  auto collect_rows = [&](OocGroupAggSink* sink, PipelineContext* pctx,
+                          std::vector<Row>* out) -> Status {
+    RETURN_IF_FAIL(sink->Combine(pctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                     sink->Finalize(pctx));
+    RETURN_IF_FAIL(src->Open(pctx));
+    DataChunk batch;
+    while (true) {
+      ASSIGN_OR_RETURN(bool, more, src->NextBatch(pctx, &batch, 64));
+      if (!more) break;
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        out->push_back(batch.RowAt(r));
+      }
+      batch.Reset();
+    }
+    return Status::kSuccess;
+  };
+
+  // 1. Safe GROUP BY ... LIMIT 3 (COUNT(*)/MIN/MAX): stops admitting new keys
+  //    after {0, 1, 2} while continuing to update all 3 admitted groups across
+  //    chunks and selection duplicates.
+  {
+    const Schema in_schema(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema out_schema(
+        "g", {Column("k", ValueType::kInt64), Column("cnt", ValueType::kInt64),
+              Column("min_v", ValueType::kInt64),
+              Column("max_v", ValueType::kInt64)});
+    const std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")),
+        AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("v")),
+        AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("v")),
+    };
+    OocGroupAggSink sink(in_schema,
+                         std::vector<Expression>{ColumnValueExp("k")}, aggs,
+                         out_schema, "R7dLimit3");
+    sink.SetOutputLimit(3);
+    PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+
+    DataChunk c1(in_schema, 16);
+    for (int64_t k = 0; k < 10; ++k) {
+      c1.Append(Row({Value(k), Value(100 + k)}));
+    }
+    ASSERT_SUCCESS(sink.Consume(&pctx, 0, c1));
+
+    DataChunk c2(in_schema, 16);
+    c2.Append(Row({Value(int64_t{500000}), Value(int64_t{1})}));
+    c2.Append(Row({Value(int64_t{1}), Value(int64_t{5})}));
+    c2.Append(Row({Value(int64_t{99}), Value(int64_t{999})}));
+    c2.Append(Row({Value(int64_t{0}), Value(int64_t{250})}));
+    c2.Append(Row({Value(), Value(int64_t{7})}));
+    c2.Append(Row({Value(int64_t{2}), Value(int64_t{300})}));
+    const std::vector<uint32_t> sel{0, 1, 1, 2, 3, 4, 5, 5};
+    c2.SetSelection(sel);
+    ASSERT_SUCCESS(sink.Consume(&pctx, 0, c2));
+
+    std::vector<Row> rows;
+    ASSERT_SUCCESS(collect_rows(&sink, &pctx, &rows));
+
+    ASSERT_EQ(rows.size(), 3U);
+    std::unordered_map<int64_t, std::tuple<int64_t, int64_t, int64_t>> got;
+    for (const Row& r : rows) {
+      ASSERT_FALSE(r[0].IsNull());
+      got[r[0].AsInt64()] = {r[1].AsInt64(), r[2].AsInt64(), r[3].AsInt64()};
+    }
+    EXPECT_EQ(got[0], std::make_tuple(int64_t{2}, int64_t{100}, int64_t{250}));
+    EXPECT_EQ(got[1], std::make_tuple(int64_t{3}, int64_t{5}, int64_t{101}));
+    EXPECT_EQ(got[2], std::make_tuple(int64_t{3}, int64_t{102}, int64_t{300}));
+  }
+
+  // 2. LIMIT 0 with error-free aggregates emits 0 groups.
+  {
+    const Schema in_schema("t0", {Column("k", ValueType::kInt64)});
+    const Schema out_schema("g0", {Column("k", ValueType::kInt64),
+                                   Column("cnt", ValueType::kInt64)});
+    OocGroupAggSink sink(in_schema,
+                         std::vector<Expression>{ColumnValueExp("k")},
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kCount, ColumnValueExp("*"))},
+                         out_schema, "R7dLimit0");
+    sink.SetOutputLimit(0);
+    PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+    DataChunk chunk(in_schema, 8);
+    chunk.Append(Row({Value(int64_t{1})}));
+    chunk.Append(Row({Value(int64_t{2})}));
+    ASSERT_SUCCESS(sink.Consume(&pctx, 0, chunk));
+
+    std::vector<Row> rows;
+    ASSERT_SUCCESS(collect_rows(&sink, &pctx, &rows));
+
+    EXPECT_TRUE(rows.empty());
+  }
+
+  // 3. Refuses R7d when SUM(INT64) overflow occurs on a discarded group.
+  {
+    const Schema in_schema(
+        "ti", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema out_schema("gi", {Column("k", ValueType::kInt64),
+                                   Column("sum_v", ValueType::kInt64)});
+    OocGroupAggSink sink(in_schema,
+                         std::vector<Expression>{ColumnValueExp("k")},
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kSum, ColumnValueExp("v"))},
+                         out_schema, "R7dRefuseSumI64");
+    sink.SetOutputLimit(1);
+    PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+    DataChunk chunk(in_schema, 4);
+    chunk.Append(Row({Value(int64_t{0}), Value(int64_t{1})}));
+    chunk.Append(Row({Value(int64_t{1}), Value(INT64_MAX)}));
+    chunk.Append(Row({Value(int64_t{1}), Value(int64_t{10})}));
+    Status st = sink.Consume(&pctx, 0, chunk);
+    std::vector<Row> rows;
+    if (st.ok()) {
+      st = collect_rows(&sink, &pctx, &rows);
+    }
+
+    EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity);
+  }
+
+  // 4. Refuses R7d when SUM(DOUBLE) overflows to Inf on a discarded group.
+  {
+    const Schema in_schema("td", {Column("k", ValueType::kInt64),
+                                  Column("d", ValueType::kDouble)});
+    const Schema out_schema("gd", {Column("k", ValueType::kInt64),
+                                   Column("sum_d", ValueType::kDouble)});
+    OocGroupAggSink sink(in_schema,
+                         std::vector<Expression>{ColumnValueExp("k")},
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kSum, ColumnValueExp("d"))},
+                         out_schema, "R7dRefuseSumF64");
+    sink.SetOutputLimit(1);
+    PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+    DataChunk chunk(in_schema, 4);
+    chunk.Append(Row({Value(int64_t{0}), Value(1.0)}));
+    chunk.Append(Row({Value(int64_t{1}), Value(1e308)}));
+    chunk.Append(Row({Value(int64_t{1}), Value(1e308)}));
+    Status st = sink.Consume(&pctx, 0, chunk);
+    std::vector<Row> rows;
+    if (st.ok()) {
+      st = collect_rows(&sink, &pctx, &rows);
+    }
+
+    EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity);
+  }
+
+  // 5. Refuses R7d when HAVING is present or when multi-worker is enabled.
+  {
+    const Schema in_schema("th", {Column("k", ValueType::kInt64)});
+    const Schema out_schema("gh", {Column("k", ValueType::kInt64),
+                                   Column("cnt", ValueType::kInt64)});
+    OocGroupAggSink sink(in_schema,
+                         std::vector<Expression>{ColumnValueExp("k")},
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kCount, ColumnValueExp("*"))},
+                         out_schema, "R7dRefuseHaving");
+    sink.SetHavingPredicate(BinaryExpressionExp(
+        ColumnValueExp("cnt"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{3}))));
+    sink.SetOutputLimit(2);
+    PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+    DataChunk chunk(in_schema, 16);
+    chunk.Append(Row({Value(int64_t{0})}));
+    chunk.Append(Row({Value(int64_t{1})}));
+    for (int i = 0; i < 4; ++i) {
+      chunk.Append(Row({Value(int64_t{2})}));
+      chunk.Append(Row({Value(int64_t{3})}));
+    }
+    ASSERT_SUCCESS(sink.Consume(&pctx, 0, chunk));
+
+    std::vector<Row> rows;
+    ASSERT_SUCCESS(collect_rows(&sink, &pctx, &rows));
+
+    ASSERT_EQ(rows.size(), 2U);
+    for (const Row& r : rows) {
+      EXPECT_EQ(r[1].AsInt64(), 4);
+      EXPECT_TRUE(r[0].AsInt64() == 2 || r[0].AsInt64() == 3);
+    }
+  }
+  {
+    const Schema in_schema("tm", {Column("k", ValueType::kInt64)});
+    const Schema out_schema("gm", {Column("k", ValueType::kInt64),
+                                   Column("cnt", ValueType::kInt64)});
+    OocGroupAggSink sink(in_schema,
+                         std::vector<Expression>{ColumnValueExp("k")},
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kCount, ColumnValueExp("*"))},
+                         out_schema, "R7dRefuseMultiWorker");
+    sink.SetOutputLimit(2);
+    PipelineContext pctx(&ro, QueryMemoryGrant(), 2);
+    ASSERT_SUCCESS(sink.Init(&pctx, 2));
+    DataChunk w0(in_schema, 8);
+    w0.Append(Row({Value(int64_t{0})}));
+    w0.Append(Row({Value(int64_t{1})}));
+    w0.Append(Row({Value(int64_t{2})}));
+    w0.Append(Row({Value(int64_t{3})}));
+    DataChunk w1(in_schema, 8);
+    w1.Append(Row({Value(int64_t{3})}));
+    w1.Append(Row({Value(int64_t{2})}));
+    w1.Append(Row({Value(int64_t{0})}));
+    w1.Append(Row({Value(int64_t{1})}));
+    ASSERT_SUCCESS(sink.Consume(&pctx, 0, w0));
+    ASSERT_SUCCESS(sink.Consume(&pctx, 1, w1));
+
+    std::vector<Row> rows;
+    ASSERT_SUCCESS(collect_rows(&sink, &pctx, &rows));
+
+    ASSERT_EQ(rows.size(), 2U);
+    for (const Row& r : rows) {
+      EXPECT_EQ(r[1].AsInt64(), 2);
+    }
+  }
+}
+
 TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
   if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   using enum BinaryOperation;

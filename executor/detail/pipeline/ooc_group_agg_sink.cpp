@@ -4800,12 +4800,48 @@ struct OocGroupAggSink::CompactState {
     return Status::kSuccess;
   }
 
+  // Check SUM overflow across all groups BEFORE pruning any group so
+  // discarded groups never mask overflow errors.
+  Status CheckAllGroupSumOverflows(
+      PipelineContext* ctx,
+      const std::vector<const AggregateExpression*>& aggs) const {
+    for (size_t a = 0; a < na; ++a) {
+      if (aggs[a] != nullptr && aggs[a]->GetType() == AT::kSum &&
+          (agg_expected_types[a] == VT::kInt64 ||
+           agg_expected_types[a] == VT::kDouble ||
+           agg_expected_types[a] == VT::kNull)) {
+        for (size_t g = 0; g < num_groups; ++g) {
+          if ((g & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+          }
+          const size_t idx = Offset(g, a);
+          const uint8_t meta = slot_meta[idx];
+          if ((meta & kKindMask) == kKindInt64 && slots[idx].count > 0) {
+            auto total =
+                relational_detail::FinalizeInt64Sum(slots[idx].IntTotal());
+            if (!total.HasValue()) return total.GetStatus();
+          }
+          if ((meta & kKindMask) == kKindExact && slots[idx].count > 0 &&
+              !slots[idx].exact->InfiniteInput() &&
+              std::isinf(slots[idx].exact->Round())) {
+            return StatusError(SC::kIsInfinity,
+                               "SUM overflow: result is infinite");
+          }
+        }
+      }
+    }
+    return Status::kSuccess;
+  }
+
   Status FinishToChunks(PipelineContext* ctx,
                         const std::vector<const AggregateExpression*>& aggs,
                         const Schema& output_schema,
                         std::optional<size_t> output_limit,
                         std::vector<DataChunk>* out_chunks,
                         size_t* out_group_count) const {
+    if (output_limit.has_value() && *output_limit < num_groups) {
+      RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
+    }
     const size_t total = output_limit.has_value()
                              ? std::min(num_groups, *output_limit)
                              : num_groups;
@@ -5006,33 +5042,7 @@ struct OocGroupAggSink::CompactState {
                               out_chunks, out_group_count);
       }
     }
-    // Check SUM overflow across all groups BEFORE pruning any group so
-    // discarded groups never mask overflow errors.
-    for (size_t a = 0; a < na; ++a) {
-      if (aggs[a] != nullptr && aggs[a]->GetType() == AT::kSum &&
-          (agg_expected_types[a] == VT::kInt64 ||
-           agg_expected_types[a] == VT::kDouble ||
-           agg_expected_types[a] == VT::kNull)) {
-        for (size_t g = 0; g < num_groups; ++g) {
-          if ((g & 4095U) == 0) {
-            RETURN_IF_FAIL(CheckOocCancel(ctx));
-          }
-          const size_t idx = Offset(g, a);
-          const uint8_t meta = slot_meta[idx];
-          if ((meta & kKindMask) == kKindInt64 && slots[idx].count > 0) {
-            auto total =
-                relational_detail::FinalizeInt64Sum(slots[idx].IntTotal());
-            if (!total.HasValue()) return total.GetStatus();
-          }
-          if ((meta & kKindMask) == kKindExact && slots[idx].count > 0 &&
-              !slots[idx].exact->InfiniteInput() &&
-              std::isinf(slots[idx].exact->Round())) {
-            return StatusError(SC::kIsInfinity,
-                               "SUM overflow: result is infinite");
-          }
-        }
-      }
-    }
+    RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
     const size_t k = topk.keep_count;
     if (k == 0) {
       *out_group_count = 0;
@@ -6372,6 +6382,39 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     return Status::kSuccess;
   }
 
+  // R7d (GroupByLimitStop): for single-worker, non-partitioned GROUP BY ...
+  // LIMIT K without ORDER BY or HAVING, stop admitting new keys once K groups
+  // exist while continuing to update all existing K groups to completion. Fail
+  // closed whenever discarded groups could raise observable errors (only
+  // direct-column COUNT/MIN/MAX with empty multiplicities are admitted).
+  bool group_limit_stop = output_limit_.has_value() && ng > 0 &&
+                          !having_predicate_ && !topk_hint_.has_value() &&
+                          !partition_.Partitioned() && workers_.empty() &&
+                          worker_count_ == 1 && multiplicities.empty();
+  if (group_limit_stop) {
+    for (size_t a = 0; a < na; ++a) {
+      const AggregateExpression* agg = aggregates_[a];
+      if (agg == nullptr) continue;
+      const AT t = agg->GetType();
+      if (t != AT::kCount && t != AT::kMin && t != AT::kMax) {
+        group_limit_stop = false;
+        break;
+      }
+      if (!agg_direct_slots_[a].is_count_star &&
+          !agg_direct_slots_[a].child_slot.has_value()) {
+        group_limit_stop = false;
+        break;
+      }
+    }
+  }
+  if (group_limit_stop && *output_limit_ == 0) {
+    if (ng == 1) {
+      int64_fast_key_rows_ += active_rows;
+    }
+    *handled = true;
+    return Status::kSuccess;
+  }
+
   if (ng == 1 && !compact_->dense_active && !compact_->has_varchar_key &&
       chunk_key_types[0] != VT::kVarChar && chunk_key_types[0] != VT::kDouble &&
       compact_->Empty() && compact_->buckets.empty() &&
@@ -6967,7 +7010,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     tile_probed = active_rows - tile_start;
     tile_misses = 0;
     bool use_two_phase = false;
-    if (compact_->miss_split_skip_tiles > 0) {
+    if (group_limit_stop) {
+      use_two_phase = false;
+    } else if (compact_->miss_split_skip_tiles > 0) {
       --compact_->miss_split_skip_tiles;
     } else {
       use_two_phase = ensure_miss_buf();
@@ -7115,6 +7160,47 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               &compact_->buckets[static_cast<size_t>(compact_hashes_[idx + 8]) &
                                  bmask],
               0, 1);
+        }
+        if (group_limit_stop && !partition_.Partitioned() &&
+            compact_->Size() >= *output_limit_) {
+          uint32_t gid = CompactState::kEmptyBucket;
+          if (compact_->dense_active && ng == 1) {
+            bool in_domain = false;
+            gid = compact_->DenseFind(kvals[0], null_mask, &in_domain);
+          } else {
+            const bool has_arena_str = extra_str_bytes > 0;
+            const uint64_t khash =
+                use_prefetch_i64
+                    ? compact_hashes_[idx]
+                    : (has_arena_str
+                           ? CompactState::MixKeyWithStrings(
+                                 kvals.data(), kstrs.data(), null_mask, ng,
+                                 compact_->key_types.data())
+                           : CompactState::MixKey(kvals.data(), null_mask, ng));
+            const auto* strings = has_arena_str ? kstrs.data() : nullptr;
+            gid = compact_->Locate(kvals.data(), null_mask, khash, strings).gid;
+          }
+          if (gid == CompactState::kEmptyBucket) {
+            if (agg_batch_start < idx) {
+              RETURN_IF_FAIL(apply_aggregates(agg_batch_start, idx));
+            }
+            agg_batch_start = idx + 1;
+            continue;
+          }
+          compact_gids_[idx] = gid;
+          if (!use_varchar_keys && ng == 1) {
+            has_last_i64_key = true;
+            last_i64_key = kvals[0];
+            last_i64_null = null_mask;
+            last_i64_gid = gid;
+          } else if (ng == 2 && extra_str_bytes == 0) {
+            has_last_pair_key = true;
+            last_pair_k0 = kvals[0];
+            last_pair_k1 = kvals[1];
+            last_pair_null = null_mask;
+            last_pair_gid = gid;
+          }
+          continue;
         }
         bool inserted_new = false;
         RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
