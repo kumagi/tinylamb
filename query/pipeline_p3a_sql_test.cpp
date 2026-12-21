@@ -862,6 +862,34 @@ TEST(SetOpTemporalCoercionSqlTest, CoercesStringArmsAndRejectsInvalid) {
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST_F(PipelineP3aSqlTest, MinMaxIndexScanOrdersNativeIntervalsFieldWise) {
+  ExecDdlOrInsert("CREATE TABLE ivt (iv INTERVAL NOT NULL, k INT64);");
+  ExecDdlOrInsert("CREATE INDEX ivt_iv ON ivt (iv);");
+  // Field-wise order puts 40 DAY below 1 MONTH; a 30-day normalization would
+  // invert both MIN and MAX.
+  ExecDdlOrInsert(
+      "INSERT INTO ivt VALUES (INTERVAL 40 DAY, 1), (INTERVAL 1 MONTH, 2);");
+
+  const std::vector<Row> min_idx = MustRun("SELECT MIN(iv) FROM ivt");
+  const std::vector<Row> max_idx = MustRun("SELECT MAX(iv) FROM ivt");
+  // A WHERE filter keeps the ordinary aggregate path as the oracle.
+  const std::vector<Row> min_agg =
+      MustRun("SELECT MIN(iv) FROM ivt WHERE k > 0");
+  const std::vector<Row> max_agg =
+      MustRun("SELECT MAX(iv) FROM ivt WHERE k > 0");
+  const std::string min_plan = ExplainText("EXPLAIN SELECT MIN(iv) FROM ivt");
+  const std::string max_plan = ExplainText("EXPLAIN SELECT MAX(iv) FROM ivt");
+
+  ASSERT_EQ(min_idx.size(), 1U);
+  ASSERT_EQ(max_idx.size(), 1U);
+  EXPECT_NE(min_plan.find("op=minmaxindex"), std::string::npos) << min_plan;
+  EXPECT_NE(max_plan.find("op=minmaxindex"), std::string::npos) << max_plan;
+  EXPECT_EQ(min_idx, min_agg);
+  EXPECT_EQ(max_idx, max_agg);
+  EXPECT_EQ(min_idx[0][0], Value::Interval(IntervalValue{0, 40, 0}));
+  EXPECT_EQ(max_idx[0][0], Value::Interval(IntervalValue{1, 0, 0}));
+}
+
 TEST(RecursiveCteTemporalCoercionSqlTest, CoercesStringTermToTemporalAnchor) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p3a_rcte_" + RandomString()));

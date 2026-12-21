@@ -3880,7 +3880,8 @@ TEST_F(OptimizerTest, NativeTemporalDomainGuardsSelfComparisonsAndMinMaxIndex) {
   for (const auto& [name, vt] : std::vector<std::pair<const char*, ValueType>>{
            {"ts", ValueType::kTimestamp},
            {"dt", ValueType::kDatetime},
-           {"tm", ValueType::kTime}}) {
+           {"tm", ValueType::kTime},
+           {"iv", ValueType::kInterval}}) {
     const std::vector<NamedExpression> items{NamedExpression(
         "m",
         AggregateExpressionExp(AggregationType::kMin,
@@ -3890,10 +3891,6 @@ TEST_F(OptimizerTest, NativeTemporalDomainGuardsSelfComparisonsAndMinMaxIndex) {
     EXPECT_EQ(mm->NodeKind(), PlanKind::kMinMaxIndex);
     EXPECT_EQ(mm->GetSchema().GetColumn(0).Type(), vt);
   }
-  const std::vector<NamedExpression> iv_items{NamedExpression(
-      "m", AggregateExpressionExp(AggregationType::kMin, iv_col))};
-  EXPECT_EQ(OptimizeMinMaxIndex(mm_q, nullptr, iv_items, rctx).GetStatus(),
-            Status::kNotImplemented);
   ASSERT_SUCCESS(ctx.Abort());
 }
 

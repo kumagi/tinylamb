@@ -3959,12 +3959,13 @@ StatusOr<Plan> OptimizeMinMaxIndex(const QueryData& query,
   const int slot = ColOff(agg.Child(), tbl.GetSchema());
   const Column* tc =
       slot >= 0 ? &tbl.GetSchema().GetColumn(ToSz(slot)) : nullptr;
-  // kInterval stays excluded until DecodeMemcomparableValue(tag 7) returns
-  // native ValueType::kInterval instead of legacy tagged kVarChar.
+  // Memcomparable key order matches Value order for every accepted type;
+  // INTERVAL keys (tag 7) are field-wise (months, days, nanos) like
+  // IntervalValue::operator<=> and decode back to native kInterval.
   if (tc == nullptr || !tc->IsNotNull() || tc->IsUnsigned() ||
       (tc->Type() != VT::kDate && tc->Type() != VT::kInt64 &&
        tc->Type() != VT::kTimestamp && tc->Type() != VT::kDatetime &&
-       tc->Type() != VT::kTime)) {
+       tc->Type() != VT::kTime && tc->Type() != VT::kInterval)) {
     return Status::kNotImplemented;
   }
   for (size_t i = 0; i < tbl.IndexCount(); ++i) {
