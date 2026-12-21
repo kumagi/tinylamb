@@ -636,17 +636,17 @@ TEST_F(SqlBugfixRegressionTest, StringTimestampZoneResolvesOffsetAtInstant) {
 TEST_F(SqlBugfixRegressionTest, TimeAndDatetimeZoneResolveOffsetAtInstant) {
   EXPECT_EQ(Query("SELECT TIME(TIMESTAMP '2024-03-10 06:30:00+00', "
                   "'America/New_York')"),
-            (std::vector<std::string>{"\"01:30:00\""}));
+            (std::vector<std::string>{"01:30:00"}));
   EXPECT_EQ(Query("SELECT DATETIME(TIMESTAMP '2024-03-10 06:30:00+00', "
                   "'America/New_York')"),
-            (std::vector<std::string>{"\"2024-03-10 01:30:00\""}));
+            (std::vector<std::string>{"2024-03-10 01:30:00"}));
   // Past the transition both readings agree; keep them pinned too.
   EXPECT_EQ(Query("SELECT TIME(TIMESTAMP '2024-03-10 07:30:00+00', "
                   "'America/New_York')"),
-            (std::vector<std::string>{"\"03:30:00\""}));
+            (std::vector<std::string>{"03:30:00"}));
   EXPECT_EQ(Query("SELECT DATETIME(TIMESTAMP '2024-03-10 07:30:00+00', "
                   "'America/New_York')"),
-            (std::vector<std::string>{"\"2024-03-10 03:30:00\""}));
+            (std::vector<std::string>{"2024-03-10 03:30:00"}));
 }
 
 // T4157: EliminateUnusedOuterJoinsForIdempotentResult read a later ON's

@@ -448,7 +448,7 @@ TEST_F(ExecutorTest, RelationalScalarFunctionsInGroupedQuery) {
   const auto now = RelationalRun(
       *rs_, "SELECT CURRENT_TIMESTAMP() FROM SampleTable GROUP BY key;");
   ASSERT_EQ(now.size(), 4U);
-  EXPECT_EQ(now[0][0].type, ValueType::kVarChar);
+  EXPECT_EQ(now[0][0].type, ValueType::kTimestamp);
   EXPECT_FALSE(now[0][0].IsNull());
 }
 
@@ -605,7 +605,7 @@ TEST_F(ExecutorTest, RelationalScalarSubqueryReturnsNullWhenEmpty) {
 TEST_F(ExecutorTest, RelationalIntervalAndNoFromQueries) {
   const auto interval = RelationalRun(*rs_, "SELECT INTERVAL 3 DAY;");
   ASSERT_EQ(interval.size(), 1U);
-  EXPECT_EQ(interval[0][0], Value("0-0 3 0:0:0").WithInterval());
+  EXPECT_EQ(interval[0][0], Value::Interval({0, 3, 0}));
 
   const auto boolean = RelationalRun(*rs_, "SELECT 1 OR 1;");
   ASSERT_EQ(boolean.size(), 1U);

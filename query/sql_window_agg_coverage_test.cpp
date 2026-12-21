@@ -944,7 +944,14 @@ TEST_F(WindowSqlCov, ApproxQuantilesKeepsDeclaredTextDomains) {
     ASSERT_TRUE(row[1].IsArray());
     EXPECT_EQ(row[0].ArrayElementSqlType(), "STRING");
     EXPECT_EQ(row[1].ArrayElementSqlType(), "TIMESTAMP");
-    EXPECT_EQ(row[0].ArrayElements(), row[1].ArrayElements());
+    const auto& str_elems = row[0].ArrayElements();
+    const auto& ts_elems = row[1].ArrayElements();
+    ASSERT_EQ(str_elems.size(), ts_elems.size());
+    for (size_t i = 0; i < ts_elems.size(); ++i) {
+      EXPECT_EQ(str_elems[i].type, ValueType::kVarChar);
+      EXPECT_EQ(ts_elems[i].type, ValueType::kTimestamp);
+      EXPECT_EQ(ts_elems[i].AsString(), str_elems[i].AsStringView());
+    }
   }
 }
 

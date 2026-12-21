@@ -18,8 +18,10 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -782,37 +784,46 @@ TEST_F(SqlFunctionCoverageTest, CastDateBranches) {
 }
 
 TEST_F(SqlFunctionCoverageTest, CastDatetimeBranches) {
+  auto dt = [](std::string_view s) {
+    return Value::Datetime(*ParseDatetimeText(s));
+  };
   ExpectRow(
       "SELECT CAST('2020-03-14 10:11:12' AS DATETIME), "
       "CAST('2020-03-14T10:11:12' AS DATETIME), "
       "CAST('2020-03-14' AS DATETIME)",
-      Row({Value("2020-03-14 10:11:12"), Value("2020-03-14 10:11:12"),
-           Value("2020-03-14 00:00:00")}));
+      Row({dt("2020-03-14 10:11:12"), dt("2020-03-14 10:11:12"),
+           dt("2020-03-14 00:00:00")}));
   ExpectError("SELECT CAST('garbage' AS DATETIME)");
   ExpectNullScalar("SELECT SAFE_CAST('garbage' AS DATETIME)");
 }
 
 TEST_F(SqlFunctionCoverageTest, CastTimeBranches) {
+  auto tm = [](std::string_view s) {
+    return Value::TimeFromNanos(*ParseTimeText(s));
+  };
   ExpectRow(
       "SELECT CAST('10:11:12' AS TIME), "
       "CAST('2020-03-14 10:11:12' AS TIME)",
-      Row({Value("10:11:12"), Value("10:11:12")}));
+      Row({tm("10:11:12"), tm("10:11:12")}));
   ExpectError("SELECT CAST('2020-03-14' AS TIME)");
   ExpectRow(
       "SELECT CAST('10:11:12.5' AS TIME), CAST('10:11:12.000000001' AS TIME)",
-      Row({Value("10:11:12.500"), Value("10:11:12.000000001")}));
+      Row({tm("10:11:12.500"), tm("10:11:12.000000001")}));
   ExpectError("SELECT CAST('garbage' AS TIME)");
 }
 
 TEST_F(SqlFunctionCoverageTest, CastTimestampBranches) {
+  auto ts = [](std::string_view s) {
+    return Value::Timestamp(*ParseTimestampText(s));
+  };
   // Explicit zone suffixes convert deterministically regardless of the
   // session default time zone.
   ExpectScalar("SELECT CAST('2020-03-14 10:11:12+02' AS TIMESTAMP)",
-               Value("2020-03-14 08:11:12+00"));
+               ts("2020-03-14 08:11:12+00"));
   ExpectScalar("SELECT CAST('2020-03-14 10:11:12Z' AS TIMESTAMP)",
-               Value("2020-03-14 10:11:12+00"));
+               ts("2020-03-14 10:11:12+00"));
   ExpectScalar("SELECT CAST('2020-03-14 10:11:12 UTC' AS TIMESTAMP)",
-               Value("2020-03-14 10:11:12+00"));
+               ts("2020-03-14 10:11:12+00"));
   ExpectError("SELECT CAST('garbage' AS TIMESTAMP)");
 }
 
@@ -822,8 +833,10 @@ TEST_F(SqlFunctionCoverageTest, CivilCastsApplySourceZoneBeforeTakingFields) {
       "CAST('2026-01-02 20:00:00-08' AS TIME), "
       "CAST('2026-01-02 20:00:00-08:00' AS DATE), "
       "CAST('2026-01-02T01:00:00.25+0530' AS DATETIME)",
-      Row({Value("2026-01-01 22:04:05"), Value("04:00:00"),
-           Value::Date("2026-01-03"), Value("2026-01-01 19:30:00.250")}));
+      Row({Value::Datetime(*ParseDatetimeText("2026-01-01 22:04:05")),
+           Value::TimeFromNanos(*ParseTimeText("04:00:00")),
+           Value::Date("2026-01-03"),
+           Value::Datetime(*ParseDatetimeText("2026-01-01 19:30:00.250"))}));
   ExpectScalar("SELECT CAST('2026-01-02 00:30:00 UTC+02' AS DATE)",
                Value::Date("2026-01-01"));
 }
@@ -840,11 +853,12 @@ TEST_F(SqlFunctionCoverageTest, CivilCastsRejectUnparsedSuffixes) {
 
 TEST_F(SqlFunctionCoverageTest, YearOneCastsUseTheSessionZone) {
   ExpectScalar("SELECT CAST('0001-01-01 00:00:00' AS TIMESTAMP)",
-               Value("0001-01-01 00:00:00+00"));
+               Value::Timestamp(*ParseTimestampText("0001-01-01 00:00:00+00")));
   ExpectScalar("SELECT CAST('0001-01-01 07:52:58+00' AS DATETIME)",
-               Value("0001-01-01 07:52:58"));
-  ExpectScalar("SELECT CAST('0001-01-01 00:00:01.5' AS TIMESTAMP)",
-               Value("0001-01-01 00:00:01.500+00"));
+               Value::Datetime(*ParseDatetimeText("0001-01-01 07:52:58")));
+  ExpectScalar(
+      "SELECT CAST('0001-01-01 00:00:01.5' AS TIMESTAMP)",
+      Value::Timestamp(*ParseTimestampText("0001-01-01 00:00:01.500+00")));
 }
 
 TEST_F(SqlFunctionCoverageTest, SafeCastNullsOnError) {
@@ -857,7 +871,7 @@ TEST_F(SqlFunctionCoverageTest, SafeCastNullsOnError) {
 
 TEST_F(SqlFunctionCoverageTest, CastIntervalBranches) {
   ExpectScalar("SELECT CAST('1-2 3 4:5:6' AS INTERVAL)",
-               Value("1-2 3 4:5:6").WithInterval());
+               Value::Interval(IntervalValue::Parse("1-2 3 4:5:6")));
   ExpectNullScalar("SELECT CAST(NULL AS INTERVAL)");
 }
 
@@ -946,12 +960,14 @@ TEST_F(SqlFunctionCoverageTest, BinaryUnsignedMixedBranches) {
 }
 
 TEST_F(SqlFunctionCoverageTest, BinaryIntervalArithmetic) {
-  ExpectScalar("SELECT '0-0 2 0:0:0' * 3", Value("0-0 6 0:0:0").WithInterval());
-  ExpectScalar("SELECT 3 * '0-0 2 0:0:0'", Value("0-0 6 0:0:0").WithInterval());
+  ExpectScalar("SELECT '0-0 2 0:0:0' * 3",
+               Value::Interval(IntervalValue::Parse("0-0 6 0:0:0")));
+  ExpectScalar("SELECT 3 * '0-0 2 0:0:0'",
+               Value::Interval(IntervalValue::Parse("0-0 6 0:0:0")));
   ExpectScalar("SELECT '0-0 2 0:0:0' + '0-0 1 0:0:0'",
-               Value("0-0 3 0:0:0").WithInterval());
+               Value::Interval(IntervalValue::Parse("0-0 3 0:0:0")));
   ExpectScalar("SELECT '0-0 2 0:0:0' - '0-0 1 0:0:0'",
-               Value("0-0 1 0:0:0").WithInterval());
+               Value::Interval(IntervalValue::Parse("0-0 1 0:0:0")));
   ExpectScalar("SELECT '0-0 2 0:0:0' = '0-0 2 0:0:0'", Value(true));
   ExpectScalar("SELECT '0-0 1 0:0:0' < '0-0 2 0:0:0'", Value(true));
 }
@@ -1175,7 +1191,7 @@ TEST_F(SqlFunctionCoverageTest, DateTimeFunctionFamily) {
   // make_interval's second argument is a unit keyword; attribute values must
   // name a real unit now that an unknown unit is a parse error.
   ExpectScalar("SELECT MAKE_INTERVAL(1, 'DAY')",
-               Value("0-0 1 0:0:0").WithInterval());
+               Value::Interval(IntervalValue::Parse("0-0 1 0:0:0")));
   // CURRENT_* depend on the clock: only assert they evaluate to non-NULL.
   const auto now_rows = RunSql(engine_.get(), context_.get(),
                                "SELECT CURRENT_DATE(), CURRENT_DATETIME()");
@@ -1303,29 +1319,30 @@ TEST_F(SqlFunctionCoverageTest, SafePrefixSuppressesErrorsToNull) {
 // T2242: GENERATE_TIMESTAMP_ARRAY — the TIMESTAMP sibling of
 // GENERATE_DATE_ARRAY (epoch-microsecond stepping, canonical "+00" text).
 TEST_F(SqlFunctionCoverageTest, GenerateTimestampArray) {
+  auto ts = [](std::string_view s) {
+    return Value::Timestamp(*ParseTimestampText(s));
+  };
   ExpectScalar(
       "SELECT GENERATE_TIMESTAMP_ARRAY('2016-01-01', '2016-01-03', "
       "INTERVAL 1 DAY)",
-      Value::Array(
-          {Value("2016-01-01 00:00:00+00"), Value("2016-01-02 00:00:00+00"),
-           Value("2016-01-03 00:00:00+00")},
-          "TIMESTAMP"));
+      Value::Array({ts("2016-01-01 00:00:00+00"), ts("2016-01-02 00:00:00+00"),
+                    ts("2016-01-03 00:00:00+00")},
+                   "TIMESTAMP"));
   // Sub-day steps iterate microseconds (fractional seconds rendered).
   ExpectScalar(
       "SELECT GENERATE_TIMESTAMP_ARRAY('2016-01-01 00:00:00.5', "
       "'2016-01-01 00:00:01.5', INTERVAL 500000 MICROSECOND)",
-      Value::Array({Value("2016-01-01 00:00:00.500000+00"),
-                    Value("2016-01-01 00:00:01+00"),
-                    Value("2016-01-01 00:00:01.500000+00")},
-                   "TIMESTAMP"));
+      Value::Array(
+          {ts("2016-01-01 00:00:00.500000+00"), ts("2016-01-01 00:00:01+00"),
+           ts("2016-01-01 00:00:01.500000+00")},
+          "TIMESTAMP"));
   // Descending step walks backwards; a forward step over a reversed range
   // yields the empty array (both like GENERATE_DATE_ARRAY).
   ExpectScalar(
       "SELECT GENERATE_TIMESTAMP_ARRAY('2016-01-02', '2016-01-01', "
       "INTERVAL -1 DAY)",
-      Value::Array(
-          {Value("2016-01-02 00:00:00+00"), Value("2016-01-01 00:00:00+00")},
-          "TIMESTAMP"));
+      Value::Array({ts("2016-01-02 00:00:00+00"), ts("2016-01-01 00:00:00+00")},
+                   "TIMESTAMP"));
   ExpectScalar(
       "SELECT GENERATE_TIMESTAMP_ARRAY('2016-01-03', '2016-01-01', "
       "INTERVAL 1 DAY)",

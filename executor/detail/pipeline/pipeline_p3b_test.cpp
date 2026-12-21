@@ -102,12 +102,16 @@ TEST(PipelineP3bTest, ArrayAggRetainsTemporalDomainsThroughWindowSpill) {
                      {.type = WindowFrameBoundType::kUnboundedPreceding},
                      {.type = WindowFrameBoundType::kCurrentRow}, true);
   const std::vector<NamedExpression> outputs{{"a", call}};
+  const int64_t ts_sec = (ParseDateDays("2024-01-02") * kSecondsPerDay) +
+                         (12 * 3600) + (34 * 60) + 56;
   const std::vector<std::pair<std::string, Value>> cases{
       {"DATE", Value::DateFromDays(1)},
-      {"TIME", Value("12:34:56")},
-      {"DATETIME", Value("2024-01-02 12:34:56")},
-      {"TIMESTAMP", zoned},
-      {"INTERVAL", Value("0-0 0 1:2:3").WithInterval()},
+      {"TIME", Value::TimeFromNanos(((12 * 3600LL) + (34 * 60) + 56) *
+                                    kNanosPerSecond)},
+      {"DATETIME", Value::Datetime({ts_sec, 0, 0})},
+      {"TIMESTAMP", Value::Timestamp({ts_sec, 0, 0})},
+      {"INTERVAL",
+       Value::Interval({0, 0, (3600LL + (2 * 60) + 3) * kNanosPerSecond})},
       {"STRING", zoned}};
   for (const auto& [name, value] : cases) {
     SCOPED_TRACE(name);

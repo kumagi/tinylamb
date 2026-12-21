@@ -20,6 +20,7 @@
 #include "executor/values.hpp"
 #include "expression/expression.hpp"
 #include "expression/window_function_expression.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/sql_engine.hpp"
 #include "type/date.hpp"
 #include "type/row.hpp"
@@ -227,8 +228,9 @@ TEST_F(SqlAuditRegressionTest, DefaultTimeZoneAndTimestampTruncUseUtc) {
       Rows("SELECT TIMESTAMP_TRUNC(TIMESTAMP '2026-05-04 03:04:05+00', DAY), "
            "TIMESTAMP_TRUNC(TIMESTAMP '2026-05-04 03:04:05+00', DAY, "
            "'America/Los_Angeles')"),
-      (std::vector<Row>{Row({Value("2026-05-04 00:00:00+00"),
-                             Value("2026-05-03 07:00:00+00")})}));
+      (std::vector<Row>{Row(
+          {Value::Timestamp(*ParseTimestampText("2026-05-04 00:00:00+00")),
+           Value::Timestamp(*ParseTimestampText("2026-05-03 07:00:00+00"))})}));
   SetDefaultTimeZone("Asia/Tokyo");
   SetDefaultTimeZone("");
   EXPECT_EQ(GetDefaultTimeZone(), "UTC");

@@ -248,9 +248,11 @@ TEST_F(RelationalRegressionTest, StringColumnFiltersCompareTimestampInstants) {
         source.schema);
     ASSERT_EQ(filter.simple.size(), 1U);
     ASSERT_TRUE(filter.simple[0].column_payload);
+    // VARCHAR compares strictly in byte order (' ' < 'T' in rows[0],
+    // '1' > '0' in rows[1]); instant semantics live on native kTimestamp.
     const std::vector<Row> expected = op == BinaryOperation::kEquals
-                                          ? std::vector<Row>{rows[0], rows[2]}
-                                          : std::vector<Row>{rows[1]};
+                                          ? std::vector<Row>{rows[2]}
+                                          : std::vector<Row>{rows[0]};
     std::vector<Row> matched;
     for (const Row& row : rows) {
       if (MatchScanFilter(row, source.schema, filter, nullptr, context, {})) {

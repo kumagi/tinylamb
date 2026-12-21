@@ -874,7 +874,7 @@ TEST_F(RelationalRegressionTest, ExtractDayGroupsTimestampTextByCalendarDay) {
 }
 
 TEST_F(RelationalRegressionTest, DictionaryScalarKeysCountAfterFiltering) {
-  RelationalRun(*rs_, "CREATE TABLE TimeCodeInput(n INT64,s TIMESTAMP)");
+  RelationalRun(*rs_, "CREATE TABLE TimeCodeInput(n INT64,s STRING)");
   {
     auto setup = rs_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,

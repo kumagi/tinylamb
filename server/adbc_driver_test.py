@@ -1,6 +1,6 @@
 # Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
 
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -97,7 +97,11 @@ FROM UNNEST(GENERATE_ARRAY(1, 2300)) AS id;
                 assert cursor.fetch_arrow_table().to_pylist() == [{"count": 2300}]
 
                 cursor.execute("SELECT TIMESTAMP_TRUNC('2000-01-02 03:04:05+00', DAY) AS day")
-                assert cursor.fetch_arrow_table().to_pylist() == [{"day": "2000-01-02 00:00:00+00"}]
+                day_table = cursor.fetch_arrow_table()
+                assert day_table.schema.field("day").type == pa.timestamp("ns", tz="UTC")
+                assert day_table.to_pylist() == [
+                    {"day": datetime(2000, 1, 2, 0, 0, 0, tzinfo=timezone.utc)}
+                ]
 
                 cursor.execute(
                     "SELECT * FROM (SELECT id AS n, label FROM sample WHERE id = 1) AS s")

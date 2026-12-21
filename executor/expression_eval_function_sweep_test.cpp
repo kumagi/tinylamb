@@ -28,6 +28,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -37,6 +38,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/interval_expression.hpp"
@@ -59,6 +61,15 @@ struct Case {
 Value Arr(std::vector<Value> elements, const char* elem_type = "INT64") {
   return Value::Array(std::move(elements), elem_type);
 }
+
+// Native temporal expectation parsed by the canonical text cast; NULL on a
+// parse failure so a bad pin fails loudly instead of matching.
+Value Native(ValueType type, std::string_view text) {
+  StatusOr<Value> v = TryCastScalarText(text, type);
+  return v.HasValue() ? v.MoveValue() : Value();
+}
+Value Ts(std::string_view text) { return Native(ValueType::kTimestamp, text); }
+Value Dt(std::string_view text) { return Native(ValueType::kDatetime, text); }
 
 std::vector<Case> SweepCases() {
   const Value kInt(3);
@@ -772,8 +783,17 @@ TEST_F(RelationalFunctionSweepTest, FixedCivilTimesMatchGeneralParser) {
               Evaluate("timestamp_trunc",
                        {Value(canonical + "00"), Value(std::string(unit)),
                         Value(std::string(zone))});
-          ASSERT_TRUE(fixed.has_value());
-          ASSERT_TRUE(general.has_value());
+          // At the ends of the TIMESTAMP range a non-UTC zone (or WEEK, since
+          // 0001-01-01 is a Monday) can truncate outside it; both spellings
+          // must then fail closed together.
+          const bool range_edge = (std::string_view(zone) != "UTC" ||
+                                   std::string_view(unit) == "week") &&
+                                  (std::string_view(date) == "0001-01-01" ||
+                                   std::string_view(date) == "9999-12-31");
+          if (!range_edge) {
+            ASSERT_TRUE(fixed.has_value());
+          }
+          ASSERT_EQ(fixed.has_value(), general.has_value());
           EXPECT_EQ(fixed, general);
         }
       }
@@ -783,7 +803,7 @@ TEST_F(RelationalFunctionSweepTest, FixedCivilTimesMatchGeneralParser) {
       ASSERT_TRUE(minute.has_value());
       const std::string expected =
           std::string(date).append(" ").append(time, 0, 6).append("00+00");
-      EXPECT_EQ(minute, std::make_optional(Value(std::string(expected))));
+      EXPECT_EQ(minute, std::make_optional(Ts(expected)));
       for (const char* unit : {"year", "month", "day"}) {
         // Bare DATE strings exercise the ten-byte form without a timestamp.
         const auto result = Evaluate(
@@ -831,7 +851,7 @@ TEST_F(RelationalFunctionSweepTest, CivilTimeFractionsLeapSecondsAndErrors) {
     const auto result = Evaluate(
         "timestamp_trunc", {Value(pin.input), Value(pin.unit), Value("UTC")});
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result, std::make_optional(Value(pin.expected)));
+    EXPECT_EQ(result, std::make_optional(Ts(pin.expected)));
   }
   for (const char* text : {"0000-01-01 00:00:00+00", "1900-02-29 00:00:00+00",
                            "2024-13-01 00:00:00+00", "2024-01-32 00:00:00+00",
@@ -845,7 +865,7 @@ TEST_F(RelationalFunctionSweepTest, CivilTimeFractionsLeapSecondsAndErrors) {
   }
   EXPECT_EQ(Evaluate("timestamp_trunc", {Value(" 2024-01-02T03:04:05+00 "),
                                          Value("minute"), Value("UTC")}),
-            std::make_optional(Value("2024-01-02 03:04:00+00")));
+            std::make_optional(Ts("2024-01-02 03:04:00+00")));
   const auto null =
       Evaluate("timestamp_trunc", {Value(), Value("minute"), Value("UTC")});
   ASSERT_TRUE(null.has_value());
@@ -1064,7 +1084,11 @@ TEST_F(RelationalFunctionSweepTest, ExplicitTemporalZonesAreAppliedOnce) {
     ASSIGN_OR_ASSERT_FAIL(
         Value, result,
         relational_detail::TryEvaluate(expr, scope, nullptr, *context_, {}));
-    EXPECT_EQ(result, Value(expected));
+    const std::string_view fn(name);
+    const ValueType type = fn == "datetime" ? ValueType::kDatetime
+                           : fn == "time"   ? ValueType::kTime
+                                            : ValueType::kTimestamp;
+    EXPECT_EQ(result, Native(type, expected));
   };
   for (const std::string marker : {"Z", " UTC", " GMT", " gmt", "+00"}) {
     SCOPED_TRACE(marker);
@@ -1126,7 +1150,7 @@ TEST_F(RelationalFunctionSweepTest, AuditTimestampArithmeticUsesAbsoluteTime) {
         ASSIGN_OR_ASSERT_FAIL(Value, result,
                               relational_detail::TryEvaluate(
                                   expression, scope, nullptr, *context_, {}));
-        EXPECT_EQ(result, Value(subtract ? pin.subtracted : pin.added));
+        EXPECT_EQ(result, Ts(subtract ? pin.subtracted : pin.added));
       }
     }
   }
@@ -1213,20 +1237,20 @@ TEST_F(RelationalFunctionSweepTest, TemporalBucketsFloorBeforeExplicitOrigin) {
       {"date_bucket", Value::Date("2024-02-29"), 1, "quarter",
        Value::Date("2024-03-01"), Value::Date("2023-12-01")},
       {"datetime_bucket", Value("2024-02-29 23:59:59"), 2, "hour",
-       Value("2024-03-01 00:00:00"), Value("2024-02-29 22:00:00")},
+       Value("2024-03-01 00:00:00"), Dt("2024-02-29 22:00:00")},
       {"datetime_bucket", Value("2024-02-29 23:59:59"), 2, "minute",
-       Value("2024-03-01 00:00:00"), Value("2024-02-29 23:58:00")},
+       Value("2024-03-01 00:00:00"), Dt("2024-02-29 23:58:00")},
       {"datetime_bucket", Value("2024-02-29 23:59:59.999999999"), 2,
        "millisecond", Value("2024-03-01 00:00:00"),
-       Value("2024-02-29 23:59:59.998")},
+       Dt("2024-02-29 23:59:59.998")},
       {"datetime_bucket", Value("2024-02-29 23:59:59.999999999"), 2,
        "microsecond", Value("2024-03-01 00:00:00"),
-       Value("2024-02-29 23:59:59.999998")},
+       Dt("2024-02-29 23:59:59.999998")},
       {"datetime_bucket", Value("2024-02-29 23:59:59.999999999"), 2,
        "nanosecond", Value("2024-03-01 00:00:00"),
-       Value("2024-02-29 23:59:59.999999998")},
+       Dt("2024-02-29 23:59:59.999999998")},
       {"timestamp_bucket", Value("2024-03-01 01:15:00+02"), 2, "hour",
-       Value("2024-03-01 00:00:00+00"), Value("2024-02-29 22:00:00+00")},
+       Value("2024-03-01 00:00:00+00"), Ts("2024-02-29 22:00:00+00")},
   };
   const relational_detail::Scope scope{};
 

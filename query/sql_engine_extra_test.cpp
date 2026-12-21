@@ -25,6 +25,7 @@
 #include "executor/executor_base.hpp"
 #include "expression/column_value.hpp"
 #include "expression/statement.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
@@ -2116,12 +2117,16 @@ TEST_F(SqlEngineExtraTest,
       "AT TIME ZONE 'Asia/Tokyo')");
 
   ASSERT_TRUE(jst.HasValue()) << engine_->LastError();
-  EXPECT_EQ(jst.Value().Collect(),
-            (std::vector<Row>{Row({Value("2026-01-02 12:04:05")})}));
+  EXPECT_EQ(
+      jst.Value().Collect(),
+      (std::vector<Row>{
+          Row({Value::Datetime(*ParseDatetimeText("2026-01-02 12:04:05"))})}));
   ASSERT_TRUE(from_col.HasValue()) << engine_->LastError();
-  EXPECT_EQ(from_col.Value().Collect(),
-            (std::vector<Row>{Row({Value("2026-01-02 12:04:05")}),
-                              Row({Value("2026-01-01 22:04:05")})}));
+  EXPECT_EQ(
+      from_col.Value().Collect(),
+      (std::vector<Row>{
+          Row({Value::Datetime(*ParseDatetimeText("2026-01-02 12:04:05"))}),
+          Row({Value::Datetime(*ParseDatetimeText("2026-01-01 22:04:05"))})}));
   ASSERT_TRUE(native_extract.HasValue()) << engine_->LastError();
   EXPECT_EQ(native_extract.Value().Collect(),
             (std::vector<Row>{Row({Value(12)})}));
@@ -2508,7 +2513,8 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ts_distinct[0][0], Value(int64_t{1}));
   EXPECT_EQ(ts_distinct[0][1], Value(int64_t{3}));
   ASSERT_EQ(ts_grouped.size(), 1U);
-  EXPECT_EQ(ts_grouped[0][0], Value("2026-01-01 00:00:00.123456789+00"));
+  EXPECT_EQ(ts_grouped[0][0], Value::Timestamp(*ParseTimestampText(
+                                  "2026-01-01 00:00:00.123456789+00")));
   EXPECT_EQ(ts_grouped[0][1], Value(int64_t{3}));
   ASSERT_EQ(frac_distinct.size(), 1U);
   EXPECT_EQ(frac_distinct[0][0], Value(int64_t{1}));
@@ -2567,19 +2573,22 @@ TEST_F(SqlEngineExtraTest, TimeFunctionsJsonExistsAndUtf8LeftRightSql) {
       "PARSE_TIME('%I:%M:%S %p', '02:23:38 PM'), "
       "PARSE_TIME('%H:%M:%E6S', '15:30:45.123456')");
 
+  const auto tm = [](std::string_view s) {
+    return Value::TimeFromNanos(*ParseTimeText(s));
+  };
   ASSERT_EQ(time_rows.size(), 1U);
-  EXPECT_EQ(time_rows[0][0], Value("01:30:00"));
-  EXPECT_EQ(time_rows[0][1], Value("23:45:00"));
-  EXPECT_EQ(time_rows[0][2], Value("00:00:00.100"));
+  EXPECT_EQ(time_rows[0][0], tm("01:30:00"));
+  EXPECT_EQ(time_rows[0][1], tm("23:45:00"));
+  EXPECT_EQ(time_rows[0][2], tm("00:00:00.100"));
   EXPECT_EQ(time_rows[0][3], Value(int64_t{1}));
   EXPECT_EQ(time_rows[0][4], Value(int64_t{900}));
-  EXPECT_EQ(time_rows[0][5], Value("15:00:00"));
-  EXPECT_EQ(time_rows[0][6], Value("15:30:00"));
-  EXPECT_EQ(time_rows[0][7], Value("15:30:45"));
+  EXPECT_EQ(time_rows[0][5], tm("15:00:00"));
+  EXPECT_EQ(time_rows[0][6], tm("15:30:00"));
+  EXPECT_EQ(time_rows[0][7], tm("15:30:45"));
   EXPECT_EQ(time_rows[0][8], Value("15:30"));
   EXPECT_EQ(time_rows[0][9], Value("15:30:05.123"));
-  EXPECT_EQ(time_rows[0][10], Value("14:23:38"));
-  EXPECT_EQ(time_rows[0][11], Value("15:30:45.123456"));
+  EXPECT_EQ(time_rows[0][10], tm("14:23:38"));
+  EXPECT_EQ(time_rows[0][11], tm("15:30:45.123456"));
 
   const std::vector<Row> col_rows =
       RunSql(engine_.get(), context_.get(),
@@ -2591,15 +2600,15 @@ TEST_F(SqlEngineExtraTest, TimeFunctionsJsonExistsAndUtf8LeftRightSql) {
              "FROM t_time_fn ORDER BY id");
 
   ASSERT_EQ(col_rows.size(), 2U);
-  EXPECT_EQ(col_rows[0][1], Value("01:30:00"));
+  EXPECT_EQ(col_rows[0][1], tm("01:30:00"));
   EXPECT_EQ(col_rows[0][2], Value(int64_t{11}));
-  EXPECT_EQ(col_rows[0][3], Value("23:30:00"));
+  EXPECT_EQ(col_rows[0][3], tm("23:30:00"));
   EXPECT_EQ(col_rows[0][4], Value(true));
   EXPECT_EQ(col_rows[0][5], Value(true));
   EXPECT_EQ(col_rows[0][6], Value(false));
-  EXPECT_EQ(col_rows[1][1], Value("23:15:30.500"));
+  EXPECT_EQ(col_rows[1][1], tm("23:15:30.500"));
   EXPECT_EQ(col_rows[1][2], Value(int64_t{-12}));
-  EXPECT_EQ(col_rows[1][3], Value("00:15:00"));
+  EXPECT_EQ(col_rows[1][3], tm("00:15:00"));
   EXPECT_EQ(col_rows[1][4], Value(false));
   EXPECT_EQ(col_rows[1][5], Value(true));
   EXPECT_EQ(col_rows[1][6], Value(false));

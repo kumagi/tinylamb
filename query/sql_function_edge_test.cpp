@@ -190,7 +190,7 @@ TEST_F(SqlFunctionEdgeTest, PinnedScalarTable) {
       {"SELECT FORMAT('%t', TIMESTAMP '2026-01-02 03:04:05+00')",
        R"("2026-01-02 03:04:05+00")"},
       {"SELECT FORMAT('%t', DATETIME '2026-01-02T03:04:05')",
-       R"("2026-01-02T03:04:05")"},
+       R"("2026-01-02 03:04:05")"},
       {"SELECT ABS(NULL)", "NULL"},
       {"SELECT SIGN(NULL)", "NULL"},
       {"SELECT CEIL(NULL)", "NULL"},
@@ -432,13 +432,13 @@ TEST_F(SqlFunctionEdgeTest, PinnedScalarTable) {
       {"SELECT PARSE_DATE('%d/%m/%Y', '02/01/2026')", "2026-01-02"},
       // T2241: PARSE_DATETIME renders the canonical zone-less DATETIME text.
       {"SELECT PARSE_DATETIME('%Y-%m-%dT%H:%M:%S', '2026-01-02T03:04:05')",
-       R"sql("2026-01-02 03:04:05")sql"},
+       "2026-01-02 03:04:05"},
       {"SELECT PARSE_DATETIME('%Y-%m-%d %H:%M', '2026-01-02 03:04')",
-       R"sql("2026-01-02 03:04:00")sql"},
+       "2026-01-02 03:04:00"},
       // Unspecified time fields default to 00:00:00 (BigQuery contract),
       // and NULL inputs propagate NULL like the PARSE_DATE family.
       {"SELECT PARSE_DATETIME('%Y-%m-%d', '2026-05-01')",
-       R"sql("2026-05-01 00:00:00")sql"},
+       "2026-05-01 00:00:00"},
       {"SELECT PARSE_DATETIME(NULL, '2026-05-01') IS NULL", "1"},
       {"SELECT PARSE_DATETIME('%Y-%m-%d', NULL) IS NULL", "1"},
       {"SELECT FORMAT_DATETIME('%Y-%m-%dT%H:%M:%S', DATETIME "
@@ -460,13 +460,13 @@ TEST_F(SqlFunctionEdgeTest, PinnedScalarTable) {
        "'America/Los_Angeles')",
        R"sql("1945-03-15 05:00:00-07")sql"},
       {"SELECT PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S', '2026-01-02 03:04:05')",
-       R"sql("2026-01-02 03:04:05+00")sql"},
+       "2026-01-02 03:04:05+00"},
       {"SELECT PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S %z', '2026-01-02 03:04:05 "
        "+0530')",
-       R"sql("2026-01-01 21:34:05+00")sql"},
+       "2026-01-01 21:34:05+00"},
       {"SELECT PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S %Z', '2026-01-02 03:04:05 "
        "UTC')",
-       R"sql("2026-01-02 03:04:05+00")sql"},
+       "2026-01-02 03:04:05+00"},
       {"SELECT TIMESTAMP '2026-01-02 03:04:05.123456789+00'",
        "2026-01-02 03:04:05.123456789+00"},
       {"SELECT TIMESTAMP '2026-01-02 03:04:05+05:30'",
@@ -492,9 +492,9 @@ TEST_F(SqlFunctionEdgeTest, PinnedScalarTable) {
       {"SELECT EXTRACT(DATE FROM TIMESTAMP '2026-01-02 03:04:05+00')",
        "2026-01-02"},
       {"SELECT EXTRACT(DATETIME FROM TIMESTAMP '2026-01-02 03:04:05+00')",
-       R"sql("2026-01-02 03:04:05")sql"},
+       "2026-01-02 03:04:05"},
       {"SELECT EXTRACT(TIME FROM TIMESTAMP '2026-01-02 03:04:05+00')",
-       R"sql("03:04:05")sql"},
+       "03:04:05"},
       {"SELECT EXTRACT(YEAR FROM TIMESTAMP '2026-01-02 03:04:05+00')", "2026"},
       {"SELECT EXTRACT(NANOSECOND FROM DATETIME "
        "'2026-01-02T03:04:05.123456789')",
@@ -504,13 +504,13 @@ TEST_F(SqlFunctionEdgeTest, PinnedScalarTable) {
       {"SELECT DATE_TRUNC(DATE '2026-05-04', WEEK)", "2026-05-03"},
       {"SELECT DATE_TRUNC(DATE '2026-05-04', QUARTER)", "2026-04-01"},
       {"SELECT DATETIME_TRUNC(DATETIME '2026-05-04T03:04:05', HOUR)",
-       R"sql("2026-05-04 03:00:00")sql"},
+       "2026-05-04 03:00:00"},
       {"SELECT DATETIME_TRUNC(DATETIME '2026-05-04T03:04:05', DAY)",
-       R"sql("2026-05-04 00:00:00")sql"},
+       "2026-05-04 00:00:00"},
       {"SELECT DATETIME_TRUNC(DATETIME '2026-05-04T03:04:05', MINUTE)",
-       R"sql("2026-05-04 03:04:00")sql"},
+       "2026-05-04 03:04:00"},
       {"SELECT TIMESTAMP_TRUNC(TIMESTAMP '2026-05-04 03:04:05+00', HOUR)",
-       R"sql("2026-05-04 03:00:00+00")sql"},
+       "2026-05-04 03:00:00+00"},
       {"SELECT LAST_DAY(DATE '2026-02-05')", "2026-02-28"},
       {"SELECT LAST_DAY(DATE '2026-02-05', MONTH)", "2026-02-28"},
       {"SELECT LAST_DAY(DATE '2024-02-05', YEAR)", "2024-12-31"},
@@ -520,10 +520,9 @@ TEST_F(SqlFunctionEdgeTest, PinnedScalarTable) {
       {"SELECT DATE(DATETIME '2026-01-02T03:04:05')", "2026-01-02"},
       {"SELECT DATE(TIMESTAMP '2026-01-02 03:04:05+00')", "2026-01-02"},
       {"SELECT DATE('2026-01-02')", "2026-01-02"},
-      {"SELECT DATETIME(2026, 1, 2, 3, 4, 5)",
-       R"sql("2026-01-02 03:04:05")sql"},
-      {"SELECT TIME(3, 4, 5)", R"sql("03:04:05")sql"},
-      {"SELECT TIME(DATETIME '2026-01-02T03:04:05')", R"sql("03:04:05")sql"},
+      {"SELECT DATETIME(2026, 1, 2, 3, 4, 5)", "2026-01-02 03:04:05"},
+      {"SELECT TIME(3, 4, 5)", "03:04:05"},
+      {"SELECT TIME(DATETIME '2026-01-02T03:04:05')", "03:04:05"},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.sql);
@@ -707,6 +706,10 @@ TEST_F(SqlFunctionEdgeTest, ErrorTable) {
       // A non-numeric interval amount is a GoogleSQL error (it used to
       // saturate to a zero interval).
       "SELECT DATE '2026-01-02' + INTERVAL 'foo' DAY",
+      // STRING + INTERVAL is rejected as a type mismatch once INTERVAL is
+      // native (previously in DeviationSweep).
+      "SELECT '2026-01-02' + INTERVAL 5 DAY",
+      "SELECT 'x' + INTERVAL 5 DAY",
   };
   for (const auto& sql : cases) {
     SCOPED_TRACE(sql);
@@ -721,8 +724,6 @@ TEST_F(SqlFunctionEdgeTest, DeviationSweep) {
   const std::vector<std::string> cases = {
       "SELECT CHR(0)",
       "SELECT SUBSTR('abcdef', 0, 3)",
-      "SELECT '2026-01-02' + INTERVAL 5 DAY",
-      "SELECT 'x' + INTERVAL 5 DAY",
   };
   for (const auto& sql : cases) {
     SCOPED_TRACE(sql);

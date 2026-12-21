@@ -21,6 +21,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
@@ -538,9 +539,11 @@ TEST_F(SqlScalarCoverageTest, TimestampFunctionHonorsTrailingTimeZone) {
   const Value fn_tokyo =
       Scalar("SELECT TIMESTAMP('2026-01-01 09:00:00 Asia/Tokyo')");
 
-  EXPECT_EQ(fn_ny, Value(std::string("2026-01-01 05:00:00+00")));
+  EXPECT_EQ(fn_ny,
+            Value::Timestamp(*ParseTimestampText("2026-01-01 05:00:00+00")));
   EXPECT_EQ(fn_ny, cast_ny);
-  EXPECT_EQ(fn_tokyo, Value(std::string("2026-01-01 00:00:00+00")));
+  EXPECT_EQ(fn_tokyo,
+            Value::Timestamp(*ParseTimestampText("2026-01-01 00:00:00+00")));
 
   StatusOr<Executor> bad = engine_->Prepare(
       *context_, "SELECT TIMESTAMP('2026-01-01 00:00:00 zzz')");

@@ -25,6 +25,7 @@
 #include "executor/executor_base.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
@@ -482,18 +483,22 @@ TEST_F(ExpressionEvalSqlTest, JsonPathNavigation) {
 
 TEST_F(ExpressionEvalSqlTest, CivilTimeTextParsing) {
   ExpectScalar("SELECT CAST('2026-01-02T03:04:05' AS DATETIME)",
-               Value("2026-01-02 03:04:05"));
-  ExpectScalar("SELECT CAST('2026-01-02 03:04:05.123456' AS DATETIME)",
-               Value("2026-01-02 03:04:05.123456"));
-  ExpectScalar("SELECT CAST('03:04:05' AS TIME)", Value("03:04:05"));
-  ExpectScalar("SELECT CAST('03:04:05.25' AS TIME)", Value("03:04:05.250"));
+               Value::Datetime(*ParseDatetimeText("2026-01-02 03:04:05")));
+  ExpectScalar(
+      "SELECT CAST('2026-01-02 03:04:05.123456' AS DATETIME)",
+      Value::Datetime(*ParseDatetimeText("2026-01-02 03:04:05.123456")));
+  ExpectScalar("SELECT CAST('03:04:05' AS TIME)",
+               Value::TimeFromNanos(*ParseTimeText("03:04:05")));
+  ExpectScalar("SELECT CAST('03:04:05.25' AS TIME)",
+               Value::TimeFromNanos(*ParseTimeText("03:04:05.250")));
   ExpectScalar(
       "SELECT CAST('2026-01-02T03:04:05.123456789+09:00' AS TIMESTAMP)",
-      Value("2026-01-01 18:04:05.123456789+00"));
+      Value::Timestamp(
+          *ParseTimestampText("2026-01-01 18:04:05.123456789+00")));
   ExpectScalar("SELECT CAST('2026-01-02T03:04:05-05:30' AS TIMESTAMP)",
-               Value("2026-01-02 08:34:05+00"));
+               Value::Timestamp(*ParseTimestampText("2026-01-02 08:34:05+00")));
   ExpectScalar("SELECT CAST('2026-01-02T03:04:05Z' AS TIMESTAMP)",
-               Value("2026-01-02 03:04:05+00"));
+               Value::Timestamp(*ParseTimestampText("2026-01-02 03:04:05+00")));
   ExpectError("SELECT CAST('not-a-time' AS DATETIME)");
   ExpectError("SELECT CAST('25:00:00' AS TIME)");
 }

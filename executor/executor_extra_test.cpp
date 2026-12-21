@@ -1625,7 +1625,8 @@ TEST(ExecutorExtraTest, SelectionSimdStringHandlesTimestampTextSemantics) {
       Row({Value("2024-01-01T10:00:00+09:00"), Value("2024-01-01T01:00:00Z")}),
       Row({Value("2024-01-01T10:00:00+09:00"), Value("2024-01-01T02:00:00Z")})};
 
-  // Const comparison: 10:00+09 == 01:00Z in instant order, not byte order.
+  // VARCHAR compares strictly in byte order (instant semantics live on native
+  // kTimestamp): "10:00+09:00" != "01:00Z" and '1' > '0'.
   {
     auto src = std::make_shared<ConstantExecutor>(rows);
     Expression pred =
@@ -1633,21 +1634,39 @@ TEST(ExecutorExtraTest, SelectionSimdStringHandlesTimestampTextSemantics) {
                             ConstantValueExp(Value("2024-01-01T01:00:00Z")));
     Selection sel(pred, schema, std::move(src));
     DataChunk out;
+    ASSERT_EQ(sel.NextBatch(&out), 0U);
+    EXPECT_EQ(sel.GetStatus(), Status::kSuccess);
+  }
+  {
+    auto src = std::make_shared<ConstantExecutor>(rows);
+    Expression pred = BinaryExpressionExp(
+        ColumnValueExp("a"), BinaryOperation::kEquals,
+        ConstantValueExp(Value("2024-01-01T10:00:00+09:00")));
+    Selection sel(pred, schema, std::move(src));
+    DataChunk out;
     ASSERT_EQ(sel.NextBatch(&out), 2U);
     EXPECT_EQ(sel.GetStatus(), Status::kSuccess);
   }
 
-  // Col-col comparison: 10:00+09 == 01:00Z for row 0, and 10:00+09 < 02:00Z for
-  // row 1 (byte order would invert the '<').
+  // Col-col comparison: in byte order both rows have a > b ('1' > '0').
   {
     auto src = std::make_shared<ConstantExecutor>(rows);
     Expression pred = BinaryExpressionExp(
         ColumnValueExp("a"), BinaryOperation::kLessThan, ColumnValueExp("b"));
     Selection sel(pred, schema, std::move(src));
     DataChunk out;
-    ASSERT_EQ(sel.NextBatch(&out), 1U);
+    ASSERT_EQ(sel.NextBatch(&out), 0U);
     EXPECT_EQ(sel.GetStatus(), Status::kSuccess);
-    EXPECT_EQ(out.RowAt(0)[1], Value("2024-01-01T02:00:00Z"));
+  }
+  {
+    auto src = std::make_shared<ConstantExecutor>(rows);
+    Expression pred =
+        BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                            ColumnValueExp("b"));
+    Selection sel(pred, schema, std::move(src));
+    DataChunk out;
+    ASSERT_EQ(sel.NextBatch(&out), 2U);
+    EXPECT_EQ(sel.GetStatus(), Status::kSuccess);
   }
 }
 
