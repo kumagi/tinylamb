@@ -2273,6 +2273,26 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
   struct PredMap {
     std::unordered_map<std::string, Expression> predicates;
     std::unordered_map<size_t, Interval> ranges;
+    enum class Relation { kUnknown, kImplied, kDisjoint };
+    Relation Constrain(const Schema& schema, const Expression& c,
+                       const PredMap* prior = nullptr) {
+      auto b = ExtractInt64Bound(c);
+      if (!b || b->type != ValueType::kInt64) return Relation::kUnknown;
+      const auto slot = high_detail::ResolveColumnOffset(schema, b->column);
+      if (!slot || !b->Matches(schema.GetColumn(*slot)) ||
+          schema.GetColumn(*slot).IsBool())
+        return Relation::kUnknown;
+      ranges[*slot].Intersect(*b);
+      if (!prior) return Relation::kUnknown;
+      auto it = prior->ranges.find(*slot);
+      if (it == prior->ranges.end()) return Relation::kUnknown;
+      const auto& r = it->second;
+      if (b->lower ? r.lo >= b->value : r.hi <= b->value)
+        return Relation::kImplied;
+      if (b->lower ? r.hi < b->value : r.lo > b->value)
+        return Relation::kDisjoint;
+      return Relation::kUnknown;
+    }
   };
   std::vector<PredMap> guaranteed(nodes_.size());
 
@@ -2291,6 +2311,19 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
     nodes_[i].unproven_conjunct = false;
     PredMap& cur = guaranteed[i];
     switch (n.op) {
+      case HighOp::kIndexScan:
+      case HighOp::kIndexOnlyScan: {
+        // Both the index cursor and the stale-index fallback apply WHERE.
+        // Endpoints and estimates alone say nothing about emitted rows.
+        const auto& scan = n.Scan();
+        if (!scan || !scan->where || scan->lock_rows || scan->projection ||
+            !scan->select.empty() || scan->schema != n.schema)
+          break;
+        for (const auto& c : SplitConjuncts(scan->where)) {
+          if (ReusableSlotExpr(c, n.schema)) cur.Constrain(n.schema, c);
+        }
+        break;
+      }
       case HighOp::kFilter: {
         if (n.inputs.empty()) {
           break;
@@ -2308,7 +2341,6 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
         kept.reserve(conjuncts.size());
         // Only rows that passed an earlier WHERE prove non-NULL. Never
         // assume that a sibling conjunct was TRUE (NULL AND error).
-        const auto& ranges = guaranteed[src].ranges;
         bool dropped_any = false, contradiction = false;
         for (const Expression& c : conjuncts) {
           if (!c) {
@@ -2322,23 +2354,12 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
             continue;
           }
           if (fact == Fact::kNew && !n.predicate_enforced) {
-            if (auto b = ExtractInt64Bound(c);
-                b && b->type == ValueType::kInt64) {
-              const auto slot =
-                  high_detail::ResolveColumnOffset(n.schema, b->column);
-              if (slot && b->Matches(n.schema.GetColumn(*slot)) &&
-                  !n.schema.GetColumn(*slot).IsBool()) {
-                cur.ranges[*slot].Intersect(*b);
-                if (auto prior = ranges.find(*slot); prior != ranges.end()) {
-                  const auto& r = prior->second;
-                  if (b->lower ? r.lo >= b->value : r.hi <= b->value) {
-                    dropped_any = true;
-                    continue;
-                  }
-                  contradiction |= b->lower ? r.hi < b->value : r.lo > b->value;
-                }
-              }
+            const auto relation = cur.Constrain(n.schema, c, &guaranteed[src]);
+            if (relation == PredMap::Relation::kImplied) {
+              dropped_any = true;
+              continue;
             }
+            contradiction |= relation == PredMap::Relation::kDisjoint;
           }
           kept.push_back(c);
         }

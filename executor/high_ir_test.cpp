@@ -39,9 +39,12 @@
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
+#include "index/index_schema.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/index_only_scan_plan.hpp"
+#include "plan/index_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/product_plan.hpp"
@@ -8724,6 +8727,64 @@ TEST(HighProgramTest, OnlyAcceptedIntegerBoundsCanEliminateLaterFilters) {
     const auto high = ImportHigh(select(positive, predicate));
     ASSERT_SUCCESS(high.GetStatus());
     EXPECT_FALSE(high.Instructions().back().reduced_filter);
+  }
+}
+
+TEST(HighProgramTest, OnlyEnforcedIndexPredicatesEstablishRanges) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scan_range_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, t, db->CreateTable(w, schema));
+    for (int k : {-1, 0, 1, 2})
+      ASSERT_TRUE(t.Insert(w.txn_, Row({Value(k)})).HasValue());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto w = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "t", IndexSchema("idx", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(ctx, "t"));
+  const auto stats = TableStatistics(schema).ScaleToRows(4);
+  auto bound = [](int limit) {
+    return BinaryExpressionExp(ColumnValueExp("t.k"),
+                               BinaryOperation::kGreaterThan,
+                               ConstantValueExp(Value(limit)));
+  };
+  for (bool covering : {false, true}) {
+    SCOPED_TRACE(covering);
+    for (bool enforced : {false, true}) {
+      SCOPED_TRACE(enforced);
+      Expression where = enforced ? bound(0) : nullptr;
+      std::vector<Value> empty;
+      Plan scan;
+      if (covering)
+        scan = std::make_shared<IndexOnlyScanPlan>(t, t.GetIndex(0), stats,
+                                                   empty, empty, true, where);
+      else
+        scan = std::make_shared<IndexScanPlan>(t, t.GetIndex(0), stats, empty,
+                                               empty, true, where);
+      Plan selected = std::make_shared<SelectionPlan>(scan, bound(-1), stats);
+      const auto high = ImportHigh(selected);
+      ASSERT_SUCCESS(high.GetStatus());
+      EXPECT_EQ(high.Instructions().back().predicate_enforced, enforced);
+      ASSIGN_OR_ASSERT_FAIL(
+          Executor, exec, PipelineLowering::LowerToExecutor(selected, ctx, {}));
+      DataChunk out;
+      size_t rows = 0;
+      while (exec->NextBatch(&out)) {
+        for (size_t i = 0; i < out.Size(); ++i)
+          EXPECT_EQ(out.RowAt(i)[0],
+                    Value(static_cast<int>(rows++) + (enforced ? 1 : 0)));
+      }
+      ASSERT_SUCCESS(exec->GetStatus());
+      EXPECT_EQ(rows, enforced ? 2U : 3U);
+    }
   }
 }
 
