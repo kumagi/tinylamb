@@ -24,6 +24,8 @@
 #include "expression/statement.hpp"
 #include "plan/distribution.hpp"
 #include "plan/ir/column_id.hpp"
+#include "plan/join_order/cdc.hpp"
+#include "plan/join_order/dphyp.hpp"
 #include "plan/plan.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -433,6 +435,33 @@ class Memo {
     const auto found = relation_rows_.find(relation);
     return found == relation_rows_.end() ? 1.0 : found->second;
   }
+  void SetJoinCardinalityCallback(join_order::JoinCardinalityFn fn) {
+    join_cardinality_fn_ = std::move(fn);
+  }
+  [[nodiscard]] const join_order::JoinCardinalityFn& JoinCardinalityCallback()
+      const noexcept {
+    return join_cardinality_fn_;
+  }
+  // Builds an initial binary CdcNode tree from `root` and runs bottom-up CD-C
+  // (SES/TES + edge-local RelConflictRules). Uses
+  // ExpressionRejectsNullsOnRelations when `rejects_null` is empty.
+  [[nodiscard]] std::optional<std::vector<join_order::CdcEdge>>
+  GenerateCdcForRoot(
+      GroupId root, const std::vector<std::string>& scope_rels = {},
+      const join_order::NullRejectPredicate& rejects_null = {}) const;
+  // Builds a RelHyperGraph from real Memo::RelationRows, multi-relation
+  // conjuncts, PK/UNIQUE edge selectivity estimates, EC deduplication, and
+  // optional edge-local CD-C conflict rules.
+  [[nodiscard]] join_order::RelHyperGraph BuildRelHyperGraph(
+      const std::vector<std::string>& rels,
+      const std::vector<join_order::CdcEdge>* cdc_edges = nullptr) const;
+  // Solves join order via the single adaptive RelDpHypSolver (exact uint64
+  // DPhyp -> IKKBZ+LinDP or CD-C GOO for N > 64 / truncation / non-inner /
+  // hyperedges) with real base_rows, cardinality callback, and deadline check.
+  [[nodiscard]] join_order::RelDpHypResult SolveJoinOrder(
+      const std::vector<std::string>& rels,
+      size_t max_pairs = join_order::DpHypOptions::kDefaultMaxPairs,
+      const std::vector<join_order::CdcEdge>* cdc_edges = nullptr) const;
 
   [[nodiscard]] const std::vector<plan_ir::RelBitSet>& ConjunctBits() const {
     return conjunct_bits_;
@@ -540,6 +569,7 @@ class Memo {
   std::unordered_set<std::string> proven_one_to_one_;
   bool has_snapshot_proof_{false};
   std::unordered_map<std::string, double> relation_rows_;
+  join_order::JoinCardinalityFn join_cardinality_fn_{};
   std::vector<uint8_t> join_enumerated_;
   const size_t expression_cap_;
   size_t max_memo_groups_{0};
