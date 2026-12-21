@@ -26,6 +26,7 @@ class LambStageArena;
 class ExactF64Sum;
 class DataChunk;
 class Schema;
+struct StageInputGuards;
 struct StageProgram;
 
 // Physical column encoding consumed directly in-register by
@@ -142,15 +143,20 @@ class JitInt64Kernels {
   static std::optional<JitInt64Kernels> CompilePackedSelection(
       const LambScalar& predicate, std::span<const JitPackedLayout> layouts,
       std::span<const uint8_t> input_columns);
+  // Optional `guards` (ZoneMap / NOT NULL / bool_canonical, single-frame
+  // only) enables E2b guarded `unchecked` / `date_clamp_redundant` lowering;
+  // callers MUST ensure runtime batches satisfy `guards` before invoking.
   static std::optional<JitInt64Kernels> CompileStage(
       const LambScalar& program, const LambScalar* filter = nullptr,
       LambScalar::DecimalInputs decimal_inputs = {},
-      const StageProgram* stage = nullptr);
+      const StageProgram* stage = nullptr,
+      const StageInputGuards* guards = nullptr);
   static std::optional<JitInt64Kernels> CompileStage(
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
       LambScalar::DecimalInputs decimal_inputs = {},
-      const StageProgram* stage = nullptr);
+      const StageProgram* stage = nullptr,
+      const StageInputGuards* guards = nullptr);
   // Non-compiling, non-blocking cache-hit lookups (R4b). Return a pinned
   // handle and refresh LRU only if a matching kernel is already resident;
   // never start or wait on LLVM compilation.

@@ -53,6 +53,7 @@
 #include "expression/repeated_text.hpp"
 #include "expression/replaced_text.hpp"
 #include "expression/reversed_text.hpp"
+#include "expression/stage_opt.hpp"
 #include "expression/stage_program.hpp"
 #include "expression/text_encoding.hpp"
 #include "type/date.hpp"
@@ -1366,15 +1367,13 @@ struct JitInt64Kernels::Impl {
   using FusedSumFn = uint64_t (*)(const LambScalar::Input*, const int64_t*,
                                   uint64_t, const LambScalar::Input*,
                                   const int64_t*, ExactF64Sum*, int32_t);
-  static OptK Compile(span<const LambScalar* const> programs,
-                      const LambScalar* filter,
-                      span<const JitPackedLayout> layouts,
-                      span<const uint8_t> input_columns,
-                      LambScalar::Columns columns = {},
-                      LambScalar::DecimalInputs decimal_inputs = {},
-                      bool compile_on_miss = true,
-                      const StageProgram* stage = nullptr,
-                      bool fused_sum_double = false);
+  static OptK Compile(
+      span<const LambScalar* const> programs, const LambScalar* filter,
+      span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
+      LambScalar::Columns columns = {},
+      LambScalar::DecimalInputs decimal_inputs = {},
+      bool compile_on_miss = true, const StageProgram* stage = nullptr,
+      bool fused_sum_double = false, const StageInputGuards* guards = nullptr);
   vector<LambScalar::Dominance::Alias> aliases;
   StageFn stage{};
   PackedFn packed_selection{};
@@ -1494,7 +1493,8 @@ class CodegenBuilder {
                  const LambScalar::Dominance& links,
                  LambScalar::DecimalInputs decimal_inputs,
                  const StageProgram& stage_ir, unsigned simd_width = 0,
-                 bool fused_sum_double = false);
+                 bool fused_sum_double = false, bool use_opt_facts = true,
+                 const StageInputGuards* guards = nullptr);
 
  private:
   // Specialize outside the loop. Each emitted branch ends in a return.
@@ -1563,17 +1563,20 @@ OptK JitInt64Kernels::CompileSelection(
 OptK JitInt64Kernels::CompileStage(const LambScalar& program,
                                    const LambScalar* filter,
                                    LambScalar::DecimalInputs decimal_inputs,
-                                   const StageProgram* stage) {
+                                   const StageProgram* stage,
+                                   const StageInputGuards* guards) {
   const LambScalar* programs[] = {&program};
-  return CompileStage(programs, filter, {}, decimal_inputs, stage);
+  return CompileStage(programs, filter, {}, decimal_inputs, stage, guards);
 }
 OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
                                    const LambScalar* filter,
                                    LambScalar::Columns columns,
                                    LambScalar::DecimalInputs decimal_inputs,
-                                   const StageProgram* stage) {
+                                   const StageProgram* stage,
+                                   const StageInputGuards* guards) {
   return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs,
-                       /*compile_on_miss=*/true, stage);
+                       /*compile_on_miss=*/true, stage,
+                       /*fused_sum_double=*/false, guards);
 }
 namespace {
 bool ValidatePackedSelection(const LambScalar& predicate,
@@ -1748,7 +1751,8 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const>,
                                     span<const JitPackedLayout>,
                                     span<const uint8_t>, LambScalar::Columns,
                                     LambScalar::DecimalInputs, bool,
-                                    const StageProgram*, bool) {
+                                    const StageProgram*, bool,
+                                    const StageInputGuards*) {
   return std::nullopt;
 }
 #else
@@ -1756,7 +1760,8 @@ OptK JitInt64Kernels::Impl::Compile(
     span<const LambScalar* const> programs, const LambScalar* filter,
     span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
     LambScalar::Columns columns, LambScalar::DecimalInputs decimal_inputs,
-    bool compile_on_miss, const StageProgram* stage, bool fused_sum_double) {
+    bool compile_on_miss, const StageProgram* stage, bool fused_sum_double,
+    const StageInputGuards* guards) {
   if ((!filter && programs.empty()) ||
       (filter && (!filter->outputs.empty() || !filter->Valid() ||
                   !filter->IsPredicate())))
@@ -1860,6 +1865,25 @@ OptK JitInt64Kernels::Impl::Compile(
     needs_arena |= program->NeedsArena();
     append(program);
   }
+  const bool use_opt_facts = tier != jit_detail::JitCompileTier::kTierD;
+  const bool single_frame = (filter != nullptr && programs.empty()) ||
+                            (filter == nullptr && programs.size() == 1);
+  if (guards != nullptr && !single_frame) return std::nullopt;
+  key.push_back(static_cast<char>(use_opt_facts && guards != nullptr));
+  if (use_opt_facts && guards != nullptr) {
+    // Key strictly on the derived fact bits (never raw ZoneMap* pointers) so
+    // guarded kernels never alias unguarded or differently-guarded entries.
+    const LambScalar& gp = filter ? *filter : *programs[0];
+    const auto opt =
+        AnalyzeLambScalar(gp, {.root_true_only = filter != nullptr}, *guards);
+    for (const auto& f : opt.facts) {
+      const uint8_t bits =
+          (f.unchecked != FactStrength::kNone ? 1U : 0U) |
+          (f.date_range_check_free != FactStrength::kNone ? 2U : 0U) |
+          (f.date_clamp_redundant != FactStrength::kNone ? 4U : 0U);
+      key.push_back(static_cast<char>(bits));
+    }
+  }
   key.push_back(static_cast<char>(stage_ir->CanSinkErrors()));
   const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
@@ -1962,9 +1986,9 @@ OptK JitInt64Kernels::Impl::Compile(
         const auto sym = fused_sum_double ? "tinylamb_fused_sum_double"
                                           : "tinylamb_scalar_stage";
         IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(programs, filter, layouts, input_columns,
-                                       links, decimal_inputs, *stage_ir,
-                                       simd_width, fused_sum_double);
+        CodegenBuilder(unit).EmitStage(
+            programs, filter, layouts, input_columns, links, decimal_inputs,
+            *stage_ir, simd_width, fused_sum_double, use_opt_facts, guards);
         auto jit = unit.Compile(sym, tier);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
@@ -4090,14 +4114,13 @@ void EmitK5bWindow3Commit(IrUnit& u, LFn* fn, Val* dst, Val* w0_i64,
   SetIP(u, done_bb);
 }
 
-void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
-                               const LambScalar* filter,
-                               span<const JitPackedLayout> layouts,
-                               span<const uint8_t> input_columns,
-                               const LambScalar::Dominance& links,
-                               LambScalar::DecimalInputs decimal_inputs,
-                               const StageProgram& stage_ir,
-                               unsigned simd_width, bool fused_sum_double) {
+void CodegenBuilder::EmitStage(
+    span<const LambScalar* const> programs, const LambScalar* filter,
+    span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
+    const LambScalar::Dominance& links,
+    LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
+    unsigned simd_width, bool fused_sum_double, bool use_opt_facts,
+    const StageInputGuards* guards) {
   const bool packed = !layouts.empty();
   const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
@@ -4577,6 +4600,31 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     bool stack_numeric{};
     optional<Proven<IntRange>> range{};
   };
+  StageOptResult filter_opt;
+  vector<StageOptResult> proj_opts(programs.size());
+  if (use_opt_facts) {
+    const bool single_frame = (filter != nullptr && programs.empty()) ||
+                              (filter == nullptr && programs.size() == 1);
+    const StageInputGuards empty_guards;
+    if (filter) {
+      filter_opt =
+          AnalyzeLambScalar(*filter, {.root_true_only = true},
+                            (single_frame && guards) ? *guards : empty_guards);
+    }
+    for (size_t i = 0; i < programs.size(); ++i) {
+      proj_opts[i] =
+          AnalyzeLambScalar(*programs[i], {.root_true_only = false},
+                            (single_frame && guards) ? *guards : empty_guards);
+    }
+  }
+  auto find_in_range_hint = [](const StageOptResult* opt,
+                               size_t id) noexcept -> const InRangeHint* {
+    if (!opt) return nullptr;
+    for (const auto& h : opt->in_range_hints) {
+      if (h.and_id == id) return &h;
+    }
+    return nullptr;
+  };
   auto evaluate = [&](const LambScalar& program, span<const InputBinding> cols,
                       Val* literals, const DerivedMap& derived,
                       span<Val* const> num_lit_slots, Val* physical,
@@ -4586,8 +4634,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       span<const Checked> passing = {},
                       span<const uint32_t> sources = {},
                       Val** arena_dirty = nullptr, Val** err_io = nullptr,
-                      bool dense_inbounds = false,
-                      bool assume_nonnull = false) {
+                      bool dense_inbounds = false, bool assume_nonnull = false,
+                      const StageOptResult* opt = nullptr) {
     // Unified explicit-mask SSA error model: every instruction carries its own
     // catchable SQL error bit in values[id].failed (fatal/arena failures live
     // separately in runtime_failure and are never absorbed by IFERROR).
@@ -5229,9 +5277,23 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
         case kUnary: {
           const auto& child = values[inst.lhs];
-          value = child.value.is_double
-                      ? EmitUnaryDoubleSsa(u, inst.unary, child.value)
-                      : EmitUnarySsa(u, inst.unary, child.value, true, &failed);
+          const ScalarInstFacts* sf =
+              opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
+          if (!child.value.is_double && inst.unary == UO::kMinus && sf &&
+              sf->unchecked != FactStrength::kNone) {
+            const bool root_nonnull =
+                program.MaskOf(static_cast<uint32_t>(id)) ==
+                    LambScalar::kRootMask &&
+                child.value.is_null == BFalse(u);
+            value = {u.b.CreateSub(u.I64(0), child.value.bits, "",
+                                   /*HasNUW=*/false, root_nonnull),
+                     child.value.is_null, false};
+          } else {
+            value =
+                child.value.is_double
+                    ? EmitUnaryDoubleSsa(u, inst.unary, child.value)
+                    : EmitUnarySsa(u, inst.unary, child.value, true, &failed);
+          }
           failed = u.Or(child.failed, failed);
           break;
         }
@@ -5481,6 +5543,30 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             }
           }
           if (inst.op == BO::kAnd) {
+            if (const InRangeHint* h = find_in_range_hint(opt, id)) {
+              const auto& xv_i = program.code[h->value_id];
+              const auto& lv_i = program.code[h->lo_id];
+              const auto& hv_i = program.code[h->hi_id];
+              if (LambScalar::IsLiteralLeaf(lv_i.kind) &&
+                  LambScalar::IsLiteralLeaf(hv_i.kind) &&
+                  (xv_i.type == ValueType::kInt64 ||
+                   xv_i.type == ValueType::kDate) &&
+                  !LambScalar::Predicate(xv_i) &&
+                  !LambScalar::Predicate(lv_i) &&
+                  !LambScalar::Predicate(hv_i) &&
+                  !program.InstMayError(h->value_id)) {
+                const auto& xv = values[h->value_id].value;
+                const auto& lov = values[h->lo_id].value;
+                const auto& hiv = values[h->hi_id].value;
+                Val* ordered = u.b.CreateICmpSLE(lov.bits, hiv.bits);
+                Val* span = u.Sub(hiv.bits, lov.bits);
+                Val* in_rng =
+                    u.And(ordered, u.InRangeU(xv.bits, lov.bits, span));
+                value = SsaLane{u.Z64(in_rng), xv.is_null};
+                failed = values[inst.lhs].failed;
+                break;
+              }
+            }
             auto parse_bound = [&](uint32_t cmp_id, uint32_t* x_id,
                                    uint32_t* lit_id, bool* is_lo) -> bool {
               const auto& ci = program.code[cmp_id];
@@ -5538,6 +5624,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           }
           const bool floating =
               inst.type == ValueType::kDouble || lhs.is_double || rhs.is_double;
+          const ScalarInstFacts* sf =
+              opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
           // Emit poison-safe `nsw` (skipping *.with.overflow) only on unmasked
           // kRootMask lanes with proven non-NULL, non-overflowing operand
           // ranges (M3; stripped in Tier D).
@@ -5545,29 +5633,39 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                         LambScalar::kRootMask &&
                                     lhs.is_null == BFalse(u) &&
                                     rhs.is_null == BFalse(u);
-          if (!floating && root_nonnull && values[inst.lhs].range &&
-              values[inst.rhs].range) {
-            if (const auto proven =
-                    try_range_binary(inst.op, values[inst.lhs].range->value,
-                                     values[inst.rhs].range->value)) {
+          bool handled_arith = false;
+          if (!floating && (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+                            inst.op == BO::kMultiply)) {
+            optional<Proven<IntRange>> proven;
+            if (root_nonnull && values[inst.lhs].range &&
+                values[inst.rhs].range) {
+              if (const auto r =
+                      try_range_binary(inst.op, values[inst.lhs].range->value,
+                                       values[inst.rhs].range->value))
+                proven = Proven<IntRange>{*r};
+            }
+            if (proven || (sf && sf->unchecked != FactStrength::kNone)) {
               Val* res =
                   inst.op == BO::kAdd
                       ? u.b.CreateAdd(lhs.bits, rhs.bits, "", /*HasNUW=*/false,
-                                      /*HasNSW=*/true)
+                                      /*HasNSW=*/root_nonnull)
                   : inst.op == BO::kSubtract
                       ? u.b.CreateSub(lhs.bits, rhs.bits, "", /*HasNUW=*/false,
-                                      /*HasNSW=*/true)
+                                      /*HasNSW=*/root_nonnull)
                       : u.b.CreateMul(lhs.bits, rhs.bits, "", /*HasNUW=*/false,
-                                      /*HasNSW=*/true);
-              value = SsaLane{res, BFalse(u)};
-              range = Proven<IntRange>{*proven};
-              if (inst.type == ValueType::kDate && proven->lo >= kDateMinDays &&
-                  proven->hi <= kDateMaxDays) {
+                                      /*HasNSW=*/root_nonnull);
+              value = SsaLane{res, u.Or(lhs.is_null, rhs.is_null)};
+              range = proven;
+              handled_arith = true;
+              if (inst.type == ValueType::kDate &&
+                  ((proven && proven->value.lo >= kDateMinDays &&
+                    proven->value.hi <= kDateMaxDays) ||
+                   (sf && sf->date_range_check_free != FactStrength::kNone))) {
                 date_in_range = true;
               }
             }
           }
-          if (!range) {
+          if (!handled_arith) {
             value = floating
                         ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed)
                         : EmitBinarySsa(u, inst.op, lhs, rhs, true, &failed);
@@ -5596,7 +5694,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       // Match Value::DateFromDays for both literal
       // bindings and raw column words before comparing signed day counts.
       if (inst.type == ValueType::kDate) {
-        if (!date_in_range) {
+        const ScalarInstFacts* sf =
+            opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
+        const bool skip_clamp =
+            date_in_range ||
+            (sf && sf->date_clamp_redundant != FactStrength::kNone);
+        if (!skip_clamp) {
           auto* lo = u.I64(U64(kDateMinDays));
           auto* hi = u.I64(U64(kDateMaxDays));
           value.bits = u.Sel(u.Slt(value.bits, lo), lo,
@@ -5642,17 +5745,22 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     SetIP(u, valid);
     return values;
   };
-  auto precompute = [&](const LambScalar& program, Val* literals) {
+  auto precompute = [&](const LambScalar& program, Val* literals,
+                        const StageOptResult* opt) {
     const auto mask = program.InvariantMask();
     return !mask.empty() ? evaluate(program, {}, literals, empty_derived, {},
-                                    nullptr, {}, mask)
+                                    nullptr, {}, mask, nullptr, nullptr, {}, {},
+                                    nullptr, nullptr, false, false, opt)
                          : vector<Checked>{};
   };
   const auto filter_cache =
-      filter ? precompute(*filter, filter_literals) : vector<Checked>{};
+      filter ? precompute(*filter, filter_literals,
+                          use_opt_facts ? &filter_opt : nullptr)
+             : vector<Checked>{};
   vector<vector<Checked>> precomputed;
   for (size_t i = 0; i < programs.size(); ++i)
-    precomputed.push_back(precompute(*programs[i], bindings[i].literals));
+    precomputed.push_back(precompute(*programs[i], bindings[i].literals,
+                                     use_opt_facts ? &proj_opts[i] : nullptr));
   // Only fixed-width results can release intermediates before publication.
   const bool reuse = ((filter && filter->NeedsArena()) ||
                       std::ranges::any_of(
@@ -5717,7 +5825,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 physical, precomputed[i], {}, nullptr, nullptr, passing,
                 links.sources.empty() ? span<const uint32_t>{}
                                       : span<const uint32_t>{links.sources[i]},
-                dirty_io, err_io, is_dense, assume_nonnull);
+                dirty_io, err_io, is_dense, assume_nonnull,
+                use_opt_facts ? &proj_opts[i] : nullptr);
             auto store = [&](size_t id, const Binding& dest) {
               auto result = values[id].value;
               if (LambScalar::SliceInput(program.code[id].type)) {
@@ -5791,12 +5900,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           }
         }
         Val* filter_err = BFalse(u);
-        passing = evaluate(*filter, filter_cols, filter_literals,
-                           filter_derived, filter_num_lit_slots, physical,
-                           filter_cache, {}, packed ? decoded.data() : nullptr,
-                           invalid_code, {}, {}, reuse ? &lane_dirty : nullptr,
-                           sink_errors ? &filter_err : nullptr, is_dense,
-                           assume_nonnull);
+        passing = evaluate(
+            *filter, filter_cols, filter_literals, filter_derived,
+            filter_num_lit_slots, physical, filter_cache, {},
+            packed ? decoded.data() : nullptr, invalid_code, {}, {},
+            reuse ? &lane_dirty : nullptr, sink_errors ? &filter_err : nullptr,
+            is_dense, assume_nonnull, use_opt_facts ? &filter_opt : nullptr);
         auto test = passing.back().value;
         auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
         if (programs.empty()) {
@@ -6007,12 +6116,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       auto* st = u.b.CreateStore(u.b.CreateAdd(base32, ramp), p);
       st->setAlignment(llvm::Align(alignof(uint32_t)));
     };
-    auto eval_vec = [&](const LambScalar& program,
-                        span<const InputBinding> cols, Val* literals,
-                        const DerivedMap& derived,
-                        const std::unordered_map<Val*, Val*>& bm_words,
-                        Val* lane_base, Val* bit_off, bool all_nn,
-                        Val** err_out, Val** replay_out) -> vector<VecChecked> {
+    auto eval_vec =
+        [&](const LambScalar& program, span<const InputBinding> cols,
+            Val* literals, const DerivedMap& derived,
+            const std::unordered_map<Val*, Val*>& bm_words, Val* lane_base,
+            Val* bit_off, bool all_nn, Val** err_out, Val** replay_out,
+            const StageOptResult* opt = nullptr) -> vector<VecChecked> {
       const size_t n = program.code.size();
       vector<VecChecked> vals;
       vals.reserve(n);
@@ -6154,6 +6263,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
         VecLane value{vi64(0), vi1(false), inst.type == ValueType::kDouble};
         Val* failed = vi1(false);
+        bool date_in_range = false;
+        const ScalarInstFacts* sf =
+            opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
         switch (inst.kind) {
           case kInput: {
             const auto& col = cols[inst.lhs];
@@ -6286,10 +6398,21 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             } else if (inst.unary == UO::kBitwiseNot) {
               value = {u.b.CreateNot(c.bits), c.is_null, false};
             } else if (inst.unary == UO::kMinus) {
-              auto* fn_ovf = u.Intrinsic(Intr::ssub_with_overflow, {v64});
-              auto* call = u.b.CreateCall(fn_ovf, {vi64(0), c.bits});
-              e = u.b.CreateAnd(nn, u.b.CreateExtractValue(call, 1));
-              value = {u.b.CreateExtractValue(call, 0), c.is_null, false};
+              if (sf && sf->unchecked != FactStrength::kNone) {
+                const bool has_nsw =
+                    all_nn &&
+                    program.MaskOf(static_cast<uint32_t>(id)) ==
+                        LambScalar::kRootMask &&
+                    c.is_null == vi1(false);
+                value = {u.b.CreateSub(vi64(0), c.bits, "", /*HasNUW=*/false,
+                                       has_nsw),
+                         c.is_null, false};
+              } else {
+                auto* fn_ovf = u.Intrinsic(Intr::ssub_with_overflow, {v64});
+                auto* call = u.b.CreateCall(fn_ovf, {vi64(0), c.bits});
+                e = u.b.CreateAnd(nn, u.b.CreateExtractValue(call, 1));
+                value = {u.b.CreateExtractValue(call, 0), c.is_null, false};
+              }
             } else {
               e = v_nonbool(c);
               Val* bt = u.b.CreateAnd(u.b.CreateICmpNE(c.bits, vi64(0)),
@@ -6413,6 +6536,33 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 break;
               }
             }
+            if (inst.op == BO::kAnd && !flt) {
+              if (const InRangeHint* h = find_in_range_hint(opt, id)) {
+                const auto& xv_i = program.code[h->value_id];
+                const auto& lv_i = program.code[h->lo_id];
+                const auto& hv_i = program.code[h->hi_id];
+                if (LambScalar::IsLiteralLeaf(lv_i.kind) &&
+                    LambScalar::IsLiteralLeaf(hv_i.kind) &&
+                    (xv_i.type == ValueType::kInt64 ||
+                     xv_i.type == ValueType::kDate) &&
+                    !LambScalar::Predicate(xv_i) &&
+                    !LambScalar::Predicate(lv_i) &&
+                    !LambScalar::Predicate(hv_i) &&
+                    !program.InstMayError(h->value_id)) {
+                  const auto& xv = vals[h->value_id].value;
+                  const auto& lov = vals[h->lo_id].value;
+                  const auto& hiv = vals[h->hi_id].value;
+                  Val* ordered = u.b.CreateICmpSLE(lov.bits, hiv.bits);
+                  Val* span = u.b.CreateSub(hiv.bits, lov.bits);
+                  Val* in_rng = u.b.CreateAnd(
+                      ordered, u.b.CreateICmpULE(
+                                   u.b.CreateSub(xv.bits, lov.bits), span));
+                  value = {u.b.CreateZExt(in_rng, v64), xv.is_null, false};
+                  failed = vals[inst.lhs].failed;
+                  break;
+                }
+              }
+            }
             if (flt) {
               Val* lf = to_vf64(l);
               Val* rf = to_vf64(r);
@@ -6513,14 +6663,35 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               }
             } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
                        inst.op == BO::kMultiply) {
-              const Intr::ID oid =
-                  inst.op == BO::kAdd        ? Intr::sadd_with_overflow
-                  : inst.op == BO::kSubtract ? Intr::ssub_with_overflow
-                                             : Intr::smul_with_overflow;
-              auto* call =
-                  u.b.CreateCall(u.Intrinsic(oid, {v64}), {l.bits, r.bits});
-              e = u.b.CreateAnd(nn, u.b.CreateExtractValue(call, 1));
-              value = {u.b.CreateExtractValue(call, 0), en, false};
+              if (sf && sf->unchecked != FactStrength::kNone) {
+                const bool has_nsw =
+                    all_nn &&
+                    program.MaskOf(static_cast<uint32_t>(id)) ==
+                        LambScalar::kRootMask &&
+                    l.is_null == vi1(false) && r.is_null == vi1(false);
+                Val* res = inst.op == BO::kAdd
+                               ? u.b.CreateAdd(l.bits, r.bits, "",
+                                               /*HasNUW=*/false, has_nsw)
+                           : inst.op == BO::kSubtract
+                               ? u.b.CreateSub(l.bits, r.bits, "",
+                                               /*HasNUW=*/false, has_nsw)
+                               : u.b.CreateMul(l.bits, r.bits, "",
+                                               /*HasNUW=*/false, has_nsw);
+                value = {res, en, false};
+                if (inst.type == ValueType::kDate &&
+                    sf->date_range_check_free != FactStrength::kNone) {
+                  date_in_range = true;
+                }
+              } else {
+                const Intr::ID oid =
+                    inst.op == BO::kAdd        ? Intr::sadd_with_overflow
+                    : inst.op == BO::kSubtract ? Intr::ssub_with_overflow
+                                               : Intr::smul_with_overflow;
+                auto* call =
+                    u.b.CreateCall(u.Intrinsic(oid, {v64}), {l.bits, r.bits});
+                e = u.b.CreateAnd(nn, u.b.CreateExtractValue(call, 1));
+                value = {u.b.CreateExtractValue(call, 0), en, false};
+              }
             } else if (inst.op == BO::kShiftLeft ||
                        inst.op == BO::kShiftRight) {
               e = u.b.CreateAnd(nn, u.b.CreateICmpSLT(r.bits, vi64(0)));
@@ -6542,7 +6713,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                               : u.b.CreateSDiv(l.bits, safe_d),
                        en, false};
             }
-            if (inst.type == ValueType::kDate) {
+            if (inst.type == ValueType::kDate && !date_in_range) {
               Val* lo = vi64(U64(kDateMinDays));
               Val* hi = vi64(U64(kDateMaxDays));
               Val* outside = u.b.CreateOr(u.b.CreateICmpSLT(value.bits, lo),
@@ -6571,7 +6742,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& src = vals[inst.lhs].value;
           value = {src.bits, u.b.CreateOr(src.is_null, hit), src.is_double};
         }
-        if (inst.type == ValueType::kDate) {
+        if (inst.type == ValueType::kDate && !date_in_range &&
+            !(sf && sf->date_clamp_redundant != FactStrength::kNone)) {
           Val* lo = vi64(U64(kDateMinDays));
           Val* hi = vi64(U64(kDateMaxDays));
           value.bits = u.b.CreateSelect(
@@ -6601,7 +6773,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         const auto values = evaluate(
             program, out.cols, out.literals, out.derived, out.num_lit_slots,
             lane, precomputed[i], {}, nullptr, nullptr, {}, {}, nullptr,
-            &lane_err, /*dense_inbounds=*/true, assume_nn);
+            &lane_err, /*dense_inbounds=*/true, assume_nn,
+            use_opt_facts ? &proj_opts[i] : nullptr);
         auto st_one = [&](size_t id, const Binding& dest) {
           auto res = values[id].value;
           TagAlias(u.StoreAt(u.i64, res.bits, dest.values, cur_pos, 0,
@@ -6691,7 +6864,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           auto fv =
               evaluate(*filter, filter_cols, filter_literals, filter_derived,
                        filter_num_lit_slots, lane, filter_cache, {}, nullptr,
-                       nullptr, {}, {}, nullptr, &fe, true, false);
+                       nullptr, {}, {}, nullptr, &fe, true, false,
+                       use_opt_facts ? &filter_opt : nullptr);
           const auto& t = fv.back().value;
           keep = u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0)));
         }
@@ -6700,7 +6874,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         const auto& prog = *programs[0];
         auto ev = evaluate(prog, out.cols, out.literals, out.derived,
                            out.num_lit_slots, lane, precomputed[0], {}, nullptr,
-                           nullptr, {}, {}, nullptr, &pe, true, false);
+                           nullptr, {}, {}, nullptr, &pe, true, false,
+                           use_opt_facts ? &proj_opts[0] : nullptr);
         const auto& res = ev.back().value;
         Val* valid = u.And(keep, u.Not(res.is_null));
         Val* next_err = u.Or(fe, u.And(keep, pe));
@@ -6775,10 +6950,11 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                           Val* verr = ps[0];
                           Val* vrep = ps[1];
                           Val* lb = u.b.CreateAdd(blk, off, "", true, false);
-                          auto vals = eval_vec(*programs[0], bindings[0].cols,
-                                               bindings[0].literals,
-                                               bindings[0].derived, bm_words,
-                                               lb, off, all_nn, &verr, &vrep);
+                          auto vals = eval_vec(
+                              *programs[0], bindings[0].cols,
+                              bindings[0].literals, bindings[0].derived,
+                              bm_words, lb, off, all_nn, &verr, &vrep,
+                              use_opt_facts ? &proj_opts[0] : nullptr);
                           const auto& rv = vals.back().value;
                           Val* vvalid = u.b.CreateNot(rv.is_null);
                           auto nks = EmitK5bWindow3Step(
@@ -6831,7 +7007,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                             *filter, filter_cols, filter_literals,
                             filter_derived, bm_words,
                             u.b.CreateAdd(blk, off, "", true, false), off,
-                            /*all_nn=*/false, &verr, &vrep);
+                            /*all_nn=*/false, &verr, &vrep,
+                            use_opt_facts ? &filter_opt : nullptr);
                         const auto& t = vals.back().value;
                         Val* keep =
                             u.b.CreateAnd(u.b.CreateNot(t.is_null),
@@ -6852,7 +7029,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                      filter_derived, filter_num_lit_slots,
                                      u.b.CreateAdd(blk, off, "", true, false),
                                      filter_cache, {}, nullptr, nullptr, {}, {},
-                                     nullptr, &te, true, false);
+                                     nullptr, &te, true, false,
+                                     use_opt_facts ? &filter_opt : nullptr);
                         const auto& t = vals.back().value;
                         Val* keep =
                             u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0)));
@@ -6970,17 +7148,18 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                               evaluate(*filter, filter_cols, filter_literals,
                                        filter_derived, filter_num_lit_slots,
                                        lane, filter_cache, {}, nullptr, nullptr,
-                                       {}, {}, nullptr, &le, true, false);
+                                       {}, {}, nullptr, &le, true, false,
+                                       use_opt_facts ? &filter_opt : nullptr);
                           const auto& t = fv.back().value;
                           keep =
                               u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0)));
                         }
-                        auto ev =
-                            evaluate(*programs[0], bindings[0].cols,
-                                     bindings[0].literals, bindings[0].derived,
-                                     bindings[0].num_lit_slots, lane,
-                                     precomputed[0], {}, nullptr, nullptr, {},
-                                     {}, nullptr, &le, true, false);
+                        auto ev = evaluate(
+                            *programs[0], bindings[0].cols,
+                            bindings[0].literals, bindings[0].derived,
+                            bindings[0].num_lit_slots, lane, precomputed[0], {},
+                            nullptr, nullptr, {}, {}, nullptr, &le, true, false,
+                            use_opt_facts ? &proj_opts[0] : nullptr);
                         const auto& res = ev.back().value;
                         Val* valid = u.And(keep, u.Not(res.is_null));
                         BB* add_bb = u.BB(fn, "k5b.rep.a");
@@ -7033,7 +7212,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                   auto vals = eval_vec(
                       *filter, filter_cols, filter_literals, filter_derived,
                       bm_words, u.b.CreateAdd(blk, off, "", true, false), off,
-                      /*all_nn=*/false, &verr, &vrep);
+                      /*all_nn=*/false, &verr, &vrep,
+                      use_opt_facts ? &filter_opt : nullptr);
                   const auto& t = vals.back().value;
                   Val* keep = u.b.CreateAnd(u.b.CreateNot(t.is_null),
                                             u.b.CreateICmpNE(t.bits, vi64(0)));
@@ -7052,7 +7232,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                        filter_derived, filter_num_lit_slots,
                                        u.b.CreateAdd(blk, off, "", true, false),
                                        filter_cache, {}, nullptr, nullptr, {},
-                                       {}, nullptr, &te, true, false);
+                                       {}, nullptr, &te, true, false,
+                                       use_opt_facts ? &filter_opt : nullptr);
                   const auto& t = vals.back().value;
                   Val* keep = u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0)));
                   Val* next_w = u.Or(ts[0], u.Shl(u.Z64(keep), off));
@@ -7090,9 +7271,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                   for (size_t i = 0; i < programs.size(); ++i) {
                     const auto& out = bindings[i];
                     const auto& prog = *programs[i];
-                    auto vals = eval_vec(prog, out.cols, out.literals,
-                                         out.derived, bm_words, lane_base, off,
-                                         /*all_nn=*/false, &verr, &vrep);
+                    auto vals = eval_vec(
+                        prog, out.cols, out.literals, out.derived, bm_words,
+                        lane_base, off, /*all_nn=*/false, &verr, &vrep,
+                        use_opt_facts ? &proj_opts[i] : nullptr);
                     auto sv = [&](size_t id, const Binding& dest) {
                       store_vec_i64(vals[id].value.bits, dest.values, cur_base);
                       store_vec_null(vals[id].value.is_null, dest.nulls,
@@ -7142,9 +7324,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                   for (size_t i = 0; i < programs.size(); ++i) {
                     const auto& out = bindings[i];
                     const auto& prog = *programs[i];
-                    auto vals = eval_vec(prog, out.cols, out.literals,
-                                         out.derived, bm_words, lane_base, off,
-                                         all_nn, &verr, &vrep);
+                    auto vals =
+                        eval_vec(prog, out.cols, out.literals, out.derived,
+                                 bm_words, lane_base, off, all_nn, &verr, &vrep,
+                                 use_opt_facts ? &proj_opts[i] : nullptr);
                     auto sv = [&](size_t id, const Binding& dest) {
                       store_vec_i64(vals[id].value.bits, dest.values,
                                     lane_base);
