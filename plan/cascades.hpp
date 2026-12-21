@@ -110,6 +110,9 @@ struct LogicalExpression {
   size_t depth_limit{0};
   std::optional<RecursiveDepthSpec> depth_spec{};
   std::vector<ColumnName> correlated_columns{};
+  // Pellenkoft RS-B2 applied-rule bitmask (128 bits, excluded from
+  // Fingerprint() because it tracks exploration state only).
+  std::array<uint64_t, 2> applied_rules_mask{};
 
   [[nodiscard]] const std::vector<Row>& ValuesRows() const {
     return shared_values ? *shared_values : values;
@@ -361,9 +364,44 @@ class Memo {
   std::vector<GroupId> DrainInvalidatedGroups();
   void SetGroupCap(size_t cap) noexcept { max_memo_groups_ = cap; }
   void SetTotalExpressionCap(size_t cap) noexcept { max_memo_exprs_ = cap; }
+  void MarkPatternMatchTruncated() noexcept { ++pattern_match_truncations_; }
+  [[nodiscard]] size_t PatternMatchTruncations() const noexcept {
+    return pattern_match_truncations_;
+  }
+  void MarkRuleApplied(GroupId group, size_t expr_index,
+                       size_t rule_index) noexcept {
+    if (rule_index >= 128 || group >= groups_.size()) {
+      return;
+    }
+    group = FindGroup(group);
+    if (group >= groups_.size() ||
+        expr_index >= groups_[group].expressions.size()) {
+      return;
+    }
+    groups_[group]
+        .expressions.expressions_[expr_index]
+        .applied_rules_mask[rule_index >> 6] |=
+        (uint64_t{1} << (rule_index & 63U));
+  }
+  [[nodiscard]] bool IsRuleApplied(GroupId group, size_t expr_index,
+                                   size_t rule_index) const noexcept {
+    if (rule_index >= 128 || group >= groups_.size()) {
+      return false;
+    }
+    group = FindGroup(group);
+    if (group >= groups_.size() ||
+        expr_index >= groups_[group].expressions.size()) {
+      return false;
+    }
+    return (groups_[group]
+                .expressions[expr_index]
+                .applied_rules_mask[rule_index >> 6] &
+            (uint64_t{1} << (rule_index & 63U))) != 0;
+  }
   [[nodiscard]] bool LimitReached() const noexcept { return limit_reached_; }
   [[nodiscard]] bool SearchIncomplete() const noexcept {
-    return degraded_ || join_enumeration_degraded_ || limit_reached_;
+    return degraded_ || join_enumeration_degraded_ || limit_reached_ ||
+           pattern_match_truncations_ > 0;
   }
   [[nodiscard]] bool Degraded() const { return degraded_; }
   void MarkJoinEnumerationDegraded() { join_enumeration_degraded_ = true; }
@@ -517,6 +555,7 @@ class Memo {
   bool degraded_{false};
   bool limit_reached_{false};
   bool join_enumeration_degraded_{false};
+  size_t pattern_match_truncations_{0};
 };
 
 using Bindings = std::unordered_map<std::string, GroupId>;
@@ -540,7 +579,7 @@ class Pattern {
                            Bindings* bindings) const;
   [[nodiscard]] std::vector<Bindings> MatchAll(
       const Memo& memo, GroupId group, const LogicalExpression& expression,
-      size_t max_bindings = 64) const;
+      size_t max_bindings = 64, bool* truncated = nullptr) const;
   [[nodiscard]] bool HasNestedOp() const;
   [[nodiscard]] std::optional<LogicalOperator> RootOperation() const {
     return operation_;
@@ -1011,10 +1050,6 @@ class SearchEngine {
   [[nodiscard]] std::optional<BestPlan> OptimizeGroup(
       GroupId group, const PhysicalProperties& properties,
       const Implement& implement, const RuleContext& context);
-  [[nodiscard]] std::optional<BestPlan> OptimizeGroupImpl(
-      GroupId group, const PhysicalProperties& properties,
-      const Implement& implement, RuleContext& context, double upper_bound,
-      bool is_root, bool* hit_cycle, bool* pruned);
   [[nodiscard]] std::optional<GroupCardinality> LookupCachedGroupCardinality(
       GroupId group) const;
   void StoreGroupCardinality(GroupId group, GroupCardinality card);
