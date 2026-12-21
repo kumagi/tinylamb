@@ -786,15 +786,14 @@ TEST(OocPrimitivesSorterTest, InMemoryFastPathAndTopNBoundedHeap) {
   ExternalSorter sorter(ExternalSorter::Options{
       .spill_store = &store,
       .memory_budget_bytes = 4ULL << 20,
-      .keys =
-          {
-              OocSortKey{.column_index = 0,
-                         .ascending = true,
-                         .nulls_first = false,
-                         .collation = Collation::kCaseInsensitive},
-              OocSortKey{
-                  .column_index = 1, .ascending = false, .nulls_first = true},
-          },
+      .keys = {
+          OocSortKey{.column_index = 0,
+                     .ascending = true,
+                     .nulls_first = false,
+                     .collation = Collation::kCaseInsensitive},
+          OocSortKey{
+              .column_index = 1, .ascending = false, .nulls_first = true},
+      },
       .limit = std::nullopt,
   });
 
@@ -1749,12 +1748,10 @@ TEST(OocPrimitivesSorterTest, MissingColumnAndPresentNullCompareAsEqualPeers) {
   ExternalSorter sorter(ExternalSorter::Options{
       .spill_store = &store,
       .memory_budget_bytes = 256ULL,
-      .keys =
-          {
-              OocSortKey{
-                  .column_index = 1, .ascending = true, .nulls_first = true},
-              OocSortKey{.column_index = 0, .ascending = true},
-          },
+      .keys = {
+          OocSortKey{.column_index = 1, .ascending = true, .nulls_first = true},
+          OocSortKey{.column_index = 0, .ascending = true},
+      },
       .limit = std::nullopt,
       .force_spill = true,
   });
@@ -3009,6 +3006,495 @@ TEST(TupleRowLayoutTest, AppendAdoptGatherHashEqualAndRadixSort) {
   EXPECT_EQ(out.RowAt(1)[1], Value(0.0));
   EXPECT_EQ(out.RowAt(2)[0], Value(int64_t{30}));
   EXPECT_TRUE(out.RowAt(3)[0].IsNull());
+}
+
+TEST(ChunkCodecTest, PackedDecimal64And128RoundTripAndForcedSpill) {
+  auto make_num_col = [](const char* name, DeclaredNumericKind kind, uint8_t p,
+                         uint8_t s) {
+    Column c(name, ValueType::kNumeric);
+    c.SetDeclaredNumericKind(kind);
+    c.SetNumericParameters(p, s);
+    return c;
+  };
+  auto expect_exact_cell = [](const Value& actual, const Value& expected) {
+    ASSERT_EQ(actual.IsNull(), expected.IsNull());
+    if (expected.IsNull()) return;
+    ASSERT_TRUE(actual.IsNumeric());
+    const Numeric128 a = actual.AsNumeric();
+    const Numeric128 e = expected.AsNumeric();
+    EXPECT_EQ(a.RawHi(), e.RawHi());
+    EXPECT_EQ(a.RawLo(), e.RawLo());
+    EXPECT_EQ(a.Scale(), e.Scale());
+  };
+
+  constexpr size_t kRows = 64;
+  constexpr uint64_t kPow38Hi = 0x4b3b4ca85a86c47aULL;
+  constexpr uint64_t kPow38Lo = 0x098a224000000000ULL;
+  const Decimal128Bits max_d128{kPow38Lo - 1ULL,
+                                static_cast<int64_t>(kPow38Hi)};
+  const Decimal128Bits min_d128{~(kPow38Lo - 1ULL) + 1ULL,
+                                static_cast<int64_t>(~kPow38Hi)};
+  const Decimal128Bits over_pos{kPow38Lo, static_cast<int64_t>(kPow38Hi)};
+  const Decimal128Bits over_neg{~kPow38Lo + 1ULL,
+                                static_cast<int64_t>(~kPow38Hi)};
+
+  DataChunk c64(
+      Schema("t", {make_num_col("d", DeclaredNumericKind::kNumeric, 15, 2)}),
+      kRows);
+  DataChunk c128(
+      Schema("t", {make_num_col("d", DeclaredNumericKind::kNumeric, 38, 9)}),
+      kRows);
+  DataChunk cmix(Schema("t", {Column("d", ValueType::kNumeric)}), kRows);
+  DataChunk cnull(Schema("t", {Column("d", ValueType::kNumeric)}), kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    const auto v = static_cast<int64_t>(i) * 100 - 3000;
+    c64.Append(Row({Value::Numeric(Decimal64ToNumeric(v, 2))}));
+    c128.Append(Row({Value::Numeric(i == 0 ? max_d128.ToNumeric(9)
+                                           : Decimal64ToNumeric(v, 9))}));
+    cmix.Append(Row(
+        {Value::Numeric(Decimal64ToNumeric(v, static_cast<uint8_t>(i % 3)))}));
+    cnull.Append(Row({Value{}}));
+  }
+  ASSERT_EQ(c64.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
+  ASSERT_EQ(c128.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec128);
+  ASSERT_EQ(cmix.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kNone);
+  ASSERT_EQ(cnull.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kNone);
+
+  std::string enc64, enc128, enc_mix;
+  ASSERT_SUCCESS(EncodeDataChunk(c64, &enc64));
+  ASSERT_SUCCESS(EncodeDataChunk(c128, &enc128));
+  ASSERT_SUCCESS(EncodeDataChunk(cmix, &enc_mix));
+  // 9B chunk header + 2B col header + 2B (layout, scale) + kRows * (8 or 16).
+  EXPECT_EQ(enc64.size(), 13U + kRows * sizeof(int64_t));
+  EXPECT_EQ(enc128.size(), 13U + kRows * sizeof(Decimal128Bits));
+  EXPECT_GT(enc_mix.size(), enc128.size());
+
+  const size_t est64 = EstimateChunkMemoryBytes(c64);
+  const size_t est128 = EstimateChunkMemoryBytes(c128);
+  const size_t est_mix = EstimateChunkMemoryBytes(cmix);
+  const size_t est_null = EstimateChunkMemoryBytes(cnull);
+  EXPECT_EQ(est128 - est64, kRows * (sizeof(Decimal128Bits) - sizeof(int64_t)));
+  EXPECT_GT(est_mix, est128);
+  EXPECT_EQ(est64 - est_null, kRows * sizeof(int64_t));
+
+  // Constant-vector memory probe must not materialize the constant.
+  auto make_const_chunk = [](const Numeric128& n) {
+    std::vector<ColumnVector> cols(1);
+    cols[0].SetConstant(Value::Numeric(n), kRows);
+    DataChunk dc;
+    dc.AdoptColumns(std::move(cols), kRows);
+    return dc;
+  };
+  DataChunk const64 = make_const_chunk(Decimal64ToNumeric(42, 2));
+  DataChunk const128 = make_const_chunk(max_d128.ToNumeric(9));
+  EXPECT_EQ(
+      EstimateChunkMemoryBytes(const128) - EstimateChunkMemoryBytes(const64),
+      sizeof(Decimal128Bits) - sizeof(int64_t));
+  EXPECT_TRUE(const64.ColumnAt(0).IsConstant());
+  EXPECT_TRUE(const128.ColumnAt(0).IsConstant());
+
+  for (const DataChunk* cc : {&const64, &const128}) {
+    std::string buf;
+    ASSERT_SUCCESS(EncodeDataChunk(*cc, &buf));
+    std::string_view sv(buf);
+    DataChunk dec;
+    ASSERT_SUCCESS(DecodeDataChunk(&sv, &dec));
+    EXPECT_TRUE(sv.empty());
+    ASSERT_EQ(dec.Size(), kRows);
+    expect_exact_cell(dec.ColumnAt(0).ValueAt(0), cc->ColumnAt(0).ValueAt(0));
+    expect_exact_cell(dec.ColumnAt(0).ValueAt(kRows - 1),
+                      cc->ColumnAt(0).ValueAt(kRows - 1));
+  }
+
+  // 0-row chunk round-trip.
+  const Schema full_schema(
+      "t", {make_num_col("d64", DeclaredNumericKind::kNumeric, 18, 2),
+            make_num_col("d128", DeclaredNumericKind::kNumeric, 38, 9),
+            Column("mix", ValueType::kNumeric),
+            make_num_col("big", DeclaredNumericKind::kBigNumeric, 38, 12),
+            Column("all_null", ValueType::kNumeric)});
+  DataChunk empty_in(full_schema, 0);
+  std::string empty_buf;
+  ASSERT_SUCCESS(EncodeDataChunk(empty_in, &empty_buf));
+  std::string_view empty_sv(empty_buf);
+  DataChunk empty_out;
+  ASSERT_SUCCESS(DecodeDataChunk(&empty_sv, &empty_out));
+  EXPECT_TRUE(empty_sv.empty());
+  EXPECT_EQ(empty_out.Size(), 0U);
+  EXPECT_EQ(empty_out.ColumnCount(), 5U);
+
+  // Multi-column boundary + NULL + mixed-scale + BIGNUMERIC round-trip.
+  const Numeric128 over64_s9 = Numeric128::FromRaw(
+      0, static_cast<uint64_t>(kDecimal64MaxUnscaled) + 1ULL, 9);
+  const Numeric128 under64_s9 = Numeric128::FromRaw(
+      -1, static_cast<uint64_t>(kDecimal64MinUnscaled) - 1ULL, 9);
+  DataChunk full(full_schema, 6);
+  full.Append(
+      Row({Value::Numeric(Numeric128::Zero(2)), Value::Numeric(over64_s9),
+           Value::Numeric(Decimal64ToNumeric(5, 0)),
+           Value::Numeric(Decimal64ToNumeric(123, 10)), Value{}}),
+      RowPosition(7, 1));
+  full.Append(Row({Value{}, Value{}, Value{}, Value{}, Value{}}),
+              RowPosition(7, 2));
+  full.Append(Row({Value::Numeric(Decimal64ToNumeric(kDecimal64MaxUnscaled, 2)),
+                   Value::Numeric(max_d128.ToNumeric(9)),
+                   Value::Numeric(Decimal64ToNumeric(500, 2)),
+                   Value::Numeric(Decimal64ToNumeric(-9, 38)), Value{}}),
+              RowPosition(7, 3));
+  full.Append(Row({Value::Numeric(Decimal64ToNumeric(kDecimal64MinUnscaled, 2)),
+                   Value::Numeric(min_d128.ToNumeric(9)),
+                   Value::Numeric(Decimal64ToNumeric(-123456789, 9)),
+                   Value::Numeric(max_d128.ToNumeric(12)), Value{}}),
+              RowPosition(7, 4));
+  full.Append(Row({Value::Numeric(Decimal64ToNumeric(-1, 2)),
+                   Value::Numeric(under64_s9), Value{}, Value{}, Value{}}),
+              RowPosition(7, 5));
+
+  std::string full_buf;
+  ASSERT_SUCCESS(EncodeDataChunk(full, &full_buf));
+  std::string_view full_sv(full_buf);
+  DataChunk full_dec;
+  QueryMemoryCharge charge;
+  ASSERT_SUCCESS(DecodeDataChunk(&full_sv, &full_dec,
+                                 {.max_decoded_bytes = 1U << 20,
+                                  .populate_zone_maps = true,
+                                  .charge = &charge}));
+  EXPECT_TRUE(full_sv.empty());
+  EXPECT_GT(charge.Bytes(), 0U);
+  ASSERT_EQ(full_dec.Size(), full.Size());
+  EXPECT_EQ(full_dec.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(full_dec.ColumnAt(0).DecimalScale(), 2U);
+  EXPECT_EQ(full_dec.ColumnAt(1).GetDecimalLayout(), DecimalLayout::kDec128);
+  EXPECT_EQ(full_dec.ColumnAt(1).DecimalScale(), 9U);
+  EXPECT_EQ(full_dec.ColumnAt(2).GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(full_dec.ColumnAt(3).GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(full_dec.ColumnAt(4).GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(full_dec.ZoneMapAt(0).NullCount(), 1U);
+  EXPECT_EQ(full_dec.ZoneMapAt(0).ValueCount(), 4U);
+  EXPECT_EQ(full_dec.ZoneMapAt(1).NullCount(), 1U);
+  EXPECT_EQ(full_dec.ZoneMapAt(1).ValueCount(), 4U);
+  for (size_t r = 0; r < full.Size(); ++r) {
+    EXPECT_EQ(full_dec.PositionAt(r), full.PositionAt(r));
+    for (size_t c = 0; c < full.ColumnCount(); ++c) {
+      expect_exact_cell(full_dec.ColumnAt(c).ValueAt(r),
+                        full.ColumnAt(c).ValueAt(r));
+    }
+  }
+
+  // Forced spill via SpillableStore and multi-frame WriteDataChunk splitting.
+  TempDirGuard dir("ooc_packed_decimal");
+  SpillStore spill(SpillStoreOptions{.temp_dir = dir.path});
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(4U << 20));
+  SpillableStore sstore(
+      {.spill_store = &spill, .grant = &grant, .force_spill = true});
+  ASSERT_SUCCESS(sstore.AppendChunk(full));
+  ASSERT_SUCCESS(sstore.Seal());
+  EXPECT_TRUE(sstore.Spilled());
+  EXPECT_GT(sstore.SpilledBytes(), 0U);
+  std::vector<Row> drained;
+  std::vector<RowPosition> drained_pos;
+  ASSERT_SUCCESS(DrainStoreRows(sstore, &drained, &drained_pos));
+  ASSERT_EQ(drained.size(), full.Size());
+  for (size_t r = 0; r < full.Size(); ++r) {
+    EXPECT_EQ(drained_pos[r], full.PositionAt(r));
+    for (size_t c = 0; c < full.ColumnCount(); ++c) {
+      expect_exact_cell(drained[r][c], full.ColumnAt(c).ValueAt(r));
+    }
+  }
+
+  SpillSegmentWriter writer(&spill, 4096);
+  ASSERT_SUCCESS(WriteDataChunk(&writer, full, nullptr, 128));
+  ASSIGN_OR_ASSERT_FAIL(SpillSegmentId, seg_id, writer.Finish());
+  SpillSegmentReader reader(&spill, seg_id, 4096);
+  size_t seen = 0;
+  size_t frames = 0;
+  DataChunk frame;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, ReadDataChunk(&reader, &frame));
+    if (!got) break;
+    ++frames;
+    for (size_t r = 0; r < frame.Size(); ++r, ++seen) {
+      for (size_t c = 0; c < full.ColumnCount(); ++c) {
+        expect_exact_cell(frame.ColumnAt(c).ValueAt(r),
+                          full.ColumnAt(c).ValueAt(seen));
+      }
+    }
+  }
+  EXPECT_EQ(seen, full.Size());
+  EXPECT_GT(frames, 1U);
+
+  // Corrupt non-fallback kNumeric frames must fail closed without advancing.
+  auto make_raw_frame = [](uint8_t flags, std::string_view body) {
+    std::string f;
+    const uint32_t rows = 1, cols = 1;
+    const uint8_t has_pos = 0;
+    const auto vt = static_cast<uint8_t>(ValueType::kNumeric);
+    f.append(reinterpret_cast<const char*>(&rows), sizeof(rows));
+    f.append(reinterpret_cast<const char*>(&cols), sizeof(cols));
+    f.push_back(static_cast<char>(has_pos));
+    f.push_back(static_cast<char>(vt));
+    f.push_back(static_cast<char>(flags));
+    f.append(body);
+    return f;
+  };
+  auto pod_bytes = [](const auto& v) {
+    return std::string(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  auto expect_corrupt = [&](const std::string& raw, const char* label) {
+    SCOPED_TRACE(label);
+    std::string_view sv(raw);
+    DataChunk out;
+    const Status st = DecodeDataChunk(&sv, &out);
+    EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt);
+    EXPECT_EQ(sv.size(), raw.size());
+    EXPECT_EQ(out.Size(), 0U);
+  };
+  const int64_t bad64_hi = kDecimal64MaxUnscaled + 1;
+  const int64_t bad64_lo = kDecimal64MinUnscaled - 1;
+  const int64_t ok64 = 0;
+  const Decimal128Bits int128_min{0, std::numeric_limits<int64_t>::min()};
+  expect_corrupt(make_raw_frame(0, ""), "empty subheader");
+  expect_corrupt(make_raw_frame(0, std::string("\x01", 1)), "missing scale");
+  expect_corrupt(make_raw_frame(0, std::string("\x00\x02", 2)), "layout 0");
+  expect_corrupt(make_raw_frame(0, std::string("\x03\x02", 2)), "layout 3");
+  expect_corrupt(
+      make_raw_frame(0, std::string("\x01\x0a", 2) + pod_bytes(ok64)),
+      "scale 10");
+  expect_corrupt(
+      make_raw_frame(0, std::string("\x02\xff", 2) + pod_bytes(max_d128)),
+      "scale 255");
+  expect_corrupt(
+      make_raw_frame(0, std::string("\x01\x02", 2) + std::string(7, '\0')),
+      "truncated dec64");
+  expect_corrupt(
+      make_raw_frame(0, std::string("\x02\x02", 2) + std::string(15, '\0')),
+      "truncated dec128");
+  expect_corrupt(
+      make_raw_frame(0, std::string("\x01\x02", 2) + pod_bytes(bad64_hi)),
+      "dec64 +10^18");
+  expect_corrupt(
+      make_raw_frame(0, std::string("\x01\x02", 2) + pod_bytes(bad64_lo)),
+      "dec64 -10^18");
+  expect_corrupt(
+      make_raw_frame(0, std::string("\x02\x02", 2) + pod_bytes(over_pos)),
+      "dec128 +10^38");
+  expect_corrupt(
+      make_raw_frame(0, std::string("\x02\x02", 2) + pod_bytes(over_neg)),
+      "dec128 -10^38");
+  expect_corrupt(
+      make_raw_frame(0, std::string("\x02\x02", 2) + pod_bytes(int128_min)),
+      "dec128 INT128_MIN");
+  expect_corrupt(
+      make_raw_frame(1U << 4, std::string("\x01\x02", 2) + pod_bytes(ok64)),
+      "non-flat encoding");
+
+  // Unspecified payload bits in a NULL lane are ignored and decode as NULL.
+  for (const std::string& body :
+       {std::string("\x01\x01\x02", 3) +
+            pod_bytes(std::numeric_limits<int64_t>::max()),
+        std::string("\x01\x02\x09", 3) + pod_bytes(int128_min)}) {
+    const std::string raw = make_raw_frame(1U << 3, body);
+    std::string_view sv(raw);
+    DataChunk out;
+    ASSERT_SUCCESS(DecodeDataChunk(&sv, &out));
+    ASSERT_EQ(out.Size(), 1U);
+    EXPECT_TRUE(out.ColumnAt(0).IsNull(0));
+  }
+}
+
+TEST(TupleRowLayoutTest, PackedDecimal64And128WidthKeysAndAtomicReject) {
+  auto make_num_col = [](const char* name, DeclaredNumericKind kind, uint8_t p,
+                         uint8_t s) {
+    Column c(name, ValueType::kNumeric);
+    c.SetDeclaredNumericKind(kind);
+    c.SetNumericParameters(p, s);
+    return c;
+  };
+  const Schema schema(
+      "t", {make_num_col("d64", DeclaredNumericKind::kNumeric, 15, 2),
+            make_num_col("d128", DeclaredNumericKind::kNumeric, 38, 9),
+            make_num_col("bn", DeclaredNumericKind::kBigNumeric, 38, 12),
+            Column("plain", ValueType::kNumeric)});
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(schema));
+  EXPECT_EQ(layout.DecimalLayoutAt(0), DecimalLayout::kDec64);
+  EXPECT_EQ(layout.DecimalScaleAt(0), 2U);
+  EXPECT_EQ(layout.DecimalLayoutAt(1), DecimalLayout::kDec128);
+  EXPECT_EQ(layout.DecimalScaleAt(1), 9U);
+  EXPECT_EQ(layout.DecimalLayoutAt(2), DecimalLayout::kNone);
+  EXPECT_EQ(layout.DecimalLayoutAt(3), DecimalLayout::kNone);
+  EXPECT_EQ(layout.OffsetAt(0), 8U);
+  EXPECT_EQ(layout.OffsetAt(1), 16U);
+  EXPECT_EQ(layout.OffsetAt(2), 32U);
+  EXPECT_EQ(layout.OffsetAt(3), 56U);
+  EXPECT_EQ(layout.RowWidth(), 80U);
+
+  ooc::TupleRowLayout l18, l19, bad;
+  ASSERT_TRUE(l18.Initialize(
+      Schema("t", {make_num_col("a", DeclaredNumericKind::kNumeric, 18, 0)})));
+  ASSERT_TRUE(l19.Initialize(
+      Schema("t", {make_num_col("a", DeclaredNumericKind::kNumeric, 19, 0)})));
+  EXPECT_EQ(l18.RowWidth(), 16U);
+  EXPECT_EQ(l19.RowWidth(), 24U);
+  const ValueType num_vt[] = {ValueType::kNumeric};
+  const DecimalLayout d64_l[] = {DecimalLayout::kDec64};
+  const DecimalLayout d128_l[] = {DecimalLayout::kDec128};
+  const uint8_t bad_s[] = {10};
+  EXPECT_FALSE(bad.Initialize(num_vt, {}, d64_l, bad_s));
+  EXPECT_FALSE(bad.Initialize(num_vt, {}, d128_l, {}));
+
+  const Schema packed_schema(
+      "p", {make_num_col("a", DeclaredNumericKind::kNumeric, 18, 2),
+            make_num_col("b", DeclaredNumericKind::kNumeric, 38, 9)});
+  ooc::TupleRowLayout packed;
+  ASSERT_TRUE(packed.Initialize(packed_schema, /*keep_positions=*/true));
+  EXPECT_EQ(packed.OffsetAt(0), 8U);
+  EXPECT_EQ(packed.OffsetAt(1), 16U);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      Numeric128, max_s9,
+      Numeric128::Parse("99999999999999999999999999999.999999999", 38, 9));
+  ASSIGN_OR_ASSERT_FAIL(
+      Numeric128, min_s9,
+      Numeric128::Parse("-99999999999999999999999999999.999999999", 38, 9));
+  const Numeric128 max_s2 = Decimal64ToNumeric(kDecimal64MaxUnscaled, 2);
+  const Numeric128 min_s2 = Decimal64ToNumeric(kDecimal64MinUnscaled, 2);
+  const Numeric128 twelve_half_s2 = Decimal64ToNumeric(1250, 2);
+  const Numeric128 twelve_half_s9 = Decimal64ToNumeric(12'500'000'000LL, 9);
+
+  DataChunk batch1(packed_schema, 4);
+  batch1.Append(Row({Value::Numeric(twelve_half_s2), Value::Numeric(max_s9)}),
+                RowPosition(1, 10));
+  batch1.Append(Row({Value{}, Value{}}), RowPosition(1, 11));
+  batch1.Append(Row({Value::Numeric(max_s2), Value::Numeric(min_s9)}),
+                RowPosition(1, 12));
+  batch1.Append(Row({Value::Numeric(min_s2), Value::Numeric(twelve_half_s9)}),
+                RowPosition(1, 13));
+  batch1.SetSelection(std::array<uint32_t, 4>{0, 1, 2, 3});
+
+  // Second batch feeds kDec128 (small value) into kDec64 slot, and kDec64 into
+  // kDec128 slot.
+  std::vector<ColumnVector> b2_cols;
+  b2_cols.emplace_back(ValueType::kNumeric, 2);
+  b2_cols[0].SetDecimalHint(DecimalLayout::kDec128, 2);
+  b2_cols[0].Append(Value::Numeric(twelve_half_s2));
+  b2_cols[0].Append(Value{});
+  b2_cols.emplace_back(ValueType::kNumeric, 2);
+  b2_cols[1].Append(Value::Numeric(twelve_half_s9));
+  b2_cols[1].Append(Value::Numeric(twelve_half_s9));
+  ASSERT_EQ(b2_cols[0].GetDecimalLayout(), DecimalLayout::kDec128);
+  ASSERT_EQ(b2_cols[1].GetDecimalLayout(), DecimalLayout::kDec64);
+  DataChunk batch2;
+  batch2.AdoptColumns(std::move(b2_cols), 2);
+  batch2.SetPositionAt(0, RowPosition(2, 0));
+  batch2.SetPositionAt(1, RowPosition(2, 1));
+
+  ooc::TupleDataCollection col1(packed), col2(packed);
+  ASSERT_TRUE(col1.AppendChunk(batch1));
+  ASSERT_TRUE(col2.AppendChunk(batch2));
+
+  // Atomic reject on wrong scale and on kDec64 magnitude overflow.
+  const size_t rows_before = col1.RowCount();
+  const size_t mem_before = col1.MemoryBytes();
+  DataChunk wrong_scale(Schema("w", {Column("a", ValueType::kNumeric),
+                                     Column("b", ValueType::kNumeric)}),
+                        1);
+  wrong_scale.Append(Row(
+      {Value::Numeric(Decimal64ToNumeric(125, 1)), Value::Numeric(max_s9)}));
+  EXPECT_FALSE(col1.AppendChunk(wrong_scale));
+  EXPECT_EQ(col1.RowCount(), rows_before);
+  EXPECT_EQ(col1.MemoryBytes(), mem_before);
+
+  DataChunk overflow64(Schema("w", {Column("a", ValueType::kNumeric),
+                                    Column("b", ValueType::kNumeric)}),
+                       1);
+  overflow64.Append(
+      Row({Value::Numeric(Numeric128::FromRaw(
+               0, static_cast<uint64_t>(kDecimal64MaxUnscaled) + 1, 2)),
+           Value::Numeric(max_s9)}));
+  EXPECT_FALSE(col1.AppendChunk(overflow64));
+  EXPECT_EQ(col1.RowCount(), rows_before);
+  EXPECT_EQ(col1.MemoryBytes(), mem_before);
+
+  col1.AdoptFrom(std::move(col2));
+  ASSERT_EQ(col1.RowCount(), 6U);
+  std::vector<const uint8_t*> ptrs;
+  col1.BuildRowIndex(&ptrs);
+
+  const size_t k0[] = {0};
+  const size_t k1[] = {1};
+  EXPECT_TRUE(packed.IdenticalKeys(ptrs[0], ptrs[4], k0));
+  EXPECT_FALSE(packed.IdenticalKeys(ptrs[0], ptrs[2], k0));
+  EXPECT_FALSE(packed.IdenticalKeys(ptrs[1], ptrs[1], k0));
+  EXPECT_TRUE(packed.IdenticalKeys(ptrs[3], ptrs[4], k1));
+  EXPECT_FALSE(packed.IdenticalKeys(ptrs[0], ptrs[2], k1));
+
+  // Cross-scale hash & equality: 12.50 (kDec64, s=2) == 12.500000000 (s=9).
+  std::vector<ColumnVector> probe_cols(2);
+  probe_cols[0].Append(Value::Numeric(twelve_half_s9));
+  probe_cols[0].Append(Value{});
+  probe_cols[1].SetConstant(Value::Numeric(twelve_half_s2), 2);
+  DataChunk probe;
+  probe.AdoptColumns(std::move(probe_cols), 2);
+  uint64_t h_build[4]{}, h_probe[2]{};
+  ooc::HashTupleKeys(batch1, k0, h_build);
+  ooc::HashTupleKeys(probe, k0, h_probe);
+  EXPECT_EQ(h_build[0], h_probe[0]);
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(packed, ptrs[0], probe, 0, k0, k0));
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(packed, ptrs[0], probe, 0, k0, k1));
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(packed, ptrs[3], probe, 0, k1, k1));
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(packed, ptrs[0], batch1, 0, k0, k0));
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(packed, ptrs[0], batch1, 0, k1, k1));
+  EXPECT_FALSE(ooc::TupleRowKeysEqual(packed, ptrs[2], batch1, 0, k1, k1));
+  EXPECT_FALSE(ooc::TupleRowKeysEqual(packed, ptrs[1], probe, 1, k0, k0));
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(packed, ptrs[1], probe, 1, k0, k0, true));
+  const ooc::RadixSortKeySpec spec[] = {{.col_idx = 0}};
+  EXPECT_EQ(ooc::ComputeNormalizedKeyWidth(packed, spec), 0U);
+
+  ptrs.push_back(nullptr);
+  DataChunk gathered;
+  col1.GatherRowsToChunk(ptrs, &gathered);
+  ASSERT_EQ(gathered.Size(), 7U);
+  EXPECT_EQ(gathered.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(gathered.ColumnAt(0).DecimalScale(), 2U);
+  EXPECT_EQ(gathered.ColumnAt(1).GetDecimalLayout(), DecimalLayout::kDec128);
+  EXPECT_EQ(gathered.ColumnAt(1).DecimalScale(), 9U);
+  EXPECT_EQ(gathered.ColumnAt(0).NumericAt(2), max_s2);
+  EXPECT_EQ(gathered.ColumnAt(0).NumericAt(3), min_s2);
+  EXPECT_EQ(gathered.ColumnAt(0).NumericAt(4), twelve_half_s2);
+  EXPECT_EQ(gathered.ColumnAt(1).NumericAt(0), max_s9);
+  EXPECT_EQ(gathered.ColumnAt(1).NumericAt(2), min_s9);
+  EXPECT_EQ(gathered.ColumnAt(1).NumericAt(4), twelve_half_s9);
+  EXPECT_TRUE(gathered.ColumnAt(0).IsNull(1));
+  EXPECT_TRUE(gathered.ColumnAt(0).IsNull(5));
+  EXPECT_TRUE(gathered.ColumnAt(0).IsNull(6));
+  EXPECT_TRUE(gathered.ColumnAt(1).IsNull(6));
+  EXPECT_EQ(gathered.PositionAt(0), RowPosition(1, 10));
+  EXPECT_EQ(gathered.PositionAt(4), RowPosition(2, 0));
+
+  // Constant kDec64 and uncommitted all-NULL kNumeric append cleanly.
+  std::vector<ColumnVector> b3_cols;
+  b3_cols.emplace_back(ValueType::kNumeric, 0);
+  b3_cols[0].SetConstant(Value::Numeric(twelve_half_s2), 2);
+  b3_cols.emplace_back(ValueType::kNumeric, 0);
+  b3_cols[1].AppendNullBatch(2);
+  DataChunk batch3;
+  batch3.AdoptColumns(std::move(b3_cols), 2);
+  ASSERT_TRUE(col1.AppendChunk(batch3));
+  EXPECT_EQ(col1.RowCount(), 8U);
+  col1.BuildRowIndex(&ptrs);
+  DataChunk tail;
+  const size_t proj[] = {1, 0};
+  col1.GatherRowsToChunk(std::span<const uint8_t* const>(ptrs).subspan(6, 2),
+                         &tail, proj);
+  ASSERT_EQ(tail.Size(), 2U);
+  EXPECT_EQ(tail.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec128);
+  EXPECT_TRUE(tail.ColumnAt(0).IsNull(0));
+  EXPECT_TRUE(tail.ColumnAt(0).IsNull(1));
+  EXPECT_EQ(tail.ColumnAt(1).GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(tail.ColumnAt(1).NumericAt(0), twelve_half_s2);
+  EXPECT_EQ(tail.ColumnAt(1).NumericAt(1), twelve_half_s2);
 }
 
 }  // namespace

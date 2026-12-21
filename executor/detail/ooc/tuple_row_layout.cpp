@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -27,6 +28,21 @@ Numeric128 ReadNumeric(const uint8_t* slot) noexcept {
   Numeric128 n;
   std::memcpy(&n, slot, sizeof(n));
   return n;
+}
+
+Numeric128 ReadNumericSlot(const uint8_t* slot, DecimalLayout layout,
+                           uint8_t scale) noexcept {
+  if (layout == DecimalLayout::kDec64) {
+    int64_t v = 0;
+    std::memcpy(&v, slot, sizeof(v));
+    return Decimal64ToNumeric(v, scale);
+  }
+  if (layout == DecimalLayout::kDec128) {
+    Decimal128Bits b;
+    std::memcpy(&b, slot, sizeof(b));
+    return b.ToNumeric(scale);
+  }
+  return ReadNumeric(slot);
 }
 
 inline uint64_t CanonicalDoubleBits(double d) noexcept {
@@ -87,8 +103,12 @@ bool TupleRowLayout::Initialize(const Schema& schema) {
 bool TupleRowLayout::Initialize(const Schema& schema, bool keep_positions) {
   std::vector<ValueType> types;
   std::vector<uint8_t> uns;
+  std::vector<DecimalLayout> dec_layouts;
+  std::vector<uint8_t> dec_scales;
   types.reserve(schema.ColumnCount());
   uns.reserve(schema.ColumnCount());
+  dec_layouts.reserve(schema.ColumnCount());
+  dec_scales.reserve(schema.ColumnCount());
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
     const Column& col = schema.GetColumn(i);
     if (col.GetCollation() != 0) {
@@ -96,19 +116,42 @@ bool TupleRowLayout::Initialize(const Schema& schema, bool keep_positions) {
     }
     types.push_back(col.Type());
     uns.push_back(col.IsUnsigned() ? 1 : 0);
+    uint8_t scale = kUnspecifiedDecimalScale;
+    const DecimalLayout dl = DeclaredDecimalLayout(col, &scale);
+    dec_layouts.push_back(dl);
+    dec_scales.push_back(scale);
   }
-  if (!Initialize(types, uns)) return false;
+  if (!Initialize(types, uns, dec_layouts, dec_scales)) return false;
   keep_positions_ = keep_positions;
   if (keep_positions_) row_width_ += AlignUp8(sizeof(RowPosition));
   return true;
 }
 
 bool TupleRowLayout::Initialize(std::span<const ValueType> types,
-                                std::span<const uint8_t> is_unsigned) {
+                                std::span<const uint8_t> is_unsigned,
+                                std::span<const DecimalLayout> decimal_layouts,
+                                std::span<const uint8_t> decimal_scales) {
   types_.assign(types.begin(), types.end());
   is_unsigned_.assign(types.size(), 0);
   for (size_t i = 0; i < std::min(types.size(), is_unsigned.size()); ++i) {
     is_unsigned_[i] = is_unsigned[i];
+  }
+  decimal_layouts_.assign(types.size(), DecimalLayout::kNone);
+  decimal_scales_.assign(types.size(), kUnspecifiedDecimalScale);
+  for (size_t i = 0; i < std::min(types.size(), decimal_layouts.size()); ++i) {
+    if (types[i] != ValueType::kNumeric ||
+        decimal_layouts[i] == DecimalLayout::kNone) {
+      continue;
+    }
+    const DecimalLayout dl = decimal_layouts[i];
+    const uint8_t scale = i < decimal_scales.size() ? decimal_scales[i]
+                                                    : kUnspecifiedDecimalScale;
+    if ((dl != DecimalLayout::kDec64 && dl != DecimalLayout::kDec128) ||
+        scale > Numeric128::kMaxNumericScale) {
+      return false;
+    }
+    decimal_layouts_[i] = dl;
+    decimal_scales_[i] = scale;
   }
   offsets_.assign(types.size(), 0);
   has_varlen_ = false;
@@ -127,7 +170,14 @@ bool TupleRowLayout::Initialize(std::span<const ValueType> types,
         off += 8;
         break;
       case ValueType::kNumeric:
-        off += AlignUp8(sizeof(Numeric128));
+        if (decimal_layouts_[i] == DecimalLayout::kDec64) {
+          off += sizeof(int64_t);
+        } else if (decimal_layouts_[i] == DecimalLayout::kDec128) {
+          // 8-byte aligned slot; always read/written via std::memcpy.
+          off += sizeof(Decimal128Bits);
+        } else {
+          off += AlignUp8(sizeof(Numeric128));
+        }
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
@@ -251,6 +301,29 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
           col.IsUnsigned() != layout_.IsUnsignedAt(c)))) {
       return false;
     }
+    // Validate uniform-scale packed decimal columns before AllocateRows so a
+    // mismatch returns false atomically without mutating the collection.
+    if (col.Type() == ValueType::kNumeric) {
+      const DecimalLayout want = layout_.DecimalLayoutAt(c);
+      if (want != DecimalLayout::kNone) {
+        const uint8_t want_scale = layout_.DecimalScaleAt(c);
+        const DecimalLayout have = col.GetDecimalLayout();
+        const bool fast_ok = col.DecimalScale() == want_scale &&
+                             (have == want || (want == DecimalLayout::kDec128 &&
+                                               have == DecimalLayout::kDec64));
+        if (!fast_ok) {
+          const UnifiedVectorFormat uvf = col.ToUnifiedFormat(&chunk);
+          for (size_t i = 0; i < n; ++i) {
+            if (uvf.IsNull(i)) continue;
+            const Numeric128 v = uvf.NumericAt(i);
+            if (v.Scale() != want_scale ||
+                (want == DecimalLayout::kDec64 && !FitsDecimal64(v))) {
+              return false;
+            }
+          }
+        }
+      }
+    }
   }
   const size_t w = layout_.RowWidth();
   const size_t ncols = layout_.ColumnCount();
@@ -287,14 +360,61 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
                                  : (uvf.null_bitmap != nullptr);
       switch (expected) {
         case ValueType::kNumeric: {
-          for (size_t i = 0; i < take; ++i) {
-            const size_t lr = done + i;
-            uint8_t* row = base + i * w;
-            if (uvf.IsNull(lr)) {
-              TupleRowLayout::SetNullBit(row, c);
-            } else {
-              const auto v = col.ValueAt(uvf.RowIndex(lr)).AsNumeric();
-              std::memcpy(row + off, &v, sizeof(v));
+          const DecimalLayout want = layout_.DecimalLayoutAt(c);
+          const uint8_t want_scale = layout_.DecimalScaleAt(c);
+          if (want == DecimalLayout::kDec64) {
+            const bool direct = uvf.decimal_layout == DecimalLayout::kDec64 &&
+                                uvf.decimal_scale == want_scale;
+            for (size_t i = 0; i < take; ++i) {
+              const size_t lr = done + i;
+              uint8_t* row = base + i * w;
+              if (has_nulls && uvf.IsNull(lr)) {
+                TupleRowLayout::SetNullBit(row, c);
+              } else if (direct) {
+                const int64_t v = uvf.IntAt(lr);
+                std::memcpy(row + off, &v, sizeof(v));
+              } else {
+                int64_t v = 0;
+                const bool ok = FitsDecimal64(uvf.NumericAt(lr), &v);
+                assert(ok);
+                (void)ok;
+                std::memcpy(row + off, &v, sizeof(v));
+              }
+            }
+          } else if (want == DecimalLayout::kDec128) {
+            const bool direct128 =
+                uvf.decimal_layout == DecimalLayout::kDec128 &&
+                uvf.decimal_scale == want_scale;
+            const bool direct64 = uvf.decimal_layout == DecimalLayout::kDec64 &&
+                                  uvf.decimal_scale == want_scale;
+            for (size_t i = 0; i < take; ++i) {
+              const size_t lr = done + i;
+              uint8_t* row = base + i * w;
+              if (has_nulls && uvf.IsNull(lr)) {
+                TupleRowLayout::SetNullBit(row, c);
+              } else if (direct128) {
+                const Decimal128Bits b = uvf.decimals128[uvf.RowIndex(lr)];
+                std::memcpy(row + off, &b, sizeof(b));
+              } else if (direct64) {
+                const Decimal128Bits b =
+                    Decimal128Bits::FromInt64(uvf.IntAt(lr));
+                std::memcpy(row + off, &b, sizeof(b));
+              } else {
+                const Decimal128Bits b =
+                    Decimal128Bits::FromNumeric(uvf.NumericAt(lr));
+                std::memcpy(row + off, &b, sizeof(b));
+              }
+            }
+          } else {
+            for (size_t i = 0; i < take; ++i) {
+              const size_t lr = done + i;
+              uint8_t* row = base + i * w;
+              if (has_nulls && uvf.IsNull(lr)) {
+                TupleRowLayout::SetNullBit(row, c);
+              } else {
+                const Numeric128 v = uvf.NumericAt(lr);
+                std::memcpy(row + off, &v, sizeof(v));
+              }
             }
           }
           break;
@@ -365,6 +485,14 @@ void TupleDataCollection::AdoptFrom(TupleDataCollection&& other) {
   if (other.Empty()) {
     return;
   }
+  assert(layout_.RowWidth() == other.layout_.RowWidth() &&
+         layout_.ColumnCount() == other.layout_.ColumnCount());
+#ifndef NDEBUG
+  for (size_t c = 0; c < layout_.ColumnCount(); ++c) {
+    assert(layout_.DecimalLayoutAt(c) == other.layout_.DecimalLayoutAt(c) &&
+           layout_.DecimalScaleAt(c) == other.layout_.DecimalScaleAt(c));
+  }
+#endif
   if (blocks_.empty()) {
     blocks_ = std::move(other.blocks_);
     block_row_counts_ = std::move(other.block_row_counts_);
@@ -454,12 +582,34 @@ void TupleDataCollection::GatherRowsToChunk(
     }
     const uint8_t* null_ptr = any_null ? nulls.data() : nullptr;
     switch (vt) {
-      case ValueType::kNumeric:
-        for (size_t i = 0; i < n; ++i) {
-          col.Append(nulls[i] ? Value{}
-                              : Value::Numeric(ReadNumeric(row_ptrs[i] + off)));
+      case ValueType::kNumeric: {
+        const DecimalLayout dl = layout_.DecimalLayoutAt(c);
+        const uint8_t scale = layout_.DecimalScaleAt(c);
+        if (dl == DecimalLayout::kDec64) {
+          std::vector<int64_t> vals(n);
+          for (size_t i = 0; i < n; ++i) {
+            if (!any_null || nulls[i] == 0) {
+              std::memcpy(&vals[i], row_ptrs[i] + off, sizeof(int64_t));
+            }
+          }
+          col.AppendDecimal64Batch(scale, vals.data(), null_ptr, n);
+        } else if (dl == DecimalLayout::kDec128) {
+          std::vector<Decimal128Bits> vals(n);
+          for (size_t i = 0; i < n; ++i) {
+            if (!any_null || nulls[i] == 0) {
+              std::memcpy(&vals[i], row_ptrs[i] + off, sizeof(Decimal128Bits));
+            }
+          }
+          col.AppendDecimal128Batch(scale, vals.data(), null_ptr, n);
+        } else {
+          for (size_t i = 0; i < n; ++i) {
+            col.Append(nulls[i]
+                           ? Value{}
+                           : Value::Numeric(ReadNumeric(row_ptrs[i] + off)));
+          }
         }
         break;
+      }
       case ValueType::kInt64:
       case ValueType::kDate: {
         std::vector<int64_t> vals(n);
@@ -541,9 +691,8 @@ void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
     };
     switch (view.type) {
       case ValueType::kNumeric:
-        hash_column([&](size_t i) {
-          return view.source->ValueAt(view.RowIndex(i)).AsNumeric().Hash();
-        });
+        // Numeric128::Hash() is scale-independent so cross-scale joins agree.
+        hash_column([&](size_t i) { return view.NumericAt(i).Hash(); });
         break;
       case ValueType::kNull:
       case ValueType::kInt64:
@@ -574,9 +723,18 @@ bool TupleRowLayout::IdenticalKeys(
     if (IsNullBit(a, col) || IsNullBit(b, col)) return false;
     const auto off = OffsetAt(col);
     switch (TypeAt(col)) {
-      case ValueType::kNumeric:
-        if (ReadNumeric(a + off) != ReadNumeric(b + off)) return false;
+      case ValueType::kNumeric: {
+        const DecimalLayout dl = DecimalLayoutAt(col);
+        if (dl == DecimalLayout::kDec64) {
+          if (std::memcmp(a + off, b + off, sizeof(int64_t)) != 0) return false;
+        } else if (dl == DecimalLayout::kDec128) {
+          if (std::memcmp(a + off, b + off, sizeof(Decimal128Bits)) != 0)
+            return false;
+        } else if (ReadNumeric(a + off) != ReadNumeric(b + off)) {
+          return false;
+        }
         break;
+      }
       case ValueType::kInt64:
       case ValueType::kDate:
       case ValueType::kDouble:
@@ -620,11 +778,27 @@ bool TupleRowKeysEqual(const TupleRowLayout& build_layout,
     const ValueType vt = build_layout.TypeAt(bc);
     const size_t off = build_layout.OffsetAt(bc);
     switch (vt) {
-      case ValueType::kNumeric:
-        if (pcol.Type() != vt ||
-            ReadNumeric(build_row + off) != pcol.ValueAt(pr).AsNumeric())
+      case ValueType::kNumeric: {
+        if (pcol.Type() != vt) return false;
+        const DecimalLayout bdl = build_layout.DecimalLayoutAt(bc);
+        const uint8_t bs = build_layout.DecimalScaleAt(bc);
+        if (bdl != DecimalLayout::kNone && !pcol.IsConstant() &&
+            pcol.GetDecimalLayout() == bdl && pcol.DecimalScale() == bs) {
+          if (bdl == DecimalLayout::kDec64) {
+            int64_t bv = 0;
+            std::memcpy(&bv, build_row + off, sizeof(bv));
+            if (bv != pcol.IntegerData()[pr]) return false;
+          } else {
+            Decimal128Bits bv;
+            std::memcpy(&bv, build_row + off, sizeof(bv));
+            if (bv != pcol.Decimal128Data()[pr]) return false;
+          }
+        } else if (ReadNumericSlot(build_row + off, bdl, bs) !=
+                   pcol.NumericAt(pr)) {
           return false;
+        }
         break;
+      }
       case ValueType::kInt64:
       case ValueType::kDate: {
         int64_t bv = 0;

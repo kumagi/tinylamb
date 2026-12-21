@@ -23,7 +23,10 @@ namespace tinylamb::ooc {
 //   [offsets[c], ...)   : column c fixed slot:
 //                           kInt64 / kDate   -> 8B int64_t
 //                           kDouble          -> 8B double
-//                           kNumeric         -> native Numeric128 incl. scale
+//                           kNumeric         -> 8B int64_t (kDec64, p <= 18),
+//                                               16B Decimal128Bits (kDec128,
+//                                               19 <= p <= 38), or 24B native
+//                                               Numeric128 incl. scale (kNone)
 //                           kVarChar / Bytes -> 16B StringSlice (<=12B inline,
 //                                               >12B 4B prefix + 8B arena ptr)
 //                           kNull            -> 0B (always NULL via bitmask)
@@ -46,7 +49,9 @@ class TupleRowLayout {
   bool Initialize(const Schema& schema, bool keep_positions);
   [[nodiscard]] bool KeepsPositions() const noexcept { return keep_positions_; }
   bool Initialize(std::span<const ValueType> types,
-                  std::span<const uint8_t> is_unsigned = {});
+                  std::span<const uint8_t> is_unsigned = {},
+                  std::span<const DecimalLayout> decimal_layouts = {},
+                  std::span<const uint8_t> decimal_scales = {});
 
   [[nodiscard]] size_t ColumnCount() const noexcept { return types_.size(); }
   [[nodiscard]] size_t RowWidth() const noexcept { return row_width_; }
@@ -58,6 +63,12 @@ class TupleRowLayout {
   }
   [[nodiscard]] bool IsUnsignedAt(size_t col) const noexcept {
     return is_unsigned_[col] != 0;
+  }
+  [[nodiscard]] DecimalLayout DecimalLayoutAt(size_t col) const noexcept {
+    return decimal_layouts_[col];
+  }
+  [[nodiscard]] uint8_t DecimalScaleAt(size_t col) const noexcept {
+    return decimal_scales_[col];
   }
   [[nodiscard]] size_t OffsetAt(size_t col) const noexcept {
     return offsets_[col];
@@ -79,6 +90,8 @@ class TupleRowLayout {
  private:
   std::vector<ValueType> types_;
   std::vector<uint8_t> is_unsigned_;
+  std::vector<DecimalLayout> decimal_layouts_;
+  std::vector<uint8_t> decimal_scales_;
   std::vector<size_t> offsets_;
   size_t validity_bytes_{0};
   size_t row_width_{0};

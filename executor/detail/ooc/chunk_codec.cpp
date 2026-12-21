@@ -16,6 +16,7 @@
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "transaction/transaction.hpp"
+#include "type/numeric.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
 
@@ -331,8 +332,12 @@ ColumnPlan<T> AnalyzeColumnPlan(const ColumnVector& col, uint32_t row_count,
 
 bool IsNestedOrHetero(const ColumnVector& col) noexcept {
   const ValueType vt = col.Type();
-  return col.IsHeterogeneous() || vt == ValueType::kArray ||
-         vt == ValueType::kStruct || vt == ValueType::kNumeric;
+  if (col.IsHeterogeneous() || vt == ValueType::kArray ||
+      vt == ValueType::kStruct) {
+    return true;
+  }
+  return vt == ValueType::kNumeric &&
+         col.GetDecimalLayout() == DecimalLayout::kNone;
 }
 
 Status ValidateChunkColumns(const DataChunk& chunk) {
@@ -350,7 +355,12 @@ Status ValidateChunkColumns(const DataChunk& chunk) {
           ((vt == ValueType::kInt64 || vt == ValueType::kDate) &&
            col.IntegerData().size() != chunk.Size()) ||
           (vt == ValueType::kDouble &&
-           col.DoubleData().size() != chunk.Size())));
+           col.DoubleData().size() != chunk.Size()) ||
+          (vt == ValueType::kNumeric &&
+           ((col.GetDecimalLayout() == DecimalLayout::kDec64 &&
+             col.IntegerData().size() != chunk.Size()) ||
+            (col.GetDecimalLayout() == DecimalLayout::kDec128 &&
+             col.Decimal128Data().size() != chunk.Size())))));
     if (bad_width) {
       return InvalidArg("inconsistent column width in DataChunk spill input");
     }
@@ -581,9 +591,27 @@ Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
         }
         break;
       }
+      case ValueType::kNumeric: {
+        const DecimalLayout dl = col.GetDecimalLayout();
+        const uint8_t scale = col.DecimalScale();
+        if ((dl != DecimalLayout::kDec64 && dl != DecimalLayout::kDec128) ||
+            scale > Numeric128::kMaxNumericScale) {
+          return InvalidArg("invalid packed decimal layout in spill input");
+        }
+        AppendPod(static_cast<uint8_t>(dl), dst);
+        AppendPod(scale, dst);
+        if (dl == DecimalLayout::kDec64) {
+          AppendRawBytes(col.IntegerData().data(),
+                         static_cast<size_t>(row_count) * sizeof(int64_t), dst);
+        } else {
+          AppendRawBytes(
+              col.Decimal128Data().data(),
+              static_cast<size_t>(row_count) * sizeof(Decimal128Bits), dst);
+        }
+        break;
+      }
       case ValueType::kArray:
       case ValueType::kStruct:
-      case ValueType::kNumeric:
         break;
     }
   }
@@ -799,6 +827,7 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
   std::vector<uint8_t> nulls_scratch;
   std::vector<int64_t> ints_scratch;
   std::vector<double> doubles_scratch;
+  std::vector<Decimal128Bits> dec128_scratch;
   std::vector<std::string_view> sv_scratch;
 
   for (uint32_t c = 0; c < col_count; ++c) {
@@ -1016,9 +1045,45 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
         }
         break;
       }
+      case ValueType::kNumeric: {
+        uint8_t raw_layout = 0;
+        uint8_t scale = 0;
+        RETURN_IF_FAIL(ReadPod(src, &raw_layout));
+        RETURN_IF_FAIL(ReadPod(src, &scale));
+        if (scale > Numeric128::kMaxNumericScale) {
+          return Corrupt("invalid decimal scale in DataChunk frame");
+        }
+        if (raw_layout == static_cast<uint8_t>(DecimalLayout::kDec64)) {
+          RETURN_IF_FAIL(
+              ReadRawPodArray(src, row_count, &ints_scratch,
+                              "truncated Decimal64 column in DataChunk frame"));
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if ((nulls_ptr == nullptr || nulls_ptr[r] == 0) &&
+                !IsValidDecimal64Unscaled(ints_scratch[r])) {
+              return Corrupt("out-of-range Decimal64 in DataChunk frame");
+            }
+          }
+          col.AppendDecimal64Batch(scale, ints_scratch.data(), nulls_ptr,
+                                   row_count, zm);
+        } else if (raw_layout == static_cast<uint8_t>(DecimalLayout::kDec128)) {
+          RETURN_IF_FAIL(ReadRawPodArray(
+              src, row_count, &dec128_scratch,
+              "truncated Decimal128 column in DataChunk frame"));
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if ((nulls_ptr == nullptr || nulls_ptr[r] == 0) &&
+                !IsValidDecimal128Bits(dec128_scratch[r])) {
+              return Corrupt("out-of-range Decimal128 in DataChunk frame");
+            }
+          }
+          col.AppendDecimal128Batch(scale, dec128_scratch.data(), nulls_ptr,
+                                    row_count, zm);
+        } else {
+          return Corrupt("invalid decimal layout in DataChunk frame");
+        }
+        break;
+      }
       case ValueType::kArray:
       case ValueType::kStruct:
-      case ValueType::kNumeric:
         return Corrupt("unexpected non-fallback nested column");
     }
   }
@@ -1052,10 +1117,14 @@ size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
       case ValueType::kBytes:
         bytes += 4 + (col.IsNull(r) ? 0 : col.StringViewAt(r).size());
         break;
+      case ValueType::kNumeric:
+        bytes += col.GetDecimalLayout() == DecimalLayout::kDec64
+                     ? sizeof(int64_t)
+                     : sizeof(Decimal128Bits);
+        break;
       case ValueType::kNull:
       case ValueType::kArray:
       case ValueType::kStruct:
-      case ValueType::kNumeric:
         break;
     }
   }
@@ -1160,6 +1229,8 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
     if (col.IsConstant()) {
       if (!col.NestedData().empty())
         total += EstimateValueMemoryBytes(col.NestedData().front());
+      else if (col.GetDecimalLayout() == DecimalLayout::kDec128)
+        total += sizeof(Decimal128Bits);
       else if (col.Type() == ValueType::kVarChar ||
                col.Type() == ValueType::kBytes)
         total += sizeof(StringSlice) + col.StringViewAt(0).size();
@@ -1175,6 +1246,10 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
     }
     if (IsNestedOrHetero(col)) {
       const auto& nested = col.NestedData();
+      if (!col.IsHeterogeneous() && col.Type() == ValueType::kNumeric &&
+          nested.empty()) {
+        continue;
+      }
       const size_t n = std::min(col.Size(), nested.size());
       for (size_t r = 0; r < n; ++r) {
         total +=
@@ -1199,10 +1274,14 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
         for (size_t r = 0; r < col.Size(); ++r)
           total += col.StringViewAt(r).size();
         break;
+      case ValueType::kNumeric:
+        total += col.GetDecimalLayout() == DecimalLayout::kDec64
+                     ? col.IntegerData().size() * sizeof(int64_t)
+                     : col.Decimal128Data().size() * sizeof(Decimal128Bits);
+        break;
       case ValueType::kNull:
       case ValueType::kArray:
       case ValueType::kStruct:
-      case ValueType::kNumeric:
         break;
     }
   }
