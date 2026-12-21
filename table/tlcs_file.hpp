@@ -164,6 +164,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     std::vector<uint8_t> nulls;
     std::vector<int64_t> int_cells;
     std::vector<TimestampValue> timestamp_cells;
+    std::vector<LSTableDecimal128> decimal128_cells;
     std::vector<uint8_t> dict_codes;
     std::vector<uint8_t> varchar_bytes;
     std::vector<uint32_t> varchar_ends;
@@ -184,9 +185,17 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
                                           : TimestampValue{};
     }
 
+    [[nodiscard]] LSTableDecimal128 Decimal128At(size_t row) const noexcept {
+      return row < decimal128_cells.size() ? decimal128_cells[row]
+                                           : LSTableDecimal128{};
+    }
+
     [[nodiscard]] Numeric128 NumericAt(size_t row) const noexcept {
       if (decimal_kind == LSTableDecimalKind::kDec64) {
         return LSTableDecimal64ToNumeric(IntAt(row), decimal_scale);
+      }
+      if (decimal_kind == LSTableDecimalKind::kDec128) {
+        return Decimal128At(row).ToNumeric(decimal_scale);
       }
       return Numeric128{};
     }

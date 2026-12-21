@@ -212,7 +212,8 @@ struct LSTableColumnDictionary {
 // introducing a table -> expression layering edge).
 enum class LSTableDecimalKind : uint8_t {
   kNone = 0,
-  kDec64 = 1,  // p <= 18, scale <= 9, |unscaled| < 10^18 (int64_t, 8B/row).
+  kDec64 = 1,   // p <= 18, scale <= 9, |unscaled| < 10^18 (int64_t, 8B/row).
+  kDec128 = 2,  // 19 <= p <= 38, scale <= 9, |unscaled| < 10^38 (16B/row).
 };
 
 inline constexpr uint8_t kLSTableDecimal64MaxPrecision = 18;
@@ -260,13 +261,61 @@ struct LSTableDecimalSpec {
                              static_cast<uint64_t>(v), scale);
 }
 
+struct alignas(16) LSTableDecimal128 {
+  uint64_t lo{0};
+  int64_t hi{0};
+
+  [[nodiscard]] constexpr bool operator==(
+      const LSTableDecimal128&) const noexcept = default;
+
+  [[nodiscard]] static constexpr LSTableDecimal128 FromInt64(
+      int64_t v) noexcept {
+    return {static_cast<uint64_t>(v), v < 0 ? int64_t{-1} : int64_t{0}};
+  }
+  [[nodiscard]] static constexpr LSTableDecimal128 FromNumeric(
+      const Numeric128& n) noexcept {
+    return {n.RawLo(), n.RawHi()};
+  }
+  [[nodiscard]] constexpr Numeric128 ToNumeric(uint8_t scale) const noexcept {
+    return Numeric128::FromRaw(hi, lo, scale);
+  }
+  [[nodiscard]] constexpr bool FitsInt64() const noexcept {
+    const int64_t sign_hi =
+        static_cast<int64_t>(lo) < 0 ? int64_t{-1} : int64_t{0};
+    return hi == sign_hi;
+  }
+};
+static_assert(sizeof(LSTableDecimal128) == 16);
+static_assert(alignof(LSTableDecimal128) == 16);
+static_assert(std::is_standard_layout_v<LSTableDecimal128>);
+static_assert(std::is_trivially_copyable_v<LSTableDecimal128>);
+static_assert(offsetof(LSTableDecimal128, lo) == 0);
+static_assert(offsetof(LSTableDecimal128, hi) == 8);
+static_assert(std::has_unique_object_representations_v<LSTableDecimal128>);
+
+[[nodiscard]] constexpr bool IsValidLSTableDecimal128(
+    LSTableDecimal128 b) noexcept {
+  // Exact check for |((hi << 64) | lo)| < 10^38 without UB on INT128_MIN.
+  constexpr uint64_t kBoundHi = 0x4b3b4ca85a86c47aULL;
+  constexpr uint64_t kBoundLo = 0x098a224000000000ULL;
+  auto mag_hi = static_cast<uint64_t>(b.hi);
+  uint64_t mag_lo = b.lo;
+  if (b.hi < 0) {
+    mag_lo = ~mag_lo + 1ULL;
+    mag_hi = ~mag_hi + (mag_lo == 0 ? 1ULL : 0ULL);
+  }
+  return mag_hi < kBoundHi || (mag_hi == kBoundHi && mag_lo < kBoundLo);
+}
+
 [[nodiscard]] constexpr LSTableDecimalSpec MakeLSTableDecimalSpec(
     uint8_t precision, uint8_t scale) noexcept {
-  if (precision < 1 || precision > kLSTableDecimal64MaxPrecision ||
+  if (precision < 1 || precision > Numeric128::kMaxPrecision ||
       scale > Numeric128::kMaxNumericScale || scale > precision) {
     return {};
   }
-  return {.kind = LSTableDecimalKind::kDec64,
+  return {.kind = precision <= kLSTableDecimal64MaxPrecision
+                      ? LSTableDecimalKind::kDec64
+                      : LSTableDecimalKind::kDec128,
           .precision = precision,
           .scale = scale};
 }
@@ -274,8 +323,16 @@ struct LSTableDecimalSpec {
 [[nodiscard]] inline LSTableDecimalSpec ClassifyLSTableDecimal(
     const Column& col) noexcept {
   if (col.Type() != ValueType::kNumeric ||
-      col.GetDeclaredNumericKind() != DeclaredNumericKind::kNumeric ||
-      !col.HasNumericScale()) {
+      col.GetDeclaredNumericKind() != DeclaredNumericKind::kNumeric) {
+    return {};
+  }
+  // Bare NUMERIC has precision=0 and no explicit scale; Column::ValidateAnd-
+  // CoerceValue (and TPC-H ingestion) normalizes it to NUMERIC(38, 9).
+  if (col.NumericPrecision() == 0 && !col.HasNumericScale()) {
+    return MakeLSTableDecimalSpec(Numeric128::kDefaultPrecision,
+                                  Numeric128::kDefaultScale);
+  }
+  if (!col.HasNumericScale()) {
     return {};
   }
   return MakeLSTableDecimalSpec(col.NumericPrecision(), col.NumericScale());
@@ -305,6 +362,7 @@ struct LSTableColumnBlock {
   std::vector<uint16_t> for16_codes;
   std::span<const int64_t> int_cells;
   std::vector<TimestampValue> timestamps;
+  std::vector<LSTableDecimal128> decimals128;
   std::vector<uint8_t> varchar_bytes;
   std::vector<uint32_t> varchar_ends;
   std::vector<uint8_t> nulls;
@@ -318,6 +376,7 @@ struct LSTableColumnBlock {
   std::span<const uint8_t> for_bytes{};
   std::span<const uint8_t> nulls_view{};
   std::span<const TimestampValue> timestamps_view{};
+  std::span<const LSTableDecimal128> decimals128_view{};
   std::span<const uint8_t> varchar_bytes_view{};
   std::span<const uint32_t> varchar_ends_view{};
   // LSTable-native 11-scheme adaptive PAX representation for this block.
@@ -341,6 +400,16 @@ struct LSTableColumnBlock {
   [[nodiscard]] TimestampValue TimestampAt(size_t row) const noexcept {
     const std::span<const TimestampValue> ts = Timestamps();
     return row < ts.size() ? ts[row] : TimestampValue{};
+  }
+  [[nodiscard]] std::span<const LSTableDecimal128> Decimals128()
+      const noexcept {
+    return !decimals128_view.empty()
+               ? decimals128_view
+               : std::span<const LSTableDecimal128>(decimals128);
+  }
+  [[nodiscard]] LSTableDecimal128 Decimal128At(size_t row) const noexcept {
+    const std::span<const LSTableDecimal128> d = Decimals128();
+    return row < d.size() ? d[row] : LSTableDecimal128{};
   }
   [[nodiscard]] std::span<const uint8_t> VarcharBytes() const noexcept {
     return !varchar_bytes_view.empty()
@@ -383,6 +452,9 @@ struct LSTableColumnBlock {
   [[nodiscard]] Numeric128 NumericAt(size_t row) const noexcept {
     if (decimal_kind == LSTableDecimalKind::kDec64) {
       return LSTableDecimal64ToNumeric(IntAt(row), decimal_scale);
+    }
+    if (decimal_kind == LSTableDecimalKind::kDec128) {
+      return Decimal128At(row).ToNumeric(decimal_scale);
     }
     return Numeric128{};
   }
@@ -546,6 +618,7 @@ struct LSTableLazyDecodedBlock {
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized cache payload.
   std::unique_ptr<uint8_t[]> owned_dict_codes;
   std::vector<TimestampValue> owned_timestamps;
+  std::vector<LSTableDecimal128> owned_decimals128;
   std::vector<uint8_t> owned_varchar_bytes;
   std::vector<uint32_t> owned_varchar_ends;
   std::shared_ptr<const platform::MemoryMap> backing_mmap;

@@ -108,6 +108,9 @@ constexpr bool IsTimestampType(ValueType t) noexcept {
 constexpr bool IsDec64Kind(LSTableDecimalKind k) noexcept {
   return k == LSTableDecimalKind::kDec64;
 }
+constexpr bool IsDec128Kind(LSTableDecimalKind k) noexcept {
+  return k == LSTableDecimalKind::kDec128;
+}
 constexpr bool IsInt64Storage(ValueType t, LSTableDecimalKind k) noexcept {
   return IsIntLikeType(t) || (t == ValueType::kNumeric && IsDec64Kind(k));
 }
@@ -740,9 +743,11 @@ struct WriterColBuf {
   double min_double{kDblInf};
   double max_double{-kDblInf};
   bool has_nonzero_nanos{false};
+  bool has_wide_dec128{false};
   std::vector<uint8_t> nulls;
   std::vector<int64_t> ints;
   std::vector<TimestampValue> timestamps;
+  std::vector<LSTableDecimal128> decimals128;
   std::vector<uint8_t> vbytes;
   std::vector<uint32_t> vends;
 
@@ -751,6 +756,7 @@ struct WriterColBuf {
     is_unsigned = u;
     has_null = has_nonnull = has_min_max = has_double_min_max = has_nan = false;
     has_nonzero_nanos = false;
+    has_wide_dec128 = false;
     all_single_byte = IsByteStringType(t);
     min_int = kI64Max;
     max_int = kI64Min;
@@ -761,6 +767,7 @@ struct WriterColBuf {
     nulls.clear();
     ints.clear();
     timestamps.clear();
+    decimals128.clear();
     vbytes.clear();
     vends.clear();
   }
@@ -804,7 +811,11 @@ struct WriterColBuf {
         nulls.assign(cur_row, uint8_t{0});
       }
       nulls.push_back(uint8_t{1});
-      ints.push_back(0);
+      if (IsDec128Kind(st->decimal.kind)) {
+        decimals128.push_back(LSTableDecimal128{});
+      } else {
+        ints.push_back(0);
+      }
       st->synopsis.AddNull();
       return Status::kSuccess;
     }
@@ -815,6 +826,22 @@ struct WriterColBuf {
     if (num.Scale() != st->decimal.scale) {
       return StatusError(StatusCode::kNotImplemented,
                          "tlcs numeric column has non-uniform scale");
+    }
+    if (IsDec128Kind(st->decimal.kind)) {
+      const LSTableDecimal128 bits = LSTableDecimal128::FromNumeric(num);
+      if (!IsValidLSTableDecimal128(bits)) {
+        return BadArg("tlcs Decimal128 value out of range");
+      }
+      if (has_null) {
+        nulls.push_back(uint8_t{0});
+      }
+      has_nonnull = true;
+      if (!bits.FitsInt64()) {
+        has_wide_dec128 = true;
+      }
+      decimals128.push_back(bits);
+      stats->AddNumeric(c, num);
+      return Status::kSuccess;
     }
     if (st->decimal.kind != LSTableDecimalKind::kDec64) {
       return StatusError(StatusCode::kNotImplemented,
@@ -1060,6 +1087,39 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
             htole32(is_null ? uint32_t{0}
                             : static_cast<uint32_t>(col.timestamps[r].nanos));
         std::memcpy(ns_dst + (size_t{r} * 4), &ns_le, sizeof(ns_le));
+      }
+    }
+    m->for_base = 0;
+    m->for_width = sub;
+    if (((!opts.disable_comp && opts.forced != Enc::kFor) ||
+         opts.forced == Enc::kZstdNumeric) &&
+        tlcs_compression::TryCompressZstdFrame(
+            s1, static_cast<uint8_t>(Enc::kFor), sub, opts.zstd_level, &s2) &&
+        (opts.forced == Enc::kZstdNumeric || s2.size() < s1.size())) {
+      m->for_width = 0;
+      return write_data(Enc::kZstdNumeric, s2.data(), s2.size());
+    }
+    return write_data(Enc::kFor, s1.data(), s1.size());
+  }
+
+  if (IsDec128Kind(st.decimal.kind)) {
+    // TLCS v4 Decimal128 SoA layout: n * LE uint64 lo (sign-extended from
+    // int64 on decode when sub == 8), followed by n * LE int64 hi when any
+    // non-NULL row falls outside signed int64 (sub == 16).
+    const uint8_t sub = col.has_wide_dec128 ? uint8_t{16} : uint8_t{8};
+    s1.resize(size_t{n} * sub);
+    uint8_t* const lo_dst = s1.data();
+    uint8_t* const hi_dst = s1.data() + (size_t{n} * 8);
+    for (uint32_t r = 0; r < n; ++r) {
+      const bool is_null = col.has_null && col.nulls[r] != 0;
+      const uint64_t lo_le =
+          htole64(is_null ? uint64_t{0} : col.decimals128[r].lo);
+      std::memcpy(lo_dst + (size_t{r} * 8), &lo_le, sizeof(lo_le));
+      if (sub == 16) {
+        const uint64_t hi_le =
+            htole64(is_null ? uint64_t{0}
+                            : static_cast<uint64_t>(col.decimals128[r].hi));
+        std::memcpy(hi_dst + (size_t{r} * 8), &hi_le, sizeof(hi_le));
       }
     }
     m->for_base = 0;
@@ -1356,6 +1416,10 @@ bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
         return (m.for_width == 8 || m.for_width == 12) && m.for_base == 0 &&
                m.data_size == uint64_t{rc} * m.for_width;
       }
+      if (IsDec128Kind(m.decimal_kind)) {
+        return (m.for_width == 8 || m.for_width == 16) && m.for_base == 0 &&
+               m.data_size == uint64_t{rc} * m.for_width;
+      }
       return IsInt64Storage(t, m.decimal_kind) &&
              (m.for_width == 0 || m.for_width == 1 || m.for_width == 2 ||
               m.for_width == 4 || m.for_width == 8) &&
@@ -1367,7 +1431,8 @@ bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
     case Enc::kXorDouble:
       return t == ValueType::kDouble && m.data_size > 0;
     case Enc::kZstdNumeric:
-      return (IsInt64Storage(t, m.decimal_kind) || t == ValueType::kDouble ||
+      return (IsInt64Storage(t, m.decimal_kind) ||
+              IsDec128Kind(m.decimal_kind) || t == ValueType::kDouble ||
               IsTimestampType(t)) &&
              m.data_size > 0;
     case Enc::kPaxNativeNumeric:
@@ -1912,6 +1977,54 @@ Status DecodeTimestampToDst(const Meta& m, uint32_t n, const uint8_t* nulls,
   return Status::kSuccess;
 }
 
+Status DecodeDecimal128ToDst(const Meta& m, uint32_t n, const uint8_t* nulls,
+                             U8Span data, LSTableDecimal128* dst) {
+  if (m.encoding == Enc::kConstNull || n == 0) {
+    std::fill_n(dst, n, LSTableDecimal128{});
+    return Status::kSuccess;
+  }
+  uint8_t sub = 0;
+  U8Span inner;
+  tlcs_compression::ZstdDecodedFrame frame;
+  std::vector<uint8_t> fallback;
+  if (m.encoding == Enc::kFor) {
+    RETURN_IF_FAIL(Require((m.for_width == 8 || m.for_width == 16) &&
+                               m.for_base == 0 &&
+                               data.size() == uint64_t{n} * m.for_width,
+                           "tlcs corrupt raw Decimal128 block"));
+    sub = m.for_width;
+    inner = data;
+  } else if (m.encoding == Enc::kZstdNumeric) {
+    uint8_t tag = 0;
+    RETURN_IF_FAIL(Require(DecompressZstdFrameForBlockDecode(
+                               data, &tag, &sub, &frame, &fallback, &inner) &&
+                               static_cast<Enc>(tag) == Enc::kFor &&
+                               (sub == 8 || sub == 16) &&
+                               inner.size() == uint64_t{n} * sub,
+                           "tlcs corrupt zstd Decimal128 block"));
+  } else {
+    return Corrupt("tlcs invalid Decimal128 encoding");
+  }
+  const uint8_t* const lo_src = inner.data();
+  const uint8_t* const hi_src = inner.data() + (size_t{n} * 8);
+  for (uint32_t r = 0; r < n; ++r) {
+    if (nulls != nullptr && nulls[r] != 0) {
+      dst[r] = LSTableDecimal128{};
+      continue;
+    }
+    const uint64_t lo = ReadLe64(lo_src + (size_t{r} * 8));
+    const LSTableDecimal128 bits =
+        sub == 16 ? LSTableDecimal128{lo, std::bit_cast<int64_t>(ReadLe64(
+                                              hi_src + (size_t{r} * 8)))}
+                  : LSTableDecimal128::FromInt64(std::bit_cast<int64_t>(lo));
+    if (!IsValidLSTableDecimal128(bits)) {
+      return Corrupt("tlcs Decimal128 value out of range");
+    }
+    dst[r] = bits;
+  }
+  return Status::kSuccess;
+}
+
 Status DecodeVarCharToDst(const Meta& m, uint32_t n, const uint8_t* nulls,
                           U8Span data, U8Span aux,
                           const LSTableColumnDictionary* dict, bool expand_dict,
@@ -2339,6 +2452,24 @@ Status DecodeFullColumnCore(const StreamReader& reader,
     RETURN_IF_FAIL(DecodeTimestampToDst(m, n, np, d_span, ts_out->data()));
     if (opt.lazy != nullptr) {
       opt.dc->timestamps_view = opt.lazy->owned_timestamps;
+    }
+    return Status::kSuccess;
+  }
+
+  if (IsDec128Kind(m.decimal_kind)) {
+    std::vector<LSTableDecimal128>* d_out =
+        opt.lazy != nullptr
+            ? &opt.lazy->owned_decimals128
+            : (opt.chunk != nullptr
+                   ? &opt.chunk->decimal128_cells
+                   : (opt.dc != nullptr ? &opt.dc->decimals128 : nullptr));
+    if (d_out == nullptr) {
+      return BadArg("tlcs decode invalid Decimal128 destination");
+    }
+    d_out->resize(n);
+    RETURN_IF_FAIL(DecodeDecimal128ToDst(m, n, np, d_span, d_out->data()));
+    if (opt.lazy != nullptr) {
+      opt.dc->decimals128_view = opt.lazy->owned_decimals128;
     }
     return Status::kSuccess;
   }
@@ -3262,6 +3393,7 @@ size_t TlcsFile::EstimateDecodedChunkBytes(
   return sizeof(DecodedColumnChunk) + c.nulls.capacity() +
          (c.int_cells.capacity() * sizeof(int64_t)) +
          (c.timestamp_cells.capacity() * sizeof(TimestampValue)) +
+         (c.decimal128_cells.capacity() * sizeof(LSTableDecimal128)) +
          c.dict_codes.capacity() + c.varchar_bytes.capacity() +
          (c.varchar_ends.capacity() * sizeof(uint32_t));
 }
@@ -4242,6 +4374,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       OocQueryScope::RecordDecode(
           col.nulls.size() + col.int_cells.size() * sizeof(int64_t) +
           col.timestamp_cells.size() * sizeof(TimestampValue) +
+          col.decimal128_cells.size() * sizeof(LSTableDecimal128) +
           col.dict_codes.size() + col.varchar_bytes.size() +
           col.varchar_ends.size() * sizeof(uint32_t));
     }
@@ -4272,6 +4405,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
           : IsTimestampType(m.type)
               ? (out->columns[idx].timestamp_cells.size() *
                  sizeof(TimestampValue))
+          : IsDec128Kind(m.decimal_kind)
+              ? (out->columns[idx].decimal128_cells.size() *
+                 sizeof(LSTableDecimal128))
               : (out->columns[idx].int_cells.size() * 8);
       RecordTlcsBlockDecode(cid, blk.row_count, decoded_bytes);
     }
@@ -4502,6 +4638,55 @@ Status DecodeSingleRowCell(const StreamReader& sr, const Meta& m,
       return Corrupt("tlcs point decode invalid timestamp encoding");
     }
     *out_val = BuildCellValue(col, false, 0, {}, ts);
+    return Status::kSuccess;
+  }
+  if (IsDec128Kind(m.decimal_kind)) {
+    LSTableDecimal128 bits{};
+    if (m.encoding == Enc::kFor) {
+      RETURN_IF_FAIL(
+          Require((m.for_width == 8 || m.for_width == 16) && m.for_base == 0 &&
+                      m.data_size == uint64_t{row_count} * m.for_width,
+                  "tlcs point decode corrupt Decimal128 meta"));
+      U8Span sp;
+      RETURN_IF_FAIL(
+          sr.Read(m.data_offset + (uint64_t{row_idx} * 8), 8, c, nullptr, &sp));
+      const uint64_t lo = ReadLe64(sp.data());
+      if (m.for_width == 16) {
+        RETURN_IF_FAIL(sr.Read(
+            m.data_offset + (uint64_t{row_count} * 8) + (uint64_t{row_idx} * 8),
+            8, c, nullptr, &sp));
+        bits = {lo, std::bit_cast<int64_t>(ReadLe64(sp.data()))};
+      } else {
+        bits = LSTableDecimal128::FromInt64(std::bit_cast<int64_t>(lo));
+      }
+      *dec_bytes = m.for_width;
+    } else if (m.encoding == Enc::kZstdNumeric) {
+      U8Span ds;
+      RETURN_IF_FAIL(sr.Read(m.data_offset, m.data_size, c, nullptr, &ds));
+      uint8_t tag = 0, sub = 0;
+      tlcs_compression::ZstdDecodedFrame frame;
+      std::vector<uint8_t> fallback;
+      U8Span inner;
+      RETURN_IF_FAIL(Require(DecompressZstdFrameForBlockDecode(
+                                 ds, &tag, &sub, &frame, &fallback, &inner) &&
+                                 static_cast<Enc>(tag) == Enc::kFor &&
+                                 (sub == 8 || sub == 16) &&
+                                 inner.size() == uint64_t{row_count} * sub,
+                             "tlcs point decode corrupt zstd Decimal128"));
+      const uint64_t lo = ReadLe64(inner.data() + (size_t{row_idx} * 8));
+      bits = sub == 16
+                 ? LSTableDecimal128{lo, std::bit_cast<int64_t>(
+                                             ReadLe64(inner.data() +
+                                                      (size_t{row_count} * 8) +
+                                                      (size_t{row_idx} * 8)))}
+                 : LSTableDecimal128::FromInt64(std::bit_cast<int64_t>(lo));
+      *dec_bytes = sub;
+    } else {
+      return Corrupt("tlcs point decode invalid Decimal128 encoding");
+    }
+    RETURN_IF_FAIL(Require(IsValidLSTableDecimal128(bits),
+                           "tlcs point decode Decimal128 out of range"));
+    *out_val = Value::Numeric(bits.ToNumeric(m.decimal_scale));
     return Status::kSuccess;
   }
   std::string tmp_s;
@@ -4831,6 +5016,8 @@ BlockStorageLayout InspectBlockLayout(const Meta& m, uint32_t rc, bool um,
     }
   } else if (IsTimestampType(m.type)) {
     r.vc_heap = uint64_t{rc} * sizeof(TimestampValue);
+  } else if (IsDec128Kind(m.decimal_kind)) {
+    r.vc_heap = uint64_t{rc} * sizeof(LSTableDecimal128);
   } else if (m.encoding == Enc::kConstNull ||
              (m.encoding == Enc::kNarrowDict && dict_act)) {
     r.mapped_varchar = true;
@@ -5392,6 +5579,7 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
     bytes += size_t{bm.row_count} * sizeof(int64_t);
   }
   bytes += (lazy->owned_timestamps.size() * sizeof(TimestampValue)) +
+           (lazy->owned_decimals128.size() * sizeof(LSTableDecimal128)) +
            lazy->owned_varchar_bytes.size() +
            (lazy->owned_varchar_ends.size() * sizeof(uint32_t));
   lazy->charged_bytes = bytes;
