@@ -172,6 +172,8 @@ FinalRead == <>(gen = MaxGeneration /\ ctx.read = gen /\ Ready(gen))
 
 `JAVA_TOOL_OPTIONS='-XX:ActiveProcessorCount=6 -Xmx6g' TLC_TIMEOUT=4h bash tlaplus/run.sh fixed` で同じモデルと不変条件を再検査した。6 worker、32 分 42 秒で 309,035,011 状態を生成し、異なる 66,382,276 状態を深さ 54 まで探索した。未探索 0、反例なし、終了コード 0。これで 91 構成が期待と一致し、`fixed_2pages` の探索が残る。
 
+同条件で `fixed_2pages` は 4 時間で時間切れ（TLC の終了コード 124）。最後の報告は深さ 43、異なる状態 642,921,037、未探索 33,537,845。ここまでに反例の報告はない。探索完了までは 91/92 構成のままとする。
+
 TLC の評価エラーを負例の成功から除外した結果、FlockExchange の初回試行と次状態の不具合が判明し、修正後の通常構成は 55,480 状態を探索した。
 
 [ハッシュ構築モデル](../../tlaplus/LambHashBuild.tla) では `SuccessSpec` による無故障系の 590 状態と、worker の失敗を許す系で `FinalRead` に違反する 948 状態を回帰検査にした。失敗時に最終出力を要求する仕様にはしていない。
