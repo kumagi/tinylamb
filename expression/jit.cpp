@@ -256,9 +256,16 @@ CompiledModuleHandle::~CompiledModuleHandle() {
                                           charged_bytes_);
   }
 }
+namespace {
+std::atomic<SharedOrcJitEngine*> g_jit_engine_instance{nullptr};
+}  // namespace
 SharedOrcJitEngine& SharedOrcJitEngine::Global() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const instance = new SharedOrcJitEngine();
+  static auto* const instance = [] {
+    auto* engine = new SharedOrcJitEngine();
+    g_jit_engine_instance.store(engine, std::memory_order_release);
+    return engine;
+  }();
   return *instance;
 }
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit);
@@ -451,6 +458,22 @@ void SharedOrcJitEngine::RemoveTracker(
   total_removals_.fetch_add(1, std::memory_order_relaxed);
 }
 #endif  // TINYLAMB_HAS_LLVM
+uint64_t TotalJitCompilesForTest() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  return engine ? engine->TotalCompilesForTest() : 0;
+#else
+  return 0;
+#endif
+}
+uint64_t TotalJitRemovalsForTest() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  return engine ? engine->TotalRemovalsForTest() : 0;
+#else
+  return 0;
+#endif
+}
 }  // namespace jit_detail
 // ORC machine code lacks Clang UBSan's function-type header before entry.
 #ifdef __clang__

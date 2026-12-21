@@ -114,6 +114,12 @@ class JitCacheRegistry {
   alignas(64) std::atomic<size_t> test_budget_override_bytes_{0};
 };
 
+// Process-wide ORC compile/removal counters for tests. Declared outside
+// TINYLAMB_HAS_LLVM (which is PRIVATE to tinylamb_expression) so test binaries
+// can observe them without pulling in LLVM headers; return 0 when LLVM is off.
+[[nodiscard]] uint64_t TotalJitCompilesForTest() noexcept;
+[[nodiscard]] uint64_t TotalJitRemovalsForTest() noexcept;
+
 // Keyed singleflight + bounded LRU cache; compile_fn and eviction dtors run
 // outside mu_, and ReclaimTryLock uses try_to_lock to avoid lock inversions.
 template <typename Key, typename ValuePtr, typename Hash = std::hash<Key>,

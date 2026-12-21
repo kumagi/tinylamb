@@ -2265,10 +2265,7 @@ TEST(JitTest, BatchSelectionBranchesAndRebindsFrames) {
   };
   const std::array inputs{K::Input::kPassThrough, K::Input::kSelection,
                           K::Input::kDense};
-#ifdef TINYLAMB_HAS_LLVM
-  const uint64_t compiles_before =
-      jit_detail::SharedOrcJitEngine::Global().TotalCompilesForTest();
-#endif
+  const uint64_t compiles_before = jit_detail::TotalJitCompilesForTest();
   const size_t cached_before =
       jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
   K compiled(inputs, false, true);
@@ -2276,10 +2273,7 @@ TEST(JitTest, BatchSelectionBranchesAndRebindsFrames) {
   EXPECT_FALSE(compiled.Native());
   EXPECT_EQ(jit_detail::JitCacheRegistry::Global().TotalCachedBytes(),
             cached_before);
-#ifdef TINYLAMB_HAS_LLVM
-  EXPECT_EQ(jit_detail::SharedOrcJitEngine::Global().TotalCompilesForTest(),
-            compiles_before);
-#endif
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before);
   for (int32_t decision : {-2, -1, 0, 1}) {
     Frame frame{decision};
     compiled.Run(&frame, calls);
@@ -4844,10 +4838,7 @@ TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
   ASSERT_TRUE(st.ok());
   const size_t before_reclaim_bytes =
       jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
-#ifdef TINYLAMB_HAS_LLVM
-  const uint64_t removals_before =
-      jit_detail::SharedOrcJitEngine::Global().TotalRemovalsForTest();
-#endif
+  const uint64_t removals_before = jit_detail::TotalJitRemovalsForTest();
   const size_t reclaimed =
       jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
 
@@ -4883,15 +4874,9 @@ TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
   for (auto& prog : held_progs) {
     prog.reset();
   }
-#ifdef TINYLAMB_HAS_LLVM
   EXPECT_GT(before_reclaim_bytes, 0U);
   EXPECT_GT(reclaimed, 0U);
-  EXPECT_GT(jit_detail::SharedOrcJitEngine::Global().TotalRemovalsForTest(),
-            removals_before);
-#else
-  (void)before_reclaim_bytes;
-  (void)reclaimed;
-#endif
+  EXPECT_GT(jit_detail::TotalJitRemovalsForTest(), removals_before);
 }
 
 TEST(JitTest, BranchlessLazyVariantUpdatesCacheRegistryBytes) {
@@ -6984,19 +6969,14 @@ TEST(JitTest, Step0LookupNeverCompilesAndCacheHoldsOver64Kernels) {
   const JitPackedLayout layout{.bits = 7};
   const uint8_t col_map[] = {0};
 
-#ifdef TINYLAMB_HAS_LLVM
-  auto& engine = jit_detail::SharedOrcJitEngine::Global();
-  const uint64_t before = engine.TotalCompilesForTest();
-#endif
+  const uint64_t before = jit_detail::TotalJitCompilesForTest();
   EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
   EXPECT_FALSE(JitInt64Kernels::LookupStage(progs, &pred).has_value());
   EXPECT_FALSE(JitInt64Kernels::LookupSelection(pred).has_value());
   EXPECT_FALSE(JitInt64Kernels::LookupPackedSelection(
                    pred, std::span(&layout, 1), col_map)
                    .has_value());
-#ifdef TINYLAMB_HAS_LLVM
-  EXPECT_EQ(engine.TotalCompilesForTest(), before);
-#endif
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), before);
   if (!JitInt64Kernels::Available()) return;
 
   ASSERT_TRUE(JitInt64Kernels::CompileStage(stage).has_value());
@@ -7005,9 +6985,8 @@ TEST(JitTest, Step0LookupNeverCompilesAndCacheHoldsOver64Kernels) {
   ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
                   pred, std::span(&layout, 1), col_map)
                   .has_value());
-#ifdef TINYLAMB_HAS_LLVM
-  const uint64_t after_compile = engine.TotalCompilesForTest();
-#endif
+  const uint64_t after_compile = jit_detail::TotalJitCompilesForTest();
+  EXPECT_EQ(after_compile, before + 4U);
 
   auto& budget = ProcessMemoryBudget::Global();
   const auto saved = budget.ColumnarPoolLimit();
@@ -7024,9 +7003,7 @@ TEST(JitTest, Step0LookupNeverCompilesAndCacheHoldsOver64Kernels) {
                    PredicateStage(BinaryOperation::kNotEquals))
                    .has_value());
   budget.SetColumnarPoolLimitForTest(saved);
-#ifdef TINYLAMB_HAS_LLVM
-  EXPECT_EQ(engine.TotalCompilesForTest(), after_compile);
-#endif
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), after_compile);
 
   // M8: Int64KernelsCache retains > 64 distinct packed-layout kernels without
   // evicting the earliest entry.
@@ -7042,17 +7019,14 @@ TEST(JitTest, Step0LookupNeverCompilesAndCacheHoldsOver64Kernels) {
         JitInt64Kernels::CompilePackedSelection(pred, std::span(&l, 1), col_map)
             .has_value());
   }
-#ifdef TINYLAMB_HAS_LLVM
-  const uint64_t after_72 = engine.TotalCompilesForTest();
-#endif
+  const uint64_t after_72 = jit_detail::TotalJitCompilesForTest();
+  EXPECT_EQ(after_72, after_compile + 72U);
   for (const auto& l : layouts) {
     EXPECT_TRUE(
         JitInt64Kernels::LookupPackedSelection(pred, std::span(&l, 1), col_map)
             .has_value());
   }
-#ifdef TINYLAMB_HAS_LLVM
-  EXPECT_EQ(engine.TotalCompilesForTest(), after_72);
-#endif
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), after_72);
 
   cache.Reclaim(SIZE_MAX);
   EXPECT_FALSE(JitInt64Kernels::LookupPackedSelection(
