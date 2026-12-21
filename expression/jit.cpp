@@ -1224,16 +1224,16 @@ bool CheckGroupAggDisjoint(span<const JitGroupAggSpec> specs, bool uses_tags,
                            const uint32_t* mapping, size_t offset,
                            const uint32_t* multiplicities,
                            JitGroupAggKernel::Encoding encoding) noexcept {
-  if (gids == nullptr || slots == nullptr) return false;
+  if (slots == nullptr) return false;
   if (offset > std::numeric_limits<size_t>::max() - count) {
     return FailOverlap();
   }
-  uint32_t min_gid = gids[0], max_gid = gids[0];
+  uint32_t min_gid = gids != nullptr ? gids[0] : 0U, max_gid = min_gid;
   uint64_t min_phys = std::numeric_limits<uint64_t>::max(), max_phys = 0;
   size_t last_i = 0;
   for (size_t i = 0; i < count;) {
     last_i = i;
-    const uint32_t gid = gids[i];
+    const uint32_t gid = gids != nullptr ? gids[i] : 0U;
     min_gid = std::min(min_gid, gid);
     max_gid = std::max(max_gid, gid);
     const size_t logical = i + offset;
@@ -7203,14 +7203,448 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
           fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
     }
   }
-  BB *entry = u.b.GetInsertBlock(), *loop = u.BB(fn, "loop"),
+  BB *single_check = u.BB(fn, "single.check"),
+     *single_entry = u.BB(fn, "single.entry"),
+     *gen_entry = u.BB(fn, "gen.entry"), *loop = u.BB(fn, "loop"),
      *body = u.BB(fn, "body"), *store = u.BB(fn, "commit"),
      *error = u.BB(fn, "reject"), *done = u.BB(fn, "done");
-  auto* dense = u.Eq(mapping, llvm::ConstantPointerNull::get(u.b.getPtrTy()));
+  auto* is_single = u.b.CreateIsNull(gids);
+  auto* unit_weight = u.b.CreateIsNull(weights);
+  auto* dense = u.b.CreateIsNull(mapping);
+  auto* f64 = u.b.getDoubleTy();
+  auto* wide = u.b.getInt128Ty();
+  auto* null_ptr = llvm::ConstantPointerNull::get(u.b.getPtrTy());
+  BB* dispatch_bb = u.b.GetInsertBlock();
+  CBr(u, u.And(is_single, unit_weight), single_check, gen_entry);
+
+  // L9/L6/K5a single-group (gids == nullptr, unit weight) fast path: skip
+  // loading all-zero gids, promote accumulators to SSA PHIs (1 load at entry,
+  // 1 store at exit only when err_acc == 0), interleave K = 2 independent
+  // accumulators for associative ops (never raw fadd), and accumulate SUM(i64)
+  // in i64 per <=1024-row tile with Int128 replay on overflow.
+  SetIP(u, single_check);
+  auto slot0_addr = [&](size_t a, unsigned field) {
+    return Gep(u, slot_ty, slots, {u.I64(a), u.I32(field)});
+  };
+  vector<Val*> init_cnt(specs.size(), nullptr);
+  vector<Val*> init_lo(specs.size(), nullptr);
+  vector<Val*> init_hi(specs.size(), nullptr);
+  vector<Val*> init_tag(specs.size(), nullptr);
+  vector<Val*> init_is_exact(specs.size(), nullptr);
+  Val* can_single = BTrue(u);
+  Val* any_exact_ptr = BFalse(u);
+  Val* any_inline_lazy = BFalse(u);
+  bool has_double_minmax = false;
+  bool any_physical = false;
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    init_cnt[a] = u.Load(u.i64, slot0_addr(a, 0));
+    can_single =
+        u.And(can_single,
+              u.And(u.b.CreateICmpSGE(init_cnt[a], u.I64(0)),
+                    u.Ule(count, u.Sub(u.I64(U64(kI64Max)), init_cnt[a]))));
+    if (spec.kind == Agg::kCountStar) continue;
+    any_physical |= !spec.logical;
+    if (spec.kind == Agg::kCountExpr) continue;
+    if (spec.kind != Agg::kSumDouble)
+      init_lo[a] = u.Load(u.i64, slot0_addr(a, 1));
+    if (spec.kind == Agg::kSumInt64)
+      init_hi[a] = u.Load(u.i64, slot0_addr(a, 2));
+    if (spec.meta_kind_byte != 0 ||
+        (spec.kind == Agg::kSumDouble && spec.lazy_exact_f64))
+      init_tag[a] = u.LoadAt(u.i8, tags, u.I64(a));
+    if (spec.kind == Agg::kSumDouble) {
+      if (!spec.lazy_exact_f64) {
+        any_exact_ptr = BTrue(u);
+      } else {
+        init_is_exact[a] = u.Eq(u.And(init_tag[a], I8(u, 7)), I8(u, 5));
+        any_exact_ptr = u.Or(any_exact_ptr, init_is_exact[a]);
+        any_inline_lazy = u.Or(any_inline_lazy, u.Not(init_is_exact[a]));
+      }
+    }
+    if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble)
+      has_double_minmax = true;
+  }
+  Val* any_can_reject =
+      has_double_minmax ? static_cast<Val*>(BTrue(u)) : any_inline_lazy;
+  // Never mutate an in-place ExactF64Sum* alongside a fallible aggregate in
+  // the same uncheckpointed tile.
+  can_single = u.And(can_single, u.Not(u.And(any_exact_ptr, any_can_reject)));
+  CBr(u, can_single, single_entry, gen_entry, u.LikelyWeights());
+
+  SetIP(u, single_entry);
+  vector<Val*> exact_ptr(specs.size(), nullptr);
+  struct RunIdx {
+    int cnt{-1}, val{-1}, tot{-1}, emp{-1};
+  };
+  vector<RunIdx> ridx(specs.size());
+  vector<Val*> run_inits;
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    ridx[a].cnt = static_cast<int>(run_inits.size());
+    run_inits.push_back(init_cnt[a]);
+    if (spec.kind == Agg::kSumInt64) {
+      Val* prior = u.Or(u.b.CreateShl(u.b.CreateZExt(init_hi[a], wide), 64),
+                        u.b.CreateZExt(init_lo[a], wide));
+      ridx[a].tot = static_cast<int>(run_inits.size());
+      run_inits.push_back(u.Sel(u.Eq(init_cnt[a], u.I64(0)),
+                                llvm::ConstantInt::get(wide, 0), prior));
+    } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64 ||
+               spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+      ridx[a].val = static_cast<int>(run_inits.size());
+      run_inits.push_back(init_lo[a]);
+    } else if (spec.kind == Agg::kSumDouble) {
+      if (!spec.lazy_exact_f64) {
+        exact_ptr[a] = u.Load(u.ptr, slot0_addr(a, 1));
+      } else {
+        exact_ptr[a] = u.IfElse(
+            init_is_exact[a], "exact.ptr",
+            [&]() -> Val* { return u.Load(u.ptr, slot0_addr(a, 1)); },
+            [&]() -> Val* { return null_ptr; });
+        init_lo[a] = u.IfElse(
+            init_is_exact[a], "inline.lo", [&]() -> Val* { return u.I64(0); },
+            [&]() -> Val* { return u.Load(u.i64, slot0_addr(a, 1)); });
+        ridx[a].val = static_cast<int>(run_inits.size());
+        run_inits.push_back(init_lo[a]);
+        ridx[a].emp = static_cast<int>(run_inits.size());
+        run_inits.push_back(u.Eq(u.And(init_tag[a], I8(u, 7)), I8(u, 0)));
+      }
+    }
+  }
+  BB* single_preheader = u.b.GetInsertBlock();
+  BB* tile_hdr = u.BB(fn, "single.tile.h");
+  BB* tile_body = u.BB(fn, "single.tile.b");
+  BB* tile_ok = u.BB(fn, "single.tile.ok");
+  BB* single_reject = u.BB(fn, "single.reject");
+  BB* single_partial = u.BB(fn, "single.partial");
+  BB* single_done = u.BB(fn, "single.done");
+  BB* single_commit = u.BB(fn, "single.commit");
+  BB* single_ret = u.BB(fn, "single.ret");
+  Br(u, tile_hdr);
+
+  SetIP(u, tile_hdr);
+  auto* tile_start = u.b.CreatePHI(u.i64, 2, "tile_start");
+  tile_start->addIncoming(u.I64(0), single_preheader);
+  vector<llvm::PHINode*> run_phis;
+  run_phis.reserve(run_inits.size());
+  for (Val* init : run_inits) {
+    auto* p = u.b.CreatePHI(init->getType(), 2);
+    p->addIncoming(init, single_preheader);
+    run_phis.push_back(p);
+  }
+  CBr(u, u.Ult(tile_start, count), tile_body, single_done);
+
+  SetIP(u, tile_body);
+  constexpr uint64_t kSingleTileRows = 1024;
+  Val* tile_rem = u.Sub(count, tile_start);
+  Val* tile_len = u.Sel(u.Ult(tile_rem, u.I64(kSingleTileRows)), tile_rem,
+                        u.I64(kSingleTileRows));
+  Val* tile_end = u.b.CreateAdd(tile_start, tile_len, "", /*HasNUW=*/true,
+                                /*HasNSW=*/false);
+  const bool interleave = specs.size() <= 8;
+  Val* pair_end = interleave
+                      ? u.Add(tile_start, u.And(tile_len, u.I64(~uint64_t{1})))
+                      : tile_start;
+  struct TileIdx {
+    int c0{-1}, c1{-1}, s0{-1}, s1{-1}, ovf{-1}, h0{-1}, h1{-1}, v0{-1}, v1{-1},
+        emp{-1};
+  };
+  vector<TileIdx> tidx(specs.size());
+  vector<Val*> tile_inits;
+  const int err_idx = 0;
+  tile_inits.push_back(BFalse(u));
+  auto add_ti = [&](Val* v) {
+    const int idx = static_cast<int>(tile_inits.size());
+    tile_inits.push_back(v);
+    return idx;
+  };
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    if (spec.kind == Agg::kCountStar) continue;
+    if (spec.kind == Agg::kCountExpr ||
+        (spec.kind == Agg::kSumDouble && !spec.lazy_exact_f64)) {
+      tidx[a].c0 = add_ti(u.I64(0));
+      tidx[a].c1 = add_ti(u.I64(0));
+    } else if (spec.kind == Agg::kSumInt64) {
+      tidx[a].c0 = add_ti(u.I64(0));
+      tidx[a].c1 = add_ti(u.I64(0));
+      tidx[a].s0 = add_ti(u.I64(0));
+      tidx[a].s1 = add_ti(u.I64(0));
+      tidx[a].ovf = add_ti(BFalse(u));
+    } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
+      tidx[a].c0 = add_ti(u.I64(0));
+      tidx[a].c1 = add_ti(u.I64(0));
+      tidx[a].h0 = add_ti(u.Ne(run_phis[ridx[a].cnt], u.I64(0)));
+      tidx[a].v0 = add_ti(run_phis[ridx[a].val]);
+      tidx[a].h1 = add_ti(BFalse(u));
+      tidx[a].v1 = add_ti(u.I64(0));
+    } else if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+      // Strictly K = 1 in row order: strict olt/ogt keeps the first-seen zero
+      // sign bit on {-0.0, +0.0} ties, which is not commutative.
+      tidx[a].c0 = add_ti(u.I64(0));
+      tidx[a].h0 = add_ti(u.Ne(run_phis[ridx[a].cnt], u.I64(0)));
+      tidx[a].v0 = add_ti(run_phis[ridx[a].val]);
+    } else if (spec.kind == Agg::kSumDouble && spec.lazy_exact_f64) {
+      tidx[a].c0 = add_ti(u.I64(0));
+      tidx[a].v0 = add_ti(run_phis[ridx[a].val]);
+      tidx[a].emp = add_ti(run_phis[ridx[a].emp]);
+    } else {
+      return false;
+    }
+  }
+  auto row_for = [&](Val* idx, bool logical_col) -> Val* {
+    Val* log = u.Add(idx, offset);
+    if (logical_col) return log;
+    return u.IfElse(
+        dense, "srow", [&] { return log; },
+        [&] { return PhysicalRow(mapping, log, nullptr, nullptr, true); });
+  };
+  auto step_lane = [&](Val* idx, bool lane1, vector<Val*>& st) {
+    Val* log = u.Add(idx, offset);
+    Val* phys = any_physical ? u.IfElse(
+                                   dense, "srow", [&] { return log; },
+                                   [&] {
+                                     return PhysicalRow(mapping, log, nullptr,
+                                                        nullptr, true);
+                                   })
+                             : log;
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& spec = specs[a];
+      if (spec.kind == Agg::kCountStar) continue;
+      const auto& ti = tidx[a];
+      Val* row = spec.logical ? log : phys;
+      Val* valid = spec.nullable ? u.Not(IsNull(col_nulls[a], row))
+                                 : static_cast<Val*>(BTrue(u));
+      Val* vz = u.Z64(valid);
+      if (spec.kind == Agg::kCountExpr) {
+        const int ci = lane1 ? ti.c1 : ti.c0;
+        st[ci] =
+            u.b.CreateAdd(st[ci], vz, "", /*HasNUW=*/true, /*HasNSW=*/false);
+        continue;
+      }
+      Val* raw = u.LoadAt(u.i64, col_vals[a], row);
+      if (spec.kind == Agg::kSumInt64) {
+        const int ci = lane1 ? ti.c1 : ti.c0;
+        const int si = lane1 ? ti.s1 : ti.s0;
+        st[ci] =
+            u.b.CreateAdd(st[ci], vz, "", /*HasNUW=*/true, /*HasNSW=*/false);
+        auto [ns, ov] = EmitOvf(u, Intr::sadd_with_overflow, st[si],
+                                u.Sel(valid, raw, u.I64(0)));
+        st[si] = ns;
+        st[ti.ovf] = u.Or(st[ti.ovf], ov);
+      } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
+        const int ci = lane1 ? ti.c1 : ti.c0;
+        const int hi = lane1 ? ti.h1 : ti.h0;
+        const int vi = lane1 ? ti.v1 : ti.v0;
+        st[ci] =
+            u.b.CreateAdd(st[ci], vz, "", /*HasNUW=*/true, /*HasNSW=*/false);
+        Val* better = spec.kind == Agg::kMinInt64 ? u.Slt(raw, st[vi])
+                                                  : u.Sgt(raw, st[vi]);
+        Val* take = u.And(valid, u.Or(u.Not(st[hi]), better));
+        st[vi] = u.Sel(take, raw, st[vi]);
+        st[hi] = u.Or(st[hi], valid);
+      } else if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+        // Strictly K = 1 in row order to preserve bit-exact -0.0/+0.0 ties.
+        st[ti.c0] =
+            u.b.CreateAdd(st[ti.c0], vz, "", /*HasNUW=*/true, /*HasNSW=*/false);
+        Val* vf = u.b.CreateBitCast(raw, f64);
+        Val* pf = u.b.CreateBitCast(st[ti.v0], f64);
+        st[err_idx] =
+            u.Or(st[err_idx], u.And(valid, u.b.CreateFCmpUNO(vf, vf)));
+        Val* better = spec.kind == Agg::kMinDouble ? u.b.CreateFCmpOLT(vf, pf)
+                                                   : u.b.CreateFCmpOGT(vf, pf);
+        Val* take = u.And(valid, u.Or(u.Not(st[ti.h0]), better));
+        st[ti.v0] = u.Sel(take, raw, st[ti.v0]);
+        st[ti.h0] = u.Or(st[ti.h0], valid);
+      } else if (spec.kind == Agg::kSumDouble && !spec.lazy_exact_f64) {
+        const int ci = lane1 ? ti.c1 : ti.c0;
+        st[ci] =
+            u.b.CreateAdd(st[ci], vz, "", /*HasNUW=*/true, /*HasNSW=*/false);
+        EmitExactAdd(u, fn, exact_ptr[a], raw, valid);
+      } else if (spec.kind == Agg::kSumDouble && spec.lazy_exact_f64) {
+        // Strictly K = 1 in row order (never reassociate raw fadd).
+        st[ti.c0] =
+            u.b.CreateAdd(st[ti.c0], vz, "", /*HasNUW=*/true, /*HasNSW=*/false);
+        auto* ex_bb = u.BB(fn, "slazy.exact");
+        auto* in_bb = u.BB(fn, "slazy.inline");
+        auto* mg_bb = u.BB(fn, "slazy.m");
+        CBr(u, init_is_exact[a], ex_bb, in_bb);
+        SetIP(u, ex_bb);
+        EmitExactAdd(u, fn, exact_ptr[a], raw, valid);
+        BB* ex_end = u.b.GetInsertBlock();
+        Br(u, mg_bb);
+        SetIP(u, in_bb);
+        Val* x_f = u.b.CreateBitCast(raw, f64);
+        Val* cur_f = u.b.CreateBitCast(st[ti.v0], f64);
+        Val* sum_f = u.b.CreateFAdd(cur_f, x_f);
+        Val* bb_f = u.b.CreateFSub(sum_f, cur_f);
+        Val* err_f =
+            u.b.CreateFAdd(u.b.CreateFSub(cur_f, u.b.CreateFSub(sum_f, bb_f)),
+                           u.b.CreateFSub(x_f, bb_f));
+        Val* sum_bits = u.b.CreateBitCast(sum_f, u.i64);
+        Val* cand_bits = u.Sel(st[ti.emp], raw, sum_bits);
+        Val* inline_ok = u.And(
+            EmitIsFiniteBits(u, cand_bits),
+            u.Or(st[ti.emp],
+                 u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0))));
+        Val* in_err = u.Or(st[err_idx], u.And(valid, u.Not(inline_ok)));
+        Val* in_v = u.Sel(valid, cand_bits, st[ti.v0]);
+        Val* in_emp = u.Sel(valid, BFalse(u), st[ti.emp]);
+        Br(u, mg_bb);
+        SetIP(u, mg_bb);
+        st[err_idx] = u.Phi2(u.i1, st[err_idx], ex_end, in_err, in_bb);
+        st[ti.v0] = u.Phi2(u.i64, st[ti.v0], ex_end, in_v, in_bb);
+        st[ti.emp] = u.Phi2(u.i1, st[ti.emp], ex_end, in_emp, in_bb);
+      }
+    }
+  };
+  vector<Val*> cur = tile_inits;
+  if (interleave) {
+    cur = u.ForLoop(
+        fn, tile_start, pair_end, u.I64(2), cur, nullptr, "single.k2",
+        [&](Val* j, const auto& phis) {
+          vector<Val*> st(phis.begin(), phis.end());
+          step_lane(j, false, st);
+          step_lane(
+              u.b.CreateAdd(j, u.I64(1), "", /*HasNUW=*/true, /*HasNSW=*/false),
+              true, st);
+          return st;
+        },
+        /*nuw_step=*/true);
+  }
+  cur = u.ForLoop(
+      fn, pair_end, tile_end, u.I64(1), cur, nullptr, "single.k1",
+      [&](Val* j, const auto& phis) {
+        vector<Val*> st(phis.begin(), phis.end());
+        step_lane(j, false, st);
+        return st;
+      },
+      /*nuw_step=*/true);
+  CBr(u, cur[err_idx], single_reject, tile_ok, u.UnlikelyWeights());
+
+  SetIP(u, tile_ok);
+  vector<Val*> next_run(run_inits.size(), nullptr);
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    const auto& ri = ridx[a];
+    const auto& ti = tidx[a];
+    if (spec.kind == Agg::kCountStar) {
+      next_run[ri.cnt] = u.b.CreateAdd(run_phis[ri.cnt], tile_len, "",
+                                       /*HasNUW=*/false, /*HasNSW=*/true);
+      continue;
+    }
+    Val* dc = (ti.c1 >= 0) ? u.Add(cur[ti.c0], cur[ti.c1]) : cur[ti.c0];
+    next_run[ri.cnt] = u.b.CreateAdd(run_phis[ri.cnt], dc, "",
+                                     /*HasNUW=*/false, /*HasNSW=*/true);
+    if (spec.kind == Agg::kSumInt64) {
+      Val* fast_tot = u.b.CreateAdd(
+          run_phis[ri.tot], u.b.CreateAdd(u.b.CreateSExt(cur[ti.s0], wide),
+                                          u.b.CreateSExt(cur[ti.s1], wide)));
+      auto* ovf_bb = u.BB(fn, "k5a.ovf");
+      auto* join_bb = u.BB(fn, "k5a.m");
+      BB* fast_bb = u.b.GetInsertBlock();
+      CBr(u, cur[ti.ovf], ovf_bb, join_bb, u.UnlikelyWeights());
+      SetIP(u, ovf_bb);
+      auto rep = u.ForLoop(
+          fn, tile_start, tile_end, u.I64(1), {run_phis[ri.tot]}, nullptr,
+          "k5a.replay",
+          [&](Val* j, const auto& phis) -> vector<Val*> {
+            Val* row = row_for(j, spec.logical);
+            Val* valid = spec.nullable ? u.Not(IsNull(col_nulls[a], row))
+                                       : static_cast<Val*>(BTrue(u));
+            Val* raw = u.LoadAt(u.i64, col_vals[a], row);
+            Val* delta = u.Sel(valid, u.b.CreateSExt(raw, wide),
+                               llvm::ConstantInt::get(wide, 0));
+            return {u.b.CreateAdd(phis[0], delta)};
+          },
+          /*nuw_step=*/true);
+      BB* rep_end = u.b.GetInsertBlock();
+      Br(u, join_bb);
+      SetIP(u, join_bb);
+      next_run[ri.tot] = u.Phi2(wide, fast_tot, fast_bb, rep[0], rep_end);
+    } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
+      Val* better = spec.kind == Agg::kMinInt64 ? u.Slt(cur[ti.v1], cur[ti.v0])
+                                                : u.Sgt(cur[ti.v1], cur[ti.v0]);
+      Val* take1 = u.And(cur[ti.h1], u.Or(u.Not(cur[ti.h0]), better));
+      next_run[ri.val] = u.Sel(take1, cur[ti.v1], cur[ti.v0]);
+    } else if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+      next_run[ri.val] = cur[ti.v0];
+    } else if (spec.kind == Agg::kSumDouble && spec.lazy_exact_f64) {
+      next_run[ri.val] = cur[ti.v0];
+      next_run[ri.emp] = cur[ti.emp];
+    }
+  }
+  BB* tile_latch = u.b.GetInsertBlock();
+  tile_start->addIncoming(tile_end, tile_latch);
+  for (size_t k = 0; k < run_phis.size(); ++k)
+    run_phis[k]->addIncoming(next_run[k], tile_latch);
+  Br(u, tile_hdr);
+
+  SetIP(u, single_reject);
+  // Hand the failing tile to the row-wise general loop at tile_start so the
+  // caller receives the exact failing row (no repeated 1024-row rescans) and
+  // zero stores happen when tile_start == 0 and row 0 fails.
+  CBr(u, u.Eq(tile_start, u.I64(0)), gen_entry, single_partial);
+  SetIP(u, single_partial);
+  Br(u, single_commit);
+  SetIP(u, single_done);
+  Br(u, single_commit);
+
+  SetIP(u, single_commit);
+  Val* resume_gen =
+      u.Phi2(u.i1, BFalse(u), single_done, BTrue(u), single_partial);
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    const auto& ri = ridx[a];
+    Val* final_cnt = run_phis[ri.cnt];
+    u.Store(final_cnt, slot0_addr(a, 0));
+    if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) continue;
+    Val* any_new = u.Ne(final_cnt, init_cnt[a]);
+    if (spec.kind == Agg::kSumInt64) {
+      Val* tot = run_phis[ri.tot];
+      u.Store(u.Sel(any_new, u.b.CreateTrunc(tot, u.i64), init_lo[a]),
+              slot0_addr(a, 1));
+      u.Store(u.Sel(any_new, u.b.CreateTrunc(u.b.CreateLShr(tot, 64), u.i64),
+                    init_hi[a]),
+              slot0_addr(a, 2));
+    } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64 ||
+               spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
+      u.Store(u.Sel(any_new, run_phis[ri.val], init_lo[a]), slot0_addr(a, 1));
+    } else if (spec.kind == Agg::kSumDouble) {
+      if (spec.lazy_exact_f64) {
+        auto* wi_bb = u.BB(fn, "slazy.store");
+        auto* wd_bb = u.BB(fn, "slazy.store.d");
+        CBr(u, u.And(any_new, u.Not(init_is_exact[a])), wi_bb, wd_bb);
+        SetIP(u, wi_bb);
+        u.Store(run_phis[ri.val], slot0_addr(a, 1));
+        u.StoreAt(u.i8, I8(u, 3), tags, u.I64(a));
+        Br(u, wd_bb);
+        SetIP(u, wd_bb);
+      }
+      continue;
+    }
+    if (spec.meta_kind_byte != 0) {
+      u.StoreAt(u.i8,
+                u.Sel(u.And(any_new, u.Eq(init_cnt[a], u.I64(0))),
+                      I8(u, spec.meta_kind_byte), init_tag[a]),
+                tags, u.I64(a));
+    }
+  }
+  BB* commit_end = u.b.GetInsertBlock();
+  CBr(u, resume_gen, gen_entry, single_ret, u.UnlikelyWeights());
+  SetIP(u, single_ret);
+  Ret(u, count);
+
+  SetIP(u, gen_entry);
+  auto* gen_start = u.b.CreatePHI(u.i64, 4, "gen_start");
+  gen_start->addIncoming(u.I64(0), dispatch_bb);
+  gen_start->addIncoming(u.I64(0), single_check);
+  gen_start->addIncoming(u.I64(0), single_reject);
+  gen_start->addIncoming(tile_start, commit_end);
   Br(u, loop);
   SetIP(u, loop);
   auto* i = u.b.CreatePHI(u.i64, 2, "logical_row");
-  i->addIncoming(u.I64(0), entry);
+  i->addIncoming(gen_start, gen_entry);
   CBr(u, u.Ult(i, count), body, done);
   SetIP(u, body);
   auto* logical = u.Add(i, offset);
@@ -7218,12 +7652,14 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       dense, "row", [&] { return logical; },
       [&] { return PhysicalRow(mapping, logical); });
   auto* weight = u.IfElse(
-      u.b.CreateIsNull(weights), "weight", [&]() -> Val* { return u.I64(1); },
+      unit_weight, "weight", [&]() -> Val* { return u.I64(1); },
       [&] { return u.Z64(u.LoadAt(u.i32, weights, i)); });
   auto* step = u.Sel(u.Eq(packed, u.I64(0)), weight, u.I64(1));
   auto* failed = u.Or(u.Eq(weight, u.I64(0)), u.Ult(u.Sub(count, i), step));
-  auto* base = u.Mul(u.Z64(u.LoadAt(u.i32, gids, i)), u.I64(specs.size()));
-  auto* f64 = u.b.getDoubleTy();
+  auto* gid = u.IfElse(
+      is_single, "gid", [&]() -> Val* { return u.I64(0); },
+      [&] { return u.Z64(u.LoadAt(u.i32, gids, i)); });
+  auto* base = u.Mul(gid, u.I64(specs.size()));
 
   // Append stores to a separate block chain. Its only incoming edge is
   // emitted after the last fallible transition has been checked.
@@ -7264,7 +7700,6 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       case Agg::kSumInt64: {
         // The checked count bounds the magnitude by INT64_MAX * 2^63.
         // Preserve both words across batches, including weighted updates.
-        auto* wide = u.b.getInt128Ty();
         auto* high = u.Load(u.i64, addr(2));
         auto* prior = u.Or(u.b.CreateShl(u.b.CreateZExt(high, wide), 64),
                            u.b.CreateZExt(old, wide));

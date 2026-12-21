@@ -409,7 +409,11 @@ class JitGroupAggKernel {
   [[nodiscard]] static std::optional<JitGroupAggKernel> Compile(
       std::span<const JitGroupAggSpec> specs);
 
-  // Processes rows `[0, count)`. Returns the number of rows cleanly applied;
+  // Processes rows `[0, count)`. When `gids == nullptr`, all rows belong to
+  // group 0 (single-group / ng == 0): `gids` is never dereferenced, and when
+  // `multiplicities == nullptr` accumulators are promoted to SSA registers
+  // with tile-level K5a INT64 accumulation and K = 2 interleaving (L9/L6).
+  // Returns the number of rows cleanly applied;
   // `< count` means row `ret` requires scalar fallback (e.g. count overflow
   // or exact floating-point promotion) and was NOT applied. Integer SUM
   // accumulates in Int128 and only checks the INT64 range at finalization.

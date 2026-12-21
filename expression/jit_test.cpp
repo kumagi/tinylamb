@@ -11735,4 +11735,281 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
   }
 }
 
+TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+
+  const std::vector<JitGroupAggSpec> int_specs = {
+      {.kind = Agg::kCountStar},
+      {.kind = Agg::kCountExpr, .nullable = true},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1, .nullable = true},
+      {.kind = Agg::kMinInt64, .meta_kind_byte = 1, .nullable = true},
+      {.kind = Agg::kMaxInt64, .meta_kind_byte = 1, .nullable = true},
+  };
+  {
+    IrDumpCapture dump;
+    ASSERT_TRUE(JitGroupAggKernel::Compile(int_specs));
+    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    ExpectCommonIrInvariants(pres[0], "ga_single.pre");
+    const size_t k2_pos = pres[0].find("single.k2.b:");
+    const size_t k1_pos = pres[0].find("single.k1.h:");
+    ASSERT_NE(k2_pos, std::string::npos);
+    ASSERT_NE(k1_pos, std::string::npos);
+    ASSERT_LT(k2_pos, k1_pos);
+    const std::string_view k2_span(pres[0].data() + k2_pos, k1_pos - k2_pos);
+    EXPECT_EQ(k2_span.find("store "), std::string_view::npos) << k2_span;
+    EXPECT_EQ(k2_span.find("load ptr"), std::string_view::npos) << k2_span;
+    size_t ovf_calls = 0;
+    for (size_t pos = 0; (pos = k2_span.find("llvm.sadd.with.overflow.i64",
+                                             pos)) != std::string_view::npos;
+         ++pos) {
+      ++ovf_calls;
+    }
+    EXPECT_EQ(ovf_calls, 2U) << k2_span;
+    EXPECT_NE(pres[0].find("single.commit:"), std::string::npos);
+  }
+  // Compile outside IrDumpCapture so parity exercises the active tier (incl.
+  // Tier D CheckGroupAggDisjoint with gids == nullptr).
+  auto kernel = JitGroupAggKernel::Compile(int_specs);
+  ASSERT_TRUE(kernel);
+
+  // Parity vs gids={0,...} across lengths, dense & mapped, and prior state.
+  for (size_t n : {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{7},
+                   size_t{8}, size_t{63}, size_t{64}, size_t{65}, size_t{1023},
+                   size_t{1024}, size_t{1025}, size_t{2050}}) {
+    std::vector<int64_t> vals(std::max<size_t>(n, 1));
+    std::vector<uint64_t> nulls((std::max<size_t>(n, 1) + 63U) / 64U, 0);
+    std::vector<uint32_t> gids(std::max<size_t>(n, 1), 0);
+    std::vector<uint32_t> map(std::max<size_t>(n, 1), 0);
+    for (size_t i = 0; i < n; ++i) {
+      vals[i] = (i % 5 == 0)   ? INT64_MAX
+                : (i % 5 == 1) ? INT64_MIN
+                               : static_cast<int64_t>((i * 17U) % 1000U) - 500;
+      if (i % 7 == 0) nulls[i / 64U] |= uint64_t{1} << (i % 64U);
+      map[i] = static_cast<uint32_t>(n - 1U - i);
+    }
+    const int64_t* col_v[5] = {nullptr, nullptr, vals.data(), vals.data(),
+                               vals.data()};
+    const uint64_t* col_n[5] = {nullptr, nulls.data(), nulls.data(),
+                                nulls.data(), nulls.data()};
+    for (const uint32_t* mp : {static_cast<const uint32_t*>(nullptr),
+                               static_cast<const uint32_t*>(map.data())}) {
+      std::array<JitGroupAggSlot, 5> ref{}, got{};
+      std::array<uint8_t, 5> rtag{}, gtag{};
+      ref[2] = got[2] = {1, {0}, 1};
+      ref[3] = got[3] = {1, {42}, 0};
+      ref[4] = got[4] = {1, {-42}, 0};
+      ASSERT_EQ(kernel->Execute(gids.data(), n, col_v, col_n, ref.data(),
+                                rtag.data(), mp),
+                n);
+      ASSERT_EQ(kernel->Execute(nullptr, n, col_v, col_n, got.data(),
+                                gtag.data(), mp),
+                n);
+      for (size_t a = 0; a < 5; ++a) {
+        EXPECT_EQ(got[a].count, ref[a].count) << "n=" << n << " a=" << a;
+        EXPECT_EQ(got[a].value, ref[a].value) << "n=" << n << " a=" << a;
+        EXPECT_EQ(got[a].high, ref[a].high) << "n=" << n << " a=" << a;
+        EXPECT_EQ(gtag[a], rtag[a]) << "n=" << n << " a=" << a;
+      }
+    }
+  }
+
+  // K5a overflow + cancellation: [INT64_MAX, 0, 1, 0, -1] overflows lane 0 and
+  // replays into Int128 for exact INT64_MAX (and all-NULL preserves sentinels).
+  const std::vector<JitGroupAggSpec> sum_only = {
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1, .nullable = true}};
+  auto sk = JitGroupAggKernel::Compile(sum_only);
+  ASSERT_TRUE(sk);
+  {
+    const int64_t data[] = {INT64_MAX, 0, 1, 0, -1};
+    const uint64_t no_null = 0;
+    const int64_t* cv[] = {data};
+    const uint64_t* cn[] = {&no_null};
+    JitGroupAggSlot slot{0, {0}, 0};
+    uint8_t tag = 0;
+    ASSERT_EQ(sk->Execute(nullptr, 5, cv, cn, &slot, &tag), 5U);
+    EXPECT_EQ(slot.count, 5);
+    EXPECT_EQ(slot.value, INT64_MAX);
+    EXPECT_EQ(slot.high, 0);
+    EXPECT_EQ(tag, 1U);
+  }
+  {
+    const int64_t data[] = {INT64_MIN, 0, -1, 0, 1};
+    const uint64_t no_null = 0;
+    const int64_t* cv[] = {data};
+    const uint64_t* cn[] = {&no_null};
+    JitGroupAggSlot slot{0, {0}, 0};
+    uint8_t tag = 0;
+    ASSERT_EQ(sk->Execute(nullptr, 5, cv, cn, &slot, &tag), 5U);
+    EXPECT_EQ(slot.count, 5);
+    EXPECT_EQ(slot.value, INT64_MIN);
+    EXPECT_EQ(slot.high, -1);
+  }
+  {
+    const int64_t data[] = {INT64_MAX, INT64_MAX};
+    const uint64_t all_null = 3ULL;
+    const int64_t* cv[] = {data};
+    const uint64_t* cn[] = {&all_null};
+    JitGroupAggSlot slot{0, {0x1234}, 0x5678};
+    uint8_t tag = 7;
+    ASSERT_EQ(sk->Execute(nullptr, 2, cv, cn, &slot, &tag), 2U);
+    EXPECT_EQ(slot.count, 0);
+    EXPECT_EQ(slot.value, 0x1234);
+    EXPECT_EQ(slot.high, 0x5678);
+    EXPECT_EQ(tag, 7U);
+  }
+
+  // COUNT overflow bails cleanly to the general loop and applies exact prefix.
+  {
+    const int64_t data[] = {1, 2, 3, 4, 5};
+    const uint64_t no_null = 0;
+    const int64_t* cv[] = {data};
+    const uint64_t* cn[] = {&no_null};
+    JitGroupAggSlot slot{INT64_MAX - 2, {10}, 0};
+    uint8_t tag = 1;
+    EXPECT_EQ(sk->Execute(nullptr, 5, cv, cn, &slot, &tag), 2U);
+    EXPECT_EQ(slot.count, INT64_MAX);
+    EXPECT_EQ(slot.value, 13);
+  }
+
+  // Weighted gids == nullptr stays safe (general loop uses gid = 0).
+  {
+    const int64_t data[] = {10, 20};
+    const uint64_t no_null = 0;
+    const uint32_t weights[] = {3, 2};
+    const int64_t* cv[] = {data};
+    const uint64_t* cn[] = {&no_null};
+    JitGroupAggSlot slot{0, {0}, 0};
+    uint8_t tag = 0;
+    ASSERT_EQ(sk->Execute(nullptr, 2, cv, cn, &slot, &tag, nullptr, 0, weights,
+                          JitGroupAggKernel::Encoding::kRepresentatives),
+              2U);
+    EXPECT_EQ(slot.count, 5);
+    EXPECT_EQ(slot.value, 70);
+  }
+
+  // MIN(double) NaN rejection: zero stores when row 0 fails; tile fallback
+  // applies the exact clean prefix and returns the exact failing row.
+  const std::vector<JitGroupAggSpec> min_d = {
+      {.kind = Agg::kMinDouble, .meta_kind_byte = 3}};
+  auto mk = JitGroupAggKernel::Compile(min_d);
+  ASSERT_TRUE(mk);
+  {
+    std::vector<double> ds(1200, 5.0);
+    ds[0] = std::numeric_limits<double>::quiet_NaN();
+    const int64_t* cv[] = {reinterpret_cast<const int64_t*>(ds.data())};
+    JitGroupAggSlot slot{0, {0x999}, 0};
+    uint8_t tag = 0;
+    EXPECT_EQ(mk->Execute(nullptr, ds.size(), cv, nullptr, &slot, &tag), 0U);
+    EXPECT_EQ(slot.count, 0);
+    EXPECT_EQ(slot.value, 0x999);
+    EXPECT_EQ(tag, 0U);
+
+    ds[0] = 5.0;
+    ds[10] = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(mk->Execute(nullptr, ds.size(), cv, nullptr, &slot, &tag), 10U);
+    EXPECT_EQ(slot.count, 10);
+    EXPECT_EQ(slot.f64, 5.0);
+    EXPECT_EQ(tag, 3U);
+
+    slot = {0, {0x999}, 0};
+    tag = 0;
+    ds[10] = 2.0;
+    ds[1100] = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(mk->Execute(nullptr, ds.size(), cv, nullptr, &slot, &tag), 1100U);
+    EXPECT_EQ(slot.count, 1100);
+    EXPECT_EQ(slot.f64, 2.0);
+    EXPECT_EQ(tag, 3U);
+  }
+
+  // SUM(double): lazy inline TwoSum exact/inexact + ExactF64Sum* + NaN guard.
+  {
+    const std::vector<JitGroupAggSpec> lazy_s = {
+        {.kind = Agg::kSumDouble, .lazy_exact_f64 = true}};
+    auto lk = JitGroupAggKernel::Compile(lazy_s);
+    ASSERT_TRUE(lk);
+    const double exact_vals[] = {1.0, 2.0, 3.0, 4.0};
+    const int64_t* cv[] = {reinterpret_cast<const int64_t*>(exact_vals)};
+    JitGroupAggSlot slot{0, {0}, 0};
+    uint8_t tag = 0;
+    ASSERT_EQ(lk->Execute(nullptr, 4, cv, nullptr, &slot, &tag), 4U);
+    EXPECT_EQ(slot.count, 4);
+    EXPECT_EQ(slot.f64, 10.0);
+    EXPECT_EQ(tag, 3U);
+
+    const double inexact[] = {1e16, 1.0};
+    const int64_t* icv[] = {reinterpret_cast<const int64_t*>(inexact)};
+    JitGroupAggSlot islot{0, {0xabc}, 0};
+    uint8_t itag = 0;
+    EXPECT_EQ(lk->Execute(nullptr, 2, icv, nullptr, &islot, &itag), 1U);
+    EXPECT_EQ(islot.count, 1);
+    EXPECT_EQ(islot.f64, 1e16);
+    EXPECT_EQ(itag, 3U);
+  }
+  {
+    const std::vector<JitGroupAggSpec> exact_and_min = {
+        {.kind = Agg::kSumDouble, .lazy_exact_f64 = false},
+        {.kind = Agg::kMinDouble, .meta_kind_byte = 3}};
+    auto ek = JitGroupAggKernel::Compile(exact_and_min);
+    ASSERT_TRUE(ek);
+    ExactF64Sum acc;
+    const double ds[] = {1e16, 1.0, std::numeric_limits<double>::quiet_NaN(),
+                         -1e16};
+    const int64_t* cv[] = {reinterpret_cast<const int64_t*>(ds),
+                           reinterpret_cast<const int64_t*>(ds)};
+    JitGroupAggSlot slots[2] = {{0, {std::bit_cast<int64_t>(&acc)}, 0},
+                                {0, {0}, 0}};
+    uint8_t tags[2] = {5, 0};
+    EXPECT_EQ(ek->Execute(nullptr, 4, cv, nullptr, slots, tags), 2U);
+    EXPECT_EQ(slots[0].count, 2);
+    EXPECT_EQ(slots[1].count, 2);
+    EXPECT_EQ(slots[1].f64, 1.0);
+    // ExactF64Sum must contain only rows 0 and 1 (not mutated by NaN at row 2).
+    acc.Add(-1e16);
+    EXPECT_DOUBLE_EQ(acc.Round(), 1.0);
+  }
+
+  // MIN/MAX(double) stay bit-exact on -0.0/+0.0 ties vs gids={0,...} for both
+  // specs.size() <= 8 (K=2 enabled) and specs.size() > 8 (K=2 disabled).
+  for (size_t width : {size_t{2}, size_t{10}}) {
+    std::vector<JitGroupAggSpec> specs;
+    specs.reserve(width);
+    for (size_t a = 0; a < width; ++a) {
+      specs.push_back({.kind = (a % 2 == 0) ? Agg::kMinDouble : Agg::kMaxDouble,
+                       .meta_kind_byte = 3});
+    }
+    auto dk = JitGroupAggKernel::Compile(specs);
+    ASSERT_TRUE(dk) << "width=" << width;
+    for (const std::vector<double>& seq : {
+             std::vector<double>{1.0, -0.0, +0.0},
+             std::vector<double>{1.0, +0.0, -0.0, 2.0},
+             std::vector<double>{-1.0, -0.0, +0.0},
+             std::vector<double>{-1.0, +0.0, -0.0, -2.0},
+         }) {
+      std::vector<const int64_t*> cv(
+          width, reinterpret_cast<const int64_t*>(seq.data()));
+      std::vector<uint32_t> gids(seq.size(), 0);
+      std::vector<JitGroupAggSlot> ref(width), got(width);
+      std::vector<uint8_t> rtag(width, 0), gtag(width, 0);
+      ASSERT_EQ(dk->Execute(gids.data(), seq.size(), cv.data(), nullptr,
+                            ref.data(), rtag.data()),
+                seq.size());
+      ASSERT_EQ(dk->Execute(nullptr, seq.size(), cv.data(), nullptr, got.data(),
+                            gtag.data()),
+                seq.size());
+      for (size_t a = 0; a < width; ++a) {
+        EXPECT_EQ(got[a].count, ref[a].count);
+        EXPECT_EQ(got[a].value, ref[a].value)
+            << "width=" << width << " a=" << a;
+        EXPECT_EQ(gtag[a], rtag[a]);
+      }
+    }
+  }
+
+  // Out-of-range JitStageAggKind must fail closed instead of indexing cur[-1].
+  const JitGroupAggSpec bad_spec{.kind = static_cast<Agg>(99)};
+  EXPECT_FALSE(JitGroupAggKernel::Compile(std::span(&bad_spec, 1)).has_value());
+}
+
 }  // namespace tinylamb
