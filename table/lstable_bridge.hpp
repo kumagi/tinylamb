@@ -31,6 +31,7 @@
 #include "table/full_scan_iterator.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "type/date.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 
@@ -206,9 +207,85 @@ struct LSTableColumnDictionary {
   }
 };
 
+// Physical storage layout for uniform-scale ValueType::kNumeric columns inside
+// LSTable/TLCS (mirrors expression/data_chunk.hpp's DecimalLayout without
+// introducing a table -> expression layering edge).
+enum class LSTableDecimalKind : uint8_t {
+  kNone = 0,
+  kDec64 = 1,  // p <= 18, scale <= 9, |unscaled| < 10^18 (int64_t, 8B/row).
+};
+
+inline constexpr uint8_t kLSTableDecimal64MaxPrecision = 18;
+inline constexpr int64_t kLSTableDecimal64MaxUnscaled =
+    999'999'999'999'999'999LL;
+inline constexpr int64_t kLSTableDecimal64MinUnscaled =
+    -999'999'999'999'999'999LL;
+
+struct LSTableDecimalSpec {
+  LSTableDecimalKind kind{LSTableDecimalKind::kNone};
+  uint8_t precision{0};
+  uint8_t scale{Column::kUnspecifiedNumericScale};
+
+  [[nodiscard]] constexpr bool operator==(
+      const LSTableDecimalSpec&) const noexcept = default;
+};
+
+[[nodiscard]] constexpr bool IsValidLSTableDecimal64Unscaled(
+    int64_t v) noexcept {
+  return v >= kLSTableDecimal64MinUnscaled && v <= kLSTableDecimal64MaxUnscaled;
+}
+
+[[nodiscard]] constexpr bool FitsLSTableDecimal64(
+    const Numeric128& n, int64_t* out = nullptr) noexcept {
+  const int64_t hi = n.RawHi();
+  const uint64_t lo = n.RawLo();
+  if (hi == 0 && lo <= static_cast<uint64_t>(kLSTableDecimal64MaxUnscaled)) {
+    if (out != nullptr) {
+      *out = static_cast<int64_t>(lo);
+    }
+    return true;
+  }
+  if (hi == -1 && lo >= static_cast<uint64_t>(kLSTableDecimal64MinUnscaled)) {
+    if (out != nullptr) {
+      *out = static_cast<int64_t>(lo);
+    }
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr Numeric128 LSTableDecimal64ToNumeric(
+    int64_t v, uint8_t scale) noexcept {
+  return Numeric128::FromRaw(v < 0 ? int64_t{-1} : int64_t{0},
+                             static_cast<uint64_t>(v), scale);
+}
+
+[[nodiscard]] constexpr LSTableDecimalSpec MakeLSTableDecimalSpec(
+    uint8_t precision, uint8_t scale) noexcept {
+  if (precision < 1 || precision > kLSTableDecimal64MaxPrecision ||
+      scale > Numeric128::kMaxNumericScale || scale > precision) {
+    return {};
+  }
+  return {.kind = LSTableDecimalKind::kDec64,
+          .precision = precision,
+          .scale = scale};
+}
+
+[[nodiscard]] inline LSTableDecimalSpec ClassifyLSTableDecimal(
+    const Column& col) noexcept {
+  if (col.Type() != ValueType::kNumeric ||
+      col.GetDeclaredNumericKind() != DeclaredNumericKind::kNumeric ||
+      !col.HasNumericScale()) {
+    return {};
+  }
+  return MakeLSTableDecimalSpec(col.NumericPrecision(), col.NumericScale());
+}
+
 struct LSTableColumnBlock {
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
+  LSTableDecimalKind decimal_kind{LSTableDecimalKind::kNone};
+  uint8_t decimal_scale{Column::kUnspecifiedNumericScale};
   bool has_null{false};
   bool has_min_max{false};
   bool has_double_min_max{false};
@@ -301,6 +378,13 @@ struct LSTableColumnBlock {
            : for_width == 2 ? load.template operator()<uint16_t>()
            : for_width == 4 ? load.template operator()<uint32_t>()
                             : 0;
+  }
+
+  [[nodiscard]] Numeric128 NumericAt(size_t row) const noexcept {
+    if (decimal_kind == LSTableDecimalKind::kDec64) {
+      return LSTableDecimal64ToNumeric(IntAt(row), decimal_scale);
+    }
+    return Numeric128{};
   }
 
   void MaterializeIntSlice(size_t r0, size_t count,
@@ -501,6 +585,8 @@ struct LSTableColumnCacheEntry {
   size_t estimated_bytes{0};
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
+  LSTableDecimalKind decimal_kind{LSTableDecimalKind::kNone};
+  uint8_t decimal_scale{Column::kUnspecifiedNumericScale};
   bool has_null{false};
   bool is_monotonic{false};
   bool is_unique_nonnull{false};

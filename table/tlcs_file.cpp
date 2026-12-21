@@ -105,9 +105,15 @@ constexpr bool IsIntLikeType(ValueType t) noexcept {
 constexpr bool IsTimestampType(ValueType t) noexcept {
   return t == ValueType::kTimestamp || t == ValueType::kDatetime;
 }
+constexpr bool IsDec64Kind(LSTableDecimalKind k) noexcept {
+  return k == LSTableDecimalKind::kDec64;
+}
+constexpr bool IsInt64Storage(ValueType t, LSTableDecimalKind k) noexcept {
+  return IsIntLikeType(t) || (t == ValueType::kNumeric && IsDec64Kind(k));
+}
 constexpr bool IsTlcsSupportedColumnType(ValueType t) noexcept {
   return IsIntLikeType(t) || t == ValueType::kDouble || IsTimestampType(t) ||
-         IsByteStringType(t);
+         t == ValueType::kNumeric || IsByteStringType(t);
 }
 
 std::optional<uint64_t> ParseU64Env(const char* name, bool trim_tail) noexcept {
@@ -373,7 +379,8 @@ class OnlineColumnDict {
  public:
   void Init(ValueType type, bool is_unsigned) {
     type_ = type;
-    if ((is_unsigned && type == ValueType::kInt64) || IsTimestampType(type)) {
+    if ((is_unsigned && type == ValueType::kInt64) || IsTimestampType(type) ||
+        type == ValueType::kNumeric) {
       overflowed_ = true;
     }
   }
@@ -630,28 +637,28 @@ struct StreamingColSynopsis {
   }
 };
 
-bool ForceSchemeMatchesColumnType(const char* forced_scheme,
-                                  ValueType type) noexcept {
+bool ForceSchemeMatchesColumnType(const char* forced_scheme, ValueType type,
+                                  LSTableDecimalKind dec_kind) noexcept {
   if (forced_scheme == nullptr || forced_scheme[0] == '\0') {
     return false;
   }
+  const bool is_i64 = IsInt64Storage(type, dec_kind);
   const std::string_view name(forced_scheme);
   if (name == "FSST") {
     return IsByteStringType(type);
   }
   if (name == "CONST" || name == "DICT" || name == "OPDICT" ||
       name == "PLAIN") {
-    return IsByteStringType(type) || IsIntLikeType(type) ||
-           type == ValueType::kDouble;
+    return IsByteStringType(type) || is_i64 || type == ValueType::kDouble;
   }
   if (name == "ALP" || name == "CHIMP128") {
     return type == ValueType::kDouble;
   }
   if (name == "DELTAFP" || name == "BITWEAVE") {
-    return IsIntLikeType(type);
+    return is_i64;
   }
   if (name == "RLE" || name == "FORBP" || name == "FOR_BP" || name == "FORBA") {
-    return IsIntLikeType(type) || type == ValueType::kDouble;
+    return is_i64 || type == ValueType::kDouble;
   }
   return false;
 }
@@ -711,6 +718,7 @@ bool DisablePaxNativeFromEnv() noexcept {
 struct WriterColState {
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
+  LSTableDecimalSpec decimal{};
   OnlineColumnDict dict;
   StreamingColSynopsis synopsis;
   PaxColumnSchemeHint pax_hint{};
@@ -784,6 +792,50 @@ struct WriterColBuf {
     }
     timestamps.push_back(ts);
     stats->AddTimestamp(c, ts);
+    return Status::kSuccess;
+  }
+
+  Status AddNumericCell(uint32_t cur_row, const Value& v, WriterColState* st,
+                        StreamingStatsCollector* stats, slot_t c) {
+    if (v.IsNull()) {
+      stats->AddNull(c);
+      if (!has_null) {
+        has_null = true;
+        nulls.assign(cur_row, uint8_t{0});
+      }
+      nulls.push_back(uint8_t{1});
+      ints.push_back(0);
+      st->synopsis.AddNull();
+      return Status::kSuccess;
+    }
+    if (v.type != ValueType::kNumeric) {
+      return BadArg("tlcs invalid numeric cell");
+    }
+    const Numeric128& num = v.AsNumeric();
+    if (num.Scale() != st->decimal.scale) {
+      return StatusError(StatusCode::kNotImplemented,
+                         "tlcs numeric column has non-uniform scale");
+    }
+    if (st->decimal.kind != LSTableDecimalKind::kDec64) {
+      return StatusError(StatusCode::kNotImplemented,
+                         "tlcs unsupported numeric layout");
+    }
+    int64_t unscaled = 0;
+    if (!FitsLSTableDecimal64(num, &unscaled)) {
+      return StatusError(StatusCode::kNotImplemented,
+                         "tlcs numeric value exceeds Decimal64 range");
+    }
+    if (has_null) {
+      nulls.push_back(uint8_t{0});
+    }
+    has_nonnull = true;
+    // Track min_int/max_int for FOR/BitPackedFor span while keeping
+    // has_min_max=false so integer zone-map readers never treat scaled
+    // unscaled values as raw INT64.
+    min_int = std::min(min_int, unscaled);
+    max_int = std::max(max_int, unscaled);
+    ints.push_back(unscaled);
+    stats->AddNumeric(c, num);
     return Status::kSuccess;
   }
 
@@ -889,6 +941,8 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
   *m = Meta{};
   m->type = col.type;
   m->is_unsigned = col.is_unsigned;
+  m->decimal_kind = st.decimal.kind;
+  m->decimal_scale = st.decimal.scale;
   m->has_null = col.has_null;
   m->has_min_max = col.has_min_max;
   m->has_double_min_max = col.has_double_min_max;
@@ -938,11 +992,13 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
   };
   const bool force_pax_scheme =
       !opts.disable_comp && !opts.disable_pax &&
-      ForceSchemeMatchesColumnType(opts.raw_force_scheme, col.type);
+      ForceSchemeMatchesColumnType(opts.raw_force_scheme, col.type,
+                                   st.decimal.kind);
   auto allow = [&](Enc e) { return !opts.forced || *opts.forced == e; };
 
   if (!force_pax_scheme && !IsTimestampType(col.type) &&
-      allow(Enc::kNarrowDict) && !st.dict.Overflowed()) {
+      col.type != ValueType::kNumeric && allow(Enc::kNarrowDict) &&
+      !st.dict.Overflowed()) {
     const bool ok =
         IsByteStringType(col.type)
             ? st.dict.TryEncodeBlockVarChar(col.vbytes.data(), col.vends.data(),
@@ -1019,8 +1075,9 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
     return write_data(Enc::kFor, s1.data(), s1.size());
   }
 
-  if (IsIntLikeType(col.type) || col.type == ValueType::kDouble) {
-    const bool is_int = IsIntLikeType(col.type);
+  if (IsInt64Storage(col.type, st.decimal.kind) ||
+      col.type == ValueType::kDouble) {
+    const bool is_int = IsInt64Storage(col.type, st.decimal.kind);
     const uint64_t span = is_int ? static_cast<uint64_t>(col.max_int) -
                                        static_cast<uint64_t>(col.min_int)
                                  : 0;
@@ -1220,7 +1277,8 @@ bool ParseHeader(U8Span src, ParsedHeader* out) {
   return out->hdr_crc == Crc32C(src.data(), kTlcsHeaderBytes - 4);
 }
 
-bool DeserializeMeta(U8Span src, size_t* pos, ValueType t, bool u, Meta* m) {
+bool DeserializeMeta(U8Span src, size_t* pos, ValueType t, bool u,
+                     LSTableDecimalSpec dec, Meta* m) {
   uint8_t enc = 0, fw = 0, flags = 0;
   if (!ReadAll(src, pos, &enc, &fw, &flags, &m->for_base, &m->min_int,
                &m->max_int, &m->min_double, &m->max_double, &m->const_code,
@@ -1232,6 +1290,8 @@ bool DeserializeMeta(U8Span src, size_t* pos, ValueType t, bool u, Meta* m) {
   }
   m->type = t;
   m->is_unsigned = u;
+  m->decimal_kind = dec.kind;
+  m->decimal_scale = dec.scale;
   m->encoding = static_cast<Enc>(enc);
   m->for_width = fw;
   m->has_null = (flags & 1U) != 0;
@@ -1279,7 +1339,7 @@ bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
   }
   switch (m.encoding) {
     case Enc::kNarrowDict: {
-      if (IsTimestampType(t) || dict == nullptr) {
+      if (IsTimestampType(t) || t == ValueType::kNumeric || dict == nullptr) {
         return false;
       }
       const size_t nent = DictionaryEntryCount(t, *dict);
@@ -1296,22 +1356,23 @@ bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
         return (m.for_width == 8 || m.for_width == 12) && m.for_base == 0 &&
                m.data_size == uint64_t{rc} * m.for_width;
       }
-      return IsIntLikeType(t) &&
+      return IsInt64Storage(t, m.decimal_kind) &&
              (m.for_width == 0 || m.for_width == 1 || m.for_width == 2 ||
               m.for_width == 4 || m.for_width == 8) &&
              m.data_size == uint64_t{rc} * m.for_width;
     case Enc::kRawDouble:
       return t == ValueType::kDouble && m.data_size == uint64_t{rc} * 8;
     case Enc::kBitPackedFor:
-      return IsIntLikeType(t) && m.data_size > 0;
+      return IsInt64Storage(t, m.decimal_kind) && m.data_size > 0;
     case Enc::kXorDouble:
       return t == ValueType::kDouble && m.data_size > 0;
     case Enc::kZstdNumeric:
-      return (IsIntLikeType(t) || t == ValueType::kDouble ||
+      return (IsInt64Storage(t, m.decimal_kind) || t == ValueType::kDouble ||
               IsTimestampType(t)) &&
              m.data_size > 0;
     case Enc::kPaxNativeNumeric:
-      return (IsIntLikeType(t) || t == ValueType::kDouble) && m.data_size > 0;
+      return (IsInt64Storage(t, m.decimal_kind) || t == ValueType::kDouble) &&
+             m.data_size > 0;
     case Enc::kTemporalText:
       return IsByteStringType(t) &&
              m.data_size ==
@@ -1329,12 +1390,14 @@ bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
 Status ParseDirGroupBody(U8Span body, uint32_t bc, slot_t cc,
                          const std::vector<ValueType>& types,
                          const std::vector<uint8_t>& col_unsigned,
+                         const std::vector<LSTableDecimalSpec>& col_decimals,
                          const std::vector<LSTableColumnDictionary>& dicts,
                          uint64_t dir_off, uint64_t fsize,
                          const std::vector<page_id_t>& pids,
                          TlcsFile::DirGroup* out) {
   RETURN_IF_FAIL(Require(pids.size() == bc && types.size() == cc &&
-                             col_unsigned.size() == cc && dicts.size() == cc,
+                             col_unsigned.size() == cc &&
+                             col_decimals.size() == cc && dicts.size() == cc,
                          "tlcs dir group dims mismatch"));
   out->pids = pids;
   out->blocks.resize(bc);
@@ -1350,7 +1413,7 @@ Status ParseDirGroupBody(U8Span body, uint32_t bc, slot_t cc,
     blk.columns.resize(cc);
     for (slot_t c = 0; c < cc; ++c) {
       RETURN_IF_FAIL(DeserializeMeta(body, &pos, types[c], col_unsigned[c] != 0,
-                                     &blk.columns[c])
+                                     col_decimals[c], &blk.columns[c])
                          ? Status::kSuccess
                          : Corrupt("tlcs truncated column meta"));
       RETURN_IF_FAIL(Require(
@@ -1777,6 +1840,22 @@ Status ValidateTimeValues(const int64_t* vals, const uint8_t* nulls,
   return Status::kSuccess;
 }
 
+Status ValidateInt64Domain(const Meta& m, const int64_t* vals,
+                           const uint8_t* nulls, uint32_t n) {
+  if (m.type == ValueType::kTime) {
+    return ValidateTimeValues(vals, nulls, n);
+  }
+  if (IsDec64Kind(m.decimal_kind)) {
+    for (uint32_t i = 0; i < n; ++i) {
+      if ((nulls == nullptr || nulls[i] == 0) &&
+          !IsValidLSTableDecimal64Unscaled(vals[i])) {
+        return Corrupt("tlcs Decimal64 value out of range");
+      }
+    }
+  }
+  return Status::kSuccess;
+}
+
 Status DecodeTimestampParts(int64_t sec, uint32_t raw_ns, TimestampValue* out) {
   if (raw_ns >= static_cast<uint32_t>(kNanosPerSecond)) {
     return Corrupt("tlcs timestamp nanos out of range");
@@ -1964,6 +2043,8 @@ void CopyMetaCommon(const Meta& m, const LSTableColumnDictionary* dict,
                     DstT* t) {
   t->type = m.type;
   t->is_unsigned = m.is_unsigned;
+  t->decimal_kind = m.decimal_kind;
+  t->decimal_scale = m.decimal_scale;
   t->has_null = m.has_null;
   t->has_min_max = m.has_min_max;
   t->has_double_min_max = m.has_double_min_max;
@@ -2038,7 +2119,8 @@ constexpr bool kIsLittleEndian = (std::endian::native == std::endian::little);
 // Byte deltas borrow the pinned mapping. Width zero carries the value in
 // the directory and is independent of byte order.
 bool PreserveFor(const Meta& m, bool mapped) {
-  return IsIntLikeType(m.type) && !m.is_unsigned && m.encoding == Enc::kFor &&
+  return IsInt64Storage(m.type, m.decimal_kind) && !m.is_unsigned &&
+         m.encoding == Enc::kFor &&
          (m.for_width == 0 ||
           (mapped && kIsLittleEndian &&
            (m.for_width == 1 || m.for_width == 2 || m.for_width == 4)));
@@ -2141,7 +2223,7 @@ Status DecodeFullColumnCore(const StreamReader& reader,
   if (opt.dc != nullptr && mmap_ok && opt.selected_rows.empty()) {
     AttachPaxNativeView(m, d_span, opt.dc);
   }
-  if (IsIntLikeType(m.type) || m.type == ValueType::kDouble) {
+  if (IsInt64Storage(m.type, m.decimal_kind) || m.type == ValueType::kDouble) {
     if (m.encoding == Enc::kNarrowDict && opt.dc != nullptr &&
         opt.dict != nullptr && opt.dict->active) {
       store_codes(d_span);
@@ -2158,14 +2240,12 @@ Status DecodeFullColumnCore(const StreamReader& reader,
         d_span.size() == size_t{n} * 8 &&
         reinterpret_cast<uintptr_t>(d_span.data()) % alignof(int64_t) == 0) {
       const auto* ptr = reinterpret_cast<const int64_t*>(d_span.data());
-      if (m.type == ValueType::kTime) {
-        RETURN_IF_FAIL(ValidateTimeValues(ptr, np, n));
-      }
+      RETURN_IF_FAIL(ValidateInt64Domain(m, ptr, np, n));
       opt.dc->int_cells = {ptr, n};
       return Status::kSuccess;
     }
     if (opt.dc != nullptr && !opt.need_int_vec && PreserveFor(m, mmap_ok)) {
-      if (m.type == ValueType::kTime) {
+      if (m.type == ValueType::kTime || IsDec64Kind(m.decimal_kind)) {
         const auto bu = static_cast<uint64_t>(m.for_base);
         for (uint32_t i = 0; i < n; ++i) {
           if (np != nullptr && np[i] != 0) {
@@ -2174,8 +2254,12 @@ Status DecodeFullColumnCore(const StreamReader& reader,
           const int64_t v =
               m.for_width == 0 ? m.for_base
                                : LoadForCell(d_span.data(), m.for_width, bu, i);
-          if (!IsValidTimeNanos(v)) {
-            return Corrupt("tlcs TIME value out of range");
+          if (m.type == ValueType::kTime
+                  ? !IsValidTimeNanos(v)
+                  : !IsValidLSTableDecimal64Unscaled(v)) {
+            return Corrupt(m.type == ValueType::kTime
+                               ? "tlcs TIME value out of range"
+                               : "tlcs Decimal64 value out of range");
           }
         }
       }
@@ -2220,9 +2304,14 @@ Status DecodeFullColumnCore(const StreamReader& reader,
         std::fill_n(dst, n, int64_t{0});
         for (size_t i = 0; i < opt.selected_rows.size(); ++i) {
           const uint32_t r = opt.selected_rows[i];
-          if (m.type == ValueType::kTime && (np == nullptr || np[r] == 0) &&
-              !IsValidTimeNanos(gv[i])) {
-            return Corrupt("tlcs TIME value out of range");
+          if (np == nullptr || np[r] == 0) {
+            if (m.type == ValueType::kTime && !IsValidTimeNanos(gv[i])) {
+              return Corrupt("tlcs TIME value out of range");
+            }
+            if (IsDec64Kind(m.decimal_kind) &&
+                !IsValidLSTableDecimal64Unscaled(gv[i])) {
+              return Corrupt("tlcs Decimal64 value out of range");
+            }
           }
           dst[r] = gv[i];
         }
@@ -2233,10 +2322,7 @@ Status DecodeFullColumnCore(const StreamReader& reader,
       }
     }
     RETURN_IF_FAIL(DecodeNumericToDst(m, n, d_span, opt.dict, dst));
-    if (m.type == ValueType::kTime) {
-      RETURN_IF_FAIL(ValidateTimeValues(dst, np, n));
-    }
-    return Status::kSuccess;
+    return ValidateInt64Domain(m, dst, np, n);
   }
 
   if (IsTimestampType(m.type)) {
@@ -2363,6 +2449,8 @@ void FillRowFromBlock(const TlcsFile::DecodedBlock& blk, uint32_t row,
     } else if (IsTimestampType(ch.type)) {
       out->values_[c] = BuildCellValue(schema.GetColumn(c), false, 0, {},
                                        ch.TimestampAt(row));
+    } else if (ch.type == ValueType::kNumeric) {
+      out->values_[c] = Value::Numeric(ch.NumericAt(row));
     } else {
       out->values_[c] = BuildCellValue(
           schema.GetColumn(c), false,
@@ -2525,6 +2613,7 @@ struct TlcsFile::Helper {
   static Status ParseDirSchema(U8Span dir, size_t* pos, TlcsFile* f) {
     f->col_types_.resize(f->column_count_);
     f->col_unsigned_.resize(f->column_count_);
+    f->col_decimal_specs_.assign(f->column_count_, LSTableDecimalSpec{});
     for (slot_t c = 0; c < f->column_count_; ++c) {
       uint8_t vt = 0, u = 0;
       RETURN_IF_FAIL(
@@ -2532,6 +2621,15 @@ struct TlcsFile::Helper {
       const auto t = static_cast<ValueType>(vt);
       RETURN_IF_FAIL(Require(IsTlcsSupportedColumnType(t),
                              "tlcs unsupported column type"));
+      if (t == ValueType::kNumeric) {
+        uint8_t prec = 0, scale = 0;
+        RETURN_IF_FAIL(Require(u == 0 && ReadAll(dir, pos, &prec, &scale),
+                               "tlcs truncated numeric schema"));
+        const LSTableDecimalSpec spec = MakeLSTableDecimalSpec(prec, scale);
+        RETURN_IF_FAIL(Require(spec.kind != LSTableDecimalKind::kNone,
+                               "tlcs invalid numeric precision/scale"));
+        f->col_decimal_specs_[c] = spec;
+      }
       f->col_types_[c] = t;
       f->col_unsigned_[c] = u;
     }
@@ -2563,6 +2661,7 @@ struct TlcsFile::Helper {
       }
       RETURN_IF_FAIL(Require(d.value_type == f->col_types_[c] &&
                                  !IsTimestampType(d.value_type) &&
+                                 d.value_type != ValueType::kNumeric &&
                                  nent <= LSTableColumnDictionary::kMaxEntries,
                              "tlcs invalid dict metadata"));
       auto read_vec = [&](auto& vec, const char* msg) -> Status {
@@ -2933,6 +3032,8 @@ struct TlcsFile::Helper {
     e->col_index = col;
     e->estimated_bytes = est;
     e->type = f->col_types_[col];
+    e->decimal_kind = f->col_decimal_specs_[col].kind;
+    e->decimal_scale = f->col_decimal_specs_[col].scale;
     e->is_block_lazy = lazy;
     e->backing_mmap = mp;
     e->dictionary = f->dicts_[col];
@@ -2951,6 +3052,11 @@ struct TlcsFile::Helper {
             Require(sc.Type() == f->col_types_[c] &&
                         (sc.IsUnsigned() ? 1U : 0U) == f->col_unsigned_[c],
                     "tlcs schema column type mismatch"));
+        if (sc.Type() == ValueType::kNumeric) {
+          RETURN_IF_FAIL(
+              Require(ClassifyLSTableDecimal(sc) == f->col_decimal_specs_[c],
+                      "tlcs schema numeric precision/scale mismatch"));
+        }
       }
     }
     if (out != nullptr) {
@@ -2960,6 +3066,11 @@ struct TlcsFile::Helper {
         Column col("c" + std::to_string(c), f->col_types_[c]);
         if (f->col_unsigned_[c] != 0) {
           col.SetUnsigned(true);
+        }
+        if (f->col_types_[c] == ValueType::kNumeric) {
+          const LSTableDecimalSpec& spec = f->col_decimal_specs_[c];
+          col.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+          col.SetNumericParameters(spec.precision, spec.scale);
         }
         cols.push_back(std::move(col));
       }
@@ -3387,8 +3498,8 @@ StatusOr<DirGrpPtr> TlcsFile::LoadDirGroupFromFd(uint32_t g) const {
   RETURN_IF_FAIL(ParseDirGroupBody(
       sp.subspan(static_cast<size_t>(pbytes),
                  static_cast<size_t>(gm.body_size)),
-      gm.block_count, column_count_, col_types_, col_unsigned_, dicts_,
-      file_size_, file_size_, pids, dg.get()));
+      gm.block_count, column_count_, col_types_, col_unsigned_,
+      col_decimal_specs_, dicts_, file_size_, file_size_, pids, dg.get()));
   return dg;
 }
 
@@ -4325,7 +4436,7 @@ Status DecodeSingleRowCell(const StreamReader& sr, const Meta& m,
     *out_val = Value();
     return Status::kSuccess;
   }
-  if (IsIntLikeType(m.type) || m.type == ValueType::kDouble) {
+  if (IsInt64Storage(m.type, m.decimal_kind) || m.type == ValueType::kDouble) {
     int64_t val = 0;
     RETURN_IF_FAIL(Require(
         GatherSingleNumericRow(sr, m, row_count, row_idx, c, dict, &val),
@@ -4333,6 +4444,14 @@ Status DecodeSingleRowCell(const StreamReader& sr, const Meta& m,
     if (m.type == ValueType::kTime) {
       RETURN_IF_FAIL(Require(IsValidTimeNanos(val),
                              "tlcs point decode TIME out of range"));
+    }
+    if (IsDec64Kind(m.decimal_kind)) {
+      RETURN_IF_FAIL(Require(IsValidLSTableDecimal64Unscaled(val),
+                             "tlcs point decode Decimal64 out of range"));
+      *out_val =
+          Value::Numeric(LSTableDecimal64ToNumeric(val, m.decimal_scale));
+      *dec_bytes = sizeof(int64_t);
+      return Status::kSuccess;
     }
     *out_val = BuildCellValue(col, false, val, {});
     *dec_bytes = sizeof(int64_t);
@@ -4568,6 +4687,8 @@ void FillMetaToColumnBlock(const Meta& m, LSTableColumnBlock* dc,
                            const LSTableColumnDictionary* dict) {
   dc->type = m.type;
   dc->is_unsigned = m.is_unsigned;
+  dc->decimal_kind = m.decimal_kind;
+  dc->decimal_scale = m.decimal_scale;
   dc->has_null = m.has_null;
   dc->dict = dict;
   CopyBlockStats(m, dc);
@@ -4584,6 +4705,12 @@ Status WriteDirectoryBlob(const PendingTlcsCommit& pc, std::string* out) {
   for (slot_t c = 0; c < cc; ++c) {
     const auto& col = pc.schema.GetColumn(c);
     AppendAll(*out, static_cast<uint8_t>(col.Type()), b(col.IsUnsigned()));
+    if (col.Type() == ValueType::kNumeric) {
+      const LSTableDecimalSpec spec = ClassifyLSTableDecimal(col);
+      RETURN_IF_FAIL(Require(spec.kind != LSTableDecimalKind::kNone,
+                             "tlcs unsupported numeric column"));
+      AppendAll(*out, spec.precision, spec.scale);
+    }
   }
   for (slot_t c = 0; c < cc; ++c) {
     const auto& d = pc.dicts[c];
@@ -4691,7 +4818,7 @@ BlockStorageLayout InspectBlockLayout(const Meta& m, uint32_t rc, bool um,
   } else if (m.has_null) {
     r.mapped += m.nulls_size;
   }
-  if (IsIntLikeType(m.type) || m.type == ValueType::kDouble) {
+  if (IsInt64Storage(m.type, m.decimal_kind) || m.type == ValueType::kDouble) {
     r.is_64 =
         um && kIsLittleEndian && m.data_offset % 8 == 0 &&
         (m.encoding == Enc::kRawDouble ||
@@ -4747,8 +4874,10 @@ Status DecodeIntoStoreBlock(const StreamReader& sr, const Meta& m, uint32_t rc,
       .ext_codes = ext_c,
   };
   RETURN_IF_FAIL(DecodeFullColumnCore(sr, o, alt_n, alt_a));
-  dc->dict =
-      (m.encoding == Enc::kFor || IsTimestampType(m.type)) ? nullptr : dict;
+  dc->dict = (m.encoding == Enc::kFor || IsTimestampType(m.type) ||
+              m.type == ValueType::kNumeric)
+                 ? nullptr
+                 : dict;
   if (!need_int && (m.encoding == Enc::kConstNull ||
                     (m.encoding == Enc::kFor && m.for_width == 0))) {
     dc->for_width = 0;
@@ -4764,7 +4893,8 @@ TlcsFile::ColumnDecodePlan TlcsFile::PlanColumnDecode(
   ColumnDecodePlan plan;
   const ValueType t = col_types_[col];
   const bool dict_act = (dict_kinds_[col] == TlcsDictKind::kCompleteNarrow);
-  const bool numeric = IsIntLikeType(t) || t == ValueType::kDouble;
+  const bool numeric = IsInt64Storage(t, col_decimal_specs_[col].kind) ||
+                       t == ValueType::kDouble;
   bool packed = !dict_act;
   uint64_t null_heap = 0, vc_heap = 0;
   for (const auto& g : groups) {
@@ -5201,6 +5331,8 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
   const auto& bm = entry.lazy_state->block_meta[block_idx];
   Meta m{.type = entry.type,
          .is_unsigned = entry.is_unsigned,
+         .decimal_kind = entry.decimal_kind,
+         .decimal_scale = entry.decimal_scale,
          .encoding = static_cast<Enc>(bm.encoding),
          .for_width = bm.for_width,
          .has_null = bm.has_null,
@@ -5224,9 +5356,9 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
   const bool um = (pin != nullptr && pin->IsValid());
   const auto info =
       InspectBlockLayout(m, bm.row_count, um, entry.dictionary.active);
-  const bool need_int_vec =
-      (IsIntLikeType(m.type) || m.type == ValueType::kDouble) && !info.is_64 &&
-      !PreserveFor(m, um);
+  const bool need_int_vec = (IsInt64Storage(m.type, m.decimal_kind) ||
+                             m.type == ValueType::kDouble) &&
+                            !info.is_64 && !PreserveFor(m, um);
 
   auto lazy = std::make_unique<LSTableLazyDecodedBlock>();
   if (block_idx < entry.blocks.size()) {
@@ -5616,6 +5748,7 @@ struct WriteAccum {
     for (slot_t c = 0; c < pc.schema.ColumnCount(); ++c) {
       states[c].type = pc.schema.GetColumn(c).Type();
       states[c].is_unsigned = pc.schema.GetColumn(c).IsUnsigned();
+      states[c].decimal = ClassifyLSTableDecimal(pc.schema.GetColumn(c));
       states[c].dict.Init(states[c].type, states[c].is_unsigned);
       states[c].synopsis.Init(states[c].type, states[c].is_unsigned);
       cols[c].Reset(states[c].type, states[c].is_unsigned);
@@ -5661,6 +5794,11 @@ struct WriteAccum {
       if (IsTimestampType(states[c].type)) {
         RETURN_IF_FAIL(
             cols[c].AddTimestampCell(cur_rows, v, &states[c], &stats, c));
+        continue;
+      }
+      if (states[c].type == ValueType::kNumeric) {
+        RETURN_IF_FAIL(
+            cols[c].AddNumericCell(cur_rows, v, &states[c], &stats, c));
         continue;
       }
       const int64_t iv = v.type == ValueType::kDouble

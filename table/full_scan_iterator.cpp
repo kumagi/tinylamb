@@ -1985,6 +1985,9 @@ void FullScanIterator::MaterializeColumnarRow(std::span<const slot_t> cols,
       case ValueType::kDatetime:
         current_row_.values_[k] = Value::Datetime(col.TimestampAt(row));
         break;
+      case ValueType::kNumeric:
+        current_row_.values_[k] = Value::Numeric(col.NumericAt(row));
+        break;
       case ValueType::kDouble: {
         double d = 0.0;
         const int64_t bits = col.IntAt(row);

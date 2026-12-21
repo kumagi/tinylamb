@@ -67,6 +67,16 @@ constexpr bool IsScalar64Type(ValueType type) noexcept {
   return IsIntOrDate(type) || type == ValueType::kDouble;
 }
 
+constexpr bool IsScalar64Block(const LSTableColumnBlock& col) noexcept {
+  return IsScalar64Type(col.type) ||
+         col.decimal_kind == LSTableDecimalKind::kDec64;
+}
+
+inline bool IsScalar64Column(const Column& col) noexcept {
+  return IsScalar64Type(col.Type()) ||
+         ClassifyLSTableDecimal(col).kind == LSTableDecimalKind::kDec64;
+}
+
 template <typename T>
 void UpdateMinMax(bool* has, T* lo, T* hi, T v) noexcept {
   *lo = *has ? std::min(*lo, v) : v;
@@ -137,14 +147,16 @@ std::optional<Schema> ConvertToLSTableSchema(const Schema& schema) {
   for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
     const Column& c = schema.GetColumn(i);
     const ValueType vt = IsIntOrDate(c.Type()) ? ValueType::kInt64 : c.Type();
+    const bool is_dec =
+        ClassifyLSTableDecimal(c).kind != LSTableDecimalKind::kNone;
     if (vt != ValueType::kInt64 && vt != ValueType::kDouble &&
-        !IsByteStringType(vt) && !IsTimestampType(vt)) {
+        !IsByteStringType(vt) && !IsTimestampType(vt) && !is_dec) {
       return std::nullopt;
     }
     ColumnName name(std::string(c.Name().name));
-    // The numeric lanes use the storage type. String lanes retain their
-    // declared domain even when the entire column is NULL.
-    if (IsByteStringType(vt))
+    // The numeric lanes use the storage type. String and NUMERIC lanes retain
+    // their declared metadata even when the entire column is NULL.
+    if (IsByteStringType(vt) || is_dec)
       cols.push_back(c.Projected(std::move(name)));
     else
       cols.emplace_back(std::move(name), vt);
@@ -207,9 +219,11 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
             return false;
           }
         } else {
-          const size_t skip = IsTimestampType(schema.GetColumn(i).Type())
-                                  ? kTimestampSerializedSize
-                                  : sizeof(uint64_t);
+          const ValueType skip_vt = schema.GetColumn(i).Type();
+          const size_t skip =
+              IsTimestampType(skip_vt)         ? kTimestampSerializedSize
+              : skip_vt == ValueType::kNumeric ? Numeric128::kSerializedSize
+                                               : sizeof(uint64_t);
           if (static_cast<size_t>(end - cursor) < skip) {
             return false;
           }
@@ -265,6 +279,22 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
         return false;
       }
       col.timestamps.push_back(ts);
+    } else if (col.type == ValueType::kNumeric) {
+      if (col.decimal_kind != LSTableDecimalKind::kDec64 ||
+          static_cast<size_t>(end - cursor) < Numeric128::kSerializedSize) {
+        return false;
+      }
+      const auto num_or = Numeric128::TryDeserialize(
+          std::string_view(cursor, Numeric128::kSerializedSize));
+      cursor += Numeric128::kSerializedSize;
+      if (!num_or.HasValue() || num_or.Value().Scale() != col.decimal_scale) {
+        return false;
+      }
+      int64_t unscaled = 0;
+      if (!FitsLSTableDecimal64(num_or.Value(), &unscaled)) {
+        return false;
+      }
+      integer_columns[i].push_back(unscaled);
     } else if (IsScalar64Type(col.type)) {
       if (static_cast<size_t>(end - cursor) < sizeof(uint64_t)) {
         return false;
@@ -828,6 +858,10 @@ void ExtractColumnsFromStore(
     entry->col_index = c;
     entry->type = schema.GetColumn(c).Type();
     entry->is_unsigned = schema.GetColumn(c).IsUnsigned();
+    const LSTableDecimalSpec dec_spec =
+        ClassifyLSTableDecimal(schema.GetColumn(c));
+    entry->decimal_kind = dec_spec.kind;
+    entry->decimal_scale = dec_spec.scale;
     entry->has_null = flag(src.column_has_null);
     entry->is_monotonic = flag(src.column_is_monotonic);
     entry->is_unique_nonnull = flag(src.column_is_unique_nonnull);
@@ -959,7 +993,8 @@ bool LSTableStore::SupportsSchema(const Schema& schema) noexcept {
     const Column& c = schema.GetColumn(i);
     if (c.IsInterval() || c.IsVector() ||
         (!IsScalar64Type(c.Type()) && !IsTimestampType(c.Type()) &&
-         !IsByteStringType(c.Type()))) {
+         !IsByteStringType(c.Type()) &&
+         ClassifyLSTableDecimal(c).kind == LSTableDecimalKind::kNone)) {
       return false;
     }
   }
@@ -1792,6 +1827,10 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
             }
             block.columns[c].type = schema.GetColumn(c).Type();
             block.columns[c].is_unsigned = schema.GetColumn(c).IsUnsigned();
+            const LSTableDecimalSpec dec =
+                ClassifyLSTableDecimal(schema.GetColumn(c));
+            block.columns[c].decimal_kind = dec.kind;
+            block.columns[c].decimal_scale = dec.scale;
             if (IsByteStringType(block.columns[c].type)) {
               block.columns[c].varchar_ends.reserve(rmax);
             } else if (IsTimestampType(block.columns[c].type)) {
@@ -1826,7 +1865,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
           p_or.Value().PageUnlock();
           size_t bbytes = 0;
           for (const LSTableColumnBlock& col : block.columns.Stored()) {
-            bbytes += ((IsScalar64Type(col.type) ? block.row_count : 0) *
+            bbytes += ((IsScalar64Block(col) ? block.row_count : 0) *
                        sizeof(int64_t)) +
                       (col.timestamps.size() * sizeof(TimestampValue)) +
                       col.varchar_bytes.size() +
@@ -1872,8 +1911,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
         store->page_ids = std::move(pids);
         store->blocks.reserve(store->page_ids.size());
         for (slot_t c = 0; c < col_count; ++c) {
-          if (store->HasColumn(c) &&
-              IsScalar64Type(schema.GetColumn(c).Type())) {
+          if (store->HasColumn(c) && IsScalar64Column(schema.GetColumn(c))) {
             store->integer_columns[c].reserve(total_par_rows);
           }
         }
@@ -1975,6 +2013,10 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
       }
       block.columns[c].type = schema.GetColumn(c).Type();
       block.columns[c].is_unsigned = schema.GetColumn(c).IsUnsigned();
+      const LSTableDecimalSpec dec =
+          ClassifyLSTableDecimal(schema.GetColumn(c));
+      block.columns[c].decimal_kind = dec.kind;
+      block.columns[c].decimal_scale = dec.scale;
       if (IsByteStringType(block.columns[c].type)) {
         block.columns[c].varchar_ends.reserve(row_max);
       } else if (IsTimestampType(block.columns[c].type)) {
@@ -2073,7 +2115,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     size_t block_bytes = extra_code_bytes_this_block;
     for (const LSTableColumnBlock& col : block.columns.Stored()) {
       block_bytes +=
-          ((IsScalar64Type(col.type) ? block.row_count : 0) * sizeof(int64_t)) +
+          ((IsScalar64Block(col) ? block.row_count : 0) * sizeof(int64_t)) +
           (col.timestamps.size() * sizeof(TimestampValue)) +
           col.varchar_bytes.size() +
           (col.varchar_ends.size() * sizeof(uint32_t)) + col.nulls.size();
@@ -2102,7 +2144,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
   size_t row_base = 0;
   for (auto& block : store->blocks) {
     for (slot_t c = 0; c < col_count; ++c) {
-      if (store->HasColumn(c) && IsScalar64Type(block.columns[c].type)) {
+      if (store->HasColumn(c) && IsScalar64Block(block.columns[c])) {
         const auto& cells = store->integer_columns[c];
         if (cells.size() != store->total_rows) {
           return nullptr;
@@ -2297,6 +2339,8 @@ void CopyColumnBlockView(const LSTableColumnBlock& src,
   dst->for16_codes.clear();
   dst->type = src.type;
   dst->is_unsigned = src.is_unsigned;
+  dst->decimal_kind = src.decimal_kind;
+  dst->decimal_scale = src.decimal_scale;
   dst->has_null = src.has_null;
   dst->has_min_max = src.has_min_max;
   dst->has_double_min_max = src.has_double_min_max;

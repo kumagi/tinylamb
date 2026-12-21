@@ -7363,6 +7363,18 @@ void StreamingStatsCollector::AddTimestamp(slot_t col, TimestampValue val) {
   impl_->collectors[col].Add(v);
 }
 
+void StreamingStatsCollector::AddNumeric(slot_t col, const Numeric128& val) {
+  if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size() ||
+      impl_->types[col] != ValueType::kNumeric) {
+    return;
+  }
+  const Value v = Value::Numeric(val);
+  if (impl_->pending_sample_active) {
+    impl_->pending_sample_cells[col] = v;
+  }
+  impl_->collectors[col].Add(v);
+}
+
 void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
   if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size()) {
     return;

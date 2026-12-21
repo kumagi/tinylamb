@@ -46,6 +46,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/full_scan.hpp"
+#include "expression/data_chunk.hpp"
 #include "index/index_schema.hpp"
 #include "query/sql_engine.hpp"
 #include "table/full_scan_iterator.hpp"
@@ -56,6 +57,7 @@
 #include "table/tlcs_compression.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -6305,6 +6307,430 @@ TEST(TlcsFileTest, TlcsV4CorruptNativeTemporalFailsClosed) {
   std::array<uint8_t, 8> bad_sec{};
   WriteLe64(bad_sec.data(), static_cast<uint64_t>(kTimestampMaxSeconds + 1));
   assert_corrupt("bad_sec", ts_off, bad_sec, 2);
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, cleanup_db,
+                        Database::Create(prefix));
+  cleanup_db->DeleteAll();
+}
+
+Column MakeNumericColumn(
+    std::string name, uint8_t precision, uint8_t scale,
+    DeclaredNumericKind kind = DeclaredNumericKind::kNumeric) {
+  Column col(std::move(name), ValueType::kNumeric);
+  col.SetDeclaredNumericKind(kind);
+  col.SetNumericParameters(precision, scale);
+  return col;
+}
+
+TEST(TlcsFileTest, TlcsV4Decimal64RoundTripModesAndFallbacks) {
+  static_assert(kLSTableDecimal64MaxPrecision == kDecimal64MaxPrecision);
+  static_assert(kLSTableDecimal64MaxUnscaled == kDecimal64MaxUnscaled);
+  static_assert(kLSTableDecimal64MinUnscaled == kDecimal64MinUnscaled);
+  static_assert(static_cast<uint8_t>(LSTableDecimalKind::kNone) ==
+                static_cast<uint8_t>(DecimalLayout::kNone));
+  static_assert(static_cast<uint8_t>(LSTableDecimalKind::kDec64) ==
+                static_cast<uint8_t>(DecimalLayout::kDec64));
+  static_assert(IsValidLSTableDecimal64Unscaled(kDecimal64MaxUnscaled) ==
+                IsValidDecimal64Unscaled(kDecimal64MaxUnscaled));
+  static_assert(IsValidLSTableDecimal64Unscaled(kDecimal64MaxUnscaled + 1) ==
+                IsValidDecimal64Unscaled(kDecimal64MaxUnscaled + 1));
+  static_assert(IsValidLSTableDecimal64Unscaled(kDecimal64MinUnscaled - 1) ==
+                IsValidDecimal64Unscaled(kDecimal64MinUnscaled - 1));
+  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
+
+  const Schema schema(
+      "v4_dec64",
+      {Column("id", ValueType::kInt64), MakeNumericColumn("d_wide", 18, 2),
+       MakeNumericColumn("d_small", 10, 0), MakeNumericColumn("d_frac", 9, 9),
+       MakeNumericColumn("d_const", 6, 3), MakeNumericColumn("d_null", 12, 4)});
+  constexpr int64_t kRows = 128;
+  std::vector<Row> expected;
+  expected.reserve(kRows);
+  for (int64_t i = 0; i < kRows; ++i) {
+    Value d_wide;
+    if (i % 11 != 5) {
+      const int64_t u = i == 0   ? kDecimal64MinUnscaled
+                        : i == 1 ? kDecimal64MaxUnscaled
+                        : i == 2 ? 0
+                                 : (i - 40) * 12'345LL;
+      d_wide = Value::Numeric(Decimal64ToNumeric(u, 2));
+    }
+    Value d_small;
+    if (i % 9 != 4) {
+      d_small = Value::Numeric(Decimal64ToNumeric((i - 10) * 3, 0));
+    }
+    Value d_frac;
+    if (i % 13 != 7) {
+      d_frac = Value::Numeric(Decimal64ToNumeric((i - 64) * 1'000'001LL, 9));
+    }
+    const Value d_const = Value::Numeric(Decimal64ToNumeric(-42'500, 3));
+    expected.push_back(Row({Value(i), std::move(d_wide), std::move(d_small),
+                            std::move(d_frac), d_const, Value()}));
+  }
+
+  auto check_row = [&](const Row& got, const Row& exp) {
+    ASSERT_EQ(got.values_.size(), 6U);
+    EXPECT_EQ(got[0], exp[0]);
+    for (slot_t c = 1; c <= 4; ++c) {
+      EXPECT_EQ(got[c].IsNull(), exp[c].IsNull());
+      if (!exp[c].IsNull()) {
+        ASSERT_EQ(got[c].type, ValueType::kNumeric);
+        const Numeric128& g = got[c].AsNumeric();
+        const Numeric128& e = exp[c].AsNumeric();
+        EXPECT_EQ(g.Scale(), e.Scale());
+        EXPECT_EQ(g.RawHi(), e.RawHi());
+        EXPECT_EQ(g.RawLo(), e.RawLo());
+      }
+    }
+    EXPECT_TRUE(got[5].IsNull());
+  };
+
+  struct Mode {
+    const char* name;
+    const char* force_scheme;
+    const char* disable_comp;
+  };
+  const std::array<Mode, 5> modes = {{
+      {"raw_for", "FOR", "1"},
+      {"bitpacked", "bitpackedfor", nullptr},
+      {"pax", "paxnativenumeric", nullptr},
+      {"zstd", "zstdnumeric", nullptr},
+      {"auto", nullptr, nullptr},
+  }};
+
+  for (const Mode& mode : modes) {
+    SCOPED_TRACE(mode.name);
+    const std::string prefix =
+        std::string("tlcs_v4_dec64_") + mode.name + "_" + RandomString();
+    page_id_t first_pid = 0;
+    {
+      ScopedEnvVar force_env("TINYLAMB_FORCE_SCHEME", mode.force_scheme);
+      ScopedEnvVar comp_env("TINYLAMB_DISABLE_TLCS_COMPRESSION",
+                            mode.disable_comp);
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(prefix));
+      {
+        TransactionContext ctx = db->BeginContext();
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+        first_pid = tbl.FirstPageId();
+        for (const Row& r : expected) {
+          ASSERT_SUCCESS(tbl.Insert(ctx.txn_, r).GetStatus());
+        }
+        ASSERT_SUCCESS(ctx.PreCommit());
+      }
+      if (std::string_view(mode.name) == "raw_for") {
+        // In-memory heap LSTableStore with projection skipping d_wide (17B).
+        TransactionContext ro = db->BeginReadOnlyContext();
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "v4_dec64"));
+        const std::vector<slot_t> proj = {0, 2, 3};
+        auto proj_store = GetOrBuildLSTableStore(ro.txn_, tbl, true, &proj);
+        ASSERT_NE(proj_store, nullptr);
+        size_t seen = 0;
+        for (const LSTablePageBlock& pb : proj_store->blocks) {
+          EXPECT_EQ(pb.columns[2].decimal_kind, LSTableDecimalKind::kDec64);
+          EXPECT_EQ(pb.columns[2].decimal_scale, 0U);
+          EXPECT_EQ(pb.columns[3].decimal_scale, 9U);
+          for (uint32_t r = 0; r < pb.row_count; ++r, ++seen) {
+            const Row& exp = expected[seen];
+            EXPECT_EQ(pb.columns[2].IsNull(r), exp[2].IsNull());
+            if (!exp[2].IsNull()) {
+              EXPECT_EQ(pb.columns[2].NumericAt(r), exp[2].AsNumeric());
+            }
+            EXPECT_EQ(pb.columns[3].IsNull(r), exp[3].IsNull());
+            if (!exp[3].IsNull()) {
+              EXPECT_EQ(pb.columns[3].NumericAt(r), exp[3].AsNumeric());
+            }
+          }
+        }
+        EXPECT_EQ(seen, static_cast<size_t>(kRows));
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+      {
+        TransactionContext comp = db->BeginContext();
+        ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "v4_dec64"));
+        ASSERT_SUCCESS(comp.PreCommit());
+      }
+      {
+        TransactionContext stx = db->BeginContext();
+        ASSERT_SUCCESS(db->RefreshStatistics(stx, "v4_dec64"));
+        ASSERT_SUCCESS(stx.PreCommit());
+      }
+      ASSERT_SUCCESS(
+          db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    }
+
+    const std::string tlcs_path =
+        prefix + ".db.tlcs." + std::to_string(first_pid);
+    if (std::string_view(mode.name) == "raw_for") {
+      Schema stored("unused", {});
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, opened_stored,
+                            TlcsFile::OpenWithStoredSchema(tlcs_path, &stored));
+      EXPECT_EQ(opened_stored->FormatVersion(), 4U);
+      EXPECT_EQ(stored.GetColumn(1).NumericPrecision(), 18U);
+      EXPECT_EQ(stored.GetColumn(1).NumericScale(), 2U);
+      EXPECT_EQ(stored.GetColumn(3).NumericPrecision(), 9U);
+      EXPECT_EQ(stored.GetColumn(3).NumericScale(), 9U);
+
+      // Precision/scale mismatch must fail closed.
+      const Schema wrong_scale(
+          "v4_dec64",
+          {Column("id", ValueType::kInt64), MakeNumericColumn("d_wide", 18, 3),
+           MakeNumericColumn("d_small", 10, 0),
+           MakeNumericColumn("d_frac", 9, 9),
+           MakeNumericColumn("d_const", 6, 3),
+           MakeNumericColumn("d_null", 12, 4)});
+      EXPECT_EQ(TlcsFile::Open(tlcs_path, wrong_scale).GetStatus(),
+                Status::kCorrupt);
+    }
+
+    for (const char* mmap_limit : {static_cast<const char*>(nullptr), "0"}) {
+      SCOPED_TRACE(mmap_limit == nullptr ? "mmap" : "no_mmap");
+      ScopedEnvVar mmap_env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", mmap_limit);
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                            TlcsFile::Open(tlcs_path, schema));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg0,
+                            tlcs->GetDirGroup(0));
+      const auto& b0 = dg0->blocks[0].columns;
+      EXPECT_EQ(b0[5].encoding, TlcsColumnEncoding::kConstNull);
+      for (slot_t c = 1; c <= 5; ++c) {
+        EXPECT_FALSE(b0[c].has_min_max);
+      }
+      if (std::string_view(mode.name) == "raw_for") {
+        EXPECT_EQ(b0[1].encoding, TlcsColumnEncoding::kFor);
+        EXPECT_EQ(b0[1].for_width, 8U);
+        EXPECT_EQ(b0[2].encoding, TlcsColumnEncoding::kFor);
+        EXPECT_EQ(b0[2].for_width, 2U);
+        EXPECT_EQ(b0[4].encoding, TlcsColumnEncoding::kFor);
+        EXPECT_EQ(b0[4].for_width, 0U);
+      } else if (std::string_view(mode.name) == "bitpacked") {
+        EXPECT_EQ(b0[2].encoding, TlcsColumnEncoding::kBitPackedFor);
+      } else if (std::string_view(mode.name) == "pax") {
+        EXPECT_EQ(b0[2].encoding, TlcsColumnEncoding::kPaxNativeNumeric);
+      } else if (std::string_view(mode.name) == "zstd") {
+        EXPECT_EQ(b0[1].encoding, TlcsColumnEncoding::kZstdNumeric);
+      }
+
+      const std::vector<slot_t> all_cols = {0, 1, 2, 3, 4, 5};
+      auto lazy_entries = tlcs->BuildLazyColumnCacheEntries(
+          schema, tlcs->LayoutGeneration(), all_cols);
+      auto resident = tlcs->BuildProjectedResidentStore(
+          schema, nullptr, LSTableStore::kBuildByteLimit);
+      ASSERT_NE(resident, nullptr);
+
+      size_t cursor = 0;
+      for (uint32_t bi = 0; bi < tlcs->BlockCount(); ++bi) {
+        TlcsFile::DecodedBlock blk;
+        ASSERT_SUCCESS(tlcs->DecodeBlockColumns(bi, all_cols, schema, &blk));
+        std::unique_ptr<LSTableLazyDecodedBlock> lazy_wide;
+        ASSERT_TRUE(tlcs->DecodeSingleColumnBlockForCache(
+            bi, 1, *lazy_entries[1], &lazy_wide));
+        for (uint32_t r = 0; r < blk.row_count; ++r, ++cursor) {
+          const Row& exp = expected[cursor];
+          for (slot_t c = 1; c <= 4; ++c) {
+            EXPECT_EQ(blk.Column(c).IsNull(r), exp[c].IsNull());
+            if (!exp[c].IsNull()) {
+              EXPECT_EQ(blk.Column(c).NumericAt(r).Scale(),
+                        exp[c].AsNumeric().Scale());
+              EXPECT_EQ(blk.Column(c).NumericAt(r), exp[c].AsNumeric());
+              EXPECT_EQ(resident->blocks[bi].columns[c].NumericAt(r),
+                        exp[c].AsNumeric());
+            }
+          }
+          EXPECT_EQ(lazy_wide->block.IsNull(r), exp[1].IsNull());
+          if (!exp[1].IsNull()) {
+            EXPECT_EQ(lazy_wide->block.NumericAt(r), exp[1].AsNumeric());
+          }
+          EXPECT_TRUE(blk.Column(5).IsNull(r));
+          Row pt;
+          ASSERT_SUCCESS(tlcs->DecodeSingleRowByBlockIndex(bi, r, schema, &pt));
+          check_row(pt, exp);
+        }
+      }
+      EXPECT_EQ(cursor, static_cast<size_t>(kRows));
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    RowPosition pos0{};
+    RowPosition pos1{};
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "v4_dec64"));
+      Iterator it = tbl.BeginFullScan(ro.txn_);
+      size_t idx = 0;
+      for (; it.IsValid(); ++it, ++idx) {
+        if (idx == 0) pos0 = it.Position();
+        if (idx == 1) pos1 = it.Position();
+        check_row(*it, expected[idx]);
+      }
+      ASSERT_SUCCESS(it.GetStatus());
+      EXPECT_EQ(idx, static_cast<size_t>(kRows));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "v4_dec64"));
+      EXPECT_TRUE(st.IsMeasured());
+      EXPECT_EQ(st.Column(1).Type(), ValueType::kNumeric);
+      EXPECT_GT(st.Column(1).Distinct(), 50U);
+      EXPECT_EQ(st.Column(4).Distinct(), 1U);
+      EXPECT_EQ(st.Column(5).NonNullCount(), 0U);
+      EXPECT_EQ(st.Column(5).NullCount(), static_cast<size_t>(kRows));
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    const Row updated0({Value(int64_t{0}),
+                        Value::Numeric(Decimal64ToNumeric(999, 2)),
+                        Value::Numeric(Decimal64ToNumeric(7, 0)),
+                        Value::Numeric(Decimal64ToNumeric(-1, 9)),
+                        Value::Numeric(Decimal64ToNumeric(0, 3)), Value()});
+    {
+      TransactionContext wx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(wx, "v4_dec64"));
+      ASSERT_SUCCESS(tbl.Update(wx.txn_, pos0, updated0).GetStatus());
+      ASSERT_SUCCESS(tbl.Delete(wx.txn_, pos1));
+      ASSERT_SUCCESS(wx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "v4_dec64"));
+      const std::vector<Row> after = ScanAllRows(ro.txn_, tbl);
+      ASSERT_EQ(after.size(), static_cast<size_t>(kRows - 1));
+      bool saw0 = false;
+      for (const Row& r : after) {
+        EXPECT_NE(r[0].AsInt64(), 1);
+        if (r[0].AsInt64() == 0) {
+          saw0 = true;
+          check_row(r, updated0);
+        }
+      }
+      EXPECT_TRUE(saw0);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    db->DeleteAll();
+  }
+
+  // BIGNUMERIC, mixed-scale rows, and out-of-range Decimal64 rows stay on heap.
+  const std::string fb_prefix = "tlcs_v4_dec_fb_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, fb_db,
+                        Database::Create(fb_prefix));
+  {
+    TransactionContext ctx = fb_db->BeginContext();
+    const Schema big_sc(
+        "big_t",
+        {MakeNumericColumn("b", 38, 12, DeclaredNumericKind::kBigNumeric)});
+    EXPECT_FALSE(LSTableStore::SupportsSchema(big_sc));
+    ASSIGN_OR_ASSERT_FAIL(Table, bt, fb_db->CreateTable(ctx, big_sc));
+    ASSERT_SUCCESS(
+        bt.Insert(ctx.txn_, Row({Value::Numeric(Numeric128::FromInt64(1, 12))}))
+            .GetStatus());
+
+    const Schema mix_sc("mix_t", {MakeNumericColumn("m", 10, 2)});
+    ASSIGN_OR_ASSERT_FAIL(Table, mt, fb_db->CreateTable(ctx, mix_sc));
+    ASSERT_SUCCESS(
+        mt.Insert(ctx.txn_, Row({Value::Numeric(Numeric128::FromInt64(1, 2))}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        mt.Insert(ctx.txn_, Row({Value::Numeric(Numeric128::FromInt64(1, 3))}))
+            .GetStatus());
+
+    const Schema oor_sc("oor_t", {MakeNumericColumn("o", 18, 2)});
+    ASSIGN_OR_ASSERT_FAIL(Table, ot, fb_db->CreateTable(ctx, oor_sc));
+    ASSERT_SUCCESS(
+        ot.Insert(
+              ctx.txn_,
+              Row({Value::Numeric(Numeric128::FromRaw(
+                  0, static_cast<uint64_t>(kDecimal64MaxUnscaled) + 1ULL, 2))}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  for (const char* name : {"big_t", "mix_t", "oor_t"}) {
+    SCOPED_TRACE(name);
+    TransactionContext comp = fb_db->BeginContext();
+    EXPECT_EQ(fb_db->CompactTableToTlcs(comp, name), Status::kNotImplemented);
+    comp.Abort();
+    TransactionContext ro = fb_db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, fb_db->GetTable(ro, name));
+    EXPECT_EQ(tbl.GetBackingTlcsStore(), nullptr);
+    EXPECT_EQ(GetOrBuildLSTableStore(ro.txn_, tbl, true), nullptr);
+    EXPECT_FALSE(ScanAllRows(ro.txn_, tbl).empty());
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  fb_db->DeleteAll();
+}
+
+TEST(TlcsFileTest, TlcsV4CorruptDecimal64FailsClosed) {
+  const Schema schema("v4_dec64_corrupt", {Column("id", ValueType::kInt64),
+                                           MakeNumericColumn("d", 18, 2)});
+  const std::string prefix = "tlcs_v4_dec64_corrupt_" + RandomString();
+  page_id_t first_pid = 0;
+  {
+    ScopedEnvVar force_for("TINYLAMB_FORCE_SCHEME", "FOR");
+    ScopedEnvVar no_comp("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    first_pid = tbl.FirstPageId();
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{0}),
+                                  Value::Numeric(Decimal64ToNumeric(0, 2))}))
+            .GetStatus());
+    ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{1}),
+                                             Value::Numeric(Decimal64ToNumeric(
+                                                 kDecimal64MaxUnscaled, 2))}))
+                       .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "v4_dec64_corrupt"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  const std::string src_path = prefix + ".db.tlcs." + std::to_string(first_pid);
+  uint64_t d_off = 0;
+  {
+    ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(src_path, schema));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg,
+                          tlcs->GetDirGroup(0));
+    const auto& m = dg->blocks[0].columns[1];
+    ASSERT_EQ(m.encoding, TlcsColumnEncoding::kFor);
+    ASSERT_EQ(m.for_width, 8U);
+    ASSERT_EQ(m.for_base, 0);
+    d_off = m.data_offset;
+  }
+
+  for (const int64_t bad_val :
+       {kDecimal64MaxUnscaled + 1, kDecimal64MinUnscaled - 1}) {
+    SCOPED_TRACE(bad_val);
+    const std::string copy_path = src_path + ".bad";
+    std::filesystem::copy_file(
+        src_path, copy_path, std::filesystem::copy_options::overwrite_existing);
+    const ScopeExit rm([&] {
+      std::error_code ec;
+      std::filesystem::remove(copy_path, ec);
+    });
+    std::array<uint8_t, 8> raw{};
+    WriteLe64(raw.data(), static_cast<uint64_t>(bad_val));
+    {
+      std::fstream f(copy_path,
+                     std::ios::in | std::ios::out | std::ios::binary);
+      ASSERT_TRUE(f.is_open());
+      f.seekp(static_cast<std::streamoff>(d_off));
+      f.write(reinterpret_cast<const char*>(raw.data()),
+              static_cast<std::streamsize>(raw.size()));
+      ASSERT_TRUE(f.good());
+    }
+    ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(copy_path, schema));
+    const std::array<slot_t, 1> cols = {1};
+    TlcsFile::DecodedBlock blk;
+    EXPECT_EQ(tlcs->DecodeBlockColumns(0, cols, schema, &blk),
+              Status::kCorrupt);
+    Row row;
+    EXPECT_EQ(tlcs->DecodeSingleRowByBlockIndex(0, 0, schema, &row),
+              Status::kCorrupt);
+  }
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, cleanup_db,
                         Database::Create(prefix));

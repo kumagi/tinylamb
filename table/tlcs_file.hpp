@@ -110,6 +110,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   struct ColumnMeta {
     ValueType type{ValueType::kNull};
     bool is_unsigned{false};
+    LSTableDecimalKind decimal_kind{LSTableDecimalKind::kNone};
+    uint8_t decimal_scale{Column::kUnspecifiedNumericScale};
     TlcsColumnEncoding encoding{TlcsColumnEncoding::kConstNull};
     uint8_t for_width{0};
     bool has_null{false};
@@ -146,6 +148,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   struct DecodedColumnChunk {
     ValueType type{ValueType::kNull};
     bool is_unsigned{false};
+    LSTableDecimalKind decimal_kind{LSTableDecimalKind::kNone};
+    uint8_t decimal_scale{Column::kUnspecifiedNumericScale};
     bool has_null{false};
     bool has_min_max{false};
     bool has_double_min_max{false};
@@ -178,6 +182,13 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     [[nodiscard]] TimestampValue TimestampAt(size_t row) const noexcept {
       return row < timestamp_cells.size() ? timestamp_cells[row]
                                           : TimestampValue{};
+    }
+
+    [[nodiscard]] Numeric128 NumericAt(size_t row) const noexcept {
+      if (decimal_kind == LSTableDecimalKind::kDec64) {
+        return LSTableDecimal64ToNumeric(IntAt(row), decimal_scale);
+      }
+      return Numeric128{};
     }
 
     void MaterializeIntSlice(size_t r0, size_t count,
@@ -604,6 +615,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   bool groups_monotonic_pids_{false};
   std::vector<ValueType> col_types_;
   std::vector<uint8_t> col_unsigned_;
+  std::vector<LSTableDecimalSpec> col_decimal_specs_;
   std::vector<LSTableColumnDictionary> dicts_;
   std::vector<TlcsDictKind> dict_kinds_;
   std::vector<DirGroupMeta> dir_groups_;
