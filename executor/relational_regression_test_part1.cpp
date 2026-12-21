@@ -133,12 +133,10 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(1)}), Row({Value(1)})}));
   const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  EXPECT_NE(profile.find("SemiHashJoin residual: a.v != $sub_0.$s0_1"),
+  EXPECT_NE(profile.find("SemiHashJoin residual: a.v != $sub_0.v"),
             std::string::npos)
       << profile;
-  EXPECT_NE(profile.find("Rename: $sub_0"), std::string::npos) << profile;
-  EXPECT_NE(profile.find("Projection: [b.k AS $s0_0, b.v AS $s0_1]"),
-            std::string::npos)
+  EXPECT_NE(profile.find("Rename: AliasExists AS $sub_0"), std::string::npos)
       << profile;
   EXPECT_NE(profile.find("Stage 0 (HashBuild): FullScan: AliasExists"),
             std::string::npos)
