@@ -20,6 +20,7 @@
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -2189,6 +2190,75 @@ TEST(PipelineP3aTest, SubqueryCacheIsGrantAccountedAndEvictsLru) {
   EXPECT_EQ(hits, 0U);
 
   ASSERT_SUCCESS(txn.Abort());
+}
+
+TEST(PipelineP3aTest, ParallelTableScanAppliesUncoveredPeeksOnLSTableFastPath) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ptss_peek_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("peek_t", {Column("k", ValueType::kInt64),
+                                 Column("s", ValueType::kVarChar)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(w, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, w.GetTable("peek_t"));
+    for (int64_t i = 0; i < 200; ++i) {
+      Value k = (i % 10 == 9) ? Value() : Value(i % 10);
+      const char* s = (i % 20 == 2 || i % 10 == 3) ? "keep" : "drop";
+      ASSERT_SUCCESS(
+          tbl->Insert(w.txn_, Row({std::move(k), Value(s)})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("peek_t"));
+  const Schema projected("peek_t", {Column("s", ValueType::kVarChar)});
+  const std::vector<slot_t> slots{1};
+  auto drain = [&](ParallelTableScanSource& scan, size_t batch_size) {
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    EXPECT_SUCCESS(scan.Open(&ctx));
+    std::vector<Row> rows;
+    DataChunk batch;
+    for (;;) {
+      auto more = scan.NextBatch(&ctx, &batch, batch_size);
+      EXPECT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      EXPECT_LE(batch.Size(), batch_size);
+      for (size_t r = 0; r < batch.Size(); ++r) rows.push_back(batch.RowAt(r));
+    }
+    return rows;
+  };
+
+  // Unprojected k = 2 without row_filter_ (direct LSTable filter path).
+  ParallelTableScanSource eq_scan(
+      tbl.get(), projected, slots,
+      {IntegerPeekCompare{0, BinaryOperation::kEquals, 2}});
+  const auto eq_rows = drain(eq_scan, 7);
+  EXPECT_EQ(eq_rows.size(), 20U);
+
+  // Unprojected k != 2 must still reject NULLs (200 - 20(k=2) - 20(NULL)).
+  ParallelTableScanSource ne_scan(
+      tbl.get(), projected, slots,
+      {IntegerPeekCompare{0, BinaryOperation::kNotEquals, 2}});
+  const auto ne_rows = drain(ne_scan, 13);
+  EXPECT_EQ(ne_rows.size(), 160U);
+
+  // Unprojected k = 2 combined with a VARCHAR RF (decode-loop fallback path).
+  StringRuntimeFilterBuilder srf_builder(false);
+  srf_builder.Observe("keep");
+  ParallelTableScanSource rf_scan(
+      tbl.get(), projected, slots,
+      {IntegerPeekCompare{0, BinaryOperation::kEquals, 2}});
+  ASSERT_TRUE(
+      rf_scan.AttachRuntimeFilter(srf_builder.Build(), 0, ValueType::kVarChar));
+  const auto rf_rows = drain(rf_scan, 7);
+  ASSERT_EQ(rf_rows.size(), 10U);
+  for (const Row& row : rf_rows) {
+    EXPECT_EQ(row, Row({Value("keep")}));
+  }
+
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 }  // namespace

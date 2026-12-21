@@ -2108,6 +2108,84 @@ void ParallelTableScanSource::PrepareLSTableStore(Transaction& txn) {
   rejected_by_membership_ = RejectedByIntegerMembership(txn);
 }
 
+namespace {
+
+bool IsUncoveredBasePeek(std::span<const IntegerPeekCompare> all_peeks,
+                         size_t base_count, bool has_row_filter,
+                         const IntegerPeekCompare& peek) noexcept {
+  if (!has_row_filter) {
+    return true;
+  }
+  const auto implied = all_peeks.subspan(base_count);
+  return std::ranges::find(implied, peek) == implied.end();
+}
+
+bool HasUncoveredBasePeeks(std::span<const IntegerPeekCompare> all_peeks,
+                           size_t base_count, bool has_row_filter) noexcept {
+  if (base_count == 0) {
+    return false;
+  }
+  if (!has_row_filter) {
+    return true;
+  }
+  const auto implied = all_peeks.subspan(base_count);
+  return std::ranges::any_of(
+      all_peeks.first(base_count), [&](const IntegerPeekCompare& peek) {
+        return std::ranges::find(implied, peek) == implied.end();
+      });
+}
+
+bool HasValidLSTableIntStorage(const LSTableColumnBlock& cb,
+                               uint32_t row_count) noexcept {
+  if (cb.int_cells.size() >= row_count) {
+    return true;
+  }
+  return cb.dict == nullptr &&
+         ((cb.for_width == 0 && cb.has_min_max && cb.min_int == cb.max_int &&
+           cb.min_int == cb.for_base) ||
+          ((cb.for_width == 1 || cb.for_width == 2 || cb.for_width == 4) &&
+           cb.for_bytes.size() >=
+               static_cast<size_t>(row_count) * cb.for_width));
+}
+
+void FilterLSTableSliceByUncoveredPeeks(
+    const LSTablePageBlock& block, uint32_t r0, size_t take,
+    std::span<const IntegerPeekCompare> all_peeks, size_t base_count,
+    bool has_row_filter, std::vector<uint32_t>* out_sel) {
+  out_sel->clear();
+  bool first = true;
+  for (const IntegerPeekCompare& peek : all_peeks.first(base_count)) {
+    if (!IsUncoveredBasePeek(all_peeks, base_count, has_row_filter, peek)) {
+      continue;
+    }
+    const LSTableColumnBlock& cb = block.columns[peek.column];
+    if (cb.type == ValueType::kNull) {
+      out_sel->clear();
+      return;
+    }
+    const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
+                               ? (cb.Nulls().data() + r0)
+                               : nullptr;
+    FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+      return (nulls == nullptr || nulls[r] == 0U) &&
+             MatchIntegerCompare(cb.IntAt(r0 + r), peek.op, peek.constant,
+                                 cb.is_unsigned);
+    });
+    first = false;
+    if (out_sel->empty()) {
+      return;
+    }
+  }
+  if (first) {
+    out_sel->resize(take);
+    for (size_t i = 0; i < take; ++i) {
+      (*out_sel)[i] = static_cast<uint32_t>(i);
+    }
+  }
+}
+
+}  // namespace
+
 bool ParallelTableScanSource::CanUseLSTableFastPath(
     const Transaction& txn) const noexcept {
   if (table_ == nullptr || lstable_store_ == nullptr ||
@@ -2137,6 +2215,18 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
   for (const auto& compare : peek_compares_) {
     if (!lstable_store_->HasColumn(compare.column)) {
       return false;
+    }
+  }
+  const bool has_uncovered_peeks = HasUncoveredBasePeeks(
+      peek_compares_, base_peek_compare_count_, row_filter_ != nullptr);
+  if (has_uncovered_peeks) {
+    for (const auto& compare :
+         std::span(peek_compares_).first(base_peek_compare_count_)) {
+      if (IsUncoveredBasePeek(peek_compares_, base_peek_compare_count_,
+                              row_filter_ != nullptr, compare) &&
+          !IsSimpleCmpOp(compare.op)) {
+        return false;
+      }
     }
   }
   for (const auto& rf : runtime_filters_) {
@@ -2190,17 +2280,35 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
           return false;
         }
       } else if (cb.int_cells.size() < block.row_count) {
-        if (expected == ValueType::kDouble) {
+        if (expected == ValueType::kDouble ||
+            !HasValidLSTableIntStorage(cb, block.row_count)) {
           return false;
         }
-        const bool valid_for =
-            cb.dict == nullptr &&
-            ((cb.for_width == 0 && cb.has_min_max && cb.min_int == cb.max_int &&
-              cb.min_int == cb.for_base) ||
-             ((cb.for_width == 1 || cb.for_width == 2 || cb.for_width == 4) &&
-              cb.for_bytes.size() >=
-                  static_cast<size_t>(block.row_count) * cb.for_width));
-        if (!valid_for) {
+      }
+    }
+    if (has_uncovered_peeks) {
+      for (const auto& compare :
+           std::span(peek_compares_).first(base_peek_compare_count_)) {
+        if (!IsUncoveredBasePeek(peek_compares_, base_peek_compare_count_,
+                                 row_filter_ != nullptr, compare)) {
+          continue;
+        }
+        if (!block.columns.Contains(compare.column)) {
+          return false;
+        }
+        const LSTableColumnBlock& cb = block.columns[compare.column];
+        if (cb.is_unsigned ||
+            (cb.has_null && cb.Nulls().size() < block.row_count)) {
+          return false;
+        }
+        if (cb.type == ValueType::kNull) {
+          if (!cb.has_null) {
+            return false;
+          }
+          continue;
+        }
+        if ((cb.type != ValueType::kInt64 && cb.type != ValueType::kDate) ||
+            !HasValidLSTableIntStorage(cb, block.row_count)) {
           return false;
         }
       }
@@ -2308,6 +2416,7 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
       HasRuntimeFilters() && row_filter_ == nullptr) {
     TableScanOptions opts;
     opts.projection = projection_;
+    opts.peek_compares = peek_compares_.empty() ? nullptr : &peek_compares_;
     opts.typed_batches_only = false;
     opts.grant = &ctx->grant;
     active_workers_ = 1;
@@ -3001,7 +3110,10 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
   if (row_filter_ != nullptr && !HasOnlySimplePredicates(*row_filter_)) {
     return false;
   }
-  if (row_filter_ == nullptr && runtime_filters_.empty()) {
+  const bool has_uncovered_peeks = HasUncoveredBasePeeks(
+      peek_compares_, base_peek_compare_count_, row_filter_ != nullptr);
+  if (row_filter_ == nullptr && runtime_filters_.empty() &&
+      !has_uncovered_peeks) {
     return false;
   }
   const size_t col_count = output_schema_.ColumnCount();
@@ -3154,6 +3266,75 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     first = false;
     return 1;
   };
+  auto apply_int_cmp = [&](const LSTableColumnBlock& cb, const uint8_t* nulls,
+                           BO op, int64_t rhs) -> bool {
+    auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
+    if (!cb.int_cells.empty()) {
+      if (!DispatchSimpleCmp<int64_t>(take, nulls != nullptr, is_null,
+                                      cb.int_cells.data() + r0, op, rhs, first,
+                                      out_sel)) {
+        return false;
+      }
+      first = false;
+      return true;
+    }
+    if (cb.for_width == 0) {
+      if (!relational_detail::ComparePositional(op, cb.for_base, rhs)) {
+        first = false;
+        out_sel->clear();
+        return true;
+      }
+      apply_all_true(nulls);
+      return true;
+    }
+    int rc = 0;
+    if (cb.for_width == 1) {
+      rc = try_for_compressed_cmp.template operator()<uint8_t>(cb, nulls, op,
+                                                               rhs);
+    } else if (cb.for_width == 2) {
+      rc = try_for_compressed_cmp.template operator()<uint16_t>(cb, nulls, op,
+                                                                rhs);
+    } else if (cb.for_width == 4) {
+      rc = try_for_compressed_cmp.template operator()<uint32_t>(cb, nulls, op,
+                                                                rhs);
+    }
+    if (rc < 0) {
+      return false;
+    }
+    if (rc == 0) {
+      cb.MaterializeIntSlice(r0, take, tmp_ints.data());
+      if (!DispatchSimpleCmp<int64_t>(take, nulls != nullptr, is_null,
+                                      tmp_ints.data(), op, rhs, first,
+                                      out_sel)) {
+        return false;
+      }
+      first = false;
+    }
+    return true;
+  };
+  if (has_uncovered_peeks) {
+    for (const IntegerPeekCompare& peek :
+         std::span(peek_compares_).first(base_peek_compare_count_)) {
+      if (!IsUncoveredBasePeek(peek_compares_, base_peek_compare_count_,
+                               row_filter_ != nullptr, peek)) {
+        continue;
+      }
+      const LSTableColumnBlock& cb = block.columns[peek.column];
+      if (cb.type == ValueType::kNull) {
+        out_sel->clear();
+        return true;
+      }
+      const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
+                                 ? (cb.Nulls().data() + r0)
+                                 : nullptr;
+      if (!apply_int_cmp(cb, nulls, peek.op, peek.constant)) {
+        return false;
+      }
+      if (!first && out_sel->empty()) {
+        return true;
+      }
+    }
+  }
   bool has_column_payload = false;
   if (row_filter_ != nullptr) {
     for (size_t pi = 0; pi < row_filter_->simple.size(); ++pi) {
@@ -3172,44 +3353,8 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
                                  : nullptr;
       auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
       if (p.int_payload || p.date_string_payload) {
-        if (!cb.int_cells.empty()) {
-          if (!DispatchSimpleCmp<int64_t>(take, nulls != nullptr, is_null,
-                                          cb.int_cells.data() + r0, p.op,
-                                          p.int_constant, first, out_sel)) {
-            return false;
-          }
-          first = false;
-        } else if (cb.for_width == 0) {
-          if (!relational_detail::ComparePositional(p.op, cb.for_base,
-                                                    p.int_constant)) {
-            out_sel->clear();
-            return true;
-          }
-          apply_all_true(nulls);
-        } else {
-          int rc = 0;
-          if (cb.for_width == 1) {
-            rc = try_for_compressed_cmp.template operator()<uint8_t>(
-                cb, nulls, p.op, p.int_constant);
-          } else if (cb.for_width == 2) {
-            rc = try_for_compressed_cmp.template operator()<uint16_t>(
-                cb, nulls, p.op, p.int_constant);
-          } else if (cb.for_width == 4) {
-            rc = try_for_compressed_cmp.template operator()<uint32_t>(
-                cb, nulls, p.op, p.int_constant);
-          }
-          if (rc < 0) {
-            return false;
-          }
-          if (rc == 0) {
-            cb.MaterializeIntSlice(r0, take, tmp_ints.data());
-            if (!DispatchSimpleCmp<int64_t>(take, nulls != nullptr, is_null,
-                                            tmp_ints.data(), p.op,
-                                            p.int_constant, first, out_sel)) {
-              return false;
-            }
-            first = false;
-          }
+        if (!apply_int_cmp(cb, nulls, p.op, p.int_constant)) {
+          return false;
         }
       } else if (p.double_payload) {
         const auto* data =
@@ -3632,6 +3777,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
   }
   Transaction& txn = ctx->txn->txn_;
   const size_t chunk_cap = std::min(max_rows, kDefaultVectorSize);
+  const bool has_uncovered_peeks = HasUncoveredBasePeeks(
+      peek_compares_, base_peek_compare_count_, row_filter_ != nullptr);
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
     const bool global = lstable_snapshot_.AllVisible(*table_, txn) &&
@@ -3697,7 +3844,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
     }
 
     if (row_filter_ == nullptr && runtime_filters_.empty() &&
-        varchar_runtime_filters_.empty()) {
+        varchar_runtime_filters_.empty() && !has_uncovered_peeks) {
       if (out->Empty()) {
         out->Reset(output_schema_, chunk_cap);
       }
@@ -3791,12 +3938,19 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
     }
     const size_t decode_cap = std::min(remaining, kDefaultVectorSize);
     w.typed_chunk.Reset(output_schema_, decode_cap);
+    bool reached_end = false;
     while (w.typed_chunk.Size() < decode_cap) {
       // With only a page-local proof, re-enter the guard before crossing
       // the page boundary.
-      if (!w.has_lstable_block &&
-          (!global || EnsureLSTableBlock(&w, nullptr) == BlockState::kEnd)) {
-        break;
+      if (!w.has_lstable_block) {
+        if (!global) {
+          break;
+        }
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+        if (EnsureLSTableBlock(&w, nullptr) == BlockState::kEnd) {
+          reached_end = true;
+          break;
+        }
       }
       const LSTablePageBlock& cur_blk =
           lstable_store_->blocks[w.lstable_block_idx];
@@ -3804,14 +3958,30 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
           static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
       const size_t take =
           std::min(decode_cap - w.typed_chunk.Size(), cur_avail);
-      RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
-                                             take, &w.typed_chunk));
+      if (has_uncovered_peeks) {
+        FilterLSTableSliceByUncoveredPeeks(
+            cur_blk, w.lstable_row_cursor, take, peek_compares_,
+            base_peek_compare_count_, row_filter_ != nullptr, &w.filter_sel);
+        if (w.filter_sel.size() == take) {
+          RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
+                                                 take, &w.typed_chunk));
+        } else if (!w.filter_sel.empty()) {
+          RETURN_IF_FAIL(AppendLSTableBlockGather(
+              cur_blk, w.lstable_row_cursor, w.filter_sel, &w.typed_chunk));
+        }
+      } else {
+        RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
+                                               take, &w.typed_chunk));
+      }
       w.lstable_row_cursor += static_cast<uint32_t>(take);
       if (w.lstable_row_cursor >= w.lstable_row_end) {
         w.has_lstable_block = false;
       }
     }
     if (w.typed_chunk.Empty()) {
+      if (!reached_end) {
+        continue;
+      }
       w.eof = true;
       return !out->Empty();
     }
