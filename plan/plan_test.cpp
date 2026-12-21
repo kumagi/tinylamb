@@ -3072,7 +3072,8 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
   ASSERT_NE(scan_rule, nullptr);
 
   auto cost_for = [&](const std::string& rel, const Expression& pred,
-                      size_t dop = 1) {
+                      size_t dop = 1,
+                      size_t limit_hint = std::numeric_limits<size_t>::max()) {
     TransactionContext ctx = rs_->BeginContext();
     auto tbl = ctx.GetTable(rel);
     auto st = ctx.GetStats(rel);
@@ -3088,8 +3089,9 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
     rctx.tables[rel] = tbl.Value();
     rctx.statistics[rel] = st.Value();
     rctx.effective_dop = dop;
-    const auto alts = scan_rule->Apply(memo, root, le, {},
-                                       cascades::PhysicalProperties{}, rctx);
+    cascades::PhysicalProperties props;
+    props.limit_hint = limit_hint;
+    const auto alts = scan_rule->Apply(memo, root, le, {}, props, rctx);
     EXPECT_EQ(ctx.Abort(), Status::kSuccess);
     return alts;
   };
@@ -3109,6 +3111,10 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
   EXPECT_TRUE(rare_alts[0].has_startup_cost);
   EXPECT_LE(rare_alts[0].startup_cost, rare_alts[0].local_cost);
   EXPECT_LT(rare_alts[0].local_cost, base[0].local_cost);
+  const auto rare_lim = cost_for("SearchCboTbl", rare_search, 1, 1);
+  ASSERT_EQ(rare_lim.size(), 1U);
+  EXPECT_GE(rare_lim[0].local_cost, rare_alts[0].startup_cost);
+  EXPECT_DOUBLE_EQ(rare_lim[0].startup_cost, rare_alts[0].startup_cost);
 
   // 1-char query yields zero bigrams -> falls back to FullScan cost.
   const Expression short_search = FunctionCallExp(

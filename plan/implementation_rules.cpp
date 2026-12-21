@@ -994,16 +994,21 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
                       tbl.IndexCount() > 0)
                          ? 2.0
                          : 1.0;
+  bool used_search_index = false;
   cost_model::PlanCost chosen = scan_cost;
   if (const auto search_cost =
           ComputeSearchIndexPlanCost(tbl, st, filter, req, ctx);
       search_cost.has_value() && search_cost->total < scan_cost.total) {
     chosen = *search_cost;
+    used_search_index = true;
   }
   double cost = chosen.total;
   const double rows = ctx.cardinality_override.value_or(
       ctx.group_rows.value_or(ToD(fs->GetStats().Rows())));
   ApplyLimitHint(fs, req, ctx, fsel, &cost);
+  if (used_search_index && std::isfinite(cost)) {
+    cost = std::max(cost, chosen.startup);
+  }
   c::PlanAlternative alt = MkAlt(std::move(fs), cost, rows);
   if (std::isfinite(cost) && cost >= 0.0) {
     alt.startup_cost = std::clamp(chosen.startup, 0.0, cost);
