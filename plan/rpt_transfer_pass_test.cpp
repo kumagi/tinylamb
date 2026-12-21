@@ -35,9 +35,11 @@
 #include "expression/expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/index_scan_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
+#include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "query/sql_engine.hpp"
@@ -289,15 +291,24 @@ TEST_F(RptTransferPassTest, CyclicTriangleBreaksCycleViaSpanningTree) {
 
   const RptTransferPlan rpt = ExtractRptForwardPlan(ImportHigh(join2));
   EXPECT_EQ(rpt.components_analyzed, 1U);
-  // A 3-node spanning tree has at most 2 edges, with no duplicate pairs.
-  EXPECT_LE(rpt.edges.size(), 2U);
-  EXPECT_FALSE(rpt.edges.empty());
+  // MST yields at most 2 forward edges plus 1 cycle-closing 2nd-pass edge
+  // (d2 -> d1), with no duplicate directed pairs and fact never a source.
+  EXPECT_LE(rpt.forward_edges, 2U);
+  EXPECT_EQ(rpt.cycle_edges, 1U);
+  EXPECT_LE(rpt.edges.size(), 3U);
   std::set<std::pair<uint64_t, uint64_t>> seen;
   for (const RptTransferEdge& edge : rpt.edges) {
     EXPECT_NE(edge.src_leaf, fact_scan->ResourceId())
         << "LargestRoot (fact) must be a sink, never a forward source";
     EXPECT_TRUE(seen.emplace(edge.src_leaf, edge.dst_leaf).second);
   }
+
+  RptTransferOptions no_cycle;
+  no_cycle.enable_cycle_pass = false;
+  const RptTransferPlan tree_only =
+      ExtractRptForwardPlan(ImportHigh(join2), no_cycle);
+  EXPECT_LE(tree_only.edges.size(), 2U);
+  EXPECT_EQ(tree_only.cycle_edges, 0U);
 }
 
 TEST_F(RptTransferPassTest, LeftOuterJoinIsolatesPreservedSide) {
@@ -1180,6 +1191,151 @@ TEST_F(RptTransferPassTest, ExcludesNativeTemporalKeys) {
 
   EXPECT_EQ(plan.components_analyzed, 0U);
   EXPECT_TRUE(plan.edges.empty());
+}
+
+TEST_F(RptTransferPassTest, ExtendedKeyTypesRecognizedAndGatedForSink) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const std::vector<Column> extended_cols{
+      Column("d", ValueType::kDouble),     Column("num", ValueType::kNumeric),
+      Column("b", ValueType::kBytes),      ci_col,
+      Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+      Column("tm", ValueType::kTime),      Column("iv", ValueType::kInterval),
+  };
+  for (const Column& col : extended_cols) {
+    EXPECT_TRUE(IsTransferableKeyType(col)) << col.Name().ToString();
+    EXPECT_FALSE(SupportsTransferKeyType(col)) << col.Name().ToString();
+  }
+  EXPECT_TRUE(SupportsTransferKeyType(Column("i", ValueType::kInt64)));
+  EXPECT_TRUE(SupportsTransferKeyType(Column("dt", ValueType::kDate)));
+  EXPECT_TRUE(SupportsTransferKeyType(Column("s", ValueType::kVarChar)));
+
+  auto ctx = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, lhs_tbl,
+      database_->CreateTable(ctx, Schema("ExtL", extended_cols)));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, rhs_tbl,
+      database_->CreateTable(ctx, Schema("ExtR", extended_cols)));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  Plan lhs_plan = std::make_shared<FullScanPlan>(
+      lhs_tbl, MakeStats(lhs_tbl.GetSchema(), 5000));
+  Plan rhs_plan = std::make_shared<FullScanPlan>(
+      rhs_tbl, MakeStats(rhs_tbl.GetSchema(), 50));
+  Plan rhs_sel =
+      std::make_shared<SelectionPlan>(rhs_plan, ConstantValueExp(Value(true)),
+                                      MakeStats(rhs_tbl.GetSchema(), 10));
+  std::vector<ColumnName> lkeys;
+  std::vector<ColumnName> rkeys;
+  for (const Column& col : extended_cols) {
+    lkeys.emplace_back("ExtL", col.Name().name);
+    rkeys.emplace_back("ExtR", col.Name().name);
+  }
+  Plan join =
+      std::make_shared<ProductPlan>(lhs_plan, lkeys, rhs_sel, rkeys,
+                                    HashJoinMode::kInMemory, JoinKind::kInner);
+
+  const auto gated = ExtractRptForwardPlan(ImportHigh(join));
+  EXPECT_TRUE(gated.empty());
+
+  RptTransferOptions ext_opts;
+  ext_opts.allow_extended_key_types = true;
+  const auto enabled = ExtractRptForwardPlan(ImportHigh(join), ext_opts);
+  ASSERT_EQ(enabled.edges.size(), 1U);
+  EXPECT_EQ(enabled.edges.front().key_types.size(), extended_cols.size());
+
+  // Mixed binary and und:ci VARCHAR columns must remain incompatible even when
+  // extended key types are enabled.
+  auto ctx2 = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, bin_tbl,
+      database_->CreateTable(
+          ctx2, Schema("BinT", {Column("s", ValueType::kVarChar)})));
+  ASSIGN_OR_ASSERT_FAIL(Table, ci_tbl,
+                        database_->CreateTable(ctx2, Schema("CiT", {ci_col})));
+  ASSERT_SUCCESS(ctx2.PreCommit());
+  Plan mixed_join = std::make_shared<ProductPlan>(
+      std::make_shared<FullScanPlan>(bin_tbl,
+                                     MakeStats(bin_tbl.GetSchema(), 5000)),
+      std::vector<ColumnName>{ColumnName("BinT", "s")},
+      std::make_shared<SelectionPlan>(
+          std::make_shared<FullScanPlan>(ci_tbl,
+                                         MakeStats(ci_tbl.GetSchema(), 50)),
+          ConstantValueExp(Value(true)), MakeStats(ci_tbl.GetSchema(), 10)),
+      std::vector<ColumnName>{ColumnName("CiT", "ci")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  EXPECT_TRUE(ExtractRptForwardPlan(ImportHigh(mixed_join), ext_opts).empty());
+}
+
+TEST_F(RptTransferPassTest, MapPassthroughTracksSwappedSlotsAndFilterAboveMap) {
+  // d1 (k@0, d2_k@1) -> Projection(d2_k@0, k@1) -> Filter(d2_k = 1) -> Join
+  // on projected k@1 = fact.d1_k@0.
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 10000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 500));
+  Plan d1_proj = std::make_shared<ProjectionPlan>(
+      d1_scan, std::vector<NamedExpression>{
+                   {"d2_k", ColumnValueExp("d1.d2_k")},
+                   {"k", ColumnValueExp("d1.k")},
+               });
+  Expression pred =
+      BinaryExpressionExp(ColumnValueExp("d2_k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  Plan d1_sel = std::make_shared<SelectionPlan>(
+      d1_proj, pred, MakeStats(d1_proj->GetSchema(), 20));
+  Plan join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_sel,
+      std::vector<ColumnName>{ColumnName("k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  const auto high = ImportHigh(join);
+  ASSERT_TRUE(high.Valid()) << high.GetStatus();
+  const auto rpt = ExtractRptForwardPlan(high);
+
+  ASSERT_EQ(rpt.forward_edges, 1U);
+  const auto& edge = rpt.edges.front();
+  // src_key_slots indexes the projected/filtered subtree (k moved to slot 1),
+  // while dst_key_slots indexes fact's scan schema (d1_k at slot 0).
+  EXPECT_EQ(high.Instructions()[edge.src_subtree].op, HighOp::kFilter);
+  EXPECT_EQ(edge.src_key_slots, (std::vector<slot_t>{1}));
+  EXPECT_EQ(edge.dst_key_slots, (std::vector<slot_t>{0}));
+}
+
+TEST_F(RptTransferPassTest, IndexScanSelectivityRequiresReductionOrKeyRange) {
+  auto ctx = database_->BeginContext();
+  ASSERT_SUCCESS(
+      database_->CreateIndex(ctx, "d1", IndexSchema("d1_k_idx", {0})));
+  ASSIGN_OR_ASSERT_FAIL(Table, d1_idx_tbl, database_->GetTable(ctx, "d1"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+  const Index& idx = d1_idx_tbl.GetIndex(0);
+
+  // Unbounded index scan (5000 rows vs fact 6000 rows, ratio < 2) must NOT be
+  // treated as unconditionally selective.
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 6000));
+  Plan unbounded_idx = std::make_shared<IndexScanPlan>(
+      d1_idx_tbl, idx, MakeStats(d1_idx_tbl.GetSchema(), 5000),
+      std::vector<Value>{}, std::vector<Value>{}, /*ascending=*/true,
+      Expression());
+  Plan unbounded_join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+      unbounded_idx, std::vector<ColumnName>{ColumnName("d1", "k")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  EXPECT_TRUE(ExtractRptForwardPlan(ImportHigh(unbounded_join)).empty());
+
+  // Bounded index scan with unmeasured stats (0 rows) and a non-trivial key
+  // range IS treated as selective.
+  Plan bounded_idx = std::make_shared<IndexScanPlan>(
+      d1_idx_tbl, idx, MakeStats(d1_idx_tbl.GetSchema(), 0),
+      std::vector<Value>{Value(int64_t{1})},
+      std::vector<Value>{Value(int64_t{10})}, /*ascending=*/true, Expression());
+  Plan bounded_join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+      bounded_idx, std::vector<ColumnName>{ColumnName("d1", "k")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  EXPECT_EQ(ExtractRptForwardPlan(ImportHigh(bounded_join)).forward_edges, 1U);
 }
 
 }  // namespace

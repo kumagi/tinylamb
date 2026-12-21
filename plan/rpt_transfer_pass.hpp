@@ -12,6 +12,7 @@
 
 namespace tinylamb {
 
+class Column;
 class HighProgram;
 
 struct RptTransferEdge {
@@ -38,18 +39,40 @@ struct RptTransferPlan {
   size_t edges_pruned_unselective{0};
   size_t forward_edges{0};
   size_t backward_edges{0};
+  size_t cycle_edges{0};
 
   [[nodiscard]] bool empty() const noexcept { return edges.empty(); }
 };
 
 struct RptTransferOptions {
-  size_t max_standalone_src_rows{2097152};
+  // Optional legacy upper caps (0 = disabled; gated by cost/NDV + budget).
+  size_t max_standalone_src_rows{0};
   size_t min_reduction_ratio{2};
   size_t max_edges_per_component{16};
   bool enable_backward{true};
-  size_t max_backward_src_rows{2097152};
+  size_t max_backward_src_rows{0};
   size_t min_backward_dst_rows{1024};
+  size_t bloom_budget_bytes{size_t{4} << 20};
+  double max_bloom_fpr{0.5};
+  double standalone_scan_cost_factor{1.0};
+  bool enable_cycle_pass{true};
+  double min_cycle_reduction{0.25};
+  size_t min_cycle_reduction_ratio{2};
+  // Extended key types (DOUBLE, NUMERIC, BYTES, und:ci VARCHAR, and native
+  // temporal types) are logically transferable via `IsTransferableKeyType` but
+  // stay gated off by default until `OocTransferFilterBuildSink` supports them
+  // in Wave E.2.
+  bool allow_extended_key_types{false};
 };
+
+// Returns true iff `col` is logically eligible for RPT key transfer (INT64,
+// DATE, DOUBLE with -0.0/+0.0 folding and NaN exclusion, NUMERIC, BYTES,
+// VARCHAR incl. und:ci, and native temporal types).
+[[nodiscard]] bool IsTransferableKeyType(const Column& col) noexcept;
+
+// Returns true iff the current runtime transfer sink can execute a filter for
+// `col` directly (INT64, DATE, binary VARCHAR).
+[[nodiscard]] bool SupportsTransferKeyType(const Column& col) noexcept;
 
 [[nodiscard]] RptTransferPlan ExtractRptForwardPlan(
     const HighProgram& program, const RptTransferOptions& options = {});

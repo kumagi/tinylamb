@@ -20,6 +20,7 @@ namespace {
 struct ColumnOrigin {
   size_t leaf_idx{std::numeric_limits<size_t>::max()};
   slot_t leaf_slot{0};
+  slot_t subtree_slot{0};
   ValueType type{ValueType::kNull};
   uint8_t collation{0};
   bool is_unsigned{false};
@@ -35,29 +36,46 @@ struct JoinComponent {
   std::vector<TransferLeaf> leaves;
   std::vector<RptGraphNode> nodes;
   std::vector<RptGraphEdge> edges;
+  std::vector<std::vector<slot_t>> u_src_slots;
+  std::vector<std::vector<slot_t>> v_src_slots;
   std::vector<const LambOp*> edge_joins;
 };
 
-bool IsTransferableKeyType(const Column& col) noexcept {
-  if (col.Type() == ValueType::kVarChar) {
-    return CollationOf(col.GetCollation()) != Collation::kCaseInsensitive;
+bool HasNonTrivialKeyRange(const HighScan& scan) noexcept {
+  if (!scan.begin.empty() || !scan.end.empty() || !scan.points.empty() ||
+      !scan.peek.empty() || static_cast<bool>(scan.where)) {
+    return true;
   }
-  return col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate;
+  for (const HighScan::Range& r : scan.ranges) {
+    if (!r.begin_key.empty() || !r.end_key.empty()) {
+      return true;
+    }
+  }
+  return false;
 }
 
-bool CompatibleOrigins(const ColumnOrigin& l, const ColumnOrigin& r) noexcept {
+bool CompatibleOrigins(const ColumnOrigin& l, const ColumnOrigin& r,
+                       bool allow_extended_key_types) noexcept {
   if (!l.valid || !r.valid || l.leaf_idx == r.leaf_idx || l.type != r.type ||
       l.is_unsigned != r.is_unsigned) {
     return false;
   }
   const Collation lc = CollationOf(l.collation), rc = CollationOf(r.collation);
-  return lc != Collation::kCaseInsensitive &&
-         rc != Collation::kCaseInsensitive &&
-         (lc == Collation::kNone || rc == Collation::kNone || lc == rc);
+  const bool l_ci = lc == Collation::kCaseInsensitive;
+  const bool r_ci = rc == Collation::kCaseInsensitive;
+  if (allow_extended_key_types) {
+    if (l_ci != r_ci) {
+      return false;
+    }
+  } else if (l_ci || r_ci) {
+    return false;
+  }
+  return lc == Collation::kNone || rc == Collation::kNone || lc == rc;
 }
 
 struct TransferAnalysis {
   const HighProgram& high;
+  bool allow_extended_key_types{false};
   std::vector<size_t> nested;
   std::vector<bool> visited;
   std::unordered_map<uint64_t, size_t> references;
@@ -89,9 +107,15 @@ struct TransferAnalysis {
             node.Scan()->max_rows != SIZE_MAX || node.Scan()->vector_search ||
             !high.Effects(id).CanDiscard(LambEvaluation::Scope::kRow))
           return origins;
+        const auto access = card.access_rows;
+        const bool index_reduced = card.rows && access && *access > 0 &&
+                                   static_cast<long double>(rows) * 10.0L <
+                                       static_cast<long double>(*access) * 9.0L;
         const bool filtered =
-            node.op != HighOp::kScan ||
-            (card.rows && rows < card.access_rows.value_or(0));
+            node.op == HighOp::kScan
+                ? (card.rows && rows < card.access_rows.value_or(0))
+                : (index_reduced || ((!card.rows || !access || *access == 0) &&
+                                     HasNonTrivialKeyRange(*node.Scan())));
         size_t est_rows = rows;
         if (est_rows == 0 && node.Scan()->table != nullptr) {
           est_rows = static_cast<size_t>(
@@ -105,9 +129,13 @@ struct TransferAnalysis {
         comp->nodes.push_back({est_rows, filtered, true, true});
         for (size_t c = 0; c < schema.ColumnCount(); ++c) {
           const Column& col = schema.GetColumn(c);
-          if (IsTransferableKeyType(col)) {
+          const bool ok = allow_extended_key_types
+                              ? IsTransferableKeyType(col)
+                              : SupportsTransferKeyType(col);
+          if (ok) {
             origins[c] = {.leaf_idx = idx,
                           .leaf_slot = static_cast<slot_t>(c),
+                          .subtree_slot = static_cast<slot_t>(c),
                           .type = col.Type(),
                           .collation = col.GetCollation(),
                           .is_unsigned = col.IsUnsigned(),
@@ -168,11 +196,25 @@ struct TransferAnalysis {
         if (!high.Effects(id).CanDiscard(scope,
                                          high.Cardinality(child()).upper_bound))
           return boundary();
-        const auto co = TraceOrigins(child(), comp, nullptr);
+        std::optional<size_t> child_leaf;
+        const auto co = TraceOrigins(
+            child(), comp, node.op == HighOp::kMap ? &child_leaf : nullptr);
         for (size_t i = 0; i < cols.size() && i < origins.size(); ++i) {
           const auto slot =
               high_detail::ResolveColumnExprOffset(input, cols[i].expression);
-          if (slot && *slot < co.size()) origins[i] = co[*slot];
+          if (slot && *slot < co.size()) {
+            origins[i] = co[*slot];
+            if (node.op == HighOp::kMap && child_leaf && origins[i].valid &&
+                origins[i].leaf_idx == *child_leaf) {
+              origins[i].subtree_slot = static_cast<slot_t>(i);
+            }
+          }
+        }
+        if (node.op == HighOp::kMap && child_leaf) {
+          comp->leaves[*child_leaf].subtree = id;
+          if (single_leaf_out != nullptr) {
+            *single_leaf_out = child_leaf;
+          }
         }
         return origins;
       }
@@ -204,7 +246,7 @@ struct TransferAnalysis {
           if (lk[ki] >= lo_vec.size() || rk[ki] >= ro_vec.size()) continue;
           const auto& lo = lo_vec[lk[ki]];
           const auto& ro = ro_vec[rk[ki]];
-          if (!CompatibleOrigins(lo, ro)) {
+          if (!CompatibleOrigins(lo, ro, allow_extended_key_types)) {
             continue;
           }
           size_t ei = base;
@@ -226,10 +268,14 @@ struct TransferAnalysis {
                  !is_left_preserving && df && rs.has_value() && !bl,
                  /*allow_u_to_v=*/!is_right_outer,
                  /*allow_v_to_u=*/!is_left_preserving});
+            comp->u_src_slots.emplace_back();
+            comp->v_src_slots.emplace_back();
             comp->edge_joins.push_back(&node);
           }
           comp->edges[ei].u_slots.push_back(lo.leaf_slot);
           comp->edges[ei].v_slots.push_back(ro.leaf_slot);
+          comp->u_src_slots[ei].push_back(lo.subtree_slot);
+          comp->v_src_slots[ei].push_back(ro.subtree_slot);
           comp->edges[ei].key_types.push_back(lo.type);
         }
         const size_t ln = std::min(lo_vec.size(), origins.size());
@@ -274,16 +320,26 @@ void EmitTransferEdges(const JoinComponent& comp, const RptTransferOptions& opt,
        .max_edges_per_component = opt.max_edges_per_component,
        .enable_backward = opt.enable_backward,
        .max_backward_src_rows = opt.max_backward_src_rows,
-       .min_backward_dst_rows = opt.min_backward_dst_rows});
+       .min_backward_dst_rows = opt.min_backward_dst_rows,
+       .bloom_budget_bytes = opt.bloom_budget_bytes,
+       .max_bloom_fpr = opt.max_bloom_fpr,
+       .standalone_scan_cost_factor = opt.standalone_scan_cost_factor,
+       .enable_cycle_pass = opt.enable_cycle_pass,
+       .min_cycle_reduction = opt.min_cycle_reduction,
+       .min_cycle_reduction_ratio = opt.min_cycle_reduction_ratio});
   out->edges_pruned_unselective += solved.edges_pruned_unselective;
   out->forward_edges += solved.forward_edges;
   out->backward_edges += solved.backward_edges;
+  out->cycle_edges += solved.cycle_edges;
   for (RptSolvedEdge& se : solved.edges) {
     const auto* join = comp.edge_joins[se.graph_edge_idx];
     const bool piggy = se.piggyback;
+    std::vector<slot_t> src_slots = se.u_is_src
+                                        ? comp.u_src_slots[se.graph_edge_idx]
+                                        : comp.v_src_slots[se.graph_edge_idx];
     out->edges.push_back(
         {comp.leaves[se.src_node].subtree, comp.leaves[se.src_node].leaf,
-         std::move(se.src_key_slots), comp.leaves[se.dst_node].leaf,
+         std::move(src_slots), comp.leaves[se.dst_node].leaf,
          std::move(se.dst_key_slots), std::move(se.key_types),
          piggy ? join->resource_id : 0, piggy && se.u_is_src, se.src_est_rows,
          se.dst_est_rows, se.hop_depth, se.direction});
@@ -291,6 +347,38 @@ void EmitTransferEdges(const JoinComponent& comp, const RptTransferOptions& opt,
 }
 
 }  // namespace
+
+bool IsTransferableKeyType(const Column& col) noexcept {
+  if (col.IsInterval()) {
+    return false;
+  }
+  switch (col.Type()) {
+    case ValueType::kInt64:
+    case ValueType::kDate:
+    case ValueType::kDouble:
+    case ValueType::kNumeric:
+    case ValueType::kBytes:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
+      return true;
+    case ValueType::kVarChar:
+      return col.GetTextDomain() != TextDomain::kTimestamp;
+    default:
+      return false;
+  }
+}
+
+bool SupportsTransferKeyType(const Column& col) noexcept {
+  if (!IsTransferableKeyType(col)) {
+    return false;
+  }
+  if (col.Type() == ValueType::kVarChar) {
+    return CollationOf(col.GetCollation()) != Collation::kCaseInsensitive;
+  }
+  return col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate;
+}
 
 RptTransferPlan ExtractRptForwardPlan(const HighProgram& high,
                                       const RptTransferOptions& options) {
@@ -302,11 +390,9 @@ RptTransferPlan ExtractRptForwardPlan(const HighProgram& high,
             return n.op == HighOp::kJoin && n.inputs.size() == 2;
           }))
     return result;
-  TransferAnalysis analysis{high,
-                            {root},
-                            std::vector<bool>(root + 1),
-                            {},
-                            std::vector<size_t>(root + 1)};
+  TransferAnalysis analysis{high,   options.allow_extended_key_types,
+                            {root}, std::vector<bool>(root + 1),
+                            {},     std::vector<size_t>(root + 1)};
   for (const auto& node : high.Instructions()) {
     if (node.Scan()) ++analysis.references[node.resource_id];
     for (const auto& edge : node.inputs)
