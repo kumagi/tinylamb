@@ -3311,6 +3311,25 @@ TEST_F(SelectRewritesTest, SpecializeDiscriminatedUnionAllCtesSoundnessGuards) {
   ASSERT_NE(civil_stmt, nullptr);
   EXPECT_FALSE(
       SpecializeDiscriminatedUnionAllCtes(civil_stmt.get(), ctx_.get()));
+  auto civil_lit_stmt = ParseSelect(
+      "WITH u AS ("
+      "  SELECT k, DATETIME '2026-01-01 00:00:00' AS x, 'a' AS kind FROM "
+      "sp_str "
+      "  UNION ALL "
+      "  SELECT k, '2026-01-01 00:00:00' AS x, 'b' AS kind FROM sp_str"
+      ") SELECT u1.k, u1.x FROM u AS u1 WHERE u1.kind = 'a'");
+  ASSERT_NE(civil_lit_stmt, nullptr);
+  EXPECT_FALSE(
+      SpecializeDiscriminatedUnionAllCtes(civil_lit_stmt.get(), ctx_.get()));
+  auto time_vs_dt_stmt = ParseSelect(
+      "WITH u AS ("
+      "  SELECT k, TIME '12:00:00' AS x, 'a' AS kind FROM sp_str "
+      "  UNION ALL "
+      "  SELECT k, DATETIME '2026-01-01 12:00:00' AS x, 'b' AS kind FROM sp_str"
+      ") SELECT u1.k, u1.x FROM u AS u1 WHERE u1.kind = 'a'");
+  ASSERT_NE(time_vs_dt_stmt, nullptr);
+  EXPECT_FALSE(
+      SpecializeDiscriminatedUnionAllCtes(time_vs_dt_stmt.get(), ctx_.get()));
   auto collate_stmt = ParseSelect(
       "WITH u AS ("
       "  SELECT k, COLLATE(s, 'und:ci') AS x, 'a' AS kind FROM sp_str "

@@ -1859,6 +1859,7 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
               .is_bool = false,
               .is_interval = v.IsInterval(),
               .is_timestamp = cv.GetTextDomain() == TextDomain::kTimestamp,
+              .civil_kind = cv.GetCivilKind(),
               .collation = v.Collation(),
               .known = true};
         }
