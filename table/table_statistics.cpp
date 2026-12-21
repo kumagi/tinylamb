@@ -17,6 +17,7 @@
 #include <optional>
 #include <ostream>
 #include <random>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -32,6 +33,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/platform/random.hpp"
+#include "common/query_grant.hpp"
 #include "common/string_util.hpp"
 #include "common/sublime_sketch.hpp"
 #include "common/value_type.hpp"
@@ -71,7 +73,144 @@ constexpr size_t kMaxOrderTrackBytes = 256;
 constexpr size_t kMaxCompactCompositeBytes = 128;
 constexpr size_t kMaxRowSampleCellBytes = 128;
 constexpr size_t kStatSampleSize = 16384;
+constexpr size_t kMinStatSampleSize = 1024;
+constexpr size_t kStatsMemoryBatchBytes = size_t{64} << 10;
+constexpr size_t kBlockSampleMorselThreshold = 4096;
+constexpr size_t kBlockSampleMorselTarget = 1024;
 constexpr uint64_t kStatsRngSeed = 0x544C53544D455438ULL;
+
+constexpr size_t SatAddSize(size_t a, size_t b) noexcept {
+  return a > std::numeric_limits<size_t>::max() - b
+             ? std::numeric_limits<size_t>::max()
+             : a + b;
+}
+
+constexpr size_t SatMulSize(size_t a, size_t b) noexcept {
+  if (a == 0 || b == 0) {
+    return 0;
+  }
+  return a > std::numeric_limits<size_t>::max() / b
+             ? std::numeric_limits<size_t>::max()
+             : a * b;
+}
+
+QueryMemoryGrant* ResolveStatsGrant(QueryMemoryGrant* explicit_grant) noexcept {
+  if (explicit_grant != nullptr) {
+    return explicit_grant;
+  }
+  if (OocQueryScope* scope = OocQueryScope::CurrentScope(); scope != nullptr) {
+    return scope->Grant();
+  }
+  return nullptr;
+}
+
+size_t AvailableStatsMemoryBytes(const QueryMemoryGrant* grant) noexcept {
+  if (grant != nullptr && !grant->Unlimited()) {
+    const size_t granted = grant->GrantedBytes();
+    const size_t used = grant->UsedBytes();
+    return granted > used ? granted - used : 0;
+  }
+  const auto& budget = ProcessMemoryBudget::Global();
+  if (budget.Unlimited()) {
+    return std::numeric_limits<size_t>::max();
+  }
+  const size_t pool_max = budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  const size_t pool_used = budget.QueryUsed();
+  const size_t pool_avail = pool_max > pool_used ? pool_max - pool_used : 0;
+  return std::min(budget.Available(), pool_avail);
+}
+
+// Batched (64 KiB) RAII reservation against an active limited QueryMemoryGrant
+// or ProcessMemoryBudget::Global() (kQuery pool) to avoid per-row atomics.
+class StatsMemoryTracker {
+ public:
+  explicit StatsMemoryTracker(QueryMemoryGrant* grant = nullptr) noexcept {
+    if (grant != nullptr && !grant->Unlimited()) {
+      grant_ = grant;
+      alive_ = grant->LifetimeToken();
+    }
+  }
+  StatsMemoryTracker(const StatsMemoryTracker&) = delete;
+  StatsMemoryTracker& operator=(const StatsMemoryTracker&) = delete;
+  StatsMemoryTracker(StatsMemoryTracker&& other) noexcept
+      : grant_(std::exchange(other.grant_, nullptr)),
+        alive_(std::move(other.alive_)),
+        reserved_(std::exchange(other.reserved_, 0)) {}
+  StatsMemoryTracker& operator=(StatsMemoryTracker&& other) noexcept {
+    if (this != &other) {
+      ReleaseAll();
+      grant_ = std::exchange(other.grant_, nullptr);
+      alive_ = std::move(other.alive_);
+      reserved_ = std::exchange(other.reserved_, 0);
+    }
+    return *this;
+  }
+  ~StatsMemoryTracker() { ReleaseAll(); }
+
+  [[nodiscard]] bool SyncTo(size_t needed_bytes, bool allow_reclaim = false) {
+    if (needed_bytes <= reserved_) {
+      return true;
+    }
+    const size_t diff = needed_bytes - reserved_;
+    const size_t batched =
+        diff > std::numeric_limits<size_t>::max() - kStatsMemoryBatchBytes
+            ? diff
+            : ((diff + kStatsMemoryBatchBytes - 1) / kStatsMemoryBatchBytes) *
+                  kStatsMemoryBatchBytes;
+    if (TryReserveDelta(batched, allow_reclaim)) {
+      reserved_ += batched;
+      return true;
+    }
+    if (batched != diff && TryReserveDelta(diff, allow_reclaim)) {
+      reserved_ += diff;
+      return true;
+    }
+    return false;
+  }
+
+  void ReleaseAll() noexcept {
+    const size_t bytes = std::exchange(reserved_, 0);
+    if (bytes == 0) {
+      return;
+    }
+    if (grant_ != nullptr) {
+      if (const auto anchor = alive_.lock(); anchor != nullptr) {
+        std::shared_lock lk(anchor->mu);
+        if (anchor->alive) {
+          grant_->ReleaseConsumed(bytes);
+        }
+      }
+      return;
+    }
+    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kQuery, bytes);
+  }
+
+ private:
+  [[nodiscard]] bool TryReserveDelta(size_t delta, bool allow_reclaim) {
+    if (delta == 0) {
+      return true;
+    }
+    if (grant_ != nullptr) {
+      if (const auto anchor = alive_.lock(); anchor != nullptr) {
+        std::shared_lock lk(anchor->mu);
+        if (anchor->alive) {
+          return grant_->TryConsume(delta);
+        }
+      }
+      return false;
+    }
+    auto& budget = ProcessMemoryBudget::Global();
+    if (allow_reclaim) {
+      return budget.TryReserveWithReclaim(MemoryPoolKind::kQuery, delta);
+    }
+    return budget.TryReserve(MemoryPoolKind::kQuery, delta,
+                             /*respect_soft_limit=*/false);
+  }
+
+  QueryMemoryGrant* grant_{nullptr};
+  std::weak_ptr<const QueryMemoryGrant::LifetimeAnchor> alive_;
+  size_t reserved_{0};
+};
 
 template <typename T>
 constexpr double Dbl(T v) noexcept {
@@ -2617,12 +2756,18 @@ template <typename State, typename RowFn>
 Status RunRowScanPass(const Table& target, Transaction& txn,
                       const std::vector<Table::ScanMorsel>& morsels,
                       size_t nworkers, std::vector<State>& states,
-                      size_t expected_cols, RowFn&& row_fn) {
+                      size_t expected_cols, RowFn&& row_fn,
+                      bool use_morsels = false) {
   auto scan_iter = [&](Iterator& it, State& ws,
                        const std::atomic<bool>* abort_flag) -> Status {
+    uint64_t rows_seen = 0;
     for (; it.IsValid() &&
            (!abort_flag || !abort_flag->load(std::memory_order_relaxed));
          ++it) {
+      if ((rows_seen++ & 1023U) == 0) {
+        RETURN_IF_FAIL(txn.CheckStatementTimeout());
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      }
       const Row& row = *it;
       if (row.Count() != expected_cols) {
         return StatusError(StatusCode::kCorrupt,
@@ -2635,6 +2780,15 @@ Status RunRowScanPass(const Table& target, Transaction& txn,
                : it.GetStatus();
   };
   if (nworkers <= 1) {
+    if (use_morsels) {
+      for (const Table::ScanMorsel& morsel : morsels) {
+        RETURN_IF_FAIL(txn.CheckStatementTimeout());
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        Iterator it = target.BeginMorselScan(txn, morsel);
+        RETURN_IF_FAIL(scan_iter(it, states[0], nullptr));
+      }
+      return Status::kSuccess;
+    }
     Iterator it = target.BeginFullScan(txn);
     return scan_iter(it, states[0], nullptr);
   }
@@ -3666,7 +3820,7 @@ uint64_t TableStatistics::FullScanCountForTesting() noexcept {
 
 Status TableStatistics::Update(Transaction& txn, const Table& target,
                                QueryMemoryGrant* grant) {
-  (void)grant;
+  QueryMemoryGrant* effective_grant = ResolveStatsGrant(grant);
   const Schema& schema = target.GetSchema();
   const uint64_t generation = target.LayoutGeneration();
   auto try_load_tlcs_stats = [&](std::string_view encoded,
@@ -3733,18 +3887,39 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     size_t row_sample_mem_bytes{0};
     uint64_t row_sample_seen{0};
     std::mt19937_64 row_rng{kStatsRngSeed ^ 0x517CC1B727220A95ULL};
+    StatsMemoryTracker mem;
     size_t scanned_rows{0};
     Status status{Status::kSuccess};
+
+    [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept {
+      size_t total = sizeof(*this) + row_sample_mem_bytes +
+                     (row_sample.capacity() * sizeof(Row)) +
+                     row_sample_trunc_mask.capacity();
+      for (const ColumnCollector& c : collectors) {
+        total = SatAddSize(total, c.EstimatedMemoryBytes());
+      }
+      for (const auto& vr : vector_reservoirs) {
+        if (vr != nullptr) {
+          total = SatAddSize(
+              total, sizeof(*vr) + vr->sample_bytes +
+                         (vr->samples.capacity() * sizeof(std::string)));
+        }
+      }
+      return total;
+    }
   };
 
   const size_t col_count = schema.ColumnCount();
   std::vector<bool> is_vector_col(col_count, false);
   size_t total_vec_bytes = 0;
+  size_t int64_col_count = 0;
   for (size_t i = 0; i < col_count; ++i) {
-    if (schema.GetColumn(i).IsVector()) {
+    const tinylamb::Column& col = schema.GetColumn(i);
+    if (col.IsVector()) {
       is_vector_col[i] = true;
-      total_vec_bytes +=
-          VectorPayloadBytes(schema.GetColumn(i).VectorDimension());
+      total_vec_bytes += VectorPayloadBytes(col.VectorDimension());
+    } else if (col.Type() == ValueType::kInt64) {
+      ++int64_col_count;
     }
   }
   const size_t vector_sample_cap =
@@ -3753,31 +3928,110 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
                      std::max<size_t>(
                          1, kMaxVectorSampleTotalBytes / total_vec_bytes))
           : kMaxVectorSampleRows;
+  // Cap per-worker in-memory row reservoir on very wide schemas so 4000-column
+  // tables cannot allocate hundreds of MiB before FinalizeRowSample trims them.
+  const size_t row_sample_cap =
+      col_count == 0
+          ? 0
+          : std::min(
+                kMaxRowSampleRows,
+                std::max<size_t>(
+                    1, (size_t{4} << 20) /
+                           std::max<size_t>(1, col_count * sizeof(Value))));
 
   StatusOr<TableLease> scan_lease_or = target.AcquireLease(txn.ID());
   RETURN_IF_FAIL(scan_lease_or.GetStatus());
   std::optional<TableLease> scan_lease(scan_lease_or.MoveValue());
   Status morsel_status = Status::kSuccess;
-  const std::vector<Table::ScanMorsel> morsels =
+  const std::vector<Table::ScanMorsel> all_morsels =
       target.BuildScanMorsels(txn, /*pages_per_morsel=*/8, &morsel_status);
   RETURN_IF_FAIL(morsel_status);
 
-  const size_t nworkers =
+  // Deterministic block/morsel sampling for very large non-vector heap tables
+  // (> 4096 morsels = > 32,768 pages). Keeps sequential scan order and
+  // disables exact order/norm/HLL proofs.
+  bool block_sampled = false;
+  double block_scale = 1.0;
+  std::vector<Table::ScanMorsel> sampled_morsels;
+  if (total_vec_bytes == 0 &&
+      all_morsels.size() > kBlockSampleMorselThreshold) {
+    block_sampled = true;
+    std::vector<size_t> indices(all_morsels.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+      indices[i] = i;
+    }
+    std::mt19937_64 mrng(kStatsRngSeed ^ 0xD1B54A32D192ED03ULL);
+    for (size_t i = 0; i < kBlockSampleMorselTarget; ++i) {
+      const auto j = static_cast<size_t>(
+          platform::UniformInt<uint64_t>(mrng, i, indices.size() - 1));
+      if (j != i) {
+        std::swap(indices[i], indices[j]);
+      }
+    }
+    indices.resize(kBlockSampleMorselTarget);
+    std::ranges::sort(indices);
+    sampled_morsels.reserve(indices.size());
+    for (const size_t idx : indices) {
+      sampled_morsels.push_back(all_morsels[idx]);
+    }
+    block_scale = Dbl(all_morsels.size()) / Dbl(sampled_morsels.size());
+  }
+  const std::vector<Table::ScanMorsel>& morsels =
+      block_sampled ? sampled_morsels : all_morsels;
+
+  const size_t avail_bytes = AvailableStatsMemoryBytes(effective_grant);
+  const auto est_worker_peak = [&](size_t sc, bool sk) -> size_t {
+    const size_t per_col = SatAddSize(
+        sizeof(ColumnCollector), SatAddSize(SatMulSize(sc, sizeof(SampleItem)),
+                                            HllSketch::kNumRegisters));
+    size_t total = SatMulSize(col_count, per_col);
+    if (sk) {
+      total = SatAddSize(total,
+                         SatMulSize(int64_col_count, kMaxSublimeSketchBytes));
+    }
+    total = SatAddSize(total, kMaxRowSampleTotalBytes);
+    if (total_vec_bytes > 0) {
+      total = SatAddSize(total, kMaxVectorSampleTotalBytes);
+    }
+    return total;
+  };
+  size_t sample_cap = kStatSampleSize;
+  bool allow_sketch = !block_sampled;
+  if (avail_bytes < est_worker_peak(sample_cap, allow_sketch)) {
+    allow_sketch = false;
+    while (sample_cap > kMinStatSampleSize &&
+           avail_bytes < est_worker_peak(sample_cap, false)) {
+      sample_cap = std::max(kMinStatSampleSize, sample_cap / 2);
+    }
+  }
+  const size_t requested_workers =
       morsels.size() >= 2 ? ParallelWorkerCount(morsels.size()) : 1;
+  const size_t peak_per_worker = est_worker_peak(sample_cap, allow_sketch);
+  const size_t max_workers_by_mem =
+      peak_per_worker > 0 ? std::max<size_t>(1, avail_bytes / peak_per_worker)
+                          : 1;
+  const size_t nworkers = std::min(requested_workers, max_workers_by_mem);
   std::vector<WorkerState> workers(nworkers);
   for (size_t w = 0; w < nworkers; ++w) {
     const uint64_t salt = U64(w) * 0xBF58476D1CE4E5B9ULL;
+    workers[w].mem = StatsMemoryTracker(effective_grant);
     workers[w].row_rng.seed(kStatsRngSeed ^ 0x517CC1B727220A95ULL ^ salt);
     workers[w].collectors.reserve(col_count);
     workers[w].vector_reservoirs.resize(col_count);
     for (size_t i = 0; i < col_count; ++i) {
       const tinylamb::Column& col = schema.GetColumn(i);
       workers[w].collectors.emplace_back(col.Type(), salt, col.GetCollation(),
-                                         is_vector_col[i]);
+                                         is_vector_col[i], sample_cap,
+                                         allow_sketch);
       if (is_vector_col[i]) {
         workers[w].vector_reservoirs[i] =
             std::make_unique<VectorReservoir>(salt);
       }
+    }
+    if (!workers[w].mem.SyncTo(workers[w].EstimatedMemoryBytes(),
+                               /*allow_reclaim=*/true)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "ANALYZE exceeded query memory budget");
     }
   }
   RETURN_IF_FAIL(RunRowScanPass(
@@ -3792,9 +4046,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         ++ws.scanned_rows;
         // Include every row with equal probability (no width-based drop);
         // compact cells on acceptance and record truncated columns.
-        if (col_count > 0) {
+        if (row_sample_cap > 0) {
           ++ws.row_sample_seen;
-          if (ws.row_sample.size() < kMaxRowSampleRows) {
+          if (ws.row_sample.size() < row_sample_cap) {
             Row compacted = CompactRowForSample(row, is_vector_col,
                                                 &ws.row_sample_trunc_mask);
             ws.row_sample_mem_bytes += EstimateRowMemoryBytes(compacted);
@@ -3802,7 +4056,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           } else {
             const uint64_t slot = platform::UniformInt<uint64_t>(
                 ws.row_rng, 0, ws.row_sample_seen - 1);
-            if (slot < kMaxRowSampleRows) {
+            if (slot < row_sample_cap) {
               const auto idx = static_cast<size_t>(slot);
               const size_t old_b = EstimateRowMemoryBytes(ws.row_sample[idx]);
               Row compacted = CompactRowForSample(row, is_vector_col,
@@ -3834,18 +4088,31 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
             const auto slot = platform::UniformInt<uint64_t>(
                 res.rng, 0, res.non_null_seen - 1);
             if (slot < vector_sample_cap) {
+              const size_t old_b = res.samples[slot].size() + 32;
+              const size_t new_b = row[i].value.varchar_value.size() + 32;
+              res.sample_bytes =
+                  (res.sample_bytes >= old_b ? res.sample_bytes - old_b : 0) +
+                  new_b;
               res.samples[slot] = row[i].value.varchar_value;
             }
           }
         }
+        if (ws.scanned_rows == 1 || (ws.scanned_rows & 255U) == 0) {
+          if (!ws.mem.SyncTo(ws.EstimatedMemoryBytes(),
+                             /*allow_reclaim=*/false)) {
+            return StatusError(StatusCode::kMemoryLimitExceeded,
+                               "ANALYZE exceeded query memory budget");
+          }
+        }
         return Status::kSuccess;
-      }));
+      },
+      /*use_morsels=*/block_sampled));
   for (size_t w = 1; w < nworkers; ++w) {
     workers[0].scanned_rows += workers[w].scanned_rows;
     MergeUniformReservoir(
         &workers[0].row_sample, static_cast<size_t>(workers[0].row_sample_seen),
         &workers[w].row_sample, static_cast<size_t>(workers[w].row_sample_seen),
-        kMaxRowSampleRows, &workers[0].row_rng);
+        row_sample_cap, &workers[0].row_rng);
     MergeMaskBits(&workers[0].row_sample_trunc_mask,
                   workers[w].row_sample_trunc_mask);
     workers[0].row_sample_seen += workers[w].row_sample_seen;
@@ -3866,6 +4133,25 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
                             static_cast<size_t>(n2), vector_sample_cap,
                             &dst.rng);
     }
+    std::vector<ColumnCollector>().swap(workers[w].collectors);
+    std::vector<std::unique_ptr<VectorReservoir>>().swap(
+        workers[w].vector_reservoirs);
+    std::vector<Row>().swap(workers[w].row_sample);
+    workers[w].row_sample_mem_bytes = 0;
+    workers[w].mem.ReleaseAll();
+  }
+  {
+    size_t merged_sample_bytes = 0;
+    for (const Row& r : workers[0].row_sample) {
+      merged_sample_bytes =
+          SatAddSize(merged_sample_bytes, EstimateRowMemoryBytes(r));
+    }
+    workers[0].row_sample_mem_bytes = merged_sample_bytes;
+    if (!workers[0].mem.SyncTo(workers[0].EstimatedMemoryBytes(),
+                               /*allow_reclaim=*/true)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "ANALYZE exceeded query memory budget");
+    }
   }
 
   std::vector<ColumnStats> rebuilt;
@@ -3873,7 +4159,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   std::vector<size_t> streaming_cols;
   std::vector<std::optional<VectorColumnStatistics>> streaming_stats(col_count);
   for (size_t i = 0; i < col_count; ++i) {
-    CollectedColumn c = workers[0].collectors[i].Finish();
+    CollectedColumn c =
+        workers[0].collectors[i].Finish(block_sampled, block_scale);
     ColumnStats stats = ColumnStats::FromRawParts(
         schema.GetColumn(i).Type(), c.non_null_count, c.null_count,
         c.distinct_count, std::move(c.histogram), std::move(c.lowest),
@@ -4021,9 +4308,10 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     }
   }
   scan_lease.reset();
-  const bool stable =
-      generation != 0 && target.LayoutGeneration() == generation;
-  row_count_ = workers[0].scanned_rows;
+  const bool stable = !block_sampled && generation != 0 &&
+                      target.LayoutGeneration() == generation;
+  row_count_ = block_sampled ? ScaleCount(workers[0].scanned_rows, block_scale)
+                             : workers[0].scanned_rows;
   is_measured_ = true;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(rebuilt));
   row_sample_ = FinalizeRowSample(std::move(workers[0].row_sample),
@@ -4642,16 +4930,25 @@ struct StreamingStatsCollector::Impl {
     }
   }
   void CheckBudget() {
-    if ((row_count & 1023U) == 0 && !budget_exceeded) {
+    if (!budget_exceeded && (row_count == 1 || (row_count & 255U) == 0)) {
       const size_t rss_hard = ProcessMemoryBudget::Global().RssHardLimit();
       if (rss_hard > 0 &&
           ProcessMemoryBudget::Global().TotalUsed() >= rss_hard) {
+        budget_exceeded = true;
+        return;
+      }
+      size_t needed = sizeof(*this);
+      for (const ColumnCollector& c : collectors) {
+        needed = SatAddSize(needed, c.EstimatedMemoryBytes());
+      }
+      if (!mem.SyncTo(needed, /*allow_reclaim=*/false)) {
         budget_exceeded = true;
       }
     }
   }
   std::vector<ValueType> types;
   std::vector<ColumnCollector> collectors;
+  StatsMemoryTracker mem{ResolveStatsGrant(nullptr)};
   uint64_t row_count{0};
   bool has_vector_columns{false};
   bool budget_exceeded{false};
