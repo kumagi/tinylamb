@@ -267,6 +267,7 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
   SQL では型、値、重複度、順序の指定、NULL、照合順序、エラーと確定済み範囲を比較する。
 - 動的 IN は [DynamicInStopsOnlyOnTrueAndChecksEmptyProbe と DynamicInComparesMixedNumbersAndNullableDates](../../executor/high_ir_test.cpp) で AST と照合する。先行一致・NULL 左辺・空リストでのエラーの扱い、混合数値、DATE、再束縛、重複選択を検査する。左辺の参照を同じ型の候補に差し替えた不正なプログラムは検証で拒否する。
 - 文字列では [DynamicStringInKeepsProbeAcrossNullableCandidates と DynamicStringInRebindsProbeAndDefersCollationConflict](../../executor/high_ir_test.cpp) で、入力列・埋め込み NUL を含む長い定数・計算済みの左辺を照合する。旧フレーム破棄後の再束縛、実行時の照合衝突による LLVM 適用の見送り、先行一致による衝突の抑止を検査する。
+- BYTES は [BytesComparisonAndNullIfObserveEveryByte と DynamicBytesInReusesRawLiteralAfterUnknown](../../executor/high_ir_test.cpp) で比較・NULLIF・動的 IN を AST と照合する。空、長さだけの違い、埋め込み NUL、上位ビット、日付形式、NULL の後の一致、先行一致で回避できるエラーを含める。
 
 - 同じ層の単体テスト、並列 CTest、リポジトリの 6 検査を通す。最適化・実行系の変更は SQL と式の oracle、OOC fuzz を実施する。
   OOC 関連変更では別プロセスで 30 分以上実行し、再現入力を回帰テストに残す。

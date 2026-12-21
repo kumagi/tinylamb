@@ -2258,9 +2258,9 @@ extern "C" uint64_t TinylambCompareText(uint32_t operation,
                                         uint32_t literal_mask, const void* lhs,
                                         const void* rhs) noexcept {
   try {
-    auto result = CompareUncollatedText(static_cast<BO>(operation),
-                                        StageTextView(lhs, literal_mask & 1),
-                                        StageTextView(rhs, literal_mask & 2));
+    auto result = CompareUncollatedSlice(static_cast<BO>(operation), false,
+                                         StageTextView(lhs, literal_mask & 1),
+                                         StageTextView(rhs, literal_mask & 2));
     if (!result.HasValue()) return 3;
     if (!result.Value().IsNull()) return result.Value().Truthy();
   } catch (...) {
@@ -2340,6 +2340,35 @@ Val* EmitAffixMatch(IrUnit& u, SliceViewIr text, SliceViewIr needle,
   Br(u, done);
   SetIP(u, done);
   return u.Phi2(u.i64, u.I64(1), hit, u.I64(0), miss);
+}
+
+// BYTES has unsigned lexicographic order. Only read the common prefix,
+// then use the lengths to break a tie. Neither input needs a terminator.
+Val* EmitBytesComparison(IrUnit& u, BO op, SliceViewIr left,
+                         SliceViewIr right) {
+  if (op == BO::kEquals || op == BO::kNotEquals) {
+    auto* same = EmitAffixMatch(u, left, right, false, u.b.getTrue());
+    return op == BO::kEquals ? same : u.Xor(same, u.I64(1));
+  }
+  auto* n = u.Sel(u.Ule(left.length, right.length), left.length, right.length);
+  auto* cmp = u.IfElse(
+      u.Eq(n, u.I64(0)), "bytes.empty", [&] { return u.I32(0); },
+      [&] {
+        static_assert(sizeof(int) == 4);
+        auto* size_type = u.b.getIntNTy(8 * sizeof(size_t));
+        auto* sig =
+            llvm::FunctionType::get(u.i32, {u.ptr, u.ptr, size_type}, false);
+        auto* callee = u.b.CreateIntToPtr(
+            u.I64(reinterpret_cast<uintptr_t>(&std::memcmp)), u.ptr);
+        return u.b.CreateCall(
+            sig, callee,
+            {left.data, right.data, u.b.CreateZExtOrTrunc(n, size_type)});
+      });
+  const auto pred = *CmpPred(op);
+  auto* zero = u.I32(0);
+  return u.Z64(u.Sel(u.Eq(cmp, zero),
+                     u.b.CreateICmp(pred, left.length, right.length),
+                     u.b.CreateICmp(pred, cmp, zero)));
 }
 
 // Fixed-width calls return a tag separately from the result word. No bit
@@ -3293,7 +3322,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         case kBinary: {
           const auto& lhs = values[inst.lhs].value;
           const auto& rhs = values[inst.rhs].value;
-          if (program.code[inst.lhs].type == ValueType::kVarChar) {
+          if (LambScalar::SliceInput(program.code[inst.lhs].type)) {
             auto* missing = u.Or(lhs.is_null, rhs.is_null);
             auto* child_failed =
                 u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
@@ -3320,6 +3349,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             auto* result = u.IfElse(
                 active, "compare_text",
                 [&]() -> Val* {
+                  if (program.code[inst.lhs].type == ValueType::kBytes)
+                    return EmitBytesComparison(
+                        u, compare, EmitSliceView(u, lhs.bits, mask & 1),
+                        EmitSliceView(u, rhs.bits, mask & 2));
                   if (!like_length) return runtime_compare();
                   return u.IfElse(
                       u.Eq(like_length, u.I64(UINT64_MAX)), "like.runtime",

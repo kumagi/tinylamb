@@ -4591,7 +4591,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                 op = op == BinaryOperation::kIsNotDistinctFrom
                          ? BinaryOperation::kEquals
                          : BinaryOperation::kNotEquals;
-              return CompareUncollatedText(op, lhs, rhs);
+              return CompareUncollatedSlice(op, source == ValueType::kBytes,
+                                            lhs, rhs);
             }
             auto read = [&](const ScalarCell& cell, uint32_t i) {
               if (cell.column || cell.value) return cell.Read();

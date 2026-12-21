@@ -192,7 +192,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if ((!LambScalar::FixedWidth(col.Type()) &&
            !LambScalar::SliceInput(col.Type()) &&
            col.Type() != ValueType::kNumeric) ||
-          col.IsUnsigned() || col.IsInterval())
+          col.IsUnsigned() || col.IsInterval() || col.IsVector())
         return false;
       code.push_back({LambScalar::Kind::kInput,
                       static_cast<uint32_t>(item.inputs.size()),
@@ -257,7 +257,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         literals.push_back(std::bit_cast<int64_t>(&in));
         return true;
       }
-      if (domain == ValueType::kBytes || collated(code.back())) return false;
+      if (collated(code.back())) return false;
       const auto original = probe;
       if (in.List().empty()) {
         code.push_back({kEmptyIn, probe});

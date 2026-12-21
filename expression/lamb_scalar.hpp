@@ -676,8 +676,8 @@ struct LambScalar {
         return other == kDouble ? kDouble : kNumeric;
       return {};
     }
-    if (lhs == kVarChar && rhs == kVarChar &&
-        (IsComparisonPredicate(op) || IsLike(op)))
+    if (lhs == rhs && SliceInput(lhs) &&
+        (IsComparisonPredicate(op) || (lhs == kVarChar && IsLike(op))))
       return kInt64;
     if (lhs == kDate && rhs == kDate && IsComparisonPredicate(op))
       return kInt64;
@@ -888,7 +888,6 @@ struct LambScalar {
         case Kind::kInProbe:
           if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
               Predicate(code[inst.lhs]) ||
-              code[inst.lhs].type == ValueType::kBytes ||
               code[inst.lhs].kind == Kind::kInProbe)
             return false;
           if (inst.kind == Kind::kEmptyIn) {

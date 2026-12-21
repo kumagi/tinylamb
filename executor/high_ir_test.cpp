@@ -3712,6 +3712,103 @@ TEST(HighProgramTest, DynamicStringInRebindsProbeAndDefersCollationConflict) {
   }
 }
 
+TEST(HighProgramTest, BytesComparisonAndNullIfObserveEveryByte) {
+  using Op = BinaryOperation;
+  const Schema schema(
+      "t", {Column("l", ValueType::kBytes), Column("r", ValueType::kBytes),
+            Column("s", ValueType::kVarChar)});
+  const auto l = ColumnValueExp("t.l"), r = ColumnValueExp("t.r"),
+             s = ColumnValueExp("t.s");
+  const auto literal =
+      ConstantValueExp(Value::Bytes(std::string("a\0\xff", 3)));
+  DataChunk input(schema);
+  auto add = [&](Value lhs, Value rhs) {
+    input.Append(Row({std::move(lhs), std::move(rhs), Value("x")}));
+  };
+  add(Value(), Value());
+  add(Value::Bytes(""), Value());
+  add(Value(), Value::Bytes(""));
+  add(Value::Bytes(""), Value::Bytes(""));
+  add(Value::Bytes(""), Value::Bytes(std::string("\0", 1)));
+  add(Value::Bytes("\x80"), Value::Bytes("\x7f"));
+  add(Value::Bytes(std::string("a\0\xfe", 3)),
+      Value::Bytes(std::string("a\0\xff", 3)));
+  add(Value::Bytes(std::string("a\0\xff", 3)), Value::Bytes("a"));
+  add(Value::Bytes("2024-01-01 00:00:00+00"),
+      Value::Bytes("2024-01-01 01:00:00+01"));
+  for (size_t n : {7U, 8U, 11U, 12U, 13U, 15U, 16U, 17U, 31U, 32U, 33U}) {
+    const std::string prefix(n, '\x80');
+    add(Value::Bytes(prefix), Value::Bytes(prefix));
+    add(Value::Bytes(prefix + '\0'), Value::Bytes(prefix));
+    add(Value::Bytes(prefix + '\x7f'), Value::Bytes(prefix + '\xff'));
+  }
+  std::vector<uint32_t> rows{7, 6, 0};
+  for (size_t i = input.Size(); i > 0; --i)
+    rows.push_back(static_cast<uint32_t>(i - 1));
+
+  for (auto op : {Op::kEquals, Op::kNotEquals, Op::kLessThan,
+                  Op::kLessThanEquals, Op::kGreaterThan, Op::kGreaterThanEquals,
+                  Op::kIsDistinctFrom, Op::kIsNotDistinctFrom}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    CheckBuiltinStage(schema, input, BinaryExpressionExp(l, op, r), rows, {});
+    CheckBuiltinStage(schema, input, BinaryExpressionExp(literal, op, l), rows,
+                      {});
+    CheckBuiltinStage(schema, input, BinaryExpressionExp(r, op, literal), rows,
+                      {});
+    EXPECT_FALSE(
+        LambProjectionStage::Match(0, BinaryExpressionExp(l, op, s), schema));
+    EXPECT_FALSE(
+        LambProjectionStage::Match(0, BinaryExpressionExp(s, op, r), schema));
+  }
+  for (const auto& expr : {FunctionCallExp("nullif", {l, r}),
+                           FunctionCallExp("nullif", {literal, l}),
+                           FunctionCallExp("nullif", {r, literal})})
+    CheckBuiltinStage(schema, input, expr, rows, {});
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, FunctionCallExp("nullif", {l, s}), schema));
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, FunctionCallExp("nullif", {s, r}), schema));
+}
+
+TEST(HighProgramTest, DynamicBytesInReusesRawLiteralAfterUnknown) {
+  ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
+  const Schema schema(
+      "t", {Column("a", ValueType::kBytes), Column("b", ValueType::kBytes),
+            Column("n", ValueType::kInt64)});
+  const auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b"),
+             n = ColumnValueExp("t.n");
+  const Value key =
+      Value::Bytes(std::string(32, '\x80') + std::string("\0\xff", 2));
+  const auto literal = ConstantValueExp(key);
+  const auto missing = ConstantValueExp(Value());
+  const auto empty = ConstantValueExp(Value::Bytes(""));
+  const auto checked = FunctionCallExp("repeat", {a, n});
+  DataChunk input(schema);
+  input.Append(Row({key, Value::Bytes("x"), Value(-1)}));
+  input.Append(Row({Value::Bytes("x"), key, Value(-1)}));
+  input.Append(
+      Row({Value::Bytes(std::string(32, '\x80')), Value(), Value(-1)}));
+  input.Append(Row({Value::Bytes(""), Value::Bytes("x"), Value(2)}));
+  input.Append(Row({Value(), Value::Bytes(""), Value(1)}));
+  input.Append(Row({Value::Bytes("x"), Value::Bytes("xx"), Value(2)}));
+  input.Append(Row({Value::Bytes("x"), Value::Bytes("xy"), Value(2)}));
+
+  CheckBuiltinStage(schema, input,
+                    InExpressionExp(literal, {empty, missing, a, b, checked}),
+                    {1, 0, 4, 5, 6, 3, 1}, {2});
+  CheckBuiltinStage(schema, input, InExpressionExp(b, {a, literal, checked}),
+                    {1, 3, 4, 5, 6, 5}, {0, 2});
+  CheckBuiltinStage(schema, input, InExpressionExp(checked, {empty, a, b}),
+                    {6, 3, 4, 5, 3}, {0, 1, 2});
+  CheckBuiltinStage(schema, input, InExpressionExp(checked, {}), {6, 4, 5},
+                    {0, 1, 2});
+  const auto text = ConstantValueExp(Value("x"));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, InExpressionExp(a, {b, missing, text}), schema));
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, InExpressionExp(text, {a, b}), schema));
+}
+
 TEST(HighProgramTest, DynamicInComparesMixedNumbersAndNullableDates) {
   using enum ValueType;
   const Schema schema("t", {Column("n", kInt64), Column("x", kDouble),

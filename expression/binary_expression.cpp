@@ -492,11 +492,12 @@ static StatusOr<Value> EvaluateTextLike(BinaryOperation op,
   return Value(op == BinaryOperation::kLike ? matched : !matched);
 }
 
-StatusOr<Value> CompareUncollatedText(BinaryOperation op, std::string_view left,
-                                      std::string_view right) {
+StatusOr<Value> CompareUncollatedSlice(BinaryOperation op, bool bytes,
+                                       std::string_view left,
+                                       std::string_view right) {
   if (op == BinaryOperation::kLike || op == BinaryOperation::kNotLike)
     return EvaluateTextLike(op, left, right, false);
-  if (PlainStringComparable(left) && PlainStringComparable(right))
+  if (bytes || (PlainStringComparable(left) && PlainStringComparable(right)))
     return EvalOrdered(op, left, right);
   // Keep the AST's timestamp and interval rules for ambiguous text.
   return TryEvaluateBinary(op, Value(std::string(left)),
