@@ -4219,7 +4219,7 @@ bool OocGroupAggSink::SupportsParallelConsume() const noexcept {
       if (agg == nullptr) {
         return true;
       }
-      if (agg->GetType() == AT::kAnyValue) {
+      if (agg->HasInnerGroupBy()) {
         return false;
       }
       const auto shape = AggAcc::AnalyzeShape(agg, &input_schema_);

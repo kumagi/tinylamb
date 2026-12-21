@@ -1528,8 +1528,8 @@ bool Acc::InsertDistinctValue(Value canonical) {
 bool Acc::CanMerge() const {
   const AT t = expression->GetType();
   return (!cold_ || !cold_->buffer_) && !expression->NeedsGroupContext() &&
-         OneOf(t, kCount, kSum, kAvg, kMin, kMax, kApproxCountDistinct,
-               kApproxQuantiles) &&
+         OneOf(t, kCount, kSum, kAvg, kMin, kMax, kAnyValue,
+               kApproxCountDistinct, kApproxQuantiles) &&
          (!expression->Distinct() || t == kCount || IsIdempotentDistinct(t));
 }
 
@@ -1571,6 +1571,13 @@ Status Acc::Merge(const Acc& other) {
                     other.inline_distinct_int_count,
                     [&](int64_t raw) { InsertDistinctInt(raw); });
     count = static_cast<int64_t>(DistinctIntCount() + DistinctValueCount());
+    return Ok();
+  }
+  if (t == kAnyValue) {
+    if (other.cold_ && other.cold_->saw_any_ && (!cold_ || !cold_->saw_any_)) {
+      extreme = other.extreme;
+      EnsureCold().saw_any_ = true;
+    }
     return Ok();
   }
   return OneOf(t, kSum, kAvg) ? MergeSumAvg(*this, other, t == kAvg)

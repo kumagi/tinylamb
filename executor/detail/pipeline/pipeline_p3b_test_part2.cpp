@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -12726,6 +12727,222 @@ TEST(PipelineP3bTest, IndexOnlyScanAppliesAttachedRuntimeFiltersSoundly) {
     EXPECT_EQ(rows[2][0], Value(int64_t{30}));
     EXPECT_TRUE(rows[2][1].IsNull());
     ASSERT_SUCCESS(q.Abort());
+  }
+}
+
+TEST(PipelineP3bTest, GroupAggAnyValueParallelConsumeAndSpill) {
+  constexpr auto kCi = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  Column g_col("g", ValueType::kVarChar);
+  g_col.SetCollation(kCi);
+  Column s_col("s", ValueType::kVarChar);
+  s_col.SetCollation(kCi);
+  const Schema in_schema("t", {g_col, s_col, Column("v", ValueType::kInt64)});
+  const Schema out_schema("o", {g_col, Column("cnt", ValueType::kInt64), s_col,
+                                Column("sv", ValueType::kInt64)});
+  auto ci_val = [](const char* text) {
+    Value v(text);
+    v.SetCollation(kCi);
+    return v;
+  };
+  auto check_parallel = [&](std::shared_ptr<AggregateExpression> agg) {
+    const Schema one_out("o", {g_col, s_col});
+    OocGroupAggSink sink(in_schema, {ColumnValueExp("g")},
+                         std::vector<const AggregateExpression*>{agg.get()},
+                         one_out);
+    return sink.SupportsParallelConsume();
+  };
+
+  auto plain = std::make_shared<AggregateExpression>(
+      AggregationType::kAnyValue, ColumnValueExp("s"), false);
+  auto filtered = std::make_shared<AggregateExpression>(
+      AggregationType::kAnyValue, ColumnValueExp("s"), false);
+  filtered->SetWhereFilter(
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0}))));
+  auto distinct = std::make_shared<AggregateExpression>(
+      AggregationType::kAnyValue, ColumnValueExp("s"), true);
+  auto having_max = std::make_shared<AggregateExpression>(
+      AggregationType::kAnyValue, ColumnValueExp("s"), false);
+  having_max->SetHaving(AggregateHavingModifier::kMax, ColumnValueExp("v"));
+  auto ordered = std::make_shared<AggregateExpression>(
+      AggregationType::kAnyValue, ColumnValueExp("s"), false);
+  ordered->SetInnerOrderBy({WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                            .ascending = true,
+                                            .nulls_first = true}});
+  auto limited = std::make_shared<AggregateExpression>(
+      AggregationType::kAnyValue, ColumnValueExp("s"), false);
+  limited->SetInnerLimit(1);
+  auto nested = std::make_shared<AggregateExpression>(
+      AggregationType::kAnyValue, ColumnValueExp("s"), false);
+  nested->SetInnerGroupBy({ColumnValueExp("v")});
+
+  EXPECT_TRUE(check_parallel(plain));
+  EXPECT_TRUE(check_parallel(filtered));
+  EXPECT_FALSE(check_parallel(distinct));
+  EXPECT_FALSE(check_parallel(having_max));
+  EXPECT_FALSE(check_parallel(ordered));
+  EXPECT_FALSE(check_parallel(limited));
+  EXPECT_FALSE(check_parallel(nested));
+
+  auto drain_source = [](PipelineContext* ctx,
+                         const std::shared_ptr<PipelineSource>& src) {
+    EXPECT_SUCCESS(src->Open(ctx));
+    std::vector<Row> rows;
+    DataChunk chunk;
+    for (;;) {
+      auto more = src->NextBatch(ctx, &chunk, 256);
+      EXPECT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      for (size_t r = 0; r < chunk.Size(); ++r) rows.push_back(chunk.RowAt(r));
+    }
+    return rows;
+  };
+
+  // Grouped 4-worker merge (in-memory and forced-spill) with NULL-only,
+  // mixed-NULL, multi-valued, und:ci collation, and post-merge HAVING.
+  auto cnt_star = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                        nullptr, false);
+  auto sum_v = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp("v"), false);
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spill" : "memory");
+    const TestKnobsGuard knobs(spill ? (64ULL << 10) : 0, spill);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 4);
+    OocGroupAggSink sink(in_schema, {ColumnValueExp("g")},
+                         std::vector<const AggregateExpression*>{
+                             cnt_star.get(), plain.get(), sum_v.get()},
+                         out_schema);
+    sink.SetHavingPredicate(BinaryExpressionExp(
+        ColumnValueExp("cnt"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{2}))));
+    ASSERT_TRUE(sink.SupportsParallelConsume());
+    ASSERT_SUCCESS(sink.Init(&ctx, 4));
+
+    auto push = [&](size_t wid, std::initializer_list<Row> rows) {
+      DataChunk ch(in_schema, rows.size());
+      for (const Row& r : rows) ch.Append(r);
+      ASSERT_SUCCESS(sink.Consume(&ctx, wid, ch));
+      if (spill) ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, wid));
+    };
+    push(0, {Row({ci_val("alpha"), Value(), Value(int64_t{1})}),
+             Row({ci_val("beta"), ci_val("Keep"), Value(int64_t{10})}),
+             Row({ci_val("nulls"), Value(), Value(int64_t{1})}),
+             Row({ci_val("multi"), ci_val("One"), Value(int64_t{2})})});
+    push(1, {Row({ci_val("Beta"), Value(), Value(int64_t{20})}),
+             Row({ci_val("NULLS"), Value(), Value(int64_t{1})}),
+             Row({ci_val("MULTI"), ci_val("Two"), Value(int64_t{3})})});
+    push(2, {Row({ci_val("ALPHA"), ci_val("First"), Value(int64_t{2})}),
+             Row({ci_val("nulls"), Value(), Value(int64_t{1})}),
+             Row({ci_val("multi"), Value(), Value(int64_t{4})})});
+    push(3, {Row({ci_val("Alpha"), Value(), Value(int64_t{3})}),
+             Row({ci_val("nulls"), Value(), Value(int64_t{1})}),
+             Row({ci_val("single"), ci_val("Solo"), Value(int64_t{99})})});
+
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    const auto rows = drain_source(&ctx, src);
+    if (spill) EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+
+    ASSERT_EQ(rows.size(), 4U);
+    std::unordered_map<std::string, Row> by_key;
+    for (const Row& r : rows) {
+      std::string k(r[0].value.varchar_value);
+      std::ranges::transform(k, k.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      by_key.emplace(std::move(k), r);
+    }
+    ASSERT_TRUE(by_key.contains("alpha"));
+    EXPECT_EQ(by_key.at("alpha")[1], Value(int64_t{3}));
+    EXPECT_EQ(by_key.at("alpha")[2].value.varchar_value, "First");
+    EXPECT_EQ(by_key.at("alpha")[2].Collation(), kCi);
+    EXPECT_EQ(by_key.at("alpha")[3], Value(int64_t{6}));
+
+    ASSERT_TRUE(by_key.contains("beta"));
+    EXPECT_EQ(by_key.at("beta")[1], Value(int64_t{2}));
+    EXPECT_EQ(by_key.at("beta")[2].value.varchar_value, "Keep");
+    EXPECT_EQ(by_key.at("beta")[2].Collation(), kCi);
+    EXPECT_EQ(by_key.at("beta")[3], Value(int64_t{30}));
+
+    ASSERT_TRUE(by_key.contains("nulls"));
+    EXPECT_EQ(by_key.at("nulls")[1], Value(int64_t{4}));
+    EXPECT_TRUE(by_key.at("nulls")[2].IsNull());
+    EXPECT_EQ(by_key.at("nulls")[3], Value(int64_t{4}));
+
+    ASSERT_TRUE(by_key.contains("multi"));
+    EXPECT_EQ(by_key.at("multi")[1], Value(int64_t{3}));
+    ASSERT_FALSE(by_key.at("multi")[2].IsNull());
+    const std::string_view mv = by_key.at("multi")[2].value.varchar_value;
+    EXPECT_TRUE(mv == "One" || mv == "Two") << mv;
+    EXPECT_EQ(by_key.at("multi")[3], Value(int64_t{9}));
+  }
+
+  // >4096 partial groups triggers the parallel radix merge path (FD-style).
+  {
+    constexpr int64_t kGroups = 5000;
+    const Schema fd_in("fd", {Column("k", ValueType::kInt64),
+                              Column("s", ValueType::kVarChar)});
+    const Schema fd_out("o", {Column("k", ValueType::kInt64),
+                              Column("s", ValueType::kVarChar)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 4);
+    OocGroupAggSink sink(fd_in, {ColumnValueExp("k")},
+                         std::vector<const AggregateExpression*>{plain.get()},
+                         fd_out);
+    ASSERT_SUCCESS(sink.Init(&ctx, 4));
+    for (size_t wid = 0; wid < 4; ++wid) {
+      for (int64_t base = 0; base < kGroups; base += 1000) {
+        const int64_t end = std::min<int64_t>(kGroups, base + 1000);
+        DataChunk ch(fd_in, static_cast<size_t>(end - base));
+        for (int64_t k = base; k < end; ++k) {
+          const bool has_val = (wid == 0 && (k % 2 == 1)) ||
+                               (wid == 1 && (k % 2 == 0)) ||
+                               (wid == 3 && (k % 5 == 0));
+          ch.Append(Row(
+              {Value(k), has_val ? Value("v_" + std::to_string(k)) : Value()}));
+        }
+        ASSERT_SUCCESS(sink.Consume(&ctx, wid, ch));
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    const auto rows = drain_source(&ctx, src);
+    ASSERT_EQ(rows.size(), static_cast<size_t>(kGroups));
+    for (const Row& r : rows) {
+      EXPECT_EQ(r[1], Value("v_" + std::to_string(r[0].AsInt64())));
+    }
+  }
+
+  // Ungrouped 4-worker ANY_VALUE: mixed-NULL, all-NULL, and empty input.
+  {
+    const Schema u_out("o", {s_col});
+    for (int mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 4);
+      OocGroupAggSink sink(in_schema, {},
+                           std::vector<const AggregateExpression*>{plain.get()},
+                           u_out);
+      ASSERT_SUCCESS(sink.Init(&ctx, 4));
+      if (mode != 2) {
+        for (size_t wid = 0; wid < 4; ++wid) {
+          DataChunk ch(in_schema, 1);
+          Value val = (mode == 0 && wid == 2) ? ci_val("Only") : Value();
+          ch.Append(Row({ci_val("g"), std::move(val), Value(int64_t{1})}));
+          ASSERT_SUCCESS(sink.Consume(&ctx, wid, ch));
+        }
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      const auto rows = drain_source(&ctx, src);
+      ASSERT_EQ(rows.size(), 1U);
+      if (mode == 0) {
+        EXPECT_EQ(rows[0][0].value.varchar_value, "Only");
+      } else {
+        EXPECT_TRUE(rows[0][0].IsNull());
+      }
+    }
   }
 }
 
