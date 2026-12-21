@@ -321,13 +321,6 @@ class JitProbe {
                               const uint16_t* nulls = nullptr,
                               uint16_t null_mask = 0) const noexcept;
 
-  [[nodiscard]] size_t PackedBucket(const uint32_t* heads, size_t mask,
-                                    uint64_t hash, const int64_t* keys,
-                                    const LowProbe::PackedKey& needle,
-                                    const uint64_t* hashes,
-                                    const uint16_t* nulls,
-                                    uint16_t null_mask) const noexcept;
-
   // A nonzero limit is the exclusive end of a worker's partition.
   // Overflow leaves the table unchanged for the serial wraparound pass.
   [[nodiscard]] LowProbe::InsertResult Link(size_t* heads, size_t mask,

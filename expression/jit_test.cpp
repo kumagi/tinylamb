@@ -2980,6 +2980,7 @@ TEST(JitTest, ProbeRejectsInvalidLayoutsBeforeCacheLookup) {
     EXPECT_FALSE(shape.Valid());
     EXPECT_FALSE(JitProbe(shape));
   }
+  EXPECT_FALSE(JitProbe({Layout::kPackedGroup, 1}));
 }
 
 TEST(JitTest, GroupProbeChecksHashNullsAndEveryKeyWord) {
@@ -5401,28 +5402,6 @@ TEST(JitTest, FullProbeStopsAfterOneCycleWithoutWriting) {
   }
   EXPECT_EQ(heads[0], 0U);
   EXPECT_EQ(heads[1], 1U);
-}
-
-TEST(JitTest, PackedProbeSkipsNullPayloadAndChecksArenaBytes) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const JitProbe probe({LowProbe::Layout::kPackedGroup, 3});
-  ASSERT_TRUE(probe);
-  const uint32_t heads[] = {0, UINT32_MAX};
-  const uint64_t hashes[] = {2};
-  const uint16_t nulls[] = {1};
-  const int64_t keys[] = {17, 42, (int64_t{8} << LowProbe::kOffsetBits) | 1};
-  const int64_t words[] = {99, 42, 0};
-  LowProbe::PackedKey key{.words = words, .arena = "_abcd\0efg", .parts = {}};
-  auto lookup = [&] {
-    return probe.PackedBucket(heads, 1, 2, keys, key, hashes, nulls, 1);
-  };
-
-  key.parts[2] = {"abcd\0efg", 8};
-  EXPECT_EQ(lookup(), 0U);
-  key.parts[2] = {"abcd\0efx", 8};
-  EXPECT_EQ(lookup(), 1U);
-  key.parts[2] = {"abcd\0efgh", 9};
-  EXPECT_EQ(lookup(), 1U);
 }
 
 TEST(JitTest, HashProbeWrapsAndResolvesNullAndKeyCollisions) {

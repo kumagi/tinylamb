@@ -5079,8 +5079,14 @@ void EmitLink(IrUnit& u, LFn* lookup) {
   Ret(u, u.Z64(u.Eq(prev, u.I64(UINT64_MAX))));
 }
 void EmitProbeBatch(IrUnit& u, LFn* lookup) {
+  // Match the scalar probe threshold (4096 buckets * 16B = 64 KiB, above L1)
+  // and keep a power-of-two ring of 8 in-flight (heads, keys) prefetches so
+  // each key is loaded and hashed once with no inter-group bubble (L7).
+  constexpr uint64_t kPrefetchDistance = 8;
+  constexpr uint64_t kPrefetchMinMask = 4095;
+  static_assert((kPrefetchDistance & (kPrefetchDistance - 1)) == 0);
   // Inputs may alias each other (readonly only); out is disjoint and
-  // write-only.
+  // write-only. llvm.prefetch is inaccessiblemem_or_argmemonly.
   auto* fn = u.CreateFn(
       u.void_ty,
       {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.i64, u.i64, u.i64, u.ptr},
@@ -5089,41 +5095,89 @@ void EmitProbeBatch(IrUnit& u, LFn* lookup) {
   fn->addFnAttr(llvm::Attribute::NoUnwind);
   fn->addFnAttr(llvm::Attribute::WillReturn);
   jit_detail::SetFunctionMemoryEffects(
-      fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
+      fn,
+      llvm::MemoryEffects::inaccessibleOrArgMemOnly(llvm::ModRefInfo::ModRef));
   auto it = fn->arg_begin();
   Val *heads = it++, *mask = it++, *keys = it++, *column = it++,
       *selection = it++, *base = it++, *begin = it++, *count = it++,
       *out = it++;
-  auto *entry = u.Entry(fn), *loop = u.BB(fn, "rows"),
-       *read = u.BB(fn, "column"), *gather = u.BB(fn, "gather"),
-       *probe = u.BB(fn, "probe"), *done = u.BB(fn, "done");
+  u.Entry(fn);
+  auto* ring_ty = llvm::ArrayType::get(u.i64, kPrefetchDistance);
+  auto* ring_hash = u.b.CreateAlloca(ring_ty);
+  auto* ring_key = u.b.CreateAlloca(ring_ty);
   auto* nil = llvm::Constant::getNullValue(u.ptr);
   auto* dense = u.Eq(selection, nil);
-  Br(u, loop);
-  SetIP(u, loop);
-  auto* i = u.b.CreatePHI(u.i64, 2);
-  i->addIncoming(u.I64(0), entry);
-  CBr(u, u.Ult(i, count), read, done);
-  SetIP(u, read);
-  auto* ordinal = u.Add(begin, i);
-  CBr(u, dense, probe, gather);
-  SetIP(u, gather);
-  auto* mapped = u.Z64(u.LoadAt(u.i32, selection, ordinal));
-  Br(u, probe);
-  SetIP(u, probe);
-  auto* index = u.Add(base, u.Phi2(u.i64, ordinal, read, mapped, gather));
-  auto* address = Gep(u, u.i64, column, index);
-  Val* h = u.Mul(u.Load(u.i64, address), u.I64(kJoinHashMultiplier1));
-  h = u.Mul(u.Xor(h, u.LShr(h, u.I64(kJoinHashShift1))),
-            u.I64(kJoinHashMultiplier2));
-  h = u.Xor(h, u.LShr(h, u.I64(kJoinHashShift2)));
-  auto* pos = u.b.CreateCall(
-      lookup, {heads, mask, h, keys, address, nil, nil, u.I64(0), u.I64(0)});
-  auto* exhausted = u.Eq(pos, u.I64(UINT64_MAX));
-  auto* head = u.LoadAt(u.i64, heads, u.Sel(exhausted, u.I64(0), pos));
-  u.StoreAt(u.i64, u.Sel(exhausted, u.I64(UINT64_MAX), head), out, i);
-  i->addIncoming(u.Add(i, u.I64(1)), probe);
-  Br(u, loop);
+  auto* prefetch_fn = u.Intrinsic(Intr::prefetch, {u.ptr});
+  auto* direct_bb = u.BB(fn, "direct");
+  auto* pf_bb = u.BB(fn, "prefetch");
+  auto* done = u.BB(fn, "done");
+
+  auto key_addr = [&](Val* k) -> Val* {
+    auto* ordinal = u.Add(begin, k);
+    auto* row = u.IfElse(
+        dense, "probe.row", [&] { return ordinal; },
+        [&] { return u.Z64(u.LoadAt(u.i32, selection, ordinal)); });
+    return Gep(u, u.i64, column, u.Add(base, row));
+  };
+  auto hash_key = [&](Val* key) -> Val* {
+    Val* h = u.Mul(key, u.I64(kJoinHashMultiplier1));
+    h = u.Mul(u.Xor(h, u.LShr(h, u.I64(kJoinHashShift1))),
+              u.I64(kJoinHashMultiplier2));
+    return u.Xor(h, u.LShr(h, u.I64(kJoinHashShift2)));
+  };
+  auto probe_one = [&](Val* i, Val* h, Val* key_ptr) {
+    auto* pos = u.b.CreateCall(
+        lookup, {heads, mask, h, keys, key_ptr, nil, nil, u.I64(0), u.I64(0)});
+    auto* exhausted = u.Eq(pos, u.I64(UINT64_MAX));
+    auto* head = u.LoadAt(u.i64, heads, u.Sel(exhausted, u.I64(0), pos));
+    u.StoreAt(u.i64, u.Sel(exhausted, u.I64(UINT64_MAX), head), out, i);
+  };
+  auto stage_prefetch = [&](Val* k, Val* slot) {
+    auto* key = u.Load(u.i64, key_addr(k));
+    auto* h = hash_key(key);
+    u.StoreAt(u.i64, h, ring_hash, slot);
+    u.StoreAt(u.i64, key, ring_key, slot);
+    auto* bucket = u.And(h, mask);
+    u.b.CreateCall(prefetch_fn, {Gep(u, u.i64, heads, bucket), u.I32(0),
+                                 u.I32(1), u.I32(1)});
+    u.b.CreateCall(prefetch_fn,
+                   {Gep(u, u.i64, keys, bucket), u.I32(0), u.I32(1), u.I32(1)});
+  };
+
+  CBr(u, u.Ult(mask, u.I64(kPrefetchMinMask)), direct_bb, pf_bb);
+  SetIP(u, direct_bb);
+  u.ForLoop(fn, u.I64(0), count, u.I64(1), {}, done, "rows",
+            [&](Val* i, const auto&) {
+              auto* addr = key_addr(i);
+              probe_one(i, hash_key(u.Load(u.i64, addr)), addr);
+              return array<Val*, 0>{};
+            });
+
+  SetIP(u, pf_bb);
+  auto* dist = u.I64(kPrefetchDistance);
+  auto* pre_end = u.Sel(u.Ult(count, dist), count, dist);
+  u.ForLoop(fn, u.I64(0), pre_end, u.I64(1), {}, nullptr, "pf.init",
+            [&](Val* j, const auto&) {
+              stage_prefetch(j, j);
+              return array<Val*, 0>{};
+            });
+  u.ForLoop(fn, u.I64(0), count, u.I64(1), {}, done, "pf.rows",
+            [&](Val* i, const auto&) {
+              auto* slot = u.And(i, u.I64(kPrefetchDistance - 1));
+              auto* h = u.LoadAt(u.i64, ring_hash, slot);
+              probe_one(i, h, Gep(u, u.i64, ring_key, slot));
+              auto* refill = u.BB(fn, "pf.refill");
+              auto* cont = u.BB(fn, "pf.cont");
+              // Overflow-safe `i + kPrefetchDistance < count` (i < count
+              // holds).
+              CBr(u, u.Ult(dist, u.Sub(count, i)), refill, cont);
+              SetIP(u, refill);
+              stage_prefetch(u.Add(i, dist), slot);
+              Br(u, cont);
+              SetIP(u, cont);
+              return array<Val*, 0>{};
+            });
+
   SetIP(u, done);
   RetV(u);
 }
@@ -5139,9 +5193,7 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
   fn->addFnAttr(llvm::Attribute::NoUnwind);
   fn->addFnAttr(llvm::Attribute::WillReturn);
   jit_detail::SetFunctionMemoryEffects(
-      fn, probe.layout == Layout::kPackedGroup
-              ? llvm::MemoryEffects::readOnly()
-              : llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+      fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
   auto* it = fn->arg_begin();
   Val *heads = it++, *mask = it++, *hash = it++, *keys = it++, *needle = it++,
       *hashes = it++, *nulls = it++, *nm = it++, *limit = it++;
@@ -5150,23 +5202,59 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
   auto* cmp = u.BB(fn, "equal");
   auto* next = u.BB(fn, "collision");
   auto* done = u.BB(fn, "found_or_empty");
-  // Both serialized join keys and compact group keys compare bytes
-  // in the generated loop. Do not read either pointer for length zero.
+  // Compare serialized join keys with unaligned 8B/4B overlapping loads (M4).
+  // Never touch either pointer for length zero and never read past len - 1.
   auto compare_bytes = [&](Val* storage, Val* off, Val* len, Val* data,
                            Val* size, BB* match) {
-    auto* from = u.b.GetInsertBlock();
-    auto* test = u.BB(fn, "length");
-    auto* compare = u.BB(fn, "compare_byte");
-    CBr(u, u.Eq(len, size), test, next, u.ProbeHitWeights());
-    SetIP(u, test);
+    auto* hit_w = u.ProbeHitWeights();
+    auto* len_ok = u.BB(fn, "bytes.len_ok");
+    auto* nonempty = u.BB(fn, "bytes.nonempty");
+    auto* wide_init = u.BB(fn, "bytes.wide");
+    auto* word_hdr = u.BB(fn, "bytes.word.h");
+    auto* word_body = u.BB(fn, "bytes.word.b");
+    auto* word_tail_chk = u.BB(fn, "bytes.word.tail_chk");
+    auto* word_tail = u.BB(fn, "bytes.word.tail");
+    auto* small = u.BB(fn, "bytes.small");
+    auto* mid = u.BB(fn, "bytes.mid");
+    auto* tiny = u.BB(fn, "bytes.tiny");
+    CBr(u, u.Eq(len, size), len_ok, next, hit_w);
+    SetIP(u, len_ok);
+    CBr(u, u.Eq(len, u.I64(0)), match, nonempty);
+    SetIP(u, nonempty);
+    auto* lhs = Gep(u, u.i8, storage, off);
+    auto eq_at = [&](Ty* ty, Val* idx) {
+      return u.Eq(u.Load(ty, Gep(u, u.i8, lhs, idx), 1),
+                  u.Load(ty, Gep(u, u.i8, data, idx), 1));
+    };
+    CBr(u, u.Ult(len, u.I64(8)), small, wide_init);
+
+    SetIP(u, wide_init);
+    auto* word_end = u.And(len, u.I64(~uint64_t{7}));
+    Br(u, word_hdr);
+    SetIP(u, word_hdr);
     auto* j = u.b.CreatePHI(u.i64, 2);
-    j->addIncoming(u.I64(0), from);
-    CBr(u, u.Eq(j, len), match, compare);
-    SetIP(u, compare);
-    auto* same =
-        u.Eq(u.LoadAt(u.i8, storage, u.Add(off, j)), u.LoadAt(u.i8, data, j));
-    j->addIncoming(u.Add(j, u.I64(1)), compare);
-    CBr(u, same, test, next, u.ProbeHitWeights());
+    j->addIncoming(u.I64(0), wide_init);
+    CBr(u, u.Ult(j, word_end), word_body, word_tail_chk);
+    SetIP(u, word_body);
+    auto* same_word = eq_at(u.i64, j);
+    j->addIncoming(u.Add(j, u.I64(8)), word_body);
+    CBr(u, same_word, word_hdr, next, hit_w);
+    SetIP(u, word_tail_chk);
+    CBr(u, u.Eq(word_end, len), match, word_tail);
+    SetIP(u, word_tail);
+    CBr(u, eq_at(u.i64, u.Sub(len, u.I64(8))), match, next, hit_w);
+
+    SetIP(u, small);
+    CBr(u, u.Ult(len, u.I64(4)), tiny, mid);
+    SetIP(u, mid);
+    auto* same_mid =
+        u.And(eq_at(u.i32, u.I64(0)), eq_at(u.i32, u.Sub(len, u.I64(4))));
+    CBr(u, same_mid, match, next, hit_w);
+    SetIP(u, tiny);
+    auto* same_tiny =
+        u.And(eq_at(u.i8, u.I64(0)), u.And(eq_at(u.i8, u.LShr(len, u.I64(1))),
+                                           eq_at(u.i8, u.Sub(len, u.I64(1)))));
+    CBr(u, same_tiny, match, next, hit_w);
   };
 
   auto* start = u.And(hash, mask);
@@ -5174,8 +5262,7 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
   SetIP(u, loop);
   auto* pos = u.b.CreatePHI(u.i64, 2, "bucket_index");
   pos->addIncoming(start, entry);
-  const bool indirect =
-      probe.layout == Layout::kGroupId || probe.layout == Layout::kPackedGroup;
+  const bool indirect = probe.layout == Layout::kGroupId;
   auto* head = u.LoadAt(indirect ? u.i32 : u.i64, heads, pos);
   CBr(u, u.Eq(head, indirect ? u.I32(UINT32_MAX) : u.I64(UINT64_MAX)), done,
       cmp);
@@ -5200,40 +5287,9 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
     auto* base = u.Mul(row, u.I64(probe.width));
     Val* equal = BTrue(u);
     for (size_t i = 0; i < probe.width; ++i) {
-      if (probe.layout != Layout::kPackedGroup) {
-        auto* k = u.I64(i);
-        equal = u.And(equal, u.Eq(u.LoadAt(u.i64, keys, u.Add(base, k)),
-                                  u.LoadAt(u.i64, needle, k)));
-        continue;
-      }
-      using Key = LowProbe::PackedKey;
-      auto* pass = u.BB(fn, "next_key");
-      auto* read = u.BB(fn, "read_key");
-      auto* word = u.BB(fn, "inline_word");
-      auto* bytes = u.BB(fn, "arena_string");
       auto* k = u.I64(i);
-      auto* bit = u.I64(uint64_t{1} << i);
-      CBr(u, u.Eq(u.And(nm, bit), u.I64(0)), read, pass);
-      SetIP(u, read);
-      auto field = [&](Ty* ty, size_t offset) {
-        return u.Load(ty, Gep(u, u.i8, needle, u.I64(offset)));
-      };
-      const auto part = offsetof(Key, parts) + sizeof(Key::Part) * i;
-      auto* size = field(u.i64, part + offsetof(Key::Part, length));
-      auto* stored = u.LoadAt(u.i64, keys, u.Add(base, k));
-      CBr(u, u.Eq(size, u.I64(0)), word, bytes);
-      SetIP(u, word);
-      auto* words = field(u.ptr, offsetof(Key, words));
-      CBr(u, u.Eq(stored, u.LoadAt(u.i64, words, k)), pass, next);
-      SetIP(u, bytes);
-      // An inline handle's sign bit makes this length larger
-      // than every legal arena string, so no arena access follows.
-      compare_bytes(field(u.ptr, offsetof(Key, arena)),
-                    u.And(stored, u.I64(LowProbe::kOffsetMask)),
-                    u.LShr(stored, u.I64(LowProbe::kOffsetBits)),
-                    field(u.ptr, part + offsetof(Key::Part, bytes)), size,
-                    pass);
-      SetIP(u, pass);
+      equal = u.And(equal, u.Eq(u.LoadAt(u.i64, keys, u.Add(base, k)),
+                                u.LoadAt(u.i64, needle, k)));
     }
     CBr(u, equal, done, next, u.ProbeHitWeights());
   }
@@ -5259,7 +5315,9 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
 
 JitProbe::JitProbe(LowProbe probe) {
 #ifdef TINYLAMB_HAS_LLVM
-  if (!probe.Valid() || sizeof(size_t) != 8) return;
+  if (!probe.Valid() || probe.layout == LowProbe::Layout::kPackedGroup ||
+      sizeof(size_t) != 8)
+    return;
   using Handle = shared_ptr<const Module>;
   static auto* const cache =
       new jit_detail::SingleflightJitCache<size_t, Handle>(32, 2U << 20);
@@ -5290,14 +5348,6 @@ size_t JitProbe::Bucket(const void* heads, size_t mask, uint64_t hash,
                         const uint64_t* hashes, const uint16_t* nulls,
                         uint16_t null_mask) const noexcept {
   return CallJit(fn_, heads, U64(mask), hash, keys, needle, hashes, nulls,
-                 U64(null_mask), U64(0));
-}
-size_t JitProbe::PackedBucket(const uint32_t* heads, size_t mask, uint64_t hash,
-                              const int64_t* keys,
-                              const LowProbe::PackedKey& needle,
-                              const uint64_t* hashes, const uint16_t* nulls,
-                              uint16_t null_mask) const noexcept {
-  return CallJit(fn_, heads, U64(mask), hash, keys, &needle, hashes, nulls,
                  U64(null_mask), U64(0));
 }
 size_t JitProbe::ByteBucket(const size_t* heads, size_t mask, uint64_t hash,
