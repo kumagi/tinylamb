@@ -1438,6 +1438,7 @@ add_simple_test(plan/cascades_test_part1.cpp
         plan/cascades_test_part3.cpp
         plan/cascades_test_part4.cpp)
 add_simple_test(plan/ir/column_id_test.cpp)
+add_simple_test(plan/search/order_fsm_test.cpp)
 add_simple_test(plan/collation_property_test.cpp)
 add_simple_test(plan/sort_shape_test.cpp)
 add_simple_test(plan/aggregate_shape_test.cpp)
