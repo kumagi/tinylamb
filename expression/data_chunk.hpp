@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXPRESSION_DATA_CHUNK_HPP
 #define TINYLAMB_EXPRESSION_DATA_CHUNK_HPP
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "common/log_message.hpp"
@@ -54,21 +56,45 @@ struct StringSlice {
     std::memcpy(&v, prefix, 4);
     return v;
   }
-  [[nodiscard]] bool Equals(const StringSlice& o) const noexcept {
-    if (length != o.length || PrefixU32() != o.PrefixU32()) {
-      return false;
-    }
-    if (length <= 4) {
+  [[nodiscard]] bool IsZeroPadded() const noexcept {
+    if (!IsInlined()) {
       return true;
     }
+    unsigned char raw[16];
+    std::memcpy(raw, this, sizeof(raw));
+    for (size_t i = 4U + length; i < sizeof(raw); ++i) {
+      if (raw[i] != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  [[nodiscard]] bool Equals(const StringSlice& o) const noexcept {
+    assert(IsZeroPadded() && "StringSlice lhs must be zero-padded");
+    assert(o.IsZeroPadded() && "StringSlice rhs must be zero-padded");
+    uint64_t lhs_lo = 0;
+    uint64_t rhs_lo = 0;
+    std::memcpy(&lhs_lo, this, sizeof(lhs_lo));
+    std::memcpy(&rhs_lo, &o, sizeof(rhs_lo));
+    if (lhs_lo != rhs_lo) {
+      return false;
+    }
     if (IsInlined()) {
-      return std::memcmp(tail.inlined_tail, o.tail.inlined_tail, length - 4) ==
-             0;
+      uint64_t lhs_hi = 0;
+      uint64_t rhs_hi = 0;
+      std::memcpy(&lhs_hi, reinterpret_cast<const char*>(this) + 8,
+                  sizeof(lhs_hi));
+      std::memcpy(&rhs_hi, reinterpret_cast<const char*>(&o) + 8,
+                  sizeof(rhs_hi));
+      return lhs_hi == rhs_hi;
     }
     return std::memcmp(tail.ptr + 4, o.tail.ptr + 4, length - 4) == 0;
   }
   static StringSlice MakeInline(std::string_view sv) noexcept {
+    assert(sv.size() <= kInlineLimit &&
+           "StringSlice::MakeInline exceeds kInlineLimit");
     StringSlice s;
+    std::memset(&s, 0, sizeof(s));
     s.length = static_cast<uint32_t>(sv.size());
     if (!sv.empty()) {
       const size_t head = std::min<size_t>(sv.size(), 4);
@@ -80,6 +106,9 @@ struct StringSlice {
     return s;
   }
   static StringSlice MakePointer(const char* ptr, uint32_t len) noexcept {
+    assert(len > kInlineLimit &&
+           "StringSlice::MakePointer requires len > kInlineLimit");
+    assert(ptr != nullptr && "StringSlice::MakePointer requires non-null ptr");
     StringSlice s;
     s.length = len;
     std::memcpy(s.prefix, ptr, 4);
@@ -88,6 +117,15 @@ struct StringSlice {
   }
 };
 static_assert(sizeof(StringSlice) == 16, "StringSlice must be 16 bytes");
+static_assert(alignof(StringSlice) == 8, "StringSlice must be 8-byte aligned");
+static_assert(std::is_standard_layout_v<StringSlice>);
+static_assert(std::is_trivially_copyable_v<StringSlice>);
+static_assert(offsetof(StringSlice, length) == 0);
+static_assert(offsetof(StringSlice, prefix) == 4);
+static_assert(offsetof(StringSlice, tail) == 8);
+static_assert(sizeof(decltype(StringSlice::tail)) == 8);
+static_assert(sizeof(const char*) == 8);
+static_assert(std::has_unique_object_representations_v<StringSlice>);
 
 class StringArena {
  public:

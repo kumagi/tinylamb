@@ -5,8 +5,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1965,6 +1967,113 @@ TEST(DataChunkTest, ColumnVectorRecyclesBoundedHeapStringsAcrossReset) {
   ASSERT_TRUE(col.RebindEmptyType(ValueType::kInt64, false));
 
   EXPECT_EQ(col.RecycledStringCountForTest(), 0U);
+}
+
+TEST(DataChunkTest, StringSliceZeroPaddingAndEqualsAcrossLengths) {
+  auto make_slice = [](std::string_view sv) {
+    alignas(StringSlice) unsigned char dirty[sizeof(StringSlice)];
+    std::memset(dirty, 0xA5, sizeof(dirty));
+    StringSlice* placed = new (dirty)
+        StringSlice(sv.size() <= StringSlice::kInlineLimit
+                        ? StringSlice::MakeInline(sv)
+                        : StringSlice::MakePointer(
+                              sv.data(), static_cast<uint32_t>(sv.size())));
+    StringSlice out;
+    std::memcpy(&out, placed, sizeof(out));
+    return out;
+  };
+  auto check_raw_padding = [](const StringSlice& s, size_t len) {
+    std::array<unsigned char, sizeof(StringSlice)> raw{};
+    std::memcpy(raw.data(), &s, raw.size());
+    for (size_t i = 4U + len; i < raw.size(); ++i) {
+      EXPECT_EQ(raw[i], 0U) << "len=" << len << " byte=" << i;
+    }
+  };
+
+  alignas(StringSlice) unsigned char default_buf[sizeof(StringSlice)];
+  std::memset(default_buf, 0xA5, sizeof(default_buf));
+  const auto* def = new (default_buf) StringSlice();
+  EXPECT_TRUE(def->IsInlined());
+  EXPECT_TRUE(def->IsZeroPadded());
+  EXPECT_TRUE(def->View().empty());
+  check_raw_padding(*def, 0);
+  EXPECT_TRUE(def->Equals(make_slice(std::string_view{})));
+
+  ColumnVector varchar_col(ValueType::kVarChar, 36);
+  ColumnVector bytes_col(ValueType::kBytes, 36);
+  auto dict = std::make_shared<std::vector<std::string>>();
+  for (size_t len = 0; len <= 16; ++len) {
+    for (bool with_nuls : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "len=" << len << " nuls=" << with_nuls);
+      std::string text(len, '\0');
+      for (size_t i = 0; i < len; ++i) {
+        if (with_nuls && (i == 0 || i == len / 2 || i + 1 == len)) {
+          text[i] = '\0';
+        } else {
+          text[i] = static_cast<char>(0x81U + ((i * 13U) & 0x3FU));
+        }
+      }
+      const std::string copy(text.data(), text.size());
+      const std::string plus_nul = text + '\0';
+
+      const StringSlice a = make_slice(text);
+      const StringSlice b = make_slice(copy);
+      const StringSlice longer = make_slice(plus_nul);
+
+      EXPECT_EQ(a.IsInlined(), len <= StringSlice::kInlineLimit);
+      EXPECT_TRUE(a.IsZeroPadded());
+      EXPECT_EQ(a.View(), std::string_view(text));
+      EXPECT_TRUE(a.Equals(b));
+      EXPECT_FALSE(a.Equals(longer));
+      EXPECT_FALSE(longer.Equals(a));
+      if (len <= StringSlice::kInlineLimit) {
+        check_raw_padding(a, len);
+        for (size_t pad = 4U + len; pad < sizeof(StringSlice); ++pad) {
+          std::array<unsigned char, sizeof(StringSlice)> raw{};
+          std::memcpy(raw.data(), &a, raw.size());
+          raw[pad] = 0x01U;
+          StringSlice corrupt;
+          std::memcpy(&corrupt, raw.data(), raw.size());
+          EXPECT_FALSE(corrupt.IsZeroPadded()) << "pad=" << pad;
+        }
+      } else {
+        EXPECT_EQ(a.Data(), text.data());
+        EXPECT_NE(a.Data(), b.Data());
+      }
+      for (size_t pos = 0; pos < len; ++pos) {
+        std::string mutated = text;
+        mutated[pos] = static_cast<char>(mutated[pos] ^ 0x01);
+        const StringSlice m = make_slice(mutated);
+        EXPECT_FALSE(a.Equals(m)) << "pos=" << pos;
+        EXPECT_FALSE(m.Equals(a)) << "pos=" << pos;
+      }
+
+      varchar_col.Append(Value(std::string(text)));
+      bytes_col.Append(Value::Bytes(text));
+      dict->push_back(text);
+    }
+  }
+  varchar_col.Append(Value{});
+  bytes_col.Append(Value{});
+  for (const StringSlice& s : varchar_col.StringSlices()) {
+    EXPECT_TRUE(s.IsZeroPadded());
+  }
+  for (const StringSlice& s : bytes_col.StringSlices()) {
+    EXPECT_TRUE(s.IsZeroPadded());
+  }
+
+  std::vector<uint8_t> codes(dict->size() + 1, 0);
+  std::vector<uint8_t> nulls(dict->size() + 1, 0);
+  for (size_t i = 0; i < dict->size(); ++i) {
+    codes[i] = static_cast<uint8_t>(i);
+  }
+  nulls.back() = 1;
+  ColumnVector dict_col(ValueType::kVarChar, codes.size());
+  dict_col.AppendDictCodeBatch(dict, codes.data(), nulls.data(), codes.size());
+  for (const StringSlice& s : dict_col.StringSlices()) {
+    EXPECT_TRUE(s.IsZeroPadded());
+  }
 }
 
 }  // namespace tinylamb
