@@ -46,6 +46,7 @@
 #include "expression/window_function_expression.hpp"
 #include "type/collation.hpp"
 #include "type/column_name.hpp"
+#include "type/date.hpp"
 #include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -1738,29 +1739,45 @@ E R_OrToIn(const E& expr) {
   if (disj.size() < 2) {
     return {};
   }
+  std::vector<bool> consumed(disj.size(), false);
   VE kept;
   bool changed = false;
-  for (size_t i = 0; i < disj.size();) {
+  for (size_t i = 0; i < disj.size(); ++i) {
+    if (consumed[i]) {
+      continue;
+    }
     E tgt, t2;
     VE items, more;
     if (!MatchOrTerm(disj[i], &tgt, &items)) {
-      kept.push_back(disj[i++]);
+      kept.push_back(disj[i]);
       continue;
     }
-    size_t j = i + 1;
-    for (; j < disj.size() && MatchOrTerm(disj[j], &t2, &more) && Same(tgt, t2);
-         ++j) {
-      for (const E& it : more) {
-        if (!AnyOf(items, [&](const E& k) { return Same(k, it); })) {
-          items.push_back(it);
+    size_t merged_count = 1;
+    for (size_t j = i + 1; j < disj.size(); ++j) {
+      if (consumed[j]) {
+        continue;
+      }
+      if (MatchOrTerm(disj[j], &t2, &more) && Same(tgt, t2)) {
+        consumed[j] = true;
+        ++merged_count;
+        for (const E& it : more) {
+          if (!AnyOf(items, [&](const E& k) { return Same(k, it); })) {
+            items.push_back(it);
+          }
         }
+        continue;
+      }
+      // Only skip across non-matching disjuncts that cannot throw or have
+      // volatile side effects, preserving SQL short-circuit error order.
+      if (!ExpressionCannotThrowForPlanner(disj[j]) ||
+          !SafeToReduceEvaluationCount(disj[j])) {
+        break;
       }
     }
-    changed |= j > i + 1;
-    kept.push_back(j == i + 1         ? disj[i]
+    changed |= merged_count > 1;
+    kept.push_back(merged_count == 1  ? disj[i]
                    : items.size() > 1 ? InExp(tgt, items)
                                       : Bin(tgt, BO::kEquals, items[0]));
-    i = j;
   }
   return changed ? CombineDisjuncts(kept) : E{};
 }
@@ -2178,6 +2195,104 @@ E R_ExtractYearToDateRange(const E& expr) {
       return {};
   }
 }
+E R_DateTruncToDateRange(const E& expr) {
+  if (ActS() == nullptr) {
+    return {};
+  }
+  const auto& bin = AsBin(expr);
+  BO op = bin.Op();
+  if (op != BO::kEquals && op != BO::kLessThan && op != BO::kLessThanEquals &&
+      op != BO::kGreaterThan && op != BO::kGreaterThanEquals) {
+    return {};
+  }
+  const E* fn_side = nullptr;
+  const E* lit_side = nullptr;
+  if (HasType(bin.Left(), TT::kFunctionCallExp) && IsConst(bin.Right())) {
+    fn_side = &bin.Left();
+    lit_side = &bin.Right();
+  } else if (HasType(bin.Right(), TT::kFunctionCallExp) &&
+             IsConst(bin.Left())) {
+    fn_side = &bin.Right();
+    lit_side = &bin.Left();
+    op = FlipComparison(op);
+  } else {
+    return {};
+  }
+  const auto& fn = AsFn(*fn_side);
+  if (AsciiToLower(fn.FuncName()) != "date_trunc" || fn.Args().size() != 2 ||
+      !fn.Args()[0] || !IsConst(fn.Args()[1])) {
+    return {};
+  }
+  const E& d = fn.Args()[0];
+  const auto dt = ResolveSBType(d, *ActS());
+  if (!dt.has_value() || dt->type != VT::kDate) {
+    return {};
+  }
+  const Value& part_v = CVal(fn.Args()[1]);
+  const Value& dv = CVal(*lit_side);
+  if (part_v.IsNull() || part_v.type != VT::kVarChar || dv.IsNull() ||
+      dv.type != VT::kDate) {
+    return {};
+  }
+  const StatusOr<std::string> fmt = TryFormatDateDays(dv.DateDays());
+  if (!fmt.HasValue() || fmt.Value().size() != 10 || fmt.Value()[4] != '-' ||
+      fmt.Value()[7] != '-') {
+    return {};
+  }
+  const std::string& s = fmt.Value();
+  int year = 0, month = 0, day = 0;
+  try {
+    year = std::stoi(s.substr(0, 4));
+    month = std::stoi(s.substr(5, 2));
+    day = std::stoi(s.substr(8, 2));
+  } catch (...) {
+    return {};
+  }
+  if (year < 1 || year > 9998 || month < 1 || month > 12 || day < 1 ||
+      day > 31) {
+    return {};
+  }
+  const std::string part = AsciiToUpper(part_v.value.varchar_value);
+  int next_year = year, next_month = month;
+  if (part == "YEAR") {
+    if (month != 1 || day != 1) return {};
+    next_year = year + 1;
+    next_month = 1;
+  } else if (part == "QUARTER") {
+    if (day != 1 || (month != 1 && month != 4 && month != 7 && month != 10)) {
+      return {};
+    }
+    next_month = month == 10 ? 1 : month + 3;
+    next_year = month == 10 ? year + 1 : year;
+  } else if (part == "MONTH") {
+    if (day != 1) return {};
+    next_month = month == 12 ? 1 : month + 1;
+    next_year = month == 12 ? year + 1 : year;
+  } else {
+    return {};
+  }
+  auto mk_date = [](int y, int m) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-01", y, m);
+    return Lit(Value::Date(buf));
+  };
+  switch (op) {
+    case BO::kEquals:
+      if (!SafeDup(d)) return {};
+      return Bin(Bin(d, BO::kGreaterThanEquals, mk_date(year, month)), BO::kAnd,
+                 Bin(d, BO::kLessThan, mk_date(next_year, next_month)));
+    case BO::kGreaterThanEquals:
+      return Bin(d, BO::kGreaterThanEquals, mk_date(year, month));
+    case BO::kGreaterThan:
+      return Bin(d, BO::kGreaterThanEquals, mk_date(next_year, next_month));
+    case BO::kLessThan:
+      return Bin(d, BO::kLessThan, mk_date(year, month));
+    case BO::kLessThanEquals:
+      return Bin(d, BO::kLessThan, mk_date(next_year, next_month));
+    default:
+      return {};
+  }
+}
 E R_DetCse(const E& expr) {
   if (HasType(expr, TT::kFunctionCallExp)) {
     const auto& fn = AsFn(expr);
@@ -2581,6 +2696,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
     a1("left_or_substr_prefix_to_like", ab(), R_LeftOrSubstrPrefixToLike);
     a1("extract_year_to_date_range", ab(), R_ExtractYearToDateRange);
+    a1("date_trunc_to_date_range", ab(), R_DateTruncToDateRange);
     a1("deterministic_function_cse", Any(), R_DetCse);
     a1("abs_of_abs", fn(), R_AbsAbs);
     a1("canonicalize_boolean", ab(), R_CanonBool);

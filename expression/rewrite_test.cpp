@@ -4509,6 +4509,45 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
   const Expression str_yr_rw = date_rw.Rewrite(str_yr);
   ASSERT_EQ(str_yr_rw->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(str_yr_rw->AsBinaryExpression().Op(), BinaryOperation::kEquals);
+
+  // DATE_TRUNC(d, 'MONTH') = DATE '2024-12-01' -> d >= '2024-12-01' AND d <
+  // '2025-01-01'.
+  const Expression dt_eq = BinaryExpressionExp(
+      FunctionCallExp("date_trunc",
+                      {col_d, ConstantValueExp(Value(std::string("MONTH")))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value::Date("2024-12-01")));
+  const Expression dt_eq_rw = date_rw.Rewrite(dt_eq);
+  ASSERT_EQ(dt_eq_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(dt_eq_rw->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+  EXPECT_EQ(dt_eq_rw->AsBinaryExpression()
+                .Right()
+                ->AsBinaryExpression()
+                .Right()
+                ->AsConstantValue()
+                .GetValue(),
+            Value::Date("2025-01-01"));
+
+  // Non-adjacent OR equalities on same column merge across safe disjuncts.
+  const Schema ab_schema(
+      "ab", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  ExpressionRewriter ab_rw(ExpressionRuleSet::Default());
+  ab_rw.set_schema(&ab_schema);
+  const Expression col_a = ColumnValueExp(ColumnName("ab", "a"));
+  const Expression col_b = ColumnValueExp(ColumnName("ab", "b"));
+  const Expression non_adj = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(col_a, BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{1}))),
+          BinaryOperation::kOr,
+          BinaryExpressionExp(col_b, BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{2})))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(col_a, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{3}))));
+  const Expression non_adj_rw = ab_rw.Rewrite(non_adj);
+  ASSERT_EQ(non_adj_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(non_adj_rw->AsBinaryExpression().Op(), BinaryOperation::kOr);
+  EXPECT_EQ(non_adj_rw->AsBinaryExpression().Left()->Type(), TypeTag::kInExp);
 }
 
 }  // namespace tinylamb
