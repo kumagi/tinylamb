@@ -1663,17 +1663,10 @@ class
   }
 
   struct MultiDistinctGroupedState {
-    struct DistinctStream {
-      std::vector<size_t> agg_indices;
-      std::unique_ptr<ExternalSorter> sorter;
-      Row head_row;
-      Row head_key;
-      bool has_head{false};
-      bool needs_advance{false};
-    };
     std::vector<std::shared_ptr<AggregateExpression>> stripped_owners;
     std::vector<const AggregateExpression*> table_aggs;
     std::vector<uint8_t> distinct_skip_mask;
+    std::vector<std::vector<size_t>> distinct_agg_indices;
     size_t raw_width{0};
 
     std::unique_ptr<ExternalSorter> non_distinct_sorter;
@@ -1682,7 +1675,13 @@ class
     bool non_distinct_has_head{false};
     bool non_distinct_needs_advance{false};
 
-    std::vector<DistinctStream> distinct_streams;
+    // Single fused tagged ExternalSorter ordered by
+    // (group_keys..., tag_u8, distinct_val) across all distinct children.
+    std::unique_ptr<ExternalSorter> distinct_sorter;
+    Row distinct_head_row;
+    Row distinct_head_key;
+    bool distinct_has_head{false};
+    bool distinct_needs_advance{false};
 
     // Resumable in-progress group state so a transient error in Advance* or
     // TryEmitGroupRow does not drop the group on retry (#39491).
@@ -1690,7 +1689,7 @@ class
     Row active_key;
     std::unique_ptr<PipelineGroupTable> active_table;
     bool non_distinct_done{false};
-    size_t distinct_stream_idx{0};
+    size_t active_distinct_tag{SIZE_MAX};
     bool distinct_have_prev{false};
     Value distinct_prev_val;
     std::optional<Row> pending_finished_row;
@@ -1754,11 +1753,11 @@ class
         "multi-distinct grouped skew row width mismatch");
   }
 
-  Status AdvanceMultiDistinctStream(
-      MultiDistinctGroupedState::DistinctStream* ds) const {
+  Status AdvanceMultiDistinctStream(MultiDistinctGroupedState* st) const {
     return AdvanceSorterHead(
-        &ds->sorter, &ds->head_row, &ds->head_key, &ds->has_head,
-        &ds->needs_advance, group_keys_.size() + 1, /*key_offset=*/0,
+        &st->distinct_sorter, &st->distinct_head_row, &st->distinct_head_key,
+        &st->distinct_has_head, &st->distinct_needs_advance,
+        group_keys_.size() + 2, /*key_offset=*/0,
         /*resize_to_key_offset=*/false,
         "multi-distinct grouped distinct row width mismatch");
   }
@@ -1804,14 +1803,10 @@ class
         if (st->non_distinct_has_head) {
           min_key = &st->non_distinct_head_key;
         }
-        for (const auto& ds : st->distinct_streams) {
-          if (!ds.has_head) {
-            continue;
-          }
-          if (min_key == nullptr ||
-              CompareCanonicalGroupKeys(ds.head_key, *min_key) < 0) {
-            min_key = &ds.head_key;
-          }
+        if (st->distinct_has_head &&
+            (min_key == nullptr ||
+             CompareCanonicalGroupKeys(st->distinct_head_key, *min_key) < 0)) {
+          min_key = &st->distinct_head_key;
         }
         if (min_key == nullptr) {
           multi_distinct_grouped_.reset();
@@ -1826,7 +1821,7 @@ class
         st->active_key = std::move(cur_key);
         st->active_table = std::move(table);
         st->non_distinct_done = false;
-        st->distinct_stream_idx = 0;
+        st->active_distinct_tag = SIZE_MAX;
         st->distinct_have_prev = false;
         st->distinct_prev_val = Value();
         st->pending_finished_row.reset();
@@ -1852,28 +1847,39 @@ class
         RETURN_IF_FAIL(AdvanceMultiDistinctNonDistinct(st));
       }
 
-      while (st->distinct_stream_idx < st->distinct_streams.size()) {
-        auto& ds = st->distinct_streams[st->distinct_stream_idx];
-        while (true) {
-          if ((step_iter++ & 4095U) == 0) {
-            RETURN_IF_FAIL(CheckOocCancel(ctx));
-          }
-          if (ds.needs_advance) {
-            RETURN_IF_FAIL(AdvanceMultiDistinctStream(&ds));
-          }
-          if (!ds.has_head ||
-              CompareCanonicalGroupKeys(ds.head_key, st->active_key) != 0) {
-            break;
-          }
-          RETURN_IF_FAIL(AddDistinctValueIfNew(
-              st->active_table.get(), ds.agg_indices, ds.head_row[gcnt],
-              &st->distinct_have_prev, &st->distinct_prev_val));
-          ds.needs_advance = true;
-          RETURN_IF_FAIL(AdvanceMultiDistinctStream(&ds));
+      while (true) {
+        if ((step_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
         }
-        ++st->distinct_stream_idx;
-        st->distinct_have_prev = false;
-        st->distinct_prev_val = Value();
+        if (st->distinct_needs_advance) {
+          RETURN_IF_FAIL(AdvanceMultiDistinctStream(st));
+        }
+        if (!st->distinct_has_head ||
+            CompareCanonicalGroupKeys(st->distinct_head_key, st->active_key) !=
+                0) {
+          break;
+        }
+        const Value& tag_val = st->distinct_head_row[gcnt];
+        if (tag_val.type != VT::kInt64 || tag_val.AsInt64() < 0) {
+          return StatusError(SC::kCorrupt,
+                             "multi-distinct grouped tag corrupt");
+        }
+        const size_t tag = static_cast<size_t>(tag_val.AsInt64());
+        if (tag >= st->distinct_agg_indices.size()) {
+          return StatusError(SC::kCorrupt,
+                             "multi-distinct grouped tag out of range");
+        }
+        if (tag != st->active_distinct_tag) {
+          st->active_distinct_tag = tag;
+          st->distinct_have_prev = false;
+          st->distinct_prev_val = Value();
+        }
+        RETURN_IF_FAIL(AddDistinctValueIfNew(
+            st->active_table.get(), st->distinct_agg_indices[tag],
+            st->distinct_head_row[gcnt + 1], &st->distinct_have_prev,
+            &st->distinct_prev_val));
+        st->distinct_needs_advance = true;
+        RETURN_IF_FAIL(AdvanceMultiDistinctStream(st));
       }
 
       if (!st->pending_finished_row.has_value()) {
@@ -1959,51 +1965,194 @@ class
     }
 
     if (group_keys_.empty()) {
+      // K10: Single-scan fused tagged dedup over the spilled leaf. Narrow-range
+      // INT64 COUNT(DISTINCT x) children use a grant-charged 8 KiB bitset and
+      // drain into the shared tagged ExternalSorter on range/type/budget miss.
+      constexpr size_t kBitsetBits = 65536;
+      constexpr size_t kBitsetWords = kBitsetBits / 64;
+      constexpr size_t kBitsetBytes = kBitsetWords * sizeof(uint64_t);
+      struct NarrowDistinctBitset {
+        std::vector<uint64_t> words;
+        int64_t base{0};
+        int64_t count{0};
+        bool eligible{false};
+        bool active{false};
+        bool spilled{false};
+      };
+      constexpr size_t kMaxTotalBitsetBytes = 64ULL << 10;
+      const size_t max_bitset_bytes =
+          budget_bytes_ > 0 ? std::min(kMaxTotalBitsetBytes, budget_bytes_ / 2)
+                            : kMaxTotalBitsetBytes;
+
+      std::vector<NarrowDistinctBitset> bitsets(distinct_groups.size());
+      for (size_t d = 0; d < distinct_groups.size(); ++d) {
+        bitsets[d].eligible = std::ranges::all_of(
+            distinct_groups[d].agg_indices,
+            [&](size_t a) { return aggregates_[a]->GetType() == AT::kCount; });
+      }
+      std::optional<QueryMemoryGrant::LocalBatchCache> bitset_charge;
+      if (grant_ != nullptr) {
+        bitset_charge.emplace(grant_, 0);
+      }
+      size_t active_bitset_bytes = 0;
+      auto release_bitset = [&](NarrowDistinctBitset* bs) noexcept {
+        if (!bs->active) return;
+        std::vector<uint64_t>().swap(bs->words);
+        bs->active = false;
+        active_bitset_bytes -= std::min(active_bitset_bytes, kBitsetBytes);
+        if (bitset_charge.has_value()) {
+          bitset_charge->Release(kBitsetBytes);
+        }
+      };
+      const ScopeExit release_all_bitsets([&]() noexcept {
+        for (auto& bs : bitsets) release_bitset(&bs);
+        if (bitset_charge.has_value()) bitset_charge->ReleaseAll();
+      });
+
       auto table =
           std::make_unique<PipelineGroupTable>(&input_schema_, &table_aggs);
-      bool any_row = false;
-      if (non_distinct_count > 0) {
-        size_t nd_iter = 0;
-        RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-            store_, leaf, [&](Row&& raw) -> Status {
-              if ((nd_iter++ & 4095U) == 0) {
-                RETURN_IF_FAIL(CheckOocCancel(ctx));
+      std::unique_ptr<ExternalSorter> distinct_sorter;
+      auto ensure_distinct_sorter = [&]() -> Status {
+        if (distinct_sorter != nullptr) return Status::kSuccess;
+        const size_t sorter_budget =
+            budget_bytes_ > 0
+                ? std::max<size_t>(
+                      4096, budget_bytes_ -
+                                std::min(budget_bytes_, active_bitset_bytes))
+                : 0;
+        ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, s,
+                         MakeLeafSorter(sorter_budget, 0, 2));
+        distinct_sorter = std::move(s);
+        return Status::kSuccess;
+      };
+      auto emit_tagged = [&](size_t tag, Value v) -> Status {
+        RETURN_IF_FAIL(ensure_distinct_sorter());
+        Row tagged;
+        tagged.values_.reserve(2);
+        tagged.values_.push_back(Value(static_cast<int64_t>(tag)));
+        tagged.values_.push_back(std::move(v));
+        return distinct_sorter->AddRow(std::move(tagged));
+      };
+      auto try_insert_bitset = [&](size_t d, const Value& dv,
+                                   bool* inserted_in_bitset) -> Status {
+        *inserted_in_bitset = false;
+        NarrowDistinctBitset& bs = bitsets[d];
+        if (!bs.eligible || bs.spilled) return Status::kSuccess;
+        const bool is_signed_i64 =
+            dv.type == VT::kInt64 && !dv.IsUnsigned() && !dv.IsInterval();
+        if (!bs.active) {
+          if (!is_signed_i64 ||
+              active_bitset_bytes + kBitsetBytes > max_bitset_bytes ||
+              (bitset_charge.has_value() &&
+               !bitset_charge->Reserve(kBitsetBytes))) {
+            bs.spilled = true;
+            return Status::kSuccess;
+          }
+          const int64_t v = dv.AsInt64();
+          constexpr auto kQuarter = static_cast<int64_t>(kBitsetBits / 4);
+          constexpr auto kSpanMinusOne = static_cast<int64_t>(kBitsetBits - 1);
+          if (v >= 0 && std::cmp_less(v, kBitsetBits)) {
+            bs.base = 0;
+          } else if (v >= std::numeric_limits<int64_t>::min() + kQuarter) {
+            bs.base = std::min<int64_t>(
+                v - kQuarter,
+                std::numeric_limits<int64_t>::max() - kSpanMinusOne);
+          } else {
+            bs.base = v;
+          }
+          RETURN_IF_FAIL(RunAllocSafeWithRollback(
+              [&]() -> Status {
+                bs.words.assign(kBitsetWords, 0);
+                bs.active = true;
+                active_bitset_bytes += kBitsetBytes;
+                return Status::kSuccess;
+              },
+              [&]() {
+                if (bitset_charge.has_value()) {
+                  bitset_charge->Release(kBitsetBytes);
+                }
+              }));
+        }
+        if (is_signed_i64) {
+          const int64_t v = dv.AsInt64();
+          if (v >= bs.base) {
+            const uint64_t off =
+                static_cast<uint64_t>(v) - static_cast<uint64_t>(bs.base);
+            if (off < kBitsetBits) {
+              const size_t wi = static_cast<size_t>(off >> 6);
+              const uint64_t mask = uint64_t{1} << (off & 63U);
+              if ((bs.words[wi] & mask) == 0) {
+                bs.words[wi] |= mask;
+                ++bs.count;
               }
-              if (!any_row) {
-                ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(Row{}));
-                (void)gid;
-                any_row = true;
-              }
-              return table->AccumulateExcludingMask(0, raw, distinct_skip_mask);
-            }));
-      }
+              *inserted_in_bitset = true;
+              return Status::kSuccess;
+            }
+          }
+        }
+        // Range or type miss: drain exact set bits into the shared tagged
+        // sorter before releasing the bitset so no value is lost or doubled.
+        for (size_t wi = 0; wi < kBitsetWords; ++wi) {
+          uint64_t w = bs.words[wi];
+          while (w != 0) {
+            const auto bit = static_cast<size_t>(std::countr_zero(w));
+            w &= w - 1;
+            const int64_t val = bs.base + static_cast<int64_t>(wi * 64 + bit);
+            RETURN_IF_FAIL(emit_tagged(d, Value(val)));
+          }
+        }
+        release_bitset(&bs);
+        bs.spilled = true;
+        return Status::kSuccess;
+      };
 
-      for (const DistinctChildGroup& dg : distinct_groups) {
-        ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sorter_ptr,
-                         MakeLeafSorter(budget_bytes_, 0, 1));
-        ExternalSorter& sorter = *sorter_ptr;
-        size_t dg_read_iter = 0;
-        RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-            store_, leaf, [&](Row&& raw) -> Status {
-              if ((dg_read_iter++ & 4095U) == 0) {
-                RETURN_IF_FAIL(CheckOocCancel(ctx));
-              }
-              if (!any_row) {
-                ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(Row{}));
-                (void)gid;
-                any_row = true;
-              }
+      bool any_row = false;
+      size_t read_iter = 0;
+      RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+          store_, leaf, [&](Row&& raw) -> Status {
+            if ((read_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckOocCancel(ctx));
+            }
+            if (!any_row) {
+              ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(Row{}));
+              (void)gid;
+              any_row = true;
+            }
+            if (non_distinct_count > 0) {
+              RETURN_IF_FAIL(
+                  table->AccumulateExcludingMask(0, raw, distinct_skip_mask));
+            }
+            for (size_t d = 0; d < distinct_groups.size(); ++d) {
+              const DistinctChildGroup& dg = distinct_groups[d];
               Value dv;
               RETURN_IF_FAIL(EvalDistinctChild(dg.child, dg.slot, raw.Count(),
                                                input_schema_, raw, &dv));
-              if (dv.IsNull()) {
-                return Status::kSuccess;
+              if (dv.IsNull()) continue;
+              bool inserted = false;
+              RETURN_IF_FAIL(try_insert_bitset(d, dv, &inserted));
+              if (!inserted) {
+                RETURN_IF_FAIL(emit_tagged(d, CanonicalGroupAggValue(dv)));
               }
-              Row single;
-              single.values_.push_back(CanonicalGroupAggValue(dv));
-              return sorter.AddRow(std::move(single));
-            }));
-        RETURN_IF_FAIL(sorter.Finish());
+            }
+            return Status::kSuccess;
+          }));
+
+      for (size_t d = 0; d < distinct_groups.size(); ++d) {
+        if (!bitsets[d].active) continue;
+        for (const size_t idx : distinct_groups[d].agg_indices) {
+          ASSIGN_OR_RETURN(AggAcc*, acc, table->StateFor(0, idx));
+          if (acc->count > INT64_MAX - bitsets[d].count) {
+            return StatusError(SC::kIsInfinity, "aggregate count overflow");
+          }
+          acc->count += bitsets[d].count;
+        }
+        release_bitset(&bitsets[d]);
+      }
+
+      if (distinct_sorter != nullptr) {
+        RETURN_IF_FAIL(distinct_sorter->Finish());
+        bool have_tag = false;
+        size_t cur_tag = 0;
         bool have_prev = false;
         Value prev_val;
         Row sorted_row;
@@ -2012,17 +2161,27 @@ class
           if ((sort_iter++ & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
-          ASSIGN_OR_RETURN(bool, has, sorter.NextRow(&sorted_row));
-          if (!has) {
-            break;
-          }
-          if (sorted_row.Count() == 0) {
+          ASSIGN_OR_RETURN(bool, has, distinct_sorter->NextRow(&sorted_row));
+          if (!has) break;
+          if (sorted_row.Count() != 2 || sorted_row[0].type != VT::kInt64 ||
+              sorted_row[0].AsInt64() < 0) {
             return StatusError(SC::kCorrupt,
-                               "multi-distinct skew spill row empty");
+                               "multi-distinct skew spill row corrupt");
           }
-          RETURN_IF_FAIL(AddDistinctValueIfNew(table.get(), dg.agg_indices,
-                                               sorted_row[0], &have_prev,
-                                               &prev_val));
+          const size_t tag = static_cast<size_t>(sorted_row[0].AsInt64());
+          if (tag >= distinct_groups.size()) {
+            return StatusError(SC::kCorrupt,
+                               "multi-distinct skew spill tag out of range");
+          }
+          if (!have_tag || tag != cur_tag) {
+            cur_tag = tag;
+            have_tag = true;
+            have_prev = false;
+            prev_val = Value();
+          }
+          RETURN_IF_FAIL(AddDistinctValueIfNew(
+              table.get(), distinct_groups[tag].agg_indices, sorted_row[1],
+              &have_prev, &prev_val));
         }
       }
 
@@ -2034,18 +2193,17 @@ class
       return true;
     }
 
-    // Grouped multi-distinct skew leaf: build one ExternalSorter per distinct
-    // child (sorted by group_keys_ + distinct_val) and an optional
-    // non-distinct sorter (sorted by group_keys_), sequentially so run builds
-    // don't compete for memory, then lock-step merge one group at a time.
+    // K10: Grouped multi-distinct skew leaf. Single scan over the spilled leaf
+    // populates at most 2 ExternalSorters: an optional non-distinct sorter
+    // (sorted by group_keys_, keeping raw multiplicity) and ONE fused tagged
+    // distinct sorter ordered by (group_keys..., tag_u8, distinct_val).
     const size_t gcnt = group_keys_.size();
     const size_t max_slot = std::numeric_limits<slot_t>::max();
-    if (gcnt > max_slot) {
+    if (gcnt > max_slot || gcnt + 2 > max_slot) {
       return StatusError(SC::kInvalidArgument,
                          "multi-distinct sort key column index out of range");
     }
-    const size_t num_sorters =
-        distinct_groups.size() + static_cast<size_t>(non_distinct_count > 0);
+    const size_t num_sorters = 1 + static_cast<size_t>(non_distinct_count > 0);
     const size_t per_sorter_budget =
         budget_bytes_ > 0 ? std::max<size_t>(4096, budget_bytes_ / num_sorters)
                           : 0;
@@ -2054,54 +2212,85 @@ class
     state->stripped_owners = std::move(stripped_owners);
     state->table_aggs = std::move(table_aggs);
     state->distinct_skip_mask = std::move(distinct_skip_mask);
-
+    state->distinct_agg_indices.reserve(distinct_groups.size());
+    for (const DistinctChildGroup& dg : distinct_groups) {
+      state->distinct_agg_indices.push_back(dg.agg_indices);
+    }
+    state->raw_width = input_schema_.ColumnCount();
     if (non_distinct_count > 0) {
-      RETURN_IF_FAIL(BuildRawKeyedLeafSorter(
-          ctx, leaf, per_sorter_budget, /*append_distinct=*/false, nullptr,
-          std::nullopt, &state->non_distinct_sorter, &state->raw_width));
+      ASSIGN_OR_RETURN(
+          std::unique_ptr<ExternalSorter>, nd_sorter,
+          MakeLeafSorter(per_sorter_budget, state->raw_width, gcnt));
+      state->non_distinct_sorter = std::move(nd_sorter);
     }
 
-    state->distinct_streams.reserve(distinct_groups.size());
-    for (size_t d = 0; d < distinct_groups.size(); ++d) {
-      const DistinctChildGroup& dg = distinct_groups[d];
-      // When there is no non-distinct sorter, keep NULL distinct values in the
-      // first distinct stream so groups whose distinct inputs are all NULL are
-      // still emitted with COUNT=0 / SUM=NULL / AVG=NULL.
-      const bool preserve_null_groups = (non_distinct_count == 0 && d == 0);
-      ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sorter,
-                       MakeLeafSorter(per_sorter_budget, 0, gcnt + 1));
-      size_t dg_iter = 0;
-      RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-          store_, leaf, [&](Row&& raw) -> Status {
-            if ((dg_iter++ & 4095U) == 0) {
-              RETURN_IF_FAIL(CheckOocCancel(ctx));
+    bool first_row = true;
+    size_t read_iter = 0;
+    RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+        store_, leaf, [&](Row&& raw) -> Status {
+          if ((read_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+          }
+          if (non_distinct_count > 0 && raw.Count() != state->raw_width) {
+            if (!first_row) {
+              return StatusError(SC::kCorrupt,
+                                 "inconsistent raw aggregate spill row width");
             }
+            state->raw_width = raw.Count();
+            ASSIGN_OR_RETURN(
+                std::unique_ptr<ExternalSorter>, nd_sorter,
+                MakeLeafSorter(per_sorter_budget, state->raw_width, gcnt));
+            state->non_distinct_sorter = std::move(nd_sorter);
+          }
+          first_row = false;
+          ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
+          for (size_t d = 0; d < distinct_groups.size(); ++d) {
+            const DistinctChildGroup& dg = distinct_groups[d];
+            // When there is no non-distinct sorter, keep NULL distinct values
+            // in the first distinct stream so groups whose distinct inputs are
+            // all NULL are still emitted with COUNT=0 / SUM=NULL / AVG=NULL.
+            const bool preserve_null_groups =
+                (non_distinct_count == 0 && d == 0);
             Value dv;
             RETURN_IF_FAIL(EvalDistinctChild(dg.child, dg.slot, raw.Count(),
                                              input_schema_, raw, &dv));
             if (dv.IsNull() && !preserve_null_groups) {
-              return Status::kSuccess;
+              continue;
             }
-            ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
-            key.values_.reserve(gcnt + 1);
-            key.values_.push_back(dv.IsNull() ? Value()
-                                              : CanonicalGroupAggValue(dv));
-            return sorter->AddRow(std::move(key));
-          }));
-      RETURN_IF_FAIL(sorter->Finish());
-      state->distinct_streams.push_back(
-          MultiDistinctGroupedState::DistinctStream{
-              .agg_indices = dg.agg_indices,
-              .sorter = std::move(sorter),
-              .head_row = {},
-              .head_key = {},
-          });
+            if (state->distinct_sorter == nullptr) {
+              ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, ds,
+                               MakeLeafSorter(per_sorter_budget, 0, gcnt + 2));
+              state->distinct_sorter = std::move(ds);
+            }
+            Row tagged;
+            tagged.values_.reserve(gcnt + 2);
+            for (const Value& kv : key.values_) {
+              tagged.values_.push_back(kv);
+            }
+            tagged.values_.push_back(Value(static_cast<int64_t>(d)));
+            tagged.values_.push_back(dv.IsNull() ? Value()
+                                                 : CanonicalGroupAggValue(dv));
+            RETURN_IF_FAIL(state->distinct_sorter->AddRow(std::move(tagged)));
+          }
+          if (non_distinct_count > 0) {
+            raw.values_.reserve(raw.Count() + gcnt);
+            for (const Value& kv : key.values_) {
+              raw.values_.push_back(kv);
+            }
+            RETURN_IF_FAIL(state->non_distinct_sorter->AddRow(std::move(raw)));
+          }
+          return Status::kSuccess;
+        }));
+
+    if (state->non_distinct_sorter != nullptr) {
+      RETURN_IF_FAIL(state->non_distinct_sorter->Finish());
+    }
+    if (state->distinct_sorter != nullptr) {
+      RETURN_IF_FAIL(state->distinct_sorter->Finish());
     }
 
     RETURN_IF_FAIL(AdvanceMultiDistinctNonDistinct(state.get()));
-    for (auto& ds : state->distinct_streams) {
-      RETURN_IF_FAIL(AdvanceMultiDistinctStream(&ds));
-    }
+    RETURN_IF_FAIL(AdvanceMultiDistinctStream(state.get()));
     leaves_.DropLeaf(current_leaf);
     multi_distinct_grouped_ = std::move(state);
     return true;
