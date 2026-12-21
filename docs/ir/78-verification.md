@@ -290,7 +290,7 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE、NUMERIC の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 127 ID、325 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
 
-残り 152 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
+残り 152 ID はこの二経路の対象外だが、Wave E.2 では `TileBuiltinRegistry`（非制御 279/279 ID）および `LambProjectionStage::tile_calls`（`cd3c1eb9`）経由で `ProjectOp` の `TinylambCallBuiltinTileWithSpec`（`974ff207`）へ接続済み（`__row_struct`・`__between`・入れ子引数・動的間隔引数・`ParameterSlot` はフェイルクローズ）。個別のインライン化および全型・全照合の AST 差分確認は継続対象とする。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
 
 [CalendarUnitsPreserveNullDefaultsAndErrors と CalendarThirdArgumentRebindsWithoutRecompilation](../../executor/high_ir_test.cpp) は DATE と可変長引数を混ぜた呼出しで、単位の NULL、無効な指定、非選択行、曜日の列読み、同一カーネルでの再束縛を確認する。
 

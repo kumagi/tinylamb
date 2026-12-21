@@ -98,7 +98,7 @@ R3 は先行フィルタを通過した行について、符号付き INT64 列�
 
 集合演算の同じ位置にある符号付き整数の範囲は、UNION で全入力が保証する区間を覆う最小の区間、INTERSECT で既知の区間の共通部分、EXCEPT で左入力の区間を使う。ALL でも同じ規則を使う。UNION は未知の枝があれば保証なしとする。EXCEPT の右側も共通型の決定に参加するので、全入力と出力の値域の一致を確認する。[SameSetDomain](../../executor/detail/high_utils.hpp) は列名と格納制約を外し、整数幅、BOOL、数値の精度、照合、日時、入れ子の型を含めて比較する。UNION ALL の不要列の除去と実行時フィルタの転送でもこの判定を共有する。
 
-`HighProgram::Explain` は命令ごとに現在の版の判定を示す。R3 は全除去を `removed`、一部除去を `partial` とする。除去がないときは、再利用の証明や式キーを得られない条件があれば `unproven`、それ以外は `no_duplicate` とする。R7b（旧 R7、出力タグは互換のため `R7=`）は上限を縮めたソートに `bounded`、有限の要求を止めた命令に `stop(理由)` を付ける。共有による停止は要求を渡せなかった利用側に記録する。未到達のソートに拒否理由を推測して付けない。再編集のたびにこれらの判定を作り直し、実行や次の変換の根拠には使わない。
+`HighProgram::Explain` は命令ごとに現在の版の判定を示す。R3 は全除去を `removed`、一部除去を `partial` とする。除去がないときは、再利用の証明や式キーを得られない条件があれば `unproven`、それ以外は `no_duplicate` とする。R7b（旧 R7、出力タグも `R7b=` に切替済み）は上限を縮めたソートに `bounded`、有限の要求を止めた命令に `stop(理由)` を付ける。共有による停止は要求を渡せなかった利用側に記録する。未到達のソートに拒否理由を推測して付けない。再編集のたびにこれらの判定を作り直し、実行や次の変換の根拠には使わない。
 
 フィルタの重複を除去する際は、列を入力スロットに正規化し、定数の型や文字列のドメインを含む構造で比較する。元のスキーマで評価回数を減らせると証明した式だけを使う。再束縛可能なパラメータ、例外の可能性がある式、非決定的な式、構造を識別できない式からは述語の成立を推論しない。走査ワーカーにフィルタを移した後も、後続の述語を表示文字列で比較して削除しない。
 
@@ -267,7 +267,7 @@ PipelineIR %3 call=%21 stages=2 captures=1
 
 ## 列の依存と寿命
 
-下流の `Slice` が必要とする入力の先頭行数を、行数解析の前に逆向きに伝える。各段で下流の必要件数とその段の LIMIT の小さい方に OFFSET を加える。別名、全出力を安全に省略できる射影、入れ子の `Slice` を通過できる。入力順の UNION ALL は同じ件数をすべての入力に渡す。前の入力が空でも後続の行を過剰に削らないよう、推定行数は差し引かない。列要求と同じく、各入力と出力の列位置・値域が一致するときに限る。重複排除、整列マージ、型変換の境界は越えない。共有入力では全利用辺の要求を合流させる。同じ列順・行順の入力を読む全員から有限の要求が届いたときだけ、最大の要求を上流に渡す。一つでも要求が不明なら有限の要求を渡した利用側に `R7=stop(shared)`（R7b）を記録する。入力自身の LIMIT は引き続き使える。到達した全件ソートを TopN に変更し、既存の TopN なら上限を縮める。ソート自身の OFFSET と各段の `Slice` は残す。共有 CTE、未証明の条件が残るフィルタ、失敗し得る射影、`WITH TIES`、件数の加算が飽和する場合には適用しない。導出した上限を `demand` として表示し、再編集時には元のソート種別と上限に戻してから計算し直す。
+下流の `Slice` が必要とする入力の先頭行数を、行数解析の前に逆向きに伝える。各段で下流の必要件数とその段の LIMIT の小さい方に OFFSET を加える。別名、全出力を安全に省略できる射影、入れ子の `Slice` を通過できる。入力順の UNION ALL は同じ件数をすべての入力に渡す。前の入力が空でも後続の行を過剰に削らないよう、推定行数は差し引かない。列要求と同じく、各入力と出力の列位置・値域が一致するときに限る。重複排除、整列マージ、型変換の境界は越えない。共有入力では全利用辺の要求を合流させる。同じ列順・行順の入力を読む全員から有限の要求が届いたときだけ、最大の要求を上流に渡す。一つでも要求が不明なら有限の要求を渡した利用側に `R7b=stop(shared)` を記録する。入力自身の LIMIT は引き続き使える。到達した全件ソートを TopN に変更し、既存の TopN なら上限を縮める。ソート自身の OFFSET と各段の `Slice` は残す。共有 CTE、未証明の条件が残るフィルタ、失敗し得る射影、`WITH TIES`、件数の加算が飽和する場合には適用しない。導出した上限を `demand` として表示し、再編集時には元のソート種別と上限に戻してから計算し直す。
 
 計算を含む射影では、削られる行で評価されなくなる全出力を検査する。R3 と同じく、元のスキーマで行単位の省略可能性を G4 から取得し、入力への束縛が確認できる式だけを許す。計算内のパラメータの現在値を根拠にしない。射影自体は残し、列の並べ替えと同一視しない。集約の TopN ヒントでは、これに加えて各順序キーが元のグループ列まで直接たどれることを要求する。
 
@@ -381,7 +381,7 @@ EXPLAIN の記録または実行時プロファイルを有効にすると、実
 
 同じ実行のワーカー間で対象行数を累計し、入力形式ごとに閾値に達したら一度だけコンパイルを試みる。生成コードは共有し、入力ポインタ、出力行番号、一時領域は呼び出しごとに束縛する。可変長の一時領域は通常評価と LLVM の両方で実行中のクエリに課金する。生成コードの評価が失敗したら出力を破棄して論理順に再評価し、同じ行の別の条件が偽または NULL なら抑制できる算術エラーを確認する。メモリ上限やキャンセルは抑制しない。
 
-[BytecodeProgram](../../expression/bytecode.cpp) は物理列の長さを PhysicalSize で検証し、計算結果を論理行順で返す。選択があるときはロード命令が参照する列だけを UnifiedVectorFormat から読む。定数はスカラーとして扱い、辞書文字列は入力が存続する間だけスライスから参照する。行評価にも同じ行番号対応を適用する。計算と列参照が混在する射影では、計算列と同じ順番で直接参照列のコードと行位置を集める。
+[BytecodeProgram](../../expression/bytecode.cpp) は物理列の長さを PhysicalSize で検証し、計算結果を論理行順で返す（旧 `BytecodeColumnView` / `BytecodeColumnSink` / `TryEvaluateColumnarBatch` と `EvaluateRow` は `dcd23751` で撤去済み）。選択があるときはロード命令が参照する列だけを UnifiedVectorFormat から読む。定数はスカラーとして扱い、辞書文字列は入力が存続する間だけスライスから参照する。行評価にも同じ行番号対応を適用する。計算と列参照が混在する射影では、計算列と同じ順番で直接参照列のコードと行位置を集める。
 
 [DataChunk::AppendSlice](../../expression/data_chunk.cpp) の開始位置と行数は論理行単位である。順序、重複、NULL、行位置を保ち、部分範囲にはその範囲だけの統計を付ける。退避時もこの処理を使う。選択行のサイズを見積もってからフレームを切り、その範囲だけを連続化する。メモリ見積もりは物理列と選択インデックスの両方を数え、定数や辞書は展開しない。
 
@@ -413,7 +413,7 @@ PartitionState は常駐、分割済み、再読み込み中の三状態を持�
 
 | 演算・状態 | キー形式・ハッシュ | 所有・課金 | Combine / Finalize と公開 | 破棄 |
 |---|---|---|---|---|
-| `OocHashBuildSink`（整数単一キー） | `KeyMode::kInt64` + `JitProbe` / `BuildInt64Parallel` | ワーカー別 `DataChunk` / `PartitionAccount` + `QueryMemoryGrant` | バケット範囲分割の無ロック並列構築、動的フィルタ公開後に `finalized=true` | `OocHashJoinContext` 終了時または spill 移行時 |
+| `OocHashBuildSink`（整数単一キー） | `KeyMode::kInt64` + `LowProbe` / `EmitProbeBatch` / `BuildInt64Parallel` | ワーカー別 `DataChunk` / `PartitionAccount` + `QueryMemoryGrant` | バケット範囲分割の無ロック並列構築、動的フィルタ公開後に `finalized=true` | `OocHashJoinContext` 終了時または spill 移行時 |
 | `OocHashBuildSink`（複合・文字列キー） | `TupleDataCollection` + `ooc::HashTupleKeys`（16-bit salt） | ワーカー別 `TupleDataCollection` + `PartitionAccount` | `BuildTupleJoinIndexFromCollection` でキー列のみ並列ハッシュ・分割バケット鎖構築（全列復元なし） | `build_tuples` / `build_tuple_ptrs` 解放時 |
 | `OocGroupAggSink` | 固定幅の集約状態（≤16列）/ `TupleRowLayout` / 汎用 `Row` | ワーカー別ハッシュ表 + `PartitionAccount` + `QueryMemoryGrant` | グループ ID 解決と状態更新を分離、並列 `Combine` 後に `Finalize` で公開 | `workers_` クリア・spill 退避時 |
 | `OocDistinctSink` | `DistinctFlatIndex` + 予算上限付き int64 前段フィルタ / `RecursivePartitioner` | ワーカー別 `LocalBatchCache` | ワーカー別一意行統合またはパーティション葉セット公開 | `Finalize` の `workers_.clear()` 時 |
@@ -600,7 +600,7 @@ EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立�
 | `lamb_project_jit_batches` | 単独の射影カーネルの呼び出し回数。副問い合わせを短絡する左辺の評価を含む。桁あふれで破棄した分も含む |
 | `lamb_fused_jit_batches` | 融合結果を採用したバッチ数。全行を除外した場合も含む。個別の 2 カウンタには重複計上しない |
 | `lamb_agg_batches` / `lamb_agg_jit_attempts` | 集約引数を SSA で評価した延べバッチ数と、うち LLVM を試した回数。Combine で各ワーカーの数を一度だけ実行サマリに加える |
-| `jit_probe_batches` | 整数キーのハッシュ結合で `JitProbe::FindBatch` が実行した探索窓の数。1 回の上限は 64 行。重複チェーンの続きを返すだけの呼び出しや個別のバケット探索は含めない |
+| `jit_probe_batches` | 整数キーのハッシュ結合でバッチ探索カーネル（`EmitProbeBatch`、旧 `JitProbe::FindBatch` は廃止）が実行した探索窓の数。1 回の上限は 64 行。重複チェーンの続きを返すだけの呼び出しや個別のバケット探索は含めない |
 | `jit_group_agg` | コンパクト集約の更新カーネルの呼び出し回数。通常処理に戻すために完了件数 0 を返した場合も含む。メモリ確保失敗は計上せずエラーを伝える |
 
 [LowProbe と JitGroupAggSpec](../../expression/state_ir.hpp) は、探索に使うキーの配置と ABI、集約スロットごとの演算と入力の扱いを指定する。[CodegenBuilder](../../expression/jit.cpp) はこれらの指定から LLVM IR を直接生成する。配列やアリーナの所有、表の拡張、退避は呼び出し側が担う。
@@ -616,7 +616,7 @@ EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立�
 
 通常評価と CodegenBuilder は同じ結果 ID を読む。出力順と行順が競合する場合、通常評価は最初に失敗した行以降について、出力順にその結果までの命令を再評価し、先の列で発生したエラーを優先する。キャンセルやメモリ不足は直ちに返す。出力 ID 列は JIT キャッシュキーに含め、実行時の入力と定数は先頭の出力記述子に束縛する。
 
-**NUMERIC の束縛と寿命**。NUMERIC は符号付き 128 ビットの係数と小数桁を保持する。入力は平坦な列の配置を [LambScalar::DecimalInput](../../expression/lamb_scalar.hpp)（`(layout, scale)`）でフレームごとに記述し、一様小数桁（`scale <= 9`）の `kDec64` は 8 バイト `int64_t[]`、`kDec128` は 16 バイト `Decimal128Bits[]` を直接借用する。`kNone`（`scale == 0xFF`）は `NestedData()` の `Value[]` を借用し、未確定の全 NULL 列は NULL ビットマップが全行 NULL であることを確認したうえで `nullptr` を渡す。実行フレームのリテラルスロットは、係数上位・下位・小数桁を並べた 3 ワードの先頭を相対位置で指す。LLVM は有効かつ非 NULL の行だけを読み、`kDec64`・`kDec128` 入力とリテラルは関数のエントリブロックに確保したレーン局所の `Numeric128` スタックスロットへ展開して行ごとのアリーナ確保を避け、出力へ脱出するときだけ `TinylambStoreNumeric` で [LambStageArena](../../expression/lamb_stage_arena.hpp) へ複製する。`kNone` 入力と演算結果はアリーナに整列して格納した `Numeric128` の参照を 1 ワードのレーンで渡す。全スロットが `kNone` の記述は既定の空キャッシュキーへ正準化し、パック配置の `(layout, scale)` は JIT キャッシュキーに含める。後続チャンクで `(layout, scale)` が変化した場合（例: `kDec64` → `kDec128` → `kNone` や小数桁の変更）、実行器は一致しないカーネルを呼ばず、対応するバリアントを再検索・再コンパイルする（有界スロットが満杯なら通常評価へフォールバックする）。NUMERIC を含むカーネルはアリーナを要求する。NUMERIC の結果がある場合は行ごとに領域を再利用せず、[StageResult](../../executor/detail/pipeline/pipeline_ops.cpp) が公開前に各値を複製する。確保失敗は SQL のエラー回復を経由せず呼び出し元へ返す。
+**NUMERIC の束縛と寿命**。NUMERIC は符号付き 128 ビットの係数と小数桁を保持する。入力は平坦な列の配置を [LambScalar::DecimalInput](../../expression/lamb_scalar.hpp)（`(layout, scale)`）でフレームごとに記述し、一様小数桁（`scale <= 9`）の `kDec64` は 8 バイト `int64_t[]`、`kDec128` は 16 バイト `Decimal128Bits[]` を直接借用する。`kNone`（`scale == 0xFF`）は `NestedData()` の `Value[]` を借用し、未確定の全 NULL 列は NULL ビットマップが全行 NULL であることを確認したうえで `nullptr` を渡す。実行フレームのリテラルスロットは、係数上位・下位・小数桁を並べた 3 ワードの先頭を相対位置で指す。LLVM は有効かつ非 NULL の行だけを読み、`kDec64`・`kDec128` 入力とリテラルは関数のエントリブロックに確保したレーン局所の `Numeric128` スタックスロットへ展開して行ごとのアリーナ確保を避け、出力へ脱出するときだけ `TinylambStoreNumeric` で [LambStageArena](../../expression/lamb_stage_arena.hpp) へ複製する。`kNone` 入力と演算結果はアリーナに整列して格納した `Numeric128` の参照を 1 ワードのレーンで渡す。全スロットが `kNone` の記述は既定の空キャッシュキーへ正準化し、パック配置の `(layout, scale)` は JIT キャッシュキーに含める。後続チャンクで `(layout, scale)` が変化した場合（例: `kDec64` → `kDec128` → `kNone` や小数桁の変更）、実行器は一致しないカーネルを呼ばず、対応するバリアントを再検索・再コンパイルする（有界スロットが満杯なら通常評価へフォールバックする）。NUMERIC を含むカーネルはアリーナを要求する。NUMERIC の結果がある場合は行ごとに領域を再利用せず、公開前に出力 `ColumnVector` / `LambStageArena` へ各値を複製する（旧 `StageResult` 二重コピー経路は廃止済み）。確保失敗は SQL のエラー回復を経由せず呼び出し元へ返す。
 
 通常評価と LLVM は [EvaluateLambNumeric](../../expression/lamb_numeric.hpp) を介して AST の演算を使う。符号反転、NULL 判定、ABS・SIGN・CEIL・CEILING・FLOOR、四則と比較、DISTINCT 判定、DOUBLE を含まない剰余、INT64・DOUBLE と NUMERIC 間の CAST・SAFE_CAST を扱う。`NULLIF` は左右を順に評価し、等価比較が真のときだけ結果を NULL に置き換える。左辺を返す場合は型、係数、小数桁を保持する。CASE・IF・COALESCE・IFNULL・IFERROR の整数の枝は、結果が NUMERIC なら `kPromoteNumeric` で小数桁 0 に昇格する。明示的な CAST AS NUMERIC は既定の小数桁 9 を使う。`NUMERIC(p)` は小数桁 0、`NUMERIC(p,s)` は指定の小数桁を使う。型名の別名と BIGNUMERIC の実効精度は AST と同じ [ResolveNumericCast](../../expression/cast_expression.cpp) で解決する。`kCast` と `kSafeCast` の NUMERIC 宛ての rhs は [精度と小数桁](../../expression/numeric_cast.hpp) を表す即値で、既定値は 0 とする。命令検証で範囲外・非正準の値を拒否し、JIT キャッシュキーに即値を含める。結果が DOUBLE のときは NUMERIC の枝を DOUBLE に変換する。変換は各枝の評価後に置き、元の短絡条件と子のエラーを保つ。圧縮列からの NUMERIC 直接入力は未対応。
 
@@ -672,7 +672,7 @@ AND・OR を含む式では、旧来の後順連続木制約（`NeedsPostorder`�
 
 ステージに移行していない式では、選択と射影が [BatchExpression::Bytecode](../../executor/detail/batch_expression.cpp) で JIT の生成とバッチ評価を共有する。ワーカー複製時は不変のプログラムだけを共有し、昇格判定とカーネルはワーカーごとに持つ。射影全体の入力レイアウトを確認済みの `ProjectOp` は束縛済みのカーネルも共有できる。選択ベクトルやレイアウト不一致で JIT を適用できない場合はバイトコードで評価する。
 
-上記のステージに移行していない式では、選択と射影が [BatchExpression::Bytecode](../../executor/detail/batch_expression.cpp) で `BytecodeProgram::TryEvaluateBatch` を共有する（旧 `JitBranchlessProgram` および `CodegenBuilder::EmitScalar` は廃止済み）。未移行の式の通常実行には引き続き `BytecodeProgram` と AST を使い、対象外の式と実行時の退避は [式評価契約](../expression_evaluation.md) に従う。
+上記のステージに移行していない式のうち、残余組込み関数（`LambProjectionStage::tile_calls`、`cd3c1eb9`）は `ProjectOp` が `TinylambCallBuiltinTileWithSpec`（`974ff207`）で直接実行する。それ以外の未移行式では [BatchExpression::Bytecode](../../executor/detail/batch_expression.cpp) で `BytecodeProgram::TryEvaluateBatch` を共有し（旧 `JitBranchlessProgram` および `CodegenBuilder::EmitScalar` は廃止済み）、対象外の式と実行時の退避は [式評価契約](../expression_evaluation.md) に従う。
 
 式とステージの JIT は各式の結果型をキャッシュキーに含める。合流で数値型を昇格した後の非 NULL レーンの型と宣言された結果型が一致しない場合、またはバイトコード 1 命令につき最大 3 語を確保する定数プールの添字が 32 ビットに収まると保証できない場合は JIT の適用を見送る。辞書比較でコンパイル結果に保持するパターンは長さと全バイトを区別する。フィルタは `Value::Truthy()` に従い、NULL と浮動小数点の正負のゼロを落とす。NaN と非 NULL の DATE は内部値にかかわらず残す。
 

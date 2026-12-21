@@ -1122,7 +1122,7 @@ LLVM は命令の並べ方、レジスタ割り当て、命令選択、定数の
 1. **ステージ SSA への一本化（`BytecodeProgram` の段階的廃止）。**
    意味の基準、定数畳み込み、差分試験のオラクルは `AST`（`Expression::Evaluate`）に残す。実行用の式表現は `AST` から直接下ろす LambIR のステージ SSA 命令に統一する。JIT しない短命ステージはステージ命令のベクタ単位の通常実行で処理し、JIT 対象ステージは同じ命令列から `CodegenBuilder` で LLVM IR を生成する。全式のカバーと短命クエリの起動・実行速度を確認した段階で、スタック VM の [`BytecodeProgram`](../../expression/bytecode.hpp) を廃止する。
 
-   旧 `JitBranchlessProgram`（および内部の `LowProgram` / `CodegenBuilder::EmitScalar`）は廃止済み。LambIR ステージに下せない残りの式は `BytecodeProgram::TryEvaluateBatch` または AST で評価する。
+   旧 `JitBranchlessProgram`（および内部の `LowProgram` / `CodegenBuilder::EmitScalar`）は廃止済み。残余 152 組込み関数は `LambTileCall` / `StageProgram::OpKind::kCallTile`（`cd3c1eb9`）および `ProjectOp` の `TinylambCallBuiltinTileWithSpec` 実行（`974ff207`）へ接続済みで、未移行の式のみ `BytecodeProgram::TryEvaluateBatch` または AST で評価する。
 2. **組込み関数の 2 層構成（Tier 1 直接生成と Tier 2 `call_builtin`）。**
    [`function_registry.hpp`](../../expression/function_registry.hpp) の全組込みスカラー関数（`ScalarFunctionId`）を次の 2 層で覆う。
    - **Tier 1（直接 LLVM IR 生成）**: 算術（検査付き・マスク付き）、比較、3 値論理、ビット演算、`CASE`、`COALESCE`、`IN`、基本型の `CAST` / `SAFE_CAST`、`ABS` / `GREATEST` / `LEAST`、日付・時刻の基本演算（`EXTRACT` など）、文字列の長さ・等値・前方一致など、SIMD マスク化・レジスタ保持・ループ融合の効果が大きい演算はすべて `CodegenBuilder` で直接 LLVM IR を発行する。

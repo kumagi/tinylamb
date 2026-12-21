@@ -101,7 +101,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 |---|---|---|---|
 | `R4` | `EmptySingletonAndOltpGate` | `R4a`, `R4b` | `lean/TinylambOpt/Execution/DistinctOnTop1.lean` の docstring（`R4a` 相当。Lean 実行可能ホストで `lake build` 時に同期、定理名は不変） |
 | `R6` | `MultiplicityAndSetDemand` | `R6a`, `R6b` | — |
-| `R7` | `BoundAndDynamicFilterPlan` | `R7a`, `R7b`, `R7c`, `R7d` | `HighProgram::Explain`（`executor/detail/high_program.cpp`）は互換のため当面 `R7=bounded` / `R7=stop(...)` を出力し、これは `R7b` を指す（`R7a/c/d` の出力追加時に `R7b=` へ切替）。`lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean` の docstring も `R7b` 相当（定理名は不変） |
+| `R7` | `BoundAndDynamicFilterPlan` | `R7a`, `R7b`, `R7c`, `R7d` | `HighProgram::Explain`（`executor/detail/high_program.cpp`）は `R7b=bounded` / `R7b=stop(...)` を出力する（`dba9aa16` で旧 `R7=` から切替済み）。`lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean` の docstring も `R7b` 相当（定理名は不変） |
 | `R8` | `CrossOperatorSharing` | `R8a`, `R8b`, `R8c`, `R8d` | — |
 | `E2` | `PerOpCheckElimAndOptimisticFp` | `E2a`, `E2b` | — |
 | `E7` | `CaseToLutAndSafeFactor` | `E7a`, `E7b` | — |
@@ -121,7 +121,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `R6a` | 分割 | `SetDemandToSemi` | P1 | 下流が `Set` 需要で右側生存値が不要（または左キーで一意決定）なら `Inner → Semi` に縮約する。 | `DISTINCT` でも右側生存値が異なり得る場合は不可。残余後の全生存値が決まり復元可能な場合に限り、残余述語のエラーを保存する。 |
 | `R6b` | 分割 | `DomainCardinalityNarrow` | P1 | ① ビルド一意（PK または `Finalize` 時 `Guard`）なら結合を `Subset(1:0..1)` へ降格する。② 片側列のみ生存なら一致件数を `Weighted` で後続集約へ運ぶ。 | 重み積と集約の溢れ、外部結合の補完行を検査する。`ExactF64Sum` では `x * w` を `double` で先に丸めず厳密に加算する。 |
 | `R7a` | 分割 | `JoinRuntimeFilterPlan` | P1 | 結合 RF・RPT・退避時 Split-Block Bloom の `rf.build`/`merge`/`apply` を単一計画化する（`Inner`/`Semi`/方向付き `Anti`）。 | 偽陰性ゼロ。未完区画・飽和時は公開を停止する。通常 `Anti` の NULL 行を誤棄却しない。 |
-| `R7b` | 分割 | `LimitAndRankPushdown` | P1 | `LIMIT + OFFSET`（DAG 全読者の最大値）を Sort・`UNION ALL`・Window 順位へ伝播する。現行 `EXPLAIN` の `R7=` は本規則を指す。 | `WITH TIES`・同順位の欠落・エラー隠蔽を禁じる。共有 CTE は全読者が確定した場合のみ。加算の飽和時は適用しない。 |
+| `R7b` | 分割 | `LimitAndRankPushdown` | P1 | `LIMIT + OFFSET`（DAG 全読者の最大値）を Sort・`UNION ALL`・Window 順位へ伝播する。`EXPLAIN` は `R7b=` を出力する（`dba9aa16`）。 | `WITH TIES`・同順位の欠落・エラー隠蔽を禁じる。共有 CTE は全読者が確定した場合のみ。加算の飽和時は適用しない。 |
 | `R7c` | 分割 | `TopNFencePushdown` | P1 | TopN の暫定 K 番目閾値を動的 `rf.apply` としてスキャン・ZoneMap・射影へ送る。 | 照合・`NULLS FIRST/LAST`・同順位を保存する（`WITH TIES` は**棄却条件**を厳密不等号とし、保持条件は非厳密 — 例: `ASC` なら `<= fence` を保持し `> fence` のみ棄却）。先行エラーを隠し得る列には適用しない。 |
 | `R7d` | 分割 | `GroupByLimitStop` | P1 | `ORDER BY`・HAVING のない `GROUP BY ... LIMIT K` で K 群到達後に新規キー受付を停止する。 | 既存 K 群の更新は最後まで継続する。破棄群の集約エラー（`SUM` 溢れ等）が観測され得る場合は不可。`DOUBLE` の有限入力だけでは和の安全を証明できない。 |
 | `R8a` | 分割 | `WindowSortAndBoundShare` | P1 | 複数 Window 間で互換なソートとパーティション境界計算を共有する。 | フレーム（`ROWS`/`RANGE`/`GROUPS`）、`EXCLUDE`、同順位、照合、NULL 順を保存する。 |
@@ -164,7 +164,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `K1b` | 分割 | `KeyBitPackAndOrderNorm` | P3 | 等値キーを `u64`/`u128` へビットパックし、順序キーを `ASC/DESC`・`NULLS FIRST/LAST`・符号・IEEE-754 全順序・接頭辞込みの `memcmp` 可能な正規化列へ詰める。 | NULL・`NaN`・`±0.0`・照合を正規化する。切り詰めた文字列接頭辞には完全比較を残し、元値復元が必要な列を失わない。 |
 | `K2` | 維持 | `LookupStructSpecialize` | P3 | `Single(ng=0)` / `Bitset` / `DenseArray` / `DirectArrayJoin` / `UniqueRef` / `SaltedOpenAddr` / `TwoStageRadix` から探索・集約構造を選ぶ。 | 値域・一意性は `Proven` または公開時 `Guard`。全配置を `QueryMemoryGrant` に計上し、容量超過時は未処理分を失わず拡張・退避する。 |
 | `K3` | 維持 | `AggStateAlgebra` | P3 | G6 と `E6` 後の SSA ID（計算式含む）から Reduce 内で `SUM`/`AVG`/`COUNT`・モーメントの `StateBindings` を共有し、`COUNT(non_null)` を `COUNT(*)` へ簡約する。 | 引数、`FILTER`、`DISTINCT`、順序、NULL、精度、重みを一致させる。`SUM` の `INT64` 範囲検査と `AVG` の 1 回丸めは最終化で独立に行う。 |
-| `K4` | 維持 | `StateLayoutAndSentinel` | P3 | 一律 24 B `JitGroupAggSlot` を廃止し、集約種別ごとの可変狭幅パック配置・単位元初期化・静的型での `tags` 毎行書込除去を行う。 | 空群判定、浮動小数の初値、`±0.0`、`NaN`、更新・結合・退避・復元のレイアウト互換（既存の `tag 5` と `pending` の意味を含む）を保存する。 |
+| `K4` | 維持 | `StateLayoutAndSentinel` | P3 | 一律 24 B `JitGroupAggSlot` を廃止し、集約種別ごとの可変狭幅パック配置（`AggStateLayout`、移行進行中）・単位元初期化・静的型での `tags` 毎行書込除去を行う。 | 空群判定、浮動小数の初値、`±0.0`、`NaN`、更新・結合・退避・復元のレイアウト互換（既存の `tag 5` と `pending` の意味を含む）を保存する。 |
 | `K5a` | 分割 | `HierarchicalIntAccum` | P3 | `SUM(INT64)` のタイル内部分和を G2 値域または `sadd` ガード付き `i64`/`i32` で累積し、タイル末に `Int128` 状態へ 1 回加算する。 | 重み積と全接頭和の非溢れを証明するか、溢れ検出時に未公開タイルを `Int128` で再実行する。末尾だけの拡幅は不可。 |
 | `K5b` | 分割 | `ExactF64RegWindow` | P3 | `SUM`/`AVG(DOUBLE)` で固定指数窓 `[w0, w0+1]`（64-bit 指数幅）の 3-limb `<W x i64>` レジスタ累積器を置き、窓内正規数と `±0.0` を分岐なし累積してタイル末に `ExactF64Sum` へ 1 回反映する。窓外レーンのみ `TryAddBits` へ送る。 | タイル長 `≤ 1,024`（`1024 × 2^52 = 2^62 < INT64_MAX` で溢れ不能）。`kSeen` と `kNonNegativeZero` を別ビットで保持し、`-0.0`・`NaN`・`±Inf`・非正規数をビット厳密に保存する。`fast`/`reassoc`/`contract` 禁止。 |
 | `K6` | 維持 | `WindowKernelSelect` | P3 | 累積・逆更新スライディング・Segment Tree・再集約、および単一巨大区画の並列レンジ評価を選ぶ。 | `ROWS`/`RANGE`/`GROUPS`、同順位、`EXCLUDE` を保存する。特殊値の有無だけを記録する `ExactF64Sum` は個数管理なしに逆更新しない。 |
@@ -247,7 +247,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | Tier | 対象 | パス構成 |
 |:---:|---|---|
 | **C0** | 薄い制御ラッパ（旧 `JitBatchKernel` 等） | JIT せず C++ ループで直接実行する |
-| **A** | `M1` で明示 SIMD 化した融合ステージ、および自動ベクトル化不要の単一行カーネル（例: 単一行 `JitProbe`） | 軽量パス列（`AlwaysInline → SROA → EarlyCSE → InstCombine → SimplifyCFG → LICM → GVN → DSE → ADCE → InstCombine → SimplifyCFG` を候補とし、`LoopVectorize`/`SLPVectorize` を除外。実パス列を記録する） |
+| **A** | `M1` で明示 SIMD 化した融合ステージ、および自動ベクトル化不要の単一行カーネル（例: 単一行 `EmitProbe`、旧 `JitProbe` は廃止） | 軽量パス列（`AlwaysInline → SROA → EarlyCSE → InstCombine → SimplifyCFG → LICM → GVN → DSE → ADCE → InstCombine → SimplifyCFG` を候補とし、`LoopVectorize`/`SLPVectorize` を除外。実パス列を記録する） |
 | **B** | スカラー中心・自動ベクトル化委譲 | `OptimizationLevel::O2` |
 | **D** | 診断・差分試験 | `M2`/`M3`/`M7` の任意属性・メタデータを全除去し、同じ領域から単一レーンで生成＋入口で入出力ポインタ非重複を実測検査する |
 
