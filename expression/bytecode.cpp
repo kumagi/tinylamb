@@ -255,7 +255,7 @@ StatusOr<Value> TryExtractDatePart(const Value& value, uint16_t part) {
   if (value.IsNull()) {
     return Value();
   }
-  if (value.type == VT::kVarChar && !value.IsInterval()) {
+  if (value.type == VT::kVarChar) {
     int64_t fast = 0;
     if (part <= 5 &&
         TryFastExtractIsoTimestampPart(value.AsStringView(), part, &fast)) {
@@ -330,7 +330,7 @@ StatusOr<Value> TryTimestampTrunc(const Value& value, uint16_t mode) {
       if (trunc >= kSqlMinSec && trunc <= kSqlMaxSec) {
         return Value::TryTimestamp(trunc, 0);
       }
-    } else if (value.type == VT::kVarChar && !value.IsInterval()) {
+    } else if (value.type == VT::kVarChar) {
       const std::string_view sv = value.AsStringView();
       int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
       if (TryParseIsoTimestamp19(sv, &y, &mo, &d, &h, &mi, &s)) {
@@ -490,7 +490,7 @@ bool StaticMayBeInterval(  // NOLINT(misc-no-recursion)
         return false;
       }
       const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-      return col.Type() == VT::kInterval || col.IsInterval();
+      return col.Type() == VT::kInterval;
     }
     case TT::kConstantValue: {
       const auto value = TryReadConstantValue(expr);
@@ -781,9 +781,9 @@ bool TryReadStructJsonFlagTruthy(const FunctionCallExpression& call,
 bool TryParseRowInMaskConstInt(const Value& cv, size_t stride,
                                bool is_quoted_text,
                                std::optional<int64_t>* out) {
-  if (cv.IsNull() || (stride == 3 && !is_quoted_text &&
-                      cv.type == VT::kVarChar && cv.Collation() == 0 &&
-                      !cv.IsInterval() && cv.value.varchar_value == "null")) {
+  if (cv.IsNull() ||
+      (stride == 3 && !is_quoted_text && cv.type == VT::kVarChar &&
+       cv.Collation() == 0 && cv.value.varchar_value == "null")) {
     *out = std::nullopt;
     return true;
   }
@@ -1087,7 +1087,7 @@ bool BuildStringSetSpec(const std::vector<Expression>& list,
       spec.has_null = true;
       continue;
     }
-    if (v.type != VT::kVarChar || v.Collation() != 0 || v.IsInterval()) {
+    if (v.type != VT::kVarChar || v.Collation() != 0) {
       return false;
     }
     const std::string_view sv = v.value.varchar_value;
@@ -1931,7 +1931,7 @@ StatusOr<Value> TryEvalInStringSetCanonical(const Value& child,
   if (spec.table.empty()) {
     return spec.has_null ? Value() : Value(false);
   }
-  if (child.type != VT::kVarChar || child.IsInterval()) {
+  if (child.type != VT::kVarChar) {
     return StatusError(SC::kInvalidArgument, "IN string-set operand mismatch");
   }
   if (child.Collation() != 0) {
@@ -2102,8 +2102,7 @@ bool ProgramIsFastInterpretable(const BytecodeProgram& program) {
                }
                if (ins.opcode == Op::kLoadConstant) {
                  const Value& c = program.Constants()[ins.operand];
-                 if (c.IsUnsigned() || c.IsJson() || c.IsInterval() ||
-                     c.IsVector() ||
+                 if (c.IsUnsigned() || c.IsJson() || c.IsVector() ||
                      (c.type == VT::kVarChar && c.Collation() != 0) ||
                      (c.type != VT::kNull && c.type != VT::kInt64 &&
                       c.type != VT::kDouble && c.type != VT::kDate &&
@@ -2163,10 +2162,7 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
           return false;
         }
       }
-      *encoder
-          << value << value.Collation()
-          << static_cast<uint8_t>(expression->AsConstantValue().GetTextDomain())
-          << static_cast<uint8_t>(expression->AsConstantValue().GetCivilKind());
+      *encoder << value << value.Collation();
       return true;
     }
     case TT::kBinaryExp: {
@@ -2830,8 +2826,7 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
         }
         const Value& cv = consts[in.operand];
         if (!cv.IsNull() &&
-            (cv.IsUnsigned() || cv.IsJson() || cv.IsInterval() ||
-             cv.IsVector() ||
+            (cv.IsUnsigned() || cv.IsJson() || cv.IsVector() ||
              (cv.type != VT::kInt64 && cv.type != VT::kDouble &&
               cv.type != VT::kDate &&
               (cv.type != VT::kVarChar || cv.IsCaseInsensitive())))) {
@@ -4233,7 +4228,7 @@ FastSlot FastSlotFromValue(const Value& value, bool* unsupported) noexcept {
     case VT::kDouble:
       return MakeFastDouble(value.value.double_value);
     case VT::kVarChar:
-      if (value.Collation() != 0 || value.IsInterval()) {
+      if (value.Collation() != 0) {
         *unsupported = true;
         return MakeFastNull();
       }
@@ -5172,10 +5167,9 @@ FE BytecodeProgram::TryEvaluateRowFast(const Row& row, Value* out,
 
 namespace {
 
-bool SetTypedSlot(VT t, bool is_unsigned, bool is_interval, size_t idx,
-                  const int64_t* iptr, const int64_t* raw_dptr,
-                  const double* dptr, const std::string_view* sptr,
-                  FastSlot* dst) noexcept {
+bool SetTypedSlot(VT t, bool is_unsigned, size_t idx, const int64_t* iptr,
+                  const int64_t* raw_dptr, const double* dptr,
+                  const std::string_view* sptr, FastSlot* dst) noexcept {
   switch (t) {
     case VT::kInt64:
     case VT::kDate:
@@ -5195,7 +5189,7 @@ bool SetTypedSlot(VT t, bool is_unsigned, bool is_interval, size_t idx,
       *dst = MakeFastDouble(dptr[idx]);
       return true;
     case VT::kVarChar:
-      if (is_interval || sptr == nullptr) {
+      if (sptr == nullptr) {
         return false;
       }
       *dst = MakeFastText(sptr[idx]);
@@ -5222,9 +5216,9 @@ bool LoadColumnarSlot(const BytecodeColumnView& view, size_t r, FastSlot* dst) {
         *dst = MakeFastNull();
         return true;
       }
-      return SetTypedSlot(view.type, view.is_unsigned, view.is_interval, r,
-                          view.ints, view.raw_double_bits, view.doubles,
-                          view.strings, dst);
+      return SetTypedSlot(view.type, view.is_unsigned, r, view.ints,
+                          view.raw_double_bits, view.doubles, view.strings,
+                          dst);
     }
     case Enc::kConstant:
       if (!view.is_uniform) {
@@ -5234,9 +5228,8 @@ bool LoadColumnarSlot(const BytecodeColumnView& view, size_t r, FastSlot* dst) {
         *dst = MakeFastNull();
         return true;
       }
-      return SetTypedSlot(view.type, view.is_unsigned, view.is_interval, 0,
-                          &view.const_int, nullptr, &view.const_double,
-                          &view.const_string, dst);
+      return SetTypedSlot(view.type, view.is_unsigned, 0, &view.const_int,
+                          nullptr, &view.const_double, &view.const_string, dst);
     case Enc::kFrameOfReference:
       if (!view.is_uniform || view.is_unsigned ||
           (view.type != VT::kInt64 && view.type != VT::kDate)) {
@@ -5261,16 +5254,15 @@ bool LoadColumnarSlot(const BytecodeColumnView& view, size_t r, FastSlot* dst) {
         return true;
       }
       if (view.type == VT::kVarChar) {
-        if (view.is_interval || (view.dict_flat_str_offsets == nullptr &&
-                                 view.dict_strings == nullptr)) {
+        if (view.dict_flat_str_offsets == nullptr &&
+            view.dict_strings == nullptr) {
           return false;
         }
         *dst = MakeFastText(view.DictStringAt(code));
         return true;
       }
-      return SetTypedSlot(view.type, view.is_unsigned, view.is_interval, code,
-                          view.dict_ints, nullptr, view.dict_doubles, nullptr,
-                          dst);
+      return SetTypedSlot(view.type, view.is_unsigned, code, view.dict_ints,
+                          nullptr, view.dict_doubles, nullptr, dst);
     }
   }
   return false;
@@ -5317,9 +5309,6 @@ bool DemoteSinkToFallback(BytecodeColumnSink* sink, size_t n, size_t extra,
         }
         Value sv;
         sv.CopyFromStringView((*sink->strings)[k]);
-        if (sink->is_interval) {
-          sv.SetInterval();
-        }
         out.push_back(std::move(sv));
         break;
       }
@@ -5411,8 +5400,7 @@ bool AppendSinkSlotRepeated(BytecodeColumnSink* sink, const FastSlot& slot,
       }
     }
   } else if (slot.type != sink->type ||
-             (sink->is_unsigned && slot.type == VT::kInt64) ||
-             (sink->is_interval && slot.type == VT::kVarChar)) {
+             (sink->is_unsigned && slot.type == VT::kInt64)) {
     if (!DemoteSinkToFallback(sink, *sink_rows, count, demoted)) {
       return false;
     }
@@ -5556,7 +5544,7 @@ std::optional<bool> BytecodeProgram::TryMatchPair(const DataChunk& left,
     }
     // Use the same typed loads as columnar execution. A null string
     // pointer defers string operations and their collation rules.
-    return SetTypedSlot(col.Type(), col.IsUnsigned(), false, row,
+    return SetTypedSlot(col.Type(), col.IsUnsigned(), row,
                         col.IntegerData().data(), nullptr,
                         col.DoubleData().data(), nullptr, dst);
   };
@@ -5617,7 +5605,7 @@ FE BytecodeProgram::TryEvaluateColumnarBatch(
   }
 
   const bool int_sink_ok = sink->is_uniform && sink->ints != nullptr &&
-                           !sink->is_unsigned && !sink->is_interval &&
+                           !sink->is_unsigned &&
                            (sink->type == VT::kInt64 || empty_null_sink);
   if (int_sink_ok && instructions_.size() == 3 &&
       instructions_[2].opcode == Op::kBinaryInt64) {

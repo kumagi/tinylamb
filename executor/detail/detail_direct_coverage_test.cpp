@@ -967,8 +967,7 @@ TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
   EXPECT_FALSE(
       TryExtractSketchQuantilesStatic(Value("deadbeef"), 1).HasValue());
 
-  // ColumnTypeTracker & WindowColTypeSummary treat kInterval as non-uniform
-  // without setting the legacy Column::IsInterval() flag.
+  // ColumnTypeTracker & WindowColTypeSummary treat kInterval as non-uniform.
   std::vector<std::vector<ColumnTypeTracker>> per_worker(1);
   per_worker[0].resize(3);
   per_worker[0][0].Observe(samples[0].lo);
@@ -988,7 +987,6 @@ TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
   std::vector<Column> iv_cols{Column("iv", ValueType::kNull)};
   EXPECT_FALSE(ColumnTypeTracker::FinalizeColumns(iv_worker, iv_cols));
   EXPECT_EQ(iv_cols[0].Type(), ValueType::kInterval);
-  EXPECT_FALSE(iv_cols[0].IsInterval());
 
   WindowColTypeSummary ws;
   ws.Observe(samples[3].lo);
@@ -997,7 +995,6 @@ TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
   ws.ApplyToColumn(&wcol, &all_uniform);
   EXPECT_FALSE(all_uniform);
   EXPECT_EQ(wcol.Type(), ValueType::kInterval);
-  EXPECT_FALSE(wcol.IsInterval());
 }
 
 TEST(DetailDirectCoverageTest, NativeTemporalSortPrefixAndWindowEval) {

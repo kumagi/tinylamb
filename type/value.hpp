@@ -178,26 +178,6 @@ std::optional<ValueType> CanonicalAggregateResultKind(AggregationType type);
 bool IsExtendedAggregate(AggregationType type);
 bool IsTwoInputStatAggregate(AggregationType type);
 
-inline bool ViewContainsSpace(std::string_view s) noexcept {
-  const char* p = s.data();
-  const size_t n = s.size();
-  size_t i = 0;
-  for (; i + 4 <= n; i += 4) {
-    uint32_t chunk = 0;
-    std::memcpy(&chunk, p + i, 4);
-    const uint32_t marked = chunk ^ 0x20202020U;
-    if (((marked - 0x01010101U) & ~marked & 0x80808080U) != 0U) {
-      return true;
-    }
-  }
-  for (; i < n; ++i) {
-    if (p[i] == ' ') {
-      return true;
-    }
-  }
-  return false;
-}
-
 std::string ToString(AggregationType type);
 inline std::ostream& operator<<(std::ostream& o, const AggregationType& at) {
   return o << ToString(at);
@@ -435,9 +415,6 @@ class Value {
         return Numeric128::Compare(value.numeric_value,
                                    rhs.value.numeric_value) == 0;
       case ValueType::kVarChar:
-        if (IsInterval() || rhs.IsInterval()) {
-          break;
-        }
         return value.varchar_value == rhs.value.varchar_value;
       case ValueType::kBytes:
         return IsVector() == rhs.IsVector() &&
@@ -492,8 +469,8 @@ class Value {
   bool operator>(const Value& rhs) const { return rhs.operator<(*this); }
   bool operator<=(const Value& rhs) const {
     if (type == ValueType::kVarChar && rhs.type == ValueType::kVarChar &&
-        (Collation() != 0 || rhs.Collation() != 0) && !IsInterval() &&
-        !rhs.IsInterval() && !IsJson() && !rhs.IsJson()) {
+        (Collation() != 0 || rhs.Collation() != 0) && !IsJson() &&
+        !rhs.IsJson()) {
       return CompareCollatedString(rhs) <= 0;
     }
     return operator<(rhs) || operator==(rhs);
@@ -634,7 +611,8 @@ class Value {
   }
   [[nodiscard]] std::string MoveString();
 
-  // Tag: 0=none, 1='binary', 2='und:ci', 3=UINT64, 4=INTERVAL, 5=JSON/VECTOR.
+  // Tag: 0=none, 1='binary', 2='und:ci', 3=UINT64, 4=INT64 STRUCT BOOL,
+  // 5=JSON/VECTOR.
   [[nodiscard]] uint8_t Collation() const { return collation_; }
   [[nodiscard]] static constexpr bool IsValidTagForType(
       ValueType value_type, uint8_t collation) noexcept {
@@ -650,8 +628,7 @@ class Value {
       case ValueType::kInt64:
         return collation == 3 || collation == 4;
       case ValueType::kVarChar:
-        return collation == 1 || collation == 2 || collation == 4 ||
-               collation == 5;
+        return collation == 1 || collation == 2 || collation == 5;
       case ValueType::kBytes:
         return collation == 5;
       case ValueType::kArray:
@@ -677,14 +654,7 @@ class Value {
   [[nodiscard]] Value WithUnsigned() const {
     return WithTagIf(ValueType::kInt64, 3);
   }
-  [[nodiscard]] bool IsInterval() const {
-    return type == ValueType::kInterval ||
-           (type == ValueType::kVarChar && collation_ == 4);
-  }
-  void SetInterval() { SetTagIf(ValueType::kVarChar, 4); }
-  [[nodiscard]] Value WithInterval() const {
-    return WithTagIf(ValueType::kVarChar, 4);
-  }
+  [[nodiscard]] bool IsInterval() const { return type == ValueType::kInterval; }
   [[nodiscard]] bool IsJson() const {
     return type == ValueType::kVarChar && collation_ == 5;
   }

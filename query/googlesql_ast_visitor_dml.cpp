@@ -464,9 +464,6 @@ struct ColumnTypeInfo {
   bool is_unsigned{false};
   bool is_bool{false};
   uint8_t integer_bits{64};
-  bool is_interval{false};
-  TextDomain text_domain{TextDomain::kUnspecified};
-  CivilKind civil_kind{CivilKind::kNone};
   DeclaredNumericKind numeric_kind{DeclaredNumericKind::kNone};
   uint64_t max_length{0};
   uint16_t vector_dimension{0};
@@ -594,20 +591,17 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
     return ColumnTypeInfo{.type = ValueType::kVarChar};
   }
   using VT = ValueType;
-  using TD = TextDomain;
   using NK = DeclaredNumericKind;
   struct Entry {
     SV name;
     VT type;
     uint8_t bits;
-    uint8_t flags;  // 1=unsigned, 2=bool, 4=interval
-    TD td;
+    uint8_t flags;  // 1=unsigned, 2=bool
     NK nk;
     constexpr Entry(SV n, VT ty, uint8_t b = 64, uint8_t f = 0,
-                    TD d = TD::kUnspecified, NK k = NK::kNone)
-        : name(n), type(ty), bits(b), flags(f), td(d), nk(k) {}
+                    NK k = NK::kNone)
+        : name(n), type(ty), bits(b), flags(f), nk(k) {}
   };
-  constexpr TD kNoTd = TD::kUnspecified;
   static constexpr std::array<Entry, 34> kTypes = {{
       {"bool", VT::kInt64, 64, 2},
       {"boolean", VT::kInt64, 64, 2},
@@ -623,20 +617,20 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
       {"uint32", VT::kInt64, 32, 1},
       {"uint16", VT::kInt64, 16, 1},
       {"uint8", VT::kInt64, 8, 1},
-      {"float", VT::kDouble, 64, 0, kNoTd, NK::kFloat32},
-      {"float32", VT::kDouble, 64, 0, kNoTd, NK::kFloat32},
-      {"real", VT::kDouble, 64, 0, kNoTd, NK::kFloat32},
-      {"numeric", VT::kNumeric, 64, 0, kNoTd, NK::kNumeric},
-      {"decimal", VT::kNumeric, 64, 0, kNoTd, NK::kNumeric},
-      {"bignumeric", VT::kNumeric, 64, 0, kNoTd, NK::kBigNumeric},
-      {"bigdecimal", VT::kNumeric, 64, 0, kNoTd, NK::kBigNumeric},
+      {"float", VT::kDouble, 64, 0, NK::kFloat32},
+      {"float32", VT::kDouble, 64, 0, NK::kFloat32},
+      {"real", VT::kDouble, 64, 0, NK::kFloat32},
+      {"numeric", VT::kNumeric, 64, 0, NK::kNumeric},
+      {"decimal", VT::kNumeric, 64, 0, NK::kNumeric},
+      {"bignumeric", VT::kNumeric, 64, 0, NK::kBigNumeric},
+      {"bigdecimal", VT::kNumeric, 64, 0, NK::kBigNumeric},
       {"double", VT::kDouble},
       {"float64", VT::kDouble},
       {"date", VT::kDate},
       {"interval", VT::kInterval},
-      {"string", VT::kVarChar, 64, 0, TD::kString},
-      {"varchar", VT::kVarChar, 64, 0, TD::kString},
-      {"char", VT::kVarChar, 64, 0, TD::kString},
+      {"string", VT::kVarChar},
+      {"varchar", VT::kVarChar},
+      {"char", VT::kVarChar},
       {"timestamp", VT::kTimestamp},
       {"bytes", VT::kBytes},
       {"vector", VT::kBytes},
@@ -652,8 +646,6 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
             .is_unsigned = (it->flags & 1) != 0,
             .is_bool = (it->flags & 2) != 0,
             .integer_bits = it->bits,
-            .is_interval = (it->flags & 4) != 0,
-            .text_domain = it->td,
             .numeric_kind = it->nk};
   } else if (t == "array" || t.starts_with("array<")) {
     info.type = VT::kArray;
@@ -674,11 +666,8 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
 Column ColumnOfInfo(const string& name, const ColumnTypeInfo& info) {
   Column col(ColumnName("", name), info.type);
   col.SetIntegerBits(info.integer_bits);
-  col.SetInterval(info.is_interval);
   col.SetUnsigned(info.is_unsigned);
   col.SetBool(info.is_bool);
-  col.SetTextDomain(info.text_domain);
-  col.SetCivilKind(info.civil_kind);
   col.SetDeclaredNumericKind(info.numeric_kind);
   col.SetMaxLength(info.max_length);
   if (info.vector_dimension > 0) {
@@ -1657,7 +1646,7 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
       RETURN_IF_FAIL(AttachNestedColumns(*cs, &col, 0));
     }
     if (coll.has_value()) {
-      if (col.Type() != ValueType::kVarChar || col.IsInterval()) {
+      if (col.Type() != ValueType::kVarChar) {
         return AstErr("COLLATE is only supported on STRING columns");
       }
       col.SetCollation(static_cast<uint8_t>(*coll));
@@ -1665,22 +1654,19 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
     if (def_val.has_value()) {
       if (def_val->type == ValueType::kVarChar) {
         const SV raw = def_val->value.varchar_value;
-        if (col.Type() == ValueType::kTimestamp && !def_val->IsInterval() &&
-            !def_val->IsJson()) {
+        if (col.Type() == ValueType::kTimestamp && !def_val->IsJson()) {
           auto parsed = ParseTimestampText(raw);
           if (!parsed) {
             return AstErr("invalid TIMESTAMP DEFAULT for column " + col_name);
           }
           *def_val = Value::Timestamp(*parsed);
-        } else if (col.Type() == ValueType::kDatetime &&
-                   !def_val->IsInterval() && !def_val->IsJson()) {
+        } else if (col.Type() == ValueType::kDatetime && !def_val->IsJson()) {
           auto parsed = ParseDatetimeText(raw);
           if (!parsed) {
             return AstErr("invalid DATETIME DEFAULT for column " + col_name);
           }
           *def_val = Value::Datetime(*parsed);
-        } else if (col.Type() == ValueType::kTime && !def_val->IsInterval() &&
-                   !def_val->IsJson()) {
+        } else if (col.Type() == ValueType::kTime && !def_val->IsJson()) {
           auto parsed = ParseTimeText(raw);
           if (!parsed) {
             return AstErr("invalid TIME DEFAULT for column " + col_name);

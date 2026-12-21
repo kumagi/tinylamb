@@ -105,9 +105,8 @@ class ParameterSlot final : public ConstantValue {
 
   // Optimizer-resident slot. GetValue()/Evaluate() return `initial` until
   // Bind() replaces it. The node stays shared with the plan tree.
-  ParameterSlot(size_t slot_index, const Value& initial,
-                TextDomain domain = TextDomain::kUnspecified)
-      : ConstantValue(initial, domain),
+  ParameterSlot(size_t slot_index, const Value& initial)
+      : ConstantValue(initial),
         slot_index_(slot_index),
         expected_(initial.type),
         use_prepared_values_(false) {}
@@ -410,10 +409,7 @@ inline bool SameQuerySubtrees(  // NOLINT(misc-no-recursion)
       const auto& rc = right->AsConstantValue();
       const Value& lv = lc.GetValue();
       const Value& rv = rc.GetValue();
-      return lc.GetTextDomain() == rc.GetTextDomain() &&
-             lc.GetCivilKind() == rc.GetCivilKind() && lv.type == rv.type &&
-             lv.IsUnsigned() == rv.IsUnsigned() &&
-             lv.IsInterval() == rv.IsInterval() &&
+      return lv.type == rv.type && lv.IsUnsigned() == rv.IsUnsigned() &&
              lv.Collation() == rv.Collation();
     }
     case TypeTag::kColumnValue:
@@ -544,10 +540,6 @@ inline Expression SlotizeLiterals(  // NOLINT(misc-no-recursion)
     case TypeTag::kConstantValue: {
       const auto* existing =
           dynamic_cast<const ParameterSlot*>(expression.get());
-      // DATETIME and TIME are parsed and validated as part of the SQL.
-      // A raw Value slot cannot transport that declaration.
-      if (expression->AsConstantValue().GetCivilKind() != CivilKind::kNone)
-        return fail();
       const Value current = existing != nullptr
                                 ? existing->GetValue()
                                 : expression->AsConstantValue().GetValue();
@@ -563,11 +555,9 @@ inline Expression SlotizeLiterals(  // NOLINT(misc-no-recursion)
             (*slot_cursor)++, current.type,
             std::make_shared<PreparedValues>(std::vector<Value>{}));
       }
-      Expression out = existing != nullptr
-                           ? expression
-                           : std::make_shared<ParameterSlot>(
-                                 *slot_cursor, current,
-                                 expression->AsConstantValue().GetTextDomain());
+      Expression out = existing != nullptr ? expression
+                                           : std::make_shared<ParameterSlot>(
+                                                 *slot_cursor, current);
       if (slots != nullptr) {
         slots->push_back(out);
       }

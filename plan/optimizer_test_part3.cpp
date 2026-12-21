@@ -2733,21 +2733,14 @@ TEST_F(OptimizerTest, P0Section2FingerprintInListDoubleOrderAndTryBuild64) {
     ASSERT_SUCCESS(ctx.PreCommit());
   }
 
-  // 4. Fingerprint separates TextDomain, IsInterval, and LIMIT WITH TIES.
+  // 4. Fingerprint separates column type and LIMIT WITH TIES.
   {
-    Column td_plain("s", ValueType::kVarChar);
-    Column td_ts("s", ValueType::kVarChar);
-    td_ts.SetTextDomain(TextDomain::kTimestamp);
+    Column s_plain("s", ValueType::kVarChar);
     cascades::LogicalExpression e_plain;
     e_plain.operation = cascades::LogicalOperator::kValues;
-    e_plain.output_schema = Schema("s", {td_plain});
-    cascades::LogicalExpression e_ts = e_plain;
-    e_ts.output_schema = Schema("s", {td_ts});
-    EXPECT_NE(e_plain.Fingerprint(), e_ts.Fingerprint());
+    e_plain.output_schema = Schema("s", {s_plain});
 
-    Column iv_plain("s", ValueType::kVarChar);
-    Column iv_col("s", ValueType::kVarChar);
-    iv_col.SetInterval(true);
+    Column iv_col("s", ValueType::kInterval);
     cascades::LogicalExpression e_iv = e_plain;
     e_iv.output_schema = Schema("s", {iv_col});
     EXPECT_NE(e_plain.Fingerprint(), e_iv.Fingerprint());

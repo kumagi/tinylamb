@@ -456,10 +456,7 @@ void ColumnVector::AppendImpl(ValRef&& value) {
   const bool mixed_text = !is_null && value.type == ValueType::kVarChar &&
                           type_ == ValueType::kVarChar && observed_collation_ &&
                           CollationOf(value) != collation_;
-  const bool legacy_interval =
-      !is_null && value.type == ValueType::kVarChar && value.IsInterval();
-  if ((legacy_interval || value.IsVector() || value.IsJson() || mixed_text) &&
-      !heterogeneous_) {
+  if ((value.IsVector() || value.IsJson() || mixed_text) && !heterogeneous_) {
     PromoteToHeterogeneous();
     mixed_collation_ = mixed_text;
   }
@@ -1598,9 +1595,7 @@ void ColumnVector::SetConstant(const Value& value, size_t count) {
     unsigned_ = value.IsUnsigned();
     return;
   }
-  const bool legacy_interval =
-      value.type == ValueType::kVarChar && value.IsInterval();
-  if (legacy_interval || value.IsVector() || value.IsJson()) {
+  if (value.IsVector() || value.IsJson()) {
     Reserve(count);
     for (size_t i = 0; i < count; ++i) {
       Append(value);

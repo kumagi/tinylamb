@@ -154,8 +154,7 @@ StatusOr<Value> CoerceCaseBranch(StatusOr<Value> result, Type result_type) {
     ASSIGN_OR_RETURN(int64_t, days,
                      TryParseDateDays(value.value.varchar_value));
     return Value::DateFromDays(days);
-  } else if (value.type == ValueType::kVarChar && !value.IsInterval() &&
-             !value.IsJson()) {
+  } else if (value.type == ValueType::kVarChar && !value.IsJson()) {
     const TypeTag tag = result_type.GetType();
     if (tag == TypeTag::kTimestamp) {
       return TryCastScalarText(value.value.varchar_value,

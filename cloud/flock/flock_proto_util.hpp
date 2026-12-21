@@ -351,8 +351,7 @@ inline StatusOr<std::vector<proto::TableMeta>> InspectDatabaseMeta(
         meta.add_integer_columns(cn);
       }
       if ((*tc == 'I' && !col.IsUnsigned()) ||
-          (col.Type() == ValueType::kVarChar && col.GetCollation() == 0 &&
-           !col.IsInterval())) {
+          (col.Type() == ValueType::kVarChar && col.GetCollation() == 0)) {
         meta.add_shuffle_key_columns(cn);
       }
     }

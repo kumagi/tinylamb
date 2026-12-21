@@ -4078,7 +4078,7 @@ StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
       for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
         const Column& col = schema.GetColumn(c);
         if (col.Type() == ValueType::kBytes ||
-            (col.Type() == ValueType::kVarChar && !col.IsInterval())) {
+            col.Type() == ValueType::kVarChar) {
           return true;
         }
       }

@@ -409,9 +409,7 @@ bool CollectExprRels(const Expr& e, RelSpan rels,
   return true;
 }
 bool ComparableEq(const Column& a, const Column& b) noexcept {
-  return !a.IsInterval() && !b.IsInterval() && a.Type() == b.Type() &&
-         a.IsUnsigned() == b.IsUnsigned() &&
-         a.GetTextDomain() == b.GetTextDomain() &&
+  return a.Type() == b.Type() && a.IsUnsigned() == b.IsUnsigned() &&
          a.GetCollation() == b.GetCollation() &&
          In(a.Type(), VT::kInt64, VT::kDate, VT::kTimestamp, VT::kDatetime,
             VT::kTime, VT::kDouble, VT::kVarChar);
@@ -1558,7 +1556,7 @@ void AppendHulls(const vector<ExprVec>& all, RelSpan rels, auto&& push) {
       continue;
     }
     const Column& col = rels[m->ref.rel].GetCol(m->ref.slot);
-    if (!col.IsUnsigned() && !col.IsInterval() &&
+    if (!col.IsUnsigned() &&
         In(col.Type(), VT::kInt64, VT::kDouble, VT::kDate, VT::kTimestamp,
            VT::kDatetime, VT::kTime) &&
         rg::find(cands, m->ref) == cands.end()) {
@@ -2059,15 +2057,12 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& ctes, Txn& ctx,
   }
   const auto key_compatible = [](const Column& a, const Column& b) {
     if (a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
-        a.IsBool() != b.IsBool() || a.IsInterval() || b.IsInterval() ||
-        a.IsVector() || b.IsVector() ||
-        a.GetTextDomain() != b.GetTextDomain() ||
+        a.IsBool() != b.IsBool() || a.IsVector() || b.IsVector() ||
         a.GetCollation() != b.GetCollation()) {
       return false;
     }
     if (a.Type() == VT::kVarChar &&
-        (static_cast<Collation>(a.GetCollation()) != Collation::kNone ||
-         a.GetTextDomain() == TextDomain::kTimestamp)) {
+        static_cast<Collation>(a.GetCollation()) != Collation::kNone) {
       return false;
     }
     return In(a.Type(), VT::kInt64, VT::kDouble, VT::kNumeric, VT::kDate,

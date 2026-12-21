@@ -261,7 +261,6 @@ bool SkipScanDistinctPlan::IsOrderedBy(const Exprs& expressions,
           : nullptr;
   const bool enum_risk =
       k0 != nullptr && HasComplianceEnumRanks() && k0->Type() == VT::kVarChar &&
-      !k0->IsInterval() &&
       k0->GetCollation() != static_cast<uint8_t>(Collation::kCaseInsensitive) &&
       index_.sc_.KeyCollation(0) != Collation::kCaseInsensitive;
   const auto* s0 = stats_.Columns() > 0 ? &stats_.Column(0) : nullptr;

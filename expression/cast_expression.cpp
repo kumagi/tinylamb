@@ -962,7 +962,7 @@ SOV CastToVector(const Value& val, SV upper) {
     RETURN_IF_FAIL(EncodeVectorPayload(floats, &payload));
     return Value::VectorFromPayload(payload);
   }
-  if (val.type == VT::kVarChar && !val.IsInterval()) {
+  if (val.type == VT::kVarChar) {
     std::string payload;
     RETURN_IF_FAIL(ParseVectorText(val.value.varchar_value, dim, &payload));
     return Value::VectorFromPayload(payload);
@@ -1367,9 +1367,6 @@ SOV CastToTemporal(const Value& val, VT target, SV upper) {
     return val;
   }
   if (val.type == VT::kVarChar) {
-    if (val.IsInterval()) {
-      return Inv("unsupported cast to " + std::string(label));
-    }
     return CastCivilTime(val.value.varchar_value, label);
   }
   const auto civil_from_date = [&](const Value& d) -> StatusOr<CivilTime> {
@@ -1592,8 +1589,7 @@ SOV TryCastValueCore(const Value& val, const std::string& type_name,
       case VT::kNumeric: {
         ASSIGN_OR_RETURN(NumericCastSpec, spec, ResolveNumericCast(upper));
         if (val.type != VT::kNumeric && val.type != VT::kInt64 &&
-            val.type != VT::kDouble &&
-            (val.type != VT::kVarChar || val.IsInterval()))
+            val.type != VT::kDouble && val.type != VT::kVarChar)
           return Inv("unsupported cast to " + type_name);
         return CastToNumeric(val, spec);
       }
@@ -1604,8 +1600,7 @@ SOV TryCastValueCore(const Value& val, const std::string& type_name,
       case VT::kBytes: {
         std::optional<uint64_t> max_len;
         RETURN_IF_FAIL(ParseLengthParam(upper, &max_len));
-        if ((val.type != VT::kBytes && val.type != VT::kVarChar) ||
-            val.IsInterval()) {
+        if (val.type != VT::kBytes && val.type != VT::kVarChar) {
           break;
         }
         Value out = val.type == VT::kBytes
@@ -1741,7 +1736,7 @@ SOV CastToNumeric(const Value& val, NumericCastSpec spec) try {
               : Numeric128::TryFromInt64(val.value.int_value, p, s);
   } else if (val.type == VT::kDouble) {
     num = Numeric128::FromDouble(val.value.double_value, p, s);
-  } else if (val.type == VT::kVarChar && !val.IsInterval()) {
+  } else if (val.type == VT::kVarChar) {
     num = Numeric128::Parse(val.value.varchar_value, p, s);
   }
   RETURN_IF_FAIL(num.GetStatus());

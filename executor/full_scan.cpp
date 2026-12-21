@@ -51,8 +51,7 @@ bool CanDecodeTypedScan(const Schema& schema,
                         const std::optional<std::vector<slot_t>>& projection) {
   const auto supported = [](const Column& column) {
     const ValueType type = column.Type();
-    return !column.IsInterval() && !column.IsVector() &&
-           column.GetCollation() == 0 &&
+    return !column.IsVector() && column.GetCollation() == 0 &&
            (type == ValueType::kInt64 || type == ValueType::kDate ||
             type == ValueType::kDouble || type == ValueType::kVarChar ||
             type == ValueType::kBytes);

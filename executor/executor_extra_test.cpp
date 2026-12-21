@@ -1618,7 +1618,8 @@ TEST(PipelineLoweringExtraTest, LimitPlanClearsScanOrigin) {
   db->DeleteAll();
 }
 
-TEST(ExecutorExtraTest, SelectionSimdStringHandlesTimestampTextSemantics) {
+TEST(ExecutorExtraTest,
+     SelectionSimdStringComparesTimestampShapedTextByByteOrder) {
   const Schema schema("t", {Column("a", ValueType::kVarChar),
                             Column("b", ValueType::kVarChar)});
   const std::vector<Row> rows{
@@ -1779,12 +1780,12 @@ TEST(ExecNativeTemporalTest, ConstantValuesSelectionAndProjection) {
   const Value tm_max = Value::TimeFromNanos(kTimeMaxNanos);
   const Value iv_neg = Value::Interval({-2, 5, -123});
   const Value iv_pos = Value::Interval({1, -3, 456});
-  const Value iv_legacy = Value("0-0 1 0:0:0").WithInterval();
+  const Value iv_text("0-0 1 0:0:0");
 
   const std::vector<Row> rows{
-      Row({ts_pre, dt_pre, tm_min, tm_mid, iv_neg, iv_legacy}),
-      Row({ts_zero, dt_hi, tm_mid, tm_mid, iv_pos, iv_legacy}),
-      Row({ts_one, dt_hi, tm_max, tm_min, iv_pos, iv_legacy}),
+      Row({ts_pre, dt_pre, tm_min, tm_mid, iv_neg, iv_text}),
+      Row({ts_zero, dt_hi, tm_mid, tm_mid, iv_pos, iv_text}),
+      Row({ts_one, dt_hi, tm_max, tm_min, iv_pos, iv_text}),
       Row({Value(), Value(), Value(), tm_mid, Value(), Value()}),
   };
 
@@ -1798,7 +1799,7 @@ TEST(ExecNativeTemporalTest, ConstantValuesSelectionAndProjection) {
   EXPECT_FALSE(const_chunk.ColumnAt(4).IsHeterogeneous());
   EXPECT_TRUE(const_chunk.RowAt(0)[4].IsInterval());
   EXPECT_EQ(const_chunk.RowAt(0)[5].type, ValueType::kVarChar);
-  EXPECT_TRUE(const_chunk.RowAt(0)[5].IsInterval());
+  EXPECT_EQ(const_chunk.RowAt(0)[5], iv_text);
 
   DataChunk val_chunk;
   ValuesExecutor val_exec(rows);
@@ -1806,15 +1807,13 @@ TEST(ExecNativeTemporalTest, ConstantValuesSelectionAndProjection) {
   EXPECT_EQ(val_chunk.ColumnAt(4).Type(), ValueType::kInterval);
   EXPECT_FALSE(val_chunk.ColumnAt(4).IsHeterogeneous());
   EXPECT_EQ(val_chunk.RowAt(0)[5].type, ValueType::kVarChar);
-  EXPECT_TRUE(val_chunk.RowAt(0)[5].IsInterval());
+  EXPECT_EQ(val_chunk.RowAt(0)[5], iv_text);
 
-  Column legacy_col("iv_leg", ValueType::kVarChar);
-  legacy_col.SetInterval(true);
   const Schema schema(
-      "nt",
-      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
-       Column("t1", ValueType::kTime), Column("t2", ValueType::kTime),
-       Column("iv", ValueType::kInterval), legacy_col});
+      "nt", {Column("ts", ValueType::kTimestamp),
+             Column("dt", ValueType::kDatetime), Column("t1", ValueType::kTime),
+             Column("t2", ValueType::kTime), Column("iv", ValueType::kInterval),
+             Column("iv_text", ValueType::kVarChar)});
 
   Selection sel_time_const(
       BinaryExpressionExp(ColumnValueExp("t1"),
@@ -1892,13 +1891,13 @@ TEST(ExecNativeTemporalTest, ForeignKeyScansLookupJoinAndDml) {
   const Value tm2 = Value::TimeFromNanos(kTimeMaxNanos);
   const Value iv0 = Value::Interval({-1, 2, -3});
   const Value iv1 = Value::Interval({0, 1, 0});
-  const Value iv_leg = Value("0-0 1 0:0:0").WithInterval();
+  const Value iv_text("0-0 1 0:0:0");
 
   const std::unordered_set<std::string> fk_keys{
-      ForeignKeyString(ts0),   ForeignKeyString(ts1), ForeignKeyString(dt0),
-      ForeignKeyString(dt1),   ForeignKeyString(tm0), ForeignKeyString(tm1),
-      ForeignKeyString(tm2),   ForeignKeyString(iv0), ForeignKeyString(iv1),
-      ForeignKeyString(iv_leg)};
+      ForeignKeyString(ts0),    ForeignKeyString(ts1), ForeignKeyString(dt0),
+      ForeignKeyString(dt1),    ForeignKeyString(tm0), ForeignKeyString(tm1),
+      ForeignKeyString(tm2),    ForeignKeyString(iv0), ForeignKeyString(iv1),
+      ForeignKeyString(iv_text)};
   EXPECT_EQ(fk_keys.size(), 10U);
 
   const std::string db_name = "exec_nt_" + RandomString();
@@ -1912,8 +1911,6 @@ TEST(ExecNativeTemporalTest, ForeignKeyScansLookupJoinAndDml) {
   {
     TransactionContext setup = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(setup, t_schema));
-    // Keep table-stored kInterval cells NULL here so this test passes
-    // standalone before B.2b-1 updates table/table.cpp's IsInterval() check.
     ASSERT_SUCCESS(
         tbl.Insert(setup.txn_, Row({Value(int64_t{1}), ts0, dt0, tm0, Value()}))
             .GetStatus());
@@ -1979,11 +1976,11 @@ TEST(ExecNativeTemporalTest, ForeignKeyScansLookupJoinAndDml) {
   ASSERT_SUCCESS(fk_iv.IncrementKey(iv0));
   ASSERT_SUCCESS(fk_iv.IncrementKey(iv1));
   ASSIGN_OR_ASSERT_FAIL(bool, has_iv0, fk_iv.Contains(iv0));
-  ASSIGN_OR_ASSERT_FAIL(bool, has_iv_leg, fk_iv.Contains(iv_leg));
+  ASSIGN_OR_ASSERT_FAIL(bool, has_iv_text, fk_iv.Contains(iv_text));
   ASSIGN_OR_ASSERT_FAIL(bool, has_iv_miss,
                         fk_iv.Contains(Value::Interval({9, 0, 0})));
   EXPECT_TRUE(has_iv0);
-  EXPECT_FALSE(has_iv_leg);
+  EXPECT_FALSE(has_iv_text);
   EXPECT_FALSE(has_iv_miss);
   ASSERT_SUCCESS(fk_iv.DecrementKey(iv0));
   ASSIGN_OR_ASSERT_FAIL(bool, has_iv0_after, fk_iv.Contains(iv0));

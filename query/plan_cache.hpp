@@ -122,8 +122,8 @@ inline Expression CloneWithPreparedValues(  // NOLINT(misc-no-recursion)
       // SELECT lowering also reads ConstantValue::GetValue() when compiling
       // operators. Bind a private literal while preserving the slot identity.
       if (bind_literal)
-        return std::make_shared<ParameterSlot>(
-            slot->Index(), values->at(slot->Index()), slot->GetTextDomain());
+        return std::make_shared<ParameterSlot>(slot->Index(),
+                                               values->at(slot->Index()));
       return slot->Rebind(values);
     }
     case TypeTag::kColumnValue:
@@ -538,8 +538,8 @@ namespace plan_cache_detail {
     const Value& a = fill[i];
     const Value& b = in[i];
     if (a.type != b.type || a.IsUnsigned() != b.IsUnsigned() ||
-        a.IsInterval() != b.IsInterval() || a.IsJson() != b.IsJson() ||
-        a.IsVector() != b.IsVector() || a.Collation() != b.Collation()) {
+        a.IsJson() != b.IsJson() || a.IsVector() != b.IsVector() ||
+        a.Collation() != b.Collation()) {
       return false;
     }
     if (a.type == ValueType::kDouble) {
@@ -559,12 +559,6 @@ namespace plan_cache_detail {
     if (a.type == ValueType::kNumeric &&
         a.value.numeric_value.Scale() != b.value.numeric_value.Scale()) {
       return false;
-    }
-    if (a.type == ValueType::kVarChar && a.IsInterval()) {
-      if (a.value.varchar_value != b.value.varchar_value) {
-        return false;
-      }
-      continue;
     }
     if (a != b) {
       return false;

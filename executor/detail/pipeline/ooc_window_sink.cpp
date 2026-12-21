@@ -1548,7 +1548,7 @@ class StreamingWindowAggState {
       // Only a sealed partition checked by CanSubtract reaches this case.
       // Widen before subtracting so that INT64_MIN never needs negation.
       if (s_.any_double || s_.any_numeric || s_.sum_is_uint64 ||
-          v.type != VT::kInt64 || v.IsUnsigned() || v.IsInterval())
+          v.type != VT::kInt64 || v.IsUnsigned())
         return Status::kCorrupt;
       s_.int_sum -= static_cast<platform::Int128>(v.value.int_value);
       return Status::kSuccess;
@@ -1988,7 +1988,7 @@ class SlidingMinMax {
     case VT::kInt64:
       return value.IsUnsigned() ? "UINT64" : "INT64";
     case VT::kVarChar:
-      return value.IsInterval() ? "INTERVAL" : "STRING";
+      return "STRING";
     case VT::kArray:
       return "ARRAY<" + value.ArrayElementSqlType() + ">";
     default:
@@ -3203,7 +3203,7 @@ class SkewCallStream {
     const auto type = column.Type();
     if ((type != VT::kInt64 &&
          !(extrema && (type == VT::kDate || type == VT::kTime))) ||
-        column.IsUnsigned() || column.IsInterval() || column.IsBool())
+        column.IsUnsigned() || column.IsBool())
       return false;
 
     // The validation scan closes before an optional peer cursor opens.
@@ -3241,8 +3241,7 @@ class SkewCallStream {
         return value.GetStatus();
       }
       const auto& v = value.Value();
-      if (!v.IsNull() && (v.type != type || v.IsUnsigned() || v.IsInterval()))
-        return false;
+      if (!v.IsNull() && (v.type != type || v.IsUnsigned())) return false;
       if (tree) RETURN_IF_FAIL(tree->Add(v));
     }
     if (tree) {
@@ -3545,7 +3544,7 @@ class SkewCallStream {
         return Status::kSuccess;
       }
       std::optional<double> parsed;
-      if (v.type == VT::kVarChar && !v.IsInterval()) {
+      if (v.type == VT::kVarChar) {
         double candidate = 0.0;
         if (ParseStrictDouble(v.AsStringView(), &candidate)) {
           parsed = candidate;

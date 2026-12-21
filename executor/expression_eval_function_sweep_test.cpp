@@ -44,6 +44,7 @@
 #include "expression/interval_expression.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -748,7 +749,8 @@ TEST_F(RelationalFunctionSweepTest,
       {"microsecond", 123456},
       {"nanosecond", 123456789}};
   for (const auto& [part, expected] : interval_parts) {
-    const Value interval = Value("1-2 3 4:5:6.123456789").WithInterval();
+    const Value interval =
+        Value::Interval(IntervalValue::Parse("1-2 3 4:5:6.123456789"));
     EXPECT_EQ(Evaluate("extract_" + part, {interval}),
               std::make_optional(Value(expected)))
         << part;

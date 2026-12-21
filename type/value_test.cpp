@@ -294,9 +294,11 @@ TEST(ValueTest, CollationSetterRejectsUnknownTags) {
   EXPECT_FALSE(value.SetCollation(3));
   EXPECT_EQ(value.Collation(), 2);
   EXPECT_FALSE(value.IsUnsigned());
-  EXPECT_TRUE(value.SetCollation(4));
-  EXPECT_EQ(value.Collation(), 4);
-  EXPECT_FALSE(value.IsUnsigned());
+  // Tag 4 is the INT64 STRUCT-BOOL marker; the retired VARCHAR INTERVAL tag
+  // is rejected.
+  EXPECT_FALSE(value.SetCollation(4));
+  EXPECT_EQ(value.Collation(), 2);
+  EXPECT_FALSE(value.IsInterval());
   EXPECT_TRUE(value.SetCollation(5));
   EXPECT_EQ(value.Collation(), 5);
   EXPECT_FALSE(value.IsVector());
@@ -473,8 +475,9 @@ TEST(ValueTest, StringHashChecksBorrowedSlicesAndRetainedMutableReferences) {
   EXPECT_EQ(hash(mutable_value), hash(Value("delta")));
   text[0] = 'f';
   EXPECT_EQ(hash(mutable_value), hash(Value("felta")));
-  const Value interval = Value("1-0 0 0:0:0").WithInterval();
-  const Value same_interval = Value("01-00 0 00:00:00").WithInterval();
+  const Value interval = Value::Interval(IntervalValue::Parse("1-0 0 0:0:0"));
+  const Value same_interval =
+      Value::Interval(IntervalValue::Parse("01-00 0 00:00:00"));
   EXPECT_EQ(interval, same_interval);
   EXPECT_EQ(hash(interval), hash(same_interval));
 }
@@ -1258,18 +1261,17 @@ TEST(ValueAuditTest, IntervalShapedStringsKeepByteOrderingAndIdentity) {
   EXPECT_GT(CompareForOrderBy(two, ten), 0);
   EXPECT_GT(two.EncodeMemcomparableFormat(), ten.EncodeMemcomparableFormat());
   EXPECT_NE(Value("1-0 0 0:0:0"), Value("01-00 0 00:00:00"));
-  const Value typed_two = two.WithInterval(), typed_ten = ten.WithInterval();
-  EXPECT_LT(typed_two, typed_ten);
-  EXPECT_LT(CompareForOrderBy(typed_two, typed_ten), 0);
-  EXPECT_LT(typed_two.EncodeMemcomparableFormat(),
-            typed_ten.EncodeMemcomparableFormat());
-  EXPECT_NE(typed_two, two);
   const Value native_two = Value::Interval({24, 0, 0});
   const Value native_ten = Value::Interval({120, 0, 0});
+  EXPECT_LT(native_two, native_ten);
+  EXPECT_LT(CompareForOrderBy(native_two, native_ten), 0);
+  EXPECT_LT(native_two.EncodeMemcomparableFormat(),
+            native_ten.EncodeMemcomparableFormat());
+  EXPECT_NE(native_two, two);
   const std::vector<std::pair<Value, Value>> round_trips = {
-      {typed_two, native_two},
-      {typed_ten, native_ten},
-      {Value::Array({typed_two, typed_ten}, "INTERVAL"),
+      {native_two, native_two},
+      {native_ten, native_ten},
+      {Value::Array({native_two, native_ten}, "INTERVAL"),
        Value::Array({native_two, native_ten}, "INTERVAL")},
   };
   for (const auto& [original, expected_memcmp] : round_trips) {
@@ -1923,7 +1925,7 @@ TEST(TypeTest, Serialize_TypeTag_RoundTripsThroughDecoder) {
 }
 
 TEST(ValueTest,
-     Comparison_WithIntervalLikeAndGenericStrings_OrdersLexicographically) {
+     Comparison_IntervalShapedAndGenericStrings_OrdersLexicographically) {
   Value iv1("1-2 3 4:5:6");
   Value iv2("2-0 0 0:0:0");
   Value s1("foo-bar");
@@ -2125,8 +2127,8 @@ TEST(ValueTest, HyphenatedWordsAreNotIntervalKeys) {
   const std::unordered_set<Value> distinct{cyrillic_left, cyrillic_right};
   EXPECT_EQ(distinct.size(), 2);
   EXPECT_NE(Value("0-12 0 0:0:0"), Value("1-0 0 0:0:0"));
-  EXPECT_EQ(Value("0-12 0 0:0:0").WithInterval(),
-            Value("1-0 0 0:0:0").WithInterval());
+  EXPECT_EQ(Value::Interval(IntervalValue::Parse("0-12 0 0:0:0")),
+            Value::Interval(IntervalValue::Parse("1-0 0 0:0:0")));
 }
 
 // T3269: operator> is the verbatim mirror of the forward operator< (inline
@@ -2139,8 +2141,9 @@ TEST(ValueTest, GreaterIsMirrorOfLessAcrossDomains) {
       {Value("a"), Value("b"), Value(std::string(400, 'a')),
        Value(std::string(400, 'b'))},
       {Value(1.5), Value(-2.25), Value(0.0)},
-      {Value("1-0 0 0:0:0").WithInterval(), Value("0 0 2:0:0").WithInterval(),
-       Value("0-12 0 0:0:0").WithInterval()},
+      {Value::Interval(IntervalValue::Parse("1-0 0 0:0:0")),
+       Value::Interval(IntervalValue::Parse("0 0 2:0:0")),
+       Value::Interval(IntervalValue::Parse("0-12 0 0:0:0"))},
       {Value::Array({Value(int64_t{1})}, "INT64"),
        Value::Array({Value(int64_t{2})}, "INT64")}};
   for (const auto& group : groups) {
@@ -2154,8 +2157,8 @@ TEST(ValueTest, GreaterIsMirrorOfLessAcrossDomains) {
   }
   // Interval ordering stays semantic (1 year beats 2 hours) through the
   // mirrored path, and long plain VARCHARs compare byte-wise inline.
-  EXPECT_TRUE(Value("1-0 0 0:0:0").WithInterval() >
-              Value("0 0 2:0:0").WithInterval());
+  EXPECT_TRUE(Value::Interval(IntervalValue::Parse("1-0 0 0:0:0")) >
+              Value::Interval(IntervalValue::Parse("0 0 2:0:0")));
   EXPECT_TRUE(Value(std::string(400, 'b')) > Value(std::string(400, 'a')));
 }
 
@@ -2298,8 +2301,7 @@ TEST(ValueTest, BytesTypeRoundTripOrderingAndMemcomparable) {
   // Tag must not collide with UINT64 (6) or INTERVAL (7).
   Value u64(int64_t{1});
   u64.SetUnsigned();
-  Value iv("1-0 0 0:0:0");
-  iv.SetInterval();
+  const Value iv = Value::Interval({12, 0, 0});
   EXPECT_NE(enc_b[0], u64.EncodeMemcomparableFormat()[0]);
   EXPECT_NE(enc_b[0], iv.EncodeMemcomparableFormat()[0]);
 }
@@ -2747,28 +2749,33 @@ TEST(ValueTest, NumericCrossTypeEqualityIsTransitiveAndHashConsistent) {
                Value(std::numeric_limits<double>::infinity()));
 }
 
-TEST(ValueTest, SetIntervalIgnoresNonVarCharTypes) {
-  Value u_val = Value(int64_t{42}).WithUnsigned();
-  u_val.SetInterval();
-  EXPECT_TRUE(u_val.IsUnsigned());
-  EXPECT_FALSE(u_val.IsInterval());
+TEST(ValueTest, RetiredVarCharIntervalTagFailsClosed) {
+  Value text("1-0 0 0:0:0");
+  Value struct_bool(int64_t{1});
+  std::string text_bytes, bool_bytes;
+  Encoder text_enc(text_bytes);
+  text_enc << Value("x");
+  ASSERT_TRUE(struct_bool.SetCollation(4));
+  Encoder bool_enc(bool_bytes);
+  bool_enc << struct_bool;
+  ASSERT_FALSE(text_bytes.empty());
+  ASSERT_EQ(static_cast<uint8_t>(text_bytes[0]),
+            EncodeValueTag(ValueType::kVarChar, 0));
+  text_bytes[0] = static_cast<char>(EncodeValueTag(ValueType::kVarChar, 4));
 
-  Value null_val;
-  null_val.SetInterval();
-  EXPECT_EQ(null_val.Collation(), 0U);
-  EXPECT_FALSE(null_val.IsInterval());
+  const bool text_set = text.SetCollation(4);
+  const auto text_decoded = Decode<Value>(text_bytes);
+  const auto bool_decoded = Decode<Value>(bool_bytes);
 
-  std::string vec_payload;
-  ASSERT_EQ(EncodeVectorPayload(std::vector<float>{1.0F, 2.0F}, &vec_payload),
-            Status::kSuccess);
-  Value vec_val = Value::VectorFromPayload(vec_payload);
-  vec_val.SetInterval();
-  EXPECT_TRUE(vec_val.IsVector());
-  EXPECT_FALSE(vec_val.IsInterval());
-
-  Value text_val("1-0 0 0:0:0");
-  text_val.SetInterval();
-  EXPECT_TRUE(text_val.IsInterval());
+  EXPECT_FALSE(text_set);
+  EXPECT_EQ(text.Collation(), 0U);
+  EXPECT_FALSE(text.IsInterval());
+  EXPECT_FALSE(Value::IsValidTagForType(ValueType::kVarChar, 4));
+  EXPECT_TRUE(Value::IsValidTagForType(ValueType::kInt64, 4));
+  EXPECT_FALSE(text_decoded.HasValue());
+  ASSERT_TRUE(bool_decoded.HasValue());
+  EXPECT_EQ(bool_decoded.Value().Collation(), 4U);
+  EXPECT_EQ(bool_decoded.Value(), struct_bool);
 }
 
 TEST(ValueTest, SizeIsCompact32BytesAndNumericStoragePreservesTags) {
@@ -2779,7 +2786,7 @@ TEST(ValueTest, SizeIsCompact32BytesAndNumericStoragePreservesTags) {
   Value v_num = Value::Numeric(num);
   Value v_u = Value(int64_t{42}).WithUnsigned();
   Value v_ci = Value("AbC").WithCollation(2);
-  Value v_iv = Value("1-0 0 0:0:0").WithInterval();
+  Value v_iv = Value::Interval({12, 0, 0});
   Value v_json = Value("{\"k\":1}").WithJson();
 
   Value copy_num(v_num);
@@ -2958,6 +2965,12 @@ TEST(ValueTest, NativeTemporalTypesMetadataAndTagEncoding) {
       const uint8_t enc = EncodeValueTag(vt, coll);
       ValueType out_vt = ValueType::kNull;
       uint8_t out_coll = 0xFF;
+      // Tag 4 survives only as the INT64 STRUCT-BOOL marker; the retired
+      // VARCHAR-as-INTERVAL tag fails closed.
+      if (vt == ValueType::kVarChar && coll == 4) {
+        EXPECT_FALSE(DecodeValueTag(enc, &out_vt, &out_coll));
+        continue;
+      }
       ASSERT_TRUE(DecodeValueTag(enc, &out_vt, &out_coll))
           << static_cast<int>(raw) << ":" << static_cast<int>(coll);
       EXPECT_EQ(out_vt, vt);
@@ -3171,7 +3184,7 @@ TEST(ValueTest, NativeTemporalTypesSemanticsDisplayAndOwnership) {
       EXPECT_GT(CompareForOrderBy(cross[j], cross[i]), 0);
     }
   }
-  EXPECT_NE(Value::Interval({0, 1, 0}), Value("0-0 1 0:0:0").WithInterval());
+  EXPECT_NE(Value::Interval({0, 1, 0}), Value("0-0 1 0:0:0"));
 }
 
 TEST(ValueTest, NativeTemporalTypesSerdesRowAndMemcomparable) {
@@ -3366,14 +3379,11 @@ TEST(ValueTest, NativeTemporalTypesSerdesRowAndMemcomparable) {
                        Value::Interval({kI64Max, kI64Max, kI64Max})},
                       7U, 25U, true);
 
-  // Native kInterval encodes identically to legacy tagged-VARCHAR INTERVAL and
-  // decodes back to native kInterval.
-  const Value legacy_iv = Value("1-2 3 4:5:6.000000007").WithInterval();
+  // Native kInterval memcomparable keys (tag 7) decode back to kInterval.
   const auto parsed_iv = IntervalValue::TryParse("1-2 3 4:5:6.000000007");
   ASSERT_TRUE(parsed_iv.HasValue());
   const std::string native_key =
       Value::Interval(parsed_iv.Value()).EncodeMemcomparableFormat();
-  EXPECT_EQ(native_key, legacy_iv.EncodeMemcomparableFormat());
   Value decoded_iv;
   ASSERT_TRUE(decoded_iv.TryDecodeMemcomparableFormat(native_key).HasValue());
   EXPECT_TRUE(decoded_iv.IsInterval());

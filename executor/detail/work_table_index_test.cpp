@@ -168,7 +168,7 @@ TEST(WorkTableIndexTest, DeduplicatesNativeTemporalTypes) {
       Value::TimeFromNanos(kTimeMaxNanos),
       Value::Interval({-1, 2, -3}),
       Value::Interval({0, 1, 0}),
-      Value("0-0 1 0:0:0").WithInterval(),
+      Value("0-0 1 0:0:0"),
   };
 
   for (const Value& v : distinct_values) {

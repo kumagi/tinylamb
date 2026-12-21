@@ -8529,10 +8529,6 @@ TEST(HighProgramTest, FilterFactsRequireStableTypedIdentity) {
               std::string::npos);
     return removed;
   };
-  auto text = [](TextDomain domain) {
-    return std::make_shared<ConstantValue>(Value("2026-01-01 00:00:00"),
-                                           domain);
-  };
   auto first = std::make_shared<ParameterSlot>(0, Value(5));
   auto second = std::make_shared<ParameterSlot>(1, Value(5));
 
@@ -8540,8 +8536,6 @@ TEST(HighProgramTest, FilterFactsRequireStableTypedIdentity) {
   second->Bind(Value(7));
 
   EXPECT_FALSE(dropped);
-  EXPECT_FALSE(
-      redundant(text(TextDomain::kTimestamp), text(TextDomain::kString)));
   EXPECT_TRUE(
       redundant(ConstantValueExp(Value(5)), ConstantValueExp(Value(5))));
 }

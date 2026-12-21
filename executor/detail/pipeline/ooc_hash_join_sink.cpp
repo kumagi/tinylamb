@@ -315,9 +315,8 @@ void AppendJoinComparableValue(const Value& v, std::string* out,
       AppendBe64(BSwap64(static_cast<uint64_t>(v.value.int_value)), out, 0x80);
       break;
     case ValueType::kVarChar:
-      AppendJoinComparableVarCharBytes(
-          v.value.varchar_value, out,
-          (force_ci || v.IsCaseInsensitive()) && !v.IsInterval());
+      AppendJoinComparableVarCharBytes(v.value.varchar_value, out,
+                                       force_ci || v.IsCaseInsensitive());
       break;
     case ValueType::kBytes:
       AppendMemcomparableBytes(static_cast<char>(8), v.value.varchar_value,
@@ -2518,8 +2517,7 @@ bool AppendTupleKeyValue(const Value& v, ValueType expected, std::string* buf,
     AppendTupleKeyInt64(buf, v.value.int_value);
     return true;
   }
-  if (expected == ValueType::kVarChar && v.type == ValueType::kVarChar &&
-      !v.IsInterval()) {
+  if (expected == ValueType::kVarChar && v.type == ValueType::kVarChar) {
     AppendTupleKeyString(buf, v.value.varchar_value, /*case_insensitive=*/true);
     return true;
   }
@@ -2567,7 +2565,7 @@ StatusOr<std::optional<RfGroupPtr>> BuildStringRuntimeFilter(
     const Value& v = *key;
     if (v.IsNull()) {
       sb.ObserveNull();
-    } else if (v.type != ValueType::kVarChar || v.IsInterval()) {
+    } else if (v.type != ValueType::kVarChar) {
       return std::optional<RfGroupPtr>{std::nullopt};
     } else {
       sb.Observe(v.value.varchar_value);
@@ -5215,7 +5213,7 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
       } else if (is_int && !v.IsUnsigned() && v.type == meta.type) {
         obs_int(col, v.value.int_value);
       } else if (meta.type == ValueType::kVarChar &&
-                 v.type == ValueType::kVarChar && !v.IsInterval()) {
+                 v.type == ValueType::kVarChar) {
         (void)obs_str(col, v.value.varchar_value);
       } else {
         col.compatible = false;

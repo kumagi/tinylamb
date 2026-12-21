@@ -11,22 +11,9 @@
 
 namespace tinylamb {
 
-// Retained until U3 B.2c removes TextDomain; TIMESTAMP is now ValueType::
-// kTimestamp, so a rebound VARCHAR value is always plain STRING.
-[[nodiscard]] inline TextDomain TextDomainForBoundValue(const Value& value) {
-  return value.type == ValueType::kVarChar ? TextDomain::kString
-                                           : TextDomain::kUnspecified;
-}
-
 class ConstantValue : public ExpressionBase {
  public:
-  explicit ConstantValue(Value v,
-                         TextDomain text_domain = TextDomain::kUnspecified)
-      : val_(std::move(v)), text_domain_(text_domain) {}
-  ConstantValue(Value v, CivilKind civil)
-      : val_(std::move(v)),
-        text_domain_(TextDomain::kUnspecified),
-        civil_kind_(civil) {}
+  explicit ConstantValue(Value v) : val_(std::move(v)) {}
   [[nodiscard]] TypeTag NodeKind() const override {
     return TypeTag::kConstantValue;
   }
@@ -44,8 +31,6 @@ class ConstantValue : public ExpressionBase {
     return val_;
   }
   [[nodiscard]] const Value& GetValue() const { return val_; }
-  [[nodiscard]] TextDomain GetTextDomain() const { return text_domain_; }
-  [[nodiscard]] CivilKind GetCivilKind() const { return civil_kind_; }
   [[nodiscard]] tinylamb::Type ResultType(
       const Schema& /*unused*/) const override {
     return TypeForValue(val_.type);
@@ -56,36 +41,21 @@ class ConstantValue : public ExpressionBase {
   }
 
   friend std::ostream& operator<<(std::ostream& o, const ConstantValue& c) {
-    // T2104: Value::operator<< is a bare AsString(), which silently drops the
-    // INTERVAL tag (kVarChar + collation 4) -- the stream form printed a
-    // quoted plain string where ToString()/Dump() printed "INTERVAL ...".
     // Route through ToString() so every debug rendering of one constant
-    // agrees.
+    // agrees (INTERVAL literals print with their keyword).
     o << c.ToString();
     return o;
   }
 
   [[nodiscard]] std::string ToString() const override {
-    // Intentionally renders the value only: text_domain_ is *not* part of the
-    // printed SQL literal. Expression identity must distinguish domains, and
-    // that is done by SamePrintedExpression (rewrite) and EncodeCompileTree
-    // (bytecode cache key), not by this human-readable form.
     return val_.IsInterval() ? "INTERVAL " + val_.AsString() : val_.AsString();
   }
   void Dump(std::ostream& o) const override { o << ToString(); }
 
  protected:
   // ParameterSlot rebinds the sniffed literal in place. The stored value is
-  // what AsConstantValue().GetValue() and constant-folding observe. Keep the
-  // domain in sync with the new value: a slot sniffed as TIMESTAMP and later
-  // bound to a plain STRING (or a non-VARCHAR) must not keep the stale domain,
-  // otherwise CTAS column inference and DML write conversion take the wrong
-  // type-interpretation path.
-  void ResetValue(Value value) {
-    text_domain_ = TextDomainForBoundValue(value);
-    civil_kind_ = CivilKind::kNone;
-    val_ = std::move(value);
-  }
+  // what AsConstantValue().GetValue() and constant-folding observe.
+  void ResetValue(Value value) { val_ = std::move(value); }
 
  public:
   [[nodiscard]] static tinylamb::Type TypeForValue(ValueType type) {
@@ -121,8 +91,6 @@ class ConstantValue : public ExpressionBase {
 
  private:
   Value val_;
-  TextDomain text_domain_;
-  CivilKind civil_kind_{CivilKind::kNone};
 };
 
 }  // namespace tinylamb

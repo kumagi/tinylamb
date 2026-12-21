@@ -58,6 +58,7 @@
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -1482,11 +1483,9 @@ TEST(ExpressionTest, DateBinaryArithmetic_InterAndUnaryShapes) {
   IntervalValue min_months;
   min_months.months = std::numeric_limits<int64_t>::min();
   ASSERT_TRUE(min_months.TryToString().HasValue());
-  std::string min_month_text = min_months.TryToString().Value();
-  const Value min_month_interval(std::move(min_month_text));
   expect_offset_range(
       BinaryExpressionExp(dt, BinaryOperation::kSubtract,
-                          ConstantValueExp(min_month_interval.WithInterval())));
+                          ConstantValueExp(Value::Interval(min_months))));
 
   // Result types follow the runtime values.
   const Schema date_schema(
@@ -1906,11 +1905,11 @@ TEST(ExpressionTest, NamedExpression_OutputOperator_StreamsExpectedFormat) {
   EXPECT_EQ(star_out.str(), "* AS s EXCEPT (b) REPLACE (9 AS c)");
 }
 
-// T2104: the stream form dropped the INTERVAL tag that ToString()/Dump()
-// render (Value::operator<< is a bare AsString()), so one constant printed
-// two different ways depending on the debug path.
+// T2104: the stream form of a constant must match ToString()/Dump(),
+// including the INTERVAL keyword, on every debug path.
 TEST(ExpressionTest, ConstantValueIntervalStreamMatchesToString) {
-  Expression interval = ConstantValueExp(Value("0-0 3 0:0:0").WithInterval());
+  Expression interval =
+      ConstantValueExp(Value::Interval(IntervalValue::Parse("0-0 3 0:0:0")));
   std::ostringstream oss;
   oss << interval->AsConstantValue();
   EXPECT_EQ(oss.str(), interval->AsConstantValue().ToString());
@@ -3346,11 +3345,6 @@ TEST(ExpressionTest, TimestampComparisonMatchesCastForLowercaseTAndWhitespace) {
   auto typed_both = TryEvaluateBinary(
       BinaryOperation::kEquals, Value(" 2020-01-01t00:00:00+00 "), ts_2020);
 
-  // Retained helpers until U3 B.2c removes remaining callers.
-  EXPECT_FALSE(PlainStringComparable("2020-01-01t00:00:00Z"));
-  EXPECT_FALSE(PlainStringComparable("\t2020-01-01T00:00:00Z"));
-  EXPECT_TRUE(LooksLikeTimestampText("2020-01-01t00:00:00Z"));
-  EXPECT_TRUE(LooksLikeTimestampText(" 2020-01-01 00:00:00 "));
   ASSERT_TRUE(eq_lowercase_t.HasValue());
   EXPECT_EQ(eq_lowercase_t.Value(), Value(false));
   ASSERT_TRUE(eq_trailing_space.HasValue());
@@ -4094,12 +4088,6 @@ TEST(ExpressionTest, NativeTemporalStructJsonAndZoneMapPruning) {
   check_zone(iv1, iv2, Value::Interval(IntervalValue{.days = 1}),
              Value::Interval(IntervalValue{.days = 5}),
              Value::Interval(IntervalValue{.days = 11}));
-
-  ZoneMap legacy_iv_zone;
-  legacy_iv_zone.Add(Value("0-0 2 0:0:0").WithInterval());
-  legacy_iv_zone.Add(Value("0-0 10 0:0:0").WithInterval());
-  EXPECT_TRUE(legacy_iv_zone.MayMatch(BinaryOperation::kEquals,
-                                      Value("0-0 99 0:0:0").WithInterval()));
 }
 
 TEST(ExpressionTest, NativeTemporalBinaryComparisonsAndArithmetic) {
@@ -4190,9 +4178,10 @@ TEST(ExpressionTest, NativeTemporalBinaryComparisonsAndArithmetic) {
   const auto iv_vs_str =
       TryEvaluateBinary(BinaryOperation::kEquals, iv_3d, Value("0-0 3 0:0:0"));
   EXPECT_FALSE(iv_vs_str.HasValue());
-  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals, iv_3d,
-                           Value("0-0 3 0:0:0").WithInterval()),
-            Value(true));
+  EXPECT_EQ(
+      EvaluateBinary(BinaryOperation::kEquals, iv_3d,
+                     Value::Interval(IntervalValue::Parse("0-0 3 0:0:0"))),
+      Value(true));
 
   const auto ts_plus_iv =
       TryEvaluateBinary(BinaryOperation::kAdd, epoch_ts, iv_3d);
@@ -4331,8 +4320,8 @@ TEST(ExpressionTest, NativeTemporalCastArrayAndCase) {
   EXPECT_EQ(ts_arr.Value().ArrayElements(), (std::vector<Value>{ts, ts}));
   const auto iv_arr =
       ArrayExpressionExp(
-          {ConstantValueExp(iv),
-           ConstantValueExp(Value("0-1 2 0:0:0").WithInterval())},
+          {ConstantValueExp(iv), ConstantValueExp(Value::Interval(
+                                     IntervalValue::Parse("0-1 2 0:0:0")))},
           "INTERVAL")
           ->TryEvaluate(empty_row, empty_schema);
   ASSERT_TRUE(iv_arr.HasValue()) << iv_arr.GetStatus();

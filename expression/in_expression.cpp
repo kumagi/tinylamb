@@ -58,7 +58,7 @@ bool IsFastInCandidate(const Value& val) noexcept {
   if (val.type == ValueType::kDate || val.type == ValueType::kTime) {
     return true;
   }
-  return val.type == ValueType::kVarChar && !val.IsInterval() && !val.IsJson();
+  return val.type == ValueType::kVarChar && !val.IsJson();
 }
 
 // A subquery index owns its reservation until the last reader releases it.

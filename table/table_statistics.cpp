@@ -320,18 +320,6 @@ uint64_t HashFullValue(const Value& value,
       return SplitMix64Finalizer(HashCombine64(
           0x4E554D3132380001ULL, value.value.numeric_value.Hash()));
     case ValueType::kVarChar: {
-      if (value.IsInterval()) {
-        if (const auto iv = IntervalValue::TryParse(value.value.varchar_value);
-            iv.HasValue()) {
-          uint64_t h = 0x494E545600000001ULL;
-          h = HashCombine64(h, SplitMix64Finalizer(U64(iv.Value().months)));
-          h = HashCombine64(h, SplitMix64Finalizer(U64(iv.Value().days)));
-          h = HashCombine64(h, SplitMix64Finalizer(U64(iv.Value().nanos)));
-          return SplitMix64Finalizer(h);
-        }
-        return SplitMix64Finalizer(HashCombine64(
-            0x494E545600000002ULL, HashBytes64(value.value.varchar_value)));
-      }
       if (value.IsJson()) {
         return SplitMix64Finalizer(HashCombine64(
             0x4A534F4E00000001ULL, HashBytes64(value.value.varchar_value)));
@@ -454,7 +442,7 @@ CompactResult CompactValueWithInfo(
   if (value.type != ValueType::kVarChar && value.type != ValueType::kBytes) {
     return CompactResult{.value = value, .truncated = false, .omitted = false};
   }
-  if (value.IsInterval() || value.value.varchar_value.size() <= max_bytes) {
+  if (value.value.varchar_value.size() <= max_bytes) {
     return CompactResult{.value = value, .truncated = false, .omitted = false};
   }
   const size_t safe_len =
@@ -491,7 +479,7 @@ bool IsPrefixOrderAmbiguous(const Value& a, bool a_trunc, const Value& b,
     return false;
   }
   if ((a.type == ValueType::kVarChar || a.type == ValueType::kBytes) &&
-      a.type == b.type && !a.IsInterval() && !b.IsInterval()) {
+      a.type == b.type) {
     const std::string_view sa = a.value.varchar_value;
     const std::string_view sb = b.value.varchar_value;
     const size_t m = std::min(sa.size(), sb.size());
@@ -659,7 +647,6 @@ class ColumnCollector {
       const bool need_order_compact =
           (value.type == ValueType::kVarChar ||
            value.type == ValueType::kBytes) &&
-          !value.IsInterval() &&
           value.value.varchar_value.size() > kMaxOrderTrackBytes;
       if (need_order_compact) {
         CompactResult ord = CompactValueWithInfo(value, kMaxOrderTrackBytes);
@@ -1393,14 +1380,14 @@ class ColumnCollector {
                  : ps.substr(0, m) == bounded.substr(0, m));
         if (prefix_eq) {
           order_ambiguous_ = true;
-        } else if (type_ == ValueType::kVarChar && !prev_.IsInterval()) {
+        } else if (type_ == ValueType::kVarChar) {
           if (CompareVarCharForOrderBy(ps, bounded, ci) <= 0) {
             ++ordered_pairs_;
           }
         } else if (CompareValue(prev_, MakeVarCharValue(bounded)) <= 0) {
           ++ordered_pairs_;
         }
-      } else if (prev_.type == ValueType::kVarChar && !prev_.IsInterval()) {
+      } else if (prev_.type == ValueType::kVarChar) {
         if (CompareVarCharForOrderBy(prev_.value.varchar_value, bounded, ci) <=
             0) {
           ++ordered_pairs_;
@@ -2094,7 +2081,7 @@ std::optional<LikePrefixRange> ExtractLikePrefixRange(std::string_view pat) {
 bool SharesTruncatedPrefix(const Value& full, const Value& prefix,
                            Collation coll) noexcept {
   if ((full.type != ValueType::kVarChar && full.type != ValueType::kBytes) ||
-      full.type != prefix.type || full.IsInterval() || prefix.IsInterval()) {
+      full.type != prefix.type) {
     return false;
   }
   const std::string_view sf = full.value.varchar_value;
@@ -2391,8 +2378,7 @@ std::optional<bool> ValueSatisfies(const Value& value, BinaryOperation op,
   Value lhs = value;
   Value rhs = boundary;
   if (coll != Collation::kNone && lhs.type == ValueType::kVarChar &&
-      rhs.type == ValueType::kVarChar && !lhs.IsInterval() &&
-      !rhs.IsInterval() && !lhs.IsJson() && !rhs.IsJson()) {
+      rhs.type == ValueType::kVarChar && !lhs.IsJson() && !rhs.IsJson()) {
     if (CollationOf(lhs) == Collation::kNone) {
       lhs = ApplyCollation(lhs, coll);
     }
@@ -7200,7 +7186,6 @@ struct StreamingStatsCollector::Impl {
     types.reserve(cc);
     collations.reserve(cc);
     is_vector_col.assign(cc, false);
-    is_interval_col.assign(cc, false);
     collectors.reserve(cc);
     for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
       const tinylamb::Column& col = schema.GetColumn(i);
@@ -7210,8 +7195,6 @@ struct StreamingStatsCollector::Impl {
         has_vector_columns = true;
         is_vector_col[i] = true;
       }
-      is_interval_col[i] =
-          col.Type() == ValueType::kVarChar && col.IsInterval();
       collectors.emplace_back(col.Type(), 0, col.GetCollation(),
                               col.IsVector());
     }
@@ -7260,7 +7243,6 @@ struct StreamingStatsCollector::Impl {
   std::vector<ValueType> types;
   std::vector<uint8_t> collations;
   std::vector<bool> is_vector_col;
-  std::vector<bool> is_interval_col;
   std::vector<ColumnCollector> collectors;
   std::vector<Row> row_sample;
   std::vector<uint8_t> row_sample_trunc_mask;
@@ -7424,14 +7406,6 @@ void StreamingStatsCollector::AddNumeric(slot_t col, const Numeric128& val) {
 
 void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
   if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size()) {
-    return;
-  }
-  if (impl_->is_interval_col[col]) {
-    const Value v = Value(std::string(val)).WithInterval();
-    if (impl_->pending_sample_active) {
-      impl_->pending_sample_cells[col] = v;
-    }
-    impl_->collectors[col].Add(v);
     return;
   }
   if (impl_->pending_sample_active) {

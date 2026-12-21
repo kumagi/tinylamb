@@ -2192,7 +2192,7 @@ optional<ValidatedProgram> ValidateBytecode(const BytecodeProgram& program,
       const bool is_dbl = (c.Type() == ValueType::kDouble);
       const bool is_vc =
           (allow_dict_varchar && c.Type() == ValueType::kVarChar &&
-           c.GetCollation() == 0 && !c.IsInterval());
+           c.GetCollation() == 0);
       if (is_vc) {
         if (!live) {
           ok = true;

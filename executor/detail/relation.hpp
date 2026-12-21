@@ -260,15 +260,13 @@ struct ColumnTypeTracker {
   bool saw_unsafe{false};
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
-  bool is_interval{false};
 
-  void Record(ValueType t, bool u, bool iv) noexcept {
+  void Record(ValueType t, bool u) noexcept {
     if (!seen_non_null) {
       seen_non_null = true;
       type = t;
       is_unsigned = u;
-      is_interval = iv;
-    } else if (type != t || is_unsigned != u || is_interval != iv) {
+    } else if (type != t || is_unsigned != u) {
       mixed = true;
     }
   }
@@ -279,7 +277,7 @@ struct ColumnTypeTracker {
       saw_unsafe = true;
     }
     if (!cell.IsNull()) {
-      Record(cell.type, cell.IsUnsigned(), cell.IsInterval());
+      Record(cell.type, cell.IsUnsigned());
     }
   }
   void MergeFrom(const ColumnTypeTracker& other) noexcept {
@@ -287,7 +285,7 @@ struct ColumnTypeTracker {
     if (other.mixed) {
       mixed = true;
     } else if (other.seen_non_null) {
-      Record(other.type, other.is_unsigned, other.is_interval);
+      Record(other.type, other.is_unsigned);
     }
   }
 

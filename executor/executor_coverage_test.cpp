@@ -73,6 +73,7 @@
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -126,7 +127,7 @@ TEST(ExecutorCoverageTest, BareColumnPredicateJITGateDoesNotReadPastBytecode) {
 TEST(ExecutorCoverageTest, ValuesPreserveMixedDomainsAcrossBatchBoundaries) {
   const std::vector<Row> expected{
       Row({Value(-2), Value("text")}),
-      Row({Value(-1).WithUnsigned(), Value("1-0 0 0:0:0").WithInterval()}),
+      Row({Value(-1).WithUnsigned(), Value::Interval({.months = 12})}),
       Row({Value(), Value()}),
       Row({Value(-3), Value("text")}),
   };

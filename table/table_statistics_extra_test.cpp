@@ -1683,13 +1683,10 @@ TEST(StatsV8PropagationTest,
 }
 
 TEST(StatsV8NativeTemporalTest, AllFourTypesHllWidthPositionCoerceAndCodecs) {
-  Column legacy_iv_col("liv", ValueType::kVarChar);
-  legacy_iv_col.SetInterval(true);
   const Schema schema(
       "nt",
       {Column("tm", ValueType::kTime), Column("ts", ValueType::kTimestamp),
-       Column("dt", ValueType::kDatetime), Column("iv", ValueType::kInterval),
-       std::move(legacy_iv_col)});
+       Column("dt", ValueType::kDatetime), Column("iv", ValueType::kInterval)});
 
   const int64_t base_sec =
       Value::Date("2020-01-01").value.int_value * kSecondsPerDay;
@@ -1710,11 +1707,10 @@ TEST(StatsV8NativeTemporalTest, AllFourTypesHllWidthPositionCoerceAndCodecs) {
                               static_cast<int32_t>(i == 50 || i == 41 ? 0 : i),
                               0};
       const IntervalValue iv{.months = i / 30, .days = i % 30, .nanos = i * 10};
-      const Value liv = Value(iv.ToString()).WithInterval();
       ASSERT_SUCCESS(
           tbl.Insert(ctx.txn_,
                      Row({Value::TimeFromNanos(tm_ns), Value::Timestamp(tv),
-                          Value::Datetime(tv), Value::Interval(iv), liv}))
+                          Value::Datetime(tv), Value::Interval(iv)}))
               .GetStatus());
     }
     ASSERT_SUCCESS(ctx.PreCommit());
@@ -1739,13 +1735,12 @@ TEST(StatsV8NativeTemporalTest, AllFourTypesHllWidthPositionCoerceAndCodecs) {
   EXPECT_DOUBLE_EQ(stats.Column(2).AvgWidthBytes(), 16.0);
   EXPECT_DOUBLE_EQ(stats.Column(3).AvgWidthBytes(), 24.0);
 
-  for (size_t c = 0; c < 5; ++c) {
+  for (size_t c = 0; c < 4; ++c) {
     ASSERT_NE(stats.Column(c).Hll(), nullptr);
     EXPECT_NEAR(static_cast<double>(stats.Column(c).Distinct()),
                 static_cast<double>(kRows), 25.0);
   }
   EXPECT_NE(*stats.Column(1).Hll(), *stats.Column(2).Hll());
-  EXPECT_EQ(*stats.Column(3).Hll(), *stats.Column(4).Hll());
 
   // CoerceValue ISO strings, DATE -> DATETIME, VARCHAR -> INTERVAL, and named
   // timezone falling back to CoercedBound::Kind::kUnknown (> 0, never 0).

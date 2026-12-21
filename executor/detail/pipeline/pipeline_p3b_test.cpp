@@ -63,29 +63,24 @@ namespace tinylamb {
 namespace {
 using namespace pipeline_p3b_test;
 
-TEST(PipelineP3bTest, ArrayAggInfersTimestampOnlyForUndeclaredText) {
+TEST(PipelineP3bTest, ArrayAggKeepsTimestampShapedVarCharAsString) {
   const Value zoned("2024-01-02 12:34:56+00");
   const AggregateExpression agg(AggregationType::kArrayAgg,
                                 ColumnValueExp("v"));
-  for (auto domain : {TextDomain::kUnspecified, TextDomain::kString}) {
-    Column text("v", ValueType::kVarChar);
-    text.SetTextDomain(domain);
-    const Schema schema("w", {text});
-    relational_detail::AggregateAccumulator values(&agg, &schema);
-    relational_detail::AggregateAccumulator nulls(&agg, &schema);
-    ASSERT_EQ(values.Add(Value()), Status::kSuccess);
-    ASSERT_EQ(values.Add(zoned), Status::kSuccess);
-    ASSERT_EQ(nulls.Add(Value()), Status::kSuccess);
+  const Schema schema("w", {Column("v", ValueType::kVarChar)});
+  relational_detail::AggregateAccumulator values(&agg, &schema);
+  relational_detail::AggregateAccumulator nulls(&agg, &schema);
+  ASSERT_EQ(values.Add(Value()), Status::kSuccess);
+  ASSERT_EQ(values.Add(zoned), Status::kSuccess);
+  ASSERT_EQ(nulls.Add(Value()), Status::kSuccess);
 
-    ASSIGN_OR_ASSERT_FAIL(Value, array, values.TryFinish());
-    ASSIGN_OR_ASSERT_FAIL(Value, all_null, nulls.TryFinish());
+  ASSIGN_OR_ASSERT_FAIL(Value, array, values.TryFinish());
+  ASSIGN_OR_ASSERT_FAIL(Value, all_null, nulls.TryFinish());
 
-    ASSERT_TRUE(array.IsArray());
-    ASSERT_TRUE(all_null.IsArray());
-    EXPECT_EQ(array.ArrayElementSqlType(),
-              domain == TextDomain::kString ? "STRING" : "TIMESTAMP");
-    EXPECT_EQ(all_null.ArrayElementSqlType(), "STRING");
-  }
+  ASSERT_TRUE(array.IsArray());
+  ASSERT_TRUE(all_null.IsArray());
+  EXPECT_EQ(array.ArrayElementSqlType(), "STRING");
+  EXPECT_EQ(all_null.ArrayElementSqlType(), "STRING");
 }
 
 TEST(PipelineP3bTest, ArrayAggRetainsTemporalDomainsThroughWindowSpill) {

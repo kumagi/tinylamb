@@ -194,9 +194,6 @@ Status Build(const fs::path& input, const fs::path& output, size_t jobs) {
         return Status::kInvalidArgument;
       }
       columns.emplace_back(std::string_view(column), kTypes[k]);
-      if (kTypes[k] == ValueType::kVarChar) {
-        columns.back().SetTextDomain(TextDomain::kString);
-      }
     }
     if (columns.empty() || columns.size() > Schema::kMaxColumns) {
       return Status::kInvalidArgument;

@@ -660,8 +660,6 @@ std::optional<std::string> SingleUniqueKeyEquality(const Memo& memo,
     const Column* oc = FindCol(memo, orel, c1.name);
     if (oc == nullptr || uc->Type() != oc->Type() ||
         uc->IsUnsigned() != oc->IsUnsigned() ||
-        uc->IsInterval() != oc->IsInterval() ||
-        uc->GetTextDomain() != oc->GetTextDomain() ||
         uc->GetCollation() != oc->GetCollation() ||
         CollationOf(uc->GetCollation()) == Collation::kCaseInsensitive) {
       return std::nullopt;
@@ -831,8 +829,7 @@ class IdBuf {
   IdBuf& Val(const Value& v) {
     *this << 'v' << static_cast<int>(v.type) << ':'
           << static_cast<unsigned>(v.Collation()) << ':'
-          << static_cast<int>(v.IsUnsigned()) << ':'
-          << static_cast<int>(v.IsInterval()) << ':';
+          << static_cast<int>(v.IsUnsigned()) << ':';
     switch (v.type) {
       case VT::kNull:
         return *this;
@@ -1177,10 +1174,7 @@ bool ColumnsProvenDifferentType(const Memo& m, const Col& l, const Col& r) {
          (lc->Type() != rc->Type() ||
           lc->GetCollation() != rc->GetCollation() ||
           lc->IsUnsigned() != rc->IsUnsigned() ||
-          lc->IsInterval() != rc->IsInterval() ||
-          lc->IsVector() != rc->IsVector() ||
-          lc->GetTextDomain() != rc->GetTextDomain() ||
-          lc->GetCivilKind() != rc->GetCivilKind());
+          lc->IsVector() != rc->IsVector());
 }
 bool ColumnHasNonBinaryCollation(const Memo& m, const Col& col) {
   const Column* c = LookupMemoCol(m, col);
@@ -1286,9 +1280,6 @@ std::string LogicalExpression::Fingerprint() const {
           << static_cast<int>(col.GetConstraint().ctype) << ':'
           << (col.IsNotNull() ? 1 : 0) << ':' << (col.IsUnsigned() ? 1 : 0)
           << ':' << static_cast<int>(col.GetCollation()) << ':'
-          << static_cast<int>(col.GetTextDomain()) << ':'
-          << (col.IsInterval() ? 1 : 0) << ':'
-          << static_cast<int>(col.GetCivilKind()) << ':'
           << static_cast<int>(col.IntegerBits()) << ';';
     }
   }
@@ -2397,9 +2388,6 @@ bool PlannerCmpCompat(const Memo& m, const Col& col, const Value& v) {
     return true;
   }
   const Column* c = LookupMemoCol(m, col);
-  if (c != nullptr && ColumnIsInterval(*c) != v.IsInterval()) {
-    return false;
-  }
   if (*ct == v.type) {
     if (*ct == VT::kVarChar && c != nullptr && c->GetCollation() != 0 &&
         v.Collation() != 0 && c->GetCollation() != v.Collation()) {
@@ -2408,8 +2396,7 @@ bool PlannerCmpCompat(const Memo& m, const Col& col, const Value& v) {
     return true;
   }
   return OneOf(*ct, VT::kInt64, VT::kDouble, VT::kNumeric) &&
-         OneOf(v.type, VT::kInt64, VT::kDouble, VT::kNumeric) &&
-         !v.IsInterval();
+         OneOf(v.type, VT::kInt64, VT::kDouble, VT::kNumeric);
 }
 
 bool SchemaFreeSafe(const Memo& m,

@@ -36,8 +36,7 @@ size_t ValuesExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         if (sample == nullptr) {
           sample = &value;
         } else if (value.type != sample->type ||
-                   value.IsUnsigned() != sample->IsUnsigned() ||
-                   value.IsInterval() != sample->IsInterval()) {
+                   value.IsUnsigned() != sample->IsUnsigned()) {
           // Let each batch infer a mixed column from its actual cells, so
           // the first cell of the batch cannot inherit another row's flags.
           sample = nullptr;
@@ -48,7 +47,6 @@ size_t ValuesExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           "", (sample != nullptr) ? sample->type : ValueType::kNull);
       if (sample != nullptr) {
         col.SetUnsigned(sample->IsUnsigned());
-        col.SetInterval(sample->IsInterval());
       }
     }
     schema_ = Schema("", std::move(cols));

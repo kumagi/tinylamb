@@ -256,8 +256,7 @@ int CompareSortKeySlice(const KeyVec& keys,
     }
     int cmp = 0;
     if (keys[i].ignore_collation_tags && lhs[c].type == ValueType::kVarChar &&
-        rhs[c].type == ValueType::kVarChar && !lhs[c].IsInterval() &&
-        !rhs[c].IsInterval()) {
+        rhs[c].type == ValueType::kVarChar) {
       const int raw =
           lhs[c].value.varchar_value.compare(rhs[c].value.varchar_value);
       cmp = orders[i].Ascending() ? raw : -raw;

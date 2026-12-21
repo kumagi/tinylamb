@@ -41,6 +41,7 @@
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -349,7 +350,7 @@ TEST(ExprExtraTest, QueryUdfArrayCaseAndBinaryBugfixes) {
   EXPECT_EQ(uadd->Evaluate(Row({}), Schema()),
             Value(int64_t{11}).WithUnsigned());
   const Expression bad_scale = BinaryExpressionExp(
-      ConstantValueExp(Value("0-0 1 0:0:0").WithInterval()),
+      ConstantValueExp(Value::Interval(IntervalValue::Parse("0-0 1 0:0:0"))),
       BinaryOperation::kMultiply, ConstantValueExp(Value(-1).WithUnsigned()));
   EXPECT_FALSE(bad_scale->TryEvaluate(Row({}), Schema()).HasValue());
   const Expression date_diff_const = BinaryExpressionExp(
@@ -1326,7 +1327,6 @@ TEST(ExprExtraTest, PlainBraceStringsCompareByBytesAndRejectStructMismatch) {
   EXPECT_EQ(eq_json.Value(), Value(false));
   ASSERT_TRUE(lt_json.HasValue());
   EXPECT_EQ(lt_json.Value(), Value(true));
-  EXPECT_TRUE(PlainStringComparable(R"({"a":1})"));
   EXPECT_FALSE(st_eq_text.HasValue());
   EXPECT_FALSE(st_ind_text.HasValue());
   EXPECT_FALSE(st_lt_text.HasValue());

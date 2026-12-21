@@ -4472,7 +4472,7 @@ TEST(TlcsFileTest, ParseTlcsZstdLevelRejectsMalformedValues) {
   EXPECT_EQ(ParseTlcsZstdLevel("-1"), 3);
 }
 
-TEST(TlcsFileTest, BlockMatchesZoneMapsSkipsCollatedAndTimestampVarchar) {
+TEST(TlcsFileTest, BlockMatchesZoneMapsSkipsCollatedButPrunesPlainVarchar) {
   const std::string prefix = "vzm_guard-" + RandomString();
   std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
   Column ci_col("s", ValueType::kVarChar);
@@ -4509,20 +4509,29 @@ TEST(TlcsFileTest, BlockMatchesZoneMapsSkipsCollatedAndTimestampVarchar) {
   ASSERT_GE(tlcs->BlockCount(), 1U);
   const std::vector<VarcharPeekCompare> ci_eq = {
       {.column = 1, .op = BinaryOperation::kEquals, .constant = "abc"}};
+  // Plain VARCHAR compares by byte order (instants live on native TIMESTAMP),
+  // so a differently spelled timestamp cannot match and the block prunes.
   const std::vector<VarcharPeekCompare> ts_eq = {
       {.column = 2,
        .op = BinaryOperation::kEquals,
        .constant = "2024-01-01T00:00:00Z"}};
+  const std::vector<VarcharPeekCompare> ts_same = {
+      {.column = 2,
+       .op = BinaryOperation::kEquals,
+       .constant = "2024-01-01 00:00:00+00"}};
 
   const bool ci_kept = tlcs->BlockMatchesZoneMaps(
       0, nullptr, nullptr, std::nullopt, &ci_eq, &ci_schema);
   const bool ts_kept = tlcs->BlockMatchesZoneMaps(
       0, nullptr, nullptr, std::nullopt, &ts_eq, &ci_schema);
+  const bool ts_same_kept = tlcs->BlockMatchesZoneMaps(
+      0, nullptr, nullptr, std::nullopt, &ts_same, &ci_schema);
   const bool no_schema_kept = tlcs->BlockMatchesZoneMaps(
       0, nullptr, nullptr, std::nullopt, &ci_eq, nullptr);
 
   EXPECT_TRUE(ci_kept);
-  EXPECT_TRUE(ts_kept);
+  EXPECT_FALSE(ts_kept);
+  EXPECT_TRUE(ts_same_kept);
   EXPECT_TRUE(no_schema_kept);
 
   tlcs.reset();

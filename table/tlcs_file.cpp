@@ -2559,9 +2559,7 @@ Value BuildCellValue(const Column& col, bool is_null, int64_t raw_i,
     }
     default: {
       Value v{std::string(sv)};
-      if (col.IsInterval()) {
-        v.SetInterval();
-      } else if (col.GetCollation() != 0) {
+      if (col.GetCollation() != 0) {
         v.SetCollation(col.GetCollation());
       }
       return v;
@@ -4057,19 +4055,6 @@ bool TlcsFile::BlockMatchesZoneMaps(
   }
   if (varchar_peeks != nullptr && !varchar_peeks->empty() &&
       schema != nullptr && !HasComplianceEnumRanks()) {
-    const auto looks_like_timestamp_text = [](std::string_view text) noexcept {
-      while (!text.empty() &&
-             std::isspace(static_cast<unsigned char>(text.front())) != 0) {
-        text.remove_prefix(1);
-      }
-      while (!text.empty() &&
-             std::isspace(static_cast<unsigned char>(text.back())) != 0) {
-        text.remove_suffix(1);
-      }
-      return text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
-             (text[10] == ' ' || text[10] == 'T' || text[10] == 't') &&
-             text[13] == ':' && text[16] == ':';
-    };
     for (const auto& vp : *varchar_peeks) {
       if (vp.column >= schema->ColumnCount() ||
           vp.column >= blk.columns.size()) {
@@ -4078,13 +4063,11 @@ bool TlcsFile::BlockMatchesZoneMaps(
       const auto& col = schema->GetColumn(vp.column);
       const auto& cm = blk.columns[vp.column];
       if (col.Type() != ValueType::kVarChar || cm.type != ValueType::kVarChar ||
-          col.GetCollation() != 0 || col.IsInterval()) {
+          col.GetCollation() != 0) {
         continue;
       }
       if (vp.op != BinaryOperation::kLike &&
-          (cm.encoding == Enc::kTemporalText ||
-           col.GetTextDomain() == TextDomain::kTimestamp ||
-           looks_like_timestamp_text(vp.constant))) {
+          cm.encoding == Enc::kTemporalText) {
         continue;
       }
       if (cm.encoding == Enc::kConstNull) {
@@ -6108,7 +6091,7 @@ Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
     if ((vt != ValueType::kDate && vt != ValueType::kTime &&
          vt != ValueType::kInt64 && vt != ValueType::kDouble &&
          vt != ValueType::kVarChar) ||
-        col.IsUnsigned() || col.IsInterval() || col.IntegerBits() != 64) {
+        col.IsUnsigned() || col.IntegerBits() != 64) {
       return BadArg("tlcs import unsupported column schema");
     }
   }

@@ -14,6 +14,7 @@
 
 #include "common/status_or.hpp"
 #include "common/value_type.hpp"
+#include "type/interval.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -270,8 +271,9 @@ TEST(CollationTest, EqualUnderCollationKeepsValueEqualitySemantics) {
   const Value nan = Value(std::numeric_limits<double>::quiet_NaN());
   EXPECT_TRUE(EqualUnderCollation(nan, nan));
   EXPECT_TRUE(EqualUnderCollation(Value(0.0), Value(-0.0)));
-  EXPECT_TRUE(EqualUnderCollation(Value("2014-1 0 0:0:0").WithInterval(),
-                                  Value("2013-13 0 0:0:0").WithInterval()));
+  EXPECT_TRUE(EqualUnderCollation(
+      Value::Interval(IntervalValue::Parse("2014-1 0 0:0:0")),
+      Value::Interval(IntervalValue::Parse("2013-13 0 0:0:0"))));
   // ... and a case-insensitive interval pair folds like any other text.
   EXPECT_TRUE(EqualUnderCollation(Ci("1 Year"), Ci("1 year")));
 }
@@ -354,21 +356,17 @@ TEST(CollationTest, MakeSortKeyOrderMatchesAnyKeyShape) {
 }
 
 TEST(CollationTest, IntervalIgnoresCaseInsensitiveCollationFolding) {
-  const Value interval = Value("1 Year 2 Months").WithInterval();
-  const Value interval_same_eq = Value("1 year 2 months").WithInterval();
+  const Value interval = Value::Interval({14, 0, 0});
 
   const Value applied = ApplyCollation(interval, Collation::kCaseInsensitive);
-  const bool equal_diff_case = EqualUnderCollation(
-      interval, Value("1 year 2 months").WithInterval().WithCollation(2));
-  const bool equal_diff_case_plain = EqualUnderCollation(
-      Ci("1 Year 2 Months"), Value("1 year 2 months").WithInterval());
+  const bool equal_to_ci_text =
+      EqualUnderCollation(interval, Ci("1 year 2 months"));
 
   EXPECT_TRUE(applied.IsInterval());
-  EXPECT_EQ(applied.AsStringView(), "1 Year 2 Months");
-  EXPECT_FALSE(equal_diff_case);
-  EXPECT_FALSE(equal_diff_case_plain);
+  EXPECT_EQ(applied.Collation(), 0);
+  EXPECT_EQ(applied, interval);
+  EXPECT_FALSE(equal_to_ci_text);
   EXPECT_TRUE(EqualUnderCollation(interval, interval));
-  EXPECT_NE(interval.AsStringView(), interval_same_eq.AsStringView());
 }
 
 TEST(CollationTest, JsonIgnoresCaseInsensitiveCollationFolding) {

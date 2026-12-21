@@ -4824,9 +4824,6 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         if (bc.IsBool() && col.IntegerBits() == 64 && !col.IsUnsigned()) {
           col.SetBool(true);
         }
-        if (col.Type() == VT::kVarChar && bc.IsInterval()) {
-          col.SetInterval(true);
-        }
         if (bc.GetCollation() != 0 && col.GetCollation() == 0) {
           col.SetCollation(bc.GetCollation());
         }
@@ -8957,15 +8954,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     };
     const auto cte_in_key_compatible = [](const Column& a, const Column& b) {
       if (a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
-          a.IsBool() != b.IsBool() || a.IsInterval() || b.IsInterval() ||
-          a.IsVector() || b.IsVector() ||
-          a.GetTextDomain() != b.GetTextDomain() ||
+          a.IsBool() != b.IsBool() || a.IsVector() || b.IsVector() ||
           a.GetCollation() != b.GetCollation()) {
         return false;
       }
       if (a.Type() == VT::kVarChar &&
-          (static_cast<Collation>(a.GetCollation()) != Collation::kNone ||
-           a.GetTextDomain() == TextDomain::kTimestamp)) {
+          static_cast<Collation>(a.GetCollation()) != Collation::kNone) {
         return false;
       }
       const VT t = a.Type();

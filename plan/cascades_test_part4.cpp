@@ -6491,7 +6491,8 @@ TEST(CascadesTest, NativeTemporalFingerprintsRulesAndProperties) {
   EXPECT_FALSE(rule_detail::SafePlannerExpression(
       sm, BinaryExpressionExp(
               ColumnValueExp(ColumnName("t", "s")), BinaryOperation::kEquals,
-              ConstantValueExp(Value("0-0 1 0:0:0").WithInterval()))));
+              ConstantValueExp(
+                  Value::Interval(IntervalValue::Parse("0-0 1 0:0:0"))))));
   EXPECT_TRUE(rule_detail::SafeExtendedScanConjunct(
       sm,
       BinaryExpressionExp(
@@ -6632,8 +6633,7 @@ TEST(CascadesTest, NativeTemporalFingerprintsRulesAndProperties) {
            ise.GetMemo().Get(e.children[1]).expressions) {
         if (re.operation == LogicalOperator::kValues &&
             re.output_schema.ColumnCount() == 1 &&
-            re.output_schema.GetColumn(0).Type() == ValueType::kInterval &&
-            !re.output_schema.GetColumn(0).IsInterval()) {
+            re.output_schema.GetColumn(0).Type() == ValueType::kInterval) {
           saw_iv_semi = true;
         }
       }

@@ -48,20 +48,22 @@
 namespace tinylamb {
 
 TEST(RowTest, AuditIntervalSchemaRetainsDomainAcrossRowDecoding) {
-  Column interval("iv", ValueType::kVarChar);
-  interval.SetInterval(true);
-  const Schema schema("t", {interval, Column("text", ValueType::kVarChar),
+  const Schema schema("t", {Column("iv", ValueType::kInterval),
+                            Column("text", ValueType::kVarChar),
                             Column("items", ValueType::kArray)});
-  const Value typed = Value("2-0 0 0:0:0").WithInterval();
+  const Value typed = Value::Interval({24, 0, 0});
   const Row original(
       {typed, Value("2-0 0 0:0:0"), Value::Array({typed}, "INTERVAL")});
   std::vector<char> bytes(original.Size());
   original.Serialize(bytes.data());
   Row restored;
+
   restored.DeserializeBounded(bytes.data(), bytes.size(), schema);
+
   EXPECT_EQ(restored, original);
   EXPECT_TRUE(restored[0].IsInterval());
   EXPECT_FALSE(restored[1].IsInterval());
+  EXPECT_EQ(restored[1].type, ValueType::kVarChar);
   EXPECT_TRUE(restored[2].ArrayElements()[0].IsInterval());
   ASSERT_TRUE(restored.TryDeserializeProjected(bytes.data(), schema, {0, 1})
                   .HasValue());
@@ -535,7 +537,6 @@ TEST(RowTest, TryDeserializePlannedFixedWidthFourPlusColumnsRoundTrip) {
                        ValueType::kInt64, ValueType::kDouble};
   plan.stored_slot = {0, 1, 2, 3, 4};
   plan.slot_unsigned.assign(5, 0);
-  plan.slot_interval.assign(5, 0);
   plan.all_fixed = true;
   Row decoded;
   ASSERT_TRUE(decoded.TryDeserializePlanned(buf.data(), plan).HasValue());

@@ -13,7 +13,8 @@ the server CMake target is not restricted to Linux.
   `BindComplete`, `CloseComplete`, `ParameterDescription`, `NoData`,
   `PortalSuspended`), `SplitSqlStatements` (shared with the CLI so statement
   splitting never diverges). Supports both Text (`format=0`) and Binary
-  (`format=1`, big-endian int8/float8/date + raw UTF-8 text) result formats,
+  (`format=1`, big-endian int8/float8/date/time/timestamp/timestamptz/interval
+  + raw UTF-8 text) result formats,
   including a zero-allocation fixed-width columnar binary encoder. Startup
   advertises `standard_conforming_strings=off` because the GoogleSQL frontend
   interprets backslash escapes in string literals.

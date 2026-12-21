@@ -47,12 +47,6 @@ Status OutOfRange(const std::string& type_name, const std::string& col,
 
 }  // namespace
 
-CivilKind CivilKindForSqlType(std::string_view name) {
-  if (IdentifierEquals(name, "DATETIME")) return CivilKind::kDatetime;
-  if (IdentifierEquals(name, "TIME")) return CivilKind::kTime;
-  return CivilKind::kNone;
-}
-
 Column::Column(ColumnName name, ValueType type, Constraint cst, uint8_t scale)
     : col_name_(std::move(name)),
       type_(type),
@@ -150,11 +144,7 @@ std::string Column::RuntimeSqlTypeName() const {
     case VT::kNumeric:
       return numeric_kind_ == NK::kBigNumeric ? "BIGNUMERIC" : "NUMERIC";
     case VT::kVarChar:
-      return interval_                                ? "INTERVAL"
-             : text_domain_ == TextDomain::kTimestamp ? "TIMESTAMP"
-             : civil_kind_ == CivilKind::kDatetime    ? "DATETIME"
-             : civil_kind_ == CivilKind::kTime        ? "TIME"
-                                                      : "STRING";
+      return "STRING";
     case VT::kBytes:
       return "BYTES";
     case VT::kDate:
@@ -301,7 +291,6 @@ class RuntimeTypeReader {
       c.SetDeclaredNumericKind(w == "NUMERIC" ? NK::kNumeric : NK::kBigNumeric);
     } else if (w == "STRING") {
       c.SetType(VT::kVarChar);
-      c.SetTextDomain(TextDomain::kString);
     } else if (w == "TIMESTAMP") {
       c.SetType(VT::kTimestamp);
     } else if (w == "DATETIME") {
@@ -351,9 +340,6 @@ std::string Column::CastTargetTypeName() const {
              std::to_string(numeric_scale_) + ")";
     }
     case VT::kVarChar:
-      if (interval_ || text_domain_ == TextDomain::kTimestamp ||
-          civil_kind_ != CivilKind::kNone)
-        return RuntimeSqlTypeName();
       return FormatSizedType("STRING", max_length_);
     case VT::kBytes:
       return FormatSizedType(IsVector() ? "VECTOR" : "BYTES", max_length_);
@@ -450,7 +436,7 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
                           std::to_string(VectorDimension()) + ", got " +
                           std::to_string(dim));
     }
-    if (value->type == VT::kVarChar && !value->IsInterval()) {
+    if (value->type == VT::kVarChar) {
       std::string payload;
       RETURN_IF_FAIL(ParseVectorText(value->value.varchar_value,
                                      VectorDimension(), &payload));
@@ -490,7 +476,7 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
                    ? N::TryFromUint64(static_cast<uint64_t>(v.int_value), p, s)
                    : N::TryFromInt64(v.int_value, p, s))
         : value->type == VT::kDouble ? N::FromDouble(v.double_value, p, s)
-        : (value->type == VT::kVarChar && !value->IsInterval())
+        : value->type == VT::kVarChar
             ? N::Parse(v.varchar_value, p, s)
             : StatusOr<N>(InvArg("cannot coerce " +
                                  std::string(ValueTypeToString(value->type)) +
@@ -549,7 +535,7 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
     *value = Value(value->AsString());
   }
   if (type_ == VT::kVarChar && value->type == VT::kVarChar &&
-      !value->IsInterval() && !IsValidUtf8Text(value->value.varchar_value)) {
+      !IsValidUtf8Text(value->value.varchar_value)) {
     return InvArg("invalid UTF-8 string for column " + col_name_.name);
   }
   if ((type_ == VT::kVarChar || type_ == VT::kBytes) && max_length_ > 0 &&
@@ -567,15 +553,15 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
 }
 
 Encoder& operator<<(Encoder& a, const Column& c) {
+  // Flags bits 1-3 and attr bits 4-5 held the retired VARCHAR interval,
+  // text-domain and civil-kind tags; they are always written as zero and
+  // rejected on decode (ADR-0011).
   const auto flags = static_cast<uint8_t>(
-      (c.unsigned_ ? 0x01U : 0U) | (c.interval_ ? 0x02U : 0U) |
-      ((static_cast<uint8_t>(c.text_domain_) & 0x03U) << 2U) |
-      ((c.collation_ & 0x03U) << 4U) |
+      (c.unsigned_ ? 0x01U : 0U) | ((c.collation_ & 0x03U) << 4U) |
       ((static_cast<uint8_t>(c.numeric_kind_) & 0x03U) << 6U));
   const auto attr_flags = static_cast<uint8_t>(
       (c.not_null_ ? 0x01U : 0U) | (c.default_value_.has_value() ? 0x02U : 0U) |
       (c.is_vector_ ? 0x04U : 0U) | (c.is_bool_ ? 0x08U : 0U) |
-      ((static_cast<uint8_t>(c.civil_kind_) & 0x03U) << 4U) |
       (c.HasNestedType() ? 0x40U : 0U) |
       ((c.type_ == VT::kArray || c.type_ == VT::kStruct) ? 0x80U : 0U));
   a << c.col_name_ << static_cast<uint8_t>(c.type_) << flags << c.integer_bits_
@@ -624,37 +610,29 @@ Decoder& DecodeColumnAt(Decoder& e, Column& c, size_t depth) {
       children.push_back(std::move(child));
     }
   }
-  const auto td = static_cast<uint8_t>((flags >> 2U) & 0x03U);
   c.type_ = static_cast<VT>(raw_type);
   c.unsigned_ = (flags & 0x01U) != 0U;
-  c.interval_ = (flags & 0x02U) != 0U;
-  c.text_domain_ = static_cast<TextDomain>(td);
   c.collation_ = static_cast<uint8_t>((flags >> 4U) & 0x03U);
   c.numeric_kind_ = static_cast<NK>((flags >> 6U) & 0x03U);
   c.not_null_ = (attr & 0x01U) != 0U;
   c.is_vector_ = (attr & 0x04U) != 0U;
   c.is_bool_ = (attr & 0x08U) != 0U;
-  const auto civil = static_cast<uint8_t>((attr >> 4U) & 3U);
-  c.civil_kind_ = static_cast<CivilKind>(civil);
   c.SetNumericParameters(prec, scale);
   const bool is_int = c.type_ == VT::kInt64, is_var = c.type_ == VT::kVarChar,
-             is_bytes = c.type_ == VT::kBytes, is_num = c.type_ == VT::kNumeric,
-             plain_var = is_var && !c.interval_;
+             is_bytes = c.type_ == VT::kBytes, is_num = c.type_ == VT::kNumeric;
   bool valid =
       raw_type <= static_cast<uint8_t>(kMaxValueType) &&
-      (!c.unsigned_ || is_int) && (!c.interval_ || is_var) && td <= 2 &&
-      c.collation_ <= 2 && (plain_var || (td == 0 && c.collation_ == 0)) &&
+      (flags & 0x0EU) == 0U && (attr & 0x30U) == 0U &&
+      (!c.unsigned_ || is_int) && c.collation_ <= 2 &&
+      (is_var || c.collation_ == 0) &&
       (c.numeric_kind_ == NK::kNone || c.type_ == VT::kDouble || is_num) &&
       (!is_num || c.numeric_kind_ != NK::kFloat32) &&
       (is_int ? IsValidIntBits(c.integer_bits_) : c.integer_bits_ == 64) &&
-      (c.max_length_ == 0 || is_bytes ||
-       (plain_var && c.text_domain_ != TextDomain::kTimestamp)) &&
+      (c.max_length_ == 0 || is_bytes || is_var) &&
       c.numeric_precision_ == prec && c.numeric_scale_ == scale &&
       ((attr & 0x80U) != 0U) ==
           (c.type_ == VT::kArray || c.type_ == VT::kStruct) &&
       !e.Failed() &&
-      (civil == 0 ||
-       (civil <= 2 && plain_var && c.text_domain_ != TextDomain::kTimestamp)) &&
       (!c.is_vector_ || (is_bytes && c.max_length_ > 0 &&
                          c.max_length_ <= kMaxVectorDimension)) &&
       (!c.is_bool_ || (is_int && !c.unsigned_ && c.integer_bits_ == 64));
@@ -671,57 +649,18 @@ Decoder& DecodeColumnAt(Decoder& e, Column& c, size_t depth) {
   return e;
 }
 
-Decoder& DecodeLegacyColumn(Decoder& e, Column& c) {
-  uint8_t enc = 0;
-  e >> c.col_name_ >> enc >> c.constraint_;
-  c.SetType(VT::kNull);
-  c.not_null_ = false;
-  c.default_value_.reset();
-  const bool is_num = (enc & 0x0FU) == static_cast<uint8_t>(VT::kNumeric);
-  const bool is_iv = !is_num && (enc & 0x08U) != 0U;
-  const uint8_t raw =
-      is_num ? static_cast<uint8_t>(VT::kNumeric) : (enc & 0x07U);
-  const bool is_int = raw == static_cast<uint8_t>(VT::kInt64),
-             is_var = raw == static_cast<uint8_t>(VT::kVarChar),
-             plain_var = is_var && !is_iv, bit7 = (enc & 0x80U) != 0U,
-             has_td = (enc & 0x40U) != 0U;
-  const uint8_t width = (enc >> 4U) & 0x03U;
-  const uint8_t coll =
-      plain_var ? static_cast<uint8_t>((bit7 ? 1U : 0U) | ((enc >> 4U) & 2U))
-                : 0;
-  if (((bit7 || width != 0) && !is_int && !plain_var) || coll > 2 ||
-      (has_td && !plain_var) || (is_iv && !is_var) ||
-      (plain_var && (width & 0x01U) != 0U && !has_td)) {
-    e.Fail();
-    return e;
-  }
-  c.SetType(static_cast<VT>(raw));
-  c.unsigned_ = is_int && bit7;
-  c.integer_bits_ =
-      !is_int || width == 0 ? 64 : static_cast<uint8_t>(4U << width);
-  c.interval_ = is_iv;
-  c.text_domain_ = !has_td                 ? TextDomain::kUnspecified
-                   : (width & 0x01U) != 0U ? TextDomain::kTimestamp
-                                           : TextDomain::kString;
-  c.collation_ = coll;
-  return e;
-}
-
 }  // namespace tinylamb
 
 uint64_t std::hash<tinylamb::Column>::operator()(
     const tinylamb::Column& c) const noexcept {
   uint64_t h = std::hash<tinylamb::ColumnName>()(c.Name());
   const uint64_t flags = (c.IsUnsigned() ? 1U : 0U) |
-                         (c.IsInterval() ? 2U : 0U) |
                          (c.IsNotNull() ? 4U : 0U) |
                          (c.HasDefault() ? 8U : 0U) | (c.IsBool() ? 16U : 0U);
   for (const uint64_t v : std::initializer_list<uint64_t>{
            std::hash<tinylamb::ValueType>()(c.Type()), flags, c.IntegerBits(),
-           static_cast<uint64_t>(c.GetTextDomain()),
-           static_cast<uint64_t>(c.GetCivilKind()), c.GetCollation(),
-           static_cast<uint64_t>(c.GetDeclaredNumericKind()), c.MaxLength(),
-           c.NumericPrecision(), c.NumericScale(),
+           c.GetCollation(), static_cast<uint64_t>(c.GetDeclaredNumericKind()),
+           c.MaxLength(), c.NumericPrecision(), c.NumericScale(),
            std::hash<tinylamb::Constraint>()(c.GetConstraint())}) {
     h = tinylamb::HashCombine64(h, v);
   }

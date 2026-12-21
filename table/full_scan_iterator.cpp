@@ -1123,7 +1123,7 @@ void FullScanIterator::BuildTypedDecodePlan() {
                       (kept_cursor < kept->size() && (*kept)[kept_cursor] == i);
     const Column& col_def = schema.GetColumn(i);
     const ValueType type = col_def.Type();
-    if (keep && (col_def.IsInterval() || col_def.GetCollation() != 0 ||
+    if (keep && (col_def.GetCollation() != 0 ||
                  (type != ValueType::kInt64 && type != ValueType::kDate &&
                   type != ValueType::kTime && type != ValueType::kDouble &&
                   type != ValueType::kVarChar && type != ValueType::kBytes))) {
@@ -2001,8 +2001,6 @@ void FullScanIterator::MaterializeColumnarRow(std::span<const slot_t> cols,
           const Column& sc = table_->schema_.GetColumn(col_idx);
           if (sc.GetCollation() != 0) {
             current_row_.values_[k].SetCollation(sc.GetCollation());
-          } else if (sc.IsInterval()) {
-            current_row_.values_[k].SetInterval();
           }
         }
         break;
@@ -2700,8 +2698,7 @@ bool FullScanIterator::TryEnterStubPage() {
   const Schema& schema = table_->GetSchema();
   for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
     const ValueType type = schema.GetColumn(i).Type();
-    if (schema.GetColumn(i).IsInterval() ||
-        schema.GetColumn(i).GetCollation() != 0 ||
+    if (schema.GetColumn(i).GetCollation() != 0 ||
         (type != ValueType::kInt64 && type != ValueType::kDate &&
          type != ValueType::kTime && type != ValueType::kDouble &&
          type != ValueType::kVarChar)) {

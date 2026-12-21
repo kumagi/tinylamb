@@ -587,8 +587,6 @@ bool CheckUniqueJoinPair(const Table& dt, const Str& dn, const Table& kt,
   const Column* kc = FindBareCol(kt, kn, k_off);
   if (dc == nullptr || kc == nullptr || dc->Type() != kc->Type() ||
       dc->IsUnsigned() != kc->IsUnsigned() ||
-      dc->IsInterval() != kc->IsInterval() ||
-      dc->GetTextDomain() != kc->GetTextDomain() ||
       dc->GetCollation() != kc->GetCollation() ||
       CollationOf(dc->GetCollation()) == Collation::kCaseInsensitive ||
       !IsUniqueOrPk(*dc)) {
@@ -981,7 +979,7 @@ bool ConstMatchesDomain(const Expr& key, const Value& c, const Schema& sc) {
 Opt<Value> NormConstCollation(const Expr& key, const Value& c,
                               const Schema& sc) {
   if (CollationOfExpression(key, sc) != Collation::kCaseInsensitive ||
-      c.type != VT::kVarChar || c.IsInterval()) {
+      c.type != VT::kVarChar) {
     return c;
   }
   return c.Collation() == static_cast<uint8_t>(Collation::kBinary)
@@ -991,8 +989,7 @@ Opt<Value> NormConstCollation(const Expr& key, const Value& c,
 }
 
 Collation ValColl(const Value& v) {
-  return (v.type == VT::kVarChar && !v.IsInterval()) ? CollationOf(v)
-                                                     : Collation::kNone;
+  return v.type == VT::kVarChar ? CollationOf(v) : Collation::kNone;
 }
 bool HasCollation(const Expr& e) {
   return e && ((e->Type() == TT::kFunctionCallExp &&
@@ -1587,11 +1584,8 @@ bool SamePhysicalJoinColType(const ScopeMaps& osc, const Col& oc,
       itbl.HasValue() ? FindBareCol(*itbl.Value(), ic.name) : nullptr;
   return ocol != nullptr && icol != nullptr && ocol->Type() == icol->Type() &&
          ocol->IsUnsigned() == icol->IsUnsigned() &&
-         ocol->IsInterval() == icol->IsInterval() &&
          ocol->IsVector() == icol->IsVector() &&
-         ocol->GetCollation() == icol->GetCollation() &&
-         ocol->GetTextDomain() == icol->GetTextDomain() &&
-         ocol->GetCivilKind() == icol->GetCivilKind();
+         ocol->GetCollation() == icol->GetCollation();
 }
 
 enum class ConjClass : uint8_t { kInner, kCross, kReject };

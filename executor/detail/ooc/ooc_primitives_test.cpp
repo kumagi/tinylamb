@@ -28,6 +28,7 @@
 #include "executor/detail/query_memory.hpp"
 #include "expression/data_chunk.hpp"
 #include "transaction/transaction.hpp"
+#include "type/interval.hpp"
 
 namespace tinylamb {
 namespace {
@@ -339,12 +340,12 @@ TEST(ChunkCodecTest, RoundTripsTypedNullHeteroPositionsAndLargeStrings) {
   chunk.Append(
       Row({Value(int64_t{-10}), Value(int64_t{99}).WithUnsigned(),
            Value::DateFromDays(19500), Value(2.5), Value(std::string(big)),
-           Value("Alpha").WithCollation(2), Value("1 day").WithInterval(),
+           Value("Alpha").WithCollation(2), Value::Interval({.days = 1}),
            Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64")}),
       RowPosition(11, 3));
   chunk.Append(Row({Value(), Value(), Value(), Value(), Value(),
                     Value("beta").WithCollation(2),
-                    Value("2 days").WithInterval(), Value()}),
+                    Value::Interval({.days = 2}), Value()}),
                RowPosition(12, 7));
   chunk.ColumnAt(0).SetAllowHeterogeneous(true);
   // Trigger heterogeneous column on column 0 by mixing ValueType::kVarChar.

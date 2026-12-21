@@ -1476,15 +1476,6 @@ TEST(ScanFilterTest, NativeTemporalCompileMatchAndCrossTypeGuards) {
       schema));
   EXPECT_FALSE(relational_detail::IsNonThrowingScanFilter(
       cmp("ts", BO::kEquals, Value("abc")), schema));
-
-  Column legacy_iv(ColumnName("iv"), ValueType::kVarChar);
-  legacy_iv.SetInterval(true);
-  const Schema legacy_sc(
-      "leg", {Column(ColumnName("ts"), ValueType::kTimestamp), legacy_iv});
-  const CompiledScanFilter leg_f =
-      CompileScanFilter({cmp("ts", BO::kLessThan, ts1)}, legacy_sc);
-  EXPECT_TRUE(leg_f.simple.empty());
-  EXPECT_EQ(leg_f.residual.size(), 1U);
 }
 
 }  // namespace

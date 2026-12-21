@@ -29,6 +29,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -302,43 +303,19 @@ TEST(ParameterSlotTest, SamePrintedExpressionKeepsDistinctSubqueriesDistinct) {
                             UnaryExpressionExp(e2, UnaryOperation::kNot)));
 }
 
-TEST(ParameterSlotTest, TemporalLiteralsKeepDistinctMetadata) {
-  const Value text("01:02:03");
-  auto civil = std::make_shared<ConstantValue>(text, CivilKind::kTime);
-  auto timestamp = std::make_shared<ConstantValue>(
-      Value("2024-06-30 10:00:00+00"), TextDomain::kTimestamp);
-  const std::vector<Value> expected{timestamp->GetValue()};
-  size_t cursor = 0;
-  bool ok = true;
-
-  auto slotted = SlotizeLiterals(timestamp, &cursor, &ok, &expected);
-
-  ASSERT_TRUE(ok);
-  EXPECT_EQ(slotted->AsConstantValue().GetTextDomain(), TextDomain::kTimestamp);
-  EXPECT_FALSE(SameQuerySubtrees(civil, ConstantValueExp(text)));
-  EXPECT_EQ(SlotizeLiterals(civil, &cursor, &ok), civil);
-  EXPECT_FALSE(ok);
-  EXPECT_EQ(cursor, 1U);
-}
-
 TEST(ParameterSlotTest, SameQuerySubtreesRespectsConstantTagsAndContainers) {
   const Value plain_int(int64_t{5});
   const Value unsigned_int = Value(int64_t{5}).WithUnsigned();
-  const Value interval_str = Value("0-0 1 0:0:0").WithInterval();
+  const Value interval = Value::Interval(IntervalValue::Parse("0-0 1 0:0:0"));
   const Value plain_str("0-0 1 0:0:0");
   const Value ci_str = Value("0-0 1 0:0:0").WithCollation(2);
 
   EXPECT_FALSE(SameQuerySubtrees(ConstantValueExp(plain_int),
                                  ConstantValueExp(unsigned_int)));
-  EXPECT_FALSE(SameQuerySubtrees(ConstantValueExp(interval_str),
+  EXPECT_FALSE(SameQuerySubtrees(ConstantValueExp(interval),
                                  ConstantValueExp(plain_str)));
   EXPECT_FALSE(
       SameQuerySubtrees(ConstantValueExp(plain_str), ConstantValueExp(ci_str)));
-  EXPECT_FALSE(SameQuerySubtrees(
-      std::make_shared<ConstantValue>(Value(std::string("2026-01-01")),
-                                      TextDomain::kTimestamp),
-      std::make_shared<ConstantValue>(Value(std::string("2026-01-01")),
-                                      TextDomain::kString)));
 
   auto build_agg = [](const Expression& trailing,
                       const Expression& where_expr) {

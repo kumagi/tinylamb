@@ -287,11 +287,7 @@ bool ZoneMap::MayMatch(BinaryOperation operation, const Value& constant) const {
   if (envelope_untrusted_ || !minimum_ || !maximum_) {
     return value_count_ > 0;
   }
-  const bool legacy_interval =
-      (constant.type == ValueType::kVarChar && constant.IsInterval()) ||
-      (minimum_->type == ValueType::kVarChar && minimum_->IsInterval());
-  if (minimum_->type != constant.type || legacy_interval ||
-      has_collated_values_ ||
+  if (minimum_->type != constant.type || has_collated_values_ ||
       CollationOf(constant) == Collation::kCaseInsensitive) {
     return true;
   }

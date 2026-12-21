@@ -289,9 +289,10 @@ Summary of the 8 merge gates in [`ARCHITECTURE.md`](ARCHITECTURE.md) §6:
    may reference or re-add them.
 9. **Server protocol**: PostgreSQL v3 Simple Query (`Q`) and Extended Query
    (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`) with Text
-   (`format=0`) and Binary (`format=1`, big-endian int8/float8/date + raw
-   UTF-8 text) result formats; unsupported frontend message types fail with
-   SQLSTATE `0A000`.
+   (`format=0`) and Binary (`format=1`, big-endian int8/float8/date/time/
+   timestamp/timestamptz/interval + raw UTF-8 text) result formats;
+   TIMESTAMP/DATETIME/TIME/INTERVAL map to OIDs 1184/1114/1083/1186.
+   Unsupported frontend message types fail with SQLSTATE `0A000`.
 10. **OOC memory accounting & error codes**
     ([ADR-0003](docs/adr/0003-memory-budget-thresholds.md),
     [ADR-0004](docs/adr/0004-query-memory-grants.md),

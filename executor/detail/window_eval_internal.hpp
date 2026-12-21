@@ -70,8 +70,7 @@ struct alignas(64) PaddedAtomicBool {
 [[nodiscard]] inline uint64_t HashWindowValue(  // NOLINT(misc-no-recursion)
     const Value& value, size_t depth = 0) {
   if (depth < 64 && !value.IsNull()) {
-    if (value.type == ValueType::kVarChar && !value.IsInterval() &&
-        !value.IsJson()) {
+    if (value.type == ValueType::kVarChar && !value.IsJson()) {
       return HashFoldedForCollation(value.value.varchar_value);
     }
     if (value.type == ValueType::kStruct) {
@@ -203,7 +202,7 @@ struct WindowRuntime {
 
 struct WindowColTypeSummary {
   bool seen_non_null{false}, mixed{false}, saw_unsafe{false},
-      is_unsigned{false}, is_interval{false};
+      is_unsigned{false};
   ValueType first_type{ValueType::kNull}, type{ValueType::kNull};
 
   static bool IsComplexType(ValueType vt) {
@@ -220,13 +219,12 @@ struct WindowColTypeSummary {
     if (vt == ValueType::kNull) {
       return;
     }
-    const bool u = v.IsUnsigned(), iv = v.IsInterval();
+    const bool u = v.IsUnsigned();
     if (!seen_non_null) {
       seen_non_null = true;
       first_type = type = vt;
       is_unsigned = u;
-      is_interval = iv;
-    } else if (type != vt || is_unsigned != u || is_interval != iv) {
+    } else if (type != vt || is_unsigned != u) {
       mixed = true;
     }
   }
@@ -243,8 +241,7 @@ struct WindowColTypeSummary {
       return;
     }
     saw_unsafe = unsafe;
-    if (o.mixed || type != o.type || is_unsigned != o.is_unsigned ||
-        is_interval != o.is_interval) {
+    if (o.mixed || type != o.type || is_unsigned != o.is_unsigned) {
       mixed = true;
     }
   }
@@ -255,7 +252,6 @@ struct WindowColTypeSummary {
       *all_uniform = false;
     } else if (seen_non_null) {
       *col = Column(col->Name(), type);
-      col->SetInterval(is_interval);
       col->SetUnsigned(is_unsigned);
       if (saw_unsafe || IsComplexType(type)) {
         *all_uniform = false;

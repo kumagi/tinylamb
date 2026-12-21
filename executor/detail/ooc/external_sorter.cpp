@@ -263,9 +263,6 @@ Status CheckStoreAlive(SpillStore* store,
       *preview_out = EncodeDoublePreview(v.value.double_value, asc);
       return KeyPreviewKind::kDouble;
     case ValueType::kVarChar: {
-      if (v.IsInterval()) {
-        return KeyPreviewKind::kNone;
-      }
       const std::string_view sv = v.value.varchar_value;
       if (!ignore_coll && !fold_ci && EnumRank(sv) >= 0) {
         return KeyPreviewKind::kNone;
@@ -299,8 +296,7 @@ Status CheckStoreAlive(SpillStore* store,
     return order.NullsFirst() ? (lhs_null ? -1 : 1) : (lhs_null ? 1 : -1);
   }
   if ((key.ignore_collation_tags || key.fold_ci_values) &&
-      lhs.type == ValueType::kVarChar && rhs.type == ValueType::kVarChar &&
-      !lhs.IsInterval() && !rhs.IsInterval()) {
+      lhs.type == ValueType::kVarChar && rhs.type == ValueType::kVarChar) {
     const bool fold = key.fold_ci_values;
     const int raw = CompareFoldedVarChar(
         lhs.value.varchar_value,
@@ -636,8 +632,7 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
         if (v.IsNull()) {
           continue;
         }
-        if ((v.type == ValueType::kVarChar && v.IsInterval()) || v.IsVector() ||
-            v.IsJson() || v.Collation() != 0 ||
+        if (v.IsVector() || v.IsJson() || v.Collation() != 0 ||
             !ooc::TupleRowLayout::IsSupportedType(v.type) || v.IsNumeric() ||
             v.type == ValueType::kBytes) {
           radix_ok = false;

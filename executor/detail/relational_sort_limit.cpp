@@ -225,7 +225,7 @@ Uint EncKeyPfx(const Value& v, const SortKeyOrder& spec, bool* exact,
       return clamp((bits & kMsb) != 0 ? ~bits : (bits | kMsb));
     }
   }
-  if (v.type == VT::kVarChar && !v.IsCaseInsensitive() && !v.IsInterval()) {
+  if (v.type == VT::kVarChar && !v.IsCaseInsensitive()) {
     const std::string_view sv = v.value.varchar_value;
     if (MayBeComplianceEnumSpelling(sv)) [[unlikely]] {
       return bail();
@@ -332,13 +332,7 @@ Column ProjectionExpressionColumn(std::string_view name, const Expr& expr,
       b = TrimAsciiWhitespace(b.substr(0, op));
     }
     const bool is_str = b == "string" || b == "varchar" || b == "char";
-    r.SetInterval(b == "interval");
-    r.SetCivilKind(CivilKindForSqlType(b));
     r.SetUnsigned(b.starts_with("uint"));
-    if (b == "timestamp" || is_str) {
-      r.SetTextDomain(b == "timestamp" ? TextDomain::kTimestamp
-                                       : TextDomain::kString);
-    }
     constexpr std::array<std::pair<std::string_view, uint8_t>, 6> kBits = {
         {{"int8", 8},
          {"uint8", 8},
@@ -382,9 +376,6 @@ Column ProjectionExpressionColumn(std::string_view name, const Expr& expr,
     if (const Value& c = expr->AsConstantValue().GetValue(); !c.IsNull()) {
       Column r(name, c.type);
       r.SetUnsigned(c.IsUnsigned());
-      r.SetInterval(c.IsInterval());
-      r.SetTextDomain(expr->AsConstantValue().GetTextDomain());
-      r.SetCivilKind(expr->AsConstantValue().GetCivilKind());
       return r;
     }
     return Column(name, VT::kNull);

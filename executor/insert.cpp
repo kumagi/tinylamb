@@ -49,9 +49,6 @@ std::string KeyString(const Value& value) {
     return "\x01I:" + std::to_string(iv.months) + "/" +
            std::to_string(iv.days) + "/" + std::to_string(iv.nanos);
   }
-  if (canonical.type == ValueType::kVarChar && canonical.IsInterval()) {
-    return "\x01I:" + canonical.AsString();
-  }
   std::string text = canonical.AsString();
   if (!text.empty() && text[0] == '\x01') {
     text.insert(text.begin(), '\x01');
@@ -74,8 +71,7 @@ const Index* FindFastUniqueIndex(const Table& target, const Transaction& txn,
            col.Type() == ValueType::kTimestamp ||
            col.Type() == ValueType::kDatetime ||
            col.Type() == ValueType::kTime ||
-           (col.Type() == ValueType::kVarChar && !col.IsInterval() &&
-            col.GetCollation() == 0);
+           (col.Type() == ValueType::kVarChar && col.GetCollation() == 0);
   });
   if (!simple_types) {
     return nullptr;

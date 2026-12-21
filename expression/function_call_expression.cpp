@@ -749,8 +749,7 @@ StatusOr<CT> ToCivil(const Value& val) {
     FAIL_IF(!IsValidTimeNanos(ns), "TIME value out of range");
     return CivilFromDaySec(0, ns / kSecNs, ns % kSecNs);
   }
-  FAIL_IF(!IsStr(val) || val.IsInterval(),
-          "requires DATE, DATETIME or TIMESTAMP");
+  FAIL_IF(!IsStr(val), "requires DATE, DATETIME or TIMESTAMP");
   const SV s(Sv(val));
   FAIL_IF(!ParseCivilTime(s, &ct),
           "invalid DATE, DATETIME or TIMESTAMP value: " + string(s));
@@ -2227,7 +2226,7 @@ ValOr EvalCastVector(const string& name, const Vals& av, bool safe) {
     string payload;
     return enc(EncodeVectorPayload(flts, &payload), payload);
   }
-  if (IsStr(val) && !val.IsInterval()) {
+  if (IsStr(val)) {
     string payload;
     return enc(ParseVectorText(Sv(val), dim, &payload), payload);
   }
@@ -4333,7 +4332,7 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
       LET(CT, ct, ToCivil(av[0]));
       LET(CT, sh, ShiftTz(ct, tz, false, true));
       utc_ct = sh;
-    } else if (IsStr(av[0]) && !av[0].IsInterval()) {
+    } else if (IsStr(av[0])) {
       CT ct;
       SV zone;
       FAIL_IF(!ParseStrictCivilTimeWithZone(Sv(av[0]), &ct, &zone, true),
@@ -4754,8 +4753,7 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
     PREP(1, AsciiToUpper(name));
     if (id == SF::kSafeConvertBytesToString)
       TRY(CheckTextKind(av[0], "SAFE_CONVERT_BYTES_TO_STRING", true, false));
-    FAIL_IF(id == SF::kToHex && !IsByt(av[0]) &&
-                (!IsStr(av[0]) || av[0].IsInterval()),
+    FAIL_IF(id == SF::kToHex && !IsByt(av[0]) && !IsStr(av[0]),
             "TO_HEX requires BYTES or STRING");
     string storage;
     LET(TextEncoding, text, TextEncoding::Prepare(id, RawV(av[0], storage)));
@@ -5301,8 +5299,7 @@ ValOr ExecuteFixedBuiltin(SF id, std::span<const Value> args) {
       if (!date.IsNull() && !IsDat(date)) return Status::kInvalidArgument;
     }
     const auto& unit = args.back();
-    if (!unit.IsNull() && (!IsStr(unit) || unit.IsInterval()))
-      return Status::kInvalidArgument;
+    if (!unit.IsNull() && !IsStr(unit)) return Status::kInvalidArgument;
     const auto name = ScalarFunctionName(id);
     if (id == SF::kDateDiff)
       return EvalDatetimeOrTimestampDiff(string(name), args);
@@ -5324,8 +5321,7 @@ ValOr ExecuteFixedBuiltin(SF id, std::span<const Value> args) {
     if (arg.IsNull()) continue;
     const bool integer =
         id == SF::kDateFromUnixDate || (id == SF::kAddMonths && i == 1);
-    if (integer ? !IsInt(arg) || arg.IsUnsigned() || arg.IsInterval()
-                : !IsDat(arg))
+    if (integer ? !IsInt(arg) || arg.IsUnsigned() : !IsDat(arg))
       return Status::kInvalidArgument;
   }
   if (id == SF::kUnixDate) return EvalUnixDate(args[0]);

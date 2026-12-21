@@ -227,7 +227,8 @@ TEST_F(RelationalRegressionTest, SingleUseCteFiltersCrossLeftJoinTowardBuild) {
       std::vector<Row>({Row({Value(1), Value(1)}), Row({Value(2), Value()})}));
 }
 
-TEST_F(RelationalRegressionTest, StringColumnFiltersCompareTimestampInstants) {
+TEST_F(RelationalRegressionTest,
+       StringColumnFiltersCompareTimestampShapedTextByByteOrder) {
   auto context = rs_->BeginContext();
   using namespace relational_detail;
   Relation source;

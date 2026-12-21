@@ -233,10 +233,7 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
                                right.value.timestamp_value);
     }
     if (left.type == VT::kVarChar && right.type == VT::kVarChar &&
-        !left.IsCaseInsensitive() && !right.IsCaseInsensitive() &&
-        !left.IsInterval() && !right.IsInterval() &&
-        !(LooksLikeTimestampText(left.value.varchar_value) &&
-          LooksLikeTimestampText(right.value.varchar_value))) {
+        !left.IsCaseInsensitive() && !right.IsCaseInsensitive()) {
       return ComparePositional(pred.op, left.value.varchar_value,
                                right.value.varchar_value);
     }
@@ -254,7 +251,7 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
     return false;
   }
   if (pred.plain_string_payload && value.type == VT::kVarChar) {
-    if (value.IsCaseInsensitive() || value.IsInterval()) {
+    if (value.IsCaseInsensitive()) {
       return RecordExactEval(TryBinary(pred.op, value, pred.constant), error);
     }
     return ComparePositional(pred.op, value.value.varchar_value,
@@ -525,8 +522,7 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
       compiled.double_constant = d;
     }
   } else if (const_type == VT::kVarChar &&
-             !compiled.constant.IsCaseInsensitive() &&
-             PlainStringComparable(compiled.constant.value.varchar_value)) {
+             !compiled.constant.IsCaseInsensitive()) {
     compiled.plain_string_payload = true;
   }
   if (!compiled.int_payload && !compiled.double_payload &&
@@ -603,8 +599,7 @@ bool AddStringMember(const Value& v, MembershipStringSet* out,
     *contains_null = true;
     return true;
   }
-  if (v.type != VT::kVarChar || v.Collation() != 0 ||
-      !PlainStringComparable(v.AsStringView())) {
+  if (v.type != VT::kVarChar || v.Collation() != 0) {
     return false;
   }
   out->emplace(v.AsStringView());
@@ -682,7 +677,7 @@ bool IsNonThrowingLocalFilter(  // NOLINT(misc-no-recursion)
       return false;
     }
     const Column& col = local_schema.GetColumn(*offset);
-    if (col.Type() != VT::kVarChar || col.IsInterval()) {
+    if (col.Type() != VT::kVarChar) {
       return false;
     }
     const Value& pat = binary.Right()->AsConstantValue().GetValue();
@@ -860,7 +855,7 @@ Opt<PrebuiltMembershipPredicate> TryCompileConstantInMembership(
   }
   const Column& probe_col = schema.GetColumn(*offset);
   const VT probe_type = probe_col.Type();
-  if (probe_col.IsInterval() || probe_col.IsUnsigned() ||
+  if (probe_col.IsUnsigned() ||
       !OneOf(probe_type, VT::kInt64, VT::kDate, VT::kTime, VT::kVarChar)) {
     return std::nullopt;
   }
@@ -1172,7 +1167,7 @@ bool TryCollapseContiguousIntervals(
       if (bi == 0 && pi == 0) {
         common_col = p.column;
         const Column& cmeta = schema.GetColumn(common_col);
-        if (cmeta.IsUnsigned() || cmeta.IsInterval()) {
+        if (cmeta.IsUnsigned()) {
           return false;
         }
         if (cmeta.Type() == VT::kDouble) {
@@ -1318,14 +1313,6 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
                                              const FilterCompileEnv* env,
                                              bool compile_residual) {
   CompiledScanFilter compiled;
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    // Legacy kVarChar-tagged INTERVAL columns bail out to avoid string
-    // predicate confusion; native kInterval is rejected per-predicate above.
-    if (schema.GetColumn(i).IsInterval()) {
-      compiled.residual = predicates;
-      return compiled;
-    }
-  }
   Vec<CompiledScanFilter::DisjunctiveBranch> branches;
   bool seen_may_throw = false;
   for (const Expr& predicate : predicates) {
@@ -1663,8 +1650,7 @@ bool MatchPrebuiltMembership(const Row& row,
       return false;
     }
     bool found = false;
-    if (!probe.IsCaseInsensitive() &&
-        PlainStringComparable(probe.AsStringView())) {
+    if (!probe.IsCaseInsensitive()) {
       found = pred.string_values->contains(probe.AsStringView());
     } else {
       for (const auto& member : *pred.string_values) {

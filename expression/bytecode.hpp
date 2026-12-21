@@ -202,7 +202,6 @@ struct BytecodeColumnView {
 
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
-  bool is_interval{false};
   bool is_uniform{true};
   bool has_null{false};
   const uint8_t* nulls{nullptr};
@@ -310,7 +309,6 @@ struct BytecodeColumnSink {
   ValueType type{ValueType::kNull};
   bool is_uniform{true};
   bool is_unsigned{false};
-  bool is_interval{false};
   bool has_null{false};
   bool may_borrow_constant_strings{false};
   std::vector<uint8_t>* nulls{nullptr};

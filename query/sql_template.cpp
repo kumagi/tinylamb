@@ -144,8 +144,7 @@ struct Binder {
     switch (expr->Type()) {
       case TT::kConstantValue: {
         const Value cur = expr->AsConstantValue().GetValue();
-        if (expr->AsConstantValue().GetCivilKind() != CivilKind::kNone ||
-            cur.type == VT::kDatetime || cur.type == VT::kTime)
+        if (cur.type == VT::kDatetime || cur.type == VT::kTime)
           return InvArg("civil time literals require parsing");
         if (cur.IsNull() || (!IsBindableLiteral(cur) && !cur.IsBytes() &&
                              cur.type != VT::kTimestamp)) {
@@ -188,17 +187,7 @@ struct Binder {
         if (cur.IsBytes() != param.IsBytes()) {
           return InvArg("SQL template literal type mismatch: bytes/non-bytes");
         }
-        const TextDomain domain = param.type == VT::kVarChar
-                                      ? expr->AsConstantValue().GetTextDomain()
-                                      : TextDomain::kUnspecified;
-        if (domain == TextDomain::kTimestamp) {
-          auto norm = NormalizeTimestampText(Str(param.value.varchar_value));
-          if (!norm) {
-            return InvArg("SQL template invalid TIMESTAMP literal");
-          }
-          param = Value(std::move(*norm));
-        }
-        return make_shared<ConstantValue>(std::move(param), domain);
+        return make_shared<ConstantValue>(std::move(param));
       }
       case TT::kColumnValue:
         return ColumnValueExp(expr->AsColumnValue().GetColumnName());

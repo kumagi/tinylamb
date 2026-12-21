@@ -89,9 +89,8 @@ std::string RawTextOrString(const Value& v) {
 }
 std::string RuntimeElementSqlType(const Value& v) {
   return v.IsArray() ? "ARRAY<" + v.ArrayElementSqlType() + ">"
-         : (v.type == kInt64 && v.IsUnsigned()) ? "UINT64"
-         : (v.type == kVarChar && v.IsInterval())
-             ? "INTERVAL"
+         : (v.type == kInt64 && v.IsUnsigned())
+             ? "UINT64"
              : std::string(ElementSqlTypeName(v.type));
 }
 std::string CanonicalArrayElemType(SV type) {
@@ -104,16 +103,6 @@ std::string CanonicalArrayElemType(SV type) {
          : OneOf(b, "VARCHAR", "TEXT", "CHAR", "STRING") ? "STRING"
          : OneOf(b, "BOOLEAN", "BOOL")                   ? "BOOL"
                                                          : up;
-}
-bool LooksLikeZonedTimestampText(SV s) {
-  auto dig = [](char c) { return c >= '0' && c <= '9'; };
-  static constexpr std::array<size_t, 12> kIdx = {0, 1, 2,  3,  5,  6,
-                                                  8, 9, 11, 12, 14, 15};
-  const size_t z = s.size() >= 20 ? s.find_first_of("+-", 17) : SV::npos;
-  return z != SV::npos && z + 3 <= s.size() && s[4] == '-' && s[7] == '-' &&
-         s[10] == ' ' && s[13] == ':' && s[16] == ':' &&
-         rg::all_of(kIdx, [&](size_t i) { return dig(s[i]); }) &&
-         rg::all_of(s.substr(z + 1), dig);
 }
 
 template <typename Out>
@@ -662,11 +651,6 @@ StatusOr<Value> FinishColdState(auto& cold, AT type, int64_t n) {
       std::string et = (cold.elem_type_.empty() && first != nullptr)
                            ? RuntimeElementSqlType(*first)
                            : cold.elem_type_;
-      if ((cold.infer_timestamp_ || cold.elem_type_.empty()) &&
-          et == "STRING" && first != nullptr && first->type == kVarChar &&
-          LooksLikeZonedTimestampText(first->value.varchar_value)) {
-        et = "TIMESTAMP";
-      }
       return Value::Array(cold.array_values_,
                           et.empty() ? "INT64" : std::move(et));
     }
@@ -803,27 +787,18 @@ void CollectAggregates(const Expression& expression,
 static std::string ArrayAggElementSqlType(const Expression& arg,
                                           const Column& col,
                                           std::span<const Value> values) {
-  // A text Value cannot distinguish TIME, DATETIME, TIMESTAMP and STRING.
-  // Inspect the declared input even when the frame has non-NULL elements.
-  const Value* first = FirstNonNull(values);
-  if (first && (first->type != kVarChar || first->IsInterval()))
+  if (const Value* first = FirstNonNull(values)) {
     return RuntimeElementSqlType(*first);
-  if (arg) {
-    if (col.Type() == kVarChar &&
-        (col.GetCivilKind() != CivilKind::kNone ||
-         col.GetTextDomain() == TextDomain::kTimestamp || col.IsInterval()))
-      return col.RuntimeSqlTypeName();
-    if (!first) {
-      if (arg->Type() == TypeTag::kCastExp)
-        return arg->AsCastExpression().TargetTypeName();
-      if (col.Type() == kInt64 && col.IsUnsigned()) return "UINT64";
-      if (col.Type() == kArray && !values.empty())
-        return col.RuntimeSqlTypeName();
-      if (auto t = ElementSqlTypeName(col.Type()); !t.empty())
-        return std::string(t);
-    }
   }
-  if (first) return RuntimeElementSqlType(*first);
+  if (arg) {
+    if (arg->Type() == TypeTag::kCastExp)
+      return arg->AsCastExpression().TargetTypeName();
+    if (col.Type() == kInt64 && col.IsUnsigned()) return "UINT64";
+    if (col.Type() == kArray && !values.empty())
+      return col.RuntimeSqlTypeName();
+    if (auto t = ElementSqlTypeName(col.Type()); !t.empty())
+      return std::string(t);
+  }
   return values.empty() ? "" : "INT64";
 }
 
@@ -853,20 +828,12 @@ Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
     if (t == kArrayAgg) {
       shape.resolved_element_type =
           ArrayAggElementSqlType(agg->Child(), col, {});
-      // Legacy projections can carry timestamp text in an untyped VARCHAR.
-      // Never reclassify a declared STRING based on its first value.
-      shape.infer_timestamp = col.Type() == kVarChar &&
-                              col.GetTextDomain() == TextDomain::kUnspecified &&
-                              col.GetCivilKind() == CivilKind::kNone &&
-                              !col.IsInterval();
     } else {
-      const TextDomain dom = col.GetTextDomain();
       shape.resolved_element_type =
           OneOf(col.Type(), kTimestamp, kDatetime, kTime, kInterval)
               ? std::string(ElementSqlTypeName(col.Type()))
-          : dom == TextDomain::kString    ? "STRING"
-          : dom == TextDomain::kTimestamp ? "TIMESTAMP"
-                                          : "";
+          : col.Type() == kVarChar ? "STRING"
+                                   : "";
     }
   }
   shape.sum_is_uint64 = t == kSum && shape.resolved_element_type == "UINT64";
@@ -917,7 +884,6 @@ struct Acc::ColdState {
   std::optional<double> percentile_p_;
   // Shared by disjoint ARRAY_AGG/APPROX_QUANTILES/ARRAY_CONCAT/ELEMENTWISE_*.
   std::string elem_type_;
-  bool infer_timestamp_{false};
   EF sx = 0, sxx = 0, sy = 0, syy = 0, sxy = 0;
   size_t concat_array_count_ = 0, percentile_null_count_ = 0;
   int64_t sketch_precision_ = 0;
@@ -941,7 +907,6 @@ Acc::AggregateAccumulator(const AggregateExpression* aggregate,
     ColdState& cold = EnsureCold();
     if (keep_elem) {
       cold.elem_type_ = shape.resolved_element_type;
-      cold.infer_timestamp_ = shape.infer_timestamp;
     }
     if (shape.needs_buffer) {
       cold.buffer_ = std::make_unique<std::vector<AggregateInput>>();
@@ -1323,9 +1288,6 @@ void ApproxQuantilesKll::Add(const Value& value) {
     const SV s = value.type == kVarChar ? value.value.varchar_value : SV{};
     all_bool_text =
         all_bool_text && value.type == kVarChar && OneOf(s, "true", "false");
-    saw_timestamp_text =
-        saw_timestamp_text || (s.size() >= 20 && s[4] == '-' && s[7] == '-' &&
-                               s[10] == ' ' && s.find('+', 19) != SV::npos);
   }
   EnsureKllLevels(*this, 1);
   levels[0].push_back(value);
@@ -1345,7 +1307,6 @@ void ApproxQuantilesKll::Merge(const ApproxQuantilesKll& other) {
         saw_non_null ? first_non_null_type : other.first_non_null_type;
     saw_non_null = true;
     all_bool_text = all_bool_text && other.all_bool_text;
-    saw_timestamp_text = saw_timestamp_text || other.saw_timestamp_text;
   }
   EnsureKllLevels(*this, other.levels.size());
   for (size_t h = 0; h < other.levels.size(); ++h) {
@@ -1417,7 +1378,6 @@ std::vector<Value> ApproxQuantilesKll::ExtractQuantiles(
 
 std::string ApproxQuantilesKll::InferElementTypeName() const {
   return (saw_non_null && all_bool_text)  ? "BOOL"
-         : saw_timestamp_text             ? "TIMESTAMP"
          : first_non_null_type == kDouble ? "DOUBLE"
          : OneOf(first_non_null_type, kNumeric, kVarChar, kDate, kBytes,
                  kTimestamp, kDatetime, kTime, kInterval)

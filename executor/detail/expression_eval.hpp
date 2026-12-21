@@ -150,7 +150,6 @@ struct ApproxQuantilesKll {
   bool has_endpoints{false};
   bool saw_non_null{false};
   bool all_bool_text{true};
-  bool saw_timestamp_text{false};
   ValueType first_non_null_type{ValueType::kNull};
   std::vector<std::vector<Value>> levels;
   std::vector<uint8_t> level_parity;
@@ -166,7 +165,6 @@ struct AggregateAccumulator {
     bool distinct_mode{false};
     bool sum_is_uint64{false};
     bool needs_buffer{false};
-    bool infer_timestamp{false};
     std::string resolved_element_type;
   };
   [[nodiscard]] static size_t ColdStateBytes() noexcept;

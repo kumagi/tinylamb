@@ -56,13 +56,10 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
         return false;
       }
       const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-      if (col.IsUnsigned() || col.Type() == ValueType::kInterval ||
-          col.IsInterval()) {
+      if (col.IsUnsigned() || col.Type() == ValueType::kInterval) {
         return false;
       }
-      *encoder << static_cast<uint64_t>(offset)
-               << static_cast<uint8_t>(col.GetTextDomain())
-               << static_cast<uint8_t>(col.GetCivilKind());
+      *encoder << static_cast<uint64_t>(offset);
       return true;
     }
     case TypeTag::kConstantValue: {
@@ -72,9 +69,7 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
         return false;
       }
       *encoder << val.IsNull() << static_cast<uint8_t>(val.type)
-               << val.Collation()
-               << static_cast<uint8_t>(constant.GetTextDomain())
-               << static_cast<uint8_t>(constant.GetCivilKind());
+               << val.Collation();
       if (val.IsNull()) {
         return true;
       }

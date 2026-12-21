@@ -678,7 +678,6 @@ bool ColumnTypeTracker::FinalizeColumns(
     }
     if (merged.seen_non_null) {
       columns[i].SetType(merged.type);
-      columns[i].SetInterval(merged.is_interval);
       columns[i].SetUnsigned(merged.is_unsigned);
     }
     const ValueType t = columns[i].Type();

@@ -20,7 +20,6 @@ size_t ConstantExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
       Column col("", v.type);
       // Keep the row-level type tags the values actually carry.
       col.SetUnsigned(v.IsUnsigned());
-      col.SetInterval(v.IsInterval());
       cols.push_back(std::move(col));
     }
     // Same contract as ValuesExecutor: a mismatched row width would break

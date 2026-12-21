@@ -79,10 +79,8 @@ RowDecodePlan BuildDecodePlan(const Schema& sc,
   plan.stored_types.resize(sc.ColumnCount());
   plan.stored_slot.assign(sc.ColumnCount(), RowDecodePlan::kNoSlot);
   plan.slot_unsigned.assign(proj.size(), 0);
-  plan.slot_interval.assign(proj.size(), 0);
   plan.all_fixed = true;
   plan.has_unsigned = false;
-  plan.has_interval = false;
   for (slot_t i = 0; i < sc.ColumnCount(); ++i) {
     const Column& col = sc.GetColumn(i);
     plan.stored_types[i] = col.Type();
@@ -97,10 +95,6 @@ RowDecodePlan BuildDecodePlan(const Schema& sc,
     if (sc.GetColumn(col_idx).IsUnsigned()) {
       plan.slot_unsigned[k] = 1;
       plan.has_unsigned = true;
-    }
-    if (sc.GetColumn(col_idx).IsInterval()) {
-      plan.slot_interval[k] = 1;
-      plan.has_interval = true;
     }
   }
   return plan;

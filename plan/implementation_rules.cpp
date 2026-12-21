@@ -2547,7 +2547,6 @@ bool SamePhysicalJoinType(const Schema& lsc, const CN& l, const Schema& rsc,
   const Column* rc = FindCol(rsc, r);
   return lc != nullptr && rc != nullptr && lc->Type() == rc->Type() &&
          lc->IsUnsigned() == rc->IsUnsigned() &&
-         lc->IsInterval() == rc->IsInterval() &&
          lc->IsVector() == rc->IsVector();
 }
 BO MirrorOp(BO op) {

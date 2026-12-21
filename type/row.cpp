@@ -92,8 +92,6 @@ inline void ApplyMeta(const Column* cols, const RowDecodePlan* p, size_t i,
   constexpr bool kP = M == kPlan;
   const bool u = !IsOol && (kP ? p->has_unsigned && p->slot_unsigned[s] != 0
                                : cols[i].IsUnsigned());
-  const bool iv = !IsOol && (kP ? p->has_interval && p->slot_interval[s] != 0
-                                : cols[i].IsInterval());
   const uint8_t coll = kP ? (p->has_collation ? p->slot_collation[s] : 0)
                           : cols[i].GetCollation();
   const bool vec =
@@ -101,9 +99,6 @@ inline void ApplyMeta(const Column* cols, const RowDecodePlan* p, size_t i,
          : cols[i].IsVector();
   if (u && dst.type == VT::kInt64) {
     dst.SetUnsigned();
-  }
-  if (iv && !dst.IsNull()) {
-    dst.SetInterval();
   }
   if (coll != 0 && dst.type == VT::kVarChar) {
     dst.SetCollation(coll);
@@ -125,7 +120,6 @@ Status ValidatePlan(const RowDecodePlan& p) {
   if (p.stored_types.size() < p.stored_count ||
       p.stored_slot.size() < p.stored_count ||
       (p.has_unsigned && p.slot_unsigned.size() < p.kept_count) ||
-      (p.has_interval && p.slot_interval.size() < p.kept_count) ||
       (p.has_collation && p.slot_collation.size() < p.kept_count)) {
     return InvArg("decode plan vector too short");
   }
@@ -205,8 +199,8 @@ __attribute__((target("avx2"))) slot_t DecodeFixedAvx2(const char* src,
 }
 #endif
 
-bool IsOolEligible(VT vt, bool is_iv) noexcept {
-  return vt == VT::kBytes || (vt == VT::kVarChar && !is_iv);
+bool IsOolEligible(VT vt) noexcept {
+  return vt == VT::kBytes || vt == VT::kVarChar;
 }
 
 Status CheckSer(const std::vector<Value>& vs, const Schema* sc) {
@@ -215,10 +209,8 @@ Status CheckSer(const std::vector<Value>& vs, const Schema* sc) {
   }
   for (size_t i = 0; i < vs.size(); ++i) {
     const Value& v = vs[i];
-    const bool ool =
-        sc != nullptr && i < sc->ColumnCount() &&
-        v.type == sc->GetColumn(i).Type() &&
-        IsOolEligible(v.type, sc->GetColumn(i).IsInterval() || v.IsInterval());
+    const bool ool = sc != nullptr && i < sc->ColumnCount() &&
+                     v.type == sc->GetColumn(i).Type() && IsOolEligible(v.type);
     RETURN_IF_FAIL(ool ? v.CheckLogicalSerializable() : v.CheckSerializable());
   }
   return Status::kSuccess;
@@ -293,13 +285,7 @@ Status ParseBoundedHdr(std::string_view sv, const Schema* sc,
       return Corrupt("invalid out-of-line reference entry");
     }
     const VT vt = sc != nullptr ? sc->GetColumn(c).Type() : p->stored_types[c];
-    const size_t ks = sc != nullptr ? 0 : p->stored_slot[c];
-    const bool iv = sc != nullptr ? sc->GetColumn(c).IsInterval()
-                    : c < p->column_is_interval.size()
-                        ? p->column_is_interval[c] != 0
-                        : ks != kNoSlot && ks < p->slot_interval.size() &&
-                              p->slot_interval[ks] != 0;
-    if (!IsOolEligible(vt, iv)) {
+    if (!IsOolEligible(vt)) {
       return Corrupt("out-of-line reference on non-eligible column");
     }
     h->refs.push_back(r);
@@ -573,16 +559,13 @@ StatusOr<RowDecodePlan> RowDecodePlan::Build(const Schema& schema,
   p.kept_count = kept.size();
   p.stored_types.reserve(n);
   p.stored_slot.assign(n, kNoSlot);
-  p.column_is_interval.resize(n, 0);
   p.all_fixed = true;
   for (slot_t i = 0; i < n; ++i) {
     const Column& col = schema.GetColumn(i);
     p.stored_types.push_back(col.Type());
-    p.column_is_interval[i] = col.IsInterval() ? 1 : 0;
     p.all_fixed = p.all_fixed && FixedSerializedSize(col.Type()) != 0;
   }
   p.slot_unsigned.resize(kept.size(), 0);
-  p.slot_interval.resize(kept.size(), 0);
   p.slot_collation.resize(kept.size(), 0);
   p.slot_vector.resize(kept.size(), 0);
   auto tag = [](bool c, auto& v, size_t k, bool& f, uint8_t val = 1) {
@@ -594,7 +577,6 @@ StatusOr<RowDecodePlan> RowDecodePlan::Build(const Schema& schema,
     p.stored_slot[kept[k]] = k;
     tag(c.IsUnsigned() && c.Type() == VT::kInt64, p.slot_unsigned, k,
         p.has_unsigned);
-    tag(c.IsInterval(), p.slot_interval, k, p.has_interval);
     tag(c.GetCollation() != 0 && c.Type() == VT::kVarChar, p.slot_collation, k,
         p.has_collation, c.GetCollation());
     tag(c.IsVector() && c.Type() == VT::kBytes, p.slot_vector, k, p.has_vector);

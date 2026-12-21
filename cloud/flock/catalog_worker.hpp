@@ -22,8 +22,7 @@ inline StatusOr<size_t> GroupOwner(const Value& key, size_t partitions) {
   if (key.type == ValueType::kInt64) {
     return MixJoinHash(static_cast<uint64_t>(key.value.int_value)) % partitions;
   }
-  if (key.type == ValueType::kVarChar && key.Collation() == 0U &&
-      !key.IsInterval()) {
+  if (key.type == ValueType::kVarChar && key.Collation() == 0U) {
     return platform::StableHashBytes(key.AsStringView()) % partitions;
   }
   return StatusError(StatusCode::kInvalidArgument, "unsupported shuffle key");

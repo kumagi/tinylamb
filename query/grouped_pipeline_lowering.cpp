@@ -1312,7 +1312,7 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
     optional<slot_t> two_phase_distinct_slot;
     if (!prep->agg_exprs.empty() && prep->group_keys.size() + 1 <= 8) {
       auto is_compact_col = [](const Column& c) noexcept {
-        return !c.IsUnsigned() && !c.IsInterval() &&
+        return !c.IsUnsigned() &&
                static_cast<Collation>(c.GetCollation()) == Collation::kNone &&
                (c.Type() == VT::kInt64 || c.Type() == VT::kDate ||
                 c.Type() == VT::kDouble || c.Type() == VT::kVarChar);

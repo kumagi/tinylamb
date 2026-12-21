@@ -250,8 +250,7 @@ bool ValueLess(const Value& a, const Value& b, bool ascending,
 
 bool WindowOrderLess(const Value& a, const Value& b,
                      const WindowOrderTerm& term) {
-  if (a.type == VT::kVarChar && b.type == VT::kVarChar && !a.IsInterval() &&
-      !b.IsInterval()) {
+  if (a.type == VT::kVarChar && b.type == VT::kVarChar) {
     const int cmp = CompareWithCollation(a, b);
     return term.ascending ? cmp < 0 : cmp > 0;
   }
@@ -317,7 +316,7 @@ string ElementSqlTypeOf(const Value& value) {
     case VT::kInt64:
       return value.IsUnsigned() ? "UINT64" : "INT64";
     case VT::kVarChar:
-      return value.IsInterval() ? "INTERVAL" : "STRING";
+      return "STRING";
     case VT::kArray:
       return "ARRAY<" + value.ArrayElementSqlType() + ">";
     default:
@@ -979,7 +978,7 @@ StatusOr<Value> EvalWindowPercentile(const string& fn, const WExpr& win,
   sorted.reserve(fv.size());
   for (Value& v : fv) {
     optional<double> parsed;
-    if (v.type == VT::kVarChar && !v.IsInterval()) {
+    if (v.type == VT::kVarChar) {
       parsed = ParseExactDoubleString(v.AsStringView());
     }
     if (fn == "PERCENTILE_CONT" && !v.IsNull() && v.type != VT::kInt64 &&

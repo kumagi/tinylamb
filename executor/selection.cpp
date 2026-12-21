@@ -137,7 +137,7 @@ bool BatchMayMatch(  // NOLINT(misc-no-recursion)
     const ColumnVector& values = chunk.ColumnAt(slot);
     const Value& pat = binary.Right()->AsConstantValue().GetValue();
     if (col.Type() != ValueType::kVarChar || col.GetCollation() != 0 ||
-        col.IsInterval() || values.IsHeterogeneous() || pat.IsNull() ||
+        values.IsHeterogeneous() || pat.IsNull() ||
         pat.type != ValueType::kVarChar || pat.IsCaseInsensitive()) {
       return true;
     }
@@ -243,10 +243,8 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
           } else if (ct == ValueType::kDouble) {
             simd_filter_.kind = SimdFilterKind::kDoubleConst;
             simd_filter_.double_constant = v.value.double_value;
-          } else if (ct == ValueType::kVarChar && !v.IsInterval() &&
-                     v.Collation() == 0 && !lm.IsInterval() &&
-                     lm.GetCollation() == 0 &&
-                     PlainStringComparable(v.value.varchar_value)) {
+          } else if (ct == ValueType::kVarChar && v.Collation() == 0 &&
+                     lm.GetCollation() == 0) {
             simd_filter_.kind = SimdFilterKind::kStringConst;
             simd_filter_.string_constant = std::string(v.value.varchar_value);
           }
@@ -265,8 +263,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
             simd_filter_.kind = SimdFilterKind::kInt64ColCol;
           } else if (ct == ValueType::kDouble) {
             simd_filter_.kind = SimdFilterKind::kDoubleColCol;
-          } else if (ct == ValueType::kVarChar && !lm.IsInterval() &&
-                     !rm.IsInterval() && lm.GetCollation() == 0 &&
+          } else if (ct == ValueType::kVarChar && lm.GetCollation() == 0 &&
                      rm.GetCollation() == 0) {
             simd_filter_.kind = SimdFilterKind::kStringColCol;
           }
@@ -480,23 +477,11 @@ StatusOr<std::span<const uint32_t>> Selection::SelectRows(
         if (str_ok(lhs) && str_ok(rhs) && lhs.Size() == rhs.Size()) {
           fill_views(lhs, &simd_lhs_views_);
           fill_views(rhs, &simd_rhs_views_);
-          const size_t n = simd_lhs_views_.size();
-          bool special = false;
-          for (size_t i = 0; i < n; ++i) {
-            if (!lhs.IsNull(i) && !rhs.IsNull(i) &&
-                !PlainStringComparable(simd_lhs_views_[i]) &&
-                !PlainStringComparable(simd_rhs_views_[i])) {
-              special = true;
-              break;
-            }
-          }
-          if (!special) {
-            SimdComparisonKernel::CompareStringVectors(
-                simd_lhs_views_.data(), simd_rhs_views_.data(), n,
-                simd_filter_.operation, &mask);
-            rhs_clear = &rhs;
-            handled = true;
-          }
+          SimdComparisonKernel::CompareStringVectors(
+              simd_lhs_views_.data(), simd_rhs_views_.data(),
+              simd_lhs_views_.size(), simd_filter_.operation, &mask);
+          rhs_clear = &rhs;
+          handled = true;
         }
         break;
       }

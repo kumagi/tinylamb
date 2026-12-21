@@ -35,6 +35,7 @@
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -1587,21 +1588,20 @@ TEST(ExpressionRewriteTest, WildcardFreeLikeBecomesEquality) {
             BinaryOperation::kLike);
 }
 
-// Issue 5038: `x LIKE INTERVAL 'pat'` must keep the LIKE. Folding it to
-// `x = 'pat'` ADDS a throw: the INTERVAL/STRING comparison guard fires when
-// exactly one side carries the interval flag, while LIKE ignores the flag.
-// The bytecode compiler folds before evaluating, so the AST reference
-// answers FALSE where the VM raises "INTERVAL/STRING type mismatch".
+// Issue 5038: `x LIKE INTERVAL 'pat'` must keep the LIKE. The LIKE-to-`=`
+// fold is only sound for plain VARCHAR operands; with an INTERVAL operand
+// the `=` would become an INTERVAL/STRING comparison that raises
+// "INTERVAL/STRING type mismatch".
 TEST(ExpressionRewriteTest, LikeOfIntervalConstantDoesNotFoldToEquality) {
-  Column iv_col("iv", ValueType::kVarChar);
-  iv_col.SetInterval(true);
-  Schema schema("t", {Column("col_s", ValueType::kVarChar), iv_col});
+  Schema schema("t", {Column("col_s", ValueType::kVarChar),
+                      Column("iv", ValueType::kInterval)});
   auto rewrite = [&schema](const Expression& expression) {
     ExpressionRewriter rewriter(ExpressionRuleSet::Default());
     rewriter.set_schema(&schema);
     return rewriter.Rewrite(expression);
   };
-  const Value interval_pattern = Value("-0-1 -1 0:0:0").WithInterval();
+  const Value interval_pattern =
+      Value::Interval(IntervalValue::Parse("-0-1 -1 0:0:0"));
 
   Expression like_interval =
       BinaryExpressionExp(ColumnValueExp("col_s"), BinaryOperation::kLike,
@@ -3274,7 +3274,7 @@ TEST(ExpressionRewriteTest, PredicatePushdownCaseRefusesTypeSensitiveUnaryOps) {
 TEST(ExpressionRewriteTest, LikeEqualityRefusesTimestampShapedPattern) {
   // With native temporal types (U3), `=` on plain VARCHAR uses pure byte
   // order matching LIKE, so timestamp-shaped plain VARCHAR patterns rewrite
-  // to `=`. (Legacy TextDomain::kTimestamp constants stay guarded until B.2c.)
+  // to `=`.
   Schema schema("t", {Column("note", ValueType::kVarChar)});
   auto rewrite = [&schema](const Expression& expression) {
     ExpressionRewriter rewriter(ExpressionRuleSet::Default());
@@ -4658,14 +4658,12 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
 TEST(ExpressionRewriteTest, PruneInWithCompareFailsClosedOnUnsafeDomains) {
   Column ci_col("ci", ValueType::kVarChar);
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
-  Column ts_col("ts", ValueType::kVarChar);
-  ts_col.SetTextDomain(TextDomain::kTimestamp);
   Column u_col("u", ValueType::kInt64);
   u_col.SetUnsigned(true);
   const Schema schema(
       "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
             Column("dt", ValueType::kDate), Column("s", ValueType::kVarChar),
-            ci_col, ts_col, u_col});
+            ci_col, Column("ts", ValueType::kTimestamp), u_col});
   ExpressionRewriter rw(ExpressionRuleSet::Default());
   rw.set_schema(&schema);
   const Expression ci = ColumnValueExp(ColumnName("t", "i"));
@@ -4890,10 +4888,8 @@ TEST(ExpressionRewriteTest,
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
   Column bin_col("bin", ValueType::kVarChar);
   bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
-  Column ts_col("ts", ValueType::kVarChar);
-  ts_col.SetTextDomain(TextDomain::kTimestamp);
-  const Schema schema(
-      "t", {Column("i", ValueType::kInt64), bool_col, ci_col, bin_col, ts_col});
+  const Schema schema("t", {Column("i", ValueType::kInt64), bool_col, ci_col,
+                            bin_col, Column("ts", ValueType::kTimestamp)});
   const Expression not_bool_col =
       UnaryExpressionExp(ColumnValueExp("b"), UnaryOperation::kNot);
   const Expression coll_conflict = BinaryExpressionExp(

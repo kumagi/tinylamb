@@ -25,6 +25,7 @@
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
 #include "gtest/gtest.h"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -32,7 +33,7 @@ namespace tinylamb {
 
 TEST(SpillFileTest, AuditSemanticValueTagsSurviveSpill) {
   SpillFile spill;
-  const Row original({Value("2-0 0 0:0:0").WithInterval(),
+  const Row original({Value::Interval({.months = 24}),
                       Value("A").WithCollation(2), Value(-1).WithUnsigned()});
   ASSERT_SUCCESS(spill.Append(original));
   ASSERT_SUCCESS(spill.FinishWriting());

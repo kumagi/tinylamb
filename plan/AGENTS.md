@@ -95,8 +95,7 @@ Wave 10, resolving V4 layering debt).
   hyperedges spanning outside `within_mask` (`(mask & ~within_mask) == 0`);
   `cascades.cpp` and `cascades_predicate_rules.cpp` support `ValueType::kBytes`
   and native temporal (`kTimestamp`/`kDatetime`/`kTime`/`kInterval`)
-  constant/predicate rules (alongside transitional legacy `TextDomain`/
-  `CivilKind`/`Column::IsInterval()` until `B.2c`) and propagate errors cleanly
+  constant/predicate rules and propagate errors cleanly
   via `StatusOr` (no `CHECK_MSG` abort). `PlanAlternative::child_cost_override` +
   `BestPlan::children_cost` allow `IndexJoin`, `LateMaterializationJoin`, and
   `Limit(Sort->TopN)` to price local work without double-counting child costs.
@@ -131,8 +130,9 @@ Wave 10, resolving V4 layering debt).
   Neumann–Radke `LinDP` (arbitrary $N > 63$), Neumann–Moerkotte
   `OrderingEquivalenceSet`, and cost-based `DecideCteMaterialization`.
 - `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
-  `PlanBase::NodeKind()` across all 33 `PlanKind`s, guards `Interval` /
-  `Collation` / `TextDomain` compatibility, and uses `ProductPlan::BuildLeft()`.
+  `PlanBase::NodeKind()` across all 33 `PlanKind`s, rejects `Interval` and
+  case-insensitive keys, guards `Collation` compatibility, and uses
+  `ProductPlan::BuildLeft()`.
 - `window_plan.{hpp,cpp}` — one kWindow node, two memory shapes.
   `WindowMemoryPolicy{memory_budget_bytes, spill_partition_count}` is the only
   per-shape logical information: `WindowRowCapacity` turns the budget into a row

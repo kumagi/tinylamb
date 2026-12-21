@@ -594,33 +594,25 @@ bool AsI64C(const E& expr, int64_t* out = nullptr) {
 }
 struct SchemaBoundExprType {
   VT type{VT::kNull};
-  bool is_unsigned{false}, is_interval{false}, is_boolean{false};
+  bool is_unsigned{false}, is_boolean{false};
   bool is_json{false};
   Collation collation{Collation::kNone};
-  TextDomain text_domain{TextDomain::kUnspecified};
-  CivilKind civil_kind{CivilKind::kNone};
   bool is_constant{false};
   Value const_val{};
 };
 using SB = SchemaBoundExprType;
 using OSB = std::optional<SB>;
 
-SB MakeSB(VT vt, bool b = false, bool u = false, bool iv = false,
+SB MakeSB(VT vt, bool b = false, bool u = false,
           Collation col = Collation::kNone) {
-  return {.type = vt,
-          .is_unsigned = u,
-          .is_interval = iv,
-          .is_boolean = b,
-          .collation = col};
+  return {.type = vt, .is_unsigned = u, .is_boolean = b, .collation = col};
 }
-SB StrSB(Collation col) {
-  return MakeSB(VT::kVarChar, false, false, false, col);
-}
+SB StrSB(Collation col) { return MakeSB(VT::kVarChar, false, false, col); }
 SB BoolSB() { return MakeSB(VT::kInt64, true); }
 SB NullBoolSB() { return MakeSB(VT::kNull, true); }
 
 bool SBComparable(const SB& a, const SB& b) {
-  if (a.is_interval || b.is_interval || a.is_json || b.is_json ||
+  if (a.is_json || b.is_json ||
       (a.collation != Collation::kNone && b.collation != Collation::kNone &&
        a.collation != b.collation)) {
     return false;
@@ -628,7 +620,7 @@ bool SBComparable(const SB& a, const SB& b) {
   const auto num = [](VT t) { return t == VT::kInt64 || t == VT::kDouble; };
   const auto date_str = [](const SB& d, const SB& s) {
     return d.type == VT::kDate && !d.is_unsigned && s.is_constant &&
-           s.type == VT::kVarChar && !s.is_interval && !s.is_json &&
+           s.type == VT::kVarChar && !s.is_json &&
            TryEvaluateBinary(BO::kEquals, Value::DateFromDays(0), s.const_val)
                .HasValue();
   };
@@ -642,18 +634,16 @@ bool SBComparable(const SB& a, const SB& b) {
          (a.type == VT::kVarChar && b.type == VT::kVarChar) || date_str(a, b) ||
          date_str(b, a);
 }
-OSB ConstSB(const Value& val, TextDomain td = TextDomain::kUnspecified) {
+OSB ConstSB(const Value& val) {
   const bool n = val.IsNull();
   if (!n && !IsSBBaseType(val.type)) {
     return std::nullopt;
   }
-  const bool plain_vc =
-      !n && val.type == VT::kVarChar && !val.IsInterval() && !val.IsJson();
+  const bool plain_vc = !n && val.type == VT::kVarChar && !val.IsJson();
   SB r = MakeSB(n ? VT::kNull : val.type, n || IsBoolInt64(val),
-                !n && val.IsUnsigned(), !n && val.IsInterval(),
+                !n && val.IsUnsigned(),
                 plain_vc ? CollationOf(val) : Collation::kNone);
   r.is_json = !n && val.IsJson();
-  r.text_domain = plain_vc ? td : TextDomain::kUnspecified;
   r.is_constant = true;
   r.const_val = val;
   return r;
@@ -671,18 +661,13 @@ bool MergeSB(OSB& res, const SB& bt) {
     return true;
   }
   if (!res) {
-    SB init = MakeSB(bt.type, bt.is_boolean, bt.is_unsigned, bt.is_interval,
-                     bt.collation);
+    SB init = MakeSB(bt.type, bt.is_boolean, bt.is_unsigned, bt.collation);
     init.is_json = bt.is_json;
-    init.text_domain = bt.text_domain;
-    init.civil_kind = bt.civil_kind;
     res = std::move(init);
     return true;
   }
   if (res->type != bt.type || res->is_unsigned != bt.is_unsigned ||
-      res->is_interval != bt.is_interval || res->is_json != bt.is_json ||
-      res->collation != bt.collation || res->text_domain != bt.text_domain ||
-      res->civil_kind != bt.civil_kind) {
+      res->is_json != bt.is_json || res->collation != bt.collation) {
     return false;
   }
   res->is_boolean &= bt.is_boolean;
@@ -690,8 +675,7 @@ bool MergeSB(OSB& res, const SB& bt) {
 }
 
 bool IsStrSB(const SB& t) {
-  return !t.is_interval && !t.is_json &&
-         (t.type == VT::kVarChar || t.type == VT::kNull);
+  return !t.is_json && (t.type == VT::kVarChar || t.type == VT::kNull);
 }
 bool NoCISB(const SB& t) { return t.collation != Collation::kCaseInsensitive; }
 bool ValidLikePat(const Value& p) {
@@ -822,22 +806,17 @@ OSB ResolveSBType(const E& expr, const Schema& schema,  // NOLINT
   };
   switch (expr->Type()) {
     case TT::kConstantValue:
-      return HasParam(expr)
-                 ? std::nullopt
-                 : ConstSB(CVal(expr), expr->AsConstantValue().GetTextDomain());
+      return HasParam(expr) ? std::nullopt : ConstSB(CVal(expr));
     case TT::kColumnValue: {
       const Column* hit = FindUniqueCol(schema, AsCol(expr).GetColumnName());
-      if (hit == nullptr || hit->Type() == VT::kInterval || hit->IsInterval() ||
+      if (hit == nullptr ||
           (!IsSBBaseType(hit->Type()) && hit->Type() != VT::kArray)) {
         return std::nullopt;
       }
-      SB r =
-          MakeSB(hit->Type(), hit->IsBool(), hit->IsUnsigned(), false,
-                 hit->Type() == VT::kVarChar ? CollationOf(hit->GetCollation())
-                                             : Collation::kNone);
-      r.text_domain = hit->GetTextDomain();
-      r.civil_kind = hit->GetCivilKind();
-      return r;
+      return MakeSB(hit->Type(), hit->IsBool(), hit->IsUnsigned(),
+                    hit->Type() == VT::kVarChar
+                        ? CollationOf(hit->GetCollation())
+                        : Collation::kNone);
     }
     case TT::kUnaryExp: {
       const auto ct = rec(AsUn(expr).Child());
@@ -1409,19 +1388,12 @@ E FoldedConstant(const E& expr, const Value& value) {
       return typed;
     }
   }
-  if (!value.IsNull() && value.IsInterval()) {
-    if (value.type == VT::kInterval) {
-      if (auto text = value.AsInterval().TryToString(); text.HasValue()) {
-        if (auto parsed = IntervalValue::TryParse(text.Value());
-            parsed.HasValue() && parsed.Value() == value.AsInterval()) {
-          return IvExp(0, "", text.MoveValue());
-        }
+  if (value.type == VT::kInterval) {
+    if (auto text = value.AsInterval().TryToString(); text.HasValue()) {
+      if (auto parsed = IntervalValue::TryParse(text.Value());
+          parsed.HasValue() && parsed.Value() == value.AsInterval()) {
+        return IvExp(0, "", text.MoveValue());
       }
-      return Lit(value);
-    }
-    if (value.type == VT::kVarChar &&
-        IntervalValue::TryParse(value.value.varchar_value).HasValue()) {
-      return IvExp(0, "", std::string(value.value.varchar_value));
     }
   }
   return Lit(value);
@@ -1434,16 +1406,11 @@ bool IsPlainStr(const E& input) {
   if (HasType(input, TT::kConstantValue)) {
     return !HasParam(input) &&
            (CVal(input).IsNull() ||
-            (CVal(input).type == VT::kVarChar && !CVal(input).IsInterval() &&
-             !CVal(input).IsJson() &&
-             input->AsConstantValue().GetTextDomain() !=
-                 TextDomain::kTimestamp));
+            (CVal(input).type == VT::kVarChar && !CVal(input).IsJson()));
   }
   const Schema* s = NEmpS();
   const auto r = s != nullptr ? ResolveSBType(input, *s) : OSB{};
-  return r && r->type == VT::kVarChar && !r->is_interval && !r->is_json &&
-         r->text_domain != TextDomain::kTimestamp &&
-         r->civil_kind == CivilKind::kNone;
+  return r && r->type == VT::kVarChar && !r->is_json;
 }
 
 bool HasCaseInsensitiveCollation(const E& e) {
@@ -1684,10 +1651,7 @@ E LikeToCmp(const E& l, const E& pat_exp, BO target_op) {
     return {};
   }
   const Value& p = CVal(pat_exp);
-  return (!p.IsNull() && p.type == VT::kVarChar && !p.IsInterval() &&
-          !p.IsJson() &&
-          pat_exp->AsConstantValue().GetTextDomain() !=
-              TextDomain::kTimestamp &&
+  return (!p.IsNull() && p.type == VT::kVarChar && !p.IsJson() &&
           !HasLikeWildcard(p.value.varchar_value) &&
           !HasLikeEscape(p.value.varchar_value))
              ? Bin(l, target_op, pat_exp)
@@ -2030,13 +1994,13 @@ E R_PruneInWithCompare(const E& expr) {
   // Strictly fail-closed: only prune when the target and every literal share
   // an exact, non-coercing domain (signed INT64, DATE, or plain byte-ordered
   // VARCHAR). Rejects DOUBLE (2^53 rounding, NaN, -0.0), mixed INT64/DOUBLE,
-  // DATE vs VARCHAR, TIMESTAMP/civil text, JSON, INTERVAL, and und:ci.
+  // DATE vs VARCHAR, JSON, INTERVAL, and und:ci.
   const auto resolve_prune_domain = [&](const E& target) -> OSB {
     if (!target || IsConst(target) || !SafeDup(target)) {
       return std::nullopt;
     }
     const OSB sb = ResolveSBType(target, *schema);
-    if (!sb || sb->is_unsigned || sb->is_interval || sb->is_json) {
+    if (!sb || sb->is_unsigned || sb->is_json) {
       return std::nullopt;
     }
     if (sb->type == VT::kInt64 || sb->type == VT::kDate ||
@@ -2044,8 +2008,7 @@ E R_PruneInWithCompare(const E& expr) {
         sb->type == VT::kTime) {
       return sb;
     }
-    if (sb->type == VT::kVarChar && sb->text_domain != TextDomain::kTimestamp &&
-        sb->civil_kind == CivilKind::kNone &&
+    if (sb->type == VT::kVarChar &&
         sb->collation != Collation::kCaseInsensitive &&
         !HasCaseInsensitiveCollation(target)) {
       return sb;
@@ -2057,16 +2020,13 @@ E R_PruneInWithCompare(const E& expr) {
       return false;
     }
     const Value& v = CVal(lit);
-    if (v.IsNull() || v.type != dom.type || v.IsUnsigned() || v.IsInterval() ||
-        v.IsJson() || v.IsCaseInsensitive()) {
+    if (v.IsNull() || v.type != dom.type || v.IsUnsigned() || v.IsJson() ||
+        v.IsCaseInsensitive()) {
       return false;
     }
     if (dom.type == VT::kVarChar) {
       const Collation vc = CollationOf(v);
       if (vc != Collation::kNone && vc != dom.collation) {
-        return false;
-      }
-      if (lit->AsConstantValue().GetTextDomain() == TextDomain::kTimestamp) {
         return false;
       }
     }
@@ -2496,10 +2456,7 @@ E R_RegexPrefix(const E& expr) {
   const Value& pat = CVal(fn.Args()[1]);
   const E& in = fn.Args()[0];
   std::string prefix, rem;
-  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
-      pat.IsJson() ||
-      fn.Args()[1]->AsConstantValue().GetTextDomain() ==
-          TextDomain::kTimestamp ||
+  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsJson() ||
       !IsPlainStr(in) || pat.IsCaseInsensitive() ||
       HasCaseInsensitiveCollation(in) ||
       !ExtractRegexPrefix(pat.value.varchar_value, prefix, rem)) {
@@ -2536,9 +2493,7 @@ E R_IsDistinctSimplify(const E& expr) {
   const Schema* schema = NEmpS();
   if (schema && HasType(l, TT::kColumnValue) && HasType(r, TT::kColumnValue)) {
     const Column* col = FindUniqueCol(*schema, AsCol(l).GetColumnName());
-    if (col &&
-        (col->Type() == VT::kInterval ||
-         (!col->IsInterval() && IsSBBaseType(col->Type()))) &&
+    if (col && (col->Type() == VT::kInterval || IsSBBaseType(col->Type())) &&
         col == FindUniqueCol(*schema, AsCol(r).GetColumnName())) {
       return Lit(Value(int64_t{is_distinct ? 0 : 1}));
     }
@@ -2551,8 +2506,8 @@ E R_LikeMatchAll(const E& expr) {
     return {};
   }
   const Value& pat = CVal(bin.Right());
-  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
-      pat.IsJson() || !IsPlainStr(bin.Left()) || IsConst(bin.Left())) {
+  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsJson() ||
+      !IsPlainStr(bin.Left()) || IsConst(bin.Left())) {
     return {};
   }
   if (const Schema* s = NEmpS(); s != nullptr) {
@@ -2577,10 +2532,7 @@ E R_StartsWithToLike(const E& expr) {
   }
   const Value& pat = CVal(fn.Args()[1]);
   const E& in = fn.Args()[0];
-  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
-      pat.IsJson() ||
-      fn.Args()[1]->AsConstantValue().GetTextDomain() ==
-          TextDomain::kTimestamp ||
+  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsJson() ||
       !IsPlainStr(in) || pat.IsCaseInsensitive() ||
       HasCaseInsensitiveCollation(in)) {
     return {};
@@ -2630,10 +2582,7 @@ E R_LeftOrSubstrPrefixToLike(const E& expr) {
   }
   const Value& pat = CVal(*lit_side);
   const E& in = *in_ptr;
-  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
-      pat.IsJson() ||
-      (*lit_side)->AsConstantValue().GetTextDomain() ==
-          TextDomain::kTimestamp ||
+  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsJson() ||
       !IsPlainStr(in) || pat.IsCaseInsensitive() ||
       HasCaseInsensitiveCollation(in)) {
     return {};

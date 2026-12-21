@@ -186,8 +186,7 @@ const Index* FindParentLookupIndex(const Table& parent, const Transaction& txn,
       col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate ||
       col.Type() == ValueType::kTimestamp ||
       col.Type() == ValueType::kDatetime || col.Type() == ValueType::kTime ||
-      (col.Type() == ValueType::kVarChar && !col.IsInterval() &&
-       col.GetCollation() == 0);
+      (col.Type() == ValueType::kVarChar && col.GetCollation() == 0);
   if (!simple_type) {
     return nullptr;
   }
@@ -248,16 +247,6 @@ std::string ForeignKeyString(const Value& value) {
   }
   if (canonical.type == ValueType::kVarChar) {
     std::string encoded(1, static_cast<char>(canonical.type));
-    if (canonical.IsInterval()) {
-      if (auto parsed = IntervalValue::TryParse(canonical.value.varchar_value);
-          parsed.HasValue()) {
-        const IntervalValue& iv = parsed.Value();
-        encoded.push_back('\x01');
-        encoded += std::to_string(iv.months) + "/" + std::to_string(iv.days) +
-                   "/" + std::to_string(iv.nanos);
-        return encoded;
-      }
-    }
     encoded.push_back('\x00');
     encoded += canonical.AsString();
     return encoded;

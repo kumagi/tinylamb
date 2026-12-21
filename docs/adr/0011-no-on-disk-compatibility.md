@@ -31,24 +31,23 @@ Out-of-Core 化では、TLCS のディレクトリ、ページディレクトリ
 [ADR 0001](0001-fixed-wal-logical-end.md) は既存の WAL メタデータ v1 を変換せずに残している。
 その扱いは、WAL 形式に次の変更が入るまで現状のままとする。次の変更からは本 ADR に従う。
 
-以下の4箇所は、計測および読取互換のための明示的な例外として記録する:
+以下の2箇所は、計測および読取互換のための明示的な例外として記録する:
 - **LSM ランブロック（`page/page_lsm_store.cpp`）**: リーダは v1 (`TLRB`) と v2 (`TLR2`) の
   両マジックを受理し、ライタは既定で v2 を出力しつつ `TINYLAMB_LSM_RUN_FORMAT_V1` で
   v1 を出力できる（A/B 性能測定用）。詳細は [`docs/page_format.md`](../page_format.md) を参照。
 - **チェックポイント末尾 CRC（`docs/page_checksum.md`）**: 新規チェックポイントは標準 CRC-32C を
   書くが、読取検証 (`VerifyFileCrc`) は旧式の zero-seeded raw-register CRC も受理する。
-- **テーブル統計レコード（`table/table_statistics.cpp`）**: ライタは v4（`kStatisticsVersion = 4`、
-  `layout_generation_` および列ごとの任意 `VectorColumnStatistics` 付き）のみを書き出すが、
-  デコーダは v3（`kStatisticsVersionV3 = 3`、`VectorColumnStatistics` なし）、v2
-  （`kStatisticsVersionWithoutProof = 2`）、およびマジック導入前の legacy レイアウトも受理する
-  （v2 および legacy は `layout_generation_ = 0` すなわちクラスタ順証明なし、かつ
-  `VectorColumnStatistics` なしとして読み込む）。
+
+かつて例外としていた次の2箇所は撤去済みで、旧形式は fail-closed で拒否する:
+- **テーブル統計レコード**: stats v8（`TLSTMET8` / `TLSTCOL8` / `TLSTFD08` / `TLSTSMP8`、
+  `.tlcs` 内は `TLCSST08`）のみを読み書きし、`TLSTATS` v7 以前と `TLSTMET7` は拒否する
+  （[`docs/page_format.md`](../page_format.md)）。
 - **テーブルカタログ（`database/database.cpp`・`table/table.cpp`・`type/column.cpp`）**:
-  `Deserialize(std::string_view, Table*)` は現行 `Table` / `Column` 形式の復号を先に試し、
-  失敗した場合に旧形式レイアウト向けの `DecodeLegacyTable` / `DecodeLegacySchema` /
-  `DecodeLegacyColumn` へフォールバックする（`DecodeLegacyColumn` は 1 バイトのビットマスク
-  `raw_type & 0x07U` を使うため `ValueType::kStruct` 以前のみ対象。今後フォーマット整理時に
-  バージョン判定へ統合または撤去する）。
+  `DecodeLegacyTable` / `DecodeLegacySchema` / `DecodeLegacyColumn` へのフォールバックは削除した。
+  U3 B.2c で `VARCHAR` に載せていた旧 INTERVAL・テキスト領域（TIMESTAMP）・DATETIME/TIME の印も撤去し、
+  `Column` の `flags & 0x0E` / `attr_flags & 0x30` と `Value` タグ（`VARCHAR` かつ照合タグ 4）を
+  `kCorrupt` で拒否する（照合タグ 4 は `INT64` の STRUCT BOOL 印としてのみ有効）。
+  詳細は [`docs/value_storage.md`](../value_storage.md)。
 
 ## 影響
 

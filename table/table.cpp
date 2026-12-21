@@ -432,8 +432,7 @@ bool SameIndexKey(const Index& index, const Row& left, const Row& right) {
       return false;
     }
     bool eq = false;
-    if (a.type == ValueType::kArray ||
-        (a.type == ValueType::kVarChar && (a.IsInterval() || b.IsInterval()))) {
+    if (a.type == ValueType::kArray) {
       eq = a.EncodeMemcomparableFormat() == b.EncodeMemcomparableFormat();
     } else if (a.type == ValueType::kDouble) {
       eq = a.value.double_value == b.value.double_value ||
@@ -1724,8 +1723,7 @@ bool IsOutOfLineCandidateColumn(const Column& col, const Value& val) noexcept {
     return false;
   }
   return (col.Type() == ValueType::kBytes ||
-          (col.Type() == ValueType::kVarChar && !col.IsInterval() &&
-           !val.IsInterval())) &&
+          col.Type() == ValueType::kVarChar) &&
          !val.value.varchar_value.empty();
 }
 
@@ -1866,11 +1864,7 @@ Status Table::CheckRowConstraints(const Row& row) const {
         return InvArg("invalid TIME value for column " + col.Name().name);
       }
     }
-    const bool col_is_interval =
-        col.Type() == ValueType::kInterval || col.IsInterval();
-    if (col_is_interval != v.IsInterval() ||
-        (col.Type() == ValueType::kInterval) !=
-            (v.type == ValueType::kInterval)) {
+    if ((col.Type() == ValueType::kInterval) != v.IsInterval()) {
       return InvArg("INTERVAL assignment requires an explicit matching type");
     }
     if (!col.IntegerValueFits(v)) {

@@ -172,8 +172,7 @@ Status CoerceValuesToTypes(std::span<Value> vals, const TypeVec& types) {
       v = std::move(d);
     } else if ((t == ValueType::kTimestamp || t == ValueType::kDatetime ||
                 t == ValueType::kTime || t == ValueType::kInterval) &&
-               v.type == ValueType::kVarChar && !v.IsJson() &&
-               (t == ValueType::kInterval || !v.IsInterval())) {
+               v.type == ValueType::kVarChar && !v.IsJson()) {
       ASSIGN_OR_RETURN(Value, tv, TryCastScalarText(v.value.varchar_value, t));
       v = std::move(tv);
     } else if (t == ValueType::kStruct && v.type == ValueType::kVarChar) {
@@ -285,8 +284,7 @@ bool SameSetRow(const Row& l, const Row& r, size_t cols,
     bool eq = false;
     if (a.type == ValueType::kDouble || a.type == ValueType::kArray) {
       eq = CompareForOrderBy(a, b) == 0;
-    } else if (a.type == ValueType::kVarChar && !a.IsInterval() &&
-               !b.IsInterval()) {
+    } else if (a.type == ValueType::kVarChar) {
       const bool is_ci = !a.IsJson() && !b.IsJson() && i < ci.size() && ci[i];
       eq = !is_ci ? EqualUnderCollation(a, b)
                   : (ResolveCollation(a, b) == Collation::kBinary
@@ -361,8 +359,7 @@ struct SetRowPrefixHash {
         seed = HashCombine64(seed, Integer(v.value.int_value));
         continue;
       }
-      const bool fold = v.type == ValueType::kVarChar && !v.IsInterval() &&
-                        !v.IsJson() &&
+      const bool fold = v.type == ValueType::kVarChar && !v.IsJson() &&
                         ((i < ci.size() && ci[i]) || v.IsCaseInsensitive());
       seed = HashCombine64(seed,
                            fold ? HashFoldedForCollation(v.value.varchar_value)

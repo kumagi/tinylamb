@@ -3119,7 +3119,7 @@ struct ReachedRun {
 
   static std::optional<int64_t> LeadingKey(const Row& row) {
     if (row.Count() == 0 || row[0].type != ValueType::kInt64 ||
-        row[0].IsUnsigned() || row[0].IsInterval())
+        row[0].IsUnsigned())
       return {};
     return row[0].value.int_value;
   }

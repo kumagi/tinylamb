@@ -28,8 +28,7 @@ size_t WorkTableRowHash::operator()(const Row& row) const {
   uint64_t hash = 14695981039346656037ULL;  // FNV-1a offset basis
   for (const Value& value : row.values_) {
     uint64_t h = 0;
-    if (value.type == ValueType::kVarChar && !value.IsNull() &&
-        !value.IsInterval()) {
+    if (value.type == ValueType::kVarChar && !value.IsNull()) {
       // Fold all text cells so CI-tagged and untagged peers land in one bucket.
       h = HashFoldedForCollation(value.value.varchar_value);
     } else {

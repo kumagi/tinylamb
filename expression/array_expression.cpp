@@ -97,24 +97,16 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
   }
   const std::string_view bare =
       std::string_view(type).substr(0, type.find('('));
-  if (value.type == ValueType::kVarChar) {
-    if (bare == "INTERVAL" && value.IsInterval()) {
-      ASSIGN_OR_RETURN(IntervalValue, iv,
-                       IntervalValue::TryParse(value.value.varchar_value));
-      return Value::Interval(iv);
+  if (value.type == ValueType::kVarChar && !value.IsJson()) {
+    if (bare == "TIMESTAMP") {
+      return TryCastScalarText(value.value.varchar_value,
+                               ValueType::kTimestamp);
     }
-    if (!value.IsInterval() && !value.IsJson()) {
-      if (bare == "TIMESTAMP") {
-        return TryCastScalarText(value.value.varchar_value,
-                                 ValueType::kTimestamp);
-      }
-      if (bare == "DATETIME") {
-        return TryCastScalarText(value.value.varchar_value,
-                                 ValueType::kDatetime);
-      }
-      if (bare == "TIME") {
-        return TryCastScalarText(value.value.varchar_value, ValueType::kTime);
-      }
+    if (bare == "DATETIME") {
+      return TryCastScalarText(value.value.varchar_value, ValueType::kDatetime);
+    }
+    if (bare == "TIME") {
+      return TryCastScalarText(value.value.varchar_value, ValueType::kTime);
     }
   }
   if (type.starts_with("ARRAY<") && value.IsArray()) {
@@ -179,7 +171,7 @@ std::optional<std::string> InferValueSqlType(const Value& v, size_t depth = 0) {
   }
   switch (v.type) {
     case ValueType::kVarChar:
-      return v.IsInterval() ? "INTERVAL" : (v.IsJson() ? "JSON" : "STRING");
+      return v.IsJson() ? "JSON" : "STRING";
     case ValueType::kBytes:
       return "BYTES";
     case ValueType::kInt64:
@@ -241,7 +233,7 @@ StatusOr<Value> TryBuildArray(const std::vector<Expression>& elements,
     if (declared_type.empty() && !v.IsNull()) {
       if (inferred_type.empty()) {
         inferred_type = v.type == ValueType::kVarChar
-                            ? (v.IsInterval() ? "INTERVAL" : "STRING")
+                            ? "STRING"
                             : (v.type == ValueType::kInt64
                                    ? (v.IsUnsigned() ? "UINT64" : "INT64")
                                    : InferValueSqlType(v).value_or("STRUCT"));

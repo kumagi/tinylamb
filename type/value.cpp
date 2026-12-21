@@ -655,18 +655,6 @@ std::string CanonicalArrayElementType(SV raw, size_t depth = 0) {
   return AsciiToUpper(type);
 }
 
-std::optional<int> TryCompareIntervalValues(const Value& a, const Value& b,
-                                            bool require_space) {
-  const SV s1 = a.value.varchar_value, s2 = b.value.varchar_value;
-  if (require_space && (!ViewContainsSpace(s1) || !ViewContainsSpace(s2))) {
-    return std::nullopt;
-  }
-  auto iv1 = IntervalValue::TryParse(s1), iv2 = IntervalValue::TryParse(s2);
-  return (iv1.HasValue() && iv2.HasValue())
-             ? std::optional<int>(Cmp3(iv1.Value(), iv2.Value()))
-             : std::nullopt;
-}
-
 std::optional<Numeric128> ToNumericForCmp(const Value& v) noexcept {
   if (v.type == VT::kNumeric) {
     return v.value.numeric_value;
@@ -840,16 +828,6 @@ size_t EncodeMemcomparableVarcharTo(char* dst, uint8_t tag, SV in) noexcept {
 Status AppendMemcomparable(const Value& v, std::string* out) {
   switch (v.type) {
     case VT::kVarChar:
-      if (v.IsInterval()) {
-        ASSIGN_OR_RETURN(IntervalValue, iv,
-                         IntervalValue::TryParse(v.value.varchar_value));
-        out->push_back(static_cast<char>(kMemcomparableInterval));
-        for (int64_t part : {iv.months, iv.days, iv.nanos}) {
-          AppendBe(*out, static_cast<uint64_t>(part) ^ (uint64_t{1} << 63));
-        }
-        return Status::kSuccess;
-      }
-      [[fallthrough]];
     case VT::kBytes:
     case VT::kNull:
     case VT::kInt64:
@@ -1744,7 +1722,7 @@ Status Value::CheckSerializable() const {
 }
 
 Status Value::CheckLogicalSerializable() const {
-  if (type == VT::kBytes || (type == VT::kVarChar && !IsInterval())) {
+  if (type == VT::kBytes || type == VT::kVarChar) {
     return value.varchar_value.size() > kMaxOutOfLineValueBytes
                ? TooBig("value exceeds maximum out-of-line byte length")
                : Status::kSuccess;
@@ -1998,20 +1976,8 @@ bool Value::EqualsSlow(const Value& rhs) const {
       return value.timestamp_value == rhs.value.timestamp_value;
     case VT::kInterval:
       return AsInterval() == rhs.AsInterval();
-    case VT::kVarChar: {
-      if (IsInterval() != rhs.IsInterval()) {
-        return false;
-      }
-      if (value.varchar_value == rhs.value.varchar_value) {
-        return true;
-      }
-      if (IsInterval()) {
-        if (const auto cmp = TryCompareIntervalValues(*this, rhs, true)) {
-          return *cmp == 0;
-        }
-      }
-      return false;
-    }
+    case VT::kVarChar:
+      return value.varchar_value == rhs.value.varchar_value;
     case VT::kBytes:
       return IsVector() == rhs.IsVector() &&
              value.varchar_value == rhs.value.varchar_value;
@@ -2097,11 +2063,8 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
       return 1 + kIntervalSerializedSize;
     }
     case VT::kVarChar:
-      if (!IsInterval()) {
-        return EncodeMemcomparableVarcharTo(
-            dst, static_cast<uint8_t>(VT::kVarChar), value.varchar_value);
-      }
-      [[fallthrough]];
+      return EncodeMemcomparableVarcharTo(
+          dst, static_cast<uint8_t>(VT::kVarChar), value.varchar_value);
     case VT::kNumeric:
     case VT::kArray:
     case VT::kStruct: {
@@ -2160,17 +2123,8 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
       return value.timestamp_value < rhs.value.timestamp_value;
     case VT::kInterval:
       return AsInterval() < rhs.AsInterval();
-    case VT::kVarChar: {
-      if (IsInterval() != rhs.IsInterval()) {
-        return !IsInterval();
-      }
-      if (IsInterval()) {
-        if (const auto cmp = TryCompareIntervalValues(*this, rhs, true)) {
-          return *cmp < 0;
-        }
-      }
+    case VT::kVarChar:
       return CompareWithCollation(*this, rhs) < 0;
-    }
     case VT::kBytes:
       return IsVector() != rhs.IsVector()
                  ? !IsVector()
@@ -2304,14 +2258,6 @@ int CompareForOrderBy(const Value& a, const Value& b) {
     case VT::kInterval:
       return Cmp3(a.AsInterval(), b.AsInterval());
     case VT::kVarChar:
-      if (a.IsInterval() != b.IsInterval()) {
-        return a.IsInterval() ? 1 : -1;
-      }
-      if (a.IsInterval()) {
-        if (const auto cmp = TryCompareIntervalValues(a, b, false)) {
-          return *cmp;
-        }
-      }
       return CompareVarCharForOrderBy(a.value.varchar_value,
                                       b.value.varchar_value, false);
     case VT::kBytes: {
@@ -2543,16 +2489,6 @@ uint64_t std::hash<tinylamb::Value>::operator()(
           h, HashInt64Bits(static_cast<uint64_t>(iv.nanos)));
     }
     case VT::kVarChar:
-      if (v.IsInterval()) {
-        if (const auto iv =
-                tinylamb::IntervalValue::TryParse(v.value.varchar_value);
-            iv.HasValue()) {
-          return std::hash<int64_t>()(iv.Value().nanos) ^
-                 (std::hash<int64_t>()(iv.Value().days) *
-                  0x9e3779b97f4a7c15ULL) ^
-                 (std::hash<int64_t>()(iv.Value().months) << 1);
-        }
-      }
       return v.owned_data.StringHash(v.value.varchar_value);
     case VT::kBytes: {
       const uint64_t h = v.owned_data.StringHash(v.value.varchar_value);

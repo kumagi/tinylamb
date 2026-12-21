@@ -5331,13 +5331,13 @@ TEST(JitTest, DictionaryComparisonPreservesCaseOperandNulls) {
 
 TEST(JitTest, DictionaryComparisonPreservesIntervalTypeError) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const Value interval = Value("0-0 1 0:0:0").WithInterval();
+  const Value interval = Value::Interval({0, 1, 0});
   const Value text("plain");
   for (bool interval_column : {false, true}) {
     SCOPED_TRACE(interval_column);
-    Column column("s", ValueType::kVarChar);
-    column.SetInterval(interval_column);
-    const Schema schema("t", {column});
+    const Schema schema("t",
+                        {Column("s", interval_column ? ValueType::kInterval
+                                                     : ValueType::kVarChar)});
     const auto expr = BinaryExpressionExp(
         ColumnValueExp("s"), BinaryOperation::kEquals,
         ConstantValueExp(interval_column ? text : interval));

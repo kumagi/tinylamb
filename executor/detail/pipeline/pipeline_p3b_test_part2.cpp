@@ -67,6 +67,7 @@
 #include "query/sql_engine.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -4175,7 +4176,7 @@ TEST(PipelineP3bTest, OocSetOpCoercionAndSkewSpillCoverage) {
     const Schema skew_schema(
         "skew",
         {Column("k", ValueType::kVarChar), Column("d", ValueType::kDouble),
-         Column("arr", ValueType::kArray), Column("iv", ValueType::kVarChar)});
+         Column("arr", ValueType::kArray), Column("iv", ValueType::kInterval)});
     std::vector<Row> left_rows;
     std::vector<Row> right_rows;
     const std::string pad(1400, 's');
@@ -4184,7 +4185,7 @@ TEST(PipelineP3bTest, OocSetOpCoercionAndSkewSpillCoverage) {
     Value ci_lo("alpha_" + pad);
     ci_lo.SetCollation(2);
     Value arr_v = Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64");
-    Value iv_v = Value("1 day").WithInterval();
+    Value iv_v = Value::Interval({.days = 1});
     left_rows.push_back(Row({ci_hi, Value(-0.0), arr_v, iv_v}));
     right_rows.push_back(Row({ci_lo, Value(0.0), arr_v, iv_v}));
     left_rows.push_back(Row({ci_hi, Value(NAN), arr_v, iv_v}));

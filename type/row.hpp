@@ -23,16 +23,11 @@ struct RowDecodePlan {
   size_t kept_count{0};
   std::vector<ValueType> stored_types;
   std::vector<size_t> stored_slot;
-  // Sized to schema.ColumnCount() so ext-header validation rejects OOL refs on
-  // unprojected INTERVAL columns too.
-  std::vector<uint8_t> column_is_interval;
   std::vector<uint8_t> slot_unsigned;
-  std::vector<uint8_t> slot_interval;
   std::vector<uint8_t> slot_collation;
   std::vector<uint8_t> slot_vector;
   bool all_fixed{false};
   bool has_unsigned{false};
-  bool has_interval{false};
   bool has_collation{false};
   bool has_vector{false};
 

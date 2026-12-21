@@ -1003,7 +1003,7 @@ bool LSTableStore::SupportsSchema(const Schema& schema) noexcept {
   }
   for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
     const Column& c = schema.GetColumn(i);
-    if (c.IsInterval() || c.IsVector() ||
+    if (c.IsVector() ||
         (!IsScalar64Type(c.Type()) && !IsTimestampType(c.Type()) &&
          !IsByteStringType(c.Type()) &&
          ClassifyLSTableDecimal(c).kind == LSTableDecimalKind::kNone)) {

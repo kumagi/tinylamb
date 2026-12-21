@@ -1512,15 +1512,6 @@ std::optional<TimestampValue> ParseTimestampTextImpl(SV raw_text) {
   return ts.Value();
 }
 
-// Normalizes a TIMESTAMP string to UTC ("...+00"); accepts leap second 60.
-std::optional<string> NormalizeTimestampTextImpl(const string& text) {
-  const auto ts = ParseTimestampTextImpl(text);
-  if (!ts.has_value()) {
-    return std::nullopt;
-  }
-  return FormatTimestampForDisplay(*ts);
-}
-
 ExprOr MakeTimestampConst(const string& text, SV err_msg) {
   auto ts = ParseTimestampTextImpl(text);
   if (!ts) {
@@ -3110,8 +3101,7 @@ StatusOr<Expression> VisitExpression(const GoogleSqlAstNode& node) {
     if (!IsValidUtf8Text(s)) {
       return AstErr("invalid UTF-8 string literal");
     }
-    return std::make_shared<ConstantValue>(Value(std::move(s)),
-                                           TextDomain::kString);
+    return ConstantValueExp(Value(std::move(s)));
   }
   if (k == "BytesLiteral") {
     ASSIGN_OR_RETURN(string, b, DecodeBytes(node));
@@ -3335,10 +3325,6 @@ StatusOr<std::string> DecodeStringEscapes(std::string_view value, bool is_bytes,
                                           bool is_triple, char quote) {
   return ast_visitor_detail::DecodeStringEscapesImpl(value, is_bytes, is_triple,
                                                      quote);
-}
-
-std::optional<std::string> NormalizeTimestampText(const std::string& text) {
-  return ast_visitor_detail::NormalizeTimestampTextImpl(text);
 }
 
 std::optional<TimestampValue> ParseTimestampText(std::string_view text) {

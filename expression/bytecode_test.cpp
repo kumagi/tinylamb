@@ -28,6 +28,7 @@
 #include "gtest/gtest.h"
 #include "type/collation.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -1881,15 +1882,14 @@ TEST(BytecodeTest, FilterOrderKeepsCollationConflictingInPredicate) {
   ASSERT_FALSE(ast.HasValue());
   EXPECT_EQ(ast.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 
-  // Interval values share kVarChar storage, and comparing an interval against
-  // a non-interval string raises an error, so ordering must not hoist it ahead
-  // of a short-circuiting FALSE conjunct.
-  Expression interval_in =
-      InExpressionExp(ConstantValueExp(Value("0-1 1 0:0:1").WithInterval()),
-                      {ConstantValueExp(Value("nnnnn"))});
+  // Comparing an interval against a string raises an error, so ordering must
+  // not hoist it ahead of a short-circuiting FALSE conjunct.
+  Expression interval_in = InExpressionExp(
+      ConstantValueExp(Value::Interval(IntervalValue::Parse("0-1 1 0:0:1"))),
+      {ConstantValueExp(Value("nnnnn"))});
   EXPECT_FALSE(AuditIsErrorFreePredicateForOrdering(interval_in, schema));
   Expression interval_eq = BinaryExpressionExp(
-      ConstantValueExp(Value("0-1 1 0:0:1").WithInterval()),
+      ConstantValueExp(Value::Interval(IntervalValue::Parse("0-1 1 0:0:1"))),
       BinaryOperation::kEquals, ConstantValueExp(Value("nnnnn")));
   EXPECT_FALSE(AuditIsErrorFreePredicateForOrdering(interval_eq, schema));
 }
@@ -3196,16 +3196,14 @@ TEST(BytecodeTest, LengthOnOutOfRangeDatePropagatesErrorLikeAst) {
 
 TEST(BytecodeTest, StringSetInAllNullListMatchesAstForIntervalOperand) {
   const Schema varchar_schema("t", {Column("s", ValueType::kVarChar)});
-  Column interval_col("s", ValueType::kVarChar);
-  interval_col.SetInterval(true);
-  const Schema interval_schema("t", {interval_col});
+  const Schema interval_schema("t", {Column("s", ValueType::kInterval)});
   // Include an optimizer-resident NULL ParameterSlot so rewriter keeps the
   // 2-element all-NULL IN list intact and bytecode lowers varchar_schema to
   // kInStringSet with an empty table and has_null == true.
   const Expression null_slot = std::make_shared<ParameterSlot>(0, Value());
   const Expression expr = InExpressionExp(
       ColumnValueExp("s"), {ConstantValueExp(Value()), null_slot});
-  const Row row({Value("0-0 1 0:0:0").WithInterval()});
+  const Row row({Value::Interval(IntervalValue::Parse("0-0 1 0:0:0"))});
 
   const auto ast_varchar = expr->TryEvaluate(row, varchar_schema);
   const auto prog_varchar = BytecodeCompiler::Compile(expr, varchar_schema);

@@ -32,6 +32,7 @@
 #include "gtest/gtest.h"
 #include "query/sql_engine.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -1639,7 +1640,7 @@ TEST(FunctionCallTest, DateAddRejectsNonDateOperand) {
 }
 
 TEST(FunctionCallTest, TypedIntervalExtractUsesSignedComponents) {
-  const Schema schema("t", {Column("v", ValueType::kVarChar)});
+  const Schema schema("t", {Column("v", ValueType::kInterval)});
   const std::vector<std::pair<std::string, int64_t>> parts{
       {"year", 1},
       {"month", 2},
@@ -1651,9 +1652,8 @@ TEST(FunctionCallTest, TypedIntervalExtractUsesSignedComponents) {
       {"microsecond", 123456},
       {"nanosecond", 123456789}};
   for (const int64_t sign : {int64_t{1}, int64_t{-1}}) {
-    const Value interval =
-        Value(sign == 1 ? "1-2 3 4:5:6.123456789" : "-1-2 -3 -4:5:6.123456789")
-            .WithInterval();
+    const Value interval = Value::Interval(IntervalValue::Parse(
+        sign == 1 ? "1-2 3 4:5:6.123456789" : "-1-2 -3 -4:5:6.123456789"));
     for (const auto& [part, expected] : parts) {
       const auto expression =
           FunctionCallExp("extract_" + part, {ColumnValueExp("v")});
@@ -1677,15 +1677,10 @@ TEST(FunctionCallTest, TypedIntervalExtractUsesSignedComponents) {
       EXPECT_EQ(automatic, actual) << part;
     }
   }
-  EXPECT_FALSE(ExecuteFunction("extract_minute", {Value("bad").WithInterval()})
-                   .HasValue());
+  const Value interval = Value::Interval(IntervalValue::Parse("1-2 3 4:5:6"));
+  EXPECT_FALSE(ExecuteFunction("extract_week", {interval}).HasValue());
   EXPECT_FALSE(
-      ExecuteFunction("extract_week", {Value("1-2 3 4:5:6").WithInterval()})
-          .HasValue());
-  EXPECT_FALSE(
-      ExecuteFunction("extract_year",
-                      {Value("1-2 3 4:5:6").WithInterval(), Value("UTC")})
-          .HasValue());
+      ExecuteFunction("extract_year", {interval, Value("UTC")}).HasValue());
 }
 
 // Regression for the fuzz-found ParseJsonSimple non-progress loop:

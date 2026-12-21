@@ -54,7 +54,8 @@ inline std::string_view ElementSqlTypeName(ValueType type) {
 }
 
 // Packs ValueType (0..15) and collation (0..5) into one byte; bit 3 rides in
-// 0x40 so ValueTypes 0..7 stay unchanged (0x80 reserved).
+// 0x40 so ValueTypes 0..7 stay unchanged (0x80 reserved). Tag 4 is only the
+// INT64 STRUCT-BOOL marker; the retired VARCHAR-as-INTERVAL tag fails closed.
 inline uint8_t EncodeValueTag(ValueType type, uint8_t collation) noexcept {
   const auto raw = static_cast<uint8_t>(type);
   return static_cast<uint8_t>((raw & 0x07U) | ((collation & 0x07U) << 3U) |
@@ -67,7 +68,8 @@ inline bool DecodeValueTag(uint8_t encoded, ValueType* out_type,
       static_cast<uint8_t>((encoded & 0x07U) | ((encoded & 0x40U) >> 3U));
   const auto coll = static_cast<uint8_t>((encoded >> 3U) & 0x07U);
   if ((encoded & 0x80U) != 0U || raw > static_cast<uint8_t>(kMaxValueType) ||
-      coll > 5) {
+      coll > 5 ||
+      (raw == static_cast<uint8_t>(ValueType::kVarChar) && coll == 4)) {
     return false;
   }
   *out_type = static_cast<ValueType>(raw);

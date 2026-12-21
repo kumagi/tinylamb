@@ -144,20 +144,4 @@ Decoder& operator>>(Decoder& e, Schema& sc) {
   return e;
 }
 
-Decoder& DecodeLegacySchema(Decoder& e, Schema& sc) {
-  sc = Schema();
-  uint64_t size = 0;
-  e >> sc.name_ >> size;
-  if (e.Failed() || size > Schema::kMaxColumns) {
-    e.Fail();
-  } else {
-    sc.columns_.resize(static_cast<size_t>(size));
-    for (uint64_t i = 0; i < size && !e.Failed(); ++i) {
-      DecodeLegacyColumn(e, sc.columns_[i]);
-    }
-  }
-  sc.RefreshDerived();
-  return e;
-}
-
 }  // namespace tinylamb

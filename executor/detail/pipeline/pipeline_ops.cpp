@@ -194,8 +194,7 @@ bool CanDecodeTypedParallelScan(
     const std::optional<std::vector<slot_t>>& projection) {
   const auto supported = [](const Column& column) {
     const ValueType type = column.Type();
-    return !column.IsInterval() && !column.IsVector() &&
-           column.GetCollation() == 0 &&
+    return !column.IsVector() && column.GetCollation() == 0 &&
            (type == ValueType::kInt64 || type == ValueType::kDate ||
             type == ValueType::kDouble || type == ValueType::kVarChar ||
             type == ValueType::kBytes);
@@ -2422,8 +2421,7 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
   for (size_t oc = 0; oc < col_count; ++oc) {
     const Column& col = output_schema_.GetColumn(oc);
     const ValueType t = col.Type();
-    if (col.IsUnsigned() || col.IsInterval() || col.IsVector() ||
-        col.GetCollation() != 0 ||
+    if (col.IsUnsigned() || col.IsVector() || col.GetCollation() != 0 ||
         (t != ValueType::kInt64 && t != ValueType::kDate &&
          t != ValueType::kDouble && t != ValueType::kVarChar) ||
         !lstable_store_->HasColumn(TableColumnSlot(oc))) {
@@ -2798,7 +2796,7 @@ bool ParallelTableScanSource::CanReadRuns() const noexcept {
   for (size_t i = 0; i < OutputColumnCount(); ++i) {
     const auto& column = output_schema_.GetColumn(i);
     if (!JitPackedLayout::Supports(column.Type()) || column.IsUnsigned() ||
-        column.IsBool() || column.IsInterval())
+        column.IsBool())
       return false;
   }
   return true;
@@ -5340,8 +5338,7 @@ Status EvaluateStageLane(
               return Value();
             }
             auto signed_integer = [](const Value& value) {
-              return value.type == ValueType::kInt64 && !value.IsUnsigned() &&
-                     !value.IsInterval();
+              return value.type == ValueType::kInt64 && !value.IsUnsigned();
             };
             auto view = [&](const ScalarCell& cell, uint32_t i) {
               if (cell.value)

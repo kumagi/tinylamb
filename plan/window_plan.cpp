@@ -65,7 +65,7 @@ Schema BuildWindowSchema(const Schema& input,
 
 // Resolves the static ValueType for WindowPlan output ColumnStats without
 // changing BuildWindowSchema's dynamic runtime typing for value-dependent
-// outputs (collation, unsigned, civil/text domain).
+// outputs (collation, unsigned).
 ValueType WindowStatsColumnType(const Expression& expr, const Schema& input) {
   using VT = ValueType;
   const VT fixed = WindowColumnType(expr, input);

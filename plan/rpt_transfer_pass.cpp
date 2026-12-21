@@ -22,7 +22,6 @@ struct ColumnOrigin {
   slot_t leaf_slot{0};
   ValueType type{ValueType::kNull};
   uint8_t collation{0};
-  TextDomain text_domain{TextDomain::kUnspecified};
   bool is_unsigned{false};
   bool valid{false};
 };
@@ -40,12 +39,8 @@ struct JoinComponent {
 };
 
 bool IsTransferableKeyType(const Column& col) noexcept {
-  if (col.Type() == ValueType::kInterval || col.IsInterval()) {
-    return false;
-  }
   if (col.Type() == ValueType::kVarChar) {
-    return CollationOf(col.GetCollation()) != Collation::kCaseInsensitive &&
-           col.GetTextDomain() != TextDomain::kTimestamp;
+    return CollationOf(col.GetCollation()) != Collation::kCaseInsensitive;
   }
   return col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate;
 }
@@ -56,15 +51,9 @@ bool CompatibleOrigins(const ColumnOrigin& l, const ColumnOrigin& r) noexcept {
     return false;
   }
   const Collation lc = CollationOf(l.collation), rc = CollationOf(r.collation);
-  if (lc == Collation::kCaseInsensitive || rc == Collation::kCaseInsensitive ||
-      (lc != Collation::kNone && rc != Collation::kNone && lc != rc) ||
-      l.text_domain == TextDomain::kTimestamp ||
-      r.text_domain == TextDomain::kTimestamp) {
-    return false;
-  }
-  return l.text_domain == TextDomain::kUnspecified ||
-         r.text_domain == TextDomain::kUnspecified ||
-         l.text_domain == r.text_domain;
+  return lc != Collation::kCaseInsensitive &&
+         rc != Collation::kCaseInsensitive &&
+         (lc == Collation::kNone || rc == Collation::kNone || lc == rc);
 }
 
 struct TransferAnalysis {
@@ -121,7 +110,6 @@ struct TransferAnalysis {
                           .leaf_slot = static_cast<slot_t>(c),
                           .type = col.Type(),
                           .collation = col.GetCollation(),
-                          .text_domain = col.GetTextDomain(),
                           .is_unsigned = col.IsUnsigned(),
                           .valid = true};
           }

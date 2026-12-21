@@ -74,23 +74,24 @@ out-of-range values or non-zero collation tags. The row-block spill codec
 (`type/row_block_codec.cpp`) encodes the same payload widths in host byte order
 and charges `kInterval`'s payload overhead against `RowDecodeLimits`.
 
-During the staged U3 migration, legacy `VARCHAR`-backed `TextDomain`,
-`CivilKind`, `Column::interval_`, and `Value` semantic tag `4` remain accepted
-alongside the native types (and memcomparable tag `7` still decodes to tagged
-`VARCHAR` until upper-layer producers/consumers switch over and the legacy tags
-are deleted). A VARCHAR-shaped spelling is never sufficient to infer INTERVAL
-semantics. Explicit interval values retain field-wise
-(months, days, nanoseconds) comparison, and have memcomparable key tag 7 with
-three signed, sign-flipped big-endian 64-bit fields. Plain VARCHAR keeps byte
-identity and byte ordering even for strings such as `2-0 0 0:0:0`.
+TIMESTAMP, DATETIME, TIME and INTERVAL exist only as these native types (U3
+B.2c retired the `VARCHAR`-backed INTERVAL tag, text-domain and civil-kind
+markers). A VARCHAR spelling is never sufficient to infer a temporal type:
+plain VARCHAR keeps byte identity and byte ordering even for strings such as
+`2-0 0 0:0:0` or `2021-01-01T00:00:00Z`. INTERVAL values compare field-wise
+(months, days, nanoseconds) and use memcomparable key tag 7 with three signed,
+sign-flipped big-endian 64-bit fields, which decodes to native `kInterval`.
 
 Current `Column` encoding (`type/column.cpp` `operator<<`/`>>`) writes the full
 8-bit `ValueType` (supporting `0..12`, up to `kMaxValueType = kInterval`) plus explicit
-`flags` (`unsigned_`, `interval_`, `text_domain_`, `collation_`,
-`numeric_kind_`), `integer_bits_`, `max_length_`, `numeric_precision_`,
+`flags` (`unsigned_` in bit 0, `collation_` in bits 4–5, `numeric_kind_` in
+bits 6–7), `integer_bits_`, `max_length_`, `numeric_precision_`,
 `numeric_scale_`, `constraint_`, and `attr_flags` (`not_null_`,
-`default_value_`, `is_vector_`, `is_bool_`, `civil_kind_` in bits 4–5, and bit
-6 for recorded parts, bit 7 for the nested column format version). After the default value, a column with bit 6 set writes
+`default_value_`, `is_vector_`, `is_bool_` in bits 0–3, bit 6 for recorded
+parts, bit 7 for the nested column format version). `flags` bits 1–3 and
+`attr_flags` bits 4–5 held the retired VARCHAR INTERVAL / text-domain /
+civil-kind markers; they are written as zero and a set bit fails decoding
+(ADR-0011). After the default value, a column with bit 6 set writes
 a `u32` count and then its parts as columns of the same encoding: one unnamed
 element for an ARRAY, the fields in order for a STRUCT, nested at most
 `Column::kMaxNestingDepth` (32) deep. INSERT, UPDATE and MERGE coerce each
@@ -101,18 +102,17 @@ when the non-empty arrays agree (`Column::OfRuntimeSqlTypeName`). Columns
 without bit 6 have no declared parts to coerce, for example a derived
 STRUCT without field metadata. Bit 7 is required for ARRAY and STRUCT even
 when bit 6 is clear, and forbidden for scalar columns. Reading an unversioned
-nested column fails decoding. The scalar encoding is unchanged. Legacy catalog schemas are decoded
-via `DecodeLegacyColumn`, where bit 3 marks INTERVAL, bits 0–2 hold `ValueType`,
-bit 7 marks unsignedness (for INT64), bits 4–5 encode integer width
-(0=64, 1=8, 2=16, 3=32), and bit 6 marks a declared text domain (with bit 4
-distinguishing TIMESTAMP `0x50` from STRING `0x40`).
+nested column fails decoding. The scalar encoding is unchanged. There is no
+legacy catalog decoder (`DecodeLegacyColumn` / `DecodeLegacySchema` were
+removed); pre-current catalogs fail closed.
 
 Both `Value::Serialize` (`EncodeValueTag` in `type/value.cpp`) and the row-block
 spill codec (`EncodeValueImpl` in `type/row_block_codec.cpp`) share the same
 1-byte self-describing `Value` / `ARRAY`-element tag layout:
 - bits 0–2: `raw_type & 0x07U` (low 3 bits of `ValueType`)
 - bits 3–5: semantic/collation tag `0..5` (`0=none`, `1=binary`, `2=CI`,
-  `3=unsigned`, `4=interval`, `5=json` / `vector`)
+  `3=unsigned`, `4=STRUCT BOOL` on `INT64` only, `5=json` / `vector`);
+  `DecodeValueTag` rejects tag `4` on `VARCHAR` (the retired INTERVAL tag)
 - bit 6 (`0x40`): `(raw_type & 0x08U) << 3U` (bit 3 of `ValueType`, carrying
   `ValueType` `8..12` — `kNumeric` through `kInterval` — while staying
   byte-identical for types `0..7`; `13..15` remain rejected)

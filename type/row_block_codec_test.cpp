@@ -77,7 +77,7 @@ TEST(RowBlockCodecTest, RoundTripsAllValueVariantsIncludingLargeStrings) {
            Value(std::numbers::pi), Value::DateFromDays(19724)}));
   rows.push_back(
       Row({Value(int64_t{7}).WithUnsigned(), Value("AbC").WithCollation(2),
-           Value("1 day").WithInterval(),
+           Value::Interval({0, 1, 0}),
            Value::Array({Value(int64_t{10}), Value(), Value(int64_t{20})},
                         "INT64")}));
 

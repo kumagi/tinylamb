@@ -334,7 +334,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if ((!LambScalar::FixedWidth(col.Type()) &&
            !LambScalar::SliceInput(col.Type()) &&
            col.Type() != ValueType::kNumeric) ||
-          col.IsUnsigned() || col.IsInterval() || col.IsVector())
+          col.IsUnsigned() || col.IsVector())
         return false;
       push({LambScalar::Kind::kInput,
             static_cast<uint32_t>(item.inputs.size()),
@@ -352,8 +352,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         return true;
       }
       if (LambScalar::SliceInput(literal.type) && !literal.IsNull() &&
-          !literal.IsInterval() && !literal.IsJson() && !literal.IsVector() &&
-          !literal.Collation()) {
+          !literal.IsJson() && !literal.IsVector() && !literal.Collation()) {
         const auto slot = static_cast<uint32_t>(literals.size());
         push({LambScalar::Kind::kFrameSlot, slot, slot, {}, literal.type});
         if (slice_fits_u32.size() <= slot) slice_fits_u32.resize(slot + 1, 0);
@@ -365,7 +364,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         return true;
       }
       if (!LambScalar::FixedWidth(literal.type) || literal.IsUnsigned() ||
-          literal.IsInterval() || literal.IsNull())
+          literal.IsNull())
         return false;
       const auto slot = static_cast<uint32_t>(literals.size());
       push({LambScalar::Kind::kFrameSlot, slot, slot, {}, literal.type});
@@ -1266,8 +1265,7 @@ LambAggregateTraits LambAggregateTraits::Analyze(const AggregateExpression& agg,
   out.group_elision = extreme || out.needs_count_bound;
   if (direct && CompactKind(kind)) {
     const bool integer = direct->Type() == ValueType::kInt64 &&
-                         !direct->IsUnsigned() && !direct->IsBool() &&
-                         !direct->IsInterval();
+                         !direct->IsUnsigned() && !direct->IsBool();
     out.exact_input =
         (floating || integer) && (kind == A::kSum || kind == A::kAvg);
     out.shared_transition = out.exact_input ? A::kSum : kind;
@@ -4059,7 +4057,7 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
   struct Interval {
     static bool Accepts(const Column& col) {
       return col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
-             !col.IsBool() && !col.IsInterval();
+             !col.IsBool();
     }
     int64_t lo = INT64_MIN, hi = INT64_MAX;
     void Intersect(const Int64Bound& b) {

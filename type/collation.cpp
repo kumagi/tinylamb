@@ -114,7 +114,7 @@ int CompareAsciiCi(std::string_view left, std::string_view right) noexcept {
 }
 
 bool IsCollatableText(const Value& v) {
-  return v.type == ValueType::kVarChar && !v.IsInterval() && !v.IsJson();
+  return v.type == ValueType::kVarChar && !v.IsJson();
 }
 
 Collation EffectiveSortCollation(Collation key, const Value& value) {

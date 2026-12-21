@@ -448,9 +448,7 @@ std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
   if (tag == Tag::kConstantValue) {
     const Value& v = ValOf(e);
     return v.IsNull() ? std::optional(VT::kNull)
-                      : opt(!(v.type == VT::kVarChar && v.IsInterval()) &&
-                                !IsComposite(v.type),
-                            v.type);
+                      : opt(!IsComposite(v.type), v.type);
   }
   if (tag == Tag::kColumnValue) {
     const auto ct = ResolveMemoColumnType(m, ColOf(e));
@@ -478,8 +476,7 @@ std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
       const Value& pat = ValOf(b.Right());
       const bool pok =
           pat.IsNull() ||
-          (pat.type == VT::kVarChar && !pat.IsInterval() &&
-           !pat.IsCaseInsensitive() &&
+          (pat.type == VT::kVarChar && !pat.IsCaseInsensitive() &&
            !HasTrailingUnescapedBackslash(pat.value.varchar_value));
       const auto lt = pok ? rec(b.Left()) : std::nullopt;
       return opt(lt && (pat.IsNull() || OneOf(*lt, VT::kVarChar, VT::kNull)),
@@ -1413,8 +1410,7 @@ void InListToSemiJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     if (!cmp || cmp->op != BO::kEquals || cmp->val.IsNull() ||
         cmp->val.Collation() != 0 || (tcol && *tcol != cmp->col) ||
         (!vals.empty() && (cmp->val.type != vals[0].type ||
-                           cmp->val.IsUnsigned() != vals[0].IsUnsigned() ||
-                           cmp->val.IsInterval() != vals[0].IsInterval()))) {
+                           cmp->val.IsUnsigned() != vals[0].IsUnsigned()))) {
       return false;
     }
     tcol = cmp->col;
@@ -1433,14 +1429,13 @@ void InListToSemiJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     const Str text = v.AsString();
     fp += IntegerToString(static_cast<int>(v.type)) + ':' +
           IntegerToString(static_cast<int>(v.Collation())) + ':' +
-          (v.IsUnsigned() ? 'u' : 's') + (v.IsInterval() ? 'i' : 'n') + ':' +
-          IntegerToString(text.size()) + ':' + text + ';';
+          (v.IsUnsigned() ? 'u' : 's') + ':' + IntegerToString(text.size()) +
+          ':' + text + ';';
     rows.emplace_back(std::vector<Value>{v});
   }
   const Str ct = "in_const_" + tcol->name;
   Column kc(tcol->name, v0.type);
   kc.SetUnsigned(v0.IsUnsigned());
-  kc.SetInterval(v0.type == VT::kVarChar && v0.IsInterval());
   const Expr rhs = ColumnValueExp(Col(ct, tcol->name));
   const GId cg = Derive(m, {}, "in_list_table:" + fp,
                         {.operation = Op::kValues,
@@ -1993,13 +1988,10 @@ void ValuesFoldUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
       const Column& fc = fsch.GetColumn(c);
       const bool col_ok = bc.Type() == fc.Type() &&
                           bc.IsUnsigned() == fc.IsUnsigned() &&
-                          bc.IsInterval() == fc.IsInterval() &&
-                          bc.GetTextDomain() == fc.GetTextDomain() &&
                           bc.GetCollation() == fc.GetCollation();
       const bool val_ok = c >= rows[0].Count() || rows[0][c].IsNull() ||
                           (rows[0][c].type == fc.Type() &&
                            rows[0][c].IsUnsigned() == fc.IsUnsigned() &&
-                           rows[0][c].IsInterval() == ColumnIsInterval(fc) &&
                            rows[0][c].Collation() == fc.GetCollation());
       if (!col_ok || !val_ok) {
         return;
@@ -2048,9 +2040,8 @@ void CastPushOnCmp(const Bindings& bd, Memo& m, GId g, const LE& expr) {
             (src == VT::kInt64 && !cm->IsUnsigned() &&
              OneOf(up, "INT64", "INT", "INTEGER"))
                 ? "INT64"
-            : (src == VT::kVarChar && !cm->IsInterval() &&
-               cm->GetCollation() == 0 && cv.Collation() == 0 &&
-               OneOf(up, "STRING", "VARCHAR", "TEXT"))
+            : (src == VT::kVarChar && cm->GetCollation() == 0 &&
+               cv.Collation() == 0 && OneOf(up, "STRING", "VARCHAR", "TEXT"))
                 ? "STRING"
             : (src == VT::kDouble && OneOf(up, "FLOAT64", "DOUBLE")) ? "FLOAT64"
             : (src == VT::kDate && OneOf(up, "DATE", "TIMESTAMP", "DATETIME"))

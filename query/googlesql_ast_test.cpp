@@ -34,6 +34,7 @@
 #include "query/googlesql_ast_visitor_internal.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_template.hpp"
+#include "type/date.hpp"
 #include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -44,8 +45,12 @@ namespace tinylamb {
 
 TEST(GoogleSqlAstTest, TimestampNormalizationPreservesFractionAndOffset) {
   const std::string fraction = "." + std::string(64, '9');
-  EXPECT_EQ(NormalizeTimestampText("2026-01-01 00:00:59" + fraction + "+02:00"),
-            "2025-12-31 22:00:59.999999999+00");
+
+  const auto ts =
+      ParseTimestampText("2026-01-01 00:00:59" + fraction + "+02:00");
+
+  ASSERT_TRUE(ts.has_value());
+  EXPECT_EQ(FormatTimestampForDisplay(*ts), "2025-12-31 22:00:59.999999999+00");
 }
 
 TEST(GoogleSqlAstTest, ParseNativeTemporalTextHelpers) {
@@ -787,9 +792,6 @@ TEST(GoogleSqlAstTest, CreateTableColumnTypes) {
   EXPECT_EQ(create.Columns()[11].Type(), ValueType::kInt64);
   for (const size_t idx : {size_t{6}, size_t{7}, size_t{8}, size_t{9}}) {
     const Column& col = create.Columns()[idx];
-    EXPECT_FALSE(col.IsInterval());
-    EXPECT_EQ(col.GetTextDomain(), TextDomain::kUnspecified);
-    EXPECT_EQ(col.GetCivilKind(), CivilKind::kNone);
     EXPECT_EQ(col.GetCollation(), 0U);
   }
 }

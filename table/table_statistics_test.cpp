@@ -49,6 +49,7 @@
 #include "transaction/transaction_manager.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -436,32 +437,27 @@ TEST_F(TableStatisticsTest, Correlation_UsesCanonicalNaNOrder) {
 
 TEST_F(TableStatisticsTest, CompactionKeepsVarcharTagsOnLongValues) {
   TransactionContext ctx = db_->BeginContext();
-  // Long interval-tagged VARCHARs (canonical INTERVAL text exceeds the
-  // 32-byte stored prefix) must keep their tag through CompactValue; a
-  // bare-VARCHAR truncation made boundary and MCV entries miss against
-  // tagged query values in the tag-mismatch arms of Value equality and
-  // ordering.  (Collation tags are not carried by row serialization, so
-  // the interval tag re-applied from the column flag is the tag that
-  // reaches the statistics builder.)
-  const std::string long_iv =
-      "9223372036854775807-9223372036854775807 2562047:47:16.854775807";
+  // Native INTERVAL boundary values are never compacted, while long collated
+  // VARCHARs truncate but keep their collation tag.
+  const IntervalValue long_iv{
+      .months = 1200, .days = 29, .nanos = 86'399'999'999'999};
   const std::string long_ci = std::string(80, 'A') + "tail";
-  Column interval_col("iv", ValueType::kVarChar);
-  interval_col.SetInterval(true);
   Column ci_col("ci", ValueType::kVarChar);
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
   ASSIGN_OR_ASSERT_FAIL(
       Table, tbl,
-      db_->CreateTable(ctx, Schema("TagCompact", {interval_col, ci_col})));
+      db_->CreateTable(
+          ctx,
+          Schema("TagCompact", {Column("iv", ValueType::kInterval), ci_col})));
   for (int i = 0; i < 4; ++i) {
     ASSERT_SUCCESS(
-        tbl.Insert(ctx.txn_, Row({Value(std::string(long_iv)).WithInterval(),
+        tbl.Insert(ctx.txn_, Row({Value::Interval(long_iv),
                                   Value(std::string(long_ci))
                                       .WithCollation(static_cast<uint8_t>(
                                           Collation::kCaseInsensitive))}))
             .GetStatus());
     ASSERT_SUCCESS(
-        tbl.Insert(ctx.txn_, Row({Value(std::string("3 day")).WithInterval(),
+        tbl.Insert(ctx.txn_, Row({Value::Interval(IntervalValue{.days = 3}),
                                   Value(std::string("short"))
                                       .WithCollation(static_cast<uint8_t>(
                                           Collation::kCaseInsensitive))}))
@@ -476,11 +472,10 @@ TEST_F(TableStatisticsTest, CompactionKeepsVarcharTagsOnLongValues) {
   TransactionContext stats_ctx = db_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, stats,
                               db_->GetStatistics(stats_ctx, "TagCompact"));
-  // INTERVAL values are never truncated so IntervalValue::TryParse stays valid.
   bool saw_full_interval = false;
   for (const auto& entry : stats.Column(0).LowestValues()) {
-    if (entry.value.IsInterval() &&
-        entry.value.value.varchar_value == long_iv && !entry.truncated) {
+    if (entry.value.IsInterval() && entry.value.AsInterval() == long_iv &&
+        !entry.truncated) {
       saw_full_interval = true;
     }
   }

@@ -488,17 +488,7 @@ std::optional<int64_t> ParseTimeTextForCompare(std::string_view text) {
 }
 
 bool IsPlainVarChar(const Value& v) noexcept {
-  return v.type == ValueType::kVarChar && !v.IsInterval() && !v.IsJson();
-}
-
-StatusOr<IntervalValue> TryExtractIntervalValue(const Value& v) {
-  if (v.type == ValueType::kInterval) {
-    return v.AsInterval();
-  }
-  if (v.type == ValueType::kVarChar && v.IsInterval()) {
-    return IntervalValue::TryParse(v.value.varchar_value);
-  }
-  return StatusError(StatusCode::kInvalidArgument, "invalid INTERVAL operand");
+  return v.type == ValueType::kVarChar && !v.IsJson();
 }
 
 StatusOr<Value> EvalDistinctBinary(BinaryOperation op, const Value& left,
@@ -590,24 +580,6 @@ std::optional<int64_t> AsIsoDateDays(const Value& value) {
 
 std::string FoldCase(std::string_view s) { return FoldCaseForCollation(s); }
 
-bool PlainStringComparable(std::string_view s) {
-  if (!s.empty() && (std::isspace(static_cast<unsigned char>(s.front())) != 0 ||
-                     std::isspace(static_cast<unsigned char>(s.back())) != 0)) {
-    return false;
-  }
-  if (s.find(' ') != std::string_view::npos) {
-    const auto c0 = static_cast<unsigned char>(s.front());
-    if (std::isdigit(c0) != 0 || c0 == '-' || c0 == '+') {
-      return false;
-    }
-  }
-  if (s.size() >= 19 && s[4] == '-' && s[7] == '-' &&
-      (s[10] == 'T' || s[10] == 't')) {
-    return false;
-  }
-  return true;
-}
-
 static StatusOr<Value> EvaluateTextLike(BinaryOperation op,
                                         std::string_view text,
                                         std::string_view pattern,
@@ -684,8 +656,8 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         return EvalThreeWay(op, Numeric128::Compare(left.value.numeric_value,
                                                     right.value.numeric_value));
       case ValueType::kVarChar: {
-        if (!left.IsCaseInsensitive() && !right.IsCaseInsensitive() &&
-            !left.IsInterval() && !right.IsInterval()) [[likely]] {
+        if (!left.IsCaseInsensitive() && !right.IsCaseInsensitive())
+            [[likely]] {
           return EvalOrdered(op, std::string_view(left.value.varchar_value),
                              std::string_view(right.value.varchar_value));
         }
@@ -736,13 +708,8 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
          right.type == ValueType::kVarChar) ||
         (right.type == ValueType::kInterval &&
          left.type == ValueType::kVarChar)) {
-      if (!left.IsInterval() || !right.IsInterval()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "INTERVAL/STRING type mismatch");
-      }
-      ASSIGN_OR_RETURN(IntervalValue, lv, TryExtractIntervalValue(left));
-      ASSIGN_OR_RETURN(IntervalValue, rv, TryExtractIntervalValue(right));
-      return EvalOrdered(op, lv, rv);
+      return StatusError(StatusCode::kInvalidArgument,
+                         "INTERVAL/STRING type mismatch");
     }
   }
   if (op == BinaryOperation::kShiftLeft || op == BinaryOperation::kShiftRight) {
@@ -981,15 +948,12 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
           return Value::Interval(scaled);
         }
         if (iv_val.type != ValueType::kVarChar ||
-            (!iv_val.IsInterval() &&
-             !IsIntervalTextShape(iv_val.value.varchar_value))) {
+            !IsIntervalTextShape(iv_val.value.varchar_value)) {
           return std::nullopt;
         }
         auto parsed_iv = IntervalValue::TryParse(iv_val.value.varchar_value);
         if (!parsed_iv.HasValue()) {
-          return iv_val.IsInterval()
-                     ? std::optional<StatusOr<Value>>(parsed_iv.GetStatus())
-                     : std::nullopt;
+          return std::nullopt;
         }
         RETURN_IF_FAIL(check_scale());
         ASSIGN_OR_RETURN(
@@ -1035,14 +999,6 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                            "timestamp/INTERVAL operators require TIMESTAMP_ADD "
                            "or TIMESTAMP_SUB");
       }
-      if (left.IsInterval() && right.IsInterval()) {
-        ASSIGN_OR_RETURN(IntervalValue, lv, TryExtractIntervalValue(left));
-        ASSIGN_OR_RETURN(IntervalValue, rv, TryExtractIntervalValue(right));
-        ASSIGN_OR_RETURN(
-            IntervalValue, res,
-            op == BinaryOperation::kAdd ? lv.TryPlus(rv) : lv.TryMinus(rv));
-        return Value::Interval(res);
-      }
     }
     if (left.type == ValueType::kDate || right.type == ValueType::kDate) {
       return TryDateArithmetic(op, left, right);
@@ -1057,43 +1013,23 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                          : left.AsInterval().TryMinus(right.AsInterval()));
     return Value::Interval(res);
   }
-  if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar) {
-    if (left.IsInterval() != right.IsInterval() && IsComparisonBinaryOp(op)) {
+  if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
+      (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract)) {
+    if (HasTimestampShape(left.value.varchar_value) &&
+        HasTimestampShape(right.value.varchar_value)) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "INTERVAL/STRING type mismatch");
+                         "unsupported binary operation");
     }
-    if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract) {
-      if (!left.IsInterval() && !right.IsInterval() &&
-          HasTimestampShape(left.value.varchar_value) &&
-          HasTimestampShape(right.value.varchar_value)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "unsupported binary operation");
-      }
-      if (left.IsInterval() != right.IsInterval() &&
-          HasTimestampShape(left.IsInterval() ? right.value.varchar_value
-                                              : left.value.varchar_value)) {
-        return StatusError(StatusCode::kNotImplemented,
-                           "timestamp/INTERVAL operators require TIMESTAMP_ADD "
-                           "or TIMESTAMP_SUB");
-      }
-    }
-    if (((left.IsInterval() && right.IsInterval()) ||
-         op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract) &&
-        IsIntervalTextShape(left.value.varchar_value) &&
+    if (IsIntervalTextShape(left.value.varchar_value) &&
         IsIntervalTextShape(right.value.varchar_value)) {
       auto iv1 = IntervalValue::TryParse(left.value.varchar_value);
       auto iv2 = IntervalValue::TryParse(right.value.varchar_value);
       if (iv1.HasValue() && iv2.HasValue()) {
-        if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract) {
-          ASSIGN_OR_RETURN(IntervalValue, res,
-                           op == BinaryOperation::kAdd
-                               ? iv1.Value().TryPlus(iv2.Value())
-                               : iv1.Value().TryMinus(iv2.Value()));
-          return Value::Interval(res);
-        }
-        if (IsComparisonBinaryOp(op)) {
-          return EvalOrdered(op, iv1.Value(), iv2.Value());
-        }
+        ASSIGN_OR_RETURN(IntervalValue, res,
+                         op == BinaryOperation::kAdd
+                             ? iv1.Value().TryPlus(iv2.Value())
+                             : iv1.Value().TryMinus(iv2.Value()));
+        return Value::Interval(res);
       }
     }
   }
@@ -1303,7 +1239,6 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
       }
       const Value& val = expr->AsConstantValue().GetValue();
       return !val.IsNull() && val.type == ValueType::kVarChar &&
-             !val.IsInterval() &&
              TryParseDateDays(val.value.varchar_value).HasValue();
     };
     if (operation == BinaryOperation::kSubtract &&
@@ -1335,16 +1270,6 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
       left.GetType() == TypeTag::kVarChar &&
       right.GetType() == TypeTag::kVarChar) {
     if (operation == BinaryOperation::kSubtract) {
-      return {TypeTag::kInterval};
-    }
-    const auto is_const_iv = [](const Expression& expr) {
-      if (!expr || expr->Type() != TypeTag::kConstantValue) {
-        return false;
-      }
-      const Value& val = expr->AsConstantValue().GetValue();
-      return !val.IsNull() && val.IsInterval();
-    };
-    if (is_const_iv(left_expr) && is_const_iv(right_expr)) {
       return {TypeTag::kInterval};
     }
     return {TypeTag::kVarChar};

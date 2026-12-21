@@ -5258,9 +5258,7 @@ TEST_F(DatabaseExtraTest,
       {Column("id", ValueType::kInt64), Column("tm", ValueType::kTime),
        Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
        Column("iv", ValueType::kInterval)});
-  Column legacy_iv_col("liv", ValueType::kVarChar);
-  legacy_iv_col.SetInterval(true);
-  const Schema legacy_schema("leg_iv", {std::move(legacy_iv_col)});
+  const Schema text_schema("txt_iv", {Column("txt", ValueType::kVarChar)});
 
   const Value tm0 = Value::TimeFromNanos(0);
   const Value tm1 =
@@ -5284,7 +5282,7 @@ TEST_F(DatabaseExtraTest,
   {
     TransactionContext ctx = db_->BeginContext();
     ASSERT_SUCCESS(db_->CreateTable(ctx, schema).GetStatus());
-    ASSERT_SUCCESS(db_->CreateTable(ctx, legacy_schema).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(ctx, text_schema).GetStatus());
     ASSERT_SUCCESS(db_->CreateIndex(
         ctx, "nat_temp",
         IndexSchema("idx_tm", {1}, {}, IndexMode::kNonUnique)));
@@ -5312,15 +5310,14 @@ TEST_F(DatabaseExtraTest,
                                              Value(), Value(), Value()}))
                        .GetStatus());
 
-    // Constraint validation: native/legacy INTERVAL mismatch and invalid
-    // values.
-    const Value legacy_iv = Value(std::string("0-0 3 0:0:0")).WithInterval();
+    // Constraint validation: INTERVAL/text mismatch and invalid values.
+    const Value iv_text(std::string("0-0 3 0:0:0"));
     EXPECT_FALSE(
-        tbl.Insert(ctx.txn_, Row({Value(int64_t{9}), tm0, ts0, dt0, legacy_iv}))
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{9}), tm0, ts0, dt0, iv_text}))
             .HasValue());
-    ASSIGN_OR_ASSERT_FAIL(Table, ltbl, db_->GetTable(ctx, "leg_iv"));
-    EXPECT_FALSE(ltbl.Insert(ctx.txn_, Row({iv1})).HasValue());
-    EXPECT_TRUE(ltbl.Insert(ctx.txn_, Row({legacy_iv})).HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, ttbl, db_->GetTable(ctx, "txt_iv"));
+    EXPECT_FALSE(ttbl.Insert(ctx.txn_, Row({iv1})).HasValue());
+    EXPECT_TRUE(ttbl.Insert(ctx.txn_, Row({iv_text})).HasValue());
 
     Value bad_tm_neg = Value::TimeFromNanos(0);
     bad_tm_neg.value.int_value = -1;

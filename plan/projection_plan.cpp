@@ -257,25 +257,6 @@ Schema ProjectionPlan::CalcSchema() const {
       out = orig.GetColumn(static_cast<size_t>(off)).Projected(out.Name());
     } else if (e) {
       out.SetType(StaticResultValueType(e, orig));
-      if (out.Type() == ValueType::kVarChar) {
-        if (e->Type() == TypeTag::kConstantValue) {
-          out.SetTextDomain(e->AsConstantValue().GetTextDomain());
-          out.SetCivilKind(e->AsConstantValue().GetCivilKind());
-        } else if (e->Type() == TypeTag::kCastExp) {
-          std::string target = e->AsCastExpression().TargetTypeName();
-          for (char& ch : target) {
-            ch =
-                static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-          }
-          if (target == "STRING" || target == "VARCHAR" || target == "TEXT") {
-            out.SetTextDomain(TextDomain::kString);
-          } else if (target == "TIMESTAMP") {
-            out.SetTextDomain(TextDomain::kTimestamp);
-          } else {
-            out.SetCivilKind(CivilKindForSqlType(target));
-          }
-        }
-      }
     }
     cols.emplace_back(std::move(out));
   }

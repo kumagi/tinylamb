@@ -595,15 +595,13 @@ bool ExprAstEquals(const Expr& a, const Expr& b) {  // NOLINT(misc-no-recursion)
       }
       const auto &ca = a->AsConstantValue(), &cb = b->AsConstantValue();
       const Value &va = ca.GetValue(), &vb = cb.GetValue();
-      if (ca.GetTextDomain() != cb.GetTextDomain() ||
-          ca.GetCivilKind() != cb.GetCivilKind() || va.type != vb.type) {
+      if (va.type != vb.type) {
         return false;
       }
       if (va.IsNull() || vb.IsNull()) {
         return va.IsNull() && vb.IsNull();
       }
       return va.IsUnsigned() == vb.IsUnsigned() &&
-             va.IsInterval() == vb.IsInterval() &&
              va.Collation() == vb.Collation() && va == vb;
     }
     case TT::kBinaryExp: {
@@ -1811,16 +1809,13 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
 
     // Refuse specialization when UNION ALL widens a column to a supertype
     // (e.g. INT64 + DOUBLE, NULL + INT64, signed + unsigned, or differing
-    // collation/timestamp domain), because replacing the CTE with a single
+    // collation), because replacing the CTE with a single
     // branch would silently drop the widened output type.
     {
       struct ColTypeSig {
         VT vt{VT::kNull};
         bool is_unsigned{false};
         bool is_bool{false};
-        bool is_interval{false};
-        bool is_timestamp{false};
-        CivilKind civil_kind{CivilKind::kNone};
         uint8_t collation{0};
         bool known{false};
         bool operator==(const ColTypeSig&) const noexcept = default;
@@ -1859,17 +1854,12 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
           return {};
         }
         if (e->Type() == TT::kConstantValue) {
-          const auto& cv = e->AsConstantValue();
-          const Value& v = cv.GetValue();
-          return ColTypeSig{
-              .vt = v.type,
-              .is_unsigned = v.IsUnsigned(),
-              .is_bool = false,
-              .is_interval = v.IsInterval(),
-              .is_timestamp = cv.GetTextDomain() == TextDomain::kTimestamp,
-              .civil_kind = cv.GetCivilKind(),
-              .collation = v.Collation(),
-              .known = true};
+          const Value& v = e->AsConstantValue().GetValue();
+          return ColTypeSig{.vt = v.type,
+                            .is_unsigned = v.IsUnsigned(),
+                            .is_bool = false,
+                            .collation = v.Collation(),
+                            .known = true};
         }
         if (sc == nullptr) {
           return {};
@@ -1880,15 +1870,11 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
             return {};
           }
           const Column& c = sc->GetColumn(static_cast<size_t>(off));
-          return ColTypeSig{
-              .vt = c.Type(),
-              .is_unsigned = c.IsUnsigned(),
-              .is_bool = c.IsBool(),
-              .is_interval = c.Type() == VT::kInterval || c.IsInterval(),
-              .is_timestamp = c.GetTextDomain() == TextDomain::kTimestamp,
-              .civil_kind = c.GetCivilKind(),
-              .collation = c.GetCollation(),
-              .known = true};
+          return ColTypeSig{.vt = c.Type(),
+                            .is_unsigned = c.IsUnsigned(),
+                            .is_bool = c.IsBool(),
+                            .collation = c.GetCollation(),
+                            .known = true};
         }
         if (e->Type() == TT::kAggregateExp) {
           const auto& a = e->AsAggregateExpression();
@@ -1927,8 +1913,8 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
           if (!vt.has_value()) {
             return {};
           }
-          // Fail closed if an expression mixes unsigned or
-          // collated/timestamp/civil-time metadata that ResultType omits.
+          // Fail closed if an expression mixes unsigned or collated
+          // metadata that ResultType omits.
           if (*vt == VT::kVarChar &&
               CollationOfExpression(e) != Collation::kNone) {
             return {};
@@ -1940,15 +1926,11 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
             }
             const Column& c = sc->GetColumn(static_cast<size_t>(off));
             if ((*vt == VT::kInt64 && (c.IsUnsigned() || c.IsBool())) ||
-                (*vt == VT::kVarChar &&
-                 (c.GetCollation() != 0 || c.IsInterval() ||
-                  c.GetTextDomain() == TextDomain::kTimestamp ||
-                  c.GetCivilKind() != CivilKind::kNone))) {
+                (*vt == VT::kVarChar && c.GetCollation() != 0)) {
               return {};
             }
           }
-          return ColTypeSig{
-              .vt = *vt, .is_interval = (*vt == VT::kInterval), .known = true};
+          return ColTypeSig{.vt = *vt, .known = true};
         } catch (const std::exception&) {
           return {};
         }
@@ -2612,9 +2594,7 @@ bool MergeCompatibleUnionBranches(Stmt* outer, Txn& ctx) {
     };
     auto is_comparable_scalar = [](const Column& col, const Value& v) -> bool {
       if (v.IsNull() || v.type != col.Type() ||
-          v.IsUnsigned() != col.IsUnsigned() || col.IsInterval() ||
-          col.GetTextDomain() != TextDomain::kUnspecified ||
-          col.GetCivilKind() != CivilKind::kNone) {
+          v.IsUnsigned() != col.IsUnsigned()) {
         return false;
       }
       switch (col.Type()) {

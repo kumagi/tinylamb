@@ -90,7 +90,7 @@ bool NeedsGroupAggCanonicalization(const Value& value, size_t depth = 0) {
       return NeedsGroupAggCanonicalization(e, depth + 1);
     });
   }
-  if (value.type == VT::kVarChar && !value.IsInterval() && !value.IsJson() &&
+  if (value.type == VT::kVarChar && !value.IsJson() &&
       CollationOf(value) == Collation::kCaseInsensitive) {
     return std::ranges::any_of(value.value.varchar_value,
                                [](char c) { return c >= 'A' && c <= 'Z'; });
@@ -224,8 +224,7 @@ int CompareCanonicalGroupKeys(const Row& lhs, const Row& rhs) {
                                         : (lhs_null ? 1 : -1);
     }
     int cmp = 0;
-    if (lhs[i].type == VT::kVarChar && rhs[i].type == VT::kVarChar &&
-        !lhs[i].IsInterval() && !rhs[i].IsInterval()) {
+    if (lhs[i].type == VT::kVarChar && rhs[i].type == VT::kVarChar) {
       cmp = lhs[i].value.varchar_value.compare(rhs[i].value.varchar_value);
     } else {
       cmp = kDefaultOrder.Compare(lhs[i], rhs[i]);

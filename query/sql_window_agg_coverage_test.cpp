@@ -914,7 +914,7 @@ TEST_F(WindowSqlCov, WindowIgnoreNullsFiltersAnalyticValues) {
   }
 }
 
-TEST_F(WindowSqlCov, ApproxQuantilesKeepsDeclaredTextDomains) {
+TEST_F(WindowSqlCov, ApproxQuantilesKeepsDeclaredTextAndTimestampTypes) {
   constexpr const char* projections =
       "SELECT APPROX_QUANTILES(s, 2), APPROX_QUANTILES(t, 2) FROM ";
   constexpr const char* literal_source =

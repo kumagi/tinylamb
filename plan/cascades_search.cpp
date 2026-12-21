@@ -605,8 +605,6 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     const Column* b = col_for(c2);
     return a && b &&
            (a->Type() != b->Type() || a->IsUnsigned() != b->IsUnsigned() ||
-            a->IsInterval() != b->IsInterval() ||
-            a->GetTextDomain() != b->GetTextDomain() ||
             a->GetCollation() != b->GetCollation());
   };
   const auto apply_filter = [&](const Expr& pred) {
@@ -840,10 +838,8 @@ void Memo::DeriveLogicalProperties(GroupId group) {
               return false;
             }
             const Column* rc = FindCol(table_schemas_, rcol.schema, rcol.name);
-            return !rc ||
-                   (rc->Type() == cv.type &&
-                    rc->IsUnsigned() == cv.IsUnsigned() &&
-                    rule_detail::ColumnIsInterval(*rc) == cv.IsInterval());
+            return !rc || (rc->Type() == cv.type &&
+                           rc->IsUnsigned() == cv.IsUnsigned());
           }
           return IsCol(other) && !ColOf(other).schema.empty() &&
                  Has(lr, ColOf(other).schema) &&

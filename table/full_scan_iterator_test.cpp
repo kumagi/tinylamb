@@ -1130,14 +1130,11 @@ TEST_F(FullScanIteratorTest,
   ASSERT_SUCCESS(fresh.PreCommit());
 }
 
-TEST_F(FullScanIteratorTest, LSTablePreservesCivilDomainsOnNullColumns) {
-  Column dt("dt", ValueType::kVarChar), tm("tm", ValueType::kVarChar),
-      ts("ts", ValueType::kVarChar), txt("txt", ValueType::kVarChar);
-  dt.SetCivilKind(CivilKind::kDatetime);
-  tm.SetCivilKind(CivilKind::kTime);
-  ts.SetTextDomain(TextDomain::kTimestamp);
-  txt.SetTextDomain(TextDomain::kString);
-  const Schema schema("CivilCache", {dt, tm, ts, txt});
+TEST_F(FullScanIteratorTest, LSTablePreservesTemporalTypesOnNullColumns) {
+  const Schema schema("CivilCache", {Column("dt", ValueType::kDatetime),
+                                     Column("tm", ValueType::kTime),
+                                     Column("ts", ValueType::kTimestamp),
+                                     Column("txt", ValueType::kVarChar)});
   {
     auto setup = db_->BeginContext();
     ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
@@ -1157,11 +1154,19 @@ TEST_F(FullScanIteratorTest, LSTablePreservesCivilDomainsOnNullColumns) {
   ASSERT_TRUE(store->lstable_schema);
   const auto& cached = *store->lstable_schema;
   ASSERT_EQ(cached.ColumnCount(), schema.ColumnCount() + 1);
+  // TIME (like DATE) is stored in the 8-byte integer lane; TIMESTAMP,
+  // DATETIME and STRING lanes keep their declared type even when all-NULL.
+  const std::vector<ValueType> lanes = {ValueType::kDatetime, ValueType::kInt64,
+                                        ValueType::kTimestamp,
+                                        ValueType::kVarChar};
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    SCOPED_TRACE(i);
     const auto& column = cached.GetColumn(i + 1);
-    EXPECT_EQ(column.RuntimeSqlTypeName(),
-              schema.GetColumn(i).RuntimeSqlTypeName());
-    EXPECT_EQ(column.GetTextDomain(), schema.GetColumn(i).GetTextDomain());
+    EXPECT_EQ(column.Type(), lanes[i]);
+    if (lanes[i] == schema.GetColumn(i).Type()) {
+      EXPECT_EQ(column.RuntimeSqlTypeName(),
+                schema.GetColumn(i).RuntimeSqlTypeName());
+    }
   }
 }
 

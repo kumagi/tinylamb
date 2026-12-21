@@ -49,8 +49,7 @@ void IndexSchema::PopulateKeyCollations(const Schema& schema) {
 }
 
 std::string IndexSchema::EncodeKeyValue(const Value& value, Collation col) {
-  if (col == Collation::kCaseInsensitive && value.type == ValueType::kVarChar &&
-      !value.IsInterval()) {
+  if (col == Collation::kCaseInsensitive && value.type == ValueType::kVarChar) {
     return Value(FoldCaseForCollation(value.value.varchar_value))
         .EncodeMemcomparableFormat();
   }
@@ -70,14 +69,10 @@ std::string IndexSchema::GenerateKey(const Row& row) const {
     } else if (value.type == ValueType::kInterval) {
       bytes = 1 + kIntervalSerializedSize;
     } else if (value.type == ValueType::kVarChar) {
-      if (value.IsInterval()) {
-        bytes = 25;
-      } else {
-        const size_t len = value.AsStringView().size();
-        const size_t groups =
-            std::max<size_t>(1, (len / 8) + static_cast<size_t>(len % 8 != 0));
-        bytes = 1 + (groups * 9);
-      }
+      const size_t len = value.AsStringView().size();
+      const size_t groups =
+          std::max<size_t>(1, (len / 8) + static_cast<size_t>(len % 8 != 0));
+      bytes = 1 + (groups * 9);
     } else if (value.type == ValueType::kArray) {
       bytes = 1 + sizeof(uint32_t) + value.ArrayElementSqlType().size() + 1;
       for (const Value& el : value.ArrayElements()) {

@@ -53,17 +53,41 @@ TEST(ColumnTest, SerializeDeserialize_ForDiverseVariants_PreservesState) {
 }
 
 TEST(ColumnTest, AuditIntervalMetadataSurvivesSerialization) {
-  Column column("duration", ValueType::kVarChar);
-  column.SetInterval(true);
-  SerializeDeserializeTest(column);
+  SerializeDeserializeTest(Column("duration", ValueType::kInterval));
 }
 
-TEST(ColumnTest, DeclaredTextDomainsSurviveSchemaEncoding) {
-  for (const TextDomain domain : {TextDomain::kUnspecified, TextDomain::kString,
-                                  TextDomain::kTimestamp}) {
-    Column column("v", ValueType::kVarChar);
-    column.SetTextDomain(domain);
-    SerializeDeserializeTest(column);
+TEST(ColumnTest, RetiredVarCharTagBitsFailClosed) {
+  const auto encode_raw = [](uint8_t raw_type, uint8_t flags, uint8_t attr) {
+    std::string out;
+    Encoder enc(out);
+    enc << ColumnName("c") << raw_type << flags << uint8_t{64} << uint64_t{0}
+        << uint8_t{0} << Column::kUnspecifiedNumericScale << Constraint()
+        << attr;
+    return out;
+  };
+  const auto vc = static_cast<uint8_t>(ValueType::kVarChar);
+  const auto i64 = static_cast<uint8_t>(ValueType::kInt64);
+
+  const auto plain = Decode<Column>(encode_raw(vc, 0, 0));
+  const auto binary = Decode<Column>(encode_raw(vc, 0x10U, 0));
+  const auto unsigned_int = Decode<Column>(encode_raw(i64, 0x01U, 0));
+
+  ASSERT_TRUE(plain.HasValue());
+  EXPECT_EQ(plain.Value().Type(), ValueType::kVarChar);
+  ASSERT_TRUE(binary.HasValue());
+  EXPECT_EQ(binary.Value().GetCollation(), 1U);
+  ASSERT_TRUE(unsigned_int.HasValue());
+  EXPECT_TRUE(unsigned_int.Value().IsUnsigned());
+  // flags bits 1-3 and attr bits 4-5 held the retired VARCHAR interval,
+  // text-domain and civil-kind tags.
+  for (const uint8_t flags : {0x02U, 0x04U, 0x08U, 0x0CU, 0x0EU}) {
+    SCOPED_TRACE(static_cast<int>(flags));
+    EXPECT_FALSE(Decode<Column>(encode_raw(vc, flags, 0)).HasValue());
+    EXPECT_FALSE(Decode<Column>(encode_raw(i64, flags, 0)).HasValue());
+  }
+  for (const uint8_t attr : {0x10U, 0x20U, 0x30U}) {
+    SCOPED_TRACE(static_cast<int>(attr));
+    EXPECT_FALSE(Decode<Column>(encode_raw(vc, 0, attr)).HasValue());
   }
 }
 
@@ -74,15 +98,16 @@ TEST(ColumnTest, ChangingTypeClearsIncompatibleMetadata) {
   column.SetType(ValueType::kVarChar);
   column.SetIntegerBits(32);
   column.SetUnsigned(true);
-  column.SetTextDomain(TextDomain::kTimestamp);
+  column.SetCollation(2);
+  column.SetMaxLength(10);
   EXPECT_FALSE(column.IsUnsigned());
   EXPECT_EQ(column.IntegerBits(), 64);
-  EXPECT_EQ(column.GetTextDomain(), TextDomain::kTimestamp);
+  EXPECT_EQ(column.GetCollation(), 2U);
   SerializeDeserializeTest(column);
 
-  column.SetInterval(true);
   column.SetType(ValueType::kInt64);
-  EXPECT_FALSE(column.IsInterval());
+  EXPECT_EQ(column.GetCollation(), 0U);
+  EXPECT_EQ(column.MaxLength(), 0U);
   SerializeDeserializeTest(column);
 }
 
@@ -169,8 +194,8 @@ TEST(ColumnTest,
   unsigned_column.SetUnsigned(true);
   Column plain_text = c1;
   plain_text.SetType(ValueType::kVarChar);
-  Column interval_column = plain_text;
-  interval_column.SetInterval(true);
+  Column interval_column = c1;
+  interval_column.SetType(ValueType::kInterval);
   Column narrower_column = c1;
   narrower_column.SetIntegerBits(32);
   EXPECT_NE(hasher(unsigned_column), h1);
@@ -181,12 +206,10 @@ TEST(ColumnTest,
 
 TEST(ColumnTest, CollationAndWithConstraintSurviveSerialization) {
   Column ci("col_ci", ValueType::kVarChar);
-  ci.SetTextDomain(TextDomain::kString);
   ci.SetCollation(2);
   Column pk_ci = ci.WithConstraint(Constraint(Constraint::kPrimaryKey));
 
   EXPECT_EQ(pk_ci.GetCollation(), 2U);
-  EXPECT_EQ(pk_ci.GetTextDomain(), TextDomain::kString);
   EXPECT_EQ(pk_ci.GetConstraint().ctype, Constraint::kPrimaryKey);
   SerializeDeserializeTest(pk_ci);
 
@@ -196,7 +219,7 @@ TEST(ColumnTest, CollationAndWithConstraintSurviveSerialization) {
   SerializeDeserializeTest(bin);
   EXPECT_NE(std::hash<Column>{}(ci), std::hash<Column>{}(bin));
 
-  bin.SetInterval(true);
+  bin.SetType(ValueType::kInterval);
   EXPECT_EQ(bin.GetCollation(), 0U);
   Column cleared = pk_ci;
   cleared.SetType(ValueType::kInt64);
@@ -340,72 +363,14 @@ TEST(ColumnTest, ValidateStringRejectsInvalidUtf8) {
   EXPECT_EQ(bytes_col.ValidateAndCoerceValue(&raw_bytes), Status::kSuccess);
 }
 
-TEST(ColumnTest, StructColumnSurvivesCurrentAndLegacyDecoding) {
-  Column struct_col("payload", ValueType::kStruct);
-  SerializeDeserializeTest(struct_col);
-
-  std::stringstream legacy_ss;
-  Encoder enc(legacy_ss);
-  enc << ColumnName("", "legacy_payload")
-      << static_cast<uint8_t>(ValueType::kStruct) << Constraint();
-  Decoder dec(legacy_ss);
-  Column legacy_out;
-  DecodeLegacyColumn(dec, legacy_out);
-
-  EXPECT_FALSE(dec.Failed());
-  EXPECT_EQ(legacy_out.Name().name, "legacy_payload");
-  EXPECT_EQ(legacy_out.Type(), ValueType::kStruct);
-  EXPECT_EQ(legacy_out.IntegerBits(), 64U);
-  EXPECT_FALSE(legacy_out.IsUnsigned());
-  EXPECT_FALSE(legacy_out.IsInterval());
+TEST(ColumnTest, StructColumnSurvivesDecoding) {
+  SerializeDeserializeTest(Column("payload", ValueType::kStruct));
 }
 
-TEST(ColumnTest, NumericColumnSurvivesCurrentAndLegacyDecoding) {
+TEST(ColumnTest, NumericColumnSurvivesDecoding) {
   Column numeric_col("amount", ValueType::kNumeric);
   numeric_col.SetNumericParameters(18, 4);
   SerializeDeserializeTest(numeric_col);
-
-  std::stringstream legacy_ss;
-  Encoder enc(legacy_ss);
-  enc << ColumnName("", "legacy_amount")
-      << static_cast<uint8_t>(ValueType::kNumeric) << Constraint();
-  Decoder dec(legacy_ss);
-  Column legacy_out;
-  DecodeLegacyColumn(dec, legacy_out);
-
-  EXPECT_FALSE(dec.Failed());
-  EXPECT_EQ(legacy_out.Name().name, "legacy_amount");
-  EXPECT_EQ(legacy_out.Type(), ValueType::kNumeric);
-  EXPECT_EQ(legacy_out.GetDeclaredNumericKind(), DeclaredNumericKind::kNumeric);
-  EXPECT_FALSE(legacy_out.IsInterval());
-  EXPECT_FALSE(legacy_out.IsUnsigned());
-
-  std::stringstream legacy_iv_ss;
-  Encoder iv_enc(legacy_iv_ss);
-  iv_enc << ColumnName("", "legacy_iv")
-         << static_cast<uint8_t>(static_cast<uint8_t>(ValueType::kVarChar) |
-                                 0x08U)
-         << Constraint();
-  Decoder iv_dec(legacy_iv_ss);
-  Column legacy_iv;
-  DecodeLegacyColumn(iv_dec, legacy_iv);
-
-  EXPECT_FALSE(iv_dec.Failed());
-  EXPECT_EQ(legacy_iv.Type(), ValueType::kVarChar);
-  EXPECT_TRUE(legacy_iv.IsInterval());
-
-  std::stringstream bad_ss;
-  Encoder bad_enc(bad_ss);
-  bad_enc << ColumnName("", "bad_numeric")
-          << static_cast<uint8_t>(static_cast<uint8_t>(ValueType::kNumeric) |
-                                  0x80U)
-          << Constraint();
-  Decoder bad_dec(bad_ss);
-  Column bad_out;
-  DecodeLegacyColumn(bad_dec, bad_out);
-
-  EXPECT_TRUE(bad_dec.Failed());
-  EXPECT_EQ(bad_out.Type(), ValueType::kNull);
 }
 
 namespace {
@@ -591,9 +556,6 @@ TEST(ColumnTest, NativeTemporalColumnsRoundTripAndRejectInvalidMetadata) {
     col.SetNotNull(true);
     EXPECT_EQ(col.RuntimeSqlTypeName(), sql_name);
     EXPECT_EQ(col.CastTargetTypeName(), sql_name);
-    EXPECT_FALSE(col.IsInterval());
-    EXPECT_EQ(col.GetTextDomain(), TextDomain::kUnspecified);
-    EXPECT_EQ(col.GetCivilKind(), CivilKind::kNone);
 
     std::string bytes;
     Encoder enc(bytes);
@@ -637,9 +599,6 @@ TEST(ColumnTest, NativeTemporalColumnsRoundTripAndRejectInvalidMetadata) {
     const auto parsed = Column::OfRuntimeSqlTypeName(sql_name);
     ASSERT_TRUE(parsed.has_value()) << sql_name;
     EXPECT_EQ(parsed->Type(), vt) << sql_name;
-    EXPECT_FALSE(parsed->IsInterval()) << sql_name;
-    EXPECT_EQ(parsed->GetTextDomain(), TextDomain::kUnspecified) << sql_name;
-    EXPECT_EQ(parsed->GetCivilKind(), CivilKind::kNone) << sql_name;
     EXPECT_EQ(parsed->GetCollation(), 0U) << sql_name;
   }
   const auto parsed_arr = Column::OfRuntimeSqlTypeName("ARRAY<TIMESTAMP>");

@@ -154,8 +154,7 @@ bool IndexOnlyScan::AttachRuntimeFilter(
   const ValueType declared = cdef.Type();
   const bool is_varchar = declared == ValueType::kVarChar;
   if (is_varchar) {
-    if (cdef.IsInterval() ||
-        (!group->HasStringFilter() && !group->RejectsAll()) ||
+    if ((!group->HasStringFilter() && !group->RejectsAll()) ||
         (type != ValueType::kNull && type != ValueType::kVarChar) ||
         (CollationOf(cdef.GetCollation()) == Collation::kCaseInsensitive &&
          !group->StringCaseInsensitive() && !group->RejectsAll()) ||
@@ -252,7 +251,7 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
         return false;
       }
       const Value& val = row[vf.output_col];
-      if (val.type == ValueType::kVarChar && !val.IsInterval() &&
+      if (val.type == ValueType::kVarChar &&
           (!val.IsCaseInsensitive() || vf.group->StringCaseInsensitive()) &&
           vf.group->RejectString(val.value.varchar_value)) {
         vc_rej.Add(vi);

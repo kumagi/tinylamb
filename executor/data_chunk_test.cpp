@@ -36,6 +36,7 @@
 #include "gtest/gtest.h"
 #include "table/lstable_bridge.hpp"
 #include "type/column.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -341,7 +342,7 @@ TEST(DataChunkTest, EmptyReboundColumnDoesNotAdvertiseCollation) {
 TEST(DataChunkTest, AuditIntervalsRetainDomainAcrossBatchCopies) {
   ColumnVector column(ValueType::kVarChar);
   column.Append(Value("plain"));
-  const Value typed = Value("2-0 0 0:0:0").WithInterval();
+  const Value typed = Value::Interval({.months = 24});
   column.Append(typed);
   column.Append(Value());
   ColumnVector copied(ValueType::kVarChar);
@@ -2712,8 +2713,8 @@ TEST(DataChunkTest, NativeTemporalColumnVectorAndUnifiedFormatContract) {
     EXPECT_TRUE(cv.RebindEmptyType(ValueType::kInt64, false));
   }
 
-  // PromoteToHeterogeneous clears flat timestamps_; legacy tagged-VARCHAR
-  // INTERVAL still promotes to heterogeneous during B.2a.
+  // PromoteToHeterogeneous clears flat timestamps_; a native INTERVAL cell
+  // promotes a VARCHAR column to heterogeneous.
   ColumnVector mixed(ValueType::kTimestamp, 2);
   mixed.Append(ts0);
   mixed.Append(Value(int64_t{7}));
@@ -2722,9 +2723,9 @@ TEST(DataChunkTest, NativeTemporalColumnVectorAndUnifiedFormatContract) {
   EXPECT_EQ(mixed.ValueAt(0), ts0);
   EXPECT_EQ(mixed.ValueAt(1), Value(int64_t{7}));
 
-  ColumnVector legacy_iv(ValueType::kVarChar, 2);
-  legacy_iv.Append(Value("1 day").WithInterval());
-  EXPECT_TRUE(legacy_iv.IsHeterogeneous());
+  ColumnVector text_iv(ValueType::kVarChar, 2);
+  text_iv.Append(Value::Interval({.days = 1}));
+  EXPECT_TRUE(text_iv.IsHeterogeneous());
 }
 
 }  // namespace tinylamb

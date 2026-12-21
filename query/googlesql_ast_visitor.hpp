@@ -18,16 +18,6 @@ namespace tinylamb {
 struct GoogleSqlAstNode;
 class Statement;
 
-// Normalizes a TIMESTAMP string to UTC ("...+00"), interpreting an explicit
-// offset / UTC marker when present and the session default time zone
-// otherwise.  Shared by TIMESTAMP literals, typed array elements, and the
-// SQL-template binder (which must reproduce the literal normalization when
-// re-binding a cached template).  Returns nullopt for literals the visitor
-// rejects (unparsable text, unknown named zones, impossible dates, second >
-// 60, fractional seconds without digits; leap second 60 is accepted and rolled
-// into the next minute) so the template scanner can decline to cache them.
-std::optional<std::string> NormalizeTimestampText(const std::string& text);
-
 // Parses TIMESTAMP / DATETIME / TIME SQL literal text into native U3
 // representations.  Shared by the AST visitor, SQL-template binder, DML
 // string-to-temporal coercion, and PGWire text parameter decoding.

@@ -1114,20 +1114,15 @@ TEST_F(RptTransferPassTest,
   EXPECT_FALSE(nested.edges.empty());
 
   auto ctx = database_->BeginContext();
-  Column interval_col("iv", ValueType::kVarChar);
-  interval_col.SetInterval(true);
+  const Column interval_col("iv", ValueType::kInterval);
   Column ci_col("ci", ValueType::kVarChar);
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
-  Column ts_col("ts", ValueType::kVarChar);
-  ts_col.SetTextDomain(TextDomain::kTimestamp);
   ASSIGN_OR_ASSERT_FAIL(
       Table, lhs_tbl,
-      database_->CreateTable(
-          ctx, Schema("SpecialL", {interval_col, ci_col, ts_col})));
+      database_->CreateTable(ctx, Schema("SpecialL", {interval_col, ci_col})));
   ASSIGN_OR_ASSERT_FAIL(
       Table, rhs_tbl,
-      database_->CreateTable(
-          ctx, Schema("SpecialR", {interval_col, ci_col, ts_col})));
+      database_->CreateTable(ctx, Schema("SpecialR", {interval_col, ci_col})));
   ASSERT_SUCCESS(ctx.PreCommit());
 
   Plan lhs_plan = std::make_shared<FullScanPlan>(
@@ -1140,12 +1135,10 @@ TEST_F(RptTransferPassTest,
   Plan special_join = std::make_shared<ProductPlan>(
       lhs_plan,
       std::vector<ColumnName>{ColumnName("SpecialL", "iv"),
-                              ColumnName("SpecialL", "ci"),
-                              ColumnName("SpecialL", "ts")},
+                              ColumnName("SpecialL", "ci")},
       rhs_filtered,
       std::vector<ColumnName>{ColumnName("SpecialR", "iv"),
-                              ColumnName("SpecialR", "ci"),
-                              ColumnName("SpecialR", "ts")},
+                              ColumnName("SpecialR", "ci")},
       HashJoinMode::kInMemory, JoinKind::kInner);
 
   const RptTransferPlan excluded =

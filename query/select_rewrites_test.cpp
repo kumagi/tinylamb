@@ -33,6 +33,7 @@
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -3288,7 +3289,7 @@ TEST_F(SelectRewritesTest, SpecializeDiscriminatedUnionAllCtesSoundnessGuards) {
   ASSERT_EQ(hav_rows.size(), 1U);
   EXPECT_EQ(hav_rows[0][0], Value(int64_t{2}));
 
-  // 4b. Sibling CTE shadowing, DATETIME vs STRING (CivilKind), and COLLATE()
+  // 4b. Sibling CTE shadowing, DATETIME vs STRING, and COLLATE()
   // expressions must fail closed instead of dropping widened/collated types.
   exec("CREATE TABLE sp_dt (k INT64, dt DATETIME)");
   exec("CREATE TABLE sp_str (k INT64, s STRING)");
@@ -3419,9 +3420,9 @@ TEST_F(SelectRewritesTest, SpecializeDiscriminatedUnionAllCtesSoundnessGuards) {
       {Value(std::string("a"))}, {Value(std::string("a")).WithCollation(2)}));
   EXPECT_FALSE(ExactParametersMatch({Value(std::string("{}"))},
                                     {Value(std::string("{}")).WithJson()}));
-  EXPECT_FALSE(
-      ExactParametersMatch({Value(std::string("0-0 0 0:0:1"))},
-                           {Value(std::string("0-0 0 0:0:1")).WithInterval()}));
+  EXPECT_FALSE(ExactParametersMatch(
+      {Value(std::string("0-0 0 0:0:1"))},
+      {Value::Interval(IntervalValue{.nanos = 1'000'000'000})}));
   const std::string vec_bytes(4, '\0');
   EXPECT_FALSE(ExactParametersMatch({Value::Bytes(vec_bytes)},
                                     {Value::VectorFromPayload(vec_bytes)}));

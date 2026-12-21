@@ -259,21 +259,19 @@ Status CoerceColValue(const Column& col, Value* val, bool check_type = false,
                    : fail_parse("DATE", parsed.GetStatus().GetMessage());
       }
       *val = parsed.MoveValue();
-    } else if (expected == VT::kTimestamp && !val->IsInterval() &&
-               !val->IsJson()) {
+    } else if (expected == VT::kTimestamp && !val->IsJson()) {
       auto parsed = ParseTimestampText(raw);
       if (!parsed) {
         return fail_parse("TIMESTAMP", {});
       }
       *val = Value::Timestamp(*parsed);
-    } else if (expected == VT::kDatetime && !val->IsInterval() &&
-               !val->IsJson()) {
+    } else if (expected == VT::kDatetime && !val->IsJson()) {
       auto parsed = ParseDatetimeText(raw);
       if (!parsed) {
         return fail_parse("DATETIME", {});
       }
       *val = Value::Datetime(*parsed);
-    } else if (expected == VT::kTime && !val->IsInterval() && !val->IsJson()) {
+    } else if (expected == VT::kTime && !val->IsJson()) {
       auto parsed = ParseTimeText(raw);
       if (!parsed) {
         return fail_parse("TIME", {});
@@ -1941,13 +1939,12 @@ void NameFieldsLike(Column* part, const Value& v) {
 // the first populated array, never the array's elements or a sample row.
 struct DerivedColumnFacts {
   VT first_nn{VT::kNull};
-  bool saw_num{}, saw_dbl{}, any_iv{}, any_u{};
+  bool saw_num{}, saw_dbl{}, any_u{};
   bool populated{}, incompatible{};
   optional<Str> element;
   optional<Column> array_type;
 
   void Observe(const Value& v) {
-    any_iv |= v.type == VT::kVarChar && v.IsInterval();
     any_u |= v.IsUnsigned();
     if (v.IsNull()) return;
     if (first_nn == VT::kNull) first_nn = v.type;
@@ -2070,13 +2067,7 @@ StatusOr<vector<Column>> InferDerivedColumns(
     dst.SetDeclaredNumericKind(src.GetDeclaredNumericKind());
     dst.SetNumericParameters(src.NumericPrecision(), src.NumericScale());
     if (vt == VT::kVarChar) {
-      const bool legacy_iv = src.IsInterval() || fact.any_iv;
-      dst.SetInterval(legacy_iv);
-      if (!legacy_iv) {
-        dst.SetTextDomain(src.GetTextDomain());
-        dst.SetCivilKind(src.GetCivilKind());
-        dst.SetCollation(src.GetCollation());
-      }
+      dst.SetCollation(src.GetCollation());
     }
     dst.SetBool(src.IsBool());
     dst.SetMaxLength(src.MaxLength());

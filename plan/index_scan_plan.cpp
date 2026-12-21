@@ -53,7 +53,7 @@ const Value* BoundConst(const Expr& e) {
 }
 bool IsBinVc(const Schema& sc, const Index& idx, size_t k) {
   const Column& c = sc.GetColumn(idx.sc_.key_[k]);
-  return c.Type() == VT::kVarChar && !c.IsInterval() && !IsCi(c) &&
+  return c.Type() == VT::kVarChar && !IsCi(c) &&
          idx.sc_.KeyCollation(k) != Collation::kCaseInsensitive;
 }
 bool AllUniquePts(const Index& idx, const std::vector<KeyRange>& rs) {
@@ -212,7 +212,7 @@ bool IndexKeyOrderIsSound(const Schema& sc, const Index& idx,
   }
   if (enums && IsBinVc(sc, idx, kp)) {
     const auto vc = [&](const Vals& v) {
-      return v.size() > kp && v[kp].type == VT::kVarChar && !v[kp].IsInterval();
+      return v.size() > kp && v[kp].type == VT::kVarChar;
     };
     const bool has_lo = vc(lo), has_hi = vc(hi);
     return pinned &&
@@ -323,7 +323,7 @@ std::optional<Value> BoundForCol(const Column& c, const Value& v) {
       (ci ? v.Collation() == kBin : v.IsCaseInsensitive())) {
     return std::nullopt;
   }
-  return (ci && v.type == VT::kVarChar && !v.IsInterval())
+  return (ci && v.type == VT::kVarChar)
              ? Value(FoldCaseForCollation(v.value.varchar_value))
              : v;
 }
@@ -672,7 +672,7 @@ bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {
   }
   const auto ok = [&](const Vals& lk, const Vals& hk) {
     const auto vc = [&](const Vals& k) {
-      return k.size() > kp && k[kp].type == VT::kVarChar && !k[kp].IsInterval();
+      return k.size() > kp && k[kp].type == VT::kVarChar;
     };
     const bool lo = vc(lk), hi = vc(hk);
     return plan_detail::IndexPrefixPinned(lk, hk, kp) &&
