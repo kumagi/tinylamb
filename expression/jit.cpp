@@ -227,6 +227,91 @@ struct SignedDivMagicI64 {
 }
 }  // namespace
 
+// E11: upper bits of kLikeDesc word 1 (bits [0..1] stay err_tag so kExact and
+// kPrefix keep w1 == 0 bit-for-bit).
+constexpr uint64_t kLikeDescKindShift = 2U;
+constexpr uint64_t kLikeDescKindSuffix = 1ULL;
+constexpr uint64_t kLikeDescKindContains = 2ULL;
+constexpr uint64_t kLikeDescKindAffix = 3ULL;
+constexpr uint64_t kLikeDescAffixHasInterior = 1ULL << 4U;
+
+// E11: extracts a definitely-required literal run (zero false negatives) from a
+// regex pattern without alternation, flags, escapes, or grouping.
+[[nodiscard]] std::string_view ExtractRequiredRegexLiteral(
+    std::string_view pat) noexcept {
+  if (pat.empty()) return {};
+  for (char c : pat) {
+    if (c == '|' || c == '(' || c == ')' || c == '[' || c == ']' || c == '\\')
+      return {};
+  }
+  std::string_view best;
+  size_t run_start = 0;
+  for (size_t i = 0; i <= pat.size(); ++i) {
+    const bool at_end = (i == pat.size());
+    const char c = at_end ? '\0' : pat[i];
+    const bool is_meta = at_end || c == '.' || c == '^' || c == '$' ||
+                         c == '?' || c == '*' || c == '+' || c == '{' ||
+                         c == '}';
+    if (is_meta) {
+      size_t run_end = i;
+      if (!at_end && (c == '?' || c == '*' || c == '{') && run_end > run_start)
+        --run_end;  // Preceding char may repeat 0 times.
+      if (run_end - run_start > best.size()) {
+        best = pat.substr(run_start, run_end - run_start);
+      }
+      run_start = i + 1;
+    }
+  }
+  return best;
+}
+
+// E13: zero-alloc ASCII case-insensitive DATE_TRUNC unit parser.
+enum class DatePartUnit : uint8_t {
+  kOther = 0,
+  kYear = 1,
+  kQuarter = 2,
+  kMonth = 3,
+  kDay = 4,
+};
+
+[[nodiscard]] DatePartUnit ParseDatePartUnit(std::string_view unit) noexcept {
+  auto eq_ci = [&](std::string_view lit) noexcept {
+    if (unit.size() != lit.size()) return false;
+    for (size_t i = 0; i < lit.size(); ++i) {
+      char c = unit[i];
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+      if (c != lit[i]) return false;
+    }
+    return true;
+  };
+  if (eq_ci("year")) return DatePartUnit::kYear;
+  if (eq_ci("quarter")) return DatePartUnit::kQuarter;
+  if (eq_ci("month")) return DatePartUnit::kMonth;
+  if (eq_ci("day")) return DatePartUnit::kDay;
+  return DatePartUnit::kOther;
+}
+
+[[nodiscard]] std::optional<int64_t> TryTruncDateByUnit(
+    int64_t days, DatePartUnit unit) noexcept {
+  if (unit == DatePartUnit::kOther || days < kDateMinDays ||
+      days > kDateMaxDays) {
+    return std::nullopt;
+  }
+  if (unit == DatePartUnit::kDay) return days;
+  using namespace std::chrono;
+  const year_month_day ymd{sys_days{std::chrono::days{days}}};
+  const year y = ymd.year();
+  const unsigned m = static_cast<unsigned>(ymd.month());
+  if (unit == DatePartUnit::kYear) {
+    return sys_days{y / January / 1}.time_since_epoch().count();
+  }
+  if (unit == DatePartUnit::kQuarter) {
+    const unsigned qm = ((m - 1U) / 3U) * 3U + 1U;
+    return sys_days{y / month{qm} / 1}.time_since_epoch().count();
+  }
+  return sys_days{y / month{m} / 1}.time_since_epoch().count();
+}
+
 bool PopulateLambDerivedFrame(const LambScalar& program,
                               std::span<int64_t> words) noexcept {
   if (program.num_derived == 0) return true;
@@ -266,11 +351,57 @@ bool PopulateLambDerivedFrame(const LambScalar& program,
         }
         using enum LiteralLikePattern::Kind;
         const auto compiled = LiteralLikePattern::Compile(pat);
-        const uint64_t len = (compiled && (compiled->kind == kExact ||
-                                           compiled->kind == kPrefix))
-                                 ? compiled->literal.size()
-                                 : UINT64_MAX;
-        words[dst] = std::bit_cast<int64_t>(len);
+        if (compiled) {
+          if (compiled->kind == kExact || compiled->kind == kPrefix) {
+            words[dst] = std::bit_cast<int64_t>(
+                static_cast<uint64_t>(compiled->literal.size()));
+            words[dst + 1] = LambScalar::kDerivedErrOk;
+            break;
+          }
+          if (compiled->kind == kSuffix) {
+            words[dst] = std::bit_cast<int64_t>(
+                static_cast<uint64_t>(compiled->literal.size()));
+            words[dst + 1] = std::bit_cast<int64_t>(
+                (kLikeDescKindSuffix << kLikeDescKindShift) |
+                static_cast<uint64_t>(LambScalar::kDerivedErrOk));
+            break;
+          }
+          if (compiled->kind == kContains && compiled->literal.size() >= 2 &&
+              compiled->literal.size() - 1 <= 255) {
+            const auto b0 = static_cast<uint8_t>(compiled->literal.front());
+            const auto b1 = static_cast<uint8_t>(compiled->literal.back());
+            const uint64_t off_diff = compiled->literal.size() - 1;
+            words[dst] = std::bit_cast<int64_t>(
+                static_cast<uint64_t>(compiled->literal.size()));
+            words[dst + 1] = std::bit_cast<int64_t>(
+                (kLikeDescKindContains << kLikeDescKindShift) |
+                (uint64_t{b0} << 16U) | (uint64_t{b1} << 24U) |
+                (off_diff << 32U) |
+                static_cast<uint64_t>(LambScalar::kDerivedErrOk));
+            break;
+          }
+        }
+        if (pat.find('\\') == std::string_view::npos) {
+          const auto full = CompiledLikePattern::Compile(pat);
+          if (!full.fallback_only && !full.has_underscore && full.head_anchor &&
+              full.tail_anchor && full.head_literal.size() <= UINT32_MAX &&
+              full.tail_literal.size() <= UINT32_MAX &&
+              full.head_literal.size() <=
+                  UINT32_MAX - full.tail_literal.size()) {
+            const uint64_t packed =
+                static_cast<uint64_t>(full.head_literal.size()) |
+                (static_cast<uint64_t>(full.tail_literal.size()) << 32U);
+            const uint64_t extra = full.interior_literals.empty()
+                                       ? 0ULL
+                                       : kLikeDescAffixHasInterior;
+            words[dst] = std::bit_cast<int64_t>(packed);
+            words[dst + 1] = std::bit_cast<int64_t>(
+                (kLikeDescKindAffix << kLikeDescKindShift) | extra |
+                static_cast<uint64_t>(LambScalar::kDerivedErrOk));
+            break;
+          }
+        }
+        words[dst] = std::bit_cast<int64_t>(UINT64_MAX);
         words[dst + 1] = LambScalar::kDerivedErrOk;
         break;
       }
@@ -2501,6 +2632,34 @@ extern "C" JitPtrResult TinylambTextResult(LambStageArena* arena,
   }
 }
 
+// E12: fused 3-way CONCAT with single-pass length sum + 1 arena alloc +
+// direct writes (preserving kTooBigData).
+extern "C" JitPtrResult TinylambConcat3(LambStageArena* arena, uint32_t flags,
+                                        const void* a, const void* b,
+                                        const void* c) noexcept {
+  try {
+    const std::string_view parts[3] = {
+        StageTextView(a, flags & 1U),
+        StageTextView(b, flags & 2U),
+        StageTextView(c, flags & 4U),
+    };
+    const StringSlice* out = arena->ConcatMany(parts);
+    if (!out) {
+      const auto& status = arena->GetStatus();
+      if (!MustAbortEvaluation(status) &&
+          status.GetCode() != StatusCode::kCorrupt)
+        return {nullptr, 1};
+      return {nullptr, 2};
+    }
+    return {out, 0};
+  } catch (const std::bad_alloc&) {
+    arena->RecordFailure(StatusCode::kMemoryLimitExceeded);
+    return {nullptr, 2};
+  } catch (...) {
+    return {nullptr, 2};
+  }
+}
+
 // Bits 0 and 1 of literal_mask distinguish frame-relative text from
 // borrowed column slices. 0/1 are results, 2 requests ordered replay,
 // and 3 is a SQL error that the enclosing expression may handle.
@@ -2590,6 +2749,63 @@ Val* EmitAffixMatch(IrUnit& u, SliceViewIr text, SliceViewIr needle,
   Br(u, done);
   SetIP(u, done);
   return u.Phi2(u.i64, u.I64(1), hit, u.I64(0), miss);
+}
+
+// E11: portable <16 x i8> (lowers to pmovmskb on AVX2/SSE2 and NEON masks on
+// AArch64) zero-false-negative 2-byte pair prefilter for LIKE '%foo%'.
+Val* EmitRare2ByteContainsPrefilter(IrUnit& u, SliceViewIr text, Val* b0,
+                                    Val* b1, Val* off_diff, Val* min_len) {
+  auto* fn = u.b.GetInsertBlock()->getParent();
+  auto* scan_bb = u.BB(fn, "like2b.scan");
+  auto* hit_bb = u.BB(fn, "like2b.hit");
+  auto* miss_bb = u.BB(fn, "like2b.miss");
+  auto* done_bb = u.BB(fn, "like2b.done");
+  CBr(u, u.b.CreateICmpUGE(text.length, min_len), scan_bb, miss_bb);
+  SetIP(u, scan_bb);
+  Val* limit = u.Add(u.Sub(text.length, off_diff), u.I64(0));
+  Val* vec_limit = u.Sel(u.b.CreateICmpUGE(limit, u.I64(16)),
+                         u.Sub(limit, u.I64(15)), u.I64(0));
+  auto* v16_ty = llvm::FixedVectorType::get(u.i8, 16);
+  Val* vb0 = u.b.CreateVectorSplat(16, u.b.CreateTrunc(b0, u.i8));
+  Val* vb1 = u.b.CreateVectorSplat(16, u.b.CreateTrunc(b1, u.i8));
+  auto* vloop = u.BB(fn, "like2b.vec");
+  auto* vbody = u.BB(fn, "like2b.vbody");
+  auto* tpre = u.BB(fn, "like2b.tpre");
+  auto* tloop = u.BB(fn, "like2b.tail");
+  auto* tbody = u.BB(fn, "like2b.tbody");
+  Br(u, vloop);
+  SetIP(u, vloop);
+  auto* vi = u.b.CreatePHI(u.i64, 2, "like2b.vi");
+  vi->addIncoming(u.I64(0), scan_bb);
+  CBr(u, u.Ult(vi, vec_limit), vbody, tpre);
+  SetIP(u, vbody);
+  Val* p0 = Gep(u, u.i8, text.data, vi);
+  Val* p1 = Gep(u, u.i8, text.data, u.Add(vi, off_diff));
+  auto* ld0 = u.b.CreateAlignedLoad(v16_ty, p0, llvm::Align(1));
+  auto* ld1 = u.b.CreateAlignedLoad(v16_ty, p1, llvm::Align(1));
+  Val* eq = u.And(u.b.CreateICmpEQ(ld0, vb0), u.b.CreateICmpEQ(ld1, vb1));
+  Val* mask16 = u.b.CreateBitCast(eq, u.i16);
+  vi->addIncoming(u.Add(vi, u.I64(16)), vbody);
+  CBr(u, u.Ne(mask16, llvm::ConstantInt::get(u.i16, 0)), hit_bb, vloop);
+  SetIP(u, tpre);
+  Br(u, tloop);
+  SetIP(u, tloop);
+  auto* ti = u.b.CreatePHI(u.i64, 2, "like2b.ti");
+  ti->addIncoming(vi, tpre);
+  CBr(u, u.Ult(ti, limit), tbody, miss_bb);
+  SetIP(u, tbody);
+  Val* c0 = u.LoadAt(u.i8, text.data, ti);
+  Val* c1 = u.LoadAt(u.i8, text.data, u.Add(ti, off_diff));
+  Val* matched = u.And(u.Eq(c0, u.b.CreateTrunc(b0, u.i8)),
+                       u.Eq(c1, u.b.CreateTrunc(b1, u.i8)));
+  ti->addIncoming(u.Add(ti, u.I64(1)), tbody);
+  CBr(u, matched, hit_bb, tloop);
+  SetIP(u, hit_bb);
+  Br(u, done_bb);
+  SetIP(u, miss_bb);
+  Br(u, done_bb);
+  SetIP(u, done_bb);
+  return u.Phi2(u.i64, u.I64(1), hit_bb, u.I64(0), miss_bb);
 }
 
 Val* EmitMemcmp(IrUnit& u, Val* lhs, Val* rhs, Val* len) {
@@ -2999,11 +3215,29 @@ extern "C" JitWordResult TinylambFixedBuiltin(uint32_t tag, uint32_t signature,
       return StageTextView(std::bit_cast<const void*>(word),
                            tag & (1u << (16 + i)));
     };
-    if (LambScalar::SliceInput(first))
+    if (LambScalar::SliceInput(first)) {
+      const std::string_view in_sv = view(lhs, 0);
+      if (id == ScalarFunctionId::kRegexpContains &&
+          first == ValueType::kVarChar && second == ValueType::kVarChar &&
+          result == ValueType::kInt64 && rhs != 0) {
+        const std::string_view pat = view(rhs, 1);
+        const std::string_view lit = ExtractRequiredRegexLiteral(pat);
+        if (!lit.empty() && in_sv.find(lit) == std::string_view::npos) {
+          return StatusOr<Value>(Value(false));
+        }
+      }
       return ExecuteSliceBuiltin(
-          id, first == ValueType::kBytes, view(lhs, 0),
+          id, first == ValueType::kBytes, in_sv,
           rhs ? view(rhs, 1) : std::string_view{},
           last == ValueType::kInt64 ? std::bit_cast<int64_t>(third) : 1);
+    }
+    if (id == ScalarFunctionId::kDateTrunc && first == ValueType::kDate &&
+        second == ValueType::kVarChar && last == ValueType::kNull && rhs != 0) {
+      if (auto truncated = TryTruncDateByUnit(
+              std::bit_cast<int64_t>(lhs), ParseDatePartUnit(view(rhs, 1)))) {
+        return StatusOr<Value>(Value::DateFromDays(*truncated));
+      }
+    }
     auto read = [&](ValueType type, uint64_t word, unsigned i) {
       if (type == ValueType::kNull) return Value();
       if (!LambScalar::SliceInput(type))
@@ -3999,6 +4233,51 @@ void CodegenBuilder::EmitStage(
     };
     Val* runtime_failure = BFalse(u);
     const auto count = hoist.empty() ? program.code.size() : hoist.size();
+    // E12: count uses so single-use kConcat(kConcat(a, b), c) fuses to 1 alloc.
+    vector<uint32_t> use_counts;
+    vector<uint8_t> fused_inner_concat;
+    if (hoist.empty()) {
+      const bool has_concat =
+          std::ranges::any_of(program.code, [](const auto& ins) {
+            return ins.kind == LambScalar::Kind::kCallBuiltin &&
+                   ins.builtin == ScalarFunctionId::kConcat && ins.arity == 2;
+          });
+      if (has_concat) {
+        use_counts.assign(count, 0);
+        if (program.outputs.empty()) {
+          use_counts[count - 1] += 2;  // Implicit root cannot be skipped.
+        } else {
+          for (const uint32_t r : program.outputs) use_counts[r] += 2;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+          program.ForEachOperand(i, [&](uint32_t child, LambScalar::Mask) {
+            ++use_counts[child];
+          });
+        }
+        fused_inner_concat.assign(count, 0);
+        for (uint32_t i = 0; i < count; ++i) {
+          const auto& outer_c = program.code[i];
+          if (outer_c.kind != LambScalar::Kind::kCallBuiltin ||
+              outer_c.builtin != ScalarFunctionId::kConcat ||
+              outer_c.arity != 2)
+            continue;
+          const auto& inner_c = program.code[outer_c.lhs];
+          if (inner_c.kind == LambScalar::Kind::kCallBuiltin &&
+              inner_c.builtin == ScalarFunctionId::kConcat &&
+              inner_c.arity == 2 && use_counts[outer_c.lhs] == 1 &&
+              program.MaskOf(i) == program.MaskOf(outer_c.lhs) &&
+              inner_c.type == outer_c.type &&
+              program.code[outer_c.rhs].type == outer_c.type) {
+            fused_inner_concat[outer_c.lhs] = 1;
+          }
+        }
+      }
+    }
+    // E13: cache civil_from_days per (mask, DATE SSA ID) inside evaluate().
+    struct CivilDateIr {
+      Val *oob{}, *y{}, *m{}, *d{}, *q{}, *doy{}, *weekday3{}, *weekday4{};
+    };
+    std::unordered_map<uint64_t, CivilDateIr> civil_cache;
     vector<Checked> values;
     values.reserve(count);
     vector<Val*> mask_vals(program.masks.empty() ? 0 : count, nullptr);
@@ -4114,6 +4393,10 @@ void CodegenBuilder::EmitStage(
       }
       const auto& inst = program.code[id];
       using enum LambScalar::Kind;
+      if (!fused_inner_concat.empty() && fused_inner_concat[id]) {
+        values.push_back({});
+        continue;
+      }
       if (!sources.empty() && sources[values.size()]) {
         values.push_back(passing[sources[values.size()] - 1]);
         continue;
@@ -4502,6 +4785,16 @@ void CodegenBuilder::EmitStage(
             break;
           }
           if (LambScalar::SliceInput(inst.type)) {
+            if (!is_imm) {
+              if (auto it = derived.find(LambScalar::DerivedUseKey(
+                      LambScalar::DerivedKind::kSliceHeader8, inst.lhs));
+                  it != derived.end()) {
+                // E12: reuse prologue-hoisted StringSlice instead of calling
+                // TinylambLiteralSlice per row.
+                value = {it->second.w0, BFalse(u)};
+                break;
+              }
+            }
             Val* body = is_imm ? num_lit_slots[id]
                                : Gep(u, u.i64, literals,
                                      load_in(u.i64, literals, u.I64(inst.lhs)));
@@ -4643,6 +4936,100 @@ void CodegenBuilder::EmitStage(
         case kCallBuiltin: {
           const auto& arg = values[inst.lhs];
           if (IsIntegerDatePart(inst.builtin)) {
+            // E13: reuse cached civil_from_days across multiple EXTRACTs on
+            // the same DATE SSA value within the same mask.
+            using enum ScalarFunctionId;
+            const bool cacheable =
+                inst.builtin == kExtractYear || inst.builtin == kExtractMonth ||
+                inst.builtin == kExtractDay ||
+                inst.builtin == kExtractQuarter ||
+                inst.builtin == kExtractDayofyear ||
+                inst.builtin == kExtractDayofweek ||
+                inst.builtin == kExtractWeekday || inst.builtin == kExtractWeek;
+            if (cacheable) {
+              const uint64_t ckey =
+                  (static_cast<uint64_t>(program.MaskOf(id)) << 32U) | inst.lhs;
+              auto [it, fresh] = civil_cache.try_emplace(ckey);
+              if (fresh) {
+                Val* oob =
+                    u.Or(u.Slt(arg.value.bits, u.I64(U64(kDateMinDays))),
+                         u.Sgt(arg.value.bits, u.I64(U64(kDateMaxDays))));
+                Val* safe = u.Sel(u.Or(arg.value.is_null, oob), u.I64(0),
+                                  arg.value.bits);
+                constexpr uint64_t shift = ((-kDateMinDays + 6) / 7) * 7;
+                Val* wd4 =
+                    u.b.CreateURem(u.Add(safe, u.I64(shift + 4)), u.I64(7));
+                Val* wd3 =
+                    u.b.CreateURem(u.Add(safe, u.I64(shift + 3)), u.I64(7));
+                Val* z = u.Add(safe, u.I64(719468));
+                Val* z_adj =
+                    u.Sel(u.Slt(z, u.I64(0)), u.Sub(z, u.I64(146096)), z);
+                Val* era = u.b.CreateSDiv(z_adj, u.I64(146097));
+                Val* doe = u.Sub(z, u.Mul(era, u.I64(146097)));
+                Val* yoe = u.b.CreateUDiv(
+                    u.Sub(u.Add(u.Sub(doe, u.b.CreateUDiv(doe, u.I64(1460))),
+                                u.b.CreateUDiv(doe, u.I64(36524))),
+                          u.b.CreateUDiv(doe, u.I64(146096))),
+                    u.I64(365));
+                Val* y = u.Add(yoe, u.Mul(era, u.I64(400)));
+                Val* doy =
+                    u.Sub(doe, u.Sub(u.Add(u.Mul(u.I64(365), yoe),
+                                           u.b.CreateUDiv(yoe, u.I64(4))),
+                                     u.b.CreateUDiv(yoe, u.I64(100))));
+                Val* mp = u.b.CreateUDiv(u.Add(u.Mul(u.I64(5), doy), u.I64(2)),
+                                         u.I64(153));
+                Val* d = u.Add(
+                    u.Sub(doy,
+                          u.b.CreateUDiv(u.Add(u.Mul(u.I64(153), mp), u.I64(2)),
+                                         u.I64(5))),
+                    u.I64(1));
+                Val* m = u.Add(mp, u.Sel(u.Ult(mp, u.I64(10)), u.I64(3),
+                                         u.I64(U64(static_cast<int64_t>(-9)))));
+                Val* jan_feb = u.Ule(m, u.I64(2));
+                Val* year = u.Add(y, u.Z64(jan_feb));
+                auto div0 = [&](uint64_t n) {
+                  return u.Eq(u.b.CreateSRem(year, u.I64(n)), u.I64(0));
+                };
+                Val* leap = u.And(div0(4), u.Or(u.Not(div0(100)), div0(400)));
+                Val* ord = u.Sel(jan_feb, u.Sub(doy, u.I64(306)),
+                                 u.Add(doy, u.Add(u.I64(59), u.Z64(leap))));
+                Val* q = u.b.CreateUDiv(u.Add(m, u.I64(2)), u.I64(3));
+                it->second = CivilDateIr{oob, year, m, d, q, ord, wd3, wd4};
+              }
+              const CivilDateIr& cv = it->second;
+              failed =
+                  u.Or(arg.failed, u.And(u.Not(arg.value.is_null), cv.oob));
+              Val* out_v = nullptr;
+              switch (inst.builtin) {
+                case kExtractYear:
+                  out_v = cv.y;
+                  break;
+                case kExtractMonth:
+                  out_v = cv.m;
+                  break;
+                case kExtractDay:
+                  out_v = cv.d;
+                  break;
+                case kExtractQuarter:
+                  out_v = cv.q;
+                  break;
+                case kExtractDayofyear:
+                  out_v = u.Add(cv.doy, u.I64(1));
+                  break;
+                case kExtractDayofweek:
+                  out_v = u.Add(cv.weekday4, u.I64(1));
+                  break;
+                case kExtractWeekday:
+                  out_v = u.Add(cv.weekday3, u.I64(1));
+                  break;
+                default:
+                  out_v = u.b.CreateUDiv(
+                      u.Sub(u.Add(cv.doy, u.I64(7)), cv.weekday4), u.I64(7));
+                  break;
+              }
+              value = {out_v, arg.value.is_null, false};
+              break;
+            }
             // Pure integer arithmetic on safe day counts. As for unary
             // operations, enclosing control flow masks inactive failures.
             value = EmitExtractDatePartSsa(u, inst.builtin, arg.value, &failed);
@@ -4653,6 +5040,42 @@ void CodegenBuilder::EmitStage(
               inst.arity >= 2 ? program.CallArg(id, 1) : 0U;
           const uint32_t arg2_id =
               inst.arity == 3 ? program.CallArg(id, 2) : 0U;
+          // E12: fuse single-use CONCAT(CONCAT(a, b), c) into TinylambConcat3.
+          if (!fused_inner_concat.empty() &&
+              inst.builtin == ScalarFunctionId::kConcat && inst.arity == 2 &&
+              fused_inner_concat[inst.lhs]) {
+            const auto& inner_c = program.code[inst.lhs];
+            const auto& a = values[inner_c.lhs];
+            const auto& b = values[inner_c.rhs];
+            const auto& c = values[arg1_id];
+            auto* miss3 =
+                u.Or(a.value.is_null, u.Or(b.value.is_null, c.value.is_null));
+            auto* fail3 = u.Or(a.failed, u.Or(b.failed, c.failed));
+            auto* act3 = call_active(miss3, fail3);
+            mark_arena_dirty(act3);
+            const unsigned flags3 = (raw_literal(inner_c.lhs) ? 1U : 0U) |
+                                    (raw_literal(inner_c.rhs) ? 2U : 0U) |
+                                    (raw_literal(arg1_id) ? 4U : 0U);
+            auto* res3 = u.IfElse(
+                act3, "concat3",
+                [&]() -> Val* {
+                  auto* callee = u.DeclareHelper(
+                      "TinylambConcat3", ptr_res_ty,
+                      {u.ptr, u.i32, u.ptr, u.ptr, u.ptr},
+                      llvm::MemoryEffects::unknown(), {2, 3, 4}, {0});
+                  return u.b.CreateCall(callee,
+                                        {arena_val, u.I32(flags3), a.value.bits,
+                                         b.value.bits, c.value.bits});
+                },
+                [&] { return ptr_res_const(3); });
+            auto* code3 = u.b.CreateExtractValue(res3, 1);
+            runtime_failure = u.Or(runtime_failure, u.Eq(code3, u.I64(2)));
+            failed = u.Or(fail3, u.Eq(code3, u.I64(1)));
+            auto* absent3 = u.Ne(code3, u.I64(0));
+            value = {u.Sel(absent3, null_ptr, u.b.CreateExtractValue(res3, 0)),
+                     absent3};
+            break;
+          }
           auto* missing_arg = arg.value.is_null;
           auto* child_failed = arg.failed;
           if (inst.arity >= 2) {
@@ -5243,15 +5666,18 @@ void CodegenBuilder::EmitStage(
                         EmitSliceView(u, cmp_rhs, cmp_mask & 2));
                   }
                   if (!like_length) return runtime_compare();
+                  Val* like_err_tag = u.And(like_err, u.I64(3));
+                  Val* like_kind = u.And(
+                      u.LShr(like_err, u.I64(kLikeDescKindShift)), u.I64(3));
                   auto* err_bb = u.BB(fn, "like.err");
                   auto* ok_bb = u.BB(fn, "like.ok");
                   auto* join_bb = u.BB(fn, "like.m");
-                  CBr(u, u.Ne(like_err, u.I64(0)), err_bb, ok_bb,
+                  CBr(u, u.Ne(like_err_tag, u.I64(0)), err_bb, ok_bb,
                       u.UnlikelyWeights());
                   SetIP(u, err_bb);
-                  Val* err_code =
-                      u.Sel(u.Eq(like_err, u.I64(LambScalar::kDerivedErrSql)),
-                            u.I64(3), u.I64(2));
+                  Val* err_code = u.Sel(
+                      u.Eq(like_err_tag, u.I64(LambScalar::kDerivedErrSql)),
+                      u.I64(3), u.I64(2));
                   Br(u, join_bb);
                   SetIP(u, ok_bb);
                   Val* ok_val = u.IfElse(
@@ -5259,11 +5685,85 @@ void CodegenBuilder::EmitStage(
                       runtime_compare, [&]() -> Val* {
                         auto text = EmitSliceView(u, lhs.bits, mask & 1);
                         auto pattern = EmitSliceView(u, rhs.bits, mask & 2);
-                        auto* hit = EmitAffixMatch(
+                        auto* ep_bb = u.BB(fn, "like.ep");
+                        auto* suf_bb = u.BB(fn, "like.suf");
+                        auto* cnt_bb = u.BB(fn, "like.cnt");
+                        auto* aff_bb = u.BB(fn, "like.aff");
+                        auto* lk_done = u.BB(fn, "like.kdone");
+                        auto* sw = u.b.CreateSwitch(like_kind, ep_bb, 3);
+                        sw->addCase(u.I64(kLikeDescKindSuffix), suf_bb);
+                        sw->addCase(u.I64(kLikeDescKindContains), cnt_bb);
+                        sw->addCase(u.I64(kLikeDescKindAffix), aff_bb);
+                        auto* kphi =
+                            llvm::PHINode::Create(u.i64, 4, "like.h", lk_done);
+
+                        SetIP(u, ep_bb);
+                        Val* ep_hit = EmitAffixMatch(
                             u, text, {like_length, pattern.data}, false,
                             u.Eq(like_length, pattern.length));
-                        return compare == BO::kNotLike ? u.Xor(hit, u.I64(1))
-                                                       : hit;
+                        kphi->addIncoming(ep_hit, u.b.GetInsertBlock());
+                        Br(u, lk_done);
+
+                        SetIP(u, suf_bb);
+                        Val* suf_data = Gep(u, u.i8, pattern.data,
+                                            u.Sub(pattern.length, like_length));
+                        Val* suf_hit =
+                            EmitAffixMatch(u, text, {like_length, suf_data},
+                                           /*suffix=*/true);
+                        kphi->addIncoming(suf_hit, u.b.GetInsertBlock());
+                        Br(u, lk_done);
+
+                        SetIP(u, cnt_bb);
+                        Val* b0 =
+                            u.And(u.LShr(like_err, u.I64(16)), u.I64(0xFF));
+                        Val* b1 =
+                            u.And(u.LShr(like_err, u.I64(24)), u.I64(0xFF));
+                        Val* od =
+                            u.And(u.LShr(like_err, u.I64(32)), u.I64(0xFF));
+                        Val* cand = EmitRare2ByteContainsPrefilter(
+                            u, text, b0, b1, od, like_length);
+                        Val* cnt_hit =
+                            u.IfElse(u.Ne(cand, u.I64(0)), "like.cnt.exact",
+                                     runtime_compare, [&] { return u.I64(0); });
+                        kphi->addIncoming(cnt_hit, u.b.GetInsertBlock());
+                        Br(u, lk_done);
+
+                        SetIP(u, aff_bb);
+                        Val* hlen = u.And(like_length, u.I64(0xFFFFFFFFULL));
+                        Val* tlen = u.LShr(like_length, u.I64(32));
+                        Val* fits_ht =
+                            u.b.CreateICmpUGE(text.length, u.Add(hlen, tlen));
+                        Val* both_ok = u.IfElse(
+                            fits_ht, "like.aff.ht",
+                            [&]() -> Val* {
+                              Val* hhit = EmitAffixMatch(
+                                  u, text, {hlen, pattern.data}, false);
+                              return u.IfElse(
+                                  u.Ne(hhit, u.I64(0)), "like.aff.t",
+                                  [&]() -> Val* {
+                                    Val* tdata =
+                                        Gep(u, u.i8, pattern.data,
+                                            u.Sub(pattern.length, tlen));
+                                    return EmitAffixMatch(u, text,
+                                                          {tlen, tdata}, true);
+                                  },
+                                  [&] { return u.I64(0); });
+                            },
+                            [&] { return u.I64(0); });
+                        Val* has_int = u.Ne(
+                            u.And(like_err, u.I64(kLikeDescAffixHasInterior)),
+                            u.I64(0));
+                        Val* aff_hit =
+                            u.IfElse(u.And(u.Ne(both_ok, u.I64(0)), has_int),
+                                     "like.aff.int", runtime_compare,
+                                     [&] { return both_ok; });
+                        kphi->addIncoming(aff_hit, u.b.GetInsertBlock());
+                        Br(u, lk_done);
+
+                        SetIP(u, lk_done);
+                        return compare == BO::kNotLike
+                                   ? u.Xor(kphi, u.I64(1))
+                                   : static_cast<Val*>(kphi);
                       });
                   BB* ok_end = u.b.GetInsertBlock();
                   Br(u, join_bb);
@@ -8835,6 +9335,7 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambLiteralSlice", &TinylambLiteralSlice);
   add("TinylambFinishLane", &TinylambFinishLane);
   add("TinylambTextResult", &TinylambTextResult);
+  add("TinylambConcat3", &TinylambConcat3);
   add("TinylambCompareText", &TinylambCompareText);
   add("TinylambCastScalarText", &TinylambCastScalarText);
   add("TinylambNumericLeaf", &TinylambNumericLeaf);

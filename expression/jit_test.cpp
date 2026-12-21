@@ -33,6 +33,7 @@
 
 #include "common/constants.hpp"
 #include "common/join_hash.hpp"
+#include "common/literal_like_pattern.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
@@ -11515,6 +11516,135 @@ TEST(JitTest, E10DecimalScaleAlgebraInlineAndScaleParity) {
        dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
     ExpectCommonIrInvariants(pre, "e10_decimal.pre");
   }
+}
+
+TEST(JitTest, E11E12E13LikeDecomposeConcat3AndMultiExtractFuse) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using DK = LambScalar::DerivedKind;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  IrDumpCapture dump;
+
+  auto make_text_frame = [](std::string_view text) {
+    const size_t header = 1U + LambScalar::kDerivedSlotWords;
+    const size_t body = 1U + (text.size() + 7U) / 8U;
+    std::vector<int64_t> f(header + body, 0);
+    f[0] = static_cast<int64_t>(header);
+    f[header] = static_cast<int64_t>(text.size());
+    if (!text.empty())
+      std::memcpy(f.data() + header + 1, text.data(), text.size());
+    return f;
+  };
+
+  // E11: kSuffix (%foo), kContains (%needle%), and a%b / a%mid%b.
+  {
+    const LambScalar like_prog{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kFrameSlot, 0, 0, {}, VT::kVarChar},
+         LambScalar::Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+         {kBinary, 0, 1, BO::kLike}}};
+    ASSERT_TRUE(like_prog.Valid());
+    auto k = JitInt64Kernels::CompileStage(like_prog);
+    ASSERT_TRUE(k);
+    const std::vector<std::string> inputs = {
+        "hello_world", "foo_bar_baz_1234567890", "ab", "a__mid__b", "nope"};
+    std::vector<StringSlice> slices;
+    for (const auto& s : inputs) {
+      slices.push_back(s.size() <= StringSlice::kInlineLimit
+                           ? StringSlice::MakeInline(s)
+                           : StringSlice::MakePointer(
+                                 s.data(), static_cast<uint32_t>(s.size())));
+    }
+    const LambScalar::Input in{slices.data(), nullptr};
+    for (std::string_view pat : {"%world", "%bar_baz%", "a%b", "a%mid%b"}) {
+      auto frame = make_text_frame(pat);
+      ASSERT_TRUE(PopulateLambDerivedFrame(like_prog, frame));
+      std::vector<int64_t> out(inputs.size(), -1);
+      uint64_t out_n = 0;
+      ASSERT_EQ(k->RunStage(&in, frame.data(), nullptr, inputs.size(),
+                            out.data(), &out_n),
+                inputs.size());
+      EXPECT_EQ(out_n, 0U);
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        EXPECT_EQ(out[i], EscapedLikeMatchUtf8(inputs[i], pat) ? 1 : 0)
+            << "pat=" << pat << " input=" << inputs[i];
+      }
+    }
+  }
+
+  // E12: CONCAT(CONCAT(a, b), c) fuses into TinylambConcat3 (1 alloc).
+  {
+    const LambScalar c3{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kInput, 1, 0, {}, VT::kVarChar},
+         {kInput, 2, 0, {}, VT::kVarChar},
+         {kCallBuiltin, 0, 1, {}, VT::kVarChar, {}, SF::kConcat, 2},
+         {kCallBuiltin, 3, 2, {}, VT::kVarChar, {}, SF::kConcat, 2}}};
+    ASSERT_TRUE(c3.Valid());
+    auto k = JitInt64Kernels::CompileStage(c3);
+    ASSERT_TRUE(k);
+    const StringSlice a[2] = {StringSlice::MakeInline("ab"),
+                              StringSlice::MakeInline("hello ")};
+    const StringSlice b[2] = {StringSlice::MakeInline("cd"),
+                              StringSlice::MakeInline("wide ")};
+    const StringSlice c[2] = {StringSlice::MakeInline("ef"),
+                              StringSlice::MakeInline("world!")};
+    const uint64_t nb = 0;
+    const LambScalar::Input ins[3] = {{a, &nb}, {b, &nb}, {c, &nb}};
+    int64_t out[2] = {};
+    uint64_t out_n = 0;
+    LambStageArena arena;
+    ASSERT_EQ(k->RunStage(ins, nullptr, nullptr, 2, out, &out_n, nullptr,
+                          nullptr, nullptr, &arena),
+              2U);
+    EXPECT_EQ(out_n, 0U);
+    EXPECT_EQ(std::bit_cast<const StringSlice*>(out[0])->View(), "abcdef");
+    EXPECT_EQ(std::bit_cast<const StringSlice*>(out[1])->View(),
+              "hello wide world!");
+  }
+
+  // E13: multi-EXTRACT on same DATE shares a single civil_from_days block.
+  {
+    const LambScalar multi_ext{
+        {{kInput, 0, 0, {}, VT::kDate},
+         {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kExtractYear, 1},
+         {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kExtractMonth, 1},
+         {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kExtractDay, 1},
+         {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kExtractQuarter, 1}},
+        {1, 2, 3, 4}};
+    ASSERT_TRUE(multi_ext.Valid());
+    auto k = JitInt64Kernels::CompileStage(multi_ext);
+    ASSERT_TRUE(k);
+    const int64_t ds[2] = {0, 19814};  // 1970-01-01, 2024-04-01
+    const LambScalar::Input in{ds, nullptr};
+    int64_t o0[2]{}, o1[2]{}, o2[2]{}, o3[2]{};
+    uint64_t n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+    const LambScalar::Output outs[4] = {
+        {&in, nullptr, o0, &n0},
+        {nullptr, nullptr, o1, &n1},
+        {nullptr, nullptr, o2, &n2},
+        {nullptr, nullptr, o3, &n3},
+    };
+    ASSERT_EQ(k->RunStage(outs, nullptr, 2), 2U);
+    EXPECT_EQ(o0[0], 1970);
+    EXPECT_EQ(o1[0], 1);
+    EXPECT_EQ(o2[0], 1);
+    EXPECT_EQ(o3[0], 1);
+    EXPECT_EQ(o0[1], 2024);
+    EXPECT_EQ(o1[1], 4);
+    EXPECT_EQ(o2[1], 1);
+    EXPECT_EQ(o3[1], 2);
+  }
+
+  bool saw_concat3 = false;
+  for (const auto& pre :
+       dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
+    ExpectCommonIrInvariants(pre, "e11_e12_e13.pre");
+    if (pre.find("@TinylambConcat3(") != std::string::npos) saw_concat3 = true;
+  }
+  EXPECT_TRUE(saw_concat3);
 }
 
 }  // namespace tinylamb

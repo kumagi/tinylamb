@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 
 #include "common/constants.hpp"
@@ -99,6 +100,29 @@ class LambStageArena {
     return MakeSlice(lhs.size() + rhs.size(), [&](char* out) {
       if (!lhs.empty()) std::memcpy(out, lhs.data(), lhs.size());
       if (!rhs.empty()) std::memcpy(out + lhs.size(), rhs.data(), rhs.size());
+    });
+  }
+
+  // E12: single-pass length sum (preserving kTooBigData) + 1 slab alloc +
+  // direct writes for fused multi-argument CONCAT chains.
+  [[nodiscard]] const StringSlice* ConcatMany(
+      std::span<const std::string_view> parts) noexcept {
+    if (status_ != StatusCode::kSuccess) return nullptr;
+    size_t total = 0;
+    for (std::string_view p : parts) {
+      if (p.size() > UINT32_MAX || total > UINT32_MAX - p.size()) {
+        status_ = StatusCode::kTooBigData;
+        return nullptr;
+      }
+      total += p.size();
+    }
+    return MakeSlice(total, [&](char* out) {
+      for (std::string_view p : parts) {
+        if (!p.empty()) {
+          std::memcpy(out, p.data(), p.size());
+          out += p.size();
+        }
+      }
     });
   }
 
