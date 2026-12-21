@@ -57,7 +57,8 @@ struct LambScalar {
     kPromoteNumeric,
     kNullIf,
     kInProbe,
-    kEmptyIn
+    kEmptyIn,
+    kCheckBool
   };
   // G1 for direct sources only. A binding describes the lifetime of the
   // external operand, not permission to move or omit the instruction.
@@ -128,7 +129,7 @@ struct LambScalar {
   }
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
     if (inst.kind == Kind::kIsError || inst.kind == Kind::kInSet ||
-        inst.kind == Kind::kEmptyIn)
+        inst.kind == Kind::kEmptyIn || inst.kind == Kind::kCheckBool)
       return true;
     if (inst.kind == Kind::kCallBuiltin) {
       using enum ScalarFunctionId;
@@ -341,7 +342,7 @@ struct LambScalar {
   [[nodiscard]] bool NeedsPostorder(bool include_xor) const noexcept {
     for (const auto& inst : code)
       if (HandlesError(inst.kind) || inst.kind == Kind::kInProbe ||
-          inst.kind == Kind::kEmptyIn ||
+          inst.kind == Kind::kEmptyIn || inst.kind == Kind::kCheckBool ||
           (inst.kind == Kind::kNullIf &&
            (outputs.empty() || !FixedWidth(inst.type))) ||
           inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
@@ -746,6 +747,7 @@ struct LambScalar {
              code[node].kind == Kind::kCallBuiltin ||
              code[node].kind == Kind::kInSet ||
              code[node].kind == Kind::kEmptyIn ||
+             code[node].kind == Kind::kCheckBool ||
              code[node].kind == Kind::kNullIf ||
              code[node].kind == Kind::kBinary ||
              code[node].kind == Kind::kSelect ||
@@ -802,6 +804,13 @@ struct LambScalar {
               inst.op != BinaryOperation{} || (tree && inst.lhs != id - 1) ||
               Predicate(code[inst.lhs]) ||
               !CanCast(code[inst.lhs].type, inst.type))
+            return false;
+          break;
+        case Kind::kCheckBool:
+          if (inst.lhs >= id || inst.lhs != id - 1 || inst.rhs ||
+              !IsLogical(inst.op) || inst.type != ValueType::kInt64 ||
+              code[inst.lhs].type != ValueType::kInt64 ||
+              Predicate(code[inst.lhs]))
             return false;
           break;
         case Kind::kEmptyIn:
@@ -963,6 +972,7 @@ struct LambScalar {
             code.back().kind == Kind::kCallBuiltin ||
             code.back().kind == Kind::kInSet ||
             code.back().kind == Kind::kEmptyIn ||
+            code.back().kind == Kind::kCheckBool ||
             code.back().kind == Kind::kNullIf ||
             code.back().kind == Kind::kBinary ||
             code.back().kind == Kind::kSelect ||

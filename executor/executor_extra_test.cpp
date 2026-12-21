@@ -197,6 +197,90 @@ TEST(BatchExpressionTest, IntegerFilterRootsUseNonzeroTruthAndKeepUnknown) {
   EXPECT_EQ(result.ValueAt(3), Value(1));
 }
 
+TEST(BatchExpressionTest, LogicalColumnsCheckOnlyDemandedBooleanOperands) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema(
+      "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const auto a = ColumnValueExp("a"), b = ColumnValueExp("b");
+  for (auto op : {BinaryOperation::kAnd, BinaryOperation::kOr}) {
+    SCOPED_TRACE(op == BinaryOperation::kAnd ? "AND" : "OR");
+    const auto logical = BinaryExpressionExp(a, op, b);
+    const auto branch = FunctionCallExp(
+        "IF",
+        {logical, ConstantValueExp(Value(1)), ConstantValueExp(Value(0))});
+    const auto caught = FunctionCallExp("ISERROR", {branch});
+    BatchExpression filter(logical, schema), recovery(caught, schema, 0);
+    ASSERT_TRUE(filter.UsesStage());
+    ASSERT_TRUE(recovery.UsesStage());
+    DataChunk input(schema);
+    std::vector<uint32_t> safe, bad;
+    const std::array<Value, 5> operands{Value(), Value(0), Value(1), Value(2),
+                                        Value(-1)};
+    for (const auto& left : operands) {
+      for (const auto& right : operands) {
+        const Row row({left, right});
+        const auto result = logical->TryEvaluate(row, schema);
+        (result.HasValue() ? safe : bad).push_back(input.Size());
+        input.Append(row);
+      }
+    }
+    // Three legal left values admit three legal right values. Only the
+    // absorbing left also permits the two invalid right values.
+    ASSERT_EQ(safe.size(), 11U);
+    ASSERT_EQ(bad.size(), 14U);
+    std::ranges::reverse(safe);
+    safe.push_back(safe.front());
+    size_t compiled = 0;
+    for (size_t threshold : {1000U, 1U}) {
+      input.SetSelection(safe);
+      ASSIGN_OR_ASSERT_FAIL(
+          ColumnVector, flags,
+          filter.Evaluate(input, schema, threshold, threshold, compiled));
+      ASSERT_EQ(flags.Size(), safe.size());
+      for (size_t i = 0; i < input.Size(); ++i) {
+        ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                              logical->TryEvaluate(input.RowAt(i), schema));
+        EXPECT_EQ(flags.ValueAt(i), expected) << safe[i];
+      }
+      for (auto index : bad) {
+        input.SetSelection(
+            std::array<uint32_t, 3>{safe.front(), index, safe.back()});
+        const auto ast = logical->TryEvaluate(input.RowAt(1), schema);
+        const auto result =
+            filter.Evaluate(input, schema, threshold, threshold, compiled);
+
+        ASSERT_FALSE(result.HasValue());
+        EXPECT_EQ(result.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+        EXPECT_EQ(result.GetStatus().GetMessage(), ast.GetStatus().GetMessage())
+            << index;
+      }
+      auto all = bad;
+      all.insert(all.end(), safe.begin(), safe.end());
+      input.SetSelection(all);
+      ASSIGN_OR_ASSERT_FAIL(
+          ColumnVector, errors,
+          recovery.Evaluate(input, schema, threshold, threshold, compiled));
+      ASSERT_EQ(errors.Size(), input.Size());
+      for (size_t i = 0; i < input.Size(); ++i) {
+        ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                              caught->TryEvaluate(input.RowAt(i), schema));
+        EXPECT_EQ(errors.ValueAt(i), expected) << i;
+      }
+    }
+    EXPECT_EQ(compiled, JitInt64Kernels::Available() ? 16U : 0U);
+    auto worker = filter.CloneForWorker();
+    ASSERT_TRUE(worker.UsesStage());
+    input.SetSelection(safe);
+    size_t local = 0;
+    for (size_t pass = 0; pass < 2; ++pass) {
+      const auto result = worker.Evaluate(input, schema, 2 * safe.size(),
+                                          2 * safe.size(), local);
+      ASSERT_TRUE(result.HasValue());
+      EXPECT_EQ(local, JitInt64Kernels::Available() ? pass : 0U);
+    }
+  }
+}
+
 TEST(BatchExpressionTest, PredicateAndProjectedBooleanPromoteIndependently) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("s", {Column("x", ValueType::kInt64)});

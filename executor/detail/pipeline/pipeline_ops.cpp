@@ -4384,6 +4384,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
       case kEmptyIn:
         values[id] = Value(false);
         break;
+      case kCheckBool:
       case kPromoteNumeric:
       case kCast:
       case kSafeCast:
@@ -4399,6 +4400,11 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         auto result = [&]() -> StatusOr<Value> {
           const auto& arg = values[inst.lhs];
           const auto source = code[inst.lhs].type;
+          if (inst.kind == kCheckBool) {
+            const auto check = NeedsBooleanRight(inst.op, arg);
+            if (!check.HasValue()) return check.GetStatus();
+            return arg;
+          }
           if (inst.kind == kInSet) {
             const auto* in =
                 std::bit_cast<const InExpression*>(literals[inst.rhs]);

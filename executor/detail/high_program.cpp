@@ -134,10 +134,19 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     const bool compare = LambScalar::IsComparisonPredicate(op);
     auto operand = [&](const Expression& e) {
       if (code.size() >= UINT32_MAX) return false;
-      if (compare && null_literal(e))
+      const bool logical = LambScalar::IsLogical(op);
+      if ((compare || logical) && null_literal(e))
         code.push_back({kNull});
       else if (!emit(emit, e))
         return false;
+      // AND/OR check the left value before entering the right subtree.
+      // Keep this failure inside any enclosing recovery region.
+      if (logical && !LambScalar::Predicate(code.back())) {
+        if (code.size() >= UINT32_MAX || code.back().type != ValueType::kInt64)
+          return false;
+        code.push_back(
+            {kCheckBool, static_cast<uint32_t>(code.size() - 1), 0, op});
+      }
       return code.size() < UINT32_MAX && !collated(code.back()) &&
              !(nullif && boolean(code.back()));
     };

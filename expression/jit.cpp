@@ -3148,6 +3148,14 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         case kInProbe:
           values.push_back(values[inst.lhs]);
           continue;
+        case kCheckBool: {
+          const auto& input = values[inst.lhs];
+          failed = u.Or(input.failed, EmitNonBool(u, input.value));
+          // Keep the failure on this child. A skipped right operand must
+          // not fail the parent's eager validation of its value bits.
+          value = {u.And(input.value.bits, u.I64(1)), input.value.is_null};
+          break;
+        }
         case kEmptyIn:
           value = {u.I64(0), BFalse(u)};
           failed = values[inst.lhs].failed;

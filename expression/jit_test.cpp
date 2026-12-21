@@ -780,6 +780,43 @@ TEST(JitTest, UnaryStageCacheDistinguishesOperationsWithSameShape) {
   EXPECT_EQ(out, -7);
 }
 
+TEST(JitTest, StrictLogicalInputsRejectOnlyActiveInvalidWords) {
+  using enum LambScalar::Kind;
+  for (auto op : {BinaryOperation::kAnd, BinaryOperation::kOr}) {
+    const LambScalar program{{{kInput, 0},
+                              {kCheckBool, 0, 0, op},
+                              {kInput, 1},
+                              {kCheckBool, 2, 0, op},
+                              {kBinary, 1, 3, op}}};
+    ASSERT_TRUE(program.Valid());
+    auto malformed = program;
+    malformed.code[3].op = BinaryOperation::kAdd;
+    EXPECT_FALSE(malformed.Valid());
+    malformed = program;
+    malformed.code[3].lhs = 0;
+    EXPECT_FALSE(malformed.Valid());
+    if (!JitInt64Kernels::Available()) continue;
+    auto stage = JitInt64Kernels::CompileStage(program);
+    ASSERT_TRUE(stage);
+    const int64_t stop = op == BinaryOperation::kOr;
+    const int64_t lhs[] = {stop, 1 - stop, 0, -1, 0};
+    const int64_t rhs[] = {2, 2, 2, stop, 1 - stop};
+    const uint64_t missing = (1ULL << 2) | (1ULL << 4);
+    const LambScalar::Input inputs[] = {{lhs, &missing}, {rhs, nullptr}};
+    int64_t result[2]{};
+    uint8_t nulls[2]{};
+    const uint32_t order[] = {0, 4};
+
+    ASSERT_EQ(stage->RunStage(inputs, nullptr, order, 2, result, nulls), 2U);
+    EXPECT_EQ(result[0], stop);
+    EXPECT_EQ(nulls[0], 0);
+    EXPECT_NE(nulls[1], 0);
+    for (uint32_t row : {1U, 2U, 3U})
+      EXPECT_EQ(stage->RunStage(inputs, nullptr, &row, 1, result, nulls),
+                UINT64_MAX);
+  }
+}
+
 TEST(JitTest, UnaryStageMasksOnlySkippedCaseAndBooleanBranches) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
