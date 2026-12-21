@@ -314,8 +314,19 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
                          : left_src_->GetSchema() + right_src_->GetSchema()),
       stats_(JoinStats(
           left_src_->GetStats(), right_src_->GetStats(), kind_,
-          EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                right_src_->EmitRowCount(), estimated_rows))) {}
+          [&]() -> size_t {
+            if (kind_ == JoinKind::kNullAwareAnti && right_cols_.size() == 1) {
+              const int roff = right_src_->GetSchema().Offset(right_cols_[0]);
+              const TableStatistics& rst = right_src_->GetStats();
+              if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
+                  rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
+                return 0;
+              }
+            }
+            return EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
+                                         right_src_->EmitRowCount(),
+                                         estimated_rows);
+          }())) {}
 
 ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
                          Cols right_cols, JoinKind kind, OptSize estimated_rows)

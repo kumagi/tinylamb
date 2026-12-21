@@ -4476,6 +4476,39 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
   const Expression bad_len_rw = rewriter.Rewrite(bad_len);
   ASSERT_EQ(bad_len_rw->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(bad_len_rw->AsBinaryExpression().Op(), BinaryOperation::kEquals);
+
+  // EXTRACT(YEAR FROM d) = 2024 -> d >= DATE '2024-01-01' AND d < DATE
+  // '2025-01-01' when d is a DATE column.
+  const Schema date_schema(
+      "dt", {Column("d", ValueType::kDate), Column("s", ValueType::kVarChar)});
+  ExpressionRewriter date_rw(ExpressionRuleSet::Default());
+  date_rw.set_schema(&date_schema);
+  const Expression col_d = ColumnValueExp(ColumnName("dt", "d"));
+  const Expression yr_eq = BinaryExpressionExp(
+      FunctionCallExp("extract_year", {col_d}), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{2024})));
+  const Expression yr_eq_rw = date_rw.Rewrite(yr_eq);
+  ASSERT_EQ(yr_eq_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(yr_eq_rw->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+
+  const Expression yr_gt = BinaryExpressionExp(
+      ConstantValueExp(Value(int64_t{2024})), BinaryOperation::kLessThan,
+      FunctionCallExp("extract_year", {col_d}));
+  const Expression yr_gt_rw = date_rw.Rewrite(yr_gt);
+  ASSERT_EQ(yr_gt_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(yr_gt_rw->AsBinaryExpression().Op(),
+            BinaryOperation::kGreaterThanEquals);
+  EXPECT_EQ(
+      yr_gt_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
+      Value::Date("2025-01-01"));
+
+  // Non-DATE VARCHAR column must NOT rewrite (invalid string could throw).
+  const Expression str_yr = BinaryExpressionExp(
+      FunctionCallExp("extract_year", {ColumnValueExp(ColumnName("dt", "s"))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{2024})));
+  const Expression str_yr_rw = date_rw.Rewrite(str_yr);
+  ASSERT_EQ(str_yr_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(str_yr_rw->AsBinaryExpression().Op(), BinaryOperation::kEquals);
 }
 
 }  // namespace tinylamb

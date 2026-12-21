@@ -580,6 +580,33 @@ TEST_F(PlanTest, FilterRangeDetectsContradictoryEqualities) {
   EXPECT_TRUE(range.IsContradictory());
 }
 
+TEST_F(PlanTest, NullAwareAntiEstimatesZeroWhenRightKeyHasNulls) {
+  auto ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right, ctx.GetTable("Sc2"));
+  TableStatistics lstats(left->GetSchema());
+  lstats.Assign(100, {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100,
+                                                {}, {}, {}, {}, 0.0),
+                      ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 10,
+                                                {}, {}, {}, {}, 0.0),
+                      ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 10,
+                                                {}, {}, {}, {}, 0.0)});
+  TableStatistics rstats_with_null(right->GetSchema());
+  rstats_with_null.Assign(
+      10, {ColumnStats::FromRawParts(ValueType::kInt64, 9, 1, 9, {}, {}, {}, {},
+                                     0.0),
+           ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {}, {}, {},
+                                     {}, 0.0),
+           ColumnStats::FromRawParts(ValueType::kVarChar, 10, 0, 10, {}, {}, {},
+                                     {}, 0.0)});
+  Plan lplan = std::make_shared<FullScanPlan>(*left, lstats);
+  Plan rplan = std::make_shared<FullScanPlan>(*right, rstats_with_null);
+  ProductPlan naa(lplan, {ColumnName("Sc1.c1")}, rplan, {ColumnName("Sc2.d1")},
+                  JoinKind::kNullAwareAnti, size_t{9});
+
+  EXPECT_EQ(naa.EmitRowCount(), 0U);
+}
+
 TEST_F(PlanTest, HashJoinPlanConstructionSmokeTest) {
   // Arrange -- begin context, get Sc1 and Sc2 tables, empty statistics
   TableStatistics ts((Schema()));
