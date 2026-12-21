@@ -193,10 +193,13 @@ struct TransferAnalysis {
             node.Join()->lookup || node.Join()->nested_loop ||
             (node.Join()->kind != JoinKind::kInner &&
              node.Join()->kind != JoinKind::kSemi &&
+             node.Join()->kind != JoinKind::kAnti &&
              node.Join()->kind != JoinKind::kLeftOuter &&
              node.Join()->kind != JoinKind::kRightOuter))
           return boundary();
-        const bool is_left_outer = node.Join()->kind == JoinKind::kLeftOuter;
+        const bool is_left_preserving =
+            node.Join()->kind == JoinKind::kLeftOuter ||
+            node.Join()->kind == JoinKind::kAnti;
         const bool is_right_outer = node.Join()->kind == JoinKind::kRightOuter;
         const auto& lk = node.inputs[0].keys;
         const auto& rk = node.inputs[1].keys;
@@ -230,11 +233,11 @@ struct TransferAnalysis {
                  {},
                  {},
                  !is_right_outer && ls.has_value() && bl,
-                 !is_left_outer && rs.has_value() && !bl,
+                 !is_left_preserving && rs.has_value() && !bl,
                  !is_right_outer && df && ls.has_value() && bl,
-                 !is_left_outer && df && rs.has_value() && !bl,
+                 !is_left_preserving && df && rs.has_value() && !bl,
                  /*allow_u_to_v=*/!is_right_outer,
-                 /*allow_v_to_u=*/!is_left_outer});
+                 /*allow_v_to_u=*/!is_left_preserving});
             comp->edge_joins.push_back(&node);
           }
           comp->edges[ei].u_slots.push_back(lo.leaf_slot);

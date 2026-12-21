@@ -541,7 +541,7 @@ bool ProductPlan::BuildLeft() const noexcept {
   auto estimated_row_bytes = [](const Plan& side) -> size_t {
     const Schema& sc = side->GetSchema();
     const TableStatistics& st = side->GetStats();
-    size_t bytes = 16;  // Hash table entry overhead.
+    size_t bytes = 0;
     for (size_t i = 0; i < sc.ColumnCount(); ++i) {
       if (i < st.Columns() && st.Column(i).AvgWidthBytes() > 0.0) {
         bytes = SatAdd(bytes,

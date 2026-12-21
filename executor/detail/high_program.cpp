@@ -3266,31 +3266,51 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
       continue;
     }
     if (target.op == HighOp::kWindow) {
-      if (n.predicate->Type() != TypeTag::kBinaryExp) continue;
-      const auto& bin = n.predicate->AsBinaryExpression();
-      const bool flipped =
-          bin.Left() && bin.Left()->Type() == TypeTag::kConstantValue;
-      const auto& literal = flipped ? bin.Left() : bin.Right();
-      if (!literal || literal->Type() != TypeTag::kConstantValue) continue;
-      const auto& v = literal->AsConstantValue().GetValue();
-      if (v.type != ValueType::kInt64 || v.IsUnsigned() || v.IsNull()) continue;
-      using Op = BinaryOperation;
-      const auto op = bin.Op();
-      const bool strict = op == (flipped ? Op::kGreaterThan : Op::kLessThan);
-      if (!strict && op != Op::kEquals &&
-          op != (flipped ? Op::kGreaterThanEquals : Op::kLessThanEquals))
-        continue;
-      auto slot = trace(
-          ResolveColumnExprOffset(input, flipped ? bin.Right() : bin.Left()));
       const auto width = nodes_[target.inputs[0].producer].schema.ColumnCount();
-      const auto bound = v.value.int_value;
-      const auto cap =
-          bound <= 0 ? 0 : static_cast<size_t>(bound) - size_t(strict);
-      if (!slot || *slot < width ||
-          !HighRankingLimit::Supports(target.Window()->spec->outputs,
-                                      *slot - width, cap))
-        continue;
-      target.Window()->ranking_limit = HighRankingLimit{*slot - width, cap};
+      std::optional<HighRankingLimit> best_limit;
+      const auto conjuncts = SplitConjuncts(n.predicate);
+      for (size_t ci = 0; ci < conjuncts.size(); ++ci) {
+        const Expression& conj = conjuncts[ci];
+        if (conj && conj->Type() == TypeTag::kBinaryExp) {
+          const auto& bin = conj->AsBinaryExpression();
+          const bool flipped =
+              bin.Left() && bin.Left()->Type() == TypeTag::kConstantValue;
+          const auto& literal = flipped ? bin.Left() : bin.Right();
+          if (literal && literal->Type() == TypeTag::kConstantValue) {
+            const auto& v = literal->AsConstantValue().GetValue();
+            using Op = BinaryOperation;
+            const auto op = bin.Op();
+            const bool strict =
+                op == (flipped ? Op::kGreaterThan : Op::kLessThan);
+            const bool cmp_ok =
+                strict || op == Op::kEquals ||
+                op == (flipped ? Op::kGreaterThanEquals : Op::kLessThanEquals);
+            if (cmp_ok && v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+                !v.IsNull()) {
+              auto slot = trace(ResolveColumnExprOffset(
+                  input, flipped ? bin.Right() : bin.Left()));
+              const auto bound = v.value.int_value;
+              const auto cap =
+                  bound <= 0 ? 0 : static_cast<size_t>(bound) - size_t(strict);
+              if (slot && *slot >= width &&
+                  HighRankingLimit::Supports(target.Window()->spec->outputs,
+                                             *slot - width, cap)) {
+                if (!best_limit || cap < best_limit->limit) {
+                  best_limit = HighRankingLimit{*slot - width, cap};
+                }
+              }
+            }
+          }
+        }
+        // Only inspect later conjuncts if this conjunct cannot throw (so
+        // skipping rows with rank > cap cannot suppress an earlier error).
+        if (!SafeToReduceEvaluationCountWithSchema(conj, input)) {
+          break;
+        }
+      }
+      if (best_limit) {
+        target.Window()->ranking_limit = *best_limit;
+      }
       continue;
     }
     if (target.op != HighOp::kScan || !maps.empty() || !target.Scan() ||

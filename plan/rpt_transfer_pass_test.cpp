@@ -449,6 +449,36 @@ TEST_F(RptTransferPassTest, LeftOuterTransfersPreservedLeftToRightOnly) {
   EXPECT_TRUE(reverse_blocked.empty());
 }
 
+TEST_F(RptTransferPassTest, AntiJoinTransfersPreservedLeftToRightOnly) {
+  Plan small_left =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 10));
+  Plan big_right = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 10000));
+  auto small_to_big = std::make_shared<ProductPlan>(
+      small_left, std::vector<ColumnName>{ColumnName("d1", "k")}, big_right,
+      std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+      HashJoinMode::kInMemory, JoinKind::kAnti);
+
+  const RptTransferPlan forward_ok =
+      ExtractRptForwardPlan(ImportHigh(small_to_big));
+  ASSERT_EQ(forward_ok.edges.size(), 1U);
+  EXPECT_EQ(forward_ok.edges.front().src_est_rows, 10U);
+  EXPECT_EQ(forward_ok.edges.front().dst_est_rows, 10000U);
+
+  Plan big_left = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 10000));
+  Plan small_right =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 10));
+  auto big_to_small = std::make_shared<ProductPlan>(
+      big_left, std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+      small_right, std::vector<ColumnName>{ColumnName("d1", "k")},
+      HashJoinMode::kInMemory, JoinKind::kAnti);
+
+  const RptTransferPlan reverse_blocked =
+      ExtractRptForwardPlan(ImportHigh(big_to_small));
+  EXPECT_TRUE(reverse_blocked.empty());
+}
+
 TEST_F(RptTransferPassTest,
        PipelineLoweringEmitsRptTransferBuildStageForSnowflake) {
   // Populate tables so we can also verify end-to-end pruning telemetry.
