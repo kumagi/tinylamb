@@ -10484,7 +10484,7 @@ TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
          ++pos) {
       ++count;
     }
-    EXPECT_EQ(count, 2U);  // 1 in dense loop + 1 in selected loop
+    EXPECT_EQ(count, 3U);  // 1 in hot + 1 in warm + 1 in selected (L4 2+1)
   }
 }
 
@@ -11549,6 +11549,189 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     EXPECT_TRUE(std::isnan(out[3]));
     EXPECT_TRUE(std::isinf(out[4]) && out[4] > 0);
     EXPECT_EQ(nf[5], 1U);
+  }
+}
+
+TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using enum BinaryOperation;
+  using Inst = LambScalar::Inst;
+  using SF = ScalarFunctionId;
+
+  // Date difference d0 - d1 has proven range [-22000000, 22000000] (clamped
+  // to ±11000000), so in the L4 hot (all-nonnull) loop it uses `sub nsw` with
+  // 0 ssub.with.overflow.
+  const LambScalar date_diff({{kInput, 0, 0, {}, ValueType::kDate},
+                              {kInput, 1, 0, {}, ValueType::kDate},
+                              {kBinary, 0, 1, kSubtract, ValueType::kInt64}});
+  ASSERT_TRUE(date_diff.Valid());
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  {
+    IrDumpCapture dump;
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(date_diff));
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+    ASSERT_EQ(pres.size(), 1U);
+    ASSERT_EQ(opts.size(), 1U);
+    ExpectCommonIrInvariants(pres[0], "m3_date.pre");
+    ExpectCommonIrInvariants(opts[0], "m3_date.ll");
+    EXPECT_EQ(pres[0].find("!invariant.load"), std::string::npos);
+    EXPECT_NE(pres[0].find("stage_hot.b:"), std::string::npos);
+    EXPECT_NE(pres[0].find("stage_warm.b:"), std::string::npos);
+    EXPECT_NE(pres[0].find("stage_gen.b:"), std::string::npos);
+    for (const auto& blk : ParseIrBlocks(pres[0])) {
+      if (blk.label == "stage_hot.b") {
+        EXPECT_NE(blk.body.find("sub nsw i64"), std::string::npos) << blk.body;
+        EXPECT_NE(blk.body.find("getelementptr inbounds"), std::string::npos);
+        EXPECT_EQ(blk.body.find("ssub.with.overflow"), std::string::npos);
+        EXPECT_EQ(blk.body.find("bm.scan"), std::string::npos);
+      }
+    }
+    const auto inner =
+        ExtractIrFunction(pres[0], "tinylamb_scalar_stage_inner");
+    ASSERT_FALSE(inner.empty());
+    const auto hdr = inner.substr(0, inner.find('\n'));
+    EXPECT_NE(hdr.find("nonnull"), std::string::npos) << hdr;
+    EXPECT_NE(hdr.find("dereferenceable(8)"), std::string::npos) << hdr;
+  }
+  {
+    // Compile outside IrDumpCapture so runtime checks exercise the active tier.
+    auto kernel = JitInt64Kernels::CompileStage(date_diff);
+    ASSERT_TRUE(kernel);
+
+    // Exercise dense-nonnull (nulls=nullptr and all-zero bitmap, lengths
+    // 1/64/65 with garbage trailing bits beyond count), dense-nullable, and
+    // selected.
+    for (size_t count : {size_t{1}, size_t{63}, size_t{64}, size_t{65}}) {
+      std::vector<int64_t> d0(count), d1(count), out(count, 0);
+      std::vector<uint8_t> nf(count, 9);
+      for (size_t i = 0; i < count; ++i) {
+        d0[i] = static_cast<int64_t>(i * 10) - 50;
+        d1[i] = static_cast<int64_t>(i * 3);
+      }
+      // Trailing bits above `count` are set to 1; tile_all_nonnull must mask
+      // them off and still take the hot path without reading out of bounds.
+      std::vector<uint64_t> bm((count + 63U) / 64U, 0);
+      if (count % 64U != 0) bm.back() = ~((uint64_t{1} << (count % 64U)) - 1U);
+      const LambScalar::Input in_zero[] = {{d0.data(), bm.data()},
+                                           {d1.data(), nullptr}};
+      ASSERT_EQ(kernel->RunStage(in_zero, nullptr, nullptr, count, out.data(),
+                                 nf.data()),
+                count);
+      for (size_t i = 0; i < count; ++i) {
+        EXPECT_EQ(nf[i], 0U);
+        EXPECT_EQ(out[i], d0[i] - d1[i]);
+      }
+
+      // Now set the last valid bit to 1 -> must take the warm path.
+      bm[(count - 1U) / 64U] |= uint64_t{1} << ((count - 1U) % 64U);
+      ASSERT_EQ(kernel->RunStage(in_zero, nullptr, nullptr, count, out.data(),
+                                 nf.data()),
+                count);
+      for (size_t i = 0; i + 1 < count; ++i) EXPECT_EQ(nf[i], 0U);
+      EXPECT_EQ(nf[count - 1U], 1U);
+
+      // Selected (general) path.
+      std::vector<uint32_t> sel(count);
+      for (size_t i = 0; i < count; ++i)
+        sel[i] = static_cast<uint32_t>(count - 1U - i);
+      ASSERT_EQ(kernel->RunStage(in_zero, nullptr, sel.data(), count,
+                                 out.data(), nf.data()),
+                count);
+      EXPECT_EQ(nf[0], 1U);
+      for (size_t i = 1; i < count; ++i) {
+        EXPECT_EQ(nf[i], 0U);
+        EXPECT_EQ(out[i], d0[sel[i]] - d1[sel[i]]);
+      }
+    }
+  }
+
+  // bit_count gets !range [0, 65) metadata (stripped in Tier D).
+  {
+    const LambScalar bc({{kInput, 0},
+                         Inst(kCallBuiltin, 0, 0, {}, ValueType::kInt64, {},
+                              SF::kBitCount, 1)});
+    ASSERT_TRUE(bc.Valid());
+    IrDumpCapture dump;
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(bc));
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_NE(pres[0].find("!range"), std::string::npos);
+  }
+  {
+    // Tier D strips nsw/nuw/inbounds/nonnull/dereferenceable/!range (even
+    // though IrDumpCapture clears TINYLAMB_JIT_TIER in its constructor).
+    const LambScalar bc({{kInput, 0},
+                         Inst(kCallBuiltin, 0, 0, {}, ValueType::kInt64, {},
+                              SF::kBitCount, 1)});
+    IrDumpCapture dump;
+    const ScopedTier force_d(Tier::kTierD);
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(date_diff));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(bc));
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+    ASSERT_EQ(pres.size(), 2U);
+    ASSERT_EQ(opts.size(), 2U);
+    for (size_t i = 0; i < 2; ++i) {
+      ExpectNoOptionalTierDAnnotations(pres[i], "m3_d.pre", true);
+      ExpectNoOptionalTierDAnnotations(opts[i], "m3_d.ll", true);
+    }
+  }
+
+  // Masked addition under kIsTrue must NOT emit `nsw` (inactive lane safety).
+  {
+    LambScalar masked_add;
+    masked_add.code = {
+        {kInput, 0},
+        {kInput, 1},
+        {kBinary, 0, 1, kGreaterThan},
+        Inst::MakeMask(LambScalar::MaskOp::kIsTrue, 2),
+        {kBinary, 0, 1, kAdd},
+        {kNull, 0, 0, {}, ValueType::kInt64},
+        {kSelect, 2, 0, {}, ValueType::kInt64},
+    };
+    masked_add.masks = {0, 0, 0, 0, 4, 0, 0};
+    masked_add.extra_operands = {4, 5};
+    masked_add.SyncSlotCounts();
+    ASSERT_TRUE(masked_add.Valid());
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(masked_add);
+    ASSERT_TRUE(kernel);
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_EQ(pres[0].find("add nsw"), std::string::npos);
+    // Inactive lane (a=1 <= b=INT64_MAX) would overflow a+b if not masked.
+    const int64_t a = 1, b = INT64_MAX;
+    const LambScalar::Input ins[] = {{&a, nullptr}, {&b, nullptr}};
+    int64_t out = 0;
+    uint8_t nf = 0;
+    ASSERT_EQ(kernel->RunStage(ins, nullptr, nullptr, 1, &out, &nf), 1U);
+    EXPECT_EQ(nf, 1U);
+  }
+  {
+    // Ranged operands (kDate - kDate) under kIsTrue must also omit `sub nsw`,
+    // directly exercising the MaskOf(id) == kRootMask guard in stage_hot.
+    LambScalar masked_date;
+    masked_date.code = {
+        {kInput, 0, 0, {}, ValueType::kDate},
+        {kInput, 1, 0, {}, ValueType::kDate},
+        {kBinary, 0, 1, kGreaterThan},
+        Inst::MakeMask(LambScalar::MaskOp::kIsTrue, 2),
+        {kBinary, 0, 1, kSubtract, ValueType::kInt64},
+        {kNull, 0, 0, {}, ValueType::kInt64},
+        {kSelect, 2, 0, {}, ValueType::kInt64},
+    };
+    masked_date.masks = {0, 0, 0, 0, 4, 0, 0};
+    masked_date.extra_operands = {4, 5};
+    masked_date.SyncSlotCounts();
+    ASSERT_TRUE(masked_date.Valid());
+    IrDumpCapture dump;
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(masked_date));
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_EQ(pres[0].find("sub nsw"), std::string::npos);
   }
 }
 

@@ -627,6 +627,37 @@ inline void DropOptionalInstructionAnnotations(llvm::Instruction& inst) {
   }
 }
 
+// Attaches M3 Proven nonnull/alignment/dereferenceable parameter attributes
+// (stripped by RemoveOptionalParamAttrs in Tier D).
+inline void SetParamNonNullAlignDeref(llvm::Function* fn, unsigned idx,
+                                      uint64_t align_bytes,
+                                      uint64_t deref_bytes) {
+  if (deref_bytes == 0) return;
+  auto& ctx = fn->getContext();
+  fn->addParamAttr(idx, llvm::Attribute::NonNull);
+  fn->addParamAttr(
+      idx, llvm::Attribute::getWithDereferenceableBytes(ctx, deref_bytes));
+  if (align_bytes > 1) {
+    fn->addParamAttr(
+        idx, llvm::Attribute::getWithAlignment(ctx, llvm::Align(align_bytes)));
+  }
+}
+
+// Attaches M3 half-open signed !range metadata [lo, hi + 1) to a LoadInst or
+// CallBase when [lo, hi] is a proper subset of i64 (stripped in Tier D).
+inline void SetSignedRangeMetadata(llvm::Instruction* inst, int64_t lo,
+                                   int64_t hi) {
+  if (!inst || lo > hi || hi == INT64_MAX ||
+      (!llvm::isa<llvm::LoadInst>(inst) && !llvm::isa<llvm::CallBase>(inst)))
+    return;
+  if (!inst->getType()->isIntegerTy(64)) return;
+  llvm::MDBuilder mdb(inst->getContext());
+  inst->setMetadata(
+      llvm::LLVMContext::MD_range,
+      mdb.createRange(llvm::APInt(64, static_cast<uint64_t>(lo), true),
+                      llvm::APInt(64, static_cast<uint64_t>(hi + 1), true)));
+}
+
 inline void SetFunctionMemoryEffects(llvm::Function* fn,
                                      llvm::MemoryEffects effects) {
   fn->setMemoryEffects(effects);
@@ -781,8 +812,10 @@ struct IrUnit {
                          : b.CreateGEP(ty, base, idx),
                 align);
   }
-  llvm::StoreInst* StoreAt(T ty, V val, V base, V idx, unsigned align = 0) {
-    auto* st = b.CreateStore(val, b.CreateGEP(ty, base, idx));
+  llvm::StoreInst* StoreAt(T ty, V val, V base, V idx, unsigned align = 0,
+                           bool inbounds = false) {
+    auto* st = b.CreateStore(val, inbounds ? b.CreateInBoundsGEP(ty, base, idx)
+                                           : b.CreateGEP(ty, base, idx));
     if (align > 0) {
       st->setAlignment(llvm::Align(align));
     }
@@ -812,9 +845,13 @@ struct IrUnit {
     b.SetInsertPoint(mb);
     return Phi2(vt->getType(), vt, te, vf, fe);
   }
+  // When `nuw_step` is true, the caller must guarantee `cur + step` never wraps
+  // unsigned for any `cur < end` reached by the loop (e.g. `step == 1`, or
+  // `step == 2` when `end - start` is even).
   template <typename BodyFn>
   std::vector<V> ForLoop(F fn, V start, V end, V step, llvm::ArrayRef<V> inits,
-                         B done_bb, const std::string& tag, BodyFn&& body) {
+                         B done_bb, const std::string& tag, BodyFn&& body,
+                         bool nuw_step = false) {
     auto* pred = b.GetInsertBlock();
     auto *hdr = BB(fn, tag + ".h"), *body_bb = BB(fn, tag + ".b");
     const bool own_done = (done_bb == nullptr);
@@ -837,7 +874,10 @@ struct IrUnit {
     b.SetInsertPoint(body_bb);
     auto next_vals = body(cur, phis);
     auto* latch = b.GetInsertBlock();
-    cur->addIncoming(Add(cur, step), latch);
+    cur->addIncoming(nuw_step ? b.CreateAdd(cur, step, "", /*HasNUW=*/true,
+                                            /*HasNSW=*/false)
+                              : Add(cur, step),
+                     latch);
     for (size_t i = 0; i < phis.size(); ++i) {
       phis[i]->addIncoming(next_vals[i], latch);
     }
