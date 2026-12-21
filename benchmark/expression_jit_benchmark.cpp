@@ -15,6 +15,8 @@
 
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
+#include "executor/detail/high_program.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/column_value.hpp"
@@ -22,6 +24,7 @@
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/lamb_scalar.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -42,9 +45,10 @@ using tinylamb::ColumnVector;
 using tinylamb::ConstantValueExp;
 using tinylamb::DataChunk;
 using tinylamb::Expression;
-using tinylamb::JitBranchlessProgram;
-using tinylamb::JitColumnInput;
 using tinylamb::JitInt64Kernels;
+using tinylamb::LambLiteralFrame;
+using tinylamb::LambProjectionStage;
+using tinylamb::LambScalar;
 using tinylamb::Row;
 using tinylamb::Schema;
 using tinylamb::Value;
@@ -82,14 +86,14 @@ double MeasureMedianMs(Fn&& fn, size_t reps, uint64_t expected,
   return times[times.size() / 2];
 }
 
-void PrintRow(std::string_view label, size_t rows, double ast_ms, double bc_ms,
-              double jit_ms, double compile_ms) {
+void PrintRow(std::string_view label, size_t rows, uint64_t hits, double ast_ms,
+              double bc_ms, double jit_ms, double compile_ms) {
   const double vs_ast = ast_ms / std::max(1e-6, jit_ms);
   const double vs_bc = bc_ms / std::max(1e-6, jit_ms);
   const double mrows_s =
       (static_cast<double>(rows) / 1e6) / (std::max(1e-6, jit_ms) / 1e3);
   std::cout << std::left << std::setw(28) << label << " | " << std::right
-            << std::setw(8) << rows << " | " << std::fixed
+            << "flat | " << std::setw(8) << hits << " | " << std::fixed
             << std::setprecision(3) << std::setw(7) << ast_ms << " | "
             << std::setw(7) << bc_ms << " | " << std::setw(7) << jit_ms << " | "
             << std::setprecision(2) << std::setw(6) << vs_ast << "x | "
@@ -118,6 +122,8 @@ int main(int argc, char** argv) try {
     return 1;
   }
 
+  if (rows > UINT32_MAX) throw std::invalid_argument("too many filter rows");
+
   Schema schema("bench", {Column(ColumnName("a"), ValueType::kInt64),
                           Column(ColumnName("b"), ValueType::kInt64),
                           Column(ColumnName("c"), ValueType::kInt64)});
@@ -144,34 +150,45 @@ int main(int argc, char** argv) try {
   chunk.CommitBatchAppend(rows);
 
   // Filter predicate: (a >= 250 AND b < 200) OR c = 42
-  Expression pred = BinaryExpressionExp(
-      BinaryExpressionExp(
-          BinaryExpressionExp(ColumnValueExp(ColumnName("a")),
-                              BinaryOperation::kGreaterThanEquals,
-                              ConstantValueExp(Value(int64_t{250}))),
-          BinaryOperation::kAnd,
-          BinaryExpressionExp(ColumnValueExp(ColumnName("b")),
-                              BinaryOperation::kLessThan,
-                              ConstantValueExp(Value(int64_t{200})))),
-      BinaryOperation::kOr,
-      BinaryExpressionExp(ColumnValueExp(ColumnName("c")),
-                          BinaryOperation::kEquals,
-                          ConstantValueExp(Value(int64_t{42}))));
-
+  auto predicate = [](int64_t lower) -> Expression {
+    return BinaryExpressionExp(
+        BinaryExpressionExp(
+            BinaryExpressionExp(ColumnValueExp(ColumnName("a")),
+                                BinaryOperation::kGreaterThanEquals,
+                                ConstantValueExp(Value(lower))),
+            BinaryOperation::kAnd,
+            BinaryExpressionExp(ColumnValueExp(ColumnName("b")),
+                                BinaryOperation::kLessThan,
+                                ConstantValueExp(Value(int64_t{200})))),
+        BinaryOperation::kOr,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("c")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{42}))));
+  };
+  const Expression pred = predicate(250);
   std::optional<BytecodeProgram> bc = BytecodeCompiler::Compile(
       pred, schema, BytecodeCompiler::Context::kFilter);
   auto elapsed_ms = [](Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start)
         .count();
   };
-  const auto bind_start = Clock::now();
-  std::optional<JitBranchlessProgram> jit =
-      JitBranchlessProgram::TryCompile(pred, schema);
-  const double bind_ms = elapsed_ms(bind_start);
-  if (!bc || !jit) {
-    std::cerr << "Failed to compile filter benchmark expression.\n";
-    return 1;
-  }
+  auto bind = [&](const Expression& expr) {
+    LambLiteralFrame literals;
+    auto item =
+        LambProjectionStage::Match(std::nullopt, expr, schema, &literals);
+    if (!item) throw std::runtime_error("Failed to bind filter stage");
+    auto kernel = JitInt64Kernels::CompileStage(
+        std::span<const LambScalar* const>{}, &item->program);
+    if (!kernel) throw std::runtime_error("Failed to compile filter stage");
+    std::vector<LambScalar::Input> inputs;
+    if (!BindStageInputs(chunk, *item, inputs))
+      throw std::runtime_error("Failed to bind filter inputs");
+    return std::pair{
+        LambProjectionStage::Bound{std::move(*item), std::move(literals),
+                                   std::move(kernel)},
+        std::move(inputs)};
+  };
+  if (!bc) throw std::runtime_error("Failed to compile bytecode filter");
 
   auto run_ast = [&]() -> uint64_t {
     uint64_t hits = 0;
@@ -193,55 +210,71 @@ int main(int argc, char** argv) try {
     return hits;
   };
 
-  // Bytecode rewrites can reorder column references.
-  std::vector<JitColumnInput> cols;
-  for (auto index : jit->ReferencedColumns()) {
-    cols.push_back({.values = chunk.ColumnAt(index).IntegerData().data()});
-  }
-  std::vector<uint8_t> keep(rows);
-  auto run_jit = [&]() -> uint64_t {
-    if (!jit->Filter(cols, rows, keep.data())) {
-      throw std::runtime_error("JIT filter failed");
-    }
-    uint64_t hits = 0;
-    for (uint8_t k : keep) {
-      hits += k;
-    }
+  std::vector<uint32_t> selected(rows);
+  auto execute = [&](const auto& binding) {
+    const auto& [stage, inputs] = binding;
+    auto hits = stage.kernel->RunStage(std::span<const LambScalar::Output>{},
+                                       nullptr, rows, inputs.data(),
+                                       stage.literals.data(), selected.data());
+    if (hits > rows) throw std::runtime_error("JIT filter failed");
     return hits;
+  };
+  // Check the exact ordered selection outside the timed loop. Equal counts
+  // alone would miss a stale binding that accepted a different set of rows.
+  auto verify = [&](const Expression& expr, uint64_t hits) {
+    size_t next = 0;
+    for (size_t i = 0; i < rows; ++i) {
+      auto v = expr->TryEvaluate(row_storage[i], schema).MoveValue();
+      if (v.IsNull() || !v.Truthy()) continue;
+      if (next >= hits || selected[next++] != i)
+        throw std::runtime_error("JIT selection differs from AST at row " +
+                                 std::to_string(i));
+    }
+    if (next != hits) throw std::runtime_error("Unexpected trailing JIT rows");
   };
 
   const uint64_t expected = run_ast();
   uint64_t sink = 0;
   const double ast_ms = MeasureMedianMs(run_ast, 3, expected, sink);
   const double bc_ms = MeasureMedianMs(run_bc, 5, expected, sink);
-  // The first Filter materializes a kernel lazily. TryCompile includes
-  // bytecode generation and binding, even when it hits the code cache.
+  // CompileStage materializes the kernel during binding. CompileMilliseconds
+  // reports the resident module's compile cost even on a cache hit.
+  const auto bind_start = Clock::now();
+  auto cold = bind(pred);
+  const double bind_ms = elapsed_ms(bind_start);
+  const double compile_ms = cold.first.kernel->CompileMilliseconds();
   const auto first_start = Clock::now();
-  const auto first_hits = run_jit();
+  const auto first_hits = execute(cold);
   const double first_ms = elapsed_ms(first_start);
-  const double compile_ms = jit->CompileMilliseconds();
+  verify(pred, first_hits);
   const auto rebind_start = Clock::now();
-  auto rebound = JitBranchlessProgram::TryCompile(pred, schema);
+  auto rebound = bind(pred);
   const double rebind_ms = elapsed_ms(rebind_start);
-  if (!rebound || rebound->ReferencedColumns() != jit->ReferencedColumns() ||
-      first_hits != expected)
-    throw std::runtime_error("Cold filter or rebind failed");
-  jit = std::move(rebound);
-  const double cached_compile_ms = jit->CompileMilliseconds();
+  const double cached_compile_ms = rebound.first.kernel->CompileMilliseconds();
+  auto run_jit = [&] { return execute(rebound); };
   const double jit_ms = MeasureMedianMs(run_jit, 10, expected, sink);
+  verify(pred, expected);
 
-  std::cout << "Benchmark                    |     Rows |  AST ms |   BC ms |  "
+  // A different literal must not overwrite either live binding.
+  const Expression changed = predicate(750);
+  const auto alternate = bind(changed);
+  verify(changed, execute(alternate));
+  verify(pred, execute(cold));
+  verify(pred, execute(rebound));
+
+  std::cout << "Benchmark                    | Mode |     Hits |  AST ms |   "
+               "BC ms |  "
                "JIT ms |  vsAST | vsBC  | Mrows/s | CompMs\n"
-               "-----------------------------+----------+---------+---------+--"
+               "-----------------------------+------+----------+---------+-----"
+               "----+--"
                "-------+--------+-------+---------+-------\n";
-  PrintRow("Filter ((a>=250&b<200)|c=42)", rows, ast_ms, bc_ms, jit_ms,
-           compile_ms);
-  std::cout << std::fixed << std::setprecision(6) << "bind_ms=" << bind_ms
-            << " first_filter_ms=" << first_ms << " compile_ms=" << compile_ms
-            << " rebind_ms=" << rebind_ms << " warm_filter_ms=" << jit_ms
-            << " cached_compile_ms=" << cached_compile_ms
-            << " extra_compile_ms="
-            << (jit->CompileMilliseconds() - cached_compile_ms) << "\n";
+  PrintRow("Filter (a>=250&b<200) OR c=42", rows, expected, ast_ms, bc_ms,
+           jit_ms, compile_ms);
+  std::cout << std::fixed << std::setprecision(6) << "rows=" << rows
+            << " bind_ms=" << bind_ms << " first_filter_ms=" << first_ms
+            << " compile_ms=" << compile_ms << " rebind_ms=" << rebind_ms
+            << " warm_filter_ms=" << jit_ms
+            << " cached_compile_ms=" << cached_compile_ms << "\n";
 
   std::cerr << "checksum=" << sink << "\n";
   return 0;

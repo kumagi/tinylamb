@@ -173,6 +173,8 @@ G2 の二入力結合では、両側の上限から [内部・外部結合の最
 
 残る W2.1 は共有 DAG 上の支配マスク、キーと状態更新をまたぐ部分式共有、INT64 以外への不変式移動の拡張。
 
+**W2.3 の計測経路**。[式ベンチ](../../benchmark/expression_jit_benchmark.cpp) は選択を `LambProjectionStage::Match` で束縛し、`CompileStage`、`BindStageInputs`、`RunStage` を通す。初回と再束縛の所要時間を区別する。キャッシュヒット時も `cached_compile_ms` は常駐モジュールを作成したときの時間を示す。定数の違う束縛を同時に保持し、選択位置と順序を AST と比較する。1・1,024・4,097・100,000 行で一致。VM の比較測定と未移行式の旧 JIT は残る。
+
 **W2.3 の同一型 CAST**。`9b8b446c` で符号付き INT64 と DOUBLE の同一型 CAST・SAFE_CAST を子の命令に束縛した。[FullWidthIdentityCastsKeepTheOperandAndItsErrors](../../executor/high_ir_test.cpp) で選択と重複、NULL、NaN、無限大、整数のオーバーフロー、対象外の型を検査する。
 
 **W2.3 の述語を返す分岐**。CASE・IF と NULL・エラー回復の合流で、述語の結果と整数値を区別した。[PredicateBranchesKeepUnknownAndMaskCheckedErrors](../../executor/high_ir_test.cpp) は UNKNOWN、FALSE、除算系のエラー、非選択枝を照合し、合流時に述語の印を失った命令を拒否する。
