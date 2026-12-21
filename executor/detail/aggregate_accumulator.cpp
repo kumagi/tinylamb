@@ -638,6 +638,8 @@ Value FinishApproxTop(auto& cold, bool is_sum) {
             ? json_text::EncodeJsonString(v.RawBytesView())
         : v.type == kDate
             ? json_text::EncodeJsonString(FormatDateDays(v.DateDays()))
+        : OneOf(v.type, kTimestamp, kDatetime, kTime, kInterval)
+            ? json_text::EncodeJsonString(v.AsString())
             : v.AsString();
     const std::string ms = (is_sum && w.weights == 0) ? "null"
                            : any_dbl
@@ -859,10 +861,12 @@ Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
                               !col.IsInterval();
     } else {
       const TextDomain dom = col.GetTextDomain();
-      shape.resolved_element_type = dom == TextDomain::kString ? "STRING"
-                                    : dom == TextDomain::kTimestamp
-                                        ? "TIMESTAMP"
-                                        : "";
+      shape.resolved_element_type =
+          OneOf(col.Type(), kTimestamp, kDatetime, kTime, kInterval)
+              ? std::string(ElementSqlTypeName(col.Type()))
+          : dom == TextDomain::kString    ? "STRING"
+          : dom == TextDomain::kTimestamp ? "TIMESTAMP"
+                                          : "";
     }
   }
   shape.sum_is_uint64 = t == kSum && shape.resolved_element_type == "UINT64";
@@ -993,7 +997,7 @@ Status Acc::TryApplyCore(const Value& value, const VV& trailing_values,
     return Ok();
   }
   if (distinct_mode_ &&
-      !(OneOf(value.type, kInt64, kDate)
+      !(OneOf(value.type, kInt64, kDate, kTime)
             ? InsertDistinctInt(value.value.int_value)
             : InsertDistinctValue(CanonicalDistinctValue(value)))) {
     return Ok();
@@ -1198,10 +1202,43 @@ StatusOr<Value> TryExtractSketchQuantilesStatic(const Value& sketch,
   VV values;
   values.reserve(entries.size());
   for (std::string& e : entries) {
-    values.push_back(OneOf(tc, 1, 2) ? Value(UnpackPod<int64_t>(e))
-                     : tc == 3       ? Value(UnpackPod<double>(e))
-                     : tc == 6 ? Value::DateFromDays(UnpackPod<int64_t>(e))
-                               : Value(std::move(e)));
+    if (tc == 7 || tc == 8) {
+      SV sv(e);
+      int64_t sec = 0;
+      int32_t ns = 0;
+      if (e.size() != sizeof(sec) + sizeof(ns) ||
+          ReadPods(&sv, &sec, &ns) != Ok()) {
+        return InvalidArg("Invalid or incompatible sketch");
+      }
+      const TimestampValue ts{.seconds = sec, .nanos = ns, .reserved = 0};
+      if (!ts.IsValid()) {
+        return InvalidArg("Invalid or incompatible sketch");
+      }
+      values.push_back(tc == 7 ? Value::Timestamp(ts) : Value::Datetime(ts));
+    } else if (tc == 9) {
+      if (e.size() != sizeof(int64_t)) {
+        return InvalidArg("Invalid or incompatible sketch");
+      }
+      StatusOr<Value> parsed = Value::TryTimeFromNanos(UnpackPod<int64_t>(e));
+      if (!parsed.HasValue()) {
+        return InvalidArg("Invalid or incompatible sketch");
+      }
+      values.push_back(parsed.MoveValue());
+    } else if (tc == 10) {
+      SV sv(e);
+      int64_t months = 0, days = 0, nanos = 0;
+      if (e.size() != 3 * sizeof(int64_t) ||
+          ReadPods(&sv, &months, &days, &nanos) != Ok()) {
+        return InvalidArg("Invalid or incompatible sketch");
+      }
+      values.push_back(Value::Interval(
+          IntervalValue{.months = months, .days = days, .nanos = nanos}));
+    } else {
+      values.push_back(OneOf(tc, 1, 2) ? Value(UnpackPod<int64_t>(e))
+                       : tc == 3       ? Value(UnpackPod<double>(e))
+                       : tc == 6 ? Value::DateFromDays(UnpackPod<int64_t>(e))
+                                 : Value(std::move(e)));
+    }
   }
   std::sort(values.begin(), values.end(), OrderByLess);
   const auto n = static_cast<int64_t>(values.size());
@@ -1212,11 +1249,15 @@ StatusOr<Value> TryExtractSketchQuantilesStatic(const Value& sketch,
                             : values[static_cast<size_t>(
                                   std::min<int64_t>((i * n) / number, n - 1))]);
   }
-  const char* et = tc == 1   ? "INT64"
-                   : tc == 2 ? "UINT64"
-                   : tc == 3 ? "DOUBLE"
-                   : tc == 6 ? "DATE"
-                             : "STRING";
+  const char* et = tc == 1    ? "INT64"
+                   : tc == 2  ? "UINT64"
+                   : tc == 3  ? "DOUBLE"
+                   : tc == 6  ? "DATE"
+                   : tc == 7  ? "TIMESTAMP"
+                   : tc == 8  ? "DATETIME"
+                   : tc == 9  ? "TIME"
+                   : tc == 10 ? "INTERVAL"
+                              : "STRING";
   return Value::Array(std::move(picked), et);
 }
 
@@ -1378,7 +1419,8 @@ std::string ApproxQuantilesKll::InferElementTypeName() const {
   return (saw_non_null && all_bool_text)  ? "BOOL"
          : saw_timestamp_text             ? "TIMESTAMP"
          : first_non_null_type == kDouble ? "DOUBLE"
-         : OneOf(first_non_null_type, kNumeric, kVarChar, kDate, kBytes)
+         : OneOf(first_non_null_type, kNumeric, kVarChar, kDate, kBytes,
+                 kTimestamp, kDatetime, kTime, kInterval)
              ? std::string(ElementSqlTypeName(first_non_null_type))
              : "INT64";
 }
@@ -1403,16 +1445,49 @@ Status Acc::SketchAdd(const Value& value, const VV& trailing_values) {
     cold.sketch_precision_ = std::max(cold.sketch_precision_, p);
   }
   if (cold.sketch_type_ == 0) {
-    cold.sketch_type_ = t == kKllInitInt64      ? 1
-                        : t == kKllInitUint64   ? 2
-                        : t == kKllInitDouble   ? 3
-                        : value.type == kInt64  ? 1
-                        : value.type == kDouble ? 3
-                        : value.type == kDate   ? 6
-                                                : 4;
+    cold.sketch_type_ = t == kKllInitInt64         ? 1
+                        : t == kKllInitUint64      ? 2
+                        : t == kKllInitDouble      ? 3
+                        : value.type == kInt64     ? 1
+                        : value.type == kDouble    ? 3
+                        : value.type == kDate      ? 6
+                        : value.type == kTimestamp ? 7
+                        : value.type == kDatetime  ? 8
+                        : value.type == kTime      ? 9
+                        : value.type == kInterval  ? 10
+                                                   : 4;
   }
   const int tc = cold.sketch_type_;
   const Value v = CanonicalDistinctValue(value);
+  if (tc == 7 || tc == 8) {
+    if (v.type != (tc == 7 ? kTimestamp : kDatetime)) {
+      return InvalidArg("Invalid or incompatible sketch");
+    }
+    std::string packed;
+    packed.reserve(sizeof(int64_t) + sizeof(int32_t));
+    AppendPods(&packed, v.value.timestamp_value.seconds,
+               v.value.timestamp_value.nanos);
+    cold.sketch_values_.push_back(std::move(packed));
+    return Ok();
+  }
+  if (tc == 9) {
+    if (v.type != kTime) {
+      return InvalidArg("Invalid or incompatible sketch");
+    }
+    cold.sketch_values_.push_back(PackPod(v.value.int_value));
+    return Ok();
+  }
+  if (tc == 10) {
+    if (v.type != kInterval) {
+      return InvalidArg("Invalid or incompatible sketch");
+    }
+    const IntervalValue& iv = v.AsInterval();
+    std::string packed;
+    packed.reserve(3 * sizeof(int64_t));
+    AppendPods(&packed, iv.months, iv.days, iv.nanos);
+    cold.sketch_values_.push_back(std::move(packed));
+    return Ok();
+  }
   const bool is_d = v.type == kDouble;
   cold.sketch_values_.push_back(
       tc == 3 ? PackPod(is_d ? v.value.double_value

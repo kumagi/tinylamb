@@ -194,7 +194,7 @@ Uint EncKeyPfx(const Value& v, const SortKeyOrder& spec, bool* exact,
     }
     return u;
   };
-  if (v.type == VT::kInt64 || v.type == VT::kDate) {
+  if (v.type == VT::kInt64 || v.type == VT::kDate || v.type == VT::kTime) {
     if (v.IsUnsigned()) {
       return bail();
     }
@@ -211,6 +211,11 @@ Uint EncKeyPfx(const Value& v, const SortKeyOrder& spec, bool* exact,
     }
   }
   if constexpr (kB == 8) {
+    if (v.type == VT::kTimestamp || v.type == VT::kDatetime) {
+      *exact = false;
+      return clamp(static_cast<uint64_t>(v.value.timestamp_value.seconds) ^
+                   kMsb);
+    }
     if (v.type == VT::kDouble) {
       const double d = v.value.double_value;
       if (std::isnan(d)) {
@@ -435,7 +440,9 @@ size_t EstimateKeyedRowBytes(const KeyedRow& keyed) {
   size_t b = sizeof(KeyedRow) + (keyed.keys.capacity() * 40) +
              EstimateRowBytesFast(keyed.row);
   for (const Value& k : keyed.keys) {
-    b += k.type == VT::kVarChar ? k.value.varchar_value.size() : 0;
+    b += k.type == VT::kVarChar    ? k.value.varchar_value.size()
+         : k.type == VT::kInterval ? kIntervalSerializedSize
+                                   : 0;
   }
   return b;
 }
@@ -775,9 +782,12 @@ StatusOr<bool> TryEncodedDirectSort(const ResolvedOrder& rk, Relation* out,
       return false;
     }
     const Column& c = out->schema.GetColumn(*rk.direct[oi]);
-    return !c.IsUnsigned() && (oi != 2 || c.Type() != VT::kDouble) &&
-           (c.Type() == VT::kInt64 || c.Type() == VT::kDate ||
-            c.Type() == VT::kDouble || c.Type() == VT::kVarChar);
+    const VT t = c.Type();
+    const bool wide_only = t == VT::kDouble || t == VT::kTime ||
+                           t == VT::kTimestamp || t == VT::kDatetime;
+    return !c.IsUnsigned() && (oi != 2 || !wide_only) &&
+           (t == VT::kInt64 || t == VT::kDate || t == VT::kVarChar ||
+            wide_only);
   };
   if (!ok(0)) {
     return false;

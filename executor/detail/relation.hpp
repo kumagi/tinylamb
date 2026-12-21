@@ -274,7 +274,8 @@ struct ColumnTypeTracker {
   }
   void Observe(const Value& cell) noexcept {
     if (cell.type == ValueType::kArray || cell.type == ValueType::kStruct ||
-        cell.type == ValueType::kNumeric || cell.IsCaseInsensitive()) {
+        cell.type == ValueType::kNumeric || cell.type == ValueType::kInterval ||
+        cell.IsCaseInsensitive()) {
       saw_unsafe = true;
     }
     if (!cell.IsNull()) {

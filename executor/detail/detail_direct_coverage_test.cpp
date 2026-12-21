@@ -22,7 +22,17 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/expression_eval.hpp"
+#include "executor/detail/relation.hpp"
+#include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/rpt_transfer_graph.hpp"
+#include "executor/detail/window_eval.hpp"
+#include "executor/detail/window_eval_internal.hpp"
+#include "expression/aggregate_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/statement.hpp"
+#include "expression/window_function_expression.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
@@ -773,6 +783,411 @@ TEST(RptTransferGraphTest, KeepsBackwardForStarChainAndSmallerSource) {
 
   EXPECT_EQ(star.backward_edges, 1U);
   EXPECT_EQ(smaller_src.backward_edges, 1U);
+}
+
+TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
+  using relational_detail::AggregateAccumulator;
+  using relational_detail::AggregateInput;
+  using relational_detail::CanonicalDistinctValue;
+  using relational_detail::ColumnTypeTracker;
+  using relational_detail::DistinctValueEqual;
+  using relational_detail::DistinctValueHash;
+  using relational_detail::GroupKeyEqual;
+  using relational_detail::GroupKeyTransparentHash;
+  using relational_detail::TryExtractSketchQuantilesStatic;
+  using relational_detail::WindowColTypeSummary;
+
+  const struct Sample {
+    ValueType type;
+    const char* sql_name;
+    Value lo;
+    Value hi;
+  } samples[] = {
+      {ValueType::kTimestamp, "TIMESTAMP", Value::Timestamp({-1, 0, 0}),
+       Value::Timestamp({-1, 999'999'999, 0})},
+      {ValueType::kDatetime, "DATETIME", Value::Datetime({-1, 999'999'999, 0}),
+       Value::Datetime({0, 0, 0})},
+      {ValueType::kTime, "TIME", Value::TimeFromNanos(kTimeMinNanos),
+       Value::TimeFromNanos(kTimeMaxNanos)},
+      {ValueType::kInterval, "INTERVAL", Value::Interval({-2, 5, -1}),
+       Value::Interval({1, -3, 999})},
+  };
+
+  std::vector<Value> hll_sketches;
+  for (const Sample& s : samples) {
+    const Schema sc("s", {Column("x", s.type)});
+
+    // MIN / MAX + partial state serialization round-trip.
+    for (const bool is_min : {true, false}) {
+      const AggregateExpression expr(
+          is_min ? AggregationType::kMin : AggregationType::kMax,
+          ColumnValueExp("x"));
+      AggregateAccumulator a(&expr), b(&expr);
+      ASSERT_SUCCESS(a.Add(Value()));
+      ASSERT_SUCCESS(a.Add(s.hi));
+      ASSERT_SUCCESS(b.Add(s.lo));
+      std::string buf;
+      ASSERT_SUCCESS(b.SerializePartialState(&buf));
+      std::string_view sv(buf);
+      ASSERT_SUCCESS(a.MergeSerializedPartialState(&sv));
+      ASSIGN_OR_ASSERT_FAIL(Value, res, a.TryFinish());
+      EXPECT_EQ(res, is_min ? s.lo : s.hi) << s.sql_name;
+    }
+
+    // COUNT(DISTINCT) + partial state serialization round-trip.
+    {
+      const AggregateExpression expr(AggregationType::kCount,
+                                     ColumnValueExp("x"), /*distinct=*/true);
+      AggregateAccumulator a(&expr), b(&expr);
+      ASSERT_SUCCESS(a.Add(s.lo));
+      ASSERT_SUCCESS(a.Add(s.lo));
+      ASSERT_SUCCESS(a.Add(Value()));
+      ASSERT_SUCCESS(b.Add(s.lo));
+      ASSERT_SUCCESS(b.Add(s.hi));
+      std::string buf;
+      ASSERT_SUCCESS(b.SerializePartialState(&buf));
+      std::string_view sv(buf);
+      ASSERT_SUCCESS(a.MergeSerializedPartialState(&sv));
+      ASSIGN_OR_ASSERT_FAIL(Value, res, a.TryFinish());
+      EXPECT_EQ(res, Value(int64_t{2})) << s.sql_name;
+    }
+
+    // ARRAY_AGG preserves element SQL type (including all-NULL with schema).
+    {
+      const AggregateExpression expr(AggregationType::kArrayAgg,
+                                     ColumnValueExp("x"));
+      const auto shape = AggregateAccumulator::AnalyzeShape(&expr, &sc);
+      AggregateAccumulator acc(&expr, shape);
+      ASSERT_SUCCESS(acc.Add(Value()));
+      ASSIGN_OR_ASSERT_FAIL(Value, all_null, acc.TryFinish());
+      ASSERT_TRUE(all_null.IsArray());
+      EXPECT_EQ(all_null.ArrayElementSqlType(), s.sql_name);
+
+      AggregateAccumulator acc_vals(&expr);
+      ASSERT_SUCCESS(acc_vals.Add(s.lo));
+      ASSERT_SUCCESS(acc_vals.Add(s.hi));
+      ASSIGN_OR_ASSERT_FAIL(Value, arr, acc_vals.TryFinish());
+      EXPECT_EQ(arr.ArrayElementSqlType(), s.sql_name);
+    }
+
+    // APPROX_QUANTILES element type from both AnalyzeShape and runtime KLL.
+    {
+      const AggregateExpression expr(AggregationType::kApproxQuantiles,
+                                     ColumnValueExp("x"));
+      const auto shape = AggregateAccumulator::AnalyzeShape(&expr, &sc);
+      EXPECT_EQ(shape.resolved_element_type, s.sql_name);
+
+      AggregateAccumulator acc(&expr);
+      for (const Value& v : {s.hi, s.lo, Value()}) {
+        AggregateInput in;
+        in.value = v;
+        in.trailing_values = {Value(int64_t{1})};
+        ASSERT_SUCCESS(acc.Add(std::move(in)));
+      }
+      ASSIGN_OR_ASSERT_FAIL(Value, q, acc.TryFinish());
+      ASSERT_TRUE(q.IsArray());
+      EXPECT_EQ(q.ArrayElementSqlType(), s.sql_name);
+      ASSERT_EQ(q.ArrayElements().size(), 2U);
+      EXPECT_EQ(q.ArrayElements()[0], s.lo);
+      EXPECT_EQ(q.ArrayElements()[1], s.hi);
+    }
+
+    // APPROX_TOP_COUNT JSON-quotes native temporal values.
+    {
+      const AggregateExpression expr(AggregationType::kApproxTopCount,
+                                     ColumnValueExp("x"));
+      AggregateAccumulator acc(&expr);
+      AggregateInput in;
+      in.value = s.lo;
+      in.trailing_values = {Value(int64_t{1})};
+      ASSERT_SUCCESS(acc.Add(std::move(in)));
+      ASSIGN_OR_ASSERT_FAIL(Value, top, acc.TryFinish());
+      ASSERT_TRUE(top.IsArray());
+      ASSERT_EQ(top.ArrayElements().size(), 1U);
+      const std::string expected =
+          "{\"value\":\"" + s.lo.AsString() + "\",\"count\":1}";
+      EXPECT_EQ(top.ArrayElements()[0].AsStringView(), expected) << s.sql_name;
+    }
+
+    // HLL_COUNT.INIT / MERGE and TryExtractSketchQuantilesStatic round-trip.
+    {
+      const AggregateExpression init_expr(AggregationType::kHllInit,
+                                          ColumnValueExp("x"));
+      AggregateAccumulator h1(&init_expr), h2(&init_expr);
+      ASSERT_SUCCESS(h1.Add(s.lo));
+      ASSERT_SUCCESS(h1.Add(s.lo));
+      ASSERT_SUCCESS(h2.Add(s.lo));
+      ASSERT_SUCCESS(h2.Add(s.hi));
+      EXPECT_NE(h1.Add(Value("mismatch")), Status::kSuccess);
+      ASSIGN_OR_ASSERT_FAIL(Value, sk1, h1.TryFinish());
+      ASSIGN_OR_ASSERT_FAIL(Value, sk2, h2.TryFinish());
+
+      const AggregateExpression merge_expr(AggregationType::kHllMerge,
+                                           ColumnValueExp("x"));
+      AggregateAccumulator hm(&merge_expr);
+      ASSERT_SUCCESS(hm.Add(sk1));
+      ASSERT_SUCCESS(hm.Add(sk2));
+      ASSIGN_OR_ASSERT_FAIL(Value, cnt, hm.TryFinish());
+      EXPECT_EQ(cnt, Value(int64_t{2})) << s.sql_name;
+
+      ASSIGN_OR_ASSERT_FAIL(Value, ext,
+                            TryExtractSketchQuantilesStatic(sk2, 1));
+      ASSERT_TRUE(ext.IsArray());
+      EXPECT_EQ(ext.ArrayElementSqlType(), s.sql_name);
+      ASSERT_EQ(ext.ArrayElements().size(), 2U);
+      EXPECT_EQ(ext.ArrayElements()[0], s.lo);
+      EXPECT_EQ(ext.ArrayElements()[1], s.hi);
+      hll_sketches.push_back(std::move(sk1));
+    }
+
+    // CanonicalDistinctValue and GroupKey contract.
+    EXPECT_EQ(CanonicalDistinctValue(s.lo), s.lo);
+    EXPECT_TRUE(DistinctValueEqual{}(s.lo, s.lo));
+    EXPECT_FALSE(DistinctValueEqual{}(s.lo, s.hi));
+    EXPECT_EQ(DistinctValueHash{}(s.lo), DistinctValueHash{}(s.lo));
+    EXPECT_TRUE(GroupKeyEqual{}(Row({s.lo}), Row({s.lo})));
+    EXPECT_EQ(GroupKeyTransparentHash{}(std::vector<Value>{s.lo}),
+              GroupKeyTransparentHash{}(std::vector<Value>{s.lo}));
+  }
+
+  // Cross-type HLL sketch merges must fail (including TIMESTAMP vs STRING and
+  // TIMESTAMP vs DATETIME).
+  const AggregateExpression str_init(AggregationType::kHllInit,
+                                     ColumnValueExp("x"));
+  AggregateAccumulator hs(&str_init);
+  ASSERT_SUCCESS(hs.Add(Value("abc")));
+  ASSIGN_OR_ASSERT_FAIL(Value, str_sk, hs.TryFinish());
+  const AggregateExpression merge_expr(AggregationType::kHllMerge,
+                                       ColumnValueExp("x"));
+  for (const Value& other : {hll_sketches[1], str_sk}) {
+    AggregateAccumulator hm(&merge_expr);
+    ASSERT_SUCCESS(hm.Add(hll_sketches[0]));
+    EXPECT_NE(hm.Add(other), Status::kSuccess);
+  }
+  EXPECT_FALSE(
+      TryExtractSketchQuantilesStatic(Value("deadbeef"), 1).HasValue());
+
+  // ColumnTypeTracker & WindowColTypeSummary treat kInterval as non-uniform
+  // without setting the legacy Column::IsInterval() flag.
+  std::vector<std::vector<ColumnTypeTracker>> per_worker(1);
+  per_worker[0].resize(3);
+  per_worker[0][0].Observe(samples[0].lo);
+  per_worker[0][1].Observe(samples[1].lo);
+  per_worker[0][2].Observe(samples[2].lo);
+  std::vector<Column> flat_cols{Column("ts", ValueType::kNull),
+                                Column("dt", ValueType::kNull),
+                                Column("tm", ValueType::kNull)};
+  EXPECT_TRUE(ColumnTypeTracker::FinalizeColumns(per_worker, flat_cols));
+  EXPECT_EQ(flat_cols[0].Type(), ValueType::kTimestamp);
+  EXPECT_EQ(flat_cols[1].Type(), ValueType::kDatetime);
+  EXPECT_EQ(flat_cols[2].Type(), ValueType::kTime);
+
+  std::vector<std::vector<ColumnTypeTracker>> iv_worker(1);
+  iv_worker[0].resize(1);
+  iv_worker[0][0].Observe(samples[3].lo);
+  std::vector<Column> iv_cols{Column("iv", ValueType::kNull)};
+  EXPECT_FALSE(ColumnTypeTracker::FinalizeColumns(iv_worker, iv_cols));
+  EXPECT_EQ(iv_cols[0].Type(), ValueType::kInterval);
+  EXPECT_FALSE(iv_cols[0].IsInterval());
+
+  WindowColTypeSummary ws;
+  ws.Observe(samples[3].lo);
+  Column wcol("iv", ValueType::kNull);
+  bool all_uniform = true;
+  ws.ApplyToColumn(&wcol, &all_uniform);
+  EXPECT_FALSE(all_uniform);
+  EXPECT_EQ(wcol.Type(), ValueType::kInterval);
+  EXPECT_FALSE(wcol.IsInterval());
+}
+
+TEST(DetailDirectCoverageTest, NativeTemporalSortPrefixAndWindowEval) {
+  using relational_detail::ApplyOrderBy;
+  using relational_detail::ComputeOneWindow;
+  using relational_detail::CteMap;
+  using relational_detail::EstimateKeyedRowBytes;
+  using relational_detail::KeyedRow;
+  using relational_detail::Relation;
+
+  const std::string db_name = "det_nt_sw_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  TransactionContext ctx = db->BeginContext();
+  const CteMap ctes;
+
+  // EstimateKeyedRowBytes includes kInterval payload bytes.
+  KeyedRow kr_int{.keys = {Value(int64_t{1})}, .row = Row(), .sequence = 0};
+  KeyedRow kr_iv{
+      .keys = {Value::Interval({1, 2, 3})}, .row = Row(), .sequence = 0};
+  EXPECT_EQ(EstimateKeyedRowBytes(kr_iv) - EstimateKeyedRowBytes(kr_int),
+            kIntervalSerializedSize);
+
+  // 1100 rows exercises both EncKeyPfx (>= 256) and radix sort (>= 1024).
+  const Schema sort_sc(
+      "st",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("id", ValueType::kInt64)});
+  auto make_rel = [&](size_t n) {
+    Relation rel;
+    rel.schema = sort_sc;
+    for (size_t i = 0; i < n; ++i) {
+      const auto idx = static_cast<int64_t>((i * 73U + 19U) % n);
+      if (i % 50 == 0) {
+        rel.AddRow(Row({Value(), Value(), Value(), Value(),
+                        Value(static_cast<int64_t>(i))}));
+        continue;
+      }
+      const int64_t sec = (idx / 10) - 20;  // includes pre-1970 and ties
+      const int32_t ns = static_cast<int32_t>((idx % 10) * 100'000'000);
+      const int64_t tm =
+          idx == 1 ? kTimeMaxNanos : (idx * 10'000'000'000LL) % kTimeMaxNanos;
+      rel.AddRow(Row({Value::Timestamp({sec, ns, 0}),
+                      Value::Datetime({sec, ns, 0}), Value::TimeFromNanos(tm),
+                      Value::Interval({sec % 3, idx % 5 - 2, ns}),
+                      Value(static_cast<int64_t>(i))}));
+    }
+    return rel;
+  };
+  auto check_sorted = [](const Relation& rel, size_t col, bool asc) {
+    for (size_t i = 1; i < rel.rows.size(); ++i) {
+      const Value& a = rel.rows[i - 1][col];
+      const Value& b = rel.rows[i][col];
+      if (a.IsNull() || b.IsNull()) {
+        if (asc) {
+          EXPECT_FALSE(!a.IsNull() && b.IsNull());
+        } else {
+          EXPECT_FALSE(a.IsNull() && !b.IsNull());
+        }
+        continue;
+      }
+      const int c = CompareForOrderBy(a, b);
+      EXPECT_TRUE(asc ? c <= 0 : c >= 0) << "row " << i << " col " << col;
+    }
+  };
+  for (const auto& [col, name, n] :
+       std::vector<std::tuple<size_t, const char*, size_t>>{
+           {0, "ts", 300}, {1, "dt", 300}, {2, "tm", 1100}, {3, "iv", 300}}) {
+    for (const bool asc : {true, false}) {
+      Relation rel = make_rel(n);
+      SelectStatement stmt;
+      stmt.SetOrderBy(
+          {SelectStatement::OrderByTerm{.expression = ColumnValueExp(name),
+                                        .ascending = asc,
+                                        .nulls_first = std::nullopt}});
+      ASSERT_SUCCESS(ApplyOrderBy(ctx, stmt, &rel, nullptr, ctes));
+      check_sorted(rel, col, asc);
+    }
+  }
+  // 3-key sort with kTime in slot 2 exercises the wide_only guard.
+  {
+    Relation rel = make_rel(300);
+    SelectStatement stmt;
+    stmt.SetOrderBy(
+        {SelectStatement::OrderByTerm{.expression = ColumnValueExp("id"),
+                                      .ascending = true,
+                                      .nulls_first = std::nullopt},
+         SelectStatement::OrderByTerm{.expression = ColumnValueExp("ts"),
+                                      .ascending = false,
+                                      .nulls_first = std::nullopt},
+         SelectStatement::OrderByTerm{.expression = ColumnValueExp("tm"),
+                                      .ascending = true,
+                                      .nulls_first = std::nullopt}});
+    ASSERT_SUCCESS(ApplyOrderBy(ctx, stmt, &rel, nullptr, ctes));
+    check_sorted(rel, 4, true);
+  }
+
+  // Window RANGE BETWEEN with native kInterval constant offsets on DATE.
+  {
+    const Schema dsc(
+        "d", {Column("d", ValueType::kDate), Column("v", ValueType::kInt64)});
+    std::vector<Row> drows{
+        Row({Value::DateFromDays(10), Value(int64_t{1})}),
+        Row({Value::DateFromDays(12), Value(int64_t{10})}),
+        Row({Value::DateFromDays(20), Value(int64_t{100})}),
+    };
+    WindowFunctionCallExpression win;
+    win.function = "SUM";
+    win.args = {ColumnValueExp("v")};
+    win.order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp("d"), .ascending = true}};
+    win.has_frame = true;
+    win.frame_unit = WindowFrameUnit::kRange;
+    win.frame_start = {WindowFrameBoundType::kOffsetPreceding,
+                       ConstantValueExp(Value::Interval({0, 2, 0}))};
+    win.frame_end = {WindowFrameBoundType::kOffsetFollowing,
+                     ConstantValueExp(Value::Interval({0, 0, 0}))};
+    std::vector<Value> out;
+    ASSERT_SUCCESS(ComputeOneWindow(ctx, win, drows, dsc, nullptr, ctes, &out));
+    ASSERT_EQ(out.size(), 3U);
+    EXPECT_EQ(out[0], Value(int64_t{1}));
+    EXPECT_EQ(out[1], Value(int64_t{11}));
+    EXPECT_EQ(out[2], Value(int64_t{100}));
+
+    win.frame_start.offset = ConstantValueExp(Value::Interval({0, -1, 0}));
+    EXPECT_NE(ComputeOneWindow(ctx, win, drows, dsc, nullptr, ctes, &out),
+              Status::kSuccess);
+  }
+
+  // Window PARTITION BY / ORDER BY kTime + sliding MIN/MAX preserves kTime.
+  {
+    const Schema wsc(
+        "w", {Column("p", ValueType::kTime), Column("tm", ValueType::kTime),
+              Column("ts", ValueType::kTimestamp),
+              Column("iv", ValueType::kInterval)});
+    const Value p0 = Value::TimeFromNanos(100);
+    const Value t0 = Value::TimeFromNanos(kTimeMinNanos);
+    const Value t1 = Value::TimeFromNanos(500);
+    const Value t2 = Value::TimeFromNanos(kTimeMaxNanos);
+    const Value ts0 = Value::Timestamp({-1, 0, 0});
+    const Value ts1 = Value::Timestamp({-1, 999'999'999, 0});
+    const Value ts2 = Value::Timestamp({0, 0, 0});
+    const Value iv0 = Value::Interval({-1, 0, 0});
+    const Value iv1 = Value::Interval({0, 1, 0});
+    const Value iv2 = Value::Interval({0, 1, 5});
+    std::vector<Row> wrows{
+        Row({p0, t2, ts1, iv2}),
+        Row({p0, t0, ts2, iv0}),
+        Row({p0, t1, ts0, iv1}),
+        Row({p0, Value(), Value(), Value()}),
+    };
+
+    WindowFunctionCallExpression slide;
+    slide.function = "MAX";
+    slide.args = {ColumnValueExp("tm")};
+    slide.partition_by = {ColumnValueExp("p")};
+    slide.order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp("tm"), .ascending = true}};
+    slide.has_frame = true;
+    slide.frame_unit = WindowFrameUnit::kRows;
+    slide.frame_start = {WindowFrameBoundType::kOffsetPreceding,
+                         ConstantValueExp(Value(int64_t{1}))};
+    slide.frame_end = {WindowFrameBoundType::kCurrentRow, nullptr};
+    std::vector<Value> slide_out;
+    ASSERT_SUCCESS(
+        ComputeOneWindow(ctx, slide, wrows, wsc, nullptr, ctes, &slide_out));
+    // Sorted order: NULL (row 3), t0 (row 1), t1 (row 2), t2 (row 0).
+    EXPECT_TRUE(slide_out[3].IsNull());
+    EXPECT_EQ(slide_out[1], t0);
+    EXPECT_EQ(slide_out[1].type, ValueType::kTime);
+    EXPECT_EQ(slide_out[2], t1);
+    EXPECT_EQ(slide_out[0], t2);
+
+    // Prefix MIN over kTimestamp and kInterval ordered by kTimestamp.
+    WindowFunctionCallExpression pfx;
+    pfx.function = "MIN";
+    pfx.args = {ColumnValueExp("iv")};
+    pfx.order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp("ts"), .ascending = true}};
+    std::vector<Value> pfx_out;
+    ASSERT_SUCCESS(
+        ComputeOneWindow(ctx, pfx, wrows, wsc, nullptr, ctes, &pfx_out));
+    // Sorted by ts: NULL (row 3), ts0 (row 2, iv1), ts1 (row 0, iv2), ts2 (row
+    // 1, iv0).
+    EXPECT_TRUE(pfx_out[3].IsNull());
+    EXPECT_EQ(pfx_out[2], iv1);
+    EXPECT_EQ(pfx_out[0], iv1);
+    EXPECT_EQ(pfx_out[1], iv0);
+  }
 }
 
 }  // namespace

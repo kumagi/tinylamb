@@ -208,7 +208,8 @@ struct WindowColTypeSummary {
 
   static bool IsComplexType(ValueType vt) {
     return vt == ValueType::kArray || vt == ValueType::kStruct ||
-           vt == ValueType::kNumeric || vt == ValueType::kBytes;
+           vt == ValueType::kNumeric || vt == ValueType::kBytes ||
+           vt == ValueType::kInterval;
   }
 
   void Observe(const Value& v) {

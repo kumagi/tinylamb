@@ -155,4 +155,28 @@ TEST(WorkTableIndexTest, CountersTrackInsertsAndDuplicates) {
   EXPECT_EQ(counters.duplicates.load() - duplicates_before, 2U);
 }
 
+TEST(WorkTableIndexTest, DeduplicatesNativeTemporalTypes) {
+  relational_detail::WorkTableIndex index;
+  const std::vector<Value> distinct_values{
+      Value(),
+      Value::Timestamp({-1, 0, 0}),
+      Value::Timestamp({-1, 999'999'999, 0}),
+      Value::Timestamp({0, 0, 0}),
+      Value::Datetime({-1, 0, 0}),
+      Value::Datetime({-1, 999'999'999, 0}),
+      Value::TimeFromNanos(kTimeMinNanos),
+      Value::TimeFromNanos(kTimeMaxNanos),
+      Value::Interval({-1, 2, -3}),
+      Value::Interval({0, 1, 0}),
+      Value("0-0 1 0:0:0").WithInterval(),
+  };
+
+  for (const Value& v : distinct_values) {
+    EXPECT_TRUE(index.Insert(MakeRow({v}))) << v.AsString();
+    EXPECT_FALSE(index.Insert(MakeRow({v}))) << v.AsString();
+  }
+
+  EXPECT_EQ(index.size(), distinct_values.size());
+}
+
 }  // namespace tinylamb

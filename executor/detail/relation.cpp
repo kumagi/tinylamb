@@ -684,7 +684,7 @@ bool ColumnTypeTracker::FinalizeColumns(
     const ValueType t = columns[i].Type();
     all_uniform &= !merged.saw_unsafe && t != ValueType::kNull &&
                    t != ValueType::kArray && t != ValueType::kStruct &&
-                   t != ValueType::kNumeric;
+                   t != ValueType::kNumeric && t != ValueType::kInterval;
   }
   return all_uniform;
 }

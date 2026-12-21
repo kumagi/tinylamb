@@ -527,6 +527,9 @@ optional<RangeBoundSpec> ParseRangeBound(const WindowFrameBound& bound,
     return std::nullopt;
   }
   const Value& off_val = *evaluated;
+  if (off_val.type == VT::kInterval) {
+    return check_interval(off_val.AsInterval());
+  }
   if (off_val.type == VT::kVarChar) {
     if (auto iv = IntervalValue::TryParse(off_val.value.varchar_value);
         iv.HasValue()) {
@@ -1921,12 +1924,14 @@ optional<size_t> ResolveSimpleColOffset(const Schema& schema,
 
 bool IsSignedIntOrDate(const Column& col) {
   return !col.IsUnsigned() &&
-         (col.Type() == VT::kInt64 || col.Type() == VT::kDate);
+         (col.Type() == VT::kInt64 || col.Type() == VT::kDate ||
+          col.Type() == VT::kTime);
 }
 
 bool IsDirectOrderValueType(ValueType vt) {
   return vt == VT::kNull || vt == VT::kInt64 || vt == VT::kDate ||
-         vt == VT::kDouble;
+         vt == VT::kDouble || vt == VT::kTime || vt == VT::kTimestamp ||
+         vt == VT::kDatetime || vt == VT::kInterval;
 }
 
 struct WindowLayoutProof {
@@ -2836,7 +2841,9 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
       return true;
     }
     if ((v.type != VT::kInt64 && v.type != VT::kDouble && v.type != VT::kDate &&
-         v.type != VT::kVarChar) ||
+         v.type != VT::kVarChar && v.type != VT::kTime &&
+         v.type != VT::kTimestamp && v.type != VT::kDatetime &&
+         v.type != VT::kInterval) ||
         (seen_type != VT::kNull && seen_type != v.type)) {
       return false;
     }
@@ -2845,7 +2852,8 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
       UpdateDoubleExtreme(is_min, has_best_dbl, best_dbl_nan, best_dbl,
                           v.value.double_value);
     } else if (best.IsNull() ||
-               (((seen_type == VT::kInt64 || seen_type == VT::kDate) &&
+               (((seen_type == VT::kInt64 || seen_type == VT::kDate ||
+                  seen_type == VT::kTime) &&
                  !v.IsUnsigned() && !best.IsUnsigned())
                     ? (is_min ? (v.value.int_value < best.value.int_value)
                               : (v.value.int_value > best.value.int_value))
@@ -2926,7 +2934,8 @@ StatusOr<bool> TryComputeSlidingFrame(
       const auto& v = at(k);
       if (is_cnt || v.IsNull()) continue;
       if (v.IsUnsigned() ||
-          (v.type != VT::kInt64 && !(is_ext && v.type == VT::kDate)) ||
+          (v.type != VT::kInt64 &&
+           !(is_ext && (v.type == VT::kDate || v.type == VT::kTime))) ||
           (type != VT::kNull && v.type != type))
         return false;
       type = v.type;
@@ -3122,6 +3131,8 @@ StatusOr<bool> TryComputeSlidingFrame(
           else
             result = type == VT::kDate
                          ? Value::DateFromDays(static_cast<int64_t>(acc.value))
+                     : type == VT::kTime
+                         ? Value::TimeFromNanos(static_cast<int64_t>(acc.value))
                          : Value(static_cast<int64_t>(acc.value));
         }
         return true;
