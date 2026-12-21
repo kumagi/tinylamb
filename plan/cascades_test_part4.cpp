@@ -6665,4 +6665,100 @@ TEST(CascadesTest, NativeTemporalFingerprintsRulesAndProperties) {
   EXPECT_TRUE(lm.Get(lj).logical_properties.IsUniqueOn({"l.id"}));
 }
 
+TEST(CascadesTest, OuterJoinAgainstUniqueSideDoesNotExceedPreservedRows) {
+  const Schema fact_sc(
+      "f", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema pk_sc(
+      "d", {Column("k", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+            Column("v", ValueType::kInt64)});
+  const Schema uq_sc(
+      "u", {Column("k", ValueType::kInt64, Constraint(Constraint::kUnique)),
+            Column("v", ValueType::kInt64)});
+  auto tf = std::make_shared<Table>(fact_sc, 1);
+  auto td = std::make_shared<Table>(pk_sc, 2);
+  auto tu = std::make_shared<Table>(uq_sc, 3);
+  auto st_f = std::make_shared<TableStatistics>(fact_sc);
+  st_f->Assign(4000,
+               {ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 30, {},
+                                          {}, {}, {}, 0.0, 0.0, 0.0, 8.0, 0,
+                                          false, true, false, 100),
+                ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 100, {},
+                                          {}, {}, {}, 0.0, 0.0, 0.0, 8.0)},
+               0, true);
+  auto st_d = std::make_shared<TableStatistics>(pk_sc);
+  st_d->Assign(
+      40,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 40, 0, 40, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true, false, 40),
+       ColumnStats::FromRawParts(ValueType::kInt64, 40, 0, 40, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0)},
+      0, true);
+  auto st_u = std::make_shared<TableStatistics>(uq_sc);
+  st_u->Assign(
+      40,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 30, 10, 30, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true, false, 40),
+       ColumnStats::FromRawParts(ValueType::kInt64, 40, 0, 40, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0)},
+      0, true);
+  const auto run_outer = [&](const std::string& ln, const Schema& lsc,
+                             const std::shared_ptr<Table>& lt,
+                             const std::shared_ptr<TableStatistics>& lst,
+                             const std::string& rn, const Schema& rsc,
+                             const std::shared_ptr<Table>& rt,
+                             const std::shared_ptr<TableStatistics>& rst,
+                             uint8_t join_type, Expression pred) {
+    Memo memo;
+    (void)memo.Build({ln, rn});
+    memo.SetTableSchemas({{ln, lsc}, {rn, rsc}});
+    const GroupId jg = memo.EnsureDerivedGroup({ln, rn}, "oj");
+    memo.AddExpression(
+        jg, LogicalExpression{
+                .operation = LogicalOperator::kOuterJoin,
+                .children = {memo.EnsureGroup({ln}), memo.EnsureGroup({rn})},
+                .predicate = std::move(pred),
+                .join_type = join_type});
+    RuleContext ctx;
+    ctx.tables = {{ln, lt}, {rn, rt}};
+    ctx.statistics = {{ln, lst}, {rn, rst}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(jg, PhysicalProperties{},
+                           DefaultImplementationRules(), ctx);
+  };
+  const Expression eq_fd = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("f", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("d", "k")));
+  const Expression eq_fd_res = BinaryExpressionExp(
+      eq_fd, BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("f", "v")),
+                          BinaryOperation::kLessThan,
+                          ColumnValueExp(ColumnName("d", "v"))));
+  const Expression eq_df = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("d", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("f", "k")));
+  const Expression ns_fu = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("f", "k")), BinaryOperation::kIsNotDistinctFrom,
+      ColumnValueExp(ColumnName("u", "k")));
+
+  const auto left_pk =
+      run_outer("f", fact_sc, tf, st_f, "d", pk_sc, td, st_d, 0, eq_fd);
+  const auto left_pk_res =
+      run_outer("f", fact_sc, tf, st_f, "d", pk_sc, td, st_d, 0, eq_fd_res);
+  const auto right_pk =
+      run_outer("d", pk_sc, td, st_d, "f", fact_sc, tf, st_f, 1, eq_df);
+  const auto full_pk =
+      run_outer("f", fact_sc, tf, st_f, "d", pk_sc, td, st_d, 2, eq_fd);
+  const auto left_ns_uq =
+      run_outer("f", fact_sc, tf, st_f, "u", uq_sc, tu, st_u, 0, ns_fu);
+
+  ASSERT_TRUE(left_pk && left_pk_res && right_pk && full_pk && left_ns_uq);
+  EXPECT_DOUBLE_EQ(left_pk->estimated_rows, 4000.0);
+  EXPECT_DOUBLE_EQ(left_pk_res->estimated_rows, 4000.0);
+  EXPECT_DOUBLE_EQ(right_pk->estimated_rows, 4000.0);
+  EXPECT_GE(full_pk->estimated_rows, 4000.0);
+  EXPECT_LE(full_pk->estimated_rows, 4040.0);
+  EXPECT_GT(left_ns_uq->estimated_rows, 4000.0);
+}
+
 }  // namespace tinylamb::cascades

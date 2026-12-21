@@ -2480,8 +2480,20 @@ JoinCardEstimate EstimateJoinOutput(JK kind, const BP& left, const BP& right,
   const size_t lr_sz = RowEstimate(left.estimated_rows);
   const size_t rr_sz = RowEstimate(right.estimated_rows);
   const size_t m_sz = RowEstimate(res.inner_full);
-  if (kind == JK::kSemi || kind == JK::kAnti || kind == JK::kNullAwareAnti ||
-      kind == JK::kLeftOuter || kind == JK::kFullOuter) {
+  if (kind == JK::kLeftOuter || kind == JK::kFullOuter) {
+    if (res.right_unique) {
+      // Each left row matches at most one right row (including with a residual;
+      // IsJoinSideUniqueOnEquiKeys already guards null-safe nullable keys and
+      // collation coarsening), so |L semi R| == |L join R|.
+      res.left_matched = std::min(lr_sz, m_sz);
+    } else if (const auto ls =
+                   EstimateSemiJoinRows(left, right, eqs, null_safe,
+                                        res.residual_fac, res.inner_full, memo);
+               ls.has_value()) {
+      res.left_matched = std::min(lr_sz, RoundRowEstimate(*ls));
+    }
+  } else if (kind == JK::kSemi || kind == JK::kAnti ||
+             kind == JK::kNullAwareAnti) {
     if (const auto ls =
             EstimateSemiJoinRows(left, right, eqs, null_safe, res.residual_fac,
                                  res.inner_full, memo);
@@ -2490,16 +2502,20 @@ JoinCardEstimate EstimateJoinOutput(JK kind, const BP& left, const BP& right,
     }
   }
   if (kind == JK::kRightOuter || kind == JK::kFullOuter) {
-    ColPairs swapped;
-    swapped.reserve(eqs.size());
-    for (const auto& [lk, rk] : eqs) {
-      swapped.emplace_back(rk, lk);
-    }
-    if (const auto rs =
-            EstimateSemiJoinRows(right, left, swapped, null_safe,
-                                 res.residual_fac, res.inner_full, memo);
-        rs.has_value()) {
-      res.right_matched = std::min(rr_sz, RoundRowEstimate(*rs));
+    if (res.left_unique) {
+      res.right_matched = std::min(rr_sz, m_sz);
+    } else {
+      ColPairs swapped;
+      swapped.reserve(eqs.size());
+      for (const auto& [lk, rk] : eqs) {
+        swapped.emplace_back(rk, lk);
+      }
+      if (const auto rs =
+              EstimateSemiJoinRows(right, left, swapped, null_safe,
+                                   res.residual_fac, res.inner_full, memo);
+          rs.has_value()) {
+        res.right_matched = std::min(rr_sz, RoundRowEstimate(*rs));
+      }
     }
   }
   const bool first_ns =
