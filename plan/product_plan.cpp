@@ -529,24 +529,8 @@ void ProductPlan::SetJoinNotes(std::vector<bool> key_null_safe,
     right_unique_on_keys_ = IndexKeysCovered(
         *right_idx_, right_tbl_->GetSchema(), right_cols_, &key_null_safe_);
   }
-  const plan_detail::JoinedStatsOptions opts{
-      .key_null_safe = &key_null_safe_,
-      .unmatched_left = unmatched_left_,
-      .unmatched_right = unmatched_right_,
-      .left_unique_on_keys = left_unique_on_keys_,
-      .right_unique_on_keys = right_unique_on_keys_,
-  };
-  if (right_src_ != nullptr) {
-    stats_ = plan_detail::JoinedStats(
-        left_src_->GetStats(), left_src_->GetSchema(), right_src_->GetStats(),
-        right_src_->GetSchema(), kind_, stats_.Rows(), left_cols_, right_cols_,
-        opts);
-  } else if (right_tbl_ != nullptr && right_ts_ != nullptr) {
-    stats_ =
-        plan_detail::JoinedStats(left_src_->GetStats(), left_src_->GetSchema(),
-                                 *right_ts_, right_tbl_->GetSchema(), kind_,
-                                 stats_.Rows(), left_cols_, right_cols_, opts);
-  }
+  std::scoped_lock lock(stats_mu_);
+  stats_.reset();
 }
 
 void ProductPlan::ApplyJoinCardinality(size_t out_rows,
@@ -573,6 +557,16 @@ void ProductPlan::ApplyJoinCardinality(size_t out_rows,
       out_rows = 0;
     }
   }
+  out_rows_ = out_rows;
+  use_cross_stats_ = false;
+  std::scoped_lock lock(stats_mu_);
+  stats_.reset();
+}
+
+TableStatistics ProductPlan::ComputeStats() const {
+  if (use_cross_stats_ && right_src_ != nullptr) {
+    return CrossStats(left_src_->GetStats(), right_src_->GetStats());
+  }
   const plan_detail::JoinedStatsOptions opts{
       .key_null_safe = key_null_safe_.empty() ? nullptr : &key_null_safe_,
       .unmatched_left = unmatched_left_,
@@ -581,16 +575,28 @@ void ProductPlan::ApplyJoinCardinality(size_t out_rows,
       .right_unique_on_keys = right_unique_on_keys_,
   };
   if (right_src_ != nullptr) {
-    stats_ = plan_detail::JoinedStats(
+    return plan_detail::JoinedStats(
         left_src_->GetStats(), left_src_->GetSchema(), right_src_->GetStats(),
-        right_src_->GetSchema(), kind_, out_rows, left_cols_, right_cols_,
+        right_src_->GetSchema(), kind_, out_rows_, left_cols_, right_cols_,
         opts);
-  } else if (right_tbl_ != nullptr && right_ts_ != nullptr) {
-    stats_ =
-        plan_detail::JoinedStats(left_src_->GetStats(), left_src_->GetSchema(),
-                                 *right_ts_, right_tbl_->GetSchema(), kind_,
-                                 out_rows, left_cols_, right_cols_, opts);
   }
+  if (right_tbl_ != nullptr && right_ts_ != nullptr) {
+    return plan_detail::JoinedStats(left_src_->GetStats(),
+                                    left_src_->GetSchema(), *right_ts_,
+                                    right_tbl_->GetSchema(), kind_, out_rows_,
+                                    left_cols_, right_cols_, opts);
+  }
+  TableStatistics empty(Schema("", {}));
+  empty.Assign(out_rows_, {}, /*layout_generation=*/0, false);
+  return empty;
+}
+
+const TableStatistics& ProductPlan::GetStats() const {
+  std::scoped_lock lock(stats_mu_);
+  if (!stats_.has_value()) {
+    stats_.emplace(ComputeStats());
+  }
+  return *stats_;
 }
 
 size_t EstimatedJoinRowCount(JoinKind kind, size_t left_rows, size_t right_rows,
@@ -680,32 +686,24 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
       kind_(kind),
       output_schema_(IsSemiOrAnti(kind_)
                          ? left_src_->GetSchema()
-                         : left_src_->GetSchema() + right_src_->GetSchema()),
-      stats_([&]() {
-        const size_t lr = left_src_->EmitRowCount();
-        const size_t rr = right_src_->EmitRowCount();
-        std::tie(unmatched_left_, unmatched_right_) =
-            DefaultUnmatchedRows(kind_, lr, rr, estimated_rows);
-        size_t out_rows = 0;
-        bool naa_zero = false;
-        if (kind_ == JoinKind::kNullAwareAnti && right_cols_.size() == 1) {
-          const int roff = right_src_->GetSchema().Offset(right_cols_[0]);
-          const TableStatistics& rst = right_src_->GetStats();
-          if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
-              rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
-            naa_zero = true;
-          }
-        }
-        if (!naa_zero) {
-          out_rows = EstimatedJoinRowCount(kind_, lr, rr, estimated_rows);
-        }
-        return plan_detail::JoinedStats(
-            left_src_->GetStats(), left_src_->GetSchema(),
-            right_src_->GetStats(), right_src_->GetSchema(), kind_, out_rows,
-            left_cols_, right_cols_,
-            {.unmatched_left = unmatched_left_,
-             .unmatched_right = unmatched_right_});
-      }()) {}
+                         : left_src_->GetSchema() + right_src_->GetSchema()) {
+  const size_t lr = left_src_->EmitRowCount();
+  const size_t rr = right_src_->EmitRowCount();
+  std::tie(unmatched_left_, unmatched_right_) =
+      DefaultUnmatchedRows(kind_, lr, rr, estimated_rows);
+  bool naa_zero = false;
+  if (kind_ == JoinKind::kNullAwareAnti && right_cols_.size() == 1) {
+    const int roff = right_src_->GetSchema().Offset(right_cols_[0]);
+    const TableStatistics& rst = right_src_->GetStats();
+    if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
+        rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
+      naa_zero = true;
+    }
+  }
+  out_rows_ =
+      naa_zero ? 0 : EstimatedJoinRowCount(kind_, lr, rr, estimated_rows);
+  unmeasured_rows_ = UnmeasuredRows();
+}
 
 ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
                          Cols right_cols, JoinKind kind, OptSize estimated_rows)
@@ -807,13 +805,8 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, const Table& right_tbl,
       right_unique_on_keys_(
           IndexKeysCovered(idx, right_tbl.GetSchema(), right_cols_)),
       output_schema_(std::move(declared_output)),
-      stats_(plan_detail::JoinedStats(
-          left_src_->GetStats(), left_src_->GetSchema(), *right_ts_,
-          right_tbl.GetSchema(), kind_,
-          EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                right_ts_->Rows(), estimated_rows),
-          left_cols_, right_cols_,
-          {.right_unique_on_keys = right_unique_on_keys_})) {
+      out_rows_(EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
+                                      right_ts_->Rows(), estimated_rows)) {
   DeriveLookupSeek();
 }
 
@@ -832,26 +825,23 @@ ProductPlan::ProductPlan(Plan left_src, Plan right_src, JoinKind kind,
       kind_(kind),
       output_schema_(IsSemiOrAnti(kind)
                          ? left_src_->GetSchema()
-                         : left_src_->GetSchema() + right_src_->GetSchema()),
-      stats_([&]() {
-        if (IsOuter(kind) || IsSemiOrAnti(kind) || kind == JoinKind::kMark ||
-            kind == JoinKind::kSingle || estimated_rows.has_value()) {
-          const size_t lr = left_src_->EmitRowCount();
-          const size_t rr = right_src_->EmitRowCount();
-          std::tie(unmatched_left_, unmatched_right_) =
-              DefaultUnmatchedRows(kind_, lr, rr, estimated_rows);
-          return plan_detail::JoinedStats(
-              left_src_->GetStats(), left_src_->GetSchema(),
-              right_src_->GetStats(), right_src_->GetSchema(), kind_,
-              EstimatedJoinRowCount(kind_, lr, rr, estimated_rows), {}, {},
-              {.unmatched_left = unmatched_left_,
-               .unmatched_right = unmatched_right_});
-        }
-        return CrossStats(left_src_->GetStats(), right_src_->GetStats());
-      }()) {}
+                         : left_src_->GetSchema() + right_src_->GetSchema()) {
+  const size_t lr = left_src_->EmitRowCount();
+  const size_t rr = right_src_->EmitRowCount();
+  if (IsOuter(kind) || IsSemiOrAnti(kind) || kind == JoinKind::kMark ||
+      kind == JoinKind::kSingle || estimated_rows.has_value()) {
+    std::tie(unmatched_left_, unmatched_right_) =
+        DefaultUnmatchedRows(kind_, lr, rr, estimated_rows);
+    out_rows_ = EstimatedJoinRowCount(kind_, lr, rr, estimated_rows);
+  } else {
+    use_cross_stats_ = true;
+    out_rows_ = SatMul(lr, rr);
+  }
+  unmeasured_rows_ = UnmeasuredRows();
+}
 
 const Schema& ProductPlan::GetSchema() const { return output_schema_; }
-size_t ProductPlan::EmitRowCount() const { return stats_.Rows(); }
+size_t ProductPlan::EmitRowCount() const { return out_rows_; }
 
 size_t ProductPlan::AccessRowCount() const {
   if (left_cols_.empty() && right_cols_.empty()) {
@@ -882,9 +872,16 @@ bool ProductPlan::HasExplicitBuildSide() const noexcept {
 // join of unmeasured inputs as a free, empty build. Compute it bottom-up so
 // comparing orientations never walks the candidate subtree again.
 size_t ProductPlan::UnmeasuredRows() const {
-  if (!right_src_ || !StatsUnmeasured(stats_) ||
-      (left_src_->EmitRowCount() && right_src_->EmitRowCount()))
+  if (!right_src_ || out_rows_ > 0 ||
+      (left_src_->EmitRowCount() && right_src_->EmitRowCount())) {
     return 0;
+  }
+  const bool l_unmeas = StatsUnmeasured(left_src_->GetStats());
+  const bool r_unmeas =
+      IsSemiOrAnti(kind_) ? true : StatsUnmeasured(right_src_->GetStats());
+  if (!l_unmeas || !r_unmeas) {
+    return 0;
+  }
   const size_t left = BuildRows(left_src_);
   if (IsSemiOrAnti(kind_)) return left;
   const size_t right = BuildRows(right_src_);

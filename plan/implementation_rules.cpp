@@ -2469,6 +2469,19 @@ JoinCardEstimate EstimateJoinOutput(JK kind, const BP& left, const BP& right,
                                     const Bools* null_safe, const RC* ctx,
                                     const Memo* memo) {
   JoinCardEstimate res;
+  if (kind == JK::kInner && !residual && ctx != nullptr &&
+      ctx->group_rows.has_value() && std::isfinite(*ctx->group_rows)) {
+    res.inner_equi_only = std::max(0.0, *ctx->group_rows);
+    res.inner_full = res.inner_equi_only;
+    res.out_rows = RowEstimate(res.inner_full);
+    if (!eqs.empty()) {
+      res.left_unique =
+          IsJoinSideUniqueOnEquiKeys(left, right, eqs, true, null_safe, memo);
+      res.right_unique =
+          IsJoinSideUniqueOnEquiKeys(right, left, eqs, false, null_safe, memo);
+    }
+    return res;
+  }
   res.inner_equi_only =
       JoinCardinality(left, right, eqs, nullptr, null_safe, ctx, memo);
   res.residual_fac = EstimateResidualSelectivity(left, right, residual);
@@ -3369,16 +3382,19 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       card_res.push_back(conj);
     }
   }
+  const bool need_equi_jce = !eq.equi.empty();
   const JoinCardEstimate jce =
-      EstimateJoinOutput(kind, left, right, eq.pairs, CombineOrNull(card_res),
-                         &eq.null_safe, &ctx, &memo);
+      need_equi_jce ? EstimateJoinOutput(kind, left, right, eq.pairs,
+                                         CombineOrNull(card_res), &eq.null_safe,
+                                         &ctx, &memo)
+                    : JoinCardEstimate{};
   const bool wrap_inner_res =
       residual && kind == JK::kInner && !ContainsVolatileCall(residual);
   // When WrapSel wraps `residual` above an inner ProductPlan, pass the
   // pre-residual (equi + pushed single-side) estimate into ProductPlan so
   // SelectionPlan::stats_ does not double-count `residual`.
   double pre_wrap_est = jce.inner_full;
-  if (wrap_inner_res) {
+  if (need_equi_jce && wrap_inner_res) {
     Exprs pushed_res;
     pushed_res.reserve(lpushed.size() + rpushed.size());
     for (const Expr& conj : lpushed) {

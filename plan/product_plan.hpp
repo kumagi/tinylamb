@@ -3,6 +3,7 @@
 #ifndef TINYLAMB_PRODUCT_PLAN_HPP
 #define TINYLAMB_PRODUCT_PLAN_HPP
 
+#include <mutex>
 #include <optional>
 
 #include "expression/expression.hpp"
@@ -69,9 +70,7 @@ class ProductPlan final : public PlanBase {
 
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const Schema& GetSchema() const override;
-  [[nodiscard]] const TableStatistics& GetStats() const override {
-    return stats_;
-  }
+  [[nodiscard]] const TableStatistics& GetStats() const override;
 
   [[nodiscard]] size_t AccessRowCount() const override;
   [[nodiscard]] size_t EmitRowCount() const override;
@@ -144,6 +143,7 @@ class ProductPlan final : public PlanBase {
   [[nodiscard]] std::string ToString() const override;
 
  private:
+  [[nodiscard]] TableStatistics ComputeStats() const;
   [[nodiscard]] size_t UnmeasuredRows() const;
   static size_t BuildRows(const Plan& side);
   void DeriveLookupSeek();
@@ -171,8 +171,11 @@ class ProductPlan final : public PlanBase {
   bool left_unique_on_keys_{false};
   bool right_unique_on_keys_{false};
   Schema output_schema_;
-  TableStatistics stats_;
-  size_t unmeasured_rows_{UnmeasuredRows()};
+  size_t out_rows_{0};
+  bool use_cross_stats_{false};
+  mutable std::mutex stats_mu_;
+  mutable std::optional<TableStatistics> stats_;
+  size_t unmeasured_rows_{0};
 };
 
 [[nodiscard]] size_t EstimatedJoinRowCount(
