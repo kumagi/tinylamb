@@ -14539,5 +14539,141 @@ TEST(PipelineP3bTest, SharedCteRefCountReleasesPayloadStrictlyOnKDone) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3bTest, SharedSnapshotScanBoundsQueueFallsBackAndDetaches) {
+  class MultiChunkSource final : public PipelineSource {
+   public:
+    MultiChunkSource(Schema schema, size_t num_chunks, size_t rows_per_chunk)
+        : schema_(std::move(schema)),
+          num_chunks_(num_chunks),
+          rows_per_chunk_(rows_per_chunk) {}
+    bool CanReset() const noexcept override { return true; }
+    Status Open(PipelineContext*) override {
+      cur_ = 0;
+      return Status::kSuccess;
+    }
+    Status Reset(PipelineContext* ctx) override { return Open(ctx); }
+    StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
+                             size_t) override {
+      out->Reset();
+      if (cur_ >= num_chunks_) return false;
+      out->Initialize(schema_, rows_per_chunk_);
+      for (size_t r = 0; r < rows_per_chunk_; ++r) {
+        out->Append(
+            Row({Value(static_cast<int64_t>((cur_ * rows_per_chunk_) + r))}));
+      }
+      ++cur_;
+      return true;
+    }
+    std::string Describe() const override { return "MultiChunk"; }
+
+   private:
+    Schema schema_;
+    size_t num_chunks_;
+    size_t rows_per_chunk_;
+    size_t cur_{0};
+  };
+
+  const Schema schema("s", {Column("x", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{2} << 20, size_t{64} << 10));
+  PipelineContext ctx(nullptr, std::move(grant));
+
+  // 1. Single-pass sharing across two readers with different max_rows.
+  {
+    auto up = std::make_shared<MultiChunkSource>(schema, 4, 8);
+    auto hub = std::make_shared<SharedSnapshotScanHub>(up, 2, size_t{256} << 10,
+                                                       &ctx.grant);
+    auto r0 = hub->CreateReader(0);
+    auto r1 = hub->CreateReader(1);
+    ASSERT_SUCCESS(r0->Open(&ctx));
+    ASSERT_SUCCESS(r1->Open(&ctx));
+    std::vector<int64_t> v0, v1;
+    DataChunk c0, c1;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, h0, r0->NextBatch(&ctx, &c0, 3));
+      if (!h0) break;
+      for (size_t i = 0; i < c0.Size(); ++i)
+        v0.push_back(c0.RowAt(i)[0].AsInt64());
+    }
+    EXPECT_GT(hub->QueuedBytes(), 0U);
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, h1, r1->NextBatch(&ctx, &c1, 10));
+      if (!h1) break;
+      for (size_t i = 0; i < c1.Size(); ++i)
+        v1.push_back(c1.RowAt(i)[0].AsInt64());
+    }
+    EXPECT_EQ(hub->UpstreamPullCount(), 4U);
+    EXPECT_EQ(hub->SoloFallbackCount(), 0U);
+    EXPECT_EQ(hub->QueuedBytes(), 0U);
+    EXPECT_EQ(v0.size(), 32U);
+    EXPECT_EQ(v0, v1);
+    r0.reset();
+    r1.reset();
+    hub.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 2. Bounded queue backpressure evicts lagging reader to solo-scan fallback.
+  {
+    auto up = std::make_shared<MultiChunkSource>(schema, 6, 32);
+    auto hub = std::make_shared<SharedSnapshotScanHub>(
+        up, 2, /*max_queue_bytes=*/64, &ctx.grant);
+    auto r0 = hub->CreateReader(0);
+    auto r1 = hub->CreateReader(1);
+    ASSERT_SUCCESS(r0->Open(&ctx));
+    std::vector<int64_t> v0, v1;
+    DataChunk out;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, h, r0->NextBatch(&ctx, &out, 64));
+      if (!h) break;
+      for (size_t i = 0; i < out.Size(); ++i)
+        v0.push_back(out.RowAt(i)[0].AsInt64());
+    }
+    r0.reset();
+    EXPECT_EQ(hub->SoloFallbackCount(), 1U);
+    EXPECT_EQ(hub->QueuedBytes(), 0U);
+    ASSERT_SUCCESS(r1->Open(&ctx));
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, h, r1->NextBatch(&ctx, &out, 64));
+      if (!h) break;
+      for (size_t i = 0; i < out.Size(); ++i)
+        v1.push_back(out.RowAt(i)[0].AsInt64());
+    }
+    r1.reset();
+    EXPECT_EQ(v0.size(), 192U);
+    EXPECT_EQ(v0, v1);
+    hub.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 3. Early detach (LIMIT) frees queued chunks without disrupting peer.
+  {
+    auto up = std::make_shared<MultiChunkSource>(schema, 4, 8);
+    auto hub = std::make_shared<SharedSnapshotScanHub>(up, 2, size_t{256} << 10,
+                                                       &ctx.grant);
+    auto r0 = hub->CreateReader(0);
+    auto r1 = hub->CreateReader(1);
+    ASSERT_SUCCESS(r0->Open(&ctx));
+    ASSERT_SUCCESS(r1->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_ASSERT_FAIL(bool, h0, r0->NextBatch(&ctx, &out, 8));
+    ASSERT_TRUE(h0);
+    r0.reset();
+    std::vector<int64_t> v1;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, h1, r1->NextBatch(&ctx, &out, 16));
+      if (!h1) break;
+      for (size_t i = 0; i < out.Size(); ++i)
+        v1.push_back(out.RowAt(i)[0].AsInt64());
+    }
+    r1.reset();
+    EXPECT_EQ(v1.size(), 32U);
+    EXPECT_EQ(hub->QueuedBytes(), 0U);
+    hub.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

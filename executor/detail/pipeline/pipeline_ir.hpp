@@ -7,8 +7,10 @@
 #include <atomic>
 #include <chrono>
 #include <concepts>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -718,6 +720,78 @@ struct LoweredStream {
   };
   using ScanOrigin = std::vector<std::vector<LeafRef>>;
   std::optional<ScanOrigin> scan_origin;
+};
+
+// R8d: Bounded-queue shared snapshot scan hub with QueryMemoryGrant accounting,
+// early reader detach, and solo-scan fallback for slow/evicted readers.
+class SharedSnapshotScanHub final
+    : public std::enable_shared_from_this<SharedSnapshotScanHub> {
+ public:
+  using SoloFactory = std::function<std::shared_ptr<PipelineSource>()>;
+
+  SharedSnapshotScanHub(std::shared_ptr<PipelineSource> upstream,
+                        size_t reader_count, size_t max_queue_bytes,
+                        QueryMemoryGrant* grant, SoloFactory solo_factory = {});
+  SharedSnapshotScanHub(const SharedSnapshotScanHub&) = delete;
+  SharedSnapshotScanHub& operator=(const SharedSnapshotScanHub&) = delete;
+  SharedSnapshotScanHub(SharedSnapshotScanHub&&) = delete;
+  SharedSnapshotScanHub& operator=(SharedSnapshotScanHub&&) = delete;
+  ~SharedSnapshotScanHub();
+
+  [[nodiscard]] std::shared_ptr<PipelineSource> CreateReader(size_t reader_id);
+  [[nodiscard]] size_t QueuedBytes() const noexcept;
+  [[nodiscard]] size_t SoloFallbackCount() const noexcept;
+  [[nodiscard]] size_t UpstreamPullCount() const noexcept;
+
+ private:
+  class ReaderSource;
+  struct QueuedChunk {
+    uint64_t seq{0};
+    DataChunk chunk;
+    size_t bytes{0};
+  };
+  struct ReaderState {
+    uint64_t next_seq{0};
+    bool opened{false};
+    bool detached{false};
+    bool solo_pending{false};
+    bool solo_active{false};
+    bool solo_uses_upstream{false};
+    std::shared_ptr<PipelineSource> solo_src;
+  };
+
+  void TrimQueueLocked() noexcept;
+  [[nodiscard]] size_t ActiveSharedCountLocked() const noexcept;
+  [[nodiscard]] size_t OtherSharedCountLocked(size_t self_id) const noexcept;
+  [[nodiscard]] bool EvictLaggingReaderLocked(size_t self_id,
+                                              uint64_t min_seq_needed) noexcept;
+  [[nodiscard]] Status ActivateSoloLocked(size_t reader_id,
+                                          PipelineContext* ctx,
+                                          std::unique_lock<std::mutex>& lock);
+  Status OpenReader(size_t reader_id, PipelineContext* ctx);
+  StatusOr<bool> NextChunk(size_t reader_id, PipelineContext* ctx,
+                           DataChunk* out);
+  void DetachReader(size_t reader_id) noexcept;
+
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::shared_ptr<PipelineSource> upstream_;
+  SoloFactory solo_factory_;
+  size_t max_queue_bytes_{0};
+  QueryMemoryGrant::LocalBatchCache grant_cache_;
+  std::deque<QueuedChunk> queue_;
+  size_t queue_bytes_{0};
+  uint64_t base_seq_{0};
+  uint64_t next_seq_{0};
+  bool upstream_opened_{false};
+  bool upstream_in_use_{false};
+  bool upstream_solo_busy_{false};
+  bool upstream_eof_{false};
+  bool pulling_{false};
+  Status upstream_status_{Status::kSuccess};
+  size_t upstream_pulls_{0};
+  size_t solo_fallbacks_{0};
+  std::vector<ReaderState> readers_;
 };
 
 struct PipelineGraph {

@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <list>
 #include <mutex>
 #include <new>
@@ -16,6 +17,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
+#include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
@@ -2281,6 +2283,38 @@ Status PipelineExecutor::Initialize() {
     }
   }
 
+  // R8d: Share any duplicate top-level PipelineSource across sibling stages
+  // via a bounded QueryMemoryGrant-billed SharedSnapshotScanHub with solo-scan
+  // fallback so concurrent/sequential readers never race or buffer unboundedly.
+  {
+    std::map<PipelineSource*, std::vector<size_t>> shared_sources;
+    for (size_t i = 0; i < stages_.size(); ++i) {
+      auto* src = stages_[i].source.get();
+      if (src == nullptr || dynamic_cast<OocSharedCteSource*>(src) != nullptr ||
+          dynamic_cast<DeferredPipelineSource*>(src) != nullptr ||
+          dynamic_cast<OocAdaptiveHashProbeSource*>(src) != nullptr) {
+        continue;
+      }
+      shared_sources[src].push_back(i);
+    }
+    for (const auto& [raw_src, stage_ids] : shared_sources) {
+      if (stage_ids.size() < 2) continue;
+      constexpr size_t kMaxSharedScanQueueBytes = size_t{256} << 10;
+      const size_t op_budget = ctx_->OperatorBudgetBytes();
+      const size_t max_queue_bytes =
+          op_budget > 0
+              ? std::min(kMaxSharedScanQueueBytes,
+                         std::max<size_t>(size_t{4} << 10, op_budget / 4))
+              : kMaxSharedScanQueueBytes;
+      auto hub = std::make_shared<SharedSnapshotScanHub>(
+          stages_[stage_ids[0]].source, stage_ids.size(), max_queue_bytes,
+          &ctx_->grant);
+      for (size_t r = 0; r < stage_ids.size(); ++r) {
+        stages_[stage_ids[r]].source = hub->CreateReader(r);
+      }
+    }
+  }
+
   const size_t min_dop_bytes = size_t{64} << 10;
   ctx_->permitted_dop = QueryMemoryGrant::ComputeEffectiveDop(
       graph_.requested_dop, ctx_->OperatorBudgetBytes(), min_dop_bytes);
@@ -3101,6 +3135,404 @@ void PackRowSpanToDataChunk(const Schema& output_schema, std::span<Row> slice,
     }
   }
   out->CommitBatchAppend(count);
+}
+
+class SharedSnapshotScanHub::ReaderSource final : public PipelineSource {
+ public:
+  ReaderSource(std::shared_ptr<SharedSnapshotScanHub> hub, size_t reader_id)
+      : hub_(std::move(hub)), reader_id_(reader_id) {}
+  ~ReaderSource() override {
+    if (hub_ != nullptr) {
+      hub_->DetachReader(reader_id_);
+    }
+  }
+
+  [[nodiscard]] bool CanReset() const noexcept override { return true; }
+  Status Open(PipelineContext* ctx) override {
+    leftover_.Reset();
+    leftover_off_ = 0;
+    return hub_ != nullptr ? hub_->OpenReader(reader_id_, ctx)
+                           : Status::kSuccess;
+  }
+  Status Reset(PipelineContext* ctx) override { return Open(ctx); }
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
+                           size_t max_rows) override {
+    out->Reset();
+    if (max_rows == 0 || hub_ == nullptr) {
+      return false;
+    }
+    if (leftover_off_ >= leftover_.Size()) {
+      leftover_.Reset();
+      leftover_off_ = 0;
+      ASSIGN_OR_RETURN(bool, got, hub_->NextChunk(reader_id_, ctx, &leftover_));
+      if (!got || leftover_.Empty()) {
+        leftover_.Reset();
+        return false;
+      }
+    }
+    const size_t total = leftover_.Size();
+    if (leftover_off_ == 0 && total <= max_rows) {
+      *out = std::move(leftover_);
+      leftover_.Reset();
+      leftover_off_ = 0;
+      return true;
+    }
+    const size_t end = std::min(total, leftover_off_ + max_rows);
+    std::vector<uint32_t> sel;
+    sel.reserve(end - leftover_off_);
+    for (size_t i = leftover_off_; i < end; ++i) {
+      sel.push_back(static_cast<uint32_t>(leftover_.MapRowIndex(i)));
+    }
+    *out = leftover_;
+    out->SetSelection(sel);
+    if (end >= total) {
+      leftover_.Reset();
+      leftover_off_ = 0;
+    } else {
+      leftover_off_ = end;
+    }
+    return true;
+  }
+  [[nodiscard]] std::string Describe() const override {
+    return "SharedSnapshotScan";
+  }
+
+ private:
+  std::shared_ptr<SharedSnapshotScanHub> hub_;
+  size_t reader_id_{0};
+  DataChunk leftover_;
+  size_t leftover_off_{0};
+};
+
+SharedSnapshotScanHub::SharedSnapshotScanHub(
+    std::shared_ptr<PipelineSource> upstream, size_t reader_count,
+    size_t max_queue_bytes, QueryMemoryGrant* grant, SoloFactory solo_factory)
+    : upstream_(std::move(upstream)),
+      solo_factory_(std::move(solo_factory)),
+      max_queue_bytes_(max_queue_bytes),
+      grant_cache_(grant, /*refill_bytes=*/0),
+      readers_(reader_count) {}
+
+SharedSnapshotScanHub::~SharedSnapshotScanHub() {
+  std::scoped_lock lock(mu_);
+  queue_.clear();
+  queue_bytes_ = 0;
+  grant_cache_.ReleaseAll();
+}
+
+std::shared_ptr<PipelineSource> SharedSnapshotScanHub::CreateReader(
+    size_t reader_id) {
+  return std::make_shared<ReaderSource>(shared_from_this(), reader_id);
+}
+
+size_t SharedSnapshotScanHub::QueuedBytes() const noexcept {
+  std::scoped_lock lock(mu_);
+  return queue_bytes_;
+}
+
+size_t SharedSnapshotScanHub::SoloFallbackCount() const noexcept {
+  std::scoped_lock lock(mu_);
+  return solo_fallbacks_;
+}
+
+size_t SharedSnapshotScanHub::UpstreamPullCount() const noexcept {
+  std::scoped_lock lock(mu_);
+  return upstream_pulls_;
+}
+
+size_t SharedSnapshotScanHub::ActiveSharedCountLocked() const noexcept {
+  size_t count = 0;
+  for (const ReaderState& r : readers_) {
+    if (!r.detached && !r.solo_pending && !r.solo_active) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+size_t SharedSnapshotScanHub::OtherSharedCountLocked(
+    size_t self_id) const noexcept {
+  size_t count = 0;
+  for (size_t i = 0; i < readers_.size(); ++i) {
+    if (i == self_id) continue;
+    const ReaderState& r = readers_[i];
+    if (!r.detached && !r.solo_pending && !r.solo_active) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void SharedSnapshotScanHub::TrimQueueLocked() noexcept {
+  bool any_shared = false;
+  uint64_t min_seq = std::numeric_limits<uint64_t>::max();
+  for (const ReaderState& r : readers_) {
+    if (!r.detached && !r.solo_pending && !r.solo_active) {
+      any_shared = true;
+      min_seq = std::min(min_seq, r.next_seq);
+    }
+  }
+  if (!any_shared) {
+    while (!queue_.empty()) {
+      const size_t bytes = queue_.front().bytes;
+      queue_bytes_ -= std::min(queue_bytes_, bytes);
+      grant_cache_.Release(bytes);
+      queue_.pop_front();
+    }
+    base_seq_ = next_seq_;
+    return;
+  }
+  while (!queue_.empty() && queue_.front().seq < min_seq) {
+    const size_t bytes = queue_.front().bytes;
+    queue_bytes_ -= std::min(queue_bytes_, bytes);
+    grant_cache_.Release(bytes);
+    queue_.pop_front();
+  }
+  base_seq_ = queue_.empty() ? next_seq_ : queue_.front().seq;
+}
+
+bool SharedSnapshotScanHub::EvictLaggingReaderLocked(
+    size_t self_id, uint64_t min_seq_needed) noexcept {
+  if (!solo_factory_ && (upstream_ == nullptr || !upstream_->CanReset())) {
+    return false;
+  }
+  size_t victim = readers_.size();
+  uint64_t oldest_seq = min_seq_needed;
+  for (size_t i = 0; i < readers_.size(); ++i) {
+    if (i == self_id) continue;
+    const ReaderState& r = readers_[i];
+    if (r.detached || r.solo_pending || r.solo_active) continue;
+    if (r.next_seq < oldest_seq ||
+        (victim == readers_.size() && r.next_seq == oldest_seq)) {
+      victim = i;
+      oldest_seq = r.next_seq;
+    }
+  }
+  if (victim == readers_.size()) {
+    return false;
+  }
+  readers_[victim].solo_pending = true;
+  readers_[victim].detached = true;
+  ++solo_fallbacks_;
+  TrimQueueLocked();
+  cv_.notify_all();
+  return true;
+}
+
+Status SharedSnapshotScanHub::ActivateSoloLocked(
+    size_t reader_id, PipelineContext* ctx,
+    std::unique_lock<std::mutex>& lock) {
+  ReaderState& r = readers_[reader_id];
+  if (r.solo_active && r.solo_src != nullptr) {
+    return Status::kSuccess;
+  }
+  std::shared_ptr<PipelineSource> solo;
+  bool uses_upstream = false;
+  if (solo_factory_) {
+    const SoloFactory factory = solo_factory_;
+    lock.unlock();
+    solo = factory();
+    if (solo != nullptr) {
+      const Status st = solo->Open(ctx);
+      lock.lock();
+      if (!st.ok()) return st;
+    } else {
+      lock.lock();
+      return StatusError(StatusCode::kRuntimeError,
+                         "SharedSnapshotScan solo factory returned null");
+    }
+  } else if (upstream_ != nullptr && upstream_->CanReset() &&
+             ActiveSharedCountLocked() == 0 && !pulling_ &&
+             !upstream_solo_busy_) {
+    upstream_solo_busy_ = true;
+    uses_upstream = true;
+    std::shared_ptr<PipelineSource> up = upstream_;
+    lock.unlock();
+    const Status st = up->Reset(ctx);
+    lock.lock();
+    if (!st.ok()) {
+      upstream_solo_busy_ = false;
+      return st;
+    }
+    solo = std::move(up);
+  } else {
+    return StatusError(
+        StatusCode::kMemoryLimitExceeded,
+        "SharedSnapshotScan solo fallback unavailable while upstream is busy");
+  }
+  r.solo_pending = false;
+  r.solo_active = true;
+  r.detached = false;
+  r.solo_uses_upstream = uses_upstream;
+  r.solo_src = std::move(solo);
+  return Status::kSuccess;
+}
+
+Status SharedSnapshotScanHub::OpenReader(size_t reader_id,
+                                         PipelineContext* ctx) {
+  if (reader_id >= readers_.size()) {
+    return Status::kInvalidArgument;
+  }
+  std::unique_lock<std::mutex> lock(mu_);
+  ReaderState& r = readers_[reader_id];
+  if (r.solo_active && r.solo_src != nullptr) {
+    std::shared_ptr<PipelineSource> solo = r.solo_src;
+    lock.unlock();
+    return solo->Reset(ctx);
+  }
+  if (r.solo_pending || base_seq_ > 0) {
+    if (!r.solo_pending) {
+      r.solo_pending = true;
+      r.detached = true;
+      ++solo_fallbacks_;
+    }
+    TrimQueueLocked();
+    return ActivateSoloLocked(reader_id, ctx, lock);
+  }
+  r.opened = true;
+  r.detached = false;
+  r.next_seq = 0;
+  return Status::kSuccess;
+}
+
+StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
+                                                PipelineContext* ctx,
+                                                DataChunk* out) {
+  out->Reset();
+  if (reader_id >= readers_.size()) {
+    return Status::kInvalidArgument;
+  }
+  std::unique_lock<std::mutex> lock(mu_);
+  for (;;) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    ReaderState& r = readers_[reader_id];
+    if (r.solo_active && r.solo_src != nullptr) {
+      std::shared_ptr<PipelineSource> solo = r.solo_src;
+      lock.unlock();
+      return solo->NextBatch(ctx, out, kDefaultVectorSize);
+    }
+    if (r.solo_pending) {
+      RETURN_IF_FAIL(ActivateSoloLocked(reader_id, ctx, lock));
+      continue;
+    }
+    if (r.detached) {
+      return false;
+    }
+    if (r.next_seq >= base_seq_ && r.next_seq < next_seq_) {
+      *out = queue_[static_cast<size_t>(r.next_seq - base_seq_)].chunk;
+      ++r.next_seq;
+      TrimQueueLocked();
+      cv_.notify_all();
+      return true;
+    }
+    if (!upstream_status_.ok()) {
+      return upstream_status_;
+    }
+    if (upstream_eof_) {
+      r.detached = true;
+      TrimQueueLocked();
+      cv_.notify_all();
+      return false;
+    }
+    if (pulling_) {
+      cv_.wait(lock);
+      continue;
+    }
+    pulling_ = true;
+    upstream_in_use_ = true;
+    const bool need_open = !upstream_opened_;
+    std::shared_ptr<PipelineSource> up = upstream_;
+    lock.unlock();
+    Status open_st = Status::kSuccess;
+    DataChunk pulled;
+    StatusOr<bool> got = false;
+    if (up == nullptr) {
+      got = false;
+    } else {
+      if (need_open) {
+        open_st = up->Open(ctx);
+      }
+      if (open_st.ok()) {
+        got = up->NextBatch(ctx, &pulled, kDefaultVectorSize);
+      }
+    }
+    lock.lock();
+    pulling_ = false;
+    if (!open_st.ok()) {
+      upstream_status_ = open_st;
+      upstream_in_use_ = false;
+      cv_.notify_all();
+      return open_st;
+    }
+    if (need_open) {
+      upstream_opened_ = true;
+    }
+    if (!got.HasValue()) {
+      upstream_status_ = got.GetStatus();
+      upstream_in_use_ = false;
+      cv_.notify_all();
+      return got.GetStatus();
+    }
+    if (!got.Value() || pulled.Empty()) {
+      upstream_eof_ = true;
+      upstream_in_use_ = false;
+      readers_[reader_id].detached = true;
+      TrimQueueLocked();
+      cv_.notify_all();
+      return false;
+    }
+    ++upstream_pulls_;
+    const size_t bytes = EstimateChunkMemoryBytes(pulled);
+    const uint64_t chunk_seq = next_seq_;
+    while (OtherSharedCountLocked(reader_id) > 0) {
+      const bool fits_cap =
+          max_queue_bytes_ == 0 ||
+          !WillAddExceed(queue_bytes_, bytes, max_queue_bytes_);
+      if (fits_cap && grant_cache_.Reserve(bytes)) {
+        queue_.push_back({chunk_seq, pulled, bytes});
+        queue_bytes_ += bytes;
+        next_seq_ = chunk_seq + 1;
+        *out = std::move(pulled);
+        readers_[reader_id].next_seq = chunk_seq + 1;
+        TrimQueueLocked();
+        cv_.notify_all();
+        return true;
+      }
+      if (!EvictLaggingReaderLocked(reader_id, chunk_seq)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "SharedSnapshotScan queue exceeded memory grant");
+      }
+    }
+    // No other active shared reader needs buffering: hand chunk straight out.
+    next_seq_ = chunk_seq + 1;
+    base_seq_ = next_seq_;
+    readers_[reader_id].next_seq = chunk_seq + 1;
+    *out = std::move(pulled);
+    cv_.notify_all();
+    return true;
+  }
+}
+
+void SharedSnapshotScanHub::DetachReader(size_t reader_id) noexcept {
+  if (reader_id >= readers_.size()) {
+    return;
+  }
+  std::scoped_lock lock(mu_);
+  ReaderState& r = readers_[reader_id];
+  if (r.solo_uses_upstream) {
+    upstream_solo_busy_ = false;
+    r.solo_uses_upstream = false;
+  }
+  r.solo_src.reset();
+  r.solo_active = false;
+  if (!r.solo_pending) {
+    r.detached = true;
+  }
+  TrimQueueLocked();
+  if (ActiveSharedCountLocked() == 0 && !pulling_) {
+    upstream_in_use_ = false;
+  }
+  cv_.notify_all();
 }
 
 }  // namespace tinylamb
