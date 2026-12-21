@@ -2041,6 +2041,10 @@ TEST(DifferentialTest, NumericArithmeticComparisonCastAndBoundaries) {
                                       BinaryOperation::kGreaterThan,
                                       ConstantValueExp(Value(int64_t{0}))),
                   ColumnValueExp("a"), ColumnValueExp("b")})},
+      {"div/num-int",
+       FunctionCallExp("div", {ColumnValueExp("a"), ColumnValueExp("i")})},
+      {"div/int-num",
+       FunctionCallExp("div", {ColumnValueExp("i"), ColumnValueExp("a")})},
       {"safe_divide/num-num",
        FunctionCallExp("safe_divide",
                        {ColumnValueExp("a"), ColumnValueExp("b")})},
@@ -2057,6 +2061,9 @@ TEST(DifferentialTest, NumericArithmeticComparisonCastAndBoundaries) {
   rewriter.set_schema(&schema);
   DifferentialTally tally;
   for (const auto& [name, expr] : cases) {
+    SCOPED_TRACE(name);
+    if (expr->Type() == TypeTag::kFunctionCallExp)
+      CheckScalarStage(expr, schema, rows);
     const Expression rewritten = rewriter.Rewrite(expr);
     const auto bytecode = BytecodeCompiler::Compile(expr, schema);
     for (const Row& row : rows) {

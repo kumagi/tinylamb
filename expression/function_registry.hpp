@@ -509,7 +509,7 @@ inline constexpr auto kBuiltinScalarFunctions = std::to_array<
     {"datetime_sub", ScalarFunctionId::kDatetimeSub},
     {"datetime_trunc", ScalarFunctionId::kDatetimeTrunc},
     {"degrees", ScalarFunctionId::kDegrees, ScalarResultKind::kDouble},
-    {"div", ScalarFunctionId::kDiv, ScalarResultKind::kBigInt},
+    {"div", ScalarFunctionId::kDiv, ScalarResultKind::kCustom},
     {"edit_distance", ScalarFunctionId::kEditDistance,
      ScalarResultKind::kBigInt},
     {"element", ScalarFunctionId::kElement},

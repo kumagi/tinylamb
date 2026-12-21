@@ -612,6 +612,8 @@ EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立�
 
 通常評価と LLVM は [EvaluateLambNumeric](../../expression/lamb_numeric.hpp) を介して AST の演算を使う。符号反転、NULL 判定、ABS・SIGN・CEIL・CEILING・FLOOR、四則と比較、DISTINCT 判定、DOUBLE を含まない剰余、INT64・DOUBLE と NUMERIC 間の CAST・SAFE_CAST を扱う。`NULLIF` は左右を順に評価し、等価比較が真のときだけ結果を NULL に置き換える。左辺を返す場合は型、係数、小数桁を保持する。CASE・IF・COALESCE・IFNULL・IFERROR の整数の枝は、結果が NUMERIC なら `kPromoteNumeric` で小数桁 0 に昇格する。明示的な CAST AS NUMERIC は既定の小数桁 9 を使う。`NUMERIC(p)` は小数桁 0、`NUMERIC(p,s)` は指定の小数桁を使う。型名の別名と BIGNUMERIC の実効精度は AST と同じ [ResolveNumericCast](../../expression/cast_expression.cpp) で解決する。`kCast` と `kSafeCast` の NUMERIC 宛ての rhs は [精度と小数桁](../../expression/numeric_cast.hpp) を表す即値で、既定値は 0 とする。命令検証で範囲外・非正準の値を拒否し、JIT キャッシュキーに即値を含める。結果が DOUBLE のときは NUMERIC の枝を DOUBLE に変換する。変換は各枝の評価後に置き、元の短絡条件と子のエラーを保つ。圧縮列からの NUMERIC 直接入力は未対応。
 
+NUMERIC の組込み呼出しは命令の引数個数に従い、左右どちらに NUMERIC があっても同じ評価器へ元の順で値を渡す。ROUND・TRUNC・TRUNCATE の桁数は INT64。DIV・MOD・GREATEST・LEAST は NUMERIC と INT64 の混在でも NUMERIC を返す。SAFE_ADD・SAFE_SUBTRACT・SAFE_MULTIPLY・SAFE_DIVIDE は相手が DOUBLE のときだけ DOUBLE を返す。SAFE_NEGATE、IS_INF、IS_NAN も AST の判定を共有する。SAFE 関数の引数評価中の失敗は呼出し元に伝え、IFERROR の回復範囲を維持する。
+
 複数出力の DAG は同じ行の NUMERIC の入力、中間値、結果を共有できる。実行器は統合後の DAG からアリーナの要否を判定する。[BorrowsOutput](../../expression/lamb_scalar.hpp) は出力 ID をすべて確認する。最後の命令が固定幅でも、一つでも NUMERIC・STRING・BYTES の出力があればバッチ全体で参照を保持する。全出力が INT64・DOUBLE・DATE なら、次の行で一時領域を再利用できる。別のフィルタの束縛には NUMERIC の参照を渡さない。
 
 [グループなしの集約](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) は、列が所有する Value または `ChildBatch` のアリーナが保持する Numeric128 を参照する。通常評価の複数出力でも、一時領域から独立した結果用アリーナに保存する。入力が NULL なら参照を読まない。SUM・AVG・MIN・MAX は選択順に既存の集約状態を更新し、COUNT は NULL ビットから数える。すべての消費先が処理を終えるまでアリーナを保持し、チャンクをまたいで参照を残さない。グループ付きの NUMERIC 集約は汎用の集約状態を使う。

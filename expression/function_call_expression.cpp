@@ -5170,13 +5170,8 @@ ValOr ExecuteFixedBuiltin(SF id, std::span<const Value> args) {
 
 ValOr ExecuteMathBuiltin(SF id, std::span<const Value> args) {
   if (args.empty() || args.size() > 2) return Status::kInvalidArgument;
-  if (args.size() == 1 && IsNum(args.front()) &&
-      In(id, SF::kAbs, SF::kSign, SF::kFloor, SF::kCeil, SF::kCeiling)) {
-    bool found = false;
-    return EvalFixedMathTable({}, args, id, &found);
-  }
   for (const auto& arg : args) {
-    if (arg.IsUnsigned() || !(arg.IsNull() || IsInt(arg) || IsDbl(arg)))
+    if (arg.IsUnsigned() || !(arg.IsNull() || IsNumeric(arg)))
       return Status::kInvalidArgument;
   }
   if (id == SF::kGreatest || id == SF::kLeast)
@@ -5832,6 +5827,17 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
   if (const auto sk = ScalarFunctionStaticResult(id);
       sk != ScalarResultKind::kCustom) {
     return {kKindTag[ToSz(sk)]};
+  }
+  if (id == SF::kDiv) {
+    // EvalFixedMathTable returns the exact integer quotient as NUMERIC
+    // for a decimal paired with a decimal or an integer.
+    if (a.size() == 2) {
+      const auto l = try_t(a[0]).GetType(), r = try_t(a[1]).GetType();
+      if ((l == TT::kNumeric || r == TT::kNumeric) && l != TT::kDouble &&
+          r != TT::kDouble)
+        return {TT::kNumeric};
+    }
+    return {TT::kBigInt};
   }
   if (In(id, SF::kAbs, SF::kSign, SF::kRound, SF::kTrunc, SF::kTruncate,
          SF::kCeil, SF::kCeiling, SF::kFloor, SF::kSafeNegate)) {

@@ -598,6 +598,24 @@ TEST(FunctionCallAstTest, ByteStringProducersKeepTheirBranchType) {
   }
 }
 
+TEST(FunctionCallAstTest, DivInfersExactQuotient) {
+  Schema schema;
+  const auto n = ConstantValueExp(Value::Numeric(Numeric128::FromInt64(7, 2)));
+  const auto i = ConstantValueExp(Value(2));
+  const auto d = ConstantValueExp(Value(1.5));
+
+  for (const auto& expr :
+       {FunctionCallExp("div", {n, i}), FunctionCallExp("div", {i, n}),
+        FunctionCallExp("div", {n, n})}) {
+    EXPECT_EQ(expr->ResultType(schema).GetType(), TypeTag::kNumeric);
+    EXPECT_EQ(expr->ResultType(schema, schema).GetType(), TypeTag::kNumeric);
+    EXPECT_TRUE(expr->Evaluate(Row{}, schema).IsNumeric());
+  }
+  for (const auto& rhs : {i, d})
+    EXPECT_EQ(FunctionCallExp("div", {i, rhs})->ResultType(schema).GetType(),
+              TypeTag::kBigInt);
+}
+
 TEST(FunctionCallAstTest, ResultTypeMixedNumeric) {
   Schema dummy_schema;
   Expression safe_add_int = FunctionCallExp(

@@ -499,11 +499,31 @@ struct LambScalar {
       return input;
     }
     if (third) return {};
-    if (input == ValueType::kNumeric) {
+    if (input == ValueType::kNumeric || second == ValueType::kNumeric) {
       using enum ScalarFunctionId;
-      if (!second && (builtin == kAbs || builtin == kSign || builtin == kCeil ||
-                      builtin == kCeiling || builtin == kFloor))
-        return input;
+      if (!second) {
+        if (builtin == kIsInf || builtin == kIsNan) return ValueType::kInt64;
+        if (builtin == kAbs || builtin == kSign || builtin == kCeil ||
+            builtin == kCeiling || builtin == kFloor ||
+            builtin == kSafeNegate || builtin == kGreatest || builtin == kLeast)
+          return ValueType::kNumeric;
+      }
+      if (input == ValueType::kNumeric &&
+          (!second || *second == ValueType::kInt64) &&
+          (builtin == kRound || builtin == kTrunc || builtin == kTruncate))
+        return ValueType::kNumeric;
+      if (!second) return {};
+      const auto other = input == ValueType::kNumeric ? *second : input;
+      if (builtin == kSafeAdd || builtin == kSafeSubtract ||
+          builtin == kSafeMultiply || builtin == kSafeDivide) {
+        if (other == ValueType::kDouble) return ValueType::kDouble;
+        if (other == ValueType::kNumeric || other == ValueType::kInt64)
+          return ValueType::kNumeric;
+      }
+      if ((other == ValueType::kNumeric || other == ValueType::kInt64) &&
+          (builtin == kMod || builtin == kDiv || builtin == kGreatest ||
+           builtin == kLeast))
+        return ValueType::kNumeric;
       return {};
     }
     if (input == ValueType::kDate) {

@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXPRESSION_LAMB_NUMERIC_HPP
 #define TINYLAMB_EXPRESSION_LAMB_NUMERIC_HPP
 
+#include <array>
 #include <bit>
 #include <cstdint>
 
@@ -34,6 +35,8 @@ inline StatusOr<Value> EvaluateLambNumeric(const LambScalar::Inst& inst,
     case kBinary:
       return TryEvaluateBinary(inst.op, lhs, rhs);
     case kCallBuiltin:
+      if (inst.arity == 2)
+        return ExecuteFixedBuiltin(inst.builtin, std::array{lhs, rhs});
       return ExecuteFixedBuiltin(inst.builtin, {&lhs, 1});
     case kPromoteNumeric:
       // Conditional expressions preserve the exact integer at scale zero.

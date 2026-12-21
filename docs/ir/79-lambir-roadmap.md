@@ -139,7 +139,7 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 **W2.2 の固定幅結果**。文字列入力専用の LLVM 呼出しを統合し、[最大 3 引数と型情報](73-execution-contract.md) を渡す。DATE_DIFF、DATE_TRUNC、NEXT_DAY、2 引数の LAST_DAY の評価で AST の日付処理を共有する。
 
-**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。117 ID の 259 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 162 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
+**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。117 ID の 302 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 162 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
 **W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、NULLIF、エラー回復を含む。精度・小数桁を指定した CAST・SAFE_CAST、文字列からの変換、NUMERIC の再スケールを通常評価と LLVM に接続した。[NUMERIC を含む複数出力](../../executor/high_ir_test.cpp) から、射影と [グループなしの SUM・AVG・MIN・MAX・COUNT](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) に値を渡す。グループ付き集約の compact 状態と圧縮列の直接入力は残る。
 
@@ -180,6 +180,8 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 残る W2.1 は共有 DAG 上の支配マスク、キーと状態更新をまたぐ部分式共有、組込み呼出しやアリーナを使う値への不変式移動の拡張。
 
 **W2.3 の計測経路**。[式ベンチ](../../benchmark/expression_jit_benchmark.cpp) は選択を `LambProjectionStage::Match` で束縛し、`CompileStage`、`BindStageInputs`、`RunStage` を通す。初回と再束縛の所要時間を区別する。キャッシュヒット時も `cached_compile_ms` は常駐モジュールを作成したときの時間を示す。定数の違う束縛を同時に保持し、選択位置と順序を AST と比較する。1・1,024・4,097・100,000 行で一致。VM の比較測定と未移行式の旧 JIT は残る。
+
+**W2.2 の NUMERIC 組込み**。[通常評価と LLVM の共通処理](73-execution-contract.md) に第 2 引数を渡し、DIV の型推論を十進商と一致させた。[組込みの棚卸し](78-verification.md) に 43 通りの型の組合せを追加した。
 
 **W2.2 の BOOL 変換**。符号付き INT64・DOUBLE・NUMERIC・STRING・静的 NULL からの変換を [同じ SSA 命令と結果属性](73-execution-contract.md) に束縛する。[選択・射影の差分試験](78-verification.md) は短絡の有無と UNKNOWN によって必要な行が変わる場合も対象とする。
 

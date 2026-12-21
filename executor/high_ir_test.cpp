@@ -2966,6 +2966,82 @@ TEST(HighProgramTest, NumericTextCastsRespectMasksAndRecoverConversionErrors) {
                     FunctionCallExp("iferror", {strict, fallback}), all, {});
 }
 
+TEST(HighProgramTest, NumericBuiltinsPreserveScaleAndCheckedArguments) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("a", ValueType::kNumeric), Column("b", ValueType::kNumeric),
+            Column("i", ValueType::kInt64)});
+  const auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b"),
+             i = ColumnValueExp("t.i");
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, exact,
+                        Numeric128::Parse("9007199254740993.005", 38, 3));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, negative,
+                        Numeric128::Parse("-7.1250", 38, 4));
+  const auto two = Value::Numeric(Numeric128::FromInt64(2, 2));
+  const auto zero = Value::Numeric(Numeric128::Zero(5));
+  DataChunk input(schema);
+  input.Append(Row({Value::Numeric(exact), two, Value(2)}));
+  input.Append(Row({Value::Numeric(negative), zero, Value(-1)}));
+  input.Append(Row({zero, two, Value(0)}));
+  input.Append(Row({Value(), zero, Value(INT64_MIN)}));
+  input.Append(Row({two, Value(), Value()}));
+  input.Append(Row({two, Value::Numeric(negative), Value(INT64_MIN)}));
+  const std::vector<uint32_t> all{0, 3, 5, 2, 4, 1, 0};
+
+  for (auto id : {kRound, kTrunc, kTruncate, kSafeNegate, kIsInf, kIsNan}) {
+    const std::string name(ScalarFunctionName(id));
+    SCOPED_TRACE(name);
+    CheckBuiltinStage(
+        schema, input, FunctionCallExp(name, {a}), all, {}, id,
+        id == kIsInf || id == kIsNan ? ValueType::kInt64 : ValueType::kNumeric);
+    if (id == kRound || id == kTrunc || id == kTruncate)
+      CheckBuiltinStage(schema, input, FunctionCallExp(name, {a, i}),
+                        {0, 1, 2, 4, 0}, {}, id, ValueType::kNumeric);
+  }
+  for (auto id : {kSafeAdd, kSafeSubtract, kSafeMultiply, kSafeDivide, kMod,
+                  kDiv, kGreatest, kLeast}) {
+    const std::string name(ScalarFunctionName(id));
+    for (const auto& expr :
+         {FunctionCallExp(name, {a, b}), FunctionCallExp(name, {a, i}),
+          FunctionCallExp(name, {i, a})}) {
+      SCOPED_TRACE(expr->ToString());
+      std::vector<uint32_t> good, bad;
+      for (auto row : all) {
+        const auto ast = expr->TryEvaluate(input.RowAt(row), schema);
+        (ast.HasValue() ? good : bad).push_back(row);
+      }
+      CheckBuiltinStage(schema, input, expr, good, bad, id,
+                        ValueType::kNumeric);
+    }
+  }
+  const auto checked =
+      FunctionCallExp("safe_divide", {a, FunctionCallExp("abs", {i})});
+  CheckBuiltinStage(schema, input, checked, {0, 1, 2, 4}, {3, 5}, kSafeDivide,
+                    ValueType::kNumeric);
+  CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {checked, b}),
+                    all, {});
+}
+
+TEST(HighProgramTest, NumericSafeMathWithDoubleInEitherPosition) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("n", ValueType::kNumeric), Column("d", ValueType::kDouble)});
+  const auto n = ColumnValueExp("t.n"), d = ColumnValueExp("t.d");
+  DataChunk input(schema);
+  input.Append(
+      Row({Value::Numeric(Numeric128::FromInt64(3, 2)), Value(-2.25)}));
+  input.Append(Row({Value::Numeric(Numeric128::Zero(1)), Value(0.0)}));
+  input.Append(Row({Value(), Value(0.5)}));
+
+  for (auto id : {kSafeAdd, kSafeSubtract, kSafeMultiply, kSafeDivide}) {
+    const std::string name(ScalarFunctionName(id));
+    SCOPED_TRACE(name);
+    for (const auto& expr :
+         {FunctionCallExp(name, {n, d}), FunctionCallExp(name, {d, n})})
+      CheckBuiltinStage(schema, input, expr, {1, 0, 2, 0}, {}, id);
+  }
+}
+
 TEST(HighProgramTest, NumericResultsOutliveStageArenaAndLiteralRebinding) {
   const Schema schema("t", {Column("a", ValueType::kNumeric)});
   const auto a = ColumnValueExp("t.a");

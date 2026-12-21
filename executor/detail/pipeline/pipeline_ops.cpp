@@ -4450,13 +4450,13 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               (source == ValueType::kNumeric ||
                code[inst.rhs].type == ValueType::kNumeric))
             return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
+          const bool pair = inst.kind == kBinary ||
+                            (inst.kind == kCallBuiltin && inst.arity == 2);
           if (source == ValueType::kNumeric ||
               (inst.type == ValueType::kNumeric &&
                source != ValueType::kVarChar) ||
-              (inst.kind == kBinary &&
-               code[inst.rhs].type == ValueType::kNumeric)) {
-            if (inst.kind == kBinary)
-              return EvaluateLambNumeric(inst, arg, values[inst.rhs]);
+              (pair && code[inst.rhs].type == ValueType::kNumeric)) {
+            if (pair) return EvaluateLambNumeric(inst, arg, values[inst.rhs]);
             return EvaluateLambNumeric(inst, arg, Value());
           }
           auto cast = [&](const Value& input) {
