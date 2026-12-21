@@ -79,6 +79,7 @@ bool CanonicalizeSelectAliasGroupBy(SelectStatement* select,
 bool RecursiveCteLiftable(const SelectStatement& outer,
                           const std::string& name);
 bool HoistDuplicateDerivedTablesToCte(SelectStatement* select);
+Status ExpandStoredGroupingSets(SelectStatement* root);
 
 namespace select_rewrite_detail {
 

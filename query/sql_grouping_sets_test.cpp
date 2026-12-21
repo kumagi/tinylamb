@@ -603,4 +603,81 @@ TEST_F(SqlGroupingSetsTest, CteBodyExecutesOncePerGroupingSetExpansion) {
   EXPECT_NE(dumped.find("legacy_source_ms=0"), std::string::npos) << dumped;
 }
 
+TEST_F(SqlGroupingSetsTest,
+       RollupAndCubeDecomposableLatticeMaterializesLevelsOnce) {
+  const std::string rollup_sql =
+      "SELECT a, b, COUNT(*) AS c, MIN(x) AS lo, MAX(x) AS hi, "
+      "GROUPING(a, b) AS gid FROM g GROUP BY ROLLUP(a, b) "
+      "ORDER BY gid, a NULLS LAST, b NULLS LAST";
+  const auto rows = Run(rollup_sql);
+  ASSERT_EQ(rows.size(), 8U);
+  // Grand total row: gid=3, c=4, lo=10, hi=40.
+  EXPECT_TRUE(rows[7][0].IsNull());
+  EXPECT_TRUE(rows[7][1].IsNull());
+  EXPECT_EQ(rows[7][2], Value(int64_t{4}));
+  EXPECT_EQ(rows[7][3], Value(int64_t{10}));
+  EXPECT_EQ(rows[7][4], Value(int64_t{40}));
+  EXPECT_EQ(rows[7][5], Value(int64_t{3}));
+
+  std::string explain;
+  for (const auto& row : Run("EXPLAIN ANALYZE " + rollup_sql)) {
+    explain += row[0].AsString();
+    explain.push_back('\n');
+  }
+  EXPECT_NE(explain.find("(SharedCteMaterialize)"), std::string::npos)
+      << explain;
+
+  // Empty table: grand total () returns 1 row (COUNT=0, MIN/MAX=NULL);
+  // non-empty sets return 0 rows.
+  Run("CREATE TABLE g_empty (a INT64, b STRING, x INT64)");
+  const auto empty_rows =
+      Run("SELECT a, b, COUNT(*) AS c, MIN(x) AS lo, MAX(x) AS hi, "
+          "GROUPING(a, b) AS gid FROM g_empty GROUP BY ROLLUP(a, b)");
+  ASSERT_EQ(empty_rows.size(), 1U);
+  EXPECT_TRUE(empty_rows[0][0].IsNull());
+  EXPECT_TRUE(empty_rows[0][1].IsNull());
+  EXPECT_EQ(empty_rows[0][2], Value(int64_t{0}));
+  EXPECT_TRUE(empty_rows[0][3].IsNull());
+  EXPECT_TRUE(empty_rows[0][4].IsNull());
+  EXPECT_EQ(empty_rows[0][5], Value(int64_t{3}));
+
+  // Duplicate grouping sets keep exact multiplicity.
+  const auto dup_rows = Run(
+      "SELECT a, COUNT(*) AS c FROM g GROUP BY GROUPING SETS ((a), (a), ()) "
+      "ORDER BY a NULLS LAST");
+  ASSERT_EQ(dup_rows.size(), 7U);
+
+  // HAVING applies per output branch only; rejected (a, b) groups still
+  // contribute to (a) and ().
+  const auto hav_rows =
+      Run("SELECT a, b, COUNT(*) AS c, GROUPING(a, b) AS gid FROM g "
+          "GROUP BY ROLLUP(a, b) HAVING COUNT(*) >= 2 "
+          "ORDER BY gid, a NULLS LAST, b NULLS LAST");
+  ASSERT_EQ(hav_rows.size(), 2U);
+  EXPECT_EQ(hav_rows[0], Row({Value(int64_t{1}), Value(), Value(int64_t{2}),
+                              Value(int64_t{1})}));
+  EXPECT_EQ(hav_rows[1],
+            Row({Value(), Value(), Value(int64_t{4}), Value(int64_t{3})}));
+
+  // CUBE(a, b) lattice shares (a, b) and one intermediate level.
+  const auto cube_rows =
+      Run("SELECT a, b, COUNT(*) AS c, GROUPING(a, b) AS gid FROM g "
+          "GROUP BY CUBE(a, b) ORDER BY gid, a NULLS LAST, b NULLS LAST");
+  ASSERT_EQ(cube_rows.size(), 12U);
+  EXPECT_EQ(cube_rows[11][2], Value(int64_t{4}));
+  EXPECT_EQ(cube_rows[11][3], Value(int64_t{3}));
+
+  // Template binding preserves grouping_sets metadata across literal changes.
+  const auto r1 =
+      Run("SELECT a, COUNT(*) AS c FROM g WHERE x > 10 GROUP BY ROLLUP(a) "
+          "ORDER BY a NULLS LAST");
+  const auto r2 =
+      Run("SELECT a, COUNT(*) AS c FROM g WHERE x > 25 GROUP BY ROLLUP(a) "
+          "ORDER BY a NULLS LAST");
+  ASSERT_EQ(r1.size(), 4U);
+  EXPECT_EQ(r1[3][1], Value(int64_t{3}));
+  ASSERT_EQ(r2.size(), 3U);
+  EXPECT_EQ(r2[2][1], Value(int64_t{2}));
+}
+
 }  // namespace tinylamb

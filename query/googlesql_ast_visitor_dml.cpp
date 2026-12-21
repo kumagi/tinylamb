@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cstddef>
 #include <functional>
@@ -21,6 +22,7 @@
 #include "expression/unary_expression.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_ast_visitor_internal.hpp"
+#include "query/sql_normalizer.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -1275,6 +1277,528 @@ static SelectPtr GroupingJoinInput(const SelectStatement& stmt,
   return input;
 }
 
+bool HasRepeatedConstKey(const std::vector<ExprVec>& sets) {
+  auto has_const = [](auto&& self, const Expression& e) -> bool {
+    if (!e) {
+      return false;
+    }
+    const TypeTag t = e->Type();
+    if (t == TypeTag::kConstantValue || t == TypeTag::kIntervalExp) {
+      return true;
+    }
+    return std::ranges::any_of(ExpressionChildren(e),
+                               [&](const auto& c) { return self(self, c); });
+  };
+  std::unordered_map<string, size_t> seen;
+  for (const auto& set : sets) {
+    for (const Expression& k : set) {
+      if (!k) {
+        continue;
+      }
+      if (++seen[k->ToString()] > 1 && has_const(has_const, k)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool IsLatticeDecomposableAgg(const AggregateExpression& agg) {
+  if (agg.Distinct() || !agg.InnerOrderBy().empty() ||
+      !agg.InnerGroupBy().empty() || agg.NeedsGroupContext()) {
+    return false;
+  }
+  switch (agg.GetType()) {
+    case AggregationType::kCount:
+    case AggregationType::kCountIf:
+    case AggregationType::kMin:
+    case AggregationType::kMax:
+    case AggregationType::kBitAnd:
+    case AggregationType::kBitOr:
+    case AggregationType::kBitXor:
+    case AggregationType::kLogicalAnd:
+    case AggregationType::kLogicalOr:
+      return true;
+    default:
+      return false;
+  }
+}
+
+Expression MakeLatticeReaggExpr(const AggregateExpression& orig,
+                                const string& col_name, bool empty_set) {
+  const Expression col = ColumnValueExp(ColumnName("", col_name));
+  switch (orig.GetType()) {
+    case AggregationType::kCount:
+    case AggregationType::kCountIf: {
+      Expression s = AggregateExpressionExp(AggregationType::kSum, col, false);
+      if (empty_set) {
+        return FunctionCallExp(
+            "coalesce", {std::move(s), ConstantValueExp(Value(int64_t{0}))});
+      }
+      return s;
+    }
+    case AggregationType::kMin:
+    case AggregationType::kMax:
+    case AggregationType::kBitAnd:
+    case AggregationType::kBitOr:
+    case AggregationType::kBitXor:
+    case AggregationType::kLogicalAnd:
+    case AggregationType::kLogicalOr:
+      return AggregateExpressionExp(orig.GetType(), col, false);
+    default:
+      return col;
+  }
+}
+
+bool TryBuildGroupingSetLattice(
+    SelectStatement& stmt, const ExprVec& keys,
+    const std::vector<std::vector<size_t>>& index_sets) {
+  if (index_sets.size() < 2 || keys.empty() || keys.size() > 63 ||
+      stmt.Distinct() || stmt.HasDistinctOn() || stmt.Qualify() ||
+      stmt.WithTies() || relational_detail::HasWindowFunctions(stmt) ||
+      stmt.Sources().empty()) {
+    return false;
+  }
+  auto has_bad_expr = [](auto&& self, const Expression& e) -> bool {
+    if (!e) {
+      return false;
+    }
+    if (e->Type() == TypeTag::kQueryExp) {
+      return true;
+    }
+    if (!IsGroupingCall(e) && ContainsVolatileCall(e)) {
+      return true;
+    }
+    return std::ranges::any_of(ExpressionChildren(e),
+                               [&](const auto& c) { return self(self, c); });
+  };
+  for (const auto& src : stmt.Sources()) {
+    if (src.unnest || src.is_lateral || src.sample || src.vector_search ||
+        src.from_nested_join || !src.using_columns.empty() ||
+        has_bad_expr(has_bad_expr, src.join_condition)) {
+      return false;
+    }
+  }
+  if (has_bad_expr(has_bad_expr, stmt.WhereClause()) ||
+      has_bad_expr(has_bad_expr, stmt.Having())) {
+    return false;
+  }
+
+  std::unordered_map<string, size_t> key_to_idx;
+  std::unordered_set<SV> all_key_texts;
+  std::vector<string> key_texts(keys.size());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (!keys[i] || has_bad_expr(has_bad_expr, keys[i])) {
+      return false;
+    }
+    key_texts[i] = keys[i]->ToString();
+    if (!key_to_idx.emplace(key_texts[i], i).second) {
+      return false;
+    }
+  }
+  for (const string& kt : key_texts) {
+    all_key_texts.insert(kt);
+  }
+  StrSet select_aliases;
+  for (const auto& item : stmt.SelectList()) {
+    if (!item.expression || item.star_modifiers != nullptr ||
+        has_bad_expr(has_bad_expr, item.expression)) {
+      return false;
+    }
+    if (item.expression->Type() == TypeTag::kColumnValue &&
+        item.expression->AsColumnValue().GetColumnName().name == "*") {
+      return false;
+    }
+    if (!item.name.empty()) {
+      const string lname = Lower(item.name);
+      select_aliases.insert(lname);
+      for (const Expression& k : keys) {
+        if (k->Type() == TypeTag::kColumnValue &&
+            k->AsColumnValue().GetColumnName().schema.empty() &&
+            Lower(k->AsColumnValue().GetColumnName().name) == lname &&
+            item.expression->ToString() != k->ToString()) {
+          return false;
+        }
+      }
+    }
+  }
+
+  const uint64_t full_mask = (uint64_t{1} << keys.size()) - 1;
+  std::vector<uint64_t> branch_masks;
+  branch_masks.reserve(index_sets.size());
+  bool has_full = false;
+  for (const auto& set : index_sets) {
+    uint64_t mask = 0;
+    for (size_t idx : set) {
+      if (idx >= keys.size()) {
+        return false;
+      }
+      mask |= uint64_t{1} << idx;
+    }
+    if (mask == full_mask) {
+      has_full = true;
+    }
+    branch_masks.push_back(mask);
+  }
+  if (!has_full) {
+    return false;
+  }
+
+  struct AggEntry {
+    Expression expr;
+    string col_name;
+  };
+  std::vector<AggEntry> aggs;
+  std::unordered_map<string, size_t> agg_to_idx;
+  auto collect_ok = [&](auto&& self, const Expression& e,
+                        bool in_having) -> bool {
+    if (!e) {
+      return true;
+    }
+    ExprVec gargs;
+    bool is_id = false;
+    if (IsGroupingCall(e, &gargs, &is_id)) {
+      if (gargs.empty() || gargs.size() > 64) {
+        return false;
+      }
+      for (const Expression& ga : gargs) {
+        if (!ga || !all_key_texts.contains(ga->ToString())) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (e->Type() == TypeTag::kAggregateExp) {
+      const auto& agg = e->AsAggregateExpression();
+      if (!IsLatticeDecomposableAgg(agg)) {
+        return false;
+      }
+      for (const Expression& c : ExpressionChildren(e)) {
+        if (ContainsAggregate(c) || ContainsGroupingCall(c)) {
+          return false;
+        }
+      }
+      const string txt = e->ToString();
+      if (!agg_to_idx.contains(txt)) {
+        const size_t id = aggs.size();
+        agg_to_idx.emplace(txt, id);
+        aggs.push_back(
+            AggEntry{.expr = e, .col_name = "__gagg_" + std::to_string(id)});
+      }
+      return true;
+    }
+    if (key_to_idx.contains(e->ToString())) {
+      return true;
+    }
+    if (e->Type() == TypeTag::kColumnValue) {
+      if (in_having && e->AsColumnValue().GetColumnName().schema.empty() &&
+          select_aliases.contains(
+              Lower(e->AsColumnValue().GetColumnName().name))) {
+        return false;
+      }
+      return false;
+    }
+    return std::ranges::all_of(ExpressionChildren(e), [&](const auto& c) {
+      return self(self, c, in_having);
+    });
+  };
+  for (const auto& item : stmt.SelectList()) {
+    if (!collect_ok(collect_ok, item.expression, false)) {
+      return false;
+    }
+  }
+  if (stmt.Having() && !collect_ok(collect_ok, stmt.Having(), true)) {
+    return false;
+  }
+  StrSet output_names;
+  for (const auto& item : stmt.SelectList()) {
+    if (!item.name.empty()) {
+      output_names.insert(Lower(item.name));
+    } else if (item.expression &&
+               item.expression->Type() == TypeTag::kColumnValue) {
+      output_names.insert(
+          Lower(item.expression->AsColumnValue().GetColumnName().name));
+    }
+  }
+  for (const auto& term : stmt.OrderBy()) {
+    if (!term.expression) {
+      return false;
+    }
+    if (term.ordinal_resolved) {
+      continue;
+    }
+    if (term.expression->Type() == TypeTag::kConstantValue &&
+        term.expression->AsConstantValue().GetValue().type ==
+            ValueType::kInt64) {
+      continue;
+    }
+    if (term.expression->Type() != TypeTag::kColumnValue ||
+        !term.expression->AsColumnValue().GetColumnName().schema.empty() ||
+        !output_names.contains(
+            Lower(term.expression->AsColumnValue().GetColumnName().name))) {
+      return false;
+    }
+  }
+
+  // Distinct sets sorted by descending popcount so parents always precede
+  // children (inclusion lattice).
+  std::vector<uint64_t> distinct_masks;
+  std::unordered_map<uint64_t, size_t> mask_to_distinct;
+  for (uint64_t m : branch_masks) {
+    if (mask_to_distinct.emplace(m, distinct_masks.size()).second) {
+      distinct_masks.push_back(m);
+    }
+  }
+  std::ranges::sort(distinct_masks, [](uint64_t a, uint64_t b) {
+    const int pa = std::popcount(a);
+    const int pb = std::popcount(b);
+    return pa != pb ? pa > pb : a > b;
+  });
+  mask_to_distinct.clear();
+  for (size_t d = 0; d < distinct_masks.size(); ++d) {
+    mask_to_distinct.emplace(distinct_masks[d], d);
+  }
+  std::vector<size_t> parent(distinct_masks.size(), 0);
+  std::vector<bool> materialize(distinct_masks.size(), false);
+  materialize[0] = true;
+  for (size_t d = 1; d < distinct_masks.size(); ++d) {
+    size_t best_p = 0;
+    int best_pop = std::popcount(distinct_masks[0]);
+    for (size_t p = 0; p < d; ++p) {
+      if ((distinct_masks[p] & distinct_masks[d]) == distinct_masks[d]) {
+        const int pp = std::popcount(distinct_masks[p]);
+        if (pp < best_pop) {
+          best_pop = pp;
+          best_p = p;
+        }
+      }
+    }
+    parent[d] = best_p;
+    materialize[best_p] = true;
+  }
+
+  auto make_cte_name = [&](size_t id) {
+    string candidate = "__tinylamb_gset_lat_" + std::to_string(id);
+    size_t bump = 1;
+    while (stmt.WithQueries().contains(candidate) ||
+           std::ranges::any_of(stmt.Sources(), [&](const auto& s) {
+             return Lower(s.table) == candidate || Lower(s.alias) == candidate;
+           })) {
+      candidate = "__tinylamb_gset_lat_" + std::to_string(id) + "_" +
+                  std::to_string(bump++);
+    }
+    return candidate;
+  };
+
+  std::vector<string> cte_names(distinct_masks.size());
+  size_t next_cte_id = 0;
+  for (size_t d = 0; d < distinct_masks.size(); ++d) {
+    if (!materialize[d]) {
+      continue;
+    }
+    cte_names[d] = make_cte_name(next_cte_id++);
+  }
+
+  auto key_col_name = [](size_t k) { return "__gkey_" + std::to_string(k); };
+  const auto base_sources = stmt.Sources();
+  const auto base_aliases = stmt.Aliases();
+  const Expression base_where = stmt.WhereClause();
+  const NamedVec orig_select = stmt.SelectList();
+  const Expression orig_having = stmt.Having();
+
+  // Materialize finest level first, then intermediate lattice levels.
+  for (size_t d = 0; d < distinct_masks.size(); ++d) {
+    if (!materialize[d]) {
+      continue;
+    }
+    auto cte = std::make_shared<SelectStatement>();
+    NamedVec cte_sel;
+    ExprVec cte_gb;
+    const uint64_t mask = distinct_masks[d];
+    for (size_t k = 0; k < keys.size(); ++k) {
+      if ((mask & (uint64_t{1} << k)) == 0) {
+        continue;
+      }
+      const string kn = key_col_name(k);
+      if (d == 0) {
+        cte_sel.emplace_back(kn, keys[k]);
+        cte_gb.push_back(keys[k]);
+      } else {
+        Expression kref = ColumnValueExp(ColumnName("", kn));
+        cte_sel.emplace_back(kn, kref);
+        cte_gb.push_back(std::move(kref));
+      }
+    }
+    for (const AggEntry& ae : aggs) {
+      cte_sel.emplace_back(
+          ae.col_name,
+          d == 0 ? ae.expr
+                 : MakeLatticeReaggExpr(ae.expr->AsAggregateExpression(),
+                                        ae.col_name, /*empty_set=*/false));
+    }
+    if (d == 0) {
+      cte->SetSources(base_sources);
+      for (const auto& [al, tb] : base_aliases) {
+        cte->AddAlias(al, tb);
+      }
+      cte->SetWhereClause(base_where);
+    } else {
+      SelectSource psrc;
+      psrc.table = cte_names[parent[d]];
+      psrc.alias = psrc.table;
+      psrc.join_type = JoinType::kCross;
+      cte->SetSources({std::move(psrc)});
+    }
+    cte->SetSelectList(std::move(cte_sel));
+    cte->SetGroupBy(std::move(cte_gb));
+    stmt.AddWithQuery(cte_names[d], std::move(cte));
+  }
+
+  auto rewrite_branch_expr = [&](auto&& self, const Expression& e,
+                                 uint64_t mask, bool from_self) -> Expression {
+    if (!e) {
+      return e;
+    }
+    ExprVec gargs;
+    bool is_id = false;
+    if (IsGroupingCall(e, &gargs, &is_id)) {
+      uint64_t bits = 0;
+      for (size_t i = 0; i < gargs.size(); ++i) {
+        const size_t k = key_to_idx.at(gargs[i]->ToString());
+        if ((mask & (uint64_t{1} << k)) == 0) {
+          bits |= uint64_t{1} << (gargs.size() - 1 - i);
+        }
+      }
+      Value res(static_cast<int64_t>(bits));
+      if (std::cmp_greater(bits, std::numeric_limits<int64_t>::max())) {
+        res.SetUnsigned();
+      }
+      return ConstantValueExp(res);
+    }
+    const string txt = e->ToString();
+    if (const auto ait = agg_to_idx.find(txt); ait != agg_to_idx.end()) {
+      const AggEntry& ae = aggs[ait->second];
+      return from_self ? ColumnValueExp(ColumnName("", ae.col_name))
+                       : MakeLatticeReaggExpr(ae.expr->AsAggregateExpression(),
+                                              ae.col_name, mask == 0);
+    }
+    if (const auto kit = key_to_idx.find(txt); kit != key_to_idx.end()) {
+      if ((mask & (uint64_t{1} << kit->second)) != 0) {
+        return ColumnValueExp(ColumnName("", key_col_name(kit->second)));
+      }
+      return ConstantValueExp(Value());
+    }
+    ExprVec children = ExpressionChildren(e);
+    bool changed = false;
+    for (Expression& c : children) {
+      Expression nc = self(self, c, mask, from_self);
+      if (nc.get() != c.get()) {
+        c = std::move(nc);
+        changed = true;
+      }
+    }
+    return changed ? WithExpressionChildren(e, std::move(children)) : e;
+  };
+
+  auto populate_branch = [&](SelectStatement& br, uint64_t mask, size_t d_idx) {
+    const bool from_self = materialize[d_idx];
+    const string& src_name =
+        from_self ? cte_names[d_idx] : cte_names[parent[d_idx]];
+    SelectSource src;
+    src.table = src_name;
+    src.alias = src_name;
+    src.join_type = JoinType::kCross;
+    br.SetSources({std::move(src)});
+    br.SetWhereClause(nullptr);
+    NamedVec br_sel;
+    br_sel.reserve(orig_select.size());
+    for (const NamedExpression& item : orig_select) {
+      string out_name = item.name;
+      if (out_name.empty() && item.expression &&
+          item.expression->Type() == TypeTag::kColumnValue) {
+        out_name = item.expression->AsColumnValue().GetColumnName().name;
+      }
+      br_sel.emplace_back(
+          std::move(out_name),
+          rewrite_branch_expr(rewrite_branch_expr, item.expression, mask,
+                              from_self));
+    }
+    br.SetSelectList(std::move(br_sel));
+    br.SetHaving(orig_having ? rewrite_branch_expr(rewrite_branch_expr,
+                                                   orig_having, mask, from_self)
+                             : Expression{});
+    if (from_self) {
+      br.SetGroupBy({});
+      br.SetGroupAll(false);
+    } else if (mask == 0) {
+      br.SetGroupBy({ConstantValueExp(Value(int64_t{0}))});
+      br.SetGroupAll(true);
+    } else {
+      ExprVec gb;
+      for (size_t k = 0; k < keys.size(); ++k) {
+        if ((mask & (uint64_t{1} << k)) != 0) {
+          gb.push_back(ColumnValueExp(ColumnName("", key_col_name(k))));
+        }
+      }
+      br.SetGroupBy(std::move(gb));
+      br.SetGroupAll(false);
+    }
+  };
+
+  for (size_t i = 0; i < branch_masks.size(); ++i) {
+    const uint64_t mask = branch_masks[i];
+    const size_t d_idx = mask_to_distinct.at(mask);
+    if (i == 0) {
+      populate_branch(stmt, mask, d_idx);
+    } else {
+      auto br = std::make_shared<SelectStatement>();
+      populate_branch(*br, mask, d_idx);
+      stmt.AddSetOperation(SetOperationKind::kUnionAll, std::move(br));
+    }
+  }
+  return true;
+}
+
+Status ExpandStoredGroupingSetsOne(
+    SelectStatement* stmt) {  // NOLINT(misc-no-recursion)
+  if (stmt == nullptr || stmt->GroupingSets().empty()) {
+    return Status::kSuccess;
+  }
+  const ExprVec keys = stmt->GroupingSetKeys();
+  const auto index_sets = stmt->GroupingSets();
+  stmt->ClearGroupingSets();
+  if (TryBuildGroupingSetLattice(*stmt, keys, index_sets)) {
+    return Status::kSuccess;
+  }
+  std::vector<ExprVec> sets;
+  sets.reserve(index_sets.size());
+  for (const auto& idx_set : index_sets) {
+    ExprVec s;
+    s.reserve(idx_set.size());
+    for (size_t idx : idx_set) {
+      if (idx >= keys.size()) {
+        return AstStatus("invalid grouping set key index");
+      }
+      s.push_back(keys[idx]);
+    }
+    sets.push_back(std::move(s));
+  }
+  const GroupingSetKeyTexts key_texts(sets);
+  auto self_ptr = std::make_shared<SelectStatement>(*stmt);
+  if (auto input = GroupingJoinInput(*self_ptr, sets)) {
+    self_ptr->SetSources({SelectSource("", "", std::move(input))});
+    self_ptr->SetWhereClause(nullptr);
+    stmt->SetSources(self_ptr->Sources());
+    stmt->SetWhereClause(nullptr);
+  }
+  LiftGroupingInput(self_ptr, sets.size());
+  *stmt = *self_ptr;
+  const SelectStatement
+      base =  // NOLINT(performance-unnecessary-copy-initialization)
+      *stmt;
+  return ExpandGroupingSetBranches(*stmt, base, sets, key_texts, nullptr);
+}
+
 StatusOr<SelectPtr> ExpandGroupingSets(SelectPtr stmt,
                                        const std::vector<ExprVec>& sets) {
   if (stmt->Distinct() || stmt->HasDistinctOn()) {
@@ -1295,6 +1819,27 @@ StatusOr<SelectPtr> ExpandGroupingSets(SelectPtr stmt,
   if (sets.size() == 1) {
     RETURN_IF_FAIL(RewriteGroupingSetBranchStmt(
         *stmt, stmt->SelectList(), sets, key_texts, sets.front(), nullptr));
+    return stmt;
+  }
+  if (!HasRepeatedConstKey(sets)) {
+    ExprVec keys;
+    std::unordered_map<string, size_t> key_idx;
+    std::vector<std::vector<size_t>> index_sets;
+    index_sets.reserve(sets.size());
+    for (const auto& set : sets) {
+      std::vector<size_t> iset;
+      iset.reserve(set.size());
+      for (const Expression& k : set) {
+        const string& txt = key_texts.TextOf(k);
+        auto [it, ins] = key_idx.emplace(txt, keys.size());
+        if (ins) {
+          keys.push_back(k);
+        }
+        iset.push_back(it->second);
+      }
+      index_sets.push_back(std::move(iset));
+    }
+    stmt->SetGroupingSets(std::move(keys), std::move(index_sets));
     return stmt;
   }
   if (auto input = GroupingJoinInput(*stmt, sets)) {
@@ -2162,3 +2707,66 @@ StatusOr<StmtPtr> VisitMerge(const Node& root) {
 }
 
 }  // namespace tinylamb::ast_visitor_detail
+
+namespace tinylamb {
+
+Status ExpandStoredGroupingSets(SelectStatement* root) {
+  if (root == nullptr) {
+    return Status::kSuccess;
+  }
+  std::unordered_set<const SelectStatement*> visited;
+  auto visit_expr = [&](auto&& self, auto&& visit_stmt,
+                        const Expression& e) -> Status {
+    if (!e) {
+      return Status::kSuccess;
+    }
+    if (e->Type() == TypeTag::kQueryExp) {
+      if (const auto& q = e->AsQueryExpression().Query()) {
+        RETURN_IF_FAIL(visit_stmt(visit_stmt, q.get()));
+      }
+      if (const auto& test = e->AsQueryExpression().Test()) {
+        RETURN_IF_FAIL(self(self, visit_stmt, test));
+      }
+      return Status::kSuccess;
+    }
+    for (const Expression& c : ExpressionChildren(e)) {
+      RETURN_IF_FAIL(self(self, visit_stmt, c));
+    }
+    return Status::kSuccess;
+  };
+  auto visit_stmt = [&](auto&& self, SelectStatement* stmt) -> Status {
+    if (stmt == nullptr || !visited.insert(stmt).second) {
+      return Status::kSuccess;
+    }
+    for (const auto& [_, cte] : stmt->WithQueries()) {
+      RETURN_IF_FAIL(self(self, cte.get()));
+    }
+    for (const SelectSource& src : stmt->Sources()) {
+      RETURN_IF_FAIL(self(self, src.query.get()));
+      RETURN_IF_FAIL(visit_expr(visit_expr, self, src.join_condition));
+      RETURN_IF_FAIL(visit_expr(visit_expr, self, src.unnest));
+    }
+    for (const auto& item : stmt->SelectList()) {
+      RETURN_IF_FAIL(visit_expr(visit_expr, self, item.expression));
+    }
+    RETURN_IF_FAIL(visit_expr(visit_expr, self, stmt->WhereClause()));
+    RETURN_IF_FAIL(visit_expr(visit_expr, self, stmt->Having()));
+    RETURN_IF_FAIL(visit_expr(visit_expr, self, stmt->Qualify()));
+    for (const auto& ord : stmt->OrderBy()) {
+      RETURN_IF_FAIL(visit_expr(visit_expr, self, ord.expression));
+    }
+    for (const auto& br : stmt->UnionAll()) {
+      RETURN_IF_FAIL(self(self, br.get()));
+    }
+    if (const auto& st = stmt->GetSetOperationTree()) {
+      RETURN_IF_FAIL(self(self, st->first.get()));
+      for (const auto& br : st->branches) {
+        RETURN_IF_FAIL(self(self, br.get()));
+      }
+    }
+    return ast_visitor_detail::ExpandStoredGroupingSetsOne(stmt);
+  };
+  return visit_stmt(visit_stmt, root);
+}
+
+}  // namespace tinylamb

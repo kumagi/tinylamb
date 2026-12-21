@@ -620,6 +620,23 @@ class SelectStatement : public Statement {
   bool IsGroupAll() const { return group_all_; }
   void SetGroupByAll(bool v) { Set(group_by_all_, v); }
   bool IsGroupByAll() const { return group_by_all_; }
+  void SetGroupingSets(std::vector<Expression> keys,
+                       std::vector<std::vector<size_t>> sets) {
+    grouping_set_keys_ = std::move(keys);
+    grouping_sets_ = std::move(sets);
+    MarkComplex();
+  }
+  void ClearGroupingSets() {
+    grouping_set_keys_.clear();
+    grouping_sets_.clear();
+    runtime_id_.Bump();
+  }
+  [[nodiscard]] const std::vector<Expression>& GroupingSetKeys() const {
+    return grouping_set_keys_;
+  }
+  [[nodiscard]] const std::vector<std::vector<size_t>>& GroupingSets() const {
+    return grouping_sets_;
+  }
   void SetHaving(Expression v) { Set(having_, std::move(v), true); }
   void AddWithQuery(std::string name, std::shared_ptr<SelectStatement> query) {
     with_query_order_.push_back(name);
@@ -882,6 +899,20 @@ class SelectStatement : public Statement {
     for (const Expression& e : group_by_) {
       emit_e(e);
     }
+    if (!grouping_sets_.empty()) {
+      s << "gsets;" << grouping_set_keys_.size() << ':';
+      for (const Expression& e : grouping_set_keys_) {
+        emit_e(e);
+      }
+      s << grouping_sets_.size() << ':';
+      for (const auto& set : grouping_sets_) {
+        s << '[';
+        for (size_t idx : set) {
+          s << idx << ',';
+        }
+        s << ']';
+      }
+    }
     s << "having;";
     emit_e(having_);
     s << "qualify;";
@@ -947,6 +978,9 @@ class SelectStatement : public Statement {
       stmt_detail::DumpJoin(o, group_by_, de);
       o << ']';
     }
+    if (!grouping_sets_.empty()) {
+      o << " grouping_sets=" << grouping_sets_.size();
+    }
     if (having_) {
       o << " having=" << *having_;
     }
@@ -1006,6 +1040,8 @@ class SelectStatement : public Statement {
   std::vector<SelectSource> sources_;
   std::vector<Expression> group_by_;
   std::vector<size_t> group_by_ordinals_;
+  std::vector<Expression> grouping_set_keys_;
+  std::vector<std::vector<size_t>> grouping_sets_;
   bool group_all_{false};
   bool group_by_all_{false};
   Expression having_, qualify_;

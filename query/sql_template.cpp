@@ -358,6 +358,13 @@ struct Binder {
       result->SetGroupBy(std::move(group));
       result->SetGroupByOrdinals(ords);
     }
+    if (!select.GroupingSets().empty()) {
+      auto keys = select.GroupingSetKeys();
+      for (Expr& key : keys) {
+        RETURN_IF_FAIL(Bind(key));
+      }
+      result->SetGroupingSets(std::move(keys), select.GroupingSets());
+    }
     if (auto having = select.Having()) {
       RETURN_IF_FAIL(Bind(having));
       result->SetHaving(std::move(having));

@@ -6928,6 +6928,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return cycle.GetCode();
     }
   }
+  {
+    const Status gset = ExpandStoredGroupingSets(select_statement.get());
+    if (gset != Status::kSuccess) {
+      last_error_ = gset.GetMessage();
+      return gset.GetCode();
+    }
+  }
   auto select = shared_ptr<SelStmt>(std::move(select_statement));
   SelStmt& sel = *select;
   auto stmt_contains_vector_search = [](const auto& self,
