@@ -944,8 +944,14 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
     std::scoped_lock lock(database->stats_freshness_mu_);
     for (const PersistedFreshness& s : loaded) {
       auto& entry = database->stats_freshness_[s.key];
+      const bool was_dirty = entry.committed_mutations > 0;
       entry.analyzed_rows = s.rows;
       entry.committed_mutations = s.mods;
+      if (!was_dirty && s.mods > 0) {
+        database->dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
+      } else if (was_dirty && s.mods == 0) {
+        DecrementPendingHint(database->dirty_tables_hint_);
+      }
       entry.layout_generation = s.layout_generation;
       if (s.analyzed_at_ms > 0) {
         entry.last_analyzed_steady_ms = PersistedWallMsToSteadyMs(
@@ -2103,6 +2109,9 @@ Status Database::DropTable(TransactionContext& ctx,
               if (it->second.needs_auto_analyze) {
                 DecrementPendingHint(pending_auto_analyze_hint_);
               }
+              if (it->second.committed_mutations > 0) {
+                DecrementPendingHint(dirty_tables_hint_);
+              }
               stats_freshness_.erase(it);
             }
           }
@@ -2572,9 +2581,13 @@ Status Database::RenameTable(TransactionContext& ctx,
               moved.in_flight = false;
               moved.in_flight_token = 0;
               const auto dst_it = stats_freshness_.find(new_freshness_key);
-              if (dst_it != stats_freshness_.end() &&
-                  dst_it->second.needs_auto_analyze) {
-                DecrementPendingHint(pending_auto_analyze_hint_);
+              if (dst_it != stats_freshness_.end()) {
+                if (dst_it->second.needs_auto_analyze) {
+                  DecrementPendingHint(pending_auto_analyze_hint_);
+                }
+                if (dst_it->second.committed_mutations > 0) {
+                  DecrementPendingHint(dirty_tables_hint_);
+                }
               }
               stats_freshness_.insert_or_assign(new_freshness_key,
                                                 std::move(moved));
@@ -3449,9 +3462,13 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
   const std::string key = AsciiToLower(canonical_name);
   std::scoped_lock lock(stats_freshness_mu_);
   auto& entry = stats_freshness_[key];
+  const bool was_dirty = entry.committed_mutations > 0;
   entry.first_pid = first_pid;
   entry.analyzed_rows = rows;
   entry.committed_mutations = 0;
+  if (was_dirty) {
+    DecrementPendingHint(dirty_tables_hint_);
+  }
   entry.layout_generation = layout_generation;
   entry.last_analyzed_steady_ms = now_ms;
   entry.has_last_analyzed = true;
@@ -3474,7 +3491,15 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
   const std::string key = AsciiToLower(table_name);
   std::scoped_lock lock(stats_freshness_mu_);
   auto& entry = stats_freshness_[key];
-  entry.committed_mutations += mutated_rows;
+  const bool was_dirty = entry.committed_mutations > 0;
+  entry.committed_mutations =
+      entry.committed_mutations >
+              std::numeric_limits<uint64_t>::max() - mutated_rows
+          ? std::numeric_limits<uint64_t>::max()
+          : entry.committed_mutations + mutated_rows;
+  if (!was_dirty && entry.committed_mutations > 0) {
+    dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
+  }
   const uint64_t threshold = std::max<uint64_t>(256, entry.analyzed_rows / 5);
   if (entry.committed_mutations >= threshold) {
     if (!entry.needs_auto_analyze) {
@@ -3577,29 +3602,6 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
     stats_freshness_cv_.notify_all();
   });
 
-  // Collect outside AutoCompactTableForAnalyze (never recurse into compaction).
-  TransactionContext scan_ctx = BeginReadOnlyContext();
-  auto tbl_or = GetTable(scan_ctx, table_name);
-  if (!tbl_or.HasValue()) {
-    {
-      std::scoped_lock lock(stats_freshness_mu_);
-      if (auto it = stats_freshness_.find(key);
-          it != stats_freshness_.end() &&
-          it->second.in_flight_token == run_token) {
-        if (it->second.needs_auto_analyze) {
-          DecrementPendingHint(pending_auto_analyze_hint_);
-        }
-        stats_freshness_.erase(it);
-      }
-    }
-    stats_freshness_cv_.notify_all();
-    return Status::kSuccess;
-  }
-  const Table& tbl = tbl_or.Value();
-  const page_id_t captured_pid = tbl.FirstPageId();
-  const uint64_t captured_layout = tbl.LayoutGeneration();
-  const Schema captured_schema = tbl.GetSchema();
-  TableStatistics stats(captured_schema);
   const auto record_failure = [&](std::string reason) {
     std::scoped_lock lock(stats_freshness_mu_);
     if (auto it = stats_freshness_.find(key);
@@ -3613,12 +3615,48 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
       it->second.next_retry_ms = now_ms + backoff;
     }
   };
-  const Status collect_st = stats.Update(scan_ctx.txn_, tbl);
-  if (!collect_st.ok()) {
-    record_failure("collect:" +
-                   std::to_string(static_cast<int>(collect_st.GetCode())));
-    return collect_st;
+  // Collect outside AutoCompactTableForAnalyze (never recurse into compaction)
+  // and close the read-only snapshot before opening pub_ctx.
+  page_id_t captured_pid = 0;
+  uint64_t captured_layout = 0;
+  Schema captured_schema("", {});
+  std::optional<TableStatistics> collected_stats;
+  {
+    TransactionContext scan_ctx = BeginReadOnlyContext();
+    auto tbl_or = GetTable(scan_ctx, table_name);
+    if (!tbl_or.HasValue()) {
+      (void)scan_ctx.PreCommit();
+      {
+        std::scoped_lock lock(stats_freshness_mu_);
+        if (auto it = stats_freshness_.find(key);
+            it != stats_freshness_.end() &&
+            it->second.in_flight_token == run_token) {
+          if (it->second.needs_auto_analyze) {
+            DecrementPendingHint(pending_auto_analyze_hint_);
+          }
+          if (it->second.committed_mutations > 0) {
+            DecrementPendingHint(dirty_tables_hint_);
+          }
+          stats_freshness_.erase(it);
+        }
+      }
+      stats_freshness_cv_.notify_all();
+      return Status::kSuccess;
+    }
+    const Table& tbl = tbl_or.Value();
+    captured_pid = tbl.FirstPageId();
+    captured_layout = tbl.LayoutGeneration();
+    captured_schema = tbl.GetSchema();
+    collected_stats.emplace(captured_schema);
+    const Status collect_st = collected_stats->Update(scan_ctx.txn_, tbl);
+    (void)scan_ctx.PreCommit();
+    if (!collect_st.ok()) {
+      record_failure("collect:" +
+                     std::to_string(static_cast<int>(collect_st.GetCode())));
+      return collect_st;
+    }
   }
+  TableStatistics& stats = *collected_stats;
 
   std::function<void()> before_publish_hook;
   {
@@ -3658,11 +3696,16 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
   };
   if (!latest_or.HasValue() ||
       latest_or.Value().FirstPageId() != captured_pid ||
-      latest_or.Value().LayoutGeneration() != captured_layout ||
       !schemas_match(latest_or.Value().GetSchema(), captured_schema)) {
     (void)pub_ctx.txn_.Abort();
     record_failure("publish:schema_or_identity_changed");
     return Status::kConflicts;
+  }
+  if (latest_or.Value().LayoutGeneration() != captured_layout) {
+    // Concurrent DML moved the layout while scanning on a consistent MVCC
+    // snapshot: drop physical-order and exact-norm proofs and still publish
+    // the fresh distribution instead of starving under continuous writes.
+    stats.ClearLayoutProofs();
   }
   // Capture mutations that committed while scanning BEFORE PreCommit runs
   // MarkTableStatsPublished (which resets committed_mutations to 0).
@@ -3706,7 +3749,15 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
     if (auto it = stats_freshness_.find(key);
         it != stats_freshness_.end() &&
         it->second.in_flight_token == run_token) {
-      it->second.committed_mutations += during_scan;
+      const bool was_dirty = it->second.committed_mutations > 0;
+      it->second.committed_mutations =
+          it->second.committed_mutations >
+                  std::numeric_limits<uint64_t>::max() - during_scan
+              ? std::numeric_limits<uint64_t>::max()
+              : it->second.committed_mutations + during_scan;
+      if (!was_dirty && it->second.committed_mutations > 0) {
+        dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
+      }
       const uint64_t threshold =
           std::max<uint64_t>(256, it->second.analyzed_rows / 5);
       const bool was_pending = it->second.needs_auto_analyze;
@@ -3765,20 +3816,109 @@ size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
   return ran.load(std::memory_order_relaxed);
 }
 
+namespace {
+constexpr int64_t kAutoAnalyzeIdleScanIntervalMs = 5000;
+
+bool IsAutoAnalyzeMemoryTight() noexcept {
+  const auto& budget = ProcessMemoryBudget::Global();
+  const size_t rss_hard = budget.RssHardLimit();
+  return rss_hard > 0 && budget.TotalUsed() >= rss_hard - (rss_hard / 5);
+}
+}  // namespace
+
+void Database::FlushPendingStatsModificationCounts() {
+  if (storage_ == nullptr || storage_->pm_ == nullptr ||
+      dirty_tables_hint_.load(std::memory_order_relaxed) == 0 ||
+      TransactionStats().active_transactions != 0) {
+    return;
+  }
+  std::vector<std::pair<std::string, uint64_t>> dirty;
+  {
+    // Snapshot under stats_freshness_mu_ and release before touching catalog or
+    // transactions so stats_freshness_mu_ stays a strict leaf lock.
+    std::scoped_lock lock(stats_freshness_mu_);
+    for (const auto& [name, st] : stats_freshness_) {
+      if (st.committed_mutations > 0) {
+        dirty.emplace_back(name, st.committed_mutations);
+      }
+    }
+  }
+  if (dirty.empty()) {
+    return;
+  }
+  bool any_written = false;
+  bool ok = true;
+  {
+    TransactionContext flush_ctx = BeginContext();
+    {
+      std::scoped_lock cat_lock(catalog_mu_);
+      if (flush_ctx.txn_.HasOtherCatalogDirtyTransactions()) {
+        ok = false;
+      } else {
+        for (const auto& [name, mods] : dirty) {
+          auto tbl_or = GetTable(flush_ctx, name);
+          if (!tbl_or.HasValue()) {
+            continue;
+          }
+          const std::string canonical(tbl_or.Value().GetSchema().Name());
+          auto meta_or = statistics_.ReadVisible(flush_ctx.txn_, canonical);
+          if (!meta_or.HasValue()) {
+            continue;
+          }
+          StatisticsMetaV8 meta;
+          if (!DecodeStatisticsMeta(meta_or.Value(), &meta) ||
+              meta.modification_count == mods) {
+            continue;
+          }
+          meta.modification_count = mods;
+          if (!UpsertStatistics(statistics_, flush_ctx.txn_, canonical,
+                                EncodeStatisticsMeta(meta))
+                   .ok()) {
+            ok = false;
+            break;
+          }
+          any_written = true;
+        }
+      }
+    }
+    if (!ok || !any_written) {
+      (void)flush_ctx.txn_.Abort();
+      return;
+    }
+    // Meta-only flush: intentionally avoids rewriting TLSTCOL8/TLSTSMP8 or
+    // bumping SchemaEpoch (PlanCache) on routine DML checkpoints.
+    if (!flush_ctx.PreCommit().ok()) {
+      return;
+    }
+  }
+  std::scoped_lock cache_lock(shared_stats_cache_mu_);
+  shared_stats_cache_lru_.clear();
+  shared_stats_cache_index_.clear();
+  shared_stats_cache_bytes_ = 0;
+}
+
 size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
   if (storage_ == nullptr || storage_->pm_ == nullptr || max_tables == 0) {
     return 0;
   }
-  if (pending_auto_analyze_hint_.load(std::memory_order_relaxed) == 0) {
-    return 0;
+  const bool has_pending =
+      pending_auto_analyze_hint_.load(std::memory_order_relaxed) > 0;
+  if (!has_pending) {
+    if (dirty_tables_hint_.load(std::memory_order_relaxed) == 0) {
+      return 0;
+    }
+    const int64_t now_ms = SteadyNowMs();
+    const int64_t last_ms =
+        last_idle_check_steady_ms_.load(std::memory_order_relaxed);
+    if (last_ms != 0 && (now_ms - last_ms) < kAutoAnalyzeIdleScanIntervalMs) {
+      return 0;
+    }
   }
   // Throttle whenever any foreground transaction is active or memory is tight.
   if (TransactionStats().active_transactions > 0) {
     return 0;
   }
-  const size_t rss_hard = ProcessMemoryBudget::Global().RssHardLimit();
-  if (rss_hard > 0 &&
-      ProcessMemoryBudget::Global().TotalUsed() * 10 >= rss_hard * 8) {
+  if (IsAutoAnalyzeMemoryTight()) {
     return 0;
   }
   bool expected = false;
@@ -3789,6 +3929,9 @@ size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
   ScopeExit release([this] {
     auto_analyze_running_.store(false, std::memory_order_release);
   });
+  if (!has_pending) {
+    last_idle_check_steady_ms_.store(SteadyNowMs(), std::memory_order_relaxed);
+  }
   return RunPendingAutoAnalyze(max_tables);
 }
 
@@ -4674,10 +4817,12 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
       }
     }
     RETURN_IF_FAIL(ctx.PreCommit());
-    if (!defer_stats && TransactionStats().active_transactions == 0) {
+    if (!defer_stats && TransactionStats().active_transactions == 0 &&
+        !IsAutoAnalyzeMemoryTight()) {
       RunPendingAutoAnalyze();
     }
   }
+  FlushPendingStatsModificationCounts();
   ASSIGN_OR_RETURN(lsn_t, ckpt_lsn, storage_->cm_->WriteCheckpoint());
   if (storage_->pm_ != nullptr) {
     std::scoped_lock vsplit_lock(VsplitCheckpointMutexFor(storage_->DBName()));

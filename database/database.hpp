@@ -408,12 +408,15 @@ class Database final : public CatalogReader {
   void MarkTableStatsPublished(std::string_view canonical_name,
                                page_id_t first_pid, uint64_t layout_generation,
                                uint64_t rows);
+  void FlushPendingStatsModificationCounts();
 
   mutable std::mutex stats_freshness_mu_;
   std::condition_variable stats_freshness_cv_;
   std::unordered_map<std::string, TableStatsFreshness> stats_freshness_;
   uint64_t next_auto_analyze_token_{0};
   std::atomic<uint64_t> pending_auto_analyze_hint_{0};
+  std::atomic<uint64_t> dirty_tables_hint_{0};
+  std::atomic<int64_t> last_idle_check_steady_ms_{0};
   std::atomic<bool> auto_analyze_running_{false};
 
   std::unique_ptr<PageStorage> storage_;
