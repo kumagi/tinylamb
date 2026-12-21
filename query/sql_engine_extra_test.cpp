@@ -4882,6 +4882,50 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_FALSE(database_->TableNeedsAutoAnalyze("df_spoof"));
 }
 
+TEST_F(SqlEngineExtraTest, BypassPlanCachePreventsProbeCachePollution) {
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE bpc_t (id INT64, v INT64)");
+  RunSql(engine_.get(), &ctx0, "INSERT INTO bpc_t VALUES (1, 10), (2, 20)");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+
+  PreparedPlanSessionCache session_cache;
+  PreparedPlanSessionCache probe_cache;
+  SqlEngine::ClearTemplateCacheForTest();
+  const uint64_t fills_before = PlanCacheStats().fills.load();
+  const uint64_t tmpl_fills_before = PlanCacheStats().template_fills.load();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+
+  auto ctx1 = database_->BeginReadOnlyContext();
+  {
+    ScopedPreparedPlanSession probe_scope(&probe_cache);
+    engine_->SetBypassPlanCache(true);
+    EXPECT_TRUE(engine_->BypassPlanCache());
+    auto p = engine_->PrepareParameterized(
+        ctx1, "SELECT v FROM bpc_t WHERE id = $1", {Value(int64_t{999})});
+    ASSERT_TRUE(p.HasValue()) << p.GetStatus();
+    auto q = engine_->Prepare(ctx1, "SELECT v FROM bpc_t WHERE id = 1");
+    ASSERT_TRUE(q.HasValue()) << q.GetStatus();
+    engine_->SetBypassPlanCache(false);
+  }
+
+  EXPECT_FALSE(engine_->BypassPlanCache());
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_before);
+  EXPECT_EQ(PlanCacheStats().template_fills.load(), tmpl_fills_before);
+  EXPECT_EQ(SqlEngine::TemplateCacheCountForTest(), 0U);
+  {
+    ScopedPreparedPlanSession session_scope(&session_cache);
+    auto r1 = engine_->PrepareParameterized(
+        ctx1, "SELECT v FROM bpc_t WHERE id = $1", {Value(int64_t{1})});
+    ASSERT_TRUE(r1.HasValue()) << r1.GetStatus();
+    EXPECT_EQ(PlanCacheStats().replays.load(), replays_before);
+    auto r2 = engine_->PrepareParameterized(
+        ctx1, "SELECT v FROM bpc_t WHERE id = $1", {Value(int64_t{2})});
+    ASSERT_TRUE(r2.HasValue()) << r2.GetStatus();
+    EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+  }
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+}
+
 TEST_F(SqlEngineExtraTest, RightSemiAndRightAntiBuildSmallLeftOverLargeRight) {
   auto ctx0 = database_->BeginContext();
   RunSql(engine_.get(), &ctx0, "CREATE TABLE rs_small (id INT64, tag INT64)");

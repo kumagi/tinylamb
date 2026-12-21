@@ -4413,11 +4413,20 @@ class PostgresServer::Impl {
                             bool suppress_exceptions, SqlEngine* pooled_engine,
                             ReplySocket* cancel_socket, bool* cancelled_out,
                             OnSuccess&& on_success, OnError&& on_error,
-                            bool* probe_cancelled_out = nullptr) {
+                            bool* probe_cancelled_out = nullptr,
+                            bool bypass_plan_cache = false) {
     try {
       SqlCpuGuard sql_affinity;
       UdfScope udf_scope(c.id);
-      PlanScope plan_cache_scope(c.plan_cache.get());
+      // ScopedPreparedPlanSession(nullptr) falls back to the thread-local
+      // cache, so isolate dummy-parameter probes in a throwaway session cache
+      // (preventing volatile_fingerprints and compiled-plan pollution).
+      std::optional<PreparedPlanSessionCache> probe_cache;
+      if (bypass_plan_cache) {
+        probe_cache.emplace();
+      }
+      PlanScope plan_cache_scope(bypass_plan_cache ? &*probe_cache
+                                                   : c.plan_cache.get());
       PlanCacheStats().pgwire_probe_executions.fetch_add(
           1, std::memory_order_relaxed);
       std::unique_ptr<TxCtx> owned_txn;
@@ -4435,6 +4444,13 @@ class PostgresServer::Impl {
                               ? *pooled_engine
                               : local_engine.emplace(*database_);
       engine.SetCapturePipelineExplain(false);
+      const bool prev_bypass_plan_cache = engine.BypassPlanCache();
+      if (bypass_plan_cache) {
+        engine.SetBypassPlanCache(true);
+      }
+      ScopeExit restore_bypass([&]() noexcept {
+        engine.SetBypassPlanCache(prev_bypass_plan_cache);
+      });
       StatusOr<QueryResult> executed =
           ExecuteServerSql(engine, *ctx, probe_sql, exec_params);
       active_txn_guard.Reset();
@@ -4588,7 +4604,9 @@ class PostgresServer::Impl {
                       return false;
                     }
                     return true;
-                  })) {
+                  },
+                  /*probe_cancelled_out=*/nullptr,
+                  /*bypass_plan_cache=*/param_count > 0)) {
             return;
           }
         }
@@ -4960,7 +4978,9 @@ class PostgresServer::Impl {
             ReportExtendedProbeError(c, st, engine, &ctx, meta_sql,
                                      std::move(error));
             return false;
-          }));
+          },
+          /*probe_cancelled_out=*/nullptr,
+          /*bypass_plan_cache=*/param_count > 0));
       return;
     }
 

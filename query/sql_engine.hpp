@@ -166,6 +166,10 @@ class SqlEngine {
   // or plan replay. Callers still supply a read-only transaction for reads.
   void RestrictToSelect() noexcept { select_only_ = true; }
   void SetBypassTemplateCache(bool v) { bypass_template_cache_ = v; }
+  void SetBypassPlanCache(bool v) noexcept { bypass_plan_cache_ = v; }
+  [[nodiscard]] bool BypassPlanCache() const noexcept {
+    return bypass_plan_cache_;
+  }
   void SetCapturePipelineExplain(bool v) noexcept {
     capture_pipeline_explain_ = v;
   }
@@ -352,6 +356,7 @@ class SqlEngine {
   std::vector<Value> plan_cache_parameters_;
   bool force_cascades_grouped_route_{false};
   bool bypass_template_cache_{false};
+  bool bypass_plan_cache_{false};
   bool capture_pipeline_explain_{false};
   bool suppress_ce_feedback_record_{false};
 

@@ -3730,9 +3730,11 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
   };
   const string types_sig = ParamTypesSignature(parameters);
   auto& spec_cache = ThreadParameterizedSpecCache();
-  if (const auto* cached = spec_cache.FindAndTouch(
-          sql_with_dollar_params, types_sig, for_update_wait_mode_)) {
-    return bind_and_prepare(*cached, cached->parse_sql, true, [] {});
+  if (!bypass_plan_cache_) {
+    if (const auto* cached = spec_cache.FindAndTouch(
+            sql_with_dollar_params, types_sig, for_update_wait_mode_)) {
+      return bind_and_prepare(*cached, cached->parse_sql, true, [] {});
+    }
   }
   auto expanded_or = ExpandDollarParameters(sql_with_dollar_params, parameters);
   if (!expanded_or.HasValue()) {
@@ -3752,8 +3754,10 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
   const bool need_rebind = expanded.parse_sql != expanded.expanded_sql;
   const string parse_sql = expanded.parse_sql;
   return bind_and_prepare(expanded, parse_sql, need_rebind, [&] {
-    spec_cache.Put(sql_with_dollar_params, types_sig, for_update_wait_mode_,
-                   std::move(expanded));
+    if (!bypass_plan_cache_) {
+      spec_cache.Put(sql_with_dollar_params, types_sig, for_update_wait_mode_,
+                     std::move(expanded));
+    }
   });
 }
 
@@ -3873,9 +3877,9 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   // A published input can shadow a cached catalog table of the same name.
   const bool has_session_local_defs =
       !inherited_shared_ctes_.empty() || HasSessionLocalDefinitions();
-  const bool use_compiled_cache = !force_cascades_grouped_route_ &&
-                                  allow_snapshot_proof_scans_ &&
-                                  catalog_clean && !has_session_local_defs;
+  const bool use_compiled_cache =
+      !bypass_plan_cache_ && !force_cascades_grouped_route_ &&
+      allow_snapshot_proof_scans_ && catalog_clean && !has_session_local_defs;
   // A prepared parameter template can have identical parser text across
   // bindings. Only original statement text can identify an exact replay.
   const string_view source_sql = !precomputed_template && templated.templatable
@@ -3892,7 +3896,8 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   // Read before parsing so a template is never stamped newer than its schema.
   const uint64_t template_epoch = database_->SchemaEpoch();
   if (!explain && templated.templatable && catalog_clean &&
-      !has_session_local_defs && !bypass_template_cache_) {
+      !has_session_local_defs && !bypass_template_cache_ &&
+      !bypass_plan_cache_) {
     if (const auto cached =
             FindTemplate(templated.fingerprint, template_epoch)) {
       if (auto rebound = BindStatementLiterals(*cached, templated.parameters);
@@ -3998,7 +4003,7 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
       !has_session_local_defs &&
       ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp() &&
       database_->SchemaEpoch() == template_epoch && !bypass_template_cache_ &&
-      !IsExplicitZeroLimit(*statement)) {
+      !bypass_plan_cache_ && !IsExplicitZeroLimit(*statement)) {
     if (auto rebound = BindStatementLiterals(*statement, templated.parameters);
         rebound.HasValue()) {
       RememberTemplate(templated.fingerprint, rebound.MoveValue(),
