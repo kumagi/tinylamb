@@ -701,6 +701,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/cascades_predicate_rules.cpp
         plan/cascades_aggregate_rules.cpp
         plan/cascades_search.cpp
+        plan/join_order/cdc.cpp
         plan/distribution.cpp
         executor/detail/rpt_transfer_graph.cpp
         plan/rpt_transfer_pass.cpp
@@ -1536,6 +1537,7 @@ add_simple_test(type/value_extra_test.cpp)
 add_simple_test(type/row_schema_extra_test.cpp)
 add_simple_test(common/util_extra_test.cpp)
 add_simple_test(plan/plan_extra_test.cpp)
+add_simple_test(plan/join_order/cdc_test.cpp)
 add_simple_test(executor/executor_extra_test.cpp)
 add_simple_test(database/database_extra_test.cpp)
 add_simple_test(database/out_of_line_storage_test.cpp)
