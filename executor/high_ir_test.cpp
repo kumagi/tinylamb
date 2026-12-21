@@ -16300,5 +16300,86 @@ TEST(HighProgramTest, C1StageOptE6ExecutionParityInterpreterAndJit) {
     check_parity("nested_masks", prog, {0, 1}, chunk, 0U, 0U, true);
   }
 }
+
+TEST(HighProgramTest, StageResultDirectWriteOwnsSlicesAndZerosTrailingNulls) {
+  // 0-row outputs.
+  {
+    const ColumnVector empty_i =
+        StageResult(ValueType::kInt64, nullptr, nullptr, 0);
+    EXPECT_EQ(empty_i.Size(), 0U);
+    const ColumnVector empty_s =
+        StageResult(ValueType::kVarChar, nullptr, nullptr, 0);
+    EXPECT_EQ(empty_s.Size(), 0U);
+  }
+
+  // 65 rows (non-multiple of 64) for INT64, DOUBLE (-0.0/NaN), and
+  // VARCHAR/BYTES (inline <=12B + out-of-line >12B owned after source dies).
+  constexpr size_t kRows = 65;
+  std::vector<int64_t> int_bits(kRows);
+  std::vector<int64_t> dbl_bits(kRows);
+  std::vector<uint8_t> nulls(kRows, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    int_bits[i] = static_cast<int64_t>(i * 3) - 20;
+    const double d = i == 1   ? -0.0
+                     : i == 2 ? std::numeric_limits<double>::quiet_NaN()
+                              : static_cast<double>(i) * 0.25;
+    dbl_bits[i] = std::bit_cast<int64_t>(d);
+    if (i == 0 || i == 63 || i == 64) nulls[i] = 1;
+  }
+  const ColumnVector ints =
+      StageResult(ValueType::kInt64, int_bits.data(), nulls.data(), kRows);
+  const ColumnVector dbls =
+      StageResult(ValueType::kDouble, dbl_bits.data(), nulls.data(), kRows);
+  ASSERT_EQ(ints.Size(), kRows);
+  ASSERT_EQ(dbls.Size(), kRows);
+  ASSERT_EQ(ints.NullBitmap().size(), 2U);
+  EXPECT_EQ(ints.NullBitmap()[1], 1ULL);  // Only bit 0 (row 64) set.
+  EXPECT_TRUE(ints.IsNull(0));
+  EXPECT_TRUE(ints.IsNull(63));
+  EXPECT_TRUE(ints.IsNull(64));
+  EXPECT_EQ(ints.ValueAt(10).AsInt64(), 10);
+  EXPECT_EQ(std::bit_cast<uint64_t>(dbls.DoubleData()[1]),
+            std::bit_cast<uint64_t>(-0.0));
+  EXPECT_TRUE(std::isnan(dbls.DoubleData()[2]));
+
+  // All non-null drops the bitmap completely.
+  std::vector<uint8_t> no_nulls(kRows, 0);
+  const ColumnVector dense =
+      StageResult(ValueType::kInt64, int_bits.data(), no_nulls.data(), kRows);
+  EXPECT_TRUE(dense.NullBitmap().empty());
+
+  // STRING/BYTES slices outlive the temporary backing buffer.
+  for (const ValueType vt : {ValueType::kVarChar, ValueType::kBytes}) {
+    std::vector<std::string> storage;
+    std::vector<StringSlice> slices(kRows);
+    std::vector<int64_t> ptr_bits(kRows);
+    {
+      for (size_t i = 0; i < kRows; ++i) {
+        storage.push_back(i % 2 == 0 ? "short" + std::to_string(i)
+                                     : "long-direct-write-payload-" +
+                                           std::to_string(i));
+        slices[i] = storage.back().size() <= StringSlice::kInlineLimit
+                        ? StringSlice::MakeInline(storage.back())
+                        : StringSlice::MakePointer(
+                              storage.back().data(),
+                              static_cast<uint32_t>(storage.back().size()));
+        ptr_bits[i] = std::bit_cast<int64_t>(&slices[i]);
+      }
+      const ColumnVector out =
+          StageResult(vt, ptr_bits.data(), nulls.data(), kRows);
+      // Poison source strings before reading back to prove arena ownership.
+      for (auto& s : storage) std::fill(s.begin(), s.end(), 'X');
+      ASSERT_EQ(out.Size(), kRows);
+      ASSERT_EQ(out.NullBitmap().size(), 2U);
+      EXPECT_EQ(out.NullBitmap()[1], 1ULL);
+      EXPECT_TRUE(out.IsNull(0));
+      EXPECT_TRUE(out.IsNull(63));
+      EXPECT_TRUE(out.IsNull(64));
+      EXPECT_EQ(out.StringViewAt(2), "short2");
+      EXPECT_EQ(out.StringViewAt(3), "long-direct-write-payload-3");
+      EXPECT_EQ(out.ValueAt(3).type, vt);
+    }
+  }
+}
 }  // namespace
 }  // namespace tinylamb

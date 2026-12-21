@@ -4883,37 +4883,83 @@ bool BindStageInputs(const DataChunk& input,
   return true;
 }
 
-// The ABI stores one word per lane. Convert the live prefix without
-// aliasing floating storage through an integer pointer.
+namespace {
+
+[[nodiscard]] bool SupportsDirectStageWrite(ValueType type) noexcept {
+  return type == ValueType::kInt64 || type == ValueType::kDate ||
+         type == ValueType::kTime || type == ValueType::kDouble;
+}
+
+// Packs LambScalar's byte-per-lane null flags into ColumnVector's bit-packed
+// null_bitmap (localized here until C.2b flips LambScalar::Output::nulls).
+[[nodiscard]] bool PackNullsU8ToU64(const uint8_t* nulls, size_t count,
+                                    uint64_t* dst) noexcept {
+  if (count == 0 || nulls == nullptr) return false;
+  uint64_t any = 0;
+  const size_t words = ((count - 1) / 64) + 1;
+  for (size_t w = 0; w < words; ++w) {
+    const size_t base = w * 64;
+    const size_t len = std::min<size_t>(64, count - base);
+    uint64_t word = 0;
+    for (size_t j = 0; j < len; ++j) {
+      word |= uint64_t{nulls[base + j] != 0} << j;
+    }
+    dst[w] = word;
+    any |= word;
+  }
+  return any != 0;
+}
+
+}  // namespace
+
+// The ABI stores one word per lane. Write directly into the destination
+// ColumnVector without boxing STRING/BYTES or double-copying DOUBLE.
 ColumnVector StageResult(ValueType type, const int64_t* bits,
                          const uint8_t* nulls, size_t count) {
-  ColumnVector result(type, count);
   if (LambScalar::SliceInput(type)) {
-    // The arena is invocation-local. Copy the live prefix into the result
-    // column before releasing its descriptors, including for wide maps.
+    // The stage arena is invocation-local. Copy out-of-line slices directly
+    // into the column's owned StringArena (inline <=12B stays zero-alloc).
+    ColumnVector result;
+    auto dw = result.BeginDirectWrite(type, count);
+    const ScopeExit abort_dw([&]() noexcept { result.AbortDirectWrite(); });
+    auto* dst = static_cast<StringSlice*>(dw.data);
+    bool has_nulls = false;
     for (size_t i = 0; i < count; ++i) {
       if (nulls[i]) {
-        result.Append(Value());
+        dw.null_bitmap[i >> 6] |= uint64_t{1} << (i & 63U);
+        has_nulls = true;
         continue;
       }
-      const auto text = std::bit_cast<const StringSlice*>(bits[i])->View();
-      result.Append(type == ValueType::kBytes ? Value::Bytes(text)
-                                              : Value(std::string(text)));
+      dst[i] =
+          dw.StoreSlice(std::bit_cast<const StringSlice*>(bits[i])->View());
     }
-  } else if (type == ValueType::kNumeric) {
+    result.CommitDirectWrite(count, has_nulls);
+    return result;
+  }
+  if (type == ValueType::kNumeric) {
     // Numeric results borrow arena storage until the batch is published.
     // Read only live pointers and preserve the exact coefficient and scale.
+    ColumnVector result(type, count);
     for (size_t i = 0; i < count; ++i)
       result.Append(nulls[i] ? Value()
                              : Value::Numeric(
                                    *std::bit_cast<const Numeric128*>(bits[i])));
-  } else if (type == ValueType::kDouble) {
-    std::array<double, kDefaultVectorSize> values;
-    for (size_t i = 0; i < count; ++i)
-      values[i] = std::bit_cast<double>(bits[i]);
-    result.AppendDoubleBatch(values.data(), nulls, count);
-  } else
-    result.AppendIntBatch(type, false, bits, nulls, count);
+    return result;
+  }
+  if (SupportsDirectStageWrite(type)) {
+    static_assert(sizeof(double) == sizeof(int64_t));
+    ColumnVector result;
+    auto dw = result.BeginDirectWrite(type, count);
+    const ScopeExit abort_dw([&]() noexcept { result.AbortDirectWrite(); });
+    if (count > 0) {
+      std::memcpy(dw.data, bits, count * sizeof(int64_t));
+    }
+    const bool has_nulls = PackNullsU8ToU64(nulls, count, dw.null_bitmap);
+    result.CommitDirectWrite(count, has_nulls);
+    return result;
+  }
+  ColumnVector result(type, count);
+  result.AppendIntBatch(type, false, bits, nulls, count);
   return result;
 }
 
@@ -6207,8 +6253,24 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                                            decimal_frames, sp);
     });
   };
+  const auto binding_output_type =
+      [&](const SharedCompiledProject::Output& binding) noexcept -> ValueType {
+    return projection.dag
+               ? projection.dag->stage.program
+                     .code[std::get<SharedCompiledProject::Root>(binding).id]
+                     .type
+               : std::get<LambProjectionStage::Bound>(binding)
+                     .stage.program.code.back()
+                     .type;
+  };
   std::array<uint32_t, kDefaultVectorSize> logical, physical;
   std::optional<LambStageArena> arena;
+  std::vector<ColumnVector> direct_cols;
+  std::vector<ColumnVector::DirectWrite> direct_writes;
+  std::vector<uint8_t> is_direct;
+  const ScopeExit abort_direct([&]() noexcept {
+    for (auto& col : direct_cols) col.AbortDirectWrite();
+  });
   uint64_t count = 0;
   if (!native) {
     std::vector<const LambProjectionStage::Bound*> maps_to_run;
@@ -6279,6 +6341,22 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       else
         arena.emplace();
     }
+    direct_cols.resize(maps);
+    direct_writes.resize(maps);
+    is_direct.assign(maps, 0);
+    size_t direct_idx = 0;
+    for (const auto& binding : projection.outputs) {
+      if (std::holds_alternative<size_t>(binding)) continue;
+      const ValueType type = binding_output_type(binding);
+      if (SupportsDirectStageWrite(type)) {
+        direct_writes[direct_idx] =
+            direct_cols[direct_idx].BeginDirectWrite(type, n);
+        results[direct_idx].values =
+            reinterpret_cast<int64_t*>(direct_writes[direct_idx].data);
+        is_direct[direct_idx] = 1;
+      }
+      ++direct_idx;
+    }
     count = kernel->RunStage(
         results, input.HasSelection() ? input.Selection().data() : nullptr, n,
         predicates.data(), stage ? stage->literals.data() : nullptr,
@@ -6294,6 +6372,12 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     if (!filter) logical[i] = static_cast<uint32_t>(i);
     if (logical[i] >= n) return Status::kInvalidArgument;
     physical[i] = static_cast<uint32_t>(input.MapRowIndex(logical[i]));
+  }
+  for (size_t mi = 0; mi < direct_cols.size(); ++mi) {
+    if (!is_direct[mi]) continue;
+    const bool has_nulls = PackNullsU8ToU64(results[mi].nulls, count,
+                                            direct_writes[mi].null_bitmap);
+    direct_cols[mi].CommitDirectWrite(count, has_nulls);
   }
 
   // Last-use transfers are possible only for unfiltered owned input.
@@ -6319,16 +6403,11 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       dst.SetAllowHeterogeneous(src.AllowHeterogeneous() ||
                                 src.IsHeterogeneous());
       dst.AppendGatherFrom(src, physical.data(), count);
+    } else if (index < direct_cols.size() && is_direct[index]) {
+      cols.push_back(std::move(direct_cols[index++]));
     } else {
       const auto& result = results[index++];
-      const auto type =
-          projection.dag
-              ? projection.dag->stage.program
-                    .code[std::get<SharedCompiledProject::Root>(binding).id]
-                    .type
-              : std::get<LambProjectionStage::Bound>(binding)
-                    .stage.program.code.back()
-                    .type;
+      const auto type = binding_output_type(binding);
       cols.push_back(StageResult(type, result.values, result.nulls, count));
     }
   }
