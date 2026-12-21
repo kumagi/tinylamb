@@ -2568,11 +2568,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           for (size_t c = 0; c < schema.ColumnCount(); ++c) {
             const auto& from = stream.schema.GetColumn(c);
             const auto& to = schema.GetColumn(c);
-            if (from.Type() != to.Type() ||
-                from.IsUnsigned() != to.IsUnsigned() ||
-                from.GetCollation() != to.GetCollation() ||
-                from.IsInterval() != to.IsInterval() ||
-                from.GetTextDomain() != to.GetTextDomain()) {
+            if (!SameSetDomain(from, to)) {
               origin.reset();
               break;
             }

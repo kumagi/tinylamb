@@ -8788,6 +8788,50 @@ TEST(HighProgramTest, OnlyEnforcedIndexPredicatesEstablishRanges) {
   }
 }
 
+TEST(HighProgramTest, SetBoundsRespectAllBranchesAndOperandOrder) {
+  const Plan input = Input("t");
+  auto greater = [](const Plan& src, int value) -> Plan {
+    auto predicate =
+        BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(value)));
+    return std::make_shared<SelectionPlan>(src, predicate, src->GetStats());
+  };
+  const Plan a = greater(input, 4), b = greater(input, 6);
+  auto check = [&](SetOperationKind op, const Plan& left, const Plan& right,
+                   int value, bool implied) {
+    SCOPED_TRACE(static_cast<int>(op));
+    auto set =
+        std::make_shared<SetOperationPlan>(std::vector<Plan>{left, right}, op);
+    const auto high = ImportHigh(greater(set, value));
+    ASSERT_SUCCESS(high.GetStatus());
+    EXPECT_EQ(high.Instructions().back().predicate_enforced, implied);
+  };
+  using enum SetOperationKind;
+  for (auto op : {kUnion, kUnionAll}) {
+    check(op, a, b, 3, true);
+    check(op, b, a, 5, false);
+    check(op, a, input, 3, false);
+    check(op, b, b, 5, true);
+  }
+  for (auto op : {kIntersect, kIntersectAll}) {
+    check(op, input, b, 5, true);
+    check(op, a, b, 5, true);
+    check(op, b, input, 7, false);
+  }
+  Column narrow("x", ValueType::kInt64);
+  narrow.SetIntegerBits(16);
+  Plan narrow_input = std::make_shared<ValuesPlan>(
+      Schema("s", {Column("k", ValueType::kInt64),
+                   Column("s", ValueType::kInt64), narrow}),
+      std::vector<Row>{Row({Value(1), Value(2), Value(5)})});
+  for (auto op : {kExcept, kExceptAll}) {
+    check(op, b, input, 5, true);
+    check(op, a, b, 5, false);
+    check(op, input, b, 3, false);
+    check(op, b, narrow_input, 5, false);
+  }
+}
+
 TEST(HighProgramTest, BoundFollowsOnlyDirectMapOutputsAndGroupKeys) {
   const Plan source = Input("t");
   const auto key = ColumnValueExp("t.k");

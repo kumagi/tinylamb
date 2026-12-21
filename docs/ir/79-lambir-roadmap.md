@@ -76,6 +76,8 @@
 
 **W1.2 の R3**。[整数の範囲条件](73-execution-contract.md) から後続フィルタの含意と矛盾を判定する。入力変更時は削減前の述語から再解析する。[証明と機械整数の検査範囲](78-verification.md) を参照。[BoundFollowsOnlyDirectMapOutputsAndGroupKeys](../../executor/high_ir_test.cpp) で射影と集約キーを通過する直接列と計算列を区別し、エラーを隠す簡約と同一 AND 内の循環した根拠を拒否する。[OnlyEnforcedIndexPredicatesEstablishRanges](../../executor/high_ir_test.cpp) で通常・被覆インデックスの残余条件を照合した。一般の式の値域、走査時の圧縮列の保証については引き続き検証する。
 
+**W1.1 の G2・G3**。集合演算の [範囲の合流](73-execution-contract.md) と列要求、実行時フィルタの転送で型の一致を同じ規則で検査する。[SetBoundsRespectAllBranchesAndOperandOrder](../../executor/high_ir_test.cpp) は 6 演算で共有入力、未知の枝、左右の非対称性、異なる整数幅を確認する。
+
 **W1.2 の R4**。最大 1 行の入力で ORDER BY、TopN、DISTINCT を省く。[上限と入力消費の条件](73-execution-contract.md) を編集後に再検査し、[Lean の恒等性](78-verification.md) と [SingletonBlockersForwardRowsAndLoseTheirCompletion](../../executor/high_ir_test.cpp) で空、1 行、再束縛、完了通知を検査する。一般の空枝の簡約、外部結合の NULL 補完と JIT 費用の抑制は残る。
 
 **W1.3 の列要求**。G3 の要求と R7 の式を省略できる条件を混合射影でも共有する。不要な安全な式を削除し、失敗し得る式と評価順を保持する。[実行契約](73-execution-contract.md) と [Lean の前提と反例](78-verification.md) を参照。固定幅の境界と領域を含む混合射影は全列を保持する。

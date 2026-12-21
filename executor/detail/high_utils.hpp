@@ -20,6 +20,13 @@ inline size_t SaturatingMul(size_t a, size_t b) noexcept {
   return b != 0 && a > kMaxSizeT / b ? kMaxSizeT : a * b;
 }
 
+// Set positions are ordinal. Ignore names and storage constraints, but
+// preserve the entire value domain, including nested and semantic types.
+inline bool SameSetDomain(const Column& src, const Column& dst) {
+  return src.Type() != ValueType::kNull &&
+         src.Projected({}) == dst.Projected({});
+}
+
 inline std::optional<size_t> ResolveColumnOffset(const Schema& schema,
                                                  const ColumnName& name) {
   const int off = schema.Offset(name);

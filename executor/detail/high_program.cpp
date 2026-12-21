@@ -2262,6 +2262,10 @@ Expression ShiftSlotExpr(  // NOLINT(misc-no-recursion)
 
 void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
   struct Interval {
+    static bool Accepts(const Column& col) {
+      return col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+             !col.IsBool() && !col.IsInterval();
+    }
     int64_t lo = INT64_MIN, hi = INT64_MAX;
     void Intersect(const Int64Bound& b) {
       if (b.lower)
@@ -2279,8 +2283,7 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
       auto b = ExtractInt64Bound(c);
       if (!b || b->type != ValueType::kInt64) return Relation::kUnknown;
       const auto slot = high_detail::ResolveColumnOffset(schema, b->column);
-      if (!slot || !b->Matches(schema.GetColumn(*slot)) ||
-          schema.GetColumn(*slot).IsBool())
+      if (!slot || !Interval::Accepts(schema.GetColumn(*slot)))
         return Relation::kUnknown;
       ranges[*slot].Intersect(*b);
       if (!prior) return Relation::kUnknown;
@@ -2392,11 +2395,51 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
               input, keys[output].expression);
           if (!slot || output >= n.schema.ColumnCount()) continue;
           const auto& col = n.schema.GetColumn(output);
-          if (col.Type() != ValueType::kInt64 || col.IsBool() ||
-              col.IsUnsigned())
-            continue;
+          if (!Interval::Accepts(col)) continue;
           if (auto prior = ranges.find(*slot); prior != ranges.end())
             cur.ranges.emplace(output, prior->second);
+        }
+        break;
+      }
+      case HighOp::kSet: {
+        if (n.inputs.empty()) break;
+        // Only a non-NULL integer kept in the same domain supports a
+        // downstream comparison. Multiplicity changes neither bound.
+        using enum SetOperationKind;
+        const auto kind = n.Set()->operation;
+        for (size_t slot = 0; slot < n.schema.ColumnCount(); ++slot) {
+          if (!Interval::Accepts(n.schema.GetColumn(slot))) continue;
+          std::optional<Interval> merged;
+          for (const auto& edge : n.inputs) {
+            const auto& input = nodes_[edge.producer].schema;
+            if (slot >= input.ColumnCount() ||
+                !high_detail::SameSetDomain(input.GetColumn(slot),
+                                            n.schema.GetColumn(slot))) {
+              merged.reset();
+              break;
+            }
+            // EXCEPT keeps only left rows, but right inputs participate in
+            // common type inference even when their bounds are irrelevant.
+            if (merged && (kind == kExcept || kind == kExceptAll)) continue;
+            const auto& ranges = guaranteed[edge.producer].ranges;
+            const auto fact = ranges.find(slot);
+            if (fact == ranges.end()) {
+              if (kind == kIntersect || kind == kIntersectAll) continue;
+              merged.reset();
+              break;
+            }
+            const auto& r = fact->second;
+            if (!merged)
+              merged = r;
+            else if (kind == kUnion || kind == kUnionAll) {
+              merged->lo = std::min(merged->lo, r.lo);
+              merged->hi = std::max(merged->hi, r.hi);
+            } else {
+              merged->lo = std::max(merged->lo, r.lo);
+              merged->hi = std::min(merged->hi, r.hi);
+            }
+          }
+          if (merged) cur.ranges.emplace(slot, *merged);
         }
         break;
       }
@@ -3297,9 +3340,7 @@ void HighProgram::Propagate(LambOp& node) {
         for (size_t i = 0; i < node.live.size(); ++i) {
           const auto& col = src.GetColumn(i);
           const auto& target = node.schema.GetColumn(i);
-          if (col.Type() == ValueType::kNull || col.Type() != target.Type() ||
-              col.IsUnsigned() != target.IsUnsigned() ||
-              col.IsInterval() != target.IsInterval() ||
+          if (!high_detail::SameSetDomain(col, target) ||
               src.Offset(col.Name()) != static_cast<int>(i)) {
             for (auto& input : node.inputs) All(input.required);
             return;
