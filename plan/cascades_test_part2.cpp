@@ -5,6 +5,9 @@
 #include "expression/array_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/incremental_sort_plan.hpp"
+#include "plan/merge_join_plan.hpp"
+#include "plan/projection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "type/collation.hpp"
@@ -3499,6 +3502,204 @@ TEST(CascadesTest, WaveE1SearchOrderingEnforcerLimitDopSpillAndDeepTree) {
         engine.Optimize(cur, PhysicalProperties{}, impl, RuleContext::Empty());
     ASSERT_TRUE(best.has_value());
     EXPECT_DOUBLE_EQ(best->cost, 2.0 * static_cast<double>(kDepth) - 1.0);
+  }
+}
+
+TEST(CascadesTest, WaveE1SearchReviewRegressionFixes) {
+  const RuleSet empty_rules;
+
+  // 1. Unordered soft-prefix winner must never be fed into IncrementalSortPlan.
+  {
+    Schema sc("t",
+              {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId root = memo.Build({"t"});
+    auto unord = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    SearchEngine engine(memo, empty_rules);
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression&,
+                    const std::vector<BestPlan>&, const PhysicalProperties&,
+                    const RuleContext&) {
+      return std::vector<PlanAlternative>{PlanAlternative{
+          .plan = unord, .local_cost = 1.0, .estimated_rows = 100.0}};
+    };
+    PhysicalProperties soft_a;
+    soft_a.ordering = {ColumnName("t", "a")};
+    soft_a.sort_ascending = {true};
+    soft_a.ordering_required = false;
+    ASSERT_TRUE(
+        engine.Optimize(root, soft_a, impl, RuleContext::Empty()).has_value());
+
+    PhysicalProperties hard_ab;
+    hard_ab.ordering = {ColumnName("t", "a"), ColumnName("t", "b")};
+    hard_ab.sort_ascending = {true, true};
+    hard_ab.ordering_required = true;
+    const auto best =
+        engine.Optimize(root, hard_ab, impl, RuleContext::Empty());
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan->NodeKind(), PlanKind::kSort);
+    EXPECT_NE(best->plan->NodeKind(), PlanKind::kIncrementalSort);
+  }
+
+  // 3. Projection dropping a prefix key stops ordering propagation.
+  {
+    Schema sc("t",
+              {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId root = memo.Build({"t"});
+    auto leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    auto sorted = std::make_shared<SortPlan>(
+        leaf, std::vector<SortKey>{
+                  {ColumnValueExp("t.a"), true, true, Collation::kBinary},
+                  {ColumnValueExp("t.b"), true, true, Collation::kBinary}});
+    auto proj = std::make_shared<ProjectionPlan>(
+        sorted, std::vector<ColumnName>{ColumnName("t", "b")});
+    SearchEngine engine(memo, empty_rules);
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression&,
+                    const std::vector<BestPlan>&, const PhysicalProperties&,
+                    const RuleContext&) {
+      return std::vector<PlanAlternative>{PlanAlternative{
+          .plan = proj, .local_cost = 1.0, .estimated_rows = 10.0}};
+    };
+    PhysicalProperties req_b;
+    req_b.ordering = {ColumnName("t", "b")};
+    req_b.sort_ascending = {true};
+    req_b.ordering_required = true;
+    const auto best = engine.Optimize(root, req_b, impl, RuleContext::Empty());
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan->NodeKind(), PlanKind::kSort);
+  }
+
+  // 5. MergeJoin does not claim left-child ordering beyond LeftKeys().
+  {
+    Schema lsc(
+        "l", {Column("k", ValueType::kInt64), Column("b", ValueType::kInt64)});
+    Schema rsc("r", {Column("k", ValueType::kInt64)});
+    Memo memo;
+    memo.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+    const GroupId root = memo.Build({"l", "r"});
+    auto lsorted = std::make_shared<SortPlan>(
+        std::make_shared<ValuesPlan>(lsc, std::vector<Row>{}),
+        std::vector<SortKey>{
+            {ColumnValueExp("l.k"), true, true, Collation::kBinary},
+            {ColumnValueExp("l.b"), true, true, Collation::kBinary}});
+    auto rsorted = std::make_shared<SortPlan>(
+        std::make_shared<ValuesPlan>(rsc, std::vector<Row>{}),
+        std::vector<SortKey>{
+            {ColumnValueExp("r.k"), true, true, Collation::kBinary}});
+    auto mj = std::make_shared<MergeJoinPlan>(
+        lsorted, std::vector<ColumnName>{ColumnName("l", "k")}, rsorted,
+        std::vector<ColumnName>{ColumnName("r", "k")}, JoinKind::kInner);
+    SearchEngine engine(memo, empty_rules);
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression&,
+                    const std::vector<BestPlan>&, const PhysicalProperties&,
+                    const RuleContext&) {
+      return std::vector<PlanAlternative>{PlanAlternative{
+          .plan = mj, .local_cost = 1.0, .estimated_rows = 10.0}};
+    };
+    PhysicalProperties req_k;
+    req_k.ordering = {ColumnName("l", "k")};
+    req_k.sort_ascending = {true};
+    req_k.ordering_required = true;
+    const auto best_k =
+        engine.Optimize(root, req_k, impl, RuleContext::Empty());
+    ASSERT_TRUE(best_k.has_value());
+    EXPECT_EQ(best_k->plan->NodeKind(), PlanKind::kMergeJoin);
+
+    PhysicalProperties req_kb;
+    req_kb.ordering = {ColumnName("l", "k"), ColumnName("l", "b")};
+    req_kb.sort_ascending = {true, true};
+    req_kb.ordering_required = true;
+    const auto best_kb =
+        engine.Optimize(root, req_kb, impl, RuleContext::Empty());
+    ASSERT_TRUE(best_kb.has_value());
+    EXPECT_EQ(best_kb->plan->NodeKind(), PlanKind::kIncrementalSort);
+  }
+
+  // 9. order_enforcer_elided preserves startup_cost and scores via
+  //    ScoreForLimitProps.
+  {
+    Schema sc("t", {Column("x", ValueType::kInt64)});
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId root = memo.Build({"t"});
+    auto leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    auto ord_block = std::make_shared<SortPlan>(
+        leaf, std::vector<SortKey>{
+                  {ColumnValueExp("t.x"), true, true, Collation::kBinary}});
+    auto ord_pipe = std::make_shared<SortPlan>(
+        std::make_shared<ValuesPlan>(
+            sc, std::vector<Row>{Row({Value(int64_t{1})})}),
+        std::vector<SortKey>{
+            {ColumnValueExp("t.x"), true, true, Collation::kBinary}});
+    SearchEngine engine(memo, empty_rules);
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression&,
+                    const std::vector<BestPlan>&, const PhysicalProperties&,
+                    const RuleContext&) {
+      return std::vector<PlanAlternative>{
+          PlanAlternative{.plan = ord_block,
+                          .local_cost = 1000.0,
+                          .estimated_rows = 10000.0,
+                          .startup_cost = 900.0,
+                          .has_startup_cost = true},
+          PlanAlternative{.plan = ord_pipe,
+                          .local_cost = 1500.0,
+                          .estimated_rows = 10000.0,
+                          .startup_cost = 10.0,
+                          .has_startup_cost = true}};
+    };
+    PhysicalProperties req;
+    req.ordering = {ColumnName("t", "x")};
+    req.sort_ascending = {true};
+    req.ordering_required = true;
+    req.limit_hint = 10;
+    const auto best = engine.Optimize(root, req, impl, RuleContext::Empty());
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan.get(), ord_pipe.get());
+    EXPECT_DOUBLE_EQ(best->startup_cost, 10.0);
+  }
+
+  // 10. Unary blocking ComputeCombinedStartup respects child_cost_override.
+  {
+    Schema sc("t", {Column("x", ValueType::kInt64)});
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId child = memo.Build({"t"});
+    const GroupId root = memo.EnsureDerivedGroup({"t"}, "override_top");
+    EXPECT_TRUE(
+        memo.TryAddExpression(
+                root, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                        .children = {child},
+                                        .limit_count = 5})
+            .HasValue());
+    auto leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    auto sort_plan = std::make_shared<SortPlan>(
+        leaf, std::vector<SortKey>{
+                  {ColumnValueExp("t.x"), true, true, Collation::kBinary}});
+    SearchEngine engine(memo, empty_rules);
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                    const std::vector<BestPlan>&, const PhysicalProperties&,
+                    const RuleContext&) {
+      if (e.operation == LogicalOperator::kScan) {
+        return std::vector<PlanAlternative>{
+            PlanAlternative{.plan = leaf,
+                            .local_cost = 1000.0,
+                            .estimated_rows = 100.0,
+                            .startup_cost = 1000.0,
+                            .has_startup_cost = true}};
+      }
+      return std::vector<PlanAlternative>{
+          PlanAlternative{.plan = sort_plan,
+                          .local_cost = 50.0,
+                          .estimated_rows = 5.0,
+                          .child_cost_override = 100.0}};
+    };
+    const auto best =
+        engine.Optimize(root, PhysicalProperties{}, impl, RuleContext::Empty());
+    ASSERT_TRUE(best.has_value());
+    EXPECT_DOUBLE_EQ(best->cost, 150.0);
+    EXPECT_LE(best->startup_cost, best->cost);
   }
 }
 

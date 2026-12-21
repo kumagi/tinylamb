@@ -33,6 +33,7 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/log_message.hpp"
+#include "common/parallel_work.hpp"
 #include "common/random_string.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
@@ -2802,6 +2803,188 @@ TEST_F(PlanTest, WaveE1SearchEffectiveDopAndRowBytesAndBudgetSplit) {
   const size_t budget_4 = cascades::DefaultPlannerOperatorMemoryBudgetBytes(4);
   EXPECT_LT(budget_4, budget_1);
   EXPECT_EQ(budget_4, budget_1 / 4);
+}
+
+TEST_F(PlanTest, WaveE1SearchReviewRuleAndIndexFixes) {
+  // 2 & 4 & 7. Pinned-key und:ci IndexScan, SkipScanDistinct DESC/und:ci, and
+  // clustered und:ci FullScan must not falsely satisfy binary ordering.
+  {
+    Column k0("k0", ValueType::kInt64, Constraint(Constraint::kNotNull));
+    Column k1("k1", ValueType::kVarChar, Constraint(Constraint::kNotNull));
+    k1.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Schema sc("PinnedCiTbl", {k0, k1});
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(ctx, sc));
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value("a")})).GetStatus());
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value("b")})).GetStatus());
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "PinnedCiTbl",
+        IndexSchema("idx_k0_k1", {0, 1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "PinnedCiTbl",
+        IndexSchema("idx_k1_uniq", {1}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(ctx, "PinnedCiTbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          ctx.GetTable("PinnedCiTbl"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                          ctx.GetStats("PinnedCiTbl"));
+    cascades::Memo memo;
+    memo.SetTableSchemas({{"PinnedCiTbl", tbl->GetSchema()}});
+    const cascades::GroupId root = memo.Build({"PinnedCiTbl"});
+    const cascades::RuleSet empty_rules;
+    cascades::SearchEngine engine(memo, empty_rules);
+
+    auto run_for_plan = [&](Plan p, const cascades::PhysicalProperties& req) {
+      auto impl = [&](cascades::GroupId, const cascades::Memo&,
+                      const cascades::LogicalExpression&,
+                      const std::vector<cascades::BestPlan>&,
+                      const cascades::PhysicalProperties&,
+                      const cascades::RuleContext&) {
+        return std::vector<cascades::PlanAlternative>{cascades::PlanAlternative{
+            .plan = p, .local_cost = 1.0, .estimated_rows = 2.0}};
+      };
+      return engine.Optimize(root, req, impl, cascades::RuleContext::Empty());
+    };
+
+    cascades::PhysicalProperties req_k1_bin;
+    req_k1_bin.ordering = {ColumnName("PinnedCiTbl", "k1")};
+    req_k1_bin.sort_ascending = {true};
+    req_k1_bin.sort_collations = {"binary"};
+    req_k1_bin.ordering_required = true;
+
+    // Pinned k0 = 1, trailing k1 is und:ci.
+    const Index& comp_idx = tbl->GetIndex(0);
+    auto iscan = std::make_shared<IndexScanPlan>(
+        *tbl, comp_idx, *stats, std::vector<Value>{Value(int64_t{1})},
+        std::vector<Value>{Value(int64_t{1})}, true, Expression(),
+        std::vector<ColumnName>{ColumnName("PinnedCiTbl", "k1")});
+    const auto iscan_best = run_for_plan(iscan, req_k1_bin);
+    ASSERT_TRUE(iscan_best.has_value());
+    EXPECT_EQ(iscan_best->plan->NodeKind(), PlanKind::kSort);
+
+    // SkipScanDistinct DESC and und:ci.
+    const Index& k1_idx = tbl->GetIndex(1);
+    Schema k1_sc("PinnedCiTbl", {tbl->GetSchema().GetColumn(1)});
+    std::vector<NamedExpression> sel_k1{
+        NamedExpression("k1", ColumnValueExp("PinnedCiTbl.k1"))};
+    auto ss_desc = std::make_shared<SkipScanDistinctPlan>(*tbl, k1_idx, *stats,
+                                                          false, sel_k1, k1_sc);
+    cascades::PhysicalProperties req_k1_ci_desc;
+    req_k1_ci_desc.ordering = {ColumnName("PinnedCiTbl", "k1")};
+    req_k1_ci_desc.sort_ascending = {false};
+    req_k1_ci_desc.sort_collations = {"und:ci"};
+    req_k1_ci_desc.ordering_required = true;
+    const auto ss_desc_best = run_for_plan(ss_desc, req_k1_ci_desc);
+    ASSERT_TRUE(ss_desc_best.has_value());
+    EXPECT_EQ(ss_desc_best->plan->NodeKind(), PlanKind::kSort);
+
+    auto ss_asc_ci = std::make_shared<SkipScanDistinctPlan>(
+        *tbl, k1_idx, *stats, true, sel_k1, k1_sc);
+    const auto ss_bin_best = run_for_plan(ss_asc_ci, req_k1_bin);
+    ASSERT_TRUE(ss_bin_best.has_value());
+    EXPECT_EQ(ss_bin_best->plan->NodeKind(), PlanKind::kSort);
+
+    // Clustered und:ci FullScan.
+    auto fscan = std::make_shared<FullScanPlan>(*tbl, *stats);
+    ASSERT_TRUE(fscan->ReportsClusteredOrder());
+    const auto fscan_best = run_for_plan(fscan, req_k1_bin);
+    ASSERT_TRUE(fscan_best.has_value());
+    EXPECT_EQ(fscan_best->plan->NodeKind(), PlanKind::kSort);
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // 8 & 11 & 13. HashJoin startup excludes probe work, EffectivePlannerDop(0)
+  // honors ParallelWorkerCount, and MergeJoin keeps kUnknownSortRowsFloor.
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left_table,
+                          ctx.GetTable("Sc1"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right_table,
+                          ctx.GetTable("Sc2"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, left_stats,
+                          ctx.GetStats("Sc1"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, right_stats,
+                          ctx.GetStats("Sc2"));
+    Plan left_u = std::make_shared<FullScanPlan>(*left_table, *left_stats);
+    Plan right_u = std::make_shared<FullScanPlan>(*right_table, *right_stats);
+    cascades::Memo memo;
+    const cascades::GroupId root = memo.Build({"Sc1", "Sc2"});
+    cascades::LogicalExpression logical = memo.Get(root).expressions.front();
+    logical.predicate = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("Sc1", "c1")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("Sc2", "d1")));
+    const std::vector<cascades::BestPlan> children{
+        cascades::BestPlan{.plan = left_u, .estimated_rows = 10000.0},
+        cascades::BestPlan{.plan = right_u, .estimated_rows = 20000.0}};
+    const cascades::ImplementationRule* hash_rule = nullptr;
+    const cascades::ImplementationRule* merge_rule = nullptr;
+    for (const auto& rule : DefaultImplementationRules().Rules()) {
+      if (rule.Name() == "hash_join") {
+        hash_rule = &rule;
+      } else if (rule.Name() == "merge_join") {
+        merge_rule = &rule;
+      }
+    }
+    ASSERT_NE(hash_rule, nullptr);
+    ASSERT_NE(merge_rule, nullptr);
+
+    cascades::RuleContext ctx_1t;
+    ctx_1t.effective_dop = 1;
+    const auto hj_1t = hash_rule->Apply(memo, root, logical, children,
+                                        cascades::PhysicalProperties{}, ctx_1t);
+    ASSERT_FALSE(hj_1t.empty());
+    EXPECT_TRUE(hj_1t[0].has_startup_cost);
+    EXPECT_NEAR(hj_1t[0].local_cost, 35000.0, 1e-5);
+    EXPECT_NEAR(hj_1t[0].startup_cost, 15000.0, 1e-5);
+
+    const size_t auto_dop = ParallelWorkerCount(2);
+    cascades::RuleContext ctx_auto;
+    cascades::RuleContext ctx_explicit;
+    ctx_explicit.effective_dop = auto_dop;
+    const auto hj_auto =
+        hash_rule->Apply(memo, root, logical, children,
+                         cascades::PhysicalProperties{}, ctx_auto);
+    const auto hj_exp =
+        hash_rule->Apply(memo, root, logical, children,
+                         cascades::PhysicalProperties{}, ctx_explicit);
+    ASSERT_FALSE(hj_auto.empty());
+    ASSERT_FALSE(hj_exp.empty());
+    EXPECT_DOUBLE_EQ(hj_auto[0].local_cost, hj_exp[0].local_cost);
+    if (auto_dop > 1) {
+      EXPECT_LT(hj_auto[0].local_cost, hj_1t[0].local_cost);
+    }
+
+    const std::vector<cascades::BestPlan> zero_children{
+        cascades::BestPlan{.plan = left_u, .estimated_rows = 0.0},
+        cascades::BestPlan{.plan = right_u, .estimated_rows = 0.0}};
+    const auto mj_zero =
+        merge_rule->Apply(memo, root, logical, zero_children,
+                          cascades::PhysicalProperties{}, ctx_1t);
+    ASSERT_FALSE(mj_zero.empty());
+    EXPECT_TRUE(std::isfinite(mj_zero[0].local_cost));
+    EXPECT_GT(mj_zero[0].local_cost, 0.0);
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<cascades::BestPlan> nan_children{
+        cascades::BestPlan{.plan = left_u, .estimated_rows = nan},
+        cascades::BestPlan{.plan = right_u, .estimated_rows = nan}};
+    const auto mj_nan =
+        merge_rule->Apply(memo, root, logical, nan_children,
+                          cascades::PhysicalProperties{}, ctx_1t);
+    ASSERT_FALSE(mj_nan.empty());
+    EXPECT_TRUE(std::isfinite(mj_nan[0].local_cost));
+    ASSERT_SUCCESS(ctx.Abort());
+  }
 }
 
 }  // namespace tinylamb

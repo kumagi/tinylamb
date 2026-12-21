@@ -2061,12 +2061,12 @@ TEST_F(OptimizerTest, OrderedInputsPreferMergeJoinCost) {
   }
   ASSERT_NE(hash_rule, nullptr);
   ASSERT_NE(merge_rule, nullptr);
+  cascades::RuleContext ctx_1t;
+  ctx_1t.effective_dop = 1;
   const auto hash = hash_rule->Apply(memo, root, logical, children,
-                                     cascades::PhysicalProperties{},
-                                     cascades::RuleContext::Empty());
+                                     cascades::PhysicalProperties{}, ctx_1t);
   const auto merge = merge_rule->Apply(memo, root, logical, children,
-                                       cascades::PhysicalProperties{},
-                                       cascades::RuleContext::Empty());
+                                       cascades::PhysicalProperties{}, ctx_1t);
   ASSERT_FALSE(hash.empty());
   ASSERT_FALSE(merge.empty());
   double hash_cost = std::numeric_limits<double>::max();

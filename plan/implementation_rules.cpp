@@ -279,12 +279,18 @@ Expr CombineOrNull(const Exprs& es) {
   return es.empty() ? nullptr : CombineConjuncts(es);
 }
 
-size_t EffectivePlannerDop(const RC& ctx, double /*rows*/,
-                           bool allow_parallel) {
-  if (!allow_parallel || ctx.effective_dop == 0) {
+size_t EffectivePlannerDop(const RC& ctx, double rows, bool allow_parallel) {
+  if (!allow_parallel) {
     return 1;
   }
-  return ctx.effective_dop;
+  if (ctx.effective_dop > 0) {
+    return ctx.effective_dop;
+  }
+  const size_t work =
+      std::isfinite(rows) && rows > 0.0
+          ? std::max<size_t>(1, static_cast<size_t>((rows + 16383.0) / 16384.0))
+          : size_t{1};
+  return ParallelWorkerCount(work);
 }
 
 double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
@@ -4004,16 +4010,14 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         double flip_delta = 0.0;
         if (build_l != bl) {
           // Recompute build-side memory & spill penalty when DF flips build.
-          const c::MemoryBudget new_b = c::EffectiveMemoryBudget(
-              ctx, bp->GetSchema(),
-              c::DefaultPlannerOperatorMemoryBudgetBytes(
-                  ctx.concurrent_blocking_ops),
-              64);
+          // Note: `hover` is only added later when mode == kHybrid, so do not
+          // subtract `old_spill` here (df_flipped forces mode == kInMemory).
+          c::MemoryBudget new_b;
+          (void)ShouldUseHybridHashJoinForPlan(b_r, bp->GetSchema(), ctx,
+                                               &new_b);
           const double new_spill = c::EstimateMemorySpillCost(
               c::OperatorCostKind::kHashJoin, b_r, new_b);
-          const double old_spill = c::EstimateMemorySpillCost(
-              c::OperatorCostKind::kHashJoin, br, budget);
-          flip_delta = ((b_r - br) * 0.5) + (new_spill - old_spill);
+          flip_delta = ((b_r - br) * 0.5) + new_spill;
           df_flipped = true;
         }
         cost = std::max(0.0, cost + delta + flip_delta);
@@ -4063,7 +4067,37 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                 << " r_rows=" << rr << " local_cost=" << cost << " est=" << est
                 << " left=[" << ld.str() << "] right=[" << rd.str() << "]";
     }
-    out.push_back(MkAlt(std::move(p), cost, est));
+    const bool final_bl = df_flipped ? !bl : bl;
+    double final_build_local = build_work * hj_dfac;
+    if (df_flipped) {
+      const double fbr = final_bl ? lr : rr;
+      const double frb = final_bl ? (bl ? probe_row_bytes : build_row_bytes)
+                                  : (bl ? build_row_bytes : probe_row_bytes);
+      final_build_local = fbr * cost_model::kDefaultWeights.hash_build_row *
+                          std::sqrt(std::max(1.0, frb / 128.0)) * hj_dfac;
+    } else if (mode == HashJoinMode::kHybrid) {
+      final_build_local += hover;
+    }
+    c::PlanAlternative hj_alt = MkAlt(std::move(p), cost, est);
+    if (std::isfinite(cost) && cost >= 0.0) {
+      const double total = left.cost + right.cost + cost;
+      if (std::isfinite(total) && total >= 0.0) {
+        const BP& build_bp = final_bl ? left : right;
+        const BP& probe_bp = final_bl ? right : left;
+        const double build_local = std::clamp(final_build_local, 0.0, cost);
+        const double probe_local = std::max(0.0, cost - build_local);
+        hj_alt.startup_cost = std::clamp(
+            cost_model::CombineBlocking(
+                {.startup = build_bp.startup_cost, .total = build_bp.cost},
+                {.startup = build_local, .total = build_local},
+                {.startup = probe_bp.startup_cost, .total = probe_bp.cost},
+                {.startup = 0.0, .total = probe_local})
+                .startup,
+            0.0, total);
+        hj_alt.has_startup_cost = true;
+      }
+    }
+    out.push_back(std::move(hj_alt));
     if (offer_left_build) {
       c::MemoryBudget lbudget;
       const bool l_hyb = ShouldUseHybridHashJoinForPlan(lr, lchild->GetSchema(),
@@ -4080,7 +4114,25 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       const double lspill = c::EstimateMemorySpillCost(
           c::OperatorCostKind::kHashJoin, lr, lbudget);
       const double lcost = rr + lr * 1.5 + lspill;
-      out.push_back(MkAlt(Plan(std::move(rpp)), lcost, est));
+      c::PlanAlternative lb_alt = MkAlt(Plan(std::move(rpp)), lcost, est);
+      if (std::isfinite(lcost) && lcost >= 0.0) {
+        const double ltotal = left.cost + right.cost + lcost;
+        if (std::isfinite(ltotal) && ltotal >= 0.0) {
+          const double l_build_local =
+              std::clamp((lr * 1.5) + lspill, 0.0, lcost);
+          const double l_probe_local = std::max(0.0, lcost - l_build_local);
+          lb_alt.startup_cost = std::clamp(
+              cost_model::CombineBlocking(
+                  {.startup = left.startup_cost, .total = left.cost},
+                  {.startup = l_build_local, .total = l_build_local},
+                  {.startup = right.startup_cost, .total = right.cost},
+                  {.startup = 0.0, .total = l_probe_local})
+                  .startup,
+              0.0, ltotal);
+          lb_alt.has_startup_cost = true;
+        }
+      }
+      out.push_back(std::move(lb_alt));
     }
   }
   if (index_eligible && !any_ns) {
@@ -4327,8 +4379,16 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   PP exp;
   exp.collation = std::string(CollationName(ocoll));
   Plan lp = left.plan, rp = right.plan;
-  double cost = left.estimated_rows + right.estimated_rows;
-  constexpr double kUnknownSortRowsFloor = 0.0;
+  constexpr double kUnknownSortRowsFloor = 1000.0;
+  const double l_cost_rows =
+      (std::isnan(left.estimated_rows) || left.estimated_rows < 0.0)
+          ? kUnknownSortRowsFloor
+          : left.estimated_rows;
+  const double r_cost_rows =
+      (std::isnan(right.estimated_rows) || right.estimated_rows < 0.0)
+          ? kUnknownSortRowsFloor
+          : right.estimated_rows;
+  double cost = l_cost_rows + r_cost_rows;
   const bool lo = EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls,
                                      exp, ctx, &cost, kUnknownSortRowsFloor);
   const bool ro = EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls,
