@@ -684,7 +684,7 @@ TEST_F(SortShapeTest, UnifiedSortRuleSelectsBothSidesOfTheSplit) {
   EXPECT_EQ(spilled.front().estimated_rows, above);
   // The spill shape is priced above the in-memory one: the runs it writes and
   // re-merges are exactly what the buffered shape avoids.
-  EXPECT_GT(spilled.front().local_cost, below * std::log2(below));
+  EXPECT_GT(spilled.front().local_cost, buffered.front().local_cost);
   // Neither rule leaves a bare SortPlan behind.
   EXPECT_EQ(std::dynamic_pointer_cast<SortPlan>(buffered.front().plan)
                 ->StrategyName(),
