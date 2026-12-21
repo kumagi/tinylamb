@@ -3384,14 +3384,24 @@ bool FlattenDerivedSources(Stmt* outer, Txn& ctx, const LiftedCtes* lifted) {
 }
 
 namespace {
-bool ReduceGroupByFdOne(Stmt* s, Txn& ctx) {
+bool ReduceGroupByFdOne(Stmt* s, Txn& ctx, const CteMap& ctes) {
   if ((s == nullptr) || s->GroupBy().size() < 2 || s->IsGroupAll() ||
       s->HasDistinctOn() || s->WithTies()) {
     return false;
   }
+  for (const Src& src : s->Sources()) {
+    if (!src.table.empty() && !src.query && !src.unnest &&
+        (rg::any_of(
+             ctes, [&](const auto& kv) { return IdEq(kv.first, src.table); }) ||
+         rg::any_of(s->WithQueries(), [&](const auto& kv) {
+           return IdEq(kv.first, src.table);
+         }))) {
+      return false;
+    }
+  }
   vector<std::shared_ptr<Table>> holders;
   vector<GroupingRelation> rels;
-  if (!CollectPlainBaseRelations(*s, ctx, true, false, &holders, &rels)) {
+  if (!CollectPlainBaseRelations(*s, ctx, true, true, &holders, &rels)) {
     return false;
   }
   auto is_pk = [](const Column* cd) {
@@ -3420,18 +3430,31 @@ bool ReduceGroupByFdOne(Stmt* s, Txn& ctx) {
   if (certified.empty()) {
     return false;
   }
+  const auto& orig_ords = s->GroupByOrdinals();
   ExprVec reduced;
+  vector<size_t> reduced_ords;
   vector<std::pair<Str, Str>> kept;
+  vector<std::pair<Str, Str>> dropped;
   for (size_t i = 0; i < keys.size(); ++i) {
     if (certified.contains(keys[i].first) && !key_pk[i]) {
+      dropped.push_back(keys[i]);
       continue;
     }
     kept.push_back(keys[i]);
     reduced.push_back(s->GroupBy()[i]);
+    if (!orig_ords.empty()) {
+      reduced_ords.push_back(i < orig_ords.size() ? orig_ords[i] : 0);
+    }
   }
-  if (reduced.empty() || reduced.size() == s->GroupBy().size()) {
+  if (reduced.empty() || dropped.empty()) {
     return false;
   }
+  const auto in_list = [](const vector<std::pair<Str, Str>>& list,
+                          const CN& r) {
+    return rg::any_of(list, [&](const auto& p) {
+      return p.first == r.schema && IdEq(p.second, r.name);
+    });
+  };
   const auto aliases = CollectSelectAliases(*s);
   auto functional = [&](auto& self, const Expr& e) -> bool {
     if (!e || e->Type() == TT::kAggregateExp) {
@@ -3445,10 +3468,9 @@ bool ReduceGroupByFdOne(Stmt* s, Txn& ctx) {
       if (!ResolveGroupingColumn(rels, Col(e), nullptr, &r)) {
         return false;
       }
-      return certified.contains(r.schema) ||
-             rg::any_of(kept, [&](const auto& p) {
-               return p.first == r.schema && IdEq(p.second, r.name);
-             });
+      // Only accept columns that were in the original GROUP BY so invalid
+      // ungrouped columns are still caught by grouped-select validation.
+      return in_list(kept, r) || in_list(dropped, r);
     }
     return rg::all_of(ExpressionChildren(e),
                       [&](const Expr& c) { return self(self, c); });
@@ -3465,7 +3487,82 @@ bool ReduceGroupByFdOne(Stmt* s, Txn& ctx) {
                   [&](const auto& o) { return check(o.expression); })) {
     return false;
   }
+  // Wrap dropped FD-dependent column references (outside aggregates) in
+  // ANY_VALUE(col) so downstream single-Memo OptimizeGrouping can bind them
+  // instead of falling back to BindGroupedTail.
+  auto sel = s->SelectList();
+  const auto unique_alias = [&](SV name) {
+    return rg::count_if(sel, [&](const NE& it) {
+             return !it.name.empty() && IdEq(it.name, name);
+           }) == 1;
+  };
+  auto wrap = [&](const auto& self, const Expr& e, bool preserve_alias,
+                  bool schema_first) -> Expr {
+    if (!e || e->Type() == TT::kAggregateExp ||
+        In(e->Type(), TT::kWindowFunctionExp, TT::kQueryExp)) {
+      return e;
+    }
+    if (IsCol(e)) {
+      const CN& c = Col(e);
+      if (preserve_alias && !schema_first && c.schema.empty() &&
+          unique_alias(c.name)) {
+        return e;
+      }
+      CN r;
+      if (ResolveGroupingColumn(rels, c, nullptr, &r) && in_list(dropped, r) &&
+          !in_list(kept, r)) {
+        return AggregateExpressionExp(AT::kAnyValue, e);
+      }
+      return e;
+    }
+    ExprVec ch = ExpressionChildren(e);
+    bool changed = false;
+    for (Expr& child : ch) {
+      Expr next = self(self, child, preserve_alias, schema_first);
+      if (next.get() != child.get()) {
+        child = std::move(next);
+        changed = true;
+      }
+    }
+    return changed ? WithExpressionChildren(e, std::move(ch)) : e;
+  };
+  for (NE& item : sel) {
+    if (!item.expression) {
+      continue;
+    }
+    const bool was_bare_col = IsCol(item.expression);
+    const Str col_name = was_bare_col ? Col(item.expression).name : Str{};
+    Expr wrapped = wrap(wrap, item.expression, false, false);
+    if (wrapped.get() != item.expression.get()) {
+      if (item.name.empty() && was_bare_col) {
+        item.name = col_name;
+      }
+      item.expression = std::move(wrapped);
+    }
+  }
+  if (s->Having()) {
+    s->SetHaving(wrap(wrap, s->Having(), true, true));
+  }
+  if (s->Qualify()) {
+    s->SetQualify(wrap(wrap, s->Qualify(), true, true));
+  }
+  if (!s->OrderBy().empty()) {
+    auto ord = s->OrderBy();
+    for (auto& term : ord) {
+      if (!term.expression) {
+        continue;
+      }
+      const bool is_ord = term.ordinal_resolved && term.resolved_ordinal > 0;
+      term.expression = wrap(wrap, term.expression, /*preserve_alias=*/!is_ord,
+                             /*schema_first=*/false);
+    }
+    s->SetOrderBy(std::move(ord));
+  }
+  s->SetSelectList(std::move(sel));
   s->SetGroupBy(std::move(reduced));
+  if (!orig_ords.empty()) {
+    s->SetGroupByOrdinals(std::move(reduced_ords));
+  }
   return true;
 }
 
@@ -3525,9 +3622,10 @@ bool RewriteExprFieldVec(Vec vec, Fn&& fn, auto setter) {
 
 bool ReduceGroupByFunctionalDependencies(Stmt* select, Txn& ctx) {
   std::unordered_set<Stmt*> visited;
-  return WalkScopedLeaves(select, {}, &visited, [&](Stmt* leaf, const CteMap&) {
-    return ReduceGroupByFdOne(leaf, ctx);
-  });
+  return WalkScopedLeaves(select, {}, &visited,
+                          [&](Stmt* leaf, const CteMap& ctes) {
+                            return ReduceGroupByFdOne(leaf, ctx, ctes);
+                          });
 }
 
 bool StripIdempotentDistinctAggregates(Stmt* s) {  // NOLINT(misc-no-recursion)

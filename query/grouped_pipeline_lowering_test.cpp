@@ -613,5 +613,52 @@ TEST(GroupedPipelineLoweringTest, GroupedSelectOrderLimitSetsTopKHint) {
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST(GroupedPipelineLoweringTest,
+     AnyValueStripsNotNullAndConstraintsWhileKeepingCollation) {
+  Column pk("id", ValueType::kVarChar, Constraint(Constraint::kPrimaryKey));
+  pk.SetNotNull(true);
+  pk.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("v", {pk});
+  const Plan core_plan =
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{});
+  SelectStatement select(
+      {NamedExpression("x", AggregateExpressionExp(AggregationType::kAnyValue,
+                                                   ColumnValueExp("id")))},
+      {"v"}, Expression{});
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("grouped_any_value_meta_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+
+  const auto tail = BindGroupedTail(select, core_plan, ctx, {}, {});
+  ASSERT_TRUE(tail.has_value());
+  ASSERT_FALSE(tail->empty());
+  const Column& out_col = tail->back().schema.GetColumn(0);
+  EXPECT_FALSE(out_col.IsNotNull());
+  EXPECT_TRUE(out_col.GetConstraint().IsNothing());
+  EXPECT_EQ(static_cast<Collation>(out_col.GetCollation()),
+            Collation::kCaseInsensitive);
+
+  ASSIGN_OR_ASSERT_FAIL(std::optional<PipelineGraph>, graph_opt,
+                        TryLowerGroupedStatementToPipeline(select, core_plan,
+                                                           ctx, {}, {}, false));
+  ASSERT_TRUE(graph_opt.has_value());
+  PipelineExecutor exec(&ctx, std::move(*graph_opt));
+  DataChunk chunk;
+  std::vector<Row> got;
+  while (exec.NextBatch(&chunk, 64) > 0) {
+    for (size_t i = 0; i < chunk.Size(); ++i) {
+      got.push_back(chunk.RowAt(i));
+    }
+    chunk.Reset();
+  }
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(got.size(), 1U);
+  EXPECT_TRUE(got[0][0].IsNull());
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb

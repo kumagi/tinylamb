@@ -323,6 +323,85 @@ TEST_F(SelectRewritesTest, ReduceGroupByFunctionalDependenciesDropsNonPkCols) {
   ASSERT_EQ(stmt->GroupBy().size(), 2U);
   EXPECT_TRUE(ReduceGroupByFunctionalDependencies(stmt.get(), *ctx_));
   EXPECT_EQ(stmt->GroupBy().size(), 1U);
+  ASSERT_EQ(stmt->SelectList().size(), 3U);
+  EXPECT_EQ(stmt->SelectList()[1].name, "name");
+  ASSERT_EQ(stmt->SelectList()[1].expression->Type(), TypeTag::kAggregateExp);
+  EXPECT_EQ(stmt->SelectList()[1].expression->AsAggregateExpression().GetType(),
+            AggregationType::kAnyValue);
+  EXPECT_FALSE(
+      stmt->SelectList()[1].expression->AsAggregateExpression().Distinct());
+
+  // HAVING and qualified ORDER BY on a dropped FD column are also wrapped, and
+  // all-NULL FD values stay NULL with the original output column name.
+  auto exec = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError() << " for " << sql;
+    if (!r.HasValue()) return std::vector<Row>{};
+    auto qr = r.MoveValue();
+    auto out = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+  exec(
+      "CREATE TABLE fd_c (id INT64 PRIMARY KEY, name STRING, ci STRING "
+      "COLLATE 'und:ci')");
+  exec("CREATE TABLE fd_o (cid INT64, amt INT64)");
+  exec(
+      "INSERT INTO fd_c VALUES (1, 'alice', 'B'), (2, NULL, 'a'), "
+      "(3, 'skip', 'c')");
+  exec("INSERT INTO fd_o VALUES (1, 10), (1, 5), (2, 7), (3, 9)");
+  const auto rows = exec(
+      "SELECT c.id, c.name, SUM(o.amt) AS s "
+      "FROM fd_c c JOIN fd_o o ON c.id = o.cid "
+      "GROUP BY c.id, c.name "
+      "HAVING c.name IS NULL OR c.name != 'skip' "
+      "ORDER BY c.id");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[0][1].AsStringView(), "alice");
+  EXPECT_EQ(rows[0][2], Value(int64_t{15}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+  EXPECT_TRUE(rows[1][1].IsNull());
+  EXPECT_EQ(rows[1][2], Value(int64_t{7}));
+  ASSERT_EQ(engine_->ResultColumnNames().size(), 3U);
+  EXPECT_EQ(engine_->ResultColumnNames()[1], "name");
+
+  // Collation on a dropped FD column stays intact in ORDER BY.
+  const auto ci_rows = exec(
+      "SELECT c.id, c.ci, COUNT(*) FROM fd_c c "
+      "GROUP BY c.id, c.ci ORDER BY c.ci");
+  ASSERT_EQ(ci_rows.size(), 3U);
+  EXPECT_EQ(ci_rows[0][0], Value(int64_t{2}));
+  EXPECT_EQ(ci_rows[1][0], Value(int64_t{1}));
+  EXPECT_EQ(ci_rows[2][0], Value(int64_t{3}));
+
+  // ANY_VALUE over a NOT NULL / PRIMARY KEY column must strip NOT NULL and
+  // constraints so COUNT(x) over an empty global aggregate is not rewritten to
+  // COUNT(*) (returning 1 instead of 0).
+  exec("CREATE TABLE fd_empty_pk (id INT64 PRIMARY KEY, v INT64 NOT NULL)");
+  const auto cnt_plain = exec(
+      "SELECT COUNT(x) FROM (SELECT ANY_VALUE(id) AS x FROM fd_empty_pk) d");
+  ASSERT_EQ(cnt_plain.size(), 1U);
+  EXPECT_EQ(cnt_plain[0][0], Value(int64_t{0}));
+  const auto cnt_having = exec(
+      "SELECT COUNT(x) FROM "
+      "(SELECT ANY_VALUE(id) AS x FROM fd_empty_pk HAVING TRUE) d");
+  ASSERT_EQ(cnt_having.size(), 1U);
+  EXPECT_EQ(cnt_having[0][0], Value(int64_t{0}));
+  const auto cnt_filt = exec(
+      "SELECT COUNT(x) FROM "
+      "(SELECT ANY_VALUE(v) AS x FROM fd_empty_pk) d");
+  ASSERT_EQ(cnt_filt.size(), 1U);
+  EXPECT_EQ(cnt_filt[0][0], Value(int64_t{0}));
+
+  // A CTE shadowing a catalog table with a PRIMARY KEY must not inherit its FD.
+  const auto shadow_rows = exec(
+      "WITH fd_c AS ("
+      "  SELECT 1 AS id, 'a' AS name UNION ALL SELECT 1, 'b'"
+      ") SELECT id, name FROM fd_c GROUP BY id, name ORDER BY name");
+  ASSERT_EQ(shadow_rows.size(), 2U);
+  EXPECT_EQ(shadow_rows[0][1].AsStringView(), "a");
+  EXPECT_EQ(shadow_rows[1][1].AsStringView(), "b");
 }
 
 TEST_F(SelectRewritesTest, RecursiveCteLiftableChecksSingleUseAndNoSiblingRef) {

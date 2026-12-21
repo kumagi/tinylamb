@@ -1154,15 +1154,31 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
         InferExprValueType(rewriter.group_keys[i], core_schema));
   }
   for (size_t i = 0; i < rewriter.agg_exprs.size(); ++i) {
-    agg_cols.emplace_back(
-        "__tinylamb_agg_" + to_string(i),
-        InferAggValueType(rewriter.agg_exprs[i]->AsAggregateExpression(),
-                          core_schema));
+    const auto& ae = rewriter.agg_exprs[i]->AsAggregateExpression();
+    const string aname = "__tinylamb_agg_" + to_string(i);
+    if (ae.GetType() == AT::kAnyValue && ae.Child() != nullptr &&
+        ae.Child()->Type() == TT::kColumnValue) {
+      const int off = core_schema.Offset(AsCol(ae.Child()));
+      if (off >= 0 && std::cmp_less(off, core_schema.ColumnCount())) {
+        agg_cols.push_back(core_schema.GetColumn(static_cast<slot_t>(off))
+                               .Projected(CN("", aname)));
+        continue;
+      }
+    }
+    agg_cols.emplace_back(aname, InferAggValueType(ae, core_schema));
   }
   Schema agg_schema("group_agg", std::move(agg_cols));
   vector<Column> proj_cols;
   proj_cols.reserve(proj_items.size());
   for (const auto& item : proj_items) {
+    if (item.expression && item.expression->Type() == TT::kColumnValue) {
+      const int off = agg_schema.Offset(AsCol(item.expression));
+      if (off >= 0 && std::cmp_less(off, agg_schema.ColumnCount())) {
+        proj_cols.push_back(agg_schema.GetColumn(static_cast<slot_t>(off))
+                                .Projected(CN("", item.name)));
+        continue;
+      }
+    }
     proj_cols.emplace_back(item.name,
                            InferExprValueType(item.expression, agg_schema));
   }

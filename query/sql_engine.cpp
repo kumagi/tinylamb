@@ -5610,8 +5610,19 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
                                   : ("$col" + to_string(i));
       const Expr& e = select.SelectList()[i].expression;
       Column col(col_name, VT::kNull);
+      const Expr* col_src = nullptr;
+      bool from_any_value = false;
       if (e && e->Type() == TT::kColumnValue) {
-        const CN& cn = AsCol(e);
+        col_src = &e;
+      } else if (e && e->Type() == TT::kAggregateExp &&
+                 AsAgg(e).GetType() == AggregationType::kAnyValue &&
+                 AsAgg(e).Child() &&
+                 AsAgg(e).Child()->Type() == TT::kColumnValue) {
+        col_src = &AsAgg(e).Child();
+        from_any_value = true;
+      }
+      if (col_src != nullptr) {
+        const CN& cn = AsCol(*col_src);
         int off = csc.Offset(cn);
         if (off < 0) {
           for (slot_t c = 0; c < csc.ColumnCount(); ++c) {
@@ -5624,8 +5635,15 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           }
         }
         if (off >= 0 && std::cmp_less(off, csc.ColumnCount())) {
-          col = csc.GetColumn(static_cast<slot_t>(off));
-          col.Name() = CN("", col_name);
+          const Column& src_col = csc.GetColumn(static_cast<slot_t>(off));
+          if (from_any_value) {
+            // ANY_VALUE over an empty group or filtered aggregate yields NULL;
+            // strip NOT NULL, constraints, and DEFAULT while keeping type meta.
+            col = src_col.Projected(CN("", col_name));
+          } else {
+            col = src_col;
+            col.Name() = CN("", col_name);
+          }
         }
       } else if (e) {
         try {
