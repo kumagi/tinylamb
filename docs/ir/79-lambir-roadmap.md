@@ -331,7 +331,9 @@ LLVM 有効・無効で退避窓を含む PipelineP3b は各 178 件、真偽判
 
 **W3.3 の区間木**。通常の区画では符号付き整数 AVG の RANGE・GROUPS を ROWS と同じ集約状態に接続した。[同順位と境界の試験](../../executor/window_coeval_test.cpp) で昇順・降順、NULL の順序キー、区間木の予約可否を照合する。[最小値の除去と相殺](../../executor/executor_extra_test.cpp) は 3 種類のフレームで共通の期待値を使う。明示した窓の EXCLUDE は同じ区間木で処理し、[部分的な同順位と窓外の現在行](../../executor/window_coeval_test.cpp) を行ごとの判定と照合する。
 
-**W3.3 の退避窓**。単一巨大区画の SUM・AVG で、[符号付き整数を確認した列](73-execution-contract.md) を既存の移動窓と末尾までの窓の増減処理に接続した。[LN-14](78-verification.md) と退避試験で複数行の除去と最終変換を検査する。検査のために対象区画を一度走査する。型の混在、計算式、DISTINCT、FILTER、EXCLUDE は従来の評価を使う。退避した巨大区画の MIN・MAX は、符号付き INT64 と DATE の直接列に対して [退避先の区間木](73-execution-contract.md) でフレーム全行の保持を省く。計算式、他の型、除外を伴う場合の拡張は残る。
+**W3.3 の退避窓**。単一巨大区画の SUM・AVG で、[符号付き整数を確認した列](73-execution-contract.md) を既存の移動窓と末尾までの窓の増減処理に接続した。[LN-14](78-verification.md) と退避試験で複数行の除去と最終変換を検査する。検査のために対象区画を一度走査する。型の混在、計算式、DISTINCT、FILTER、EXCLUDE は従来の評価を使う。退避した巨大区画の MIN・MAX は、符号付き INT64 と DATE の直接列に対して [退避先の区間木](73-execution-contract.md) でフレーム全行の保持を省く。EXCLUDE の区間分割を通常窓と共有し、[全 12 通りの比較](78-verification.md) で検査する。計算式、他の型、FILTER と DISTINCT を伴う場合の拡張は残る。
+
+`f6557fa5` では ROWS・RANGE の試験を含む LLVM 有効の非 scale 全体 7,052 件中 3 件スキップ、失敗なし。GROUPS 追加後の PipelineP3b は LLVM 有効・無効とも 182 件成功。SQL・式・退避のオラクルは 119・3,978・15 回完走した。
 
 ### Wave 4　LLVM 生成、圧縮列とメモリ階層（P3b、P4d、P5a〜P5d、P6）
 

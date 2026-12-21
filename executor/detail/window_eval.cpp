@@ -3078,12 +3078,9 @@ StatusOr<bool> TryComputeSlidingFrame(
               }
             }
             acc = {};
-            if (!fold(acc, lo, std::min(first, hi + 1)) ||
-                !fold(acc, std::max(lo, after), hi + 1))
-              return false;
-            if (exclude == WFE::kTies && lo <= k && k <= hi &&
-                !fold(acc, k, k + 1))
-              return false;
+            for (auto [begin, end] :
+                 WindowFramePieces(lo, hi + 1, first, after, k, exclude))
+              if (!fold(acc, begin, end)) return false;
           } else if (is_cnt_star) {
             acc.count = static_cast<int64_t>(hi - lo + 1);
           } else {

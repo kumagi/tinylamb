@@ -53,7 +53,7 @@
 | 定理 | 実装と照合する条件 |
 |---|---|
 | `run_valid`、`merge_valid`、`fits`、`merge_bits` | 入力の重みが非負で、併合後の件数も上限内にあること。部分和は拡幅して加算する。[通常集約](../../executor/detail/aggregate_accumulator.cpp) の AVG は件数 0 で NULL を返す。[compact 集約](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) の `SlotAverage` は呼出側で空の群を分離する。JIT、退避からの復元を含む全更新箇所の件数上限は別に監査する。 |
-| `exclude_multiplicity` | [通常の窓](../../executor/detail/window_eval.cpp) の EXCLUDE で現在位置を含む除外区間を仮定し、左右の区間と TIES で残す現在行の寄与回数が各位置で 0 または 1 になり、行単位の除外条件と一致することを示す。同順位境界の算出と各区間の集約値は前提。[窓の試験](../../executor/window_coeval_test.cpp) では部分的な同順位と除外前の SUM の範囲超過を検査する。 |
+| `exclude_multiplicity` | [通常窓](../../executor/detail/window_eval.cpp) と [退避窓の極値](../../executor/detail/pipeline/ooc_window_sink.cpp) が共用する `WindowFramePieces` の EXCLUDE で現在位置を含む除外区間を仮定し、左右の区間と TIES で残す現在行の寄与回数が各位置で 0 または 1 になり、行単位の除外条件と一致することを示す。同順位境界の算出と各区間の集約値は前提。[窓の試験](../../executor/window_coeval_test.cpp) では部分的な同順位と除外前の SUM の範囲超過を検査する。 |
 | `evict_bits` | [TryComputeSlidingFrame](../../executor/detail/window_eval.cpp) は区画長を INT64_MAX 以下に制限し、符号付き整数を確認する。重なる ROWS・RANGE・GROUPS フレームで境界が後退しないとき、古い行を一度だけ除き、NULL は無視する。残りが有効な部分集合なら Int128 の減算は INT64_MIN でも正確。非連続なら作り直す。[退避窓](../../executor/detail/pipeline/ooc_window_sink.cpp) の SUM・AVG でも符号付き整数の区画を確認してから除去する。 |
 | `prefix_valid`、`evict_prefix_bits` | [WideIntegerAggregate](../../lean/TinylambOpt/Execution/WideIntegerAggregate.lean) は残る部分の状態が有効で、除去する非 NULL 行と合わせた件数が 2^63 未満なら、各中間状態が有効であり、64 ビットの各値を符号拡張して順に引くと残りの総和と件数に戻ることを示す。窓の境界、NULL の選別、読み取り位置の一致は前提。[退避の試験](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) で同順位、INT64_MIN、空の窓と除去後の SUM のオーバーフローを検査する。 |
 | `initial_scale`、`ratio`、`finalize` | [FinalizeInt128Avg](../../executor/detail/expression_eval.cpp) には正の件数を渡す。分子 0 は直接 0.0 を返す。非ゼロでは絶対値に対して商と余りから丸め、最後に符号を戻す。 |
@@ -64,7 +64,7 @@
 
 [SpilledExtrema.query_extrema](../../lean/TinylambOpt/Execution/SlidingWindowRetraction.lean) は、不変な NULL 許容整数列の半開区間を両端と 64 要素単位の内部に分け、親の要約を使った再帰的な照会が直接走査と一致することを示す。[mergeExt_assoc・mergeExt_comm・mergeExt_empty](../../lean/TinylambOpt/Execution/DictionarySlicesAndExtrema.lean) で、右端を先に読む順序と未使用スロットを NULL で埋める処理を正当化する。DATE は整数の日数として扱う。区間が列内に収まり、オフセットを表現でき、読み取りが成功することが前提。フレームの決定、バイト配置、I/O 障害は証明の対象外。
 
-[SpilledWindowExtremaAcrossWideFrames](../../executor/detail/pipeline/pipeline_p3b_test.cpp) は 96 KiB の予算で 4,099 行を扱う。ROWS と RANGE の版は変更前にフレーム幅で `kMemoryLimitExceeded` となった。変更後は GROUPS も含め、同順位、空・全 NULL、重複する極値、INT64 の両端と DATE、64 ブロックの境界、出力順を各行の直接走査と照合する。
+[SpilledWindowExtremaAcrossWideFrames](../../executor/detail/pipeline/pipeline_p3b_test.cpp) は 96 KiB の予算で 4,099 行を扱う。ROWS と RANGE の版は変更前にフレーム幅で `kMemoryLimitExceeded` となった。変更後は ROWS・RANGE・GROUPS と除外なし・CURRENT ROW・GROUP・TIES の 12 通りで、同順位、空・全 NULL、重複する極値、INT64 の両端と DATE、64 ブロックの境界、出力順を各行の直接走査と照合する。
 
 ## 3. Lean の証明義務
 

@@ -1,6 +1,8 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -9,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "common/hash.hpp"
@@ -28,6 +31,26 @@
 #include "type/value.hpp"
 
 namespace tinylamb::relational_detail {
+
+// Half-open frame pieces for commutative aggregates. For CURRENT ROW
+// [first, after) is the singleton row, otherwise it is the peer group.
+// The peer interval may extend past either end of the requested frame.
+template <class Index>
+std::array<std::pair<Index, Index>, 3> WindowFramePieces(
+    Index lo, Index stop, Index first, Index after, Index row,
+    WindowFrameExclusion exclusion) {
+  using enum WindowFrameExclusion;
+  std::array<std::pair<Index, Index>, 3> pieces{};
+  if (exclusion == kNone) {
+    pieces[0] = {lo, stop};
+  } else {
+    if (lo < first) pieces[0] = {lo, std::min(first, stop)};
+    if (after < stop) pieces[1] = {std::max(lo, after), stop};
+    if (exclusion == kTies && lo <= row && row < stop)
+      pieces[2] = {row, row + 1};
+  }
+  return pieces;
+}
 
 struct alignas(64) PaddedAtomicBool {
   std::atomic<bool> value{false};

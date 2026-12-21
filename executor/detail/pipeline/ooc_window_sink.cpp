@@ -2535,10 +2535,20 @@ class SpilledExtrema {
     return Status::kSuccess;
   }
 
-  StatusOr<Value> Query(uint64_t lo, uint64_t hi) {
-    if (hi > rows_ || lo > hi) return Status::kCorrupt;
-    uint64_t start = 0, width = rows_;
+  StatusOr<Value> Query(uint64_t lo, uint64_t stop, uint64_t first,
+                        uint64_t after, uint64_t row, WFE exclusion) {
+    if (stop > rows_ || lo > stop) return Status::kCorrupt;
     std::optional<int64_t> result;
+    for (auto [begin, end] : relational_detail::WindowFramePieces(
+             lo, stop, first, after, row, exclusion))
+      RETURN_IF_FAIL(FoldRange(begin, end, result));
+    if (!result) return Value();
+    return type_ == VT::kDate ? Value::DateFromDays(*result) : Value(*result);
+  }
+
+ private:
+  Status FoldRange(uint64_t lo, uint64_t hi, std::optional<int64_t>& result) {
+    uint64_t start = 0, width = rows_;
     // Fold partial edges here and whole blocks at the parent level.
     while (lo < hi) {
       if (lo % 64) {
@@ -2562,11 +2572,9 @@ class SpilledExtrema {
       lo /= 64;
       hi /= 64;
     }
-    if (!result) return Value();
-    return type_ == VT::kDate ? Value::DateFromDays(*result) : Value(*result);
+    return Status::kSuccess;
   }
 
- private:
   struct Block {
     uint64_t valid{};
     std::array<int64_t, 64> words{};
@@ -2644,6 +2652,7 @@ class SkewCallStream {
   SkewCallStream& operator=(SkewCallStream&&) = delete;
 
   ~SkewCallStream() {
+    peer_group_cursor_.reset();
     extrema_.reset();
     minmax_.reset();
     ClearSliceRows();
@@ -2869,23 +2878,22 @@ class SkewCallStream {
       case Mode::kCumeDist:
       case Mode::kPrefixRangePeer: {
         const bool is_cume = (mode_ == Mode::kCumeDist);
-        if (k_ >= cume_peer_end_rows_read_) {
+        if (k_ >= peer_stop_) {
           ASSIGN_OR_RETURN(uint64_t, count_in_group,
                            peer_group_cursor_->NextGroup(
                                nullptr, nullptr, [&](const Row& pr) -> Status {
                                  return is_cume ? Status::kSuccess
                                                 : AddPrefixRow(pr);
                                }));
-          cume_peer_end_rows_read_ = k_ + count_in_group;
+          peer_stop_ = k_ + count_in_group;
           if (!is_cume) {
             ASSIGN_OR_RETURN(Value, res, PrefixResult());
             group_cached_val_ = std::move(res);
           }
         }
-        *val_out = is_cume
-                       ? Value(static_cast<double>(cume_peer_end_rows_read_) /
-                               static_cast<double>(total_rows_))
-                       : group_cached_val_;
+        *val_out = is_cume ? Value(static_cast<double>(peer_stop_) /
+                                   static_cast<double>(total_rows_))
+                           : group_cached_val_;
         break;
       }
       case Mode::kNtile: {
@@ -3184,15 +3192,23 @@ class SkewCallStream {
         column.IsUnsigned() || column.IsInterval() || column.IsBool())
       return false;
 
+    // The validation scan closes before an optional peer cursor opens.
+    // Hold one reader reservation across that handoff, including the
+    // cursor itself. No additional index is resident at higher levels.
+    const size_t bytes =
+        sizeof(SpilledExtrema) + sizeof(PeerGroupCursor) + ReaderBufBytes();
     std::unique_ptr<SpilledExtrema> tree;
     if (extrema) {
-      if (!deque_tracker_.Reserve(sizeof(SpilledExtrema)).ok()) return false;
+      if (!deque_tracker_.Reserve(bytes).ok()) return false;
       tree.reset(new (std::nothrow)
                      SpilledExtrema(store_, call_.function == "MIN", type));
       if (!tree) return Status::kMemoryLimitExceeded;
     }
     const ScopeExit release([&] {
-      if (tree) deque_tracker_.Release(sizeof(SpilledExtrema));
+      if (tree) {
+        tree.reset();
+        deque_tracker_.Release(bytes);
+      }
     });
     SegmentRowReader scan(store_, seg_id_, ReaderBufBytes());
     RETURN_IF_FAIL(scan.Open());
@@ -3480,10 +3496,16 @@ class SkewCallStream {
         call_.frame_end.type != WFB::kUnboundedFollowing) {
       mode_ = is_range ? Mode::kSlidingDequeRange : Mode::kSlidingDequeRows;
       if ((call_.function == "MIN" || call_.function == "MAX") &&
-          call_.exclusion == WFE::kNone && !call_.distinct &&
-          !call_.inner_limit && call_.inner_order_by.empty()) {
+          !call_.distinct && !call_.inner_limit &&
+          call_.inner_order_by.empty()) {
         ASSIGN_OR_RETURN(bool, indexed, CheckWindowColumn(true));
-        if (indexed) return true;
+        if (indexed) {
+          if ((call_.exclusion == WFE::kGroup ||
+               call_.exclusion == WFE::kTies) &&
+              !order_slots_.empty())
+            RETURN_IF_FAIL(OpenPeerGroupCursor());
+          return true;
+        }
       }
       RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
       deque_lo_ = 0;
@@ -3808,8 +3830,30 @@ class SkewCallStream {
       if (empty_frame) {
         *val_out = Value();
       } else {
+        uint64_t first = k_, after = k_ + 1;
+        if (call_.exclusion == WFE::kGroup || call_.exclusion == WFE::kTies) {
+          if (peer_group_cursor_) {
+            // Empty frames may have skipped one or more complete groups.
+            while (k_ >= peer_stop_) {
+              ASSIGN_OR_RETURN(uint64_t, count,
+                               peer_group_cursor_->NextGroup(
+                                   &peer_first_, nullptr, [](const Row&) {
+                                     return CheckOocCancel(nullptr);
+                                   }));
+              if (!count || count > total_rows_ - peer_first_)
+                return Status::kCorrupt;
+              peer_stop_ = peer_first_ + count;
+            }
+            first = peer_first_;
+            after = peer_stop_;
+          } else {
+            first = 0;
+            after = total_rows_;
+          }
+        }
         ASSIGN_OR_RETURN(Value, value,
-                         extrema_->Query(target_lo, target_hi + 1));
+                         extrema_->Query(target_lo, target_hi + 1, first, after,
+                                         k_, call_.exclusion));
         *val_out = std::move(value);
       }
       return Status::kSuccess;
@@ -4091,7 +4135,7 @@ class SkewCallStream {
 
   // Lookahead peer group state (CUME_DIST & prefix RANGE):
   std::unique_ptr<PeerGroupCursor> peer_group_cursor_;
-  uint64_t cume_peer_end_rows_read_{0};
+  uint64_t peer_first_{0}, peer_stop_{0};
   Value group_cached_val_;
 
   // NTILE state:
