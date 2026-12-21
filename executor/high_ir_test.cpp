@@ -4272,6 +4272,108 @@ TEST(HighProgramTest, RepeatStagesPreserveCountErrorsAndShortCircuit) {
       LambProjectionStage::Match(0, FunctionCallExp("repeat", {s, s}), schema));
 }
 
+TEST(HighProgramTest, ReplaceSharesDynamicArgumentsAndBindsLiteralReplacement) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  for (unsigned mask = 0; mask < 8; ++mask) {
+    SCOPED_TRACE(mask);
+    auto kind = [mask](unsigned bit) {
+      return mask & bit ? ValueType::kBytes : ValueType::kVarChar;
+    };
+    const auto type = kind(1);
+    const Schema schema(
+        "t", {Column("s", type), Column("p", kind(2)), Column("r", kind(4))});
+    auto make = [](ValueType t) {
+      return [t](std::string s) {
+        return t == ValueType::kBytes ? Value::Bytes(s) : Value(std::move(s));
+      };
+    };
+    auto text = make(type), pattern = make(kind(2)),
+         replacement = make(kind(4));
+    DataChunk input(schema);
+    input.Append(Row({text("aaaaa"), pattern("aa"), replacement("a")}));
+    input.Append(Row({text("abc"), pattern(""), replacement("ignored")}));
+    input.Append(Row({text("猫é猫"), pattern("猫"), replacement("犬猫")}));
+    input.Append(Row({text(std::string("a\0b\0", 4)),
+                      pattern(std::string(1, '\0')), replacement("")}));
+    input.Append(Row({Value(), pattern("p"), replacement("x")}));
+    input.Append(Row({text("abc"), Value(), replacement("x")}));
+    input.Append(Row({text("abc"), pattern("b"), Value()}));
+    input.Append(Row({text(std::string(512, 'a')), pattern("a"),
+                      replacement("0123456789")}));
+    constexpr std::array<uint32_t, 9> selection{7, 0, 2, 4, 3, 1, 5, 6, 7};
+    input.SetSelection(selection);
+    const auto s = ColumnValueExp("t.s"), p = ColumnValueExp("t.p");
+    const auto dynamic =
+        FunctionCallExp("replace", {s, p, ColumnValueExp("t.r")});
+    const auto literal = FunctionCallExp(
+        "replace",
+        {s, p,
+         ConstantValueExp(replacement(std::string("long literal\0end", 16)))});
+    const std::array<Expression, 4> expressions{
+        dynamic, literal, dynamic, FunctionCallExp("byte_length", {dynamic})};
+    std::array<LambProjectionStage::Bound, 4> bound{};
+    std::array<const LambProjectionStage::Bound*, 4> maps{};
+    for (size_t j = 0; j < maps.size(); ++j) {
+      auto stage = LambProjectionStage::Match(j, expressions[j], schema,
+                                              &bound[j].literals);
+      ASSERT_TRUE(stage);
+      bound[j].stage = *stage;
+      maps[j] = &bound[j];
+    }
+    const auto dag = LambProjectionStage::Merge(maps);
+    ASSERT_TRUE(dag);
+    const auto& graph = dag->stage.program;
+    ASSERT_EQ(graph.outputs.size(), expressions.size());
+    EXPECT_EQ(graph.outputs[0], graph.outputs[2]);
+    EXPECT_NE(graph.outputs[0], graph.outputs[1]);
+    EXPECT_EQ(graph.code[graph.outputs[3]].lhs, graph.outputs[0]);
+    ASSERT_EQ(graph.code[graph.outputs[0]].type, type);
+    ASSERT_EQ(graph.code[graph.outputs[1]].type, type);
+    std::vector<LambScalar::Input> views;
+    ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
+
+    for (bool native : {false, true}) {
+      if (native && !JitInt64Kernels::Available()) continue;
+      SCOPED_TRACE(native);
+      LambStageArena arena;
+      std::array<std::array<int64_t, selection.size()>, 4> bits{};
+      std::array<std::array<uint8_t, selection.size()>, 4> nulls{};
+      std::array<LambScalar::Output, 4> results{};
+      for (size_t j = 0; j < results.size(); ++j)
+        results[j] = {views.data(), dag->literals.data(), bits[j].data(),
+                      nulls[j].data()};
+      if (native) {
+        auto kernel = JitInt64Kernels::CompileStage(graph);
+        ASSERT_TRUE(kernel);
+        ASSERT_EQ(
+            kernel->RunStage(results, input.Selection().data(), input.Size(),
+                             nullptr, nullptr, nullptr, &arena),
+            input.Size());
+      } else {
+        ASSERT_SUCCESS(InterpretNumericRoots(input, *dag, results, &arena));
+      }
+      ASSERT_SUCCESS(arena.GetStatus());
+
+      for (size_t j = 0; j < expressions.size(); ++j) {
+        auto col = StageResult(graph.code[graph.outputs[j]].type,
+                               bits[j].data(), nulls[j].data(), input.Size());
+        for (size_t lane = 0; lane < input.Size(); ++lane) {
+          ASSIGN_OR_ASSERT_FAIL(
+              Value, expected,
+              expressions[j]->TryEvaluate(input.RowAt(lane), schema));
+          EXPECT_EQ(col.ValueAt(lane), expected);
+        }
+        if (j == 0) {
+          EXPECT_EQ(col.ValueAt(1), text("aaa"));
+          EXPECT_EQ(col.ValueAt(2), text("犬猫é犬猫"));
+          EXPECT_EQ(col.ValueAt(4), text("ab"));
+          EXPECT_EQ(col.ValueAt(5), text("abc"));
+        }
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, TernaryDagValidatesAndTracksTheLengthDependency) {
   using enum LambScalar::Kind;
   LambScalar graph{{{kInput, 0},

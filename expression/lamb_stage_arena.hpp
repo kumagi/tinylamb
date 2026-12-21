@@ -68,7 +68,8 @@ class LambStageArena {
   [[nodiscard]] StatusOr<const StringSlice*> TextResult(
       ScalarFunctionId id, bool bytes, std::string_view input,
       std::optional<std::string_view> second, int64_t arg,
-      std::optional<int64_t> length);
+      std::optional<int64_t> length,
+      std::optional<std::string_view> replacement);
 
   // The caller keeps the backing frame, input column or temporary alive
   // through the last read. Only the descriptor needs new storage.

@@ -117,7 +117,9 @@
 
 **W2.1 の 3 引数の組込み**。16 B の命令を維持し、複数出力の SUBSTR・SUBSTRING・BYTE_SUBSTR の長さを [先行定義への参照](73-execution-contract.md) にした。長さが同じ場合だけ式を共有する。[第 3 引数だけを交換する検査](78-verification.md) で通常評価と LLVM の対応を確認する。
 
-**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。111 ID の 235 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 168 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
+**W2.2 の REPLACE**。第 3 引数がテキストの呼出しを可変長結果の共通 ABI に追加。AST と同じ置換処理を使い、BYTES の戻り型推論も修正した。[混在型と出力長の検証](78-verification.md) を追加した。
+
+**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。112 ID の 243 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 167 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
 **W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、NULLIF、エラー回復を含む。精度・小数桁を指定した CAST・SAFE_CAST、文字列からの変換、NUMERIC の再スケールを通常評価と LLVM に接続した。[NUMERIC を含む複数出力](../../executor/high_ir_test.cpp) から、射影と [グループなしの SUM・AVG・MIN・MAX・COUNT](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) に値を渡す。グループ付き集約の compact 状態と圧縮列の直接入力は残る。
 

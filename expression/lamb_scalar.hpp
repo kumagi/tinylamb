@@ -461,6 +461,9 @@ struct LambScalar {
       ScalarFunctionId builtin, ValueType input,
       std::optional<ValueType> second = {},
       std::optional<ValueType> third = {}) noexcept {
+    if (builtin == ScalarFunctionId::kReplace && second && third &&
+        SliceInput(input) && SliceInput(*second) && SliceInput(*third))
+      return input;
     if (IsSubstring(builtin)) {
       using enum ScalarFunctionId;
       if (!SliceInput(input) || second != ValueType::kInt64 ||

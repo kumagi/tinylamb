@@ -49,6 +49,7 @@
 #include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/repeated_text.hpp"
+#include "expression/replaced_text.hpp"
 #include "expression/reversed_text.hpp"
 #include "expression/text_encoding.hpp"
 #include "type/date.hpp"
@@ -82,7 +83,8 @@ namespace tinylamb {
 StatusOr<const StringSlice*> LambStageArena::TextResult(
     ScalarFunctionId id, bool bytes, std::string_view input,
     std::optional<std::string_view> second, int64_t arg,
-    std::optional<int64_t> length) {
+    std::optional<int64_t> length,
+    std::optional<std::string_view> replacement) {
   RETURN_IF_FAIL(GetStatus());
   const StringSlice* result;
   if (id == ScalarFunctionId::kConcat && second) {
@@ -105,6 +107,10 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
              id == ScalarFunctionId::kByteReverse) {
     if (!bytes && id == ScalarFunctionId::kByteReverse) return Status::kCorrupt;
     const ReversedText text(input, bytes);
+    result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
+  } else if (id == ScalarFunctionId::kReplace && second && replacement) {
+    ASSIGN_OR_RETURN(ReplacedText, text,
+                     ReplacedText::Prepare(input, *second, *replacement));
     result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
   } else if (id == ScalarFunctionId::kRepeat) {
     ASSIGN_OR_RETURN(RepeatedText, text, RepeatedText::Prepare(input, arg));
@@ -2185,6 +2191,7 @@ extern "C" uint64_t TinylambTextResult(LambStageArena* arena,
                                        uint32_t operation, uint32_t flags,
                                        const void* data, const void* rhs,
                                        int64_t arg, int64_t length,
+                                       const void* replacement,
                                        uint64_t* bits) noexcept {
   try {
     const auto id = static_cast<ScalarFunctionId>(operation);
@@ -2202,9 +2209,11 @@ extern "C" uint64_t TinylambTextResult(LambStageArena* arena,
         return 0;
       }
     }
-    auto result =
-        arena->TextResult(id, flags & 4, input, second, arg,
-                          flags & 8 ? optional<int64_t>(length) : std::nullopt);
+    auto result = arena->TextResult(
+        id, flags & 4, input, second, arg,
+        flags & 8 ? optional<int64_t>(length) : std::nullopt,
+        replacement ? std::optional{StageTextView(replacement, flags & 16)}
+                    : std::nullopt);
     if (!result.HasValue()) {
       const auto& status = result.GetStatus();
       if (!MustAbortEvaluation(status) &&
@@ -3073,14 +3082,23 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               const bool text_rhs =
                   inst.arity >= 2 &&
                   LambScalar::SliceInput(program.code[inst.rhs].type);
+              const bool text_third =
+                  third &&
+                  LambScalar::SliceInput(
+                      program.code[program.ThirdOperand(values.size())].type);
+              const unsigned third_flags =
+                  text_third
+                      ? (raw_literal(program.ThirdOperand(values.size())) ? 16
+                                                                          : 0)
+                      : (third ? 8 : 0);
               auto* code = u.IfElse(
                   active, "text_result",
                   [&]() -> Val* {
-                    auto* sig =
-                        llvm::FunctionType::get(u.i64,
-                                                {u.ptr, u.i32, u.i32, u.ptr,
-                                                 u.ptr, u.i64, u.i64, u.ptr},
-                                                false);
+                    auto* sig = llvm::FunctionType::get(
+                        u.i64,
+                        {u.ptr, u.i32, u.i32, u.ptr, u.ptr, u.i64, u.i64, u.ptr,
+                         u.ptr},
+                        false);
                     auto* callee = u.b.CreateIntToPtr(
                         u.I64(reinterpret_cast<uintptr_t>(&TinylambTextResult)),
                         u.ptr);
@@ -3088,14 +3106,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                         sig, callee,
                         {fn->getArg(6),
                          u.I32(static_cast<uint32_t>(inst.builtin)),
-                         u.I32(flags | (inst.arity == 3 ? 8 : 0)),
-                         arg.value.bits,
+                         u.I32(flags | third_flags), arg.value.bits,
                          text_rhs ? values[inst.rhs].value.bits
                                   : llvm::Constant::getNullValue(u.ptr),
                          inst.arity >= 2 && !text_rhs
                              ? values[inst.rhs].value.bits
                              : u.I64(0),
-                         third ? third->value.bits : u.I64(0), call_result});
+                         third && !text_third ? third->value.bits : u.I64(0),
+                         text_third ? third->value.bits
+                                    : llvm::Constant::getNullValue(u.ptr),
+                         call_result});
                   },
                   [&] { return u.I64(3); });
               runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));

@@ -250,9 +250,11 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [関数レジストリ](../../expression/function_registry.hpp) の `kUnknown` を除く 286 ID を一度ずつ分類する。固定名は先頭の登録名、動的な EXTRACT は列挙名を使う。別名は二重に数えない。
 
-[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE、NUMERIC の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 111 ID、235 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
+[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE、NUMERIC の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 112 ID、243 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
 
-残り 168 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
+残り 167 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
+
+[ReplaceSharesDynamicArgumentsAndBindsLiteralReplacement](../../executor/high_ir_test.cpp) は STRING と BYTES の全 8 通りについて列とリテラルの第 3 引数、同一の呼出しの共有、NULL、空の検索語、長い値、埋め込み NUL と選択行を AST・通常評価・LLVM で比較する。[FunctionCallTest](../../expression/function_call_test.cpp) では返り値の型と 4 GiB に展開する置換の確保前の拒否を検査する。
 
 [ReverseStagesPreserveBytesAndUtf8Boundaries](../../executor/high_ir_test.cpp) は NULL、空、埋め込み NUL、孤立した継続バイト、長い文字列を重複・並べ替えた選択で比較する。[ReverseAndTrimKeepByteResults](../../expression/function_call_test.cpp) は単一・二入力スキーマで静的な戻り型と評価結果を確認する。
 
@@ -269,7 +271,7 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 NUMERIC の追加分は既存 5 ID の単項シグネチャである。[HighProgramTest](../../executor/high_ir_test.cpp) は AST と通常評価・LLVM の係数の上位、下位、小数桁、NULL とエラーを比較する。選択行の順序、リテラル再束縛、分岐、変換、オーバーフローも対象とする。`NumericOperandsKeepEveryDigitAndScale` では NUMERIC 同士と INT64 との両方向の `NULLIF`、右辺のゼロ除算も検査する。[NumericArenaFailureCannotBeCaughtByIsError](../../expression/jit_test.cpp) は NULL 行の読み飛ばしとメモリ不足の伝播を検査する。
 
-### kCallBuiltin（111 ID）
+### kCallBuiltin（112 ID）
 
 `__bit_and` (1), `__bit_or` (1), `__bit_xor` (1), `__shift_left` (1), `__shift_right` (1), `abs` (3),
 `acos` (2), `add_months` (1), `ascii` (2), `asin` (2), `atan2` (4), `atan` (2),
@@ -283,7 +285,7 @@ NUMERIC の追加分は既存 5 ID の単項シグネチャである。[HighProg
 `from_base32` (2), `from_base64` (2), `from_hex` (2), `greatest` (6), `ieee_divide` (4), `instr` (1),
 `is_inf` (2), `is_nan` (2), `last_day` (1), `least` (6), `left` (2), `length` (2),
 `ln` (2), `log10` (2), `log` (6), `lower` (2), `ltrim` (4), `mod` (1), `months_between` (1),
-`octet_length` (2), `pow` (4), `power` (4), `radians` (2), `repeat` (2), `reverse` (2),
+`octet_length` (2), `pow` (4), `power` (4), `radians` (2), `repeat` (2), `replace` (8), `reverse` (2),
 `right` (2), `round` (4), `rtrim` (4), `safe_add` (4), `safe_convert_bytes_to_string` (1), `safe_divide` (4),
 `safe_multiply` (4), `safe_negate` (2), `safe_subtract` (4), `sec` (2), `sech` (2), `sign` (3),
 `sin` (2), `sinh` (2), `sqrt` (2), `starts_with` (2), `strpos` (4), `substr` (4),
@@ -335,12 +337,12 @@ NUMERIC の追加分は既存 5 ID の単項シグネチャである。[HighProg
 
 `current_user`, `error`, `rand`, `session_user`, `user`
 
-### 残る文字列・変換・その他（35 ID）
+### 残る文字列・変換・その他（34 ID）
 
 `bit_cast_to_int64`, `bit_cast_to_uint64`, `bool`, `chr`, `code_points_to_bytes`, `code_points_to_string`,
 `collate`, `edit_distance`, `farm_fingerprint`, `float64`, `format`, `generate_array`,
 `generate_series`, `generate_uuid`, `get_field`, `hll_count.extract`, `initcap`, `int64`,
 `lpad`, `md5`, `normalize`, `normalize_and_casefold`, `pi`,
-`replace`, `rpad`, `search_substring`, `sha1`, `sha256`,
+`rpad`, `search_substring`, `sha1`, `sha256`,
 `sha512`, `soundex`, `split`, `split_substr`, `string`, `to_code_points`,
 `translate`

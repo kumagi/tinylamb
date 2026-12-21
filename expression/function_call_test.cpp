@@ -27,6 +27,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/replaced_text.hpp"
 #include "expression/rewrite.hpp"
 #include "gtest/gtest.h"
 #include "query/sql_engine.hpp"
@@ -2244,6 +2245,59 @@ TEST(FunctionCallTest, JsonDuplicateKeysLastWinsAndPathEmptyKeyEscapes) {
   EXPECT_EQ(empty_dot.Value(), Value("5"));
   EXPECT_EQ(bad_esc.GetStatus(), Status::kInvalidArgument);
   EXPECT_EQ(lone_surr.GetStatus(), Status::kInvalidArgument);
+}
+
+TEST(FunctionCallTest, ReplaceScansOnlyNonoverlappingOriginalMatches) {
+  for (const auto& [input, from, to, expected] :
+       std::vector<std::array<std::string, 4>>{
+           {"", "abc", "XYZ", ""},
+           {"abc", "", "z", "abc"},
+           {"aaaaa", "aa", "X", "XXa"},
+           {"aaa", "a", "aa", "aaaaaa"},
+           {"abcabc", "abc", "", ""},
+           {"猫猫猫", "猫猫", "犬", "犬猫"}}) {
+    ASSIGN_OR_ASSERT_FAIL(Value, actual,
+                          ExecuteFunction("replace", {Value(std::string(input)),
+                                                      Value(std::string(from)),
+                                                      Value(std::string(to))}));
+
+    EXPECT_EQ(actual, Value(std::string(expected)));
+  }
+  for (size_t i = 0; i < 3; ++i) {
+    std::vector<Value> args{Value("abc"), Value("a"), Value("x")};
+    args[i] = Value();
+
+    ASSIGN_OR_ASSERT_FAIL(Value, result, ExecuteFunction("replace", args));
+
+    EXPECT_TRUE(result.IsNull());
+  }
+}
+
+TEST(FunctionCallTest, ReplaceUsesFirstArgumentTypeForMixedTextAndBytes) {
+  const Schema schema;
+  const auto zero = ConstantValueExp(Value(std::string(1, '\0')));
+  const auto replacement = ConstantValueExp(Value::Bytes("XY"));
+  for (bool bytes : {false, true}) {
+    const std::string src("a\0b\0", 4);
+    const auto input =
+        ConstantValueExp(bytes ? Value::Bytes(src) : Value(std::string(src)));
+    const auto call = FunctionCallExp("replace", {input, zero, replacement});
+
+    ASSIGN_OR_ASSERT_FAIL(Value, result, call->TryEvaluate(Row{}, schema));
+
+    const auto type = bytes ? TypeTag::kBytes : TypeTag::kVarChar;
+    EXPECT_EQ(call->ResultType(schema).GetType(), type);
+    EXPECT_EQ(call->ResultType(schema, schema).GetType(), type);
+    EXPECT_EQ(result, bytes ? Value::Bytes("aXYbXY") : Value("aXYbXY"));
+  }
+}
+
+TEST(FunctionCallTest, ReplaceRejectsOversizedExpansionBeforeAllocation) {
+  const std::string block(65536, 'a');
+
+  const auto oversized = ReplacedText::Prepare(block, "a", block);
+
+  EXPECT_EQ(oversized.GetStatus(), Status::kTooBigData);
 }
 
 TEST(FunctionCallTest, ReplaceRejectsNonStringOrBytesArguments) {

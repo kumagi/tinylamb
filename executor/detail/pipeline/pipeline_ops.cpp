@@ -4475,13 +4475,19 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                                    ? ScalarCell{.value = &values[inst.rhs]}
                                : binary ? text_cell(inst.rhs)
                                         : ScalarCell{};
-            const auto* length = inst.arity == 3
-                                     ? &values[stage.program.ThirdOperand(id)]
-                                     : nullptr;
+            const auto third =
+                inst.arity == 3 ? stage.program.ThirdOperand(id) : UINT32_MAX;
+            const bool text_third =
+                third != UINT32_MAX && LambScalar::SliceInput(code[third].type);
+            const auto replacement =
+                text_third ? text_cell(third) : ScalarCell{};
+            const auto* length =
+                third != UINT32_MAX && !text_third ? &values[third] : nullptr;
             const bool distinct =
                 inst.kind == kBinary && LambScalar::IsDistinct(inst.op);
             if (left.Missing() || right.Missing() ||
-                (length && length->IsNull())) {
+                (length && length->IsNull()) ||
+                (text_third && replacement.Missing())) {
               if (distinct)
                 return Value((left.Missing() && right.Missing()) ==
                              (inst.op == BinaryOperation::kIsNotDistinctFrom));
@@ -4500,6 +4506,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             };
             if (left.PlainText(source) &&
                 (!length || signed_integer(*length)) &&
+                (!text_third || replacement.PlainText(code[third].type)) &&
                 (!binary ||
                  (integer_arg ? signed_integer(*right.value)
                               : right.PlainText(code[inst.rhs].type)))) {
@@ -4530,7 +4537,9 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                                                : std::nullopt,
                         integer_arg ? right.value->value.int_value : 0,
                         length ? std::optional<int64_t>(length->value.int_value)
-                               : std::nullopt));
+                               : std::nullopt,
+                        text_third ? std::optional{view(replacement, third)}
+                                   : std::nullopt));
                 return inst.type == ValueType::kBytes
                            ? Value::Bytes(slice->View())
                            : Value(std::string(slice->View()));
@@ -4558,6 +4567,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               std::vector<Value> args{read(left, inst.lhs)};
               if (binary) args.push_back(read(right, inst.rhs));
               if (length) args.push_back(*length);
+              if (text_third) args.push_back(read(replacement, third));
               return ExecuteFunction(
                   std::string(ScalarFunctionName(inst.builtin)), args);
             }

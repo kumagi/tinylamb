@@ -5,6 +5,7 @@
 #include "common/exception_status.hpp"
 #include "common/platform/process.hpp"
 #include "expression/repeated_text.hpp"
+#include "expression/replaced_text.hpp"
 #include "expression/reversed_text.hpp"
 #include "expression/text_encoding.hpp"
 
@@ -3169,14 +3170,11 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   if (id == SF::kReplace) {
     PREP(3, "REPLACE");
     TRY(CheckRegexArgs(av, 3, "REPLACE", false));
-    const bool is_b = IsByt(av[0]);
-    string s = Raw(av[0]);
-    const SV from = Sv(av[1]), to = Sv(av[2]);
-    for (size_t pos = 0; !from.empty() && (pos = s.find(from, pos)) != kNpos;
-         pos += to.size()) {
-      s.replace(pos, from.size(), to);
-    }
-    return MakeTextVal(std::move(s), is_b);
+    LET(ReplacedText, text,
+        ReplacedText::Prepare(Sv(av[0]), Sv(av[1]), Sv(av[2])));
+    string res(text.Size(), '\0');
+    text.WriteTo(res.data());
+    return MakeTextVal(std::move(res), IsByt(av[0]));
   }
   if (id == SF::kContainsSubstr) {
     PREPR(2, 3, "CONTAINS_SUBSTR");
@@ -5847,8 +5845,9 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
   // ADD_MONTHS preserves a trailing time component on string inputs.
   RET_IF(id == SF::kAddMonths && first_t().GetType() == TT::kDate, {TT::kDate});
-  if (In(id, SF::kReverse, SF::kRepeat, SF::kSubstr, SF::kSubstring, SF::kLeft,
-         SF::kRight, SF::kTrim, SF::kLtrim, SF::kRtrim, SF::kUpper, SF::kLower))
+  if (In(id, SF::kReverse, SF::kRepeat, SF::kReplace, SF::kSubstr,
+         SF::kSubstring, SF::kLeft, SF::kRight, SF::kTrim, SF::kLtrim,
+         SF::kRtrim, SF::kUpper, SF::kLower))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
     bool bytes = false;
