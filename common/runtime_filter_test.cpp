@@ -18,10 +18,13 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/query_parallelism.hpp"
+#include "common/status_or.hpp"
 #include "common/value_type.hpp"
 
 namespace tinylamb {
@@ -909,6 +912,121 @@ TEST(RuntimeFilterTest,
   }
   EXPECT_TRUE(bypass_group->IsDynamicallyBypassed());
   EXPECT_NEAR(bypass_group->ObservedPassRate(), 1.0, 1e-9);
+}
+
+TEST(RuntimeFilterTest, BudgetedSplitBlockBloomMergeOrGrantAndSaturation) {
+  QueryMemoryCoordinator coordinator(&ProcessMemoryBudget::Global());
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(size_t{4096}));
+
+  // Budget below one 64-byte cache line or above remaining grant fails closed.
+  EXPECT_EQ(BlockedBloomRuntimeFilter::CreateBudgeted(10, 32, &grant), nullptr);
+  EXPECT_EQ(BlockedBloomRuntimeFilter::CreateBudgeted(100000, 8192, &grant),
+            nullptr);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+
+  auto w1 = BlockedBloomRuntimeFilter::CreateBudgeted(1000, 2048, &grant, true);
+  auto w2 = BlockedBloomRuntimeFilter::CreateBudgeted(1000, 2048, &grant, true);
+  ASSERT_NE(w1, nullptr);
+  ASSERT_NE(w2, nullptr);
+  EXPECT_TRUE(w1->IsSplitBlock());
+  EXPECT_EQ(w1->ChargedBytes(), 2048U);
+  EXPECT_EQ(w2->ChargedBytes(), 2048U);
+  EXPECT_EQ(grant.UsedBytes(), 4096U);
+
+  // Third worker exceeds the 4096-byte grant and fails cleanly.
+  EXPECT_EQ(BlockedBloomRuntimeFilter::CreateBudgeted(1000, 2048, &grant, true),
+            nullptr);
+
+  for (int64_t k = 0; k < 500; ++k) {
+    w1->Insert(k);
+  }
+  for (int64_t k = 500; k < 1000; ++k) {
+    w2->Insert(k);
+  }
+  ASSERT_TRUE(w1->MergeOr(*w2));
+  w2.reset();
+  EXPECT_EQ(grant.UsedBytes(), 2048U);
+  EXPECT_TRUE(w1->FinalizeOrDisable(0.5));
+  for (int64_t k = 0; k < 1000; ++k) {
+    ASSERT_FALSE(w1->Reject(k)) << "false negative for key " << k;
+  }
+
+  // RuntimeFilterGroup must not mis-dispatch split-block Bloom to 1-word loop.
+  std::vector<std::unique_ptr<RuntimeFilter>> parts;
+  parts.push_back(std::move(w1));
+  RuntimeFilterGroup grp(std::move(parts));
+  EXPECT_FALSE(grp.IsInlineBlockedBloom());
+  for (int64_t k = 0; k < 1000; ++k) {
+    ASSERT_FALSE(grp.Reject(k));
+  }
+  size_t rejected = 0;
+  for (int64_t k = 100000; k < 110000; ++k) {
+    if (grp.Reject(k)) ++rejected;
+  }
+  EXPECT_GT(rejected, 5000U);
+
+  // Saturation (> 0.5 FPR) disables the filter and releases grant bytes.
+  auto tiny = BlockedBloomRuntimeFilter::CreateBudgeted(10, 64, &grant, true);
+  ASSERT_NE(tiny, nullptr);
+  for (int64_t k = 0; k < 5000; ++k) {
+    tiny->Insert(k);
+  }
+  EXPECT_GT(tiny->EstimatedFalsePositiveRate(), 0.5);
+  EXPECT_FALSE(tiny->FinalizeOrDisable(0.5));
+  EXPECT_TRUE(tiny->disabled());
+  EXPECT_EQ(tiny->ChargedBytes(), 0U);
+  EXPECT_FALSE(tiny->Reject(999999));
+
+  // Merging a disabled or mismatched filter disables the target (zero FN).
+  auto a = BlockedBloomRuntimeFilter::CreateBudgeted(10, 64, nullptr, true);
+  auto b = BlockedBloomRuntimeFilter::CreateBudgeted(1000, 256, nullptr, true);
+  auto c = BlockedBloomRuntimeFilter::CreateBudgeted(10, 64, nullptr, false);
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  ASSERT_NE(c, nullptr);
+  ASSERT_NE(a->Blocks().size(), b->Blocks().size());
+  EXPECT_FALSE(a->MergeOr(*b));
+  EXPECT_TRUE(a->disabled());
+  auto d = BlockedBloomRuntimeFilter::CreateBudgeted(10, 128, nullptr, true);
+  ASSERT_NE(d, nullptr);
+  EXPECT_FALSE(d->MergeOr(*c));
+  EXPECT_TRUE(d->disabled());
+  auto e = BlockedBloomRuntimeFilter::CreateBudgeted(10, 128, nullptr, true);
+  ASSERT_NE(e, nullptr);
+  EXPECT_FALSE(e->MergeOr(*tiny));
+  EXPECT_TRUE(e->disabled());
+}
+
+TEST(RuntimeFilterTest, CanonicalDoubleAndBytesHashes) {
+  const auto hz_pos = BlockedBloomRuntimeFilter::HashDoubleKey(0.0);
+  const auto hz_neg = BlockedBloomRuntimeFilter::HashDoubleKey(-0.0);
+  ASSERT_TRUE(hz_pos.has_value());
+  ASSERT_TRUE(hz_neg.has_value());
+  EXPECT_EQ(*hz_pos, *hz_neg);
+
+  EXPECT_FALSE(BlockedBloomRuntimeFilter::HashDoubleKey(
+                   std::numeric_limits<double>::quiet_NaN())
+                   .has_value());
+  EXPECT_FALSE(BlockedBloomRuntimeFilter::HashDoubleKey(
+                   -std::numeric_limits<double>::quiet_NaN())
+                   .has_value());
+  const auto hinf_pos = BlockedBloomRuntimeFilter::HashDoubleKey(
+      std::numeric_limits<double>::infinity());
+  const auto hinf_neg = BlockedBloomRuntimeFilter::HashDoubleKey(
+      -std::numeric_limits<double>::infinity());
+  ASSERT_TRUE(hinf_pos.has_value());
+  ASSERT_TRUE(hinf_neg.has_value());
+  EXPECT_NE(*hinf_pos, *hinf_neg);
+
+  EXPECT_EQ(BlockedBloomRuntimeFilter::HashBytesKey("AbC_123", true),
+            BlockedBloomRuntimeFilter::HashBytesKey("abc_123", true));
+  EXPECT_NE(BlockedBloomRuntimeFilter::HashBytesKey("AbC_123", false),
+            BlockedBloomRuntimeFilter::HashBytesKey("abc_123", false));
+  const std::string with_nul_a("a\0b", 3);
+  const std::string with_nul_b("a\0c", 3);
+  EXPECT_NE(BlockedBloomRuntimeFilter::HashBytesKey(with_nul_a, false),
+            BlockedBloomRuntimeFilter::HashBytesKey(with_nul_b, false));
 }
 
 }  // namespace

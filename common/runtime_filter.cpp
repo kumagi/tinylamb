@@ -2,10 +2,13 @@
 #include "common/runtime_filter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <utility>
 
 #include "common/hash.hpp"
@@ -288,6 +291,14 @@ size_t BloomRuntimeFilter::MemoryBytes() const {
   return sizeof(*this) + (words * sizeof(uint64_t));
 }
 
+namespace {
+constexpr std::array<uint32_t, BlockedBloomRuntimeFilter::kSplitBlockWords>
+    kSplitBlockSalts = {
+        0x47b6137bU, 0x44974d91U, 0x8824ad5bU, 0xa2b7289dU,
+        0x705495c7U, 0x2df1424bU, 0x9efc4947U, 0x5c6bfb31U,
+};
+}  // namespace
+
 size_t BlockedBloomRuntimeFilter::WordsForKeys(size_t distinct_keys) {
   constexpr size_t kMaxWords =
       sizeof(size_t) >= 8 ? (size_t{1} << 28) : (size_t{1} << 24);
@@ -297,25 +308,151 @@ size_t BlockedBloomRuntimeFilter::WordsForKeys(size_t distinct_keys) {
                  kMaxWords));
 }
 
-BlockedBloomRuntimeFilter::BlockedBloomRuntimeFilter(
-    std::vector<uint64_t> blocks, size_t distinct_keys)
-    : blocks_(std::move(blocks)),
-      block_mask_(blocks_.empty() ? 0 : blocks_.size() - 1),
-      distinct_keys_(distinct_keys) {
-  if (!std::has_single_bit(blocks_.size())) {
-    std::vector<uint64_t>().swap(blocks_);
-    block_mask_ = 0;
-    disabled_ = true;
+size_t BlockedBloomRuntimeFilter::BoundedBytesForKeys(
+    size_t expected_keys, size_t max_bytes, bool split_block) noexcept {
+  const size_t block_words = split_block ? kSplitBlockWords : size_t{1};
+  const size_t block_bytes = block_words * sizeof(uint64_t);
+  const size_t block_bits = block_words * 64U;
+  const size_t max_blocks_raw = max_bytes / block_bytes;
+  if (max_blocks_raw == 0) {
+    return 0;
   }
+  const size_t max_blocks = std::bit_floor(max_blocks_raw);
+  const size_t want_bits =
+      std::max<size_t>(512, MulSat(std::max<size_t>(1, expected_keys), 12));
+  const size_t want_blocks_raw =
+      (want_bits / block_bits) + ((want_bits % block_bits) != 0 ? 1U : 0U);
+  const size_t clamped = std::min(want_blocks_raw, max_blocks);
+  const size_t num_blocks = std::min(std::bit_ceil(clamped), max_blocks);
+  return num_blocks * block_bytes;
 }
 
-bool BlockedBloomRuntimeFilter::Reject(int64_t key) const {
+BlockedBloomRuntimeFilter::BlockedBloomRuntimeFilter(
+    std::vector<uint64_t> blocks, size_t distinct_keys)
+    : BlockedBloomRuntimeFilter(std::move(blocks), distinct_keys, false,
+                                QueryMemoryGrant::LocalBatchCache{}) {}
+
+BlockedBloomRuntimeFilter::BlockedBloomRuntimeFilter(
+    std::vector<uint64_t> blocks, size_t distinct_keys, bool split_block,
+    QueryMemoryGrant::LocalBatchCache grant_cache)
+    : blocks_(std::move(blocks)),
+      distinct_keys_(distinct_keys),
+      split_block_(split_block),
+      grant_cache_(std::move(grant_cache)) {
+  const size_t block_words = split_block_ ? kSplitBlockWords : size_t{1};
+  if (blocks_.empty() || (blocks_.size() % block_words) != 0 ||
+      !std::has_single_bit(blocks_.size() / block_words)) {
+    DisableAndRelease();
+    return;
+  }
+  block_mask_ = (blocks_.size() / block_words) - 1;
+}
+
+void BlockedBloomRuntimeFilter::DisableAndRelease() noexcept {
+  disabled_ = true;
+  block_mask_ = 0;
+  std::vector<uint64_t>().swap(blocks_);
+  grant_cache_.ReleaseAll();
+}
+
+void BlockedBloomRuntimeFilter::InsertHash(uint64_t hash) noexcept {
+  if (disabled_) [[unlikely]] {
+    return;
+  }
+  const size_t block_idx = static_cast<size_t>((hash >> 32U) & block_mask_);
+  if (split_block_) {
+    uint64_t* block = blocks_.data() + (block_idx * kSplitBlockWords);
+    const auto lane = static_cast<uint32_t>(hash);
+    for (size_t j = 0; j < kSplitBlockWords; ++j) {
+      const unsigned bit = (lane * kSplitBlockSalts[j]) >> 26U;
+      block[j] |= (uint64_t{1} << bit);
+    }
+  } else {
+    blocks_[block_idx] |= WordMask(hash);
+  }
+  IncSat(distinct_keys_, 1);
+}
+
+bool BlockedBloomRuntimeFilter::RejectHash(uint64_t hash) const noexcept {
   if (disabled_) [[unlikely]] {
     return false;
   }
-  const uint64_t z = MixKey(key);
-  const uint64_t m = WordMask(z);
-  return (blocks_[(z >> 32U) & block_mask_] & m) != m;
+  const size_t block_idx = static_cast<size_t>((hash >> 32U) & block_mask_);
+  if (split_block_) {
+    const uint64_t* block = blocks_.data() + (block_idx * kSplitBlockWords);
+    const auto lane = static_cast<uint32_t>(hash);
+    uint64_t miss = 0;
+    for (size_t j = 0; j < kSplitBlockWords; ++j) {
+      const unsigned bit = (lane * kSplitBlockSalts[j]) >> 26U;
+      miss |= ((block[j] >> bit) & uint64_t{1}) ^ uint64_t { 1 };
+    }
+    return miss != 0;
+  }
+  const uint64_t m = WordMask(hash);
+  return (blocks_[block_idx] & m) != m;
+}
+
+bool BlockedBloomRuntimeFilter::Reject(int64_t key) const {
+  return RejectHash(MixKey(key));
+}
+
+bool BlockedBloomRuntimeFilter::MergeOr(
+    const BlockedBloomRuntimeFilter& other) noexcept {
+  if (disabled_) {
+    return false;
+  }
+  if (other.disabled_ || split_block_ != other.split_block_ ||
+      blocks_.size() != other.blocks_.size()) {
+    DisableAndRelease();
+    return false;
+  }
+  for (size_t i = 0; i < blocks_.size(); ++i) {
+    blocks_[i] |= other.blocks_[i];
+  }
+  IncSat(distinct_keys_, other.distinct_keys_);
+  return true;
+}
+
+double BlockedBloomRuntimeFilter::EstimatedFalsePositiveRate() const noexcept {
+  if (disabled_ || blocks_.empty()) {
+    return 1.0;
+  }
+  size_t set_bits = 0;
+  for (const uint64_t w : blocks_) {
+    set_bits += static_cast<size_t>(std::popcount(w));
+  }
+  const double total_bits = static_cast<double>(blocks_.size()) * 64.0;
+  const double fill = static_cast<double>(set_bits) / total_bits;
+  if (split_block_) {
+    const double f2 = fill * fill;
+    const double f4 = f2 * f2;
+    return f4 * f4;
+  }
+  return fill * fill * fill;
+}
+
+bool BlockedBloomRuntimeFilter::FinalizeOrDisable(double max_fpr) noexcept {
+  if (disabled_ || std::isnan(max_fpr) ||
+      EstimatedFalsePositiveRate() > max_fpr) {
+    DisableAndRelease();
+    return false;
+  }
+  return true;
+}
+
+std::optional<uint64_t> BlockedBloomRuntimeFilter::HashDoubleKey(
+    double value) noexcept {
+  if (std::isnan(value)) {
+    return std::nullopt;
+  }
+  const uint64_t bits =
+      (value == 0.0) ? uint64_t{0} : std::bit_cast<uint64_t>(value);
+  return SplitMix64Finalizer(bits);
+}
+
+uint64_t BlockedBloomRuntimeFilter::HashBytesKey(
+    std::string_view bytes, bool case_insensitive) noexcept {
+  return HashStringBase(bytes, case_insensitive);
 }
 
 size_t BlockedBloomRuntimeFilter::MemoryBytes() const {
@@ -334,6 +471,31 @@ BlockedBloomRuntimeFilter::BuildFromKeys(std::span<const int64_t> keys,
   }
   return std::make_unique<BlockedBloomRuntimeFilter>(std::move(blocks),
                                                      distinct_keys);
+}
+
+std::unique_ptr<BlockedBloomRuntimeFilter>
+BlockedBloomRuntimeFilter::CreateBudgeted(size_t expected_keys,
+                                          size_t max_bytes,
+                                          QueryMemoryGrant* grant,
+                                          bool split_block) {
+  const size_t alloc_bytes =
+      BoundedBytesForKeys(expected_keys, max_bytes, split_block);
+  if (alloc_bytes == 0) {
+    return nullptr;
+  }
+  QueryMemoryGrant::LocalBatchCache cache(grant, /*refill_bytes=*/0);
+  if (grant != nullptr && !cache.Reserve(alloc_bytes)) {
+    return nullptr;
+  }
+  std::vector<uint64_t> blocks;
+  try {
+    blocks.assign(alloc_bytes / sizeof(uint64_t), 0ULL);
+    return std::unique_ptr<BlockedBloomRuntimeFilter>(
+        new BlockedBloomRuntimeFilter(std::move(blocks), 0, split_block,
+                                      std::move(cache)));
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
 }
 
 void RuntimeFilterGroup::IntersectBounds(int64_t lo, int64_t hi) noexcept {
@@ -373,7 +535,8 @@ void RuntimeFilterGroup::AnalyzeParts(bool collect_bloom, bool update_bounds) {
     } else if (kind == RuntimeFilterKind::kBloom && collect_bloom) {
       if (const auto* bb =
               dynamic_cast<const BlockedBloomRuntimeFilter*>(part.get());
-          bb != nullptr && !bb->disabled() && !bb->Blocks().empty()) {
+          bb != nullptr && !bb->disabled() && !bb->IsSplitBlock() &&
+          !bb->Blocks().empty()) {
         single_blocked = bb;
       }
     }

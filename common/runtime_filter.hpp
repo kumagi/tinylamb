@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,6 +20,7 @@
 
 #include "common/constants.hpp"
 #include "common/hash.hpp"
+#include "common/query_grant.hpp"
 #include "common/value_type.hpp"
 
 namespace tinylamb {
@@ -136,39 +138,90 @@ class BloomRuntimeFilter final : public RuntimeFilter {
   bool disabled_{false};
 };
 
-// 64-bit register-blocked Bloom filter: all 3 probe bits live in one word.
+// Register-blocked (64-bit word, 3 probes) or cache-line split-block (512-bit,
+// 8 probes across 8 uint64_t words) Bloom filter with optional
+// QueryMemoryGrant accounting, worker-wise MergeOr, and saturation disable.
 class BlockedBloomRuntimeFilter final : public RuntimeFilter {
  public:
+  static constexpr size_t kSplitBlockWords = 8;
+  static constexpr size_t kSplitBlockBytes =
+      kSplitBlockWords * sizeof(uint64_t);
+  static constexpr double kDefaultMaxPublishFpr = 0.5;
+
   BlockedBloomRuntimeFilter(std::vector<uint64_t> blocks, size_t distinct_keys);
 
   [[nodiscard]] RuntimeFilterKind Kind() const override {
     return RuntimeFilterKind::kBloom;
   }
   [[nodiscard]] bool Reject(int64_t key) const override;
+  [[nodiscard]] bool RejectHash(uint64_t hash) const noexcept;
   [[nodiscard]] size_t DistinctKeys() const override { return distinct_keys_; }
   [[nodiscard]] size_t MemoryBytes() const override;
+  [[nodiscard]] size_t ChargedBytes() const noexcept {
+    return grant_cache_.HeldBytes();
+  }
   [[nodiscard]] std::span<const uint64_t> Blocks() const noexcept {
     return blocks_;
   }
   [[nodiscard]] uint64_t BlockMask() const noexcept { return block_mask_; }
+  [[nodiscard]] bool IsSplitBlock() const noexcept { return split_block_; }
   [[nodiscard]] bool disabled() const noexcept { return disabled_; }
+
+  void Insert(int64_t key) noexcept { InsertHash(MixKey(key)); }
+  void InsertHash(uint64_t hash) noexcept;
+  // Bitwise-OR merges `other` into `*this`. If `other` is disabled or has a
+  // different layout/size, `*this` is disabled and returns false so no false
+  // negatives can be introduced.
+  [[nodiscard]] bool MergeOr(const BlockedBloomRuntimeFilter& other) noexcept;
+  // Empirical FPR estimated from bit fill fraction (`p^8` for split-block,
+  // `p^3` for 64-bit word-blocked), returning 1.0 when disabled or empty.
+  [[nodiscard]] double EstimatedFalsePositiveRate() const noexcept;
+  // Returns true iff the filter is enabled and `EstimatedFalsePositiveRate()
+  // <= max_fpr`. Otherwise disables the filter, releases its buffer and grant
+  // reservation, and returns false (caller must not publish it).
+  [[nodiscard]] bool FinalizeOrDisable(
+      double max_fpr = kDefaultMaxPublishFpr) noexcept;
 
   static uint64_t MixKey(int64_t key) noexcept {
     return SplitMix64Finalizer(static_cast<uint64_t>(key));
   }
+  // Canonical hash for IEEE-754 DOUBLE join keys: folds -0.0 to +0.0 and
+  // returns std::nullopt for NaN (which never matches under SQL `=`).
+  [[nodiscard]] static std::optional<uint64_t> HashDoubleKey(
+      double value) noexcept;
+  // Canonical 64-bit hash for BYTES / VARCHAR (with SWAR ASCII case folding
+  // matching `und:ci` `HashFoldedForCollation` when `case_insensitive` is
+  // true).
+  [[nodiscard]] static uint64_t HashBytesKey(
+      std::string_view bytes, bool case_insensitive = false) noexcept;
   static uint64_t WordMask(uint64_t z) noexcept {
     return (uint64_t{1} << (z & 63U)) | (uint64_t{1} << ((z >> 6U) & 63U)) |
            (uint64_t{1} << ((z >> 12U) & 63U));
   }
   static size_t WordsForKeys(size_t distinct_keys);
+  [[nodiscard]] static size_t BoundedBytesForKeys(
+      size_t expected_keys, size_t max_bytes, bool split_block = true) noexcept;
   [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter> BuildFromKeys(
       std::span<const int64_t> keys, size_t distinct_keys);
+  // Allocates a power-of-two-block filter bounded by `max_bytes` and, when
+  // `grant != nullptr`, charged against `grant`. Returns nullptr if `max_bytes`
+  // cannot hold a single block or if the grant/allocation fails.
+  [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter>
+  CreateBudgeted(size_t expected_keys, size_t max_bytes,
+                 QueryMemoryGrant* grant = nullptr, bool split_block = true);
 
  private:
+  BlockedBloomRuntimeFilter(std::vector<uint64_t> blocks, size_t distinct_keys,
+                            bool split_block,
+                            QueryMemoryGrant::LocalBatchCache grant_cache);
+  void DisableAndRelease() noexcept;
+
   std::vector<uint64_t> blocks_;
   uint64_t block_mask_{0};
   size_t distinct_keys_{0};
+  bool split_block_{false};
   bool disabled_{false};
+  QueryMemoryGrant::LocalBatchCache grant_cache_;
 };
 
 class RejectAllRuntimeFilter final : public RuntimeFilter {
