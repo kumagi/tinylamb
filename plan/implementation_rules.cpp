@@ -915,10 +915,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     out.push_back(MkAlt(std::move(p), cost, rows));
   };
   const auto push_bm = [&](std::vector<BitmapIndexRange> br, BitmapCombine comb,
-                           double br_rows, double acc,
-                           bool covers_filter = false) {
+                           double br_rows, double acc) {
     if (card_ov.has_value()) {
-      br_rows = covers_filter ? *card_ov : std::max(br_rows, *card_ov);
+      br_rows = std::max(br_rows, *card_ov);
       acc = std::max(acc, br_rows);
     }
     Plan bm = make_shared<BitmapScanPlan>(tbl, st, std::move(br), comb,
@@ -1141,8 +1140,25 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
       const bool range_covers_filter =
           fcov ||
-          (one_disj && rg::all_of(filter->TouchedColumns(), [&](const CN& col) {
-             const int off = sc.Offset(col);
+          (one_disj && disjs.empty() && pt_sets.empty() &&
+           rg::all_of(SplitConjuncts(filter), [&](const Expr& conj) {
+             if (!conj || conj->Type() != TT::kBinaryExp) {
+               return false;
+             }
+             const auto& b = conj->AsBinaryExpression();
+             if (b.Op() != BO::kEquals && b.Op() != BO::kLessThan &&
+                 b.Op() != BO::kLessThanEquals && b.Op() != BO::kGreaterThan &&
+                 b.Op() != BO::kGreaterThanEquals) {
+               return false;
+             }
+             const Expr col_e = IsCol(b.Left())
+                                    ? b.Left()
+                                    : (IsCol(b.Right()) ? b.Right() : Expr{});
+             const Expr& val_e = IsCol(b.Left()) ? b.Right() : b.Left();
+             if (!col_e || !val_e || val_e->Type() != TT::kConstantValue) {
+               return false;
+             }
+             const int off = ColOff(col_e, sc);
              return off >= 0 && consumed.contains(ToSlot(off));
            }));
       double eff_acc =
@@ -2236,8 +2252,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   }
   const double raw_equi_est = JoinCardinality(
       left, right, eq.pairs, CombineOrNull(card_res), &eq.null_safe);
+  // ProductPlan interprets equi_rows as matching pairs (not output rows) for
+  // non-inner joins (e.g. kAnti computes left - matched), so only substitute
+  // an output-row cardinality_override into equi_est for kInner.
   const double equi_est =
-      ctx.cardinality_override.has_value()
+      (kind == JK::kInner && ctx.cardinality_override.has_value())
           ? (residual == nullptr
                  ? *ctx.cardinality_override
                  : std::max(raw_equi_est, *ctx.cardinality_override))

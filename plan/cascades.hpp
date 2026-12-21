@@ -630,7 +630,6 @@ struct RuleContext {
   std::function<std::optional<double>(const std::vector<std::string>&)>
       cardinality_oracle;
   const feedback::CeFeedbackCache* ce_feedback{nullptr};
-  uint64_t layout_generation_hash{0};
   // Per-group/expression output cardinality override resolved from
   // cardinality_oracle or ce_feedback BEFORE invoking implementation rules so
   // local_cost reflects the overridden cardinality.
