@@ -199,6 +199,9 @@ class TransactionContext {
     bulk_insert_tables_.emplace_back(table_name);
   }
   [[nodiscard]] bool IsFinished() const { return txn_.IsFinished(); }
+  [[nodiscard]] bool HasUncommittedStatsUpdate() const noexcept {
+    return !txn_.IsFinished() && txn_.IsStatsDirty();
+  }
 
   void set_evaluation_context(EvaluationContext* context) {
     evaluation_context_ = context;

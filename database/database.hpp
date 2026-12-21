@@ -164,6 +164,9 @@ class Database final : public CatalogReader {
   [[nodiscard]] bool TableNeedsAutoAnalyze(std::string_view table_name) const;
   [[nodiscard]] uint64_t TablePendingMutations(
       std::string_view table_name) const;
+  // Per-table statistics epoch (backed by analyze_generation; incremented on
+  // commit only, never on rollback). Case-insensitive on `canonical`.
+  [[nodiscard]] uint64_t TableStatsEpoch(std::string_view canonical) const;
   [[nodiscard]] std::string TableLastAutoAnalyzeError(
       std::string_view table_name) const;
   Status RunAutoAnalyzeTable(std::string_view table_name);
@@ -244,6 +247,12 @@ class Database final : public CatalogReader {
   [[nodiscard]] uint64_t LastCatalogCommitTimestamp() const noexcept override {
     return last_catalog_commit_ts_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] uint64_t StatsPublishEpoch() const noexcept override {
+    return stats_publish_epoch_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint64_t LastStatsCommitTimestamp() const noexcept override {
+    return last_stats_commit_ts_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] bool TracksCatalogCommitTimestamp() const noexcept override {
     return true;
   }
@@ -255,8 +264,19 @@ class Database final : public CatalogReader {
                std::memory_order_relaxed)) {
     }
   }
+  void RecordStatsCommitTimestamp(uint64_t commit_ts) noexcept {
+    uint64_t current = last_stats_commit_ts_.load(std::memory_order_relaxed);
+    while (current < commit_ts &&
+           !last_stats_commit_ts_.compare_exchange_weak(
+               current, commit_ts, std::memory_order_release,
+               std::memory_order_relaxed)) {
+    }
+  }
   uint64_t BumpSchemaEpoch() noexcept {
     return schema_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+  uint64_t BumpStatsPublishEpoch() noexcept {
+    return stats_publish_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
   }
   void BumpCatalogEpoch() noexcept override { BumpSchemaEpoch(); }
 
@@ -362,6 +382,8 @@ class Database final : public CatalogReader {
   mutable std::mutex shared_stats_cache_mu_;
   uint64_t shared_stats_cache_epoch_{0};
   uint64_t shared_stats_cache_commit_ts_{0};
+  uint64_t shared_stats_cache_stats_epoch_{0};
+  uint64_t shared_stats_cache_stats_commit_ts_{0};
   size_t shared_stats_cache_bytes_{0};
   std::list<SharedStatsCacheEntry> shared_stats_cache_lru_;
   std::unordered_map<std::string, std::list<SharedStatsCacheEntry>::iterator>
@@ -376,6 +398,8 @@ class Database final : public CatalogReader {
   // Per-DB disjoint epoch base so new DBs never replay stale cached plans.
   std::atomic<uint64_t> schema_epoch_{0};
   std::atomic<uint64_t> last_catalog_commit_ts_{0};
+  std::atomic<uint64_t> stats_publish_epoch_{0};
+  std::atomic<uint64_t> last_stats_commit_ts_{0};
   std::atomic<bool> auto_tlcs_in_progress_{false};
   std::function<void()> before_ool_gc_table_scan_hook_for_test_;
   std::function<Status()> before_compact_index_commit_hook_for_test_;

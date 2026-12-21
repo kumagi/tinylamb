@@ -1044,6 +1044,7 @@ void Transaction::MoveStateFrom(Transaction&& o) noexcept {
   cp_ar(canceled_, o.canceled_);
   cp_ar(abort_started_ns_, o.abort_started_ns_);
   cp_ar(catalog_dirty_, o.catalog_dirty_);
+  cp_ar(stats_dirty_, o.stats_dirty_);
   cp_rlx(prev_lsn_, o.prev_lsn_);
   cp_rlx(first_lsn_, o.first_lsn_);
   cp_rlx(has_log_, o.has_log_);
@@ -1065,6 +1066,7 @@ void Transaction::MoveStateFrom(Transaction&& o) noexcept {
   }
   o.abort_started_ns_.store(0, kRel);
   o.catalog_dirty_.store(false, kRel);
+  o.stats_dirty_.store(false, kRel);
 }
 
 Transaction::Transaction(Transaction&& o) noexcept

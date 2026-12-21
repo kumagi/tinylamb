@@ -989,6 +989,10 @@ Database::Database(std::string_view /*dbname*/,
       RecordCatalogCommitTimestamp(commit_ts);
       BumpSchemaEpoch();
     });
+    storage_->tm_->SetStatsCommitCallback([this](uint64_t commit_ts) {
+      RecordStatsCommitTimestamp(commit_ts);
+      BumpStatsPublishEpoch();
+    });
   }
 }
 
@@ -3187,15 +3191,22 @@ std::vector<std::string> Database::ListTables(TransactionContext& ctx) {
 StatusOr<TableStatistics> Database::GetStatistics(
     TransactionContext& ctx, std::string_view schema_name) {
   const bool catalog_dirty = ctx.txn_.IsCatalogDirty();
+  const bool stats_dirty = ctx.txn_.IsStatsDirty();
   const uint64_t epoch = SchemaEpoch();
   const uint64_t catalog_commit_ts = LastCatalogCommitTimestamp();
-  const bool cache_eligible =
-      !catalog_dirty && ctx.txn_.SnapshotTimestamp() >= catalog_commit_ts;
+  const uint64_t stats_epoch = StatsPublishEpoch();
+  const uint64_t stats_commit_ts = LastStatsCommitTimestamp();
+  const uint64_t snapshot = ctx.txn_.SnapshotTimestamp();
+  const bool cache_eligible = !catalog_dirty && !stats_dirty &&
+                              snapshot >= catalog_commit_ts &&
+                              snapshot >= stats_commit_ts;
   if (cache_eligible) {
     const std::string cache_key = AsciiToLower(schema_name);
     std::scoped_lock cache_lock(shared_stats_cache_mu_);
     if (shared_stats_cache_epoch_ == epoch &&
-        shared_stats_cache_commit_ts_ == catalog_commit_ts) {
+        shared_stats_cache_commit_ts_ == catalog_commit_ts &&
+        shared_stats_cache_stats_epoch_ == stats_epoch &&
+        shared_stats_cache_stats_commit_ts_ == stats_commit_ts) {
       if (auto it = shared_stats_cache_index_.find(cache_key);
           it != shared_stats_cache_index_.end()) {
         shared_stats_cache_lru_.splice(shared_stats_cache_lru_.begin(),
@@ -3323,20 +3334,28 @@ StatusOr<TableStatistics> Database::GetStatistics(
   ts.SetModificationCount(meta.modification_count);
 
   if (cache_eligible && SchemaEpoch() == epoch &&
-      LastCatalogCommitTimestamp() == catalog_commit_ts) {
+      LastCatalogCommitTimestamp() == catalog_commit_ts &&
+      StatsPublishEpoch() == stats_epoch &&
+      LastStatsCommitTimestamp() == stats_commit_ts) {
     const size_t entry_bytes = ts.EstimatedMemoryBytes();
     if (entry_bytes <= kMaxSharedStatsCacheBytes) {
       std::string cache_key = AsciiToLower(canonical);
       std::scoped_lock cache_lock(shared_stats_cache_mu_);
       if (SchemaEpoch() == epoch &&
-          LastCatalogCommitTimestamp() == catalog_commit_ts) {
+          LastCatalogCommitTimestamp() == catalog_commit_ts &&
+          StatsPublishEpoch() == stats_epoch &&
+          LastStatsCommitTimestamp() == stats_commit_ts) {
         if (shared_stats_cache_epoch_ != epoch ||
-            shared_stats_cache_commit_ts_ != catalog_commit_ts) {
+            shared_stats_cache_commit_ts_ != catalog_commit_ts ||
+            shared_stats_cache_stats_epoch_ != stats_epoch ||
+            shared_stats_cache_stats_commit_ts_ != stats_commit_ts) {
           shared_stats_cache_lru_.clear();
           shared_stats_cache_index_.clear();
           shared_stats_cache_bytes_ = 0;
           shared_stats_cache_epoch_ = epoch;
           shared_stats_cache_commit_ts_ = catalog_commit_ts;
+          shared_stats_cache_stats_epoch_ = stats_epoch;
+          shared_stats_cache_stats_commit_ts_ = stats_commit_ts;
         }
         if (auto it = shared_stats_cache_index_.find(cache_key);
             it != shared_stats_cache_index_.end()) {
@@ -3385,12 +3404,16 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
   const Status updated =
       WriteSplitStatistics(statistics_, ctx.txn_, canonical, ts, &any_written);
   if (updated == Status::kSuccess) {
-    MarkCatalogMutated(ctx);
+    // Statistics updates are not schema changes: mark the transaction stats-
+    // dirty rather than calling MarkCatalogMutated so global SchemaEpoch stays
+    // stable for unrelated tables while stats caches remain MVCC-isolated.
+    ctx.txn_.MarkStatsDirty();
     ctx.EraseCachedRelation(canonical);
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
     }
-    // A rolled-back ANALYZE must not clear pending work for committed rows.
+    // A rolled-back ANALYZE must not clear pending work for committed rows or
+    // advance TableStatsEpoch.
     ctx.txn_.AddFinishHook(
         MakeFinishHook([this, canonical, pid = tbl.FirstPageId(),
                         generation = ts.LayoutGeneration(),
@@ -3401,7 +3424,11 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
         }));
   } else if (any_written) {
     ctx.txn_.MarkFailed();
-    MarkCatalogMutated(ctx);
+    ctx.txn_.MarkStatsDirty();
+    ctx.EraseCachedRelation(canonical);
+    if (schema_name != canonical) {
+      ctx.EraseCachedRelation(schema_name);
+    }
   }
   return updated;
 }
@@ -3537,6 +3564,13 @@ uint64_t Database::TablePendingMutations(std::string_view table_name) const {
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(key);
   return it != stats_freshness_.end() ? it->second.committed_mutations : 0;
+}
+
+uint64_t Database::TableStatsEpoch(std::string_view canonical) const {
+  const std::string key = AsciiToLower(canonical);
+  std::scoped_lock lock(stats_freshness_mu_);
+  const auto it = stats_freshness_.find(key);
+  return it != stats_freshness_.end() ? it->second.analyze_generation : 0;
 }
 
 std::string Database::TableLastAutoAnalyzeError(

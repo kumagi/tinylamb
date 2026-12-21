@@ -5426,4 +5426,316 @@ TEST_F(DatabaseExtraTest,
   }
 }
 
+TEST_F(DatabaseExtraTest,
+       TableStatsEpochAdvancesPerTableOnCommitOnlyWithoutSchemaEpochBump) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const Schema schema_a("epoch_a", {Column("k", ValueType::kInt64)});
+  const Schema schema_b("epoch_b", {Column("k", ValueType::kInt64)});
+  {
+    TransactionContext setup = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema_a).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema_b).GetStatus());
+    ASSERT_SUCCESS(db_->RefreshStatistics(setup, "epoch_a"));
+    ASSERT_SUCCESS(db_->RefreshStatistics(setup, "epoch_b"));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  const uint64_t schema_before = db_->SchemaEpoch();
+  const uint64_t cat_ts_before = db_->LastCatalogCommitTimestamp();
+  const uint64_t epoch_a0 = db_->TableStatsEpoch("epoch_a");
+  const uint64_t epoch_b0 = db_->TableStatsEpoch("epoch_b");
+  const uint64_t pub0 = db_->StatsPublishEpoch();
+  EXPECT_EQ(epoch_a0, 1U);
+  EXPECT_EQ(epoch_b0, 1U);
+  EXPECT_EQ(db_->TableStatsEpoch("EPOCH_A"), epoch_a0);
+  EXPECT_EQ(db_->TableStatsEpoch("missing_epoch_tbl"), 0U);
+
+  uint64_t hook_pub_epoch = 0;
+  uint64_t hook_stats_ts = 0;
+  class StatsEpochObserverHook final : public TransactionFinishHook {
+   public:
+    StatsEpochObserverHook(Database* db, uint64_t* pub_out, uint64_t* ts_out)
+        : db_(db), pub_out_(pub_out), ts_out_(ts_out) {}
+    void OnTransactionFinished(TransactionStatus st) noexcept override {
+      if (st == TransactionStatus::kCommitted) {
+        *pub_out_ = db_->StatsPublishEpoch();
+        *ts_out_ = db_->LastStatsCommitTimestamp();
+      }
+    }
+
+   private:
+    Database* db_;
+    uint64_t* pub_out_;
+    uint64_t* ts_out_;
+  };
+  {
+    TransactionContext writer = db_->BeginContext();
+    ASSERT_FALSE(writer.HasUncommittedStatsUpdate());
+    writer.txn_.AddFinishHook(std::make_unique<StatsEpochObserverHook>(
+        db_.get(), &hook_pub_epoch, &hook_stats_ts));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(writer, "epoch_a"));
+    for (int64_t i = 0; i < 5; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(writer.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(writer, "epoch_a"));
+
+    EXPECT_TRUE(writer.HasUncommittedStatsUpdate());
+    EXPECT_FALSE(writer.txn_.IsCatalogDirty());
+    TransactionContext moved = std::move(writer);
+    EXPECT_TRUE(moved.HasUncommittedStatsUpdate());
+    EXPECT_FALSE(writer.HasUncommittedStatsUpdate());
+
+    EXPECT_EQ(db_->TableStatsEpoch("epoch_a"), epoch_a0);
+    EXPECT_EQ(db_->TableStatsEpoch("epoch_b"), epoch_b0);
+    EXPECT_EQ(db_->SchemaEpoch(), schema_before);
+    EXPECT_EQ(db_->StatsPublishEpoch(), pub0);
+
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, local,
+                          moved.GetStats("epoch_a"));
+    EXPECT_EQ(local->Rows(), 5U);
+
+    TransactionContext peer = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, peer_cached,
+                          peer.GetStats("epoch_a"));
+    EXPECT_EQ(peer_cached->Rows(), 0U);
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, peer_direct,
+                          db_->GetStatistics(peer, "epoch_a"));
+    EXPECT_EQ(peer_direct.Rows(), 0U);
+    ASSERT_SUCCESS(peer.PreCommit());
+
+    ASSERT_SUCCESS(moved.PreCommit());
+    EXPECT_FALSE(moved.HasUncommittedStatsUpdate());
+  }
+
+  EXPECT_EQ(hook_pub_epoch, pub0 + 1);
+  EXPECT_GT(hook_stats_ts, 0U);
+  EXPECT_EQ(db_->SchemaEpoch(), schema_before);
+  EXPECT_EQ(db_->LastCatalogCommitTimestamp(), cat_ts_before);
+  EXPECT_EQ(db_->TableStatsEpoch("epoch_a"), epoch_a0 + 1);
+  EXPECT_EQ(db_->TableStatsEpoch("epoch_b"), epoch_b0);
+  EXPECT_EQ(db_->StatsPublishEpoch(), pub0 + 1);
+
+  {
+    TransactionContext after = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_a,
+                          after.GetStats("epoch_a"));
+    EXPECT_EQ(st_a->Rows(), 5U);
+    ASSERT_SUCCESS(after.PreCommit());
+  }
+
+  const uint64_t epoch_a1 = db_->TableStatsEpoch("epoch_a");
+  const uint64_t pub1 = db_->StatsPublishEpoch();
+  const uint64_t stats_ts1 = db_->LastStatsCommitTimestamp();
+
+  for (bool implicit_fail : {false, true}) {
+    TransactionContext aborted = db_->BeginContext();
+    TableStatistics fake = TableStatistics(schema_a).ScaleToRows(123456);
+    ASSERT_SUCCESS(db_->UpdateStatistics(aborted, "epoch_a", fake));
+    EXPECT_TRUE(aborted.HasUncommittedStatsUpdate());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, seen_local,
+                          aborted.GetStats("epoch_a"));
+    EXPECT_EQ(seen_local->Rows(), 123456U);
+    if (implicit_fail) {
+      aborted.txn_.MarkFailed();
+      EXPECT_NE(aborted.PreCommit(), Status::kSuccess);
+    } else {
+      ASSERT_SUCCESS(aborted.Abort());
+    }
+    EXPECT_FALSE(aborted.HasUncommittedStatsUpdate());
+
+    EXPECT_EQ(db_->SchemaEpoch(), schema_before);
+    EXPECT_EQ(db_->TableStatsEpoch("epoch_a"), epoch_a1);
+    EXPECT_EQ(db_->TableStatsEpoch("epoch_b"), epoch_b0);
+    EXPECT_EQ(db_->StatsPublishEpoch(), pub1);
+    EXPECT_EQ(db_->LastStatsCommitTimestamp(), stats_ts1);
+
+    TransactionContext check = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_after,
+                          check.GetStats("epoch_a"));
+    EXPECT_EQ(st_after->Rows(), 5U);
+    ASSERT_SUCCESS(check.PreCommit());
+  }
+
+  {
+    SqlEngine engine(*db_);
+    TransactionContext analyze_ctx = db_->BeginContext();
+    ASSERT_TRUE(RunStatement(&engine, &analyze_ctx, "ANALYZE epoch_a;"));
+    EXPECT_TRUE(analyze_ctx.HasUncommittedStatsUpdate());
+    EXPECT_EQ(db_->TableStatsEpoch("epoch_a"), epoch_a1);
+    ASSERT_SUCCESS(analyze_ctx.PreCommit());
+    EXPECT_FALSE(analyze_ctx.HasUncommittedStatsUpdate());
+  }
+
+  EXPECT_EQ(db_->SchemaEpoch(), schema_before);
+  EXPECT_EQ(db_->TableStatsEpoch("epoch_a"), epoch_a1 + 1);
+  EXPECT_EQ(db_->TableStatsEpoch("epoch_b"), epoch_b0);
+
+  {
+    TransactionContext bad = db_->BeginContext();
+    const Schema wrong("epoch_a", {Column("k", ValueType::kInt64),
+                                   Column("v", ValueType::kInt64)});
+    EXPECT_EQ(
+        db_->UpdateStatistics(bad, "epoch_a", TableStatistics(wrong)).GetCode(),
+        StatusCode::kInvalidArgument);
+    EXPECT_FALSE(bad.HasUncommittedStatsUpdate());
+    EXPECT_FALSE(bad.txn_.IsCatalogDirty());
+    ASSERT_SUCCESS(bad.Abort());
+  }
+
+  EXPECT_EQ(db_->TableStatsEpoch("epoch_a"), epoch_a1 + 1);
+  EXPECT_EQ(db_->SchemaEpoch(), schema_before);
+
+  {
+    TransactionContext drop = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(drop, "epoch_a"));
+    ASSERT_SUCCESS(drop.PreCommit());
+  }
+
+  EXPECT_GT(db_->SchemaEpoch(), schema_before);
+  EXPECT_EQ(db_->TableStatsEpoch("epoch_a"), 0U);
+  EXPECT_EQ(db_->TableStatsEpoch("epoch_b"), epoch_b0);
+}
+
+TEST_F(DatabaseExtraTest, StatsCacheRespectsMvccSnapshotsAcrossStatsCommit) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  {
+    TransactionContext setup = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(
+               setup, Schema("mvcc_stats_t", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(setup, "mvcc_stats_t"));
+    for (int64_t i = 0; i < 3; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(setup.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(setup, "mvcc_stats_t"));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  std::shared_ptr<TableStatistics> warmed;
+  {
+    TransactionContext warm = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                          warm.GetStats("mvcc_stats_t"));
+    EXPECT_EQ(st->Rows(), 3U);
+    warmed = st;
+    ASSERT_SUCCESS(warm.PreCommit());
+  }
+
+  TransactionContext old_ro_pinned = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, pinned_before,
+                        old_ro_pinned.GetStats("mvcc_stats_t"));
+  EXPECT_EQ(pinned_before.get(), warmed.get());
+
+  TransactionContext old_ro_first = db_->BeginReadOnlyContext();
+  TransactionContext old_ro_second = db_->BeginReadOnlyContext();
+  const uint64_t schema_before = db_->SchemaEpoch();
+  const uint64_t cat_ts_before = db_->LastCatalogCommitTimestamp();
+
+  {
+    TransactionContext writer = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(writer, "mvcc_stats_t"));
+    for (int64_t i = 3; i < 10; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(writer.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(writer, "mvcc_stats_t"));
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  EXPECT_EQ(db_->SchemaEpoch(), schema_before);
+  EXPECT_EQ(db_->LastCatalogCommitTimestamp(), cat_ts_before);
+  ASSERT_LT(old_ro_first.txn_.SnapshotTimestamp(),
+            db_->LastStatsCommitTimestamp());
+  ASSERT_LT(old_ro_second.txn_.SnapshotTimestamp(),
+            db_->LastStatsCommitTimestamp());
+
+  // Pinned per-txn cache retains 3 rows; unpinned pre-commit snapshots bypass
+  // the shared/thread caches (never reading from or inserting into them).
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, pinned_after,
+                        old_ro_pinned.GetStats("mvcc_stats_t"));
+  EXPECT_EQ(pinned_after.get(), pinned_before.get());
+  EXPECT_EQ(pinned_after->Rows(), 3U);
+  ASSERT_SUCCESS(old_ro_pinned.PreCommit());
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, old1,
+                        old_ro_first.GetStats("mvcc_stats_t"));
+  EXPECT_EQ(old1->Rows(), 10U);
+  ASSERT_SUCCESS(old_ro_first.PreCommit());
+
+  std::shared_ptr<TableStatistics> fresh_cached;
+  {
+    TransactionContext fresh1 = db_->BeginReadOnlyContext();
+    ASSERT_GE(fresh1.txn_.SnapshotTimestamp(), db_->LastStatsCommitTimestamp());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, f1,
+                          fresh1.GetStats("mvcc_stats_t"));
+    EXPECT_EQ(f1->Rows(), 10U);
+    EXPECT_NE(f1.get(), warmed.get());
+    EXPECT_NE(f1.get(), old1.get());
+    fresh_cached = f1;
+    ASSERT_SUCCESS(fresh1.PreCommit());
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, old2,
+                        old_ro_second.GetStats("mvcc_stats_t"));
+  EXPECT_EQ(old2->Rows(), 10U);
+  EXPECT_NE(old2.get(), fresh_cached.get());
+  ASSERT_SUCCESS(old_ro_second.PreCommit());
+
+  {
+    TransactionContext dirty = db_->BeginContext();
+    const Schema sc("mvcc_stats_t", {Column("k", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->UpdateStatistics(dirty, "mvcc_stats_t",
+                                         TableStatistics(sc).ScaleToRows(777)));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, d_st,
+                          dirty.GetStats("mvcc_stats_t"));
+    EXPECT_EQ(d_st->Rows(), 777U);
+    EXPECT_NE(d_st.get(), fresh_cached.get());
+
+    TransactionContext fresh2 = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, f2,
+                          fresh2.GetStats("mvcc_stats_t"));
+    EXPECT_EQ(f2->Rows(), 10U);
+    EXPECT_EQ(f2.get(), fresh_cached.get());
+    ASSERT_SUCCESS(fresh2.PreCommit());
+    ASSERT_SUCCESS(dirty.Abort());
+  }
+}
+
+TEST_F(DatabaseExtraTest, UncommittedStatsUpdateBlocksConcurrentCompaction) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const Schema sc("compact_stats_guard", {Column("k", ValueType::kInt64)});
+  {
+    TransactionContext setup = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(setup, sc));
+    for (int64_t i = 0; i < 4; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(setup.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(setup, "compact_stats_guard"));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  TransactionContext stats_writer = db_->BeginContext();
+  ASSERT_SUCCESS(db_->UpdateStatistics(stats_writer, "compact_stats_guard",
+                                       TableStatistics(sc).ScaleToRows(42)));
+  EXPECT_TRUE(stats_writer.HasUncommittedStatsUpdate());
+  EXPECT_FALSE(stats_writer.txn_.IsCatalogDirty());
+
+  {
+    TransactionContext compactor = db_->BeginContext();
+    EXPECT_TRUE(compactor.txn_.HasOtherCatalogDirtyTransactions());
+    EXPECT_EQ(db_->CompactTableToTlcs(compactor, "compact_stats_guard"),
+              Status::kConflicts);
+    ASSERT_SUCCESS(compactor.Abort());
+  }
+
+  ASSERT_SUCCESS(stats_writer.Abort());
+
+  {
+    TransactionContext compactor = db_->BeginContext();
+    EXPECT_FALSE(compactor.txn_.HasOtherCatalogDirtyTransactions());
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(compactor, "compact_stats_guard"));
+    ASSERT_SUCCESS(compactor.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

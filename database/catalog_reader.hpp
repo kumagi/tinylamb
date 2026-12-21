@@ -37,6 +37,12 @@ class CatalogReader {
   [[nodiscard]] virtual uint64_t LastCatalogCommitTimestamp() const noexcept {
     return 0;
   }
+  [[nodiscard]] virtual uint64_t StatsPublishEpoch() const noexcept {
+    return 0;
+  }
+  [[nodiscard]] virtual uint64_t LastStatsCommitTimestamp() const noexcept {
+    return LastCatalogCommitTimestamp();
+  }
   [[nodiscard]] virtual bool TracksCatalogCommitTimestamp() const noexcept {
     return false;
   }

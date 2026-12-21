@@ -210,6 +210,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   }
   using CatalogCommitCallback = std::function<void(uint64_t commit_ts)>;
   void SetCatalogCommitCallback(CatalogCommitCallback cb);
+  void SetStatsCommitCallback(CatalogCommitCallback cb);
   // Returns nullopt when caller's physical page image is authoritative.
   StatusOr<std::optional<std::string>> ReadVersion(
       const Transaction& txn, const RowPosition& rp,
@@ -486,6 +487,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void RemoveWaitForEdge(txn_id_t waiter);
   void RemoveWaitForEdgesOf(txn_id_t holder);
   void NotifyCatalogCommitted(uint64_t commit_ts) noexcept;
+  void NotifyStatsCommitted(uint64_t commit_ts) noexcept;
 
   alignas(64) std::atomic<bool> index_key_tracking_complete_{true};
   std::atomic<bool> synchronous_commit_{true};
@@ -607,6 +609,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::condition_variable deadlock_detector_cv_;
   mutable std::mutex catalog_commit_cb_mu_;
   std::shared_ptr<const CatalogCommitCallback> catalog_commit_cb_;
+  std::shared_ptr<const CatalogCommitCallback> stats_commit_cb_;
 };
 
 }  // namespace tinylamb

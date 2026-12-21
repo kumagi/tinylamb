@@ -10,7 +10,7 @@ Facade over everything below: DDL/catalog, statistics persistence, and the
   `GetOrAddFunction`, `Get/Update/RefreshStatistics`, `BeginContext` /
   `BeginReadOnlyContext`, `EmulateCrash`, `DeleteAll`. Owns 3 LSM-Tree indexes
   (`LsmIndex`, aliased as `BPlusTree`, for catalog/statistics/functions) +
-  `PageStorage` + `catalog_mu_` + `schema_epoch_`. DDL and stats updates `BumpSchemaEpoch` (plan-cache
+  `PageStorage` + `catalog_mu_` + `schema_epoch_`. DDL calls `BumpSchemaEpoch` (plan-cache
   staleness; per-DB disjoint epoch ranges so a new DB never replays a
   destroyed predecessor's plans). `catalog_mu_` is held across the
   read→insert chain to prevent orphan page allocation on double registration.
@@ -18,7 +18,7 @@ Facade over everything below: DDL/catalog, statistics persistence, and the
   subkeys `<table>\0C<u16_be>`, `<table>\0F`, `<table>\0S<u16_be>`; see
   `docs/page_format.md`), cached in a `Database`-scoped byte-bounded LRU
   (256 entries / 32 MiB, leaf lock `shared_stats_cache_mu_`, keyed by
-  `(schema_epoch_, last_catalog_commit_ts_)`) so immutable `shared_ptr`
+  `(schema_epoch_, last_catalog_commit_ts_, stats_publish_epoch_, last_stats_commit_ts_)`) so immutable `shared_ptr`
   payloads (`row_sample_`, `HllSketch`, distributions) are shared across
   threads. `stats_freshness_mu_` is a strict leaf lock guarding Auto-ANALYZE
   freshness (`pending_auto_analyze_hint_` and `dirty_tables_hint_`).

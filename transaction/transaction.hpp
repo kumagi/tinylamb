@@ -327,6 +327,10 @@ class Transaction final {
   [[nodiscard]] bool IsCatalogDirty() const noexcept {
     return catalog_dirty_.load(detail::kAcq);
   }
+  void MarkStatsDirty() noexcept { stats_dirty_.store(true, detail::kRel); }
+  [[nodiscard]] bool IsStatsDirty() const noexcept {
+    return stats_dirty_.load(detail::kAcq);
+  }
   void DebugSetPhase(const char* phase) const noexcept {
     debug_phase_.store(phase, detail::kRlx);
   }
@@ -630,7 +634,8 @@ class Transaction final {
   std::shared_ptr<SpillStore> write_set_spill_store_;
   bool wal_reread_mode_{false}, read_only_{false};
   std::atomic<bool> has_log_{false}, finish_hooks_finalized_{false},
-      failed_{false}, wounded_{false}, canceled_{false}, catalog_dirty_{false};
+      failed_{false}, wounded_{false}, canceled_{false}, catalog_dirty_{false},
+      stats_dirty_{false};
   std::atomic<TransactionStatus> status_{TransactionStatus::kUnknown};
   static_assert(std::atomic<bool>::is_always_lock_free &&
                 std::atomic<int64_t>::is_always_lock_free &&

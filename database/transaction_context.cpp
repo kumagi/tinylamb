@@ -478,23 +478,30 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     uint64_t owner_id{0};
     uint64_t epoch{0};
     uint64_t catalog_commit_ts{0};
+    uint64_t stats_epoch{0};
+    uint64_t stats_commit_ts{0};
     uint64_t snapshot{0};
     bool tracks_commit_ts{false};
     detail::BoundedLruCache<std::shared_ptr<TableStatistics>> lru{256};
 
     void Sync(CatalogReader* new_owner, uint64_t new_owner_id,
-              uint64_t new_epoch, uint64_t new_commit_ts, uint64_t new_snapshot,
-              bool new_tracks_commit_ts) {
+              uint64_t new_epoch, uint64_t new_commit_ts,
+              uint64_t new_stats_epoch, uint64_t new_stats_commit_ts,
+              uint64_t new_snapshot, bool new_tracks_commit_ts) {
       const bool matches =
           owner == new_owner && owner_id == new_owner_id &&
-          epoch == new_epoch && tracks_commit_ts == new_tracks_commit_ts &&
-          (new_tracks_commit_ts ? catalog_commit_ts == new_commit_ts
+          epoch == new_epoch && stats_epoch == new_stats_epoch &&
+          tracks_commit_ts == new_tracks_commit_ts &&
+          (new_tracks_commit_ts ? (catalog_commit_ts == new_commit_ts &&
+                                   stats_commit_ts == new_stats_commit_ts)
                                 : snapshot == new_snapshot);
       if (!matches) {
         owner = new_owner;
         owner_id = new_owner_id;
         epoch = new_epoch;
         catalog_commit_ts = new_commit_ts;
+        stats_epoch = new_stats_epoch;
+        stats_commit_ts = new_stats_commit_ts;
         snapshot = new_snapshot;
         tracks_commit_ts = new_tracks_commit_ts;
         lru.Clear();
@@ -503,16 +510,21 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
   };
   static thread_local ThreadStatsCache cache;
   const bool catalog_dirty = txn_.IsCatalogDirty();
+  const bool stats_dirty = txn_.IsStatsDirty();
   const uint64_t owner_id = catalog_->CatalogInstanceId();
   const uint64_t epoch = catalog_->CatalogEpoch();
   const uint64_t catalog_commit_ts = catalog_->LastCatalogCommitTimestamp();
+  const uint64_t stats_epoch = catalog_->StatsPublishEpoch();
+  const uint64_t stats_commit_ts = catalog_->LastStatsCommitTimestamp();
   const bool tracks_commit_ts = catalog_->TracksCatalogCommitTimestamp();
   const uint64_t snapshot = txn_.SnapshotTimestamp();
   const bool cache_eligible =
-      !catalog_dirty && (!tracks_commit_ts || snapshot >= catalog_commit_ts);
+      !catalog_dirty && !stats_dirty &&
+      (!tracks_commit_ts ||
+       (snapshot >= catalog_commit_ts && snapshot >= stats_commit_ts));
   if (cache_eligible) {
-    cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, snapshot,
-               tracks_commit_ts);
+    cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, stats_epoch,
+               stats_commit_ts, snapshot, tracks_commit_ts);
     if (const auto* cached = cache.lru.Get(cache_key)) {
       std::scoped_lock lock(cache_mutex_);
       return stats_.emplace(cache_key, *cached).first->second;
@@ -522,9 +534,11 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
                    catalog_->GetStatistics(*this, physical));
   auto shared = std::make_shared<TableStatistics>(std::move(tbl));
   if (cache_eligible && catalog_->CatalogEpoch() == epoch &&
-      catalog_->LastCatalogCommitTimestamp() == catalog_commit_ts) {
-    cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, snapshot,
-               tracks_commit_ts);
+      catalog_->LastCatalogCommitTimestamp() == catalog_commit_ts &&
+      catalog_->StatsPublishEpoch() == stats_epoch &&
+      catalog_->LastStatsCommitTimestamp() == stats_commit_ts) {
+    cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, stats_epoch,
+               stats_commit_ts, snapshot, tracks_commit_ts);
     cache.lru.Put(cache_key, shared);
   }
   std::scoped_lock lock(cache_mutex_);
