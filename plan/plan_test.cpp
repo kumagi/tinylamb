@@ -536,6 +536,50 @@ TEST_F(PlanTest, ZeroMatchEstimateKeepsItsBuildWeight) {
   EXPECT_FALSE(join.BuildLeft());
 }
 
+TEST_F(PlanTest, BuildLeftUsesEstimatedRowBytes) {
+  auto ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right, ctx.GetTable("Sc2"));
+  TableStatistics narrow_stats(left->GetSchema());
+  narrow_stats.Assign(
+      100, {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                      {}, {}, 0.0, 0.0, 0.0, 8.0),
+            ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                      {}, {}, 0.0, 0.0, 0.0, 8.0),
+            ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 100, {}, {},
+                                      {}, {}, 0.0, 0.0, 0.0, 8.0)});
+  TableStatistics wide_stats(right->GetSchema());
+  wide_stats.Assign(
+      100, {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                      {}, {}, 0.0, 0.0, 0.0, 8.0),
+            ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                      {}, {}, 0.0, 0.0, 0.0, 8.0),
+            ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 100, {}, {},
+                                      {}, {}, 0.0, 0.0, 0.0, 512.0)});
+  Plan narrow = std::make_shared<FullScanPlan>(*left, narrow_stats);
+  Plan wide = std::make_shared<FullScanPlan>(*right, wide_stats);
+  const std::vector<ColumnName> ak{ColumnName("Sc1.c1")};
+  const std::vector<ColumnName> bk{ColumnName("Sc2.d1")};
+
+  ProductPlan narrow_on_left(narrow, ak, wide, bk);
+  ProductPlan wide_on_left(wide, bk, narrow, ak);
+
+  EXPECT_TRUE(narrow_on_left.BuildLeft());
+  EXPECT_FALSE(wide_on_left.BuildLeft());
+}
+
+TEST_F(PlanTest, FilterRangeDetectsContradictoryEqualities) {
+  plan_detail::FilterRange range;
+  range.Update(BinaryOperation::kEquals, Value(int64_t{1}), false);
+  EXPECT_TRUE(range.IsEq());
+  EXPECT_FALSE(range.IsContradictory());
+
+  range.Update(BinaryOperation::kEquals, Value(int64_t{2}), false);
+
+  EXPECT_FALSE(range.IsEq());
+  EXPECT_TRUE(range.IsContradictory());
+}
+
 TEST_F(PlanTest, HashJoinPlanConstructionSmokeTest) {
   // Arrange -- begin context, get Sc1 and Sc2 tables, empty statistics
   TableStatistics ts((Schema()));

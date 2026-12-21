@@ -121,6 +121,47 @@ bool BatchMayMatch(  // NOLINT(misc-no-recursion)
     return BatchMayMatch(binary.Left(), schema, chunk) ||
            BatchMayMatch(binary.Right(), schema, chunk);
   }
+  if (binary.Op() == BinaryOperation::kLike) {
+    if (binary.Left()->Type() != TypeTag::kColumnValue ||
+        binary.Right()->Type() != TypeTag::kConstantValue ||
+        !chunk.HasNamedLayout(schema)) {
+      return true;
+    }
+    const int offset =
+        schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
+    if (offset < 0) {
+      return true;
+    }
+    const auto slot = static_cast<size_t>(offset);
+    const Column& col = schema.GetColumn(slot);
+    const ColumnVector& values = chunk.ColumnAt(slot);
+    const Value& pat = binary.Right()->AsConstantValue().GetValue();
+    if (col.Type() != ValueType::kVarChar || col.GetCollation() != 0 ||
+        col.IsInterval() || values.IsHeterogeneous() || pat.IsNull() ||
+        pat.type != ValueType::kVarChar || pat.IsCaseInsensitive()) {
+      return true;
+    }
+    const std::string_view sv = pat.value.varchar_value;
+    const std::string_view raw = sv.substr(0, sv.find_first_of("%_\\"));
+    if (raw.empty()) {
+      return true;
+    }
+    for (const char ch : raw) {
+      if (static_cast<unsigned char>(ch) >= 0x80) {
+        return true;
+      }
+    }
+    if (static_cast<unsigned char>(raw.back()) == 0x7f) {
+      return true;
+    }
+    std::string lo(raw);
+    std::string hi(raw);
+    ++hi.back();
+    const ZoneMap& zm = chunk.ZoneMapAt(slot);
+    return zm.MayMatch(BinaryOperation::kGreaterThanEquals,
+                       Value(std::move(lo))) &&
+           zm.MayMatch(BinaryOperation::kLessThan, Value(std::move(hi)));
+  }
   if (!IsComparison(binary.Op())) {
     return true;
   }

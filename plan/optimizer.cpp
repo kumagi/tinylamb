@@ -1520,7 +1520,10 @@ bool SamePhysicalJoinColType(const ScopeMaps& osc, const Col& oc,
   return ocol != nullptr && icol != nullptr && ocol->Type() == icol->Type() &&
          ocol->IsUnsigned() == icol->IsUnsigned() &&
          ocol->IsInterval() == icol->IsInterval() &&
-         ocol->IsVector() == icol->IsVector();
+         ocol->IsVector() == icol->IsVector() &&
+         ocol->GetCollation() == icol->GetCollation() &&
+         ocol->GetTextDomain() == icol->GetTextDomain() &&
+         ocol->GetCivilKind() == icol->GetCivilKind();
 }
 
 enum class ConjClass : uint8_t { kInner, kCross, kReject };

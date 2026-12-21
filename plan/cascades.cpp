@@ -1046,7 +1046,13 @@ bool ColumnsProvenDifferentType(const Memo& m, const Col& l, const Col& r) {
   const Column* lc = LookupMemoCol(m, l);
   const Column* rc = LookupMemoCol(m, r);
   return lc != nullptr && rc != nullptr &&
-         (lc->Type() != rc->Type() || lc->GetCollation() != rc->GetCollation());
+         (lc->Type() != rc->Type() ||
+          lc->GetCollation() != rc->GetCollation() ||
+          lc->IsUnsigned() != rc->IsUnsigned() ||
+          lc->IsInterval() != rc->IsInterval() ||
+          lc->IsVector() != rc->IsVector() ||
+          lc->GetTextDomain() != rc->GetTextDomain() ||
+          lc->GetCivilKind() != rc->GetCivilKind());
 }
 bool ColumnHasNonBinaryCollation(const Memo& m, const Col& col) {
   const Column* c = LookupMemoCol(m, col);
