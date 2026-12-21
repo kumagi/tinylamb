@@ -1708,8 +1708,8 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
       }
       const Value& v = v_expr->AsConstantValue().GetValue();
       if (v.IsNull() || v.IsUnsigned() || v.IsCaseInsensitive() ||
-          (v.type != VT::kInt64 && v.type != VT::kVarChar &&
-           v.type != VT::kDate)) {
+          !In(v.type, VT::kInt64, VT::kVarChar, VT::kDate, VT::kTimestamp,
+              VT::kDatetime, VT::kTime)) {
         return false;
       }
       *col_lower = Low(col.name);
@@ -1839,6 +1839,14 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
             return VT::kBytes;
           case TT::kDate:
             return VT::kDate;
+          case TT::kTimestamp:
+            return VT::kTimestamp;
+          case TT::kDatetime:
+            return VT::kDatetime;
+          case TT::kTime:
+            return VT::kTime;
+          case TT::kInterval:
+            return VT::kInterval;
           case TT::kArray:
             return VT::kArray;
           default:
@@ -1876,7 +1884,7 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
               .vt = c.Type(),
               .is_unsigned = c.IsUnsigned(),
               .is_bool = c.IsBool(),
-              .is_interval = c.IsInterval(),
+              .is_interval = c.Type() == VT::kInterval || c.IsInterval(),
               .is_timestamp = c.GetTextDomain() == TextDomain::kTimestamp,
               .civil_kind = c.GetCivilKind(),
               .collation = c.GetCollation(),
@@ -1939,7 +1947,8 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
               return {};
             }
           }
-          return ColTypeSig{.vt = *vt, .known = true};
+          return ColTypeSig{
+              .vt = *vt, .is_interval = (*vt == VT::kInterval), .known = true};
         } catch (const std::exception&) {
           return {};
         }
@@ -2614,6 +2623,9 @@ bool MergeCompatibleUnionBranches(Stmt* outer, Txn& ctx) {
         case VT::kVarChar:
         case VT::kBytes:
         case VT::kDate:
+        case VT::kTimestamp:
+        case VT::kDatetime:
+        case VT::kTime:
         case VT::kNumeric:
           return true;
         default:
@@ -3798,7 +3810,8 @@ bool PushHavingExtremumBounds(Stmt* s, Txn& ctx) {
       return false;
     }
   }
-  if (!In(dom, VT::kInt64, VT::kDate, VT::kVarChar)) {
+  if (!In(dom, VT::kInt64, VT::kDate, VT::kTimestamp, VT::kDatetime, VT::kTime,
+          VT::kVarChar)) {
     return false;
   }
   auto existing = SplitConjuncts(s->WhereClause());

@@ -560,6 +560,12 @@ namespace plan_cache_detail {
         a.value.numeric_value.Scale() != b.value.numeric_value.Scale()) {
       return false;
     }
+    if (a.type == ValueType::kVarChar && a.IsInterval()) {
+      if (a.value.varchar_value != b.value.varchar_value) {
+        return false;
+      }
+      continue;
+    }
     if (a != b) {
       return false;
     }

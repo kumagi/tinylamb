@@ -48,6 +48,43 @@ TEST(GoogleSqlAstTest, TimestampNormalizationPreservesFractionAndOffset) {
             "2025-12-31 22:00:59.999999999+00");
 }
 
+TEST(GoogleSqlAstTest, ParseNativeTemporalTextHelpers) {
+  const auto ts = ParseTimestampText("1969-12-31 23:59:59.000000001+00");
+  ASSERT_TRUE(ts.has_value());
+  EXPECT_EQ(ts->seconds, -1);
+  EXPECT_EQ(ts->nanos, 1);
+  EXPECT_EQ(ts->reserved, 0U);
+  EXPECT_EQ(FormatTimestampForDisplay(*ts), "1969-12-31 23:59:59.000000001+00");
+
+  const auto ts_leap = ParseTimestampText("2026-01-01 23:59:60+00");
+  ASSERT_TRUE(ts_leap.has_value());
+  EXPECT_EQ(FormatTimestampForDisplay(*ts_leap), "2026-01-02 00:00:00+00");
+  EXPECT_FALSE(ParseTimestampText(std::string_view("2026-01-01\0", 11)));
+  EXPECT_FALSE(ParseTimestampText("2026-02-30 00:00:00+00"));
+  EXPECT_FALSE(ParseTimestampText("2026-01-01 00:00:00.+00"));
+
+  const auto dt_date = ParseDatetimeText("2026-03-04");
+  ASSERT_TRUE(dt_date.has_value());
+  EXPECT_EQ(FormatDatetimeForDisplay(*dt_date), "2026-03-04 00:00:00");
+  const auto dt_t = ParseDatetimeText("2026-01-02T03:04:05.5");
+  ASSERT_TRUE(dt_t.has_value());
+  EXPECT_EQ(FormatDatetimeForDisplay(*dt_t), "2026-01-02 03:04:05.500");
+  const auto dt_leap = ParseDatetimeText("2026-01-01 23:59:60");
+  ASSERT_TRUE(dt_leap.has_value());
+  EXPECT_EQ(FormatDatetimeForDisplay(*dt_leap), "2026-01-02 00:00:00");
+  EXPECT_FALSE(ParseDatetimeText("03:04:05"));
+  EXPECT_FALSE(ParseDatetimeText("2026-01-01 12:34:60"));
+  EXPECT_FALSE(ParseDatetimeText("2026-01-01 00:00:00."));
+
+  const auto tm = ParseTimeText("23:59:59.123456789");
+  ASSERT_TRUE(tm.has_value());
+  EXPECT_EQ(FormatTimeNanosForDisplay(*tm), "23:59:59.123456789");
+  EXPECT_EQ(ParseTimeText("00:00:00"), 0);
+  EXPECT_FALSE(ParseTimeText("23:59:60"));
+  EXPECT_FALSE(ParseTimeText("24:00:00"));
+  EXPECT_FALSE(ParseTimeText("01:02:03."));
+}
+
 namespace {
 
 std::unique_ptr<Statement> VisitSql(std::string_view sql) {

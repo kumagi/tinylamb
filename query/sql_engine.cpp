@@ -314,6 +314,14 @@ VT TypeTagToValueType(TT t) noexcept {
       return VT::kBytes;
     case TT::kDate:
       return VT::kDate;
+    case TT::kTimestamp:
+      return VT::kTimestamp;
+    case TT::kDatetime:
+      return VT::kDatetime;
+    case TT::kTime:
+      return VT::kTime;
+    case TT::kInterval:
+      return VT::kInterval;
     case TT::kArray:
       return VT::kArray;
     default:
@@ -579,12 +587,16 @@ string ParamTypesSignature(const vector<Value>& parameters) {
     } else if (v.type == VT::kBytes) {
       c = v.IsVector() ? 'V' : 'B';
     } else {
-      static constexpr std::array<pair<VT, char>, 8> kTags = {{
+      static constexpr std::array<pair<VT, char>, 12> kTags = {{
           {VT::kNull, 'N'},
           {VT::kInt64, 'I'},
           {VT::kDouble, 'D'},
           {VT::kVarChar, 'S'},
           {VT::kDate, 'd'},
+          {VT::kTimestamp, 'P'},
+          {VT::kDatetime, 'M'},
+          {VT::kTime, 't'},
+          {VT::kInterval, 'v'},
           {VT::kNumeric, 'U'},
           {VT::kArray, 'A'},
           {VT::kStruct, 'T'},
@@ -4194,9 +4206,11 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         (l == VT::kDouble && r == VT::kNumeric)) {
       return VT::kDouble;
     }
-    if ((l == VT::kDate && r == VT::kVarChar) ||
-        (r == VT::kDate && l == VT::kVarChar)) {
-      return VT::kDate;
+    for (const VT tv :
+         {VT::kDate, VT::kTimestamp, VT::kDatetime, VT::kTime, VT::kInterval}) {
+      if ((l == tv && r == VT::kVarChar) || (r == tv && l == VT::kVarChar)) {
+        return tv;
+      }
     }
     if ((l == VT::kStruct && r == VT::kVarChar) ||
         (r == VT::kStruct && l == VT::kVarChar)) {
@@ -4812,7 +4826,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         if (bc.IsBool() && col.IntegerBits() == 64 && !col.IsUnsigned()) {
           col.SetBool(true);
         }
-        if (bc.IsInterval()) {
+        if (col.Type() == VT::kVarChar && bc.IsInterval()) {
           col.SetInterval(true);
         }
         if (bc.GetCollation() != 0 && col.GetCollation() == 0) {
@@ -4973,8 +4987,9 @@ bool IsSafeTrivialSingleRowAgg(const AggregateExpression& agg,
   try {
     const TypeTag t = child->ResultType(table_schema).GetType();
     return t == TT::kInteger || t == TT::kBigInt || t == TT::kDouble ||
-           t == TT::kVarChar || t == TT::kDate || t == TT::kBytes ||
-           t == TT::kNumeric;
+           t == TT::kVarChar || t == TT::kDate || t == TT::kTimestamp ||
+           t == TT::kDatetime || t == TT::kTime || t == TT::kInterval ||
+           t == TT::kBytes || t == TT::kNumeric;
   } catch (...) {
     return false;
   }
@@ -5627,6 +5642,18 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
               break;
             case TT::kDate:
               col.SetType(VT::kDate);
+              break;
+            case TT::kTimestamp:
+              col.SetType(VT::kTimestamp);
+              break;
+            case TT::kDatetime:
+              col.SetType(VT::kDatetime);
+              break;
+            case TT::kTime:
+              col.SetType(VT::kTime);
+              break;
+            case TT::kInterval:
+              col.SetType(VT::kInterval);
               break;
             case TT::kArray:
               col.SetType(VT::kArray);
@@ -8945,7 +8972,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       const VT t = a.Type();
       return t == VT::kInt64 || t == VT::kDouble || t == VT::kNumeric ||
-             t == VT::kDate || t == VT::kVarChar || t == VT::kBytes;
+             t == VT::kDate || t == VT::kTimestamp || t == VT::kDatetime ||
+             t == VT::kTime || t == VT::kVarChar || t == VT::kBytes;
     };
     // Rewrite uncorrelated `x IN (SELECT col FROM ...)` referencing a CTE in
     // `cte_names` into an INNER JOIN against `(SELECT DISTINCT col ...)`.

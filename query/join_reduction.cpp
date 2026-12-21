@@ -413,7 +413,8 @@ bool ComparableEq(const Column& a, const Column& b) noexcept {
          a.IsUnsigned() == b.IsUnsigned() &&
          a.GetTextDomain() == b.GetTextDomain() &&
          a.GetCollation() == b.GetCollation() &&
-         In(a.Type(), VT::kInt64, VT::kDate, VT::kDouble, VT::kVarChar);
+         In(a.Type(), VT::kInt64, VT::kDate, VT::kTimestamp, VT::kDatetime,
+            VT::kTime, VT::kDouble, VT::kVarChar);
 }
 optional<std::pair<bool, ColRef>> ResolveScoped(const CN& cn, RelSpan in,
                                                 RelSpan out) {
@@ -849,7 +850,8 @@ bool CollectDistinctTags(const vector<StmtPtr>& brs, size_t ci, bool chk_param,
     }
     const Value& v = Val(e);
     if (v.IsNull() || v.Collation() != 0 ||
-        !In(v.type, VT::kVarChar, VT::kInt64, VT::kDate) ||
+        !In(v.type, VT::kVarChar, VT::kInt64, VT::kDate, VT::kTimestamp,
+            VT::kDatetime, VT::kTime) ||
         (!out->empty() && v.type != out->front().type) ||
         rg::any_of(*out, [&](const Value& p) { return p == v; })) {
       return false;
@@ -1493,6 +1495,9 @@ optional<Value> EvalBound(const Expr& e, VT ct) {
   if (ct == VT::kDate && v.type == VT::kDate) {
     return Value::DateFromDays(v.DateDays());
   }
+  if (In(ct, VT::kTimestamp, VT::kDatetime, VT::kTime) && v.type == ct) {
+    return v;
+  }
   if (ct == VT::kInt64 && v.type == VT::kInt64) {
     return Value(v.value.int_value);
   }
@@ -1554,7 +1559,8 @@ void AppendHulls(const vector<ExprVec>& all, RelSpan rels, auto&& push) {
     }
     const Column& col = rels[m->ref.rel].GetCol(m->ref.slot);
     if (!col.IsUnsigned() && !col.IsInterval() &&
-        In(col.Type(), VT::kInt64, VT::kDouble, VT::kDate) &&
+        In(col.Type(), VT::kInt64, VT::kDouble, VT::kDate, VT::kTimestamp,
+           VT::kDatetime, VT::kTime) &&
         rg::find(cands, m->ref) == cands.end()) {
       cands.push_back(m->ref);
     }
@@ -2065,7 +2071,8 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& ctes, Txn& ctx,
       return false;
     }
     return In(a.Type(), VT::kInt64, VT::kDouble, VT::kNumeric, VT::kDate,
-              VT::kVarChar, VT::kBytes);
+              VT::kTimestamp, VT::kDatetime, VT::kTime, VT::kVarChar,
+              VT::kBytes);
   };
 
   ExprVec conjs = SplitConjuncts(st->WhereClause());

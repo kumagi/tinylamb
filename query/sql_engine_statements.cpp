@@ -61,6 +61,7 @@
 #include "query/sql_engine_internal.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "type/interval.hpp"
 #include "type/type.hpp"
 
 namespace tinylamb {
@@ -238,19 +239,53 @@ vector<Value> ReorderWithDefaults(const Schema& schema,
 Status CoerceColValue(const Column& col, Value* val, bool check_type = false,
                       Str* err = nullptr) {
   const VT expected = col.Type();
-  if (!val->IsNull() && expected == VT::kDate && val->type == VT::kVarChar) {
-    auto parsed = Value::TryDate(val->value.varchar_value);
-    if (!parsed) {
-      if (err == nullptr) {
-        return parsed.GetStatus();
+  if (!val->IsNull() && val->type == VT::kVarChar) {
+    const SV raw = val->value.varchar_value;
+    auto fail_parse = [&](SV kind, SV detail) -> Status {
+      Str msg = "invalid " + Str(kind) + " value for column " + col.Name().name;
+      if (!detail.empty()) {
+        msg += ": " + Str(detail);
       }
-      Str msg = "invalid DATE value for column " + col.Name().name;
-      if (!parsed.GetStatus().GetMessage().empty()) {
-        msg += ": " + parsed.GetStatus().GetMessage();
+      return err != nullptr ? FailInv(err, std::move(msg))
+                            : StatusError(SC::kInvalidArgument, std::move(msg));
+    };
+    if (expected == VT::kDate) {
+      auto parsed = Value::TryDate(raw);
+      if (!parsed) {
+        return err == nullptr
+                   ? parsed.GetStatus()
+                   : fail_parse("DATE", parsed.GetStatus().GetMessage());
       }
-      return FailInv(err, std::move(msg));
+      *val = parsed.MoveValue();
+    } else if (expected == VT::kTimestamp && !val->IsInterval() &&
+               !val->IsJson()) {
+      auto parsed = ParseTimestampText(raw);
+      if (!parsed) {
+        return fail_parse("TIMESTAMP", {});
+      }
+      *val = Value::Timestamp(*parsed);
+    } else if (expected == VT::kDatetime && !val->IsInterval() &&
+               !val->IsJson()) {
+      auto parsed = ParseDatetimeText(raw);
+      if (!parsed) {
+        return fail_parse("DATETIME", {});
+      }
+      *val = Value::Datetime(*parsed);
+    } else if (expected == VT::kTime && !val->IsInterval() && !val->IsJson()) {
+      auto parsed = ParseTimeText(raw);
+      if (!parsed) {
+        return fail_parse("TIME", {});
+      }
+      *val = Value::TimeFromNanos(*parsed);
+    } else if (expected == VT::kInterval && !val->IsJson()) {
+      auto parsed = IntervalValue::TryParse(raw);
+      if (!parsed) {
+        return err == nullptr
+                   ? parsed.GetStatus()
+                   : fail_parse("INTERVAL", parsed.GetStatus().GetMessage());
+      }
+      *val = Value::Interval(parsed.Value());
     }
-    *val = parsed.MoveValue();
   }
   if (Status st = col.ValidateAndCoerceValue(val); st != kOk) {
     return err != nullptr ? PropagateErr(err, st) : st;
@@ -1910,7 +1945,7 @@ struct DerivedColumnFacts {
   optional<Column> array_type;
 
   void Observe(const Value& v) {
-    any_iv |= v.IsInterval();
+    any_iv |= v.type == VT::kVarChar && v.IsInterval();
     any_u |= v.IsUnsigned();
     if (v.IsNull()) return;
     if (first_nn == VT::kNull) first_nn = v.type;
@@ -1973,8 +2008,8 @@ struct DerivedTableInput {
           const Column& col = sc.GetColumn(i);
           if (skip_null && (row[i].IsNull() || col.Type() == VT::kNull))
             continue;
-          if (Status st = col.ValidateAndCoerceValue(&row[i]); st != kOk)
-            return err != nullptr ? PropagateErr(err, st) : st;
+          if (Status st = CoerceColValue(col, &row[i], false, err); st != kOk)
+            return st;
         }
         RETURN_IF_FAIL(table.Insert(txn, row).GetStatus());
         ++rows;
@@ -2032,15 +2067,20 @@ StatusOr<vector<Column>> InferDerivedColumns(
     dst.SetUnsigned(src.IsUnsigned() || fact.any_u);
     dst.SetDeclaredNumericKind(src.GetDeclaredNumericKind());
     dst.SetNumericParameters(src.NumericPrecision(), src.NumericScale());
-    dst.SetTextDomain(src.GetTextDomain());
-    dst.SetCivilKind(src.GetCivilKind());
+    if (vt == VT::kVarChar) {
+      const bool legacy_iv = src.IsInterval() || fact.any_iv;
+      dst.SetInterval(legacy_iv);
+      if (!legacy_iv) {
+        dst.SetTextDomain(src.GetTextDomain());
+        dst.SetCivilKind(src.GetCivilKind());
+        dst.SetCollation(src.GetCollation());
+      }
+    }
     dst.SetBool(src.IsBool());
-    dst.SetCollation(src.GetCollation());
     dst.SetMaxLength(src.MaxLength());
     if (src.IsVector()) {
       dst.SetVectorDimension(src.VectorDimension());
     }
-    dst.SetInterval(src.IsInterval() || fact.any_iv);
     if (src.HasNestedType() && vt == src.Type()) {
       RETURN_IF_FAIL(dst.SetNestedColumns(src.NestedColumns()));
     } else if (vt == VT::kArray) {
@@ -3677,7 +3717,7 @@ ExecOr SqlEngine::ExecuteInsert(
   }
   vector<NE> returning;
   if (insert.HasReturning()) {
-    constexpr std::array<pair<TT, VT>, 8> kMap{{
+    constexpr std::array<pair<TT, VT>, 12> kMap{{
         {TT::kInteger, VT::kInt64},
         {TT::kBigInt, VT::kInt64},
         {TT::kDouble, VT::kDouble},
@@ -3685,6 +3725,10 @@ ExecOr SqlEngine::ExecuteInsert(
         {TT::kVarChar, VT::kVarChar},
         {TT::kBytes, VT::kBytes},
         {TT::kDate, VT::kDate},
+        {TT::kTimestamp, VT::kTimestamp},
+        {TT::kDatetime, VT::kDatetime},
+        {TT::kTime, VT::kTime},
+        {TT::kInterval, VT::kInterval},
         {TT::kArray, VT::kArray},
     }};
     result_column_names_.clear();

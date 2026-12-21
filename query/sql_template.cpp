@@ -143,25 +143,47 @@ struct Binder {
   StatusOr<Expr> BindExprImpl(const Expr& expr) {
     switch (expr->Type()) {
       case TT::kConstantValue: {
-        if (expr->AsConstantValue().GetCivilKind() != CivilKind::kNone)
-          return InvArg("civil time literals require parsing");
         const Value cur = expr->AsConstantValue().GetValue();
-        if (cur.IsNull() || (!IsBindableLiteral(cur) && !cur.IsBytes())) {
+        if (expr->AsConstantValue().GetCivilKind() != CivilKind::kNone ||
+            cur.type == VT::kDatetime || cur.type == VT::kTime)
+          return InvArg("civil time literals require parsing");
+        if (cur.IsNull() || (!IsBindableLiteral(cur) && !cur.IsBytes() &&
+                             cur.type != VT::kTimestamp)) {
           return expr;
         }
         if (index >= params.size()) {
           return Underflow();
         }
         Value param = params[index++];
-        // Keep DATE typed via TryDate (no exceptions across StatusOr boundary).
+        // Keep DATE and TIMESTAMP typed without exceptions across StatusOr.
         if (cur.type == VT::kDate && param.type == VT::kVarChar) {
           ASSIGN_OR_RETURN(Value, d, Value::TryDate(param.value.varchar_value));
           param = std::move(d);
+        }
+        if (cur.type == VT::kTimestamp) {
+          if (param.type == VT::kVarChar) {
+            const auto ts = ParseTimestampText(param.value.varchar_value);
+            if (!ts.has_value()) {
+              return InvArg("SQL template invalid TIMESTAMP literal");
+            }
+            param = Value::Timestamp(*ts);
+          } else if (param.type != VT::kTimestamp) {
+            return InvArg(
+                "SQL template literal type mismatch: expected timestamp "
+                "literal");
+          }
         }
         if (cur.type == VT::kVarChar && param.type == VT::kDate) {
           return InvArg(
               "SQL template literal type mismatch: date literal bound into a "
               "string slot");
+        }
+        if (cur.type == VT::kVarChar &&
+            (param.type == VT::kTimestamp || param.type == VT::kDatetime ||
+             param.type == VT::kTime || param.type == VT::kInterval)) {
+          return InvArg(
+              "SQL template literal type mismatch: temporal literal bound into "
+              "a string slot");
         }
         if (cur.IsBytes() != param.IsBytes()) {
           return InvArg("SQL template literal type mismatch: bytes/non-bytes");
@@ -483,7 +505,7 @@ Str FormatValueAsSqlLiteral(const Value& value) {
     case VT::kTime:
       return "TIME '" + value.AsString() + "'";
     case VT::kInterval:
-      return "INTERVAL '" + value.AsString() + "'";
+      return "INTERVAL '" + value.AsString() + "' YEAR TO SECOND";
     case VT::kNumeric:
       return "NUMERIC '" + value.AsString() + "'";
     case VT::kArray: {

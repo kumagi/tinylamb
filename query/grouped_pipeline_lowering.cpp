@@ -165,6 +165,14 @@ ValueType InferExprValueType(  // NOLINT(misc-no-recursion)
       return VT::kDouble;
     case TT::kDate:
       return VT::kDate;
+    case TT::kTimestamp:
+      return VT::kTimestamp;
+    case TT::kDatetime:
+      return VT::kDatetime;
+    case TT::kTime:
+      return VT::kTime;
+    case TT::kInterval:
+      return VT::kInterval;
     case TT::kArray:
       return VT::kArray;
     case TT::kBytes:

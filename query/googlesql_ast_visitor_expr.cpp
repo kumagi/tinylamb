@@ -1400,11 +1400,13 @@ ExprOr VisitAnalyticFunctionCall(const AstNode& node) {
   return MaybeSafe(std::move(win), is_safe);
 }
 
-// Normalizes a TIMESTAMP string to UTC ("...+00"); accepts leap second 60.
-std::optional<string> NormalizeTimestampTextImpl(const string& text) {
-  if (text.size() < 10) {
+// Parses a TIMESTAMP string to a normalized UTC TimestampValue; accepts leap
+// second 60 (rolled into the next minute).
+std::optional<TimestampValue> ParseTimestampTextImpl(SV raw_text) {
+  if (raw_text.size() < 10 || raw_text.find('\0') != kNpos) {
     return std::nullopt;
   }
+  const string text(raw_text);
   const size_t tz_pos = text.find_first_of("+-", 10);
   // Keep offset in seconds so sub-minute tzdata LMT offsets are preserved.
   int offset_secs = 0;
@@ -1484,15 +1486,6 @@ std::optional<string> NormalizeTimestampTextImpl(const string& text) {
         tz, Y, static_cast<unsigned>(M), static_cast<unsigned>(D), h, m, sec);
     offset_secs = off.HasValue() ? off.Value() : 0;
   }
-  std::tm t{}, utc{};
-  t.tm_year = Y - 1900;
-  t.tm_mon = M - 1;
-  t.tm_mday = D;
-  t.tm_hour = h;
-  t.tm_min = m;
-  t.tm_sec = sec - offset_secs;
-  platform::GmTime(platform::TimeGm(&t), &utc);
-
   int64_t nanos = 0;
   if (const size_t dot = base.find('.'); dot != kNpos) {
     size_t digits = 0;
@@ -1509,27 +1502,23 @@ std::optional<string> NormalizeTimestampTextImpl(const string& text) {
       nanos *= 10;
     }
   }
-  // Canonicalize fractional precision to 0/3/6/9 digits to match CAST.
-  std::array<char, 64> buf{};
-  int len =
-      std::snprintf(buf.data(), buf.size(), "%04d-%02d-%02d %02d:%02d:%02d",
-                    utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                    utc.tm_hour, utc.tm_min, utc.tm_sec);
-  if (len < 0 || static_cast<size_t>(len) >= buf.size()) {
+  const int64_t days = std::chrono::sys_days{ymd}.time_since_epoch().count();
+  const int64_t epoch_sec = (days * kSecondsPerDay) + (int64_t{h} * 3600) +
+                            (int64_t{m} * 60) + sec - offset_secs;
+  auto ts = TryMakeTimestamp(epoch_sec, nanos);
+  if (!ts.HasValue()) {
     return std::nullopt;
   }
-  if (nanos != 0) {
-    const int w = nanos % 1000000 == 0 ? 3 : (nanos % 1000 == 0 ? 6 : 9);
-    const int64_t div = w == 3 ? 1000000 : (w == 6 ? 1000 : 1);
-    const size_t rem = buf.size() - static_cast<size_t>(len);
-    const int fl = std::snprintf(buf.data() + len, rem, ".%0*ld", w,
-                                 static_cast<long>(nanos / div));
-    if (fl < 0 || std::cmp_greater_equal(fl, rem)) {
-      return std::nullopt;
-    }
-    len += fl;
+  return ts.Value();
+}
+
+// Normalizes a TIMESTAMP string to UTC ("...+00"); accepts leap second 60.
+std::optional<string> NormalizeTimestampTextImpl(const string& text) {
+  const auto ts = ParseTimestampTextImpl(text);
+  if (!ts.has_value()) {
+    return std::nullopt;
   }
-  return string(buf.data(), static_cast<size_t>(len)) + "+00";
+  return FormatTimestampForDisplay(*ts);
 }
 
 ExprOr MakeTimestampConst(const string& text, SV err_msg) {
@@ -1541,7 +1530,8 @@ ExprOr MakeTimestampConst(const string& text, SV err_msg) {
                                          TextDomain::kTimestamp);
 }
 
-bool IsValidCivilClock(SV s, bool allow_leap) {
+bool ParseCivilClock(SV s, bool allow_leap, int64_t* sec_out,
+                     int64_t* nanos_out) {
   size_t pos = 0;
   auto num = [&](int* out) {
     int v = 0;
@@ -1570,7 +1560,69 @@ bool IsValidCivilClock(SV s, bool allow_leap) {
       (!allow_leap || h != 23 || m != 59 || sec != 60)) {
     return false;
   }
-  return pos == s.size() || (take('.') && IsAllDigits(s.substr(pos)));
+  int64_t nanos = 0;
+  if (pos < s.size()) {
+    if (!take('.')) {
+      return false;
+    }
+    const SV frac = s.substr(pos);
+    if (!IsAllDigits(frac)) {
+      return false;
+    }
+    size_t digits = 0;
+    for (; digits < frac.size() && digits < 9; ++digits) {
+      nanos = (nanos * 10) + (frac[digits] - '0');
+    }
+    for (; digits < 9; ++digits) {
+      nanos *= 10;
+    }
+  }
+  if (sec == 60) {
+    nanos = 0;
+  }
+  if (sec_out != nullptr) {
+    *sec_out = (int64_t{h} * 3600) + (int64_t{m} * 60) + sec;
+  }
+  if (nanos_out != nullptr) {
+    *nanos_out = nanos;
+  }
+  return true;
+}
+
+bool IsValidCivilClock(SV s, bool allow_leap) {
+  return ParseCivilClock(s, allow_leap, nullptr, nullptr);
+}
+
+std::optional<TimestampValue> ParseDatetimeTextImpl(SV text) {
+  if (auto days = TryParseDateDays(text); days.HasValue()) {
+    auto dt = TryMakeTimestamp(days.Value() * kSecondsPerDay, 0);
+    return dt.HasValue() ? std::optional<TimestampValue>(dt.Value())
+                         : std::nullopt;
+  }
+  const size_t sep = text.find_first_of(" Tt");
+  if (sep == kNpos) {
+    return std::nullopt;
+  }
+  auto days = TryParseDateDays(text.substr(0, sep));
+  int64_t sec = 0;
+  int64_t nanos = 0;
+  if (!days.HasValue() ||
+      !ParseCivilClock(text.substr(sep + 1), true, &sec, &nanos)) {
+    return std::nullopt;
+  }
+  auto dt = TryMakeTimestamp((days.Value() * kSecondsPerDay) + sec, nanos);
+  return dt.HasValue() ? std::optional<TimestampValue>(dt.Value())
+                       : std::nullopt;
+}
+
+std::optional<int64_t> ParseTimeTextImpl(SV text) {
+  int64_t sec = 0;
+  int64_t nanos = 0;
+  if (!ParseCivilClock(text, false, &sec, &nanos)) {
+    return std::nullopt;
+  }
+  const int64_t total = (sec * int64_t{kNanosPerSecond}) + nanos;
+  return IsValidTimeNanos(total) ? std::optional<int64_t>(total) : std::nullopt;
 }
 
 bool IsValidCivilTimeLiteral(const string& text, bool is_datetime) {
@@ -3331,6 +3383,18 @@ StatusOr<std::string> DecodeStringEscapes(std::string_view value, bool is_bytes,
 
 std::optional<std::string> NormalizeTimestampText(const std::string& text) {
   return ast_visitor_detail::NormalizeTimestampTextImpl(text);
+}
+
+std::optional<TimestampValue> ParseTimestampText(std::string_view text) {
+  return ast_visitor_detail::ParseTimestampTextImpl(text);
+}
+
+std::optional<TimestampValue> ParseDatetimeText(std::string_view text) {
+  return ast_visitor_detail::ParseDatetimeTextImpl(text);
+}
+
+std::optional<int64_t> ParseTimeText(std::string_view text) {
+  return ast_visitor_detail::ParseTimeTextImpl(text);
 }
 
 }  // namespace tinylamb

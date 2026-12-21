@@ -18,6 +18,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
@@ -1368,6 +1369,75 @@ TEST(SqlTemplateTest, SetOperationOuterAndFirstBranchOrderByBindInTextOrder) {
       EXPECT_EQ(tree->first->WhereClause()->ToString(), "(a = 11)");
       EXPECT_EQ(tree->first->OrderBy()[0].expression->ToString(), "(a + 22)");
     }
+  }
+}
+
+TEST(SqlTemplateTest, NativeTemporalLiteralFormattingAndBinding) {
+  const Value ts = Value::TryTimestamp(1, 123'456'789).Value();
+  const Value dt = Value::TryDatetime(86400, 500'000'000).Value();
+  const Value tm = Value::TryTimeFromNanos(3'661'000'000'000LL).Value();
+  const IntervalValue iv_raw{
+      .months = -14,
+      .days = -3,
+      .nanos = -(4 * 3600LL + 5 * 60 + 6) * 1'000'000'000LL - 123'456'789LL};
+  const Value iv = Value::Interval(iv_raw);
+
+  auto expanded =
+      ExpandDollarParameters("SELECT $1, $2, $3, $4;", {ts, dt, tm, iv});
+  ASSERT_TRUE(expanded.HasValue()) << expanded.GetStatus();
+  EXPECT_EQ(expanded.Value().expanded_sql,
+            "SELECT TIMESTAMP '1970-01-01 00:00:01.123456789+00', "
+            "DATETIME '1970-01-02 00:00:00.500', "
+            "TIME '01:01:01', "
+            "INTERVAL '-1-2 -3 -4:5:6.123456789' YEAR TO SECOND;");
+  if (GoogleSqlFrontend::Available()) {
+    auto parsed = ParseSql(expanded.Value().expanded_sql);
+    ASSERT_NE(parsed, nullptr);
+    const auto& sel = dynamic_cast<const SelectStatement&>(*parsed);
+    ASSERT_EQ(sel.SelectList().size(), 4U);
+    ASSERT_EQ(sel.SelectList()[3].expression->Type(), TypeTag::kIntervalExp);
+    EXPECT_EQ(sel.SelectList()[3]
+                  .expression->AsIntervalExpression()
+                  .GetIntervalValue(),
+              iv_raw);
+  }
+
+  // BindStatementLiterals on native kTimestamp accepts kTimestamp or valid
+  // kVarChar (normalizing to UTC) and rejects invalid/mismatched types; native
+  // kDatetime/kTime decline template rebinding; string slots reject temporal.
+  SelectStatement ts_stmt({NamedExpression("t", ConstantValueExp(ts))}, {},
+                          Expression{});
+  const Value ts2 = Value::TryTimestamp(3600, 0).Value();
+  auto b_ts = BindStatementLiterals(ts_stmt, {ts2});
+  ASSERT_TRUE(b_ts.HasValue()) << b_ts.GetStatus();
+  EXPECT_EQ(dynamic_cast<const SelectStatement&>(*b_ts.Value())
+                .SelectList()[0]
+                .expression->AsConstantValue()
+                .GetValue(),
+            ts2);
+  auto b_str =
+      BindStatementLiterals(ts_stmt, {Value("2026-02-01 07:00:00+02:00")});
+  ASSERT_TRUE(b_str.HasValue()) << b_str.GetStatus();
+  const Value& bound_v = dynamic_cast<const SelectStatement&>(*b_str.Value())
+                             .SelectList()[0]
+                             .expression->AsConstantValue()
+                             .GetValue();
+  EXPECT_EQ(bound_v.type, ValueType::kTimestamp);
+  EXPECT_EQ(bound_v.AsString(), "2026-02-01 05:00:00+00");
+  EXPECT_FALSE(BindStatementLiterals(ts_stmt, {Value("not-a-ts")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(ts_stmt, {dt}).HasValue());
+
+  SelectStatement dt_stmt({NamedExpression("d", ConstantValueExp(dt))}, {},
+                          Expression{});
+  SelectStatement tm_stmt({NamedExpression("m", ConstantValueExp(tm))}, {},
+                          Expression{});
+  EXPECT_FALSE(BindStatementLiterals(dt_stmt, {dt}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(tm_stmt, {tm}).HasValue());
+
+  SelectStatement str_stmt(
+      {NamedExpression("s", ConstantValueExp(Value("hi")))}, {}, Expression{});
+  for (const Value& bad : {ts, dt, tm, iv}) {
+    EXPECT_FALSE(BindStatementLiterals(str_stmt, {bad}).HasValue());
   }
 }
 

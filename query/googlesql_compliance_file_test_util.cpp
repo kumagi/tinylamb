@@ -1955,6 +1955,12 @@ bool ComplianceValueMatches(const Value& actual, std::string_view expected) {
     return ComplianceValueMatches(Value(actual.AsString()), want);
   }
 
+  if (actual.type == ValueType::kTimestamp ||
+      actual.type == ValueType::kDatetime || actual.type == ValueType::kTime ||
+      actual.type == ValueType::kInterval) {
+    return ComplianceValueMatches(Value(actual.AsString()), want);
+  }
+
   if (actual.type == ValueType::kVarChar) {
     if (is_bytes_golden()) {
       return std::string(actual.value.varchar_value) == Unquote(want.substr(1));

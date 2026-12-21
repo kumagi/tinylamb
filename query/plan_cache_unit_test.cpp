@@ -869,4 +869,31 @@ TEST(PlanCacheParameterSlotTest,
             Value(int64_t{77}));
 }
 
+TEST(PlanCacheParameterSlotTest,
+     ExactParametersMatchHandlesNativeTemporalAndLegacyInterval) {
+  using plan_cache_detail::ExactParametersMatch;
+  const Value ts1 = Value::TryTimestamp(100, 500).Value();
+  const Value ts2 = Value::TryTimestamp(100, 501).Value();
+  const Value dt1 = Value::TryDatetime(100, 500).Value();
+  const Value tm1 = Value::TryTimeFromNanos(1234).Value();
+  const Value tm2 = Value::TryTimeFromNanos(1235).Value();
+  const Value iv1 =
+      Value::Interval(IntervalValue{.months = 1, .days = 2, .nanos = 3});
+  const Value iv2 =
+      Value::Interval(IntervalValue{.months = 0, .days = 32, .nanos = 3});
+  const Value legacy_a = Value(std::string("0-0 1 0:0:0")).WithInterval();
+  const Value legacy_b = Value(std::string("1 day")).WithInterval();
+
+  EXPECT_TRUE(ExactParametersMatch({ts1, dt1, tm1, iv1}, {ts1, dt1, tm1, iv1}));
+  EXPECT_FALSE(ExactParametersMatch({ts1}, {ts2}));
+  EXPECT_FALSE(ExactParametersMatch({ts1}, {dt1}));
+  EXPECT_FALSE(ExactParametersMatch({tm1}, {tm2}));
+  EXPECT_FALSE(ExactParametersMatch({tm1}, {Value(int64_t{1234})}));
+  EXPECT_FALSE(ExactParametersMatch({iv1}, {iv2}));
+  EXPECT_FALSE(ExactParametersMatch({Value::Interval(IntervalValue{.days = 1})},
+                                    {legacy_a}));
+  EXPECT_TRUE(ExactParametersMatch({legacy_a}, {legacy_a}));
+  EXPECT_FALSE(ExactParametersMatch({legacy_a}, {legacy_b}));
+}
+
 }  // namespace tinylamb

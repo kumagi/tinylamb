@@ -11,6 +11,7 @@
 
 #include "common/status_or.hpp"
 #include "expression/expression.hpp"
+#include "type/date.hpp"
 
 namespace tinylamb {
 
@@ -26,6 +27,15 @@ class Statement;
 // 60, fractional seconds without digits; leap second 60 is accepted and rolled
 // into the next minute) so the template scanner can decline to cache them.
 std::optional<std::string> NormalizeTimestampText(const std::string& text);
+
+// Parses TIMESTAMP / DATETIME / TIME SQL literal text into native U3
+// representations.  Shared by the AST visitor, SQL-template binder, DML
+// string-to-temporal coercion, and PGWire text parameter decoding.
+[[nodiscard]] std::optional<TimestampValue> ParseTimestampText(
+    std::string_view text);
+[[nodiscard]] std::optional<TimestampValue> ParseDatetimeText(
+    std::string_view text);
+[[nodiscard]] std::optional<int64_t> ParseTimeText(std::string_view text);
 
 // Decodes the backslash escape sequences inside an already quote-stripped,
 // non-raw string literal body.  Shared by the AST visitor and the SQL
