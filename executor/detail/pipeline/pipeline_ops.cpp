@@ -31,6 +31,7 @@
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/stage_opt.hpp"
@@ -7274,8 +7275,12 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
           continue;
         }
         const Expression& arg = expr_args[a];
-        if (arg->Type() == TypeTag::kConstantValue) {
-          Value v = arg->AsConstantValue().GetValue();
+        if (arg->Type() == TypeTag::kConstantValue ||
+            arg->Type() == TypeTag::kIntervalExp) {
+          Value v = arg->Type() == TypeTag::kIntervalExp
+                        ? Value::Interval(
+                              arg->AsIntervalExpression().GetIntervalValue())
+                        : arg->AsConstantValue().GetValue();
           if (v.IsNull()) {
             args.push_back(TileColView{.encoding = TileColEncoding::kNull,
                                        .flags = kTileColFlagConstant});
@@ -7289,6 +7294,10 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                                        .flags = kTileColFlagConstant});
           }
           continue;
+        }
+        if (arg->Type() != TypeTag::kColumnValue) {
+          return StatusError(StatusCode::kCorrupt,
+                             "unsupported tile call argument node");
         }
         const int slot =
             input_schema_.Offset(arg->AsColumnValue().GetColumnName());

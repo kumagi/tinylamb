@@ -2377,4 +2377,59 @@ TEST(ProjectOpTileCallTest,
   ASSERT_SUCCESS(reader.Abort());
 }
 
+TEST(ProjectOpTileCallTest,
+     IntervalExpressionArgsPreserveCompositeAndZeroStep) {
+  const Schema schema("gda_t", {Column("d1", ValueType::kDate),
+                                Column("d2", ValueType::kDate)});
+  const std::vector<Row> rows{
+      Row({Value::DateFromDays(20'454), Value::DateFromDays(21'000)})};
+  const auto vals = std::make_shared<ValuesPlan>(schema, rows);
+  const auto d1 = ColumnValueExp("d1");
+  const auto d2 = ColumnValueExp("d2");
+  const auto name = "tilecall_iv_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  auto reader = db->BeginReadOnlyContext();
+
+  const std::vector<NamedExpression> composite_exprs{
+      {"arr", FunctionCallExp("generate_date_array",
+                              {d1, d2,
+                               std::make_shared<IntervalExpression>(
+                                   0, "year to month", "1-2")})}};
+  const auto composite_proj =
+      std::make_shared<ProjectionPlan>(vals, composite_exprs);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, comp_exec,
+      PipelineLowering::LowerToExecutor(composite_proj, reader, {}));
+  std::vector<Row> out;
+  Row row;
+  while (comp_exec->Next(&row, nullptr)) {
+    out.push_back(row);
+    row = Row();
+  }
+  ASSERT_SUCCESS(comp_exec->GetStatus());
+  ASSERT_EQ(out.size(), 1U);
+  ASSIGN_OR_ASSERT_FAIL(
+      Value, expected,
+      composite_exprs[0].expression->TryEvaluate(rows[0], schema));
+  EXPECT_EQ(out[0][0], expected);
+
+  const std::vector<NamedExpression> zero_exprs{
+      {"arr", FunctionCallExp(
+                  "generate_date_array",
+                  {d1, d2, std::make_shared<IntervalExpression>(0, "day")})}};
+  const auto zero_proj = std::make_shared<ProjectionPlan>(vals, zero_exprs);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, zero_exec,
+      PipelineLowering::LowerToExecutor(zero_proj, reader, {}));
+  while (zero_exec->Next(&row, nullptr)) {
+  }
+  EXPECT_NE(zero_exec->GetStatus(), Status::kSuccess);
+  EXPECT_NE(
+      zero_exec->GetStatus().GetMessage().find("Sequence step cannot be 0"),
+      std::string::npos)
+      << zero_exec->GetStatus().GetMessage();
+
+  ASSERT_SUCCESS(reader.Abort());
+}
+
 }  // namespace tinylamb
