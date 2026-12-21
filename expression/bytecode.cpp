@@ -46,6 +46,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/int64_bound.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
@@ -261,6 +262,27 @@ StatusOr<Value> TryExtractDatePart(const Value& value, uint16_t part) {
       return Value(fast);
     }
   }
+  if ((value.type == VT::kTimestamp || value.type == VT::kDatetime) &&
+      part <= 5 && value.value.timestamp_value.IsValid()) {
+    const int64_t secs = value.value.timestamp_value.seconds;
+    const int64_t q = secs / kSecondsPerDay;
+    const int64_t days = (secs % kSecondsPerDay < 0) ? (q - 1) : q;
+    if (part <= 2) {
+      if (const auto res = ExtractDatePartDays(days, part); res.has_value()) {
+        return Value(*res);
+      }
+    } else {
+      const int64_t sod = secs - (days * kSecondsPerDay);
+      return Value(part == 3 ? (sod / 3600)
+                             : (part == 4 ? ((sod / 60) % 60) : (sod % 60)));
+    }
+  }
+  if (value.type == VT::kTime && part >= 3 && part <= 5 &&
+      IsValidTimeNanos(value.value.int_value)) {
+    const int64_t sod = value.value.int_value / kNanosPerSecond;
+    return Value(part == 3 ? (sod / 3600)
+                           : (part == 4 ? ((sod / 60) % 60) : (sod % 60)));
+  }
   if (value.IsInterval() || value.type == VT::kVarChar ||
       value.type == VT::kTimestamp || value.type == VT::kDatetime ||
       value.type == VT::kTime || part >= 3) {
@@ -286,29 +308,50 @@ StatusOr<Value> TryTimestampTrunc(const Value& value, uint16_t mode) {
   if (value.IsNull()) {
     return Value();
   }
-  if (mode <= 3 && value.type == VT::kVarChar && !value.IsInterval() &&
-      GetDefaultTimeZone() == "UTC") {
-    const std::string_view sv = value.AsStringView();
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
-    if (TryParseIsoTimestamp19(sv, &y, &mo, &d, &h, &mi, &s)) {
-      std::string out;
-      out.reserve(22);
-      out.assign(sv.data(), 19);
-      out[10] = ' ';
-      if (mode >= 1) {
-        out[17] = '0';
-        out[18] = '0';
+  if (mode <= 3 && GetDefaultTimeZone() == "UTC") {
+    static constexpr std::array<int64_t, 4> kSteps = {1, 60, 3600,
+                                                      kSecondsPerDay};
+    constexpr int64_t kSqlMinSec =
+        std::chrono::sys_days{std::chrono::year{1} / 1 / 1}
+            .time_since_epoch()
+            .count() *
+        kSecondsPerDay;
+    constexpr int64_t kSqlMaxSec =
+        (std::chrono::sys_days{std::chrono::year{9999} / 12 / 31}
+             .time_since_epoch()
+             .count() *
+         kSecondsPerDay) +
+        (kSecondsPerDay - 1);
+    if (value.type == VT::kTimestamp && value.value.timestamp_value.IsValid()) {
+      const int64_t secs = value.value.timestamp_value.seconds;
+      const int64_t step = kSteps[mode];
+      const int64_t q = secs / step;
+      const int64_t trunc = ((secs % step < 0) ? (q - 1) : q) * step;
+      if (trunc >= kSqlMinSec && trunc <= kSqlMaxSec) {
+        return Value::TryTimestamp(trunc, 0);
       }
-      if (mode >= 2) {
-        out[14] = '0';
-        out[15] = '0';
+    } else if (value.type == VT::kVarChar && !value.IsInterval()) {
+      const std::string_view sv = value.AsStringView();
+      int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+      if (TryParseIsoTimestamp19(sv, &y, &mo, &d, &h, &mi, &s)) {
+        if (mode >= 1) {
+          s = 0;
+        }
+        if (mode >= 2) {
+          mi = 0;
+        }
+        if (mode >= 3) {
+          h = 0;
+        }
+        const std::chrono::year_month_day ymd{
+            std::chrono::year{y}, std::chrono::month{static_cast<unsigned>(mo)},
+            std::chrono::day{static_cast<unsigned>(d)}};
+        const int64_t days =
+            std::chrono::sys_days{ymd}.time_since_epoch().count();
+        const int64_t secs =
+            (days * kSecondsPerDay) + (h * 3600LL) + (mi * 60LL) + s;
+        return Value::TryTimestamp(secs, 0);
       }
-      if (mode >= 3) {
-        out[11] = '0';
-        out[12] = '0';
-      }
-      out.append("+00", 3);
-      return Value(std::move(out));
     }
   }
   static constexpr std::array<const char*, 4> kTruncUnits = {"second", "minute",
@@ -1661,6 +1704,11 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
     case TT::kFunctionCallExp:
       return CompileFunctionCallExp(expression->AsFunctionCallExpression(),
                                     schema, program);
+    case TT::kIntervalExp:
+      return EmitConstantValue(
+          Value::Interval(
+              expression->AsIntervalExpression().GetIntervalValue()),
+          program);
     case TT::kCastExp:
       return CompileCastExp(expression->AsCastExpression(), schema, program);
     default:
@@ -2848,10 +2896,8 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
         }
         break;
       case Op::kTimestampTrunc:
-        if (depth < 1 || in.operand > 3) {
-          return false;
-        }
-        break;
+        // Native kTimestamp output runs through the canonical row loop.
+        return false;
       case Op::kJumpIfFalse:
       case Op::kJumpIfTrue: {
         if (depth < 1 || in.jump_target <= 0) {
@@ -3850,60 +3896,8 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         }
         return false;
       }
-      case Op::kTimestampTrunc: {
-        if (GetDefaultTimeZone() != "UTC") {
-          return false;
-        }
-        VecSlot child = pop_slot();
-        if (child.is_scalar && child.scalar_null) {
-          stack.push_back(VecSlot::ScalarNull());
-          break;
-        }
-        if (child.type != VT::kVarChar || child.is_scalar ||
-            !child.HasStrings()) {
-          return false;
-        }
-        VecSlot res;
-        res.type = VT::kVarChar;
-        res.has_null = child.has_null;
-        if (child.has_null) {
-          res.nulls = std::move(child.nulls);
-        }
-        res.owned_strings.resize(n);
-        std::string* __restrict dst = res.owned_strings.data();
-        const uint16_t mode = inst.operand;
-        for (size_t i = 0; i < n; ++i) {
-          if (res.has_null && res.nulls[i] != 0) {
-            continue;
-          }
-          const std::string_view sv = child.StringViewAt(i);
-          int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
-          if (!TryParseIsoTimestamp19(sv, &y, &mo, &d, &h, &mi, &s)) {
-            return false;
-          }
-          std::string& out_s = dst[i];
-          out_s.resize(22);
-          std::memcpy(out_s.data(), sv.data(), 19);
-          out_s[10] = ' ';
-          if (mode >= 1) {
-            out_s[17] = '0';
-            out_s[18] = '0';
-          }
-          if (mode >= 2) {
-            out_s[14] = '0';
-            out_s[15] = '0';
-          }
-          if (mode >= 3) {
-            out_s[11] = '0';
-            out_s[12] = '0';
-          }
-          out_s[19] = '+';
-          out_s[20] = '0';
-          out_s[21] = '0';
-        }
-        stack.push_back(std::move(res));
-        break;
-      }
+      case Op::kTimestampTrunc:
+        return false;
       default:
         return false;
     }

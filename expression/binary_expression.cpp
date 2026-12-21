@@ -1017,8 +1017,7 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         ASSIGN_OR_RETURN(
             IntervalValue, scaled,
             parsed_iv.MoveValue().TryMultiply(scale_val.value.int_value));
-        ASSIGN_OR_RETURN(std::string, text, scaled.TryToString());
-        return Value(std::move(text)).WithInterval();
+        return Value::Interval(scaled);
       };
       if (auto scaled = try_scale_iv(left, right); scaled.has_value()) {
         return std::move(*scaled);
@@ -1112,8 +1111,7 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                            op == BinaryOperation::kAdd
                                ? iv1.Value().TryPlus(iv2.Value())
                                : iv1.Value().TryMinus(iv2.Value()));
-          ASSIGN_OR_RETURN(std::string, text, res.TryToString());
-          return Value(std::move(text)).WithInterval();
+          return Value::Interval(res);
         }
         if (IsComparisonBinaryOp(op)) {
           return EvalOrdered(op, iv1.Value(), iv2.Value());
@@ -1358,20 +1356,32 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
        operation == BinaryOperation::kSubtract) &&
       left.GetType() == TypeTag::kVarChar &&
       right.GetType() == TypeTag::kVarChar) {
+    if (operation == BinaryOperation::kSubtract) {
+      return {TypeTag::kInterval};
+    }
+    const auto is_const_iv = [](const Expression& expr) {
+      if (!expr || expr->Type() != TypeTag::kConstantValue) {
+        return false;
+      }
+      const Value& val = expr->AsConstantValue().GetValue();
+      return !val.IsNull() && val.IsInterval();
+    };
+    if (is_const_iv(left_expr) && is_const_iv(right_expr)) {
+      return {TypeTag::kInterval};
+    }
     return {TypeTag::kVarChar};
   }
   const auto is_int = [](const Type& t) {
     return t.GetType() == TypeTag::kInteger || t.GetType() == TypeTag::kBigInt;
   };
   if (operation == BinaryOperation::kMultiply &&
-      ((left.GetType() == TypeTag::kInterval && is_int(right)) ||
-       (right.GetType() == TypeTag::kInterval && is_int(left)))) {
+      (((left.GetType() == TypeTag::kInterval ||
+         left.GetType() == TypeTag::kVarChar) &&
+        is_int(right)) ||
+       ((right.GetType() == TypeTag::kInterval ||
+         right.GetType() == TypeTag::kVarChar) &&
+        is_int(left)))) {
     return {TypeTag::kInterval};
-  }
-  if (operation == BinaryOperation::kMultiply &&
-      ((left.GetType() == TypeTag::kVarChar && is_int(right)) ||
-       (right.GetType() == TypeTag::kVarChar && is_int(left)))) {
-    return {TypeTag::kVarChar};
   }
   return {TypeTag::kBigInt};
 }

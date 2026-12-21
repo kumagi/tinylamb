@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "expression/cast_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
@@ -91,15 +92,20 @@ Type UnifiedBranchType(const std::vector<Type>& branch_types) {
   bool has_bigint = false;
   bool has_numeric = false;
   bool has_double = false;
-  bool has_date = false;
-  bool all_date_or_varchar = true;
+  TypeTag temporal_tag = TypeTag::kInvalid;
+  bool all_temporal_or_varchar = true;
   for (const Type& type : branch_types) {
     const TypeTag tag = type.GetType();
     all_same = all_same && (tag == first.GetType());
-    if (tag == TypeTag::kDate) {
-      has_date = true;
+    if (tag == TypeTag::kDate || tag == TypeTag::kTimestamp ||
+        tag == TypeTag::kDatetime || tag == TypeTag::kTime) {
+      if (temporal_tag == TypeTag::kInvalid) {
+        temporal_tag = tag;
+      } else if (temporal_tag != tag) {
+        all_temporal_or_varchar = false;
+      }
     } else if (tag != TypeTag::kVarChar) {
-      all_date_or_varchar = false;
+      all_temporal_or_varchar = false;
     }
     if (tag == TypeTag::kInteger || tag == TypeTag::kBigInt) {
       has_bigint = has_bigint || tag == TypeTag::kBigInt;
@@ -114,8 +120,8 @@ Type UnifiedBranchType(const std::vector<Type>& branch_types) {
   if (all_same) {
     return first;
   }
-  if (all_date_or_varchar && has_date) {
-    return {TypeTag::kDate};
+  if (all_temporal_or_varchar && temporal_tag != TypeTag::kInvalid) {
+    return {temporal_tag};
   }
   if (all_numeric) {
     return {has_double ? TypeTag::kDouble
@@ -148,6 +154,19 @@ StatusOr<Value> CoerceCaseBranch(StatusOr<Value> result, Type result_type) {
     ASSIGN_OR_RETURN(int64_t, days,
                      TryParseDateDays(value.value.varchar_value));
     return Value::DateFromDays(days);
+  } else if (value.type == ValueType::kVarChar && !value.IsInterval() &&
+             !value.IsJson()) {
+    const TypeTag tag = result_type.GetType();
+    if (tag == TypeTag::kTimestamp) {
+      return TryCastScalarText(value.value.varchar_value,
+                               ValueType::kTimestamp);
+    }
+    if (tag == TypeTag::kDatetime) {
+      return TryCastScalarText(value.value.varchar_value, ValueType::kDatetime);
+    }
+    if (tag == TypeTag::kTime) {
+      return TryCastScalarText(value.value.varchar_value, ValueType::kTime);
+    }
   }
   return value;
 }

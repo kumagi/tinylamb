@@ -64,9 +64,9 @@ class CastExpression : public ExpressionBase {
   bool return_null_on_error_{false};
 };
 
-// Parse a borrowed STRING as BOOL, INT64, FLOAT64, NUMERIC or DATE. The caller
-// owns NULL and SAFE_CAST handling and must keep the slice alive through the
-// call.
+// Parse a borrowed STRING as BOOL, INT64, FLOAT64, NUMERIC, DATE, TIMESTAMP,
+// DATETIME, TIME, or INTERVAL. The caller owns NULL and SAFE_CAST handling and
+// must keep the slice alive through the call.
 [[nodiscard]] StatusOr<Value> TryCastScalarText(std::string_view text,
                                                 ValueType target,
                                                 NumericCastSpec spec = {},

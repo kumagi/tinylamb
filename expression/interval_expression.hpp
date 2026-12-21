@@ -30,7 +30,7 @@ class IntervalExpression : public ExpressionBase {
       value_ = ExcShimUnwrap(IntervalValue::TryFromInteger(amount_, unit_),
                              "IntervalValue::TryFromInteger");
     }
-    cached_value_ = Value(value_.ToString()).WithInterval();
+    cached_value_ = Value::Interval(value_);
   }
   [[nodiscard]] TypeTag NodeKind() const override {
     return TypeTag::kIntervalExp;

@@ -275,26 +275,13 @@ std::optional<Int128> ParseTimestampText(SV s) {
          nanos;
 }
 
-std::string FormatTimestampNanos(Int128 nanos, int precision) {
-  const Int128 secs = FloorDiv128(nanos, 1000000000);
-  const auto sub = static_cast<int64_t>(nanos - (secs * 1000000000));
-  const auto days = static_cast<int64_t>(FloorDiv128(secs, 86400));
-  const auto dsec = static_cast<int64_t>(secs - (Int128(days) * 86400));
-  const auto ymd = YmdFromDays(days);
-  std::array<char, 80> buf{};
-  std::array<char, 16> frac{};
-  if (precision > 0 && sub != 0) {
-    // NOLINTNEXTLINE(cert-err33-c)
-    snprintf(frac.data(), frac.size(), ".%09lld", static_cast<long long>(sub));
-    frac[static_cast<size_t>(precision) + 1] = '\0';
+SOV TimestampValueFromNanos(Int128 nanos) {
+  const Int128 secs = FloorDiv128(nanos, kNanosPerSecond);
+  if (secs < kTimestampMinSeconds || secs > kTimestampMaxSeconds) {
+    return InvArg("timestamp field out of range");
   }
-  // NOLINTNEXTLINE(cert-err33-c)
-  snprintf(buf.data(), buf.size(), "%04d-%02u-%02u %02d:%02d:%02d%s+00",
-           static_cast<int>(ymd.year()), static_cast<unsigned>(ymd.month()),
-           static_cast<unsigned>(ymd.day()), static_cast<int>(dsec / 3600),
-           static_cast<int>((dsec % 3600) / 60), static_cast<int>(dsec % 60),
-           frac.data());
-  return std::string{buf.data()};
+  const auto sub = static_cast<int64_t>(nanos - (secs * kNanosPerSecond));
+  return Value::TryTimestamp(static_cast<int64_t>(secs), sub);
 }
 
 // ---- field FORMAT classification -------------------------------------------
@@ -371,8 +358,8 @@ SOV ApplyReadConversion(FieldFormat format, Value v) {
                                       std::to_string(iv % 100)));
     return Value::DateFromDays(days);
   }
-  const auto [scale, prec] = TsScaleAndPrec(format);
-  return Value(FormatTimestampNanos(Int128(iv) * scale, prec));
+  const int64_t scale = TsScaleAndPrec(format).first;
+  return TimestampValueFromNanos(Int128(iv) * scale);
 }
 
 SOV ApplyWriteConversion(FieldFormat format, const Value& v) {
@@ -457,9 +444,15 @@ std::optional<Value> DefaultForAbsentField(SV field, SV inferred_type) {
     const SV text = entry.substr(eq + 1);
     if (lookup == name && (lookup == lower || lookup.find("date") == kNpos)) {
       const FieldFormat fmt = ClassifyFieldFormat(name);
-      return (fmt == FieldFormat::kDateDays || fmt == FieldFormat::kDateDecimal)
-                 ? Value::DateFromDays(ParseDateDays(text))
-                 : Value(std::string(text));
+      if (fmt == FieldFormat::kDateDays || fmt == FieldFormat::kDateDecimal) {
+        return Value::DateFromDays(ParseDateDays(text));
+      }
+      if (const auto ns = ParseTimestampText(text); ns.has_value()) {
+        if (auto tv = TimestampValueFromNanos(*ns); tv.HasValue()) {
+          return tv.MoveValue();
+        }
+      }
+      return Value(std::string(text));
     }
   }
   const std::string lt = AsciiToLower(inferred_type);
@@ -812,9 +805,8 @@ Status ResolveAbsentField(SV text, SV key,
     *out = Value::Array({}, InferRepeatedElementType(key));
   } else if (fmt != FieldFormat::kNone) {
     *out = AbsentAnnotatedDateReadsNull(key) ? Value()
-           : fmt == FieldFormat::kDateDays
-               ? Value::DateFromDays(0)
-               : Value(FormatTimestampNanos(0, TsScaleAndPrec(fmt).second));
+           : fmt == FieldFormat::kDateDays ? Value::DateFromDays(0)
+                                           : Value::Timestamp(TimestampValue{});
   } else if (ext_key) {
     const std::string ll = AsciiToLower(leaf);
     *out = ll.find("repeated") != kNpos ? Value::Array({}, "PROTO")

@@ -172,9 +172,7 @@ Value GenerateValue(FuzzStream& stream) {
       iv.months = base;
       iv.days = (stream.NextU8() % 2) == 0 ? 0 : base;
       iv.nanos = (stream.NextU8() % 2) == 0 ? 0 : base * 1000000000LL;
-      StatusOr<std::string> text = iv.TryToString();
-      return text.HasValue() ? Value(std::move(text.Value())).WithInterval()
-                             : Value{};
+      return Value::Interval(iv);
     }
     case 8: {
       static constexpr std::array<const char*, 3> kNames = {"INT64", "DOUBLE",

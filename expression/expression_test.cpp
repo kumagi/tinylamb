@@ -949,11 +949,11 @@ TEST(ExpressionTest,
 
   EXPECT_EQ(interval->Type(), TypeTag::kIntervalExp);
   EXPECT_EQ(interval->Evaluate(row, schema),
-            Value("0-0 3 0:0:0").WithInterval());
+            Value::Interval(IntervalValue{.days = 3}));
   EXPECT_EQ(interval->Evaluate(&row, schema, &row, schema),
-            Value("0-0 3 0:0:0").WithInterval());
-  EXPECT_EQ(interval->ResultType(schema).GetType(), TypeTag::kVarChar);
-  EXPECT_EQ(interval->ResultType(schema, schema).GetType(), TypeTag::kVarChar);
+            Value::Interval(IntervalValue{.days = 3}));
+  EXPECT_EQ(interval->ResultType(schema).GetType(), TypeTag::kInterval);
+  EXPECT_EQ(interval->ResultType(schema, schema).GetType(), TypeTag::kInterval);
   // T2105: the numeric spelling round-trips (was the canonical "0-0 3 0:0:0").
   EXPECT_EQ(interval->ToString(), "INTERVAL 3 day");
 
@@ -1323,7 +1323,7 @@ TEST(ExpressionTest,
 
   EXPECT_EQ(
       FunctionCallExp("current_timestamp", {})->Evaluate(row, schema).type,
-      ValueType::kVarChar);
+      ValueType::kTimestamp);
   EXPECT_THROW(static_cast<void>(FunctionCallExp("current_timestamp",
                                                  {ConstantValueExp(Value(1))})
                                      ->Evaluate(row, schema)),
@@ -1347,7 +1347,7 @@ TEST(ExpressionTest,
             TypeTag::kVarChar);
   EXPECT_EQ(
       FunctionCallExp("current_timestamp", {})->ResultType(schema).GetType(),
-      TypeTag::kVarChar);
+      TypeTag::kTimestamp);
   EXPECT_EQ(FunctionCallExp("extract_year", {})->ResultType(schema).GetType(),
             TypeTag::kBigInt);
   EXPECT_EQ(FunctionCallExp("unknown_func", {})->ResultType(schema).GetType(),
@@ -1931,7 +1931,7 @@ TEST(ExpressionTest, FunctionCall_EvaluateWithTwoRows_ResolvesBothRows) {
   EXPECT_EQ(FunctionCallExp("current_timestamp", {})
                 ->Evaluate(&left_row, left, &right_row, right)
                 .type,
-            ValueType::kVarChar);
+            ValueType::kTimestamp);
 }
 
 TEST(ExpressionTest, FunctionCall_ResultTypeWithTwoSchemas_InfersCorrectType) {
@@ -1953,7 +1953,7 @@ TEST(ExpressionTest, FunctionCall_ResultTypeWithTwoSchemas_InfersCorrectType) {
   EXPECT_EQ(FunctionCallExp("current_timestamp", {})
                 ->ResultType(left, right)
                 .GetType(),
-            TypeTag::kVarChar);
+            TypeTag::kTimestamp);
   EXPECT_EQ(FunctionCallExp("date_add", {ColumnValueExp("v"),
                                          IntervalExpressionExp(1, "day")})
                 ->ResultType(left, right)
@@ -2279,26 +2279,26 @@ TEST(ExpressionTest, CastExpression_EvaluateAndResultType_HandlesTimestamps) {
   Expression ts_cast = std::make_shared<CastExpression>(
       ConstantValueExp(Value("2023-06-15 10:00:00")), "TIMESTAMP");
   Value ts_val = ts_cast->Evaluate(dummy, dummy_schema);
-  EXPECT_EQ(ts_val.type, ValueType::kVarChar);
+  EXPECT_EQ(ts_val.type, ValueType::kTimestamp);
 
   Expression ts_cast_utc = std::make_shared<CastExpression>(
       ConstantValueExp(Value("2023-06-15 10:00:00 UTC+0530")), "TIMESTAMP");
   Value ts_val_utc = ts_cast_utc->Evaluate(dummy, dummy_schema);
-  EXPECT_EQ(ts_val_utc.type, ValueType::kVarChar);
+  EXPECT_EQ(ts_val_utc.type, ValueType::kTimestamp);
 
   Expression ts_cast_gmt = std::make_shared<CastExpression>(
       ConstantValueExp(Value("2023-06-15 10:00:00 GMT-08")), "TIMESTAMP");
   Value ts_val_gmt = ts_cast_gmt->Evaluate(dummy, dummy_schema);
-  EXPECT_EQ(ts_val_gmt.type, ValueType::kVarChar);
+  EXPECT_EQ(ts_val_gmt.type, ValueType::kTimestamp);
 
   FakeEvaluationContext ctx;
   EXPECT_EQ(ts_cast->Evaluate(&dummy, dummy_schema, &dummy, dummy_schema),
             ts_cast->Evaluate(dummy, dummy_schema));
   EXPECT_EQ(ts_cast->Evaluate(dummy, dummy_schema, ctx),
             ts_cast->Evaluate(dummy, dummy_schema));
-  EXPECT_EQ(ts_cast->ResultType(dummy_schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(ts_cast->ResultType(dummy_schema).GetType(), TypeTag::kTimestamp);
   EXPECT_EQ(ts_cast->ResultType(dummy_schema, dummy_schema).GetType(),
-            TypeTag::kVarChar);
+            TypeTag::kTimestamp);
   EXPECT_FALSE(ts_cast->ToString().empty());
 }
 
@@ -2314,10 +2314,15 @@ TEST(ExpressionTest, CivilCastUsesTheSessionOffsetAtTheConvertedInstant) {
 
   SetDefaultTimeZone("America/Los_Angeles");
   EXPECT_EQ(cast("0001-01-01 00:00:01.5", "TIMESTAMP"),
-            Value("0001-01-01 07:52:59.500+00"));
+            Value::Timestamp(
+                {.seconds = (ParseDateDays("0001-01-01") * kSecondsPerDay) +
+                            (7 * 3600LL) + (52 * 60LL) + 59,
+                 .nanos = 500'000'000}));
   // At the UTC instant 08:30, the first 01:30 is still in summer time.
   EXPECT_EQ(cast("2026-11-01 08:30:00+0000", "DATETIME"),
-            Value("2026-11-01 01:30:00"));
+            Value::Datetime(
+                {.seconds = (ParseDateDays("2026-11-01") * kSecondsPerDay) +
+                            3600LL + (30 * 60LL)}));
 
   SetDefaultTimeZone("+09:00");
   EXPECT_EQ(cast("2026-01-02 23:45:00 UTC", "DATE"), Value::Date("2026-01-03"));
@@ -2352,7 +2357,8 @@ TEST(ExpressionTest, BinaryExpression_SpecialOperations_EvaluatesCorrectly) {
   Expression mult_iv = BinaryExpressionExp(
       ConstantValueExp(Value(int64_t{3})), BinaryOperation::kMultiply,
       ConstantValueExp(Value("1-0 0:0:0")));
-  EXPECT_EQ(mult_iv->Evaluate(dummy, dummy_schema).type, ValueType::kVarChar);
+  EXPECT_EQ(mult_iv->Evaluate(dummy, dummy_schema).type, ValueType::kInterval);
+  EXPECT_EQ(mult_iv->ResultType(dummy_schema).GetType(), TypeTag::kInterval);
 
   Expression date_cmp = BinaryExpressionExp(
       ConstantValueExp(Value("2023-01-01")), BinaryOperation::kEquals,
@@ -2537,15 +2543,20 @@ TEST(ExpressionTest, FunctionCall_VariousBuiltinFunctions_EvaluatesCorrectly) {
   EXPECT_EQ(
       eval("parse_timestamp", {Value("%Y-%m-%d %H:%M:%S"),
                                Value("2023-06-15 10:00:00"), Value("UTC")}),
-      Value("2023-06-15 10:00:00+00"));
+      Value::Timestamp(
+          {.seconds = (ParseDateDays("2023-06-15") * kSecondsPerDay) +
+                      (10 * 3600LL)}));
   EXPECT_EQ(eval("parse_timestamp",
                  {Value("%%%z %Y-%m-%d"), Value("%+0000 2000-01-01"),
                   Value("Asia/Tokyo")}),
-            Value("2000-01-01 00:00:00+00"));
+            Value::Timestamp(
+                {.seconds = ParseDateDays("2000-01-01") * kSecondsPerDay}));
   EXPECT_EQ(
       eval("parse_timestamp", {Value("%%z %Y-%m-%d"), Value("%z 2000-01-01"),
                                Value("Asia/Tokyo")}),
-      Value("1999-12-31 15:00:00+00"));
+      Value::Timestamp(
+          {.seconds = (ParseDateDays("1999-12-31") * kSecondsPerDay) +
+                      (15 * 3600LL)}));
 }
 
 TEST(ExpressionTest,
@@ -2941,7 +2952,8 @@ TEST(ExpressionTest, CastExpression_ValidationAndSafeCast) {
   auto cast_valid_dt = CastExpressionExp(
       ConstantValueExp(Value("2024-01-01 12:30:00")), "DATETIME", false);
   Value valid_dt = cast_valid_dt->Evaluate(dummy_row, dummy_schema);
-  EXPECT_EQ(std::string(valid_dt.value.varchar_value), "2024-01-01 12:30:00");
+  EXPECT_EQ(valid_dt.type, ValueType::kDatetime);
+  EXPECT_EQ(valid_dt.AsString(), "2024-01-01 12:30:00");
 
   // 2. Invalid TIMESTAMP strings
   auto cast_bad_ts =
@@ -2982,7 +2994,8 @@ TEST(ExpressionTest, CastExpression_ValidationAndSafeCast) {
   auto cast_valid_tm =
       CastExpressionExp(ConstantValueExp(Value("12:34:56")), "TIME", false);
   Value valid_tm = cast_valid_tm->Evaluate(dummy_row, dummy_schema);
-  EXPECT_EQ(std::string(valid_tm.value.varchar_value), "12:34:56");
+  EXPECT_EQ(valid_tm.type, ValueType::kTime);
+  EXPECT_EQ(valid_tm.AsString(), "12:34:56");
 
   // 4. Out-of-range INT64 -> DATE
   auto cast_huge_days = CastExpressionExp(
@@ -3862,13 +3875,12 @@ TEST(ExpressionTest, CastRejectsDateToFloat64DateOnlyToTimeAndScalarToBytes) {
 
   const auto date_to_f64 =
       TryCastValue(d, "FLOAT64", ValueType::kDouble, /*safe=*/false);
-  const auto date_str_to_time = TryCastValue(
-      Value("2024-01-01"), "TIME", ValueType::kVarChar, /*safe=*/false);
+  const auto date_str_to_time = TryCastValue(Value("2024-01-01"), "TIME",
+                                             ValueType::kTime, /*safe=*/false);
   const auto date_to_time =
-      TryCastValue(d, "TIME", ValueType::kVarChar, /*safe=*/false);
-  const auto datetime_to_time =
-      TryCastValue(Value("2024-01-01 12:34:56"), "TIME", ValueType::kVarChar,
-                   /*safe=*/false);
+      TryCastValue(d, "TIME", ValueType::kTime, /*safe=*/false);
+  const auto datetime_to_time = TryCastValue(
+      Value("2024-01-01 12:34:56"), "TIME", ValueType::kTime, /*safe=*/false);
   const auto dbl_to_bytes =
       TryCastValue(Value(1.5), "BYTES", ValueType::kBytes, /*safe=*/false);
   const auto date_to_bytes =
@@ -3882,7 +3894,9 @@ TEST(ExpressionTest, CastRejectsDateToFloat64DateOnlyToTimeAndScalarToBytes) {
   EXPECT_FALSE(date_str_to_time.HasValue());
   EXPECT_FALSE(date_to_time.HasValue());
   ASSERT_TRUE(datetime_to_time.HasValue()) << datetime_to_time.GetStatus();
-  EXPECT_EQ(datetime_to_time.Value(), Value("12:34:56"));
+  EXPECT_EQ(datetime_to_time.Value(),
+            Value::TimeFromNanos(((12 * 3600LL) + (34 * 60LL) + 56) *
+                                 int64_t{kNanosPerSecond}));
   EXPECT_FALSE(dbl_to_bytes.HasValue());
   EXPECT_FALSE(date_to_bytes.HasValue());
   EXPECT_FALSE(int_to_bytes.HasValue());
@@ -4185,6 +4199,143 @@ TEST(ExpressionTest, NativeTemporalBinaryComparisonsAndArithmetic) {
   EXPECT_EQ(BinaryExpressionExp(ColumnValueExp("iv"),
                                 BinaryOperation::kMultiply, ColumnValueExp("n"))
                 ->ResultType(schema)
+                .GetType(),
+            TypeTag::kInterval);
+}
+
+TEST(ExpressionTest, NativeTemporalCastArrayAndCase) {
+  struct RestoreZone {  // NOLINT(cppcoreguidelines-special-member-functions)
+    std::string previous = GetDefaultTimeZone();
+    ~RestoreZone() { SetDefaultTimeZone(previous); }
+  } restore;
+  SetDefaultTimeZone("UTC");
+
+  const Row empty_row;
+  const Schema empty_schema;
+  const auto cast = [&](const Value& v, const char* target, bool safe = false) {
+    return CastExpressionExp(ConstantValueExp(v), target, safe)
+        ->TryEvaluate(empty_row, empty_schema);
+  };
+
+  const Value ts = Value::Timestamp(
+      {.seconds =
+           (ParseDateDays("2024-01-02") * kSecondsPerDay) + (20 * 3600LL),
+       .nanos = 250'000'000});
+  const Value dt = Value::Datetime(
+      {.seconds =
+           (ParseDateDays("2024-01-02") * kSecondsPerDay) + (3 * 3600LL)});
+  const Value tm = Value::TimeFromNanos(3 * 3600LL * kNanosPerSecond);
+  const Value iv = Value::Interval(IntervalValue{.months = 1, .days = 2});
+
+  EXPECT_EQ(cast(ts, "STRING").Value(), Value("2024-01-02 20:00:00.250+00"));
+  EXPECT_EQ(cast(dt, "STRING").Value(), Value("2024-01-02 03:00:00"));
+  EXPECT_EQ(cast(tm, "STRING").Value(), Value("03:00:00"));
+  EXPECT_EQ(cast(iv, "STRING").Value(), Value("0-1 2 0:0:0"));
+
+  EXPECT_EQ(TryCastScalarText("2024-01-02 20:00:00.25Z", ValueType::kTimestamp)
+                .Value(),
+            ts);
+  EXPECT_EQ(
+      TryCastScalarText("2024-01-02 03:00:00", ValueType::kDatetime).Value(),
+      dt);
+  EXPECT_EQ(TryCastScalarText("03:00:00", ValueType::kTime).Value(), tm);
+  EXPECT_EQ(TryCastScalarText("0-1 2 0:0:0", ValueType::kInterval).Value(), iv);
+
+  SetDefaultTimeZone("+09:00");
+  const auto ts_to_dt = cast(ts, "DATETIME");
+  const auto ts_to_date = cast(ts, "DATE");
+  const auto ts_to_tm = cast(ts, "TIME");
+  ASSERT_TRUE(ts_to_dt.HasValue());
+  EXPECT_EQ(ts_to_dt.Value(),
+            Value::Datetime(
+                {.seconds = (ParseDateDays("2024-01-03") * kSecondsPerDay) +
+                            (5 * 3600LL),
+                 .nanos = 250'000'000}));
+  EXPECT_EQ(cast(ts_to_dt.Value(), "TIMESTAMP").Value(), ts);
+  EXPECT_EQ(ts_to_date.Value(), Value::Date("2024-01-03"));
+  EXPECT_EQ(ts_to_tm.Value(),
+            Value::TimeFromNanos((5 * 3600LL * kNanosPerSecond) + 250'000'000));
+  EXPECT_EQ(cast(Value::Date("2024-01-02"), "DATETIME").Value(),
+            Value::Datetime(
+                {.seconds = ParseDateDays("2024-01-02") * kSecondsPerDay}));
+  EXPECT_EQ(cast(dt, "DATE").Value(), Value::Date("2024-01-02"));
+  EXPECT_EQ(cast(dt, "TIME").Value(), tm);
+  SetDefaultTimeZone("UTC");
+
+  EXPECT_FALSE(cast(Value("0000-01-01 00:00:00Z"), "TIMESTAMP").HasValue());
+  EXPECT_TRUE(
+      cast(Value("0000-01-01 00:00:00Z"), "TIMESTAMP", true).Value().IsNull());
+  EXPECT_FALSE(cast(tm, "DATE").HasValue());
+  EXPECT_FALSE(cast(tm, "TIMESTAMP").HasValue());
+  EXPECT_FALSE(cast(Value("2024-01-02 00:00:00Z"), "TIMESTAMP(6)").HasValue());
+  for (const Value& v : {ts, dt, tm, iv}) {
+    EXPECT_FALSE(cast(v, "BOOL").HasValue());
+  }
+
+  const auto ts_arr =
+      ArrayExpressionExp({ConstantValueExp(ts),
+                          ConstantValueExp(Value("2024-01-02 20:00:00.25Z"))},
+                         "TIMESTAMP")
+          ->TryEvaluate(empty_row, empty_schema);
+  ASSERT_TRUE(ts_arr.HasValue()) << ts_arr.GetStatus();
+  EXPECT_EQ(ts_arr.Value().ArrayElements(), (std::vector<Value>{ts, ts}));
+  const auto iv_arr =
+      ArrayExpressionExp(
+          {ConstantValueExp(iv),
+           ConstantValueExp(Value("0-1 2 0:0:0").WithInterval())},
+          "INTERVAL")
+          ->TryEvaluate(empty_row, empty_schema);
+  ASSERT_TRUE(iv_arr.HasValue()) << iv_arr.GetStatus();
+  EXPECT_EQ(iv_arr.Value().ArrayElements(), (std::vector<Value>{iv, iv}));
+  EXPECT_FALSE(
+      ArrayExpressionExp({ConstantValueExp(Value("0-1 2 0:0:0"))}, "INTERVAL")
+          ->TryEvaluate(empty_row, empty_schema)
+          .HasValue());
+  EXPECT_FALSE(ArrayExpressionExp({ConstantValueExp(dt)}, "TIMESTAMP")
+                   ->TryEvaluate(empty_row, empty_schema)
+                   .HasValue());
+  const Value bool_struct =
+      Value::Struct({{"b", Value(int64_t{1}).WithCollation(4)}});
+  const auto struct_arr =
+      ArrayExpressionExp({ConstantValueExp(bool_struct)}, "")
+          ->TryEvaluate(empty_row, empty_schema);
+  ASSERT_TRUE(struct_arr.HasValue());
+  EXPECT_EQ(struct_arr.Value().ArrayElementSqlType(), "STRUCT<BOOL>");
+
+  const Schema flag_schema("t", {Column("flag", ValueType::kInt64)});
+  const Expression case_ts =
+      CaseExpressionExp({{ColumnValueExp("flag"), ConstantValueExp(ts)}},
+                        ConstantValueExp(Value("2024-01-02 20:00:00.25Z")));
+  const Expression case_dt =
+      CaseExpressionExp({{ColumnValueExp("flag"), ConstantValueExp(dt)}},
+                        ConstantValueExp(Value("2024-01-02 03:00:00")));
+  const Expression case_tm =
+      CaseExpressionExp({{ColumnValueExp("flag"), ConstantValueExp(tm)}},
+                        ConstantValueExp(Value("03:00:00")));
+  const Expression case_mixed = CaseExpressionExp(
+      {{ColumnValueExp("flag"), ConstantValueExp(ts)}}, ConstantValueExp(dt));
+  EXPECT_EQ(case_ts->ResultType(flag_schema).GetType(), TypeTag::kTimestamp);
+  EXPECT_EQ(case_dt->ResultType(flag_schema).GetType(), TypeTag::kDatetime);
+  EXPECT_EQ(case_tm->ResultType(flag_schema).GetType(), TypeTag::kTime);
+  EXPECT_EQ(case_mixed->ResultType(flag_schema).GetType(), TypeTag::kInvalid);
+  EXPECT_EQ(case_ts->TryEvaluate(Row({Value(int64_t{0})}), flag_schema).Value(),
+            ts);
+  EXPECT_EQ(case_dt->TryEvaluate(Row({Value(int64_t{0})}), flag_schema).Value(),
+            dt);
+  EXPECT_EQ(case_tm->TryEvaluate(Row({Value(int64_t{0})}), flag_schema).Value(),
+            tm);
+
+  const Schema vc_schema(
+      "t", {Column("a", ValueType::kVarChar), Column("b", ValueType::kVarChar),
+            Column("n", ValueType::kInt64)});
+  EXPECT_EQ(BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kSubtract,
+                                ColumnValueExp("b"))
+                ->ResultType(vc_schema)
+                .GetType(),
+            TypeTag::kInterval);
+  EXPECT_EQ(BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
+                                ColumnValueExp("n"))
+                ->ResultType(vc_schema)
                 .GetType(),
             TypeTag::kInterval);
 }

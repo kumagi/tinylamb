@@ -1412,6 +1412,12 @@ E FoldedConstant(const E& expr, const Value& value) {
   }
   if (!value.IsNull() && value.IsInterval()) {
     if (value.type == VT::kInterval) {
+      if (auto text = value.AsInterval().TryToString(); text.HasValue()) {
+        if (auto parsed = IntervalValue::TryParse(text.Value());
+            parsed.HasValue() && parsed.Value() == value.AsInterval()) {
+          return IvExp(0, "", text.MoveValue());
+        }
+      }
       return Lit(value);
     }
     if (value.type == VT::kVarChar &&

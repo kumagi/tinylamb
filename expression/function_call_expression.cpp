@@ -231,17 +231,10 @@ vector<SV> SplitDelimViews(SV s, SV delim) {
   }
 }
 inline StatusOr<IntervalValue> ParseOptInterval(const Value& v) {
+  RET_IF(v.type == VT::kInterval, v.AsInterval());
   const string t = Raw(v);
   return t.empty() ? StatusOr<IntervalValue>{IntervalValue{}}
                    : IntervalValue::TryParse(t);
-}
-inline StatusOr<string> FmtUtcSec(int64_t secs, const char* err) {
-  std::tm utc{};
-  platform::GmTime(secs, &utc);
-  array<char, 32> buf{};
-  RET_IF(std::strftime(buf.data(), buf.size(), "%Y-%m-%d %H:%M:%S", &utc) == 0,
-         ErrArg(err));
-  return string(buf.data());
 }
 inline string_view Sv(const Value& v) noexcept { return v.value.varchar_value; }
 inline int64_t Iv(const Value& v) noexcept { return v.value.int_value; }
@@ -253,6 +246,10 @@ inline bool IsNum(const Value& v) noexcept { return v.type == VT::kNumeric; }
 inline bool IsStr(const Value& v) noexcept { return v.type == VT::kVarChar; }
 inline bool IsByt(const Value& v) noexcept { return v.type == VT::kBytes; }
 inline bool IsDat(const Value& v) noexcept { return v.type == VT::kDate; }
+inline bool IsTs(const Value& v) noexcept { return v.type == VT::kTimestamp; }
+inline bool IsDt(const Value& v) noexcept { return v.type == VT::kDatetime; }
+inline bool IsTm(const Value& v) noexcept { return v.type == VT::kTime; }
+inline bool IsIv(const Value& v) noexcept { return v.type == VT::kInterval; }
 inline bool IsNegInt(const Value& v) noexcept {
   return !v.IsUnsigned() && v.value.int_value < 0;
 }
@@ -705,6 +702,32 @@ StatusOr<CT> ZoneToUtc(SV text, CT ct) {
   LET(int, offset, (TzOff(zone, &ct)));
   return ShiftSec(ct, -int64_t{offset});
 }
+bool HasExplicitZone(const Value& v) {
+  return IsTs(v) || (IsStr(v) && !ZoneSuffix(Sv(v)).empty());
+}
+ValOr CivilToTimestampVal(const CT& ct) {
+  FAIL_IF(ct.year < 1 || ct.year > 9999,
+          "TIMESTAMP result is outside the valid year range");
+  const int64_t secs = (EpochDays(CivilSd(ct)) * kSecondsPerDay) +
+                       (int64_t{ct.hour} * 3600) + (int64_t{ct.minute} * 60) +
+                       ct.second;
+  return Value::TryTimestamp(secs, ct.ns);
+}
+ValOr CivilToDatetimeVal(const CT& ct) {
+  FAIL_IF(ct.year < 1 || ct.year > 9999,
+          "DATETIME result is outside the valid year range");
+  const int64_t secs = (EpochDays(CivilSd(ct)) * kSecondsPerDay) +
+                       (int64_t{ct.hour} * 3600) + (int64_t{ct.minute} * 60) +
+                       ct.second;
+  return Value::TryDatetime(secs, ct.ns);
+}
+ValOr CivilToTimeVal(const CT& ct) {
+  const int64_t nanos =
+      (((int64_t{ct.hour} * 3600) + (int64_t{ct.minute} * 60) + ct.second) *
+       kSecNs) +
+      ct.ns;
+  return Value::TryTimeFromNanos(nanos);
+}
 StatusOr<CT> ToCivil(const Value& val) {
   CT ct;
   if (IsDat(val)) {
@@ -713,7 +736,21 @@ StatusOr<CT> ToCivil(const Value& val) {
     SetCivilDate(&ct, MakeSd(days));
     return ct;
   }
-  FAIL_IF(!IsStr(val), "requires DATE, DATETIME or TIMESTAMP");
+  if (IsTs(val) || IsDt(val)) {
+    const TimestampValue tv = val.value.timestamp_value;
+    FAIL_IF(!tv.IsValid(), IsTs(val) ? "TIMESTAMP value out of range"
+                                     : "DATETIME value out of range");
+    const int64_t days = FloorDiv<int64_t>(tv.seconds, kSecondsPerDay);
+    return CivilFromDaySec(days, tv.seconds - (days * kSecondsPerDay),
+                           tv.nanos);
+  }
+  if (IsTm(val)) {
+    const int64_t ns = val.value.int_value;
+    FAIL_IF(!IsValidTimeNanos(ns), "TIME value out of range");
+    return CivilFromDaySec(0, ns / kSecNs, ns % kSecNs);
+  }
+  FAIL_IF(!IsStr(val) || val.IsInterval(),
+          "requires DATE, DATETIME or TIMESTAMP");
   const SV s(Sv(val));
   FAIL_IF(!ParseCivilTime(s, &ct),
           "invalid DATE, DATETIME or TIMESTAMP value: " + string(s));
@@ -734,6 +771,11 @@ CT NsToCivil(I128 nanos) {
 }
 StatusOr<CT> ZoneToDef(SV text, CT utc_ct) {
   RET_IF(ZoneSuffix(text).empty(), utc_ct);
+  LET(int, default_sec, (TzOff(DefTz(), &utc_ct, true)));
+  return ShiftSec(utc_ct, default_sec);
+}
+StatusOr<CT> ZoneToDefVal(const Value& val, CT utc_ct) {
+  RET_IF(!HasExplicitZone(val), utc_ct);
   LET(int, default_sec, (TzOff(DefTz(), &utc_ct, true)));
   return ShiftSec(utc_ct, default_sec);
 }
@@ -866,7 +908,7 @@ ValOr AddOrSubTimeNs(SV fn, const Value& base, I128 delta_ns) {
       ct.ns;
   I128 w = (base_ns + (fn == "time_sub" ? -delta_ns : delta_ns)) % kDayNanos;
   const auto ns = ToI64(w < 0 ? w + kDayNanos : w);
-  return Value(FmtCivil(CivilFromDaySec(0, ns / kSecNs, ns % kSecNs), false));
+  return Value::TryTimeFromNanos(ns);
 }
 template <typename EvalFn>
 ValOr EvaluateTimeAddOrSub(SV fn, const vector<Expression>& args,
@@ -1232,10 +1274,10 @@ ValOr AddOrSubDatetimeOrTimestampInterval(SF id, const Value& base,
   TU uk = TU::kUnknown;
   UnpackIntervalAmountAndUnit(interval, true, &raw_amt, &unit, &uk);
   LET(CT, ct, (ToCivil(base)));
-  const string bs = Raw(base);
-  const bool is_ts = bs.find_first_of("+Zz") != kNpos;
+  const bool base_has_tz = HasExplicitZone(base);
+  const bool out_is_ts = (id == SF::kTimestampAdd || id == SF::kTimestampSub);
   int tz_off = 0;
-  if (is_ts) {
+  if (base_has_tz) {
     LET(int, off, (TzOff(DefTz(), &ct, true)));
     tz_off = off;
     ct = ShiftSec(ct, int64_t{tz_off});
@@ -1254,11 +1296,13 @@ ValOr AddOrSubDatetimeOrTimestampInterval(SF id, const Value& base,
     ct.month = tm;
     ct.day = ToInt(std::min(ToU(ct.day), MonthLastDay(ty, tm)));
     FAIL_INF_IF(ct.year < 1 || ct.year > 9999, kDtOor);
-    if (is_ts) {
+    if (out_is_ts) {
       LET(int, back, (TzOff(DefTz(), &ct)));
-      return Value(FmtCivil(ShiftSec(ct, -int64_t{back})) + "+00");
+      const CT utc = ShiftSec(ct, -int64_t{back});
+      FAIL_INF_IF(utc.year < 1 || utc.year > 9999, kDtOor);
+      return CivilToTimestampVal(utc);
     }
-    return Value(FmtCivil(ct));
+    return CivilToDatetimeVal(ct);
   }
   FAIL_INF_IF(raw_amt == kI64Min && uk != TU::kNanosecond, kDtOor);
   const int64_t u_ns = UnitNs(uk);
@@ -1268,8 +1312,16 @@ ValOr AddOrSubDatetimeOrTimestampInterval(SF id, const Value& base,
   FAIL_INF_IF(td < kMinCivilDays || td > kMaxCivilDays, kDtOor);
   const CT res = NsToCivil(tot_ns);
   FAIL_INF_IF(res.year < 1 || res.year > 9999, kDtOor);
-  return Value(is_ts ? FmtCivil(ShiftSec(res, -int64_t{tz_off})) + "+00"
-                     : FmtCivil(res));
+  if (out_is_ts) {
+    if (!base_has_tz) {
+      LET(int, off, (TzOff(DefTz(), &res)));
+      tz_off = off;
+    }
+    const CT utc = ShiftSec(res, -int64_t{tz_off});
+    FAIL_INF_IF(utc.year < 1 || utc.year > 9999, kDtOor);
+    return CivilToTimestampVal(utc);
+  }
+  return CivilToDatetimeVal(res);
 }
 ValOr EvaluateTemporalBucket(SF id, const string& name,
                              const vector<Expression>& args, void* eval_ctx,
@@ -1278,17 +1330,20 @@ ValOr EvaluateTemporalBucket(SF id, const string& name,
   LET(Value, d, eval_fn(eval_ctx, args[0]));
   NULL_IF(d.IsNull());
   LET(CT, d_ct, (ToCivil(d)));
-  const bool d_tz = !ZoneSuffix(Raw(d)).empty();
-  bool is_ts = (id == SF::kTimestampBucket || d_tz), has_orig = false,
-       orig_tz = false;
+  const bool d_tz = HasExplicitZone(d);
+  bool is_ts =
+           (id == SF::kTimestampBucket || (id != SF::kDatetimeBucket && d_tz)),
+       has_orig = false, orig_tz = false;
   CT orig_ct;
   if (args.size() == 3) {
     LET(Value, orig, eval_fn(eval_ctx, args[2]));
     NULL_IF(orig.IsNull());
     LET(CT, oct, (ToCivil(orig)));
     orig_ct = oct;
-    orig_tz = !ZoneSuffix(Raw(orig)).empty();
-    is_ts |= orig_tz;
+    orig_tz = HasExplicitZone(orig);
+    if (id != SF::kDatetimeBucket) {
+      is_ts |= orig_tz;
+    }
     has_orig = true;
   }
   FAIL_IF(!args[1] || args[1]->Type() != TT::kIntervalExp,
@@ -1299,10 +1354,10 @@ ValOr EvaluateTemporalBucket(SF id, const string& name,
   TU uk = TU::kUnknown;
   UnpackIntervalAmountAndUnit(iv, false, &amount, &unit, &uk);
   FAIL_IF(amount == 0, name + ": interval must not be zero");
-  auto fmt_b = [&](const CT& r) -> Value {
+  auto fmt_b = [&](const CT& r) -> ValOr {
     RET_IF(IsDat(d) && id == SF::kDateBucket,
            Value::DateFromDays(EpochDays(CivilSd(r))));
-    return Value(is_ts ? FmtCivil(r) + "+00" : FmtCivil(r));
+    return is_ts ? CivilToTimestampVal(r) : CivilToDatetimeVal(r);
   };
   if (uk >= TU::kYear && uk <= TU::kMonth) {
     int64_t step_m = 0;
@@ -1357,6 +1412,10 @@ string InferArraySqlElementType(const Value& v) {
   RET_IF(IsStr(v), "STRING");
   RET_IF(IsByt(v), "BYTES");
   RET_IF(IsDat(v), "DATE");
+  RET_IF(IsTs(v), "TIMESTAMP");
+  RET_IF(IsDt(v), "DATETIME");
+  RET_IF(IsTm(v), "TIME");
+  RET_IF(IsIv(v), "INTERVAL");
   return v.type == VT::kStruct ? "STRUCT" : "";
 }
 string FirstElemType(const Vals& elems, bool interval_special) {
@@ -2048,7 +2107,14 @@ int64_t SysDaysFromTm(const struct tm& t) {
   return SysDaysCount(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
 }
 ValOr EvaluateExtractInterval(SF id, const Value& val) {
-  LET(IntervalValue, iv, IntervalValue::TryParse(Sv(val)));
+  IntervalValue iv;
+  if (IsIv(val)) {
+    iv = val.AsInterval();
+  } else {
+    FAIL_IF(!IsStr(val), "EXTRACT from INTERVAL requires INTERVAL");
+    LET(IntervalValue, parsed, IntervalValue::TryParse(Sv(val)));
+    iv = parsed;
+  }
   const int64_t secs = iv.nanos / kSecNs, frac = iv.nanos % kSecNs;
   RET_IF(id == SF::kExtractYear, Value(iv.months / 12));
   RET_IF(id == SF::kExtractMonth, Value(iv.months % 12));
@@ -2890,7 +2956,8 @@ ValOr EvalArrayToString(const Vals& av) {
       buf = FormatDoubleShort(Dv(el), "nan", "inf", "-inf");
     } else {
       FAIL_IF(el.IsArray(), "ARRAY_TO_STRING cannot format nested arrays");
-      FAIL_IF(!IsInt(el) && !IsStr(el) && !IsDat(el) && !IsNum(el),
+      FAIL_IF(!IsInt(el) && !IsStr(el) && !IsDat(el) && !IsNum(el) &&
+                  !IsTs(el) && !IsDt(el) && !IsTm(el) && !IsIv(el),
               "cannot format array element");
       LET(string, txt,
           IsDat(el) ? TryFormatDateDays(Iv(el)) : StatusOr<string>(Raw(el)));
@@ -3457,8 +3524,7 @@ ValOr EvalFormatTemporal(SF id, const string& name, const Vals& av) {
                      : name + " takes 2 or 3 arguments");
   string fmt = Raw(av[0]);
   LET(CT, ct, ToCivil(av[1]));
-  const bool inst = id == SF::kFormatTimestamp ||
-                    (IsStr(av[1]) && !ZoneSuffix(Sv(av[1])).empty());
+  const bool inst = id == SF::kFormatTimestamp || HasExplicitZone(av[1]);
   int tz_off = 0;
   if (av.size() == 3 || inst) {
     LET(int, off, (TzOff(av.size() == 3 ? Raw(av[2]) : DefTz(), &ct, inst)));
@@ -3533,7 +3599,7 @@ ValOr EvalParseTsOrDt(const Vals& av, bool is_ts) {
   ct = tz_off != 0 ? ShiftSec(ct, -int64_t{tz_off}) : ct;
   FAIL_IF(ct.year < 1 || ct.year > 9999,
           string(lbl) + " result out of range for: " + in);
-  return Value(is_ts ? FmtCivil(ct) + "+00" : FmtCivil(ct));
+  return is_ts ? CivilToTimestampVal(ct) : CivilToDatetimeVal(ct);
 }
 ValOr EvalParseTime(const Vals& av) {
   PREP(2, "PARSE_TIME");
@@ -3550,7 +3616,7 @@ ValOr EvalParseTime(const Vals& av) {
           "PARSE_TIME failed for: " + in);
   CT ct(1970, 1, 1, tm.tm_hour, tm.tm_min, tm.tm_sec, sub_ns);
   (void)NormLeapSec(&ct);
-  return Value(FmtCivil(ct, false));
+  return CivilToTimeVal(ct);
 }
 ValOr EvalGenerateDateArray(const Vals& av) {
   PREPR(2, 3, "GENERATE_DATE_ARRAY");
@@ -3603,6 +3669,14 @@ ValOr EvalGenerateTimestampArray(const Vals& av) {
   constexpr int64_t kDayUs = int64_t{86400} * 1000000;
   auto to_us = [&](const Value& v) -> StatusOr<int64_t> {
     int64_t days = 0, us = 0;
+    if (IsTs(v)) {
+      const TimestampValue tv = v.AsTimestamp();
+      FAIL_IF(!tv.IsValid() ||
+                  __builtin_mul_overflow(tv.seconds, int64_t{1000000}, &us) ||
+                  __builtin_add_overflow(us, int64_t{tv.nanos / 1000}, &us),
+              "TIMESTAMP value out of range");
+      return us;
+    }
     if (IsDat(v)) {
       days = v.DateDays();
     } else {
@@ -3649,16 +3723,8 @@ ValOr EvalGenerateTimestampArray(const Vals& av) {
     RET_IF(els.size() == kMaxGen, TooMany("GENERATE_TIMESTAMP_ARRAY"));
     const int64_t secs = FloorDiv<int64_t>(t, 1000000),
                   frac = t - (secs * 1000000);
-    LET(string, text, FmtUtcSec(secs, "TIMESTAMP value out of range"));
-    if (frac != 0) {
-      array<char, 12> dig{};
-      const int w = std::snprintf(dig.data(), dig.size(), ".%06lld",
-                                  static_cast<long long>(frac));
-      FAIL_IF(w < 0 || ToSz(w) >= dig.size(),
-              "TIMESTAMP fractional seconds out of range");
-      text += dig.data();
-    }
-    els.emplace_back(text + "+00");
+    LET(Value, ts_val, Value::TryTimestamp(secs, frac * 1000));
+    els.push_back(std::move(ts_val));
     const I128 nxt = To128(t) + step_us;
     if (nxt < kI64Min || nxt > kI64Max) {
       break;
@@ -3674,7 +3740,8 @@ ValOr EvalExtractTemporal(SF id, SV name_view, std::span<const Value> av) {
   if (In(id, SF::kExtractYear, SF::kExtractMonth, SF::kExtractDay) &&
       av.size() == 1) {
     NULL_IF(av[0].IsNull());
-    FAIL_IF(!IsDat(av[0]) && !IsStr(av[0]), "EXTRACT requires DATE or STRING");
+    FAIL_IF(!IsDat(av[0]) && !IsTs(av[0]) && !IsDt(av[0]) && !IsStr(av[0]),
+            "EXTRACT requires DATE or STRING");
     auto pick = [&](int y, int m, int d) {
       return Value(ToI64(
           id == SF::kExtractYear ? y : (id == SF::kExtractMonth ? m : d)));
@@ -3688,6 +3755,10 @@ ValOr EvalExtractTemporal(SF id, SV name_view, std::span<const Value> av) {
       FAIL_IF(BadDate(av[0].DateDays()), kDateOor);
       return pick_d(av[0].DateDays());
     }
+    if (IsTs(av[0]) || IsDt(av[0])) {
+      LET(CT, ct, ToCivil(av[0]));
+      return pick(ct.year, ct.month, ct.day);
+    }
     const SV txt = TrimAsciiWhitespace(Sv(av[0]));
     if (auto d_or = TryParseDateDays(txt); d_or.HasValue()) {
       return pick_d(d_or.Value());
@@ -3700,14 +3771,14 @@ ValOr EvalExtractTemporal(SF id, SV name_view, std::span<const Value> av) {
   PREPR(1, 2, "EXTRACT");
   LET(CT, ct, ToCivil(av[0]));
   if (av.size() == 2) {
-    const bool exp_z = IsStr(av[0]) && !ZoneSuffix(Sv(av[0])).empty();
+    const bool exp_z = HasExplicitZone(av[0]);
     LET(int, off, (TzOff(Raw(av[1]), &ct, exp_z)));
     ct = exp_z ? ShiftSec(ct, off) : ct;
   }
   const auto sd = CivilSd(ct);
   RET_IF(id == SF::kExtractDate, Value::DateFromDays(EpochDays(sd)));
-  RET_IF(id == SF::kExtractTime, Value(FmtCivil(ct, false)));
-  RET_IF(id == SF::kExtractDatetime, Value(FmtCivil(ct)));
+  RET_IF(id == SF::kExtractTime, CivilToTimeVal(ct));
+  RET_IF(id == SF::kExtractDatetime, CivilToDatetimeVal(ct));
   RET_IF(id == SF::kExtractYear, Value(ToI64(ct.year)));
   RET_IF(id == SF::kExtractQuarter, Value(ToI64(((ct.month - 1) / 3) + 1)));
   RET_IF(id == SF::kExtractMonth, Value(ToI64(ct.month)));
@@ -3754,7 +3825,7 @@ ValOr EvalDatetimeOrTimestampDiff(const string& name,
   const TU u = ParseUnit(unit);
   auto civ_def = [&](const Value& v) -> StatusOr<CT> {
     LET(CT, p, ToCivil(v));
-    return ZoneToDef(Raw(v), p);
+    return ZoneToDefVal(v, p);
   };
   LET(CT, c1, civ_def(av[0]));
   LET(CT, c2, civ_def(av[1]));
@@ -3797,7 +3868,7 @@ ValOr EvalTemporalTrunc(SF id, const string& name, std::span<const Value> av) {
   NULL_IF(d.IsNull() || (av.size() == 3 && av[2].IsNull()));
   const string unit = av[1].IsNull() ? "day" : AsciiToLower(Raw(av[1]));
   const TU u = ParseUnit(unit);
-  const bool has_tz = !ZoneSuffix(Raw(d)).empty();
+  const bool has_tz = HasExplicitZone(d);
   const string trunc_tz = av.size() == 3 ? Raw(av[2]) : DefTz();
   auto apply_trunc = [&](CT& tgt) -> Status {
     if (u == TU::kYear) {
@@ -3821,7 +3892,7 @@ ValOr EvalTemporalTrunc(SF id, const string& name, std::span<const Value> av) {
     return Status::kSuccess;
   };
   LET(CT, ct, ToCivil(d));
-  if (id == SF::kTimestampTrunc || has_tz) {
+  if (id == SF::kTimestampTrunc || (id == SF::kDateTrunc && has_tz)) {
     if (!has_tz) {
       LET(CT, sh, ShiftTz(ct, DefTz(), false, true));
       ct = sh;
@@ -3829,12 +3900,17 @@ ValOr EvalTemporalTrunc(SF id, const string& name, std::span<const Value> av) {
     LET(CT, loc, ShiftTz(ct, trunc_tz, true));
     TRY(apply_trunc(loc));
     LET(CT, res_utc, ShiftTz(loc, trunc_tz, false, true));
-    return Value(FmtCivil(res_utc) + "+00");
+    return CivilToTimestampVal(res_utc);
+  }
+  if (id == SF::kDatetimeTrunc && has_tz) {
+    LET(CT, loc, ShiftTz(ct, trunc_tz, true));
+    TRY(apply_trunc(loc));
+    return CivilToDatetimeVal(loc);
   }
   TRY(apply_trunc(ct));
   RET_IF(IsDat(d) && id == SF::kDateTrunc,
          Value::DateFromDays(EpochDays(CivilSd(ct))));
-  return Value(FmtCivil(ct));
+  return CivilToDatetimeVal(ct);
 }
 ValOr EvalParseDate(const Vals& av) {
   PREP(2, "PARSE_DATE");
@@ -3891,9 +3967,17 @@ ValOr EvalDateMonthOps(SF id, SV name, std::span<const Value> av) {
   auto date_ymd = [](int y, int m, int d) {
     return Value::DateFromDays(SysDaysCount(y, m, d));
   };
+  auto date_or_dt_days = [](const Value& v) -> StatusOr<int64_t> {
+    if (IsDt(v)) {
+      const TimestampValue tv = v.AsDatetime();
+      FAIL_IF(!tv.IsValid(), "DATETIME value out of range");
+      return FloorDiv<int64_t>(tv.seconds, kSecondsPerDay);
+    }
+    return ArgDateDays(v, true);
+  };
   if (id == SF::kLastDay) {
     PREP_RANGE(1, 2, "LAST_DAY takes 1 or 2 arguments");
-    LET(int64_t, days, ArgDateDays(av[0], true));
+    LET(int64_t, days, date_or_dt_days(av[0]));
     const string part = av.size() == 2 ? AsciiToLower(Raw(av[1])) : "month";
     const TU u = ParseUnit(part);
     const auto ymd = ymd_of(days);
@@ -3919,7 +4003,10 @@ ValOr EvalDateMonthOps(SF id, SV name, std::span<const Value> av) {
   PREP(2, name);
   // DATETIME values use the canonical civil text representation. Validate
   // the whole value before preserving the time suffix in ADD_MONTHS.
-  auto month_days = [id](const Value& value) -> StatusOr<int64_t> {
+  auto month_days = [&](const Value& value) -> StatusOr<int64_t> {
+    if (IsDt(value)) {
+      return date_or_dt_days(value);
+    }
     if (id == SF::kAddMonths && IsStr(value)) {
       const auto text = Sv(value);
       if (text.size() > 10 && text[4] == '-' && text[7] == '-' &&
@@ -3948,6 +4035,11 @@ ValOr EvalDateMonthOps(SF id, SV name, std::span<const Value> av) {
     const int64_t rdays = SysDaysCount(
         ty, tm, ToInt(IsLastDay(ymd) ? lday : std::min(ToU(ymd.day()), lday)));
     FAIL_INF_IF(rdays < kMinCivilDays || rdays > kMaxCivilDays, kDateOor);
+    if (IsDt(av[0])) {
+      const TimestampValue tv = av[0].AsDatetime();
+      const int64_t sod = tv.seconds - (days * kSecondsPerDay);
+      return Value::TryDatetime((rdays * kSecondsPerDay) + sod, tv.nanos);
+    }
     if (!IsDat(av[0])) {
       if (const string s0 = Raw(av[0]); s0.size() > 10) {
         return Value(FormatDateDays(rdays) + s0.substr(10));
@@ -3971,7 +4063,7 @@ ValOr EvalDateMonthOps(SF id, SV name, std::span<const Value> av) {
     FAIL_INF_IF(rdays < kMinCivilDays || rdays > kMaxCivilDays, kDateOor);
     return Value::DateFromDays(rdays);
   }
-  LET(int64_t, days2, ArgDateDays(av[1], true));
+  LET(int64_t, days2, date_or_dt_days(av[1]));
   const auto ymd2 = ymd_of(days2);
   const auto full_m =
       ToDbl(((ToInt(ymd.year()) - ToInt(ymd2.year())) * 12) +
@@ -3980,6 +4072,11 @@ ValOr EvalDateMonthOps(SF id, SV name, std::span<const Value> av) {
   RET_IF(d1 == d2 || (IsLastDay(ymd) && IsLastDay(ymd2)), Value(full_m));
   auto tfrac = [](const Value& v) {
     if (IsDat(v)) return 0.0;
+    if (IsDt(v)) {
+      const TimestampValue tv = v.AsDatetime();
+      const int64_t d = FloorDiv<int64_t>(tv.seconds, kSecondsPerDay);
+      return ToDbl(tv.seconds - (d * kSecondsPerDay)) / 86400.0;
+    }
     const string s = Raw(v);
     int h = 0, m = 0, sec = 0;
     // NOLINTBEGIN(cert-err34-c)
@@ -4012,8 +4109,7 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     FAIL_IF(!av.empty(), "CURRENT_TIMESTAMP takes no arguments");
     const auto now =
         chrono::system_clock::to_time_t(chrono::system_clock::now());
-    LET(string, text, FmtUtcSec(ToI64(now), "timestamp formatting failed"));
-    return Value(text + "+00");
+    return Value::TryTimestamp(ToI64(now), 0);
   }
   if (In(id, SF::kCurrentDatetime, SF::kCurrentDate, SF::kCurrentTime)) {
     const char* lbl =
@@ -4024,7 +4120,9 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     LET(bool, ok, ResolveCurrentLocalTm(av, lbl, &t));
     NULL_IF(!ok);
     RET_IF(id == SF::kCurrentDate, Value::DateFromDays(SysDaysFromTm(t)));
-    return Value(FmtCivil(TmToCt(t), id == SF::kCurrentDatetime));
+    const CT ct = TmToCt(t);
+    return id == SF::kCurrentDatetime ? CivilToDatetimeVal(ct)
+                                      : CivilToTimeVal(ct);
   }
   if (id == SF::kString) {
     PREPR(1, 2, "STRING");
@@ -4061,7 +4159,7 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     const string u = AsciiToLower(Raw(av[1]));
     FAIL_IF(!TruncSubDay(&ct, u) || ParseUnit(u) == TU::kNanosecond,
             "TIME_TRUNC unsupported part: " + u);
-    return Value(FmtCivil(ct, false));
+    return CivilToTimeVal(ct);
   }
   if (id == SF::kTimeDiff) {
     TRY(CheckArity(av, 3, "TIME_DIFF"));
@@ -4093,22 +4191,29 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
         }
       }
     }
-    const string ts = Raw(av[0]);
-    const auto ns = ParseTimestampTextNanos(ts);
-    FAIL_IF(!ns, "invalid TIMESTAMP: " + ts);
+    I128 total_ns = 0;
+    if (IsTs(av[0])) {
+      const TimestampValue tv = av[0].AsTimestamp();
+      FAIL_IF(!tv.IsValid(), "TIMESTAMP value out of range");
+      total_ns = (To128(tv.seconds) * kSecNs) + tv.nanos;
+    } else {
+      const string ts = Raw(av[0]);
+      const auto ns = ParseTimestampTextNanos(ts);
+      FAIL_IF(!ns, "invalid TIMESTAMP: " + ts);
+      total_ns = *ns;
+    }
     const int64_t div =
         id == SF::kUnixDate
             ? kDayNanos
             : (id == SF::kUnixSeconds
                    ? kSecNs
                    : (id == SF::kUnixMillis ? 1000000LL : 1000LL));
-    return Value(ClampI128(FloorDiv<I128>(*ns, div)));
+    return Value(ClampI128(FloorDiv<I128>(total_ns, div)));
   }
   if (id == SF::kMakeInterval) {
     PREP(2, "make_interval");
     LET(IntervalValue, iv, (IntervalValue::TryParse(Raw(av[0]), Raw(av[1]))));
-    LET(string, txt, iv.TryToString());
-    return Value(std::move(txt)).WithInterval();
+    return Value::Interval(iv);
   }
   RET_IF(id == SF::kGenerateDateArray, EvalGenerateDateArray(av));
   RET_IF(id == SF::kGenerateTimestampArray, EvalGenerateTimestampArray(av));
@@ -4116,6 +4221,17 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
   if (id == SF::kDate) {
     PREP_RANGE(1, 2, "DATE takes 1 or 2 arguments");
     RET_IF(IsDat(av[0]) && av.size() == 1, av[0]);
+    if (IsDt(av[0]) && av.size() == 1) {
+      const TimestampValue tv = av[0].AsDatetime();
+      FAIL_IF(!tv.IsValid(), "DATETIME value out of range");
+      return Value::DateFromDays(FloorDiv<int64_t>(tv.seconds, kSecondsPerDay));
+    }
+    if (IsTs(av[0])) {
+      LET(CT, ct, ToCivil(av[0]));
+      LET(int, t_off,
+          (TzOff(av.size() == 2 ? Raw(av[1]) : DefTz(), &ct, true)));
+      return Value::DateFromDays(EpochDays(CivilSd(ShiftSec(ct, t_off))));
+    }
     const string s = Raw(av[0]);
     if (s.size() >= 10 && s[4] == '-' && s[7] == '-') {
       if (s.size() > 10 || av.size() == 2) {
@@ -4151,27 +4267,43 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     TRY(CheckArityMsg(av, 1, 7, "DATETIME takes 1 to 7 arguments"));
     NULL_IF(av[0].IsNull());
     if (av.size() == 1) {
-      RET_IF(IsDat(av[0]),
-             Value(FormatDateDays(av[0].DateDays()) + " 00:00:00"));
+      RET_IF(IsDt(av[0]), av[0]);
       LET(CT, parsed, ToCivil(av[0]));
-      LET(CT, ct, (ZoneToDef(Raw(av[0]), parsed)));
-      return Value(FmtCivil(ct));
+      LET(CT, ct, ZoneToDefVal(av[0], parsed));
+      return CivilToDatetimeVal(ct);
     }
     if (av.size() == 2) {
+      NULL_IF(av[1].IsNull());
+      if (IsTm(av[1])) {
+        LET(CT, ct, ToCivil(av[0]));
+        const int64_t ns = av[1].AsTimeNanos();
+        FAIL_IF(!IsValidTimeNanos(ns), "TIME value out of range");
+        const int64_t sod = ns / kSecNs;
+        ct.hour = ToInt(sod / 3600);
+        ct.minute = ToInt((sod / 60) % 60);
+        ct.second = ToInt(sod % 60);
+        ct.ns = ns % kSecNs;
+        return CivilToDatetimeVal(ct);
+      }
       const string a1 = Raw(av[1]);
-      if (a1.find(':') != kNpos && a1.size() <= 8 && !In(a1[0], '+', '-')) {
-        return Value(Raw(av[0]).substr(0, 10) + " " + a1);
+      if (a1.find(':') != kNpos && !In(a1[0], '+', '-') &&
+          (a1.size() <= 8 || IsDat(av[0]))) {
+        const string comp = Raw(av[0]).substr(0, 10) + " " + a1;
+        CT ct;
+        FAIL_IF(!ParseCivilTime(comp, &ct),
+                "invalid DATETIME components: " + comp);
+        return CivilToDatetimeVal(ct);
       }
       LET(CT, base, ToCivil(av[0]));
       LET(CT, ct, ShiftTz(base, a1, true));
-      return Value(FmtCivil(ct));
+      return CivilToDatetimeVal(ct);
     }
     if (av.size() == 3) {
       const string comp = Raw(av[0]).substr(0, 10) + " " + Raw(av[1]);
       CT ct;
       FAIL_IF(!ParseCivilTime(comp, &ct),
               "invalid DATETIME components: " + comp);
-      return Value(FmtCivil(ct));
+      return CivilToDatetimeVal(ct);
     }
     if (av.size() >= 6) {
       array<int, 6> p{};
@@ -4180,10 +4312,9 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
           av, {1, 1, 1, 0, 0, 0}, {9999, 12, 31, 23, 59, 59},
           "DATETIME field out of range",
           "DATETIME subsecond field out of range", &p, &ns));
-      string fmted = FmtCivil(CT(p[0], p[1], p[2], p[3], p[4], p[5], ns));
-      CT val_ct;
-      FAIL_IF(!ParseCivilTime(fmted, &val_ct), "invalid DATETIME: " + fmted);
-      return Value(std::move(fmted));
+      const CT ct(p[0], p[1], p[2], p[3], p[4], p[5], ns);
+      FAIL_IF(!ValidateCivilDateTime(ct), "invalid DATETIME: " + FmtCivil(ct));
+      return CivilToDatetimeVal(ct);
     }
     return ErrArg("DATETIME takes 1, 2, 3, 6, or 7 arguments");
   }
@@ -4191,11 +4322,18 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     PREP_RANGE(1, 2, "TIMESTAMP takes 1 or 2 arguments");
     CT utc_ct;
     const string tz = av.size() == 2 ? Raw(av[1]) : DefTz();
-    if (IsDat(av[0])) {
+    if (IsTs(av[0])) {
+      LET(CT, ct, ToCivil(av[0]));
+      if (av.size() == 2) {
+        LET(int, u, (TzOff(tz, &ct, true)));
+        (void)u;
+      }
+      utc_ct = ct;
+    } else if (IsDat(av[0]) || IsDt(av[0])) {
       LET(CT, ct, ToCivil(av[0]));
       LET(CT, sh, ShiftTz(ct, tz, false, true));
       utc_ct = sh;
-    } else if (IsStr(av[0])) {
+    } else if (IsStr(av[0]) && !av[0].IsInterval()) {
       CT ct;
       SV zone;
       FAIL_IF(!ParseStrictCivilTimeWithZone(Sv(av[0]), &ct, &zone, true),
@@ -4209,20 +4347,24 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     } else {
       return ErrArg("requires DATE, DATETIME or TIMESTAMP");
     }
-    FAIL_IF(utc_ct.year < 1 || utc_ct.year > 9999,
-            "TIMESTAMP result is outside the valid year range");
-    return Value(FmtCivil(utc_ct) + "+00");
+    return CivilToTimestampVal(utc_ct);
   }
   if (id == SF::kTime) {
     TRY(CheckArityMsg(av, 1, 4, "TIME takes 1 to 4 arguments"));
     NULL_IF(av[0].IsNull());
     if (av.size() == 1) {
+      RET_IF(IsTm(av[0]), av[0]);
+      if (IsDt(av[0]) || IsTs(av[0])) {
+        LET(CT, ct, ToCivil(av[0]));
+        LET(CT, l, ZoneToDefVal(av[0], ct));
+        return CivilToTimeVal(l);
+      }
       string s = Raw(av[0]);
       CT ct;
       if (ParseCivilTime(s, &ct)) {
         LET(CT, u, (ZoneToUtc(s, ct)));
         LET(CT, l, (ZoneToDef(s, u)));
-        return Value(FmtCivil(l, false));
+        return CivilToTimeVal(l);
       }
       if (const size_t sp = s.find_first_of(" T"); sp != kNpos) {
         s.erase(0, sp + 1);
@@ -4230,27 +4372,21 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
       if (const size_t tzp = s.find_first_of("+-Zz"); tzp != kNpos) {
         s.resize(tzp);
       }
-      return Value(std::move(s));
+      FAIL_IF(!ParseCivilTime(s, &ct), "invalid TIME string: " + Raw(av[0]));
+      return CivilToTimeVal(ct);
     }
     if (av.size() == 2) {
+      NULL_IF(av[1].IsNull());
       LET(CT, base, ToCivil(av[0]));
       LET(CT, ct, ShiftTz(base, Raw(av[1]), true));
-      return Value(FmtCivil(ct, false));
+      return CivilToTimeVal(ct);
     }
     array<int, 3> p{};
     int64_t sub = 0;
     TRY(ParseBoundedInts<3>(av, {0, 0, 0}, {23, 59, 59},
                             "TIME field out of range",
                             "TIME subsecond field out of range", &p, &sub));
-    array<char, 64> buf{};
-    if (av.size() == 4) {
-      (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%09d", p[0], p[1],
-                     p[2], ToInt(sub));
-    } else {
-      (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d", p[0], p[1],
-                     p[2]);
-    }
-    return Value(string(buf.data()));
+    return CivilToTimeVal(CT(1970, 1, 1, p[0], p[1], p[2], sub));
   }
   RET_IF(In(id, SF::kDateDiff, SF::kDatetimeDiff, SF::kTimestampDiff),
          EvalDatetimeOrTimestampDiff(name, av));
@@ -4271,14 +4407,19 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
             ? "JUSTIFY_HOURS"
             : (id == SF::kJustifyDays ? "JUSTIFY_DAYS" : "JUSTIFY_INTERVAL");
     PREP(1, lbl);
-    LET(IntervalValue, iv, IntervalValue::TryParse(Raw(av[0])));
+    IntervalValue iv;
+    if (IsIv(av[0])) {
+      iv = av[0].AsInterval();
+    } else {
+      LET(IntervalValue, parsed, IntervalValue::TryParse(Raw(av[0])));
+      iv = parsed;
+    }
     LET(IntervalValue, j,
         id == SF::kJustifyHours
             ? iv.TryJustifyHours()
             : (id == SF::kJustifyDays ? iv.TryJustifyDays()
                                       : iv.TryJustifyInterval()));
-    LET(string, txt, j.TryToString());
-    return Value(std::move(txt)).WithInterval();
+    return Value::Interval(j);
   }
   *handled = false;
   return Value();
@@ -5539,6 +5680,23 @@ bool JsonTextToValue(SV text, Value* parsed) {
       } else if (et == "DATE") {
         ValOr dv = Value::TryDate(item);
         els.emplace_back(dv.HasValue() ? dv.MoveValue() : Value(string(item)));
+      } else if (et == "INTERVAL") {
+        auto iv = IntervalValue::TryParse(item);
+        els.emplace_back(iv.HasValue() ? Value::Interval(iv.Value())
+                                       : Value(string(item)));
+      } else if (In(SV(et), "TIMESTAMP", "DATETIME", "TIME")) {
+        CT ct;
+        ValOr tv = Status::kInvalidArgument;
+        if (ParseCivilTime(item, &ct)) {
+          if (et == "TIMESTAMP") {
+            if (auto u = ZoneToUtc(item, ct); u.HasValue()) {
+              tv = CivilToTimestampVal(u.Value());
+            }
+          } else {
+            tv = et == "DATETIME" ? CivilToDatetimeVal(ct) : CivilToTimeVal(ct);
+          }
+        }
+        els.emplace_back(tv.HasValue() ? tv.MoveValue() : Value(string(item)));
       } else {
         els.push_back(TryParseJsonNumber(item, et == "UINT64", &el)
                           ? std::move(el)
@@ -5580,6 +5738,9 @@ StatusOr<string> TryEncodeStructMemberJson(const Value& value) {
   RET_IF(IsNum(value), value.AsNumeric().ToString());
   RET_IF(IsDat(value),
          "\"" + EscapeJsonText(FormatDateDays(value.DateDays())) + "\"");
+  RET_IF(
+      In(value.type, VT::kTimestamp, VT::kDatetime, VT::kTime, VT::kInterval),
+      "\"" + EscapeJsonText(value.AsString()) + "\"");
   RET_IF(IsStr(value) && IsWrapped(Sv(value), '{', '}'), string(Sv(value)));
   RET_IF(IsTextArg(value), "\"" + EscapeJsonText(Sv(value)) + "\"");
   RET_IF(In(value.type, VT::kArray, VT::kStruct),
@@ -5845,9 +6006,12 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     }
   };
   auto first_t = [&] { return a.empty() ? Type{TT::kInvalid} : try_t(a[0]); };
-  static constexpr array<TT, 7> kKindTag{TT::kVarChar, TT::kBigInt, TT::kDouble,
-                                         TT::kDate,    TT::kArray,  TT::kBytes,
-                                         TT::kInvalid};
+  static constexpr array<TT, 11> kKindTag{
+      TT::kVarChar,   TT::kBigInt,   TT::kDouble, TT::kDate,
+      TT::kTimestamp, TT::kDatetime, TT::kTime,   TT::kInterval,
+      TT::kArray,     TT::kBytes,    TT::kInvalid};
+  static_assert(kKindTag.size() ==
+                static_cast<size_t>(ScalarResultKind::kCustom));
   if (const auto sk = ScalarFunctionStaticResult(id);
       sk != ScalarResultKind::kCustom) {
     return {kKindTag[ToSz(sk)]};
@@ -5910,10 +6074,18 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     return {TT::kInvalid};
   }
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
-  // Civil text inputs can retain a time component.
-  RET_IF(In(id, SF::kAddMonths, SF::kDateTrunc) &&
-             first_t().GetType() == TT::kDate,
-         {TT::kDate});
+  // Preserve typed temporal inputs across ADD_MONTHS / DATE_TRUNC /
+  // DATE_BUCKET; ADD_MONTHS on plain text keeps its string return.
+  if (id == SF::kAddMonths) {
+    const TT ft = first_t().GetType();
+    RET_IF(ft == TT::kDate || ft == TT::kDatetime, {ft});
+  }
+  if (In(id, SF::kDateTrunc, SF::kDateBucket)) {
+    const TT ft = first_t().GetType();
+    RET_IF(ft == TT::kDate || ft == TT::kDatetime || ft == TT::kTimestamp,
+           {ft});
+    return {TT::kInvalid};
+  }
   if (In(id, SF::kRegexpExtract, SF::kRegexpSubstr, SF::kRegexpReplace,
          SF::kReverse, SF::kRepeat, SF::kReplace, SF::kLpad, SF::kRpad,
          SF::kSubstr, SF::kSubstring, SF::kLeft, SF::kRight, SF::kTrim,

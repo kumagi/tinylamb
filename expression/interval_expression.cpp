@@ -37,12 +37,12 @@ Value IntervalExpression::Evaluate(const Row* left, const Schema& left_schema,
 }
 
 tinylamb::Type IntervalExpression::ResultType(const Schema& /*unused*/) const {
-  return {TypeTag::kVarChar};
+  return {TypeTag::kInterval};
 }
 
 tinylamb::Type IntervalExpression::ResultType(const Schema& /*unused*/,
                                               const Schema& /*unused*/) const {
-  return {TypeTag::kVarChar};
+  return {TypeTag::kInterval};
 }
 
 std::string IntervalExpression::ToString() const {

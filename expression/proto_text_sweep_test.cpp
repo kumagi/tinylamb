@@ -704,4 +704,40 @@ TEST(ProtoTextParseTest, RepeatedListSyntaxAndOctalUnicodeEscapes) {
   EXPECT_EQ(unicode_val, Value("\xe2\x82\xac\xf0\x9f\x98\x80"));
 }
 
+TEST(ProtoTextParseTest, NativeTimestampReadWriteAndDefaultRoundTrip) {
+  const Value pre_epoch =
+      Value::Timestamp({.seconds = -1, .nanos = 500'000'000});
+  const auto written_ms =
+      TryProtoTextSetField("", {"ts_millis"}, pre_epoch, "");
+  ASSERT_TRUE(written_ms.HasValue()) << written_ms.GetStatus();
+  ASSERT_TRUE(written_ms.Value().has_value());
+
+  Value read_ms;
+  const auto hit_ms =
+      TryProtoTextExtractField(*written_ms.Value(), "ts_millis", &read_ms);
+  ASSERT_TRUE(hit_ms.HasValue()) << hit_ms.GetStatus();
+  EXPECT_TRUE(hit_ms.Value());
+  EXPECT_EQ(read_ms.type, ValueType::kTimestamp);
+  EXPECT_EQ(read_ms, pre_epoch);
+
+  Value read_sec;
+  ASSERT_TRUE(
+      TryProtoTextExtractField("ts_seconds: 42", "ts_seconds", &read_sec)
+          .HasValue());
+  EXPECT_EQ(read_sec, Value::Timestamp({.seconds = 42}));
+
+  Value absent_sec;
+  ASSERT_TRUE(
+      TryProtoTextExtractField("int64_key_1: 1", "ts_seconds", &absent_sec)
+          .HasValue());
+  EXPECT_EQ(absent_sec, Value::Timestamp({.seconds = 0}));
+
+  Value default_us;
+  ASSERT_TRUE(
+      TryProtoTextExtractField("int64_key_1: 1", "micros_default", &default_us)
+          .HasValue());
+  EXPECT_EQ(default_us.type, ValueType::kTimestamp);
+  EXPECT_EQ(default_us.AsString(), "2015-03-12 17:49:47.555666+00");
+}
+
 }  // namespace tinylamb

@@ -217,22 +217,43 @@ bool ParseCivilTime(SV s, CivilTime* ct, SV* zone, bool allow_time_only,
   return ct->year >= 1 && ct->year <= kMaxYear;
 }
 
-std::string FormatCivilTime(const CivilTime& ct) {
-  std::array<char, 64> buf{};
-  std::array<char, 16> frac{};
-  if (ct.subsecond_nanos != 0) {
-    const int64_t div = ct.subsecond_nanos % 1000000 == 0 ? 1000000
-                        : ct.subsecond_nanos % 1000 == 0  ? 1000
-                                                          : 1;
-    const int w = div == 1000000 ? 3 : (div == 1000 ? 6 : 9);
-    // NOLINTNEXTLINE(cert-err33-c)
-    snprintf(frac.data(), frac.size(), ".%0*ld", w,
-             static_cast<long>(ct.subsecond_nanos / div));
+CivilTime CivilFromTimestampValue(TimestampValue tv) {
+  const int64_t q = tv.seconds / kSecondsPerDay;
+  const int64_t days = (tv.seconds % kSecondsPerDay < 0) ? (q - 1) : q;
+  const int64_t sod = tv.seconds - (days * kSecondsPerDay);
+  const ch::year_month_day ymd{ch::sys_days{ch::days{days}}};
+  return CivilTime{.year = static_cast<int>(ymd.year()),
+                   .month = static_cast<unsigned>(ymd.month()),
+                   .day = static_cast<unsigned>(ymd.day()),
+                   .hour = static_cast<int>(sod / 3600),
+                   .minute = static_cast<int>((sod / 60) % 60),
+                   .second = static_cast<int>(sod % 60),
+                   .subsecond_nanos = tv.nanos};
+}
+SOV CivilToTemporalValue(const CivilTime& ct, VT target, SV label) {
+  if (target == VT::kTime) {
+    const int64_t nanos =
+        (((ct.hour * 3600LL) + (ct.minute * 60LL) + ct.second) *
+         int64_t{kNanosPerSecond}) +
+        ct.subsecond_nanos;
+    return Value::TryTimeFromNanos(nanos);
   }
-  // NOLINTNEXTLINE(cert-err33-c)
-  snprintf(buf.data(), buf.size(), "%04d-%02u-%02u %02d:%02d:%02d%s", ct.year,
-           ct.month, ct.day, ct.hour, ct.minute, ct.second, frac.data());
-  return {buf.data()};
+  const auto ymd = YmdOf(ct);
+  if (!ymd.ok() || ct.year < 1 ||
+      ct.year > (target == VT::kDate ? kMaxYear : 9999)) {
+    return Inv(std::string(label) + " value out of range");
+  }
+  const int64_t days = ch::sys_days{ymd}.time_since_epoch().count();
+  if (target == VT::kDate) {
+    return (days < kDateMinDays || days > kDateMaxDays)
+               ? SOV(Inv("DATE value out of range"))
+               : SOV(Value::DateFromDays(days));
+  }
+  const int64_t secs = (days * kSecondsPerDay) + (ct.hour * 3600LL) +
+                       (ct.minute * 60LL) + ct.second;
+  return target == VT::kTimestamp
+             ? Value::TryTimestamp(secs, ct.subsecond_nanos)
+             : Value::TryDatetime(secs, ct.subsecond_nanos);
 }
 CivilTime ShiftCivilTimeSeconds(CivilTime ct, int64_t add_seconds) {
   const int64_t secs =
@@ -283,10 +304,10 @@ SOV CastCivilTime(SV text, SV target) {
                ? SOV(inv())
                : SOV(Value::DateFromDays(days));
   }
-  std::string out = FormatCivilTime(ct);
-  return Value(target == "TIME"
-                   ? out.substr(out.find(' ') + 1)
-                   : (target == "TIMESTAMP" ? out + "+00" : std::move(out)));
+  const VT target_vt = target == "TIME"        ? VT::kTime
+                       : target == "TIMESTAMP" ? VT::kTimestamp
+                                               : VT::kDatetime;
+  return CivilToTemporalValue(ct, target_vt, target);
 }
 
 // ---- proto wire encoding ----------------------------------------------------
@@ -636,14 +657,17 @@ std::pair<VT, TypeTag> ParseType(SV type_name) {
     TT tag;
     constexpr G(SV n, VT v, TT t) : names(n), vt(v), tag(t) {}
   };
-  static constexpr std::array<G, 5> kG = {{
+  static constexpr std::array<G, 9> kG = {{
       {" FLOAT64 DOUBLE FLOAT FLOAT32 REAL ", VT::kDouble, TT::kDouble},
       {" NUMERIC BIGNUMERIC DECIMAL BIGDECIMAL ", VT::kNumeric, TT::kNumeric},
       {" BYTES VECTOR ", VT::kBytes, TT::kBytes},
       {" DATE ", VT::kDate, TT::kDate},
-      {" STRUCT STRING VARCHAR UUID CHAR TEXT JSON DATETIME TIMESTAMP TIME "
-       "INTERVAL ",
-       VT::kVarChar, TT::kVarChar},
+      {" TIMESTAMP ", VT::kTimestamp, TT::kTimestamp},
+      {" DATETIME ", VT::kDatetime, TT::kDatetime},
+      {" TIME ", VT::kTime, TT::kTime},
+      {" INTERVAL ", VT::kInterval, TT::kInterval},
+      {" STRUCT STRING VARCHAR UUID CHAR TEXT JSON ", VT::kVarChar,
+       TT::kVarChar},
   }};
   const std::string needle = " " + u + " ";
   if (u.find(' ') == kNpos) {
@@ -1324,7 +1348,108 @@ SOV CastToDouble(const Value& val, SV upper) {
   return ParseFloatText(val.value.varchar_value, upper);
 }
 
+SOV CastToTemporal(const Value& val, VT target, SV upper) {
+  std::optional<uint64_t> unused_len;
+  RETURN_IF_FAIL(ParseLengthParam(upper, &unused_len));
+  const SV label = ElementSqlTypeName(target);
+  if (target == VT::kInterval) {
+    if (val.type == VT::kInterval) {
+      return val;
+    }
+    if (val.type == VT::kVarChar) {
+      ASSIGN_OR_RETURN(IntervalValue, iv,
+                       TryParseIntervalOperand(val.value.varchar_value));
+      return Value::Interval(iv);
+    }
+    return Inv("unsupported cast to INTERVAL");
+  }
+  if (val.type == target) {
+    return val;
+  }
+  if (val.type == VT::kVarChar) {
+    if (val.IsInterval()) {
+      return Inv("unsupported cast to " + std::string(label));
+    }
+    return CastCivilTime(val.value.varchar_value, label);
+  }
+  const auto civil_from_date = [&](const Value& d) -> StatusOr<CivilTime> {
+    const int64_t days = d.DateDays();
+    if (days < kDateMinDays || days > kDateMaxDays) {
+      return Inv("DATE value out of range");
+    }
+    const ch::year_month_day ymd{ch::sys_days{ch::days{days}}};
+    return CivilTime{.year = static_cast<int>(ymd.year()),
+                     .month = static_cast<unsigned>(ymd.month()),
+                     .day = static_cast<unsigned>(ymd.day())};
+  };
+  const auto utc_to_local = [&](TimestampValue tv) -> StatusOr<CivilTime> {
+    if (!tv.IsValid()) {
+      return Inv("TIMESTAMP value out of range");
+    }
+    CivilTime ct = CivilFromTimestampValue(tv);
+    ASSIGN_OR_RETURN(int, loc_off,
+                     TryTimeZoneOffsetAtLocalTime(GetDefaultTimeZone(), ct.year,
+                                                  ct.month, ct.day, ct.hour,
+                                                  ct.minute, ct.second, true));
+    return ShiftCivilTimeSeconds(ct, loc_off);
+  };
+  if (target == VT::kTimestamp) {
+    if (val.type == VT::kDatetime || val.type == VT::kDate) {
+      CivilTime ct;
+      if (val.type == VT::kDatetime) {
+        if (!val.value.timestamp_value.IsValid()) {
+          return Inv("DATETIME value out of range");
+        }
+        ct = CivilFromTimestampValue(val.value.timestamp_value);
+      } else {
+        ASSIGN_OR_RETURN(CivilTime, dct, civil_from_date(val));
+        ct = dct;
+      }
+      ASSIGN_OR_RETURN(
+          int, off,
+          TryTimeZoneOffsetAtLocalTime(GetDefaultTimeZone(), ct.year, ct.month,
+                                       ct.day, ct.hour, ct.minute, ct.second));
+      return CivilToTemporalValue(ShiftCivilTimeSeconds(ct, -off),
+                                  VT::kTimestamp, label);
+    }
+  } else if (target == VT::kDatetime) {
+    if (val.type == VT::kTimestamp) {
+      ASSIGN_OR_RETURN(CivilTime, ct, utc_to_local(val.value.timestamp_value));
+      return CivilToTemporalValue(ct, VT::kDatetime, label);
+    }
+    if (val.type == VT::kDate) {
+      ASSIGN_OR_RETURN(CivilTime, ct, civil_from_date(val));
+      return CivilToTemporalValue(ct, VT::kDatetime, label);
+    }
+  } else if (target == VT::kTime) {
+    if (val.type == VT::kDatetime) {
+      if (!val.value.timestamp_value.IsValid()) {
+        return Inv("DATETIME value out of range");
+      }
+      return CivilToTemporalValue(
+          CivilFromTimestampValue(val.value.timestamp_value), VT::kTime, label);
+    }
+    if (val.type == VT::kTimestamp) {
+      ASSIGN_OR_RETURN(CivilTime, ct, utc_to_local(val.value.timestamp_value));
+      return CivilToTemporalValue(ct, VT::kTime, label);
+    }
+  }
+  return Inv("unsupported cast to " + std::string(label));
+}
+
 SOV CastToVarChar(const Value& val, SV upper) {
+  if (upper == "TIMESTAMP") {
+    return CastToTemporal(val, VT::kTimestamp, upper);
+  }
+  if (upper == "DATETIME") {
+    return CastToTemporal(val, VT::kDatetime, upper);
+  }
+  if (upper == "TIME") {
+    return CastToTemporal(val, VT::kTime, upper);
+  }
+  if (upper == "INTERVAL") {
+    return CastToTemporal(val, VT::kInterval, upper);
+  }
   if (upper == "JSON") {
     ASSIGN_OR_RETURN(std::string, j,
                      json_text::TryToJsonText(val, false, true));
@@ -1365,6 +1490,9 @@ SOV CastToVarChar(const Value& val, SV upper) {
   std::string s;
   if (val.type == VT::kDate) {
     s = FormatDateDays(val.DateDays());
+  } else if (val.type == VT::kTimestamp || val.type == VT::kDatetime ||
+             val.type == VT::kTime || val.type == VT::kInterval) {
+    s = val.AsString();
   } else if (val.type == VT::kInt64) {
     s = val.IsUnsigned() ? IntegerToString(U64(val.value.int_value))
                          : IntegerToString(val.value.int_value);
@@ -1377,14 +1505,6 @@ SOV CastToVarChar(const Value& val, SV upper) {
                         : FormatDoubleShortest(d == 0.0 ? 0.0 : d);
   } else {
     s = std::string(val.value.varchar_value);
-  }
-  if (upper == "DATETIME" || upper == "TIMESTAMP" || upper == "TIME") {
-    return CastCivilTime(s, upper);
-  }
-  if (upper == "INTERVAL") {
-    ASSIGN_OR_RETURN(IntervalValue, iv, TryParseIntervalOperand(s));
-    ASSIGN_OR_RETURN(std::string, iv_text, iv.TryToString());
-    return Value(std::move(iv_text)).WithInterval();
   }
   return finish(std::move(s));
 }
@@ -1459,8 +1579,11 @@ SOV TryCastValueCore(const Value& val, const std::string& type_name,
       }
       if (val.type == VT::kVarChar)
         return ParseBooleanText(val.value.varchar_value);
-      if (val.type == VT::kDate) {
-        return Inv("Invalid cast from DATE to BOOL");
+      if (val.type == VT::kDate || val.type == VT::kTimestamp ||
+          val.type == VT::kDatetime || val.type == VT::kTime ||
+          val.type == VT::kInterval) {
+        return Inv("Invalid cast from " +
+                   std::string(ElementSqlTypeName(val.type)) + " to BOOL");
       }
     }
     switch (target_type) {
@@ -1498,6 +1621,27 @@ SOV TryCastValueCore(const Value& val, const std::string& type_name,
         if (val.type == VT::kDate) {
           return val;
         }
+        if (val.type == VT::kDatetime) {
+          if (!val.value.timestamp_value.IsValid()) {
+            return Inv("DATETIME value out of range");
+          }
+          const int64_t secs = val.value.timestamp_value.seconds;
+          const int64_t q = secs / kSecondsPerDay;
+          const int64_t days = (secs % kSecondsPerDay < 0) ? (q - 1) : q;
+          return Value::DateFromDays(days);
+        }
+        if (val.type == VT::kTimestamp) {
+          if (!val.value.timestamp_value.IsValid()) {
+            return Inv("TIMESTAMP value out of range");
+          }
+          CivilTime ct = CivilFromTimestampValue(val.value.timestamp_value);
+          ASSIGN_OR_RETURN(int, loc_off,
+                           TryTimeZoneOffsetAtLocalTime(
+                               GetDefaultTimeZone(), ct.year, ct.month, ct.day,
+                               ct.hour, ct.minute, ct.second, true));
+          return CivilToTemporalValue(ShiftCivilTimeSeconds(ct, loc_off),
+                                      VT::kDate, "DATE");
+        }
         if (val.type == VT::kVarChar) {
           return CastCivilTime(val.value.varchar_value, "DATE");
         }
@@ -1511,6 +1655,11 @@ SOV TryCastValueCore(const Value& val, const std::string& type_name,
         }
         break;
       }
+      case VT::kTimestamp:
+      case VT::kDatetime:
+      case VT::kTime:
+      case VT::kInterval:
+        return CastToTemporal(val, target_type, upper);
       case VT::kArray: {
         if (!val.IsArray()) {
           break;
@@ -1613,17 +1762,21 @@ SOV TryCastScalarText(SV text, ValueType target, NumericCastSpec spec,
     return Value::Numeric(result);
   }
   if (target == VT::kDate) return CastCivilTime(text, "DATE");
+  if (target == VT::kTimestamp) return CastCivilTime(text, "TIMESTAMP");
+  if (target == VT::kDatetime) return CastCivilTime(text, "DATETIME");
+  if (target == VT::kTime) return CastCivilTime(text, "TIME");
+  if (target == VT::kInterval) {
+    ASSIGN_OR_RETURN(IntervalValue, iv, TryParseIntervalOperand(text));
+    return Value::Interval(iv);
+  }
   if (target == VT::kInt64) return ParseIntegerText(text, "INT64");
   if (target == VT::kDouble) return ParseFloatText(text, "FLOAT64");
   return Status::kInvalidArgument;
 } catch (const std::bad_alloc&) {
-  return StatusError(
-      SC::kMemoryLimitExceeded,
-      predicate                ? "out of memory during cast to BOOL"
-      : target == VT::kDate    ? "out of memory during cast to DATE"
-      : target == VT::kInt64   ? "out of memory during cast to INT64"
-      : target == VT::kNumeric ? "out of memory during cast to NUMERIC"
-                               : "out of memory during cast to FLOAT64");
+  const SV name = predicate ? SV("BOOL") : ElementSqlTypeName(target);
+  return StatusError(SC::kMemoryLimitExceeded,
+                     "out of memory during cast to " +
+                         std::string(name.empty() ? SV("FLOAT64") : name));
 } catch (const std::exception& e) {
   return StatusError(SC::kRuntimeError, e.what());
 }

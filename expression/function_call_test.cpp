@@ -31,6 +31,7 @@
 #include "expression/rewrite.hpp"
 #include "gtest/gtest.h"
 #include "query/sql_engine.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -1124,17 +1125,21 @@ TEST(FunctionCallTest, Float64RoundOverflowReturnsError) {
 TEST(FunctionCallTest, TimestampArrayHandlesHugeDaySteps) {
   const Value start("2020-01-01 00:00:00+00");
   const Value end("2021-01-01 00:00:00+00");
+  const Value start_ts = Value::Timestamp(
+      {.seconds = ParseDateDays("2020-01-01") * kSecondsPerDay});
+  const Value end_ts = Value::Timestamp(
+      {.seconds = ParseDateDays("2021-01-01") * kSecondsPerDay});
   const auto forward = ExecuteFunction(
       "generate_timestamp_array", {start, end, Value(int64_t{100000000000LL})});
   ASSERT_TRUE(forward.HasValue());
   ASSERT_EQ(forward.Value().ArrayElements().size(), 1U);
-  EXPECT_EQ(forward.Value().ArrayElements()[0], start);
+  EXPECT_EQ(forward.Value().ArrayElements()[0], start_ts);
   const auto backward =
       ExecuteFunction("generate_timestamp_array",
                       {end, start, Value(int64_t{-100000000000LL})});
   ASSERT_TRUE(backward.HasValue());
   ASSERT_EQ(backward.Value().ArrayElements().size(), 1U);
-  EXPECT_EQ(backward.Value().ArrayElements()[0], end);
+  EXPECT_EQ(backward.Value().ArrayElements()[0], end_ts);
 }
 
 TEST(FunctionCallTest, TimestampArrayRejectsExtremeDateEndpoints) {
@@ -1869,18 +1874,24 @@ TEST(FunctionCallTest, ExtractSupportsQuarterWeekAndTimePartsInAst) {
   EXPECT_EQ(date_part_expr->ResultType(dummy_schema, dummy_schema).GetType(),
             TypeTag::kDate);
   ASSERT_TRUE(time_part.HasValue()) << time_part.GetStatus();
-  EXPECT_EQ(time_part.Value(), Value("14:35:42.123456"));
-  EXPECT_EQ(time_part_expr->ResultType(dummy_schema).GetType(),
-            TypeTag::kVarChar);
+  EXPECT_EQ(time_part.Value(),
+            Value::TimeFromNanos((((14 * 3600LL) + (35 * 60LL) + 42) *
+                                  int64_t{kNanosPerSecond}) +
+                                 123'456'000LL));
+  EXPECT_EQ(time_part_expr->ResultType(dummy_schema).GetType(), TypeTag::kTime);
   EXPECT_EQ(time_part_expr->ResultType(dummy_schema, dummy_schema).GetType(),
-            TypeTag::kVarChar);
+            TypeTag::kTime);
   ASSERT_TRUE(datetime_part.HasValue()) << datetime_part.GetStatus();
-  EXPECT_EQ(datetime_part.Value(), Value("2024-05-15 14:35:42.123456"));
+  EXPECT_EQ(datetime_part.Value(),
+            Value::Datetime(
+                {.seconds = (ParseDateDays("2024-05-15") * kSecondsPerDay) +
+                            (14 * 3600LL) + (35 * 60LL) + 42,
+                 .nanos = 123'456'000}));
   EXPECT_EQ(datetime_part_expr->ResultType(dummy_schema).GetType(),
-            TypeTag::kVarChar);
+            TypeTag::kDatetime);
   EXPECT_EQ(
       datetime_part_expr->ResultType(dummy_schema, dummy_schema).GetType(),
-      TypeTag::kVarChar);
+      TypeTag::kDatetime);
   EXPECT_EQ(quarter_expr->ResultType(dummy_schema).GetType(), TypeTag::kBigInt);
   EXPECT_EQ(quarter_expr->ResultType(dummy_schema, dummy_schema).GetType(),
             TypeTag::kBigInt);
@@ -1967,7 +1978,10 @@ TEST(FunctionCallTest, ParseTimestampAndDatetimeRejectImpossibleDatesInAst) {
   EXPECT_FALSE(bad_ts_res.HasValue());
   EXPECT_FALSE(bad_dt_res.HasValue());
   ASSERT_TRUE(good_dt_res.HasValue()) << good_dt_res.GetStatus();
-  EXPECT_EQ(good_dt_res.Value(), Value("2024-02-29 12:00:00"));
+  EXPECT_EQ(good_dt_res.Value(),
+            Value::Datetime(
+                {.seconds = (ParseDateDays("2024-02-29") * kSecondsPerDay) +
+                            (12 * 3600LL)}));
 }
 
 TEST(FunctionCallTest, LikeRejectsTrailingUnescapedBackslash) {
@@ -2116,14 +2130,15 @@ TEST(FunctionCallTest, FormatAndParseEpochSecondsIgnoreHostTz) {
   ASSERT_TRUE(fmt_datetime_epoch.HasValue()) << fmt_datetime_epoch.GetStatus();
   EXPECT_EQ(fmt_datetime_epoch.Value(), Value("1704164645"));
   ASSERT_TRUE(parse_epoch_one.HasValue()) << parse_epoch_one.GetStatus();
-  EXPECT_EQ(parse_epoch_one.Value(), Value("1970-01-01 00:00:01+00"));
+  EXPECT_EQ(parse_epoch_one.Value(), Value::Timestamp({.seconds = 1}));
   ASSERT_TRUE(parse_epoch_tokyo_arg.HasValue())
       << parse_epoch_tokyo_arg.GetStatus();
-  EXPECT_EQ(parse_epoch_tokyo_arg.Value(), Value("2024-01-02 03:04:05+00"));
+  EXPECT_EQ(parse_epoch_tokyo_arg.Value(),
+            Value::Timestamp({.seconds = 1704164645}));
   ASSERT_TRUE(parse_epoch_neg.HasValue()) << parse_epoch_neg.GetStatus();
-  EXPECT_EQ(parse_epoch_neg.Value(), Value("1969-12-31 23:59:59+00"));
+  EXPECT_EQ(parse_epoch_neg.Value(), Value::Timestamp({.seconds = -1}));
   ASSERT_TRUE(parse_dt_epoch.HasValue()) << parse_dt_epoch.GetStatus();
-  EXPECT_EQ(parse_dt_epoch.Value(), Value("1970-01-01 00:00:01"));
+  EXPECT_EQ(parse_dt_epoch.Value(), Value::Datetime({.seconds = 1}));
 }
 
 TEST_F(ScalarFunctionSqlTest, FormatAndParseEpochSecondsIgnoreHostTz) {
@@ -2663,10 +2678,12 @@ TEST_F(ScalarFunctionSqlTest, ComplianceBatchRegressions) {
             Value::TryDate("2026-01-01").MoveValue());
   EXPECT_EQ(Scalar("SELECT DATETIME_TRUNC(DATETIME '2026-01-07 10:20:30', "
                    "WEEK(MONDAY))"),
-            Value("2026-01-05 00:00:00"));
+            Value::Datetime(
+                {.seconds = ParseDateDays("2026-01-05") * kSecondsPerDay}));
   EXPECT_EQ(Scalar("SELECT TIMESTAMP_TRUNC(TIMESTAMP '2026-01-07 10:20:30+00', "
                    "ISOWEEK)"),
-            Value("2026-01-05 00:00:00+00"));
+            Value::Timestamp(
+                {.seconds = ParseDateDays("2026-01-05") * kSecondsPerDay}));
   EXPECT_EQ(Scalar("SELECT LAST_DAY(DATE '2026-01-07', ISOWEEK)"),
             Value::TryDate("2026-01-11").MoveValue());
 
@@ -2735,9 +2752,14 @@ TEST(FunctionCallTest, ParseDatetimeNormalizesLeapSecond60) {
       {Value("%Y-%m-%d %H:%M:%S"), Value("9999-12-31 23:59:60")});
 
   ASSERT_TRUE(leap_sec.HasValue());
-  EXPECT_EQ(leap_sec.Value(), Value("2020-01-01 00:01:00"));
+  EXPECT_EQ(
+      leap_sec.Value(),
+      Value::Datetime(
+          {.seconds = (ParseDateDays("2020-01-01") * kSecondsPerDay) + 60}));
   ASSERT_TRUE(day_rollover.HasValue());
-  EXPECT_EQ(day_rollover.Value(), Value("2020-01-02 00:00:00"));
+  EXPECT_EQ(day_rollover.Value(),
+            Value::Datetime(
+                {.seconds = ParseDateDays("2020-01-02") * kSecondsPerDay}));
   EXPECT_EQ(year_overflow.GetStatus(), Status::kInvalidArgument);
 }
 
@@ -2763,9 +2785,11 @@ TEST_F(ScalarFunctionSqlTest, JsonBoolDateStructCastRegressions) {
   EXPECT_TRUE(SqlFails("SELECT CAST('32767-01-01' AS DATE)"));
   EXPECT_TRUE(Scalar("SELECT SAFE_CAST('32767-01-01' AS DATE)").IsNull());
 
-  EXPECT_EQ(Scalar("SELECT PARSE_DATETIME('%Y-%m-%d %H:%M:%S', "
-                   "'2020-01-01 00:00:60')"),
-            Value("2020-01-01 00:01:00"));
+  EXPECT_EQ(
+      Scalar("SELECT PARSE_DATETIME('%Y-%m-%d %H:%M:%S', "
+             "'2020-01-01 00:00:60')"),
+      Value::Datetime(
+          {.seconds = (ParseDateDays("2020-01-01") * kSecondsPerDay) + 60}));
 
   Value struct_date = Scalar(
       R"(SELECT get_field(CAST('{"d":"2020-01-01"}' AS STRUCT<d DATE>), 'd'))");
@@ -2922,26 +2946,30 @@ TEST(FunctionCallTest, TimeJsonExistsAndUtf8LeftRightAstAndResultTypes) {
       FunctionCallExp("utf8_right", {ConstantValueExp(Value("あいうえお")),
                                      ConstantValueExp(Value(int64_t{2}))});
 
-  EXPECT_EQ(time_add->ResultType(schema).GetType(), TypeTag::kVarChar);
-  EXPECT_EQ(time_add->ResultType(schema, schema).GetType(), TypeTag::kVarChar);
-  EXPECT_EQ(time_sub->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(time_add->ResultType(schema).GetType(), TypeTag::kTime);
+  EXPECT_EQ(time_add->ResultType(schema, schema).GetType(), TypeTag::kTime);
+  EXPECT_EQ(time_sub->ResultType(schema).GetType(), TypeTag::kTime);
   EXPECT_EQ(time_diff->ResultType(schema).GetType(), TypeTag::kBigInt);
   EXPECT_EQ(time_diff->ResultType(schema, schema).GetType(), TypeTag::kBigInt);
-  EXPECT_EQ(time_trunc->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(time_trunc->ResultType(schema).GetType(), TypeTag::kTime);
   EXPECT_EQ(format_time->ResultType(schema).GetType(), TypeTag::kVarChar);
-  EXPECT_EQ(parse_time->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(parse_time->ResultType(schema).GetType(), TypeTag::kTime);
   EXPECT_EQ(json_exists->ResultType(schema).GetType(), TypeTag::kBigInt);
   EXPECT_EQ(json_exists->ResultType(schema, schema).GetType(),
             TypeTag::kBigInt);
   EXPECT_EQ(utf8_left->ResultType(schema).GetType(), TypeTag::kVarChar);
   EXPECT_EQ(utf8_right->ResultType(schema).GetType(), TypeTag::kVarChar);
 
-  EXPECT_EQ(time_add->Evaluate(Row(), schema), Value("01:30:00"));
-  EXPECT_EQ(time_sub->Evaluate(Row(), schema), Value("23:45:00"));
+  const auto hms = [](int64_t h, int64_t m, int64_t s, int64_t ns = 0) {
+    return Value::TimeFromNanos(
+        (((h * 3600LL) + (m * 60LL) + s) * int64_t{kNanosPerSecond}) + ns);
+  };
+  EXPECT_EQ(time_add->Evaluate(Row(), schema), hms(1, 30, 0));
+  EXPECT_EQ(time_sub->Evaluate(Row(), schema), hms(23, 45, 0));
   EXPECT_EQ(time_diff->Evaluate(Row(), schema), Value(int64_t{1}));
-  EXPECT_EQ(time_trunc->Evaluate(Row(), schema), Value("15:30:00"));
+  EXPECT_EQ(time_trunc->Evaluate(Row(), schema), hms(15, 30, 0));
   EXPECT_EQ(format_time->Evaluate(Row(), schema), Value("03:30 PM"));
-  EXPECT_EQ(parse_time->Evaluate(Row(), schema), Value("14:23:38"));
+  EXPECT_EQ(parse_time->Evaluate(Row(), schema), hms(14, 23, 38));
   EXPECT_EQ(json_exists->Evaluate(Row(), schema), Value(true));
   EXPECT_EQ(utf8_left->Evaluate(Row(), schema), Value("あいう"));
   EXPECT_EQ(utf8_right->Evaluate(Row(), schema), Value("えお"));
@@ -2960,7 +2988,7 @@ TEST(FunctionCallTest, TimeJsonExistsAndUtf8LeftRightAstAndResultTypes) {
   EXPECT_TRUE(null_arg.Value().IsNull());
   EXPECT_EQ(bad_path.GetStatus(), Status::kInvalidArgument);
   ASSERT_TRUE(parse_subsec.HasValue());
-  EXPECT_EQ(parse_subsec.Value(), Value("15:30:45.123456"));
+  EXPECT_EQ(parse_subsec.Value(), hms(15, 30, 45, 123'456'000LL));
 }
 
 TEST_F(ScalarFunctionSqlTest, ToJsonStringNullAndFormatCivilTimeZoneParity) {
@@ -3496,6 +3524,184 @@ TEST(FunctionCallTest, UnicodeExtractsLeadMaskOnInvalidContinuation) {
 
   ASSERT_TRUE(unicode_val.HasValue()) << unicode_val.GetStatus();
   EXPECT_EQ(unicode_val.Value(), Value(int64_t{232}));
+}
+
+TEST(FunctionCallTest, NativeTemporalBuiltinsAndResultTypes) {
+  const Schema schema(
+      "t", {Column("d", ValueType::kDate), Column("dt", ValueType::kDatetime),
+            Column("ts", ValueType::kTimestamp)});
+  const Row empty_row;
+  const int64_t d_sec = ParseDateDays("2024-01-15") * kSecondsPerDay;
+  const Value ts =
+      Value::Timestamp({.seconds = d_sec + (10 * 3600LL) + (20 * 60LL) + 30,
+                        .nanos = 500'000'000});
+  const Value dt =
+      Value::Datetime({.seconds = d_sec + (10 * 3600LL) + (20 * 60LL) + 30});
+  const Value tm = Value::TimeFromNanos(((10 * 3600LL) + (20 * 60LL) + 30) *
+                                        int64_t{kNanosPerSecond});
+  const Value iv = Value::Interval(IntervalValue{
+      .months = 1, .days = 35, .nanos = 25 * 3600LL * kNanosPerSecond});
+
+  const auto eval = [&](const char* fn, std::vector<Value> args) {
+    return ExecuteFunction(fn, args);
+  };
+  const auto expect_ok = [](const StatusOr<Value>& res, const Value& want,
+                            const char* label) {
+    ASSERT_TRUE(res.HasValue()) << label << ": " << res.GetStatus();
+    EXPECT_EQ(res.Value().type, want.type) << label;
+    EXPECT_EQ(res.Value(), want) << label;
+  };
+
+  expect_ok(eval("datetime", {Value::Date("2024-01-15"), tm}), dt,
+            "datetime(date, time)");
+  expect_ok(eval("timestamp", {dt, Value("UTC")}),
+            Value::Timestamp({.seconds = dt.AsDatetime().seconds}),
+            "timestamp(dt, tz)");
+  expect_ok(eval("time", {ts, Value("+02:00")}),
+            Value::TimeFromNanos(((12 * 3600LL) + (20 * 60LL) + 30) *
+                                     int64_t{kNanosPerSecond} +
+                                 500'000'000LL),
+            "time(ts, tz)");
+  EXPECT_TRUE(
+      eval("datetime", {Value::Date("2024-01-15"), Value()}).Value().IsNull());
+  EXPECT_TRUE(eval("time", {ts, Value()}).Value().IsNull());
+  EXPECT_FALSE(eval("time", {Value("not-a-time")}).HasValue());
+
+  expect_ok(eval("make_interval", {Value(int64_t{3}), Value("DAY")}),
+            Value::Interval(IntervalValue{.days = 3}), "make_interval");
+  expect_ok(eval("justify_hours", {iv}),
+            Value::Interval(IntervalValue{
+                .months = 1, .days = 36, .nanos = 3600LL * kNanosPerSecond}),
+            "justify_hours");
+  expect_ok(
+      eval("justify_days", {iv}),
+      Value::Interval(IntervalValue{
+          .months = 2, .days = 5, .nanos = 25 * 3600LL * kNanosPerSecond}),
+      "justify_days");
+  expect_ok(eval("justify_interval", {iv}),
+            Value::Interval(IntervalValue{
+                .months = 2, .days = 6, .nanos = 3600LL * kNanosPerSecond}),
+            "justify_interval");
+
+  expect_ok(eval("extract_day", {iv}), Value(int64_t{35}), "extract_day(iv)");
+  expect_ok(eval("extract_hour", {iv}), Value(int64_t{25}), "extract_hour(iv)");
+  expect_ok(eval("extract_hour", {ts, Value("+09:00")}), Value(int64_t{19}),
+            "extract_hour(ts, tz)");
+  EXPECT_FALSE(eval("extract_year", {tm}).HasValue());
+
+  expect_ok(eval("unix_seconds", {ts}),
+            Value(d_sec + (10 * 3600LL) + (20 * 60LL) + 30), "unix_seconds");
+  expect_ok(eval("unix_millis", {ts}),
+            Value(((d_sec + (10 * 3600LL) + (20 * 60LL) + 30) * 1000LL) + 500),
+            "unix_millis");
+  expect_ok(eval("date", {ts, Value("+14:00")}), Value::Date("2024-01-16"),
+            "date(ts, tz)");
+  expect_ok(eval("date", {dt}), Value::Date("2024-01-15"), "date(dt)");
+  expect_ok(eval("timestamp_diff",
+                 {Value::Timestamp({.seconds = ts.AsTimestamp().seconds + 3600,
+                                    .nanos = ts.AsTimestamp().nanos}),
+                  ts, Value("HOUR")}),
+            Value(int64_t{1}), "timestamp_diff");
+  expect_ok(eval("datetime_diff",
+                 {Value::Datetime({.seconds = dt.AsDatetime().seconds + 120}),
+                  dt, Value("MINUTE")}),
+            Value(int64_t{2}), "datetime_diff");
+  expect_ok(
+      eval("format_timestamp", {Value("%Y-%m-%d %H:%M"), ts, Value("UTC")}),
+      Value("2024-01-15 10:20"), "format_timestamp");
+  expect_ok(eval("string", {ts, Value("UTC")}),
+            Value("2024-01-15 10:20:30.500+00"), "string(ts)");
+
+  expect_ok(eval("add_months", {dt, Value(int64_t{1})}),
+            Value::Datetime(
+                {.seconds = (ParseDateDays("2024-02-15") * kSecondsPerDay) +
+                            (10 * 3600LL) + (20 * 60LL) + 30}),
+            "add_months(dt)");
+  expect_ok(eval("last_day", {dt}), Value::Date("2024-01-31"), "last_day(dt)");
+  expect_ok(eval("months_between",
+                 {Value::Datetime({.seconds = ParseDateDays("2024-03-15") *
+                                              kSecondsPerDay}),
+                  Value::Datetime({.seconds = d_sec})}),
+            Value(2.0), "months_between(dt)");
+
+  const auto ts_add =
+      FunctionCallExp("timestamp_add",
+                      {ConstantValueExp(ts), IntervalExpressionExp(2, "hour")});
+  const auto dt_sub = FunctionCallExp(
+      "datetime_sub", {ConstantValueExp(dt), IntervalExpressionExp(1, "day")});
+  const auto ts_bucket =
+      FunctionCallExp("timestamp_bucket",
+                      {ConstantValueExp(ts), IntervalExpressionExp(1, "hour")});
+  const auto dt_bucket =
+      FunctionCallExp("datetime_bucket",
+                      {ConstantValueExp(dt), IntervalExpressionExp(1, "hour")});
+  const auto ts_oob = FunctionCallExp(
+      "timestamp_add",
+      {ConstantValueExp(Value::Timestamp(
+           {.seconds = ParseDateDays("9999-12-31") * kSecondsPerDay})),
+       IntervalExpressionExp(1, "day")});
+  expect_ok(ts_add->TryEvaluate(empty_row, schema),
+            Value::Timestamp({.seconds = ts.AsTimestamp().seconds + 7200,
+                              .nanos = ts.AsTimestamp().nanos}),
+            "timestamp_add");
+  expect_ok(dt_sub->TryEvaluate(empty_row, schema),
+            Value::Datetime({.seconds = dt.AsDatetime().seconds - 86400}),
+            "datetime_sub");
+  expect_ok(ts_bucket->TryEvaluate(empty_row, schema),
+            Value::Timestamp({.seconds = d_sec + (10 * 3600LL)}),
+            "timestamp_bucket");
+  expect_ok(dt_bucket->TryEvaluate(empty_row, schema),
+            Value::Datetime({.seconds = d_sec + (10 * 3600LL)}),
+            "datetime_bucket");
+  EXPECT_FALSE(ts_oob->TryEvaluate(empty_row, schema).HasValue());
+
+  const auto cur_ts = eval("current_timestamp", {});
+  const auto cur_dt = eval("current_datetime", {});
+  const auto cur_tm = eval("current_time", {});
+  ASSERT_TRUE(cur_ts.HasValue());
+  ASSERT_TRUE(cur_dt.HasValue());
+  ASSERT_TRUE(cur_tm.HasValue());
+  EXPECT_EQ(cur_ts.Value().type, ValueType::kTimestamp);
+  EXPECT_EQ(cur_dt.Value().type, ValueType::kDatetime);
+  EXPECT_EQ(cur_tm.Value().type, ValueType::kTime);
+
+  const Value tm_arr = Value::Array({tm, Value::TimeFromNanos(0)}, "TIME");
+  expect_ok(eval("array_to_string", {tm_arr, Value(",")}),
+            Value("10:20:30,00:00:00"), "array_to_string(TIME)");
+  const auto enc_ts = TryEncodeStructMemberJson(ts);
+  const auto enc_iv =
+      TryEncodeStructMemberJson(Value::Interval(IntervalValue{.days = 2}));
+  ASSERT_TRUE(enc_ts.HasValue());
+  ASSERT_TRUE(enc_iv.HasValue());
+  EXPECT_EQ(enc_ts.Value(), "\"2024-01-15 10:20:30.500+00\"");
+  EXPECT_EQ(enc_iv.Value(), "\"0-0 2 0:0:0\"");
+
+  EXPECT_EQ(ts_add->ResultType(schema).GetType(), TypeTag::kTimestamp);
+  EXPECT_EQ(dt_sub->ResultType(schema).GetType(), TypeTag::kDatetime);
+  EXPECT_EQ(FunctionCallExp("make_interval", {ConstantValueExp(Value(1))})
+                ->ResultType(schema)
+                .GetType(),
+            TypeTag::kInterval);
+  EXPECT_EQ(FunctionCallExp("add_months",
+                            {ColumnValueExp("dt"), ConstantValueExp(Value(1))})
+                ->ResultType(schema)
+                .GetType(),
+            TypeTag::kDatetime);
+  EXPECT_EQ(FunctionCallExp("date_trunc", {ColumnValueExp("ts"),
+                                           ConstantValueExp(Value("DAY"))})
+                ->ResultType(schema)
+                .GetType(),
+            TypeTag::kTimestamp);
+  EXPECT_EQ(FunctionCallExp("date_bucket", {ColumnValueExp("dt"),
+                                            IntervalExpressionExp(1, "day")})
+                ->ResultType(schema)
+                .GetType(),
+            TypeTag::kDatetime);
+  EXPECT_EQ(FunctionCallExp("date_bucket", {ColumnValueExp("d"),
+                                            IntervalExpressionExp(1, "day")})
+                ->ResultType(schema)
+                .GetType(),
+            TypeTag::kDate);
 }
 
 }  // namespace

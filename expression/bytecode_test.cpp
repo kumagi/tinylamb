@@ -4268,4 +4268,68 @@ TEST(BytecodeTest, NativeTemporalBinaryExtractInCaseAndCacheKey) {
   EXPECT_FALSE(ScalarExpressionCacheKey({const_ts_vs_str}, schema).has_value());
 }
 
+TEST(BytecodeTest, NativeTimestampTruncAndIntervalLiteral) {
+  struct RestoreZone {  // NOLINT(cppcoreguidelines-special-member-functions)
+    std::string previous = GetDefaultTimeZone();
+    ~RestoreZone() { SetDefaultTimeZone(previous); }
+  } restore;
+  SetDefaultTimeZone("UTC");
+
+  const Schema schema("t", {Column("ts", ValueType::kTimestamp),
+                            Column("iv", ValueType::kInterval)});
+  const Value ts_pos =
+      Value::Timestamp({.seconds = 1704164645, .nanos = 123'456'000});
+  const Value ts_pre = Value::Timestamp({.seconds = -1, .nanos = 500'000'000});
+  const Value iv_1d = Value::Interval(IntervalValue{.days = 1});
+
+  DataChunk chunk;
+  chunk.Initialize(schema);
+  chunk.Append(Row({ts_pos, iv_1d}));
+  chunk.Append(Row({ts_pre, iv_1d}));
+  chunk.Append(Row({Value(), Value()}));
+
+  for (const char* unit : {"SECOND", "MINUTE", "HOUR", "DAY"}) {
+    const Expression expr =
+        FunctionCallExp("timestamp_trunc",
+                        {ColumnValueExp("ts"), ConstantValueExp(Value(unit))});
+    const auto prog = BytecodeCompiler::Compile(
+        expr, schema, BytecodeCompiler::Context::kValue);
+    ASSERT_TRUE(prog.has_value()) << unit;
+    const StatusOr<ColumnVector> batch = prog->TryEvaluateBatch(chunk);
+    ASSERT_TRUE(batch.HasValue()) << unit << ": " << batch.GetStatus();
+    EXPECT_EQ(batch.Value().Type(), ValueType::kTimestamp) << unit;
+    for (size_t i = 0; i < chunk.Size(); ++i) {
+      const StatusOr<Value> expected =
+          expr->TryEvaluate(chunk.RowAt(i), schema);
+      ASSERT_TRUE(expected.HasValue()) << unit;
+      EXPECT_EQ(batch.Value().ValueAt(i), expected.Value())
+          << unit << " row=" << i;
+    }
+  }
+
+  SetDefaultTimeZone("America/New_York");
+  const Expression day_trunc =
+      FunctionCallExp("timestamp_trunc",
+                      {ColumnValueExp("ts"), ConstantValueExp(Value("DAY"))});
+  const auto tz_prog = BytecodeCompiler::Compile(
+      day_trunc, schema, BytecodeCompiler::Context::kValue);
+  ASSERT_TRUE(tz_prog.has_value());
+  const StatusOr<Value> tz_expected =
+      day_trunc->TryEvaluate(chunk.RowAt(0), schema);
+  const StatusOr<Value> tz_actual = tz_prog->TryEvaluateRow(chunk.RowAt(0));
+  ASSERT_TRUE(tz_expected.HasValue());
+  ASSERT_TRUE(tz_actual.HasValue());
+  EXPECT_EQ(tz_actual.Value(), tz_expected.Value());
+
+  const Expression iv_expr =
+      BinaryExpressionExp(ColumnValueExp("iv"), BinaryOperation::kAdd,
+                          IntervalExpressionExp(3, "day"));
+  const auto iv_prog = BytecodeCompiler::Compile(
+      iv_expr, schema, BytecodeCompiler::Context::kValue);
+  ASSERT_TRUE(iv_prog.has_value());
+  const StatusOr<Value> iv_res = iv_prog->TryEvaluateRow(chunk.RowAt(0));
+  ASSERT_TRUE(iv_res.HasValue()) << iv_res.GetStatus();
+  EXPECT_EQ(iv_res.Value(), Value::Interval(IntervalValue{.days = 4}));
+}
+
 }  // namespace tinylamb

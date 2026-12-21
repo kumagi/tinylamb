@@ -16,6 +16,7 @@
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
 #include "common/value_type.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/expression.hpp"
 #include "type/column_name.hpp"
@@ -94,6 +95,28 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
   if (type == "DATE" && value.type == ValueType::kVarChar) {
     return Value::TryDate(value.value.varchar_value);
   }
+  const std::string_view bare =
+      std::string_view(type).substr(0, type.find('('));
+  if (value.type == ValueType::kVarChar) {
+    if (bare == "INTERVAL" && value.IsInterval()) {
+      ASSIGN_OR_RETURN(IntervalValue, iv,
+                       IntervalValue::TryParse(value.value.varchar_value));
+      return Value::Interval(iv);
+    }
+    if (!value.IsInterval() && !value.IsJson()) {
+      if (bare == "TIMESTAMP") {
+        return TryCastScalarText(value.value.varchar_value,
+                                 ValueType::kTimestamp);
+      }
+      if (bare == "DATETIME") {
+        return TryCastScalarText(value.value.varchar_value,
+                                 ValueType::kDatetime);
+      }
+      if (bare == "TIME") {
+        return TryCastScalarText(value.value.varchar_value, ValueType::kTime);
+      }
+    }
+  }
   if (type.starts_with("ARRAY<") && value.IsArray()) {
     const size_t close = type.rfind('>');
     if (close != std::string::npos && close > 6) {
@@ -112,8 +135,6 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
       return Value::Array(std::move(coerced_elements), inner);
     }
   }
-  const std::string_view bare =
-      std::string_view(type).substr(0, type.find('('));
   std::optional<ValueType> expected;
   if (InSet(bare, {"INT64", "INT32", "INT", "INTEGER", "INT16", "SMALLINT",
                    "INT8", "TINYINT", "BIGINT", "BOOL", "BOOLEAN", "UINT64",
@@ -126,13 +147,20 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
   } else if (bare == "BYTES") {
     expected = ValueType::kBytes;
   } else if (InSet(bare,
-                   {"STRING", "VARCHAR", "TEXT", "CHAR", "JSON", "TIMESTAMP",
-                    "TIME", "DATETIME", "INTERVAL", "PROTO"})) {
+                   {"STRING", "VARCHAR", "TEXT", "CHAR", "JSON", "PROTO"})) {
     expected = ValueType::kVarChar;
   } else if (type == "STRUCT" || type.starts_with("STRUCT<")) {
     expected = ValueType::kStruct;
   } else if (bare == "DATE") {
     expected = ValueType::kDate;
+  } else if (bare == "TIMESTAMP") {
+    expected = ValueType::kTimestamp;
+  } else if (bare == "DATETIME") {
+    expected = ValueType::kDatetime;
+  } else if (bare == "TIME") {
+    expected = ValueType::kTime;
+  } else if (bare == "INTERVAL") {
+    expected = ValueType::kInterval;
   } else if (bare.starts_with("ARRAY<")) {
     expected = ValueType::kArray;
   }
