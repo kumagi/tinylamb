@@ -1943,6 +1943,20 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
     }
     input_columns[inst.lhs] = static_cast<uint8_t>(index);
   }
+  std::array<CodecDesc, kMaxJitCols> init_codecs{};
+  for (size_t i = 0; i < count; ++i) {
+    const Column& col = scan.table_->GetSchema().GetColumn(slots[i]);
+    const PaxChunk::Scheme init_scheme = col.Type() == ValueType::kNull
+                                             ? PaxChunk::Scheme::kConst
+                                             : PaxChunk::Scheme::kPlain;
+    init_codecs[i] = BindPaxCodecDesc(
+        init_scheme, col.Type(), BlockVisibility::kBitmask, col.IsUnsigned(),
+        /*has_null=*/false, /*width_bits=*/64, col.GetCollation());
+  }
+  if (!PlanCodecStage(item.program, std::span(init_codecs).first(count))
+           .boundary_ok) {
+    return;
+  }
   slot_count = count;
 }
 
@@ -3292,15 +3306,20 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
   }
   // Leave purely flat predicates to the flat stage and its promotion budget.
   if (!has_runs && !has_dict && !has_for) return false;
-  const CodecStagePlan codec_plan =
-      PlanCodecStage(predicate->cold.stage.program,
-                     std::span(codec_descs).first(columns.size()));
-  if (!codec_plan.boundary_ok) return false;
+  // PlanCodecStage (incl. program.Valid()) ran once in ScanPredicate's ctor;
+  // only run allocation-free per-block codec boundary/collation checks here.
+  std::array<bool, kMaxJitCols> run_level{};
   for (size_t i = 0; i < columns.size(); ++i) {
-    if (codec_descs[i].canonical_repr == CanonicalRepr::kFlat) continue;
+    if (!CodecBoundaryValid(codec_descs[i])) return false;
     const uint8_t req_coll =
         table_->GetSchema().GetColumn(predicate->slots[i]).GetCollation();
-    if (!CanPushCodecPredicate(codec_descs[i], req_coll).can_push) return false;
+    const CodecPredPlan pred_plan =
+        CanPushCodecPredicate(codec_descs[i], req_coll);
+    if (codec_descs[i].canonical_repr != CanonicalRepr::kFlat &&
+        !pred_plan.can_push) {
+      return false;
+    }
+    run_level[i] = pred_plan.run_level;
   }
   const auto* kernel =
       predicate->BindPacked(std::span(layouts).first(columns.size()), n);
@@ -3329,7 +3348,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     }
     bool all_const_cols = has_runs;
     for (size_t i = 0; i < columns.size() && all_const_cols; ++i) {
-      all_const_cols = codec_plan.pred_plans[i].run_level || views[i].bits == 0;
+      all_const_cols = run_level[i] || views[i].bits == 0;
     }
     if (all_const_cols && part > 1) {
       size_t sub_done = 0;
