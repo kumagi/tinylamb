@@ -71,7 +71,6 @@ enum class HighOp : uint8_t {
   kJoin,
   kMergeJoin,
   kBandJoin,
-  kZigZagJoin,
   kLateMaterializationJoin,
   kSet,
   kSample,

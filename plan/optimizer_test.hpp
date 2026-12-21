@@ -65,7 +65,6 @@
 #include "plan/selection_plan.hpp"
 #include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
-#include "plan/zigzag_join_plan.hpp"
 #include "table/iterator.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"

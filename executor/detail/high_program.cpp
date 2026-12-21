@@ -1298,8 +1298,6 @@ const char* OpName(HighOp op) {
       return "mergejoin";
     case HighOp::kBandJoin:
       return "bandjoin";
-    case HighOp::kZigZagJoin:
-      return "zigzagjoin";
     case HighOp::kLateMaterializationJoin:
       return "latematerializationjoin";
     case HighOp::kSet:
@@ -1542,8 +1540,6 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kMergeJoin:
     case HighOp::kBandJoin:
       return arity == 2 && n.Join();
-    case HighOp::kZigZagJoin:
-      return arity == 2 && n.Join() && n.Join()->kind == JoinKind::kInner;
     case HighOp::kLateMaterializationJoin:
       return arity == 1 && n.Join() && n.Join()->kind == JoinKind::kInner;
     case HighOp::kAlias:
@@ -1594,7 +1590,7 @@ Status InvalidInstruction(size_t index, HighOp op, const std::string& reason) {
 bool HasJoinKeys(const LambOp& n) {
   return n.inputs.size() == 2 &&
          (n.op == HighOp::kJoin || n.op == HighOp::kMergeJoin ||
-          n.op == HighOp::kBandJoin || n.op == HighOp::kZigZagJoin);
+          n.op == HighOp::kBandJoin);
 }
 
 Status VerifyShape(std::span<const LambOp> code, size_t index) {
@@ -1636,8 +1632,6 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
       return invalid("different join key counts");
     if (n.op == HighOp::kBandJoin && n.Join()->left_keys.size() != 1)
       return invalid("band join needs one key");
-    if (n.op == HighOp::kZigZagJoin && n.Join()->left_keys.empty())
-      return invalid("missing zigzag join key");
   }
   if (n.op == HighOp::kWindow) {
     if (n.schema.ColumnCount() !=
@@ -2480,7 +2474,6 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
       case HighOp::kJoin:
       case HighOp::kMergeJoin:
       case HighOp::kBandJoin:
-      case HighOp::kZigZagJoin:
       case HighOp::kLateMaterializationJoin: {
         if (n.inputs.size() != 2) {
           break;
@@ -3245,11 +3238,6 @@ void HighProgram::AnalyzeOrder() {
         }
         break;
       }
-      case HighOp::kZigZagJoin:
-        // Stale-index fallback lowers to OocLazyCrossJoinSource (parallel
-        // pull capable), so order cannot be guaranteed statically; scheduled
-        // for removal in Wave A.2.
-        break;
       case HighOp::kReduce: {
         const auto spec = n.ReduceSpec();
         if (!spec || !spec->ordered || spec->groups.empty() || n.shared_cte ||

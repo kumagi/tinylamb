@@ -64,7 +64,6 @@
 #include "unnest_plan.hpp"
 #include "values_plan.hpp"
 #include "window_plan.hpp"
-#include "zigzag_join_plan.hpp"
 
 namespace tinylamb {
 
@@ -2576,62 +2575,6 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
   return alts;
 }
 
-bool IsOrderedIndexPlan(const Plan& p, const CN& key) {
-  const PlanKind k = p->NodeKind();
-  return (k == PlanKind::kIndexScan || k == PlanKind::kIndexOnlyScan) &&
-         p->IsOrderedBy({ColumnValueExp(key)}, {true});
-}
-
-Alts ZigZagJoinAlternative(const OptExpr& cond, const BP& left,
-                           const BP& right) {
-  if (!cond || !*cond) {
-    return {};
-  }
-  const Schema& lsc = left.plan->GetSchema();
-  const Schema& rsc = right.plan->GetSchema();
-  const Exprs conjs = SplitConjuncts(*cond);
-  CN lc, rc;
-  BO op = BO::kEquals;
-  Expr cmp;
-  for (const Expr& conj : conjs) {
-    if (!conj) {
-      return {};
-    }
-    if (conj->Type() == TT::kUnaryExp) {
-      continue;
-    }
-    if (cmp || !ExtractSpanningBin(conj, lsc, rsc, &lc, &rc, &op, true, true) ||
-        (op != BO::kEquals && !IsBandCmp(op))) {
-      return {};
-    }
-    cmp = conj;
-  }
-  if (!cmp || !rg::all_of(conjs, [&](const Expr& conj) {
-        if (conj == cmp) {
-          return true;
-        }
-        const auto& u = conj->AsUnaryExpression();
-        return u.Op() == UnaryOperation::kIsNotNull && IsCol(u.Child()) &&
-               (AsCol(u.Child()) == lc || AsCol(u.Child()) == rc);
-      })) {
-    return {};
-  }
-  const Column* lcol = FindCol(lsc, lc);
-  const Column* rcol = FindCol(rsc, rc);
-  if (lcol == nullptr || rcol == nullptr || lcol->Type() != VT::kInt64 ||
-      rcol->Type() != VT::kInt64 || lcol->IsUnsigned() || rcol->IsUnsigned() ||
-      !IsOrderedIndexPlan(left.plan, lc) ||
-      !IsOrderedIndexPlan(right.plan, rc)) {
-    return {};
-  }
-  const size_t out = RowEstimate(
-      op == BO::kEquals ? JoinCardinality(left, right, {{lc, rc}})
-                        : left.estimated_rows * right.estimated_rows * 0.5);
-  return One(make_shared<ZigZagJoinPlan>(left.plan, lc, right.plan, rc, op,
-                                         *cond, out),
-             0.8 * (left.estimated_rows + right.estimated_rows), ToD(out));
-}
-
 Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
                          JK kind, const RC& ctx) {
   if (!cond || !*cond) {
@@ -3918,12 +3861,6 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       }
       return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], JK::kInner,
                                  a.ctx);
-    });
-    addj("zigzag_join", d::Join(), [is_mark_or_single](const RA& a) {
-      if (is_mark_or_single(a.le)) {
-        return Alts{};
-      }
-      return ZigZagJoinAlternative(a.le.predicate, a.ch[0], a.ch[1]);
     });
     addj("outer_hash_join", d::OuterJoin(), [](const RA& a) {
       const JK k = a.le.join_type == 1 ? JK::kRightOuter

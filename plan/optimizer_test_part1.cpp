@@ -1714,7 +1714,6 @@ TEST_F(OptimizerTest, HashJoinPreferredOverCrossProductForEquiJoin) {
   TransactionContext context = rs_->BeginContext();
   ASSERT_SUCCESS(query.Rewrite(context));
   OptimizerOptions options = OptimizerOptions::Default();
-  options.disabled_implementation_rules.insert("zigzag_join");
 
   // Act
   const auto plan_or = (Optimizer::Optimize(query, context, options));
@@ -1749,7 +1748,6 @@ TEST_F(OptimizerTest, DynamicFilterMarkerFollowsTheAnnotatedProfitableShape) {
   ASSERT_SUCCESS(query.Rewrite(context));
   OptimizerOptions options = OptimizerOptions::Default();
   options.disabled_implementation_rules.insert("merge_join");
-  options.disabled_implementation_rules.insert("zigzag_join");
   options.disabled_implementation_rules.insert("index_join");
   options.disabled_implementation_rules.insert("late_materialization_join");
   const auto plan_or = Optimizer::Optimize(query, context, options);
@@ -1890,7 +1888,6 @@ TEST_F(OptimizerTest, HashJoinUsesSmallerInputAsBuildSide) {
 
   OptimizerOptions options = OptimizerOptions::Default();
   options.disabled_implementation_rules.insert("merge_join");
-  options.disabled_implementation_rules.insert("zigzag_join");
   options.disabled_implementation_rules.insert("index_join");
   options.disabled_implementation_rules.insert("late_materialization_join");
   const auto plan_or = Optimizer::Optimize(query, context, options);

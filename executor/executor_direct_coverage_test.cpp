@@ -44,7 +44,6 @@
 #include "executor/skip_scan_distinct.hpp"
 #include "executor/table_sample.hpp"
 #include "executor/update.hpp"
-#include "executor/zigzag_join.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
@@ -784,7 +783,7 @@ TEST(ExecutorDirectCoverageTest,
 
   // 5. Gathered columnar EXCEPT / EXCEPT ALL / INTERSECT / UNION (including
   // DOUBLE NaN & NULLs & VarChar across >= 140 distinct rows), plus Delete
-  // non-unique FK survival/failure, ZigZagJoin, and BandJoin offset paths.
+  // non-unique FK survival/failure paths.
   {
     TransactionContext ro = db->BeginReadOnlyContext();
     SqlEngine engine(*db);
@@ -864,46 +863,6 @@ TEST(ExecutorDirectCoverageTest,
             .child = &dc, .child_offset = 1, .parent_offset = 0}});
     (void)DrainExecutor(&del_fail);
     EXPECT_NE(del_fail.GetStatus(), Status::kSuccess);
-  }
-
-  // Direct ZigZagJoin + BandJoin offset arithmetic & overflow guards.
-  {
-    const Schema ls("l", {Column("k", ValueType::kInt64)});
-    const Schema rs("r", {Column("k", ValueType::kInt64)});
-    const Schema combined = ls + rs;
-    std::vector<Row> lrows = {
-        Row({Value(int64_t{1})}),
-        Row({Value(int64_t{2})}),
-        Row({Value(int64_t{3})}),
-        Row({Value()}),
-    };
-    std::vector<Row> rrows = {
-        Row({Value()}),
-        Row({Value(int64_t{1})}),
-        Row({Value(int64_t{2})}),
-        Row({Value(int64_t{5})}),
-    };
-    Expression zz_lt = BinaryExpressionExp(
-        ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kLessThan,
-        ColumnValueExp(ColumnName("r", "k")));
-    Expression zz_eq = BinaryExpressionExp(
-        ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
-        ColumnValueExp(ColumnName("r", "k")));
-    ZigZagJoin zz(std::make_shared<ConstantExecutor>(lrows), 0,
-                  std::make_shared<ConstantExecutor>(rrows), 0,
-                  BinaryOperation::kLessThan, zz_lt, combined, combined);
-    std::ostringstream zoss;
-    zz.Dump(zoss, 0);
-    EXPECT_FALSE(DrainExecutor(&zz).empty());
-
-    // Unordered right -> error.
-    std::vector<Row> bad_r = {Row({Value(int64_t{5})}),
-                              Row({Value(int64_t{1})})};
-    ZigZagJoin zz_bad_r(std::make_shared<ConstantExecutor>(lrows), 0,
-                        std::make_shared<ConstantExecutor>(bad_r), 0,
-                        BinaryOperation::kEquals, zz_eq, combined, combined);
-    (void)DrainExecutor(&zz_bad_r);
-    EXPECT_NE(zz_bad_r.GetStatus(), Status::kSuccess);
   }
 }
 

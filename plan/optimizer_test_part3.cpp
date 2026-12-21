@@ -3404,7 +3404,7 @@ TEST_F(OptimizerTest,
 
 TEST_F(OptimizerTest,
        OptimizeUnionAllOrderingGroupingDecorrelateAndImplRuleCount) {
-  EXPECT_EQ(DefaultImplementationRules().Rules().size(), 47U);
+  EXPECT_EQ(DefaultImplementationRules().Rules().size(), 46U);
 
   TransactionContext ctx = rs_->BeginContext();
   // 2-way and 3-way UNION ALL with swapped/renamed branch columns +

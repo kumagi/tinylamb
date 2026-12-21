@@ -694,8 +694,6 @@ SV PlanNodeExplainLabel(const PlanBase& p) {
       return "MergeJoin";
     case PlanKind::kBandJoin:
       return "BandJoin";
-    case PlanKind::kZigZagJoin:
-      return "ZigZagJoin";
     case PlanKind::kLateMaterializationJoin:
       return "LateMaterializationJoin";
     case PlanKind::kSetOperation:

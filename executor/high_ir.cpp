@@ -49,7 +49,6 @@
 #include "plan/unnest_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
-#include "plan/zigzag_join_plan.hpp"
 namespace tinylamb {
 using namespace high_detail;
 namespace {
@@ -191,20 +190,6 @@ std::vector<LambOrderKey> ImportOrder(const PlanBase& source) {
     if (result.size() == before) break;
   }
   return result;
-}
-
-const Index* ZigZagIndexOf(const Plan& plan) {
-  if (!plan) {
-    return nullptr;
-  }
-  switch (plan->NodeKind()) {
-    case PK::kIndexScan:
-      return &As<IndexScanPlan>(plan.get())->GetIndex();
-    case PK::kIndexOnlyScan:
-      return &As<IndexOnlyScanPlan>(plan.get())->GetIndex();
-    default:
-      return nullptr;
-  }
 }
 
 void BindHighProperties(const PlanBase& plan, LambOp& ins) {
@@ -455,8 +440,6 @@ HighOp ImportOp(PlanKind kind) {
       return HighOp::kMergeJoin;
     case Kind::kBandJoin:
       return HighOp::kBandJoin;
-    case Kind::kZigZagJoin:
-      return HighOp::kZigZagJoin;
     case Kind::kLateMaterializationJoin:
       return HighOp::kLateMaterializationJoin;
     case Kind::kSetOperation:
@@ -842,17 +825,6 @@ size_t Importer::Add(const Plan& binding) {
       auto join = join_keys(ins, ins.Kind());
       join->comparison = ins.Comparison();
       node.attrs = std::move(join);
-      binary(ins);
-      break;
-    }
-    case Kind::kZigZagJoin: {
-      const auto& ins = *static_cast<const ZigZagJoinPlan*>(p);
-      auto join = join_keys(ins);
-      join->comparison = ins.Operation();
-      join->left_index = ZigZagIndexOf(ins.Left());
-      join->index = ZigZagIndexOf(ins.Right());
-      node.attrs = std::move(join);
-      node.predicate = ins.Predicate();
       binary(ins);
       break;
     }

@@ -59,7 +59,6 @@
 #include "plan/unnest_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
-#include "plan/zigzag_join_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
@@ -792,7 +791,7 @@ TEST(PlanExtraTest, MinMaxSampleApplyAndSortAccessorsCoverage) {
   EXPECT_TRUE(empty.IsOrderedBy({ColumnValueExp("v")}, {true}, {true}));
 }
 
-TEST(PlanExtraTest, BandZigZagRenameLimitAggregationAndScanRegressions) {
+TEST(PlanExtraTest, BandRenameLimitAggregationAndScanRegressions) {
   Schema left_s(
       "l", {Column("k", ValueType::kInt64), Column("a", ValueType::kArray)});
   Schema right_s("r", {Column("k", ValueType::kInt64)});
@@ -823,19 +822,6 @@ TEST(PlanExtraTest, BandZigZagRenameLimitAggregationAndScanRegressions) {
   EXPECT_EQ(inner_band.LeftKeys().size(), 1U);
   EXPECT_EQ(inner_band.RightKeys().size(), 1U);
   EXPECT_NE(inner_band.ToString().find("BandJoin"), std::string::npos);
-
-  ZigZagJoinPlan zigzag(sorted_l, ColumnName("l", "k"), sorted_r,
-                        ColumnName("r", "k"), BinaryOperation::kEquals,
-                        band_pred);
-  EXPECT_TRUE(
-      zigzag.IsOrderedBy({ColumnValueExp(ColumnName("l", "k"))}, {true}));
-  EXPECT_FALSE(zigzag.IsOrderedBy({ColumnValueExp(ColumnName("l", "k"))},
-                                  {true}, {false}));
-  EXPECT_EQ(zigzag.Operation(), BinaryOperation::kEquals);
-  EXPECT_EQ(zigzag.Comparison(), BinaryOperation::kEquals);
-  EXPECT_EQ(zigzag.LeftKeys().size(), 1U);
-  EXPECT_EQ(zigzag.RightKeys().size(), 1U);
-  EXPECT_NE(zigzag.ToString().find("ZigZagJoin"), std::string::npos);
 
   RelationRenamePlan renamed(sorted_l, "alias_l", "l");
   EXPECT_TRUE(renamed.IsOrderedBy({ColumnValueExp(ColumnName("alias_l", "k"))},
@@ -1096,16 +1082,6 @@ TEST(PlanExtraTest, PlanWrapperAccessorsAndSpillWindowCoverage) {
   EXPECT_EQ(merge_right.ScanSource(), nullptr);
   EXPECT_NE(merge_right.Residual(), nullptr);
 
-  ZigZagJoinPlan zz(sorted_l, ColumnName("l", "k"), sorted_r,
-                    ColumnName("r", "k"), BinaryOperation::kEquals, join_param);
-  EXPECT_TRUE(zz.ContainsParameterSlots());
-  slots.clear();
-  cursor = 0;
-  EXPECT_TRUE(zz.InstallParameterSlots({Value(int64_t{9})}, &cursor, &slots));
-  std::ostringstream zz_dump;
-  zz.Dump(zz_dump, 0);
-  EXPECT_NE(zz_dump.str().find("ZigZagJoin"), std::string::npos);
-
   ApplyPlan correlated_apply(base, base,
                              std::shared_ptr<const SelectStatement>{}, "sub",
                              join_param, JoinKind::kInner, Schema{});
@@ -1203,19 +1179,6 @@ TEST(PlanExtraTest, PlanExtraCoverageBoost) {
   EXPECT_TRUE(band_outer.InstallParameterSlots({Value(int64_t{5})},
                                                &band_cursor, &band_slots));
   EXPECT_EQ(band_slots.size(), 1U);
-
-  ZigZagJoinPlan zz_lt(non_empty_l, ColumnName("l", "k"), non_empty_r,
-                       ColumnName("r", "k"), BinaryOperation::kLessThan,
-                       param_pred);
-  EXPECT_EQ(zz_lt.AccessRowCount(), 4U);
-  EXPECT_EQ(zz_lt.EmitRowCount(), 4U);
-  EXPECT_FALSE(
-      zz_lt.IsOrderedBy({ColumnValueExp(ColumnName("l", "k"))}, {false}));
-  ZigZagJoinPlan zz_empty(
-      std::make_shared<ValuesPlan>(l_schema, std::vector<Row>{}),
-      ColumnName("l", "k"), non_empty_r, ColumnName("r", "k"),
-      BinaryOperation::kLessThan, param_pred);
-  EXPECT_EQ(zz_empty.EmitRowCount(), 0U);
 
   AggregatePayload agg_types;
   agg_types.group_keys = {NamedExpression("?", nullptr),

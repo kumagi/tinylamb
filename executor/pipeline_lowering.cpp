@@ -39,7 +39,6 @@
 #include "executor/table_sample.hpp"
 #include "executor/unnest.hpp"
 #include "executor/values.hpp"
-#include "executor/zigzag_join.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -2945,56 +2944,6 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             },
             std::move(lsrc), std::move(lops), ins.predicate),
         ins.schema);
-    return Status::kSuccess;
-  }
-  if (kind == HighOp::kZigZagJoin) {
-    const auto& lcols = ins.inputs[0].keys;
-    const auto& rcols = ins.inputs[1].keys;
-    const Index* li = ins.Join()->left_index;
-    const Index* ri = ins.Join()->index;
-    const bool stale =
-        (li != nullptr && ctx.txn_.IndexKeysMayBeStale(li->Root())) ||
-        (ri != nullptr && ctx.txn_.IndexKeysMayBeStale(ri->Root()));
-    LoweredStream lstream;
-    RETURN_IF_FAIL(lower.Input(&lstream));
-    LoweredStream rstream;
-    RETURN_IF_FAIL(lower.Input(&rstream, nullptr, 1));
-    if (!stale) {
-      SetStreamSource(
-          out,
-          BuildState(
-              graph,
-              [lcol = lcols.front(), rcol = rcols.front(),
-               op = ins.Join()->comparison,
-               residual_schema = input_schema() + input_schema(1),
-               out_schema = ins.schema](SrcPtr lsrc, OpVec lops, SrcPtr rsrc,
-                                        OpVec rops, Expression pred) {
-                return make_shared<LazyAdaptedPipelineSource>(
-                    [=](PipelineContext* pctx) -> StatusOr<Executor> {
-                      return Executor(make_shared<ZigZagJoin>(
-                          MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"),
-                          lcol,
-                          MakeStreamExec(pctx, rsrc, rops, "PipelineRight"),
-                          rcol, op, pred, residual_schema, out_schema));
-                    },
-                    "ZigZagJoin");
-              },
-              std::move(lstream.source), std::move(lstream.operators),
-              std::move(rstream.source), std::move(rstream.operators),
-              ins.predicate),
-          ins.schema);
-    } else {
-      auto cross_ctx = MakeCrossJoinContext(graph, JK::kInner, input_schema(),
-                                            input_schema(1), ins.schema,
-                                            ins.predicate, /*prefer_bnl=*/true,
-                                            rstream.source, rstream.operators);
-      SetStreamSource(
-          out,
-          MakeState<OocLazyCrossJoinSource>(graph, std::move(cross_ctx),
-                                            ToInputStream(std::move(lstream)),
-                                            ToInputStream(std::move(rstream))),
-          ins.schema);
-    }
     return Status::kSuccess;
   }
   if (kind == HighOp::kSample && !ins.inputs.empty()) {

@@ -66,7 +66,6 @@
 #include "plan/product_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/sort_plan.hpp"
-#include "plan/zigzag_join_plan.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
@@ -1220,8 +1219,7 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
       EXPECT_GT(run_plan(ro, bscan), 0U);
     }
 
-    // MergeJoinPlan & BandJoinPlan & ZigZagJoinPlan &
-    // LateMaterializationJoinPlan.
+    // MergeJoinPlan & BandJoinPlan & LateMaterializationJoinPlan.
     auto ord_r = std::make_shared<IndexScanPlan>(
         tr, tr.GetIndex(0), tsr, std::vector<Value>{}, std::vector<Value>{},
         true, Expression{}, std::vector<ColumnName>{ColumnName("k")});
@@ -1238,20 +1236,6 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
                             BinaryOperation::kLessThanEquals,
                             ColumnValueExp("pl_r.k")));
     EXPECT_GT(run_plan(ro, bjoin), 0U);
-
-    auto ord_lid = std::make_shared<IndexScanPlan>(
-        tl, tl.GetIndex(2), tsl, std::vector<Value>{}, std::vector<Value>{},
-        true, Expression{}, std::vector<ColumnName>{ColumnName("id")});
-    auto ord_rid = std::make_shared<IndexScanPlan>(
-        tr, tr.GetIndex(1), tsr, std::vector<Value>{}, std::vector<Value>{},
-        true, Expression{}, std::vector<ColumnName>{ColumnName("id")});
-    const Expression zz_pred =
-        BinaryExpressionExp(ColumnValueExp("pl_l.id"), BinaryOperation::kEquals,
-                            ColumnValueExp("pl_r.id"));
-    auto zz = std::make_shared<ZigZagJoinPlan>(
-        ord_lid, ColumnName("id"), ord_rid, ColumnName("id"),
-        BinaryOperation::kEquals, zz_pred);
-    EXPECT_EQ(run_plan(ro, zz), 12U);
 
     auto lmj = std::make_shared<LateMaterializationJoinPlan>(
         fsl, std::vector<ColumnName>{ColumnName("id")}, tr, tr.GetIndex(1),
@@ -1304,7 +1288,7 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
   }
 
   // Dirty transaction makes index keys potentially stale -> triggers
-  // PipelineLowering fallback paths for ProductPlan lookup, LMJ, ZigZag.
+  // PipelineLowering fallback paths for ProductPlan lookup and LMJ.
   {
     TransactionContext dirty = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tl, db->GetTable(dirty, "pl_l"));
@@ -1317,20 +1301,6 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
                           db->GetStatistics(dirty, "pl_r"));
 
     auto fsl = std::make_shared<FullScanPlan>(tl, tsl);
-    auto ord_lid = std::make_shared<IndexScanPlan>(
-        tl, tl.GetIndex(2), tsl, std::vector<Value>{}, std::vector<Value>{},
-        true, Expression{}, std::vector<ColumnName>{ColumnName("id")});
-    auto ord_rid = std::make_shared<IndexScanPlan>(
-        tr, tr.GetIndex(1), tsr, std::vector<Value>{}, std::vector<Value>{},
-        true, Expression{}, std::vector<ColumnName>{ColumnName("id")});
-    const Expression zz_pred =
-        BinaryExpressionExp(ColumnValueExp("pl_l.id"), BinaryOperation::kEquals,
-                            ColumnValueExp("pl_r.id"));
-    auto zz = std::make_shared<ZigZagJoinPlan>(
-        ord_lid, ColumnName("id"), ord_rid, ColumnName("id"),
-        BinaryOperation::kEquals, zz_pred);
-    EXPECT_EQ(run_plan(dirty, zz), 12U);
-
     auto lmj = std::make_shared<LateMaterializationJoinPlan>(
         fsl, std::vector<ColumnName>{ColumnName("id")}, tr, tr.GetIndex(1),
         std::vector<ColumnName>{ColumnName("id")}, tsr, Expression{}, Schema{},

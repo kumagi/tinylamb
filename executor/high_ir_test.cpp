@@ -13312,32 +13312,6 @@ TEST(HighProgramTest, AnalyzeOrderPropagatesOnlyVerifiedOperatorOrders) {
     }
   }
 
-  // ZigZagJoin stays unordered because its stale-index fallback uses
-  // OocLazyCrossJoinSource (parallel-pull capable).
-  {
-    auto hj = std::make_shared<HighJoin>();
-    hj->kind = JoinKind::kInner;
-    hj->left_keys = {ColumnName("l", "k")};
-    hj->right_keys = {ColumnName("r", "k")};
-    hj->comparison = BinaryOperation::kEquals;
-    LambOp zz;
-    zz.op = HighOp::kZigZagJoin;
-    zz.schema = lr_schema;
-    zz.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
-    zz.inputs = {HighInput{1, {}, {}}, HighInput{3, {}, {}}};
-    HighProgram::Tail nodes{
-        make_values(l_schema, {}),
-        make_order(0, l_schema, {lk_asc}),
-        make_values(r_schema, {}),
-        make_order(2, r_schema, {rk_asc}),
-        std::move(zz),
-    };
-    const HighProgram prog = LambEditor(std::move(nodes)).Finish();
-
-    ASSERT_SUCCESS(prog.GetStatus());
-    EXPECT_TRUE(prog.Instructions()[4].provided_order.empty());
-  }
-
   // LateMaterializationJoin preserves left order ONLY for kRowId; kEquiKey and
   // kUniqueWinner can fall back to OocAdaptiveHashProbeSource on stale index.
   {

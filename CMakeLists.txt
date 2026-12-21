@@ -643,7 +643,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/spill_file.cpp
         executor/executor_base.cpp
         executor/selection.cpp
-        executor/zigzag_join.cpp
         executor/insert.cpp
         executor/update.cpp
         executor/delete.cpp
@@ -717,7 +716,6 @@ tinylamb_add_layer(tinylamb_executor
         plan/minmax_index_plan.cpp
         plan/incremental_sort_plan.cpp
         plan/band_join_plan.cpp
-        plan/zigzag_join_plan.cpp
         plan/merge_join_plan.cpp
         plan/set_operation_plan.cpp
         plan/unnest_plan.cpp
@@ -1553,7 +1551,6 @@ add_simple_test(executor/hash_semi_reduction_test.cpp)
 add_simple_test(executor/generalized_unnest_test.cpp)
 add_simple_test(executor/multi_index_covering_scan_test.cpp)
 
-add_simple_test(executor/zigzag_join_test.cpp)
 add_simple_test(executor/late_materialization_join_test.cpp)
 add_simple_test(plan/cascades_rules_coverage_test.cpp)
 add_simple_test(type/interval_test.cpp)

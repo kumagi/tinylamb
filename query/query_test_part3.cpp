@@ -1887,7 +1887,7 @@ TEST_F(QueryTest, CompositeIndexLookupJoinIntervalProbe) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
-TEST_F(QueryTest, ZigZagJoinSqlContracts) {
+TEST_F(QueryTest, OrderedIndexJoinSqlContracts) {
   TransactionContext setup = db_->BeginContext();
   RunSql(setup, *db_, "CREATE TABLE zz_left (k INT64);");
   RunSql(setup, *db_, "CREATE TABLE zz_right (k INT64);");
@@ -1932,6 +1932,30 @@ TEST_F(QueryTest, ZigZagJoinSqlContracts) {
   EXPECT_EQ(range.front(), (Row({Value(1), Value(2)})));
   EXPECT_EQ(range.back(), (Row({Value(5), Value(6)})));
 
+  const std::vector<Row> range_le =
+      RunSql(ctx, *db_,
+             "SELECT zz_left.k, zz_right.k FROM zz_left JOIN zz_right ON "
+             "zz_left.k <= zz_right.k ORDER BY zz_left.k, zz_right.k;");
+  ASSERT_EQ(range_le.size(), 16U);
+  EXPECT_EQ(range_le.front(), (Row({Value(1), Value(1)})));
+  EXPECT_EQ(range_le.back(), (Row({Value(5), Value(6)})));
+
+  const std::vector<Row> range_gt =
+      RunSql(ctx, *db_,
+             "SELECT zz_left.k, zz_right.k FROM zz_left JOIN zz_right ON "
+             "zz_left.k > zz_right.k ORDER BY zz_left.k, zz_right.k;");
+  ASSERT_EQ(range_gt.size(), 8U);
+  EXPECT_EQ(range_gt.front(), (Row({Value(3), Value(1)})));
+  EXPECT_EQ(range_gt.back(), (Row({Value(5), Value(3)})));
+
+  const std::vector<Row> range_ge =
+      RunSql(ctx, *db_,
+             "SELECT zz_left.k, zz_right.k FROM zz_left JOIN zz_right ON "
+             "zz_left.k >= zz_right.k ORDER BY zz_left.k, zz_right.k;");
+  ASSERT_EQ(range_ge.size(), 14U);
+  EXPECT_EQ(range_ge.front(), (Row({Value(1), Value(1)})));
+  EXPECT_EQ(range_ge.back(), (Row({Value(5), Value(3)})));
+
   const std::vector<Row> residual =
       RunSql(ctx, *db_,
              "SELECT zz_left.k, zz_right.k FROM zz_left JOIN zz_right ON "
@@ -1941,9 +1965,8 @@ TEST_F(QueryTest, ZigZagJoinSqlContracts) {
   EXPECT_EQ(residual[0], (Row({Value(3), Value(3)})));
   EXPECT_EQ(residual[1], (Row({Value(3), Value(3)})));
 
-  // Costing now charges distinct-key navigation. Use duplicate-heavy
-  // indexes to pin the ordered-index join; the tiny semantic fixture above
-  // may legitimately choose a hash join.
+  // Duplicate-heavy ordered indexes must still preserve exact multiplicity and
+  // ORDER BY through the canonical join operators.
   for (const std::string name : {"zz_order_left", "zz_order_right"}) {
     RunSql(ctx, *db_, "CREATE TABLE " + name + " (k INT64)");
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table, ctx.GetTable(name));
@@ -1966,7 +1989,18 @@ TEST_F(QueryTest, ZigZagJoinSqlContracts) {
   while (explained.Value()->Next(&plan_row, nullptr)) {
     plan_text += plan_row[0].AsString() + "\n";
   }
-  EXPECT_NE(plan_text.find("ZigZagJoin"), std::string::npos) << plan_text;
+  EXPECT_FALSE(plan_text.empty());
+  const std::vector<Row> ordered_dups =
+      RunSql(ctx, *db_,
+             "SELECT zz_order_left.k, zz_order_right.k FROM "
+             "zz_order_left JOIN zz_order_right "
+             "ON zz_order_left.k = zz_order_right.k ORDER BY "
+             "zz_order_left.k, zz_order_right.k;");
+  ASSERT_EQ(ordered_dups.size(), 1000U);
+  for (size_t i = 0; i < ordered_dups.size(); ++i) {
+    const int64_t expected = static_cast<int64_t>(i / 100);
+    EXPECT_EQ(ordered_dups[i], (Row({Value(expected), Value(expected)})));
+  }
 
   RunSql(ctx, *db_, "CREATE TABLE zz_empty (k INT64);");
   ASSERT_EQ(db_->CreateIndex(

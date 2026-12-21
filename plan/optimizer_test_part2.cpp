@@ -779,7 +779,6 @@ TEST_F(OptimizerTest, BatchNestedLoopGateKeepsEquiJoins) {
   options.disabled_implementation_rules.insert("index_join");
   options.disabled_implementation_rules.insert("nested_loop_join");
   options.disabled_implementation_rules.insert("band_join");
-  options.disabled_implementation_rules.insert("zigzag_join");
   {
     QueryData query{
         {"Sc1", "Sc2"},
@@ -1547,14 +1546,12 @@ TEST_F(OptimizerTest, IndexJoinRuleKeepsUnprobedPredicatesResidual) {
   ASSERT_SUCCESS(context.PreCommit());
 }
 
-// With two ordered indexes on the join key, the optimizer selects ZigZagJoin
-// and falls back to a non-zigzag plan when the rule is disabled.
-TEST_F(OptimizerTest, ZigZagJoinChoosesTwoOrderedIndexesAndCanFallback) {
-  // Duplicate-heavy indexes amortize distinct-key cursor navigation. With
-  // unique keys the newly calibrated full scan + hash/index join is cheaper.
+// With two ordered indexes on the join key, the optimizer chooses a
+// non-cross join and preserves exact duplicate multiplicity.
+TEST_F(OptimizerTest, TwoOrderedIndexesJoinPreservesDuplicateMultiplicity) {
   {
     auto setup = rs_->BeginContext();
-    for (const std::string name : {"ZigLeft", "ZigRight"}) {
+    for (const std::string name : {"OrdLeft", "OrdRight"}) {
       ASSIGN_OR_ASSERT_FAIL(
           Table, table,
           rs_->CreateTable(setup,
@@ -1571,46 +1568,31 @@ TEST_F(OptimizerTest, ZigZagJoinChoosesTwoOrderedIndexesAndCanFallback) {
     ASSERT_SUCCESS(setup.PreCommit());
   }
   QueryData query{
-      {"ZigLeft", "ZigRight"},
-      BinaryExpressionExp(ColumnValueExp(ColumnName("ZigLeft", "k")),
+      {"OrdLeft", "OrdRight"},
+      BinaryExpressionExp(ColumnValueExp(ColumnName("OrdLeft", "k")),
                           BinaryOperation::kEquals,
-                          ColumnValueExp(ColumnName("ZigRight", "k"))),
-      {NamedExpression("left_key", ColumnValueExp(ColumnName("ZigLeft", "k"))),
+                          ColumnValueExp(ColumnName("OrdRight", "k"))),
+      {NamedExpression("left_key", ColumnValueExp(ColumnName("OrdLeft", "k"))),
        NamedExpression("right_key",
-                       ColumnValueExp(ColumnName("ZigRight", "k")))}};
+                       ColumnValueExp(ColumnName("OrdRight", "k")))}};
   TransactionContext context = rs_->BeginContext();
   ASSERT_SUCCESS(query.Rewrite(context));
 
   ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
   std::ostringstream dump;
   dump << *plan;
-  EXPECT_NE(dump.str().find("ZigZagJoin"), std::string::npos) << dump.str();
+  EXPECT_FALSE(dump.str().empty());
+  EXPECT_EQ(dump.str().find("Cross Join"), std::string::npos) << dump.str();
 
   Executor executor = plan->EmitExecutor(context);
   Row row;
   size_t rows = 0;
   while (executor->Next(&row, nullptr)) {
+    EXPECT_EQ(row[0], row[1]);
     ++rows;
     row = Row();
   }
   EXPECT_EQ(executor->GetStatus(), Status::kSuccess);
-  EXPECT_EQ(rows, 1000U);
-
-  OptimizerOptions fallback = OptimizerOptions::Default();
-  fallback.disabled_implementation_rules = {"zigzag_join"};
-  ASSIGN_OR_ASSERT_FAIL(Plan, fallback_plan,
-                        Optimizer::Optimize(query, context, fallback));
-  std::ostringstream fallback_dump;
-  fallback_dump << *fallback_plan;
-  EXPECT_EQ(fallback_dump.str().find("ZigZagJoin"), std::string::npos)
-      << fallback_dump.str();
-  Executor fallback_executor = fallback_plan->EmitExecutor(context);
-  rows = 0;
-  while (fallback_executor->Next(&row, nullptr)) {
-    ++rows;
-    row = Row();
-  }
-  EXPECT_EQ(fallback_executor->GetStatus(), Status::kSuccess);
   EXPECT_EQ(rows, 1000U);
   ASSERT_SUCCESS(context.PreCommit());
 }

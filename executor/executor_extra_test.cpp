@@ -49,7 +49,6 @@
 #include "executor/table_sample.hpp"
 #include "executor/unnest.hpp"
 #include "executor/values.hpp"
-#include "executor/zigzag_join.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
@@ -1723,20 +1722,6 @@ TEST(ExecutorExtraTest, ExecutorLoopsPollStatementDeadline) {
     DataChunk out;
     EXPECT_EQ(lim.NextBatch(&out), 0U);
     EXPECT_EQ(lim.GetStatus(), Status::kQueryCanceled);
-  }
-
-  // ZigZagJoin LoadLeft poll (all-NULL left input)
-  {
-    std::vector<Row> null_left(16, Row({Value()}));
-    auto left = std::make_shared<ConstantExecutor>(null_left);
-    auto right = std::make_shared<ConstantExecutor>(std::vector<Row>{});
-    ZigZagJoin zz(
-        std::move(left), 0, std::move(right), 0, BinaryOperation::kLessThan,
-        ConstantValueExp(Value(int64_t{1})), schema + schema, schema + schema);
-    const Transaction::ScopedThreadStatementDeadline expired(1);
-    DataChunk out;
-    EXPECT_EQ(zz.NextBatch(&out), 0U);
-    EXPECT_EQ(zz.GetStatus(), Status::kQueryCanceled);
   }
 }
 

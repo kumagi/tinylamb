@@ -65,7 +65,7 @@ struct HighJoin {
 
   std::vector<ColumnName> left_keys, right_keys;
   const Table* table{};
-  const Index *index{}, *left_index{};
+  const Index* index{};
   std::optional<LookupSeek> lookup;
   std::vector<bool> null_safe;
   bool build_left{}, dynamic_filter{}, semi_reduction{}, nested_loop{},
