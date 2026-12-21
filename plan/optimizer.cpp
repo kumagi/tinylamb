@@ -3851,8 +3851,9 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
       return Status::kNotImplemented;
     }
     all_rels.push_back(rel);
-    // D.1/D.2 hook: migrate set-op child plans to LogicalTree subtrees so
-    // kDerivedPlan is restricted to shared materialized CTEs (kCteScan).
+    // D.1/D.2 hook: OptimizeUnionAllOrdering accepts pre-built physical Plans
+    // from query/sql_engine.cpp; migrating setop_leaf off kDerivedPlan awaits
+    // passing raw LogicalTree subtrees across that signature.
     kid_nodes.push_back(normalize::MakeLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kDerivedPlan,
@@ -4787,12 +4788,103 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       Plan plan;
       Str sub_rel;
       std::unordered_map<Str, Col> inner_col_map;
+      std::shared_ptr<Table> raw_table;
+      std::shared_ptr<TableStatistics> raw_stats;
+      Exprs raw_inner_conjs;
+      double est_rows{0.0};
+    };
+    const auto rewrite_inner_cols =
+        [](const Expr& e, const std::unordered_map<Str, Col>& cmap) -> Expr {
+      auto walk = [&](auto& self, const Expr& cur) -> Expr {
+        if (!cur) {
+          return cur;
+        }
+        if (IsCol(cur)) {
+          if (const auto it = cmap.find(ColOf(cur).ToString());
+              it != cmap.end()) {
+            return ColumnValueExp(it->second);
+          }
+          return cur;
+        }
+        auto kids = ExpressionChildren(cur);
+        bool rchanged = false;
+        for (Expr& k : kids) {
+          Expr nk = self(self, k);
+          if (nk != k) {
+            k = std::move(nk);
+            rchanged = true;
+          }
+        }
+        return rchanged ? WithExpressionChildren(cur, std::move(kids)) : cur;
+      };
+      return walk(walk, e);
     };
     std::vector<PreparedDecorr> prepared;
     prepared.reserve(decorrs.size());
     for (size_t di = 0; di < decorrs.size(); ++di) {
       DecorrSpec& spec = decorrs[di];
       const Str sub_rel = "$sub_" + std::to_string(di);
+      // Single-base-table decorrelated subqueries without HAVING emit raw
+      // kScan (+ kSelection) subtrees directly in the same Memo instead of an
+      // opaque kDerivedPlan fence so apply_decorrelate and physical rules see
+      // the base table, indexes, and statistics directly.
+      if (spec.inner_having == nullptr && spec.from.size() == 1 &&
+          root_rels.size() + di + 1 < 63 && !rctx.tables.contains(sub_rel) &&
+          !rg::any_of(spec.inner_conjs, HasQuery) &&
+          !rg::any_of(spec.residual_conjs, HasQuery)) {
+        const Str& rel = spec.from[0];
+        const Str& phys = PhysName(spec.aliases, rel);
+        auto tbl_or = ctx.GetTable(phys);
+        auto st_or = tbl_or.HasValue()
+                         ? ctx.GetStats(phys)
+                         : StatusOr<std::shared_ptr<TableStatistics>>(
+                               tbl_or.GetStatus());
+        if (tbl_or.HasValue() && st_or.HasValue()) {
+          std::shared_ptr<Table> tbl = std::move(tbl_or).MoveValue();
+          std::shared_ptr<TableStatistics> st = std::move(st_or).MoveValue();
+          std::unordered_map<Str, Col> inner_col_map;
+          std::unordered_map<Str, Col> inner_only_col_map;
+          const Schema& tsc = tbl->GetSchema();
+          for (size_t ci = 0; ci < tsc.ColumnCount(); ++ci) {
+            const Str& cname = tsc.GetColumn(ci).Name().name;
+            const Col target(sub_rel, cname);
+            inner_col_map.emplace(Col(rel, cname).ToString(), target);
+            inner_col_map.emplace(Col(phys, cname).ToString(), target);
+            inner_only_col_map.emplace(Col(rel, cname).ToString(), target);
+            inner_only_col_map.emplace(Col(phys, cname).ToString(), target);
+            inner_only_col_map.emplace(Col("", cname).ToString(), target);
+          }
+          const bool all_keys_mapped =
+              rg::all_of(spec.inner_keys, [&](const Expr& ik) {
+                return IsCol(ik) &&
+                       inner_col_map.contains(ColOf(ik).ToString());
+              });
+          if (all_keys_mapped) {
+            Exprs rw_inner;
+            rw_inner.reserve(spec.inner_conjs.size());
+            for (const Expr& ic : spec.inner_conjs) {
+              rw_inner.push_back(rewrite_inner_cols(ic, inner_only_col_map));
+            }
+            double est = static_cast<double>(st->Rows());
+            if (!rw_inner.empty()) {
+              const Schema rel_sc = BuildRelSchema(tsc, sub_rel, true, nullptr);
+              est =
+                  static_cast<double>(st->Filter(rel_sc, And(rw_inner)).Rows());
+            }
+            prepared.push_back(PreparedDecorr{
+                .spec = std::move(spec),
+                .plan = nullptr,
+                .sub_rel = sub_rel,
+                .inner_col_map = std::move(inner_col_map),
+                .raw_table = std::move(tbl),
+                .raw_stats = std::move(st),
+                .raw_inner_conjs = std::move(rw_inner),
+                .est_rows = est,
+            });
+            continue;
+          }
+        }
+      }
       // Always qualify decorrelated subquery outputs under `$sub_N` so join
       // predicate qualifiers match `sub_g.relations` (enabling
       // push_semi_join_through_inner_join) and never collide with outer
@@ -4941,48 +5033,45 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           .plan = std::move(ip),
           .sub_rel = sub_rel,
           .inner_col_map = std::move(inner_col_map),
+          .raw_table = nullptr,
+          .raw_stats = nullptr,
+          .raw_inner_conjs = {},
+          .est_rows = 0.0,
       });
+      prepared.back().est_rows =
+          static_cast<double>(prepared.back().plan->EmitRowCount());
     }
     rg::stable_sort(prepared, [](const auto& a, const auto& b) {
-      return a.plan->EmitRowCount() < b.plan->EmitRowCount();
+      return a.est_rows < b.est_rows;
     });
-    const auto rewrite_inner_cols =
-        [](const Expr& e, const std::unordered_map<Str, Col>& cmap) -> Expr {
-      auto walk = [&](auto& self, const Expr& cur) -> Expr {
-        if (!cur) {
-          return cur;
-        }
-        if (IsCol(cur)) {
-          if (const auto it = cmap.find(ColOf(cur).ToString());
-              it != cmap.end()) {
-            return ColumnValueExp(it->second);
-          }
-          return cur;
-        }
-        auto kids = ExpressionChildren(cur);
-        bool rchanged = false;
-        for (Expr& k : kids) {
-          Expr nk = self(self, k);
-          if (nk != k) {
-            k = std::move(nk);
-            rchanged = true;
-          }
-        }
-        return rchanged ? WithExpressionChildren(cur, std::move(kids)) : cur;
-      };
-      return walk(walk, e);
-    };
     search_sc = in_sc;
     for (size_t pi = 0; pi < prepared.size(); ++pi) {
       auto& item = prepared[pi];
       if (!memo.RegisterAuxRelation(item.sub_rel)) {
         return Status::kNotImplemented;
       }
-      // Register `$sub_N`'s output schema (without PK/UNIQUE constraints,
-      // since an inner join inside the subquery may duplicate key values) so
-      // SafePlannerExpression / ExpressionCannotThrowForPlanner can verify
-      // semi-join predicates during exploration.
-      {
+      std::unique_ptr<normalize::LogicalNode> sub_node;
+      if (item.raw_table != nullptr) {
+        Schema rel_sc = BuildRelSchema(item.raw_table->GetSchema(),
+                                       item.sub_rel, true, nullptr);
+        *search_sc = *search_sc + rel_sc;
+        schemas.emplace(item.sub_rel, std::move(rel_sc));
+        rctx.tables.emplace(item.sub_rel, std::move(item.raw_table));
+        rctx.statistics.emplace(item.sub_rel, std::move(item.raw_stats));
+        sub_node = normalize::MakeLogicalNode(
+            LE{.operation = Op::kScan, .table = item.sub_rel}, {},
+            {item.sub_rel}, "decorr_sub:" + std::to_string(pi));
+        if (!item.raw_inner_conjs.empty()) {
+          sub_node = normalize::MakeUnaryLogicalNode(
+              LE{.operation = Op::kSelection,
+                 .predicate = And(item.raw_inner_conjs)},
+              std::move(sub_node), "decorr_sub_sel:" + std::to_string(pi));
+        }
+      } else {
+        // Register `$sub_N`'s output schema (without PK/UNIQUE constraints,
+        // since an inner join inside the subquery may duplicate key values) so
+        // SafePlannerExpression / ExpressionCannotThrowForPlanner can verify
+        // semi-join predicates during exploration.
         const Schema& psc = item.plan->GetSchema();
         std::vector<Column> scols;
         scols.reserve(psc.ColumnCount());
@@ -4994,12 +5083,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         Schema stripped("", std::move(scols));
         *search_sc = *search_sc + stripped;
         schemas.emplace(item.sub_rel, std::move(stripped));
+        sub_node = normalize::MakeLogicalNode(
+            LE{.operation = Op::kDerivedPlan, .derived_plan = item.plan}, {},
+            {item.sub_rel}, "decorr_sub:" + std::to_string(pi));
       }
-      // D.1/D.2 hook: once d-query-single emits raw inner LogicalTrees inside
-      // kApply, apply_decorrelate handles them directly without kDerivedPlan.
-      auto sub_node = normalize::MakeLogicalNode(
-          LE{.operation = Op::kDerivedPlan, .derived_plan = item.plan}, {},
-          {item.sub_rel}, "decorr_sub:" + std::to_string(pi));
       Exprs join_preds;
       Cols corr_cols;
       for (size_t ki = 0;
