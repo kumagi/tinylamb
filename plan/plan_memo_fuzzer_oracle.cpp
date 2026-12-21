@@ -33,8 +33,9 @@ std::string PredText(const std::optional<Expression>& p) {
   return (!p.has_value() || !(*p)) ? "<null>" : (*p)->ToString();
 }
 
-bool MasksPartition(uint64_t parent, uint64_t l, uint64_t r) {
-  return l != 0 && r != 0 && (l & r) == 0 && (l | r) == parent;
+bool BitsPartition(const plan_ir::RelBitSet& parent,
+                   const plan_ir::RelBitSet& l, const plan_ir::RelBitSet& r) {
+  return !l.Empty() && !r.Empty() && l.Disjoint(r) && l.Union(r) == parent;
 }
 
 void FillRandomGraph(std::mt19937& rng, int min_r, int max_r, int max_c,
@@ -186,8 +187,8 @@ std::string CheckMemoInvariants(const cascades::Memo& memo,
     if (!memo.ContainsRelation(g.relations)) {
       return gid + " references relations outside the join graph";
     }
-    if (g.relation_mask != memo.RelationMask(g.relations)) {
-      return gid + " mask mismatch";
+    if (g.rel_bits != memo.RelBits(g.relations)) {
+      return gid + " rel_bits mismatch";
     }
     std::unordered_set<std::string> fps;
     for (const LE& e : g.expressions) {
@@ -222,17 +223,18 @@ std::string CheckMemoInvariants(const cascades::Memo& memo,
           }
           const auto& lg = memo.Get(e.children[0]);
           const auto& rg = memo.Get(e.children[1]);
-          const uint64_t l = lg.relation_mask, r = rg.relation_mask;
+          const plan_ir::RelBitSet& l = lg.rel_bits;
+          const plan_ir::RelBitSet& r = rg.rel_bits;
           if (semi) {
-            if (l == 0 || r == 0) {
-              return tag + " has an empty " + (l == 0 ? "left" : "right") +
+            if (l.Empty() || r.Empty()) {
+              return tag + " has an empty " + (l.Empty() ? "left" : "right") +
                      " relation set";
             }
-            if (l == g.relation_mask ? (l & r) != 0
-                                     : !MasksPartition(g.relation_mask, l, r)) {
+            if (l == g.rel_bits ? l.Intersects(r)
+                                : !BitsPartition(g.rel_bits, l, r)) {
               return tag + " does not match parent relation set";
             }
-          } else if (!MasksPartition(g.relation_mask, l, r)) {
+          } else if (!BitsPartition(g.rel_bits, l, r)) {
             return tag + " does not partition the parent relation set";
           } else if (check_conjunct_attachment && e.operation == Op::kJoin) {
             const std::string want = PredText(memo.JoinConditionFor(lg, rg));
@@ -249,7 +251,7 @@ std::string CheckMemoInvariants(const cascades::Memo& memo,
         }
         default:
           if (e.children.size() == 1 &&
-              memo.Get(e.children[0]).relation_mask != g.relation_mask) {
+              memo.Get(e.children[0]).rel_bits != g.rel_bits) {
             return "unary operator in " + gid + " changes the relation set";
           }
           break;
@@ -384,11 +386,11 @@ GeneratedComplexMemo GenerateComplexMemo(std::mt19937& rng,
         case 2:
           push("aggregation",
                {.operation = Op::kAggregation,
-                .target_list = {NamedExpression(c0),
-                                NamedExpression("cnt",
-                                                AggregateExpressionExp(
-                                                    AggregationType::kCount,
-                                                    ColumnValueExp(c1)))},
+                .target_list = {
+                    NamedExpression(c0),
+                    NamedExpression(
+                        "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp(c1)))},
                 .grouping_sets = {ColumnValueExp(c0)}});
           break;
         case 3:

@@ -1857,11 +1857,14 @@ TEST_F(OptimizerTest, BytesColumnSelfPredicateAndCutConnectedHyperedge) {
       hyper_memo.TryBuild({"a", "b", "c"}, {{three_rel, {"a", "b", "c"}}})
           .HasValue());
 
-  EXPECT_FALSE(hyper_memo.CutConnected(0b001ULL, 0b011ULL));
-  EXPECT_TRUE(hyper_memo.CutConnected(0b001ULL, 0b111ULL));
-  EXPECT_EQ(hyper_memo.NeighborBits(0b001ULL, 0b011ULL), 0ULL);
-  EXPECT_FALSE(hyper_memo.InducedSubgraphConnected(0b011ULL));
-  EXPECT_TRUE(hyper_memo.InducedSubgraphConnected(0b111ULL));
+  const auto a = hyper_memo.RelBits({"a"});
+  const auto ab = hyper_memo.RelBits({"a", "b"});
+  const auto abc = hyper_memo.RelBits({"a", "b", "c"});
+  EXPECT_FALSE(hyper_memo.CutConnected(a, ab));
+  EXPECT_TRUE(hyper_memo.CutConnected(a, abc));
+  EXPECT_TRUE(hyper_memo.NeighborBits(a, ab).Empty());
+  EXPECT_FALSE(hyper_memo.InducedSubgraphConnected(ab));
+  EXPECT_TRUE(hyper_memo.InducedSubgraphConnected(abc));
   EXPECT_FALSE(hyper_memo.HasBinarySpanningGraph());
 }
 

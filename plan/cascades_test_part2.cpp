@@ -2124,8 +2124,6 @@ TEST(CascadesTest, MemoColumnRegistryRelBitSetLiftAndInMemoJe) {
   ASSERT_NE(root, kInvalidGroup);
   EXPECT_EQ(memo.Get(root).rel_bits.PopCount(), 100U);
   EXPECT_TRUE(memo.Get(root).rel_bits.Test(99));
-  EXPECT_EQ(memo.Get(root).relation_mask, 0ULL);
-  EXPECT_FALSE(memo.TryRelationMask(rels).HasValue());
   EXPECT_TRUE(memo.JoinGraphConnected());
   EXPECT_TRUE(memo.HasBinarySpanningGraph());
   EXPECT_TRUE(memo.RegisterAuxRelation("$sub_extra_64"));
@@ -2874,7 +2872,7 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
     ASSERT_TRUE(m.TryBuild(rels, {{eq68, {"h68", "h69"}}}).HasValue());
     const plan_ir::RelBitSet b68_69 = m.RelBits({"h68", "h69"});
     EXPECT_EQ(m.ConjunctsWithin(b68_69).size(), 1U);
-    EXPECT_TRUE(m.ConjunctsWithin(uint64_t{0}).empty());
+    EXPECT_TRUE(m.ConjunctsWithin(plan_ir::RelBitSet{}).empty());
   }
 
   // 4. ValidateSubsetSchemaCompatible fails closed on missing ref, empty
@@ -3045,6 +3043,154 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
 
   // 12. JoinKind::kNullAwareAnti code is 3 (distinct from kAnti / 1).
   EXPECT_EQ(static_cast<uint8_t>(JoinKind::kNullAwareAnti), uint8_t{3});
+
+  // 6. Sorted FD ColumnId vectors keep FunctionalDependency::operator== stable.
+  {
+    Memo m;
+    const Schema s(
+        "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+              Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+    m.SetTableSchemas({{"t", s}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId ga = m.EnsureDerivedGroup({"t"}, "fd_eq");
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             ga,
+             LogicalExpression{
+                 .operation = LogicalOperator::kAggregation,
+                 .children = {gt},
+                 .target_list = {NamedExpression("a", ColumnValueExp("t.a")),
+                                 NamedExpression("b", ColumnValueExp("t.b")),
+                                 NamedExpression("c", ColumnValueExp("t.c")),
+                                 NamedExpression("d", ColumnValueExp("t.d"))},
+                 .grouping_sets = {ColumnValueExp("t.a"),
+                                   ColumnValueExp("t.b")}})
+            .HasValue());
+    m.EnsureLogicalProperties(ga);
+    const auto& fds = m.Get(ga).logical_properties.functional_dependencies;
+    ASSERT_FALSE(fds.empty());
+    for (const auto& fd : fds) {
+      EXPECT_TRUE(std::ranges::is_sorted(fd.determinant_ids));
+      EXPECT_TRUE(std::ranges::is_sorted(fd.dependent_ids));
+    }
+    const auto ver_before = m.Get(ga).logical_properties.version;
+    m.Get(ga).logical_properties_stale = true;
+    m.EnsureLogicalProperties(ga);
+    EXPECT_EQ(m.Get(ga).logical_properties.version, ver_before);
+  }
+
+  // 10. Explore / join_enumerated_ canonicalize merged-away GroupIds.
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId g1 = m.EnsureDerivedGroup({"a", "b"}, "exp_canon_1");
+    const GroupId g2 = m.EnsureDerivedGroup({"a", "b"}, "exp_canon_2");
+    ASSERT_TRUE(m.TryAddExpression(g1, m.NewJoin(ga, gb)).HasValue());
+    ASSERT_TRUE(m.TryAddExpression(g2, m.NewJoin(gb, ga)).HasValue());
+    const GroupId merged = m.MergeGroups(g1, g2);
+    EXPECT_TRUE(m.ClaimJoinEnumeration(g2));
+    EXPECT_TRUE(m.JoinEnumerationClaimed(g1));
+    EXPECT_TRUE(m.JoinEnumerationClaimed(g2));
+    EXPECT_TRUE(m.JoinEnumerationClaimed(merged));
+
+    SearchEngine se(std::move(m), RuleSet::Default());
+    se.Explore(g2);
+    EXPECT_TRUE(se.GetMemo().JoinEnumerationClaimed(merged));
+    EXPECT_EQ(se.GetMemo().FindGroup(g2), merged);
+  }
+
+  // 13. EmitJoinTreeForTest preserves non-inner ON predicates and encodes
+  // kNullAwareAnti (3), kMark, and kSingle without dropping them.
+  {
+    auto eq_cols = [](std::string_view l, std::string_view r) {
+      return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                                 ColumnValueExp(r));
+    };
+    const Expression on_left = eq_cols("a.k", "b.k");
+    const Expression on_na = eq_cols("a.k", "c.k");
+    const Expression on_mark = eq_cols("a.x", "b.x");
+    const Expression on_single = eq_cols("a.y", "c.y");
+    const std::vector<Expression> preds{on_left, on_na, on_mark, on_single};
+    const std::vector<std::string> rels{"a", "b", "c"};
+    const auto b0 = plan_ir::RelBitSet::Single(0);
+    const auto b1 = plan_ir::RelBitSet::Single(1);
+    const auto b2 = plan_ir::RelBitSet::Single(2);
+    const std::vector<join_order::CdcEdge> edges{
+        {.pred_id = 0,
+         .kind = JoinKind::kLeftOuter,
+         .left = b0,
+         .right = b1,
+         .ses = b0.Union(b1)},
+        {.pred_id = 1,
+         .kind = JoinKind::kNullAwareAnti,
+         .left = b0,
+         .right = b2,
+         .ses = b0.Union(b2)},
+        {.pred_id = 2,
+         .kind = JoinKind::kMark,
+         .left = b0,
+         .right = b1,
+         .ses = b0.Union(b1)},
+        {.pred_id = 3,
+         .kind = JoinKind::kSingle,
+         .left = b0,
+         .right = b2,
+         .ses = b0.Union(b2)},
+    };
+    auto mk_leaf = [](size_t idx) {
+      auto n = std::make_shared<join_order::RelDpJoinNode>();
+      n->rels = plan_ir::RelBitSet::Single(idx);
+      return n;
+    };
+    auto mk_join = [](auto l, auto r, JoinKind k) {
+      auto n = std::make_shared<join_order::RelDpJoinNode>();
+      n->rels = l->rels.Union(r->rels);
+      n->left = std::move(l);
+      n->right = std::move(r);
+      n->kind = k;
+      return n;
+    };
+    Memo m;
+    (void)m.Build(rels);
+    const GroupId g_ab_left = m.EnsureDerivedGroup({"a", "b"}, "emit_left");
+    const GroupId g_abc_na = m.EnsureDerivedGroup(rels, "emit_na");
+    const GroupId g_ab_mark = m.EnsureDerivedGroup({"a", "b"}, "emit_mark");
+    const GroupId g_ac_single = m.EnsureDerivedGroup({"a", "c"}, "emit_single");
+    EmitJoinTreeForTest(m, g_ab_left, rels,
+                        mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kLeftOuter),
+                        &edges, &preds);
+    EmitJoinTreeForTest(
+        m, g_abc_na, rels,
+        mk_join(mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kLeftOuter),
+                mk_leaf(2), JoinKind::kNullAwareAnti),
+        &edges, &preds);
+    EmitJoinTreeForTest(m, g_ab_mark, rels,
+                        mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kMark),
+                        &edges, &preds);
+    EmitJoinTreeForTest(m, g_ac_single, rels,
+                        mk_join(mk_leaf(0), mk_leaf(2), JoinKind::kSingle),
+                        &edges, &preds);
+    auto has_expr = [&](GroupId gid, LogicalOperator op, uint8_t jt,
+                        const Expression& want_on) {
+      for (const LogicalExpression& e : m.Get(gid).expressions) {
+        if (e.operation == op && e.join_type == jt && e.predicate &&
+            (*e.predicate)->ToString() == want_on->ToString()) {
+          return true;
+        }
+      }
+      return false;
+    };
+    EXPECT_TRUE(has_expr(g_ab_left, LogicalOperator::kOuterJoin, 0, on_left));
+    EXPECT_TRUE(has_expr(g_abc_na, LogicalOperator::kAntiJoin,
+                         static_cast<uint8_t>(JoinKind::kNullAwareAnti),
+                         on_na));
+    EXPECT_TRUE(has_expr(g_ab_mark, LogicalOperator::kJoin,
+                         static_cast<uint8_t>(JoinKind::kMark), on_mark));
+    EXPECT_TRUE(has_expr(g_ac_single, LogicalOperator::kJoin,
+                         static_cast<uint8_t>(JoinKind::kSingle), on_single));
+  }
 }
 
 }  // namespace tinylamb::cascades

@@ -159,7 +159,6 @@ struct TypedEquivalenceClass {
   bool is_unsigned{false};
   uint8_t collation{0};
   uint8_t numeric_scale{Column::kUnspecifiedNumericScale};
-  bool observed_float_zero_unsafe{false};
 
   bool operator==(const TypedEquivalenceClass&) const = default;
 };
@@ -233,10 +232,6 @@ struct Group {
   uint64_t filter_version{0};
   // Full arbitrary-width relation bitset (canonical, supports N > 63).
   plan_ir::RelBitSet rel_bits{};
-  // Compat 64-bit mirror: exact iff all relation indices are < 64, else 0.
-  // Retained strictly for untouched external callers (e.g.
-  // plan_memo_fuzzer_oracle.cpp, cascades_test_part{1,4}.cpp).
-  uint64_t relation_mask{0};
   std::string tag{};
   bool sample_barrier{false};
   bool branch_local{false};
@@ -257,21 +252,6 @@ struct Group {
 struct ConjunctInfo {
   Expression conjunct;
   std::vector<std::string> relations;
-};
-
-// DPhyp (Moerkotte & Neumann 2008) hyperedge and conflict-rule (TES/SES)
-// primitives for connected subgraph-complement pair enumeration.
-struct HyperEdge {
-  uint64_t left{0};
-  uint64_t right{0};
-  [[nodiscard]] uint64_t Full() const noexcept { return left | right; }
-};
-
-struct ConflictRule {
-  // If a join's combined subset intersects `from`, then `to` must be completely
-  // contained within that join's combined subset (Moerkotte-Neumann CD-C).
-  uint64_t from{0};
-  uint64_t to{0};
 };
 
 class Memo {
@@ -348,12 +328,6 @@ class Memo {
       const plan_ir::RelBitSet& within_bits) const;
   [[nodiscard]] plan_ir::RelBitSet NeighborBits(
       const plan_ir::RelBitSet& subset, const plan_ir::RelBitSet& within) const;
-  // Compat 64-bit wrappers retained strictly for untouched external callers
-  // (optimizer_test_part2.cpp, cascades_test_part{1,4}.cpp).
-  [[nodiscard]] bool CutConnected(uint64_t left_mask,
-                                  uint64_t within_mask) const;
-  [[nodiscard]] uint64_t NeighborBits(uint64_t subset, uint64_t within) const;
-  [[nodiscard]] bool InducedSubgraphConnected(uint64_t within) const;
   bool ClaimJoinEnumeration(GroupId group);
   [[nodiscard]] bool JoinEnumerationClaimed(GroupId group) const {
     group = FindGroup(group);
@@ -380,24 +354,13 @@ class Memo {
       const std::vector<std::string>& relations) const;
   [[nodiscard]] plan_ir::RelBitSet RelBits(
       const std::vector<std::string>& relations) const;
-  [[nodiscard]] StatusOr<uint64_t> TryRelationMask(
-      const std::vector<std::string>& relations) const;
-  [[nodiscard]] uint64_t RelationMask(
-      const std::vector<std::string>& relations) const;
   [[nodiscard]] bool ContainsRelation(
       const std::vector<std::string>& relations) const;
 
   std::vector<GroupId> DrainTouchedGroups();
   std::vector<GroupId> DrainInvalidatedGroups();
   void SetGroupCap(size_t cap) noexcept { max_memo_groups_ = cap; }
-  [[nodiscard]] size_t GroupCap() const noexcept { return max_memo_groups_; }
   void SetTotalExpressionCap(size_t cap) noexcept { max_memo_exprs_ = cap; }
-  [[nodiscard]] size_t TotalExpressionCap() const noexcept {
-    return max_memo_exprs_;
-  }
-  [[nodiscard]] size_t TotalExpressionCount() const noexcept {
-    return total_expressions_;
-  }
   [[nodiscard]] bool LimitReached() const noexcept { return limit_reached_; }
   [[nodiscard]] bool SearchIncomplete() const noexcept {
     return degraded_ || join_enumeration_degraded_ || limit_reached_;
@@ -465,12 +428,6 @@ class Memo {
       size_t max_pairs = join_order::DpHypOptions::kDefaultMaxPairs,
       const std::vector<join_order::CdcEdge>* cdc_edges = nullptr) const;
 
-  [[nodiscard]] const std::vector<plan_ir::RelBitSet>& ConjunctBits() const {
-    return conjunct_bits_;
-  }
-  [[nodiscard]] const std::vector<uint64_t>& ConjunctMasks() const {
-    return conjunct_masks_;
-  }
   [[nodiscard]] std::vector<Expression> ConjunctsWithin(
       const plan_ir::RelBitSet& rel_bits) const {
     std::vector<Expression> out;
@@ -485,27 +442,6 @@ class Memo {
       }
     }
     return out;
-  }
-  [[nodiscard]] std::vector<Expression> ConjunctsWithin(
-      uint64_t relation_mask) const {
-    std::vector<Expression> out;
-    for (size_t i = 0; i < conjuncts_.size() && i < conjunct_masks_.size();
-         ++i) {
-      if (i < conjunct_root_only_.size() && conjunct_root_only_[i] != 0U) {
-        continue;
-      }
-      const uint64_t m = conjunct_masks_[i];
-      if (m != 0 && (m & ~relation_mask) == 0 && conjuncts_[i]) {
-        out.push_back(conjuncts_[i]);
-      }
-    }
-    return out;
-  }
-  void SetConflictRules(std::vector<ConflictRule> rules) {
-    conflict_rules_ = std::move(rules);
-  }
-  [[nodiscard]] const std::vector<ConflictRule>& ConflictRules() const {
-    return conflict_rules_;
   }
   void Dump(std::ostream& out) const;
   [[nodiscard]] Expression ScanFilterFor(const Group& group) const;
@@ -552,7 +488,7 @@ class Memo {
   std::deque<Group> groups_;
   std::vector<GroupId> group_parent_;
   std::vector<std::vector<GroupId>> use_list_;
-  FlatHashMap<ExprKey, std::pair<GroupId, size_t>, ExprKeyHash> expr_table_;
+  std::unordered_set<ExprKey, ExprKeyHash> expr_table_;
   FlatHashMap<ExprKey, GroupId, ExprKeyHash> global_congruence_;
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
@@ -561,9 +497,7 @@ class Memo {
   plan_ir::RelBitSet aux_relation_bits_;
   std::vector<Expression> conjuncts_;
   std::vector<plan_ir::RelBitSet> conjunct_bits_;
-  std::vector<uint64_t> conjunct_masks_;
   std::vector<uint8_t> conjunct_root_only_;
-  std::vector<ConflictRule> conflict_rules_;
   std::vector<GroupId> touched_groups_;
   std::vector<GroupId> invalidated_groups_;
   std::unordered_map<std::string, Schema> table_schemas_;
@@ -1112,14 +1046,11 @@ class SearchEngine {
   size_t rule_failure_count_{0};
 };
 
-// Enumerate connected (S1, S2) bipartitions of `full = (1ULL << n) - 1` (for
-// 2 <= n <= 63) connected by at least one hyperedge and satisfying all
-// conflict rules. Invokes `on_pair(s1, s2)` up to `max_pairs`; returns false
-// if truncated by `max_pairs`.
-bool EnumerateHypergraphPairs(
-    size_t n, const std::vector<HyperEdge>& edges,
-    const std::vector<ConflictRule>& conflict_rules, size_t max_pairs,
-    const std::function<bool(uint64_t, uint64_t)>& on_pair);
+void EmitJoinTreeForTest(
+    Memo& memo, GroupId root_group, const std::vector<std::string>& rels,
+    const std::shared_ptr<join_order::RelDpJoinNode>& root_node,
+    const std::vector<join_order::CdcEdge>* cdc_edges = nullptr,
+    const std::vector<Expression>* cdc_preds = nullptr);
 
 bool IsStrictOnRelations(const Expression& expr,
                          const std::vector<std::string>& relations);

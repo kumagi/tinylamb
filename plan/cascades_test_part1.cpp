@@ -379,7 +379,7 @@ TEST(CascadesTest, LargeJoinSeedUsesFilteredRowsAndPreservesConnectivity) {
   EXPECT_EQ(memo.Get(join.children[0]).relations,
             std::vector<std::string>{"t16"});
   EXPECT_TRUE(
-      memo.InducedSubgraphConnected(memo.Get(join.children[1]).relation_mask));
+      memo.InducedSubgraphConnected(memo.Get(join.children[1]).rel_bits));
 }
 
 TEST(CascadesTest, DefaultRulesEnumerateEquivalentJoinTreesInMemo) {
@@ -1315,21 +1315,21 @@ TEST(CascadesTest, JoinEnumerationKeepsChainSplitsConnected) {
   bool saw_disconnected = false;
   bool saw_a_on_left = false;
   bool saw_a_on_right = false;
-  const uint64_t a_mask = search.GetMemo().RelationMask({"a"});
+  const plan_ir::RelBitSet a_bits = search.GetMemo().RelBits({"a"});
   for (const LogicalExpression& expression :
        search.GetMemo().Get(root).expressions) {
     if (expression.operation != LogicalOperator::kJoin ||
         expression.children.size() != 2) {
       continue;
     }
-    const uint64_t left =
-        search.GetMemo().Get(expression.children[0]).relation_mask;
-    const uint64_t right =
-        search.GetMemo().Get(expression.children[1]).relation_mask;
-    if ((left & a_mask) != 0) {
+    const plan_ir::RelBitSet& left =
+        search.GetMemo().Get(expression.children[0]).rel_bits;
+    const plan_ir::RelBitSet& right =
+        search.GetMemo().Get(expression.children[1]).rel_bits;
+    if (left.Intersects(a_bits)) {
       saw_a_on_left = true;
     }
-    if ((right & a_mask) != 0) {
+    if (right.Intersects(a_bits)) {
       saw_a_on_right = true;
     }
     if (!search.GetMemo().InducedSubgraphConnected(left) ||

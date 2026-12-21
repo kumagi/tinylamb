@@ -732,8 +732,7 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       }
       if (ex.type != merged.type || ex.is_unsigned != merged.is_unsigned ||
           ex.collation != merged.collation ||
-          ex.numeric_scale != merged.numeric_scale ||
-          ex.observed_float_zero_unsafe || merged.observed_float_zero_unsafe) {
+          ex.numeric_scale != merged.numeric_scale) {
         return;
       }
       for (const std::string& c : ex.columns) {

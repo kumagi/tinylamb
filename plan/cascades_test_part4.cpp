@@ -2931,7 +2931,7 @@ TEST(CascadesTest,
 
     search.Explore(root);
 
-    const uint64_t a_mask = search.GetMemo().RelationMask({"a"});
+    const plan_ir::RelBitSet a_bits = search.GetMemo().RelBits({"a"});
     bool saw_a_on_left = false;
     bool saw_a_on_right = false;
     for (const LogicalExpression& expr :
@@ -2940,12 +2940,10 @@ TEST(CascadesTest,
           expr.children.size() != 2) {
         continue;
       }
-      if ((search.GetMemo().Get(expr.children[0]).relation_mask & a_mask) !=
-          0) {
+      if (search.GetMemo().Get(expr.children[0]).rel_bits.Intersects(a_bits)) {
         saw_a_on_left = true;
       }
-      if ((search.GetMemo().Get(expr.children[1]).relation_mask & a_mask) !=
-          0) {
+      if (search.GetMemo().Get(expr.children[1]).rel_bits.Intersects(a_bits)) {
         saw_a_on_right = true;
       }
     }
@@ -3151,11 +3149,14 @@ TEST(CascadesTest, DphypEnumeratesTwentyTableChainAndStarWithoutCrossProducts) {
     for (const LogicalExpression& expr : explored.Get(root).expressions) {
       ASSERT_EQ(expr.operation, LogicalOperator::kJoin);
       ASSERT_EQ(expr.children.size(), 2U);
-      const uint64_t left_mask = explored.Get(expr.children[0]).relation_mask;
-      const uint64_t right_mask = explored.Get(expr.children[1]).relation_mask;
-      EXPECT_TRUE(explored.InducedSubgraphConnected(left_mask));
-      EXPECT_TRUE(explored.InducedSubgraphConnected(right_mask));
-      EXPECT_TRUE(explored.CutConnected(left_mask, left_mask | right_mask));
+      const plan_ir::RelBitSet& left_bits =
+          explored.Get(expr.children[0]).rel_bits;
+      const plan_ir::RelBitSet& right_bits =
+          explored.Get(expr.children[1]).rel_bits;
+      EXPECT_TRUE(explored.InducedSubgraphConnected(left_bits));
+      EXPECT_TRUE(explored.InducedSubgraphConnected(right_bits));
+      EXPECT_TRUE(
+          explored.CutConnected(left_bits, left_bits.Union(right_bits)));
     }
   };
 
@@ -4217,64 +4218,6 @@ TEST(CascadesTest, DpHypSolverStarChainRehashAndDisconnectedGoo) {
                disc_res.root->right->rels == 6ULL) ||
               (disc_res.root->left->rels == 6ULL &&
                disc_res.root->right->rels == 1ULL));
-}
-
-TEST(CascadesTest, EnumerateHypergraphPairsTreeCyclicCapAndDeadline) {
-  auto make_star = [](size_t n, bool add_cycle) {
-    std::vector<HyperEdge> edges;
-    for (size_t i = 1; i < n; ++i) {
-      edges.push_back({.left = 1ULL, .right = 1ULL << i});
-    }
-    if (add_cycle && n >= 3) {
-      edges.push_back({.left = 1ULL << 1, .right = 1ULL << 2});
-    }
-    return edges;
-  };
-
-  size_t tree_pairs = 0;
-  const bool tree_ok = EnumerateHypergraphPairs(
-      25, make_star(25, false), {}, 100, [&](uint64_t s1, uint64_t s2) {
-        EXPECT_NE(s1 & 1ULL, 0ULL);
-        EXPECT_EQ(s1 | s2, (1ULL << 25) - 1);
-        EXPECT_EQ(s1 & s2, 0ULL);
-        ++tree_pairs;
-        return true;
-      });
-  EXPECT_TRUE(tree_ok);
-  EXPECT_EQ(tree_pairs, 24U);
-
-  for (const size_t n : {size_t{21}, size_t{25}}) {
-    size_t count = 0;
-    const bool complete = EnumerateHypergraphPairs(n, make_star(n, true), {},
-                                                   64, [&](uint64_t, uint64_t) {
-                                                     ++count;
-                                                     return true;
-                                                   });
-    EXPECT_FALSE(complete) << n;
-    EXPECT_LE(count, 64U) << n;
-  }
-
-  {
-    const ScopedStatementDeadline expired(/*deadline_ns=*/1);
-    size_t count = 0;
-    EXPECT_FALSE(EnumerateHypergraphPairs(4, make_star(4, false), {}, 64,
-                                          [&](uint64_t, uint64_t) {
-                                            ++count;
-                                            return true;
-                                          }));
-    EXPECT_EQ(count, 0U);
-  }
-  {
-    std::atomic<bool> cancelled{true};
-    const ScopedStatementDeadline guard(0, &cancelled);
-    size_t count = 0;
-    EXPECT_FALSE(EnumerateHypergraphPairs(4, make_star(4, true), {}, 64,
-                                          [&](uint64_t, uint64_t) {
-                                            ++count;
-                                            return true;
-                                          }));
-    EXPECT_EQ(count, 0U);
-  }
 }
 
 TEST(CascadesTest, EquijoinSelectivityNaNAndAuxRelAndTryAddGuards) {

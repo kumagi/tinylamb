@@ -110,16 +110,6 @@ const Column* FindCol(const Memo& m, const std::string& rel,
 bool HasExactBits(const Group& g) {
   return !g.rel_bits.Empty() && g.rel_bits.PopCount() == g.relations.size();
 }
-uint64_t ToCompatMask64(const plan_ir::RelBitSet& bs) {
-  if (bs.Empty()) {
-    return 0;
-  }
-  const auto max_bit = bs.MaxBit();
-  if (!max_bit.has_value() || *max_bit >= 64) {
-    return 0;
-  }
-  return join_order::detail::RelBitSetToMask64(bs);
-}
 bool ChildrenPartitionGroup(const Group& l, const Group& r, const Group& tgt) {
   if (HasExactBits(l) && HasExactBits(r) && HasExactBits(tgt)) {
     return l.rel_bits.Disjoint(r.rel_bits) &&
@@ -1527,11 +1517,9 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
   }
   conjuncts_.clear();
   conjunct_bits_.clear();
-  conjunct_masks_.clear();
   conjunct_root_only_.clear();
   conjuncts_.reserve(conjuncts.size());
   conjunct_bits_.reserve(conjuncts.size());
-  conjunct_masks_.reserve(conjuncts.size());
   conjunct_root_only_.reserve(conjuncts.size());
   for (const ConjunctInfo& info : conjuncts) {
     plan_ir::RelBitSet bits;
@@ -1544,7 +1532,6 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
         outside = true;
       }
     }
-    conjunct_masks_.push_back(ToCompatMask64(bits));
     conjunct_bits_.push_back(std::move(bits));
     conjunct_root_only_.push_back(outside ? 1 : 0);
     conjuncts_.push_back(info.conjunct);
@@ -1595,8 +1582,7 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
           }
           e.predicate = ref ? OptExpr(ref) : std::nullopt;
           const std::string new_fp = CanonicalExprFingerprint(e);
-          expr_table_.try_emplace(MakeGroupExprKey(g.id, new_fp),
-                                  std::pair<GroupId, size_t>{g.id, ei});
+          expr_table_.emplace(MakeGroupExprKey(g.id, new_fp));
           global_congruence_.try_emplace(MakeCongruenceKey(g, new_fp), g.id);
           changed = true;
         }
@@ -1630,29 +1616,6 @@ plan_ir::RelBitSet Memo::RelBits(const StrVec& relations) const {
   if (!m.HasValue()) {
     LOG(WARN) << "Memo::RelBits: " << m.GetStatus().GetMessage();
     return {};
-  }
-  return m.Value();
-}
-StatusOr<uint64_t> Memo::TryRelationMask(const StrVec& relations) const {
-  uint64_t mask = 0;
-  for (const std::string& r : relations) {
-    const auto it = relation_index_.find(r);
-    if (it == relation_index_.end()) {
-      return StatusError(StatusCode::kNotExists,
-                         "relation outside the join graph: " + r);
-    }
-    if (it->second >= 64) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "relation index exceeds 64-bit compat mask: " + r);
-    }
-    mask |= uint64_t{1} << it->second;
-  }
-  return mask;
-}
-uint64_t Memo::RelationMask(const StrVec& relations) const {
-  const auto m = TryRelationMask(relations);
-  if (!m.HasValue()) {
-    return 0;
   }
   return m.Value();
 }
@@ -1749,10 +1712,6 @@ bool Memo::CutConnected(const plan_ir::RelBitSet& left_bits,
   }
   return false;
 }
-bool Memo::CutConnected(uint64_t left_mask, uint64_t within) const {
-  return CutConnected(join_order::detail::Mask64ToRelBitSet(left_mask),
-                      join_order::detail::Mask64ToRelBitSet(within));
-}
 bool Memo::JoinGraphConnected() const {
   plan_ir::RelBitSet all;
   for (const auto& [rel, idx] : relation_index_) {
@@ -1820,11 +1779,6 @@ plan_ir::RelBitSet Memo::NeighborBits(const plan_ir::RelBitSet& subset,
   }
   return nb;
 }
-uint64_t Memo::NeighborBits(uint64_t subset, uint64_t within) const {
-  return join_order::detail::RelBitSetToMask64(
-      NeighborBits(join_order::detail::Mask64ToRelBitSet(subset),
-                   join_order::detail::Mask64ToRelBitSet(within)));
-}
 bool Memo::InducedSubgraphConnected(const plan_ir::RelBitSet& within) const {
   const size_t cnt = within.PopCount();
   if (cnt <= 1) {
@@ -1837,10 +1791,6 @@ bool Memo::InducedSubgraphConnected(const plan_ir::RelBitSet& within) const {
     seen = seen.Union(frontier);
   }
   return seen == within;
-}
-bool Memo::InducedSubgraphConnected(uint64_t within) const {
-  return InducedSubgraphConnected(
-      join_order::detail::Mask64ToRelBitSet(within));
 }
 bool Memo::ClaimJoinEnumeration(GroupId g) {
   if (g >= groups_.size()) {
@@ -2020,8 +1970,7 @@ void Memo::RewriteGroupExpressionsForMerge(
       }
       continue;
     }
-    const size_t idx = pg.expressions.size();
-    expr_table_.emplace(ek, std::pair<GroupId, size_t>{p, idx});
+    expr_table_.emplace(ek);
     RecordUse(p, e.children);
     const ExprKey ck = MakeCongruenceKey(pg, fp);
     auto [cit, ins] = global_congruence_.emplace(ck, p);
@@ -2147,8 +2096,7 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
         }
         continue;
       }
-      const size_t new_idx = kg.expressions.size();
-      expr_table_.emplace(ek, std::pair<GroupId, size_t>{keep, new_idx});
+      expr_table_.emplace(ek);
       RecordUse(keep, oe.children);
       const ExprKey ck = MakeCongruenceKey(kg, fp);
       auto [cit, ins] = global_congruence_.emplace(ck, keep);
@@ -2215,14 +2163,11 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
                        "memo limit or deadline exceeded");
   }
   ASSIGN_OR_RETURN(plan_ir::RelBitSet, bits, TryRelBits(rels));
-  const uint64_t compat_mask = ToCompatMask64(bits);
   const GroupId id = groups_.size();
   EnsureGroupSlot(id);
   groups_by_key_.emplace(key, id);
-  groups_.push_back(Group{.id = id,
-                          .relations = rels,
-                          .rel_bits = std::move(bits),
-                          .relation_mask = compat_mask});
+  groups_.push_back(
+      Group{.id = id, .relations = rels, .rel_bits = std::move(bits)});
   if (rels.size() == 1) {
     groups_.back().filter = ScanFilterFor(groups_.back());
     ASSIGN_OR_RETURN(bool, added,
@@ -2277,14 +2222,12 @@ GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
     return kInvalidGroup;
   }
   plan_ir::RelBitSet bits = RelBits(norm);
-  const uint64_t compat_mask = ToCompatMask64(bits);
   const GroupId id = groups_.size();
   EnsureGroupSlot(id);
   groups_by_key_.emplace(std::move(key), id);
   groups_.push_back(Group{.id = id,
                           .relations = norm,
                           .rel_bits = std::move(bits),
-                          .relation_mask = compat_mask,
                           .tag = std::string(tag)});
   return id;
 }
@@ -2489,8 +2432,7 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     tgt.logical_properties_stale = true;
   }
   RecordUse(group, expr.children);
-  const size_t new_idx = tgt.expressions.size();
-  expr_table_.emplace(ek, std::pair<GroupId, size_t>{group, new_idx});
+  expr_table_.emplace(ek);
   global_congruence_.try_emplace(MakeCongruenceKey(tgt, fp), group);
   tgt.expressions.PushBack(std::move(expr));
   ++total_expressions_;
@@ -4030,237 +3972,13 @@ const RuleSet& RuleSet::Default() {
   return rules;
 }
 
-bool EnumerateHypergraphPairs(
-    size_t n, const std::vector<HyperEdge>& edges,
-    const std::vector<ConflictRule>& conflict_rules, size_t max_pairs,
-    const std::function<bool(uint64_t, uint64_t)>& on_pair) {
-  if (n < 2 || n >= 64) {
-    return true;
-  }
-  const uint64_t full = (uint64_t{1} << n) - 1;
-  std::array<uint64_t, 64> bin_adj{};
-  std::vector<HyperEdge> hyper_edges;
-  for (const HyperEdge& he : edges) {
-    const uint64_t u = he.left & full;
-    const uint64_t v = he.right & full;
-    if (u == 0 || v == 0 || (u & v) != 0) {
-      continue;
-    }
-    if (std::popcount(u) == 1 && std::popcount(v) == 1) {
-      const size_t a = static_cast<size_t>(std::countr_zero(u));
-      const size_t b = static_cast<size_t>(std::countr_zero(v));
-      bin_adj[a] |= v;
-      bin_adj[b] |= u;
-    } else {
-      hyper_edges.push_back(HyperEdge{.left = u, .right = v});
-    }
-  }
-  auto is_connected_subset = [&](uint64_t s) -> bool {
-    if (s == 0) {
-      return false;
-    }
-    if (std::popcount(s) == 1) {
-      return true;
-    }
-    uint64_t comp = s & (~s + 1);
-    bool progress = true;
-    while (progress) {
-      progress = false;
-      uint64_t next = 0;
-      for (uint64_t bits = comp; bits != 0; bits &= bits - 1) {
-        next |= bin_adj[static_cast<size_t>(std::countr_zero(bits))];
-      }
-      next &= (s & ~comp);
-      if (next != 0) {
-        comp |= next;
-        progress = true;
-      }
-      for (const HyperEdge& he : hyper_edges) {
-        const uint64_t fm = he.Full();
-        if ((fm & s) != fm) {
-          continue;
-        }
-        if ((fm & comp) != 0 && (fm & ~comp) != 0) {
-          comp |= fm;
-          progress = true;
-        }
-      }
-    }
-    return comp == s;
-  };
-  auto edge_spans = [&](uint64_t s1, uint64_t s2) -> bool {
-    for (uint64_t bits = s1; bits != 0; bits &= bits - 1) {
-      if ((bin_adj[static_cast<size_t>(std::countr_zero(bits))] & s2) != 0) {
-        return true;
-      }
-    }
-    const uint64_t both = s1 | s2;
-    for (const HyperEdge& he : hyper_edges) {
-      const uint64_t fm = he.Full();
-      if ((fm & both) == fm && (fm & s1) != 0 && (fm & s2) != 0) {
-        return true;
-      }
-    }
-    return false;
-  };
-  auto satisfies_conflicts = [&](uint64_t s1, uint64_t s2) -> bool {
-    const uint64_t both = s1 | s2;
-    for (const ConflictRule& cr : conflict_rules) {
-      if ((both & cr.from) != 0 && (both & cr.to) != cr.to) {
-        return false;
-      }
-    }
-    return true;
-  };
-  auto neighbors = [&](uint64_t s, uint64_t forbidden) -> uint64_t {
-    uint64_t nb = 0;
-    for (uint64_t bits = s; bits != 0; bits &= bits - 1) {
-      nb |= bin_adj[static_cast<size_t>(std::countr_zero(bits))];
-    }
-    nb &= ~(s | forbidden);
-    for (const HyperEdge& he : hyper_edges) {
-      const uint64_t fm = he.Full();
-      if ((fm & s) != 0 && (fm & forbidden) == 0) {
-        const uint64_t rem = fm & ~s;
-        if (rem != 0) {
-          nb |= (rem & (~rem + 1));
-        }
-      }
-    }
-    return nb & full;
-  };
-
-  constexpr size_t kMaxVisitedNodes = 32768;
-  const size_t max_visits = max_pairs > kMaxVisitedNodes / 16
-                                ? kMaxVisitedNodes
-                                : std::max<size_t>(4096, max_pairs * 16);
-  const int64_t deadline_ns = ThreadStatementDeadlineNs();
-  const std::atomic<bool>* const cancel_flag = ThreadStatementCancelFlag();
-  const auto deadline_expired = [&]() -> bool {
-    if (cancel_flag != nullptr &&
-        cancel_flag->load(std::memory_order_relaxed)) {
-      return true;
-    }
-    if (deadline_ns <= 0) {
-      return false;
-    }
-    const int64_t now_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    return now_ns >= deadline_ns;
-  };
-  if (deadline_expired()) {
-    return false;
-  }
-
-  // Exact O(n) enumeration for connected acyclic binary graphs (trees: chains,
-  // stars, snowflakes): every connected bipartition (S1, S2) of a tree removes
-  // a unique tree edge, avoiding 2^deg(hub) subset enumeration on large stars.
-  if (hyper_edges.empty()) {
-    size_t deg_sum = 0;
-    for (size_t i = 0; i < n; ++i) {
-      deg_sum += static_cast<size_t>(std::popcount(bin_adj[i]));
-    }
-    if (deg_sum == 2 * (n - 1)) {
-      std::array<size_t, 64> order{};
-      std::array<size_t, 64> parent{};
-      std::array<uint64_t, 64> subtree{};
-      uint64_t seen = uint64_t{1};
-      size_t qlen = 1;
-      order[0] = 0;
-      parent[0] = 0;
-      for (size_t qi = 0; qi < qlen; ++qi) {
-        const size_t u = order[qi];
-        for (uint64_t nb = bin_adj[u] & ~seen; nb != 0; nb &= nb - 1) {
-          const size_t v = static_cast<size_t>(std::countr_zero(nb));
-          seen |= uint64_t{1} << v;
-          parent[v] = u;
-          order[qlen++] = v;
-        }
-      }
-      if (seen == full) {
-        for (size_t i = n; i > 0; --i) {
-          const size_t v = order[i - 1];
-          subtree[v] |= uint64_t{1} << v;
-          if (v != 0) {
-            subtree[parent[v]] |= subtree[v];
-          }
-        }
-        size_t emitted = 0;
-        for (size_t i = 1; i < n; ++i) {
-          const uint64_t s2 = subtree[order[i]];
-          const uint64_t s1 = full & ~s2;
-          if (!satisfies_conflicts(s1, s2)) {
-            continue;
-          }
-          if (emitted >= max_pairs || !on_pair(s1, s2)) {
-            return false;
-          }
-          ++emitted;
-        }
-        return true;
-      }
-    }
-  }
-
-  size_t emitted = 0;
-  size_t visited = 0;
-  bool stop = false;
-  bool truncated = false;
-  std::function<void(uint64_t, uint64_t)> enum_csg = [&](uint64_t s1,
-                                                         uint64_t forbidden) {
-    if (stop) {
-      return;
-    }
-    if (visited >= max_visits ||
-        ((visited & 63U) == 0 && visited > 0 && deadline_expired())) {
-      stop = true;
-      truncated = true;
-      return;
-    }
-    ++visited;
-    const uint64_t s2 = full & ~s1;
-    if (s2 != 0 && is_connected_subset(s1) && is_connected_subset(s2) &&
-        edge_spans(s1, s2) && satisfies_conflicts(s1, s2)) {
-      if (emitted >= max_pairs || !on_pair(s1, s2)) {
-        stop = true;
-        truncated = true;
-        return;
-      }
-      ++emitted;
-    }
-    const uint64_t nb = neighbors(s1, forbidden);
-    if (nb == 0) {
-      return;
-    }
-    std::vector<uint64_t> nbits;
-    for (uint64_t b = nb; b != 0; b &= b - 1) {
-      nbits.push_back(b & (~b + 1));
-    }
-    const uint64_t next_forb = forbidden | nb;
-    const size_t k = nbits.size();
-    const size_t k_cap = std::min<size_t>(k, 20);
-    if (k > k_cap) {
-      // Mark incomplete without aborting exploration of the first k_cap
-      // neighbors so callers still receive candidate pairs up to the cap.
-      truncated = true;
-    }
-    const uint64_t sub_lim = uint64_t{1} << k_cap;
-    for (uint64_t mask = 1; mask < sub_lim && !stop; ++mask) {
-      uint64_t add = 0;
-      for (size_t i = 0; i < k_cap; ++i) {
-        if (((mask >> i) & 1U) != 0) {
-          add |= nbits[i];
-        }
-      }
-      if ((s1 | add) != full) {
-        enum_csg(s1 | add, next_forb);
-      }
-    }
-  };
-  enum_csg(uint64_t{1}, uint64_t{1});
-  return !truncated;
+void EmitJoinTreeForTest(
+    Memo& memo, GroupId root_group, const std::vector<std::string>& rels,
+    const std::shared_ptr<join_order::RelDpJoinNode>& root_node,
+    const std::vector<join_order::CdcEdge>* cdc_edges,
+    const std::vector<Expression>* cdc_preds) {
+  rule_detail::EmitJoinTreeIterative(memo, root_group, rels, root_node,
+                                     cdc_edges, cdc_preds);
 }
 
 }  // namespace tinylamb::cascades
