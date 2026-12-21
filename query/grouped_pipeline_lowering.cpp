@@ -1168,6 +1168,11 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     agg_cols.emplace_back(aname, InferAggValueType(ae, core_schema));
   }
   Schema agg_schema("group_agg", std::move(agg_cols));
+  for (size_t i = 0; i < order_keys.size() && i < order_rw.size(); ++i) {
+    if (order_keys[i].collation == Collation::kNone && order_rw[i]) {
+      order_keys[i].collation = CollationOfExpression(order_rw[i], agg_schema);
+    }
+  }
   vector<Column> proj_cols;
   proj_cols.reserve(proj_items.size());
   for (const auto& item : proj_items) {
@@ -1208,7 +1213,7 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
       for (size_t i = 0; i < vis; ++i) {
         const string uname = "__tinylamb_sel_" + to_string(i);
         proj_items[i].name = uname;
-        proj_cols[i] = Column(uname, proj_cols[i].Type());
+        proj_cols[i].Name() = CN("", uname);
         if (needs_strip) {
           strip_items[i] = {final_cols[i].Name().name, MakeSynthCol(uname)};
         }
@@ -1397,29 +1402,57 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
   append(HighOp::kMap, projected).columns = std::move(prep->proj_items);
   if (!on && prep->distinct && !hidden) append(HighOp::kDistinct, projected);
   const bool slice_in_sort = sort && !hidden && !on;
+  const auto make_order_keys = [&] {
+    vector<HighOrderKey> keys;
+    keys.reserve(prep->order_keys.size());
+    for (const auto& k : prep->order_keys)
+      keys.push_back({k.expression, k.ascending, k.nulls_first, k.collation,
+                      k.column_slot});
+    return keys;
+  };
   if (sort) {
     auto& n = append(
         slice_in_sort && prep->opt_limit ? HighOp::kTopN : HighOp::kOrder,
         projected);
     n.label = "Sort";
-    vector<HighOrderKey> keys;
-    for (const auto& k : prep->order_keys)
-      keys.push_back({k.expression, k.ascending, k.nulls_first, k.collation,
-                      k.column_slot});
     if (n.op == HighOp::kTopN)
-      n.attrs = LambTopN{std::move(keys), *prep->opt_limit, prep->offset,
+      n.attrs = LambTopN{make_order_keys(), *prep->opt_limit, prep->offset,
                          prep->with_ties};
     else
-      n.attrs = LambOrdering{std::move(keys), slice_in_sort ? prep->offset : 0};
+      n.attrs =
+          LambOrdering{make_order_keys(), slice_in_sort ? prep->offset : 0};
   }
   if (on)
     append(HighOp::kDistinct, projected).Distinct()->keys =
         std::move(prep->distinct_on_slots);
+  const size_t vis_count = prep->final_schema.ColumnCount();
+  if (hidden && vis_count > 0) {
+    // Deduplicate on visible slots before stripping hidden order columns so
+    // HighProgram::AnalyzeOrder retains the sort keys and sets
+    // distinct.ordered = true, preserving ORDER BY across OocDistinctSink.
+    LambDistinct::Slots vis_slots;
+    vis_slots.reserve(vis_count);
+    for (size_t i = 0; i < vis_count; ++i)
+      vis_slots.push_back(static_cast<slot_t>(i));
+    auto& d = *append(HighOp::kDistinct, projected).Distinct();
+    d.keys = std::move(vis_slots);
+    d.ordered = true;
+  }
+  const bool topn_after_distinct = (on || (hidden && vis_count > 0)) && sort &&
+                                   prep->opt_limit && *prep->opt_limit > 0 &&
+                                   prep->with_ties;
+  if (topn_after_distinct) {
+    auto& n = append(HighOp::kTopN, projected);
+    n.label = "Sort";
+    n.attrs = LambTopN{make_order_keys(), *prep->opt_limit, prep->offset,
+                       /*with_ties=*/true};
+  }
   if (sort || on)
     append(HighOp::kMap, prep->final_schema).columns =
         std::move(prep->strip_items);
-  if (hidden) append(HighOp::kDistinct, prep->final_schema);
-  if (!slice_in_sort && (prep->opt_limit || prep->offset))
+  if (hidden && vis_count == 0) append(HighOp::kDistinct, prep->final_schema);
+  if (!slice_in_sort && !topn_after_distinct &&
+      (prep->opt_limit || prep->offset))
     append(HighOp::kSlice, prep->final_schema).attrs =
         LambSlice{prep->opt_limit, prep->offset};
   return tail;

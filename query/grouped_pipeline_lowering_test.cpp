@@ -614,6 +614,77 @@ TEST(GroupedPipelineLoweringTest, GroupedSelectOrderLimitSetsTopKHint) {
 }
 
 TEST(GroupedPipelineLoweringTest,
+     DistinctOverHiddenOrderPreservesOrderAndWithTies) {
+  const Schema schema(
+      "v", {Column("g", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("w", ValueType::kInt64)});
+  std::vector<Row> rows{
+      Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{30})}),
+      Row({Value(int64_t{2}), Value(int64_t{10}), Value(int64_t{30})}),
+      Row({Value(int64_t{3}), Value(int64_t{20}), Value(int64_t{10})}),
+      Row({Value(int64_t{4}), Value(int64_t{30}), Value(int64_t{10})}),
+      Row({Value(int64_t{5}), Value(int64_t{40}), Value(int64_t{20})}),
+  };
+  const Plan core_plan = std::make_shared<ValuesPlan>(schema, std::move(rows));
+  auto make_stmt = [](bool with_ties, std::optional<size_t> limit) {
+    SelectStatement select({NamedExpression("b", ColumnValueExp("b"))}, {"v"},
+                           Expression{});
+    select.SetDistinct(true);
+    select.SetGroupBy({ColumnValueExp("g"), ColumnValueExp("b")});
+    select.SetOrderBy({SelectStatement::OrderByTerm{
+        .expression =
+            AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("w")),
+        .ascending = true,
+        .nulls_first = std::nullopt,
+        .ordinal_resolved = false,
+        .resolved_ordinal = 0}});
+    if (limit.has_value()) {
+      select.SetLimit(*limit);
+    }
+    select.SetWithTies(with_ties);
+    return select;
+  };
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("grouped_distinct_hidden_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  auto run = [&](const SelectStatement& stmt) {
+    auto graph_or =
+        TryLowerGroupedStatementToPipeline(stmt, core_plan, ctx, {}, {}, true);
+    EXPECT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
+    std::vector<int64_t> out_vals;
+    if (!graph_or.HasValue() || !graph_or.Value().has_value()) {
+      ADD_FAILURE() << "expected grouped pipeline lowering";
+      return out_vals;
+    }
+    PipelineExecutor exec(&ctx, std::move(*graph_or.Value()));
+    DataChunk chunk;
+    while (exec.NextBatch(&chunk, 64) > 0) {
+      for (size_t i = 0; i < chunk.Size(); ++i) {
+        EXPECT_EQ(chunk.ColumnCount(), 1U);
+        out_vals.push_back(chunk.RowAt(i)[0].AsInt64());
+      }
+      chunk.Reset();
+    }
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    return out_vals;
+  };
+
+  const auto all = run(make_stmt(/*with_ties=*/false, std::nullopt));
+  const auto tied = run(make_stmt(/*with_ties=*/true, size_t{1}));
+
+  ASSERT_EQ(all.size(), 4U);
+  EXPECT_EQ(all[2], 40);
+  EXPECT_EQ(all[3], 10);
+  EXPECT_TRUE((all[0] == 20 && all[1] == 30) || (all[0] == 30 && all[1] == 20));
+  ASSERT_EQ(tied.size(), 2U);
+  EXPECT_TRUE((tied[0] == 20 && tied[1] == 30) ||
+              (tied[0] == 30 && tied[1] == 20));
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(GroupedPipelineLoweringTest,
      AnyValueStripsNotNullAndConstraintsWhileKeepingCollation) {
   Column pk("id", ValueType::kVarChar, Constraint(Constraint::kPrimaryKey));
   pk.SetNotNull(true);

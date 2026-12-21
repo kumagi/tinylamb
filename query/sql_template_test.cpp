@@ -1321,5 +1321,55 @@ TEST(SqlTemplateTest, ExpandDollarParametersBindsAndRespectsQuotes) {
   EXPECT_EQ(vec_ok.Value().expanded_sql, "SELECT CAST('[1,2.5]' AS VECTOR(2))");
 }
 
+TEST(SqlTemplateTest, SetOperationOuterAndFirstBranchOrderByBindInTextOrder) {
+  {
+    auto original = ParseSql(
+        "SELECT a FROM t WHERE a = 1 UNION ALL "
+        "SELECT a FROM t WHERE a = 2 ORDER BY a + 3;");
+    ASSERT_NE(original, nullptr);
+
+    auto rebound = BindStatementLiterals(
+        *original,
+        {Value(int64_t{10}), Value(int64_t{20}), Value(int64_t{30})});
+
+    ASSERT_TRUE(rebound.HasValue()) << rebound.GetStatus();
+    const auto& sel = dynamic_cast<const SelectStatement&>(*rebound.Value());
+    ASSERT_EQ(sel.UnionAll().size(), 1U);
+    ASSERT_EQ(sel.OrderBy().size(), 1U);
+    EXPECT_EQ(sel.WhereClause()->ToString(), "(a = 10)");
+    EXPECT_EQ(sel.UnionAll()[0]->WhereClause()->ToString(), "(a = 20)");
+    EXPECT_EQ(sel.OrderBy()[0].expression->ToString(), "(a + 30)");
+    if (const auto& tree = sel.GetSetOperationTree(); tree != nullptr) {
+      ASSERT_NE(tree->first, nullptr);
+      EXPECT_EQ(tree->first->WhereClause()->ToString(), "(a = 10)");
+      ASSERT_EQ(tree->branches.size(), 1U);
+      EXPECT_EQ(tree->branches[0]->WhereClause()->ToString(), "(a = 20)");
+    }
+  }
+  {
+    auto original = ParseSql(
+        "(SELECT a FROM t WHERE a = 1 ORDER BY a + 2 LIMIT 5) UNION ALL "
+        "(SELECT a FROM t WHERE a = 3) ORDER BY a + 4;");
+    ASSERT_NE(original, nullptr);
+
+    auto rebound = BindStatementLiterals(
+        *original, {Value(int64_t{11}), Value(int64_t{22}), Value(int64_t{33}),
+                    Value(int64_t{44})});
+
+    ASSERT_TRUE(rebound.HasValue()) << rebound.GetStatus();
+    const auto& sel = dynamic_cast<const SelectStatement&>(*rebound.Value());
+    ASSERT_EQ(sel.UnionAll().size(), 1U);
+    ASSERT_EQ(sel.OrderBy().size(), 1U);
+    EXPECT_EQ(sel.UnionAll()[0]->WhereClause()->ToString(), "(a = 33)");
+    EXPECT_EQ(sel.OrderBy()[0].expression->ToString(), "(a + 44)");
+    if (const auto& tree = sel.GetSetOperationTree();
+        tree != nullptr && tree->first != nullptr) {
+      ASSERT_EQ(tree->first->OrderBy().size(), 1U);
+      EXPECT_EQ(tree->first->WhereClause()->ToString(), "(a = 11)");
+      EXPECT_EQ(tree->first->OrderBy()[0].expression->ToString(), "(a + 22)");
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

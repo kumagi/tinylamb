@@ -273,7 +273,7 @@ struct Binder {
   }
 
   // Text order: WITH (+ DEPTH) -> DISTINCT ON -> SELECT -> FROM/JOIN/SAMPLE/
-  // UNNEST -> WHERE -> GROUP BY -> HAVING -> QUALIFY -> ORDER BY -> set ops.
+  // UNNEST -> WHERE -> GROUP BY -> HAVING -> QUALIFY -> set ops -> ORDER BY.
   StatusOr<SelectPtr> BindSelect(const Stmt& select) {
     auto result = make_shared<Stmt>(select);
     result->ClearWithQueries();
@@ -355,6 +355,48 @@ struct Binder {
       RETURN_IF_FAIL(Bind(qualify));
       result->SetQualify(std::move(qualify));
     }
+    const size_t head_end = index;
+    const auto& flat = select.UnionAll();
+    const auto& kinds = select.SetOperationKinds();
+    const auto& matches = select.Matches();
+    const auto& st = select.GetSetOperationTree();
+    const bool shared_tree = st != nullptr && st->first != nullptr &&
+                             !flat.empty() && st->branches == flat;
+    SelectPtr bound_tree_first;
+    if (shared_tree) {
+      // Rebind `first` from the head parameter slice before `flat` so literals
+      // in a parenthesized first-branch ORDER BY are consumed in SQL text order
+      // ahead of later branches (while reusing already-bound `flat` branches).
+      Binder head{.params = params, .index = head_begin};
+      auto first = head.BindSelect(*st->first);
+      const bool has_first_order = !st->first->OrderBy().empty();
+      if (!first.HasValue() ||
+          (has_first_order ? head.index < head_end : head.index != head_end)) {
+        return InvArg("SQL template cannot re-bind the set operation tree");
+      }
+      bound_tree_first = first.MoveValue();
+      index = head.index;
+    }
+    for (size_t b = 0; b < flat.size(); ++b) {
+      ASSIGN_OR_RETURN(SelectPtr, br, BindSelect(*flat[b]));
+      result->AddSetOperation(
+          b < kinds.size() ? kinds[b] : SetOperationKind::kUnionAll,
+          std::move(br), b < matches.size() ? matches[b] : SetOperationMatch{});
+    }
+    if (st != nullptr) {
+      auto tree = make_shared<SetOperationTree>(*st);
+      if (shared_tree) {
+        tree->first = std::move(bound_tree_first);
+        tree->branches = result->UnionAll();
+      } else if (st->first != nullptr) {
+        RETURN_IF_FAIL(Bind(tree->first, tree->branches));
+      } else {
+        tree->branches.clear();
+      }
+      result->SetSetOperationTree(std::move(tree));
+    }
+    // Outer ORDER BY appears after all set-operation branches in SQL text
+    // (GoogleSqlAstVisitor attaches it to the outer/first SelectStatement).
     auto order = select.OrderBy();
     for (auto& term : order) {
       RETURN_IF_FAIL(term.ordinal_resolved && term.resolved_ordinal > 0
@@ -364,36 +406,6 @@ struct Binder {
     }
     result->SetSelectList(std::move(items));
     result->SetOrderBy(std::move(order));
-
-    const size_t head_end = index;
-    const auto& flat = select.UnionAll();
-    const auto& kinds = select.SetOperationKinds();
-    const auto& matches = select.Matches();
-    for (size_t b = 0; b < flat.size(); ++b) {
-      ASSIGN_OR_RETURN(SelectPtr, br, BindSelect(*flat[b]));
-      result->AddSetOperation(
-          b < kinds.size() ? kinds[b] : SetOperationKind::kUnionAll,
-          std::move(br), b < matches.size() ? matches[b] : SetOperationMatch{});
-    }
-    if (const auto& st = select.GetSetOperationTree(); st != nullptr) {
-      auto tree = make_shared<SetOperationTree>(*st);
-      // Reuse already-bound UnionAll() branches when shared so literals are
-      // never consumed twice; rebind `first` from the head parameter slice.
-      if (st->first != nullptr && !flat.empty() && st->branches == flat) {
-        Binder head{.params = params, .index = head_begin};
-        auto first = head.BindSelect(*st->first);
-        if (!first.HasValue() || head.index != head_end) {
-          return InvArg("SQL template cannot re-bind the set operation tree");
-        }
-        tree->first = first.MoveValue();
-        tree->branches = result->UnionAll();
-      } else if (st->first != nullptr) {
-        RETURN_IF_FAIL(Bind(tree->first, tree->branches));
-      } else {
-        tree->branches.clear();
-      }
-      result->SetSetOperationTree(std::move(tree));
-    }
     return result;
   }
 };

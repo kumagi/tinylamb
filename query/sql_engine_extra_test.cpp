@@ -4752,6 +4752,93 @@ TEST_F(SqlEngineExtraTest, ExplainPipelinePrintsRealPipelineOnPlainSelect) {
   EXPECT_NE(text.find("Pipeline: stages="), std::string::npos) << text;
 }
 
+TEST_F(SqlEngineExtraTest, CteInSubqueryRewriteSoundnessGuards) {
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0,
+         "CREATE TABLE ci_t (id INT64, k INT64, s STRING COLLATE 'und:ci')");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO ci_t VALUES (1, 10, 'abc'), (2, 20, 'xyz')");
+  RunSql(engine_.get(), &ctx0,
+         "CREATE TABLE ci_s (id INT64, k INT64, s STRING)");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO ci_s VALUES (1, 10, 'ABC'), (1, 10, 'abc'), "
+         "(1, 20, 'other')");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+
+  auto ctx1 = database_->BeginReadOnlyContext();
+  const auto star_rows =
+      RunSql(engine_.get(), &ctx1,
+             "WITH c AS (SELECT k FROM ci_s) "
+             "SELECT * FROM ci_t WHERE k IN (SELECT k FROM c) "
+             "AND k IN (SELECT k FROM c) ORDER BY id");
+  const auto self_corr =
+      RunSql(engine_.get(), &ctx1,
+             "WITH c AS (SELECT id, k FROM ci_s) "
+             "SELECT ci_t.id FROM ci_t "
+             "WHERE ci_t.k IN (SELECT c.k FROM c JOIN ci_t AS inner_t "
+             "  ON c.id = inner_t.id AND inner_t.id = ci_t.id) "
+             "AND ci_t.k IN (SELECT k FROM c) "
+             "ORDER BY ci_t.id");
+  const auto ci_rows =
+      RunSql(engine_.get(), &ctx1,
+             "WITH c AS (SELECT s FROM ci_s) "
+             "SELECT id FROM ci_t WHERE s IN (SELECT s FROM c) "
+             "AND s IN (SELECT s FROM c) ORDER BY id");
+  const auto inner_with_rows =
+      RunSql(engine_.get(), &ctx1,
+             "WITH c AS (SELECT k FROM ci_s) "
+             "SELECT d.id FROM ("
+             "  WITH c AS (SELECT 20 AS k) "
+             "  SELECT id FROM ci_t WHERE k IN (SELECT k FROM c)"
+             ") d JOIN (SELECT DISTINCT k FROM c) o ON o.k = 10 "
+             "ORDER BY d.id");
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+
+  ASSERT_EQ(star_rows.size(), 2U);
+  EXPECT_EQ(star_rows[0].values_.size(), 3U);
+  ASSERT_EQ(self_corr.size(), 1U);
+  EXPECT_EQ(self_corr[0][0], Value(int64_t{1}));
+  ASSERT_EQ(ci_rows.size(), 1U);
+  EXPECT_EQ(ci_rows[0][0], Value(int64_t{1}));
+  ASSERT_EQ(inner_with_rows.size(), 1U);
+  EXPECT_EQ(inner_with_rows[0][0], Value(int64_t{2}));
+}
+
+TEST_F(SqlEngineExtraTest, UnnestDistinctOverHiddenOrderAndLimit) {
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0,
+         "CREATE TABLE u_ci (id INT64, ci STRING COLLATE 'und:ci')");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO u_ci VALUES (1, 'a'), (2, 'A'), (3, 'b')");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+
+  auto ctx = database_->BeginReadOnlyContext();
+  const auto rows =
+      RunSql(engine_.get(), &ctx,
+             "SELECT DISTINCT x + 1 FROM UNNEST([3, 1, 2, 1, 4]) AS x "
+             "ORDER BY -x LIMIT 2 OFFSET 1");
+  const auto zero_rows =
+      RunSql(engine_.get(), &ctx,
+             "SELECT DISTINCT x + 1 FROM UNNEST([3, 1, 2]) AS x "
+             "ORDER BY -x LIMIT 0");
+  const auto ci_ties =
+      RunSql(engine_.get(), &ctx,
+             "SELECT DISTINCT u_ci.id FROM u_ci, UNNEST([1, 1]) AS x "
+             "ORDER BY u_ci.ci FETCH FIRST 1 ROWS WITH TIES");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0].values_.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{4}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{3}));
+  EXPECT_TRUE(zero_rows.empty());
+  ASSERT_EQ(ci_ties.size(), 2U);
+  EXPECT_TRUE((ci_ties[0][0] == Value(int64_t{1}) &&
+               ci_ties[1][0] == Value(int64_t{2})) ||
+              (ci_ties[0][0] == Value(int64_t{2}) &&
+               ci_ties[1][0] == Value(int64_t{1})));
+}
+
 TEST_F(SqlEngineExtraTest, RightSemiAndRightAntiBuildSmallLeftOverLargeRight) {
   auto ctx0 = database_->BeginContext();
   RunSql(engine_.get(), &ctx0, "CREATE TABLE rs_small (id INT64, tag INT64)");
