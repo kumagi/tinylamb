@@ -2012,4 +2012,141 @@ TEST(StatsV8NativeTemporalTest, CoerceRejectsMoreThanNineFractionalDigits) {
   EXPECT_LT(ts_ten, 0.5);
 }
 
+TEST_F(TableStatisticsExtraTest, EstimateJoinMatchesFastPathParity) {
+  auto naive_estimate = [](const ColumnStats& lhs, const ColumnStats& rhs,
+                           bool null_safe) -> double {
+    const double cross =
+        static_cast<double>(lhs.NonNullCount()) * rhs.NonNullCount();
+    const double null_pairs =
+        null_safe ? static_cast<double>(lhs.NullCount()) * rhs.NullCount()
+                  : 0.0;
+    if (cross == 0.0) {
+      return null_pairs;
+    }
+    const bool same_coll = lhs.CollationId() == rhs.CollationId();
+    const Collation coll =
+        same_coll ? CollationOf(lhs.CollationId()) : Collation::kNone;
+    const auto is_nan = [](const Value& v) {
+      return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
+    };
+    double l_mass = static_cast<double>(lhs.NonNullCount());
+    double r_mass = static_cast<double>(rhs.NonNullCount());
+    std::vector<Value> tracked;
+    for (const auto* mcv : {&lhs.MostCommonValues(), &rhs.MostCommonValues()}) {
+      for (const ValueFrequency& f : *mcv) {
+        if (f.truncated || is_nan(f.value)) {
+          continue;
+        }
+        const bool seen = std::ranges::any_of(tracked, [&](const Value& v) {
+          return same_coll ? (v.type == f.value.type &&
+                              CompareUnderCollation(v, f.value, coll) == 0)
+                           : (v.type == f.value.type && v == f.value);
+        });
+        if (!seen) {
+          tracked.push_back(f.value);
+        }
+      }
+    }
+    double pairs = 0.0;
+    for (const Value& v : tracked) {
+      const double l = std::min(l_mass, lhs.EstimateEqual(v));
+      const double r = std::min(r_mass, rhs.EstimateEqual(v));
+      pairs += l * r;
+      l_mass -= l;
+      r_mass -= r;
+    }
+    if (lhs.Histogram().empty() && rhs.Histogram().empty()) {
+      return std::clamp(pairs, 0.0, cross) + null_pairs;
+    }
+    return -1.0;
+  };
+
+  // High-MCV 100x100 overlap on INT64 (including misses into histograms).
+  {
+    std::vector<ValueFrequency> lmcv;
+    std::vector<ValueFrequency> rmcv;
+    for (int64_t i = 0; i < 100; ++i) {
+      lmcv.push_back(ValueFrequency{.value = Value(i * 2), .count = 10});
+      rmcv.push_back(
+          ValueFrequency{.value = Value(i * 2 + (i < 50 ? 0 : 1)), .count = 8});
+    }
+    const ColumnStats l = ColumnStats::FromRawParts(
+        ValueType::kInt64, 1000, 5, 100, {}, {}, {}, std::move(lmcv), 0.0);
+    const ColumnStats r = ColumnStats::FromRawParts(
+        ValueType::kInt64, 800, 7, 100, {}, {}, {}, std::move(rmcv), 0.0);
+
+    EXPECT_DOUBLE_EQ(l.EstimateJoinMatches(r, false),
+                     naive_estimate(l, r, false));
+    EXPECT_DOUBLE_EQ(l.EstimateJoinMatches(r, true),
+                     naive_estimate(l, r, true));
+  }
+
+  // Case-insensitive VARCHAR MCV folding and binary vs und:ci mismatch.
+  {
+    const uint8_t ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    const ColumnStats l_ci = ColumnStats::FromRawParts(
+        ValueType::kVarChar, 30, 0, 3, {}, {}, {},
+        {{Value("Alpha"), 10}, {Value("Beta"), 10}, {Value("Gamma"), 10}}, 0.0,
+        0.0, 0.0, 0.0, ci);
+    const ColumnStats r_ci = ColumnStats::FromRawParts(
+        ValueType::kVarChar, 20, 0, 2, {}, {}, {},
+        {{Value("alpha"), 12}, {Value("DELTA"), 8}}, 0.0, 0.0, 0.0, 0.0, ci);
+    const ColumnStats r_bin = ColumnStats::FromRawParts(
+        ValueType::kVarChar, 20, 0, 2, {}, {}, {},
+        {{Value("alpha"), 12}, {Value("Alpha"), 8}}, 0.0, 0.0, 0.0, 0.0, 0);
+
+    EXPECT_DOUBLE_EQ(l_ci.EstimateJoinMatches(r_ci, false),
+                     naive_estimate(l_ci, r_ci, false));
+    EXPECT_DOUBLE_EQ(l_ci.EstimateJoinMatches(r_bin, false),
+                     naive_estimate(l_ci, r_bin, false));
+  }
+
+  // DOUBLE -0.0 / +0.0 folding with NaN ignored when null_safe=false.
+  {
+    const double neg_zero = -0.0;
+    const double pos_zero = +0.0;
+    const ColumnStats l = ColumnStats::FromRawParts(
+        ValueType::kDouble, 25, 0, 3, {}, {}, {},
+        {{Value(neg_zero), 10}, {Value(1.5), 15}}, 0.0);
+    const ColumnStats r = ColumnStats::FromRawParts(
+        ValueType::kDouble, 30, 0, 2, {}, {}, {},
+        {{Value(pos_zero), 20}, {Value(2.5), 10}}, 0.0);
+
+    EXPECT_DOUBLE_EQ(l.EstimateJoinMatches(r, false),
+                     naive_estimate(l, r, false));
+  }
+
+  // Overlapping INT64 128-bucket histograms exercise cached open/position math.
+  {
+    std::vector<HistogramBucket> lh;
+    std::vector<HistogramBucket> rh;
+    for (int64_t i = 0; i < 128; ++i) {
+      lh.push_back(HistogramBucket{
+          .lower = Value(i * 10),
+          .upper = Value((i + 1) * 10),
+          .count = 20,
+          .distinct = 5,
+      });
+      rh.push_back(HistogramBucket{
+          .lower = Value(i * 10 + 5),
+          .upper = Value((i + 1) * 10 + 5),
+          .count = 15,
+          .distinct = 5,
+      });
+    }
+    const ColumnStats l = ColumnStats::FromRawParts(
+        ValueType::kInt64, 2560, 0, 640, std::move(lh), {}, {},
+        {{Value(int64_t{5}), 50}, {Value(int64_t{105}), 50}}, 0.0);
+    const ColumnStats r = ColumnStats::FromRawParts(
+        ValueType::kInt64, 1920, 0, 640, std::move(rh), {}, {},
+        {{Value(int64_t{105}), 40}, {Value(int64_t{205}), 40}}, 0.0);
+
+    const double est = l.EstimateJoinMatches(r, false);
+    EXPECT_TRUE(std::isfinite(est));
+    EXPECT_GT(est, 0.0);
+    EXPECT_LE(est, 2560.0 * 1920.0);
+    EXPECT_DOUBLE_EQ(est, r.EstimateJoinMatches(l, false));
+  }
+}
+
 }  // namespace tinylamb

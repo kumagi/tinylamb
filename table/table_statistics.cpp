@@ -2124,14 +2124,34 @@ bool IsNumericValueType(ValueType t) noexcept {
          t == ValueType::kNumeric;
 }
 
+inline int CmpStatsVal(const Value& a, const Value& b, Collation coll) {
+  if (a.type == ValueType::kInt64 && b.type == ValueType::kInt64 &&
+      a.IsUnsigned() == b.IsUnsigned()) {
+    if (a.IsUnsigned()) {
+      const uint64_t ua = static_cast<uint64_t>(a.value.int_value);
+      const uint64_t ub = static_cast<uint64_t>(b.value.int_value);
+      return static_cast<int>(ua > ub) - static_cast<int>(ua < ub);
+    }
+    const int64_t sa = a.value.int_value;
+    const int64_t sb = b.value.int_value;
+    return static_cast<int>(sa > sb) - static_cast<int>(sa < sb);
+  }
+  if ((a.type == ValueType::kDate || a.type == ValueType::kTime) &&
+      a.type == b.type) {
+    const int64_t sa = a.value.int_value;
+    const int64_t sb = b.value.int_value;
+    return static_cast<int>(sa > sb) - static_cast<int>(sa < sb);
+  }
+  return CompareUnderCollation(a, b, coll);
+}
+
 bool IsBucketLeftOpen(const std::vector<HistogramBucket>& hist, size_t idx,
                       Collation coll) {
   if (idx == 0 || IsDoubleNaN(hist[idx - 1].upper)) {
     return false;
   }
-  return CompareUnderCollation(hist[idx].lower, hist[idx - 1].upper, coll) ==
-             0 &&
-         CompareUnderCollation(hist[idx].lower, hist[idx].upper, coll) < 0;
+  return CmpStatsVal(hist[idx].lower, hist[idx - 1].upper, coll) == 0 &&
+         CmpStatsVal(hist[idx].lower, hist[idx].upper, coll) < 0;
 }
 
 BinaryOperation ReverseComparison(BinaryOperation op) {
@@ -3724,59 +3744,79 @@ Status RunRowScanPass(const Table& target, Transaction& txn,
   }
   return Status::kSuccess;
 }
-}  // namespace
+struct McvMassSummary {
+  bool ready{false};
+  double mass{0.0};
+  size_t ndv{0};
+};
 
-double ColumnStats::EstimateEqual(const Value& raw_value) const {
-  if (IsDoubleNaN(raw_value) || non_null_count_ == 0 || distinct_count_ == 0) {
+double EstimateEqualImpl(const ColumnStats& st, const Value& raw_value,
+                         bool check_mcv, McvMassSummary* mcv_summary) {
+  const size_t non_null_count = st.NonNullCount();
+  const size_t distinct_count = st.Distinct();
+  if (IsDoubleNaN(raw_value) || non_null_count == 0 || distinct_count == 0) {
     return 0.0;
   }
-  const std::optional<Value> value = CoerceValue(raw_value, type_);
+  const ValueType type = st.Type();
+  const std::optional<Value> value = CoerceValue(raw_value, type);
   if (!value || IsDoubleNaN(*value)) {
     return 0.0;
   }
-  const double nn = Dbl(non_null_count_);
-  const double ds = dist_scale_;
+  const double nn = Dbl(non_null_count);
+  const double ds = st.DistScale();
   const CompactResult cr = CompactValueWithInfo(*value);
   if (cr.omitted) {
-    return nn / Dbl(distinct_count_);
+    return nn / Dbl(distinct_count);
   }
   const Value& q = cr.value;
   const bool q_trunc = cr.truncated;
-  const Collation coll = CollationOf(collation_);
-  const auto& mcv = MostCommonValues();
-  const auto& lowest = LowestValues();
-  const auto& highest = HighestValues();
-  const auto& hist = Histogram();
+  const Collation coll = CollationOf(st.CollationId());
+  const auto& mcv = st.MostCommonValues();
+  const auto& lowest = st.LowestValues();
+  const auto& highest = st.HighestValues();
+  const auto& hist = st.Histogram();
+  const bool has_truncated = st.HasTruncatedValues();
   if (!q_trunc) {
-    for (const auto* list : {&mcv, &lowest, &highest}) {
-      for (const ValueFrequency& f : *list) {
+    const auto scan_list = [&](const std::vector<ValueFrequency>& list) {
+      for (const ValueFrequency& f : list) {
         if (!f.truncated && f.count > 0 && f.value.type == q.type &&
-            !IsDoubleNaN(f.value) &&
-            CompareUnderCollation(f.value, q, coll) == 0) {
-          return std::min(nn, Dbl(f.count) * ds);
+            !IsDoubleNaN(f.value) && CmpStatsVal(f.value, q, coll) == 0) {
+          return std::optional<double>(std::min(nn, Dbl(f.count) * ds));
         }
       }
+      return std::optional<double>{};
+    };
+    if (check_mcv) {
+      if (const auto hit = scan_list(mcv); hit.has_value()) {
+        return *hit;
+      }
+    }
+    if (const auto hit = scan_list(lowest); hit.has_value()) {
+      return *hit;
+    }
+    if (const auto hit = scan_list(highest); hit.has_value()) {
+      return *hit;
     }
   }
   if (!hist.empty()) {
-    const auto it = std::lower_bound(
-        hist.begin(), hist.end(), q,
-        [&](const HistogramBucket& b, const Value& target) {
-          return CompareUnderCollation(b.upper, target, coll) < 0;
-        });
+    const auto it =
+        std::lower_bound(hist.begin(), hist.end(), q,
+                         [&](const HistogramBucket& b, const Value& target) {
+                           return CmpStatsVal(b.upper, target, coll) < 0;
+                         });
     if (it != hist.end() && !IsDoubleNaN(it->upper)) {
       const auto idx = static_cast<size_t>(it - hist.begin());
-      const int cmp_lo = CompareUnderCollation(q, it->lower, coll);
+      const int cmp_lo = CmpStatsVal(q, it->lower, coll);
       const bool left_open = IsBucketLeftOpen(hist, idx, coll);
       if (cmp_lo > 0 || (cmp_lo == 0 && !left_open)) {
         if (it->count == 0) {
           return 0.0;
         }
-        const int cmp_hi = CompareUnderCollation(q, it->upper, coll);
+        const int cmp_hi = CmpStatsVal(q, it->upper, coll);
         const bool upper_may_be_trunc =
             q_trunc ||
-            (has_truncated_values_ && cmp_hi == 0 &&
-             (type_ == ValueType::kVarChar || type_ == ValueType::kBytes) &&
+            (has_truncated && cmp_hi == 0 &&
+             (type == ValueType::kVarChar || type == ValueType::kBytes) &&
              it->upper.value.varchar_value.size() + 3 >=
                  kStoredStringPrefixLength);
         if (upper_may_be_trunc || it->repeat_count == 0) {
@@ -3794,18 +3834,28 @@ double ColumnStats::EstimateEqual(const Value& raw_value) const {
     }
     // Truncated upper-bound guard: a query string longer than the stored
     // prefix that shares highest.back()'s prefix is not provably out of range.
-    if (has_truncated_values_ && !highest.empty() && highest.back().truncated &&
+    if (has_truncated && !highest.empty() && highest.back().truncated &&
         SharesTruncatedPrefix(*value, highest.back().value, coll)) {
-      return std::min(nn, nn / Dbl(distinct_count_));
+      return std::min(nn, nn / Dbl(distinct_count));
     }
     return 0.0;
   }
   double mcv_mass = 0.0;
   size_t mcv_ndv = 0;
-  for (const ValueFrequency& f : mcv) {
-    if (!f.truncated) {
-      mcv_mass += Dbl(f.count) * ds;
-      ++mcv_ndv;
+  if (mcv_summary != nullptr && mcv_summary->ready) {
+    mcv_mass = mcv_summary->mass;
+    mcv_ndv = mcv_summary->ndv;
+  } else {
+    for (const ValueFrequency& f : mcv) {
+      if (!f.truncated) {
+        mcv_mass += Dbl(f.count) * ds;
+        ++mcv_ndv;
+      }
+    }
+    if (mcv_summary != nullptr) {
+      mcv_summary->mass = mcv_mass;
+      mcv_summary->ndv = mcv_ndv;
+      mcv_summary->ready = true;
     }
   }
   if (mcv_ndv > 0 && mcv_mass >= nn - 1e-9) {
@@ -3813,8 +3863,14 @@ double ColumnStats::EstimateEqual(const Value& raw_value) const {
   }
   const double rem_rows = std::max(0.0, nn - mcv_mass);
   const size_t rem_ndv =
-      distinct_count_ > mcv_ndv ? distinct_count_ - mcv_ndv : 1;
+      distinct_count > mcv_ndv ? distinct_count - mcv_ndv : 1;
   return std::min(nn, rem_rows / Dbl(rem_ndv));
+}
+
+}  // namespace
+
+double ColumnStats::EstimateEqual(const Value& raw_value) const {
+  return EstimateEqualImpl(*this, raw_value, /*check_mcv=*/true, nullptr);
 }
 
 double ColumnStats::ClusteringStrength() const {
@@ -4119,33 +4175,15 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
   const bool r_has_hist = r_start < r_hist.size();
   const bool histograms_disjoint =
       same_collation && l_has_hist && r_has_hist &&
-      (CompareUnderCollation(l_hist.back().upper, r_hist[r_start].lower, coll) <
-           0 ||
-       CompareUnderCollation(r_hist.back().upper, l_hist[l_start].lower, coll) <
-           0);
+      (CmpStatsVal(l_hist.back().upper, r_hist[r_start].lower, coll) < 0 ||
+       CmpStatsVal(r_hist.back().upper, l_hist[l_start].lower, coll) < 0);
   if (histograms_disjoint && l_mcv.empty() && r_mcv.empty()) {
     return std::clamp(pairs, 0.0, cross) + null_pairs;
   }
-  std::vector<Value> tracked;
-  for (const auto* mcv : {&l_mcv, &r_mcv}) {
-    for (const auto& entry : *mcv) {
-      if (entry.truncated || IsDoubleNaN(entry.value)) {
-        continue;
-      }
-      if (std::ranges::none_of(tracked, [&](const Value& v) {
-            return same_collation
-                       ? (v.type == entry.value.type &&
-                          CompareUnderCollation(v, entry.value, coll) == 0)
-                       : SameValue(v, entry.value);
-          })) {
-        tracked.push_back(entry.value);
-      }
-    }
-  }
   double matched_mcv_ndv = 0.0;
-  for (const Value& value : tracked) {
-    const double l = std::min(l_mass, EstimateEqual(value));
-    const double r = std::min(r_mass, other.EstimateEqual(value));
+  const auto record_mcv_pair = [&](double l_raw, double r_raw) {
+    const double l = std::min(l_mass, l_raw);
+    const double r = std::min(r_mass, r_raw);
     pairs += l * r;
     l_mass -= l;
     r_mass -= r;
@@ -4153,6 +4191,138 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
     r_ndv -= r > 0.0 ? 1.0 : 0.0;
     if (l > 0.0 && r > 0.0) {
       matched_mcv_ndv += 1.0;
+    }
+  };
+  if (!l_mcv.empty() || !r_mcv.empty()) {
+    const auto fast_mcv_ok = [](const ValueFrequency& f, ValueType t) {
+      if (f.count == 0 || f.value.type != t || f.value.IsVector()) {
+        return false;
+      }
+      if (f.value.type == ValueType::kVarChar ||
+          f.value.type == ValueType::kBytes) {
+        return f.value.value.varchar_value.size() <= kStoredStringPrefixLength;
+      }
+      if (f.value.type == ValueType::kArray ||
+          f.value.type == ValueType::kStruct) {
+        return f.value.Size() <= kMaxCompactCompositeBytes;
+      }
+      return true;
+    };
+    const auto ci_text = [coll](const Value& v) {
+      return coll == Collation::kCaseInsensitive &&
+             v.type == ValueType::kVarChar && !v.IsInterval() && !v.IsJson();
+    };
+    const auto cmp_mcv = [&](const Value& a, const Value& b) {
+      if (const bool ca = ci_text(a), cb = ci_text(b); ca != cb) {
+        return ca ? 1 : -1;
+      }
+      return CmpStatsVal(a, b, coll);
+    };
+    bool all_fast =
+        same_collation && distinct_count_ > 0 && other.distinct_count_ > 0;
+    std::vector<size_t> l_idx;
+    std::vector<size_t> r_idx;
+    if (all_fast) {
+      l_idx.reserve(l_mcv.size());
+      r_idx.reserve(r_mcv.size());
+      for (size_t i = 0; i < l_mcv.size(); ++i) {
+        if (l_mcv[i].truncated || IsDoubleNaN(l_mcv[i].value)) {
+          continue;
+        }
+        if (!fast_mcv_ok(l_mcv[i], type_)) {
+          all_fast = false;
+          break;
+        }
+        l_idx.push_back(i);
+      }
+    }
+    if (all_fast) {
+      for (size_t i = 0; i < r_mcv.size(); ++i) {
+        if (r_mcv[i].truncated || IsDoubleNaN(r_mcv[i].value)) {
+          continue;
+        }
+        if (!fast_mcv_ok(r_mcv[i], other.type_)) {
+          all_fast = false;
+          break;
+        }
+        r_idx.push_back(i);
+      }
+    }
+    if (all_fast) {
+      auto sort_dedup = [&](const std::vector<ValueFrequency>& mcv,
+                            std::vector<size_t>& idx) {
+        if (idx.size() <= 1) {
+          return;
+        }
+        std::ranges::stable_sort(idx, [&](size_t a, size_t b) {
+          const int c = cmp_mcv(mcv[a].value, mcv[b].value);
+          return c != 0 ? c < 0 : a < b;
+        });
+        size_t out_n = 1;
+        for (size_t i = 1; i < idx.size(); ++i) {
+          if (cmp_mcv(mcv[idx[out_n - 1]].value, mcv[idx[i]].value) != 0) {
+            idx[out_n++] = idx[i];
+          }
+        }
+        idx.resize(out_n);
+      };
+      sort_dedup(l_mcv, l_idx);
+      sort_dedup(r_mcv, r_idx);
+      const double l_nn = Dbl(non_null_count_);
+      const double r_nn = Dbl(other.non_null_count_);
+      McvMassSummary l_sum;
+      McvMassSummary r_sum;
+      size_t li = 0;
+      size_t ri = 0;
+      while (li < l_idx.size() && ri < r_idx.size()) {
+        const ValueFrequency& lf = l_mcv[l_idx[li]];
+        const ValueFrequency& rf = r_mcv[r_idx[ri]];
+        const int c = cmp_mcv(lf.value, rf.value);
+        if (c == 0) {
+          record_mcv_pair(std::min(l_nn, Dbl(lf.count) * dist_scale_),
+                          std::min(r_nn, Dbl(rf.count) * other.dist_scale_));
+          ++li;
+          ++ri;
+        } else if (c < 0) {
+          record_mcv_pair(
+              std::min(l_nn, Dbl(lf.count) * dist_scale_),
+              EstimateEqualImpl(other, lf.value, /*check_mcv=*/false, &r_sum));
+          ++li;
+        } else {
+          record_mcv_pair(
+              EstimateEqualImpl(*this, rf.value, /*check_mcv=*/false, &l_sum),
+              std::min(r_nn, Dbl(rf.count) * other.dist_scale_));
+          ++ri;
+        }
+      }
+      while (li < l_idx.size()) {
+        const ValueFrequency& lf = l_mcv[l_idx[li++]];
+        record_mcv_pair(
+            std::min(l_nn, Dbl(lf.count) * dist_scale_),
+            EstimateEqualImpl(other, lf.value, /*check_mcv=*/false, &r_sum));
+      }
+      while (ri < r_idx.size()) {
+        const ValueFrequency& rf = r_mcv[r_idx[ri++]];
+        record_mcv_pair(
+            EstimateEqualImpl(*this, rf.value, /*check_mcv=*/false, &l_sum),
+            std::min(r_nn, Dbl(rf.count) * other.dist_scale_));
+      }
+    } else {
+      std::vector<Value> tracked_raw;
+      tracked_raw.reserve(l_mcv.size() + r_mcv.size());
+      for (const auto* mcv : {&l_mcv, &r_mcv}) {
+        for (const auto& entry : *mcv) {
+          if (!entry.truncated && !IsDoubleNaN(entry.value)) {
+            tracked_raw.push_back(entry.value);
+          }
+        }
+      }
+      const std::vector<size_t> keep = FirstDistinctValueIndices(
+          tracked_raw, same_collation ? coll : Collation::kNone);
+      for (size_t i : keep) {
+        const Value& value = tracked_raw[i];
+        record_mcv_pair(EstimateEqual(value), other.EstimateEqual(value));
+      }
     }
   }
   if (histograms_disjoint || l_mass <= 0.0 || r_mass <= 0.0) {
@@ -4175,45 +4345,76 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
       std::vector<stats::FactorJoinBin> factor_bins;
       factor_bins.reserve((l_hist.size() - l_start) +
                           (r_hist.size() - r_start));
+      struct BucketPosCache {
+        bool open_ready{false};
+        bool open{false};
+        bool pos_ready{false};
+        size_t lcp{0};
+        long double lo{0.0L};
+        long double hi{0.0L};
+        long double span{0.0L};
+        void Reset() {
+          open_ready = false;
+          pos_ready = false;
+        }
+        bool Open(const std::vector<HistogramBucket>& h, size_t idx,
+                  Collation c) {
+          if (!open_ready) {
+            open = IsBucketLeftOpen(h, idx, c);
+            open_ready = true;
+          }
+          return open;
+        }
+        void EnsurePos(const HistogramBucket& b, uint8_t coll_id) {
+          if (!pos_ready) {
+            lcp = CommonPrefixLen(b.lower, b.upper, coll_id);
+            lo = Position(b.lower, coll_id, lcp);
+            hi = Position(b.upper, coll_id, lcp);
+            span = hi - lo;
+            pos_ready = true;
+          }
+        }
+      };
       size_t li = l_start, ri = r_start;
+      BucketPosCache lcache, rcache;
       while (li < l_hist.size() && ri < r_hist.size()) {
         const auto& lb = l_hist[li];
         const auto& rb = r_hist[ri];
-        const bool l_open = IsBucketLeftOpen(l_hist, li, coll);
-        const bool r_open = IsBucketLeftOpen(r_hist, ri, coll);
-        const int lr = CompareUnderCollation(lb.upper, rb.lower, coll);
-        if (lr < 0 || (lr == 0 && r_open)) {
+        const int lr = CmpStatsVal(lb.upper, rb.lower, coll);
+        if (lr < 0 || (lr == 0 && rcache.Open(r_hist, ri, coll))) {
           ++li;
+          lcache.Reset();
           continue;
         }
-        const int rl = CompareUnderCollation(rb.upper, lb.lower, coll);
-        if (rl < 0 || (rl == 0 && l_open)) {
+        const int rl = CmpStatsVal(rb.upper, lb.lower, coll);
+        if (rl < 0 || (rl == 0 && lcache.Open(l_hist, li, coll))) {
           ++ri;
+          rcache.Reset();
           continue;
         }
-        const Value& ov_lo =
-            CompareUnderCollation(lb.lower, rb.lower, coll) >= 0 ? lb.lower
-                                                                 : rb.lower;
-        const Value& ov_hi =
-            CompareUnderCollation(lb.upper, rb.upper, coll) <= 0 ? lb.upper
-                                                                 : rb.upper;
-        auto frac = [&](const HistogramBucket& b) -> double {
-          const size_t lcp = CommonPrefixLen(b.lower, b.upper, collation_);
-          const long double b_lo = Position(b.lower, collation_, lcp);
-          const long double b_hi = Position(b.upper, collation_, lcp);
-          const long double span = b_hi - b_lo;
-          if (!std::isfinite(span) || span <= 0.0L) {
+        const bool l_lo_wins = CmpStatsVal(lb.lower, rb.lower, coll) >= 0;
+        const int ucmp = CmpStatsVal(lb.upper, rb.upper, coll);
+        const bool l_hi_wins = ucmp <= 0;
+        const Value& ov_lo = l_lo_wins ? lb.lower : rb.lower;
+        const Value& ov_hi = l_hi_wins ? lb.upper : rb.upper;
+        auto frac = [&](const HistogramBucket& b, BucketPosCache& cache,
+                        bool reuse_lo, bool reuse_hi) -> double {
+          cache.EnsurePos(b, collation_);
+          if (!std::isfinite(cache.span) || cache.span <= 0.0L) {
             return 1.0;
           }
-          const long double sub = Position(ov_hi, collation_, lcp) -
-                                  Position(ov_lo, collation_, lcp);
+          const long double p_lo =
+              reuse_lo ? cache.lo : Position(ov_lo, collation_, cache.lcp);
+          const long double p_hi =
+              reuse_hi ? cache.hi : Position(ov_hi, collation_, cache.lcp);
+          const long double sub = p_hi - p_lo;
           if (!std::isfinite(sub) || sub <= 0.0L) {
             return 1.0 / std::max(1.0, Dbl(b.distinct));
           }
-          return std::clamp(Dbl(sub / span), 0.0, 1.0);
+          return std::clamp(Dbl(sub / cache.span), 0.0, 1.0);
         };
-        const double fl = frac(lb);
-        const double fr = frac(rb);
+        const double fl = frac(lb, lcache, l_lo_wins, l_hi_wins);
+        const double fr = frac(rb, rcache, !l_lo_wins, !l_hi_wins);
         const double l_cnt = Dbl(lb.count) * dist_scale_ * l_scale * fl;
         const double r_cnt = Dbl(rb.count) * other.dist_scale_ * r_scale * fr;
         const double l_d = std::max(1.0, Dbl(lb.distinct) * fl);
@@ -4223,14 +4424,17 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
             .left_mass = l_cnt,
             .right_mass = r_cnt,
         });
-        const int ucmp = CompareUnderCollation(lb.upper, rb.upper, coll);
         if (ucmp < 0) {
           ++li;
+          lcache.Reset();
         } else if (ucmp > 0) {
           ++ri;
+          rcache.Reset();
         } else {
           ++li;
           ++ri;
+          lcache.Reset();
+          rcache.Reset();
         }
       }
       residual_pairs = stats::EstimateFactorJoin(factor_bins);
