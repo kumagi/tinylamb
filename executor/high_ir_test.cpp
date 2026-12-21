@@ -1743,6 +1743,61 @@ TEST(HighProgramTest, ArithmeticPrefixRebindsAndReplaysInLogicalOrder) {
   }
 }
 
+TEST(HighProgramTest, FixedWidthInvariantsRebindDatesAndFloatingPoint) {
+  using enum BinaryOperation;
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  DataChunk input(schema);
+  input.Append(Row({Value(10)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(-1)}));
+  input.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
+  const auto day = Value::Date("2024-02-29");
+  const auto next = Value::Date("2024-03-01");
+  const auto a = ColumnValueExp("t.a");
+  auto literal = [](Value v) { return ConstantValueExp(std::move(v)); };
+  const auto date = BinaryExpressionExp(literal(day), kLessThan, literal(next));
+  const auto ratio =
+      BinaryExpressionExp(literal(Value(5.0)), kDivide, literal(Value(2)));
+  for (const auto& expr : {date, BinaryExpressionExp(a, kAdd, ratio)}) {
+    LambProjectionStage::Bound bound{};
+    const auto item =
+        LambProjectionStage::Match(0, expr, schema, &bound.literals);
+    ASSERT_TRUE(item);
+    bound.stage = *item;
+    const bool comparison = expr == date;
+    EXPECT_EQ(item->program.InvariantMask(),
+              comparison ? std::vector<uint8_t>({1, 1, 1})
+                         : std::vector<uint8_t>({0, 1, 1, 1}));
+    ASSERT_EQ(bound.literals.words.size(), 2U);
+    for (bool jit : {false, true}) {
+      if (jit) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+        ASSERT_TRUE(bound.kernel);
+      }
+      for (bool rebind : {false, true}) {
+        bound.literals.words[0] =
+            comparison ? (rebind ? next : day).DateDays()
+                       : std::bit_cast<int64_t>(rebind ? -3.0 : 5.0);
+        bool attempted{};
+        ASSIGN_OR_ASSERT_FAIL(ColumnVector, result,
+                              bound.Evaluate(input, schema, &attempted));
+        EXPECT_EQ(attempted, jit);
+        for (size_t i = 0; i < input.Size(); ++i) {
+          const auto row = input.RowAt(i);
+          const auto expected =
+              comparison ? Value(!rebind)
+              : row[0].IsNull()
+                  ? Value()
+                  : Value(static_cast<double>(row[0].value.int_value) +
+                          (rebind ? -1.5 : 2.5));
+          EXPECT_EQ(result.ValueAt(i), expected);
+        }
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, QueryOnlyDivisionRespectsEmptyAndRepeatedRows) {
   const Schema schema("t", {Column("a", ValueType::kInt64)});
   DataChunk input(schema);
@@ -1760,6 +1815,7 @@ TEST(HighProgramTest, QueryOnlyDivisionRespectsEmptyAndRepeatedRows) {
         LambProjectionStage::Match(0, expr, schema, &bound.literals);
     ASSERT_TRUE(item);
     ASSERT_TRUE(item->inputs.empty());
+    EXPECT_EQ(item->program.InvariantMask(), (std::vector<uint8_t>{1, 1, 1}));
     bound.stage = *item;
     for (bool jit : {false, true}) {
       if (jit) {

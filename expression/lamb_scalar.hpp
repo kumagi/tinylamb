@@ -390,7 +390,8 @@ struct LambScalar {
     size_t end = 0;
     for (size_t id = 0; id < code.size(); ++id) {
       const auto& op = code[id];
-      if (op.type != ValueType::kInt64) continue;
+      // Only self-contained words survive lane-arena reclamation.
+      if (!FixedWidth(op.type)) continue;
       if (op.kind == kLiteral || op.kind == kNull) {
         if (ready.empty()) ready.resize(code.size());
         ready[id] = 1;

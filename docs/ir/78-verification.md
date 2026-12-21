@@ -176,6 +176,8 @@
 
 [CheckedInvariantOverflowRequiresAPassingRow](../../expression/jit_test.cpp) では入力列の読み込みを二つの定数の間に挟み、加算がオーバーフローした後に 0 を掛ける。全行拒否時は成功し、通過時は出力を書かず失敗する。再束縛後の通常入力と重複選択の結果も照合した。LLVM の最適化前後とも入口に検査付き加算と乗算が各 1 か所、行依存の減算は両ループに各 1 か所だった。[ArithmeticPrefixRebindsAndReplaysInLogicalOrder](../../executor/high_ir_test.cpp) は通常評価と JIT で空入力、失敗、再束縛、NULL、重複行を検査する。
 
+[FixedWidthInvariantsRebindDatesAndFloatingPoint と QueryOnlyDivisionRespectsEmptyAndRepeatedRows](../../executor/high_ir_test.cpp) で DATE 比較、DOUBLE と INT64 の混合演算、整数同士の除算についてマスクを検査する。日付と浮動小数点数の再束縛、NULL、重複選択、空入力でのゼロ除算抑止を通常評価と LLVM で照合する。
+
 ### W0 で固定する数値回帰
 
 - `M = INT64_MAX` とする。`[M, 1, -1]` の SUM は M になる。64 bit で失った値を後から拡幅する実装を拒否する。
