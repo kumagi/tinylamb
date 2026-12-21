@@ -1201,18 +1201,18 @@ TEST(PlanExtraTest, PlanExtraCoverageBoost) {
       NamedExpression("min_missing", std::make_shared<AggregateExpression>(
                                          AggregationType::kMin,
                                          ColumnValueExp("no_such_col")))};
-  AggregationPlan sort_agg(child, agg_types, AggregationStrategy::kSort);
-  EXPECT_NE(sort_agg.ToString().find("SortAggregate"), std::string::npos);
+  AggregationPlan hash_agg(child, agg_types, AggregationStrategy::kHash);
+  EXPECT_NE(hash_agg.ToString().find("HashAggregate"), std::string::npos);
   AggregationPlan stream_agg(child, agg_types, AggregationStrategy::kStream);
   EXPECT_NE(stream_agg.ToString().find("StreamAggregate"), std::string::npos);
-  EXPECT_EQ(sort_agg.GetSchema().GetColumn(3).Type(), ValueType::kDouble);
-  EXPECT_EQ(sort_agg.GetSchema().GetColumn(4).Type(), ValueType::kVarChar);
-  EXPECT_EQ(sort_agg.GetSchema().GetColumn(5).Type(), ValueType::kDate);
-  EXPECT_EQ(sort_agg.GetSchema().GetColumn(6).Type(), ValueType::kInt64);
-  EXPECT_EQ(sort_agg.GetSchema().GetColumn(7).Type(), ValueType::kVarChar);
-  EXPECT_EQ(sort_agg.GetSchema().GetColumn(8).Type(), ValueType::kDate);
-  EXPECT_EQ(sort_agg.GetSchema().GetColumn(9).Type(), ValueType::kArray);
-  EXPECT_EQ(sort_agg.GetSchema().GetColumn(10).Type(), ValueType::kInt64);
+  EXPECT_EQ(hash_agg.GetSchema().GetColumn(3).Type(), ValueType::kDouble);
+  EXPECT_EQ(hash_agg.GetSchema().GetColumn(4).Type(), ValueType::kVarChar);
+  EXPECT_EQ(hash_agg.GetSchema().GetColumn(5).Type(), ValueType::kDate);
+  EXPECT_EQ(hash_agg.GetSchema().GetColumn(6).Type(), ValueType::kInt64);
+  EXPECT_EQ(hash_agg.GetSchema().GetColumn(7).Type(), ValueType::kVarChar);
+  EXPECT_EQ(hash_agg.GetSchema().GetColumn(8).Type(), ValueType::kDate);
+  EXPECT_EQ(hash_agg.GetSchema().GetColumn(9).Type(), ValueType::kArray);
+  EXPECT_EQ(hash_agg.GetSchema().GetColumn(10).Type(), ValueType::kInt64);
 
   MinMaxIndexPlan sum_invalid(
       child,

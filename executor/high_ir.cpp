@@ -222,7 +222,7 @@ void BindHighProperties(const PlanBase& plan, LambOp& ins) {
       }
     }
     spec->explain = agg.ToString();
-    spec->ordered = agg.Strategy() != AggregationStrategy::kHash;
+    spec->ordered = agg.Strategy() == AggregationStrategy::kStream;
     spec->case_insensitive =
         agg.OrderCollation() == Collation::kCaseInsensitive;
     if (agg.Strategy() == AggregationStrategy::kStream && agg.Child() &&

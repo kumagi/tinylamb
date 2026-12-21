@@ -1,15 +1,15 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under the Apache-2.0. */
 // The plan half of the grouped aggregation shapes (plan/aggregation_plan.hpp):
-// one GROUP BY payload, three physical algorithms, and the order contract each
+// one GROUP BY payload, two physical algorithms, and the order contract each
 // shape may promise.
 //
 // What the plan layer owns:
 //   * the payload every shape receives (group keys, aggregates, HAVING, the
 //     estimated group count, the memory policy) and the output row shape it
 //     implies (keys then aggregates);
-//   * the properties the shapes differ on: no order for the hash table, the
-//     group-key order for the sort runs, and the group-key order for the
-//     streaming shape under its input-order contract;
+//   * the properties the shapes differ on: no order for the hash table (the
+//     Sort enforcer supplies order when required), and the group-key order for
+//     the streaming shape under its input-order contract;
 //   * the memory contract (budget -> group capacity) and the EXPLAIN name;
 //   * which shapes the `aggregation` implementation rule offers, and when.
 //
@@ -669,13 +669,11 @@ TEST_F(AggregateShapeTest, EveryShapeCarriesTheSamePayloadAndOutputShape) {
   payload.having = HavingGreaterThan("total", 10.0);
   const std::shared_ptr<HashAggregatePlan> hash =
       std::make_shared<HashAggregatePlan>(Leaf(), payload);
-  const std::shared_ptr<SortAggregatePlan> sort =
-      std::make_shared<SortAggregatePlan>(Leaf(), payload);
   const std::shared_ptr<StreamAggregatePlan> stream =
       std::make_shared<StreamAggregatePlan>(Leaf(), payload);
 
   for (const std::shared_ptr<AggregationPlan>& plan :
-       std::vector<std::shared_ptr<AggregationPlan>>{hash, sort, stream}) {
+       std::vector<std::shared_ptr<AggregationPlan>>{hash, stream}) {
     EXPECT_EQ(plan->GroupKeys().size(), 1U);
     EXPECT_EQ(plan->GroupKeys().front().name, "k");
     EXPECT_EQ(plan->Aggregates().size(), 2U);
@@ -701,12 +699,9 @@ TEST_F(AggregateShapeTest, EveryShapeCarriesTheSamePayloadAndOutputShape) {
     // DISTINCT above this node.
     EXPECT_TRUE(plan->EnforcesDistinct());
     EXPECT_EQ(plan->StrategyName(),
-              plan == hash
-                  ? "HashAggregate"
-                  : (plan == sort ? "SortAggregate" : "StreamAggregate"));
+              plan == hash ? "HashAggregate" : "StreamAggregate");
   }
   EXPECT_EQ(hash->Strategy(), AggregationStrategy::kHash);
-  EXPECT_EQ(sort->Strategy(), AggregationStrategy::kSort);
   EXPECT_EQ(stream->Strategy(), AggregationStrategy::kStream);
 }
 
@@ -727,15 +722,12 @@ TEST_F(AggregateShapeTest, TheLegacyScalarPayloadKeepsItsHistoricalShape) {
   base.Dump(dump, 0);
   EXPECT_NE(dump.str().find("HashAggregate {"), std::string::npos)
       << dump.str();
-  // The three shape types still accept the keyless payload directly, and their
+  // Both shape types still accept the keyless payload directly, and their
   // names stay distinct so EXPLAIN can tell them apart.
   const HashAggregatePlan hash(Leaf(), aggregates);
-  const SortAggregatePlan sort(Leaf(), aggregates);
   const StreamAggregatePlan stream(Leaf(), aggregates);
-  EXPECT_NE(hash.ToString(), sort.ToString());
-  EXPECT_NE(sort.ToString(), stream.ToString());
+  EXPECT_NE(hash.ToString(), stream.ToString());
   EXPECT_EQ(hash.StrategyName(), "HashAggregate");
-  EXPECT_EQ(sort.StrategyName(), "SortAggregate");
   EXPECT_EQ(stream.StrategyName(), "StreamAggregate");
 }
 
@@ -765,8 +757,6 @@ TEST_F(AggregateShapeTest, ParameterSlotsCoverKeysAggregatesAndHaving) {
        {std::static_pointer_cast<PlanBase>(
             std::make_shared<HashAggregatePlan>(Leaf(), payload)),
         std::static_pointer_cast<PlanBase>(
-            std::make_shared<SortAggregatePlan>(Leaf(), payload)),
-        std::static_pointer_cast<PlanBase>(
             std::make_shared<StreamAggregatePlan>(Leaf(), payload))}) {
     EXPECT_TRUE(plan->ContainsParameterSlots());
     std::vector<Expression> slots;
@@ -784,8 +774,6 @@ TEST_F(AggregateShapeTest, ParameterSlotsCoverKeysAggregatesAndHaving) {
 TEST_F(AggregateShapeTest, OnlyTheOrderedShapesPromiseAnOrder) {
   const std::shared_ptr<HashAggregatePlan> hash =
       std::make_shared<HashAggregatePlan>(Leaf(), GroupedPayload());
-  const std::shared_ptr<SortAggregatePlan> sort =
-      std::make_shared<SortAggregatePlan>(Leaf(), GroupedPayload());
   const std::shared_ptr<StreamAggregatePlan> stream =
       std::make_shared<StreamAggregatePlan>(Leaf(), GroupedPayload());
   const std::vector<bool> ascending{true};
@@ -797,10 +785,10 @@ TEST_F(AggregateShapeTest, OnlyTheOrderedShapesPromiseAnOrder) {
   // order, which is not an order a consumer may rely on.
   EXPECT_FALSE(hash->IsOrderedBy({K()}, ascending));
   EXPECT_FALSE(hash->IsOrderedBy({K()}, ascending, nulls_first));
-  // The sort runs produce the group-key order, and so does the streaming pass
-  // under its input-order contract.
+  // The streaming pass produces the group-key order under its input-order
+  // contract.
   for (const std::shared_ptr<AggregationPlan>& plan :
-       std::vector<std::shared_ptr<AggregationPlan>>{sort, stream}) {
+       std::vector<std::shared_ptr<AggregationPlan>>{stream}) {
     EXPECT_TRUE(plan->IsOrderedBy({K()}, ascending)) << plan->ToString();
     EXPECT_TRUE(plan->IsOrderedBy({K()}, ascending, nulls_first))
         << plan->ToString();
@@ -837,14 +825,10 @@ TEST_F(AggregateShapeTest, OrderedShapesRejectAnAmbiguousKeyName) {
   const auto right = ColumnValueExp(ColumnName("r", "k"));
   AggregatePayload payload{
       .group_keys = {NamedExpression("k", right), NamedExpression("k", left)}};
-  const SortAggregatePlan sort(Leaf(), payload);
   const StreamAggregatePlan stream(Leaf(), payload);
-  for (const AggregationPlan* plan :
-       std::vector<const AggregationPlan*>{&sort, &stream}) {
-    EXPECT_FALSE(plan->IsOrderedBy({K()}, {true}));
-    EXPECT_TRUE(plan->IsOrderedBy({right}, {true}));
-    EXPECT_FALSE(plan->IsOrderedBy({left}, {true}));
-  }
+  EXPECT_FALSE(stream.IsOrderedBy({K()}, {true}));
+  EXPECT_TRUE(stream.IsOrderedBy({right}, {true}));
+  EXPECT_FALSE(stream.IsOrderedBy({left}, {true}));
 }
 
 TEST_F(AggregateShapeTest, TheStreamShapesOrderIsACollatedOne) {
@@ -871,29 +855,23 @@ TEST_F(AggregateShapeTest, ThePolicyDefinesTheGroupCapacityOfEachShape) {
   AggregateMemoryPolicy memory;
   memory.memory_budget_bytes = 64 * kAggregateEstimatedRowBytes;  // 64 groups
   memory.spill_partition_count = 8;
-  memory.merge_window_rows = 16;
 
   AggregatePayload spilled = GroupedPayload();
   spilled.memory = memory;
   const HashAggregatePlan hash(Leaf(), spilled);
-  const SortAggregatePlan sort(Leaf(), spilled);
   const StreamAggregatePlan stream(Leaf(), spilled);
 
   EXPECT_EQ(AggregateGroupCapacity(memory), 64U);
   EXPECT_EQ(hash.RowCapacity(), 64U);
-  EXPECT_EQ(sort.RowCapacity(), 64U);
   // The streaming shape keeps one group, so it has no group table to overflow.
   EXPECT_EQ(stream.RowCapacity(), 1U);
   EXPECT_EQ(hash.SpillPartitionCount(), 8U);
-  EXPECT_EQ(sort.SpillThresholdRows(), 64U);
-  EXPECT_EQ(sort.MergeWindowRows(), 16U);
   EXPECT_EQ(hash.Memory().memory_budget_bytes,
             64U * kAggregateEstimatedRowBytes);
   // The default policy is the optimizer's memory budget expressed in groups.
   const AggregateMemoryPolicy defaults;
   EXPECT_EQ(defaults.memory_budget_bytes, kAggregateDefaultMemoryBudgetBytes);
   EXPECT_EQ(defaults.spill_partition_count, kAggregateDefaultSpillPartitions);
-  EXPECT_EQ(defaults.merge_window_rows, kAggregateDefaultMergeWindowRows);
   EXPECT_EQ(AggregateGroupCapacity(),
             defaults.memory_budget_bytes / kAggregateEstimatedRowBytes);
   EXPECT_EQ(AggregateSpillPartitionCount(), defaults.spill_partition_count);
@@ -919,25 +897,20 @@ TEST_F(AggregateShapeTest, ExplainNamesTheShapeItsKeysAndItsMemoryContract) {
   AggregateMemoryPolicy memory;
   memory.memory_budget_bytes = 320;  // 5 groups of the estimated width
   memory.spill_partition_count = 4;
-  memory.merge_window_rows = 8;
   AggregatePayload budgeted = GroupedPayload();
   budgeted.memory = memory;
   const Plan hash = std::make_shared<HashAggregatePlan>(Leaf(), budgeted);
-  const Plan sort = std::make_shared<SortAggregatePlan>(Leaf(), budgeted);
   const Plan stream = std::make_shared<StreamAggregatePlan>(Leaf(), budgeted);
 
   EXPECT_EQ(hash->ToString(),
             "HashAggregate: [k] {n: COUNT(*), total: SUM(v)} (hash table, "
             "budget=320B, groups=5)");
-  EXPECT_EQ(sort->ToString(),
-            "SortAggregate: [k] {n: COUNT(*), total: SUM(v)} (sort runs, "
-            "budget=320B, run_rows=5, window=8)");
   EXPECT_EQ(stream->ToString(),
             "StreamAggregate: [k] {n: COUNT(*), total: SUM(v)} (streaming, "
             "groups=1)");
   // The name before the first colon is what the memo reports as the physical
   // operator, so no shape may hide a colon in its name.
-  for (const Plan& plan : {hash, sort, stream}) {
+  for (const Plan& plan : {hash, stream}) {
     const std::string text = plan->ToString();
     ASSERT_NE(text.find(':'), std::string::npos) << text;
     EXPECT_EQ(text.substr(0, text.find(':')),
@@ -958,10 +931,10 @@ TEST_F(AggregateShapeTest, ExplainInfoCarriesTheRuleAndTheDeliveredOrdering) {
   required.ordering = {ColumnName("k")};
   required.sort_ascending = {true};
 
-  // An ordered child, so all three shapes are on the table.
+  // An ordered child, so both shapes are on the table.
   std::vector<PlanAlternative> alternatives =
       ApplyAggregationRule(OrderedLeaf(), {K()});
-  ASSERT_EQ(alternatives.size(), 3U) << ShapeList(alternatives);
+  ASSERT_EQ(alternatives.size(), 2U) << ShapeList(alternatives);
   const Expression& key = K();
   const std::vector<bool> ascending{true};
   const std::vector<std::optional<bool>> nulls_first{true};
@@ -978,9 +951,10 @@ TEST_F(AggregateShapeTest, ExplainInfoCarriesTheRuleAndTheDeliveredOrdering) {
     EXPECT_EQ(info.provided_properties.find("k ASC") != std::string::npos,
               promises_order)
         << info.provided_properties;
-    // The delivered order is what the shape promises, and only the two ordered
-    // shapes promise it: a consumer that needs the group-key order gets it from
-    // them for free, while the hash table makes the search pay for a sort.
+    // The delivered order is what the shape promises, and only the streaming
+    // shape promises it: a consumer that needs the group-key order gets it from
+    // StreamAggregate for free, while the hash table relies on the Sort
+    // enforcer.
     const bool ordered =
         alternative.plan->IsOrderedBy({key}, ascending, nulls_first);
     EXPECT_EQ(ordered, promises_order) << info.physical_operator;
@@ -990,31 +964,22 @@ TEST_F(AggregateShapeTest, ExplainInfoCarriesTheRuleAndTheDeliveredOrdering) {
 // ------------------------------------------------------- implementation rule
 // --
 
-TEST_F(AggregateShapeTest, TheRuleOffersBothGroupedShapesAndTheKeylessStream) {
+TEST_F(AggregateShapeTest, TheRuleOffersHashForUnorderedGroupedInput) {
   const std::vector<PlanAlternative> alternatives =
       ApplyAggregationRule(Leaf(), {K()});
-  // A grouped node offers the hash table and the sort runs; the streaming shape
-  // needs an ordered input, and this leaf is unordered.
-  EXPECT_EQ(ShapeNames(alternatives),
-            (std::vector<std::string>{"HashAggregate", "SortAggregate"}));
+  // A grouped node over an unordered input offers only the hash table; the
+  // streaming shape needs an ordered input, and ordered consumers use the Sort
+  // enforcer.
+  ASSERT_EQ(ShapeNames(alternatives),
+            (std::vector<std::string>{"HashAggregate"}));
   const auto hash =
       std::dynamic_pointer_cast<HashAggregatePlan>(alternatives[0].plan);
   ASSERT_NE(hash, nullptr);
   EXPECT_EQ(hash->GroupKeys().size(), 1U);
   EXPECT_EQ(hash->Aggregates().size(), 2U);
-  const auto sort =
-      std::dynamic_pointer_cast<SortAggregatePlan>(alternatives[1].plan);
-  ASSERT_NE(sort, nullptr);
-  EXPECT_EQ(sort->GroupKeys().size(), 1U);
-  // The empty leaf has no output groups to sort after the hash pass.
   EXPECT_DOUBLE_EQ(alternatives[0].estimated_rows, 0.0);
-  EXPECT_DOUBLE_EQ(alternatives[1].local_cost, alternatives[0].local_cost);
-  // Both report the estimated group count the parent costs against.
-  EXPECT_EQ(alternatives[0].estimated_rows, alternatives[1].estimated_rows);
   EXPECT_EQ(alternatives[0].plan->EmitRowCount(),
             static_cast<size_t>(alternatives[0].estimated_rows));
-  EXPECT_EQ(alternatives[1].plan->EmitRowCount(),
-            static_cast<size_t>(alternatives[1].estimated_rows));
 }
 
 TEST_F(AggregateShapeTest, TheStreamShapeNeedsAnOrderedInput) {
@@ -1022,22 +987,20 @@ TEST_F(AggregateShapeTest, TheStreamShapeNeedsAnOrderedInput) {
   // use the streaming shape, which is a single pass with no table and no sort.
   const std::vector<PlanAlternative> ordered =
       ApplyAggregationRule(OrderedLeaf(), {K()});
-  EXPECT_EQ(ShapeNames(ordered),
-            (std::vector<std::string>{"HashAggregate", "SortAggregate",
-                                      "StreamAggregate"}));
+  ASSERT_EQ(ShapeNames(ordered),
+            (std::vector<std::string>{"HashAggregate", "StreamAggregate"}));
   const auto stream =
-      std::dynamic_pointer_cast<StreamAggregatePlan>(ordered[2].plan);
+      std::dynamic_pointer_cast<StreamAggregatePlan>(ordered[1].plan);
   ASSERT_NE(stream, nullptr);
   EXPECT_TRUE(stream->RequiresOrderedInput());
   EXPECT_EQ(stream->GroupKeys().size(), 1U);
   // A keyless payload is one group, so the streaming shape is valid over any
   // input order and is always offered.
   const std::vector<PlanAlternative> scalar = ApplyAggregationRule(Leaf(), {});
-  EXPECT_EQ(ShapeNames(scalar),
-            (std::vector<std::string>{"HashAggregate", "SortAggregate",
-                                      "StreamAggregate"}));
+  ASSERT_EQ(ShapeNames(scalar),
+            (std::vector<std::string>{"HashAggregate", "StreamAggregate"}));
   const auto scalar_stream =
-      std::dynamic_pointer_cast<StreamAggregatePlan>(scalar[2].plan);
+      std::dynamic_pointer_cast<StreamAggregatePlan>(scalar[1].plan);
   ASSERT_NE(scalar_stream, nullptr);
   EXPECT_FALSE(scalar_stream->RequiresOrderedInput());
   EXPECT_EQ(scalar[0].plan->EmitRowCount(), 1U);
@@ -1046,9 +1009,9 @@ TEST_F(AggregateShapeTest, TheStreamShapeNeedsAnOrderedInput) {
 TEST_F(AggregateShapeTest, AGroupedNodeWithAHavingCarriesTheFilter) {
   const std::vector<PlanAlternative> alternatives =
       ApplyAggregationRule(Leaf(), {K()}, 100.0, /*having=*/true);
-  ASSERT_EQ(alternatives.size(), 2U) << ShapeList(alternatives);
+  ASSERT_EQ(alternatives.size(), 1U) << ShapeList(alternatives);
   EXPECT_EQ(ShapeNames(alternatives),
-            (std::vector<std::string>{"HashAggregate", "SortAggregate"}));
+            (std::vector<std::string>{"HashAggregate"}));
   for (const PlanAlternative& alternative : alternatives) {
     const auto plan =
         std::dynamic_pointer_cast<AggregationPlan>(alternative.plan);
@@ -1118,13 +1081,12 @@ TEST_F(AggregateShapeTest, TheGroupedEstimateIsTheDistinctKeyCount) {
   const Plan wide = std::make_shared<FullScanPlan>(table, *stats);
   const std::vector<PlanAlternative> alternatives =
       ApplyAggregationRule(wide, {ColumnValueExp("wide.k")}, kRows);
-  ASSERT_EQ(alternatives.size(), 2U) << ShapeList(alternatives);
+  ASSERT_EQ(alternatives.size(), 1U) << ShapeList(alternatives);
   // kDistinct distinct keys over kRows rows: the grouped output is one row per
   // distinct key, not one row per input row.
   EXPECT_EQ(alternatives[0].plan->EmitRowCount(), kDistinct)
       << alternatives[0].plan->ToString();
   EXPECT_EQ(alternatives[0].estimated_rows, static_cast<double>(kDistinct));
-  EXPECT_EQ(alternatives[1].plan->EmitRowCount(), kDistinct);
   EXPECT_EQ(ctx.GetStats("wide").Value()->Rows(), kRows);
 }
 
@@ -1132,13 +1094,13 @@ TEST_F(AggregateShapeTest, EveryAlternativeIsExactlyOneStrategy) {
   // The rule offers the shapes as separate alternatives, never as one plan that
   // is two shapes at once: each alternative's dynamic type, its Strategy() and
   // the name the memo reports have to agree, or a consumer (EXPLAIN, the cost
-  // model, the factory) could not tell which algorithm it is looking at. The
-  // three plan types are final, so a cross cast is a compile error rather than
+  // model, the factory) could not tell which algorithm it is looking at.
+  // Both plan types are final, so a cross cast is a compile error rather than
   // a silent second algorithm.
   for (const Plan& child : {Leaf(), OrderedLeaf()}) {
     const std::vector<PlanAlternative> alternatives =
         ApplyAggregationRule(child, {K()});
-    ASSERT_GE(alternatives.size(), 2U) << ShapeList(alternatives);
+    ASSERT_GE(alternatives.size(), 1U) << ShapeList(alternatives);
     std::vector<std::string> names;
     names.reserve(alternatives.size());
     for (const PlanAlternative& alternative : alternatives) {
@@ -1156,20 +1118,6 @@ TEST_F(AggregateShapeTest, EveryAlternativeIsExactlyOneStrategy) {
             nullptr);
         EXPECT_EQ(plan->Strategy(), AggregationStrategy::kHash);
         EXPECT_EQ(
-            std::dynamic_pointer_cast<SortAggregatePlan>(alternative.plan),
-            nullptr);
-        EXPECT_EQ(
-            std::dynamic_pointer_cast<StreamAggregatePlan>(alternative.plan),
-            nullptr);
-      } else if (name == "SortAggregate") {
-        EXPECT_NE(
-            std::dynamic_pointer_cast<SortAggregatePlan>(alternative.plan),
-            nullptr);
-        EXPECT_EQ(plan->Strategy(), AggregationStrategy::kSort);
-        EXPECT_EQ(
-            std::dynamic_pointer_cast<HashAggregatePlan>(alternative.plan),
-            nullptr);
-        EXPECT_EQ(
             std::dynamic_pointer_cast<StreamAggregatePlan>(alternative.plan),
             nullptr);
       } else if (name == "StreamAggregate") {
@@ -1180,20 +1128,14 @@ TEST_F(AggregateShapeTest, EveryAlternativeIsExactlyOneStrategy) {
         EXPECT_EQ(
             std::dynamic_pointer_cast<HashAggregatePlan>(alternative.plan),
             nullptr);
-        EXPECT_EQ(
-            std::dynamic_pointer_cast<SortAggregatePlan>(alternative.plan),
-            nullptr);
       } else {
         FAIL() << "unexpected aggregation shape " << name;
       }
-      // Both grouped shapes are always on the table: the choice between them is
-      // a cost decision over the same payload, never an availability one.
       EXPECT_EQ(plan->GroupKeys().size(), 1U) << name;
       EXPECT_EQ(plan->Aggregates().size(), 2U) << name;
       EXPECT_EQ(alternative.estimated_rows, plan->EmitRowCount()) << name;
     }
     EXPECT_EQ(names[0], "HashAggregate") << ShapeList(alternatives);
-    EXPECT_EQ(names[1], "SortAggregate") << ShapeList(alternatives);
     // No duplicates: the same shape offered twice is a cost tie that would let
     // the search pick an arbitrary one.
     std::vector<std::string> unique(names);
@@ -1205,60 +1147,37 @@ TEST_F(AggregateShapeTest, EveryAlternativeIsExactlyOneStrategy) {
 
 TEST_F(AggregateShapeTest,
        TheStrategyChoiceFollowsTheGroupTableMemoryContract) {
-  // Both grouped shapes price their own memory contract symmetrically via
-  // EstimateMemorySpillCost (O(N * log_F(N / M))): while estimated groups stay
-  // inside AggregateGroupCapacity() neither pays spill, and once they outgrow
-  // it both partitioned hash aggregation and external sort aggregation price
-  // their spill I/O. Without an ordering requirement, partitioned hash stays
-  // cheaper than external sort; when output order is required, SortAggregate
-  // avoids the downstream Sort enforcer and its spill cost.
+  // HashAggregate prices its memory contract via EstimateMemorySpillCost: while
+  // estimated groups stay inside AggregateGroupCapacity() it pays no spill, and
+  // once they outgrow it partitioned hash aggregation prices its spill I/O.
+  // When output order is required over an unordered input, the Sort enforcer
+  // adds the downstream sort separately.
   const size_t kCapacity = AggregateGroupCapacity();
   const std::vector<PlanAlternative> narrow =
       ApplyAggregationRule(WideLeaf(1000), {K()}, 1000.0);
-  ASSERT_EQ(narrow.size(), 2U) << ShapeList(narrow);
+  ASSERT_EQ(narrow.size(), 1U) << ShapeList(narrow);
   const std::vector<PlanAlternative> wide =
       ApplyAggregationRule(WideLeaf(20000000), {K()}, 20000000.0);
-  ASSERT_EQ(wide.size(), 2U) << ShapeList(wide);
+  ASSERT_EQ(wide.size(), 1U) << ShapeList(wide);
 
-  // 1000 estimated groups fit the capacity, so neither shape pays spill.
   EXPECT_LT(narrow[0].plan->EmitRowCount(), kCapacity);
   EXPECT_DOUBLE_EQ(narrow[0].local_cost, 1000.0)
       << "a group table inside the budget costs one pass over the input";
-  EXPECT_GT(narrow[1].local_cost, narrow[0].local_cost);
-  // 20M estimated groups outgrow the budget, so BOTH hash partitioning and
-  // external sort runs price their own sub-quadratic spill costs.
   EXPECT_GT(wide[0].plan->EmitRowCount(), kCapacity);
   EXPECT_GT(wide[0].local_cost, 20000000.0)
       << "an oversized group table must not be priced as one pass";
-  const double sort_in_mem_cost = 20000000.0 * std::log2(20000000.0);
-  EXPECT_GT(wide[1].local_cost, sort_in_mem_cost)
-      << "external sort aggregation must symmetrically price its spill cost";
-  EXPECT_LT(wide[0].local_cost, wide[1].local_cost)
-      << "partitioned hash aggregation stays cheaper than external sort when "
-         "group-key order is not required";
-  // Whichever shape wins, both deliver the same estimated output.
-  EXPECT_EQ(wide[0].estimated_rows, wide[1].estimated_rows);
-  EXPECT_EQ(wide[0].plan->EmitRowCount(), wide[1].plan->EmitRowCount());
-  EXPECT_EQ(wide[0].plan->GetSchema().ColumnCount(),
-            wide[1].plan->GetSchema().ColumnCount());
-  // The priced spill is the optimizer's own memory model over the policy's
-  // units, so the rule and the operator cannot disagree about when the table
-  // outgrows the budget.
+
   cascades::MemoryBudget budget;
   budget.max_memory_bytes =
       static_cast<double>(kAggregateDefaultMemoryBudgetBytes);
   budget.row_size_bytes = static_cast<double>(kAggregateEstimatedRowBytes);
   EXPECT_DOUBLE_EQ(cascades::EstimateMemorySpillCost(
-                       cascades::OperatorCostKind::kSort, 1000.0, budget),
+                       cascades::OperatorCostKind::kHashJoin, 1000.0, budget),
                    0.0);
-  const double wide_sort_spill = cascades::EstimateMemorySpillCost(
-      cascades::OperatorCostKind::kSort, 20000000.0, budget);
-  EXPECT_GT(wide_sort_spill, 0.0);
-  // SortAggregate first builds the same group table, then pays comparison,
-  // output and spill costs for sorting its groups.
-  EXPECT_DOUBLE_EQ(wide[1].local_cost, wide[0].local_cost + sort_in_mem_cost +
-                                           wide[0].estimated_rows +
-                                           wide_sort_spill);
+  const double wide_hash_spill = cascades::EstimateMemorySpillCost(
+      cascades::OperatorCostKind::kHashJoin, 20000000.0, budget);
+  EXPECT_GT(wide_hash_spill, 0.0);
+  EXPECT_DOUBLE_EQ(wide[0].local_cost, 20000000.0 + wide_hash_spill);
   EXPECT_EQ(AggregateGroupCapacity(),
             kAggregateDefaultMemoryBudgetBytes / kAggregateEstimatedRowBytes);
 }
@@ -1281,14 +1200,11 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
   AggregateMemoryPolicy memory;
   memory.memory_budget_bytes = 8 * kAggregateEstimatedRowBytes;
   memory.spill_partition_count = 4;
-  memory.merge_window_rows = 4;
 
   AggregatePayload budgeted = GroupedPayload();
   budgeted.memory = memory;
   const auto hash_plan =
       std::make_shared<HashAggregatePlan>(LeafWith(rows), budgeted);
-  const auto sort_plan =
-      std::make_shared<SortAggregatePlan>(LeafWith(rows), budgeted);
   const auto stream_plan =
       std::make_shared<StreamAggregatePlan>(LeafWith(sorted_rows), budgeted);
 
@@ -1297,9 +1213,6 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
             memory.memory_budget_bytes);
   EXPECT_EQ(hash_plan->SpillPartitionCount(), memory.spill_partition_count);
   EXPECT_EQ(hash_plan->RowCapacity(), 8U);
-  EXPECT_EQ(sort_plan->Strategy(), AggregationStrategy::kSort);
-  EXPECT_EQ(sort_plan->MergeWindowRows(), memory.merge_window_rows);
-  EXPECT_EQ(sort_plan->SpillThresholdRows(), 8U);
   EXPECT_EQ(stream_plan->Strategy(), AggregationStrategy::kStream);
   EXPECT_TRUE(stream_plan->RequiresOrderedInput());
   EXPECT_EQ(stream_plan->RowCapacity(), 1U);
@@ -1308,9 +1221,6 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
   hash_plan->Dump(dump, 0);
   EXPECT_NE(dump.str().find("HashAggregate"), std::string::npos) << dump.str();
   EXPECT_NE(dump.str().find("budget="), std::string::npos) << dump.str();
-  sort_plan->Dump(dump, 0);
-  EXPECT_NE(dump.str().find("SortAggregate"), std::string::npos) << dump.str();
-  EXPECT_NE(dump.str().find("run_rows=8"), std::string::npos) << dump.str();
   stream_plan->Dump(dump, 0);
   EXPECT_NE(dump.str().find("StreamAggregate"), std::string::npos)
       << dump.str();
@@ -1326,20 +1236,16 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
     return out;
   };
   const Executor hash = hash_plan->EmitExecutor(ctx);
-  const Executor sort = sort_plan->EmitExecutor(ctx);
   const Executor stream = stream_plan->EmitExecutor(ctx);
   ASSERT_NE(hash, nullptr);
-  ASSERT_NE(sort, nullptr);
   ASSERT_NE(stream, nullptr);
 
   std::vector<Row> hash_out = drain(hash);
-  const std::vector<Row> sort_out = drain(sort);
   const std::vector<Row> stream_out = drain(stream);
   std::ranges::sort(hash_out, [](const Row& a, const Row& b) {
     return a[0].value.int_value < b[0].value.int_value;
   });
   ASSERT_EQ(hash_out.size(), 4U);
-  EXPECT_EQ(sort_out, hash_out);
   EXPECT_EQ(stream_out, hash_out);
   for (int64_t k = 0; k < 4; ++k) {
     EXPECT_EQ(hash_out[static_cast<size_t>(k)][0], Value(k));
@@ -1382,7 +1288,6 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnStrategySettings) {
   AggregateMemoryPolicy memory;
   memory.memory_budget_bytes = 8 * kAggregateEstimatedRowBytes;
   memory.spill_partition_count = 4;
-  memory.merge_window_rows = 4;
   AggregatePayload budgeted = GroupedPayload();
   budgeted.memory = memory;
 
@@ -1394,17 +1299,6 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnStrategySettings) {
   const Executor hash_executor = hash_plan->EmitExecutor(ctx);
   ASSERT_NE(hash_executor, nullptr);
   EXPECT_EQ(hash_executor->GetStatus(), Status::kSuccess);
-
-  const auto sort_plan = std::make_shared<SortAggregatePlan>(
-      std::make_shared<ManyRowLeafPlan>(), budgeted);
-  EXPECT_EQ(sort_plan->SpillThresholdRows(), 8U);
-  EXPECT_EQ(sort_plan->MergeWindowRows(), memory.merge_window_rows);
-  EXPECT_TRUE(sort_plan->IsOrderedBy({K()}, {true}));
-  EXPECT_NE(sort_plan->ToString().find("run_rows=8"), std::string::npos);
-  EXPECT_NE(sort_plan->ToString().find("window=4"), std::string::npos);
-  const Executor sort_executor = sort_plan->EmitExecutor(ctx);
-  ASSERT_NE(sort_executor, nullptr);
-  EXPECT_EQ(sort_executor->GetStatus(), Status::kSuccess);
 
   const auto stream_plan = std::make_shared<StreamAggregatePlan>(
       std::make_shared<ManyRowLeafPlan>(), budgeted);
@@ -1425,26 +1319,19 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnStrategySettings) {
   const Executor hash =
       std::make_shared<HashAggregatePlan>(LeafWith(rows), keyed)
           ->EmitExecutor(ctx);
-  const Executor sort =
-      std::make_shared<SortAggregatePlan>(LeafWith(rows), keyed)
-          ->EmitExecutor(ctx);
   std::vector<Row> hash_rows;
-  std::vector<Row> sort_rows;
   Row row;
   while (hash->Next(&row, nullptr)) {
     hash_rows.push_back(row);
     row = Row();
   }
   EXPECT_EQ(hash->GetStatus(), Status::kSuccess);
-  while (sort->Next(&row, nullptr)) {
-    sort_rows.push_back(row);
-    row = Row();
-  }
-  EXPECT_EQ(sort->GetStatus(), Status::kSuccess);
-  EXPECT_EQ(hash_rows.size(), 4U);
-  ASSERT_EQ(sort_rows.size(), 4U);
+  std::ranges::sort(hash_rows, [](const Row& a, const Row& b) {
+    return a[0].value.int_value < b[0].value.int_value;
+  });
+  ASSERT_EQ(hash_rows.size(), 4U);
   for (int64_t k = 0; k < 4; ++k) {
-    EXPECT_EQ(sort_rows[static_cast<size_t>(k)],
+    EXPECT_EQ(hash_rows[static_cast<size_t>(k)],
               Row({Value(k), Value(int64_t{2}), Value(2.0)}));
   }
 }
@@ -1460,8 +1347,6 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
   for (const Plan& plan :
        {std::static_pointer_cast<PlanBase>(
             std::make_shared<HashAggregatePlan>(LeafWith(rows), payload)),
-        std::static_pointer_cast<PlanBase>(
-            std::make_shared<SortAggregatePlan>(LeafWith(rows), payload)),
         std::static_pointer_cast<PlanBase>(
             std::make_shared<StreamAggregatePlan>(LeafWith(rows), payload))}) {
     const Executor executor = plan->EmitExecutor(ctx);
@@ -1508,8 +1393,6 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
   for (const Plan& plan :
        {std::static_pointer_cast<PlanBase>(std::make_shared<HashAggregatePlan>(
             std::make_shared<ManyRowLeafPlan>(), payload)),
-        std::static_pointer_cast<PlanBase>(std::make_shared<SortAggregatePlan>(
-            std::make_shared<ManyRowLeafPlan>(), payload)),
         std::static_pointer_cast<PlanBase>(
             std::make_shared<StreamAggregatePlan>(
                 std::make_shared<ManyRowLeafPlan>(), payload))}) {
@@ -1524,6 +1407,63 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
     EXPECT_FALSE(executor->Next(&row, nullptr)) << plan->ToString();
     EXPECT_EQ(executor->GetStatus(), Status::kSuccess) << plan->ToString();
   }
+}
+
+TEST_F(AggregateShapeTest, OrderedGroupBySqlUsesSortEnforcerAndPreservesOrder) {
+  TransactionContext setup = database_->BeginContext();
+  SqlEngine engine(*database_);
+  const auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    std::vector<Row> out;
+    StatusOr<Executor> exec = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(exec.HasValue()) << engine.LastError();
+    if (!exec.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (exec.Value()->Next(&row, nullptr)) {
+      out.push_back(row);
+      row = Row();
+    }
+    EXPECT_EQ(exec.Value()->GetStatus(), Status::kSuccess);
+    return out;
+  };
+  (void)run(setup, "CREATE TABLE grp_ord (k INT64, v INT64);");
+  (void)run(setup,
+            "INSERT INTO grp_ord VALUES (3, 10), (NULL, 5), (1, 2), "
+            "(3, 20), (2, 7), (NULL, 4), (1, 8);");
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  const std::vector<Row> asc =
+      run(ctx,
+          "SELECT k, COUNT(*), SUM(v) FROM grp_ord GROUP BY k ORDER BY k ASC;");
+  const std::vector<Row> asc_nulls_last =
+      run(ctx,
+          "SELECT k, COUNT(*), SUM(v) FROM grp_ord GROUP BY k "
+          "ORDER BY k ASC NULLS LAST;");
+  const std::vector<Row> desc = run(
+      ctx,
+      "SELECT k, COUNT(*), SUM(v) FROM grp_ord GROUP BY k ORDER BY k DESC;");
+
+  ASSERT_EQ(asc.size(), 4U);
+  EXPECT_EQ(asc[0], Row({Value(), Value(int64_t{2}), Value(int64_t{9})}));
+  EXPECT_EQ(asc[1],
+            Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{10})}));
+  EXPECT_EQ(asc[2],
+            Row({Value(int64_t{2}), Value(int64_t{1}), Value(int64_t{7})}));
+  EXPECT_EQ(asc[3],
+            Row({Value(int64_t{3}), Value(int64_t{2}), Value(int64_t{30})}));
+  ASSERT_EQ(asc_nulls_last.size(), 4U);
+  EXPECT_EQ(asc_nulls_last[0], asc[1]);
+  EXPECT_EQ(asc_nulls_last[1], asc[2]);
+  EXPECT_EQ(asc_nulls_last[2], asc[3]);
+  EXPECT_EQ(asc_nulls_last[3], asc[0]);
+  ASSERT_EQ(desc.size(), 4U);
+  EXPECT_EQ(desc[0], asc[3]);
+  EXPECT_EQ(desc[1], asc[2]);
+  EXPECT_EQ(desc[2], asc[1]);
+  EXPECT_EQ(desc[3], asc[0]);
+  ASSERT_SUCCESS(ctx.PreCommit());
 }
 
 // #1014: TopNPlan::EmitRowCount must agree with TopNExecutor on an empty

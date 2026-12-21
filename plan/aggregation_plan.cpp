@@ -206,10 +206,8 @@ TableStatistics plan_detail::GroupedStats(
 }
 
 std::string AggregationPlan::StrategyName() const {
-  return strategy_ == AggregationStrategy::kSort
-             ? "SortAggregate"
-             : (strategy_ == AggregationStrategy::kStream ? "StreamAggregate"
-                                                          : "HashAggregate");
+  return strategy_ == AggregationStrategy::kStream ? "StreamAggregate"
+                                                   : "HashAggregate";
 }
 
 std::string AggregationPlan::GroupKeysToString() const {
@@ -346,24 +344,6 @@ std::string HashAggregatePlan::MemorySuffix() const {
   return " (hash table, budget=" +
          std::to_string(Memory().memory_budget_bytes) +
          "B, groups=" + std::to_string(RowCapacity()) + ")";
-}
-
-std::string SortAggregatePlan::MemorySuffix() const {
-  return " (sort runs, budget=" + std::to_string(Memory().memory_budget_bytes) +
-         "B, run_rows=" + std::to_string(SpillThresholdRows()) +
-         ", window=" + std::to_string(MergeWindowRows()) + ")";
-}
-
-bool SortAggregatePlan::IsOrderedBy(const Exprs& expressions,
-                                    const Bools& ascending) const {
-  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), expressions,
-                                     ascending, nullptr);
-}
-bool SortAggregatePlan::IsOrderedBy(const Exprs& expressions,
-                                    const Bools& ascending,
-                                    const OptBools& nulls_first) const {
-  return DeliversAscendingNullsFirst(GroupKeys(), GetSchema(), expressions,
-                                     ascending, &nulls_first);
 }
 
 std::string StreamAggregatePlan::MemorySuffix() const {

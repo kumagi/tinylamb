@@ -3323,12 +3323,8 @@ Alts ImplAggregation(const RuleArgs& a) {
                 : ch.plan;
   const double hcost =
       rows + SpillCost(c::OperatorCostKind::kHashJoin, orows, pl.memory);
-  // SortAggregatePlan executes as HashAgg(N) followed by Sort(G).
-  const double scost = hcost + SortCmpCost(orows) + orows +
-                       SpillCost(c::OperatorCostKind::kSort, orows, pl.memory);
   Alts alts{
       MkAlt(make_shared<HashAggregatePlan>(in, pl), hcost + carg, orows),
-      MkAlt(make_shared<SortAggregatePlan>(in, pl), scost + carg, orows),
   };
   if (gkeys.empty() || ChildDeliversGroupKeyOrder(ch, gkeys)) {
     alts.push_back(MkAlt(make_shared<StreamAggregatePlan>(in, pl),

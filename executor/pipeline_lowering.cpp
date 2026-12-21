@@ -710,7 +710,7 @@ Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
   if (agg.ReduceSpec()->groups.empty() || !agg.ReduceSpec()->ordered) {
     return Status::kSuccess;
   }
-  // SortAggregate/StreamAggregate promise ascending NULLS FIRST by group keys.
+  // StreamAggregate promises ascending NULLS FIRST by group keys.
   vector<KeySpec> order_keys;
   order_keys.reserve(agg.ReduceSpec()->groups.size());
   for (size_t i = 0; i < agg.ReduceSpec()->groups.size(); ++i) {

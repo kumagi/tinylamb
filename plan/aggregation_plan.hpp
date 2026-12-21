@@ -21,7 +21,6 @@ namespace tinylamb {
 
 enum class AggregationStrategy : uint8_t {
   kHash,    // hash table over group keys, unordered
-  kSort,    // sorted runs over group keys, then sequential pass
   kStream,  // single pass over already-ordered input
 };
 
@@ -29,13 +28,11 @@ inline constexpr size_t kAggregateDefaultMemoryBudgetBytes =
     64UL * 1024UL * 1024UL;
 inline constexpr size_t kAggregateEstimatedRowBytes = 64;
 inline constexpr size_t kAggregateDefaultSpillPartitions = 32;
-inline constexpr size_t kAggregateDefaultMergeWindowRows = 128;
 
 // 0 budget means no shape-level bound (operator follows global budget).
 struct AggregateMemoryPolicy {
   size_t memory_budget_bytes{kAggregateDefaultMemoryBudgetBytes};
   size_t spill_partition_count{kAggregateDefaultSpillPartitions};
-  size_t merge_window_rows{kAggregateDefaultMergeWindowRows};
   size_t estimated_row_bytes{kAggregateEstimatedRowBytes};
 };
 
@@ -152,32 +149,6 @@ class HashAggregatePlan final : public AggregationPlan {
   [[nodiscard]] std::string MemorySuffix() const override;
   [[nodiscard]] size_t SpillPartitionCount() const {
     return AggregateSpillPartitionCount(Memory());
-  }
-};
-
-class SortAggregatePlan final : public AggregationPlan {
- public:
-  SortAggregatePlan(Plan child, AggregatePayload payload)
-      : AggregationPlan(std::move(child), std::move(payload),
-                        AggregationStrategy::kSort) {}
-  SortAggregatePlan(Plan child, std::vector<NamedExpression> aggregates)
-      : AggregationPlan(std::move(child), std::move(aggregates),
-                        AggregationStrategy::kSort) {}
-
-  [[nodiscard]] std::string StrategyName() const override {
-    return "SortAggregate";
-  }
-  [[nodiscard]] std::string MemorySuffix() const override;
-  [[nodiscard]] bool IsOrderedBy(
-      const std::vector<Expression>& expressions,
-      const std::vector<bool>& ascending) const override;
-  [[nodiscard]] bool IsOrderedBy(
-      const std::vector<Expression>& expressions,
-      const std::vector<bool>& ascending,
-      const std::vector<std::optional<bool>>& nulls_first) const override;
-  [[nodiscard]] size_t SpillThresholdRows() const { return RowCapacity(); }
-  [[nodiscard]] size_t MergeWindowRows() const {
-    return Memory().merge_window_rows;
   }
 };
 

@@ -729,13 +729,10 @@ TEST_F(PlanTest, AggregatePhysicalStrategiesHaveDistinctPlanContracts) {
       AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("c1")))};
 
   const HashAggregatePlan hash(child, aggregates);
-  const SortAggregatePlan sort(child, aggregates);
   const StreamAggregatePlan stream(child, aggregates);
   EXPECT_EQ(hash.Strategy(), AggregationStrategy::kHash);
-  EXPECT_EQ(sort.Strategy(), AggregationStrategy::kSort);
   EXPECT_EQ(stream.Strategy(), AggregationStrategy::kStream);
-  EXPECT_NE(hash.ToString(), sort.ToString());
-  EXPECT_NE(sort.ToString(), stream.ToString());
+  EXPECT_NE(hash.ToString(), stream.ToString());
 }
 
 TEST_F(PlanTest, FullScanAccessors) {
