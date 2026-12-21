@@ -2272,8 +2272,8 @@ Status DrainUnmatchedBuildTuples(const PipelineContext* ctx,
   auto append_null_probe_cols = [&]() {
     for (size_t c = 0; c < pschema.ColumnCount(); ++c) {
       const Column& col = pschema.GetColumn(c);
-      ColumnVector nv(col.Type(), col.IsUnsigned());
-      nv.Reserve(take);
+      ColumnVector nv(col.Type(), take);
+      nv.SetUnsigned(col.IsUnsigned());
       for (size_t i = 0; i < take; ++i) {
         nv.Append(Value());
       }

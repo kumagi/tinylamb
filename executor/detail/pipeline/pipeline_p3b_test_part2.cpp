@@ -13525,5 +13525,101 @@ TEST(PipelineP3bTest, HashBuildColumnarGrantSizesNativeTemporalPayloads) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3bTest, TupleBuildUnmatchedDrainKeepsUnsignedProbeColumns) {
+  // Composite signed INT64 keys select the direct tuple build (no columnar
+  // single-key build and no collation promotion on the probe side).
+  Column l_u("u", ValueType::kInt64);
+  l_u.SetUnsigned(true);
+  const Schema l_schema(
+      "l", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            l_u, Column("lid", ValueType::kInt64)});
+  const Schema r_schema(
+      "r", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("rid", ValueType::kInt64)});
+  const uint64_t big = (uint64_t{1} << 63) + 5;
+  auto make_left = [&](int64_t first_key) {
+    return std::vector<Row>{
+        Row({Value(first_key), Value(first_key),
+             Value(static_cast<int64_t>(big)).WithUnsigned(),
+             Value(int64_t{1})}),
+        Row({Value(int64_t{5000}), Value(int64_t{5000}),
+             Value(int64_t{7}).WithUnsigned(), Value(int64_t{2})})};
+  };
+  std::vector<Row> right;
+  for (int64_t i = 0; i < 300; ++i) {
+    right.push_back(Row({Value(i + 1), Value(i + 1), Value(i)}));
+  }
+
+  // Without a probe match, a RIGHT join drains unmatched build tuples into an
+  // empty output chunk, so the NULL probe columns define the chunk layout.
+  for (const auto& [kind, matches] : {std::pair{JoinKind::kRightOuter, false},
+                                      std::pair{JoinKind::kRightOuter, true},
+                                      std::pair{JoinKind::kFullOuter, false},
+                                      std::pair{JoinKind::kFullOuter, true}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << (kind == JoinKind::kRightOuter ? "right" : "full")
+                 << " matches=" << matches);
+    const std::vector<Row> left = make_left(matches ? 1 : 1000);
+    OocHashJoinSpec spec;
+    spec.left_cols = {0, 1};
+    spec.right_cols = {0, 1};
+    spec.left_schema = l_schema;
+    spec.right_schema = r_schema;
+    spec.kind = kind;
+    spec.key_null_safe = {false, false};
+    spec.build_left = false;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    PipelineGraph g;
+    g.output_schema = l_schema + r_schema;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Build",
+        .source = std::make_shared<RowVectorSource>(right),
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(jctx, "Build"),
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "Probe",
+        .source = std::make_shared<OocAdaptiveHashProbeSource>(
+            jctx, std::make_shared<RowVectorSource>(left),
+            std::vector<std::shared_ptr<PipelineOperator>>{}, "Probe"),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    PipelineExecutor exec(nullptr, std::move(g));
+    DataChunk chunk;
+    size_t rows = 0, null_probe_rows = 0;
+    int64_t matched_rid = -1;
+
+    while (exec.NextBatch(&chunk, kDefaultVectorSize) > 0) {
+      EXPECT_TRUE(chunk.ColumnAt(2).IsUnsigned());
+      EXPECT_FALSE(chunk.ColumnAt(3).IsUnsigned());
+      for (size_t i = 0; i < chunk.Size(); ++i) {
+        const Row r = chunk.RowAt(i);
+        ++rows;
+        if (r[3].IsNull()) {
+          ++null_probe_rows;
+          EXPECT_TRUE(r[2].IsNull());
+        } else if (r[3].value.int_value == 1) {
+          EXPECT_TRUE(r[2].IsUnsigned());
+          EXPECT_EQ(static_cast<uint64_t>(r[2].value.int_value), big);
+          if (!r[6].IsNull()) matched_rid = r[6].value.int_value;
+        }
+      }
+      chunk.Reset();
+    }
+
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(matched_rid, matches ? 0 : -1);
+    EXPECT_EQ(null_probe_rows, matches ? 299U : 300U);
+    const size_t unmatched_probe =
+        kind == JoinKind::kFullOuter ? (matches ? 1U : 2U) : 0U;
+    EXPECT_EQ(rows, 300U + unmatched_probe);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
