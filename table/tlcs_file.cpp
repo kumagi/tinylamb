@@ -4934,7 +4934,11 @@ Status WriteDirectoryBlob(const PendingTlcsCommit& pc, std::string* out) {
               gm.body_size, gm.body_crc32c, gm.first_pid, gm.last_pid,
               gm.min_pid, gm.max_pid, b(gm.pids_monotonic));
   }
-  AppendLe(*out, static_cast<uint32_t>(pc.serialized_column_stats.size()));
+  RETURN_IF_FAIL(Require(
+      pc.serialized_column_stats.size() <= TlcsFile::kMaxSerializedStatsBytes,
+      "tlcs stats section too large"));
+  AppendAll(*out, static_cast<uint8_t>(pc.stats_codec),
+            static_cast<uint32_t>(pc.serialized_column_stats.size()));
   out->append(pc.serialized_column_stats);
   for (const auto& s : pc.col_synopses) {
     AppendAll(*out, b(s.has_null), b(s.is_monotonic), b(s.is_unique_nonnull),
@@ -5831,13 +5835,38 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
   RETURN_IF_FAIL(Helper::ParseDirDicts(dir, &pos, f.get()));
   RETURN_IF_FAIL(Helper::ParseDirGroupsMeta(dir, &pos, f.get(), ph.dir_off));
 
+  uint8_t stats_codec_u = 0;
   uint32_t stats_sz = 0;
-  RETURN_IF_FAIL(
-      Require(ReadLe(dir, &pos, &stats_sz) && stats_sz <= dir.size() - pos,
-              "tlcs corrupt stats size"));
-  f->stats_file_offset_ = ph.dir_off + pos;
-  f->stats_file_size_ = stats_sz;
-  if (stats_sz > 0) {
+  RETURN_IF_FAIL(Require(ReadAll(dir, &pos, &stats_codec_u, &stats_sz) &&
+                             stats_sz <= dir.size() - pos,
+                         "tlcs corrupt stats size"));
+  const auto stats_codec = static_cast<TlcsStatsCodec>(stats_codec_u);
+  const std::span<const uint8_t> stats_span(dir.data() + pos, stats_sz);
+  pos += stats_sz;
+  std::string stats_bytes;
+  if (stats_codec == TlcsStatsCodec::kRaw) {
+    RETURN_IF_FAIL(Require(stats_sz <= kMaxSerializedStatsBytes,
+                           "tlcs raw stats exceed size cap"));
+    stats_bytes.assign(reinterpret_cast<const char*>(stats_span.data()),
+                       stats_span.size());
+  } else if (stats_codec == TlcsStatsCodec::kZstd) {
+    // DecompressZstdFrame rejects orig_len > kMaxSerializedStatsBytes before
+    // allocating and verifies the exact content size and payload CRC32C.
+    std::vector<uint8_t> inflated;
+    uint8_t tag = 0, subtag = 0;
+    RETURN_IF_FAIL(Require(
+        stats_sz > 0 &&
+            tlcs_compression::DecompressZstdFrame(stats_span, &tag, &subtag,
+                                                  &inflated,
+                                                  kMaxSerializedStatsBytes) &&
+            tag == kStatsZstdInnerTag && subtag == kStatsZstdInnerSubtag,
+        "tlcs corrupt zstd stats"));
+    stats_bytes.assign(reinterpret_cast<const char*>(inflated.data()),
+                       inflated.size());
+  } else {
+    return Corrupt("tlcs unknown stats codec");
+  }
+  if (!stats_bytes.empty()) {
     // Keep the single kColumnar reservation tied to the shared stats buffer so
     // LSTableBlockLayout / LSTableStore share it with zero copy and zero
     // double-charge, even when outliving the parent TlcsFile.
@@ -5845,7 +5874,8 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
       std::string bytes;
       size_t reserved{0};
       bool emergency{false};
-      ChargedStatsBlob(const char* data, size_t len) : bytes(data, len) {
+      explicit ChargedStatsBlob(std::string&& b) : bytes(std::move(b)) {
+        const size_t len = bytes.size();
         if (Budget::Global().TryReserve(MemoryPoolKind::kColumnar, len, true)) {
           reserved = len;
         } else if (Budget::Global().ReserveEmergency(MemoryPoolKind::kColumnar,
@@ -5854,6 +5884,10 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
           emergency = true;
         }
       }
+      ChargedStatsBlob(const ChargedStatsBlob&) = delete;
+      ChargedStatsBlob& operator=(const ChargedStatsBlob&) = delete;
+      ChargedStatsBlob(ChargedStatsBlob&&) = delete;
+      ChargedStatsBlob& operator=(ChargedStatsBlob&&) = delete;
       ~ChargedStatsBlob() {
         if (reserved > 0) {
           if (emergency) {
@@ -5865,12 +5899,10 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
         }
       }
     };
-    auto holder = std::make_shared<ChargedStatsBlob>(
-        reinterpret_cast<const char*>(dir.data() + pos), stats_sz);
+    auto holder = std::make_shared<ChargedStatsBlob>(std::move(stats_bytes));
     f->serialized_column_stats_ =
         std::shared_ptr<const std::string>(holder, &holder->bytes);
   }
-  pos += stats_sz;
 
   f->col_synopses_.resize(f->column_count_);
   for (auto& s : f->col_synopses_) {
@@ -5915,6 +5947,7 @@ PendingTlcsCommit& PendingTlcsCommit::operator=(
     dir_groups = std::move(o.dir_groups);
     dicts = std::move(o.dicts);
     dict_kinds = std::move(o.dict_kinds);
+    stats_codec = o.stats_codec;
     serialized_column_stats = std::move(o.serialized_column_stats);
     col_synopses = std::move(o.col_synopses);
   }
@@ -6310,7 +6343,26 @@ StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
     pc.col_synopses[c] = ctx.states[c].synopsis.Finish(pc.total_rows);
   }
   if (!ctx.stats.BudgetExceeded() && !ctx.stats.HasVectorColumns()) {
-    pc.serialized_column_stats = ctx.stats.FinishEncoded();
+    std::string raw_stats = ctx.stats.FinishEncoded();
+    // Embedded stats are optional (readers fall back to scanning), so drop an
+    // oversized blob rather than write a file that readers must reject.
+    if (raw_stats.size() <= TlcsFile::kMaxSerializedStatsBytes) {
+      std::vector<uint8_t> framed;
+      if (!ctx.wopt.disable_comp &&
+          tlcs_compression::TryCompressZstdFrame(
+              std::span<const uint8_t>(
+                  reinterpret_cast<const uint8_t*>(raw_stats.data()),
+                  raw_stats.size()),
+              TlcsFile::kStatsZstdInnerTag, TlcsFile::kStatsZstdInnerSubtag,
+              ctx.wopt.zstd_level, &framed)) {
+        pc.stats_codec = TlcsStatsCodec::kZstd;
+        pc.serialized_column_stats.assign(
+            reinterpret_cast<const char*>(framed.data()), framed.size());
+      } else {
+        pc.stats_codec = TlcsStatsCodec::kRaw;
+        pc.serialized_column_stats = std::move(raw_stats);
+      }
+    }
   }
   return pc;
 }

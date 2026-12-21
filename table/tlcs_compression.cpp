@@ -506,7 +506,8 @@ constexpr size_t kZstdHdr = 10U;
 
 template <typename AllocFn>
 bool DecompressZstdFrameImpl(U8Span enc, uint8_t* tag_out, uint8_t* subtag_out,
-                             AllocFn alloc_dst) {
+                             AllocFn alloc_dst,
+                             size_t max_payload = kMaxZstdFramePayloadBytes) {
 #ifdef TINYLAMB_HAS_ZSTD
   if (enc.size() <= kZstdHdr) {
     return false;
@@ -514,7 +515,7 @@ bool DecompressZstdFrameImpl(U8Span enc, uint8_t* tag_out, uint8_t* subtag_out,
   const auto olen = LoadLe<uint32_t>(enc.data() + 2U);
   const auto crc = LoadLe<uint32_t>(enc.data() + 6U);
   const U8Span z = enc.subspan(kZstdHdr);
-  if (olen == 0 || olen > (256U << 20U) ||
+  if (olen == 0 || olen > std::min(max_payload, kMaxZstdFramePayloadBytes) ||
       ZSTD_getFrameContentSize(z.data(), z.size()) != olen) {
     return false;
   }
@@ -537,7 +538,7 @@ bool DecompressZstdFrameImpl(U8Span enc, uint8_t* tag_out, uint8_t* subtag_out,
   }
   return true;
 #else
-  Unused(enc, tag_out, subtag_out, alloc_dst);
+  Unused(enc, tag_out, subtag_out, alloc_dst, max_payload);
   return false;
 #endif
 }
@@ -1078,7 +1079,7 @@ bool TryCompressZstdFrame(std::span<const uint8_t> payload, uint8_t inner_tag,
                           std::vector<uint8_t>* out) {
   out->clear();
 #ifdef TINYLAMB_HAS_ZSTD
-  if (payload.size() < 32U || payload.size() > (256ULL << 20U)) {
+  if (payload.size() < 32U || payload.size() > kMaxZstdFramePayloadBytes) {
     return false;
   }
   const size_t bound = ZSTD_compressBound(payload.size());
@@ -1151,13 +1152,16 @@ bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
 
 bool DecompressZstdFrame(std::span<const uint8_t> encoded,
                          uint8_t* inner_tag_out, uint8_t* inner_subtag_out,
-                         std::vector<uint8_t>* payload_out) {
+                         std::vector<uint8_t>* payload_out,
+                         size_t max_payload_bytes) {
   payload_out->clear();
   const bool ok = DecompressZstdFrameImpl(
-      encoded, inner_tag_out, inner_subtag_out, [payload_out](uint32_t n) {
+      encoded, inner_tag_out, inner_subtag_out,
+      [payload_out](uint32_t n) {
         payload_out->resize(n);
         return payload_out->data();
-      });
+      },
+      max_payload_bytes);
   if (!ok) {
     payload_out->clear();
   }

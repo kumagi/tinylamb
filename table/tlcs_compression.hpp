@@ -174,6 +174,9 @@ inline constexpr size_t kTemporalTextPackedBytes = 6;
 // ============================================================================
 [[nodiscard]] bool HasZstdSupport() noexcept;
 
+// Hard ceiling on a single frame's decompressed payload (`orig_len`).
+inline constexpr size_t kMaxZstdFramePayloadBytes = size_t{256} << 20U;
+
 // Wraps an already-encoded block payload in a CRC32C-verified Zstd frame:
 //   [u8 inner_tag][u8 inner_subtag][u32 le orig_len][u32 le crc32c][zstd...]
 // Returns true iff Zstd is available and the frame is strictly smaller than
@@ -182,10 +185,13 @@ inline constexpr size_t kTemporalTextPackedBytes = 6;
                                         uint8_t inner_tag, uint8_t inner_subtag,
                                         int level, std::vector<uint8_t>* out);
 
-[[nodiscard]] bool DecompressZstdFrame(std::span<const uint8_t> encoded,
-                                       uint8_t* inner_tag_out,
-                                       uint8_t* inner_subtag_out,
-                                       std::vector<uint8_t>* payload_out);
+// Rejects (before allocating) any frame whose header `orig_len` exceeds
+// `max_payload_bytes` (clamped to kMaxZstdFramePayloadBytes), bounding memory
+// against decompression bombs.
+[[nodiscard]] bool DecompressZstdFrame(
+    std::span<const uint8_t> encoded, uint8_t* inner_tag_out,
+    uint8_t* inner_subtag_out, std::vector<uint8_t>* payload_out,
+    size_t max_payload_bytes = kMaxZstdFramePayloadBytes);
 
 // Threshold above which Zstd frame decompression allocates a scoped,
 // kColumnar-budgeted buffer instead of retaining a thread-local scratch.

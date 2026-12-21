@@ -161,8 +161,16 @@ closed with `Status::kCorrupt` unless a matching v4 `.bak.*` restores it):
   small dictionaries (`<= 254` entries), `dir_group_size (= 128)`,
   `group_count`, fixed-size `DirGroupMeta` summaries (`group_offset`,
   `block_count`, `pid_crc32c`, `body_size`, `body_crc32c`, `first_pid`,
-  `last_pid`, `min_pid`, `max_pid`, `pids_monotonic`), and serialized column
-  statistics, allowing large tables to open with `O(N / 128)` directory index
+  `last_pid`, `min_pid`, `max_pid`, `pids_monotonic`), the embedded column
+  statistics section `{codec: u8, stored_len: u32, bytes}` (`codec = 0` stores
+  raw `TLCSST08` bytes; `codec = 1` stores a `tlcs_compression` Zstd frame
+  `[u8 inner_tag = 0x53][u8 inner_subtag = 0x08][u32 orig_len][u32 crc32c]
+  [zstd]` whose decompressed payload is `TLCSST08`; writers use `codec = 0`
+  when compression is disabled or Zstd does not shrink the blob, and drop the
+  section (`stored_len = 0`) when the raw blob exceeds 64 MiB; readers reject
+  unknown codecs, `orig_len > 64 MiB` before allocating, content-size or
+  CRC32C mismatches, and wrong inner tags with `Status::kCorrupt`), allowing
+  large tables to open with `O(N / 128)` directory index
   metadata in RAM and fault `DirGroup` slices through a bounded LRU cache.
 - **Column Synopsis Trailer (at the end of the compact meta directory)**:
   for each column, `has_null`, `is_monotonic`, `is_unique_nonnull`,
@@ -244,7 +252,8 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   omitted). Each chunk is `<= 256 KiB`
   and total sample bytes are `<= 1 MiB` across at most 8 chunks.
 - **Embedded `.tlcs` directory stats (`TLCSST08`, `0x544C435353543038`)**:
-  self-versioned inside `serialized_column_stats` (`DecodeTlcsStats` returns
+  self-versioned inside `serialized_column_stats` (after decoding the meta
+  directory stats codec above; `DecodeTlcsStats` returns
   `std::nullopt` on mismatch so `TableStatistics::Update` falls back to
   scanning): `magic`
   (`u64`), `flags` (`u8`: bit 0 `is_measured`, bit 1 `has_fds`, bit 2

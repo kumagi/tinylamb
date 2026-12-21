@@ -27,6 +27,8 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1166,12 +1168,13 @@ void WriteMinimalTlcsFile(const std::string& path, bool out_of_bounds,
   du32(pid_crc);
   du64(body.size());  // body_size
   du32(body_crc);
-  du64(1);  // first_pid
-  du64(1);  // last_pid
-  du64(1);  // min_pid
-  du64(1);  // max_pid
-  du8(1);   // pids_monotonic
-  du32(0);  // stats size
+  du64(1);                                          // first_pid
+  du64(1);                                          // last_pid
+  du64(1);                                          // min_pid
+  du64(1);                                          // max_pid
+  du8(1);                                           // pids_monotonic
+  du8(static_cast<uint8_t>(TlcsStatsCodec::kRaw));  // stats codec
+  du32(0);                                          // stats size
   du32(0);  // four one-byte synopsis flags
   du64(0);  // min_int
   du64(0);  // max_int
@@ -1335,7 +1338,8 @@ void WriteOverlappingPidTlcsFile(const std::string& path) {
     du64(200000);   // max_pid (overlapping)
     du8(0);         // pids_monotonic = false
   }
-  du32(0);  // stats size
+  du8(static_cast<uint8_t>(TlcsStatsCodec::kRaw));  // stats codec
+  du32(0);                                          // stats size
   du32(0);  // four one-byte synopsis flags
   du64(0);  // min_int
   du64(0);  // max_int
@@ -7169,6 +7173,190 @@ TEST(TlcsFileTest, TlcsV4CorruptDecimal128FailsClosed) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, cleanup_db,
                         Database::Create(prefix));
   cleanup_db->DeleteAll();
+}
+
+TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
+  if (!tlcs_compression::HasZstdSupport()) {
+    GTEST_SKIP() << "built without Zstd";
+  }
+  const Schema schema("stats_z", {Column("id", ValueType::kInt64),
+                                  Column("tag", ValueType::kVarChar),
+                                  Column("v", ValueType::kDouble)});
+  constexpr int64_t kRows = 2000;
+  constexpr size_t kSynopsisBytes = 4 + (2 * sizeof(int64_t));
+  constexpr size_t kHdrDirOff = 48;
+  constexpr size_t kHdrDirLen = 56;
+  constexpr size_t kHdrDirCrc = 64;
+  constexpr size_t kHdrCrc = 68;
+  const auto rd32 = [](const uint8_t* p) {
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      v |= static_cast<uint32_t>(p[i]) << (8U * i);
+    }
+    return v;
+  };
+  const auto rd64 = [](const uint8_t* p) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8; ++i) {
+      v |= static_cast<uint64_t>(p[i]) << (8U * i);
+    }
+    return v;
+  };
+  struct Built {
+    std::string prefix;
+    std::string path;
+    std::vector<uint8_t> bytes;
+  };
+  const auto build = [&](const char* disable_comp) {
+    Built b;
+    b.prefix = "tlcs_stats_z_" + RandomString();
+    page_id_t first_pid = 0;
+    {
+      std::unique_ptr<Database> db = Database::Create(b.prefix).MoveValue();
+      {
+        TransactionContext ctx = db->BeginContext();
+        auto tbl_or = db->CreateTable(ctx, schema);
+        EXPECT_TRUE(tbl_or.HasValue());
+        Table tbl = tbl_or.MoveValue();
+        first_pid = tbl.FirstPageId();
+        for (int64_t i = 0; i < kRows; ++i) {
+          EXPECT_TRUE(
+              tbl.Insert(ctx.txn_,
+                         Row({Value(i), Value("tag_" + std::to_string(i % 10)),
+                              Value(static_cast<double>(i) * 0.5)}))
+                  .HasValue());
+        }
+        EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
+      }
+      {
+        ScopedEnvVar comp_env("TINYLAMB_DISABLE_TLCS_COMPRESSION",
+                              disable_comp);
+        TransactionContext comp = db->BeginContext();
+        EXPECT_EQ(db->CompactTableToTlcs(comp, "stats_z"), Status::kSuccess);
+        EXPECT_EQ(comp.PreCommit(), Status::kSuccess);
+      }
+      EXPECT_TRUE(
+          db->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue());
+    }
+    b.path = b.prefix + ".db.tlcs." + std::to_string(first_pid);
+    std::ifstream in(b.path, std::ios::binary);
+    b.bytes.assign(std::istreambuf_iterator<char>(in),
+                   std::istreambuf_iterator<char>());
+    return b;
+  };
+  const auto cleanup = [](const Built& b) {
+    std::unique_ptr<Database> db = Database::Create(b.prefix).MoveValue();
+    db->DeleteAll();
+  };
+
+  const Built comp = build(nullptr);
+  const Built raw = build("1");
+  ASSERT_GE(comp.bytes.size(), 72U);
+  ASSERT_GE(raw.bytes.size(), 72U);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, comp_tlcs,
+                        TlcsFile::Open(comp.path, schema));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, raw_tlcs,
+                        TlcsFile::Open(raw.path, schema));
+  const std::string comp_stats(comp_tlcs->SerializedColumnStats());
+  const std::string raw_stats(raw_tlcs->SerializedColumnStats());
+  comp_tlcs.reset();
+  raw_tlcs.reset();
+
+  // Both codecs decode to a valid TLCSST08 blob describing every row.
+  ASSERT_FALSE(comp_stats.empty());
+  ASSERT_FALSE(raw_stats.empty());
+  for (const std::string* s : {&comp_stats, &raw_stats}) {
+    const auto bundle = DecodeTlcsStats(*s, schema.ColumnCount());
+    ASSERT_TRUE(bundle.has_value());
+    ASSERT_EQ(bundle->columns.size(), 3U);
+    EXPECT_EQ(bundle->columns[0].NonNullCount(), static_cast<size_t>(kRows));
+    EXPECT_GE(bundle->columns[1].Distinct(), 9U);
+    EXPECT_LE(bundle->columns[1].Distinct(), 11U);
+    EXPECT_NE(bundle->row_sample, nullptr);
+  }
+
+  // Raw file: [codec=kRaw][u32 len][TLCSST08 bytes] right before synopses.
+  const uint64_t raw_dir_off = rd64(raw.bytes.data() + kHdrDirOff);
+  const uint64_t raw_dir_len = rd64(raw.bytes.data() + kHdrDirLen);
+  const uint8_t* raw_dir = raw.bytes.data() + raw_dir_off;
+  const size_t raw_stats_end = raw_dir_len - (3 * kSynopsisBytes);
+  const size_t raw_pos = raw_stats_end - raw_stats.size();
+  ASSERT_GE(raw_pos, 5U);
+  EXPECT_EQ(raw_dir[raw_pos - 5], static_cast<uint8_t>(TlcsStatsCodec::kRaw));
+  EXPECT_EQ(rd32(raw_dir + raw_pos - 4), raw_stats.size());
+  EXPECT_EQ(std::memcmp(raw_dir + raw_pos, raw_stats.data(), raw_stats.size()),
+            0);
+
+  // Compressed file: [codec=kZstd][u32 len][frame 'S' 0x08 orig_len ...].
+  const uint64_t comp_dir_off = rd64(comp.bytes.data() + kHdrDirOff);
+  const uint64_t comp_dir_len = rd64(comp.bytes.data() + kHdrDirLen);
+  const uint8_t* comp_dir = comp.bytes.data() + comp_dir_off;
+  const size_t comp_stats_end = comp_dir_len - (3 * kSynopsisBytes);
+  size_t frame_pos = 0;
+  for (size_t p = 5; p + 10 <= comp_stats_end; ++p) {
+    if (comp_dir[p] == TlcsFile::kStatsZstdInnerTag &&
+        comp_dir[p + 1] == TlcsFile::kStatsZstdInnerSubtag &&
+        rd32(comp_dir + p + 2) == comp_stats.size() &&
+        comp_dir[p - 5] == static_cast<uint8_t>(TlcsStatsCodec::kZstd) &&
+        rd32(comp_dir + p - 4) == comp_stats_end - p) {
+      frame_pos = p;
+      break;
+    }
+  }
+  ASSERT_NE(frame_pos, 0U) << "Zstd-framed stats section not found";
+  const size_t frame_len = comp_stats_end - frame_pos;
+  EXPECT_LT(frame_len * 2, comp_stats.size());
+  EXPECT_LT(comp_dir_len + raw_stats.size() / 2, raw_dir_len);
+
+  struct Corruption {
+    const char* name;
+    std::function<void(uint8_t* dir)> mutate;
+  };
+  const std::array<Corruption, 6> corruptions = {{
+      {"unknown_codec", [&](uint8_t* d) { d[frame_pos - 5] = 2; }},
+      {"orig_len_over_cap",
+       [&](uint8_t* d) {
+         WriteLe32(d + frame_pos + 2, TlcsFile::kMaxSerializedStatsBytes + 1);
+       }},
+      {"orig_len_mismatch",
+       [&](uint8_t* d) {
+         WriteLe32(d + frame_pos + 2,
+                   static_cast<uint32_t>(comp_stats.size() + 1));
+       }},
+      {"payload_crc", [&](uint8_t* d) { d[frame_pos + 6] ^= 0xFFU; }},
+      {"inner_tag", [&](uint8_t* d) { d[frame_pos] ^= 0x01U; }},
+      {"truncated_frame",
+       [&](uint8_t* d) {
+         WriteLe32(d + frame_pos - 4, static_cast<uint32_t>(frame_len - 1));
+       }},
+  }};
+  for (const Corruption& c : corruptions) {
+    SCOPED_TRACE(c.name);
+    std::vector<uint8_t> bytes = comp.bytes;
+    uint8_t* dir = bytes.data() + comp_dir_off;
+    c.mutate(dir);
+    // Re-seal both CRCs so only the stats-section decoder can reject it.
+    WriteLe32(bytes.data() + kHdrDirCrc, Crc32C(dir, comp_dir_len));
+    WriteLe32(bytes.data() + kHdrCrc, Crc32C(bytes.data(), kHdrCrc));
+    const std::string bad_path = comp.path + ".bad_" + c.name;
+    const ScopeExit rm([&] {
+      std::error_code ec;
+      std::filesystem::remove(bad_path, ec);
+    });
+    {
+      std::ofstream out(bad_path, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+      ASSERT_TRUE(out.good());
+    }
+
+    const Status st = TlcsFile::Open(bad_path, schema).GetStatus();
+
+    EXPECT_EQ(st, Status::kCorrupt);
+  }
+
+  cleanup(comp);
+  cleanup(raw);
 }
 
 }  // namespace

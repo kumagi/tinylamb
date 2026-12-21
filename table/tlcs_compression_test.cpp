@@ -333,12 +333,8 @@ TEST(TlcsCompressionTest, EndToEndTlcsFileShrinksStorageAndMatchesExactly) {
         Value(std::string("CONSTANT_BLOCK_TAG"))});
   }
 
-  struct MeasuredSize {
-    uint64_t file_bytes{0};
-    uint64_t stats_bytes{0};
-  };
   auto build_and_measure = [&](bool disable_compression,
-                               std::vector<Row>* scanned_out) -> MeasuredSize {
+                               std::vector<Row>* scanned_out) -> uint64_t {
     const std::string prefix = "tlcs_comp_e2e_" + RandomString();
     std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
     page_id_t first_pid = 0;
@@ -355,17 +351,13 @@ TEST(TlcsCompressionTest, EndToEndTlcsFileShrinksStorageAndMatchesExactly) {
     }
     const ScopedEnvVar disable_comp_guard("TINYLAMB_DISABLE_TLCS_COMPRESSION",
                                           disable_compression ? "1" : nullptr);
-    uint64_t stats_bytes = 0;
     {
       TransactionContext ctx = db->BeginContext();
       EXPECT_EQ(db->CompactTableToTlcs(ctx, "events"), Status::kSuccess);
-      StatusOr<Table> tbl_or = db->GetTable(ctx, "events");
-      EXPECT_TRUE(tbl_or.HasValue());
-      Table tbl = tbl_or.MoveValue();
-      if (const auto tlcs = tbl.GetBackingTlcsStore(); tlcs != nullptr) {
-        stats_bytes = tlcs->SerializedColumnStats().size();
-      }
       if (scanned_out != nullptr) {
+        StatusOr<Table> tbl_or = db->GetTable(ctx, "events");
+        EXPECT_TRUE(tbl_or.HasValue());
+        Table tbl = tbl_or.MoveValue();
         Iterator iter = tbl.BeginFullScan(ctx.txn_);
         while (iter.IsValid()) {
           scanned_out->push_back(*iter);
@@ -375,31 +367,22 @@ TEST(TlcsCompressionTest, EndToEndTlcsFileShrinksStorageAndMatchesExactly) {
     }
     const std::string tlcs_path =
         prefix + ".db.tlcs." + std::to_string(first_pid);
-    return MeasuredSize{.file_bytes = std::filesystem::file_size(tlcs_path),
-                        .stats_bytes = stats_bytes};
+    return std::filesystem::file_size(tlcs_path);
   };
 
   std::vector<Row> scanned;
-  const MeasuredSize comp = build_and_measure(false, &scanned);
-  const MeasuredSize raw = build_and_measure(true, nullptr);
-  ASSERT_LE(comp.stats_bytes, comp.file_bytes);
-  ASSERT_LE(raw.stats_bytes, raw.file_bytes);
-  // Exclude the embedded TLCSST08 stats/row-sample trailer (up to 2048 rows,
-  // uncompressed and unaffected by TINYLAMB_DISABLE_TLCS_COMPRESSION) when
-  // checking the >2x columnar compression ratio on this 2000-row table.
-  const uint64_t comp_size = comp.file_bytes - comp.stats_bytes;
-  const uint64_t raw_size = raw.file_bytes - raw.stats_bytes;
+  // Whole-file sizes include the embedded TLCSST08 stats/row-sample section,
+  // which is Zstd-framed unless TINYLAMB_DISABLE_TLCS_COMPRESSION is set.
+  const uint64_t comp_size = build_and_measure(false, &scanned);
+  const uint64_t raw_size = build_and_measure(true, nullptr);
   (void)std::fprintf(
       stderr,
-      "[TlcsCompressionTest] raw_tlcs=%llu B (file=%llu), compressed_tlcs=%llu "
-      "B (file=%llu, %.2fx smaller)\n",
+      "[TlcsCompressionTest] raw_tlcs=%llu B, compressed_tlcs=%llu B "
+      "(%.2fx smaller)\n",
       static_cast<unsigned long long>(raw_size),
-      static_cast<unsigned long long>(raw.file_bytes),
       static_cast<unsigned long long>(comp_size),
-      static_cast<unsigned long long>(comp.file_bytes),
       static_cast<double>(raw_size) /
           static_cast<double>(std::max<uint64_t>(1, comp_size)));
-  EXPECT_LT(comp.file_bytes, raw.file_bytes);
   EXPECT_LT(comp_size * 2, raw_size)
       << "comp_size=" << comp_size << " raw_size=" << raw_size;
   ASSERT_EQ(scanned.size(), expected.size());
@@ -650,6 +633,36 @@ TEST(TlcsCompressionTest,
     EXPECT_TRUE(decoded.payload.empty());
   }
   EXPECT_EQ(budget.ColumnarUsed(), baseline);
+}
+
+TEST(TlcsCompressionTest, ZstdFrameRejectsPayloadAboveCallerCapBeforeAlloc) {
+  if (!HasZstdSupport()) {
+    GTEST_SKIP() << "built without Zstd";
+  }
+  std::vector<uint8_t> payload(4096);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<uint8_t>(i % 7);
+  }
+  std::vector<uint8_t> frame;
+  ASSERT_TRUE(TryCompressZstdFrame(payload, /*inner_tag=*/0x53,
+                                   /*inner_subtag=*/0x08, /*level=*/3, &frame));
+  uint8_t tag = 0;
+  uint8_t subtag = 0;
+  std::vector<uint8_t> out{1, 2, 3};
+
+  const bool below_cap =
+      DecompressZstdFrame(frame, &tag, &subtag, &out, payload.size() - 1);
+  const std::vector<uint8_t> below_cap_out = out;
+  const bool at_cap =
+      DecompressZstdFrame(frame, &tag, &subtag, &out, payload.size());
+
+  EXPECT_FALSE(below_cap);
+  EXPECT_TRUE(below_cap_out.empty());
+  ASSERT_TRUE(at_cap);
+  EXPECT_EQ(out, payload);
+  EXPECT_EQ(tag, 0x53);
+  EXPECT_EQ(subtag, 0x08);
+  EXPECT_LE(kMaxZstdFramePayloadBytes, size_t{256} << 20U);
 }
 
 }  // namespace
