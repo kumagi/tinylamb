@@ -318,6 +318,7 @@ if(TINYLAMB_ENABLE_LLVM_JIT)
     find_package(LLVM CONFIG QUIET
                  HINTS /opt/homebrew/opt/llvm/lib/cmake/llvm
                        /usr/local/opt/llvm/lib/cmake/llvm
+                       /usr/lib/llvm-23/lib/cmake/llvm
                        /usr/lib/llvm-22/lib/cmake/llvm
                        /usr/lib/llvm-21/lib/cmake/llvm
                        /usr/lib/llvm-20/lib/cmake/llvm
