@@ -4132,6 +4132,117 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptiveDenseSpanAndSaltedHashDemotion) {
   }
 }
 
+TEST(PipelineP3aTest, CompactGroupAggSharesExprStatesAndNonNullCount) {
+  const Schema in_schema(
+      "t", {Column("k", ValueType::kInt64).WithNotNull(true),
+            Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("d1", ValueType::kDouble), Column("d2", ValueType::kDouble),
+            Column("opt_x", ValueType::kInt64)});
+  const Schema out_schema(
+      "o",
+      {Column("k", ValueType::kInt64), Column("cnt_nn", ValueType::kInt64),
+       Column("cnt_star", ValueType::kInt64),
+       Column("cnt_opt", ValueType::kInt64), Column("sum_i", ValueType::kInt64),
+       Column("avg_i", ValueType::kDouble), Column("sum_d", ValueType::kDouble),
+       Column("avg_d", ValueType::kDouble)});
+
+  const auto int_expr = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  const auto dbl_expr = BinaryExpressionExp(
+      ColumnValueExp("d1"), BinaryOperation::kAdd, ColumnValueExp("d2"));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("k")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("opt_x")),
+      AggregateExpressionExp(AggregationType::kSum, int_expr),
+      AggregateExpressionExp(AggregationType::kAvg, int_expr),
+      AggregateExpressionExp(AggregationType::kSum, dbl_expr),
+      AggregateExpressionExp(AggregationType::kAvg, dbl_expr),
+  };
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_k3_share_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  auto run_case = [&](bool force_spill) {
+    OocGroupAggSink sink(in_schema,
+                         std::vector<Expression>{ColumnValueExp("k")}, aggs,
+                         out_schema, "K3Share");
+    PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+    ASSERT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
+
+    DataChunk c1(in_schema, 8);
+    c1.Append(Row({Value(int64_t{1}), Value(INT64_MAX - 1), Value(int64_t{1}),
+                   Value(1e16), Value(0.0), Value(int64_t{10})}));
+    c1.Append(Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{0}),
+                   Value(1.0), Value(0.0), Value()}));
+    ASSERT_EQ(sink.Consume(&pctx, 0, c1), Status::kSuccess);
+    if (force_spill) {
+      ASSERT_EQ(sink.OnSpillRequested(&pctx), Status::kSuccess);
+    }
+
+    DataChunk c2(in_schema, 8);
+    c2.Append(Row({Value(int64_t{1}), Value(int64_t{-1}), Value(int64_t{0}),
+                   Value(-1e16), Value(0.0), Value(int64_t{20})}));
+    ASSERT_EQ(sink.Consume(&pctx, 0, c2), Status::kSuccess);
+    ASSERT_EQ(sink.Combine(&pctx), Status::kSuccess);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                          sink.Finalize(&pctx));
+
+    std::ostringstream explain;
+    sink.DumpExplain(explain, 0);
+    EXPECT_NE(explain.str().find("[states=4/7]"), std::string::npos)
+        << explain.str();
+
+    ASSERT_EQ(out_src->Open(&pctx), Status::kSuccess);
+    DataChunk out_chunk;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, out_src->NextBatch(&pctx, &out_chunk, 16));
+    ASSERT_TRUE(got);
+    ASSERT_EQ(out_chunk.Size(), 1U);
+    const Row r = out_chunk.RowAt(0);
+    EXPECT_EQ(r[0].AsInt64(), 1);
+    EXPECT_EQ(r[1].AsInt64(), 3);
+    EXPECT_EQ(r[2].AsInt64(), 3);
+    EXPECT_EQ(r[3].AsInt64(), 2);
+    EXPECT_EQ(r[4].AsInt64(), INT64_MAX);
+    EXPECT_DOUBLE_EQ(r[5].AsDouble(), static_cast<double>(INT64_MAX) / 3.0);
+    EXPECT_DOUBLE_EQ(r[6].AsDouble(), 1.0);
+    EXPECT_DOUBLE_EQ(r[7].AsDouble(), 1.0 / 3.0);
+  };
+
+  run_case(/*force_spill=*/false);
+  run_case(/*force_spill=*/true);
+
+  const Schema ov_out(
+      "ov", {Column("k", ValueType::kInt64), Column("sum_i", ValueType::kInt64),
+             Column("avg_i", ValueType::kDouble)});
+  OocGroupAggSink ov_sink(
+      in_schema, std::vector<Expression>{ColumnValueExp("k")},
+      std::vector<Expression>{
+          AggregateExpressionExp(AggregationType::kSum, int_expr),
+          AggregateExpressionExp(AggregationType::kAvg, int_expr)},
+      ov_out, "K3Overflow");
+  PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+  ASSERT_EQ(ov_sink.Init(&pctx, 1), Status::kSuccess);
+  DataChunk ov_chunk(in_schema, 4);
+  ov_chunk.Append(Row({Value(int64_t{1}), Value(INT64_MAX), Value(int64_t{0}),
+                       Value(0.0), Value(0.0), Value(int64_t{1})}));
+  ov_chunk.Append(Row({Value(int64_t{1}), Value(int64_t{5}), Value(int64_t{0}),
+                       Value(0.0), Value(0.0), Value(int64_t{2})}));
+  ASSERT_EQ(ov_sink.Consume(&pctx, 0, ov_chunk), Status::kSuccess);
+  ASSERT_EQ(ov_sink.Combine(&pctx), Status::kSuccess);
+  auto ov_res = ov_sink.Finalize(&pctx);
+  if (ov_res.HasValue()) {
+    ASSERT_EQ(ov_res.Value()->Open(&pctx), Status::kSuccess);
+    DataChunk tmp;
+    EXPECT_EQ(ov_res.Value()->NextBatch(&pctx, &tmp, 16).GetStatus().GetCode(),
+              StatusCode::kIsInfinity);
+  } else {
+    EXPECT_EQ(ov_res.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  }
+}
+
 TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
   if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   using enum BinaryOperation;

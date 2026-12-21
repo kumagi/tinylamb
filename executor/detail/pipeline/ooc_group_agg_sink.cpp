@@ -2658,6 +2658,181 @@ const OocGroupAggSink::Child* OocGroupAggSink::ChildStage(size_t i) const {
   return &child_stages_->unique[child_stages_->outputs[i]];
 }
 
+namespace {
+std::shared_ptr<const StateBindings> ExtendStateBindings(
+    const std::shared_ptr<const StateBindings>& base,
+    const std::vector<const AggregateExpression*>& aggregates,
+    const Schema& input_schema, const std::vector<size_t>* child_stage_outputs,
+    std::span<const ValueType> child_stage_types) {
+  if (!base || aggregates.size() <= 1 ||
+      base->states.size() != aggregates.size() ||
+      base->exact_input.size() != aggregates.size()) {
+    return base;
+  }
+  const size_t n = aggregates.size();
+  struct ExprCandidate {
+    LambProjectionStage::Item stage;
+    LambLiteralFrame literals;
+    ValueType type{ValueType::kNull};
+    size_t state_id{0};
+    AggregationType group_kind{AggregationType::kCount};
+  };
+  auto share_kind = [](AggregationType t) -> std::optional<AggregationType> {
+    if (t == AT::kSum || t == AT::kAvg) return AT::kSum;
+    if (t == AT::kMin || t == AT::kMax) return t;
+    return std::nullopt;
+  };
+  auto is_count_star_fn = [](const AggregateExpression* agg) {
+    return agg != nullptr && LambAggregateTraits::Simple(*agg) &&
+           LambAggregateTraits::CountStar(*agg);
+  };
+  auto is_non_null_count_fn = [&](const AggregateExpression* agg) {
+    if (agg == nullptr || !LambAggregateTraits::Simple(*agg) ||
+        agg->GetType() != AT::kCount) {
+      return false;
+    }
+    if (LambAggregateTraits::CountStar(*agg)) return true;
+    const auto slot = ResolveColumnSlot(agg->Child(), input_schema);
+    return slot.has_value() && *slot < input_schema.ColumnCount() &&
+           input_schema.GetColumn(*slot).IsNotNull();
+  };
+
+  std::vector<size_t> new_states(n, SIZE_MAX);
+  std::vector<size_t> new_updates;
+  new_updates.reserve(base->updates.size());
+  std::vector<bool> new_exact = base->exact_input;
+  std::unordered_map<size_t, size_t> base_state_to_new;
+  base_state_to_new.reserve(base->updates.size());
+  std::optional<size_t> non_null_count_state;
+  std::map<std::pair<size_t, AggregationType>, size_t> stage_expr_states;
+  std::vector<ExprCandidate> inline_expr_states;
+  bool changed = false;
+
+  for (size_t a = 0; a < n; ++a) {
+    const AggregateExpression* agg = aggregates[a];
+    const size_t base_state = base->states[a];
+    size_t target = SIZE_MAX;
+    bool mark_exact = false;
+    bool promote_count_star = false;
+
+    if (const auto it = base_state_to_new.find(base_state);
+        it != base_state_to_new.end()) {
+      target = it->second;
+    }
+
+    const bool non_null_cnt = is_non_null_count_fn(agg);
+    const bool count_star = is_count_star_fn(agg);
+    if (non_null_cnt) {
+      if (non_null_count_state.has_value()) {
+        if (target == SIZE_MAX) {
+          target = *non_null_count_state;
+          changed = true;
+        }
+        promote_count_star = count_star;
+      } else if (target != SIZE_MAX) {
+        non_null_count_state = target;
+      }
+    }
+
+    std::optional<std::pair<size_t, AggregationType>> stage_key;
+    std::optional<ExprCandidate> inline_cand;
+    if (agg != nullptr && LambAggregateTraits::Simple(*agg) &&
+        agg->Child() != nullptr && !ContainsVolatileCall(agg->Child())) {
+      if (const auto sk = share_kind(agg->GetType())) {
+        const bool is_sum_avg = (*sk == AT::kSum);
+        auto type_ok = [&](ValueType vt) {
+          if (is_sum_avg) return vt == VT::kInt64 || vt == VT::kDouble;
+          return vt == VT::kInt64 || vt == VT::kDouble || vt == VT::kDate ||
+                 vt == VT::kTime;
+        };
+        const size_t stage_idx =
+            (child_stage_outputs && a < child_stage_outputs->size())
+                ? (*child_stage_outputs)[a]
+                : SIZE_MAX;
+        if (stage_idx != SIZE_MAX && stage_idx < child_stage_types.size() &&
+            type_ok(child_stage_types[stage_idx])) {
+          stage_key = std::pair{stage_idx, *sk};
+          if (const auto it = stage_expr_states.find(*stage_key);
+              it != stage_expr_states.end()) {
+            if (target == SIZE_MAX) {
+              target = it->second;
+              changed = true;
+            }
+            mark_exact = is_sum_avg;
+          }
+        } else if (stage_idx == SIZE_MAX &&
+                   !ResolveColumnSlot(agg->Child(), input_schema).has_value()) {
+          LambLiteralFrame literals;
+          if (auto matched = LambProjectionStage::Match(
+                  a, agg->Child(), input_schema, &literals);
+              matched.has_value() && !matched->program.code.empty()) {
+            const ValueType vt = matched->program.code.back().type;
+            if (type_ok(vt)) {
+              const auto it = std::ranges::find_if(
+                  inline_expr_states, [&](const ExprCandidate& c) {
+                    return c.group_kind == *sk && c.type == vt &&
+                           c.stage.SameDefinition(*matched) &&
+                           c.literals == literals;
+                  });
+              if (it != inline_expr_states.end()) {
+                if (target == SIZE_MAX) {
+                  target = it->state_id;
+                  changed = true;
+                }
+                mark_exact = is_sum_avg;
+              } else {
+                inline_cand = ExprCandidate{
+                    .stage = std::move(*matched),
+                    .literals = std::move(literals),
+                    .type = vt,
+                    .state_id = SIZE_MAX,
+                    .group_kind = *sk,
+                };
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (target == SIZE_MAX) {
+      target = new_updates.size();
+      new_updates.push_back(a);
+    } else if (promote_count_star &&
+               !is_count_star_fn(aggregates[new_updates[target]])) {
+      new_updates[target] = a;
+      changed = true;
+    }
+    if (mark_exact) {
+      new_exact[new_updates[target]] = true;
+    }
+    new_states[a] = target;
+    base_state_to_new.try_emplace(base_state, target);
+    if (non_null_cnt && !non_null_count_state.has_value()) {
+      non_null_count_state = target;
+    }
+    if (stage_key.has_value()) {
+      stage_expr_states.try_emplace(*stage_key, target);
+    }
+    if (inline_cand.has_value()) {
+      inline_cand->state_id = target;
+      inline_expr_states.push_back(std::move(*inline_cand));
+    }
+  }
+
+  if (!changed) {
+    return base;
+  }
+  auto merged = std::make_shared<StateBindings>();
+  merged->use = base->use;
+  merged->states = std::move(new_states);
+  merged->updates = std::move(new_updates);
+  merged->exact_input = std::move(new_exact);
+  merged->Seal();
+  return merged;
+}
+}  // namespace
+
 void OocGroupAggSink::BindReduction(
     HighRows rows, HighMultiplicity multiplicity,
     std::shared_ptr<const StateBindings> bindings,
@@ -2668,121 +2843,141 @@ void OocGroupAggSink::BindReduction(
   weight_operand_ = multiplicity;
   compact_layout_ = std::move(bindings);
   child_stages_.reset();
-  if (children.empty() || !BytecodeEnabled()) return;
-  auto stages = std::make_shared<ChildStages>();
-  stages->outputs.resize(aggregates_.size(), SIZE_MAX);
-  stages->keys.resize(aggregates_.size(), SIZE_MAX);
-  // Rebind after pruning and check the retained logical column ordinals.
-  auto rebind = [&](const LambProjectionStage::Item& item,
-                    const Expression& expr) -> std::optional<Child> {
-    LambLiteralFrame literals;
-    auto bound =
-        LambProjectionStage::Match(item.output, expr, input_schema_, &literals);
-    if (!bound || bound->program != item.program ||
-        bound->guard != item.guard ||
-        !std::ranges::equal(
-            bound->inputs, item.inputs, [&](size_t slot, size_t logical) {
-              return input_slots.empty() ? slot == logical
-                                         : slot < input_slots.size() &&
-                                               input_slots[slot] == logical;
-            }))
-      return {};
-    return Child{std::move(*bound), std::move(literals), {}};
-  };
-  std::vector<Child> groups;
-  for (const auto& key : keys)
-    if (key.output < group_keys_.size())
-      if (auto bound = rebind(key, group_keys_[key.output]))
-        groups.push_back(std::move(*bound));
-  size_t count = 0, shared = 0;
-  for (const auto& item : children) {
-    const size_t i = item.output;
-    if (i >= aggregates_.size() || stages->outputs[i] != SIZE_MAX ||
-        stages->keys[i] != SIZE_MAX || !aggregates_[i] ||
-        !LambAggregateTraits::Simple(*aggregates_[i]))
-      continue;
-    auto bound = rebind(item, aggregates_[i]->Child());
-    if (!bound) continue;
-    auto matches = [&](const Child& c) {
-      return c.stage.SameDefinition(bound->stage) &&
-             c.literals == bound->literals;
+  if (!children.empty() && BytecodeEnabled()) {
+    auto stages = std::make_shared<ChildStages>();
+    stages->outputs.resize(aggregates_.size(), SIZE_MAX);
+    stages->keys.resize(aggregates_.size(), SIZE_MAX);
+    // Rebind after pruning and check the retained logical column ordinals.
+    auto rebind = [&](const LambProjectionStage::Item& item,
+                      const Expression& expr) -> std::optional<Child> {
+      LambLiteralFrame literals;
+      auto bound = LambProjectionStage::Match(item.output, expr, input_schema_,
+                                              &literals);
+      if (!bound || bound->program != item.program ||
+          bound->guard != item.guard ||
+          !std::ranges::equal(
+              bound->inputs, item.inputs, [&](size_t slot, size_t logical) {
+                return input_slots.empty() ? slot == logical
+                                           : slot < input_slots.size() &&
+                                                 input_slots[slot] == logical;
+              }))
+        return {};
+      return Child{std::move(*bound), std::move(literals), {}};
     };
-    if (auto key = std::ranges::find_if(groups, matches); key != groups.end()) {
-      stages->keys[i] = key->stage.output;
-      ++shared;
-      continue;
+    std::vector<Child> groups;
+    for (const auto& key : keys)
+      if (key.output < group_keys_.size())
+        if (auto bound = rebind(key, group_keys_[key.output]))
+          groups.push_back(std::move(*bound));
+    size_t count = 0, shared = 0;
+    for (const auto& item : children) {
+      const size_t i = item.output;
+      if (i >= aggregates_.size() || stages->outputs[i] != SIZE_MAX ||
+          stages->keys[i] != SIZE_MAX || !aggregates_[i] ||
+          !LambAggregateTraits::Simple(*aggregates_[i]))
+        continue;
+      auto bound = rebind(item, aggregates_[i]->Child());
+      if (!bound) continue;
+      auto matches = [&](const Child& c) {
+        return c.stage.SameDefinition(bound->stage) &&
+               c.literals == bound->literals;
+      };
+      if (auto key = std::ranges::find_if(groups, matches);
+          key != groups.end()) {
+        stages->keys[i] = key->stage.output;
+        ++shared;
+        continue;
+      }
+      // One numeric result may feed several transitions. Output ordinals
+      // differ, but physical inputs and execution-local literal bits must
+      // match.
+      const auto same = std::ranges::find_if(stages->unique, matches);
+      stages->outputs[i] = static_cast<size_t>(same - stages->unique.begin());
+      if (same == stages->unique.end())
+        stages->unique.push_back(std::move(*bound));
+      ++count;
     }
-    // One numeric result may feed several transitions. Output ordinals
-    // differ, but physical inputs and execution-local literal bits must match.
-    const auto same = std::ranges::find_if(stages->unique, matches);
-    stages->outputs[i] = static_cast<size_t>(same - stages->unique.begin());
-    if (same == stages->unique.end())
-      stages->unique.push_back(std::move(*bound));
-    ++count;
-  }
-  if (!count && !shared) return;
-  stages->fused = count > 1;
-  if (stages->unique.size() > 1) {
-    std::vector<const Child*> roots;
-    for (const auto& child : stages->unique) roots.push_back(&child);
-    stages->dag = LambProjectionStage::Merge(roots);
-  }
-  if (stages->dag) {
-    stages->has_numeric = HasNumericStageInput(stages->dag->stage.program);
-  } else {
-    stages->has_numeric =
-        std::ranges::any_of(stages->unique, [](const Child& child) {
-          return HasNumericStageInput(child.stage.program);
-        });
-  }
-  if (count) {
-    std::vector<const LambScalar*> programs;
-    std::vector<size_t> in_cols;
-    std::vector<LambScalar::DecimalInput> decimals;
-    std::vector<std::pair<size_t, size_t>> ranges;
-    bool packed = false;
-    const bool want_jit = !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
-    auto add_frame = [&](const LambProjectionStage::Item& item) {
-      programs.push_back(&item.program);
-      for (const size_t c : item.inputs)
-        if (std::ranges::find(in_cols, c) == in_cols.end())
-          in_cols.push_back(c);
-      if (want_jit && stages->has_numeric) {
-        const size_t begin = decimals.size();
-        packed |= AppendDeclaredStageDecimals(input_schema_, item, decimals);
-        ranges.emplace_back(begin, decimals.size() - begin);
+    if (count || shared) {
+      stages->fused = count > 1;
+      if (stages->unique.size() > 1) {
+        std::vector<const Child*> roots;
+        for (const auto& child : stages->unique) roots.push_back(&child);
+        stages->dag = LambProjectionStage::Merge(roots);
       }
-    };
-    if (stages->dag)
-      add_frame(stages->dag->stage);
-    else
-      for (const auto& child : stages->unique) add_frame(child.stage);
-    stages->stage_program = StageProgram::Build(nullptr, programs, in_cols);
-    PlanStageRegions(stages->stage_program, programs);
-    if (want_jit) {
-      std::vector<std::span<const LambScalar::DecimalInput>> frames;
-      if (packed) {
-        frames.reserve(ranges.size());
-        for (const auto& [begin, len] : ranges)
-          frames.emplace_back(decimals.data() + begin, len);
+      if (stages->dag) {
+        stages->has_numeric = HasNumericStageInput(stages->dag->stage.program);
+      } else {
+        stages->has_numeric =
+            std::ranges::any_of(stages->unique, [](const Child& child) {
+              return HasNumericStageInput(child.stage.program);
+            });
       }
-      stages->kernel = JitInt64Kernels::CompileStage(
-          programs, nullptr, {}, frames, &stages->stage_program);
-      if (stages->kernel && packed)
-        stages->kernel_decimals = std::move(decimals);
-      if (group_keys_.empty() && aggregates_.size() == 1 && aggregates_[0] &&
-          aggregates_[0]->GetType() == AT::kSum &&
-          !AggAcc::AnalyzeShape(aggregates_[0], &input_schema_).distinct_mode &&
-          !stages->dag && stages->unique.size() == 1 &&
-          stages->outputs[0] == 0 &&
-          stages->unique[0].stage.program.code.back().type ==
-              ValueType::kDouble) {
-        stages->fused_sum_kernel = JitInt64Kernels::CompileFusedSumDouble(
-            stages->unique[0].stage.program, nullptr, &stages->stage_program);
+      if (count) {
+        std::vector<const LambScalar*> programs;
+        std::vector<size_t> in_cols;
+        std::vector<LambScalar::DecimalInput> decimals;
+        std::vector<std::pair<size_t, size_t>> ranges;
+        bool packed = false;
+        const bool want_jit =
+            !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+        auto add_frame = [&](const LambProjectionStage::Item& item) {
+          programs.push_back(&item.program);
+          for (const size_t c : item.inputs)
+            if (std::ranges::find(in_cols, c) == in_cols.end())
+              in_cols.push_back(c);
+          if (want_jit && stages->has_numeric) {
+            const size_t begin = decimals.size();
+            packed |=
+                AppendDeclaredStageDecimals(input_schema_, item, decimals);
+            ranges.emplace_back(begin, decimals.size() - begin);
+          }
+        };
+        if (stages->dag)
+          add_frame(stages->dag->stage);
+        else
+          for (const auto& child : stages->unique) add_frame(child.stage);
+        stages->stage_program = StageProgram::Build(nullptr, programs, in_cols);
+        PlanStageRegions(stages->stage_program, programs);
+        if (want_jit) {
+          std::vector<std::span<const LambScalar::DecimalInput>> frames;
+          if (packed) {
+            frames.reserve(ranges.size());
+            for (const auto& [begin, len] : ranges)
+              frames.emplace_back(decimals.data() + begin, len);
+          }
+          stages->kernel = JitInt64Kernels::CompileStage(
+              programs, nullptr, {}, frames, &stages->stage_program);
+          if (stages->kernel && packed)
+            stages->kernel_decimals = std::move(decimals);
+          if (group_keys_.empty() && aggregates_.size() == 1 &&
+              aggregates_[0] && aggregates_[0]->GetType() == AT::kSum &&
+              !AggAcc::AnalyzeShape(aggregates_[0], &input_schema_)
+                   .distinct_mode &&
+              !stages->dag && stages->unique.size() == 1 &&
+              stages->outputs[0] == 0 &&
+              stages->unique[0].stage.program.code.back().type ==
+                  ValueType::kDouble) {
+            stages->fused_sum_kernel = JitInt64Kernels::CompileFusedSumDouble(
+                stages->unique[0].stage.program, nullptr,
+                &stages->stage_program);
+          }
+        }
       }
+      child_stages_ = std::move(stages);
     }
   }
-  child_stages_ = std::move(stages);
+  std::vector<ValueType> stage_types;
+  if (child_stages_) {
+    stage_types.reserve(child_stages_->unique.size());
+    for (const auto& child : child_stages_->unique) {
+      stage_types.push_back(child.stage.program.code.empty()
+                                ? VT::kNull
+                                : child.stage.program.code.back().type);
+    }
+  }
+  compact_layout_ = ExtendStateBindings(
+      compact_layout_, aggregates_, input_schema_,
+      child_stages_ ? &child_stages_->outputs : nullptr, stage_types);
 }
 
 // Worker-resident scratch for fused aggregate child stages. Per-chunk state
@@ -3093,7 +3288,18 @@ void OocGroupAggSink::BuildLayout() {
     plan->Define(aggregates_[a], input_schema_,
                  agg_direct_slots_[a].child_slot);
   plan->Seal();
-  compact_layout_ = std::move(plan);
+  std::vector<ValueType> stage_types;
+  if (child_stages_) {
+    stage_types.reserve(child_stages_->unique.size());
+    for (const auto& child : child_stages_->unique) {
+      stage_types.push_back(child.stage.program.code.empty()
+                                ? VT::kNull
+                                : child.stage.program.code.back().type);
+    }
+  }
+  compact_layout_ = ExtendStateBindings(
+      plan, aggregates_, input_schema_,
+      child_stages_ ? &child_stages_->outputs : nullptr, stage_types);
 }
 
 struct OocGroupAggSink::CompactState {
@@ -5679,12 +5885,20 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     const ValueType ctype = col.col_type;
     if (compact_->layout.exact_input[a] && ctype != VT::kNull) {
-      // The shared transition was proved for the declared direct input.
-      // Never merge a different runtime representation into that state.
-      const auto slot = agg_direct_slots_[a].child_slot;
-      if (!slot || *slot >= input_schema_.ColumnCount() ||
-          ctype != input_schema_.GetColumn(*slot).Type())
+      // The shared transition was proved for the declared input (direct column
+      // or K3-shared expression stage). Never merge a different runtime
+      // representation into that state.
+      if (const auto slot = agg_direct_slots_[a].child_slot) {
+        if (*slot >= input_schema_.ColumnCount() ||
+            ctype != input_schema_.GetColumn(*slot).Type())
+          return demote();
+      } else if (const auto* stage = ChildStage(a);
+                 stage != nullptr && !stage->stage.program.code.empty()) {
+        if (ctype != stage->stage.program.code.back().type) return demote();
+      } else if (compact_->agg_expected_types[a] != VT::kNull &&
+                 ctype != compact_->agg_expected_types[a]) {
         return demote();
+      }
     }
     v.all_null = (ctype == VT::kNull);
     v.has_nulls = v.all_null || HasNullBits(col.nulls, col.size);
