@@ -1473,6 +1473,8 @@ class OocWindowSink final : public PipelineSink {
   size_t plan_memory_budget_bytes_{0};
   bool input_partition_ordered_{false};
   std::optional<size_t> ranking_limit_;
+  // Function of the output the ranking limit filters (it picks retention).
+  std::string ranking_function_;
   bool partition_stream_mode_{false};
   bool ranking_topk_active_{false};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;

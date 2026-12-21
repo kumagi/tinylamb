@@ -203,6 +203,39 @@ Row TrimToWidth(Row&& full_row, size_t width) {
   return std::move(full_row);
 }
 
+bool IsRankingWindowFunction(std::string_view fn) {
+  return fn == "ROW_NUMBER" || fn == "RANK" || fn == "DENSE_RANK";
+}
+
+// What a running aggregate over UNBOUNDED PRECEDING .. CURRENT ROW reads
+// beyond the rows before it: nothing (ROWS) or its whole peer group
+// (RANGE, or the default frame under ORDER BY). kNone for any other call.
+enum class RunningFrame : uint8_t { kNone, kRows, kPeers };
+
+RunningFrame ClassifyRunningAggregate(const WindowFunctionCallExpression& w) {
+  const std::string_view fn = w.function;
+  if ((fn != "SUM" && fn != "AVG" && fn != "MIN" && fn != "MAX" &&
+       fn != "COUNT") ||
+      w.order_by.empty() || w.where_filter != nullptr || w.distinct ||
+      !w.inner_order_by.empty() || w.inner_limit.has_value() ||
+      w.exclusion != WFE::kNone || w.ignore_nulls) {
+    return RunningFrame::kNone;
+  }
+  if (!w.has_frame) {
+    return RunningFrame::kPeers;
+  }
+  if (w.frame_start.type != WFB::kUnboundedPreceding ||
+      w.frame_end.type != WFB::kCurrentRow || w.frame_start.offset ||
+      w.frame_end.offset) {
+    return RunningFrame::kNone;
+  }
+  if (w.frame_unit == WFU::kRows) {
+    return RunningFrame::kRows;
+  }
+  return w.frame_unit == WFU::kGroups ? RunningFrame::kNone
+                                      : RunningFrame::kPeers;
+}
+
 bool IsCountStarCall(const WindowFunctionCallExpression& window) {
   return window.function == "COUNT" && window.args.size() == 1 &&
          window.args[0] != nullptr &&
@@ -5961,9 +5994,18 @@ struct OocWindowSink::RankingTopKState {
   };
   struct PartHeap {
     std::vector<Entry> rows;
+    // Dense mode: rows are appended unordered; after a compaction the entry
+    // at `dense_boundary` carries the limit-th distinct key.
+    size_t dense_boundary{kNoBoundary};
+    size_t dense_compact_at{0};
   };
+  static constexpr size_t kNoBoundary = std::numeric_limits<size_t>::max();
   size_t limit{0};
   bool with_ties{false};
+  // DENSE_RANK: `limit` counts distinct order keys, each kept whole.
+  bool dense{false};
+  // Every output is ROW_NUMBER/RANK/DENSE_RANK, computed in the final pass.
+  bool rank_only{true};
   size_t input_width{0};
   size_t base_cols{0};
   const SpecGroup* group{nullptr};
@@ -6113,6 +6155,9 @@ struct OocWindowSink::RankingTopKState {
   bool TryPushCandidate(
       PartHeap* ph, Entry* cand, size_t* buffered_bytes, size_t in_mem_budget,
       std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+    if (dense) {
+      return TryPushDense(ph, cand, buffered_bytes, in_mem_budget, cache);
+    }
     auto entry_less = [this](const Entry& a, const Entry& b) {
       return EntryPrecedes(a, b);
     };
@@ -6177,6 +6222,69 @@ struct OocWindowSink::RankingTopKState {
     std::pop_heap(rows.begin(), rows.end(), entry_less);
     rows.back() = std::move(*cand);
     std::push_heap(rows.begin(), rows.end(), entry_less);
+    return true;
+  }
+
+  // An entry no kept row can follow: a candidate strictly after it (or, when
+  // ties are not kept, not before it) is dropped. Null while still filling.
+  [[nodiscard]] const Entry* RejectBound(const PartHeap& ph) const noexcept {
+    if (dense) {
+      return ph.dense_boundary < ph.rows.size() ? &ph.rows[ph.dense_boundary]
+                                                : nullptr;
+    }
+    return (limit > 0 && ph.rows.size() >= limit) ? &ph.rows.front() : nullptr;
+  }
+
+  // Sorts `ph` and keeps its first `limit` peer groups, releasing the rest.
+  void CompactDense(PartHeap* ph, size_t* buffered_bytes,
+                    std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+    auto& rows = ph->rows;
+    std::sort(rows.begin(), rows.end(), [this](const Entry& a, const Entry& b) {
+      return EntryPrecedes(a, b);
+    });
+    size_t groups = 0;
+    size_t keep = rows.size();
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (i == 0 || EntryPrecedes(rows[i - 1], rows[i], false)) {
+        if (groups == limit) {
+          keep = i;
+          break;
+        }
+        ++groups;
+      }
+    }
+    size_t freed = 0;
+    for (size_t i = keep; i < rows.size(); ++i) freed += rows[i].row_bytes;
+    rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(keep), rows.end());
+    *buffered_bytes = *buffered_bytes > freed ? *buffered_bytes - freed : 0;
+    if (freed > 0 && cache->has_value()) (*cache)->Release(freed);
+    ph->dense_boundary =
+        (groups == limit && !rows.empty()) ? rows.size() - 1 : kNoBoundary;
+    const size_t floor = limit > SIZE_MAX / 2 ? SIZE_MAX : limit * 2;
+    const size_t grown =
+        rows.size() > SIZE_MAX / 2 ? SIZE_MAX : rows.size() * 2;
+    ph->dense_compact_at = std::max(floor, grown);
+  }
+
+  bool TryPushDense(PartHeap* ph, Entry* cand, size_t* buffered_bytes,
+                    size_t in_mem_budget,
+                    std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
+    if (const Entry* bound = RejectBound(*ph);
+        bound != nullptr && EntryPrecedes(*bound, *cand, false)) {
+      return true;
+    }
+    const size_t rb = cand->row_bytes;
+    if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
+        (cache->has_value() && !(*cache)->Reserve(rb))) {
+      return false;
+    }
+    *buffered_bytes += rb;
+    ph->rows.push_back(std::move(*cand));
+    ++peak_kept_rows;
+    const size_t floor = limit > SIZE_MAX / 2 ? SIZE_MAX : limit * 2;
+    if (ph->rows.size() >= std::max(ph->dense_compact_at, floor)) {
+      CompactDense(ph, buffered_bytes, cache);
+    }
     return true;
   }
 
@@ -6310,32 +6418,39 @@ OocWindowSink::OocWindowSink(Schema input_schema, Schema output_schema,
 OocWindowSink::~OocWindowSink() = default;
 
 bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
-                                size_t win_idx, size_t limit) {
-  if (win_idx >= outputs.size() || outputs.empty()) {
+                                size_t win_idx, size_t /*limit*/) {
+  if (win_idx >= outputs.size() || !outputs[win_idx].expression ||
+      outputs[win_idx].expression->Type() != TypeTag::kWindowFunctionExp) {
     return false;
   }
-  std::string expected_key;
-  std::string_view function;
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    const Expression& expr = outputs[i].expression;
+  const auto& limiting =
+      outputs[win_idx].expression->AsWindowFunctionCallExpression();
+  if (!IsRankingWindowFunction(limiting.function)) {
+    return false;
+  }
+  // ROW_NUMBER may cut a peer group; RANK and DENSE_RANK keep it whole.
+  const bool keeps_peers = limiting.function != "ROW_NUMBER";
+  const std::string expected_key =
+      WindowOrderTermsKey(limiting.partition_by, limiting.order_by);
+  for (const NamedExpression& output : outputs) {
+    const Expression& expr = output.expression;
     if (!expr || expr->Type() != TypeTag::kWindowFunctionExp) {
       return false;
     }
     const auto& call = expr->AsWindowFunctionCallExpression();
-    if (i == 0) function = call.function;
-    const bool dense_ok = function == "DENSE_RANK" && limit == 1;
-    if ((function != "ROW_NUMBER" && function != "RANK" && !dense_ok) ||
-        call.function != function ||
-        ((function == "RANK" || function == "DENSE_RANK") &&
-         call.order_by.empty()) ||
-        call.where_filter != nullptr || call.distinct || call.ignore_nulls) {
+    if (WindowOrderTermsKey(call.partition_by, call.order_by) != expected_key) {
       return false;
     }
-    const std::string key =
-        WindowOrderTermsKey(call.partition_by, call.order_by);
-    if (i == 0) {
-      expected_key = key;
-    } else if (key != expected_key) {
+    if (IsRankingWindowFunction(call.function)) {
+      if ((call.function != "ROW_NUMBER" && call.order_by.empty()) ||
+          call.where_filter != nullptr || call.distinct || call.ignore_nulls) {
+        return false;
+      }
+      continue;
+    }
+    const RunningFrame frame = ClassifyRunningAggregate(call);
+    if (frame == RunningFrame::kNone ||
+        (frame == RunningFrame::kPeers && !keeps_peers)) {
       return false;
     }
   }
@@ -6344,6 +6459,10 @@ bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
 
 bool OocWindowSink::TryEnableRankingLimit(size_t win_idx, size_t limit) {
   if (!HighRankingLimit::Supports(outputs_, win_idx, limit)) return false;
+  const std::string& fn =
+      outputs_[win_idx].expression->AsWindowFunctionCallExpression().function;
+  if (ranking_limit_.has_value() && fn != ranking_function_) return false;
+  ranking_function_ = fn;
   ranking_limit_ =
       ranking_limit_.has_value() ? std::min(*ranking_limit_, limit) : limit;
   return true;
@@ -6470,8 +6589,12 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
   auto make_topk_state = [&]() -> std::unique_ptr<RankingTopKState> {
     auto st = std::make_unique<RankingTopKState>();
     st->limit = *ranking_limit_;
-    const std::string_view fn = groups_[0].calls.front().expr->function;
+    const std::string_view fn = ranking_function_;
     st->with_ties = (fn == "RANK" || fn == "DENSE_RANK");
+    st->dense = fn == "DENSE_RANK";
+    st->rank_only = std::ranges::all_of(groups_[0].calls, [](const auto& cs) {
+      return IsRankingWindowFunction(cs.expr->function);
+    });
     st->input_width = input_schema_.ColumnCount();
     st->base_cols = st->input_width + outputs_.size();
     st->group = groups_.data();
@@ -6942,8 +7065,10 @@ Status OocWindowSink::ConsumeRankingTopKState(
       ph = st->LookupOrCreateGenericPart();
     }
 
-    if (chunk_fast_order_compare && ph->rows.size() >= st->limit) {
-      const RankingTopKState::Entry& worst = ph->rows.front();
+    if (const RankingTopKState::Entry* bound =
+            chunk_fast_order_compare ? st->RejectBound(*ph) : nullptr;
+        bound != nullptr) {
+      const RankingTopKState::Entry& worst = *bound;
       bool keep = st->with_ties;
       for (size_t t = 0; t < grp.order_slots.size(); ++t) {
         const int c = compare_col_cell_to_entry(
@@ -7083,24 +7208,43 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     }
   };
 
+  // Rows kept for a running aggregate go through the general evaluator,
+  // which sees exactly the per-partition prefix the limit preserves.
+  std::vector<SequencedRow> generic_rows;
   auto emit_part = [&](RankingTopKState::PartHeap& ph) -> Status {
     if (ph.rows.empty()) {
       return Status::kSuccess;
     }
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    // Every entry beyond the heap is tied with its last sorted entry.
-    const size_t prefix = std::min(ph.rows.size(), st->limit);
-    std::sort(ph.rows.begin(), ph.rows.begin() + prefix, entry_less);
-    size_t rank = 1;
+    if (st->dense) {
+      st->CompactDense(&ph, &buffered_bytes_, &grant_cache_);
+    } else {
+      // Every entry beyond the heap is tied with its last sorted entry.
+      const size_t prefix = std::min(ph.rows.size(), st->limit);
+      std::sort(ph.rows.begin(), ph.rows.begin() + prefix, entry_less);
+    }
+    size_t rank = 0;
+    size_t dense_rank = 0;
     for (size_t i = 0; i < ph.rows.size(); ++i) {
       if ((i & 1023U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
-      const Value rn(static_cast<int64_t>(rank));
-      if (!st->with_ties ||
-          (i + 1 < prefix &&
-           st->EntryPrecedes(ph.rows[i], ph.rows[i + 1], false)))
-        rank = i + 2;
+      if (i == 0 || st->EntryPrecedes(ph.rows[i - 1], ph.rows[i], false)) {
+        rank = i + 1;
+        ++dense_rank;
+      }
+      if (!st->rank_only) {
+        generic_rows.push_back(SequencedRow{
+            .seq = ph.rows[i].seq,
+            .row =
+                TrimToWidth(std::move(ph.rows[i].full_row), st->input_width)});
+        continue;
+      }
       for (const CallSpec& cs : st->group->calls) {
-        ph.rows[i].full_row.values_[st->input_width + cs.output_idx] = rn;
+        const std::string_view fn = cs.expr->function;
+        const size_t v = fn == "ROW_NUMBER" ? i + 1
+                         : fn == "RANK"     ? rank
+                                            : dense_rank;
+        ph.rows[i].full_row.values_[st->input_width + cs.output_idx] =
+            Value(static_cast<int64_t>(v));
       }
       Row trimmed = TrimToWidth(std::move(ph.rows[i].full_row), st->base_cols);
       if (preserve_input_order_) {
@@ -7120,6 +7264,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     for (auto& ph : st->part_heaps) {
       RETURN_IF_FAIL(emit_part(ph));
     }
+  }
+  if (!st->rank_only) {
+    std::sort(generic_rows.begin(), generic_rows.end(),
+              [](const SequencedRow& a, const SequencedRow& b) {
+                return a.seq < b.seq;
+              });
+    in_mem_rows_.clear();
+    in_mem_rows_.reserve(generic_rows.size());
+    for (auto& sr : generic_rows) in_mem_rows_.push_back(std::move(sr.row));
+    topk_state_.reset();
+    ranking_topk_active_ = false;
+    return Finalize(ctx);
   }
   if (preserve_input_order_ && !seq_rows.empty()) {
     std::sort(seq_rows.begin(), seq_rows.end(),

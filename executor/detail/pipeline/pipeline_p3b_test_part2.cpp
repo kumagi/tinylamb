@@ -7,8 +7,10 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -14182,6 +14184,186 @@ TEST(PipelineP3bTest, OocCrossProbeSourceRejectsMarkAndNotIn) {
 
     EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
   }
+}
+
+std::shared_ptr<WindowFunctionCallExpression> RankingCall(const std::string& fn,
+                                                          bool ascending) {
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = fn;
+  call->partition_by = {ColumnValueExp("p")};
+  call->order_by = {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                    .ascending = ascending,
+                                    .nulls_first = false}};
+  return call;
+}
+
+std::vector<Row> DrainWindowSink(OocWindowSink& sink, PipelineContext& ctx,
+                                 TransactionContext& ro, const Schema& out) {
+  EXPECT_SUCCESS(sink.Combine(&ctx));
+  auto src = sink.Finalize(&ctx);
+  EXPECT_TRUE(src.HasValue());
+  if (!src.HasValue()) return {};
+  PipelineGraph graph;
+  graph.output_schema = out;
+  graph.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "WindowOutput",
+                                       .source = src.Value(),
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+  PipelineExecutor exec(&ro, std::move(graph));
+  auto rows = DrainExecutor(&exec);
+  EXPECT_SUCCESS(exec.GetStatus());
+  return rows;
+}
+
+TEST(PipelineP3bTest, DenseRankLimitKeepsWholePeerGroupsAcrossWorkersAndSpill) {
+  const Schema schema(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema output(
+      "w", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("dr", ValueType::kInt64), Column("rk", ValueType::kInt64),
+            Column("rn", ValueType::kInt64)});
+  const std::vector<NamedExpression> outputs{
+      {"dr", RankingCall("DENSE_RANK", false)},
+      {"rk", RankingCall("RANK", false)},
+      {"rn", RankingCall("ROW_NUMBER", false)}};
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_dense_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    PipelineContext ctx(&ro, QueryMemoryGrant(), 2);
+    OocWindowSink sink(schema, output, outputs, false, true, 1U << 20);
+    ASSERT_TRUE(sink.TryEnableRankingLimit(0, 2));
+    ASSERT_TRUE(sink.SupportsParallelConsume());
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    for (size_t worker = 0; worker < 2; ++worker) {
+      DataChunk input(schema, 32);
+      for (int64_t v : {1, 1, 1, 1, 5, 5, 5, 5, 2, 9}) {
+        input.Append(Row({Value(0), Value(v)}));
+      }
+      input.Append(Row({Value(1), Value(7)}));
+      input.Append(Row({Value(1), Value(3)}));
+      input.Append(Row({Value(1), Value()}));
+      input.Append(Row({Value(1), Value()}));
+      ASSERT_SUCCESS(sink.Consume(&ctx, worker, input));
+      if (spill && worker == 0) {
+        ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, worker));
+      }
+    }
+
+    const std::vector<Row> rows = DrainWindowSink(sink, ctx, ro, output);
+
+    if (!spill) EXPECT_EQ(rows.size(), 14U);
+    std::map<std::pair<int64_t, int64_t>, size_t> by_dense;
+    std::set<std::pair<int64_t, int64_t>> row_numbers;
+    for (const Row& row : rows) {
+      const int64_t dr = row[2].AsInt64();
+      if (dr > 2) continue;
+      const int64_t p = row[0].AsInt64();
+      ++by_dense[{p, dr}];
+      EXPECT_TRUE(row_numbers.emplace(p, row[4].AsInt64()).second);
+      const int64_t want_v = p == 0 ? (dr == 1 ? 9 : 5) : (dr == 1 ? 7 : 3);
+      EXPECT_EQ(row[1], Value(want_v));
+      EXPECT_EQ(row[3].AsInt64(), dr == 1 ? 1 : 3);
+    }
+    EXPECT_EQ(by_dense[std::make_pair(int64_t{0}, int64_t{1})], 2U);
+    EXPECT_EQ(by_dense[std::make_pair(int64_t{0}, int64_t{2})], 8U);
+    EXPECT_EQ(by_dense[std::make_pair(int64_t{1}, int64_t{1})], 2U);
+    EXPECT_EQ(by_dense[std::make_pair(int64_t{1}, int64_t{2})], 2U);
+    EXPECT_EQ(row_numbers.size(), 14U);
+    EXPECT_TRUE(row_numbers.contains({0, 10}));
+    EXPECT_TRUE(row_numbers.contains({1, 4}));
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3bTest, RankingLimitAdmitsOnlyPrefixClosedRunningAggregates) {
+  const Schema schema(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const auto running = [](const std::string& fn,
+                          std::optional<WindowFrameUnit> unit) {
+    auto call = RankingCall(fn, true);
+    call->function = fn;
+    call->args = {ColumnValueExp("v")};
+    if (unit.has_value()) {
+      call->has_frame = true;
+      call->frame_unit = *unit;
+      call->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+      call->frame_end.type = WindowFrameBoundType::kCurrentRow;
+    }
+    return call;
+  };
+  auto whole = running("SUM", std::nullopt);
+  whole->order_by.clear();
+  const NamedExpression rn{"rn", RankingCall("ROW_NUMBER", true)};
+  const NamedExpression rk{"rk", RankingCall("RANK", true)};
+  const NamedExpression dr{"dr", RankingCall("DENSE_RANK", true)};
+  const NamedExpression rows_sum{"s", running("SUM", WindowFrameUnit::kRows)};
+  const NamedExpression peer_count{"c", running("COUNT", std::nullopt)};
+  const NamedExpression range_max{"m", running("MAX", WindowFrameUnit::kRange)};
+  const NamedExpression lead{"l", running("LEAD", std::nullopt)};
+  const NamedExpression whole_sum{"w", whole};
+  using Outs = std::vector<NamedExpression>;
+
+  EXPECT_TRUE(HighRankingLimit::Supports(Outs{rn, rows_sum}, 0, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, peer_count}, 0, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, range_max}, 0, 3));
+  EXPECT_TRUE(
+      HighRankingLimit::Supports(Outs{rk, peer_count, range_max}, 0, 3));
+  EXPECT_TRUE(HighRankingLimit::Supports(Outs{rn, dr, peer_count}, 1, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum}, 1, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rk, lead}, 0, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rk, whole_sum}, 0, 3));
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_running_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  for (const bool dense_limit : {false, true}) {
+    SCOPED_TRACE(dense_limit);
+    const Schema output(
+        "w", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+              Column("r", ValueType::kInt64), Column("a", ValueType::kInt64)});
+    const Outs outs = dense_limit ? Outs{dr, peer_count} : Outs{rn, rows_sum};
+    PipelineContext ctx(&ro, QueryMemoryGrant(), 1);
+    OocWindowSink sink(schema, output, outs, false, true, 1U << 20);
+    ASSERT_TRUE(sink.TryEnableRankingLimit(0, dense_limit ? 2 : 3));
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk input(schema, 16);
+    for (int64_t v : {5, 1, 4, 2, 3, 1})
+      input.Append(Row({Value(0), Value(v)}));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+
+    std::vector<Row> rows = DrainWindowSink(sink, ctx, ro, output);
+
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      return a[2].AsInt64() < b[2].AsInt64();
+    });
+    if (dense_limit) {
+      // Ascending 1, 1, 2 keeps two peer groups; COUNT spans each group.
+      ASSERT_EQ(rows.size(), 3U);
+      EXPECT_EQ(rows[0][2].AsInt64(), 1);
+      EXPECT_EQ(rows[1][2].AsInt64(), 1);
+      EXPECT_EQ(rows[2][2].AsInt64(), 2);
+      EXPECT_EQ(rows[0][3].AsInt64(), 2);
+      EXPECT_EQ(rows[1][3].AsInt64(), 2);
+      EXPECT_EQ(rows[2][3].AsInt64(), 3);
+    } else {
+      // Ascending 1, 1, 2: running sums 1, 2, 4.
+      ASSERT_EQ(rows.size(), 3U);
+      for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(rows[i][2].AsInt64(), static_cast<int64_t>(i) + 1);
+      }
+      EXPECT_EQ(rows[0][3].AsInt64(), 1);
+      EXPECT_EQ(rows[1][3].AsInt64(), 2);
+      EXPECT_EQ(rows[2][3].AsInt64(), 4);
+    }
+  }
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 }  // namespace
