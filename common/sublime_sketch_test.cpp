@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -351,6 +352,162 @@ TEST(SublimeSketchTest, HugeBudgetFloorPow2DoesNotOverflow) {
   opts.heavy_fraction = 0.5;
   SublimeSketch sketch(opts);
   EXPECT_LE(sketch.MemoryBytes(), size_t{1} << 20);
+}
+
+TEST(SublimeSketchTest, MergeRejectsDimensionMismatch) {
+  SublimeSketch a(SublimeSketch::Options{
+      .memory_budget_bytes = 4096, .heavy_fraction = 0.25, .tail_depth = 4});
+  SublimeSketch diff_budget(SublimeSketch::Options{
+      .memory_budget_bytes = 8192, .heavy_fraction = 0.25, .tail_depth = 4});
+  SublimeSketch diff_depth(SublimeSketch::Options{
+      .memory_budget_bytes = 4096, .heavy_fraction = 0.25, .tail_depth = 2});
+  a.Update(42, 7);
+  diff_budget.Update(42, 100);
+  diff_depth.Update(42, 100);
+
+  EXPECT_FALSE(a.Merge(diff_budget));
+  EXPECT_FALSE(a.Merge(diff_depth));
+  EXPECT_EQ(a.ExactHeavyCount(42), 7U);
+}
+
+TEST(SublimeSketchTest, ExactHeavyCountTracksPromotionAndSaturation) {
+  SublimeSketch::Options opts;
+  opts.memory_budget_bytes = 1024;
+  opts.heavy_fraction = 0.25;
+  opts.tail_depth = 4;
+  SublimeSketch sketch(opts);
+
+  sketch.Update(1, 10);
+  sketch.Update(1, 5);
+  EXPECT_EQ(sketch.ExactHeavyCount(1), 15U);
+  EXPECT_EQ(sketch.ExactHeavyCount(999999), std::nullopt);
+
+  // Fill all heavy sets and force promotions from the tail.
+  for (uint64_t k = 2; k <= 200; ++k) {
+    sketch.Update(k, 20);
+  }
+  constexpr uint64_t kPromoted = 5000;
+  sketch.Update(kPromoted, 1000);
+  EXPECT_GE(sketch.Estimate(kPromoted), 1000U);
+  EXPECT_EQ(sketch.ExactHeavyCount(kPromoted), std::nullopt);
+
+  // Saturating past UINT64_MAX clears exactness instead of wrapping.
+  SublimeSketch sat(opts);
+  sat.Update(7, std::numeric_limits<uint64_t>::max() - 5);
+  EXPECT_EQ(sat.ExactHeavyCount(7), std::numeric_limits<uint64_t>::max() - 5);
+  sat.Update(7, 10);
+  EXPECT_EQ(sat.Estimate(7), std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(sat.ExactHeavyCount(7), std::nullopt);
+}
+
+TEST(SublimeSketchTest, MergeMultiWorkerPreservesUpperBoundAndExactness) {
+  constexpr size_t kWorkers = 8;
+  SublimeSketch::Options opts;
+  opts.memory_budget_bytes = 32768;
+  opts.heavy_fraction = 0.25;
+  opts.tail_depth = 4;
+
+  std::vector<SublimeSketch> workers;
+  workers.reserve(kWorkers);
+  std::unordered_map<uint64_t, uint64_t> truth;
+  std::mt19937_64 rng(0x517cc1b727220a95ULL);
+  for (size_t w = 0; w < kWorkers; ++w) {
+    workers.emplace_back(opts);
+    // Shared heavy keys present in every worker's empty heavy slots first.
+    workers.back().Update(1, 5000 + w);
+    truth[1] += 5000 + w;
+    for (size_t i = 0; i < 4000; ++i) {
+      const uint64_t k = 10 + (rng() % 3000);
+      const uint64_t d = 1 + (rng() % 3);
+      workers.back().Update(k, d);
+      truth[k] += d;
+    }
+  }
+
+  SublimeSketch merged = workers[0];
+  for (size_t w = 1; w < kWorkers; ++w) {
+    ASSERT_TRUE(merged.Merge(workers[w]));
+    ASSERT_LE(merged.MemoryBytes(), 36U * 1024U);
+  }
+
+  EXPECT_EQ(merged.ExactHeavyCount(1), truth[1]);
+  for (const auto& [k, actual] : truth) {
+    ASSERT_GE(merged.Estimate(k), actual) << "Underestimated key=" << k;
+    if (auto exact = merged.ExactHeavyCount(k); exact.has_value()) {
+      EXPECT_EQ(*exact, actual) << "Inexact ExactHeavyCount for key=" << k;
+    }
+  }
+
+  // Self-merge doubles every key cleanly without underestimating.
+  ASSERT_TRUE(merged.Merge(merged));
+  EXPECT_EQ(merged.ExactHeavyCount(1), truth[1] * 2);
+  for (const auto& [k, actual] : truth) {
+    ASSERT_GE(merged.Estimate(k), actual * 2) << "Self-merge key=" << k;
+  }
+}
+
+TEST(SublimeSketchTest, MergeAcrossUint16TailSaturationNeverUnderestimates) {
+  SublimeSketch::Options opts;
+  opts.memory_budget_bytes = 1024;
+  opts.heavy_fraction = 0.25;
+  opts.tail_depth = 4;
+  opts.max_overflow_entries = 8;
+
+  SublimeSketch a(opts);
+  SublimeSketch b(opts);
+  SublimeSketch c(opts);
+  std::unordered_map<uint64_t, uint64_t> truth;
+
+  // Insert keys with counts < 65535 per worker whose merged sum exceeds 65535,
+  // plus keys exceeding 65535 in a single worker to exercise tail_overflow_
+  // merging and overflow_spill_fallback.
+  for (uint64_t k = 1; k <= 120; ++k) {
+    const uint64_t da = 40000 + (k % 17) * 100;
+    const uint64_t db = 40000 + (k % 13) * 100;
+    const uint64_t dc = (k <= 20) ? 70000 : 30000;
+    a.Update(k, da);
+    b.Update(k, db);
+    c.Update(k, dc);
+    truth[k] = da + db + dc;
+  }
+  const size_t base_bytes = SublimeSketch(opts).MemoryBytes();
+  const size_t max_bytes =
+      base_bytes + (opts.max_overflow_entries * 64U) + 256U;
+
+  ASSERT_TRUE(a.Merge(b));
+  ASSERT_TRUE(a.Merge(c));
+
+  EXPECT_LE(a.MemoryBytes(), max_bytes);
+  for (const auto& [k, actual] : truth) {
+    ASSERT_GE(a.Estimate(k), actual) << "Underestimated key=" << k;
+    if (auto exact = a.ExactHeavyCount(k); exact.has_value()) {
+      EXPECT_EQ(*exact, actual) << "Inexact ExactHeavyCount for key=" << k;
+    }
+  }
+}
+
+TEST(SublimeSketchTest, MergeOneSidedExactnessRequiresZeroOtherTail) {
+  SublimeSketch::Options opts;
+  opts.memory_budget_bytes = 2048;
+  opts.heavy_fraction = 0.25;
+  opts.tail_depth = 4;
+
+  SublimeSketch a(opts);
+  SublimeSketch b(opts);
+  a.Update(12345, 50);
+
+  ASSERT_TRUE(a.Merge(b));
+  EXPECT_EQ(a.ExactHeavyCount(12345), 50U);
+
+  // Populate c's tail heavily so 12345's tail slots are non-zero in c.
+  SublimeSketch c(opts);
+  for (uint64_t k = 1; k <= 5000; ++k) {
+    c.Update(k, 10);
+  }
+  ASSERT_GT(c.Estimate(12345), 0U);
+  ASSERT_TRUE(a.Merge(c));
+  EXPECT_EQ(a.ExactHeavyCount(12345), std::nullopt);
+  EXPECT_GE(a.Estimate(12345), 50U);
 }
 
 }  // namespace

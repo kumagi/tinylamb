@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,7 +28,16 @@ class SublimeSketch {
   explicit SublimeSketch(Options options);
 
   void Update(uint64_t key, uint64_t delta = 1);
+  // Merges |other| into *this, preserving Estimate(k) >= true_freq(k) even
+  // across uint16_t tail saturation. Returns false without modifying *this if
+  // heavy/tail dimensions differ.
+  bool Merge(const SublimeSketch& other);
   [[nodiscard]] uint64_t Estimate(uint64_t key) const noexcept;
+  // Returns the exact count of |key| iff it resides in the heavy filter and
+  // was never promoted from the tail, merged with a non-zero tail estimate or
+  // inexact slot, or saturated at UINT64_MAX.
+  [[nodiscard]] std::optional<uint64_t> ExactHeavyCount(
+      uint64_t key) const noexcept;
 
   [[nodiscard]] size_t MemoryBytes() const noexcept;
   [[nodiscard]] size_t HeavyCapacity() const noexcept {
@@ -46,6 +56,7 @@ class SublimeSketch {
     std::array<uint64_t, kWays> keys{};
     std::array<uint64_t, kWays> counts{};
   };
+  static_assert(sizeof(HeavySet) == 64);
 
   static inline uint64_t Mix64(uint64_t x) noexcept;
   inline size_t TailCol(uint64_t hash, size_t row) const noexcept;
@@ -56,6 +67,8 @@ class SublimeSketch {
 
   size_t heavy_mask_{0};
   std::vector<HeavySet> heavy_sets_;
+  // 4-bit exactness mask per HeavySet (kept out-of-line so HeavySet stays 64B).
+  std::vector<uint8_t> heavy_exact_;
   size_t tail_width_{0};
   size_t tail_depth_{4};
   size_t max_overflow_entries_{0};
