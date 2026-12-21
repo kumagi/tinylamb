@@ -107,15 +107,23 @@ const Column* FindCol(const Memo& m, const std::string& rel,
                       const std::string& name) {
   return LookupMemoCol(m, Col(rel, name));
 }
-bool HasExactMask(const Group& g) {
-  return g.relation_mask != 0 &&
-         static_cast<size_t>(std::popcount(g.relation_mask)) ==
-             g.relations.size();
+bool HasExactBits(const Group& g) {
+  return !g.rel_bits.Empty() && g.rel_bits.PopCount() == g.relations.size();
+}
+uint64_t ToCompatMask64(const plan_ir::RelBitSet& bs) {
+  if (bs.Empty()) {
+    return 0;
+  }
+  const auto max_bit = bs.MaxBit();
+  if (!max_bit.has_value() || *max_bit >= 64) {
+    return 0;
+  }
+  return join_order::detail::RelBitSetToMask64(bs);
 }
 bool ChildrenPartitionGroup(const Group& l, const Group& r, const Group& tgt) {
-  if (HasExactMask(l) && HasExactMask(r) && HasExactMask(tgt)) {
-    return (l.relation_mask & r.relation_mask) == 0 &&
-           (l.relation_mask | r.relation_mask) == tgt.relation_mask;
+  if (HasExactBits(l) && HasExactBits(r) && HasExactBits(tgt)) {
+    return l.rel_bits.Disjoint(r.rel_bits) &&
+           l.rel_bits.Union(r.rel_bits) == tgt.rel_bits;
   }
   return RelsDisjoint(l.relations, r.relations) &&
          UnionRels(l.relations, r.relations) == tgt.relations;
@@ -715,13 +723,13 @@ std::pair<StrVec, StrVec> SplitAround(const StrVec& rels,
 
 std::pair<StrVec, StrVec> ChooseSplit(const Memo& memo, const StrVec& rels,
                                       bool greedy) {
-  const uint64_t within = memo.RelationMask(rels);
+  const plan_ir::RelBitSet within = memo.RelBits(rels);
   const bool connected = memo.InducedSubgraphConnected(within);
   std::string best = rels.front();
   double largest = -1.0;
   for (const std::string& p : rels) {
-    const uint64_t pm = memo.RelationMask({p});
-    if (connected && !memo.InducedSubgraphConnected(within & ~pm)) {
+    const plan_ir::RelBitSet pm = memo.RelBits({p});
+    if (connected && !memo.InducedSubgraphConnected(within.Difference(pm))) {
       continue;
     }
     if (!greedy) {
@@ -1336,6 +1344,118 @@ std::string Memo::GroupKey(const StrVec& relations) {
 StatusOr<GroupId> Memo::TryBuild(const StrVec& relations) {
   return TryBuild(relations, {});
 }
+plan_ir::TableOccId Memo::EnsureTableOccurrence(const std::string& rel) {
+  if (const auto it = table_occ_by_rel_.find(rel);
+      it != table_occ_by_rel_.end()) {
+    return it->second;
+  }
+  std::string phys_name = rel;
+  if (const auto si = table_schemas_.find(rel);
+      si != table_schemas_.end() && !si->second.Name().empty()) {
+    phys_name = si->second.Name();
+  }
+  const plan_ir::TableOccId occ =
+      column_registry_.RegisterTable(std::move(phys_name), rel);
+  table_occ_by_rel_.emplace(rel, occ);
+  if (const auto si = table_schemas_.find(rel); si != table_schemas_.end()) {
+    for (size_t i = 0; i < si->second.ColumnCount(); ++i) {
+      column_registry_.RegisterColumn(occ, si->second.GetColumn(i).Name().name,
+                                      rel);
+    }
+  }
+  return occ;
+}
+
+void Memo::RegisterKnownSchemaColumns() {
+  for (const auto& [rel, occ] : table_occ_by_rel_) {
+    const auto si = table_schemas_.find(rel);
+    if (si == table_schemas_.end()) {
+      continue;
+    }
+    for (size_t i = 0; i < si->second.ColumnCount(); ++i) {
+      column_registry_.RegisterColumn(occ, si->second.GetColumn(i).Name().name,
+                                      rel);
+    }
+  }
+}
+
+std::optional<plan_ir::TableOccId> Memo::TableOccFor(
+    std::string_view rel) const {
+  if (const auto it = table_occ_by_rel_.find(std::string(rel));
+      it != table_occ_by_rel_.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
+std::optional<plan_ir::ColumnId> Memo::ResolveColumnId(
+    const ColumnName& col, const StrVec* scope_rels) const {
+  if (col.name.empty()) {
+    return std::nullopt;
+  }
+  if (!col.schema.empty()) {
+    if (const auto occ = TableOccFor(col.schema)) {
+      return column_registry_.FindColumn(*occ, col.name);
+    }
+    return column_registry_.FindColumn(col.schema, col.name);
+  }
+  if (scope_rels != nullptr) {
+    std::optional<plan_ir::ColumnId> found;
+    for (const std::string& r : *scope_rels) {
+      const auto occ = TableOccFor(r);
+      if (!occ) {
+        return std::nullopt;
+      }
+      if (const auto cid = column_registry_.FindColumn(*occ, col.name)) {
+        if (found.has_value() && *found != *cid) {
+          return std::nullopt;
+        }
+        found = cid;
+      }
+    }
+    return found;
+  }
+  return column_registry_.FindColumn("", col.name);
+}
+
+bool Memo::ValidateSubsetSchemaCompatible(const Group& tgt,
+                                          const LE& expr) const {
+  // Find an established schema on `tgt` (if any prior expression fixed one).
+  const Schema* ref = nullptr;
+  for (const LE& existing : tgt.expressions) {
+    if (existing.output_schema.ColumnCount() > 0) {
+      ref = &existing.output_schema;
+      break;
+    }
+  }
+  if (ref == nullptr) {
+    return true;
+  }
+  if (expr.output_schema.ColumnCount() > 0) {
+    if (expr.output_schema.ColumnCount() != ref->ColumnCount()) {
+      return false;
+    }
+    for (size_t i = 0; i < ref->ColumnCount(); ++i) {
+      const Column& a = ref->GetColumn(i);
+      const Column& b = expr.output_schema.GetColumn(i);
+      if (a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
+          a.GetCollation() != b.GetCollation()) {
+        return false;
+      }
+      const auto ida = ResolveColumnId(a.Name(), &tgt.relations);
+      const auto idb = ResolveColumnId(b.Name(), &tgt.relations);
+      if (ida.has_value() && idb.has_value() && *ida != *idb) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (!expr.target_list.empty()) {
+    return expr.target_list.size() == ref->ColumnCount();
+  }
+  return false;
+}
+
 StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
                                  const std::vector<ConjunctInfo>& conjuncts) {
   const StrVec& rels = relations;
@@ -1349,37 +1469,41 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
   if (norm.size() != rels.size()) {
     return bad("duplicate relation in join graph");
   }
-  if (rels.size() >= std::numeric_limits<uint64_t>::digits) {
-    return bad("join graph is too large for enumeration");
-  }
   if (relation_index_.empty()) {
     for (size_t i = 0; i < norm.size(); ++i) {
       relation_index_.emplace(norm[i], i);
+      EnsureTableOccurrence(norm[i]);
     }
   } else if (!ContainsRelation(norm)) {
     return bad("join graph relations differ from the existing memo");
   }
   conjuncts_.clear();
+  conjunct_bits_.clear();
   conjunct_masks_.clear();
   conjunct_root_only_.clear();
+  conjuncts_.reserve(conjuncts.size());
+  conjunct_bits_.reserve(conjuncts.size());
+  conjunct_masks_.reserve(conjuncts.size());
+  conjunct_root_only_.reserve(conjuncts.size());
   for (const ConjunctInfo& info : conjuncts) {
-    uint64_t mask = 0;
+    plan_ir::RelBitSet bits;
     bool outside = false;
     for (const std::string& r : info.relations) {
       if (const auto it = relation_index_.find(r);
           it != relation_index_.end()) {
-        mask |= uint64_t{1} << it->second;
+        bits.Set(it->second);
       } else {
         outside = true;
       }
     }
-    conjunct_masks_.push_back(mask);
+    conjunct_masks_.push_back(ToCompatMask64(bits));
+    conjunct_bits_.push_back(std::move(bits));
     conjunct_root_only_.push_back(outside ? 1 : 0);
     conjuncts_.push_back(info.conjunct);
   }
-  const uint64_t build_mask = RelationMask(norm);
+  const plan_ir::RelBitSet build_bits = RelBits(norm);
   for (Group& g : groups_) {
-    if (!g.tag.empty() || (g.relation_mask & ~build_mask) != 0) {
+    if (!g.tag.empty() || !g.rel_bits.IsSubsetOf(build_bits)) {
       continue;
     }
     bool changed = false;
@@ -1408,10 +1532,31 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
       g.logical_properties_stale = true;
       ++revision_;
       touched_groups_.push_back(g.id);
+      InvalidateLogicalPropertyDependents(g.id);
       DeriveLogicalProperties(g.id);
     }
   }
   return TryEnsureGroup(rels);
+}
+StatusOr<plan_ir::RelBitSet> Memo::TryRelBits(const StrVec& relations) const {
+  plan_ir::RelBitSet bits;
+  for (const std::string& r : relations) {
+    const auto it = relation_index_.find(r);
+    if (it == relation_index_.end()) {
+      return StatusError(StatusCode::kNotExists,
+                         "relation outside the join graph: " + r);
+    }
+    bits.Set(it->second);
+  }
+  return bits;
+}
+plan_ir::RelBitSet Memo::RelBits(const StrVec& relations) const {
+  const auto m = TryRelBits(relations);
+  if (!m.HasValue()) {
+    LOG(WARN) << "Memo::RelBits: " << m.GetStatus().GetMessage();
+    return {};
+  }
+  return m.Value();
 }
 StatusOr<uint64_t> Memo::TryRelationMask(const StrVec& relations) const {
   uint64_t mask = 0;
@@ -1421,6 +1566,10 @@ StatusOr<uint64_t> Memo::TryRelationMask(const StrVec& relations) const {
       return StatusError(StatusCode::kNotExists,
                          "relation outside the join graph: " + r);
     }
+    if (it->second >= 64) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "relation index exceeds 64-bit compat mask: " + r);
+    }
     mask |= uint64_t{1} << it->second;
   }
   return mask;
@@ -1428,7 +1577,6 @@ StatusOr<uint64_t> Memo::TryRelationMask(const StrVec& relations) const {
 uint64_t Memo::RelationMask(const StrVec& relations) const {
   const auto m = TryRelationMask(relations);
   if (!m.HasValue()) {
-    LOG(WARN) << "Memo::RelationMask: " << m.GetStatus().GetMessage();
     return 0;
   }
   return m.Value();
@@ -1441,19 +1589,19 @@ bool Memo::ContainsRelation(const StrVec& relations) const {
 Expr Memo::ScanFilterFor(const Group& g) const {
   std::vector<Expr> out;
   for (size_t i = 0; i < conjuncts_.size(); ++i) {
-    if (conjunct_root_only_[i] == 0U && conjunct_masks_[i] == g.relation_mask) {
+    if (conjunct_root_only_[i] == 0U && conjunct_bits_[i] == g.rel_bits) {
       out.push_back(conjuncts_[i]);
     }
   }
   return out.empty() ? nullptr : CanonicalizeConjuncts(CombineConjuncts(out));
 }
 Expr Memo::JoinConditionFor(const Group& l, const Group& r) const {
-  const uint64_t u = l.relation_mask | r.relation_mask;
+  const plan_ir::RelBitSet u = l.rel_bits.Union(r.rel_bits);
   std::vector<Expr> out;
   for (size_t i = 0; i < conjuncts_.size(); ++i) {
-    const uint64_t m = conjunct_masks_[i];
-    if (conjunct_root_only_[i] == 0U && m != 0 && (m & ~u) == 0 &&
-        (m & ~l.relation_mask) != 0 && (m & ~r.relation_mask) != 0) {
+    const plan_ir::RelBitSet& m = conjunct_bits_[i];
+    if (conjunct_root_only_[i] == 0U && !m.Empty() && m.IsSubsetOf(u) &&
+        !m.IsSubsetOf(l.rel_bits) && !m.IsSubsetOf(r.rel_bits)) {
       out.push_back(conjuncts_[i]);
     }
   }
@@ -1493,64 +1641,71 @@ bool Memo::MergeScanFilter(GroupId group, const Expr& pred) {
     tgt.logical_properties_stale = true;
     ++revision_;
     touched_groups_.push_back(group);
+    InvalidateLogicalPropertyDependents(group);
     DeriveLogicalProperties(group);
   }
   return true;
 }
-bool Memo::CutConnected(uint64_t left_mask, uint64_t within) const {
-  const uint64_t rm = within & ~left_mask;
-  if (left_mask == 0 || rm == 0) {
+bool Memo::CutConnected(const plan_ir::RelBitSet& left_bits,
+                        const plan_ir::RelBitSet& within) const {
+  const plan_ir::RelBitSet rm = within.Difference(left_bits);
+  if (left_bits.Empty() || rm.Empty()) {
     return false;
   }
-  for (size_t i = 0; i < conjunct_masks_.size(); ++i) {
-    const uint64_t m = conjunct_masks_[i];
-    if (conjunct_root_only_[i] == 0U && (m & left_mask) != 0 && (m & rm) != 0 &&
-        (m & ~within) == 0) {
+  for (size_t i = 0; i < conjunct_bits_.size(); ++i) {
+    const plan_ir::RelBitSet& m = conjunct_bits_[i];
+    if (conjunct_root_only_[i] == 0U && m.Intersects(left_bits) &&
+        m.Intersects(rm) && m.IsSubsetOf(within)) {
       return true;
     }
   }
   return false;
 }
+bool Memo::CutConnected(uint64_t left_mask, uint64_t within) const {
+  return CutConnected(join_order::detail::Mask64ToRelBitSet(left_mask),
+                      join_order::detail::Mask64ToRelBitSet(within));
+}
 bool Memo::JoinGraphConnected() const {
-  uint64_t all = 0;
+  plan_ir::RelBitSet all;
   for (const auto& [rel, idx] : relation_index_) {
     (void)rel;
-    const uint64_t bit = uint64_t{1} << idx;
-    if ((aux_relation_mask_ & bit) == 0) {
-      all |= bit;
+    if (!aux_relation_bits_.Test(idx)) {
+      all.Set(idx);
     }
   }
-  return all != 0 && InducedSubgraphConnected(all);
+  return !all.Empty() && InducedSubgraphConnected(all);
 }
 bool Memo::HasBinarySpanningGraph() const {
-  uint64_t all = 0;
+  plan_ir::RelBitSet all;
   for (const auto& [rel, idx] : relation_index_) {
     (void)rel;
-    const uint64_t bit = uint64_t{1} << idx;
-    if ((aux_relation_mask_ & bit) == 0) {
-      all |= bit;
+    if (!aux_relation_bits_.Test(idx)) {
+      all.Set(idx);
     }
   }
-  if (all == 0 || std::popcount(all) <= 1) {
-    return all != 0;
+  const size_t n_rels = all.PopCount();
+  if (n_rels <= 1) {
+    return n_rels == 1;
   }
-  uint64_t seen = all & (~all + 1);
-  for (uint64_t f = seen; f != 0; seen |= f) {
-    uint64_t nb = 0;
-    for (size_t i = 0; i < conjunct_masks_.size(); ++i) {
-      const uint64_t m = conjunct_masks_[i];
-      if (conjunct_root_only_[i] == 0U && std::popcount(m) == 2 &&
-          (m & ~all) == 0 && (m & f) != 0) {
-        nb |= m & all & ~f;
+  plan_ir::RelBitSet seen = plan_ir::RelBitSet::Single(*all.MinBit());
+  plan_ir::RelBitSet frontier = seen;
+  while (!frontier.Empty()) {
+    plan_ir::RelBitSet nb;
+    for (size_t i = 0; i < conjunct_bits_.size(); ++i) {
+      const plan_ir::RelBitSet& m = conjunct_bits_[i];
+      if (conjunct_root_only_[i] == 0U && m.PopCount() == 2 &&
+          m.IsSubsetOf(all) && m.Intersects(frontier)) {
+        nb = nb.Union(m.Difference(frontier));
       }
     }
-    f = nb & ~seen;
+    frontier = nb.Difference(seen);
+    seen = seen.Union(frontier);
   }
   return seen == all;
 }
 bool Memo::HasColumnEqualityConjunct() const {
-  for (size_t i = 0; i < conjuncts_.size() && i < conjunct_masks_.size(); ++i) {
-    if (conjunct_root_only_[i] != 0U || std::popcount(conjunct_masks_[i]) < 2 ||
+  for (size_t i = 0; i < conjuncts_.size() && i < conjunct_bits_.size(); ++i) {
+    if (conjunct_root_only_[i] != 0U || conjunct_bits_[i].PopCount() < 2 ||
         !conjuncts_[i] || conjuncts_[i]->Type() != TT::kBinaryExp) {
       continue;
     }
@@ -1562,29 +1717,42 @@ bool Memo::HasColumnEqualityConjunct() const {
   }
   return false;
 }
-uint64_t Memo::NeighborBits(uint64_t subset, uint64_t within) const {
-  if (subset == 0 || within == 0) {
-    return 0;
+plan_ir::RelBitSet Memo::NeighborBits(const plan_ir::RelBitSet& subset,
+                                      const plan_ir::RelBitSet& within) const {
+  plan_ir::RelBitSet nb;
+  if (subset.Empty() || within.Empty()) {
+    return nb;
   }
-  uint64_t nb = 0;
-  for (size_t i = 0; i < conjunct_masks_.size(); ++i) {
-    const uint64_t m = conjunct_masks_[i];
-    if (conjunct_root_only_[i] == 0U && std::popcount(m) >= 2 &&
-        (m & ~within) == 0 && (m & subset) != 0) {
-      nb |= m & within & ~subset;
+  for (size_t i = 0; i < conjunct_bits_.size(); ++i) {
+    const plan_ir::RelBitSet& m = conjunct_bits_[i];
+    if (conjunct_root_only_[i] == 0U && m.PopCount() >= 2 &&
+        m.IsSubsetOf(within) && m.Intersects(subset)) {
+      nb = nb.Union(m.Difference(subset));
     }
   }
   return nb;
 }
-bool Memo::InducedSubgraphConnected(uint64_t within) const {
-  if (within == 0 || std::popcount(within) <= 1) {
-    return within != 0;
+uint64_t Memo::NeighborBits(uint64_t subset, uint64_t within) const {
+  return join_order::detail::RelBitSetToMask64(
+      NeighborBits(join_order::detail::Mask64ToRelBitSet(subset),
+                   join_order::detail::Mask64ToRelBitSet(within)));
+}
+bool Memo::InducedSubgraphConnected(const plan_ir::RelBitSet& within) const {
+  const size_t cnt = within.PopCount();
+  if (cnt <= 1) {
+    return cnt == 1;
   }
-  uint64_t seen = within & (~within + 1);
-  for (uint64_t f = seen; f != 0; seen |= f) {
-    f = NeighborBits(f, within) & ~seen;
+  plan_ir::RelBitSet seen = plan_ir::RelBitSet::Single(*within.MinBit());
+  plan_ir::RelBitSet frontier = seen;
+  while (!frontier.Empty()) {
+    frontier = NeighborBits(frontier, within).Difference(seen);
+    seen = seen.Union(frontier);
   }
   return seen == within;
+}
+bool Memo::InducedSubgraphConnected(uint64_t within) const {
+  return InducedSubgraphConnected(
+      join_order::detail::Mask64ToRelBitSet(within));
 }
 bool Memo::ClaimJoinEnumeration(GroupId g) {
   if (join_enumerated_.size() < groups_.size()) {
@@ -1619,10 +1787,14 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
   if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
     return it->second;
   }
-  ASSIGN_OR_RETURN(uint64_t, mask, TryRelationMask(rels));
+  ASSIGN_OR_RETURN(plan_ir::RelBitSet, bits, TryRelBits(rels));
+  const uint64_t compat_mask = ToCompatMask64(bits);
   const GroupId id = groups_.size();
   groups_by_key_.emplace(key, id);
-  groups_.push_back(Group{.id = id, .relations = rels, .relation_mask = mask});
+  groups_.push_back(Group{.id = id,
+                          .relations = rels,
+                          .rel_bits = std::move(bits),
+                          .relation_mask = compat_mask});
   if (rels.size() == 1) {
     groups_.back().filter = ScanFilterFor(groups_.back());
     RETURN_IF_FAIL(
@@ -1649,12 +1821,10 @@ bool Memo::RegisterAuxRelation(const std::string& name) {
   if (relation_index_.contains(name)) {
     return true;
   }
-  if (relation_index_.size() >= 63) {
-    return false;
-  }
   const size_t idx = relation_index_.size();
   relation_index_.emplace(name, idx);
-  aux_relation_mask_ |= uint64_t{1} << idx;
+  aux_relation_bits_.Set(idx);
+  EnsureTableOccurrence(name);
   return true;
 }
 GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
@@ -1666,11 +1836,14 @@ GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
   if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
     return it->second;
   }
+  plan_ir::RelBitSet bits = RelBits(norm);
+  const uint64_t compat_mask = ToCompatMask64(bits);
   const GroupId id = groups_.size();
   groups_by_key_.emplace(std::move(key), id);
   groups_.push_back(Group{.id = id,
                           .relations = norm,
-                          .relation_mask = RelationMask(norm),
+                          .rel_bits = std::move(bits),
+                          .relation_mask = compat_mask,
                           .tag = std::string(tag)});
   return id;
 }
@@ -1692,12 +1865,22 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
   }
   auto valid = [&](GroupId id) { return id < groups_.size(); };
   auto same_rels = [](const Group& a, const Group& b) {
-    return (HasExactMask(a) && HasExactMask(b))
-               ? a.relation_mask == b.relation_mask
+    return (HasExactBits(a) && HasExactBits(b))
+               ? a.rel_bits == b.rel_bits
                : (a.relations.size() == b.relations.size() &&
                   rg::all_of(a.relations, [&](const std::string& r) {
                     return Has(b.relations, r);
                   }));
+  };
+  auto is_subset_rels = [](const Group& sub, const Group& sup) {
+    if (sub.relations.empty()) {
+      return false;
+    }
+    return (HasExactBits(sub) && HasExactBits(sup))
+               ? sub.rel_bits.IsSubsetOf(sup.rel_bits)
+               : rg::all_of(sub.relations, [&](const std::string& r) {
+                   return Has(sup.relations, r);
+                 });
   };
   const LO op = expr.operation;
   const auto& kids = expr.children;
@@ -1739,8 +1922,16 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
       if (!rcte && (kids[0] == group || kids[1] == group)) {
         return bad("logical operator references its own group");
       }
-      if (!ChildrenPartitionGroup(groups_[kids[0]], groups_[kids[1]], tgt) &&
-          (!rcte || tgt.tag.empty())) {
+      const Group& l = groups_[kids[0]];
+      const Group& r = groups_[kids[1]];
+      const bool exact_part = ChildrenPartitionGroup(l, r, tgt);
+      const bool je_subset = !rcte && op != LO::kApply &&
+                             is_subset_rels(l, tgt) && is_subset_rels(r, tgt) &&
+                             ((HasExactBits(l) && HasExactBits(r))
+                                  ? l.rel_bits.Disjoint(r.rel_bits)
+                                  : RelsDisjoint(l.relations, r.relations)) &&
+                             ValidateSubsetSchemaCompatible(tgt, expr);
+      if (!exact_part && !je_subset && (!rcte || tgt.tag.empty())) {
         return bad(rcte ? "join children are not equivalent to group"
                         : "apply children are not equivalent to group");
       }
@@ -1758,20 +1949,23 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     const Group& l = groups_[kids[0]];
     const Group& r = groups_[kids[1]];
     const bool eq =
-        (HasExactMask(l) && HasExactMask(r) && HasExactMask(tgt))
-            ? (l.relation_mask == tgt.relation_mask ||
-               (l.relation_mask | r.relation_mask) == tgt.relation_mask)
+        (HasExactBits(l) && HasExactBits(r) && HasExactBits(tgt))
+            ? (l.rel_bits == tgt.rel_bits ||
+               l.rel_bits.Union(r.rel_bits) == tgt.rel_bits)
             : (l.relations == tgt.relations ||
                UnionRels(l.relations, r.relations) == tgt.relations);
-    if (!eq) {
+    const bool je_subset = !eq && is_subset_rels(l, tgt) &&
+                           is_subset_rels(r, tgt) &&
+                           ValidateSubsetSchemaCompatible(tgt, expr);
+    if (!eq && !je_subset) {
       return bad("join children are not equivalent to group");
     }
   } else if (IsSetOp(op)) {
     if (kids.size() < 2) {
       return bad("set operation needs at least two children");
     }
-    bool exact = HasExactMask(tgt);
-    uint64_t cm = 0;
+    bool exact = HasExactBits(tgt);
+    plan_ir::RelBitSet cm;
     for (GroupId c : kids) {
       if (!valid(c)) {
         return bad("set operation child group out of range");
@@ -1779,10 +1973,10 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
       if (c == group) {
         return bad("logical operator references its own group");
       }
-      exact = exact && HasExactMask(groups_[c]);
-      cm |= groups_[c].relation_mask;
+      exact = exact && HasExactBits(groups_[c]);
+      cm = cm.Union(groups_[c].rel_bits);
     }
-    bool ok = exact && cm == tgt.relation_mask;
+    bool ok = exact && cm == tgt.rel_bits;
     if (!exact) {
       StrVec rels;
       for (GroupId c : kids) {
@@ -1805,7 +1999,9 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     if (!valid(kids[0])) {
       return bad("single-child logical operator child out of range");
     }
-    if (!same_rels(groups_[kids[0]], tgt)) {
+    if (!same_rels(groups_[kids[0]], tgt) &&
+        !(is_subset_rels(groups_[kids[0]], tgt) &&
+          ValidateSubsetSchemaCompatible(tgt, expr))) {
       return bad("operator must preserve the group's relation set");
     }
     if (op == LO::kSelection && !HasPred(expr)) {
@@ -2535,8 +2731,8 @@ void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
     return;
   }
   if (m.JoinGraphConnected()) {
-    const uint64_t mask = a.relation_mask | c.relation_mask;
-    if (mask != 0 && !m.InducedSubgraphConnected(mask)) {
+    const plan_ir::RelBitSet bits = a.rel_bits.Union(c.rel_bits);
+    if (!bits.Empty() && !m.InducedSubgraphConnected(bits)) {
       return;
     }
   }

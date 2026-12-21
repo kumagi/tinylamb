@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/join_kind.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
@@ -403,17 +404,73 @@ bool LogicalProperties::IsNotNull(const std::string& col) const {
                   });
          });
 }
+bool LogicalProperties::IsConstant(const std::string& col) const {
+  return SetMatches(constant_columns, col, single_relation) ||
+         rg::any_of(equivalence_classes, [&](const auto& ec) {
+           return SetMatches(ec, col, single_relation) &&
+                  rg::any_of(ec, [&](const std::string& c) {
+                    return SetMatches(constant_columns, c, single_relation);
+                  });
+         });
+}
 bool LogicalProperties::HasKey(const std::string& col) const {
   return IsUniqueOn({col});
 }
 bool LogicalProperties::IsUniqueOn(const StrSet& columns) const {
-  return max_1_row ||
-         (!columns.empty() && rg::any_of(candidate_keys, [&](const auto& ck) {
-           return !ck.empty() && rg::all_of(ck, [&](const std::string& k) {
-             return rg::any_of(
-                 columns, [&](const std::string& c) { return AreEqual(k, c); });
-           });
-         }));
+  return IsUniqueOn(columns, /*null_rejecting=*/false);
+}
+bool LogicalProperties::IsUniqueOn(const StrSet& columns,
+                                   bool null_rejecting) const {
+  if (max_1_row || is_empty) {
+    return true;
+  }
+  if (columns.empty()) {
+    return false;
+  }
+  const auto covers_key = [&](const StrSet& ck) {
+    return !ck.empty() && rg::all_of(ck, [&](const std::string& k) {
+      return rg::any_of(columns,
+                        [&](const std::string& c) { return AreEqual(k, c); });
+    });
+  };
+  if (rg::any_of(candidate_keys, covers_key)) {
+    return true;
+  }
+  if (null_rejecting && rg::any_of(nullable_candidate_keys, covers_key)) {
+    return true;
+  }
+  return false;
+}
+bool LogicalProperties::Determines(const StrSet& determinant,
+                                   const StrSet& dependent) const {
+  if (dependent.empty()) {
+    return true;
+  }
+  StrSet closure = determinant;
+  auto contains_eq = [&](const std::string& target) {
+    return rg::any_of(closure, [&](const std::string& have) {
+      return AreEqual(have, target);
+    });
+  };
+  // Constant columns are determined by every set.
+  for (const std::string& c : constant_columns) {
+    closure.insert(c);
+  }
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (const auto& fd : functional_dependencies) {
+      if (rg::all_of(fd.determinant, contains_eq)) {
+        for (const std::string& d : fd.dependent) {
+          if (!contains_eq(d)) {
+            closure.insert(d);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return rg::all_of(dependent, contains_eq);
 }
 
 void Memo::RefreshLogicalProperties() {
@@ -527,7 +584,7 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     return;
   }
   const LogicalProperties prev_props = props;
-  StrSet seen_ec, seen_ck;
+  StrSet seen_ec, seen_ck, seen_nck, seen_fd;
   if (rebuild) {
     props = LogicalProperties{};
   } else {
@@ -537,8 +594,118 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     for (const auto& ck : props.candidate_keys) {
       seen_ck.insert(SetKey(ck));
     }
+    for (const auto& ck : props.nullable_candidate_keys) {
+      seen_nck.insert(SetKey(ck));
+    }
+    for (const auto& fd : props.functional_dependencies) {
+      seen_fd.insert(SetKey(fd.determinant) + "->" + SetKey(fd.dependent));
+    }
   }
   props.single_relation = (grp.relations.size() == 1);
+  auto resolve_col_id = [&](const std::string& cname) {
+    const auto dot = cname.find('.');
+    if (dot != std::string::npos) {
+      return ResolveColumnId(Col(cname.substr(0, dot), cname.substr(dot + 1)),
+                             &grp.relations);
+    }
+    return ResolveColumnId(Col("", cname), &grp.relations);
+  };
+  auto resolve_col_meta = [&](const Col& c) -> const Column* {
+    if (!c.schema.empty()) {
+      return FindCol(table_schemas_, c.schema, c.name);
+    }
+    const Column* hit = nullptr;
+    for (const auto& rel : grp.relations) {
+      if (!table_schemas_.contains(rel)) {
+        return nullptr;
+      }
+      if (const Column* col = FindCol(table_schemas_, rel, c.name)) {
+        if (hit != nullptr) {
+          return nullptr;
+        }
+        hit = col;
+      }
+    }
+    return hit;
+  };
+  auto mark_not_null = [&](const std::string& cname) {
+    props.not_null_columns.insert(cname);
+    if (const auto cid = resolve_col_id(cname)) {
+      props.not_null_column_ids.insert(*cid);
+    }
+  };
+  auto mark_constant = [&](const std::string& cname,
+                           const std::string& val_key = {}) {
+    props.constant_columns.insert(cname);
+    if (!val_key.empty()) {
+      props.constant_value_keys.try_emplace(cname, val_key);
+    }
+    if (const auto cid = resolve_col_id(cname)) {
+      props.constant_column_ids.insert(*cid);
+    }
+  };
+  auto push_fd = [&](FunctionalDependency fd) {
+    if (fd.dependent.empty()) {
+      return;
+    }
+    const std::string key =
+        SetKey(fd.determinant) + "->" + SetKey(fd.dependent);
+    if (!seen_fd.insert(key).second) {
+      return;
+    }
+    if (fd.determinant_ids.empty()) {
+      for (const std::string& d : fd.determinant) {
+        if (const auto cid = resolve_col_id(d)) {
+          fd.determinant_ids.push_back(*cid);
+        }
+      }
+    }
+    if (fd.dependent_ids.empty()) {
+      for (const std::string& d : fd.dependent) {
+        if (const auto cid = resolve_col_id(d)) {
+          fd.dependent_ids.push_back(*cid);
+        }
+      }
+    }
+    props.functional_dependencies.push_back(std::move(fd));
+  };
+  const auto push_typed_ec = [&](const TypedEquivalenceClass& incoming) {
+    if (incoming.columns.size() < 2) {
+      return;
+    }
+    for (auto& ex : props.typed_equivalence_classes) {
+      const bool overlaps = rg::any_of(
+          incoming.columns,
+          [&](const std::string& col) { return Has(ex.columns, col); });
+      if (!overlaps) {
+        continue;
+      }
+      if (ex.type != incoming.type || ex.is_unsigned != incoming.is_unsigned ||
+          ex.collation != incoming.collation ||
+          ex.numeric_scale != incoming.numeric_scale ||
+          ex.observed_float_zero_unsafe ||
+          incoming.observed_float_zero_unsafe) {
+        return;
+      }
+      for (const std::string& c : incoming.columns) {
+        if (!Has(ex.columns, c)) {
+          ex.columns.push_back(c);
+        }
+      }
+      for (plan_ir::ColumnId id : incoming.column_ids) {
+        if (!Has(ex.column_ids, id)) {
+          ex.column_ids.push_back(id);
+        }
+      }
+      rg::sort(ex.columns);
+      rg::sort(ex.column_ids);
+      return;
+    }
+    TypedEquivalenceClass copy = incoming;
+    rg::sort(copy.columns);
+    rg::sort(copy.column_ids);
+    props.typed_equivalence_classes.push_back(std::move(copy));
+  };
   const auto push_ec = [&](StrSet s) {
     if (s.size() < 2) {
       return;
@@ -570,59 +737,119 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   const auto push_ck = [&](StrSet s) {
     PushUnique(props.candidate_keys, seen_ck, std::move(s), 1);
   };
+  const auto push_nck = [&](StrSet s) {
+    PushUnique(props.nullable_candidate_keys, seen_nck, std::move(s), 1);
+  };
   const auto copy_cks = [&](const LogicalProperties& s) {
     rg::for_each(s.candidate_keys, push_ck);
+    rg::for_each(s.nullable_candidate_keys, push_nck);
   };
   const auto copy_nn = [&](const LogicalProperties& s) {
     props.not_null_columns.insert(s.not_null_columns.begin(),
                                   s.not_null_columns.end());
+    props.not_null_column_ids.insert(s.not_null_column_ids.begin(),
+                                     s.not_null_column_ids.end());
+  };
+  const auto copy_consts = [&](const LogicalProperties& s) {
+    props.constant_columns.insert(s.constant_columns.begin(),
+                                  s.constant_columns.end());
+    props.constant_column_ids.insert(s.constant_column_ids.begin(),
+                                     s.constant_column_ids.end());
+    for (const auto& [k, v] : s.constant_value_keys) {
+      props.constant_value_keys.try_emplace(k, v);
+    }
+  };
+  const auto copy_fds = [&](const LogicalProperties& s) {
+    for (const auto& fd : s.functional_dependencies) {
+      push_fd(fd);
+    }
   };
   const auto copy_ec_nn = [&](const LogicalProperties& s) {
     rg::for_each(s.equivalence_classes, push_ec);
+    rg::for_each(s.typed_equivalence_classes, push_typed_ec);
     copy_nn(s);
+    copy_consts(s);
+    copy_fds(s);
   };
-  // Reject cross-type/collation merges (Lean: nontransitive int64/double bug).
-  const auto mismatched = [&](const Col& c1, const Col& c2) {
-    const auto col_for = [&](const Col& c) -> const Column* {
-      if (!c.schema.empty()) {
-        return FindCol(table_schemas_, c.schema, c.name);
+  // Fail-closed type/signedness/collation/scale EC compatibility check.
+  const auto ec_compatible = [&](const Col& c1, const Col& c2,
+                                 TypedEquivalenceClass* typed_out) -> bool {
+    const Column* a = resolve_col_meta(c1);
+    const Column* b = resolve_col_meta(c2);
+    if (a == nullptr || b == nullptr) {
+      return table_schemas_.empty();
+    }
+    if (OneOf(a->Type(), VT::kNull, VT::kArray, VT::kStruct) ||
+        a->Type() != b->Type() || a->IsUnsigned() != b->IsUnsigned() ||
+        a->GetCollation() != b->GetCollation() ||
+        a->NumericScale() != b->NumericScale()) {
+      return false;
+    }
+    if (typed_out != nullptr) {
+      typed_out->type = a->Type();
+      typed_out->is_unsigned = a->IsUnsigned();
+      typed_out->collation = a->GetCollation();
+      typed_out->numeric_scale = a->NumericScale();
+      typed_out->columns = {c1.ToString(), c2.ToString()};
+      if (const auto id1 = ResolveColumnId(c1, &grp.relations)) {
+        typed_out->column_ids.push_back(*id1);
       }
-      const Column* hit = nullptr;
-      for (const auto& rel : grp.relations) {
-        if (!table_schemas_.contains(rel)) {
-          return nullptr;
-        }
-        if (const Column* col = FindCol(table_schemas_, rel, c.name)) {
-          if (hit != nullptr) {
-            return nullptr;
-          }
-          hit = col;
-        }
+      if (const auto id2 = ResolveColumnId(c2, &grp.relations)) {
+        typed_out->column_ids.push_back(*id2);
       }
-      return hit;
-    };
-    const Column* a = col_for(c1);
-    const Column* b = col_for(c2);
-    return a && b &&
-           (a->Type() != b->Type() || a->IsUnsigned() != b->IsUnsigned() ||
-            a->GetCollation() != b->GetCollation());
+    }
+    return true;
   };
   const auto apply_filter = [&](const Expr& pred) {
     if (!pred) {
       return;
     }
     for (const Expr& c : SplitConjuncts(pred)) {
-      if (const auto* b = AsEq(c); b && IsCol(b->Left()) && IsCol(b->Right())) {
-        const Col& c1 = ColOf(b->Left());
-        const Col& c2 = ColOf(b->Right());
-        if (!mismatched(c1, c2)) {
-          push_ec({c1.ToString(), c2.ToString()});
+      if (const auto* b = AsEq(c)) {
+        if (IsCol(b->Left()) && IsCol(b->Right())) {
+          const Col& c1 = ColOf(b->Left());
+          const Col& c2 = ColOf(b->Right());
+          TypedEquivalenceClass tec;
+          if (ec_compatible(c1, c2, &tec)) {
+            push_ec({c1.ToString(), c2.ToString()});
+            push_typed_ec(tec);
+          }
+        } else {
+          const auto check_const = [&](const Expr& ce, const Expr& ve) {
+            if (!IsCol(ce) || ve->Type() != TT::kConstantValue ||
+                ContainsParameterSlot(ve)) {
+              return;
+            }
+            const Value& cv = ve->AsConstantValue().GetValue();
+            if (cv.IsNull()) {
+              return;
+            }
+            const Col& col = ColOf(ce);
+            const Column* meta = resolve_col_meta(col);
+            if (meta != nullptr && (meta->Type() != cv.type ||
+                                    meta->IsUnsigned() != cv.IsUnsigned() ||
+                                    meta->GetCollation() != cv.Collation())) {
+              return;
+            }
+            if (meta == nullptr && !table_schemas_.empty()) {
+              return;
+            }
+            const bool is_neg_zero =
+                cv.type == VT::kDouble && (cv.value.double_value == 0.0 ||
+                                           std::isnan(cv.value.double_value));
+            if (is_neg_zero) {
+              return;
+            }
+            mark_constant(col.ToString(), rule_detail::ExpressionIdentity(ve));
+            mark_not_null(col.ToString());
+          };
+          check_const(b->Left(), b->Right());
+          check_const(b->Right(), b->Left());
         }
       } else if (c && c->Type() == TT::kUnaryExp &&
                  c->AsUnaryExpression().Op() == UnaryOperation::kIsNotNull &&
                  IsCol(c->AsUnaryExpression().Child())) {
-        props.not_null_columns.insert(
-            ColOf(c->AsUnaryExpression().Child()).ToString());
+        mark_not_null(ColOf(c->AsUnaryExpression().Child()).ToString());
       }
     }
   };
@@ -633,6 +860,12 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   for (size_t idx = first; idx < grp.expressions.size(); ++idx) {
     const LE& e = grp.expressions[idx];
     const LO op = e.operation;
+    for (GroupId ch : e.children) {
+      if (ch < groups_.size() && ch != group &&
+          groups_[ch].logical_properties_stale) {
+        EnsureLogicalProperties(ch);
+      }
+    }
     if (op == LO::kScan) {
       const auto it = table_schemas_.find(e.table);
       const Schema* sc = e.output_schema.ColumnCount() != 0 ? &e.output_schema
@@ -649,14 +882,18 @@ void Memo::DeriveLogicalProperties(GroupId group) {
                                      : col.Name().ToString();
         if (col.GetConstraint().ctype == Constraint::kPrimaryKey) {
           pk.insert(name);
-        } else if (col.GetConstraint().ctype == Constraint::kUnique &&
-                   col.IsNotNull()) {
-          // Only NOT NULL UNIQUE guarantees row uniqueness for DISTINCT
-          // elision; nullable UNIQUE columns permit multiple NULLs in SQL.
-          push_ck(StrSet{name});
+        } else if (col.GetConstraint().ctype == Constraint::kUnique) {
+          if (col.IsNotNull()) {
+            push_ck(StrSet{name});
+          } else {
+            // Nullable UNIQUE permits multiple NULLs in SQL (unsafe for
+            // DISTINCT elision), but guarantees <= 1 match on null-rejecting
+            // equi-joins.
+            push_nck(StrSet{name});
+          }
         }
         if (col.IsNotNull()) {
-          props.not_null_columns.insert(name);
+          mark_not_null(name);
         }
       }
       push_ck(std::move(pk));
@@ -664,10 +901,21 @@ void Memo::DeriveLogicalProperties(GroupId group) {
           ukit != table_unique_keys_.end()) {
         for (const auto& key_cols : ukit->second) {
           StrSet ck;
+          bool all_not_null = true;
           for (const std::string& cname : key_cols) {
-            ck.insert(e.table + "." + cname);
+            const std::string qname = e.table + "." + cname;
+            const Column* meta = FindCol(table_schemas_, e.table, cname);
+            if (meta != nullptr && !meta->IsNotNull() &&
+                meta->GetConstraint().ctype != Constraint::kPrimaryKey) {
+              all_not_null = false;
+            }
+            ck.insert(qname);
           }
-          push_ck(std::move(ck));
+          if (all_not_null) {
+            push_ck(std::move(ck));
+          } else {
+            push_nck(std::move(ck));
+          }
         }
       }
     } else if (op == LO::kProjection) {
@@ -676,10 +924,26 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       }
       const auto& cp = groups_[e.children[0]].logical_properties;
       props.max_1_row |= cp.max_1_row;
+      props.min_1_row |= cp.min_1_row;
+      props.is_empty |= cp.is_empty;
+      props.free_variables.insert(cp.free_variables.begin(),
+                                  cp.free_variables.end());
       std::vector<std::pair<std::string, std::string>> cols;
       for (size_t i = 0; i < e.target_list.size(); ++i) {
         const NE& t = e.target_list[i];
         if (!IsCol(t.expression)) {
+          if (t.expression && t.expression->Type() == TT::kConstantValue &&
+              !ContainsParameterSlot(t.expression) &&
+              !t.expression->AsConstantValue().GetValue().IsNull()) {
+            const std::string out =
+                i < e.output_schema.ColumnCount()
+                    ? e.output_schema.GetColumn(i).Name().ToString()
+                    : t.name;
+            if (!out.empty()) {
+              mark_constant(out, rule_detail::ExpressionIdentity(t.expression));
+              mark_not_null(out);
+            }
+          }
           continue;
         }
         const std::string src = ColOf(t.expression).ToString();
@@ -690,7 +954,12 @@ void Memo::DeriveLogicalProperties(GroupId group) {
                              : t.name;
         cols.emplace_back(src, out);
         if (cp.IsNotNull(src)) {
-          props.not_null_columns.insert(out);
+          mark_not_null(out);
+        }
+        if (cp.IsConstant(src)) {
+          const auto vit = cp.constant_value_keys.find(src);
+          mark_constant(out,
+                        vit != cp.constant_value_keys.end() ? vit->second : "");
         }
       }
       for (const auto& key : cp.candidate_keys) {
@@ -705,6 +974,19 @@ void Memo::DeriveLogicalProperties(GroupId group) {
           mapped.insert(it->second);
         }
         push_ck(std::move(mapped));
+      }
+      for (const auto& key : cp.nullable_candidate_keys) {
+        StrSet mapped;
+        for (const auto& m : key) {
+          const auto it = rg::find_if(
+              cols, [&](const auto& c) { return cp.AreEqual(m, c.first); });
+          if (it == cols.end()) {
+            mapped.clear();
+            break;
+          }
+          mapped.insert(it->second);
+        }
+        push_nck(std::move(mapped));
       }
       std::vector<bool> done(cols.size(), false);
       for (size_t i = 0; i < cols.size(); ++i) {
@@ -722,9 +1004,19 @@ void Memo::DeriveLogicalProperties(GroupId group) {
         push_ec(std::move(ec));
       }
     } else if (op == LO::kAggregation) {
-      if (e.grouping_sets.empty()) {
+      if (e.grouping_sets.empty() && e.partition_by.empty()) {
         props.max_1_row = true;
-      } else if (rg::all_of(e.grouping_sets, IsCol)) {
+        props.min_1_row = true;
+        props.is_empty = false;
+      } else if (!e.grouping_sets.empty() &&
+                 rg::all_of(e.grouping_sets, IsCol)) {
+        if (!e.children.empty() && e.children[0] < groups_.size()) {
+          const auto& cp = groups_[e.children[0]].logical_properties;
+          props.is_empty |= cp.is_empty;
+          props.min_1_row |= cp.min_1_row;
+          props.free_variables.insert(cp.free_variables.begin(),
+                                      cp.free_variables.end());
+        }
         // Grouping keys form a candidate key on the aggregation's output only
         // when every grouping key is actually projected in target_list.
         const bool all_keys_projected =
@@ -760,25 +1052,173 @@ void Memo::DeriveLogicalProperties(GroupId group) {
             }
             aliased_gk.insert(std::move(out_name));
           }
+          StrSet dep_cols;
+          for (const NE& t : e.target_list) {
+            if (!t.name.empty()) {
+              dep_cols.insert(t.name);
+            }
+          }
+          push_fd(FunctionalDependency{.determinant = gk,
+                                       .dependent = std::move(dep_cols)});
           push_ck(std::move(gk));
           if (any_aliased) {
             push_ck(std::move(aliased_gk));
           }
         }
       }
-    } else if (op == LO::kEmpty ||
-               (op == LO::kValues && e.ValuesRows().size() <= 1)) {
+    } else if (op == LO::kEmpty) {
       props.max_1_row = true;
+      props.is_empty = true;
+    } else if (op == LO::kDummyScan) {
+      props.max_1_row = true;
+      props.min_1_row = true;
+      props.is_empty = false;
+    } else if (op == LO::kValues) {
+      const size_t nrows = e.ValuesRows().size();
+      props.max_1_row = nrows <= 1;
+      props.min_1_row = nrows >= 1;
+      props.is_empty = (nrows == 0);
+    } else if (op == LO::kUnnest) {
+      // Unnest can multiply or drop rows; preserve only free_variables.
+      if (!e.children.empty() && e.children[0] < groups_.size()) {
+        const auto& cp = groups_[e.children[0]].logical_properties;
+        props.free_variables.insert(cp.free_variables.begin(),
+                                    cp.free_variables.end());
+      }
+    } else if (op == LO::kRecursiveCte) {
+      // Conservative top element across fixpoint recursion.
+      for (GroupId ch : e.children) {
+        if (ch < groups_.size()) {
+          const auto& cp = groups_[ch].logical_properties;
+          props.free_variables.insert(cp.free_variables.begin(),
+                                      cp.free_variables.end());
+        }
+      }
+    } else if (OneOf(op, LO::kUnion, LO::kUnionAll, LO::kIntersect,
+                     LO::kIntersectAll, LO::kExcept, LO::kExceptAll)) {
+      if (!e.children.empty()) {
+        bool all_empty = true;
+        bool any_min1 = false;
+        bool any_empty = false;
+        for (GroupId ch : e.children) {
+          if (ch >= groups_.size()) {
+            all_empty = false;
+            continue;
+          }
+          const auto& cp = groups_[ch].logical_properties;
+          all_empty = all_empty && cp.is_empty;
+          any_min1 = any_min1 || cp.min_1_row;
+          any_empty = any_empty || cp.is_empty;
+          props.free_variables.insert(cp.free_variables.begin(),
+                                      cp.free_variables.end());
+        }
+        if (OneOf(op, LO::kUnion, LO::kUnionAll)) {
+          props.is_empty |= all_empty;
+          props.min_1_row |= any_min1;
+        } else if (OneOf(op, LO::kIntersect, LO::kIntersectAll)) {
+          props.is_empty |= any_empty;
+          if (e.children[0] < groups_.size()) {
+            copy_cks(groups_[e.children[0]].logical_properties);
+          }
+        } else if (e.children[0] < groups_.size()) {
+          const auto& lp = groups_[e.children[0]].logical_properties;
+          props.is_empty |= lp.is_empty;
+          copy_cks(lp);
+        }
+        if (op == LO::kUnion && e.output_schema.ColumnCount() > 0) {
+          StrSet all_cols;
+          for (size_t i = 0; i < e.output_schema.ColumnCount(); ++i) {
+            all_cols.insert(e.output_schema.GetColumn(i).Name().ToString());
+          }
+          push_ck(std::move(all_cols));
+        }
+      }
+    } else if (op == LO::kApply) {
+      if (!e.children.empty() && e.children[0] < groups_.size()) {
+        const auto& lp = groups_[e.children[0]].logical_properties;
+        // kApply join_type encoding (see plan/normalize/decorrelate.cpp):
+        // 0=INNER, 1=LEFT OUTER, 4=SEMI, 5=ANTI, kNullAwareAnti, kMark,
+        // kSingle.
+        copy_nn(lp);
+        copy_consts(lp);
+        const bool is_left_preserving =
+            e.join_type == 1 ||
+            e.join_type == static_cast<uint8_t>(JoinKind::kMark) ||
+            e.join_type == static_cast<uint8_t>(JoinKind::kSingle);
+        const bool is_left_filtering =
+            e.join_type == 4 || e.join_type == 5 ||
+            e.join_type == static_cast<uint8_t>(JoinKind::kNullAwareAnti);
+        if (is_left_preserving || is_left_filtering) {
+          copy_cks(lp);
+          props.max_1_row |= lp.max_1_row;
+        }
+        if (is_left_preserving) {
+          props.min_1_row |= lp.min_1_row;
+          props.is_empty |= lp.is_empty;
+        }
+        props.free_variables.insert(lp.free_variables.begin(),
+                                    lp.free_variables.end());
+      }
+      if (e.children.size() == 2 && e.children[1] < groups_.size()) {
+        const auto& rp = groups_[e.children[1]].logical_properties;
+        for (plan_ir::ColumnId fv : rp.free_variables) {
+          const auto* info = column_registry_.LookupColumn(fv);
+          bool bound_by_outer = false;
+          if (info != nullptr && e.children[0] < groups_.size()) {
+            const auto* tbl = column_registry_.LookupTable(info->table_occ);
+            bound_by_outer =
+                (tbl != nullptr &&
+                 Has(groups_[e.children[0]].relations, tbl->alias)) ||
+                Has(e.correlated_columns, info->ToColumnName());
+          }
+          if (!bound_by_outer) {
+            props.free_variables.insert(fv);
+          }
+        }
+      }
+    } else if (op == LO::kCrossJoin && e.children.size() == 2 &&
+               e.children[0] < groups_.size() &&
+               e.children[1] < groups_.size()) {
+      const auto& lp = groups_[e.children[0]].logical_properties;
+      const auto& rp = groups_[e.children[1]].logical_properties;
+      copy_nn(lp);
+      copy_nn(rp);
+      copy_consts(lp);
+      copy_consts(rp);
+      props.max_1_row |= lp.max_1_row && rp.max_1_row;
+      props.min_1_row |= lp.min_1_row && rp.min_1_row;
+      props.is_empty |= lp.is_empty || rp.is_empty;
+      props.free_variables.insert(lp.free_variables.begin(),
+                                  lp.free_variables.end());
+      props.free_variables.insert(rp.free_variables.begin(),
+                                  rp.free_variables.end());
+      if (rp.max_1_row) {
+        copy_cks(lp);
+      }
+      if (lp.max_1_row) {
+        copy_cks(rp);
+      }
     } else if (OneOf(op, LO::kLimit, LO::kSelection, LO::kSemiJoin,
                      LO::kAntiJoin, LO::kDistinct, LO::kSort, LO::kTopN,
                      LO::kWindow, LO::kSample)) {
       props.max_1_row |= OneOf(op, LO::kLimit, LO::kTopN) &&
                          e.limit_count == 1 && !e.with_ties;
+      if (OneOf(op, LO::kLimit, LO::kTopN) && e.limit_count == 0 &&
+          e.limit_offset == 0 && op == LO::kLimit) {
+        props.is_empty = true;
+        props.max_1_row = true;
+      }
       if (!e.children.empty() && e.children[0] < groups_.size()) {
         const auto& cp = groups_[e.children[0]].logical_properties;
         copy_cks(cp);
         copy_ec_nn(cp);
         props.max_1_row |= cp.max_1_row;
+        props.is_empty |= cp.is_empty;
+        props.free_variables.insert(cp.free_variables.begin(),
+                                    cp.free_variables.end());
+        if (OneOf(op, LO::kSort, LO::kDistinct, LO::kWindow)) {
+          props.min_1_row |= cp.min_1_row;
+        }
       }
       if (op == LO::kSelection && e.predicate) {
         apply_filter(*e.predicate);
@@ -790,10 +1230,15 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       const auto& rp = groups_[e.children[1]].logical_properties;
       const auto& lr = groups_[e.children[0]].relations;
       const auto& rr = groups_[e.children[1]].relations;
+      props.free_variables.insert(lp.free_variables.begin(),
+                                  lp.free_variables.end());
+      props.free_variables.insert(rp.free_variables.begin(),
+                                  rp.free_variables.end());
       if (op == LO::kJoin && e.join_type == 0) {
         copy_ec_nn(lp);
         copy_ec_nn(rp);
         props.max_1_row |= lp.max_1_row && rp.max_1_row;
+        props.is_empty |= lp.is_empty || rp.is_empty;
         StrSet lc, rc;
         if (e.predicate && *e.predicate) {
           for (const Expr& c : SplitConjuncts(*e.predicate)) {
@@ -803,10 +1248,12 @@ void Memo::DeriveLogicalProperties(GroupId group) {
             }
             const Col& c1 = ColOf(b->Left());
             const Col& c2 = ColOf(b->Right());
-            if (mismatched(c1, c2)) {
+            TypedEquivalenceClass tec;
+            if (!ec_compatible(c1, c2, &tec)) {
               continue;
             }
             push_ec({c1.ToString(), c2.ToString()});
+            push_typed_ec(tec);
             if (Has(lr, c1.schema) && Has(rr, c2.schema)) {
               lc.insert(c1.ToString());
               rc.insert(c2.ToString());
@@ -816,20 +1263,36 @@ void Memo::DeriveLogicalProperties(GroupId group) {
             }
           }
         }
-        if (!rc.empty() && rp.IsUniqueOn(rc)) {
+        // Standard `=` is null-rejecting so nullable UNIQUE keys guarantee <= 1
+        // match per outer row.
+        if (!rc.empty() && rp.IsUniqueOn(rc, /*null_rejecting=*/true)) {
           copy_cks(lp);
         }
-        if (!lc.empty() && lp.IsUniqueOn(lc)) {
+        if (!lc.empty() && lp.IsUniqueOn(lc, /*null_rejecting=*/true)) {
           copy_cks(rp);
         }
       } else if (op == LO::kJoin) {
         // kMark / kSingle preserve the left side; do not propagate right-side
         // NOT NULL or inner-join equivalence classes.
         copy_nn(lp);
+        copy_consts(lp);
+        copy_cks(lp);
+        props.max_1_row |= lp.max_1_row;
+        props.min_1_row |= lp.min_1_row;
+        props.is_empty |= lp.is_empty;
       } else if (e.join_type == 1) {
         copy_nn(rp);
+        copy_consts(rp);
+        props.min_1_row |= rp.min_1_row;
+        props.is_empty |= rp.is_empty;
+      } else if (e.join_type == 2) {
+        props.min_1_row |= lp.min_1_row || rp.min_1_row;
+        props.is_empty |= lp.is_empty && rp.is_empty;
       } else if (e.join_type == 0) {
         copy_nn(lp);
+        copy_consts(lp);
+        props.min_1_row |= lp.min_1_row;
+        props.is_empty |= lp.is_empty;
         const auto binds = [&](const Col& rcol, const Expr& other) {
           if (other->Type() == TT::kConstantValue) {
             const Value& cv = other->AsConstantValue().GetValue();
@@ -843,7 +1306,7 @@ void Memo::DeriveLogicalProperties(GroupId group) {
           }
           return IsCol(other) && !ColOf(other).schema.empty() &&
                  Has(lr, ColOf(other).schema) &&
-                 !mismatched(rcol, ColOf(other));
+                 ec_compatible(rcol, ColOf(other), nullptr);
         };
         StrSet rcols;
         if (e.predicate && *e.predicate) {
@@ -862,8 +1325,9 @@ void Memo::DeriveLogicalProperties(GroupId group) {
             }
           }
         }
-        if (!rcols.empty() && rp.IsUniqueOn(rcols)) {
+        if (!rcols.empty() && rp.IsUniqueOn(rcols, /*null_rejecting=*/true)) {
           copy_cks(lp);
+          props.max_1_row |= lp.max_1_row;
         }
       }
     }
@@ -871,7 +1335,10 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   grp.logical_properties_expression_count = grp.expressions.size();
   grp.logical_properties_stale = false;
   if (!(props == prev_props)) {
+    props.version = prev_props.version + 1;
     InvalidateLogicalPropertyDependents(group);
+  } else {
+    props.version = prev_props.version;
   }
 }
 

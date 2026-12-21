@@ -3797,8 +3797,7 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     const std::vector<std::optional<bool>>& order_nulls_first,
     const std::vector<std::string>& order_collations, size_t limit_count,
     size_t limit_offset, bool with_ties, TransactionContext& ctx) {
-  if (children.size() < 2 || children.size() >= 64 ||
-      order_expressions.empty() ||
+  if (children.size() < 2 || order_expressions.empty() ||
       order_expressions.size() != order_ascending.size() ||
       order_expressions.size() != order_nulls_first.size() ||
       order_expressions.size() != order_collations.size()) {

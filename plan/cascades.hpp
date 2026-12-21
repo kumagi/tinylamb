@@ -17,11 +17,13 @@
 #include <vector>
 
 #include "common/exc_shim.hpp"
+#include "common/flat_hash_map.hpp"
 #include "executor/detail/ce_feedback.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
 #include "plan/distribution.hpp"
+#include "plan/ir/column_id.hpp"
 #include "plan/plan.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -148,20 +150,77 @@ class LogicalExpressionList {
   std::vector<LogicalExpression> expressions_{};
 };
 
+struct TypedEquivalenceClass {
+  std::vector<plan_ir::ColumnId> column_ids{};
+  std::vector<std::string> columns{};
+  ValueType type{ValueType::kNull};
+  bool is_unsigned{false};
+  uint8_t collation{0};
+  uint8_t numeric_scale{Column::kUnspecifiedNumericScale};
+  bool observed_float_zero_unsafe{false};
+
+  bool operator==(const TypedEquivalenceClass&) const = default;
+};
+
+struct FunctionalDependency {
+  std::unordered_set<std::string> determinant{};
+  std::unordered_set<std::string> dependent{};
+  std::vector<plan_ir::ColumnId> determinant_ids{};
+  std::vector<plan_ir::ColumnId> dependent_ids{};
+
+  bool operator==(const FunctionalDependency&) const = default;
+};
+
 struct LogicalProperties {
   std::vector<std::unordered_set<std::string>> candidate_keys{};
+  // UNIQUE keys that may contain multiple SQL NULLs: not valid for DISTINCT
+  // elision, but guarantee <= 1 match per outer row under null-rejecting
+  // equality joins (e.g. a.k = b.k, NOT IS NOT DISTINCT FROM).
+  std::vector<std::unordered_set<std::string>> nullable_candidate_keys{};
   std::unordered_set<std::string> not_null_columns{};
+  std::unordered_set<plan_ir::ColumnId> not_null_column_ids{};
   std::vector<std::unordered_set<std::string>> equivalence_classes{};
+  std::vector<TypedEquivalenceClass> typed_equivalence_classes{};
+  std::vector<FunctionalDependency> functional_dependencies{};
+  std::unordered_set<std::string> constant_columns{};
+  std::unordered_set<plan_ir::ColumnId> constant_column_ids{};
+  // Canonical typed/collated/bit-exact constant key per constant column
+  // (avoids NaN != NaN / -0.0 == +0.0 instability in operator==).
+  std::unordered_map<std::string, std::string> constant_value_keys{};
+  std::unordered_set<plan_ir::ColumnId> free_variables{};
   bool max_1_row{false};
+  bool min_1_row{false};
+  bool is_empty{false};
   bool single_relation{false};  // Bare names match only when single_relation.
+  uint64_t version{0};
 
   [[nodiscard]] bool IsUniqueOn(
       const std::unordered_set<std::string>& columns) const;
+  [[nodiscard]] bool IsUniqueOn(const std::unordered_set<std::string>& columns,
+                                bool null_rejecting) const;
   [[nodiscard]] bool HasKey(const std::string& column) const;
   [[nodiscard]] bool IsNotNull(const std::string& column) const;
+  [[nodiscard]] bool IsConstant(const std::string& column) const;
   [[nodiscard]] bool AreEqual(const std::string& col_a,
                               const std::string& col_b) const;
-  bool operator==(const LogicalProperties&) const = default;
+  [[nodiscard]] bool Determines(
+      const std::unordered_set<std::string>& determinant,
+      const std::unordered_set<std::string>& dependent) const;
+  bool operator==(const LogicalProperties& o) const {
+    return candidate_keys == o.candidate_keys &&
+           nullable_candidate_keys == o.nullable_candidate_keys &&
+           not_null_columns == o.not_null_columns &&
+           not_null_column_ids == o.not_null_column_ids &&
+           equivalence_classes == o.equivalence_classes &&
+           typed_equivalence_classes == o.typed_equivalence_classes &&
+           functional_dependencies == o.functional_dependencies &&
+           constant_columns == o.constant_columns &&
+           constant_column_ids == o.constant_column_ids &&
+           constant_value_keys == o.constant_value_keys &&
+           free_variables == o.free_variables && max_1_row == o.max_1_row &&
+           min_1_row == o.min_1_row && is_empty == o.is_empty &&
+           single_relation == o.single_relation;
+  }
 };
 
 struct Group {
@@ -170,6 +229,11 @@ struct Group {
   LogicalExpressionList expressions{};
   Expression filter{};
   uint64_t filter_version{0};
+  // Full arbitrary-width relation bitset (canonical, supports N > 63).
+  plan_ir::RelBitSet rel_bits{};
+  // Compat 64-bit mirror: exact iff all relation indices are < 64, else 0.
+  // Retained strictly for untouched external callers (e.g.
+  // plan_memo_fuzzer_oracle.cpp, cascades_test_part{1,4}.cpp).
   uint64_t relation_mask{0};
   std::string tag{};
   bool sample_barrier{false};
@@ -258,6 +322,26 @@ class Memo {
                                                       uint8_t join_type);
   bool MergeScanFilter(GroupId group, const Expression& predicate);
 
+  [[nodiscard]] const plan_ir::ColumnRegistry& Columns() const noexcept {
+    return column_registry_;
+  }
+  [[nodiscard]] plan_ir::ColumnRegistry& MutableColumns() noexcept {
+    return column_registry_;
+  }
+  [[nodiscard]] std::optional<plan_ir::TableOccId> TableOccFor(
+      std::string_view rel) const;
+  [[nodiscard]] std::optional<plan_ir::ColumnId> ResolveColumnId(
+      const ColumnName& col,
+      const std::vector<std::string>* scope_rels = nullptr) const;
+
+  [[nodiscard]] bool CutConnected(const plan_ir::RelBitSet& left_bits,
+                                  const plan_ir::RelBitSet& within_bits) const;
+  [[nodiscard]] bool InducedSubgraphConnected(
+      const plan_ir::RelBitSet& within_bits) const;
+  [[nodiscard]] plan_ir::RelBitSet NeighborBits(
+      const plan_ir::RelBitSet& subset, const plan_ir::RelBitSet& within) const;
+  // Compat 64-bit wrappers retained strictly for untouched external callers
+  // (optimizer_test_part2.cpp, cascades_test_part{1,4}.cpp).
   [[nodiscard]] bool CutConnected(uint64_t left_mask,
                                   uint64_t within_mask) const;
   [[nodiscard]] uint64_t NeighborBits(uint64_t subset, uint64_t within) const;
@@ -283,6 +367,10 @@ class Memo {
   }
   [[nodiscard]] bool HasSnapshotProof() const { return has_snapshot_proof_; }
 
+  [[nodiscard]] StatusOr<plan_ir::RelBitSet> TryRelBits(
+      const std::vector<std::string>& relations) const;
+  [[nodiscard]] plan_ir::RelBitSet RelBits(
+      const std::vector<std::string>& relations) const;
   [[nodiscard]] StatusOr<uint64_t> TryRelationMask(
       const std::vector<std::string>& relations) const;
   [[nodiscard]] uint64_t RelationMask(
@@ -300,6 +388,7 @@ class Memo {
 
   void SetTableSchemas(std::unordered_map<std::string, Schema> schemas) {
     table_schemas_ = std::move(schemas);
+    RegisterKnownSchemaColumns();
     RefreshLogicalProperties();
   }
   void SetTableUniqueKeys(
@@ -325,8 +414,26 @@ class Memo {
     return found == relation_rows_.end() ? 1.0 : found->second;
   }
 
+  [[nodiscard]] const std::vector<plan_ir::RelBitSet>& ConjunctBits() const {
+    return conjunct_bits_;
+  }
   [[nodiscard]] const std::vector<uint64_t>& ConjunctMasks() const {
     return conjunct_masks_;
+  }
+  [[nodiscard]] std::vector<Expression> ConjunctsWithin(
+      const plan_ir::RelBitSet& rel_bits) const {
+    std::vector<Expression> out;
+    for (size_t i = 0; i < conjuncts_.size() && i < conjunct_bits_.size();
+         ++i) {
+      if (i < conjunct_root_only_.size() && conjunct_root_only_[i] != 0U) {
+        continue;
+      }
+      const plan_ir::RelBitSet& m = conjunct_bits_[i];
+      if (!m.Empty() && m.IsSubsetOf(rel_bits) && conjuncts_[i]) {
+        out.push_back(conjuncts_[i]);
+      }
+    }
+    return out;
   }
   [[nodiscard]] std::vector<Expression> ConjunctsWithin(
       uint64_t relation_mask) const {
@@ -359,14 +466,21 @@ class Memo {
  private:
   void RefreshLogicalProperties();
   void InvalidateLogicalPropertyDependents(GroupId group);
+  plan_ir::TableOccId EnsureTableOccurrence(const std::string& rel);
+  void RegisterKnownSchemaColumns();
+  [[nodiscard]] bool ValidateSubsetSchemaCompatible(
+      const Group& tgt, const LogicalExpression& expr) const;
   [[nodiscard]] static std::string GroupKey(
       const std::vector<std::string>& relations);
 
   std::deque<Group> groups_;
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
-  uint64_t aux_relation_mask_{0};
+  plan_ir::ColumnRegistry column_registry_;
+  FlatHashMap<std::string, plan_ir::TableOccId> table_occ_by_rel_;
+  plan_ir::RelBitSet aux_relation_bits_;
   std::vector<Expression> conjuncts_;
+  std::vector<plan_ir::RelBitSet> conjunct_bits_;
   std::vector<uint64_t> conjunct_masks_;
   std::vector<uint8_t> conjunct_root_only_;
   std::vector<ConflictRule> conflict_rules_;
