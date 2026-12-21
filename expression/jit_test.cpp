@@ -4531,7 +4531,12 @@ NaturalLoopStats AnalyzeNaturalLoops(std::string_view fn_ir) {
 }
 
 void ExpectCommonIrInvariants(std::string_view ir, std::string_view label) {
-  EXPECT_EQ(ir.find("inttoptr"), std::string_view::npos) << label;
+  const size_t pos = ir.find("inttoptr");
+  EXPECT_EQ(pos, std::string_view::npos)
+      << label << ": "
+      << (pos != std::string_view::npos
+              ? ir.substr(pos > 60 ? pos - 60 : 0, 180)
+              : std::string_view{});
   EXPECT_EQ(ir.find("!invariant.load"), std::string_view::npos) << label;
   EXPECT_FALSE(HasForbiddenFastMath(ir)) << label;
 }
@@ -11391,6 +11396,124 @@ TEST(JitTest, E9InSetPhysicalLowerAllTiersAnd3VL) {
   for (const auto& pre :
        dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
     ExpectCommonIrInvariants(pre, "e9_inset.pre");
+  }
+}
+
+TEST(JitTest, E10DecimalScaleAlgebraInlineAndScaleParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  IrDumpCapture dump;
+
+  // (a + b) * c compared with d on packed kDec64/kDec128 with mixed scales.
+  const LambScalar expr_cmp{
+      {{kInput, 0, 0, {}, ValueType::kNumeric},
+       {kInput, 1, 0, {}, ValueType::kNumeric},
+       {kBinary, 0, 1, BO::kAdd, ValueType::kNumeric},
+       {kInput, 2, 0, {}, ValueType::kNumeric},
+       {kBinary, 2, 3, BO::kMultiply, ValueType::kNumeric},
+       {kInput, 3, 0, {}, ValueType::kNumeric},
+       {kBinary, 4, 5, BO::kLessThan, ValueType::kInt64}}};
+  ASSERT_TRUE(expr_cmp.Valid());
+  const LambScalar::DecimalInput dec_frame[4] = {
+      {DecimalLayout::kDec64, 2},
+      {DecimalLayout::kDec64, 3},
+      {DecimalLayout::kDec128, 1},
+      {DecimalLayout::kDec128, 4},
+  };
+  const std::span<const LambScalar::DecimalInput> decs[] = {dec_frame};
+  auto k_cmp = JitInt64Kernels::CompileStage(expr_cmp, nullptr, decs);
+  ASSERT_TRUE(k_cmp);
+
+  const int64_t a[4] = {1250, -500, 0, 100};  // scale 2: 12.50, -5.00, 0, 1.00
+  const int64_t b[4] = {2500, 5000, 0,
+                        2000};  // scale 3: 2.500, 5.000, 0, 2.000
+  const Decimal128Bits c[4] = {
+      Decimal128Bits::FromInt64(20),   // 2.0
+      Decimal128Bits::FromInt64(30),   // 3.0
+      Decimal128Bits::FromInt64(15),   // 1.5
+      Decimal128Bits::FromInt64(-10),  // -1.0
+  };
+  const Decimal128Bits d[4] = {
+      Decimal128Bits::FromInt64(300001),  // 30.0001
+      Decimal128Bits::FromInt64(0),       // 0.0000
+      Decimal128Bits::FromInt64(0),       // 0.0000
+      Decimal128Bits::FromInt64(-29999),  // -2.9999
+  };
+  const uint64_t null_b = 0b0100U;  // row 2 is NULL
+  const LambScalar::Input ins[4] = {
+      {a, nullptr}, {b, &null_b}, {c, nullptr}, {d, nullptr}};
+  int64_t out[4] = {};
+  uint64_t out_n = 0;
+  LambStageArena cmp_arena;
+  ASSERT_EQ(k_cmp->RunStage(ins, nullptr, nullptr, 4, out, &out_n, nullptr,
+                            nullptr, nullptr, &cmp_arena),
+            4U);
+  EXPECT_EQ(out_n, 0b0100U);
+  EXPECT_EQ(out[0], 1);  // (12.50+2.500)*2.0 = 30.0000 < 30.0001
+  EXPECT_EQ(out[1], 0);  // (-5.00+5.000)*3.0 = 0 < 0 -> false
+  EXPECT_EQ(out[3], 1);  // (1.00+2.000)*-1.0 = -3.0000 < -2.9999
+
+  // Verify root Numeric128::Scale() matches AST verbatim for Add & Multiply.
+  const LambScalar expr_mul{
+      {{kInput, 0, 0, {}, ValueType::kNumeric},
+       {kInput, 1, 0, {}, ValueType::kNumeric},
+       {kBinary, 0, 1, BO::kMultiply, ValueType::kNumeric}}};
+  const LambScalar::DecimalInput mul_frame[2] = {{DecimalLayout::kDec64, 2},
+                                                 {DecimalLayout::kDec64, 3}};
+  const std::span<const LambScalar::DecimalInput> mul_decs[] = {mul_frame};
+  auto k_mul = JitInt64Kernels::CompileStage(expr_mul, nullptr, mul_decs);
+  ASSERT_TRUE(k_mul);
+  const int64_t ma[2] = {150, 0};   // 1.50, 0.00
+  const int64_t mb[2] = {2000, 0};  // 2.000, 0.000
+  const LambScalar::Input mins[2] = {{ma, nullptr}, {mb, nullptr}};
+  int64_t mout[2] = {};
+  uint64_t mout_n = 0;
+  LambStageArena arena;
+  ASSERT_EQ(k_mul->RunStage(mins, nullptr, nullptr, 2, mout, &mout_n, nullptr,
+                            nullptr, nullptr, &arena),
+            2U);
+  EXPECT_EQ(mout_n, 0U);
+  for (size_t i = 0; i < 2; ++i) {
+    const auto* got = std::bit_cast<const Numeric128*>(mout[i]);
+    ASSERT_NE(got, nullptr);
+    const auto exp = Numeric128::Multiply(
+        Numeric128::FromRaw(ma[i] >> 63, static_cast<uint64_t>(ma[i]), 2),
+        Numeric128::FromRaw(mb[i] >> 63, static_cast<uint64_t>(mb[i]), 3));
+    ASSERT_TRUE(exp.HasValue());
+    EXPECT_EQ(got->RawHi(), exp.Value().RawHi()) << "i=" << i;
+    EXPECT_EQ(got->RawLo(), exp.Value().RawLo()) << "i=" << i;
+    EXPECT_EQ(got->Scale(), exp.Value().Scale()) << "i=" << i;
+  }
+
+  // Fallback path: overflow on scale sum > 38 still matches AST.
+  const Numeric128 big_a = Numeric128::FromRaw(0, 100, 30);
+  const Numeric128 big_b = Numeric128::FromRaw(0, 200, 15);
+  const LambScalar expr_ovf{
+      {{kInput, 0, 0, {}, ValueType::kNumeric},
+       {kInput, 1, 0, {}, ValueType::kNumeric},
+       {kBinary, 0, 1, BO::kMultiply, ValueType::kNumeric}}};
+  auto k_ovf = JitInt64Kernels::CompileStage(expr_ovf);
+  ASSERT_TRUE(k_ovf);
+  const Value va[1] = {Value::Numeric(big_a)};
+  const Value vb[1] = {Value::Numeric(big_b)};
+  const LambScalar::Input oins[2] = {{va, nullptr}, {vb, nullptr}};
+  int64_t oout[1] = {};
+  uint64_t oout_n = 0;
+  LambStageArena oarena;
+  ASSERT_EQ(k_ovf->RunStage(oins, nullptr, nullptr, 1, oout, &oout_n, nullptr,
+                            nullptr, nullptr, &oarena),
+            1U);
+  const auto* ogot = std::bit_cast<const Numeric128*>(oout[0]);
+  const auto oexp = Numeric128::Multiply(big_a, big_b);
+  ASSERT_TRUE(oexp.HasValue());
+  EXPECT_EQ(ogot->RawHi(), oexp.Value().RawHi());
+  EXPECT_EQ(ogot->RawLo(), oexp.Value().RawLo());
+  EXPECT_EQ(ogot->Scale(), oexp.Value().Scale());
+
+  for (const auto& pre :
+       dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
+    ExpectCommonIrInvariants(pre, "e10_decimal.pre");
   }
 }
 
