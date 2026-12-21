@@ -5037,6 +5037,14 @@ OocGroupAggSink::OocGroupAggSink(Schema input_schema,
   }
 }
 
+void OocGroupAggSink::ReleaseCompactMissBuf() noexcept {
+  if (compact_miss_buf_charged_bytes_ > 0 && grant_cache_.has_value()) {
+    grant_cache_->Release(compact_miss_buf_charged_bytes_);
+  }
+  compact_miss_buf_charged_bytes_ = 0;
+  std::vector<uint16_t>().swap(compact_miss_buf_);
+}
+
 OocGroupAggSink::~OocGroupAggSink() {
   workers_.clear();
   child_batch_.reset();
@@ -5045,6 +5053,7 @@ OocGroupAggSink::~OocGroupAggSink() {
   agg_table_.reset();
   ResetInt64KeyIndex();
   ResetAllMemBytes();
+  ReleaseCompactMissBuf();
   raw_rows_.clear();
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
@@ -5710,6 +5719,7 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
 Status OocGroupAggSink::FlushCompactInto(RecursivePartitioner* target) {
   auto release_mem = [&]() {
     ResetAllMemBytes();
+    ReleaseCompactMissBuf();
     if (grant_cache_.has_value()) {
       grant_cache_->ReleaseAll();
     }
@@ -5759,6 +5769,7 @@ Status OocGroupAggSink::FlushPartialTableInto(RecursivePartitioner* target) {
                             group_key_slots_[0].has_value();
   flushed_groups_ = 0;
   ResetAllMemBytes();
+  ReleaseCompactMissBuf();
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
   }
@@ -6539,7 +6550,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   size_t current_row_idx = 0;
   auto insert_with_budget = [&](size_t initial_delta, size_t excess_release,
                                 size_t key_bytes, bool* grant_exhausted,
-                                auto&& insert_in_place,
+                                bool* flushed_out, auto&& insert_in_place,
                                 auto&& insert_after_flush) -> Status {
     auto release_if = [&](bool reserved, size_t bytes) {
       if (reserved && bytes > 0 && grant_cache_.has_value()) {
@@ -6561,6 +6572,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       reserved =
           !grant_cache_.has_value() || grant_cache_->Reserve(charged_delta);
       flushed = true;
+    }
+    if (flushed_out != nullptr) {
+      *flushed_out = flushed;
     }
     *grant_exhausted = !reserved;
     RETURN_IF_FAIL(RunAllocSafeWithRollback(
@@ -6613,16 +6627,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       compact_hashes_[i] = CompactState::MixKey(&kv, nm, 1);
     }
   }
-  for (size_t idx = 0; idx < active_rows; ++idx) {
-    current_row_idx = idx;
-    if ((idx & 4095U) == 0) {
-      RETURN_IF_FAIL(CheckOocCancel(ctx));
-    }
-    const size_t phys_r = rows[idx];
-    if (rows.indices && idx > agg_batch_start && phys_r == rows[idx - 1]) {
-      compact_gids_[idx] = compact_gids_[idx - 1];
-      continue;
-    }
+  auto load_key = [&](size_t phys_r, uint16_t* null_mask_out,
+                      size_t* extra_str_bytes_out) {
     uint16_t null_mask = 0;
     size_t extra_str_bytes = 0;
     if (!use_varchar_keys) {
@@ -6637,11 +6643,6 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[0][phys_r]);
         } else {
           kvals[0] = key_ptrs[0][phys_r];
-        }
-        if (has_last_i64_key && null_mask == last_i64_null &&
-            kvals[0] == last_i64_key) {
-          compact_gids_[idx] = last_i64_gid;
-          continue;
         }
       } else {
         for (size_t k = 0; k < ng; ++k) {
@@ -6699,10 +6700,17 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
       }
     }
-
+    *null_mask_out = null_mask;
+    *extra_str_bytes_out = extra_str_bytes;
+  };
+  auto insert_missing_key = [&](size_t idx, uint16_t null_mask,
+                                size_t extra_str_bytes,
+                                bool* flushed_out) -> Status {
+    current_row_idx = idx;
     uint32_t gid = CompactState::kEmptyBucket;
     bool grant_exhausted = false;
     bool inserted_new_group = false;
+    bool flushed_this_row = false;
     if (compact_->dense_active && ng == 1) {
       bool in_domain = false;
       gid = compact_->DenseFind(kvals[0], null_mask, &in_domain);
@@ -6715,7 +6723,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if (in_domain) {
           RETURN_IF_FAIL(insert_with_budget(
               group_cost, /*excess_release=*/0, /*key_bytes=*/0,
-              &grant_exhausted,
+              &grant_exhausted, &flushed_this_row,
               [&]() {
                 gid = compact_->DenseInsertInDomain(kvals[0], null_mask);
               },
@@ -6733,6 +6741,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               dense_bytes > gross_add ? (dense_bytes - gross_add) : 0;
           RETURN_IF_FAIL(insert_with_budget(
               net_add, excess, /*key_bytes=*/0, &grant_exhausted,
+              &flushed_this_row,
               [&]() {
                 compact_->DemoteDenseToHash(/*extra_reserve=*/1);
                 insert_fresh();
@@ -6742,12 +6751,6 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
     } else {
       const bool has_arena_str = extra_str_bytes > 0;
-      if (ng == 2 && !has_arena_str && has_last_pair_key &&
-          null_mask == last_pair_null && kvals[0] == last_pair_k0 &&
-          kvals[1] == last_pair_k1) {
-        compact_gids_[idx] = last_pair_gid;
-        continue;
-      }
       const uint64_t khash =
           use_prefetch_i64
               ? compact_hashes_[idx]
@@ -6756,14 +6759,6 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                            kvals.data(), kstrs.data(), null_mask, ng,
                            compact_->key_types.data())
                      : CompactState::MixKey(kvals.data(), null_mask, ng));
-      if (use_prefetch_i64 && idx + 8 < active_rows &&
-          !compact_->buckets.empty()) {
-        const size_t bmask = compact_->buckets.size() - 1;
-        __builtin_prefetch(
-            &compact_->buckets[static_cast<size_t>(compact_hashes_[idx + 8]) &
-                               bmask],
-            0, 1);
-      }
       const auto* strings = has_arena_str ? kstrs.data() : nullptr;
       const auto hit =
           compact_->Locate(kvals.data(), null_mask, khash, strings);
@@ -6777,12 +6772,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           gid = compact_->InsertMissing(hit.bucket, kvals.data(), null_mask,
                                         khash, strings);
         };
-        RETURN_IF_FAIL(insert_with_budget(insert_delta, /*excess_release=*/0,
-                                          extra_str_bytes, &grant_exhausted,
-                                          insert_hashed, insert_hashed));
+        RETURN_IF_FAIL(insert_with_budget(
+            insert_delta, /*excess_release=*/0, extra_str_bytes,
+            &grant_exhausted, &flushed_this_row, insert_hashed, insert_hashed));
       }
     }
-
     compact_gids_[idx] = gid;
     if (!use_varchar_keys && ng == 1) {
       has_last_i64_key = true;
@@ -6798,6 +6792,173 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     if (inserted_new_group && (grant_exhausted || would_exceed_with_delta(0))) {
       RETURN_IF_FAIL(spill_prefix(idx + 1));
+      flushed_this_row = true;
+    }
+    if (flushed_out != nullptr) {
+      *flushed_out = flushed_this_row;
+    }
+    return Status::kSuccess;
+  };
+  auto ensure_miss_buf = [&]() -> bool {
+    if (active_rows > std::numeric_limits<uint16_t>::max()) {
+      return false;
+    }
+    const size_t need_entries =
+        std::max<size_t>(kDefaultVectorSize, active_rows);
+    const size_t need_bytes = need_entries * sizeof(uint16_t);
+    if (need_bytes <= compact_miss_buf_charged_bytes_) {
+      return true;
+    }
+    const size_t delta = need_bytes - compact_miss_buf_charged_bytes_;
+    if (grant_cache_.has_value() && !grant_cache_->Reserve(delta)) {
+      return false;
+    }
+    const Status st = RunAllocSafeWithRollback(
+        [&]() -> Status {
+          compact_miss_buf_.reserve(need_entries);
+          compact_miss_buf_charged_bytes_ = need_bytes;
+          return Status::kSuccess;
+        },
+        [&]() {
+          if (grant_cache_.has_value()) {
+            grant_cache_->Release(delta);
+          }
+        });
+    return st.ok();
+  };
+
+  // L11 (HitMissSplit): probe hits in a tight pass, stash misses in the
+  // worker-resident grant-billed u16[] miss_buf, and flush misses in ascending
+  // index order at tile end. On mid-tile spill_prefix (which resets compact_),
+  // restart Phase 1 from miss_idx + 1 so no gid is stale, no row is
+  // double-updated, and aggregate error order matches row order.
+  size_t tile_start = 0;
+  while (tile_start < active_rows) {
+    if (ensure_miss_buf()) {
+      compact_miss_buf_.clear();
+      for (size_t idx = tile_start; idx < active_rows; ++idx) {
+        if ((idx & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        const size_t phys_r = rows[idx];
+        if (rows.indices && idx > tile_start && phys_r == rows[idx - 1]) {
+          const uint32_t prev_gid = compact_gids_[idx - 1];
+          compact_gids_[idx] = prev_gid;
+          if (prev_gid == CompactState::kEmptyBucket) {
+            compact_miss_buf_.push_back(static_cast<uint16_t>(idx));
+          }
+          continue;
+        }
+        uint16_t null_mask = 0;
+        size_t extra_str_bytes = 0;
+        load_key(phys_r, &null_mask, &extra_str_bytes);
+        if (!use_varchar_keys && ng == 1 && has_last_i64_key &&
+            null_mask == last_i64_null && kvals[0] == last_i64_key) {
+          compact_gids_[idx] = last_i64_gid;
+          continue;
+        }
+        uint32_t gid = CompactState::kEmptyBucket;
+        if (compact_->dense_active && ng == 1) {
+          bool in_domain = false;
+          gid = compact_->DenseFind(kvals[0], null_mask, &in_domain);
+        } else {
+          const bool has_arena_str = extra_str_bytes > 0;
+          if (ng == 2 && !has_arena_str && has_last_pair_key &&
+              null_mask == last_pair_null && kvals[0] == last_pair_k0 &&
+              kvals[1] == last_pair_k1) {
+            compact_gids_[idx] = last_pair_gid;
+            continue;
+          }
+          const uint64_t khash =
+              use_prefetch_i64
+                  ? compact_hashes_[idx]
+                  : (has_arena_str
+                         ? CompactState::MixKeyWithStrings(
+                               kvals.data(), kstrs.data(), null_mask, ng,
+                               compact_->key_types.data())
+                         : CompactState::MixKey(kvals.data(), null_mask, ng));
+          if (use_prefetch_i64 && idx + 8 < active_rows &&
+              !compact_->buckets.empty()) {
+            const size_t bmask = compact_->buckets.size() - 1;
+            __builtin_prefetch(
+                &compact_
+                     ->buckets[static_cast<size_t>(compact_hashes_[idx + 8]) &
+                               bmask],
+                0, 1);
+          }
+          const auto* strings = has_arena_str ? kstrs.data() : nullptr;
+          gid = compact_->Locate(kvals.data(), null_mask, khash, strings).gid;
+        }
+        compact_gids_[idx] = gid;
+        if (gid == CompactState::kEmptyBucket) {
+          compact_miss_buf_.push_back(static_cast<uint16_t>(idx));
+        } else if (!use_varchar_keys && ng == 1) {
+          has_last_i64_key = true;
+          last_i64_key = kvals[0];
+          last_i64_null = null_mask;
+          last_i64_gid = gid;
+        } else if (ng == 2 && extra_str_bytes == 0) {
+          has_last_pair_key = true;
+          last_pair_k0 = kvals[0];
+          last_pair_k1 = kvals[1];
+          last_pair_null = null_mask;
+          last_pair_gid = gid;
+        }
+      }
+      if (compact_miss_buf_.empty()) {
+        break;
+      }
+      has_last_i64_key = false;
+      has_last_pair_key = false;
+      bool restarted = false;
+      for (size_t mi = 0; mi < compact_miss_buf_.size(); ++mi) {
+        if ((mi & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        const size_t idx = compact_miss_buf_[mi];
+        uint16_t null_mask = 0;
+        size_t extra_str_bytes = 0;
+        load_key(rows[idx], &null_mask, &extra_str_bytes);
+        bool flushed_this_row = false;
+        RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
+                                          &flushed_this_row));
+        if (flushed_this_row) {
+          tile_start = idx + 1;
+          restarted = true;
+          break;
+        }
+      }
+      if (!restarted) {
+        break;
+      }
+    } else {
+      for (size_t idx = tile_start; idx < active_rows; ++idx) {
+        if ((idx & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        const size_t phys_r = rows[idx];
+        if (rows.indices && idx > agg_batch_start && phys_r == rows[idx - 1]) {
+          compact_gids_[idx] = compact_gids_[idx - 1];
+          continue;
+        }
+        uint16_t null_mask = 0;
+        size_t extra_str_bytes = 0;
+        load_key(phys_r, &null_mask, &extra_str_bytes);
+        if (!use_varchar_keys && ng == 1 && has_last_i64_key &&
+            null_mask == last_i64_null && kvals[0] == last_i64_key) {
+          compact_gids_[idx] = last_i64_gid;
+          continue;
+        }
+        if (ng == 2 && extra_str_bytes == 0 && has_last_pair_key &&
+            null_mask == last_pair_null && kvals[0] == last_pair_k0 &&
+            kvals[1] == last_pair_k1) {
+          compact_gids_[idx] = last_pair_gid;
+          continue;
+        }
+        RETURN_IF_FAIL(
+            insert_missing_key(idx, null_mask, extra_str_bytes, nullptr));
+      }
+      break;
     }
   }
   if (agg_batch_start < active_rows) {

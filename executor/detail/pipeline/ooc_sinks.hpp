@@ -557,6 +557,7 @@ class OocGroupAggSink final : public PipelineSink {
   void ReleaseMemBytes(size_t delta) noexcept;
   void ResetAllMemBytes() noexcept;
   [[nodiscard]] bool HasPendingGroups() const noexcept;
+  void ReleaseCompactMissBuf() noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
   struct ChildBatch;
@@ -639,6 +640,8 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<CompactAggInputView> compact_agg_views_;
   std::vector<uint32_t> compact_phys_rows_;
   std::vector<uint32_t> compact_gids_;
+  std::vector<uint16_t> compact_miss_buf_;
+  size_t compact_miss_buf_charged_bytes_{0};
   std::vector<uint64_t> compact_hashes_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};

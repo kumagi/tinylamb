@@ -4395,6 +4395,178 @@ TEST(PipelineP3aTest, CompactGroupAggSharesExprStatesAndNonNullCount) {
   }
 }
 
+TEST(PipelineP3aTest, CompactGroupAggHitMissSplitDuplicatesSpillAndErrorOrder) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_l11_hitmiss_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  const Schema in_schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "g", {Column("k", ValueType::kInt64), Column("sum_v", ValueType::kInt64),
+            Column("cnt", ValueType::kInt64)});
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")),
+  };
+
+  // 1. All-hit tile + mixed hit/miss tile with duplicate new keys and
+  //    repeated physical rows in a selection vector.
+  {
+    std::unordered_map<int64_t, std::pair<int64_t, int64_t>> expected;
+    OocGroupAggSink sink(in_schema,
+                         std::vector<Expression>{ColumnValueExp("k")}, aggs,
+                         out_schema, "L11DupSel");
+    PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+
+    DataChunk seed(in_schema, 16);
+    for (int64_t k = 0; k < 10; ++k) {
+      seed.Append(Row({Value(k), Value(k + 1)}));
+      expected[k].first += k + 1;
+      expected[k].second += 1;
+    }
+    ASSERT_SUCCESS(sink.Consume(&pctx, 0, seed));
+
+    DataChunk all_hit(in_schema, 32);
+    for (int64_t i = 0; i < 20; ++i) {
+      const int64_t k = i % 10;
+      const int64_t v = i + 10;
+      all_hit.Append(Row({Value(k), Value(v)}));
+      expected[k].first += v;
+      expected[k].second += 1;
+    }
+    ASSERT_SUCCESS(sink.Consume(&pctx, 0, all_hit));
+
+    DataChunk mixed(in_schema, 16);
+    mixed.Append(Row({Value(int64_t{1}), Value(int64_t{100})}));
+    mixed.Append(Row({Value(int64_t{100}), Value(int64_t{5})}));
+    mixed.Append(Row({Value(int64_t{2}), Value(int64_t{200})}));
+    mixed.Append(Row({Value(int64_t{100}), Value(int64_t{7})}));
+    mixed.Append(Row({Value(int64_t{101}), Value(int64_t{11})}));
+    mixed.Append(Row({Value(int64_t{102}), Value(int64_t{13})}));
+    const std::vector<uint32_t> sel{0, 1, 2, 3, 5, 5, 4, 5};
+    mixed.SetSelection(sel);
+    for (const uint32_t pr : sel) {
+      const Row row = mixed.RowAt(pr);  // physical access via index below
+      (void)row;
+    }
+    const std::array<std::pair<int64_t, int64_t>, 6> phys_kv{
+        {{1, 100}, {100, 5}, {2, 200}, {100, 7}, {101, 11}, {102, 13}}};
+    for (const uint32_t pr : sel) {
+      expected[phys_kv[pr].first].first += phys_kv[pr].second;
+      expected[phys_kv[pr].first].second += 1;
+    }
+    ASSERT_SUCCESS(sink.Consume(&pctx, 0, mixed));
+    ASSERT_SUCCESS(sink.Combine(&pctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                          sink.Finalize(&pctx));
+    ASSERT_SUCCESS(out_src->Open(&pctx));
+    DataChunk out_chunk;
+    std::vector<Row> rows;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            out_src->NextBatch(&pctx, &out_chunk, 64));
+      if (!more) break;
+      for (size_t r = 0; r < out_chunk.Size(); ++r) {
+        rows.push_back(out_chunk.RowAt(r));
+      }
+      out_chunk.Reset();
+    }
+
+    ASSERT_EQ(rows.size(), expected.size());
+    for (const Row& r : rows) {
+      const auto it = expected.find(r[0].AsInt64());
+      ASSERT_NE(it, expected.end());
+      EXPECT_EQ(r[1].AsInt64(), it->second.first);
+      EXPECT_EQ(r[2].AsInt64(), it->second.second);
+    }
+  }
+
+  // 2. Mid-tile spill_prefix restarts under tight budget + grant.
+  {
+    OpBudgetOverrideGuard guard(8ULL << 10);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              16ULL << 10, 16ULL << 10));
+    std::unordered_map<int64_t, std::pair<int64_t, int64_t>> expected;
+    std::vector<Row> rows;
+    PipelineContext pctx(&ro, std::move(grant), 1);
+    {
+      auto sink = std::make_shared<OocGroupAggSink>(
+          in_schema, std::vector<Expression>{ColumnValueExp("k")}, aggs,
+          out_schema, "L11SpillRestart");
+      ASSERT_SUCCESS(sink->Init(&pctx, 1));
+
+      DataChunk tile(in_schema, 512);
+      for (int64_t i = 0; i < 512; ++i) {
+        const int64_t k = (i % 3 == 0) ? (i % 12) : (1000 + i);
+        const int64_t v = i + 1;
+        tile.Append(Row({Value(k), Value(v)}));
+        expected[k].first += v;
+        expected[k].second += 1;
+      }
+      ASSERT_SUCCESS(sink->Consume(&pctx, 0, tile));
+      ASSERT_SUCCESS(sink->Combine(&pctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                            sink->Finalize(&pctx));
+      ASSERT_SUCCESS(out_src->Open(&pctx));
+      DataChunk out_chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              out_src->NextBatch(&pctx, &out_chunk, 64));
+        if (!more) break;
+        for (size_t r = 0; r < out_chunk.Size(); ++r) {
+          rows.push_back(out_chunk.RowAt(r));
+        }
+        out_chunk.Reset();
+      }
+    }
+
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+    ASSERT_EQ(rows.size(), expected.size());
+    for (const Row& r : rows) {
+      const auto it = expected.find(r[0].AsInt64());
+      ASSERT_NE(it, expected.end());
+      EXPECT_EQ(r[1].AsInt64(), it->second.first);
+      EXPECT_EQ(r[2].AsInt64(), it->second.second);
+    }
+  }
+
+  // 3. Error preservation across mixed hit/miss tile (SUM INT64 overflow).
+  {
+    OocGroupAggSink sink(in_schema,
+                         std::vector<Expression>{ColumnValueExp("k")}, aggs,
+                         out_schema, "L11ErrOrder");
+    PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+    DataChunk seed(in_schema, 4);
+    seed.Append(Row({Value(int64_t{1}), Value(INT64_MAX - 1)}));
+    ASSERT_SUCCESS(sink.Consume(&pctx, 0, seed));
+
+    DataChunk mixed_err(in_schema, 8);
+    mixed_err.Append(Row({Value(int64_t{500}), Value(INT64_MAX)}));
+    mixed_err.Append(Row({Value(int64_t{500}), Value(int64_t{10})}));
+    mixed_err.Append(Row({Value(int64_t{1}), Value(int64_t{10})}));
+    const Status st = sink.Consume(&pctx, 0, mixed_err);
+    if (st.ok()) {
+      ASSERT_SUCCESS(sink.Combine(&pctx));
+      auto fin = sink.Finalize(&pctx);
+      if (fin.HasValue()) {
+        ASSERT_SUCCESS(fin.Value()->Open(&pctx));
+        DataChunk tmp;
+        EXPECT_EQ(fin.Value()->NextBatch(&pctx, &tmp, 16).GetStatus().GetCode(),
+                  StatusCode::kIsInfinity);
+      } else {
+        EXPECT_EQ(fin.GetStatus().GetCode(), StatusCode::kIsInfinity);
+      }
+    } else {
+      EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity);
+    }
+  }
+}
+
 TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
   if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   using enum BinaryOperation;
