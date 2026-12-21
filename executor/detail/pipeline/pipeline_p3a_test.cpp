@@ -6,12 +6,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <limits>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -19,6 +22,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
@@ -27,6 +31,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/high_program.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -37,6 +42,7 @@
 #include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/jit.hpp"
@@ -4540,6 +4546,617 @@ TEST(PipelineP3aTest,
     EXPECT_FALSE(st.ok());
   }
   ASSERT_SUCCESS(ro.Abort());
+}
+
+uint64_t DoubleBits(double v) noexcept { return std::bit_cast<uint64_t>(v); }
+
+std::unique_ptr<OocGroupAggSink> MakeUngroupedDoubleSink(
+    const Schema& in_schema, std::vector<Expression> aggs,
+    const Schema& out_schema, bool compact_runs,
+    std::vector<std::optional<size_t>> input_slots = {}) {
+  auto sink = std::make_unique<OocGroupAggSink>(
+      in_schema, std::vector<Expression>{}, aggs, out_schema, "K5bAgg");
+  if (compact_runs) {
+    auto bindings = std::make_shared<StateBindings>();
+    for (size_t i = 0; i < aggs.size(); ++i) {
+      const std::optional<size_t> slot =
+          i < input_slots.size() ? input_slots[i] : std::optional<size_t>(0);
+      bindings->Define(&aggs[i]->AsAggregateExpression(), in_schema, slot);
+    }
+    bindings->Seal();
+    sink->BindReduction(HighRows{0},
+                        HighMultiplicity{0, HighMultiplicity::Use::kRuns},
+                        std::move(bindings));
+  }
+  return sink;
+}
+
+StatusOr<Row> FinishSingleAggRow(OocGroupAggSink* sink, PipelineContext* ctx) {
+  RETURN_IF_FAIL(sink->Combine(ctx));
+  ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, source,
+                   sink->Finalize(ctx));
+  RETURN_IF_FAIL(source->Open(ctx));
+  DataChunk out;
+  ASSIGN_OR_RETURN(bool, got, source->NextBatch(ctx, &out, kDefaultVectorSize));
+  if (!got || out.Size() != 1U) {
+    return Status::kCorrupt;
+  }
+  return out.RowAt(0);
+}
+
+DataChunk MakeDoubleChunk(const Schema& schema,
+                          std::span<const std::optional<double>> vals) {
+  DataChunk chunk(schema, vals.size());
+  for (const auto& v : vals) {
+    chunk.Append(Row({v.has_value() ? Value(*v) : Value()}));
+  }
+  return chunk;
+}
+
+TEST(PipelineP3aTest, UngroupedDoubleAggK5bLengthsAndBoundariesBitExact) {
+  const Schema in_schema("t", {Column("x", ValueType::kDouble)});
+  const Schema out_schema("out", {Column("s", ValueType::kDouble),
+                                  Column("a", ValueType::kDouble)});
+  const Expression sum_e = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression avg_e = AggregateExpressionExp(
+      AggregationType::kAvg, ColumnValueExp(ColumnName("t", "x")));
+  const std::vector<double> boundary_pool{
+      std::nextafter(std::ldexp(1.0, -30), 0.0),
+      std::ldexp(1.0, -30),
+      std::nextafter(std::ldexp(1.0, -30), 1.0),
+      -std::nextafter(std::ldexp(1.0, -30), 0.0),
+      -std::ldexp(1.0, -30),
+      std::nextafter(std::ldexp(1.0, 2), 0.0),
+      std::ldexp(1.0, 2),
+      std::nextafter(std::ldexp(1.0, 2), 10.0),
+      std::nextafter(std::ldexp(1.0, 34), 0.0),
+      std::ldexp(1.0, 34),
+      std::nextafter(std::ldexp(1.0, 34), 1e12),
+      -std::nextafter(std::ldexp(1.0, 34), 0.0),
+      -std::ldexp(1.0, 34),
+      1.0e-9,
+      1.7e10,
+      0.1,
+      -0.3,
+  };
+
+  for (const bool compact_runs : {false, true}) {
+    for (const size_t len :
+         {size_t{0}, size_t{1}, size_t{63}, size_t{64}, size_t{65},
+          size_t{1023}, size_t{1024}, size_t{1025}, size_t{2049}}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "compact=" << compact_runs << " len=" << len);
+      std::vector<std::optional<double>> vals;
+      vals.reserve(len);
+      ExactF64Sum ref;
+      for (size_t i = 0; i < len; ++i) {
+        const double v = (i < boundary_pool.size() && len <= 65)
+                             ? boundary_pool[i]
+                             : boundary_pool[i % boundary_pool.size()];
+        vals.push_back(v);
+        ref.Add(v);
+      }
+      const DataChunk chunk = MakeDoubleChunk(in_schema, vals);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                          compact_runs, {size_t{0}, size_t{0}});
+      ASSERT_SUCCESS(sink->Init(&ctx, 1));
+      if (len > 0) {
+        ASSERT_SUCCESS(sink->Consume(&ctx, 0, chunk));
+      }
+      ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+
+      if (len == 0) {
+        EXPECT_TRUE(row[0].IsNull());
+        EXPECT_TRUE(row[1].IsNull());
+      } else {
+        EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(ref.Round()));
+        EXPECT_EQ(DoubleBits(row[1].AsDouble()),
+                  DoubleBits(ref.Round() / static_cast<double>(len)));
+      }
+    }
+  }
+}
+
+TEST(PipelineP3aTest,
+     UngroupedDoubleAggK5bSignedZerosCancellationSpecialsAndSteadyOutOfWindow) {
+  const Schema in_schema("t", {Column("x", ValueType::kDouble)});
+  const Schema out_schema("out", {Column("s", ValueType::kDouble),
+                                  Column("a", ValueType::kDouble)});
+  const Expression sum_e = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression avg_e = AggregateExpressionExp(
+      AggregationType::kAvg, ColumnValueExp(ColumnName("t", "x")));
+  const double dmin = std::numeric_limits<double>::denorm_min();
+  const double max_sub = std::nextafter(std::ldexp(1.0, -1022), 0.0);
+  const double dmax = std::numeric_limits<double>::max();
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+
+  const std::vector<std::pair<std::string, std::vector<double>>> cases{
+      {"all_neg_zero", {-0.0, -0.0, -0.0}},
+      {"mixed_zero", {-0.0, 0.0, -0.0}},
+      {"exact_cancel", {1.0, -1.0}},
+      {"exact_cancel_with_neg_zero", {-0.0, 2.5, -2.5, -0.0}},
+      {"subnormals", {dmin, max_sub, -dmin, -max_sub}},
+      {"dmax_cancel", {dmax, 1.25, -dmax}},
+      {"pos_inf", {1.0, inf, -1.0}},
+      {"neg_inf", {1.0, -inf, 2.0}},
+      {"inf_cancel_nan", {inf, -inf}},
+      {"qnan", {1.0, qnan, 2.0}},
+      {"neg_qnan", {-qnan, 0.0}},
+      {"tiny_then_huge_cancel", {1.0e-20, 1.0e20, -1.0e20}},
+  };
+
+  for (const bool compact_runs : {false, true}) {
+    for (const auto& [name, data] : cases) {
+      SCOPED_TRACE(::testing::Message() << name << " compact=" << compact_runs);
+      std::vector<std::optional<double>> vals(data.begin(), data.end());
+      ExactF64Sum ref;
+      for (double v : data) ref.Add(v);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                          compact_runs, {size_t{0}, size_t{0}});
+      ASSERT_SUCCESS(sink->Init(&ctx, 1));
+      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, vals)));
+      ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+
+      if (std::isnan(ref.Round())) {
+        EXPECT_TRUE(std::isnan(row[0].AsDouble()));
+        EXPECT_TRUE(std::isnan(row[1].AsDouble()));
+      } else {
+        EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(ref.Round()));
+        EXPECT_EQ(DoubleBits(row[1].AsDouble()),
+                  DoubleBits(ref.Round() / static_cast<double>(data.size())));
+      }
+    }
+
+    // Finite SUM overflow returns kIsInfinity.
+    {
+      const std::vector<std::optional<double>> vals{dmax, dmax};
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                          compact_runs, {size_t{0}, size_t{0}});
+      ASSERT_SUCCESS(sink->Init(&ctx, 1));
+      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, vals)));
+      const StatusOr<Row> res = FinishSingleAggRow(sink.get(), &ctx);
+      ASSERT_FALSE(res.HasValue());
+      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kIsInfinity);
+    }
+
+    // Steady out-of-window 1e20 across multiple 1024-row chunks (both from
+    // empty and after Wide promotion from 1.0) plus mixed single chunk > 1024.
+    {
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                          compact_runs, {size_t{0}, size_t{0}});
+      ASSERT_SUCCESS(sink->Init(&ctx, 1));
+      ExactF64Sum ref;
+      const std::vector<std::optional<double>> huge_chunk(1024, 1.0e20);
+      const DataChunk dc = MakeDoubleChunk(in_schema, huge_chunk);
+      for (int c = 0; c < 4; ++c) {
+        ASSERT_SUCCESS(sink->Consume(&ctx, 0, dc));
+        for (size_t i = 0; i < 1024; ++i) ref.Add(1.0e20);
+      }
+      const std::vector<std::optional<double>> tail_seed{1.0};
+      ASSERT_SUCCESS(
+          sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, tail_seed)));
+      ref.Add(1.0);
+      const std::vector<std::optional<double>> neg_huge(1024, -1.0e20);
+      const DataChunk ndc = MakeDoubleChunk(in_schema, neg_huge);
+      for (int c = 0; c < 4; ++c) {
+        ASSERT_SUCCESS(sink->Consume(&ctx, 0, ndc));
+        for (size_t i = 0; i < 1024; ++i) ref.Add(-1.0e20);
+      }
+      ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+      EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(1.0));
+      EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(ref.Round()));
+      EXPECT_EQ(DoubleBits(row[1].AsDouble()),
+                DoubleBits(1.0 / static_cast<double>(8193)));
+    }
+
+    // Single chunk of 2500 steady 1e20 rows triggers intra-chunk w0 adaptation.
+    {
+      const std::vector<std::optional<double>> vals(2500, 1.0e20);
+      ExactF64Sum ref;
+      for (size_t i = 0; i < 2500; ++i) ref.Add(1.0e20);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                          compact_runs, {size_t{0}, size_t{0}});
+      ASSERT_SUCCESS(sink->Init(&ctx, 1));
+      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, vals)));
+      ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+      EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(ref.Round()));
+    }
+  }
+
+  // Mixed aggregates in compact ng == 0 (COUNT(*), SUM(DOUBLE), SUM(INT64)).
+  {
+    const Schema mix_in(
+        "t", {Column("x", ValueType::kDouble), Column("i", ValueType::kInt64)});
+    const Schema mix_out("out", {Column("c", ValueType::kInt64),
+                                 Column("sx", ValueType::kDouble),
+                                 Column("si", ValueType::kInt64)});
+    const Expression cnt_e =
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"));
+    const Expression si_e = AggregateExpressionExp(
+        AggregationType::kSum, ColumnValueExp(ColumnName("t", "i")));
+    DataChunk dc(mix_in, 4);
+    dc.Append(Row({Value(1.5), Value(int64_t{10})}));
+    dc.Append(Row({Value(), Value(int64_t{20})}));
+    dc.Append(Row({Value(-0.5), Value()}));
+    dc.Append(Row({Value(2.0), Value(int64_t{5})}));
+
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    auto sink = MakeUngroupedDoubleSink(mix_in, {cnt_e, sum_e, si_e}, mix_out,
+                                        /*compact_runs=*/true,
+                                        {std::nullopt, size_t{0}, size_t{1}});
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    ASSERT_SUCCESS(sink->Consume(&ctx, 0, dc));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+    EXPECT_EQ(row[0].AsInt64(), 4);
+    EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(3.0));
+    EXPECT_EQ(row[2].AsInt64(), 35);
+  }
+}
+
+TEST(PipelineP3aTest, UngroupedDoubleAggK5bPending1023AndWideOomLeavesIntact) {
+  const Schema in_schema("t", {Column("x", ValueType::kDouble)});
+  const Schema out_schema("out", {Column("s", ValueType::kDouble),
+                                  Column("a", ValueType::kDouble)});
+  const Expression sum_e = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression avg_e = AggregateExpressionExp(
+      AggregationType::kAvg, ColumnValueExp(ColumnName("t", "x")));
+  const double dmin = std::numeric_limits<double>::denorm_min();
+  const double max_hi = std::nextafter(std::ldexp(1.0, 34), 0.0);
+
+  for (const bool compact_runs : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "compact=" << compact_runs);
+
+    // 1. pending_ == 1023 before a full 1024-row max-magnitude in-window tile.
+    {
+      std::vector<std::optional<double>> seed(1023, 1.0);
+      seed.back() = dmin;
+      const std::vector<std::optional<double>> pos_tile(1024, max_hi);
+      const std::vector<std::optional<double>> neg_tile(1024, -max_hi);
+      ExactF64Sum ref;
+      for (const auto& v : seed) ref.Add(*v);
+      for (size_t i = 0; i < 1024; ++i) ref.Add(max_hi);
+      for (size_t i = 0; i < 1024; ++i) ref.Add(-max_hi);
+
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                          compact_runs, {size_t{0}, size_t{0}});
+      ASSERT_SUCCESS(sink->Init(&ctx, 1));
+      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, seed)));
+      ASSERT_SUCCESS(
+          sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, pos_tile)));
+      ASSERT_SUCCESS(
+          sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, neg_tile)));
+      ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+      EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(ref.Round()));
+      EXPECT_EQ(DoubleBits(row[1].AsDouble()),
+                DoubleBits(ref.Round() / static_cast<double>(3071)));
+    }
+
+    // 2. Wide grant denial on TryAddWindow3 (in-window tile after 1023
+    // denorm_min rows) and retry / non-retry state integrity.
+    for (const bool retry : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "retry=" << retry);
+      double want_sum = 0.0;
+      double want_avg = 0.0;
+      {
+        ExactF64Sum ref;
+        for (size_t i = 0; i < 1023; ++i) ref.Add(dmin);
+        ref.Add(-0.0);
+        ref.Add(0.0);
+        size_t expected_count = 1025;
+        if (retry) {
+          ref.Add(1.5);
+          ref.Add(-0.25);
+          expected_count += 2;
+        }
+        want_sum = ref.Round();
+        want_avg = want_sum / static_cast<double>(expected_count);
+      }
+
+      auto& budget = ProcessMemoryBudget::Global();
+      QueryMemoryCoordinator coordinator(&budget);
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            coordinator.AcquireGrant(size_t{1} << 20));
+      PipelineContext ctx(nullptr, std::move(grant));
+      OocQueryScope scope(&ctx.ooc_metrics, &ctx.grant);
+
+      auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                          compact_runs, {size_t{0}, size_t{0}});
+      ASSERT_SUCCESS(sink->Init(&ctx, 1));
+      const std::vector<std::optional<double>> seed(1023, dmin);
+      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, seed)));
+
+      {
+        QueryMemoryGrant::LocalBatchCache blocker(&ctx.grant, 0);
+        const size_t avail = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+        ASSERT_TRUE(blocker.Reserve(avail));
+        const std::vector<std::optional<double>> tile{1.5, -0.25};
+        EXPECT_EQ(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, tile)),
+                  Status::kMemoryLimitExceeded);
+
+        // An all-zero tile skips Cover and still succeeds under exhausted
+        // grant.
+        const std::vector<std::optional<double>> zeros{-0.0, 0.0};
+        ASSERT_SUCCESS(
+            sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, zeros)));
+        blocker.ReleaseAll();
+      }
+
+      if (retry) {
+        const std::vector<std::optional<double>> tile{1.5, -0.25};
+        ASSERT_SUCCESS(
+            sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, tile)));
+      }
+      ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+      EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(want_sum));
+      EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(want_avg));
+      sink.reset();
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    }
+
+    // 3. Mid-tile OOW TryAddBits OOM rollback: seed 1.0, feed [2.0, 1e20]
+    // under exhausted grant -> must stay 1.0 (not 3.0).
+    {
+      auto& budget = ProcessMemoryBudget::Global();
+      QueryMemoryCoordinator coordinator(&budget);
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            coordinator.AcquireGrant(size_t{1} << 20));
+      PipelineContext ctx(nullptr, std::move(grant));
+      OocQueryScope scope(&ctx.ooc_metrics, &ctx.grant);
+
+      auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                          compact_runs, {size_t{0}, size_t{0}});
+      ASSERT_SUCCESS(sink->Init(&ctx, 1));
+      const std::vector<std::optional<double>> seed{1.0};
+      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, seed)));
+
+      {
+        QueryMemoryGrant::LocalBatchCache blocker(&ctx.grant, 0);
+        ASSERT_TRUE(
+            blocker.Reserve(ctx.grant.GrantedBytes() - ctx.grant.UsedBytes()));
+        const std::vector<std::optional<double>> oow_tile{2.0, 1.0e20};
+        EXPECT_EQ(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, oow_tile)),
+                  Status::kMemoryLimitExceeded);
+        blocker.ReleaseAll();
+      }
+
+      ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+      EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(1.0));
+      EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(1.0));
+      sink.reset();
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    }
+  }
+}
+
+TEST(PipelineP3aTest, UngroupedDoubleAggK5bNullsSelectionFilterAndWeights) {
+  const Schema in_schema("t", {Column("x", ValueType::kDouble)});
+  const Schema out_schema("out", {Column("s", ValueType::kDouble),
+                                  Column("a", ValueType::kDouble)});
+  const Expression sum_e = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression avg_e = AggregateExpressionExp(
+      AggregationType::kAvg, ColumnValueExp(ColumnName("t", "x")));
+
+  // 1. Nullable > 1024 chunk spanning full 64-row valid words, sparse words,
+  // and trailing partial word, plus all-NULL chunk.
+  std::vector<std::optional<double>> nullable(1300);
+  ExactF64Sum null_ref;
+  size_t null_valid = 0;
+  for (size_t i = 0; i < nullable.size(); ++i) {
+    if (i == 0 || (i >= 128 && i < 192 && i % 7 == 0) || i == 1299) {
+      nullable[i] = std::nullopt;
+    } else {
+      const double v = (i % 2 == 0) ? (0.1 * static_cast<double>(i))
+                                    : (-0.05 * static_cast<double>(i));
+      nullable[i] = v;
+      null_ref.Add(v);
+      ++null_valid;
+    }
+  }
+  const std::vector<std::optional<double>> all_null(64, std::nullopt);
+
+  for (const bool compact_runs : {false, true}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                        compact_runs, {size_t{0}, size_t{0}});
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    ASSERT_SUCCESS(
+        sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, all_null)));
+    ASSERT_SUCCESS(
+        sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, nullable)));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+    EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(null_ref.Round()));
+    EXPECT_EQ(DoubleBits(row[1].AsDouble()),
+              DoubleBits(null_ref.Round() / static_cast<double>(null_valid)));
+  }
+
+  // 2. Selection vector (duplicates, reversed, NULL lanes, empty selection).
+  DataChunk sel_chunk =
+      MakeDoubleChunk(in_schema, std::array<std::optional<double>, 5>{
+                                     1.0e16, std::nullopt, 0.1, -1.0e16,
+                                     std::numeric_limits<double>::quiet_NaN()});
+  const std::array<uint32_t, 5> sel{3, 1, 2, 0, 2};
+  sel_chunk.SetSelection(sel);
+  ExactF64Sum sel_ref;
+  sel_ref.Add(-1.0e16);
+  sel_ref.Add(0.1);
+  sel_ref.Add(1.0e16);
+  sel_ref.Add(0.1);
+  for (const bool compact_runs : {false, true}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                        compact_runs, {size_t{0}, size_t{0}});
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    ASSERT_SUCCESS(sink->Consume(&ctx, 0, sel_chunk));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+    EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(sel_ref.Round()));
+    EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(sel_ref.Round() / 4.0));
+  }
+
+  // 3. Input filter (use_selection == true) on Path A.
+  {
+    const Schema f_in("t", {Column("x", ValueType::kDouble),
+                            Column("keep", ValueType::kInt64)});
+    DataChunk fc(f_in, 4);
+    fc.Append(Row({Value(1.5), Value(int64_t{1})}));
+    fc.Append(Row({Value(999.0), Value(int64_t{0})}));
+    fc.Append(Row({Value(), Value(int64_t{1})}));
+    fc.Append(Row({Value(2.5), Value(int64_t{1})}));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    auto sink = MakeUngroupedDoubleSink(f_in, {sum_e, avg_e}, out_schema,
+                                        /*compact_runs=*/false);
+    sink->SetInputFilter(BinaryExpressionExp(
+        ColumnValueExp(ColumnName("t", "keep")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1}))));
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    ASSERT_SUCCESS(sink->Consume(&ctx, 0, fc));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+    EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(4.0));
+    EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(2.0));
+  }
+
+  // 4. Weighted TryConsumeWeighted (weight != 1): SUM(DOUBLE) demotes cleanly;
+  // AVG(DOUBLE) repeats exact additions and seamlessly transitions kKindDouble
+  // -> kKindExact on a subsequent unweighted Consume.
+  {
+    DataChunk wc =
+        MakeDoubleChunk(in_schema, std::array<std::optional<double>, 4>{
+                                       1.0e16, 0.1, std::nullopt, -1.0e16});
+    const std::array<uint32_t, 4> weights{3, 7, 5, 3};
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    const Schema sum_out("out", {Column("s", ValueType::kDouble)});
+    auto sum_sink = MakeUngroupedDoubleSink(in_schema, {sum_e}, sum_out,
+                                            /*compact_runs=*/true, {size_t{0}});
+    ASSERT_SUCCESS(sum_sink->Init(&ctx, 1));
+    ASSIGN_OR_ASSERT_FAIL(bool, sum_accepted,
+                          sum_sink->TryConsumeWeighted(&ctx, 0, wc, weights));
+    EXPECT_FALSE(sum_accepted);
+    for (size_t i = 0; i < 4; ++i) {
+      for (uint32_t w = 0; w < weights[i]; ++w) {
+        ASSERT_SUCCESS(sum_sink->Consume(
+            &ctx, 0,
+            MakeDoubleChunk(in_schema,
+                            std::array<std::optional<double>, 1>{
+                                wc.ColumnAt(0).IsNull(i)
+                                    ? std::nullopt
+                                    : std::optional<double>(
+                                          wc.ColumnAt(0).DoubleData()[i])})));
+      }
+    }
+    ExactF64Sum wref;
+    for (uint32_t w = 0; w < 3; ++w) wref.Add(1.0e16);
+    for (uint32_t w = 0; w < 7; ++w) wref.Add(0.1);
+    for (uint32_t w = 0; w < 3; ++w) wref.Add(-1.0e16);
+    ASSIGN_OR_ASSERT_FAIL(Row, srow, FinishSingleAggRow(sum_sink.get(), &ctx));
+    EXPECT_EQ(DoubleBits(srow[0].AsDouble()), DoubleBits(wref.Round()));
+
+    const Schema avg_out("out", {Column("a", ValueType::kDouble)});
+    auto avg_sink = MakeUngroupedDoubleSink(in_schema, {avg_e}, avg_out,
+                                            /*compact_runs=*/true, {size_t{0}});
+    ASSERT_SUCCESS(avg_sink->Init(&ctx, 1));
+    ASSIGN_OR_ASSERT_FAIL(bool, avg_accepted,
+                          avg_sink->TryConsumeWeighted(&ctx, 0, wc, weights));
+    ASSERT_TRUE(avg_accepted);
+    const std::vector<std::optional<double>> extra{0.2, -0.1};
+    ASSERT_SUCCESS(
+        avg_sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, extra)));
+    wref.Add(0.2);
+    wref.Add(-0.1);
+    ASSIGN_OR_ASSERT_FAIL(Row, arow, FinishSingleAggRow(avg_sink.get(), &ctx));
+    EXPECT_EQ(DoubleBits(arow[0].AsDouble()), DoubleBits(wref.Round() / 15.0));
+
+    // Also exercise kKindDouble -> kKindExact promotion when a weighted AVG
+    // stayed inline (1.5 * 2 = 3.0) before an unweighted K5b Consume.
+    auto avg_lazy_sink = MakeUngroupedDoubleSink(
+        in_schema, {avg_e}, avg_out, /*compact_runs=*/true, {size_t{0}});
+    ASSERT_SUCCESS(avg_lazy_sink->Init(&ctx, 1));
+    const DataChunk single =
+        MakeDoubleChunk(in_schema, std::array<std::optional<double>, 1>{1.5});
+    const std::array<uint32_t, 1> w2{2};
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, lazy_acc, avg_lazy_sink->TryConsumeWeighted(&ctx, 0, single, w2));
+    ASSERT_TRUE(lazy_acc);
+    ASSERT_SUCCESS(avg_lazy_sink->Consume(
+        &ctx, 0,
+        MakeDoubleChunk(
+            in_schema, std::array<std::optional<double>, 2>{1.0e20, -1.0e20})));
+    ASSIGN_OR_ASSERT_FAIL(Row, lrow,
+                          FinishSingleAggRow(avg_lazy_sink.get(), &ctx));
+    EXPECT_EQ(DoubleBits(lrow[0].AsDouble()), DoubleBits(3.0 / 4.0));
+  }
+}
+
+TEST(PipelineP3aTest, UngroupedDoubleAggK5bParallelPermutationsBitExact) {
+  const Schema in_schema("t", {Column("x", ValueType::kDouble)});
+  const Schema out_schema("out", {Column("s", ValueType::kDouble),
+                                  Column("a", ValueType::kDouble)});
+  const Expression sum_e = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression avg_e = AggregateExpressionExp(
+      AggregationType::kAvg, ColumnValueExp(ColumnName("t", "x")));
+
+  std::vector<std::optional<double>> base;
+  base.reserve(2600);
+  const double dmin = std::numeric_limits<double>::denorm_min();
+  const std::array<double, 10> palette{
+      1.0e20, -1.0e20, std::ldexp(1.0, 34),  -std::ldexp(1.0, 34),
+      0.1,    -0.3,    std::ldexp(1.0, -30), dmin,
+      -0.0,   0.0};
+  for (size_t i = 0; i < 2500; ++i) {
+    base.push_back(palette[i % palette.size()]);
+  }
+  for (size_t i = 0; i < 100; ++i) {
+    base.push_back(std::nullopt);
+  }
+  ExactF64Sum ref;
+  for (const auto& v : base) {
+    if (v.has_value()) ref.Add(*v);
+  }
+  const uint64_t want_sum = DoubleBits(ref.Round());
+  const uint64_t want_avg = DoubleBits(ref.Round() / 2500.0);
+
+  std::mt19937_64 rng(0x5eed1234ULL);
+  for (int trial = 0; trial < 8; ++trial) {
+    std::vector<std::optional<double>> perm = base;
+    std::shuffle(perm.begin(), perm.end(), rng);
+    for (const bool compact_runs : {false, true}) {
+      constexpr size_t kWorkers = 4;
+      std::vector<DataChunk> chunks;
+      for (size_t pos = 0; pos < perm.size(); pos += 333) {
+        const size_t len = std::min<size_t>(333, perm.size() - pos);
+        chunks.push_back(MakeDoubleChunk(
+            in_schema,
+            std::span<const std::optional<double>>(perm).subspan(pos, len)));
+      }
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, kWorkers);
+      auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
+                                          compact_runs, {size_t{0}, size_t{0}});
+      ASSERT_SUCCESS(sink->Init(&ctx, kWorkers));
+      std::vector<Status> statuses(kWorkers, Status::kSuccess);
+      ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t w) {
+        for (size_t ci = w; ci < chunks.size(); ci += kWorkers) {
+          statuses[w] = sink->Consume(&ctx, w, chunks[ci]);
+          if (!statuses[w].ok()) return;
+        }
+      }));
+      for (const Status& st : statuses) {
+        ASSERT_SUCCESS(st);
+      }
+      ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+      EXPECT_EQ(DoubleBits(row[0].AsDouble()), want_sum);
+      EXPECT_EQ(DoubleBits(row[1].AsDouble()), want_avg);
+    }
+  }
 }
 
 }  // namespace

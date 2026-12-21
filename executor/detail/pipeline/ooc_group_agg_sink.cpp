@@ -1,11 +1,13 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -30,6 +32,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/rewrite.hpp"
 #include "transaction/transaction.hpp"
@@ -401,23 +404,239 @@ Status AccumulateExtremeInt(const AggregateInputView& col, size_t n,
   return Status::kSuccess;
 }
 
-template <typename Get>
-void AccumulateFloating(const AggregateInputView& col, size_t n, bool has_nulls,
-                        std::span<const uint32_t> selected, AggAcc* state,
-                        Get&& get) {
-  auto& sum = state->Floating();
-  int64_t valid = 0;
-  ForEachActiveCell(
-      col, n, has_nulls, selected,
-      [&](size_t start, size_t len) {
-        for (size_t i = start; i < start + len; ++i) sum.Add(get(i));
-        valid += static_cast<int64_t>(len);
-      },
-      [&](size_t i) {
-        sum.Add(get(i));
-        ++valid;
+constexpr int kDefaultK5bWindowBase = 31;
+
+bool IsExactSumInline(const ExactF64Sum& sum) noexcept {
+  const void* wide = nullptr;
+  std::memcpy(&wide,
+              reinterpret_cast<const char*>(&sum) + ExactF64Sum::Layout::wide,
+              sizeof(wide));
+  return wide == nullptr;
+}
+
+template <typename GetBits>
+int InitialK5bWindowBase(const ExactF64Sum& sum, size_t len,
+                         GetBits&& get_bits) noexcept {
+  int8_t base = -1;
+  std::memcpy(&base,
+              reinterpret_cast<const char*>(&sum) + ExactF64Sum::Layout::base,
+              sizeof(base));
+  if (IsExactSumInline(sum)) {
+    return (base >= ExactF64Sum::kMinWindowBase &&
+            base <= ExactF64Sum::kMaxWindowBase)
+               ? static_cast<int>(base)
+               : kDefaultK5bWindowBase;
+  }
+  for (size_t i = 0; i < len; ++i) {
+    const uint64_t bits = get_bits(i);
+    const unsigned exp = static_cast<unsigned>((bits >> 52) & 0x7ffU);
+    if (exp != 0 && exp != 0x7ffU) {
+      return std::clamp(static_cast<int>((exp - 1U) / 32U),
+                        ExactF64Sum::kMinWindowBase,
+                        ExactF64Sum::kMaxWindowBase);
+    }
+  }
+  return kDefaultK5bWindowBase;
+}
+
+// Accumulates a single non-empty tile (`count <= ExactF64Sum::kWindowMaxRows`)
+// of IEEE-754 binary64 bit patterns into `dst` using strictly integer shifts
+// and sums (no floating-point arithmetic, zero reassoc/contract). Uses
+// unsigned logical shifts plus explicit negation (`neg ? -u_high : u_high`) so
+// every lane's |high| <= 2^52 - 1, matching TryAddWindow3's kMaxL12 bound.
+// Leaves `*dst` untouched on Status::kMemoryLimitExceeded.
+template <typename GetBits>
+Status AccumulateDoubleTileK5b(ExactF64Sum* dst, size_t count,
+                               GetBits&& get_bits, int* window_base,
+                               uint8_t* oow_streak) noexcept {
+  assert(dst != nullptr);
+  assert(count > 0 && count <= ExactF64Sum::kWindowMaxRows);
+  const int w0 = *window_base;
+  assert(w0 >= ExactF64Sum::kMinWindowBase &&
+         w0 <= ExactF64Sum::kMaxWindowBase);
+  const unsigned exp_base = static_cast<unsigned>(w0 * 32 + 1);
+  constexpr uint64_t kMantissaMask = (uint64_t{1} << 52) - 1;
+  constexpr uint64_t kImplicitBit = uint64_t{1} << 52;
+  constexpr uint64_t kNegZeroBits = uint64_t{1} << 63;
+
+  int64_t l0 = 0;
+  int64_t l1 = 0;
+  int64_t l2 = 0;
+  bool any_non_neg_zero = false;
+  bool any_oow = false;
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t bits = get_bits(i);
+    const unsigned exp = static_cast<unsigned>((bits >> 52) & 0x7ffU);
+    const unsigned rel = exp - exp_base;
+    const bool in_win = rel <= 63U;
+    const bool is_zero = (bits << 1) == 0;
+    any_non_neg_zero = any_non_neg_zero || (bits != kNegZeroBits);
+    any_oow = any_oow || (!is_zero && !in_win);
+    const uint64_t m = (bits & kMantissaMask) | kImplicitBit;
+    const unsigned off = rel & 31U;
+    const bool is_hi = (rel & 32U) != 0U;
+    const int64_t u_low = static_cast<int64_t>((m << off) & 0xffffffffULL);
+    const int64_t u_high = static_cast<int64_t>(m >> (32U - off));
+    const bool neg = (bits >> 63) != 0U;
+    const int64_t s_low = neg ? -u_low : u_low;
+    const int64_t s_high = neg ? -u_high : u_high;
+    l0 += (in_win && !is_hi) ? s_low : int64_t{0};
+    l1 += in_win ? (is_hi ? s_low : s_high) : int64_t{0};
+    l2 += (in_win && is_hi) ? s_high : int64_t{0};
+  }
+  if (any_oow) [[unlikely]] {
+    int first_oow_k = -1;
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t bits = get_bits(i);
+      const unsigned exp = static_cast<unsigned>((bits >> 52) & 0x7ffU);
+      if ((bits << 1) != 0 && (exp - exp_base) > 63U && exp != 0 &&
+          exp != 0x7ffU) {
+        first_oow_k = static_cast<int>((exp - 1U) / 32U);
+        break;
+      }
+    }
+    if (IsExactSumInline(*dst)) {
+      // Inline copy stays on the stack (no Wide allocation), preserving `*dst`
+      // bit-for-bit if a later row in the replayed tile hits Wide OOM.
+      ExactF64Sum scratch;
+      try {
+        scratch = *dst;
+      } catch (const std::bad_alloc&) {
+        return Status::kMemoryLimitExceeded;
+      }
+      for (size_t i = 0; i < count; ++i) {
+        if (ExactF64Sum::TryAddBits(&scratch, get_bits(i), 1) == 0) {
+          return Status::kMemoryLimitExceeded;
+        }
+      }
+      *dst = std::move(scratch);
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        if (ExactF64Sum::TryAddBits(dst, get_bits(i), 1) == 0) {
+          return Status::kMemoryLimitExceeded;
+        }
+      }
+    }
+    if (first_oow_k >= 0) {
+      if (++(*oow_streak) >= 2) {
+        *window_base = std::clamp(first_oow_k, ExactF64Sum::kMinWindowBase,
+                                  ExactF64Sum::kMaxWindowBase);
+        *oow_streak = 0;
+      }
+    }
+    return Status::kSuccess;
+  }
+  *oow_streak = 0;
+  const uint8_t flags = static_cast<uint8_t>(
+      ExactF64Sum::kFlagSeen |
+      (any_non_neg_zero ? ExactF64Sum::kFlagNonNegativeZero : uint8_t{0}));
+  return ExactF64Sum::TryAddWindow3(dst, w0, l0, l1, l2, flags) != 0
+             ? Status::kSuccess
+             : Status::kMemoryLimitExceeded;
+}
+
+template <typename FlushTile>
+Status ForEachDoubleTileK5b(const AggregateInputView& col, size_t n,
+                            bool has_nulls, std::span<const uint32_t> selected,
+                            FlushTile&& flush_tile) {
+  constexpr size_t kMaxTile = ExactF64Sum::kWindowMaxRows;
+  const auto* base_bytes = static_cast<const std::byte*>(col.f64);
+  auto load_bits = [base_bytes](size_t idx) noexcept -> uint64_t {
+    uint64_t bits = 0;
+    std::memcpy(&bits, base_bytes + idx * sizeof(uint64_t), sizeof(bits));
+    return bits;
+  };
+  if (selected.empty() && !has_nulls) {
+    for (size_t pos = 0; pos < n; pos += kMaxTile) {
+      const size_t len = std::min(kMaxTile, n - pos);
+      RETURN_IF_FAIL(
+          flush_tile(len, [base_bytes, pos](size_t i) noexcept -> uint64_t {
+            uint64_t bits = 0;
+            std::memcpy(&bits, base_bytes + (pos + i) * sizeof(uint64_t),
+                        sizeof(bits));
+            return bits;
+          }));
+    }
+    return Status::kSuccess;
+  }
+  std::array<uint64_t, kMaxTile> buf;
+  size_t buf_len = 0;
+  auto flush_buf = [&]() -> Status {
+    if (buf_len == 0) return Status::kSuccess;
+    const size_t len = buf_len;
+    buf_len = 0;
+    return flush_tile(len, [&buf](size_t i) noexcept { return buf[i]; });
+  };
+  if (!selected.empty()) {
+    for (const uint32_t r : selected) {
+      if (!has_nulls || !col.IsNull(r)) {
+        buf[buf_len++] = load_bits(r);
+        if (buf_len == kMaxTile) {
+          RETURN_IF_FAIL(flush_buf());
+        }
+      }
+    }
+    return flush_buf();
+  }
+  const size_t word_count = (n + 63) / 64;
+  for (size_t w = 0; w < word_count; ++w) {
+    uint64_t valid_mask = ValidWordMask(col.nulls, w, n);
+    if (valid_mask == 0) continue;
+    const size_t base = w * 64;
+    if (valid_mask == ~uint64_t{0} && buf_len + 64 <= kMaxTile) {
+      std::memcpy(buf.data() + buf_len, base_bytes + base * sizeof(uint64_t),
+                  64 * sizeof(uint64_t));
+      buf_len += 64;
+      if (buf_len == kMaxTile) {
+        RETURN_IF_FAIL(flush_buf());
+      }
+      continue;
+    }
+    while (valid_mask != 0) {
+      const auto bit = static_cast<size_t>(std::countr_zero(valid_mask));
+      valid_mask &= valid_mask - 1;
+      buf[buf_len++] = load_bits(base + bit);
+      if (buf_len == kMaxTile) {
+        RETURN_IF_FAIL(flush_buf());
+      }
+    }
+  }
+  return flush_buf();
+}
+
+Status AccumulateFloating(const AggregateInputView& col, size_t n,
+                          bool has_nulls, std::span<const uint32_t> selected,
+                          AggAcc* state) {
+  int window_base = kDefaultK5bWindowBase;
+  uint8_t oow_streak = 0;
+  bool window_initialized = false;
+  return ForEachDoubleTileK5b(
+      col, n, has_nulls, selected, [&](size_t len, auto&& get_bits) -> Status {
+        RETURN_IF_FAIL(
+            CheckAggregateCount(state->count, static_cast<uint32_t>(len)));
+        const bool created = !state->total;
+        if (created) {
+          try {
+            state->total = std::make_unique<ExactF64Sum>();
+          } catch (const std::bad_alloc&) {
+            return Status::kMemoryLimitExceeded;
+          }
+        }
+        if (!window_initialized) {
+          window_base = InitialK5bWindowBase(*state->total, len, get_bits);
+          window_initialized = true;
+        }
+        const Status st = AccumulateDoubleTileK5b(
+            state->total.get(), len, get_bits, &window_base, &oow_streak);
+        if (!st.ok()) {
+          if (created) {
+            state->total.reset();
+          }
+          return st;
+        }
+        state->count += static_cast<int64_t>(len);
+        return Status::kSuccess;
       });
-  state->count += valid;
 }
 
 std::optional<slot_t> ResolveColumnSlot(const Expression& expr,
@@ -844,14 +1063,15 @@ StatusOr<bool> TryBulkAccumulateColumn(
         if (!col.f64) {
           return false;
         }
-        auto before = state->count;
-        AccumulateFloating(col, n, has_nulls, selected, state,
-                           [&col](size_t i) { return col.DoubleAt(i); });
+        const int64_t before = state->count;
+        const Status st =
+            AccumulateFloating(col, n, has_nulls, selected, state);
         if (before != state->count) {
           state->total_is_double = true;
           if (agg_type == AT::kSum)
             state->sum_saw_infinite_input_ = state->total->InfiniteInput();
         }
+        RETURN_IF_FAIL(st);
         return true;
       }
       return false;
@@ -3439,6 +3659,57 @@ struct OocGroupAggSink::CompactState {
     ++slot->count;
   }
 
+  static Status AccumulateDoubleWindowK5b(const AggregateInputView& col,
+                                          size_t n, bool has_nulls,
+                                          std::span<const uint32_t> selected,
+                                          CompactAggSlot* slot, uint8_t* meta,
+                                          std::deque<ExactF64Sum>* exact_pool) {
+    int window_base = kDefaultK5bWindowBase;
+    uint8_t oow_streak = 0;
+    bool window_initialized = false;
+    return ForEachDoubleTileK5b(
+        col, n, has_nulls, selected,
+        [&](size_t len, auto&& get_bits) -> Status {
+          RETURN_IF_FAIL(
+              CheckAggregateCount(slot->count, static_cast<uint32_t>(len)));
+          const uint8_t kind = *meta & kKindMask;
+          if (kind != kKindExact) {
+            ExactF64Sum* added = nullptr;
+            try {
+              added = &exact_pool->emplace_back();
+            } catch (const std::bad_alloc&) {
+              return Status::kMemoryLimitExceeded;
+            }
+            if (kind == kKindDouble &&
+                ExactF64Sum::TryAddBits(
+                    added, std::bit_cast<uint64_t>(slot->f64), 1) == 0) {
+              exact_pool->pop_back();
+              return Status::kMemoryLimitExceeded;
+            }
+            window_base = InitialK5bWindowBase(*added, len, get_bits);
+            window_initialized = true;
+            const Status st = AccumulateDoubleTileK5b(
+                added, len, get_bits, &window_base, &oow_streak);
+            if (!st.ok()) {
+              exact_pool->pop_back();
+              return st;
+            }
+            slot->exact = added;
+            *meta = kKindExact;
+            slot->count += static_cast<int64_t>(len);
+            return Status::kSuccess;
+          }
+          if (!window_initialized) {
+            window_base = InitialK5bWindowBase(*slot->exact, len, get_bits);
+            window_initialized = true;
+          }
+          RETURN_IF_FAIL(AccumulateDoubleTileK5b(slot->exact, len, get_bits,
+                                                 &window_base, &oow_streak));
+          slot->count += static_cast<int64_t>(len);
+          return Status::kSuccess;
+        });
+  }
+
   Status MergeSlot(const AggregateExpression* agg, CompactAggSlot* dst,
                    uint8_t* dst_meta, const CompactAggSlot& src,
                    uint8_t src_meta) {
@@ -5419,18 +5690,21 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const size_t width = updates.size();
   const bool jit_enabled =
       width <= 32 && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
-  auto apply_aggregates = [&](size_t range_begin, size_t range_end) -> Status {
+  auto apply_aggregates =
+      [&](size_t range_begin, size_t range_end,
+          std::span<const uint8_t> skip_aggs = {}) -> Status {
     if (range_begin >= range_end || width == 0) {
       return Status::kSuccess;
     }
+    const bool has_skip = !skip_aggs.empty();
     const uint32_t* gids = compact_gids_.data();
     CompactState::CompactAggSlot* slots = compact_->slots.data();
     uint8_t* metas = compact_->slot_meta.data();
     auto apply_scalar_one_row = [&](size_t idx, uint32_t weight) -> Status {
       const size_t base = static_cast<size_t>(gids[idx]) * width;
       auto active = [&](size_t a, const CompactAggInputView& av, size_t r) {
-        return aggregates_[updates[a]] && !av.all_null &&
-               !(av.has_nulls && av.IsNull(r));
+        return !(has_skip && skip_aggs[a]) && aggregates_[updates[a]] &&
+               !av.all_null && !(av.has_nulls && av.IsNull(r));
       };
       // Preflight every fallible transition before touching any mutable slot.
       for (size_t a = 0; a < width; ++a) {
@@ -5514,7 +5788,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const JitGroupAggKernel* kernel = nullptr;
     std::array<const int64_t*, 32> col_vals{};
     std::array<const uint64_t*, 32> col_nulls{};
-    if (jit_enabled) {
+    if (jit_enabled && !has_skip) {
       static_assert(CompactState::kKindDouble == 3U);
       static_assert(CompactState::kKindExact == 5U);
       std::array<JitGroupAggSpec, 32> specs{};
@@ -5601,7 +5875,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     // input. Compare only adjacent rows, retaining all SQL error order.
     // Exact floating sums are never multiplied or reassociated.
     const bool repeatable =
-        multiplicities.empty() &&
+        !has_skip && multiplicities.empty() &&
         (weight_operand_ ? weight_operand_->use : compact_->layout.use) !=
             HighMultiplicity::Use::kOrdered &&
         std::ranges::none_of(updates, [&](size_t a) {
@@ -5675,6 +5949,54 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       compact_->slots.resize(width);
       compact_->slot_meta.resize(width);
       compact_->num_groups = 1;
+    }
+    if (multiplicities.empty() && active_rows > 0 && width > 0 &&
+        active_rows <= static_cast<size_t>(INT64_MAX)) {
+      const int64_t active_i64 = static_cast<int64_t>(active_rows);
+      bool all_counts_fit = true;
+      for (size_t a = 0; a < width; ++a) {
+        if (compact_->slots[a].count > INT64_MAX - active_i64) {
+          all_counts_fit = false;
+          break;
+        }
+      }
+      if (all_counts_fit) {
+        std::array<uint8_t, 32> stack_skip{};
+        std::vector<uint8_t> heap_skip;
+        uint8_t* skip = stack_skip.data();
+        if (width > stack_skip.size()) {
+          heap_skip.assign(width, 0);
+          skip = heap_skip.data();
+        }
+        size_t skipped_count = 0;
+        for (size_t a = 0; a < width; ++a) {
+          if (aggregates_[updates[a]] == nullptr) continue;
+          const CompactAggInputView& av = compact_agg_views_[updates[a]];
+          if (av.is_count_star || av.all_null || av.f64 == nullptr ||
+              (av.agg_type != AT::kSum && av.agg_type != AT::kAvg)) {
+            continue;
+          }
+          const std::span<const uint32_t> sel =
+              (av.is_physical_col && rows.indices != nullptr)
+                  ? std::span<const uint32_t>(rows.indices, active_rows)
+                  : std::span<const uint32_t>{};
+          RETURN_IF_FAIL(CompactState::AccumulateDoubleWindowK5b(
+              av, active_rows, av.has_nulls, sel, &compact_->slots[a],
+              &compact_->slot_meta[a], &compact_->sums));
+          skip[a] = 1;
+          ++skipped_count;
+        }
+        if (skipped_count == width) {
+          *handled = true;
+          return Status::kSuccess;
+        }
+        if (skipped_count > 0) {
+          RETURN_IF_FAIL(apply_aggregates(
+              0, active_rows, std::span<const uint8_t>(skip, width)));
+          *handled = true;
+          return Status::kSuccess;
+        }
+      }
     }
     RETURN_IF_FAIL(apply_aggregates(0, active_rows));
     *handled = true;
