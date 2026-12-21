@@ -5404,4 +5404,98 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       TableStatsEpochSelectivelyInvalidatesPlanCacheAndCeFeedback) {
+  PreparedPlanCache::Instance().Clear();
+  thread_compiled_plans.clear();
+  struct Cleanup {
+    ~Cleanup() {
+      PreparedPlanCache::Instance().Clear();
+      thread_compiled_plans.clear();
+    }
+  } cleanup;
+
+  TransactionContext setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup, "CREATE TABLE se_a (k INT64, v INT64)");
+  RunSql(engine_.get(), &setup, "CREATE TABLE se_b (k INT64, v INT64)");
+  RunSql(engine_.get(), &setup, "INSERT INTO se_a VALUES (1, 10), (2, 20)");
+  RunSql(engine_.get(), &setup, "INSERT INTO se_b VALUES (1, 100), (2, 200)");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  TransactionContext ctx = database_->BeginContext();
+  const std::string sql_a = "SELECT v FROM se_a WHERE k = 1";
+  const std::string sql_b = "SELECT v FROM se_b WHERE k = 1";
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, sql_a),
+            std::vector<Row>({Row({Value(int64_t{10})})}));
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, sql_b),
+            std::vector<Row>({Row({Value(int64_t{100})})}));
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  // Confirm CeFeedbackCache holds entries for both tables (Size == 2).
+  EXPECT_EQ(engine_->CeFeedback().Size(), 2U);
+
+  // 1. ANALYZE on unrelated table se_b preserves se_a's cached plan AND
+  // CeFeedback, while invalidating se_b on commit.
+  const uint64_t epoch_a_before = database_->TableStatsEpoch("se_a");
+  const uint64_t epoch_b_before = database_->TableStatsEpoch("se_b");
+  const uint64_t schema_before = database_->SchemaEpoch();
+  TransactionContext an_b = database_->BeginContext();
+  RunSql(engine_.get(), &an_b, "ANALYZE se_b");
+  EXPECT_TRUE(an_b.HasUncommittedStatsUpdate());
+  EXPECT_EQ(engine_->CeFeedback().Size(), 1U);  // se_a preserved, se_b dropped
+  // Uncommitted ANALYZE must bypass shared PlanCache fill and CeFeedback.
+  const uint64_t fills_before_uncomm = PlanCacheStats().fills.load();
+  EXPECT_EQ(RunSql(engine_.get(), &an_b, sql_b),
+            std::vector<Row>({Row({Value(int64_t{100})})}));
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_before_uncomm);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 1U);
+  ASSERT_EQ(an_b.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(database_->SchemaEpoch(), schema_before);
+  EXPECT_EQ(database_->TableStatsEpoch("se_a"), epoch_a_before);
+  EXPECT_EQ(database_->TableStatsEpoch("se_b"), epoch_b_before + 1);
+
+  TransactionContext read_ctx = database_->BeginContext();
+  const uint64_t hits_before = PlanCacheStats().hits.load();
+  const uint64_t inv_before = PlanCacheStats().epoch_invalidations.load();
+  EXPECT_EQ(RunSql(engine_.get(), &read_ctx, sql_a),
+            std::vector<Row>({Row({Value(int64_t{10})})}));
+  EXPECT_EQ(PlanCacheStats().hits.load(), hits_before + 1);
+  EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv_before);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 1U);  // se_a preserved, se_b dropped
+
+  EXPECT_EQ(RunSql(engine_.get(), &read_ctx, sql_b),
+            std::vector<Row>({Row({Value(int64_t{100})})}));
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_before);
+  ASSERT_EQ(read_ctx.PreCommit(), Status::kSuccess);
+
+  // 2. Rolled-back ANALYZE on se_a must NOT advance TableStatsEpoch or
+  // invalidate se_a's cached plan.
+  TransactionContext rb_a = database_->BeginContext();
+  RunSql(engine_.get(), &rb_a, "ANALYZE se_a");
+  ASSERT_EQ(rb_a.Abort(), Status::kSuccess);
+  EXPECT_EQ(database_->TableStatsEpoch("se_a"), epoch_a_before);
+  TransactionContext after_rb = database_->BeginContext();
+  const uint64_t hits_rb = PlanCacheStats().hits.load();
+  const uint64_t inv_rb = PlanCacheStats().epoch_invalidations.load();
+  EXPECT_EQ(RunSql(engine_.get(), &after_rb, sql_a),
+            std::vector<Row>({Row({Value(int64_t{10})})}));
+  EXPECT_EQ(PlanCacheStats().hits.load(), hits_rb + 1);
+  EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv_rb);
+  ASSERT_EQ(after_rb.PreCommit(), Status::kSuccess);
+
+  // 3. DropTable + recreate + ANALYZE invalidates via SchemaEpoch (no ABA).
+  TransactionContext ddl = database_->BeginContext();
+  RunSql(engine_.get(), &ddl, "DROP TABLE se_a");
+  RunSql(engine_.get(), &ddl, "CREATE TABLE se_a (k INT64, v INT64)");
+  RunSql(engine_.get(), &ddl, "INSERT INTO se_a VALUES (1, 999)");
+  ASSERT_EQ(ddl.PreCommit(), Status::kSuccess);
+  EXPECT_GT(database_->SchemaEpoch(), schema_before);
+  EXPECT_EQ(database_->TableStatsEpoch("se_a"), 0U);
+  TransactionContext after_ddl = database_->BeginContext();
+  EXPECT_EQ(RunSql(engine_.get(), &after_ddl, sql_a),
+            std::vector<Row>({Row({Value(int64_t{999})})}));
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_rb);
+  ASSERT_EQ(after_ddl.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

@@ -17,6 +17,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace tinylamb::feedback {
 
@@ -121,16 +122,19 @@ class CeFeedbackCache {
       : max_entries_(max_entries == 0 ? 1 : max_entries) {}
 
   void Record(FeedbackKey key, double estimated_rows, double observed_rows,
-              ObservationKind kind = ObservationKind::kComplete) {
-    RecordImpl(key, estimated_rows, observed_rows, kind, std::nullopt);
+              ObservationKind kind = ObservationKind::kComplete,
+              std::span<const std::string> tables = {}) {
+    RecordImpl(key, estimated_rows, observed_rows, kind, std::nullopt, tables);
   }
 
   // Records a complete observation only if no Clear()/epoch invalidation has
   // occurred since `expected_generation` was captured.
   void RecordIfGeneration(FeedbackKey key, double estimated_rows,
                           double observed_rows, uint64_t expected_generation,
-                          ObservationKind kind = ObservationKind::kComplete) {
-    RecordImpl(key, estimated_rows, observed_rows, kind, expected_generation);
+                          ObservationKind kind = ObservationKind::kComplete,
+                          std::span<const std::string> tables = {}) {
+    RecordImpl(key, estimated_rows, observed_rows, kind, expected_generation,
+               tables);
   }
 
   [[nodiscard]] std::optional<CardinalityObservation> Lookup(
@@ -143,7 +147,7 @@ class CeFeedbackCache {
     }
     lru_.splice(lru_.begin(), lru_, it->second);
     ++hits_;
-    return it->second->second;
+    return it->second->obs;
   }
 
   // Clears cached observations whenever the observed database SchemaEpoch
@@ -161,8 +165,62 @@ class CeFeedbackCache {
     schema_epoch_ = epoch;
     lru_.clear();
     index_.clear();
+    table_stats_epochs_.clear();
     ++generation_;
     return true;
+  }
+
+  // Removes only observations referencing `canonical` (already lowercase),
+  // preserving unrelated tables' cached feedback.
+  bool InvalidateTable(std::string_view canonical) {
+    std::scoped_lock lock(mu_);
+    bool removed = false;
+    for (auto it = lru_.begin(); it != lru_.end();) {
+      const bool match = std::find(it->tables.begin(), it->tables.end(),
+                                   canonical) != it->tables.end();
+      if (match) {
+        index_.erase(it->key);
+        it = lru_.erase(it);
+        removed = true;
+      } else {
+        ++it;
+      }
+    }
+    if (removed) {
+      ++generation_;
+    }
+    return removed;
+  }
+
+  // Tracks per-table TableStatsEpoch and invalidates only entries referencing
+  // `canonical` when its committed stats epoch changes.
+  bool SyncTableStatsEpoch(std::string_view canonical, uint64_t epoch) {
+    std::scoped_lock lock(mu_);
+    auto it = table_stats_epochs_.find(std::string(canonical));
+    if (it == table_stats_epochs_.end()) {
+      table_stats_epochs_.emplace(std::string(canonical), epoch);
+      return false;
+    }
+    if (it->second == epoch) {
+      return false;
+    }
+    it->second = epoch;
+    bool removed = false;
+    for (auto lit = lru_.begin(); lit != lru_.end();) {
+      const bool match = std::find(lit->tables.begin(), lit->tables.end(),
+                                   canonical) != lit->tables.end();
+      if (match) {
+        index_.erase(lit->key);
+        lit = lru_.erase(lit);
+        removed = true;
+      } else {
+        ++lit;
+      }
+    }
+    if (removed) {
+      ++generation_;
+    }
+    return removed;
   }
 
   void Clear() {
@@ -195,7 +253,8 @@ class CeFeedbackCache {
  private:
   void RecordImpl(FeedbackKey key, double estimated_rows, double observed_rows,
                   ObservationKind kind,
-                  std::optional<uint64_t> expected_generation) {
+                  std::optional<uint64_t> expected_generation,
+                  std::span<const std::string> tables) {
     if (kind != ObservationKind::kComplete || !std::isfinite(observed_rows) ||
         observed_rows < 0.0 || !std::isfinite(estimated_rows) ||
         estimated_rows < 0.0) {
@@ -207,31 +266,42 @@ class CeFeedbackCache {
       return;
     }
     if (auto it = index_.find(key); it != index_.end()) {
-      auto& entry = it->second->second;
+      auto& entry = it->second->obs;
       // Exponential moving average so noisy outliers dampen smoothly.
       entry.observed_rows = 0.5 * entry.observed_rows + 0.5 * observed_rows;
       entry.estimated_rows = estimated_rows;
       entry.sample_count += 1;
+      if (it->second->tables.empty() && !tables.empty()) {
+        it->second->tables.assign(tables.begin(), tables.end());
+      }
       lru_.splice(lru_.begin(), lru_, it->second);
       return;
     }
     if (lru_.size() >= max_entries_) {
-      index_.erase(lru_.back().first);
+      index_.erase(lru_.back().key);
       lru_.pop_back();
     }
-    lru_.emplace_front(key,
-                       CardinalityObservation{.observed_rows = observed_rows,
-                                              .estimated_rows = estimated_rows,
-                                              .sample_count = 1});
+    lru_.push_front(Entry{
+        .key = key,
+        .obs = CardinalityObservation{.observed_rows = observed_rows,
+                                      .estimated_rows = estimated_rows,
+                                      .sample_count = 1},
+        .tables = std::vector<std::string>(tables.begin(), tables.end()),
+    });
     index_[key] = lru_.begin();
   }
 
-  using Entry = std::pair<FeedbackKey, CardinalityObservation>;
+  struct Entry {
+    FeedbackKey key{};
+    CardinalityObservation obs{};
+    std::vector<std::string> tables;
+  };
   size_t max_entries_;
   mutable std::mutex mu_;
   mutable std::list<Entry> lru_;
   std::unordered_map<FeedbackKey, std::list<Entry>::iterator, FeedbackKeyHash>
       index_;
+  std::unordered_map<std::string, uint64_t> table_stats_epochs_;
   mutable uint64_t hits_{0};
   mutable uint64_t misses_{0};
   uint64_t generation_{0};

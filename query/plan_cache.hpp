@@ -379,8 +379,14 @@ struct CompiledPlan {
 
   Kind kind{Kind::kSelect};
   const Database* database{nullptr};
+  uint64_t catalog_instance_id{0};
   uint64_t epoch{0};
   uint64_t opt_bits{0};
+  // Pre-planning snapshot of (lowercase canonical table name, TableStatsEpoch)
+  // for every table referenced by this plan. Checked together with
+  // (catalog_instance_id, epoch) on cache hit so ANALYZE on an unrelated table
+  // keeps this plan valid and DropTable+recreate ABA cannot match.
+  std::vector<std::pair<std::string, uint64_t>> table_stats_epochs;
   PlanMemorySettings memory_settings = PlanMemorySettings::Current();
   std::vector<Value> parameters;
   std::vector<Expression> parameter_slots;
@@ -453,6 +459,9 @@ using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
     if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
       bytes += v.value.varchar_value.size();
     }
+  }
+  for (const auto& [tbl, _] : plan.table_stats_epochs) {
+    bytes += sizeof(std::pair<std::string, uint64_t>) + tbl.size();
   }
   if (plan.select_shape != nullptr) {
     const auto& s = *plan.select_shape;
@@ -639,8 +648,10 @@ CloneSelectShapeForExecution(
   auto copy = std::make_shared<CompiledPlan>();
   copy->kind = plan.kind;
   copy->database = plan.database;
+  copy->catalog_instance_id = plan.catalog_instance_id;
   copy->epoch = plan.epoch;
   copy->opt_bits = plan.opt_bits;
+  copy->table_stats_epochs = plan.table_stats_epochs;
   copy->memory_settings = plan.memory_settings;
   copy->parameters = parameters;
   copy->parameter_slots.reserve(plan.parameter_slots.size());
@@ -1075,6 +1086,9 @@ struct CachedPlanOptToggleBits {
   return fingerprint + "\x1fpsp:" + std::to_string(psp_bucket);
 }
 
+// NOTE: once `e1-search` lands `OptimizerOptions::effective_dop`, include
+// `effective_dop` (or coarse DOP tier) in this cache key so 1T and multi-T
+// plans do not share entries.
 [[nodiscard]] inline std::string PlanCacheKeyWithSettings(
     const std::string& fingerprint, uint64_t opt_bits,
     const PlanMemorySettings& mem) {
