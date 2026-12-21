@@ -6,6 +6,206 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — Wave A final gate (`539194fc0` → `56b4afab`, offline `koguma`)
+
+Quiet paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, 117.91 GiB RAM) comparing `539194fc0` against `56b4afab` (87 commits on
+`opt/unified-v3`). Both sets of binaries were built with identical toolchain and flags:
+`RelWithDebInfo`, Ninja, Debian `clang-23` / `clang++-23` 23.1.6 (`--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15`),
+`LLVM 23.1.6` (`TINYLAMB_HAS_LLVM=1`, `libLLVM.so.23.1`), `ld.bfd` (no `ccache`, no `lld`),
+`TINYLAMB_ALLOCATOR=system`, default `TINYLAMB_ARCH=""`, `TINYLAMB_ENABLE_PAX_AVX2=ON`,
+`TINYLAMB_ENABLE_GOOGLESQL=ON` (`execute_query` at `/google/bin/releases/googlesql-devtools/execute_query/execute_query`).
+The candidate `build/` directory was built incrementally from `ac5be378` without
+reconfiguring (`CMakeCache.txt` unchanged). Host was verified free of concurrent
+compiles, tests, and benchmarks before and after the A/B window.
+
+Native TPC-H SF1 (`dbgen` clone blocked on `github.com:443`) and DuckDB, Lean, TLC, and
+RE2 checks are deferred to Thunder (decision A10).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `539194fc0` (`baseline-539194fc0-clang23`) | `56b4afab` (`wave-a-56b4afab`) |
+|---|---|---|
+| `tinylamb` | `e314cd0b3ce1` | `2e774e500a05` |
+| `tinylamb_server` | `ad5f6a7791f0` | `50ccd0ecfb8f` |
+| `tinylamb_tpcds_compare` | `beb6ac8fd15f` | `664749f18a65` |
+| `tinylamb_tpcds_benchmark` | `564618b60cba` | `d0b92a54854a` |
+| `tinylamb_tpcc_benchmark` | `f29ad8bab3e2` | `a1677cf94657` |
+| `tinylamb_ooc_baseline_measure` | `8c78f427222a` | `85f2f3762846` |
+| `tinylamb_expression_jit_benchmark` | `195339481dce` | `aace6913cbde` |
+| `jit_test` | `203c53d3d3a1` | `2172d1a6ad51` (identical to `ac5be378`) |
+
+### Paired `roadmap_bench.py` A/B (`cand / base`, `< 1.000x` is faster)
+
+Protocol: `scripts/roadmap_bench.py run --lanes sql_session,sql_micro,ooc_sql,ooc_spill,ooc_measure,tpcds --session-backend tpcds_compare --session-compact --threads 1,8 --warmup 1 --repeats 5 --tpcds-scale 1 --tpcds-runs 4 --require-spill --require-all --timeout 600`.
+All lanes completed with **0 row-count or digest diffs**.
+
+| Lane | n | Base sum ms | Cand sum ms | Sum ratio | Geo | Median | p90 | Wins | Drop-best-1 sum | Drop-best-1 geo | Peak RSS MiB (base → cand) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `sql_session@1T` (500k, compacted) | 6/6 | 176.36 | 169.62 | 0.9618x | 0.9773x | 0.9964x | 1.0217x | 3/6 | 0.9863x | 0.9928x | 169.7 → 170.0 |
+| `sql_session@8T` (500k, compacted) | 6/6 | 37.53 | 35.38 | 0.9427x | 0.9601x | 0.9768x | 1.0646x | 3/6 | 1.0039x | 0.9856x | 202.0 → 205.0 |
+| `sql_micro@1T` (100k) | 6/6 | 1495.44 | 1419.15 | 0.9490x | 0.9455x | 0.9372x | 1.0444x | 5/6 | 0.9624x | 0.9580x | — |
+| `sql_micro@8T` (100k) | 6/6 | 1415.83 | 1408.79 | 0.9950x | 0.9915x | 0.9803x | 1.0625x | 5/6 | 1.0017x | 0.9976x | — |
+| `ooc_sql@512M` (100k, 8T) | 3/3 | 726.72 | 722.02 | 0.9935x | 0.9878x | 0.9795x | 1.0560x | 2/3 | 1.0207x | 1.0170x | 129.0 → 128.4 |
+| `ooc_sql@1G` (orig, 5 reps) | 3/3 | 726.33 | 891.32 | 1.2272x | 1.1623x | 0.9838x | 1.6389x | 2/3 | 1.3454x | 1.2698x | 128.2 → 129.8 |
+| `ooc_sql@1G` (recheck, 7 reps) | 3/3 | 731.68 | 705.72 | 0.9645x | 0.9597x | 0.9448x | 1.0187x | 2/3 | — | — | 128.7 → 129.7 |
+| `ooc_spill@32M/8M` (500k) | 5/5 | 3976.80 | 3954.79 | 0.9945x | 0.9960x | 0.9944x | 1.0062x | 3/5 | 0.9981x | 0.9983x | 195.5 → 200.7 |
+| `ooc_spill@64M/8M` (500k) | 5/5 | 3965.56 | 3929.14 | 0.9908x | 0.9933x | 0.9909x | 1.0204x | 4/5 | 0.9991x | 0.9982x | 197.9 → 199.9 |
+| `tpcds@1T` total (best of 4) | 94/94 | 2954.00 | 3176.20 | 1.0752x | 1.0498x | 1.0000x | 1.1588x | 40/94 | 1.1440x | 1.0585x | 392.5 → 392.1 |
+| `tpcds@1T` exec (best of 4) | 94/94 | 982.20 | 1037.90 | 1.0567x | 0.9908x | 0.9735x | 1.0588x | 53/94 | 1.0697x | 0.9979x | — |
+| `tpcds@1T` warm-med exec (runs 2–4) | 94/94 | 997.31 | 1051.60 | 1.0544x | 0.9797x | 0.9654x | 1.0631x | 63/94 | 1.0671x | 0.9873x | — |
+| `tpcds@1T` plan (best of 4) | 94/94 | 1971.60 | 2139.00 | 1.0849x | 1.2087x | 1.0000x | 1.5000x | 9/94 | 1.1956x | 1.2209x | — |
+| `tpcds@1T` warm-med plan (runs 2–4) | 94/94 | 1995.06 | 2161.60 | 1.0835x | 1.1815x | 1.0503x | 1.2390x | 30/94 | 1.1915x | 1.1929x | — |
+| `tpcds@8T` total (best of 4) | 94/94 | 2819.60 | 2951.30 | 1.0467x | 1.0384x | 1.0081x | 1.1429x | 37/94 | 1.1152x | 1.0468x | 453.8 → 427.2 |
+| `tpcds@8T` exec (best of 4) | 94/94 | 814.20 | 781.20 | 0.9595x | 0.9818x | 0.9776x | 1.0714x | 51/94 | 0.9714x | 0.9862x | — |
+| `tpcds@8T` warm-med exec (runs 2–4) | 94/94 | 837.64 | 801.18 | 0.9565x | 0.9894x | 0.9663x | 1.0694x | 59/94 | 0.9668x | 0.9939x | — |
+| `tpcds@8T` plan (best of 4) | 94/94 | 2004.90 | 2169.80 | 1.0822x | 1.2049x | 1.0000x | 1.3333x | 9/94 | 1.1897x | 1.2168x | — |
+| `tpcds@8T` warm-med plan (runs 2–4) | 94/94 | 2025.49 | 2184.71 | 1.0786x | 1.2061x | 1.0730x | 1.2991x | 21/94 | 1.1847x | 1.2180x | — |
+
+- **1T → 8T scaling (`sql_session`)**: geomean speedup `5.21x → 5.30x` (efficiency `65.1% → 66.3%`),
+  total speedup `4.70x → 4.79x`. Notable `sql_session` deltas: 1T `groupby_high_card_full`
+  `51.93 → 46.91 ms` (`0.903x`), `groupby_high_card_topk` `43.13 → 40.23 ms` (`0.933x`);
+  8T `join_star_4way` `14.19 → 11.95 ms` (`0.842x`), `scan_filter_agg` `1.30 → 1.18 ms` (`0.906x`),
+  `groupby_high_card_full` `10.06 → 10.71 ms` (`1.065x`).
+- **Spill bytes (`ooc_spill`)**: `32M/8M` `368,410,367 → 368,407,242 B` (`351.34 MiB`, `1.00x`);
+  `64M/8M` `368,296,307 → 368,406,026 B` (`351.23 → 351.34 MiB`, `1.00x`).
+- **Memory audit (`ooc_measure`, `after_query`)**: `512M` RSS `138.10 → 137.87 MiB`,
+  `total_peak` `54.28 → 43.98 MiB`, unaccounted `126.37 → 126.13 MiB` (`-0.2 MiB`);
+  `1G` RSS `138.04 → 139.44 MiB`, `total_peak` `54.28 → 43.98 MiB`, unaccounted
+  `126.31 → 127.70 MiB` (`+1.4 MiB`).
+- **`scripts/bench_gate.py` (10% threshold, original run)**: aggregate `rc=1` (11/12 ok,
+  geo `0.9988x`, med `0.9893x`; sole failure `ooc_sql_1g_geomean_ms` `241.11 → 280.25 ms`,
+  resolved as a transient bimodal spike below). Per-query `rc=1` (216/228 ok, geo `0.9869x`,
+  med `0.9824x`; 12 failures: `ooc_sql_1g_join_star_4way`, `tpcds_1t_exec_{q13,q27,q48,q84,q85,q86}`,
+  `tpcds_8t_exec_{q13,q42,q48,q84,q93}`).
+- **`ooc_sql@1G` recheck**: in the original 5-rep run, `join_star_4way` was bimodal in both
+  binaries (base `[436.5, 273.3, 274.5, 272.4, 269.9]`, cand `[464.0, 541.8, 447.9, 286.0, 284.8]`).
+  A quiet paired 7-rep recheck (`--warmup 1 --repeats 7`) gave `groupby_high_card_full`
+  `234.79 → 221.82 ms` (`0.9448x`), `join_star_4way` `274.39 → 279.53 ms` (`1.0187x`,
+  cand `[277.4..285.7]`), `sort_window_topk` `222.50 → 204.37 ms` (`0.9185x`), and geomean
+  `242.92 → 233.14 ms` (`0.9597x`).
+
+### Expression JIT microbenchmark & offline OR-join probe
+
+`tinylamb_expression_jit_benchmark` (`Filter (a>=250&b<200) OR c=42`, flat, pinned to CPU 0,
+3 interleaved runs, median, disjoint ranges, matching checksums `3895800` / `38958000`):
+
+| Rows | `warm_filter_ms` (base → cand) | Ratio | `compile_ms` (base → cand) | Ratio | `bind_ms` (base → cand) | `first_filter_ms` (base → cand) |
+|---:|---|---:|---|---:|---|---|
+| 100,000 | 0.2733 → 0.3044 | 1.114x (+11.4%) | 23.87 → 13.85 | 0.580x (-42.0%) | 24.82 → 14.81 | 0.3039 → 0.3356 |
+| 1,000,000 | 2.7706 → 3.0313 | 1.094x (+9.4%) | 23.84 → 13.78 | 0.578x (-42.2%) | 24.84 → 14.73 | 2.9422 → 3.1966 |
+
+Deterministic offline OR-join probe (`--scale 10`, 200k `lineitem` / 20k `part`, compacted,
+2 warmups, 5 repeats, median; all 4 result digests matched):
+
+| Query | 1T exec ms (base → cand, ratio) | 1T plan ms | 8T exec ms (base → cand, ratio) | 8T plan ms |
+|---|---|---|---|---|
+| `q7_tpch` | 11.269 → 4.094 (`0.363x`, 2.75x faster) | 89.60 → 45.14 | 5.969 → 2.368 (`0.397x`, 2.52x faster) | 98.50 → 44.70 |
+| `q19_tpch` | 15.960 → 54.570 (`3.419x`) | 7.24 → 6.46 | 5.933 → 27.618 (`4.655x`) | 7.22 → 6.53 |
+| `q19_std_no_outer_eq` | 15.714 → 54.514 (`3.469x`) | 7.25 → 6.53 | 5.637 → 27.508 (`4.880x`) | 7.39 → 6.56 |
+| `or_join_mixed_ranges` | 35.690 → 40.709 (`1.141x`) | 5.79 → 4.57 | 10.501 → 19.291 (`1.837x`) | 6.13 → 4.57 |
+
+### Flagged regressions (carried into follow-up)
+
+1. **Disjunctive OR-envelope scan-filter `exec_ms` (`q19`, `or_join_mixed_ranges`, TPC-DS `q13`/`q48`)**:
+   - In `q19_tpch` (scale 10), join work shrank (`actual_build_rows` `20000 → 975`,
+     `actual_probe_rows` `26666 → 1176`, post-join `SelectionStats` `26666 → 1176 → 396`,
+     `granted` `23,040,000 → 1,395,072 B`, `lamb_select_jit_batches` `0 → 532`), and all 5
+     samples are tight (1T `[54.09..54.61]`, 8T `[27.17..28.11]`). However, both scans pay
+     the pushed disjunctive `worker-filter` twice (RPT + join): at 1T, `Stage 0 RptTransferBuild(part, 1 morsel)`
+     `10.90 ms`, `Stage 1 RptTransferBuildBwd(lineitem, 7 morsels)` `15.66 ms`,
+     `Stage 2 HashBuildLeft(part, 1 morsel)` `10.84 ms`, `Stage 3 StreamAggregate` `16.54 ms`
+     (vs base `1.85 / 1.91 / 12.21 ms`). At 8T, `lineitem` scales (`2.42 ms` / `3.18 ms`)
+     while single-morsel `part` stays serialized (`11.17 ms` + `11.13 ms` = `22.30 ms`).
+   - In TPC-DS (`lamb_select_jit_batches=0` on both), `q13` regressed `5.2 → 45.0 ms` (`8.65x`, 1T)
+     and `2.4 → 8.0 ms` (`3.33x`, 8T); `q48` regressed `4.7 → 47.5 ms` (`10.11x`, 1T) and
+     `2.3 → 8.2 ms` (`3.57x`, 8T). Single-run `TPCDS_PROFILE` traces show both the RPT backward
+     scan and `HashBuildLeft` stage jumping (`q13` `Stage 5` `1.7 → 41.4 ms`, `Stage 8`
+     `0.1 → 41.9 ms`, `granted` `278,449,984 → 1,610,910,528 B`; `q48` `Stage 4` `1.4 → 29.5 ms`,
+     `Stage 7` `0.3 → 37.2 ms`, `granted` `275,857,024 → 538,616,192 B`). Cold run-1 `plan_ms`
+     improved (`q13` `502.9 → 340.0 ms`, `q48` `400.2 → 241.2 ms`). Excluding `q13` and `q48`
+     (`+82.6 ms` 1T, `+11.5 ms` 8T), `tpcds` best-of-4 `exec_ms` sum is `972.3 → 945.4 ms`
+     (`0.9723x`) at 1T and `809.5 → 765.0 ms` (`0.9450x`) at 8T.
+   - Smaller `tpcds` `exec_ms` losses (>10%): `q84` (`2.6 → 3.4` 1T, `2.7 → 3.3` 8T),
+     `q86` (`6.0 → 6.8` 1T), `q85` (`4.5 → 5.0` 1T), `q27` (`1.8 → 2.0` 1T),
+     `q93` (`1.1 → 1.7` 8T), `q42` (`0.5 → 0.6` 8T). Top `exec_ms` wins: 1T `q23a`
+     `23.0 → 11.8` (`0.51x`), `q94` `3.0 → 2.1` (`0.70x`), `q16` `3.3 → 2.5` (`0.76x`);
+     8T `q78` `30.5 → 19.9` (`0.65x`), `q94` `2.6 → 1.9` (`0.73x`), `q32` `2.1 → 1.6` (`0.76x`).
+2. **TPC-DS `q4` / `q11` / `q74` warm `plan_ms` (plus `q18`)**: on all warm runs 2–4,
+   the three `year_total` `UNION ALL` CTE queries no longer hit sub-millisecond cached
+   planning: 1T `q4` `0.8 → 127.2 ms` (`159x`; run-1 `352.4 → 288.2`), `q11` `0.5 → 26.0 ms`
+   (`52x`), `q74` `0.5 → 27.1 ms` (`54x`); 8T `q4` `0.8 → 129.1 ms`, `q11` `0.5 → 27.0 ms`,
+   `q74` `0.5 → 28.2 ms` (while 8T `exec_ms` improved on all three: `31.0 → 27.5`,
+   `19.2 → 17.1`, `21.8 → 18.2 ms`). `q18` warm `plan_ms` rose `483.9 → 644.2 ms`
+   (`+160.3 ms`, `1.33x`), offset by `q72` `303.5 → 144.7 ms` (`-158.8 ms`, `0.48x`).
+   Excluding `q4`/`q11`/`q74`, `plan_ms` sum is `1969.8 → 1958.7 ms` (`0.9944x`) at 1T and
+   `2003.1 → 1985.5 ms` (`0.9912x`) at 8T.
+3. **`O3 → O2` JIT tradeoff**: `tinylamb_expression_jit_benchmark` cut `compile_ms` by
+   `42%` at the cost of `+9.4%` (1M) / `+11.4%` (100k) `warm_filter_ms` on the compacting
+   filter kernel.
+
+### LLVM 23.1.6 JIT IR snapshot (`539194fc0` vs `ac5be378`)
+
+Captured via `TINYLAMB_JIT_DUMP_DIR` across `jit_test` + `tinylamb_expression_jit_benchmark`
++ `sql_session` (825 `.pre.ll`/`.ll` pairs at `539194fc0` vs 879 at `ac5be378`; `ac5be378..56b4afab`
+did not touch `expression/jit*` and `jit_test` is byte-identical):
+
+| Metric | `539194fc0` (LLVM 23.1.6, `O3`) | `ac5be378` (LLVM 23.1.6, `O2`) |
+|---|---|---|
+| `tinylamb_batch` modules | 21 | 0 |
+| `inttoptr` (`.pre.ll` / `.ll`) | 794 (613 call, 181 data) / 620 | 0 / 0 |
+| `noalias` (`.pre.ll`: `scalar_stage` / `group_agg` / `probe`) | 682 / 0 / 0 | 2,933 / 67 / 16 |
+| `readonly` (`.pre.ll`: `scalar_stage` / `group_agg` / `probe`) | 2,434 / 54 / 0 | 6,163 / 172 / 74 |
+| `captures(none)` (`.pre.ll`: `scalar_stage` / `group_agg` / `probe`) | 0 / 0 / 0 | 8,929 / 246 / 90 |
+| `llvm.prefetch` (`probe`, `.pre.ll` and `.ll`) | 0 | 20 (4/4 `tinylamb_probe_batch`) |
+| `!prof` (`.pre.ll`: `scalar_stage` / `group_agg` / `probe`) | 0 / 0 / 0 | 1,304 / 31 / 32 |
+| `fast_math_flags` | 0 | 0 |
+| `scalar_stage` vectorized `.ll` (combined) | 8/682 (1.2%), 910 `VectorType` | 199/760 (26.2%), 43,984 `VectorType` |
+| `scalar_stage` vectorized `.ll` (`jit_test` only) | 8/676 (1.2%; `ovf` 2/68, `noovf` 6/608) | 197/754 (26.1%; `ovf` 30/69, `noovf` 167/685) |
+| `scalar_stage` vectorized `.ll` (`sql_session` / `jit_bench`) | 0/5 / 0/1 | 2/5 (5/5 legal, 3/5 cost-model) / 0/1 |
+| `branchless_bc` vectorized `.ll` | 87/92 (94.6%; `ovf` 32/32, `noovf` 55/60) | 87/92 (94.6%; `ovf` 32/32, `noovf` 55/60) |
+
+On the earlier `539194fc0` LLVM 19.1.7 baseline, `branchless_bc` `with.overflow` kernels
+vectorized **0/32** (vs 52/60 without overflow); upgrading to LLVM 23.1.6 vectorized
+**32/32** under both `O2` and `O3` (`llvm.{sadd,smul}.with.overflow.v*`). Note LLVM 23 `O3`
+synthesizes `!prof` in `.ll` even when `.pre.ll` has 0, so `!prof` emission is checked in
+`.pre.ll`.
+
+### Verification snapshot
+
+- **Static lints (`56b4afab`)**: 7/7 exit 0 — `check_layering.py` (13/13),
+  `check_ooc_invariants.py --strict-stale` (10 occurrences / 6 entries),
+  `check_perf_antipatterns.py --strict-stale` (20 / 11, `raw_thread=20`),
+  `check_code_budget.py --strict-stale` (1 frozen file, 17/17 lines),
+  `check_docs_links.py` (322 files, 0 broken), `check_lean_refs.py` (70 checked, 0 errors),
+  `check_tlaplus.py` (16 modules, 92 configs). `scripts/*_test.py` (at `ac5be378`): 117/117 OK.
+- **CTest (`56b4afab`, `-LE scale -j32`, 9 `TINYLAMB_*_REGRESSION_DIR` unset)**:
+  **7,128 passed, 1 skipped (`SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`), 0 failed**
+  out of 7,129 (351.12 s; 3 `scale` tests excluded; 133/133 replay tests passed with 0 skipped).
+  Baseline `539194fc0` (LLVM 19, with replay env vars exported) was 7,040 passed, 1 skipped,
+  10 failed / 7,051.
+- **Offline probe (`56b4afab`)**: OR parity 7/7, `EXPLAIN PIPELINE` 12/12 (+6/6 `sql_session`),
+  `CeFeedbackCache` 10/10 (including post-DML invalidation), `tpcds` 94/94 (0 row diffs vs base,
+  27/94 stage diffs vs base, 0/94 vs `ac5be378`), `scan_filter_agg` `granted=0B`, Cascades
+  `step budget exhausted` warnings `13 → 8`.
+- **LLVM-OFF build (`ac5be378`, `-DTINYLAMB_ENABLE_LLVM_JIT=OFF`)**: 9/9 test binaries passed
+  (1,014 passed, 100 skipped, 0 failed; `TINYLAMB_HAS_LLVM` absent, no `libLLVM` linked).
+- **Fuzzers**:
+  - `ooc_fuzz.py` (`ac5be378`, 8 jobs, `TINYLAMB_MAX_THREADS=4`, 5 min, `--minimize`):
+    exit 0, 0 findings — 97 sessions / 320 s, 29,486 statements, 13,794 checks, 2,718 diff
+    queries (4,277 variants), 456/456 `pure_pipeline_queries`, 392 spilled,
+    `spill_bytes=2,078,953,491` (~1.94 GiB), `max_partition_depth=7`, 1,302 skew fallbacks,
+    7,737 injections, 9,894 evicted pages, 348,543 uncommitted spill evictions, 196 simulated
+    crashes / 148 reopens.
+  - `sql_oracle_fuzzer_libfuzzer` (`ac5be378`, 180 s, UBSan+bounds, seed `20261221`):
+    exit 0, 13 runs / 192 s, `cov=70568`, `ft=156142`, RSS 192 MiB, 0 findings.
+  - `expr_oracle_fuzzer_libfuzzer` (`ac5be378`, 180 s, UBSan+bounds, seed `20261221`):
+    exit 0, 453 runs / 185 s, `cov=36950`, `ft=88395`, RSS 220 MiB, 0 findings.
+  - `rule_fuzzer` (`56b4afab`, 120 s, 4 threads, `TINYLAMB_MAX_THREADS=2`, seed `20261221`):
+    exit 0, 123 s, 227 iterations (NoREC 23, ComplexMemo 28, ComplexSubset 31, ExprRule 24,
+    FullExpr 23, RowNull 29, SqlOracle 24, AMOEBA 22, Griffin 23), 0 failures, 0 leftover DB
+    files in `TINYLAMB_FUZZ_DB_DIR` or `/tmp/rule_fuzz_db_*`.
+
 ## 2026-12-21 — Cascades v2 integration and LambIR existence joins
 
 Thunder, native TPC-H SF1 at `636283c3`, LLVM binary SHA-256 prefix
