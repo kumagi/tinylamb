@@ -1641,10 +1641,14 @@ TEST_F(CascadesRulesCoverageTest,
   multi_plan->Dump(multi_dump, 0);
   const auto multi_rows = ExecutePlan(multi_plan, *context_);
   const std::string dump_str = multi_dump.str();
-  const size_t sc2_join_pos = dump_str.find("Sc2.d1");
-  const size_t sc3_join_pos = dump_str.find("Sc3.e1");
+  const size_t sc2_join_pos = dump_str.find("$sub_0.d1");
+  const size_t sc3_join_pos = dump_str.find("$sub_1.e1");
 
   EXPECT_NE(dump_str.find("ExternalMergeSort"), std::string::npos) << dump_str;
+  EXPECT_NE(dump_str.find("Rename: Sc2 AS $sub_0"), std::string::npos)
+      << dump_str;
+  EXPECT_NE(dump_str.find("Rename: Sc3 AS $sub_1"), std::string::npos)
+      << dump_str;
   EXPECT_TRUE(multi_plan->IsOrderedBy(multi_query.order_expressions_,
                                       multi_query.order_ascending_));
   ASSERT_NE(sc2_join_pos, std::string::npos) << dump_str;
