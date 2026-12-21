@@ -7,8 +7,13 @@ serializes through here; depends only on `common/`.
 
 - `value.{hpp,cpp}` (+ `common/value_type.hpp`, zero-dependency enum header
   moved from `type/` in Wave 10) — `ValueType{kNull/kInt64/kVarChar/kDouble/
-  kDate/kArray/kBytes/kStruct/kNumeric}`, bounded `OwnedValuePayload` / `Value::IsVector()`, type-safe operators, `Serialize` / memcomparable encoding
-  (index-key ordering), `CompareForOrderBy` (the ORDER BY total order).
+  kDate/kArray/kBytes/kStruct/kNumeric/kTimestamp/kDatetime/kTime/kInterval}`
+  (`kMaxValueType = kInterval`, `kValueTypeCount = 13`), inline 16B
+  `TimestampValue` (`date.hpp`) and bounded `OwnedValuePayload` (including
+  `Kind::kInterval = 3` for 24B `IntervalValue`) / `Value::IsVector()`,
+  type-safe operators, `Serialize` / memcomparable encoding (index-key
+  ordering; tags `12/13/14` for `kTimestamp/kDatetime/kTime`, `7` for
+  `kInterval`), `CompareForOrderBy` (the ORDER BY total order).
 - `numeric.{hpp,cpp}` — exact decimal `INT128` numeric representation and arithmetic.
 - `vector.{hpp,cpp}` — vector embedding column (`SplitVectorBlock`, `"VSPL"` v2 container) used by `TlcsFile` and vector search.
 - `collation.{hpp,cpp}` — **the comparison contract for ordering**:

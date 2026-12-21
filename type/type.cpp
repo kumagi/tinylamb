@@ -17,7 +17,13 @@ size_t Type::Size() const {
       return sizeof(int32_t);
     case TypeTag::kBigInt:
     case TypeTag::kDate:
+    case TypeTag::kTime:
       return sizeof(int64_t);
+    case TypeTag::kTimestamp:
+    case TypeTag::kDatetime:
+      return sizeof(int64_t) + sizeof(uint32_t);
+    case TypeTag::kInterval:
+      return 3 * sizeof(int64_t);
     case TypeTag::kDouble:
       return sizeof(double);
     case TypeTag::kVarChar:
@@ -33,7 +39,7 @@ size_t Type::Size() const {
 }
 
 std::string Type::ToString() const {
-  static constexpr std::array<std::pair<TypeTag, const char*>, 22> kNames = {{
+  static constexpr std::array<std::pair<TypeTag, const char*>, 26> kNames = {{
       {TypeTag::kInteger, "INTEGER"},
       {TypeTag::kBigInt, "BIGINT"},
       {TypeTag::kDouble, "DOUBLE"},
@@ -41,6 +47,10 @@ std::string Type::ToString() const {
       {TypeTag::kBytes, "BYTES"},
       {TypeTag::kNumeric, "NUMERIC"},
       {TypeTag::kDate, "DATE"},
+      {TypeTag::kTimestamp, "TIMESTAMP"},
+      {TypeTag::kDatetime, "DATETIME"},
+      {TypeTag::kTime, "TIME"},
+      {TypeTag::kInterval, "INTERVAL"},
       {TypeTag::kArray, "ARRAY"},
       {TypeTag::kBinaryExp, "BINARY_EXP"},
       {TypeTag::kColumnValue, "COLUMN_VALUE"},

@@ -84,7 +84,7 @@ Decoder& Decoder::operator>>(double& d) {
 Decoder& Decoder::operator>>(ValueType& v) {
   uint8_t raw = 0;
   *this >> raw;
-  if (Failed() || raw > static_cast<uint8_t>(ValueType::kNumeric)) {
+  if (Failed() || raw > static_cast<uint8_t>(kMaxValueType)) {
     v = ValueType::kNull;
     Fail();
     return *this;

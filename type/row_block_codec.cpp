@@ -131,8 +131,21 @@ Status EncodeVal(const Value& val, std::string* dst, int depth) {
       break;
     case ValueType::kInt64:
     case ValueType::kDate:
+    case ValueType::kTime:
       AppendPod(val.value.int_value, dst);
       break;
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      AppendPod(val.value.timestamp_value.seconds, dst);
+      AppendPod(val.value.timestamp_value.nanos, dst);
+      break;
+    case ValueType::kInterval: {
+      const IntervalValue& iv = val.AsInterval();
+      AppendPod(iv.months, dst);
+      AppendPod(iv.days, dst);
+      AppendPod(iv.nanos, dst);
+      break;
+    }
     case ValueType::kDouble:
       AppendPod(val.value.double_value, dst);
       break;
@@ -203,6 +216,46 @@ Status DecodeVal(ByteSource<IsStream>* src, int d, DecodeBudget* b,
           return Corrupt("out-of-range DATE");
         }
       }
+      break;
+    }
+    case ValueType::kTime: {
+      int64_t nanos = 0;
+      RETURN_IF_FAIL(src->ReadPod(&nanos));
+      if (coll != 0 || !IsValidTimeNanos(nanos)) {
+        return Corrupt("out-of-range TIME");
+      }
+      out->SetTimeNanos(nanos);
+      break;
+    }
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime: {
+      int64_t seconds = 0;
+      int32_t nanos = 0;
+      RETURN_IF_FAIL(src->ReadPod(&seconds));
+      RETURN_IF_FAIL(src->ReadPod(&nanos));
+      const TimestampValue ts{
+          .seconds = seconds, .nanos = nanos, .reserved = 0};
+      if (coll != 0 || !ts.IsValid()) {
+        return Corrupt(vt == ValueType::kTimestamp ? "out-of-range TIMESTAMP"
+                                                   : "out-of-range DATETIME");
+      }
+      if (vt == ValueType::kTimestamp) {
+        out->SetTimestamp(ts);
+      } else {
+        out->SetDatetime(ts);
+      }
+      break;
+    }
+    case ValueType::kInterval: {
+      if (coll != 0) {
+        return Corrupt("invalid INTERVAL collation tag");
+      }
+      RETURN_IF_FAIL(b->Charge(kHeapOvhd + sizeof(IntervalValue)));
+      IntervalValue iv;
+      RETURN_IF_FAIL(src->ReadPod(&iv.months));
+      RETURN_IF_FAIL(src->ReadPod(&iv.days));
+      RETURN_IF_FAIL(src->ReadPod(&iv.nanos));
+      out->SetIntervalValue(iv);
       break;
     }
     case ValueType::kDouble: {

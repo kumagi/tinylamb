@@ -10,7 +10,7 @@
 
 namespace tinylamb {
 
-// Holds SQL type tags (kInvalid..kArray, kBytes, kNumeric) and expression
+// Holds SQL type tags (kInvalid..kArray, kBytes..kInterval) and expression
 // node kinds (kBinaryExp..kLambdaExp).
 enum class TypeTag : uint8_t {
   kInvalid,
@@ -36,7 +36,13 @@ enum class TypeTag : uint8_t {
   kLambdaExp,
   kBytes,
   kNumeric,
+  kTimestamp,
+  kDatetime,
+  kTime,
+  kInterval,
 };
+
+inline constexpr TypeTag kMaxTypeTag = TypeTag::kInterval;
 
 class Type {
  public:
@@ -58,7 +64,7 @@ class Type {
   friend Decoder& operator>>(Decoder& d, Type& t) {
     uint8_t type_val = 0;
     d >> type_val;
-    if (type_val > static_cast<uint8_t>(TypeTag::kNumeric)) {
+    if (type_val > static_cast<uint8_t>(kMaxTypeTag)) {
       d.Fail();
       t.type_ = TypeTag::kInvalid;
       return d;

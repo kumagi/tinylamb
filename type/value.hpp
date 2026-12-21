@@ -19,12 +19,15 @@
 #include "common/serdes.hpp"
 #include "common/status_or.hpp"
 #include "common/value_type.hpp"
+#include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 
 namespace tinylamb {
 class Encoder;
 class Decoder;
 struct ArrayPayload;
+struct IntervalPayload;
 struct StructPayload;
 struct ValuePayload;
 
@@ -68,6 +71,8 @@ class OwnedValuePayload {
   [[nodiscard]] ArrayPayload* Array() const noexcept;
   void SetStruct(std::unique_ptr<StructPayload> payload) noexcept;
   [[nodiscard]] StructPayload* Struct() const noexcept;
+  void SetInterval(std::unique_ptr<IntervalPayload> payload) noexcept;
+  [[nodiscard]] IntervalPayload* Interval() const noexcept;
   [[nodiscard]] size_t RetainedHeapBytes() const noexcept;
 
  private:
@@ -215,6 +220,15 @@ class Value {
     return ExcShimUnwrap(TryDate(date), "Value::Date");
   }
   [[nodiscard]] static Value DateFromDays(int64_t days);
+  [[nodiscard]] static StatusOr<Value> TryTimestamp(int64_t seconds,
+                                                    int64_t nanos = 0);
+  [[nodiscard]] static Value Timestamp(TimestampValue ts);
+  [[nodiscard]] static StatusOr<Value> TryDatetime(int64_t seconds,
+                                                   int64_t nanos = 0);
+  [[nodiscard]] static Value Datetime(TimestampValue dt);
+  [[nodiscard]] static StatusOr<Value> TryTimeFromNanos(int64_t nanos);
+  [[nodiscard]] static Value TimeFromNanos(int64_t nanos);
+  [[nodiscard]] static Value Interval(const IntervalValue& iv);
   [[nodiscard]] static Value Array(std::vector<Value> elements,
                                    std::string element_sql_type);
   [[nodiscard]] static Value Struct(
@@ -229,6 +243,11 @@ class Value {
   [[nodiscard]] bool IsArray() const { return type == ValueType::kArray; }
   [[nodiscard]] bool IsStruct() const { return type == ValueType::kStruct; }
   [[nodiscard]] bool IsNumeric() const { return type == ValueType::kNumeric; }
+  [[nodiscard]] bool IsTimestamp() const {
+    return type == ValueType::kTimestamp;
+  }
+  [[nodiscard]] bool IsDatetime() const { return type == ValueType::kDatetime; }
+  [[nodiscard]] bool IsTime() const { return type == ValueType::kTime; }
   [[nodiscard]] bool IsBytes() const {
     return type == ValueType::kBytes && collation_ != 5;
   }
@@ -249,7 +268,8 @@ class Value {
 // Keep scalar copy/move straight-line inline; heap paths live out-of-line.
 #define TINYLAMB_VALUE_SCALAR(t)                             \
   ((t) != ValueType::kVarChar && (t) != ValueType::kBytes && \
-   (t) != ValueType::kArray && (t) != ValueType::kStruct)
+   (t) != ValueType::kArray && (t) != ValueType::kStruct &&  \
+   (t) != ValueType::kInterval)
   [[gnu::always_inline]] Value(const Value& o) : value(o.value), type(o.type) {
     if (TINYLAMB_VALUE_SCALAR(type)) [[likely]] {
       collation_ = o.collation_;
@@ -401,7 +421,11 @@ class Value {
         }
         return value.int_value == rhs.value.int_value;
       case ValueType::kDate:
+      case ValueType::kTime:
         return value.int_value == rhs.value.int_value;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        return value.timestamp_value == rhs.value.timestamp_value;
       case ValueType::kDouble: {
         const double l = value.double_value;
         const double r = rhs.value.double_value;
@@ -437,7 +461,11 @@ class Value {
           }
           return value.int_value < rhs.value.int_value;
         case ValueType::kDate:
+        case ValueType::kTime:
           return value.int_value < rhs.value.int_value;
+        case ValueType::kTimestamp:
+        case ValueType::kDatetime:
+          return value.timestamp_value < rhs.value.timestamp_value;
         case ValueType::kDouble:
           return value.double_value < rhs.value.double_value;
         case ValueType::kNumeric:
@@ -524,6 +552,25 @@ class Value {
     }
     return value.numeric_value;
   }
+  [[nodiscard]] TimestampValue AsTimestamp() const {
+    if (type != ValueType::kTimestamp) {
+      ThrowAsTemporal("AsTimestamp called on non-timestamp value");
+    }
+    return value.timestamp_value;
+  }
+  [[nodiscard]] TimestampValue AsDatetime() const {
+    if (type != ValueType::kDatetime) {
+      ThrowAsTemporal("AsDatetime called on non-datetime value");
+    }
+    return value.timestamp_value;
+  }
+  [[nodiscard]] int64_t AsTimeNanos() const {
+    if (type != ValueType::kTime) {
+      ThrowAsTemporal("AsTimeNanos called on non-time value");
+    }
+    return value.int_value;
+  }
+  [[nodiscard]] const IntervalValue& AsInterval() const;
   [[nodiscard]] std::string_view AsStringView() const {
     if (type != ValueType::kVarChar) {
       ThrowAsStringView();
@@ -546,6 +593,7 @@ class Value {
   [[noreturn]] static void ThrowAsDouble();
   [[noreturn]] static void ThrowAsNumeric();
   [[noreturn]] static void ThrowAsStringView();
+  [[noreturn]] static void ThrowAsTemporal(const char* msg);
   friend std::ostream& operator<<(std::ostream& o, const Value& v);
 
   // Total order: NULL < NaN < numbers; cross-type/unordered use type rank.
@@ -568,6 +616,10 @@ class Value {
     ResetScalar(ValueType::kNumeric);
     value.numeric_value = v;
   }
+  void SetTimestamp(TimestampValue ts);
+  void SetDatetime(TimestampValue dt);
+  void SetTimeNanos(int64_t nanos);
+  void SetIntervalValue(const IntervalValue& iv);
   void SetString(std::string&& s) {
     SetTextPayload(ValueType::kVarChar, std::move(s));
   }
@@ -626,7 +678,8 @@ class Value {
     return WithTagIf(ValueType::kInt64, 3);
   }
   [[nodiscard]] bool IsInterval() const {
-    return type == ValueType::kVarChar && collation_ == 4;
+    return type == ValueType::kInterval ||
+           (type == ValueType::kVarChar && collation_ == 4);
   }
   void SetInterval() { SetTagIf(ValueType::kVarChar, 4); }
   [[nodiscard]] Value WithInterval() const {
@@ -780,6 +833,7 @@ class Value {
       std::string_view varchar_value;
       double double_value;
       NumericBits numeric_bits;
+      TimestampValue timestamp_value;
     };
     uint8_t numeric_scale{0};
 
@@ -833,6 +887,8 @@ class Value {
 };
 
 static_assert(std::is_standard_layout_v<Value::ValueStorage>);
+static_assert(sizeof(TimestampValue) ==
+              sizeof(Value::ValueStorage::NumericBits));
 static_assert(sizeof(Value) <= 32,
               "Value must stay <= 32 bytes (two per 64B cache line)");
 

@@ -20,22 +20,35 @@ enum class ValueType : uint8_t {
   kBytes,
   kStruct,
   kNumeric,
+  kTimestamp,
+  kDatetime,
+  kTime,
+  kInterval,
 };
+
+inline constexpr ValueType kMaxValueType = ValueType::kInterval;
+inline constexpr size_t kValueTypeCount =
+    static_cast<size_t>(kMaxValueType) + 1;
+static_assert(static_cast<uint8_t>(ValueType::kTimestamp) == 9);
+static_assert(static_cast<uint8_t>(ValueType::kDatetime) == 10);
+static_assert(static_cast<uint8_t>(ValueType::kTime) == 11);
+static_assert(static_cast<uint8_t>(ValueType::kInterval) == 12);
+static_assert(kValueTypeCount == 13);
 
 // Title-case diagnostic names (distinct from SQL names in Type::ToString).
 inline std::string_view ValueTypeToString(ValueType type) {
-  static constexpr std::array<std::string_view, 9> kNames = {
-      "(null)", "Integer", "Varchar", "Double", "Date",
-      "Array",  "Bytes",   "Struct",  "Numeric"};
+  static constexpr std::array<std::string_view, kValueTypeCount> kNames = {
+      "(null)", "Integer", "Varchar",   "Double",   "Date", "Array",   "Bytes",
+      "Struct", "Numeric", "Timestamp", "Datetime", "Time", "Interval"};
   const auto i = static_cast<size_t>(type);
   return i < kNames.size() ? kNames[i] : "unknown value type";
 }
 
 // SQL type name for a runtime tag; returns "" for tags without a scalar name.
 inline std::string_view ElementSqlTypeName(ValueType type) {
-  static constexpr std::array<std::string_view, 9> kSql = {
-      "", "INT64", "STRING", "FLOAT64", "DATE",
-      "", "BYTES", "STRUCT", "NUMERIC"};
+  static constexpr std::array<std::string_view, kValueTypeCount> kSql = {
+      "",       "INT64",   "STRING",    "FLOAT64",  "DATE", "",        "BYTES",
+      "STRUCT", "NUMERIC", "TIMESTAMP", "DATETIME", "TIME", "INTERVAL"};
   const auto i = static_cast<size_t>(type);
   return i < kSql.size() ? kSql[i] : std::string_view{};
 }
@@ -53,8 +66,8 @@ inline bool DecodeValueTag(uint8_t encoded, ValueType* out_type,
   const auto raw =
       static_cast<uint8_t>((encoded & 0x07U) | ((encoded & 0x40U) >> 3U));
   const auto coll = static_cast<uint8_t>((encoded >> 3U) & 0x07U);
-  if ((encoded & 0x80U) != 0U ||
-      raw > static_cast<uint8_t>(ValueType::kNumeric) || coll > 5) {
+  if ((encoded & 0x80U) != 0U || raw > static_cast<uint8_t>(kMaxValueType) ||
+      coll > 5) {
     return false;
   }
   *out_type = static_cast<ValueType>(raw);

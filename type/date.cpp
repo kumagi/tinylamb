@@ -190,6 +190,77 @@ std::string FormatDateDaysForDisplay(int64_t days) {
   return "DATE(" + std::to_string(days) + ")";
 }
 
+namespace {
+
+// Formats HH:MM:SS with 3/6/9-digit fractional groups matching SQL display.
+std::string FormatTimeOfDay(int64_t sec_of_day, int32_t nanos) {
+  const int hour = static_cast<int>(sec_of_day / 3600);
+  const int minute = static_cast<int>((sec_of_day / 60) % 60);
+  const int second = static_cast<int>(sec_of_day % 60);
+  std::array<char, 32> buf{};
+  int n = std::snprintf(buf.data(), buf.size(), "%02d:%02d:%02d", hour, minute,
+                        second);
+  if (nanos != 0 && n > 0 && static_cast<size_t>(n) < buf.size()) {
+    const int32_t div = nanos % 1'000'000 == 0 ? 1'000'000
+                        : nanos % 1'000 == 0   ? 1'000
+                                               : 1;
+    const int width = div == 1'000'000 ? 3 : (div == 1'000 ? 6 : 9);
+    const int fn =
+        std::snprintf(buf.data() + n, buf.size() - static_cast<size_t>(n),
+                      ".%0*d", width, nanos / div);
+    if (fn > 0) {
+      n += fn;
+    }
+  }
+  return std::string(buf.data(), n > 0 ? static_cast<size_t>(n) : size_t{0});
+}
+
+std::string FormatInstantForDisplay(TimestampValue ts, bool with_utc_suffix) {
+  if (!ts.IsValid()) {
+    return std::string(with_utc_suffix ? "TIMESTAMP(" : "DATETIME(") +
+           std::to_string(ts.seconds) + "," + std::to_string(ts.nanos) + ")";
+  }
+  const auto [days, sec_of_day] = FloorDivMod(ts.seconds, kSecondsPerDay);
+  std::string out = FormatDateDaysForDisplay(days);
+  out.push_back(' ');
+  out += FormatTimeOfDay(sec_of_day, ts.nanos);
+  if (with_utc_suffix) {
+    out += "+00";
+  }
+  return out;
+}
+
+}  // namespace
+
+StatusOr<TimestampValue> TryMakeTimestamp(int64_t seconds, int64_t nanos) {
+  const auto [carry, rem] = FloorDivMod(nanos, kNanosPerSecond);
+  int64_t norm_seconds = 0;
+  if (__builtin_add_overflow(seconds, carry, &norm_seconds) ||
+      norm_seconds < kTimestampMinSeconds ||
+      norm_seconds > kTimestampMaxSeconds) {
+    return DateErr("TIMESTAMP value out of range");
+  }
+  return TimestampValue{.seconds = norm_seconds,
+                        .nanos = static_cast<int32_t>(rem),
+                        .reserved = 0};
+}
+
+std::string FormatTimestampForDisplay(TimestampValue ts) {
+  return FormatInstantForDisplay(ts, true);
+}
+
+std::string FormatDatetimeForDisplay(TimestampValue dt) {
+  return FormatInstantForDisplay(dt, false);
+}
+
+std::string FormatTimeNanosForDisplay(int64_t nanos) {
+  if (!IsValidTimeNanos(nanos)) {
+    return "TIME(" + std::to_string(nanos) + ")";
+  }
+  return FormatTimeOfDay(nanos / kNanosPerSecond,
+                         static_cast<int32_t>(nanos % kNanosPerSecond));
+}
+
 StatusOr<int64_t> TryAddDateIntervalDays(int64_t days, int64_t amount,
                                          std::string_view unit) {
   ASSIGN_OR_RETURN(int64_t, checked, ValidateDateDays(days));

@@ -571,5 +571,73 @@ TEST(RowBlockCodecTest, LargeVarCharAndBytesMoveWithoutRetainedMutableRef) {
   EXPECT_EQ(out[2], b2[1]);
 }
 
+TEST(RowBlockCodecTest, RoundTripsNativeTemporalValuesAndRejectsCorrupt) {
+  constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+  const Value iv = Value::Interval({kI64Min, kI64Max, -42});
+  const std::vector<Row> rows{
+      Row({Value::Timestamp({kTimestampMinSeconds, 0, 0}),
+           Value::Datetime({-1, 999'999'999, 0}), Value::TimeFromNanos(0), iv,
+           Value::Array({Value::TimeFromNanos(kTimeMaxNanos), Value()},
+                        "TIME")}),
+      Row({Value::Timestamp({kTimestampMaxSeconds, 999'999'999, 0}),
+           Value::Datetime({253'402'300'799LL, 123'456'789, 0}),
+           Value::TimeFromNanos(kTimeMaxNanos), Value::Interval({0, 0, 0}),
+           Value::Struct({{"iv", iv}})}),
+  };
+  EXPECT_GE(EstimateValueMemoryBytes(iv),
+            sizeof(Value) + sizeof(IntervalValue));
+
+  std::string encoded;
+  ASSERT_EQ(EncodeRowBlock(rows, &encoded), Status::kSuccess);
+
+  std::vector<Row> decoded;
+  ASSERT_EQ(CursorDecodeAll(encoded, &decoded), Status::kSuccess);
+  ASSERT_EQ(decoded.size(), 2U);
+  EXPECT_EQ(decoded[0], rows[0]);
+  EXPECT_EQ(decoded[1], rows[1]);
+
+  std::string iv_bytes;
+  ASSERT_EQ(EncodeSpillValue(iv, &iv_bytes), Status::kSuccess);
+  std::string_view iv_sv(iv_bytes);
+  const auto oom =
+      DecodeSpillValue(&iv_sv, static_cast<int>(Value::kMaxArrayNestingDepth),
+                       RowDecodeLimits{.max_memory_bytes = sizeof(Value) + 8});
+  EXPECT_EQ(oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+
+  auto expect_corrupt = [](std::string bytes) {
+    std::string_view sv(bytes);
+    const auto r = DecodeSpillValue(&sv);
+    EXPECT_EQ(r.GetStatus().GetCode(), StatusCode::kCorrupt);
+  };
+  for (const Value& v :
+       {Value::Timestamp({0, 0, 0}), Value::Datetime({0, 0, 0}),
+        Value::TimeFromNanos(0), iv}) {
+    std::string b;
+    ASSERT_EQ(EncodeSpillValue(v, &b), Status::kSuccess);
+    expect_corrupt(b.substr(0, b.size() - 1));
+    b[0] = static_cast<char>(EncodeValueTag(v.type, 1));
+    expect_corrupt(b);
+  }
+  {
+    std::string b;
+    ASSERT_EQ(EncodeSpillValue(Value::Timestamp({0, 0, 0}), &b),
+              Status::kSuccess);
+    const int32_t bad_ns = kNanosPerSecond;
+    std::memcpy(b.data() + 1 + sizeof(int64_t), &bad_ns, sizeof(bad_ns));
+    expect_corrupt(b);
+    const int32_t neg_ns = -1;
+    std::memcpy(b.data() + 1 + sizeof(int64_t), &neg_ns, sizeof(neg_ns));
+    expect_corrupt(b);
+  }
+  {
+    std::string b;
+    ASSERT_EQ(EncodeSpillValue(Value::TimeFromNanos(0), &b), Status::kSuccess);
+    const int64_t bad_tm = kTimeMaxNanos + 1;
+    std::memcpy(b.data() + 1, &bad_tm, sizeof(bad_tm));
+    expect_corrupt(b);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

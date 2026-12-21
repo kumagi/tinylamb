@@ -21,9 +21,12 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "column_name.hpp"
+#include "common/decoder.hpp"
+#include "common/encoder.hpp"
 #include "common/log_message.hpp"
 #include "common/test_util.hpp"
 #include "common/value_type.hpp"
@@ -572,6 +575,69 @@ TEST(ColumnTest, RuntimeTypeNamesReadBackToColumns) {
   EXPECT_FALSE(Column::OfRuntimeSqlTypeName("ARRAY<ARRAY<INT64>>").has_value());
   EXPECT_FALSE(Column::OfRuntimeSqlTypeName("ARRAY<INT64").has_value());
   EXPECT_FALSE(Column::OfRuntimeSqlTypeName("INT7").has_value());
+}
+
+TEST(ColumnTest, NativeTemporalColumnsRoundTripAndRejectInvalidMetadata) {
+  const std::vector<std::tuple<ValueType, std::string, Value>> cases = {
+      {ValueType::kTimestamp, "TIMESTAMP", Value::Timestamp({42, 123, 0})},
+      {ValueType::kDatetime, "DATETIME", Value::Datetime({-1, 500'000'000, 0})},
+      {ValueType::kTime, "TIME", Value::TimeFromNanos(3'600'000'000'000LL)},
+      {ValueType::kInterval, "INTERVAL", Value::Interval({1, 2, 3})},
+  };
+
+  for (const auto& [vt, sql_name, def] : cases) {
+    Column col("c", vt);
+    col.SetDefaultValue(def);
+    col.SetNotNull(true);
+    EXPECT_EQ(col.RuntimeSqlTypeName(), sql_name);
+    EXPECT_EQ(col.CastTargetTypeName(), sql_name);
+    EXPECT_FALSE(col.IsInterval());
+    EXPECT_EQ(col.GetTextDomain(), TextDomain::kUnspecified);
+    EXPECT_EQ(col.GetCivilKind(), CivilKind::kNone);
+
+    std::string bytes;
+    Encoder enc(bytes);
+    enc << col;
+    const auto dec = Decode<Column>(bytes);
+    ASSERT_TRUE(dec.HasValue()) << sql_name;
+    EXPECT_EQ(dec.Value(), col);
+    EXPECT_EQ(std::hash<Column>{}(dec.Value()), std::hash<Column>{}(col));
+  }
+
+  Column arr("a", ValueType::kArray);
+  ASSERT_EQ(arr.SetNestedColumns({Column("", ValueType::kTimestamp)}),
+            Status::kSuccess);
+  EXPECT_EQ(arr.RuntimeSqlTypeName(), "ARRAY<TIMESTAMP>");
+  std::string arr_bytes;
+  Encoder arr_enc(arr_bytes);
+  arr_enc << arr;
+  const auto arr_dec = Decode<Column>(arr_bytes);
+  ASSERT_TRUE(arr_dec.HasValue());
+  EXPECT_EQ(arr_dec.Value(), arr);
+
+  auto encode_raw = [](uint8_t raw_type, uint8_t flags, uint8_t attr) {
+    std::string out;
+    Encoder enc(out);
+    enc << ColumnName("c") << raw_type << flags << uint8_t{64} << uint64_t{0}
+        << uint8_t{0} << Column::kUnspecifiedNumericScale << Constraint()
+        << attr;
+    return out;
+  };
+  EXPECT_FALSE(Decode<Column>(encode_raw(13, 0, 0)).HasValue());
+  const auto ts_raw = static_cast<uint8_t>(ValueType::kTimestamp);
+  EXPECT_FALSE(Decode<Column>(encode_raw(ts_raw, 0x01U, 0)).HasValue());
+  EXPECT_FALSE(Decode<Column>(encode_raw(ts_raw, 0x02U, 0)).HasValue());
+  EXPECT_FALSE(Decode<Column>(encode_raw(ts_raw, 0x08U, 0)).HasValue());
+  EXPECT_FALSE(Decode<Column>(encode_raw(ts_raw, 0x10U, 0)).HasValue());
+  EXPECT_FALSE(Decode<Column>(encode_raw(ts_raw, 0, 0x10U)).HasValue());
+  EXPECT_FALSE(Decode<Column>(encode_raw(ts_raw, 0, 0x80U)).HasValue());
+
+  // B.2a keeps OfRuntimeSqlTypeName returning legacy VARCHAR-backed columns
+  // until upper-layer producers/consumers switch over in B.2b/B.2c.
+  const auto legacy_ts = Column::OfRuntimeSqlTypeName("TIMESTAMP");
+  ASSERT_TRUE(legacy_ts.has_value());
+  EXPECT_EQ(legacy_ts->Type(), ValueType::kVarChar);
+  EXPECT_EQ(legacy_ts->GetTextDomain(), TextDomain::kTimestamp);
 }
 
 }  // namespace tinylamb

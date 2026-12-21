@@ -145,6 +145,9 @@ inline bool AssignFixed(Value& dst, VT t, uint64_t bits) {
     if (t == VT::kDate && (v < kDateMinDays || v > kDateMaxDays)) [[unlikely]] {
       return false;
     }
+    if (t == VT::kTime && !IsValidTimeNanos(v)) [[unlikely]] {
+      return false;
+    }
     dst.value.int_value = v;
   }
   dst.type = t;
@@ -155,9 +158,11 @@ inline bool AssignFixed(Value& dst, VT t, uint64_t bits) {
 inline Status DecodeFixed(const char* p, VT t, Value& dst) {
   uint64_t bits = 0;
   DeserializeU64(p, &bits);
-  return AssignFixed(dst, t, bits)
-             ? Status::kSuccess
-             : Corrupt("corrupt date: day count out of range");
+  if (AssignFixed(dst, t, bits)) [[likely]] {
+    return Status::kSuccess;
+  }
+  return Corrupt(t == VT::kTime ? "corrupt time: nanoseconds out of range"
+                                : "corrupt date: day count out of range");
 }
 
 inline Status SkipCell(const char*& src, VT type, Status& err) {
@@ -325,11 +330,23 @@ Status SkipLen16(const char* src, size_t max_len, size_t& off) {
   return Status::kSuccess;
 }
 
+constexpr size_t PeekFixedSerializedSize(VT vt) noexcept {
+  switch (vt) {
+    case VT::kNumeric:
+      return Numeric128::kSerializedSize;
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      return kTimestampSerializedSize;
+    case VT::kInterval:
+      return kIntervalSerializedSize;
+    default:
+      return FixedSerializedSize(vt);
+  }
+}
+
 Status PeekVal(const char* s, size_t max, size_t& off, VT vt, size_t d = 0) {
   RETURN_IF_FAIL(Need(max, off, "row exceeds available bytes"));
-  if (const size_t n = vt == VT::kNumeric ? Numeric128::kSerializedSize
-                                          : FixedSerializedSize(vt);
-      n != 0) {
+  if (const size_t n = PeekFixedSerializedSize(vt); n != 0) {
     RETURN_IF_FAIL(Need(max - off, n, "row exceeds available bytes"));
     off += n;
     return Status::kSuccess;

@@ -2924,4 +2924,482 @@ TEST(ValueTest, ScalarSettersReleaseOwnedPayload) {
   EXPECT_EQ(original.AsStringView(), std::string(256, 'z'));
 }
 
+TEST(ValueTest, NativeTemporalTypesMetadataAndTagEncoding) {
+  static_assert(sizeof(Value) <= 32);
+  static_assert(sizeof(TimestampValue) == 16);
+  EXPECT_EQ(static_cast<uint8_t>(ValueType::kTimestamp), 9U);
+  EXPECT_EQ(static_cast<uint8_t>(ValueType::kDatetime), 10U);
+  EXPECT_EQ(static_cast<uint8_t>(ValueType::kTime), 11U);
+  EXPECT_EQ(static_cast<uint8_t>(ValueType::kInterval), 12U);
+  EXPECT_EQ(kMaxValueType, ValueType::kInterval);
+  EXPECT_EQ(kValueTypeCount, 13U);
+
+  EXPECT_EQ(ValueTypeToString(ValueType::kTimestamp), "Timestamp");
+  EXPECT_EQ(ValueTypeToString(ValueType::kDatetime), "Datetime");
+  EXPECT_EQ(ValueTypeToString(ValueType::kTime), "Time");
+  EXPECT_EQ(ValueTypeToString(ValueType::kInterval), "Interval");
+  EXPECT_EQ(ValueTypeToString(static_cast<ValueType>(13)),
+            "unknown value type");
+  EXPECT_EQ(ElementSqlTypeName(ValueType::kTimestamp), "TIMESTAMP");
+  EXPECT_EQ(ElementSqlTypeName(ValueType::kDatetime), "DATETIME");
+  EXPECT_EQ(ElementSqlTypeName(ValueType::kTime), "TIME");
+  EXPECT_EQ(ElementSqlTypeName(ValueType::kInterval), "INTERVAL");
+  EXPECT_EQ(ElementSqlTypeName(static_cast<ValueType>(13)), "");
+
+  for (uint8_t raw = 0; raw < kValueTypeCount; ++raw) {
+    const auto vt = static_cast<ValueType>(raw);
+    for (uint8_t coll = 0; coll <= 5; ++coll) {
+      const uint8_t enc = EncodeValueTag(vt, coll);
+      ValueType out_vt = ValueType::kNull;
+      uint8_t out_coll = 0xFF;
+      ASSERT_TRUE(DecodeValueTag(enc, &out_vt, &out_coll))
+          << static_cast<int>(raw) << ":" << static_cast<int>(coll);
+      EXPECT_EQ(out_vt, vt);
+      EXPECT_EQ(out_coll, coll);
+    }
+    const std::string byte(1, static_cast<char>(raw));
+    const auto dec = Decode<ValueType>(byte);
+    ASSERT_TRUE(dec.HasValue()) << static_cast<int>(raw);
+    EXPECT_EQ(dec.Value(), vt);
+  }
+
+  ValueType out_vt = ValueType::kNull;
+  uint8_t out_coll = 0;
+  for (uint8_t bad_raw : {uint8_t{13}, uint8_t{14}, uint8_t{15}}) {
+    const uint8_t enc = EncodeValueTag(static_cast<ValueType>(bad_raw), 0);
+    EXPECT_FALSE(DecodeValueTag(enc, &out_vt, &out_coll))
+        << static_cast<int>(bad_raw);
+    EXPECT_FALSE(Decode<ValueType>(std::string(1, static_cast<char>(bad_raw)))
+                     .HasValue());
+  }
+  EXPECT_FALSE(Decode<ValueType>(std::string(1, '\xFF')).HasValue());
+  EXPECT_FALSE(DecodeValueTag(0x80U, &out_vt, &out_coll));
+  EXPECT_FALSE(
+      DecodeValueTag(static_cast<uint8_t>(6U << 3U), &out_vt, &out_coll));
+
+  for (const ValueType vt : {ValueType::kTimestamp, ValueType::kDatetime,
+                             ValueType::kTime, ValueType::kInterval}) {
+    EXPECT_TRUE(Value::IsValidTagForType(vt, 0));
+    for (uint8_t coll = 1; coll <= 6; ++coll) {
+      EXPECT_FALSE(Value::IsValidTagForType(vt, coll));
+    }
+  }
+  Value ts = Value::Timestamp(TimestampValue{.seconds = 1, .nanos = 2});
+  Value iv = Value::Interval(IntervalValue{.months = 1, .days = 2, .nanos = 3});
+  EXPECT_FALSE(ts.SetCollation(1));
+  EXPECT_FALSE(iv.SetCollation(4));
+  EXPECT_EQ(ts.Collation(), 0U);
+  EXPECT_EQ(iv.Collation(), 0U);
+
+  EXPECT_EQ(Type(TypeTag::kTimestamp).Size(), kTimestampSerializedSize);
+  EXPECT_EQ(Type(TypeTag::kDatetime).Size(), kTimestampSerializedSize);
+  EXPECT_EQ(Type(TypeTag::kTime).Size(), sizeof(int64_t));
+  EXPECT_EQ(Type(TypeTag::kInterval).Size(), kIntervalSerializedSize);
+  EXPECT_EQ(Type(TypeTag::kTimestamp).ToString(), "TIMESTAMP");
+  EXPECT_EQ(Type(TypeTag::kDatetime).ToString(), "DATETIME");
+  EXPECT_EQ(Type(TypeTag::kTime).ToString(), "TIME");
+  EXPECT_EQ(Type(TypeTag::kInterval).ToString(), "INTERVAL");
+  for (const TypeTag tag : {TypeTag::kTimestamp, TypeTag::kDatetime,
+                            TypeTag::kTime, TypeTag::kInterval}) {
+    EXPECT_FALSE(Type(tag).IsVariableLength());
+    std::string bytes;
+    Encoder enc(bytes);
+    enc << Type(tag);
+    const auto dec = Decode<Type>(bytes);
+    ASSERT_TRUE(dec.HasValue());
+    EXPECT_EQ(dec.Value().GetType(), tag);
+  }
+}
+
+TEST(ValueTest, NativeTemporalTypesSemanticsDisplayAndOwnership) {
+  constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+
+  const auto norm_pos = Value::TryTimestamp(10, 2'500'000'000LL);
+  const auto norm_neg = Value::TryTimestamp(0, -1);
+  const auto norm_neg2 = Value::TryDatetime(0, -1'500'000'000LL);
+  const auto norm_min_ns = TryMakeTimestamp(0, kI64Min);
+  ASSERT_TRUE(norm_pos.HasValue());
+  ASSERT_TRUE(norm_neg.HasValue());
+  ASSERT_TRUE(norm_neg2.HasValue());
+  ASSERT_TRUE(norm_min_ns.HasValue());
+  EXPECT_EQ(norm_pos.Value().AsTimestamp(),
+            (TimestampValue{.seconds = 12, .nanos = 500'000'000}));
+  EXPECT_EQ(norm_neg.Value().AsTimestamp(),
+            (TimestampValue{.seconds = -1, .nanos = 999'999'999}));
+  EXPECT_EQ(norm_neg2.Value().AsDatetime(),
+            (TimestampValue{.seconds = -2, .nanos = 500'000'000}));
+  EXPECT_TRUE(norm_min_ns.Value().IsValid());
+
+  EXPECT_TRUE(Value::TryTimestamp(kTimestampMinSeconds, 0).HasValue());
+  EXPECT_TRUE(
+      Value::TryTimestamp(kTimestampMaxSeconds, 999'999'999).HasValue());
+  EXPECT_FALSE(Value::TryTimestamp(kTimestampMinSeconds, -1).HasValue());
+  EXPECT_FALSE(
+      Value::TryTimestamp(kTimestampMaxSeconds, kNanosPerSecond).HasValue());
+  EXPECT_FALSE(Value::TryTimestamp(kI64Max, kNanosPerSecond).HasValue());
+  EXPECT_FALSE(Value::TryDatetime(kI64Min, -1).HasValue());
+  EXPECT_TRUE(Value::TryTimeFromNanos(0).HasValue());
+  EXPECT_TRUE(Value::TryTimeFromNanos(kTimeMaxNanos).HasValue());
+  EXPECT_FALSE(Value::TryTimeFromNanos(-1).HasValue());
+  EXPECT_FALSE(Value::TryTimeFromNanos(kTimeMaxNanos + 1).HasValue());
+  EXPECT_FALSE(Value::TryTimeFromNanos(kI64Min).HasValue());
+  EXPECT_FALSE(Value::TryTimeFromNanos(kI64Max).HasValue());
+
+  const Value zero_pad = Value::Timestamp(
+      TimestampValue{.seconds = 0, .nanos = 0, .reserved = 0xDEADBEEFU});
+  EXPECT_EQ(zero_pad.AsTimestamp().reserved, 0U);
+  EXPECT_TRUE(zero_pad.AsTimestamp().IsValid());
+
+  EXPECT_EQ(zero_pad.AsString(), "1970-01-01 00:00:00+00");
+  EXPECT_EQ(Value::Timestamp({-1, 500'000'000, 0}).AsString(),
+            "1969-12-31 23:59:59.500+00");
+  EXPECT_EQ(Value::Timestamp({-1, 123'456'000, 0}).AsString(),
+            "1969-12-31 23:59:59.123456+00");
+  EXPECT_EQ(Value::Timestamp({0, 1, 0}).AsString(),
+            "1970-01-01 00:00:00.000000001+00");
+  EXPECT_EQ(Value::Timestamp({-62'135'596'800LL, 0, 0}).AsString(),
+            "0001-01-01 00:00:00+00");
+  EXPECT_EQ(Value::Timestamp({253'402'300'799LL, 999'999'999, 0}).AsString(),
+            "9999-12-31 23:59:59.999999999+00");
+  EXPECT_EQ(Value::Datetime({0, 250'000'000, 0}).AsString(),
+            "1970-01-01 00:00:00.250");
+  EXPECT_EQ(Value::TimeFromNanos(0).AsString(), "00:00:00");
+  EXPECT_EQ(Value::TimeFromNanos(((3LL * 3600 + 4 * 60 + 5) * kNanosPerSecond) +
+                                 123'456)
+                .AsString(),
+            "03:04:05.000123456");
+  EXPECT_EQ(Value::TimeFromNanos(kTimeMaxNanos).AsString(),
+            "23:59:59.999999999");
+
+  const IntervalValue iv_raw{.months = 14, .days = -3, .nanos = 500'000'000};
+  const Value iv = Value::Interval(iv_raw);
+  EXPECT_TRUE(iv.IsInterval());
+  EXPECT_EQ(iv.type, ValueType::kInterval);
+  EXPECT_EQ(iv.AsInterval(), iv_raw);
+  EXPECT_EQ(iv.AsString(), iv_raw.ToString());
+  EXPECT_GT(iv.owned_data.RetainedHeapBytes(), 0U);
+
+  const Value st = Value::Struct({
+      {"ts", Value::Timestamp({0, 0, 0})},
+      {"dt", Value::Datetime({0, 0, 0})},
+      {"tm", Value::TimeFromNanos(0)},
+      {"iv", Value::Interval({0, 1, 0})},
+  });
+  const std::string one_day = IntervalValue{0, 1, 0}.ToString();
+  EXPECT_EQ(st.AsString(),
+            "{\"ts\":\"1970-01-01 00:00:00+00\","
+            "\"dt\":\"1970-01-01 00:00:00\","
+            "\"tm\":\"00:00:00\","
+            "\"iv\":\"" +
+                one_day + "\"}");
+
+  // Copy/move ownership for kInterval (must not take scalar fast path).
+  Value iv_copy(iv);
+  Value iv_moved(std::move(iv_copy));
+  EXPECT_TRUE(iv_copy.IsNull());  // NOLINT(bugprone-use-after-move)
+  EXPECT_EQ(iv_moved.AsInterval(), iv_raw);
+  Value iv_assigned;
+  iv_assigned = iv;
+  iv_assigned.SetIntervalValue({kI64Min, kI64Max, kI64Min});
+  EXPECT_EQ(iv.AsInterval(), iv_raw);
+  EXPECT_EQ(iv_assigned.AsInterval(),
+            (IntervalValue{kI64Min, kI64Max, kI64Min}));
+  Value iv_move_assigned;
+  iv_move_assigned = std::move(iv_assigned);
+  EXPECT_TRUE(iv_assigned.IsNull());  // NOLINT(bugprone-use-after-move)
+  EXPECT_EQ(iv_move_assigned.AsInterval(),
+            (IntervalValue{kI64Min, kI64Max, kI64Min}));
+  iv_move_assigned.SetTimestamp({1, 2, 0});
+  EXPECT_EQ(iv_move_assigned.owned_data.RetainedHeapBytes(), 0U);
+  iv_moved.SetDatetime({3, 4, 0});
+  EXPECT_EQ(iv_moved.owned_data.RetainedHeapBytes(), 0U);
+  Value iv_clear = iv;
+  iv_clear.SetTimeNanos(5);
+  EXPECT_EQ(iv_clear.owned_data.RetainedHeapBytes(), 0U);
+  EXPECT_EQ(iv.AsInterval(), iv_raw);
+
+  EXPECT_THROW((void)zero_pad.AsDatetime(), std::runtime_error);
+  EXPECT_THROW((void)Value::Datetime({0, 0, 0}).AsTimestamp(),
+               std::runtime_error);
+  EXPECT_THROW((void)zero_pad.AsTimeNanos(), std::runtime_error);
+  EXPECT_THROW((void)zero_pad.AsInterval(), std::runtime_error);
+
+  const std::vector<Value> ordered_ts = {
+      Value::Timestamp({kTimestampMinSeconds, 0, 0}),
+      Value::Timestamp({-2, 999'999'999, 0}),
+      Value::Timestamp({-1, 0, 0}),
+      Value::Timestamp({-1, 1, 0}),
+      Value::Timestamp({0, 0, 0}),
+      Value::Timestamp({0, 1, 0}),
+      Value::Timestamp({kTimestampMaxSeconds, 999'999'999, 0}),
+  };
+  for (size_t i = 0; i < ordered_ts.size(); ++i) {
+    EXPECT_EQ(ordered_ts[i], ordered_ts[i]);
+    EXPECT_TRUE(ordered_ts[i].EqualsSlow(ordered_ts[i]));
+    EXPECT_EQ(
+        std::hash<Value>{}(ordered_ts[i]),
+        std::hash<Value>{}(Value::Timestamp(ordered_ts[i].AsTimestamp())));
+    for (size_t j = i + 1; j < ordered_ts.size(); ++j) {
+      EXPECT_LT(ordered_ts[i], ordered_ts[j]);
+      EXPECT_TRUE(ordered_ts[i].TryLess(ordered_ts[j]).Value());
+      EXPECT_FALSE(ordered_ts[j].TryLess(ordered_ts[i]).Value());
+      EXPECT_LT(CompareForOrderBy(ordered_ts[i], ordered_ts[j]), 0);
+      EXPECT_GT(CompareForOrderBy(ordered_ts[j], ordered_ts[i]), 0);
+    }
+  }
+
+  // Distinct cross-type ranks and no accidental cross-type equality.
+  const std::vector<Value> cross = {
+      Value::Struct({{"a", Value(int64_t{1})}}),
+      Value::Timestamp({0, 0, 0}),
+      Value::Datetime({0, 0, 0}),
+      Value::TimeFromNanos(0),
+      Value::Interval({0, 0, 0}),
+  };
+  for (size_t i = 0; i < cross.size(); ++i) {
+    for (size_t j = i + 1; j < cross.size(); ++j) {
+      EXPECT_NE(cross[i], cross[j]);
+      EXPECT_FALSE(cross[i].TryLess(cross[j]).HasValue());
+      EXPECT_LT(CompareForOrderBy(cross[i], cross[j]), 0);
+      EXPECT_GT(CompareForOrderBy(cross[j], cross[i]), 0);
+    }
+  }
+  EXPECT_NE(Value::Interval({0, 1, 0}), Value("0-0 1 0:0:0").WithInterval());
+}
+
+TEST(ValueTest, NativeTemporalTypesSerdesRowAndMemcomparable) {
+  constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+
+  const std::vector<Value> samples = {
+      Value::Timestamp({kTimestampMinSeconds, 0, 0}),
+      Value::Timestamp({-1, 999'999'999, 0}),
+      Value::Timestamp({kTimestampMaxSeconds, 999'999'999, 0}),
+      Value::Datetime({-62'135'596'800LL, 123'456'789, 0}),
+      Value::Datetime({253'402'300'799LL, 0, 0}),
+      Value::TimeFromNanos(0),
+      Value::TimeFromNanos(kTimeMaxNanos),
+      Value::Interval({kI64Min, 0, kI64Max}),
+      Value::Interval({kI64Max, kI64Min, kI64Min}),
+      Value::Interval({0, 0, 0}),
+  };
+  for (const Value& v : samples) {
+    ASSERT_EQ(v.CheckSerializable(), Status::kSuccess);
+    const size_t want_sz = v.type == ValueType::kTime ? sizeof(int64_t)
+                           : v.type == ValueType::kInterval
+                               ? kIntervalSerializedSize
+                               : kTimestampSerializedSize;
+    ASSERT_EQ(v.Size(), want_sz);
+
+    std::string buf(want_sz, '\0');
+    EXPECT_EQ(v.Serialize(buf.data()), want_sz);
+    Value dec;
+    Status st = Status::kSuccess;
+    EXPECT_EQ(dec.DeserializeInto(buf.data(), v.type, &st), want_sz);
+    EXPECT_EQ(st, Status::kSuccess);
+    EXPECT_EQ(dec, v);
+    EXPECT_EQ(std::hash<Value>{}(dec), std::hash<Value>{}(v));
+    const auto skipped = Value::TrySkipSerialized(buf.data(), v.type);
+    ASSERT_TRUE(skipped.HasValue());
+    EXPECT_EQ(skipped.Value(), want_sz);
+
+    std::stringstream ss;
+    Encoder enc(ss);
+    enc << v;
+    Decoder sdec(ss);
+    Value out;
+    sdec >> out;
+    EXPECT_FALSE(sdec.Failed());
+    EXPECT_EQ(out, v);
+
+    // Non-zero collation tag must fail closed in Decoder.
+    std::string bad_tag = ss.str();
+    bad_tag[0] = static_cast<char>(EncodeValueTag(v.type, 1));
+    EXPECT_FALSE(Decode<Value>(bad_tag).HasValue());
+  }
+
+  // Corrupt raw serialized payloads fail closed.
+  auto expect_bad_raw = [](ValueType vt, const std::string& bytes) {
+    Value out;
+    const auto r = out.TryDeserialize(bytes.data(), vt);
+    EXPECT_FALSE(r.HasValue());
+    EXPECT_EQ(r.GetStatus().GetCode(), StatusCode::kCorrupt);
+    EXPECT_TRUE(out.IsNull());
+  };
+  auto make_ts_bytes = [](int64_t sec, uint32_t ns) {
+    std::string b(kTimestampSerializedSize, '\0');
+    SerializeInteger(b.data(), sec);
+    SerializeU32(b.data() + 8, ns);
+    return b;
+  };
+  for (const ValueType vt : {ValueType::kTimestamp, ValueType::kDatetime}) {
+    expect_bad_raw(vt,
+                   make_ts_bytes(0, static_cast<uint32_t>(kNanosPerSecond)));
+    expect_bad_raw(vt, make_ts_bytes(0, UINT32_MAX));
+    expect_bad_raw(vt, make_ts_bytes(kTimestampMinSeconds - 1, 0));
+    expect_bad_raw(vt, make_ts_bytes(kTimestampMaxSeconds + 1, 0));
+  }
+  for (const int64_t bad_tm : {int64_t{-1}, kTimeMaxNanos + 1}) {
+    std::string b(sizeof(int64_t), '\0');
+    SerializeInteger(b.data(), bad_tm);
+    expect_bad_raw(ValueType::kTime, b);
+  }
+  expect_bad_raw(static_cast<ValueType>(13), std::string(8, '\0'));
+
+  // Row round-trip, bounded peek, projection, sparse, planned, and
+  // TryPeekInteger.
+  const Schema sc(
+      "t",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("arr", ValueType::kArray), Column("tail", ValueType::kInt64)});
+  const Value arr =
+      Value::Array({samples[1], Value(), samples[2]}, "TIMESTAMP");
+  const Row row({samples[1], samples[3], samples[6], samples[7], arr,
+                 Value(int64_t{99})});
+  std::string rbuf(row.Size(), '\0');
+  ASSERT_EQ(row.Serialize(rbuf.data()), rbuf.size());
+  EXPECT_EQ(Row::PeekSerializedSize(rbuf.data(), rbuf.size(), sc), rbuf.size());
+  EXPECT_THROW((void)Row::PeekSerializedSize(rbuf.data(), rbuf.size() - 1, sc),
+               std::runtime_error);
+  Row rdec;
+  EXPECT_EQ(rdec.DeserializeBounded(rbuf.data(), rbuf.size(), sc), rbuf.size());
+  EXPECT_EQ(rdec, row);
+  Row rproj;
+  ASSERT_TRUE(
+      rproj.TryDeserializeProjected(rbuf.data(), sc, {1, 3, 5}).HasValue());
+  EXPECT_EQ(rproj, Row({samples[3], samples[7], Value(int64_t{99})}));
+  const auto plan = RowDecodePlan::Build(sc, {0, 2, 3, 5});
+  ASSERT_TRUE(plan.HasValue());
+  Row rplan;
+  ASSERT_TRUE(
+      rplan.TryDeserializePlanned(rbuf.data(), plan.Value()).HasValue());
+  EXPECT_EQ(rplan,
+            Row({samples[1], samples[6], samples[7], Value(int64_t{99})}));
+  const auto peeked = Row::TryPeekInteger(rbuf.data(), sc, 5);
+  ASSERT_TRUE(peeked.HasValue());
+  EXPECT_EQ(peeked.Value(), std::optional<int64_t>(99));
+
+  // 4-column all-fixed kTime row exercises DecodeFixedPlanned (incl. AVX2).
+  const Schema tm_sc(
+      "tm", {Column("t0", ValueType::kTime), Column("t1", ValueType::kTime),
+             Column("t2", ValueType::kTime), Column("t3", ValueType::kTime)});
+  EXPECT_TRUE(tm_sc.AllFixedWidthCells());
+  const Row tm_row({Value::TimeFromNanos(0), Value::TimeFromNanos(1),
+                    Value::TimeFromNanos(kNanosPerSecond),
+                    Value::TimeFromNanos(kTimeMaxNanos)});
+  std::string tm_buf(tm_row.Size(), '\0');
+  ASSERT_EQ(tm_row.Serialize(tm_buf.data()), tm_buf.size());
+  const auto tm_plan = RowDecodePlan::Build(tm_sc, {0, 1, 2, 3});
+  ASSERT_TRUE(tm_plan.HasValue());
+  EXPECT_TRUE(tm_plan.Value().all_fixed);
+  Row tm_dec;
+  ASSERT_TRUE(
+      tm_dec.TryDeserializePlanned(tm_buf.data(), tm_plan.Value()).HasValue());
+  EXPECT_EQ(tm_dec, tm_row);
+  SerializeInteger(tm_buf.data() + sizeof(slot_t) + (2 * sizeof(int64_t)),
+                   kTimeMaxNanos + 1);
+  EXPECT_EQ(tm_dec.TryDeserializePlanned(tm_buf.data(), tm_plan.Value())
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kCorrupt);
+
+  // Memcomparable tags, lengths, byte-order monotonicity, and round-trip.
+  auto check_memcmp_series = [](const std::vector<Value>& ordered,
+                                uint8_t want_tag, size_t want_len,
+                                bool expect_native_decode) {
+    std::vector<std::string> keys;
+    for (const Value& v : ordered) {
+      const auto enc = v.TryEncodeMemcomparableFormat();
+      ASSERT_TRUE(enc.HasValue()) << enc.GetStatus();
+      ASSERT_EQ(enc.Value().size(), want_len);
+      EXPECT_EQ(static_cast<uint8_t>(enc.Value()[0]), want_tag);
+      std::string direct(want_len, '\0');
+      EXPECT_EQ(v.EncodeMemcomparableFormatTo(direct.data()), want_len);
+      EXPECT_EQ(direct, enc.Value());
+      if (expect_native_decode) {
+        Value back;
+        const auto n = back.TryDecodeMemcomparableFormat(enc.Value());
+        ASSERT_TRUE(n.HasValue()) << n.GetStatus();
+        EXPECT_EQ(n.Value(), want_len);
+        EXPECT_EQ(back, v);
+      }
+      // Truncation fails closed.
+      Value trunc;
+      EXPECT_FALSE(
+          trunc
+              .TryDecodeMemcomparableFormat(
+                  std::string_view(enc.Value()).substr(0, want_len - 1))
+              .HasValue());
+      keys.push_back(enc.Value());
+    }
+    for (size_t i = 1; i < keys.size(); ++i) {
+      EXPECT_LT(keys[i - 1], keys[i]) << i;
+    }
+  };
+  check_memcmp_series(
+      {Value::Timestamp({kTimestampMinSeconds, 0, 0}),
+       Value::Timestamp({-2, 999'999'999, 0}), Value::Timestamp({-1, 0, 0}),
+       Value::Timestamp({-1, 999'999'999, 0}), Value::Timestamp({0, 0, 0}),
+       Value::Timestamp({0, 1, 0}),
+       Value::Timestamp({kTimestampMaxSeconds, 999'999'999, 0})},
+      12U, 13U, true);
+  check_memcmp_series(
+      {Value::Datetime({-1, 0, 0}), Value::Datetime({-1, 500'000'000, 0}),
+       Value::Datetime({0, 0, 0}), Value::Datetime({86400, 1, 0})},
+      13U, 13U, true);
+  check_memcmp_series({Value::TimeFromNanos(0), Value::TimeFromNanos(1),
+                       Value::TimeFromNanos(kNanosPerSecond),
+                       Value::TimeFromNanos(kTimeMaxNanos)},
+                      14U, 9U, true);
+  check_memcmp_series({Value::Interval({kI64Min, kI64Min, kI64Min}),
+                       Value::Interval({-1, 100, 0}),
+                       Value::Interval({0, -1, 0}), Value::Interval({0, 0, -1}),
+                       Value::Interval({0, 0, 0}), Value::Interval({0, 0, 1}),
+                       Value::Interval({kI64Max, kI64Max, kI64Max})},
+                      7U, 25U, false);
+
+  // Native kInterval encodes identically to legacy tagged-VARCHAR INTERVAL.
+  const Value legacy_iv = Value("1-2 3 4:5:6.000000007").WithInterval();
+  const auto parsed_iv = IntervalValue::TryParse("1-2 3 4:5:6.000000007");
+  ASSERT_TRUE(parsed_iv.HasValue());
+  const std::string native_key =
+      Value::Interval(parsed_iv.Value()).EncodeMemcomparableFormat();
+  EXPECT_EQ(native_key, legacy_iv.EncodeMemcomparableFormat());
+  Value decoded_iv;
+  ASSERT_TRUE(decoded_iv.TryDecodeMemcomparableFormat(native_key).HasValue());
+  EXPECT_TRUE(decoded_iv.IsInterval());
+  EXPECT_EQ(decoded_iv.type, ValueType::kVarChar);
+  EXPECT_EQ(IntervalValue::Parse(decoded_iv.AsStringView()), parsed_iv.Value());
+
+  // Out-of-range memcomparable payloads fail closed.
+  for (uint8_t tag : {uint8_t{12}, uint8_t{13}}) {
+    std::string bad(13, '\0');
+    bad[0] = static_cast<char>(tag);
+    bad[1] = static_cast<char>(0x80);  // seconds = 0
+    const uint32_t bad_ns = htobe32(static_cast<uint32_t>(kNanosPerSecond));
+    std::memcpy(bad.data() + 9, &bad_ns, sizeof(bad_ns));
+    Value out;
+    EXPECT_EQ(out.TryDecodeMemcomparableFormat(bad).GetStatus().GetCode(),
+              StatusCode::kCorrupt);
+    bad[1] = 0;  // seconds = INT64_MIN
+    std::memset(bad.data() + 9, 0, 4);
+    EXPECT_EQ(out.TryDecodeMemcomparableFormat(bad).GetStatus().GetCode(),
+              StatusCode::kCorrupt);
+  }
+  {
+    std::string bad(9, '\0');
+    EncodeMemcomparableFormatIntegerTo(bad.data(), -1);
+    bad[0] = static_cast<char>(14);
+    Value out;
+    EXPECT_EQ(out.TryDecodeMemcomparableFormat(bad).GetStatus().GetCode(),
+              StatusCode::kCorrupt);
+    EncodeMemcomparableFormatIntegerTo(bad.data(), kTimeMaxNanos + 1);
+    bad[0] = static_cast<char>(14);
+    EXPECT_EQ(out.TryDecodeMemcomparableFormat(bad).GetStatus().GetCode(),
+              StatusCode::kCorrupt);
+  }
+}
+
 }  // namespace tinylamb

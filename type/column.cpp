@@ -159,6 +159,14 @@ std::string Column::RuntimeSqlTypeName() const {
       return "BYTES";
     case VT::kDate:
       return "DATE";
+    case VT::kTimestamp:
+      return "TIMESTAMP";
+    case VT::kDatetime:
+      return "DATETIME";
+    case VT::kTime:
+      return "TIME";
+    case VT::kInterval:
+      return "INTERVAL";
     case VT::kArray:
       return "ARRAY<" +
              (HasNestedType() ? NestedColumns()[0].RuntimeSqlTypeName()
@@ -293,6 +301,9 @@ class RuntimeTypeReader {
       c.SetDeclaredNumericKind(w == "NUMERIC" ? NK::kNumeric : NK::kBigNumeric);
     } else if (w == "STRING" || w == "TIMESTAMP" || w == "DATETIME" ||
                w == "TIME" || w == "INTERVAL") {
+      // B.2a keeps legacy VARCHAR+tag mapping so CTAS/nested-type callers do
+      // not emit native temporal ValueTypes before B.2b consumers land; flip to
+      // kTimestamp/kDatetime/kTime/kInterval with B.2b/B.2c.
       c.SetType(VT::kVarChar);
       c.SetInterval(w == "INTERVAL");
       c.SetTextDomain(w == "TIMESTAMP" ? TextDomain::kTimestamp
@@ -348,6 +359,10 @@ std::string Column::CastTargetTypeName() const {
       return FormatSizedType(IsVector() ? "VECTOR" : "BYTES", max_length_);
     case VT::kDate:
       return "DATE";
+    case VT::kTimestamp:
+    case VT::kDatetime:
+    case VT::kTime:
+    case VT::kInterval:
     case VT::kArray:
     case VT::kStruct:
       return RuntimeSqlTypeName();
@@ -626,7 +641,7 @@ Decoder& DecodeColumnAt(Decoder& e, Column& c, size_t depth) {
              is_bytes = c.type_ == VT::kBytes, is_num = c.type_ == VT::kNumeric,
              plain_var = is_var && !c.interval_;
   bool valid =
-      raw_type <= static_cast<uint8_t>(VT::kNumeric) &&
+      raw_type <= static_cast<uint8_t>(kMaxValueType) &&
       (!c.unsigned_ || is_int) && (!c.interval_ || is_var) && td <= 2 &&
       c.collation_ <= 2 && (plain_var || (td == 0 && c.collation_ == 0)) &&
       (c.numeric_kind_ == NK::kNone || c.type_ == VT::kDouble || is_num) &&

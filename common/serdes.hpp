@@ -136,6 +136,7 @@ constexpr size_t FixedSerializedSize(ValueType type) {
   switch (type) {
     case ValueType::kInt64:
     case ValueType::kDate:
+    case ValueType::kTime:
     case ValueType::kDouble:
       return sizeof(int64_t);
     default:

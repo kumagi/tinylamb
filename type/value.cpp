@@ -41,7 +41,12 @@
 namespace tinylamb {
 
 struct ValuePayload {
-  enum class Kind : uint8_t { kString = 0, kArray = 1, kStruct = 2 };
+  enum class Kind : uint8_t {
+    kString = 0,
+    kArray = 1,
+    kStruct = 2,
+    kInterval = 3
+  };
   explicit ValuePayload(Kind k) : kind(k) {}
   std::atomic<size_t> references{1};
   Kind kind;
@@ -70,6 +75,12 @@ struct StructPayload : ValuePayload {
   std::vector<std::pair<std::string, Value>> fields;
 };
 
+struct IntervalPayload : ValuePayload {
+  explicit IntervalPayload(const IntervalValue& iv)
+      : ValuePayload(Kind::kInterval), interval(iv) {}
+  IntervalValue interval;
+};
+
 namespace {
 
 using SC = StatusCode;
@@ -95,6 +106,10 @@ void DeletePayload(ValuePayload* p) noexcept {
       return;
     case ValuePayload::Kind::kStruct:
       std::unique_ptr<StructPayload>(static_cast<StructPayload*>(p)).reset();
+      return;
+    case ValuePayload::Kind::kInterval:
+      std::unique_ptr<IntervalPayload>(static_cast<IntervalPayload*>(p))
+          .reset();
       return;
   }
 }
@@ -178,6 +193,7 @@ int Cmp3(T a, T b) noexcept {
 
 const std::vector<Value> kEmptyArrayElements{};
 const std::vector<std::pair<std::string, Value>> kEmptyStructFields{};
+constexpr IntervalValue kZeroInterval{};
 
 enum AggFlag : uint8_t { kStat = 1, kTwoIn = 2, kSketch = 4 };
 struct AggMeta {
@@ -326,7 +342,7 @@ size_t WalkSerializedValue(const char* src, VT as_type, Value* dst,
     return 0;
   };
   if constexpr (Construct) {
-    if (static_cast<uint8_t>(as_type) > static_cast<uint8_t>(VT::kNumeric)) {
+    if (static_cast<uint8_t>(as_type) > static_cast<uint8_t>(kMaxValueType)) {
       return fail(Corrupt("corrupt value type tag"));
     }
     dst->type = as_type;
@@ -354,6 +370,56 @@ size_t WalkSerializedValue(const char* src, VT as_type, Value* dst,
       }
       dst->value.int_value = days;
       return n;
+    }
+    case VT::kTime: {
+      if constexpr (!Construct) {
+        return sizeof(int64_t);
+      }
+      int64_t nanos = 0;
+      const size_t n = DeserializeInteger(src, &nanos);
+      if (!IsValidTimeNanos(nanos)) {
+        return fail(Corrupt("corrupt time: nanoseconds out of range"));
+      }
+      dst->value.int_value = nanos;
+      return n;
+    }
+    case VT::kTimestamp:
+    case VT::kDatetime: {
+      if constexpr (!Construct) {
+        return kTimestampSerializedSize;
+      }
+      int64_t seconds = 0;
+      uint32_t raw_nanos = 0;
+      const size_t n1 = DeserializeInteger(src, &seconds);
+      const size_t n2 = DeserializeU32(src + n1, &raw_nanos);
+      if (raw_nanos >= static_cast<uint32_t>(kNanosPerSecond)) {
+        return fail(
+            Corrupt(as_type == VT::kTimestamp
+                        ? "corrupt timestamp: nanoseconds out of range"
+                        : "corrupt datetime: nanoseconds out of range"));
+      }
+      const TimestampValue ts{.seconds = seconds,
+                              .nanos = static_cast<int32_t>(raw_nanos),
+                              .reserved = 0};
+      if (!ts.IsValid()) {
+        return fail(Corrupt(as_type == VT::kTimestamp
+                                ? "corrupt timestamp: seconds out of range"
+                                : "corrupt datetime: seconds out of range"));
+      }
+      dst->value.timestamp_value = ts;
+      return n1 + n2;
+    }
+    case VT::kInterval: {
+      if constexpr (!Construct) {
+        return kIntervalSerializedSize;
+      }
+      IntervalValue iv;
+      const char* cur = src;
+      cur += DeserializeInteger(cur, &iv.months);
+      cur += DeserializeInteger(cur, &iv.days);
+      cur += DeserializeInteger(cur, &iv.nanos);
+      dst->owned_data.SetInterval(std::make_unique<IntervalPayload>(iv));
+      return static_cast<size_t>(cur - src);
     }
     case VT::kDouble:
       return Construct ? DeserializeDouble(src, &dst->value.double_value)
@@ -464,6 +530,9 @@ void AppendStructFieldJson(std::string& out, const Value& field) {
   } else if (field.type == VT::kDate) {
     json_text::AppendJsonString(
         out, FormatDateDaysForDisplay(field.value.int_value));
+  } else if (field.type == VT::kTimestamp || field.type == VT::kDatetime ||
+             field.type == VT::kTime || field.type == VT::kInterval) {
+    json_text::AppendJsonString(out, field.AsString());
   } else if (field.type == VT::kBytes) {
     if (field.IsVector()) {
       if (auto fmt = FormatVectorText(field.AsBytesView()); fmt.HasValue()) {
@@ -706,6 +775,9 @@ constexpr uint8_t kMemcomparableBytes = 8;
 constexpr uint8_t kMemcomparableVector = 9;
 constexpr uint8_t kMemcomparableStruct = 10;
 constexpr uint8_t kMemcomparableNumeric = 11;
+constexpr uint8_t kMemcomparableTimestamp = 12;
+constexpr uint8_t kMemcomparableDatetime = 13;
+constexpr uint8_t kMemcomparableTime = 14;
 
 template <typename UInt>
 UInt BswapBe(UInt v) noexcept {
@@ -791,6 +863,33 @@ Status AppendMemcomparable(const Value& v, std::string* out) {
                      : 9);
       const size_t off = out->size();
       out->resize(off + n);
+      std::ignore = v.EncodeMemcomparableFormatTo(out->data() + off);
+      return Status::kSuccess;
+    }
+    case VT::kTime: {
+      if (!IsValidTimeNanos(v.value.int_value)) {
+        return Corrupt("corrupt time: nanoseconds out of range");
+      }
+      const size_t off = out->size();
+      out->resize(off + 1 + sizeof(int64_t));
+      std::ignore = v.EncodeMemcomparableFormatTo(out->data() + off);
+      return Status::kSuccess;
+    }
+    case VT::kTimestamp:
+    case VT::kDatetime: {
+      if (!v.value.timestamp_value.IsValid()) {
+        return Corrupt(v.type == VT::kTimestamp
+                           ? "corrupt timestamp: value out of range"
+                           : "corrupt datetime: value out of range");
+      }
+      const size_t off = out->size();
+      out->resize(off + 1 + kTimestampSerializedSize);
+      std::ignore = v.EncodeMemcomparableFormatTo(out->data() + off);
+      return Status::kSuccess;
+    }
+    case VT::kInterval: {
+      const size_t off = out->size();
+      out->resize(off + 1 + kIntervalSerializedSize);
       std::ignore = v.EncodeMemcomparableFormatTo(out->data() + off);
       return Status::kSuccess;
     }
@@ -965,6 +1064,48 @@ StatusOr<size_t> DecodeMemcomparableValue(SV src, Value* out, size_t depth) {
       out->value.int_value = val;
       return 1 + sizeof(int64_t);
     }
+    case kMemcomparableTime: {
+      uint64_t raw = 0;
+      if (!ReadBe(cursor, end, &raw)) {
+        return Corrupt("corrupt memcomparable time: truncated");
+      }
+      const auto nanos = static_cast<int64_t>(raw ^ (uint64_t{1} << 63));
+      if (!IsValidTimeNanos(nanos)) {
+        return Corrupt("corrupt memcomparable time: nanoseconds out of range");
+      }
+      out->SetTimeNanos(nanos);
+      return 1 + sizeof(int64_t);
+    }
+    case kMemcomparableTimestamp:
+    case kMemcomparableDatetime: {
+      const bool is_ts = prefix == kMemcomparableTimestamp;
+      uint64_t raw_sec = 0;
+      uint32_t raw_ns = 0;
+      if (!ReadBe(cursor, end, &raw_sec) || !ReadBe(cursor, end, &raw_ns)) {
+        return Corrupt(is_ts ? "corrupt memcomparable timestamp: truncated"
+                             : "corrupt memcomparable datetime: truncated");
+      }
+      if (raw_ns >= static_cast<uint32_t>(kNanosPerSecond)) {
+        return Corrupt(
+            is_ts ? "corrupt memcomparable timestamp: nanoseconds out of range"
+                  : "corrupt memcomparable datetime: nanoseconds out of range");
+      }
+      const TimestampValue ts{
+          .seconds = static_cast<int64_t>(raw_sec ^ (uint64_t{1} << 63)),
+          .nanos = static_cast<int32_t>(raw_ns),
+          .reserved = 0};
+      if (!ts.IsValid()) {
+        return Corrupt(
+            is_ts ? "corrupt memcomparable timestamp: seconds out of range"
+                  : "corrupt memcomparable datetime: seconds out of range");
+      }
+      if (is_ts) {
+        out->SetTimestamp(ts);
+      } else {
+        out->SetDatetime(ts);
+      }
+      return 1 + kTimestampSerializedSize;
+    }
     case kMemcomparableInterval: {
       IntervalValue iv;
       for (int64_t* part : {&iv.months, &iv.days, &iv.nanos}) {
@@ -974,6 +1115,8 @@ StatusOr<size_t> DecodeMemcomparableValue(SV src, Value* out, size_t depth) {
         }
         *part = static_cast<int64_t>(raw ^ (uint64_t{1} << 63));
       }
+      // B.2a keeps legacy tagged-VARCHAR decode so existing INTERVAL index
+      // scans stay compatible; flip to Value::Interval(iv) with B.2b/B.2c.
       ASSIGN_OR_RETURN(std::string, text, iv.TryToString());
       *out = Value(std::move(text)).WithInterval();
       return static_cast<size_t>(cursor - src.data());
@@ -1217,6 +1360,9 @@ size_t OwnedValuePayload::RetainedHeapBytes() const noexcept {
     }
     return n;
   }
+  if (Interval() != nullptr) {
+    return kOverhead + sizeof(IntervalValue);
+  }
   return 0;
 }
 
@@ -1306,6 +1452,14 @@ void OwnedValuePayload::SetStruct(
 StructPayload* OwnedValuePayload::Struct() const noexcept {
   return AsPayload<StructPayload, ValuePayload::Kind::kStruct>(payload_);
 }
+void OwnedValuePayload::SetInterval(
+    std::unique_ptr<IntervalPayload> payload) noexcept {
+  clear();
+  payload_ = payload.release();
+}
+IntervalPayload* OwnedValuePayload::Interval() const noexcept {
+  return AsPayload<IntervalPayload, ValuePayload::Kind::kInterval>(payload_);
+}
 uint64_t OwnedValuePayload::StringHash(SV text) const {
   auto* owned = AsStr(payload_);
   if (owned == nullptr || owned->text.data() != text.data() ||
@@ -1394,6 +1548,72 @@ Value Value::DateFromDays(int64_t days) {
 int64_t Value::DateDays() const {
   CHECK_MSG(type == VT::kDate, "DATE value required");
   return value.int_value;
+}
+StatusOr<Value> Value::TryTimestamp(int64_t seconds, int64_t nanos) {
+  ASSIGN_OR_RETURN(TimestampValue, ts, TryMakeTimestamp(seconds, nanos));
+  return Timestamp(ts);
+}
+Value Value::Timestamp(TimestampValue ts) {
+  Value r;
+  r.SetTimestamp(ts);
+  return r;
+}
+StatusOr<Value> Value::TryDatetime(int64_t seconds, int64_t nanos) {
+  auto dt = TryMakeTimestamp(seconds, nanos);
+  if (!dt.HasValue()) {
+    return InvalidArg("DATETIME value out of range");
+  }
+  return Datetime(dt.Value());
+}
+Value Value::Datetime(TimestampValue dt) {
+  Value r;
+  r.SetDatetime(dt);
+  return r;
+}
+StatusOr<Value> Value::TryTimeFromNanos(int64_t nanos) {
+  if (!IsValidTimeNanos(nanos)) {
+    return InvalidArg("TIME value out of range");
+  }
+  return TimeFromNanos(nanos);
+}
+Value Value::TimeFromNanos(int64_t nanos) {
+  Value r;
+  r.SetTimeNanos(nanos);
+  return r;
+}
+Value Value::Interval(const IntervalValue& iv) {
+  Value r;
+  r.SetIntervalValue(iv);
+  return r;
+}
+void Value::SetTimestamp(TimestampValue ts) {
+  ts.reserved = 0;
+  CHECK_MSG(ts.IsValid(), "TIMESTAMP value out of range");
+  ResetScalar(VT::kTimestamp);
+  value.timestamp_value = ts;
+}
+void Value::SetDatetime(TimestampValue dt) {
+  dt.reserved = 0;
+  CHECK_MSG(dt.IsValid(), "DATETIME value out of range");
+  ResetScalar(VT::kDatetime);
+  value.timestamp_value = dt;
+}
+void Value::SetTimeNanos(int64_t nanos) {
+  CHECK_MSG(IsValidTimeNanos(nanos), "TIME value out of range");
+  ResetScalar(VT::kTime);
+  value.int_value = nanos;
+}
+void Value::SetIntervalValue(const IntervalValue& iv) {
+  owned_data.SetInterval(std::make_unique<IntervalPayload>(iv));
+  type = VT::kInterval;
+  collation_ = 0;
+}
+const IntervalValue& Value::AsInterval() const {
+  if (type != VT::kInterval) {
+    ThrowAsTemporal("AsInterval called on non-interval value");
+  }
+  const IntervalPayload* p = owned_data.Interval();
+  return p != nullptr ? p->interval : kZeroInterval;
 }
 Value Value::Array(std::vector<Value> elements, std::string element_sql_type) {
   Value r;
@@ -1490,7 +1710,13 @@ size_t Value::Size() const {
       return 1;
     case VT::kInt64:
     case VT::kDate:
+    case VT::kTime:
       return sizeof(int64_t);
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      return kTimestampSerializedSize;
+    case VT::kInterval:
+      return kIntervalSerializedSize;
     case VT::kVarChar:
     case VT::kBytes:
       return SerializeSize(value.varchar_value);
@@ -1540,7 +1766,19 @@ Status Value::CheckSerializableWithDepth(size_t depth) const {
     case VT::kDate:
     case VT::kDouble:
     case VT::kNumeric:
+    case VT::kInterval:
       return Status::kSuccess;
+    case VT::kTime:
+      return IsValidTimeNanos(value.int_value)
+                 ? Status::kSuccess
+                 : Corrupt("corrupt time: nanoseconds out of range");
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      return value.timestamp_value.IsValid()
+                 ? Status::kSuccess
+                 : Corrupt(type == VT::kTimestamp
+                               ? "corrupt timestamp: value out of range"
+                               : "corrupt datetime: value out of range");
     case VT::kVarChar:
     case VT::kBytes:
       return value.varchar_value.size() > kMaxBinStrLen
@@ -1578,7 +1816,22 @@ size_t Value::Serialize(char* dst) const {
       return SerializeNull(dst);
     case VT::kInt64:
     case VT::kDate:
+    case VT::kTime:
       return SerializeInteger(dst, value.int_value);
+    case VT::kTimestamp:
+    case VT::kDatetime: {
+      const size_t n = SerializeInteger(dst, value.timestamp_value.seconds);
+      return n + SerializeU32(dst + n, static_cast<uint32_t>(
+                                           value.timestamp_value.nanos));
+    }
+    case VT::kInterval: {
+      const IntervalValue& iv = AsInterval();
+      char* cursor = dst;
+      cursor += SerializeInteger(cursor, iv.months);
+      cursor += SerializeInteger(cursor, iv.days);
+      cursor += SerializeInteger(cursor, iv.nanos);
+      return static_cast<size_t>(cursor - dst);
+    }
     case VT::kVarChar:
     case VT::kBytes:
       return SerializeStringView(dst, value.varchar_value);
@@ -1654,6 +1907,20 @@ std::string Value::AsString() const {
                  : std::to_string(value.int_value);
     case VT::kDate:
       return FormatDateDaysForDisplay(value.int_value);
+    case VT::kTimestamp:
+      return FormatTimestampForDisplay(value.timestamp_value);
+    case VT::kDatetime:
+      return FormatDatetimeForDisplay(value.timestamp_value);
+    case VT::kTime:
+      return FormatTimeNanosForDisplay(value.int_value);
+    case VT::kInterval: {
+      const IntervalValue& iv = AsInterval();
+      if (auto s = iv.TryToString(); s.HasValue()) {
+        return s.MoveValue();
+      }
+      return "INTERVAL(" + std::to_string(iv.months) + "," +
+             std::to_string(iv.days) + "," + std::to_string(iv.nanos) + ")";
+    }
     case VT::kVarChar: {
       std::string out;
       out.reserve(value.varchar_value.size() + 2);
@@ -1727,7 +1994,13 @@ bool Value::EqualsSlow(const Value& rhs) const {
     case VT::kNull:
       return true;
     case VT::kDate:
+    case VT::kTime:
       return value.int_value == rhs.value.int_value;
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      return value.timestamp_value == rhs.value.timestamp_value;
+    case VT::kInterval:
+      return AsInterval() == rhs.AsInterval();
     case VT::kVarChar: {
       if (IsInterval() != rhs.IsInterval()) {
         return false;
@@ -1781,6 +2054,7 @@ void Value::ThrowAsNumeric() {
 void Value::ThrowAsStringView() {
   throw std::runtime_error("AsStringView called on non-varchar value");
 }
+void Value::ThrowAsTemporal(const char* msg) { throw std::runtime_error(msg); }
 
 size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
   switch (type) {
@@ -1795,6 +2069,35 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
       const size_t n = EncodeMemcomparableFormatIntegerTo(dst, value.int_value);
       dst[0] = static_cast<char>(VT::kDate);
       return n;
+    }
+    case VT::kTime: {
+      const size_t n = EncodeMemcomparableFormatIntegerTo(dst, value.int_value);
+      dst[0] = static_cast<char>(kMemcomparableTime);
+      return n;
+    }
+    case VT::kTimestamp:
+    case VT::kDatetime: {
+      const size_t n = EncodeMemcomparableFormatIntegerTo(
+          dst, value.timestamp_value.seconds);
+      dst[0] =
+          static_cast<char>(type == VT::kTimestamp ? kMemcomparableTimestamp
+                                                   : kMemcomparableDatetime);
+      const uint32_t be_ns =
+          htobe32(static_cast<uint32_t>(value.timestamp_value.nanos));
+      std::memcpy(dst + n, &be_ns, sizeof(be_ns));
+      return n + sizeof(be_ns);
+    }
+    case VT::kInterval: {
+      const IntervalValue& iv = AsInterval();
+      dst[0] = static_cast<char>(kMemcomparableInterval);
+      char* p = dst + 1;
+      for (const int64_t part : {iv.months, iv.days, iv.nanos}) {
+        const uint64_t be =
+            htobe64(static_cast<uint64_t>(part) ^ (uint64_t{1} << 63));
+        std::memcpy(p, &be, sizeof(be));
+        p += sizeof(be);
+      }
+      return 1 + kIntervalSerializedSize;
     }
     case VT::kVarChar:
       if (!IsInterval()) {
@@ -1853,7 +2156,13 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
     case VT::kNull:
       return InvalidArg("Unknown type cannot be compared.");
     case VT::kDate:
+    case VT::kTime:
       return value.int_value < rhs.value.int_value;
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      return value.timestamp_value < rhs.value.timestamp_value;
+    case VT::kInterval:
+      return AsInterval() < rhs.AsInterval();
     case VT::kVarChar: {
       if (IsInterval() != rhs.IsInterval()) {
         return !IsInterval();
@@ -1973,10 +2282,11 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
 }
 
 int CompareForOrderBy(const Value& a, const Value& b) {
-  static constexpr std::array<int, 9> kRank = {0, 1, 4, 1, 5, 6, 7, 8, 1};
+  static constexpr std::array<int, kValueTypeCount> kRank = {
+      0, 1, 4, 1, 5, 6, 7, 8, 1, 9, 10, 11, 12};
   auto rank_of = [](const Value& v) {
     const auto i = static_cast<size_t>(v.type);
-    return i < kRank.size() ? kRank[i] : 10;
+    return i < kRank.size() ? kRank[i] : 16;
   };
   if (a.IsNull() || b.IsNull()) {
     return (a.IsNull() && b.IsNull()) ? 0 : (a.IsNull() ? -1 : 1);
@@ -1989,7 +2299,13 @@ int CompareForOrderBy(const Value& a, const Value& b) {
   }
   switch (a.type) {
     case VT::kDate:
+    case VT::kTime:
       return Cmp3(a.value.int_value, b.value.int_value);
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      return Cmp3(a.value.timestamp_value, b.value.timestamp_value);
+    case VT::kInterval:
+      return Cmp3(a.AsInterval(), b.AsInterval());
     case VT::kVarChar:
       if (a.IsInterval() != b.IsInterval()) {
         return a.IsInterval() ? 1 : -1;
@@ -2033,7 +2349,16 @@ Encoder& operator<<(Encoder& a, const Value& v) {
       return a;
     case VT::kInt64:
     case VT::kDate:
+    case VT::kTime:
       return a << v.value.int_value;
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      return a << v.value.timestamp_value.seconds
+               << static_cast<uint32_t>(v.value.timestamp_value.nanos);
+    case VT::kInterval: {
+      const IntervalValue& iv = v.AsInterval();
+      return a << iv.months << iv.days << iv.nanos;
+    }
     case VT::kVarChar:
     case VT::kBytes:
       return a << v.value.varchar_value;
@@ -2087,6 +2412,42 @@ Decoder& operator>>(Decoder& e, Value& v) {
         return fail_decode();
       }
       break;
+    case VT::kTime: {
+      int64_t nanos = 0;
+      e >> nanos;
+      if (e.Failed() || collation != 0 || !IsValidTimeNanos(nanos)) {
+        return fail_decode();
+      }
+      v.value.int_value = nanos;
+      break;
+    }
+    case VT::kTimestamp:
+    case VT::kDatetime: {
+      int64_t seconds = 0;
+      uint32_t raw_nanos = 0;
+      e >> seconds >> raw_nanos;
+      if (e.Failed() || collation != 0 ||
+          raw_nanos >= static_cast<uint32_t>(kNanosPerSecond)) {
+        return fail_decode();
+      }
+      const TimestampValue ts{.seconds = seconds,
+                              .nanos = static_cast<int32_t>(raw_nanos),
+                              .reserved = 0};
+      if (!ts.IsValid()) {
+        return fail_decode();
+      }
+      v.value.timestamp_value = ts;
+      break;
+    }
+    case VT::kInterval: {
+      IntervalValue iv;
+      e >> iv.months >> iv.days >> iv.nanos;
+      if (e.Failed() || collation != 0) {
+        return fail_decode();
+      }
+      v = Value::Interval(iv);
+      break;
+    }
     case VT::kVarChar:
     case VT::kBytes:
       e >> v.owned_data.Mutable();
@@ -2166,7 +2527,24 @@ uint64_t std::hash<tinylamb::Value>::operator()(
       return 0x9e3779b97f4a7c15ULL;
     case VT::kInt64:
     case VT::kDate:
+    case VT::kTime:
       return HashInt64Bits(static_cast<uint64_t>(v.value.int_value));
+    case VT::kTimestamp:
+    case VT::kDatetime: {
+      const auto& ts = v.value.timestamp_value;
+      return tinylamb::HashCombine64(
+          HashInt64Bits(static_cast<uint64_t>(ts.seconds)),
+          HashInt64Bits(
+              static_cast<uint64_t>(static_cast<uint32_t>(ts.nanos))));
+    }
+    case VT::kInterval: {
+      const auto& iv = v.AsInterval();
+      uint64_t h = HashInt64Bits(static_cast<uint64_t>(iv.months));
+      h = tinylamb::HashCombine64(
+          h, HashInt64Bits(static_cast<uint64_t>(iv.days)));
+      return tinylamb::HashCombine64(
+          h, HashInt64Bits(static_cast<uint64_t>(iv.nanos)));
+    }
     case VT::kVarChar:
       if (v.IsInterval()) {
         if (const auto iv =

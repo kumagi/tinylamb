@@ -36,14 +36,12 @@ TEST(ConstraintAuditTest, DecodersRejectUnknownDiscriminants) {
     bytes.push_back(static_cast<char>(ValueType::kNull));
     EXPECT_FALSE(Decode<Constraint>(bytes).HasValue()) << tag;
   }
-  for (unsigned tag :
-       {static_cast<unsigned>(TypeTag::kNumeric) + 1, 127U, 255U}) {
+  for (unsigned tag : {static_cast<unsigned>(kMaxTypeTag) + 1, 127U, 255U}) {
     EXPECT_FALSE(
         Decode<Type>(std::string(1, static_cast<char>(tag))).HasValue())
         << tag;
   }
-  for (unsigned tag = 0; tag <= static_cast<unsigned>(TypeTag::kNumeric);
-       ++tag) {
+  for (unsigned tag = 0; tag <= static_cast<unsigned>(kMaxTypeTag); ++tag) {
     EXPECT_TRUE(Decode<Type>(std::string(1, static_cast<char>(tag))).HasValue())
         << tag;
   }

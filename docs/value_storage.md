@@ -2,17 +2,21 @@
 
 Current implementation, checked against `type/value.{hpp,cpp}`, `type/column.cpp`,
 `type/row_block_codec.cpp`, `type/vector.{hpp,cpp}`, and `page/row_position.hpp`
-on 2026-12-14.
+on 2026-12-21.
 
 ## In-memory model
 
 `Value` is packed to at most 32 bytes (`static_assert(sizeof(Value) <= 32)`, two
 `Value` objects per 64-byte cache line) via `Value::ValueStorage`. It carries a
 `ValueType`, a scalar / `std::string_view` / inline `Numeric128` (128-bit raw
-bits plus 1-byte scale) union, a compact collation or unsigned tag packed into
-tail padding, and `OwnedValuePayload`. VARCHAR and BYTES cells hold
-`std::string_view`; they do not embed a `std::string`. The optional owner
-points to a reference-counted string or immutable array/struct payload. Copies
+bits plus 1-byte scale) / inline 16-byte `TimestampValue` (`int64_t seconds`,
+`int32_t nanos` in `[0, 999'999'999]`, 4 zero-padded reserved bytes) union, a
+compact collation or unsigned tag packed into tail padding, and
+`OwnedValuePayload`. VARCHAR and BYTES cells hold `std::string_view`; they do
+not embed a `std::string`. The optional owner points to a reference-counted
+string or immutable array/struct/interval payload (`ValuePayload::Kind::kInterval = 3`
+stores the full 24-byte `IntervalValue` `{months, days, nanos}` so `sizeof(Value) <= 32`
+holds without shrinking `int64_t` interval components). Copies
 share owned payloads; mutation detaches shared strings. Scalar overwrite via
 named setters releases owned payloads; `Row` stores `std::vector<Value>`,
 `RowPosition` (`page/row_position.hpp`) is 16 bytes (`page_id` + `slot` +
@@ -48,16 +52,40 @@ Any new encoding still needs an explicit version/reader contract, malformed-inpu
 checks and round-trip tests; do not silently reinterpret old bytes. Native
 `Value` size and internal ownership choices are not a persistence guarantee.
 
-## Explicit INTERVAL domain (audit correction, 2026-11-11)
+## Native temporal types and transitional INTERVAL domain
 
-A VARCHAR-shaped spelling is never sufficient to infer INTERVAL semantics.
-Explicit interval values use semantic tag 4, retain field-wise
+`common/value_type.hpp` defines four native temporal tags (`kMaxValueType =
+ValueType::kInterval`, `kValueTypeCount = 13`):
+
+| `ValueType` | Tag | In-memory `Value` | `Value::Serialize` | Memcomparable |
+|---|---:|---|---|---|
+| `kTimestamp` | 9 | inline 16B `TimestampValue` (UTC) | 12B (BE `i64` sec + BE `u32` ns) | 13B (tag `12` + sign-flipped BE `i64` sec + BE `u32` ns) |
+| `kDatetime` | 10 | inline 16B `TimestampValue` (civil) | 12B (BE `i64` sec + BE `u32` ns) | 13B (tag `13` + sign-flipped BE `i64` sec + BE `u32` ns) |
+| `kTime` | 11 | inline 8B `int64_t` ns (`[0, 86400e9)`) | 8B (BE `i64` ns) | 9B (tag `14` + sign-flipped BE `i64` ns) |
+| `kInterval` | 12 | `OwnedValuePayload` 24B `IntervalValue` | 24B (3 × BE `i64`: months, days, ns) | 25B (tag `7` + 3 × sign-flipped BE `i64`) |
+
+Memcomparable tags `12`/`13`/`14` are distinct from `ValueType` ordinals
+`9`/`10`/`11` (already used by vector, struct, and numeric keys). All four
+native temporal types require semantic/collation tag `0`; `kTimestamp` and
+`kDatetime` enforce `seconds` in `[kTimestampMinSeconds, kTimestampMaxSeconds]`
+(matching `kDateMinDays..kDateMaxDays`) and `nanos` in `[0, 999'999'999]`, and
+`kTime` enforces `[0, kTimeMaxNanos]`. Decoders fail closed with `kCorrupt` on
+out-of-range values or non-zero collation tags. The row-block spill codec
+(`type/row_block_codec.cpp`) encodes the same payload widths in host byte order
+and charges `kInterval`'s payload overhead against `RowDecodeLimits`.
+
+During the staged U3 migration, legacy `VARCHAR`-backed `TextDomain`,
+`CivilKind`, `Column::interval_`, and `Value` semantic tag `4` remain accepted
+alongside the native types (and memcomparable tag `7` still decodes to tagged
+`VARCHAR` until upper-layer producers/consumers switch over and the legacy tags
+are deleted). A VARCHAR-shaped spelling is never sufficient to infer INTERVAL
+semantics. Explicit interval values retain field-wise
 (months, days, nanoseconds) comparison, and have memcomparable key tag 7 with
 three signed, sign-flipped big-endian 64-bit fields. Plain VARCHAR keeps byte
 identity and byte ordering even for strings such as `2-0 0 0:0:0`.
 
 Current `Column` encoding (`type/column.cpp` `operator<<`/`>>`) writes the full
-8-bit `ValueType` (supporting `kStruct = 7` and `kNumeric = 8`) plus explicit
+8-bit `ValueType` (supporting `0..12`, up to `kMaxValueType = kInterval`) plus explicit
 `flags` (`unsigned_`, `interval_`, `text_domain_`, `collation_`,
 `numeric_kind_`), `integer_bits_`, `max_length_`, `numeric_precision_`,
 `numeric_scale_`, `constraint_`, and `attr_flags` (`not_null_`,
@@ -86,7 +114,8 @@ spill codec (`EncodeValueImpl` in `type/row_block_codec.cpp`) share the same
 - bits 3–5: semantic/collation tag `0..5` (`0=none`, `1=binary`, `2=CI`,
   `3=unsigned`, `4=interval`, `5=json` / `vector`)
 - bit 6 (`0x40`): `(raw_type & 0x08U) << 3U` (bit 3 of `ValueType`, carrying
-  `ValueType::kNumeric = 8` while staying byte-identical for types `0..7`)
+  `ValueType` `8..12` — `kNumeric` through `kInterval` — while staying
+  byte-identical for types `0..7`; `13..15` remain rejected)
 - bit 7 (`0x80`): reserved `0` (corrupt-stream guard in `DecodeValueTag`).
 Old untagged values remain readable; older readers reject tagged encodings.
 Recreate old interval tables that had only VARCHAR metadata; their previous
