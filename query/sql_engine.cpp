@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -779,11 +780,17 @@ class CeFeedbackAbortClearHook final : public TransactionFinishHook {
 
 optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
     const QueryData& query, TxnCtx& ctx, const OptimizerOptions& opt_options,
-    const unordered_map<string, Plan>& inherited_shared_ctes) {
+    const unordered_map<string, Plan>& inherited_shared_ctes,
+    optional<CompiledPlan::SelectShape::CeFeedbackSpec>* spec_out = nullptr) {
   if (query.from_.empty()) {
     return nullopt;
   }
-  vector<std::pair<string, uint64_t>> rel_gens;
+  struct RelEntry {
+    string canon;
+    string phys;
+    uint64_t gen{0};
+  };
+  vector<RelEntry> rel_gens;
   rel_gens.reserve(query.from_.size());
   Schema in_sc;
   for (const string& rel : query.from_) {
@@ -801,25 +808,31 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
     const string tbl_name(tbl.GetSchema().Name());
     string canon =
         IdentifierEquals(rel, tbl_name) ? rel : (rel + "=" + tbl_name);
-    rel_gens.emplace_back(std::move(canon), tbl.LayoutGeneration());
+    rel_gens.push_back({std::move(canon), tbl_name, tbl.LayoutGeneration()});
     in_sc = in_sc + rd::QualifySchema(tbl.GetSchema(), rel);
   }
   rg::sort(rel_gens,
-           [](const auto& a, const auto& b) { return a.first < b.first; });
+           [](const auto& a, const auto& b) { return a.canon < b.canon; });
   rel_gens.erase(std::unique(rel_gens.begin(), rel_gens.end(),
                              [](const auto& a, const auto& b) {
-                               return a.first == b.first;
+                               return a.canon == b.canon;
                              }),
                  rel_gens.end());
   vector<string> canon_rels;
+  vector<string> phys_tables;
   canon_rels.reserve(rel_gens.size());
+  phys_tables.reserve(rel_gens.size());
   uint64_t layout_hash = 0;
-  for (const auto& [canon, gen] : rel_gens) {
-    canon_rels.push_back(canon);
-    layout_hash = feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(gen));
+  for (const auto& re : rel_gens) {
+    canon_rels.push_back(re.canon);
+    phys_tables.push_back(re.phys);
+    layout_hash =
+        feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(re.gen));
   }
 
   string pred_text;
+  vector<Expr> kept_conjuncts;
+  bool slots_preserved = true;
   if (query.where_) {
     const Expr& raw = query.where_;
     if (rd::ContainsQuery(raw) || rd::ContainsAggregate(raw) ||
@@ -862,7 +875,8 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
       if (!c) {
         continue;
       }
-      if (c->Type() == TT::kConstantValue &&
+      if (c->Type() == TT::kConstantValue && !ContainsParameterSlot(c) &&
+          !c->AsConstantValue().GetValue().IsNull() &&
           c->AsConstantValue().GetValue().Truthy()) {
         continue;
       }
@@ -872,6 +886,28 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
         return nullopt;
       }
       parts.push_back(c->ToString());
+      if (spec_out != nullptr) {
+        kept_conjuncts.push_back(c);
+      }
+    }
+    if (spec_out != nullptr) {
+      auto collect_slots = [](const Expr& e, unordered_set<size_t>* out) {
+        (void)sr::AnyExpressionNode(e, [&](const Expr& n) {
+          if (const auto* ps = dynamic_cast<const ParameterSlot*>(n.get())) {
+            out->insert(ps->Index());
+          }
+          return false;
+        });
+      };
+      unordered_set<size_t> raw_slots;
+      unordered_set<size_t> kept_slots;
+      collect_slots(raw, &raw_slots);
+      for (const Expr& c : kept_conjuncts) {
+        collect_slots(c, &kept_slots);
+      }
+      // Only reuse rewritten conjuncts across parametric replays when no
+      // ParameterSlot was folded away into a fill-time literal.
+      slots_preserved = (raw_slots == kept_slots);
     }
     rg::sort(parts);
     parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
@@ -885,9 +921,77 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
   const uint8_t root_op = static_cast<uint8_t>(
       canon_rels.size() == 1 ? cascades::LogicalOperator::kScan
                              : cascades::LogicalOperator::kJoin);
-  return feedback::FeedbackKey{
+  const feedback::FeedbackKey key{
       feedback::MakePlanFeedbackSignature(root_op, canon_rels, pred_text),
       layout_hash};
+  if (spec_out != nullptr && slots_preserved) {
+    *spec_out = CompiledPlan::SelectShape::CeFeedbackSpec{
+        .root_op = root_op,
+        .canon_rels = std::move(canon_rels),
+        .phys_tables = std::move(phys_tables),
+        .conjuncts = std::move(kept_conjuncts),
+        .estimated_rows = 0.0,
+    };
+  }
+  return key;
+}
+
+optional<feedback::FeedbackKey> TryBuildReplayedCeFeedbackKey(
+    const CompiledPlan::SelectShape::CeFeedbackSpec& spec, TxnCtx& ctx,
+    const optional<LambExecutionFrame>& frame, size_t param_count) {
+  if (spec.canon_rels.empty() ||
+      spec.canon_rels.size() != spec.phys_tables.size()) {
+    return nullopt;
+  }
+  uint64_t layout_hash = 0;
+  for (const string& phys : spec.phys_tables) {
+    auto tbl_or = ctx.GetTable(phys);
+    if (!tbl_or.HasValue() || !tbl_or.Value()) {
+      return nullopt;
+    }
+    layout_hash = feedback::MixHash64(
+        layout_hash, std::hash<uint64_t>{}(tbl_or.Value()->LayoutGeneration()));
+  }
+  vector<string> parts;
+  parts.reserve(spec.conjuncts.size());
+  for (const Expr& c : spec.conjuncts) {
+    if (!c) {
+      return nullopt;
+    }
+    if (frame.has_value()) {
+      const bool bad_slot = sr::AnyExpressionNode(c, [&](const Expr& n) {
+        const auto* ps = dynamic_cast<const ParameterSlot*>(n.get());
+        return ps != nullptr && ps->Index() >= param_count;
+      });
+      if (bad_slot) {
+        return nullopt;
+      }
+    }
+    const Expr bound = (frame.has_value() && frame->bind) ? frame->bind(c) : c;
+    if (!bound) {
+      return nullopt;
+    }
+    const bool has_prepared = sr::AnyExpressionNode(bound, [](const Expr& n) {
+      const auto* ps = dynamic_cast<const ParameterSlot*>(n.get());
+      return ps != nullptr && ps->UsesPreparedValues();
+    });
+    if (has_prepared) {
+      return nullopt;
+    }
+    parts.push_back(bound->ToString());
+  }
+  rg::sort(parts);
+  parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
+  string pred_text;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) {
+      pred_text.push_back('\x1f');
+    }
+    pred_text += parts[i];
+  }
+  return feedback::FeedbackKey{feedback::MakePlanFeedbackSignature(
+                                   spec.root_op, spec.canon_rels, pred_text),
+                               layout_hash};
 }
 }  // namespace
 
@@ -10607,6 +10711,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     uint64_t generation{0};
   };
   optional<LocalPendingCeFeedback> pending_ce_feedback;
+  optional<CompiledPlan::SelectShape::CeFeedbackSpec> pending_ce_feedback_spec;
   const bool ce_feedback_eligible =
       derived_plan_out == nullptr && !suppress_ce_feedback_record_ &&
       ce_feedback_ != nullptr && !dml_fold_applied_ && !sel.Distinct() &&
@@ -10624,11 +10729,21 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                !IsOuterJoinType(s.join_type);
       });
   if (ce_feedback_eligible) {
-    if (auto key = TryBuildCeFeedbackKey(query, ctx, opt_options,
-                                         inherited_shared_ctes_)) {
+    if (auto key = TryBuildCeFeedbackKey(
+            query, ctx, opt_options, inherited_shared_ctes_,
+            plan_cache_fingerprint_.empty() ? nullptr
+                                            : &pending_ce_feedback_spec)) {
+      const auto& info_est = plan->ExplainInfo().estimated_rows;
+      const double est_rows =
+          (info_est.has_value() && std::isfinite(*info_est) && *info_est >= 0.0)
+              ? *info_est
+              : static_cast<double>(plan->EmitRowCount());
+      if (pending_ce_feedback_spec.has_value()) {
+        pending_ce_feedback_spec->estimated_rows = est_rows;
+      }
       pending_ce_feedback = LocalPendingCeFeedback{
           .key = *key,
-          .estimated_rows = static_cast<double>(plan->EmitRowCount()),
+          .estimated_rows = est_rows,
           .generation = ce_feedback_->Generation(),
       };
     }
@@ -10821,6 +10936,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     shape->column_types = result_column_types_;
     shape->columns = result_columns_;
+    if (pending_ce_feedback_spec.has_value() && !dml_fold_applied_) {
+      shape->ce_feedback = std::move(pending_ce_feedback_spec);
+    }
     auto compiled = make_shared<CompiledPlan>();
     compiled->kind = CompiledPlan::Kind::kSelect;
     compiled->database = database_;
@@ -11048,8 +11166,32 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
               }
             }
           }
+          Executor out_exec = std::move(*served);
+          if (compiled->kind == CompiledPlan::Kind::kSelect &&
+              !suppress_ce_feedback_record_ && ce_feedback_ != nullptr &&
+              compiled->select_shape->ce_feedback.has_value() &&
+              (compiled->parameter_slots.empty() || frame.has_value())) {
+            const auto& fb_spec = *compiled->select_shape->ce_feedback;
+            if (auto fb_key = TryBuildReplayedCeFeedbackKey(
+                    fb_spec, ctx, frame, parameters.size())) {
+              if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty()) {
+                const txn_id_t tid = ctx.txn_.ID();
+                if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
+                  ctx.txn_.AddFinishHook(
+                      make_shared<CeFeedbackAbortClearHook>(ce_feedback_));
+                  if (tid != 0) {
+                    ce_feedback_abort_hook_txn_ = tid;
+                  }
+                }
+              }
+              out_exec = make_shared<CeFeedbackObserverExecutor>(
+                  std::move(out_exec), ce_feedback_, *fb_key,
+                  fb_spec.estimated_rows, ce_feedback_->Generation(),
+                  ctx.txn_.CancelSignal());
+            }
+          }
           return finish_replay(make_shared<TimedSelectReuse>(
-              std::move(*served), fingerprint, compiled));
+              std::move(out_exec), fingerprint, compiled));
         });
       case CompiledPlan::Kind::kInsert:
         return replay(ST::kInsert, [&]() -> optional<Executor> {

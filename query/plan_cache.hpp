@@ -404,6 +404,21 @@ struct CompiledPlan {
     std::vector<Expression> column_name_expressions;
     std::vector<ValueType> column_types;
     std::vector<Column> columns;
+    // Immutable descriptor enabling session-scoped CeFeedbackCache recording on
+    // compiled-plan replay without mutating the cached LambProgram or freezing
+    // a stale LayoutGeneration (docs/ir/74-lambir.md §4.12).
+    struct CeFeedbackSpec {
+      uint8_t root_op{0};
+      // Sorted/deduped by canon_rels[i], aligned 1:1 with phys_tables[i] so
+      // replay re-reads each table's current LayoutGeneration.
+      std::vector<std::string> canon_rels;
+      std::vector<std::string> phys_tables;
+      // Already-rewritten non-const-true conjuncts (may hold ParameterSlots
+      // rebound via frame->bind on replay; never mutated in place).
+      std::vector<Expression> conjuncts;
+      double estimated_rows{0.0};
+    };
+    std::optional<CeFeedbackSpec> ce_feedback;
   };
   std::shared_ptr<const SelectShape> select_shape;
 
@@ -446,6 +461,16 @@ using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
              (s.columns.size() * sizeof(Column));
     for (const std::string& name : s.column_names) {
       bytes += sizeof(std::string) + name.size();
+    }
+    if (s.ce_feedback.has_value()) {
+      const auto& fb = *s.ce_feedback;
+      for (const std::string& r : fb.canon_rels) {
+        bytes += sizeof(std::string) + r.size();
+      }
+      for (const std::string& t : fb.phys_tables) {
+        bytes += sizeof(std::string) + t.size();
+      }
+      bytes += fb.conjuncts.size() * (sizeof(Expression) + 64U);
     }
   }
   if (plan.program) {
@@ -545,6 +570,11 @@ CloneSelectShapeForExecution(
   auto cloned = std::make_shared<CompiledPlan::SelectShape>(shape);
   for (Expression& e : cloned->column_name_expressions) {
     e = CloneWithPreparedValues(e, values);
+  }
+  if (cloned->ce_feedback.has_value()) {
+    for (Expression& e : cloned->ce_feedback->conjuncts) {
+      e = CloneWithPreparedValues(e, values, /*bind_literal=*/true);
+    }
   }
   return cloned;
 }
