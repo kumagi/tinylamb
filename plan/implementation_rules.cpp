@@ -840,6 +840,9 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
   auto base = make_shared<FullScanPlan>(tbl, st, std::move(peeks), lim,
                                         req.require_row_position,
                                         req.wait_for_write_intent);
+  if (req.ordering.empty()) {
+    base->DisableClusteredOrder();
+  }
   if (narrow) {
     base = make_shared<FullScanPlan>(
         *base, std::vector<slot_t>(needed.begin(), needed.end()));

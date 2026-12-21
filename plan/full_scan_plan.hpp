@@ -71,8 +71,10 @@ class FullScanPlan : public PlanBase {
   [[nodiscard]] const std::vector<IntegerPeekCompare>& PeekCompares() const {
     return peek_compares_;
   }
+  void DisableClusteredOrder() noexcept { suppress_clustered_order_ = true; }
   [[nodiscard]] bool ReportsClusteredOrder() const {
-    return ClusteredColumn() != kNoClusteredColumn;
+    return !suppress_clustered_order_ &&
+           ClusteredColumn() != kNoClusteredColumn;
   }
   [[nodiscard]] bool OrderIsMeasured() const override {
     return ReportsClusteredOrder();
@@ -101,6 +103,7 @@ class FullScanPlan : public PlanBase {
  private:
   bool lock_rows_{false};
   bool wait_for_write_intent_{true};
+  bool suppress_clustered_order_{false};
   const Table& table_;
   TableStatistics stats_;
   size_t max_rows_;

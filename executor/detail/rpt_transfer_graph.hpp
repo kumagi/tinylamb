@@ -34,6 +34,9 @@ struct RptGraphEdge {
   bool can_piggyback_v_to_u{false};
   bool covered_by_existing_df_u_to_v{false};
   bool covered_by_existing_df_v_to_u{false};
+  // Directional transfer permissions (e.g. LEFT OUTER allows u->v only).
+  bool allow_u_to_v{true};
+  bool allow_v_to_u{true};
 };
 
 struct RptSolvedEdge {

@@ -11,6 +11,7 @@
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
 #include "expression/unary_expression.hpp"
+#include "table/table.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -100,9 +101,17 @@ struct TransferAnalysis {
         const bool filtered =
             node.op != HighOp::kScan ||
             (card.rows && rows < card.access_rows.value_or(0));
+        size_t est_rows = rows;
+        if (est_rows == 0 && node.Scan()->table != nullptr) {
+          est_rows = static_cast<size_t>(
+              node.Scan()->table->BackingColumnarRowCount());
+        }
+        if (est_rows == 0) {
+          est_rows = card.access_rows.value_or(0);
+        }
         const size_t idx = comp->leaves.size();
         comp->leaves.push_back({node.resource_id, id});
-        comp->nodes.push_back({rows, filtered, true, true});
+        comp->nodes.push_back({est_rows, filtered, true, true});
         for (size_t c = 0; c < schema.ColumnCount(); ++c) {
           const Column& col = schema.GetColumn(c);
           if (IsTransferableKeyType(col)) {
@@ -180,8 +189,10 @@ struct TransferAnalysis {
         if (!node.Join() || node.inputs.size() != 2 || !node.resource_id ||
             node.Join()->lookup || node.Join()->nested_loop ||
             (node.Join()->kind != JoinKind::kInner &&
-             node.Join()->kind != JoinKind::kSemi))
+             node.Join()->kind != JoinKind::kSemi &&
+             node.Join()->kind != JoinKind::kLeftOuter))
           return boundary();
+        const bool is_left_outer = node.Join()->kind == JoinKind::kLeftOuter;
         const auto& lk = node.inputs[0].keys;
         const auto& rk = node.inputs[1].keys;
         if (lk.empty() || lk.size() != rk.size()) return boundary();
@@ -207,15 +218,18 @@ struct TransferAnalysis {
             ++ei;
           }
           if (ei == comp->edges.size()) {
-            comp->edges.push_back({lo.leaf_idx,
-                                   ro.leaf_idx,
-                                   {},
-                                   {},
-                                   {},
-                                   ls.has_value() && bl,
-                                   rs.has_value() && !bl,
-                                   df && ls.has_value() && bl,
-                                   df && rs.has_value() && !bl});
+            comp->edges.push_back(
+                {lo.leaf_idx,
+                 ro.leaf_idx,
+                 {},
+                 {},
+                 {},
+                 ls.has_value() && bl,
+                 !is_left_outer && rs.has_value() && !bl,
+                 df && ls.has_value() && bl,
+                 !is_left_outer && df && rs.has_value() && !bl,
+                 /*allow_u_to_v=*/true,
+                 /*allow_v_to_u=*/!is_left_outer});
             comp->edge_joins.push_back(&node);
           }
           comp->edges[ei].u_slots.push_back(lo.leaf_slot);
