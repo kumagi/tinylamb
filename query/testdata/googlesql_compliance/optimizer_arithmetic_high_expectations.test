@@ -139,8 +139,12 @@ SELECT id FROM arithmetic_input WHERE 20 >= b ORDER BY id
 ARRAY<STRUCT<id INT64>>[{1}, {2}, {3}]
 ==
 
+# For INT64 `a`, `a * 0 = 0` is strictly equivalent to `a IS NOT NULL` in
+# WHERE (NULL-safe, never overflows, and no DOUBLE NaN/Inf domain).
 [mode=explain]
-[plan_contains=CASE]
+[plan_contains=IS NOT NULL arithmetic_input.a]
+[plan_not_contains=CASE]
+[plan_not_contains=* 0]
 [name=zero_multiply_predicate_stays_null_safe]
 SELECT id FROM arithmetic_input WHERE a * 0 = 0 ORDER BY id
 --
