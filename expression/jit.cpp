@@ -5272,9 +5272,7 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
 
 JitProbe::JitProbe(LowProbe probe) {
 #ifdef TINYLAMB_HAS_LLVM
-  if (!probe.Valid() || probe.layout == LowProbe::Layout::kPackedGroup ||
-      sizeof(size_t) != 8)
-    return;
+  if (!probe.Valid() || sizeof(size_t) != 8) return;
   using Handle = shared_ptr<const Module>;
   static auto* const cache =
       new jit_detail::SingleflightJitCache<size_t, Handle>(32, 2U << 20);

@@ -39,21 +39,8 @@ struct JitGroupAggSpec {
 // allocation, resize and spill stay with the owner. Addresses are passed at
 // invocation so a rehash never invalidates compiled code.
 struct LowProbe {
-  enum class Layout : uint8_t { kInline, kGroupId, kBytes, kPackedGroup };
-  // Compact group strings of up to seven bytes live in the key word.
-  // Longer strings use a 40-bit arena offset and a 23-bit length.
+  enum class Layout : uint8_t { kInline, kGroupId, kBytes };
   static constexpr size_t kMaxKeys = 16;
-  static constexpr unsigned kOffsetBits = 40;
-  static constexpr uint64_t kOffsetMask = (uint64_t{1} << kOffsetBits) - 1;
-  struct PackedKey {
-    const int64_t* words;
-    const char* arena;
-    struct Part {
-      const char* bytes;
-      uint64_t length;
-    };
-    Part parts[kMaxKeys];
-  };
   struct Entry {
     size_t row, next;
   };
@@ -62,7 +49,7 @@ struct LowProbe {
     uint64_t offset, length;
   };
   [[nodiscard]] constexpr bool Valid() const {
-    return width && width <= kMaxKeys && layout <= Layout::kPackedGroup &&
+    return width && width <= kMaxKeys && layout <= Layout::kBytes &&
            (layout != Layout::kBytes || width == 1);
   }
   [[nodiscard]] constexpr bool SupportsBatch() const {

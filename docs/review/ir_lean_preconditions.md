@@ -130,12 +130,12 @@ Lean が検査したのはモデル上の定理である。C++ との対応は�
 
 [CodegenBuilder::EmitProbe](../../expression/jit.cpp) は [LowProbe](../../expression/state_ir.hpp) で指定されたレイアウトに合わせて探索ループを生成する。`JitProbe` は呼び出しごとに有効な配列を所有者から受け取る。
 
-- `PackedGoal` は同じキー幅と NULL マスクを要求する。`kPackedGroup` は NULL のペイロードを比較しない。これは単独 API の検査であり、通常の集約で使う `kGroupId` は NULL のワードを 0 にそろえて比較する。
+- `PackedGoal` は同じキー幅と NULL マスクを要求する、廃止済みパック済みグループ探索レイアウト向けの証明であり、現在の `EmitProbe` には適用していない。通常の集約で使う `kGroupId` は NULL のワードを 0 にそろえて比較する。
 - `BytesGoal` はアリーナの範囲内のスライスが条件。所有者がオフセットと長さを管理し、JIT は長さの一致後に全バイトを比較する。長さ 0 なら参照しない。
 - `MaskGoal` は 2 のべき乗のバケット数に対し、個数から 1 を引いたマスクを使う。任意のマスクを渡す呼び出しは対象外。
 - `LookupGoal` は同じキーに同じハッシュを使い、衝突時はキー本体を照合する。空き、完全一致、または一周で止まる。グループ ID とキー領域の有効性は所有者の責務。
 
-回帰は `PackedProbeSkipsNullPayloadAndChecksArenaBytes`、`ByteProbeUsesLengthAndEmbeddedZeros`、`HashProbeWrapsAndResolvesNullAndKeyCollisions`、`FullProbeStopsAfterOneCycleWithoutWriting`。
+回帰は `Step0ProbeBatchPrefetchAndWideByteCompareBoundaries`、`ByteProbeUsesLengthAndEmbeddedZeros`、`HashProbeWrapsAndResolvesNullAndKeyCollisions`、`FullProbeStopsAfterOneCycleWithoutWriting`。
 
 ### [LowControlRefinement](../../lean/TinylambOpt/JitSimd/LowControlRefinement.lean)
 

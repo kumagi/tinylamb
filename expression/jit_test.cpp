@@ -2990,12 +2990,11 @@ TEST(JitTest, ProbeRejectsInvalidLayoutsBeforeCacheLookup) {
   EXPECT_EQ(bool(valid), JitInt64Kernels::Available());
   for (LowProbe shape :
        {LowProbe{Layout::kGroupId, 0}, LowProbe{Layout::kBytes, 2},
-        LowProbe{Layout::kPackedGroup, LowProbe::kMaxKeys + 1},
-        LowProbe{static_cast<Layout>(4), 1}}) {
+        LowProbe{Layout::kGroupId, LowProbe::kMaxKeys + 1},
+        LowProbe{static_cast<Layout>(3), 1}}) {
     EXPECT_FALSE(shape.Valid());
     EXPECT_FALSE(JitProbe(shape));
   }
-  EXPECT_FALSE(JitProbe({Layout::kPackedGroup, 1}));
 }
 
 TEST(JitTest, GroupProbeChecksHashNullsAndEveryKeyWord) {
