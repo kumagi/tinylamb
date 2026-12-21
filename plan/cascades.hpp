@@ -978,7 +978,6 @@ struct BestPlan {
   double children_cost{0};
   GroupId group{kInvalidGroup};
   size_t expression_index{0};
-  std::optional<PlanExplainInfo> explain_info{};
   double startup_cost{0.0};
 };
 

@@ -4098,21 +4098,12 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                 if (!f.best || score < f.best_score ||
                     (score == f.best_score && is_empty)) {
                   f.best_score = score;
-                  PlanExplainInfo node_info = alt.plan->ExplainInfo();
-                  node_info.rule_name =
-                      alt.rule_name.empty() ? "implementation" : alt.rule_name;
-                  node_info.physical_operator = PhysOpName(alt.plan);
-                  node_info.required_properties = FormatProps(f.props);
-                  node_info.local_cost = alt.local_cost;
-                  node_info.cumulative_cost = cost;
-                  node_info.estimated_rows = alt.estimated_rows;
                   f.best = BestPlan{.plan = alt.plan,
                                     .cost = cost,
                                     .estimated_rows = alt.estimated_rows,
                                     .children_cost = acc,
                                     .group = f.g,
                                     .expression_index = task.expr_idx,
-                                    .explain_info = node_info,
                                     .startup_cost = startup_cost};
                   if (!f.is_root) {
                     const bool is_passthrough =
@@ -4120,6 +4111,15 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                           return kp.plan.get() == alt.plan.get();
                         });
                     if (!is_passthrough) {
+                      PlanExplainInfo node_info = alt.plan->ExplainInfo();
+                      node_info.rule_name = alt.rule_name.empty()
+                                                ? "implementation"
+                                                : alt.rule_name;
+                      node_info.physical_operator = PhysOpName(alt.plan);
+                      node_info.required_properties = FormatProps(f.props);
+                      node_info.local_cost = alt.local_cost;
+                      node_info.cumulative_cost = cost;
+                      node_info.estimated_rows = alt.estimated_rows;
                       alt.plan->SetExplainInfo(std::move(node_info));
                     }
                   }
@@ -4159,7 +4159,6 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                                 .children_cost = base_bp.children_cost,
                                 .group = f.g,
                                 .expression_index = base_bp.expression_index,
-                                .explain_info = base_bp.explain_info,
                                 .startup_cost = base_bp.startup_cost};
               if (f.is_root) {
                 f.best_alt =
@@ -4228,17 +4227,17 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
           }
           if (!f.best || total_cost < f.best_score) {
             f.best_score = total_cost;
-            PlanExplainInfo einfo{
-                .rule_name = rule_name,
-                .physical_operator = PhysOpName(wrapped),
-                .required_properties = FormatProps(f.props),
-                .provided_properties = FormatProps(f.props),
-                .local_cost = sort_cost,
-                .cumulative_cost = total_cost,
-                .estimated_rows = base_bp.estimated_rows,
-            };
             if (!f.is_root) {
-              wrapped->SetExplainInfo(einfo);
+              PlanExplainInfo einfo{
+                  .rule_name = rule_name,
+                  .physical_operator = PhysOpName(wrapped),
+                  .required_properties = FormatProps(f.props),
+                  .provided_properties = FormatProps(f.props),
+                  .local_cost = sort_cost,
+                  .cumulative_cost = total_cost,
+                  .estimated_rows = base_bp.estimated_rows,
+              };
+              wrapped->SetExplainInfo(std::move(einfo));
             }
             f.best = BestPlan{.plan = wrapped,
                               .cost = total_cost,
@@ -4246,7 +4245,6 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                               .children_cost = base_bp.cost,
                               .group = f.g,
                               .expression_index = base_bp.expression_index,
-                              .explain_info = std::move(einfo),
                               .startup_cost = total_cost};
             if (f.is_root) {
               f.best_alt =
