@@ -2010,8 +2010,15 @@ E R_IsDistinctSimplify(const E& expr) {
   if (IsConst(l) && CVal(l).IsNull()) {
     return Un(r, is_distinct ? UO::kIsNotNull : UO::kIsNull);
   }
-  if (Same(l, r) && SafeDup(l)) {
-    return Lit(Value(int64_t{is_distinct ? 0 : 1}));
+  // Folding removes both evaluations. Identical printed operands can
+  // still throw, or refer to different parameter slots.
+  const Schema* schema = NEmpS();
+  if (schema && HasType(l, TT::kColumnValue) && HasType(r, TT::kColumnValue)) {
+    const Column* col = FindUniqueCol(*schema, AsCol(l).GetColumnName());
+    if (col && !col->IsInterval() && IsSBBaseType(col->Type()) &&
+        col == FindUniqueCol(*schema, AsCol(r).GetColumnName())) {
+      return Lit(Value(int64_t{is_distinct ? 0 : 1}));
+    }
   }
   return {};
 }

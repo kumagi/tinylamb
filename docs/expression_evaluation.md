@@ -115,6 +115,10 @@ For remaining supported expressions the binding uses `BytecodeCompiler`.
    factoring and distribution must preserve BOOL validation errors even
    when the operand itself evaluates successfully. Check both its type
    and its evaluation before moving it across a short circuit.
+   Folding a self-comparison with `IS [NOT] DISTINCT FROM` removes both
+   evaluations. The rule requires both references to resolve uniquely to the
+   same scalar column of a supported type. An unbound expression can still
+   fail, even when both sides print identically.
 2. Supported nodes become a stack program (`BytecodeOp` + typed operands).
 3. `BytecodeProgram::TryEvaluateBatch` evaluates every row using
    **`TryEvaluateBinary` and `TryEvaluateUnary`** (plus typed fast kernels) —

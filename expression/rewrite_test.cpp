@@ -326,6 +326,30 @@ TEST(ExpressionRewriteTest, BooleanIdentity) {
             TypeTag::kColumnValue);
 }
 
+TEST(ExpressionRewriteTest, DistinctSelfComparisonKeepsOperandErrors) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const Row row({Value(0)});
+  const auto rem =
+      BinaryExpressionExp(ConstantValueExp(Value(1)), BinaryOperation::kModulo,
+                          ColumnValueExp("k"));
+  for (auto op : {BinaryOperation::kIsDistinctFrom,
+                  BinaryOperation::kIsNotDistinctFrom}) {
+    const auto expression = BinaryExpressionExp(rem, op, rem);
+    for (bool bound : {false, true}) {
+      ExpressionRewriter rewriter(ExpressionRuleSet::DefaultValueContext());
+      if (bound) rewriter.set_schema(&schema);
+
+      const auto rewritten = rewriter.Rewrite(expression);
+      const auto expected = expression->TryEvaluate(row, schema);
+      const auto actual = rewritten->TryEvaluate(row, schema);
+
+      ASSERT_FALSE(expected.HasValue());
+      EXPECT_EQ(actual.GetStatus().GetCode(), expected.GetStatus().GetCode())
+          << rewritten->ToString();
+    }
+  }
+}
+
 TEST(ExpressionRewriteTest, LogicalRewritePreservesInvalidNestedOperand) {
   const ExpressionRewriter rewriter(ExpressionRuleSet::Default());
   const auto nil = ConstantValueExp(Value());
