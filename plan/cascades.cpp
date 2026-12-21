@@ -53,6 +53,7 @@
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
+#include "type/interval.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb::cascades {
@@ -222,12 +223,23 @@ bool ConjunctionIsContradictory(const std::vector<Expr>& conjuncts) {
       }
       if (a.kind != 0 || b.kind != 0 || a.val.type != b.val.type ||
           a.val.IsUnsigned() != b.val.IsUnsigned() ||
-          !OneOf(a.val.type, VT::kInt64, VT::kDate, VT::kDouble)) {
+          !OneOf(a.val.type, VT::kInt64, VT::kDate, VT::kDouble, VT::kTimestamp,
+                 VT::kDatetime, VT::kTime, VT::kInterval)) {
         continue;
       }
       if (a.val.type == VT::kDouble) {
         if (EmptyRangeOrEq(a.op, a.val.value.double_value, b.op,
                            b.val.value.double_value)) {
+          return true;
+        }
+      } else if (OneOf(a.val.type, VT::kTimestamp, VT::kDatetime)) {
+        if (EmptyRangeOrEq(a.op, a.val.value.timestamp_value, b.op,
+                           b.val.value.timestamp_value)) {
+          return true;
+        }
+      } else if (a.val.type == VT::kInterval) {
+        if (EmptyRangeOrEq(a.op, a.val.AsInterval(), b.op,
+                           b.val.AsInterval())) {
           return true;
         }
       } else if (a.val.IsUnsigned()) {
@@ -239,7 +251,7 @@ bool ConjunctionIsContradictory(const std::vector<Expr>& conjuncts) {
       } else {
         const int64_t sa = a.val.value.int_value;
         const int64_t sb = b.val.value.int_value;
-        if ((a.val.type == VT::kDate ||
+        if ((OneOf(a.val.type, VT::kDate, VT::kTime) ||
              (sa >= -kMaxI && sa <= kMaxI && sb >= -kMaxI && sb <= kMaxI)) &&
             EmptyRangeOrEq(a.op, sa, b.op, sb)) {
           return true;
@@ -488,7 +500,8 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
   const std::string lrel = lg.relations.empty() ? "" : lg.relations.front();
   const std::string rrel = rg_.relations.empty() ? "" : rg_.relations.front();
   const auto nan_free = [](VT t) {
-    return OneOf(t, VT::kInt64, VT::kVarChar, VT::kDate, VT::kBytes);
+    return OneOf(t, VT::kInt64, VT::kVarChar, VT::kDate, VT::kBytes,
+                 VT::kTimestamp, VT::kDatetime, VT::kTime, VT::kInterval);
   };
   const auto safe = [&](const Col& c, std::optional<VT> known) {
     if (const Column* meta = LookupMemoCol(memo, c)) {
@@ -825,7 +838,16 @@ class IdBuf {
         return *this;
       case VT::kInt64:
       case VT::kDate:
+      case VT::kTime:
         return *this << v.value.int_value;
+      case VT::kTimestamp:
+      case VT::kDatetime:
+        return *this << v.value.timestamp_value.seconds << ':'
+                     << v.value.timestamp_value.nanos;
+      case VT::kInterval: {
+        const IntervalValue& iv = v.AsInterval();
+        return *this << iv.months << ':' << iv.days << ':' << iv.nanos;
+      }
       case VT::kDouble:
         return *this << std::bit_cast<uint64_t>(v.value.double_value);
       case VT::kNumeric:
@@ -2375,7 +2397,7 @@ bool PlannerCmpCompat(const Memo& m, const Col& col, const Value& v) {
     return true;
   }
   const Column* c = LookupMemoCol(m, col);
-  if (c != nullptr && c->IsInterval() != v.IsInterval()) {
+  if (c != nullptr && ColumnIsInterval(*c) != v.IsInterval()) {
     return false;
   }
   if (*ct == v.type) {

@@ -426,8 +426,12 @@ bool PredCannotThrow(const Expr& e, const Tables& tables, bool outer_on) {
   }
   const VT lt = lm->first, rt = rm->first;
   const auto is_num = [](VT t) { return t == VT::kInt64 || t == VT::kDouble; };
+  const auto is_temporal = [](VT t) {
+    return t == VT::kDate || t == VT::kTimestamp || t == VT::kDatetime ||
+           t == VT::kTime || t == VT::kInterval;
+  };
   if (!outer_on) {
-    return lt == rt && (is_num(lt) || lt == VT::kDate);
+    return lt == rt && (is_num(lt) || is_temporal(lt));
   }
   return lt != VT::kArray && rt != VT::kArray &&
          (lt == VT::kNull || rt == VT::kNull ||
@@ -947,12 +951,31 @@ Opt<TT> TryTypeTag(const Expr& e, const Schema& sc, bool allow_empty = false) {
 
 bool ConstMatchesDomain(const Expr& key, const Value& c, const Schema& sc) {
   const auto kt = TryTypeTag(key, sc);
-  return !kt || (*kt == TT::kBigInt    ? c.type == VT::kInt64 && !c.IsUnsigned()
-                 : *kt == TT::kDouble  ? c.type == VT::kDouble
-                 : *kt == TT::kNumeric ? c.type == VT::kNumeric
-                 : *kt == TT::kVarChar ? c.type == VT::kVarChar
-                 : *kt == TT::kDate    ? c.type == VT::kDate
-                                       : true);
+  if (!kt) {
+    return true;
+  }
+  switch (*kt) {
+    case TT::kBigInt:
+      return c.type == VT::kInt64 && !c.IsUnsigned();
+    case TT::kDouble:
+      return c.type == VT::kDouble;
+    case TT::kNumeric:
+      return c.type == VT::kNumeric;
+    case TT::kVarChar:
+      return c.type == VT::kVarChar;
+    case TT::kDate:
+      return c.type == VT::kDate;
+    case TT::kTimestamp:
+      return c.type == VT::kTimestamp;
+    case TT::kDatetime:
+      return c.type == VT::kDatetime;
+    case TT::kTime:
+      return c.type == VT::kTime;
+    case TT::kInterval:
+      return c.type == VT::kInterval;
+    default:
+      return true;
+  }
 }
 
 Opt<Value> NormConstCollation(const Expr& key, const Value& c,
@@ -1261,7 +1284,9 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
         (SamePrintedExpression(b.Left(), b.Right()) && SafeNoThrow(b.Left()))
             ? TryTypeTag(b.Left(), sc, true)
             : nullopt;
-    if (!t || (*t != TT::kBigInt && *t != TT::kVarChar && *t != TT::kDate)) {
+    if (!t || (*t != TT::kBigInt && *t != TT::kVarChar && *t != TT::kDate &&
+               *t != TT::kTimestamp && *t != TT::kDatetime && *t != TT::kTime &&
+               *t != TT::kInterval)) {
       continue;
     }
     if (b.Op() == BO::kEquals || b.Op() == BO::kLessThanEquals ||

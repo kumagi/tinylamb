@@ -31,6 +31,8 @@
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 #include "type/constraint.hpp"
+#include "type/date.hpp"
+#include "type/interval.hpp"
 
 namespace tinylamb::cascades {
 
@@ -6397,6 +6399,270 @@ TEST(CascadesTest, GroupCardinalityUnifiesSemiBandJoinOrderAndScan) {
   EXPECT_LT(after_filt->estimated_rows, 200.0);
   EXPECT_DOUBLE_EQ(with_oracle->estimated_rows, 77.0);
   EXPECT_TRUE(cached_oracle->overridden);
+}
+
+TEST(CascadesTest, NativeTemporalFingerprintsRulesAndProperties) {
+  const Value ts_a = Value::Timestamp(
+      TimestampValue{.seconds = -5, .nanos = 10, .reserved = 0});
+  const Value ts_b = Value::Timestamp(
+      TimestampValue{.seconds = -5, .nanos = 11, .reserved = 0});
+  const Value ts_c = Value::Timestamp(
+      TimestampValue{.seconds = -4, .nanos = 10, .reserved = 0});
+  const Value dt_a = Value::Datetime(
+      TimestampValue{.seconds = -5, .nanos = 10, .reserved = 0});
+  const Value dt_b =
+      Value::Datetime(TimestampValue{.seconds = 10, .nanos = 0, .reserved = 0});
+  const Value tm_a = Value::TimeFromNanos(42);
+  const Value tm_b = Value::TimeFromNanos(43);
+  const Value iv_a =
+      Value::Interval(IntervalValue{.months = 1, .days = 2, .nanos = 3});
+  const Value iv_b =
+      Value::Interval(IntervalValue{.months = 1, .days = 2, .nanos = 4});
+  const Value iv_c =
+      Value::Interval(IntervalValue{.months = 1, .days = 3, .nanos = 3});
+  const Value iv_d =
+      Value::Interval(IntervalValue{.months = 2, .days = 2, .nanos = 3});
+
+  const std::vector<Value> distinct_vals{ts_a,
+                                         ts_b,
+                                         ts_c,
+                                         dt_a,
+                                         tm_a,
+                                         tm_b,
+                                         Value(int64_t{42}),
+                                         Value::DateFromDays(42),
+                                         iv_a,
+                                         iv_b,
+                                         iv_c,
+                                         iv_d};
+  std::unordered_set<std::string> ids;
+  std::unordered_set<std::string> val_fps;
+  for (const Value& v : distinct_vals) {
+    ids.insert(rule_detail::ExpressionIdentity(ConstantValueExp(v)));
+    LogicalExpression le{.operation = LogicalOperator::kValues,
+                         .values = {Row({v})},
+                         .output_schema = Schema("v", {Column("x", v.type)})};
+    val_fps.insert(le.Fingerprint());
+  }
+  EXPECT_EQ(ids.size(), distinct_vals.size());
+  EXPECT_EQ(val_fps.size(), distinct_vals.size());
+
+  EXPECT_EQ(
+      EstimateSchemaRowBytes(Schema("s", {Column("x", ValueType::kTime)}), 0),
+      24U);
+  EXPECT_EQ(EstimateSchemaRowBytes(
+                Schema("s", {Column("x", ValueType::kTimestamp)}), 0),
+            32U);
+  EXPECT_EQ(EstimateSchemaRowBytes(
+                Schema("s", {Column("x", ValueType::kDatetime)}), 0),
+            32U);
+  EXPECT_EQ(EstimateSchemaRowBytes(
+                Schema("s", {Column("x", ValueType::kInterval)}), 0),
+            40U);
+
+  const Schema sc(
+      "t",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("s", ValueType::kVarChar)});
+  Memo sm;
+  (void)sm.Build({"t"});
+  sm.SetTableSchemas({{"t", sc}});
+  EXPECT_TRUE(rule_detail::SafePlannerExpression(
+      sm,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("t", "ts")),
+                          BinaryOperation::kEquals, ConstantValueExp(ts_a))));
+  EXPECT_TRUE(rule_detail::SafePlannerExpression(
+      sm,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("t", "dt")),
+                          BinaryOperation::kLessThan, ConstantValueExp(dt_a))));
+  EXPECT_TRUE(rule_detail::SafePlannerExpression(
+      sm, BinaryExpressionExp(ColumnValueExp(ColumnName("t", "tm")),
+                              BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(tm_a))));
+  EXPECT_TRUE(rule_detail::SafePlannerExpression(
+      sm,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("t", "iv")),
+                          BinaryOperation::kEquals, ConstantValueExp(iv_a))));
+  EXPECT_FALSE(rule_detail::SafePlannerExpression(
+      sm, BinaryExpressionExp(ColumnValueExp(ColumnName("t", "iv")),
+                              BinaryOperation::kEquals,
+                              ConstantValueExp(Value("0-0 1 0:0:0")))));
+  EXPECT_FALSE(rule_detail::SafePlannerExpression(
+      sm, BinaryExpressionExp(
+              ColumnValueExp(ColumnName("t", "s")), BinaryOperation::kEquals,
+              ConstantValueExp(Value("0-0 1 0:0:0").WithInterval()))));
+  EXPECT_TRUE(rule_detail::SafeExtendedScanConjunct(
+      sm,
+      BinaryExpressionExp(
+          FunctionCallExp("coalesce", {ColumnValueExp(ColumnName("t", "iv")),
+                                       ConstantValueExp(iv_a)}),
+          BinaryOperation::kEquals, ConstantValueExp(iv_b))));
+
+  const RuleSet defaults = RuleSet::Default();
+  struct Case {
+    const char* col;
+    const char* sql_type;
+    Value lo;
+    Value hi;
+  };
+  const std::vector<Case> cases{{"ts", "TIMESTAMP", ts_a, ts_b},
+                                {"dt", "DATETIME", dt_a, dt_b},
+                                {"tm", "TIME", tm_a, tm_b},
+                                {"iv", "INTERVAL", iv_a, iv_b}};
+  for (const Case& tc : cases) {
+    const Expression col = ColumnValueExp(ColumnName("t", tc.col));
+    // Note: CanonicalizeConjuncts contradiction folding also waits on
+    // expression/rewrite.cpp IsSBBaseType (B.2b-2a) to mark native temporal
+    // comparisons NoThrow under ScopedActiveRewriteSchema; verify non-empty
+    // range and Optimizer-level contradiction folding in OptimizerTest.
+    const Expression ok = BinaryExpressionExp(
+        BinaryExpressionExp(col, BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(tc.lo)),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(col, BinaryOperation::kLessThanEquals,
+                            ConstantValueExp(tc.hi)));
+    EXPECT_NE(rule_detail::CanonicalizeConjuncts(ok)->Type(),
+              TypeTag::kConstantValue)
+        << tc.col;
+
+    Memo cm;
+    (void)cm.Build({"t"});
+    cm.SetTableSchemas({{"t", sc}});
+    const GroupId gt = cm.EnsureGroup({"t"});
+    const GroupId cg = cm.EnsureDerivedGroup({"t"}, "cast_sel");
+    cm.AddExpression(
+        cg, LogicalExpression{
+                .operation = LogicalOperator::kSelection,
+                .children = {gt},
+                .predicate = BinaryExpressionExp(
+                    CastExpressionExp(col, tc.sql_type),
+                    BinaryOperation::kEquals, ConstantValueExp(tc.lo))});
+    SearchEngine cse(std::move(cm), defaults);
+    cse.Explore(cg);
+    const std::string want_id =
+        rule_detail::ExpressionIdentity(BinaryExpressionExp(
+            col, BinaryOperation::kEquals, ConstantValueExp(tc.lo)));
+    EXPECT_TRUE(std::ranges::any_of(
+        cse.GetMemo().Get(cg).expressions,
+        [&](const LogicalExpression& e) {
+          return e.operation == LogicalOperator::kSelection && e.predicate &&
+                 *e.predicate &&
+                 rule_detail::ExpressionIdentity(*e.predicate) == want_id;
+        }))
+        << tc.col;
+
+    Memo rfm;
+    (void)rfm.Build({"t"});
+    rfm.SetTableSchemas({{"t", sc}});
+    const GroupId rgt = rfm.EnsureGroup({"t"});
+    const GroupId rg = rfm.EnsureDerivedGroup({"t"}, "self_sel");
+    rfm.AddExpression(
+        rg, LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {rgt},
+                              .predicate = BinaryExpressionExp(
+                                  col, BinaryOperation::kEquals, col)});
+    SearchEngine rse(std::move(rfm), defaults);
+    rse.Explore(rg);
+    const std::string nn_id = rule_detail::ExpressionIdentity(
+        UnaryExpressionExp(col, UnaryOperation::kIsNotNull));
+    EXPECT_TRUE(std::ranges::any_of(
+        rse.GetMemo().Get(rg).expressions,
+        [&](const LogicalExpression& e) {
+          return e.operation == LogicalOperator::kSelection && e.predicate &&
+                 *e.predicate &&
+                 rule_detail::ExpressionIdentity(*e.predicate) == nn_id;
+        }))
+        << tc.col;
+  }
+
+  const Schema vsc(
+      "v",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval)});
+  Memo um;
+  const GroupId v1 = um.EnsureDerivedGroup({}, "v1");
+  const GroupId v2 = um.EnsureDerivedGroup({}, "v2");
+  um.AddExpression(v1,
+                   LogicalExpression{.operation = LogicalOperator::kValues,
+                                     .values = {Row({ts_a, dt_a, tm_a, iv_a})},
+                                     .output_schema = vsc});
+  um.AddExpression(v2,
+                   LogicalExpression{.operation = LogicalOperator::kValues,
+                                     .values = {Row({ts_b, dt_b, tm_b, iv_b})},
+                                     .output_schema = vsc});
+  const GroupId ug = um.EnsureDerivedGroup({}, "u");
+  um.AddExpression(ug,
+                   LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                                     .children = {v1, v2},
+                                     .output_schema = vsc});
+  SearchEngine use(std::move(um), defaults);
+  use.Explore(ug);
+  EXPECT_TRUE(std::ranges::any_of(
+      use.GetMemo().Get(ug).expressions, [](const LogicalExpression& e) {
+        return e.operation == LogicalOperator::kValues &&
+               e.ValuesRows().size() == 2U;
+      }));
+
+  Memo im;
+  (void)im.Build({"t"});
+  im.SetTableSchemas({{"t", sc}});
+  const GroupId igt = im.EnsureGroup({"t"});
+  const GroupId ig = im.EnsureDerivedGroup({"t"}, "in_iv");
+  const Expression iv_col = ColumnValueExp(ColumnName("t", "iv"));
+  const Expression or3 = BinaryExpressionExp(
+      BinaryExpressionExp(BinaryExpressionExp(iv_col, BinaryOperation::kEquals,
+                                              ConstantValueExp(iv_a)),
+                          BinaryOperation::kOr,
+                          BinaryExpressionExp(iv_col, BinaryOperation::kEquals,
+                                              ConstantValueExp(iv_b))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(iv_col, BinaryOperation::kEquals,
+                          ConstantValueExp(iv_c)));
+  im.AddExpression(ig,
+                   LogicalExpression{.operation = LogicalOperator::kSelection,
+                                     .children = {igt},
+                                     .predicate = or3});
+  SearchEngine ise(std::move(im), defaults);
+  ise.Explore(ig);
+  bool saw_iv_semi = false;
+  for (const LogicalExpression& e : ise.GetMemo().Get(ig).expressions) {
+    if (e.operation == LogicalOperator::kSemiJoin && e.children.size() == 2) {
+      for (const LogicalExpression& re :
+           ise.GetMemo().Get(e.children[1]).expressions) {
+        if (re.operation == LogicalOperator::kValues &&
+            re.output_schema.ColumnCount() == 1 &&
+            re.output_schema.GetColumn(0).Type() == ValueType::kInterval &&
+            !re.output_schema.GetColumn(0).IsInterval()) {
+          saw_iv_semi = true;
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(saw_iv_semi);
+
+  const Schema lsc("l", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey))});
+  const Schema rsc("r", {Column("iv", ValueType::kInterval,
+                                Constraint(Constraint::kPrimaryKey))});
+  Memo lm;
+  (void)lm.Build({"l", "r"});
+  lm.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  const GroupId lg = lm.EnsureGroup({"l"});
+  const GroupId rg = lm.EnsureGroup({"r"});
+  const GroupId lj = lm.EnsureDerivedGroup({"l", "r"}, "lj");
+  lm.AddExpression(
+      lj,
+      LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                        .children = {lg, rg},
+                        .predicate = BinaryExpressionExp(
+                            ColumnValueExp(ColumnName("r", "iv")),
+                            BinaryOperation::kEquals, ConstantValueExp(iv_a)),
+                        .join_type = 0});
+  lm.DeriveLogicalProperties(lg);
+  lm.DeriveLogicalProperties(rg);
+  lm.DeriveLogicalProperties(lj);
+  EXPECT_TRUE(lm.Get(lj).logical_properties.IsUniqueOn({"l.id"}));
 }
 
 }  // namespace tinylamb::cascades

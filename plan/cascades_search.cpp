@@ -840,9 +840,10 @@ void Memo::DeriveLogicalProperties(GroupId group) {
               return false;
             }
             const Column* rc = FindCol(table_schemas_, rcol.schema, rcol.name);
-            return !rc || (rc->Type() == cv.type &&
-                           rc->IsUnsigned() == cv.IsUnsigned() &&
-                           rc->IsInterval() == cv.IsInterval());
+            return !rc ||
+                   (rc->Type() == cv.type &&
+                    rc->IsUnsigned() == cv.IsUnsigned() &&
+                    rule_detail::ColumnIsInterval(*rc) == cv.IsInterval());
           }
           return IsCol(other) && !ColOf(other).schema.empty() &&
                  Has(lr, ColOf(other).schema) &&
@@ -1243,7 +1244,8 @@ size_t EstimateSchemaRowBytes(const Schema& schema, size_t floor_bytes) {
             ? std::max<size_t>(32, (static_cast<size_t>(c.VectorDimension()) *
                                     sizeof(float)) +
                                        16)
-        : c.Type() == VT::kNumeric ? 24
+        : OneOf(c.Type(), VT::kNumeric, VT::kInterval)   ? 24
+        : OneOf(c.Type(), VT::kTimestamp, VT::kDatetime) ? 16
         : OneOf(c.Type(), VT::kVarChar, VT::kBytes)
             ? (c.MaxLength() > 0
                    ? 24 + static_cast<size_t>(

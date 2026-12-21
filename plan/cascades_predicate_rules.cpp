@@ -448,7 +448,9 @@ std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
   if (tag == Tag::kConstantValue) {
     const Value& v = ValOf(e);
     return v.IsNull() ? std::optional(VT::kNull)
-                      : opt(!v.IsInterval() && !IsComposite(v.type), v.type);
+                      : opt(!(v.type == VT::kVarChar && v.IsInterval()) &&
+                                !IsComposite(v.type),
+                            v.type);
   }
   if (tag == Tag::kColumnValue) {
     const auto ct = ResolveMemoColumnType(m, ColOf(e));
@@ -1438,7 +1440,7 @@ void InListToSemiJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const Str ct = "in_const_" + tcol->name;
   Column kc(tcol->name, v0.type);
   kc.SetUnsigned(v0.IsUnsigned());
-  kc.SetInterval(v0.IsInterval());
+  kc.SetInterval(v0.type == VT::kVarChar && v0.IsInterval());
   const Expr rhs = ColumnValueExp(Col(ct, tcol->name));
   const GId cg = Derive(m, {}, "in_list_table:" + fp,
                         {.operation = Op::kValues,
@@ -1997,7 +1999,7 @@ void ValuesFoldUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
       const bool val_ok = c >= rows[0].Count() || rows[0][c].IsNull() ||
                           (rows[0][c].type == fc.Type() &&
                            rows[0][c].IsUnsigned() == fc.IsUnsigned() &&
-                           rows[0][c].IsInterval() == fc.IsInterval() &&
+                           rows[0][c].IsInterval() == ColumnIsInterval(fc) &&
                            rows[0][c].Collation() == fc.GetCollation());
       if (!col_ok || !val_ok) {
         return;
@@ -2053,16 +2055,28 @@ void CastPushOnCmp(const Bindings& bd, Memo& m, GId g, const LE& expr) {
             : (src == VT::kDouble && OneOf(up, "FLOAT64", "DOUBLE")) ? "FLOAT64"
             : (src == VT::kDate && OneOf(up, "DATE", "TIMESTAMP", "DATETIME"))
                 ? "DATE"
-                : nullptr;
+            : (src == VT::kTimestamp && up == "TIMESTAMP") ? "TIMESTAMP"
+            : (src == VT::kDatetime && up == "DATETIME")   ? "DATETIME"
+            : (src == VT::kTime && up == "TIME")           ? "TIME"
+            : (src == VT::kInterval && up == "INTERVAL")   ? "INTERVAL"
+                                                           : nullptr;
         if (back == nullptr) {
           return std::nullopt;
+        }
+        if (cv.type == src && OneOf(src, VT::kTimestamp, VT::kDatetime,
+                                    VT::kTime, VT::kInterval)) {
+          return hit->on_left ? BinaryExpressionExp(cast.Child(), hit->raw_op,
+                                                    *hit->cside)
+                              : BinaryExpressionExp(*hit->cside, hit->raw_op,
+                                                    cast.Child());
         }
         auto eval_cast = [&](const Expr& x, const Str& t) {
           return CastExpressionExp(x, t, cast.ReturnNullOnError())
               ->TryEvaluate(Row(), Schema());
         };
         const auto folded = eval_cast(*hit->cside, back);
-        if (!folded.HasValue() || folded.Value().IsNull()) {
+        if (!folded.HasValue() || folded.Value().IsNull() ||
+            folded.Value().type != src) {
           return std::nullopt;
         }
         const Expr nar = ConstantValueExp(folded.Value());
@@ -2145,7 +2159,8 @@ void CmpSelfPreds(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         const Col& cn = ColOf(b.Left());
         const Column* cm = LookupMemoCol(m, cn);
         if (cm == nullptr ||
-            (!OneOf(cm->Type(), VT::kInt64, VT::kDate, VT::kVarChar) &&
+            (!OneOf(cm->Type(), VT::kInt64, VT::kDate, VT::kVarChar,
+                    VT::kTimestamp, VT::kDatetime, VT::kTime, VT::kInterval) &&
              (cm->Type() != VT::kBytes || cm->IsVector()))) {
           return std::nullopt;
         }

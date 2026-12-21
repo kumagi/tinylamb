@@ -22,6 +22,7 @@
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/implementation_rules.hpp"
 #include "plan/optimizer_test.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/sample_plan.hpp"
@@ -30,6 +31,8 @@
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "type/collation.hpp"
+#include "type/date.hpp"
+#include "type/interval.hpp"
 
 namespace tinylamb {
 
@@ -3761,6 +3764,140 @@ TEST_F(OptimizerTest,
   EXPECT_EQ(key_only_plan->NodeKind(), PlanKind::kProjection);
   EXPECT_FALSE(key_only_plan->ExplainInfo().estimated_rows.has_value());
 
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, NativeTemporalDomainGuardsSelfComparisonsAndMinMaxIndex) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    const Schema sc(
+        "TempT",
+        {Column("ts", ValueType::kTimestamp, Constraint(Constraint::kNotNull)),
+         Column("dt", ValueType::kDatetime, Constraint(Constraint::kNotNull)),
+         Column("tm", ValueType::kTime, Constraint(Constraint::kNotNull)),
+         Column("iv", ValueType::kInterval, Constraint(Constraint::kNotNull))});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    (void)tbl;
+    ASSERT_SUCCESS(
+        rs_->CreateIndex(setup, "TempT", IndexSchema("idx_temp_ts", {0})));
+    ASSERT_SUCCESS(
+        rs_->CreateIndex(setup, "TempT", IndexSchema("idx_temp_dt", {1})));
+    ASSERT_SUCCESS(
+        rs_->CreateIndex(setup, "TempT", IndexSchema("idx_temp_tm", {2})));
+    ASSERT_SUCCESS(
+        rs_->CreateIndex(setup, "TempT", IndexSchema("idx_temp_iv", {3})));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  const auto dump_plan = [](const Plan& p) {
+    std::ostringstream oss;
+    p->Dump(oss, 0);
+    return oss.str();
+  };
+  const auto has_empty_node = [&](const Plan& p) {
+    return p->NodeKind() == PlanKind::kEmpty ||
+           dump_plan(p).find("Empty") != std::string::npos;
+  };
+  const Value ts1 = Value::Timestamp(
+      TimestampValue{.seconds = 100, .nanos = 0, .reserved = 0});
+  const Value ts2 = Value::Timestamp(
+      TimestampValue{.seconds = 100, .nanos = 1, .reserved = 0});
+  const Value iv1 =
+      Value::Interval(IntervalValue{.months = 0, .days = 1, .nanos = 0});
+  const Value iv2 =
+      Value::Interval(IntervalValue{.months = 0, .days = 2, .nanos = 0});
+
+  TransactionContext ctx = rs_->BeginContext();
+  for (const char* name : {"ts", "dt", "tm", "iv"}) {
+    const Expression col = ColumnValueExp(ColumnName("TempT", name));
+    const QueryData lt_q{
+        {"TempT"},
+        BinaryExpressionExp(col, BinaryOperation::kLessThan, col),
+        {NamedExpression(name, col)}};
+    ASSIGN_OR_ASSERT_FAIL(Plan, lt_plan, Optimizer::Optimize(lt_q, ctx));
+    EXPECT_TRUE(has_empty_node(lt_plan)) << name << ": " << dump_plan(lt_plan);
+
+    const QueryData eq_q{
+        {"TempT"},
+        BinaryExpressionExp(col, BinaryOperation::kEquals, col),
+        {NamedExpression(name, col)}};
+    ASSIGN_OR_ASSERT_FAIL(Plan, eq_plan, Optimizer::Optimize(eq_q, ctx));
+    const std::string eq_dump = dump_plan(eq_plan);
+    EXPECT_FALSE(has_empty_node(eq_plan)) << name << ": " << eq_dump;
+    EXPECT_EQ(eq_dump.find(std::string(name) + " = "), std::string::npos)
+        << name << ": " << eq_dump;
+  }
+
+  const Expression ts_col = ColumnValueExp(ColumnName("TempT", "ts"));
+  const QueryData ts_str_q{
+      {"TempT"},
+      BinaryExpressionExp(
+          BinaryExpressionExp(
+              ts_col, BinaryOperation::kEquals,
+              ConstantValueExp(Value("2020-01-01 00:00:00+00"))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(ts_col, BinaryOperation::kEquals,
+                              ConstantValueExp(Value("2020-01-01 00:00:00Z")))),
+      {NamedExpression("ts", ts_col)}};
+  const QueryData ts_nat_q{
+      {"TempT"},
+      BinaryExpressionExp(BinaryExpressionExp(ts_col, BinaryOperation::kEquals,
+                                              ConstantValueExp(ts1)),
+                          BinaryOperation::kAnd,
+                          BinaryExpressionExp(ts_col, BinaryOperation::kEquals,
+                                              ConstantValueExp(ts2))),
+      {NamedExpression("ts", ts_col)}};
+  const Expression iv_col = ColumnValueExp(ColumnName("TempT", "iv"));
+  const QueryData iv_str_q{
+      {"TempT"},
+      BinaryExpressionExp(
+          BinaryExpressionExp(iv_col, BinaryOperation::kEquals,
+                              ConstantValueExp(Value("0-0 1 0:0:0"))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(iv_col, BinaryOperation::kEquals,
+                              ConstantValueExp(Value("0-0 01 0:0:0")))),
+      {NamedExpression("iv", iv_col)}};
+  const QueryData iv_nat_q{
+      {"TempT"},
+      BinaryExpressionExp(BinaryExpressionExp(iv_col, BinaryOperation::kEquals,
+                                              ConstantValueExp(iv1)),
+                          BinaryOperation::kAnd,
+                          BinaryExpressionExp(iv_col, BinaryOperation::kEquals,
+                                              ConstantValueExp(iv2))),
+      {NamedExpression("iv", iv_col)}};
+
+  ASSIGN_OR_ASSERT_FAIL(Plan, ts_str_plan, Optimizer::Optimize(ts_str_q, ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, ts_nat_plan, Optimizer::Optimize(ts_nat_q, ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, iv_str_plan, Optimizer::Optimize(iv_str_q, ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, iv_nat_plan, Optimizer::Optimize(iv_nat_q, ctx));
+  EXPECT_FALSE(has_empty_node(ts_str_plan)) << dump_plan(ts_str_plan);
+  EXPECT_TRUE(has_empty_node(ts_nat_plan)) << dump_plan(ts_nat_plan);
+  EXPECT_FALSE(has_empty_node(iv_str_plan)) << dump_plan(iv_str_plan);
+  EXPECT_TRUE(has_empty_node(iv_nat_plan)) << dump_plan(iv_nat_plan);
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("TempT"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                        ctx.GetStats("TempT"));
+  cascades::RuleContext rctx;
+  rctx.tables = {{"TempT", tbl}};
+  rctx.statistics = {{"TempT", st}};
+  const QueryData mm_q{{"TempT"}, nullptr, {}};
+  for (const auto& [name, vt] : std::vector<std::pair<const char*, ValueType>>{
+           {"ts", ValueType::kTimestamp},
+           {"dt", ValueType::kDatetime},
+           {"tm", ValueType::kTime}}) {
+    const std::vector<NamedExpression> items{NamedExpression(
+        "m",
+        AggregateExpressionExp(AggregationType::kMin,
+                               ColumnValueExp(ColumnName("TempT", name))))};
+    ASSIGN_OR_ASSERT_FAIL(Plan, mm,
+                          OptimizeMinMaxIndex(mm_q, nullptr, items, rctx));
+    EXPECT_EQ(mm->NodeKind(), PlanKind::kMinMaxIndex);
+    EXPECT_EQ(mm->GetSchema().GetColumn(0).Type(), vt);
+  }
+  const std::vector<NamedExpression> iv_items{NamedExpression(
+      "m", AggregateExpressionExp(AggregationType::kMin, iv_col))};
+  EXPECT_EQ(OptimizeMinMaxIndex(mm_q, nullptr, iv_items, rctx).GetStatus(),
+            Status::kNotImplemented);
   ASSERT_SUCCESS(ctx.Abort());
 }
 

@@ -193,6 +193,8 @@ bool IsRedundantEquiJoinConj(const Plan& plan, const Schema& psc,
   const bool safe_type =
       col1.Type() == col2.Type() && col1.IsUnsigned() == col2.IsUnsigned() &&
       (col1.Type() == VT::kInt64 || col1.Type() == VT::kDate ||
+       col1.Type() == VT::kTimestamp || col1.Type() == VT::kDatetime ||
+       col1.Type() == VT::kTime || col1.Type() == VT::kInterval ||
        (col1.Type() == VT::kVarChar &&
         col1.GetCollation() == col2.GetCollation()));
   return safe_type && PredEnforcedByEquiJoin(plan, psc, o1, o2);
@@ -3942,8 +3944,12 @@ StatusOr<Plan> OptimizeMinMaxIndex(const QueryData& query,
   const int slot = ColOff(agg.Child(), tbl.GetSchema());
   const Column* tc =
       slot >= 0 ? &tbl.GetSchema().GetColumn(ToSz(slot)) : nullptr;
+  // kInterval stays excluded until DecodeMemcomparableValue(tag 7) returns
+  // native ValueType::kInterval instead of legacy tagged kVarChar.
   if (tc == nullptr || !tc->IsNotNull() || tc->IsUnsigned() ||
-      (tc->Type() != VT::kDate && tc->Type() != VT::kInt64)) {
+      (tc->Type() != VT::kDate && tc->Type() != VT::kInt64 &&
+       tc->Type() != VT::kTimestamp && tc->Type() != VT::kDatetime &&
+       tc->Type() != VT::kTime)) {
     return Status::kNotImplemented;
   }
   for (size_t i = 0; i < tbl.IndexCount(); ++i) {
@@ -3963,12 +3969,26 @@ StatusOr<Plan> OptimizeMinMaxIndex(const QueryData& query,
 namespace {
 
 std::string SqlTypeNameForNullCast(VT t) {
-  return t == VT::kInt64
-             ? "INT64"
-             : (t == VT::kDouble
-                    ? "FLOAT64"
-                    : (t == VT::kVarChar ? "STRING"
-                                         : (t == VT::kDate ? "DATE" : "")));
+  switch (t) {
+    case VT::kInt64:
+      return "INT64";
+    case VT::kDouble:
+      return "FLOAT64";
+    case VT::kVarChar:
+      return "STRING";
+    case VT::kDate:
+      return "DATE";
+    case VT::kTimestamp:
+      return "TIMESTAMP";
+    case VT::kDatetime:
+      return "DATETIME";
+    case VT::kTime:
+      return "TIME";
+    case VT::kInterval:
+      return "INTERVAL";
+    default:
+      return "";
+  }
 }
 
 struct AntiJoinRightInfo {

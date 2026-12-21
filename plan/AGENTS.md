@@ -94,8 +94,10 @@ Wave 10, resolving V4 layering debt).
   gracefully (`Degraded`). `Memo::CutConnected(left_mask, within_mask)` rejects
   hyperedges spanning outside `within_mask` (`(mask & ~within_mask) == 0`);
   `cascades.cpp` and `cascades_predicate_rules.cpp` support `ValueType::kBytes`
-  constant/predicate rules and propagate errors cleanly via `StatusOr` (no
-  `CHECK_MSG` abort). `PlanAlternative::child_cost_override` +
+  and native temporal (`kTimestamp`/`kDatetime`/`kTime`/`kInterval`)
+  constant/predicate rules (alongside transitional legacy `TextDomain`/
+  `CivilKind`/`Column::IsInterval()` until `B.2c`) and propagate errors cleanly
+  via `StatusOr` (no `CHECK_MSG` abort). `PlanAlternative::child_cost_override` +
   `BestPlan::children_cost` allow `IndexJoin`, `LateMaterializationJoin`, and
   `Limit(Sort->TopN)` to price local work without double-counting child costs.
   `SearchEngine` caches one canonical `GroupCardinality` per

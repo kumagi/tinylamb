@@ -51,7 +51,10 @@ using TVec = std::vector<NE>;
 using AggVec = std::vector<const AggregateExpression*>;
 using Bld = RuleBuilder;
 
-bool ScalarDom(VT t) { return OneOf(t, VT::kInt64, VT::kDate, VT::kVarChar); }
+bool ScalarDom(VT t) {
+  return OneOf(t, VT::kInt64, VT::kDate, VT::kVarChar, VT::kTimestamp,
+               VT::kDatetime, VT::kTime, VT::kInterval);
+}
 bool SafeScalar(const Memo& m, const Expr& e) {
   return e && !ContainsAggregate(e) && !TreeContainsWindowCall(e) &&
          SafePlannerExpression(m, e);

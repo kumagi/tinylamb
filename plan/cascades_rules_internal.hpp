@@ -213,6 +213,10 @@ bool SelectionMayStrengthenSharedScans(const Memo& memo,
                                        GroupId selection_group);
 void InheritBranchLocal(Memo& memo, GroupId derived, GroupId source);
 bool ContainsAggregate(const Expression& expression);
+// Transitional until B.2c removes legacy Column::IsInterval().
+inline bool ColumnIsInterval(const Column& col) {
+  return col.Type() == ValueType::kInterval || col.IsInterval();
+}
 bool ColumnsProvenDifferentType(const Memo& memo, const ColumnName& left,
                                 const ColumnName& right);
 bool ColumnHasNonBinaryCollation(const Memo& memo, const ColumnName& col);
