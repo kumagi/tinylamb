@@ -199,6 +199,18 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 STRING と BYTES の定数も既存のスライス結果の規約で出力する。[SliceLiteralResultsOutliveReboundFrames](../../executor/high_ir_test.cpp) は埋め込み NUL を含む値と空の値を同じステージに順次束縛し、フレームの解放後に両方の出力を検査する。照合順序付きの定数や JSON は対象外。
 
+**W2.3 の撤去前に確認する呼出元**。`2265be11` で [BatchExpression::Bind](../../executor/detail/batch_expression.cpp) は LambIR に束縛できない式に対して VM を生成できる。次の経路で VM が不要になったことを個別に確認する。
+
+| 呼出元 | 置換後も確認する動作 |
+|---|---|
+| [選択](../../executor/selection.cpp)・[射影](../../executor/projection.cpp) | 短いバッチ、ワーカー複製、共通式を加えた入力、旧 JIT 昇格前後の結果とエラー順 |
+| [パイプライン走査・射影](../../executor/detail/pipeline/pipeline_ops.cpp) | 走査の論理積の再評価、相関呼出しのガード、直接列と計算列の混在、出力順の再実行 |
+| [走査残余](../../executor/detail/scan_filter.cpp)・[クロス結合](../../executor/detail/pipeline/ooc_join_cte_sources.cpp) | RowEvaluator の単一行・左右ペア・独立した選択ベクトル、必要列数が足りないときの再評価 |
+| [ハッシュ結合](../../executor/detail/pipeline/ooc_hash_join_sink.cpp) | 候補に必要な列だけに再束縛した ON 条件の厳密評価と、退避時の元スキーマによる再実行 |
+| [旧 JIT](../../expression/jit.cpp)・[式ファザー](../../expression/expression_fuzzer.cpp)・[式ベンチ](../../benchmark/expression_jit_benchmark.cpp) | 直接コンパイルの参照を除去し、符号化列、AST 差分、再束縛の検査を移す |
+
+**W2.1・W2.2 の統合検証**。動的 STRING IN（`25fd44cf`）、BYTES 比較（`def8539c`）、固定幅の行不変式（`2265be11`）を含む LLVM 有効の非 scale CTest は 7,055 件中 7,052 件成功、3 件スキップ。LLVM 無効の対象 876 件は 783 件成功、93 件スキップ。SQL・式・退避オラクルはそれぞれ 141・5,320・10 回で不一致なし。退避オラクルは最後の入力を終えて 229 秒で正常終了した。[TPC-H SF1 の記録](../../BenchmarkHistory.md) では 1T・8T とも全 22 問で結果が一致し、選択と射影の JIT 実行を確認した。個別命令の検証には [78 の差分試験](78-verification.md) を使う。
+
 **W1〜W2 の検証記録**。`304b3ac1` 時点の LLVM 有効の非 scale CTest は 6,947 件中 6,944 件成功、3 件スキップ、失敗なし。LLVM 有効・無効で HighProgram 各 186 件成功。SQL・式・退避の各オラクルは順に 102・3,691・14 回で不一致なし。
 
 集約キーの再利用と集約入力の DAG 化の各段階で 30 分ずつ退避ファジングを実施した。前者は 2,144 セッション、695,365 回の照合、後者は 820 セッション、256,711 回の照合。結果の不一致とワーカー異常はなかったが、標準の 120 秒制限で `sweep` がそれぞれ 6 件と 3 件時間切れになった。対象 seed は 232、958、1283、1410、1823、2073 と 9130、9526、9573。診断用に操作 420 秒、セッション 600 秒で各入力を再実行し、全件で `signature: ok` を確認した。seed 9573 を 3 操作に最小化した入力でも標準制限を超えた。診断実行は全体で 122.11 秒、照合成功。標準制限での時間切れは未解決とする。

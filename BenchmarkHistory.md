@@ -39,6 +39,25 @@ zero spill bytes. The shared-host timing caveat still applies.
 | 1 | 3647.15 | 3653.11 | 2117.37 | 1/22 | 1.972 | 1.677 | 3.696 | 2.133 |
 | 8 | 761.58 | 767.00 | 476.81 | 5/22 | 1.605 | 1.673 | 4.027 | 1.701 |
 
+### LambIR dynamic IN and fixed-width invariant follow-up
+
+At `2265be11`, repeated the same SF1 protocol with the v7 fixture and
+identical binaries for both runs (SHA-256 prefix `8931422f41fa`). All 22
+queries returned nonempty results matching DuckDB at both thread counts.
+Selection JIT batches totaled 15,291 / 15,234 and projection JIT batches
+totaled 99 / 99. Both runs reported zero spill bytes.
+
+| Threads | Exec ms | Native ms | DuckDB ms | Wins | Geo ratio | Median ratio | p90 | Geo without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3013.55 | 3018.39 | 1656.09 | 1/22 | 2.029 | 1.777 | 3.485 | 2.191 |
+| 8 | 598.24 | 602.53 | 387.00 | 5/22 | 1.513 | 1.427 | 3.654 | 1.615 |
+
+TinyLamb won Q21 at 1T and Q2, Q11, Q14, Q21 and Q22 at 8T. Q19 and
+Q7 still had the largest absolute gaps at both thread counts. Concurrent
+builds and fuzzing on Thunder limit timing comparisons across revisions.
+The stage counters establish JIT use across the suite. Individual scalar
+operations are checked separately in the HighProgram tests.
+
 ## 2026-12-21 — LambIR calendar ABI and shared projections
 
 Thunder, native TPC-H SF1 at `643f9bb6`, DuckDB 1.5.5. Both runs used the
