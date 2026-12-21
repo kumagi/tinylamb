@@ -775,8 +775,8 @@ TEST(SqlTemplateTest, TimestampLiteralParametersAreUtcNormalized) {
   const SqlTemplate one =
       ExtractSqlTemplate("SELECT TIMESTAMP '2024-01-01 00:00:00+09:00';");
   ASSERT_EQ(one.parameters.size(), 1U);
-  EXPECT_EQ(one.parameters[0].type, ValueType::kVarChar);
-  EXPECT_EQ(one.parameters[0].value.varchar_value, "2023-12-31 15:00:00+00");
+  EXPECT_EQ(one.parameters[0].type, ValueType::kTimestamp);
+  EXPECT_EQ(one.parameters[0].AsString(), "2023-12-31 15:00:00+00");
 
   // Plain strings and non-TIMESTAMP keywords must stay untouched.
   const SqlTemplate plain =
@@ -1249,8 +1249,8 @@ TEST(SqlTemplateTest, TimestampCommentAndTypedArrayNormalizeOnBind) {
       ExtractSqlTemplate("SELECT TIMESTAMP /*c*/ '2026-01-01 05:00:00+02:00';");
   ASSERT_TRUE(commented.templatable);
   ASSERT_EQ(commented.parameters.size(), 1U);
-  EXPECT_EQ(commented.parameters[0].value.varchar_value,
-            "2026-01-01 03:00:00+00");
+  EXPECT_EQ(commented.parameters[0].type, ValueType::kTimestamp);
+  EXPECT_EQ(commented.parameters[0].AsString(), "2026-01-01 03:00:00+00");
 
   if (GoogleSqlFrontend::Available()) {
     auto original = ParseSql(
@@ -1265,12 +1265,14 @@ TEST(SqlTemplateTest, TimestampCommentAndTypedArrayNormalizeOnBind) {
     ASSERT_EQ(sel.SelectList().size(), 1U);
     const auto& arr = sel.SelectList()[0].expression->AsArrayExpression();
     ASSERT_EQ(arr.Elements().size(), 2U);
-    EXPECT_EQ(
-        arr.Elements()[0]->AsConstantValue().GetValue().value.varchar_value,
-        "2026-02-01 05:00:00+00");
-    EXPECT_EQ(
-        arr.Elements()[1]->AsConstantValue().GetValue().value.varchar_value,
-        "2026-02-01 06:00:00+00");
+    EXPECT_EQ(arr.Elements()[0]->AsConstantValue().GetValue().type,
+              ValueType::kTimestamp);
+    EXPECT_EQ(arr.Elements()[0]->AsConstantValue().GetValue().AsString(),
+              "2026-02-01 05:00:00+00");
+    EXPECT_EQ(arr.Elements()[1]->AsConstantValue().GetValue().type,
+              ValueType::kTimestamp);
+    EXPECT_EQ(arr.Elements()[1]->AsConstantValue().GetValue().AsString(),
+              "2026-02-01 06:00:00+00");
 
     auto invalid = BindStatementLiterals(
         *original, {Value("2026-02-01 07:00:00+02:00"), Value("not-a-ts")});
@@ -1390,6 +1392,15 @@ TEST(SqlTemplateTest, NativeTemporalLiteralFormattingAndBinding) {
             "DATETIME '1970-01-02 00:00:00.500', "
             "TIME '01:01:01', "
             "INTERVAL '-1-2 -3 -4:5:6.123456789' YEAR TO SECOND;");
+  const auto ts_exp = ExpandDollarParameters("SELECT $1;", {ts});
+  ASSERT_TRUE(ts_exp.HasValue()) << ts_exp.GetStatus();
+  EXPECT_TRUE(ts_exp.Value().templatable);
+  EXPECT_EQ(ts_exp.Value().fingerprint, "SELECT TIMESTAMP '?';");
+  for (const Value& non_tpl : {dt, tm, iv}) {
+    const auto res = ExpandDollarParameters("SELECT $1;", {non_tpl});
+    ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+    EXPECT_FALSE(res.Value().templatable);
+  }
   if (GoogleSqlFrontend::Available()) {
     auto parsed = ParseSql(expanded.Value().expanded_sql);
     ASSERT_NE(parsed, nullptr);

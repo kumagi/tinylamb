@@ -19,11 +19,13 @@
 #include "expression/named_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_ast_visitor_internal.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -631,15 +633,15 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
       {"double", VT::kDouble},
       {"float64", VT::kDouble},
       {"date", VT::kDate},
-      {"interval", VT::kVarChar, 64, 4},
+      {"interval", VT::kInterval},
       {"string", VT::kVarChar, 64, 0, TD::kString},
       {"varchar", VT::kVarChar, 64, 0, TD::kString},
       {"char", VT::kVarChar, 64, 0, TD::kString},
-      {"timestamp", VT::kVarChar, 64, 0, TD::kTimestamp},
+      {"timestamp", VT::kTimestamp},
       {"bytes", VT::kBytes},
       {"vector", VT::kBytes},
-      {"datetime", VT::kVarChar},
-      {"time", VT::kVarChar},
+      {"datetime", VT::kDatetime},
+      {"time", VT::kTime},
       {"json", VT::kVarChar},
   }};
   ColumnTypeInfo info;
@@ -653,7 +655,6 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
             .is_interval = (it->flags & 4) != 0,
             .text_domain = it->td,
             .numeric_kind = it->nk};
-    info.civil_kind = CivilKindForSqlType(t);
   } else if (t == "array" || t.starts_with("array<")) {
     info.type = VT::kArray;
   } else {
@@ -1662,6 +1663,38 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
       col.SetCollation(static_cast<uint8_t>(*coll));
     }
     if (def_val.has_value()) {
+      if (def_val->type == ValueType::kVarChar) {
+        const SV raw = def_val->value.varchar_value;
+        if (col.Type() == ValueType::kTimestamp && !def_val->IsInterval() &&
+            !def_val->IsJson()) {
+          auto parsed = ParseTimestampText(raw);
+          if (!parsed) {
+            return AstErr("invalid TIMESTAMP DEFAULT for column " + col_name);
+          }
+          *def_val = Value::Timestamp(*parsed);
+        } else if (col.Type() == ValueType::kDatetime &&
+                   !def_val->IsInterval() && !def_val->IsJson()) {
+          auto parsed = ParseDatetimeText(raw);
+          if (!parsed) {
+            return AstErr("invalid DATETIME DEFAULT for column " + col_name);
+          }
+          *def_val = Value::Datetime(*parsed);
+        } else if (col.Type() == ValueType::kTime && !def_val->IsInterval() &&
+                   !def_val->IsJson()) {
+          auto parsed = ParseTimeText(raw);
+          if (!parsed) {
+            return AstErr("invalid TIME DEFAULT for column " + col_name);
+          }
+          *def_val = Value::TimeFromNanos(*parsed);
+        } else if (col.Type() == ValueType::kInterval && !def_val->IsJson()) {
+          auto parsed = IntervalValue::TryParse(raw);
+          if (!parsed) {
+            return AstErr("invalid INTERVAL DEFAULT for column " + col_name +
+                          ": " + parsed.GetStatus().GetMessage());
+          }
+          *def_val = Value::Interval(parsed.Value());
+        }
+      }
       RETURN_IF_FAIL(col.ValidateAndCoerceValue(&*def_val));
     }
     cols.push_back(std::move(col));

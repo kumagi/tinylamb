@@ -634,7 +634,7 @@ struct SqlScanner {
         const SV sv = val.value.varchar_value;
         if (sv.find('\0') == kNpos &&
             (!EndsWithKeyword(last_non_trivia_end, "TIMESTAMP") ||
-             NormalizeTimestampText(Str(sv)).has_value())) {
+             ParseTimestampText(sv).has_value())) {
           fp_lit = "'?'";
           bind_default = Value(Str());
         }
@@ -643,6 +643,9 @@ struct SqlScanner {
         bind_default = Value::Bytes(Str());
       } else if (val.type == VT::kDate) {
         fp_lit = "DATE '?'";
+        bind_default = val;
+      } else if (val.type == VT::kTimestamp) {
+        fp_lit = "TIMESTAMP '?'";
         bind_default = val;
       }
     }
@@ -727,22 +730,24 @@ struct SqlScanner {
         out.templatable = decode_ok = false;
       }
     }
+    optional<TimestampValue> parsed_ts;
     if (decode_ok) {
       const size_t kw_end = (is_raw || is_bytes) ? 0 : last_non_trivia_end;
       out.templatable =
           out.templatable && !EndsWithAnyKeyword(kw_end, {"DATETIME", "TIME"});
       if (EndsWithKeyword(kw_end, "TIMESTAMP")) {
-        if (auto norm = NormalizeTimestampText(literal)) {
-          literal = std::move(*norm);
-        } else {
+        parsed_ts = ParseTimestampText(literal);
+        if (!parsed_ts.has_value()) {
           out.templatable = false;
         }
       }
       last_non_trivia_end = i;
     }
-    AppendInline(decode_ok && is_bytes ? Value::Bytes(std::move(literal))
-                                       : Value(std::move(literal)),
-                 "'?'");
+    Value inline_val = parsed_ts.has_value() ? Value::Timestamp(*parsed_ts)
+                       : (decode_ok && is_bytes)
+                           ? Value::Bytes(std::move(literal))
+                           : Value(std::move(literal));
+    AppendInline(std::move(inline_val), "'?'");
   }
 
   Status ScanWord(bool was_stmt_start) {

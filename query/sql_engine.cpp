@@ -2734,13 +2734,14 @@ void EnrichColumnFromExpr(const Expr& expr, const Table* single_tbl,
     } else if (target == "BOOL" || target == "BOOLEAN") {
       col->SetType(VT::kInt64);
       col->SetBool(true);
-    } else if (const auto civil = CivilKindForSqlType(target);
-               civil != CivilKind::kNone) {
-      col->SetType(VT::kVarChar);
-      col->SetCivilKind(civil);
+    } else if (target == "TIMESTAMP") {
+      col->SetType(VT::kTimestamp);
+    } else if (target == "DATETIME") {
+      col->SetType(VT::kDatetime);
+    } else if (target == "TIME") {
+      col->SetType(VT::kTime);
     } else if (target == "INTERVAL") {
-      col->SetType(VT::kVarChar);
-      col->SetInterval(true);
+      col->SetType(VT::kInterval);
     } else if (target == "BIGNUMERIC") {
       col->SetType(VT::kNumeric);
       col->SetDeclaredNumericKind(DeclaredNumericKind::kBigNumeric);
@@ -2754,10 +2755,9 @@ void EnrichColumnFromExpr(const Expr& expr, const Table* single_tbl,
   } else if (expr && (expr->Type() == TT::kIntervalExp ||
                       (expr->Type() == TT::kConstantValue &&
                        AsConst(expr).IsInterval()))) {
-    col->SetType(VT::kVarChar);
-    col->SetInterval(true);
+    col->SetType(VT::kInterval);
     if (type_out != nullptr) {
-      *type_out = VT::kVarChar;
+      *type_out = VT::kInterval;
     }
   } else if ((single_tbl != nullptr) && expr &&
              expr->Type() == TT::kColumnValue) {
@@ -3460,16 +3460,14 @@ class StatementClockFolder {
     }
   }
   void EnsurePinned() {
-    if (!pinned_utc_ts_.empty()) {
+    if (pinned_utc_ts_.has_value()) {
       return;
     }
     const std::time_t now =
         std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    std::tm utc{};
-    pl::GmTime(static_cast<int64_t>(now), &utc);
-    std::array<char, 32> buf{};
-    if (std::strftime(buf.data(), buf.size(), "%Y-%m-%d %H:%M:%S", &utc) > 0) {
-      pinned_utc_ts_ = string(buf.data()) + "+00";
+    if (auto ts = TryMakeTimestamp(static_cast<int64_t>(now), 0);
+        ts.HasValue()) {
+      pinned_utc_ts_ = ts.Value();
     }
   }
   Expr RewriteExpr(const Expr& expr, bool* changed) {
@@ -3513,22 +3511,22 @@ class StatementClockFolder {
       };
       if (base == "current_timestamp" && children.empty()) {
         EnsurePinned();
-        if (!pinned_utc_ts_.empty()) {
+        if (pinned_utc_ts_.has_value()) {
           mark();
-          return ConstantValueExp(Value(string(pinned_utc_ts_)));
+          return ConstantValueExp(Value::Timestamp(*pinned_utc_ts_));
         }
       } else if ((base == "current_datetime" || base == "current_date" ||
                   base == "current_time") &&
                  children.size() <= 1) {
         EnsurePinned();
-        if (!pinned_utc_ts_.empty()) {
+        if (pinned_utc_ts_.has_value()) {
           const string ef = "extract_" + string(base.substr(8));
           if (children.empty() || IsConst(children[0])) {
             Value tz = children.empty()
                            ? Value(GetDefaultTimeZone())
                            : children[0]->AsConstantValue().GetValue();
             if (auto val = ExecuteFunction(
-                    ef, {Value(string(pinned_utc_ts_)), std::move(tz)});
+                    ef, {Value::Timestamp(*pinned_utc_ts_), std::move(tz)});
                 val.HasValue()) {
               mark();
               return ConstantValueExp(val.MoveValue());
@@ -3540,7 +3538,7 @@ class StatementClockFolder {
           } else if (children[0]) {
             mark();
             Expr ext = FunctionCallExp(
-                ef, {ConstantValueExp(Value(string(pinned_utc_ts_))),
+                ef, {ConstantValueExp(Value::Timestamp(*pinned_utc_ts_)),
                      std::move(children[0])});
             return safe ? FunctionCallExp("nulliferror", {std::move(ext)})
                         : ext;
@@ -3690,7 +3688,7 @@ class StatementClockFolder {
       stmt = std::move(rb);
     }
   }
-  string pinned_utc_ts_;
+  optional<TimestampValue> pinned_utc_ts_;
   bool folded_any_{false};
   unordered_set<const SelStmt*> visited_;
 };

@@ -468,22 +468,16 @@ TEST_F(SqlFunctionEdgeTest, PinnedScalarTable) {
        "UTC')",
        R"sql("2026-01-02 03:04:05+00")sql"},
       {"SELECT TIMESTAMP '2026-01-02 03:04:05.123456789+00'",
-       R"sql("2026-01-02 03:04:05.123456789+00")sql"},
+       "2026-01-02 03:04:05.123456789+00"},
       {"SELECT TIMESTAMP '2026-01-02 03:04:05+05:30'",
-       R"sql("2026-01-01 21:34:05+00")sql"},
+       "2026-01-01 21:34:05+00"},
       {"SELECT TIMESTAMP '2026-01-02 03:04:05-08:00'",
-       R"sql("2026-01-02 11:04:05+00")sql"},
-      {"SELECT TIMESTAMP '2026-01-02 03:04:05 UTC'",
-       R"sql("2026-01-02 03:04:05+00")sql"},
-      {"SELECT TIMESTAMP '2026-01-02 03:04'",
-       R"sql("2026-01-02 03:04:00+00")sql"},
-      {"SELECT DATETIME '2026-01-02T03:04:05'",
-       R"sql("2026-01-02T03:04:05")sql"},
-      {"SELECT DATETIME '2026-01-02 03:04:05.5'",
-       R"sql("2026-01-02 03:04:05.5")sql"},
-      {"SELECT DATETIME '03:04:05'", R"sql("03:04:05")sql"},
-      {"SELECT TIMESTAMP '2026-01-02 23:59:59+00'",
-       R"sql("2026-01-02 23:59:59+00")sql"},
+       "2026-01-02 11:04:05+00"},
+      {"SELECT TIMESTAMP '2026-01-02 03:04:05 UTC'", "2026-01-02 03:04:05+00"},
+      {"SELECT TIMESTAMP '2026-01-02 03:04'", "2026-01-02 03:04:00+00"},
+      {"SELECT DATETIME '2026-01-02T03:04:05'", "2026-01-02 03:04:05"},
+      {"SELECT DATETIME '2026-01-02 03:04:05.5'", "2026-01-02 03:04:05.500"},
+      {"SELECT TIMESTAMP '2026-01-02 23:59:59+00'", "2026-01-02 23:59:59+00"},
       {"SELECT EXTRACT(WEEK FROM DATE '2026-01-01')", "0"},
       {"SELECT EXTRACT(DAYOFYEAR FROM DATE '2026-05-01')", "121"},
       {"SELECT EXTRACT(ISOYEAR FROM DATE '2026-01-01')", "2026"},
@@ -541,6 +535,10 @@ TEST_F(SqlFunctionEdgeTest, PinnedScalarTable) {
   EXPECT_THROW(RunSql(engine_.get(), context_.get(),
                       "SELECT GET_FIELD(STRUCT(1 AS a), 'z')"),
                std::exception);
+  // Bare time-of-day is not a valid GoogleSQL DATETIME literal.
+  EXPECT_THROW(
+      RunSql(engine_.get(), context_.get(), "SELECT DATETIME '03:04:05'"),
+      std::exception);
 }
 
 TEST_F(SqlFunctionEdgeTest, BatchOnlyBuiltinsInInsertValues) {

@@ -187,6 +187,9 @@ TEST_F(NestedColumnTypeTest, CivilCastsSurviveAliasesAndReopen) {
     ASSERT_TRUE(table.HasValue());
     const auto& schema = table.Value()->GetSchema();
     ASSERT_EQ(schema.ColumnCount(), 3U);
+    EXPECT_EQ(schema.GetColumn(0).Type(), ValueType::kDatetime);
+    EXPECT_EQ(schema.GetColumn(1).Type(), ValueType::kTime);
+    EXPECT_EQ(schema.GetColumn(2).Type(), ValueType::kVarChar);
     EXPECT_EQ(schema.GetColumn(0).RuntimeSqlTypeName(), "DATETIME");
     EXPECT_EQ(schema.GetColumn(1).RuntimeSqlTypeName(), "TIME");
     EXPECT_EQ(schema.GetColumn(2).RuntimeSqlTypeName(), "STRING");
@@ -194,7 +197,7 @@ TEST_F(NestedColumnTypeTest, CivilCastsSurviveAliasesAndReopen) {
     EXPECT_EQ(schema.GetColumn(1).CastTargetTypeName(), "TIME");
   }
   EXPECT_EQ(Sql("SELECT dt, tm FROM civil"),
-            std::vector<std::string>{R"("2025-04-03 12:34:56" | NULL)"});
+            std::vector<std::string>{"2025-04-03 12:34:56 | NULL"});
   EXPECT_TRUE(Sql("SELECT x, y FROM empty_civil").empty());
 }
 
@@ -211,6 +214,10 @@ TEST_F(NestedColumnTypeTest, TemporalLiteralsKeepTheirDeclaredDomains) {
   ASSERT_TRUE(table.HasValue());
   const auto& schema = table.Value()->GetSchema();
   ASSERT_EQ(schema.ColumnCount(), 4U);
+  EXPECT_EQ(schema.GetColumn(0).Type(), ValueType::kDatetime);
+  EXPECT_EQ(schema.GetColumn(1).Type(), ValueType::kTime);
+  EXPECT_EQ(schema.GetColumn(2).Type(), ValueType::kTimestamp);
+  EXPECT_EQ(schema.GetColumn(3).Type(), ValueType::kVarChar);
   EXPECT_EQ(schema.GetColumn(0).RuntimeSqlTypeName(), "DATETIME");
   EXPECT_EQ(schema.GetColumn(1).RuntimeSqlTypeName(), "TIME");
   EXPECT_EQ(schema.GetColumn(2).RuntimeSqlTypeName(), "TIMESTAMP");
@@ -218,7 +225,7 @@ TEST_F(NestedColumnTypeTest, TemporalLiteralsKeepTheirDeclaredDomains) {
   EXPECT_EQ(
       Sql("SELECT dt, tm, ts, txt FROM clock_values"),
       std::vector<std::string>{
-          R"("2024-07-01 00:00:00" | "01:02:03" | "2024-06-30 10:00:00+00" | "01:02:03")"});
+          R"(2024-07-01 00:00:00 | 01:02:03 | 2024-06-30 10:00:00+00 | "01:02:03")"});
 }
 
 TEST_F(NestedColumnTypeTest, EmptyAliasesKeepNestedFieldsAfterReopen) {

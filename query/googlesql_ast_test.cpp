@@ -766,22 +766,104 @@ TEST(GoogleSqlAstTest, WithClause) {
 TEST(GoogleSqlAstTest, CreateTableColumnTypes) {
   auto statement = VisitSql(
       "CREATE TABLE t (i INT, f FLOAT, n NUMERIC, d DOUBLE, s STRING, "
-      "c CHAR, ts TIMESTAMP, dt DATETIME, dd DATE, b BOOL);");
+      "c CHAR, ts TIMESTAMP, dt DATETIME, tm TIME, iv INTERVAL, "
+      "dd DATE, b BOOL);");
   ASSERT_TRUE(statement);
   ASSERT_EQ(statement->Type(), StatementType::kCreateTable);
   const auto& create = dynamic_cast<const CreateTableStatement&>(*statement);
   EXPECT_EQ(create.TableName(), "t");
-  ASSERT_EQ(create.Columns().size(), 10);
+  ASSERT_EQ(create.Columns().size(), 12);
   EXPECT_EQ(create.Columns()[0].Type(), ValueType::kInt64);
   EXPECT_EQ(create.Columns()[1].Type(), ValueType::kDouble);
   EXPECT_EQ(create.Columns()[2].Type(), ValueType::kNumeric);
   EXPECT_EQ(create.Columns()[3].Type(), ValueType::kDouble);
   EXPECT_EQ(create.Columns()[4].Type(), ValueType::kVarChar);
   EXPECT_EQ(create.Columns()[5].Type(), ValueType::kVarChar);
-  EXPECT_EQ(create.Columns()[6].Type(), ValueType::kVarChar);
-  EXPECT_EQ(create.Columns()[7].Type(), ValueType::kVarChar);
-  EXPECT_EQ(create.Columns()[8].Type(), ValueType::kDate);
-  EXPECT_EQ(create.Columns()[9].Type(), ValueType::kInt64);
+  EXPECT_EQ(create.Columns()[6].Type(), ValueType::kTimestamp);
+  EXPECT_EQ(create.Columns()[7].Type(), ValueType::kDatetime);
+  EXPECT_EQ(create.Columns()[8].Type(), ValueType::kTime);
+  EXPECT_EQ(create.Columns()[9].Type(), ValueType::kInterval);
+  EXPECT_EQ(create.Columns()[10].Type(), ValueType::kDate);
+  EXPECT_EQ(create.Columns()[11].Type(), ValueType::kInt64);
+  for (const size_t idx : {size_t{6}, size_t{7}, size_t{8}, size_t{9}}) {
+    const Column& col = create.Columns()[idx];
+    EXPECT_FALSE(col.IsInterval());
+    EXPECT_EQ(col.GetTextDomain(), TextDomain::kUnspecified);
+    EXPECT_EQ(col.GetCivilKind(), CivilKind::kNone);
+    EXPECT_EQ(col.GetCollation(), 0U);
+  }
+}
+
+TEST(GoogleSqlAstTest, NativeTemporalLiteralsAndDefaults) {
+  auto lit_stmt = VisitSql(
+      "SELECT TIMESTAMP '2026-01-01 05:00:00.5+02:00', "
+      "DATETIME '2026-01-02T03:04:05.5', "
+      "DATETIME '2026-12-31 23:59:60.9', "
+      "TIME '03:04:05.123456789';");
+  ASSERT_NE(lit_stmt, nullptr);
+  const auto& sel = dynamic_cast<const SelectStatement&>(*lit_stmt);
+  ASSERT_EQ(sel.SelectList().size(), 4U);
+
+  const Value& ts =
+      sel.SelectList()[0].expression->AsConstantValue().GetValue();
+  const Value& dt =
+      sel.SelectList()[1].expression->AsConstantValue().GetValue();
+  const Value& dt_leap =
+      sel.SelectList()[2].expression->AsConstantValue().GetValue();
+  const Value& tm =
+      sel.SelectList()[3].expression->AsConstantValue().GetValue();
+  EXPECT_EQ(ts.type, ValueType::kTimestamp);
+  EXPECT_EQ(ts.AsString(), "2026-01-01 03:00:00.500+00");
+  EXPECT_EQ(dt.type, ValueType::kDatetime);
+  EXPECT_EQ(dt.AsString(), "2026-01-02 03:04:05.500");
+  EXPECT_EQ(dt_leap.type, ValueType::kDatetime);
+  EXPECT_EQ(dt_leap.AsString(), "2027-01-01 00:00:00");
+  EXPECT_EQ(tm.type, ValueType::kTime);
+  EXPECT_EQ(tm.AsString(), "03:04:05.123456789");
+
+  EXPECT_THROW(VisitSqlOrThrow("SELECT DATETIME '03:04:05';"),
+               std::runtime_error);
+  EXPECT_THROW(VisitSqlOrThrow("SELECT TIME '23:59:60';"), std::runtime_error);
+
+  auto def_stmt = VisitSql(
+      "CREATE TABLE td ("
+      "ts TIMESTAMP DEFAULT '2026-01-01 05:00:00+02:00', "
+      "dt DATETIME DEFAULT '2026-01-02 03:04:05', "
+      "tm TIME DEFAULT '03:04:05', "
+      "iv INTERVAL DEFAULT '1-2 3 4:5:6');");
+  ASSERT_NE(def_stmt, nullptr);
+  const auto& create = dynamic_cast<const CreateTableStatement&>(*def_stmt);
+  ASSERT_EQ(create.Columns().size(), 4U);
+  ASSERT_TRUE(create.Columns()[0].DefaultValue().has_value());
+  EXPECT_EQ(create.Columns()[0].DefaultValue()->type, ValueType::kTimestamp);
+  EXPECT_EQ(create.Columns()[0].DefaultValue()->AsString(),
+            "2026-01-01 03:00:00+00");
+  ASSERT_TRUE(create.Columns()[1].DefaultValue().has_value());
+  EXPECT_EQ(create.Columns()[1].DefaultValue()->type, ValueType::kDatetime);
+  EXPECT_EQ(create.Columns()[1].DefaultValue()->AsString(),
+            "2026-01-02 03:04:05");
+  ASSERT_TRUE(create.Columns()[2].DefaultValue().has_value());
+  EXPECT_EQ(create.Columns()[2].DefaultValue()->type, ValueType::kTime);
+  EXPECT_EQ(create.Columns()[2].DefaultValue()->AsString(), "03:04:05");
+  ASSERT_TRUE(create.Columns()[3].DefaultValue().has_value());
+  EXPECT_EQ(create.Columns()[3].DefaultValue()->type, ValueType::kInterval);
+  EXPECT_EQ(create.Columns()[3].DefaultValue()->AsString(), "1-2 3 4:5:6");
+
+  EXPECT_THROW(
+      VisitSqlOrThrow("CREATE TABLE bad_ts (ts TIMESTAMP DEFAULT 'nope');"),
+      std::runtime_error);
+  EXPECT_THROW(
+      VisitSqlOrThrow("CREATE TABLE bad_dt (dt DATETIME DEFAULT '03:04:05');"),
+      std::runtime_error);
+  EXPECT_THROW(
+      VisitSqlOrThrow("CREATE TABLE bad_tm (tm TIME DEFAULT '25:00:00');"),
+      std::runtime_error);
+  EXPECT_THROW(
+      VisitSqlOrThrow("CREATE TABLE bad_iv (iv INTERVAL DEFAULT 'nope');"),
+      std::runtime_error);
+  EXPECT_THROW(
+      VisitSqlOrThrow("CREATE TABLE bad_c (ts TIMESTAMP COLLATE 'und:ci');"),
+      std::runtime_error);
 }
 
 // P557/596: the validated ENGINE=/USING/OPTIONS(engine=) value is transcribed

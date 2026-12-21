@@ -1522,12 +1522,11 @@ std::optional<string> NormalizeTimestampTextImpl(const string& text) {
 }
 
 ExprOr MakeTimestampConst(const string& text, SV err_msg) {
-  auto norm = NormalizeTimestampTextImpl(text);
-  if (!norm) {
+  auto ts = ParseTimestampTextImpl(text);
+  if (!ts) {
     return AstErr(err_msg);
   }
-  return std::make_shared<ConstantValue>(Value(std::move(*norm)),
-                                         TextDomain::kTimestamp);
+  return ConstantValueExp(Value::Timestamp(*ts));
 }
 
 bool ParseCivilClock(SV s, bool allow_leap, int64_t* sec_out,
@@ -1589,10 +1588,6 @@ bool ParseCivilClock(SV s, bool allow_leap, int64_t* sec_out,
   return true;
 }
 
-bool IsValidCivilClock(SV s, bool allow_leap) {
-  return ParseCivilClock(s, allow_leap, nullptr, nullptr);
-}
-
 std::optional<TimestampValue> ParseDatetimeTextImpl(SV text) {
   if (auto days = TryParseDateDays(text); days.HasValue()) {
     auto dt = TryMakeTimestamp(days.Value() * kSecondsPerDay, 0);
@@ -1623,20 +1618,6 @@ std::optional<int64_t> ParseTimeTextImpl(SV text) {
   }
   const int64_t total = (sec * int64_t{kNanosPerSecond}) + nanos;
   return IsValidTimeNanos(total) ? std::optional<int64_t>(total) : std::nullopt;
-}
-
-bool IsValidCivilTimeLiteral(const string& text, bool is_datetime) {
-  if (!is_datetime) {
-    return IsValidCivilClock(text, false);
-  }
-  if (TryParseDateDays(text).HasValue()) {
-    return true;
-  }
-  const SV v(text);
-  const size_t sep = v.find_first_of(" Tt");
-  return sep == kNpos ? IsValidCivilClock(v, true)
-                      : (TryParseDateDays(v.substr(0, sep)).HasValue() &&
-                         IsValidCivilClock(v.substr(sep + 1), true));
 }
 
 bool SplitJsonObjectFields(SV json,
@@ -1928,9 +1909,7 @@ ExprOr VisitArrayConstructor(const AstNode& node) {
   }
   if (UpperCopy(et) == "TIMESTAMP") {
     for (Expr& e : elems) {
-      const Value* v = ConstOf(e, ValueType::kVarChar);
-      if (v != nullptr &&
-          e->AsConstantValue().GetTextDomain() != TextDomain::kTimestamp) {
+      if (const Value* v = ConstOf(e, ValueType::kVarChar); v != nullptr) {
         RETURN_IF_FAIL(SetFrom(
             MakeTimestampConst(string(v->value.varchar_value), kBadTs), &e));
       }
@@ -2350,41 +2329,18 @@ ExprOr VisitDateOrTimeLiteral(const AstNode& node) {
     }
   }
   if (node.detail == "TYPE_DATETIME") {
-    if (!IsValidCivilTimeLiteral(text, true)) {
+    auto dt = ParseDatetimeTextImpl(text);
+    if (!dt) {
       return AstErr("invalid DATETIME literal " + text);
     }
-    if (Contains(text, ":59:60")) {
-      if (text.size() > 10 && (text[10] == 'T' || text[10] == 't')) {
-        text[10] = ' ';
-      }
-      int Y = 0, M = 0, D = 0, h = 0;
-      // NOLINTNEXTLINE(cert-err34-c): outcome is checked via >= 4 below
-      if (std::sscanf(text.c_str(), "%d-%d-%d %d", &Y, &M, &D, &h) >= 4) {
-        ++h;
-        const std::chrono::year_month_day ymd{
-            std::chrono::year{Y}, std::chrono::month{static_cast<unsigned>(M)},
-            std::chrono::day{static_cast<unsigned>(D)}};
-        const int64_t days =
-            std::chrono::sys_days{ymd}.time_since_epoch().count() + (h / 24);
-        const std::chrono::year_month_day ny{
-            std::chrono::sys_days{std::chrono::days{days}}};
-        std::array<char, 64> buf{};
-        (void)std::snprintf(buf.data(), buf.size(), "%04d-%02u-%02u %02d:00:00",
-                            static_cast<int>(ny.year()),
-                            static_cast<unsigned>(ny.month()),
-                            static_cast<unsigned>(ny.day()), h % 24);
-        text = buf.data();
-      }
-    }
-    return std::make_shared<ConstantValue>(Value(std::move(text)),
-                                           CivilKind::kDatetime);
+    return ConstantValueExp(Value::Datetime(*dt));
   }
   if (node.detail == "TYPE_TIME") {
-    if (!IsValidCivilTimeLiteral(text, false)) {
+    auto ns = ParseTimeTextImpl(text);
+    if (!ns) {
       return AstErr("invalid TIME literal " + text);
     }
-    return std::make_shared<ConstantValue>(Value(std::move(text)),
-                                           CivilKind::kTime);
+    return ConstantValueExp(Value::TimeFromNanos(*ns));
   }
   return MakeTimestampConst(text, "invalid TIMESTAMP literal " + text);
 }
