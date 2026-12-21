@@ -185,6 +185,8 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 **W2.2 の DATE 変換**。[実行契約](73-execution-contract.md) に従い、STRING から DATE は AST と共有する日時パーサーを呼び、符号付き INT64 と DATE の相互変換は LLVM で日数を直接扱う。DATE の同一型変換は子の定義を再利用する。[境界値の差分試験](78-verification.md) で両方向の有効範囲を区別する。
 
+**DATE の統合検証**。変換 `d1a8cf5d` と演算 `78838c3b` を含む非 scale CTest は LLVM 有効で 7,059 件中 7,056 件成功、3 件スキップ。対象 880 件は LLVM 有効で全件成功、無効で 787 件成功、93 件スキップ。SQL・式・退避オラクルは 136・4,787・15 回で不一致なし。[TPC-H SF1](../../BenchmarkHistory.md) は 1T と 8T の両方で全 22 問一致。選択と射影の JIT 実行を確認し、各 DATE 演算の到達は個別のカーネル試験で確認した。
+
 **W2.3 の同一型 CAST**。`9b8b446c` で符号付き INT64 と DOUBLE の同一型 CAST・SAFE_CAST を子の命令に束縛した。[FullWidthIdentityCastsKeepTheOperandAndItsErrors](../../executor/high_ir_test.cpp) で選択と重複、NULL、NaN、無限大、整数のオーバーフロー、対象外の型を検査する。
 
 **W2.3 の述語を返す分岐**。CASE・IF と NULL・エラー回復の合流で、述語の結果と整数値を区別した。[PredicateBranchesKeepUnknownAndMaskCheckedErrors](../../executor/high_ir_test.cpp) は UNKNOWN、FALSE、除算系のエラー、非選択枝を照合し、合流時に述語の印を失った命令を拒否する。

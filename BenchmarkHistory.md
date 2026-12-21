@@ -58,6 +58,22 @@ builds and fuzzing on Thunder limit timing comparisons across revisions.
 The stage counters establish JIT use across the suite. Individual scalar
 operations are checked separately in the HighProgram tests.
 
+### LambIR DATE casts and day arithmetic
+
+Repeated the same native SF1 protocol at `78838c3b` (SHA-256 prefix
+`eb6fb325ce08`, DuckDB 1.5.5). Both thread counts matched all 22 nonempty
+answers. The profiles recorded 15,291 / 15,235 selection JIT batches and
+99 / 99 projection JIT batches, with zero spill bytes.
+
+| Threads | Exec ms | Native ms | DuckDB ms | Wins | Geo ratio | Median ratio | p90 | Geo without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2999.69 | 3003.93 | 1579.16 | 1/22 | 2.052 | 1.762 | 3.471 | 2.208 |
+| 8 | 515.81 | 519.94 | 357.18 | 6/22 | 1.423 | 1.378 | 2.751 | 1.511 |
+
+Four of the six 8T wins had disjoint sample ranges. Q19 and Q7 accounted
+for the two largest gaps at both thread counts. The shared host and
+overlapping fuzz runs limit comparisons across revisions.
+
 ## 2026-12-21 — LambIR calendar ABI and shared projections
 
 Thunder, native TPC-H SF1 at `643f9bb6`, DuckDB 1.5.5. Both runs used the
