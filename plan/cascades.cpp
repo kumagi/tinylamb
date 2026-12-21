@@ -4,6 +4,7 @@
 #include <bit>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include "common/container_util.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/process.hpp"
+#include "common/statement_deadline.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -4527,17 +4529,46 @@ bool EnumerateHypergraphPairs(
     return nb & full;
   };
 
+  constexpr size_t kMaxVisitedNodes = 32768;
+  const size_t max_visits = max_pairs > kMaxVisitedNodes / 16
+                                ? kMaxVisitedNodes
+                                : std::max<size_t>(4096, max_pairs * 16);
+  const int64_t deadline_ns = ThreadStatementDeadlineNs();
+  const auto deadline_expired = [&]() -> bool {
+    if (deadline_ns <= 0) {
+      return false;
+    }
+    const int64_t now_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    return now_ns >= deadline_ns;
+  };
+  if (deadline_expired()) {
+    return false;
+  }
+
   size_t emitted = 0;
+  size_t visited = 0;
+  bool stop = false;
   bool truncated = false;
   std::function<void(uint64_t, uint64_t)> enum_csg = [&](uint64_t s1,
                                                          uint64_t forbidden) {
-    if (truncated) {
+    if (stop) {
       return;
     }
+    if (visited >= max_visits ||
+        ((visited & 63U) == 0 && visited > 0 && deadline_expired())) {
+      stop = true;
+      truncated = true;
+      return;
+    }
+    ++visited;
     const uint64_t s2 = full & ~s1;
     if (s2 != 0 && is_connected_subset(s1) && is_connected_subset(s2) &&
         edge_spans(s1, s2) && satisfies_conflicts(s1, s2)) {
       if (emitted >= max_pairs || !on_pair(s1, s2)) {
+        stop = true;
         truncated = true;
         return;
       }
@@ -4553,13 +4584,16 @@ bool EnumerateHypergraphPairs(
     }
     const uint64_t next_forb = forbidden | nb;
     const size_t k = nbits.size();
-    if (k > 20) {
+    const size_t k_cap = std::min<size_t>(k, 20);
+    if (k > k_cap) {
+      // Mark incomplete without aborting exploration of the first k_cap
+      // neighbors so callers still receive candidate pairs up to the cap.
       truncated = true;
     }
-    const uint64_t sub_lim = k < 20 ? (uint64_t{1} << k) : (uint64_t{1} << 20);
-    for (uint64_t mask = 1; mask < sub_lim && !truncated; ++mask) {
+    const uint64_t sub_lim = uint64_t{1} << k_cap;
+    for (uint64_t mask = 1; mask < sub_lim && !stop; ++mask) {
       uint64_t add = 0;
-      for (size_t i = 0; i < k && i < 20; ++i) {
+      for (size_t i = 0; i < k_cap; ++i) {
         if (((mask >> i) & 1U) != 0) {
           add |= nbits[i];
         }
