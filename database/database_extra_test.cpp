@@ -24,11 +24,14 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -43,6 +46,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/crc32c.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/incarnation.hpp"
@@ -62,6 +66,7 @@
 #include "query/sql_engine.hpp"
 #include "recovery/logger.hpp"
 #include "table/iterator.hpp"
+#include "table/tlcs_file.hpp"
 #include "table/tlcs_import.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -4170,6 +4175,312 @@ TEST_F(DatabaseExtraTest,
   EXPECT_FALSE(reopened->TableNeedsAutoAnalyze("StaleMutated"));
   EXPECT_FALSE(reopened->TableNeedsAutoAnalyze("StaleClean"));
   reopened->DeleteAll();
+}
+
+namespace {
+
+void WriteTlcsLe32(uint8_t* dst, uint32_t value) {
+  for (size_t i = 0; i < 4; ++i) {
+    dst[i] = static_cast<uint8_t>((value >> (i * 8U)) & 0xFFU);
+  }
+}
+
+void WriteTlcsLe64(uint8_t* dst, uint64_t value) {
+  for (size_t i = 0; i < 8; ++i) {
+    dst[i] = static_cast<uint8_t>((value >> (i * 8U)) & 0xFFU);
+  }
+}
+
+std::vector<char> WriteVersionMismatchedTlcsHeader(const std::string& path,
+                                                   page_id_t first_pid) {
+  std::array<uint8_t, 72> hdr{};
+  std::memcpy(hdr.data(), "TLCS0001", 8);
+  WriteTlcsLe32(hdr.data() + 8, 1U);  // Incompatible format version.
+  WriteTlcsLe64(hdr.data() + 24, first_pid);
+  WriteTlcsLe32(hdr.data() + 68, Crc32C(hdr.data(), 68));
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(hdr.data()),
+            static_cast<std::streamsize>(hdr.size()));
+  out.flush();
+  return std::vector<char>(
+      reinterpret_cast<const char*>(hdr.data()),
+      reinterpret_cast<const char*>(hdr.data()) + hdr.size());
+}
+
+void RemoveStandaloneDbFiles(const std::string& prefix) {
+  std::error_code ec;
+  for (const char* suffix :
+       {".db", ".db.tmp", ".db.ckpt", ".db.ckpt.tmp", ".log", ".log.meta",
+        ".last_checkpoint", ".last_checkpoint.tmp"}) {
+    std::filesystem::remove(prefix + suffix, ec);
+  }
+  static_cast<void>(
+      database_files::RemoveCompanionStorageFiles(prefix + ".db"));
+  static_cast<void>(database_files::RemoveWalSegmentFiles(prefix + ".log"));
+}
+
+}  // namespace
+
+TEST(DatabaseTlcsStubSafetyTest,
+     ReopenPreservesVersionMismatchedTlcsOnUnreadableTailPage) {
+  const std::string prefix = "tlcs_stub_dangling_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  page_id_t first_pid = 0;
+  {
+    auto db_or = Database::Create(prefix);
+    ASSERT_SUCCESS(db_or.GetStatus());
+    auto db = db_or.MoveValue();
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(ctx, Schema("t", {Column("id", ValueType::kInt64)})));
+    first_pid = tbl.FirstPageId();
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(int64_t{1})})).HasValue());
+    ASSIGN_OR_ASSERT_FAIL(PageRef, first_page,
+                          ctx.txn_.GetPageManager()->GetPage(first_pid));
+    ASSERT_SUCCESS(first_page->SetNextPage(ctx.txn_, page_id_t{999999}));
+    first_page.PageUnlock();
+    ASSERT_SUCCESS(ctx.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  const std::vector<char> expected =
+      WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid);
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  auto reopened = Database::Create(prefix);
+
+  ASSERT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
+  EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(ReadBinaryFile(tlcs_path), expected);
+}
+
+TEST(DatabaseTlcsStubSafetyTest,
+     ReopenPreservesVersionMismatchedTlcsOnPageChainCycle) {
+  const std::string prefix = "tlcs_stub_cycle_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  page_id_t first_pid = 0;
+  page_id_t second_pid = 0;
+  {
+    auto db_or = Database::Create(prefix);
+    ASSERT_SUCCESS(db_or.GetStatus());
+    auto db = db_or.MoveValue();
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(ctx,
+                        Schema("t", {Column("id", ValueType::kInt64),
+                                     Column("pad", ValueType::kVarChar)})));
+    first_pid = tbl.FirstPageId();
+    const std::string pad(1500, 'c');
+    for (int64_t i = 0; i < 40 && second_pid == 0; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, pos,
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::string(pad))})));
+      if (pos.page_id != first_pid) {
+        second_pid = pos.page_id;
+      }
+    }
+    ASSERT_NE(second_pid, 0U);
+    ASSIGN_OR_ASSERT_FAIL(PageRef, second_page,
+                          ctx.txn_.GetPageManager()->GetPage(second_pid));
+    ASSERT_SUCCESS(second_page->SetNextPage(ctx.txn_, first_pid));
+    second_page.PageUnlock();
+    ASSERT_SUCCESS(ctx.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  const std::vector<char> expected =
+      WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid);
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  auto reopened = Database::Create(prefix);
+
+  ASSERT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
+  EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(ReadBinaryFile(tlcs_path), expected);
+}
+
+TEST(DatabaseTlcsStubSafetyTest,
+     ReopenDoesNotOverwriteVersionMismatchedTlcsFromBackupOnIncompleteScan) {
+  const std::string prefix = "tlcs_stub_bak_inc_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  page_id_t first_pid = 0;
+  {
+    auto db_or = Database::Create(prefix);
+    ASSERT_SUCCESS(db_or.GetStatus());
+    auto db = db_or.MoveValue();
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, tbl,
+          db->CreateTable(ctx, Schema("t", {Column("id", ValueType::kInt64)})));
+      first_pid = tbl.FirstPageId();
+      for (int64_t i = 0; i < 32; ++i) {
+        ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(i)})).HasValue());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(PageRef, first_page,
+                            ctx.txn_.GetPageManager()->GetPage(first_pid));
+      ASSERT_TRUE(first_page->body.row_page.IsColumnarStub());
+      ASSERT_SUCCESS(first_page->SetNextPage(ctx.txn_, page_id_t{999999}));
+      first_page.PageUnlock();
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  const std::string bak_path = tlcs_path + ".bak.1";
+  std::filesystem::copy_file(tlcs_path, bak_path);
+  const std::vector<char> expected_bak = ReadBinaryFile(bak_path);
+  {
+    std::fstream f(tlcs_path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    std::array<uint8_t, 72> hdr{};
+    f.read(reinterpret_cast<char*>(hdr.data()),
+           static_cast<std::streamsize>(hdr.size()));
+    ASSERT_TRUE(f.good());
+    WriteTlcsLe32(hdr.data() + 8, 1U);
+    WriteTlcsLe32(hdr.data() + 68, Crc32C(hdr.data(), 68));
+    f.seekp(0);
+    f.write(reinterpret_cast<const char*>(hdr.data()),
+            static_cast<std::streamsize>(hdr.size()));
+    ASSERT_TRUE(f.good());
+  }
+  const std::vector<char> expected_tlcs = ReadBinaryFile(tlcs_path);
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  auto reopened = Database::Create(prefix);
+
+  ASSERT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
+  EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+  EXPECT_TRUE(std::filesystem::exists(bak_path));
+  EXPECT_EQ(ReadBinaryFile(tlcs_path), expected_tlcs);
+  EXPECT_EQ(ReadBinaryFile(bak_path), expected_bak);
+}
+
+TEST_F(DatabaseExtraTest,
+       MaybeAttachPreservesVersionMismatchedTlcsOnIncompleteScan) {
+  auto create_two_page_table = [&](const std::string& name,
+                                   page_id_t* first_out,
+                                   page_id_t* second_out) {
+    TransactionContext ctx = db_->BeginContext();
+    auto tbl_or = db_->CreateTable(
+        ctx, Schema(name, {Column("id", ValueType::kInt64),
+                           Column("pad", ValueType::kVarChar)}));
+    ASSERT_SUCCESS(tbl_or.GetStatus());
+    Table tbl = tbl_or.MoveValue();
+    *first_out = tbl.FirstPageId();
+    *second_out = 0;
+    const std::string pad(1500, 'm');
+    for (int64_t i = 0; i < 40 && *second_out == 0; ++i) {
+      auto pos_or =
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::string(pad))}));
+      ASSERT_SUCCESS(pos_or.GetStatus());
+      if (pos_or.Value().page_id != *first_out) {
+        *second_out = pos_or.Value().page_id;
+      }
+    }
+    ASSERT_NE(*second_out, 0U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  };
+  auto set_next_page = [&](page_id_t pid, page_id_t next_pid) {
+    TransactionContext ctx = db_->BeginContext();
+    auto page_or = ctx.txn_.GetPageManager()->GetPage(pid);
+    ASSERT_SUCCESS(page_or.GetStatus());
+    ASSERT_SUCCESS(page_or.Value()->SetNextPage(ctx.txn_, next_pid));
+    page_or.Value().PageUnlock();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  };
+  auto mark_page_unknown = [&](page_id_t pid) {
+    TransactionContext ctx = db_->BeginContext();
+    auto page_or = ctx.txn_.GetPageManager()->GetPage(pid);
+    ASSERT_SUCCESS(page_or.GetStatus());
+    page_or.Value()->type_ = PageType::kUnknown;
+    page_or.Value().PageUnlock();
+    ASSERT_SUCCESS(ctx.Abort());
+  };
+  auto expect_preserved_corrupt = [&](const std::string& name,
+                                      const std::string& tlcs_path,
+                                      const std::vector<char>& expected) {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(ro, name);
+    EXPECT_FALSE(tbl_or.HasValue()) << name;
+    EXPECT_EQ(tbl_or.GetStatus(), Status::kCorrupt) << name;
+    EXPECT_TRUE(std::filesystem::exists(tlcs_path)) << name;
+    EXPECT_EQ(ReadBinaryFile(tlcs_path), expected) << name;
+    ASSERT_SUCCESS(ro.PreCommit());
+  };
+
+  page_id_t first_pid = 0;
+  page_id_t second_pid = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      create_two_page_table("attach_inc", &first_pid, &second_pid));
+  const std::string tlcs_path =
+      prefix_ + ".db.tlcs." + std::to_string(first_pid);
+  const std::vector<char> expected =
+      WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid);
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  ASSERT_NO_FATAL_FAILURE(set_next_page(first_pid, page_id_t{999999}));
+  ASSERT_NO_FATAL_FAILURE(
+      expect_preserved_corrupt("attach_inc", tlcs_path, expected));
+
+  ASSERT_NO_FATAL_FAILURE(set_next_page(first_pid, first_pid));
+  ASSERT_NO_FATAL_FAILURE(
+      expect_preserved_corrupt("attach_inc", tlcs_path, expected));
+
+  // Restoring a complete 0-stub chain proves failed probes did not cache
+  // `first_pid` as probed and still allow discarding the mismatched `.tlcs`.
+  ASSERT_NO_FATAL_FAILURE(set_next_page(first_pid, second_pid));
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(ro, "attach_inc");
+    ASSERT_SUCCESS(tbl_or.GetStatus());
+    EXPECT_FALSE(std::filesystem::exists(tlcs_path));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  page_id_t bad_first = 0;
+  page_id_t bad_first_tail = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      create_two_page_table("attach_bad_first", &bad_first, &bad_first_tail));
+  const std::string bad_first_tlcs =
+      prefix_ + ".db.tlcs." + std::to_string(bad_first);
+  const std::vector<char> bad_first_expected =
+      WriteVersionMismatchedTlcsHeader(bad_first_tlcs, bad_first);
+  ASSERT_NO_FATAL_FAILURE(mark_page_unknown(bad_first));
+  ASSERT_NO_FATAL_FAILURE(expect_preserved_corrupt(
+      "attach_bad_first", bad_first_tlcs, bad_first_expected));
+
+  page_id_t bad_second_head = 0;
+  page_id_t bad_second = 0;
+  ASSERT_NO_FATAL_FAILURE(create_two_page_table("attach_bad_second",
+                                                &bad_second_head, &bad_second));
+  const std::string bad_second_tlcs =
+      prefix_ + ".db.tlcs." + std::to_string(bad_second_head);
+  const std::vector<char> bad_second_expected =
+      WriteVersionMismatchedTlcsHeader(bad_second_tlcs, bad_second_head);
+  ASSERT_NO_FATAL_FAILURE(mark_page_unknown(bad_second));
+  ASSERT_NO_FATAL_FAILURE(expect_preserved_corrupt(
+      "attach_bad_second", bad_second_tlcs, bad_second_expected));
 }
 
 }  // namespace tinylamb

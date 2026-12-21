@@ -3883,21 +3883,48 @@ Status VersionMismatchStubError(const std::string& path) {
                  "columnar stubs; file preserved on disk");
 }
 
-void ScanStubPageChain(PageManager& pm, page_id_t start_pid,
-                       std::unordered_set<page_id_t>& seen,
-                       std::vector<std::pair<page_id_t, slot_t>>& stub_pages,
-                       bool& all_pages_are_stubs, uint64_t& total_stub_rows,
-                       bool& has_cycle) {
+Status VersionMismatchIncompleteScanError(const std::string& path,
+                                          std::string_view table_name,
+                                          const Status& scan_status) {
+  return Err(StatusCode::kCorrupt,
+             "TLCS file " + path +
+                 " has incompatible format version and page-chain scan for "
+                 "table " +
+                 std::string(table_name) + " was incomplete (" +
+                 scan_status.GetMessage() + "); file preserved on disk");
+}
+
+// Walks the row-page chain starting at `start_pid` until `pid == 0`. Returns
+// kSuccess only when every page in the chain was readable, was a kRowPage, and
+// no cycle was encountered; callers must treat any error as an incomplete scan
+// and never discard or overwrite a backing `.tlcs` file based on a partial
+// `stub_pages` list (AGENTS.md §3.11).
+[[nodiscard]] Status ScanStubPageChain(
+    PageManager& pm, page_id_t start_pid, std::unordered_set<page_id_t>& seen,
+    std::vector<std::pair<page_id_t, slot_t>>& stub_pages,
+    bool& all_pages_are_stubs, uint64_t& total_stub_rows) {
   for (page_id_t pid = start_pid; pid != 0;) {
     if (!seen.insert(pid).second) {
-      has_cycle = true;
-      break;
+      all_pages_are_stubs = false;
+      return Err(StatusCode::kCorrupt,
+                 "page-chain cycle detected at page " + std::to_string(pid));
     }
     StatusOr<PageRef> page = pm.GetPage(pid, /*shared=*/true);
-    if (!page.HasValue() || page.Value().IsNull() ||
-        page.Value()->Type() != PageType::kRowPage) {
+    if (!page.HasValue()) {
       all_pages_are_stubs = false;
-      break;
+      std::string detail(ToString(page.GetStatus()));
+      if (!page.GetStatus().GetMessage().empty()) {
+        detail += " (" + page.GetStatus().GetMessage() + ")";
+      }
+      return Err(StatusCode::kCorrupt,
+                 "failed to read page " + std::to_string(pid) + ": " + detail);
+    }
+    if (page.Value().IsNull() || page.Value()->Type() != PageType::kRowPage) {
+      all_pages_are_stubs = false;
+      return Err(
+          StatusCode::kCorrupt,
+          "page " + std::to_string(pid) +
+              (page.Value().IsNull() ? " is null" : " is not a row page"));
     }
     const RowPage& rp = page.Value()->body.row_page;
     if (rp.IsColumnarStub()) {
@@ -3910,6 +3937,7 @@ void ScanStubPageChain(PageManager& pm, page_id_t start_pid,
     page.Value().PageUnlock();
     pid = next_pid;
   }
+  return Status::kSuccess;
 }
 
 Status RebuildIndexesFromTlcs(Transaction& index_txn, const Table& tbl,
@@ -4484,13 +4512,19 @@ Status Database::ReconcileVersionMismatchedTlcsOnOpen() {
       continue;
     }
     std::vector<std::pair<page_id_t, slot_t>> stub_pages;
+    Status scan_status = Status::kSuccess;
     {
       std::unordered_set<page_id_t> seen;
-      bool dummy_all_stubs = true;
-      uint64_t dummy_rows = 0;
-      bool dummy_cycle = false;
-      ScanStubPageChain(*storage_->pm_, cand.first_pid, seen, stub_pages,
-                        dummy_all_stubs, dummy_rows, dummy_cycle);
+      bool all_stubs = true;
+      uint64_t stub_rows = 0;
+      scan_status = ScanStubPageChain(*storage_->pm_, cand.first_pid, seen,
+                                      stub_pages, all_stubs, stub_rows);
+    }
+    if (!scan_status.ok()) {
+      // Fail closed: an unreadable tail or cycle may hide columnar stub pages,
+      // so neither delete `path` nor overwrite it from a `.bak.*` matched only
+      // against a partial prefix of `stub_pages`.
+      return VersionMismatchIncompleteScanError(path, cand.name, scan_status);
     }
     if (stub_pages.empty()) {
       LOG(WARN) << "Discarding version-mismatched TLCS file " << path
@@ -4565,6 +4599,21 @@ Status Database::MaybeAttachBackingTlcs(Table& table) {
         storage_->pm_->GetPage(first_pid, /*shared=*/true);
     if (!first_page.HasValue() || first_page.Value().IsNull() ||
         first_page.Value()->Type() != PageType::kRowPage) {
+      const Status first_err =
+          Err(StatusCode::kCorrupt,
+              !first_page.HasValue()
+                  ? "failed to read first page " + std::to_string(first_pid) +
+                        ": " + std::string(ToString(first_page.GetStatus()))
+                  : "first page " + std::to_string(first_pid) +
+                        (first_page.Value().IsNull() ? " is null"
+                                                     : " is not a row page"));
+      if (first_page.HasValue() && !first_page.Value().IsNull()) {
+        first_page.Value().PageUnlock();
+      }
+      if (exists && TlcsFile::IsVersionMismatch(path)) {
+        return VersionMismatchIncompleteScanError(
+            path, table.GetSchema().Name(), first_err);
+      }
       return Status::kSuccess;
     }
     const RowPage& rp = first_page.Value()->body.row_page;
@@ -4579,18 +4628,28 @@ Status Database::MaybeAttachBackingTlcs(Table& table) {
 
   std::vector<std::pair<page_id_t, slot_t>> stub_pages;
   bool all_pages_are_stubs = first_is_stub;
-  bool has_cycle = false;
   uint64_t total_stub_rows = 0;
   if (first_is_stub) {
     stub_pages.emplace_back(first_pid, first_rows);
     total_stub_rows += first_rows;
   }
+  Status scan_status = Status::kSuccess;
   {
     std::unordered_set<page_id_t> seen{first_pid};
-    ScanStubPageChain(*storage_->pm_, second_pid, seen, stub_pages,
-                      all_pages_are_stubs, total_stub_rows, has_cycle);
+    scan_status =
+        ScanStubPageChain(*storage_->pm_, second_pid, seen, stub_pages,
+                          all_pages_are_stubs, total_stub_rows);
   }
   if (stub_pages.empty()) {
+    if (!scan_status.ok()) {
+      // Never discard a version-mismatched `.tlcs` or cache the table as
+      // probed when the chain scan could not prove 0 columnar stub pages.
+      if (exists && TlcsFile::IsVersionMismatch(path)) {
+        return VersionMismatchIncompleteScanError(
+            path, table.GetSchema().Name(), scan_status);
+      }
+      return Status::kSuccess;
+    }
     if (TlcsFile::IsVersionMismatch(path)) {
       LOG(WARN) << "Discarding version-mismatched backing tlcs file " << path
                 << " for table " << table.GetSchema().Name();
@@ -4622,12 +4681,21 @@ Status Database::MaybeAttachBackingTlcs(Table& table) {
                 << open_status;
     }
   }
-  if (tlcs == nullptr) {
+  if (tlcs == nullptr && scan_status.ok()) {
     tlcs = RestoreMatchingTlcsBackup(path, table.GetSchema(), first_pid,
                                      stub_pages);
   }
   if (tlcs == nullptr && open_failed) {
-    return version_mismatch ? VersionMismatchStubError(path) : open_status;
+    if (version_mismatch) {
+      return scan_status.ok()
+                 ? VersionMismatchStubError(path)
+                 : VersionMismatchIncompleteScanError(
+                       path, table.GetSchema().Name(), scan_status);
+    }
+    return open_status;
+  }
+  if (tlcs == nullptr && !scan_status.ok()) {
+    return scan_status;
   }
 
   std::unique_lock attach_lock(tlcs_attach_mu_);
@@ -4635,7 +4703,7 @@ Status Database::MaybeAttachBackingTlcs(Table& table) {
       table.IncarnationState() == nullptr || table.IncarnationState()->IsLive();
   if (table.GetBackingTlcsStore() == nullptr && tlcs != nullptr &&
       live_incarnation) {
-    const bool full_stub_match = !has_cycle && all_pages_are_stubs &&
+    const bool full_stub_match = scan_status.ok() && all_pages_are_stubs &&
                                  tlcs->BlockCount() > 0 &&
                                  stub_pages.size() == tlcs->BlockCount() &&
                                  total_stub_rows == tlcs->TotalRows() &&
