@@ -5475,4 +5475,114 @@ TEST(ExpressionRewriteTest, StructuralRulesAllowParameterSlotsSafely) {
             in_param.get());
 }
 
+TEST(ExpressionRewriteTest,
+     ConsolidatedRulesAbsorptionNotPredAndJsonArrayNull) {
+  Column bx("x", ValueType::kInt64);
+  bx.SetBool(true);
+  Column by("y", ValueType::kInt64);
+  by.SetBool(true);
+  const Schema schema("t", {bx, by, Column("i", ValueType::kInt64),
+                            Column("d", ValueType::kDouble)});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const Expression x = ColumnValueExp("x");
+  const Expression y = ColumnValueExp("y");
+
+  // All 8 absorption orientations (including inner-reversed y OP' x).
+  for (const auto [oop, iop] :
+       std::vector<std::pair<BinaryOperation, BinaryOperation>>{
+           {BinaryOperation::kAnd, BinaryOperation::kOr},
+           {BinaryOperation::kOr, BinaryOperation::kAnd}}) {
+    for (const Expression& inner :
+         {BinaryExpressionExp(x, iop, y), BinaryExpressionExp(y, iop, x)}) {
+      for (const Expression& outer : {BinaryExpressionExp(x, oop, inner),
+                                      BinaryExpressionExp(inner, oop, x)}) {
+        const Expression out = rw.Rewrite(outer, RewriteContext::kPredicate);
+        EXPECT_EQ(out->ToString(), "x") << outer->ToString();
+      }
+    }
+  }
+
+  // NOT (x IS [NOT] NULL/TRUE/FALSE) folds to exact complement (incl. params).
+  const auto p0 = std::make_shared<ParameterSlot>(0, Value(int64_t{1}));
+  for (const auto [in_op, want_op] :
+       std::vector<std::pair<UnaryOperation, UnaryOperation>>{
+           {UnaryOperation::kIsNull, UnaryOperation::kIsNotNull},
+           {UnaryOperation::kIsNotNull, UnaryOperation::kIsNull},
+           {UnaryOperation::kIsTrue, UnaryOperation::kIsNotTrue},
+           {UnaryOperation::kIsNotTrue, UnaryOperation::kIsTrue},
+           {UnaryOperation::kIsFalse, UnaryOperation::kIsNotFalse},
+           {UnaryOperation::kIsNotFalse, UnaryOperation::kIsFalse}}) {
+    const Expression e =
+        UnaryExpressionExp(UnaryExpressionExp(x, in_op), UnaryOperation::kNot);
+    const Expression out = rw.Rewrite(e);
+    ASSERT_EQ(out->Type(), TypeTag::kUnaryExp);
+    EXPECT_EQ(out->AsUnaryExpression().Op(), want_op);
+    const Expression ep =
+        UnaryExpressionExp(UnaryExpressionExp(p0, in_op), UnaryOperation::kNot);
+    const Expression out_p = rw.Rewrite(ep);
+    ASSERT_EQ(out_p->Type(), TypeTag::kUnaryExp);
+    EXPECT_EQ(out_p->AsUnaryExpression().Op(), want_op);
+  }
+
+  // Single-pass simplify_in_list: i IN (1, 1) -> i = 1; i IN (NULL, NULL) ->
+  // NULL.
+  const Expression i = ColumnValueExp("i");
+  const auto in_dup = rw.TryRewriteOnce(
+      InExpressionExp(i, {ConstantValueExp(Value(int64_t{1})),
+                          ConstantValueExp(Value(int64_t{1}))}),
+      0);
+  ASSERT_TRUE(in_dup.HasValue());
+  ASSERT_EQ(in_dup.Value()->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(in_dup.Value()->AsBinaryExpression().Op(),
+            BinaryOperation::kEquals);
+  const auto in_nulls = rw.TryRewriteOnce(
+      InExpressionExp(i,
+                      {ConstantValueExp(Value()), ConstantValueExp(Value())}),
+      0);
+  ASSERT_TRUE(in_nulls.HasValue());
+  ASSERT_EQ(in_nulls.Value()->Type(), TypeTag::kConstantValue);
+  EXPECT_TRUE(in_nulls.Value()->AsConstantValue().GetValue().IsNull());
+
+  // Removing json_path/json_family duplicate rules preserves kArray static type
+  // on NULL results via fold_function's FoldedConstant guard.
+  const Expression json_arr_null = FunctionCallExp(
+      "json_extract_array",
+      {ConstantValueExp(Value(R"({"a": 1})")), ConstantValueExp(Value("$.a"))});
+  const Expression json_arr_rw = rw.Rewrite(json_arr_null);
+  EXPECT_EQ(json_arr_rw->ResultType(schema).GetType(), TypeTag::kArray);
+  EXPECT_TRUE(json_arr_rw->TryEvaluate(Row(), schema).Value().IsNull());
+
+  // numeric_identity preserves -0.0 on DOUBLE + 0 while folding DOUBLE - 0,
+  // DOUBLE * 1, DOUBLE / 1, and promoting INT64 * 1.0 -> CAST(i AS FLOAT64).
+  const Expression d = ColumnValueExp("d");
+  EXPECT_EQ(rw.Rewrite(BinaryExpressionExp(d, BinaryOperation::kAdd,
+                                           ConstantValueExp(Value(0.0))))
+                ->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(rw.Rewrite(BinaryExpressionExp(d, BinaryOperation::kSubtract,
+                                           ConstantValueExp(Value(0.0))))
+                ->Type(),
+            TypeTag::kColumnValue);
+  EXPECT_EQ(rw.Rewrite(BinaryExpressionExp(d, BinaryOperation::kMultiply,
+                                           ConstantValueExp(Value(1.0))))
+                ->Type(),
+            TypeTag::kColumnValue);
+  EXPECT_EQ(rw.Rewrite(BinaryExpressionExp(i, BinaryOperation::kMultiply,
+                                           ConstantValueExp(Value(1.0))))
+                ->Type(),
+            TypeTag::kCastExp);
+
+  // Subsumed rule names are gone.
+  const ExpressionRuleSet& def = ExpressionRuleSet::Default();
+  for (const char* gone :
+       {"collapse_nested_identical_cast", "datetime_and_string_fold_extent",
+        "empty_in_list", "json_path_constant_fold", "json_family_constant_fold",
+        "absorption_and", "reassociate_add_constants", "identity_add_zero",
+        "singleton_in", "nullif_to_case", "boolean_eq_true_false_three_valued",
+        "not_like"}) {
+    EXPECT_FALSE(def.Contains(gone)) << gone;
+  }
+}
+
 }  // namespace tinylamb
