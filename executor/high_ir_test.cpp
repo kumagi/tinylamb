@@ -8559,7 +8559,7 @@ TEST(HighProgramTest, OuterJoinSizingFollowsRefreshedPreservedInputs) {
     EXPECT_EQ(output.rows, kind == JoinKind::kInner        ? 1U
                            : kind == JoinKind::kRightOuter ? 2U
                                                            : 3U);
-    EXPECT_FALSE(output.upper_bound);
+    EXPECT_EQ(output.upper_bound, 6U);
     EXPECT_EQ(output.basis, kind == JoinKind::kInner
                                 ? LambCardinality::Basis::kStatistics
                                 : LambCardinality::Basis::kDerived);
@@ -9471,7 +9471,84 @@ TEST(HighProgramTest, OnlyNonExpandingJoinsInheritLeftRowBound) {
     const bool expanding =
         kind == JoinKind::kInner || kind == JoinKind::kLeftOuter ||
         kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter;
-    EXPECT_EQ(bound, expanding ? std::nullopt : std::optional<size_t>(3));
+    EXPECT_EQ(bound, expanding ? 9U : 3U);
+  }
+}
+
+TEST(HighProgramTest, JoinBoundsPreserveEmptySidesAndUnmatchedRows) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("join_bounds_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  using enum JoinKind;
+  for (auto kind : {kInner, kLeftOuter, kRightOuter, kFullOuter, kSemi}) {
+    for (auto l : {0U, 1U}) {
+      for (auto r : {0U, 1U}) {
+        const auto plan = std::make_shared<ProductPlan>(
+            std::make_shared<LimitPlan>(Input("a"), 1, l ? 0 : 3),
+            std::vector<ColumnName>{ColumnName("a.k")},
+            std::make_shared<LimitPlan>(Input("b"), 1, 3 - r),
+            std::vector<ColumnName>{ColumnName("b.k")}, kind);
+        const auto high = ImportHigh(plan);
+        ASSERT_SUCCESS(high.GetStatus());
+        const auto& fact = high.Cardinality(high.Output().producer);
+        const size_t expected =
+            (kind == kFullOuter || kind == kLeftOuter ? l : 0) +
+            (kind == kFullOuter || kind == kRightOuter ? r : 0);
+
+        ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                              PipelineLowering::LowerToExecutor(plan, ctx));
+        DataChunk batch;
+        size_t rows = 0;
+        while (exec->NextBatch(&batch)) rows += batch.Size();
+
+        ASSERT_SUCCESS(exec->GetStatus());
+        EXPECT_EQ(rows, expected);
+        if (!l || !r) {
+          EXPECT_EQ(fact.basis, LambCardinality::Basis::kExact);
+          EXPECT_EQ(fact.rows, expected);
+        }
+        EXPECT_EQ(fact.upper_bound,
+                  l && r && kind != kFullOuter ? 1U : expected);
+      }
+    }
+  }
+}
+
+TEST(HighProgramTest, JoinBoundsRejectUnknownAndOverflowingCounts) {
+  using enum JoinKind;
+  for (auto kind : {kInner, kLeftOuter, kRightOuter, kFullOuter}) {
+    const auto high = ImportHigh(std::make_shared<ProductPlan>(
+        Input("a"), std::vector<ColumnName>{ColumnName("a.k")}, Input("b"),
+        std::vector<ColumnName>{ColumnName("b.k")}, kind));
+    ASSERT_SUCCESS(high.GetStatus());
+    HighProgram::Tail code(5);
+    for (size_t side = 0; side < 2; ++side) {
+      auto& delta = code[side];
+      delta.op = HighOp::kDelta;
+      delta.label = "recursive";
+      delta.schema = high.Instructions()[side].schema;
+      delta.planned_rows = 1;
+      auto& slice = code[side + 2];
+      slice.op = HighOp::kSlice;
+      slice.inputs = {{side, {}, {}}};
+      slice.schema = delta.schema;
+      slice.attrs = LambSlice{SIZE_MAX, 0};
+    }
+    code.back() = high.Instructions().back();
+    code.back().inputs = {{2, {}, {}}, {3, {}, {}}};
+    auto check = [&](std::optional<size_t> r, std::optional<size_t> upper) {
+      code[3].attrs = LambSlice{r, 0};
+      LambEditor edit(code);
+      ASSERT_SUCCESS(edit.GetStatus());
+      EXPECT_EQ(edit.Cardinalities().back().upper_bound, upper);
+    };
+
+    check({}, {});
+    check(2, {});
+    check(1,
+          kind == kFullOuter ? std::nullopt : std::optional<size_t>{SIZE_MAX});
+    check(0, kind == kFullOuter || kind == kLeftOuter ? SIZE_MAX : 0);
   }
 }
 

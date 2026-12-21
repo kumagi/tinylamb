@@ -2785,6 +2785,13 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
       out.basis = Basis::kExact;
       out.rows = out.upper_bound = count;
     };
+    auto preserve = [&](const LambCardinality& in) {
+      out.upper_bound = in.upper_bound;
+      if (in.rows) {
+        out.rows = in.rows;
+        out.basis = in.basis == Basis::kExact ? Basis::kExact : Basis::kDerived;
+      }
+    };
     if (n.op == HighOp::kScan) {
       out.snapshot_source = HighRows{i};
     } else if (n.op == HighOp::kPublishedInput) {
@@ -2837,14 +2844,39 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
       }
     } else if (const auto& join = n.Join(); join && n.inputs.size() == 2) {
       const auto& left = facts[n.inputs.front().producer];
-      if (join->OutputsLeftOnly() || join->kind == JoinKind::kMark ||
-          join->kind == JoinKind::kSingle) {
+      const auto& right = facts[n.inputs.back().producer];
+      using enum JoinKind;
+      const auto kind = join->kind;
+      if (join->OutputsLeftOnly() || kind == kMark || kind == kSingle) {
         out.upper_bound = left.upper_bound;
         out.snapshot_source = left.snapshot_source;
+        if (kind == kSemi && right.KnownEmpty()) exact(0);
+      } else if (left.KnownEmpty() || right.KnownEmpty()) {
+        if (kind == kInner) {
+          exact(0);
+        } else {
+          // A full join with one empty side preserves the other side.
+          const auto& kept =
+              kind == kLeftOuter || (kind == kFullOuter && right.KnownEmpty())
+                  ? left
+                  : right;
+          preserve(kept);
+          out.snapshot_source = kept.snapshot_source;
+        }
+      } else if (left.upper_bound && right.upper_bound) {
+        // Both bounds are positive. With at least one matched pair even
+        // null-extended rows fit in L*R. With none FULL may emit L+R.
+        const size_t l = *left.upper_bound, r = *right.upper_bound;
+        if (l <= SIZE_MAX / r) {
+          if (kind != kFullOuter)
+            out.upper_bound = l * r;
+          else if (l <= SIZE_MAX - r)
+            out.upper_bound = std::max(l * r, l + r);
+        }
       }
       // A refreshed input estimate can exceed the one used by the physical
       // planner. An outer join still emits each preserved row at least once.
-      // This adjusts sizing only: multiplicity can increase without bound.
+      // This adjusts sizing only and never establishes a hard bound.
       for (size_t side = 0; out.rows && side < n.inputs.size(); ++side) {
         if (join->kind != JoinKind::kFullOuter &&
             join->kind !=
@@ -2859,23 +2891,15 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
     } else if (n.inputs.size() == 1) {
       const auto& in = facts[n.inputs[0].producer];
       if (!out.access_rows) out.access_rows = in.access_rows;
-      auto preserve = [&] {
-        out.upper_bound = in.upper_bound;
-        if (in.rows) {
-          out.rows = in.rows;
-          out.basis =
-              in.basis == Basis::kExact ? Basis::kExact : Basis::kDerived;
-        }
-      };
       switch (n.op) {
         case HighOp::kAlias:
         case HighOp::kMap:
           out.snapshot_source = in.snapshot_source;
-          preserve();
+          preserve(in);
           break;
         case HighOp::kWindow:
         case HighOp::kIncrementalSort:
-          preserve();
+          preserve(in);
           break;
         case HighOp::kSlice:
         case HighOp::kOrder:
@@ -2905,7 +2929,7 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
             // Never reuse its old coefficient for a different predicate.
             out.rows.reset();
             out.basis = Basis::kUnknown;
-            if (!n.predicate) preserve();
+            if (!n.predicate) preserve(in);
             if (auto it = filter_inputs_.find(i);
                 it != filter_inputs_.end() && in.rows && *in.rows &&
                 *in.rows == it->second.Rows() &&

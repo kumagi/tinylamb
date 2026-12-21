@@ -273,4 +273,68 @@ theorem incremental_rows {Fact : Type}
       have clean : ¬dirty j := fun hj => h (closure i j edge hj)
       exact (retain j clean).symm.trans (ih j (prior i j edge))
 
+/-! ## Join cardinality transfer
+
+Count input occurrences, including duplicates. Of the l and r occurrences,
+m and n participate in a match. Every participating pair emits at most one
+row. An outer join adds one NULL extension per unmatched occurrence on
+each preserved side. The bounds also cover filters that remove rows. -/
+
+/-- Each preserved occurrence emits at most the opposite bound or one
+extension, whichever is larger. -/
+private theorem preserved_rows {l r L R pairs : Nat}
+    (hl : l ≤ L) (hr : r ≤ R) (hm : m ≤ l) (hn : n ≤ r)
+    (hp : pairs ≤ m * n) :
+    pairs + (l - m) ≤ L * max 1 R := by
+  have matched := Nat.le_trans hp (Nat.mul_le_mul_left m
+    (show n ≤ max 1 R by omega))
+  have unmatched := Nat.mul_le_mul_left (l - m) (show 1 ≤ max 1 R by omega)
+  rw [Nat.mul_one] at unmatched
+  have total := Nat.add_le_add matched unmatched
+  rw [← Nat.add_mul, Nat.add_sub_of_le hm] at total
+  exact Nat.le_trans total (Nat.mul_le_mul_right _ hl)
+
+/-- LambIR upper bounds for inner, left, right and full joins respectively.
+For FULL, no matches can require the sum bound. With matches, the product
+covers extensions since (m - 1)(n - 1) ≤ (L - 1)(R - 1). -/
+theorem join_upper_bounds {l r L R pairs : Nat}
+    (hl : l ≤ L) (hr : r ≤ R) (hm : m ≤ l) (hn : n ≤ r)
+    (hp : pairs ≤ m * n) :
+    pairs ≤ L * R ∧
+    pairs + (l - m) ≤ L * max 1 R ∧
+    pairs + (r - n) ≤ R * max 1 L ∧
+    pairs + (l - m) + (r - n) ≤ max (L + R) (L * R) := by
+  refine ⟨Nat.le_trans hp (Nat.mul_le_mul (Nat.le_trans hm hl) (Nat.le_trans hn hr)),
+    preserved_rows hl hr hm hn hp,
+    preserved_rows hr hl hn hm (by rw [Nat.mul_comm n m]; exact hp), ?_⟩
+  cases m with
+  | zero => rw [Nat.zero_mul] at hp; omega
+  | succ i =>
+    cases n with
+    | zero => rw [Nat.mul_zero] at hp; omega
+    | succ j =>
+      cases L with
+      | zero => omega
+      | succ u =>
+        cases R with
+        | zero => omega
+        | succ v =>
+          have h := Nat.mul_le_mul (show i ≤ u by omega) (show j ≤ v by omega)
+          simp only [Nat.succ_mul, Nat.mul_succ] at hp ⊢
+          omega
+
+/-- If either input is empty, no occurrence participates. With one
+extension per unmatched occurrence the preserved sides survive exactly. -/
+theorem join_empty_input {l r pairs : Nat}
+    (hm : m ≤ l) (hn : n ≤ r) (hp : pairs ≤ m * n)
+    (leftMatched : m ≤ pairs) (rightMatched : n ≤ pairs)
+    (empty : l = 0 ∨ r = 0) :
+    pairs = 0 ∧ pairs + (l - m) = l ∧ pairs + (r - n) = r ∧
+    pairs + (l - m) + (r - n) = l + r := by
+  rcases empty with h | h
+  · rw [show m = 0 by omega, Nat.zero_mul] at hp
+    omega
+  · rw [show n = 0 by omega, Nat.mul_zero] at hp
+    omega
+
 end TinylambOpt.Execution.LambDomain

@@ -108,6 +108,8 @@
 
 [RowBounds](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) では、入力列の連結の長さ、出現数の最小値と減算、重複除去、各同値類または左行の上限を合計するときの単調性を証明する。SQL の同値類の構成と各結合の出力契約は前提に置く。[HighProgramTest](../../executor/high_ir_test.cpp) の `SetBoundsCountEdgesAndKeepEstimatesSeparate` と `OnlyNonExpandingJoinsInheritLeftRowBound` で、共有辺、推定値、未知の入力、空集合、合計の桁あふれ、入力を複製し得る結合を区別する。
 
+[LambDomain](../../lean/TinylambOpt/Execution/LambDomain.lean) の `join_upper_bounds` と `join_empty_input` は、一致した行同士の各組を最大一度だけ出力し、不一致行を保存側で一度ずつ補うという仮定から、自然数上で二入力結合の上限と空入力時の件数を導く。`JoinBoundsPreserveEmptySidesAndUnmatchedRows` で空・NULL による不一致と実出力、`JoinBoundsRejectUnknownAndOverflowingCounts` で未知・積と和の桁あふれを検査する。固定幅の検査と実行器が仮定を満たすことは Lean の証明範囲外。
+
 ### LN-08 の先行検証　数値射影のエラー順
 
 [ProjectionReplay](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) の `ordered` と `from_first_failure` は、出力ごとに初めて必要になった定義を順に連結する場合を扱う。再利用だけの出力は空の定義群となる。同じ論理行・命令で同じエラーを観測することを前提に、先に失敗を見つけた行より前を省き、各出力の末尾まで命令を再実行しても、列順で最初に発生するエラーを返すことを示した。`crossed_failures` は行順で即時報告すると別の列のエラーになる反例である。
