@@ -1345,15 +1345,22 @@ StageOptResult AnalyzeLambScalar(const LambScalar& program,
   return AnalyzeImpl(program, options, guards, StageOptStats{});
 }
 
+StageOptStats RewriteLambScalar(LambScalar& program,
+                                const StageOptOptions& options) {
+  StageOptStats stats;
+  if (!program.Valid()) return stats;
+  stats.commuted = CanonicalizeCommutative(program);
+  RunMaskedGvnAndDce(program, options, stats);
+  return stats;
+}
+
 StageOptResult OptimizeLambScalar(LambScalar& program,
                                   const StageOptOptions& options,
                                   const StageInputGuards& guards) {
-  StageOptStats stats;
   if (!program.Valid()) return {};
-  if (options.enable_rewrite) {
-    stats.commuted = CanonicalizeCommutative(program);
-    RunMaskedGvnAndDce(program, options, stats);
-  }
+  const StageOptStats stats = options.enable_rewrite
+                                  ? RewriteLambScalar(program, options)
+                                  : StageOptStats{};
   return AnalyzeImpl(program, options, guards, stats);
 }
 
@@ -1406,11 +1413,14 @@ struct FrameCost {
 
 [[nodiscard]] FrameCost EstimateFrameCost(const LambScalar* frame,
                                           const StageInputGuards& guards,
-                                          ErrorRegime regime) {
+                                          ErrorRegime regime,
+                                          const StageOptResult* precomputed) {
   FrameCost cost;
   if (frame == nullptr || !frame->Valid()) return cost;
   cost.external = !frame->CanSinkErrors();
-  cost.may_error = !ProveOverflowFree(*frame, guards, regime);
+  cost.may_error = precomputed != nullptr
+                       ? !precomputed->all_unchecked
+                       : !ProveOverflowFree(*frame, guards, regime);
   cost.input_cols = frame->num_inputs;
   const size_t n = frame->code.size();
   std::vector<size_t> last_use(n, 0);
@@ -1424,6 +1434,15 @@ struct FrameCost {
     last_use[n - 1] = n;
   } else {
     for (const uint32_t r : frame->outputs) last_use[r] = n;
+  }
+  std::vector<uint32_t> expire_gpr(n + 1, 0);
+  std::vector<uint32_t> expire_vec(n + 1, 0);
+  for (size_t k = 0; k < n; ++k) {
+    if (frame->code[k].kind == Kind::kDerivedFrame) continue;
+    if (frame->code[k].type == ValueType::kDouble)
+      ++expire_vec[last_use[k]];
+    else
+      ++expire_gpr[last_use[k]];
   }
   uint32_t live_gpr = 0;
   uint32_t live_vec = 0;
@@ -1458,14 +1477,8 @@ struct FrameCost {
     } else {
       bytes += 16;
     }
-    for (size_t k = 0; k <= i; ++k) {
-      if (last_use[k] != i || frame->code[k].kind == Kind::kDerivedFrame)
-        continue;
-      if (frame->code[k].type == ValueType::kDouble)
-        --live_vec;
-      else
-        --live_gpr;
-    }
+    live_vec -= expire_vec[i];
+    live_gpr -= expire_gpr[i];
   }
   if (n >= 12) cost.heavy = true;
   cost.gprs = peak_gpr;
@@ -1496,7 +1509,12 @@ void PlanStageRegions(StageProgram& stage,
   std::vector<FrameCost> costs(n);
   for (size_t i = 0; i < n; ++i) {
     const StageProgram::Op& op = stage.ops[i];
-    costs[i] = EstimateFrameCost(frame_at(op), options.guards, op.regime);
+    const LambScalar* frame = frame_at(op);
+    const StageOptResult* precomputed =
+        (frame != nullptr && op.scalar_id < options.frame_analyses.size())
+            ? &options.frame_analyses[op.scalar_id]
+            : nullptr;
+    costs[i] = EstimateFrameCost(frame, options.guards, op.regime, precomputed);
     const StageOpPlanHint h = hint_at(i);
     costs[i].gprs += h.extra_live_gprs;
     costs[i].vecs += h.extra_live_vecs;

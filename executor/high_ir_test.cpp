@@ -39,6 +39,7 @@
 #include "expression/lamb_facts.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/stage_opt.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
@@ -16124,6 +16125,180 @@ TEST(HighProgramTest, C1StageOptWiringPlansRofAndCanonicalizesMergedDag) {
   ASSERT_TRUE(filter_node_stage);
   EXPECT_TRUE(filter_node_stage->stage_program.rof_planned);
   EXPECT_EQ(*bound_filter, *filter_node_stage);
+}
+
+TEST(HighProgramTest, C1StageOptE6ExecutionParityInterpreterAndJit) {
+  using Inst = LambScalar::Inst;
+  using Kind = LambScalar::Kind;
+  using MO = LambScalar::MaskOp;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+
+  auto check_parity = [](const char* label, const LambScalar& orig,
+                         std::vector<size_t> inputs, const DataChunk& input,
+                         size_t expected_commuted, size_t min_gvn,
+                         bool expect_exact_zero_gvn) {
+    SCOPED_TRACE(label);
+    ASSERT_TRUE(orig.Valid());
+    ASSERT_EQ(orig.outputs.size(), 2U);
+    LambScalar opt = orig;
+    const StageOptStats stats = RewriteLambScalar(opt);
+    ASSERT_TRUE(opt.Valid());
+    EXPECT_EQ(stats.commuted, expected_commuted);
+    if (expect_exact_zero_gvn) {
+      EXPECT_EQ(stats.gvn_eliminated, 0U);
+    } else {
+      EXPECT_GE(stats.gvn_eliminated, min_gvn);
+    }
+
+    const LambProjectionStage::Bound b_orig{{0, orig, inputs, {}}, {}, {}};
+    const LambProjectionStage::Bound b_opt{{0, opt, inputs, {}}, {}, {}};
+    DataChunk one = input;
+    for (size_t r = 0; r < input.Size(); ++r) {
+      SCOPED_TRACE(r);
+      one.SetSelection(std::array<uint32_t, 1>{static_cast<uint32_t>(r)});
+      std::vector<LambScalar::Input> v_orig, v_opt;
+      ASSERT_TRUE(BindStageInputs(one, b_orig.stage, v_orig));
+      ASSERT_TRUE(BindStageInputs(one, b_opt.stage, v_opt));
+      int64_t ov0[2][1]{}, ov1[2][1]{};
+      uint8_t on0[2][1]{}, on1[2][1]{};
+      const LambScalar::Output outs0[] = {
+          {v_orig.data(), nullptr, ov0[0], on0[0]},
+          {nullptr, nullptr, ov0[1], on0[1]}};
+      const LambScalar::Output outs1[] = {
+          {v_opt.data(), nullptr, ov1[0], on1[0]},
+          {nullptr, nullptr, ov1[1], on1[1]}};
+      LambStageArena a0(nullptr), a1(nullptr);
+      const Status s0 = InterpretNumericRoots(one, b_orig, outs0, &a0);
+      const Status s1 = InterpretNumericRoots(one, b_opt, outs1, &a1);
+      EXPECT_EQ(s0.GetCode(), s1.GetCode());
+      if (s0.ok()) {
+        for (int k = 0; k < 2; ++k) {
+          EXPECT_EQ(on0[k][0], on1[k][0]);
+          if (on0[k][0] == 0U) EXPECT_EQ(ov0[k][0], ov1[k][0]);
+        }
+      }
+      if (JitInt64Kernels::Available()) {
+        const auto k0 = JitInt64Kernels::CompileStage(orig);
+        const auto k1 = JitInt64Kernels::CompileStage(opt);
+        ASSERT_TRUE(k0 && k1);
+        int64_t jv0[2][1]{}, jv1[2][1]{};
+        uint8_t jn0[2][1]{}, jn1[2][1]{};
+        const LambScalar::Output jouts0[] = {
+            {v_orig.data(), nullptr, jv0[0], jn0[0]},
+            {nullptr, nullptr, jv0[1], jn0[1]}};
+        const LambScalar::Output jouts1[] = {
+            {v_opt.data(), nullptr, jv1[0], jn1[0]},
+            {nullptr, nullptr, jv1[1], jn1[1]}};
+        LambStageArena ja0(nullptr), ja1(nullptr);
+        const uint64_t d0 = k0->RunStage(jouts0, one.Selection().data(), 1,
+                                         nullptr, nullptr, nullptr, &ja0);
+        const uint64_t d1 = k1->RunStage(jouts1, one.Selection().data(), 1,
+                                         nullptr, nullptr, nullptr, &ja1);
+        EXPECT_EQ(d0, d1);
+        EXPECT_EQ(d0 == 1U, s0.ok());
+        if (d0 == 1U) {
+          for (int k = 0; k < 2; ++k) {
+            EXPECT_EQ(jn0[k][0], jn1[k][0]);
+            EXPECT_EQ(jn0[k][0], on0[k][0]);
+            if (jn0[k][0] == 0U) {
+              EXPECT_EQ(jv0[k][0], jv1[k][0]);
+              EXPECT_EQ(jv0[k][0], ov0[k][0]);
+            }
+          }
+        }
+      }
+    }
+  };
+
+  // 1. E1 + E6 commutative (a + b, b + a) with NULLs and INT64 overflow.
+  {
+    const Schema sc("t", {Column("a", VT::kInt64), Column("b", VT::kInt64)});
+    DataChunk chunk(sc);
+    chunk.Append(Row({Value(int64_t{3}), Value(int64_t{5})}));
+    chunk.Append(Row({Value(int64_t{-4}), Value()}));
+    chunk.Append(Row({Value(), Value()}));
+    chunk.Append(Row({Value(INT64_MAX), Value(int64_t{1})}));
+    chunk.Append(Row({Value(INT64_MIN), Value(int64_t{-1})}));
+    const LambScalar prog{
+        {{Kind::kInput, 0},
+         {Kind::kInput, 1},
+         {Kind::kBinary, 0, 1, Op::kAdd},
+         {Kind::kBinary, 1, 0, Op::kAdd}},
+        {2, 3},
+    };
+    check_parity("commutative_add", prog, {0, 1}, chunk, 1U, 1U, false);
+  }
+
+  // 2. E6 dominating IFERROR: (IFERROR(a % b, -9), IF(c > 0, a % b, 77)).
+  {
+    const Schema sc("t", {Column("a", VT::kInt64), Column("b", VT::kInt64),
+                          Column("c", VT::kInt64)});
+    DataChunk chunk(sc);
+    chunk.Append(
+        Row({Value(int64_t{10}), Value(int64_t{3}), Value(int64_t{1})}));
+    chunk.Append(
+        Row({Value(int64_t{10}), Value(int64_t{0}), Value(int64_t{0})}));
+    chunk.Append(
+        Row({Value(int64_t{10}), Value(int64_t{0}), Value(int64_t{1})}));
+    chunk.Append(Row({Value(int64_t{10}), Value(int64_t{0}), Value()}));
+    chunk.Append(Row({Value(), Value(int64_t{0}), Value(int64_t{1})}));
+    chunk.Append(
+        Row({Value(INT64_MIN), Value(int64_t{-1}), Value(int64_t{0})}));
+    chunk.Append(
+        Row({Value(INT64_MIN), Value(int64_t{-1}), Value(int64_t{1})}));
+    const LambScalar prog{
+        {{Kind::kInput, 0},
+         {Kind::kInput, 1},
+         {Kind::kInput, 2},
+         {Kind::kImm, 0},                          // 3: 0
+         {Kind::kImm, 1},                          // 4: -9
+         {Kind::kImm, 2},                          // 5: 77
+         {Kind::kBinary, 0, 1, Op::kModulo},       // 6: a % b (root)
+         {Kind::kIfError, 6, 4},                   // 7: IFERROR(a % b, -9)
+         {Kind::kBinary, 2, 3, Op::kGreaterThan},  // 8: c > 0
+         Inst::MakeMask(MO::kIsTrue, 8),           // 9: mask id 10
+         {Kind::kBinary, 0, 1, Op::kModulo},       // 10: duplicate a % b
+         {Kind::kSelect, 8, 0}},                   // 11: IF(c > 0, dup, 77)
+        {7, 11},
+        {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0},
+        {10, 5},
+        {0, -9, 77},
+    };
+    check_parity("dominating_iferror", prog, {0, 1, 2}, chunk, 0U, 1U, false);
+  }
+
+  // 3. E6 nested masks must NOT widen p % q out of q > 0.
+  {
+    const Schema sc("t", {Column("p", VT::kInt64), Column("q", VT::kInt64)});
+    DataChunk chunk(sc);
+    chunk.Append(Row({Value(int64_t{5}), Value(int64_t{2})}));
+    chunk.Append(Row({Value(int64_t{5}), Value(int64_t{0})}));
+    chunk.Append(Row({Value(int64_t{0}), Value(int64_t{0})}));
+    chunk.Append(Row({Value(), Value(int64_t{0})}));
+    chunk.Append(Row({Value(int64_t{5}), Value()}));
+    const LambScalar prog{
+        {{Kind::kInput, 0},
+         {Kind::kInput, 1},
+         {Kind::kImm, 0},
+         {Kind::kImm, 1},
+         {Kind::kBinary, 0, 2, Op::kGreaterThan},
+         {Kind::kBinary, 1, 2, Op::kGreaterThan},
+         Inst::MakeMask(MO::kIsTrue, 4),
+         {Kind::kBinary, 0, 3, Op::kAdd},
+         {Kind::kSelect, 4, 0},
+         Inst::MakeMask(MO::kIsTrue, 5),
+         Inst::MakeMask(MO::kIsTrue, 4),
+         {Kind::kBinary, 0, 1, Op::kModulo},
+         {Kind::kSelect, 4, 2},
+         {Kind::kSelect, 5, 4}},
+        {8, 13},
+        {0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 10, 11, 10, 0},
+        {7, 2, 11, 2, 12, 2},
+        {0, 1},
+    };
+    check_parity("nested_masks", prog, {0, 1}, chunk, 0U, 0U, true);
+  }
 }
 }  // namespace
 }  // namespace tinylamb

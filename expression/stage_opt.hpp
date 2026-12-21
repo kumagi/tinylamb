@@ -124,6 +124,12 @@ struct StageOptResult {
     const LambScalar& program, const StageOptOptions& options = {},
     const StageInputGuards& guards = {});
 
+// Runs E1 commutative canonicalization and E6 stage-wide masked GVN +
+// effect-aware DCE without computing `ScalarInstFacts` (used by `Match`/`Merge`
+// to avoid redundant analysis passes). Fails closed if `program` is invalid.
+[[nodiscard]] StageOptStats RewriteLambScalar(
+    LambScalar& program, const StageOptOptions& options = {});
+
 // Runs E1 commutative canonicalization, E6 stage-wide masked GVN + effect-aware
 // DCE (when `options.enable_rewrite` is true), and E1/E2a-b/E3/E4 fact
 // propagation. Fails closed (leaves `program` unchanged) if `program` is
@@ -207,6 +213,9 @@ struct StagePlanOptions {
   // Optional proven/guarded input bounds used to avoid spurious cut-4 splits
   // when a preceding frame is proven overflow-free.
   StageInputGuards guards{};
+  // Optional precomputed per-frame analyses (indexed by `frames` ordinal) to
+  // avoid re-running `AnalyzeLambScalar` inside cut-4 `may_error` checks.
+  std::span<const StageOptResult> frame_analyses{};
   std::span<const StageOpPlanHint> op_hints{};
   bool allow_wide_tiles{false};
 };

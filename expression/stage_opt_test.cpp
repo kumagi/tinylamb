@@ -908,7 +908,9 @@ TEST(StageOptTest, L3RofAllSixCutsAndOneShotIdempotence) {
     EXPECT_EQ(sp_pure.regions.size(), 1U);
   }
 
-  // Cut 5: register / I-cache pressure splits.
+  // Cut 5: register / I-cache pressure splits, while a long 1-live chain stays
+  // fused when I-cache budget allows (verifies O(n) bucketed last-use
+  // tracking).
   {
     StagePlanOptions opts;
     opts.max_live_gprs = 2;
@@ -916,6 +918,29 @@ TEST(StageOptTest, L3RofAllSixCutsAndOneShotIdempotence) {
     PlanStageRegions(sp, frames, opts);
     ASSERT_EQ(sp.regions.size(), 2U);
     EXPECT_EQ(sp.regions[1].entry_cut, Cut::kRegisterOrIcachePressure);
+
+    LambScalar chain;
+    chain.code.push_back({Kind::kInput, 0});
+    chain.code.push_back({Kind::kImm, 0});
+    chain.imm_words.push_back(0);
+    for (uint32_t k = 0; k < 200; ++k) {
+      chain.code.push_back({Kind::kBinary,
+                            static_cast<uint32_t>(chain.code.size() - 1), 1,
+                            Op::kAdd});
+    }
+    chain.SyncSlotCounts();
+    ASSERT_TRUE(chain.Valid());
+    const LambScalar* chain_projs[] = {&chain};
+    const LambScalar* chain_frames[] = {&filter, &chain};
+    auto sp_chain = StageProgram::Build(&filter, chain_projs, cols);
+    const StageOptResult pre[] = {AnalyzeLambScalar(filter),
+                                  AnalyzeLambScalar(chain)};
+    StagePlanOptions wide_ic;
+    wide_ic.max_live_gprs = 12;
+    wide_ic.max_icache_bytes = 64 * 1024;
+    wide_ic.frame_analyses = pre;
+    PlanStageRegions(sp_chain, chain_frames, wide_ic);
+    EXPECT_EQ(sp_chain.regions.size(), 1U);
   }
 
   // Cut 6: hit/miss hook splits.

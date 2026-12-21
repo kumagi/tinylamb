@@ -757,7 +757,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   if (!item.program.Valid()) return {};
   StageOptOptions opt;
   opt.root_true_only = !output.has_value();
-  (void)OptimizeLambScalar(item.program, opt);
+  (void)RewriteLambScalar(item.program, opt);
   if (bound) {
     PackLiteralBodies(literals, next_derived, text, decimals);
     if (!PopulateLambDerivedFrame(item.program, literals)) return {};
@@ -1159,7 +1159,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   program.num_inputs = static_cast<uint32_t>(merged.stage.inputs.size());
   program.num_frame_slots = static_cast<uint32_t>(merged.literals.words.size());
   if (!program.Valid()) return {};
-  (void)OptimizeLambScalar(program);
+  (void)RewriteLambScalar(program);
   PackLiteralBodies(merged.literals.words, program.num_derived, text, decimals);
   if (!PopulateLambDerivedFrame(program, merged.literals.words)) return {};
   return merged;
@@ -3867,13 +3867,8 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         frames.reserve((filter_item ? 1U : 0U) + proj_items.size());
         if (filter_item) frames.push_back(&filter_item->program);
         for (const auto& it : proj_items) frames.push_back(&it.program);
-        StagePlanOptions plan_opts;
-        plan_opts.bytes_per_row =
-            approx_row_bytes(schema, sp.input_cols, out_count);
-        if (filter_node_idx)
-          plan_opts.filter_selectivity = filter_selectivity(*filter_node_idx);
-        PlanStageRegions(sp, frames, plan_opts);
-        passes_.stage_opt_regions += sp.regions.size();
+        std::vector<StageOptResult> analyses;
+        analyses.reserve(frames.size());
         for (size_t fi = 0; fi < frames.size(); ++fi) {
           const bool is_filter = filter_item != nullptr && fi == 0;
           const auto& item =
@@ -3882,10 +3877,18 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
           StageOptOptions opt;
           opt.root_true_only = is_filter;
           opt.input_columns = item.inputs;
-          const auto res = AnalyzeLambScalar(*frames[fi], opt);
-          passes_.stage_opt_unchecked += res.stats.unchecked_proven;
-          passes_.stage_opt_in_range += res.stats.in_range_detected;
+          analyses.push_back(AnalyzeLambScalar(*frames[fi], opt));
+          passes_.stage_opt_unchecked += analyses.back().stats.unchecked_proven;
+          passes_.stage_opt_in_range += analyses.back().stats.in_range_detected;
         }
+        StagePlanOptions plan_opts;
+        plan_opts.bytes_per_row =
+            approx_row_bytes(schema, sp.input_cols, out_count);
+        if (filter_node_idx)
+          plan_opts.filter_selectivity = filter_selectivity(*filter_node_idx);
+        plan_opts.frame_analyses = analyses;
+        PlanStageRegions(sp, frames, plan_opts);
+        passes_.stage_opt_regions += sp.regions.size();
       };
 
   for (size_t node_idx = 0; node_idx < nodes_.size(); ++node_idx) {
