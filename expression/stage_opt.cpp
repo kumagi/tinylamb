@@ -2456,7 +2456,9 @@ ScopeHoistPlan PlanScopeHoist(const LambScalar& program,
       case CanonicalRepr::kRle:
         return FreqScope{FreqScopeTag::kRun};
       case CanonicalRepr::kDictCodes:
-        return FreqScope::Dict(cd.dict_id, cd.dict_gen);
+        return (cd.dict_id != 0 && cd.dict_gen != 0)
+                   ? FreqScope::Dict(cd.dict_id, cd.dict_gen)
+                   : FreqScope{FreqScopeTag::kRow};
       case CanonicalRepr::kForBitPack:
       case CanonicalRepr::kFlat:
       case CanonicalRepr::kRowRef:
@@ -2582,23 +2584,30 @@ CodecAggPlan CanPushCodecAggregate(const CodecDesc& desc, CodecAggKind kind,
       (desc.source_kind == CodecSourceKind::kTlcs &&
        (desc.tlcs_encoding == TlcsColumnEncoding::kXorDouble ||
         desc.tlcs_encoding == TlcsColumnEncoding::kRawDouble));
-  const bool is_signed_int =
-      !desc.is_unsigned && (desc.value_type == ValueType::kInt64 ||
-                            desc.value_type == ValueType::kDate ||
-                            desc.value_type == ValueType::kTime);
-  if (kind == CodecAggKind::kSum && is_double_or_alp) {
-    // C5: never substitute integer sum for ALP/DOUBLE (ExactF64Sum required).
-    out.allow_int_sum = false;
-    return out;
+  const bool is_signed_int64 =
+      !desc.is_unsigned && desc.value_type == ValueType::kInt64;
+  if (kind == CodecAggKind::kSum) {
+    // C5: SUM summary pushdown is restricted to signed INT64; never substitute
+    // integer sum for ALP/DOUBLE (ExactF64Sum required) or unsupported types.
+    if (!is_signed_int64 || is_double_or_alp) return out;
+  } else if (kind == CodecAggKind::kMinMax) {
+    const bool min_max_type_ok =
+        desc.value_type == ValueType::kInt64 ||
+        desc.value_type == ValueType::kDate ||
+        desc.value_type == ValueType::kTime ||
+        desc.value_type == ValueType::kDouble ||
+        desc.value_type == ValueType::kBytes ||
+        (desc.value_type == ValueType::kVarChar && desc.collation != 2);
+    if (!min_max_type_ok) return out;
   }
   out.can_push_summary = true;
-  out.allow_int_sum = (kind == CodecAggKind::kSum && is_signed_int);
+  out.allow_int_sum = (kind == CodecAggKind::kSum && is_signed_int64);
   out.weighted_const_or_rle = (desc.canonical_repr == CanonicalRepr::kConst ||
                                desc.canonical_repr == CanonicalRepr::kRle);
-  if (desc.canonical_repr == CanonicalRepr::kDictCodes && state_bytes > 0) {
-    const size_t need = static_cast<size_t>(desc.dict_size) * state_bytes;
-    const bool fits_l2 = need <= l2_budget_bytes;
-    const bool fits_grant = (grant_bytes == 0 || need <= grant_bytes);
+  if (desc.canonical_repr == CanonicalRepr::kDictCodes && state_bytes > 0 &&
+      grant_bytes > 0) {
+    const bool fits_l2 = desc.dict_size <= l2_budget_bytes / state_bytes;
+    const bool fits_grant = desc.dict_size <= grant_bytes / state_bytes;
     out.dict_two_stage_local = fits_l2 && fits_grant;
   }
   return out;
@@ -2619,10 +2628,24 @@ SinkPinPlan PlanSinkGcmLateAndPin(const LambScalar& program,
     }
   }
   plan.coalesce_gather = consecutive_gathers;
-  const uint32_t root = program.outputs.empty()
-                            ? static_cast<uint32_t>(program.code.size() - 1)
-                            : program.outputs.back();
-  plan.late_mask_id = program.MaskOf(root);
+  if (program.outputs.empty()) {
+    plan.late_mask_id =
+        program.MaskOf(static_cast<uint32_t>(program.code.size() - 1));
+    return plan;
+  }
+  const auto meta = program.Analyze();
+  uint32_t common = program.MaskOf(program.outputs[0]);
+  for (size_t i = 1; i < program.outputs.size(); ++i) {
+    const uint32_t m = program.MaskOf(program.outputs[i]);
+    if (common == m) continue;
+    if (SafeMaskDominates(program, meta, m, common)) {
+      common = m;
+    } else if (!SafeMaskDominates(program, meta, common, m)) {
+      common = LambScalar::kRootMask;
+      break;
+    }
+  }
+  plan.late_mask_id = common;
   return plan;
 }
 
@@ -2634,13 +2657,17 @@ DictJoinPlan PlanDictCodeJoin(const CodecDesc& lhs, const CodecDesc& rhs,
       rhs.canonical_repr != CanonicalRepr::kDictCodes) {
     return out;
   }
+  if (lhs.value_type != rhs.value_type || lhs.is_unsigned != rhs.is_unsigned ||
+      lhs.value_type == ValueType::kDouble) {
+    return out;
+  }
   out.many_to_one = (lhs.collation == 2 || rhs.collation == 2);
   out.check_partial_frozen_exceptions =
       lhs.dict_kind == TlcsDictKind::kPartialFrozen ||
       rhs.dict_kind == TlcsDictKind::kPartialFrozen;
-  if (lhs.dict_id == rhs.dict_id && lhs.dict_gen == rhs.dict_gen &&
-      lhs.collation == rhs.collation && !out.check_partial_frozen_exceptions &&
-      !out.many_to_one) {
+  if (lhs.dict_id != 0 && lhs.dict_gen != 0 && lhs.dict_id == rhs.dict_id &&
+      lhs.dict_gen == rhs.dict_gen && lhs.collation == rhs.collation &&
+      !out.check_partial_frozen_exceptions && !out.many_to_one) {
     out.strategy = DictJoinStrategy::kDirectCodeCompare;
     return out;
   }

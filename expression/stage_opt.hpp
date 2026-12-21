@@ -552,6 +552,8 @@ struct DictJoinPlan {
                                         double l1_pressure_cost = 0.0) noexcept;
 
 // Cohesive E.1-codec planner unifying C1-C7 and L14 for one stage.
+// Note: `pred_plans` uses each input's self-collation; callers must re-check
+// `CanPushCodecPredicate` against the predicate's actual required collation.
 struct CodecStagePlan {
   bool boundary_ok{false};
   ScopeHoistPlan hoist;

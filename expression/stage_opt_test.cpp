@@ -1630,8 +1630,27 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
   EXPECT_TRUE(agg_ok.can_push_summary);
   EXPECT_TRUE(agg_ok.allow_int_sum);
   EXPECT_TRUE(agg_ok.dict_two_stage_local);
+  // Zero/exhausted grant fails closed; overflow-sized dict_size fails closed.
+  EXPECT_FALSE(
+      CanPushCodecAggregate(dict_av, CodecAggKind::kSum, true, 16, 256, 0)
+          .dict_two_stage_local);
+  EXPECT_FALSE(CanPushCodecAggregate(dict_av, CodecAggKind::kSum, true,
+                                     std::numeric_limits<size_t>::max() / 2,
+                                     256, 256)
+                   .dict_two_stage_local);
+  // Unsupported SUM / und:ci MIN/MAX fail closed.
+  const CodecDesc dict_u64 = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kInt64, BlockVisibility::kAllVisible,
+      true, false, 64, 0, 1, 1, 8);
+  EXPECT_FALSE(CanPushCodecAggregate(dict_u64, CodecAggKind::kSum, true)
+                   .can_push_summary);
+  EXPECT_FALSE(CanPushCodecAggregate(dict_ci, CodecAggKind::kSum, true)
+                   .can_push_summary);
+  EXPECT_FALSE(CanPushCodecAggregate(dict_ci, CodecAggKind::kMinMax, true)
+                   .can_push_summary);
 
-  // C6: TLCS VARCHAR/dict requires BufferPin & owned copy before spill.
+  // C6: TLCS VARCHAR/dict requires BufferPin & owned copy before spill;
+  // multi-output stages combine all output masks (never just outputs.back()).
   const CodecDesc tlcs_str = BindTlcsCodecDesc(
       TlcsColumnEncoding::kVarCharFrontDict, TlcsDictKind::kCompleteNarrow,
       ValueType::kVarChar, BlockVisibility::kAllVisible, false, false, 64, 0, 5,
@@ -1643,9 +1662,26 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
   EXPECT_TRUE(plan.pin_plan.owns_copy_before_spill);
   EXPECT_TRUE(plan.pin_plan.coalesce_gather);
   EXPECT_TRUE(plan.remat_recommended);
+  const LambScalar multi_out{
+      {{Kind::kInput, 0},                        // 0: root
+       {Kind::kImm, 0},                          // 1: root
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},  // 2: root
+       Inst::MakeMask(MaskOp::kAndRight, 2),     // 3: mask 4
+       {Kind::kBinary, 0, 1, Op::kAdd},          // 4: mask 4
+       {Kind::kBinary, 4, 1, Op::kGreaterThan},  // 5: mask 4
+       {Kind::kBinary, 2, 5, Op::kAnd}},         // 6: root
+      {0, 6},
+      {0, 0, 0, 0, 4, 4, 0},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(multi_out.Valid());
+  EXPECT_EQ(PlanSinkGcmLateAndPin(multi_out, {}).late_mask_id,
+            LambScalar::kRootMask);
 
   // C7: same (dict_id, gen, collation) -> direct; different small dict ->
-  // remap.
+  // remap; mismatched type/sign, DOUBLE, or zero dict_id/dict_gen refuse direct
+  // compare.
   EXPECT_EQ(PlanDictCodeJoin(dict_av, dict_av, 1000).strategy,
             DictJoinStrategy::kDirectCodeCompare);
   const CodecDesc dict_other = BindPaxCodecDesc(
@@ -1656,6 +1692,22 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
   EXPECT_TRUE(PlanDictCodeJoin(dict_ci, dict_ci, 1000).many_to_one);
   EXPECT_NE(PlanDictCodeJoin(dict_ci, dict_ci, 1000).strategy,
             DictJoinStrategy::kDirectCodeCompare);
+  EXPECT_EQ(PlanDictCodeJoin(dict_av, dict_u64, 1000).strategy,
+            DictJoinStrategy::kDecode);
+  const CodecDesc dict_dbl = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kDouble, BlockVisibility::kAllVisible,
+      false, false, 64, 0, 1, 1, 8);
+  EXPECT_EQ(PlanDictCodeJoin(dict_dbl, dict_dbl, 1000).strategy,
+            DictJoinStrategy::kDecode);
+  const CodecDesc dict_zero_id = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kInt64, BlockVisibility::kAllVisible,
+      false, false, 64, 0, 0, 0, 8);
+  EXPECT_NE(PlanDictCodeJoin(dict_zero_id, dict_zero_id, 1000).strategy,
+            DictJoinStrategy::kDirectCodeCompare);
+  EXPECT_EQ(PlanScopeHoist(two_in, std::array{dict_zero_id, dict_zero_id})
+                .scopes[0]
+                .tag,
+            FreqScopeTag::kRow);
 
   // L14: refuses non-duplicable or unguarded error-bearing expressions.
   EXPECT_FALSE(ShouldRematAcrossCut(false, true, true, 1.0, 4.0, 4.0));
