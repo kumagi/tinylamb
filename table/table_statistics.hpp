@@ -13,7 +13,6 @@
 
 #include "expression/expression.hpp"
 #include "table/stats/extended_stats.hpp"
-#include "table/stats/xbound_sketch.hpp"
 #include "table/vector_statistics.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -110,13 +109,6 @@ class ColumnStats {
   [[nodiscard]] double DegreeL2Norm() const;
   [[nodiscard]] double DegreeLinfNorm() const;
   [[nodiscard]] bool NormsExactUpper() const { return norms_exact_upper_; }
-  [[nodiscard]] const std::optional<stats::ThetaSketch>& GetThetaSketch()
-      const noexcept {
-    return theta_sketch_;
-  }
-  void SetThetaSketch(stats::ThetaSketch sketch) {
-    theta_sketch_ = std::move(sketch);
-  }
   [[nodiscard]] double AvgWidthBytes() const { return avg_width_bytes_; }
   [[nodiscard]] uint8_t CollationId() const { return collation_; }
   [[nodiscard]] double EstimateRange(const std::optional<Value>& lower,
@@ -164,7 +156,6 @@ class ColumnStats {
   double avg_width_bytes_{0.0};
   uint8_t collation_{0};
   bool norms_exact_upper_{false};
-  std::optional<stats::ThetaSketch> theta_sketch_;
   std::optional<VectorColumnStatistics> vector_stats_;
 };
 

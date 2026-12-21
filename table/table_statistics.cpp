@@ -294,7 +294,6 @@ struct CollectedColumn {
   double avg_width_bytes{0.0};
   uint8_t collation{0};
   bool norms_exact_upper{false};
-  std::optional<stats::ThetaSketch> theta_sketch;
 };
 
 bool SameValue(const Value& left, const Value& right) {
@@ -344,7 +343,6 @@ class ColumnCollector {
     const uint64_t h = folded ? HashFoldedVarChar(value.value.varchar_value)
                               : HashFullValue(value);
     hll_.AddHash(h);
-    theta_sketch_.ObserveHash(h);
     TrackOrderStep([&](Value* d) { *d = value; },
                    [&]() { return CompareValue(prev_, value) <= 0; });
     Value compacted;
@@ -368,7 +366,6 @@ class ColumnCollector {
     const uint64_t h =
         IsCaseInsensitiveVarChar() ? HashFoldedVarChar(val) : HashBytes64(val);
     hll_.AddHash(h);
-    theta_sketch_.ObserveHash(h);
     TrackOrderStep(
         [&](Value* d) { AssignVarCharValue(d, val); },
         [&]() {
@@ -405,7 +402,6 @@ class ColumnCollector {
     total_width_bytes_ += other.total_width_bytes_;
     any_truncated_ = any_truncated_ || other.any_truncated_;
     hll_.Merge(other.hll_);
-    theta_sketch_.Merge(other.theta_sketch_);
     if (other.has_first_) {
       ++total_pairs_;
       if (CompareValue(prev_, other.first_) <= 0) {
@@ -451,9 +447,6 @@ class ColumnCollector {
     result.null_count = null_count_;
     result.non_null_count = non_null_count_;
     result.collation = collation_;
-    if (!theta_sketch_.Empty()) {
-      result.theta_sketch = theta_sketch_;
-    }
     result.avg_width_bytes =
         non_null_count_ > 0 ? Dbl(total_width_bytes_) / Dbl(non_null_count_)
                             : 0.0;
@@ -811,7 +804,6 @@ class ColumnCollector {
   std::vector<ValueFrequency> lowest_;
   std::vector<ValueFrequency> highest_;
   HllSketch hll_;
-  stats::ThetaSketch theta_sketch_;
   Value first_;
   Value prev_;
   std::optional<SublimeSketch> sketch_;
@@ -2312,14 +2304,6 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
         }
       }
       pairs += stats::EstimateFactorJoin(factor_bins);
-      if (theta_sketch_ && other.theta_sketch_) {
-        const double xbound = stats::ThetaSketch::EstimateJoinLowerBound(
-            *theta_sketch_, *other.theta_sketch_, Dbl(non_null_count_),
-            Dbl(other.non_null_count_));
-        if (xbound > 0.0 && pairs > 0.0) {
-          pairs = std::max(pairs, xbound);
-        }
-      }
       return std::clamp(pairs, 0.0, cross) + null_pairs;
     }
   }
@@ -2845,9 +2829,6 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
         std::move(c.highest), std::move(c.most_common), c.correlation,
         c.degree_l2_norm, c.degree_linf_norm, c.avg_width_bytes, c.collation,
         c.norms_exact_upper);
-    if (c.theta_sketch) {
-      stats.SetThetaSketch(std::move(*c.theta_sketch));
-    }
     if (is_vector_col[i] && workers[0].scanned_rows > 0) {
       VectorReservoir& res = *workers[0].vector_reservoirs[i];
       if (auto vs_or = VectorColumnStatistics::BuildCentroidsFromSample(
@@ -3720,9 +3701,6 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
         std::move(c.histogram), std::move(c.lowest), std::move(c.highest),
         std::move(c.most_common), c.correlation, c.degree_l2_norm,
         c.degree_linf_norm, c.avg_width_bytes, c.collation);
-    if (c.theta_sketch) {
-      cs.SetThetaSketch(std::move(*c.theta_sketch));
-    }
     out.push_back(std::move(cs));
   }
   return out;

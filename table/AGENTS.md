@@ -39,8 +39,10 @@ and removed).
   after construction (a full scan has already seeked, so the iterator re-seeks)
   and is a no-op for iterators that cannot prune.
 - `table_statistics.{hpp,cpp}` — persistent stats:
-  row count + per-column NULL/non-NULL/distinct counts, 16 equi-depth
-  histogram, top/bottom values, 5 MCVs. `EstimateEqual/Range/LessThan`,
+  row count + per-column NULL/non-NULL/distinct counts, 64 equi-depth
+  histogram buckets (`kHistogramBucketCount`), 5 top/bottom boundary values
+  (`kBoundaryValueCount`), 16 MCVs (`kMostCommonValueCount`), and a 16,384-row
+  per-column reservoir (`kStatSampleSize`). `EstimateEqual/Range/LessThan`,
   `ReductionFactor` with explicit AND/OR/XOR/IN/IS-NULL probability rules.
   `Update()` also stamps `LayoutGeneration()` (the table's row-layout
   generation) and drops that stamp when the chain moved while it scanned; the
@@ -51,8 +53,9 @@ and removed).
   it. Payload format is TLSTATS v7 (adds `norms_exact_upper_`, `avg_width_bytes_`,
   `collation_`, `analyzed_at_ms_`, `modification_count_`, and LpBound `degree_l2_norm_` /
   `degree_linf_norm_` via `kTlcsStatsNormsMagic` on top of v4 optional
-  `VectorColumnStatistics`); v4/v3/v2 remain decodable cleanly
-  (`TINYLAMB_DISABLE_SUBLIME_SKETCH` disables Sublime Sketch collection).
+  `VectorColumnStatistics`); older versions are rejected per ADR-0011
+  (`Database` writes the split `TLSTMET7` metadata record;
+  `TINYLAMB_DISABLE_SUBLIME_SKETCH` disables Sublime Sketch collection).
 - `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `pax_chunk/`, `fuzz/` —
   native `tinylamb` LSM/PAX columnar storage components (`LSTableStore` reserved
   under `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
@@ -104,8 +107,7 @@ cases are the `*LayoutGeneration*` / `DerivedStatisticsDropTheLayoutGeneration`
 ones), `tlcs_file_test`, `pax_storage_fuzzer_test`.
 
 Optimizer statistics: `ColumnStats::EstimateJoinMatches` consumes MCV, NULL mass,
-NDV, LCP-stripped histogram domains, FactorJoin bucket estimation, and compact
-KMV/Theta `xBound` lower bounds (`table/stats/xbound_sketch.hpp`);
+NDV, LCP-stripped histogram domains, and FactorJoin bucket estimation;
 `TableStatistics::EstimateDistinctRows` is the shared GROUP BY / DISTINCT /
 incremental-sort NDV backoff. `table/stats/extended_stats.hpp` provides
 auto-detected functional dependencies for `EstimateAndPredicate`,
