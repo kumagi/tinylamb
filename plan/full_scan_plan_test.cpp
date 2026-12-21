@@ -128,9 +128,10 @@ TEST_F(FullScanClusteredOrderTest, NoAnalyzeMeansNoClaim) {
                         ctx.GetTable("Clustered"));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
                         ctx.GetStats("Clustered"));
-  // Correlation defaults to the fully-clustered 1.0, but nothing measured this
-  // chain in this process, so the scan must not claim an order.
-  EXPECT_DOUBLE_EQ(stats->Column(0).Correlation(), 1.0);
+  // Nothing measured this chain yet, so the scan must not claim an order.
+  EXPECT_FALSE(stats->IsMeasured());
+  EXPECT_FALSE(stats->Column(0).IsMeasured());
+  EXPECT_FALSE(stats->Column(0).IsNonDecreasing());
   EXPECT_EQ(stats->LayoutGeneration(), 0U);
   EXPECT_EQ(ClusteredOrderColumn(*table, *stats), kNoClusteredColumn);
   FullScanPlan plan(*table, *stats);
@@ -207,6 +208,7 @@ TEST_F(FullScanClusteredOrderTest, DescendingDataAndWeakCatalogsFallBack) {
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
                           ctx.GetStats("Shuffled"));
     EXPECT_LT(stats->Column(0).Correlation(), 1.0);
+    EXPECT_FALSE(stats->Column(0).IsNonDecreasing());
   }
   ASSERT_SUCCESS(ctx.PreCommit());
 }
@@ -261,6 +263,7 @@ TEST_F(FullScanClusteredOrderTest, AnyInsertRevokesTheClaim) {
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
                           ctx.GetStats("Clustered"));
     EXPECT_LT(stats->Column(0).Correlation(), 1.0);
+    EXPECT_FALSE(stats->Column(0).IsNonDecreasing());
     EXPECT_EQ(ClusteredOrderColumn(*table, *stats), kNoClusteredColumn);
     ASSERT_SUCCESS(ctx.PreCommit());
   }
@@ -577,6 +580,43 @@ TEST_F(FullScanClusteredOrderTest,
   EXPECT_FALSE(narrowed.ReportsClusteredOrder());
   EXPECT_FALSE(narrowed.IsOrderedBy({id}, {true}));
   EXPECT_EQ(narrowed_dump.str().find("clustered order"), std::string::npos);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST_F(FullScanClusteredOrderTest,
+       CorrelationOneWithoutNonDecreasingProofIsNotClustered) {
+  auto ctx = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                        ctx.GetTable("Clustered"));
+  const uint64_t gen = table->LayoutGeneration();
+  ASSERT_NE(gen, 0U);
+  const auto make_stats = [&](bool is_measured, bool is_non_decreasing,
+                              size_t rows = 4) {
+    TableStatistics st(table->GetSchema());
+    st.Assign(rows,
+              {ColumnStats::FromRawParts(
+                   ValueType::kInt64, rows, 0, rows, {}, {}, {}, {},
+                   /*correlation=*/1.0, 0.0, 0.0, 8.0, 0,
+                   /*norms_exact_upper=*/false, is_measured, is_non_decreasing),
+               ColumnStats::FromRawParts(ValueType::kVarChar, rows, 0, rows, {},
+                                         {}, {}, {}, 0.0, 0.0, 0.0, 4.0, 0,
+                                         false, is_measured, false)},
+              gen, is_measured);
+    return st;
+  };
+
+  const TableStatistics corr_only = make_stats(true, false);
+  const TableStatistics unmeasured = make_stats(false, true);
+  const TableStatistics proven = make_stats(true, true);
+  const TableStatistics measured_empty = make_stats(true, true, 0);
+  const FullScanPlan empty_base(*table, measured_empty);
+  const FullScanPlan empty_narrowed(empty_base, std::vector<slot_t>{0});
+
+  EXPECT_EQ(ClusteredOrderColumn(*table, corr_only), kNoClusteredColumn);
+  EXPECT_EQ(ClusteredOrderColumn(*table, unmeasured), kNoClusteredColumn);
+  EXPECT_EQ(ClusteredOrderColumn(*table, proven), 0);
+  EXPECT_TRUE(empty_narrowed.GetStats().IsMeasured());
+  EXPECT_EQ(empty_narrowed.GetStats().Rows(), 0U);
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 

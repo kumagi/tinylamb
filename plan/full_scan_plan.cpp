@@ -22,15 +22,17 @@ using Exprs = std::vector<Expression>;
 using Bools = std::vector<bool>;
 using OptBools = std::vector<std::optional<bool>>;
 
-// Provably clustered: ANALYZE correlation 1.0 on the current layout generation
-// (no in-place rewrite), NOT NULL, and sole key of a UNIQUE index.
+// Provably clustered: exact measured non-decreasing proof on the current
+// layout generation (no in-place rewrite), NOT NULL, and sole key of a UNIQUE
+// index. Correlation() is for I/O locality costing only and never proves order.
 bool ColumnIsClustered(const Table& table, const TableStatistics& stats,
                        slot_t col) {
   const uint64_t gen = stats.LayoutGeneration();
   const Schema& sc = table.GetSchema();
   if (gen == 0 || gen != table.LayoutGeneration() ||
-      table.RowsRewrittenInPlace() || col >= stats.Columns() ||
-      col >= sc.ColumnCount() || !(stats.Column(col).Correlation() >= 1.0) ||
+      table.RowsRewrittenInPlace() || !stats.IsMeasured() ||
+      col >= stats.Columns() || col >= sc.ColumnCount() ||
+      !stats.Column(col).IsMeasured() || !stats.Column(col).IsNonDecreasing() ||
       !sc.GetColumn(col).IsNotNull()) {
     return false;
   }
@@ -97,7 +99,8 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
   }
   projected_schema_ = Schema(src.Name(), std::move(cols));
   projected_stats_.Assign(base.stats_.Rows(), std::move(cstats),
-                          base.stats_.LayoutGeneration());
+                          base.stats_.LayoutGeneration(),
+                          base.stats_.IsMeasured());
 }
 
 bool AnyResolvedTableHasClusteredOrder(const TransactionContext& ctx) {

@@ -39,7 +39,7 @@ using plan_detail::SatAdd;
 using plan_detail::SatMul;
 
 bool StatsUnmeasured(const TableStatistics& st) {
-  if (st.Rows() > 0 || st.LayoutGeneration() != 0) {
+  if (st.IsMeasured() || st.Rows() > 0 || st.LayoutGeneration() != 0) {
     return false;
   }
   for (size_t i = 0; i < st.Columns(); ++i) {

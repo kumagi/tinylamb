@@ -46,6 +46,7 @@
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "table/lstable_bridge.hpp"
 #include "table/scan_options.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -2550,18 +2551,46 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     const Str& phys = PhysName(input_query.aliases_, rel);
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl, ctx.GetTable(phys));
     ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, st, ctx.GetStats(phys));
-    if (st->Rows() == 0) {
-      if (const auto tlcs = tbl->GetBackingTlcsStore();
-          tlcs != nullptr && tlcs->TotalRows() >= 64 &&
-          tlcs->LayoutGeneration() == tbl->LayoutGeneration() &&
-          !tlcs->SerializedColumnStats().empty()) {
-        if (auto decoded = DecodeTlcsColumnStats(
-                tlcs->SerializedColumnStats(), tbl->GetSchema().ColumnCount());
-            decoded.has_value()) {
-          auto live = std::make_shared<TableStatistics>(tbl->GetSchema());
-          live->Assign(tlcs->TotalRows(), std::move(*decoded),
-                       tbl->LayoutGeneration());
-          st = std::move(live);
+    if (!st->IsMeasured()) {
+      const Schema& tsc = tbl->GetSchema();
+      const uint64_t gen = tbl->LayoutGeneration();
+      const auto try_load_tlcs = [&](std::string_view encoded,
+                                     uint64_t total_rows) -> bool {
+        if (encoded.empty() || gen == 0 || tbl->RowsRewrittenInPlace()) {
+          return false;
+        }
+        auto decoded = DecodeTlcsStats(encoded, tsc.ColumnCount());
+        if (!decoded.has_value() || !decoded->is_measured ||
+            tbl->LayoutGeneration() != gen) {
+          return false;
+        }
+        for (size_t i = 0; i < tsc.ColumnCount(); ++i) {
+          if (tsc.GetColumn(i).IsVector() && total_rows > 0 &&
+              !decoded->columns[i].VectorStats().has_value()) {
+            return false;
+          }
+        }
+        auto live = std::make_shared<TableStatistics>(tsc);
+        live->Assign(static_cast<size_t>(total_rows),
+                     std::move(decoded->columns), gen, decoded->is_measured,
+                     std::move(decoded->row_sample),
+                     std::move(decoded->functional_deps));
+        st = std::move(live);
+        return true;
+      };
+      bool loaded = false;
+      if (const auto lstable = tbl->GetLSTableStore();
+          lstable != nullptr && lstable->is_persistent_tlcs &&
+          lstable->layout_generation == gen &&
+          lstable->first_pid == tbl->FirstPageId()) {
+        loaded = try_load_tlcs(lstable->serialized_column_stats,
+                               lstable->total_rows);
+      }
+      if (!loaded) {
+        if (const auto tlcs = tbl->GetBackingTlcsStore();
+            tlcs != nullptr && tlcs->LayoutGeneration() == gen &&
+            tlcs->FirstPageId() == tbl->FirstPageId()) {
+          (void)try_load_tlcs(tlcs->SerializedColumnStats(), tlcs->TotalRows());
         }
       }
     }

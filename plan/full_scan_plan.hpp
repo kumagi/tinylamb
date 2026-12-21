@@ -17,7 +17,7 @@ namespace tinylamb {
 inline constexpr slot_t kNoClusteredColumn = std::numeric_limits<slot_t>::max();
 
 // Column whose stored ascending order a plain scan can prove (unique 1-col
-// key, NOT NULL, ANALYZE correlation 1.0, matching LayoutGeneration, no
+// key, NOT NULL, measured IsNonDecreasing(), matching LayoutGeneration, no
 // in-place rewrites), or kNoClusteredColumn.
 [[nodiscard]] slot_t ClusteredOrderColumn(const Table& table,
                                           const TableStatistics& stats);
