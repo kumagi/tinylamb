@@ -135,6 +135,18 @@ class SingleflightJitCache {
   SingleflightJitCache& operator=(SingleflightJitCache&&) = delete;
   ~SingleflightJitCache() = default;
 
+  // Non-compiling, non-blocking cache-hit lookup (R4b). Refreshes LRU on hit
+  // and never starts or waits on an in-flight compilation.
+  [[nodiscard]] ValuePtr Lookup(const Key& key) {
+    std::scoped_lock lk(mu_);
+    const auto it = map_.find(key);
+    if (it == map_.end()) {
+      return ValuePtr{};
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return it->second->value;
+  }
+
   template <typename CompileFn, typename BytesFn>
   ValuePtr GetOrCompile(const Key& key, CompileFn&& compile_fn,
                         BytesFn&& bytes_fn, bool* out_cache_hit = nullptr) {
@@ -375,7 +387,7 @@ class CompiledModuleHandle {
   bool charged_to_budget_{false};
 };
 
-// Shared host LLJIT: parallel O3/MC codegen, locked link per ResourceTracker.
+// Shared host LLJIT: parallel O2/MC codegen, locked link per ResourceTracker.
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 class SharedOrcJitEngine {
  public:

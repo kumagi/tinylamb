@@ -34,10 +34,15 @@ values identical to AST values — it is not a divergence from the reference.
 - `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`), strictly scoped to
   **expression-tree & stage fusion** (`JitInt64Kernels`, `JitBranchlessProgram`
   predicated straight-line DAG lowering, fused INT64 selection and projection,
-  `JitProbe`, and `JitGroupAggKernel` inner-loop fusion). It runs the
-  target-aware LLVM O3 middle-end (`TINYLAMB_JIT_DISABLE_OPT=1` disables,
-  `TINYLAMB_JIT_DUMP_DIR` dumps IR/object files) under `JitCacheRegistry`
-  budgeted singleflight caches. **Do not add new operator-specific or
+  `JitProbe`, and `JitGroupAggKernel` inner-loop fusion; `JitBatchKernel` in
+  `jit_batch.hpp` runs its thin control loop directly in C++ without LLVM
+  codegen). It runs the target-aware LLVM O2 middle-end (Tier B,
+  `CodeGenOptLevel::Default`; `TINYLAMB_JIT_DISABLE_OPT=1` disables,
+  `TINYLAMB_JIT_DUMP_DIR` dumps `.pre.ll`/`.ll`/`.o` files) under
+  `JitCacheRegistry` budgeted singleflight caches (with non-compiling
+  `JitInt64Kernels::Lookup*` cache-hit queries). Runtime helpers are registered
+  via ORC `absoluteSymbols` (no `inttoptr` calls); LLVM-version attribute
+  differences are isolated in `jit_runtime.hpp`. **Do not add new operator-specific or
   query-shape JIT kernels** — rely on the unified vectorized `DataChunk` /
   `TupleDataCollection` runtime for operator baseline speed, reserving JIT for
   general expression-tree fusion.

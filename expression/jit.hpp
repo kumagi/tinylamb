@@ -129,6 +129,19 @@ class JitInt64Kernels {
   static std::optional<JitInt64Kernels> CompileStage(
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {});
+  // Non-compiling, non-blocking cache-hit lookups (R4b). Return a pinned
+  // handle and refresh LRU only if a matching kernel is already resident;
+  // never start or wait on LLVM compilation.
+  [[nodiscard]] static std::optional<JitInt64Kernels> LookupSelection(
+      const LambScalar& filter);
+  [[nodiscard]] static std::optional<JitInt64Kernels> LookupPackedSelection(
+      const LambScalar& predicate, std::span<const JitPackedLayout> layouts,
+      std::span<const uint8_t> input_columns);
+  [[nodiscard]] static std::optional<JitInt64Kernels> LookupStage(
+      const LambScalar& program, const LambScalar* filter = nullptr);
+  [[nodiscard]] static std::optional<JitInt64Kernels> LookupStage(
+      std::span<const LambScalar* const> programs,
+      const LambScalar* filter = nullptr, LambScalar::Columns columns = {});
   // Bind one Output per compiled projection in program order. A single
   // multi-root program binds one Output per root in declared order and
   // takes its row and literal inputs only from the first descriptor.

@@ -275,9 +275,9 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
     return;
   }
 #if LLVM_VERSION_MAJOR >= 18
-  target->setCodeGenOptLevel(llvm::CodeGenOptLevel::Aggressive);
+  target->setCodeGenOptLevel(llvm::CodeGenOptLevel::Default);
 #else
-  target->setCodeGenOptLevel(llvm::CodeGenOpt::Aggressive);
+  target->setCodeGenOptLevel(llvm::CodeGenOpt::Default);
 #endif
   auto tm = target->createTargetMachine();
   if (!OkOrConsume(tm)) {
@@ -368,7 +368,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
-    pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3)
+    pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
         .run(*module, mam);
     if (llvm::verifyModule(*module, &llvm::errs())) return nullptr;
   }
@@ -561,7 +561,8 @@ struct JitInt64Kernels::Impl {
                       const LambScalar* filter,
                       span<const JitPackedLayout> layouts,
                       span<const uint8_t> input_columns,
-                      LambScalar::Columns columns = {});
+                      LambScalar::Columns columns = {},
+                      bool compile_on_miss = true);
   vector<LambScalar::Dominance::Alias> aliases;
   StageFn stage{};
   PackedFn packed_selection{};
@@ -616,8 +617,11 @@ inline Val* I8(IrUnit& u, uint8_t v) { return u.b.getInt8(v); }
 inline Val* BFalse(IrUnit& u) { return u.b.getFalse(); }
 inline Val* BTrue(IrUnit& u) { return u.b.getTrue(); }
 Int64KernelCache& Int64KernelsCache() {
+  // Rebalanced after retiring the 8 MiB JitBatchKernel cache: per-cache caps
+  // sum to 32 + 16 + 8 + 2 = 58 MiB <= kDefaultGlobalBudgetBytes (64 MiB),
+  // governed by JitCacheRegistry's ScopedReclaimHook and kColumnar budget (M8).
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new Int64KernelCache(64, size_t{4} << 20);
+  static auto* const cache = new Int64KernelCache(512, size_t{32} << 20);
   return *cache;
 }
 void InitializeLlvm() { (void)jit_detail::SharedOrcJitEngine::Global(); }
@@ -728,14 +732,15 @@ OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
                                    LambScalar::Columns columns) {
   return Impl::Compile(programs, filter, {}, {}, columns);
 }
-OptK JitInt64Kernels::CompilePackedSelection(
-    const LambScalar& predicate, span<const JitPackedLayout> layouts,
-    span<const uint8_t> input_columns) {
-  if (layouts.empty() || layouts.size() > kMaxJitCols) return std::nullopt;
+namespace {
+bool ValidatePackedSelection(const LambScalar& predicate,
+                             span<const JitPackedLayout> layouts,
+                             span<const uint8_t> input_columns) noexcept {
+  if (layouts.empty() || layouts.size() > kMaxJitCols) return false;
   for (const auto& layout : layouts)
     if (layout.bits > 64 ||
         (layout.raw_double && (layout.bits != 64 || layout.dictionary)))
-      return std::nullopt;
+      return false;
   array<ValueType, kMaxJitCols> used{};
   size_t inputs = 0;
   for (const auto& inst : predicate.code) {
@@ -743,25 +748,54 @@ OptK JitInt64Kernels::CompilePackedSelection(
     if (!JitPackedLayout::SupportsSelection(inst.type) || inst.lhs != inputs ||
         inputs >= input_columns.size() ||
         input_columns[inputs] >= layouts.size())
-      return std::nullopt;
+      return false;
     const auto column = input_columns[inputs++];
     if (layouts[column].raw_double != (inst.type == ValueType::kDouble))
-      return std::nullopt;
+      return false;
     auto& type = used[column];
-    if (type != ValueType::kNull && type != inst.type) return std::nullopt;
+    if (type != ValueType::kNull && type != inst.type) return false;
     type = inst.type;
   }
-  if (inputs != input_columns.size() ||
-      std::find(used.begin(), used.begin() + layouts.size(),
-                ValueType::kNull) != used.begin() + layouts.size())
+  return inputs == input_columns.size() &&
+         std::find(used.begin(), used.begin() + layouts.size(),
+                   ValueType::kNull) == used.begin() + layouts.size();
+}
+}  // namespace
+OptK JitInt64Kernels::CompilePackedSelection(
+    const LambScalar& predicate, span<const JitPackedLayout> layouts,
+    span<const uint8_t> input_columns) {
+  if (!ValidatePackedSelection(predicate, layouts, input_columns))
     return std::nullopt;
   return Impl::Compile({}, &predicate, layouts, input_columns);
+}
+OptK JitInt64Kernels::LookupSelection(const LambScalar& filter) {
+  return LookupStage(span<const LambScalar* const>{}, &filter);
+}
+OptK JitInt64Kernels::LookupStage(const LambScalar& program,
+                                  const LambScalar* filter) {
+  const LambScalar* programs[] = {&program};
+  return LookupStage(programs, filter);
+}
+OptK JitInt64Kernels::LookupStage(span<const LambScalar* const> programs,
+                                  const LambScalar* filter,
+                                  LambScalar::Columns columns) {
+  return Impl::Compile(programs, filter, {}, {}, columns,
+                       /*compile_on_miss=*/false);
+}
+OptK JitInt64Kernels::LookupPackedSelection(const LambScalar& predicate,
+                                            span<const JitPackedLayout> layouts,
+                                            span<const uint8_t> input_columns) {
+  if (!ValidatePackedSelection(predicate, layouts, input_columns))
+    return std::nullopt;
+  return Impl::Compile({}, &predicate, layouts, input_columns, {},
+                       /*compile_on_miss=*/false);
 }
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const>,
                                     const LambScalar*,
                                     span<const JitPackedLayout>,
-                                    span<const uint8_t>, LambScalar::Columns) {
+                                    span<const uint8_t>, LambScalar::Columns,
+                                    bool) {
   return std::nullopt;
 }
 #else
@@ -769,7 +803,8 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
                                     const LambScalar* filter,
                                     span<const JitPackedLayout> layouts,
                                     span<const uint8_t> input_columns,
-                                    LambScalar::Columns columns) {
+                                    LambScalar::Columns columns,
+                                    bool compile_on_miss) {
   if ((!filter && programs.empty()) ||
       (filter && (!filter->outputs.empty() || !filter->Valid() ||
                   !filter->IsPredicate())))
@@ -848,6 +883,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
   }
   // Packed predicates do not receive the stage arena.
   if (needs_arena && !layouts.empty()) return std::nullopt;
+  if (!compile_on_miss) return Impl::Wrap(Int64KernelsCache().Lookup(key));
   return Impl::Wrap(Int64KernelsCache().GetOrCompile(
       key,
       [&]() -> KernelImplPtr {
