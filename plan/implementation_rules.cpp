@@ -840,6 +840,9 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
   auto base = make_shared<FullScanPlan>(tbl, st, std::move(peeks), lim,
                                         req.require_row_position,
                                         req.wait_for_write_intent);
+  if (req.ordering.empty()) {
+    base->DisableClusteredOrder();
+  }
   if (narrow) {
     base = make_shared<FullScanPlan>(
         *base, std::vector<slot_t>(needed.begin(), needed.end()));
@@ -907,19 +910,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     Plan bm = make_shared<BitmapScanPlan>(tbl, st, std::move(br), comb,
                                           scan_pred, RowEstimate(br_rows),
                                           RowEstimate(acc + br_rows));
-    out.push_back(MkAlt(fin(std::move(bm), true),
-                        std::max(1.0, (acc * 0.25) + (br_rows * 0.25)),
-                        br_rows));
-  };
-  const auto push_pts = [&](const Index& idx, std::vector<KeyRange> rs,
-                            std::optional<double> er) {
-    Plan p = fin(make_shared<IndexScanPlan>(tbl, idx, st, std::move(rs), true,
-                                            scan_pred, IndexKeyNames(idx, sc),
-                                            req.require_row_position,
-                                            req.wait_for_write_intent),
-                 true);
-    push(p, er.value_or(ToD(p->AccessRowCount())),
-         er.value_or(ToD(p->EmitRowCount())));
+    const double sort_cost = acc * std::log2(std::max(2.0, acc)) * 0.01;
+    // BitmapScan fetches heap pages in sorted RowPosition order (sequential
+    // page locality rather than random per-tuple seeks).
+    const double cost =
+        std::max(1.0, (acc * 0.25) + sort_cost + (br_rows * 0.25));
+    out.push_back(MkAlt(fin(std::move(bm), true), cost, br_rows));
   };
   const bool wants_desc =
       !req.ordering.empty() &&
@@ -928,6 +924,22 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
            : (ctx.query != nullptr &&
               ctx.query->order_ascending_.size() >= req.ordering.size() &&
               !ctx.query->order_ascending_.front()));
+  const auto push_pts = [&](const Index& idx, std::vector<KeyRange> rs,
+                            std::optional<double> er) {
+    const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
+    for (const bool asc : {true, false}) {
+      if (!asc && !wants_desc) {
+        break;
+      }
+      Plan p = fin(make_shared<IndexScanPlan>(
+                       tbl, idx, st, rs, asc, scan_pred, IndexKeyNames(idx, sc),
+                       req.require_row_position, req.wait_for_write_intent),
+                   true);
+      const double acc_est = er.value_or(ToD(p->AccessRowCount()));
+      const double emit_est = er.value_or(ToD(p->EmitRowCount()));
+      push(std::move(p), std::max(1.0, acc_est * heap_fetch), emit_est);
+    }
+  };
   std::unordered_map<slot_t, Vals> pt_sets;
   Exprs disjs, rpreds;
   const FilterRangeMap ranges =
@@ -1106,6 +1118,54 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       cost = std::max(1.0, cost * (cov ? kCoveringIndexCostFactor : 1.0));
       const double rows = ToD(p->GetStats().Rows());
       push(std::move(p), cost, rows);
+    }
+  }
+  if (!req.require_row_position && tbl.IndexCount() >= 2 && !disjs.empty()) {
+    for (const Expr& disj : disjs) {
+      if (disj != filter && !can_pre) {
+        continue;
+      }
+      const auto parts = relational_detail::SplitDisjuncts(disj);
+      if (parts.size() < 2) {
+        continue;
+      }
+      std::vector<BitmapIndexRange> ors;
+      std::unordered_set<const Index*> used_idxs;
+      double sum_part_rows = 0.0;
+      for (const Expr& part : parts) {
+        const auto dr = plan_detail::ExtractFilterBounds(part, sc);
+        const Index* best_idx = nullptr;
+        const FilterRange* best_r = nullptr;
+        double best_est = std::numeric_limits<double>::infinity();
+        for (size_t ioff = 0; ioff < tbl.IndexCount(); ++ioff) {
+          const Index& cand_idx = tbl.GetIndex(ioff);
+          const FilterRange* r = LeadingKeyRange(cand_idx, dr);
+          if (r == nullptr) {
+            continue;
+          }
+          const double est =
+              r->IsEq()
+                  ? EqualityPrefixRows(st, cand_idx, {*r->min})
+                  : std::max(1.0, ToD(st.Rows()) * Selectivity(st, sc, part));
+          if (est < best_est) {
+            best_est = est;
+            best_idx = &cand_idx;
+            best_r = r;
+          }
+        }
+        if (best_idx == nullptr || best_r == nullptr) {
+          ors.clear();
+          break;
+        }
+        used_idxs.insert(best_idx);
+        sum_part_rows += std::max(1.0, best_est);
+        ors.push_back(MakeBitmapRange(*best_idx, *best_r));
+      }
+      if (ors.size() == parts.size() && used_idxs.size() >= 2) {
+        push_bm(std::move(ors), BitmapCombine::kOr,
+                std::max(1.0, fsel * ToD(st.Rows())),
+                std::max(1.0, sum_part_rows));
+      }
     }
   }
   if (!req.require_row_position && one_disj) {
@@ -2147,8 +2207,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           bl ? ShouldUseHybridHashJoinForPlan(rr, rchild->GetSchema(), ctx)
              : pref_h;
       pp->SetJoinNotes(eq.null_safe, residual);
-      if (kind == JK::kInner && mode == HashJoinMode::kInMemory && !any_ns &&
-          df_key_ok) {
+      const bool df_can_build_left =
+          kind == JK::kInner || kind == JK::kLeftOuter;
+      const bool df_can_build_right =
+          kind == JK::kInner || kind == JK::kSemi || kind == JK::kRightOuter;
+      if ((df_can_build_left || df_can_build_right) &&
+          mode == HashJoinMode::kInMemory && !any_ns && df_key_ok) {
         const auto try_df = [&](bool build_l, const Plan& bp, const Cols& bc,
                                 double b_r, const Plan& qp, const Cols& qc,
                                 double q_r) {
@@ -2177,9 +2241,10 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
              KeysMatchAnnotation(memo.Get(right.group).dynamic_filter_keys,
                                  eq.rcols, true)) ||
             FilterProbeKind(right.plan) != FilterProbe::kOther;
-        if (!(r_ann && try_df(true, left.plan, eq.lcols, lr, right.plan,
-                              eq.rcols, rr)) &&
-            !r_hyb &&
+        if (!(df_can_build_left && r_ann &&
+              try_df(true, left.plan, eq.lcols, lr, right.plan, eq.rcols,
+                     rr)) &&
+            df_can_build_right && !r_hyb &&
             (left.plan->NodeKind() == PlanKind::kProduct ||
              FilterProbeKind(left.plan) != FilterProbe::kOther)) {
           try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);

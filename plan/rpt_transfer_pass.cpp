@@ -11,6 +11,7 @@
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
 #include "expression/unary_expression.hpp"
+#include "table/table.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -22,6 +23,7 @@ struct ColumnOrigin {
   ValueType type{ValueType::kNull};
   uint8_t collation{0};
   TextDomain text_domain{TextDomain::kUnspecified};
+  bool is_unsigned{false};
   bool valid{false};
 };
 
@@ -38,7 +40,7 @@ struct JoinComponent {
 };
 
 bool IsTransferableKeyType(const Column& col) noexcept {
-  if (col.IsUnsigned() || col.IsInterval()) {
+  if (col.IsInterval()) {
     return false;
   }
   if (col.Type() == ValueType::kVarChar) {
@@ -49,7 +51,8 @@ bool IsTransferableKeyType(const Column& col) noexcept {
 }
 
 bool CompatibleOrigins(const ColumnOrigin& l, const ColumnOrigin& r) noexcept {
-  if (!l.valid || !r.valid || l.leaf_idx == r.leaf_idx || l.type != r.type) {
+  if (!l.valid || !r.valid || l.leaf_idx == r.leaf_idx || l.type != r.type ||
+      l.is_unsigned != r.is_unsigned) {
     return false;
   }
   const Collation lc = CollationOf(l.collation), rc = CollationOf(r.collation);
@@ -100,9 +103,17 @@ struct TransferAnalysis {
         const bool filtered =
             node.op != HighOp::kScan ||
             (card.rows && rows < card.access_rows.value_or(0));
+        size_t est_rows = rows;
+        if (est_rows == 0 && node.Scan()->table != nullptr) {
+          est_rows = static_cast<size_t>(
+              node.Scan()->table->BackingColumnarRowCount());
+        }
+        if (est_rows == 0) {
+          est_rows = card.access_rows.value_or(0);
+        }
         const size_t idx = comp->leaves.size();
         comp->leaves.push_back({node.resource_id, id});
-        comp->nodes.push_back({rows, filtered, true, true});
+        comp->nodes.push_back({est_rows, filtered, true, true});
         for (size_t c = 0; c < schema.ColumnCount(); ++c) {
           const Column& col = schema.GetColumn(c);
           if (IsTransferableKeyType(col)) {
@@ -111,6 +122,7 @@ struct TransferAnalysis {
                           .type = col.Type(),
                           .collation = col.GetCollation(),
                           .text_domain = col.GetTextDomain(),
+                          .is_unsigned = col.IsUnsigned(),
                           .valid = true};
           }
         }
@@ -180,8 +192,15 @@ struct TransferAnalysis {
         if (!node.Join() || node.inputs.size() != 2 || !node.resource_id ||
             node.Join()->lookup || node.Join()->nested_loop ||
             (node.Join()->kind != JoinKind::kInner &&
-             node.Join()->kind != JoinKind::kSemi))
+             node.Join()->kind != JoinKind::kSemi &&
+             node.Join()->kind != JoinKind::kAnti &&
+             node.Join()->kind != JoinKind::kLeftOuter &&
+             node.Join()->kind != JoinKind::kRightOuter))
           return boundary();
+        const bool is_left_preserving =
+            node.Join()->kind == JoinKind::kLeftOuter ||
+            node.Join()->kind == JoinKind::kAnti;
+        const bool is_right_outer = node.Join()->kind == JoinKind::kRightOuter;
         const auto& lk = node.inputs[0].keys;
         const auto& rk = node.inputs[1].keys;
         if (lk.empty() || lk.size() != rk.size()) return boundary();
@@ -207,15 +226,18 @@ struct TransferAnalysis {
             ++ei;
           }
           if (ei == comp->edges.size()) {
-            comp->edges.push_back({lo.leaf_idx,
-                                   ro.leaf_idx,
-                                   {},
-                                   {},
-                                   {},
-                                   ls.has_value() && bl,
-                                   rs.has_value() && !bl,
-                                   df && ls.has_value() && bl,
-                                   df && rs.has_value() && !bl});
+            comp->edges.push_back(
+                {lo.leaf_idx,
+                 ro.leaf_idx,
+                 {},
+                 {},
+                 {},
+                 !is_right_outer && ls.has_value() && bl,
+                 !is_left_preserving && rs.has_value() && !bl,
+                 !is_right_outer && df && ls.has_value() && bl,
+                 !is_left_preserving && df && rs.has_value() && !bl,
+                 /*allow_u_to_v=*/!is_right_outer,
+                 /*allow_v_to_u=*/!is_left_preserving});
             comp->edge_joins.push_back(&node);
           }
           comp->edges[ei].u_slots.push_back(lo.leaf_slot);
@@ -223,8 +245,11 @@ struct TransferAnalysis {
           comp->edges[ei].key_types.push_back(lo.type);
         }
         const size_t ln = std::min(lo_vec.size(), origins.size());
-        std::copy_n(lo_vec.begin(), ln, origins.begin());
-        if (node.Join()->kind == JoinKind::kInner && ln < origins.size()) {
+        if (!is_right_outer) {
+          std::copy_n(lo_vec.begin(), ln, origins.begin());
+        }
+        if ((node.Join()->kind == JoinKind::kInner || is_right_outer) &&
+            ln < origins.size()) {
           std::copy_n(ro_vec.begin(),
                       std::min(ro_vec.size(), origins.size() - ln),
                       origins.begin() + static_cast<ptrdiff_t>(ln));

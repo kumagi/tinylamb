@@ -102,13 +102,18 @@ Wave 10, resolving V4 layering debt).
   `BestPlan::children_cost` allow `IndexJoin`, `LateMaterializationJoin`, and
   `Limit(Sort->TopN)` to price local work without double-counting child costs.
 - `product_plan.{hpp,cpp}` — `ProductPlan::HasExplicitBuildSide()` and
-  `ProductPlan::BuildLeft()` are the single source of truth for HashJoin
+  `ProductPlan::BuildLeft()` (weighted by estimated row bytes via
+  `ColumnStats::AvgWidthBytes()`) are the single source of truth for HashJoin
   build-side orientation shared across `ProductPlan`, `implementation_rules.cpp`,
-  `rpt_transfer_pass.cpp`, and `pipeline_lowering.cpp`. HashJoin hybrid spill
-  thresholding uses `QueryMemoryBudget::Global().Limit()` and
-  `RuleContext::operator_memory_budget_bytes` (`ShouldUseHybridHashJoinForPlan`),
-  avoiding non-deterministic `Used()` heuristics while retaining only the
-  `HashJoinMode` enum from `executor/detail/hash_join_mode.hpp`.
+  `rpt_transfer_pass.cpp`, and `pipeline_lowering.cpp`. Supports left-built
+  `RightSemi`/`RightAnti` (`PreferBuildLeft()`), `kMark`/`kSingle`, and
+  right-side NULL elimination CE for `kNullAwareAnti`.
+- `ir/column_id.hpp`, `normalize/pass_manager.hpp`, `join_order/{dphyp,ikkbz_lindp}.hpp`,
+  `search/{order_fsm,cte_dag}.hpp` — modular optimizer building blocks:
+  integer `ColumnId`/`TableOccId` and dynamic `RelBitSet`, deterministic
+  `PassManager<QueryData>`, bottom-up `DpHypSolver` + CD-C conflict rules +
+  Neumann–Radke `LinDP` (arbitrary $N > 63$), Neumann–Moerkotte
+  `OrderingEquivalenceSet`, and cost-based `DecideCteMaterialization`.
 - `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
   `PlanBase::NodeKind()` across all 35 `PlanKind`s, guards `Interval` /
   `Collation` / `TextDomain` compatibility, and uses `ProductPlan::BuildLeft()`.

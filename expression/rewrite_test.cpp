@@ -4533,6 +4533,100 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
   const Expression str_yr_rw = date_rw.Rewrite(str_yr);
   ASSERT_EQ(str_yr_rw->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(str_yr_rw->AsBinaryExpression().Op(), BinaryOperation::kEquals);
+
+  // DATE_TRUNC(d, 'MONTH') = DATE '2024-12-01' -> d >= '2024-12-01' AND d <
+  // '2025-01-01'.
+  const Expression dt_eq = BinaryExpressionExp(
+      FunctionCallExp("date_trunc",
+                      {col_d, ConstantValueExp(Value(std::string("MONTH")))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value::Date("2024-12-01")));
+  const Expression dt_eq_rw = date_rw.Rewrite(dt_eq);
+  ASSERT_EQ(dt_eq_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(dt_eq_rw->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+  EXPECT_EQ(dt_eq_rw->AsBinaryExpression()
+                .Right()
+                ->AsBinaryExpression()
+                .Right()
+                ->AsConstantValue()
+                .GetValue(),
+            Value::Date("2025-01-01"));
+
+  // Non-adjacent OR equalities on same column merge across safe disjuncts.
+  const Schema ab_schema(
+      "ab", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  ExpressionRewriter ab_rw(ExpressionRuleSet::Default());
+  ab_rw.set_schema(&ab_schema);
+  const Expression col_a = ColumnValueExp(ColumnName("ab", "a"));
+  const Expression col_b = ColumnValueExp(ColumnName("ab", "b"));
+  const Expression non_adj = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(col_a, BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{1}))),
+          BinaryOperation::kOr,
+          BinaryExpressionExp(col_b, BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{2})))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(col_a, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{3}))));
+  const Expression non_adj_rw = ab_rw.Rewrite(non_adj);
+  ASSERT_EQ(non_adj_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(non_adj_rw->AsBinaryExpression().Op(), BinaryOperation::kOr);
+  EXPECT_EQ(non_adj_rw->AsBinaryExpression().Left()->Type(), TypeTag::kInExp);
+
+  // IN ∩ range and IN - != pruning: a IN (1, 2, 3) AND a >= 3 -> a = 3 AND ...
+  const Expression in_and_ge = BinaryExpressionExp(
+      InExpressionExp(col_a, {ConstantValueExp(Value(int64_t{1})),
+                              ConstantValueExp(Value(int64_t{2})),
+                              ConstantValueExp(Value(int64_t{3}))}),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(col_a, BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{3}))));
+  const Expression in_and_ge_rw = ab_rw.Rewrite(in_and_ge);
+  ASSERT_EQ(in_and_ge_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(in_and_ge_rw->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+  ASSERT_EQ(in_and_ge_rw->AsBinaryExpression().Left()->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(
+      in_and_ge_rw->AsBinaryExpression().Left()->AsBinaryExpression().Op(),
+      BinaryOperation::kEquals);
+  EXPECT_EQ(in_and_ge_rw->AsBinaryExpression()
+                .Left()
+                ->AsBinaryExpression()
+                .Right()
+                ->AsConstantValue()
+                .GetValue(),
+            Value(int64_t{3}));
+
+  const Expression in_and_neq = BinaryExpressionExp(
+      InExpressionExp(col_a, {ConstantValueExp(Value(int64_t{1})),
+                              ConstantValueExp(Value(int64_t{2})),
+                              ConstantValueExp(Value(int64_t{3}))}),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(col_a, BinaryOperation::kNotEquals,
+                          ConstantValueExp(Value(int64_t{2}))));
+  const Expression in_and_neq_rw = ab_rw.Rewrite(in_and_neq);
+  ASSERT_EQ(in_and_neq_rw->Type(), TypeTag::kBinaryExp);
+  ASSERT_EQ(in_and_neq_rw->AsBinaryExpression().Left()->Type(),
+            TypeTag::kInExp);
+  EXPECT_EQ(in_and_neq_rw->AsBinaryExpression()
+                .Left()
+                ->AsInExpression()
+                .List()
+                .size(),
+            2U);
+
+  // IN ∩ IN intersection: a IN (1, 2, 3) AND a IN (2, 3, 4) -> a IN (2, 3).
+  const Expression in_inter = BinaryExpressionExp(
+      InExpressionExp(col_a, {ConstantValueExp(Value(int64_t{1})),
+                              ConstantValueExp(Value(int64_t{2})),
+                              ConstantValueExp(Value(int64_t{3}))}),
+      BinaryOperation::kAnd,
+      InExpressionExp(col_a, {ConstantValueExp(Value(int64_t{2})),
+                              ConstantValueExp(Value(int64_t{3})),
+                              ConstantValueExp(Value(int64_t{4}))}));
+  const Expression in_inter_rw = ab_rw.Rewrite(in_inter);
+  ASSERT_EQ(in_inter_rw->Type(), TypeTag::kInExp);
+  EXPECT_EQ(in_inter_rw->AsInExpression().List().size(), 2U);
 }
 
 }  // namespace tinylamb

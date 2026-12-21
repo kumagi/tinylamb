@@ -122,6 +122,9 @@ RptGraphSolveResult SolveRptTransferGraph(
     const size_t ge_idx = parent_edge[u];
     const RptGraphEdge& ge = edges[ge_idx];
     const bool u_is_src = parent_edge_u_is_child[u];
+    if (!(u_is_src ? ge.allow_u_to_v : ge.allow_v_to_u)) {
+      continue;
+    }
     const bool can_piggyback =
         u_is_src ? ge.can_piggyback_u_to_v : ge.can_piggyback_v_to_u;
     const bool smaller =
@@ -198,6 +201,9 @@ RptGraphSolveResult SolveRptTransferGraph(
         const size_t ge_idx = parent_edge[u];
         const bool bwd_u_is_src = !parent_edge_u_is_child[u];
         const RptGraphEdge& bwd_ge = edges[ge_idx];
+        if (!(bwd_u_is_src ? bwd_ge.allow_u_to_v : bwd_ge.allow_v_to_u)) {
+          continue;
+        }
         const bool bwd_covered_by_df =
             bwd_u_is_src ? bwd_ge.covered_by_existing_df_u_to_v
                          : bwd_ge.covered_by_existing_df_v_to_u;
