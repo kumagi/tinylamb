@@ -13940,5 +13940,249 @@ TEST(PipelineP3bTest, OocHashMarkJoinRejectsInexactThreeValuedShapes) {
   }
 }
 
+// Runs the lazy cross join `probe` (left) x `build` (right). `spill` forces
+// the right replay cache to spill under a 64 KiB operator budget.
+MarkHashRun RunLazyCrossJoin(JoinKind kind, bool mark_null_aware,
+                             const Schema& left, const Schema& right,
+                             Expression residual, std::vector<Row> probe,
+                             std::vector<Row> build, bool spill) {
+  auto& mb = ProcessMemoryBudget::Global();
+  mb.SetTestOpMemoryBytes(spill ? (64ULL << 10) : 0);
+  mb.SetTestAlwaysSpill(spill);
+  const ScopeExit reset([&mb] {
+    mb.SetTestOpMemoryBytes(0);
+    mb.SetTestAlwaysSpill(false);
+  });
+  auto cctx = std::make_shared<OocCrossJoinContext>();
+  cctx->kind = kind;
+  cctx->mark_null_aware = mark_null_aware;
+  cctx->left_width = left.ColumnCount();
+  cctx->right_width = right.ColumnCount();
+  cctx->left_schema = left;
+  cctx->right_schema = right;
+  cctx->combined_schema = left + right;
+  if (kind == JoinKind::kMark) {
+    Column mark("__mark", ValueType::kInt64);
+    mark.SetBool(true);
+    cctx->output_schema = left + Schema("", {mark});
+  } else if (kind == JoinKind::kNullAwareAnti) {
+    cctx->output_schema = left;
+  } else {
+    cctx->output_schema = left + right;
+  }
+  cctx->prefer_bnl = true;
+  cctx->BindResidual(std::move(residual));
+  const Schema out_schema = cctx->output_schema;
+  auto join = std::make_shared<OocLazyCrossJoinSource>(
+      cctx,
+      OocSetOpInputStream{
+          .source = std::make_shared<RowVectorSource>(std::move(probe)),
+          .operators = {},
+          .schema = left},
+      OocSetOpInputStream{
+          .source = std::make_shared<RowVectorSource>(std::move(build)),
+          .operators = {},
+          .schema = right});
+  PipelineGraph g;
+  g.output_schema = out_schema;
+  g.stages.push_back(PipelineStage{.id = 0,
+                                   .name = "Root",
+                                   .source = join,
+                                   .operators = {},
+                                   .sink = nullptr,
+                                   .output_binding = nullptr});
+  PipelineExecutor exec(nullptr, std::move(g));
+  MarkHashRun run;
+  Row r;
+  while (exec.Next(&r, nullptr)) run.rows.push_back(std::move(r));
+  run.status = exec.GetStatus();
+  run.spill_bytes = exec.Metrics().ooc.spill_bytes;
+  return run;
+}
+
+std::vector<Row> PaddedBuild(std::vector<Row> rows, size_t width) {
+  const std::string pad(200, 'p');
+  for (int64_t i = 0; i < 600; ++i) {
+    std::vector<Value> vals{Value(int64_t{1000} + i)};
+    while (vals.size() + 1 < width) vals.emplace_back(int64_t{1000} + i);
+    vals.emplace_back(std::string(pad));
+    rows.emplace_back(std::move(vals));
+  }
+  return rows;
+}
+
+TEST(PipelineP3bTest, OocLazyCrossNotInRejectsTrueAndUnknownPairs) {
+  const Schema left("l", {Column("x", ValueType::kInt64),
+                          Column("tag", ValueType::kVarChar)});
+  const Schema right(
+      "r", {Column("y", ValueType::kInt64), Column("rv", ValueType::kVarChar)});
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp("x"), BinaryOperation::kEquals, ColumnValueExp("y"));
+  const std::vector<Row> probe{Row({Value(int64_t{1}), Value("one")}),
+                               Row({Value(int64_t{3}), Value("three")}),
+                               Row({Value(), Value("null")})};
+  const auto tags = [](const std::vector<Row>& rows) {
+    std::vector<std::string> out;
+    for (const Row& row : rows) out.emplace_back(row[1].AsStringView());
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  const std::vector<Row> plain =
+      PaddedBuild({Row({Value(int64_t{1}), Value("b1")}),
+                   Row({Value(int64_t{2}), Value("b2")})},
+                  2);
+  const std::vector<Row> nulls = PaddedBuild(
+      {Row({Value(int64_t{2}), Value("b2")}), Row({Value(), Value("bn")})}, 2);
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    const MarkHashRun empty = RunLazyCrossJoin(
+        JoinKind::kNullAwareAnti, false, left, right, eq, probe, {}, spill);
+    const MarkHashRun hit = RunLazyCrossJoin(
+        JoinKind::kNullAwareAnti, false, left, right, eq, probe, plain, spill);
+    const MarkHashRun unknown = RunLazyCrossJoin(
+        JoinKind::kNullAwareAnti, false, left, right, eq, probe, nulls, spill);
+    const MarkHashRun no_pred_empty =
+        RunLazyCrossJoin(JoinKind::kNullAwareAnti, false, left, right,
+                         Expression(), probe, {}, spill);
+    const MarkHashRun no_pred =
+        RunLazyCrossJoin(JoinKind::kNullAwareAnti, false, left, right,
+                         Expression(), probe, plain, spill);
+
+    ASSERT_SUCCESS(empty.status);
+    ASSERT_SUCCESS(hit.status);
+    ASSERT_SUCCESS(unknown.status);
+    ASSERT_SUCCESS(no_pred_empty.status);
+    ASSERT_SUCCESS(no_pred.status);
+    EXPECT_EQ(tags(empty.rows),
+              (std::vector<std::string>{"null", "one", "three"}));
+    EXPECT_EQ(tags(hit.rows), (std::vector<std::string>{"three"}));
+    EXPECT_TRUE(unknown.rows.empty());
+    EXPECT_EQ(no_pred_empty.rows.size(), 3U);
+    EXPECT_TRUE(no_pred.rows.empty());
+    if (spill) {
+      EXPECT_GT(hit.spill_bytes, 0U);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, OocLazyCrossMarkIsThreeValuedForRowValueIn) {
+  const Schema left(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("tag", ValueType::kVarChar)});
+  const Schema right(
+      "r", {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64),
+            Column("rv", ValueType::kVarChar)});
+  // (a, b) IN (SELECT c, d): two plain comparisons, so the hash join would
+  // refuse this shape.
+  const Expression row_in = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                          ColumnValueExp("c")),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kEquals,
+                          ColumnValueExp("d")));
+  const auto v = [](std::optional<int64_t> x) {
+    return x ? Value(*x) : Value();
+  };
+  const auto p = [&](std::optional<int64_t> a, std::optional<int64_t> b,
+                     const char* tag) { return Row({v(a), v(b), Value(tag)}); };
+  const std::vector<Row> probe{p(1, 1, "hit"),
+                               p(std::nullopt, 2, "null_a_false_b"),
+                               p(std::nullopt, 7, "null_a_maybe_b"),
+                               p(4, 4, "miss"), p(5, std::nullopt, "null_b")};
+  const std::vector<Row> build =
+      PaddedBuild({Row({Value(int64_t{1}), Value(int64_t{1}), Value("x")}),
+                   Row({Value(int64_t{9}), Value(int64_t{7}), Value("x")}),
+                   Row({Value(int64_t{5}), Value(int64_t{3}), Value("x")})},
+                  3);
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    const MarkHashRun in = RunLazyCrossJoin(JoinKind::kMark, true, left, right,
+                                            row_in, probe, build, spill);
+    const MarkHashRun empty = RunLazyCrossJoin(JoinKind::kMark, true, left,
+                                               right, row_in, probe, {}, spill);
+    const MarkHashRun exists = RunLazyCrossJoin(
+        JoinKind::kMark, false, left, right, row_in, probe, build, spill);
+
+    ASSERT_SUCCESS(in.status);
+    ASSERT_SUCCESS(empty.status);
+    ASSERT_SUCCESS(exists.status);
+    const auto m = MarksByTag(in.rows, 2);
+    ASSERT_EQ(m.size(), probe.size());
+    ExpectMark(m, "hit", 1);
+    ExpectMark(m, "null_a_false_b", 0);
+    ExpectMark(m, "null_a_maybe_b", std::nullopt);
+    ExpectMark(m, "miss", 0);
+    ExpectMark(m, "null_b", std::nullopt);
+    const auto e = MarksByTag(empty.rows, 2);
+    ASSERT_EQ(e.size(), probe.size());
+    for (const auto& [tag, mark] : e) ExpectMark(e, tag, 0);
+    const auto x = MarksByTag(exists.rows, 2);
+    ASSERT_EQ(x.size(), probe.size());
+    ExpectMark(x, "hit", 1);
+    ExpectMark(x, "null_a_maybe_b", 0);
+    ExpectMark(x, "null_b", 0);
+    if (spill) {
+      EXPECT_GT(in.spill_bytes, 0U);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, OocLazyCrossSingleJoinUnderSpill) {
+  const Schema left("l", {Column("lk", ValueType::kInt64),
+                          Column("tag", ValueType::kVarChar)});
+  const Schema right("r", {Column("rk", ValueType::kInt64),
+                           Column("rv", ValueType::kVarChar)});
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp("lk"), BinaryOperation::kEquals, ColumnValueExp("rk"));
+  const std::vector<Row> probe{Row({Value(int64_t{1}), Value("one")}),
+                               Row({Value(int64_t{3}), Value("three")})};
+  const std::vector<Row> unique =
+      PaddedBuild({Row({Value(int64_t{1}), Value("b1")})}, 2);
+  std::vector<Row> dup = unique;
+  dup.push_back(Row({Value(int64_t{1}), Value("b1_again")}));
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    const MarkHashRun ok = RunLazyCrossJoin(JoinKind::kSingle, false, left,
+                                            right, eq, probe, unique, spill);
+    const MarkHashRun bad = RunLazyCrossJoin(JoinKind::kSingle, false, left,
+                                             right, eq, probe, dup, spill);
+
+    ASSERT_SUCCESS(ok.status);
+    ASSERT_EQ(ok.rows.size(), 2U);
+    for (const Row& row : ok.rows) {
+      if (row[1].AsStringView() == "one") {
+        EXPECT_EQ(row[3].AsStringView(), "b1");
+      } else {
+        EXPECT_TRUE(row[2].IsNull() && row[3].IsNull());
+      }
+    }
+    EXPECT_EQ(bad.status.GetCode(), StatusCode::kInvalidArgument);
+  }
+}
+
+TEST(PipelineP3bTest, OocCrossProbeSourceRejectsMarkAndNotIn) {
+  const Schema side("s", {Column("k", ValueType::kInt64)});
+  for (const JoinKind kind : {JoinKind::kMark, JoinKind::kNullAwareAnti}) {
+    auto cctx = std::make_shared<OocCrossJoinContext>();
+    cctx->kind = kind;
+    cctx->left_width = cctx->right_width = 1;
+    cctx->left_schema = cctx->right_schema = side;
+    cctx->combined_schema = side + side;
+    OocCrossJoinProbeSource probe(
+        cctx, OocSetOpInputStream{.source = std::make_shared<RowVectorSource>(
+                                      std::vector<Row>{}),
+                                  .operators = {},
+                                  .schema = side});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+
+    const Status st = probe.Open(&ctx);
+
+    EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

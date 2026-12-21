@@ -1969,6 +1969,15 @@ struct OocCrossJoinContext {
   Expression residual;
   std::vector<Expression> residual_conjuncts;
   std::unique_ptr<const BatchExpression> pair_predicate;
+  // kMark only: the three-valued IN mark (OocHashJoinSpec::mark_null_aware).
+  // With it, and for kNullAwareAnti, `residual` is the IN comparison and an
+  // UNKNOWN pair compares as unknown, so every other conjunct must already
+  // be two-valued. Set before BindResidual.
+  bool mark_null_aware{false};
+  [[nodiscard]] bool ThreeValued() const noexcept {
+    return kind == JoinKind::kNullAwareAnti ||
+           (kind == JoinKind::kMark && mark_null_aware);
+  }
   void BindResidual(Expression predicate);
   [[nodiscard]] StatusOr<bool> PairPasses(
       const Row& left, const Row& right,
@@ -2149,6 +2158,7 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   Row cur_left_row_;
   RowPosition cur_left_pos_;
   bool cur_left_matched_{false};
+  bool cur_left_unknown_{false};
   uint64_t cur_left_matches_{0};
   bool right_opened_{false};
   bool right_stream_eof_{false};

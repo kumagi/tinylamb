@@ -513,16 +513,35 @@ StatusOr<bool> EvalJoinPair(JoinKind kind, const Expression& pred,
 
 Row NullRow(size_t cols) { return Row(std::vector<Value>(cols)); }
 
+enum class PairTruth : uint8_t { kFalse, kTrue, kUnknown };
+
+// Three-valued pair verdict on the AST, the semantic reference.
+StatusOr<PairTruth> EvalJoinPairTruth(const Expression& pred,
+                                      const Schema& schema, const Row& l,
+                                      const Row& r) {
+  if (!pred) {
+    return PairTruth::kTrue;
+  }
+  ASSIGN_OR_RETURN(Value, res, pred->TryEvaluate(l + r, schema));
+  if (res.IsNull()) {
+    return PairTruth::kUnknown;
+  }
+  return res.Truthy() ? PairTruth::kTrue : PairTruth::kFalse;
+}
+
+// `unknown`: some pair compared UNKNOWN and none TRUE. NOT IN then rejects
+// the row and a three-valued mark is NULL.
 void EmitUnmatchedLeft(JoinKind kind, DataChunk* out, const Row& row,
                        const RowPosition& pos, size_t right_width,
-                       const RowPosition& outer_pos) {
-  if (kind == JoinKind::kAnti) {
+                       const RowPosition& outer_pos, bool unknown = false) {
+  if (kind == JoinKind::kAnti ||
+      (kind == JoinKind::kNullAwareAnti && !unknown)) {
     out->Append(row, pos);
   } else if (kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter ||
              kind == JoinKind::kSingle) {
     out->Append(row + NullRow(right_width), outer_pos);
   } else if (kind == JoinKind::kMark) {
-    out->Append(row + Row({Value(int64_t{0})}), outer_pos);
+    out->Append(row + Row({unknown ? Value() : Value(int64_t{0})}), outer_pos);
   }
 }
 
@@ -539,7 +558,7 @@ StatusOr<bool> EmitMatchedPair(JoinKind kind, DataChunk* out, const Row& left,
     out->Append(left, pos);
     return true;
   }
-  if (kind == JoinKind::kAnti) {
+  if (kind == JoinKind::kAnti || kind == JoinKind::kNullAwareAnti) {
     return true;
   }
   if (kind == JoinKind::kMark) {
@@ -1925,13 +1944,28 @@ void OocBandJoinSource::DumpExplain(std::ostream& out, int indent) const {
 
 // --- 3. OocCrossJoinBuildSink & OocCrossJoinProbeSource ---
 
+// The materialized-right probe source serves right/full outer joins; the
+// lazy source owns the left-preserving mark and NOT IN semantics.
+namespace {
+Status CheckProbeSourceKind(const OocCrossJoinContext& ctx) {
+  if (ctx.kind == JoinKind::kMark || ctx.kind == JoinKind::kNullAwareAnti) {
+    return InvalidArg(
+        "cross join probe source does not support mark or "
+        "NOT IN joins");
+  }
+  return Status::kSuccess;
+}
+}  // namespace
+
 void OocCrossJoinContext::BindResidual(Expression predicate) {
   residual = std::move(predicate);
   residual_conjuncts = SplitConjuncts(residual);
   pair_predicate.reset();
   // Both single-pair and batch evaluation can require ordered SQL replay.
+  // The batch verdict folds NULL into false, so three-valued joins stay on
+  // the AST.
   if (!residual || left_width + right_width != combined_schema.ColumnCount() ||
-      relational_detail::ContainsQuery(residual) ||
+      ThreeValued() || relational_detail::ContainsQuery(residual) ||
       ContainsVolatileCall(residual))
     return;
   auto bound =
@@ -2178,6 +2212,7 @@ Status OocCrossJoinProbeSource::InitRightState(PipelineContext* ctx) {
 }
 
 Status OocCrossJoinProbeSource::Open(PipelineContext* ctx) {
+  RETURN_IF_FAIL(CheckProbeSourceKind(*cross_ctx_));
   return RunExceptionSafe(
       [&]() -> Status {
         ResetProbeState(ctx);
@@ -2204,6 +2239,7 @@ bool OocCrossJoinProbeSource::SupportsParallelPull() const noexcept {
 
 Status OocCrossJoinProbeSource::OpenParallel(PipelineContext* ctx,
                                              size_t worker_count) {
+  RETURN_IF_FAIL(CheckProbeSourceKind(*cross_ctx_));
   if (!SupportsParallelPull()) {
     parallel_serial_fallback_ = true;
     return Open(ctx);
@@ -2561,8 +2597,8 @@ OocLazyCrossJoinSource::~OocLazyCrossJoinSource() { right_cache_.reset(); }
 Status OocLazyCrossJoinSource::Open(PipelineContext* ctx) {
   budget_bytes_ = JoinBudget(ctx);
   right_cache_ = MakeAppendStore(ctx, budget_bytes_ / 2, true);
-  left_eof_ = has_cur_left_ = cur_left_matched_ = right_opened_ =
-      right_stream_eof_ = right_cursor_needs_reseek_ = false;
+  left_eof_ = has_cur_left_ = cur_left_matched_ = cur_left_unknown_ =
+      right_opened_ = right_stream_eof_ = right_cursor_needs_reseek_ = false;
   in_left_idx_ = cur_left_matches_ = cur_right_idx_ = 0;
   cur_right_gidx_ = 0;
   in_left_chunk_.Reset();
@@ -2826,6 +2862,7 @@ Status OocLazyCrossJoinSource::PullNextLeftRow(PipelineContext* ctx) {
   cur_left_row_ = defer ? Row() : in_left_chunk_.RowAt(in_left_idx_);
   cur_left_pos_ = in_left_chunk_.PositionAt(in_left_idx_++);
   cur_left_matched_ = false;
+  cur_left_unknown_ = false;
   cur_left_matches_ = 0;
   has_cur_left_ = true;
   return Status::kSuccess;
@@ -2834,7 +2871,8 @@ Status OocLazyCrossJoinSource::PullNextLeftRow(PipelineContext* ctx) {
 void OocLazyCrossJoinSource::EmitUnmatchedLeftRow(DataChunk* out) const {
   if (!cur_left_matched_) {
     EmitUnmatchedLeft(cross_ctx_->kind, out, cur_left_row_, cur_left_pos_,
-                      cross_ctx_->right_width, cur_left_pos_);
+                      cross_ctx_->right_width, cur_left_pos_,
+                      cur_left_unknown_);
   }
 }
 
@@ -2855,6 +2893,21 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
   BatchExpression::RowEvaluator evaluator(cross_ctx_->pair_predicate.get());
   auto eval_and_emit = [&](const DataChunk& right,
                            size_t row) -> StatusOr<bool> {
+    if (cross_ctx_->ThreeValued()) {
+      // An UNKNOWN pair keeps scanning: a later TRUE still decides the row,
+      // and a later pair's error still surfaces.
+      const auto rr = right.RowAt(row);
+      ASSIGN_OR_RETURN(
+          PairTruth, truth,
+          EvalJoinPairTruth(cross_ctx_->residual, cross_ctx_->combined_schema,
+                            cur_left_row_, rr));
+      if (truth == PairTruth::kUnknown) cur_left_unknown_ = true;
+      if (truth != PairTruth::kTrue) return false;
+      return EmitMatchedPair(cross_ctx_->kind, out, cur_left_row_,
+                             cur_left_pos_, rr, &cur_left_matched_,
+                             &cur_left_matches_,
+                             "single join matched more than once");
+    }
     std::optional<bool> match;
     bool replay = false;
     if (cross_ctx_->pair_predicate &&
