@@ -98,8 +98,10 @@ inline bool Tagged(const Memo& m, GroupId g, std::string_view pfx) {
 }
 inline bool OutputMatchesColumn(const NamedExpression& out,
                                 const ColumnName& col) {
-  return (!out.name.empty() && out.name == col.ToString()) ||
-         (IsCol(out.expression) && ColOf(out.expression) == col);
+  if (!out.name.empty()) {
+    return out.name == col.ToString();
+  }
+  return IsCol(out.expression) && ColOf(out.expression) == col;
 }
 inline bool HasOp(const Memo& m, GroupId gid, LogicalOperator op) {
   return std::ranges::any_of(
@@ -233,7 +235,9 @@ void CollectNonAggregateColumns(  // NOLINT(misc-no-recursion)
 std::optional<Expression> ResolveHavingThroughOutputs(
     const Expression& expr, const std::vector<NamedExpression>& outputs);
 bool HavingConjunctRejectsUnmatchedGroup(const Expression& resolved_conjunct);
+bool IsPureImmutableExpr(const Expression& expression);
 bool SafePlannerExpression(const Memo& memo, const Expression& expression);
+bool GroupSubtreeHasVolatileOrSample(const Memo& memo, GroupId root);
 std::optional<ValueType> ResolveMemoColumnType(const Memo& memo,
                                                const ColumnName& col);
 std::string PredicateTag(const std::optional<Expression>& predicate);

@@ -52,9 +52,9 @@ using AggVec = std::vector<const AggregateExpression*>;
 using Bld = RuleBuilder;
 
 bool ScalarDom(VT t) { return OneOf(t, VT::kInt64, VT::kDate, VT::kVarChar); }
-bool SafeScalar(const Expr& e) {
+bool SafeScalar(const Memo& m, const Expr& e) {
   return e && !ContainsAggregate(e) && !TreeContainsWindowCall(e) &&
-         SafeToReduceEvaluationCount(e);
+         SafePlannerExpression(m, e);
 }
 bool PlainSingle(const Memo& m, GId gid) {
   const auto& grp = m.Get(gid);
@@ -221,7 +221,7 @@ void JoinToSemiIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const Bld b{m, g};
   const StrVec in_rels = m.Get(in_id).relations;
   ForEachOp<true>(m, in_id, Op::kJoin, 2, [&](const LE& j) {
-    if (SafePlannerExpression(m, *j.predicate)) {
+    if (j.join_type == 0 && SafePlannerExpression(m, *j.predicate)) {
       const GId l = j.children[0], r = j.children[1];
       const bool on_l = AllIn(schemas, RelSet(m.Get(l).relations));
       if (on_l != AllIn(schemas, RelSet(m.Get(r).relations))) {
@@ -447,14 +447,15 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     if (is_left_outer) {
       const GId jl = right_side_left_outer_minmax ? oid : pre_agg;
       const GId jr = right_side_left_outer_minmax ? pre_agg : oid;
-      const GId outer_j = b.Derive(m.Get(in_id).relations,
-                                   "eager_agg_join:" + GroupIdsTag({jl, jr}) +
-                                       (*j.predicate)->ToString(),
-                                   {.operation = Op::kOuterJoin,
-                                    .children = {jl, jr},
-                                    .predicate = j.predicate,
-                                    .join_type = 0},
-                                   {in_id}, true);
+      const GId outer_j =
+          b.Derive(m.Get(in_id).relations,
+                   "eager_agg_left_join:" + GroupIdsTag({jl, jr}) +
+                       PredicateTag(j.predicate),
+                   {.operation = Op::kOuterJoin,
+                    .children = {jl, jr},
+                    .predicate = j.predicate,
+                    .join_type = 0},
+                   {in_id}, true);
       b.Emit(WithChild(expr, outer_j, fin_tgts));
     } else {
       b.Emit(WithChild(
@@ -555,8 +556,14 @@ void DisjointUnionAggBypass(const Bindings& bd, Memo& m, GId g,
     const Str fp = expr.Fingerprint();
     for (size_t i = 0; i < u.children.size(); ++i) {
       const GId bid = u.children[i];
+      // Remap against the branch's projected output columns (not btgts[i]'s
+      // underlying expressions) because the pushed aggregation sits above bid.
+      const auto bouts = BranchOutputColumns(m, m.Get(bid));
+      if (!bouts || bouts->size() != ucols->size()) {
+        return;
+      }
       auto remap = [&](Expr& slot) {
-        auto r = RemapUnionExprToBranch(slot, *ucols, btgts[i], true,
+        auto r = RemapUnionExprToBranch(slot, *ucols, *bouts, true,
                                         &expr.target_list);
         if (!r) {
           return false;
@@ -613,7 +620,7 @@ void OuterToAntiThru(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     };
     std::vector<Expr> res;
     if ((HasPred(jc) &&
-         (!SafeScalar(*jc.predicate) ||
+         (!SafeScalar(m, *jc.predicate) ||
           !rg::all_of((*jc.predicate)->TouchedColumns(), in_ac))) ||
         !ClassifyOuterToAntiConjuncts(m, s_pred, oj, b_id, acr, br, &br,
                                       &res)) {
@@ -630,6 +637,9 @@ void OuterToAntiThru(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                         Canon(res), s_tgt, s_sch));
   };
   ForEachOp(m, in_id, Op::kJoin, 2, [&](const LE& jc) {
+    if (jc.join_type != 0) {
+      return;
+    }
     for (int side : {0, 1}) {
       ForEachOp(m, jc.children[side], Op::kOuterJoin, 2, [&](const LE& oj) {
         if (oj.join_type == 0) {
@@ -689,7 +699,7 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       const auto& a = t.expression->AsAggregateExpression();
       fn_name = BasicAggName(a.GetType());
       if (a.Distinct() || !SimpleAgg(a) || fn_name.empty() || !a.Child() ||
-          !SafeToReduceEvaluationCount(a.Child()) ||
+          !SafePlannerExpression(m, a.Child()) ||
           !rg::all_of(a.Child()->TouchedColumns(), [&](const Col& c) {
             return c.name == "*" || c.schema == br;
           })) {
@@ -724,7 +734,7 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     };
     auto add_pred = [&](const Expr& p) {
       return rg::all_of(SplitConjuncts(p), [&](const Expr& c) {
-        if (!c || !SafeToReduceEvaluationCount(c)) {
+        if (!c || !SafePlannerExpression(m, c)) {
           return false;
         }
         if (const auto eq = MatchColEq(c);
@@ -780,6 +790,9 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   };
   ForEachOp<true>(m, sel_id, Op::kSelection, 1, [&](const LE& sel) {
     ForEachOp(m, sel.children[0], Op::kJoin, 2, [&](const LE& join) {
+      if (join.join_type != 0) {
+        return;
+      }
       for (int side : {0, 1}) {
         const GId sid = join.children[side], aid = join.children[1 - side];
         if (!PlainSingle(m, sid) || m.Get(aid).relations.size() != 1) {
@@ -866,7 +879,7 @@ void EagerDistFactKeys(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     const GId j2_id = proj.children[0];
     StrSet prels;
     auto ok_t = [&](const Expr& e) {
-      return SafeScalar(e) && CollectSchemas(e, &prels);
+      return SafeScalar(m, e) && CollectSchemas(e, &prels);
     };
     if (proj.target_list.empty() ||
         Tagged(m, j2_id, "eager_distinct_post_j2:") ||
@@ -874,10 +887,10 @@ void EagerDistFactKeys(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return;
     }
     ForEachOp<true>(m, j2_id, Op::kJoin, 2, [&](const LE& j2) {
-      if (SafeScalar(*j2.predicate)) {
+      if (j2.join_type == 0 && SafeScalar(m, *j2.predicate)) {
         for (int j2s : {0, 1}) {
           ForEachOp<true>(m, j2.children[j2s], Op::kJoin, 2, [&](const LE& j1) {
-            if (SafeScalar(*j1.predicate)) {
+            if (j1.join_type == 0 && SafeScalar(m, *j1.predicate)) {
               try_fact(proj, prels, j2_id, j2, j2s, j1, 0);
               try_fact(proj, prels, j2_id, j2, j2s, j1, 1);
             }

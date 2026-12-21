@@ -791,7 +791,7 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       const auto& rp = groups_[e.children[1]].logical_properties;
       const auto& lr = groups_[e.children[0]].relations;
       const auto& rr = groups_[e.children[1]].relations;
-      if (op == LO::kJoin) {
+      if (op == LO::kJoin && e.join_type == 0) {
         copy_ec_nn(lp);
         copy_ec_nn(rp);
         props.max_1_row |= lp.max_1_row && rp.max_1_row;
@@ -823,6 +823,10 @@ void Memo::DeriveLogicalProperties(GroupId group) {
         if (!lc.empty() && lp.IsUniqueOn(lc)) {
           copy_cks(rp);
         }
+      } else if (op == LO::kJoin) {
+        // kMark / kSingle preserve the left side; do not propagate right-side
+        // NOT NULL or inner-join equivalence classes.
+        copy_nn(lp);
       } else if (e.join_type == 1) {
         copy_nn(rp);
       } else if (e.join_type == 0) {
