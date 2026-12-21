@@ -61,6 +61,10 @@ class LateMaterializationJoinPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return left_ != nullptr ? left_->OrderCollationAt(key_index)
+                            : Collation::kNone;
+  }
   [[nodiscard]] Collation OrderCollation() const override {
     return left_->OrderCollation();
   }

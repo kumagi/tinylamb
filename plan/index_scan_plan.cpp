@@ -651,6 +651,15 @@ Collation IndexScanPlan::OrderCollation() const {
   return plan_detail::IndexOrderCollation(table_.GetSchema(), provided_order_);
 }
 
+Collation IndexScanPlan::OrderCollationAt(size_t key_index) const {
+  if (key_index >= provided_order_.size()) {
+    return Collation::kNone;
+  }
+  return plan_detail::IndexOrderCollation(
+      table_.GetSchema(),
+      std::span<const ColumnName>(&provided_order_[key_index], 1));
+}
+
 void IndexScanPlan::Dump(std::ostream& o, int /*indent*/) const {
   o << "IndexScan: " << table_.GetSchema().Name();
   if (!point_ranges_.empty()) {

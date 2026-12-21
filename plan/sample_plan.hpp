@@ -65,6 +65,13 @@ class SamplePlan final : public PlanBase {
     }
     return child_->IsOrderedBy(expressions, ascending, nulls_first);
   }
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    if (spec_.method == TableSampleMethod::kReservoir ||
+        spec_.method == TableSampleMethod::kSystem) {
+      return Collation::kNone;
+    }
+    return child_->OrderCollationAt(key_index);
+  }
   [[nodiscard]] bool EnforcesDistinct() const override {
     return child_->EnforcesDistinct();
   }
