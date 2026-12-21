@@ -351,9 +351,6 @@ void EmitTransferEdges(const JoinComponent& comp, const RptTransferOptions& opt,
 }  // namespace
 
 bool IsTransferableKeyType(const Column& col) noexcept {
-  if (col.IsInterval()) {
-    return false;
-  }
   switch (col.Type()) {
     case ValueType::kInt64:
     case ValueType::kDate:
@@ -364,9 +361,8 @@ bool IsTransferableKeyType(const Column& col) noexcept {
     case ValueType::kDatetime:
     case ValueType::kTime:
     case ValueType::kInterval:
-      return true;
     case ValueType::kVarChar:
-      return col.GetTextDomain() != TextDomain::kTimestamp;
+      return true;
     default:
       return false;
   }
