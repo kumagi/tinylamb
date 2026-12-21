@@ -6332,8 +6332,43 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
       }
     }
     cas::SearchEngine search(std::move(memo), cas::RuleSet::Default());
-    return search.Optimize(current_group, cas::PhysicalProperties{},
-                           DefaultImplementationRules(), rc);
+    optional<cas::BestPlan> best =
+        search.Optimize(current_group, cas::PhysicalProperties{},
+                        DefaultImplementationRules(), rc);
+    if (best && best->plan) {
+      vector<string> names;
+      PlanExplainInfo info = best->plan->ExplainInfo();
+      if (!info.applied_rules.empty()) {
+        size_t pos = 0;
+        while (pos < info.applied_rules.size()) {
+          const size_t comma = info.applied_rules.find(',', pos);
+          const size_t end = comma == kNpos ? info.applied_rules.size() : comma;
+          if (end > pos) {
+            names.push_back(info.applied_rules.substr(pos, end - pos));
+          }
+          if (comma == kNpos) {
+            break;
+          }
+          pos = comma + 1;
+        }
+      }
+      for (const auto& ps : normalized.Value().stats) {
+        if (ps.rewrites > 0) {
+          names.push_back("rbo:" + ps.name);
+        }
+      }
+      if (!names.empty()) {
+        rg::sort(names);
+        const auto dup = rg::unique(names);
+        names.erase(dup.begin(), dup.end());
+        info.applied_rules.clear();
+        for (size_t i = 0; i < names.size(); ++i) {
+          info.applied_rules += (i > 0 ? "," : "") + names[i];
+        }
+        best->plan->SetExplainInfo(std::move(info));
+      }
+    }
+    return best;
   };
 
   if (rd::HasWindowFunctions(select) || select.Qualify() != nullptr ||

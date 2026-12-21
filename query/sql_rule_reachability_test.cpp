@@ -10,9 +10,8 @@
 //   plus aggregate_union_transpose, which needs kUnionAll under kAggregation
 //   in one memo).
 // - Stage 1a RBO: 7/7 fire via SqlEngine.
-// - Stage 1b RBO: 10/16 fire via SqlEngine (6 are currently shadowed by
-//   query/sql_normalizer.cpp, query/join_reduction.cpp, Stage 1a, or
-//   OptimizeUnionAllOrdering/ExecuteUnnestSelect wiring).
+// - Stage 1b RBO: 11/16 fire via SqlEngine (5 are currently shadowed by
+//   query/sql_normalizer.cpp, query/join_reduction.cpp, or Stage 1a).
 // - Physical implementation operators: checked via EXPLAIN `Rule:` and plan
 //   tree labels (mark_single_join remains pending Wave D).
 
@@ -266,6 +265,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "SELECT id, v FROM t ORDER BY v LIMIT 5",
       "SELECT id FROM t WHERE FALSE",
       "SELECT id, x FROM arr_t, UNNEST(arr_t.xs) AS x",
+      "SELECT x FROM UNNEST([10, 20]) AS x",
       "SELECT id FROM t TABLESAMPLE BERNOULLI (50 PERCENT)",
       "SELECT id FROM t UNION DISTINCT SELECT id FROM u",
       "SELECT id FROM t UNION ALL SELECT id FROM u",
@@ -315,14 +315,13 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       << "): " << ::testing::PrintToString(missing_cbo);
 
   // Stage 1b passes currently shadowed before NormalizeLogicalTree sees them
-  // (by query/sql_normalizer.cpp, query/join_reduction.cpp, Stage 1a, or
-  // OptimizeUnionAllOrdering/ExecuteUnnestSelect wiring).
+  // (by query/sql_normalizer.cpp, query/join_reduction.cpp, or Stage 1a).
   const std::set<std::string> kShadowedStage1b = {
       "outer_join_reduce_tree",    "tree_equivalence_propagate",
       "simplify_projections",      "simplify_aggregates",
-      "simplify_sorts_and_limits", "simplify_setops_unnest_cte",
+      "simplify_sorts_and_limits",
   };
-  ASSERT_EQ(kShadowedStage1b.size(), 6U);
+  ASSERT_EQ(kShadowedStage1b.size(), 5U);
 
   const auto& rbo_names = normalize::DefaultLogicalRboPassNames();
   ASSERT_EQ(rbo_names.size(), 16U);
