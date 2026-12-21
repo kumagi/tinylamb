@@ -4071,10 +4071,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     double final_build_local = build_work * hj_dfac;
     if (df_flipped) {
       const double fbr = final_bl ? lr : rr;
-      const double frb = final_bl ? (bl ? probe_row_bytes : build_row_bytes)
-                                  : (bl ? build_row_bytes : probe_row_bytes);
       final_build_local = fbr * cost_model::kDefaultWeights.hash_build_row *
-                          std::sqrt(std::max(1.0, frb / 128.0)) * hj_dfac;
+                          std::sqrt(std::max(1.0, probe_row_bytes / 128.0)) *
+                          hj_dfac;
     } else if (mode == HashJoinMode::kHybrid) {
       final_build_local += hover;
     }

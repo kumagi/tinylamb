@@ -57,6 +57,7 @@
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
+#include "plan/sample_plan.hpp"
 #include "plan/search/order_fsm.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
@@ -904,6 +905,9 @@ bool OrderCollationFastPathSafe(const PlanBase& plan) noexcept {
         break;
       case PlanKind::kBandJoin:
         cur = static_cast<const BandJoinPlan*>(cur)->Left().get();
+        break;
+      case PlanKind::kSample:
+        cur = static_cast<const SamplePlan*>(cur)->Child().get();
         break;
       default:
         return true;
