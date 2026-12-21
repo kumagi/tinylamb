@@ -38,6 +38,30 @@ struct StageProgram {
     kPostLoop = 1,  // OR-reduce SQL errors and exit once after the loop (S6).
   };
 
+  // L3 1-shot ROF cut reason that opened a KernelRegion (`kNone` for region 0).
+  enum class CutReason : uint8_t {
+    kNone = 0,
+    kRandomAccess = 1,
+    kSelectivityDrop = 2,
+    kExpand = 3,
+    kExternalOrBarrier = 4,
+    kRegisterOrIcachePressure = 5,
+    kHitMiss = 6,
+  };
+
+  // Contiguous [op_begin, op_end) slice of `ops` emitted as one fused loop by
+  // L3 1-shot ROF splitting, sized by L5a `ComputeCacheAwareTileRows`.
+  struct KernelRegion {
+    uint32_t op_begin{};
+    uint32_t op_end{};
+    uint32_t domain_in{};
+    uint32_t domain_out{};
+    uint32_t tile_rows{};
+    CutReason entry_cut{CutReason::kNone};
+    bool uses_k5b_window{false};
+    bool operator==(const KernelRegion&) const = default;
+  };
+
   static constexpr AliasSetId kInputAliasSet = 1;
 
   struct Domain {
@@ -68,8 +92,18 @@ struct StageProgram {
   std::vector<size_t> input_cols;        // Physical input column ordinals
   std::vector<size_t> output_slots;      // Logical output slots (optional)
   std::vector<Passthrough> passthrough;  // Direct (in_slot, out_slot) copies
+  // Derived 1-shot L3 ROF partition populated by `PlanStageRegions`. Excluded
+  // from `operator==` so structural IR comparisons (e.g. `FilterOp` matching
+  // against `LambFilterStage::Match`) remain independent of cardinality hints.
+  std::vector<KernelRegion> regions;
+  bool rof_planned{false};
 
-  bool operator==(const StageProgram&) const = default;
+  bool operator==(const StageProgram& other) const {
+    return domains == other.domains && ops == other.ops &&
+           input_cols == other.input_cols &&
+           output_slots == other.output_slots &&
+           passthrough == other.passthrough;
+  }
 
   // Builds a canonical StageProgram for a filter, projection, fused
   // filter+project, or reduce child-expression stage.
@@ -95,6 +129,9 @@ struct StageProgram {
 
   // Compact single-line summary for EXPLAIN.
   [[nodiscard]] std::string Explain() const;
+
+  // Compact summary of planned L3 ROF regions (`""` when `regions` is empty).
+  [[nodiscard]] std::string ExplainRegions() const;
 };
 
 }  // namespace tinylamb

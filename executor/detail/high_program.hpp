@@ -914,7 +914,9 @@ class HighProgram {
   void RunLambPipeline(LambEditor&& edit);
   struct PassStats {
     size_t revision{}, rewritten_filters{}, bounded_sorts{}, uses{},
-        live_slots{}, reanalyzed{}, removed_identity_maps{}, folded_empty{};
+        live_slots{}, reanalyzed{}, removed_identity_maps{}, folded_empty{},
+        stage_opt_regions{}, stage_opt_fused_spans{}, stage_opt_unchecked{},
+        stage_opt_in_range{};
   } passes_;
   void BindInstructions();
   void AnalyzeLiveness();

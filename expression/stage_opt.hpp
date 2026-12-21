@@ -4,11 +4,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
 #include "expression/lamb_facts.hpp"
 #include "expression/lamb_scalar.hpp"
+#include "expression/stage_program.hpp"
 #include "expression/zone_map.hpp"
 #include "type/collation.hpp"
 
@@ -23,6 +25,10 @@ struct StageOptOptions {
   Collation collation{Collation::kNone};
   // True for filter roots whose consumer only observes `!null && bits != 0`.
   bool root_true_only{false};
+  // Optional map from `kInput` slot ordinal (`inst.lhs`) to physical column
+  // ordinal, allowing E4 `InRange` to recognize `a >= lo && a <= hi` when a
+  // single-root `Match` emitted separate input slots for the same column.
+  std::span<const size_t> input_columns{};
   // When false, runs analysis only and leaves `LambScalar` untouched.
   bool enable_rewrite{true};
 };
@@ -132,6 +138,119 @@ struct StageOptResult {
 [[nodiscard]] bool ProveOverflowFree(const LambScalar& program,
                                      const StageInputGuards& guards = {},
                                      ErrorRegime regime = ErrorRegime::kStrict);
+
+// L5a cache-aware tile-sizing parameters. Returns a 64-row multiple in
+// [64, 4096], clamped to <= 1024 (`kDefaultVectorSize` and
+// `ExactF64Sum::Layout::carry`) whenever `has_k5b_window` is true or
+// `allow_wide_tiles` is false (prior to L13 DPS).
+struct TileSizingOptions {
+  static constexpr size_t kDefaultL2PerCoreBytes = size_t{256} << 10;
+  static constexpr uint32_t kTileAlignRows = 64;
+  static constexpr uint32_t kMaxNarrowTileRows = 1024;
+  static constexpr uint32_t kMaxWideTileRows = 4096;
+
+  size_t bytes_per_row{16};
+  size_t state_bytes{0};
+  size_t l2_per_core_bytes{kDefaultL2PerCoreBytes};
+  size_t dop{1};
+  size_t grant_bytes{0};  // 0 means no additional grant cap.
+  bool has_k5b_window{false};
+  bool allow_wide_tiles{false};
+};
+
+[[nodiscard]] uint32_t ComputeCacheAwareTileRows(
+    const TileSizingOptions& options) noexcept;
+
+// Optional per-op metadata for L3 1-shot ROF splitting (indexed by `stage.ops`
+// ordinal). Used for downstream random-access state, 1:N expansion,
+// irreversible sinks, K5b accumulator windows, and the Wave D L11 hit/miss
+// hook.
+struct StageOpPlanHint {
+  size_t random_state_bytes{0};
+  size_t extra_input_cols{0};
+  uint32_t extra_live_gprs{0};
+  uint32_t extra_live_vecs{0};
+  uint32_t extra_icache_bytes{0};
+  bool heavy_compute{false};
+  bool expands_rows{false};
+  bool has_irreversible_state{false};
+  bool splits_hit_miss{false};
+  bool uses_k5b_window{false};
+};
+
+struct StagePlanOptions {
+  static constexpr uint32_t kDefaultMaxLiveGprs =
+#if defined(__aarch64__) || defined(_M_ARM64)
+      24;
+#else
+      12;
+#endif
+  static constexpr uint32_t kDefaultMaxLiveVecs =
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__AVX512F__)
+      24;
+#else
+      12;
+#endif
+  static constexpr uint32_t kDefaultMaxIcacheBytes = 4096;
+  static constexpr double kSelectivityCutHigh = 0.25;
+  static constexpr double kSelectivityCutLow = 0.02;
+
+  size_t l2_per_core_bytes{TileSizingOptions::kDefaultL2PerCoreBytes};
+  size_t bytes_per_row{16};
+  size_t dop{1};
+  size_t grant_bytes{0};
+  uint32_t max_live_gprs{kDefaultMaxLiveGprs};
+  uint32_t max_live_vecs{kDefaultMaxLiveVecs};
+  uint32_t max_icache_bytes{kDefaultMaxIcacheBytes};
+  // Cost-only selectivity estimate after a `kFilter` (never affects soundness).
+  std::optional<Estimate<double>> filter_selectivity{};
+  // Optional proven/guarded input bounds used to avoid spurious cut-4 splits
+  // when a preceding frame is proven overflow-free.
+  StageInputGuards guards{};
+  std::span<const StageOpPlanHint> op_hints{};
+  bool allow_wide_tiles{false};
+};
+
+// L1+L2 maximal fusion followed by a **1-shot** L3 ROF split into contiguous
+// `KernelRegion`s covering `[0, stage.ops.size())`, each sized via L5a
+// `ComputeCacheAwareTileRows`. Calling on an already-planned `StageProgram`
+// (`stage.rof_planned == true`) or an invalid `StageProgram` is a no-op so
+// fusion and splitting never oscillate.
+void PlanStageRegions(StageProgram& stage,
+                      std::span<const LambScalar* const> frames = {},
+                      const StagePlanOptions& options = {});
+
+// Lightweight, layer-7 descriptor of a relational pipeline node for L1+L2
+// maximal vertical fusion planning (no upward dependency on `executor/`).
+struct FusionNodeDesc {
+  static constexpr uint32_t kNoProducer = UINT32_MAX;
+
+  DomainKind domain_kind{DomainKind::kBase};
+  uint32_t producer{kNoProducer};  // Unique input node index, or `kNoProducer`.
+  uint32_t user_count{0};
+  bool scalar_eligible{false};
+  bool shared_cte{false};
+  bool has_regions{false};
+  bool covers_input{true};
+};
+
+struct FusionSpan {
+  uint32_t begin_node{};
+  uint32_t end_node{};
+  uint32_t node_count{};
+  bool operator==(const FusionSpan&) const = default;
+};
+
+// Returns true iff `producer` may be vertically fused into `consumer` without
+// crossing a fan-out, shared-CTE, lexical-region, coverage, or non-scalar
+// domain boundary.
+[[nodiscard]] bool CanFuseStageEdge(const FusionNodeDesc& producer,
+                                    const FusionNodeDesc& consumer) noexcept;
+
+// Returns maximal vertically-fusible chains of length >= 2 over topologically
+// ordered pipeline nodes (each `nodes[i].producer < i` or `kNoProducer`).
+[[nodiscard]] std::vector<FusionSpan> PlanMaximalFusion(
+    std::span<const FusionNodeDesc> nodes);
 
 }  // namespace tinylamb
 

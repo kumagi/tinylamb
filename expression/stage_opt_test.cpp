@@ -1,0 +1,1008 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "expression/stage_opt.hpp"
+
+#include <gtest/gtest.h>
+
+#include <bit>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "expression/exact_sum.hpp"
+#include "type/date.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb {
+namespace {
+
+using Inst = LambScalar::Inst;
+using Kind = LambScalar::Kind;
+using MaskOp = LambScalar::MaskOp;
+using Op = BinaryOperation;
+using Unary = UnaryOperation;
+using VT = ValueType;
+using Cut = StageProgram::CutReason;
+
+TEST(StageOptTest, ZoneMapHasNanAndEnvelopeTrusted) {
+  ZoneMap empty;
+  EXPECT_FALSE(empty.HasNan());
+  EXPECT_FALSE(empty.EnvelopeTrusted());
+
+  ZoneMap only_null;
+  only_null.AddNull();
+  EXPECT_FALSE(only_null.HasNan());
+  EXPECT_TRUE(only_null.EnvelopeTrusted());
+  EXPECT_EQ(only_null.ValueCount(), 0U);
+
+  ZoneMap opaque;
+  opaque.AddOpaque();
+  EXPECT_FALSE(opaque.EnvelopeTrusted());
+
+  ZoneMap only_nan;
+  only_nan.AddDouble(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_TRUE(only_nan.HasNan());
+  EXPECT_FALSE(only_nan.EnvelopeTrusted());
+
+  ZoneMap finite_plus_nan;
+  finite_plus_nan.AddDouble(1.0);
+  finite_plus_nan.AddDouble(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_TRUE(finite_plus_nan.HasNan());
+  EXPECT_TRUE(finite_plus_nan.EnvelopeTrusted());
+
+  ZoneMap mixed;
+  mixed.AddInt(1);
+  mixed.AddDouble(2.0);
+  EXPECT_TRUE(mixed.HasNan());
+  EXPECT_FALSE(mixed.EnvelopeTrusted());
+
+  mixed.Reset();
+  EXPECT_FALSE(mixed.HasNan());
+  EXPECT_FALSE(mixed.EnvelopeTrusted());
+
+  ZoneMap reversed;
+  reversed.AddIntRange(10, 5, 2);
+  EXPECT_FALSE(reversed.EnvelopeTrusted());
+
+  ZoneMap clean_double;
+  clean_double.AddDouble(-3.5);
+  clean_double.AddDouble(7.25);
+  EXPECT_FALSE(clean_double.HasNan());
+  EXPECT_TRUE(clean_double.EnvelopeTrusted());
+}
+
+TEST(StageOptTest, E1CommutativeCanonicalizationAndThrowingRefusal) {
+  // Pure b + a and a + b collapse to a single addition after E1 + E6.
+  LambScalar pure{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kBinary, 0, 1, Op::kAdd},
+       {Kind::kBinary, 1, 0, Op::kAdd}},
+      {2, 3},
+  };
+  ASSERT_TRUE(pure.Valid());
+
+  const auto pure_res = OptimizeLambScalar(pure);
+
+  ASSERT_TRUE(pure.Valid());
+  EXPECT_EQ(pure_res.stats.commuted, 1U);
+  EXPECT_EQ(pure_res.stats.gvn_eliminated, 1U);
+  EXPECT_EQ(pure.code.size(), 3U);
+  EXPECT_EQ(pure.outputs[0], pure.outputs[1]);
+  EXPECT_EQ(pure.code[2].lhs, 0U);
+  EXPECT_EQ(pure.code[2].rhs, 1U);
+
+  // Two potentially-throwing subtrees must NOT be commuted (error order).
+  LambScalar throwing{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       {Kind::kBinary, 1, 0, Op::kModulo},
+       {Kind::kBinary, 3, 2, Op::kAdd}},
+  };
+  ASSERT_TRUE(throwing.Valid());
+
+  const auto throw_res = OptimizeLambScalar(throwing);
+
+  ASSERT_TRUE(throwing.Valid());
+  EXPECT_EQ(throw_res.stats.commuted, 0U);
+  EXPECT_EQ(throwing.code[4].lhs, 3U);
+  EXPECT_EQ(throwing.code[4].rhs, 2U);
+
+  // Mixed-type INT64 + DOUBLE must NOT be commuted.
+  LambScalar mixed{
+      {{Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kInput, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 1, 0, Op::kAdd, VT::kDouble}},
+  };
+  ASSERT_TRUE(mixed.Valid());
+
+  const auto mixed_res = OptimizeLambScalar(mixed);
+
+  ASSERT_TRUE(mixed.Valid());
+  EXPECT_EQ(mixed_res.stats.commuted, 0U);
+  EXPECT_EQ(mixed.code[2].lhs, 1U);
+  EXPECT_EQ(mixed.code[2].rhs, 0U);
+}
+
+TEST(StageOptTest, E1TrueOnlyAndBoolCanonicalPropagation) {
+  // Filter: (a > 0) AND (b > 0) — pure RHS makes both conjuncts TRUE-only.
+  LambScalar pure_and{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},
+       {Kind::kBinary, 1, 2, Op::kGreaterThan},
+       {Kind::kBinary, 3, 4, Op::kAnd}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(pure_and.Valid());
+  StageOptOptions filter_opts;
+  filter_opts.root_true_only = true;
+  filter_opts.enable_rewrite = false;
+
+  const auto f_res = AnalyzeLambScalar(pure_and, filter_opts);
+  const auto v_res = AnalyzeLambScalar(pure_and);
+
+  EXPECT_TRUE(f_res.facts[5].true_only);
+  EXPECT_TRUE(f_res.facts[3].true_only);
+  EXPECT_TRUE(f_res.facts[4].true_only);
+  EXPECT_FALSE(v_res.facts[5].true_only);
+  EXPECT_EQ(f_res.facts[3].bool_canonical, FactStrength::kProven);
+  EXPECT_EQ(f_res.facts[5].bool_canonical, FactStrength::kProven);
+
+  // Under NOT, child distinguishes FALSE vs NULL -> NOT TRUE-only.
+  LambScalar negated{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},
+       {Kind::kUnary, 2, 0, {}, VT::kInt64, Unary::kNot}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(negated.Valid());
+
+  const auto not_res = AnalyzeLambScalar(negated, filter_opts);
+
+  EXPECT_TRUE(not_res.facts[3].true_only);
+  EXPECT_FALSE(not_res.facts[2].true_only);
+
+  // When AND's RHS may error, LHS must retain FALSE vs NULL distinction.
+  LambScalar err_and{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},
+       Inst::MakeMask(MaskOp::kAndRight, 3),
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       {Kind::kBinary, 5, 2, Op::kGreaterThan},
+       {Kind::kBinary, 3, 6, Op::kAnd}},
+      {},
+      {0, 0, 0, 0, 0, 5, 5, 0},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(err_and.Valid());
+
+  const auto err_res = AnalyzeLambScalar(err_and, filter_opts);
+
+  EXPECT_TRUE(err_res.facts[7].true_only);
+  EXPECT_FALSE(err_res.facts[3].true_only);
+  EXPECT_TRUE(err_res.facts[6].true_only);
+
+  // ZoneMap [0, 1] marks an INT64 input as guarded bool_canonical so kCheckBool
+  // becomes unchecked.
+  LambScalar check_bool{
+      {{Kind::kInput, 0}, {Kind::kCheckBool, 0, 0, Op::kAnd}},
+  };
+  ASSERT_TRUE(check_bool.Valid());
+  ZoneMap zm01;
+  zm01.AddIntRange(0, 1, 10);
+  const Guard<const ZoneMap*> zm_guards[] = {Guard<const ZoneMap*>(&zm01)};
+  StageInputGuards guards;
+  guards.zone_maps = zm_guards;
+
+  const auto unguarded = AnalyzeLambScalar(check_bool);
+  const auto guarded = AnalyzeLambScalar(check_bool, {}, guards);
+
+  EXPECT_EQ(unguarded.facts[1].unchecked, FactStrength::kNone);
+  EXPECT_EQ(guarded.facts[0].bool_canonical, FactStrength::kGuarded);
+  EXPECT_EQ(guarded.facts[1].unchecked, FactStrength::kGuarded);
+  EXPECT_TRUE(guarded.all_unchecked);
+}
+
+TEST(StageOptTest, E2Int64OverflowRefusalAndZoneMapGuard) {
+  LambScalar add_one{
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kAdd}},
+      {},
+      {},
+      {},
+      {1},
+  };
+  ASSERT_TRUE(add_one.Valid());
+
+  // Unbounded INT64 + 1 can overflow at INT64_MAX.
+  EXPECT_FALSE(ProveOverflowFree(add_one));
+
+  // ZoneMap reaching INT64_MAX must still refuse.
+  ZoneMap zm_max;
+  zm_max.AddIntRange(0, INT64_MAX, 5);
+  const Guard<const ZoneMap*> max_g[] = {Guard<const ZoneMap*>(&zm_max)};
+  EXPECT_FALSE(ProveOverflowFree(add_one, {.zone_maps = max_g}));
+
+  // ZoneMap in [-100, INT64_MAX - 1] proves INT64 + 1 overflow-free via Guard.
+  ZoneMap zm_safe;
+  zm_safe.AddIntRange(-100, INT64_MAX - 1, 5);
+  const Guard<const ZoneMap*> safe_g[] = {Guard<const ZoneMap*>(&zm_safe)};
+  const auto res = AnalyzeLambScalar(add_one, {}, {.zone_maps = safe_g});
+  EXPECT_EQ(res.facts[2].unchecked, FactStrength::kGuarded);
+  EXPECT_TRUE(res.all_unchecked);
+  EXPECT_TRUE(res.used_zone_map_guard);
+
+  // Uninitialized or invalidated ZoneMap must refuse.
+  ZoneMap zm_uninit;
+  const Guard<const ZoneMap*> uninit_g[] = {Guard<const ZoneMap*>(&zm_uninit)};
+  EXPECT_FALSE(ProveOverflowFree(add_one, {.zone_maps = uninit_g}));
+
+  ZoneMap zm_bad;
+  zm_bad.AddInt(1);
+  zm_bad.AddDouble(2.0);
+  const Guard<const ZoneMap*> bad_g[] = {Guard<const ZoneMap*>(&zm_bad)};
+  EXPECT_FALSE(ProveOverflowFree(add_one, {.zone_maps = bad_g}));
+
+  // Statically proven: x + 0 is overflow-free for all INT64.
+  LambScalar add_zero{
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kAdd}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(add_zero.Valid());
+  const auto zero_res = AnalyzeLambScalar(add_zero);
+  EXPECT_EQ(zero_res.facts[2].unchecked, FactStrength::kProven);
+  EXPECT_TRUE(zero_res.all_unchecked);
+
+  // INT64_MIN negation and INT64_MIN % -1 are refused.
+  LambScalar neg{
+      {{Kind::kInput, 0}, {Kind::kUnary, 0, 0, {}, VT::kInt64, Unary::kMinus}}};
+  ZoneMap zm_min;
+  zm_min.AddIntRange(INT64_MIN, 10, 4);
+  const Guard<const ZoneMap*> min_g[] = {Guard<const ZoneMap*>(&zm_min)};
+  EXPECT_FALSE(ProveOverflowFree(neg, {.zone_maps = min_g}));
+
+  ZoneMap zm_min_plus1;
+  zm_min_plus1.AddIntRange(INT64_MIN + 1, INT64_MAX, 4);
+  const Guard<const ZoneMap*> mp1_g[] = {Guard<const ZoneMap*>(&zm_min_plus1)};
+  EXPECT_TRUE(ProveOverflowFree(neg, {.zone_maps = mp1_g}));
+
+  LambScalar mod_neg1{
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kModulo}},
+      {},
+      {},
+      {},
+      {-1},
+  };
+  EXPECT_FALSE(ProveOverflowFree(mod_neg1, {.zone_maps = min_g}));
+  EXPECT_TRUE(ProveOverflowFree(mod_neg1, {.zone_maps = mp1_g}));
+}
+
+TEST(StageOptTest, E2DateClampAndOutsideErrorPreservation) {
+  LambScalar date_add{
+      {{Kind::kInput, 0, 0, {}, VT::kDate},
+       {Kind::kImm, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 1, Op::kAdd, VT::kDate}},
+      {},
+      {},
+      {},
+      {10},
+  };
+  ASSERT_TRUE(date_add.Valid());
+
+  // Without ZoneMap, raw DATE input is not trusted to lie in bounds.
+  const auto unguarded = AnalyzeLambScalar(date_add);
+  EXPECT_EQ(unguarded.facts[0].date_clamp_redundant, FactStrength::kNone);
+  EXPECT_EQ(unguarded.facts[2].date_range_check_free, FactStrength::kNone);
+  EXPECT_FALSE(unguarded.all_unchecked);
+
+  // Near kDateMaxDays: add + 10 can overflow the DATE domain -> preserve check!
+  ZoneMap zm_edge;
+  zm_edge.AddDateRange(0, kDateMaxDays - 5, 3);
+  const Guard<const ZoneMap*> edge_g[] = {Guard<const ZoneMap*>(&zm_edge)};
+  const auto edge = AnalyzeLambScalar(date_add, {}, {.zone_maps = edge_g});
+  EXPECT_EQ(edge.facts[0].date_clamp_redundant, FactStrength::kGuarded);
+  EXPECT_EQ(edge.facts[2].date_range_check_free, FactStrength::kNone);
+  EXPECT_FALSE(edge.all_unchecked);
+
+  // Strictly inside [kDateMinDays, kDateMaxDays - 10] -> both safe & redundant.
+  ZoneMap zm_safe;
+  zm_safe.AddDateRange(0, kDateMaxDays - 10, 3);
+  const Guard<const ZoneMap*> safe_g[] = {Guard<const ZoneMap*>(&zm_safe)};
+  const auto safe = AnalyzeLambScalar(date_add, {}, {.zone_maps = safe_g});
+  EXPECT_EQ(safe.facts[2].date_range_check_free, FactStrength::kGuarded);
+  EXPECT_EQ(safe.facts[2].date_clamp_redundant, FactStrength::kGuarded);
+  EXPECT_TRUE(safe.all_unchecked);
+
+  // Out-of-range DATE immediate is NOT marked clamp-redundant.
+  LambScalar bad_imm{
+      {{Kind::kImm, 0, 0, {}, VT::kDate}}, {}, {}, {}, {kDateMaxDays + 1},
+  };
+  ASSERT_TRUE(bad_imm.Valid());
+  EXPECT_EQ(AnalyzeLambScalar(bad_imm).facts[0].date_clamp_redundant,
+            FactStrength::kNone);
+}
+
+TEST(StageOptTest, E2DoubleNanInfAndUntrustedZoneMapRefusal) {
+  const double two = 2.0;
+  LambScalar mul2{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kMultiply, VT::kDouble}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(two)},
+  };
+  ASSERT_TRUE(mul2.Valid());
+
+  ZoneMap zm_nan;
+  zm_nan.AddDouble(1.0);
+  zm_nan.AddDouble(std::numeric_limits<double>::quiet_NaN());
+  const Guard<const ZoneMap*> nan_g[] = {Guard<const ZoneMap*>(&zm_nan)};
+  EXPECT_FALSE(ProveOverflowFree(mul2, {.zone_maps = nan_g}));
+
+  ZoneMap zm_inf;
+  zm_inf.AddDouble(std::numeric_limits<double>::infinity());
+  const Guard<const ZoneMap*> inf_g[] = {Guard<const ZoneMap*>(&zm_inf)};
+  EXPECT_FALSE(ProveOverflowFree(mul2, {.zone_maps = inf_g}));
+
+  ZoneMap zm_huge;
+  zm_huge.AddDouble(std::numeric_limits<double>::max());
+  const Guard<const ZoneMap*> huge_g[] = {Guard<const ZoneMap*>(&zm_huge)};
+  EXPECT_FALSE(ProveOverflowFree(mul2, {.zone_maps = huge_g}));
+
+  ZoneMap zm_ok;
+  zm_ok.AddDoubleRange(-1000.0, 1000.0, true, false, 8);
+  const Guard<const ZoneMap*> ok_g[] = {Guard<const ZoneMap*>(&zm_ok)};
+  EXPECT_TRUE(ProveOverflowFree(mul2, {.zone_maps = ok_g}));
+
+  // Division by range spanning 0 (including -0.0) refuses; strictly positive
+  // ok.
+  LambScalar div_op{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kInput, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kDivide, VT::kDouble}},
+  };
+  ZoneMap zm_zero;
+  zm_zero.AddDoubleRange(-1.0, 1.0, true, false, 4);
+  const Guard<const ZoneMap*> z_g[] = {Guard<const ZoneMap*>(&zm_ok),
+                                       Guard<const ZoneMap*>(&zm_zero)};
+  EXPECT_FALSE(ProveOverflowFree(div_op, {.zone_maps = z_g}));
+
+  ZoneMap zm_pos;
+  zm_pos.AddDoubleRange(1.0, 10.0, true, false, 4);
+  const Guard<const ZoneMap*> p_g[] = {Guard<const ZoneMap*>(&zm_ok),
+                                       Guard<const ZoneMap*>(&zm_pos)};
+  EXPECT_TRUE(ProveOverflowFree(div_op, {.zone_maps = p_g}));
+}
+
+TEST(StageOptTest, E3ErrorDataflowPermissiveConjAndFatalNonSuppression) {
+  // IFERROR(a % b, 0) catches SQL error; ISERROR(UPPER(s)) keeps kMayFatal.
+  LambScalar iferr{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       {Kind::kImm, 0},
+       {Kind::kIfError, 2, 3}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(iferr.Valid());
+
+  const auto iferr_res = AnalyzeLambScalar(iferr);
+
+  EXPECT_EQ(iferr_res.facts[2].error_state, ErrorState::kMaySqlError);
+  EXPECT_TRUE(iferr_res.facts[4].error_suppressed);
+  EXPECT_EQ(iferr_res.facts[4].error_state, ErrorState::kNever);
+
+  LambScalar fatal_iserr{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kVarChar,
+        {},
+        ScalarFunctionId::kUpper,
+        1},
+       {Kind::kIsError, 1}},
+  };
+  ASSERT_TRUE(fatal_iserr.Valid());
+
+  const auto fatal_res = AnalyzeLambScalar(fatal_iserr);
+
+  EXPECT_EQ(fatal_res.facts[1].error_state, ErrorState::kMayFatal);
+  EXPECT_EQ(fatal_res.facts[2].error_state, ErrorState::kMayFatal);
+  EXPECT_FALSE(fatal_res.facts[2].error_suppressed);
+
+  // SAFE_ADD suppresses SQL error without claiming fatal suppression.
+  LambScalar safe_add{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kCallBuiltin,
+        0,
+        1,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kSafeAdd,
+        2}},
+  };
+  ASSERT_TRUE(safe_add.Valid());
+  const auto safe_res = AnalyzeLambScalar(safe_add);
+  EXPECT_TRUE(safe_res.facts[2].error_suppressed);
+  EXPECT_EQ(safe_res.facts[2].error_state, ErrorState::kNever);
+
+  // kPermissiveConj marks catchable SQL-error conjunct maskable, not kStrict
+  // and never a fatal conjunct.
+  LambScalar conj{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       {Kind::kBinary, 3, 2, Op::kGreaterThan},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},
+       {Kind::kBinary, 4, 5, Op::kAnd}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(conj.Valid());
+  StageOptOptions strict_opt{.regime = ErrorRegime::kStrict};
+  StageOptOptions perm_opt{.regime = ErrorRegime::kPermissiveConj};
+
+  EXPECT_FALSE(
+      AnalyzeLambScalar(conj, strict_opt).facts[4].permissive_conj_maskable);
+  EXPECT_TRUE(
+      AnalyzeLambScalar(conj, perm_opt).facts[4].permissive_conj_maskable);
+  EXPECT_FALSE(
+      AnalyzeLambScalar(conj, perm_opt).facts[5].permissive_conj_maskable);
+
+  LambScalar fatal_conj{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kInput, 1, 0, {}, VT::kInt64},
+       {Kind::kImm, 0},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kVarChar,
+        {},
+        ScalarFunctionId::kUpper,
+        1},
+       {Kind::kUnary, 3, 0, {}, VT::kInt64, Unary::kIsNotNull},
+       {Kind::kBinary, 1, 2, Op::kGreaterThan},
+       {Kind::kBinary, 4, 5, Op::kAnd}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(fatal_conj.Valid());
+  EXPECT_FALSE(AnalyzeLambScalar(fatal_conj, perm_opt)
+                   .facts[4]
+                   .permissive_conj_maskable);
+}
+
+TEST(StageOptTest, E4InRangeNarrowingAndPow2Hints) {
+  // (x >= 10) AND (20 >= x) -> reversed upper bound still matches InRange.
+  LambScalar in_range{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 0, 1, Op::kGreaterThanEquals},
+       {Kind::kBinary, 2, 0, Op::kGreaterThanEquals},
+       {Kind::kBinary, 3, 4, Op::kAnd}},
+      {},
+      {},
+      {},
+      {10, 20},
+  };
+  ASSERT_TRUE(in_range.Valid());
+
+  const auto ir_res = AnalyzeLambScalar(in_range);
+
+  EXPECT_TRUE(ir_res.facts[5].in_range_match);
+  ASSERT_EQ(ir_res.in_range_hints.size(), 1U);
+  EXPECT_EQ(ir_res.in_range_hints[0], (InRangeHint{5, 0, 1, 2}));
+
+  // Distinct kInput slots mapping to the same physical column match InRange;
+  // distinct physical columns do not.
+  LambScalar split_in_range{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 0, 2, Op::kGreaterThanEquals},
+       {Kind::kBinary, 1, 3, Op::kLessThanEquals},
+       {Kind::kBinary, 4, 5, Op::kAnd}},
+      {},
+      {},
+      {},
+      {10, 20},
+  };
+  ASSERT_TRUE(split_in_range.Valid());
+  const size_t same_col[] = {7, 7};
+  const size_t diff_col[] = {7, 8};
+  EXPECT_EQ(AnalyzeLambScalar(split_in_range, {.input_columns = same_col})
+                .stats.in_range_detected,
+            1U);
+  EXPECT_EQ(AnalyzeLambScalar(split_in_range, {.input_columns = diff_col})
+                .stats.in_range_detected,
+            0U);
+
+  // Narrowing from ZoneMap ranges + pow2 shift hints.
+  LambScalar arith{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kMultiply},
+       {Kind::kImm, 1},
+       {Kind::kCallBuiltin,
+        2,
+        3,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kDiv,
+        2}},
+      {2, 4},
+      {},
+      {},
+      {8, 16},
+  };
+  ASSERT_TRUE(arith.Valid());
+  ZoneMap zm_i8;
+  zm_i8.AddIntRange(-10, 10, 4);
+  const Guard<const ZoneMap*> g8[] = {Guard<const ZoneMap*>(&zm_i8)};
+
+  const auto a_res = AnalyzeLambScalar(arith, {}, {.zone_maps = g8});
+
+  EXPECT_EQ(a_res.facts[0].narrow_signed_bits, 8U);
+  EXPECT_EQ(a_res.facts[2].narrow_signed_bits, 8U);
+  EXPECT_EQ(a_res.facts[2].pow2_shift, 3U);
+  EXPECT_EQ(a_res.facts[4].pow2_shift, 4U);
+
+  ZoneMap zm_i16;
+  zm_i16.AddIntRange(-1000, 1000, 4);
+  const Guard<const ZoneMap*> g16[] = {Guard<const ZoneMap*>(&zm_i16)};
+  EXPECT_EQ(AnalyzeLambScalar(arith, {}, {.zone_maps = g16})
+                .facts[2]
+                .narrow_signed_bits,
+            16U);
+
+  ZoneMap zm_i32;
+  zm_i32.AddIntRange(0, 100000, 4);
+  const Guard<const ZoneMap*> g32[] = {Guard<const ZoneMap*>(&zm_i32)};
+  EXPECT_EQ(AnalyzeLambScalar(arith, {}, {.zone_maps = g32})
+                .facts[2]
+                .narrow_signed_bits,
+            32U);
+}
+
+TEST(StageOptTest, E6MaskedGvnDominanceEqGroupAndDce) {
+  // Sibling opposite-polarity masks (kIsTrue vs kIsNotTrue): must NOT merge
+  // `a % b` across non-dominating masks.
+  LambScalar sibling{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},
+       Inst::MakeMask(MaskOp::kIsTrue, 3),
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       Inst::MakeMask(MaskOp::kIsNotTrue, 3),
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       {Kind::kSelect, 3, 0}},
+      {},
+      {0, 0, 0, 0, 0, 5, 0, 7, 0},
+      {5, 7},
+      {0},
+  };
+  ASSERT_TRUE(sibling.Valid());
+
+  const auto sib_res = OptimizeLambScalar(sibling);
+
+  ASSERT_TRUE(sibling.Valid());
+  EXPECT_EQ(sib_res.stats.gvn_eliminated, 0U);
+  EXPECT_EQ(sibling.code.size(), 9U);
+
+  // Dominating mask (kRootMask -> kIsTrue): CAN merge `a % b` into the earlier
+  // root-mask definition without widening its domain.
+  LambScalar dominated{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       Inst::MakeMask(MaskOp::kIsTrue, 3),
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       {Kind::kSelect, 3, 0}},
+      {4, 7},
+      {0, 0, 0, 0, 0, 0, 6, 0},
+      {6, 2},
+      {0},
+  };
+  ASSERT_TRUE(dominated.Valid());
+
+  const auto dom_res = OptimizeLambScalar(dominated);
+
+  ASSERT_TRUE(dominated.Valid());
+  EXPECT_EQ(dom_res.stats.gvn_eliminated, 1U);
+  EXPECT_EQ(dominated.code.size(), 6U);  // duplicate mod + now-dead kMask gone
+
+  // Distinct eq_group (rhs) on kFrameSlot must NOT merge; identical eq_group
+  // merges.
+  LambScalar distinct_eq{
+      {{Kind::kInput, 0},
+       {Kind::kFrameSlot, 0, 0},
+       {Kind::kFrameSlot, 1, 1},
+       {Kind::kBinary, 0, 1, Op::kAdd},
+       {Kind::kBinary, 0, 2, Op::kAdd}},
+      {3, 4},
+  };
+  ASSERT_TRUE(distinct_eq.Valid());
+  EXPECT_EQ(OptimizeLambScalar(distinct_eq).stats.gvn_eliminated, 0U);
+
+  LambScalar same_eq{
+      {{Kind::kInput, 0},
+       {Kind::kFrameSlot, 0, 0},
+       {Kind::kFrameSlot, 1, 0},
+       {Kind::kBinary, 0, 1, Op::kAdd},
+       {Kind::kBinary, 0, 2, Op::kAdd}},
+      {3, 4},
+  };
+  ASSERT_TRUE(same_eq.Valid());
+  const auto eq_res = OptimizeLambScalar(same_eq);
+  ASSERT_TRUE(same_eq.Valid());
+  EXPECT_EQ(eq_res.stats.gvn_eliminated, 2U);
+  EXPECT_EQ(same_eq.outputs[0], same_eq.outputs[1]);
+
+  // Distinct -0.0 and +0.0 kImm literals must NOT merge.
+  const double pos_z = 0.0;
+  const double neg_z = -0.0;
+  LambScalar signed_zero{
+      {{Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 1, 0, {}, VT::kDouble}},
+      {0, 1},
+      {},
+      {},
+      {std::bit_cast<int64_t>(pos_z), std::bit_cast<int64_t>(neg_z)},
+  };
+  ASSERT_TRUE(signed_zero.Valid());
+  EXPECT_EQ(OptimizeLambScalar(signed_zero).stats.gvn_eliminated, 0U);
+
+  // Nested kMask(kIsTrue, p) under kIsTrue(q) must NOT merge into an earlier
+  // root-level kMask(kIsTrue, p) (would drop the enclosing q guard).
+  LambScalar nested_mask{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},  // 4: p > 0
+       {Kind::kBinary, 1, 2, Op::kGreaterThan},  // 5: q > 0
+       Inst::MakeMask(MaskOp::kIsTrue, 4),       // 6: root & (p > 0) -> id 7
+       {Kind::kBinary, 0, 3, Op::kAdd},          // 7: p + 1 under mask 7
+       {Kind::kSelect, 4, 0},                    // 8: IF(p>0, p+1, 0)
+       Inst::MakeMask(MaskOp::kIsTrue, 5),       // 9: root & (q > 0) -> id 10
+       Inst::MakeMask(MaskOp::kIsTrue, 4),       // 10: (root & q>0) & (p>0)
+       {Kind::kBinary, 0, 1, Op::kModulo},       // 11: p % q under mask 11
+       {Kind::kSelect, 4, 2},                    // 12: IF(p>0, p%q, 0)
+       {Kind::kSelect, 5, 4}},                   // 13: IF(q>0, ..., 0)
+      {8, 13},
+      {0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 10, 11, 10, 0},
+      {7, 2, 11, 2, 12, 2},
+      {0, 1},
+  };
+  ASSERT_TRUE(nested_mask.Valid());
+  const auto nm_res = OptimizeLambScalar(nested_mask);
+  ASSERT_TRUE(nested_mask.Valid());
+  // `kMask` at 6 and `kMask` at 9 have different parents (0 vs 9); `p % q` must
+  // remain strictly nested inside a mask whose parent is non-root.
+  uint32_t mod_mask = LambScalar::kRootMask;
+  for (size_t i = 0; i < nested_mask.code.size(); ++i) {
+    if (nested_mask.code[i].kind == Kind::kBinary &&
+        nested_mask.code[i].op == Op::kModulo) {
+      mod_mask = nested_mask.MaskOf(i);
+    }
+  }
+  ASSERT_NE(mod_mask, LambScalar::kRootMask);
+  EXPECT_NE(nested_mask.MaskOf(mod_mask - 1), LambScalar::kRootMask);
+  EXPECT_EQ(nm_res.stats.gvn_eliminated, 0U);
+
+  // Dead pure instruction in single-root DAG is removed by effect-aware DCE.
+  LambScalar dead_pure{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},
+       {Kind::kBinary, 0, 1, Op::kLessThan}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(dead_pure.Valid());
+  const auto dce_res = OptimizeLambScalar(dead_pure);
+  ASSERT_TRUE(dead_pure.Valid());
+  EXPECT_EQ(dce_res.stats.dce_eliminated, 1U);
+  EXPECT_EQ(dead_pure.code.size(), 3U);
+}
+
+TEST(StageOptTest, L1L2MaximalFusionBoundaries) {
+  // Scan -> Filter -> Map -> Reduce(ng==0) fuses into one 4-node span.
+  // A shared_cte filter breaks fusion.
+  const std::vector<FusionNodeDesc> nodes = {
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 0,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kBase,
+       .producer = 1,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kWeighted,
+       .producer = 2,
+       .user_count = 0,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 1,
+       .scalar_eligible = true,
+       .shared_cte = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 4,
+       .user_count = 0,
+       .scalar_eligible = true},
+  };
+
+  const auto spans = PlanMaximalFusion(nodes);
+
+  ASSERT_EQ(spans.size(), 1U);
+  EXPECT_EQ(spans[0], (FusionSpan{0, 3, 4}));
+}
+
+TEST(StageOptTest, L3RofAllSixCutsAndOneShotIdempotence) {
+  const LambScalar filter{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  const LambScalar proj_pure{
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kAdd}},
+      {},
+      {},
+      {},
+      {1},
+  };
+  const LambScalar filter_err{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       {Kind::kBinary, 3, 2, Op::kGreaterThan}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  const LambScalar proj_arena{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kVarChar,
+        {},
+        ScalarFunctionId::kUpper,
+        1}},
+  };
+  const size_t cols[] = {0};
+  const LambScalar* projs[] = {&proj_pure};
+  const LambScalar* frames[] = {&filter, &proj_pure};
+
+  auto make_stage = [&] { return StageProgram::Build(&filter, projs, cols); };
+  // ops: [0: kScanCol, 1: kFilter, 2: kProject, 3: kErrorBarrier]
+
+  // Default: stays fused into 1 region.
+  {
+    auto sp = make_stage();
+    PlanStageRegions(sp, frames);
+    ASSERT_TRUE(sp.Valid());
+    ASSERT_EQ(sp.regions.size(), 1U);
+    EXPECT_EQ(sp.regions[0].entry_cut, Cut::kNone);
+    EXPECT_EQ(sp.regions[0].op_begin, 0U);
+    EXPECT_EQ(sp.regions[0].op_end, 4U);
+    EXPECT_TRUE(sp.rof_planned);
+  }
+
+  // Cut 1: random-access state > 256 KiB splits; <= 256 KiB stays fused.
+  {
+    StageOpPlanHint hints[4]{};
+    hints[2].random_state_bytes = size_t{256} << 10;
+    auto fused = make_stage();
+    PlanStageRegions(fused, frames, {.op_hints = hints});
+    EXPECT_EQ(fused.regions.size(), 1U);
+
+    hints[2].random_state_bytes = (size_t{256} << 10) + 1;
+    auto split = make_stage();
+    PlanStageRegions(split, frames, {.op_hints = hints});
+    ASSERT_TRUE(split.Valid());
+    ASSERT_EQ(split.regions.size(), 2U);
+    EXPECT_EQ(split.regions[1].entry_cut, Cut::kRandomAccess);
+    EXPECT_EQ(split.ExplainRegions(), "rof(regions=2,tile=64..1024,cuts=rand)");
+  }
+
+  // Cut 2: 0.02 <= sigma < 0.25 with heavy/wide downstream cuts; sigma < 0.02
+  // stays fused for L10 Word64 skip; sigma >= 0.25 stays fused.
+  {
+    StageOpPlanHint hints[4]{};
+    hints[2].heavy_compute = true;
+    auto mid = make_stage();
+    PlanStageRegions(
+        mid, frames,
+        {.filter_selectivity = Estimate<double>(0.10), .op_hints = hints});
+    ASSERT_EQ(mid.regions.size(), 2U);
+    EXPECT_EQ(mid.regions[1].entry_cut, Cut::kSelectivityDrop);
+
+    auto ultra = make_stage();
+    PlanStageRegions(
+        ultra, frames,
+        {.filter_selectivity = Estimate<double>(0.01), .op_hints = hints});
+    EXPECT_EQ(ultra.regions.size(), 1U);
+
+    auto high = make_stage();
+    PlanStageRegions(
+        high, frames,
+        {.filter_selectivity = Estimate<double>(0.50), .op_hints = hints});
+    EXPECT_EQ(high.regions.size(), 1U);
+  }
+
+  // Cut 3: 1:N expansion splits.
+  {
+    StageOpPlanHint hints[4]{};
+    hints[2].expands_rows = true;
+    auto sp = make_stage();
+    PlanStageRegions(sp, frames, {.op_hints = hints});
+    ASSERT_EQ(sp.regions.size(), 2U);
+    EXPECT_EQ(sp.regions[1].entry_cut, Cut::kExpand);
+  }
+
+  // Cut 4: may-error filter before external/arena projection splits; proven
+  // pure filter before arena projection does NOT trigger cut 4.
+  {
+    const LambScalar* arena_projs[] = {&proj_arena};
+    const LambScalar* err_frames[] = {&filter_err, &proj_arena};
+    auto sp_err = StageProgram::Build(&filter_err, arena_projs, cols);
+    PlanStageRegions(sp_err, err_frames);
+    ASSERT_TRUE(sp_err.Valid());
+    ASSERT_EQ(sp_err.regions.size(), 2U);
+    EXPECT_EQ(sp_err.regions[1].entry_cut, Cut::kExternalOrBarrier);
+
+    const LambScalar* pure_frames[] = {&filter, &proj_arena};
+    auto sp_pure = StageProgram::Build(&filter, arena_projs, cols);
+    PlanStageRegions(sp_pure, pure_frames);
+    EXPECT_EQ(sp_pure.regions.size(), 1U);
+  }
+
+  // Cut 5: register / I-cache pressure splits.
+  {
+    StagePlanOptions opts;
+    opts.max_live_gprs = 2;
+    auto sp = make_stage();
+    PlanStageRegions(sp, frames, opts);
+    ASSERT_EQ(sp.regions.size(), 2U);
+    EXPECT_EQ(sp.regions[1].entry_cut, Cut::kRegisterOrIcachePressure);
+  }
+
+  // Cut 6: hit/miss hook splits.
+  {
+    StageOpPlanHint hints[4]{};
+    hints[2].splits_hit_miss = true;
+    auto sp = make_stage();
+    PlanStageRegions(sp, frames, {.op_hints = hints});
+    ASSERT_EQ(sp.regions.size(), 2U);
+    EXPECT_EQ(sp.regions[1].entry_cut, Cut::kHitMiss);
+  }
+
+  // 1-shot idempotence: second PlanStageRegions call is a no-op even when
+  // options would otherwise trigger a split.
+  {
+    auto sp = make_stage();
+    PlanStageRegions(sp, frames);
+    ASSERT_EQ(sp.regions.size(), 1U);
+    StageOpPlanHint hints[4]{};
+    hints[2].splits_hit_miss = true;
+    PlanStageRegions(sp, frames, {.op_hints = hints});
+    EXPECT_EQ(sp.regions.size(), 1U);
+  }
+
+  // Explain() remains unchanged after planning; operator== ignores regions.
+  {
+    const auto base = make_stage();
+    auto planned = base;
+    PlanStageRegions(planned, frames);
+    EXPECT_EQ(base.Explain(), planned.Explain());
+    EXPECT_EQ(base, planned);
+  }
+}
+
+TEST(StageOptTest, L5aCacheAwareTileSizingAndK5bClamp) {
+  static_assert(ExactF64Sum::Layout::carry == 1024U);
+
+  // Narrow by default (before L13 DPS): clamped to 1024.
+  EXPECT_EQ(ComputeCacheAwareTileRows({.bytes_per_row = 16}), 1024U);
+
+  // Wide allowed without K5b: reaches 4096 when it fits L2 headroom.
+  EXPECT_EQ(ComputeCacheAwareTileRows(
+                {.bytes_per_row = 16, .allow_wide_tiles = true}),
+            4096U);
+
+  // K5b window forces clamp to 1024 even when wide tiles are allowed.
+  EXPECT_EQ(ComputeCacheAwareTileRows({.bytes_per_row = 16,
+                                       .has_k5b_window = true,
+                                       .allow_wide_tiles = true}),
+            1024U);
+
+  // Wide row scales down to largest 64-row multiple fitting L2 headroom.
+  const uint32_t wide_row = ComputeCacheAwareTileRows({.bytes_per_row = 400});
+  EXPECT_EQ(wide_row, 256U);
+  EXPECT_EQ(wide_row % 64U, 0U);
+
+  // Tight grant divided across DOP scales tile size down.
+  EXPECT_EQ(
+      ComputeCacheAwareTileRows(
+          {.bytes_per_row = 16, .dop = 4, .grant_bytes = size_t{16} << 10}),
+      128U);
+
+  // State exceeding L2 floors at 64.
+  EXPECT_EQ(ComputeCacheAwareTileRows(
+                {.bytes_per_row = 16, .state_bytes = size_t{512} << 10}),
+            64U);
+
+  // StageProgram::Valid rejects non-64-aligned tiles and K5b tiles > 1024.
+  const LambScalar filter{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  auto bad_align = StageProgram::Build(&filter, {});
+  bad_align.regions.push_back({0, static_cast<uint32_t>(bad_align.ops.size()),
+                               0, 1, 100, Cut::kNone, false});
+  EXPECT_FALSE(bad_align.Valid());
+
+  auto bad_k5b = StageProgram::Build(&filter, {});
+  bad_k5b.regions.push_back({0, static_cast<uint32_t>(bad_k5b.ops.size()), 0, 1,
+                             2048, Cut::kNone, true});
+  EXPECT_FALSE(bad_k5b.Valid());
+}
+
+}  // namespace
+}  // namespace tinylamb

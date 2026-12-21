@@ -16076,5 +16076,54 @@ TEST(HighProgramTest, B3MergeDoesNotWidenNestedMaskToRootMask) {
     }
   }
 }
+
+TEST(HighProgramTest, C1StageOptWiringPlansRofAndCanonicalizesMergedDag) {
+  using Op = BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const auto values = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(int64_t{5}), Value(int64_t{7})}),
+                               Row({Value(int64_t{15}), Value(int64_t{2})})});
+  const auto pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("t.a"), Op::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      Op::kAnd,
+      BinaryExpressionExp(ColumnValueExp("t.a"), Op::kLessThanEquals,
+                          ConstantValueExp(Value(int64_t{10}))));
+  const auto filter =
+      std::make_shared<SelectionPlan>(values, pred, values->GetStats());
+  const std::vector<NamedExpression> outs{
+      {"ab", BinaryExpressionExp(ColumnValueExp("t.a"), Op::kAdd,
+                                 ColumnValueExp("t.b"))},
+      {"ba", BinaryExpressionExp(ColumnValueExp("t.b"), Op::kAdd,
+                                 ColumnValueExp("t.a"))}};
+
+  const auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outs));
+
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto map_stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(map_stage && map_stage->filter_origin);
+  ASSERT_EQ(map_stage->items.size(), 1U);
+  // E1 + E6 canonicalizes `b + a` to `a + b` and shares the single root.
+  EXPECT_EQ(map_stage->items.front().program.outputs.size(), 2U);
+  EXPECT_EQ(map_stage->items.front().program.outputs[0],
+            map_stage->items.front().program.outputs[1]);
+  EXPECT_TRUE(map_stage->stage_program.rof_planned);
+  EXPECT_FALSE(map_stage->stage_program.regions.empty());
+
+  const auto explain = high.Explain();
+  EXPECT_NE(explain.find("rof(regions=1,tile=1024)"), std::string::npos)
+      << explain;
+  EXPECT_NE(explain.find("stage_opt("), std::string::npos) << explain;
+  EXPECT_NE(explain.find("in_range=2"), std::string::npos) << explain;
+
+  // Verify FilterOp still matches its bound stage after ROF planning.
+  const auto bound_filter = LambFilterStage::Match(pred, schema);
+  ASSERT_TRUE(bound_filter);
+  const auto filter_node_stage = high.Instructions()[1].FilterStage();
+  ASSERT_TRUE(filter_node_stage);
+  EXPECT_TRUE(filter_node_stage->stage_program.rof_planned);
+  EXPECT_EQ(*bound_filter, *filter_node_stage);
+}
 }  // namespace
 }  // namespace tinylamb

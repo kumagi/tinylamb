@@ -36,6 +36,7 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/stage_opt.hpp"
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/table.hpp"
@@ -754,6 +755,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   item.program.num_frame_slots = static_cast<uint32_t>(literals.size());
   item.program.num_derived = next_derived;
   if (!item.program.Valid()) return {};
+  StageOptOptions opt;
+  opt.root_true_only = !output.has_value();
+  (void)OptimizeLambScalar(item.program, opt);
   if (bound) {
     PackLiteralBodies(literals, next_derived, text, decimals);
     if (!PopulateLambDerivedFrame(item.program, literals)) return {};
@@ -1155,6 +1159,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   program.num_inputs = static_cast<uint32_t>(merged.stage.inputs.size());
   program.num_frame_slots = static_cast<uint32_t>(merged.literals.words.size());
   if (!program.Valid()) return {};
+  (void)OptimizeLambScalar(program);
   PackLiteralBodies(merged.literals.words, program.num_derived, text, decimals);
   if (!PopulateLambDerivedFrame(program, merged.literals.words)) return {};
   return merged;
@@ -1541,6 +1546,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(sp.input_cols.capacity(), sizeof(size_t));
       add(sp.output_slots.capacity(), sizeof(size_t));
       add(sp.passthrough.capacity(), sizeof(StageProgram::Passthrough));
+      add(sp.regions.capacity(), sizeof(StageProgram::KernelRegion));
     };
     if (auto f = n.FilterStage(); f && f->predicate) {
       add(1, sizeof(LambProjectionStage::Item));
@@ -3821,7 +3827,69 @@ void HighProgram::BindBlockingStages() {
 }
 
 void HighProgram::BindScalarStages(const LambEditor* edit) {
-  for (auto& node : nodes_) {
+  passes_.stage_opt_regions = 0;
+  passes_.stage_opt_fused_spans = 0;
+  passes_.stage_opt_unchecked = 0;
+  passes_.stage_opt_in_range = 0;
+
+  auto approx_row_bytes = [](const Schema& schema, std::span<const size_t> cols,
+                             size_t extra_outputs) noexcept {
+    size_t bytes = extra_outputs * 9U;
+    for (const size_t c : cols) {
+      if (c >= schema.ColumnCount()) continue;
+      const ValueType vt = schema.GetColumn(c).Type();
+      bytes += (vt == ValueType::kVarChar || vt == ValueType::kBytes ||
+                vt == ValueType::kNumeric)
+                   ? 17U
+                   : 9U;
+    }
+    return std::max<size_t>(bytes, 16U);
+  };
+  auto filter_selectivity =
+      [&](size_t filter_idx) noexcept -> std::optional<Estimate<double>> {
+    if (filter_idx >= cardinality_.size() || nodes_[filter_idx].inputs.empty())
+      return {};
+    const size_t parent_idx = nodes_[filter_idx].inputs.front().producer;
+    if (parent_idx >= cardinality_.size()) return {};
+    const auto out_rows = cardinality_[filter_idx].rows;
+    const auto in_rows = cardinality_[parent_idx].rows;
+    if (!out_rows || !in_rows || *in_rows == 0) return {};
+    const double ratio =
+        static_cast<double>(*out_rows) / static_cast<double>(*in_rows);
+    return Estimate<double>(std::clamp(ratio, 0.0, 1.0));
+  };
+  auto plan_stage =
+      [&](StageProgram& sp, const LambProjectionStage::Item* filter_item,
+          std::span<const LambProjectionStage::Item> proj_items,
+          const Schema& schema, std::optional<size_t> filter_node_idx,
+          size_t out_count) {
+        std::vector<const LambScalar*> frames;
+        frames.reserve((filter_item ? 1U : 0U) + proj_items.size());
+        if (filter_item) frames.push_back(&filter_item->program);
+        for (const auto& it : proj_items) frames.push_back(&it.program);
+        StagePlanOptions plan_opts;
+        plan_opts.bytes_per_row =
+            approx_row_bytes(schema, sp.input_cols, out_count);
+        if (filter_node_idx)
+          plan_opts.filter_selectivity = filter_selectivity(*filter_node_idx);
+        PlanStageRegions(sp, frames, plan_opts);
+        passes_.stage_opt_regions += sp.regions.size();
+        for (size_t fi = 0; fi < frames.size(); ++fi) {
+          const bool is_filter = filter_item != nullptr && fi == 0;
+          const auto& item =
+              is_filter ? *filter_item
+                        : proj_items[fi - (filter_item != nullptr ? 1U : 0U)];
+          StageOptOptions opt;
+          opt.root_true_only = is_filter;
+          opt.input_columns = item.inputs;
+          const auto res = AnalyzeLambScalar(*frames[fi], opt);
+          passes_.stage_opt_unchecked += res.stats.unchecked_proven;
+          passes_.stage_opt_in_range += res.stats.in_range_detected;
+        }
+      };
+
+  for (size_t node_idx = 0; node_idx < nodes_.size(); ++node_idx) {
+    auto& node = nodes_[node_idx];
     if (node.op == HighOp::kMap && node.inputs.size() == 1 &&
         node.projection.empty()) {
       const auto prior = node.ProjectionStage();
@@ -3838,12 +3906,30 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         // proved single-use selection can remain fused after rebinding.
         const bool single = edit ? edit->Users(src).size() == 1
                                  : prior && prior->filter_origin.has_value();
+        const FusionNodeDesc prod_desc{
+            .domain_kind = DomainKind::kSubset,
+            .producer = FusionNodeDesc::kNoProducer,
+            .user_count = single ? 1U : 2U,
+            .scalar_eligible = filter.FilterStage().has_value(),
+            .shared_cte = filter.shared_cte != 0,
+            .has_regions = !filter.regions.empty(),
+            .covers_input = true,
+        };
+        const FusionNodeDesc cons_desc{
+            .domain_kind = DomainKind::kSubset,
+            .producer = static_cast<uint32_t>(src),
+            .user_count = 1U,
+            .scalar_eligible = true,
+            .shared_cte = node.shared_cte != 0,
+            .has_regions = !node.regions.empty(),
+            .covers_input = CoversProjection(*stage, node, schema),
+        };
         const LambProjectionStage::Item* fused_filter = nullptr;
-        if (CoversProjection(*stage, node, schema) && !node.shared_cte &&
-            !filter.shared_cte && single && filter.FilterStage() &&
-            filter.regions.empty() && node.regions.empty()) {
+        std::optional<size_t> fused_filter_idx;
+        if (CanFuseStageEdge(prod_desc, cons_desc)) {
           stage->filter_origin = filter.origin;
           fused_filter = filter.FilterStage()->predicate.get();
+          fused_filter_idx = src;
         }
         std::vector<StageProgram::Passthrough> passthrough;
         size_t next_out = 0;
@@ -3861,15 +3947,61 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         }
         stage->stage_program =
             stage->BuildStageProgram(fused_filter, passthrough);
+        plan_stage(stage->stage_program, fused_filter, stage->items, schema,
+                   fused_filter_idx, stage->OutputCount());
         node.attrs = LambStage{node.inputs.front().Rows(), std::move(stage)};
       }
     }
     if (edit && node.op == HighOp::kFilter && !node.predicate_enforced &&
         node.inputs.size() == 1) {
-      if (auto filter = LambFilterStage::Match(
-              node.predicate, nodes_[node.inputs.front().producer].schema))
-        node.attrs = LambStage{node.inputs.front().Rows(), *filter};
+      const auto& schema = nodes_[node.inputs.front().producer].schema;
+      if (auto filter = LambFilterStage::Match(node.predicate, schema)) {
+        plan_stage(filter->stage_program, filter->predicate.get(), {}, schema,
+                   node_idx, 1U);
+        node.attrs = LambStage{node.inputs.front().Rows(), std::move(*filter)};
+      }
     }
+  }
+
+  if (edit != nullptr && nodes_.size() >= 2) {
+    std::vector<FusionNodeDesc> descs;
+    descs.reserve(nodes_.size());
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+      const auto& n = nodes_[i];
+      DomainKind dk = DomainKind::kBase;
+      bool eligible = false;
+      if (n.op == HighOp::kScan || n.op == HighOp::kVectorScan ||
+          n.op == HighOp::kIndexScan || n.op == HighOp::kIndexOnlyScan) {
+        eligible = true;
+      } else if (n.op == HighOp::kFilter && n.FilterStage()) {
+        dk = DomainKind::kSubset;
+        eligible = true;
+      } else if (n.op == HighOp::kMap && n.ProjectionStage() &&
+                 !n.ProjectionStage()->items.empty()) {
+        dk = DomainKind::kBase;
+        eligible = true;
+      } else if (n.op == HighOp::kReduce) {
+        if (const auto r = n.Reduction();
+            r && r->spec && r->spec->groups.empty()) {
+          dk = DomainKind::kWeighted;
+          eligible = true;
+        }
+      } else if (n.op == HighOp::kUnnest) {
+        dk = DomainKind::kExpand;
+      }
+      descs.push_back(FusionNodeDesc{
+          .domain_kind = dk,
+          .producer = n.inputs.size() == 1
+                          ? static_cast<uint32_t>(n.inputs.front().producer)
+                          : FusionNodeDesc::kNoProducer,
+          .user_count = static_cast<uint32_t>(edit->Users(i).size()),
+          .scalar_eligible = eligible,
+          .shared_cte = n.shared_cte != 0,
+          .has_regions = !n.regions.empty(),
+          .covers_input = true,
+      });
+    }
+    passes_.stage_opt_fused_spans = PlanMaximalFusion(descs).size();
   }
 }
 
@@ -5513,6 +5645,10 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   passes_.live_slots += body.passes_.live_slots;
   passes_.removed_identity_maps += body.passes_.removed_identity_maps;
   passes_.folded_empty += body.passes_.folded_empty;
+  passes_.stage_opt_regions += body.passes_.stage_opt_regions;
+  passes_.stage_opt_fused_spans += body.passes_.stage_opt_fused_spans;
+  passes_.stage_opt_unchecked += body.passes_.stage_opt_unchecked;
+  passes_.stage_opt_in_range += body.passes_.stage_opt_in_range;
   nodes_[caller].regions.push_back(std::move(region));
   return Status::kSuccess;
 }
@@ -5650,10 +5786,17 @@ std::string HighProgram::Explain() const {
         (n.ProjectionStage() && !n.ProjectionStage()->items.empty()))
       out << (floating ? " guard=flat_numeric" : " guard=flat_i64");
     if (auto filter = n.FilterStage();
-        filter && !filter->stage_program.ops.empty())
+        filter && !filter->stage_program.ops.empty()) {
       out << " " << filter->stage_program.Explain();
-    if (auto map = n.ProjectionStage(); map && !map->stage_program.ops.empty())
+      if (!filter->stage_program.regions.empty())
+        out << " " << filter->stage_program.ExplainRegions();
+    }
+    if (auto map = n.ProjectionStage();
+        map && !map->stage_program.ops.empty()) {
       out << " " << map->stage_program.Explain();
+      if (!map->stage_program.regions.empty())
+        out << " " << map->stage_program.ExplainRegions();
+    }
     if (n.op == HighOp::kPublishedInput) out << " ready=%" << i << ".1";
     if (n.Command()) {
       out << " " << StatementTypeName(n.Command()->opcode);
@@ -5748,6 +5891,11 @@ std::string HighProgram::Explain() const {
       out << " identity_map(removed=" << passes_.removed_identity_maps << ")";
     if (passes_.folded_empty)
       out << " empty_fold(rewritten=" << passes_.folded_empty << ")";
+    if (passes_.stage_opt_regions || passes_.stage_opt_fused_spans)
+      out << " stage_opt(regions=" << passes_.stage_opt_regions
+          << ",fused=" << passes_.stage_opt_fused_spans
+          << ",unchecked=" << passes_.stage_opt_unchecked
+          << ",in_range=" << passes_.stage_opt_in_range << ")";
     out << "\n";
   }
   return out.str();

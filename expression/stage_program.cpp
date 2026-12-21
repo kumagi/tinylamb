@@ -38,6 +38,43 @@ namespace {
   return program.outputs.empty() ? 1U : program.outputs.size();
 }
 
+[[nodiscard]] bool ValidCutReason(StageProgram::CutReason reason) noexcept {
+  using enum StageProgram::CutReason;
+  switch (reason) {
+    case kNone:
+    case kRandomAccess:
+    case kSelectivityDrop:
+    case kExpand:
+    case kExternalOrBarrier:
+    case kRegisterOrIcachePressure:
+    case kHitMiss:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] std::string_view CutReasonName(
+    StageProgram::CutReason reason) noexcept {
+  using enum StageProgram::CutReason;
+  switch (reason) {
+    case kNone:
+      return "none";
+    case kRandomAccess:
+      return "rand";
+    case kSelectivityDrop:
+      return "sel";
+    case kExpand:
+      return "expand";
+    case kExternalOrBarrier:
+      return "barrier";
+    case kRegisterOrIcachePressure:
+      return "pressure";
+    case kHitMiss:
+      return "hit_miss";
+  }
+  return "unknown";
+}
+
 }  // namespace
 
 StageProgram StageProgram::Build(const LambScalar* filter,
@@ -188,6 +225,27 @@ bool StageProgram::Valid() const noexcept {
     for (size_t i = 1; i < n; ++i)
       if (slots[i] == slots[i - 1]) return false;
   }
+  if (rof_planned && regions.empty()) return false;
+  if (!regions.empty()) {
+    constexpr uint32_t kTileAlign = 64;
+    constexpr uint32_t kMaxK5bTile = 1024;
+    size_t cursor = 0;
+    for (size_t i = 0; i < regions.size(); ++i) {
+      const KernelRegion& r = regions[i];
+      if (r.op_begin != cursor || r.op_end <= r.op_begin ||
+          r.op_end > ops.size() || !ValidCutReason(r.entry_cut))
+        return false;
+      if (i == 0 && r.entry_cut != CutReason::kNone) return false;
+      if (i > 0 && r.entry_cut == CutReason::kNone) return false;
+      if (r.domain_in != ops[r.op_begin].domain_in ||
+          r.domain_out != ops[r.op_end - 1].domain_out)
+        return false;
+      if (r.tile_rows == 0 || (r.tile_rows % kTileAlign) != 0) return false;
+      if (r.uses_k5b_window && r.tile_rows > kMaxK5bTile) return false;
+      cursor = r.op_end;
+    }
+    if (cursor != ops.size()) return false;
+  }
   return true;
 }
 
@@ -284,6 +342,33 @@ std::string StageProgram::Explain() const {
   out += CanSinkErrors() ? "post_loop" : "per_lane";
   out += ",regime=";
   out += RegimeName(regime);
+  out += ')';
+  return out;
+}
+
+std::string StageProgram::ExplainRegions() const {
+  if (regions.empty()) return {};
+  uint32_t min_tile = regions.front().tile_rows;
+  uint32_t max_tile = min_tile;
+  for (const KernelRegion& r : regions) {
+    min_tile = std::min(min_tile, r.tile_rows);
+    max_tile = std::max(max_tile, r.tile_rows);
+  }
+  std::string out = "rof(regions=";
+  out += std::to_string(regions.size());
+  out += ",tile=";
+  out += std::to_string(min_tile);
+  if (max_tile != min_tile) {
+    out += "..";
+    out += std::to_string(max_tile);
+  }
+  if (regions.size() > 1) {
+    out += ",cuts=";
+    for (size_t i = 1; i < regions.size(); ++i) {
+      if (i > 1) out += '+';
+      out += CutReasonName(regions[i].entry_cut);
+    }
+  }
   out += ')';
   return out;
 }

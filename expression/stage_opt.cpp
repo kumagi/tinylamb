@@ -16,6 +16,8 @@
 
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
+#include "expression/data_chunk.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/function_registry.hpp"
 #include "type/date.hpp"
 
@@ -86,6 +88,19 @@ using MaskOp = LambScalar::MaskOp;
   return program.imm_words[inst.lhs];
 }
 
+[[nodiscard]] bool SafeMaskDominates(const LambScalar& program,
+                                     std::span<const InstMeta> meta,
+                                     uint32_t ancestor,
+                                     uint32_t node) noexcept {
+  if (ancestor == LambScalar::kRootMask) return true;
+  if (node == LambScalar::kRootMask) return false;
+  if (meta[ancestor - 1].dom_in != 0 && meta[node - 1].dom_in != 0)
+    return LambScalar::MaskDominates(meta, ancestor, node);
+  while (node != ancestor && node != LambScalar::kRootMask)
+    node = program.MaskOf(node - 1);
+  return node == ancestor;
+}
+
 // E1: canonicalize commutative binary operands in ascending SSA ID order when
 // both operands share the same type, are completely error/fatal-free in their
 // subtrees, and already dominate the instruction's enclosing mask (so
@@ -111,8 +126,8 @@ size_t CanonicalizeCommutative(LambScalar& program) {
     if (program.code[inst.lhs].type != program.code[inst.rhs].type) continue;
     if (subtree_err[inst.lhs] != 0 || subtree_err[inst.rhs] != 0) continue;
     const uint32_t m = program.MaskOf(i);
-    if (!LambScalar::MaskDominates(meta, program.MaskOf(inst.lhs), m) ||
-        !LambScalar::MaskDominates(meta, program.MaskOf(inst.rhs), m))
+    if (!SafeMaskDominates(program, meta, program.MaskOf(inst.lhs), m) ||
+        !SafeMaskDominates(program, meta, program.MaskOf(inst.rhs), m))
       continue;
     std::swap(inst.lhs, inst.rhs);
     ++commuted;
@@ -267,7 +282,7 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
     }
 
     auto eff_dominates = [&](uint32_t ancestor, uint32_t node) noexcept {
-      if (LambScalar::MaskDominates(meta, ancestor, node)) return true;
+      if (SafeMaskDominates(program, meta, ancestor, node)) return true;
       while (node != ancestor && node != LambScalar::kRootMask)
         node = eff_mask[node - 1];
       return node == ancestor;
@@ -738,9 +753,20 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
           // E4: detect `x >= lo && x <= hi` on integer/date/time values.
           if (inst.op == BinaryOperation::kAnd) {
+            auto same_value = [&](uint32_t a, uint32_t b) noexcept {
+              if (a == b) return true;
+              const Inst& ia = program.code[a];
+              const Inst& ib = program.code[b];
+              return ia.kind == Kind::kInput && ib.kind == Kind::kInput &&
+                     ia.type == ib.type &&
+                     ia.lhs < options.input_columns.size() &&
+                     ib.lhs < options.input_columns.size() &&
+                     options.input_columns[ia.lhs] ==
+                         options.input_columns[ib.lhs];
+            };
             const auto lb = ExtractInclusiveRangeBound(program, meta, inst.lhs);
             const auto rb = ExtractInclusiveRangeBound(program, meta, inst.rhs);
-            if (lb && rb && lb->value_id == rb->value_id &&
+            if (lb && rb && same_value(lb->value_id, rb->value_id) &&
                 lb->is_lower != rb->is_lower) {
               const uint32_t lo_id = lb->is_lower ? lb->bound_id : rb->bound_id;
               const uint32_t hi_id = lb->is_lower ? rb->bound_id : lb->bound_id;
@@ -1337,6 +1363,320 @@ bool ProveOverflowFree(const LambScalar& program,
   opts.regime = regime;
   opts.enable_rewrite = false;
   return AnalyzeLambScalar(program, opts, guards).all_unchecked;
+}
+
+uint32_t ComputeCacheAwareTileRows(const TileSizingOptions& options) noexcept {
+  static_assert(TileSizingOptions::kMaxNarrowTileRows == kDefaultVectorSize);
+  static_assert(TileSizingOptions::kMaxNarrowTileRows ==
+                ExactF64Sum::Layout::carry);
+  constexpr std::array<uint32_t, 7> kCandidates = {64,   128,  256, 512,
+                                                   1024, 2048, 4096};
+  const uint32_t max_tile =
+      (options.has_k5b_window || !options.allow_wide_tiles)
+          ? TileSizingOptions::kMaxNarrowTileRows
+          : TileSizingOptions::kMaxWideTileRows;
+  const size_t dop = std::max<size_t>(options.dop, 1);
+  const size_t bpr = std::max<size_t>(options.bytes_per_row, 1);
+  size_t budget = options.l2_per_core_bytes;
+  if (options.grant_bytes > 0) {
+    budget = std::min(budget, std::max<size_t>(options.grant_bytes / dop, 1));
+  }
+  const size_t usable =
+      budget > options.state_bytes ? (budget - options.state_bytes) / 2 : 0;
+  const size_t max_rows = usable / bpr;
+  uint32_t chosen = TileSizingOptions::kTileAlignRows;
+  for (const uint32_t cand : kCandidates) {
+    if (cand > max_tile) break;
+    if (static_cast<size_t>(cand) <= max_rows) chosen = cand;
+  }
+  return chosen;
+}
+
+namespace {
+
+struct FrameCost {
+  uint32_t gprs{0};
+  uint32_t vecs{0};
+  uint32_t icache_bytes{0};
+  size_t input_cols{0};
+  bool heavy{false};
+  bool external{false};
+  bool may_error{false};
+};
+
+[[nodiscard]] FrameCost EstimateFrameCost(const LambScalar* frame,
+                                          const StageInputGuards& guards,
+                                          ErrorRegime regime) {
+  FrameCost cost;
+  if (frame == nullptr || !frame->Valid()) return cost;
+  cost.external = !frame->CanSinkErrors();
+  cost.may_error = !ProveOverflowFree(*frame, guards, regime);
+  cost.input_cols = frame->num_inputs;
+  const size_t n = frame->code.size();
+  std::vector<size_t> last_use(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    last_use[i] = i;
+    frame->ForEachOperand(
+        static_cast<uint32_t>(i),
+        [&](uint32_t child, LambScalar::Mask) { last_use[child] = i; });
+  }
+  if (frame->outputs.empty()) {
+    last_use[n - 1] = n;
+  } else {
+    for (const uint32_t r : frame->outputs) last_use[r] = n;
+  }
+  uint32_t live_gpr = 0;
+  uint32_t live_vec = 0;
+  uint32_t peak_gpr = 0;
+  uint32_t peak_vec = 0;
+  uint32_t bytes = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const Inst& inst = frame->code[i];
+    if (inst.kind == Kind::kDerivedFrame) continue;
+    const bool is_vec = inst.type == ValueType::kDouble;
+    if (is_vec) {
+      peak_vec = std::max(peak_vec, ++live_vec);
+    } else {
+      peak_gpr = std::max(peak_gpr, ++live_gpr);
+    }
+    if (inst.kind == Kind::kInput || LambScalar::IsLiteralLeaf(inst.kind)) {
+      bytes += 8;
+    } else if (inst.kind == Kind::kCallBuiltin) {
+      const bool inl = frame->IsInlineBuiltin(i);
+      bytes += inl ? 48 : 96;
+      if (!inl) cost.heavy = true;
+    } else if (inst.kind == Kind::kBinary &&
+               (inst.op == BinaryOperation::kDivide ||
+                inst.op == BinaryOperation::kModulo ||
+                LambScalar::IsLike(inst.op))) {
+      bytes += 64;
+      cost.heavy = true;
+    } else if (inst.kind == Kind::kInSet || inst.type == ValueType::kNumeric ||
+               LambScalar::SliceInput(inst.type)) {
+      bytes += 64;
+      cost.heavy = true;
+    } else {
+      bytes += 16;
+    }
+    for (size_t k = 0; k <= i; ++k) {
+      if (last_use[k] != i || frame->code[k].kind == Kind::kDerivedFrame)
+        continue;
+      if (frame->code[k].type == ValueType::kDouble)
+        --live_vec;
+      else
+        --live_gpr;
+    }
+  }
+  if (n >= 12) cost.heavy = true;
+  cost.gprs = peak_gpr;
+  cost.vecs = peak_vec;
+  cost.icache_bytes = bytes;
+  return cost;
+}
+
+}  // namespace
+
+void PlanStageRegions(StageProgram& stage,
+                      std::span<const LambScalar* const> frames,
+                      const StagePlanOptions& options) {
+  if (stage.rof_planned || !stage.Valid()) return;
+  const size_t n = stage.ops.size();
+
+  auto hint_at = [&](size_t idx) -> StageOpPlanHint {
+    return idx < options.op_hints.size() ? options.op_hints[idx]
+                                         : StageOpPlanHint{};
+  };
+  auto frame_at = [&](const StageProgram::Op& op) -> const LambScalar* {
+    if (op.kind != StageProgram::OpKind::kFilter &&
+        op.kind != StageProgram::OpKind::kProject)
+      return nullptr;
+    return op.scalar_id < frames.size() ? frames[op.scalar_id] : nullptr;
+  };
+
+  std::vector<FrameCost> costs(n);
+  for (size_t i = 0; i < n; ++i) {
+    const StageProgram::Op& op = stage.ops[i];
+    costs[i] = EstimateFrameCost(frame_at(op), options.guards, op.regime);
+    const StageOpPlanHint h = hint_at(i);
+    costs[i].gprs += h.extra_live_gprs;
+    costs[i].vecs += h.extra_live_vecs;
+    costs[i].icache_bytes += h.extra_icache_bytes;
+    costs[i].heavy = costs[i].heavy || h.heavy_compute;
+    costs[i].external = costs[i].external || h.has_irreversible_state;
+  }
+
+  const bool can_sink_stage = stage.CanSinkErrors();
+  std::vector<StageProgram::KernelRegion> regions;
+  uint32_t reg_begin = 0;
+  StageProgram::CutReason reg_entry = StageProgram::CutReason::kNone;
+  bool reg_has_compute = false;
+  bool reg_may_error = false;
+  bool reg_uses_k5b = false;
+  bool prev_was_filter = false;
+  size_t reg_state_bytes = 0;
+  size_t prev_filter_cols = 0;
+  uint32_t reg_gprs = 0;
+  uint32_t reg_vecs = 0;
+  uint32_t reg_icache = 0;
+
+  auto flush_region = [&](uint32_t end) {
+    TileSizingOptions t_opts;
+    t_opts.bytes_per_row = options.bytes_per_row;
+    t_opts.state_bytes = reg_state_bytes;
+    t_opts.l2_per_core_bytes = options.l2_per_core_bytes;
+    t_opts.dop = options.dop;
+    t_opts.grant_bytes = options.grant_bytes;
+    t_opts.has_k5b_window = reg_uses_k5b;
+    t_opts.allow_wide_tiles = options.allow_wide_tiles;
+    regions.push_back(StageProgram::KernelRegion{
+        .op_begin = reg_begin,
+        .op_end = end,
+        .domain_in = stage.ops[reg_begin].domain_in,
+        .domain_out = stage.ops[end - 1].domain_out,
+        .tile_rows = ComputeCacheAwareTileRows(t_opts),
+        .entry_cut = reg_entry,
+        .uses_k5b_window = reg_uses_k5b,
+    });
+  };
+
+  for (size_t i = 0; i < n; ++i) {
+    const StageProgram::Op& op = stage.ops[i];
+    const StageOpPlanHint h = hint_at(i);
+    const FrameCost& c = costs[i];
+    const bool is_compute = op.kind == StageProgram::OpKind::kFilter ||
+                            op.kind == StageProgram::OpKind::kProject;
+
+    // Never emit scan-only leading regions or split off the trailing barrier.
+    if (reg_has_compute && is_compute) {
+      using enum StageProgram::CutReason;
+      StageProgram::CutReason cut = kNone;
+      const DomainKind out_kind = stage.domains[op.domain_out].kind;
+      // Cut 1: SIMD sequential -> random-access state exceeding L2 per core.
+      if (h.random_state_bytes > options.l2_per_core_bytes) {
+        cut = kRandomAccess;
+      }
+      // Cut 2: sharp selectivity drop (0.02 <= sigma < 0.25) with heavy or
+      // wide downstream work. Ultra-low sigma (< 0.02) stays fused for L10
+      // Word64 skip.
+      if (cut == kNone && prev_was_filter &&
+          options.filter_selectivity.has_value()) {
+        const double sigma = options.filter_selectivity->value;
+        if (std::isfinite(sigma) &&
+            sigma >= StagePlanOptions::kSelectivityCutLow &&
+            sigma < StagePlanOptions::kSelectivityCutHigh) {
+          bool downstream_heavy = c.heavy;
+          size_t extra_cols = h.extra_input_cols;
+          if (stage.input_cols.size() > prev_filter_cols) {
+            extra_cols = std::max(extra_cols,
+                                  stage.input_cols.size() - prev_filter_cols);
+          }
+          for (size_t j = i; j < n; ++j) {
+            if (stage.ops[j].kind != StageProgram::OpKind::kProject) continue;
+            downstream_heavy = downstream_heavy || costs[j].heavy;
+            if (costs[j].input_cols > prev_filter_cols) {
+              extra_cols =
+                  std::max(extra_cols, costs[j].input_cols - prev_filter_cols);
+            }
+          }
+          if (downstream_heavy || extra_cols >= 2) cut = kSelectivityDrop;
+        }
+      }
+      // Cut 3: 1:N expansion / non-scalar domain transition.
+      if (cut == kNone && (h.expands_rows || !CanFuseScalarDomain(out_kind))) {
+        cut = kExpand;
+      }
+      // Cut 4: external/arena call or irreversible sink after a may-error op,
+      // or a non-sinkable barrier crossing into a projection.
+      if (cut == kNone && reg_may_error &&
+          (c.external ||
+           (!can_sink_stage && op.kind == StageProgram::OpKind::kProject))) {
+        cut = kExternalOrBarrier;
+      }
+      // Cut 5: register or instruction-cache pressure.
+      if (cut == kNone &&
+          (reg_gprs + c.gprs > options.max_live_gprs ||
+           reg_vecs + c.vecs > options.max_live_vecs ||
+           reg_icache + c.icache_bytes > options.max_icache_bytes)) {
+        cut = kRegisterOrIcachePressure;
+      }
+      // Cut 6: Wave D L11 hit/miss split hook.
+      if (cut == kNone && h.splits_hit_miss) {
+        cut = kHitMiss;
+      }
+
+      if (cut != kNone) {
+        flush_region(static_cast<uint32_t>(i));
+        reg_begin = static_cast<uint32_t>(i);
+        reg_entry = cut;
+        reg_has_compute = false;
+        reg_may_error = false;
+        reg_uses_k5b = false;
+        prev_was_filter = false;
+        reg_state_bytes = 0;
+        prev_filter_cols = 0;
+        reg_gprs = 0;
+        reg_vecs = 0;
+        reg_icache = 0;
+      }
+    }
+
+    if (is_compute) {
+      reg_has_compute = true;
+      reg_may_error = reg_may_error || c.may_error;
+      reg_uses_k5b = reg_uses_k5b || h.uses_k5b_window;
+      reg_state_bytes += h.random_state_bytes;
+      reg_gprs += c.gprs;
+      reg_vecs += c.vecs;
+      reg_icache += c.icache_bytes;
+      prev_was_filter = op.kind == StageProgram::OpKind::kFilter;
+      if (prev_was_filter) prev_filter_cols = c.input_cols;
+    }
+  }
+  flush_region(static_cast<uint32_t>(n));
+  stage.regions = std::move(regions);
+  stage.rof_planned = true;
+}
+
+bool CanFuseStageEdge(const FusionNodeDesc& producer,
+                      const FusionNodeDesc& consumer) noexcept {
+  return producer.scalar_eligible && consumer.scalar_eligible &&
+         CanFuseScalarDomain(producer.domain_kind) &&
+         CanFuseScalarDomain(consumer.domain_kind) && !producer.shared_cte &&
+         !consumer.shared_cte && !producer.has_regions &&
+         !consumer.has_regions && producer.user_count == 1 &&
+         consumer.covers_input;
+}
+
+std::vector<FusionSpan> PlanMaximalFusion(
+    std::span<const FusionNodeDesc> nodes) {
+  const size_t n = nodes.size();
+  std::vector<uint32_t> span_begin(n, FusionNodeDesc::kNoProducer);
+  std::vector<uint32_t> span_len(n, 0);
+  std::vector<uint8_t> extended(n, 0);
+
+  for (size_t i = 0; i < n; ++i) {
+    if (!nodes[i].scalar_eligible || !CanFuseScalarDomain(nodes[i].domain_kind))
+      continue;
+    const uint32_t p = nodes[i].producer;
+    if (p < i && CanFuseStageEdge(nodes[p], nodes[i])) {
+      span_begin[i] =
+          span_begin[p] != FusionNodeDesc::kNoProducer ? span_begin[p] : p;
+      span_len[i] = span_len[p] + 1U;
+      extended[p] = 1;
+    } else {
+      span_begin[i] = static_cast<uint32_t>(i);
+      span_len[i] = 1;
+    }
+  }
+
+  std::vector<FusionSpan> spans;
+  for (size_t i = 0; i < n; ++i) {
+    if (extended[i] == 0 && span_len[i] >= 2) {
+      spans.push_back(
+          FusionSpan{span_begin[i], static_cast<uint32_t>(i), span_len[i]});
+    }
+  }
+  return spans;
 }
 
 }  // namespace tinylamb
