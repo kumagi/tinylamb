@@ -35,12 +35,14 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/lamb_facts.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/statement.hpp"
+#include "expression/tile_builtin.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
 #include "index/index_schema.hpp"
@@ -17037,6 +17039,510 @@ TEST(HighProgramTest, R2ElidesExactConstantsAndPreservesOuterAndSpecialTypes) {
   EXPECT_EQ(out[0][2], Value::DateFromDays(10));
   EXPECT_EQ(out[0][3], Value::TimeFromNanos(5));
   EXPECT_TRUE(std::signbit(out[0][4].value.double_value));
+}
+
+TEST(HighProgramTest,
+     ResidualCallTileEmissionCoversCategoriesAndValidatesContract) {
+  const Schema schema(
+      "t",
+      {Column("x", ValueType::kInt64), Column("s", ValueType::kVarChar),
+       Column("d", ValueType::kDate), Column("origin", ValueType::kDate),
+       Column("ts", ValueType::kTimestamp), Column("j", ValueType::kVarChar),
+       Column("a", ValueType::kArray), Column("pat", ValueType::kVarChar)});
+  const auto x = ColumnValueExp("t.x");
+  const auto s = ColumnValueExp("t.s");
+  const auto d = ColumnValueExp("t.d");
+  const auto origin = ColumnValueExp("t.origin");
+  const auto ts = ColumnValueExp("t.ts");
+  const auto j = ColumnValueExp("t.j");
+  const auto a = ColumnValueExp("t.a");
+  const auto pat = ColumnValueExp("t.pat");
+  const std::vector<NamedExpression> columns{
+      {"sha", FunctionCallExp("sha256", {s})},
+      {"u64", FunctionCallExp("bit_cast_to_uint64", {x})},
+      {"col_ci",
+       FunctionCallExp("collate", {s, ConstantValueExp(Value("und:ci"))})},
+      {"pi_v", FunctionCallExp("pi", {})},
+      {"um", FunctionCallExp("unix_micros", {ts})},
+      {"d_add",
+       FunctionCallExp("date_add",
+                       {d, std::make_shared<IntervalExpression>(3, "day")})},
+      {"d_add_raw",
+       FunctionCallExp("date_add", {d, std::make_shared<IntervalExpression>(
+                                           0, "day", "3")})},
+      {"d_bucket",
+       FunctionCallExp(
+           "date_bucket",
+           {d, std::make_shared<IntervalExpression>(7, "day"), origin})},
+      {"wk_mon", FunctionCallExp("extract_week(monday)", {d})},
+      {"pj", FunctionCallExp("parse_json", {s})},
+      {"j_ext", FunctionCallExp("json_extract_scalar",
+                                {j, ConstantValueExp(Value("$.a"))})},
+      {"alen", FunctionCallExp("array_length", {a})},
+      {"acat", FunctionCallExp("array_concat", {a, a})},
+      {"re_all", FunctionCallExp("regexp_extract_all", {s, pat})},
+      {"rv", FunctionCallExp("rand", {})},
+      {"ev", FunctionCallExp("error", {s})},
+  };
+  const auto input_plan =
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{});
+  const auto proj_plan = std::make_shared<ProjectionPlan>(input_plan, columns);
+
+  auto high = ImportHigh(proj_plan);
+
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto code = high.Instructions();
+  ASSERT_EQ(code.size(), 2U);
+  const auto stage = code[1].ProjectionStage();
+  ASSERT_TRUE(stage);
+  EXPECT_TRUE(stage->items.empty());
+  EXPECT_FALSE(stage->HasFusedFilter());
+  ASSERT_EQ(stage->tile_calls.size(), columns.size());
+  EXPECT_TRUE(stage->stage_program.Valid());
+  EXPECT_TRUE(stage->stage_program.ValidFor(nullptr, {}));
+  EXPECT_FALSE(stage->stage_program.CanSinkErrors());
+  EXPECT_FALSE(stage->stage_program.regions.empty());
+
+  const auto explain = high.Explain();
+  EXPECT_NE(explain.find("call_tile=16"), std::string::npos);
+  EXPECT_NE(explain.find("barrier=per_lane"), std::string::npos);
+  EXPECT_EQ(explain.find("guard=flat_"), std::string::npos);
+
+  EXPECT_EQ(stage->tile_calls[0].id, ScalarFunctionId::kSha256);
+  EXPECT_EQ(stage->tile_calls[0].arity, 1U);
+  EXPECT_EQ(stage->tile_calls[0].inputs, (std::vector<size_t>{1}));
+
+  EXPECT_EQ(stage->tile_calls[3].id, ScalarFunctionId::kPi);
+  EXPECT_EQ(stage->tile_calls[3].arity, 0U);
+  EXPECT_TRUE(stage->tile_calls[3].inputs.empty());
+
+  EXPECT_EQ(stage->tile_calls[5].id, ScalarFunctionId::kDateAdd);
+  EXPECT_EQ(stage->tile_calls[5].arity, 1U);
+  EXPECT_TRUE(stage->tile_calls[5].const_interval);
+  EXPECT_FALSE(stage->tile_calls[5].has_interval_raw_amount);
+  EXPECT_EQ(stage->tile_calls[5].interval_unit, "day");
+  EXPECT_EQ(stage->tile_calls[5].interval_amount, 3);
+
+  EXPECT_EQ(stage->tile_calls[6].id, ScalarFunctionId::kDateAdd);
+  EXPECT_TRUE(stage->tile_calls[6].const_interval);
+  EXPECT_TRUE(stage->tile_calls[6].has_interval_raw_amount);
+  EXPECT_EQ(stage->tile_calls[6].interval_raw_amount, "3");
+
+  EXPECT_EQ(stage->tile_calls[7].id, ScalarFunctionId::kDateBucket);
+  EXPECT_EQ(stage->tile_calls[7].arity, 2U);
+  EXPECT_EQ(stage->tile_calls[7].inputs, (std::vector<size_t>{2, 3}));
+
+  EXPECT_EQ(stage->tile_calls[8].id, ScalarFunctionId::kExtractWeekWithParam);
+  EXPECT_EQ(stage->tile_calls[8].function_name, "extract_week(monday)");
+  EXPECT_EQ(stage->tile_calls[8].arity, 1U);
+
+  EXPECT_EQ(stage->tile_calls[12].id, ScalarFunctionId::kArrayConcat);
+  EXPECT_EQ(stage->tile_calls[12].arity, 2U);
+  EXPECT_EQ(stage->tile_calls[12].inputs, (std::vector<size_t>{6}));
+
+  EXPECT_EQ(stage->tile_calls[14].id, ScalarFunctionId::kRand);
+  EXPECT_EQ(stage->tile_calls[14].arity, 0U);
+  EXPECT_EQ(stage->tile_calls[15].id, ScalarFunctionId::kError);
+  EXPECT_EQ(stage->tile_calls[15].arity, 1U);
+
+  const auto filter_plan = std::make_shared<SelectionPlan>(
+      input_plan,
+      BinaryExpressionExp(x, BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0}))),
+      input_plan->GetStats());
+  const auto mixed_plan = std::make_shared<ProjectionPlan>(
+      filter_plan,
+      std::vector<NamedExpression>{
+          {"x1", BinaryExpressionExp(x, BinaryOperation::kAdd,
+                                     ConstantValueExp(Value(int64_t{1})))},
+          {"pj", FunctionCallExp("parse_json", {s})}});
+  auto mixed = ImportHigh(mixed_plan);
+  ASSERT_SUCCESS(mixed.GetStatus());
+  const auto mcode = mixed.Instructions();
+  const auto mstage = mcode.back().ProjectionStage();
+  ASSERT_TRUE(mstage);
+  ASSERT_EQ(mstage->items.size(), 1U);
+  ASSERT_EQ(mstage->tile_calls.size(), 1U);
+  EXPECT_FALSE(mstage->HasFusedFilter());
+  EXPECT_FALSE(mstage->stage_program.CanSinkErrors());
+  const LambScalar* projs[] = {&mstage->items[0].program};
+  EXPECT_TRUE(mstage->stage_program.ValidFor(nullptr, projs));
+
+  HighProgram::Tail bad_barrier(mcode.begin(), mcode.end());
+  auto post_loop = std::make_shared<LambProjectionStage>(*mstage);
+  post_loop->stage_program.ops.back().aux =
+      static_cast<uint32_t>(StageProgram::BarrierMode::kPostLoop);
+  bad_barrier.back().Stage()->attrs = post_loop;
+  EXPECT_FALSE(VerifyLamb(bad_barrier, mixed.Output()).ok());
+
+  HighProgram::Tail bad_id(mcode.begin(), mcode.end());
+  auto wrong_tile = std::make_shared<LambProjectionStage>(*mstage);
+  for (auto& op : wrong_tile->stage_program.ops) {
+    if (op.kind == StageProgram::OpKind::kCallTile) {
+      op.scalar_id = static_cast<uint32_t>(ScalarFunctionId::kMd5);
+    }
+  }
+  bad_id.back().Stage()->attrs = wrong_tile;
+  EXPECT_FALSE(VerifyLamb(bad_id, mixed.Output()).ok());
+
+  HighProgram::Tail bad_desc(mcode.begin(), mcode.end());
+  auto dropped = std::make_shared<LambProjectionStage>(*mstage);
+  dropped->tile_calls.pop_back();
+  bad_desc.back().Stage()->attrs = dropped;
+  EXPECT_FALSE(VerifyLamb(bad_desc, mixed.Output()).ok());
+}
+
+TEST(HighProgramTest,
+     ResidualCallTileRejectsControlStructBetweenNestedAndDynamicArgs) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("s", ValueType::kVarChar),
+            Column("d", ValueType::kDate)});
+  const auto x = ColumnValueExp("t.x");
+  const auto s = ColumnValueExp("t.s");
+  const auto d = ColumnValueExp("t.d");
+  const auto one = ConstantValueExp(Value(int64_t{1}));
+
+  for (const char* name : {"coalesce", "if", "iferror", "ifnull", "iserror",
+                           "nullif", "nulliferror"}) {
+    EXPECT_FALSE(LambProjectionStage::MatchTileCall(
+        0, FunctionCallExp(name, {x}), schema))
+        << name;
+  }
+  EXPECT_FALSE(LambProjectionStage::MatchTileCall(
+      0, FunctionCallExp("__row_struct", {ConstantValueExp(Value("r"))}),
+      schema));
+  EXPECT_FALSE(LambProjectionStage::MatchTileCall(
+      0, FunctionCallExp("__between", {x, one, one}), schema));
+  EXPECT_FALSE(LambProjectionStage::MatchTileCall(
+      0, FunctionCallExp("parse_json", {FunctionCallExp("concat", {s, s})}),
+      schema));
+  EXPECT_FALSE(LambProjectionStage::MatchTileCall(
+      0, FunctionCallExp("date_add", {d, x}), schema));
+  EXPECT_FALSE(LambProjectionStage::MatchTileCall(
+      0,
+      FunctionCallExp("error",
+                      {std::make_shared<ParameterSlot>(0, Value("boom"))}),
+      schema));
+}
+
+TEST(HighProgramTest, ResidualCallTileSpecsMatchAstAndRespectMaskErrorsAndE2E) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("s", ValueType::kVarChar),
+            Column("d", ValueType::kDate), Column("origin", ValueType::kDate),
+            Column("a", ValueType::kArray)});
+  const auto x = ColumnValueExp("t.x");
+  const auto s = ColumnValueExp("t.s");
+  const auto d = ColumnValueExp("t.d");
+  const auto origin = ColumnValueExp("t.origin");
+  const auto a = ColumnValueExp("t.a");
+  const std::vector<NamedExpression> columns{
+      {"d_add",
+       FunctionCallExp("date_add",
+                       {d, std::make_shared<IntervalExpression>(3, "day")})},
+      {"d_bucket",
+       FunctionCallExp(
+           "date_bucket",
+           {d, std::make_shared<IntervalExpression>(7, "day"), origin})},
+      {"wk_mon", FunctionCallExp("extract_week(monday)", {d})},
+      {"sha", FunctionCallExp("sha256", {s})},
+      {"u64", FunctionCallExp("bit_cast_to_uint64", {x})},
+      {"pj", FunctionCallExp("parse_json", {s})},
+      {"alen", FunctionCallExp("array_length", {a})},
+      {"ev", FunctionCallExp("error", {s})},
+      {"rv", FunctionCallExp("rand", {})},
+  };
+  const auto plan = std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{}), columns);
+
+  auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->tile_calls.size(), columns.size());
+
+  auto spec_from = [](const LambTileCall& tc) {
+    TileBuiltinSpec spec{};
+    if (!tc.function_name.empty()) {
+      spec.function_name = tc.function_name.c_str();
+    }
+    if (!tc.interval_unit.empty()) {
+      spec.interval_unit = tc.interval_unit.c_str();
+      if (tc.has_interval_raw_amount) {
+        spec.interval_raw_amount = tc.interval_raw_amount.c_str();
+      } else if (tc.const_interval) {
+        spec.interval_amount = tc.interval_amount;
+        spec.flags = kTileSpecConstInterval;
+      }
+    }
+    return spec;
+  };
+
+  LambStageArena arena;
+  const uint64_t active = 0b101ULL;  // rows 0 and 2 active, row 1 inactive.
+
+  // DATE_ADD (const interval) + trailing bits scrubbed.
+  {
+    const auto& tc = stage->tile_calls[0];
+    const TileBuiltinSpec spec = spec_from(tc);
+    std::array<int64_t, 3> days{20'000, 20'001, 20'002};
+    uint64_t in_null = 0b100ULL;
+    TileColView dv{.data = days.data(),
+                   .null_bitmap = &in_null,
+                   .type = ValueType::kDate,
+                   .encoding = TileColEncoding::kInt64};
+    std::array<int64_t, 3> out_days{-1, -1, -1};
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_days.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kDate,
+                   .encoding = TileColEncoding::kInt64};
+    Status first_err = Status::kSuccess;
+
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(tc.id, &spec, &dv, tc.arity,
+                                              &active, 3, &out, &err, &arena,
+                                              nullptr, &first_err),
+              kTileBuiltinOk);
+
+    EXPECT_TRUE(first_err.ok());
+    EXPECT_EQ(err, 0U);
+    EXPECT_EQ(out_null,
+              0b110ULL);  // inactive row 1 + NULL row 2; bits>=3 zero.
+    auto ast = columns[0].expression->TryEvaluate(
+        Row({Value(0), Value(""), Value::DateFromDays(days[0]), Value(),
+             Value()}),
+        schema);
+    ASSERT_TRUE(ast.HasValue());
+    EXPECT_EQ(out_days[0], ast.Value().AsDateDays());
+  }
+
+  // Lazy malformed const-interval never fails when active_mask == 0.
+  {
+    const auto& tc = stage->tile_calls[0];
+    TileBuiltinSpec bad_spec = spec_from(tc);
+    bad_spec.interval_raw_amount = "not-a-number";
+    int64_t day = 20'000;
+    TileColView dv{.data = &day,
+                   .type = ValueType::kDate,
+                   .encoding = TileColEncoding::kInt64};
+    int64_t out_day = 0;
+    uint64_t zero_active = 0;
+    uint64_t out_null = 0;
+    uint64_t err = 0;
+    TileColOut out{.data = &out_day,
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kDate,
+                   .encoding = TileColEncoding::kInt64};
+
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(tc.id, &bad_spec, &dv, tc.arity,
+                                              &zero_active, 1, &out, &err,
+                                              &arena, nullptr, nullptr),
+              kTileBuiltinOk);
+    EXPECT_EQ(err, 0U);
+    EXPECT_EQ(out_null, 1U);
+  }
+
+  // EXTRACT_WEEK(MONDAY) and DATE_BUCKET(d, INTERVAL 7 DAY, origin) match AST.
+  {
+    const auto& b_tc = stage->tile_calls[1];
+    const TileBuiltinSpec b_spec = spec_from(b_tc);
+    int64_t day = 20'010;
+    int64_t orig = 19'723;
+    std::array<TileColView, 2> b_args{
+        TileColView{.data = &day,
+                    .type = ValueType::kDate,
+                    .encoding = TileColEncoding::kInt64},
+        TileColView{.data = &orig,
+                    .type = ValueType::kDate,
+                    .encoding = TileColEncoding::kInt64},
+    };
+    int64_t b_out_val = 0;
+    uint64_t out_null = 0, err = 0;
+    TileColOut b_out{.data = &b_out_val,
+                     .null_bitmap = &out_null,
+                     .type = ValueType::kDate,
+                     .encoding = TileColEncoding::kInt64};
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(b_tc.id, &b_spec, b_args.data(),
+                                              b_tc.arity, nullptr, 1, &b_out,
+                                              &err, &arena, nullptr, nullptr),
+              kTileBuiltinOk);
+    auto b_ast = columns[1].expression->TryEvaluate(
+        Row({Value(0), Value(""), Value::DateFromDays(day),
+             Value::DateFromDays(orig), Value()}),
+        schema);
+    ASSERT_TRUE(b_ast.HasValue());
+    EXPECT_EQ(b_out_val, b_ast.Value().AsDateDays());
+
+    const auto& w_tc = stage->tile_calls[2];
+    const TileBuiltinSpec w_spec = spec_from(w_tc);
+    int64_t w_out_val = 0;
+    TileColOut w_out{.data = &w_out_val,
+                     .null_bitmap = &out_null,
+                     .type = ValueType::kInt64,
+                     .encoding = TileColEncoding::kInt64};
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(w_tc.id, &w_spec, &b_args[0],
+                                              w_tc.arity, nullptr, 1, &w_out,
+                                              &err, &arena, nullptr, nullptr),
+              kTileBuiltinOk);
+    auto w_ast = columns[2].expression->TryEvaluate(
+        Row({Value(0), Value(""), Value::DateFromDays(day),
+             Value::DateFromDays(orig), Value()}),
+        schema);
+    ASSERT_TRUE(w_ast.HasValue());
+    EXPECT_EQ(w_out_val, w_ast.Value().value.int_value);
+  }
+
+  // ERROR(msg) records row errors in err_mask/first_error and skips inactive
+  // lanes; RAND() skips inactive lanes; PARSE_JSON/BIT_CAST/SHA256/ARRAY_LENGTH
+  // match AST and output flags.
+  {
+    const auto& ev_tc = stage->tile_calls[7];
+    std::array<StringSlice, 2> msgs{StringSlice::MakeInline("row0_boom"),
+                                    StringSlice::MakeInline("row1_boom")};
+    TileColView mv{.data = msgs.data(),
+                   .type = ValueType::kVarChar,
+                   .encoding = TileColEncoding::kStringSlice};
+    std::array<StringSlice, 2> e_res{};
+    uint64_t out_null = 0, err = 0;
+    uint64_t only_row1 = 0b10ULL;
+    TileColOut e_out{.data = e_res.data(),
+                     .null_bitmap = &out_null,
+                     .type = ValueType::kVarChar,
+                     .encoding = TileColEncoding::kStringSlice};
+    Status first_err = Status::kSuccess;
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(
+                  ev_tc.id, nullptr, &mv, ev_tc.arity, &only_row1, 2, &e_out,
+                  &err, &arena, nullptr, &first_err),
+              kTileBuiltinOk);
+    EXPECT_FALSE(first_err.ok());
+    EXPECT_NE(first_err.GetMessage().find("row1_boom"), std::string::npos);
+    EXPECT_EQ(err, 0b10ULL);
+    EXPECT_EQ(out_null, 0b11ULL);
+
+    const auto& rv_tc = stage->tile_calls[8];
+    double r_val = -1.0;
+    uint64_t zero_active = 0;
+    TileColOut r_out{.data = &r_val,
+                     .null_bitmap = &out_null,
+                     .type = ValueType::kDouble,
+                     .encoding = TileColEncoding::kDouble};
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(
+                  rv_tc.id, nullptr, nullptr, rv_tc.arity, &zero_active, 1,
+                  &r_out, &err, &arena, nullptr, nullptr),
+              kTileBuiltinOk);
+    EXPECT_EQ(err, 0U);
+    EXPECT_EQ(out_null, 1U);
+
+    const auto& sha_tc = stage->tile_calls[3];
+    StringSlice hello = StringSlice::MakeInline("hello");
+    TileColView hv{.data = &hello,
+                   .type = ValueType::kVarChar,
+                   .encoding = TileColEncoding::kStringSlice};
+    StringSlice sha_val{};
+    TileColOut sha_out{.data = &sha_val,
+                       .null_bitmap = &out_null,
+                       .type = ValueType::kBytes,
+                       .encoding = TileColEncoding::kStringSlice};
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(
+                  sha_tc.id, nullptr, &hv, sha_tc.arity, nullptr, 1, &sha_out,
+                  &err, &arena, nullptr, nullptr),
+              kTileBuiltinOk);
+    auto sha_ast = ExecuteFunction("sha256", {Value("hello")});
+    ASSERT_TRUE(sha_ast.HasValue());
+    EXPECT_EQ(sha_val.View(),
+              std::string_view(sha_ast.Value().value.varchar_value));
+
+    const auto& u64_tc = stage->tile_calls[4];
+    int64_t neg = -42;
+    TileColView nv{.data = &neg,
+                   .type = ValueType::kInt64,
+                   .encoding = TileColEncoding::kInt64};
+    int64_t u_val = 0;
+    TileColOut u_out{.data = &u_val,
+                     .null_bitmap = &out_null,
+                     .type = ValueType::kInt64,
+                     .encoding = TileColEncoding::kInt64,
+                     .flags = kTileColFlagUnsigned};
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(u64_tc.id, nullptr, &nv,
+                                              u64_tc.arity, nullptr, 1, &u_out,
+                                              &err, &arena, nullptr, nullptr),
+              kTileBuiltinOk);
+    EXPECT_EQ(u_val, -42);
+
+    const auto& pj_tc = stage->tile_calls[5];
+    StringSlice jtxt = StringSlice::MakeInline("{\"a\":1}");
+    TileColView jv{.data = &jtxt,
+                   .type = ValueType::kVarChar,
+                   .encoding = TileColEncoding::kStringSlice};
+    StringSlice pj_val{};
+    TileColOut pj_out{.data = &pj_val,
+                      .null_bitmap = &out_null,
+                      .type = ValueType::kVarChar,
+                      .encoding = TileColEncoding::kStringSlice,
+                      .flags = kTileColFlagJson};
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(pj_tc.id, nullptr, &jv,
+                                              pj_tc.arity, nullptr, 1, &pj_out,
+                                              &err, &arena, nullptr, nullptr),
+              kTileBuiltinOk);
+    EXPECT_EQ(pj_val.View(), "{\"a\":1}");
+
+    const auto& al_tc = stage->tile_calls[6];
+    Value arr = Value::Array(
+        {Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})}, "INT64");
+    TileColView av{.data = &arr,
+                   .type = ValueType::kArray,
+                   .encoding = TileColEncoding::kValue};
+    int64_t al_val = -1;
+    TileColOut al_out{.data = &al_val,
+                      .null_bitmap = &out_null,
+                      .type = ValueType::kInt64,
+                      .encoding = TileColEncoding::kInt64};
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(al_tc.id, nullptr, &av,
+                                              al_tc.arity, nullptr, 1, &al_out,
+                                              &err, &arena, nullptr, nullptr),
+              kTileBuiltinOk);
+    EXPECT_EQ(al_val, 3);
+  }
+
+  // End-to-end PipelineLowering::LowerHigh + PipelineExecutor executes residual
+  // kCallTile projections cleanly via ProjectOp fallback.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create("high_kcalltile_" + RandomString()));
+    auto ctx = db->BeginReadOnlyContext();
+    const Schema e2e_schema("e", {Column("x", ValueType::kInt64),
+                                  Column("s", ValueType::kVarChar)});
+    auto values = std::make_shared<ValuesPlan>(
+        e2e_schema, std::vector<Row>{Row({Value(int64_t{-1}), Value("hi")})});
+    auto e2e_plan = std::make_shared<ProjectionPlan>(
+        values, std::vector<NamedExpression>{
+                    {"x1", BinaryExpressionExp(
+                               ColumnValueExp("e.x"), BinaryOperation::kAdd,
+                               ConstantValueExp(Value(int64_t{2})))},
+                    {"u64", FunctionCallExp("bit_cast_to_uint64",
+                                            {ColumnValueExp("e.x")})}});
+    auto e2e_high = ImportHigh(e2e_plan);
+    ASSERT_SUCCESS(e2e_high.GetStatus());
+    const auto e2e_stage = e2e_high.Instructions().back().ProjectionStage();
+    ASSERT_TRUE(e2e_stage);
+    EXPECT_EQ(e2e_stage->items.size(), 1U);
+    EXPECT_EQ(e2e_stage->tile_calls.size(), 1U);
+
+    HighQuery query{std::move(e2e_high), {}, {}};
+    PipelineGraph graph;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    std::vector<Row> out;
+    while (exec.NextBatch(&batch)) {
+      for (size_t r = 0; r < batch.Size(); ++r) out.push_back(batch.RowAt(r));
+    }
+    ASSERT_SUCCESS(exec.GetStatus());
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0][0], Value(int64_t{1}));
+    EXPECT_EQ(out[0][1].value.int_value, -1);
+    EXPECT_TRUE(out[0][1].IsUnsigned());
+  }
 }
 }  // namespace
 }  // namespace tinylamb

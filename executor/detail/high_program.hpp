@@ -202,6 +202,23 @@ struct LambDecimalKernelCache {
       decimals, [](const auto& d) { return d.layout != DecimalLayout::kNone; });
 }
 
+// Compact IR descriptor for a residual ScalarFunctionId call supported by
+// TileBuiltinRegistry (outside LambScalar::BuiltinResult) that emits a
+// StageProgram::OpKind::kCallTile op on the owning LambProjectionStage.
+struct LambTileCall {
+  size_t output{};
+  ScalarFunctionId id{ScalarFunctionId::kUnknown};
+  uint32_t arity{};  // Tile ABI arg count (excl. const IntervalExpression).
+  std::vector<size_t> inputs{};  // Deduplicated physical input column slots.
+  std::string function_name{};   // Exact SQL spelling for kNeedsFunctionName.
+  std::string interval_unit{};   // Lowercased unit for kNeedsIntervalArg.
+  std::string interval_raw_amount{};  // Raw literal parsed lazily when set.
+  int64_t interval_amount{0};  // Signed amount when const & no raw literal.
+  bool has_interval_raw_amount{false};
+  bool const_interval{false};  // Sets kTileSpecConstInterval.
+  bool operator==(const LambTileCall&) const = default;
+};
+
 struct LambProjectionStage {
   // Parameter values belong to the execution frame, never the shared stage.
   struct Item {
@@ -242,6 +259,9 @@ struct LambProjectionStage {
   [[nodiscard]] static std::optional<Bound> Merge(
       std::span<const Bound* const> items, bool share_equal_literals = true);
   std::vector<Item> items;
+  // Residual TileBuiltinRegistry-supported calls (outside LambScalar::
+  // BuiltinResult) emitted as StageProgram::OpKind::kCallTile ops.
+  std::vector<LambTileCall> tile_calls{};
   // A shared DAG has one item. Each explicit root targets a separate
   // logical output, interleaved with any direct passthrough columns.
   std::vector<size_t> result_slots;
@@ -272,6 +292,12 @@ struct LambProjectionStage {
                                    const Expression& expression,
                                    const Schema& schema,
                                    LambLiteralFrame* bound = nullptr);
+  // Matches a residual FunctionCallExpression supported by TileBuiltinRegistry
+  // whose arguments map directly to TileColView inputs (or a constant
+  // IntervalExpression folded into TileBuiltinSpec).
+  static std::optional<LambTileCall> MatchTileCall(std::optional<size_t> output,
+                                                   const Expression& expression,
+                                                   const Schema& schema);
 };
 
 // Appends one DecimalInput per input slot (stage.program.num_inputs) from the

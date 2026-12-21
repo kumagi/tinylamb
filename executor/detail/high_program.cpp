@@ -33,11 +33,13 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/int64_bound.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/statement.hpp"
+#include "expression/tile_builtin.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/table.hpp"
 #include "type/row_block_codec.hpp"
@@ -71,11 +73,32 @@ StageProgram LambProjectionStage::BuildStageProgram(
     programs.push_back(&it.program);
     add_cols(it.inputs);
   }
+  for (const auto& tc : tile_calls) add_cols(tc.inputs);
   std::vector<size_t> out_slots;
   out_slots.reserve(OutputCount());
   for (size_t i = 0; i < OutputCount(); ++i) out_slots.push_back(OutputSlot(i));
-  return StageProgram::Build(filter ? &filter->program : nullptr, programs,
-                             in_cols, out_slots, passthrough);
+  StageProgram sp =
+      StageProgram::Build(filter ? &filter->program : nullptr, programs,
+                          in_cols, out_slots, passthrough);
+  if (!tile_calls.empty() && !sp.ops.empty() &&
+      sp.ops.back().kind == StageProgram::OpKind::kErrorBarrier) {
+    const uint32_t domain = sp.ops.back().domain_in;
+    auto barrier = sp.ops.back();
+    barrier.aux = static_cast<uint32_t>(StageProgram::BarrierMode::kPerLane);
+    sp.ops.pop_back();
+    for (const auto& tc : tile_calls) {
+      sp.ops.push_back(StageProgram::Op{
+          .kind = StageProgram::OpKind::kCallTile,
+          .regime = ErrorRegime::kStrict,
+          .domain_in = domain,
+          .domain_out = domain,
+          .scalar_id = static_cast<uint32_t>(tc.id),
+          .aux = tc.arity,
+      });
+    }
+    sp.ops.push_back(barrier);
+  }
+  return sp;
 }
 
 namespace {
@@ -1165,6 +1188,84 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   return merged;
 }
 
+std::optional<LambTileCall> LambProjectionStage::MatchTileCall(
+    std::optional<size_t> output, const Expression& expression,
+    const Schema& schema) {
+  if (!expression || expression->Type() != TypeTag::kFunctionCallExp)
+    return std::nullopt;
+  const auto& call = expression->AsFunctionCallExpression();
+  const ScalarFunctionId id = call.FuncId();
+  const TileBuiltinInfo info = DescribeTileBuiltin(id);
+  if (info.kind == TileBuiltinKind::kUnsupported ||
+      info.kind == TileBuiltinKind::kDedicatedControl ||
+      info.kind == TileBuiltinKind::kNeedsRowSchema || info.short_circuits_rhs)
+    return std::nullopt;
+
+  const auto& args = call.Args();
+  LambTileCall tc;
+  tc.output = output.value_or(0);
+  tc.id = id;
+  auto add_input = [&](size_t col) {
+    if (std::ranges::find(tc.inputs, col) == tc.inputs.end())
+      tc.inputs.push_back(col);
+  };
+  auto accept_arg = [&](const Expression& arg) -> bool {
+    if (!arg || ContainsParameterSlot(arg)) return false;
+    if (arg->Type() == TypeTag::kColumnValue) {
+      const auto slot = high_detail::ResolveColumnExprOffset(schema, arg);
+      if (!slot || *slot >= schema.ColumnCount()) return false;
+      add_input(*slot);
+      return true;
+    }
+    return arg->Type() == TypeTag::kConstantValue ||
+           arg->Type() == TypeTag::kIntervalExp;
+  };
+
+  if (info.kind == TileBuiltinKind::kNeedsFunctionName) {
+    if (call.FuncName().empty() ||
+        LookupScalarFunctionId(AsciiToLower(call.FuncName())) != id ||
+        args.size() > UINT8_MAX)
+      return std::nullopt;
+    for (size_t i = 0; i < args.size(); ++i) {
+      if (i >= 1 && IsRawDatePartTokenArg(id, i, args[i])) return std::nullopt;
+      if (!accept_arg(args[i])) return std::nullopt;
+    }
+    tc.function_name = call.FuncName();
+    tc.arity = static_cast<uint32_t>(args.size());
+    return tc;
+  }
+
+  if (info.kind == TileBuiltinKind::kNeedsIntervalArg) {
+    const bool is_bucket = id == ScalarFunctionId::kDateBucket ||
+                           id == ScalarFunctionId::kDatetimeBucket ||
+                           id == ScalarFunctionId::kTimestampBucket;
+    if (args.size() < 2 || args.size() > (is_bucket ? 3U : 2U) || !args[1] ||
+        args[1]->Type() != TypeTag::kIntervalExp)
+      return std::nullopt;
+    const auto& iv = args[1]->AsIntervalExpression();
+    if (iv.Unit().empty() || !accept_arg(args[0])) return std::nullopt;
+    if (args.size() == 3 && !accept_arg(args[2])) return std::nullopt;
+    tc.const_interval = true;
+    tc.interval_unit = iv.Unit();
+    if (!iv.RawAmount().empty()) {
+      tc.has_interval_raw_amount = true;
+      tc.interval_raw_amount = iv.RawAmount();
+    } else {
+      tc.interval_amount = iv.Amount();
+    }
+    tc.arity = static_cast<uint32_t>(args.size() - 1U);
+    return tc;
+  }
+
+  if (args.size() > UINT8_MAX) return std::nullopt;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (i >= 1 && IsRawDatePartTokenArg(id, i, args[i])) return std::nullopt;
+    if (!accept_arg(args[i])) return std::nullopt;
+  }
+  tc.arity = static_cast<uint32_t>(args.size());
+  return tc;
+}
+
 namespace {
 LambProjectionStage MatchProjection(std::span<const NamedExpression> columns,
                                     const Schema& schema,
@@ -1177,10 +1278,13 @@ LambProjectionStage MatchProjection(std::span<const NamedExpression> columns,
     const auto& expr = columns[i].expression;
     if (expr && expr->Type() == TypeTag::kColumnValue) continue;
     LambLiteralFrame frame;
-    if (auto item = LambProjectionStage::Match(i, expr, schema, &frame))
+    if (auto item = LambProjectionStage::Match(i, expr, schema, &frame)) {
       bindings.push_back({std::move(*item), std::move(frame), {}});
-    else
+    } else {
       complete = false;
+      if (auto tc = LambProjectionStage::MatchTileCall(i, expr, schema))
+        stage.tile_calls.push_back(std::move(*tc));
+    }
   }
   if (complete && bindings.size() > 1) {
     std::vector<const LambProjectionStage::Bound*> maps;
@@ -1196,7 +1300,8 @@ LambProjectionStage MatchProjection(std::span<const NamedExpression> columns,
   }
   for (auto& binding : bindings)
     stage.items.push_back(std::move(binding.stage));
-  if (!stage.items.empty()) stage.stage_program = stage.BuildStageProgram();
+  if (!stage.items.empty() || !stage.tile_calls.empty())
+    stage.stage_program = stage.BuildStageProgram();
   return stage;
 }
 
@@ -1204,6 +1309,7 @@ LambProjectionStage MatchProjection(std::span<const NamedExpression> columns,
 // be gathered from its logical selection without evaluating more SQL.
 bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
                       const Schema& input) {
+  if (!stage.tile_calls.empty()) return false;
   size_t item = 0;
   const auto& required = map.inputs.front().required;
   for (size_t i = 0; i < map.columns.size(); ++i) {
@@ -1556,6 +1662,13 @@ size_t HighQuery::EstimatedBytes() const noexcept {
     if (auto map = n.ProjectionStage()) {
       add(1, sizeof(LambProjectionStage));
       add(map->items.capacity(), sizeof(LambProjectionStage::Item));
+      add(map->tile_calls.capacity(), sizeof(LambTileCall));
+      for (const auto& tc : map->tile_calls) {
+        add(tc.inputs.capacity(), sizeof(size_t));
+        add(tc.function_name.capacity());
+        add(tc.interval_unit.capacity());
+        add(tc.interval_raw_amount.capacity());
+      }
       add(map->result_slots.capacity(), sizeof(size_t));
       for (const auto& item : map->items) account_scalar(item);
       account_stage_program(map->stage_program);
@@ -2323,10 +2436,13 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       } else {
         auto map = n.ProjectionStage();
         if (n.op != HighOp::kMap || !n.projection.empty() || !map ||
-            (map->items.empty() && !map->masked_call))
+            (map->items.empty() && map->tile_calls.empty() &&
+             !map->masked_call))
           return invalid("invalid projection stage");
-        if (map->masked_call && (!map->items.empty() || map->HasFusedFilter() ||
-                                 map->masked_call != n.MatchMaskedCall(input)))
+        if (map->masked_call &&
+            (!map->items.empty() || !map->tile_calls.empty() ||
+             map->HasFusedFilter() ||
+             map->masked_call != n.MatchMaskedCall(input)))
           return invalid("invalid masked call");
         const bool fused_filter = map->HasFusedFilter();
         if (fused_filter) {
@@ -2338,9 +2454,10 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         }
         const auto expected = MatchProjection(n.columns, input, &n);
         if (map->items != expected.items ||
-            map->result_slots != expected.result_slots)
+            map->result_slots != expected.result_slots ||
+            map->tile_calls != expected.tile_calls)
           return invalid("projection stage does not match output");
-        if (!map->items.empty()) {
+        if (!map->items.empty() || !map->tile_calls.empty()) {
           std::vector<const LambScalar*> projs;
           projs.reserve(map->items.size());
           for (const auto& item : map->items) projs.push_back(&item.program);
@@ -2350,10 +2467,38 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
                                               : nullptr;
           if (!map->stage_program.ValidFor(fp, projs))
             return invalid("invalid projection stage program");
+          if (!map->tile_calls.empty()) {
+            if (map->stage_program.CanSinkErrors())
+              return invalid("tile call stage must use per-lane barrier");
+            std::vector<std::pair<uint32_t, uint32_t>> want_tiles;
+            auto append_frame_tiles = [&](const LambScalar& frame) {
+              for (size_t k = 0; k < frame.code.size(); ++k) {
+                const auto& inst = frame.code[k];
+                if (inst.kind == LambScalar::Kind::kCallBuiltin &&
+                    !frame.IsInlineBuiltin(k) &&
+                    SupportsTileBuiltin(inst.builtin))
+                  want_tiles.emplace_back(static_cast<uint32_t>(inst.builtin),
+                                          inst.arity);
+              }
+            };
+            if (fp) append_frame_tiles(*fp);
+            for (const auto* proj : projs) append_frame_tiles(*proj);
+            for (const auto& tc : map->tile_calls)
+              want_tiles.emplace_back(static_cast<uint32_t>(tc.id), tc.arity);
+            std::vector<std::pair<uint32_t, uint32_t>> got_tiles;
+            for (const auto& op : map->stage_program.ops)
+              if (op.kind == StageProgram::OpKind::kCallTile)
+                got_tiles.emplace_back(op.scalar_id, op.aux);
+            if (got_tiles != want_tiles)
+              return invalid("projection stage kCallTile ops do not match");
+          }
         }
         for (const auto& item : map->items)
           if (!std::ranges::all_of(item.inputs, reads))
             return invalid("projection input is not live");
+        for (const auto& tc : map->tile_calls)
+          if (!std::ranges::all_of(tc.inputs, reads))
+            return invalid("tile call input is not live");
       }
     }
     if (n.live.size() != n.schema.ColumnCount())
@@ -4313,7 +4458,7 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
       if (prior) node.attrs = std::monostate{};
       const auto& schema = nodes_[node.inputs.front().producer].schema;
       auto projection = MatchProjection(node.columns, schema, &node);
-      if (!projection.items.empty()) {
+      if (!projection.items.empty() || !projection.tile_calls.empty()) {
         auto stage =
             std::make_shared<LambProjectionStage>(std::move(projection));
         const size_t src = node.inputs.front().producer;
@@ -5761,10 +5906,11 @@ LambStage::Project LambOp::RebindProjection(
   const auto stage = ProjectionStage();
   if (!stage || retained.empty()) return stage;
   auto bound = MatchProjection(retained, input);
-  if (bound.items.empty()) return {};
+  if (bound.items.empty() && bound.tile_calls.empty()) return {};
   if (stage->HasFusedFilter()) {
     if (bound.items == stage->items &&
-        bound.result_slots == stage->result_slots) {
+        bound.result_slots == stage->result_slots &&
+        bound.tile_calls == stage->tile_calls) {
       bound.stage_program = stage->stage_program;
     } else {
       bound.stage_program = bound.BuildStageProgram();
