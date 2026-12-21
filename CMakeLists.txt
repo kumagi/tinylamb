@@ -1206,6 +1206,13 @@ if(BUILD_TESTING)
              "TINYLAMB_OOC_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/ooc_regressions"
              "TINYLAMB_EXPR_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/expr_regressions"
              "TINYLAMB_EXPR_FUZZ_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/expression/testdata/expression_fuzzer_regressions")
+        # gtest_discover_tests forwards PROPERTIES as a single ';'-joined list
+        # and GoogleTestAddTests.cmake expands ${arg_TEST_PROPERTIES} unquoted,
+        # so unescaped ';' splits ENVIRONMENT into bogus property key/value
+        # pairs (and an even-length list such as TSan's 10 entries misaligns
+        # TIMEOUT). Escape ';' once so ENVIRONMENT stays a single list-valued
+        # property in both POST_BUILD and PRE_TEST discovery modes.
+        string(REPLACE ";" "\\;" _env "${_env}")
         set(${out_var} "${_env}" PARENT_SCOPE)
     endfunction()
 
