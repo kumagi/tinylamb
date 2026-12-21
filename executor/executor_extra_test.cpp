@@ -67,6 +67,7 @@
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "transaction/transaction.hpp"
@@ -2131,6 +2132,128 @@ TEST(ExecNativeTemporalTest, ForeignKeyScansLookupJoinAndDml) {
                  /*enforce_primary_key=*/true);
   (void)drain(upd_dup);
   EXPECT_NE(upd_dup.GetStatus(), Status::kSuccess);
+}
+
+TEST(PipelineLoweringR7dTest,
+     GroupByLimitWiresOutputLimitAndPreservesOverflow) {
+  const std::string name = "r7d_lower_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
+    for (int64_t r = 0; r < 5; ++r) {
+      for (int64_t k = 0; k < 10; ++k) {
+        ASSERT_SUCCESS(tbl.Insert(w.txn_, Row({Value(k), Value(k * 100 + r)}))
+                           .GetStatus());
+      }
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  const Schema ov_schema(
+      "ov", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, ov_schema));
+    for (int64_t k = 0; k < 9; ++k) {
+      ASSERT_SUCCESS(tbl.Insert(w.txn_, Row({Value(k), Value(k)})).GetStatus());
+    }
+    ASSERT_SUCCESS(
+        tbl.Insert(w.txn_, Row({Value(int64_t{9}),
+                                Value(std::numeric_limits<int64_t>::max())}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl.Insert(w.txn_, Row({Value(int64_t{9}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(reader, "t"));
+  ASSIGN_OR_ASSERT_FAIL(Table, ov_tbl, db->GetTable(reader, "ov"));
+
+  auto scan = std::make_shared<FullScanPlan>(tbl, TableStatistics(schema));
+  AggregatePayload payload;
+  payload.group_keys.emplace_back("k", ColumnValueExp("k"));
+  payload.aggregates.emplace_back(
+      "cnt", AggregateExpressionExp(AggregationType::kCount, Expression()));
+  payload.aggregates.emplace_back(
+      "mn", AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("v")));
+  payload.aggregates.emplace_back(
+      "mx", AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("v")));
+  auto agg = std::make_shared<AggregationPlan>(scan, std::move(payload),
+                                               AggregationStrategy::kHash);
+  auto lim = std::make_shared<LimitPlan>(agg, /*limit=*/3, /*offset=*/0);
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(lim, reader, {}));
+  bool found_agg_sink = false;
+  for (const auto& st : graph.stages) {
+    if (dynamic_cast<const OocGroupAggSink*>(st.sink.get()) != nullptr) {
+      found_agg_sink = true;
+    }
+  }
+  EXPECT_TRUE(found_agg_sink);
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(lim, reader, {}));
+  std::vector<Row> rows;
+  Row row;
+  while (exec->Next(&row, nullptr)) {
+    rows.push_back(row);
+    row = Row();
+  }
+  ASSERT_SUCCESS(exec->GetStatus());
+  ASSERT_EQ(rows.size(), 3U);
+  for (const Row& r : rows) {
+    const int64_t k = r[0].value.int_value;
+    EXPECT_GE(k, 0);
+    EXPECT_LT(k, 10);
+    EXPECT_EQ(r[1].value.int_value, 5);
+    EXPECT_EQ(r[2].value.int_value, k * 100);
+    EXPECT_EQ(r[3].value.int_value, k * 100 + 4);
+  }
+
+  auto ov_scan =
+      std::make_shared<FullScanPlan>(ov_tbl, TableStatistics(ov_schema));
+  AggregatePayload ov_payload;
+  ov_payload.group_keys.emplace_back("k", ColumnValueExp("k"));
+  ov_payload.aggregates.emplace_back(
+      "s", AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
+  auto ov_agg = std::make_shared<AggregationPlan>(
+      ov_scan, std::move(ov_payload), AggregationStrategy::kHash);
+  auto ov_lim = std::make_shared<LimitPlan>(ov_agg, /*limit=*/3, /*offset=*/0);
+  ASSIGN_OR_ASSERT_FAIL(Executor, ov_exec,
+                        PipelineLowering::LowerToExecutor(ov_lim, reader, {}));
+  while (ov_exec->Next(&row, nullptr)) {
+    row = Row();
+  }
+  EXPECT_NE(ov_exec->GetStatus(), Status::kSuccess);
+
+  auto hv_scan = std::make_shared<FullScanPlan>(tbl, TableStatistics(schema));
+  AggregatePayload hv_payload;
+  hv_payload.group_keys.emplace_back("k", ColumnValueExp("k"));
+  hv_payload.aggregates.emplace_back(
+      "cnt", AggregateExpressionExp(AggregationType::kCount, Expression()));
+  hv_payload.having =
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{5})));
+  auto hv_agg = std::make_shared<AggregationPlan>(
+      hv_scan, std::move(hv_payload), AggregationStrategy::kHash);
+  auto hv_lim = std::make_shared<LimitPlan>(hv_agg, /*limit=*/3, /*offset=*/0);
+  ASSIGN_OR_ASSERT_FAIL(Executor, hv_exec,
+                        PipelineLowering::LowerToExecutor(hv_lim, reader, {}));
+  std::vector<Row> hv_rows;
+  while (hv_exec->Next(&row, nullptr)) {
+    hv_rows.push_back(row);
+    row = Row();
+  }
+  ASSERT_SUCCESS(hv_exec->GetStatus());
+  ASSERT_EQ(hv_rows.size(), 3U);
+  for (const Row& r : hv_rows) {
+    EXPECT_GT(r[0].value.int_value, 5);
+    EXPECT_EQ(r[1].value.int_value, 5);
+  }
+  ASSERT_SUCCESS(reader.Abort());
 }
 
 }  // namespace tinylamb

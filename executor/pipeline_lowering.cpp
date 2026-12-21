@@ -1806,7 +1806,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
             ptss != nullptr && ptss->TablePtr() != nullptr &&
             ptss->TablePtr()->SearchIndexCount() > 0 &&
-            !EnvOff("TINYLAMB_DISABLE_SEARCH_INDEX")) {
+            !platform::EnvTruthy("TINYLAMB_DISABLE_SEARCH_INDEX")) {
           const Table& tbl = *ptss->TablePtr();
           const Schema& filter_sc = out->schema;
           const auto& proj = ptss->ProjectionSlots();
@@ -2067,6 +2067,28 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   if (kind == HighOp::kSlice) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     const auto slice = ins.Bounds();
+    if (slice.offset == 0 && slice.limit.has_value() &&
+        out->operators.empty() && !graph->state_plan && !ins.inputs.empty()) {
+      const auto prod = ins.inputs.front().producer;
+      size_t readers = 0;
+      for (const auto& op : lower.high.Instructions()) {
+        for (const auto& in : op.inputs) {
+          if (in.producer == prod) ++readers;
+        }
+      }
+      if (readers == 1) {
+        if (const auto* deferred =
+                Dyn<const DeferredPipelineSource>(out->source.get());
+            deferred != nullptr && deferred->UpstreamStageId().has_value() &&
+            *deferred->UpstreamStageId() < graph->stages.size()) {
+          if (auto* agg = Dyn<OocGroupAggSink>(
+                  graph->stages[*deferred->UpstreamStageId()].sink.get());
+              agg != nullptr) {
+            agg->SetOutputLimit(*slice.limit);
+          }
+        }
+      }
+    }
     out->operators.push_back(MakeState<LimitOp>(
         graph, slice.limit.value_or(0), slice.offset, slice.limit.has_value()));
     out->scan_origin.reset();
