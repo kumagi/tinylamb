@@ -32,6 +32,7 @@
 #include "expression/in_expression.hpp"
 #include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
+#include "expression/stage_opt.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
@@ -1903,6 +1904,10 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
     LambProjectionStage::Bound bound, const ParallelTableScanSource& scan)
     : cold(std::move(bound)) {
   const auto& item = cold.stage;
+  stage_program = StageProgram::Build(&item.program, {}, item.inputs);
+  const LambScalar* frame = &item.program;
+  PlanStageRegions(stage_program,
+                   std::span<const LambScalar* const>(&frame, 1));
   if (!JitInt64Kernels::Available()) return;
   // The planner can already have installed these same peeks. Require an
   // exact match against those derived from the worker predicate, including
@@ -2952,9 +2957,13 @@ Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
   }
   if (const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_)) {
     if (chunk.HasNamedLayout(output_schema_)) {
+      const StageProgram* sp = predicate->stage_program.ops.empty()
+                                   ? nullptr
+                                   : &predicate->stage_program;
       const auto selected =
           SelectStageRows(ctx, chunk, output_schema_, predicate->cold,
-                          predicate->flat, predicate->threshold, w->filter_sel);
+                          predicate->flat, predicate->threshold, w->filter_sel,
+                          /*require_names=*/true, sp);
       RETURN_IF_FAIL(ctx->CheckCancelled());
       if (!selected.HasValue() &&
           BatchExpression::MustAbort(selected.GetStatus()))
@@ -4910,6 +4919,34 @@ namespace {
   return any != 0;
 }
 
+[[nodiscard]] std::optional<Estimate<double>> FilterSelectivityEstimate(
+    const std::optional<FilterOp::Estimate>& est) noexcept {
+  if (!est || !est->input || !est->output || *est->input == 0) {
+    return std::nullopt;
+  }
+  const double ratio =
+      static_cast<double>(*est->output) / static_cast<double>(*est->input);
+  return Estimate<double>(std::clamp(ratio, 0.0, 1.0));
+}
+
+[[nodiscard]] StageProgram BuildPlannedStage(
+    const LambScalar* filter, std::span<const LambScalar* const> projections,
+    std::span<const size_t> in_cols = {},
+    std::span<const size_t> out_slots = {},
+    std::span<const StageProgram::Passthrough> passthrough = {},
+    std::optional<Estimate<double>> filter_selectivity = std::nullopt) {
+  StageProgram sp =
+      StageProgram::Build(filter, projections, in_cols, out_slots, passthrough);
+  std::vector<const LambScalar*> frames;
+  frames.reserve((filter ? 1U : 0U) + projections.size());
+  if (filter) frames.push_back(filter);
+  frames.insert(frames.end(), projections.begin(), projections.end());
+  StagePlanOptions opts;
+  opts.filter_selectivity = filter_selectivity;
+  PlanStageRegions(sp, frames, opts);
+  return sp;
+}
+
 }  // namespace
 
 // The ABI stores one word per lane. Write directly into the destination
@@ -6140,8 +6177,9 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       filter->fused_lookup_decimals_ = flat_decimals;
       if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
         auto cached = bind([&](const auto& programs, const auto& columns) {
-          const auto fused_sp =
-              StageProgram::Build(&stage->stage.program, programs);
+          const auto fused_sp = BuildPlannedStage(
+              &stage->stage.program, programs, {}, {}, {},
+              FilterSelectivityEstimate(filter->compiled_->estimate));
           return JitInt64Kernels::LookupStage(programs, &stage->stage.program,
                                               columns, decimal_frames,
                                               &fused_sp);
@@ -6240,8 +6278,9 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   auto compile = [&] {
     return bind([&](const auto& programs, const auto& columns) {
       if (stage) {
-        const auto fused_sp =
-            StageProgram::Build(&stage->stage.program, programs);
+        const auto fused_sp = BuildPlannedStage(
+            &stage->stage.program, programs, {}, {}, {},
+            FilterSelectivityEstimate(filter->compiled_->estimate));
         return JitInt64Kernels::CompileStage(programs, &stage->stage.program,
                                              columns, decimal_frames,
                                              &fused_sp);
@@ -6728,6 +6767,14 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         }
         compiled->stage_program =
             StageProgram::Build(nullptr, projs, in_cols, out_slots, pass);
+        if (stage && !stage->filter_origin &&
+            stage->stage_program.rof_planned &&
+            compiled->stage_program == stage->stage_program) {
+          compiled->stage_program.regions = stage->stage_program.regions;
+          compiled->stage_program.rof_planned = true;
+        } else {
+          PlanStageRegions(compiled->stage_program, projs);
+        }
       }
       if (!compiled->wide)
         for (auto& output : outputs)

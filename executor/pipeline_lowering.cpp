@@ -50,6 +50,7 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/scan_access.hpp"
+#include "expression/stage_opt.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -1789,19 +1790,103 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
               LambFilterStage::Match(ins.predicate, out->schema).has_value();
           auto filter = relational_detail::CompileScanFilter(
               conjuncts, out->schema, nullptr, /*compile_residual=*/!scalar);
-          relational_detail::WorkerScanFilterPrograms programs;
-          if (!scalar)
-            programs =
-                relational_detail::CompileWorkerFilter(filter, out->schema);
-          if (scalar || programs.complete) {
-            ConfigureState(
-                *graph,
-                std::static_pointer_cast<ParallelTableScanSource>(out->source),
-                [conjuncts = std::move(conjuncts), filter = std::move(filter),
-                 programs = std::move(programs)](auto& scan) {
-                  scan.SetRowFilter(conjuncts, filter, programs);
-                });
-            enforced = true;
+          auto has_residual =
+              [](const relational_detail::CompiledScanFilter& f) {
+                return !f.residual.empty() ||
+                       rg::any_of(f.disjunctive_branches, [](const auto& b) {
+                         return !b.residual.empty();
+                       });
+              };
+          const bool consumer_fuses_filter = [&]() {
+            if (!ins.FilterStage().has_value()) return false;
+            const LambOp* unique_user = nullptr;
+            size_t user_edges = 0;
+            for (size_t ui = id + 1; ui < code.size(); ++ui) {
+              for (const auto& edge : code[ui].inputs) {
+                if (edge.producer == id) {
+                  unique_user = &code[ui];
+                  ++user_edges;
+                }
+              }
+            }
+            if (user_edges != 1 || !unique_user ||
+                unique_user->op != HighOp::kMap) {
+              return false;
+            }
+            const auto proj_stage = unique_user->ProjectionStage();
+            if (!proj_stage || proj_stage->items.empty() ||
+                proj_stage->filter_origin != ins.origin) {
+              return false;
+            }
+            const FusionNodeDesc prod_desc{
+                .domain_kind = DomainKind::kSubset,
+                .producer = FusionNodeDesc::kNoProducer,
+                .user_count = 1U,
+                .scalar_eligible = true,
+                .shared_cte = ins.shared_cte != 0,
+                .has_regions = !ins.regions.empty(),
+                .covers_input = true,
+            };
+            const FusionNodeDesc cons_desc{
+                .domain_kind = DomainKind::kSubset,
+                .producer = 0U,
+                .user_count = 1U,
+                .scalar_eligible = true,
+                .shared_cte = unique_user->shared_cte != 0,
+                .has_regions = !unique_user->regions.empty(),
+                .covers_input = true,
+            };
+            return CanFuseStageEdge(prod_desc, cons_desc);
+          }();
+          if (consumer_fuses_filter && has_residual(filter)) {
+            // Keep simple conjuncts on the scan for ZoneMap/peek/block
+            // pruning while leaving the full filter for FilterOp+ProjectOp
+            // fusion via TrySelectProject.
+            if (conjuncts.size() > 1) {
+              vector<Expression> simple_conjuncts;
+              for (const auto& c : conjuncts) {
+                const auto cf = relational_detail::CompileScanFilter(
+                    {c}, out->schema, nullptr, /*compile_residual=*/false);
+                if (has_residual(cf)) break;
+                simple_conjuncts.push_back(c);
+              }
+              if (!simple_conjuncts.empty()) {
+                auto simple_filter = relational_detail::CompileScanFilter(
+                    simple_conjuncts, out->schema, nullptr,
+                    /*compile_residual=*/false);
+                auto simple_programs = relational_detail::CompileWorkerFilter(
+                    simple_filter, out->schema);
+                if (!has_residual(simple_filter) && simple_programs.complete) {
+                  ConfigureState(
+                      *graph,
+                      std::static_pointer_cast<ParallelTableScanSource>(
+                          out->source),
+                      [simple_conjuncts = std::move(simple_conjuncts),
+                       simple_filter = std::move(simple_filter),
+                       simple_programs =
+                           std::move(simple_programs)](auto& scan) {
+                        scan.SetRowFilter(simple_conjuncts, simple_filter,
+                                          simple_programs);
+                      });
+                }
+              }
+            }
+          } else {
+            relational_detail::WorkerScanFilterPrograms programs;
+            if (!scalar)
+              programs =
+                  relational_detail::CompileWorkerFilter(filter, out->schema);
+            if (scalar || programs.complete) {
+              ConfigureState(
+                  *graph,
+                  std::static_pointer_cast<ParallelTableScanSource>(
+                      out->source),
+                  [conjuncts = std::move(conjuncts), filter = std::move(filter),
+                   programs = std::move(programs)](auto& scan) {
+                    scan.SetRowFilter(conjuncts, filter, programs);
+                  });
+              enforced = true;
+            }
           }
         }
       }

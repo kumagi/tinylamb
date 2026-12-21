@@ -464,6 +464,7 @@ class ParallelTableScanSource final : public PipelineSource {
     ScanPredicate(LambProjectionStage::Bound bound,
                   const ParallelTableScanSource& scan);
     LambProjectionStage::Bound cold;
+    StageProgram stage_program{};
     size_t threshold{JitDefaultThresholdRows()};
     mutable LambSelectionKernel flat;
     // Input ordinals are independent of projected and physical column slots.

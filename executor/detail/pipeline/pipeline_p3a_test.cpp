@@ -5215,5 +5215,164 @@ TEST(PipelineP3aTest, UngroupedIntAggRunsSingleGroupKernel) {
   }
 }
 
+TEST(PipelineP3aTest, ScanResidualFusesWithDownstreamProjectAndKeepsSimple) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
+  const ScopedEnvVar worker("TINYLAMB_DISABLE_WORKER_SCAN_FILTER", nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scan_fuse_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  auto writer = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+  for (const auto& value : {Value(-1), Value(0), Value(), Value(4), Value(9)}) {
+    ASSERT_SUCCESS(table.Insert(writer.txn_, Row({value})).GetStatus());
+  }
+  ASSERT_SUCCESS(writer.PreCommit());
+  auto reader = db->BeginReadOnlyContext();
+  const auto stats = TableStatistics(schema).ScaleToRows(kParallelScanMinRows);
+  const auto scan = std::make_shared<FullScanPlan>(table, stats);
+  const Expression col_k = ColumnValueExp("k");
+  const Expression residual = BinaryExpressionExp(
+      FunctionCallExp("sqrt", {col_k}), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(1)));
+  const std::vector<NamedExpression> outs{
+      {"k1", BinaryExpressionExp(col_k, BinaryOperation::kAdd,
+                                 ConstantValueExp(Value(int64_t{1})))},
+      {"k2", BinaryExpressionExp(col_k, BinaryOperation::kMultiply,
+                                 ConstantValueExp(Value(int64_t{2})))}};
+
+  // Mixed simple + residual: scan retains simple predicate for pruning while
+  // FilterOp + ProjectOp stay fused and k = -1 suppresses sqrt(-1).
+  {
+    const Expression mixed = BinaryExpressionExp(
+        BinaryExpressionExp(col_k, BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{0}))),
+        BinaryOperation::kAnd, residual);
+    const auto plan = std::make_shared<ProjectionPlan>(
+        std::make_shared<SelectionPlan>(scan, mixed, stats), outs);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, reader));
+    ASSERT_FALSE(graph.stages.empty());
+    const auto& stage = graph.stages.back();
+    const auto* source =
+        dynamic_cast<const ParallelTableScanSource*>(stage.source.get());
+    ASSERT_NE(source, nullptr);
+    EXPECT_TRUE(source->HasRowFilter());
+    ASSERT_GE(stage.operators.size(), 2U);
+    const auto* fop = dynamic_cast<const FilterOp*>(stage.operators[0].get());
+    const auto* pop = dynamic_cast<const ProjectOp*>(stage.operators[1].get());
+    ASSERT_NE(fop, nullptr);
+    ASSERT_NE(pop, nullptr);
+    EXPECT_TRUE(fop->CanFuse(*pop));
+    PipelineExecutor exec(&reader, std::move(graph));
+    const auto rows = DrainExecutor(&exec);
+    ASSERT_SUCCESS(exec.GetStatus());
+    ASSERT_EQ(rows.size(), 2U);
+    int64_t sum1 = 0;
+    for (const Row& row : rows) sum1 += row[0].AsInt64();
+    EXPECT_EQ(sum1, 15);
+  }
+
+  // Reversed order (residual before simple): do not extract k >= 0 past
+  // sqrt(k) > 1. Under commutative WHERE AND semantics k = -1 is still
+  // suppressed by k >= 0; when the trailing simple predicate allows k = -1,
+  // the domain error is raised.
+  {
+    const Expression reversed = BinaryExpressionExp(
+        residual, BinaryOperation::kAnd,
+        BinaryExpressionExp(col_k, BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{0}))));
+    const auto plan = std::make_shared<ProjectionPlan>(
+        std::make_shared<SelectionPlan>(scan, reversed, stats), outs);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, reader));
+    ASSERT_FALSE(graph.stages.empty());
+    const auto& stage = graph.stages.back();
+    const auto* source =
+        dynamic_cast<const ParallelTableScanSource*>(stage.source.get());
+    ASSERT_NE(source, nullptr);
+    EXPECT_FALSE(source->HasRowFilter());
+    ASSERT_GE(stage.operators.size(), 2U);
+    const auto* fop = dynamic_cast<const FilterOp*>(stage.operators[0].get());
+    const auto* pop = dynamic_cast<const ProjectOp*>(stage.operators[1].get());
+    ASSERT_NE(fop, nullptr);
+    ASSERT_NE(pop, nullptr);
+    EXPECT_TRUE(fop->CanFuse(*pop));
+    PipelineExecutor exec(&reader, std::move(graph));
+    const auto rows = DrainExecutor(&exec);
+    ASSERT_SUCCESS(exec.GetStatus());
+    ASSERT_EQ(rows.size(), 2U);
+    int64_t sum1 = 0;
+    for (const Row& row : rows) sum1 += row[0].AsInt64();
+    EXPECT_EQ(sum1, 15);
+  }
+  {
+    const Expression unsuppressed = BinaryExpressionExp(
+        residual, BinaryOperation::kAnd,
+        BinaryExpressionExp(col_k, BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{-5}))));
+    const auto plan = std::make_shared<ProjectionPlan>(
+        std::make_shared<SelectionPlan>(scan, unsuppressed, stats), outs);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, reader));
+    ASSERT_FALSE(graph.stages.empty());
+    const auto& stage = graph.stages.back();
+    const auto* source =
+        dynamic_cast<const ParallelTableScanSource*>(stage.source.get());
+    ASSERT_NE(source, nullptr);
+    EXPECT_FALSE(source->HasRowFilter());
+    PipelineExecutor exec(&reader, std::move(graph));
+    (void)DrainExecutor(&exec);
+    EXPECT_FALSE(exec.GetStatus().ok());
+  }
+
+  // Pure residual with fusible ProjectOp: skipped from scan so FilterOp +
+  // ProjectOp fuse into one TrySelectProject stage.
+  {
+    const auto plan = std::make_shared<ProjectionPlan>(
+        std::make_shared<SelectionPlan>(scan, residual, stats), outs);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, reader));
+    ASSERT_FALSE(graph.stages.empty());
+    const auto& stage = graph.stages.back();
+    const auto* source =
+        dynamic_cast<const ParallelTableScanSource*>(stage.source.get());
+    ASSERT_NE(source, nullptr);
+    EXPECT_FALSE(source->HasRowFilter());
+    ASSERT_GE(stage.operators.size(), 2U);
+    const auto* fop = dynamic_cast<const FilterOp*>(stage.operators[0].get());
+    const auto* pop = dynamic_cast<const ProjectOp*>(stage.operators[1].get());
+    ASSERT_NE(fop, nullptr);
+    ASSERT_NE(pop, nullptr);
+    EXPECT_TRUE(fop->CanFuse(*pop));
+    // Re-run without k = -1 to confirm exact outputs.
+    ASSERT_SUCCESS(reader.Abort());
+    auto w2 = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, t2,
+        db->CreateTable(w2, Schema("t2", {Column("k", ValueType::kInt64)})));
+    for (const auto& value : {Value(0), Value(), Value(4), Value(9)}) {
+      ASSERT_SUCCESS(t2.Insert(w2.txn_, Row({value})).GetStatus());
+    }
+    ASSERT_SUCCESS(w2.PreCommit());
+    auto r2 = db->BeginReadOnlyContext();
+    const auto p2 = std::make_shared<ProjectionPlan>(
+        std::make_shared<SelectionPlan>(
+            std::make_shared<FullScanPlan>(t2, stats), residual, stats),
+        outs);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, g2, PipelineLowering::Lower(p2, r2));
+    PipelineExecutor exec(&r2, std::move(g2));
+    const auto rows = DrainExecutor(&exec);
+    ASSERT_SUCCESS(exec.GetStatus());
+    ASSERT_EQ(rows.size(), 2U);
+    int64_t sum1 = 0;
+    for (const Row& row : rows) sum1 += row[0].AsInt64();
+    EXPECT_EQ(sum1, 15);
+    ASSERT_SUCCESS(r2.Abort());
+    return;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
