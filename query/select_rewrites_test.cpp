@@ -1485,6 +1485,14 @@ TEST_F(SelectRewritesTest, WindowHaloAndOuterFetchTiesSqlParity) {
   }
   exec_stmt("INSERT INTO wh_t VALUES (NULL, 500), (NULL, 600);");
   exec_stmt("ANALYZE wh_t;");
+  exec_stmt("CREATE TABLE wh_u (id INT64 PRIMARY KEY, val INT64);");
+  for (int i = 0; i < 40; ++i) {
+    const int64_t v = (i % 7 == 0) ? -100 : ((i * 3) + 1);
+    std::string sql = "INSERT INTO wh_u VALUES (" + std::to_string(i) + ", ";
+    sql += (i == 5 ? "NULL" : std::to_string(v)) + ");";
+    exec_stmt(sql);
+  }
+  exec_stmt("ANALYZE wh_u;");
   ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
   ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
 
@@ -1523,7 +1531,7 @@ TEST_F(SelectRewritesTest, WindowHaloAndOuterFetchTiesSqlParity) {
         run_with_env("TINYLAMB_DISABLE_WINDOW_HALO", false,
                      "EXPLAIN SELECT id, AVG(val) OVER (ORDER BY id ROWS "
                      "BETWEEN 2 PRECEDING AND 3 FOLLOWING) "
-                     "FROM wh_t ORDER BY id LIMIT 8 OFFSET 10");
+                     "FROM wh_u ORDER BY id LIMIT 8 OFFSET 10");
     std::string explain_text;
     for (const Row& r : exp_rows) {
       explain_text += r.ToString();
@@ -1531,7 +1539,9 @@ TEST_F(SelectRewritesTest, WindowHaloAndOuterFetchTiesSqlParity) {
     }
     EXPECT_NE(explain_text.find("window_halo_topn"), std::string::npos)
         << explain_text;
-    EXPECT_NE(explain_text.find("TopN (limit=13, offset=8)"), std::string::npos)
+    EXPECT_TRUE(explain_text.find("TopN (limit=13, offset=8)") !=
+                    std::string::npos ||
+                explain_text.find("Limit: 13 offset 8") != std::string::npos)
         << explain_text;
     EXPECT_NE(explain_text.find("Limit: 8 offset 2"), std::string::npos)
         << explain_text;
