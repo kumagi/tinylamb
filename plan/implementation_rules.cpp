@@ -1055,7 +1055,23 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                               req, pord, req.limit_hint);
       const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
       if (!fcov) {
-        p = make_shared<SelectionPlan>(std::move(p), filter, st);
+        TableStatistics sel_st = st;
+        if (cov) {
+          const Schema& out_sc = p->GetSchema();
+          std::vector<ColumnStats> proj_cols;
+          proj_cols.reserve(out_sc.ColumnCount());
+          for (size_t i = 0; i < out_sc.ColumnCount(); ++i) {
+            const int off = sc.Offset(out_sc.GetColumn(i).Name());
+            proj_cols.push_back(
+                (off >= 0 && static_cast<size_t>(off) < st.Columns())
+                    ? st.Column(static_cast<size_t>(off))
+                    : ColumnStats(out_sc.GetColumn(i).Type()));
+          }
+          TableStatistics projected(Schema("", {}));
+          projected.Assign(st.Rows(), std::move(proj_cols));
+          sel_st = std::move(projected);
+        }
+        p = make_shared<SelectionPlan>(std::move(p), filter, sel_st);
       }
       p = fin(std::move(p), true);
       const size_t acc = p->AccessRowCount();
