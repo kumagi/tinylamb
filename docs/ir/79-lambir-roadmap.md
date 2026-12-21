@@ -84,6 +84,11 @@
 
 **W1.3 の退避後の順序**。順序を復元する OOC DISTINCT でも G3 に入力順を残す。[OrderedDistinctKeepsItsPrefixAcrossSpill](../../executor/high_ir_test.cpp) で全列の重複排除から次の DISTINCT ON に渡す接頭辞、強制退避とメモリ内の両方で 64 キーの出力順を検査する。
 
+| 順序解析の変更 | LLVM 有効・非 scale 総数（各 3 件スキップ、失敗なし） | 対象試験の成功数（有効 / 無効、無効時は別に 93 件スキップ） | SQL / 式 / OOC ファザー実行回数 |
+|---|---:|---:|---:|
+| `fc4a5d3b` 隣接 DISTINCT の導出 | 7,027 | 651 / 558 | 87 / 3,099 / 11 |
+| `5330aa29` 退避後の順序伝播 | 7,028 | 652 / 559 | 84 / 2,674 / 12 |
+
 **W1.3 の順序伝播**。R5 と集約への TopN 要求が、混合射影の直接参照を同じ規則でたどる。計算列があっても順序の接頭辞を保持し、[DISTINCT ON の実行試験](../../executor/high_ir_test.cpp) で先頭行の選択と後続行のエラーを検査する。[projected_run_head](../../lean/TinylambOpt/Execution/DistinctOnTop1.lean) でキーが連続する入力について、直前行との比較と最初の出現の同値性を示した。
 
 **W1.3 の列需要**。右ビルドの SEMI・ANTI・NULL 対応 ANTI は条件を満たせば右の比較キーだけを要求する。[ExistenceJoinBindsOnlyBuildKeysAndKeepsProbeLayout](../../executor/high_ir_test.cpp) でルートと射影下、複合キー、重複、NULL、空のビルド、残余述語による抑止を検査する。[project_build_keys](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) はキーの再束縛が正しければ三値の比較列全体が保たれることを示す。
