@@ -41,6 +41,10 @@ class BandJoinPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] bool OrderIsMeasured() const override {
+    return (left_ != nullptr && left_->OrderIsMeasured()) ||
+           (right_ != nullptr && right_->OrderIsMeasured());
+  }
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 

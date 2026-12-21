@@ -53,6 +53,12 @@ class SetOperationPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] bool OrderIsMeasured() const override {
+    return !order_keys_.empty() &&
+           std::ranges::any_of(children_, [](const Plan& c) {
+             return c != nullptr && c->OrderIsMeasured();
+           });
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     if (DependsOnSnapshotProof()) {
       return true;

@@ -178,7 +178,7 @@ bool IndexColMatches(const CN& req, const CN& prov, std::string_view rel) {
 }
 
 bool IndexKeyOrderIsSound(const Schema& sc, const Index& idx,
-                          const TableStatistics& st, const Vals& lo,
+                          const TableStatistics& /*st*/, const Vals& lo,
                           const Vals& hi, std::span<const CN> prov) {
   const auto& ks = idx.sc_.key_;
   if (prov.empty() || ks.empty()) {
@@ -198,20 +198,14 @@ bool IndexKeyOrderIsSound(const Schema& sc, const Index& idx,
   }
   const bool pinned = IndexPrefixPinned(lo, hi, kp);
   if (sc.GetColumn(ks[kp]).Type() == VT::kDouble) {
+    // Match IndexScanPlan::DoubleKeyOrderIsSound: memcomparable encoding puts
+    // NaN above every finite value, so only a pinned finite upper bound proves
+    // NaN absence without relying on revocable/stale table statistics.
     const bool fin_hi = pinned && hi.size() > kp &&
                         hi[kp].type == VT::kDouble &&
                         std::isfinite(hi[kp].value.double_value);
     if (!fin_hi) {
-      if (kp >= st.Columns() || st.Column(kp).Unmeasured()) {
-        return false;
-      }
-      const auto& col = st.Column(kp);
-      const auto& low = col.LowestValues();
-      if (col.NonNullCount() > 0 &&
-          (low.empty() || low.front().value.type != VT::kDouble ||
-           !std::isfinite(low.front().value.value.double_value))) {
-        return false;
-      }
+      return false;
     }
   }
   if (enums && IsBinVc(sc, idx, kp)) {

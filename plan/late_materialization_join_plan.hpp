@@ -68,6 +68,9 @@ class LateMaterializationJoinPlan final : public PlanBase {
   [[nodiscard]] Collation OrderCollation() const override {
     return left_->OrderCollation();
   }
+  [[nodiscard]] bool OrderIsMeasured() const override {
+    return left_ != nullptr && left_->OrderIsMeasured();
+  }
   void Dump(std::ostream& output, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 

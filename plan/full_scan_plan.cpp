@@ -78,6 +78,7 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
                            std::vector<slot_t> projection)
     : lock_rows_(base.lock_rows_),
       wait_for_write_intent_(base.wait_for_write_intent_),
+      suppress_clustered_order_(base.suppress_clustered_order_),
       table_(base.table_),
       stats_(base.stats_),
       max_rows_(base.max_rows_),
@@ -121,9 +122,9 @@ slot_t FullScanPlan::ClusteredColumn() const {
 
 bool FullScanPlan::IsOrderedBy(const Exprs& expressions,
                                const Bools& ascending) const {
-  if (!EmitsChainOrderedScan() || projection_.has_value() ||
-      expressions.size() != 1 || ascending.size() != 1 || !ascending.front() ||
-      !expressions.front() ||
+  if (suppress_clustered_order_ || !EmitsChainOrderedScan() ||
+      projection_.has_value() || expressions.size() != 1 ||
+      ascending.size() != 1 || !ascending.front() || !expressions.front() ||
       expressions.front()->Type() != TypeTag::kColumnValue) {
     return false;
   }
@@ -159,7 +160,8 @@ void FullScanPlan::Dump(std::ostream& o, int indent) const {
     }
     o << "]";
   }
-  if (const slot_t c = ClusteredColumn(); c != kNoClusteredColumn) {
+  if (ReportsClusteredOrder()) {
+    const slot_t c = ClusteredColumn();
     o << ", clustered order: " << sc.GetColumn(c).Name().name << " ASC";
   }
   o << ")";
