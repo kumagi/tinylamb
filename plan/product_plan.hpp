@@ -89,6 +89,9 @@ class ProductPlan final : public PlanBase {
   [[nodiscard]] HashJoinMode GetHashJoinMode() const { return hash_mode_; }
   void SetHashJoinMode(HashJoinMode mode) noexcept { hash_mode_ = mode; }
   [[nodiscard]] JoinKind Kind() const { return kind_; }
+  [[nodiscard]] const ColumnName& MarkColumn() const { return mark_column_; }
+  [[nodiscard]] bool MarkNullAware() const { return mark_null_aware_; }
+  void SetMarkMetadata(ColumnName mark_column, bool mark_null_aware);
   [[nodiscard]] const Plan& Left() const { return left_src_; }
   [[nodiscard]] const Plan& Right() const { return right_src_; }
   [[nodiscard]] const std::vector<ColumnName>& LeftKeys() const {
@@ -170,6 +173,8 @@ class ProductPlan final : public PlanBase {
   std::optional<size_t> unmatched_right_{};
   bool left_unique_on_keys_{false};
   bool right_unique_on_keys_{false};
+  ColumnName mark_column_{"", "__mark"};
+  bool mark_null_aware_{false};
   Schema output_schema_;
   size_t out_rows_{0};
   bool use_cross_stats_{false};

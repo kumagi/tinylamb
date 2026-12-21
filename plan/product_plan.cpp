@@ -28,17 +28,50 @@ using Bools = std::vector<bool>;
 using OptBools = std::vector<std::optional<bool>>;
 using OptSize = std::optional<size_t>;
 
-bool IsSemiOrAnti(JoinKind k) {
-  return k == JoinKind::kSemi || k == JoinKind::kAnti ||
-         k == JoinKind::kNullAwareAnti;
-}
-bool IsOuter(JoinKind k) {
-  return k == JoinKind::kLeftOuter || k == JoinKind::kRightOuter ||
-         k == JoinKind::kFullOuter;
-}
+bool IsSemiOrAnti(JoinKind k) { return IsSemiOrAntiJoinKind(k); }
+bool IsOuter(JoinKind k) { return IsOuterJoinKind(k); }
 bool ForcesRightBuild(JoinKind k, const Table* rtbl, bool no_keys) {
-  return IsSemiOrAnti(k) || k == JoinKind::kMark || k == JoinKind::kSingle ||
+  return IsSemiOrAntiJoinKind(k) || IsMarkOrSingleJoinKind(k) ||
          rtbl != nullptr || no_keys;
+}
+
+Column MakeMarkColumn(const ColumnName& mark_column, bool mark_null_aware) {
+  Column mk(mark_column.name.empty() ? ColumnName("", "__mark") : mark_column,
+            ValueType::kInt64);
+  mk.SetBool(true);
+  mk.SetNotNull(!mark_null_aware);
+  return mk;
+}
+
+Schema NullableRightSchema(const Schema& right) {
+  std::vector<Column> cols;
+  cols.reserve(right.ColumnCount());
+  for (size_t i = 0; i < right.ColumnCount(); ++i) {
+    Column c = right.GetColumn(i);
+    c.SetNotNull(false);
+    const Constraint cst = c.GetConstraint();
+    if (cst.ctype == Constraint::kNotNull ||
+        cst.ctype == Constraint::kPrimaryKey) {
+      c = c.WithConstraint(Constraint());
+    }
+    cols.push_back(std::move(c));
+  }
+  return Schema(right.Name(), std::move(cols));
+}
+
+Schema BuildJoinOutputSchema(const Schema& left, const Schema& right,
+                             JoinKind kind, const ColumnName& mark_column,
+                             bool mark_null_aware) {
+  if (IsSemiOrAntiJoinKind(kind)) {
+    return left;
+  }
+  if (kind == JoinKind::kMark) {
+    return left + Schema("", {MakeMarkColumn(mark_column, mark_null_aware)});
+  }
+  if (kind == JoinKind::kSingle) {
+    return left + NullableRightSchema(right);
+  }
+  return left + right;
 }
 using plan_detail::SatAdd;
 using plan_detail::SatMul;
@@ -358,7 +391,7 @@ TableStatistics plan_detail::JoinedStats(
   }
 
   std::vector<ColumnStats> rcols;
-  if (!semi_or_anti) {
+  if (!semi_or_anti && kind != kMark) {
     const TableStatistics r_scaled =
         right.ScaleCardinality(r_present, right_is_subset);
     rcols.reserve(r_scaled.Columns());
@@ -372,12 +405,15 @@ TableStatistics plan_detail::JoinedStats(
       }
       rcols.push_back(std::move(c));
     }
+  } else if (kind == kMark) {
+    // Emit one unmeasured INT64(bool) mark column to match the L+1 schema.
+    rcols.emplace_back(ValueType::kInt64);
   }
 
   const bool refine_left =
       kind == kInner || kind == kSemi || kind == kRightOuter;
   const bool refine_right =
-      !semi_or_anti && (kind == kInner || kind == kLeftOuter);
+      !semi_or_anti && kind != kMark && (kind == kInner || kind == kLeftOuter);
   const size_t nkeys = std::min(left_keys.size(), right_keys.size());
   for (size_t k = 0; k < nkeys && (refine_left || refine_right); ++k) {
     const int loff = ResolveColOffset(left_schema, left_keys[k]);
@@ -496,7 +532,9 @@ TableStatistics plan_detail::JoinedStats(
     }
   };
   add_null_pad(lcols, pad_l);
-  add_null_pad(rcols, pad_r);
+  if (kind != kMark) {
+    add_null_pad(rcols, pad_r);
+  }
 
   const bool out_measured =
       semi_or_anti ? left.IsMeasured()
@@ -533,6 +571,19 @@ void ProductPlan::SetJoinNotes(std::vector<bool> key_null_safe,
   stats_.reset();
 }
 
+void ProductPlan::SetMarkMetadata(ColumnName mark_column,
+                                  bool mark_null_aware) {
+  mark_column_ = std::move(mark_column);
+  mark_null_aware_ = mark_null_aware;
+  if (kind_ == JoinKind::kMark && left_src_ != nullptr) {
+    output_schema_ = BuildJoinOutputSchema(
+        left_src_->GetSchema(), right_src_ ? right_src_->GetSchema() : Schema(),
+        kind_, mark_column_, mark_null_aware_);
+    std::scoped_lock lock(stats_mu_);
+    stats_.reset();
+  }
+}
+
 void ProductPlan::ApplyJoinCardinality(size_t out_rows,
                                        std::optional<size_t> unmatched_left,
                                        std::optional<size_t> unmatched_right,
@@ -544,6 +595,9 @@ void ProductPlan::ApplyJoinCardinality(size_t out_rows,
   right_unique_on_keys_ = right_unique_on_keys;
   if (left_src_ == nullptr) {
     return;
+  }
+  if (IsMarkOrSingleJoinKind(kind_)) {
+    out_rows = std::min(out_rows, left_src_->EmitRowCount());
   }
   const bool first_ns = !key_null_safe_.empty() && key_null_safe_[0];
   if (kind_ == JoinKind::kNullAwareAnti && right_src_ != nullptr &&
@@ -684,9 +738,9 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
       right_ts_(nullptr),
       hash_mode_(hash_mode),
       kind_(kind),
-      output_schema_(IsSemiOrAnti(kind_)
-                         ? left_src_->GetSchema()
-                         : left_src_->GetSchema() + right_src_->GetSchema()) {
+      output_schema_(BuildJoinOutputSchema(left_src_->GetSchema(),
+                                           right_src_->GetSchema(), kind_,
+                                           mark_column_, mark_null_aware_)) {
   const size_t lr = left_src_->EmitRowCount();
   const size_t rr = right_src_->EmitRowCount();
   std::tie(unmatched_left_, unmatched_right_) =
@@ -823,13 +877,13 @@ ProductPlan::ProductPlan(Plan left_src, Plan right_src, JoinKind kind,
       right_ts_(nullptr),
       hash_mode_(HashJoinMode::kInMemory),
       kind_(kind),
-      output_schema_(IsSemiOrAnti(kind)
-                         ? left_src_->GetSchema()
-                         : left_src_->GetSchema() + right_src_->GetSchema()) {
+      output_schema_(BuildJoinOutputSchema(left_src_->GetSchema(),
+                                           right_src_->GetSchema(), kind_,
+                                           mark_column_, mark_null_aware_)) {
   const size_t lr = left_src_->EmitRowCount();
   const size_t rr = right_src_->EmitRowCount();
-  if (IsOuter(kind) || IsSemiOrAnti(kind) || kind == JoinKind::kMark ||
-      kind == JoinKind::kSingle || estimated_rows.has_value()) {
+  if (IsOuter(kind) || IsSemiOrAnti(kind) || IsMarkOrSingleJoinKind(kind) ||
+      estimated_rows.has_value()) {
     std::tie(unmatched_left_, unmatched_right_) =
         DefaultUnmatchedRows(kind_, lr, rr, estimated_rows);
     out_rows_ = EstimatedJoinRowCount(kind_, lr, rr, estimated_rows);
