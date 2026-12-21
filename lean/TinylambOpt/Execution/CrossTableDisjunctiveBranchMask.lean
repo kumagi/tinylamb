@@ -388,4 +388,4 @@ theorem sound : TinylambOpt.ResearchGoals.CrossTableDisjunctiveBranchMask.Goal :
 end TinylambOpt.ResearchProofs.CrossTableDisjunctiveBranchMask
 
 -- C++ references to this model or its proof.
--- executor/detail/disjunctive_join_branches.hpp
+-- (none; C++ disjunctive join branch helper removed)

@@ -108,5 +108,4 @@ end TinylambOpt.OuterOrBranches
 
 -- C++ references to this model or its proof.
 -- executor/batch_nested_loop_join.cpp
--- executor/detail/disjunctive_join_branches.hpp
 -- executor/detail/pipeline/ooc_join_cte_sources.cpp
