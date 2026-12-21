@@ -463,6 +463,10 @@ bool KeepProbeUnmatched(const Spec& s) noexcept {
 }
 
 bool KeepBuildUnmatched(const Spec& s) noexcept {
+  if (s.build_left &&
+      (s.kind == JoinKind::kSemi || s.kind == JoinKind::kAnti)) {
+    return true;
+  }
   return s.kind == JoinKind::kFullOuter ||
          s.kind ==
              (s.build_left ? JoinKind::kLeftOuter : JoinKind::kRightOuter);
@@ -550,6 +554,13 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
       break;
     }
     if (exist) {
+      if (spec.build_left &&
+          (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti)) {
+        // RightSemi / RightAnti: keep scanning the chain so every matching
+        // left build row gets marked in build_matched; emission happens in
+        // DrainUnmatchedBuildRows/Chunk.
+        continue;
+      }
       if (spec.kind == JoinKind::kSemi &&
           (!chunked_skew_mode || !TestBit(probe_matched_bits, state->gidx))) {
         if (chunked_skew_mode) {
@@ -1191,8 +1202,9 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
                         const DataChunk& out_chunk, const Slots& probe_cols,
                         bool encode) {
   const JoinKind kind = jc.spec.kind;
-  const bool build_only_outer =
-      KeepBuildUnmatched(jc.spec) && !KeepProbeUnmatched(jc.spec);
+  const bool build_only_outer = KeepBuildUnmatched(jc.spec) &&
+                                !KeepProbeUnmatched(jc.spec) &&
+                                !(jc.spec.build_left && IsExistenceJoin(kind));
   const bool is_anti =
       !jc.spec.build_left &&
       (kind == JoinKind::kAnti ||
@@ -2082,15 +2094,24 @@ Status DrainUnmatchedBuildRows(const PipelineContext* ctx,
                                const std::vector<uint8_t>& matched,
                                size_t* cursor, DataChunk* out,
                                size_t max_rows) {
+  const bool want_matched = spec.build_left && spec.kind == JoinKind::kSemi;
+  const bool emit_build_only =
+      spec.build_left &&
+      (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti);
   const size_t null_w = ProbeSchema(spec).ColumnCount();
   size_t iter = 0;
   while (out->Size() < max_rows && *cursor < rows.size()) {
     RETURN_IF_FAIL(PollCancel(ctx, iter++));
     const size_t bi = (*cursor)++;
-    if (matched[bi] == 0) {
-      AppendNullPaddedRowToChunk(
-          out, rows[bi], null_w, !spec.build_left,
-          spec.build_left ? positions[bi] : RowPosition());
+    const bool keep = want_matched ? (matched[bi] != 0) : (matched[bi] == 0);
+    if (keep) {
+      if (emit_build_only) {
+        out->Append(rows[bi], positions[bi]);
+      } else {
+        AppendNullPaddedRowToChunk(
+            out, rows[bi], null_w, !spec.build_left,
+            spec.build_left ? positions[bi] : RowPosition());
+      }
     }
   }
   return Status::kSuccess;
@@ -2110,17 +2131,28 @@ Status DrainUnmatchedBuildChunk(const PipelineContext* ctx,
   if (!JoinCtx::FitsGather(n))
     return StatusError(Sc::kTooBigData,
                        "unmatched build exceeds gather row limit");
+  const bool want_matched = spec.build_left && spec.kind == JoinKind::kSemi;
+  const bool emit_build_only =
+      spec.build_left &&
+      (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti);
   std::vector<uint32_t> unmatched_idx;
   unmatched_idx.reserve(std::min(cap, n - *cursor));
   size_t iter = 0;
   while (unmatched_idx.size() < cap && *cursor < n) {
     RETURN_IF_FAIL(PollCancel(ctx, iter++));
     const size_t bi = (*cursor)++;
-    if (matched[bi] == 0) {
+    const bool keep = want_matched ? (matched[bi] != 0) : (matched[bi] == 0);
+    if (keep) {
       unmatched_idx.push_back(static_cast<uint32_t>(bi));
     }
   }
   if (unmatched_idx.empty()) {
+    return Status::kSuccess;
+  }
+  if (emit_build_only) {
+    for (const uint32_t idx : unmatched_idx) {
+      out->Append(build_chunk.RowAt(idx), build_chunk.PositionAt(idx));
+    }
     return Status::kSuccess;
   }
   DataChunk empty_probe(ProbeSchema(spec), 0);
