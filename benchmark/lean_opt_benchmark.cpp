@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-// Comparative OFF-vs-ON benchmark spanning all 24 integrated Lean optimization
-// workloads (25 proofs) under lean/TinylambOpt/.
+// Comparative OFF-vs-ON benchmark spanning the integrated Lean optimization
+// workloads under lean/TinylambOpt/.
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -450,38 +450,6 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // 4. oob_l / oob_r (3k x 3k rows) for OuterOrBranches.
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx,
-                  "CREATE TABLE oob_l (id INT64, a INT64, b INT64);");
-        ExecOrDie(engine, ctx,
-                  "CREATE TABLE oob_r (id INT64, a INT64, b INT64);");
-        BulkInsert(engine, ctx, "oob_l", 3000, 500,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string((i * 3) + 1);
-                     sql += ',';
-                     sql += std::to_string((i * 5) + 2);
-                     sql += ')';
-                   });
-        BulkInsert(
-            engine, ctx, "oob_r", 3000, 500, [](std::string& sql, size_t i) {
-              sql += '(';
-              sql += std::to_string(i);
-              sql += ',';
-              sql +=
-                  std::to_string((i % 20 == 0) ? ((i * 3) + 1) : ((i * 3) + 2));
-              sql += ',';
-              sql +=
-                  std::to_string((i % 25 == 0) ? ((i * 5) + 2) : ((i * 5) + 4));
-              sql += ')';
-            });
-      })) {
-    return 1;
-  }
-
   // 5. wdi_tbl (30k rows) for WindowDistinctInverse (201-row sliding frame).
   if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
         ExecOrDie(engine, ctx, "CREATE TABLE wdi_tbl (id INT64, v INT64);");
@@ -778,13 +746,12 @@ int main(int argc, char** argv) {
   {
     SqlEngine engine(*db);
     for (const std::string t :
-         {"text_tbl",   "like_tbl",  "num_tbl",       "bk_tbl",
-          "oob_l",      "oob_r",     "wdi_tbl",       "halo_tbl",
-          "don_tbl",    "oft_l",     "oft_r",         "q_bench",
-          "ojc_l",      "ojc_r",     "rowin_tbl",     "wnth_tbl",
-          "wrd_tbl",    "qrs_outer", "qrs_inner",     "ds_bench_o",
-          "ds_bench_i", "sky_bench", "iv_bench_segs", "iv_bench_pts",
-          "sort2_bench"}) {
+         {"text_tbl",      "like_tbl",     "num_tbl",    "bk_tbl",
+          "wdi_tbl",       "halo_tbl",     "don_tbl",    "oft_l",
+          "oft_r",         "q_bench",      "ojc_l",      "ojc_r",
+          "rowin_tbl",     "wnth_tbl",     "wrd_tbl",    "qrs_outer",
+          "qrs_inner",     "ds_bench_o",   "ds_bench_i", "sky_bench",
+          "iv_bench_segs", "iv_bench_pts", "sort2_bench"}) {
       CompactAndAnalyze(*db, engine, t);
     }
   }
@@ -839,11 +806,6 @@ int main(int argc, char** argv) {
       {"BlockKleene", "BlockKleene.lean", "TINYLAMB_DISABLE_BLOCK_KLEENE",
        "SELECT a FROM bk_tbl WHERE (a >= 199500 AND b < 50) OR (a < 100 AND "
        "b >= 0) OR NOT (a <= 199000);",
-       true},
-      {"OuterOrBranches", "OuterOrBranches.lean",
-       "TINYLAMB_DISABLE_OUTER_OR_BRANCHES",
-       "SELECT l.id, r.id FROM oob_l l LEFT JOIN oob_r r ON l.a = r.a OR "
-       "l.b = r.b;",
        true},
       {"WindowDistinctInverse", "Research/WindowDistinctInverse.lean",
        "TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE",
