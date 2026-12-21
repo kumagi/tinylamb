@@ -4643,6 +4643,198 @@ TEST_F(SqlEngineExtraTest,
 }
 
 TEST_F(SqlEngineExtraTest,
+       CeFeedbackCombinedFilteredScanJoinCostAndInvalidationE2E) {
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0,
+         "CREATE TABLE corr_a (id INT64, a INT64, b INT64, v FLOAT64)");
+  RunSql(engine_.get(), &ctx0,
+         "CREATE TABLE corr_b (id INT64, a INT64, b INT64, v FLOAT64)");
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE corr_stale (id INT64, a INT64)");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO corr_a SELECT n, MOD(n, 100), MOD(n, 100), "
+         "CAST(MOD(n, 50) AS FLOAT64) * 0.25 "
+         "FROM UNNEST(GENERATE_ARRAY(0, 9999)) AS n");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO corr_b SELECT n, MOD(n, 100), MOD(n, 100), "
+         "CAST(MOD(n, 50) AS FLOAT64) * 0.5 "
+         "FROM UNNEST(GENERATE_ARRAY(0, 9999)) AS n");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO corr_stale SELECT n, MOD(n, 5) "
+         "FROM UNNEST(GENERATE_ARRAY(0, 9)) AS n");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+
+  auto ctx_an = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_an, "ANALYZE corr_a");
+  RunSql(engine_.get(), &ctx_an, "ANALYZE corr_b");
+  RunSql(engine_.get(), &ctx_an, "ANALYZE corr_stale");
+  ASSERT_EQ(ctx_an.PreCommit(), Status::kSuccess);
+
+  // Make corr_stale stats stale (10 analyzed -> 500 actual).
+  auto ctx_stale = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_stale,
+         "INSERT INTO corr_stale SELECT 10 + n, MOD(n, 5) "
+         "FROM UNNEST(GENERATE_ARRAY(0, 489)) AS n");
+  ASSERT_EQ(ctx_stale.PreCommit(), Status::kSuccess);
+  engine_->CeFeedback().Clear();
+
+  struct ExplainMetrics {
+    uint64_t est_rows{0};
+    double local_cost{0.0};
+    double cumulative_cost{0.0};
+    std::string raw;
+  };
+  auto parse_num = [](const std::string& text, std::string_view key) -> double {
+    const size_t pos = text.find(key);
+    EXPECT_NE(pos, std::string::npos) << "missing " << key << " in " << text;
+    if (pos == std::string::npos) {
+      return -1.0;
+    }
+    return std::stod(text.substr(pos + key.size()));
+  };
+  auto explain_json = [&](TransactionContext* ctx,
+                          const std::string& sql) -> ExplainMetrics {
+    const auto rows =
+        RunSql(engine_.get(), ctx, "EXPLAIN (FORMAT JSON) " + sql);
+    std::string text;
+    for (const Row& r : rows) {
+      text += r[0].AsStringView();
+    }
+    ExplainMetrics m;
+    const size_t ep = text.find("\"estimated_rows\":");
+    EXPECT_NE(ep, std::string::npos) << text;
+    if (ep != std::string::npos) {
+      m.est_rows = std::stoull(text.substr(ep + 17));
+    }
+    m.local_cost = parse_num(text, "\"local_cost\":");
+    m.cumulative_cost = parse_num(text, "\"cumulative_cost\":");
+    m.raw = std::move(text);
+    return m;
+  };
+  auto explain_text = [&](TransactionContext* ctx, const std::string& sql) {
+    const auto rows = RunSql(engine_.get(), ctx, sql);
+    std::string text;
+    for (const Row& r : rows) {
+      text += r[0].AsStringView();
+      text += '\n';
+    }
+    return text;
+  };
+
+  auto ctx = database_->BeginReadOnlyContext();
+  const auto check_feedback = [&](const std::string& sql,
+                                  uint64_t expected_actual,
+                                  bool expect_cost_higher) -> ExplainMetrics {
+    SCOPED_TRACE(sql);
+    const ExplainMetrics before = explain_json(&ctx, sql);
+    EXPECT_NE(before.est_rows, expected_actual) << before.raw;
+    const auto got = RunSql(engine_.get(), &ctx, sql);
+    EXPECT_EQ(got.size(), expected_actual);
+    const uint64_t hits_before = engine_->CeFeedback().HitCount();
+    const ExplainMetrics after = explain_json(&ctx, sql);
+    EXPECT_GT(engine_->CeFeedback().HitCount(), hits_before) << after.raw;
+    EXPECT_EQ(after.est_rows, expected_actual)
+        << "before=" << before.est_rows << " after=" << after.raw;
+    const std::string est_token = "est_rows=" + std::to_string(expected_actual);
+    bool found_exact_est_token = false;
+    for (size_t pos = after.raw.find(est_token); pos != std::string::npos;
+         pos = after.raw.find(est_token, pos + est_token.size())) {
+      const size_t end = pos + est_token.size();
+      if (end == after.raw.size() || after.raw[end] < '0' ||
+          after.raw[end] > '9') {
+        found_exact_est_token = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(found_exact_est_token) << est_token << "\n" << after.raw;
+    if (expect_cost_higher) {
+      EXPECT_GT(after.cumulative_cost, before.cumulative_cost)
+          << "before=" << before.raw << "\nafter=" << after.raw;
+      EXPECT_GT(after.local_cost, before.local_cost)
+          << "before=" << before.raw << "\nafter=" << after.raw;
+    } else {
+      EXPECT_LT(after.cumulative_cost, before.cumulative_cost)
+          << "before=" << before.raw << "\nafter=" << after.raw;
+      EXPECT_LT(after.local_cost, before.local_cost)
+          << "before=" << before.raw << "\nafter=" << after.raw;
+    }
+    return before;
+  };
+
+  // 1. Unfiltered stale kScan (10 -> 500).
+  (void)check_feedback("SELECT id FROM corr_stale", 500U, true);
+
+  // 2. Filtered kScan: correlated hit (~1 -> 100) and correlated zero (~1 ->
+  // 0).
+  const std::string scan_hit_sql =
+      "SELECT id FROM corr_a WHERE a = 7 AND b = 7";
+  const ExplainMetrics scan_hit_before =
+      check_feedback(scan_hit_sql, 100U, true);
+  const std::string scan_analyze =
+      explain_text(&ctx, "EXPLAIN ANALYZE " + scan_hit_sql);
+  EXPECT_NE(scan_analyze.find("Q-Error: 1.00"), std::string::npos)
+      << scan_analyze;
+  (void)check_feedback("SELECT id FROM corr_a WHERE a = 7 AND b = 8", 0U,
+                       false);
+
+  // 3. Truncated / sampled exclusions must not record or alter EXPLAIN.
+  const std::vector<std::pair<std::string, std::string>> exclusions = {
+      {"SELECT id FROM corr_a WHERE a = 11 AND b = 11",
+       "SELECT id FROM corr_a WHERE a = 11 AND b = 11 LIMIT 0"},
+      {"SELECT id FROM corr_a WHERE a = 12 AND b = 12",
+       "SELECT id FROM corr_a WHERE a = 12 AND b = 12 LIMIT 5"},
+      {"SELECT id FROM corr_a WHERE a = 13 AND b = 13",
+       "SELECT id FROM corr_a WHERE a = 13 AND b = 13 LIMIT 1000 OFFSET 90"},
+      {"SELECT id FROM corr_a WHERE a = 14 AND b = 14",
+       "SELECT id FROM corr_a TABLESAMPLE RESERVOIR(5 ROWS) "
+       "WHERE a = 14 AND b = 14"},
+  };
+  for (const auto& [probe_sql, run_sql] : exclusions) {
+    SCOPED_TRACE(run_sql);
+    const ExplainMetrics before = explain_json(&ctx, probe_sql);
+    const size_t size_before = engine_->CeFeedback().Size();
+    (void)RunSql(engine_.get(), &ctx, run_sql);
+    EXPECT_EQ(engine_->CeFeedback().Size(), size_before);
+    const uint64_t hits_before = engine_->CeFeedback().HitCount();
+    const ExplainMetrics after = explain_json(&ctx, probe_sql);
+    EXPECT_EQ(engine_->CeFeedback().HitCount(), hits_before);
+    EXPECT_EQ(after.est_rows, before.est_rows);
+  }
+
+  // 4. kJoin: aliased correlated hit, unaliased correlated hit, disjoint zero.
+  const std::string join_alias_sql =
+      "SELECT x.id FROM corr_a x JOIN corr_b y ON x.id = y.id "
+      "WHERE x.a = 7 AND x.b = 7 AND y.a = 7 AND y.b = 7";
+  const ExplainMetrics join_alias_before =
+      check_feedback(join_alias_sql, 100U, true);
+  (void)check_feedback(
+      "SELECT corr_a.id FROM corr_a JOIN corr_b ON corr_a.id = corr_b.id "
+      "WHERE corr_a.a = 9 AND corr_a.b = 9 AND corr_b.a = 9 AND corr_b.b = 9",
+      100U, true);
+  (void)check_feedback(
+      "SELECT x.id FROM corr_a x JOIN corr_b y ON x.id = y.id "
+      "WHERE x.a = 7 AND y.b = 8",
+      0U, false);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  // 5. Post-DML INSERT invalidates session CE feedback and restores estimates.
+  auto ctx_dml = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_dml,
+         "INSERT INTO corr_a VALUES (999999, 7, 7, 1.0)");
+  ASSERT_EQ(ctx_dml.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+
+  auto ctx_post = database_->BeginReadOnlyContext();
+  const uint64_t hits_post_before = engine_->CeFeedback().HitCount();
+  const ExplainMetrics scan_post = explain_json(&ctx_post, scan_hit_sql);
+  const ExplainMetrics join_post = explain_json(&ctx_post, join_alias_sql);
+  ASSERT_EQ(ctx_post.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(engine_->CeFeedback().HitCount(), hits_post_before);
+  EXPECT_EQ(scan_post.est_rows, scan_hit_before.est_rows);
+  EXPECT_EQ(join_post.est_rows, join_alias_before.est_rows);
+}
+
+TEST_F(SqlEngineExtraTest,
        CeFeedbackExcludesTruncatedSampledAggregatePartialAndExplain) {
   auto ctx0 = database_->BeginContext();
   RunSql(engine_.get(), &ctx0, "CREATE TABLE fbx_t (id INT64, v INT64)");
