@@ -4703,7 +4703,9 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
 
   auto extract_col_lit_cmp = [](const Expression& expr, ColumnName* col_out,
                                 Op* op_out, Value* val_out) -> bool {
-    if (!expr || expr->Type() != TypeTag::kBinaryExp) return false;
+    if (!expr || expr->Type() != TypeTag::kBinaryExp ||
+        ContainsParameterSlot(expr))
+      return false;
     const auto& bin = expr->AsBinaryExpression();
     const bool reversed =
         bin.Left() && bin.Left()->Type() == TypeTag::kConstantValue;
@@ -4743,7 +4745,9 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
   auto extract_len_cmp = [](const Expression& expr, const Schema& schema,
                             size_t* slot_out, uint8_t* kind_out, Op* op_out,
                             int64_t* val_out) -> bool {
-    if (!expr || expr->Type() != TypeTag::kBinaryExp) return false;
+    if (!expr || expr->Type() != TypeTag::kBinaryExp ||
+        ContainsParameterSlot(expr))
+      return false;
     const auto& bin = expr->AsBinaryExpression();
     const bool reversed =
         bin.Left() && bin.Left()->Type() == TypeTag::kConstantValue;
@@ -4909,7 +4913,8 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
           return r;
         }
         if (len_op == Op::kNotEquals) {
-          if (len_val < 0) return Rel::kImplied;
+          if (len_val < 0)
+            return null_rel == Rel::kImplied ? Rel::kImplied : Rel::kUnknown;
           if (!prior) return Rel::kUnknown;
           auto it = prior->len_ranges.find(key);
           if (it == prior->len_ranges.end()) return Rel::kUnknown;

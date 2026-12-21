@@ -16901,6 +16901,37 @@ TEST(HighProgramTest, R3ExtBoundsNullnessLengthAndLeftToRightAnd) {
     EXPECT_FALSE(keep_err.Instructions()[1].reduced_filter &&
                  keep_err.Instructions()[1].reduced_filter->contradiction);
   }
+
+  // Nullable byte_length(s) != -1 must NOT drop (NULL rows evaluate to NULL),
+  // whereas s IS NOT NULL AND byte_length(s) != -1 may drop the length check.
+  {
+    auto blen_ne_neg = BinaryExpressionExp(
+        FunctionCallExp("byte_length", {ColumnValueExp("t.s")}), Op::kNotEquals,
+        ConstantValueExp(Value(int64_t{-1})));
+    const auto nullable = make_prog({blen_ne_neg});
+    ASSERT_SUCCESS(nullable.GetStatus());
+    EXPECT_FALSE(nullable.Instructions()[1].reduced_filter);
+
+    const auto non_null = make_prog({BinaryExpressionExp(
+        UnaryExpressionExp(ColumnValueExp("t.s"), UnaryOperation::kIsNotNull),
+        Op::kAnd, blen_ne_neg)});
+    ASSERT_SUCCESS(non_null.GetStatus());
+    ASSERT_TRUE(non_null.Instructions()[1].reduced_filter);
+    EXPECT_FALSE(non_null.Instructions()[1].reduced_filter->contradiction);
+    EXPECT_NE(non_null.Explain().find("R3=partial"), std::string::npos)
+        << non_null.Explain();
+  }
+
+  // ParameterSlot placeholders must never leak into R3 bounds/prior.
+  {
+    auto param_gt = BinaryExpressionExp(
+        ColumnValueExp("t.i"), Op::kGreaterThan,
+        std::make_shared<ParameterSlot>(0, Value(int64_t{0})));
+    const auto p = make_prog({BinaryExpressionExp(
+        param_gt, Op::kAnd, cmp("t.i", Op::kGreaterThan, Value(int64_t{-1})))});
+    ASSERT_SUCCESS(p.GetStatus());
+    EXPECT_FALSE(p.Instructions()[1].reduced_filter);
+  }
 }
 
 TEST(HighProgramTest, R2ElidesExactConstantsAndPreservesOuterAndSpecialTypes) {
