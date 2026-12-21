@@ -6164,12 +6164,19 @@ std::vector<IrBlock> ParseIrBlocks(std::string_view fn_ir) {
   return blocks;
 }
 
-// Returns the maximum number of exiting blocks across all natural loops in
-// `fn_ir` (0 if acyclic), along with the number of loops found.
-std::pair<size_t, size_t> CountNaturalLoopExits(std::string_view fn_ir) {
+struct NaturalLoopStats {
+  size_t loop_count{0};
+  size_t max_exits{0};
+  size_t load_ptr_in_loops{0};
+};
+
+// Returns the number of natural loops in `fn_ir`, the maximum number of
+// exiting blocks across them (0 if acyclic), and the number of `load ptr`
+// occurrences inside any natural-loop block.
+NaturalLoopStats AnalyzeNaturalLoops(std::string_view fn_ir) {
   const auto blocks = ParseIrBlocks(fn_ir);
   const size_t n = blocks.size();
-  if (n == 0) return {0, 0};
+  if (n == 0) return {};
   std::unordered_map<std::string, size_t> idx;
   for (size_t i = 0; i < n; ++i) idx.emplace(blocks[i].label, i);
   std::vector<std::vector<size_t>> succ(n), pred(n);
@@ -6218,9 +6225,11 @@ std::pair<size_t, size_t> CountNaturalLoopExits(std::string_view fn_ir) {
     }
   }
   size_t max_exits = 0;
+  std::unordered_set<size_t> in_any_loop;
   for (const auto& [h, body] : loops) {
     size_t exiting = 0;
     for (size_t b : body) {
+      in_any_loop.insert(b);
       if (std::ranges::any_of(succ[b],
                               [&](size_t s) { return !body.contains(s); })) {
         ++exiting;
@@ -6228,7 +6237,13 @@ std::pair<size_t, size_t> CountNaturalLoopExits(std::string_view fn_ir) {
     }
     max_exits = std::max(max_exits, exiting);
   }
-  return {loops.size(), max_exits};
+  size_t load_ptr_in_loops = 0;
+  for (size_t b : in_any_loop) {
+    if (blocks[b].body.find("load ptr") != std::string::npos) {
+      ++load_ptr_in_loops;
+    }
+  }
+  return {loops.size(), max_exits, load_ptr_in_loops};
 }
 
 void ExpectCommonIrInvariants(std::string_view ir, std::string_view label) {
@@ -6303,18 +6318,26 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
     EXPECT_GE(ro_count, 2U) << header;
     EXPECT_GE(out_count, 1U) << header;
 
-    const auto [pre_loops, pre_max_exits] = CountNaturalLoopExits(inner_pre);
-    EXPECT_GE(pre_loops, 1U) << "stage.pre." << i;
-    EXPECT_EQ(pre_max_exits, 1U) << "stage.pre." << i << "\n" << inner_pre;
+    const auto pre_stats = AnalyzeNaturalLoops(inner_pre);
+    EXPECT_GE(pre_stats.loop_count, 1U) << "stage.pre." << i;
+    EXPECT_EQ(pre_stats.max_exits, 1U) << "stage.pre." << i << "\n"
+                                       << inner_pre;
+    EXPECT_EQ(pre.find("noinline"), std::string::npos) << "stage.pre." << i;
 
-    const auto inner_opt =
-        ExtractIrFunction(opt, "tinylamb_scalar_stage_inner");
-    ASSERT_FALSE(inner_opt.empty()) << "stage.ll." << i;
-    EXPECT_EQ(inner_opt.find("load ptr"), std::string::npos)
-        << "descriptor reload in inner stage.ll." << i;
-    const auto [opt_loops, opt_max_exits] = CountNaturalLoopExits(inner_opt);
-    EXPECT_GE(opt_loops, 1U) << "stage.ll." << i;
-    EXPECT_EQ(opt_max_exits, 1U) << "stage.ll." << i << "\n" << inner_opt;
+    // Tier B (O2) inlines the internal M2 inner kernel into the outer entry
+    // function and lowers its `noalias` params into `!noalias` metadata so
+    // >6-arg stages avoid stack-passed ABI reloads.
+    EXPECT_TRUE(ExtractIrFunction(opt, "tinylamb_scalar_stage_inner").empty())
+        << "stage.ll." << i;
+    const auto outer_opt = ExtractIrFunction(opt, "tinylamb_scalar_stage");
+    ASSERT_FALSE(outer_opt.empty()) << "stage.ll." << i;
+    EXPECT_NE(opt.find("!noalias"), std::string::npos) << "stage.ll." << i;
+    const auto opt_stats = AnalyzeNaturalLoops(outer_opt);
+    EXPECT_GE(opt_stats.loop_count, 1U) << "stage.ll." << i;
+    EXPECT_EQ(opt_stats.max_exits, 1U) << "stage.ll." << i << "\n" << outer_opt;
+    EXPECT_EQ(opt_stats.load_ptr_in_loops, 0U)
+        << "descriptor reload in loop of stage.ll." << i << "\n"
+        << outer_opt;
   }
   // Fallible stages (affine, dbl_stage, fused) retain !prof after O2.
   EXPECT_GE(prof_opt_count, 3U);
@@ -6525,6 +6548,11 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
     const auto inner =
         ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec_inner");
     ASSERT_FALSE(inner.empty());
+    EXPECT_EQ(ga_pre[i].find("noinline"), std::string::npos) << "ga.pre." << i;
+    EXPECT_TRUE(
+        ExtractIrFunction(ga_opt[i], "tinylamb_group_agg_exec_inner").empty())
+        << "ga.ll." << i;
+    EXPECT_NE(ga_opt[i].find("!noalias"), std::string::npos) << "ga.ll." << i;
     const auto header = inner.substr(0, inner.find('\n'));
     const auto params = ExtractIrParams(header);
     // gids, count, slots, tags, mapping, offset, weights, packed, ...
@@ -7399,6 +7427,11 @@ TEST(JitTest, M5TierALeanPipelineSkipsLoopVectorize) {
       if (tag == "tinylamb_scalar_stage-") {
         EXPECT_NE(pre_files[i].find("noalias"), std::string::npos) << label;
         EXPECT_NE(pre_files[i].find("readonly"), std::string::npos) << label;
+        EXPECT_TRUE(
+            ExtractIrFunction(opt_files[i], "tinylamb_scalar_stage_inner")
+                .empty())
+            << label;
+        EXPECT_NE(opt_files[i].find("!noalias"), std::string::npos) << label;
       }
     }
   }

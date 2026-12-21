@@ -279,12 +279,15 @@ struct CachedEnvTier {
 CachedEnvTier g_jit_tier_env;
 
 #ifdef TINYLAMB_HAS_LLVM
-// Lean middle-end pipeline for Tier A (M5): simplifies explicit-SIMD and
+// Lean middle-end pipeline for Tier A (M5): inlines single-use M2 inner
+// trampolines (lowering their `noalias` params into `!alias.scope`/`!noalias`
+// metadata without stack-passed ABI args), then simplifies explicit-SIMD and
 // single-row kernels without running LoopVectorize or SLPVectorize. Using
 // PassBuilder's textual parser avoids pass-constructor drift across LLVM
 // 19/21/23; `no-verify-fixpoint` matches `default<O2>` because textual
 // `instcombine` defaults to verifying a 1-iteration fixpoint via fatal error.
 inline constexpr llvm::StringLiteral kTierAPipeline =
+    "always-inline,"
     "function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,"
     "loop-mssa(licm),gvn,dse,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
@@ -3315,9 +3318,11 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
   }
 }
 
-// Cap direct-pointer expansion into `internal noinline` inner kernels (M2).
-// Wider stages keep hoisted descriptor loads in the outer entry block and
-// attach !alias.scope / !noalias metadata instead of spilling huge arg lists.
+// Cap direct-pointer expansion into `internal alwaysinline` inner kernels (M2).
+// Inlining lowers `noalias` params to `!alias.scope` / `!noalias` metadata
+// without forcing >6-arg trampolines through stack-passed ABI slots. Wider
+// stages keep hoisted descriptor loads in the outer entry block and attach
+// !alias.scope / !noalias metadata directly.
 constexpr size_t kMaxInnerKernelArgs = 64;
 
 struct InnerArgBuilder {
@@ -3342,7 +3347,7 @@ struct InnerArgBuilder {
   LFn* EmitTrampoline(IrUnit& u, Ty* ret_ty, string_view name) {
     auto* inner = u.CreateFn(ret_ty, types, name, LFn::InternalLinkage, noalias,
                              readonly, writeonly, nocapture);
-    inner->addFnAttr(llvm::Attribute::NoInline);
+    inner->addFnAttr(llvm::Attribute::AlwaysInline);
     inner->addFnAttr(llvm::Attribute::NoUnwind);
     inner->addFnAttr(llvm::Attribute::WillReturn);
     auto* call = u.b.CreateCall(inner, call_args);
@@ -3615,8 +3620,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     if (layout.dictionary || !layout.raw_double) col.base = field(u.i64, 3);
   }
 
-  // Forward hoisted pointers into an `internal noinline` inner kernel so LLVM
-  // sees direct `noalias writeonly` outputs and `readonly` inputs (inputs may
+  // Forward hoisted pointers into an `internal alwaysinline` inner kernel so
+  // LLVM sees direct `noalias writeonly` outputs and `readonly` inputs and
+  // lowers them to `!alias.scope` / `!noalias` metadata on inlining (inputs may
   // alias each other, so never put `noalias` on inputs; slice pointers and
   // slice-bearing literal frames may be borrowed into arena/output, so omit
   // `nocapture` on them).
