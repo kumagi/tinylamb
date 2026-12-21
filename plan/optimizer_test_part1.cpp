@@ -1836,14 +1836,11 @@ TEST_F(OptimizerTest, DynamicFilterMarkerEngagesOnAProbeHeavyShape) {
                                   cascades::RuleSet::Default());
     engine.Explore(j);
     const cascades::Memo& annotated_memo = engine.GetMemo();
-    // Implement the expression whose children[1] is the annotated probe group.
+    // Implement the (Sc1, Sc2) join orientation matching `left` / `right`.
     for (const auto& expression : annotated_memo.Get(j).expressions) {
       if (expression.operation != cascades::LogicalOperator::kJoin ||
-          expression.children.size() != 2) {
-        continue;
-      }
-      if (annotated_memo.Get(expression.children[1])
-              .dynamic_filter_keys.empty()) {
+          expression.children.size() != 2 || expression.children[0] != l ||
+          expression.children[1] != r) {
         continue;
       }
       const std::vector<cascades::BestPlan> children{
@@ -2579,9 +2576,8 @@ TEST_F(OptimizerTest, DynamicFilterDeclinesFullDomainOverlapShape) {
   bool saw_dynamic_filter = false;
   for (const auto& expression : annotated_memo.Get(j).expressions) {
     if (expression.operation != cascades::LogicalOperator::kJoin ||
-        expression.children.size() != 2 ||
-        annotated_memo.Get(expression.children[1])
-            .dynamic_filter_keys.empty()) {
+        expression.children.size() != 2 || expression.children[0] != l ||
+        expression.children[1] != r) {
       continue;
     }
     const std::vector<cascades::BestPlan> children{
@@ -2807,9 +2803,10 @@ TEST_F(OptimizerTest, DynamicFilterHonorsActualBuildSideMemoryBudget) {
     }
     const auto& left_rels =
         annotated_memo.Get(expression.children[0]).relations;
-    if (left_rels.size() == 1 && left_rels.front() == "Sc1" &&
-        !annotated_memo.Get(expression.children[1])
-             .dynamic_filter_keys.empty()) {
+    const auto& right_rels =
+        annotated_memo.Get(expression.children[1]).relations;
+    if (left_rels == std::vector<std::string>{"Sc1"} &&
+        right_rels == std::vector<std::string>{"Sc2"}) {
       join_expr = &expression;
       break;
     }

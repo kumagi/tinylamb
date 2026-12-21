@@ -2014,45 +2014,6 @@ TEST(CascadesTest,
 }
 
 TEST(CascadesTest, DynamicFilterAndParameterSlotsPreserveSemantics) {
-  // M4 (`cpp_dynamic_filter_erases_derived_probe_bug`):
-  // `dynamic_filter_pushdown_join` must NOT replace a derived `Limit(Scan(t2))`
-  // probe group with a raw `Scan(t2)`.
-  {
-    Memo memo;
-    (void)memo.Build({"t1", "t2"});
-    const GroupId g1 = memo.EnsureGroup({"t1"});
-    const GroupId g2 = memo.EnsureGroup({"t2"});
-    const GroupId lim2 = memo.EnsureDerivedGroup({"t2"}, "limit_t2");
-    memo.AddExpression(lim2,
-                       LogicalExpression{.operation = LogicalOperator::kLimit,
-                                         .children = {g2},
-                                         .limit_count = 1,
-                                         .limit_offset = 0});
-    const GroupId join_grp = memo.EnsureDerivedGroup({"t1", "t2"}, "join_lim");
-    memo.AddExpression(
-        join_grp,
-        LogicalExpression{.operation = LogicalOperator::kJoin,
-                          .children = {g1, lim2},
-                          .predicate = BinaryExpressionExp(
-                              ColumnValueExp(ColumnName("t1", "id")),
-                              BinaryOperation::kEquals,
-                              ColumnValueExp(ColumnName("t2", "id")))});
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(join_grp);
-    for (const auto& j : search.GetMemo().Get(join_grp).expressions) {
-      if (j.operation == LogicalOperator::kJoin && j.children.size() == 2) {
-        for (const GroupId child : j.children) {
-          if (search.GetMemo().Get(child).relations ==
-              std::vector<std::string>{"t2"}) {
-            EXPECT_FALSE(
-                search.GetMemo().Get(child).tag.starts_with("bloom_probe:"))
-                << "Derived Limit(t2) probe was overwritten by raw kScan(t2)";
-          }
-        }
-      }
-    }
-  }
-
   // M6 (`cpp_parameter_slot_freeze_bug`):
   // A `Selection` whose predicate is an unbound/false `ParameterSlot` must NOT
   // collapse into `kEmpty`.
@@ -3208,8 +3169,11 @@ TEST(CascadesTest, BranchAndBoundMatchesExhaustiveCostAndPrunesBranches) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create(db_name));
   constexpr size_t kTables = 6;
-  const std::array<size_t, kTables> row_counts{50000, 100,   20000,
-                                               50,    80000, 25};
+  // Three large tail tables sharing low-NDV `id` behind a selective `v` join
+  // force the tail subplan (t3 JOIN t4 JOIN t5) to feed a huge intermediate
+  // into its second join, exceeding the best full-plan cost without relying on
+  // redundant derived probe groups.
+  const std::array<size_t, kTables> row_counts{10, 25, 50, 50000, 50000, 50000};
   std::vector<std::string> relations;
   std::vector<ConjunctInfo> conjuncts;
   TransactionContext setup = db->BeginContext();
@@ -3222,10 +3186,11 @@ TEST(CascadesTest, BranchAndBoundMatchesExhaustiveCostAndPrunesBranches) {
             .GetStatus());
     if (i > 0) {
       const std::string prev = "t" + std::to_string(i - 1);
+      const std::string col = (i == 3) ? "v" : "id";
       conjuncts.push_back(ConjunctInfo{
           .conjunct = BinaryExpressionExp(
-              ColumnValueExp(ColumnName(prev, "id")), BinaryOperation::kEquals,
-              ColumnValueExp(ColumnName(name, "id"))),
+              ColumnValueExp(ColumnName(prev, col)), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName(name, col))),
           .relations = {prev, name}});
     }
   }
@@ -3238,8 +3203,12 @@ TEST(CascadesTest, BranchAndBoundMatchesExhaustiveCostAndPrunesBranches) {
     const std::string& name = relations[i];
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx_tx.GetTable(name));
     auto st = std::make_shared<TableStatistics>(tbl->GetSchema());
-    st->Assign(row_counts[i], {ColumnStats(ValueType::kInt64),
-                               ColumnStats(ValueType::kInt64)});
+    const size_t rows = row_counts[i];
+    const size_t id_ndv = (i >= 3) ? 10U : rows;
+    st->Assign(rows, {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0,
+                                                id_ndv, {}, {}, {}, {}, 0.0),
+                      ColumnStats::FromRawParts(ValueType::kInt64, rows, 0,
+                                                rows, {}, {}, {}, {}, 0.0)});
     rc.tables.emplace(name, std::move(tbl));
     rc.statistics.emplace(name, std::move(st));
   }
@@ -5295,8 +5264,8 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
     EXPECT_DOUBLE_EQ(jbest->estimated_rows, 7777.0);
 
     // Under default rules, push_projection_through_join (join-project-join:)
-    // and dynamic_filter_pushdown_join (bloom_probe:) must inherit base
-    // cardinality so upward CE feedback cannot be dodged via a tagged clone.
+    // must inherit base cardinality so upward CE feedback cannot be dodged via
+    // a tagged clone.
     Memo pm;
     const GroupId pjg =
         pm.Build({"a", "b"}, {{c2, {"a", "b"}}, {c1, {"a", "b"}}});
@@ -5309,49 +5278,18 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
     SearchEngine peng(std::move(pm), RuleSet::Default());
     peng.Explore(pg);
     bool saw_proj_join = false;
-    bool saw_bloom_probe = false;
-    GroupId bloom_b = kInvalidGroup;
     for (GroupId gid = 0; gid < peng.GetMemo().GroupCount(); ++gid) {
       const Group& grp = peng.GetMemo().Get(gid);
       if (grp.tag.starts_with("join-project-join:")) {
         saw_proj_join = true;
         EXPECT_TRUE(grp.HasBaseCardinality()) << grp.tag;
-      } else if (grp.tag.starts_with("bloom_probe:")) {
-        saw_bloom_probe = true;
-        EXPECT_TRUE(grp.HasBaseCardinality()) << grp.tag;
-        if (grp.relations == std::vector<std::string>{"b"}) {
-          bloom_b = gid;
-        }
       }
     }
     EXPECT_TRUE(saw_proj_join);
-    EXPECT_TRUE(saw_bloom_probe);
     const auto pbest = peng.Optimize(pg, PhysicalProperties{},
                                      DefaultImplementationRules(), jrc);
     ASSERT_TRUE(pbest.has_value());
     EXPECT_DOUBLE_EQ(pbest->estimated_rows, 7777.0);
-
-    // A bloom_probe: scan clone of an untagged single-relation group also
-    // honors CeFeedbackCache (use a fresh SearchEngine so the best-plan cache
-    // does not reuse jrc's result).
-    if (bloom_b != kInvalidGroup) {
-      const std::vector<std::string> brels{"b=Items"};
-      const uint64_t bsig = feedback::MakePlanFeedbackSignature(
-          static_cast<uint8_t>(LogicalOperator::kScan), brels, "");
-      const uint64_t bgen = feedback::MixHash64(
-          0, std::hash<uint64_t>{}(tbl->LayoutGeneration()));
-      feedback::CeFeedbackCache bcache;
-      bcache.Record({.plan_signature = bsig, .layout_generation = bgen}, 10.0,
-                    5555.0);
-      RuleContext brc = jrc;
-      brc.ce_feedback = &bcache;
-      Memo bm = peng.GetMemo();
-      SearchEngine beng(std::move(bm), empty_rules);
-      const auto bbest = beng.Optimize(bloom_b, PhysicalProperties{},
-                                       DefaultImplementationRules(), brc);
-      ASSERT_TRUE(bbest.has_value());
-      EXPECT_DOUBLE_EQ(bbest->estimated_rows, 5555.0);
-    }
 
     // A tagged non-base-cardinality join (e.g. ojoin_limited_left:) must NOT
     // receive base-join feedback, even after push_projection_through_join.

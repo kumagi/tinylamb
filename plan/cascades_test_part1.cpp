@@ -1277,20 +1277,12 @@ TEST(CascadesTest, JoinEnumerationPrunesDisconnectedBipartitions) {
     }
     return false;
   };
-  auto count_non_bloom_probe = [](const Memo& memo, GroupId root) {
-    return std::ranges::count_if(
-        memo.Get(root).expressions, [&](const LogicalExpression& expr) {
-          return std::ranges::none_of(expr.children, [&](GroupId child) {
-            return memo.Get(child).tag.starts_with("bloom_probe:");
-          });
-        });
-  };
   EXPECT_FALSE(has_disconnected_child(pruned_search.GetMemo(), pruned_root));
   EXPECT_TRUE(
       has_disconnected_child(exhaustive_search.GetMemo(), exhaustive_root));
   EXPECT_LT(
-      count_non_bloom_probe(pruned_search.GetMemo(), pruned_root),
-      count_non_bloom_probe(exhaustive_search.GetMemo(), exhaustive_root));
+      pruned_search.GetMemo().Get(pruned_root).expressions.size(),
+      exhaustive_search.GetMemo().Get(exhaustive_root).expressions.size());
 }
 
 TEST(CascadesTest, JoinEnumerationKeepsChainSplitsConnected) {

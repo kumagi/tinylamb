@@ -137,31 +137,6 @@ std::optional<ColConstCmp> MatchColConstCmp(const Expr& e,
                  .op = h->on_left ? h->raw_op : MirrorCmp(h->raw_op)})
            : std::nullopt;
 }
-std::vector<Col> CollectCrossSideJoinKeys(const Expr& pred,
-                                          const StrVec& prels) {
-  std::vector<Col> keys;
-  for (const Expr& conj : SplitConjuncts(pred)) {
-    const auto eq = MatchColEq(conj);
-    if (!eq) {
-      continue;
-    }
-    const bool lh = Has(prels, eq->first.schema);
-    const Col& k = lh ? eq->first : eq->second;
-    if (lh != Has(prels, eq->second.schema) && !Has(keys, k)) {
-      keys.push_back(k);
-    }
-  }
-  return keys;
-}
-Str EncodeKeyFingerprint(const std::vector<Col>& keys, bool colon) {
-  Str out = colon ? "" : std::to_string(keys.size()) + ":";
-  for (const Col& k : keys) {
-    const Str t = k.ToString();
-    out += IntegerToString(t.size()) + (colon ? ':' : '/') + t +
-           (colon ? "" : ";");
-  }
-  return out;
-}
 bool MemoColIsCI(const Memo& m, const Col& col, const Schema& fallback) {
   auto ci = [](const Column* c) {
     return c != nullptr &&
@@ -444,56 +419,6 @@ std::optional<Expression> RemapUnionExprToBranch(
 
 namespace {
 
-void DynamicFilterProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  const Group& grp = m.Get(g);
-  const GId pid = bd.at("probe");
-  const StrVec& prels = m.Get(pid).relations;
-  constexpr SV pfx = "bloom_probe:";
-  if (!expr.predicate.has_value() || !*expr.predicate || pid == g ||
-      expr.join_type != 0 || Tagged(m, pid, pfx) || m.Get(pid).sample_barrier ||
-      grp.relations.size() < 2 || prels.empty() ||
-      (prels.size() > 1 && (Tagged(m, g, pfx) || (m.RelationCount() > 8 &&
-                                                  m.GroupCount() >= 192)))) {
-    return;
-  }
-  std::vector<LE> seeds;
-  if (prels.size() == 1 && HasScanOf(m, pid, prels[0])) {
-    seeds.push_back({.operation = Op::kScan, .table = prels[0]});
-  } else if (prels.size() > 1) {
-    for (const LE& c : m.Get(pid).expressions) {
-      if ((c.operation == Op::kJoin && c.join_type == 0) ||
-          c.operation == Op::kSemiJoin) {
-        seeds.push_back(c);
-      }
-    }
-  }
-  const auto keys = seeds.empty()
-                        ? std::vector<Col>{}
-                        : CollectCrossSideJoinKeys(*expr.predicate, prels);
-  if (keys.empty()) {
-    return;
-  }
-  const GId dp = m.EnsureDerivedGroup(
-      prels, Str(pfx) + GroupIdsTag({pid}) + EncodeKeyFingerprint(keys, true));
-  if (dp != pid && dp != g) {
-    m.Get(dp).filter = m.Get(pid).filter;
-    InheritBranchLocal(m, dp, pid);
-    if (m.Get(pid).HasBaseCardinality()) {
-      m.Get(dp).preserves_base_cardinality = true;
-    }
-    m.Get(dp).dynamic_filter_keys = keys;
-    if (prels.size() > 1 && m.JoinEnumerationClaimed(pid)) {
-      (void)m.ClaimJoinEnumeration(dp);
-    }
-    if (m.Get(dp).expressions.size() < seeds.size()) {
-      rg::for_each(seeds, [&](const LE& s) { m.AddExpression(dp, s); });
-    }
-    LE rw = expr;
-    rw.children[1] = dp;
-    m.AddExpression(g, std::move(rw));
-  }
-}
-
 void InListToSemiJoin(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   constexpr size_t kMinInExpElements = 16;
   constexpr size_t kMinOrElements = 3;
@@ -752,14 +677,9 @@ void OrToUnion(const Bindings& bd, Memo& m, GId g, const LE& expr) {
 void RegisterPredicateAndJoinRules(RuleSet& built) {
   using namespace dsl;
   const Pattern in = Any("input"), si = Selection(in);
-  const Pattern pr = Any("probe"), bl = Any("build");
-  auto add = [&](const char* n, Pattern p, Rule::Transform f) {
-    built.Add(Rule(n, std::move(p), std::move(f)));
-  };
-  add("dynamic_filter_pushdown_join", Join(bl, pr), &DynamicFilterProbeTag);
   built.Add(Rule("in_list_to_semi_join", Pattern::Any(), &InListToSemiJoin,
                  {Op::kSelection, Op::kScan}));
-  add("or_to_union", si, &OrToUnion);
+  built.Add(Rule("or_to_union", si, &OrToUnion));
 }
 
 }  // namespace tinylamb::cascades::rule_detail
