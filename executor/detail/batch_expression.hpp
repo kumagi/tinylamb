@@ -26,9 +26,7 @@ class BatchExpression {
   // are caller decisions, independent of the choice of scalar evaluator.
   struct Bytecode {
     std::shared_ptr<const BytecodeProgram> program;
-    std::optional<JitBranchlessProgram> kernel;
 
-    void Promote(const Schema& schema);
     [[nodiscard]] StatusOr<ColumnVector> Evaluate(
         const DataChunk& input, bool layout_matches,
         size_t* jit_batches = nullptr) const;

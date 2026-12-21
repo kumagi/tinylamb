@@ -1635,7 +1635,6 @@ TEST(BytecodeTest, SimdInRangeMatchesAstAndJitAcrossExtremes) {
     }
     EXPECT_EQ(has_range_op, c.expect_fused);
 
-    auto jit = JitBranchlessProgram::Compile(*prog, schema);
     for (const Value& v : test_vals) {
       Row row({v});
       auto ast_or = expr->TryEvaluate(row, schema);
@@ -1655,31 +1654,6 @@ TEST(BytecodeTest, SimdInRangeMatchesAstAndJitAcrossExtremes) {
       }
       EXPECT_EQ(vm_or.Value(), ast_or.Value());
       EXPECT_EQ(fast_val, ast_or.Value());
-      if (jit.has_value()) {
-        std::vector<int64_t> col_vals{v.IsNull() ? int64_t{0}
-                                                 : v.value.int_value};
-        std::vector<uint8_t> col_nulls{static_cast<uint8_t>(v.IsNull())};
-        const JitColumnInput cin{.values = col_vals.data(),
-                                 .nulls = col_nulls.data(),
-                                 .has_nulls = v.IsNull(),
-                                 .has_bounds = false,
-                                 .min_value = 0,
-                                 .max_value = 0};
-        std::array<int64_t, 1> out_vals{};
-        std::array<uint8_t, 1> out_nulls{};
-        bool any_null = false;
-        bool used_unchecked = false;
-        ASSERT_TRUE(jit->Evaluate(std::span<const JitColumnInput>(&cin, 1), 1,
-                                  out_vals.data(), out_nulls.data(), &any_null,
-                                  &used_unchecked));
-        EXPECT_TRUE(used_unchecked);
-        if (ast_or.Value().IsNull()) {
-          EXPECT_NE(out_nulls[0], 0U);
-        } else {
-          EXPECT_EQ(out_nulls[0], 0U);
-          EXPECT_EQ(out_vals[0], ast_or.Value().value.int_value);
-        }
-      }
     }
 
     // Columnar tight loop on non-null INT64 inputs
@@ -1747,7 +1721,6 @@ TEST(BytecodeTest, ReciprocalDivModMatchesAstAndJitAcrossExtremes) {
       }
       EXPECT_EQ(has_recip, expect_recip) << "d=" << d << " div=" << is_div;
 
-      auto jit = JitBranchlessProgram::Compile(*prog, schema);
       for (const Value& x : xs) {
         Row row({x});
         auto ast_or = expr->TryEvaluate(row, schema);
@@ -1760,31 +1733,6 @@ TEST(BytecodeTest, ReciprocalDivModMatchesAstAndJitAcrossExtremes) {
           ASSERT_EQ(prog->TryEvaluateRowFast(row, &fast_val, &fast_err),
                     BytecodeProgram::FastEval::kDone);
           EXPECT_EQ(fast_val, ast_or.Value());
-          if (jit.has_value()) {
-            std::vector<int64_t> col_vals{x.IsNull() ? int64_t{0}
-                                                     : x.value.int_value};
-            std::vector<uint8_t> col_nulls{static_cast<uint8_t>(x.IsNull())};
-            const JitColumnInput cin{.values = col_vals.data(),
-                                     .nulls = col_nulls.data(),
-                                     .has_nulls = x.IsNull(),
-                                     .has_bounds = false,
-                                     .min_value = 0,
-                                     .max_value = 0};
-            std::array<int64_t, 1> out_vals{};
-            std::array<uint8_t, 1> out_nulls{};
-            bool any_null = false;
-            bool used_unchecked = false;
-            ASSERT_TRUE(jit->Evaluate(std::span<const JitColumnInput>(&cin, 1),
-                                      1, out_vals.data(), out_nulls.data(),
-                                      &any_null, &used_unchecked));
-            EXPECT_TRUE(used_unchecked);
-            if (ast_or.Value().IsNull()) {
-              EXPECT_NE(out_nulls[0], 0U);
-            } else {
-              EXPECT_EQ(out_nulls[0], 0U);
-              EXPECT_EQ(out_vals[0], ast_or.Value().value.int_value);
-            }
-          }
         }
       }
     }

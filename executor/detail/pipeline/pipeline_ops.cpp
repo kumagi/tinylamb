@@ -6812,7 +6812,6 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           outputs.clear();
           break;
         }
-        bc->Promote(input_schema_);
         outputs.emplace_back(std::move(*bc));
       }
       // A complete multi-output map has a single kernel. Its checked

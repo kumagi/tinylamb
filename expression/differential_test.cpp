@@ -784,24 +784,6 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
       }
       SCOPED_TRACE(std::string(family.type) + "/" + op_name);
       CheckScalarStage(predicate, *family.schema, family.rows);
-      if (JitInt64Kernels::Available() && LambScalar::IsDistinct(op) &&
-          family.schema->GetColumn(0).Type() == ValueType::kDouble) {
-        ASSERT_TRUE(program);
-        auto jit =
-            JitBranchlessProgram::CompileForChunk(*program, *family.schema);
-        ASSERT_TRUE(jit);
-        DataChunk input(*family.schema);
-        for (const auto& row : family.rows) input.Append(row);
-        ColumnVector result;
-        ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &result));
-        ASSERT_EQ(result.Size(), family.rows.size());
-        for (size_t r = 0; r < family.rows.size(); ++r) {
-          auto expected =
-              predicate->TryEvaluate(family.rows[r], *family.schema);
-          ASSERT_TRUE(expected.HasValue());
-          EXPECT_TRUE(SameValue(result.ValueAt(r), expected.Value())) << r;
-        }
-      }
       // NOT-wrapped predicates pin the not_comparison rewrite end to end:
       // production evaluates the REWRITTEN tree (the optimizer folds
       // NOT(x >= y) into x < y before either engine runs; the fold is only

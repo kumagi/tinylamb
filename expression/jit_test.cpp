@@ -2481,148 +2481,6 @@ TEST(JitTest, BatchLoopYieldsAfterEmptyPublicationAndAbortsOnError) {
   EXPECT_EQ(error.published, 0);
 }
 
-TEST(JitTest, ValidationPreservesSqlDateAndNumericDomains) {
-  const Schema schema(
-      "t", {Column("k", ValueType::kInt64), Column("d", ValueType::kDate)});
-  for (auto op : {BinaryOperation::kSubtract, BinaryOperation::kEquals}) {
-    const auto expr =
-        BinaryExpressionExp(ColumnValueExp("k"), op, ColumnValueExp("d"));
-    const auto bc = BytecodeCompiler::Compile(expr, schema);
-    if (bc) EXPECT_FALSE(JitBranchlessProgram::CompileForChunk(*bc, schema));
-  }
-}
-
-TEST(JitTest, RejectsIncompatibleDateAndAggregateInputs) {
-  const Schema schema(
-      "t", {Column("d", ValueType::kDate), Column("x", ValueType::kDouble)});
-
-  // The aggregate kernel receives raw lanes. Its producer must not expose
-  // DATE or DOUBLE values as signed integer inputs.
-  for (const auto* name : {"d", "x"}) {
-    auto input = BytecodeCompiler::Compile(ColumnValueExp(name), schema);
-    ASSERT_TRUE(input);
-    input->SetResultType(ValueType::kInt64);
-
-    EXPECT_FALSE(JitBranchlessProgram::CompileForChunk(*input, schema));
-  }
-
-  auto date = BytecodeCompiler::Compile(ColumnValueExp("d"), schema);
-  ASSERT_TRUE(date);
-  uint16_t offset = 0;
-  ASSERT_TRUE(date->AddInt64Range({.lo = 0, .hi = 1}, &offset));
-  date->AddInstruction(
-      {.opcode = BytecodeOp::kInt64InRange, .operand = offset});
-  date->SetResultType(ValueType::kInt64);
-
-  EXPECT_FALSE(JitBranchlessProgram::Compile(*date, schema));
-}
-
-TEST(JitTest, RejectsMismatchedResultLaneAfterMerge) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kDouble)});
-  BytecodeProgram program;
-  using enum BytecodeOp;
-  program.AddInstruction({.opcode = kLoadColumn, .operand = 0});
-  program.AddInstruction({.opcode = kJumpIfNotNull, .jump_target = 3});
-  program.AddInstruction({.opcode = kPop});
-  program.AddInstruction({.opcode = kLoadColumn, .operand = 1});
-
-  program.SetResultType(ValueType::kInt64);
-  EXPECT_FALSE(JitBranchlessProgram::Compile(program, schema));
-  program.SetResultType(ValueType::kDouble);
-  auto jit = JitBranchlessProgram::Compile(program, schema);
-  ASSERT_TRUE(jit);
-  const int64_t a[] = {7, 0, 0}, b[] = {0, std::bit_cast<int64_t>(-0.5), 0};
-  const uint8_t an[] = {0, 1, 1}, bn[] = {0, 0, 1};
-  const JitColumnInput inputs[] = {
-      {.values = a, .nulls = an, .has_nulls = true},
-      {.values = b, .nulls = bn, .has_nulls = true}};
-  int64_t out[3]{};
-  uint8_t nulls[3]{};
-  bool any = false;
-
-  ASSERT_TRUE(jit->Evaluate(inputs, 3, out, nulls, &any));
-  EXPECT_EQ(out[0], std::bit_cast<int64_t>(7.0));
-  EXPECT_EQ(out[1], b[1]);
-  EXPECT_EQ(nulls[2], 1);
-}
-
-TEST(JitTest, RejectsInconsistentConstantDivisorBounds) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const Schema schema("t", {Column("a", ValueType::kInt64)});
-  using enum BytecodeOp;
-  for (auto op : {kDivInt64Const, kModInt64Const}) {
-    auto compile = [&](ReciprocalDivModSpec spec) {
-      BytecodeProgram program;
-      program.SetResultType(ValueType::kInt64);
-      uint16_t slot{};
-      EXPECT_TRUE(program.AddReciprocal(spec, &slot));
-      program.AddInstruction({.opcode = kLoadColumn});
-      program.AddInstruction({.opcode = op, .operand = slot});
-      return JitBranchlessProgram::Compile(program, schema);
-    };
-    auto spec = ReciprocalDivModSpec::FromDivisor(-7);
-
-    EXPECT_TRUE(compile(spec));
-    spec.abs_d = 2;
-    EXPECT_FALSE(compile(spec));
-    spec.abs_d = 7;
-    spec.recip = 0;
-    EXPECT_FALSE(compile(spec));
-  }
-}
-
-TEST(JitTest, PoppedOverflowRemainsLive) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const Schema schema("t", {Column("a", ValueType::kInt64)});
-  BytecodeProgram program;
-  using enum BytecodeOp;
-  program.SetResultType(ValueType::kInt64);
-  program.AddInstruction({.opcode = kLoadColumn});
-  program.AddInstruction({.opcode = kDup});
-  program.AddInstruction({.opcode = kAbs});
-  program.AddInstruction({.opcode = kPop});
-  auto jit = JitBranchlessProgram::Compile(program, schema);
-  ASSERT_TRUE(jit);
-  const int64_t value = INT64_MIN;
-  const JitColumnInput inputs[] = {{.values = &value}};
-  int64_t out{};
-  uint8_t flag{};
-  bool any = false;
-
-  EXPECT_FALSE(jit->Evaluate(inputs, 1, &out, &flag, &any));
-}
-
-TEST(JitTest, BranchlessProgramsSurviveCacheEviction) {
-  const Schema schema("input", {Column("x", ValueType::kInt64)});
-  std::vector<JitBranchlessProgram> programs;
-  for (int64_t i = 0; i < 70; ++i) {
-    auto expression = BinaryExpressionExp(
-        ColumnValueExp("x"), BinaryOperation::kAdd, ConstantValueExp(Value(i)));
-    auto bytecode = BytecodeCompiler::Compile(expression, schema);
-    if (!bytecode.has_value()) {
-      ADD_FAILURE() << "bytecode compilation failed";
-      return;
-    }
-    auto compiled = JitBranchlessProgram::Compile(bytecode.value(), schema);
-    if (!compiled) {
-      GTEST_SKIP() << "LLVM JIT unavailable";
-    }
-    programs.push_back(std::move(*compiled));
-  }
-  const int64_t value = 12;
-  const std::array<JitColumnInput, 1> columns{{{.values = &value}}};
-  for (size_t i = 0; i < programs.size(); ++i) {
-    int64_t output = 0;
-    uint8_t is_null = 0;
-    bool any_null = false;
-    ASSERT_TRUE(programs[i].Evaluate(columns, 1, &output, &is_null, &any_null));
-    EXPECT_EQ(output, 12 + static_cast<int64_t>(i));
-    EXPECT_FALSE(any_null);
-  }
-}
-
 TEST(JitTest, JitInt64Kernels_WhenCompiled_MatchScalarResults) {
   std::vector<int64_t> input(4096);
   std::iota(input.begin(), input.end(), int64_t{-2048});
@@ -2868,176 +2726,6 @@ TEST(JitTest, JitKernelRejectsWrongAccessorAndOutputArity) {
             UINT64_MAX);
 }
 
-// Regression only. The former ForwardCopy proof is no longer in the tree.
-TEST(JitTest, JitFrontiersDisjointOutputGuard) {
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-  auto pred = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(int64_t{0}))),
-      BinaryOperation::kAnd,
-      BinaryExpressionExp(
-          BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kModulo,
-                              ColumnValueExp("a")),
-          BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0}))));
-  auto bc = BytecodeCompiler::Compile(pred, schema);
-  if (!bc.has_value()) {
-    ADD_FAILURE() << "bytecode compilation failed";
-    return;
-  }
-  auto prog = JitBranchlessProgram::Compile(*bc, schema);
-  if (!JitInt64Kernels::Available()) {
-    EXPECT_FALSE(prog.has_value());
-    return;
-  }
-  if (!prog.has_value()) {
-    ADD_FAILURE() << "branchless JIT compilation failed";
-    return;
-  }
-
-  std::vector<int64_t> a_vals(200, 3);
-  std::vector<int64_t> b_vals(200, 1);
-  const std::array<JitColumnInput, 2> cols{
-      {{.values = a_vals.data()}, {.values = b_vals.data()}}};
-
-  // VectorMemory.DisjointDistance: aliasing out_values with an input column
-  // must be rejected cleanly instead of violating LLVM `noalias`.
-  std::vector<uint8_t> out_nulls(a_vals.size(), 0);
-  bool any_null = false;
-  EXPECT_FALSE(prog->Evaluate(cols, a_vals.size(), a_vals.data(),
-                              out_nulls.data(), &any_null));
-}
-
-// These historical JitFrontiers examples have no current Lean coverage.
-TEST(JitTest, JitFrontiersRelationalDeadEdgePrefixEnvelopeAndPackedKeys) {
-  // 1. RelationalGuards.FoldCompare + DeadEdge:
-  //    `(a <> 0) AND ((b % a) = 0)` on a block where ZoneMap proves `a == 0`.
-  //    Without DeadEdge pruning, `b % a` sees `0 in [a.lo, a.hi]` and forces
-  //    the slow checked kernel; with FoldCompare + DeadEdge, `a <> 0` folds to
-  //    [0, 0], kJumpIfFalse kills the `b % a` edge, and ProveOverflowFree
-  //    certifies the unchecked fast path!
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-  auto pred = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kNotEquals,
-                          ConstantValueExp(Value(int64_t{0}))),
-      BinaryOperation::kAnd,
-      BinaryExpressionExp(
-          BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kModulo,
-                              ColumnValueExp("a")),
-          BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0}))));
-  auto bc = BytecodeCompiler::Compile(pred, schema);
-  if (!bc.has_value()) {
-    ADD_FAILURE() << "bytecode compilation failed";
-    return;
-  }
-  auto prog = JitBranchlessProgram::Compile(*bc, schema);
-  if (!prog.has_value()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const std::vector<int64_t> a_zero(16, 0);
-  const std::vector<int64_t> b_any(16, 42);
-  const std::array<JitColumnInput, 2> cols_zero{{{.values = a_zero.data(),
-                                                  .has_nulls = false,
-                                                  .has_bounds = true,
-                                                  .min_value = 0,
-                                                  .max_value = 0},
-                                                 {.values = b_any.data(),
-                                                  .has_nulls = false,
-                                                  .has_bounds = true,
-                                                  .min_value = 42,
-                                                  .max_value = 42}}};
-  EXPECT_TRUE(prog->ProveOverflowFree(cols_zero));
-  std::vector<uint8_t> keep(16, 1);
-  bool used_unchecked = false;
-  ASSERT_TRUE(prog->Filter(cols_zero, 16, keep.data(), &used_unchecked));
-  EXPECT_TRUE(used_unchecked);
-  for (uint8_t k : keep) {
-    EXPECT_EQ(k, 0U);
-  }
-
-  // When `a` may be either 0 or 1, the fallthrough edge IS reachable, so
-  // `b % a` cannot be proved overflow-free.
-  const std::array<JitColumnInput, 2> cols_mixed{{{.values = a_zero.data(),
-                                                   .has_nulls = false,
-                                                   .has_bounds = true,
-                                                   .min_value = 0,
-                                                   .max_value = 1},
-                                                  {.values = b_any.data(),
-                                                   .has_nulls = false,
-                                                   .has_bounds = true,
-                                                   .min_value = 42,
-                                                   .max_value = 42}}};
-  EXPECT_FALSE(prog->ProveOverflowFree(cols_mixed));
-}
-
-TEST(JitTest, BranchlessWrapsInt64MinWithoutPoisonAndRejectsDoubleInRange) {
-  const Schema schema("s", {Column("x", ValueType::kInt64)});
-  const Expression neg_safe = CaseExpressionExp(
-      {{BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
-                            ConstantValueExp(Value(int64_t{0}))),
-        UnaryExpressionExp(ColumnValueExp("x"), UnaryOperation::kMinus)}},
-      ConstantValueExp(Value(int64_t{0})));
-  const auto bc = BytecodeCompiler::Compile(neg_safe, schema);
-  if (!bc.has_value()) {
-    FAIL() << "expected compiled bytecode";
-  }
-  auto jit = JitBranchlessProgram::Compile(*bc, schema);
-  if (!jit) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-  const std::vector<int64_t> xs = {std::numeric_limits<int64_t>::min(), 5};
-  const std::array<JitColumnInput, 1> cols{{{.values = xs.data()}}};
-  std::vector<int64_t> out(2, 0);
-  std::vector<uint8_t> nulls(2, 0);
-  bool any_null = false;
-  ASSERT_TRUE(jit->Evaluate(cols, 2, out.data(), nulls.data(), &any_null));
-  EXPECT_EQ(out[0], 0);
-  EXPECT_EQ(out[1], -5);
-
-  const Schema dschema("ds", {Column("d", ValueType::kDouble)});
-  const Expression in_expr = InExpressionExp(
-      ColumnValueExp("d"),
-      {ConstantValueExp(Value(1.0)), ConstantValueExp(Value(2.0))});
-  const auto d_bc = BytecodeCompiler::Compile(in_expr, dschema);
-  ASSERT_TRUE(d_bc.has_value());
-  const auto d_jit = JitBranchlessProgram::Compile(*d_bc, dschema);
-  ASSERT_TRUE(d_jit.has_value());
-  const std::vector<double> dvals = {
-      1.0, 1.5, 2.0, std::numeric_limits<double>::quiet_NaN(), 0.0};
-  const std::vector<uint8_t> dnulls = {0, 0, 0, 0, 1};
-  const std::array<JitColumnInput, 1> dcols{{
-      {.values = reinterpret_cast<const int64_t*>(dvals.data()),
-       .nulls = dnulls.data(),
-       .has_nulls = true},
-  }};
-  std::vector<int64_t> dout(dvals.size(), 0);
-  std::vector<uint8_t> dout_nulls(dvals.size(), 0);
-  bool d_any_null = false;
-  ASSERT_TRUE(d_jit->Evaluate(dcols, dvals.size(), dout.data(),
-                              dout_nulls.data(), &d_any_null));
-  EXPECT_TRUE(d_any_null);
-  EXPECT_EQ(dout[0], 1);
-  EXPECT_EQ(dout_nulls[0], 0);
-  EXPECT_EQ(dout[1], 0);
-  EXPECT_EQ(dout_nulls[1], 0);
-  EXPECT_EQ(dout[2], 1);
-  EXPECT_EQ(dout_nulls[2], 0);
-  EXPECT_EQ(dout[3], 0);
-  EXPECT_EQ(dout_nulls[3], 0);
-  EXPECT_EQ(dout_nulls[4], 1);
-
-  const Schema sschema("ss", {Column("s", ValueType::kVarChar)});
-  const Expression s_in = InExpressionExp(
-      ColumnValueExp("s"),
-      {ConstantValueExp(Value("a")), ConstantValueExp(Value("b"))});
-  const auto s_bc = BytecodeCompiler::Compile(s_in, sschema);
-  if (s_bc.has_value()) {
-    EXPECT_FALSE(JitBranchlessProgram::Compile(*s_bc, sschema).has_value());
-  }
-}
-
 TEST(JitTest, ProbeRejectsInvalidLayoutsBeforeCacheLookup) {
   using Layout = LowProbe::Layout;
   const JitProbe valid({Layout::kInline, 2});
@@ -3128,42 +2816,6 @@ TEST(JitTest, ByteProbeUsesLengthAndEmbeddedZeros) {
   EXPECT_EQ(probe.ByteBucket(heads, 3, 3, spans, arena, "a"), 2U);
 }
 
-TEST(JitTest, BranchlessCachePreservesReferencedColumnsAcrossColumnOffsets) {
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
-            Column("c", ValueType::kInt64)});
-  const auto bc_a = BytecodeCompiler::Compile(ColumnValueExp("a"), schema);
-  const auto bc_b = BytecodeCompiler::Compile(ColumnValueExp("b"), schema);
-  const auto bc_ca = BytecodeCompiler::Compile(
-      BinaryExpressionExp(ColumnValueExp("c"), BinaryOperation::kAdd,
-                          ColumnValueExp("a")),
-      schema);
-  const auto bc_bc = BytecodeCompiler::Compile(
-      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
-                          ColumnValueExp("c")),
-      schema);
-  if (!bc_a.has_value() || !bc_b.has_value() || !bc_ca.has_value() ||
-      !bc_bc.has_value()) {
-    FAIL() << "expected compiled bytecode";
-  }
-
-  auto jit_a = JitBranchlessProgram::Compile(*bc_a, schema);
-  if (!jit_a) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-  auto jit_b = JitBranchlessProgram::Compile(*bc_b, schema);
-  auto jit_ca = JitBranchlessProgram::Compile(*bc_ca, schema);
-  auto jit_bc = JitBranchlessProgram::Compile(*bc_bc, schema);
-  if (!jit_b.has_value() || !jit_ca.has_value() || !jit_bc.has_value()) {
-    FAIL() << "expected compiled JIT programs";
-  }
-
-  EXPECT_EQ(jit_a->ReferencedColumns(), (std::vector<uint16_t>{0}));
-  EXPECT_EQ(jit_b->ReferencedColumns(), (std::vector<uint16_t>{1}));
-  EXPECT_EQ(jit_ca->ReferencedColumns(), (std::vector<uint16_t>{2, 0}));
-  EXPECT_EQ(jit_bc->ReferencedColumns(), (std::vector<uint16_t>{1, 2}));
-}
-
 TEST(JitTest, JitRowThresholdEnvRejectsNegativeLeadingSpaceAndOverflow) {
   struct ScopedEnv {
     const char* name;
@@ -3215,22 +2867,6 @@ TEST(JitTest, JitRowThresholdEnvRejectsNegativeLeadingSpaceAndOverflow) {
       0);
   EXPECT_EQ(JitDefaultThresholdRows(), 4096U);
   EXPECT_EQ(JitEarlyPromotionRows(), 0U);
-}
-
-TEST(JitTest, BranchlessJitDeclinesUnknownUnaryInt64Op) {
-  const Schema schema("t", {Column("a", ValueType::kInt64)});
-  BytecodeProgram program;
-  program.SetResultType(ValueType::kInt64);
-  uint16_t const_idx = 0;
-  ASSERT_TRUE(program.AddConstant(Value(int64_t{1}), &const_idx));
-  program.AddInstruction(
-      {.opcode = BytecodeOp::kLoadConstant, .operand = const_idx});
-  program.AddInstruction({.opcode = BytecodeOp::kUnaryInt64,
-                          .unary = std::bit_cast<UnaryOperation>(uint8_t{99})});
-
-  auto compiled = JitBranchlessProgram::Compile(program, schema);
-
-  EXPECT_FALSE(compiled.has_value());
 }
 
 namespace {
@@ -3620,569 +3256,14 @@ TEST(JitTest, PackedSelectionZeroBitDictionaryAllowsEmptyNullSlices) {
   EXPECT_EQ(kernel->RunPackedSelection(inputs, 3, nullptr, rows), 2U);
 }
 
-TEST(JitTest, BranchlessCompressedForBitPackAllWidthsAndConstant) {
-  if (!JitInt64Kernels::Available()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("c", ValueType::kInt64)});
-  const Expression proj_expr = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
-                          ConstantValueExp(Value(int64_t{3}))),
-      BinaryOperation::kAdd, ColumnValueExp("c"));
-  const Expression filter_expr =
-      BinaryExpressionExp(proj_expr, BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(int64_t{-50})));
-
-  constexpr size_t kRows = 137;
-  constexpr int64_t kConstVal = -17;
-  for (const uint8_t bw : std::array<uint8_t, 8>{0, 1, 4, 7, 8, 12, 16, 32}) {
-    const int64_t base = (bw % 2 == 0) ? -1000 : 500;
-    const uint64_t max_code = bw == 0 ? 0ULL : ((uint64_t{1} << bw) - 1ULL);
-    std::vector<uint64_t> codes(kRows);
-    std::vector<int64_t> logical_a(kRows);
-    for (size_t i = 0; i < kRows; ++i) {
-      codes[i] = bw == 0
-                     ? 0ULL
-                     : ((static_cast<uint64_t>(i) * 2654435761ULL) & max_code);
-      logical_a[i] =
-          static_cast<int64_t>(static_cast<uint64_t>(base) + codes[i]);
-    }
-    const std::vector<uint8_t> packed = PackUnsignedCodes(codes, bw);
-
-    const std::array<JitColumnEncodingSpec, 2> specs{{
-        {.encoding = JitColumnEncoding::kForBitPack,
-         .bit_width = bw,
-         .has_nulls = false},
-        {.encoding = JitColumnEncoding::kConstant,
-         .bit_width = 64,
-         .has_nulls = false},
-    }};
-    auto jit_proj = JitBranchlessProgram::TryCompile(proj_expr, schema, specs);
-    auto jit_filt =
-        JitBranchlessProgram::TryCompile(filter_expr, schema, specs);
-    if (!(jit_proj.has_value())) {
-      FAIL() << "Expected a value for jit_proj"
-             << "bw=" << static_cast<int>(bw);
-    }
-    if (!(jit_filt.has_value())) {
-      FAIL() << "Expected a value for jit_filt"
-             << "bw=" << static_cast<int>(bw);
-    }
-
-    const std::array<JitColumnInput, 2> inputs{{
-        {.has_nulls = false,
-         .encoding = JitColumnEncoding::kForBitPack,
-         .bit_width = bw,
-         .base_value = base,
-         .packed_codes = packed.empty() ? nullptr : packed.data()},
-        {.has_nulls = false,
-         .encoding = JitColumnEncoding::kConstant,
-         .bit_width = 64,
-         .base_value = kConstVal},
-    }};
-    std::vector<int64_t> out_vals(kRows, 0);
-    std::vector<uint8_t> out_nulls(kRows, 1);
-    std::vector<uint8_t> out_keep(kRows, 0);
-    bool any_null = true;
-
-    ASSERT_TRUE(jit_proj->Evaluate(inputs, kRows, out_vals.data(),
-                                   out_nulls.data(), &any_null));
-    ASSERT_TRUE(jit_filt->Filter(inputs, kRows, out_keep.data()));
-
-    EXPECT_FALSE(any_null);
-    for (size_t i = 0; i < kRows; ++i) {
-      const Row row({Value(logical_a[i]), Value(kConstVal)});
-      const Value expected_proj = proj_expr->TryEvaluate(row, schema).Value();
-      const Value expected_filt = filter_expr->TryEvaluate(row, schema).Value();
-      EXPECT_EQ(out_nulls[i], 0U);
-      EXPECT_EQ(out_vals[i], expected_proj.value.int_value)
-          << "bw=" << static_cast<int>(bw) << " row=" << i;
-      EXPECT_EQ(out_keep[i] != 0, expected_filt.Truthy())
-          << "bw=" << static_cast<int>(bw) << " row=" << i;
-    }
-  }
-}
-
-TEST(JitTest, BranchlessCompressedDictInt64AllWidthsAndBoundsCheck) {
-  if (!JitInt64Kernels::Available()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const Schema schema("t", {Column("d", ValueType::kInt64)});
-  const Expression expr =
-      BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kAdd,
-                          ConstantValueExp(Value(int64_t{7})));
-  const std::vector<int64_t> dict_vals = {-500, -10, 0, 42, 999, 123456};
-  constexpr size_t kRows = 95;
-
-  for (const uint8_t bw : std::array<uint8_t, 5>{5, 8, 11, 16, 32}) {
-    std::vector<uint64_t> codes(kRows);
-    std::vector<uint8_t> nulls(kRows, 0);
-    for (size_t i = 0; i < kRows; ++i) {
-      if (i % 7 == 0) {
-        nulls[i] = 1;
-        // Intentionally store an out-of-bounds code on NULL rows (e.g. 0xFF
-        // for 8-bit) to verify NULL rows never fault or read out of bounds.
-        codes[i] = bw == 8 ? 0xFFU : static_cast<uint64_t>(dict_vals.size());
-      } else {
-        codes[i] = i % dict_vals.size();
-      }
-    }
-    const std::vector<uint8_t> packed = PackUnsignedCodes(codes, bw);
-    const std::array<JitColumnEncodingSpec, 1> specs{{
-        {.encoding = JitColumnEncoding::kDictInt64,
-         .bit_width = bw,
-         .has_nulls = true},
-    }};
-    auto jit = JitBranchlessProgram::TryCompile(expr, schema, specs);
-    if (!(jit.has_value())) {
-      FAIL() << "Expected a value for jit" << "bw=" << static_cast<int>(bw);
-    }
-
-    const std::array<JitColumnInput, 1> inputs{{
-        {.nulls = nulls.data(),
-         .has_nulls = true,
-         .encoding = JitColumnEncoding::kDictInt64,
-         .bit_width = bw,
-         .packed_codes = packed.data(),
-         .dict_values = dict_vals.data(),
-         .dict_size = dict_vals.size()},
-    }};
-    std::vector<int64_t> out_vals(kRows, 0);
-    std::vector<uint8_t> out_nulls(kRows, 0);
-    bool any_null = false;
-
-    ASSERT_TRUE(jit->Evaluate(inputs, kRows, out_vals.data(), out_nulls.data(),
-                              &any_null));
-    EXPECT_TRUE(any_null);
-    for (size_t i = 0; i < kRows; ++i) {
-      if (nulls[i] != 0) {
-        EXPECT_EQ(out_nulls[i], 1U);
-      } else {
-        EXPECT_EQ(out_nulls[i], 0U);
-        EXPECT_EQ(out_vals[i], dict_vals[codes[i]] + 7);
-      }
-    }
-
-    // Non-NULL row with out-of-bounds code must return false (error).
-    std::vector<uint64_t> bad_codes = codes;
-    std::vector<uint8_t> bad_nulls = nulls;
-    bad_nulls[3] = 0;
-    bad_codes[3] = dict_vals.size();
-    const std::vector<uint8_t> bad_packed = PackUnsignedCodes(bad_codes, bw);
-    const std::array<JitColumnInput, 1> bad_inputs{{
-        {.nulls = bad_nulls.data(),
-         .has_nulls = true,
-         .encoding = JitColumnEncoding::kDictInt64,
-         .bit_width = bw,
-         .packed_codes = bad_packed.data(),
-         .dict_values = dict_vals.data(),
-         .dict_size = dict_vals.size()},
-    }};
-    EXPECT_FALSE(jit->Evaluate(bad_inputs, kRows, out_vals.data(),
-                               out_nulls.data(), &any_null));
-  }
-}
-
-TEST(JitTest, BranchlessCompressedMixedEncodingNullsOverflowAndDivByZero) {
-  if (!JitInt64Kernels::Available()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const Schema schema("t", {Column("for_col", ValueType::kInt64),
-                            Column("dict_col", ValueType::kInt64),
-                            Column("const_col", ValueType::kInt64),
-                            Column("flat_col", ValueType::kInt64)});
-  // (for_col * 3 + dict_col) > const_col AND flat_col != 0
-  const Expression pred = BinaryExpressionExp(
-      BinaryExpressionExp(
-          BinaryExpressionExp(
-              BinaryExpressionExp(ColumnValueExp("for_col"),
-                                  BinaryOperation::kMultiply,
-                                  ConstantValueExp(Value(int64_t{3}))),
-              BinaryOperation::kAdd, ColumnValueExp("dict_col")),
-          BinaryOperation::kGreaterThan, ColumnValueExp("const_col")),
-      BinaryOperation::kAnd,
-      BinaryExpressionExp(ColumnValueExp("flat_col"),
-                          BinaryOperation::kNotEquals,
-                          ConstantValueExp(Value(int64_t{0}))));
-
-  const std::array<JitColumnEncodingSpec, 4> specs{{
-      {.encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 7,
-       .has_nulls = true},
-      {.encoding = JitColumnEncoding::kDictInt64,
-       .bit_width = 8,
-       .has_nulls = true},
-      {.encoding = JitColumnEncoding::kConstant,
-       .bit_width = 64,
-       .has_nulls = false},
-      {.encoding = JitColumnEncoding::kFlat,
-       .bit_width = 64,
-       .has_nulls = true},
-  }};
-  auto jit = JitBranchlessProgram::TryCompile(pred, schema, specs);
-  if (!(jit.has_value())) {
-    FAIL() << "Expected a value for jit";
-  }
-
-  constexpr size_t kRows = 200;
-  constexpr int64_t kForBase = -60;
-  constexpr int64_t kConstVal = 15;
-  const std::vector<int64_t> dict_vals = {-20, 0, 10, 50, 120};
-  std::vector<uint64_t> for_codes(kRows);
-  std::vector<uint8_t> for_nulls(kRows, 0);
-  std::vector<uint8_t> dict_codes(kRows);
-  std::vector<uint8_t> dict_nulls(kRows, 0);
-  std::vector<int64_t> flat_vals(kRows);
-  std::vector<uint8_t> flat_nulls(kRows, 0);
-  for (size_t i = 0; i < kRows; ++i) {
-    for_codes[i] = i % 120;
-    for_nulls[i] = (i % 13 == 0) ? 1 : 0;
-    dict_nulls[i] = (i % 11 == 0) ? 1 : 0;
-    dict_codes[i] =
-        dict_nulls[i] != 0 ? 0xFFU : static_cast<uint8_t>(i % dict_vals.size());
-    flat_vals[i] = (i % 5 == 0) ? 0 : static_cast<int64_t>(i) - 50;
-    flat_nulls[i] = (i % 17 == 0) ? 1 : 0;
-  }
-  const std::vector<uint8_t> for_packed = PackUnsignedCodes(for_codes, 7);
-
-  const std::array<JitColumnInput, 4> inputs{{
-      {.nulls = for_nulls.data(),
-       .has_nulls = true,
-       .encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 7,
-       .base_value = kForBase,
-       .packed_codes = for_packed.data()},
-      {.nulls = dict_nulls.data(),
-       .has_nulls = true,
-       .encoding = JitColumnEncoding::kDictInt64,
-       .bit_width = 8,
-       .packed_codes = dict_codes.data(),
-       .dict_values = dict_vals.data(),
-       .dict_size = dict_vals.size()},
-      {.has_nulls = false,
-       .encoding = JitColumnEncoding::kConstant,
-       .bit_width = 64,
-       .base_value = kConstVal},
-      {.values = flat_vals.data(),
-       .nulls = flat_nulls.data(),
-       .has_nulls = true,
-       .encoding = JitColumnEncoding::kFlat,
-       .bit_width = 64},
-  }};
-  std::vector<uint8_t> out_keep(kRows, 0);
-  std::vector<int64_t> out_vals(kRows, 0);
-  std::vector<uint8_t> out_nulls(kRows, 0);
-  bool any_null = false;
-
-  ASSERT_TRUE(jit->Filter(inputs, kRows, out_keep.data()));
-  ASSERT_TRUE(jit->Evaluate(inputs, kRows, out_vals.data(), out_nulls.data(),
-                            &any_null));
-
-  for (size_t i = 0; i < kRows; ++i) {
-    const Row row({
-        for_nulls[i] != 0
-            ? Value()
-            : Value(kForBase + static_cast<int64_t>(for_codes[i])),
-        dict_nulls[i] != 0 ? Value() : Value(dict_vals[dict_codes[i]]),
-        Value(kConstVal),
-        flat_nulls[i] != 0 ? Value() : Value(flat_vals[i]),
-    });
-    const Value ast = pred->TryEvaluate(row, schema).Value();
-    EXPECT_EQ(out_keep[i] != 0, !ast.IsNull() && ast.Truthy()) << "row=" << i;
-    EXPECT_EQ(out_nulls[i] != 0, ast.IsNull()) << "row=" << i;
-    if (!ast.IsNull()) {
-      EXPECT_EQ(out_vals[i], ast.value.int_value) << "row=" << i;
-    }
-  }
-
-  // Overflow parity: INT64_MAX + 1 via kConstant + kForBitPack must fail.
-  const Expression add_expr =
-      BinaryExpressionExp(ColumnValueExp("for_col"), BinaryOperation::kAdd,
-                          ColumnValueExp("const_col"));
-  const std::array<JitColumnEncodingSpec, 4> ovf_specs{{
-      {.encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 8,
-       .has_nulls = false},
-      {},
-      {.encoding = JitColumnEncoding::kConstant,
-       .bit_width = 64,
-       .has_nulls = false},
-      {},
-  }};
-  auto jit_ovf = JitBranchlessProgram::TryCompile(add_expr, schema, ovf_specs);
-  if (!(jit_ovf.has_value())) {
-    FAIL() << "Expected a value for jit_ovf";
-  }
-  const std::array<uint8_t, 2> one_codes{0, 1};
-  const std::array<JitColumnInput, 2> ovf_inputs{{
-      {.has_nulls = false,
-       .encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 8,
-       .base_value = std::numeric_limits<int64_t>::max(),
-       .packed_codes = one_codes.data()},
-      {.has_nulls = false,
-       .encoding = JitColumnEncoding::kConstant,
-       .bit_width = 64,
-       .base_value = 0},
-  }};
-  // base = INT64_MAX, code[1] = 1 wraps in FOR, then adding const=1 overflows.
-  const std::array<JitColumnInput, 2> ovf_inputs2{{
-      {.has_nulls = false,
-       .encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 8,
-       .base_value = std::numeric_limits<int64_t>::max() - 1,
-       .packed_codes = one_codes.data()},
-      {.has_nulls = false,
-       .encoding = JitColumnEncoding::kConstant,
-       .bit_width = 64,
-       .base_value = 1},
-  }};
-  std::array<int64_t, 2> ovf_vals{};
-  std::array<uint8_t, 2> ovf_nulls{};
-  EXPECT_TRUE(jit_ovf->Evaluate(ovf_inputs, 1, ovf_vals.data(),
-                                ovf_nulls.data(), &any_null));
-  EXPECT_FALSE(jit_ovf->Evaluate(ovf_inputs2, 2, ovf_vals.data(),
-                                 ovf_nulls.data(), &any_null));
-
-  // Div/mod-by-zero parity via kDictInt64 containing 0.
-  const Expression mod_expr =
-      BinaryExpressionExp(ColumnValueExp("for_col"), BinaryOperation::kModulo,
-                          ColumnValueExp("dict_col"));
-  const std::array<JitColumnEncodingSpec, 4> mod_specs{{
-      {.encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 8,
-       .has_nulls = false},
-      {.encoding = JitColumnEncoding::kDictInt64,
-       .bit_width = 8,
-       .has_nulls = false},
-      {},
-      {},
-  }};
-  auto jit_mod = JitBranchlessProgram::TryCompile(mod_expr, schema, mod_specs);
-  if (!(jit_mod.has_value())) {
-    FAIL() << "Expected a value for jit_mod";
-  }
-  const std::array<uint8_t, 2> mod_for_codes{10, 20};
-  const std::array<uint8_t, 2> mod_dict_codes{2, 1};  // dict_vals[1] == 0
-  const std::array<JitColumnInput, 2> mod_inputs{{
-      {.has_nulls = false,
-       .encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 8,
-       .base_value = 0,
-       .packed_codes = mod_for_codes.data()},
-      {.has_nulls = false,
-       .encoding = JitColumnEncoding::kDictInt64,
-       .bit_width = 8,
-       .packed_codes = mod_dict_codes.data(),
-       .dict_values = dict_vals.data(),
-       .dict_size = dict_vals.size()},
-  }};
-  EXPECT_FALSE(jit_mod->Evaluate(mod_inputs, 2, ovf_vals.data(),
-                                 ovf_nulls.data(), &any_null));
-}
-
-TEST(JitTest, BranchlessCompressedCacheKeyIsolation) {
-  if (!JitInt64Kernels::Available()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const Schema schema("t", {Column("x", ValueType::kInt64)});
-  const Expression expr =
-      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
-                          ConstantValueExp(Value(int64_t{10})));
-
-  const std::array<JitColumnEncodingSpec, 1> flat_spec{{
-      {.encoding = JitColumnEncoding::kFlat,
-       .bit_width = 64,
-       .has_nulls = true},
-  }};
-  const std::array<JitColumnEncodingSpec, 1> const_spec{{
-      {.encoding = JitColumnEncoding::kConstant,
-       .bit_width = 64,
-       .has_nulls = false},
-  }};
-  const std::array<JitColumnEncodingSpec, 1> for8_spec{{
-      {.encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 8,
-       .has_nulls = false},
-  }};
-  const std::array<JitColumnEncodingSpec, 1> for12_spec{{
-      {.encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 12,
-       .has_nulls = false},
-  }};
-  const std::array<JitColumnEncodingSpec, 1> dict8_spec{{
-      {.encoding = JitColumnEncoding::kDictInt64,
-       .bit_width = 8,
-       .has_nulls = false},
-  }};
-
-  auto p_flat = JitBranchlessProgram::TryCompile(expr, schema, flat_spec);
-  auto p_const = JitBranchlessProgram::TryCompile(expr, schema, const_spec);
-  auto p_for8 = JitBranchlessProgram::TryCompile(expr, schema, for8_spec);
-  auto p_for12 = JitBranchlessProgram::TryCompile(expr, schema, for12_spec);
-  auto p_dict8 = JitBranchlessProgram::TryCompile(expr, schema, dict8_spec);
-  if (!(p_flat && p_const && p_for8 && p_for12 && p_dict8)) {
-    FAIL() << "Expected a value for p_flat && p_const && p_for8 && p_for12 && "
-              "p_dict8";
-  }
-
-  EXPECT_EQ(p_flat->ColumnEncodings()[0], flat_spec[0]);
-  EXPECT_EQ(p_const->ColumnEncodings()[0], const_spec[0]);
-  EXPECT_EQ(p_for8->ColumnEncodings()[0], for8_spec[0]);
-  EXPECT_EQ(p_for12->ColumnEncodings()[0], for12_spec[0]);
-  EXPECT_EQ(p_dict8->ColumnEncodings()[0], dict8_spec[0]);
-
-  const std::array<int64_t, 3> flat_v{1, 2, 3};
-  const std::array<uint8_t, 3> for8_c{1, 2, 3};
-  const std::vector<uint8_t> for12_c =
-      PackUnsignedCodes(std::array<uint64_t, 3>{100, 200, 300}, 12);
-  const std::array<int64_t, 3> dict_v{1000, 2000, 3000};
-  const std::array<uint8_t, 3> dict_c{2, 0, 1};
-  std::array<int64_t, 3> out{};
-  std::array<uint8_t, 3> nulls{};
-
-  const std::array<JitColumnInput, 1> in_flat{{{.values = flat_v.data()}}};
-  const std::array<JitColumnInput, 1> in_const{{
-      {.encoding = JitColumnEncoding::kConstant, .base_value = 42},
-  }};
-  const std::array<JitColumnInput, 1> in_for8{{
-      {.encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 8,
-       .base_value = 50,
-       .packed_codes = for8_c.data()},
-  }};
-  const std::array<JitColumnInput, 1> in_for12{{
-      {.encoding = JitColumnEncoding::kForBitPack,
-       .bit_width = 12,
-       .base_value = -50,
-       .packed_codes = for12_c.data()},
-  }};
-  const std::array<JitColumnInput, 1> in_dict8{{
-      {.encoding = JitColumnEncoding::kDictInt64,
-       .bit_width = 8,
-       .packed_codes = dict_c.data(),
-       .dict_values = dict_v.data(),
-       .dict_size = dict_v.size()},
-  }};
-
-  ASSERT_TRUE(p_flat->Evaluate(in_flat, 3, out.data(), nulls.data(), nullptr));
-  EXPECT_EQ(out, (std::array<int64_t, 3>{11, 12, 13}));
-  ASSERT_TRUE(
-      p_const->Evaluate(in_const, 3, out.data(), nulls.data(), nullptr));
-  EXPECT_EQ(out, (std::array<int64_t, 3>{52, 52, 52}));
-  ASSERT_TRUE(p_for8->Evaluate(in_for8, 3, out.data(), nulls.data(), nullptr));
-  EXPECT_EQ(out, (std::array<int64_t, 3>{61, 62, 63}));
-  ASSERT_TRUE(
-      p_for12->Evaluate(in_for12, 3, out.data(), nulls.data(), nullptr));
-  EXPECT_EQ(out, (std::array<int64_t, 3>{60, 160, 260}));
-  ASSERT_TRUE(
-      p_dict8->Evaluate(in_dict8, 3, out.data(), nulls.data(), nullptr));
-  EXPECT_EQ(out, (std::array<int64_t, 3>{3010, 1010, 2010}));
-}
-
-TEST(JitTest, StageFilterProjectParityAndNullHandling) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  using Op = BinaryOperation;
-  const Schema schema(
-      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
-  auto x = ColumnValueExp("x"), y = ColumnValueExp("y");
-  auto pred = BinaryExpressionExp(
-      BinaryExpressionExp(x, Op::kGreaterThan, ConstantValueExp(Value(5))),
-      Op::kAnd,
-      BinaryExpressionExp(y, Op::kNotEquals, ConstantValueExp(Value(0))));
-  auto e0 = BinaryExpressionExp(
-      BinaryExpressionExp(x, Op::kMultiply, ConstantValueExp(Value(2))),
-      Op::kAdd, ConstantValueExp(Value(1)));
-  auto e1 = BinaryExpressionExp(y, Op::kSubtract, x);
-  const auto filter = JitBranchlessProgram::TryCompile(pred, schema);
-  const auto first = JitBranchlessProgram::TryCompile(e0, schema);
-  const auto second = JitBranchlessProgram::TryCompile(e1, schema);
-  ASSERT_TRUE(filter && first && second);
-  const std::array<int64_t, 8> xs{3, 10, 7, 20, 6, 0, 15, 8};
-  const std::array<int64_t, 8> ys{5, 0, 9, 30, 4, 1, 99, -2};
-  const std::array<uint8_t, 8> nx{0, 0, 1, 0, 0, 0, 0, 0};
-  const std::array<uint8_t, 8> ny{0, 0, 0, 0, 1, 0, 0, 0};
-  const std::array<JitColumnInput, 2> cols{{
-      {.values = xs.data(), .nulls = nx.data(), .has_nulls = true},
-      {.values = ys.data(), .nulls = ny.data(), .has_nulls = true},
-  }};
-  DataChunk input(schema);
-  for (size_t i = 0; i < xs.size(); ++i)
-    input.Append(
-        Row({nx[i] ? Value() : Value(xs[i]), ny[i] ? Value() : Value(ys[i])}));
-
-  std::array<uint8_t, 8> keep{};
-  ASSERT_TRUE(filter->Filter(cols, xs.size(), keep.data()));
-  std::vector<uint32_t> rows;
-  for (uint32_t i = 0; i < xs.size(); ++i) {
-    auto expected = pred->Evaluate(input.RowAt(i), schema);
-    ASSERT_EQ(keep[i], !expected.IsNull() && expected.Truthy());
-    if (keep[i]) rows.push_back(i);
-  }
-
-  for (bool selected : {false, true}) {
-    if (selected) {
-      input.SetSelection(rows);
-      input.MaterializeSelection();
-    }
-    ColumnVector a, b;
-    ASSERT_TRUE(TryEvaluateChunkWithJit(*first, input, &a));
-    ASSERT_TRUE(TryEvaluateChunkWithJit(*second, input, &b));
-    ASSERT_EQ(input.Size(), selected ? 3U : 8U);
-    for (size_t i = 0; i < input.Size(); ++i) {
-      const auto row = input.RowAt(i);
-      EXPECT_EQ(a.ValueAt(i), e0->Evaluate(row, schema));
-      EXPECT_EQ(b.ValueAt(i), e1->Evaluate(row, schema));
-    }
-  }
-}
-
 TEST(JitTest, StageFilterProjectSelectedRowErrorSemantics) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using Op = BinaryOperation;
-  const Schema schema("t", {Column("x", ValueType::kInt64)});
-  const auto mod = JitBranchlessProgram::TryCompile(
-      BinaryExpressionExp(ConstantValueExp(Value(10)), Op::kModulo,
-                          ColumnValueExp("x")),
-      schema);
-  ASSERT_TRUE(mod);
-  const std::array<int64_t, 4> xs{0, 3, 0, 4};
-  std::array<uint32_t, 4> rows{};
-
-  for (auto op : {Op::kNotEquals, Op::kGreaterThanEquals}) {
-    auto filter = JitInt64Kernels::CompileSelection(PredicateStage(op));
-    ASSERT_TRUE(filter);
-    const LambScalar::Input column{xs.data(), nullptr};
-    const int64_t zero = 0;
-    auto count =
-        filter->RunSelection(&column, &zero, nullptr, xs.size(), rows.data());
-    ASSERT_LE(count, xs.size());
-    DataChunk input(schema);
-    for (auto x : xs) input.Append(Row({Value(x)}));
-    input.SetSelection(std::span(rows).first(count));
-    input.MaterializeSelection();
-    ColumnVector result;
-    const bool ok = TryEvaluateChunkWithJit(*mod, input, &result);
-
-    if (op == Op::kNotEquals) {
-      ASSERT_TRUE(ok);
-      ASSERT_EQ(result.Size(), 2U);
-      EXPECT_EQ(result.ValueAt(0), Value(1));
-      EXPECT_EQ(result.ValueAt(1), Value(2));
-    } else {
-      ASSERT_EQ(count, xs.size());
-      EXPECT_FALSE(ok);
-    }
-  }
-
   const auto condition = PredicateStage(Op::kLessThan);
   auto add = JitInt64Kernels::CompileStage(AffineStage(), &condition);
   ASSERT_TRUE(add);
+  const std::array<int64_t, 4> xs{0, 3, 0, 4};
+  std::array<uint32_t, 4> rows{};
   std::array<int64_t, 4> out{};
   std::array<uint64_t, 1> nulls{};
   auto run = [&](int64_t literal) {
@@ -4196,71 +3277,6 @@ TEST(JitTest, StageFilterProjectSelectedRowErrorSemantics) {
   EXPECT_EQ(out[0], INT64_MAX);
   EXPECT_EQ(out[1], INT64_MAX);
   EXPECT_EQ(run(4), UINT64_MAX);
-}
-
-TEST(JitTest, StageFilterProjectCompressedEncodingsAndCacheIsolation) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  using Op = BinaryOperation;
-  using Enc = JitColumnEncoding;
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
-            Column("c", ValueType::kInt64)});
-  auto a = ColumnValueExp("a"), b = ColumnValueExp("b");
-  auto pred =
-      BinaryExpressionExp(a, Op::kGreaterThan, ConstantValueExp(Value(100)));
-  auto e0 = BinaryExpressionExp(b, Op::kAdd, ColumnValueExp("c"));
-  auto e1 = BinaryExpressionExp(a, Op::kSubtract, b);
-  const std::array<JitColumnEncodingSpec, 3> specs{{
-      {.encoding = Enc::kForBitPack, .bit_width = 12, .has_nulls = false},
-      {.encoding = Enc::kDictInt64, .bit_width = 8, .has_nulls = true},
-      {.encoding = Enc::kConstant, .has_nulls = false},
-  }};
-  const auto filter = JitBranchlessProgram::TryCompile(pred, schema, specs);
-  const auto first = JitBranchlessProgram::TryCompile(e0, schema, specs);
-  const auto second = JitBranchlessProgram::TryCompile(e1, schema, specs);
-  const auto flat = JitBranchlessProgram::TryCompile(e1, schema);
-  ASSERT_TRUE(filter && first && second && flat);
-  EXPECT_EQ(second->ColumnEncodings()[0], specs[0]);
-  EXPECT_EQ(flat->ColumnEncodings()[0].encoding, Enc::kFlat);
-  const auto packed =
-      PackUnsignedCodes(std::array<uint64_t, 3>{0, 100, 200}, 12);
-  const JitColumnInput amounts{.encoding = Enc::kForBitPack,
-                               .bit_width = 12,
-                               .base_value = 50,
-                               .packed_codes = packed.data()};
-  const std::array<int64_t, 2> dict{10, 20};
-  std::array<uint8_t, 3> codes{99, 1, 0}, keep{}, inactive{}, nulls{};
-  std::array<int64_t, 3> out{};
-
-  ASSERT_TRUE(filter->Filter(std::span(&amounts, 1), 3, keep.data()));
-  ASSERT_EQ(keep, (std::array<uint8_t, 3>{0, 1, 1}));
-  // An inactive dictionary lane must not cause a bounds failure. Keep
-  // its invalid code in the physical input while testing both expressions.
-  for (size_t i = 0; i < keep.size(); ++i) inactive[i] = !keep[i];
-  const JitColumnInput keys{.nulls = inactive.data(),
-                            .has_nulls = true,
-                            .encoding = Enc::kDictInt64,
-                            .bit_width = 8,
-                            .packed_codes = codes.data(),
-                            .dict_values = dict.data(),
-                            .dict_size = dict.size()};
-  const std::array<JitColumnInput, 2> bc{
-      keys, JitColumnInput{.encoding = Enc::kConstant, .base_value = 7}};
-  const std::array<JitColumnInput, 2> ab{amounts, keys};
-
-  ASSERT_TRUE(first->Evaluate(bc, 3, out.data(), nulls.data(), nullptr));
-  EXPECT_EQ(nulls, inactive);
-  EXPECT_EQ(out[1], 27);
-  EXPECT_EQ(out[2], 17);
-  ASSERT_TRUE(second->Evaluate(ab, 3, out.data(), nulls.data(), nullptr));
-  EXPECT_EQ(nulls, inactive);
-  EXPECT_EQ(out[1], 130);
-  EXPECT_EQ(out[2], 240);
-  inactive[0] = 0;
-  EXPECT_FALSE(first->Evaluate(bc, 3, out.data(), nulls.data(), nullptr));
-  inactive[0] = 1;
-  codes[1] = dict.size();
-  EXPECT_FALSE(second->Evaluate(ab, 3, out.data(), nulls.data(), nullptr));
 }
 
 TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
@@ -4357,43 +3373,6 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
   for (size_t i = 2; i < 5; ++i) {
     EXPECT_EQ(slots[i].count, 4);
     EXPECT_EQ(tags[i], 1);
-  }
-}
-
-TEST(JitTest, FilterUsesTypedTruthAndCachePreservesOutputType) {
-  if (!JitInt64Kernels::Available()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-  for (const auto type :
-       {ValueType::kInt64, ValueType::kDate, ValueType::kDouble}) {
-    SCOPED_TRACE(static_cast<int>(type));
-    const Schema schema("t", {Column("x", type)});
-    const auto bc = BytecodeCompiler::Compile(ColumnValueExp("x"), schema);
-    ASSERT_TRUE(bc);
-    const auto jit = JitBranchlessProgram::Compile(*bc, schema);
-    ASSERT_TRUE(jit);
-    EXPECT_EQ(jit->ResultType(), type);
-    const bool dbl = type == ValueType::kDouble;
-    const std::array<int64_t, 4> values{
-        0, dbl ? std::bit_cast<int64_t>(-0.0) : 1,
-        dbl ? std::bit_cast<int64_t>(std::numeric_limits<double>::quiet_NaN())
-            : 2,
-        3};
-    const std::array<uint8_t, 4> nulls{0, 0, 0, 1};
-    const std::array<JitColumnInput, 1> cols{
-        {{.values = values.data(), .nulls = nulls.data(), .has_nulls = true}}};
-    std::array<uint8_t, 4> keep{}, out_nulls{};
-    std::array<int64_t, 4> out{};
-
-    ASSERT_TRUE(jit->Filter(cols, values.size(), keep.data()));
-    ASSERT_TRUE(jit->Evaluate(cols, values.size(), out.data(), out_nulls.data(),
-                              nullptr));
-    EXPECT_EQ(out_nulls, nulls);
-    const std::array<uint8_t, 4> expected{type == ValueType::kDate, !dbl, 1, 0};
-    EXPECT_EQ(keep, expected);
-    for (size_t i = 0; i < expected.size(); ++i) {
-      if (!nulls[i]) EXPECT_EQ(out[i], values[i]);
-    }
   }
 }
 
@@ -4495,153 +3474,6 @@ TEST(JitTest, GroupSumPreservesHighWordsAndRollsBackRejectedRows) {
   EXPECT_EQ(slots[0].IntTotal(), (platform::Int128{INT64_MIN} - 1) * weight);
 }
 
-TEST(JitTest, ScalarMergesNullabilityAndMasksInactiveOverflow) {
-  const Schema schema(
-      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
-  BytecodeProgram program;
-  program.SetResultType(ValueType::kInt64);
-  using enum BytecodeOp;
-  program.AddInstruction({.opcode = kLoadColumn, .operand = 0});
-  program.AddInstruction({.opcode = kJumpIfNotNull, .jump_target = 4});
-  program.AddInstruction({.opcode = kPop, .operand = 0});
-  program.AddInstruction({.opcode = kLoadColumn, .operand = 1});
-  program.AddInstruction({.opcode = kAbs});
-  auto jit = JitBranchlessProgram::Compile(program, schema);
-  if (!JitInt64Kernels::Available()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-  ASSERT_TRUE(jit);
-  const std::array<int64_t, 3> x{7, 0, 0};
-  const std::array<int64_t, 3> y{std::numeric_limits<int64_t>::min(), -9, 0};
-  std::array<uint8_t, 3> xn{0, 1, 1};
-  const std::array<uint8_t, 3> yn{0, 0, 1};
-  const std::array<JitColumnInput, 2> cols{
-      {{.values = x.data(), .nulls = xn.data(), .has_nulls = true},
-       {.values = y.data(), .nulls = yn.data(), .has_nulls = true}}};
-  std::array<int64_t, 3> values{};
-  std::array<uint8_t, 3> nulls{};
-  bool any = false;
-
-  ASSERT_TRUE(jit->Evaluate(cols, 3, values.data(), nulls.data(), &any));
-
-  EXPECT_EQ(values[0], 7);
-  EXPECT_EQ(values[1], 9);
-  EXPECT_TRUE(any);
-  EXPECT_EQ(nulls, (std::array<uint8_t, 3>{0, 0, 1}));
-  xn[0] = 1;
-  EXPECT_FALSE(jit->Evaluate(cols, 3, values.data(), nulls.data(), &any));
-}
-
-TEST(JitTest, ScalarThreeWayMergeKeepsOnlyActivePoppedErrors) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT unavailable";
-  const Schema schema(
-      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
-            Column("z", ValueType::kInt64)});
-  BytecodeProgram program;
-  program.SetResultType(ValueType::kInt64);
-  using enum BytecodeOp;
-  // COALESCE(x, y, z), checking ABS(z) only on the last arm.
-  program.AddInstruction({.opcode = kLoadColumn, .operand = 0});
-  program.AddInstruction({.opcode = kJumpIfNotNull, .jump_target = 9});
-  program.AddInstruction({.opcode = kPop});
-  program.AddInstruction({.opcode = kLoadColumn, .operand = 1});
-  program.AddInstruction({.opcode = kJumpIfNotNull, .jump_target = 6});
-  program.AddInstruction({.opcode = kPop});
-  program.AddInstruction({.opcode = kLoadColumn, .operand = 2});
-  program.AddInstruction({.opcode = kDup});
-  program.AddInstruction({.opcode = kAbs});
-  program.AddInstruction({.opcode = kPop});
-  auto jit = JitBranchlessProgram::Compile(program, schema);
-  ASSERT_TRUE(jit);
-  constexpr auto min = std::numeric_limits<int64_t>::min();
-  const std::array<int64_t, 4> x{5, 0, 0, 0}, y{7, 0, 0, 0}, z{min, min, -4, 0};
-  const std::array<uint8_t, 4> xn{0, 1, 1, 1}, zn{0, 0, 0, 1};
-  std::array<uint8_t, 4> yn{0, 0, 1, 1};
-  const std::array<JitColumnInput, 3> cols{
-      {{.values = x.data(), .nulls = xn.data(), .has_nulls = true},
-       {.values = y.data(), .nulls = yn.data(), .has_nulls = true},
-       {.values = z.data(), .nulls = zn.data(), .has_nulls = true}}};
-  std::array<int64_t, 4> values{};
-  std::array<uint8_t, 4> nulls{}, keep{};
-  bool any = false;
-
-  ASSERT_TRUE(jit->Evaluate(cols, 4, values.data(), nulls.data(), &any));
-  ASSERT_TRUE(jit->Filter(cols, 4, keep.data()));
-
-  EXPECT_TRUE(any);
-  EXPECT_EQ(values[0], 5);
-  EXPECT_EQ(values[1], 0);
-  EXPECT_EQ(values[2], -4);
-  EXPECT_EQ(nulls, (std::array<uint8_t, 4>{0, 0, 0, 1}));
-  EXPECT_EQ(keep, (std::array<uint8_t, 4>{1, 0, 1, 0}));
-  yn[1] = 1;
-  EXPECT_FALSE(jit->Evaluate(cols, 4, values.data(), nulls.data(), &any));
-  EXPECT_FALSE(jit->Filter(cols, 4, keep.data()));
-}
-
-TEST(JitTest, CacheKeyDistinguishesJumpStrictBoolOperand) {
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-  auto make_prog = [](uint16_t strict_operand) {
-    BytecodeProgram prog;
-    prog.SetResultType(ValueType::kInt64);
-    prog.AddInstruction(
-        BytecodeInstruction{.opcode = BytecodeOp::kLoadColumn, .operand = 0});
-    prog.AddInstruction(BytecodeInstruction{.opcode = BytecodeOp::kJumpIfTrue,
-                                            .operand = strict_operand,
-                                            .jump_target = 3});
-    prog.AddInstruction(
-        BytecodeInstruction{.opcode = BytecodeOp::kLoadColumn, .operand = 1});
-    prog.AddInstruction(BytecodeInstruction{.opcode = BytecodeOp::kBinaryInt64,
-                                            .binary = BinaryOperation::kOr});
-    return prog;
-  };
-  const BytecodeProgram lax_prog = make_prog(0);
-  const BytecodeProgram strict_prog = make_prog(1);
-
-  auto jit_lax = JitBranchlessProgram::Compile(lax_prog, schema);
-  auto jit_strict = JitBranchlessProgram::Compile(strict_prog, schema);
-  if (!jit_lax.has_value() || !jit_strict.has_value()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const std::array<int64_t, 1> a_vals{2};
-  const std::array<int64_t, 1> b_vals{0};
-  const std::array<JitColumnInput, 2> cols{
-      {{.values = a_vals.data()}, {.values = b_vals.data()}}};
-  int64_t out_val = 0;
-  uint8_t out_null = 0;
-
-  EXPECT_TRUE(
-      jit_lax->Evaluate(cols, 1, &out_val, &out_null, nullptr, nullptr));
-  EXPECT_FALSE(
-      jit_strict->Evaluate(cols, 1, &out_val, &out_null, nullptr, nullptr));
-
-  uint8_t keep = 0;
-  EXPECT_TRUE(jit_lax->Filter(cols, 1, &keep));
-  EXPECT_FALSE(jit_strict->Filter(cols, 1, &keep));
-}
-
-TEST(JitTest, BranchlessEvaluateRejectsAliasedOutputBuffers) {
-  const Schema schema("t", {Column("a", ValueType::kInt64)});
-  const auto bc = BytecodeCompiler::Compile(ColumnValueExp("a"), schema,
-                                            BytecodeCompiler::Context::kValue);
-  if (!(bc.has_value())) {
-    FAIL() << "Expected a value for bc";
-  }
-  auto jit = JitBranchlessProgram::Compile(*bc, schema);
-  if (!jit.has_value()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const std::array<int64_t, 1> a_vals{9};
-  const std::array<JitColumnInput, 1> cols{{{.values = a_vals.data()}}};
-  int64_t buf = 0;
-
-  EXPECT_FALSE(jit->Evaluate(cols, 1, &buf, reinterpret_cast<uint8_t*>(&buf),
-                             nullptr, nullptr));
-}
-
 TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const auto condition = PredicateStage(BinaryOperation::kGreaterThan);
@@ -4664,45 +3496,6 @@ TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
   EXPECT_EQ(output[1], 9);
   EXPECT_EQ(indices[0], 1U);
   EXPECT_EQ(indices[1], 3U);
-}
-
-TEST(JitTest, CodeReclaimExcludesLazyMetadataFromReleasedBytes) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  using Registry = jit_detail::JitCacheRegistry;
-  auto& cache = Registry::Global();
-  auto& budget = ProcessMemoryBudget::Global();
-  cache.Reclaim(SIZE_MAX);
-  const auto baseline = budget.ColumnarUsed();
-  const Schema schema("t", {Column("a", ValueType::kInt64)});
-  const auto expr = BinaryExpressionExp(
-      ColumnValueExp("a"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
-  {
-    auto program = JitBranchlessProgram::TryCompile(expr, schema);
-    ASSERT_TRUE(program);
-  }
-  const auto metadata = cache.TotalCachedBytes();
-  ASSERT_GT(metadata, 0U);
-  EXPECT_EQ(cache.Reclaim(1, Registry::Mode::kReleaseCode), 0U);
-  EXPECT_EQ(cache.TotalCachedBytes(), metadata);
-
-  {
-    auto program = JitBranchlessProgram::TryCompile(expr, schema);
-    ASSERT_TRUE(program);
-    const int64_t input = 3;
-    std::array<JitColumnInput, 1> columns{{{.values = &input}}};
-    int64_t value{};
-    uint8_t is_null{};
-    bool any_null{};
-    ASSERT_TRUE(program->Evaluate(columns, 1, &value, &is_null, &any_null));
-    ASSERT_EQ(value, 4);
-  }
-  const auto code = budget.ColumnarUsed() - baseline;
-
-  ASSERT_GT(code, 0U);
-  EXPECT_EQ(cache.TotalCachedBytes(), metadata + code);
-  EXPECT_EQ(cache.Reclaim(1, Registry::Mode::kReleaseCode), code);
-  EXPECT_EQ(cache.TotalCachedBytes(), 0U);
-  EXPECT_EQ(budget.ColumnarUsed(), baseline);
 }
 
 TEST(JitTest, PoolPressureSkipsPinnedCodeAndReclaimsNextKernel) {
@@ -4766,134 +3559,48 @@ TEST(JitTest, TightPoolReusesResidentCodeAndDefersColdCompilation) {
   EXPECT_TRUE(JitInt64Kernels::CompileStage(fresh).has_value());
 }
 
-TEST(JitTest, RejectedVariantFallsBackUntilRebound) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const Schema schema("pressure", {Column("a", ValueType::kInt64)});
-  const auto expr =
-      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
-                          ConstantValueExp(Value(int64_t{13})));
-  auto prog = JitBranchlessProgram::TryCompile(expr, schema);
-  ASSERT_TRUE(prog.has_value());
-  auto& budget = ProcessMemoryBudget::Global();
-  const auto saved = budget.ColumnarPoolLimit();
-  const ScopeExit restore([&] { budget.SetColumnarPoolLimitForTest(saved); });
-  int64_t input = 4, output = 0;
-  uint8_t null = 0;
-  bool any_null = false;
-  const std::array<JitColumnInput, 1> cols{{{.values = &input}}};
-
-  budget.SetColumnarPoolLimitForTest(1);
-  EXPECT_FALSE(prog->Evaluate(cols, 1, &output, &null, &any_null));
-  budget.SetColumnarPoolLimitForTest(saved);
-  EXPECT_FALSE(prog->Evaluate(cols, 1, &output, &null, &any_null));
-  auto rebound = JitBranchlessProgram::TryCompile(expr, schema);
-
-  ASSERT_TRUE(rebound.has_value());
-  ASSERT_TRUE(rebound->Evaluate(cols, 1, &output, &null, &any_null));
-  EXPECT_EQ(output, 52);
-}
-
-TEST(JitTest, BranchlessProgramCompilesVariantsOnDemand) {
-  const Schema schema("lazy_var", {Column("a", ValueType::kInt64),
-                                   Column("b", ValueType::kInt64)});
-  const Expression expr = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
-                          ConstantValueExp(Value(int64_t{7}))),
-      BinaryOperation::kAdd, ColumnValueExp("b"));
-  const ScopedEnvVar disable_fast_compose("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
-  auto prog = JitBranchlessProgram::TryCompile(expr, schema);
-  if (!prog.has_value()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const size_t initial_variants = prog->CompiledVariantCountForTest();
-  const std::array<int64_t, 4> a{1, 2, 3, 4};
-  const std::array<int64_t, 4> b{10, 20, 30, 40};
-  const std::array<uint8_t, 4> a_null{0, 1, 0, 0};
-  const std::array<JitColumnInput, 2> nonnull_cols{
-      {{.values = a.data()}, {.values = b.data()}}};
-  const std::array<JitColumnInput, 2> nullable_cols{
-      {{.values = a.data(), .nulls = a_null.data(), .has_nulls = true},
-       {.values = b.data()}}};
-  std::array<int64_t, 4> out_v{};
-  std::array<uint8_t, 4> out_n{};
-  bool any_null = false;
-  ASSERT_TRUE(
-      prog->Evaluate(nonnull_cols, 4, out_v.data(), out_n.data(), &any_null));
-  const size_t after_eval_variants = prog->CompiledVariantCountForTest();
-  std::array<uint8_t, 4> keep{};
-  ASSERT_TRUE(prog->Filter(nullable_cols, 4, keep.data()));
-  const size_t after_filter_variants = prog->CompiledVariantCountForTest();
-
-  EXPECT_LE(initial_variants, 1U);
-  EXPECT_EQ(after_eval_variants, 1U);
-  EXPECT_EQ(after_filter_variants, 2U);
-  const auto compile_ms = prog->CompileMilliseconds();
-
-  // Rebinding the same program reuses both materialized variants.
-  auto rebound = JitBranchlessProgram::TryCompile(expr, schema);
-  ASSERT_TRUE(rebound);
-  EXPECT_EQ(rebound->CompiledVariantCountForTest(), after_filter_variants);
-  decltype(out_v) replay_v{};
-  decltype(out_n) replay_n{}, replay_keep{};
-  bool replay_any = true;
-  ASSERT_TRUE(rebound->Evaluate(nonnull_cols, 4, replay_v.data(),
-                                replay_n.data(), &replay_any));
-  ASSERT_TRUE(rebound->Filter(nullable_cols, 4, replay_keep.data()));
-
-  EXPECT_EQ(rebound->CompiledVariantCountForTest(), after_filter_variants);
-  EXPECT_DOUBLE_EQ(rebound->CompileMilliseconds(), compile_ms);
-  EXPECT_EQ(replay_v, out_v);
-  EXPECT_EQ(replay_n, out_n);
-  EXPECT_EQ(replay_keep, keep);
-  EXPECT_EQ(replay_any, any_null);
-  EXPECT_FALSE(any_null);
-  EXPECT_EQ(out_v[0], 17);
-  EXPECT_EQ(out_v[3], 68);
-  EXPECT_EQ(keep[0], 1);
-  EXPECT_EQ(keep[1], 0);
-  EXPECT_EQ(keep[2], 1);
-  EXPECT_EQ(keep[3], 1);
-}
-
 TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
-  const Schema schema("sf_par", {Column("a", ValueType::kInt64),
-                                 Column("b", ValueType::kInt64)});
-  const ScopedEnvVar disable_fast_compose("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
   constexpr size_t kWorkers = 8;
   std::array<int64_t, kWorkers> shared_out{};
   std::array<int64_t, kWorkers> distinct_out{};
-  std::array<std::optional<JitBranchlessProgram>, kWorkers> held_progs;
-  const Expression shared_expr = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
-                          ConstantValueExp(Value(int64_t{19}))),
-      BinaryOperation::kAdd, ColumnValueExp("b"));
+  std::array<std::optional<JitInt64Kernels>, kWorkers> held_kernels;
+  const LambScalar shared_stage = AffineStage();
+  const int64_t shared_lits[] = {19, 5};
 
   const Status st = RunParallelTasks(kWorkers, [&](size_t wid) {
-    const std::array<int64_t, 1> a{static_cast<int64_t>(wid + 1)};
-    const std::array<int64_t, 1> b{5};
-    const std::array<JitColumnInput, 2> cols{
-        {{.values = a.data()}, {.values = b.data()}}};
+    const int64_t a = static_cast<int64_t>(wid + 1);
+    const LambScalar::Input in{&a, nullptr};
     int64_t v = 0;
-    uint8_t n = 0;
-    bool any_null = false;
+    uint64_t n = 1;
 
-    auto sp = JitBranchlessProgram::TryCompile(shared_expr, schema);
-    if (sp.has_value() && sp->Evaluate(cols, 1, &v, &n, &any_null)) {
+    auto sk = JitInt64Kernels::CompileStage(shared_stage);
+    if (sk.has_value() &&
+        sk->RunStage(&in, shared_lits, nullptr, 1, &v, &n) == 1U && n == 0U) {
       shared_out[wid] = v;
     }
 
-    Expression uniq = ColumnValueExp("a");
+    using enum LambScalar::Kind;
+    LambScalar uniq;
+    uniq.code.push_back({kInput, 0, 0, {}, ValueType::kInt64});
+    uint32_t cur = 0;
+    std::vector<int64_t> lits;
+    lits.reserve(wid + 1);
     for (size_t k = 0; k <= wid; ++k) {
-      uniq = BinaryExpressionExp(
-          uniq, BinaryOperation::kAdd,
-          ConstantValueExp(Value(static_cast<int64_t>(101 + k))));
+      const auto lit_idx = static_cast<uint32_t>(uniq.code.size());
+      uniq.code.push_back(
+          {kFrameSlot, static_cast<uint32_t>(k), 0, {}, ValueType::kInt64});
+      const auto add_idx = static_cast<uint32_t>(uniq.code.size());
+      uniq.code.push_back(
+          {kBinary, cur, lit_idx, BinaryOperation::kAdd, ValueType::kInt64});
+      cur = add_idx;
+      lits.push_back(static_cast<int64_t>(101 + k));
     }
-    const std::array<JitColumnInput, 1> a_col{{{.values = a.data()}}};
-    auto dp = JitBranchlessProgram::TryCompile(uniq, schema);
-    if (dp.has_value() && dp->Evaluate(a_col, 1, &v, &n, &any_null)) {
+    uniq.SyncSlotCounts();
+    auto dk = JitInt64Kernels::CompileStage(uniq);
+    if (dk.has_value() &&
+        dk->RunStage(&in, lits.data(), nullptr, 1, &v, &n) == 1U && n == 0U) {
       distinct_out[wid] = v;
-      held_progs[wid] = std::move(*dp);
+      held_kernels[wid] = std::move(*dk);
     }
   });
   ASSERT_TRUE(st.ok());
@@ -4907,7 +3614,7 @@ TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
     EXPECT_EQ(before_reclaim_bytes, 0U);
     EXPECT_EQ(reclaimed, 0U);
     for (size_t wid = 0; wid < kWorkers; ++wid) {
-      EXPECT_FALSE(held_progs[wid]);
+      EXPECT_FALSE(held_kernels[wid]);
       EXPECT_EQ(shared_out[wid], 0);
       EXPECT_EQ(distinct_out[wid], 0);
     }
@@ -4916,202 +3623,32 @@ TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
   for (size_t wid = 0; wid < kWorkers; ++wid) {
     EXPECT_EQ(shared_out[wid], static_cast<int64_t>(((wid + 1) * 19) + 5));
     auto expected_distinct = static_cast<int64_t>(wid + 1);
+    std::vector<int64_t> lits;
+    lits.reserve(wid + 1);
     for (size_t k = 0; k <= wid; ++k) {
       expected_distinct += static_cast<int64_t>(101 + k);
+      lits.push_back(static_cast<int64_t>(101 + k));
     }
     EXPECT_EQ(distinct_out[wid], expected_distinct);
-    auto& held = held_progs[wid];
-    if (!held.has_value()) {
-      FAIL() << "held_progs[" << wid << "] missing";
-    }
-    const std::array<int64_t, 1> a{static_cast<int64_t>(wid + 1)};
-    const std::array<JitColumnInput, 1> a_col{{{.values = a.data()}}};
+    auto& held = held_kernels[wid];
+    ASSERT_TRUE(held.has_value()) << "held_kernels[" << wid << "] missing";
+    const int64_t a = static_cast<int64_t>(wid + 1);
+    const LambScalar::Input in{&a, nullptr};
     int64_t v = 0;
-    uint8_t n = 0;
-    bool any_null = false;
-    EXPECT_TRUE(held->Evaluate(a_col, 1, &v, &n, &any_null));
+    uint64_t n = 1;
+    EXPECT_EQ(held->RunStage(&in, lits.data(), nullptr, 1, &v, &n), 1U);
+    EXPECT_EQ(n, 0U);
     EXPECT_EQ(v, expected_distinct);
   }
-  for (auto& prog : held_progs) {
-    prog.reset();
+  for (auto& k : held_kernels) {
+    k.reset();
   }
   EXPECT_GT(before_reclaim_bytes, 0U);
   EXPECT_GT(reclaimed, 0U);
   EXPECT_GT(jit_detail::TotalJitRemovalsForTest(), removals_before);
 }
 
-TEST(JitTest, BranchlessLazyVariantUpdatesCacheRegistryBytes) {
-  const Schema schema("lazy_bytes", {Column("a", ValueType::kInt64),
-                                     Column("b", ValueType::kInt64)});
-  const Expression expr = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
-                          ConstantValueExp(Value(int64_t{23}))),
-      BinaryOperation::kAdd, ColumnValueExp("b"));
-  const ScopedEnvVar disable_fast_compose("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
-  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
-  const size_t baseline =
-      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
-  const std::array<int64_t, 4> a{1, 2, 3, 4};
-  const std::array<int64_t, 4> b{10, 20, 30, 40};
-  const std::array<uint8_t, 4> a_null{0, 1, 0, 0};
-  const std::array<JitColumnInput, 2> nonnull_cols{
-      {{.values = a.data()}, {.values = b.data()}}};
-  const std::array<JitColumnInput, 2> nullable_cols{
-      {{.values = a.data(), .nulls = a_null.data(), .has_nulls = true},
-       {.values = b.data()}}};
-  std::array<int64_t, 4> out_v{};
-  std::array<uint8_t, 4> out_n{};
-  std::array<uint8_t, 4> keep{};
-  bool any_null = false;
-
-  auto prog = JitBranchlessProgram::TryCompile(expr, schema);
-  if (!prog.has_value()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-  ASSERT_EQ(prog->CompiledVariantCountForTest(), 0U);
-  const size_t after_compile =
-      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
-  ASSERT_TRUE(
-      prog->Evaluate(nonnull_cols, 4, out_v.data(), out_n.data(), &any_null));
-  ASSERT_EQ(prog->CompiledVariantCountForTest(), 1U);
-  const size_t after_eval =
-      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
-  ASSERT_TRUE(prog->Filter(nullable_cols, 4, keep.data()));
-  ASSERT_EQ(prog->CompiledVariantCountForTest(), 2U);
-  const size_t after_filter =
-      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
-  const size_t reclaimed =
-      jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
-
-  EXPECT_GT(after_compile, baseline);
-  EXPECT_GT(after_eval, after_compile);
-  EXPECT_GT(after_filter, after_eval);
-  EXPECT_EQ(reclaimed, after_filter - baseline);
-  EXPECT_EQ(jit_detail::JitCacheRegistry::Global().TotalCachedBytes(),
-            baseline);
-}
-
-TEST(JitTest, BranchlessChunkAndColumnBindingsShareOnlyMatchingCode) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const ScopedEnvVar enable_fc("TINYLAMB_DISABLE_FAST_COMPOSE", "0");
-  const Schema schema(
-      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
-  auto compile = [&](const char* name, BinaryOperation op, int64_t literal) {
-    return BytecodeCompiler::Compile(
-        BinaryExpressionExp(ColumnValueExp(name), op,
-                            ConstantValueExp(Value(literal))),
-        schema);
-  };
-  auto x = compile("x", BinaryOperation::kAdd, 3);
-  auto y = compile("y", BinaryOperation::kAdd, 7);
-  auto product = compile("y", BinaryOperation::kMultiply, 7);
-  ASSERT_TRUE(x && y && product);
-  DataChunk input(schema);
-  input.Append(Row({Value(4), Value(9)}));
-  input.Append(Row({Value(), Value(3)}));
-
-  auto first = JitBranchlessProgram::Compile(*x, schema);
-  ASSERT_TRUE(first);
-  const auto before = JitBranchlessProgram::GetFastComposeStats();
-  auto second = JitBranchlessProgram::CompileForChunk(*y, schema);
-  ASSERT_TRUE(second);
-  const auto after = JitBranchlessProgram::GetFastComposeStats();
-  auto different = JitBranchlessProgram::CompileForChunk(*product, schema);
-  ASSERT_TRUE(different);
-
-  EXPECT_EQ(after.stencil_hits, before.stencil_hits + 1);
-  EXPECT_EQ(after.stencil_misses, before.stencil_misses);
-  ColumnVector out;
-  ASSERT_TRUE(TryEvaluateChunkWithJit(*second, input, &out));
-  EXPECT_EQ(out.ValueAt(0), Value(16));
-  EXPECT_EQ(out.ValueAt(1), Value(10));
-  ASSERT_TRUE(TryEvaluateChunkWithJit(*different, input, &out));
-  EXPECT_EQ(out.ValueAt(0), Value(63));
-  ASSERT_TRUE(TryEvaluateChunkWithJit(*first, input, &out));
-  EXPECT_EQ(out.ValueAt(0), Value(7));
-  EXPECT_TRUE(out.ValueAt(1).IsNull());
-}
-
-TEST(JitTest, BranchlessParameterizesInRangeDivAndModConstants) {
-  const Schema schema("param_ops", {Column("x", ValueType::kInt64)});
-  const ScopedEnvVar enable_fc("TINYLAMB_DISABLE_FAST_COMPOSE", "0");
-  ASSERT_TRUE(JitBranchlessProgram::IsFastComposeEnabled());
-
-  auto make_in_range_bc = [&](int64_t lo, int64_t hi) {
-    const Expression expr = BinaryExpressionExp(
-        BinaryExpressionExp(ColumnValueExp("x"),
-                            BinaryOperation::kGreaterThanEquals,
-                            ConstantValueExp(Value(lo))),
-        BinaryOperation::kAnd,
-        BinaryExpressionExp(ColumnValueExp("x"),
-                            BinaryOperation::kLessThanEquals,
-                            ConstantValueExp(Value(hi))));
-    auto bc = BytecodeCompiler::Compile(expr, schema,
-                                        BytecodeCompiler::Context::kFilter);
-    if (!bc.has_value()) {
-      ADD_FAILURE() << "expected bytecode for IN range";
-      return BytecodeProgram{};
-    }
-    return std::move(*bc);
-  };
-  auto make_divmod_bc = [&](bool is_div, int64_t divisor) {
-    const Expression expr = FunctionCallExp(
-        is_div ? "div" : "mod",
-        {ColumnValueExp("x"), ConstantValueExp(Value(divisor))});
-    auto bc = BytecodeCompiler::Compile(expr, schema,
-                                        BytecodeCompiler::Context::kValue);
-    if (!bc.has_value()) {
-      ADD_FAILURE() << "expected bytecode for div/mod";
-      return BytecodeProgram{};
-    }
-    return std::move(*bc);
-  };
-
-  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
-  JitBranchlessProgram::ResetFastComposeStats();
-  auto in1 = JitBranchlessProgram::Compile(make_in_range_bc(10, 20), schema);
-  if (!in1.has_value()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-  auto in2 = JitBranchlessProgram::Compile(make_in_range_bc(100, 110), schema);
-  if (!in2.has_value()) {
-    FAIL() << "in2 failed to compile";
-  }
-  auto div1 = JitBranchlessProgram::Compile(make_divmod_bc(true, 7), schema);
-  auto div2 = JitBranchlessProgram::Compile(make_divmod_bc(true, -13), schema);
-  auto mod1 = JitBranchlessProgram::Compile(make_divmod_bc(false, 7), schema);
-  auto mod2 = JitBranchlessProgram::Compile(make_divmod_bc(false, 11), schema);
-  if (!div1.has_value() || !div2.has_value() || !mod1.has_value() ||
-      !mod2.has_value()) {
-    FAIL() << "div/mod failed to compile";
-  }
-
-  const auto stats = JitBranchlessProgram::GetFastComposeStats();
-  EXPECT_EQ(stats.stencil_misses, 3U);
-  EXPECT_EQ(stats.stencil_hits, 3U);
-
-  const std::array<int64_t, 5> xs{-26, 15, 100, 105, 200};
-  const std::array<JitColumnInput, 1> cols{{{.values = xs.data(),
-                                             .has_bounds = true,
-                                             .min_value = -26,
-                                             .max_value = 200}}};
-  std::array<int64_t, 5> out{};
-  std::array<uint8_t, 5> nulls{};
-  bool any_null = false;
-
-  ASSERT_TRUE(in1->Evaluate(cols, 5, out.data(), nulls.data(), &any_null));
-  EXPECT_EQ(out, (std::array<int64_t, 5>{0, 1, 0, 0, 0}));
-  ASSERT_TRUE(in2->Evaluate(cols, 5, out.data(), nulls.data(), &any_null));
-  EXPECT_EQ(out, (std::array<int64_t, 5>{0, 0, 1, 1, 0}));
-  ASSERT_TRUE(div2->Evaluate(cols, 5, out.data(), nulls.data(), &any_null));
-  EXPECT_EQ(out, (std::array<int64_t, 5>{2, -1, -7, -8, -15}));
-  ASSERT_TRUE(mod2->Evaluate(cols, 5, out.data(), nulls.data(), &any_null));
-  EXPECT_EQ(out, (std::array<int64_t, 5>{-4, 4, 1, 6, 2}));
-}
-
 TEST(JitTest, DisableEnvFlagsTreatFalsyZeroAsEnabled) {
-  const ScopedEnvVar fc_zero("TINYLAMB_DISABLE_FAST_COMPOSE", "0");
-  EXPECT_TRUE(JitBranchlessProgram::IsFastComposeEnabled());
   const ScopedEnvVar opt_zero("TINYLAMB_JIT_DISABLE_OPT", "0");
   if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
@@ -5119,322 +3656,6 @@ TEST(JitTest, DisableEnvFlagsTreatFalsyZeroAsEnabled) {
 
   ASSERT_TRUE(JitInt64Kernels::CompileSelection(
       PredicateStage(BinaryOperation::kEquals)));
-
-  const ScopedEnvVar fc_one("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
-  EXPECT_FALSE(JitBranchlessProgram::IsFastComposeEnabled());
-}
-
-TEST(JitTest, UnsupportedCompositeTypesFallback) {
-  const Schema composite_schema(
-      "comp", {Column("b", ValueType::kBytes), Column("s", ValueType::kStruct),
-               Column("a", ValueType::kArray)});
-  for (const char* col_name : {"b", "s", "a"}) {
-    const Expression is_not_null = UnaryExpressionExp(
-        ColumnValueExp(col_name), UnaryOperation::kIsNotNull);
-    const auto bc = BytecodeCompiler::Compile(is_not_null, composite_schema);
-    if (bc.has_value()) {
-      EXPECT_FALSE(
-          JitBranchlessProgram::Compile(*bc, composite_schema).has_value());
-    }
-  }
-}
-
-TEST(JitTest, CachedExpressionsFeedSelectedReductionWithLocalBindings) {
-  const Schema schema1(
-      "t1",
-      {Column("k1", ValueType::kInt64), Column("pad1", ValueType::kInt64),
-       Column("pad2", ValueType::kInt64), Column("v1", ValueType::kInt64)});
-  const Schema schema2(
-      "t2", {Column("pad0", ValueType::kInt64), Column("k2", ValueType::kInt64),
-             Column("v2", ValueType::kInt64)});
-
-  const Expression pred1 =
-      BinaryExpressionExp(ColumnValueExp("k1"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(int64_t{10})));
-  const std::array<Expression, 1> outs1{ColumnValueExp("v1")};
-  const Expression pred2 =
-      BinaryExpressionExp(ColumnValueExp("k2"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(int64_t{10})));
-  const std::array<Expression, 1> outs2{ColumnValueExp("v2")};
-
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  auto p1 = JitBranchlessProgram::TryCompile(pred1, schema1);
-  auto p2 = JitBranchlessProgram::TryCompile(pred2, schema2);
-  auto v1 = JitBranchlessProgram::TryCompile(outs1[0], schema1);
-  auto v2 = JitBranchlessProgram::TryCompile(outs2[0], schema2);
-  ASSERT_TRUE(p1 && p2 && v1 && v2);
-  EXPECT_EQ(p1->ReferencedColumns(), std::vector<uint16_t>{0});
-  EXPECT_EQ(p2->ReferencedColumns(), std::vector<uint16_t>{1});
-  EXPECT_EQ(v1->ReferencedColumns(), std::vector<uint16_t>{3});
-  EXPECT_EQ(v2->ReferencedColumns(), std::vector<uint16_t>{2});
-  const std::array<int64_t, 4> keys{5, 20, 3, 30}, values{100, 200, 300, 400};
-  const std::array<JitColumnInput, 1> key_input{{{.values = keys.data()}}},
-      value_input{{{.values = values.data()}}};
-  std::array<uint8_t, 4> keep{}, nulls{};
-  std::array<int64_t, 4> result{};
-
-  ASSERT_TRUE(p2->Filter(key_input, 4, keep.data()));
-  ASSERT_TRUE(
-      v2->Evaluate(value_input, 4, result.data(), nulls.data(), nullptr));
-  std::vector<uint32_t> selected;
-  for (uint32_t i = 0; i < 4; ++i)
-    if (keep[i]) selected.push_back(i);
-
-  ASSERT_EQ(selected, (std::vector<uint32_t>{1, 3}));
-  EXPECT_EQ(result[selected[0]], 200);
-  EXPECT_EQ(result[selected[1]], 400);
-  const JitGroupAggSpec specs[] = {
-      {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
-  auto agg = JitGroupAggKernel::Compile(specs);
-  ASSERT_TRUE(agg);
-  const uint32_t groups[] = {0, 0};
-  const int64_t* cols[] = {result.data()};
-  const uint64_t* bits[] = {nullptr};
-  JitGroupAggSlot state{};
-  uint8_t meta = 0;
-  ASSERT_EQ(
-      agg->Execute(groups, 2, cols, bits, &state, &meta, selected.data(), 0),
-      2U);
-  EXPECT_EQ(state.count, 2);
-  EXPECT_EQ(state.value, 600);
-}
-
-TEST(JitTest, ExtractDatePartAndDictVarcharCaseMatchAst) {
-  if (!JitInt64Kernels::Available()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const Schema schema("t", {Column("d", ValueType::kDate),
-                            Column("p_type", ValueType::kVarChar),
-                            Column("price", ValueType::kDouble)});
-  const Expression yr_expr =
-      FunctionCallExp("extract_year", {ColumnValueExp("d")});
-  const Expression mo_expr =
-      FunctionCallExp("extract_month", {ColumnValueExp("d")});
-  const Expression dy_expr =
-      FunctionCallExp("extract_day", {ColumnValueExp("d")});
-  const Expression case_expr = CaseExpressionExp(
-      {{BinaryExpressionExp(ColumnValueExp("p_type"), BinaryOperation::kLike,
-                            ConstantValueExp(Value("PROMO%"))),
-        BinaryExpressionExp(ColumnValueExp("price"), BinaryOperation::kMultiply,
-                            ConstantValueExp(Value(0.9)))}},
-      ConstantValueExp(Value(0.0)));
-
-  const auto yr_bc = BytecodeCompiler::Compile(yr_expr, schema);
-  const auto mo_bc = BytecodeCompiler::Compile(mo_expr, schema);
-  const auto dy_bc = BytecodeCompiler::Compile(dy_expr, schema);
-  const auto case_bc = BytecodeCompiler::Compile(case_expr, schema);
-  ASSERT_TRUE(yr_bc.has_value());
-  ASSERT_TRUE(mo_bc.has_value());
-  ASSERT_TRUE(dy_bc.has_value());
-  ASSERT_TRUE(case_bc.has_value());
-
-  const auto yr_jit = JitBranchlessProgram::CompileForChunk(*yr_bc, schema);
-  const auto mo_jit = JitBranchlessProgram::CompileForChunk(*mo_bc, schema);
-  const auto dy_jit = JitBranchlessProgram::CompileForChunk(*dy_bc, schema);
-  const auto case_jit = JitBranchlessProgram::CompileForChunk(*case_bc, schema);
-  ASSERT_TRUE(yr_jit.has_value());
-  ASSERT_TRUE(mo_jit.has_value());
-  ASSERT_TRUE(dy_jit.has_value());
-  ASSERT_TRUE(case_jit.has_value());
-  EXPECT_TRUE(case_jit->HasDictVarcharPreds());
-
-  DataChunk chunk;
-  chunk.Reset(schema, 4);
-  const std::array<int64_t, 4> days = {
-      std::chrono::sys_days{std::chrono::year{1969} / 12 / 31}
-          .time_since_epoch()
-          .count(),
-      std::chrono::sys_days{std::chrono::year{2000} / 2 / 29}
-          .time_since_epoch()
-          .count(),
-      std::chrono::sys_days{std::chrono::year{2026} / 12 / 17}
-          .time_since_epoch()
-          .count(),
-      0};
-  const std::array<uint8_t, 4> dnulls = {0, 0, 0, 1};
-  chunk.ColumnAt(0).AppendIntBatch(ValueType::kDate, false, days.data(),
-                                   dnulls.data(), 4, nullptr);
-  auto dict = std::make_shared<std::vector<std::string>>(
-      std::vector<std::string>{"PROMO BRUSHED", "STANDARD ANODIZED"});
-  const std::array<uint8_t, 4> codes = {0, 1, 0, 0};
-  const std::array<uint8_t, 4> snulls = {0, 0, 0, 1};
-  chunk.ColumnAt(1).AppendDictCodeBatch(dict, codes.data(), snulls.data(), 4,
-                                        nullptr);
-  const std::array<double, 4> prices = {100.0, 200.0, 50.0, 10.0};
-  chunk.ColumnAt(2).AppendDoubleBatch(prices.data(), nullptr, 4, nullptr);
-  chunk.CommitBatchAppend(4);
-
-  ColumnVector yr_out, mo_out, dy_out, case_out;
-  ASSERT_TRUE(TryEvaluateChunkWithJit(*yr_jit, chunk, &yr_out));
-  ASSERT_TRUE(TryEvaluateChunkWithJit(*mo_jit, chunk, &mo_out));
-  ASSERT_TRUE(TryEvaluateChunkWithJit(*dy_jit, chunk, &dy_out));
-  ASSERT_TRUE(TryEvaluateChunkWithJit(*case_jit, chunk, &case_out));
-
-  EXPECT_EQ(yr_out.ValueAt(0).AsInt64(), 1969);
-  EXPECT_EQ(mo_out.ValueAt(0).AsInt64(), 12);
-  EXPECT_EQ(dy_out.ValueAt(0).AsInt64(), 31);
-  EXPECT_EQ(yr_out.ValueAt(1).AsInt64(), 2000);
-  EXPECT_EQ(mo_out.ValueAt(1).AsInt64(), 2);
-  EXPECT_EQ(dy_out.ValueAt(1).AsInt64(), 29);
-  EXPECT_EQ(yr_out.ValueAt(2).AsInt64(), 2026);
-  EXPECT_EQ(mo_out.ValueAt(2).AsInt64(), 12);
-  EXPECT_EQ(dy_out.ValueAt(2).AsInt64(), 17);
-  EXPECT_TRUE(yr_out.IsNull(3));
-
-  EXPECT_DOUBLE_EQ(case_out.ValueAt(0).AsDouble(), 90.0);
-  EXPECT_DOUBLE_EQ(case_out.ValueAt(1).AsDouble(), 0.0);
-  EXPECT_DOUBLE_EQ(case_out.ValueAt(2).AsDouble(), 45.0);
-  EXPECT_DOUBLE_EQ(case_out.ValueAt(3).AsDouble(), 0.0);
-}
-
-TEST(JitTest, DictionaryComparisonPreservesCaseOperandNulls) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const Schema schema(
-      "t", {Column("s", ValueType::kVarChar), Column("l", ValueType::kInt64),
-            Column("r", ValueType::kInt64)});
-  DataChunk input(schema);
-  auto dict = std::make_shared<std::vector<std::string>>(
-      std::vector<std::string>{"alpha", "bravo"});
-  const uint8_t codes[] = {0, 1, 0, 1, 0, 0};
-  const uint8_t nulls[] = {0, 0, 0, 0, 1, 0};
-  const int64_t lhs[] = {1, 1, 0, 1, 1, 0};
-  const int64_t rhs[] = {1, 1, 1, 0, 1, 0};
-  input.ColumnAt(0).AppendDictCodeBatch(dict, codes, nulls, 6);
-  input.ColumnAt(1).AppendIntBatch(ValueType::kInt64, false, lhs, nullptr, 6,
-                                   nullptr);
-  input.ColumnAt(2).AppendIntBatch(ValueType::kInt64, false, rhs, nullptr, 6,
-                                   nullptr);
-  input.CommitBatchAppend(6);
-  const auto expr = BinaryExpressionExp(
-      CaseExpressionExp({{ColumnValueExp("l"), ColumnValueExp("s")}},
-                        ConstantValueExp(Value())),
-      BinaryOperation::kEquals,
-      CaseExpressionExp(
-          {{ColumnValueExp("r"), ConstantValueExp(Value("alpha"))}},
-          ConstantValueExp(Value())));
-  const auto bc = BytecodeCompiler::Compile(expr, schema);
-  ASSERT_TRUE(bc);
-  const auto jit = JitBranchlessProgram::CompileForChunk(*bc, schema);
-  ASSERT_TRUE(jit);
-  ASSERT_TRUE(jit->HasDictVarcharPreds());
-  ColumnVector out;
-
-  ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &out));
-
-  for (size_t i = 0; i < input.Size(); ++i) {
-    SCOPED_TRACE(i);
-    const auto row = input.RowAt(i);
-    ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(row, schema));
-    ASSIGN_OR_ASSERT_FAIL(Value, interpreted, bc->TryEvaluateRow(row));
-    EXPECT_EQ(interpreted.IsNull(), expected.IsNull());
-    ASSERT_EQ(out.IsNull(i), expected.IsNull());
-    if (!expected.IsNull()) {
-      EXPECT_EQ(interpreted.AsInt64(), expected.AsInt64());
-      EXPECT_EQ(out.ValueAt(i).AsInt64(), expected.AsInt64());
-    }
-  }
-}
-
-TEST(JitTest, DictionaryComparisonPreservesIntervalTypeError) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const Value interval = Value::Interval({0, 1, 0});
-  const Value text("plain");
-  for (bool interval_column : {false, true}) {
-    SCOPED_TRACE(interval_column);
-    const Schema schema("t",
-                        {Column("s", interval_column ? ValueType::kInterval
-                                                     : ValueType::kVarChar)});
-    const auto expr = BinaryExpressionExp(
-        ColumnValueExp("s"), BinaryOperation::kEquals,
-        ConstantValueExp(interval_column ? text : interval));
-    const auto bc = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(bc);
-    const Row row({interval_column ? interval : text});
-
-    const auto expected = expr->TryEvaluate(row, schema);
-    const auto interpreted = TryEvaluateRowAuto(*bc, row);
-    const auto jit = JitBranchlessProgram::CompileForChunk(*bc, schema);
-
-    ASSERT_FALSE(expected.HasValue());
-    EXPECT_EQ(expected.GetStatus().GetCode(), StatusCode::kInvalidArgument);
-    ASSERT_FALSE(interpreted.HasValue());
-    EXPECT_EQ(interpreted.GetStatus().GetCode(),
-              expected.GetStatus().GetCode());
-    EXPECT_FALSE(jit);
-  }
-}
-
-TEST(JitTest, DictionaryTimestampComparisonsMatchAst) {
-  const Schema schema("t", {Column("s", ValueType::kVarChar)});
-  DataChunk input(schema);
-  auto dict =
-      std::make_shared<std::vector<std::string>>(std::vector<std::string>{
-          "2021-01-01 00:00:00+05:30", "2021-01-01 00:00:00+08:00",
-          "2020-12-31 18:30:00.000000001Z", "2021-01-01 00:00:00bad", "plain"});
-  const uint8_t codes[] = {0, 1, 2, 3, 4, 0};
-  const uint8_t nulls[] = {0, 0, 0, 0, 0, 1};
-  input.ColumnAt(0).AppendDictCodeBatch(dict, codes, nulls, 6);
-  input.CommitBatchAppend(6);
-
-  for (auto op :
-       {BinaryOperation::kEquals, BinaryOperation::kNotEquals,
-        BinaryOperation::kLessThan, BinaryOperation::kLessThanEquals,
-        BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals}) {
-    SCOPED_TRACE(static_cast<int>(op));
-    const auto expr =
-        BinaryExpressionExp(ColumnValueExp("s"), op,
-                            ConstantValueExp(Value("2020-12-31 18:30:00Z")));
-    const auto bc = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(bc);
-
-    ASSIGN_OR_ASSERT_FAIL(ColumnVector, batch, bc->TryEvaluateBatch(input));
-    ColumnVector out;
-    if (JitInt64Kernels::Available()) {
-      const auto jit = JitBranchlessProgram::CompileForChunk(*bc, schema);
-      ASSERT_TRUE(jit);
-      ASSERT_TRUE(jit->HasDictVarcharPreds());
-      ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &out));
-    }
-
-    for (size_t i = 0; i < input.Size(); ++i) {
-      SCOPED_TRACE(i);
-      const auto row = input.RowAt(i);
-      ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(row, schema));
-      ASSIGN_OR_ASSERT_FAIL(Value, interpreted, TryEvaluateRowAuto(*bc, row));
-      EXPECT_EQ(interpreted, expected);
-      EXPECT_EQ(batch.ValueAt(i), expected);
-      if (JitInt64Kernels::Available()) {
-        EXPECT_EQ(out.ValueAt(i), expected);
-      }
-    }
-  }
-}
-
-TEST(JitTest, DictionaryCacheDistinguishesEqualLengthPatterns) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  const Schema schema("t", {Column("s", ValueType::kVarChar)});
-  DataChunk input(schema);
-  auto dict = std::make_shared<std::vector<std::string>>(
-      std::vector<std::string>{"alpha", "bravo"});
-  const uint8_t codes[] = {0, 1};
-  input.ColumnAt(0).AppendDictCodeBatch(dict, codes, nullptr, 2, nullptr);
-  input.CommitBatchAppend(2);
-
-  for (size_t i : {0U, 1U, 0U}) {
-    auto expr =
-        BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kEquals,
-                            ConstantValueExp(Value(std::string((*dict)[i]))));
-    auto bc = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(bc);
-    auto jit = JitBranchlessProgram::CompileForChunk(*bc, schema);
-    ASSERT_TRUE(jit);
-    ColumnVector out;
-    ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &out));
-
-    EXPECT_EQ(out.ValueAt(i).AsInt64(), 1);
-    EXPECT_EQ(out.ValueAt(1 - i).AsInt64(), 0);
-  }
 }
 
 TEST(JitTest, FullProbeStopsAfterOneCycleWithoutWriting) {
@@ -7357,14 +5578,6 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   const auto stage = AffineStage();
   const JitGroupAggSpec ga_specs[] = {
       {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
-  const Schema bc_schema("t", {Column("x", ValueType::kInt64)});
-  const auto bc_expr = BinaryExpressionExp(
-      ColumnValueExp("x"), BinaryOperation::kAdd, ConstantValueExp(Value(5)));
-  const int64_t one_in = 7;
-  const JitColumnInput bc_col{.values = &one_in};
-  int64_t one_out = 0;
-  uint8_t one_null = 0;
-  bool any_null = false;
 
   const auto c0 = counts();
   ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
@@ -7378,18 +5591,12 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
   ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
-  auto bc_b = JitBranchlessProgram::TryCompile(bc_expr, bc_schema);
-  ASSERT_TRUE(bc_b.has_value());
-  ASSERT_TRUE(
-      bc_b->Evaluate(std::span(&bc_col, 1), 1, &one_out, &one_null, &any_null));
   const auto c2 = counts();
   EXPECT_EQ(c2[0] - c1[0], 0U);
-  EXPECT_EQ(c2[1] - c1[1], 4U);
+  EXPECT_EQ(c2[1] - c1[1], 3U);
   EXPECT_EQ(c2[2] - c1[2], 0U);
 
-  // All four caches partition by tier, and lazy branchless variants keep the
-  // tier captured at Compile() time even after leaving the override scope.
-  std::optional<JitBranchlessProgram> bc_d;
+  // All three caches partition by tier.
   {
     const ScopedTier force_d(Tier::kTierD);
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
@@ -7398,31 +5605,18 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
     ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
     ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
-    bc_d = JitBranchlessProgram::TryCompile(bc_expr, bc_schema);
-    ASSERT_TRUE(bc_d.has_value());
   }
   const auto c3 = counts();
   EXPECT_EQ(c3[0] - c2[0], 0U);
   EXPECT_EQ(c3[1] - c2[1], 0U);
   EXPECT_EQ(c3[2] - c2[2], 4U);
 
-  ASSERT_TRUE(
-      bc_d->Evaluate(std::span(&bc_col, 1), 1, &one_out, &one_null, &any_null));
-  EXPECT_EQ(one_out, 12);
-  const auto c4 = counts();
-  EXPECT_EQ(c4[1] - c3[1], 0U);
-  EXPECT_EQ(c4[2] - c3[2], 1U);
-
   // Re-requesting default-tier kernels hits their existing A/B cache entries.
   EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
   ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
   ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
-  auto bc_b2 = JitBranchlessProgram::TryCompile(bc_expr, bc_schema);
-  ASSERT_TRUE(bc_b2.has_value());
-  ASSERT_TRUE(bc_b2->Evaluate(std::span(&bc_col, 1), 1, &one_out, &one_null,
-                              &any_null));
-  EXPECT_EQ(counts(), c4);
+  EXPECT_EQ(counts(), c3);
 
   // TINYLAMB_JIT_TIER=a forces Tier A onto a stage and isolates it from B/D.
   {
@@ -7432,10 +5626,10 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
     EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   }
-  const auto c5 = counts();
-  EXPECT_EQ(c5[0] - c4[0], 2U);
-  EXPECT_EQ(c5[1] - c4[1], 0U);
-  EXPECT_EQ(c5[2] - c4[2], 0U);
+  const auto c4 = counts();
+  EXPECT_EQ(c4[0] - c3[0], 2U);
+  EXPECT_EQ(c4[1] - c3[1], 0U);
+  EXPECT_EQ(c4[2] - c3[2], 0U);
 }
 
 TEST(JitTest, M5TierALeanPipelineSkipsLoopVectorize) {
@@ -7451,27 +5645,6 @@ TEST(JitTest, M5TierALeanPipelineSkipsLoopVectorize) {
       {{kInput, 0, 0, {}, ValueType::kDouble},
        {kInput, 1, 0, {}, ValueType::kDouble},
        {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kDouble}}};
-  const Schema schema("t", {Column("x", ValueType::kInt64)});
-  const auto expr = BinaryExpressionExp(
-      ColumnValueExp("x"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
-  const std::array<int64_t, 8> xs{0, 1, 2, 3, 4, 5, 6, 7};
-  const JitColumnInput col{
-      .values = xs.data(), .has_bounds = true, .min_value = 0, .max_value = 7};
-  std::array<int64_t, 8> ys{};
-  std::array<uint8_t, 8> ns{};
-  bool any_null = false;
-
-  {
-    IrDumpCapture dump_b;
-    const ScopedTier force_b(Tier::kTierB);
-    auto bc = JitBranchlessProgram::TryCompile(expr, schema);
-    ASSERT_TRUE(bc.has_value());
-    ASSERT_TRUE(bc->Evaluate(std::span(&col, 1), xs.size(), ys.data(),
-                             ns.data(), &any_null));
-    const auto bc_opt = dump_b.ReadMatching("tinylamb_branchless_bc-", ".ll");
-    ASSERT_EQ(bc_opt.size(), 1U);
-    EXPECT_NE(bc_opt[0].find("vector.body"), std::string::npos);
-  }
 
   IrDumpCapture dump_a;
   const uint64_t a_before =
@@ -7481,18 +5654,13 @@ TEST(JitTest, M5TierALeanPipelineSkipsLoopVectorize) {
     ASSERT_TRUE(JitInt64Kernels::CompileStage(bitnot));
     ASSERT_TRUE(JitInt64Kernels::CompileStage(affine));
     ASSERT_TRUE(JitInt64Kernels::CompileStage(dbl_add));
-    auto bc = JitBranchlessProgram::TryCompile(expr, schema);
-    ASSERT_TRUE(bc.has_value());
-    ASSERT_TRUE(bc->Evaluate(std::span(&col, 1), xs.size(), ys.data(),
-                             ns.data(), &any_null));
   }
   ASSERT_TRUE(JitProbe({LowProbe::Layout::kGroupId, 3}));
   ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
 
   EXPECT_EQ(jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA) - a_before,
-            6U);
-  for (std::string_view tag : {"tinylamb_scalar_stage-",
-                               "tinylamb_branchless_bc-", "tinylamb_probe-"}) {
+            5U);
+  for (std::string_view tag : {"tinylamb_scalar_stage-", "tinylamb_probe-"}) {
     const auto pre_files = dump_a.ReadMatching(tag, ".pre.ll");
     const auto opt_files = dump_a.ReadMatching(tag, ".ll");
     ASSERT_FALSE(opt_files.empty()) << tag;
@@ -7543,16 +5711,6 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
                                        .meta_kind_byte = 3,
                                        .nullable = true,
                                        .lazy_exact_f64 = true}};
-  const Schema schema("t", {Column("x", ValueType::kInt64)});
-  const auto expr = BinaryExpressionExp(
-      ColumnValueExp("x"), BinaryOperation::kAdd, ConstantValueExp(Value(3)));
-  const std::array<int64_t, 4> xs{1, 2, 3, 4};
-  const JitColumnInput col_checked{.values = xs.data()};
-  const JitColumnInput col_unchecked{
-      .values = xs.data(), .has_bounds = true, .min_value = 1, .max_value = 4};
-  std::array<int64_t, 4> ys{};
-  std::array<uint8_t, 4> ns{};
-  bool any_null = false;
 
   IrDumpCapture dump;
   {
@@ -7565,20 +5723,14 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
     ASSERT_TRUE(JitProbe({LowProbe::Layout::kInline, 1}));
     ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
-    auto bc = JitBranchlessProgram::TryCompile(expr, schema);
-    ASSERT_TRUE(bc.has_value());
-    ASSERT_TRUE(bc->Evaluate(std::span(&col_checked, 1), xs.size(), ys.data(),
-                             ns.data(), &any_null));
-    ASSERT_TRUE(bc->Evaluate(std::span(&col_unchecked, 1), xs.size(), ys.data(),
-                             ns.data(), &any_null));
   }
 
   size_t total_checked = 0;
   bool saw_bytes_align1 = false;
   bool saw_text_helper = false;
   bool saw_numeric_helper = false;
-  for (std::string_view tag : {"tinylamb_scalar_stage-", "tinylamb_group_agg-",
-                               "tinylamb_probe-", "tinylamb_branchless_bc-"}) {
+  for (std::string_view tag :
+       {"tinylamb_scalar_stage-", "tinylamb_group_agg-", "tinylamb_probe-"}) {
     const auto pre_files = dump.ReadMatching(tag, ".pre.ll");
     const auto opt_files = dump.ReadMatching(tag, ".ll");
     ASSERT_FALSE(pre_files.empty()) << tag;
@@ -7598,7 +5750,7 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
       ++total_checked;
     }
   }
-  EXPECT_EQ(total_checked, 10U);
+  EXPECT_EQ(total_checked, 8U);
   EXPECT_TRUE(saw_bytes_align1);
   EXPECT_TRUE(saw_text_helper);
   EXPECT_TRUE(saw_numeric_helper);
@@ -7687,7 +5839,6 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
   struct Bundle {
     std::optional<JitInt64Kernels> k_i, k_fused, k_div, k_dist, k_safe, k_iferr,
         k_packed;
-    std::optional<JitBranchlessProgram> bc;
     std::optional<JitGroupAggKernel> ga;
     JitProbe probe_inline1, probe_bytes;
   };
@@ -7703,12 +5854,11 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
     b.k_iferr = JitInt64Kernels::CompileStage(iferr_div_prog);
     b.k_packed = JitInt64Kernels::CompilePackedSelection(
         i_pred, std::span(&packed_layout, 1), packed_map);
-    b.bc = JitBranchlessProgram::TryCompile(ast_i, i_schema);
     b.ga = JitGroupAggKernel::Compile(ga_specs);
     b.probe_inline1 = JitProbe({LowProbe::Layout::kInline, 1});
     b.probe_bytes = JitProbe({LowProbe::Layout::kBytes, 1});
     ASSERT_TRUE(b.k_i && b.k_fused && b.k_div && b.k_dist && b.k_safe &&
-                b.k_iferr && b.k_packed && b.bc && b.ga && b.probe_inline1 &&
+                b.k_iferr && b.k_packed && b.ga && b.probe_inline1 &&
                 b.probe_bytes)
         << "tier=" << t;
   }
@@ -7756,9 +5906,6 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
                                       {db.data(), nb.data()}};
     const LambScalar::Input d_zero[] = {{da.data(), na.data()},
                                         {db_zero.data(), nb.data()}};
-    const JitColumnInput bc_in[] = {
-        {.values = ia.data(), .nulls = na_b.data(), .has_nulls = true},
-        {.values = ib.data(), .nulls = nb_b.data(), .has_nulls = true}};
     const JitPackedInput p_in{
         .codes = codes, .first_row = 0, .nulls = na_b.data(), .base = 0};
 
@@ -7772,7 +5919,6 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
       const size_t nwords = (cap + 63U) / 64U;
       std::vector<int64_t> out(cap);
       std::vector<uint64_t> out_n(nwords);
-      std::vector<uint8_t> bc_n(cap);
       std::vector<uint32_t> lrows(cap);
 
       ASSERT_EQ(
@@ -7813,14 +5959,6 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
         ++expect_kept;
       }
       EXPECT_EQ(kept, expect_kept);
-
-      bool any_null = false;
-      ASSERT_TRUE(b.bc->Evaluate(bc_in, n, out.data(), bc_n.data(), &any_null));
-      for (size_t i = 0; i < n; ++i) {
-        const bool is_n = na_b[i] || nb_b[i];
-        EXPECT_EQ(bc_n[i] != 0, is_n);
-        if (!is_n) EXPECT_EQ(out[i], ia[i] * 3 + ib[i]);
-      }
 
       ASSERT_EQ(b.k_div->RunStage(d_ok, nullptr, nullptr, n, out.data(),
                                   out_n.data()),
@@ -8011,12 +6149,6 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   const LambScalar* two_progs[] = {&affine, &affine};
   const JitPackedLayout dict_layout{.bits = 8, .dictionary = true};
   const uint8_t col_map[] = {0};
-  const Schema schema("t", {Column("x", ValueType::kInt64)});
-  const auto bc_expr = BinaryExpressionExp(
-      ColumnValueExp("x"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
-  const auto bc_pred =
-      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(0)));
   const JitGroupAggSpec ga_specs[] = {{.kind = JitStageAggKind::kSumInt64,
                                        .meta_kind_byte = 1,
                                        .nullable = true}};
@@ -8027,13 +6159,10 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   auto k_fused = JitInt64Kernels::CompileStage(affine, &pred);
   auto k_packed = JitInt64Kernels::CompilePackedSelection(
       pred, std::span(&dict_layout, 1), col_map);
-  auto bc_eval = JitBranchlessProgram::TryCompile(bc_expr, schema);
-  auto bc_filt = JitBranchlessProgram::TryCompile(bc_pred, schema);
   JitProbe probe({LowProbe::Layout::kInline, 1});
   auto ga = JitGroupAggKernel::Compile(ga_specs);
   auto ga_cnt = JitGroupAggKernel::Compile(count_specs);
-  ASSERT_TRUE(k_stage && k_two && k_fused && k_packed && bc_eval && bc_filt &&
-              probe && ga && ga_cnt);
+  ASSERT_TRUE(k_stage && k_two && k_fused && k_packed && probe && ga && ga_cnt);
 
   uint64_t expected_violations = jit_detail::TotalJitOverlapViolationsForTest();
   auto expect_violation = [&](auto&& fn, std::string_view what) {
@@ -8186,34 +6315,6 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   EXPECT_EQ(k_packed->RunPackedSelection(std::span(&p_in, 1), 4, lits.data(),
                                          lrows.data()),
             4U);
-  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
-            expected_violations);
-
-  // JitBranchlessProgram::{Evaluate, Filter}.
-  const JitColumnInput bc_col{.values = buf.data()};
-  std::array<uint8_t, 4> bc_n{9, 9, 9, 9};
-  bool any_null = false;
-  expect_violation(
-      [&] {
-        EXPECT_FALSE(bc_eval->Evaluate(std::span(&bc_col, 1), 4, buf.data(),
-                                       bc_n.data(), &any_null));
-      },
-      "bc out==in");
-  expect_violation(
-      [&] {
-        EXPECT_FALSE(bc_eval->Evaluate(std::span(&bc_col, 1), 4, out_v.data(),
-                                       reinterpret_cast<uint8_t*>(out_v.data()),
-                                       &any_null));
-      },
-      "bc out_nulls==out_vals");
-  expect_violation(
-      [&] {
-        EXPECT_FALSE(bc_filt->Filter(std::span(&bc_col, 1), 4,
-                                     reinterpret_cast<uint8_t*>(buf.data())));
-      },
-      "bc keep==in");
-  EXPECT_FALSE(bc_eval->Evaluate(std::span(&bc_col, 1), 4, nullptr, bc_n.data(),
-                                 &any_null));
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
             expected_violations);
 
@@ -8450,12 +6551,7 @@ TEST(JitTest, U3NativeTimeTypingAndUnsupportedTemporalsFailClosed) {
         {{kInput, 0, 0, {}, vt}, {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNull}}};
     EXPECT_FALSE(pred.Valid());
     EXPECT_FALSE(JitInt64Kernels::CompileSelection(pred));
-    const Schema schema("t", {Column("c", vt)});
-    EXPECT_FALSE(JitBranchlessProgram::TryCompile(ColumnValueExp("c"), schema));
   }
-  const Schema time_schema("t", {Column("c", VT::kTime)});
-  EXPECT_FALSE(
-      JitBranchlessProgram::TryCompile(ColumnValueExp("c"), time_schema));
 }
 
 TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
