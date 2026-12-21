@@ -271,6 +271,23 @@ Schema AggregationPlan::GenerateSchema() const {
       t = ExprValueType(a.expression, in, ValueType::kInt64);
     } else if (a.expression) {
       const auto& e = a.expression->AsAggregateExpression();
+      if (e.GetType() == AggregationType::kAnyValue && e.Child() &&
+          e.Child()->Type() == TypeTag::kColumnValue) {
+        const int src_off =
+            in.Offset(e.Child()->AsColumnValue().GetColumnName());
+        if (src_off >= 0 && std::cmp_less(src_off, in.ColumnCount())) {
+          // Preserve collation, signedness, bool, interval, and text-domain
+          // metadata (e.g. for FD-dropped GROUP BY columns wrapped in
+          // ANY_VALUE), while clearing source constraints/NOT NULL because a
+          // global ANY_VALUE over an empty input produces NULL.
+          Column out_col = in.GetColumn(static_cast<size_t>(src_off))
+                               .WithConstraint(Constraint())
+                               .WithNotNull(false);
+          out_col.Name() = ColumnName("", a.name);
+          cols.push_back(std::move(out_col));
+          continue;
+        }
+      }
       if (e.GetType() == AggregationType::kAvg && e.Child() &&
           ExprValueType(e.Child(), in, ValueType::kNull) ==
               ValueType::kNumeric) {

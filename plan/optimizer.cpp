@@ -2038,7 +2038,7 @@ bool IsSupportedGroupingAgg(const AggregateExpression& a) {
   return !a.Distinct() && !a.NeedsGroupContext() && !a.WhereFilter() &&
          a.InnerGroupBy().empty() &&
          (t == AT::kCount || t == AT::kSum || t == AT::kMin || t == AT::kMax ||
-          t == AT::kAvg);
+          t == AT::kAvg || t == AT::kAnyValue);
 }
 
 bool SupportsGroupingOutputExpr(const Expr& e, bool* saw_agg) {
@@ -2134,24 +2134,29 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
   }
   const Schema& in_sc = *in_sc_ptr;
   Exprs res_keys;
-  std::unordered_map<int, Str> key_names;
-  std::unordered_map<Str, Str> key_text_to_name;
+  std::unordered_map<int, Col> key_cols;
+  std::unordered_map<Str, Col> key_text_to_col;
   StrSet names;
+  StrSet used_unqual;
   for (const Expr& key : keys) {
     if (IsCol(key)) {
       const int off = in_sc.Offset(ColOf(key));
       if (off < 0) {
         return Status::kNotImplemented;
       }
-      if (key_names.contains(off)) {
+      if (key_cols.contains(off)) {
         continue;
       }
       const Col& cn = in_sc.GetColumn(static_cast<size_t>(off)).Name();
-      if (!names.insert(cn.name).second) {
+      // Deduplicate on the qualified name (e.g. n1.n_name vs n2.n_name in
+      // TPC-H Q7); AggregationPlan::GenerateSchema preserves the qualifier
+      // whenever the key is a qualified ColumnValue.
+      if (!names.insert(cn.ToString()).second) {
         return Status::kNotImplemented;
       }
-      key_names.emplace(off, cn.name);
-      key_text_to_name.emplace(ExprText(key), cn.name);
+      used_unqual.insert(cn.name);
+      key_cols.emplace(off, cn);
+      key_text_to_col.emplace(ExprText(key), cn);
       res_keys.push_back(ColumnValueExp(cn));
     } else {
       if (rg::any_of(key->TouchedColumns(),
@@ -2159,14 +2164,15 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
         return Status::kNotImplemented;
       }
       const Str ktext = ExprText(key);
-      if (key_text_to_name.contains(ktext)) {
+      if (key_text_to_col.contains(ktext)) {
         continue;
       }
       const Str synthetic = "group_key_" + std::to_string(res_keys.size());
-      if (!names.insert(synthetic).second) {
+      if (used_unqual.contains(synthetic) || !names.insert(synthetic).second) {
         return Status::kNotImplemented;
       }
-      key_text_to_name.emplace(ktext, synthetic);
+      used_unqual.insert(synthetic);
+      key_text_to_col.emplace(ktext, Col("", synthetic));
       res_keys.push_back(key);
     }
   }
@@ -2192,9 +2198,10 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
       return it->second;
     }
     Str name = "$group_aggregate_" + std::to_string(aggs.size());
-    while (!names.insert(name).second) {
+    while (used_unqual.contains(name) || !names.insert(name).second) {
       name += "_";
     }
+    used_unqual.insert(name);
     aggs.emplace_back(name, agg_expr);
     agg_text_to_name.emplace(text, name);
     return name;
@@ -2208,8 +2215,8 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
         *ok = false;
         return e;
       }
-      if (const auto kit = key_text_to_name.find(ExprText(e));
-          kit != key_text_to_name.end()) {
+      if (const auto kit = key_text_to_col.find(ExprText(e));
+          kit != key_text_to_col.end()) {
         return ColumnValueExp(kit->second);
       }
       if (e->Type() == TT::kAggregateExp) {
@@ -2221,8 +2228,8 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
         return ColumnValueExp(*aname);
       }
       if (IsCol(e)) {
-        const auto it = key_names.find(in_sc.Offset(ColOf(e)));
-        if (it == key_names.end()) {
+        const auto it = key_cols.find(in_sc.Offset(ColOf(e)));
+        if (it == key_cols.end()) {
           *ok = false;
           return e;
         }
@@ -2275,9 +2282,8 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
             ++alias_hits;
           }
         }
-        if (alias_hits == 1 &&
-            (in_sc.Offset(ColOf(ord)) < 0 ||
-             !key_names.contains(in_sc.Offset(ColOf(ord))))) {
+        if (alias_hits == 1 && (in_sc.Offset(ColOf(ord)) < 0 ||
+                                !key_cols.contains(in_sc.Offset(ColOf(ord))))) {
           bound_ord = proj[static_cast<size_t>(alias_match)].expression;
         }
       }
@@ -2299,7 +2305,7 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     }
     Nameds key_outs;
     for (const Expr& k : res_keys) {
-      key_outs.emplace_back(ColOf(k).name, k);
+      key_outs.emplace_back(ColOf(k));
     }
     Plan dist = std::make_shared<DistinctPlan>(
         std::make_shared<ProjectionPlan>(input, key_outs));
@@ -2315,10 +2321,9 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     if (!IsCol(gk)) {
       return false;
     }
-    const Str gname = ColOf(gk).name;
+    const Col& gc = ColOf(gk);
     return rg::any_of(proj, [&](const Named& p) {
-      return p.expression && IsCol(p.expression) &&
-             ColOf(p.expression).name == gname;
+      return p.expression && IsCol(p.expression) && ColOf(p.expression) == gc;
     });
   });
   const bool distinct_needs_post_proj =
@@ -2365,7 +2370,8 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     const std::vector<std::optional<bool>>& order_nulls_first,
     const std::vector<std::string>& order_collations, size_t limit_count,
     size_t limit_offset, bool with_ties, TransactionContext& ctx) {
-  if (children.empty() || order_expressions.empty() ||
+  if (children.size() < 2 || children.size() >= 64 ||
+      order_expressions.empty() ||
       order_expressions.size() != order_ascending.size() ||
       order_expressions.size() != order_nulls_first.size() ||
       order_expressions.size() != order_collations.size()) {
@@ -2385,23 +2391,40 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
   kid_groups.reserve(children.size());
   all_rels.reserve(children.size());
   for (size_t ci = 0; ci < children.size(); ++ci) {
+    if (children[ci] == nullptr) {
+      return Status::kNotImplemented;
+    }
     const std::string rel = "$setop_" + std::to_string(ci);
+    if (!memo.RegisterAuxRelation(rel)) {
+      return Status::kNotImplemented;
+    }
     all_rels.push_back(rel);
-    const cascades::GroupId g = memo.EnsureGroup({rel});
-    memo.AddExpression(g,
-                       cascades::LogicalExpression{
-                           .operation = cascades::LogicalOperator::kDerivedPlan,
-                           .derived_plan = children[ci],
-                       });
+    const cascades::GroupId g =
+        memo.EnsureDerivedGroup({rel}, "setop_leaf:" + std::to_string(ci));
+    if (g == cascades::kInvalidGroup ||
+        !memo.TryAddExpression(
+                 g,
+                 cascades::LogicalExpression{
+                     .operation = cascades::LogicalOperator::kDerivedPlan,
+                     .derived_plan = children[ci],
+                 })
+             .HasValue()) {
+      return Status::kNotImplemented;
+    }
     kid_groups.push_back(g);
   }
   const cascades::GroupId u_group =
       memo.EnsureDerivedGroup(all_rels, "setop_union_all");
-  memo.AddExpression(u_group,
-                     cascades::LogicalExpression{
-                         .operation = cascades::LogicalOperator::kUnionAll,
-                         .children = std::move(kid_groups),
-                     });
+  if (u_group == cascades::kInvalidGroup ||
+      !memo.TryAddExpression(
+               u_group,
+               cascades::LogicalExpression{
+                   .operation = cascades::LogicalOperator::kUnionAll,
+                   .children = std::move(kid_groups),
+               })
+           .HasValue()) {
+    return Status::kNotImplemented;
+  }
   const bool use_topn = limit_count != 0;
   Nameds ord_targets;
   ord_targets.reserve(order_expressions.size());
@@ -3169,6 +3192,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     wrap("selection", {.operation = Op::kSelection, .predicate = eff_pred});
   }
   bool any_decorr_snapshot_proof = false;
+  Opt<Schema> search_sc;
   if (!decorrs.empty()) {
     const auto dec_depth = [](size_t* p) { --(*p); };
     std::unique_ptr<size_t, decltype(dec_depth)> depth_guard(
@@ -3184,9 +3208,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     for (size_t di = 0; di < decorrs.size(); ++di) {
       DecorrSpec& spec = decorrs[di];
       const Str sub_rel = "$sub_" + std::to_string(di);
-      const bool needs_rename = rg::any_of(spec.from, [&](const Str& sr) {
-        return rg::find(root_rels, sr) != root_rels.end();
-      });
+      // Always qualify decorrelated subquery outputs under `$sub_N` so join
+      // predicate qualifiers match `sub_g.relations` (enabling
+      // push_semi_join_through_inner_join) and never collide with outer
+      // relations or columns.
       QueryData iq;
       iq.from_ = spec.from;
       iq.aliases_ = spec.aliases;
@@ -3198,7 +3223,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           const Str alias =
               "$s" + std::to_string(di) + "_" + std::to_string(seen.size());
           seen.push_back(col);
-          if (!needs_rename || spec.inner_having != nullptr) {
+          if (spec.inner_having != nullptr) {
             iq.select_.emplace_back(col);
           } else {
             iq.select_.emplace_back(alias, ColumnValueExp(col));
@@ -3257,15 +3282,20 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         Expr rewritten_having = lift_aggs(spec.inner_having);
         AggregatePayload payload;
         std::vector<Str> added_keys;
+        StrSet used_knames;
         const auto add_group_key = [&](const Expr& k) {
           const Str printed = k->ToString();
           if (rg::find(added_keys, printed) == added_keys.end()) {
             added_keys.push_back(printed);
-            const Str kname =
-                IsCol(k) ? ColOf(k).name
-                         : ("__delim_k_" + std::to_string(added_keys.size()));
+            Str kname =
+                (IsCol(k) && !used_knames.contains(ColOf(k).name))
+                    ? ColOf(k).name
+                    : ("__delim_k_" + std::to_string(added_keys.size()));
+            while (!used_knames.insert(kname).second) {
+              kname += "_";
+            }
             payload.group_keys.emplace_back(kname, k);
-            if (needs_rename && IsCol(k)) {
+            if (IsCol(k)) {
               inner_col_map.emplace(ColOf(k).ToString(), Col(sub_rel, kname));
             }
           }
@@ -3289,10 +3319,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       if (ip != nullptr && ip->DependsOnSnapshotProof()) {
         any_decorr_snapshot_proof = true;
       }
-      if (needs_rename) {
-        ip = std::make_shared<RelationRenamePlan>(std::move(ip), sub_rel,
-                                                  sub_rel);
-      }
+      ip = std::make_shared<RelationRenamePlan>(std::move(ip), sub_rel, "");
       prepared.push_back(PreparedDecorr{
           .spec = std::move(spec),
           .plan = std::move(ip),
@@ -3329,10 +3356,28 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       };
       return walk(walk, e);
     };
+    search_sc = in_sc;
     for (size_t pi = 0; pi < prepared.size(); ++pi) {
       auto& item = prepared[pi];
       if (!memo.RegisterAuxRelation(item.sub_rel)) {
         return Status::kNotImplemented;
+      }
+      // Register `$sub_N`'s output schema (without PK/UNIQUE constraints,
+      // since an inner join inside the subquery may duplicate key values) so
+      // SafePlannerExpression / ExpressionCannotThrowForPlanner can verify
+      // semi-join predicates during exploration.
+      {
+        const Schema& psc = item.plan->GetSchema();
+        std::vector<Column> scols;
+        scols.reserve(psc.ColumnCount());
+        for (size_t ci = 0; ci < psc.ColumnCount(); ++ci) {
+          const Column& src_c = psc.GetColumn(ci);
+          scols.push_back(src_c.WithConstraint(Constraint())
+                              .WithNotNull(src_c.IsNotNull()));
+        }
+        Schema stripped("", std::move(scols));
+        *search_sc = *search_sc + stripped;
+        schemas.emplace(item.sub_rel, std::move(stripped));
       }
       const cascades::GroupId sub_g = memo.EnsureDerivedGroup(
           {item.sub_rel}, "decorr_sub:" + std::to_string(pi));
@@ -3371,6 +3416,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                       .correlated_columns = std::move(corr_cols)});
       root = apply_g;
     }
+    memo.SetTableSchemas(schemas);
   }
   {
     if (has_win) {
@@ -3451,7 +3497,15 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       if (key == nullptr || key->Type() != TT::kColumnValue) {
         break;
       }
-      ordering.push_back(key->AsColumnValue().GetColumnName());
+      const Col& kc = key->AsColumnValue().GetColumnName();
+      if (has_agg && in_sc.Offset(kc) < 0) {
+        // Synthetic post-aggregation output (e.g. $group_aggregate_k from
+        // ANY_VALUE on a collated column): let kSort/kTopN resolve its
+        // collation against AggregationPlan's output schema instead of
+        // recording a binary default in props.ordering.
+        break;
+      }
+      ordering.push_back(kc);
       sort_collations.emplace_back(
           CollationName(CollationOfOrdering({ord}, in_sc)));
     }
@@ -3501,6 +3555,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                                                      : sample_rules);
   search.SetStepBudget(opts.search_step_budget);
   rctx.implementation_rules = impl;
+  Opt<ScopedActiveRewriteSchema> search_schema_guard;
+  if (search_sc.has_value()) {
+    search_schema_guard.emplace(&*search_sc);
+  }
   auto best = search.Optimize(root, props, *impl, rctx);
   log_prof("search.Optimize");
   // A deadline can stop Cascades before it finds any implementation.
