@@ -13622,5 +13622,323 @@ TEST(PipelineP3bTest, TupleBuildUnmatchedDrainKeepsUnsignedProbeColumns) {
   }
 }
 
+struct MarkHashRun {
+  std::vector<Row> rows;
+  Status status;
+  uint64_t spill_bytes{0};
+  uint64_t skew_fallbacks{0};
+};
+
+// Probes `probe` (left) against `build` (right) through the OOC hash join.
+// `spill` forces Grace partitioning under a 64 KiB operator budget.
+MarkHashRun RunMarkHashJoin(OocHashJoinSpec spec, std::vector<Row> probe,
+                            std::vector<Row> build, bool spill) {
+  auto& mb = ProcessMemoryBudget::Global();
+  mb.SetTestOpMemoryBytes(spill ? (64ULL << 10) : 0);
+  mb.SetTestAlwaysSpill(spill);
+  const ScopeExit reset([&mb] {
+    mb.SetTestOpMemoryBytes(0);
+    mb.SetTestAlwaysSpill(false);
+  });
+  Schema out_schema = spec.left_schema;
+  if (spec.kind == JoinKind::kMark) {
+    Column mark("__mark", ValueType::kInt64);
+    mark.SetBool(true);
+    out_schema = out_schema + Schema("", {mark});
+  } else {
+    out_schema = out_schema + spec.right_schema;
+  }
+  auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+  PipelineGraph g;
+  g.output_schema = out_schema;
+  g.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "build",
+      .source = std::make_shared<RowVectorSource>(std::move(build)),
+      .operators = {},
+      .sink = std::make_shared<OocHashBuildSink>(jc),
+      .output_binding = nullptr,
+  });
+  g.stages.push_back(PipelineStage{
+      .id = 1,
+      .name = "probe",
+      .source = std::make_shared<OocAdaptiveHashProbeSource>(
+          jc, std::make_shared<RowVectorSource>(std::move(probe)),
+          std::vector<std::shared_ptr<PipelineOperator>>{}),
+      .operators = {},
+      .sink = nullptr,
+      .output_binding = nullptr,
+  });
+  PipelineExecutor exec(nullptr, std::move(g));
+  MarkHashRun run;
+  Row r;
+  while (exec.Next(&r, nullptr)) run.rows.push_back(std::move(r));
+  run.status = exec.GetStatus();
+  run.spill_bytes = exec.Metrics().ooc.spill_bytes;
+  run.skew_fallbacks = exec.Metrics().ooc.skew_fallbacks;
+  return run;
+}
+
+// Probe rows carry a unique tag in column `tag_col`; maps tag -> mark.
+std::unordered_map<std::string, Value> MarksByTag(const std::vector<Row>& rows,
+                                                  size_t tag_col) {
+  std::unordered_map<std::string, Value> out;
+  for (const Row& row : rows) {
+    EXPECT_TRUE(out.emplace(std::string(row[tag_col].AsStringView()),
+                            row[row.Count() - 1])
+                    .second);
+  }
+  return out;
+}
+
+void ExpectMark(const std::unordered_map<std::string, Value>& marks,
+                const std::string& tag, std::optional<int64_t> want) {
+  const auto it = marks.find(tag);
+  ASSERT_NE(it, marks.end()) << tag;
+  if (!want.has_value()) {
+    EXPECT_TRUE(it->second.IsNull()) << tag;
+  } else {
+    ASSERT_FALSE(it->second.IsNull()) << tag;
+    EXPECT_EQ(it->second.AsInt64(), *want) << tag;
+  }
+}
+
+TEST(PipelineP3bTest, OocHashMarkJoinThreeValuedInWithPlainKey) {
+  const Schema left("l", {Column("lk", ValueType::kInt64),
+                          Column("tag", ValueType::kVarChar)});
+  const Schema right("r", {Column("rk", ValueType::kInt64),
+                           Column("rv", ValueType::kVarChar)});
+  const std::vector<Row> probe{
+      Row({Value(int64_t{1}), Value("one")}),
+      Row({Value(int64_t{2}), Value("two")}),
+      Row({Value(int64_t{3}), Value("three")}),
+      Row({Value(), Value("null")}),
+  };
+  const auto make_spec = [&](bool null_aware) {
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = left;
+    spec.right_schema = right;
+    spec.kind = JoinKind::kMark;
+    spec.key_null_safe = {false};
+    spec.mark_null_aware = null_aware;
+    return spec;
+  };
+  const std::string pad(200, 'p');
+  std::vector<Row> with_null{Row({Value(int64_t{2}), Value("b2")}),
+                             Row({Value(), Value("bnull")})};
+  std::vector<Row> no_null{Row({Value(int64_t{1}), Value("b1")}),
+                           Row({Value(int64_t{2}), Value("b2")})};
+  for (int64_t i = 0; i < 600; ++i) {
+    with_null.push_back(
+        Row({Value(int64_t{1000} + i), Value(std::string(pad))}));
+    no_null.push_back(Row({Value(int64_t{1000} + i), Value(std::string(pad))}));
+  }
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    const MarkHashRun empty =
+        RunMarkHashJoin(make_spec(true), probe, {}, spill);
+    const MarkHashRun nulls =
+        RunMarkHashJoin(make_spec(true), probe, with_null, spill);
+    const MarkHashRun plain =
+        RunMarkHashJoin(make_spec(true), probe, no_null, spill);
+    const MarkHashRun exists =
+        RunMarkHashJoin(make_spec(false), probe, with_null, spill);
+
+    ASSERT_SUCCESS(empty.status);
+    ASSERT_SUCCESS(nulls.status);
+    ASSERT_SUCCESS(plain.status);
+    ASSERT_SUCCESS(exists.status);
+    const auto e = MarksByTag(empty.rows, 1);
+    ASSERT_EQ(e.size(), 4U);
+    for (const char* tag : {"one", "two", "three", "null"}) {
+      ExpectMark(e, tag, 0);
+    }
+    const auto n = MarksByTag(nulls.rows, 1);
+    ASSERT_EQ(n.size(), 4U);
+    ExpectMark(n, "one", std::nullopt);
+    ExpectMark(n, "two", 1);
+    ExpectMark(n, "three", std::nullopt);
+    ExpectMark(n, "null", std::nullopt);
+    const auto p = MarksByTag(plain.rows, 1);
+    ASSERT_EQ(p.size(), 4U);
+    ExpectMark(p, "one", 1);
+    ExpectMark(p, "two", 1);
+    ExpectMark(p, "three", 0);
+    ExpectMark(p, "null", std::nullopt);
+    const auto x = MarksByTag(exists.rows, 1);
+    ASSERT_EQ(x.size(), 4U);
+    ExpectMark(x, "one", 0);
+    ExpectMark(x, "two", 1);
+    ExpectMark(x, "three", 0);
+    ExpectMark(x, "null", 0);
+    if (spill) {
+      EXPECT_GT(nulls.spill_bytes, 0U);
+      EXPECT_GT(plain.spill_bytes, 0U);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, OocHashMarkJoinCorrelatedNullStaysInItsGroup) {
+  const Schema left(
+      "l", {Column("lg", ValueType::kInt64), Column("lx", ValueType::kInt64),
+            Column("tag", ValueType::kVarChar)});
+  const Schema right(
+      "r", {Column("rg", ValueType::kInt64), Column("ry", ValueType::kInt64),
+            Column("rv", ValueType::kVarChar)});
+  OocHashJoinSpec spec;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.left_schema = left;
+  spec.right_schema = right;
+  spec.kind = JoinKind::kMark;
+  spec.key_null_safe = {true};
+  spec.mark_null_aware = true;
+  spec.residual_schema = left + right;
+  spec.residual_predicate = BinaryExpressionExp(
+      ColumnValueExp("lx"), BinaryOperation::kEquals, ColumnValueExp("ry"));
+  const auto b = [](std::optional<int64_t> g, std::optional<int64_t> y,
+                    const std::string& v) {
+    return Row({g ? Value(*g) : Value(), y ? Value(*y) : Value(),
+                Value(std::string(v))});
+  };
+  const std::vector<Row> probe{
+      b(1, 5, "g1_hit"),          b(2, 5, "g2_null"),
+      b(3, std::nullopt, "g3_x"), b(4, 5, "g4_miss"),
+      b(std::nullopt, 7, "gn"),   b(5, 1, "g5_none"),
+      b(6, 100, "g6_late"),       b(6, 9999, "g6_null"),
+      b(7, 9999, "g7_miss"),
+  };
+  std::vector<Row> build{
+      b(1, 5, "x"),
+      b(1, 6, "x"),
+      b(2, 6, "x"),
+      b(2, std::nullopt, "x"),
+      b(3, 8, "x"),
+      b(4, 6, "x"),
+      b(std::nullopt, 7, "x"),
+  };
+  const std::string pad(200, 'p');
+  // Groups 6 and 7 each exceed the 64 KiB budget, so spilling falls back to
+  // chunked skew probing: group 6's NULL comes first and its TRUE last.
+  build.push_back(b(6, std::nullopt, pad));
+  for (int64_t i = 0; i < 400; ++i) {
+    build.push_back(b(6, 1000 + i, pad));
+    build.push_back(b(7, 1000 + i, pad));
+  }
+  build.push_back(b(6, 100, pad));
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    const MarkHashRun run = RunMarkHashJoin(spec, probe, build, spill);
+
+    ASSERT_SUCCESS(run.status);
+    const auto m = MarksByTag(run.rows, 2);
+    ASSERT_EQ(m.size(), probe.size());
+    ExpectMark(m, "g1_hit", 1);
+    ExpectMark(m, "g2_null", std::nullopt);
+    ExpectMark(m, "g3_x", std::nullopt);
+    ExpectMark(m, "g4_miss", 0);
+    ExpectMark(m, "gn", 1);
+    ExpectMark(m, "g5_none", 0);
+    ExpectMark(m, "g6_late", 1);
+    ExpectMark(m, "g6_null", std::nullopt);
+    ExpectMark(m, "g7_miss", 0);
+    if (spill) {
+      EXPECT_GT(run.spill_bytes, 0U);
+      EXPECT_GT(run.skew_fallbacks, 0U);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, OocHashSingleJoinPadsMissesAndRejectsSecondMatch) {
+  const Schema left("l", {Column("lk", ValueType::kInt64),
+                          Column("tag", ValueType::kVarChar)});
+  const Schema right("r", {Column("rk", ValueType::kInt64),
+                           Column("rv", ValueType::kVarChar)});
+  OocHashJoinSpec spec;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.left_schema = left;
+  spec.right_schema = right;
+  spec.kind = JoinKind::kSingle;
+  spec.key_null_safe = {false};
+  const std::vector<Row> probe{Row({Value(int64_t{1}), Value("one")}),
+                               Row({Value(int64_t{3}), Value("three")}),
+                               Row({Value(), Value("null")})};
+  const std::string pad(200, 'p');
+  std::vector<Row> unique{Row({Value(int64_t{1}), Value("b1")})};
+  for (int64_t i = 0; i < 600; ++i) {
+    unique.push_back(Row({Value(int64_t{1000} + i), Value(std::string(pad))}));
+  }
+  std::vector<Row> dup = unique;
+  dup.push_back(Row({Value(int64_t{1}), Value("b1_again")}));
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    const MarkHashRun ok = RunMarkHashJoin(spec, probe, unique, spill);
+    const MarkHashRun bad = RunMarkHashJoin(spec, probe, dup, spill);
+
+    ASSERT_SUCCESS(ok.status);
+    ASSERT_EQ(ok.rows.size(), 3U);
+    for (const Row& row : ok.rows) {
+      const std::string tag(row[1].AsStringView());
+      if (tag == "one") {
+        EXPECT_EQ(row[3].AsStringView(), "b1");
+      } else {
+        EXPECT_TRUE(row[2].IsNull() && row[3].IsNull()) << tag;
+      }
+    }
+    EXPECT_EQ(bad.status.GetCode(), StatusCode::kInvalidArgument);
+  }
+}
+
+TEST(PipelineP3bTest, OocHashMarkJoinRejectsInexactThreeValuedShapes) {
+  const Schema left(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema right(
+      "r", {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  OocHashJoinSpec two_plain;
+  two_plain.left_cols = {0, 1};
+  two_plain.right_cols = {0, 1};
+  two_plain.key_null_safe = {false, false};
+  OocHashJoinSpec plain_residual;
+  plain_residual.left_cols = {0};
+  plain_residual.right_cols = {0};
+  plain_residual.key_null_safe = {false};
+  plain_residual.residual_schema = left + right;
+  plain_residual.residual_predicate = BinaryExpressionExp(
+      ColumnValueExp("b"), BinaryOperation::kEquals, ColumnValueExp("d"));
+  OocHashJoinSpec build_left;
+  build_left.left_cols = {0};
+  build_left.right_cols = {0};
+  build_left.key_null_safe = {true};
+  build_left.build_left = true;
+  OocHashJoinSpec not_mark;
+  not_mark.left_cols = {0};
+  not_mark.right_cols = {0};
+  not_mark.kind = JoinKind::kSemi;
+  not_mark.mark_null_aware = true;
+
+  for (OocHashJoinSpec* s : {&two_plain, &plain_residual, &build_left}) {
+    s->kind = JoinKind::kMark;
+    s->mark_null_aware = true;
+  }
+  for (OocHashJoinSpec* s :
+       {&two_plain, &plain_residual, &build_left, &not_mark}) {
+    s->left_schema = left;
+    s->right_schema = right;
+    auto jc = std::make_shared<OocHashJoinContext>(*s);
+    OocHashBuildSink sink(jc, "Build");
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+
+    const Status st = sink.Init(&ctx, 1);
+
+    EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

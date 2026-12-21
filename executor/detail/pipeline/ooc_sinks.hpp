@@ -791,6 +791,10 @@ struct OocHashJoinSpec {
   Expression residual_predicate;
   Schema residual_schema;
   bool build_left{false};
+  // kMark only: false is the two-valued EXISTS mark, true the three-valued
+  // IN / = ANY mark. Supported key shapes: every key null-safe (the IN
+  // comparison is the residual), or one non-null-safe key and no residual.
+  bool mark_null_aware{false};
   bool semi_reduction{false};
   bool dynamic_filter{false};
   struct RuntimeFilterBinding {
@@ -1223,6 +1227,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     bool active{false};
     bool matched_any{false};
     bool has_non_safe_null{false};
+    bool residual_unknown{false};
     uint64_t gidx{0};
     size_t next_entry{PipelineJoinHashIndex::kNil};
     Row row;
@@ -1231,6 +1236,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
       active = false;
       matched_any = false;
       has_non_safe_null = false;
+      residual_unknown = false;
       gidx = 0;
       next_entry = PipelineJoinHashIndex::kNil;
       row = Row();

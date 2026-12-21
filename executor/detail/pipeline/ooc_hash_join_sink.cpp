@@ -430,8 +430,10 @@ uint64_t PartitionHashForRow(const Row& row, const Slots& cols,
   return k.valid ? k.hash : 0ULL;
 }
 
+// `unknown_out` (optional) is set when the residual evaluates to NULL.
 StatusOr<bool> EvalResidual(const OocHashJoinSpec& spec, const Row& left,
-                            const Row& right, Row* combined_out = nullptr) {
+                            const Row& right, Row* combined_out = nullptr,
+                            bool* unknown_out = nullptr) {
   if (!spec.residual_predicate) {
     return true;
   }
@@ -445,13 +447,37 @@ StatusOr<bool> EvalResidual(const OocHashJoinSpec& spec, const Row& left,
   if (pass && combined_out != nullptr) {
     *combined_out = std::move(combined);
   }
+  if (!pass && unknown_out != nullptr && v.IsNull()) {
+    *unknown_out = true;
+  }
   return pass;
 }
 
+// Build-side facts a probe row without a TRUE match needs for its mark.
+struct MarkBuildFacts {
+  uint64_t build_total_rows{0};
+  bool build_has_null_key{false};
+};
+
+// Three-valued IN mark of a probe row without a TRUE match: FALSE for an
+// empty build (`NULL IN ()`), NULL when the comparison against some build
+// row was UNKNOWN, otherwise FALSE. ValidateMarkSingleSpec limits the key
+// shapes so the probe/build NULL-key facts are exact.
+bool MarkIsUnknown(const Spec& spec, const MarkBuildFacts& facts,
+                   bool probe_non_safe_null, bool residual_unknown) noexcept {
+  if (spec.kind != JoinKind::kMark || !spec.mark_null_aware ||
+      facts.build_total_rows == 0) {
+    return false;
+  }
+  return residual_unknown || probe_non_safe_null || facts.build_has_null_key;
+}
+
 void EmitUnmatchedProbeTuple(const Spec& spec, const Row& probe_row,
-                             const RowPosition& probe_pos, DataChunk* out) {
+                             const RowPosition& probe_pos, DataChunk* out,
+                             bool mark_unknown = false) {
   if (spec.kind == JoinKind::kMark) {
-    out->Append(probe_row + Row({Value(int64_t{0})}), probe_pos);
+    out->Append(probe_row + Row({mark_unknown ? Value() : Value(int64_t{0})}),
+                probe_pos);
     return;
   }
   if (IsExistenceJoin(spec.kind)) {
@@ -480,6 +506,45 @@ bool KeepBuildUnmatched(const Spec& s) noexcept {
   return s.kind == JoinKind::kFullOuter ||
          s.kind ==
              (s.build_left ? JoinKind::kLeftOuter : JoinKind::kRightOuter);
+}
+
+// Mark and single joins preserve every probe row, so they must probe from
+// the left and never prune it with a probe-side filter. A three-valued mark
+// needs exact NULL facts per correlation group: with every key null-safe
+// the hash bucket is the group and the residual's UNKNOWN is observed per
+// candidate; with one non-null-safe key and no residual the group is the
+// whole build and its NULL-key flag is global.
+Status ValidateMarkSingleSpec(const Spec& s) {
+  if (s.mark_null_aware && s.kind != JoinKind::kMark) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "HashJoin mark_null_aware requires a mark join");
+  }
+  if (s.kind != JoinKind::kMark && s.kind != JoinKind::kSingle) {
+    return Status::kSuccess;
+  }
+  if (s.build_left || s.dynamic_filter ||
+      s.runtime_filter_probe_target != nullptr ||
+      !s.runtime_filter_bindings.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "HashJoin mark/single join must build right without a "
+                       "probe-side filter");
+  }
+  if (!s.mark_null_aware) {
+    return Status::kSuccess;
+  }
+  const size_t keys = s.left_cols.size();
+  const auto safe = [&](size_t i) {
+    return i < s.key_null_safe.size() && s.key_null_safe[i];
+  };
+  bool all_safe = keys > 0;
+  for (size_t i = 0; i < keys; ++i) all_safe = all_safe && safe(i);
+  const bool single_plain_key = keys == 1 && !safe(0) && !s.residual_predicate;
+  if (!all_safe && !single_plain_key) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "HashJoin three-valued mark needs all null-safe keys, "
+                       "or one plain key without a residual");
+  }
+  return Status::kSuccess;
 }
 
 // Reserve the index and its per-build-row match flags together. A failed
@@ -518,13 +583,16 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
                           const std::vector<Row>& build_rows,
                           const std::vector<RowPosition>& build_positions,
                           std::vector<uint8_t>* build_matched,
-                          bool chunked_skew_mode, uint64_t build_total_rows,
+                          bool chunked_skew_mode, const MarkBuildFacts& facts,
                           std::vector<uint8_t>* probe_matched_bits,
+                          std::vector<uint8_t>* probe_unknown_bits,
                           ProbeState* state, DataChunk* out, size_t max_rows,
                           const DataChunk* build_chunk = nullptr) {
   const bool exist = IsExistenceJoin(spec.kind);
   const bool reuse_combined =
       spec.residual_predicate && !exist && spec.kind != JoinKind::kMark;
+  const bool track_unknown =
+      spec.kind == JoinKind::kMark && spec.mark_null_aware;
   size_t chain_iter = 0;
   while (state->next_entry != kNil && out->Size() < max_rows) {
     RETURN_IF_FAIL(PollCancel(nullptr, chain_iter++));
@@ -538,11 +606,18 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
     const Row& left_r = spec.build_left ? brow : state->row;
     const Row& right_r = spec.build_left ? state->row : brow;
     Row residual_combined;
-    ASSIGN_OR_RETURN(
-        bool, pass,
-        EvalResidual(spec, left_r, right_r,
-                     reuse_combined ? &residual_combined : nullptr));
+    bool unknown = false;
+    ASSIGN_OR_RETURN(bool, pass,
+                     EvalResidual(spec, left_r, right_r,
+                                  reuse_combined ? &residual_combined : nullptr,
+                                  track_unknown ? &unknown : nullptr));
     if (!pass) {
+      if (unknown) {
+        state->residual_unknown = true;
+        if (chunked_skew_mode) {
+          RETURN_IF_FAIL(MarkBit(probe_unknown_bits, state->gidx));
+        }
+      }
       continue;
     }
     if (spec.kind == JoinKind::kSingle &&
@@ -605,11 +680,13 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
   }
   if (!chunked_skew_mode && !state->matched_any && KeepProbeUnmatched(spec) &&
       (spec.kind != JoinKind::kNullAwareAnti || !state->has_non_safe_null ||
-       build_total_rows == 0)) {
+       facts.build_total_rows == 0)) {
     if (out->Size() >= max_rows) {
       return Status::kSuccess;
     }
-    EmitUnmatchedProbeTuple(spec, state->row, state->pos, out);
+    EmitUnmatchedProbeTuple(spec, state->row, state->pos, out,
+                            MarkIsUnknown(spec, facts, state->has_non_safe_null,
+                                          state->residual_unknown));
   }
   state->Reset();
   return Status::kSuccess;
@@ -2009,6 +2086,7 @@ ExtractedJoinKey LookupProbeRow(const JoinSide& s, ProbeState& state,
   state.active = true;
   state.matched_any = false;
   state.has_non_safe_null = pk.has_non_safe_null;
+  state.residual_unknown = false;
   state.next_entry =
       (pk.valid && (!s.rows.empty() || (s.chunk && !s.chunk->Empty())))
           ? s.idx->Find(pk.hash, pk.int_key, *scratch)
@@ -2020,8 +2098,10 @@ Status StepContextProbe(JoinCtx& jc, bool track_matched, ProbeState& state,
                         DataChunk* out, size_t max_rows) {
   return StepActiveProbeRow(
       jc.spec, jc.hash_index, jc.build_rows, jc.build_positions,
-      track_matched ? &jc.build_matched : nullptr, false, jc.build_total_rows,
-      nullptr, &state, out, max_rows, SideOf(jc).chunk);
+      track_matched ? &jc.build_matched : nullptr, false,
+      MarkBuildFacts{.build_total_rows = jc.build_total_rows,
+                     .build_has_null_key = jc.build_has_null_key},
+      nullptr, nullptr, &state, out, max_rows, SideOf(jc).chunk);
 }
 
 template <typename W, typename FlushFn>
@@ -3664,6 +3744,7 @@ Status OocHashBuildSink::Publish(LambValue done) {
 Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   if (join_ctx_ && join_ctx_->published_ready) return Status::kInvalidArgument;
   auto& jc = *join_ctx_;
+  RETURN_IF_FAIL(ValidateMarkSingleSpec(jc.spec));
   InitJoinStore(ctx, jc, consumer_guard_);
   jc.grace_bloom = {};
   partition_.PublishResident();
@@ -5462,7 +5543,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       pending_chunk_disk_row{0}, pending_build_skip_rows{0};
   std::vector<Row> slice_build_rows;
   std::vector<RowPosition> slice_build_positions;
-  std::vector<uint8_t> slice_build_matched, probe_matched_bits, slice_key_ci;
+  std::vector<uint8_t> slice_build_matched, probe_matched_bits,
+      probe_unknown_bits, slice_key_ci;
   std::string key_scratch, codec_scratch;
   ProbeState probe_state;
   DataChunk active_probe_chunk, pending_build_chunk;
@@ -5470,11 +5552,16 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   PipelineJoinHashIndex slice_index;
   KeyMode key_mode{KeyMode::kBytes};
   Vt int_key_type{Vt::kInt64};
-  bool any_null_safe{false}, chunked_skew_mode{false}, build_eof{false},
-      probe_pass_eof{false}, draining_unmatched_build{false},
-      emitting_unmatched_probe_pass{false}, finished{false};
+  bool any_null_safe{false}, build_has_null_key{false},
+      chunked_skew_mode{false}, build_eof{false}, probe_pass_eof{false},
+      draining_unmatched_build{false}, emitting_unmatched_probe_pass{false},
+      finished{false};
 
   ooc::PartitionState slice;
+  [[nodiscard]] MarkBuildFacts Facts() const noexcept {
+    return {.build_total_rows = build_total_rows,
+            .build_has_null_key = build_has_null_key};
+  }
   JoinSide Side() noexcept {
     return {.spec = *spec,
             .rows = slice_build_rows,
@@ -5543,7 +5630,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       RETURN_IF_FAIL(open_at(seg_idx, seg_off));
     }
     bool reached_eof = (seg_idx >= build_segs.size());
-    const size_t bm_bytes = probe_matched_bits.capacity();
+    const size_t bm_bytes =
+        probe_matched_bits.capacity() + probe_unknown_bits.capacity();
     const size_t avail =
         budget_bytes > bm_bytes ? (budget_bytes - bm_bytes) : 0;
     const size_t cap =
@@ -5790,16 +5878,23 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
               active_probe_chunk.PositionAt(probe_row_in_chunk++);
           const uint64_t gidx = probe_global_idx++;
           if (!TestBit(&probe_matched_bits, gidx)) {
-            if (spec->kind == JoinKind::kNullAwareAnti && !any_null_safe &&
-                build_total_rows > 0) {
+            const bool null_aware_anti =
+                spec->kind == JoinKind::kNullAwareAnti && !any_null_safe &&
+                build_total_rows > 0;
+            bool non_safe_null = false;
+            if (null_aware_anti || spec->mark_null_aware) {
               const ExtractedJoinKey pk = ExtractJoinKey(
                   prow, probe_cols, KeyMode::kBytes, ValueType::kNull,
                   &key_scratch, ns, any_null_safe);
-              if (pk.has_non_safe_null) {
-                continue;
-              }
+              non_safe_null = pk.has_non_safe_null;
             }
-            EmitUnmatchedProbeTuple(*spec, prow, ppos, out);
+            if (null_aware_anti && non_safe_null) {
+              continue;
+            }
+            EmitUnmatchedProbeTuple(
+                *spec, prow, ppos, out,
+                MarkIsUnknown(*spec, Facts(), non_safe_null,
+                              TestBit(&probe_unknown_bits, gidx)));
           }
         }
         continue;
@@ -5846,8 +5941,9 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         }
         RETURN_IF_FAIL(StepActiveProbeRow(
             *spec, slice_index, slice_build_rows, slice_build_positions,
-            &slice_build_matched, chunked_skew_mode, build_total_rows,
-            &probe_matched_bits, &probe_state, out, max_rows));
+            &slice_build_matched, chunked_skew_mode, Facts(),
+            &probe_matched_bits, &probe_unknown_bits, &probe_state, out,
+            max_rows));
       }
     }
     return Status::kSuccess;
@@ -6062,6 +6158,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     cur->spec = &spec;
     cur->kernels = &join_ctx_->kernels;
     cur->any_null_safe = join_ctx_->any_null_safe;
+    cur->build_has_null_key = join_ctx_->build_has_null_key;
     cur->build_total_rows = join_ctx_->build_total_rows;
     cur->budget_bytes = budget;
     cur->io_buf_bytes = reader_io;
@@ -6124,13 +6221,20 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
         return StatusError(StatusCode::kTooBigData,
                            "spill join match bitmap is too large");
       }
-      if (cache != nullptr && mbytes > 0 &&
-          !cache->Reserve(static_cast<size_t>(mbytes))) {
+      // A three-valued mark also remembers UNKNOWN residuals across slices.
+      const bool unknown_bits =
+          spec.mark_null_aware && spec.residual_predicate != nullptr;
+      const uint64_t charge = unknown_bits ? mbytes * 2 : mbytes;
+      if (cache != nullptr && charge > 0 &&
+          !cache->Reserve(static_cast<size_t>(charge))) {
         detach(*cur);
         return StatusError(StatusCode::kMemoryLimitExceeded,
                            "OOC hash join: probe match bitmap grant exhausted");
       }
       cur->probe_matched_bits.assign(static_cast<size_t>(mbytes), 0);
+      if (unknown_bits) {
+        cur->probe_unknown_bits.assign(static_cast<size_t>(mbytes), 0);
+      }
     }
     if (Status st = cur->LoadNextBuildSlice(); !st.ok()) {
       detach(*cur);
