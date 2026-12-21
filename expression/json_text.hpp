@@ -331,6 +331,10 @@ inline StatusOr<std::string> TryToJsonText(
       return out;
     }
     case ValueType::kDate:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
       return EncodeJsonString(value.AsString());
     case ValueType::kStruct: {
       const auto& fields = value.StructFields();

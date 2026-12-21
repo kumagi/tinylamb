@@ -330,6 +330,10 @@ void AppendJoinComparableValue(const Value& v, std::string* out,
     case ValueType::kArray:
     case ValueType::kStruct:
     case ValueType::kNumeric:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
       out->append(v.EncodeMemcomparableFormat());
       break;
     case ValueType::kNull:

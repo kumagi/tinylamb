@@ -1073,6 +1073,11 @@ std::string FormatComplianceValue(const Value& value) {
       return std::string(value.value.varchar_value);
     case ValueType::kDate:
       return FormatDateDays(value.value.int_value);
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
+      return value.AsString();
     case ValueType::kArray: {
       const std::string& sql_type = value.ArrayElementSqlType();
       const auto& elements = value.ArrayElements();

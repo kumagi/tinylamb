@@ -476,6 +476,14 @@ Str FormatValueAsSqlLiteral(const Value& value) {
     }
     case VT::kDate:
       return "DATE '" + value.AsString() + "'";
+    case VT::kTimestamp:
+      return "TIMESTAMP '" + value.AsString() + "'";
+    case VT::kDatetime:
+      return "DATETIME '" + value.AsString() + "'";
+    case VT::kTime:
+      return "TIME '" + value.AsString() + "'";
+    case VT::kInterval:
+      return "INTERVAL '" + value.AsString() + "'";
     case VT::kNumeric:
       return "NUMERIC '" + value.AsString() + "'";
     case VT::kArray: {

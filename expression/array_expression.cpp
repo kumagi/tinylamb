@@ -163,6 +163,14 @@ std::optional<std::string> InferValueSqlType(const Value& v, size_t depth = 0) {
       return "DOUBLE";
     case ValueType::kDate:
       return "DATE";
+    case ValueType::kTimestamp:
+      return "TIMESTAMP";
+    case ValueType::kDatetime:
+      return "DATETIME";
+    case ValueType::kTime:
+      return "TIME";
+    case ValueType::kInterval:
+      return "INTERVAL";
     case ValueType::kArray:
       return "ARRAY<" + v.ArrayElementSqlType() + ">";
     case ValueType::kStruct: {

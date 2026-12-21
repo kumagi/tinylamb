@@ -613,6 +613,13 @@ Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
       case ValueType::kArray:
       case ValueType::kStruct:
         break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+      case ValueType::kTime:
+      case ValueType::kInterval:
+        return StatusError(
+            StatusCode::kNotImplemented,
+            "native temporal DataChunk encoding not yet implemented");
     }
   }
   return Status::kSuccess;
@@ -1085,6 +1092,11 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
       case ValueType::kArray:
       case ValueType::kStruct:
         return Corrupt("unexpected non-fallback nested column");
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+      case ValueType::kTime:
+      case ValueType::kInterval:
+        return Corrupt("unexpected non-fallback temporal column");
     }
   }
 
@@ -1110,8 +1122,16 @@ size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
     switch (col.Type()) {
       case ValueType::kInt64:
       case ValueType::kDate:
+      case ValueType::kTime:
       case ValueType::kDouble:
         bytes += 8;
+        break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        bytes += kTimestampSerializedSize;
+        break;
+      case ValueType::kInterval:
+        bytes += kIntervalSerializedSize;
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
@@ -1263,7 +1283,17 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
     switch (col.Type()) {
       case ValueType::kInt64:
       case ValueType::kDate:
+      case ValueType::kTime:
         total += col.IntegerData().size() * sizeof(int64_t);
+        break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        total += col.TimestampData().size() * sizeof(TimestampValue);
+        break;
+      case ValueType::kInterval:
+        for (const Value& v : col.NestedData()) {
+          total += EstimateValueMemoryBytes(v);
+        }
         break;
       case ValueType::kDouble:
         total += col.DoubleData().size() * sizeof(double);

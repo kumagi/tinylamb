@@ -373,6 +373,10 @@ std::string ValueText(const Value& v, uint32_t oid = 0) {
       }
       return FormatBytesHex(v.value.varchar_value, false);
     case ValueType::kDate:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
     case ValueType::kArray:
     case ValueType::kStruct:
       return v.AsString();
@@ -823,6 +827,12 @@ Status TryAppendBinaryValue(std::string* out, const Value& v,
                                 kBinCellTooBig);
     case ValueType::kDate:
       return AppendBinaryDate(out, v.DateDays());
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
+      return StatusError(StatusCode::kNotImplemented,
+                         "binary temporal encoding not yet implemented");
     case ValueType::kVarChar:
       return AppendSizedPayload(out, v.value.varchar_value, kBinCellTooBig);
     case ValueType::kBytes:

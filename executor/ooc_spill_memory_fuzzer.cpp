@@ -99,7 +99,19 @@ uint64_t FingerprintValue(uint64_t h, const Value& v) noexcept {
       return Mix64(h ^ 0x1111111111111111ULL);
     case ValueType::kInt64:
     case ValueType::kDate:
+    case ValueType::kTime:
       return Mix64(h ^ static_cast<uint64_t>(v.value.int_value));
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      h = Mix64(h ^ static_cast<uint64_t>(v.value.timestamp_value.seconds));
+      return Mix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(
+                           v.value.timestamp_value.nanos)));
+    case ValueType::kInterval: {
+      const IntervalValue& iv = v.AsInterval();
+      h = Mix64(h ^ static_cast<uint64_t>(iv.months));
+      h = Mix64(h ^ static_cast<uint64_t>(iv.days));
+      return Mix64(h ^ static_cast<uint64_t>(iv.nanos));
+    }
     case ValueType::kDouble: {
       uint64_t bits = 0;
       std::memcpy(&bits, &v.value.double_value, sizeof(bits));

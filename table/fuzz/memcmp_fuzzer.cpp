@@ -354,6 +354,10 @@ void AppendSortExecutableValue(const Value& v, std::string* out) {
       Fail("SortEncode", "Unexpected NULL in AppendSortExecutableValue");
     case ValueType::kStruct:
     case ValueType::kNumeric:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
       Fail("SortEncode", "Type outside the reference encoder's input domain");
   }
 }

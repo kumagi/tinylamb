@@ -174,6 +174,18 @@ std::string TypedValueString(const Value& v) {
         prefix += "/" + std::to_string(tag);
       }
       break;
+    case ValueType::kTimestamp:
+      prefix = "TS";
+      break;
+    case ValueType::kDatetime:
+      prefix = "DT";
+      break;
+    case ValueType::kTime:
+      prefix = "TIME";
+      break;
+    case ValueType::kInterval:
+      prefix = "IV";
+      break;
     case ValueType::kNumeric:
       prefix = "NUM";
       if (tag != 0) {

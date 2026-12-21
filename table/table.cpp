@@ -396,7 +396,13 @@ bool KeyColumnChanged(const Value& a, const Value& b) {
       return a.IsUnsigned() != b.IsUnsigned() ||
              a.value.int_value != b.value.int_value;
     case ValueType::kDate:
+    case ValueType::kTime:
       return a.value.int_value != b.value.int_value;
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      return a.value.timestamp_value != b.value.timestamp_value;
+    case ValueType::kInterval:
+      return a.AsInterval() != b.AsInterval();
     case ValueType::kVarChar:
     case ValueType::kBytes:
       return a.value.varchar_value != b.value.varchar_value;

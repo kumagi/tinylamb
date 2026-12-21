@@ -107,6 +107,14 @@ class ConstantValue : public ExpressionBase {
         return {TypeTag::kBytes};
       case ValueType::kDate:
         return {TypeTag::kDate};
+      case ValueType::kTimestamp:
+        return {TypeTag::kTimestamp};
+      case ValueType::kDatetime:
+        return {TypeTag::kDatetime};
+      case ValueType::kTime:
+        return {TypeTag::kTime};
+      case ValueType::kInterval:
+        return {TypeTag::kInterval};
       case ValueType::kArray:
         return {TypeTag::kArray};
       case ValueType::kNull:

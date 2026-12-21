@@ -460,6 +460,14 @@ std::string RenderValue(const Value& v) {
     }
     case ValueType::kDate:
       return TagPrefix("DATE", tag) + v.AsString();
+    case ValueType::kTimestamp:
+      return TagPrefix("TS", tag) + v.AsString();
+    case ValueType::kDatetime:
+      return TagPrefix("DT", tag) + v.AsString();
+    case ValueType::kTime:
+      return TagPrefix("TIME", tag) + v.AsString();
+    case ValueType::kInterval:
+      return TagPrefix("IV", tag) + v.AsString();
     case ValueType::kNumeric:
       return TagPrefix("NUM", tag) + v.AsString();
     case ValueType::kBytes:

@@ -133,6 +133,10 @@ Status CheckSpillValueSerializable(const Value& val, size_t depth) {
     case ValueType::kDate:
     case ValueType::kDouble:
     case ValueType::kNumeric:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
       return Status::kSuccess;
     case ValueType::kVarChar:
     case ValueType::kBytes:
