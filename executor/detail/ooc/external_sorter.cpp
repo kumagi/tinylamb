@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 #include "common/container_util.hpp"
@@ -309,6 +310,74 @@ Status CheckStoreAlive(SpillStore* store,
 }
 
 }  // namespace
+
+SharedTopKFence::SharedTopKFence(std::vector<OocSortKey> keys,
+                                 size_t sql_key_count, size_t fence_k,
+                                 bool with_ties)
+    : fence_k_(fence_k), with_ties_(with_ties) {
+  const size_t keep =
+      with_ties ? std::min(sql_key_count, keys.size()) : keys.size();
+  keys.resize(keep);
+  keys_ = std::move(keys);
+  key_orders_.reserve(keys_.size());
+  for (const OocSortKey& k : keys_) {
+    key_orders_.push_back(MakeSortKeyOrder(k));
+  }
+}
+
+void SharedTopKFence::CopySnapshot(
+    uint64_t* version_out, bool* has_out,
+    std::vector<Value>* values_out) const noexcept {
+  std::scoped_lock lk(mu_);
+  const uint64_t v = version_.load(std::memory_order_relaxed);
+  if (!has_fence_) {
+    *version_out = v;
+    *has_out = false;
+    values_out->clear();
+    return;
+  }
+  try {
+    *values_out = fence_values_;
+    *has_out = true;
+    *version_out = v;
+  } catch (const std::bad_alloc&) {
+    // Fail open: keep the previous snapshot if copying fails.
+  }
+}
+
+void SharedTopKFence::MaybeTighten(const Row& candidate) noexcept {
+  static const Value kNullVal;
+  std::vector<Value> cand_values;
+  try {
+    cand_values.reserve(keys_.size());
+    for (const OocSortKey& key : keys_) {
+      const size_t col = key.column_index;
+      cand_values.push_back(col < candidate.Count() ? candidate[col]
+                                                    : kNullVal);
+    }
+  } catch (const std::bad_alloc&) {
+    return;
+  }
+  std::scoped_lock lk(mu_);
+  if (has_fence_) {
+    for (size_t i = 0; i < key_orders_.size(); ++i) {
+      const int cmp = CompareOneKey(keys_[i], key_orders_[i], true,
+                                    cand_values[i], true, fence_values_[i]);
+      if (cmp > 0) {
+        return;
+      }
+      if (cmp < 0) {
+        break;
+      }
+      if (i + 1 == key_orders_.size()) {
+        return;
+      }
+    }
+  }
+  fence_values_ = std::move(cand_values);
+  has_fence_ = true;
+  version_.fetch_add(1, std::memory_order_release);
+}
 
 struct ExternalSorter::LoserMerge {
   size_t K{0};
@@ -955,15 +1024,92 @@ Status ExternalSorter::RefreshStreamKey(MergeStream* stream) noexcept {
       StatusCode::kMemoryLimitExceeded, "ExternalSorter key refresh too large");
 }
 
+void ExternalSorter::SetSharedTopKFence(
+    std::shared_ptr<SharedTopKFence> fence) noexcept {
+  shared_fence_ = std::move(fence);
+  local_fence_version_ = 0;
+  local_fence_has_ = false;
+  ClearAndRelease(&local_fence_values_);
+  last_fence_publish_rows_ = 0;
+  local_heap_dirty_for_fence_ = false;
+}
+
+bool ExternalSorter::StrictlyWorseThanLocalFence(
+    const Row& row) const noexcept {
+  if (!local_fence_has_ || !shared_fence_) {
+    return false;
+  }
+  static const Value kNullVal;
+  const size_t nkeys =
+      std::min(local_fence_values_.size(), shared_fence_->KeyCount());
+  for (size_t i = 0; i < nkeys && i < key_orders_.size(); ++i) {
+    const size_t col = options_.keys[i].column_index;
+    const bool l_ok = col < row.Count();
+    const int cmp =
+        CompareOneKey(options_.keys[i], key_orders_[i], l_ok,
+                      l_ok ? row[col] : kNullVal, true, local_fence_values_[i]);
+    if (cmp != 0) {
+      return cmp > 0;
+    }
+  }
+  return false;
+}
+
+void ExternalSorter::RefreshSharedTopKFence() noexcept {
+  if (!shared_fence_) {
+    return;
+  }
+  const uint64_t v = shared_fence_->Version();
+  if (v != local_fence_version_) {
+    shared_fence_->CopySnapshot(&local_fence_version_, &local_fence_has_,
+                                &local_fence_values_);
+  }
+}
+
+void ExternalSorter::PublishSharedTopKFence() noexcept {
+  if (!shared_fence_ || shared_fence_->FenceK() == 0) {
+    return;
+  }
+  if (!shared_fence_->WithTies()) {
+    if (in_limit_heap_ && local_heap_dirty_for_fence_ && !run_rows_.empty()) {
+      shared_fence_->MaybeTighten(run_rows_.front());
+      local_heap_dirty_for_fence_ = false;
+    }
+    return;
+  }
+  const size_t k = shared_fence_->FenceK();
+  if (run_rows_.size() < k) {
+    return;
+  }
+  if (last_fence_publish_rows_ > 0 &&
+      run_rows_.size() <
+          std::max(last_fence_publish_rows_, size_t{1}) * size_t{2}) {
+    return;
+  }
+  try {
+    std::vector<size_t> idx(run_rows_.size());
+    std::iota(idx.begin(), idx.end(), size_t{0});
+    std::nth_element(idx.begin(), idx.begin() + static_cast<ptrdiff_t>(k - 1),
+                     idx.end(), [this](size_t a, size_t b) {
+                       return RowPrecedes(run_rows_[a], run_rows_[b]);
+                     });
+    shared_fence_->MaybeTighten(run_rows_[idx[k - 1]]);
+    last_fence_publish_rows_ = run_rows_.size();
+  } catch (const std::bad_alloc&) {
+    // Fail open: skip fence publication under OOM.
+  }
+}
+
 bool ExternalSorter::ShouldSkipTopKChunkRow(
     const DataChunk& chunk, size_t row_idx,
     size_t sql_key_count) const noexcept {
-  if (!in_limit_heap_ || spilled_ || run_rows_.empty() ||
-      options_.force_spill ||
-      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
-      sql_key_count == 0 || sql_key_count >= key_orders_.size() ||
-      sql_key_count >= options_.keys.size() || row_idx >= chunk.Size() ||
-      !key_orders_[sql_key_count].Ascending()) {
+  const bool have_heap = in_limit_heap_ && !spilled_ && !run_rows_.empty() &&
+                         !options_.force_spill &&
+                         !ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  const bool have_shared = local_fence_has_ && shared_fence_ != nullptr;
+  if ((!have_heap && !have_shared) || sql_key_count == 0 ||
+      sql_key_count > key_orders_.size() ||
+      sql_key_count > options_.keys.size() || row_idx >= chunk.Size()) {
     return false;
   }
   for (size_t i = 0; i < sql_key_count; ++i) {
@@ -975,37 +1121,57 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
     }
   }
   const size_t phys_idx = chunk.MapRowIndex(row_idx);
-  const Row& heap_root = run_rows_.front();
-  for (size_t i = 0; i < sql_key_count; ++i) {
-    const size_t col_idx = options_.keys[i].column_index;
-    const SortKeyOrder& order = key_orders_[i];
-    const bool lhs_null = col_idx >= chunk.ColumnCount() ||
-                          chunk.ColumnAt(col_idx).IsNull(phys_idx);
-    const bool rhs_null =
-        col_idx >= heap_root.Count() || heap_root[col_idx].IsNull();
-    if (lhs_null || rhs_null) {
-      if (lhs_null == rhs_null) {
-        continue;
+  auto strictly_worse = [&](const auto& get_rhs, bool allow_eq_skip) -> bool {
+    for (size_t i = 0; i < sql_key_count; ++i) {
+      const size_t col_idx = options_.keys[i].column_index;
+      const SortKeyOrder& order = key_orders_[i];
+      const bool lhs_null = col_idx >= chunk.ColumnCount() ||
+                            chunk.ColumnAt(col_idx).IsNull(phys_idx);
+      const Value* rhs_ptr = get_rhs(i, col_idx);
+      const bool rhs_null = (rhs_ptr == nullptr || rhs_ptr->IsNull());
+      if (lhs_null || rhs_null) {
+        if (lhs_null == rhs_null) {
+          continue;
+        }
+        return (order.NullsFirst() ? (lhs_null ? -1 : 1)
+                                   : (lhs_null ? 1 : -1)) > 0;
       }
-      return (order.NullsFirst() ? (lhs_null ? -1 : 1) : (lhs_null ? 1 : -1)) >
-             0;
+      const ColumnVector& col = chunk.ColumnAt(col_idx);
+      if (col.IsHeterogeneous() || col.Type() != rhs_ptr->type ||
+          (col.Type() != ValueType::kInt64 && col.Type() != ValueType::kDate &&
+           col.Type() != ValueType::kTime &&
+           col.Type() != ValueType::kTimestamp &&
+           col.Type() != ValueType::kDatetime &&
+           col.Type() != ValueType::kInterval &&
+           col.Type() != ValueType::kDouble)) {
+        return false;
+      }
+      if (const int cmp = order.Compare(col.ValueAt(phys_idx), *rhs_ptr);
+          cmp != 0) {
+        return cmp > 0;
+      }
     }
-    const ColumnVector& col = chunk.ColumnAt(col_idx);
-    const Value& rhs = heap_root[col_idx];
-    if (col.IsHeterogeneous() || col.Type() != rhs.type ||
-        (col.Type() != ValueType::kInt64 && col.Type() != ValueType::kDate &&
-         col.Type() != ValueType::kTime &&
-         col.Type() != ValueType::kTimestamp &&
-         col.Type() != ValueType::kDatetime &&
-         col.Type() != ValueType::kInterval &&
-         col.Type() != ValueType::kDouble)) {
-      return false;
-    }
-    if (const int cmp = order.Compare(col.ValueAt(phys_idx), rhs); cmp != 0) {
-      return cmp > 0;
-    }
+    return allow_eq_skip;
+  };
+  if (have_shared && strictly_worse(
+                         [&](size_t i, size_t) -> const Value* {
+                           return i < local_fence_values_.size()
+                                      ? &local_fence_values_[i]
+                                      : nullptr;
+                         },
+                         /*allow_eq_skip=*/false)) {
+    return true;
   }
-  return true;
+  if (have_heap && sql_key_count < key_orders_.size() &&
+      key_orders_[sql_key_count].Ascending()) {
+    const Row& heap_root = run_rows_.front();
+    return strictly_worse(
+        [&](size_t, size_t col_idx) -> const Value* {
+          return col_idx < heap_root.Count() ? &heap_root[col_idx] : nullptr;
+        },
+        /*allow_eq_skip=*/true);
+  }
+  return false;
 }
 
 void ExternalSorter::ObservePeakMemory(size_t bytes) noexcept {
@@ -1048,6 +1214,11 @@ void ExternalSorter::Reset() noexcept {
   run_bytes_ = 0;
   last_reported_peak_bytes_ = 0;
   in_limit_heap_ = false;
+  local_fence_version_ = 0;
+  local_fence_has_ = false;
+  ClearAndRelease(&local_fence_values_);
+  last_fence_publish_rows_ = 0;
+  local_heap_dirty_for_fence_ = false;
   in_mem_cursor_ = 0;
   total_rows_ = 0;
   emitted_rows_ = 0;
@@ -1126,7 +1297,10 @@ Status ExternalSorter::FlushCurrentRun() {
     return Status::kSuccess;
   }
   FlushPeakMemoryMetric();
+  PublishSharedTopKFence();
   in_limit_heap_ = false;
+  last_fence_publish_rows_ = 0;
+  local_heap_dirty_for_fence_ = false;
   RETURN_IF_FAIL(RunAllocSafe(
       [&]() -> Status {
         ReserveGeometric(run_segments_, 1);
@@ -1196,6 +1370,9 @@ Status ExternalSorter::AddRow(Row&& row) {
     }
   }
   ++total_rows_;
+  if (local_fence_has_ && StrictlyWorseThanLocalFence(row)) {
+    return Status::kSuccess;
+  }
 
   const size_t row_bytes = EstimateRowMemoryBytes(row);
   const size_t budget = EffectiveBudgetBytes();
@@ -1213,6 +1390,7 @@ Status ExternalSorter::AddRow(Row&& row) {
         (budget == 0 || run_bytes_ <= budget)) {
       std::make_heap(run_rows_.begin(), run_rows_.end(), less_fn);
       in_limit_heap_ = true;
+      local_heap_dirty_for_fence_ = true;
     }
     if (in_limit_heap_) {
       if (!RowPrecedes(row, run_rows_.front())) {
@@ -1237,6 +1415,7 @@ Status ExternalSorter::AddRow(Row&& row) {
         run_rows_.back() = std::move(row);
         std::push_heap(run_rows_.begin(), run_rows_.end(), less_fn);
         run_bytes_ = next_bytes;
+        local_heap_dirty_for_fence_ = true;
         ObservePeakMemory(run_bytes_);
         return Status::kSuccess;
       }
@@ -1314,7 +1493,8 @@ Status ExternalSorter::AddRow(Row&& row) {
 }
 
 Status ExternalSorter::AddChunk(const DataChunk& chunk) {
-  return RunAllocSafe(
+  RefreshSharedTopKFence();
+  const Status st = RunAllocSafe(
       [&]() -> Status {
         for (size_t r = 0; r < chunk.Size(); ++r) {
           RETURN_IF_FAIL(AddRow(chunk.RowAt(r)));
@@ -1322,6 +1502,8 @@ Status ExternalSorter::AddChunk(const DataChunk& chunk) {
         return Status::kSuccess;
       },
       "ExternalSorter AddChunk out of memory", StatusCode::kTooBigData);
+  PublishSharedTopKFence();
+  return st;
 }
 
 Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) {

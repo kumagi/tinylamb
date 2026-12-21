@@ -1117,6 +1117,52 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
     }
     direct_slots_[i] = static_cast<slot_t>(*resolved);
   }
+  // Eagerly construct multi-worker Top-N sorters when the input width is
+  // known so all workers share one provisional K-th fence without modifying
+  // OocSortSink's header.
+  const size_t schema_cols = input_schema_.ColumnCount();
+  if (limit_.has_value() && *limit_ > 0 && worker_count_ > 1 &&
+      schema_cols > 0 && offset_ <= kMaxSize - *limit_ &&
+      ProjFits(output_projection_, schema_cols) &&
+      std::ranges::all_of(direct_slots_, [&](const auto& s) {
+        return !s.has_value() || *s < schema_cols;
+      })) {
+    constexpr size_t kSlotCount = kMaxSlot + 1;
+    const size_t seq_cols = 1U;
+    if (!WillAddExceedRaw(computed_key_indices_.size(), seq_cols, kSlotCount) &&
+        schema_cols <= kSlotCount - (computed_key_indices_.size() + seq_cols)) {
+      KeyVec sorter_keys;
+      sorter_keys.reserve(keys_.size() + seq_cols);
+      size_t extra_idx = 0;
+      for (size_t i = 0; i < keys_.size(); ++i) {
+        const slot_t slot =
+            direct_slots_[i].has_value()
+                ? *direct_slots_[i]
+                : static_cast<slot_t>(schema_cols + extra_idx++);
+        sorter_keys.push_back({.column_index = slot,
+                               .ascending = keys_[i].ascending,
+                               .nulls_first = keys_[i].nulls_first,
+                               .collation = keys_[i].collation});
+      }
+      sorter_keys.push_back(
+          {.column_index = static_cast<slot_t>(schema_cols + extra_idx),
+           .nulls_first = false});
+      const size_t fence_k = *limit_ + offset_;
+      const std::optional<size_t> effective_limit =
+          with_ties_ ? std::nullopt : std::optional<size_t>(fence_k);
+      auto shared_fence = std::make_shared<SharedTopKFence>(
+          sorter_keys, keys_.size(), fence_k, with_ties_);
+      for (WorkerState& w : workers_) {
+        w.payload_cols = schema_cols;
+        w.sorter_keys = sorter_keys;
+        ExternalSorter::Options opts =
+            MakeOocSorterOptions(&ctx->spill_store, per_worker_budget_,
+                                 &ctx->grant, sorter_keys, effective_limit);
+        w.sorter = std::make_unique<ExternalSorter>(std::move(opts));
+        w.sorter->SetSharedTopKFence(shared_fence);
+      }
+    }
+  }
   return Status::kSuccess;
 }
 
@@ -1276,6 +1322,9 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
   const bool can_fast_skip_topk =
       limit_.has_value() && computed_key_indices_.empty();
   const size_t sql_key_count = keys_.size();
+  if (limit_.has_value()) {
+    w.sorter->RefreshSharedTopKFence();
+  }
   int64_t seq = limit_.has_value()
                     ? next_seq_.fetch_add(static_cast<int64_t>(input.Size()),
                                           std::memory_order_relaxed)
@@ -1300,6 +1349,9 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
       row.values_.emplace_back(seq++);
     }
     RETURN_IF_FAIL(w.sorter->AddRow(std::move(row)));
+  }
+  if (limit_.has_value()) {
+    w.sorter->PublishSharedTopKFence();
   }
   return Status::kSuccess;
 }

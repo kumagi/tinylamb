@@ -24,6 +24,7 @@
 #include "executor/detail/ooc/partition_memory.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "executor/detail/ooc/swc_buffer.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "expression/data_chunk.hpp"
@@ -4024,6 +4025,273 @@ TEST(ExternalSorterTest, DoubleRadixSortRanksNaNBeforeNegInf) {
       }
     }
   }
+}
+
+TEST(SwcBufferTest, FlushesPartialLinesDeterministicallyOnScopeExitAndError) {
+  constexpr size_t kFanout = 8;
+  std::array<uint32_t, 256> dst{};
+  std::array<size_t, kFanout> offsets{};
+  for (size_t b = 0; b < kFanout; ++b) {
+    offsets[b] = b * 32;
+  }
+
+  auto run_with_early_error = [&]() -> Status {
+    ooc::SwcPartitionScatter<uint32_t, kFanout> swc(dst.data(), offsets.data());
+    if (!swc.Init()) {
+      return Status::kMemoryLimitExceeded;
+    }
+    for (uint32_t i = 0; i < 20; ++i) {
+      swc.Push(0, i);
+    }
+    for (uint32_t i = 0; i < 5; ++i) {
+      swc.Push(3, 100 + i);
+    }
+    return Status::kInvalidArgument;
+  };
+  const Status st = run_with_early_error();
+
+  EXPECT_EQ(st, Status::kInvalidArgument);
+  EXPECT_EQ(offsets[0], 20U);
+  EXPECT_EQ(offsets[3], 3 * 32 + 5U);
+  for (uint32_t i = 0; i < 20; ++i) {
+    EXPECT_EQ(dst[i], i);
+  }
+  for (uint32_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(dst[3 * 32 + i], 100 + i);
+  }
+}
+
+TEST(SwcBufferTest, TightGrantFallsBackWithoutFailureAndRadixMatchesReference) {
+  QueryMemoryCoordinator coord(nullptr);
+  constexpr size_t kWorkers = 2;
+  constexpr size_t kFanout = 256;
+  constexpr size_t kNeeded =
+      kWorkers * kFanout * ooc::SwcPolicy::kCacheLineBytes;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tight_grant,
+                        coord.AcquireGrant(kNeeded - 1));
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, roomy_grant,
+                        coord.AcquireGrant(kNeeded));
+  std::optional<QueryMemoryGrant::LocalBatchCache> cache;
+
+  EXPECT_FALSE(
+      ooc::SwcPolicy::TryReserve(kWorkers, kFanout, &tight_grant, &cache));
+  EXPECT_EQ(tight_grant.UsedBytes(), 0U);
+  EXPECT_FALSE(cache.has_value());
+  EXPECT_TRUE(
+      ooc::SwcPolicy::TryReserve(kWorkers, kFanout, &roomy_grant, &cache));
+  EXPECT_EQ(roomy_grant.UsedBytes(), kNeeded);
+  cache.reset();
+  EXPECT_EQ(roomy_grant.UsedBytes(), 0U);
+
+  constexpr size_t kCount = 40000;
+  std::vector<uint8_t> norm_keys(kCount * 4);
+  for (size_t i = 0; i < kCount; ++i) {
+    const uint32_t key = static_cast<uint32_t>((i * 2654435761U) & 0xFFFFFU);
+    norm_keys[i * 4 + 0] = static_cast<uint8_t>(key >> 24);
+    norm_keys[i * 4 + 1] = static_cast<uint8_t>(key >> 16);
+    norm_keys[i * 4 + 2] = static_cast<uint8_t>(key >> 8);
+    norm_keys[i * 4 + 3] = static_cast<uint8_t>(key);
+  }
+  std::vector<uint32_t> expected(kCount);
+  for (size_t i = 0; i < kCount; ++i) {
+    expected[i] = static_cast<uint32_t>(i);
+  }
+  std::stable_sort(
+      expected.begin(), expected.end(), [&](uint32_t a, uint32_t b) {
+        return std::memcmp(norm_keys.data() + static_cast<size_t>(a) * 4,
+                           norm_keys.data() + static_cast<size_t>(b) * 4,
+                           4) < 0;
+      });
+
+  for (QueryMemoryGrant* g : {&tight_grant, &roomy_grant}) {
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics, g);
+    std::vector<uint32_t> actual;
+    ooc::RadixSortRowIndices(norm_keys.data(), kCount, 4, &actual);
+
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(g->UsedBytes(), 0U);
+  }
+}
+
+TEST(ExternalSorterTest, SharedTopKFenceMatchesReferenceAcrossEdgeCases) {
+  TempDirGuard tmp("shared_topn_fence");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = tmp.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  auto run_two_worker_topn = [&](const std::vector<OocSortKey>& keys,
+                                 size_t sql_keys, size_t limit, bool with_ties,
+                                 const std::vector<Row>& w0_rows,
+                                 const std::vector<Row>& w1_rows) {
+    auto fence =
+        std::make_shared<SharedTopKFence>(keys, sql_keys, limit, with_ties);
+    ExternalSorter::Options o0;
+    o0.spill_store = &store;
+    o0.memory_budget_bytes = size_t{4} << 20;
+    o0.keys = keys;
+    o0.limit = with_ties ? std::nullopt : std::optional<size_t>(limit);
+    ExternalSorter::Options o1 = o0;
+    ExternalSorter s0(o0);
+    ExternalSorter s1(o1);
+    s0.SetSharedTopKFence(fence);
+    s1.SetSharedTopKFence(fence);
+    for (const Row& r : w0_rows) {
+      EXPECT_SUCCESS(s0.AddRow(r));
+    }
+    s0.PublishSharedTopKFence();
+    s1.RefreshSharedTopKFence();
+    for (const Row& r : w1_rows) {
+      EXPECT_SUCCESS(s1.AddRow(r));
+    }
+    EXPECT_SUCCESS(s0.Finish());
+    EXPECT_SUCCESS(s1.Finish());
+
+    std::vector<Row> merged;
+    Row r;
+    for (ExternalSorter* s : {&s0, &s1}) {
+      for (;;) {
+        auto got = s->NextRow(&r);
+        EXPECT_TRUE(got.HasValue());
+        if (!got.HasValue() || !got.Value()) break;
+        merged.push_back(std::move(r));
+      }
+    }
+    std::vector<SortKeyOrder> orders;
+    for (const auto& k : keys) orders.push_back(MakeSortKeyOrder(k));
+    auto row_lt = [&](const Row& a, const Row& b) {
+      for (size_t i = 0; i < orders.size(); ++i) {
+        const int c =
+            orders[i].Compare(a[keys[i].column_index], b[keys[i].column_index]);
+        if (c != 0) return c < 0;
+      }
+      return false;
+    };
+    std::stable_sort(merged.begin(), merged.end(), row_lt);
+    if (!with_ties && merged.size() > limit) {
+      merged.resize(limit);
+    } else if (with_ties && merged.size() > limit) {
+      size_t keep = limit;
+      while (keep < merged.size()) {
+        bool tied = true;
+        for (size_t i = 0; i < sql_keys; ++i) {
+          if (orders[i].Compare(merged[limit - 1][keys[i].column_index],
+                                merged[keep][keys[i].column_index]) != 0) {
+            tied = false;
+            break;
+          }
+        }
+        if (!tied) break;
+        ++keep;
+      }
+      merged.resize(keep);
+    }
+    return std::make_pair(std::move(merged), fence->Version());
+  };
+
+  // DOUBLE with NULL, NaN, -Inf, -0.0, +0.0, +Inf and WITH TIES.
+  const std::vector<Row> w0_dbl{
+      Row({Value(-0.0), Value(int64_t{0})}),
+      Row({Value(1.0), Value(int64_t{1})}),
+      Row({Value(-inf), Value(int64_t{2})}),
+      Row({Value(nan), Value(int64_t{3})}),
+  };
+  const std::vector<Row> w1_dbl{
+      Row({Value(+0.0), Value(int64_t{4})}),
+      Row({Value(99.0), Value(int64_t{5})}),
+      Row({Value(), Value(int64_t{6})}),
+      Row({Value(inf), Value(int64_t{7})}),
+      Row({Value(-0.0), Value(int64_t{8})}),
+  };
+  std::vector<Row> all_dbl = w0_dbl;
+  all_dbl.insert(all_dbl.end(), w1_dbl.begin(), w1_dbl.end());
+
+  for (const bool asc : {true, false}) {
+    for (const bool nulls_first : {true, false}) {
+      for (const bool with_ties : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "asc=" << asc << " nf=" << nulls_first
+                     << " ties=" << with_ties);
+        const std::vector<OocSortKey> keys{
+            {.column_index = 0, .ascending = asc, .nulls_first = nulls_first},
+            {.column_index = 1, .ascending = true, .nulls_first = false},
+        };
+        auto [actual, ver] =
+            run_two_worker_topn(keys, 1, 3, with_ties, w0_dbl, w1_dbl);
+        EXPECT_GT(ver, 0U);
+        SortKeyOrder o0 = MakeSortKeyOrder(keys[0]);
+        SortKeyOrder o1 = MakeSortKeyOrder(keys[1]);
+        std::vector<Row> expected = all_dbl;
+        std::stable_sort(expected.begin(), expected.end(),
+                         [&](const Row& a, const Row& b) {
+                           const int c = o0.Compare(a[0], b[0]);
+                           return c != 0 ? c < 0 : o1.Compare(a[1], b[1]) < 0;
+                         });
+        if (!with_ties) {
+          expected.resize(3);
+        } else {
+          size_t keep = 3;
+          while (keep < expected.size() &&
+                 o0.Compare(expected[2][0], expected[keep][0]) == 0) {
+            ++keep;
+          }
+          expected.resize(keep);
+        }
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+          EXPECT_EQ(o0.Compare(actual[i][0], expected[i][0]), 0) << i;
+          EXPECT_EQ(actual[i][1], expected[i][1]) << i;
+        }
+      }
+    }
+  }
+
+  // und:ci collation keeps case-insensitive ties at boundary and never skips
+  // incompatible-collation errors.
+  const std::vector<OocSortKey> ci_keys{
+      {.column_index = 0,
+       .ascending = true,
+       .nulls_first = true,
+       .collation = Collation::kCaseInsensitive},
+      {.column_index = 1, .ascending = true, .nulls_first = false},
+  };
+  const auto ci_val = [](const char* s) {
+    return Value(s).WithCollation(
+        static_cast<uint8_t>(Collation::kCaseInsensitive));
+  };
+  const std::vector<Row> w0_ci{
+      Row({ci_val("alpha"), Value(int64_t{0})}),
+      Row({ci_val("bob"), Value(int64_t{1})}),
+  };
+  const std::vector<Row> w1_ci{
+      Row({ci_val("BOB"), Value(int64_t{2})}),
+      Row({ci_val("zzz"), Value(int64_t{3})}),
+  };
+  auto [ci_actual, ci_ver] =
+      run_two_worker_topn(ci_keys, 1, 2, /*with_ties=*/true, w0_ci, w1_ci);
+  EXPECT_GT(ci_ver, 0U);
+  ASSERT_EQ(ci_actual.size(), 3U);
+  EXPECT_EQ(ci_actual[1][1], Value(int64_t{1}));
+  EXPECT_EQ(ci_actual[2][1], Value(int64_t{2}));
+
+  auto bad_fence =
+      std::make_shared<SharedTopKFence>(ci_keys, 1, 2, /*with_ties=*/true);
+  bad_fence->MaybeTighten(w0_ci[1]);
+  ExternalSorter::Options bad_opts;
+  bad_opts.spill_store = &store;
+  bad_opts.keys = ci_keys;
+  ExternalSorter bad_sorter(bad_opts);
+  bad_sorter.SetSharedTopKFence(bad_fence);
+  bad_sorter.RefreshSharedTopKFence();
+  EXPECT_EQ(bad_sorter
+                .AddRow(Row({Value("zzz").WithCollation(
+                                 static_cast<uint8_t>(Collation::kBinary)),
+                             Value(int64_t{9})}))
+                .GetCode(),
+            StatusCode::kInvalidArgument);
 }
 
 }  // namespace

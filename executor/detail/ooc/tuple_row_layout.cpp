@@ -12,7 +12,9 @@
 
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
+#include "executor/detail/ooc/swc_buffer.hpp"
 #include "page/row_position.hpp"
 #include "type/numeric.hpp"
 
@@ -1170,6 +1172,10 @@ void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
     }
   } else {
     std::vector<std::array<size_t, 256>> worker_counts(workers);
+    OocQueryScope* scope = OocQueryScope::CurrentScope();
+    std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
+    const bool use_swc = SwcPolicy::TryReserve(
+        workers, 256, scope != nullptr ? scope->Grant() : nullptr, &swc_cache);
     for (size_t pass = key_width; pass-- > 0;) {
       RunParallelTasks(workers, [&](size_t t) {
         auto& local = worker_counts[t];
@@ -1201,6 +1207,19 @@ void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
         auto& offsets = worker_counts[t];
         const size_t start = (t * count) / workers;
         const size_t end = ((t + 1) * count) / workers;
+        if (use_swc) {
+          SwcPartitionScatter<uint32_t, 256> swc(dst, offsets.data());
+          if (swc.Init()) {
+            for (size_t i = start; i < end; ++i) {
+              const uint32_t idx = src[i];
+              const uint8_t byte =
+                  norm_keys[static_cast<size_t>(idx) * key_width + pass];
+              swc.Push(byte, idx);
+            }
+            swc.FlushAll();
+            return;
+          }
+        }
         for (size_t i = start; i < end; ++i) {
           const uint32_t idx = src[i];
           const uint8_t byte =

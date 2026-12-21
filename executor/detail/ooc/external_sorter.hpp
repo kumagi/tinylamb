@@ -2,9 +2,11 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_OOC_EXTERNAL_SORTER_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_OOC_EXTERNAL_SORTER_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -30,6 +32,37 @@ struct OocSortKey {
   bool ignore_collation_tags{false};
   // Fold each non-interval VARCHAR iff its own tag is kCaseInsensitive.
   bool fold_ci_values{false};
+};
+
+// Batch-updated provisional K-th threshold loosely shared across Top-N
+// workers (`wave_e_design.md` §2.2 R7c). Workers read a cached local snapshot
+// and refresh only when Version() advances — no per-row shared atomics.
+// Rejection is always strict (`cmp > 0`) so WITH TIES keeps boundary peers
+// and non-ties respect the tie-breaker key.
+class SharedTopKFence {
+ public:
+  SharedTopKFence(std::vector<OocSortKey> keys, size_t sql_key_count,
+                  size_t fence_k, bool with_ties);
+
+  [[nodiscard]] size_t FenceK() const noexcept { return fence_k_; }
+  [[nodiscard]] bool WithTies() const noexcept { return with_ties_; }
+  [[nodiscard]] size_t KeyCount() const noexcept { return keys_.size(); }
+  [[nodiscard]] uint64_t Version() const noexcept {
+    return version_.load(std::memory_order_acquire);
+  }
+  void CopySnapshot(uint64_t* version_out, bool* has_out,
+                    std::vector<Value>* values_out) const noexcept;
+  void MaybeTighten(const Row& candidate) noexcept;
+
+ private:
+  std::vector<OocSortKey> keys_;
+  std::vector<SortKeyOrder> key_orders_;
+  size_t fence_k_{0};
+  bool with_ties_{false};
+  std::atomic<uint64_t> version_{0};
+  mutable std::mutex mu_;
+  bool has_fence_{false};
+  std::vector<Value> fence_values_;
 };
 
 // Bounded-memory external K-way merge sorter and Top-N operator (`ooca-v2.md`
@@ -62,6 +95,9 @@ class ExternalSorter {
       const DataChunk& chunk, size_t row_idx,
       size_t sql_key_count) const noexcept;
   void RecordSkippedRow() noexcept { ++total_rows_; }
+  void SetSharedTopKFence(std::shared_ptr<SharedTopKFence> fence) noexcept;
+  void RefreshSharedTopKFence() noexcept;
+  void PublishSharedTopKFence() noexcept;
 
   [[nodiscard]] Status ForceSpillCurrentRun();
   [[nodiscard]] Status Finish();
@@ -106,6 +142,7 @@ class ExternalSorter {
                                  const Row& rhs) const noexcept {
     return CompareRows(lhs, rhs) < 0;
   }
+  [[nodiscard]] bool StrictlyWorseThanLocalFence(const Row& row) const noexcept;
   [[nodiscard]] bool TrySortRowsPackedTwoKey(
       const std::vector<Row>& rows, std::vector<uint32_t>* order_out) const;
   void BuildSortedOrder(const std::vector<Row>& rows,
@@ -139,6 +176,12 @@ class ExternalSorter {
   std::vector<uint32_t> in_mem_order_;
   size_t run_bytes_{0};
   bool in_limit_heap_{false};
+  std::shared_ptr<SharedTopKFence> shared_fence_;
+  uint64_t local_fence_version_{0};
+  bool local_fence_has_{false};
+  std::vector<Value> local_fence_values_;
+  size_t last_fence_publish_rows_{0};
+  bool local_heap_dirty_for_fence_{false};
 
   std::vector<SpillSegmentId> run_segments_;
   std::vector<MergeStream> final_streams_;
