@@ -744,7 +744,7 @@ StatusOr<std::optional<int64_t>> Row::TryPeekInteger(const char* src,
     }
   }
   const VT vt = sc.GetColumn(column).Type();
-  if (vt != VT::kInt64 && vt != VT::kDate) {
+  if (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime) {
     return std::nullopt;
   }
   Value tmp;

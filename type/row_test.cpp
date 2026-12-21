@@ -245,6 +245,45 @@ TEST(RowTest, TryPeekInteger_ForIntAndNonIntColumns_ReturnsValueOrNullopt) {
   EXPECT_EQ(peek_oob.GetStatus(), Status::kInvalidArgument);
 }
 
+TEST(RowTest, TryPeekInteger_ForTimeColumn_ReturnsNanosNulloptOrCorrupt) {
+  const Schema schema(
+      "s",
+      {Column("name", ValueType::kVarChar), Column("ts", ValueType::kTimestamp),
+       Column("dt", ValueType::kDatetime), Column("iv", ValueType::kInterval),
+       Column("tm_zero", ValueType::kTime), Column("tm_max", ValueType::kTime),
+       Column("tm_null", ValueType::kTime)});
+  const Row row({Value("hello"), Value::Timestamp({10, 20, 0}),
+                 Value::Datetime({-1, 5, 0}), Value::Interval({1, 2, 3}),
+                 Value::TimeFromNanos(0), Value::TimeFromNanos(kTimeMaxNanos),
+                 Value()});
+  std::vector<char> buf(row.Size());
+  row.Serialize(buf.data());
+
+  for (const slot_t non_int : {slot_t{1}, slot_t{2}, slot_t{3}}) {
+    const auto peek = Row::TryPeekInteger(buf.data(), schema, non_int);
+    ASSERT_TRUE(peek.HasValue()) << non_int;
+    EXPECT_EQ(peek.Value(), std::nullopt) << non_int;
+  }
+  const auto peek_zero = Row::TryPeekInteger(buf.data(), schema, 4);
+  const auto peek_max = Row::TryPeekInteger(buf.data(), schema, 5);
+  const auto peek_null = Row::TryPeekInteger(buf.data(), schema, 6);
+  ASSERT_TRUE(peek_zero.HasValue());
+  ASSERT_TRUE(peek_max.HasValue());
+  ASSERT_TRUE(peek_null.HasValue());
+  EXPECT_EQ(peek_zero.Value(), std::optional<int64_t>{0});
+  EXPECT_EQ(peek_max.Value(), std::optional<int64_t>{kTimeMaxNanos});
+  EXPECT_EQ(peek_null.Value(), std::nullopt);
+
+  const Schema time_schema("tm", {Column("t", ValueType::kTime)});
+  for (const int64_t bad_ns : {int64_t{-1}, kTimeMaxNanos + 1}) {
+    const Row raw_row({Value(bad_ns)});
+    std::vector<char> raw(raw_row.Size());
+    raw_row.Serialize(raw.data());
+    const auto res = Row::TryPeekInteger(raw.data(), time_schema, 0);
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kCorrupt) << bad_ns;
+  }
+}
+
 TEST(RowTest, Extract_WithOutOfBoundsIndices_ReportsError) {
   const Row row({Value(1), Value(2)});
   EXPECT_EQ(row.TryExtract({5}).GetStatus(), Status::kInvalidArgument);
