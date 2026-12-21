@@ -905,5 +905,53 @@ TEST_F(LsmIndexTest, IteratorValueHandlesLiveDeleteWithoutZeroSentinel) {
   ASSERT_SUCCESS(reader.PreCommit());
 }
 
+TEST_F(LsmIndexTest, ApproximateEntryCountAndRunCountTrackLifecycle) {
+  const LsmIndex missing(999999);
+  EXPECT_EQ(missing.ApproximateEntryCount(*pm_), 0U);
+  EXPECT_EQ(missing.RunCount(*pm_), 0U);
+
+  page_id_t root = 0;
+  {
+    Transaction txn = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(LsmIndex, idx, LsmIndex::Open(txn));
+    root = idx.Root();
+    EXPECT_EQ(idx.ApproximateEntryCount(*pm_), 0U);
+    EXPECT_EQ(idx.RunCount(*pm_), 0U);
+
+    ASSERT_SUCCESS(idx.Insert(txn, "a", "1"));
+    ASSERT_SUCCESS(idx.Insert(txn, "b", "2"));
+    ASSERT_SUCCESS(idx.Insert(txn, "c", "3"));
+    EXPECT_EQ(idx.ApproximateEntryCount(*pm_), 3U);
+    EXPECT_EQ(idx.RunCount(*pm_), 0U);
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  const LsmIndex idx(root);
+  EXPECT_EQ(idx.ApproximateEntryCount(*pm_), 3U);
+
+  // Write enough bytes to trigger a flush into an SSTable run and verify
+  // maintained runs_entry_count stays consistent across flush & compaction.
+  const std::string payload(512, 'x');
+  for (int batch = 0; batch < 4; ++batch) {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(idx.Insert(
+          txn, "k_" + std::to_string(batch) + "_" + std::to_string(i),
+          payload));
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+    pm_->FlushLsmBuffersForTest(root);
+  }
+  EXPECT_GE(idx.ApproximateEntryCount(*pm_), 259U);
+
+  {
+    Transaction txn = tm_->Begin();
+    ASSERT_SUCCESS(idx.Destroy(txn));
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  EXPECT_EQ(idx.ApproximateEntryCount(*pm_), 0U);
+  EXPECT_EQ(idx.RunCount(*pm_), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

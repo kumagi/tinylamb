@@ -116,6 +116,7 @@ struct LsmTreeState {
   size_t immutable_mem_bytes{0};
   size_t immutable_mutations_since_flush{0};
   size_t runs_bytes{0};
+  uint64_t runs_entry_count{0};
 
   // Live MemTable (only active uncommitted mutations).
   std::map<std::string, MemEntry, std::less<>> memtable;
@@ -322,6 +323,13 @@ class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
                                              std::string_view begin,
                                              std::string_view end,
                                              size_t cap) const;
+  struct LsmTreeApproxStats {
+    uint64_t approximate_entries{0};
+    size_t run_count{0};
+  };
+  // O(1) snapshot of memtable sizes + maintained runs_entry_count and run count
+  // (no iteration or I/O). Same lock order as LsmEstimateRangeCount.
+  [[nodiscard]] LsmTreeApproxStats LsmApproxStats(page_id_t tree_id) const;
   Status LsmDestroy(Transaction& txn, page_id_t tree_id);
 
   // Transaction lifecycle hooks (commit baseline promotion & in-memory undo).

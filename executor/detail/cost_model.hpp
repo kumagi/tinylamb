@@ -30,6 +30,9 @@ struct PlanCost {
     return startup + f * std::max(0.0, total - startup);
   }
 
+  // Adds two independent costs component-wise (including `startup`). Do NOT use
+  // operator+= to stack a blocking operator on top of a child; use
+  // CombineBlocking() / CombinePipelined() instead.
   PlanCost& operator+=(const PlanCost& rhs) noexcept {
     startup += rhs.startup;
     total += rhs.total;
@@ -49,7 +52,57 @@ struct PlanCost {
   }
 };
 
-// Calibrated baseline weights (1.0 == 1 sequential row scan unit).
+// Combines a streaming/pipelined operator (Filter, Project, Limit, IndexScan,
+// MergeJoin) with its child: the first output row waits only for child startup
+// plus local startup. Preserves non-finite totals (e.g. NaN) instead of
+// clamping them away.
+[[nodiscard]] inline PlanCost CombinePipelined(const PlanCost& child,
+                                               const PlanCost& local) noexcept {
+  PlanCost out = child + local;
+  if (std::isfinite(out.total) && std::isfinite(out.startup) &&
+      out.total < out.startup) {
+    out.total = out.startup;
+  }
+  return out;
+}
+
+// Combines a unary blocking operator (Sort, HashAgg, Window, Distinct) with its
+// child: no output row can be emitted until `build_child` completes and
+// `build_local` finishes materializing/sorting/aggregating it.
+[[nodiscard]] inline PlanCost CombineBlocking(
+    const PlanCost& build_child, const PlanCost& build_local) noexcept {
+  PlanCost out = build_child + build_local;
+  out.startup = build_child.total + build_local.total;
+  out.total = out.startup;
+  return out;
+}
+
+// Combines a binary build-then-probe blocking operator (e.g. HashJoin): the
+// first output row waits for the full build side (`build_child.total +
+// build_local.total`) plus probe startup (`probe_child.startup +
+// probe_local.startup`), while remaining probe work streams.
+[[nodiscard]] inline PlanCost CombineBlocking(
+    const PlanCost& build_child, const PlanCost& build_local,
+    const PlanCost& probe_child, const PlanCost& probe_local = {}) noexcept {
+  PlanCost out = build_child + build_local + probe_child + probe_local;
+  out.startup = build_child.total + build_local.total + probe_child.startup +
+                probe_local.startup;
+  const double raw_total = build_child.total + build_local.total +
+                           probe_child.total + probe_local.total;
+  out.total = (std::isfinite(raw_total) && std::isfinite(out.startup) &&
+               raw_total < out.startup)
+                  ? out.startup
+                  : raw_total;
+  return out;
+}
+
+// Single-unit calibrated baseline weights (1.0 == 1 sequential row L1-scan
+// unit, aligned with docs/ir/75-distributed.md time-equivalent units).
+// Per-row factors (seq_row_scan, tlcs_column_decode, random_heap_fetch,
+// hash_build_row, hash_probe_row, sort_compare, expr_eval_unit) and per-byte
+// factors (spill_byte_factor, network_byte_factor) all convert their respective
+// work counts directly into this same sequential-row-scan unit so CPU, I/O,
+// memory, spill, and network components add without implicit rescaling.
 struct Weights {
   double seq_row_scan{1.0};
   double tlcs_column_decode{0.35};

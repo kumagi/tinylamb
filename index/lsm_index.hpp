@@ -19,6 +19,7 @@
 
 namespace tinylamb {
 
+class PageManager;
 class Transaction;
 class LsmIndex;
 class LsmScanCursor;
@@ -123,6 +124,12 @@ class LsmIndex {
 
   bool operator==(const LsmIndex& rhs) const = default;
   [[nodiscard]] page_id_t Root() const { return root_; }
+
+  // O(1) approximate entry count across memtables and flushed runs (may
+  // overcount overwritten keys or tombstones). Returns 0 if absent/destroyed.
+  [[nodiscard]] uint64_t ApproximateEntryCount(const PageManager& pm) const;
+  // O(1) number of flushed immutable SSTable runs for this index tree.
+  [[nodiscard]] size_t RunCount(const PageManager& pm) const;
 
   [[nodiscard]] StatusOr<std::string> ReadVisible(Transaction& txn,
                                                   std::string_view key) const;

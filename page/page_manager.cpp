@@ -1030,8 +1030,10 @@ void LsmTreeState::RestoreImmutableToCommittedLocked() {
 
 void LsmTreeState::AppendRunLocked(LsmSortedRun run) {
   const size_t bytes = RunBytes(run);
+  const uint64_t entries = run.entry_count;
   runs.push_back(std::move(run));
   runs_bytes += bytes;
+  runs_entry_count += entries;
   dirty_since_checkpoint = true;
 }
 
@@ -1042,14 +1044,17 @@ void LsmTreeState::ReplaceRunRangeLocked(
   }
   for (size_t i = start_idx; i < start_idx + count; ++i) {
     runs_bytes -= RunBytes(runs[i]);
+    runs_entry_count -= runs[i].entry_count;
   }
   const auto erase_begin = runs.begin() + static_cast<ptrdiff_t>(start_idx);
   runs.erase(erase_begin, erase_begin + static_cast<ptrdiff_t>(count));
   if (replacement.has_value() && !replacement->blocks.empty()) {
     const size_t bytes = RunBytes(*replacement);
+    const uint64_t entries = replacement->entry_count;
     runs.insert(runs.begin() + static_cast<ptrdiff_t>(start_idx),
                 std::move(*replacement));
     runs_bytes += bytes;
+    runs_entry_count += entries;
   }
   dirty_since_checkpoint = true;
 }
@@ -1063,6 +1068,7 @@ void LsmTreeState::ClearAllEntriesLocked() noexcept {
   ClearImmutableLocked();
   runs.clear();
   runs_bytes = 0;
+  runs_entry_count = 0;
   dirty_since_checkpoint = true;
 }
 
@@ -3721,6 +3727,24 @@ class PageManagerLsmScanCursor final : public LsmScanCursor {
 };
 
 }  // namespace
+
+PageManager::LsmTreeApproxStats PageManager::LsmApproxStats(
+    page_id_t tree_id) const {
+  LsmTreeState* tree = FindTree(tree_id);
+  if (tree == nullptr) {
+    return {};
+  }
+  std::shared_lock tree_lk(tree->mutex);
+  if (tree->committed_destroyed ||
+      (tree->destroyed && tree->destroyed_by_txn == 0)) {
+    return {};
+  }
+  const uint64_t mem_entries =
+      static_cast<uint64_t>(tree->committed_mem.size()) +
+      static_cast<uint64_t>(tree->immutable_mem.size()) +
+      static_cast<uint64_t>(tree->memtable.size());
+  return {mem_entries + tree->runs_entry_count, tree->runs.size()};
+}
 
 size_t PageManager::LsmEstimateRangeCount(page_id_t tree_id,
                                           std::string_view begin,

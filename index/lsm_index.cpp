@@ -502,6 +502,14 @@ LsmIndexIterator LsmIndex::BeginNonUniqueKey(Transaction& txn,
                ascending);
 }
 
+uint64_t LsmIndex::ApproximateEntryCount(const PageManager& pm) const {
+  return pm.LsmApproxStats(root_).approximate_entries;
+}
+
+size_t LsmIndex::RunCount(const PageManager& pm) const {
+  return pm.LsmApproxStats(root_).run_count;
+}
+
 Status LsmIndex::Destroy(Transaction& txn) const {
   return txn.GetPageManager()->LsmDestroy(txn, root_);
 }

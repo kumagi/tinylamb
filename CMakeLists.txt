@@ -1403,6 +1403,7 @@ add_simple_test(executor/relational_regression_test_part1.cpp
         executor/relational_regression_test_part12.cpp)
 add_simple_test(executor/data_chunk_test.cpp)
 add_simple_test(executor/window_coeval_test.cpp)
+add_simple_test(executor/detail/cost_model_test.cpp)
 add_simple_test(executor/detail/flat_int_key_map_test.cpp)
 add_simple_test(executor/detail/work_table_index_test.cpp)
 add_simple_test(executor/detail/scan_filter_test.cpp)
