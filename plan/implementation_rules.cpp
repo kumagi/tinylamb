@@ -5479,7 +5479,8 @@ double CrossWorkRows(const BP& side) noexcept {
 Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                       const BP& left, const BP& right, const RC& ctx, bool hash,
                       bool index, bool cross, JK kind = JK::kInner,
-                      bool allow_outer_res = false) {
+                      bool allow_outer_res = false, const CN& mark_column = {},
+                      bool mark_null_aware = false) {
   const Expr pred = cond.value_or(nullptr);
   const double lr = left.estimated_rows, rr = right.estimated_rows;
   const auto make_cross_alt = [&]() {
@@ -5490,6 +5491,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                   : make_shared<ProductPlan>(left.plan, Cols{}, right.plan,
                                              Cols{}, HashJoinMode::kInMemory,
                                              kind, std::nullopt);
+    if (kind == JK::kMark) {
+      pp->SetMarkMetadata(mark_column, mark_null_aware);
+    }
     if (pred) {
       pp->SetJoinNotes({}, pred);
     }
@@ -5519,9 +5523,35 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   }
   const Schema& lsc = left.plan->GetSchema();
   const Schema& rsc = right.plan->GetSchema();
-  const EquiSplit eq =
+  EquiSplit eq =
       SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan);
+  // Three-valued kMark hash join (OocHashJoinSink::ValidateMarkSingleSpec)
+  // requires either all hash keys null-safe (correlation bucket keys, with
+  // the IN comparison evaluated as a residual to track per-group UNKNOWN) or a
+  // single plain key with no residual. Demote plain `=` keys into residuals
+  // when mixed with `IS NOT DISTINCT FROM` correlation keys so correlated
+  // 3VL `IN` lowers to O(N+M) hash join instead of O(N*M) cross join.
+  if (hash && kind == JK::kMark && mark_null_aware && !eq.null_safe.empty() &&
+      rg::any_of(eq.null_safe, [](bool b) { return b; }) &&
+      rg::any_of(eq.null_safe, [](bool b) { return !b; })) {
+    EquiSplit filtered;
+    filtered.residuals = std::move(eq.residuals);
+    for (size_t i = 0; i < eq.equi.size(); ++i) {
+      if (i < eq.null_safe.size() && eq.null_safe[i]) {
+        filtered.pairs.push_back(eq.pairs[i]);
+        filtered.lcols.push_back(std::move(eq.lcols[i]));
+        filtered.rcols.push_back(std::move(eq.rcols[i]));
+        filtered.null_safe.push_back(true);
+        filtered.equi.push_back(std::move(eq.equi[i]));
+      } else {
+        filtered.residuals.push_back(std::move(eq.equi[i]));
+      }
+    }
+    eq = std::move(filtered);
+  }
   const bool any_ns = rg::any_of(eq.null_safe, [](bool b) { return b; });
+  const bool all_ns =
+      !eq.null_safe.empty() && rg::all_of(eq.null_safe, [](bool b) { return b; });
   if (!cross && (eq.equi.empty() || (!hash && any_ns))) {
     return {};
   }
@@ -5646,11 +5676,15 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   const std::optional<size_t> equi_rows = RowEstimate(equi_est);
 
   Alts out;
-  if (cross && !(hash && (kind == JK::kMark || kind == JK::kSingle) &&
+  const bool mark_hash_valid =
+      kind != JK::kMark || !mark_null_aware || all_ns ||
+      (eq.lcols.size() == 1 && residual == nullptr);
+  if (cross && !(hash && mark_hash_valid &&
+                 (kind == JK::kMark || kind == JK::kSingle) &&
                  !eq.equi.empty())) {
     out.push_back(make_cross_alt());
   }
-  if (eq.equi.empty()) {
+  if (eq.equi.empty() || !mark_hash_valid) {
     return out;
   }
   if (hash) {
@@ -5666,6 +5700,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     auto pp =
         make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
                                  HashJoinMode::kInMemory, kind, equi_rows);
+    if (kind == JK::kMark) {
+      pp->SetMarkMetadata(mark_column, mark_null_aware);
+    }
     if (std::isfinite(lr) && std::isfinite(rr) &&
         (lr > 0.0 || lchild->GetStats().IsMeasured()) &&
         (rr > 0.0 || rchild->GetStats().IsMeasured())) {
@@ -7744,7 +7781,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       }
       return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
                               a.ch[1], a.ctx, true, false, true,
-                              static_cast<JK>(a.le.join_type), true);
+                              static_cast<JK>(a.le.join_type), true,
+                              a.le.mark_column, a.le.mark_null_aware);
     });
     ja("hash_join", d::Join(), true, false, JK::kInner);
     mj("merge_join", d::Join(), JK::kInner);

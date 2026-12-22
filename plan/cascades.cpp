@@ -1896,6 +1896,13 @@ std::string LogicalExpression::Fingerprint() const {
       out.Str(c.ToString()) << ';';
     }
   }
+  if (demand_guard && *demand_guard) {
+    (out << "#dg:").E(*demand_guard);
+  }
+  if (!mark_column.schema.empty() || !mark_column.name.empty() ||
+      mark_null_aware) {
+    (out << "#mk:").Str(mark_column.ToString()) << ':' << mark_null_aware;
+  }
   const auto evec = [&](std::string_view tag, const std::vector<Expr>& v) {
     out << tag << v.size() << ':';
     for (const Expr& e : v) {
@@ -2013,6 +2020,10 @@ uint64_t LogicalExpression::StructuralHash() const {
     sh.Str(c.schema);
     sh.Str(c.name);
   }
+  sh.E((demand_guard && *demand_guard) ? *demand_guard : Expr{});
+  sh.Str(mark_column.schema);
+  sh.Str(mark_column.name);
+  sh.Bool(mark_null_aware);
   sh.List(partition_by);
   sh.List(grouping_sets);
   sh.OptSize(ranking_limit);
@@ -2046,8 +2057,10 @@ bool LogicalExpression::StructurallyEquals(const LogicalExpression& o) const {
     return true;
   }
   if (operation != o.operation || join_type != o.join_type ||
-      with_ties != o.with_ties || children != o.children || table != o.table ||
-      target_list.size() != o.target_list.size() ||
+      with_ties != o.with_ties || mark_null_aware != o.mark_null_aware ||
+      mark_column.schema != o.mark_column.schema ||
+      mark_column.name != o.mark_column.name || children != o.children ||
+      table != o.table || target_list.size() != o.target_list.size() ||
       sort_ascending != o.sort_ascending ||
       sort_nulls_first != o.sort_nulls_first ||
       ranking_limit != o.ranking_limit || unnest_alias != o.unnest_alias ||
@@ -2079,6 +2092,12 @@ bool LogicalExpression::StructurallyEquals(const LogicalExpression& o) const {
   const Expr pa = (predicate && *predicate) ? *predicate : Expr{};
   const Expr pb = (o.predicate && *o.predicate) ? *o.predicate : Expr{};
   if (!ExprStructEq(pa, pb)) {
+    return false;
+  }
+  const Expr dga = (demand_guard && *demand_guard) ? *demand_guard : Expr{};
+  const Expr dgb =
+      (o.demand_guard && *o.demand_guard) ? *o.demand_guard : Expr{};
+  if (!ExprStructEq(dga, dgb)) {
     return false;
   }
   for (size_t i = 0; i < target_list.size(); ++i) {
@@ -3642,6 +3661,10 @@ bool IsUnsafeCdcPredicate(const Memo& m, const Expr& e, const StrVec& scope) {
 }
 
 struct CdcJoinBlock {
+  struct MarkMeta {
+    Col mark_column{};
+    bool mark_null_aware{false};
+  };
   std::vector<GroupId> leaf_groups;
   std::vector<StrVec> leaf_rels;
   std::vector<uint8_t> leaf_in_root_rels;
@@ -3649,6 +3672,7 @@ struct CdcJoinBlock {
   std::vector<double> leaf_payload_bytes;
   std::shared_ptr<join_order::CdcNode> root;
   std::vector<Expr> preds;
+  std::vector<MarkMeta> pred_mark_meta;
   std::vector<StrVec> pred_scopes;
   StrVec all_rels;
   bool has_non_inner{false};
@@ -4031,6 +4055,9 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
     rec.node->unsafe_pred = IsUnsafeCdcPredicate(m, pred, scope);
     rec.node->selectivity = EstimateEdgeSelectivity(m, pred, lrows, rrows);
     blk.preds.push_back(std::move(pred));
+    blk.pred_mark_meta.push_back(
+        CdcJoinBlock::MarkMeta{.mark_column = rec.chosen->mark_column,
+                               .mark_null_aware = rec.chosen->mark_null_aware});
     blk.pred_scopes.push_back(scope);
 
     // Propagate output-visible kMark columns only (semi/anti/mark hide RHS).
@@ -4056,7 +4083,8 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
     }
     if (rec.node->kind == JoinKind::kMark) {
       const Col mk =
-          rec.chosen->output_schema.ColumnCount() > 0
+          !rec.chosen->mark_column.name.empty() ? rec.chosen->mark_column
+          : rec.chosen->output_schema.ColumnCount() > 0
               ? rec.chosen->output_schema
                     .GetColumn(rec.chosen->output_schema.ColumnCount() - 1)
                     .Name()
@@ -4630,11 +4658,12 @@ GroupId EnsureCdcIntermediateGroup(
   return m.FindGroup(m.EnsureDerivedGroup(crels, tag));
 }
 
-GroupId EmitJoinCut(Memo& m, GroupId target, GroupId lg, GroupId rg_,
-                    JoinKind kind, const plan_ir::RelBitSet& lhs_bits,
-                    const plan_ir::RelBitSet& rhs_bits,
-                    const std::vector<join_order::CdcEdge>* cdc_edges,
-                    const std::vector<Expr>* cdc_preds) {
+GroupId EmitJoinCut(
+    Memo& m, GroupId target, GroupId lg, GroupId rg_, JoinKind kind,
+    const plan_ir::RelBitSet& lhs_bits, const plan_ir::RelBitSet& rhs_bits,
+    const std::vector<join_order::CdcEdge>* cdc_edges,
+    const std::vector<Expr>* cdc_preds,
+    const std::vector<CdcJoinBlock::MarkMeta>* cdc_mark_meta = nullptr) {
   target = m.FindGroup(target);
   lg = m.FindGroup(lg);
   rg_ = m.FindGroup(rg_);
@@ -4698,8 +4727,20 @@ GroupId EmitJoinCut(Memo& m, GroupId target, GroupId lg, GroupId rg_,
   } else if (kind == JoinKind::kMark || kind == JoinKind::kSingle) {
     const Expr on =
         ResolveCdcCutPredicate(lhs_bits, rhs_bits, kind, cdc_edges, cdc_preds);
-    add_canon(
-        MakeBin(LO::kJoin, lg, rg_, on, {}, {}, static_cast<uint8_t>(kind)));
+    LE expr =
+        MakeBin(LO::kJoin, lg, rg_, on, {}, {}, static_cast<uint8_t>(kind));
+    if (kind == JoinKind::kMark && cdc_edges != nullptr &&
+        cdc_mark_meta != nullptr) {
+      for (const join_order::CdcEdge& ce : *cdc_edges) {
+        if (ce.kind == JoinKind::kMark && ce.pred_id < cdc_mark_meta->size() &&
+            ce.left.IsSubsetOf(lhs_bits) && ce.right.IsSubsetOf(rhs_bits)) {
+          expr.mark_column = (*cdc_mark_meta)[ce.pred_id].mark_column;
+          expr.mark_null_aware = (*cdc_mark_meta)[ce.pred_id].mark_null_aware;
+          break;
+        }
+      }
+    }
+    add_canon(std::move(expr));
   }
   return m.FindGroup(target);
 }
@@ -4712,7 +4753,8 @@ void EmitJoinTreeIterative(
     bool claim_large_subgroups = false,
     const std::vector<GroupId>* leaf_groups = nullptr,
     const std::vector<StrVec>* leaf_rels = nullptr,
-    const std::vector<uint8_t>* leaf_in_root_rels = nullptr) {
+    const std::vector<uint8_t>* leaf_in_root_rels = nullptr,
+    const std::vector<CdcJoinBlock::MarkMeta>* cdc_mark_meta = nullptr) {
   if (!root_node || !root_node->left || !root_node->right) {
     return;
   }
@@ -4788,7 +4830,7 @@ void EmitJoinTreeIterative(
       continue;
     }
     target = EmitJoinCut(m, target, lg, rg_, cur->kind, cur->left->rels,
-                         cur->right->rels, cdc_edges, cdc_preds);
+                         cur->right->rels, cdc_edges, cdc_preds, cdc_mark_meta);
     node_group.emplace(cur, target);
     if (claim_large_subgroups && cur != root_node.get() &&
         target != kInvalidGroup) {
@@ -4803,16 +4845,16 @@ void EmitJoinTreeIterative(
   }
 }
 
-void SolveAndEmitDphypCuts(Memo& m, GroupId root_group, size_t k,
-                           const StrVec& rels,
-                           const join_order::RelHyperGraph& hg,
-                           size_t max_pairs,
-                           const std::vector<join_order::CdcEdge>* cdc_edges,
-                           const std::vector<Expr>* cdc_preds,
-                           const std::vector<GroupId>* leaf_groups,
-                           const std::vector<StrVec>* leaf_rels,
-                           const std::vector<uint8_t>* leaf_in_root_rels,
-                           const std::vector<double>* leaf_payload_bytes) {
+void SolveAndEmitDphypCuts(
+    Memo& m, GroupId root_group, size_t k, const StrVec& rels,
+    const join_order::RelHyperGraph& hg, size_t max_pairs,
+    const std::vector<join_order::CdcEdge>* cdc_edges,
+    const std::vector<Expr>* cdc_preds,
+    const std::vector<GroupId>* leaf_groups,
+    const std::vector<StrVec>* leaf_rels,
+    const std::vector<uint8_t>* leaf_in_root_rels,
+    const std::vector<double>* leaf_payload_bytes,
+    const std::vector<CdcJoinBlock::MarkMeta>* cdc_mark_meta = nullptr) {
   constexpr size_t kMemoEmitPairCap = 512;
   constexpr size_t kTopAltRootCuts = 4;
 
@@ -4976,7 +5018,7 @@ void SolveAndEmitDphypCuts(Memo& m, GroupId root_group, size_t k,
         break;
       }
       target = EmitJoinCut(m, target, lg, rg_, cut.kind, lbits, rbits,
-                           cdc_edges, cdc_preds);
+                           cdc_edges, cdc_preds, cdc_mark_meta);
       if (m.Get(target).expressions.empty()) {
         hit_cap = true;
         break;
@@ -4997,7 +5039,8 @@ void SolveAndEmitDphypCuts(Memo& m, GroupId root_group, size_t k,
 
   const bool claim_sub = (cdc_edges != nullptr) || k > 10;
   EmitJoinTreeIterative(m, root_group, rels, res.root, cdc_edges, cdc_preds,
-                        claim_sub, leaf_groups, leaf_rels, leaf_in_root_rels);
+                        claim_sub, leaf_groups, leaf_rels, leaf_in_root_rels,
+                        cdc_mark_meta);
   if (!res.root || alt_roots.empty() || (k > 10 && m.GroupCount() >= 200)) {
     return;
   }
@@ -5025,7 +5068,8 @@ void SolveAndEmitDphypCuts(Memo& m, GroupId root_group, size_t k,
       continue;
     }
     EmitJoinTreeIterative(m, root_group, rels, alt.node, cdc_edges, cdc_preds,
-                          claim_sub, leaf_groups, leaf_rels, leaf_in_root_rels);
+                          claim_sub, leaf_groups, leaf_rels, leaf_in_root_rels,
+                          cdc_mark_meta);
     ++emitted_alts;
   }
 }
@@ -5058,7 +5102,8 @@ void EnumerateMixedJoinGroup(Memo& m, GroupId g, const LE& e) {
              : (k <= 16 ? 4096 : join_order::DpHypOptions::kDefaultMaxPairs);
   SolveAndEmitDphypCuts(m, g, k, blk->all_rels, hg, max_pairs, &*cdc_edges,
                         &blk->preds, &blk->leaf_groups, &blk->leaf_rels,
-                        &blk->leaf_in_root_rels, &blk->leaf_payload_bytes);
+                        &blk->leaf_in_root_rels, &blk->leaf_payload_bytes,
+                        &blk->pred_mark_meta);
   g = m.FindGroup(g);
   const GroupId l = m.FindGroup(e.children[0]);
   const GroupId r = m.FindGroup(e.children[1]);

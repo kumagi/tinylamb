@@ -116,6 +116,13 @@ struct LogicalExpression {
   size_t depth_limit{0};
   std::optional<RecursiveDepthSpec> depth_spec{};
   std::vector<ColumnName> correlated_columns{};
+  // Optional demand guard on kApply (e.g. `p` in `CASE WHEN p THEN (SELECT ...)`
+  // or `p IS NOT TRUE` in `p OR (SELECT ...)`) so unnesting filters D before
+  // evaluating the inner subtree.
+  std::optional<Expression> demand_guard{std::nullopt};
+  // Explicit output column name and 3VL null-awareness for kMark applies/joins.
+  ColumnName mark_column{};
+  bool mark_null_aware{false};
   // Pellenkoft RS-B2 applied-rule bitmask (128 bits, excluded from
   // Fingerprint() because it tracks exploration state only).
   std::array<uint64_t, 2> applied_rules_mask{};
@@ -457,6 +464,12 @@ class Memo {
   [[nodiscard]] double RelationRows(const std::string& relation) const {
     const auto found = relation_rows_.find(relation);
     return found == relation_rows_.end() ? 1.0 : found->second;
+  }
+  [[nodiscard]] std::optional<double> TryRelationRows(
+      const std::string& relation) const {
+    const auto found = relation_rows_.find(relation);
+    return found == relation_rows_.end() ? std::nullopt
+                                         : std::optional<double>(found->second);
   }
   void SetUnfilteredRelationRows(std::unordered_map<std::string, double> rows) {
     unfiltered_relation_rows_ = std::move(rows);
