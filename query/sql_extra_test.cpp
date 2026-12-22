@@ -31,6 +31,7 @@
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_template.hpp"
+#include "table/table.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -927,6 +928,237 @@ TEST_F(AggregateHavingTest, SetOperationDeclaresCommonTypeNotFirstBranch) {
   EXPECT_EQ(types[0], ValueType::kDouble);
   result.Value().ForEach([](const Row&) {});
   EXPECT_EQ(result.Value().GetStatus(), Status::kSuccess);
+}
+
+TEST_F(AggregateHavingTest, SetOperationWidensColumnDomainMetadata) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE setop_dom(f32 FLOAT32, f64 FLOAT64, b BOOL, "
+         "i32 INT32, i64 INT64, u32 UINT32)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO setop_dom VALUES (1.5, 2.5, TRUE, 1, 5000000000, 7)");
+  const auto query_col = [&](const std::string& sql, size_t idx = 0) -> Column {
+    StatusOr<QueryResult> res = engine_->Execute(*context_, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine_->LastError();
+    if (!res.HasValue()) {
+      return {};
+    }
+    const auto cols = res.Value().Columns();
+    res.Value().ForEach([](const Row&) {});
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    EXPECT_LT(idx, cols.size()) << sql;
+    return idx < cols.size() ? cols[idx] : Column{};
+  };
+
+  struct IntCase {
+    const char* sql;
+    uint8_t bits;
+    bool is_unsigned;
+    bool is_bool;
+  };
+  const IntCase int_cases[] = {
+      {"SELECT CAST(1 AS INT32) AS x UNION ALL SELECT CAST(2 AS INT64) AS x",
+       64, false, false},
+      {"SELECT CAST(1 AS INT64) AS x UNION ALL SELECT CAST(2 AS INT32) AS x",
+       64, false, false},
+      {"SELECT CAST(1 AS INT8) AS x UNION ALL SELECT CAST(2 AS INT32) AS x", 32,
+       false, false},
+      {"SELECT CAST(1 AS INT32) AS x UNION ALL SELECT CAST(2 AS INT32) AS x",
+       32, false, false},
+      {"SELECT CAST(1 AS INT32) AS x UNION ALL SELECT NULL AS x", 32, false,
+       false},
+      {"SELECT i32 AS x FROM setop_dom UNION DISTINCT "
+       "SELECT i64 AS x FROM setop_dom",
+       64, false, false},
+      {"SELECT CAST(1 AS UINT8) AS x UNION ALL SELECT CAST(2 AS UINT32) AS x",
+       32, true, false},
+      {"SELECT CAST(1 AS UINT32) AS x UNION ALL SELECT CAST(2 AS UINT64) AS x",
+       64, true, false},
+      {"SELECT CAST(1 AS UINT32) AS x UNION ALL SELECT NULL AS x", 32, true,
+       false},
+      {"SELECT CAST(1 AS INT8) AS x UNION ALL SELECT CAST(2 AS UINT8) AS x", 16,
+       false, false},
+      {"SELECT CAST(1 AS INT32) AS x UNION ALL SELECT CAST(2 AS UINT8) AS x",
+       32, false, false},
+      {"SELECT CAST(1 AS INT32) AS x UNION ALL SELECT CAST(2 AS UINT32) AS x",
+       64, false, false},
+      {"SELECT CAST(1 AS UINT32) AS x UNION ALL SELECT CAST(-2 AS INT64) AS x",
+       64, false, false},
+      {"SELECT CAST(1 AS INT64) AS x UNION ALL SELECT CAST(2 AS UINT64) AS x",
+       64, false, false},
+      {"SELECT b AS x FROM setop_dom UNION ALL SELECT CAST(FALSE AS BOOL) AS x",
+       64, false, true},
+      {"SELECT b AS x FROM setop_dom UNION ALL SELECT NULL AS x", 64, false,
+       true},
+      {"SELECT CAST(TRUE AS BOOL) AS x UNION ALL SELECT CAST(1 AS INT64) AS x",
+       64, false, false},
+      {"SELECT CAST(10 AS INT32) AS x UNION ALL SELECT 20 AS x", 32, false,
+       false},
+      {"SELECT 20 AS x UNION ALL SELECT CAST(10 AS INT32) AS x", 32, false,
+       false},
+      {"SELECT CAST(10 AS INT32) AS x UNION ALL SELECT -2147483648 AS x", 32,
+       false, false},
+      {"SELECT CAST(10 AS INT32) AS x UNION ALL SELECT -2147483649 AS x", 64,
+       false, false},
+      {"SELECT CAST(10 AS INT32) AS x UNION ALL SELECT 5000000000 AS x", 64,
+       false, false},
+      {"SELECT CAST(10 AS INT8) AS x UNION ALL SELECT 200 AS x", 64, false,
+       false},
+      {"SELECT CAST(10 AS UINT32) AS x UNION ALL SELECT 20 AS x", 32, true,
+       false},
+      {"SELECT CAST(10 AS UINT32) AS x UNION ALL SELECT -2 AS x", 64, false,
+       false},
+      {"SELECT CAST(10 AS UINT32) AS x UNION ALL SELECT 5000000000 AS x", 64,
+       false, false},
+      {"SELECT CAST(10 AS UINT32) AS x UNION ALL SELECT 5000000000 AS x "
+       "UNION ALL SELECT 18446744073709551615 AS x",
+       64, true, false},
+      {"SELECT CAST(10 AS UINT32) AS x UNION ALL "
+       "SELECT 18446744073709551615 AS x UNION ALL SELECT 5000000000 AS x",
+       64, true, false},
+      {"SELECT CAST(10 AS UINT64) AS x UNION ALL SELECT 20 AS x", 64, true,
+       false},
+      {"SELECT 1 AS x UNION ALL SELECT 2 AS x", 64, false, false},
+  };
+  for (const IntCase& tc : int_cases) {
+    const Column col = query_col(tc.sql);
+    EXPECT_EQ(col.Type(), ValueType::kInt64) << tc.sql;
+    EXPECT_EQ(col.IntegerBits(), tc.bits) << tc.sql;
+    EXPECT_EQ(col.IsUnsigned(), tc.is_unsigned) << tc.sql;
+    EXPECT_EQ(col.IsBool(), tc.is_bool) << tc.sql;
+  }
+
+  const Column by_name_a = query_col(
+      "SELECT CAST(1 AS INT32) AS a, CAST(2 AS UINT8) AS b "
+      "UNION ALL BY NAME "
+      "SELECT CAST(3 AS UINT32) AS b, CAST(4 AS INT64) AS a",
+      0);
+  const Column by_name_b = query_col(
+      "SELECT CAST(1 AS INT32) AS a, CAST(2 AS UINT8) AS b "
+      "UNION ALL BY NAME "
+      "SELECT CAST(3 AS UINT32) AS b, CAST(4 AS INT64) AS a",
+      1);
+  EXPECT_EQ(by_name_a.IntegerBits(), 64);
+  EXPECT_FALSE(by_name_a.IsUnsigned());
+  EXPECT_EQ(by_name_b.IntegerBits(), 32);
+  EXPECT_TRUE(by_name_b.IsUnsigned());
+
+  const Column num_big = query_col(
+      "SELECT CAST(1 AS NUMERIC) AS x UNION ALL "
+      "SELECT CAST(2 AS BIGNUMERIC) AS x");
+  const Column big_num = query_col(
+      "SELECT CAST(1 AS BIGNUMERIC) AS x UNION ALL "
+      "SELECT CAST(2 AS NUMERIC) AS x");
+  const Column num_num = query_col(
+      "SELECT CAST(1 AS NUMERIC) AS x UNION ALL "
+      "SELECT CAST(2 AS NUMERIC) AS x");
+  EXPECT_EQ(num_big.GetDeclaredNumericKind(), DeclaredNumericKind::kBigNumeric);
+  EXPECT_EQ(big_num.GetDeclaredNumericKind(), DeclaredNumericKind::kBigNumeric);
+  EXPECT_EQ(num_num.GetDeclaredNumericKind(), DeclaredNumericKind::kNumeric);
+
+  const Column f32_f32 = query_col(
+      "SELECT f32 AS x FROM setop_dom UNION ALL "
+      "SELECT f32 AS x FROM setop_dom");
+  const Column f32_null =
+      query_col("SELECT f32 AS x FROM setop_dom UNION ALL SELECT NULL AS x");
+  const Column f32_f64 = query_col(
+      "SELECT f32 AS x FROM setop_dom UNION ALL "
+      "SELECT f64 AS x FROM setop_dom");
+  const Column f32_i64 = query_col(
+      "SELECT f32 AS x FROM setop_dom UNION ALL "
+      "SELECT i64 AS x FROM setop_dom");
+  EXPECT_TRUE(f32_f32.IsFloat32());
+  EXPECT_TRUE(f32_null.IsFloat32());
+  EXPECT_FALSE(f32_f64.IsFloat32());
+  EXPECT_EQ(f32_f64.GetDeclaredNumericKind(), DeclaredNumericKind::kNone);
+  EXPECT_FALSE(f32_i64.IsFloat32());
+}
+
+TEST_F(AggregateHavingTest, SetOperationCtasPreservesWidenedDomain) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE setop_f(f32 FLOAT32, f64 FLOAT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO setop_f VALUES (1.5, 1e100)");
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ctas_u AS "
+         "SELECT CAST(1 AS INT32) AS x UNION ALL SELECT 5000000000 AS x");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ctas_s AS "
+         "SELECT CAST(1 AS UINT32) AS x UNION ALL "
+         "SELECT CAST(-2 AS INT64) AS x");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ctas_s_pos AS "
+         "SELECT CAST(1 AS UINT32) AS x UNION ALL "
+         "SELECT CAST(2 AS INT64) AS x");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ctas_uh AS "
+         "SELECT CAST(18446744073709551615 AS UINT64) AS x UNION ALL "
+         "SELECT CAST(1 AS INT64) AS x");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ctas_i32_lit AS "
+         "SELECT CAST(10 AS INT32) AS x UNION ALL SELECT 20 AS x");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ctas_u32_lit AS "
+         "SELECT CAST(10 AS UINT32) AS x UNION ALL SELECT 20 AS x");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ctas_f AS "
+         "SELECT f32 AS x FROM setop_f UNION ALL SELECT f64 AS x FROM setop_f");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ctas_bn AS "
+         "SELECT CAST(1 AS NUMERIC) AS x UNION ALL "
+         "SELECT CAST(2 AS BIGNUMERIC) AS x");
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tu,
+                        context_->GetTable("ctas_u"));
+  EXPECT_EQ(tu->GetSchema().GetColumn(0).IntegerBits(), 64);
+  EXPECT_FALSE(tu->GetSchema().GetColumn(0).IsUnsigned());
+  EXPECT_EQ(
+      RunSql(engine_.get(), context_.get(), "SELECT x FROM ctas_u ORDER BY x"),
+      (std::vector<Row>{Row({Value(int64_t{1})}),
+                        Row({Value(int64_t{5000000000})})}));
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ts,
+                        context_->GetTable("ctas_s"));
+  EXPECT_EQ(ts->GetSchema().GetColumn(0).IntegerBits(), 64);
+  EXPECT_FALSE(ts->GetSchema().GetColumn(0).IsUnsigned());
+  EXPECT_EQ(
+      RunSql(engine_.get(), context_.get(), "SELECT x FROM ctas_s ORDER BY x"),
+      (std::vector<Row>{Row({Value(int64_t{-2})}), Row({Value(int64_t{1})})}));
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tsp,
+                        context_->GetTable("ctas_s_pos"));
+  EXPECT_FALSE(tsp->GetSchema().GetColumn(0).IsUnsigned());
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tuh,
+                        context_->GetTable("ctas_uh"));
+  EXPECT_TRUE(tuh->GetSchema().GetColumn(0).IsUnsigned());
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ti32,
+                        context_->GetTable("ctas_i32_lit"));
+  EXPECT_EQ(ti32->GetSchema().GetColumn(0).IntegerBits(), 32);
+  EXPECT_FALSE(ti32->GetSchema().GetColumn(0).IsUnsigned());
+  EXPECT_THROW(
+      RunSql(engine_.get(), context_.get(),
+             "INSERT INTO ctas_i32_lit VALUES (CAST(1 AS INT64) << 60)"),
+      std::runtime_error);
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tu32,
+                        context_->GetTable("ctas_u32_lit"));
+  EXPECT_EQ(tu32->GetSchema().GetColumn(0).IntegerBits(), 32);
+  EXPECT_TRUE(tu32->GetSchema().GetColumn(0).IsUnsigned());
+  EXPECT_THROW(
+      RunSql(engine_.get(), context_.get(),
+             "INSERT INTO ctas_u32_lit VALUES (CAST(1 AS UINT64) << 60)"),
+      std::runtime_error);
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tf,
+                        context_->GetTable("ctas_f"));
+  EXPECT_FALSE(tf->GetSchema().GetColumn(0).IsFloat32());
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbn,
+                        context_->GetTable("ctas_bn"));
+  EXPECT_EQ(tbn->GetSchema().GetColumn(0).GetDeclaredNumericKind(),
+            DeclaredNumericKind::kBigNumeric);
 }
 
 TEST_F(AggregateHavingTest, StatementTimeoutAbortsLongQueryAndAllowsFollowup) {

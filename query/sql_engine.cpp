@@ -6436,8 +6436,72 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   result_column_types_ = unified_types;
   result_columns_.clear();
   result_columns_.reserve(schema_width);
+  const auto extract_int_literal = [](const Expr& e) -> optional<Value> {
+    if (!e) {
+      return nullopt;
+    }
+    if (e->Type() == TT::kConstantValue) {
+      const Value& v = AsConst(e);
+      if (!v.IsNull() && v.type == VT::kInt64) {
+        return v;
+      }
+      return nullopt;
+    }
+    if (e->Type() == TT::kUnaryExp &&
+        e->AsUnaryExpression().Op() == UO::kMinus) {
+      const Expr& ch = e->AsUnaryExpression().Child();
+      if (ch && ch->Type() == TT::kConstantValue) {
+        const Value& v = AsConst(ch);
+        if (!v.IsNull() && v.type == VT::kInt64) {
+          if (!v.IsUnsigned() && v.value.int_value >= 0) {
+            return Value(-v.value.int_value);
+          }
+          if (v.IsUnsigned() &&
+              static_cast<uint64_t>(v.value.int_value) == (uint64_t{1} << 63)) {
+            return Value(std::numeric_limits<int64_t>::min());
+          }
+        }
+      }
+    }
+    return nullopt;
+  };
+  vector<uint8_t> branch_direct_select(branch_columns.size(), 0);
+  for (size_t i = 0; i < branch_columns.size(); ++i) {
+    if (i < terms.size() && terms[i] && !terms[i]->AsStruct() &&
+        terms[i]->UnionAll().empty() &&
+        terms[i]->SelectList().size() == branch_columns[i].size() &&
+        rg::none_of(
+            terms[i]->SelectList(),
+            [](const NamedExpr& item) {
+              return !item.expression || IsStarColumn(item.expression);
+            })) {
+      branch_direct_select[i] = 1;
+    }
+  }
   for (size_t c = 0; c < schema_width; ++c) {
     Column col(CN("", resolved_names[c]), unified_types[c]);
+    bool saw_int = false;
+    bool any_signed = false;
+    bool any_unsigned = false;
+    bool all_bool = true;
+    uint8_t max_signed_bits = 0;
+    uint8_t max_unsigned_bits = 0;
+    vector<Value> int_literals;
+    bool saw_double = false;
+    bool all_float32 = true;
+    bool saw_non_double = false;
+    bool any_bignumeric = false;
+    const auto fold_int = [&](bool is_unsigned, uint8_t bits, bool is_bool) {
+      saw_int = true;
+      all_bool = all_bool && is_bool;
+      if (is_unsigned) {
+        any_unsigned = true;
+        max_unsigned_bits = std::max(max_unsigned_bits, bits);
+      } else {
+        any_signed = true;
+        max_signed_bits = std::max(max_signed_bits, bits);
+      }
+    };
     for (size_t i = 0; i < branch_columns.size(); ++i) {
       const bool has_align =
           i < branch_alignments.size() && !branch_alignments[i].empty();
@@ -6446,24 +6510,95 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         continue;
       }
       const Column& bc = branch_columns[i][src];
-      if (bc.Type() == unified_types[c]) {
-        if (bc.IntegerBits() != 64 && col.IntegerBits() == 64) {
-          col.SetIntegerBits(bc.IntegerBits());
+      const ValueType btype =
+          bc.Type() != VT::kNull
+              ? bc.Type()
+              : (i < branch_types.size() && src < branch_types[i].size()
+                     ? branch_types[i][src]
+                     : VT::kNull);
+      if (btype == VT::kNull) {
+        continue;
+      }
+      if (unified_types[c] == VT::kDouble && btype != VT::kDouble) {
+        saw_non_double = true;
+      }
+      if (btype != unified_types[c]) {
+        continue;
+      }
+      if (unified_types[c] == VT::kInt64) {
+        if (branch_direct_select[i] != 0 && !bc.IsBool()) {
+          if (auto lit =
+                  extract_int_literal(terms[i]->SelectList()[src].expression)) {
+            int_literals.push_back(*lit);
+            continue;
+          }
         }
-        if (bc.IsUnsigned()) {
-          col.SetUnsigned(true);
-        }
-        if (bc.IsBool() && col.IntegerBits() == 64 && !col.IsUnsigned()) {
+        fold_int(bc.IsUnsigned(), bc.IntegerBits(), bc.IsBool());
+      } else if (unified_types[c] == VT::kDouble) {
+        saw_double = true;
+        all_float32 = all_float32 && bc.IsFloat32();
+      } else if (unified_types[c] == VT::kNumeric) {
+        any_bignumeric = any_bignumeric || bc.GetDeclaredNumericKind() ==
+                                               DeclaredNumericKind::kBigNumeric;
+      }
+      if (bc.GetCollation() != 0 && col.GetCollation() == 0) {
+        col.SetCollation(bc.GetCollation());
+      }
+    }
+    if (unified_types[c] == VT::kInt64 && (saw_int || !int_literals.empty())) {
+      const auto apply_int_domain = [&]() {
+        col.SetBool(false);
+        col.SetUnsigned(false);
+        col.SetIntegerBits(64);
+        if (all_bool) {
           col.SetBool(true);
+        } else if (any_unsigned && !any_signed) {
+          col.SetUnsigned(true);
+          col.SetIntegerBits(max_unsigned_bits);
+        } else if (any_signed && !any_unsigned) {
+          col.SetIntegerBits(max_signed_bits);
+        } else {
+          // Mixed signed and unsigned integers widen to a signed domain
+          // (matching SetOperationPlan::GenerateSchema); unsigned width W
+          // requires 2*W signed bits (capped at 64).
+          const uint8_t widened_unsigned =
+              max_unsigned_bits >= 32
+                  ? uint8_t{64}
+                  : static_cast<uint8_t>(max_unsigned_bits * 2);
+          col.SetIntegerBits(std::max(max_signed_bits, widened_unsigned));
         }
-        if (bc.GetCollation() != 0 && col.GetCollation() == 0) {
-          col.SetCollation(bc.GetCollation());
+      };
+      if (!saw_int) {
+        for (const Value& lit : int_literals) {
+          fold_int(lit.IsUnsigned(), 64, false);
         }
-        if (bc.GetDeclaredNumericKind() != DeclaredNumericKind::kNone &&
-            col.GetDeclaredNumericKind() == DeclaredNumericKind::kNone) {
-          col.SetDeclaredNumericKind(bc.GetDeclaredNumericKind());
+        apply_int_domain();
+      } else {
+        // GoogleSQL literal coercion: bare integer literals that fit in the
+        // typed branches' common integer domain do not widen it (e.g.
+        // CAST(10 AS INT32) UNION ALL 20 stays INT32; CAST(10 AS UINT32)
+        // UNION ALL 20 stays UINT32). Process unsigned literals before signed
+        // ones so the widened domain is independent of branch order.
+        apply_int_domain();
+        for (const bool want_unsigned : {true, false}) {
+          bool widened = false;
+          for (const Value& lit : int_literals) {
+            if (lit.IsUnsigned() == want_unsigned &&
+                (all_bool || !col.IntegerValueFits(lit))) {
+              fold_int(lit.IsUnsigned(), 64, false);
+              widened = true;
+            }
+          }
+          if (widened) {
+            apply_int_domain();
+          }
         }
       }
+    } else if (unified_types[c] == VT::kDouble && saw_double && all_float32 &&
+               !saw_non_double) {
+      col.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+    } else if (unified_types[c] == VT::kNumeric && any_bignumeric) {
+      col.SetDeclaredNumericKind(DeclaredNumericKind::kBigNumeric);
     }
     result_columns_.push_back(std::move(col));
   }

@@ -2109,14 +2109,24 @@ void NameFieldsLike(Column* part, const Value& v) {
 // the first populated array, never the array's elements or a sample row.
 struct DerivedColumnFacts {
   VT first_nn{VT::kNull};
-  bool saw_num{}, saw_dbl{}, any_u{};
+  bool saw_num{}, saw_dbl{}, any_u{}, any_s{}, any_u_high{}, any_neg{};
   bool populated{}, incompatible{};
   optional<Str> element;
   optional<Column> array_type;
 
   void Observe(const Value& v) {
-    any_u |= v.IsUnsigned();
     if (v.IsNull()) return;
+    if (v.type == VT::kInt64) {
+      if (v.IsUnsigned()) {
+        any_u = true;
+        any_u_high |=
+            static_cast<uint64_t>(v.value.int_value) >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      } else {
+        any_s = true;
+        any_neg |= v.value.int_value < 0;
+      }
+    }
     if (first_nn == VT::kNull) first_nn = v.type;
     saw_num |= v.type == VT::kNumeric;
     saw_dbl |= v.type == VT::kDouble;
@@ -2238,7 +2248,9 @@ StatusOr<vector<Column>> InferDerivedColumns(
         Constraint(first_col_pk && i == 0 ? Constraint::kPrimaryKey
                                           : Constraint::kNothing));
     dst.SetIntegerBits(src.IntegerBits());
-    dst.SetUnsigned(src.IsUnsigned() || fact.any_u);
+    dst.SetUnsigned(
+        src.IsUnsigned() ||
+        (fact.any_u && (!fact.any_s || (fact.any_u_high && !fact.any_neg))));
     dst.SetDeclaredNumericKind(src.GetDeclaredNumericKind());
     dst.SetNumericParameters(src.NumericPrecision(), src.NumericScale());
     if (vt == VT::kVarChar) {
