@@ -7893,13 +7893,20 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             }
             state_ptr = sub_ptr;
           }
+          const size_t rec_bytes = kernel->Layout().record_bytes;
+          const size_t state_bytes = (ng == 0 || use_sub_rec || rec_bytes == 0)
+                                         ? size_t{0}
+                                     : (compact_->Size() > SIZE_MAX / rec_bytes)
+                                         ? SIZE_MAX
+                                         : compact_->Size() * rec_bytes;
           const size_t done = kernel->Execute(
               ng == 0 ? nullptr : gids + range_begin, batch.end - range_begin,
               col_vals.data(), col_nulls.data(), state_ptr, rows.indices,
               range_begin, weights,
               multiplicities.empty()
                   ? JitGroupAggKernel::Encoding::kExpanded
-                  : JitGroupAggKernel::Encoding::kRepresentatives);
+                  : JitGroupAggKernel::Encoding::kRepresentatives,
+              state_bytes);
           if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
           if (use_sub_rec && done > 0) {
             const AggStateLayout& ksl = kernel->Layout();

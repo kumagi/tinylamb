@@ -52,6 +52,8 @@
 #include "expression/interval_expression.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/stage_opt.hpp"
+#include "expression/state_ir.hpp"
 #include "expression/statement.hpp"
 #include "expression/table_sample_spec.hpp"
 #include "expression/window_function_expression.hpp"
@@ -15527,6 +15529,144 @@ TEST(PipelineP3bTest, TwoLevelCorrelatedSubqueryPreservesAncestorCaptures) {
   EXPECT_EQ(got[0], Row({Value(int64_t{1}), Value(int64_t{2})}));
   EXPECT_EQ(got[1], Row({Value(int64_t{2}), Value(int64_t{1})}));
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(PipelineP3bTest, GroupedJitAggExceedingL2PrefetchThresholdMatchesExact) {
+  constexpr size_t kGroups = 5000;
+  constexpr size_t kBatch = 1024;
+  const std::array<JitGroupAggSpec, 6> layout_specs{{
+      {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+      {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1},
+      {.kind = JitStageAggKind::kSumInt64,
+       .meta_kind_byte = 1,
+       .nullable = true},
+      {.kind = JitStageAggKind::kSumInt64,
+       .meta_kind_byte = 1,
+       .needs_count = true},
+      {.kind = JitStageAggKind::kMinInt64, .meta_kind_byte = 1},
+      {.kind = JitStageAggKind::kMaxInt64,
+       .meta_kind_byte = 1,
+       .nullable = true},
+  }};
+  const AggStateLayout expected_layout = AggStateLayout::Build(layout_specs);
+  ASSERT_GT(expected_layout.record_bytes, 64U);
+  ASSERT_GT(kGroups * expected_layout.record_bytes,
+            TileSizingOptions::kDefaultL2PerCoreBytes);
+
+  const Schema in_sc(
+      "g", {Column("k", ValueType::kInt64), Column("v1", ValueType::kInt64),
+            Column("v2", ValueType::kInt64)});
+  const Schema out_sc(
+      "o", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64),
+            Column("s1", ValueType::kInt64), Column("s2", ValueType::kInt64),
+            Column("a1", ValueType::kDouble), Column("mn1", ValueType::kInt64),
+            Column("mx2", ValueType::kInt64)});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  OocGroupAggSink sink(
+      in_sc, {ColumnValueExp("k")},
+      {AggregateExpressionExp(AggregationType::kCount, nullptr),
+       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v1")),
+       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v2")),
+       AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("v1")),
+       AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("v1")),
+       AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("v2"))},
+      out_sc);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+  // Pass 1 populates all 5000 groups (crossing kDefaultL2PerCoreBytes).
+  // Pass 2 probes in a coprime-strided order with tail chunks of 13 and 5 rows
+  // (above and below the 8-row prefetch distance) while state_bytes > L2.
+  std::vector<int64_t> exp_cnt(kGroups, 0);
+  std::vector<int64_t> exp_s1(kGroups, 0);
+  std::vector<int64_t> exp_s2(kGroups, 0);
+  std::vector<bool> exp_has_v2(kGroups, false);
+  std::vector<int64_t> exp_mn1(kGroups, INT64_MAX);
+  std::vector<int64_t> exp_mx2(kGroups, INT64_MIN);
+  auto feed_row = [&](DataChunk& ch, size_t g, int64_t v1,
+                      std::optional<int64_t> v2) {
+    ch.Append(Row({Value(static_cast<int64_t>(g)), Value(v1),
+                   v2 ? Value(*v2) : Value()}));
+    ++exp_cnt[g];
+    exp_s1[g] += v1;
+    exp_mn1[g] = std::min(exp_mn1[g], v1);
+    if (v2) {
+      exp_s2[g] += *v2;
+      exp_mx2[g] = std::max(exp_mx2[g], *v2);
+      exp_has_v2[g] = true;
+    }
+  };
+  for (size_t start = 0; start < kGroups; start += kBatch) {
+    const size_t end = std::min(kGroups, start + kBatch);
+    DataChunk ch(in_sc, end - start);
+    for (size_t g = start; g < end; ++g) {
+      const auto v1 = static_cast<int64_t>(g * 3 + 1);
+      const std::optional<int64_t> v2 =
+          (g % 7 == 0) ? std::nullopt
+                       : std::optional<int64_t>(static_cast<int64_t>(g) - 500);
+      feed_row(ch, g, v1, v2);
+    }
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, ch));
+  }
+  for (size_t start = 0; start < kGroups; start += kBatch) {
+    const size_t end = std::min(kGroups, start + kBatch);
+    DataChunk ch(in_sc, end - start);
+    for (size_t i = start; i < end; ++i) {
+      const size_t g = (i * 997U + 13U) % kGroups;
+      const auto v1 = static_cast<int64_t>(g) - 1000;
+      const std::optional<int64_t> v2 =
+          (g % 7 == 0) ? std::nullopt
+                       : std::optional<int64_t>(static_cast<int64_t>(g * 2));
+      feed_row(ch, g, v1, v2);
+    }
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, ch));
+  }
+  for (const size_t tail_len : {size_t{13}, size_t{5}}) {
+    DataChunk ch(in_sc, tail_len);
+    for (size_t i = 0; i < tail_len; ++i) {
+      const size_t g = (i * 389U + tail_len) % kGroups;
+      feed_row(ch, g, static_cast<int64_t>(i) + 10,
+               static_cast<int64_t>(i) * 5);
+    }
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, ch));
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  std::vector<bool> seen(kGroups, false);
+  size_t total_rows = 0;
+  DataChunk out;
+  for (;;) {
+    out.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, has, src->NextBatch(&ctx, &out, kBatch));
+    if (!has) break;
+    for (size_t r = 0; r < out.Size(); ++r) {
+      const Row row = out.RowAt(r);
+      const auto g = static_cast<size_t>(row[0].AsInt64());
+      ASSERT_LT(g, kGroups);
+      ASSERT_FALSE(seen[g]);
+      seen[g] = true;
+      ++total_rows;
+      EXPECT_EQ(row[1].AsInt64(), exp_cnt[g]);
+      EXPECT_EQ(row[2].AsInt64(), exp_s1[g]);
+      if (exp_has_v2[g]) {
+        EXPECT_EQ(row[3].AsInt64(), exp_s2[g]);
+        EXPECT_EQ(row[6].AsInt64(), exp_mx2[g]);
+      } else {
+        EXPECT_TRUE(row[3].IsNull());
+        EXPECT_TRUE(row[6].IsNull());
+      }
+      EXPECT_DOUBLE_EQ(row[4].AsDouble(), static_cast<double>(exp_s1[g]) /
+                                              static_cast<double>(exp_cnt[g]));
+      EXPECT_EQ(row[5].AsInt64(), exp_mn1[g]);
+    }
+  }
+
+  EXPECT_EQ(total_rows, kGroups);
+  if (BytecodeEnabled() && JitInt64Kernels::Available() &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+    EXPECT_GE(ctx.lamb_group_jit_batches.load(), 12U);
+  }
 }
 
 }  // namespace
