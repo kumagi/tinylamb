@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <queue>
 #include <ranges>
 #include <tuple>
 #include <utility>
+
+#include "executor/detail/cost_model.hpp"
 
 namespace tinylamb {
 
@@ -71,21 +74,70 @@ struct TransferEval {
   double reduction{0.0};
 };
 
-// Approximate per-distinct-key cost of hashing and inserting into a standalone
-// runtime filter (relative to 1.0 per scanned source row).
-constexpr double kRfBuildCostPerKey = 0.25;
+// Approximate fraction of a full hash-table build row spent hashing and
+// inserting one distinct key into a standalone split-block Bloom filter
+// (1.5 / 6.0 == 0.25 sequential-row-scan units).
+constexpr double kRfBuildCostPerKey =
+    cost_model::kDefaultWeights.hash_build_row / 6.0;
 
-TransferEval EvaluateStandaloneTransfer(
-    size_t src_rows, size_t dst_rows, size_t src_ndv, size_t dst_ndv,
-    size_t legacy_cap, const RptGraphSolveOptions& opt, bool is_cycle,
-    size_t extra_scan_rows = 0, size_t downstream_rows = 0) noexcept {
+// Applies an estimated fractional reduction to a node's live row estimate while
+// keeping originally nonzero estimates >= 1 and zero (unknown) estimates at 0.
+size_t ApplyRowReduction(size_t rows, double reduction) noexcept {
+  if (rows == 0 || reduction <= 0.0) {
+    return rows;
+  }
+  const double keep = std::clamp(1.0 - reduction, 0.0, 1.0);
+  const double scaled = std::round(static_cast<double>(rows) * keep);
+  if (!std::isfinite(scaled) || scaled < 1.0) {
+    return 1;
+  }
+  if (scaled >= static_cast<double>(rows) ||
+      scaled >= static_cast<double>(std::numeric_limits<size_t>::max())) {
+    return rows;
+  }
+  return static_cast<size_t>(scaled);
+}
+
+// Estimates fractional destination reduction when both NDVs are known (0.0
+// otherwise), clamping src_ndv to the source's current live row count.
+double EstimateNdvReduction(size_t live_src_rows, size_t src_ndv,
+                            size_t dst_ndv, size_t bloom_budget_bytes,
+                            bool* has_ndv_out = nullptr) noexcept {
+  const size_t eff_src_ndv = (src_ndv > 0 && live_src_rows > 0)
+                                 ? std::min(src_ndv, live_src_rows)
+                                 : src_ndv;
+  if (eff_src_ndv == 0 || dst_ndv == 0) {
+    if (has_ndv_out != nullptr) *has_ndv_out = false;
+    return 0.0;
+  }
+  if (has_ndv_out != nullptr) *has_ndv_out = true;
+  const double fpr =
+      EstimatedSplitBlockBloomFpr(eff_src_ndv, bloom_budget_bytes);
+  const double raw_pass = std::min(
+      1.0, static_cast<double>(eff_src_ndv) / static_cast<double>(dst_ndv));
+  const double eff_pass = raw_pass + ((1.0 - raw_pass) * fpr);
+  return std::max(0.0, 1.0 - eff_pass);
+}
+
+// `scan_rows` is the base source scan size (a standalone pre-scan still reads
+// the base table), while `live_src_rows` and `dst_rows` reflect sequential
+// reductions from already-scheduled transfers (bounding distinct keys, Bloom
+// FPR, filter build cost, and remaining downstream savings).
+TransferEval EvaluateStandaloneTransfer(size_t scan_rows, size_t live_src_rows,
+                                        size_t dst_rows, size_t src_ndv,
+                                        size_t dst_ndv, size_t legacy_cap,
+                                        const RptGraphSolveOptions& opt,
+                                        bool is_cycle,
+                                        size_t extra_scan_rows = 0,
+                                        size_t downstream_rows = 0) noexcept {
   TransferEval ev;
-  if (legacy_cap != 0 && src_rows > legacy_cap) {
+  if (legacy_cap != 0 && scan_rows > legacy_cap) {
     return ev;
   }
-  const size_t eff_src_ndv =
-      (src_ndv > 0 && src_rows > 0) ? std::min(src_ndv, src_rows) : src_ndv;
-  const size_t eff_keys = eff_src_ndv > 0 ? eff_src_ndv : src_rows;
+  const size_t eff_src_ndv = (src_ndv > 0 && live_src_rows > 0)
+                                 ? std::min(src_ndv, live_src_rows)
+                                 : src_ndv;
+  const size_t eff_keys = eff_src_ndv > 0 ? eff_src_ndv : live_src_rows;
   const double fpr =
       EstimatedSplitBlockBloomFpr(eff_keys, opt.bloom_budget_bytes);
   if (opt.bloom_budget_bytes > 0 && eff_keys > 0 && fpr > opt.max_bloom_fpr) {
@@ -105,10 +157,12 @@ TransferEval EvaluateStandaloneTransfer(
     }
     // R7a ROI gate: scan(src) + build(rf) < (1 - sel) * downstream(dst).
     const size_t eff_dst = downstream_rows > 0 ? downstream_rows : dst_rows;
-    if (src_rows > 0 && eff_dst > 0) {
-      const double saved = static_cast<double>(eff_dst) * ev.reduction;
-      const double scan_cost = (static_cast<double>(src_rows) +
+    if (scan_rows > 0 && eff_dst > 0) {
+      const double saved = static_cast<double>(eff_dst) * ev.reduction *
+                           cost_model::kDefaultWeights.hash_probe_row;
+      const double scan_cost = (static_cast<double>(scan_rows) +
                                 static_cast<double>(extra_scan_rows)) *
+                               cost_model::kDefaultWeights.seq_row_scan *
                                opt.standalone_scan_cost_factor;
       const double build_cost =
           static_cast<double>(eff_keys) * kRfBuildCostPerKey;
@@ -173,8 +227,10 @@ RptGraphSolveResult SolveRptTransferGraph(
   std::vector<std::vector<size_t>> children(n);
   std::vector<std::optional<RptSolvedEdge>> fwd_edge_for_child(n);
   std::vector<std::optional<RptSolvedEdge>> covered_fwd_candidate(n);
+  std::vector<size_t> cur_rows(n, 0);
   for (size_t i = 0; i < n; ++i) {
     subtree_pruned[i] = nodes[i].has_selective_pred;
+    cur_rows[i] = nodes[i].est_rows;
   }
 
   bool set_primary_root = false;
@@ -199,31 +255,108 @@ RptGraphSolveResult SolveRptTransferGraph(
       set_primary_root = true;
     }
 
-    std::vector<size_t> bfs_order;
-    std::queue<size_t> q;
-    comp_of[root] = cid;
-    q.push(root);
-    while (!q.empty()) {
-      const size_t cur = q.front();
-      q.pop();
-      bfs_order.push_back(cur);
-      std::vector<AdjItem> neighbors = adj[cur];
-      std::ranges::sort(neighbors, [&](const AdjItem& a, const AdjItem& b) {
-        const auto &na = nodes[a.to], &nb = nodes[b.to];
-        return std::tie(nb.has_selective_pred, na.est_rows, a.to) <
-               std::tie(na.has_selective_pred, nb.est_rows, b.to);
-      });
-      for (const AdjItem& nb : neighbors) {
+    // Build a weighted spanning tree rooted at `root` (Prim's algorithm),
+    // preferring forward-permitted, low-pass-rate (most selective), and
+    // zero-extra-scan (piggyback / existing DF) edges toward the root.
+    struct PrimCand {
+      uint8_t dir_penalty{0};
+      double weight{1.0};
+      bool not_free{true};
+      bool not_selective{true};
+      size_t child_rows{0};
+      size_t to{0};
+      size_t edge_idx{0};
+      size_t from{0};
+      bool u_is_child{true};
+      bool operator>(const PrimCand& o) const noexcept {
+        return std::tie(dir_penalty, weight, not_free, not_selective,
+                        child_rows, to, edge_idx) >
+               std::tie(o.dir_penalty, o.weight, o.not_free, o.not_selective,
+                        o.child_rows, o.to, o.edge_idx);
+      }
+    };
+    std::priority_queue<PrimCand, std::vector<PrimCand>, std::greater<>> pq;
+    auto push_frontier = [&](size_t from) {
+      for (const AdjItem& nb : adj[from]) {
         if (comp_of[nb.to] != kNoNode) {
           continue;
         }
-        comp_of[nb.to] = cid;
-        parent[nb.to] = cur;
-        parent_edge[nb.to] = nb.edge_idx;
-        parent_edge_u_is_child[nb.to] = !nb.forward_uv;
-        in_tree[nb.edge_idx] = true;
-        children[cur].push_back(nb.to);
-        q.push(nb.to);
+        const RptGraphEdge& ge = edges[nb.edge_idx];
+        const bool u_is_child = !nb.forward_uv;
+        const bool fwd_ok = u_is_child ? ge.allow_u_to_v : ge.allow_v_to_u;
+        const bool free_attach =
+            u_is_child
+                ? (ge.can_piggyback_u_to_v || ge.covered_by_existing_df_u_to_v)
+                : (ge.can_piggyback_v_to_u || ge.covered_by_existing_df_v_to_u);
+        const size_t s_ndv = ResolveEdgeNdv(
+            nodes[nb.to], u_is_child ? ge.u_est_ndv : ge.v_est_ndv);
+        const size_t d_ndv = ResolveEdgeNdv(
+            nodes[from], u_is_child ? ge.v_est_ndv : ge.u_est_ndv);
+        double pass_rate = 1.0;
+        if (s_ndv > 0 && d_ndv > 0) {
+          const size_t eff_s = nodes[nb.to].est_rows > 0
+                                   ? std::min(s_ndv, nodes[nb.to].est_rows)
+                                   : s_ndv;
+          pass_rate = std::min(
+              1.0, static_cast<double>(eff_s) / static_cast<double>(d_ndv));
+        } else if (nodes[nb.to].est_rows > 0 && nodes[from].est_rows > 0) {
+          pass_rate =
+              std::min(1.0, static_cast<double>(nodes[nb.to].est_rows) /
+                                static_cast<double>(nodes[from].est_rows));
+        }
+        const double weight =
+            (pass_rate < 1.0 && free_attach) ? pass_rate * 0.5 : pass_rate;
+        pq.push(PrimCand{
+            .dir_penalty = static_cast<uint8_t>(fwd_ok ? 0U : 1U),
+            .weight = weight,
+            .not_free = !free_attach,
+            .not_selective = !nodes[nb.to].has_selective_pred,
+            .child_rows = nodes[nb.to].est_rows,
+            .to = nb.to,
+            .edge_idx = nb.edge_idx,
+            .from = from,
+            .u_is_child = u_is_child,
+        });
+      }
+    };
+    std::vector<size_t> bfs_order;
+    comp_of[root] = cid;
+    bfs_order.push_back(root);
+    push_frontier(root);
+    while (!pq.empty()) {
+      const PrimCand best = pq.top();
+      pq.pop();
+      if (comp_of[best.to] != kNoNode) {
+        continue;
+      }
+      comp_of[best.to] = cid;
+      parent[best.to] = best.from;
+      parent_edge[best.to] = best.edge_idx;
+      parent_edge_u_is_child[best.to] = best.u_is_child;
+      in_tree[best.edge_idx] = true;
+      children[best.from].push_back(best.to);
+      bfs_order.push_back(best.to);
+      push_frontier(best.to);
+    }
+
+    // Post-order visiting each parent's children in ascending Prim-weight order
+    // so the most selective sibling reduces `cur_rows[parent]` first.
+    std::vector<size_t> fwd_order;
+    fwd_order.reserve(bfs_order.size());
+    {
+      std::vector<std::pair<size_t, bool>> stack;
+      stack.emplace_back(root, false);
+      while (!stack.empty()) {
+        const auto [node, expanded] = stack.back();
+        stack.pop_back();
+        if (expanded) {
+          fwd_order.push_back(node);
+          continue;
+        }
+        stack.emplace_back(node, true);
+        for (size_t c : std::ranges::reverse_view(children[node])) {
+          stack.emplace_back(c, false);
+        }
       }
     }
 
@@ -231,7 +364,7 @@ RptGraphSolveResult SolveRptTransferGraph(
     size_t emitted_in_comp = 0;
 
     // 3. Forward pass (bottom-up toward component root).
-    for (size_t u : std::ranges::reverse_view(bfs_order)) {
+    for (size_t u : fwd_order) {
       if (u == root || parent[u] == kNoNode) {
         continue;
       }
@@ -256,15 +389,20 @@ RptGraphSolveResult SolveRptTransferGraph(
           ResolveEdgeNdv(src_node, u_is_src ? ge.u_est_ndv : ge.v_est_ndv);
       const size_t dst_ndv =
           ResolveEdgeNdv(dst_node, u_is_src ? ge.v_est_ndv : ge.u_est_ndv);
-      const bool has_both_ndv = src_ndv > 0 && dst_ndv > 0;
-      const bool has_ndv_reduction = has_both_ndv && src_ndv < dst_ndv;
+      const size_t live_src_rows = cur_rows[u];
+      const size_t live_dst_rows = cur_rows[p];
+      const size_t eff_src_ndv = (src_ndv > 0 && live_src_rows > 0)
+                                     ? std::min(src_ndv, live_src_rows)
+                                     : src_ndv;
+      const bool has_both_ndv = eff_src_ndv > 0 && dst_ndv > 0;
+      const bool has_ndv_reduction = has_both_ndv && eff_src_ndv < dst_ndv;
       // An unfiltered source whose key domain already covers the destination
       // yields 0% expected reduction; do not emit or mark parent as pruned.
       if (!subtree_pruned[u] && has_both_ndv && !has_ndv_reduction) {
         ++out.edges_pruned_unselective;
         continue;
       }
-      const bool smaller = MeetsRatio(src_node.est_rows, dst_node.est_rows,
+      const bool smaller = MeetsRatio(live_src_rows, live_dst_rows,
                                       options.min_reduction_ratio) ||
                            has_ndv_reduction;
       // An unpruned large table with unknown NDV has full key domain coverage
@@ -284,33 +422,41 @@ RptGraphSolveResult SolveRptTransferGraph(
       const bool covered_by_df = u_is_src ? ge.covered_by_existing_df_u_to_v
                                           : ge.covered_by_existing_df_v_to_u;
       RptSolvedEdge solved = MakeSolvedEdge(
-          u, p, ge_idx, u_is_src, ge, src_node.est_rows, dst_node.est_rows,
+          u, p, ge_idx, u_is_src, ge, live_src_rows, live_dst_rows,
           subtree_depth[u] + 1, RptTransferDirection::kForward, false);
-      auto mark_pruning = [&](uint32_t depth) {
+      auto mark_pruning = [&](uint32_t depth, double reduction) {
         subtree_pruned[p] = true;
         subtree_depth[p] = std::max(subtree_depth[p], depth);
         ++fwd_pruning_children[p];
         sole_fwd_child[p] = u;
+        cur_rows[p] = ApplyRowReduction(cur_rows[p], reduction);
       };
       if (covered_by_df && subtree_depth[u] == 0) {
+        const double red = EstimateNdvReduction(live_src_rows, src_ndv, dst_ndv,
+                                                options.bloom_budget_bytes);
         covered_fwd_candidate[u] = std::move(solved);
-        mark_pruning(1);
+        mark_pruning(1, red);
         continue;
       }
+      double reduction = 0.0;
       if (!can_piggyback) {
         const TransferEval ev = EvaluateStandaloneTransfer(
-            src_node.est_rows, dst_node.est_rows, src_ndv, dst_ndv,
+            src_node.est_rows, live_src_rows, live_dst_rows, src_ndv, dst_ndv,
             options.max_standalone_src_rows, options, /*is_cycle=*/false);
         if (!ev.allowed) {
           ++out.edges_pruned_unselective;
           continue;
         }
+        reduction = ev.reduction;
+      } else {
+        reduction = EstimateNdvReduction(live_src_rows, src_ndv, dst_ndv,
+                                         options.bloom_budget_bytes);
       }
       solved.piggyback = can_piggyback;
       fwd_edge_for_child[u] = std::move(solved);
       emitted_pairs.emplace_back(u, p);
       ++emitted_in_comp;
-      mark_pruning(subtree_depth[u] + 1);
+      mark_pruning(subtree_depth[u] + 1, reduction);
     }
 
     // 4. Backward pass (top-down from component root to child nodes).
@@ -368,63 +514,90 @@ RptGraphSolveResult SolveRptTransferGraph(
           if (bwd_covered_by_df) {
             continue;
           }
+          const bool bwd_can_piggyback = bwd_u_is_src
+                                             ? bwd_ge.can_piggyback_u_to_v
+                                             : bwd_ge.can_piggyback_v_to_u;
           const size_t src_ndv = ResolveEdgeNdv(
               src_node, bwd_u_is_src ? bwd_ge.u_est_ndv : bwd_ge.v_est_ndv);
           const size_t dst_ndv = ResolveEdgeNdv(
               dst_node, bwd_u_is_src ? bwd_ge.v_est_ndv : bwd_ge.u_est_ndv);
-          // Emitting a standalone backward edge from p also promotes p's
-          // currently build-attached forward inputs to standalone pre-scans in
-          // step 5; include their scan cost in the R7a ROI check.
-          size_t promo_rows = 0;
-          if (!needs_standalone_inputs[p]) {
-            for (const size_t c : children[p]) {
-              const bool attached = covered_fwd_candidate[c].has_value() ||
-                                    (fwd_edge_for_child[c].has_value() &&
-                                     fwd_edge_for_child[c]->piggyback);
-              if (attached) {
-                const size_t cr = nodes[c].est_rows;
-                promo_rows =
-                    (cr > std::numeric_limits<size_t>::max() - promo_rows)
+          const size_t live_src_rows = cur_rows[p];
+          const size_t live_dst_rows = cur_rows[u];
+          double bwd_reduction = 0.0;
+          if (bwd_can_piggyback) {
+            bool has_ndv = false;
+            bwd_reduction =
+                EstimateNdvReduction(live_src_rows, src_ndv, dst_ndv,
+                                     options.bloom_budget_bytes, &has_ndv);
+            if (has_ndv && bwd_reduction <= 0.0) {
+              ++out.edges_pruned_unselective;
+              continue;
+            }
+          } else {
+            // Emitting a standalone backward edge from p also promotes p's
+            // currently build-attached forward inputs to standalone pre-scans
+            // in step 5; include their scan cost in the R7a ROI check.
+            size_t promo_rows = 0;
+            if (!needs_standalone_inputs[p]) {
+              for (const size_t c : children[p]) {
+                const bool attached = covered_fwd_candidate[c].has_value() ||
+                                      (fwd_edge_for_child[c].has_value() &&
+                                       fwd_edge_for_child[c]->piggyback);
+                if (attached) {
+                  const size_t cr = nodes[c].est_rows;
+                  promo_rows =
+                      (cr > std::numeric_limits<size_t>::max() - promo_rows)
+                          ? std::numeric_limits<size_t>::max()
+                          : promo_rows + cr;
+                }
+              }
+            }
+            // Count u plus its tree descendants (live row estimates) as the
+            // downstream work that a backward filter on u can shrink.
+            size_t downstream_rows = live_dst_rows;
+            if (!children[u].empty()) {
+              std::vector<size_t> sub_stack = children[u];
+              while (!sub_stack.empty()) {
+                const size_t d = sub_stack.back();
+                sub_stack.pop_back();
+                const size_t dr = cur_rows[d];
+                downstream_rows =
+                    (dr > std::numeric_limits<size_t>::max() - downstream_rows)
                         ? std::numeric_limits<size_t>::max()
-                        : promo_rows + cr;
+                        : downstream_rows + dr;
+                for (const size_t gc : children[d]) {
+                  sub_stack.push_back(gc);
+                }
               }
             }
-          }
-          // Count u plus its tree descendants as the downstream work that a
-          // backward filter on u can shrink.
-          size_t downstream_rows = dst_node.est_rows;
-          if (!children[u].empty()) {
-            std::vector<size_t> sub_stack = children[u];
-            while (!sub_stack.empty()) {
-              const size_t d = sub_stack.back();
-              sub_stack.pop_back();
-              const size_t dr = nodes[d].est_rows;
-              downstream_rows =
-                  (dr > std::numeric_limits<size_t>::max() - downstream_rows)
-                      ? std::numeric_limits<size_t>::max()
-                      : downstream_rows + dr;
-              for (const size_t gc : children[d]) {
-                sub_stack.push_back(gc);
-              }
+            const TransferEval ev = EvaluateStandaloneTransfer(
+                src_node.est_rows, live_src_rows, live_dst_rows, src_ndv,
+                dst_ndv, options.max_backward_src_rows, options,
+                /*is_cycle=*/false, promo_rows, downstream_rows);
+            if (!ev.allowed) {
+              ++out.edges_pruned_unselective;
+              continue;
             }
-          }
-          const TransferEval ev = EvaluateStandaloneTransfer(
-              src_node.est_rows, dst_node.est_rows, src_ndv, dst_ndv,
-              options.max_backward_src_rows, options, /*is_cycle=*/false,
-              promo_rows, downstream_rows);
-          if (!ev.allowed) {
-            ++out.edges_pruned_unselective;
-            continue;
+            bwd_reduction = ev.reduction;
           }
           bwd_edges.push_back(MakeSolvedEdge(
-              p, u, ge_idx, bwd_u_is_src, bwd_ge, src_node.est_rows,
-              dst_node.est_rows, bwd_depth[p] + 1,
-              RptTransferDirection::kBackward, false));
+              p, u, ge_idx, bwd_u_is_src, bwd_ge, live_src_rows, live_dst_rows,
+              bwd_depth[p] + 1, RptTransferDirection::kBackward,
+              bwd_can_piggyback));
           emitted_pairs.emplace_back(p, u);
           ++emitted_in_comp;
-          bwd_pruned[u] = true;
-          bwd_depth[u] = bwd_depth[p] + 1;
-          needs_standalone_inputs[p] = true;
+          // Standalone transfer stages execute before the main pipeline and
+          // attach only prior standalone sinks (step 5 promotes forward edges,
+          // not backward edges). Do not credit a piggybacked backward edge to
+          // bwd_pruned/bwd_depth/cur_rows so downstream standalone backward or
+          // cycle edges (and step-5 promotion checks) cannot treat an unpruned
+          // scan of u as already reduced.
+          if (!bwd_can_piggyback) {
+            bwd_pruned[u] = true;
+            bwd_depth[u] = bwd_depth[p] + 1;
+            cur_rows[u] = ApplyRowReduction(cur_rows[u], bwd_reduction);
+            needs_standalone_inputs[p] = true;
+          }
         }
       }
     }
@@ -461,19 +634,19 @@ RptGraphSolveResult SolveRptTransferGraph(
         const size_t dst_ndv =
             ResolveEdgeNdv(nodes[dst], u_is_src ? ge.v_est_ndv : ge.u_est_ndv);
         const TransferEval ev = EvaluateStandaloneTransfer(
-            nodes[src].est_rows, nodes[dst].est_rows, src_ndv, dst_ndv,
+            nodes[src].est_rows, cur_rows[src], cur_rows[dst], src_ndv, dst_ndv,
             options.max_standalone_src_rows, options, /*is_cycle=*/true);
         if (!ev.allowed) {
           return std::nullopt;
         }
         double reduction = ev.reduction;
         if (!ev.has_ndv) {
-          if (!MeetsRatio(nodes[src].est_rows, nodes[dst].est_rows,
+          if (!MeetsRatio(cur_rows[src], cur_rows[dst],
                           options.min_cycle_reduction_ratio)) {
             return std::nullopt;
           }
-          reduction = 1.0 - (static_cast<double>(nodes[src].est_rows) /
-                             static_cast<double>(nodes[dst].est_rows));
+          reduction = 1.0 - (static_cast<double>(cur_rows[src]) /
+                             static_cast<double>(cur_rows[dst]));
         }
         return CycleCand{
             .src = src,
@@ -526,10 +699,11 @@ RptGraphSolveResult SolveRptTransferGraph(
         }
         const uint32_t depth =
             std::max(subtree_depth[cc.src], bwd_depth[cc.src]) + 1;
-        cycle_edges.push_back(MakeSolvedEdge(
-            cc.src, cc.dst, cc.ge_idx, cc.u_is_src, edges[cc.ge_idx],
-            nodes[cc.src].est_rows, nodes[cc.dst].est_rows, depth,
-            RptTransferDirection::kCycle, false));
+        cycle_edges.push_back(
+            MakeSolvedEdge(cc.src, cc.dst, cc.ge_idx, cc.u_is_src,
+                           edges[cc.ge_idx], cur_rows[cc.src], cur_rows[cc.dst],
+                           depth, RptTransferDirection::kCycle, false));
+        cur_rows[cc.dst] = ApplyRowReduction(cur_rows[cc.dst], cc.reduction);
         emitted_pairs.emplace_back(cc.src, cc.dst);
         ++emitted_in_comp;
         needs_standalone_inputs[cc.src] = true;
@@ -554,7 +728,7 @@ RptGraphSolveResult SolveRptTransferGraph(
           const RptGraphEdge& ge = edges[parent_edge[c]];
           const bool u_is_src = parent_edge_u_is_child[c];
           return EvaluateStandaloneTransfer(
-                     nodes[c].est_rows, nodes[p].est_rows,
+                     nodes[c].est_rows, cur_rows[c], nodes[p].est_rows,
                      ResolveEdgeNdv(nodes[c],
                                     u_is_src ? ge.u_est_ndv : ge.v_est_ndv),
                      ResolveEdgeNdv(nodes[p],
@@ -583,7 +757,7 @@ RptGraphSolveResult SolveRptTransferGraph(
     }
 
     // 6. Emit Forward bottom-up, Backward top-down, then Cycle-closing edges.
-    for (size_t u : std::ranges::reverse_view(bfs_order)) {
+    for (size_t u : fwd_order) {
       if (fwd_edge_for_child[u].has_value()) {
         out.edges.push_back(std::move(*fwd_edge_for_child[u]));
         ++out.forward_edges;

@@ -3009,9 +3009,12 @@ bool AttachPrimaryAndBindings(const OocHashJoinSpec& spec, const RfGroupPtr& rf,
     const OocHashJoinSpec& spec) noexcept {
   // Filtering the probe side is sound whenever unmatched probe rows cannot
   // produce output (or suppress a build-side output row): INNER, SEMI on
-  // either build side, and single-sided OUTER when the preserved side is the
-  // build side (unmatched build rows are still drained after probing).
+  // either build side, non-null-aware ANTI when building the left side
+  // (unmatched/NULL right rows can never eliminate a left row), and
+  // single-sided OUTER when the preserved side is the build side (unmatched
+  // build rows are still drained after probing).
   return spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi ||
+         (spec.kind == JoinKind::kAnti && spec.build_left) ||
          (spec.kind == JoinKind::kRightOuter && !spec.build_left) ||
          (spec.kind == JoinKind::kLeftOuter && spec.build_left);
 }

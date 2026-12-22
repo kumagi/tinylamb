@@ -15334,6 +15334,10 @@ TEST(PipelineP3bTest,
   check_df(JoinKind::kLeftOuter, false, false);
   check_df(JoinKind::kSemi, true, true);
   check_df(JoinKind::kSemi, false, true);
+  check_df(JoinKind::kAnti, true, true);
+  check_df(JoinKind::kAnti, false, false);
+  check_df(JoinKind::kNullAwareAnti, true, false);
+  check_df(JoinKind::kNullAwareAnti, false, false);
   check_df(JoinKind::kRightOuter, false, true);
   check_df(JoinKind::kRightOuter, true, false);
   check_df(JoinKind::kFullOuter, false, false);

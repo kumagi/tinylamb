@@ -974,6 +974,205 @@ TEST(RptTransferGraphTest, R7aRoiGatePreventsStarBackwardRescanAndUnfiltered) {
   EXPECT_EQ(build_cost.forward_edges, 0U);
 }
 
+TEST(RptTransferGraphTest, WeightedMstSequentialRowsAndBackwardPiggyback) {
+  // Triangle where direct edge 0-2 is unselective (100/100) while 0-1 (0.1) and
+  // 1-2 (0.01) form a selective chain; Prim's weighted MST must attach 2 under
+  // 1 (unlike unweighted BFS which attached 2 directly to root 0).
+  const std::vector<RptGraphNode> mst_nodes = {
+      {.est_rows = 100'000},
+      {.est_rows = 10'000},
+      {.est_rows = 100, .has_selective_pred = true},
+  };
+  const std::vector<RptGraphEdge> mst_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .u_est_ndv = 100'000,
+       .v_est_ndv = 10'000},
+      {.u = 0,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .u_est_ndv = 100,
+       .v_est_ndv = 100},
+      {.u = 1,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .u_est_ndv = 10'000,
+       .v_est_ndv = 100},
+  };
+  RptGraphSolveOptions no_bwd;
+  no_bwd.enable_backward = false;
+  no_bwd.enable_cycle_pass = false;
+
+  // Cascading chain: 2 -> 1 shrinks 1 from 100k to ~100, unlocking 1 -> 0 even
+  // though 1's unreduced base NDV (100k) equals 0's NDV (100k).
+  const std::vector<RptGraphNode> chain_nodes = {
+      {.est_rows = 1'000'000},
+      {.est_rows = 100'000},
+      {.est_rows = 100, .has_selective_pred = true},
+  };
+  const std::vector<RptGraphEdge> chain_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .u_est_ndv = 100'000,
+       .v_est_ndv = 100'000},
+      {.u = 1,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .u_est_ndv = 100'000,
+       .v_est_ndv = 100},
+  };
+
+  // Sibling redundancy: 1 -> 0 shrinks 0 from 10k to ~10, so the costlier
+  // second standalone pre-scan 2 -> 0 (1000 rows) is skipped.
+  const std::vector<RptGraphNode> sib_nodes = {
+      {.est_rows = 10'000},
+      {.est_rows = 10, .has_selective_pred = true},
+      {.est_rows = 1'000, .has_selective_pred = true},
+  };
+  const std::vector<RptGraphEdge> sib_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .u_est_ndv = 10'000,
+       .v_est_ndv = 10},
+      {.u = 0,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .u_est_ndv = 10'000,
+       .v_est_ndv = 1'000},
+  };
+
+  // Backward piggyback: root 0 (200k, selective, ndv=50) is the HashBuild side
+  // of (0, 1); 0 -> 1 piggybacks with zero standalone scan and does not promote
+  // sibling 2 -> 0 (already covered by DF).
+  const std::vector<RptGraphNode> bwd_pb_nodes = {
+      {.est_rows = 200'000, .has_selective_pred = true},
+      {.est_rows = 4'000},
+      {.est_rows = 100, .has_selective_pred = true},
+  };
+  const std::vector<RptGraphEdge> bwd_pb_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_u_to_v = true,
+       .u_est_ndv = 50,
+       .v_est_ndv = 4'000},
+      {.u = 0,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_v_to_u = true,
+       .covered_by_existing_df_v_to_u = true,
+       .u_est_ndv = 10'000,
+       .v_est_ndv = 100},
+  };
+
+  const auto mst = SolveRptTransferGraph(mst_nodes, mst_edges, no_bwd);
+  const auto chain = SolveRptTransferGraph(chain_nodes, chain_edges, no_bwd);
+  const auto sib = SolveRptTransferGraph(sib_nodes, sib_edges, no_bwd);
+  const auto bwd_pb = SolveRptTransferGraph(bwd_pb_nodes, bwd_pb_edges);
+
+  ASSERT_EQ(mst.forward_edges, 2U);
+  EXPECT_EQ(mst.edges[0].src_node, 2U);
+  EXPECT_EQ(mst.edges[0].dst_node, 1U);
+  EXPECT_EQ(mst.edges[1].src_node, 1U);
+  EXPECT_EQ(mst.edges[1].dst_node, 0U);
+  EXPECT_LE(mst.edges[1].src_est_rows, 150U);
+
+  ASSERT_EQ(chain.forward_edges, 2U);
+  EXPECT_EQ(chain.edges[0].src_node, 2U);
+  EXPECT_EQ(chain.edges[0].dst_node, 1U);
+  EXPECT_EQ(chain.edges[1].src_node, 1U);
+  EXPECT_EQ(chain.edges[1].dst_node, 0U);
+  EXPECT_LE(chain.edges[1].src_est_rows, 150U);
+
+  ASSERT_EQ(sib.forward_edges, 1U);
+  EXPECT_EQ(sib.edges[0].src_node, 1U);
+  EXPECT_EQ(sib.edges[0].dst_node, 0U);
+
+  EXPECT_EQ(bwd_pb.forward_edges, 0U);
+  ASSERT_EQ(bwd_pb.backward_edges, 1U);
+  EXPECT_EQ(bwd_pb.edges[0].src_node, 0U);
+  EXPECT_EQ(bwd_pb.edges[0].dst_node, 1U);
+  EXPECT_TRUE(bwd_pb.edges[0].piggyback);
+
+  // A piggybacked backward edge p (0) -> u (1) runs during the main join
+  // build, after standalone pre-scans, so it must not credit pruning or row
+  // reduction to u for a standalone backward edge u -> w (2) or cycle u -> z.
+  const std::vector<RptGraphNode> bwd_pb_chain_nodes = {
+      {.est_rows = 200'000, .has_selective_pred = true},
+      {.est_rows = 20'000},
+      {.est_rows = 100'000},
+  };
+  const std::vector<RptGraphEdge> bwd_pb_chain_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_u_to_v = true,
+       .u_est_ndv = 50,
+       .v_est_ndv = 20'000},
+      {.u = 1,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .u_est_ndv = 20'000,
+       .v_est_ndv = 20'000},
+  };
+  const std::vector<RptGraphEdge> bwd_pb_cycle_edges = {
+      bwd_pb_chain_edges[0],
+      {.u = 0,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {1},
+       .key_types = {ValueType::kInt64},
+       .covered_by_existing_df_u_to_v = true,
+       .u_est_ndv = 100'000,
+       .v_est_ndv = 100'000},
+      bwd_pb_chain_edges[1],
+  };
+
+  const auto bwd_pb_chain =
+      SolveRptTransferGraph(bwd_pb_chain_nodes, bwd_pb_chain_edges);
+  const auto bwd_pb_cycle =
+      SolveRptTransferGraph(bwd_pb_chain_nodes, bwd_pb_cycle_edges);
+
+  EXPECT_EQ(bwd_pb_chain.forward_edges, 0U);
+  ASSERT_EQ(bwd_pb_chain.backward_edges, 1U);
+  EXPECT_EQ(bwd_pb_chain.cycle_edges, 0U);
+  EXPECT_EQ(bwd_pb_chain.edges[0].src_node, 0U);
+  EXPECT_EQ(bwd_pb_chain.edges[0].dst_node, 1U);
+  EXPECT_TRUE(bwd_pb_chain.edges[0].piggyback);
+
+  EXPECT_EQ(bwd_pb_cycle.forward_edges, 0U);
+  ASSERT_EQ(bwd_pb_cycle.backward_edges, 1U);
+  EXPECT_EQ(bwd_pb_cycle.cycle_edges, 0U);
+  EXPECT_EQ(bwd_pb_cycle.edges[0].src_node, 0U);
+  EXPECT_EQ(bwd_pb_cycle.edges[0].dst_node, 1U);
+  EXPECT_TRUE(bwd_pb_cycle.edges[0].piggyback);
+}
+
 TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
   using relational_detail::AggregateAccumulator;
   using relational_detail::AggregateInput;
