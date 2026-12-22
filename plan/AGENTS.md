@@ -121,7 +121,8 @@ Wave 10, resolving V4 layering debt).
   `IndexJoin`, `LateMaterializationJoin`, `SkipScanDistinct` (`0.0`), and
   `Limit(Sort->TopN)` to price local work without double-counting child costs.
   `SearchEngine` caches one canonical `GroupCardinality` per
-  `(GroupId, filter_version)` (invalidated on `Memo::Revision()` / `Explore()`):
+  `(GroupId, filter_version)` (invalidated on `Memo::Revision()` /
+  `ExploreForTest()`):
   `kEmpty` (`0`) → `cardinality_oracle` → `ce_feedback` (gated by
   `Group::HasBaseCardinality()`) → `GroupId`-independent canonical logical
   estimate (`EstimateLogicalLeafCardinality` /

@@ -4783,6 +4783,7 @@ size_t SearchEngine::LongestSatisfiedPrefixCached(
   group = memo_.FindGroup(group);
   const Group& grp = memo_.Get(group);
   size_t best_pfx = 0;
+  bool dfsa_overflow = (req_state == OrderDfsa::kOverflowState);
   if (req_state != OrderDfsa::kOverflowState &&
       req_state != OrderDfsa::kAnyOrder) {
     std::vector<ColumnOrderKeySpec> prov_specs;
@@ -4798,6 +4799,8 @@ size_t SearchEngine::LongestSatisfiedPrefixCached(
     if (prov_state != OrderDfsa::kOverflowState) {
       best_pfx = order_dfsa_.LongestPrefix(EnsureGroupOrderContext(group),
                                            prov_state, req_state);
+    } else {
+      dfsa_overflow = true;
     }
   }
   if (best_pfx < req_ord.size() && OrderCollationFastPathSafe(*plan)) {
@@ -4814,7 +4817,7 @@ size_t SearchEngine::LongestSatisfiedPrefixCached(
         break;
       }
     }
-  } else if (req_state == OrderDfsa::kOverflowState) {
+  } else if (dfsa_overflow) {
     for (size_t k = req_ord.size(); k > best_pfx; --k) {
       PP pfx_props = props;
       TrimOrderProps(pfx_props, k);
@@ -4981,8 +4984,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
 
   auto is_unconstrained_any_props = [](const PP& p) noexcept -> bool {
     return p.ordering.empty() && !p.ordering_required &&
-           p.limit_hint == kMaxSize && !p.require_row_position &&
-           p.access_method == AccessMethod::kAny &&
+           p.sort_collations.empty() && p.limit_hint == kMaxSize &&
+           !p.require_row_position && p.access_method == AccessMethod::kAny &&
            p.distribution == Distribution::kAny &&
            p.transfer == TransferMode::kOff && p.bag == BagForm::kRows &&
            (p.collation.empty() ||
@@ -5017,14 +5020,19 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
   auto lookup_child_startup_lb = [&](GroupId ch_g,
                                      const PP& ch_props) -> double {
     ch_g = memo_.FindGroup(ch_g);
-    if (ch_props.limit_hint == kMaxSize &&
-        ch_props.distribution == Distribution::kAny &&
-        ch_props.transfer == TransferMode::kOff &&
-        ch_props.bag == BagForm::kRows && ch_g < group_min_startup_lb_.size() &&
-        std::isfinite(group_min_startup_lb_[ch_g])) {
-      return std::max(0.0, group_min_startup_lb_[ch_g]);
+    double lb = 0.0;
+    const GroupPropKey ck = MakeGroupPropKey(ch_g, ch_props);
+    if (const auto it = best_.find(ck);
+        it != best_.end() && it->second.exact && it->second.best &&
+        std::isfinite(it->second.best->startup_cost)) {
+      lb = std::max(lb, it->second.best->startup_cost);
     }
-    return 0.0;
+    if (is_unconstrained_any_props(ch_props) &&
+        ch_g < group_min_startup_lb_.size() &&
+        std::isfinite(group_min_startup_lb_[ch_g])) {
+      lb = std::max(lb, group_min_startup_lb_[ch_g]);
+    }
+    return std::max(0.0, lb);
   };
 
   auto task_promise = [&](const LE& e,
@@ -5769,7 +5777,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                                      : std::min(f.ub, f.best_score);
               f.min_pruned_lb = std::min(f.min_pruned_lb, clb);
               f.min_skipped_lb = std::min(f.min_skipped_lb, clb);
-              unord_pruned_full = (f.props.limit_hint == kMaxSize);
+              unord_pruned_full = (f.props.limit_hint == kMaxSize &&
+                                   ctx.implementation_rules != nullptr);
             }
             if (f.last_child_res.best) {
               size_t pfx_len = 0;
@@ -6134,6 +6143,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                 break;
               }
               if (!child_may_override(f.child_idx) &&
+                  item.child_props[f.child_idx].limit_hint == kMaxSize &&
                   (item.child_props[f.child_idx].ordering.empty() ||
                    item.child_props[f.child_idx].ordering_required)) {
                 cb = std::nextafter(

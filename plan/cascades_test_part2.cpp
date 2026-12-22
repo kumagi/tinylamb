@@ -5931,6 +5931,129 @@ TEST(CascadesTest,
     EXPECT_EQ(sel_kids[0].limit_hint, std::numeric_limits<size_t>::max());
   }
 
+  // Regression: unconstrained group_min_startup_lb_ must not prune an ordered
+  // child request whose streaming plan has lower startup cost than the
+  // unconstrained total-cost winner.
+  {
+    const Schema& sc0 = rc.tables["j0"]->GetSchema();
+    const Schema& sc1 = rc.tables["j1"]->GetSchema();
+    const Schema& sc2 = rc.tables["j2"]->GetSchema();
+    const auto mk_join_memo = [&]() {
+      Memo m;
+      m.SetTableSchemas({{"j0", sc0}, {"j1", sc1}, {"j2", sc2}});
+      (void)m.Build({"j0", "j1", "j2"});
+      const GroupId g0 = m.EnsureGroup({"j0"});
+      const GroupId g1 = m.EnsureGroup({"j1"});
+      const GroupId g2 = m.EnsureGroup({"j2"});
+      const Expression eq01 = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("j0", "k")), BinaryOperation::kEquals,
+          ColumnValueExp(ColumnName("j1", "k")));
+      const Expression eq02 = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("j0", "k")), BinaryOperation::kEquals,
+          ColumnValueExp(ColumnName("j2", "k")));
+      const GroupId g01 = m.EnsureDerivedGroup({"j0", "j1"}, "sub_01");
+      m.AddExpression(g01, LogicalExpression{
+                               .operation = LogicalOperator::kJoin,
+                               .children = {g0, g1},
+                               .predicate = eq01,
+                           });
+      const GroupId root = m.EnsureDerivedGroup({"j0", "j1", "j2"}, "root_012");
+      m.AddExpression(root, LogicalExpression{
+                                .operation = LogicalOperator::kJoin,
+                                .children = {g01, g2},
+                                .predicate = eq02,
+                            });
+      return std::pair<Memo, GroupId>{std::move(m), root};
+    };
+
+    const Plan dummy0 = std::make_shared<ValuesPlan>(sc0, std::vector<Row>{});
+    const Plan dummy1 = std::make_shared<ValuesPlan>(sc1, std::vector<Row>{});
+    const Plan dummy2 = std::make_shared<ValuesPlan>(sc2, std::vector<Row>{});
+    const Plan dummy01 = std::make_shared<ProductPlan>(
+        dummy0, std::vector<ColumnName>{ColumnName("j0", "k")}, dummy1,
+        std::vector<ColumnName>{ColumnName("j1", "k")});
+    const Plan ordered01 = std::make_shared<MergeJoinPlan>(
+        dummy0, std::vector<ColumnName>{ColumnName("j0", "k")}, dummy1,
+        std::vector<ColumnName>{ColumnName("j1", "k")});
+    const Plan dummy012 = std::make_shared<ProductPlan>(
+        dummy01, std::vector<ColumnName>{ColumnName("j0", "k")}, dummy2,
+        std::vector<ColumnName>{ColumnName("j2", "k")});
+
+    bool saw_ordered_sub_bnb = false;
+    auto make_impl = [&](bool* saw_ordered_sub) -> SearchEngine::Implement {
+      return
+          [&, saw_ordered_sub](
+              GroupId g, const Memo& m, const LogicalExpression& e,
+              const std::vector<BestPlan>& ch, const PhysicalProperties& props,
+              const RuleContext&) -> std::vector<PlanAlternative> {
+            if (e.operation == LogicalOperator::kScan) {
+              Plan p = e.table == "j0" ? dummy0
+                                       : (e.table == "j1" ? dummy1 : dummy2);
+              return {PlanAlternative{.plan = p,
+                                      .local_cost = 1.0,
+                                      .estimated_rows = 1000.0,
+                                      .startup_cost = 0.0,
+                                      .has_startup_cost = true}};
+            }
+            if (m.Get(g).tag == "sub_01") {
+              if (props.ordering.empty()) {
+                return {PlanAlternative{.plan = dummy01,
+                                        .local_cost = 100.0,
+                                        .estimated_rows = 1000.0,
+                                        .child_cost_override = 0.0,
+                                        .startup_cost = 100.0,
+                                        .has_startup_cost = true}};
+              }
+              if (saw_ordered_sub != nullptr) {
+                *saw_ordered_sub = true;
+              }
+              return {PlanAlternative{.plan = ordered01,
+                                      .local_cost = 500.0,
+                                      .estimated_rows = 1000.0,
+                                      .child_cost_override = 0.0,
+                                      .startup_cost = 16.0,
+                                      .has_startup_cost = true}};
+            }
+            const double ch_startup = ch.empty() ? 0.0 : ch[0].startup_cost;
+            if (ch_startup >= 50.0) {
+              return {PlanAlternative{.plan = dummy012,
+                                      .local_cost = 80.0,
+                                      .estimated_rows = 1000.0,
+                                      .child_cost_override = 0.0,
+                                      .startup_cost = 80.0,
+                                      .has_startup_cost = true}};
+            }
+            return {PlanAlternative{.plan = dummy012,
+                                    .local_cost = 2.0,
+                                    .estimated_rows = 1000.0,
+                                    .startup_cost = ch_startup,
+                                    .has_startup_cost = true}};
+          };
+    };
+
+    PhysicalProperties lim_req;
+    lim_req.limit_hint = 10;
+
+    RuleSet empty_rules;
+    auto [m_bnb, root_bnb] = mk_join_memo();
+    SearchEngine eng_bnb(std::move(m_bnb), empty_rules);
+    eng_bnb.SetBranchAndBoundForTest(true);
+    const auto best_bnb = eng_bnb.Optimize(root_bnb, lim_req,
+                                           make_impl(&saw_ordered_sub_bnb), rc);
+
+    auto [m_full, root_full] = mk_join_memo();
+    SearchEngine eng_full(std::move(m_full), empty_rules);
+    eng_full.SetBranchAndBoundForTest(false);
+    const auto best_full =
+        eng_full.Optimize(root_full, lim_req, make_impl(nullptr), rc);
+
+    ASSERT_TRUE(best_bnb.has_value());
+    ASSERT_TRUE(best_full.has_value());
+    EXPECT_TRUE(saw_ordered_sub_bnb);
+    EXPECT_DOUBLE_EQ(best_bnb->startup_cost, 16.0);
+    EXPECT_DOUBLE_EQ(best_bnb->cost, best_full->cost);
+  }
+
   ASSERT_SUCCESS(tx.Abort());
 }
 

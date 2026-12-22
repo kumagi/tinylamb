@@ -297,16 +297,22 @@ class OrderDfsa {
       const Collation c = detail::CanonicalEqCollation(coll);
       oeq.AddConstant(col, c);
       constants_seed.push_back(ColumnOrderingEquivalenceSet::Key{col, c});
+      reduced_cache.clear();
+      satisfies_cache.clear();
     }
 
     void AddEquivalence(plan_ir::ColumnId a, plan_ir::ColumnId b,
                         Collation coll = Collation::kBinary) {
       oeq.AddEquivalence(a, b, detail::CanonicalEqCollation(coll));
+      reduced_cache.clear();
+      satisfies_cache.clear();
     }
 
     void AddFunctionalDep(ColumnFunctionalDep fd) {
       fds.push_back(fd);
       oeq.AddFunctionalDep(std::move(fd));
+      reduced_cache.clear();
+      satisfies_cache.clear();
     }
   };
 
