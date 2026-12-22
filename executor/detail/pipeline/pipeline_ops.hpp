@@ -400,6 +400,13 @@ class ParallelTableScanSource final : public PipelineSource {
       uint32_t end{0};
     };
     std::vector<LSTableSlice> replay_lstable_slices;
+    // Columnar staging buffer for selective typed scan batches (< 512 rows) so
+    // rows stay columnar (zero RowAt) and survive a failed caller-arena pull.
+    TileArena pending_tile_arena{nullptr,
+                                 TileArenaBilling::kExternallyAccounted};
+    TileView pending_tile;
+    TileBuilder pending_tile_builder;
+    uint32_t pending_tile_cursor{0};
     StagedRowTileBuffer pending_rows;
     size_t pending_typed_count{0};
     bool pending_typed_project{false};

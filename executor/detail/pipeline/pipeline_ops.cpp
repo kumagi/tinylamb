@@ -6098,6 +6098,49 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     return false;
   }
   WorkerState& w = workers_[worker_id];
+  auto drain_pending_tile = [&](size_t limit) -> StatusOr<bool> {
+    const uint32_t total = w.pending_tile.Size();
+    if (w.pending_tile_cursor >= total) {
+      w.pending_tile_cursor = 0;
+      ResetWireTile(ctx, w.pending_tile_arena, w.pending_tile,
+                    /*release=*/w.eof);
+      return false;
+    }
+    const uint32_t take = static_cast<uint32_t>(std::min<size_t>(
+        {total - w.pending_tile_cursor, limit, kDefaultVectorSize}));
+    std::array<uint32_t, kDefaultVectorSize> idx;
+    for (uint32_t i = 0; i < take; ++i) {
+      idx[i] = w.pending_tile_cursor + i;
+    }
+    RETURN_IF_FAIL(TileView::GatherInto(
+        w.pending_tile, std::span<const uint32_t>(idx.data(), take), arena, out,
+        {}, /*copy_strings=*/true));
+    w.pending_tile_cursor += take;
+    if (w.pending_tile_cursor >= total) {
+      w.pending_tile_cursor = 0;
+      ResetWireTile(ctx, w.pending_tile_arena, w.pending_tile,
+                    /*release=*/w.eof);
+    }
+    return take > 0;
+  };
+  auto flush_pending_tile = [&](size_t limit) -> StatusOr<bool> {
+    if (w.pending_tile_builder.Active()) {
+      if (w.pending_tile_builder.Empty()) {
+        w.pending_tile_builder.Abort();
+      } else {
+        w.pending_tile.Reset();
+        w.pending_tile_cursor = 0;
+        const Status fst = w.pending_tile_builder.Finish(&w.pending_tile);
+        if (!fst.ok()) {
+          w.pending_tile_builder.Abort();
+          ResetWireTile(ctx, w.pending_tile_arena, w.pending_tile,
+                        /*release=*/w.eof);
+          return fst;
+        }
+      }
+    }
+    return drain_pending_tile(limit);
+  };
   if (!w.pending_rows.Empty()) {
     const Schema& pending_schema =
         used_search_index_ ? output_schema_ : EmitSchema();
@@ -6105,6 +6148,10 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
                      w.pending_rows.Flush(arena, out, max_rows, &pending_schema,
                                           capture_positions_, &ctx->grant));
     return committed > 0;
+  }
+  if ((w.pending_tile_builder.Active() && !w.pending_tile_builder.Empty()) ||
+      w.pending_tile_cursor < w.pending_tile.Size()) {
+    return flush_pending_tile(max_rows);
   }
   if (w.pending_typed_count > 0) {
     const size_t n = w.pending_typed_count;
@@ -6236,18 +6283,29 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     return st;
   };
   const size_t batch_cap = std::min(max_rows, kDefaultVectorSize);
+  auto pending_size = [&]() noexcept -> size_t {
+    return w.pending_rows.Size() + (w.pending_tile_builder.Active()
+                                        ? w.pending_tile_builder.Size()
+                                        : 0U);
+  };
   auto ensure_pending = [&]() -> Status {
     return w.pending_rows.Reserve(batch_cap, capture_positions_);
   };
   auto finish_out = [&]() -> StatusOr<bool> {
-    if (w.pending_rows.Empty()) {
-      w.pending_rows.Release();
-      return false;
+    if (!w.pending_rows.Empty()) {
+      ASSIGN_OR_RETURN(
+          size_t, committed,
+          w.pending_rows.Flush(arena, out, batch_cap, &EmitSchema(),
+                               capture_positions_, &ctx->grant));
+      return committed > 0;
     }
-    ASSIGN_OR_RETURN(size_t, committed,
-                     w.pending_rows.Flush(arena, out, batch_cap, &EmitSchema(),
-                                          capture_positions_, &ctx->grant));
-    return committed > 0;
+    w.pending_rows.Release();
+    if (w.pending_tile_builder.Active() ||
+        w.pending_tile_cursor < w.pending_tile.Size()) {
+      return flush_pending_tile(batch_cap);
+    }
+    ResetWireTile(ctx, w.pending_tile_arena, w.pending_tile, /*release=*/true);
+    return false;
   };
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
@@ -6291,7 +6349,10 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
         continue;
       }
     } else if (use_typed_fast_path && row_filter_ != nullptr &&
-               w.pending_rows.Size() < batch_cap) {
+               pending_size() < batch_cap) {
+      if (!w.pending_rows.Empty()) {
+        return finish_out();
+      }
       if (row_filter_->compile_decided_reject) {
         w.eof = true;
         w.typed_tile.Reset();
@@ -6322,13 +6383,13 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
       w.typed_batch.capture_positions = capture_positions_;
       w.typed_batch.prefer_columnar = true;
       const size_t decode_limit =
-          std::min(batch_cap - w.pending_rows.Size(), kDefaultVectorSize);
+          std::min(batch_cap - pending_size(), kDefaultVectorSize);
       const size_t count =
           w.iter->DecodeNextTypedBatch(&w.typed_batch, decode_limit);
       w.iter->DropPageLatch();
       w.typed_batch.selection = nullptr;
       RETURN_IF_FAIL(w.iter->GetStatus());
-      if (count > 0 && selection.applied && w.pending_rows.Empty()) {
+      if (count > 0 && selection.applied && pending_size() == 0) {
         w.pending_typed_count = count;
         w.pending_typed_project = !emit_slots_.empty();
         RETURN_IF_FAIL(PackTypedBatchToTile(&w.typed_batch, count, arena, out));
@@ -6356,7 +6417,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
           RETURN_IF_FAIL(FilterTileRows(ctx, w.typed_tile, &w));
         }
         bool full_swap = false;
-        if ((applied || w.filter_sel.size() == n) && w.pending_rows.Empty()) {
+        if ((applied || w.filter_sel.size() == n) && pending_size() == 0) {
           ASSIGN_OR_RETURN(BufferPin, pin, w.typed_arena.FreezeToPin());
           w.typed_tile.AddPin(std::move(pin));
           if (!emit_slots_.empty()) {
@@ -6374,28 +6435,23 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
           }
           if (!w.filter_sel.empty()) {
             auto stash_selected = [&](bool projected) -> Status {
-              RETURN_IF_FAIL(ensure_pending());
-              for (const uint32_t r : w.filter_sel) {
-                Row row = w.typed_tile.RowAt(r);
-                const RowPosition keep_pos = capture_positions_
-                                                 ? w.typed_tile.PositionAt(r)
-                                                 : RowPosition{};
-                if (!projected && !emit_slots_.empty()) {
-                  std::vector<Value> emitted;
-                  emitted.reserve(emit_slots_.size());
-                  for (const size_t rs : emit_slots_) {
-                    emitted.push_back(std::move(row[rs]));
-                  }
-                  RETURN_IF_FAIL(
-                      w.pending_rows.Push(Row(std::move(emitted)), keep_pos));
-                } else {
-                  RETURN_IF_FAIL(w.pending_rows.Push(std::move(row), keep_pos));
-                }
+              if (!w.pending_tile_builder.Active()) {
+                w.pending_tile_arena.Reset();
+                w.pending_tile_builder.Reset(
+                    w.pending_tile_arena, EmitSchema(),
+                    static_cast<uint32_t>(
+                        std::max<size_t>(batch_cap, w.filter_sel.size())),
+                    capture_positions_);
               }
-              return Status::kSuccess;
+              const std::optional<std::span<const size_t>> slots =
+                  (projected || emit_slots_.empty())
+                      ? std::nullopt
+                      : std::optional<std::span<const size_t>>(emit_slots_);
+              return w.pending_tile_builder.AppendGather(
+                  w.typed_tile, w.filter_sel, slots, /*copy_strings=*/true);
             };
-            if (w.pending_rows.Empty() && (w.filter_sel.size() >= batch_cap ||
-                                           w.filter_sel.size() >= 512)) {
+            if (pending_size() == 0 && (w.filter_sel.size() >= batch_cap ||
+                                        w.filter_sel.size() >= 512)) {
               if (!emit_slots_.empty()) {
                 w.typed_tile.ProjectSlotsInPlace(emit_slots_);
               }
@@ -6405,7 +6461,17 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
               if (gst.ok()) {
                 full_swap = true;
               } else {
-                (void)stash_selected(/*projected=*/true);
+                if (stash_selected(/*projected=*/true).ok() &&
+                    w.pending_tile_builder.Active() &&
+                    !w.pending_tile_builder.Empty()) {
+                  w.pending_tile.Reset();
+                  w.pending_tile_cursor = 0;
+                  if (!w.pending_tile_builder.Finish(&w.pending_tile).ok()) {
+                    w.pending_tile_builder.Abort();
+                    ResetWireTile(ctx, w.pending_tile_arena, w.pending_tile,
+                                  /*release=*/true);
+                  }
+                }
                 return gst;
               }
             } else {
@@ -6422,8 +6488,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
         if (full_swap) {
           return true;
         }
-        if (w.pending_rows.Size() >= batch_cap ||
-            w.pending_rows.Size() >= 512) {
+        if (pending_size() >= batch_cap || pending_size() >= 512) {
           return finish_out();
         }
         continue;
@@ -6434,6 +6499,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
       }
     }
 
+    if (w.pending_tile_builder.Active() && !w.pending_tile_builder.Empty()) {
+      return flush_pending_tile(batch_cap);
+    }
     RETURN_IF_FAIL(ensure_pending());
     const Schema& table_schema = table_->GetSchema();
     const bool has_non_varchar_vf = std::ranges::any_of(

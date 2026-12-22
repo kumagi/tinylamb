@@ -27,6 +27,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -4175,6 +4176,86 @@ TEST(PipelineP3aTest,
     }
     EXPECT_EQ(cur.Size(), expected_rows);
   }
+}
+
+TEST(PipelineP3aTest, SelectiveTypedScanStagesColumnarWithZeroRowConversions) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("sel_stage_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+            Column("tag", ValueType::kVarChar)});
+  constexpr int64_t kRows = 2500;
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(w.txn_, Row({Value(i), Value(i % 20),
+                                             Value("long_payload_value_" +
+                                                   std::to_string(i))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{3}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10}))));
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  auto compiled = relational_detail::CompileScanFilter(
+      {pred}, schema, nullptr, /*compile_residual=*/false);
+  ParallelTableScanSource scan(&tbl, schema, std::nullopt, {});
+  scan.SetRowFilter({pred}, std::move(compiled), {});
+  ASSERT_TRUE(scan.BindOutputColumns({0, 2}, 3));
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  OocQueryMetrics metrics;
+  std::vector<std::pair<int64_t, std::string>> got;
+  {
+    OocQueryScope scope(&metrics);
+    // First attempt with a 64-byte grant-billed arena must fail without losing
+    // the rows staged in the worker-owned pending TileBuilder.
+    QueryMemoryCoordinator tiny_coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny_grant,
+                          tiny_coord.AcquireGrant(64, 64, 50));
+    TileArena tiny_arena(&tiny_grant, TileArenaBilling::kGrantOrGlobal, 64);
+    TileView tile;
+    const auto failed = scan.NextTile(&ctx, tiny_arena, &tile, 1024);
+    EXPECT_FALSE(failed.HasValue());
+    EXPECT_EQ(failed.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    tiny_arena.ReleaseAll();
+    TileArena wire = MakePipelineWireArena();
+    for (;;) {
+      wire.Reset();
+      tile.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, wire, &tile, 64));
+      if (!more) break;
+      ASSERT_EQ(tile.ColumnCount(), 2U);
+      const TileColumnView& ids = tile.Col(0);
+      const TileColumnView& tags = tile.Col(1);
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        const uint32_t pr = tile.MapRow(r);
+        got.emplace_back(
+            tile_detail::ReadIntPhysical(ids, pr),
+            std::string(tile_detail::ReadSlicePhysical(tags, pr).View()));
+      }
+    }
+    EXPECT_GT(wire.CapacityBytes(), 0U);
+  }
+  std::ranges::sort(got);
+
+  std::vector<std::pair<int64_t, std::string>> expected;
+  for (int64_t i = 0; i < kRows; ++i) {
+    if ((i % 20) == 3 && i > 10) {
+      expected.emplace_back(i, "long_payload_value_" + std::to_string(i));
+    }
+  }
+  EXPECT_EQ(metrics.row_conversions.load(), 0U);
+  EXPECT_EQ(got, expected);
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 }  // namespace
