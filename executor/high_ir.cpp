@@ -228,11 +228,17 @@ void BindHighProperties(const PlanBase& plan, LambOp& ins) {
     if (agg.Strategy() == AggregationStrategy::kStream && agg.Child() &&
         !spec->groups.empty()) {
       auto keys = ExtractGroupKeyExprs(spec->groups);
-      spec->stream_aggregate =
+      const bool coll_ok =
           spec->case_insensitive ==
-              (agg.Child()->OrderCollation() == Collation::kCaseInsensitive) &&
+          (agg.Child()->OrderCollation() == Collation::kCaseInsensitive);
+      spec->stream_aggregate =
+          coll_ok &&
           agg.Child()->IsOrderedBy(keys, vector<bool>(keys.size(), true),
                                    vector<optional<bool>>(keys.size(), true));
+      if (!spec->stream_aggregate) {
+        ins.downgrade = coll_ok ? "StreamAgg:order_unproven"
+                                : "StreamAgg:collation_mismatch";
+      }
     }
     ins.attrs = std::move(spec);
   }
@@ -781,7 +787,7 @@ size_t Importer::Add(const Plan& binding) {
       input(static_cast<const DistinctPlan*>(p)->Child());
       break;
     case Kind::kSortDistinct:
-      node.attrs.emplace<LambDistinct>();
+      node.attrs.emplace<LambDistinct>().from_sort_distinct = true;
       input(static_cast<const SortDistinctPlan*>(p)->Child());
       break;
     case Kind::kAggregation: {

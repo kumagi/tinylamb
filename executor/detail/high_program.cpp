@@ -4668,13 +4668,17 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
       else
         status_ = folded.GetStatus();
       if (Valid()) {
-        if (auto elided = edit.ElideConstantColumns(); !elided.HasValue()) {
+        if (auto elided = edit.ElideConstantColumns(); elided.HasValue()) {
+          passes_.elided_const_cols = elided.Value();
+        } else {
           status_ = elided.GetStatus();
         }
       }
       if (Valid()) {
         if (auto masked = edit.ApplyDisjunctiveBranchMasks();
-            !masked.HasValue()) {
+            masked.HasValue()) {
+          passes_.disjunctive_masks = masked.Value();
+        } else {
           status_ = masked.GetStatus();
         }
       }
@@ -6826,6 +6830,7 @@ void HighProgram::AnalyzeOrder() {
       n.attrs = LambOrdering{std::move(terms.keys)};
       n.op = HighOp::kOrder;
       n.label = "Sort";
+      n.downgrade = "IncrementalSort:prefix_order_unproven";
     }
     auto& order = n.provided_order;
     order.clear();
@@ -6866,6 +6871,10 @@ void HighProgram::AnalyzeOrder() {
         if (auto slots = AdjacentKeys(n, input)) {
           n.op = HighOp::kUniqueAdjacent;
           n.inputs.front().keys = std::move(*slots);
+          n.downgrade.clear();
+          ++passes_.unique_adjacent;
+        } else if (distinct.from_sort_distinct) {
+          n.downgrade = "SortDistinct:order_unproven";
         }
         // Both adjacent elimination and the ordered OOC sink emit a
         // subsequence of the input, including after spill and replay.
@@ -7599,6 +7608,7 @@ std::string HighProgram::Explain() const {
           << "](keys=" << n.partition_chain->spec.keys.size() << ")";
     if (n.vector_range)
       out << " vector_range_slot=" << n.vector_range->schema_col;
+    if (!n.downgrade.empty()) out << " downgrade=" << n.downgrade;
     if (n.working_set_bytes)
       out << " working_set_bytes=" << n.working_set_bytes;
     if (estimate.upper_bound) out << " rows_max=" << *estimate.upper_bound;
@@ -7635,6 +7645,23 @@ std::string HighProgram::Explain() const {
           << ",unchecked=" << passes_.stage_opt_unchecked
           << ",in_range=" << passes_.stage_opt_in_range << ")";
     out << "\n";
+    const std::pair<const char*, size_t> fired[] = {
+        {"R1", passes_.removed_identity_maps},
+        {"R2", passes_.elided_const_cols},
+        {"R3", passes_.rewritten_filters},
+        {"R4a", passes_.folded_empty},
+        {"R5", passes_.unique_adjacent},
+        {"R7b", passes_.bounded_sorts},
+        {"R11", passes_.disjunctive_masks},
+    };
+    bool any_fired = false;
+    for (const auto& [name, cnt] : fired) {
+      if (cnt == 0) continue;
+      out << (any_fired ? "," : "Rules fired: ") << "lamb:" << name << "="
+          << cnt;
+      any_fired = true;
+    }
+    if (any_fired) out << "\n";
   }
   return out.str();
 }

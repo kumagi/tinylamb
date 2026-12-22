@@ -965,6 +965,7 @@ class PipelineExecutor final : public ExecutorBase {
       const std::vector<bool>& case_insensitive) override;
 
   [[nodiscard]] std::string ExplainPipeline() const;
+  [[nodiscard]] std::string ExplainIr() const;
   [[nodiscard]] PipelineExecutionMetrics Metrics() const;
   [[nodiscard]] const Schema& OutputSchema() const noexcept {
     return graph_.output_schema;

@@ -612,6 +612,7 @@ struct LambDistinct {
   // the declared input. An empty list means full-row DISTINCT.
   std::variant<Slots, Expressions> keys;
   bool ordered{};
+  bool from_sort_distinct{};
 
   [[nodiscard]] const Slots& KeySlots() const {
     static const Slots empty;
@@ -727,6 +728,9 @@ struct LambOp {
   std::vector<NamedExpression> columns;
   std::vector<LambOrderKey> provided_order;
   std::optional<LambPartitionChain> partition_chain{};
+  // Optional `<op>:<reason>` recorded when ImportHigh or AnalyzeOrder
+  // downgrades a planner-selected physical operator (emitted in Explain()).
+  std::string downgrade;
   Expression predicate;
   bool predicate_enforced{};
   // R4 is local to this binding. Keep the logical operator for future edits.
@@ -977,6 +981,7 @@ class HighProgram {
   struct PassStats {
     size_t revision{}, rewritten_filters{}, bounded_sorts{}, uses{},
         live_slots{}, reanalyzed{}, removed_identity_maps{}, folded_empty{},
+        elided_const_cols{}, disjunctive_masks{}, unique_adjacent{},
         stage_opt_regions{}, stage_opt_fused_spans{}, stage_opt_unchecked{},
         stage_opt_in_range{}, partition_chains{};
   } passes_;

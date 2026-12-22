@@ -3236,6 +3236,8 @@ void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
   }
 }
 
+std::string PipelineExecutor::ExplainIr() const { return graph_.column_flow; }
+
 std::string PipelineExecutor::ExplainPipeline() const {
   EnsureStageDescriptions();
   const PipelineExecutionMetrics m = Metrics();

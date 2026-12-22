@@ -2641,6 +2641,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           lower, id, ins, group_key_exprs, final_schema, out->schema,
           out->scan_origin);
       if (singleton_reduce) {
+        if (graph->capture_explain) {
+          graph->column_flow += "Rules fired: lamb:R4a=1\n";
+        }
         auto sink = MakeState<OocSingletonReduceSink>(
             graph, out->schema, std::move(group_key_exprs),
             std::move(agg_owners), ins.label);
@@ -2648,6 +2651,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                                                    ins.label, raw_schema, false,
                                                    ins.Completion(id)));
       } else {
+        if (graph->capture_explain && spec.stream_aggregate &&
+            !group_key_exprs.empty()) {
+          graph->column_flow +=
+              "Downgrade: downgrade=StreamAgg:has_finalizers\n";
+        }
         auto sink = MakeAggSink(
             graph, ins, out->schema, std::move(group_key_exprs),
             std::move(agg_owners), raw_schema, std::move(input_slots), true);
@@ -2684,6 +2692,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         ProjectGroupKeyScanOrigin(lower, id, ins, group_key_exprs, agg_schema,
                                   out->schema, out->scan_origin);
     if (singleton_reduce) {
+      if (graph->capture_explain) {
+        graph->column_flow += "Rules fired: lamb:R4a=1\n";
+      }
       auto sink = MakeState<OocSingletonReduceSink>(
           graph, out->schema, std::move(group_key_exprs), std::move(agg_owners),
           ins.label);
@@ -2723,6 +2734,10 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           agg_schema));
       out->scan_origin = std::move(group_key_origin);
       return Status::kSuccess;
+    }
+    if (graph->capture_explain && spec.stream_aggregate &&
+        !group_key_exprs.empty()) {
+      graph->column_flow += "Downgrade: downgrade=StreamAgg:unsupported_agg\n";
     }
     auto sink =
         MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
@@ -3319,6 +3334,10 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   }
   if (kind == HighOp::kBitmapScan) {
     if (ContainsParameterSlot(ins.Scan()->where)) {
+      if (graph->capture_explain) {
+        graph->column_flow +=
+            "Downgrade: downgrade=BitmapScan:parameter_slot\n";
+      }
       SetStreamSource(
           out,
           ScanState(graph, ctx, "FullScan",
@@ -3827,6 +3846,11 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
       calls->Explain(text);
       graph->column_flow += text.str();
     }
+  }
+  if (graph->capture_explain && !query.transfers.empty()) {
+    graph->column_flow +=
+        "Rules fired: lamb:R7a=" + std::to_string(query.transfers.size()) +
+        "\n";
   }
   LoweredStream output;
   RptLoweringTracker tracker;
