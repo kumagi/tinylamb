@@ -5499,13 +5499,20 @@ TEST(PipelineP3bTest, ReductionSharesDecimalBeforeFixedWidthTransitions) {
   const auto used = ctx.grant.UsedBytes();
 
   ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+  const auto after_consume = ctx.grant.UsedBytes();
   ASSERT_SUCCESS(sink.Combine(&ctx));
-  EXPECT_EQ(ctx.grant.UsedBytes(), used);
+  // Combine releases the shared ChildBatch scratch; only the single O(1)
+  // compact scalar-group reservation (no 64 KiB refill slab) stays live until
+  // the finalized output source is destroyed.
+  EXPECT_LT(ctx.grant.UsedBytes(), after_consume);
+  EXPECT_LE(ctx.grant.UsedBytes() - used, 1024U);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                         sink.Finalize(&ctx));
   ASSERT_SUCCESS(source->Open(&ctx));
   DataChunk result;
   ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &result, 16));
+  source.reset();
+  EXPECT_EQ(ctx.grant.UsedBytes(), used);
 
   ASSERT_TRUE(got);
   ASSERT_EQ(result.Size(), 1U);
@@ -5707,13 +5714,20 @@ TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
     EXPECT_EQ(ctx.grant.UsedBytes(), after_first);
     ctx.grant.ReleaseConsumed(hold);
     ASSERT_SUCCESS(sink.Combine(&ctx));
-    EXPECT_EQ(ctx.grant.UsedBytes(), used - hold);
+    if (full) {
+      EXPECT_EQ(ctx.grant.UsedBytes(), used - hold);
+    } else {
+      EXPECT_LT(ctx.grant.UsedBytes(), after_first);
+      EXPECT_LE(ctx.grant.UsedBytes() - (used - hold), 1024U);
+    }
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                           sink.Finalize(&ctx));
     ASSERT_SUCCESS(source->Open(&ctx));
     DataChunk result;
     ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &result, 16));
+    source.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), used - hold);
 
     ASSERT_TRUE(got);
     ASSERT_EQ(result.Size(), 1U);

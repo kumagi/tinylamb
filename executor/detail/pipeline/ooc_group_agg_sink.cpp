@@ -2840,16 +2840,51 @@ AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
 struct OocGroupAggSink::ChildStages {
   bool fused{};
   bool has_numeric{};
+  bool want_jit{};
+  bool fused_sum_eligible{};
   std::vector<Child> unique;
   std::optional<Child> dag;
   StageProgram stage_program;
   std::vector<size_t> keys;
   std::vector<size_t> outputs;
-  std::optional<JitInt64Kernels> kernel;
-  std::optional<JitInt64Kernels> fused_sum_kernel;
-  std::vector<LambScalar::DecimalInput> kernel_decimals;
+  std::vector<LambScalar::DecimalInput> declared_decimals;
+  std::vector<std::pair<size_t, size_t>> declared_decimal_ranges;
+  mutable std::once_flag init_kernel;
+  mutable std::optional<JitInt64Kernels> kernel;
+  mutable std::once_flag init_fused_sum;
+  mutable std::optional<JitInt64Kernels> fused_sum_kernel;
   mutable std::once_flag init_decimal;
   mutable std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
+
+  const JitInt64Kernels* EnsureKernel() const {
+    if (!want_jit) return nullptr;
+    std::call_once(init_kernel, [&] {
+      std::vector<const LambScalar*> programs;
+      if (dag)
+        programs.push_back(&dag->stage.program);
+      else
+        for (const auto& child : unique)
+          programs.push_back(&child.stage.program);
+      std::vector<std::span<const LambScalar::DecimalInput>> frames;
+      if (!declared_decimal_ranges.empty()) {
+        frames.reserve(declared_decimal_ranges.size());
+        for (const auto& [begin, len] : declared_decimal_ranges)
+          frames.emplace_back(declared_decimals.data() + begin, len);
+      }
+      kernel = JitInt64Kernels::CompileStage(programs, nullptr, {}, frames,
+                                             &stage_program);
+    });
+    return kernel ? &*kernel : nullptr;
+  }
+
+  const JitInt64Kernels* EnsureFusedSumKernel() const {
+    if (!want_jit || !fused_sum_eligible) return nullptr;
+    std::call_once(init_fused_sum, [&] {
+      fused_sum_kernel = JitInt64Kernels::CompileFusedSumDouble(
+          unique[0].stage.program, nullptr, &stage_program);
+    });
+    return fused_sum_kernel ? &*fused_sum_kernel : nullptr;
+  }
 };
 
 const OocGroupAggSink::Child* OocGroupAggSink::ChildStage(size_t i) const {
@@ -3137,29 +3172,24 @@ void OocGroupAggSink::BindReduction(
           for (const auto& child : stages->unique) add_frame(child.stage);
         stages->stage_program = StageProgram::Build(nullptr, programs, in_cols);
         PlanStageRegions(stages->stage_program, programs);
+        // Compile lazily on first actual execution so fused SUM(DOUBLE) does
+        // not also compile an unused StageProgram kernel (and 0-row inputs
+        // compile neither).
+        stages->want_jit = want_jit;
         if (want_jit) {
-          std::vector<std::span<const LambScalar::DecimalInput>> frames;
           if (packed) {
-            frames.reserve(ranges.size());
-            for (const auto& [begin, len] : ranges)
-              frames.emplace_back(decimals.data() + begin, len);
+            stages->declared_decimals = std::move(decimals);
+            stages->declared_decimal_ranges = std::move(ranges);
           }
-          stages->kernel = JitInt64Kernels::CompileStage(
-              programs, nullptr, {}, frames, &stages->stage_program);
-          if (stages->kernel && packed)
-            stages->kernel_decimals = std::move(decimals);
-          if (group_keys_.empty() && aggregates_.size() == 1 &&
+          stages->fused_sum_eligible =
+              group_keys_.empty() && aggregates_.size() == 1 &&
               aggregates_[0] && aggregates_[0]->GetType() == AT::kSum &&
               !AggAcc::AnalyzeShape(aggregates_[0], &input_schema_)
                    .distinct_mode &&
-              !stages->dag && stages->unique.size() == 1 &&
-              stages->outputs[0] == 0 &&
+              !stages->has_numeric && !stages->dag &&
+              stages->unique.size() == 1 && stages->outputs[0] == 0 &&
               stages->unique[0].stage.program.code.back().type ==
-                  ValueType::kDouble) {
-            stages->fused_sum_kernel = JitInt64Kernels::CompileFusedSumDouble(
-                stages->unique[0].stage.program, nullptr,
-                &stages->stage_program);
-          }
+                  ValueType::kDouble;
         }
       }
       child_stages_ = std::move(stages);
@@ -3305,7 +3335,7 @@ struct OocGroupAggSink::ChildBatch {
         sizeof(Value) + sizeof(LambScalar::InstMeta) + 2 * sizeof(uint8_t) +
         sizeof(Status) + sizeof(uint8_t);
     QueryMemoryGrant::LocalBatchCache interp_charge;
-    if (dag && !stages.kernel) {
+    if (dag && !stages.want_jit) {
       const auto defs = dag->stage.program.code.size();
       if (defs > SIZE_MAX / kInterpBytesPerDef) {
         if (delta > 0) charge.Release(delta);
@@ -3363,13 +3393,13 @@ struct OocGroupAggSink::ChildBatch {
                  values_buf.get() + i * n, nulls_buf.get() + i * words});
           }
           const JitInt64Kernels* active_kernel = nullptr;
-          if (stages.kernel) {
+          if (stages.want_jit) {
             if (stages.has_numeric && !HasPackedDecimal(decimals)) {
               decimals.clear();
               decimal_ranges.clear();
             }
-            if (decimals == stages.kernel_decimals) {
-              active_kernel = &*stages.kernel;
+            if (decimals == stages.declared_decimals) {
+              active_kernel = stages.EnsureKernel();
             } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
               std::call_once(stages.init_decimal, [&] {
                 stages.decimal_kernels =
@@ -3403,7 +3433,7 @@ struct OocGroupAggSink::ChildBatch {
                 input.HasSelection() ? input.Selection().data() : nullptr, n,
                 nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
           } else if (dag) {
-            if (stages.kernel) {
+            if (stages.want_jit) {
               const auto defs = dag->stage.program.code.size();
               if (defs > SIZE_MAX / kInterpBytesPerDef) {
                 arena.reset();
@@ -3443,7 +3473,7 @@ StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
     PipelineContext* ctx, size_t i, const DataChunk& input, ChildBatch& batch,
     ColumnVector& scratch) {
   if (const auto* stage = ChildStage(i)) {
-    if ((child_stages_->kernel || child_stages_->dag) && !batch.prepared) {
+    if ((child_stages_->want_jit || child_stages_->dag) && !batch.prepared) {
       RETURN_IF_FAIL(batch.Prepare(ctx, input, input_schema_, *child_stages_));
       fused_child_batches_ += child_stages_->fused && batch.ready;
     }
@@ -6354,6 +6384,12 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
        (budget_bytes_ > 0 && budget_bytes_ <= (size_t{256} << 10)))) {
     all_combinable_ = false;
   }
+  if (group_keys_.empty() && all_combinable_ && !any_distinct_state &&
+      !has_collection_agg_) {
+    // A single O(1) scalar accumulator tuple never grows a hash table; avoid
+    // hoarding a 64 KiB LocalBatchCache refill slab per worker.
+    grant_cache_.emplace(&ctx->grant, 0);
+  }
 
   // Detect one or more plain COUNT/SUM/AVG(DISTINCT expr) over the SAME child
   // expression for the O(1) sorted skew fallback: the sorter feeds each
@@ -6388,10 +6424,12 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   agg_child_programs_.clear();
   agg_child_programs_.resize(aggregates_.size());
   all_aggregates_direct_ = true;
+  // Ungrouped (ng == 0) combinable aggregates may have kEvaluatedRuns
+  // (SUM(expr)) or kOrdered (SUM(DOUBLE)/AVG); AcceptsMultiplicity() and
+  // `repeatable` separately gate run-weighted folding on Use::kRuns /
+  // != kOrdered, so allow compact mode here for all non-empty ng == 0 aggs.
   compact_capable_ = all_combinable_ &&
-                     (!group_keys_.empty() ||
-                      (weight_operand_ &&
-                       weight_operand_->use == HighMultiplicity::Use::kRuns)) &&
+                     (!group_keys_.empty() || !aggregates_.empty()) &&
                      group_keys_.size() <= CompactState::kMaxCompactKeys;
   for (size_t ki = 0; compact_capable_ && ki < group_keys_.size(); ++ki) {
     if (group_key_slots_[ki]) continue;
@@ -6416,9 +6454,19 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     if (agg_direct_slots_[ai].is_count_star || agg_direct_slots_[ai].child_slot)
       continue;
     all_aggregates_direct_ = false;
-    if (ChildStage(ai) ||
-        (child_stages_ && child_stages_->keys[ai] != SIZE_MAX))
+    if (const auto* cs = ChildStage(ai)) {
+      if (agg->GetType() != AT::kCount && !cs->stage.program.code.empty()) {
+        const VT ct = cs->stage.program.code.back().type;
+        const bool is_min_max =
+            agg->GetType() == AT::kMin || agg->GetType() == AT::kMax;
+        const bool compact_type_ok =
+            ct == VT::kNull || ct == VT::kInt64 || ct == VT::kDouble ||
+            (is_min_max && (ct == VT::kDate || ct == VT::kTime));
+        if (!compact_type_ok) compact_capable_ = false;
+      }
       continue;
+    }
+    if (child_stages_ && child_stages_->keys[ai] != SIZE_MAX) continue;
     if ((compact_capable_ || (group_keys_.empty() && all_combinable_)) &&
         agg->Child() != nullptr && BytecodeEnabled()) {
       agg_direct_slots_[ai].volatile_child = ContainsVolatileCall(agg->Child());
@@ -6959,7 +7007,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   // or Wide OOM so normal evaluation preserves exact error order and status.
   if (ng == 0 && na == 1 && !use_selection && !input_has_sel &&
       multiplicities.empty() && n > 0 && n <= static_cast<size_t>(INT64_MAX) &&
-      child_stages_ && child_stages_->fused_sum_kernel &&
+      child_stages_ && child_stages_->fused_sum_eligible &&
       compact_->layout.updates.size() == 1 &&
       compact_->layout.updates[0] == 0 && !agg_direct_slots_[0].is_count_star &&
       !agg_direct_slots_[0].child_slot &&
@@ -6970,12 +7018,21 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const auto& child = child_stages_->unique[0];
     std::vector<LambScalar::Input> views;
     if (BindStageInputs(input, child.stage, views, nullptr)) {
+      const JitInt64Kernels* fused_kernel =
+          child_stages_->EnsureFusedSumKernel();
       ExactF64Sum local;
       const uint64_t matched =
-          child_stages_->fused_sum_kernel->RunFusedSumDouble(
-              views.data(), child.literals.data(), n, &local, nullptr, nullptr,
-              kDefaultK5bWindowBase);
+          fused_kernel != nullptr
+              ? fused_kernel->RunFusedSumDouble(
+                    views.data(), child.literals.data(), n, &local, nullptr,
+                    nullptr, kDefaultK5bWindowBase)
+              : UINT64_MAX;
+      if (fused_kernel != nullptr) {
+        ++lamb_agg_jit_attempts_;
+      }
       if (matched == n) {
+        ++lamb_agg_batches_;
+        ++fused_child_batches_;
         std::string hdr;
         local.Append(&hdr);
         const bool seen = !hdr.empty() && (static_cast<uint8_t>(hdr[0]) &
@@ -7784,6 +7841,113 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
       }
       if (all_counts_fit) {
+        // For single-aggregate dense SUM/AVG(DOUBLE) with JIT available,
+        // stage into a stack-local ExactF64Sum exposed as kKindExact on rec0
+        // so JitGroupAggKernel enters its LLVM K5b SIMD loop directly while
+        // keeping prior state untouched on mid-tile Wide OOM or all-NULL input.
+        if (width == 1 && jit_enabled && JitInt64Kernels::Available() &&
+            aggregates_[updates[0]] != nullptr) {
+          const CompactAggInputView& av0 = compact_agg_views_[updates[0]];
+          const bool dense0 = !av0.is_physical_col || rows.indices == nullptr;
+          const bool nulls_ok =
+              !av0.has_nulls || av0.nulls.size() >= (av0.size + 63) / 64;
+          if (!av0.is_count_star && !av0.all_null && av0.f64 != nullptr &&
+              (av0.agg_type == AT::kSum || av0.agg_type == AT::kAvg) &&
+              dense0 && nulls_ok) {
+            const AggFieldLayout& f0 = compact_->state_layout.fields[0];
+            const uint8_t kind0 = compact_->GetKind(rec0, f0);
+            const int64_t prev_count =
+                f0.has_count ? AggStateLayout::LoadI64(rec0, f0.count_offset)
+                             : 0;
+            // Seed a nonzero count while staging so CompactState::GetKind sees
+            // kKindExact (not kKindEmpty) for monomorphic AVG(DOUBLE) if
+            // apply_aggregates falls back to AddDoubleExactLazy.
+            const int64_t seed_count = prev_count > 0 ? prev_count : 1;
+            const bool seed_fits =
+                !f0.has_count ||
+                active_rows <= static_cast<size_t>(INT64_MAX - seed_count);
+            if ((f0.has_tag || f0.has_exact_bit) && seed_fits &&
+                (kind0 == CompactState::kKindEmpty ||
+                 kind0 == CompactState::kKindDouble ||
+                 kind0 == CompactState::kKindExact)) {
+              const int64_t prev_val =
+                  AggStateLayout::LoadI64(rec0, f0.value_offset);
+              ExactF64Sum local;
+              Status st = Status::kSuccess;
+              int64_t added_count = 0;
+              {
+                // Restore rec0 on every exit (including exceptions) so &local
+                // can never dangle and a failed batch leaves the prior
+                // accumulator intact.
+                const ScopeExit restore_rec0([&]() noexcept {
+                  AggStateLayout::StoreI64(rec0, f0.value_offset, prev_val);
+                  compact_->SetKind(rec0, f0, kind0);
+                  if (f0.has_count) {
+                    AggStateLayout::StoreI64(rec0, f0.count_offset, prev_count);
+                  }
+                });
+                CompactState::StoreExact(rec0, f0, &local);
+                compact_->SetKind(rec0, f0, CompactState::kKindExact);
+                if (f0.has_count) {
+                  AggStateLayout::StoreI64(rec0, f0.count_offset, seed_count);
+                }
+                try {
+                  st = apply_aggregates(0, active_rows);
+                } catch (const std::bad_alloc&) {
+                  st = Status::kMemoryLimitExceeded;
+                }
+                if (st.ok() && f0.has_count) {
+                  added_count = AggStateLayout::LoadI64(rec0, f0.count_offset) -
+                                seed_count;
+                }
+              }
+              RETURN_IF_FAIL(st);
+              bool seen = added_count > 0;
+              if (!seen && !f0.has_count) {
+                std::string hdr;
+                local.Append(&hdr);
+                seen = !hdr.empty() && (static_cast<uint8_t>(hdr[0]) &
+                                        ExactF64Sum::kFlagSeen) != 0;
+              }
+              if (seen) {
+                const bool created = kind0 != CompactState::kKindExact;
+                ExactF64Sum* dst =
+                    created ? nullptr : CompactState::LoadExact(rec0, f0);
+                if (created) {
+                  try {
+                    dst = &compact_->sums.emplace_back();
+                  } catch (const std::bad_alloc&) {
+                    return Status::kMemoryLimitExceeded;
+                  }
+                  if (kind0 == CompactState::kKindDouble &&
+                      ExactF64Sum::TryAddBits(
+                          dst, static_cast<uint64_t>(prev_val), 1) == 0) {
+                    compact_->sums.pop_back();
+                    return Status::kMemoryLimitExceeded;
+                  }
+                }
+                try {
+                  if (kind0 == CompactState::kKindEmpty) {
+                    *dst = std::move(local);
+                  } else {
+                    dst->Merge(local);
+                  }
+                } catch (const std::bad_alloc&) {
+                  if (created) compact_->sums.pop_back();
+                  return Status::kMemoryLimitExceeded;
+                }
+                CompactState::StoreExact(rec0, f0, dst);
+                compact_->SetKind(rec0, f0, CompactState::kKindExact);
+                if (f0.has_count) {
+                  AggStateLayout::StoreI64(rec0, f0.count_offset,
+                                           prev_count + added_count);
+                }
+              }
+              *handled = true;
+              return Status::kSuccess;
+            }
+          }
+        }
         std::array<uint8_t, 32> stack_skip{};
         std::vector<uint8_t> heap_skip;
         uint8_t* skip = stack_skip.data();
