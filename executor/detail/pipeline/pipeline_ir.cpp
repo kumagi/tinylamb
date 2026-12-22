@@ -1575,6 +1575,13 @@ class PipelineEvaluationContext final : public EvaluationContext {
     Encoder enc(key);
     enc << static_cast<uint64_t>(call->root)
         << static_cast<uint8_t>(call->result_shape);
+    if (call->capture_base > 0) {
+      const auto& frame = ctx_->subquery_executor.frame;
+      if (!frame || frame->captures.size() != call->capture_base) return {};
+      for (const Value& ancestor : frame->captures) {
+        enc << ancestor;
+      }
+    }
     for (size_t i = 0; i < call->captures.size(); ++i) {
       if (!outer_row || !outer_schema) return {};
       auto off = call->PhysicalSlot(i, *outer_schema);
