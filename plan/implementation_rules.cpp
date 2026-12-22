@@ -3588,18 +3588,49 @@ bool ShouldUseHybridHashJoinForPlan(double brows, const Schema& bsc,
       c::EffectiveEstimatedRowBytes(ctx, bsc, kHashJoinRowBytesEstimate);
   const size_t bb =
       c::EffectiveOperatorMemoryBudgetBytes(ctx, kSortDefaultMemoryBudgetBytes);
+  const size_t gl = ctx.operator_memory_budget_bytes == 0
+                        ? QueryMemoryBudget::Global().Limit()
+                        : 0;
+  const size_t lim = gl > 0 ? std::min(bb, gl / 4) : bb;
   if (bout != nullptr) {
-    *bout = MakeMemBudget(bb, rb);
+    *bout = MakeMemBudget(lim, rb);
   }
   const double bytes = brows * ToD(rb);
   if (std::isnan(bytes)) {
     return false;
   }
-  const size_t gl = ctx.operator_memory_budget_bytes == 0
-                        ? QueryMemoryBudget::Global().Limit()
-                        : 0;
-  const size_t lim = gl > 0 ? std::min(bb, gl / 4) : bb;
   return !std::isfinite(bytes) || bytes > ToD(lim);
+}
+
+double EstimateHashJoinSpillCost(double br, const Schema& bsc, double pr,
+                                 const Schema& psc, const RC& ctx,
+                                 const c::MemoryBudget& ht_budget) {
+  const double mem = ht_budget.max_memory_bytes;
+  const size_t b_rb =
+      c::EffectiveEstimatedRowBytes(ctx, bsc, kSortEstimatedRowBytes);
+  c::MemoryBudget spill_budget = ht_budget;
+  spill_budget.row_size_bytes = ToD(b_rb);
+  double spill = c::EstimateMemorySpillCost(c::OperatorCostKind::kHashJoin, br,
+                                            spill_budget);
+  const double build_bytes = br * ToD(b_rb);
+  if (mem > 0.0 && std::isfinite(build_bytes) && build_bytes > mem &&
+      std::isfinite(pr) && pr > 0.0) {
+    const double p_rb =
+        ToD(c::EffectiveEstimatedRowBytes(ctx, psc, kSortEstimatedRowBytes));
+    const double spill_frac =
+        std::clamp((build_bytes - mem) / build_bytes, 0.0, 1.0);
+    const double fan = std::clamp(mem / 65536.0, 2.0, 32.0);
+    const double passes = std::log(build_bytes / mem) / std::log(fan);
+    // Spilled build partitions also force the matching fraction of probe rows
+    // to be written out and read back during Grace/hybrid hash join.
+    const double probe_spill = pr * p_rb * spill_frac * (1.0 + passes) *
+                               cost_model::kDefaultWeights.spill_byte_factor *
+                               2.0;
+    if (std::isfinite(probe_spill)) {
+      spill += probe_spill;
+    }
+  }
+  return spill;
 }
 
 double DynamicFilterSurvivalRate(const Plan& build, const Cols& bcols,
@@ -4340,6 +4371,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     auto pp =
         make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
                                  HashJoinMode::kInMemory, kind, equi_rows);
+    if (std::isfinite(lr) && std::isfinite(rr) &&
+        (lr > 0.0 || lchild->GetStats().IsMeasured()) &&
+        (rr > 0.0 || rchild->GetStats().IsMeasured())) {
+      pp->SetBuildSideRowHints(RowEstimate(lr), RowEstimate(rr));
+    }
     const bool bl = pp->BuildLeft();
     const double br = bl ? lr : rr, pr = bl ? rr : lr;
     const Schema& bsc = bl ? lchild->GetSchema() : rchild->GetSchema();
@@ -4374,16 +4410,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     const bool pref_h = ShouldUseHybridHashJoinForPlan(br, bsc, ctx, &budget);
     double hover = 0.0;
     if (pref_h) {
-      // EstimateMemorySpillCost already multiplies kHashJoin by 2.0 for
-      // build+probe spill I/O. Use kSortEstimatedRowBytes (matching Sort /
-      // MergeJoin) so serialized spill bytes are priced symmetrically;
-      // ShouldUseHybridHashJoinForPlan retains kHashJoinRowBytesEstimate for
-      // the in-memory hash-table threshold.
-      const c::MemoryBudget spill_budget = MakeMemBudget(
-          static_cast<size_t>(budget.max_memory_bytes),
-          c::EffectiveEstimatedRowBytes(ctx, bsc, kSortEstimatedRowBytes));
-      const double hspill = c::EstimateMemorySpillCost(
-          c::OperatorCostKind::kHashJoin, br, spill_budget);
+      // Price both build-side spill and the proportional probe-side spill
+      // using serialized row widths (kSortEstimatedRowBytes) against the exact
+      // effective memory limit returned by ShouldUseHybridHashJoinForPlan.
+      const double hspill =
+          EstimateHashJoinSpillCost(br, bsc, pr, psc, ctx, budget);
       hover = hspill + (br * 0.05);
     }
     pp->SetJoinNotes(eq.null_safe, residual);
@@ -4397,7 +4428,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                                jce.unmatched_right, jce.left_unique,
                                jce.right_unique);
     }
-    const bool df_can_build_left = kind == JK::kInner || kind == JK::kLeftOuter;
+    const bool df_can_build_left =
+        kind == JK::kInner || kind == JK::kLeftOuter ||
+        (kind == JK::kSemi && pp->CanBuildLeftForExistence());
     const bool df_can_build_right =
         kind == JK::kInner || kind == JK::kSemi || kind == JK::kRightOuter;
     // A dynamic filter needs an in-memory build (DynamicFilterIsProfitable
@@ -4418,6 +4451,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         if (!DynamicFilterIsProfitable(bp, bc, b_r, qp, qc, q_r, ctx, &delta)) {
           return false;
         }
+        if (build_l && kind == JK::kSemi) {
+          // ForcesRightBuild runs before dynamic_filter_ in BuildLeft(), so
+          // kSemi left-build DF must also request PreferBuildLeft().
+          pp->PreferBuildLeft();
+        }
         pp->PreferDynamicFilter(build_l);
         double flip_delta = 0.0;
         if (build_l != bl) {
@@ -4427,12 +4465,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           c::MemoryBudget new_b;
           (void)ShouldUseHybridHashJoinForPlan(b_r, bp->GetSchema(), ctx,
                                                &new_b);
-          const c::MemoryBudget new_spill_budget =
-              MakeMemBudget(static_cast<size_t>(new_b.max_memory_bytes),
-                            c::EffectiveEstimatedRowBytes(
-                                ctx, bp->GetSchema(), kSortEstimatedRowBytes));
-          const double new_spill = c::EstimateMemorySpillCost(
-              c::OperatorCostKind::kHashJoin, b_r, new_spill_budget);
+          const double new_spill = EstimateHashJoinSpillCost(
+              b_r, bp->GetSchema(), q_r, qp->GetSchema(), ctx, new_b);
           flip_delta = ((b_r - br) * 0.5 * hj_dfac) + new_spill;
           df_flipped = true;
         }
@@ -4465,16 +4499,21 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     // rejects plans that already carry semi_reduction_.
     const bool offer_left_build = !any_ns && lr * 4.0 < rr && rr >= 256.0 &&
                                   pp->CanBuildLeftForExistence();
+    const bool pp_builds_left = df_flipped ? !bl : bl;
     if ((kind == JK::kSemi || kind == JK::kAnti ||
          kind == JK::kNullAwareAnti) &&
-        !any_ns &&
+        !any_ns && !pp_builds_left &&
         SemiReductionProfitable(left.plan, eq.lcols, right.plan, eq.rcols)) {
       const double kept = SemiReductionKeptRows(
           lr, rr, JoinKeyDomainEstimate(left.plan, eq.lcols),
           JoinKeyDomainEstimate(right.plan, eq.rcols));
       pp->PreferSemiReduction();
+      const double sr_floor = std::min(
+          cost,
+          ((lr * 0.25) + (kept * cost_model::kDefaultWeights.hash_build_row)) *
+              hj_dfac);
       cost = std::max(
-          std::min(cost, build_work * hj_dfac),
+          sr_floor,
           cost + (((lr * 0.25) + (rr * 0.25) - (rr - kept)) * hj_dfac));
     }
     Plan p =
@@ -4488,7 +4527,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                 << " r_rows=" << rr << " local_cost=" << cost << " est=" << est
                 << " left=[" << ld.str() << "] right=[" << rd.str() << "]";
     }
-    const bool final_bl = df_flipped ? !bl : bl;
+    const bool final_bl = pp_builds_left;
     double final_build_local = build_work * hj_dfac;
     if (df_flipped) {
       const double fbr = final_bl ? lr : rr;
@@ -4531,19 +4570,37 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       rpp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
                                 jce.unmatched_right, jce.left_unique,
                                 jce.right_unique);
-      const c::MemoryBudget lspill_budget =
-          MakeMemBudget(static_cast<size_t>(lbudget.max_memory_bytes),
-                        c::EffectiveEstimatedRowBytes(ctx, lchild->GetSchema(),
-                                                      kSortEstimatedRowBytes));
-      const double lspill = c::EstimateMemorySpillCost(
-          c::OperatorCostKind::kHashJoin, lr, lspill_budget);
-      const double lcost = rr + lr * 1.5 + lspill;
+      const double l_rb = bl ? build_row_bytes : probe_row_bytes;
+      const double r_rb = bl ? probe_row_bytes : build_row_bytes;
+      const double lb_work = lr * cost_model::kDefaultWeights.hash_build_row *
+                             std::sqrt(std::max(1.0, l_rb / 128.0));
+      const double lp_work = rr * cost_model::kDefaultWeights.hash_probe_row *
+                             std::sqrt(std::max(1.0, r_rb / 128.0));
+      const double lspill =
+          l_hyb
+              ? (EstimateHashJoinSpillCost(lr, lchild->GetSchema(), rr,
+                                           rchild->GetSchema(), ctx, lbudget) +
+                 (lr * 0.05))
+              : 0.0;
+      double lcost = ((lb_work + lp_work) * hj_dfac) + lspill;
+      if (kind == JK::kSemi && !l_hyb && df_key_ok &&
+          CanAcceptDynamicFilterProbe(memo, right)) {
+        double df_delta = 0.0;
+        if (DynamicFilterIsProfitable(left.plan, eq.lcols, lr, right.plan,
+                                      eq.rcols, rr, ctx, &df_delta)) {
+          rpp->PreferDynamicFilter(true);
+          const double df_floor = std::min(
+              lcost,
+              (lb_work + (rr * kDynamicFilterProbeMembershipCost)) * hj_dfac);
+          lcost = std::max(df_floor, lcost + (df_delta * hj_dfac));
+        }
+      }
       c::PlanAlternative lb_alt = MkAlt(Plan(std::move(rpp)), lcost, est);
       if (std::isfinite(lcost) && lcost >= 0.0) {
         const double ltotal = left.cost + right.cost + lcost;
         if (std::isfinite(ltotal) && ltotal >= 0.0) {
           const double l_build_local =
-              std::clamp((lr * 1.5) + lspill, 0.0, lcost);
+              std::clamp((lb_work * hj_dfac) + lspill, 0.0, lcost);
           const double l_probe_local = std::max(0.0, lcost - l_build_local);
           // RightAnti (kAnti && build_left) must consume the entire probe side
           // before emitting any unmatched build row.

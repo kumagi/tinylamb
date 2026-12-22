@@ -1,7 +1,11 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_PLAN_OUTPUT_STATISTICS_HPP
 #define TINYLAMB_PLAN_OUTPUT_STATISTICS_HPP
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -11,8 +15,71 @@
 #include "expression/named_expression.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
+#include "type/schema.hpp"
 
 namespace tinylamb::plan_detail {
+
+// Canonical per-column serialized/in-memory width estimate shared by
+// EstimateSchemaRowBytes, EffectiveEstimatedRowBytes, and
+// ProductPlan::BuildLeft().
+[[nodiscard]] inline size_t EstimateColumnBytes(const Column& c) noexcept {
+  if (c.IsVector()) {
+    return std::max<size_t>(
+        32, (static_cast<size_t>(c.VectorDimension()) * sizeof(float)) + 16);
+  }
+  switch (c.Type()) {
+    case ValueType::kNumeric:
+    case ValueType::kInterval:
+      return 24;
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      return 16;
+    case ValueType::kTime:
+      return 8;
+    case ValueType::kVarChar:
+    case ValueType::kBytes:
+      return c.MaxLength() > 0 ? 24 + static_cast<size_t>(std::clamp<uint64_t>(
+                                          c.MaxLength() / 2, 16, 4096))
+                               : 64;
+    case ValueType::kArray:
+    case ValueType::kStruct:
+      return 128;
+    default:
+      return 8;
+  }
+}
+
+// Canonical row-width estimate (16-byte fixed row/hash-entry header plus
+// per-column measured AvgWidthBytes when available, else EstimateColumnBytes).
+[[nodiscard]] inline size_t EstimatePlanRowBytes(
+    const Schema& schema, const TableStatistics* stats,
+    size_t floor_bytes = 64) noexcept {
+  if (schema.ColumnCount() == 0) {
+    return floor_bytes;
+  }
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  size_t total = 16;
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    size_t w = 0;
+    if (stats != nullptr && i < stats->Columns()) {
+      const double avg_w = stats->Column(i).AvgWidthBytes();
+      if (avg_w > 0.0 && std::isfinite(avg_w)) {
+        if (avg_w >= 1e15) {
+          return kMax;
+        }
+        w = std::max<size_t>(1, static_cast<size_t>(std::ceil(avg_w)));
+      }
+    }
+    if (w == 0) {
+      w = EstimateColumnBytes(schema.GetColumn(i));
+    }
+    if (total > kMax - w) {
+      return kMax;
+    }
+    total += w;
+  }
+  return std::max(floor_bytes, total);
+}
 // Remaps `src` functional dependencies through a projection where
 // `out_to_src[i]` is the passthrough source column index for output slot `i`,
 // or -1 when slot `i` is computed/non-passthrough. Drops any FD referencing a

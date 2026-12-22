@@ -1004,48 +1004,14 @@ bool ProductPlan::BuildLeft() const noexcept {
   if (prefer_build_left_ && CanBuildLeftForExistence()) return true;
   if (ForcesRightBuild(kind_, right_tbl_, left_cols_.empty())) return false;
   if (dynamic_filter_) return dynamic_filter_build_left_;
-  auto estimated_row_bytes = [](const Plan& side) -> size_t {
-    const Schema& sc = side->GetSchema();
-    const TableStatistics& st = side->GetStats();
-    // Match EstimateSchemaRowBytes' 16-byte fixed row/hash-entry header so
-    // tiny narrow build sides do not look artificially smaller than fewer
-    // wider rows.
-    size_t bytes = 16;
-    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
-      if (i < st.Columns() && st.Column(i).AvgWidthBytes() > 0.0) {
-        bytes = SatAdd(bytes,
-                       std::max<size_t>(1, static_cast<size_t>(std::llround(
-                                               st.Column(i).AvgWidthBytes()))));
-        continue;
-      }
-      switch (sc.GetColumn(i).Type()) {
-        case ValueType::kInt64:
-        case ValueType::kDouble:
-        case ValueType::kDate:
-        case ValueType::kTime:
-          bytes = SatAdd(bytes, size_t{8});
-          break;
-        case ValueType::kTimestamp:
-        case ValueType::kDatetime:
-          bytes = SatAdd(bytes, size_t{16});
-          break;
-        case ValueType::kVarChar:
-        case ValueType::kBytes:
-        case ValueType::kInterval:
-          bytes = SatAdd(bytes, size_t{24});
-          break;
-        default:
-          bytes = SatAdd(bytes, size_t{16});
-          break;
-      }
-    }
-    return std::max<size_t>(1, bytes);
+  auto weight = [&](const Plan& side, std::optional<size_t> rows_hint) {
+    const size_t rows = rows_hint.value_or(BuildRows(side));
+    const size_t rb = plan_detail::EstimatePlanRowBytes(
+        side->GetSchema(), &side->GetStats(), /*floor_bytes=*/1);
+    return SatMul(rows, rb);
   };
-  auto weight = [&](const Plan& side) {
-    return SatMul(BuildRows(side), estimated_row_bytes(side));
-  };
-  const auto left = weight(left_src_);
-  const auto right = weight(right_src_);
+  const auto left = weight(left_src_, left_build_rows_hint_);
+  const auto right = weight(right_src_, right_build_rows_hint_);
   if (left != right) return left < right;
   // With equal projected footprints and no statistics, prefer the cheaper
   // source scan before the probe can start. Keep the usual right tie-break

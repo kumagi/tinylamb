@@ -146,6 +146,13 @@ class ProductPlan final : public PlanBase {
   void PreferSemiReduction() { semi_reduction_ = true; }
   [[nodiscard]] bool PrefersSemiReduction() const { return semi_reduction_; }
   void PreferBuildLeft() noexcept { prefer_build_left_ = true; }
+  // Supplies canonical BestPlan child cardinalities (e.g. from
+  // cardinality_oracle or ce_feedback) for BuildLeft() without marking an
+  // explicit build side.
+  void SetBuildSideRowHints(size_t left_rows, size_t right_rows) noexcept {
+    left_build_rows_hint_ = left_rows;
+    right_build_rows_hint_ = right_rows;
+  }
   [[nodiscard]] const std::optional<LookupSeek>& Lookup() const {
     return lookup_seek_;
   }
@@ -181,6 +188,8 @@ class ProductPlan final : public PlanBase {
   bool dynamic_filter_build_left_{false};
   bool semi_reduction_{false};
   bool prefer_build_left_{false};
+  std::optional<size_t> left_build_rows_hint_{};
+  std::optional<size_t> right_build_rows_hint_{};
   std::optional<LookupSeek> lookup_seek_;
   std::optional<size_t> unmatched_left_{};
   std::optional<size_t> unmatched_right_{};

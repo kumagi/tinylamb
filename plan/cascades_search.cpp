@@ -57,6 +57,7 @@
 #include "plan/index_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
@@ -2818,30 +2819,7 @@ double EstimateMemorySpillCost(OperatorCostKind kind, double rows,
 
 namespace {
 
-size_t EstimateColumnBytes(const Column& c) noexcept {
-  if (c.IsVector()) {
-    return std::max<size_t>(
-        32, (static_cast<size_t>(c.VectorDimension()) * sizeof(float)) + 16);
-  }
-  if (OneOf(c.Type(), VT::kNumeric, VT::kInterval)) {
-    return 24;
-  }
-  if (OneOf(c.Type(), VT::kTimestamp, VT::kDatetime)) {
-    return 16;
-  }
-  if (c.Type() == VT::kTime) {
-    return 8;
-  }
-  if (OneOf(c.Type(), VT::kVarChar, VT::kBytes)) {
-    return c.MaxLength() > 0 ? 24 + static_cast<size_t>(std::clamp<uint64_t>(
-                                        c.MaxLength() / 2, 16, 4096))
-                             : 64;
-  }
-  if (OneOf(c.Type(), VT::kArray, VT::kStruct)) {
-    return 128;
-  }
-  return 8;
-}
+using plan_detail::EstimateColumnBytes;
 
 double ScoreForLimitProps(double total_cost, double startup_cost,
                           double est_rows, const PP& props) noexcept {
@@ -3053,18 +3031,7 @@ bool SearchCanceledOrExpired(int64_t deadline_ns,
 }  // namespace
 
 size_t EstimateSchemaRowBytes(const Schema& schema, size_t floor_bytes) {
-  if (schema.ColumnCount() == 0) {
-    return floor_bytes;
-  }
-  size_t total = 16;
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    const size_t w = EstimateColumnBytes(schema.GetColumn(i));
-    if (total > kMaxSize - w) {
-      return kMaxSize;
-    }
-    total += w;
-  }
-  return std::max(floor_bytes, total);
+  return plan_detail::EstimatePlanRowBytes(schema, nullptr, floor_bytes);
 }
 
 size_t EffectiveEstimatedRowBytes(const RuleContext& context,
