@@ -977,7 +977,8 @@ void TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
                          const LambReduceSpec& spec,
                          const shared_ptr<OocGroupAggSink>& sink) {
   if (spec.groups.empty() || spec.stream_aggregate ||
-      stream.source == nullptr || !stream.operators.empty()) {
+      stream.source == nullptr || !stream.operators.empty() ||
+      sink->WillTryCompactMode()) {
     return;
   }
   auto* probe = Dyn<OocAdaptiveHashProbeSource>(stream.source.get());

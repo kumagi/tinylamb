@@ -5601,6 +5601,21 @@ void OocGroupAggSink::SetSurrogateDimSource(
   surrogate_active_ = false;
 }
 
+bool OocGroupAggSink::WillTryCompactMode() const noexcept {
+  if (group_keys_.empty() ||
+      group_keys_.size() > CompactState::kMaxCompactKeys) {
+    return false;
+  }
+  for (const AggregateExpression* agg : aggregates_) {
+    if (agg == nullptr) continue;
+    if (!LambAggregateTraits::Simple(*agg) ||
+        !LambAggregateTraits::CompactKind(agg->GetType())) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void OocGroupAggSink::ReleaseSurrogateState() noexcept {
   surrogate_active_ = false;
   std::vector<uint32_t>().swap(surrogate_slot_to_gid_);
@@ -8415,9 +8430,9 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     const auto& sdim = surrogate_join_ctx_->surrogate_dim;
     const bool safe_side_channel =
         surrogate_probe_src_->HasParallelWorkers() || worker_count_ == 1;
-    if (!partition_.Partitioned() && !always_spill && agg_table_->empty() &&
-        (!compact_ || compact_->Empty()) && safe_side_channel &&
-        !surrogate_join_ctx_->spilled && sdim != nullptr &&
+    if (!compact_capable_ && !partition_.Partitioned() && !always_spill &&
+        agg_table_->empty() && (!compact_ || compact_->Empty()) &&
+        safe_side_channel && !surrogate_join_ctx_->spilled && sdim != nullptr &&
         sdim->DomainSize() > 0 &&
         (sdim->dict.empty() || sdim->dict[0].Count() == group_keys_.size())) {
       const size_t dom = sdim->DomainSize();

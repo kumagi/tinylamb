@@ -2620,10 +2620,11 @@ TEST(PipelineP3aTest,
                            Column("c", ValueType::kInt64)});
       OocGroupAggSink agg(
           join_sc, {ColumnValueExp(ColumnName("j", "region"))},
-          {AggregateExpressionExp(AggregationType::kSum,
+          {AggregateExpressionExp(AggregationType::kBitOr,
                                   ColumnValueExp(ColumnName("j", "v"))),
            AggregateExpressionExp(AggregationType::kCount, Expression())},
           agg_sc, "K8Agg");
+      EXPECT_FALSE(agg.WillTryCompactMode());
       agg.SetSurrogateDimSource(jc, probe);
       EXPECT_SUCCESS(agg.Init(&ctx, 1));
 
@@ -2728,7 +2729,7 @@ TEST(PipelineP3aTest,
     ASSERT_EQ(out.size(), 2U);
     EXPECT_EQ(out[0],
               Row({Value("north"), Value(int64_t{10}), Value(int64_t{1})}));
-    EXPECT_EQ(out[1], Row({Value(), Value(int64_t{107}), Value(int64_t{2})}));
+    EXPECT_EQ(out[1], Row({Value(), Value(int64_t{103}), Value(int64_t{2})}));
   }
 
   // 3. und:ci collation folds "Alpha" and "alpha" to one surrogate ID.
@@ -2810,9 +2811,10 @@ TEST(PipelineP3aTest,
           join_sc,
           {ColumnValueExp(ColumnName("j", "ci_region")),
            ColumnValueExp(ColumnName("j", "cs_code"))},
-          {AggregateExpressionExp(AggregationType::kSum,
+          {AggregateExpressionExp(AggregationType::kBitOr,
                                   ColumnValueExp(ColumnName("j", "v")))},
           agg_sc, "CompAgg");
+      EXPECT_FALSE(agg.WillTryCompactMode());
       agg.SetSurrogateDimSource(jc, probe);
       ASSERT_SUCCESS(agg.Init(&ctx, 1));
       DataChunk batch(join_sc, 16);
@@ -2957,6 +2959,75 @@ TEST(PipelineP3aTest,
       EXPECT_FALSE(jc->surrogate_dim->has_null_pad);
       EXPECT_EQ(jc->surrogate_dim->distinct_count, 2U);
       EXPECT_EQ(jc->surrogate_dim->DomainSize(), 2U);
+    }
+    jc.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 7. Compact-capable SUM/COUNT keeps CompactState instead of activating K8.
+  {
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = fact_sc;
+    spec.right_schema = dim_sc;
+    spec.kind = JoinKind::kInner;
+    spec.surrogate_dim_spec =
+        OocHashJoinSpec::SurrogateDimSpec{.build_cols = {1},
+                                          .collations = {Collation::kNone},
+                                          .max_distinct = 65536,
+                                          .l2_budget_bytes = size_t{256} << 10,
+                                          .allow_null_pad_slot = false};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{8} << 20, size_t{64} << 10));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    {
+      OocHashBuildSink build(jc);
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      DataChunk dchunk(dim_sc, 8);
+      dchunk.Append(Row({Value(int64_t{1}), Value("east")}));
+      dchunk.Append(Row({Value(int64_t{2}), Value("west")}));
+      ASSERT_SUCCESS(build.Consume(&ctx, 0, dchunk));
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+      auto probe_src = std::make_shared<RowVectorSource>(
+          std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                           Row({Value(int64_t{2}), Value(int64_t{20})})},
+          "Fact");
+      auto probe = std::make_shared<OocAdaptiveHashProbeSource>(
+          jc, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{},
+          "Probe");
+      probe->EnableSurrogateIdEmission(true);
+      ASSERT_SUCCESS(probe->Open(&ctx));
+      const Schema join_sc(
+          "j", {Column("dk", ValueType::kInt64), Column("v", ValueType::kInt64),
+                Column("k", ValueType::kInt64),
+                Column("region", ValueType::kVarChar)});
+      const Schema agg_sc("a", {Column("region", ValueType::kVarChar),
+                                Column("s", ValueType::kInt64)});
+      OocGroupAggSink agg(
+          join_sc, {ColumnValueExp(ColumnName("j", "region"))},
+          {AggregateExpressionExp(AggregationType::kSum,
+                                  ColumnValueExp(ColumnName("j", "v")))},
+          agg_sc, "CompactSum");
+      EXPECT_TRUE(agg.WillTryCompactMode());
+      agg.SetSurrogateDimSource(jc, probe);
+      ASSERT_SUCCESS(agg.Init(&ctx, 1));
+      DataChunk batch(join_sc, 16);
+      while (true) {
+        auto has = probe->NextBatch(&ctx, &batch, 16);
+        ASSERT_TRUE(has.HasValue());
+        if (!has.Value()) break;
+        ASSERT_SUCCESS(agg.Consume(&ctx, 0, batch));
+        batch.Reset();
+      }
+      ASSERT_SUCCESS(agg.Combine(&ctx));
+      ASSERT_TRUE(agg.Finalize(&ctx).HasValue());
+      EXPECT_EQ(agg.SurrogateFastRows(), 0U);
     }
     jc.reset();
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
