@@ -3557,13 +3557,12 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
             .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
             .slice_zero_padded = true,
         };
-        static std::atomic<uint64_t> next_dict_id{1};
         cv.meta.dict = TileDictMeta{
             .values = dict_slices,
             .dict_size = static_cast<uint32_t>(entries.size()),
             .code_bytes = 1,
             .ordered = false,
-            .dict_id = next_dict_id.fetch_add(1, std::memory_order_relaxed),
+            .dict_id = NextTileDictId(),
             .gen = 1,
         };
         cols.push_back(cv);
