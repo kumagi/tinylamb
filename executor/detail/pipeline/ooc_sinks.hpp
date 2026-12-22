@@ -789,27 +789,60 @@ class OocStreamGroupAggSource final : public PipelineSource {
 class PipelineJoinHashIndex {
  public:
   static constexpr size_t kNil = ~size_t{0};
+  static constexpr uint32_t kDirectNil = UINT32_MAX;
+  static constexpr size_t kMinDirectBuildRows = 64;
+  static constexpr uint64_t kMaxDirectArraySpan = uint64_t{1} << 20;
+  static constexpr uint64_t kMaxDirectBitsetSpan = uint64_t{1} << 20;
   enum class KeyMode : uint8_t { kInt64, kBytes };
+  enum class DirectMode : uint8_t { kNone = 0, kArray, kBitset };
   struct Int64Slots {
     const size_t* heads;
     const int64_t* keys;
     size_t mask;
+  };
+  struct DirectInt64View {
+    DirectMode mode{DirectMode::kNone};
+    int64_t min_key{0};
+    uint64_t span_minus_1{0};
+    bool unique{true};
+    const uint32_t* heads{nullptr};
+    const uint64_t* bits{nullptr};
+    [[nodiscard]] bool ContainsBit(int64_t k) const noexcept {
+      const uint64_t off =
+          static_cast<uint64_t>(k) - static_cast<uint64_t>(min_key);
+      return off <= span_minus_1 &&
+             ((bits[off >> 6] >> (off & 63U)) & uint64_t{1}) != 0;
+    }
+    [[nodiscard]] uint32_t LookupHead(int64_t k) const noexcept {
+      const uint64_t off =
+          static_cast<uint64_t>(k) - static_cast<uint64_t>(min_key);
+      return off <= span_minus_1 ? heads[off] : kDirectNil;
+    }
   };
   void Init(KeyMode mode, size_t expected_entries);
   void Insert(uint64_t hash, int64_t int_key, std::string_view byte_key,
               size_t row_index);
   Status BuildInt64Parallel(const std::vector<Row>& rows, slot_t key_col,
                             size_t dop, RuntimeFilterBuilder* rf_builder,
-                            PipelineContext* ctx = nullptr);
+                            PipelineContext* ctx = nullptr,
+                            bool allow_bitset = false,
+                            bool* has_null_out = nullptr,
+                            size_t* distinct_out = nullptr,
+                            bool reverse_insert = false);
   Status BuildInt64Parallel(const TileView& tile, slot_t key_col, size_t dop,
                             RuntimeFilterBuilder* rf_builder,
-                            PipelineContext* ctx = nullptr);
+                            PipelineContext* ctx = nullptr,
+                            bool allow_bitset = false,
+                            bool* has_null_out = nullptr,
+                            size_t* distinct_out = nullptr,
+                            bool reverse_insert = false);
   [[nodiscard]] size_t Find(uint64_t hash, int64_t int_key,
                             std::string_view byte_key) const;
   [[nodiscard]] size_t ChainNext(size_t entry) const;
   [[nodiscard]] size_t RowIndex(size_t entry) const;
   [[nodiscard]] bool HasUniqueKeys() const noexcept { return unique_keys_; }
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
+  [[nodiscard]] DirectInt64View ViewDirectInt64() const noexcept;
   void PrefetchInt64(uint64_t hash) const;
   // Until the input has been inspected, keys may require the wider slice
   // layout. Variable key bytes in the arena are additional.
@@ -823,12 +856,20 @@ class PipelineJoinHashIndex {
   using Entry = LowProbe::Entry;
   template <class KeyAt>
   Status BuildIntegers(size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
-                       PipelineContext* ctx, KeyAt key_at);
+                       PipelineContext* ctx, KeyAt key_at, bool allow_bitset,
+                       bool* has_null_out, size_t* distinct_out,
+                       bool reverse_insert);
   [[nodiscard]] bool SlotKeyEquals(size_t slot, int64_t int_key,
                                    std::string_view byte_key) const;
   void Grow();
   [[nodiscard]] size_t Bucket(uint64_t, int64_t, std::string_view) const;
   KeyMode mode_{KeyMode::kBytes};
+  DirectMode direct_mode_{DirectMode::kNone};
+  int64_t direct_min_{0};
+  uint64_t direct_span_minus_1_{0};
+  uint32_t first_valid_row_{0};
+  std::vector<uint32_t> direct_heads_;
+  std::vector<uint64_t> direct_bits_;
   std::vector<size_t> slots_;
   size_t mask_{0};
   size_t occupied_slots_{0};

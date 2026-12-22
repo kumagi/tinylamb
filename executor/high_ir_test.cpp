@@ -16662,7 +16662,7 @@ TEST(HighProgramTest, AmacProbeAndInlineLinkBucketMatchExactJoinSemantics) {
   const Schema schema("t", {Column("key", ValueType::kInt64)});
   auto build_chunk = std::make_shared<DataChunk>(schema);
   for (size_t i = 0; i < kBuildRows; ++i) {
-    int64_t k = static_cast<int64_t>(i * 2);
+    int64_t k = static_cast<int64_t>(i * 20);
     if (i == 10 || i == 20 || i == 30) k = 7;
     build_chunk->Append(Row({Value(k)}));
   }

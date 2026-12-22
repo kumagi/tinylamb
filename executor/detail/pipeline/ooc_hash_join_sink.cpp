@@ -2003,6 +2003,9 @@ StatusOr<bool> TryProbeInt64Batch(
   bsel->reserve(reserve_est);
 
   const PipelineJoinHashIndex::Int64Slots slots = index.ViewInt64Slots();
+  const PipelineJoinHashIndex::DirectInt64View direct = index.ViewDirectInt64();
+  const bool use_direct =
+      direct.mode != PipelineJoinHashIndex::DirectMode::kNone;
   const TileColumnView& key_col = probe_chunk.Col(kcol);
   const uint32_t* probe_sel = probe_chunk.SelectionData();
   const bool all_null_col = IsTileColAllNull(key_col);
@@ -2043,7 +2046,7 @@ StatusOr<bool> TryProbeInt64Batch(
   const bool filter_rf = !is_anti && check_rf;
   const bool may_skip = all_null_col || col_has_nulls || probe_sel != nullptr ||
                         filter_rf || !flat_i64;
-  const bool can_batch = !all_null_col &&
+  const bool can_batch = !use_direct && !all_null_col &&
                          key_col.encoding != TileEncoding::kConst &&
                          slots.heads != nullptr && slots.keys != nullptr;
   const bool use_amac = can_batch && index.AllocatedBytes() > kAmacLlcBytes;
@@ -2098,6 +2101,14 @@ StatusOr<bool> TryProbeInt64Batch(
     if (batched) {
       return may_skip ? matches[live_cursor++] : matches[r - begin];
     }
+    if (direct.mode == PipelineJoinHashIndex::DirectMode::kBitset) {
+      return direct.ContainsBit(key_int_at(r)) ? 0 : kNil;
+    }
+    if (direct.mode == PipelineJoinHashIndex::DirectMode::kArray) {
+      const uint32_t h = direct.LookupHead(key_int_at(r));
+      return h == PipelineJoinHashIndex::kDirectNil ? kNil
+                                                    : static_cast<size_t>(h);
+    }
     const auto k = key_int_at(r);
     return index.Find(HashInt64Key(k), k, {});
   };
@@ -2107,7 +2118,8 @@ StatusOr<bool> TryProbeInt64Batch(
     size_t entry = *ccur;
     if (entry == kNil) {
 #if defined(__GNUC__) || defined(__clang__)
-      if (!batched && prefetch && r + 8 < n && !key_is_null(r + 8)) {
+      if (!batched && !use_direct && prefetch && r + 8 < n &&
+          !key_is_null(r + 8)) {
         const size_t pb =
             static_cast<size_t>(HashInt64Key(key_int_at(r + 8))) & slots.mask;
         __builtin_prefetch(&slots.heads[pb], 0, 1);
@@ -2160,7 +2172,9 @@ StatusOr<bool> TryProbeInt64Batch(
     }
     if (is_semi) {
       psel->push_back(static_cast<uint32_t>(r));
-      bsel->push_back(static_cast<uint32_t>(index.RowIndex(entry)));
+      if (direct.mode != PipelineJoinHashIndex::DirectMode::kBitset) {
+        bsel->push_back(static_cast<uint32_t>(index.RowIndex(entry)));
+      }
       *ccur = kNil;
       ++(*rcur);
       continue;
@@ -4045,7 +4059,9 @@ size_t PipelineJoinHashIndex::EstimateFixedBytes(uint64_t rows,
 }
 
 size_t PipelineJoinHashIndex::AllocatedBytes() const {
-  return (slots_.capacity() * sizeof(size_t)) +
+  return (direct_heads_.capacity() * sizeof(uint32_t)) +
+         (direct_bits_.capacity() * sizeof(uint64_t)) +
+         (slots_.capacity() * sizeof(size_t)) +
          (slot_int_keys_.capacity() * sizeof(int64_t)) +
          (slot_byte_keys_.capacity() * sizeof(LowProbe::Slice)) +
          (entries_.capacity() * sizeof(Entry)) +
@@ -4054,6 +4070,12 @@ size_t PipelineJoinHashIndex::AllocatedBytes() const {
 
 void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
   mode_ = mode;
+  direct_mode_ = DirectMode::kNone;
+  direct_min_ = 0;
+  direct_span_minus_1_ = 0;
+  first_valid_row_ = 0;
+  FreeContainer(direct_heads_);
+  FreeContainer(direct_bits_);
   // A new build can carry a smaller grant than the previous one.
   FreeContainer(arena_);
   entries_.clear();
@@ -4128,7 +4150,8 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
 
 Status PipelineJoinHashIndex::BuildInt64Parallel(
     const std::vector<Row>& rows, slot_t key_col, size_t dop,
-    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx) {
+    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx, bool allow_bitset,
+    bool* has_null_out, size_t* distinct_out, bool reverse_insert) {
   return BuildIntegers(
       rows.size(), dop, rf_builder, ctx,
       [&](size_t r) -> std::optional<int64_t> {
@@ -4136,13 +4159,16 @@ Status PipelineJoinHashIndex::BuildInt64Parallel(
         if (key_col >= row.Count() || !IsIntOrDate(row[key_col].type))
           return std::nullopt;
         return row[key_col].value.int_value;
-      });
+      },
+      allow_bitset, has_null_out, distinct_out, reverse_insert);
 }
 Status PipelineJoinHashIndex::BuildInt64Parallel(
     const TileView& tile, slot_t key_col, size_t dop,
-    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx) {
+    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx, bool allow_bitset,
+    bool* has_null_out, size_t* distinct_out, bool reverse_insert) {
   if (tile.Empty()) {
     Init(KeyMode::kInt64, 0);
+    if (distinct_out != nullptr) *distinct_out = 0;
     return Status::kSuccess;
   }
   const TileColumnView& col = tile.Col(key_col);
@@ -4163,19 +4189,161 @@ Status PipelineJoinHashIndex::BuildInt64Parallel(
         }
         return flat_ints != nullptr ? flat_ints[pr]
                                     : tile_detail::ReadIntPhysical(col, pr);
-      });
+      },
+      allow_bitset, has_null_out, distinct_out, reverse_insert);
 }
 
 template <class KeyAt>
-Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
-                                            RuntimeFilterBuilder* rf_builder,
-                                            PipelineContext* ctx,
-                                            KeyAt key_at) {
+Status PipelineJoinHashIndex::BuildIntegers(
+    size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
+    PipelineContext* ctx, KeyAt key_at, bool allow_bitset, bool* has_null_out,
+    size_t* distinct_out, bool reverse_insert) {
   RETURN_IF_FAIL(CheckOocCancel(ctx));
-  Init(KeyMode::kInt64, n);
+  if (distinct_out != nullptr) *distinct_out = 0;
   if (n == 0) {
+    Init(KeyMode::kInt64, 0);
     return Status::kSuccess;
   }
+  if (n >= kMinDirectBuildRows && n < kDirectNil) {
+    bool saw_valid = false;
+    bool saw_null = false;
+    int64_t min_k = 0;
+    int64_t max_k = 0;
+    uint32_t first_row = 0;
+    size_t non_null_count = 0;
+    for (size_t r = 0; r < n; ++r) {
+      RETURN_IF_FAIL(PollCancel(ctx, r));
+      auto key = key_at(r);
+      if (!key) {
+        saw_null = true;
+        continue;
+      }
+      const int64_t k = *key;
+      if (!saw_valid) {
+        saw_valid = true;
+        min_k = k;
+        max_k = k;
+        first_row = static_cast<uint32_t>(r);
+      } else {
+        min_k = std::min(min_k, k);
+        max_k = std::max(max_k, k);
+      }
+      ++non_null_count;
+    }
+    if (!saw_valid) {
+      Init(KeyMode::kInt64, 0);
+      if (saw_null && has_null_out != nullptr) *has_null_out = true;
+      if (saw_null && rf_builder != nullptr) rf_builder->ObserveNull();
+      return Status::kSuccess;
+    }
+    const uint64_t span_minus_1 =
+        static_cast<uint64_t>(max_k) - static_cast<uint64_t>(min_k);
+    const bool can_bitset =
+        allow_bitset && span_minus_1 < kMaxDirectBitsetSpan &&
+        non_null_count <= UINT64_MAX / 16 &&
+        (span_minus_1 + 1) <= std::max<uint64_t>(non_null_count * 16, 1024);
+    const bool can_array =
+        !can_bitset && span_minus_1 < kMaxDirectArraySpan &&
+        non_null_count <= UINT64_MAX / 4 &&
+        (span_minus_1 + 1) <= std::max<uint64_t>(non_null_count * 4, 256) &&
+        (span_minus_1 + 1) * sizeof(uint32_t) <=
+            EstimateFixedBytes(n, KeyMode::kInt64);
+    if (can_bitset || can_array) {
+      mode_ = KeyMode::kInt64;
+      mask_ = 0;
+      occupied_slots_ = 0;
+      unique_keys_ = true;
+      direct_min_ = min_k;
+      direct_span_minus_1_ = span_minus_1;
+      first_valid_row_ = first_row;
+      FreeContainer(arena_);
+      FreeContainer(entries_);
+      FreeContainer(slots_);
+      FreeContainer(slot_int_keys_);
+      FreeContainer(slot_byte_keys_);
+      FreeContainer(direct_heads_);
+      FreeContainer(direct_bits_);
+      const size_t span = static_cast<size_t>(span_minus_1 + 1);
+      if (can_bitset) {
+        direct_mode_ = DirectMode::kBitset;
+        const size_t words = (span + 63U) / 64U;
+        RETURN_IF_FAIL(
+            RunAllocSafe([&] { direct_bits_.assign(words, uint64_t{0}); }));
+        for (size_t r = 0; r < n; ++r) {
+          RETURN_IF_FAIL(PollCancel(ctx, r));
+          auto key = key_at(r);
+          if (!key) continue;
+          const uint64_t off =
+              static_cast<uint64_t>(*key) - static_cast<uint64_t>(min_k);
+          const uint64_t bit = uint64_t{1} << (off & 63U);
+          uint64_t& word = direct_bits_[static_cast<size_t>(off >> 6)];
+          if ((word & bit) == 0) {
+            word |= bit;
+            ++occupied_slots_;
+          }
+        }
+        if (rf_builder != nullptr) {
+          if (saw_null) rf_builder->ObserveNull();
+          rf_builder->Reserve(occupied_slots_);
+          for (size_t wi = 0; wi < words; ++wi) {
+            RETURN_IF_FAIL(PollCancel(ctx, wi, 1023U));
+            uint64_t w = direct_bits_[wi];
+            while (w != 0) {
+              const uint64_t off = (static_cast<uint64_t>(wi) << 6) +
+                                   static_cast<uint64_t>(std::countr_zero(w));
+              rf_builder->Observe(
+                  static_cast<int64_t>(static_cast<uint64_t>(min_k) + off));
+              w &= w - 1;
+            }
+          }
+        }
+      } else {
+        direct_mode_ = DirectMode::kArray;
+        RETURN_IF_FAIL(
+            RunAllocSafe([&] { direct_heads_.assign(span, kDirectNil); }));
+        for (size_t step = 0; step < n; ++step) {
+          RETURN_IF_FAIL(PollCancel(ctx, step));
+          const size_t r = reverse_insert ? (n - 1 - step) : step;
+          auto key = key_at(r);
+          if (!key) continue;
+          const auto off = static_cast<size_t>(static_cast<uint64_t>(*key) -
+                                               static_cast<uint64_t>(min_k));
+          const uint32_t prev = direct_heads_[off];
+          if (prev == kDirectNil) {
+            ++occupied_slots_;
+            if (!unique_keys_) {
+              entries_[r] = Entry{.row = r, .next = kNil};
+            }
+          } else {
+            if (unique_keys_) {
+              unique_keys_ = false;
+              RETURN_IF_FAIL(RunAllocSafe([&] { entries_.resize(n); }));
+              for (size_t i = 0; i < n; ++i) {
+                entries_[i] = Entry{.row = i, .next = kNil};
+              }
+            }
+            entries_[r] = Entry{.row = r, .next = static_cast<size_t>(prev)};
+          }
+          direct_heads_[off] = static_cast<uint32_t>(r);
+        }
+        if (rf_builder != nullptr) {
+          if (saw_null) rf_builder->ObserveNull();
+          rf_builder->Reserve(occupied_slots_);
+          for (size_t off = 0; off < span; ++off) {
+            RETURN_IF_FAIL(PollCancel(ctx, off, 4095U));
+            if (direct_heads_[off] != kDirectNil) {
+              rf_builder->Observe(static_cast<int64_t>(
+                  static_cast<uint64_t>(min_k) + static_cast<uint64_t>(off)));
+            }
+          }
+        }
+      }
+      if (saw_null && has_null_out != nullptr) *has_null_out = true;
+      if (distinct_out != nullptr) *distinct_out = occupied_slots_;
+      return Status::kSuccess;
+    }
+  }
+  Init(KeyMode::kInt64, n);
   const size_t cap = slots_.size();
   constexpr size_t kParts = 64;
   struct Range {
@@ -4189,10 +4357,12 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
   const size_t bytes = workers * sizeof(Writer);
   if (cap < kParts * 16 || workers <= 1 ||
       (ctx && !ctx->grant.TryConsume(bytes))) {
-    for (size_t r = 0; r < n; ++r) {
-      RETURN_IF_FAIL(PollCancel(ctx, r));
+    for (size_t step = 0; step < n; ++step) {
+      RETURN_IF_FAIL(PollCancel(ctx, step));
+      const size_t r = reverse_insert ? (n - 1 - step) : step;
       auto key = key_at(r);
       if (!key) {
+        if (has_null_out != nullptr) *has_null_out = true;
         if (rf_builder != nullptr) {
           rf_builder->ObserveNull();
         }
@@ -4204,6 +4374,7 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
         rf_builder->Observe(k);
       }
     }
+    if (distinct_out != nullptr) *distinct_out = occupied_slots_;
     return Status::kSuccess;
   }
   ScopeExit release([&] {
@@ -4326,6 +4497,8 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
       i = next;
     }
   }
+  if (base.back() != n && has_null_out != nullptr) *has_null_out = true;
+  if (distinct_out != nullptr) *distinct_out = occupied_slots_;
   if (rf_builder != nullptr) {
     if (base.back() != n) rf_builder->ObserveNull();
     rf_builder->Reserve(occupied_slots_);
@@ -4341,6 +4514,15 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
 
 size_t PipelineJoinHashIndex::Find(uint64_t hash, int64_t int_key,
                                    std::string_view byte_key) const {
+  if (direct_mode_ == DirectMode::kArray) {
+    const uint32_t h = ViewDirectInt64().LookupHead(int_key);
+    return h == kDirectNil ? kNil : static_cast<size_t>(h);
+  }
+  if (direct_mode_ == DirectMode::kBitset) {
+    return ViewDirectInt64().ContainsBit(int_key)
+               ? static_cast<size_t>(first_valid_row_)
+               : kNil;
+  }
   return slots_[Bucket(hash, int_key, byte_key)];
 }
 size_t PipelineJoinHashIndex::Bucket(uint64_t hash, int64_t int_key,
@@ -4352,10 +4534,12 @@ size_t PipelineJoinHashIndex::Bucket(uint64_t hash, int64_t int_key,
 }
 
 size_t PipelineJoinHashIndex::ChainNext(size_t entry) const {
+  if (direct_mode_ != DirectMode::kNone && unique_keys_) return kNil;
   return entries_[entry].next;
 }
 
 size_t PipelineJoinHashIndex::RowIndex(size_t entry) const {
+  if (direct_mode_ != DirectMode::kNone && unique_keys_) return entry;
   return entries_[entry].row;
 }
 
@@ -4364,7 +4548,18 @@ PipelineJoinHashIndex::Int64Slots PipelineJoinHashIndex::ViewInt64Slots()
   return {.heads = slots_.data(), .keys = slot_int_keys_.data(), .mask = mask_};
 }
 
+PipelineJoinHashIndex::DirectInt64View PipelineJoinHashIndex::ViewDirectInt64()
+    const noexcept {
+  return {.mode = direct_mode_,
+          .min_key = direct_min_,
+          .span_minus_1 = direct_span_minus_1_,
+          .unique = unique_keys_,
+          .heads = direct_heads_.data(),
+          .bits = direct_bits_.data()};
+}
+
 void PipelineJoinHashIndex::PrefetchInt64(uint64_t hash) const {
+  if (direct_mode_ != DirectMode::kNone) return;
 #if defined(__GNUC__) || defined(__clang__)
   const size_t slot = hash & mask_;
   __builtin_prefetch(&slots_[slot], 0, 1);
@@ -6418,53 +6613,21 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     const bool small_rf = spec.kind == JoinKind::kInner && !jc.any_null_safe &&
                           bn <= kSmallBuildThreshold && bcols.size() == 1;
     size_t small_distinct = 0;
+    const bool allow_bitset =
+        !jc.any_null_safe && !spec.build_left && !spec.residual_predicate &&
+        !KeepBuildUnmatched(spec) && bcols.size() == 1 &&
+        ProbeCols(spec).size() == 1 &&
+        (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti ||
+         spec.kind == JoinKind::kNullAwareAnti);
     const size_t parallel_dop = (ctx != nullptr && ctx->permitted_dop > 1)
                                     ? ParallelWorkerCount(ctx->permitted_dop)
                                     : 1;
-    if (!small_rf && bn >= 65536 && parallel_dop > 1) {
-      RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
-          btile, bcols[0], parallel_dop, collect_rf ? &rf_builder : nullptr,
-          ctx));
-    } else {
-      jc.hash_index.Init(KeyMode::kInt64, bn);
-      if (collect_rf) {
-        rf_builder.Reserve(bn);
-      }
-      const TileColumnView& kc = btile.Col(bcols[0]);
-      const uint32_t* sel = btile.SelectionData();
-      const bool all_null = IsTileColAllNull(kc);
-      const bool has_nulls = kc.HasNulls();
-      const int64_t* flat_keys = (kc.encoding == TileEncoding::kFlat &&
-                                  kc.phys_type.kind == PhysTypeKind::kI64)
-                                     ? kc.As<int64_t>()
-                                     : nullptr;
-      for (size_t i = bn; i > 0; --i) {
-        RETURN_IF_FAIL(PollCancel(ctx, bn - i, 1023U));
-        const size_t idx = i - 1;
-        const uint32_t pr =
-            sel != nullptr ? sel[idx] : static_cast<uint32_t>(idx);
-        const bool is_null = all_null || pr == kNullRowIndex ||
-                             (has_nulls && kc.IsNullPhysical(pr));
-        if (is_null) {
-          jc.build_has_null_key = true;
-          if (collect_rf) {
-            rf_builder.ObserveNull();
-          }
-          continue;
-        }
-        const int64_t kv = flat_keys != nullptr
-                               ? flat_keys[pr]
-                               : tile_detail::ReadIntPhysical(kc, pr);
-        const uint64_t h = PipelineJoinHashIndex::HashInt64(kv);
-        if (small_rf && jc.hash_index.Find(h, kv, {}) == kNil) {
-          ++small_distinct;
-        }
-        jc.hash_index.Insert(h, kv, {}, idx);
-        if (collect_rf) {
-          rf_builder.Observe(kv);
-        }
-      }
-    }
+    const bool parallel_build = !small_rf && bn >= 65536 && parallel_dop > 1;
+    RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
+        btile, bcols[0], parallel_build ? parallel_dop : 1,
+        collect_rf ? &rf_builder : nullptr, ctx, allow_bitset,
+        &jc.build_has_null_key, small_rf ? &small_distinct : nullptr,
+        /*reverse_insert=*/!parallel_build));
     jc.finalized = true;
     jc.small_build_runtime_filter = small_rf;
     jc.small_build_distinct_keys = small_distinct;
@@ -6496,9 +6659,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                                   : 1;
   if (jc.key_mode == KeyMode::kInt64 && !small_rf && !jc.any_null_safe &&
       bcols.size() == 1 && jc.build_rows.size() >= 65536 && parallel_dop > 1) {
+    const bool allow_bitset =
+        !spec.build_left && !spec.residual_predicate &&
+        !KeepBuildUnmatched(spec) && ProbeCols(spec).size() == 1 &&
+        (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti ||
+         spec.kind == JoinKind::kNullAwareAnti);
     RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
         jc.build_rows, bcols[0], parallel_dop,
-        collect_rf ? &rf_builder : nullptr, ctx));
+        collect_rf ? &rf_builder : nullptr, ctx, allow_bitset,
+        &jc.build_has_null_key));
   } else {
     if (collect_rf) {
       rf_builder.Reserve(jc.build_rows.size());
@@ -8678,11 +8847,24 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PrepareMultiplicity(
     return Status::kSuccess;
   };
   if (jc.key_mode == KeyMode::kInt64) {
-    const auto index = jc.hash_index.ViewInt64Slots();
-    RETURN_IF_FAIL(seal(
-        std::span(index.heads, index.mask + 1), kNil,
-        [&](size_t i) { return jc.hash_index.ChainNext(i); },
-        [](size_t, size_t) { return true; }));
+    const auto direct = jc.hash_index.ViewDirectInt64();
+    if (direct.mode == PipelineJoinHashIndex::DirectMode::kArray) {
+      RETURN_IF_FAIL(seal(
+          std::span(direct.heads, static_cast<size_t>(direct.span_minus_1 + 1)),
+          PipelineJoinHashIndex::kDirectNil,
+          [&](uint32_t i) {
+            const size_t next = jc.hash_index.ChainNext(i);
+            return next == kNil ? PipelineJoinHashIndex::kDirectNil
+                                : static_cast<uint32_t>(next);
+          },
+          [](uint32_t, uint32_t) { return true; }));
+    } else {
+      const auto index = jc.hash_index.ViewInt64Slots();
+      RETURN_IF_FAIL(seal(
+          std::span(index.heads, index.mask + 1), kNil,
+          [&](size_t i) { return jc.hash_index.ChainNext(i); },
+          [](size_t, size_t) { return true; }));
+    }
   } else {
     RETURN_IF_FAIL(seal(
         std::span(jc.tuple_ht_heads), kTupleNil,

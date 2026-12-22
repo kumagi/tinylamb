@@ -7007,5 +7007,131 @@ TEST(PipelineP3aTest, SharedTopKFenceScanPruningRespectsTiesAndNullOrder) {
   ASSERT_SUCCESS(reader.Abort());
 }
 
+TEST(PipelineP3aTest, DirectArrayAndBitsetJoinModesPreserveSemantics) {
+  using Index = PipelineJoinHashIndex;
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto make_tile = [&](const std::vector<Row>& rows) {
+    DataChunk chunk(schema, rows.size());
+    for (const Row& r : rows) chunk.Append(r);
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    EXPECT_SUCCESS(TileViewFromDataChunk(chunk, arena, &tile));
+    auto pin = arena.FreezeToPin();
+    EXPECT_SUCCESS(pin.GetStatus());
+    if (pin.HasValue() && pin.Value()) tile.AddPin(std::move(pin.Value()));
+    return tile;
+  };
+  auto run_join = [&](JoinKind kind, const std::vector<Row>& build_rows,
+                      const std::vector<Row>& probe_rows,
+                      Index::DirectMode expected_mode,
+                      bool expect_unique = true, bool expect_has_null = false) {
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.left_schema = spec.right_schema = schema;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build_sink(jc, "DirectBuild");
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    EXPECT_SUCCESS(build_sink.Init(&ctx, 1));
+    DataChunk bchunk(schema, build_rows.size());
+    for (const Row& r : build_rows) bchunk.Append(r);
+    EXPECT_SUCCESS(TestConsumeChunk(build_sink, &ctx, 0, bchunk));
+    EXPECT_TRUE(build_sink.Finalize(&ctx).HasValue());
+    EXPECT_EQ(jc->hash_index.ViewDirectInt64().mode, expected_mode);
+    EXPECT_EQ(jc->hash_index.HasUniqueKeys(), expect_unique);
+    EXPECT_EQ(jc->build_has_null_key, expect_has_null);
+    if (expected_mode != Index::DirectMode::kNone) {
+      EXPECT_LT(
+          jc->hash_index.AllocatedBytes(),
+          Index::EstimateFixedBytes(build_rows.size(), Index::KeyMode::kInt64));
+    }
+    DataChunk pchunk(schema, probe_rows.size());
+    for (const Row& r : probe_rows) pchunk.Append(r);
+    OocAdaptiveHashProbeSource probe(jc, MakeTestTileSource({pchunk}), {},
+                                     "DirectProbe");
+    EXPECT_SUCCESS(probe.Open(&ctx));
+    std::vector<Row> out;
+    DataChunk ch;
+    while (true) {
+      auto more = TestNextChunk(probe, &ctx, &ch, 16);
+      EXPECT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      for (size_t i = 0; i < ch.Size(); ++i) out.push_back(ch.RowAt(i));
+    }
+    return out;
+  };
+
+  std::vector<Row> uniq_build;
+  std::vector<Row> dup_build;
+  for (int64_t i = 0; i < 128; ++i) {
+    uniq_build.push_back(Row({Value(1000 + i), Value(i)}));
+    dup_build.push_back(Row({Value(i == 100 ? 1010 : 1000 + i), Value(i)}));
+  }
+  uniq_build.push_back(Row({Value(), Value(999)}));
+  const std::vector<Row> probe_rows{
+      Row({Value(int64_t{999}), Value(int64_t{1})}),
+      Row({Value(int64_t{1010}), Value(int64_t{2})}),
+      Row({Value(int64_t{1127}), Value(int64_t{3})}),
+      Row({Value(), Value(int64_t{4})}),
+  };
+
+  const auto inner_uniq = run_join(JoinKind::kInner, uniq_build, probe_rows,
+                                   Index::DirectMode::kArray, true, true);
+  const auto inner_dup = run_join(JoinKind::kInner, dup_build, probe_rows,
+                                  Index::DirectMode::kArray, false, false);
+  const auto semi_bits = run_join(JoinKind::kSemi, uniq_build, probe_rows,
+                                  Index::DirectMode::kBitset, true, true);
+  const auto anti_bits = run_join(JoinKind::kAnti, uniq_build, probe_rows,
+                                  Index::DirectMode::kBitset, true, true);
+  const auto naa_null_build =
+      run_join(JoinKind::kNullAwareAnti, uniq_build, probe_rows,
+               Index::DirectMode::kNone, true, true);
+  const auto naa_no_null =
+      run_join(JoinKind::kNullAwareAnti, dup_build, probe_rows,
+               Index::DirectMode::kNone, false, false);
+  std::vector<Row> extreme_build;
+  for (int64_t i = 0; i < 64; ++i) {
+    extreme_build.push_back(Row({Value(i), Value(i)}));
+  }
+  extreme_build[0] =
+      Row({Value(std::numeric_limits<int64_t>::min()), Value(0)});
+  extreme_build[1] =
+      Row({Value(std::numeric_limits<int64_t>::max()), Value(1)});
+  const auto extreme_out =
+      run_join(JoinKind::kInner, extreme_build,
+               {Row({Value(std::numeric_limits<int64_t>::min()), Value(7)}),
+                Row({Value(std::numeric_limits<int64_t>::max()), Value(8)})},
+               Index::DirectMode::kNone, true, false);
+
+  EXPECT_EQ(inner_uniq.size(), 2U);
+  EXPECT_EQ(inner_dup.size(), 3U);
+  EXPECT_EQ(semi_bits.size(), 2U);
+  EXPECT_EQ(anti_bits.size(), 2U);
+  EXPECT_EQ(naa_null_build.size(), 0U);
+  EXPECT_EQ(naa_no_null.size(), 1U);
+  EXPECT_EQ(naa_no_null[0][0].AsInt64(), 999);
+  EXPECT_EQ(extreme_out.size(), 2U);
+
+  TileView dup_tile = make_tile(dup_build);
+  Index dup_idx;
+  RuntimeFilterBuilder rf;
+  size_t distinct = 0;
+  bool has_null = false;
+  ASSERT_SUCCESS(dup_idx.BuildInt64Parallel(dup_tile, 0, 1, &rf, nullptr, false,
+                                            &has_null, &distinct));
+  EXPECT_EQ(dup_idx.ViewDirectInt64().mode, Index::DirectMode::kArray);
+  EXPECT_FALSE(dup_idx.HasUniqueKeys());
+  EXPECT_FALSE(has_null);
+  EXPECT_EQ(distinct, 127U);
+  size_t e = dup_idx.Find(Index::HashInt64(1010), 1010, {});
+  ASSERT_NE(e, Index::kNil);
+  EXPECT_EQ(dup_idx.RowIndex(e), 100U);
+  e = dup_idx.ChainNext(e);
+  ASSERT_NE(e, Index::kNil);
+  EXPECT_EQ(dup_idx.RowIndex(e), 10U);
+  EXPECT_EQ(dup_idx.ChainNext(e), Index::kNil);
+}
+
 }  // namespace
 }  // namespace tinylamb
