@@ -347,6 +347,16 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
     }
     p.collation = SummaryCollation(p.sort_collations);
   };
+  const auto normalize_nulls_first = [](PP& p) {
+    if (p.sort_nulls_first.size() < p.sort_ascending.size()) {
+      p.sort_nulls_first.resize(p.sort_ascending.size());
+    }
+    for (size_t i = 0; i < p.sort_ascending.size(); ++i) {
+      if (!p.sort_nulls_first[i].has_value()) {
+        p.sort_nulls_first[i] = p.sort_ascending[i];
+      }
+    }
+  };
   const auto make_soft_ord =
       [&](GroupId cg, const std::vector<Col>& cols, std::vector<bool> asc,
           std::vector<std::optional<bool>> nf, std::vector<std::string> colls,
@@ -354,107 +364,161 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
         PP p = tmpl;
         p.ordering = cols;
         p.sort_ascending = std::move(asc);
+        p.sort_nulls_first = std::move(nf);
         // Normalize SQL default NULLS ordering so `:a:?` and `:a:f` share one
         // memo key (ASC -> NULLS FIRST, DESC -> NULLS LAST).
-        if (nf.size() < p.sort_ascending.size()) {
-          nf.resize(p.sort_ascending.size());
-        }
-        for (size_t i = 0; i < p.sort_ascending.size(); ++i) {
-          if (!nf[i].has_value()) {
-            nf[i] = p.sort_ascending[i];
-          }
-        }
-        p.sort_nulls_first = std::move(nf);
+        normalize_nulls_first(p);
         p.sort_collations = std::move(colls);
         p.ordering_required = false;
         fill_coll(cg, p);
         return p;
       };
-  // True only when `cg` has a plausible zero-sort source for `lead_col` (an
-  // index/clustered order on that column, or a Sort/TopN/Agg/DerivedPlan on
-  // it). Avoids spawning redundant soft-order OptimizeGroup subproblems when
-  // no physical path can deliver the order without sorting anyway.
-  const auto group_may_deliver_order = [&](GroupId cg, const Col& lead_col) {
-    if (cg >= m.GroupCount()) {
-      return false;
+  // Returns the longest prefix length [0, cols.size()] of `cols` that a
+  // physical source in `cg` (index, clustered order, DerivedPlan, Sort/TopN,
+  // or StreamAgg grouping keys) can plausibly deliver without sorting.
+  // Prevents spawning soft-order OptimizeGroup subproblems for unreachable
+  // keys or multi-column prefixes wider than any available index.
+  const auto group_max_order_prefix = [&](GroupId cg,
+                                          const std::vector<Col>& cols) {
+    if (cg >= m.GroupCount() || cols.empty()) {
+      return size_t{0};
     }
     const Group& grp = m.Get(cg);
-    const std::string rel =
+    size_t best = 0;
+    const Col& lead_col = cols[0];
+    const std::string lead_rel =
         !lead_col.schema.empty()
             ? lead_col.schema
             : (grp.relations.size() == 1 ? grp.relations[0] : std::string{});
-    if (!rel.empty() && Has(grp.relations, rel)) {
-      if (const auto tit = ctx.tables.find(rel);
+    if (!lead_rel.empty() && Has(grp.relations, lead_rel)) {
+      if (const auto tit = ctx.tables.find(lead_rel);
           tit != ctx.tables.end() && tit->second != nullptr) {
         const Table& tbl = *tit->second;
         const Schema& tsc = tbl.GetSchema();
-        for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+        for (size_t i = 0; i < tbl.IndexCount() && best < cols.size(); ++i) {
           const Index& idx = tbl.GetIndex(i);
-          if (!idx.sc_.key_.empty()) {
-            const slot_t slot = idx.sc_.key_[0];
-            if (slot < tsc.ColumnCount() &&
-                IdentifierEquals(tsc.GetColumn(slot).Name().name,
+          size_t matched = 0;
+          const size_t limit = std::min(idx.sc_.key_.size(), cols.size());
+          for (size_t k = 0; k < limit; ++k) {
+            const slot_t slot = idx.sc_.key_[k];
+            const Col& kc = cols[k];
+            const bool rel_ok = kc.schema.empty()
+                                    ? (grp.relations.size() == 1)
+                                    : IdentifierEquals(kc.schema, lead_rel);
+            if (!rel_ok || slot >= tsc.ColumnCount() ||
+                !IdentifierEquals(tsc.GetColumn(slot).Name().name, kc.name)) {
+              break;
+            }
+            ++matched;
+          }
+          best = std::max(best, matched);
+        }
+        if (best == 0) {
+          if (const auto sit = ctx.statistics.find(lead_rel);
+              sit != ctx.statistics.end() && sit->second != nullptr) {
+            const slot_t cslot = ClusteredOrderColumn(tbl, *sit->second);
+            if (cslot != kNoClusteredColumn && cslot < tsc.ColumnCount() &&
+                IdentifierEquals(tsc.GetColumn(cslot).Name().name,
                                  lead_col.name)) {
-              return true;
+              best = 1;
             }
           }
         }
-        if (const auto sit = ctx.statistics.find(rel);
-            sit != ctx.statistics.end() && sit->second != nullptr) {
-          const slot_t cslot = ClusteredOrderColumn(tbl, *sit->second);
-          if (cslot != kNoClusteredColumn && cslot < tsc.ColumnCount() &&
-              IdentifierEquals(tsc.GetColumn(cslot).Name().name,
-                               lead_col.name)) {
-            return true;
+      }
+    }
+    if (best < cols.size()) {
+      for (const LE& ge : grp.expressions) {
+        if (ge.operation == LO::kDerivedPlan && ge.derived_plan != nullptr) {
+          size_t matched = 0;
+          for (size_t k = 1; k <= cols.size(); ++k) {
+            std::vector<Expr> pfx;
+            pfx.reserve(k);
+            for (size_t j = 0; j < k; ++j) {
+              pfx.push_back(ColumnValueExp(cols[j]));
+            }
+            if (ge.derived_plan->IsOrderedBy(pfx, std::vector<bool>(k, true)) ||
+                ge.derived_plan->IsOrderedBy(pfx,
+                                             std::vector<bool>(k, false))) {
+              matched = k;
+            } else {
+              break;
+            }
           }
-        }
-      }
-    }
-    for (const LE& ge : grp.expressions) {
-      if (ge.operation == LO::kDerivedPlan && ge.derived_plan != nullptr) {
-        if (ge.derived_plan->IsOrderedBy({ColumnValueExp(lead_col)}, {true}) ||
-            ge.derived_plan->IsOrderedBy({ColumnValueExp(lead_col)}, {false})) {
-          return true;
-        }
-      } else if (OneOf(ge.operation, LO::kSort, LO::kTopN) &&
-                 !ge.target_list.empty() &&
-                 IsCol(ge.target_list[0].expression) &&
-                 IdentifierEquals(ColOf(ge.target_list[0].expression).name,
-                                  lead_col.name)) {
-        return true;
-      } else if (ge.operation == LO::kAggregation) {
-        const auto& ak =
-            ge.grouping_sets.empty() ? ge.partition_by : ge.grouping_sets;
-        if (rg::any_of(ak, [&](const Expr& ke) {
+          best = std::max(best, matched);
+        } else if (OneOf(ge.operation, LO::kSort, LO::kTopN)) {
+          size_t matched = 0;
+          const size_t limit = std::min(ge.target_list.size(), cols.size());
+          for (size_t k = 0; k < limit; ++k) {
+            const Expr& tk = ge.target_list[k].expression;
+            if (!IsCol(tk) || !IdentifierEquals(ColOf(tk).name, cols[k].name)) {
+              break;
+            }
+            ++matched;
+          }
+          best = std::max(best, matched);
+        } else if (ge.operation == LO::kAggregation) {
+          const auto& ak =
+              ge.grouping_sets.empty() ? ge.partition_by : ge.grouping_sets;
+          size_t matched = 0;
+          for (size_t k = 0; k < cols.size(); ++k) {
+            const bool found = rg::any_of(ak, [&](const Expr& ke) {
               return IsCol(ke) &&
-                     IdentifierEquals(ColOf(ke).name, lead_col.name);
-            })) {
-          return true;
+                     IdentifierEquals(ColOf(ke).name, cols[k].name);
+            });
+            if (!found) {
+              break;
+            }
+            ++matched;
+          }
+          best = std::max(best, matched);
+        }
+        if (best == cols.size()) {
+          break;
         }
       }
     }
-    return false;
+    return best;
+  };
+  const auto group_may_deliver_order = [&](GroupId cg, const Col& lead_col) {
+    return group_max_order_prefix(cg, {lead_col}) > 0;
   };
   const bool is_topn1 = e.operation == LO::kTopN && base.size() == 1;
   if (is_topn1 && !base[0].ordering.empty()) {
+    normalize_nulls_first(base[0]);
     fill_coll(e.children[0], base[0]);
   }
-  std::vector<std::vector<PP>> sets{base};
+  std::vector<std::vector<PP>> sets;
   const auto add_cand = [&](std::vector<PP> cand) {
     if (sets.size() < kMaxOrderCands && !Has(sets, cand)) {
       sets.push_back(std::move(cand));
     }
   };
-  if (is_topn1) {
+  if (is_topn1 && !base[0].ordering.empty() && !base[0].ordering_required) {
     // Always offer unordered input so TopN compares OocTopNSink heap against
-    // an ordered child (e.g. IndexScan + Limit).
+    // an ordered child (e.g. IndexScan + Limit), and only spawn the longest
+    // prefix that the child can plausibly deliver without sorting.
     PP unord = base[0];
     ClearOrdering(unord);
     add_cand({std::move(unord)});
-    for (size_t pfx = base[0].ordering.size(); pfx > 1;) {
+    const size_t max_pfx =
+        group_max_order_prefix(e.children[0], base[0].ordering);
+    if (max_pfx > 0) {
       auto part = base;
-      TrimOrderProps(part[0], --pfx);
+      if (max_pfx < part[0].ordering.size()) {
+        TrimOrderProps(part[0], max_pfx);
+      }
       add_cand(std::move(part));
+    }
+  } else {
+    sets.push_back(base);
+    if (is_topn1 && !base[0].ordering.empty()) {
+      const size_t max_pfx =
+          group_max_order_prefix(e.children[0], base[0].ordering);
+      if (max_pfx > 0 && max_pfx < base[0].ordering.size()) {
+        auto part = base;
+        TrimOrderProps(part[0], max_pfx);
+        add_cand(std::move(part));
+      }
     }
   }
   if (e.children.size() == 1 &&
@@ -482,40 +546,49 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
       auto asc = is_sort ? e.sort_ascending : std::vector<bool>(n, true);
       auto nf = is_sort ? e.sort_nulls_first
                         : std::vector<std::optional<bool>>(n, true);
-      PP full = make_soft_ord(e.children[0], cols, asc, nf, colls, base[0]);
-      add_cand({full});
-      if (is_sort && cols.size() >= 2) {
-        // Strict non-empty prefixes enable IncrementalSort over indexed inputs.
-        for (size_t pfx = cols.size() - 1; pfx >= 1; --pfx) {
-          PP part = full;
-          TrimOrderProps(part, pfx);
-          add_cand({std::move(part)});
-        }
-      } else if (!is_sort && !props.ordering.empty() && cols.size() >= 2) {
-        // StreamAgg may group in parent-required key permutation if it covers
-        // the exact same group-key set.
-        std::vector<Col> perm;
-        std::vector<std::string> pcolls;
-        for (const Col& req_c : props.ordering) {
-          const auto it = rg::find(cols, req_c);
-          if (it == cols.end()) {
-            perm.clear();
-            break;
+      const size_t max_pfx = group_max_order_prefix(e.children[0], cols);
+      if (is_sort) {
+        if (max_pfx > 0) {
+          PP ord = make_soft_ord(e.children[0], cols, asc, nf, colls, base[0]);
+          if (max_pfx < cols.size()) {
+            TrimOrderProps(ord, max_pfx);
           }
-          perm.push_back(*it);
-          pcolls.push_back(colls[static_cast<size_t>(it - cols.begin())]);
+          add_cand({std::move(ord)});
         }
-        if (perm.size() == cols.size()) {
-          add_cand({make_soft_ord(
-              e.children[0], std::move(perm),
-              std::vector<bool>(cols.size(), true),
-              std::vector<std::optional<bool>>(cols.size(), true),
-              std::move(pcolls), base[0])});
+      } else {
+        if (max_pfx == cols.size()) {
+          add_cand(
+              {make_soft_ord(e.children[0], cols, asc, nf, colls, base[0])});
+        }
+        if (!props.ordering.empty() && cols.size() >= 2) {
+          // StreamAgg may group in parent-required key permutation if it covers
+          // the exact same group-key set.
+          std::vector<Col> perm;
+          std::vector<std::string> pcolls;
+          for (const Col& req_c : props.ordering) {
+            const auto it = rg::find(cols, req_c);
+            if (it == cols.end()) {
+              perm.clear();
+              break;
+            }
+            perm.push_back(*it);
+            pcolls.push_back(colls[static_cast<size_t>(it - cols.begin())]);
+          }
+          if (perm.size() == cols.size() &&
+              group_max_order_prefix(e.children[0], perm) == perm.size()) {
+            add_cand({make_soft_ord(
+                e.children[0], std::move(perm),
+                std::vector<bool>(cols.size(), true),
+                std::vector<std::optional<bool>>(cols.size(), true),
+                std::move(pcolls), base[0])});
+          }
         }
       }
     }
   } else if (e.children.size() == 1 && e.operation == LO::kDistinct) {
-    if (!props.ordering.empty()) {
+    if (!props.ordering.empty() &&
+        group_max_order_prefix(e.children[0], props.ordering) ==
+            props.ordering.size()) {
       add_cand({make_soft_ord(e.children[0], props.ordering,
                               props.sort_ascending, props.sort_nulls_first,
                               props.sort_collations, base[0])});
@@ -532,7 +605,8 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
         dcolls.emplace_back(
             CollationName(CollationOfExpression(ne.expression)));
       }
-      if (!dcols.empty()) {
+      if (!dcols.empty() &&
+          group_max_order_prefix(e.children[0], dcols) == dcols.size()) {
         add_cand({make_soft_ord(
             e.children[0], dcols, std::vector<bool>(dcols.size(), true),
             std::vector<std::optional<bool>>(dcols.size(), true), dcolls,
@@ -577,7 +651,8 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
         wnf.push_back(term.nulls_first);
         wcolls.emplace_back(CollationName(kc));
       }
-      if (!wcols.empty()) {
+      if (!wcols.empty() &&
+          group_max_order_prefix(e.children[0], wcols) == wcols.size()) {
         add_cand(
             {make_soft_ord(e.children[0], std::move(wcols), std::move(wasc),
                            std::move(wnf), std::move(wcolls), base[0])});
