@@ -31,6 +31,7 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/lamb_value.hpp"
+#include "executor/detail/r4b_gate.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/jit_batch.hpp"
@@ -62,6 +63,8 @@ struct Scope;
 struct PipelineExecutionMetrics {
   double legacy_source_ms{0.0};
   double grant_wait_ms{0.0};
+  double jit_compile_ms{0.0};
+  uint64_t jit_compiles{0};
   size_t granted_bytes{0};
   size_t operator_budget_bytes{0};
   // Actual worker count used by blocking stages (not permitted_dop).
@@ -183,7 +186,12 @@ class PipelineContext {
       lamb_agg_jit_attempts{}, lamb_agg_fused_batches{},
       lamb_group_jit_batches{};
   std::atomic<uint64_t> legacy_source_ns{0};
+  std::atomic<uint64_t> jit_compile_ns{0};
+  std::atomic<uint64_t> jit_compiles{0};
   std::atomic<uint64_t> subquery_cache_hits{0};
+  [[nodiscard]] JitCompileSink JitSink() noexcept {
+    return {&jit_compile_ns, &jit_compiles};
+  }
   // Optional subquery/CTE executor injected by upper layers (e.g. SqlEngine).
   SubqueryExecuteFn subquery_executor;
   // Only valid during the owning graph's execution.

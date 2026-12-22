@@ -335,6 +335,9 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
       static_cast<double>(legacy_source_ns.load(std::memory_order_relaxed)) /
       1e6;
   m.grant_wait_ms = static_cast<double>(grant.WaitNs()) / 1e6;
+  m.jit_compile_ms =
+      static_cast<double>(jit_compile_ns.load(std::memory_order_relaxed)) / 1e6;
+  m.jit_compiles = jit_compiles.load(std::memory_order_relaxed);
   m.granted_bytes = grant.GrantedBytes();
   m.operator_budget_bytes = OperatorBudgetBytes();
   m.native_stages = native_stages;
@@ -3264,7 +3267,9 @@ std::string PipelineExecutor::ExplainPipeline() const {
       << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
       << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
       << " interpreted_stages=" << m.interpreted_stages
-      << " legacy_source_ms=" << m.legacy_source_ms;
+      << " legacy_source_ms=" << m.legacy_source_ms
+      << " jit_compiles=" << m.jit_compiles
+      << " jit_compile_ms=" << m.jit_compile_ms;
   ExplainCompaction(oss, m.ooc);
   ExplainStageMovement(oss);
   return oss.str();
@@ -3363,7 +3368,9 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
          << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
          << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
          << " interpreted_stages=" << m.interpreted_stages
-         << " legacy_source_ms=" << m.legacy_source_ms;
+         << " legacy_source_ms=" << m.legacy_source_ms
+         << " jit_compiles=" << m.jit_compiles
+         << " jit_compile_ms=" << m.jit_compile_ms;
   ExplainCompaction(output, m.ooc);
   ExplainStageMovement(output);
   if (m.subquery_cache_hits > 0) {
