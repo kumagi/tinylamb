@@ -2294,7 +2294,6 @@ TEST(PipelineP3bTest, PipelineCallSharedScalarExtendedTypesAndByteCap) {
         done = false;
         return Status::kSuccess;
       }
-      [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
       StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
                               size_t) override {
         if (done) return false;
@@ -2368,7 +2367,6 @@ TEST(PipelineP3bTest, PipelineCallSharedScalarExtendedTypesAndByteCap) {
         const override {
       return std::make_unique<ParallelSubqueryOp>(stmt, in_schema);
     }
-    [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
     Status ProcessTile(PipelineContext*, const TileView& input,
                        TileArena& arena, TileView* output, bool*) override {
       output->Reset();
@@ -2397,7 +2395,6 @@ TEST(PipelineP3bTest, PipelineCallSharedScalarExtendedTypesAndByteCap) {
     [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
       return true;
     }
-    [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
     Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
     Status ConsumeTile(PipelineContext*, size_t,
                        const TileView& input) override {
@@ -2430,7 +2427,6 @@ TEST(PipelineP3bTest, PipelineCallSharedScalarExtendedTypesAndByteCap) {
     Status OpenParallel(PipelineContext*, size_t) override {
       return Status::kSuccess;
     }
-    [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
     StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
                             size_t) override {
       return false;
@@ -2542,7 +2538,6 @@ TEST(PipelineP3bTest, PipelineCallExecuteCallEarlyStopAndGrantLimit) {
       idx = 0;
       return Status::kSuccess;
     }
-    [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
     StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
                             size_t) override {
       if (idx >= batches.size()) return false;

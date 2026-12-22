@@ -5424,8 +5424,6 @@ class WindowBufferedSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
-
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     out->Reset();
@@ -5543,21 +5541,18 @@ class WindowBufferedSource final : public PipelineSource {
 class WindowPassthroughSpillSource final : public PipelineSource {
  public:
   WindowPassthroughSpillSource(
-      Schema output_schema, std::unique_ptr<SpillableStore> store,
+      std::unique_ptr<SpillableStore> store,
       std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard,
       size_t num_outputs = 0,
       std::shared_ptr<std::atomic<bool>> runtime_spilled = nullptr,
       std::shared_ptr<std::atomic<uint64_t>> runtime_partitions = nullptr,
       std::shared_ptr<std::atomic<size_t>> runtime_peak_resident_rows = nullptr)
-      : output_schema_(std::move(output_schema)),
-        store_(std::move(store)),
+      : store_(std::move(store)),
         guard_(std::move(guard)),
         num_outputs_(num_outputs),
         runtime_spilled_(std::move(runtime_spilled)),
         runtime_partitions_(std::move(runtime_partitions)),
         runtime_peak_resident_rows_(std::move(runtime_peak_resident_rows)) {}
-
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
 
   Status Open(PipelineContext* /*ctx*/) override {
     pending_.Reset();
@@ -5661,7 +5656,6 @@ class WindowPassthroughSpillSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return "Window"; }
 
  private:
-  Schema output_schema_;
   std::unique_ptr<SpillableStore> store_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   size_t num_outputs_{0};
@@ -5847,8 +5841,6 @@ class OocWindowStreamSource final : public PipelineSource {
   OocWindowStreamSource(OocWindowStreamSource&&) = delete;
   OocWindowStreamSource& operator=(OocWindowStreamSource&&) = delete;
   ~OocWindowStreamSource() override { CleanupActiveSkew(); }
-
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
 
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
@@ -6078,8 +6070,6 @@ class WindowRestoredOrderSource final : public PipelineSource {
         runtime_spilled_(std::move(runtime_spilled)),
         runtime_partitions_(std::move(runtime_partitions)),
         runtime_peak_resident_rows_(std::move(runtime_peak_resident_rows)) {}
-
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
 
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
@@ -9690,9 +9680,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
       runtime_spilled_->store(true, std::memory_order_relaxed);
     }
     return std::make_shared<WindowPassthroughSpillSource>(
-        output_schema_, std::move(streamed_output_store_),
-        std::move(consumer_guard_), outputs_.size(), runtime_spilled_,
-        runtime_partitions_, runtime_peak_resident_rows_);
+        std::move(streamed_output_store_), std::move(consumer_guard_),
+        outputs_.size(), runtime_spilled_, runtime_partitions_,
+        runtime_peak_resident_rows_);
   }
 
   // Fast in-memory path when all input stayed well within B_op / 2.
@@ -9739,8 +9729,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
       runtime_spilled_->store(true, std::memory_order_relaxed);
     }
     return std::make_shared<WindowPassthroughSpillSource>(
-        output_schema_, std::move(passthrough_store_),
-        std::move(consumer_guard_));
+        std::move(passthrough_store_), std::move(consumer_guard_));
   }
 
   // OOC streaming multi-pass window execution.

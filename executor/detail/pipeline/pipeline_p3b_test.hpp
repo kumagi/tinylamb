@@ -12,6 +12,8 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/data_chunk.hpp"
+#include "expression/tile_view.hpp"
 #include "expression/window_function_expression.hpp"
 
 namespace tinylamb::pipeline_p3b_test {
@@ -271,11 +273,8 @@ inline StatusOr<bool> TestPullStreamChunk(
   return true;
 }
 
-inline std::shared_ptr<TileVectorSource> MakeTestTileSource(
-    const std::vector<DataChunk>& chunks, std::string label = "TileVector",
-    std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
-    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache =
-        std::nullopt) {
+inline std::vector<TileView> MakeTestTiles(
+    const std::vector<DataChunk>& chunks) {
   std::vector<TileView> tiles;
   tiles.reserve(chunks.size());
   for (const DataChunk& c : chunks) {
@@ -287,9 +286,72 @@ inline std::shared_ptr<TileVectorSource> MakeTestTileSource(
     if (pin.Value()) tile.AddPin(pin.MoveValue());
     tiles.push_back(std::move(tile));
   }
-  return std::make_shared<TileVectorSource>(std::move(tiles), std::move(label),
-                                            std::move(guard),
+  return tiles;
+}
+
+inline std::shared_ptr<TileVectorSource> MakeTestTileSource(
+    const std::vector<DataChunk>& chunks, std::string label = "TileVector",
+    std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache =
+        std::nullopt) {
+  return std::make_shared<TileVectorSource>(MakeTestTiles(chunks),
+                                            std::move(label), std::move(guard),
                                             std::move(grant_cache));
+}
+
+struct TestTileBindPool {
+  TileArena arena{nullptr, TileArenaBilling::kExternallyAccounted};
+  std::vector<TileView> tiles;
+  bool Bind(const DataChunk& input, const LambProjectionStage::Item& stage,
+            std::vector<LambScalar::Input>& views,
+            std::vector<LambScalar::DecimalInput>* decimals = nullptr) {
+    TileView tile;
+    if (!TileViewFromDataChunk(input, arena, &tile).ok()) return false;
+    tiles.push_back(std::move(tile));
+    return BindStageInputs(tiles.back(), stage, views, decimals);
+  }
+};
+
+inline StatusOr<bool> TestSelectStageRows(
+    PipelineContext* ctx, const DataChunk& input, const Schema& schema,
+    const LambProjectionStage::Bound& filter, LambSelectionKernel& binding,
+    size_t threshold, std::vector<uint32_t>& rows, bool require_names = true,
+    const StageProgram* stage_program = nullptr) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(input, arena, &tile));
+  if (require_names && !input.HasNamedLayout(schema)) {
+    return SelectStageRows(ctx, tile, schema, filter, binding, SIZE_MAX, rows,
+                           stage_program);
+  }
+  return SelectStageRows(ctx, tile, schema, filter, binding, threshold, rows,
+                         stage_program);
+}
+
+inline Status TestInterpretNumericRoots(
+    const DataChunk& input, const LambProjectionStage::Bound& dag,
+    std::span<const LambScalar::Output> results,
+    LambStageArena* arena = nullptr) {
+  TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(input, tile_arena, &tile));
+  return InterpretNumericRoots(tile, dag, results, arena);
+}
+
+inline StatusOr<ColumnVector> TestEvalBound(
+    const LambProjectionStage::Bound& bound, const DataChunk& input,
+    const Schema& schema, bool* attempted, bool require_names = true,
+    const JitInt64Kernels* override_kernel = nullptr,
+    JitCompileSink jit_sink = {}) {
+  TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(input, tile_arena, &tile));
+  if (require_names && !input.HasNamedLayout(schema)) {
+    LambProjectionStage::Bound interp{bound.stage, bound.literals,
+                                      std::nullopt};
+    return interp.Evaluate(tile, schema, attempted, nullptr, {});
+  }
+  return bound.Evaluate(tile, schema, attempted, override_kernel, jit_sink);
 }
 
 }  // namespace tinylamb::pipeline_tile_test

@@ -56,7 +56,6 @@ class SqlSource final : public PipelineSource {
       : engine_(std::move(engine)),
         result_(std::move(result)),
         map_us_(map_us) {}
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     out->Reset();
@@ -97,7 +96,6 @@ Stream Read(const Input& input) {
 class ExchangeSink final : public PipelineSink {
  public:
   explicit ExchangeSink(BatchConsumer emit) : emit_(std::move(emit)) {}
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
   Status ConsumeTile(PipelineContext* ctx, size_t,
                      const TileView& batch) override {

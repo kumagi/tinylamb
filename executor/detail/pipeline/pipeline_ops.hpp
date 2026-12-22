@@ -42,7 +42,6 @@ class SharedTopKFence;
 
 class EmptyPipelineSource final : public PipelineSource {
  public:
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& /*arena*/,
                           TileView* out, size_t /*max_rows*/) override {
     out->Reset();
@@ -64,7 +63,6 @@ class TileVectorSource final : public PipelineSource {
       std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache =
           std::nullopt);
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
@@ -106,54 +104,6 @@ class TileVectorSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
-class ChunkVectorSource final : public PipelineSource {
- public:
-  explicit ChunkVectorSource(
-      std::vector<DataChunk> chunks, std::string label = "ChunkVector",
-      std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
-      std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache =
-          std::nullopt);
-
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
-  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
-    return true;
-  }
-  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
-  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows) override;
-  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
-      const noexcept override {
-    return total_rows_;
-  }
-  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
-      PipelineContext* /*ctx*/) override {
-    return total_rows_ == 0 ? size_t{1} : std::max<size_t>(1, chunks_.size());
-  }
-  [[nodiscard]] std::string Describe() const override { return label_; }
-
- private:
-  struct alignas(64) WorkerCursor {
-    size_t next_chunk{0};
-    size_t chunk_idx{std::numeric_limits<size_t>::max()};
-    size_t row_in_chunk{0};
-    bool finished{false};
-  };
-
-  void ReleaseResources();
-
-  std::vector<DataChunk> chunks_;
-  uint64_t total_rows_{0};
-  size_t idx_{0};
-  size_t row_in_chunk_{0};
-  size_t parallel_worker_count_{1};
-  std::atomic<size_t> finished_workers_{0};
-  std::vector<WorkerCursor> worker_cursors_;
-  std::string label_;
-  std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
-  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
-};
-
 class RowVectorSource final : public PipelineSource {
  public:
   explicit RowVectorSource(
@@ -166,7 +116,6 @@ class RowVectorSource final : public PipelineSource {
         guard_(std::move(guard)),
         grant_cache_(std::move(grant_cache)) {}
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
@@ -237,7 +186,6 @@ class TupleCollectionSource final : public PipelineSource {
     return Status::kSuccess;
   }
   Status Reset(PipelineContext* ctx) override { return Open(ctx); }
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
@@ -296,13 +244,6 @@ struct LambSelectionKernel {
 };
 
 // Success returns whether LLVM ran. Both modes produce logical positions.
-StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
-                               const Schema& schema,
-                               const LambProjectionStage::Bound& filter,
-                               LambSelectionKernel& binding, size_t threshold,
-                               std::vector<uint32_t>& rows,
-                               bool require_names = true,
-                               const StageProgram* stage_program = nullptr);
 StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                                const Schema& schema,
                                const LambProjectionStage::Bound& filter,
@@ -325,7 +266,6 @@ class ParallelTableScanSource final : public PipelineSource {
   ParallelTableScanSource(ParallelTableScanSource&&) = delete;
   ParallelTableScanSource& operator=(ParallelTableScanSource&&) = delete;
   ~ParallelTableScanSource() override = default;
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> PrepareMultiplicity(PipelineContext*) override;
   StatusOr<bool> PullTile(PipelineContext* ctx, std::optional<size_t> worker,
                           TileArena& arena, TileView* out, size_t limit,
@@ -628,7 +568,6 @@ class SpillableStoreSource final : public PipelineSource {
                                 std::string label = "SpillableStore")
       : store_(std::move(store)), label_(std::move(label)) {}
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
@@ -651,10 +590,6 @@ class SpillableStoreSource final : public PipelineSource {
 // When `decimals` is null, packed kDec64/kDec128 columns are rejected so a
 // caller running a default all-kNone kernel cannot misread packed storage.
 // Rolls back appended entries on failure.
-bool BindStageInputs(const DataChunk& input,
-                     const LambProjectionStage::Item& stage,
-                     std::vector<LambScalar::Input>& views,
-                     std::vector<LambScalar::DecimalInput>* decimals = nullptr);
 bool BindStageInputs(const TileView& input,
                      const LambProjectionStage::Item& stage,
                      std::vector<LambScalar::Input>& views,
@@ -662,10 +597,6 @@ bool BindStageInputs(const TileView& input,
 // The caller binds the merged numeric inputs and reserves one Value per
 // definition. NUMERIC roots borrow the caller's arena until consumption.
 // Outputs remain private until the entire chunk succeeds.
-Status InterpretNumericRoots(const DataChunk& input,
-                             const LambProjectionStage::Bound& dag,
-                             std::span<const LambScalar::Output> results,
-                             LambStageArena* arena = nullptr);
 Status InterpretNumericRoots(const TileView& input,
                              const LambProjectionStage::Bound& dag,
                              std::span<const LambScalar::Output> results,
@@ -700,7 +631,6 @@ class FilterOp final : public PipelineOperator {
            std::optional<Estimate> estimate = std::nullopt);
   ~FilterOp() override;
   void ReleaseScratch() noexcept override;
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] size_t DirectJitBatches() const {
     return compiled_->direct_batches.load(std::memory_order_relaxed);
   }
@@ -795,7 +725,6 @@ class FilterOp final : public PipelineOperator {
 class ProjectOp final : public PipelineOperator {
  public:
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
-            std::span<const uint8_t> last_use = {},
             std::shared_ptr<const LambProjectionStage> stage = {});
   ~ProjectOp() override;
   Status Open(PipelineContext* ctx) override;
@@ -804,7 +733,6 @@ class ProjectOp final : public PipelineOperator {
     return compiled_->is_direct;
   }
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status ProcessTile(PipelineContext* ctx, const TileView& input,
                      TileArena& arena, TileView* output,
                      bool* exhausted) override;
@@ -919,7 +847,6 @@ class RenameOp final : public PipelineOperator {
   RenameOp(std::string physical, std::string relation)
       : physical_(std::move(physical)), relation_(std::move(relation)) {}
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status ProcessTile(PipelineContext* /*ctx*/, const TileView& input,
                      TileArena& /*arena*/, TileView* output,
                      bool* /*exhausted*/) override {
@@ -957,7 +884,6 @@ class LimitOp final : public PipelineOperator {
   LimitOp(size_t limit, size_t offset = 0, bool has_limit = true)
       : limit_(limit), offset_(offset), has_limit_(has_limit) {}
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
   Status ProcessTile(PipelineContext* ctx, const TileView& input,
                      TileArena& arena, TileView* output,
@@ -997,7 +923,6 @@ class AdjacentDistinctOp final : public PipelineOperator {
  public:
   AdjacentDistinctOp() = default;
   explicit AdjacentDistinctOp(const std::vector<slot_t>& keys) : keys_(keys) {}
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
   Status ProcessTile(PipelineContext* ctx, const TileView& input,
                      TileArena& arena, TileView* output,

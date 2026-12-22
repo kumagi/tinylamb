@@ -33,7 +33,6 @@
 #include "executor/detail/lamb_value.hpp"
 #include "executor/detail/r4b_gate.hpp"
 #include "executor/executor_base.hpp"
-#include "expression/data_chunk.hpp"
 #include "expression/jit_batch.hpp"
 #include "expression/tile_view.hpp"
 #include "type/collation.hpp"
@@ -239,20 +238,12 @@ class PipelineSource {
     return StatusError(StatusCode::kNotImplemented,
                        "PipelineSource does not support Reset");
   }
-  // Temporary migration tag (removed in C9 with the legacy DataChunk virtuals).
-  [[nodiscard]] virtual bool IsTileNative() const noexcept { return false; }
-
   // Positive max_rows: false signals EOF. Zero-row call: false is not EOF.
   // Output buffers live in `arena` (valid until its next Reset/Rewind/Release)
   // or are retained by `BufferPin`s attached to `*out`.
   [[nodiscard]] virtual StatusOr<bool> NextTile(
       PipelineContext* ctx, TileArena& arena, TileView* out,
-      size_t max_rows = kDefaultVectorSize);
-  // Temporary legacy DataChunk entry point (bridged in tile_view_adapter.cpp;
-  // removed in C9 once all subclasses and callers migrate to NextTile).
-  [[nodiscard]] virtual StatusOr<bool> NextBatch(
-      PipelineContext* ctx, DataChunk* out,
-      size_t max_rows = kDefaultVectorSize);
+      size_t max_rows = kDefaultVectorSize) = 0;
 
   // Called during lowering, before Open. On acceptance all output batches,
   // including spill replay, expose exactly these input slots in this order.
@@ -294,11 +285,10 @@ class PipelineSource {
     return Open(ctx);
   }
   [[nodiscard]] virtual StatusOr<bool> NextTileParallel(
-      PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
-      size_t max_rows = kDefaultVectorSize);
-  [[nodiscard]] virtual StatusOr<bool> NextBatchParallel(
-      PipelineContext* ctx, size_t worker_id, DataChunk* out,
-      size_t max_rows = kDefaultVectorSize);
+      PipelineContext* ctx, size_t /*worker_id*/, TileArena& arena,
+      TileView* out, size_t max_rows = kDefaultVectorSize) {
+    return NextTile(ctx, arena, out, max_rows);
+  }
   // Called once after Open and before dispatching any workers. A source
   // can decline without allocating auxiliary state for ordinary readers.
   virtual StatusOr<bool> PrepareMultiplicity(PipelineContext*) { return false; }
@@ -306,11 +296,10 @@ class PipelineSource {
                                                 std::optional<size_t> worker,
                                                 TileArena& arena, TileView* out,
                                                 size_t limit,
-                                                PipelineWeights* weights);
-  [[nodiscard]] virtual StatusOr<bool> PullBatch(PipelineContext* ctx,
-                                                 std::optional<size_t> worker,
-                                                 DataChunk* out, size_t limit,
-                                                 PipelineWeights* weights);
+                                                PipelineWeights* /*weights*/) {
+    return worker ? NextTileParallel(ctx, *worker, arena, out, limit)
+                  : NextTile(ctx, arena, out, limit);
+  }
   [[nodiscard]] virtual std::optional<uint64_t> EstimatedRowCount()
       const noexcept {
     return std::nullopt;
@@ -352,37 +341,26 @@ class PipelineOperator {
   [[nodiscard]] virtual Status Open(PipelineContext* /*ctx*/) {
     return Status::kSuccess;
   }
-  // Temporary migration tag (removed in C9 with the legacy DataChunk virtuals).
-  [[nodiscard]] virtual bool IsTileNative() const noexcept { return false; }
-
   // `input` may point into `arena`; operators may append to `arena` (and rewind
   // only to a watermark taken on entry) without invalidating `input`.
   [[nodiscard]] virtual Status ProcessTile(PipelineContext* ctx,
                                            const TileView& input,
                                            TileArena& arena, TileView* output,
-                                           bool* exhausted);
+                                           bool* exhausted) = 0;
   [[nodiscard]] virtual Status ProcessTilePassThrough(
       PipelineContext* ctx, const TileView& input, TileArena& arena,
-      TileView* output, bool* exhausted, bool* passed_through);
+      TileView* output, bool* exhausted, bool* passed_through) {
+    *passed_through = false;
+    return ProcessTile(ctx, input, arena, output, exhausted);
+  }
   [[nodiscard]] virtual Status ProcessTileOwned(PipelineContext* ctx,
                                                 TileView* input,
                                                 TileArena& arena,
                                                 TileView* output,
-                                                bool* exhausted, bool* passed);
-  // Temporary legacy DataChunk entry points (bridged in tile_view_adapter.cpp;
-  // removed in C9).
-  [[nodiscard]] virtual Status Process(PipelineContext* ctx,
-                                       const DataChunk& input,
-                                       DataChunk* output, bool* exhausted);
-  [[nodiscard]] virtual Status ProcessPassThrough(PipelineContext* ctx,
-                                                  const DataChunk& input,
-                                                  DataChunk* output,
-                                                  bool* exhausted,
-                                                  bool* passed_through);
-  // Only the chain holding an exclusive worker batch can donate storage.
-  [[nodiscard]] virtual Status ProcessOwned(PipelineContext* ctx,
-                                            DataChunk* input, DataChunk* output,
-                                            bool* exhausted, bool* passed);
+                                                bool* exhausted, bool* passed) {
+    return ProcessTilePassThrough(ctx, *input, arena, output, exhausted,
+                                  passed);
+  }
   // Called once on the stage prototype after all workers have joined and
   // the physical input reached EOF without early termination.
   virtual void OnInputDrained() noexcept {}
@@ -392,15 +370,12 @@ class PipelineOperator {
   [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
     return false;
   }
-  [[nodiscard]] virtual Status ProcessTileInPlaceSelection(PipelineContext* ctx,
-                                                           TileArena& arena,
-                                                           TileView* tile,
-                                                           bool* exhausted,
-                                                           bool* handled);
-  [[nodiscard]] virtual Status ProcessInPlaceSelection(PipelineContext* ctx,
-                                                       DataChunk* chunk,
-                                                       bool* exhausted,
-                                                       bool* handled);
+  [[nodiscard]] virtual Status ProcessTileInPlaceSelection(
+      PipelineContext* /*ctx*/, TileArena& /*arena*/, TileView* /*tile*/,
+      bool* /*exhausted*/, bool* handled) {
+    *handled = false;
+    return Status::kSuccess;
+  }
   [[nodiscard]] virtual std::string Describe() const = 0;
   [[nodiscard]] virtual bool IsRowPreserving() const noexcept { return false; }
   [[nodiscard]] virtual bool IsPassThrough() const noexcept { return false; }
@@ -444,28 +419,20 @@ class PipelineSink {
   [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
     return false;
   }
-  // Temporary migration tag (removed in C9 with the legacy DataChunk virtuals).
-  [[nodiscard]] virtual bool IsTileNative() const noexcept { return false; }
-
   [[nodiscard]] virtual Status Init(PipelineContext* ctx,
                                     size_t worker_count = 1) = 0;
   // `input` is borrowed for the duration of the call; sinks retaining a tile
   // across calls must copy/freeze it (e.g. via CloneTileToPinned).
   [[nodiscard]] virtual Status ConsumeTile(PipelineContext* ctx,
                                            size_t worker_id,
-                                           const TileView& input);
-  // Temporary legacy DataChunk entry point (bridged in tile_view_adapter.cpp;
-  // removed in C9).
-  [[nodiscard]] virtual Status Consume(PipelineContext* ctx, size_t worker_id,
-                                       const DataChunk& input);
+                                           const TileView& input) = 0;
   [[nodiscard]] virtual bool AcceptsMultiplicity() const { return false; }
   // False is legal only before any input contribution has been committed.
   [[nodiscard]] virtual StatusOr<bool> TryConsumeWeightedTile(
-      PipelineContext* ctx, size_t worker_id, const TileView& input,
-      std::span<const uint32_t> weights);
-  [[nodiscard]] virtual StatusOr<bool> TryConsumeWeighted(
-      PipelineContext* ctx, size_t worker_id, const DataChunk& input,
-      std::span<const uint32_t> weights);
+      PipelineContext* /*ctx*/, size_t /*worker_id*/, const TileView& /*input*/,
+      std::span<const uint32_t> /*weights*/) {
+    return false;
+  }
   [[nodiscard]] virtual Status Combine(PipelineContext* /*ctx*/) {
     return Status::kSuccess;
   }
@@ -539,7 +506,6 @@ class DeferredPipelineSource final : public PipelineSource {
     return bound_ != nullptr && bound_->CanReset();
   }
   Status Reset(PipelineContext* ctx) override;
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
@@ -606,7 +572,6 @@ class StreamingExecutorSource final : public PipelineSource {
     attached_runtime_filters_.clear();
     attached_composite_filters_.clear();
   }
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
   bool AttachRuntimeFilter(
@@ -662,7 +627,6 @@ class LegacySource final : public PipelineSource {
   LegacySource(Executor exec, std::string label = "LegacySource");
   ~LegacySource() override;
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
@@ -683,13 +647,6 @@ class LegacySource final : public PipelineSource {
     std::span<const std::shared_ptr<PipelineOperator>> ops, TileArena& arena,
     TileView* tile, TileView* scratch, bool* exhausted,
     bool materialize_selection = true,
-    std::optional<JitBatchKernel>* cached_kernel = nullptr);
-// Temporary legacy DataChunk wrapper (implemented in tile_view_adapter.cpp;
-// removed in C9).
-[[nodiscard]] Status ApplyOperatorChain(
-    PipelineContext* ctx,
-    std::span<const std::shared_ptr<PipelineOperator>> ops, DataChunk* chunk,
-    DataChunk* scratch, bool* exhausted, bool materialize_selection = true,
     std::optional<JitBatchKernel>* cached_kernel = nullptr);
 
 // Borrowed state operands. Weights are relative to this window, whereas

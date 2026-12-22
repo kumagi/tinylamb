@@ -226,12 +226,6 @@ struct OutTileBuilder {
     TileArenaBilling billing = TileArenaBilling::kExternallyAccounted,
     size_t* allocated_bytes = nullptr);
 
-StatusOr<bool> PullStreamChunk(
-    PipelineContext* ctx, PipelineSource* src,
-    const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* out,
-    size_t max_rows, bool* stream_eof,
-    std::optional<size_t> parallel_worker_id = std::nullopt);
-
 void DumpStreamChain(std::ostream& out, int indent, bool is_dump,
                      const std::shared_ptr<const PipelineSource>& src,
                      const std::vector<std::shared_ptr<PipelineOperator>>& ops);
@@ -317,16 +311,6 @@ void RenderStreamTreeDirect(
     const std::vector<std::shared_ptr<PipelineOperator>>& ops,
     const std::weak_ptr<PipelineSource>& weak_src, std::string_view snapshot,
     const std::shared_ptr<PipelineSource>& direct_src);
-
-void AppendCombinedRowToChunk(DataChunk* out, const Row& left, const Row& right,
-                              const RowPosition& pos);
-
-void AppendNullPaddedRowToChunk(DataChunk* out, const Row& present,
-                                size_t null_width, bool null_on_left,
-                                const RowPosition& pos);
-
-void PackRowSpanToDataChunk(const Schema& output_schema, std::span<Row> slice,
-                            DataChunk* out);
 
 }  // namespace tinylamb
 

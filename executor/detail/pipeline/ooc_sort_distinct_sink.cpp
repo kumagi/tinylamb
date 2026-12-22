@@ -208,8 +208,6 @@ class ColumnarIntSortOutput final : public PipelineSource {
     }
   }
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
-
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     out->Reset();
@@ -337,8 +335,6 @@ class SortedOutputSource final : public PipelineSource {
       proj_unique_ = std::ranges::adjacent_find(sorted) == sorted.end();
     }
   }
-
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
 
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
@@ -862,8 +858,6 @@ class DistinctOutputSource final : public PipelineSource {
     opened_ = true;
     return Status::kSuccess;
   }
-
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
 
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {

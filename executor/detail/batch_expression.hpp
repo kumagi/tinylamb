@@ -60,10 +60,6 @@ class BatchExpression {
                                                       const Row& right) {
       return Match(left, &right);
     }
-    [[nodiscard]] StatusOr<std::optional<bool>> Match(const DataChunk& left,
-                                                      size_t lhs,
-                                                      const DataChunk& right,
-                                                      size_t rhs);
     [[nodiscard]] StatusOr<std::optional<bool>> Match(const TileView& left,
                                                       uint32_t lhs,
                                                       const TileView& right,

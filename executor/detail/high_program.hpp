@@ -282,11 +282,6 @@ struct LambProjectionStage {
     // bind/compile time only when `stage.program` reads NUMERIC.
     std::shared_ptr<LambDecimalKernelCache> decimal_kernels{};
     [[nodiscard]] StatusOr<ColumnVector> Evaluate(
-        const DataChunk& input, const Schema& schema, bool* attempted,
-        bool require_names = true,
-        const JitInt64Kernels* override_kernel = nullptr,
-        JitCompileSink jit_sink = {}) const;
-    [[nodiscard]] StatusOr<ColumnVector> Evaluate(
         const TileView& input, const Schema& schema, bool* attempted,
         const JitInt64Kernels* override_kernel = nullptr,
         JitCompileSink jit_sink = {}) const;
@@ -368,48 +363,6 @@ inline bool AppendDeclaredStageDecimals(
     }
   }
   return packed;
-}
-
-// Appends one DecimalInput per input slot (stage.program.num_inputs) from
-// `input`'s live column layouts without expanding constants or materializing
-// NestedData(). Returns false (rolling back `out`) if a NUMERIC input slot is
-// out of range or carries a packed scale outside Numeric128::kMaxNumericScale.
-inline bool AppendChunkStageDecimals(const DataChunk& input,
-                                     const LambProjectionStage::Item& stage,
-                                     std::vector<LambScalar::DecimalInput>& out,
-                                     bool* has_packed = nullptr) {
-  const size_t base = out.size();
-  out.resize(base + stage.program.num_inputs);
-  bool packed = false;
-  for (const auto& inst : stage.program.code) {
-    if (inst.kind != LambScalar::Kind::kInput) continue;
-    if (inst.lhs >= stage.program.num_inputs) {
-      out.resize(base);
-      return false;
-    }
-    if (inst.type == ValueType::kNumeric) {
-      if (inst.lhs >= stage.inputs.size() ||
-          stage.inputs[inst.lhs] >= input.ColumnCount()) {
-        out.resize(base);
-        return false;
-      }
-      const auto& col = input.ColumnAt(stage.inputs[inst.lhs]);
-      if (col.Type() == ValueType::kNumeric && !col.IsHeterogeneous()) {
-        const DecimalLayout dl = col.GetDecimalLayout();
-        if (dl != DecimalLayout::kNone) {
-          const uint8_t scale = col.DecimalScale();
-          if (scale > Numeric128::kMaxNumericScale) {
-            out.resize(base);
-            return false;
-          }
-          out[base + inst.lhs] = {dl, scale};
-          packed = true;
-        }
-      }
-    }
-  }
-  if (has_packed && packed) *has_packed = true;
-  return true;
 }
 
 // Integer-slot layout check replacing DataChunk::HasLayout / HasNamedLayout

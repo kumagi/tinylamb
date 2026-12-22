@@ -66,8 +66,6 @@ class VectorSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
-
   StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& arena,
                           TileView* out, size_t max_rows) override {
     out->Reset();

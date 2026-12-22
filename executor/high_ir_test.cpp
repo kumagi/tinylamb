@@ -25,6 +25,7 @@
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/pipeline/pipeline_p3b_test.hpp"
 #include "executor/detail/pipeline/pipeline_state.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -72,6 +73,7 @@
 
 namespace tinylamb {
 namespace {
+using namespace pipeline_tile_test;
 StatusOr<bool> RunFusedStageChunk(ProjectOp& project, PipelineContext* ctx,
                                   const DataChunk& input, FilterOp& filter,
                                   DataChunk* output) {
@@ -240,7 +242,7 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
     }
     if (!handled) {
       DataChunk output;
-      ASSERT_SUCCESS(op.Process(&ctx, copy, &output, &exhausted));
+      ASSERT_SUCCESS(TestProcessChunk(op, &ctx, copy, &output, &exhausted));
       copy = std::move(output);
     }
     EXPECT_EQ(copy.Size(), std::min(count, size_t{42}));
@@ -386,7 +388,7 @@ TEST(HighProgramTest, TypedNullOutputsNeedNoRowOrLiteralBindings) {
         bool attempted = false;
 
         ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
-                              bound.Evaluate(input, schema, &attempted));
+                              TestEvalBound(bound, input, schema, &attempted));
 
         EXPECT_EQ(attempted, native);
         EXPECT_EQ(out.Type(), type);
@@ -472,7 +474,7 @@ TEST(HighProgramTest, FixedLiteralOutputsRebindIndependentlyWithoutRowInputs) {
       }
       bool attempted = false;
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
-                            binding.Evaluate(input, schema, &attempted));
+                            TestEvalBound(binding, input, schema, &attempted));
       ASSERT_EQ(output.Size(), 3U);
       EXPECT_EQ(attempted, native);
       for (size_t i = 0; i < output.Size(); ++i) {
@@ -544,8 +546,9 @@ TEST(HighProgramTest, SliceLiteralResultsOutliveReboundFrames) {
           }
         }
         bool attempted = false;
-        ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
-                              binding.Evaluate(input, schema, &attempted));
+        ASSIGN_OR_ASSERT_FAIL(
+            ColumnVector, output,
+            TestEvalBound(binding, input, schema, &attempted));
         EXPECT_EQ(attempted, native);
         ASSERT_EQ(output.Size(), 2U);
         results.push_back(std::move(output));
@@ -605,7 +608,8 @@ TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
   for (size_t i = 0; i < 1024; ++i) warm.Append(Row({Value(1), Value(4)}));
   for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size()) {
     auto batch = warm;
-    ASSERT_SUCCESS(ApplyOperatorChain(&ctx, ops, &batch, &scratch, &exhausted));
+    ASSERT_SUCCESS(
+        TestApplyOperatorChain(&ctx, ops, &batch, &scratch, &exhausted));
     ASSERT_EQ(batch.Size(), warm.Size());
   }
   auto calls = ctx.lamb_fused_jit_batches.load();
@@ -617,7 +621,8 @@ TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
   input.SetPositionAt(1, RowPosition{12, 7});
   input.SetSelection(std::array<uint32_t, 5>{2, 0, 1, 3, 1});
 
-  ASSERT_SUCCESS(ApplyOperatorChain(&ctx, ops, &input, &scratch, &exhausted));
+  ASSERT_SUCCESS(
+      TestApplyOperatorChain(&ctx, ops, &input, &scratch, &exhausted));
 
   ASSERT_EQ(input.Size(), 3U);
   EXPECT_TRUE(input.RowAt(0)[0].IsNull());
@@ -630,7 +635,7 @@ TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
   DataChunk overflow(schema);
   overflow.Append(Row({Value(1), Value(3)}));
   overflow.Append(Row({Value(1), Value(INT64_MAX)}));
-  EXPECT_NE(ApplyOperatorChain(&ctx, ops, &overflow, &scratch, &exhausted),
+  EXPECT_NE(TestApplyOperatorChain(&ctx, ops, &overflow, &scratch, &exhausted),
             Status::kSuccess);
   EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), calls);
 }
@@ -741,12 +746,13 @@ TEST(HighProgramTest, SharedDecimalIntermediatesStayInsideOneLane) {
   bad.Append(Row({Value::Numeric(huge)}));
   auto error = integer->TryEvaluate(bad.RowAt(1), schema);
   ASSERT_FALSE(error.HasValue());
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   bool exhausted = false;
   for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
     DataChunk result;
-    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_SUCCESS(
+        TestProcessChunk(project, context, input, &result, &exhausted));
     ASSERT_EQ(result.Size(), input.Size());
     for (size_t i = 0; i < input.Size(); ++i)
       for (size_t j = 0; j < outputs.size(); ++j) {
@@ -755,7 +761,8 @@ TEST(HighProgramTest, SharedDecimalIntermediatesStayInsideOneLane) {
             outputs[j].expression->TryEvaluate(input.RowAt(i), schema));
         EXPECT_EQ(result.RowAt(i)[j], expected);
       }
-    const auto status = project.Process(context, bad, &result, &exhausted);
+    const auto status =
+        TestProcessChunk(project, context, bad, &result, &exhausted);
     EXPECT_EQ(status.GetCode(), error.GetStatus().GetCode());
     EXPECT_EQ(status.GetMessage(), error.GetStatus().GetMessage());
     EXPECT_TRUE(result.Empty());
@@ -766,6 +773,7 @@ TEST(HighProgramTest, SharedDecimalIntermediatesStayInsideOneLane) {
 }
 
 TEST(HighProgramTest, EarlierDecimalRootsSurviveLaterLanesAndFixedOutputs) {
+  TestTileBindPool tile_bind_pool;
   const Schema schema("t", {Column("n", ValueType::kNumeric)});
   const auto n = ColumnValueExp("t.n");
   const auto sum = BinaryExpressionExp(n, BinaryOperation::kAdd, n);
@@ -797,19 +805,19 @@ TEST(HighProgramTest, EarlierDecimalRootsSurviveLaterLanesAndFixedOutputs) {
   input.Append(Row({Value::Numeric(Numeric128::FromInt64(-17, 4))}));
   input.SetSelection(std::array<uint32_t, 5>{3, 0, 2, 0, 1});
   std::vector<LambScalar::Input> views;
-  ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
+  ASSERT_TRUE(tile_bind_pool.Bind(input, dag->stage, views));
   std::array<std::array<int64_t, 5>, 3> bits{};
   std::array<std::array<uint64_t, 1>, 3> nulls{};
   std::array<LambScalar::Output, 3> results{};
   for (size_t i = 0; i < results.size(); ++i)
     results[i] = {views.data(), nullptr, bits[i].data(), nulls[i].data()};
 
-  EXPECT_EQ(InterpretNumericRoots(input, *dag, results).GetCode(),
+  EXPECT_EQ(TestInterpretNumericRoots(input, *dag, results).GetCode(),
             StatusCode::kInvalidArgument);
   QueryMemoryCoordinator coord(nullptr);
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, small, coord.AcquireGrant(1));
   LambStageArena tight(&small);
-  EXPECT_EQ(InterpretNumericRoots(input, *dag, results, &tight).GetCode(),
+  EXPECT_EQ(TestInterpretNumericRoots(input, *dag, results, &tight).GetCode(),
             StatusCode::kMemoryLimitExceeded);
   for (bool native : {false, true}) {
     if (native && !JitInt64Kernels::Available()) continue;
@@ -824,7 +832,7 @@ TEST(HighProgramTest, EarlierDecimalRootsSurviveLaterLanesAndFixedOutputs) {
                            nullptr, nullptr, nullptr, &arena),
           input.Size());
     } else {
-      ASSERT_SUCCESS(InterpretNumericRoots(input, *dag, results, &arena));
+      ASSERT_SUCCESS(TestInterpretNumericRoots(input, *dag, results, &arena));
     }
     ASSERT_SUCCESS(arena.GetStatus());
     std::vector<ColumnVector> cols;
@@ -900,7 +908,7 @@ TEST(HighProgramTest, DecimalDagRebasesTextAndDecimalBodiesIndependently) {
     for (size_t i = 0; i < 2; ++i)
       results[i] = {nullptr, dag->literals.data(), values[i].data(),
                     nulls[i].data()};
-    ASSERT_SUCCESS(InterpretNumericRoots(input, *dag, results));
+    ASSERT_SUCCESS(TestInterpretNumericRoots(input, *dag, results));
     for (size_t i = 0; i < 2; ++i)
       EXPECT_EQ(values[i], (std::array<int64_t, 2>{expected[i], expected[i]}));
     if (!kernel) continue;
@@ -953,7 +961,7 @@ TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
   EXPECT_EQ(stage->items.front().program.outputs,
             (std::vector<uint32_t>{2, 4, 5, 2}));
   EXPECT_NE(high.Explain().find("dag_instructions=6"), std::string::npos);
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   std::ostringstream explain;
   project.DumpExplain(explain, 0);
   EXPECT_NE(
@@ -976,7 +984,8 @@ TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
   bool exhausted = false;
   for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
     DataChunk result;
-    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_SUCCESS(
+        TestProcessChunk(project, context, input, &result, &exhausted));
     ASSERT_EQ(result.Size(), input.Size());
     for (size_t row = 0; row < input.Size(); ++row)
       for (size_t col = 0; col < outputs.size(); ++col) {
@@ -986,7 +995,8 @@ TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
         EXPECT_EQ(result.RowAt(row)[col], value) << row << " " << col;
       }
 
-    const auto status = project.Process(context, bad, &result, &exhausted);
+    const auto status =
+        TestProcessChunk(project, context, bad, &result, &exhausted);
     EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
     EXPECT_EQ(status.GetMessage(), expected.GetStatus().GetMessage());
     EXPECT_TRUE(result.Empty());
@@ -1060,7 +1070,7 @@ TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
   EXPECT_FALSE(masked.Valid());
   masked.code.back().op = kOr;
   EXPECT_TRUE(masked.Valid());
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   DataChunk input(schema), bad(schema);
   input.Append(Row({Value(3), Value(2)}));
   input.Append(Row({Value(), Value(2)}));
@@ -1076,7 +1086,8 @@ TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
   for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
     DataChunk result;
     bool exhausted = false;
-    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_SUCCESS(
+        TestProcessChunk(project, context, input, &result, &exhausted));
     ASSERT_EQ(result.Size(), input.Size());
     for (size_t r = 0; r < input.Size(); ++r)
       for (size_t c = 0; c < outputs.size(); ++c) {
@@ -1085,7 +1096,8 @@ TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
             outputs[c].expression->TryEvaluate(input.RowAt(r), schema));
         EXPECT_EQ(result.RowAt(r)[c], value) << r << " " << c;
       }
-    const auto status = project.Process(context, bad, &result, &exhausted);
+    const auto status =
+        TestProcessChunk(project, context, bad, &result, &exhausted);
     EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
     EXPECT_EQ(status.GetMessage(), expected.GetStatus().GetMessage());
     EXPECT_TRUE(result.Empty());
@@ -1116,7 +1128,7 @@ TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
   const auto& graph = stage->items.front().program;
   EXPECT_EQ(graph.outputs, (std::vector<uint32_t>{1, 2, 3, 4}));
   EXPECT_EQ(graph.code.size(), 5U);
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   DataChunk input(schema), bad(schema);
   input.Append(Row({Value(-2.5)}));
   input.Append(Row({Value()}));
@@ -1126,7 +1138,8 @@ TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
 
   for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
     DataChunk result;
-    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_SUCCESS(
+        TestProcessChunk(project, context, input, &result, &exhausted));
     ASSERT_EQ(result.Size(), input.Size());
     for (size_t row = 0; row < input.Size(); ++row)
       for (size_t col = 0; col < outputs.size(); ++col) {
@@ -1138,8 +1151,9 @@ TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
     const auto expected =
         outputs.back().expression->TryEvaluate(bad.RowAt(0), schema);
     ASSERT_FALSE(expected.HasValue());
-    EXPECT_EQ(project.Process(context, bad, &result, &exhausted).GetCode(),
-              expected.GetStatus().GetCode());
+    EXPECT_EQ(
+        TestProcessChunk(project, context, bad, &result, &exhausted).GetCode(),
+        expected.GetStatus().GetCode());
     EXPECT_TRUE(result.Empty());
   }
   if (JitInt64Kernels::Available())
@@ -1183,7 +1197,7 @@ TEST(HighProgramTest, SharedBuiltinCallsKeepFunctionArityAndOperandOrder) {
   invalid = graph;
   invalid.code[7].arity = 1;
   EXPECT_FALSE(invalid.Valid());
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   DataChunk input(schema), bad(schema);
   input.Append(Row({Value(7), Value(2)}));
   input.Append(Row({Value(), Value(5)}));
@@ -1198,7 +1212,8 @@ TEST(HighProgramTest, SharedBuiltinCallsKeepFunctionArityAndOperandOrder) {
 
   for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
     DataChunk result;
-    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_SUCCESS(
+        TestProcessChunk(project, context, input, &result, &exhausted));
     ASSERT_EQ(result.Size(), input.Size());
     for (size_t row = 0; row < input.Size(); ++row)
       for (size_t col = 0; col < outputs.size(); ++col) {
@@ -1207,7 +1222,7 @@ TEST(HighProgramTest, SharedBuiltinCallsKeepFunctionArityAndOperandOrder) {
             outputs[col].expression->TryEvaluate(input.RowAt(row), schema));
         EXPECT_EQ(result.RowAt(row)[col], value) << row << " " << col;
       }
-    auto status = project.Process(context, bad, &result, &exhausted);
+    auto status = TestProcessChunk(project, context, bad, &result, &exhausted);
     EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
     EXPECT_EQ(status.GetMessage(), expected.GetStatus().GetMessage());
     EXPECT_TRUE(result.Empty());
@@ -1296,7 +1311,7 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   ASSERT_EQ(stage->items[0].program.outputs.size(), 2U);
   FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
                   FilterOp::Estimate{high.Instructions()[1].origin, 4, 2});
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk warm(schema), input(schema), out;
   input.Append(Row({Value(), Value(8)}));
@@ -1344,7 +1359,7 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   for (size_t i = 0; i < kDefaultVectorSize; ++i)
     warm.Append(Row({Value(2), Value(3)}));
   for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
-    ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+    ASSERT_SUCCESS(TestProcessChunk(select, &ctx, warm, &out, &exhausted));
   ASSIGN_OR_ASSERT_FAIL(bool, again,
                         RunFusedStageChunk(project, &ctx, input, select, &out));
   ASSERT_TRUE(again);
@@ -1406,7 +1421,7 @@ TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
     FilterOp select(predicate, schema,
                     LambFilterStage::Match(predicate, schema),
                     FilterOp::Estimate{high.Instructions()[1].origin, 4, 2});
-    ProjectOp project(outputs, schema, {}, stage);
+    ProjectOp project(outputs, schema, stage);
     PipelineContext ctx(nullptr, QueryMemoryGrant{});
     DataChunk warm(schema), out;
     for (size_t i = 0; i < kDefaultVectorSize; ++i)
@@ -1415,7 +1430,7 @@ TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
       if (native) {
         if (!JitInt64Kernels::Available()) break;
         bool exhausted = false;
-        ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+        ASSERT_SUCCESS(TestProcessChunk(select, &ctx, warm, &out, &exhausted));
       }
       ASSIGN_OR_ASSERT_FAIL(
           bool, ran, RunFusedStageChunk(project, &ctx, input, select, &out));
@@ -1467,8 +1482,7 @@ TEST(HighProgramTest, PassingRowReplayReportsLaterFilterFailureFirst) {
   auto select = std::make_shared<FilterOp>(
       predicate, schema, LambFilterStage::Match(predicate, schema),
       FilterOp::Estimate{high.Instructions()[1].origin, 2, 1});
-  auto project = std::make_shared<ProjectOp>(outputs, schema,
-                                             std::span<const uint8_t>{}, stage);
+  auto project = std::make_shared<ProjectOp>(outputs, schema, stage);
   std::vector<std::shared_ptr<PipelineOperator>> ops{select, project};
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), scratch;
@@ -1484,7 +1498,7 @@ TEST(HighProgramTest, PassingRowReplayReportsLaterFilterFailureFirst) {
   bool exhausted = false;
 
   const auto status =
-      ApplyOperatorChain(&ctx, ops, &input, &scratch, &exhausted);
+      TestApplyOperatorChain(&ctx, ops, &input, &scratch, &exhausted);
 
   EXPECT_EQ(status.GetCode(), second.GetStatus().GetCode());
   EXPECT_EQ(status.GetMessage(), second.GetStatus().GetMessage());
@@ -1526,14 +1540,14 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   EXPECT_EQ(stage->OutputSlot(2), 5U);
   FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
                   FilterOp::Estimate{high.Instructions()[1].origin, 6, 4});
-  ProjectOp project(outputs, schema, std::array<uint8_t, 4>{1, 1, 1, 1}, stage);
+  ProjectOp project(outputs, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk warm(schema), out;
   bool exhausted = false;
   for (size_t i = 0; i < kDefaultVectorSize; ++i)
     warm.Append(Row({Value(1), Value(4), Value(4.0), Value("w")}));
   for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
-    ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+    ASSERT_SUCCESS(TestProcessChunk(select, &ctx, warm, &out, &exhausted));
   DataChunk input(schema);
   input.Append(Row({Value(-1), Value(INT64_MAX), Value(2.0), Value("reject")}));
   input.Append(Row({Value(), Value(INT64_MAX), Value(4.0), Value("unknown")}));
@@ -1604,7 +1618,7 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   ASSERT_EQ(input.Size(), 3U);
   EXPECT_EQ(input.MapRowIndex(1), 5U);
   EXPECT_EQ(input.RowAt(1)[3], Value("overflow"));
-  EXPECT_EQ(project.Process(&ctx, input, &out, &exhausted).GetCode(),
+  EXPECT_EQ(TestProcessChunk(project, &ctx, input, &out, &exhausted).GetCode(),
             StatusCode::kIsInfinity);
   EXPECT_TRUE(out.Empty());
 }
@@ -1637,7 +1651,7 @@ TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {
   EXPECT_NE(high.Explain().find("project_f64="), std::string::npos);
   FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
                   FilterOp::Estimate{view[1].origin, 4, 2});
-  ProjectOp project({{"v", expr(3.5)}}, schema, {}, stage);
+  ProjectOp project({{"v", expr(3.5)}}, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), out;
   input.Append(Row({Value(9), Value(std::numeric_limits<double>::max())}));
@@ -1646,7 +1660,7 @@ TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {
   input.SetSelection(std::array<uint32_t, 3>{1, 2, 1});
   bool exhausted = false;
 
-  ASSERT_SUCCESS(project.Process(&ctx, input, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(project, &ctx, input, &out, &exhausted));
   ASSERT_EQ(out.Size(), 3U);
   EXPECT_EQ(out.ColumnAt(0).Type(), ValueType::kDouble);
   EXPECT_EQ(out.RowAt(0)[0], Value(1.25));
@@ -1658,7 +1672,7 @@ TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {
     for (size_t i = 0; i < kDefaultVectorSize; ++i)
       warm.Append(Row({Value(1), Value(2.0)}));
     for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
-      ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+      ASSERT_SUCCESS(TestProcessChunk(select, &ctx, warm, &out, &exhausted));
     input.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 1});
     ASSIGN_OR_ASSERT_FAIL(
         bool, fused, RunFusedStageChunk(project, &ctx, input, select, &out));
@@ -1669,7 +1683,7 @@ TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {
     EXPECT_EQ(out.RowAt(2)[0], Value(1.25));
   }
   input.SetSelection(std::array<uint32_t, 2>{1, 0});
-  EXPECT_EQ(project.Process(&ctx, input, &out, &exhausted).GetCode(),
+  EXPECT_EQ(TestProcessChunk(project, &ctx, input, &out, &exhausted).GetCode(),
             StatusCode::kIsInfinity);
   EXPECT_TRUE(out.Empty());
 }
@@ -1756,7 +1770,7 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
       bool attempted = false;
       input.SetSelection(safe);
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
-                            bound.Evaluate(input, schema, &attempted));
+                            TestEvalBound(bound, input, schema, &attempted));
       EXPECT_EQ(attempted, jit);
       for (size_t i = 0; i < expected.size(); ++i) {
         if (expected[i].IsNull())
@@ -1768,9 +1782,10 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
         input.SetSelection(
             std::array<uint32_t, 3>{safe.front(), bad, safe.back()});
         const auto ast = predicate->TryEvaluate(input.RowAt(1), schema);
-        EXPECT_EQ(
-            bound.Evaluate(input, schema, &attempted).GetStatus().GetCode(),
-            ast.GetStatus().GetCode());
+        EXPECT_EQ(TestEvalBound(bound, input, schema, &attempted)
+                      .GetStatus()
+                      .GetCode(),
+                  ast.GetStatus().GetCode());
         EXPECT_EQ(attempted, jit);
       }
     }
@@ -1785,7 +1800,7 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
     auto project = std::make_shared<LambProjectionStage>();
     project->items.push_back(*item);
     project->stage_program = project->BuildStageProgram(&*filter->predicate);
-    ProjectOp map({{"v", increment}}, schema, {}, project);
+    ProjectOp map({{"v", increment}}, schema, project);
     FilterOp select(predicate, schema, filter,
                     FilterOp::Estimate{LambOrigin{3, 7}, 36, 12});
     PipelineContext ctx(nullptr, QueryMemoryGrant{});
@@ -1793,7 +1808,8 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
     DataChunk output;
     input.SetSelection(safe);
     for (size_t i = 0; i < JitDefaultThresholdRows(); i += safe.size())
-      ASSERT_SUCCESS(select.Process(&ctx, input, &output, &exhausted));
+      ASSERT_SUCCESS(
+          TestProcessChunk(select, &ctx, input, &output, &exhausted));
     ASSIGN_OR_ASSERT_FAIL(
         bool, fused, RunFusedStageChunk(map, &ctx, input, select, &output));
     ASSERT_TRUE(fused);
@@ -1845,15 +1861,16 @@ TEST(HighProgramTest, ArithmeticPrefixRebindsAndReplaysInLogicalOrder) {
     bound.literals.words[0] = INT64_MAX;
     ASSIGN_OR_ASSERT_FAIL(
         ColumnVector, none,
-        bound.Evaluate(DataChunk(schema), schema, &attempted));
+        TestEvalBound(bound, DataChunk(schema), schema, &attempted));
     EXPECT_EQ(none.Size(), 0U);
-    EXPECT_EQ(bound.Evaluate(input, schema, &attempted).GetStatus().GetCode(),
-              StatusCode::kIsInfinity);
+    EXPECT_EQ(
+        TestEvalBound(bound, input, schema, &attempted).GetStatus().GetCode(),
+        StatusCode::kIsInfinity);
 
     for (int n : {4, 7}) {
       bound.literals.words[0] = n;
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, result,
-                            bound.Evaluate(input, schema, &attempted));
+                            TestEvalBound(bound, input, schema, &attempted));
       ASSERT_EQ(result.Size(), 4U);
       EXPECT_EQ(result.ValueAt(0), Value(17 - n));
       EXPECT_TRUE(result.ValueAt(1).IsNull());
@@ -1901,7 +1918,7 @@ TEST(HighProgramTest, FixedWidthInvariantsRebindDatesAndFloatingPoint) {
                        : std::bit_cast<int64_t>(rebind ? -3.0 : 5.0);
         bool attempted{};
         ASSIGN_OR_ASSERT_FAIL(ColumnVector, result,
-                              bound.Evaluate(input, schema, &attempted));
+                              TestEvalBound(bound, input, schema, &attempted));
         EXPECT_EQ(attempted, jit);
         for (size_t i = 0; i < input.Size(); ++i) {
           const auto row = input.RowAt(i);
@@ -1945,10 +1962,10 @@ TEST(HighProgramTest, QueryOnlyDivisionRespectsEmptyAndRepeatedRows) {
       }
       bool attempted{};
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, none,
-                            bound.Evaluate(empty, schema, &attempted));
+                            TestEvalBound(bound, empty, schema, &attempted));
       EXPECT_EQ(none.Size(), 0U);
 
-      auto actual = bound.Evaluate(input, schema, &attempted);
+      auto actual = TestEvalBound(bound, input, schema, &attempted);
       EXPECT_EQ(attempted, jit);
       if (!divisor) {
         auto expected = expr->TryEvaluate(input.RowAt(0), schema);
@@ -1998,7 +2015,7 @@ TEST(HighProgramTest, NullableXorEvaluatesBothOperandsOnActiveLanes) {
       }
       bool attempted = false;
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
-                            bound.Evaluate(rows, schema, &attempted));
+                            TestEvalBound(bound, rows, schema, &attempted));
 
       EXPECT_EQ(attempted, jit);
       for (size_t i = 0; i < rows.Size(); ++i) {
@@ -2017,7 +2034,7 @@ TEST(HighProgramTest, NullableXorEvaluatesBothOperandsOnActiveLanes) {
         DataChunk bad(schema);
         bad.Append(Row({lhs, Value(0)}));
         const auto ast = predicate->TryEvaluate(bad.RowAt(0), schema);
-        const auto result = bound.Evaluate(bad, schema, &attempted);
+        const auto result = TestEvalBound(bound, bad, schema, &attempted);
 
         ASSERT_EQ(ast.GetStatus().GetCode(), StatusCode::kIsInfinity);
         EXPECT_EQ(result.GetStatus().GetCode(), ast.GetStatus().GetCode());
@@ -2026,8 +2043,9 @@ TEST(HighProgramTest, NullableXorEvaluatesBothOperandsOnActiveLanes) {
       if (predicate == guarded) {
         DataChunk skipped(schema);
         skipped.Append(Row({Value(99), Value(0)}));
-        ASSIGN_OR_ASSERT_FAIL(ColumnVector, pass,
-                              bound.Evaluate(skipped, schema, &attempted));
+        ASSIGN_OR_ASSERT_FAIL(
+            ColumnVector, pass,
+            TestEvalBound(bound, skipped, schema, &attempted));
 
         EXPECT_TRUE(pass.ValueAt(0).Truthy());
         EXPECT_EQ(attempted, jit);
@@ -2065,7 +2083,7 @@ TEST(HighProgramTest, SkippedLogicalParentCanShortCircuitItsParent) {
     }
     bool attempted = false;
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
-                          bound.Evaluate(input, schema, &attempted));
+                          TestEvalBound(bound, input, schema, &attempted));
 
     EXPECT_EQ(attempted, jit);
     EXPECT_TRUE(flags.ValueAt(0).Truthy());
@@ -2103,7 +2121,7 @@ TEST(HighProgramTest, DatePredicatesRebindDaysAndKeepSelectedNulls) {
                 stage);
       bool attempted = false;
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
-                            bound.Evaluate(input, schema, &attempted));
+                            TestEvalBound(bound, input, schema, &attempted));
 
       EXPECT_EQ(attempted, native);
       for (size_t i = 0; i < input.Size(); ++i) {
@@ -2124,6 +2142,7 @@ TEST(HighProgramTest, DatePredicatesRebindDaysAndKeepSelectedNulls) {
 }
 
 TEST(HighProgramTest, UnaryStagesMatchAstOnSelectedRows) {
+  TestTileBindPool tile_bind_pool;
   using enum UnaryOperation;
   const Schema schema(
       "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
@@ -2188,7 +2207,7 @@ TEST(HighProgramTest, UnaryStagesMatchAstOnSelectedRows) {
         bool attempted = false;
         input.SetSelection(safe);
         ASSIGN_OR_ASSERT_FAIL(ColumnVector, values,
-                              bound.Evaluate(input, schema, &attempted));
+                              TestEvalBound(bound, input, schema, &attempted));
 
         EXPECT_EQ(attempted, jit);
         ASSERT_EQ(values.Size(), safe.size());
@@ -2205,7 +2224,7 @@ TEST(HighProgramTest, UnaryStagesMatchAstOnSelectedRows) {
         for (auto bad : errors) {
           input.SetSelection(std::array<uint32_t, 3>{1, bad, 0});
           const auto ast = expr->TryEvaluate(rows.RowAt(bad), schema);
-          const auto result = bound.Evaluate(input, schema, &attempted);
+          const auto result = TestEvalBound(bound, input, schema, &attempted);
           EXPECT_EQ(result.GetStatus(), ast.GetStatus());
           EXPECT_EQ(result.GetStatus().GetMessage(),
                     ast.GetStatus().GetMessage());
@@ -2298,13 +2317,15 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   }
   bound.stage = *item;
   ASSERT_FALSE(safe.empty());
+  TestTileBindPool tile_bind_pool;
   for (bool jit : {false, true}) {
     SCOPED_TRACE(jit ? "LLVM" : "C++");
     if (jit) {
       if (!JitInt64Kernels::Available()) break;
       std::vector<LambScalar::Input> init_views;
       std::vector<LambScalar::DecimalInput> init_decimals;
-      ASSERT_TRUE(BindStageInputs(input, *item, init_views, &init_decimals));
+      ASSERT_TRUE(
+          tile_bind_pool.Bind(input, *item, init_views, &init_decimals));
       const bool packed = HasPackedDecimal(init_decimals);
       const std::span<const LambScalar::DecimalInput> frame(init_decimals);
       const LambScalar::DecimalInputs frames =
@@ -2321,7 +2342,7 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       if (!jit) return;
       std::vector<LambScalar::Input> views;
       std::vector<LambScalar::DecimalInput> decimals;
-      ASSERT_TRUE(BindStageInputs(input, *item, views, &decimals));
+      ASSERT_TRUE(tile_bind_pool.Bind(input, *item, views, &decimals));
       if (!HasPackedDecimal(decimals)) decimals.clear();
       ASSERT_EQ(decimals, bound.kernel_decimals);
       std::vector<int64_t> bits(input.Size());
@@ -2338,7 +2359,7 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
     check_kernel(safe.size());
     bool attempted = false;
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
-                          bound.Evaluate(input, schema, &attempted));
+                          TestEvalBound(bound, input, schema, &attempted));
 
     EXPECT_EQ(attempted, jit);
     ASSERT_EQ(output.Size(), safe.size());
@@ -2364,7 +2385,7 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       ASSERT_FALSE(ast.HasValue());
       check_kernel(UINT64_MAX);
 
-      const auto result = bound.Evaluate(input, schema, &attempted);
+      const auto result = TestEvalBound(bound, input, schema, &attempted);
 
       EXPECT_EQ(attempted, jit);
       ASSERT_FALSE(result.HasValue());
@@ -2439,7 +2460,7 @@ TEST(HighProgramTest, RegexReplacementRebindsPatternAndRewriteTogether) {
     bool attempted = false;
 
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, first,
-                          bound.Evaluate(input, schema, &attempted));
+                          TestEvalBound(bound, input, schema, &attempted));
     EXPECT_EQ(attempted, jit);
     LambLiteralFrame frame;
     auto next = LambProjectionStage::Match(0, bind("[ab]", "replacement"),
@@ -2448,7 +2469,7 @@ TEST(HighProgramTest, RegexReplacementRebindsPatternAndRewriteTogether) {
     ASSERT_EQ(*item, *next);
     bound.literals = std::move(frame);
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, second,
-                          bound.Evaluate(input, schema, &attempted));
+                          TestEvalBound(bound, input, schema, &attempted));
 
     EXPECT_EQ(attempted, jit);
     EXPECT_EQ(first.ValueAt(0), Value("a[12]b"));
@@ -2581,11 +2602,11 @@ TEST(HighProgramTest, CalendarThirdArgumentRebindsWithoutRecompilation) {
     bool attempted = false;
 
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, months,
-                          bound.Evaluate(rows, schema, &attempted));
+                          TestEvalBound(bound, rows, schema, &attempted));
     EXPECT_EQ(attempted, native);
     std::swap(bound.literals, other);
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, days,
-                          bound.Evaluate(rows, schema, &attempted));
+                          TestEvalBound(bound, rows, schema, &attempted));
     std::swap(bound.literals, other);
 
     EXPECT_EQ(attempted, native);
@@ -2634,7 +2655,7 @@ TEST(HighProgramTest, CaseIfAndFilterUseTheSameValueTruthiness) {
       }
       bool attempted = false;
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
-                            bound.Evaluate(input, schema, &attempted));
+                            TestEvalBound(bound, input, schema, &attempted));
 
       EXPECT_EQ(attempted, jit);
       ASSERT_EQ(flags.Size(), input.Size());
@@ -2847,6 +2868,7 @@ TEST(HighProgramTest, SharedBoolInputsKeepCastDomainInEitherOutputOrder) {
 }
 
 TEST(HighProgramTest, BooleanColumnArmsKeepTheirDomainAcrossRecovery) {
+  TestTileBindPool tile_bind_pool;
   Column flag("b", ValueType::kInt64);
   flag.SetBool(true);
   const Schema schema("t", {flag, Column("d", ValueType::kInt64)});
@@ -2882,12 +2904,12 @@ TEST(HighProgramTest, BooleanColumnArmsKeepTheirDomainAcrossRecovery) {
   DataChunk invalid(schema);
   invalid.Append(Row({Value(2), Value(0)}));
   std::vector<LambScalar::Input> views;
-  EXPECT_FALSE(BindStageInputs(invalid, *item, views));
+  EXPECT_FALSE(tile_bind_pool.Bind(invalid, *item, views));
   bound.stage = *item;
   bound.kernel = JitInt64Kernels::CompileStage(item->program);
   bool attempted = false;
   ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
-                        bound.Evaluate(invalid, schema, &attempted));
+                        TestEvalBound(bound, invalid, schema, &attempted));
   EXPECT_FALSE(attempted);
   EXPECT_EQ(output.ValueAt(0), Value(2));
   item->program.code.front().predicate_result = false;
@@ -3428,11 +3450,11 @@ TEST(HighProgramTest, NumericResultsOutliveStageArenaAndLiteralRebinding) {
     bool attempted = false;
 
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
-                          bound.Evaluate(batch, schema, &attempted));
+                          TestEvalBound(bound, batch, schema, &attempted));
     EXPECT_EQ(attempted, native);
     std::swap(bound.literals, other);
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, again,
-                          bound.Evaluate(second, schema, &attempted));
+                          TestEvalBound(bound, second, schema, &attempted));
     std::swap(bound.literals, other);
 
     EXPECT_EQ(attempted, native);
@@ -3444,6 +3466,7 @@ TEST(HighProgramTest, NumericResultsOutliveStageArenaAndLiteralRebinding) {
 }
 
 TEST(HighProgramTest, NestedRecoveryAndTernaryCallsUseDominatingMasks) {
+  TestTileBindPool tile_bind_pool;
   const Schema schema("t", {Column("x", ValueType::kVarChar),
                             Column("y", ValueType::kVarChar)});
   DataChunk input(schema);
@@ -3489,7 +3512,7 @@ TEST(HighProgramTest, NestedRecoveryAndTernaryCallsUseDominatingMasks) {
   const auto kernel = JitInt64Kernels::CompileStage(item->program);
   ASSERT_TRUE(kernel);
   std::vector<LambScalar::Input> views;
-  ASSERT_TRUE(BindStageInputs(input, *item, views));
+  ASSERT_TRUE(tile_bind_pool.Bind(input, *item, views));
   QueryMemoryCoordinator coord(nullptr);
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(1));
   LambStageArena arena(&grant);
@@ -3551,7 +3574,7 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
     }
     bool attempted = false;
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, result,
-                          bound.Evaluate(input, schema, &attempted));
+                          TestEvalBound(bound, input, schema, &attempted));
 
     EXPECT_EQ(attempted, bound.kernel.has_value());
     ASSERT_EQ(result.Size(), expected.size());
@@ -3623,7 +3646,7 @@ TEST(HighProgramTest,
 
   FilterOp select(predicate, schema, match,
                   FilterOp::Estimate{high.Instructions()[1].origin, 5, 3});
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), warm(schema), out;
   input.Append(Row({Value("x"), Value("x"), Value()}));
@@ -3636,7 +3659,7 @@ TEST(HighProgramTest,
       bool exhausted = false;
       for (size_t i = 0; i < kDefaultVectorSize; ++i) warm.Append(data);
       for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
-        ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+        ASSERT_SUCCESS(TestProcessChunk(select, &ctx, warm, &out, &exhausted));
     }
 
     ASSIGN_OR_ASSERT_FAIL(
@@ -3693,7 +3716,7 @@ TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
 
   FilterOp select(predicate, schema, match,
                   FilterOp::Estimate{high.Instructions()[1].origin, 6, 4});
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), warm(schema), out;
   ASSIGN_OR_ASSERT_FAIL(Numeric128, large,
@@ -3709,7 +3732,7 @@ TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
       bool exhausted = false;
       for (size_t i = 0; i < kDefaultVectorSize; ++i) warm.Append(data);
       for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
-        ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+        ASSERT_SUCCESS(TestProcessChunk(select, &ctx, warm, &out, &exhausted));
     }
 
     ASSIGN_OR_ASSERT_FAIL(
@@ -3778,7 +3801,7 @@ TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
 
   FilterOp select(predicate, schema, match,
                   FilterOp::Estimate{high.Instructions()[1].origin, 5, 3});
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), warm(schema), out;
   input.Append(Row({Value(), Value::Bytes("x")}));
@@ -3791,7 +3814,7 @@ TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
       bool exhausted = false;
       for (size_t i = 0; i < kDefaultVectorSize; ++i) warm.Append(data);
       for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
-        ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+        ASSERT_SUCCESS(TestProcessChunk(select, &ctx, warm, &out, &exhausted));
     }
 
     ASSIGN_OR_ASSERT_FAIL(
@@ -3810,6 +3833,7 @@ TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
 }
 
 TEST(HighProgramTest, SharedSliceRootsSurviveLaterLanesAndFixedOutputs) {
+  TestTileBindPool tile_bind_pool;
   if (!BytecodeEnabled()) GTEST_SKIP();
   for (auto type : {ValueType::kVarChar, ValueType::kBytes}) {
     SCOPED_TRACE(static_cast<int>(type));
@@ -3850,10 +3874,11 @@ TEST(HighProgramTest, SharedSliceRootsSurviveLaterLanesAndFixedOutputs) {
                                                   : Value(std::string(text))}));
     constexpr std::array<uint32_t, 6> selection{4, 2, 0, 3, 4, 1};
     input.SetSelection(selection);
-    ProjectOp project(outputs, schema, {}, stage);
+    ProjectOp project(outputs, schema, stage);
     bool exhausted = false;
     DataChunk interpreted;
-    ASSERT_SUCCESS(project.Process(nullptr, input, &interpreted, &exhausted));
+    ASSERT_SUCCESS(
+        TestProcessChunk(project, nullptr, input, &interpreted, &exhausted));
     ASSERT_EQ(interpreted.Size(), input.Size());
     for (size_t i = 0; i < input.Size(); ++i)
       for (size_t j = 0; j < outputs.size(); ++j) {
@@ -3865,7 +3890,7 @@ TEST(HighProgramTest, SharedSliceRootsSurviveLaterLanesAndFixedOutputs) {
 
     if (!JitInt64Kernels::Available()) continue;
     std::vector<LambScalar::Input> views;
-    ASSERT_TRUE(BindStageInputs(input, item, views));
+    ASSERT_TRUE(tile_bind_pool.Bind(input, item, views));
     std::array<std::array<int64_t, selection.size()>, 4> bits{};
     std::array<std::array<uint64_t, (selection.size() + 63U) / 64U>, 4> nulls{};
     std::array<LambScalar::Output, 4> results{};
@@ -3891,6 +3916,7 @@ TEST(HighProgramTest, SharedSliceRootsSurviveLaterLanesAndFixedOutputs) {
 }
 
 TEST(HighProgramTest, SliceNullIfPreservesSharedLiteralAndComputedLeft) {
+  TestTileBindPool tile_bind_pool;
   const Schema schema("t", {Column("s", ValueType::kVarChar)});
   const auto s = ColumnValueExp("t.s");
   const std::string text = "a long literal outside inline storage";
@@ -3929,7 +3955,7 @@ TEST(HighProgramTest, SliceNullIfPreservesSharedLiteralAndComputedLeft) {
   input.Append(Row({Value("ab")}));
   input.Append(Row({Value()}));
   std::vector<LambScalar::Input> views;
-  ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
+  ASSERT_TRUE(tile_bind_pool.Bind(input, dag->stage, views));
   std::array<std::array<int64_t, 3>, 6> bits{};
   std::array<std::array<uint64_t, 1>, 6> nulls{};
   std::array<LambScalar::Output, 6> results{};
@@ -3956,8 +3982,8 @@ TEST(HighProgramTest, SliceNullIfPreservesSharedLiteralAndComputedLeft) {
     }
   };
   LambStageArena arena;
-  ASSERT_FALSE(InterpretNumericRoots(input, *dag, results).ok());
-  ASSERT_SUCCESS(InterpretNumericRoots(input, *dag, results, &arena));
+  ASSERT_FALSE(TestInterpretNumericRoots(input, *dag, results).ok());
+  ASSERT_SUCCESS(TestInterpretNumericRoots(input, *dag, results, &arena));
   check();
   arena.Reset();
   if (!JitInt64Kernels::Available()) return;
@@ -4008,6 +4034,7 @@ TEST(HighProgramTest, SliceDagRebasesIndependentLiteralFrames) {
 }
 
 TEST(HighProgramTest, SharedDateDefinitionsKeepDayAndNumericResultsDistinct) {
+  TestTileBindPool tile_bind_pool;
   const Schema schema(
       "t", {Column("d", ValueType::kDate), Column("n", ValueType::kInt64)});
   const auto d = ColumnValueExp("t.d"), n = ColumnValueExp("t.n");
@@ -4049,13 +4076,13 @@ TEST(HighProgramTest, SharedDateDefinitionsKeepDayAndNumericResultsDistinct) {
   LambProjectionStage::Bound dag{};
   dag.stage = stage->items.front();
   std::vector<LambScalar::Input> views;
-  ASSERT_TRUE(BindStageInputs(input, dag.stage, views));
+  ASSERT_TRUE(tile_bind_pool.Bind(input, dag.stage, views));
   std::array<std::array<int64_t, 4>, 4> values{};
   std::array<std::array<uint64_t, 1>, 4> nulls{};
   std::array<LambScalar::Output, 4> results{};
   for (size_t i = 0; i < results.size(); ++i)
     results[i] = {views.data(), nullptr, values[i].data(), nulls[i].data()};
-  ASSERT_SUCCESS(InterpretNumericRoots(input, dag, results));
+  ASSERT_SUCCESS(TestInterpretNumericRoots(input, dag, results));
   EXPECT_EQ(values[0][0], Value::Date("1969-11-29").DateDays());
   EXPECT_EQ(values[0][1], Value::Date("2024-02-29").DateDays());
   EXPECT_EQ(values[0], values[1]);
@@ -4074,12 +4101,13 @@ TEST(HighProgramTest, SharedDateDefinitionsKeepDayAndNumericResultsDistinct) {
         if (((nulls[i][row >> 6] >> (row & 63U)) & 1U) == 0)
           EXPECT_EQ(values[i][row], interpreted[i][row]);
   }
-  ProjectOp project(outputs, schema, {}, stage);
+  ProjectOp project(outputs, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   bool exhausted = false;
   for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
     DataChunk result;
-    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_SUCCESS(
+        TestProcessChunk(project, context, input, &result, &exhausted));
     ASSERT_EQ(result.Size(), input.Size());
     for (size_t row = 0; row < input.Size(); ++row) {
       for (size_t col = 0; col < outputs.size(); ++col) {
@@ -4354,7 +4382,7 @@ TEST(HighProgramTest, DynamicStringInRebindsProbeAndDefersCollationConflict) {
     }
     bool attempted = false;
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
-                          bound.Evaluate(plain, schema, &attempted));
+                          TestEvalBound(bound, plain, schema, &attempted));
 
     EXPECT_EQ(attempted, bound.kernel.has_value());
     EXPECT_EQ(output.ValueAt(0), Value(std::string_view(text) == "y"));
@@ -4372,7 +4400,7 @@ TEST(HighProgramTest, DynamicStringInRebindsProbeAndDefersCollationConflict) {
 
     const auto ast = expr->TryEvaluate(input.RowAt(0), schema);
     bool attempted = false;
-    auto result = bound.Evaluate(input, schema, &attempted);
+    auto result = TestEvalBound(bound, input, schema, &attempted);
 
     EXPECT_FALSE(attempted);
     ASSERT_EQ(result.GetStatus().GetCode(), ast.GetStatus().GetCode());
@@ -4593,6 +4621,7 @@ TEST(HighProgramTest, UntypedNullArithmeticKeepsPromotionAndOperandErrors) {
 }
 
 TEST(HighProgramTest, SharedNullIfRetainsLeftLaneAcrossConsumers) {
+  TestTileBindPool tile_bind_pool;
   const Schema schema(
       "t", {Column("x", ValueType::kDouble), Column("n", ValueType::kInt64)});
   auto x = ColumnValueExp("t.x"), n = ColumnValueExp("t.n");
@@ -4632,7 +4661,7 @@ TEST(HighProgramTest, SharedNullIfRetainsLeftLaneAcrossConsumers) {
   LambProjectionStage::Bound dag{};
   dag.stage = stage->items.front();
   std::vector<LambScalar::Input> views;
-  ASSERT_TRUE(BindStageInputs(input, dag.stage, views));
+  ASSERT_TRUE(tile_bind_pool.Bind(input, dag.stage, views));
   std::array<std::array<int64_t, 5>, 4> bits{};
   std::array<std::array<uint64_t, 1>, 4> nulls{};
   std::array<LambScalar::Output, 4> results{};
@@ -4650,7 +4679,7 @@ TEST(HighProgramTest, SharedNullIfRetainsLeftLaneAcrossConsumers) {
     }
   };
 
-  ASSERT_SUCCESS(InterpretNumericRoots(input, dag, results));
+  ASSERT_SUCCESS(TestInterpretNumericRoots(input, dag, results));
   check();
   if (JitInt64Kernels::Available()) {
     auto kernel = JitInt64Kernels::CompileStage(graph);
@@ -4663,6 +4692,7 @@ TEST(HighProgramTest, SharedNullIfRetainsLeftLaneAcrossConsumers) {
 }
 
 TEST(HighProgramTest, SharedNullIfEvaluatesCheckedRightForMissingLeft) {
+  TestTileBindPool tile_bind_pool;
   const Schema schema(
       "t", {Column("x", ValueType::kInt64), Column("n", ValueType::kInt64)});
   auto x = ColumnValueExp("t.x"), n = ColumnValueExp("t.n");
@@ -4683,7 +4713,7 @@ TEST(HighProgramTest, SharedNullIfEvaluatesCheckedRightForMissingLeft) {
   DataChunk input(schema);
   input.Append(Row({Value(), Value(INT64_MAX)}));
   std::vector<LambScalar::Input> views;
-  ASSERT_TRUE(BindStageInputs(input, dag.stage, views));
+  ASSERT_TRUE(tile_bind_pool.Bind(input, dag.stage, views));
   int64_t bits[2]{};
   uint64_t nulls[2]{};
   const LambScalar::Output results[] = {
@@ -4692,7 +4722,7 @@ TEST(HighProgramTest, SharedNullIfEvaluatesCheckedRightForMissingLeft) {
 
   auto expected = result->TryEvaluate(input.RowAt(0), schema);
   ASSERT_FALSE(expected.HasValue());
-  auto status = InterpretNumericRoots(input, dag, results);
+  auto status = TestInterpretNumericRoots(input, dag, results);
 
   EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
   if (JitInt64Kernels::Available()) {
@@ -4771,6 +4801,7 @@ TEST(HighProgramTest, TextDistinctnessEvaluatesBothNullableOperands) {
 }
 
 TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
+  TestTileBindPool tile_bind_pool;
   using Op = BinaryOperation;
   const Schema schema("t", {Column("s", ValueType::kVarChar),
                             Column("r", ValueType::kVarChar)});
@@ -4802,7 +4833,7 @@ TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
         bound.kernel = JitInt64Kernels::CompileStage(stage->program);
         ASSERT_TRUE(bound.kernel);
         std::vector<LambScalar::Input> views;
-        ASSERT_TRUE(BindStageInputs(input, *stage, views));
+        ASSERT_TRUE(tile_bind_pool.Bind(input, *stage, views));
         std::vector<int64_t> bits(input.Size());
         std::vector<uint64_t> nulls((input.Size() + 63U) / 64U);
         ASSERT_EQ(bound.kernel->RunStage(views.data(), bound.literals.data(),
@@ -4812,7 +4843,7 @@ TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
       }
       bool attempted = false;
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
-                            bound.Evaluate(input, schema, &attempted));
+                            TestEvalBound(bound, input, schema, &attempted));
 
       EXPECT_EQ(attempted, jit);
       for (size_t i = 0; i < input.Size(); ++i) {
@@ -4853,7 +4884,7 @@ TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
   }
   bool attempted = false;
   const auto expected = invalid->TryEvaluate(input.RowAt(0), schema);
-  const auto result = bad.Evaluate(input, schema, &attempted);
+  const auto result = TestEvalBound(bad, input, schema, &attempted);
   ASSERT_FALSE(expected.HasValue());
   ASSERT_FALSE(result.HasValue());
   EXPECT_EQ(result.GetStatus(), expected.GetStatus());
@@ -4874,6 +4905,7 @@ TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
 }
 
 TEST(HighProgramTest, LikeKernelRebindsExactPrefixAndEscapedPatterns) {
+  TestTileBindPool tile_bind_pool;
   using Op = BinaryOperation;
   ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
   const Schema schema("t", {Column("s", ValueType::kVarChar),
@@ -4935,7 +4967,7 @@ TEST(HighProgramTest, LikeKernelRebindsExactPrefixAndEscapedPatterns) {
       auto selected = input;
       selected.SetSelection(all);
       std::vector<LambScalar::Input> views;
-      ASSERT_TRUE(BindStageInputs(selected, *stage, views));
+      ASSERT_TRUE(tile_bind_pool.Bind(selected, *stage, views));
       std::vector<int64_t> bits(all.size());
       std::vector<uint64_t> nulls((all.size() + 63U) / 64U);
       for (const auto& pattern : std::vector<std::string>{
@@ -5151,6 +5183,7 @@ TEST(HighProgramTest, SliceBuiltinsCrossWordAndInlineStorageBoundaries) {
 }
 
 TEST(HighProgramTest, ConcatStagesOwnOutputsAndFeedSliceConsumers) {
+  TestTileBindPool tile_bind_pool;
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("r", ValueType::kVarChar),
             Column("b", ValueType::kBytes)});
@@ -5187,7 +5220,7 @@ TEST(HighProgramTest, ConcatStagesOwnOutputsAndFeedSliceConsumers) {
         bound.kernel = JitInt64Kernels::CompileStage(item->program);
         ASSERT_TRUE(bound.kernel);
         std::vector<LambScalar::Input> views;
-        ASSERT_TRUE(BindStageInputs(input, *item, views));
+        ASSERT_TRUE(tile_bind_pool.Bind(input, *item, views));
         std::vector<int64_t> bits(input.Size());
         std::vector<uint64_t> nulls((input.Size() + 63U) / 64U);
         LambStageArena arena;
@@ -5200,7 +5233,7 @@ TEST(HighProgramTest, ConcatStagesOwnOutputsAndFeedSliceConsumers) {
       }
       bool attempted = false;
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
-                            bound.Evaluate(input, schema, &attempted));
+                            TestEvalBound(bound, input, schema, &attempted));
 
       EXPECT_EQ(attempted, native);
       ASSERT_EQ(output.Size(), input.Size());
@@ -5377,7 +5410,7 @@ TEST(HighProgramTest,
       for (uint32_t row : {0U, 1U, 0U}) {
         input.SetSelection(std::array<uint32_t, 1>{row});
         bool attempted = false;
-        auto result = bound.Evaluate(input, schema, &attempted);
+        auto result = TestEvalBound(bound, input, schema, &attempted);
 
         EXPECT_EQ(attempted, jit);
         EXPECT_EQ(grant.UsedBytes(), 0U);
@@ -5515,6 +5548,7 @@ TEST(HighProgramTest, PaddingUsesInputUnitsAndPreservesErrorOrder) {
 }
 
 TEST(HighProgramTest, ReplaceSharesDynamicArgumentsAndBindsLiteralReplacement) {
+  TestTileBindPool tile_bind_pool;
   if (!BytecodeEnabled()) GTEST_SKIP();
   for (unsigned mask = 0; mask < 8; ++mask) {
     SCOPED_TRACE(mask);
@@ -5572,7 +5606,7 @@ TEST(HighProgramTest, ReplaceSharesDynamicArgumentsAndBindsLiteralReplacement) {
     ASSERT_EQ(graph.code[graph.outputs[0]].type, type);
     ASSERT_EQ(graph.code[graph.outputs[1]].type, type);
     std::vector<LambScalar::Input> views;
-    ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
+    ASSERT_TRUE(tile_bind_pool.Bind(input, dag->stage, views));
 
     for (bool native : {false, true}) {
       if (native && !JitInt64Kernels::Available()) continue;
@@ -5593,7 +5627,7 @@ TEST(HighProgramTest, ReplaceSharesDynamicArgumentsAndBindsLiteralReplacement) {
                              nullptr, nullptr, nullptr, &arena),
             input.Size());
       } else {
-        ASSERT_SUCCESS(InterpretNumericRoots(input, *dag, results, &arena));
+        ASSERT_SUCCESS(TestInterpretNumericRoots(input, *dag, results, &arena));
       }
       ASSERT_SUCCESS(arena.GetStatus());
 
@@ -5654,6 +5688,7 @@ TEST(HighProgramTest, TernaryDagValidatesAndTracksTheLengthDependency) {
 }
 
 TEST(HighProgramTest, SharedSubstringUsesTheThirdOperandAcrossRebindings) {
+  TestTileBindPool tile_bind_pool;
   if (!BytecodeEnabled()) GTEST_SKIP();
   for (auto type : {ValueType::kVarChar, ValueType::kBytes}) {
     SCOPED_TRACE(static_cast<int>(type));
@@ -5710,10 +5745,11 @@ TEST(HighProgramTest, SharedSubstringUsesTheThirdOperandAcrossRebindings) {
       EXPECT_EQ(graph.code[graph.outputs[2]].arity, 3U);
       EXPECT_EQ(graph.code[graph.outputs[3]].arity, 3U);
 
-      ProjectOp project(outputs, schema, {}, stage);
+      ProjectOp project(outputs, schema, stage);
       bool exhausted = false;
       DataChunk interpreted;
-      ASSERT_SUCCESS(project.Process(nullptr, input, &interpreted, &exhausted));
+      ASSERT_SUCCESS(
+          TestProcessChunk(project, nullptr, input, &interpreted, &exhausted));
       ASSERT_EQ(interpreted.Size(), input.Size());
       for (size_t lane = 0; lane < input.Size(); ++lane)
         for (size_t j = 0; j < outputs.size(); ++j) {
@@ -5725,7 +5761,7 @@ TEST(HighProgramTest, SharedSubstringUsesTheThirdOperandAcrossRebindings) {
 
       if (!JitInt64Kernels::Available()) continue;
       std::vector<LambScalar::Input> views;
-      ASSERT_TRUE(BindStageInputs(input, item, views));
+      ASSERT_TRUE(tile_bind_pool.Bind(input, item, views));
       std::array<std::array<int64_t, selection.size()>, 6> bits{};
       std::array<std::array<uint64_t, (selection.size() + 63U) / 64U>, 6>
           nulls{};
@@ -5796,7 +5832,7 @@ TEST(HighProgramTest, TernaryCallValidatesLastOperandAndKeysItsArity) {
     }
     bool attempted = false;
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
-                          bound.Evaluate(input, schema, &attempted));
+                          TestEvalBound(bound, input, schema, &attempted));
 
     EXPECT_EQ(attempted, JitInt64Kernels::Available());
     EXPECT_EQ(out.ValueAt(0), Value(third ? "b" : "bcd"));
@@ -5890,7 +5926,7 @@ TEST(HighProgramTest, TrimmedViewsSurviveInputAndTemporaryArenaDestruction) {
         input.Append(Row({Value("  " + body + "\t")}));
         bool attempted = false;
         ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
-                              bound.Evaluate(input, schema, &attempted));
+                              TestEvalBound(bound, input, schema, &attempted));
         EXPECT_EQ(attempted, native);
         result = std::move(out);
       }
@@ -6106,7 +6142,7 @@ TEST(HighProgramTest, SliceBranchChargesOnlySelectedLiteralDescriptor) {
       for (uint32_t row : {0U, 1U}) {
         input.SetSelection(std::array<uint32_t, 1>{row});
         bool attempted = false;
-        auto result = bound.Evaluate(input, schema, &attempted);
+        auto result = TestEvalBound(bound, input, schema, &attempted);
 
         EXPECT_EQ(attempted, native);
         EXPECT_EQ(grant.UsedBytes(), 0U);
@@ -6150,7 +6186,7 @@ TEST(HighProgramTest, ConcatBorrowsExistingSliceUnderTightGrant) {
         input.Append(Row({Value()}));
         bool attempted = false;
         ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
-                              bound.Evaluate(input, schema, &attempted));
+                              TestEvalBound(bound, input, schema, &attempted));
         EXPECT_EQ(attempted, native);
         result = std::move(out);
       }
@@ -6188,7 +6224,7 @@ TEST(HighProgramTest, FixedWidthResultsReuseOneSlabAcrossLanes) {
     }
     bool attempted = false;
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
-                          bound.Evaluate(input, schema, &attempted));
+                          TestEvalBound(bound, input, schema, &attempted));
 
     EXPECT_EQ(attempted, native);
     ASSERT_EQ(out.Size(), input.Size());
@@ -6199,6 +6235,7 @@ TEST(HighProgramTest, FixedWidthResultsReuseOneSlabAcrossLanes) {
 }
 
 TEST(HighProgramTest, ConcatArenaChargesOnlyLiveLanesAndBypassesSqlHandlers) {
+  TestTileBindPool tile_bind_pool;
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("i", ValueType::kInt64)});
   const auto s = ColumnValueExp("t.s"), i = ColumnValueExp("t.i");
@@ -6232,7 +6269,7 @@ TEST(HighProgramTest, ConcatArenaChargesOnlyLiveLanesAndBypassesSqlHandlers) {
       input.SetSelection(std::array<uint32_t, 3>{0, 1, active ? 2U : 0U});
       if (native) {
         std::vector<LambScalar::Input> views;
-        ASSERT_TRUE(BindStageInputs(input, *item, views));
+        ASSERT_TRUE(tile_bind_pool.Bind(input, *item, views));
         std::array<int64_t, 3> bits;
         std::array<uint64_t, 1> nulls;
         LambStageArena arena(&grant);
@@ -6250,7 +6287,7 @@ TEST(HighProgramTest, ConcatArenaChargesOnlyLiveLanesAndBypassesSqlHandlers) {
         }
       }
       bool attempted = false;
-      auto result = bound.Evaluate(input, schema, &attempted);
+      auto result = TestEvalBound(bound, input, schema, &attempted);
 
       EXPECT_EQ(attempted, native);
       EXPECT_EQ(grant.UsedBytes(), 0U);
@@ -6496,7 +6533,7 @@ TEST(HighProgramTest, TextCastFilterRebindsLiteralSlicesAcrossInvocations) {
       ASSERT_EQ(LambFilterStage::Match(expr, schema, &bound.literals), stage);
       bool attempted = false;
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
-                            bound.Evaluate(input, schema, &attempted));
+                            TestEvalBound(bound, input, schema, &attempted));
 
       EXPECT_EQ(attempted, native);
       for (size_t i = 0; i < input.Size(); ++i) {
@@ -6796,6 +6833,7 @@ TEST(HighProgramTest, BuiltinStageReplaysOnlyActiveDomainErrorsInLogicalOrder) {
 }
 
 TEST(HighProgramTest, BuiltinStageCatchesOnlyErrorsInTheProtectedExpression) {
+  TestTileBindPool tile_bind_pool;
   const Schema schema(
       "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kDouble),
             Column("z", ValueType::kInt64)});
@@ -6844,7 +6882,7 @@ TEST(HighProgramTest, BuiltinStageCatchesOnlyErrorsInTheProtectedExpression) {
   auto kernel = JitInt64Kernels::CompileSelection(filter->predicate->program);
   ASSERT_TRUE(kernel);
   std::vector<LambScalar::Input> views;
-  ASSERT_TRUE(BindStageInputs(input, *filter->predicate, views));
+  ASSERT_TRUE(tile_bind_pool.Bind(input, *filter->predicate, views));
   std::vector<uint32_t> rows(all.size());
   const auto count = kernel->RunSelection(views.data(), nullptr, all.data(),
                                           all.size(), rows.data());
@@ -6929,7 +6967,7 @@ TEST(HighProgramTest, UnaryFilterSkipsInvalidBoolOnlyOnDecisiveLanes) {
   bool attempted = false;
 
   ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
-                        bound.Evaluate(input, schema, &attempted));
+                        TestEvalBound(bound, input, schema, &attempted));
 
   EXPECT_FALSE(attempted);
   for (size_t i = 0; i < input.Size(); ++i) {
@@ -7005,7 +7043,7 @@ TEST(HighProgramTest, NumericBranchesEvaluateOnlySelectedArms) {
       input.SetSelection(std::array<uint32_t, 6>{1, 2, 0, 3, 1, 0});
       bool attempted = false;
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, values,
-                            bound.Evaluate(input, schema, &attempted));
+                            TestEvalBound(bound, input, schema, &attempted));
 
       EXPECT_EQ(attempted, jit);
       for (size_t i = 0; i < input.Size(); ++i) {
@@ -7020,8 +7058,9 @@ TEST(HighProgramTest, NumericBranchesEvaluateOnlySelectedArms) {
       input.SetSelection(std::array<uint32_t, 3>{0, error_row, 1});
       const auto ast = expr->TryEvaluate(input.RowAt(1), schema);
       ASSERT_FALSE(ast.GetStatus().ok());
-      EXPECT_EQ(bound.Evaluate(input, schema, &attempted).GetStatus().GetCode(),
-                ast.GetStatus().GetCode());
+      EXPECT_EQ(
+          TestEvalBound(bound, input, schema, &attempted).GetStatus().GetCode(),
+          ast.GetStatus().GetCode());
       EXPECT_EQ(attempted, jit);
     }
   };
@@ -7061,7 +7100,7 @@ TEST(HighProgramTest, SelectionEvaluatesBothScalarOperandsInLogicalOrder) {
   input.SetSelection(rows);
   bool exhausted = false, handled = false;
 
-  ASSERT_SUCCESS(op.Process(nullptr, input, &output, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, nullptr, input, &output, &exhausted));
   ASSERT_SUCCESS(
       ProcessInPlaceSelectionChunk(op, nullptr, &input, &exhausted, &handled));
 
@@ -7118,7 +7157,8 @@ TEST(HighProgramTest,
       input.SetSelection(std::array<uint32_t, 7>{5, 1, 2, 0, 5, 3, 2});
       bool handled = false, exhausted = false;
 
-      ASSERT_SUCCESS(root.Process(nullptr, input, &output, &exhausted));
+      ASSERT_SUCCESS(
+          TestProcessChunk(root, nullptr, input, &output, &exhausted));
       ASSERT_SUCCESS(ProcessInPlaceSelectionChunk(*worker, nullptr, &input,
                                                   &exhausted, &handled));
 
@@ -7139,7 +7179,7 @@ TEST(HighProgramTest,
       EXPECT_FALSE(handled);
       ASSERT_EQ(input.Size(), 3U);
       EXPECT_EQ(input.MapRowIndex(1), 4U);
-      EXPECT_EQ(root.Process(nullptr, input, &output, &exhausted),
+      EXPECT_EQ(TestProcessChunk(root, nullptr, input, &output, &exhausted),
                 error.GetStatus());
       EXPECT_TRUE(output.Empty());
       const auto observed = root.ObservedRows();
@@ -7198,11 +7238,11 @@ TEST(HighProgramTest, FilterObservationDistinguishesZeroOutputFromMissingData) {
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk input(schema), output;
   bool exhausted = false;
-  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &output, &exhausted));
   EXPECT_FALSE(op.ObservedRows());
 
   input.Append(Row({Value(42)}));
-  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &output, &exhausted));
   ASSERT_TRUE(output.Empty());
   const auto facts = op.ObservedRows();
   ASSERT_TRUE(facts);
@@ -7282,7 +7322,7 @@ TEST(HighProgramTest, ProjectionBindsPhysicalSlotsWithoutAnAttachedStage) {
   input.Append(Row({Value()}));
   input.SetSelection(std::array<uint32_t, 3>{1, 2, 1});
 
-  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &output, &exhausted));
 
   ASSERT_EQ(output.Size(), 3U);
   EXPECT_EQ(output.RowAt(0)[0], Value(10));
@@ -7301,7 +7341,7 @@ TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
   auto item = LambProjectionStage::Match(0, expr, schema);
   ASSERT_TRUE(item);
   stage->items.push_back(*item);
-  ProjectOp op({{"n", expr}}, schema, {}, stage);
+  ProjectOp op({{"n", expr}}, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk in(schema), out;
   bool exhausted = false;
@@ -7310,20 +7350,20 @@ TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
   in.Append(Row({Value(9)}));
   in.SetSelection(std::array<uint32_t, 3>{1, 0, 1});
 
-  ASSERT_SUCCESS(op.Process(&ctx, in, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, in, &out, &exhausted));
   ASSERT_EQ(out.Size(), 3U);
   EXPECT_EQ(out.RowAt(0)[0], Value(10));
   EXPECT_EQ(out.RowAt(1)[0], Value(5));
   EXPECT_EQ(out.RowAt(2)[0], Value(10));
 
   in.SetSelection(std::array<uint32_t, 1>{0});
-  ASSERT_SUCCESS(op.Process(&ctx, in, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, in, &out, &exhausted));
   ASSERT_EQ(out.Size(), 1U);
   EXPECT_EQ(out.RowAt(0)[0], Value(5));
   EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 2U : 0U);
 
   in.ColumnAt(0).SetConstant(Value(21), 2);
-  ASSERT_SUCCESS(op.Process(&ctx, in, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, in, &out, &exhausted));
   ASSERT_EQ(out.Size(), 1U);
   EXPECT_EQ(out.RowAt(0)[0], Value(22));
   EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 2U : 0U);
@@ -7331,7 +7371,7 @@ TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
   in = DataChunk(schema);
   in.Append(Row({Value()}));
   in.Append(Row({Value(-7)}));
-  ASSERT_SUCCESS(op.Process(&ctx, in, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, in, &out, &exhausted));
   ASSERT_EQ(out.Size(), 2U);
   EXPECT_TRUE(out.RowAt(0)[0].IsNull());
   EXPECT_EQ(out.RowAt(1)[0], Value(-6));
@@ -7406,20 +7446,20 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   const bool jit = JitInt64Kernels::Available() && BytecodeEnabled();
   EXPECT_EQ(exec.Metrics().lamb_project_jit_batches, jit ? 1U : 0U);
 
-  ProjectOp op(columns, schema, {}, stage);
+  ProjectOp op(columns, schema, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
   bool exhausted = false;
   DataChunk input(schema);
   input.Append(Row({Value(1)}));
   input.Append(Row({Value()}));
-  ASSERT_SUCCESS(op.Process(&ctx, input, &batch, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &batch, &exhausted));
   EXPECT_TRUE(batch.RowAt(1)[0].IsNull());
   EXPECT_TRUE(batch.RowAt(1)[1].IsNull());
   DataChunk selected(schema);
   selected.Append(Row({Value(INT64_MAX)}));
   selected.Append(Row({Value(7)}));
   selected.SetSelection(std::array<uint32_t, 1>{1});
-  ASSERT_SUCCESS(op.Process(&ctx, selected, &batch, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, selected, &batch, &exhausted));
   ASSERT_EQ(batch.Size(), 1U);
   EXPECT_EQ(batch.RowAt(0)[0], Value(12));
   EXPECT_EQ(batch.RowAt(0)[1], Value(-14));
@@ -7441,7 +7481,8 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
     DataChunk overflow(schema);
     overflow.Append(Row({Value(1)}));
     overflow.Append(Row({Value(value)}));
-    EXPECT_NE(op.Process(&ctx, overflow, &batch, &exhausted), Status::kSuccess);
+    EXPECT_NE(TestProcessChunk(op, &ctx, overflow, &batch, &exhausted),
+              Status::kSuccess);
     EXPECT_TRUE(batch.Empty());
   }
   // Both rejected batches count once each, including the checked failure.
@@ -7488,7 +7529,7 @@ TEST(HighProgramTest,
   bool exhausted = false;
   for (size_t budget : {1U, 1U << 20}) {
     SCOPED_TRACE(budget);
-    ProjectOp op(columns, schema, {}, stage);
+    ProjectOp op(columns, schema, stage);
     ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(budget));
     PipelineContext ctx(nullptr, std::move(grant), 1);
     OocQueryMetrics metrics;
@@ -7497,7 +7538,7 @@ TEST(HighProgramTest,
         budget > 1 && BytecodeEnabled() && JitInt64Kernels::Available();
     input.SetSelection(std::array<uint32_t, 6>{3, 1, 2, 1, 3, 2});
 
-    ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+    ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
 
     EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 1U : 0U);
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
@@ -7519,7 +7560,7 @@ TEST(HighProgramTest,
                               ? inc->TryEvaluate(input.RowAt(2), schema)
                               : ratio->TryEvaluate(input.RowAt(0), schema);
     ASSERT_FALSE(expected.HasValue());
-    const auto status = op.Process(&ctx, input, &out, &exhausted);
+    const auto status = TestProcessChunk(op, &ctx, input, &out, &exhausted);
 
     EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
     EXPECT_EQ(status.GetMessage(), expected.GetStatus().GetMessage());
@@ -7556,14 +7597,14 @@ TEST(HighProgramTest, ScalarStageKeepsOperandOrderAndReplaysLiveErrors) {
   std::swap(item.inputs[0], item.inputs[1]);
   EXPECT_FALSE(VerifyLamb(broken, high.Output()).ok());
 
-  ProjectOp op({{"v", expr}}, schema, {}, stage);
+  ProjectOp op({{"v", expr}}, schema, stage);
   DataChunk input(schema), out;
   input.Append(Row({Value(INT64_MAX), Value()}));
   input.Append(Row({Value(2), Value(7)}));
   input.Append(Row({Value(3), Value()}));
   input.SetSelection(std::array<uint32_t, 3>{1, 2, 1});
   bool exhausted = false;
-  ASSERT_SUCCESS(op.Process(nullptr, input, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, nullptr, input, &out, &exhausted));
   ASSERT_EQ(out.Size(), 3U);
   EXPECT_EQ(out.RowAt(0)[0], Value(-4));
   EXPECT_TRUE(out.RowAt(1)[0].IsNull());
@@ -7572,7 +7613,7 @@ TEST(HighProgramTest, ScalarStageKeepsOperandOrderAndReplaysLiveErrors) {
   input.SetSelection(std::array<uint32_t, 2>{1, 0});
   const auto expected = expr->TryEvaluate(input.RowAt(1), schema);
   ASSERT_FALSE(expected.HasValue());
-  EXPECT_EQ(op.Process(nullptr, input, &out, &exhausted).GetCode(),
+  EXPECT_EQ(TestProcessChunk(op, nullptr, input, &out, &exhausted).GetCode(),
             expected.GetStatus().GetCode());
   EXPECT_TRUE(out.Empty());
 }
@@ -7609,7 +7650,7 @@ TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
 
   // Reuse only the verified shape. Both literal slots change at binding.
   const std::vector<NamedExpression> columns{{"v", formula(2, 3)}};
-  ProjectOp op(columns, schema, {}, stage);
+  ProjectOp op(columns, schema, stage);
 
   PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
   bool exhausted = false;
@@ -7619,7 +7660,7 @@ TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
   input.Append(Row({Value(-4)}));
   input.SetSelection(std::array<uint32_t, 3>{2, 1, 2});
 
-  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
   ASSERT_EQ(out.Size(), 3U);
   EXPECT_EQ(out.RowAt(0)[0], Value(-5));
   EXPECT_TRUE(out.RowAt(1)[0].IsNull());
@@ -7631,7 +7672,7 @@ TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
     const auto expected =
         columns.front().expression->TryEvaluate(failing.RowAt(1), schema);
     ASSERT_FALSE(expected.HasValue());
-    const auto actual = op.Process(&ctx, failing, &out, &exhausted);
+    const auto actual = TestProcessChunk(op, &ctx, failing, &out, &exhausted);
     EXPECT_EQ(actual.GetCode(), expected.GetStatus().GetCode());
     EXPECT_TRUE(out.Empty());
   }
@@ -8050,7 +8091,7 @@ TEST(HighProgramTest, TopKValidatesWideSumsBeforeDiscardingGroups) {
     rows.Append(Row({Value(2), Value(1)}));
     if (cancel) rows.Append(Row({Value(2), Value(-1)}));
 
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, rows));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, rows));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     auto source = sink.Finalize(&ctx);
 
@@ -8116,7 +8157,7 @@ TEST(HighProgramTest, ComputedGroupKeyFeedsOnlyIdenticalBoundTransitions) {
       input.Append(Row({Value()}));
       input.Append(Row({Value(4)}));
 
-      ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
       if (spill) {
         ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
       }
@@ -8128,7 +8169,7 @@ TEST(HighProgramTest, ComputedGroupKeyFeedsOnlyIdenticalBoundTransitions) {
       size_t count = 0, nulls = 0;
       for (;;) {
         ASSIGN_OR_ASSERT_FAIL(
-            bool, got, source->NextBatch(&ctx, &rows, kDefaultVectorSize));
+            bool, got, TestNextChunk(*source, &ctx, &rows, kDefaultVectorSize));
         if (!got) break;
         for (size_t i = 0; i < rows.Size(); ++i) {
           const auto row = rows.RowAt(i);
@@ -8344,8 +8385,8 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
     bind(sink);
     ASSERT_SUCCESS(sink.Init(&ctx, 3));
 
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
-    ASSERT_SUCCESS(sink.Consume(&ctx, 2, input));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 2, input));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
@@ -8365,7 +8406,7 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
       if (stage) bind(sink);
       ASSERT_SUCCESS(sink.Init(&ctx, 1));
 
-      ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
       if (spill) {
         ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
       }
@@ -8375,7 +8416,7 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
       ASSERT_SUCCESS(source->Open(&ctx));
       DataChunk result;
       ASSIGN_OR_ASSERT_FAIL(
-          bool, got, source->NextBatch(&ctx, &result, kDefaultVectorSize));
+          bool, got, TestNextChunk(*source, &ctx, &result, kDefaultVectorSize));
 
       ASSERT_TRUE(got);
       ASSERT_EQ(result.Size(), 1U);
@@ -8402,7 +8443,7 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
     if (stage) bind(sink);
     ASSERT_SUCCESS(sink.Init(&ctx, 1));
 
-    const auto status = sink.Consume(&ctx, 0, failing);
+    const auto status = TestConsumeChunk(sink, &ctx, 0, failing);
 
     EXPECT_EQ(status.GetCode(), StatusCode::kIsInfinity);
     EXPECT_NE(status.GetMessage(), "integer overflow in SUM");
@@ -8441,10 +8482,11 @@ TEST(HighProgramTest, ScalarStateMergesWeightedAndPlainInputsAcrossWorkers) {
     ASSERT_SUCCESS(sink.Init(&ctx, 3));
     if (!empty) {
       const std::array<uint32_t, 3> weights{3, 5, 7};
-      ASSIGN_OR_ASSERT_FAIL(bool, accepted,
-                            sink.TryConsumeWeighted(&ctx, 0, input, weights));
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, accepted,
+          TestTryConsumeWeightedChunk(sink, &ctx, 0, input, weights));
       ASSERT_TRUE(accepted);
-      ASSERT_SUCCESS(sink.Consume(&ctx, 2, input));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 2, input));
       ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
     }
     ASSERT_SUCCESS(sink.Combine(&ctx));
@@ -8452,8 +8494,8 @@ TEST(HighProgramTest, ScalarStateMergesWeightedAndPlainInputsAcrossWorkers) {
                           sink.Finalize(&ctx));
     ASSERT_SUCCESS(source->Open(&ctx));
     DataChunk result;
-    ASSIGN_OR_ASSERT_FAIL(bool, got,
-                          source->NextBatch(&ctx, &result, kDefaultVectorSize));
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, got, TestNextChunk(*source, &ctx, &result, kDefaultVectorSize));
 
     ASSERT_TRUE(got);
     ASSERT_EQ(result.Size(), 1U);
@@ -8807,7 +8849,7 @@ TEST(HighProgramTest, SharedCteReplaysPartialBatchesAndIndependentWorkers) {
       DataChunk batch(schema);
       for (int x : {1, 2, 3})
         batch.Append(Row({Value(x + 3 * static_cast<int>(w))}));
-      ASSERT_SUCCESS(sink.Consume(&ctx, w, batch));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, w, batch));
     }
     if (spill) {
       ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
@@ -8820,7 +8862,7 @@ TEST(HighProgramTest, SharedCteReplaysPartialBatchesAndIndependentWorkers) {
       std::vector<int64_t> rows;
       DataChunk out;
       for (;;) {
-        ASSIGN_OR_ASSERT_FAIL(bool, got, source.NextBatch(&ctx, &out, 2));
+        ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(source, &ctx, &out, 2));
         if (!got) break;
         ASSERT_LE(out.Size(), 2U);
         for (size_t i = 0; i < out.Size(); ++i)
@@ -8835,7 +8877,7 @@ TEST(HighProgramTest, SharedCteReplaysPartialBatchesAndIndependentWorkers) {
       for (size_t w : {1U, 0U}) {
         DataChunk out;
         ASSIGN_OR_ASSERT_FAIL(bool, got,
-                              source.NextBatchParallel(&ctx, w, &out, 1));
+                              TestNextChunkParallel(source, &ctx, w, &out, 1));
         ASSERT_TRUE(got);
         EXPECT_EQ(out.RowAt(0)[0].AsInt64(), 1 + 3 * static_cast<int>(w));
       }
@@ -9212,7 +9254,7 @@ TEST(HighProgramTest, MaskedCallPreservesSelectionAndFirstError) {
       QueryExpressionExp(std::make_shared<SelectStatement>()));
   auto stage = std::make_shared<LambProjectionStage>();
   stage->masked_call = BinaryOperation::kOr;
-  ProjectOp op({{"x", expr}}, schema, {}, stage);
+  ProjectOp op({{"x", expr}}, schema, stage);
   DataChunk input(schema), output;
   input.Append(Row({Value(1), Value(3)}));
   input.Append(Row({Value(), Value(0)}));
@@ -9224,7 +9266,7 @@ TEST(HighProgramTest, MaskedCallPreservesSelectionAndFirstError) {
   bool exhausted = false;
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
 
-  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &output, &exhausted));
 
   EXPECT_EQ(calls.seen, (std::vector<int64_t>{0, 1, 0}));
   ASSERT_EQ(output.Size(), 4U);
@@ -9242,14 +9284,15 @@ TEST(HighProgramTest, MaskedCallPreservesSelectionAndFirstError) {
               std::string::npos);
   calls.seen.clear();
   input.SetSelection(std::array<uint32_t, 2>{3, 4});
-  const auto error = op.Process(&ctx, input, &output, &exhausted);
+  const auto error = TestProcessChunk(op, &ctx, input, &output, &exhausted);
   EXPECT_EQ(error.GetCode(), StatusCode::kInvalidArgument);
   EXPECT_TRUE(output.Empty());
   EXPECT_EQ(calls.seen, (std::vector<int64_t>{2}));
   calls.seen.clear();
   input.SetSelection(std::array<uint32_t, 1>{4});
-  ProjectOp next({{"x", expr}}, schema, {}, stage);
-  const auto multiple = next.Process(&ctx, input, &output, &exhausted);
+  ProjectOp next({{"x", expr}}, schema, stage);
+  const auto multiple =
+      TestProcessChunk(next, &ctx, input, &output, &exhausted);
   EXPECT_EQ(multiple.GetCode(), StatusCode::kInvalidArgument);
   EXPECT_NE(std::string(ToString(multiple)).find("more than one row"),
             std::string::npos);
@@ -11029,8 +11072,8 @@ TEST(HighProgramTest, HashFinalizationAloneCannotAuthorizeAProbe) {
   EXPECT_FALSE(probe.Open(&ctx).ok());
   EXPECT_FALSE(probe.OpenParallel(&ctx, 2).ok());
   DataChunk batch;
-  EXPECT_FALSE(probe.NextBatch(&ctx, &batch, 1).HasValue());
-  EXPECT_FALSE(probe.NextBatchParallel(&ctx, 0, &batch, 1).HasValue());
+  EXPECT_FALSE(TestNextChunk(probe, &ctx, &batch, 1).HasValue());
+  EXPECT_FALSE(TestNextChunkParallel(probe, &ctx, 0, &batch, 1).HasValue());
   EXPECT_FALSE(state->probe_opened);
 }
 
@@ -11043,7 +11086,7 @@ TEST(HighProgramTest, DriverNeverPublishesAfterAStageFailure) {
       return ++calls == stop ? Status::kNoSpace : Status::kSuccess;
     }
     Status Init(PipelineContext*, size_t) override { return Step(); }
-    Status Consume(PipelineContext*, size_t, const DataChunk&) override {
+    Status ConsumeTile(PipelineContext*, size_t, const TileView&) override {
       return Step();
     }
     Status Combine(PipelineContext*) override { return Step(); }
@@ -11974,15 +12017,19 @@ TEST(HighProgramTest, ParallelOutputDrainsPartialSelectedBatchesAcrossWaves) {
     bool SupportsParallelPull() const noexcept override { return true; }
     bool SupportsParallelRoot() const noexcept override { return true; }
     std::string Describe() const override { return "SelectedSource"; }
-    StatusOr<bool> NextBatch(PipelineContext*, DataChunk*, size_t) override {
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
       return StatusError(StatusCode::kRuntimeError, "unexpected serial pull");
     }
-    StatusOr<bool> NextBatchParallel(PipelineContext*, size_t id,
-                                     DataChunk* out, size_t) override {
+    StatusOr<bool> NextTileParallel(PipelineContext*, size_t id,
+                                    TileArena& arena, TileView* out,
+                                    size_t) override {
       if (next[id] == 5) return false;
       const int base = 100 * static_cast<int>(id) + 10 * next[id]++;
-      for (int i = 0; i < 3; ++i) out->Append(Row({Value(base + i)}));
-      out->SetSelection(std::array<uint32_t, 3>{2, 0, 2});
+      DataChunk tmp;
+      for (int i = 0; i < 3; ++i) tmp.Append(Row({Value(base + i)}));
+      tmp.SetSelection(std::array<uint32_t, 3>{2, 0, 2});
+      RETURN_IF_FAIL(TileViewFromDataChunk(tmp, arena, out));
       return true;
     }
   };
@@ -12044,11 +12091,7 @@ TEST(HighProgramTest, LastUseDonatesOnlyAfterAllReadersFinish) {
                                        {"k", ColumnName("t.k")},
                                        {"x2", ColumnName("t.x")},
                                        {"sum", add}};
-  Plan root = std::make_shared<ProjectionPlan>(source, outputs);
-  auto high = ImportHigh(root);
-  auto last = FindInstruction(high, root.get())->inputs.front().last_use;
-  last[0] = 0;
-  auto op = std::make_shared<ProjectOp>(outputs, source->GetSchema(), last);
+  auto op = std::make_shared<ProjectOp>(outputs, source->GetSchema());
   std::vector<std::shared_ptr<PipelineOperator>> ops{op};
   DataChunk src_chunk;
   src_chunk.Reset(source->GetSchema());
@@ -12140,7 +12183,8 @@ TEST(HighProgramTest, WaveBudgetsAccountForResidentStateBeforeWorkersStart) {
 
 TEST(HighProgramTest, RootStateExpiresAtEndOfStreamAndExplainSurvives) {
   struct Source final : PipelineSource {
-    StatusOr<bool> NextBatch(PipelineContext*, DataChunk*, size_t) override {
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
       return false;
     }
     std::string Describe() const override { return "LifetimeSource"; }
@@ -14064,16 +14108,16 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
                         coord.AcquireGrant(kGrant, kGrant, 50));
   PipelineContext ctx(nullptr, std::move(grant), 1);
 
-  ProjectOp op(cols, schema, {}, stage);
+  ProjectOp op(cols, schema, stage);
   ASSERT_SUCCESS(op.Open(&ctx));
-  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
   const size_t first_used = ctx.grant.UsedBytes();
   const bool jit = BytecodeEnabled() && JitInt64Kernels::Available();
   if (jit) EXPECT_GT(first_used, 0U);
 
   // Subsequent batches reuse the same reservation without growing UsedBytes.
   for (int iter = 0; iter < 3; ++iter) {
-    ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+    ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
     EXPECT_EQ(ctx.grant.UsedBytes(), first_used);
     ASSERT_EQ(out.Size(), 4U);
     EXPECT_EQ(out.RowAt(3), Row({Value(int64_t{4}), Value(int64_t{26})}));
@@ -14088,7 +14132,7 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
   ASSERT_FALSE(budget.TryReserveWithReclaim(MemoryPoolKind::kQuery, 512U << 10,
                                             &failure));
   ASSERT_TRUE(ctx.grant.SpillRequested());
-  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   EXPECT_EQ(out.RowAt(2), Row({Value(int64_t{3}), Value(int64_t{24})}));
   peer.ReleaseGrant();
@@ -14097,18 +14141,18 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
 
   // Re-acquires after pressure subsides and releases on explicit
   // ReleaseScratch.
-  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
   if (jit) EXPECT_EQ(ctx.grant.UsedBytes(), first_used);
   op.ReleaseScratch();
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 
   // Switching to a second grant releases the first grant's reservation.
-  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
   QueryMemoryCoordinator local_coord(nullptr);
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, other_grant,
                         local_coord.AcquireGrant(size_t{1} << 20));
   PipelineContext other_ctx(nullptr, std::move(other_grant), 1);
-  ASSERT_SUCCESS(op.Process(&other_ctx, input, &out, &exhausted));
+  ASSERT_SUCCESS(TestProcessChunk(op, &other_ctx, input, &out, &exhausted));
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   op.ReleaseScratch();
   EXPECT_EQ(other_ctx.grant.UsedBytes(), 0U);
@@ -14134,14 +14178,14 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
                         local_coord.AcquireGrant(size_t{1} << 20));
   PipelineContext agg_ctx(nullptr, std::move(agg_grant), 1);
   ASSERT_SUCCESS(sink.Init(&agg_ctx, 1));
-  ASSERT_SUCCESS(sink.Consume(&agg_ctx, 0, input));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &agg_ctx, 0, input));
   const size_t agg_used = agg_ctx.grant.UsedBytes();
-  ASSERT_SUCCESS(sink.Consume(&agg_ctx, 0, input));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &agg_ctx, 0, input));
   EXPECT_EQ(agg_ctx.grant.UsedBytes(), agg_used);
   ASSERT_SUCCESS(sink.OnSpillRequested(&agg_ctx));
   const size_t after_spill = agg_ctx.grant.UsedBytes();
   if (BytecodeEnabled()) EXPECT_LT(after_spill, agg_used);
-  ASSERT_SUCCESS(sink.Consume(&agg_ctx, 0, input));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &agg_ctx, 0, input));
   const size_t after_third = agg_ctx.grant.UsedBytes();
   if (BytecodeEnabled()) EXPECT_GT(after_third, after_spill);
   ASSERT_SUCCESS(sink.Combine(&agg_ctx));
@@ -14150,7 +14194,7 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
                         sink.Finalize(&agg_ctx));
   ASSERT_SUCCESS(src->Open(&agg_ctx));
   DataChunk res;
-  ASSIGN_OR_ASSERT_FAIL(bool, got, src->NextBatch(&agg_ctx, &res, 8));
+  ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &agg_ctx, &res, 8));
   ASSERT_TRUE(got);
   ASSERT_EQ(res.Size(), 1U);
   // 3 batches * (sum(1..4)=10, sum(20,22,24,26)=92)
@@ -14160,6 +14204,7 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
 }
 
 TEST(HighProgramTest, BindStageInputsBoolCheckUsesZoneMapAndNullBitmap) {
+  TestTileBindPool tile_bind_pool;
   Column bcol("b", ValueType::kInt64);
   bcol.SetBool(true);
   const Schema schema("t", {bcol});
@@ -14175,13 +14220,13 @@ TEST(HighProgramTest, BindStageInputsBoolCheckUsesZoneMapAndNullBitmap) {
   valid.Append(Row({Value(int64_t{1})}));
   valid.Append(Row({Value()}));
   std::vector<LambScalar::Input> views;
-  EXPECT_TRUE(BindStageInputs(valid, *item, views));
+  EXPECT_TRUE(tile_bind_pool.Bind(valid, *item, views));
 
   DataChunk all_null(schema, 2);
   all_null.Append(Row({Value()}));
   all_null.Append(Row({Value()}));
   views.clear();
-  EXPECT_TRUE(BindStageInputs(all_null, *item, views));
+  EXPECT_TRUE(tile_bind_pool.Bind(all_null, *item, views));
 
   // Uninitialized ZoneMap (AdoptColumns(..., false)) with >64 rows, testing
   // both all-null first word, non-null word, and invalid payload (>1 and -1).
@@ -14206,15 +14251,15 @@ TEST(HighProgramTest, BindStageInputsBoolCheckUsesZoneMapAndNullBitmap) {
   vals[129] = 99;  // Masked by NULL in tail word.
   nulls[129] = 1;
   views.clear();
-  EXPECT_TRUE(BindStageInputs(make_adopted(vals, nulls), *item, views));
+  EXPECT_TRUE(tile_bind_pool.Bind(make_adopted(vals, nulls), *item, views));
 
   nulls[129] = 0;  // Now live invalid payload 99.
   views.clear();
-  EXPECT_FALSE(BindStageInputs(make_adopted(vals, nulls), *item, views));
+  EXPECT_FALSE(tile_bind_pool.Bind(make_adopted(vals, nulls), *item, views));
 
   vals[129] = -1;  // Negative payload is also invalid for BOOL.
   views.clear();
-  EXPECT_FALSE(BindStageInputs(make_adopted(vals, nulls), *item, views));
+  EXPECT_FALSE(tile_bind_pool.Bind(make_adopted(vals, nulls), *item, views));
 }
 
 TEST(HighProgramTest, LambFactsEpistemicWrappersAndLattices) {
@@ -15641,9 +15686,9 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
       SCOPED_TRACE(ci);
       std::vector<uint32_t> rows;
-      ASSIGN_OR_ASSERT_FAIL(
-          bool, used_jit,
-          SelectStageRows(&ctx, chunks[ci], schema, fbound, binding, 1, rows));
+      ASSIGN_OR_ASSERT_FAIL(bool, used_jit,
+                            TestSelectStageRows(&ctx, chunks[ci], schema,
+                                                fbound, binding, 1, rows));
       EXPECT_TRUE(used_jit);
       EXPECT_EQ(rows, expected_selected(chunks[ci]));
     }
@@ -15653,9 +15698,10 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
     for (size_t ci : {size_t{0}, size_t{2}, size_t{4}}) {
       SCOPED_TRACE(ci);
       std::vector<uint32_t> rows;
-      ASSIGN_OR_ASSERT_FAIL(bool, used_jit,
-                            SelectStageRows(&ctx, chunks[ci], schema, fbound,
-                                            cold_binding, 100000, rows));
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, used_jit,
+          TestSelectStageRows(&ctx, chunks[ci], schema, fbound, cold_binding,
+                              100000, rows));
       EXPECT_TRUE(used_jit);
       EXPECT_EQ(rows, expected_selected(chunks[ci]));
     }
@@ -15683,8 +15729,9 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
       SCOPED_TRACE(ci);
       bool attempted = false;
-      ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
-                            bound.Evaluate(chunks[ci], schema, &attempted));
+      ASSIGN_OR_ASSERT_FAIL(
+          ColumnVector, out,
+          TestEvalBound(bound, chunks[ci], schema, &attempted));
       EXPECT_TRUE(attempted);
       ASSERT_EQ(out.Size(), chunks[ci].Size());
       for (size_t r = 0; r < chunks[ci].Size(); ++r) {
@@ -15707,8 +15754,10 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
       SCOPED_TRACE(ci);
       DataChunk sout, wout;
       bool exhausted = false;
-      ASSERT_SUCCESS(single.Process(&sctx, chunks[ci], &sout, &exhausted));
-      ASSERT_SUCCESS(wide.Process(&wctx, chunks[ci], &wout, &exhausted));
+      ASSERT_SUCCESS(
+          TestProcessChunk(single, &sctx, chunks[ci], &sout, &exhausted));
+      ASSERT_SUCCESS(
+          TestProcessChunk(wide, &wctx, chunks[ci], &wout, &exhausted));
       ASSERT_EQ(sout.Size(), chunks[ci].Size());
       ASSERT_EQ(wout.Size(), chunks[ci].Size());
       for (size_t r = 0; r < chunks[ci].Size(); ++r) {
@@ -15736,7 +15785,7 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
     auto check_fused = [&](const char* limit, std::span<const size_t> order) {
       const ScopedEnvVar env("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
       FilterOp filter(pred, schema, fstage, FilterOp::Estimate{kOrigin, 4, 2});
-      ProjectOp project({{"y", p1}}, schema, {}, pstage);
+      ProjectOp project({{"y", p1}}, schema, pstage);
       PipelineContext ctx(nullptr, QueryMemoryGrant{});
       for (size_t ci : order) {
         SCOPED_TRACE(ci);
@@ -15819,14 +15868,14 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
       sink.BindReduction({0}, {0}, nullptr, stages);
       EXPECT_SUCCESS(sink.Init(&ctx, 1));
       for (const DataChunk& c : chunks) {
-        EXPECT_SUCCESS(sink.Consume(&ctx, 0, c));
+        EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, c));
       }
       EXPECT_SUCCESS(sink.Combine(&ctx));
       auto src = sink.Finalize(&ctx);
       EXPECT_SUCCESS(src.GetStatus());
       EXPECT_SUCCESS(src.Value()->Open(&ctx));
       DataChunk res;
-      auto got = src.Value()->NextBatch(&ctx, &res, 16);
+      auto got = TestNextChunk(*src.Value(), &ctx, &res, 16);
       EXPECT_SUCCESS(got.GetStatus());
       EXPECT_TRUE(got.Value());
       EXPECT_EQ(res.Size(), 1U);
@@ -15949,7 +15998,7 @@ TEST(HighProgramTest, B3MergeLiteralCseEqGroupAndRebindGuard) {
   in.Append(Row({Value(int64_t{10}), Value(int64_t{0})}));
   auto check_rebind = [&](int64_t c0, int64_t c1, int64_t c2,
                           size_t expect_insts) {
-    ProjectOp op(make_outputs(c0, c1, c2), schema, {}, tmpl_stage);
+    ProjectOp op(make_outputs(c0, c1, c2), schema, tmpl_stage);
     std::ostringstream oss;
     op.DumpExplain(oss, 0);
     EXPECT_NE(oss.str().find("instructions=" + std::to_string(expect_insts)),
@@ -15957,7 +16006,7 @@ TEST(HighProgramTest, B3MergeLiteralCseEqGroupAndRebindGuard) {
         << oss.str();
     DataChunk out;
     bool exhausted = false;
-    ASSERT_SUCCESS(op.Process(nullptr, in, &out, &exhausted));
+    ASSERT_SUCCESS(TestProcessChunk(op, nullptr, in, &out, &exhausted));
     ASSERT_EQ(out.Size(), 1U);
     EXPECT_EQ(out.RowAt(0)[0], Value(10 + c0));
     EXPECT_EQ(out.RowAt(0)[1], Value(10 + c1));
@@ -15970,6 +16019,7 @@ TEST(HighProgramTest, B3MergeLiteralCseEqGroupAndRebindGuard) {
 }
 
 TEST(HighProgramTest, B3DerivedFrameMatchMergeAndCopyRelocation) {
+  TestTileBindPool tile_bind_pool;
   if (!BytecodeEnabled()) GTEST_SKIP();
   ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
   using Op = BinaryOperation;
@@ -16038,7 +16088,7 @@ TEST(HighProgramTest, B3DerivedFrameMatchMergeAndCopyRelocation) {
   chunk.Append(Row({Value(std::string(long_lit)), Value(int64_t{30})}));
   chunk.Append(Row({Value(std::string("aaa")), Value(int64_t{99})}));
   std::vector<LambScalar::Input> views;
-  ASSERT_TRUE(BindStageInputs(chunk, dag->stage, views));
+  ASSERT_TRUE(tile_bind_pool.Bind(chunk, dag->stage, views));
   int64_t ov[4][2]{};
   uint64_t on[4][1]{};
   const LambScalar::Output outs[] = {
@@ -16091,7 +16141,7 @@ TEST(HighProgramTest, B3StageProgramWiredAcrossFilterMapAndReduce) {
 
   const auto map_stage = high.Instructions().back().ProjectionStage();
   ASSERT_TRUE(map_stage && map_stage->HasFusedFilter());
-  ProjectOp project(outs, schema, {}, map_stage);
+  ProjectOp project(outs, schema, map_stage);
   std::ostringstream pex;
   project.DumpExplain(pex, 0);
   EXPECT_NE(pex.str().find("stage(domains=1,scan=1,project=2,pass=1,"
@@ -16139,6 +16189,7 @@ TEST(HighProgramTest, B3StageProgramWiredAcrossFilterMapAndReduce) {
 }
 
 TEST(HighProgramTest, B3MergeDoesNotWidenNestedMaskToRootMask) {
+  TestTileBindPool tile_bind_pool;
   using Op = BinaryOperation;
   using UO = UnaryOperation;
   const Schema schema(
@@ -16239,7 +16290,7 @@ TEST(HighProgramTest, B3MergeDoesNotWidenNestedMaskToRootMask) {
       for (uint32_t row : {0U, tc.active_row}) {
         input.SetSelection(std::array<uint32_t, 1>{row});
         std::vector<LambScalar::Input> views;
-        ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
+        ASSERT_TRUE(tile_bind_pool.Bind(input, dag->stage, views));
         int64_t ov[2][1]{};
         uint64_t on[2][1]{};
         const LambScalar::Output outs[] = {
@@ -16253,7 +16304,7 @@ TEST(HighProgramTest, B3MergeDoesNotWidenNestedMaskToRootMask) {
                                nullptr, nullptr, &arena);
           if (done == UINT64_MAX) st = arena.GetStatus();
         } else {
-          st = InterpretNumericRoots(input, *dag, outs, &arena);
+          st = TestInterpretNumericRoots(input, *dag, outs, &arena);
         }
         if (row == 0U) {
           ASSERT_SUCCESS(st);
@@ -16319,6 +16370,7 @@ TEST(HighProgramTest, C1StageOptWiringPlansRofAndCanonicalizesMergedDag) {
 }
 
 TEST(HighProgramTest, C1StageOptE6ExecutionParityInterpreterAndJit) {
+  TestTileBindPool tile_bind_pool;
   using Inst = LambScalar::Inst;
   using Kind = LambScalar::Kind;
   using MO = LambScalar::MaskOp;
@@ -16348,9 +16400,10 @@ TEST(HighProgramTest, C1StageOptE6ExecutionParityInterpreterAndJit) {
     for (size_t r = 0; r < input.Size(); ++r) {
       SCOPED_TRACE(r);
       one.SetSelection(std::array<uint32_t, 1>{static_cast<uint32_t>(r)});
+      TestTileBindPool tile_bind_pool;
       std::vector<LambScalar::Input> v_orig, v_opt;
-      ASSERT_TRUE(BindStageInputs(one, b_orig.stage, v_orig));
-      ASSERT_TRUE(BindStageInputs(one, b_opt.stage, v_opt));
+      ASSERT_TRUE(tile_bind_pool.Bind(one, b_orig.stage, v_orig));
+      ASSERT_TRUE(tile_bind_pool.Bind(one, b_opt.stage, v_opt));
       int64_t ov0[2][1]{}, ov1[2][1]{};
       uint64_t on0[2][1]{}, on1[2][1]{};
       const LambScalar::Output outs0[] = {
@@ -16360,8 +16413,8 @@ TEST(HighProgramTest, C1StageOptE6ExecutionParityInterpreterAndJit) {
           {v_opt.data(), nullptr, ov1[0], on1[0]},
           {nullptr, nullptr, ov1[1], on1[1]}};
       LambStageArena a0(nullptr), a1(nullptr);
-      const Status s0 = InterpretNumericRoots(one, b_orig, outs0, &a0);
-      const Status s1 = InterpretNumericRoots(one, b_opt, outs1, &a1);
+      const Status s0 = TestInterpretNumericRoots(one, b_orig, outs0, &a0);
+      const Status s1 = TestInterpretNumericRoots(one, b_opt, outs1, &a1);
       EXPECT_EQ(s0.GetCode(), s1.GetCode());
       if (s0.ok()) {
         for (int k = 0; k < 2; ++k) {
@@ -16648,15 +16701,14 @@ TEST(HighProgramTest, AmacProbeAndInlineLinkBucketMatchExactJoinSemantics) {
     std::vector<DataChunk> chunks;
     chunks.push_back(std::move(probe_chunk));
     OocAdaptiveHashProbeSource source(
-        join, std::make_shared<ChunkVectorSource>(std::move(chunks), "Probe"),
-        {});
+        join, MakeTestTileSource(std::move(chunks), "Probe"), {});
     PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
     std::vector<int64_t> out_keys;
     std::vector<bool> out_nulls;
     EXPECT_SUCCESS(source.Open(&ctx));
     while (true) {
       DataChunk out;
-      auto has = source.NextBatch(&ctx, &out, max_rows);
+      auto has = TestNextChunk(source, &ctx, &out, max_rows);
       EXPECT_SUCCESS(has.GetStatus());
       if (!has.HasValue() || !has.Value()) break;
       for (size_t r = 0; r < out.Size(); ++r) {
@@ -17916,9 +17968,9 @@ TEST(HighProgramTest,
     Status Init(PipelineContext* ctx, size_t w) override {
       return inner->Init(ctx, w);
     }
-    Status Consume(PipelineContext* ctx, size_t w,
-                   const DataChunk& in) override {
-      return inner->Consume(ctx, w, in);
+    Status ConsumeTile(PipelineContext* ctx, size_t w,
+                       const TileView& in) override {
+      return inner->ConsumeTile(ctx, w, in);
     }
     Status Combine(PipelineContext* ctx) override {
       return inner->Combine(ctx);

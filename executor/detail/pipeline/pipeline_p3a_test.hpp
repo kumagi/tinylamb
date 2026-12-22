@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "executor/detail/pipeline/pipeline_p3b_test.hpp"
 #include "executor/executor_base.hpp"
 
 namespace tinylamb::pipeline_p3a_test {

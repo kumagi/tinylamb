@@ -153,34 +153,27 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(
     const DataChunk& input, const Schema& schema, size_t threshold,
     size_t early_threshold, size_t& jit_batches, JitCompileSink jit_sink) {
   if (Empty()) return Status::kInvalidArgument;
-  auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
-  auto* bytecode = std::get_if<Bytecode>(&code_);
-  if (!rows_seen_) rows_seen_ = std::make_shared<std::atomic<size_t>>(0);
-  const bool reached =
-      R4bGate::ObserveRows(*rows_seen_, input.Size(), threshold,
-                           early_threshold, kDefaultVectorSize);
-  MaybePromoteStage(stage, input.Size(), reached, threshold, attempted_,
-                    cache_checked_, jit_sink,
-                    [&](const LambProjectionStage::Item& item,
-                        std::vector<LambScalar::DecimalInput>* decimals) {
-                      if (input.Empty() || input.Size() > kDefaultVectorSize ||
-                          !(predicate_ ? input.HasNamedLayout(schema)
-                                       : input.HasLayout(schema))) {
-                        return false;
-                      }
-                      std::vector<LambScalar::Input> views;
-                      return BindStageInputs(input, item, views, decimals);
-                    });
-  if (stage) {
+  if (std::holds_alternative<LambProjectionStage::Bound>(code_)) {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    RETURN_IF_FAIL(TileViewFromDataChunk(input, arena, &tile));
+    const bool allow_jit = !predicate_ || input.HasNamedLayout(schema);
+    if (allow_jit) {
+      return Evaluate(tile, schema, threshold, early_threshold, jit_batches,
+                      jit_sink);
+    }
+    // Preserve predicate named-layout guard on DataChunk callers without
+    // keeping a separate DataChunk Bound::Evaluate path.
+    auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
+    if (!rows_seen_) rows_seen_ = std::make_shared<std::atomic<size_t>>(0);
+    (void)R4bGate::ObserveRows(*rows_seen_, input.Size(), threshold,
+                               early_threshold, kDefaultVectorSize);
     bool attempted = false;
-    // Like bytecode, Projection binds by ordinal. AdoptColumns drops names
-    // when constructing the augmented CSE layout.
-    auto result = stage->Evaluate(input, schema, &attempted, predicate_,
-                                  nullptr, jit_sink);
-    if (attempted) ++jit_batches;
-    return result;
+    LambProjectionStage::Bound interp{stage->stage, stage->literals,
+                                      std::nullopt};
+    return interp.Evaluate(tile, schema, &attempted, nullptr, {});
   }
-  return bytecode->Evaluate(input, false, &jit_batches);
+  return std::get<Bytecode>(code_).Evaluate(input, false, &jit_batches);
 }
 
 StatusOr<ColumnVector> BatchExpression::Evaluate(

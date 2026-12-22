@@ -62,6 +62,7 @@
 namespace tinylamb {
 namespace {
 using namespace pipeline_p3a_test;
+using namespace pipeline_tile_test;
 
 TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
   struct Reader final : PipelineSource {
@@ -79,7 +80,8 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
           return Status::kInvalidArgument;
       return Status::kSuccess;
     }
-    StatusOr<bool> NextBatch(PipelineContext*, DataChunk*, size_t) override {
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
       return false;
     }
     std::string Describe() const override { return "Reader"; }
@@ -209,11 +211,13 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
         if (prior->finalizes != 1) return Status::kInvalidArgument;
       return Status::kSuccess;
     }
-    StatusOr<bool> NextBatch(PipelineContext*, DataChunk*, size_t) override {
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
       return Status::kInvalidArgument;
     }
-    StatusOr<bool> NextBatchParallel(PipelineContext*, size_t id,
-                                     DataChunk* out, size_t) override {
+    StatusOr<bool> NextTileParallel(PipelineContext*, size_t id,
+                                    TileArena& arena, TileView* out,
+                                    size_t) override {
       if (id >= slots.size()) return Status::kInvalidArgument;
       const auto batch = slots[id].pulls++;
       if (batch >= Batches(id)) {
@@ -225,11 +229,13 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
         return Status::kIOError;
       OocQueryScope::RecordDecode(stage + 1);
       ProcessMemoryBudget::Global().RecordSpillRead(2, 3);
-      out->Append(Row({Value(Token(id, batch))}));
+      DataChunk tmp;
+      tmp.Append(Row({Value(Token(id, batch))}));
+      RETURN_IF_FAIL(TileViewFromDataChunk(tmp, arena, out));
       return true;
     }
-    Status Consume(PipelineContext*, size_t id,
-                   const DataChunk& input) override {
+    Status ConsumeTile(PipelineContext*, size_t id,
+                       const TileView& input) override {
       if (id >= slots.size() || input.Size() != 1)
         return Status::kInvalidArgument;
       const auto batch = slots[id].consumed++;
@@ -368,7 +374,7 @@ void RestoreProcessBudget() noexcept {
 TEST(PipelineP3aTest, ReclaimReturnsSlackBeforeEvictingWorkerState) {
   struct Sink final : PipelineSink {
     Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
-    Status Consume(PipelineContext*, size_t, const DataChunk&) override {
+    Status ConsumeTile(PipelineContext*, size_t, const TileView&) override {
       return Status::kSuccess;
     }
     StatusOr<std::shared_ptr<PipelineSource>> Finalize(
@@ -426,13 +432,15 @@ TEST(PipelineP3aTest, ResumePreservesPendingInputAndCommittedPrefix) {
       ++opens;
       return Status::kSuccess;
     }
-    StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
-                             size_t) override {
+    StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                            size_t) override {
       if (cursor == 47 && retries++ == 0) {
         return StatusError(StatusCode::kMemoryLimitExceeded, "retry pull");
       }
       if (cursor == 103) return false;
-      out->Append(Row({Value(cursor++)}));
+      DataChunk tmp;
+      tmp.Append(Row({Value(cursor++)}));
+      RETURN_IF_FAIL(TileViewFromDataChunk(tmp, arena, out));
       return true;
     }
     std::string Describe() const override { return "PressureSource"; }
@@ -729,17 +737,18 @@ TEST(PipelineP3aTest, OocSortSinkValidatesSlotsAndWidthsAgainstChunks) {
   DataChunk input;
   input.Append(Row({Value(2)}));
   input.Append(Row({Value(1)}));
-  ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
 
   DataChunk wrong_width;
   wrong_width.Append(Row({Value(3), Value(4)}));
-  EXPECT_EQ(sink.Consume(&ctx, 0, wrong_width), Status::kInvalidArgument);
+  EXPECT_EQ(TestConsumeChunk(sink, &ctx, 0, wrong_width),
+            Status::kInvalidArgument);
 
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                         sink.Finalize(&ctx));
   ASSERT_SUCCESS(source->Open(&ctx));
   DataChunk output;
-  auto produced = source->NextBatch(&ctx, &output, 10);
+  auto produced = TestNextChunk(*source, &ctx, &output, 10);
   ASSERT_TRUE(produced.HasValue());
   ASSERT_TRUE(produced.Value());
   ASSERT_EQ(output.Size(), 2U);
@@ -768,11 +777,11 @@ TEST(PipelineP3aTest, BufferedIntSortGathersPayloadInStableOrder) {
         std::nullopt, 0, "BufferedSort");
     sink.SetOutputProjection({1}, Schema("t", {schema.GetColumn(1)}));
     ASSERT_SUCCESS(sink.Init(&ctx, 1));
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, first));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, first));
     if (request_spill) {
       ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
     }
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, second));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, second));
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                           sink.Finalize(&ctx));
     ASSERT_SUCCESS(source->Open(&ctx));
@@ -780,7 +789,7 @@ TEST(PipelineP3aTest, BufferedIntSortGathersPayloadInStableOrder) {
     std::vector<Row> actual;
     for (;;) {
       ASSIGN_OR_ASSERT_FAIL(bool, produced,
-                            source->NextBatch(&ctx, &output, 2));
+                            TestNextChunk(*source, &ctx, &output, 2));
       if (!produced) {
         break;
       }
@@ -957,13 +966,12 @@ TEST(PipelineP3aTest, HashJoinPreservesBuildRowAtMaxTileRow) {
   std::vector<DataChunk> chunks(1);
   chunks.front().Append(Row({Value(7)}));
   OocAdaptiveHashProbeSource source(
-      join, std::make_shared<ChunkVectorSource>(std::move(chunks), "Probe"),
-      {});
+      join, MakeTestTileSource(std::move(chunks), "Probe"), {});
   PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
   DataChunk out;
 
   ASSERT_SUCCESS(source.Open(&ctx));
-  ASSIGN_OR_ASSERT_FAIL(bool, has, source.NextBatch(&ctx, &out, 1));
+  ASSIGN_OR_ASSERT_FAIL(bool, has, TestNextChunk(source, &ctx, &out, 1));
 
   ASSERT_TRUE(has);
   ASSERT_EQ(out.Size(), 1U);
@@ -1030,7 +1038,7 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
     auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
     OocHashBuildSink sink(join);
     ASSERT_SUCCESS(sink.Init(&ctx, 2));
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSERT_EQ(join->build_tuples.has_value(), tuple);
     ASSERT_EQ(join->build_tile.has_value(), !tuple);
@@ -1096,7 +1104,7 @@ TEST(PipelineP3aTest, BuildMatchFlagsMustFitBeforePublication) {
     auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
     OocHashBuildSink sink(join);
     ASSERT_SUCCESS(sink.Init(&ctx, 2));
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSERT_TRUE(join->build_tile);
     join->resident_grant_cache->FlushUnusedCache();
@@ -1180,12 +1188,11 @@ TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
         PipelineContext ctx(nullptr, std::move(grant), 1);
         OocHashBuildSink sink(join);
         ASSERT_SUCCESS(sink.Init(&ctx, 1));
-        ASSERT_SUCCESS(sink.Consume(&ctx, 0, build));
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, build));
         ASSERT_SUCCESS(sink.Combine(&ctx));
         ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
         ASSERT_TRUE(join->tuple_index_ready);
-        auto input =
-            std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{probe});
+        auto input = MakeTestTileSource(std::vector<DataChunk>{probe});
         OocAdaptiveHashProbeSource source(join, input, {}, "Probe");
         ASSERT_TRUE(source.BindOutputColumns({1}, 5));
         ASSERT_SUCCESS(source.Open(&ctx));
@@ -1195,7 +1202,7 @@ TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
         const auto before = ctx.grant.UsedBytes();
 
         DataChunk out;
-        auto next = source.NextBatch(&ctx, &out, 4);
+        auto next = TestNextChunk(source, &ctx, &out, 4);
 
         EXPECT_EQ(ctx.grant.UsedBytes(), before);
         const bool native = guarded && !exhaust && JitInt64Kernels::Available();
@@ -1209,7 +1216,7 @@ TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
           while (next.HasValue() && next.Value()) {
             for (size_t i = 0; i < out.Size(); ++i)
               payload.push_back(out.RowAt(i)[0].AsInt64());
-            next = source.NextBatch(&ctx, &out, 4);
+            next = TestNextChunk(source, &ctx, &out, 4);
           }
           ASSERT_SUCCESS(next.GetStatus());
           EXPECT_EQ(ctx.lamb_select_jit_batches.load() > 0,
@@ -1396,7 +1403,7 @@ TEST(PipelineP3aTest, HashProbeKeepsOrderAndDuplicateChains) {
   chunks.push_back(std::move(nullable));
 
   auto probe_source = std::make_shared<OocAdaptiveHashProbeSource>(
-      join, std::make_shared<ChunkVectorSource>(std::move(chunks), "Probe"),
+      join, MakeTestTileSource(std::move(chunks), "Probe"),
       std::vector<std::shared_ptr<PipelineOperator>>{
           std::make_shared<FilterOp>(filter, probe_schema),
           std::make_shared<ProjectOp>(
@@ -1475,7 +1482,7 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsSharedChildMultiDistinctInO1Ram) {
     for (int64_t v = 1; v <= kDistinctVals; ++v) {
       chunk.Append(Row({Value(v)}));
     }
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
   }
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                         sink.Finalize(&ctx));
@@ -1483,7 +1490,8 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsSharedChildMultiDistinctInO1Ram) {
   std::vector<Row> rows;
   DataChunk out_chunk;
   while (true) {
-    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&ctx, &out_chunk, 64));
+    ASSIGN_OR_ASSERT_FAIL(bool, has,
+                          TestNextChunk(*out_src, &ctx, &out_chunk, 64));
     if (!has) {
       break;
     }
@@ -1535,7 +1543,7 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsGroupedMultiDistinctInO1Ram) {
       }
     }
     chunk.Append(Row({Value(int64_t{3}), Value(), Value()}));
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
   }
 
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
@@ -1544,7 +1552,8 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsGroupedMultiDistinctInO1Ram) {
   std::vector<Row> rows;
   DataChunk out_chunk;
   while (true) {
-    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&ctx, &out_chunk, 64));
+    ASSIGN_OR_ASSERT_FAIL(bool, has,
+                          TestNextChunk(*out_src, &ctx, &out_chunk, 64));
     if (!has) {
       break;
     }
@@ -1603,7 +1612,7 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsGroupedMultiDistinctAllNullGroup) {
   }
   chunk.Append(Row({Value(int64_t{2}), Value(), Value()}));
   chunk.Append(Row({Value(int64_t{2}), Value(), Value()}));
-  ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
 
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                         sink.Finalize(&ctx));
@@ -1611,7 +1620,8 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsGroupedMultiDistinctAllNullGroup) {
   std::vector<Row> rows;
   DataChunk out_chunk;
   while (true) {
-    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&ctx, &out_chunk, 64));
+    ASSIGN_OR_ASSERT_FAIL(bool, has,
+                          TestNextChunk(*out_src, &ctx, &out_chunk, 64));
     if (!has) {
       break;
     }
@@ -1688,14 +1698,15 @@ TEST(PipelineP3aTest, MultiDistinctFuseBitsetDrainAndMixedCollationSpill) {
     ++total_rows;
     total_x += 5;
 
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
     ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                           sink.Finalize(&ctx));
     ASSERT_SUCCESS(out_src->Open(&ctx));
     DataChunk out_chunk;
-    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&ctx, &out_chunk, 16));
+    ASSIGN_OR_ASSERT_FAIL(bool, has,
+                          TestNextChunk(*out_src, &ctx, &out_chunk, 16));
 
     ASSERT_TRUE(has);
     ASSERT_EQ(out_chunk.Size(), 1U);
@@ -1749,7 +1760,7 @@ TEST(PipelineP3aTest, MultiDistinctFuseBitsetDrainAndMixedCollationSpill) {
            Value(std::string(bin_s)).WithCollation(bin), Value(int64_t{3})}));
     }
     chunk.Append(Row({Value(int64_t{2}), Value(), Value(), Value(int64_t{7})}));
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
     ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
@@ -1759,7 +1770,7 @@ TEST(PipelineP3aTest, MultiDistinctFuseBitsetDrainAndMixedCollationSpill) {
     DataChunk out_chunk;
     while (true) {
       ASSIGN_OR_ASSERT_FAIL(bool, has,
-                            out_src->NextBatch(&ctx, &out_chunk, 64));
+                            TestNextChunk(*out_src, &ctx, &out_chunk, 64));
       if (!has) break;
       for (size_t r = 0; r < out_chunk.Size(); ++r) {
         rows.push_back(out_chunk.RowAt(r));
@@ -1811,7 +1822,7 @@ TEST(PipelineP3aTest,
     for (int64_t i = 0; i < 500; ++i) {
       chunk.Append(Row({Value(i % 7), Value(i)}));
     }
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
   }
 
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
@@ -1829,7 +1840,8 @@ TEST(PipelineP3aTest,
   size_t total_rows = 0;
   DataChunk out_chunk;
   while (true) {
-    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&ctx, &out_chunk, 64));
+    ASSIGN_OR_ASSERT_FAIL(bool, has,
+                          TestNextChunk(*out_src, &ctx, &out_chunk, 64));
     if (!has) {
       break;
     }
@@ -1939,8 +1951,7 @@ TEST(PipelineP3aTest, ParallelBlockingSinksMatchSerialInMemoryAndSpill) {
     // 1. OocSortSink (with FilterOp + ProjectOp)
     auto run_sort = [&](size_t requested_dop, size_t* seen_workers,
                         size_t* seen_dop) {
-      auto src = std::make_shared<ChunkVectorSource>(make_chunks(2400, 64),
-                                                     "SortInput");
+      auto src = MakeTestTileSource(make_chunks(2400, 64), "SortInput");
       Expression pred = BinaryExpressionExp(
           ColumnValueExp("v"), BinaryOperation::kGreaterThanEquals,
           ConstantValueExp(Value(int64_t{50})));
@@ -1999,8 +2010,7 @@ TEST(PipelineP3aTest, ParallelBlockingSinksMatchSerialInMemoryAndSpill) {
     // 2. OocDistinctSink
     auto run_distinct = [&](size_t requested_dop, size_t* seen_workers,
                             size_t* seen_dop) {
-      auto src = std::make_shared<ChunkVectorSource>(make_chunks(2400, 64),
-                                                     "DistinctInput");
+      auto src = MakeTestTileSource(make_chunks(2400, 64), "DistinctInput");
       auto sink = std::make_shared<OocDistinctSink>(
           schema, std::vector<slot_t>{0, 2}, "ParallelDistinct");
       EXPECT_TRUE(sink->SupportsParallelConsume());
@@ -2046,8 +2056,7 @@ TEST(PipelineP3aTest, ParallelBlockingSinksMatchSerialInMemoryAndSpill) {
     // 3. OocGroupAggSink
     auto run_group_agg = [&](size_t requested_dop, size_t* seen_workers,
                              size_t* seen_dop) {
-      auto src = std::make_shared<ChunkVectorSource>(make_chunks(2400, 64),
-                                                     "GroupAggInput");
+      auto src = MakeTestTileSource(make_chunks(2400, 64), "GroupAggInput");
       Schema out_schema("g", {Column("k", ValueType::kInt64),
                               Column("cnt", ValueType::kInt64),
                               Column("sum_v", ValueType::kInt64)});
@@ -2125,10 +2134,10 @@ TEST(PipelineP3aTest, ParallelBlockingSinksMatchSerialInMemoryAndSpill) {
       auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
       auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "Build");
       EXPECT_TRUE(build_sink->SupportsParallelConsume());
-      auto build_src = std::make_shared<ChunkVectorSource>(
-          std::move(build_chunks), "BuildInput");
-      auto probe_src = std::make_shared<ChunkVectorSource>(
-          std::move(probe_chunks), "ProbeInput");
+      auto build_src =
+          MakeTestTileSource(std::move(build_chunks), "BuildInput");
+      auto probe_src =
+          MakeTestTileSource(std::move(probe_chunks), "ProbeInput");
       auto join_src = std::make_shared<OocAdaptiveHashProbeSource>(
           jctx, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{},
           "HashJoin");
@@ -2189,7 +2198,7 @@ TEST(PipelineP3aTest, ParallelBlockingStageStaysSerialForDistinctOnAndLimitOp) {
 
   // DISTINCT ON depends on input order -> must stay at dop=1.
   {
-    auto src = std::make_shared<ChunkVectorSource>(make_chunks(), "Input");
+    auto src = MakeTestTileSource(make_chunks(), "Input");
     auto sink = std::make_shared<OocDistinctSink>(
         schema, std::vector<slot_t>{}, "DistinctOn",
         std::vector<Expression>{ColumnValueExp("k")});
@@ -2218,7 +2227,7 @@ TEST(PipelineP3aTest, ParallelBlockingStageStaysSerialForDistinctOnAndLimitOp) {
   // Stateful LimitOp in stage operators -> must stay at dop=1 even with a
   // parallel-capable OocSortSink.
   {
-    auto src = std::make_shared<ChunkVectorSource>(make_chunks(), "Input");
+    auto src = MakeTestTileSource(make_chunks(), "Input");
     auto limit_op = std::make_shared<LimitOp>(25, 5, true);
     EXPECT_FALSE(limit_op->IsParallelSafe());
     auto sink = std::make_shared<OocSortSink>(
@@ -2384,7 +2393,7 @@ TEST(PipelineP3aTest, OversizedKeyDoesNotReplaySpilledPrefix) {
                        out);
 
   ASSERT_SUCCESS(sink.Init(&ctx, 1));
-  ASSERT_SUCCESS(sink.Consume(&ctx, 0, batch));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, batch));
   ASSERT_SUCCESS(sink.Combine(&ctx));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, result,
                         sink.Finalize(&ctx));
@@ -2393,7 +2402,7 @@ TEST(PipelineP3aTest, OversizedKeyDoesNotReplaySpilledPrefix) {
   size_t count = 0;
   for (;;) {
     DataChunk rows;
-    ASSIGN_OR_ASSERT_FAIL(bool, more, result->NextBatch(&ctx, &rows));
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*result, &ctx, &rows));
     if (!more) break;
     for (size_t i = 0; i < rows.Size(); ++i) {
       const auto row = rows.RowAt(i);
@@ -2456,11 +2465,11 @@ TEST(PipelineP3aTest, SpillMergesSharedAndDemotedPartialLayouts) {
   batch.Append(Row({Value(7), Value()}));
 
   ASSERT_SUCCESS(sink.Init(&ctx, 1));
-  ASSERT_SUCCESS(sink.Consume(&ctx, 0, batch));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, batch));
   ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
   // A computed group key with a selection demotes the second batch.
   batch.SetSelection(std::vector<uint32_t>{1, 1, 2});
-  ASSERT_SUCCESS(sink.Consume(&ctx, 0, batch));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, batch));
   ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
   ASSERT_SUCCESS(sink.Combine(&ctx));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, result,
@@ -2468,12 +2477,12 @@ TEST(PipelineP3aTest, SpillMergesSharedAndDemotedPartialLayouts) {
   EXPECT_EQ(result->Describe().find("restore_states="), std::string::npos);
   ASSERT_SUCCESS(result->Open(&ctx));
   DataChunk rows;
-  ASSIGN_OR_ASSERT_FAIL(bool, got, result->NextBatch(&ctx, &rows));
+  ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*result, &ctx, &rows));
 
   ASSERT_TRUE(got);
   ASSERT_EQ(rows.Size(), 1U);
   EXPECT_EQ(rows.RowAt(0), Row({Value(8), Value(17), Value(4.25), Value(4)}));
-  ASSIGN_OR_ASSERT_FAIL(bool, more, result->NextBatch(&ctx, &rows));
+  ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*result, &ctx, &rows));
   EXPECT_FALSE(more);
 }
 
@@ -2505,7 +2514,7 @@ TEST(PipelineP3aTest, SharedStateRestoresAcrossSkewSortRuns) {
 
   ASSERT_SUCCESS(sink.Init(&ctx, 1));
   for (int i = 0; i < 40; ++i) {
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, batch));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, batch));
     ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
   }
   ASSERT_SUCCESS(sink.Combine(&ctx));
@@ -2513,14 +2522,14 @@ TEST(PipelineP3aTest, SharedStateRestoresAcrossSkewSortRuns) {
                         sink.Finalize(&ctx));
   ASSERT_SUCCESS(result->Open(&ctx));
   DataChunk rows;
-  ASSIGN_OR_ASSERT_FAIL(bool, got, result->NextBatch(&ctx, &rows));
+  ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*result, &ctx, &rows));
 
   EXPECT_GT(ctx.ooc_metrics.skew_fallbacks.load(), 0U);
   EXPECT_NE(result->Describe().find("restore_states=2/3"), std::string::npos);
   ASSERT_TRUE(got);
   ASSERT_EQ(rows.Size(), 1U);
   EXPECT_EQ(rows.RowAt(0), Row({key, Value(1.0), Value(120), Value(120)}));
-  ASSIGN_OR_ASSERT_FAIL(bool, more, result->NextBatch(&ctx, &rows));
+  ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*result, &ctx, &rows));
   EXPECT_FALSE(more);
 }
 
@@ -2554,8 +2563,8 @@ TEST(PipelineP3aTest, IntegerSumAndAverageShareOnlyTheTransition) {
     right.Append(Row({Value(0), Value()}));
 
     RETURN_IF_FAIL(sink.Init(&ctx, 2));
-    RETURN_IF_FAIL(sink.Consume(&ctx, 0, left));
-    RETURN_IF_FAIL(sink.Consume(&ctx, 1, right));
+    RETURN_IF_FAIL(TestConsumeChunk(sink, &ctx, 0, left));
+    RETURN_IF_FAIL(TestConsumeChunk(sink, &ctx, 1, right));
     RETURN_IF_FAIL(sink.Combine(&ctx));
     ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, result,
                      sink.Finalize(&ctx));
@@ -2572,7 +2581,7 @@ TEST(PipelineP3aTest, IntegerSumAndAverageShareOnlyTheTransition) {
     size_t seen = 0;
     for (;;) {
       DataChunk rows;
-      ASSIGN_OR_RETURN(bool, more, result->NextBatch(&ctx, &rows));
+      ASSIGN_OR_RETURN(bool, more, TestNextChunk(*result, &ctx, &rows));
       if (!more) break;
       for (size_t i = 0; i < rows.Size(); ++i) {
         const auto row = rows.RowAt(i);
@@ -2634,8 +2643,8 @@ TEST(PipelineP3aTest, GroupInsertionPreservesExactSumsAcrossRehashAndFlush) {
                                    ColumnValueExp("x"))},
         out);
     ASSERT_SUCCESS(sink.Init(&ctx, 2));
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, batch));
-    ASSERT_SUCCESS(sink.Consume(&ctx, 1, batch));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, batch));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 1, batch));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, result,
                           sink.Finalize(&ctx));
@@ -2648,7 +2657,7 @@ TEST(PipelineP3aTest, GroupInsertionPreservesExactSumsAcrossRehashAndFlush) {
     std::unordered_map<int64_t, Value> sums;
     for (;;) {
       DataChunk rows;
-      ASSIGN_OR_ASSERT_FAIL(bool, more, result->NextBatch(&ctx, &rows));
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*result, &ctx, &rows));
       if (!more) break;
       for (size_t i = 0; i < rows.Size(); ++i) {
         auto row = rows.RowAt(i);
@@ -2698,7 +2707,7 @@ TEST(PipelineP3aTest, AggregationComposesSelectionBeforeInputFilterAndSpill) {
 
       ASSERT_TRUE(sink.SupportsSelectionInput());
       ASSERT_SUCCESS(sink.Init(&ctx, 2));
-      ASSERT_SUCCESS(sink.Consume(&ctx, 1, batch));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 1, batch));
       ASSERT_SUCCESS(sink.Combine(&ctx));
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, result,
                             sink.Finalize(&ctx));
@@ -2707,7 +2716,7 @@ TEST(PipelineP3aTest, AggregationComposesSelectionBeforeInputFilterAndSpill) {
       std::unordered_map<int64_t, int64_t> sums;
       for (;;) {
         rows.Reset();
-        ASSIGN_OR_ASSERT_FAIL(bool, more, result->NextBatch(&ctx, &rows));
+        ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*result, &ctx, &rows));
         if (!more) break;
         for (size_t i = 0; i < rows.Size(); ++i) {
           auto row = rows.RowAt(i);
@@ -2757,12 +2766,13 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesSelectionDenseAndTopKHint) {
   }
   const std::array<uint32_t, 4> sel_idx{5, 3, 1, 0};
   dense_sel_chunk.SetSelection(sel_idx);
-  ASSERT_EQ(sink->Consume(&pctx, 0, dense_sel_chunk), Status::kSuccess);
+  ASSERT_EQ(TestConsumeChunk(*sink, &pctx, 0, dense_sel_chunk),
+            Status::kSuccess);
 
   DataChunk outlier_chunk(in_schema, 4);
   outlier_chunk.Append(Row({Value(int64_t{50000}), Value(int64_t{42})}));
   outlier_chunk.Append(Row({Value(), Value(int64_t{7})}));
-  ASSERT_EQ(sink->Consume(&pctx, 1, outlier_chunk), Status::kSuccess);
+  ASSERT_EQ(TestConsumeChunk(*sink, &pctx, 1, outlier_chunk), Status::kSuccess);
   ASSERT_EQ(sink->Combine(&pctx), Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                         sink->Finalize(&pctx));
@@ -2956,7 +2966,7 @@ TEST(PipelineP3aTest,
   install({BinaryExpressionExp(BinaryExpressionExp(k, kAdd, number(1)),
                                kGreaterThan, number(0))});
   for (size_t i = 0; i < 3; ++i) {
-    ASSIGN_OR_ASSERT_FAIL(bool, got, scan.NextBatch(&ctx, &batch, 2));
+    ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(scan, &ctx, &batch, 2));
 
     ASSERT_TRUE(got);
     ASSERT_EQ(batch.Size(), 2U);
@@ -2971,8 +2981,8 @@ TEST(PipelineP3aTest,
     else
       install({nonzero, positive});
     const auto before = ctx.lamb_select_jit_batches.load();
-    ASSIGN_OR_ASSERT_FAIL(bool, got,
-                          scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, got, TestNextChunk(scan, &ctx, &batch, kDefaultVectorSize));
 
     ASSERT_TRUE(got);
     ASSERT_EQ(batch.Size(), 3U);
@@ -2986,7 +2996,7 @@ TEST(PipelineP3aTest,
   ASSERT_TRUE(relational_detail::CompileScanFilter({positive}, schema)
                   .residual_program);
   install({positive});
-  const auto failure = scan.NextBatch(&ctx, &batch, kDefaultVectorSize);
+  const auto failure = TestNextChunk(scan, &ctx, &batch, kDefaultVectorSize);
   EXPECT_EQ(failure.GetStatus().GetCode(), StatusCode::kIsInfinity);
   EXPECT_TRUE(batch.Empty());
 
@@ -3000,8 +3010,8 @@ TEST(PipelineP3aTest,
                           FunctionCallExp("mod", {k, number(2)})}) {
     install({BinaryExpressionExp(rem, kEquals, number(0))});
     const auto before = select_batches();
-    ASSIGN_OR_ASSERT_FAIL(bool, got,
-                          scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, got, TestNextChunk(scan, &ctx, &batch, kDefaultVectorSize));
 
     ASSERT_TRUE(got);
     ASSERT_EQ(batch.Size(), 3U);
@@ -3017,7 +3027,7 @@ TEST(PipelineP3aTest,
   install({narrow}, false);
   const auto before = select_batches();
   ASSIGN_OR_ASSERT_FAIL(bool, got,
-                        scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
+                        TestNextChunk(scan, &ctx, &batch, kDefaultVectorSize));
 
   ASSERT_TRUE(got);
   ASSERT_EQ(batch.Size(), 3U);
@@ -3029,7 +3039,7 @@ TEST(PipelineP3aTest,
   // The zero divisor is rejected by the final clause only on the first scan.
   install({narrow, positive, nonzero}, false);
   ASSIGN_OR_ASSERT_FAIL(bool, matched,
-                        scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
+                        TestNextChunk(scan, &ctx, &batch, kDefaultVectorSize));
 
   ASSERT_TRUE(matched);
   ASSERT_EQ(batch.Size(), 1U);
@@ -3037,7 +3047,8 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(select_batches(), before);
 
   install({narrow, positive}, false);
-  const auto unsuppressed = scan.NextBatch(&ctx, &batch, kDefaultVectorSize);
+  const auto unsuppressed =
+      TestNextChunk(scan, &ctx, &batch, kDefaultVectorSize);
 
   EXPECT_EQ(unsuppressed.GetStatus().GetCode(), StatusCode::kIsInfinity);
   EXPECT_TRUE(batch.Empty());
@@ -3256,7 +3267,7 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     ASSERT_SUCCESS(scan.Open(&ctx));
     DataChunk batch;
     for (;;) {
-      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 37));
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(scan, &ctx, &batch, 37));
       if (!more) break;
       ASSERT_LE(batch.Size(), 37U);
       for (size_t r = 0; r < batch.Size(); ++r)
@@ -3277,7 +3288,7 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
 
     if (keys != 4) continue;
     ASSERT_SUCCESS(scan.Reset(&ctx));
-    ASSIGN_OR_ASSERT_FAIL(bool, first, scan.NextBatch(&ctx, &batch, 7));
+    ASSIGN_OR_ASSERT_FAIL(bool, first, TestNextChunk(scan, &ctx, &batch, 7));
     ASSERT_TRUE(first);
     ASSERT_FALSE(batch.Empty());
     ASSERT_GT(expected.size(), batch.Size());
@@ -3292,12 +3303,12 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     // An eager worker cannot restart a partially consumed page after losing
     // its visibility proof. The lazy iterator pinned the whole snapshot.
     if (!lazy) {
-      EXPECT_EQ(scan.NextBatch(&ctx, &batch, 37).GetStatus().GetCode(),
+      EXPECT_EQ(TestNextChunk(scan, &ctx, &batch, 37).GetStatus().GetCode(),
                 StatusCode::kConflicts);
       continue;
     }
     for (;;) {
-      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 37));
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(scan, &ctx, &batch, 37));
       if (!more) break;
       for (size_t r = 0; r < batch.Size(); ++r) {
         ASSERT_LT(seen, expected.size());
@@ -3386,7 +3397,7 @@ TEST(PipelineP3aTest, MixedPackedScanBoundsSpecializationsAndReusesLayouts) {
   size_t seen = 0;
   DataChunk batch;
   for (;;) {
-    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, group));
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(scan, &ctx, &batch, group));
     if (!more) break;
     for (size_t row = 0; row < batch.Size(); ++row) {
       ASSERT_LT(seen, expected.size());
@@ -3483,7 +3494,8 @@ void CheckRunMultiplicity(bool rle) {
   weights.size = 1;
   DataChunk batch;
   ASSIGN_OR_ASSERT_FAIL(
-      bool, first, scan.PullBatch(&ctx, std::nullopt, &batch, 37, &weights));
+      bool, first,
+      TestPullChunk(scan, &ctx, std::nullopt, &batch, 37, &weights));
   ASSERT_TRUE(first);
   EXPECT_EQ(weights.size, 0U);
   ASSERT_EQ(batch.Size(), 37U);
@@ -3495,7 +3507,8 @@ void CheckRunMultiplicity(bool rle) {
   {
     Transaction::ScopedThreadStatementDeadline expired(1);
     weights.size = 1;
-    auto cancelled = scan.PullBatch(&ctx, std::nullopt, &batch, 37, &weights);
+    auto cancelled =
+        TestPullChunk(scan, &ctx, std::nullopt, &batch, 37, &weights);
     EXPECT_EQ(cancelled.GetStatus().GetCode(), StatusCode::kQueryCanceled);
     EXPECT_EQ(weights.size, 0U);
     EXPECT_TRUE(batch.Empty());
@@ -3504,7 +3517,8 @@ void CheckRunMultiplicity(bool rle) {
   bool folded = false;
   for (;;) {
     ASSIGN_OR_ASSERT_FAIL(
-        bool, more, scan.PullBatch(&ctx, std::nullopt, &batch, 37, &weights));
+        bool, more,
+        TestPullChunk(scan, &ctx, std::nullopt, &batch, 37, &weights));
     if (!more) break;
     if (weights.size) ASSERT_EQ(weights.size, batch.Size());
     size_t logical = 0;
@@ -3637,7 +3651,8 @@ void CheckRunColumns(bool rle) {
   bool folded = false;
   for (;;) {
     ASSIGN_OR_ASSERT_FAIL(
-        bool, more, scan.PullBatch(&ctx, std::nullopt, &batch, 137, &weights));
+        bool, more,
+        TestPullChunk(scan, &ctx, std::nullopt, &batch, 137, &weights));
     if (!more) break;
     if (weights.size) {
       ASSERT_EQ(weights.size, batch.Size());
@@ -3751,7 +3766,7 @@ TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {
       DataChunk batch;
       for (;;) {
         ASSIGN_OR_ASSERT_FAIL(bool, more,
-                              scan.NextBatchParallel(&ctx, w, &batch, 37));
+                              TestNextChunkParallel(scan, &ctx, w, &batch, 37));
         if (!more) break;
         for (size_t r = 0; r < batch.Size(); ++r) {
           auto key = static_cast<size_t>(batch.RowAt(r)[0].AsInt64());
@@ -3799,7 +3814,7 @@ TEST(PipelineP3aTest,
   for (auto* source : {&blocked, &scan}) {
     ASSERT_SUCCESS(source->OpenParallel(&ctx, 1));
     ASSIGN_OR_ASSERT_FAIL(bool, more,
-                          source->NextBatchParallel(&ctx, 0, &batch, 7));
+                          TestNextChunkParallel(*source, &ctx, 0, &batch, 7));
     ASSERT_TRUE(more);
     ASSERT_EQ(batch.Size(), 7U);
   }
@@ -3818,7 +3833,7 @@ TEST(PipelineP3aTest,
       ++seen;
     }
     ASSIGN_OR_ASSERT_FAIL(bool, more,
-                          scan.NextBatchParallel(&ctx, 0, &batch, 37));
+                          TestNextChunkParallel(scan, &ctx, 0, &batch, 37));
     if (!more) break;
     ASSERT_FALSE(batch.Empty());
   }
@@ -3830,8 +3845,9 @@ TEST(PipelineP3aTest,
   ASSERT_TRUE(writer.txn_.AddWriteSet(positions.front()));
   ASSERT_TRUE(snapshot.MatchesLayout(facts));
   ASSERT_TRUE(reader.txn_.HasPageVersionChains(facts.FirstPageId()));
-  EXPECT_EQ(blocked.NextBatchParallel(&ctx, 0, &batch, 7).GetStatus().GetCode(),
-            StatusCode::kConflicts);
+  EXPECT_EQ(
+      TestNextChunkParallel(blocked, &ctx, 0, &batch, 7).GetStatus().GetCode(),
+      StatusCode::kConflicts);
   ASSERT_SUCCESS(blocked.Reset(&ctx));
   ASSERT_SUCCESS(writer.Abort());
   ASSERT_SUCCESS(reader.Abort());
@@ -3919,7 +3935,7 @@ TEST(PipelineP3aTest, ParallelTableScanSourceLsTableFastPathAndMvccFallback) {
   size_t scanned = 0;
   ASSIGN_OR_ASSERT_FAIL(
       bool, got_first,
-      direct_src.NextBatchParallel(&pctx2, 0, &batch, kDefaultVectorSize));
+      TestNextChunkParallel(direct_src, &pctx2, 0, &batch, kDefaultVectorSize));
   ASSERT_TRUE(got_first);
   scanned += batch.Size();
 
@@ -3938,9 +3954,9 @@ TEST(PipelineP3aTest, ParallelTableScanSourceLsTableFastPathAndMvccFallback) {
   EXPECT_FALSE(snapshot.AllVisible(tbl, ro2.txn_));
 
   while (true) {
-    ASSIGN_OR_ASSERT_FAIL(
-        bool, has_more,
-        direct_src.NextBatchParallel(&pctx2, 0, &batch, kDefaultVectorSize));
+    ASSIGN_OR_ASSERT_FAIL(bool, has_more,
+                          TestNextChunkParallel(direct_src, &pctx2, 0, &batch,
+                                                kDefaultVectorSize));
     if (!has_more) {
       break;
     }
@@ -3972,22 +3988,22 @@ TEST(PipelineP3aTest, VectorSourcesReleaseGrantAndStorageOnLastWorkerEof) {
     }
     chunks.push_back(std::move(dc));
   }
-  ChunkVectorSource chunk_src(std::move(chunks), "Chunks", std::move(c_guard),
-                              std::move(c_cache));
+  TileVectorSource chunk_src(MakeTestTiles(chunks), "Chunks",
+                             std::move(c_guard), std::move(c_cache));
   PipelineContext c_pctx(&ro, QueryMemoryGrant(), 2);
   ASSERT_EQ(chunk_src.OpenParallel(&c_pctx, 2), Status::kSuccess);
   DataChunk out;
   while (true) {
-    ASSIGN_OR_ASSERT_FAIL(bool, ok,
-                          chunk_src.NextBatchParallel(&c_pctx, 0, &out, 4));
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, ok, TestNextChunkParallel(chunk_src, &c_pctx, 0, &out, 4));
     if (!ok) {
       break;
     }
   }
   const size_t active_before_last = chunk_grant.ActiveConsumerCount();
   while (true) {
-    ASSIGN_OR_ASSERT_FAIL(bool, ok,
-                          chunk_src.NextBatchParallel(&c_pctx, 1, &out, 4));
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, ok, TestNextChunkParallel(chunk_src, &c_pctx, 1, &out, 4));
     if (!ok) {
       break;
     }
@@ -4014,7 +4030,7 @@ TEST(PipelineP3aTest, VectorSourcesReleaseGrantAndStorageOnLastWorkerEof) {
   ASSERT_EQ(row_src.OpenParallel(&r_pctx, 2), Status::kSuccess);
   while (true) {
     ASSIGN_OR_ASSERT_FAIL(bool, ok,
-                          row_src.NextBatchParallel(&r_pctx, 0, &out, 4));
+                          TestNextChunkParallel(row_src, &r_pctx, 0, &out, 4));
     if (!ok) {
       break;
     }
@@ -4022,7 +4038,7 @@ TEST(PipelineP3aTest, VectorSourcesReleaseGrantAndStorageOnLastWorkerEof) {
   const size_t row_active_before_last = row_grant.ActiveConsumerCount();
   while (true) {
     ASSIGN_OR_ASSERT_FAIL(bool, ok,
-                          row_src.NextBatchParallel(&r_pctx, 1, &out, 4));
+                          TestNextChunkParallel(row_src, &r_pctx, 1, &out, 4));
     if (!ok) {
       break;
     }
@@ -4122,7 +4138,7 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesDoubleKeysNanNegZeroAndNull) {
   OocGroupAggSink sink(in_schema, group_keys, aggs, out_schema);
   PipelineContext pctx(nullptr, QueryMemoryGrant(), 1);
   ASSERT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
-  ASSERT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+  ASSERT_EQ(TestConsumeChunk(sink, &pctx, 0, chunk), Status::kSuccess);
   ASSERT_EQ(sink.Combine(&pctx), Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                         sink.Finalize(&pctx));
@@ -4132,7 +4148,7 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesDoubleKeysNanNegZeroAndNull) {
   DataChunk out_chunk;
   while (true) {
     ASSIGN_OR_ASSERT_FAIL(bool, has_more,
-                          out_src->NextBatch(&pctx, &out_chunk, 64));
+                          TestNextChunk(*out_src, &pctx, &out_chunk, 64));
     if (!has_more) {
       break;
     }
@@ -4208,7 +4224,8 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptiveDenseSpanAndSaltedHashDemotion) {
           expected[k].first += i + 1;
           expected[k].second += 1;
         }
-        ASSERT_EQ(sink->Consume(&pctx, 0, dense_chunk), Status::kSuccess);
+        ASSERT_EQ(TestConsumeChunk(*sink, &pctx, 0, dense_chunk),
+                  Status::kSuccess);
 
         DataChunk demote_chunk(in_schema, 256);
         demote_chunk.Append(Row({Value(int64_t{500000}), Value(int64_t{42})}));
@@ -4224,7 +4241,8 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptiveDenseSpanAndSaltedHashDemotion) {
           expected[k].first += v;
           expected[k].second += 1;
         }
-        ASSERT_EQ(sink->Consume(&pctx, 0, demote_chunk), Status::kSuccess);
+        ASSERT_EQ(TestConsumeChunk(*sink, &pctx, 0, demote_chunk),
+                  Status::kSuccess);
         ASSERT_EQ(sink->Combine(&pctx), Status::kSuccess);
         ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                               sink->Finalize(&pctx));
@@ -4232,7 +4250,7 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptiveDenseSpanAndSaltedHashDemotion) {
         DataChunk out_chunk;
         while (true) {
           ASSIGN_OR_ASSERT_FAIL(bool, more,
-                                out_src->NextBatch(&pctx, &out_chunk, 64));
+                                TestNextChunk(*out_src, &pctx, &out_chunk, 64));
           if (!more) break;
           for (size_t r = 0; r < out_chunk.Size(); ++r) {
             result.push_back(out_chunk.RowAt(r));
@@ -4279,7 +4297,7 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptiveDenseSpanAndSaltedHashDemotion) {
     str_chunk.Append(Row({Value(std::string(key)), Value(val)}));
     expected_str[key] += val;
   }
-  ASSERT_EQ(sink->Consume(&pctx, 0, str_chunk), Status::kSuccess);
+  ASSERT_EQ(TestConsumeChunk(*sink, &pctx, 0, str_chunk), Status::kSuccess);
   ASSERT_EQ(sink->Combine(&pctx), Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, str_out,
                         sink->Finalize(&pctx));
@@ -4288,7 +4306,7 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptiveDenseSpanAndSaltedHashDemotion) {
   std::vector<Row> str_rows;
   while (true) {
     ASSIGN_OR_ASSERT_FAIL(bool, more,
-                          str_out->NextBatch(&pctx, &out_chunk, 64));
+                          TestNextChunk(*str_out, &pctx, &out_chunk, 64));
     if (!more) break;
     for (size_t r = 0; r < out_chunk.Size(); ++r) {
       str_rows.push_back(out_chunk.RowAt(r));
@@ -4349,7 +4367,7 @@ TEST(PipelineP3aTest, CompactGroupAggSharesExprStatesAndNonNullCount) {
                    Value(1e16), Value(0.0), Value(int64_t{10})}));
     c1.Append(Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{0}),
                    Value(1.0), Value(0.0), Value()}));
-    ASSERT_EQ(sink.Consume(&pctx, 0, c1), Status::kSuccess);
+    ASSERT_EQ(TestConsumeChunk(sink, &pctx, 0, c1), Status::kSuccess);
     if (force_spill) {
       ASSERT_EQ(sink.OnSpillRequested(&pctx), Status::kSuccess);
     }
@@ -4357,7 +4375,7 @@ TEST(PipelineP3aTest, CompactGroupAggSharesExprStatesAndNonNullCount) {
     DataChunk c2(in_schema, 8);
     c2.Append(Row({Value(int64_t{1}), Value(int64_t{-1}), Value(int64_t{0}),
                    Value(-1e16), Value(0.0), Value(int64_t{20})}));
-    ASSERT_EQ(sink.Consume(&pctx, 0, c2), Status::kSuccess);
+    ASSERT_EQ(TestConsumeChunk(sink, &pctx, 0, c2), Status::kSuccess);
     ASSERT_EQ(sink.Combine(&pctx), Status::kSuccess);
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                           sink.Finalize(&pctx));
@@ -4369,7 +4387,8 @@ TEST(PipelineP3aTest, CompactGroupAggSharesExprStatesAndNonNullCount) {
 
     ASSERT_EQ(out_src->Open(&pctx), Status::kSuccess);
     DataChunk out_chunk;
-    ASSIGN_OR_ASSERT_FAIL(bool, got, out_src->NextBatch(&pctx, &out_chunk, 16));
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          TestNextChunk(*out_src, &pctx, &out_chunk, 16));
     ASSERT_TRUE(got);
     ASSERT_EQ(out_chunk.Size(), 1U);
     const Row r = out_chunk.RowAt(0);
@@ -4402,14 +4421,15 @@ TEST(PipelineP3aTest, CompactGroupAggSharesExprStatesAndNonNullCount) {
                        Value(0.0), Value(0.0), Value(int64_t{1})}));
   ov_chunk.Append(Row({Value(int64_t{1}), Value(int64_t{5}), Value(int64_t{0}),
                        Value(0.0), Value(0.0), Value(int64_t{2})}));
-  ASSERT_EQ(ov_sink.Consume(&pctx, 0, ov_chunk), Status::kSuccess);
+  ASSERT_EQ(TestConsumeChunk(ov_sink, &pctx, 0, ov_chunk), Status::kSuccess);
   ASSERT_EQ(ov_sink.Combine(&pctx), Status::kSuccess);
   auto ov_res = ov_sink.Finalize(&pctx);
   if (ov_res.HasValue()) {
     ASSERT_EQ(ov_res.Value()->Open(&pctx), Status::kSuccess);
     DataChunk tmp;
-    EXPECT_EQ(ov_res.Value()->NextBatch(&pctx, &tmp, 16).GetStatus().GetCode(),
-              StatusCode::kIsInfinity);
+    EXPECT_EQ(
+        TestNextChunk(*ov_res.Value(), &pctx, &tmp, 16).GetStatus().GetCode(),
+        StatusCode::kIsInfinity);
   } else {
     EXPECT_EQ(ov_res.GetStatus().GetCode(), StatusCode::kIsInfinity);
   }
@@ -4447,7 +4467,7 @@ TEST(PipelineP3aTest, CompactGroupAggHitMissSplitDuplicatesSpillAndErrorOrder) {
       expected[k].first += k + 1;
       expected[k].second += 1;
     }
-    ASSERT_SUCCESS(sink.Consume(&pctx, 0, seed));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, seed));
 
     DataChunk all_hit(in_schema, 32);
     for (int64_t i = 0; i < 20; ++i) {
@@ -4457,7 +4477,7 @@ TEST(PipelineP3aTest, CompactGroupAggHitMissSplitDuplicatesSpillAndErrorOrder) {
       expected[k].first += v;
       expected[k].second += 1;
     }
-    ASSERT_SUCCESS(sink.Consume(&pctx, 0, all_hit));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, all_hit));
 
     DataChunk mixed(in_schema, 16);
     mixed.Append(Row({Value(int64_t{1}), Value(int64_t{100})}));
@@ -4478,7 +4498,7 @@ TEST(PipelineP3aTest, CompactGroupAggHitMissSplitDuplicatesSpillAndErrorOrder) {
       expected[phys_kv[pr].first].first += phys_kv[pr].second;
       expected[phys_kv[pr].first].second += 1;
     }
-    ASSERT_SUCCESS(sink.Consume(&pctx, 0, mixed));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, mixed));
     ASSERT_SUCCESS(sink.Combine(&pctx));
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                           sink.Finalize(&pctx));
@@ -4487,7 +4507,7 @@ TEST(PipelineP3aTest, CompactGroupAggHitMissSplitDuplicatesSpillAndErrorOrder) {
     std::vector<Row> rows;
     while (true) {
       ASSIGN_OR_ASSERT_FAIL(bool, more,
-                            out_src->NextBatch(&pctx, &out_chunk, 64));
+                            TestNextChunk(*out_src, &pctx, &out_chunk, 64));
       if (!more) break;
       for (size_t r = 0; r < out_chunk.Size(); ++r) {
         rows.push_back(out_chunk.RowAt(r));
@@ -4527,7 +4547,7 @@ TEST(PipelineP3aTest, CompactGroupAggHitMissSplitDuplicatesSpillAndErrorOrder) {
         expected[k].first += v;
         expected[k].second += 1;
       }
-      ASSERT_SUCCESS(sink->Consume(&pctx, 0, tile));
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &pctx, 0, tile));
       ASSERT_SUCCESS(sink->Combine(&pctx));
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                             sink->Finalize(&pctx));
@@ -4535,7 +4555,7 @@ TEST(PipelineP3aTest, CompactGroupAggHitMissSplitDuplicatesSpillAndErrorOrder) {
       DataChunk out_chunk;
       while (true) {
         ASSIGN_OR_ASSERT_FAIL(bool, more,
-                              out_src->NextBatch(&pctx, &out_chunk, 64));
+                              TestNextChunk(*out_src, &pctx, &out_chunk, 64));
         if (!more) break;
         for (size_t r = 0; r < out_chunk.Size(); ++r) {
           rows.push_back(out_chunk.RowAt(r));
@@ -4563,21 +4583,22 @@ TEST(PipelineP3aTest, CompactGroupAggHitMissSplitDuplicatesSpillAndErrorOrder) {
     ASSERT_SUCCESS(sink.Init(&pctx, 1));
     DataChunk seed(in_schema, 4);
     seed.Append(Row({Value(int64_t{1}), Value(INT64_MAX - 1)}));
-    ASSERT_SUCCESS(sink.Consume(&pctx, 0, seed));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, seed));
 
     DataChunk mixed_err(in_schema, 8);
     mixed_err.Append(Row({Value(int64_t{500}), Value(INT64_MAX)}));
     mixed_err.Append(Row({Value(int64_t{500}), Value(int64_t{10})}));
     mixed_err.Append(Row({Value(int64_t{1}), Value(int64_t{10})}));
-    const Status st = sink.Consume(&pctx, 0, mixed_err);
+    const Status st = TestConsumeChunk(sink, &pctx, 0, mixed_err);
     if (st.ok()) {
       ASSERT_SUCCESS(sink.Combine(&pctx));
       auto fin = sink.Finalize(&pctx);
       if (fin.HasValue()) {
         ASSERT_SUCCESS(fin.Value()->Open(&pctx));
         DataChunk tmp;
-        EXPECT_EQ(fin.Value()->NextBatch(&pctx, &tmp, 16).GetStatus().GetCode(),
-                  StatusCode::kIsInfinity);
+        EXPECT_EQ(
+            TestNextChunk(*fin.Value(), &pctx, &tmp, 16).GetStatus().GetCode(),
+            StatusCode::kIsInfinity);
       } else {
         EXPECT_EQ(fin.GetStatus().GetCode(), StatusCode::kIsInfinity);
       }
@@ -4654,7 +4675,7 @@ TEST(PipelineP3aTest,
             expected[k].second += 1;
           }
         }
-        ASSERT_SUCCESS(sink->Consume(&pctx, 0, chunk));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &pctx, 0, chunk));
       }
       ASSERT_SUCCESS(sink->Combine(&pctx));
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
@@ -4663,7 +4684,7 @@ TEST(PipelineP3aTest,
       DataChunk out_chunk;
       while (true) {
         ASSIGN_OR_ASSERT_FAIL(bool, more,
-                              out_src->NextBatch(&pctx, &out_chunk, 64));
+                              TestNextChunk(*out_src, &pctx, &out_chunk, 64));
         if (!more) break;
         for (size_t r = 0; r < out_chunk.Size(); ++r) {
           rows.push_back(out_chunk.RowAt(r));
@@ -4757,7 +4778,7 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptivePreAggBypassAndResample) {
             }
           }
         }
-        ASSERT_SUCCESS(sink->Consume(&pctx, 0, chunk));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &pctx, 0, chunk));
       }
       ASSERT_SUCCESS(sink->Combine(&pctx));
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
@@ -4766,7 +4787,7 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptivePreAggBypassAndResample) {
       DataChunk out_chunk;
       while (true) {
         ASSIGN_OR_ASSERT_FAIL(bool, more,
-                              out_src->NextBatch(&pctx, &out_chunk, 64));
+                              TestNextChunk(*out_src, &pctx, &out_chunk, 64));
         if (!more) break;
         for (size_t r = 0; r < out_chunk.Size(); ++r) {
           rows.push_back(out_chunk.RowAt(r));
@@ -4846,7 +4867,7 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptivePreAggBypassAndResample) {
           e.first += v;
           e.second = d;
         }
-        ASSERT_SUCCESS(sink->Consume(&pctx, 0, chunk));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &pctx, 0, chunk));
       }
       ASSERT_SUCCESS(sink->Combine(&pctx));
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
@@ -4855,7 +4876,7 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptivePreAggBypassAndResample) {
       DataChunk out_chunk;
       while (true) {
         ASSIGN_OR_ASSERT_FAIL(bool, more,
-                              out_src->NextBatch(&pctx, &out_chunk, 64));
+                              TestNextChunk(*out_src, &pctx, &out_chunk, 64));
         if (!more) break;
         for (size_t r = 0; r < out_chunk.Size(); ++r) {
           rows.push_back(out_chunk.RowAt(r));
@@ -4901,13 +4922,13 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptivePreAggBypassAndResample) {
     for (int64_t i = 0; i < 128; ++i) {
       c1.Append(Row({Value(i), Value(i == 0 ? INT64_MAX : int64_t{1})}));
     }
-    ASSERT_SUCCESS(sink->Consume(&pctx, 0, c1));
+    ASSERT_SUCCESS(TestConsumeChunk(*sink, &pctx, 0, c1));
     DataChunk c2(in_schema, 128);
     for (int64_t i = 0; i < 128; ++i) {
       c2.Append(
           Row({Value(i == 0 ? int64_t{0} : 1000 + i), Value(int64_t{10})}));
     }
-    Status st = sink->Consume(&pctx, 0, c2);
+    Status st = TestConsumeChunk(*sink, &pctx, 0, c2);
     if (st.ok()) {
       st = sink->Combine(&pctx);
     }
@@ -4917,7 +4938,7 @@ TEST(PipelineP3aTest, CompactGroupAggAdaptivePreAggBypassAndResample) {
         st = fin.Value()->Open(&pctx);
         DataChunk tmp;
         while (st.ok()) {
-          auto more = fin.Value()->NextBatch(&pctx, &tmp, 64);
+          auto more = TestNextChunk(*fin.Value(), &pctx, &tmp, 64);
           if (!more.HasValue()) {
             st = more.GetStatus();
             break;
@@ -4948,7 +4969,7 @@ TEST(PipelineP3aTest,
     RETURN_IF_FAIL(src->Open(pctx));
     DataChunk batch;
     while (true) {
-      ASSIGN_OR_RETURN(bool, more, src->NextBatch(pctx, &batch, 64));
+      ASSIGN_OR_RETURN(bool, more, TestNextChunk(*src, pctx, &batch, 64));
       if (!more) break;
       for (size_t r = 0; r < batch.Size(); ++r) {
         out->push_back(batch.RowAt(r));
@@ -4984,7 +5005,7 @@ TEST(PipelineP3aTest,
     for (int64_t k = 0; k < 10; ++k) {
       c1.Append(Row({Value(k), Value(100 + k)}));
     }
-    ASSERT_SUCCESS(sink.Consume(&pctx, 0, c1));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, c1));
 
     DataChunk c2(in_schema, 16);
     c2.Append(Row({Value(int64_t{500000}), Value(int64_t{1})}));
@@ -4995,7 +5016,7 @@ TEST(PipelineP3aTest,
     c2.Append(Row({Value(int64_t{2}), Value(int64_t{300})}));
     const std::vector<uint32_t> sel{0, 1, 1, 2, 3, 4, 5, 5};
     c2.SetSelection(sel);
-    ASSERT_SUCCESS(sink.Consume(&pctx, 0, c2));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, c2));
 
     std::vector<Row> rows;
     ASSERT_SUCCESS(collect_rows(&sink, &pctx, &rows));
@@ -5027,7 +5048,7 @@ TEST(PipelineP3aTest,
     DataChunk chunk(in_schema, 8);
     chunk.Append(Row({Value(int64_t{1})}));
     chunk.Append(Row({Value(int64_t{2})}));
-    ASSERT_SUCCESS(sink.Consume(&pctx, 0, chunk));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, chunk));
 
     std::vector<Row> rows;
     ASSERT_SUCCESS(collect_rows(&sink, &pctx, &rows));
@@ -5053,7 +5074,7 @@ TEST(PipelineP3aTest,
     chunk.Append(Row({Value(int64_t{0}), Value(int64_t{1})}));
     chunk.Append(Row({Value(int64_t{1}), Value(INT64_MAX)}));
     chunk.Append(Row({Value(int64_t{1}), Value(int64_t{10})}));
-    Status st = sink.Consume(&pctx, 0, chunk);
+    Status st = TestConsumeChunk(sink, &pctx, 0, chunk);
     std::vector<Row> rows;
     if (st.ok()) {
       st = collect_rows(&sink, &pctx, &rows);
@@ -5080,7 +5101,7 @@ TEST(PipelineP3aTest,
     chunk.Append(Row({Value(int64_t{0}), Value(1.0)}));
     chunk.Append(Row({Value(int64_t{1}), Value(1e308)}));
     chunk.Append(Row({Value(int64_t{1}), Value(1e308)}));
-    Status st = sink.Consume(&pctx, 0, chunk);
+    Status st = TestConsumeChunk(sink, &pctx, 0, chunk);
     std::vector<Row> rows;
     if (st.ok()) {
       st = collect_rows(&sink, &pctx, &rows);
@@ -5112,7 +5133,7 @@ TEST(PipelineP3aTest,
       chunk.Append(Row({Value(int64_t{2})}));
       chunk.Append(Row({Value(int64_t{3})}));
     }
-    ASSERT_SUCCESS(sink.Consume(&pctx, 0, chunk));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, chunk));
 
     std::vector<Row> rows;
     ASSERT_SUCCESS(collect_rows(&sink, &pctx, &rows));
@@ -5145,8 +5166,8 @@ TEST(PipelineP3aTest,
     w1.Append(Row({Value(int64_t{2})}));
     w1.Append(Row({Value(int64_t{0})}));
     w1.Append(Row({Value(int64_t{1})}));
-    ASSERT_SUCCESS(sink.Consume(&pctx, 0, w0));
-    ASSERT_SUCCESS(sink.Consume(&pctx, 1, w1));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 0, w0));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &pctx, 1, w1));
 
     std::vector<Row> rows;
     ASSERT_SUCCESS(collect_rows(&sink, &pctx, &rows));
@@ -5184,7 +5205,7 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
       PipelineContext ctx(nullptr, QueryMemoryGrant{});
       DataChunk out;
       bool exhausted = false;
-      EXPECT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+      EXPECT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
       EXPECT_EQ(out.Size(), 2U);
       if (out.Size() == 2U) {
         EXPECT_EQ(out.RowAt(0), Row({Value(int64_t{3})}));
@@ -5209,9 +5230,9 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
     LambSelectionKernel binding;
     PipelineContext ctx(nullptr, QueryMemoryGrant{});
     std::vector<uint32_t> rows;
-    ASSIGN_OR_ASSERT_FAIL(
-        bool, used_jit,
-        SelectStageRows(&ctx, input, schema, bound, binding, SIZE_MAX, rows));
+    ASSIGN_OR_ASSERT_FAIL(bool, used_jit,
+                          TestSelectStageRows(&ctx, input, schema, bound,
+                                              binding, SIZE_MAX, rows));
     EXPECT_FALSE(used_jit);
     EXPECT_EQ(ctx.lamb_select_jit_batches.load(), 0U);
     EXPECT_EQ(rows, (std::vector<uint32_t>{3, 4}));
@@ -5239,7 +5260,7 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
     auto run_fused = [&](const char* limit, size_t batches) {
       ScopedEnvVar env("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
       FilterOp filter(pred, schema, fstage, FilterOp::Estimate{kOrigin, 5, 2});
-      ProjectOp project(cols, schema, {}, pstage);
+      ProjectOp project(cols, schema, pstage);
       PipelineContext ctx(nullptr, QueryMemoryGrant{});
       for (size_t b = 0; b < batches; ++b) {
         TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
@@ -5327,7 +5348,7 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
       size_t seen = 0;
       DataChunk batch;
       for (;;) {
-        auto more = scan.NextBatch(&ctx, &batch, 64);
+        auto more = TestNextChunk(scan, &ctx, &batch, 64);
         EXPECT_SUCCESS(more.GetStatus());
         if (!more.HasValue() || !more.Value()) break;
         seen += batch.Size();
@@ -5566,7 +5587,7 @@ TEST(PipelineP3aTest,
       std::vector<int64_t> got;
       DataChunk batch;
       for (;;) {
-        auto more = scan.NextBatch(&ctx, &batch, 128);
+        auto more = TestNextChunk(scan, &ctx, &batch, 128);
         ASSERT_SUCCESS(more.GetStatus()) << tc.name;
         if (!more.Value()) break;
         for (size_t i = 0; i < batch.Size(); ++i) {
@@ -5651,7 +5672,7 @@ TEST(PipelineP3aTest,
     std::vector<int64_t> got;
     DataChunk batch;
     for (;;) {
-      auto more = scan.NextBatch(&ctx, &batch, 64);
+      auto more = TestNextChunk(scan, &ctx, &batch, 64);
       ASSERT_SUCCESS(more.GetStatus());
       if (!more.Value()) break;
       for (size_t i = 0; i < batch.Size(); ++i) {
@@ -5680,7 +5701,7 @@ TEST(PipelineP3aTest,
     std::vector<int64_t> got;
     DataChunk batch;
     for (;;) {
-      auto more = scan.NextBatch(&ctx, &batch, 64);
+      auto more = TestNextChunk(scan, &ctx, &batch, 64);
       ASSERT_SUCCESS(more.GetStatus());
       if (!more.Value()) break;
       for (size_t i = 0; i < batch.Size(); ++i) {
@@ -5709,7 +5730,7 @@ TEST(PipelineP3aTest,
     DataChunk batch;
     Status st = Status::kSuccess;
     for (;;) {
-      auto more = scan.NextBatch(&ctx, &batch, 64);
+      auto more = TestNextChunk(scan, &ctx, &batch, 64);
       if (!more.HasValue()) {
         st = more.GetStatus();
         break;
@@ -5750,7 +5771,8 @@ StatusOr<Row> FinishSingleAggRow(OocGroupAggSink* sink, PipelineContext* ctx) {
                    sink->Finalize(ctx));
   RETURN_IF_FAIL(source->Open(ctx));
   DataChunk out;
-  ASSIGN_OR_RETURN(bool, got, source->NextBatch(ctx, &out, kDefaultVectorSize));
+  ASSIGN_OR_RETURN(bool, got,
+                   TestNextChunk(*source, ctx, &out, kDefaultVectorSize));
   if (!got || out.Size() != 1U) {
     return Status::kCorrupt;
   }
@@ -5816,7 +5838,7 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bLengthsAndBoundariesBitExact) {
                                           compact_runs, {size_t{0}, size_t{0}});
       ASSERT_SUCCESS(sink->Init(&ctx, 1));
       if (len > 0) {
-        ASSERT_SUCCESS(sink->Consume(&ctx, 0, chunk));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
       }
       ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
 
@@ -5872,7 +5894,8 @@ TEST(PipelineP3aTest,
       auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
                                           compact_runs, {size_t{0}, size_t{0}});
       ASSERT_SUCCESS(sink->Init(&ctx, 1));
-      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, vals)));
+      ASSERT_SUCCESS(
+          TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, vals)));
       ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
 
       if (std::isnan(ref.Round())) {
@@ -5892,7 +5915,8 @@ TEST(PipelineP3aTest,
       auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
                                           compact_runs, {size_t{0}, size_t{0}});
       ASSERT_SUCCESS(sink->Init(&ctx, 1));
-      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, vals)));
+      ASSERT_SUCCESS(
+          TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, vals)));
       const StatusOr<Row> res = FinishSingleAggRow(sink.get(), &ctx);
       ASSERT_FALSE(res.HasValue());
       EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kIsInfinity);
@@ -5909,17 +5933,17 @@ TEST(PipelineP3aTest,
       const std::vector<std::optional<double>> huge_chunk(1024, 1.0e20);
       const DataChunk dc = MakeDoubleChunk(in_schema, huge_chunk);
       for (int c = 0; c < 4; ++c) {
-        ASSERT_SUCCESS(sink->Consume(&ctx, 0, dc));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, dc));
         for (size_t i = 0; i < 1024; ++i) ref.Add(1.0e20);
       }
       const std::vector<std::optional<double>> tail_seed{1.0};
-      ASSERT_SUCCESS(
-          sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, tail_seed)));
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0,
+                                      MakeDoubleChunk(in_schema, tail_seed)));
       ref.Add(1.0);
       const std::vector<std::optional<double>> neg_huge(1024, -1.0e20);
       const DataChunk ndc = MakeDoubleChunk(in_schema, neg_huge);
       for (int c = 0; c < 4; ++c) {
-        ASSERT_SUCCESS(sink->Consume(&ctx, 0, ndc));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, ndc));
         for (size_t i = 0; i < 1024; ++i) ref.Add(-1.0e20);
       }
       ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
@@ -5938,7 +5962,8 @@ TEST(PipelineP3aTest,
       auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
                                           compact_runs, {size_t{0}, size_t{0}});
       ASSERT_SUCCESS(sink->Init(&ctx, 1));
-      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, vals)));
+      ASSERT_SUCCESS(
+          TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, vals)));
       ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
       EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(ref.Round()));
     }
@@ -5966,7 +5991,7 @@ TEST(PipelineP3aTest,
                                         /*compact_runs=*/true,
                                         {std::nullopt, size_t{0}, size_t{1}});
     ASSERT_SUCCESS(sink->Init(&ctx, 1));
-    ASSERT_SUCCESS(sink->Consume(&ctx, 0, dc));
+    ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, dc));
     ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
     EXPECT_EQ(row[0].AsInt64(), 4);
     EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(3.0));
@@ -6003,11 +6028,12 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bPending1023AndWideOomLeavesIntact) {
       auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
                                           compact_runs, {size_t{0}, size_t{0}});
       ASSERT_SUCCESS(sink->Init(&ctx, 1));
-      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, seed)));
       ASSERT_SUCCESS(
-          sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, pos_tile)));
-      ASSERT_SUCCESS(
-          sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, neg_tile)));
+          TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, seed)));
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0,
+                                      MakeDoubleChunk(in_schema, pos_tile)));
+      ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0,
+                                      MakeDoubleChunk(in_schema, neg_tile)));
       ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
       EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(ref.Round()));
       EXPECT_EQ(DoubleBits(row[1].AsDouble()),
@@ -6046,28 +6072,30 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bPending1023AndWideOomLeavesIntact) {
                                           compact_runs, {size_t{0}, size_t{0}});
       ASSERT_SUCCESS(sink->Init(&ctx, 1));
       const std::vector<std::optional<double>> seed(1023, dmin);
-      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, seed)));
+      ASSERT_SUCCESS(
+          TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, seed)));
 
       {
         QueryMemoryGrant::LocalBatchCache blocker(&ctx.grant, 0);
         const size_t avail = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
         ASSERT_TRUE(blocker.Reserve(avail));
         const std::vector<std::optional<double>> tile{1.5, -0.25};
-        EXPECT_EQ(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, tile)),
-                  Status::kMemoryLimitExceeded);
+        EXPECT_EQ(
+            TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, tile)),
+            Status::kMemoryLimitExceeded);
 
         // An all-zero tile skips Cover and still succeeds under exhausted
         // grant.
         const std::vector<std::optional<double>> zeros{-0.0, 0.0};
-        ASSERT_SUCCESS(
-            sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, zeros)));
+        ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0,
+                                        MakeDoubleChunk(in_schema, zeros)));
         blocker.ReleaseAll();
       }
 
       if (retry) {
         const std::vector<std::optional<double>> tile{1.5, -0.25};
         ASSERT_SUCCESS(
-            sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, tile)));
+            TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, tile)));
       }
       ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
       EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(want_sum));
@@ -6090,14 +6118,16 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bPending1023AndWideOomLeavesIntact) {
                                           compact_runs, {size_t{0}, size_t{0}});
       ASSERT_SUCCESS(sink->Init(&ctx, 1));
       const std::vector<std::optional<double>> seed{1.0};
-      ASSERT_SUCCESS(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, seed)));
+      ASSERT_SUCCESS(
+          TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, seed)));
 
       {
         QueryMemoryGrant::LocalBatchCache blocker(&ctx.grant, 0);
         ASSERT_TRUE(
             blocker.Reserve(ctx.grant.GrantedBytes() - ctx.grant.UsedBytes()));
         const std::vector<std::optional<double>> oow_tile{2.0, 1.0e20};
-        EXPECT_EQ(sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, oow_tile)),
+        EXPECT_EQ(TestConsumeChunk(*sink, &ctx, 0,
+                                   MakeDoubleChunk(in_schema, oow_tile)),
                   Status::kMemoryLimitExceeded);
         blocker.ReleaseAll();
       }
@@ -6144,9 +6174,9 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bNullsSelectionFilterAndWeights) {
                                         compact_runs, {size_t{0}, size_t{0}});
     ASSERT_SUCCESS(sink->Init(&ctx, 1));
     ASSERT_SUCCESS(
-        sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, all_null)));
+        TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, all_null)));
     ASSERT_SUCCESS(
-        sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, nullable)));
+        TestConsumeChunk(*sink, &ctx, 0, MakeDoubleChunk(in_schema, nullable)));
     ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
     EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(null_ref.Round()));
     EXPECT_EQ(DoubleBits(row[1].AsDouble()),
@@ -6170,7 +6200,7 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bNullsSelectionFilterAndWeights) {
     auto sink = MakeUngroupedDoubleSink(in_schema, {sum_e, avg_e}, out_schema,
                                         compact_runs, {size_t{0}, size_t{0}});
     ASSERT_SUCCESS(sink->Init(&ctx, 1));
-    ASSERT_SUCCESS(sink->Consume(&ctx, 0, sel_chunk));
+    ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, sel_chunk));
     ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
     EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(sel_ref.Round()));
     EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(sel_ref.Round() / 4.0));
@@ -6192,7 +6222,7 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bNullsSelectionFilterAndWeights) {
         ColumnValueExp(ColumnName("t", "keep")), BinaryOperation::kEquals,
         ConstantValueExp(Value(int64_t{1}))));
     ASSERT_SUCCESS(sink->Init(&ctx, 1));
-    ASSERT_SUCCESS(sink->Consume(&ctx, 0, fc));
+    ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, fc));
     ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
     EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(4.0));
     EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(2.0));
@@ -6211,13 +6241,14 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bNullsSelectionFilterAndWeights) {
     auto sum_sink = MakeUngroupedDoubleSink(in_schema, {sum_e}, sum_out,
                                             /*compact_runs=*/true, {size_t{0}});
     ASSERT_SUCCESS(sum_sink->Init(&ctx, 1));
-    ASSIGN_OR_ASSERT_FAIL(bool, sum_accepted,
-                          sum_sink->TryConsumeWeighted(&ctx, 0, wc, weights));
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, sum_accepted,
+        TestTryConsumeWeightedChunk(*sum_sink, &ctx, 0, wc, weights));
     EXPECT_FALSE(sum_accepted);
     for (size_t i = 0; i < 4; ++i) {
       for (uint32_t w = 0; w < weights[i]; ++w) {
-        ASSERT_SUCCESS(sum_sink->Consume(
-            &ctx, 0,
+        ASSERT_SUCCESS(TestConsumeChunk(
+            *sum_sink, &ctx, 0,
             MakeDoubleChunk(in_schema,
                             std::array<std::optional<double>, 1>{
                                 wc.ColumnAt(0).IsNull(i)
@@ -6237,12 +6268,13 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bNullsSelectionFilterAndWeights) {
     auto avg_sink = MakeUngroupedDoubleSink(in_schema, {avg_e}, avg_out,
                                             /*compact_runs=*/true, {size_t{0}});
     ASSERT_SUCCESS(avg_sink->Init(&ctx, 1));
-    ASSIGN_OR_ASSERT_FAIL(bool, avg_accepted,
-                          avg_sink->TryConsumeWeighted(&ctx, 0, wc, weights));
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, avg_accepted,
+        TestTryConsumeWeightedChunk(*avg_sink, &ctx, 0, wc, weights));
     ASSERT_TRUE(avg_accepted);
     const std::vector<std::optional<double>> extra{0.2, -0.1};
-    ASSERT_SUCCESS(
-        avg_sink->Consume(&ctx, 0, MakeDoubleChunk(in_schema, extra)));
+    ASSERT_SUCCESS(TestConsumeChunk(*avg_sink, &ctx, 0,
+                                    MakeDoubleChunk(in_schema, extra)));
     wref.Add(0.2);
     wref.Add(-0.1);
     ASSIGN_OR_ASSERT_FAIL(Row, arow, FinishSingleAggRow(avg_sink.get(), &ctx));
@@ -6257,10 +6289,11 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bNullsSelectionFilterAndWeights) {
         MakeDoubleChunk(in_schema, std::array<std::optional<double>, 1>{1.5});
     const std::array<uint32_t, 1> w2{2};
     ASSIGN_OR_ASSERT_FAIL(
-        bool, lazy_acc, avg_lazy_sink->TryConsumeWeighted(&ctx, 0, single, w2));
+        bool, lazy_acc,
+        TestTryConsumeWeightedChunk(*avg_lazy_sink, &ctx, 0, single, w2));
     ASSERT_TRUE(lazy_acc);
-    ASSERT_SUCCESS(avg_lazy_sink->Consume(
-        &ctx, 0,
+    ASSERT_SUCCESS(TestConsumeChunk(
+        *avg_lazy_sink, &ctx, 0,
         MakeDoubleChunk(
             in_schema, std::array<std::optional<double>, 2>{1.0e20, -1.0e20})));
     ASSIGN_OR_ASSERT_FAIL(Row, lrow,
@@ -6318,7 +6351,7 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bParallelPermutationsBitExact) {
       std::vector<Status> statuses(kWorkers, Status::kSuccess);
       ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t w) {
         for (size_t ci = w; ci < chunks.size(); ci += kWorkers) {
-          statuses[w] = sink->Consume(&ctx, w, chunks[ci]);
+          statuses[w] = TestConsumeChunk(*sink, &ctx, w, chunks[ci]);
           if (!statuses[w].ok()) return;
         }
       }));
@@ -6374,8 +6407,8 @@ TEST(PipelineP3aTest, UngroupedIntAggRunsSingleGroupKernel) {
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
 
   ASSERT_SUCCESS(sink->Init(&ctx, 1));
-  ASSERT_SUCCESS(sink->Consume(&ctx, 0, first));
-  ASSERT_SUCCESS(sink->Consume(&ctx, 0, second));
+  ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, first));
+  ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, second));
   ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
 
   EXPECT_EQ(row[0].AsInt64(), 9);
@@ -6571,8 +6604,7 @@ TEST(PipelineP3aTest, ProjectOpTryRunStageTransfersOwnedColumnsBeforeAdopt) {
   TileView in_tile;
   ASSERT_SUCCESS(TileViewFromDataChunk(input, arena, &in_tile));
   const void* const orig_a_ptr = in_tile.Col(0).data;
-  const std::array<uint8_t, 2> last_use{1, 1};
-  ProjectOp project(cols, schema, last_use);
+  ProjectOp project(cols, schema);
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
                         QueryMemoryCoordinator::Global().AcquireGrant(
                             size_t{1} << 20, size_t{1} << 20));
@@ -6628,7 +6660,7 @@ TEST(PipelineP3aTest,
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
 
   ASSERT_SUCCESS(sink->Init(&ctx, 1));
-  ASSERT_SUCCESS(sink->Consume(&ctx, 0, chunk));
+  ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, chunk));
   ASSERT_SUCCESS(sink->Combine(&ctx));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
                         sink->Finalize(&ctx));
@@ -6638,7 +6670,7 @@ TEST(PipelineP3aTest,
       got;
   DataChunk out;
   while (true) {
-    ASSIGN_OR_ASSERT_FAIL(bool, more, src->NextBatch(&ctx, &out, 64));
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 64));
     if (!more) break;
     for (size_t r = 0; r < out.Size(); ++r) {
       const Row row = out.RowAt(r);
@@ -6741,7 +6773,7 @@ TEST(PipelineP3aTest, HashIndexUniqueKeysShortCircuitAndSpillParity) {
     PipelineContext ctx(nullptr, std::move(grant), 1);
     OocHashBuildSink sink(join);
     RETURN_IF_FAIL(sink.Init(&ctx, 1));
-    RETURN_IF_FAIL(sink.Consume(&ctx, 0, make_build(duplicate)));
+    RETURN_IF_FAIL(TestConsumeChunk(sink, &ctx, 0, make_build(duplicate)));
     RETURN_IF_FAIL(sink.Combine(&ctx));
     if (force_spill) {
       RETURN_IF_FAIL(sink.OnSpillRequested(&ctx));
@@ -6755,12 +6787,11 @@ TEST(PipelineP3aTest, HashIndexUniqueKeysShortCircuitAndSpillParity) {
     }
     std::vector<DataChunk> pchunks{probe};
     OocAdaptiveHashProbeSource src(
-        join, std::make_shared<ChunkVectorSource>(std::move(pchunks), "Probe"),
-        {});
+        join, MakeTestTileSource(std::move(pchunks), "Probe"), {});
     RETURN_IF_FAIL(src.Open(&ctx));
     while (true) {
       DataChunk out;
-      ASSIGN_OR_RETURN(bool, more, src.NextBatch(&ctx, &out, 4));
+      ASSIGN_OR_RETURN(bool, more, TestNextChunk(src, &ctx, &out, 4));
       if (!more) break;
       for (size_t r = 0; r < out.Size(); ++r) out_rows->push_back(out.RowAt(r));
     }
@@ -6827,15 +6858,13 @@ TEST(PipelineP3aTest, HashIndexUniqueKeysShortCircuitAndSpillParity) {
         PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
         std::vector<DataChunk> pchunks{probe};
         OocAdaptiveHashProbeSource src(
-            join,
-            std::make_shared<ChunkVectorSource>(std::move(pchunks), "Probe"),
-            {});
+            join, MakeTestTileSource(std::move(pchunks), "Probe"), {});
         ASSERT_SUCCESS(src.Open(&ctx));
         size_t rows = 0;
         Status st = Status::kSuccess;
         while (true) {
           DataChunk out;
-          auto more = src.NextBatch(&ctx, &out, 4);
+          auto more = TestNextChunk(src, &ctx, &out, 4);
           if (!more.HasValue()) {
             st = more.GetStatus();
             break;
@@ -6945,10 +6974,10 @@ TEST(PipelineP3aTest, SharedTopKFenceScanPruningRespectsTiesAndNullOrder) {
         ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
         DataChunk chunk;
         for (;;) {
-          ASSIGN_OR_ASSERT_FAIL(bool, more,
-                                scan.NextBatchParallel(&ctx, 0, &chunk, 64));
+          ASSIGN_OR_ASSERT_FAIL(
+              bool, more, TestNextChunkParallel(scan, &ctx, 0, &chunk, 64));
           if (!more) break;
-          ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+          ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
         }
         ASSERT_SUCCESS(sink.Combine(&ctx));
         ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
@@ -6957,7 +6986,7 @@ TEST(PipelineP3aTest, SharedTopKFenceScanPruningRespectsTiesAndNullOrder) {
         std::vector<Row> actual;
         for (;;) {
           ASSIGN_OR_ASSERT_FAIL(bool, more,
-                                out_src->NextBatch(&ctx, &chunk, 64));
+                                TestNextChunk(*out_src, &ctx, &chunk, 64));
           if (!more) break;
           for (size_t r = 0; r < chunk.Size(); ++r) {
             actual.push_back(chunk.RowAt(r));

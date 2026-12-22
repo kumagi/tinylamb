@@ -35,6 +35,7 @@
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/pipeline/pipeline_p3b_test.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -2479,7 +2480,7 @@ std::vector<int64_t> RunScanCollectIds(
   std::vector<int64_t> ids;
   DataChunk batch;
   for (;;) {
-    auto more = scan->NextBatch(&ctx, &batch, 1024);
+    auto more = pipeline_tile_test::TestNextChunk(*scan, &ctx, &batch, 1024);
     EXPECT_EQ(more.GetStatus(), Status::kSuccess) << more.GetStatus();
     if (more.GetStatus() != Status::kSuccess || !more.Value()) break;
     for (size_t i = 0; i < batch.Size(); ++i) {
@@ -2875,7 +2876,7 @@ TEST(PaxCodecExecWireTest, C5AllVisibleSummaryPrunesNonNullBlockOnly) {
     size_t rows_out = 0;
     DataChunk batch;
     for (;;) {
-      auto more = scan.NextBatch(&ctx, &batch, 1024);
+      auto more = pipeline_tile_test::TestNextChunk(scan, &ctx, &batch, 1024);
       EXPECT_EQ(more.GetStatus(), Status::kSuccess) << more.GetStatus();
       if (more.GetStatus() != Status::kSuccess || !more.Value()) break;
       rows_out += batch.Size();
@@ -2938,7 +2939,9 @@ TEST(PaxCodecExecWireTest, C5AllVisibleSummaryPrunesNonNullBlockOnly) {
     size_t rows_out = 0;
     DataChunk batch;
     for (;;) {
-      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 1024));
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, more,
+          pipeline_tile_test::TestNextChunk(scan, &ctx, &batch, 1024));
       if (!more) break;
       rows_out += batch.Size();
     }
@@ -3012,7 +3015,9 @@ TEST(ExtendedRuntimeFilterTest, DoubleCanonicalNegZeroNaNAndRejectsMinMax) {
   std::vector<int64_t> actual;
   DataChunk batch;
   for (;;) {
-    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 1024));
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, more,
+        pipeline_tile_test::TestNextChunk(scan, &ctx, &batch, 1024));
     if (!more) break;
     for (size_t i = 0; i < batch.Size(); ++i) {
       actual.push_back(batch.RowAt(i)[0].value.int_value);
@@ -3030,7 +3035,9 @@ TEST(ExtendedRuntimeFilterTest, DoubleCanonicalNegZeroNaNAndRejectsMinMax) {
   ASSERT_SUCCESS(empty_scan.Open(&ctx));
   size_t empty_rows = 0;
   for (;;) {
-    ASSIGN_OR_ASSERT_FAIL(bool, more, empty_scan.NextBatch(&ctx, &batch, 1024));
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, more,
+        pipeline_tile_test::TestNextChunk(empty_scan, &ctx, &batch, 1024));
     if (!more) break;
     empty_rows += batch.Size();
   }
@@ -3104,7 +3111,7 @@ TEST(ExtendedRuntimeFilterTest,
     std::vector<int64_t> ids;
     DataChunk batch;
     for (;;) {
-      auto more = scan.NextBatch(&ctx, &batch, 1024);
+      auto more = pipeline_tile_test::TestNextChunk(scan, &ctx, &batch, 1024);
       EXPECT_EQ(more.GetStatus(), Status::kSuccess) << more.GetStatus();
       if (more.GetStatus() != Status::kSuccess || !more.Value()) break;
       for (size_t i = 0; i < batch.Size(); ++i) {

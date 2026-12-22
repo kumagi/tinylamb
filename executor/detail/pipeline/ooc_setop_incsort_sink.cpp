@@ -741,8 +741,6 @@ class OocSetOpOutputSource final : public PipelineSource {
         grant_cache_(std::move(grant_cache)),
         explain_srcs_(std::move(explain_srcs)) {}
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
-
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     out->Reset();

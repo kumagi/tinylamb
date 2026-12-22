@@ -470,7 +470,6 @@ class OocSingletonReduceSink final : public PipelineSink {
         agg_owners_(std::move(agg_owners)),
         label_(std::move(label)) {}
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
@@ -720,7 +719,6 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return requires_buffer_memory_grant_;
   }
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override {
     scratch_.Reset();
     if (!exec_) {
@@ -1519,7 +1517,6 @@ class DeltaSource final : public PipelineSource {
     reader_.reset();
     return data_->GetStatus();
   }
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     out->Reset();
@@ -2494,20 +2491,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       out->schema = schema;
       return Status::kSuccess;
     }
-    {
-      vector<uint8_t> last_use;
-      if (!direct && node && !node->inputs.empty()) {
-        const auto& edge = node->inputs.front();
-        if (input_slots.empty())
-          last_use = edge.last_use;
-        else
-          for (size_t slot : input_slots)
-            last_use.push_back(edge.last_use[slot]);
-      }
-      out->operators.push_back(
-          MakeState<ProjectOp>(graph, columns, src_schema, last_use,
-                               ins.RebindProjection(retained, src_schema)));
-    }
+    out->operators.push_back(
+        MakeState<ProjectOp>(graph, columns, src_schema,
+                             ins.RebindProjection(retained, src_schema)));
     out->schema = schema;
     return Status::kSuccess;
   }

@@ -2300,7 +2300,6 @@ class PartitionWiseChainSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     if (!opened_) {
@@ -3661,49 +3660,6 @@ Status CloneTileToPinned(const TileView& src, TileView* out,
   return Status::kSuccess;
 }
 
-StatusOr<bool> PullStreamChunk(
-    PipelineContext* ctx, PipelineSource* src,
-    const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* out,
-    size_t max_rows, bool* stream_eof,
-    std::optional<size_t> parallel_worker_id) {
-  out->Reset();
-  if (*stream_eof || src == nullptr) {
-    *stream_eof = true;
-    return false;
-  }
-  DataChunk scratch;
-  std::optional<JitBatchKernel> chain_kernel;
-  while (true) {
-    RETURN_IF_FAIL(CheckOocCancel(ctx));
-    DataChunk cur;
-    ASSIGN_OR_RETURN(
-        bool, got,
-        parallel_worker_id.has_value()
-            ? src->NextBatchParallel(ctx, *parallel_worker_id, &cur, max_rows)
-            : src->NextBatch(ctx, &cur, max_rows));
-    if (!got || cur.Empty()) {
-      *stream_eof = true;
-      for (const auto& op : ops) op->ReleaseScratch();
-      return false;
-    }
-    bool op_exhausted = false;
-    RETURN_IF_FAIL(ApplyOperatorChain(ctx, ops, &cur, &scratch, &op_exhausted,
-                                      /*materialize_selection=*/true,
-                                      &chain_kernel));
-    if (op_exhausted) {
-      *stream_eof = true;
-      for (const auto& op : ops) op->ReleaseScratch();
-    }
-    if (!cur.Empty()) {
-      *out = std::move(cur);
-      return true;
-    }
-    if (*stream_eof) {
-      return false;
-    }
-  }
-}
-
 void DumpStreamChain(
     std::ostream& out, int indent, bool is_dump,
     const std::shared_ptr<const PipelineSource>& src,
@@ -3756,123 +3712,6 @@ void RenderStreamTreeDirect(
   RenderSourceOrSnapshot(out, cur, is_dump, weak_src, snapshot, direct_src);
 }
 
-namespace {
-
-void AppendRowValuesAt(DataChunk* out, size_t col_offset, const Row& row) {
-  for (size_t i = 0; i < row.Count(); ++i) {
-    const Value& v = row[i];
-    out->ColumnAt(col_offset + i).Append(v);
-    out->MutableZoneMapAt(col_offset + i)->Add(v);
-  }
-}
-
-bool TryPackTypedColumn(ColumnVector& dst, ZoneMap* zm, std::span<Row> slice,
-                        size_t col, int64_t* ibuf, double* dbuf,
-                        uint8_t* nbuf) {
-  const ValueType t = dst.Type();
-  const bool is_int = (t == ValueType::kInt64 && !dst.IsUnsigned()) ||
-                      t == ValueType::kDate || t == ValueType::kTime;
-  if (!is_int && t != ValueType::kDouble) {
-    return false;
-  }
-  const size_t n = slice.size();
-  bool any_valid = false;
-  bool any_null = false;
-  for (size_t i = 0; i < n; ++i) {
-    const Value& v = slice[i][col];
-    if (v.IsNull()) {
-      nbuf[i] = 1U;
-      if (is_int) {
-        ibuf[i] = 0;
-      } else {
-        dbuf[i] = 0.0;
-      }
-      any_null = true;
-    } else if (v.type == t && (!is_int || !v.IsUnsigned())) {
-      nbuf[i] = 0U;
-      if (is_int) {
-        ibuf[i] = v.value.int_value;
-      } else {
-        dbuf[i] = v.value.double_value;
-      }
-      any_valid = true;
-    } else {
-      return false;
-    }
-  }
-  const uint8_t* null_ptr = any_null ? nbuf : nullptr;
-  if (!any_valid) {
-    dst.AppendNullBatch(n, zm);
-  } else if (is_int) {
-    dst.AppendIntBatch(t, false, ibuf, null_ptr, n, zm);
-  } else {
-    dst.AppendDoubleBatch(dbuf, null_ptr, n, zm);
-  }
-  return true;
-}
-
-}  // namespace
-
-void AppendCombinedRowToChunk(DataChunk* out, const Row& left, const Row& right,
-                              const RowPosition& pos) {
-  if (out->Empty() || out->ColumnCount() != left.Count() + right.Count()) {
-    out->Append(left + right, pos);
-    return;
-  }
-  const size_t row_idx = out->Size();
-  AppendRowValuesAt(out, 0, left);
-  AppendRowValuesAt(out, left.Count(), right);
-  out->CommitBatchAppend(1);
-  out->SetPositionAt(row_idx, pos);
-}
-
-void AppendNullPaddedRowToChunk(DataChunk* out, const Row& present,
-                                size_t null_width, bool null_on_left,
-                                const RowPosition& pos) {
-  if (out->Empty() || out->ColumnCount() != present.Count() + null_width) {
-    const Row nulls{std::vector<Value>(null_width)};
-    out->Append(null_on_left ? (nulls + present) : (present + nulls), pos);
-    return;
-  }
-  const size_t row_idx = out->Size();
-  const Value null_val;
-  const size_t null_offset = null_on_left ? 0 : present.Count();
-  for (size_t i = 0; i < null_width; ++i) {
-    out->ColumnAt(null_offset + i).Append(null_val);
-    out->MutableZoneMapAt(null_offset + i)->Add(null_val);
-  }
-  AppendRowValuesAt(out, null_on_left ? null_width : 0, present);
-  out->CommitBatchAppend(1);
-  out->SetPositionAt(row_idx, pos);
-}
-
-void PackRowSpanToDataChunk(const Schema& output_schema, std::span<Row> slice,
-                            DataChunk* out) {
-  const size_t count = slice.size();
-  out->Initialize(output_schema, count);
-  std::array<int64_t, kDefaultVectorSize> ibuf{};
-  std::array<double, kDefaultVectorSize> dbuf{};
-  std::array<uint8_t, kDefaultVectorSize> nbuf{};
-  for (size_t c = 0; c < output_schema.ColumnCount(); ++c) {
-    ColumnVector& dst = out->ColumnAt(c);
-    ZoneMap* zm = out->MutableZoneMapAt(c);
-    if (TryPackTypedColumn(dst, zm, slice, c, ibuf.data(), dbuf.data(),
-                           nbuf.data())) {
-      continue;
-    }
-    for (size_t i = 0; i < count; ++i) {
-      const Value& v = slice[i][c];
-      if (v.IsNull()) {
-        zm->AddNull();
-      } else {
-        zm->Add(v);
-      }
-      dst.Append(std::move(slice[i].values_[c]));
-    }
-  }
-  out->CommitBatchAppend(count);
-}
-
 class SharedSnapshotScanHub::ReaderSource final : public PipelineSource {
  public:
   ReaderSource(std::shared_ptr<SharedSnapshotScanHub> hub, size_t reader_id)
@@ -3900,7 +3739,6 @@ class SharedSnapshotScanHub::ReaderSource final : public PipelineSource {
                            : Status::kSuccess;
   }
   Status Reset(PipelineContext* ctx) override { return Open(ctx); }
-  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     out->Reset();
