@@ -4492,9 +4492,20 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
       return map;
     };
 
+    const auto cards = Cardinalities();
+    const size_t l_est_rows =
+        l_id < cards.size() ? cards[l_id].rows.value_or(0) : 0;
+    const size_t l_access_rows =
+        l_id < cards.size() ? cards[l_id].access_rows.value_or(0) : 0;
+    const size_t r_est_rows =
+        r_id < cards.size() ? cards[r_id].rows.value_or(0) : 0;
+    const size_t r_access_rows =
+        r_id < cards.size() ? cards[r_id].access_rows.value_or(0) : 0;
+
     auto make_nonzero_filter = [&](NodeId src_id, const Schema& src_schema,
                                    const std::string& mask_name,
-                                   const char* label) {
+                                   const char* label, size_t est_rows,
+                                   size_t access_rows) {
       LambOp filter;
       filter.op = HighOp::kFilter;
       filter.label = label;
@@ -4503,6 +4514,12 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
           BinaryExpressionExp(ColumnValueExp(ColumnName("", mask_name)),
                               BinaryOperation::kNotEquals, zero_i64);
       filter.inputs = {{src_id, {}, {}}};
+      // Conservative sizing estimate: the pre-filter only drops rows failing
+      // every branch's single-side predicate (never sets a hard upper_bound).
+      // Leaving planned_rows zero would turn the build side into unknown
+      // cardinality and trigger the 64 MiB * 4/16 grant floor.
+      filter.planned_rows = est_rows;
+      filter.access_rows = access_rows;
       return filter;
     };
 
@@ -4579,7 +4596,8 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
         ASSIGN_OR_RETURN(
             NodeId, l_filter_id,
             Insert(make_nonzero_filter(new_l, new_lschema, lmask_name,
-                                       "DisjunctivePreFilterL")));
+                                       "DisjunctivePreFilterL", l_est_rows,
+                                       l_access_rows)));
         new_l = l_filter_id;
       }
       remove_use(l_id, Use{id, 0});
@@ -4605,7 +4623,8 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
         ASSIGN_OR_RETURN(
             NodeId, r_filter_id,
             Insert(make_nonzero_filter(new_r, new_rschema, rmask_name,
-                                       "DisjunctivePreFilterR")));
+                                       "DisjunctivePreFilterR", r_est_rows,
+                                       r_access_rows)));
         new_r = r_filter_id;
       }
       remove_use(r_id, Use{id, 1});
@@ -4620,9 +4639,13 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
     nodes_[id].schema = new_lschema + new_rschema;
     nodes_[id].predicate = std::move(new_pred);
     needs_compact_ = true;
+    // R11 is an equivalent rewrite of the join predicate: id and out_map_id
+    // emit the exact same row multiset, so preserve planned_rows, access_rows,
+    // and downstream distributions (omit Impact::kDistribution).
     std::vector<uint8_t> changed(nodes_.size(), Impact::kNone);
-    changed[id] = Impact::kForward | Impact::kSchema;
-    changed[out_map_id] = Impact::kForward;
+    changed[id] = Impact::kSchema | Impact::kRows | Impact::kFilterInput |
+                  Impact::kOrder | Impact::kEffects | Impact::kDemand;
+    changed[out_map_id] = Impact::kRows | Impact::kOrder | Impact::kEffects;
     Changed(std::move(changed));
     ++rewritten;
   }

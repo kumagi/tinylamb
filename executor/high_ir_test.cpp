@@ -18938,5 +18938,162 @@ TEST(HighProgramTest,
   EXPECT_EQ(prog.Instructions()[agg_id].ReduceSpec()->group_domain, 8U);
   ASSERT_SUCCESS(ro.Abort());
 }
+
+TEST(HighProgramTest, R11PreservesCardinalityAccessRowsAndJoinWorkingSet) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("r11_card_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema l_sc(
+      "l", {Column("k", ValueType::kInt64), Column("a", ValueType::kInt64)});
+  const Schema r_sc(
+      "r", {Column("k", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, l_sc));
+    (void)tbl;
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "l"));
+  const uint64_t fresh_gen = tbl.LayoutGeneration();
+  auto make_scan = [&](const Schema& sc, size_t rows) {
+    auto hs = std::make_shared<HighScan>();
+    hs->table = &tbl;
+    hs->schema = sc;
+    hs->stats_rows = rows;
+    hs->stats_measured = true;
+    hs->generation = fresh_gen;
+    LambOp op;
+    op.op = HighOp::kScan;
+    op.schema = sc;
+    op.planned_rows = rows;
+    op.access_rows = rows;
+    op.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+    return op;
+  };
+  auto eq = [](const char* col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  const Expression or_pred = BinaryExpressionExp(
+      BinaryExpressionExp(eq("l.a", 1), BinaryOperation::kAnd, eq("r.b", 10)),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(eq("l.a", 2), BinaryOperation::kAnd, eq("r.b", 20)));
+  HighProgram::Tail code;
+  code.push_back(make_scan(l_sc, 200000));
+  LambOp lf;
+  lf.op = HighOp::kFilter;
+  lf.schema = l_sc;
+  lf.predicate =
+      BinaryExpressionExp(eq("l.a", 1), BinaryOperation::kOr, eq("l.a", 2));
+  lf.planned_rows = 19350;
+  lf.access_rows = 200000;
+  lf.inputs = {{0, {}, {}}};
+  code.push_back(std::move(lf));
+  code.push_back(make_scan(r_sc, 20000));
+  LambOp rf;
+  rf.op = HighOp::kFilter;
+  rf.schema = r_sc;
+  rf.predicate =
+      BinaryExpressionExp(eq("r.b", 10), BinaryOperation::kOr, eq("r.b", 20));
+  rf.planned_rows = 557;
+  rf.access_rows = 20000;
+  rf.inputs = {{2, {}, {}}};
+  code.push_back(std::move(rf));
+  auto hj = std::make_shared<HighJoin>();
+  hj->kind = JoinKind::kInner;
+  hj->left_keys = {ColumnName("l", "k")};
+  hj->right_keys = {ColumnName("r", "k")};
+  LambOp join;
+  join.op = HighOp::kJoin;
+  join.label = "or_join";
+  join.schema = l_sc + r_sc;
+  join.predicate = or_pred;
+  join.planned_rows = 1447;
+  join.access_rows = 220000;
+  join.inputs = {{1, {}, {}}, {3, {}, {}}};
+  join.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+  code.push_back(std::move(join));
+  auto rspec = std::make_shared<LambReduceSpec>();
+  rspec->outputs.emplace_back(
+      "cnt",
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")));
+  LambOp agg;
+  agg.op = HighOp::kReduce;
+  agg.schema = Schema("g", {Column("cnt", ValueType::kInt64)});
+  agg.inputs = {{4, {}, {}}};
+  agg.attrs = std::shared_ptr<const LambReduceSpec>(std::move(rspec));
+  code.push_back(std::move(agg));
+
+  HighProgram::Tail unk_code;
+  LambOp dl;
+  dl.op = HighOp::kDelta;
+  dl.label = "dl";
+  dl.schema = l_sc;
+  unk_code.push_back(std::move(dl));
+  LambOp dr;
+  dr.op = HighOp::kDelta;
+  dr.label = "dr";
+  dr.schema = r_sc;
+  unk_code.push_back(std::move(dr));
+  auto uhj = std::make_shared<HighJoin>();
+  uhj->kind = JoinKind::kInner;
+  uhj->left_keys = {ColumnName("l", "k")};
+  uhj->right_keys = {ColumnName("r", "k")};
+  LambOp ujoin;
+  ujoin.op = HighOp::kJoin;
+  ujoin.schema = l_sc + r_sc;
+  ujoin.predicate = or_pred;
+  ujoin.inputs = {{0, {}, {}}, {1, {}, {}}};
+  ujoin.attrs = std::shared_ptr<const HighJoin>(std::move(uhj));
+  unk_code.push_back(std::move(ujoin));
+
+  const HighProgram prog =
+      LambEditor(std::move(code), {}, LambBinding::kStatement).Finish();
+  const HighProgram unk_prog =
+      LambEditor(std::move(unk_code), {}, LambBinding::kStatement).Finish();
+
+  ASSERT_SUCCESS(prog.GetStatus());
+  ASSERT_SUCCESS(unk_prog.GetStatus());
+  const std::string exp = prog.Explain();
+  EXPECT_NE(exp.find("lamb:R11=1"), std::string::npos) << exp;
+  auto find_id = [](const HighProgram& p, std::string_view label) -> size_t {
+    const auto ins = p.Instructions();
+    for (size_t i = 0; i < ins.size(); ++i) {
+      if (ins[i].label == label) return i;
+    }
+    return ins.size();
+  };
+  const size_t pre_l = find_id(prog, "DisjunctivePreFilterL");
+  const size_t pre_r = find_id(prog, "DisjunctivePreFilterR");
+  const size_t j_id = find_id(prog, "or_join");
+  const size_t unmask = find_id(prog, "DisjunctiveUnmask");
+  ASSERT_LT(pre_l, prog.Instructions().size());
+  ASSERT_LT(pre_r, prog.Instructions().size());
+  ASSERT_LT(j_id, prog.Instructions().size());
+  ASSERT_LT(unmask, prog.Instructions().size());
+  EXPECT_EQ(prog.Cardinality(pre_l).rows, 19350U);
+  EXPECT_EQ(prog.Cardinality(pre_r).rows, 557U);
+  EXPECT_EQ(prog.Cardinality(j_id).rows, 1447U);
+  EXPECT_EQ(prog.Cardinality(j_id).access_rows, 220000U);
+  EXPECT_EQ(prog.Instructions()[j_id].working_set_bytes, size_t{4} << 20);
+  EXPECT_EQ(prog.Cardinality(unmask).rows, 1447U);
+  EXPECT_EQ(prog.Cardinality(unmask).access_rows, 220000U);
+  const auto& root_card = prog.Cardinality(prog.Output().producer);
+  EXPECT_EQ(root_card.rows, 1U);
+  EXPECT_EQ(root_card.access_rows, 220000U);
+  EXPECT_EQ(root_card.WorkRows(), 220000U);
+  LambCardinality ref_card;
+  ref_card.rows = 1;
+  ref_card.access_rows = 220000;
+  EXPECT_EQ(root_card.RequestedDop(), ref_card.RequestedDop());
+  const size_t unk_pre_l = find_id(unk_prog, "DisjunctivePreFilterL");
+  const size_t unk_pre_r = find_id(unk_prog, "DisjunctivePreFilterR");
+  ASSERT_LT(unk_pre_l, unk_prog.Instructions().size());
+  ASSERT_LT(unk_pre_r, unk_prog.Instructions().size());
+  EXPECT_FALSE(unk_prog.Cardinality(unk_pre_l).rows.has_value());
+  EXPECT_FALSE(unk_prog.Cardinality(unk_pre_r).rows.has_value());
+  ASSERT_SUCCESS(ro.Abort());
+}
 }  // namespace
 }  // namespace tinylamb
