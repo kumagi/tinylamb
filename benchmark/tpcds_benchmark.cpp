@@ -7,8 +7,8 @@
 // then times the ported queries in tpcds_queries.hpp.
 //
 //   tinylamb_tpcds_benchmark <new-database-path> [--scale N] [--runs N]
-//                             [--batch-rows N] [--query qNN ...] [--plan]
-//                             [--audit] [--force]
+//                             [--batch-rows N] [--query qNN ...] [--numeric]
+//                             [--reopen] [--plan] [--audit] [--force]
 //
 // This harness is for engine workload measurement; it is not an official
 // TPC-DS result publication.
@@ -52,6 +52,8 @@ struct Options {
   bool force{false};
   bool dump_plan{false};
   bool audit{false};
+  bool numeric{false};
+  bool reopen{false};
   std::vector<std::string> only_queries;
 };
 
@@ -103,6 +105,10 @@ bool ParseOptions(int argc, char** argv, Options* options) {
       options->dump_plan = true;
     } else if (argument == "--audit") {
       options->audit = true;
+    } else if (argument == "--numeric") {
+      options->numeric = true;
+    } else if (argument == "--reopen") {
+      options->reopen = true;
     } else if (argument == "--query") {
       const std::string_view name = next();
       if (name.empty()) {
@@ -240,8 +246,8 @@ bool PrepareDatabasePath(const Options& options, std::string* error) {
 
 int Usage(std::ostream& out) {
   out << "usage: tinylamb_tpcds_benchmark <new-database-path> [--scale N] "
-         "[--runs N] [--batch-rows N] [--query qNN] [--plan] [--audit] "
-         "[--force]\n";
+         "[--runs N] [--batch-rows N] [--query qNN] [--numeric] [--reopen] "
+         "[--plan] [--audit] [--force]\n";
   return 2;
 }
 
@@ -288,7 +294,22 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
   tinylamb::Table destination = std::move(found.Value());
   int64_t in_transaction = 0;
   for (const tinylamb::Row& row : rows) {
-    const auto inserted = destination.Insert(context.txn_, row);
+    tinylamb::Row converted_storage;
+    const tinylamb::Row* to_insert = &row;
+    if (options.numeric) {
+      tinylamb::StatusOr<tinylamb::Row> converted =
+          tinylamb::tpcds::ConvertRowDoublesToNumeric(row);
+      if (!converted.HasValue()) {
+        *error = "numeric conversion failed for " + std::string(table) + ": " +
+                 converted.GetStatus().GetMessage();
+        const tinylamb::Status abort_status = context.Abort();
+        static_cast<void>(abort_status);
+        return false;
+      }
+      converted_storage = std::move(converted.Value());
+      to_insert = &converted_storage;
+    }
+    const auto inserted = destination.Insert(context.txn_, *to_insert);
     if (!inserted.HasValue()) {
       *error = "insert failed for " + std::string(table) + ": " +
                inserted.GetStatus().GetMessage();
@@ -391,6 +412,102 @@ size_t MetricValue(std::string_view text, std::string_view metric) {
   return value;
 }
 
+uint64_t SaturatingAdd(uint64_t lhs, uint64_t rhs) noexcept {
+  return lhs > std::numeric_limits<uint64_t>::max() - rhs
+             ? std::numeric_limits<uint64_t>::max()
+             : lhs + rhs;
+}
+
+uint64_t ParseLeadingUint64(std::string_view text) noexcept {
+  uint64_t value = 0;
+  for (const char ch : text) {
+    if (ch < '0' || ch > '9') {
+      break;
+    }
+    const auto digit = static_cast<uint64_t>(ch - '0');
+    if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    value = (value * 10) + digit;
+  }
+  return value;
+}
+
+uint64_t LineMetricUint64(std::string_view line,
+                          std::string_view token) noexcept {
+  const size_t pos = line.find(token);
+  if (pos == std::string_view::npos) {
+    return 0;
+  }
+  return ParseLeadingUint64(line.substr(pos + token.size()));
+}
+
+bool StartsWithStageId(std::string_view text) noexcept {
+  static constexpr std::string_view kPrefix = "Stage ";
+  return text.starts_with(kPrefix) && text.size() > kPrefix.size() &&
+         text[kPrefix.size()] >= '0' && text[kPrefix.size()] <= '9';
+}
+
+struct PipelineAuditMetrics {
+  uint64_t pipelines{0};
+  uint64_t stages{0};
+  uint64_t granted_bytes{0};
+  uint64_t spill_bytes{0};
+  uint64_t materialized_bytes{0};
+};
+
+// Extracts stage count and memory/spill counters from PipelineExecutor::Dump()
+// ("Pipeline: Stage 0 ... | Stage 1 ... dop=N granted=NB spill_bytes=NB ...")
+// and ExplainPipeline() ("Pipeline: stages=N ...").
+PipelineAuditMetrics ParsePipelineAudit(std::string_view plan) noexcept {
+  PipelineAuditMetrics out;
+  static constexpr std::string_view kMarker = "Pipeline: ";
+  size_t line_start = 0;
+  while (line_start < plan.size()) {
+    const size_t line_end = plan.find('\n', line_start);
+    const std::string_view line =
+        line_end == std::string_view::npos
+            ? plan.substr(line_start)
+            : plan.substr(line_start, line_end - line_start);
+    line_start =
+        line_end == std::string_view::npos ? plan.size() : line_end + 1;
+
+    const size_t marker_pos = line.find(kMarker);
+    if (marker_pos == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view body = line.substr(marker_pos + kMarker.size());
+    ++out.pipelines;
+
+    uint64_t line_stages = 0;
+    if (body.starts_with("stages=")) {
+      line_stages = ParseLeadingUint64(body.substr(7));
+    } else {
+      const size_t dop_pos = body.find(" dop=");
+      const std::string_view summary =
+          dop_pos == std::string_view::npos ? body : body.substr(0, dop_pos);
+      if (StartsWithStageId(summary)) {
+        ++line_stages;
+      }
+      static constexpr std::string_view kSep = " | ";
+      for (size_t sep = summary.find(kSep); sep != std::string_view::npos;
+           sep = summary.find(kSep, sep + kSep.size())) {
+        if (StartsWithStageId(summary.substr(sep + kSep.size()))) {
+          ++line_stages;
+        }
+      }
+    }
+    out.stages = SaturatingAdd(out.stages, line_stages);
+    out.granted_bytes =
+        std::max(out.granted_bytes, LineMetricUint64(body, " granted="));
+    out.spill_bytes =
+        SaturatingAdd(out.spill_bytes, LineMetricUint64(body, " spill_bytes="));
+    out.materialized_bytes = SaturatingAdd(
+        out.materialized_bytes, LineMetricUint64(body, " materialized_bytes="));
+  }
+  return out;
+}
+
 QueryProfile RunQuery(tinylamb::Database& database, std::string_view name,
                       std::string_view sql, bool dump_plan) {
   QueryProfile profile;
@@ -464,6 +581,12 @@ int main(int argc, char** argv) {
   std::cout << "benchmark=tinylamb_tpcds_subset\n"
             << "scale=" << options.scale << '\n'
             << "database=" << options.database_path << '\n';
+  if (options.numeric) {
+    std::cout << "numeric_mode=1\n";
+  }
+  if (options.reopen) {
+    std::cout << "reopen=1\n";
+  }
 
   std::string error;
   if (!PrepareDatabasePath(options, &error)) {
@@ -479,23 +602,44 @@ int main(int argc, char** argv) {
   tinylamb::Database* db = database.Value().get();
 
   const Clock::time_point load_begin = Clock::now();
-  for (const std::string_view ddl : tinylamb::tpcds::Ddl()) {
-    if (!RunDdl(*db, ddl, &error)) {
-      std::cerr << "DDL failed: " << error << '\n';
-      return 1;
+  const std::vector<std::string_view> base_ddl = tinylamb::tpcds::Ddl();
+  if (options.numeric) {
+    for (const std::string& ddl : tinylamb::tpcds::NumericDdl()) {
+      if (!RunDdl(*db, ddl, &error)) {
+        std::cerr << "DDL failed: " << error << '\n';
+        return 1;
+      }
+    }
+  } else {
+    for (const std::string_view ddl : base_ddl) {
+      if (!RunDdl(*db, ddl, &error)) {
+        std::cerr << "DDL failed: " << error << '\n';
+        return 1;
+      }
     }
   }
-  const tinylamb::tpcds::GeneratedData data =
-      tinylamb::tpcds::Generate(options.scale);
-  for (const std::string_view ddl : tinylamb::tpcds::Ddl()) {
-    static constexpr std::string_view kCreate = "CREATE TABLE ";
-    const size_t begin = ddl.find(kCreate) + kCreate.size();
-    const size_t end = ddl.find(' ', begin);
-    const std::string_view table = ddl.substr(begin, end - begin);
-    if (!LoadTable(*db, options, table, tinylamb::tpcds::RowsOf(data, table),
-                   &error)) {
-      std::cerr << "load failed: " << error << '\n';
-      return 1;
+  {
+    // Release each table's generated rows immediately after loading so
+    // high-scale runs (--scale 10/30) do not keep GiBs of fixture vectors
+    // resident during ANALYZE and query execution.
+    tinylamb::tpcds::GeneratedData data =
+        tinylamb::tpcds::Generate(options.scale);
+    for (const std::string_view ddl : base_ddl) {
+      static constexpr std::string_view kCreate = "CREATE TABLE ";
+      const size_t begin = ddl.find(kCreate) + kCreate.size();
+      const size_t end = ddl.find(' ', begin);
+      const std::string_view table = ddl.substr(begin, end - begin);
+      std::vector<tinylamb::Row>* rows =
+          tinylamb::tpcds::MutableRowsOf(data, table);
+      if (rows == nullptr) {
+        std::cerr << "load failed: unknown fixture table " << table << '\n';
+        return 1;
+      }
+      if (!LoadTable(*db, options, table, *rows, &error)) {
+        std::cerr << "load failed: " << error << '\n';
+        return 1;
+      }
+      std::vector<tinylamb::Row>().swap(*rows);
     }
   }
   if (!AnalyzeAllTables(*db, &error)) {
@@ -506,8 +650,32 @@ int main(int argc, char** argv) {
       std::chrono::duration<double>(Clock::now() - load_begin).count();
   std::cout << "load_seconds=" << load_seconds << '\n';
 
+  if (options.reopen) {
+    const Clock::time_point reopen_begin = Clock::now();
+    db = nullptr;
+    database.Value().reset();
+    database = tinylamb::Database::Create(options.database_path);
+    if (!database.HasValue()) {
+      std::cerr << "cannot reopen database: " << database.GetStatus() << '\n';
+      return 1;
+    }
+    db = database.Value().get();
+    const double reopen_seconds =
+        std::chrono::duration<double>(Clock::now() - reopen_begin).count();
+    std::cout << "reopen_seconds=" << reopen_seconds << '\n';
+  }
+
   double total_ms = 0;
   size_t failed = 0;
+  size_t audited_queries = 0;
+  size_t missing_pipeline_queries = 0;
+  uint64_t total_stages = 0;
+  uint64_t max_stages = 0;
+  std::string max_stages_query = "-";
+  uint64_t max_granted_bytes = 0;
+  std::string max_granted_query = "-";
+  uint64_t total_spill_bytes = 0;
+  uint64_t total_materialized_bytes = 0;
   for (const tinylamb::tpcds::TpcdsQuery& query : tinylamb::tpcds::kQueries) {
     if (!options.only_queries.empty() &&
         std::find(options.only_queries.begin(), options.only_queries.end(),
@@ -571,9 +739,6 @@ int main(int argc, char** argv) {
               << std::setprecision(1) << best.milliseconds
               << " ms plan=" << best.plan_milliseconds << " exec=" << exec_ms
               << " rows=" << best.rows;
-    if (!best.plan.empty() && (!options.audit || options.dump_plan)) {
-      std::cout << ' ' << best.plan;
-    }
     if (options.audit) {
       const bool grouped_core =
           best.plan.find("GroupByFinish") != std::string::npos;
@@ -596,11 +761,48 @@ int main(int argc, char** argv) {
       const size_t adaptive_hash_switches = CountOccurrences(
           best.plan, "AdaptiveJoin initial=NestedLoop final=HashJoin");
       const bool nested_loop = nested_loop_joins > adaptive_hash_switches;
+      const PipelineAuditMetrics audit = ParsePipelineAudit(best.plan);
+      ++audited_queries;
+      if (audit.pipelines == 0) {
+        ++missing_pipeline_queries;
+      }
+      total_stages = SaturatingAdd(total_stages, audit.stages);
+      if (audit.stages > max_stages) {
+        max_stages = audit.stages;
+        max_stages_query = best.name;
+      }
+      if (audit.granted_bytes > max_granted_bytes) {
+        max_granted_bytes = audit.granted_bytes;
+        max_granted_query = best.name;
+      }
+      total_spill_bytes = SaturatingAdd(total_spill_bytes, audit.spill_bytes);
+      total_materialized_bytes =
+          SaturatingAdd(total_materialized_bytes, audit.materialized_bytes);
       std::cout << " route=" << route << " cross_join=" << cross_join
                 << " nested_loop=" << nested_loop
-                << " adaptive_hash=" << adaptive_hash_switches;
+                << " adaptive_hash=" << adaptive_hash_switches
+                << " pipelines=" << audit.pipelines
+                << " stages=" << audit.stages
+                << " granted_bytes=" << audit.granted_bytes
+                << " spill_bytes=" << audit.spill_bytes
+                << " materialized_bytes=" << audit.materialized_bytes;
+    }
+    if (!best.plan.empty() && (!options.audit || options.dump_plan)) {
+      std::cout << ' ' << best.plan;
     }
     std::cout << '\n';
+  }
+  if (options.audit) {
+    std::cout << "TPCDS_AUDIT_SUMMARY queries=" << audited_queries
+              << " missing_pipeline=" << missing_pipeline_queries
+              << " total_stages=" << total_stages
+              << " max_stages=" << max_stages
+              << " max_stages_query=" << max_stages_query
+              << " max_granted_bytes=" << max_granted_bytes
+              << " max_granted_query=" << max_granted_query
+              << " total_spill_bytes=" << total_spill_bytes
+              << " total_materialized_bytes=" << total_materialized_bytes
+              << '\n';
   }
   std::cout << "TPCDS_TOTAL " << std::fixed << std::setprecision(1) << total_ms
             << " ms failed=" << failed << '\n';

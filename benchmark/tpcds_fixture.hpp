@@ -9,8 +9,10 @@
 // This is NOT the official dsdgen output; it produces the same shapes
 // (star schema, TPC-DS value pools, d_date_sk/d_month_seq conventions) with
 // fixed-seed randomness so benchmark and test runs are reproducible.
-// DECIMAL columns are represented as DOUBLE, matching the engine's numeric
-// surface; queries ported in tpcds_queries.hpp cast accordingly.
+// DECIMAL columns are represented as DOUBLE by default, matching historical
+// baselines and the queries ported in tpcds_queries.hpp.  Callers can opt into
+// exact NUMERIC(18, 2) via NumericDdl() + ConvertRowDoublesToNumeric() without
+// changing the default DOUBLE DDL, RNG draws, or generated rows.
 
 #include <array>
 #include <cstdint>
@@ -20,6 +22,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/status_or.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -195,6 +199,69 @@ inline std::vector<std::string_view> Ddl() {
       "wr_reason_sk INT64, wr_returning_customer_sk INT64, "
       "wr_returning_cdemo_sk INT64, wr_returning_addr_sk INT64);",
   };
+}
+
+// Default precision/scale for the opt-in NUMERIC fixture mode.  Fits inside
+// 64-bit scaled decimals (p <= 18) and accommodates every monetary column in
+// Generate() (max extended sale/tax/ship amount is ~1.1e4).
+inline constexpr uint8_t kNumericPrecision = 18;
+inline constexpr uint8_t kNumericScale = 2;
+
+// Opt-in NUMERIC variant of Ddl(): replaces every DOUBLE column type with
+// NUMERIC(precision, scale) while leaving table/column names and order intact.
+inline std::vector<std::string> NumericDdl(
+    uint8_t precision = kNumericPrecision, uint8_t scale = kNumericScale) {
+  const std::string replacement = " NUMERIC(" + std::to_string(precision) +
+                                  ", " + std::to_string(scale) + ")";
+  static constexpr std::string_view kNeedle = " DOUBLE";
+  const std::vector<std::string_view> base = Ddl();
+  std::vector<std::string> out;
+  out.reserve(base.size());
+  for (const std::string_view stmt : base) {
+    std::string rewritten;
+    rewritten.reserve(stmt.size() + 128);
+    size_t cursor = 0;
+    while (cursor < stmt.size()) {
+      const size_t pos = stmt.find(kNeedle, cursor);
+      if (pos == std::string_view::npos) {
+        rewritten.append(stmt.substr(cursor));
+        break;
+      }
+      const size_t after = pos + kNeedle.size();
+      const bool is_type_end =
+          after < stmt.size() && (stmt[after] == ',' || stmt[after] == ')');
+      if (is_type_end) {
+        rewritten.append(stmt.substr(cursor, pos - cursor));
+        rewritten.append(replacement);
+        cursor = after;
+      } else {
+        rewritten.append(stmt.substr(cursor, after - cursor));
+        cursor = after;
+      }
+    }
+    out.push_back(std::move(rewritten));
+  }
+  return out;
+}
+
+// Converts every DOUBLE value in `row` to NUMERIC(precision, scale), failing
+// closed if any value is non-finite or overflows the target precision.
+inline StatusOr<Row> ConvertRowDoublesToNumeric(
+    const Row& row, uint8_t precision = kNumericPrecision,
+    uint8_t scale = kNumericScale) {
+  std::vector<Value> values;
+  values.reserve(row.values_.size());
+  for (const Value& cell : row.values_) {
+    if (cell.type == ValueType::kDouble) {
+      ASSIGN_OR_RETURN(
+          Numeric128, converted,
+          Numeric128::FromDouble(cell.value.double_value, precision, scale));
+      values.push_back(Value::Numeric(converted));
+    } else {
+      values.push_back(cell);
+    }
+  }
+  return Row(std::move(values));
 }
 
 // days_since_1900 -> the TPC-DS d_date_sk convention (1900-01-01 = 2415021).
@@ -654,6 +721,9 @@ inline GeneratedData Generate(int64_t scale) {
 
   const int64_t sk_min = DateSkFromCivil(1998, 1, 1);
   const int64_t sk_span = DateSkFromCivil(2002, 12, 31) - sk_min + 1;
+  if (config.StoreSalesRows() > 0) {
+    data.store_sales.reserve(static_cast<size_t>(config.StoreSalesRows()));
+  }
   for (int64_t i = 1; i <= config.StoreSalesRows(); ++i) {
     // One draw per statement: function-argument evaluation order is
     // unspecified, so inline draws made every fact row compiler-dependent
@@ -676,6 +746,9 @@ inline GeneratedData Generate(int64_t scale) {
   }
   // store_returns: every k-th store_sales row becomes a return, keeping the
   // (item, customer, ticket) join keys so sr⋈ss predicates have matches.
+  if (config.StoreReturnsRows() > 0) {
+    data.store_returns.reserve(static_cast<size_t>(config.StoreReturnsRows()));
+  }
   for (size_t i = 0; i < data.store_sales.size() &&
                      std::cmp_less(i, config.StoreReturnsRows());
        ++i) {
@@ -696,6 +769,9 @@ inline GeneratedData Generate(int64_t scale) {
         Value(sale[14].value.double_value * 0.1)});  // sr_net_loss
   }
 
+  if (config.CatalogSalesRows() > 0) {
+    data.catalog_sales.reserve(static_cast<size_t>(config.CatalogSalesRows()));
+  }
   for (int64_t i = 1; i <= config.CatalogSalesRows(); ++i) {
     // seller slot carries the warehouse key; ticket slot the order number.
     // Half the rows reuse a store_sale's (item, customer) pair so the
@@ -733,6 +809,9 @@ inline GeneratedData Generate(int64_t scale) {
     sale.emplace_back(aux_rng.Int(1, 20));
     data.catalog_sales.emplace_back(std::move(sale));
   }
+  if (config.WebSalesRows() > 0) {
+    data.web_sales.reserve(static_cast<size_t>(config.WebSalesRows()));
+  }
   for (int64_t i = 1; i <= config.WebSalesRows(); ++i) {
     // seller slot carries the ship-customer key; ticket slot the order
     // number.  Orders carry 5 line items (index-derived 1 + (i-1)/5) so the
@@ -768,6 +847,10 @@ inline GeneratedData Generate(int64_t scale) {
   // catalog_returns / web_returns: every k-th sale row becomes a return,
   // keeping the (item, customer, order) join keys so wr⋈ws / cr⋈cs
   // predicates have matches, mirroring the store_returns derivation.
+  if (config.CatalogReturnsRows() > 0) {
+    data.catalog_returns.reserve(
+        static_cast<size_t>(config.CatalogReturnsRows()));
+  }
   for (size_t i = 0; i < data.catalog_sales.size() &&
                      std::cmp_less(i, config.CatalogReturnsRows());
        ++i) {
@@ -789,6 +872,9 @@ inline GeneratedData Generate(int64_t scale) {
         Value(aux_rng.Int(1, 30)), Value(aux_rng.Int(1, 6)),
         Value(aux_rng.Int(1, ScaleConfig::CustomerRows())),
         Value(aux_rng.Int(1, ScaleConfig::AddressRows()))});
+  }
+  if (config.WebReturnsRows() > 0) {
+    data.web_returns.reserve(static_cast<size_t>(config.WebReturnsRows()));
   }
   for (size_t i = 0;
        i < data.web_sales.size() && std::cmp_less(i, config.WebReturnsRows());
@@ -814,6 +900,12 @@ inline GeneratedData Generate(int64_t scale) {
   }
   // Dense weekly inventory for the tracked items (see item generation) plus
   // sparse random rows elsewhere, so q21 sees both sides of its date split.
+  const size_t dense_inv_rows =
+      static_cast<size_t>((sk_span + 13) / 14) * 5U * 60U;
+  const size_t sparse_inv_rows =
+      config.InventoryRows() > 0 ? static_cast<size_t>(config.InventoryRows())
+                                 : 0U;
+  data.inventory.reserve(dense_inv_rows + sparse_inv_rows);
   for (int64_t day = 0; day < sk_span; day += 14) {
     for (int64_t warehouse = 1; warehouse <= 5; ++warehouse) {
       for (int64_t item_sk = 1; item_sk <= 60; ++item_sk) {
@@ -832,80 +924,51 @@ inline GeneratedData Generate(int64_t scale) {
   return data;
 }
 
+namespace detail {
+
+template <typename Data>
+auto* FindRows(Data& data, std::string_view table) noexcept {
+  if (table == "date_dim") return &data.date_dim;
+  if (table == "item") return &data.item;
+  if (table == "store") return &data.store;
+  if (table == "customer") return &data.customer;
+  if (table == "customer_address") return &data.customer_address;
+  if (table == "household_demographics") return &data.household_demographics;
+  if (table == "customer_demographics") return &data.customer_demographics;
+  if (table == "promotion") return &data.promotion;
+  if (table == "reason") return &data.reason;
+  if (table == "income_band") return &data.income_band;
+  if (table == "warehouse") return &data.warehouse;
+  if (table == "call_center") return &data.call_center;
+  if (table == "web_site") return &data.web_site;
+  if (table == "web_page") return &data.web_page;
+  if (table == "catalog_page") return &data.catalog_page;
+  if (table == "ship_mode") return &data.ship_mode;
+  if (table == "time_dim") return &data.time_dim;
+  if (table == "store_sales") return &data.store_sales;
+  if (table == "store_returns") return &data.store_returns;
+  if (table == "catalog_sales") return &data.catalog_sales;
+  if (table == "web_sales") return &data.web_sales;
+  if (table == "catalog_returns") return &data.catalog_returns;
+  if (table == "web_returns") return &data.web_returns;
+  if (table == "inventory") return &data.inventory;
+  return static_cast<decltype(&data.date_dim)>(nullptr);
+}
+
+}  // namespace detail
+
+// Mutable lookup so high-scale loaders can release each table's vector
+// immediately after inserting it instead of pinning all generated rows in RSS.
+inline std::vector<Row>* MutableRowsOf(GeneratedData& data,
+                                       std::string_view table) noexcept {
+  return detail::FindRows(data, table);
+}
+
 // Table name -> row container, in DDL order for the loader.
 inline const std::vector<Row>& RowsOf(const GeneratedData& data,
                                       std::string_view table) {
-  if (table == "date_dim") {
-    return data.date_dim;
-  }
-  if (table == "item") {
-    return data.item;
-  }
-  if (table == "store") {
-    return data.store;
-  }
-  if (table == "customer") {
-    return data.customer;
-  }
-  if (table == "customer_address") {
-    return data.customer_address;
-  }
-  if (table == "household_demographics") {
-    return data.household_demographics;
-  }
-  if (table == "customer_demographics") {
-    return data.customer_demographics;
-  }
-  if (table == "promotion") {
-    return data.promotion;
-  }
-  if (table == "reason") {
-    return data.reason;
-  }
-  if (table == "income_band") {
-    return data.income_band;
-  }
-  if (table == "warehouse") {
-    return data.warehouse;
-  }
-  if (table == "call_center") {
-    return data.call_center;
-  }
-  if (table == "web_site") {
-    return data.web_site;
-  }
-  if (table == "web_page") {
-    return data.web_page;
-  }
-  if (table == "catalog_page") {
-    return data.catalog_page;
-  }
-  if (table == "ship_mode") {
-    return data.ship_mode;
-  }
-  if (table == "time_dim") {
-    return data.time_dim;
-  }
-  if (table == "store_sales") {
-    return data.store_sales;
-  }
-  if (table == "store_returns") {
-    return data.store_returns;
-  }
-  if (table == "catalog_sales") {
-    return data.catalog_sales;
-  }
-  if (table == "web_sales") {
-    return data.web_sales;
-  }
-  if (table == "catalog_returns") {
-    return data.catalog_returns;
-  }
-  if (table == "web_returns") {
-    return data.web_returns;
-  }
-  if (table == "inventory") {
-    return data.inventory;
+  if (const std::vector<Row>* rows = detail::FindRows(data, table)) {
+    return *rows;
   }
   static const std::vector<Row> kEmpty;
   return kEmpty;
