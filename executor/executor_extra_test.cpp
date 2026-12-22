@@ -32,7 +32,9 @@
 #include "executor/constant_executor.hpp"
 #include "executor/detail/batch_expression.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -74,6 +76,8 @@
 #include "plan/projection_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "table/lstable_bridge.hpp"
+#include "table/pax_chunk/pax_chunk_internal.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
@@ -2430,6 +2434,508 @@ TEST(ProjectOpTileCallTest,
       << zero_exec->GetStatus().GetMessage();
 
   ASSERT_SUCCESS(reader.Abort());
+}
+
+namespace {
+
+std::shared_ptr<LSTableStore> CloneLSTableStore(const LSTableStore& src) {
+  auto copy = std::make_shared<LSTableStore>();
+  copy->layout_generation.store(
+      src.layout_generation.load(std::memory_order_acquire),
+      std::memory_order_release);
+  copy->first_pid = src.first_pid;
+  copy->uncommitted_owner_txn = src.uncommitted_owner_txn;
+  copy->total_rows = src.total_rows;
+  copy->is_block_lazy = false;
+  copy->page_ids = src.page_ids;
+  copy->column_offsets = src.column_offsets;
+  copy->blocks = src.blocks;
+  return copy;
+}
+
+std::vector<int64_t> RunScanCollectIds(
+    Table* table, TransactionContext& reader, const Schema& schema,
+    const Expression& predicate, ParallelTableScanSource* prebuilt = nullptr) {
+  auto filter =
+      relational_detail::CompileScanFilter({predicate}, schema, nullptr, false);
+  PipelineContext ctx(&reader, QueryMemoryGrant{});
+  std::unique_ptr<ParallelTableScanSource> owned;
+  ParallelTableScanSource* scan = prebuilt;
+  if (scan == nullptr) {
+    owned = std::make_unique<ParallelTableScanSource>(table, schema);
+    scan = owned.get();
+  }
+  scan->SetRowFilter({predicate}, std::move(filter), {});
+  EXPECT_EQ(scan->Open(&ctx), Status::kSuccess);
+  std::vector<int64_t> ids;
+  DataChunk batch;
+  for (;;) {
+    auto more = scan->NextBatch(&ctx, &batch, 1024);
+    EXPECT_EQ(more.GetStatus(), Status::kSuccess) << more.GetStatus();
+    if (more.GetStatus() != Status::kSuccess || !more.Value()) break;
+    for (size_t i = 0; i < batch.Size(); ++i) {
+      ids.push_back(batch.RowAt(i)[0].value.int_value);
+    }
+  }
+  return ids;
+}
+
+}  // namespace
+
+TEST(PaxCodecExecWireTest, IntPredicatesCoverConstRleForBpDict16AndOpDict) {
+  using enum BinaryOperation;
+  const std::string name = "pax_exec_int_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("x", ValueType::kInt64)});
+
+  constexpr uint32_t kRows = 40;
+  std::vector<int64_t> vals_const(kRows, 42);
+  std::vector<int64_t> vals_rle(kRows, 0);
+  std::vector<int64_t> vals_for(kRows, 0);
+  std::vector<int64_t> vals_dict16(kRows, 0);
+  std::vector<int64_t> vals_opdict(kRows, 0);
+  std::vector<uint8_t> nulls(kRows, 0);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    vals_rle[i] = static_cast<int64_t>((i / 8U) * 10U + 10U);
+    vals_for[i] = 1000 + static_cast<int64_t>((i * 7U) % 50U);
+    vals_dict16[i] = static_cast<int64_t>((i % 5U) * 100U) - 200;
+    vals_opdict[i] = static_cast<int64_t>((i % 20U) * 11U) - 55;
+    if (i % 9U == 0U) nulls[i] = 1U;
+  }
+
+  struct Case {
+    const char* label;
+    PaxChunk::Scheme scheme;
+    std::vector<int64_t> values;
+    pax_detail::EncodedCol enc;
+    bool use_in_memory_block;
+  };
+  std::vector<Case> cases;
+  cases.push_back({"kConst", PaxChunk::Scheme::kConst, vals_const,
+                   pax_detail::EncConstI64(42), true});
+  cases.push_back({"kRle", PaxChunk::Scheme::kRle, vals_rle,
+                   pax_detail::EncRleI64(vals_rle), false});
+  cases.push_back({"kForBp", PaxChunk::Scheme::kForBp, vals_for,
+                   pax_detail::EncForBA(vals_for), false});
+  cases.push_back({"kDict16", PaxChunk::Scheme::kDict, vals_dict16,
+                   pax_detail::EncDictI64(vals_dict16), true});
+  cases.push_back({"kOpDict20", PaxChunk::Scheme::kOpDict, vals_opdict,
+                   pax_detail::EncOpDictI64(vals_opdict), false});
+
+  for (const auto& c : cases) {
+    ASSERT_EQ(c.enc.scheme, c.scheme) << c.label;
+    {
+      auto w = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(w, schema));
+      for (uint32_t i = 0; i < kRows; ++i) {
+        const Row row({Value(static_cast<int64_t>(i)),
+                       nulls[i] ? Value() : Value(c.values[i])});
+        ASSERT_SUCCESS(table.Insert(w.txn_, row).GetStatus());
+      }
+      ASSERT_SUCCESS(w.PreCommit());
+    }
+
+    auto r = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(r, "t"));
+    const auto base =
+        GetOrBuildLSTableStore(r.txn_, table, true, nullptr, false);
+    ASSERT_NE(base, nullptr) << c.label;
+    ASSERT_EQ(base->blocks.size(), 1U) << c.label;
+
+    PaxNativeBlock pax_blk{.type = ValueType::kInt64,
+                           .total_rows = kRows,
+                           .subs = {{c.scheme, c.enc.param, kRows, c.enc.buf}}};
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(SerializePaxNativeBlock(pax_blk, &raw)) << c.label;
+
+    auto mut = CloneLSTableStore(*base);
+    LSTableColumnBlock& cb = mut->blocks[0].columns[1];
+    cb.int_cells = {};
+    cb.for_bytes = {};
+    cb.for_width = 0;
+    // Sentinel base guarantees a fallthrough to for_width==0 fails the test.
+    cb.for_base = 999999;
+    cb.dict = nullptr;
+    cb.dict_codes = {};
+    // Wide min/max keeps MatchesZoneMaps open while ensuring ScanPackedView
+    // declines for_width==0 so EvalPaxIntSlice handles every predicate.
+    cb.has_min_max = true;
+    cb.min_int = -10000;
+    cb.max_int = 10000;
+    cb.has_null = true;
+    cb.nulls = nulls;
+    cb.nulls_view = {};
+    cb.pax_scheme = c.scheme;
+    if (c.use_in_memory_block) {
+      cb.pax_native =
+          std::make_shared<const PaxNativeBlock>(std::move(pax_blk));
+      cb.pax_native_bytes = {};
+    } else {
+      cb.pax_native = nullptr;
+      cb.pax_native_bytes = raw;
+    }
+    table.SetLSTableStore(mut);
+
+    const std::vector<std::pair<BinaryOperation, int64_t>> preds{
+        {kEquals, c.values[1]},      {kNotEquals, c.values[1]},
+        {kLessThan, c.values[3]},    {kLessThanEquals, c.values[3]},
+        {kGreaterThan, c.values[5]}, {kGreaterThanEquals, c.values[5]},
+    };
+    for (const auto& [op, rhs] : preds) {
+      const auto pred = BinaryExpressionExp(ColumnValueExp("x"), op,
+                                            ConstantValueExp(Value(rhs)));
+      std::vector<int64_t> expected;
+      for (uint32_t i = 0; i < kRows; ++i) {
+        const Row row({Value(static_cast<int64_t>(i)),
+                       nulls[i] ? Value() : Value(c.values[i])});
+        ASSIGN_OR_ASSERT_FAIL(Value, keep, pred->TryEvaluate(row, schema));
+        if (!keep.IsNull() && keep.Truthy()) expected.push_back(i);
+      }
+
+      const std::vector<int64_t> actual =
+          RunScanCollectIds(&table, r, schema, pred);
+
+      EXPECT_EQ(actual, expected)
+          << c.label << " op=" << static_cast<int>(op) << " rhs=" << rhs;
+    }
+
+    ASSERT_SUCCESS(r.Abort());
+    auto d = db->BeginContext();
+    ASSERT_SUCCESS(db->DropTable(d, "t"));
+    ASSERT_SUCCESS(d.PreCommit());
+  }
+}
+
+TEST(PaxCodecExecWireTest, AlpDoublePredicateHandlesNegZeroNaNAndExceptions) {
+  using enum BinaryOperation;
+  const std::string name = "pax_exec_alp_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("x", ValueType::kDouble)});
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> vals{1.5,  2.5,   nan,    -0.0, 0.0,   999.25,
+                                 1.5,  1e300, 2.5,    nan,  -3.25, 1.5,
+                                 -0.0, 4.75,  999.25, 0.0};
+  const std::vector<uint8_t> nulls{0, 0, 0, 0, 0, 0, 1, 0,
+                                   0, 0, 0, 0, 0, 0, 0, 1};
+  std::vector<uint64_t> bits(vals.size());
+  for (size_t i = 0; i < vals.size(); ++i) {
+    bits[i] = std::bit_cast<uint64_t>(vals[i]);
+  }
+  const auto enc = pax_detail::EncAlpF64(bits);
+  ASSERT_EQ(enc.scheme, PaxChunk::Scheme::kAlp);
+  PaxNativeBlock pax_blk{
+      .type = ValueType::kDouble,
+      .total_rows = static_cast<uint32_t>(vals.size()),
+      .subs = {{PaxChunk::Scheme::kAlp, enc.param,
+                static_cast<uint32_t>(vals.size()), enc.buf}}};
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(pax_blk, &raw));
+
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(w, schema));
+    for (size_t i = 0; i < vals.size(); ++i) {
+      const Row row({Value(static_cast<int64_t>(i)),
+                     nulls[i] ? Value() : Value(vals[i])});
+      ASSERT_SUCCESS(table.Insert(w.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto r = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(r, "t"));
+  const auto base = GetOrBuildLSTableStore(r.txn_, table, true, nullptr, false);
+  ASSERT_NE(base, nullptr);
+  auto mut = CloneLSTableStore(*base);
+  LSTableColumnBlock& cb = mut->blocks[0].columns[1];
+  cb.int_cells = {};
+  cb.for_bytes = {};
+  cb.for_width = 0;
+  cb.has_min_max = false;
+  cb.has_double_min_max = false;
+  cb.has_null = true;
+  cb.nulls = nulls;
+  cb.nulls_view = {};
+  cb.pax_scheme = PaxChunk::Scheme::kAlp;
+  cb.pax_native = nullptr;
+  cb.pax_native_bytes = raw;
+  table.SetLSTableStore(mut);
+
+  const std::vector<std::pair<BinaryOperation, double>> preds{
+      {kEquals, 0.0},         {kNotEquals, 0.0},   {kLessThan, 2.5},
+      {kLessThanEquals, 1.5}, {kGreaterThan, 2.5}, {kGreaterThanEquals, 999.25},
+      {kEquals, 1e300},
+  };
+  for (const auto& [op, rhs] : preds) {
+    const auto pred = BinaryExpressionExp(ColumnValueExp("x"), op,
+                                          ConstantValueExp(Value(rhs)));
+    std::vector<int64_t> expected;
+    for (size_t i = 0; i < vals.size(); ++i) {
+      const Row row({Value(static_cast<int64_t>(i)),
+                     nulls[i] ? Value() : Value(vals[i])});
+      ASSIGN_OR_ASSERT_FAIL(Value, keep, pred->TryEvaluate(row, schema));
+      if (!keep.IsNull() && keep.Truthy()) expected.push_back(i);
+    }
+
+    const std::vector<int64_t> actual =
+        RunScanCollectIds(&table, r, schema, pred);
+
+    EXPECT_EQ(actual, expected)
+        << "op=" << static_cast<int>(op) << " rhs=" << rhs;
+  }
+
+  ASSERT_SUCCESS(r.Abort());
+}
+
+TEST(PaxCodecExecWireTest,
+     FsstEmptyOnlyPredicatePreservesNullAndSkipsNonEmpty) {
+  using enum BinaryOperation;
+  const std::string name = "pax_exec_fsst_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+
+  std::vector<std::string> strs;
+  std::vector<uint8_t> nulls;
+  std::vector<uint8_t> vbytes;
+  std::vector<uint32_t> vends;
+  for (uint32_t i = 0; i < 128; ++i) {
+    const bool is_null = (i % 11U == 0U);
+    std::string s;
+    if (!is_null && (i % 5U != 0U)) {
+      s = "alpha_beta_gamma_delta_epsilon_prefix_" +
+          std::to_string(i * 17U + 3U);
+    }
+    nulls.push_back(is_null ? 1U : 0U);
+    strs.push_back(s);
+    vbytes.insert(vbytes.end(), s.begin(), s.end());
+    vends.push_back(static_cast<uint32_t>(vbytes.size()));
+  }
+  const PaxNativeBlock pax_blk = EncodePaxNativeVarcharBlock(
+      vbytes, vends, nulls, static_cast<uint32_t>(strs.size()));
+  bool saw_fsst = false;
+  for (const auto& sub : pax_blk.subs) {
+    if (sub.scheme == PaxChunk::Scheme::kFsst) saw_fsst = true;
+  }
+  ASSERT_TRUE(saw_fsst);
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(pax_blk, &raw));
+
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(w, schema));
+    for (size_t i = 0; i < strs.size(); ++i) {
+      const Row row({Value(static_cast<int64_t>(i)),
+                     nulls[i] ? Value() : Value(std::string(strs[i]))});
+      ASSERT_SUCCESS(table.Insert(w.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto r = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(r, "t"));
+  const auto base = GetOrBuildLSTableStore(r.txn_, table, true, nullptr, false);
+  ASSERT_NE(base, nullptr);
+  auto mut = CloneLSTableStore(*base);
+  LSTableColumnBlock& cb = mut->blocks[0].columns[1];
+  cb.dict = nullptr;
+  cb.dict_codes = {};
+  cb.varchar_bytes.clear();
+  cb.varchar_ends.clear();
+  cb.varchar_bytes_view = {};
+  cb.varchar_ends_view = {};
+  cb.has_null = true;
+  cb.nulls = nulls;
+  cb.nulls_view = {};
+  cb.pax_scheme = PaxChunk::Scheme::kFsst;
+  cb.pax_native = nullptr;
+  cb.pax_native_bytes = raw;
+  table.SetLSTableStore(mut);
+
+  for (const auto& pred :
+       {BinaryExpressionExp(ColumnValueExp("s"), kEquals,
+                            ConstantValueExp(Value(std::string("")))),
+        BinaryExpressionExp(ColumnValueExp("s"), kNotEquals,
+                            ConstantValueExp(Value(std::string("")))),
+        BinaryExpressionExp(ColumnValueExp("s"), kEquals,
+                            ConstantValueExp(Value(std::string(
+                                "alpha_beta_gamma_delta_epsilon_prefix_20")))),
+        BinaryExpressionExp(ColumnValueExp("s"), kLike,
+                            ConstantValueExp(Value(std::string("%gamma%"))))}) {
+    std::vector<int64_t> expected;
+    for (size_t i = 0; i < strs.size(); ++i) {
+      const Row row({Value(static_cast<int64_t>(i)),
+                     nulls[i] ? Value() : Value(std::string(strs[i]))});
+      ASSIGN_OR_ASSERT_FAIL(Value, keep, pred->TryEvaluate(row, schema));
+      if (!keep.IsNull() && keep.Truthy()) expected.push_back(i);
+    }
+
+    const std::vector<int64_t> actual =
+        RunScanCollectIds(&table, r, schema, pred);
+
+    EXPECT_EQ(actual, expected);
+  }
+
+  ASSERT_SUCCESS(r.Abort());
+}
+
+TEST(PaxCodecExecWireTest, C5AllVisibleSummaryPrunesNonNullBlockOnly) {
+  const std::string name = "pax_exec_c5_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("x", ValueType::kInt64)});
+
+  constexpr uint32_t kRows = 20;
+  std::vector<int64_t> pax_vals(kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    pax_vals[i] = 100 + static_cast<int64_t>((i / 5U) * 5U);
+  }
+  const auto enc = pax_detail::EncRleI64(pax_vals);
+  ASSERT_EQ(enc.scheme, PaxChunk::Scheme::kRle);
+  PaxNativeBlock pax_blk{
+      .type = ValueType::kInt64,
+      .total_rows = kRows,
+      .subs = {{PaxChunk::Scheme::kRle, enc.param, kRows, enc.buf}}};
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(pax_blk, &raw));
+
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(w, schema));
+    for (uint32_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(table
+                         .Insert(w.txn_, Row({Value(static_cast<int64_t>(i)),
+                                              Value(pax_vals[i])}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  std::vector<uint8_t> row_nulls(kRows, 0);
+  row_nulls[1] = 1U;
+  auto run_rf = [&](bool has_null,
+                    bool inject_sentinel_5) -> std::pair<size_t, uint64_t> {
+    auto r = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(r, "t"));
+    const auto base =
+        GetOrBuildLSTableStore(r.txn_, table, true, nullptr, false);
+    EXPECT_NE(base, nullptr);
+    auto mut = CloneLSTableStore(*base);
+    LSTableColumnBlock& cb = mut->blocks[0].columns[1];
+    std::vector<int64_t> sentinel_cells = pax_vals;
+    if (inject_sentinel_5) {
+      // Sentinel distinguishes block-level C5 pruning (0 rows) from safe
+      // fallthrough to row-level evaluation (row with value 5 survives).
+      sentinel_cells[0] = 5;
+      cb.int_cells = sentinel_cells;
+    } else {
+      cb.int_cells = {};
+      cb.for_bytes = {};
+      cb.for_width = 0;
+    }
+    cb.has_min_max = false;
+    cb.has_null = has_null;
+    if (has_null) {
+      cb.nulls = row_nulls;
+      cb.nulls_view = {};
+    } else {
+      cb.nulls.clear();
+      cb.nulls_view = {};
+    }
+    cb.is_unsigned = false;
+    cb.pax_scheme = PaxChunk::Scheme::kRle;
+    cb.pax_native = nullptr;
+    cb.pax_native_bytes = raw;
+    table.SetLSTableStore(mut);
+
+    std::vector<std::unique_ptr<RuntimeFilter>> parts;
+    parts.push_back(std::make_unique<MinMaxRuntimeFilter>(1, 10, 10));
+    auto rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
+
+    PipelineContext ctx(&r, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&table, schema);
+    EXPECT_TRUE(scan.AttachRuntimeFilter(rf, 1, ValueType::kInt64));
+    EXPECT_EQ(scan.Open(&ctx), Status::kSuccess);
+    size_t rows_out = 0;
+    DataChunk batch;
+    for (;;) {
+      auto more = scan.NextBatch(&ctx, &batch, 1024);
+      EXPECT_EQ(more.GetStatus(), Status::kSuccess) << more.GetStatus();
+      if (more.GetStatus() != Status::kSuccess || !more.Value()) break;
+      rows_out += batch.Size();
+    }
+    EXPECT_EQ(r.Abort(), Status::kSuccess);
+    return {rows_out, rf->RejectedRows()};
+  };
+
+  // Positive case: clean non-null signed AllVisible block is pruned via C5
+  // even when int_cells contains sentinel 5.
+  const auto [pruned_rows, pruned_rejected] = run_rf(false, true);
+  EXPECT_EQ(pruned_rows, 0U);
+  EXPECT_EQ(pruned_rejected, kRows);
+
+  // Positive case with empty int_cells (pure pax_native_bytes).
+  const auto [pure_rows, pure_rejected] = run_rf(false, false);
+  EXPECT_EQ(pure_rows, 0U);
+  EXPECT_EQ(pure_rejected, kRows);
+
+  // Negative guard: has_null must NOT prune via C5.
+  const auto [null_rows, null_rejected] = run_rf(true, true);
+  EXPECT_EQ(null_rows, 1U);
+  EXPECT_EQ(null_rejected, kRows - 1U);
+
+  // TopK fence cases: non-null prunes; has_null with nulls_first does not.
+  for (const bool has_null : {false, true}) {
+    auto r = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(r, "t"));
+    const auto base =
+        GetOrBuildLSTableStore(r.txn_, table, true, nullptr, false);
+    ASSERT_NE(base, nullptr);
+    auto mut = CloneLSTableStore(*base);
+    LSTableColumnBlock& cb = mut->blocks[0].columns[1];
+    std::vector<int64_t> sentinel_cells = pax_vals;
+    sentinel_cells[0] = 150;
+    cb.int_cells = sentinel_cells;
+    cb.has_min_max = false;
+    cb.has_null = has_null;
+    if (has_null) {
+      cb.nulls = row_nulls;
+      cb.nulls_view = {};
+    } else {
+      cb.nulls.clear();
+      cb.nulls_view = {};
+    }
+    cb.is_unsigned = false;
+    cb.pax_scheme = PaxChunk::Scheme::kRle;
+    cb.pax_native = nullptr;
+    cb.pax_native_bytes = raw;
+    table.SetLSTableStore(mut);
+
+    std::vector<OocSortKey> keys{
+        {.column_index = 1, .ascending = true, .nulls_first = true}};
+    auto fence = std::make_shared<SharedTopKFence>(keys, 1, 1, false);
+    fence->MaybeTighten(Row({Value(int64_t{0}), Value(int64_t{50})}));
+    PipelineContext ctx(&r, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&table, schema);
+    scan.SetTopKFence(fence, 1, true, true, ValueType::kInt64);
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    size_t rows_out = 0;
+    DataChunk batch;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 1024));
+      if (!more) break;
+      rows_out += batch.Size();
+    }
+    EXPECT_EQ(rows_out, has_null ? kRows : 0U) << "has_null=" << has_null;
+    ASSERT_SUCCESS(r.Abort());
+  }
 }
 
 }  // namespace tinylamb

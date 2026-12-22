@@ -2374,17 +2374,38 @@ bool HasUncoveredBasePeeks(std::span<const IntegerPeekCompare> all_peeks,
       });
 }
 
+bool HasValidLSTablePaxBlock(const LSTableColumnBlock& cb,
+                             uint32_t row_count) noexcept {
+  if (cb.pax_native != nullptr) {
+    return cb.pax_native->type == cb.type &&
+           cb.pax_native->total_rows >= row_count;
+  }
+  const std::span<const uint8_t> raw = cb.pax_native_bytes;
+  if (raw.size() < 8 || raw[0] != 1 ||
+      static_cast<ValueType>(raw[1]) != cb.type) {
+    return false;
+  }
+  const uint32_t total_rows = static_cast<uint32_t>(raw[4]) |
+                              (static_cast<uint32_t>(raw[5]) << 8) |
+                              (static_cast<uint32_t>(raw[6]) << 16) |
+                              (static_cast<uint32_t>(raw[7]) << 24);
+  return total_rows >= row_count;
+}
+
 bool HasValidLSTableIntStorage(const LSTableColumnBlock& cb,
                                uint32_t row_count) noexcept {
   if (cb.int_cells.size() >= row_count) {
     return true;
   }
-  return cb.dict == nullptr &&
-         ((cb.for_width == 0 && cb.has_min_max && cb.min_int == cb.max_int &&
-           cb.min_int == cb.for_base) ||
-          ((cb.for_width == 1 || cb.for_width == 2 || cb.for_width == 4) &&
-           cb.for_bytes.size() >=
-               static_cast<size_t>(row_count) * cb.for_width));
+  if (cb.dict == nullptr &&
+      ((cb.for_width == 0 && cb.has_min_max && cb.min_int == cb.max_int &&
+        cb.min_int == cb.for_base) ||
+       ((cb.for_width == 1 || cb.for_width == 2 || cb.for_width == 4) &&
+        cb.for_bytes.size() >=
+            static_cast<size_t>(row_count) * cb.for_width))) {
+    return true;
+  }
+  return HasValidLSTablePaxBlock(cb, row_count);
 }
 
 void FilterLSTableSliceByUncoveredPeeks(
@@ -2514,12 +2535,14 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
             cb.dict != nullptr &&
             (cb.dict->active || cb.dict->packed_code_bits != 0 ||
              cb.dict->wide_code_bytes != 0);
-        if (!has_dict && cb.VarcharEnds().size() < block.row_count) {
+        if (!has_dict && cb.VarcharEnds().size() < block.row_count &&
+            !HasValidLSTablePaxBlock(cb, block.row_count)) {
           return false;
         }
       } else if (cb.int_cells.size() < block.row_count) {
-        if (expected == ValueType::kDouble ||
-            !HasValidLSTableIntStorage(cb, block.row_count)) {
+        if (expected == ValueType::kDouble
+                ? !HasValidLSTablePaxBlock(cb, block.row_count)
+                : !HasValidLSTableIntStorage(cb, block.row_count)) {
           return false;
         }
       }
@@ -3071,6 +3094,45 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
                      : nullptr;
     }
     if (col_type == ValueType::kVarChar) {
+      const bool has_dict =
+          cb.dict != nullptr &&
+          (cb.dict->active || cb.dict->packed_code_bits != 0 ||
+           cb.dict->wide_code_bytes != 0);
+      if (!has_dict && cb.VarcharEnds().size() < block.row_count &&
+          HasValidLSTablePaxBlock(cb, block.row_count)) {
+        std::vector<uint8_t> pax_bytes;
+        std::vector<uint32_t> pax_ends;
+        const uint8_t* blk_nulls =
+            (cb.has_null && cb.Nulls().size() >= block.row_count)
+                ? cb.Nulls().data()
+                : nullptr;
+        const bool ok = cb.pax_native != nullptr
+                            ? DecodePaxNativeVarcharBlock(
+                                  *cb.pax_native, blk_nulls, block.row_count,
+                                  &pax_bytes, &pax_ends)
+                            : DecodePaxNativeVarcharBytes(
+                                  cb.pax_native_bytes, blk_nulls,
+                                  block.row_count, &pax_bytes, &pax_ends);
+        if (!ok || pax_ends.size() < block.row_count) {
+          return Status::kCorrupt;
+        }
+        const auto* bdata = reinterpret_cast<const char*>(pax_bytes.data());
+        for (size_t i = 0; i < count; ++i) {
+          if (null_ptr != nullptr && null_ptr[i] != 0U) {
+            strings[i] = std::string_view{};
+          } else {
+            const size_t idx = rows[i];
+            const uint32_t begin = idx == 0 ? 0U : pax_ends[idx - 1];
+            const uint32_t end = pax_ends[idx];
+            if (end < begin || end > pax_bytes.size()) {
+              return Status::kCorrupt;
+            }
+            strings[i] = std::string_view(bdata + begin, end - begin);
+          }
+        }
+        values.AppendStringViewBatch(strings.data(), null_ptr, count, zone);
+        continue;
+      }
       for (size_t i = 0; i < count; ++i) {
         strings[i] = (null_ptr != nullptr && null_ptr[i] != 0U)
                          ? std::string_view{}
@@ -3078,8 +3140,25 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
       }
       values.AppendStringViewBatch(strings.data(), null_ptr, count, zone);
     } else if (col_type == ValueType::kDouble) {
-      const auto* raw =
-          reinterpret_cast<const double*>(cb.int_cells.data() + r0);
+      std::vector<int64_t> pax_num;
+      const double* raw = nullptr;
+      if (cb.int_cells.size() >= block.row_count) {
+        raw = reinterpret_cast<const double*>(cb.int_cells.data() + r0);
+      } else if (HasValidLSTablePaxBlock(cb, block.row_count)) {
+        pax_num.resize(block.row_count);
+        const bool ok =
+            cb.pax_native != nullptr
+                ? DecodePaxNativeNumericBlock(*cb.pax_native, block.row_count,
+                                              pax_num.data())
+                : DecodePaxNativeNumericBytes(cb.pax_native_bytes,
+                                              block.row_count, pax_num.data());
+        if (!ok) {
+          return Status::kCorrupt;
+        }
+        raw = reinterpret_cast<const double*>(pax_num.data() + r0);
+      } else {
+        return Status::kCorrupt;
+      }
       if constexpr (!IsGather) {
         if (null_ptr == nullptr) {
           values.AppendDoubleBatch(raw, nullptr, count, zone);
@@ -3093,6 +3172,32 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
       }
       values.AppendDoubleBatch(doubles.data(), null_ptr, count, zone);
     } else {
+      const bool has_for_storage =
+          cb.dict == nullptr &&
+          ((cb.for_width == 0 && cb.has_min_max && cb.min_int == cb.max_int &&
+            cb.min_int == cb.for_base) ||
+           ((cb.for_width == 1 || cb.for_width == 2 || cb.for_width == 4) &&
+            cb.for_bytes.size() >=
+                static_cast<size_t>(block.row_count) * cb.for_width));
+      if (cb.int_cells.empty() && !has_for_storage &&
+          HasValidLSTablePaxBlock(cb, block.row_count)) {
+        std::vector<int64_t> pax_num(block.row_count);
+        const bool ok =
+            cb.pax_native != nullptr
+                ? DecodePaxNativeNumericBlock(*cb.pax_native, block.row_count,
+                                              pax_num.data())
+                : DecodePaxNativeNumericBytes(cb.pax_native_bytes,
+                                              block.row_count, pax_num.data());
+        if (!ok) {
+          return Status::kCorrupt;
+        }
+        for (size_t i = 0; i < count; ++i) {
+          ints[i] = pax_num[rows[i]];
+        }
+        values.AppendIntBatch(col_type, /*is_unsigned=*/false, ints.data(),
+                              null_ptr, count, zone);
+        continue;
+      }
       if constexpr (!IsGather) {
         if (!cb.int_cells.empty()) {
           values.AppendIntBatch(col_type, /*is_unsigned=*/false,
@@ -3422,6 +3527,311 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
 
 namespace {
 
+[[nodiscard]] uint16_t ReadPaxLe16(const uint8_t* p) noexcept {
+  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+[[nodiscard]] uint32_t ReadPaxLe32(const uint8_t* p) noexcept {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+[[nodiscard]] uint64_t ReadPaxBE64(const char* p) noexcept {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) {
+    v = (v << 8) | static_cast<uint8_t>(p[i]);
+  }
+  return v;
+}
+
+[[nodiscard]] std::optional<PaxPredOp> ToPaxPredOp(BO op) noexcept {
+  switch (op) {
+    case BO::kEquals:
+      return PaxPredOp::kEq;
+    case BO::kNotEquals:
+      return PaxPredOp::kNe;
+    case BO::kLessThan:
+      return PaxPredOp::kLt;
+    case BO::kLessThanEquals:
+      return PaxPredOp::kLe;
+    case BO::kGreaterThan:
+      return PaxPredOp::kGt;
+    case BO::kGreaterThanEquals:
+      return PaxPredOp::kGe;
+    default:
+      return std::nullopt;
+  }
+}
+
+struct PaxSubRegionSlice {
+  PaxChunk::Scheme scheme{PaxChunk::Scheme::kPlain};
+  uint32_t param{0};
+  uint32_t start_row{0};
+  uint32_t row_count{0};
+  const char* data{nullptr};
+  size_t len{0};
+  uint32_t overlap_begin{0};
+  uint32_t overlap_end{0};
+};
+
+// Visits every PAX sub-region intersecting [r0, r0 + take) from either the
+// owned in-memory PaxNativeBlock or the zero-copy mmap pax_native_bytes slice.
+// Returns true only when the full [r0, r0 + take) window is validly covered.
+template <typename Fn>
+[[nodiscard]] bool ForEachPaxSubRegion(const LSTableColumnBlock& cb,
+                                       uint32_t r0, size_t take, Fn&& fn) {
+  if (take == 0) return true;
+  if (take > UINT32_MAX - r0) return false;
+  const uint32_t range_end = r0 + static_cast<uint32_t>(take);
+  size_t covered = 0;
+  if (cb.pax_native != nullptr) {
+    if (cb.pax_native->type != cb.type ||
+        cb.pax_native->total_rows < range_end) {
+      return false;
+    }
+    uint32_t pos = 0;
+    for (const PaxNativeSubRegion& sub : cb.pax_native->subs) {
+      if (sub.row_count == 0 ||
+          sub.row_count > cb.pax_native->total_rows - pos) {
+        return false;
+      }
+      const uint32_t sub_end = pos + sub.row_count;
+      if (sub_end > r0 && pos < range_end) {
+        const uint32_t ov_b = std::max(r0, pos) - pos;
+        const uint32_t ov_e = std::min(range_end, sub_end) - pos;
+        if (!fn(PaxSubRegionSlice{sub.scheme, sub.param, pos, sub.row_count,
+                                  sub.bytes.data(), sub.bytes.size(), ov_b,
+                                  ov_e})) {
+          return false;
+        }
+        covered += (ov_e - ov_b);
+      }
+      pos = sub_end;
+    }
+    return pos == cb.pax_native->total_rows && covered == take;
+  }
+  const std::span<const uint8_t> raw = cb.pax_native_bytes;
+  if (raw.size() < 8 || raw[0] != 1 ||
+      static_cast<ValueType>(raw[1]) != cb.type) {
+    return false;
+  }
+  const uint16_t sub_count = ReadPaxLe16(raw.data() + 2);
+  const uint32_t total_rows = ReadPaxLe32(raw.data() + 4);
+  if (total_rows < range_end) return false;
+  size_t off = 8;
+  uint32_t pos = 0;
+  for (uint16_t si = 0; si < sub_count; ++si) {
+    if (raw.size() - off < 13) return false;
+    const uint8_t sraw = raw[off];
+    if (sraw >= kPaxSchemeCount) return false;
+    const uint32_t param = ReadPaxLe32(raw.data() + off + 1);
+    const uint32_t row_count = ReadPaxLe32(raw.data() + off + 5);
+    const uint32_t byte_len = ReadPaxLe32(raw.data() + off + 9);
+    off += 13;
+    if (row_count == 0 || row_count > PaxChunk::kRowGroupSize ||
+        row_count > total_rows - pos || byte_len > raw.size() - off) {
+      return false;
+    }
+    const uint32_t sub_end = pos + row_count;
+    if (sub_end > r0 && pos < range_end) {
+      const uint32_t ov_b = std::max(r0, pos) - pos;
+      const uint32_t ov_e = std::min(range_end, sub_end) - pos;
+      if (!fn(PaxSubRegionSlice{static_cast<PaxChunk::Scheme>(sraw), param, pos,
+                                row_count,
+                                reinterpret_cast<const char*>(raw.data() + off),
+                                byte_len, ov_b, ov_e})) {
+        return false;
+      }
+      covered += (ov_e - ov_b);
+    }
+    off += byte_len;
+    pos = sub_end;
+  }
+  return pos == total_rows && off == raw.size() && covered == take;
+}
+
+[[nodiscard]] bool HasPaxSchemeCovering(const LSTableColumnBlock& cb,
+                                        uint32_t r0, size_t take,
+                                        PaxChunk::Scheme scheme) {
+  if (cb.pax_native == nullptr && cb.pax_native_bytes.empty()) return false;
+  return ForEachPaxSubRegion(cb, r0, take, [&](const PaxSubRegionSlice& sub) {
+    return sub.scheme == scheme;
+  });
+}
+
+// C4: evaluate a <= 16-entry integer dictionary predicate using the symmetric
+// AVX2 pshufb / NEON tbl1 LUT shuffle helper (`ApplyPaxDictFunctor16`).
+[[nodiscard]] bool EvalPaxDict16IntSub(const PaxSubRegionSlice& sub,
+                                       bool is_unsigned, PaxPredOp op,
+                                       int64_t target, uint8_t* out_match) {
+  if (sub.data == nullptr || sub.row_count == 0 ||
+      sub.row_count > PaxChunk::kRowGroupSize || sub.len < 2) {
+    return false;
+  }
+  const auto ncodes = static_cast<uint16_t>(
+      (static_cast<uint16_t>(static_cast<uint8_t>(sub.data[0])) << 8) |
+      static_cast<uint16_t>(static_cast<uint8_t>(sub.data[1])));
+  if (ncodes == 0 || ncodes > 16) return false;
+  const int cw = std::bit_width(static_cast<unsigned>(ncodes - 1U));
+  const size_t code_bytes =
+      ((static_cast<size_t>(sub.row_count) * static_cast<size_t>(cw)) + 7U) /
+      8U;
+  if (sub.len < 2U + code_bytes + (static_cast<size_t>(ncodes) * 8U)) {
+    return false;
+  }
+  const char* dict = sub.data + 2U + code_bytes;
+  std::array<uint8_t, 16> entry_values{};
+  std::array<uint8_t, 16> entry_errors{};
+  auto eval_cmp = [&](int64_t lhs) noexcept -> bool {
+    if (is_unsigned) {
+      const auto a = static_cast<uint64_t>(lhs);
+      const auto b = static_cast<uint64_t>(target);
+      switch (op) {
+        case PaxPredOp::kEq:
+          return a == b;
+        case PaxPredOp::kNe:
+          return a != b;
+        case PaxPredOp::kLt:
+          return a < b;
+        case PaxPredOp::kLe:
+          return a <= b;
+        case PaxPredOp::kGt:
+          return a > b;
+        case PaxPredOp::kGe:
+          return a >= b;
+      }
+      return false;
+    }
+    switch (op) {
+      case PaxPredOp::kEq:
+        return lhs == target;
+      case PaxPredOp::kNe:
+        return lhs != target;
+      case PaxPredOp::kLt:
+        return lhs < target;
+      case PaxPredOp::kLe:
+        return lhs <= target;
+      case PaxPredOp::kGt:
+        return lhs > target;
+      case PaxPredOp::kGe:
+        return lhs >= target;
+    }
+    return false;
+  };
+  for (uint16_t c = 0; c < ncodes; ++c) {
+    const auto v =
+        static_cast<int64_t>(ReadPaxBE64(dict + (static_cast<size_t>(c) * 8U)));
+    entry_values[c] = eval_cmp(v) ? 1U : 0U;
+  }
+  std::array<uint8_t, PaxChunk::kRowGroupSize> errs{};
+  if (!ApplyPaxDictFunctor16(
+          sub.data, sub.len, sub.row_count,
+          std::span<const uint8_t>(entry_values.data(), ncodes),
+          std::span<const uint8_t>(entry_errors.data(), ncodes), out_match,
+          errs.data())) {
+    return false;
+  }
+  for (uint32_t i = 0; i < sub.row_count; ++i) {
+    if (errs[i] != 0U) return false;
+  }
+  return true;
+}
+
+// C3/C4: integer predicate evaluation directly over compressed PAX sub-regions.
+[[nodiscard]] bool EvalPaxIntSlice(const LSTableColumnBlock& cb, uint32_t r0,
+                                   size_t take, BO op, int64_t rhs,
+                                   uint8_t* out_mask) {
+  if (take > kDefaultVectorSize ||
+      (cb.pax_native == nullptr && cb.pax_native_bytes.empty())) {
+    return false;
+  }
+  const auto pax_op = ToPaxPredOp(op);
+  if (!pax_op.has_value()) return false;
+  std::array<uint8_t, PaxChunk::kRowGroupSize> sub_dict_mask{};
+  std::vector<uint8_t> sub_match;
+  return ForEachPaxSubRegion(cb, r0, take, [&](const PaxSubRegionSlice& sub) {
+    const uint32_t dst_off = sub.start_row + sub.overlap_begin - r0;
+    const uint32_t ov_len = sub.overlap_end - sub.overlap_begin;
+    if ((sub.scheme == PaxChunk::Scheme::kDict ||
+         sub.scheme == PaxChunk::Scheme::kOpDict) &&
+        EvalPaxDict16IntSub(sub, cb.is_unsigned, *pax_op, rhs,
+                            sub_dict_mask.data())) {
+      std::memcpy(out_mask + dst_off, sub_dict_mask.data() + sub.overlap_begin,
+                  ov_len);
+      return true;
+    }
+    if (sub.scheme != PaxChunk::Scheme::kConst &&
+        sub.scheme != PaxChunk::Scheme::kRle &&
+        sub.scheme != PaxChunk::Scheme::kForBp &&
+        sub.scheme != PaxChunk::Scheme::kDict &&
+        sub.scheme != PaxChunk::Scheme::kOpDict) {
+      return false;
+    }
+    if (!EvalPaxSubRegionIntPred(sub.data, sub.len, sub.scheme, sub.param,
+                                 sub.row_count, cb.is_unsigned, *pax_op, rhs,
+                                 &sub_match) ||
+        sub_match.size() != sub.row_count) {
+      return false;
+    }
+    std::memcpy(out_mask + dst_off, sub_match.data() + sub.overlap_begin,
+                ov_len);
+    return true;
+  });
+}
+
+// C3 (LN-15): ALP binary64 predicate pushdown with per-patch exception eval.
+[[nodiscard]] bool EvalPaxAlpDoubleSlice(const LSTableColumnBlock& cb,
+                                         uint32_t r0, size_t take, BO op,
+                                         double rhs, uint8_t* out_mask) {
+  if (take > kDefaultVectorSize ||
+      (cb.pax_native == nullptr && cb.pax_native_bytes.empty())) {
+    return false;
+  }
+  const auto pax_op = ToPaxPredOp(op);
+  if (!pax_op.has_value()) return false;
+  std::vector<uint8_t> sub_match;
+  return ForEachPaxSubRegion(cb, r0, take, [&](const PaxSubRegionSlice& sub) {
+    if (sub.scheme != PaxChunk::Scheme::kAlp) return false;
+    if (!EvalPaxSubRegionAlpDoublePred(sub.data, sub.len, sub.row_count,
+                                       *pax_op, rhs, &sub_match) ||
+        sub_match.size() != sub.row_count) {
+      return false;
+    }
+    const uint32_t dst_off = sub.start_row + sub.overlap_begin - r0;
+    std::memcpy(out_mask + dst_off, sub_match.data() + sub.overlap_begin,
+                sub.overlap_end - sub.overlap_begin);
+    return true;
+  });
+}
+
+// C3: FSST empty-string-only predicate pushdown (compressed len == 0).
+[[nodiscard]] bool EvalPaxEmptyVarcharSlice(const LSTableColumnBlock& cb,
+                                            uint32_t r0, size_t take,
+                                            bool want_empty,
+                                            uint8_t* out_mask) {
+  if (take > kDefaultVectorSize ||
+      (cb.pax_native == nullptr && cb.pax_native_bytes.empty())) {
+    return false;
+  }
+  std::vector<uint8_t> sub_empty;
+  return ForEachPaxSubRegion(cb, r0, take, [&](const PaxSubRegionSlice& sub) {
+    if (sub.scheme != PaxChunk::Scheme::kFsst) return false;
+    if (!EvalPaxSubRegionEmptyVarchar(sub.data, sub.len, sub.scheme,
+                                      sub.row_count, &sub_empty) ||
+        sub_empty.size() != sub.row_count) {
+      return false;
+    }
+    const uint32_t dst_off = sub.start_row + sub.overlap_begin - r0;
+    const uint32_t ov_len = sub.overlap_end - sub.overlap_begin;
+    for (uint32_t k = 0; k < ov_len; ++k) {
+      const bool is_emp = sub_empty[sub.overlap_begin + k] != 0U;
+      out_mask[dst_off + k] = (is_emp == want_empty) ? 1U : 0U;
+    }
+    return true;
+  });
+}
+
 // Evaluates supported simple/membership/IS NOT NULL predicates, residual-free
 // disjunctive branches, uncovered base peeks, and integer runtime filters
 // directly over an LSTable block slice [r0, r0 + take) (take <=
@@ -3470,15 +3880,21 @@ bool EvalLSTableBlockFilter(
     if (p.double_payload) {
       return sc.Type() == ValueType::kDouble &&
              p.constant.type == ValueType::kDouble &&
-             cb.int_cells.size() >= r0 + take;
+             (cb.int_cells.size() >= r0 + take ||
+              HasPaxSchemeCovering(cb, r0, take, PaxChunk::Scheme::kAlp));
     }
     if (p.plain_string_payload || is_like) {
       const bool has_dict = cb.dict != nullptr && cb.dict->active &&
                             cb.dict_codes.size() >= r0 + take;
       const bool has_flat = cb.VarcharEnds().size() >= r0 + take;
+      const bool has_fsst_empty =
+          !is_like && (p.op == BO::kEquals || p.op == BO::kNotEquals) &&
+          p.constant.value.varchar_value.empty() &&
+          HasPaxSchemeCovering(cb, r0, take, PaxChunk::Scheme::kFsst);
       return sc.Type() == ValueType::kVarChar &&
              p.constant.type == ValueType::kVarChar && sc.GetCollation() == 0 &&
-             !p.constant.IsCaseInsensitive() && (has_dict || has_flat);
+             !p.constant.IsCaseInsensitive() &&
+             (has_dict || has_flat || has_fsst_empty);
     }
     return false;
   };
@@ -3524,6 +3940,7 @@ bool EvalLSTableBlockFilter(
 
   std::array<int64_t, kDefaultVectorSize> tmp_ints{};
   std::array<int64_t, kDefaultVectorSize> tmp_rints{};
+  std::array<uint8_t, kDefaultVectorSize> pax_match{};
   auto apply_all_true = [&](const uint8_t* nulls, bool& cur_first,
                             std::vector<uint32_t>* cur_sel) {
     if (nulls != nullptr) {
@@ -3594,6 +4011,14 @@ bool EvalLSTableBlockFilter(
                                       cur_first, cur_sel)) {
         return false;
       }
+      cur_first = false;
+      return true;
+    }
+    if ((cb.for_width == 0 || cb.for_bytes.empty()) &&
+        EvalPaxIntSlice(cb, r0, take, op, rhs, pax_match.data())) {
+      FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
+        return (nulls == nullptr || nulls[r] == 0U) && pax_match[r] != 0U;
+      });
       cur_first = false;
       return true;
     }
@@ -3718,14 +4143,24 @@ bool EvalLSTableBlockFilter(
           return false;
         }
       } else if (p.double_payload) {
-        const auto* data =
-            reinterpret_cast<const double*>(cb.int_cells.data() + r0);
-        if (!DispatchSimpleCmp<double>(take, nulls != nullptr, is_null, data,
-                                       p.op, p.double_constant, cur_first,
-                                       cur_sel)) {
+        if (cb.int_cells.size() >= r0 + take) {
+          const auto* data =
+              reinterpret_cast<const double*>(cb.int_cells.data() + r0);
+          if (!DispatchSimpleCmp<double>(take, nulls != nullptr, is_null, data,
+                                         p.op, p.double_constant, cur_first,
+                                         cur_sel)) {
+            return false;
+          }
+          cur_first = false;
+        } else if (EvalPaxAlpDoubleSlice(cb, r0, take, p.op, p.double_constant,
+                                         pax_match.data())) {
+          FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
+            return (nulls == nullptr || nulls[r] == 0U) && pax_match[r] != 0U;
+          });
+          cur_first = false;
+        } else {
           return false;
         }
-        cur_first = false;
       } else {
         const std::string_view rhs = p.constant.value.varchar_value;
         const bool is_like_op = (p.op == BO::kLike || p.op == BO::kNotLike);
@@ -3757,8 +4192,17 @@ bool EvalLSTableBlockFilter(
               return false;
           }
         };
-        if (cb.dict != nullptr && cb.dict->active &&
-            cb.dict_codes.size() >= r0 + take) {
+        const bool has_dict_str = cb.dict != nullptr && cb.dict->active &&
+                                  cb.dict_codes.size() >= r0 + take;
+        const bool has_flat_str = cb.VarcharEnds().size() >= r0 + take;
+        if (rhs.empty() && (p.op == BO::kEquals || p.op == BO::kNotEquals) &&
+            !has_dict_str && !has_flat_str &&
+            EvalPaxEmptyVarcharSlice(cb, r0, take, p.op == BO::kEquals,
+                                     pax_match.data())) {
+          FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
+            return (nulls == nullptr || nulls[r] == 0U) && pax_match[r] != 0U;
+          });
+        } else if (has_dict_str) {
           const size_t entry_count = cb.dict->StringEntryCount();
           std::array<uint8_t, 256> code_ok{};
           for (size_t c = 0; c < entry_count && c < 255; ++c) {
@@ -3823,8 +4267,10 @@ bool EvalLSTableBlockFilter(
           cur_sel->clear();
           return true;
         }
-        if (cb.dict != nullptr && cb.dict->active &&
-            cb.dict_codes.size() >= r0 + take) {
+        const bool has_dict_str = cb.dict != nullptr && cb.dict->active &&
+                                  cb.dict_codes.size() >= r0 + take;
+        const bool has_flat_str = cb.VarcharEnds().size() >= r0 + take;
+        if (has_dict_str) {
           const size_t entry_count = cb.dict->StringEntryCount();
           std::array<uint8_t, 256> code_ok{};
           for (size_t c = 0; c < entry_count && c < 255; ++c) {
@@ -3970,7 +4416,8 @@ bool EvalLSTableBlockFilter(
                                  ? (cb.Nulls().data() + r0)
                                  : nullptr;
       const RuntimeFilterGroup& grp = *rf.group;
-      if (cb.int_cells.empty() && cb.for_width == 0) {
+      if (cb.int_cells.empty() && cb.for_width == 0 &&
+          !HasValidLSTablePaxBlock(cb, block.row_count)) {
         if (grp.Reject(cb.for_base)) {
           grp.RecordRejected(before);
           first = false;
@@ -3984,8 +4431,22 @@ bool EvalLSTableBlockFilter(
         }
       } else {
         const int64_t* data = nullptr;
+        std::vector<int64_t> pax_num;
         if (!cb.int_cells.empty()) {
           data = cb.int_cells.data() + r0;
+        } else if (cb.for_width == 0 && cb.for_bytes.empty() &&
+                   HasValidLSTablePaxBlock(cb, block.row_count)) {
+          pax_num.resize(block.row_count);
+          const bool ok =
+              cb.pax_native != nullptr
+                  ? DecodePaxNativeNumericBlock(*cb.pax_native, block.row_count,
+                                                pax_num.data())
+                  : DecodePaxNativeNumericBytes(
+                        cb.pax_native_bytes, block.row_count, pax_num.data());
+          if (!ok) {
+            return false;
+          }
+          data = pax_num.data() + r0;
         } else {
           cb.MaterializeIntSlice(r0, take, tmp_ints.data());
           data = tmp_ints.data();
@@ -4108,6 +4569,53 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
   if (w->has_lstable_block)
     return visible(w->lstable_block_idx) ? BlockState::kReady
                                          : BlockState::kUnsafe;
+  // C5: derive exact integer min/max from AllVisible PAX sub-regions when
+  // block-level synopses are absent (non-null only; never uses int-sum on
+  // DOUBLE/ALP).
+  auto resolve_int_min_max = [&](const LSTableColumnBlock& cb,
+                                 uint32_t blk_rows, bool all_visible,
+                                 int64_t* min_out, int64_t* max_out) -> bool {
+    if (cb.has_min_max) {
+      *min_out = cb.min_int;
+      *max_out = cb.max_int;
+      return true;
+    }
+    if (!all_visible || cb.has_null || cb.is_unsigned ||
+        (cb.type != ValueType::kInt64 && cb.type != ValueType::kDate &&
+         cb.type != ValueType::kTime) ||
+        (cb.pax_native == nullptr && cb.pax_native_bytes.empty())) {
+      return false;
+    }
+    bool have = false;
+    int64_t lo = 0;
+    int64_t hi = 0;
+    const bool ok =
+        ForEachPaxSubRegion(cb, 0, blk_rows, [&](const PaxSubRegionSlice& sub) {
+          const auto sum = SummarizePaxSubRegionAllVisible(
+              sub.data, sub.len, sub.scheme, sub.param, sub.row_count, cb.type,
+              cb.is_unsigned, /*all_visible=*/true, /*pred_holds_all=*/true);
+          if (!sum || !sum->has_int_min_max) return false;
+          if (!have) {
+            lo = sum->int_min;
+            hi = sum->int_max;
+            have = true;
+          } else if (cb.is_unsigned) {
+            if (static_cast<uint64_t>(sum->int_min) < static_cast<uint64_t>(lo))
+              lo = sum->int_min;
+            if (static_cast<uint64_t>(sum->int_max) > static_cast<uint64_t>(hi))
+              hi = sum->int_max;
+          } else {
+            lo = std::min(lo, sum->int_min);
+            hi = std::max(hi, sum->int_max);
+          }
+          return true;
+        });
+    if (!ok || !have) return false;
+    *min_out = lo;
+    *max_out = hi;
+    return true;
+  };
+  const bool block_all_visible = (check_pages == nullptr);
   auto block_rejected_by_rf = [&](const LSTablePageBlock& blk,
                                   uint32_t slice_rows) -> bool {
     for (const auto& rf : runtime_filters_) {
@@ -4119,8 +4627,12 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
         return true;
       }
       const LSTableColumnBlock& cb = blk.columns[rf.table_col];
+      int64_t lo = 0;
+      int64_t hi = 0;
       if (cb.type == ValueType::kNull ||
-          (cb.has_min_max && rf.group->RejectRange(cb.min_int, cb.max_int))) {
+          (resolve_int_min_max(cb, blk.row_count, block_all_visible, &lo,
+                               &hi) &&
+           rf.group->RejectRange(lo, hi))) {
         rf.group->RecordRejected(slice_rows);
         return true;
       }
@@ -4152,13 +4664,16 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
     if (fv.IsNull()) {
       return top_k_fence_nulls_first_ && !cb.has_null;
     }
-    if (fv.type != top_k_fence_type_ || fv.IsUnsigned() || !cb.has_min_max ||
+    int64_t lo = 0;
+    int64_t hi = 0;
+    if (fv.type != top_k_fence_type_ || fv.IsUnsigned() ||
+        !resolve_int_min_max(cb, blk.row_count, block_all_visible, &lo, &hi) ||
         (cb.has_null && top_k_fence_nulls_first_)) {
       return false;
     }
     const int64_t f = fv.value.int_value;
     // Strict inequality preserves WITH TIES and ties resolved by later keys.
-    return top_k_fence_ascending_ ? (cb.min_int > f) : (cb.max_int < f);
+    return top_k_fence_ascending_ ? (lo > f) : (hi < f);
   };
   while (true) {
     if (!lstable_slices_.empty()) {
