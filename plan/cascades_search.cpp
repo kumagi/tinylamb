@@ -3755,23 +3755,36 @@ void SearchEngine::ExploreGroup(GroupId g,
   }
   const auto apply = [&](size_t ei, const LE& e, bool is_dirty_pass) -> bool {
     const bool is_join = e.operation == LO::kJoin;
+    const bool is_join_op = OneOf(e.operation, LO::kJoin, LO::kOuterJoin,
+                                  LO::kSemiJoin, LO::kAntiJoin, LO::kCrossJoin);
     for (size_t ri : rules_->IndicesFor(e.operation)) {
       const Rule& rule = all[ri];
       const std::string_view rname = rule.Name();
-      if (is_join) {
-        if (memo_.JoinEnumerationClaimed(g) &&
-            OneOf(rname, "join_enumeration", "join_commutativity",
-                  "join_associativity_left", "join_associativity_right")) {
-          continue;
-        }
-        // EnumerateJoinGroup and AddJoinAssociativity reject
-        // tagged/branch-local groups immediately; skip before Rule::Apply
-        // consumes a step or runs nested Pattern::MatchAll (which can
-        // spuriously set pattern_match_truncated).
-        if (OneOf(rname, "join_enumeration", "join_associativity_left",
-                  "join_associativity_right") &&
-            (!memo_.Get(g).tag.empty() || memo_.Get(g).branch_local)) {
-          continue;
+      if (is_join_op) {
+        if (rname == "join_enumeration") {
+          const Group& gg = memo_.Get(g);
+          if (memo_.JoinEnumerationClaimed(g) || gg.branch_local ||
+              gg.sample_barrier || gg.filter != nullptr ||
+              gg.tag.starts_with("cdc_sub:") ||
+              (gg.relations.size() < 3 &&
+               !OneOf(e.operation, LO::kSemiJoin, LO::kAntiJoin))) {
+            continue;
+          }
+        } else if (is_join) {
+          if (memo_.JoinEnumerationClaimed(g) &&
+              OneOf(rname, "join_commutativity", "join_associativity_left",
+                    "join_associativity_right")) {
+            continue;
+          }
+          // AddJoinAssociativity rejects tagged/branch-local groups
+          // immediately; skip before Rule::Apply consumes a step or runs
+          // nested Pattern::MatchAll (which can spuriously set
+          // pattern_match_truncated).
+          if (OneOf(rname, "join_associativity_left",
+                    "join_associativity_right") &&
+              (!memo_.Get(g).tag.empty() || memo_.Get(g).branch_local)) {
+            continue;
+          }
         }
       }
       if (!is_dirty_pass && memo_.IsRuleApplied(g, ei, ri)) {

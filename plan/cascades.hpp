@@ -499,7 +499,9 @@ class Memo {
       const std::vector<std::string>& rels,
       size_t max_pairs = join_order::DpHypOptions::kDefaultMaxPairs,
       const std::vector<join_order::CdcEdge>* cdc_edges = nullptr,
-      const join_order::RelHyperGraph* prebuilt_graph = nullptr) const;
+      const join_order::RelHyperGraph* prebuilt_graph = nullptr,
+      join_order::EmitPairFn emit_pair_fn = {},
+      const std::vector<double>* leaf_payload_bytes = nullptr) const;
 
   [[nodiscard]] std::vector<Expression> ConjunctsWithin(
       const plan_ir::RelBitSet& rel_bits) const {
