@@ -60,6 +60,14 @@ class ExactF64Sum {
       throw std::bad_alloc();
   }
   void Merge(const ExactF64Sum& other);
+  // Exact non-rounded addition of `weight * other` (never computes `double`
+  // `x * w`). Returns false only on Wide allocation failure without modifying
+  // `*this`. `weight == 0` is a no-op (does not propagate NaN/Inf/-0.0).
+  [[nodiscard]] bool TryAddScaled(const ExactF64Sum& other,
+                                  uint64_t weight) noexcept;
+  void AddScaled(const ExactF64Sum& other, uint64_t weight) {
+    if (!TryAddScaled(other, weight)) throw std::bad_alloc();
+  }
   [[nodiscard]] double Round() const noexcept;
   // Integer lanes are held separately until finalization. Include their
   // contribution before rounding without modifying a reusable window state.

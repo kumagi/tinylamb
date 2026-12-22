@@ -4028,6 +4028,70 @@ TEST(ExactF64SumTest, RoundsTiesToEvenAndPreservesIeeeSpecialValues) {
   EXPECT_TRUE(std::isnan(sum.Round()));
 }
 
+TEST(ExactF64SumTest,
+     AddScaledIsExactAcrossWeightsSpecialValuesAndGrantDenial) {
+  const double large = 1e20;
+  const double max_d = std::numeric_limits<double>::max();
+  ExactF64Sum pair, cancel, dst;
+  pair.Add(large);
+  pair.Add(1.0);
+  cancel.Add(-large);
+
+  // weight == 0 skips NaN/Inf/-0.0 completely.
+  ExactF64Sum nan_s, neg_zero;
+  nan_s.Add(std::numeric_limits<double>::quiet_NaN());
+  neg_zero.Add(-0.0);
+  EXPECT_TRUE(dst.TryAddScaled(nan_s, 0));
+  EXPECT_TRUE(dst.TryAddScaled(neg_zero, 0));
+  EXPECT_EQ(std::bit_cast<uint64_t>(dst.Round()),
+            std::bit_cast<uint64_t>(+0.0));
+
+  // Negative zero preserved on non-zero weight when dst is empty.
+  ExactF64Sum nz_dst;
+  EXPECT_TRUE(nz_dst.TryAddScaled(neg_zero, 5));
+  EXPECT_TRUE(std::signbit(nz_dst.Round()));
+
+  // Exact non-rounded scaling: 7 * (1e20 + 1.0) + 7 * (-1e20) == 7.0.
+  EXPECT_TRUE(dst.TryAddScaled(pair, 7));
+  EXPECT_TRUE(dst.TryAddScaled(cancel, 7));
+  EXPECT_EQ(dst.Round(), 7.0);
+
+  // Negative sum and DBL_MAX cancellation with scaling.
+  ExactF64Sum max_s, neg_max_s, max_dst;
+  max_s.Add(max_d);
+  neg_max_s.Add(-max_d);
+  EXPECT_TRUE(max_dst.TryAddScaled(max_s, 2));
+  EXPECT_TRUE(max_dst.TryAddScaled(neg_max_s, 2));
+  EXPECT_EQ(max_dst.Round(), 0.0);
+
+  // UINT64_MAX weight scaling and exact cancellation.
+  ExactF64Sum one, neg_one, big_dst;
+  one.Add(1.0);
+  neg_one.Add(-1.0);
+  EXPECT_TRUE(big_dst.TryAddScaled(one, UINT64_MAX));
+  EXPECT_TRUE(big_dst.TryAddScaled(neg_one, UINT64_MAX));
+  EXPECT_EQ(big_dst.Round(), 0.0);
+
+  // Grant denial leaves destination unchanged.
+  auto& budget = ProcessMemoryBudget::Global();
+  QueryMemoryCoordinator coordinator(&budget);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(1U << 20));
+  ASSERT_FALSE(grant.Unlimited());
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics, &grant);
+  QueryMemoryGrant::LocalBatchCache blocker(&grant, 0);
+  ExactF64Sum guarded;
+  guarded.Add(2.0);
+  ASSERT_TRUE(blocker.Reserve(grant.GrantedBytes()));
+  EXPECT_FALSE(guarded.TryAddScaled(pair, 3));
+  EXPECT_EQ(guarded.Round(), 2.0);
+  blocker.ReleaseAll();
+  EXPECT_TRUE(guarded.TryAddScaled(pair, 3));
+  EXPECT_TRUE(guarded.TryAddScaled(cancel, 3));
+  EXPECT_EQ(guarded.Round(), 5.0);
+}
+
 TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
   if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";

@@ -20,7 +20,27 @@ namespace {
 
 template <typename... Schemas>
 Type AggregateResultType(AggregationType type, const Expression& child,
+                         PartialAggMode partial_mode,
+                         const std::string& elem_type,
                          const Schemas&... schemas) {
+  if (partial_mode == PartialAggMode::kPartial) {
+    return {TypeTag::kBytes};
+  }
+  if (partial_mode == PartialAggMode::kFinal) {
+    if (type == AggregationType::kSum) {
+      if (elem_type == "FLOAT64" || elem_type == "DOUBLE") {
+        return {TypeTag::kDouble};
+      }
+      if (elem_type == "NUMERIC") {
+        return {TypeTag::kNumeric};
+      }
+      return {TypeTag::kBigInt};
+    }
+    if (type == AggregationType::kAvg) {
+      return elem_type == "NUMERIC" ? Type{TypeTag::kNumeric}
+                                    : Type{TypeTag::kDouble};
+    }
+  }
   if (type == AggregationType::kAvg && child &&
       child->ResultType(schemas...).GetType() == TypeTag::kNumeric) {
     return {TypeTag::kNumeric};
@@ -84,12 +104,14 @@ Value AggregateExpression::Evaluate(const Row& row,
 }
 
 Type AggregateExpression::ResultType(const Schema& schema) const {
-  return AggregateResultType(type_, child_, schema);
+  return AggregateResultType(type_, child_, partial_mode_,
+                             array_element_sql_type_, schema);
 }
 
 Type AggregateExpression::ResultType(const Schema& left,
                                      const Schema& right) const {
-  return AggregateResultType(type_, child_, left, right);
+  return AggregateResultType(type_, child_, partial_mode_,
+                             array_element_sql_type_, left, right);
 }
 
 std::string AggregateExpression::ToString() const {
@@ -165,6 +187,11 @@ std::string AggregateExpression::ToString() const {
         out += *term.nulls_first ? " NULLS FIRST" : " NULLS LAST";
       }
     }
+  }
+  if (partial_mode_ == PartialAggMode::kPartial) {
+    out += " PARTIAL";
+  } else if (partial_mode_ == PartialAggMode::kFinal) {
+    out += " FINAL";
   }
   return out + ")";
 }

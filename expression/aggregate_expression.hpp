@@ -24,6 +24,13 @@ enum class AggregateHavingModifier : uint8_t { kNone, kMax, kMin };
 // IGNORE NULLS).
 enum class NullHandling : uint8_t { kDefault, kRespect, kIgnore };
 
+// Two-stage eager-aggregation mode for exact SUM/AVG split across a Join:
+// kPartial emits serialized AggregateAccumulator bytes (ValueType::kBytes)
+// without narrowing INT64/UINT64 or rounding/checking DOUBLE; kFinal merges
+// those partial blobs (skipping NULLs from outer-join padding) and finalizes
+// once (single division for AVG, single range/Inf check for SUM).
+enum class PartialAggMode : uint8_t { kNone, kPartial, kFinal };
+
 class AggregateExpression : public ExpressionBase {
  public:
   AggregateExpression(AggregationType type, Expression child,
@@ -117,6 +124,10 @@ class AggregateExpression : public ExpressionBase {
   void SetArrayElementSqlType(std::string type) {
     array_element_sql_type_ = std::move(type);
   }
+  [[nodiscard]] PartialAggMode GetPartialMode() const noexcept {
+    return partial_mode_;
+  }
+  void SetPartialMode(PartialAggMode mode) noexcept { partial_mode_ = mode; }
   // Aggregates that cannot stream row-at-a-time: they need whole-group
   // context for their HAVING modifier, inner ORDER BY, LIMIT, or per-row
   // trailing arguments (two-input statistics, sketch parameters).
@@ -158,6 +169,7 @@ class AggregateExpression : public ExpressionBase {
   Expression where_filter_;
   std::string array_element_sql_type_;
   std::vector<Expression> inner_group_by_;
+  PartialAggMode partial_mode_{PartialAggMode::kNone};
 };
 
 }  // namespace tinylamb

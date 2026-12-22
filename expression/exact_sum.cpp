@@ -18,6 +18,7 @@
 #endif
 
 #include "common/memory_budget.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/query_grant.hpp"
 
 namespace tinylamb {
@@ -269,6 +270,92 @@ void ExactF64Sum::Merge(const ExactF64Sum& other) {
   // word into the signed high word of this window.
   if (common < src.size()) dest.back() += src.back() * kDigit;
   Normalize();
+}
+
+bool ExactF64Sum::TryAddScaled(const ExactF64Sum& other,
+                               uint64_t weight) noexcept {
+  if (weight == 0) return true;
+  if (other.base_ == kEmpty) {
+    flags_ |= other.flags_;
+    return true;
+  }
+  if (weight == 1) {
+    try {
+      Merge(other);
+      return true;
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+  }
+  // Normalize a copy of `other` into exact unsigned 32-bit magnitude limbs.
+  std::array<int64_t, kLimbs + 2> src_buf{};
+  const auto other_parts = other.Parts();
+  auto src = std::span(src_buf).first(other_parts.size() + 2);
+  std::ranges::copy(other_parts, src.begin());
+  Carry(src);
+  const bool neg = src.back() < 0;
+  if (neg) {
+    for (auto& w : src) w = -w;
+    Carry(src);
+  }
+  while (!src.empty() && src.back() == 0) src = src.first(src.size() - 1);
+  if (src.empty()) {
+    flags_ |= other.flags_;
+    return true;
+  }
+  // Compute scaled limbs in 128-bit arithmetic before touching `*this` so
+  // allocation failure leaves `*this` unchanged.
+  std::array<uint32_t, kLimbs> scaled{};
+  const size_t start = static_cast<size_t>(other.base_);
+  platform::UInt128 carry = 0;
+  size_t out_len = 0;
+  for (size_t i = 0; i < src.size(); ++i) {
+    const platform::UInt128 prod =
+        static_cast<platform::UInt128>(static_cast<uint64_t>(src[i])) * weight +
+        carry;
+    const size_t idx = start + i;
+    if (idx >= kLimbs) {
+      if (prod != 0) {
+        flags_ |= other.flags_ | (neg ? kNegInf : kPosInf);
+        return true;
+      }
+      break;
+    }
+    scaled[idx] = static_cast<uint32_t>(prod);
+    carry = prod >> 32;
+    out_len = idx + 1;
+  }
+  while (carry != 0) {
+    if (out_len >= kLimbs) {
+      flags_ |= other.flags_ | (neg ? kNegInf : kPosInf);
+      return true;
+    }
+    scaled[out_len++] = static_cast<uint32_t>(carry);
+    carry >>= 32;
+  }
+  try {
+    if (!wide_.buffer) {
+      const auto* scope = OocQueryScope::CurrentScope();
+      auto full = std::make_unique<Wide>(scope ? scope->Grant() : nullptr);
+      if (base_ != kEmpty) {
+        std::copy(local_.begin(), local_.end(), full->digits.begin() + base_);
+      }
+      wide_.buffer = full.release();
+      base_ = 0;
+      last_ = 63;
+    }
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
+  flags_ |= other.flags_;
+  Normalize();
+  auto dest = Parts();
+  for (size_t i = start; i < out_len; ++i) {
+    const auto v = static_cast<int64_t>(scaled[i]);
+    dest[i] += neg ? -v : v;
+  }
+  Normalize();
+  return true;
 }
 
 void ExactF64Sum::Append(std::string* dst) const {
