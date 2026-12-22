@@ -1078,72 +1078,149 @@ TEST_F(VectorSqlTest, ConcurrentInsertDuringVectorRebuildNeverHidesRows) {
   }
 }
 
-TEST_F(VectorSqlTest, VectorSearchRejectsUnsupportedClauses) {
+TEST_F(VectorSqlTest, VectorSearchComposesClausesAndRejectsForUpdateAndSample) {
   ASSERT_TRUE(Exec("CREATE TABLE vs_t (id INT64, v VECTOR(2))").HasValue());
-  ASSERT_TRUE(Exec("INSERT INTO vs_t VALUES (1, CAST('[1, 0]' AS VECTOR(2)))")
+  ASSERT_TRUE(Exec("INSERT INTO vs_t VALUES "
+                   "(1, CAST('[1, 0]' AS VECTOR(2))), "
+                   "(2, CAST('[0.8, 0.6]' AS VECTOR(2))), "
+                   "(3, CAST('[-1, 0]' AS VECTOR(2)))")
                   .HasValue());
   ASSERT_TRUE(Exec("CREATE VECTOR INDEX vs_t_idx ON vs_t(v)").HasValue());
 
-  const std::vector<std::string> unsupported = {
-      "SELECT DISTINCT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
-      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
-      "SELECT id, COUNT(*) FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
-      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) GROUP BY id",
-      "SELECT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
-      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) GROUP BY id HAVING id > 0",
-      "SELECT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
-      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) "
-      "QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1",
-      "SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM VECTOR_SEARCH("
-      "TABLE vs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
-      "SELECT COUNT(*) FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
-      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
-      "SELECT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
-      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) "
-      "UNION ALL SELECT id FROM vs_t",
-      "SELECT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
-      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) FOR UPDATE",
-      "WITH c AS (SELECT 1 AS x) SELECT id FROM VECTOR_SEARCH("
-      "TABLE vs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
+  const std::string vs =
+      "VECTOR_SEARCH(TABLE vs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 2)";
+  const auto ids_of = [](const std::vector<Row>& rows) {
+    std::vector<int64_t> ids;
+    ids.reserve(rows.size());
+    for (const Row& row : rows) {
+      ids.push_back(row[0].value.int_value);
+    }
+    return ids;
   };
 
-  for (const std::string& sql : unsupported) {
-    auto res = Exec(sql);
-    EXPECT_FALSE(res.HasValue()) << "expected rejection for: " << sql;
-    if (!res.HasValue()) {
-      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kNotImplemented) << sql;
-    }
+  auto distinct_res = Exec("SELECT DISTINCT id FROM " + vs + " ORDER BY id");
+  ASSERT_TRUE(distinct_res.HasValue()) << distinct_res.GetStatus();
+  EXPECT_EQ(ids_of(distinct_res.Value()), (std::vector<int64_t>{1, 2}));
+
+  auto group_res =
+      Exec("SELECT id, COUNT(*) FROM " + vs + " GROUP BY id ORDER BY id");
+  ASSERT_TRUE(group_res.HasValue()) << group_res.GetStatus();
+  ASSERT_EQ(group_res.Value().size(), 2U);
+  EXPECT_EQ(group_res.Value()[0][0].value.int_value, 1);
+  EXPECT_EQ(group_res.Value()[0][1].value.int_value, 1);
+  EXPECT_EQ(group_res.Value()[1][0].value.int_value, 2);
+  EXPECT_EQ(group_res.Value()[1][1].value.int_value, 1);
+
+  auto having_res = Exec("SELECT id FROM " + vs + " GROUP BY id HAVING id > 1");
+  ASSERT_TRUE(having_res.HasValue()) << having_res.GetStatus();
+  EXPECT_EQ(ids_of(having_res.Value()), (std::vector<int64_t>{2}));
+
+  auto qualify_res = Exec("SELECT id FROM " + vs +
+                          " QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1");
+  ASSERT_TRUE(qualify_res.HasValue()) << qualify_res.GetStatus();
+  EXPECT_EQ(ids_of(qualify_res.Value()), (std::vector<int64_t>{1}));
+
+  auto window_res = Exec("SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM " +
+                         vs + " ORDER BY id");
+  ASSERT_TRUE(window_res.HasValue()) << window_res.GetStatus();
+  ASSERT_EQ(window_res.Value().size(), 2U);
+  EXPECT_EQ(window_res.Value()[0][0].value.int_value, 1);
+  EXPECT_EQ(window_res.Value()[0][1].value.int_value, 1);
+  EXPECT_EQ(window_res.Value()[1][0].value.int_value, 2);
+  EXPECT_EQ(window_res.Value()[1][1].value.int_value, 2);
+
+  auto count_res = Exec("SELECT COUNT(*) FROM " + vs);
+  ASSERT_TRUE(count_res.HasValue()) << count_res.GetStatus();
+  EXPECT_EQ(ids_of(count_res.Value()), (std::vector<int64_t>{2}));
+
+  auto union_res =
+      Exec("SELECT id FROM " + vs + " UNION ALL SELECT id FROM vs_t");
+  ASSERT_TRUE(union_res.HasValue()) << union_res.GetStatus();
+  auto union_ids = ids_of(union_res.Value());
+  std::sort(union_ids.begin(), union_ids.end());
+  EXPECT_EQ(union_ids, (std::vector<int64_t>{1, 1, 2, 2, 3}));
+
+  auto with_res =
+      Exec("WITH c AS (SELECT 1 AS x) SELECT id FROM " + vs + " ORDER BY id");
+  ASSERT_TRUE(with_res.HasValue()) << with_res.GetStatus();
+  EXPECT_EQ(ids_of(with_res.Value()), (std::vector<int64_t>{1, 2}));
+
+  // Exact ORDER BY COSINE_DISTANCE(v, q) LIMIT k must never use approx HNSW.
+  auto explain_res = Exec(
+      "EXPLAIN SELECT id FROM vs_t "
+      "ORDER BY COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) ASC LIMIT 2");
+  ASSERT_TRUE(explain_res.HasValue()) << explain_res.GetStatus();
+  std::string explain_text;
+  for (const Row& row : explain_res.Value()) {
+    explain_text += row[0].AsString();
   }
+  EXPECT_EQ(explain_text.find("op=vector_scan"), std::string::npos)
+      << explain_text;
+  EXPECT_EQ(explain_text.find("approx=true"), std::string::npos)
+      << explain_text;
+  auto exact_res = Exec(
+      "SELECT id FROM vs_t "
+      "ORDER BY COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) ASC LIMIT 2");
+  ASSERT_TRUE(exact_res.HasValue()) << exact_res.GetStatus();
+  EXPECT_EQ(ids_of(exact_res.Value()), (std::vector<int64_t>{1, 2}));
+
+  auto for_update = Exec("SELECT id FROM " + vs + " FOR UPDATE");
+  EXPECT_FALSE(for_update.HasValue());
+  if (!for_update.HasValue()) {
+    EXPECT_EQ(for_update.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  }
+
+  auto sampled =
+      Exec("SELECT id FROM " + vs + " TABLESAMPLE BERNOULLI (50 PERCENT)");
+  EXPECT_FALSE(sampled.HasValue());
 }
 
-TEST_F(VectorSqlTest, NestedVectorSearchIsRejectedInsteadOfFullScan) {
+TEST_F(VectorSqlTest, NestedVectorSearchReturnsExactTopKInsteadOfFullScan) {
   ASSERT_TRUE(Exec("CREATE TABLE nvs_t (id INT64, v VECTOR(2))").HasValue());
-  ASSERT_TRUE(Exec("INSERT INTO nvs_t VALUES (1, CAST('[1, 0]' AS VECTOR(2)))")
+  ASSERT_TRUE(Exec("INSERT INTO nvs_t VALUES "
+                   "(1, CAST('[1, 0]' AS VECTOR(2))), "
+                   "(2, CAST('[0.8, 0.6]' AS VECTOR(2))), "
+                   "(3, CAST('[-1, 0]' AS VECTOR(2)))")
                   .HasValue());
   ASSERT_TRUE(Exec("CREATE VECTOR INDEX nvs_t_idx ON nvs_t(v)").HasValue());
 
-  const std::vector<std::string> nested = {
-      "SELECT id FROM (SELECT id FROM VECTOR_SEARCH("
-      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)) AS sub",
-      "WITH hits AS (SELECT id FROM VECTOR_SEARCH("
-      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)) "
-      "SELECT id FROM hits",
-      "SELECT a.id FROM nvs_t AS a JOIN VECTOR_SEARCH("
-      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5) AS b "
-      "ON a.id = b.id",
-      "SELECT id FROM nvs_t UNION ALL SELECT id FROM VECTOR_SEARCH("
-      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
-      "SELECT id FROM nvs_t WHERE id IN (SELECT id FROM VECTOR_SEARCH("
-      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5))",
+  const std::string vs =
+      "VECTOR_SEARCH(TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => "
+      "2)";
+  const auto ids_of = [](const std::vector<Row>& rows) {
+    std::vector<int64_t> ids;
+    ids.reserve(rows.size());
+    for (const Row& row : rows) {
+      ids.push_back(row[0].value.int_value);
+    }
+    return ids;
   };
 
-  for (const std::string& sql : nested) {
-    auto res = Exec(sql);
-    EXPECT_FALSE(res.HasValue()) << "expected rejection for: " << sql;
-    if (!res.HasValue()) {
-      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kNotImplemented) << sql;
-    }
-  }
+  auto sub_res =
+      Exec("SELECT id FROM (SELECT id FROM " + vs + ") AS sub ORDER BY id");
+  ASSERT_TRUE(sub_res.HasValue()) << sub_res.GetStatus();
+  EXPECT_EQ(ids_of(sub_res.Value()), (std::vector<int64_t>{1, 2}));
+
+  auto cte_res = Exec("WITH hits AS (SELECT id FROM " + vs +
+                      ") SELECT id FROM hits ORDER BY id");
+  ASSERT_TRUE(cte_res.HasValue()) << cte_res.GetStatus();
+  EXPECT_EQ(ids_of(cte_res.Value()), (std::vector<int64_t>{1, 2}));
+
+  auto join_res = Exec("SELECT a.id FROM nvs_t AS a JOIN " + vs +
+                       " AS b ON a.id = b.id ORDER BY a.id");
+  ASSERT_TRUE(join_res.HasValue()) << join_res.GetStatus();
+  EXPECT_EQ(ids_of(join_res.Value()), (std::vector<int64_t>{1, 2}));
+
+  auto union_res = Exec("SELECT id FROM nvs_t UNION ALL SELECT id FROM " + vs);
+  ASSERT_TRUE(union_res.HasValue()) << union_res.GetStatus();
+  auto union_ids = ids_of(union_res.Value());
+  std::sort(union_ids.begin(), union_ids.end());
+  EXPECT_EQ(union_ids, (std::vector<int64_t>{1, 1, 2, 2, 3}));
+
+  auto in_res = Exec("SELECT id FROM nvs_t WHERE id IN (SELECT id FROM " + vs +
+                     ") ORDER BY id");
+  ASSERT_TRUE(in_res.HasValue()) << in_res.GetStatus();
+  EXPECT_EQ(ids_of(in_res.Value()), (std::vector<int64_t>{1, 2}));
 }
 
 TEST_F(VectorSqlTest,
