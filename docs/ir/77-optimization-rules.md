@@ -121,7 +121,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 
 | 接頭辞 | 件数（維持 / 分割 / 12-21新規 / 12-22新規） | 原子規則 ID |
 |:---:|---:|---|
-| `R` | 26（6 / 12 / 2 / 6） | `R1, R2, R3, R4a, R4b, R5, R6a, R6b, R7a, R7b, R7c, R7d, R8a, R8b, R8c, R8d, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18` |
+| `R` | 26（7 / 11 / 2 / 6） | `R1, R2, R3, R4a, R4b, R5, R6a, R6b, R7a, R7b, R7c, R7d, R8a, R8b, R8c, R8d, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18` |
 | `C` | 14（6 / 0 / 2 / 6） | `C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14` |
 | `E` | 22（5 / 4 / 6 / 7） | `E1, E2a, E2b, E3, E4, E5, E6, E7a, E7b, E8, E9, E10, E11, E12, E13, E14, E15, E16, E17, E18, E19, E20` |
 | `S` | 10（5 / 0 / 1 / 4） | `S1, S2, S3, S4, S5, S6, S7, S8, S9, S10` |
@@ -170,7 +170,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `R6a` | 分割 | `SetDemandToSemi` | P1 | 部分（P2完遂） | 下流が `Set` 需要で右側生存値が不要（または左キーで一意決定）なら `Inner → Semi` に縮約する。 | `DISTINCT` でも右側生存値が異なり得る場合は不可。残余後の全生存値が決まり復元可能な場合に限り、残余述語のエラーを保存する。 |
 | `R6b` | 分割 | `DomainCardinalityNarrow` | P1 | 部分（P2完遂） | ① ビルド一意（PK または `Finalize` 時 `Guard`）なら結合を `Subset(1:0..1)` へ降格する。② 片側列のみ生存なら一致件数を `Weighted` で後続集約へ運ぶ。 | 重み積と集約の溢れ、外部結合の補完行を検査する。`ExactF64Sum` では `x * w` を `double` で先に丸めず厳密に加算する。 |
 | `R7a` | 分割 | `JoinRuntimeFilterPlan` | P1 | 実SQL発火済（P1拡張） | 結合 RF・RPT・退避時 Split-Block Bloom の `rf.build`/`merge`/`apply` を単一計画化する（`Inner`/`Semi`/方向付き `Anti`）。Wave F（`07c0d7d3`, `98a45ab2`, `ec16b20c`）で `TableStatistics` の `est_ndv` による Bloom サイズ決定および拡張型（`kDouble`, `kBytes`, `kTimestamp`, `kDatetime`, `kInterval`, `kTime`; `kNumeric` 除外）の走査・シンク対応を有効化済み（`allow_extended_key_types = true`）。Phase 0 で `RptGraph{Node,Edge}` の `est_ndv` 配線・ROI ゲート・`EnableDynamicBypass` を接続済み（`HashBuild` 相乗り・重み付き木は Phase 1）。 | 偽陰性ゼロ。未完区画・飽和時は公開を停止する。通常 `Anti` の NULL 行を誤棄却しない。`kDouble` は Bloom のみ（`-0.0 → +0.0`、`NaN` 通過、`MinMax` なし）。 |
-| `R7b` | 分割 | `LimitAndRankPushdown` | P1 | 部分（スイート未発火） | `LIMIT + OFFSET`（DAG 全読者の最大値）を Sort・`UNION ALL`・Window 順位へ伝播する。`EXPLAIN` は `R7b=` を出力する（`dba9aa16`）。 | `WITH TIES`・同順位の欠落・エラー隠蔽を禁じる。共有 CTE は全読者が確定した場合のみ。加算の飽和時は適用しない。 |
+| `R7b` | 分割 | `LimitAndRankPushdown` | P1 | 実SQL発火済 | `LIMIT + OFFSET`（DAG 全読者の最大値）を Sort・`UNION ALL`・Window 順位へ伝播する。`EXPLAIN` は `R7b=` を出力する（`dba9aa16`）。 | `WITH TIES`・同順位の欠落・エラー隠蔽を禁じる。共有 CTE は全読者が確定した場合のみ。加算の飽和時は適用しない。 |
 | `R7c` | 分割 | `TopNFencePushdown` | P1 | 部分（P4拡張） | TopN の暫定 K 番目閾値を動的 `rf.apply` としてスキャン・ZoneMap・射影へ送る。 | 照合・`NULLS FIRST/LAST`・同順位を保存する（`WITH TIES` は**棄却条件**を厳密不等号とし、保持条件は非厳密 — 例: `ASC` なら `<= fence` を保持し `> fence` のみ棄却）。先行エラーを隠し得る列には適用しない。 |
 | `R7d` | 分割 | `GroupByLimitStop` | P1 | 部分（P4拡張） | `ORDER BY`・HAVING のない `GROUP BY ... LIMIT K` で K 群到達後に新規キー受付を停止する。 | 既存 K 群の更新は最後まで継続する。破棄群の集約エラー（`SUM` 溢れ等）が観測され得る場合は不可。`DOUBLE` の有限入力だけでは和の安全を証明できない。 |
 | `R8a` | 分割 | `WindowSortAndBoundShare` | P1 | 部分（カウンタ未配線） | 複数 Window 間で互換なソートとパーティション境界計算を共有する（Wave F `1ed89e4f` で `ooc_window_sink.cpp` に正規化・接頭辞ソートおよび境界共有を実装済み）。 | フレーム（`ROWS`/`RANGE`/`GROUPS`）、`EXCLUDE`、同順位、照合、NULL 順を保存する。 |
@@ -319,7 +319,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
 | `M1` | 維持 | `ExplicitSimdAndSafeOvf` | P5 | 部分（カウンタ未配線・P1） | 密・マスク付き `KernelRegion` で明示固定長ベクトル（`<W x T>`）を生成し、`llvm.loop.vectorize.enable = false` を付与する。 | 幅・末尾・無効レーンを確認し、未証明の整数演算は溢れ検出を残す。ゼロ除算・`INT64_MIN / -1`・過大シフト・`fptosi` の危険オペランドを実行前に無害化する。AVX2 と NEON で同値を保つ。 |
-| `M2` | 維持 | `AliasProvenanceAndAbi` | P5 | 部分（カウンタ未配線・P1） | 記述子ロードをエントリで展開し、内側 `alwaysinline` 関数トランポリンを使わず、エントリ引数へ `nonnull`/`align`/`dereferenceable` を直接付与しつつ全ロード・ストア・ヘルパ呼出へ直接 `!alias.scope`/`!noalias` メタデータ（M11）を付与する（入力は共有スコープ `readonly`、出力は互いに素スコープ）。外部ヘルパは ORC `absoluteSymbols` の関数宣言＋`nounwind`/`memory(...)` で呼ぶ（`inttoptr` ゼロ；Tier A に `always-inline` 不要、Tier D は属性・メタデータを除去）。 | 入力同士は重なり得るため `readonly` に留める（`noalias` は互いに素な出力のみ）。借用ポインタを保存する引数に `nocapture` を付けない。LLVM 版差（下限 21、`>= 23` 差分のみ）は `expression/jit_runtime.hpp` に隔離する。ゼロ行・再利用・オフセットを確認する。 |
+| `M2` | 維持 | `AliasProvenanceAndAbi` | P5 | 部分（カウンタ未配線・P1） | 記述子ロードをエントリで展開し、内側 `alwaysinline` 関数トランポリンを使わず（Phase 1 で `always-inline` パス削除済み）、エントリ引数へ `nonnull`/`align`/`dereferenceable` を直接付与しつつ全ロード・ストア・ヘルパ呼出へ直接 `!alias.scope`/`!noalias` メタデータ（M11）を付与する（入力は共有スコープ `readonly`、出力は互いに素スコープ）。外部ヘルパは ORC `absoluteSymbols` の関数宣言＋`nounwind`/`memory(...)` で呼ぶ（`inttoptr` ゼロ；Tier D は属性・メタデータを除去）。 | 入力同士は重なり得るため `readonly` に留める（`noalias` は互いに素な出力のみ）。借用ポインタを保存する引数に `nocapture` を付けない。LLVM 版差（下限 21、`>= 23` 差分のみ）は `expression/jit_runtime.hpp` に隔離する。ゼロ行・再利用・オフセットを確認する。 |
 | `M3` | 維持 | `FactMetadataPoisonSafe` | P5 | 部分（カウンタ未配線・P1） | G2・G5 の `Proven`/`Guard` 根拠付きで `nsw`/`nuw`/`inbounds`/`!range`/`align`/`nonnull`/`dereferenceable` を付与し、`i1` 述語を `i1` のまま保持する。 | ガードの支配と全対象レーンの成立が必要。再束縛・次バッチ更新されるバッファに `!invariant.load` を付けない。`ExactF64Sum`/`TwoSum`/一般 FP に `fast`/`reassoc`/`contract`/`nsz` を付けない。無効レーン由来の poison を分岐・ストア・`select` 条件へ漏らさない。 |
 | `M4` | 維持 | `WidePrimitivesAndTileAbi` | P5 | 部分（カウンタ未配線・P3） | `StringSlice` 先頭 8 B＋12 B 以下第 2 語比較、短文字列の広幅比較、`mask → RowList` 圧縮、`u64` NULL ビットマップ直出力、汎用タイル ABI `call_builtin`（`active_mask`＋列ビュー）を使う。 | 長さゼロを先に扱い、先頭・末尾ロードを範囲内に収める。`StringSlice` パディング比較は `U3` の全構築点監査後のみ。ビット走査のゼロ入力、出力余白、選択番号範囲、所有権を検査する。 |
 | `M5` | 維持 | `TieredLeanLlvmPipeline` | P5 | 部分（カウンタ未配線） | 下表の Tier C0 / A / B / D で LLVM パス列と診断生成を使い分ける。無条件 `O3` を廃止する。 | 全版で最適化前後の `verifyModule` 成功を公開条件にする。CPU 機能・ABI・版を鍵に含め、継続参照消滅とコード解放後に予算を返す。 |

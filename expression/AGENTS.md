@@ -96,6 +96,10 @@ after clearing null-supplying columns via `Column::Projected`.
     Linked code uses `CodeModel::Small` + `Reloc::PIC_` over an explicit
     `ObjectLinkingLayer` with a 2 GiB slab `JITLinkMemoryManager` (`M10`,
     `61624c4d..8cbb0f4f`, real-page `ProcessMemoryBudget` charging).
+- `tier_c0.{hpp,cpp}` — LLVM-free vectorized C++ `StageProgram` executor
+  (`RunStageTierC0` wired into `jit.cpp` for `<64`-row tails, S8 slow paths,
+  slab fallback, and LLVM-OFF builds; `ExecuteStageTierC0` is the `TileView`
+  multi-op entry carried over to `2-J`).
 - `op_traits.hpp`, `phys_type.hpp`, `tile_view.{hpp,cpp}`,
   `ir_editor.{hpp,cpp}` — Phase 1 shared `constexpr` operator/aggregate traits
   (`OpTraits`, `AggregateTraits`, `ErrorClass`, `Monotonicity`, comparison
