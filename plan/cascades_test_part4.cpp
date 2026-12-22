@@ -3623,8 +3623,9 @@ TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
     return e.operation == LogicalOperator::kJoin;
   }));
 
-  // Correlated kApply where inner group filter references outer 'a' must stay
-  // kApply and not become kJoin.
+  // Correlated kApply where inner scan filter references outer 'a' is now
+  // unnested via Neumann D-Join pushdown (replacing kApply with a domain join),
+  // whereas a volatile correlated inner still fails closed and stays kApply.
   Memo corr_memo;
   (void)corr_memo.Build({"a", "b"}, {});
   corr_memo.SetTableSchemas(
@@ -3645,9 +3646,40 @@ TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
                                      .children = {cga, cgb},
                                  });
   const auto cnorm = RunRbo(corr_memo, croot);
-  EXPECT_FALSE(RboPassFired(cnorm, "apply_decorrelate"));
+  EXPECT_TRUE(RboPassFired(cnorm, "apply_decorrelate"));
   const auto& cexprs = corr_memo.Get(cnorm.root).expressions;
   EXPECT_FALSE(std::ranges::any_of(cexprs, [](const LogicalExpression& e) {
+    return e.operation == LogicalOperator::kApply;
+  }));
+
+  // Volatile correlated inner (RAND()) fails closed and remains kApply.
+  Memo vol_memo;
+  (void)vol_memo.Build({"a", "b"}, {});
+  vol_memo.SetTableSchemas(
+      {{"a", Schema("a", {Column("k", ValueType::kInt64)})},
+       {"b", Schema("b", {Column("k", ValueType::kInt64),
+                          Column("v", ValueType::kInt64)})}});
+  const GroupId vga = vol_memo.EnsureGroup({"a"});
+  const GroupId vgb = vol_memo.EnsureDerivedGroup({"b"}, "vol_inner");
+  vol_memo.Get(vgb).filter =
+      BinaryExpressionExp(pred, BinaryOperation::kAnd,
+                          BinaryExpressionExp(FunctionCallExp("RAND", {}),
+                                              BinaryOperation::kLessThan,
+                                              ConstantValueExp(Value(0.5))));
+  vol_memo.AddExpression(vgb, LogicalExpression{
+                                  .operation = LogicalOperator::kScan,
+                                  .table = "b",
+                              });
+  const GroupId vroot =
+      vol_memo.EnsureDerivedGroup({"a", "b"}, "test_vol_apply");
+  vol_memo.AddExpression(vroot, LogicalExpression{
+                                    .operation = LogicalOperator::kApply,
+                                    .children = {vga, vgb},
+                                });
+  const auto vnorm = RunRbo(vol_memo, vroot);
+  EXPECT_FALSE(RboPassFired(vnorm, "apply_decorrelate"));
+  const auto& vexprs = vol_memo.Get(vnorm.root).expressions;
+  EXPECT_FALSE(std::ranges::any_of(vexprs, [](const LogicalExpression& e) {
     return e.operation == LogicalOperator::kJoin ||
            e.operation == LogicalOperator::kCrossJoin;
   }));
@@ -4466,7 +4498,19 @@ TEST(CascadesTest, MarkAndSingleJoinAreNotRewrittenAsInnerJoin) {
     norm_roots.reserve(4);
     for (const GroupId gid : {g_eq, g_nopred, g_false, g_er}) {
       const auto norm = RunRbo(memo, gid);
-      EXPECT_EQ(norm.total_rewrites, 0U);
+      if (kind == JoinKind::kSingle && gid == g_er) {
+        // Post-unnest SingleJoin(l, kEmpty) safely reduces to LeftOuter(ON
+        // TRUE) (never to inner/cross/empty) because RHS has at most 1 row.
+        EXPECT_EQ(norm.total_rewrites, 1U);
+        EXPECT_TRUE(std::ranges::any_of(
+            memo.Get(norm.root).expressions, [](const LogicalExpression& e) {
+              return e.operation == LogicalOperator::kOuterJoin &&
+                     e.join_type == 0 && e.predicate.has_value() &&
+                     *e.predicate != nullptr;
+            }));
+      } else {
+        EXPECT_EQ(norm.total_rewrites, 0U);
+      }
       norm_roots.push_back(norm.root);
     }
     SearchEngine search(std::move(memo), RuleSet::Default());

@@ -1085,6 +1085,9 @@ size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
     if (rhs_at_most_one) {
       node->expr.operation = LO::kOuterJoin;
       node->expr.join_type = 0;
+      if (!rd::HasPred(node->expr)) {
+        node->expr.predicate = ConstantValueExp(Value(true));
+      }
       node->is_base_group = false;
       node->tag_hint = "single_to_left:";
       props.Invalidate();

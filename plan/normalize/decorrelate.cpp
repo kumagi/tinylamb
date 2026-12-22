@@ -3156,9 +3156,6 @@ bool DecorrelateApplyNode(NodePtr& node, const cascades::Memo* context_memo,
     if (eff.demand_guard) {
       return false;
     }
-    if (!SubtreeCannotThrow(inner, context_memo)) {
-      return false;
-    }
     const bool has_pred = rd::HasPred(node->expr);
     auto [op, jt] = EncodeJoinOp(kind, has_pred);
     node->expr.operation = op;
