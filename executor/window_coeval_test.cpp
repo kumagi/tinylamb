@@ -43,6 +43,7 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "expression/collation.hpp"
 #include "expression/expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "type/column.hpp"
@@ -1240,6 +1241,134 @@ TEST_F(WindowCoEvalTest, SingleHugePartitionTightGrantFallback) {
     }
   } else {
     EXPECT_EQ(tight.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+}
+
+TEST_F(WindowCoEvalTest, WindowSortAndBoundShareMergesCompatibleAndGuardsTies) {
+  constexpr size_t kRows = 256;
+  Column p2_col("p2", ValueType::kVarChar);
+  p2_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema input_schema(
+      "r8a", {Column("id", ValueType::kInt64), Column("p1", ValueType::kInt64),
+              p2_col, Column("o1", ValueType::kInt64),
+              Column("o2", ValueType::kInt64), Column("v", ValueType::kInt64)});
+
+  std::vector<Row> rows;
+  rows.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    // Include skew (many rows in partition 0/"a"), NULLs, and equal-o1 ties
+    // with inverted o2 ordering relative to input sequence.
+    const bool skewed = i < 160;
+    const Value p1 =
+        skewed ? Value(int64_t{0})
+               : ((i % 7 == 0) ? Value()
+                               : Value(static_cast<int64_t>((i % 3) + 1)));
+    const Value p2 =
+        skewed ? Value(std::string((i % 2 == 0) ? "a" : "A")).WithCollation(2)
+               : ((i % 5 == 0) ? Value()
+                               : Value(std::string((i % 2 == 0) ? "b" : "B"))
+                                     .WithCollation(2));
+    const Value o1 =
+        (i % 11 == 0) ? Value() : Value(static_cast<int64_t>(i % 4));
+    const Value o2 = Value(static_cast<int64_t>(kRows - i));
+    const Value v = Value(static_cast<int64_t>((i % 13) - 5));
+    rows.emplace_back(Row({Value(static_cast<int64_t>(i)), p1, p2, o1, o2, v}));
+  }
+
+  auto make_col = [](std::string_view name, bool ci = false) {
+    Expression col = ColumnValueExp(ColumnName("", name));
+    return ci ? ApplyCollationSpec(std::move(col), "und:ci") : col;
+  };
+  auto make_call = [&](std::string fn, std::vector<Expression> args,
+                       std::vector<Expression> part,
+                       std::vector<WindowOrderTerm> ord) {
+    auto node = std::make_shared<WindowFunctionCallExpression>();
+    node->function = std::move(fn);
+    node->args = std::move(args);
+    node->partition_by = std::move(part);
+    node->order_by = std::move(ord);
+    return node;
+  };
+
+  auto w_unord = make_call("SUM", {make_col("v")},
+                           {make_col("p1"), make_col("p2", true)}, {});
+  auto w_perm_def_nf = make_call(
+      "SUM", {make_col("v")}, {make_col("p2", true), make_col("p1")},
+      {WindowOrderTerm{
+          .expression = make_col("o1"), .ascending = true, .nulls_first = {}}});
+  auto w_rank_nf = make_call("RANK", {}, {make_col("p1"), make_col("p2", true)},
+                             {WindowOrderTerm{.expression = make_col("o1"),
+                                              .ascending = true,
+                                              .nulls_first = true}});
+  auto w_groups_excl =
+      make_call("SUM", {make_col("v")}, {make_col("p1"), make_col("p2", true)},
+                {WindowOrderTerm{.expression = make_col("o1"),
+                                 .ascending = true,
+                                 .nulls_first = true}});
+  w_groups_excl->has_frame = true;
+  w_groups_excl->frame_unit = WindowFrameUnit::kGroups;
+  w_groups_excl->frame_start.type = WindowFrameBoundType::kCurrentRow;
+  w_groups_excl->frame_end.type = WindowFrameBoundType::kCurrentRow;
+  w_groups_excl->exclusion = WindowFrameExclusion::kCurrentRow;
+  auto w_rn_long =
+      make_call("ROW_NUMBER", {}, {make_col("p1"), make_col("p2", true)},
+                {WindowOrderTerm{.expression = make_col("o1"),
+                                 .ascending = true,
+                                 .nulls_first = true},
+                 WindowOrderTerm{.expression = make_col("o2"),
+                                 .ascending = false,
+                                 .nulls_first = false}});
+  // Non-peer-invariant shorter prefixes must keep input-order tie semantics.
+  auto w_rn_short =
+      make_call("ROW_NUMBER", {}, {make_col("p1"), make_col("p2", true)},
+                {WindowOrderTerm{.expression = make_col("o1"),
+                                 .ascending = true,
+                                 .nulls_first = true}});
+  auto w_rows_short =
+      make_call("SUM", {make_col("v")}, {make_col("p1"), make_col("p2", true)},
+                {WindowOrderTerm{.expression = make_col("o1"),
+                                 .ascending = true,
+                                 .nulls_first = true}});
+  w_rows_short->has_frame = true;
+  w_rows_short->frame_unit = WindowFrameUnit::kRows;
+  w_rows_short->frame_start.type = WindowFrameBoundType::kOffsetPreceding;
+  w_rows_short->frame_start.offset = ConstantValueExp(Value(int64_t{1}));
+  w_rows_short->frame_end.type = WindowFrameBoundType::kCurrentRow;
+
+  const std::vector<NamedExpression> outputs{
+      {"sum_unord", w_unord},          {"sum_perm_def", w_perm_def_nf},
+      {"rank_nf", w_rank_nf},          {"sum_grp_excl", w_groups_excl},
+      {"rn_long", w_rn_long},          {"rn_short", w_rn_short},
+      {"sum_rows_short", w_rows_short}};
+  const Schema output_schema =
+      input_schema + Schema("", {Column("sum_unord", ValueType::kInt64),
+                                 Column("sum_perm_def", ValueType::kInt64),
+                                 Column("rank_nf", ValueType::kInt64),
+                                 Column("sum_grp_excl", ValueType::kInt64),
+                                 Column("rn_long", ValueType::kInt64),
+                                 Column("rn_short", ValueType::kInt64),
+                                 Column("sum_rows_short", ValueType::kInt64)});
+
+  std::vector<const WindowFunctionCallExpression*> ptrs;
+  for (const auto& out : outputs) {
+    ptrs.push_back(&out.expression->AsWindowFunctionCallExpression());
+  }
+  std::vector<std::vector<Value>> ref_cols;
+  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, input_schema, nullptr, {}, &ref_cols, false));
+  const auto spilled_or =
+      RunOocWindowSink(*context_, input_schema, output_schema, outputs, rows,
+                       /*dop=*/1, size_t{128} << 10, /*always_spill=*/true);
+  ASSERT_EQ(spilled_or.GetStatus(), Status::kSuccess)
+      << spilled_or.GetStatus().GetMessage();
+  const std::vector<Row>& spilled = spilled_or.Value();
+
+  ASSERT_EQ(spilled.size(), kRows);
+  for (size_t wi = 0; wi < outputs.size(); ++wi) {
+    for (size_t r = 0; r < kRows; ++r) {
+      ExpectValueBitExact(spilled[r][6 + wi], ref_cols[wi][r],
+                          outputs[wi].name + " r=" + std::to_string(r));
+    }
   }
 }
 

@@ -32,6 +32,7 @@
 #include "common/scope_exit.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
@@ -271,19 +272,110 @@ ExtF FrameNumericOf(const Value& value) noexcept {
   return static_cast<ExtF>(NumericValueOf(value));
 }
 
+std::string WindowCollationTag(Collation c) {
+  return c == Collation::kNone ? ""
+                               : "@c" + std::to_string(static_cast<int>(c));
+}
+
+std::string WindowExprToken(const Expression& expr) {
+  std::string tok = expr ? expr->ToString() : "";
+  tok += WindowCollationTag(CollationOfExpression(expr));
+  return tok;
+}
+
+std::string WindowCanonicalPartitionKey(
+    const std::vector<Expression>& partition_by) {
+  std::vector<std::string> tokens;
+  tokens.reserve(partition_by.size());
+  for (const Expression& expr : partition_by) {
+    tokens.push_back(WindowExprToken(expr));
+  }
+  std::ranges::sort(tokens);
+  std::string key;
+  for (const std::string& tok : tokens) {
+    key += std::to_string(tok.size());
+    key.push_back(':');
+    key += tok;
+  }
+  return key;
+}
+
+std::string WindowOrderTermToken(const WindowOrderTerm& t) {
+  std::string tok = WindowExprToken(t.expression);
+  tok += t.ascending ? ":A" : ":D";
+  tok += t.nulls_first.value_or(t.ascending) ? ":NF" : ":NL";
+  return tok;
+}
+
+std::vector<std::string> WindowOrderTokens(
+    const std::vector<WindowOrderTerm>& order_by) {
+  std::vector<std::string> tokens;
+  tokens.reserve(order_by.size());
+  for (const WindowOrderTerm& t : order_by) {
+    tokens.push_back(WindowOrderTermToken(t));
+  }
+  return tokens;
+}
+
+bool IsOrderTokenPrefix(const std::vector<std::string>& shorter,
+                        const std::vector<std::string>& longer) noexcept {
+  if (shorter.size() > longer.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < shorter.size(); ++i) {
+    if (shorter[i] != longer[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true when a window call's result is invariant to intra-peer row
+// ordering, so it may safely share a sort pass with a longer compatible
+// ORDER BY prefix without altering tie results even relative to input order.
+bool IsPeerOrderInvariantWindowCall(const WindowFunctionCallExpression& call) {
+  if (!call.inner_order_by.empty() || call.inner_limit.has_value()) {
+    return false;
+  }
+  std::string fn = AsciiToUpper(call.function);
+  if (fn == "RANK" || fn == "DENSE_RANK" || fn == "PERCENT_RANK" ||
+      fn == "CUME_DIST") {
+    return true;
+  }
+  const bool commutative_agg =
+      fn == "COUNT" || fn == "COUNTIF" || fn == "SUM" || fn == "AVG" ||
+      fn == "MIN" || fn == "MAX" || fn == "BIT_AND" || fn == "BIT_OR" ||
+      fn == "BIT_XOR" || fn == "LOGICAL_AND" || fn == "LOGICAL_OR" ||
+      fn == "BOOL_AND" || fn == "BOOL_OR" || fn == "EVERY" ||
+      fn == "VARIANCE" || fn == "VAR_SAMP" || fn == "VAR_POP" ||
+      fn == "STDDEV" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP";
+  if (!commutative_agg) {
+    return false;
+  }
+  if (call.order_by.empty()) {
+    if (!call.has_frame) {
+      return true;
+    }
+    return call.frame_unit != WindowFrameUnit::kRows &&
+           call.frame_start.type == WindowFrameBoundType::kUnboundedPreceding &&
+           call.frame_end.type == WindowFrameBoundType::kUnboundedFollowing;
+  }
+  if (!call.has_frame) {
+    return true;  // Default SQL frame with ORDER BY is RANGE.
+  }
+  return call.frame_unit == WindowFrameUnit::kRange ||
+         call.frame_unit == WindowFrameUnit::kGroups;
+}
+
 std::string WindowOrderTermsKey(const std::vector<Expression>& partition_by,
                                 const std::vector<WindowOrderTerm>& order_by) {
-  auto collation_tag = [](Collation c) -> const char* {
-    return c == Collation::kCaseInsensitive ? "@ci" : "";
-  };
   std::string key;
   key += "P[";
   for (size_t i = 0; i < partition_by.size(); ++i) {
     if (i > 0) {
       key += ", ";
     }
-    key += partition_by[i] ? partition_by[i]->ToString() : "";
-    key += collation_tag(CollationOfExpression(partition_by[i]));
+    key += WindowExprToken(partition_by[i]);
   }
   key += "]O[";
   for (size_t i = 0; i < order_by.size(); ++i) {
@@ -291,12 +383,9 @@ std::string WindowOrderTermsKey(const std::vector<Expression>& partition_by,
       key += ", ";
     }
     const WindowOrderTerm& t = order_by[i];
-    key += t.expression ? t.expression->ToString() : "";
-    key += collation_tag(CollationOfExpression(t.expression));
+    key += WindowExprToken(t.expression);
     key += t.ascending ? " ASC" : " DESC";
-    if (t.nulls_first.has_value()) {
-      key += *t.nulls_first ? " NF" : " NL";
-    }
+    key += t.nulls_first.value_or(t.ascending) ? " NF" : " NL";
   }
   key += "]";
   return key;
@@ -5206,8 +5295,16 @@ StatusOr<SpillSegmentId> EvalSpilledCallsMaterializingSegment(
   };
   for (size_t ci = 0; ci < limit; ++ci) {
     const OocWindowSink::CallSpec& call = group.calls[ci];
+    if (call.expr->order_by.size() > group.order_slots.size()) {
+      drop_intermediate();
+      return StatusError(SC::kCorrupt,
+                         "window call order key count exceeds group slots");
+    }
+    const std::span<const slot_t> call_order_slots =
+        std::span<const slot_t>(group.order_slots)
+            .first(call.expr->order_by.size());
     SkewCallStream stream(store, active_seg, total_rows, *call.expr,
-                          input_schema, group.order_slots, txn, budget_bytes,
+                          input_schema, call_order_slots, txn, budget_bytes,
                           grant);
     if (const Status init_st = stream.Init(); init_st != Status::kSuccess) {
       drop_intermediate();
@@ -5606,9 +5703,17 @@ StatusOr<std::unique_ptr<SkewCallStream>> OpenSkewLastCallStream(
     }
     *active_seg_out = pre_seg;
   }
+  const WindowFunctionCallExpression& last_call = *group.calls.back().expr;
+  if (last_call.order_by.size() > group.order_slots.size()) {
+    return StatusError(SC::kCorrupt,
+                       "window call order key count exceeds group slots");
+  }
+  const std::span<const slot_t> last_order_slots =
+      std::span<const slot_t>(group.order_slots)
+          .first(last_call.order_by.size());
   auto stream = std::make_unique<SkewCallStream>(
-      &ctx->spill_store, *active_seg_out, skew_rows, *group.calls.back().expr,
-      input_schema, group.order_slots, ctx->txn, budget_bytes, grant_ptr);
+      &ctx->spill_store, *active_seg_out, skew_rows, last_call, input_schema,
+      last_order_slots, ctx->txn, budget_bytes, grant_ptr);
   RETURN_IF_FAIL(stream->Init());
   return stream;
 }
@@ -6678,6 +6783,61 @@ Status OocWindowSink::BuildGroups() {
       groups_[gidx].calls.push_back(std::move(spec));
     }
   }
+  // R8a: Share compatible sort and partition-boundary passes across window
+  // groups. Exact matches (after normalizing default NULLS FIRST/LAST) are
+  // already merged above; here merge permuted identical PARTITION BY multisets
+  // and shorter peer-order-invariant ORDER BY prefixes (including unordered
+  // whole-partition aggregates) into the longest compatible SpecGroup.
+  if (!ranking_limit_.has_value() && groups_.size() > 1) {
+    struct GroupMeta {
+      std::string part_key;
+      std::vector<std::string> order_tokens;
+      bool all_peer_invariant{false};
+    };
+    std::vector<GroupMeta> metas(groups_.size());
+    std::vector<size_t> order(groups_.size());
+    for (size_t g = 0; g < groups_.size(); ++g) {
+      metas[g].part_key = WindowCanonicalPartitionKey(groups_[g].partition_by);
+      metas[g].order_tokens = WindowOrderTokens(groups_[g].order_by);
+      metas[g].all_peer_invariant =
+          std::ranges::all_of(groups_[g].calls, [](const CallSpec& cs) {
+            return IsPeerOrderInvariantWindowCall(*cs.expr);
+          });
+      order[g] = g;
+    }
+    std::ranges::stable_sort(order, [&](size_t a, size_t b) {
+      return metas[a].order_tokens.size() > metas[b].order_tokens.size();
+    });
+    std::vector<SpecGroup> merged;
+    std::vector<size_t> rep_indices;
+    merged.reserve(groups_.size());
+    rep_indices.reserve(groups_.size());
+    for (const size_t gi : order) {
+      size_t target = merged.size();
+      for (size_t mi = 0; mi < merged.size(); ++mi) {
+        const GroupMeta& rep = metas[rep_indices[mi]];
+        if (metas[gi].part_key != rep.part_key ||
+            !IsOrderTokenPrefix(metas[gi].order_tokens, rep.order_tokens)) {
+          continue;
+        }
+        const bool same_order_len =
+            metas[gi].order_tokens.size() == rep.order_tokens.size();
+        if (same_order_len || metas[gi].all_peer_invariant) {
+          target = mi;
+          break;
+        }
+      }
+      if (target < merged.size()) {
+        for (CallSpec& cs : groups_[gi].calls) {
+          merged[target].calls.push_back(std::move(cs));
+        }
+      } else {
+        rep_indices.push_back(gi);
+        merged.push_back(std::move(groups_[gi]));
+      }
+    }
+    groups_ = std::move(merged);
+  }
   return Status::kSuccess;
 }
 
@@ -6725,9 +6885,9 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
   bool all_share_partition =
       !groups_.empty() && !groups_[0].partition_by.empty();
   if (all_share_partition && groups_.size() > 1) {
-    const std::string p0 = WindowOrderTermsKey(groups_[0].partition_by, {});
+    const std::string p0 = WindowCanonicalPartitionKey(groups_[0].partition_by);
     for (size_t g = 1; g < groups_.size(); ++g) {
-      if (WindowOrderTermsKey(groups_[g].partition_by, {}) != p0) {
+      if (WindowCanonicalPartitionKey(groups_[g].partition_by) != p0) {
         all_share_partition = false;
         break;
       }
@@ -7513,6 +7673,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   }
 
   const SpecGroup& grp = groups_[0];
+  if (std::ranges::any_of(grp.calls, [&](const CallSpec& cs) {
+        return cs.expr->order_by.size() != grp.order_by.size();
+      })) {
+    return std::shared_ptr<PipelineSource>{};
+  }
   const ooc::TupleRowLayout& in_layout = in_mem_tuples_->Layout();
   std::vector<ooc::RadixSortKeySpec> key_specs;
   key_specs.reserve(grp.partition_by.size() + grp.order_by.size());
