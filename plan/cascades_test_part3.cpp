@@ -1,7 +1,10 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <atomic>
 #include <cstdlib>
 
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/statement.hpp"
@@ -4730,6 +4733,61 @@ TEST(CascadesTest, EmptySkipsOptimizingChildWhenSchemaIsKnown) {
   EXPECT_EQ(scan_calls, 0U);
   EXPECT_DOUBLE_EQ(best->cost, 0.0);
   EXPECT_DOUBLE_EQ(best->estimated_rows, 0.0);
+}
+
+TEST(CascadesTest, SearchEngineHonorsThreadCancelFlagAndMemoBillsMemory) {
+  {
+    std::atomic<bool> canceled{true};
+    const ScopedStatementDeadline guard(/*deadline_ns=*/0, &canceled);
+    Memo m;
+    const GroupId root = m.Build({"a", "b"});
+    SearchEngine eng(std::move(m), RuleSet::Default());
+    bool impl_called = false;
+
+    const auto best = eng.Optimize(
+        root, PhysicalProperties{},
+        [&](GroupId, const Memo&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) {
+          impl_called = true;
+          return std::vector<PlanAlternative>{};
+        },
+        RuleContext{});
+
+    EXPECT_FALSE(best.has_value());
+    EXPECT_FALSE(impl_called);
+    EXPECT_TRUE(eng.ExploreLimitReached());
+    EXPECT_TRUE(eng.OptimizeLimitReached());
+  }
+
+  {
+    const auto& pmb = ProcessMemoryBudget::Global();
+    const size_t before = pmb.QueryUsed();
+    {
+      Memo m;
+      const GroupId base = m.Build({"t"});
+      // Insert enough derived groups with 1 KiB tags to cross the 64 KiB
+      // batching quantum at least once.
+      const std::string pad(1024, 'x');
+      for (int i = 0; i < 80; ++i) {
+        const GroupId dg =
+            m.EnsureDerivedGroup({"t"}, "mem_" + std::to_string(i) + "_" + pad);
+        ASSERT_NE(dg, kInvalidGroup);
+        ASSERT_TRUE(m.AddExpression(
+            dg, LogicalExpression{.operation = LogicalOperator::kDistinct,
+                                  .children = {base}}));
+      }
+      const size_t after_grow = pmb.QueryUsed();
+      EXPECT_GE(after_grow, before + (size_t{64} << 10));
+      {
+        Memo copy(m);
+        EXPECT_EQ(copy.GroupCount(), m.GroupCount());
+        EXPECT_GE(pmb.QueryUsed(), after_grow + (size_t{64} << 10));
+      }
+      EXPECT_EQ(pmb.QueryUsed(), after_grow);
+    }
+    EXPECT_EQ(pmb.QueryUsed(), before);
+  }
 }
 
 }  // namespace tinylamb::cascades

@@ -1849,7 +1849,7 @@ void Memo::EnsureGroupSlot(GroupId id) {
     use_list_.resize(id + 1);
   }
 }
-bool Memo::CheckMemoLimits(bool adding_group) {
+bool Memo::CheckMemoLimits(bool adding_group, size_t est_bytes) {
   if (adding_group && max_memo_groups_ > 0 &&
       groups_.size() >= max_memo_groups_) {
     if (!limit_reached_) {
@@ -1871,6 +1871,14 @@ bool Memo::CheckMemoLimits(bool adding_group) {
     return false;
   }
   if ((++memo_ops_ & 63U) == 0 && MemoDeadlineExpired()) {
+    limit_reached_ = true;
+    degraded_ = true;
+    return false;
+  }
+  if (est_bytes > 0 && !mem_charge_.TryAccount(est_bytes)) {
+    if (!limit_reached_) {
+      LOG(WARN) << "Cascades memo reached process query memory limit";
+    }
     limit_reached_ = true;
     degraded_ = true;
     return false;
@@ -2174,7 +2182,9 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
   if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
     return FindGroupCompress(it->second);
   }
-  if (!CheckMemoLimits(/*adding_group=*/true) ||
+  const size_t grp_bytes = sizeof(Group) + key.size() + 64;
+  if (!CheckMemoLimits(/*adding_group=*/true,
+                       rels.size() == 1 ? grp_bytes : 0) ||
       !CheckMemoLimits(/*adding_group=*/false)) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "memo limit or deadline exceeded");
@@ -2195,7 +2205,7 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
     if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
       return FindGroupCompress(it->second);
     }
-    if (!CheckMemoLimits(/*adding_group=*/true) ||
+    if (!CheckMemoLimits(/*adding_group=*/true, grp_bytes) ||
         !CheckMemoLimits(/*adding_group=*/false)) {
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "memo limit or deadline exceeded");
@@ -2260,7 +2270,8 @@ GroupId Memo::EnsureJoinGroup(GroupId left, GroupId right) {
   if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
     return FindGroupCompress(it->second);
   }
-  if (!CheckMemoLimits(/*adding_group=*/true) ||
+  if (!CheckMemoLimits(/*adding_group=*/true,
+                       sizeof(Group) + key.size() + 64) ||
       !CheckMemoLimits(/*adding_group=*/false)) {
     return kInvalidGroup;
   }
@@ -2311,7 +2322,8 @@ GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
   if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
     return FindGroupCompress(it->second);
   }
-  if (!CheckMemoLimits(/*adding_group=*/true)) {
+  if (!CheckMemoLimits(/*adding_group=*/true,
+                       sizeof(Group) + key.size() + 64)) {
     return kInvalidGroup;
   }
   plan_ir::RelBitSet bits = RelBits(norm);
@@ -2518,7 +2530,10 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     degraded_ = true;
     return false;
   }
-  if (!CheckMemoLimits(/*adding_group=*/false)) {
+  const size_t expr_bytes = sizeof(LE) + sizeof(ExprKey) + ek.key.size() +
+                            (expr.children.size() * sizeof(GroupId)) +
+                            (expr.target_list.size() * sizeof(NE)) + 64;
+  if (!CheckMemoLimits(/*adding_group=*/false, expr_bytes)) {
     return false;
   }
   if (tgt.logical_properties_expression_count != tgt.expressions.size()) {

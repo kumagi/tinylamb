@@ -30,6 +30,7 @@
 #include "common/statement_deadline.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
+#include "database/transaction_context.hpp"
 #include "executor/detail/cost_model.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "expression/binary_expression.hpp"
@@ -2973,6 +2974,32 @@ std::pair<const TableStatistics*, const Table*> ResolveStatsAndTable(
   return {st, tbl};
 }
 
+bool SearchCanceledOrExpired(int64_t deadline_ns,
+                             const TransactionContext* tx) noexcept {
+  if (const std::atomic<bool>* cancel = ThreadStatementCancelFlag();
+      cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+    return true;
+  }
+  int64_t eff_dl = deadline_ns;
+  if (tx != nullptr) {
+    if (tx->txn_.IsCanceled()) {
+      return true;
+    }
+    const int64_t tx_dl = tx->txn_.StatementDeadlineNs();
+    if (tx_dl > 0 && (eff_dl <= 0 || tx_dl < eff_dl)) {
+      eff_dl = tx_dl;
+    }
+  }
+  if (eff_dl <= 0) {
+    return false;
+  }
+  const int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  return now_ns >= eff_dl;
+}
+
 }  // namespace
 
 size_t EstimateSchemaRowBytes(const Schema& schema, size_t floor_bytes) {
@@ -3207,15 +3234,9 @@ void SearchEngine::Explore(GroupId root) {
   while (!queue.empty() && pops < kMaxExploreSteps && !budget_exhausted_ &&
          !explore_limit_reached_) {
     if ((pops & 63U) == 0) {
-      if (deadline_ns > 0) {
-        const int64_t now_ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        if (now_ns >= deadline_ns) {
-          explore_limit_reached_ = true;
-          break;
-        }
+      if (SearchCanceledOrExpired(deadline_ns, nullptr)) {
+        explore_limit_reached_ = true;
+        break;
       }
       const auto& pmb = ProcessMemoryBudget::Global();
       if (const size_t hard = pmb.RssHardLimit();
@@ -3436,6 +3457,16 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
                                                const PP& properties,
                                                const Implement& impl,
                                                const RuleContext& context) {
+  if (context.transaction != nullptr &&
+      context.transaction->txn_.IsCanceled()) {
+    explore_limit_reached_ = true;
+    optimize_limit_reached_ = true;
+    return std::nullopt;
+  }
+  const ScopedStatementDeadline tx_deadline_guard(
+      context.transaction != nullptr
+          ? context.transaction->txn_.StatementDeadlineNs()
+          : 0);
   branch_and_bound_active_ = branch_and_bound_override_.value_or(false);
   const size_t rels = memo_.RelationCount();
   size_t join_ops = 0;
@@ -4295,18 +4326,12 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
           break;
         }
         if ((optimize_steps_ & 127U) == 0) {
-          if (const int64_t deadline_ns = ThreadStatementDeadlineNs();
-              deadline_ns > 0) {
-            const int64_t now_ns =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count();
-            if (now_ns >= deadline_ns) {
-              optimize_limit_reached_ = true;
-              optimizing_.erase(f.key);
-              deliver_and_pop(OptResult{});
-              break;
-            }
+          if (SearchCanceledOrExpired(ThreadStatementDeadlineNs(),
+                                      ctx.transaction)) {
+            optimize_limit_reached_ = true;
+            optimizing_.erase(f.key);
+            deliver_and_pop(OptResult{});
+            break;
           }
           const auto& pmb = ProcessMemoryBudget::Global();
           if (const size_t hard = pmb.RssHardLimit();

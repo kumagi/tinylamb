@@ -5304,4 +5304,33 @@ TEST_F(OptimizerTest, CardinalityOracleSteersSevenTableCyclicDphyp) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest, SearchEngineHonorsCanceledRuleContextTransaction) {
+  TransactionContext ctx = rs_->BeginContext();
+  ctx.txn_.Cancel();
+  cascades::Memo m;
+  const cascades::GroupId root = m.Build({"t"});
+  cascades::RuleSet empty_rules;
+  cascades::SearchEngine eng(std::move(m), empty_rules);
+  cascades::RuleContext rctx;
+  rctx.transaction = &ctx;
+  bool impl_called = false;
+
+  const auto best = eng.Optimize(
+      root, cascades::PhysicalProperties{},
+      [&](cascades::GroupId, const cascades::Memo&,
+          const cascades::LogicalExpression&,
+          const std::vector<cascades::BestPlan>&,
+          const cascades::PhysicalProperties&, const cascades::RuleContext&) {
+        impl_called = true;
+        return std::vector<cascades::PlanAlternative>{};
+      },
+      rctx);
+
+  EXPECT_FALSE(best.has_value());
+  EXPECT_FALSE(impl_called);
+  EXPECT_TRUE(eng.ExploreLimitReached());
+  EXPECT_TRUE(eng.OptimizeLimitReached());
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

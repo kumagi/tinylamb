@@ -14,10 +14,12 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "common/exc_shim.hpp"
 #include "common/flat_hash_map.hpp"
+#include "common/memory_budget.hpp"
 #include "executor/detail/ce_feedback.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
@@ -524,7 +526,7 @@ class Memo {
   void InvalidateLogicalPropertyDependents(GroupId group);
   GroupId FindGroupCompress(GroupId group) noexcept;
   void EnsureGroupSlot(GroupId id);
-  [[nodiscard]] bool CheckMemoLimits(bool adding_group);
+  [[nodiscard]] bool CheckMemoLimits(bool adding_group, size_t est_bytes = 0);
   [[nodiscard]] std::string CanonicalExprFingerprint(
       const LogicalExpression& expr) const;
   [[nodiscard]] ExprKey MakeGroupExprKey(GroupId group,
@@ -580,6 +582,51 @@ class Memo {
   bool degraded_{false};
   bool limit_reached_{false};
   bool join_enumeration_degraded_{false};
+  // Batched (64 KiB quantum) ProcessMemoryBudget charge so Memo growth stays
+  // accounted under kQuery without per-expression shared atomics. Copyable by
+  // recharging so Memo remains copy-constructible (e.g. SearchEngine(memo)).
+  struct MemoMemoryCharge {
+    static constexpr size_t kQuantumBytes = size_t{64} << 10;
+    ProcessMemoryCharge charge{MemoryPoolKind::kQuery};
+    size_t pending_bytes{0};
+
+    MemoMemoryCharge() = default;
+    MemoMemoryCharge(const MemoMemoryCharge& other) noexcept
+        : charge(MemoryPoolKind::kQuery), pending_bytes(other.pending_bytes) {
+      const size_t prev = other.charge.Bytes();
+      if (prev > 0 && !charge.TryAdd(prev, /*respect_soft_limit=*/false)) {
+        constexpr size_t kMax = std::numeric_limits<size_t>::max();
+        pending_bytes =
+            prev > kMax - pending_bytes ? kMax : pending_bytes + prev;
+      }
+    }
+    MemoMemoryCharge(MemoMemoryCharge&& other) noexcept
+        : charge(std::move(other.charge)), pending_bytes(other.pending_bytes) {
+      other.pending_bytes = 0;
+    }
+    MemoMemoryCharge& operator=(const MemoMemoryCharge&) = delete;
+    MemoMemoryCharge& operator=(MemoMemoryCharge&&) = delete;
+    ~MemoMemoryCharge() = default;
+
+    [[nodiscard]] bool TryAccount(size_t bytes) noexcept {
+      if (bytes > std::numeric_limits<size_t>::max() - pending_bytes) {
+        return false;
+      }
+      pending_bytes += bytes;
+      if (pending_bytes < kQuantumBytes) {
+        return true;
+      }
+      const size_t flush = (pending_bytes / kQuantumBytes) * kQuantumBytes;
+      if (!charge.TryAdd(flush, /*respect_soft_limit=*/false)) {
+        pending_bytes -= bytes;
+        return false;
+      }
+      pending_bytes -= flush;
+      return true;
+    }
+  };
+
+  MemoMemoryCharge mem_charge_{};
   size_t pattern_match_truncations_{0};
 };
 
