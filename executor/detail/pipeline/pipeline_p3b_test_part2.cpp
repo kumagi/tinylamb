@@ -17653,5 +17653,352 @@ TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
   }
 }
 
+TEST(PipelineP3bTest, UngroupedAffineSumFactoringE7bAndSqlE2E) {
+  auto consume_tile = [](OocGroupAggSink& sink, PipelineContext& ctx,
+                         const DataChunk& chunk, bool with_zm) -> Status {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+    if (with_zm) {
+      std::vector<const ZoneMap*> zms(chunk.ColumnCount(), nullptr);
+      for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
+        if (chunk.ZoneMapAt(c).EnvelopeTrusted()) {
+          zms[c] = &chunk.ZoneMapAt(c);
+        }
+      }
+      tile.SetZoneMaps(std::move(zms));
+    } else {
+      tile.SetZoneMaps({});
+    }
+    return sink.ConsumeTile(&ctx, 0, tile);
+  };
+  auto finalize_one = [](OocGroupAggSink& sink,
+                         PipelineContext& ctx) -> StatusOr<Row> {
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
+    RETURN_IF_FAIL(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_RETURN(bool, got, TestNextChunk(*src, &ctx, &out, 16));
+    if (!got || out.Size() != 1U) {
+      return StatusError(StatusCode::kRuntimeError, "expected 1 row");
+    }
+    return out.RowAt(0);
+  };
+  auto dump_explain = [](const OocGroupAggSink& sink) {
+    std::ostringstream os;
+    sink.DumpExplain(os, 0);
+    return os.str();
+  };
+  const Schema sc("t", {Column("x", ValueType::kInt64)});
+  const Schema out_i64("o", {Column("s", ValueType::kInt64)});
+  auto make_affine = [](int64_t a, int64_t c) -> Expression {
+    Expression mul =
+        BinaryExpressionExp(ConstantValueExp(Value(a)),
+                            BinaryOperation::kMultiply, ColumnValueExp("x"));
+    if (c == 0) return mul;
+    return BinaryExpressionExp(std::move(mul), BinaryOperation::kAdd,
+                               ConstantValueExp(Value(c)));
+  };
+  auto bind_single = [&](OocGroupAggSink& sink, const Expression& child) {
+    auto item = LambProjectionStage::Match(0, child, sc);
+    ASSERT_TRUE(item.has_value());
+    std::vector<LambProjectionStage::Item> items{*item};
+    sink.BindReduction({0}, {0}, nullptr, items);
+  };
+
+  // 1. kProven SUM(0 * x + 5) fires without any ZoneMap, preserving NULLs.
+  {
+    const Expression expr = make_affine(0, 5);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(
+        sc, {}, {AggregateExpressionExp(AggregationType::kSum, expr)}, out_i64);
+    bind_single(sink, expr);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk b(sc, 4);
+    b.Append(Row({Value(INT64_MAX)}));
+    b.Append(Row({Value()}));
+    b.Append(Row({Value(INT64_MIN)}));
+    b.Append(Row({Value(int64_t{7})}));
+
+    ASSERT_SUCCESS(consume_tile(sink, ctx, b, /*with_zm=*/false));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
+
+    EXPECT_EQ(row[0], Value(int64_t{15}));
+    if (BytecodeEnabled()) {
+      EXPECT_NE(dump_explain(sink).find("affine_sum_batches=1"),
+                std::string::npos)
+          << dump_explain(sink);
+    }
+  }
+  {
+    const Expression expr = make_affine(0, 5);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(
+        sc, {}, {AggregateExpressionExp(AggregationType::kSum, expr)}, out_i64);
+    bind_single(sink, expr);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk b(sc, 3);
+    for (int i = 0; i < 3; ++i) b.Append(Row({Value()}));
+
+    ASSERT_SUCCESS(consume_tile(sink, ctx, b, /*with_zm=*/false));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
+
+    EXPECT_TRUE(row[0].IsNull());
+    if (BytecodeEnabled()) {
+      EXPECT_NE(dump_explain(sink).find("affine_sum_batches=1"),
+                std::string::npos)
+          << dump_explain(sink);
+    }
+  }
+
+  // 2. kGuarded SUM(2 * x + 3) + AVG(2 * x + 3) across selected, tighter
+  //    (guard-cache hit), and wider tiles; zero leaked grant bytes.
+  {
+    const Expression expr = make_affine(2, 3);
+    const Schema out_sa(
+        "o", {Column("s", ValueType::kInt64), Column("a", ValueType::kDouble)});
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{4} << 20, size_t{64} << 10));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    {
+      OocGroupAggSink sink(
+          sc, {},
+          {AggregateExpressionExp(AggregationType::kSum, expr),
+           AggregateExpressionExp(AggregationType::kAvg, expr)},
+          out_sa);
+      auto i0 = LambProjectionStage::Match(0, expr, sc);
+      auto i1 = LambProjectionStage::Match(1, expr, sc);
+      ASSERT_TRUE(i0.has_value() && i1.has_value());
+      std::vector<LambProjectionStage::Item> items{*i0, *i1};
+      sink.BindReduction({0}, {0}, nullptr, items);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+      DataChunk b1(sc, 4);
+      b1.Append(Row({Value(int64_t{-10})}));
+      b1.Append(Row({Value(int64_t{5})}));
+      b1.Append(Row({Value()}));
+      b1.Append(Row({Value(int64_t{10})}));
+      b1.SetSelection(std::array<uint32_t, 3>{1, 2, 3});
+      DataChunk b2(sc, 2);
+      b2.Append(Row({Value(int64_t{0})}));
+      b2.Append(Row({Value(int64_t{2})}));
+      DataChunk b3(sc, 2);
+      b3.Append(Row({Value(int64_t{-50})}));
+      b3.Append(Row({Value(int64_t{50})}));
+
+      ASSERT_SUCCESS(consume_tile(sink, ctx, b1, /*with_zm=*/true));
+      ASSERT_SUCCESS(consume_tile(sink, ctx, b2, /*with_zm=*/true));
+      ASSERT_SUCCESS(consume_tile(sink, ctx, b3, /*with_zm=*/true));
+      ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
+
+      // Non-null x: {5, 10, 0, 2, -50, 50} -> sum_x=17, cnt=6 -> 2*17+3*6=52.
+      EXPECT_EQ(row[0], Value(int64_t{52}));
+      EXPECT_DOUBLE_EQ(row[1].AsDouble(), 52.0 / 6.0);
+      if (BytecodeEnabled()) {
+        EXPECT_NE(dump_explain(sink).find("affine_sum_batches=3"),
+                  std::string::npos)
+            << dump_explain(sink);
+      }
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 3. Overflow-guarded fallback when ZoneMap spans INT64_MAX (both actual
+  //    overflow error and selection-excluded INT64_MAX).
+  {
+    const Expression expr = make_affine(2, 3);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(
+        sc, {}, {AggregateExpressionExp(AggregationType::kSum, expr)}, out_i64);
+    bind_single(sink, expr);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk b(sc, 2);
+    b.Append(Row({Value(int64_t{4})}));
+    b.Append(Row({Value(INT64_MAX)}));
+
+    const Status st = consume_tile(sink, ctx, b, /*with_zm=*/true);
+
+    EXPECT_FALSE(st.ok());
+  }
+  {
+    const Expression expr = make_affine(2, 3);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(
+        sc, {}, {AggregateExpressionExp(AggregationType::kSum, expr)}, out_i64);
+    bind_single(sink, expr);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk b(sc, 2);
+    b.Append(Row({Value(int64_t{4})}));
+    b.Append(Row({Value(INT64_MAX)}));
+    b.SetSelection(std::array<uint32_t, 1>{0});
+
+    ASSERT_SUCCESS(consume_tile(sink, ctx, b, /*with_zm=*/true));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
+
+    EXPECT_EQ(row[0], Value(int64_t{11}));
+    EXPECT_EQ(dump_explain(sink).find("affine_sum_batches="), std::string::npos)
+        << dump_explain(sink);
+  }
+
+  // 4. Cross-tile INT64 cancellation (per-row 2*x fits INT64, single-tile sum
+  //    exceeds INT64) and uncancelled deferred kIsInfinity at Finalize.
+  {
+    constexpr int64_t kHalf = INT64_MAX / 2;
+    const Expression expr = make_affine(2, 0);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(
+        sc, {}, {AggregateExpressionExp(AggregationType::kSum, expr)}, out_i64);
+    bind_single(sink, expr);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk pos(sc, 2);
+    pos.Append(Row({Value(kHalf)}));
+    pos.Append(Row({Value(kHalf)}));
+    DataChunk neg(sc, 2);
+    neg.Append(Row({Value(-kHalf)}));
+    neg.Append(Row({Value(-kHalf)}));
+
+    ASSERT_SUCCESS(consume_tile(sink, ctx, pos, /*with_zm=*/true));
+    ASSERT_SUCCESS(consume_tile(sink, ctx, neg, /*with_zm=*/true));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
+
+    EXPECT_EQ(row[0], Value(int64_t{0}));
+    if (BytecodeEnabled()) {
+      EXPECT_NE(dump_explain(sink).find("affine_sum_batches=2"),
+                std::string::npos)
+          << dump_explain(sink);
+    }
+
+    PipelineContext octx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink osink(
+        sc, {}, {AggregateExpressionExp(AggregationType::kSum, expr)}, out_i64);
+    bind_single(osink, expr);
+    ASSERT_SUCCESS(osink.Init(&octx, 1));
+
+    ASSERT_SUCCESS(consume_tile(osink, octx, pos, /*with_zm=*/true));
+    const auto ov = finalize_one(osink, octx);
+
+    EXPECT_FALSE(ov.HasValue());
+    EXPECT_EQ(ov.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  }
+
+  // 5. PartialAggMode::kPartial SUM(2 * x + 3) preserves exact (count, sum).
+  {
+    const Expression expr = make_affine(2, 3);
+    auto p_agg = std::make_shared<AggregateExpression>(
+        AggregationType::kSum, expr, /*distinct=*/false);
+    p_agg->SetPartialMode(PartialAggMode::kPartial);
+    const Schema part_sc("p", {Column("s", ValueType::kBytes)});
+    PipelineContext pctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink psink(sc, {}, {Expression(p_agg)}, part_sc);
+    bind_single(psink, expr);
+    ASSERT_SUCCESS(psink.Init(&pctx, 1));
+    DataChunk b(sc, 3);
+    b.Append(Row({Value(int64_t{10})}));
+    b.Append(Row({Value()}));
+    b.Append(Row({Value(int64_t{20})}));
+
+    ASSERT_SUCCESS(consume_tile(psink, pctx, b, /*with_zm=*/true));
+    ASSIGN_OR_ASSERT_FAIL(Row, prow, finalize_one(psink, pctx));
+
+    if (BytecodeEnabled()) {
+      EXPECT_NE(dump_explain(psink).find("affine_sum_batches=1"),
+                std::string::npos)
+          << dump_explain(psink);
+    }
+    auto f_agg = std::make_shared<AggregateExpression>(
+        AggregationType::kSum, ColumnValueExp("s"), /*distinct=*/false);
+    f_agg->SetPartialMode(PartialAggMode::kFinal);
+    PipelineContext fctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink fsink(part_sc, {}, {Expression(f_agg)}, out_i64);
+    ASSERT_SUCCESS(fsink.Init(&fctx, 1));
+    DataChunk pc(part_sc, 1);
+    pc.Append(prow);
+    ASSERT_SUCCESS(TestConsumeChunk(fsink, &fctx, 0, pc));
+    ASSIGN_OR_ASSERT_FAIL(Row, frow, finalize_one(fsink, fctx));
+    EXPECT_EQ(frow[0], Value(int64_t{66}));
+  }
+
+  // 6. Real SQL E2E via SqlEngine (scan-populated ZoneMaps + EXPLAIN ANALYZE).
+  {
+    const std::string prefix = "p3b_e7b_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    const ScopeExit cleanup([&]() { db->DeleteAll(); });
+    auto run_sql = [&](TransactionContext& tx,
+                       const std::string& sql) -> StatusOr<std::vector<Row>> {
+      SqlEngine eng(*db);
+      ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+      std::vector<Row> out;
+      Row row;
+      RowPosition pos;
+      while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+      RETURN_IF_FAIL(exec->GetStatus());
+      return out;
+    };
+    auto explain_sql = [&](TransactionContext& tx, const std::string& sql) {
+      auto rows = run_sql(tx, "EXPLAIN ANALYZE " + sql);
+      EXPECT_TRUE(rows.HasValue()) << rows.GetStatus();
+      std::string text;
+      if (rows.HasValue()) {
+        for (const Row& r : rows.Value()) {
+          text += std::string(r[0].AsStringView()) + "\n";
+        }
+      }
+      return text;
+    };
+    int64_t exp_sum_x = 0;
+    int64_t exp_cnt_x = 0;
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSERT_SUCCESS(
+          run_sql(tx, "CREATE TABLE e7b_t(id INT64, x INT64);").GetStatus());
+      ASSERT_SUCCESS(
+          run_sql(tx, "CREATE TABLE e7b_empty(x INT64);").GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "e7b_t"));
+      for (int64_t r = 0; r < 64; ++r) {
+        const bool is_null = (r % 5 == 0);
+        const int64_t xv = r - 20;
+        if (!is_null) {
+          exp_sum_x += xv;
+          ++exp_cnt_x;
+        }
+        ASSERT_SUCCESS(
+            tbl.Insert(tx.txn_, Row({Value(r), is_null ? Value() : Value(xv)}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    const std::string q1 =
+        "SELECT SUM(2 * x + 3), AVG(2 * x + 3), COUNT(*) FROM e7b_t;";
+    const std::string ex1 = explain_sql(ro, q1);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r1, run_sql(ro, q1));
+    const std::string q2 = "SELECT SUM(x - 7) FROM e7b_t;";
+    const std::string ex2 = explain_sql(ro, q2);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r2, run_sql(ro, q2));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r3,
+                          run_sql(ro, "SELECT SUM(2 * x + 3) FROM e7b_empty;"));
+    EXPECT_SUCCESS(ro.Abort());
+
+    const int64_t exp_q1 = 2 * exp_sum_x + 3 * exp_cnt_x;
+    ASSERT_EQ(r1.size(), 1U);
+    EXPECT_EQ(r1[0][0], Value(exp_q1));
+    EXPECT_DOUBLE_EQ(r1[0][1].AsDouble(), static_cast<double>(exp_q1) /
+                                              static_cast<double>(exp_cnt_x));
+    EXPECT_EQ(r1[0][2], Value(int64_t{64}));
+    ASSERT_EQ(r2.size(), 1U);
+    EXPECT_EQ(r2[0][0], Value(exp_sum_x - 7 * exp_cnt_x));
+    ASSERT_EQ(r3.size(), 1U);
+    EXPECT_TRUE(r3[0][0].IsNull());
+    if (BytecodeEnabled()) {
+      EXPECT_NE(ex1.find("affine_sum_batches="), std::string::npos) << ex1;
+      EXPECT_NE(ex2.find("affine_sum_batches="), std::string::npos) << ex2;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

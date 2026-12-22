@@ -600,6 +600,8 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
   struct ChildBatch;
   std::unique_ptr<ChildBatch> child_batch_;
+  struct AffineGuardCache;
+  std::unique_ptr<AffineGuardCache> affine_guard_cache_;
   [[nodiscard]] Status ConsumeGroupJoinBatch(
       PipelineContext* ctx, const TileView& input, size_t active_rows,
       bool use_selection, ChildBatch& children, bool* handled);
@@ -607,6 +609,9 @@ class OocGroupAggSink final : public PipelineSink {
       PipelineContext* ctx, const TileView& input, size_t active_rows,
       bool use_selection, bool always_spill, bool* handled,
       ChildBatch& children, std::span<const uint32_t> weights = {});
+  [[nodiscard]] Status TryRunUngroupedFactoredAggs(PipelineContext* ctx,
+                                                   const TileView& input,
+                                                   bool* handled);
   [[nodiscard]] Status TryRunUngroupedReduceStage(
       PipelineContext* ctx, const TileView& input,
       const LambProjectionStage::Bound* filter_bound, bool* handled,
@@ -654,6 +659,7 @@ class OocGroupAggSink final : public PipelineSink {
                                              ColumnVector& scratch);
   uint64_t lamb_agg_batches_{}, lamb_agg_jit_attempts_{},
       fused_child_batches_{}, shared_key_reads_{};
+  uint64_t affine_sum_batches_{0};
   size_t group_domain_{}, input_rows_estimate_{};
   std::vector<DirectAggSlot> agg_direct_slots_;
   std::vector<std::optional<BatchExpression>> agg_child_programs_;
