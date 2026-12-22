@@ -757,6 +757,136 @@ CompiledModuleHandle::~CompiledModuleHandle() {
 }
 namespace {
 std::atomic<SharedOrcJitEngine*> g_jit_engine_instance{nullptr};
+
+void AppendJsonEscaped(string& out, std::string_view s) {
+  for (const unsigned char c : s) {
+    if (c == '"' || c == '\\') {
+      out.push_back('\\');
+      out.push_back(static_cast<char>(c));
+    } else if (c < 0x20) {
+      constexpr char kHex[] = "0123456789abcdef";
+      out.append("\\u00");
+      out.push_back(kHex[c >> 4]);
+      out.push_back(kHex[c & 0xf]);
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+}
+
+char TierChar(JitCompileTier tier) noexcept {
+  switch (tier) {
+    case JitCompileTier::kTierA:
+      return 'A';
+    case JitCompileTier::kTierB:
+      return 'B';
+    case JitCompileTier::kTierD:
+      return 'D';
+  }
+  return 'B';
+}
+
+class JitStatsRegistry {
+ public:
+  static JitStatsRegistry& Global() {
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+    static auto* const instance = new JitStatsRegistry();
+    return *instance;
+  }
+
+  void Add(std::shared_ptr<JitKernelStatsEntry> entry) {
+    std::scoped_lock lk(mu_);
+    entries_.push_back(std::move(entry));
+  }
+
+  void Flush() noexcept {
+    try {
+      vector<std::shared_ptr<JitKernelStatsEntry>> snapshot;
+      {
+        std::scoped_lock lk(mu_);
+        if (entries_.empty()) return;
+        snapshot = entries_;
+      }
+      std::unordered_map<string, vector<std::shared_ptr<JitKernelStatsEntry>>>
+          by_dir;
+      for (auto& e : snapshot) {
+        by_dir[e->dump_dir].push_back(e);
+      }
+      const string fname =
+          "jit_stats-" + std::to_string(platform::GetPid()) + ".json";
+      for (const auto& [dir, list] : by_dir) {
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec) || ec) continue;
+        string json;
+        json.reserve(64 + list.size() * 200);
+        json.append("{\"schema\":1,\"kernels\":[");
+        for (size_t i = 0; i < list.size(); ++i) {
+          const auto& e = *list[i];
+          if (i > 0) json.push_back(',');
+          const string seq_s = std::to_string(e.seq);
+          const auto& cu = e.compile_us;
+          json.append("{\"name\":\"");
+          AppendJsonEscaped(json, e.tag);
+          json.push_back('-');
+          json.append(seq_s);
+          json.append("\",\"tag\":\"");
+          AppendJsonEscaped(json, e.tag);
+          json.append("\",\"seq\":");
+          json.append(seq_s);
+          json.append(",\"tier\":\"");
+          json.push_back(TierChar(e.tier));
+          json.append("\",\"compiled\":1,\"executed\":");
+          json.append(std::to_string(e.executed.load(kRelaxed)));
+          json.append(",\"rows\":");
+          json.append(std::to_string(e.rows.load(kRelaxed)));
+          json.append(",\"compile_us\":{\"tm\":");
+          json.append(std::to_string(cu.tm));
+          json.append(",\"ir_build\":");
+          json.append(std::to_string(cu.ir_build));
+          json.append(",\"verify\":");
+          json.append(std::to_string(cu.verify));
+          json.append(",\"middle_end\":");
+          json.append(std::to_string(cu.middle_end));
+          json.append(",\"backend\":");
+          json.append(std::to_string(cu.backend));
+          json.append(",\"jitlink\":");
+          json.append(std::to_string(cu.jitlink));
+          json.append(",\"total\":");
+          json.append(std::to_string(cu.total));
+          json.append("}}");
+        }
+        json.append("]}\n");
+        const fs::path dst = fs::path(dir) / fname;
+        const fs::path tmp = fs::path(dir) / (fname + ".tmp");
+        {
+          std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+          if (!out) continue;
+          out.write(json.data(), static_cast<std::streamsize>(json.size()));
+          out.close();
+          if (!out) {
+            fs::remove(tmp, ec);
+            continue;
+          }
+        }
+        fs::rename(tmp, dst, ec);
+        if (ec) fs::remove(tmp, ec);
+      }
+    } catch (...) {
+      // Diagnostic stats flush must never terminate or fail a query.
+    }
+  }
+
+ private:
+  std::mutex mu_;
+  vector<std::shared_ptr<JitKernelStatsEntry>> entries_;
+};
+
+uint64_t ElapsedUs(std::chrono::steady_clock::time_point t0) noexcept {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t0)
+          .count());
+}
 }  // namespace
 SharedOrcJitEngine& SharedOrcJitEngine::Global() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
@@ -900,8 +1030,10 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   std::call_once(init_flag, [] {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
-    (void)std::atexit(
-        [] { JitProcessExitingFlag().store(true, std::memory_order_release); });
+    (void)std::atexit([] {
+      JitStatsRegistry::Global().Flush();
+      JitProcessExitingFlag().store(true, std::memory_order_release);
+    });
   });
   auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
   if (!OkOrConsume(target)) {
@@ -938,7 +1070,7 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
 }
 std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     unique_ptr<llvm::Module> input, unique_ptr<llvm::LLVMContext> context,
-    std::string_view dump_tag, JitCompileTier tier) {
+    std::string_view dump_tag, JitCompileTier tier, uint64_t ir_build_us) {
   // All exits must destroy the module before its context, independent of
   // the compiler's parameter destruction order.
   auto module = std::move(input);
@@ -958,7 +1090,12 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   if (static_cast<size_t>(tier) >= kJitCompileTierCount) {
     return nullptr;
   }
+  using SteadyClock = std::chrono::steady_clock;
+  JitCompileUs compile_us;
+  compile_us.ir_build = ir_build_us;
+  const auto t_tm = SteadyClock::now();
   auto acquired = compiler_pool_->Acquire(tier, *jtmb_);
+  compile_us.tm = ElapsedUs(t_tm);
   if (!acquired) {
     return nullptr;
   }
@@ -977,25 +1114,31 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
       fn.addFnAttr("target-features", features_);
     }
   }
-  if (llvm::verifyModule(*module, &llvm::errs())) {
-    return nullptr;
+  {
+    const auto t_ver = SteadyClock::now();
+    const bool bad = llvm::verifyModule(*module, &llvm::errs());
+    compile_us.verify += ElapsedUs(t_ver);
+    if (bad) return nullptr;
   }
   if (tier == JitCompileTier::kTierD) {
     StripForDiagnosticTier(*module);
-    if (llvm::verifyModule(*module, &llvm::errs())) {
-      return nullptr;
-    }
+    const auto t_ver = SteadyClock::now();
+    const bool bad = llvm::verifyModule(*module, &llvm::errs());
+    compile_us.verify += ElapsedUs(t_ver);
+    if (bad) return nullptr;
   }
   const uint64_t seq = module_seq_.fetch_add(1, kRelaxed);
+  const string tag_str(dump_tag.empty() ? "jit" : dump_tag);
+  string dump_dir;
   string dump_prefix;
-  if (const char* dir = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR")) {
+  if (const char* dir = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR");
+      dir != nullptr && dir[0] != '\0') {
     std::error_code err;
     fs::create_directories(dir, err);
     if (!err) {
+      dump_dir = dir;
       dump_prefix =
-          (fs::path(dir) / (string(dump_tag.empty() ? "jit" : dump_tag) + "-" +
-                            std::to_string(seq)))
-              .string();
+          (fs::path(dir) / (tag_str + "-" + std::to_string(seq))).string();
     }
   }
   auto dump_ir = [&](const char* extension) {
@@ -1010,13 +1153,18 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   };
   dump_ir(".pre.ll");
   if (!g_disable_jit_opt_env.Get()) {
+    const auto t_mid = SteadyClock::now();
     if (!compiler->EnsurePipeline(tier)) {
       // Discard a partially initialized entry instead of returning it.
       std::unique_ptr<CompilerPool::Entry> discard(compiler.release());
       return nullptr;
     }
     compiler->RunPipeline(tier, *module);
-    if (llvm::verifyModule(*module, &llvm::errs())) return nullptr;
+    compile_us.middle_end = ElapsedUs(t_mid);
+    const auto t_ver = SteadyClock::now();
+    const bool bad = llvm::verifyModule(*module, &llvm::errs());
+    compile_us.verify += ElapsedUs(t_ver);
+    if (bad) return nullptr;
   }
   dump_ir(".ll");
   const string suffix = "$tl" + std::to_string(seq);
@@ -1036,6 +1184,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   }
   llvm::SmallVector<char, 0> obj_vec;
   {
+    const auto t_be = SteadyClock::now();
     llvm::raw_svector_ostream obj_os(obj_vec);
     llvm::legacy::PassManager cg_pm;
     if (compiler->tm->addPassesToEmitFile(cg_pm, obj_os, nullptr,
@@ -1043,6 +1192,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
       return nullptr;
     }
     cg_pm.run(*module);
+    compile_us.backend = ElapsedUs(t_be);
   }
   // Return the pooled TargetMachine/PassManager before budget reclaim & link.
   compiler.reset();
@@ -1066,6 +1216,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   vector<pair<string, void*>> resolved;
   resolved.reserve(exported.size());
   {
+    const auto t_link = SteadyClock::now();
     std::scoped_lock lk(link_mu_);
     rt = jit_->getMainJITDylib().createResourceTracker();
     auto fail = [&](llvm::Error err) {
@@ -1084,11 +1235,25 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
       }
       resolved.emplace_back(orig, sym->toPtr<void*>());
     }
+    compile_us.jitlink = ElapsedUs(t_link);
+  }
+  compile_us.total = compile_us.tm + compile_us.ir_build + compile_us.verify +
+                     compile_us.middle_end + compile_us.backend +
+                     compile_us.jitlink;
+  std::shared_ptr<JitKernelStatsEntry> stats_entry;
+  if (!dump_dir.empty()) {
+    stats_entry = std::make_shared<JitKernelStatsEntry>();
+    stats_entry->dump_dir = std::move(dump_dir);
+    stats_entry->tag = tag_str;
+    stats_entry->seq = seq;
+    stats_entry->tier = tier;
+    stats_entry->compile_us = compile_us;
+    JitStatsRegistry::Global().Add(stats_entry);
   }
   total_compiles_.fetch_add(1, kRelaxed);
   compiles_by_tier_[static_cast<size_t>(tier)].fetch_add(1, kRelaxed);
   return std::make_shared<CompiledModuleHandle>(
-      std::move(rt), std::move(resolved), charge, true);
+      std::move(rt), std::move(resolved), charge, true, std::move(stats_entry));
 }
 void SharedOrcJitEngine::RemoveTracker(
     const llvm::orc::ResourceTrackerSP& tracker) noexcept {
@@ -1143,6 +1308,11 @@ void RecordOverlapViolation() noexcept {
 }
 uint64_t TotalJitOverlapViolationsForTest() noexcept {
   return g_overlap_violations.load(std::memory_order_relaxed);
+}
+void FlushJitStatsForTest() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  JitStatsRegistry::Global().Flush();
+#endif
 }
 }  // namespace jit_detail
 // ORC machine code lacks Clang UBSan's function-type header before entry.
@@ -2353,6 +2523,9 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
           literals, impl_->diag_filter.literal_slots, logical)) {
     return UINT64_MAX;
   }
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_->jit) impl_->jit->RecordExecution(count);
+#endif
   return impl_->packed_selection(args.data(), literals, count, logical);
 }
 uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
@@ -2421,6 +2594,9 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                           filter_literals, logical_rows, arena)) {
     return UINT64_MAX;
   }
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_->jit) impl_->jit->RecordExecution(count);
+#endif
   return impl_->stage(outputs.data(), selection, count, filter_inputs,
                       filter_literals, logical_rows, arena);
 }
@@ -2442,6 +2618,9 @@ uint64_t JitInt64Kernels::RunFusedSumDouble(
   // Accumulate into a stack-local ExactF64Sum and merge only on full batch
   // success so SQL errors or Wide OOM on any tile leave `*dst` intact.
   ExactF64Sum local;
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_->jit) impl_->jit->RecordExecution(count);
+#endif
   const uint64_t matched = impl_->fused_sum(
       inputs, literals, count, filter_inputs, filter_literals, &local, w0);
   if (matched == UINT64_MAX) return UINT64_MAX;
@@ -8672,6 +8851,9 @@ bool JitProbe::FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
                                begin, count, out)) {
     return false;
   }
+#ifdef TINYLAMB_HAS_LLVM
+  if (count > 0 && module_->code) module_->code->RecordExecution(count);
+#endif
   CallJit(module_->batch, heads, U64(mask), keys, column, selection, U64(base),
           U64(begin), U64(count), out);
   return true;
@@ -9872,6 +10054,9 @@ size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
   const uint64_t pf_flag =
       state_bytes > TileSizingOptions::kDefaultL2PerCoreBytes ? 2ULL : 0ULL;
   const uint64_t flags = static_cast<uint64_t>(encoding) | pf_flag;
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_->jit) impl_->jit->RecordExecution(count);
+#endif
   return static_cast<size_t>(CallJit(impl_->fn, gids, U64(count), col_vals,
                                      col_nulls, state_buf, mapping, U64(offset),
                                      multiplicities, flags));

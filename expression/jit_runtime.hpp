@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -168,6 +169,10 @@ class ScopedJitCompileTierForTest {
     JitCompileTier tier) noexcept;
 [[nodiscard]] uint64_t TotalJitRemovalsForTest() noexcept;
 [[nodiscard]] uint64_t TotalJitOverlapViolationsForTest() noexcept;
+// Flushes accumulated per-kernel `jit_stats-<pid>.json` files for every
+// still-existing `TINYLAMB_JIT_DUMP_DIR` captured at compile time (also run
+// automatically at process exit). No-op when LLVM is disabled.
+void FlushJitStatsForTest() noexcept;
 
 // Keyed singleflight + bounded LRU cache; compile_fn and eviction dtors run
 // outside mu_, and ReclaimTryLock uses try_to_lock to avoid lock inversions.
@@ -405,16 +410,42 @@ class SingleflightJitCache {
 
 #ifdef TINYLAMB_HAS_LLVM
 
+// 6-stage JIT compilation breakdown in microseconds (excludes IR/object dump
+// file I/O so `TINYLAMB_JIT_DUMP_DIR` does not inflate `total`).
+struct JitCompileUs {
+  uint64_t tm{0};
+  uint64_t ir_build{0};
+  uint64_t verify{0};
+  uint64_t middle_end{0};
+  uint64_t backend{0};
+  uint64_t jitlink{0};
+  uint64_t total{0};
+};
+
+// Per-kernel telemetry entry allocated only when `TINYLAMB_JIT_DUMP_DIR` is set
+// at compile time; flushed to `<dump_dir>/jit_stats-<pid>.json`.
+struct JitKernelStatsEntry {
+  std::string dump_dir;
+  std::string tag;
+  uint64_t seq{0};
+  JitCompileTier tier{JitCompileTier::kTierB};
+  JitCompileUs compile_us{};
+  std::atomic<uint64_t> executed{0};
+  std::atomic<uint64_t> rows{0};
+};
+
 // Owns one compiled module's ResourceTracker and ProcessMemoryBudget charge.
 class CompiledModuleHandle {
  public:
   CompiledModuleHandle(llvm::orc::ResourceTrackerSP tracker,
                        std::vector<std::pair<std::string, void*>> symbols,
-                       size_t charged_bytes, bool charged_to_budget)
+                       size_t charged_bytes, bool charged_to_budget,
+                       std::shared_ptr<JitKernelStatsEntry> stats = nullptr)
       : tracker_(std::move(tracker)),
         symbols_(std::move(symbols)),
         charged_bytes_(charged_bytes),
-        charged_to_budget_(charged_to_budget) {}
+        charged_to_budget_(charged_to_budget),
+        stats_(std::move(stats)) {}
   CompiledModuleHandle(const CompiledModuleHandle&) = delete;
   CompiledModuleHandle& operator=(const CompiledModuleHandle&) = delete;
   CompiledModuleHandle(CompiledModuleHandle&&) = delete;
@@ -434,12 +465,19 @@ class CompiledModuleHandle {
     return reinterpret_cast<Fn>(LookupRaw(symbol));
   }
   [[nodiscard]] size_t ChargedBytes() const noexcept { return charged_bytes_; }
+  void RecordExecution(uint64_t row_count) const noexcept {
+    if (stats_ != nullptr) [[unlikely]] {
+      stats_->executed.fetch_add(1, std::memory_order_relaxed);
+      stats_->rows.fetch_add(row_count, std::memory_order_relaxed);
+    }
+  }
 
  private:
   llvm::orc::ResourceTrackerSP tracker_;
   std::vector<std::pair<std::string, void*>> symbols_;
   size_t charged_bytes_{0};
   bool charged_to_budget_{false};
+  std::shared_ptr<JitKernelStatsEntry> stats_;
 };
 
 // Shared host LLJIT: parallel tiered IR/MC codegen, locked link per
@@ -459,7 +497,7 @@ class SharedOrcJitEngine {
       std::unique_ptr<llvm::Module> module,
       std::unique_ptr<llvm::LLVMContext> context,
       std::string_view dump_tag = {},
-      JitCompileTier tier = JitCompileTier::kTierB);
+      JitCompileTier tier = JitCompileTier::kTierB, uint64_t ir_build_us = 0);
   void RemoveTracker(const llvm::orc::ResourceTrackerSP& tracker) noexcept;
   [[nodiscard]] uint64_t TotalCompilesForTest() const noexcept {
     return total_compiles_.load(std::memory_order_relaxed);
@@ -677,13 +715,15 @@ inline llvm::MemoryEffects HelperMemoryEffects(
 }
 
 struct IrUnit {
+  std::chrono::steady_clock::time_point build_start;
   std::unique_ptr<llvm::LLVMContext> ctx;
   std::unique_ptr<llvm::Module> mod;
   llvm::IRBuilder<> b;
   llvm::Type *i1, *i8, *i16, *i32, *i64, *i128, *ptr, *void_ty;
 
   explicit IrUnit(llvm::StringRef module_name)
-      : ctx(std::make_unique<llvm::LLVMContext>()),
+      : build_start(std::chrono::steady_clock::now()),
+        ctx(std::make_unique<llvm::LLVMContext>()),
         mod(std::make_unique<llvm::Module>(module_name, *ctx)),
         b(*ctx),
         i1(b.getInt1Ty()),
@@ -949,8 +989,12 @@ struct IrUnit {
   std::shared_ptr<const CompiledModuleHandle> Compile(
       std::string_view dump_tag = {},
       JitCompileTier tier = JitCompileTier::kTierB) {
+    const auto ir_build_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - build_start)
+            .count());
     return SharedOrcJitEngine::Global().CompileModule(
-        std::move(mod), std::move(ctx), dump_tag, tier);
+        std::move(mod), std::move(ctx), dump_tag, tier, ir_build_us);
   }
 };
 
