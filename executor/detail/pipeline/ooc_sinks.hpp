@@ -607,6 +607,10 @@ class OocGroupAggSink final : public PipelineSink {
       PipelineContext* ctx, const TileView& input, size_t active_rows,
       bool use_selection, bool always_spill, bool* handled,
       ChildBatch& children, std::span<const uint32_t> weights = {});
+  [[nodiscard]] Status TryRunUngroupedReduceStage(
+      PipelineContext* ctx, const TileView& input,
+      const LambProjectionStage::Bound* filter_bound, bool* handled,
+      size_t* matched_out);
   [[nodiscard]] Status FlushPartialTableToPartitioner();
   [[nodiscard]] Status FlushPartialTableInto(RecursivePartitioner* target);
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
@@ -658,6 +662,13 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<std::atomic<size_t>> group_agg_jit_rows_;
   bool group_agg_jit_attempted_{false};
   bool group_agg_jit_lookup_done_{false};
+  std::optional<JitInt64Kernels> reduce_stage_jit_;
+  std::vector<StageAggBinding> reduce_stage_bindings_;
+  bool reduce_stage_has_filter_{false};
+  std::shared_ptr<std::atomic<size_t>> reduce_stage_rows_;
+  bool reduce_stage_attempted_{false};
+  bool reduce_stage_lookup_done_{false};
+  std::array<K5bWindowHint, kMaxReduceStageAggs> reduce_window_hints_{};
   size_t folded_rows_{};
   uint64_t represented_rows_{}, representative_rows_{};
   uint64_t group_agg_jit_batches_{0};

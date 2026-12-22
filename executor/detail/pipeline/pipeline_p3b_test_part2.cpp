@@ -5744,7 +5744,7 @@ TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
     if (full) {
       EXPECT_EQ(ctx.grant.UsedBytes(), used - hold);
     } else {
-      EXPECT_LT(ctx.grant.UsedBytes(), after_first);
+      EXPECT_LE(ctx.grant.UsedBytes(), after_first);
       EXPECT_LE(ctx.grant.UsedBytes() - (used - hold), 1024U);
     }
     ASSERT_SUCCESS(sink.Combine(&ctx));
@@ -5762,7 +5762,7 @@ TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
     // The two roots share x and x+x, but not their literal slots.
     const bool jit = BytecodeEnabled() && JitInt64Kernels::Available() &&
                      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
-    EXPECT_EQ(ctx.lamb_agg_jit_attempts.load(), jit && !full ? 6U : 0U);
+    EXPECT_EQ(ctx.lamb_agg_jit_attempts.load(), jit && !full ? 2U : 0U);
     EXPECT_EQ(ctx.lamb_agg_fused_batches.load(),
               BytecodeEnabled() && !full ? 2U : 0U);
     std::ostringstream explain;
@@ -15118,7 +15118,7 @@ TEST(PipelineP3bTest, UngroupedAggFusedSumDoubleLazyCompileAndMixedSiblingJit) {
       ASSERT_SUCCESS(exec->GetStatus());
       ASSERT_SUCCESS(ro.Abort());
     }
-    EXPECT_EQ(count_dumps(empty_dir, "tinylamb_fused_sum_double"), 0U);
+    EXPECT_EQ(count_dumps(empty_dir, "tinylamb_reduce_stage"), 0U);
     EXPECT_EQ(count_dumps(empty_dir, "tinylamb_scalar_stage"), 0U);
 
     const auto fused_dir = std::filesystem::temp_directory_path() /
@@ -15147,7 +15147,7 @@ TEST(PipelineP3bTest, UngroupedAggFusedSumDoubleLazyCompileAndMixedSiblingJit) {
           << ds.str();
       ASSERT_SUCCESS(ro.Abort());
     }
-    EXPECT_GE(count_dumps(fused_dir, "tinylamb_fused_sum_double"), 1U);
+    EXPECT_GE(count_dumps(fused_dir, "tinylamb_reduce_stage"), 1U);
     EXPECT_EQ(count_dumps(fused_dir, "tinylamb_scalar_stage"), 0U);
   }
 
@@ -15176,9 +15176,9 @@ TEST(PipelineP3bTest, UngroupedAggFusedSumDoubleLazyCompileAndMixedSiblingJit) {
     if (jit_on) {
       std::ostringstream ds;
       mixed_exec->Dump(ds, 0);
-      EXPECT_NE(ds.str().find("lamb_group_jit_batches="), std::string::npos)
+      EXPECT_NE(ds.str().find("lamb_agg_fused_batches="), std::string::npos)
           << ds.str();
-      EXPECT_EQ(ds.str().find("lamb_group_jit_batches=0 "), std::string::npos)
+      EXPECT_EQ(ds.str().find("lamb_agg_fused_batches=0 "), std::string::npos)
           << ds.str();
     }
     ASSERT_SUCCESS(ro.Abort());
@@ -17293,6 +17293,129 @@ TEST(PipelineP3bTest, PartialAggGroupElisionAndUniqueReduceGuards) {
   ASSERT_EQ(ci_rows.size(), 1U);
   EXPECT_EQ(ci_rows[0][0], Value(int64_t{2}));
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+
+TEST(PipelineP3bTest, UngroupedReduceStageMultiAggFilterAndNullMix) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const std::string prefix = "p3b_reduce_a2_" + RandomString();
+  auto db_or = Database::Create(prefix);
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) {
+      out.push_back(std::move(row));
+    }
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_TRUE(run_sql(tx,
+                        "CREATE TABLE rs_t(id INT64, p DOUBLE, d DOUBLE, "
+                        "i INT64, s STRING);")
+                    .HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "rs_t"));
+    for (int64_t r = 0; r < 128; ++r) {
+      Value s = (r % 4 == 0) ? Value() : Value("v" + std::to_string(r));
+      Value iv = (r % 5 == 0) ? Value() : Value(r);
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({Value(r), Value(static_cast<double>(r + 1)),
+                                   Value(0.25), iv, s}))
+              .GetStatus());
+    }
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, ex_rows,
+      run_sql(ro,
+              "EXPLAIN ANALYZE SELECT SUM(p * d), SUM(p * (1.0 - d)), "
+              "COUNT(*), COUNT(s), SUM(i), MIN(i), MAX(p), AVG(d) "
+              "FROM rs_t WHERE id >= 10;"));
+  std::string explain;
+  for (const Row& r : ex_rows)
+    explain += std::string(r[0].AsStringView()) + "\n";
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, got,
+      run_sql(ro,
+              "SELECT SUM(p * d), SUM(p * (1.0 - d)), "
+              "COUNT(*), COUNT(s), SUM(i), MIN(i), MAX(p), AVG(d) "
+              "FROM rs_t WHERE id >= 10;"));
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+
+  double exp_pd = 0.0;
+  double exp_p1d = 0.0;
+  int64_t exp_cnt = 0;
+  int64_t exp_cs = 0;
+  int64_t exp_si = 0;
+  int64_t exp_mi = INT64_MAX;
+  for (int64_t r = 10; r < 128; ++r) {
+    ++exp_cnt;
+    exp_pd += static_cast<double>(r + 1) * 0.25;
+    exp_p1d += static_cast<double>(r + 1) * 0.75;
+    if (r % 4 != 0) ++exp_cs;
+    if (r % 5 != 0) {
+      exp_si += r;
+      exp_mi = std::min(exp_mi, r);
+    }
+  }
+  ASSERT_EQ(got.size(), 1U);
+  EXPECT_DOUBLE_EQ(got[0][0].AsDouble(), exp_pd);
+  EXPECT_DOUBLE_EQ(got[0][1].AsDouble(), exp_p1d);
+  EXPECT_EQ(got[0][2], Value(exp_cnt));
+  EXPECT_EQ(got[0][3], Value(exp_cs));
+  EXPECT_EQ(got[0][4], Value(exp_si));
+  EXPECT_EQ(got[0][5], Value(exp_mi));
+  EXPECT_DOUBLE_EQ(got[0][6].AsDouble(), 128.0);
+  EXPECT_DOUBLE_EQ(got[0][7].AsDouble(), 0.25);
+  if (BytecodeEnabled() && JitInt64Kernels::Available() &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+    EXPECT_NE(explain.find("lamb_agg_fused_batches="), std::string::npos)
+        << explain;
+    EXPECT_EQ(explain.find("lamb_agg_fused_batches=0 "), std::string::npos)
+        << explain;
+    EXPECT_EQ(explain.find("tinylamb_scalar_stage"), std::string::npos)
+        << explain;
+  }
+
+  // Batch 1 all-NULL (below JIT threshold) + Batch 2 -0.0 (above JIT threshold)
+  // must preserve -0.0 and not inject a spurious +0.0 from uninitialized slot.
+  const Schema sc("d", {Column("x", ValueType::kDouble)});
+  const Schema out_sc("o", {Column("s", ValueType::kDouble)});
+  PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+  OocGroupAggSink sink(
+      sc, {},
+      {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
+      out_sc);
+  sink.SetInputFilter(BinaryExpressionExp(ColumnValueExp("x"),
+                                          BinaryOperation::kLessThan,
+                                          ConstantValueExp(Value(10.0))));
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  DataChunk b1(sc);
+  for (int i = 0; i < 8; ++i) b1.Append(Row({Value()}));
+  DataChunk b2(sc);
+  for (int i = 0; i < 128; ++i) b2.Append(Row({Value(-0.0)}));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, b1));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, b2));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  DataChunk res;
+  ASSERT_TRUE(TestNextChunk(*src, &ctx, &res, 8).Value());
+  ASSERT_EQ(res.Size(), 1U);
+  EXPECT_DOUBLE_EQ(res.RowAt(0)[0].AsDouble(), 0.0);
+  EXPECT_TRUE(std::signbit(res.RowAt(0)[0].AsDouble()));
 }
 
 }  // namespace

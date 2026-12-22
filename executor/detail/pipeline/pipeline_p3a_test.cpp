@@ -6418,7 +6418,7 @@ TEST(PipelineP3aTest, UngroupedIntAggRunsSingleGroupKernel) {
   EXPECT_EQ(row[4].AsInt64(), 25);
   if (JitInt64Kernels::Available() &&
       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-    EXPECT_GT(ctx.lamb_group_jit_batches.load(), 0U);
+    EXPECT_GT(ctx.lamb_agg_fused_batches.load(), 0U);
   }
 }
 

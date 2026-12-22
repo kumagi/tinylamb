@@ -77,6 +77,9 @@ class BatchExpression {
   [[nodiscard]] bool UsesStage() const {
     return std::holds_alternative<LambProjectionStage::Bound>(code_);
   }
+  [[nodiscard]] const LambProjectionStage::Bound* Stage() const noexcept {
+    return std::get_if<LambProjectionStage::Bound>(&code_);
+  }
   [[nodiscard]] bool Empty() const {
     return std::holds_alternative<std::monostate>(code_);
   }
