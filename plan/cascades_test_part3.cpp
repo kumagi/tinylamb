@@ -3302,7 +3302,7 @@ TEST(CascadesTest, DeriveLogicalPropertiesPropagatesSortTopNWindowEmptyAndEc) {
                                  .children = {scan}}));
 
   EXPECT_TRUE(memo.Get(proj).logical_properties.AreEqual("a", "b"));
-  EXPECT_TRUE(memo.Get(sort_g).logical_properties.HasKey("p"));
+  EXPECT_TRUE(memo.Get(sort_g).logical_properties.IsUniqueOn({"p"}));
   EXPECT_TRUE(memo.Get(sort_g).logical_properties.AreEqual("a", "b"));
   EXPECT_TRUE(memo.Get(topn_g).logical_properties.max_1_row);
   EXPECT_TRUE(memo.Get(empty_g).logical_properties.max_1_row);

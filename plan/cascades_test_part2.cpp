@@ -3261,10 +3261,20 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
       EXPECT_TRUE(std::ranges::is_sorted(fd.determinant_ids));
       EXPECT_TRUE(std::ranges::is_sorted(fd.dependent_ids));
     }
-    const auto ver_before = m.Get(ga).logical_properties.version;
+    const GroupId gdep = m.EnsureDerivedGroup({"t"}, "fd_eq_dep");
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             gdep, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                     .children = {ga},
+                                     .predicate = EqExp("t.a", Value(1))})
+            .HasValue());
+    m.EnsureLogicalProperties(gdep);
+    ASSERT_FALSE(m.Get(gdep).logical_properties_stale);
+    const LogicalProperties props_before = m.Get(ga).logical_properties;
     m.Get(ga).logical_properties_stale = true;
     m.EnsureLogicalProperties(ga);
-    EXPECT_EQ(m.Get(ga).logical_properties.version, ver_before);
+    EXPECT_EQ(m.Get(ga).logical_properties, props_before);
+    EXPECT_FALSE(m.Get(gdep).logical_properties_stale);
   }
 
   // 10. Explore / join_enumerated_ canonicalize merged-away GroupIds.

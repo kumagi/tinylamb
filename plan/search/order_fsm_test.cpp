@@ -1,7 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "plan/search/order_fsm.hpp"
 
-#include <unordered_set>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -31,7 +30,7 @@ TEST(OrderFsmTest, DirectionMatchesUsesDefaultNullsFirstAndNotNullRelaxation) {
   ColumnOrderingEquivalenceSet fsm;
   EXPECT_FALSE(fsm.Satisfies({asc_nulls_last}, {asc_default}));
   EXPECT_TRUE(fsm.Satisfies({asc_nulls_last}, {asc_default},
-                            std::unordered_set<plan_ir::ColumnId>{kA}));
+                            plan_ir::IdBitSet::Single(kA.value)));
 
   // Binary order ("A" < "Z" < "a") must not satisfy und:ci order ("A" < "a" <
   // "Z").

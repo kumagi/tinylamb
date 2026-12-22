@@ -87,10 +87,10 @@ struct LogicalTree {
 [[nodiscard]] StatusOr<cascades::GroupId> ImportLogicalTreeIntoMemo(
     const LogicalTree& tree, cascades::Memo& memo);
 
-// Computes LogicalProperties for every node in `root` using the single
-// canonical Memo::DeriveLogicalProperties implementation on a scratch Memo
-// seeded with `ctx_memo`'s table schemas and unique keys. Returns an empty map
-// (fail-closed) if the subtree cannot be represented (e.g. >= 64 relations).
+// Computes LogicalProperties for every node in `root` via iterative post-order
+// DFS calling the shared cascades::DeriveNodeLogicalProperties against
+// `ctx_memo`'s table schemas, unique keys, and ColumnRegistry (no scratch
+// Memo). Returns an empty map (fail-closed) if any child pointer is null.
 [[nodiscard]] std::unordered_map<const LogicalNode*,
                                  cascades::LogicalProperties>
 ComputeLogicalTreeProperties(const LogicalNode& root,

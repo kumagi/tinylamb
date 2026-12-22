@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <set>
 #include <utility>
 
 #include "plan/cascades_rules_internal.hpp"
@@ -228,17 +227,6 @@ void CountScanRelations(const LogicalNode& node,
   }
 }
 
-void CollectAllRelations(const LogicalNode& node, std::set<std::string>* out) {
-  for (const std::string& r : node.relations) {
-    out->insert(r);
-  }
-  for (const auto& kid : node.kids) {
-    if (kid != nullptr) {
-      CollectAllRelations(*kid, out);
-    }
-  }
-}
-
 GId AllocFreshDerivedGroup(cascades::Memo& memo,
                            const std::vector<std::string>& rels,
                            const std::string& hint,
@@ -455,37 +443,36 @@ StatusOr<cascades::GroupId> ImportLogicalTreeIntoMemo(const LogicalTree& tree,
 std::unordered_map<const LogicalNode*, cascades::LogicalProperties>
 ComputeLogicalTreeProperties(const LogicalNode& root,
                              const cascades::Memo& ctx_memo) {
-  std::set<std::string> rels;
-  CollectAllRelations(root, &rels);
-  cascades::Memo scratch;
-  for (const std::string& r : rels) {
-    if (!scratch.RegisterAuxRelation(r)) {
-      return {};
-    }
-  }
-  scratch.SetTableSchemas(ctx_memo.GetTableSchemas());
-  if (!ctx_memo.GetTableUniqueKeys().empty()) {
-    scratch.SetTableUniqueKeys(ctx_memo.GetTableUniqueKeys());
-  }
-  if (!ctx_memo.GetTableForeignKeys().empty()) {
-    scratch.SetTableForeignKeys(ctx_memo.GetTableForeignKeys());
-  }
-  std::unordered_map<const LogicalNode*, GId> node_to_gid;
-  const std::unordered_map<std::string, size_t> empty_counts;
-  size_t seq = 0;
-  bool is_base = false;
-  auto res =
-      ImportNode(root, scratch, empty_counts,
-                 /*allow_strengthen_base_scans=*/false,
-                 /*reuse_base_groups=*/false, &seq, &is_base, &node_to_gid);
-  if (!res.HasValue()) {
-    return {};
-  }
   std::unordered_map<const LogicalNode*, cascades::LogicalProperties> out;
-  out.reserve(node_to_gid.size());
-  for (const auto& [node, gid] : node_to_gid) {
-    scratch.EnsureLogicalProperties(gid);
-    out.emplace(node, scratch.Get(gid).logical_properties);
+  std::vector<std::pair<const LogicalNode*, bool>> stack{{&root, false}};
+  std::vector<cascades::LogicalChildView> child_views;
+  while (!stack.empty()) {
+    const auto [node, expanded] = stack.back();
+    if (!expanded) {
+      stack.back().second = true;
+      for (size_t i = node->kids.size(); i > 0; --i) {
+        const LogicalNode* kid = node->kids[i - 1].get();
+        if (kid == nullptr) {
+          return {};
+        }
+        stack.emplace_back(kid, false);
+      }
+      continue;
+    }
+    stack.pop_back();
+    child_views.clear();
+    child_views.reserve(node->kids.size());
+    for (const auto& kid : node->kids) {
+      const auto it = out.find(kid.get());
+      if (it == out.end()) {
+        return {};
+      }
+      child_views.push_back(cascades::LogicalChildView{
+          .props = &it->second, .relations = &kid->relations});
+    }
+    cascades::LogicalProperties props = cascades::DeriveNodeLogicalProperties(
+        ctx_memo, node->relations, node->scan_filter, node->expr, child_views);
+    out.emplace(node, std::move(props));
   }
   return out;
 }

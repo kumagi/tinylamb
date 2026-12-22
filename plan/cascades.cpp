@@ -3543,11 +3543,14 @@ bool ColumnIsSingleUnique(const Memo& m, const Col& col) {
         meta->IsNotNull()))) {
     return true;
   }
-  const auto& uks = m.GetTableUniqueKeys();
-  if (const auto it = uks.find(col.schema); it != uks.end()) {
-    for (const auto& key_cols : it->second) {
-      if (key_cols.size() == 1 && key_cols.front() == col.name) {
-        return true;
+  if ((meta == nullptr && m.GetTableSchemas().empty()) ||
+      (meta != nullptr && meta->IsNotNull())) {
+    const auto& uks = m.GetTableUniqueKeys();
+    if (const auto it = uks.find(col.schema); it != uks.end()) {
+      for (const auto& key_cols : it->second) {
+        if (key_cols.size() == 1 && key_cols.front() == col.name) {
+          return true;
+        }
       }
     }
   }

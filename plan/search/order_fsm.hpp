@@ -3,6 +3,7 @@
 #define TINYLAMB_PLAN_SEARCH_ORDER_FSM_HPP
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <functional>
 #include <optional>
@@ -140,16 +141,12 @@ class BasicOrderingEquivalenceSet {
     return FindKey(Key{a, c}).col == FindKey(Key{b, c}).col;
   }
 
-  [[nodiscard]] bool Satisfies(const std::vector<KeySpec>& provided,
-                               const std::vector<KeySpec>& required) const {
-    static const std::unordered_set<ColT> kEmpty;
-    return Satisfies(provided, required, kEmpty);
-  }
-
   [[nodiscard]] bool Satisfies(
       const std::vector<KeySpec>& provided,
       const std::vector<KeySpec>& required,
-      const std::unordered_set<ColT>& not_null_cols) const {
+      const plan_ir::IdBitSet& not_null_cols = {}) const
+    requires std::same_as<ColT, plan_ir::ColumnId>
+  {
     std::unordered_set<Key, KeyHash> determined;
     auto mark_determined = [&](const ColT& col, Collation c) -> bool {
       const bool added = determined.insert(FindKey(Key{col, c})).second;
@@ -204,8 +201,9 @@ class BasicOrderingEquivalenceSet {
         return false;
       }
       const KeySpec& prov = provided[pi];
-      const bool not_null = not_null_cols.contains(prov.column) ||
-                            not_null_cols.contains(req.column);
+      const bool not_null =
+          (prov.column.Valid() && not_null_cols.Test(prov.column.value)) ||
+          (req.column.Valid() && not_null_cols.Test(req.column.value));
       if (FindKey(Key{prov.column, rc}).col !=
               FindKey(Key{req.column, rc}).col ||
           !prov.DirectionMatches(req, not_null)) {

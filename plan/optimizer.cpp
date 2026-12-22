@@ -4037,11 +4037,13 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     } else if (col.GetConstraint().IsUnique() && col.IsNotNull()) {
       return true;
     }
-    const auto& uks = memo.GetTableUniqueKeys();
-    if (const auto uit = uks.find(rel); uit != uks.end()) {
-      for (const auto& kc : uit->second) {
-        if (kc.size() == 1 && IdentifierEquals(kc[0], col.Name().name)) {
-          return true;
+    if (col.IsNotNull()) {
+      const auto& uks = memo.GetTableUniqueKeys();
+      if (const auto uit = uks.find(rel); uit != uks.end()) {
+        for (const auto& kc : uit->second) {
+          if (kc.size() == 1 && IdentifierEquals(kc[0], col.Name().name)) {
+            return true;
+          }
         }
       }
     }
@@ -5593,15 +5595,15 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         continue;
       }
       std::vector<Str> cols;
-      bool all_not_null = !idx.sc_.key_.empty();
+      bool all_valid = !idx.sc_.key_.empty();
       for (slot_t s : idx.sc_.key_) {
-        if (s >= tsc.ColumnCount() || !tsc.GetColumn(s).IsNotNull()) {
-          all_not_null = false;
+        if (s >= tsc.ColumnCount()) {
+          all_valid = false;
           break;
         }
         cols.push_back(tsc.GetColumn(s).Name().name);
       }
-      if (all_not_null && !cols.empty()) {
+      if (all_valid && !cols.empty()) {
         ukeys.push_back(std::move(cols));
       }
     }

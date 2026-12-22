@@ -189,27 +189,25 @@ struct LogicalProperties {
   // equality joins (e.g. a.k = b.k, NOT IS NOT DISTINCT FROM).
   std::vector<std::unordered_set<std::string>> nullable_candidate_keys{};
   std::unordered_set<std::string> not_null_columns{};
-  std::unordered_set<plan_ir::ColumnId> not_null_column_ids{};
+  plan_ir::IdBitSet not_null_column_ids{};
   std::vector<std::unordered_set<std::string>> equivalence_classes{};
   std::vector<TypedEquivalenceClass> typed_equivalence_classes{};
   std::vector<FunctionalDependency> functional_dependencies{};
   std::unordered_set<std::string> constant_columns{};
-  std::unordered_set<plan_ir::ColumnId> constant_column_ids{};
+  plan_ir::IdBitSet constant_column_ids{};
   // Canonical typed/collated/bit-exact constant key per constant column
   // (avoids NaN != NaN / -0.0 == +0.0 instability in operator==).
   std::unordered_map<std::string, std::string> constant_value_keys{};
-  std::unordered_set<plan_ir::ColumnId> free_variables{};
+  plan_ir::IdBitSet free_variables{};
   bool max_1_row{false};
   bool min_1_row{false};
   bool is_empty{false};
   bool single_relation{false};  // Bare names match only when single_relation.
-  uint64_t version{0};
 
   [[nodiscard]] bool IsUniqueOn(
       const std::unordered_set<std::string>& columns) const;
   [[nodiscard]] bool IsUniqueOn(const std::unordered_set<std::string>& columns,
                                 bool null_rejecting) const;
-  [[nodiscard]] bool HasKey(const std::string& column) const;
   [[nodiscard]] bool IsNotNull(const std::string& column) const;
   [[nodiscard]] bool IsConstant(const std::string& column) const;
   [[nodiscard]] bool AreEqual(const std::string& col_a,
@@ -1228,6 +1226,20 @@ void EmitJoinTreeForTest(
     const std::shared_ptr<join_order::RelDpJoinNode>& root_node,
     const std::vector<join_order::CdcEdge>* cdc_edges = nullptr,
     const std::vector<Expression>* cdc_preds = nullptr);
+
+struct LogicalChildView {
+  const LogicalProperties* props{nullptr};
+  const std::vector<std::string>* relations{nullptr};
+};
+
+// Derives LogicalProperties for a single logical expression (plus optional
+// group/scan-level `filter`) from already-derived child views using
+// `ctx_memo`'s schemas, unique keys, and ColumnRegistry without allocating a
+// scratch Memo.
+[[nodiscard]] LogicalProperties DeriveNodeLogicalProperties(
+    const Memo& ctx_memo, const std::vector<std::string>& relations,
+    const Expression& filter, const LogicalExpression& expr,
+    const std::vector<LogicalChildView>& children);
 
 bool IsStrictOnRelations(const Expression& expr,
                          const std::vector<std::string>& relations);
