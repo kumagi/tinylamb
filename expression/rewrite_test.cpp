@@ -5348,7 +5348,8 @@ TEST(ExpressionRewriteTest, RewriteContextPolarityTracking) {
                  RewriteContext::kPredicate);
   EXPECT_EQ(and_rhs->AsBinaryExpression().Right()->Type(), TypeTag::kUnaryExp);
 
-  // NOT, IS NULL, IS TRUE, XOR, comparison, and CASE THEN/ELSE reset to kValue.
+  // NOT, IS NULL, IS FALSE, XOR, comparison, and CASE THEN/ELSE reset to
+  // kValue; IS TRUE preserves kPredicate (observes only TRUE vs {FALSE, NULL}).
   const Expression not_like =
       rw.Rewrite(UnaryExpressionExp(like_all, UnaryOperation::kNot),
                  RewriteContext::kPredicate);
@@ -5366,7 +5367,16 @@ TEST(ExpressionRewriteTest, RewriteContextPolarityTracking) {
   const Expression is_true =
       rw.Rewrite(UnaryExpressionExp(like_all, UnaryOperation::kIsTrue),
                  RewriteContext::kPredicate);
-  EXPECT_EQ(is_true->AsUnaryExpression().Child()->Type(), TypeTag::kBinaryExp);
+  ASSERT_EQ(is_true->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(is_true->AsUnaryExpression().Child()->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(is_true->TryEvaluate(null_zero, schema).Value(), Value(false));
+
+  const Expression is_false =
+      rw.Rewrite(UnaryExpressionExp(like_all, UnaryOperation::kIsFalse),
+                 RewriteContext::kPredicate);
+  ASSERT_EQ(is_false->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(is_false->AsUnaryExpression().Child()->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(is_false->TryEvaluate(null_zero, schema).Value(), Value(false));
 
   const Expression xor_expr =
       rw.Rewrite(BinaryExpressionExp(like_all, BinaryOperation::kXor, b_eq_1),
@@ -6225,7 +6235,7 @@ TEST(ExpressionRewriteTest, DateArithExtractAndTruncSargable) {
   EXPECT_EQ(rw.Rewrite(ts_2arg, RewriteContext::kPredicate)->ToString(),
             ts_2arg->ToString());
 
-  // DATE_ADD/DATE_SUB: unbounded refused, MONTH refused, 0 DAY & bounded ok.
+  // DATE_ADD/DATE_SUB: unbounded refused, 0 DAY & bounded DAY/MONTH ok.
   const Expression da_unb = BinaryExpressionExp(
       FunctionCallExp("date_add", {d, IntervalExpressionExp(7, "day")}),
       BO::kEquals, ConstantValueExp(Value::Date("2024-03-15")));
@@ -6250,15 +6260,20 @@ TEST(ExpressionRewriteTest, DateArithExtractAndTruncSargable) {
       da_bnd_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
       Value::Date("2024-03-08"));
 
+  // No date adds 1 clamped month to yield 2024-03-31 (Feb ends on 2024-02-29),
+  // so the bounded predicate folds to FALSE; unbounded MONTH stays refused.
+  const Expression da_mon_unb = BinaryExpressionExp(
+      FunctionCallExp("date_add", {d, IntervalExpressionExp(1, "month")}),
+      BO::kEquals, ConstantValueExp(Value::Date("2024-03-31")));
   const Expression da_mon = BinaryExpressionExp(
       BinaryExpressionExp(d, BO::kLessThanEquals,
                           ConstantValueExp(Value::Date("2025-01-01"))),
-      BO::kAnd,
-      BinaryExpressionExp(
-          FunctionCallExp("date_add", {d, IntervalExpressionExp(1, "month")}),
-          BO::kEquals, ConstantValueExp(Value::Date("2024-03-31"))));
-  EXPECT_EQ(rw.Rewrite(da_mon, RewriteContext::kPredicate)->ToString(),
-            da_mon->ToString());
+      BO::kAnd, da_mon_unb);
+  const Expression da_mon_rw = rw.Rewrite(da_mon, RewriteContext::kPredicate);
+  EXPECT_EQ(rw.Rewrite(da_mon_unb, RewriteContext::kPredicate)->ToString(),
+            da_mon_unb->ToString());
+  ASSERT_EQ(da_mon_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_FALSE(da_mon_rw->AsConstantValue().GetValue().Truthy());
 
   const std::vector<Row> rows = {
       Row({Value(), Value(), Value()}),
@@ -6299,6 +6314,7 @@ TEST(ExpressionRewriteTest, DateArithExtractAndTruncSargable) {
   ExpectPredParity(tr_nb_ne, rw.Rewrite(tr_nb_ne, RewriteContext::kPredicate),
                    schema, rows);
   ExpectPredParity(da_bnd, da_bnd_rw, schema, rows);
+  ExpectPredParity(da_mon, da_mon_rw, schema, rows);
 }
 
 TEST(ExpressionRewriteTest, LikeRegexPrefixEnvelopeAndStringCaseSimplify) {
@@ -6718,9 +6734,9 @@ TEST(ExpressionRewriteTest, OrVarcharInEnvelopeConvergesWithPruneIn) {
   ExpectPredParity(or_expr, out, schema, rows);
   ExpectPredParity(with_ne, with_ne_rw, schema, rows);
 
-  // Confirm Default() rule-set counts (64 total) and zero untyped Any() roots.
+  // Confirm Default() rule-set counts (66 total) and zero untyped Any() roots.
   const ExpressionRuleSet& def = ExpressionRuleSet::Default();
-  EXPECT_EQ(def.Rules().size(), 64U);
+  EXPECT_EQ(def.Rules().size(), 66U);
   EXPECT_FALSE(def.Contains("is_null_of_null_check"));
   EXPECT_FALSE(def.Contains("is_not_null_of_null_check"));
   for (const ExpressionRule& r : def.Rules()) {

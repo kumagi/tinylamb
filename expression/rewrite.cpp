@@ -1927,7 +1927,27 @@ E R_SimpIn(const E& e) {
       const auto nsc = [](const E& op) {
         return IsConst(op) && CVal(op).type != VT::kVarChar;
       };
-      if (nsc(in.child_) || nsc(items.front())) {
+      const auto compatible_str_singleton = [](const E& c_exp,
+                                               const E& o_exp) -> bool {
+        if (!IsConst(c_exp) || HasParam(c_exp) || HasParam(o_exp) ||
+            CVal(c_exp).IsNull() || CVal(c_exp).type != VT::kVarChar ||
+            CVal(c_exp).IsJson()) {
+          return false;
+        }
+        const Schema* s = NEmpS();
+        if (s == nullptr) {
+          return false;
+        }
+        const OSB os = ResolveSBType(o_exp, *s);
+        if (!os || os->type != VT::kVarChar || os->is_json) {
+          return false;
+        }
+        const Collation lc = CollationOf(CVal(c_exp));
+        return lc == Collation::kNone && !CVal(c_exp).IsCaseInsensitive();
+      };
+      if (nsc(in.child_) || nsc(items.front()) ||
+          compatible_str_singleton(items.front(), in.child_) ||
+          compatible_str_singleton(in.child_, items.front())) {
         return Bin(in.child_, BO::kEquals, items.front());
       }
     }
@@ -2120,11 +2140,43 @@ E LikeToCmp(const E& l, const E& pat_exp, BO target_op) {
     return {};
   }
   const Value& p = CVal(pat_exp);
-  return (!p.IsNull() && p.type == VT::kVarChar && !p.IsJson() &&
-          !HasLikeWildcard(p.value.varchar_value) &&
-          !HasLikeEscape(p.value.varchar_value))
-             ? Bin(l, target_op, pat_exp)
-             : E{};
+  if (p.IsNull() || p.type != VT::kVarChar || p.IsJson()) {
+    return {};
+  }
+  const SV sv = p.value.varchar_value;
+  if (!HasLikeEscape(sv)) {
+    return !HasLikeWildcard(sv) ? Bin(l, target_op, pat_exp) : E{};
+  }
+  if (HasTrailingUnescapedBackslash(sv)) {
+    return {};
+  }
+  const Schema* s = NEmpS();
+  if (s == nullptr) {
+    return {};
+  }
+  const OSB ls = ResolveSBType(l, *s);
+  const Collation pc = CollationOf(p);
+  if (!ls || ls->type != VT::kVarChar || ls->is_json ||
+      (ls->collation != Collation::kNone && pc != Collation::kNone &&
+       ls->collation != pc)) {
+    return {};
+  }
+  std::string unescaped;
+  unescaped.reserve(sv.size());
+  for (size_t i = 0; i < sv.size(); ++i) {
+    if (sv[i] == '\\') {
+      unescaped.push_back(sv[++i]);
+    } else if (sv[i] == '%' || sv[i] == '_') {
+      return {};
+    } else {
+      unescaped.push_back(sv[i]);
+    }
+  }
+  Value lit_v(std::move(unescaped));
+  if (pc != Collation::kNone) {
+    lit_v = ApplyCollation(lit_v, pc);
+  }
+  return Bin(l, target_op, Lit(std::move(lit_v)));
 }
 E R_NotInNull(const EB& b) {
   const auto& in = AsIn(b.at("in"));
@@ -3232,6 +3284,45 @@ std::optional<TruncBucket> ComputeTruncBucket(const FunctionCallExpression& fn,
   }
   const std::string name = AsciiToLower(fn.FuncName());
   const auto& args = fn.Args();
+  if (name == "date" && (args.size() == 1 || args.size() == 2) && args[0] &&
+      lit.type == VT::kDate) {
+    const int64_t days = lit.DateDays();
+    if (days < kDateMinDays || days > kDateMaxDays) {
+      return std::nullopt;
+    }
+    const auto dt = ResolveSBType(args[0], schema);
+    if (!dt) {
+      return std::nullopt;
+    }
+    if (args.size() == 1 && dt->type == VT::kDate) {
+      return TruncBucket{args[0], lit, lit, true, true};
+    }
+    if (days >= kDateMaxDays) {
+      return std::nullopt;
+    }
+    if (args.size() == 1 && dt->type == VT::kDatetime) {
+      const SOV lo_v = Value::TryDatetime(days * kSecondsPerDay, 0);
+      const SOV hi_v = Value::TryDatetime((days + 1) * kSecondsPerDay, 0);
+      if (lo_v.HasValue() && hi_v.HasValue()) {
+        return TruncBucket{args[0], lo_v.Value(), hi_v.Value(), true, false};
+      }
+      return std::nullopt;
+    }
+    if (args.size() == 2 && dt->type == VT::kTimestamp && IsConst(args[1]) &&
+        !CVal(args[1]).IsNull() && CVal(args[1]).type == VT::kVarChar) {
+      // Match timestamp_trunc's exact UTC check; 1-arg DATE(ts) depends on
+      // mutable thread-local default timezone and must not be folded here.
+      const SV tz = CVal(args[1]).value.varchar_value;
+      if (tz == "UTC" || tz == "utc") {
+        const SOV lo_v = Value::TryTimestamp(days * kSecondsPerDay, 0);
+        const SOV hi_v = Value::TryTimestamp((days + 1) * kSecondsPerDay, 0);
+        if (lo_v.HasValue() && hi_v.HasValue()) {
+          return TruncBucket{args[0], lo_v.Value(), hi_v.Value(), true, false};
+        }
+      }
+    }
+    return std::nullopt;
+  }
   VT expect = VT::kNull;
   if (name == "date_trunc" && args.size() == 2) {
     expect = VT::kDate;
@@ -4318,39 +4409,185 @@ E R_CastInverseSargable(const E& expr) {
   return {};
 }
 
-std::optional<int64_t> ExtractDateAddDeltaDays(
-    const FunctionCallExpression& fn) {
-  const std::string low = AsciiToLower(fn.FuncName());
-  if ((low != "date_add" && low != "date_sub") || fn.Args().size() != 2 ||
-      !fn.Args()[0] || !HasType(fn.Args()[1], TT::kIntervalExp)) {
-    return std::nullopt;
+E EmitDateRangePred(const E& d, I64Range r, bool allow_null_collapse) {
+  if (r.empty) {
+    return allow_null_collapse ? Lit(Value(false)) : E{};
   }
-  const auto& iv = fn.Args()[1]->AsIntervalExpression();
-  if (!iv.RawAmount().empty()) {
-    return std::nullopt;
+  if (r.lo <= kDateMinDays && r.hi >= kDateMaxDays) {
+    return allow_null_collapse ? EmitNotNullOrTrue(d) : E{};
   }
-  const std::string unit = AsciiToUpper(iv.Unit());
-  I128 scale = 0;
-  if (unit == "DAY" || unit == "DAYS") {
-    scale = 1;
-  } else if (unit == "WEEK" || unit == "WEEKS") {
-    scale = 7;
-  } else {
-    return std::nullopt;
+  if (r.lo == r.hi) {
+    return Bin(d, BO::kEquals, Lit(Value::DateFromDays(r.lo)));
   }
-  I128 amt = iv.Amount();
-  if (low == "date_sub") {
-    if (iv.Amount() == kI64Min) {
+  if (r.lo <= kDateMinDays) {
+    return Bin(d, BO::kLessThanEquals, Lit(Value::DateFromDays(r.hi)));
+  }
+  if (r.hi >= kDateMaxDays) {
+    return Bin(d, BO::kGreaterThanEquals, Lit(Value::DateFromDays(r.lo)));
+  }
+  return Bin(Bin(d, BO::kGreaterThanEquals, Lit(Value::DateFromDays(r.lo))),
+             BO::kAnd,
+             Bin(d, BO::kLessThanEquals, Lit(Value::DateFromDays(r.hi))));
+}
+
+E EmitDateRangeMinus(const E& d, I64Range dom, I64Range excl,
+                     bool allow_null_collapse) {
+  const I64Range eq = IntersectI64(dom, excl);
+  if (eq.empty) {
+    return EmitDateRangePred(d, dom, allow_null_collapse);
+  }
+  const bool has_left = eq.lo > dom.lo;
+  const bool has_right = eq.hi < dom.hi;
+  if (!has_left && !has_right) {
+    return allow_null_collapse ? Lit(Value(false)) : E{};
+  }
+  if (has_left && !has_right) {
+    return EmitDateRangePred(d, {dom.lo, eq.lo - 1, false},
+                             allow_null_collapse);
+  }
+  if (!has_left && has_right) {
+    return EmitDateRangePred(d, {eq.hi + 1, dom.hi, false},
+                             allow_null_collapse);
+  }
+  if (eq.lo == eq.hi) {
+    E neq = Bin(d, BO::kNotEquals, Lit(Value::DateFromDays(eq.lo)));
+    if (dom.lo <= kDateMinDays && dom.hi >= kDateMaxDays) {
+      return neq;
+    }
+    E dp = EmitDateRangePred(d, dom, allow_null_collapse);
+    return dp ? Bin(std::move(dp), BO::kAnd, std::move(neq)) : E{};
+  }
+  E lp = EmitDateRangePred(d, {dom.lo, eq.lo - 1, false}, allow_null_collapse);
+  E rp = EmitDateRangePred(d, {eq.hi + 1, dom.hi, false}, allow_null_collapse);
+  return (lp && rp) ? Bin(std::move(lp), BO::kOr, std::move(rp)) : E{};
+}
+
+struct DateShiftExpr {
+  E d;
+  int64_t months{0};
+  int64_t days{0};
+};
+
+std::optional<DateShiftExpr> ExtractDateShift(const E& expr,
+                                              const Schema& schema) {
+  constexpr int64_t kMaxMonthSpan = 1'000'000;
+  constexpr int64_t kMaxDaySpan = kDateMaxDays - kDateMinDays;
+  auto check_date_col = [&](const E& cand) -> bool {
+    if (!cand || IsConst(cand) || !SafeDup(cand)) {
+      return false;
+    }
+    const OSB dsb = ResolveSBType(cand, schema);
+    return dsb && dsb->type == VT::kDate;
+  };
+  auto check_span = [&](I128 months, I128 days) -> bool {
+    return months >= -kMaxMonthSpan && months <= kMaxMonthSpan &&
+           days >= -kMaxDaySpan && days <= kMaxDaySpan;
+  };
+  if (HasType(expr, TT::kFunctionCallExp)) {
+    const auto& fn = AsFn(expr);
+    const std::string low = AsciiToLower(fn.FuncName());
+    if ((low != "date_add" && low != "date_sub") || fn.Args().size() != 2 ||
+        !check_date_col(fn.Args()[0]) ||
+        !HasType(fn.Args()[1], TT::kIntervalExp)) {
       return std::nullopt;
     }
-    amt = -amt;
+    const auto& iv = AsIv(fn.Args()[1]);
+    if (!iv.RawAmount().empty() ||
+        (low == "date_sub" && iv.Amount() == kI64Min)) {
+      return std::nullopt;
+    }
+    const I128 amt = low == "date_sub" ? -static_cast<I128>(iv.Amount())
+                                       : static_cast<I128>(iv.Amount());
+    const std::string unit = AsciiToUpper(iv.Unit());
+    I128 months = 0;
+    I128 days = 0;
+    if (unit == "DAY" || unit == "DAYS") {
+      days = amt;
+    } else if (unit == "WEEK" || unit == "WEEKS") {
+      days = amt * 7;
+    } else if (unit == "MONTH" || unit == "MONTHS") {
+      months = amt;
+    } else if (unit == "QUARTER" || unit == "QUARTERS") {
+      months = amt * 3;
+    } else if (unit == "YEAR" || unit == "YEARS") {
+      months = amt * 12;
+    } else {
+      return std::nullopt;
+    }
+    if (!check_span(months, days)) {
+      return std::nullopt;
+    }
+    return DateShiftExpr{fn.Args()[0], static_cast<int64_t>(months),
+                         static_cast<int64_t>(days)};
   }
-  const I128 delta = amt * scale;
-  if (delta < kDateMinDays - kDateMaxDays ||
-      delta > kDateMaxDays - kDateMinDays) {
+  if (!HasType(expr, TT::kBinaryExp)) {
     return std::nullopt;
   }
-  return static_cast<int64_t>(delta);
+  const auto& b = AsBin(expr);
+  if (b.Op() != BO::kAdd && b.Op() != BO::kSubtract) {
+    return std::nullopt;
+  }
+  const bool sub = (b.Op() == BO::kSubtract);
+  const auto extract_offset = [&](const E& off, I128* months,
+                                  I128* days) -> bool {
+    int64_t iv_days = 0;
+    if (AsI64C(off, &iv_days)) {
+      if (sub && iv_days == kI64Min) {
+        return false;
+      }
+      *months = 0;
+      *days = sub ? -static_cast<I128>(iv_days) : static_cast<I128>(iv_days);
+      return check_span(*months, *days);
+    }
+    std::optional<IntervalValue> iv;
+    if (HasType(off, TT::kIntervalExp)) {
+      if (!AsIv(off).RawAmount().empty()) {
+        return false;
+      }
+      iv = AsIv(off).GetIntervalValue();
+    } else if (IsConst(off) && !CVal(off).IsNull() &&
+               CVal(off).type == VT::kInterval) {
+      iv = CVal(off).AsInterval();
+    }
+    if (!iv || iv->nanos != 0) {
+      return false;
+    }
+    if (sub && (iv->months == kI64Min || iv->days == kI64Min)) {
+      return false;
+    }
+    *months =
+        sub ? -static_cast<I128>(iv->months) : static_cast<I128>(iv->months);
+    *days = sub ? -static_cast<I128>(iv->days) : static_cast<I128>(iv->days);
+    return check_span(*months, *days);
+  };
+  I128 months = 0;
+  I128 days = 0;
+  if (check_date_col(b.Left()) && extract_offset(b.Right(), &months, &days)) {
+    return DateShiftExpr{b.Left(), static_cast<int64_t>(months),
+                         static_cast<int64_t>(days)};
+  }
+  if (!sub && check_date_col(b.Right()) &&
+      extract_offset(b.Left(), &months, &days)) {
+    return DateShiftExpr{b.Right(), static_cast<int64_t>(months),
+                         static_cast<int64_t>(days)};
+  }
+  return std::nullopt;
+}
+
+template <typename Pred>
+std::optional<int64_t> FirstInClosedRange(int64_t lo, int64_t hi, Pred&& pred) {
+  if (lo > hi || !pred(hi)) {
+    return std::nullopt;
+  }
+  while (lo < hi) {
+    const int64_t mid = lo + ((hi - lo) / 2);
+    if (pred(mid)) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo;
 }
 
 E TryRewriteDateArithOrExtractCmp(const E& cmp, const Schema& schema,
@@ -4359,79 +4596,180 @@ E TryRewriteDateArithOrExtractCmp(const E& cmp, const Schema& schema,
   const E* lhs = nullptr;
   const E* lit = nullptr;
   BO op = BO::kEquals;
-  if (!MatchExprCmpConst(cmp, &lhs, &op, &lit) ||
-      !HasType(*lhs, TT::kFunctionCallExp)) {
+  if (!MatchExprCmpConst(cmp, &lhs, &op, &lit)) {
     return {};
   }
-  const auto& fn = AsFn(*lhs);
   const Value& cv = CVal(*lit);
   if (cv.IsNull()) {
     return {};
   }
-  // 1. Non-boundary DATE_TRUNC/DATETIME_TRUNC/TIMESTAMP_TRUNC(..., 'UTC') =/!=.
-  if (allow_null_collapse && (op == BO::kEquals || op == BO::kNotEquals)) {
-    if (const auto tb = ComputeTruncBucket(fn, cv, schema);
-        tb.has_value() && !tb->on_boundary && SafeDup(tb->target)) {
-      return op == BO::kEquals ? Lit(Value(false))
-                               : EmitNotNullOrTrue(tb->target);
+  if (HasType(*lhs, TT::kFunctionCallExp)) {
+    const auto& fn = AsFn(*lhs);
+    // 1. Non-boundary DATE_TRUNC/DATETIME_TRUNC/TIMESTAMP_TRUNC(..., 'UTC').
+    if (allow_null_collapse && (op == BO::kEquals || op == BO::kNotEquals)) {
+      if (const auto tb = ComputeTruncBucket(fn, cv, schema);
+          tb.has_value() && !tb->on_boundary && SafeDup(tb->target)) {
+        return op == BO::kEquals ? Lit(Value(false))
+                                 : EmitNotNullOrTrue(tb->target);
+      }
     }
-  }
-  // 2. Out-of-range / tautological EXTRACT(part FROM d) <op> k.
-  if (allow_null_collapse && fn.Args().size() == 1 && fn.Args()[0]) {
-    int64_t kv = 0;
-    const std::string low = AsciiToLower(fn.FuncName());
-    if (low != "extract_year" && AsI64C(*lit, &kv) && SafeDup(fn.Args()[0])) {
-      if (const OSB asb = ResolveSBType(fn.Args()[0], schema)) {
-        if (const auto pr = ExtractPartRange(low, asb->type)) {
-          if (op == BO::kNotEquals) {
-            if (kv < pr->lo || kv > pr->hi) {
-              return EmitNotNullOrTrue(fn.Args()[0]);
-            }
-          } else {
-            const I64Range hit =
-                IntersectI64(*pr, SolveLinearI128(1, 0, op, kv));
-            if (hit.empty) {
-              return Lit(Value(false));
-            }
-            if (hit.lo == pr->lo && hit.hi == pr->hi) {
-              return EmitNotNullOrTrue(fn.Args()[0]);
+    // 2. Out-of-range / tautological EXTRACT(part FROM d) <op> k.
+    if (allow_null_collapse && fn.Args().size() == 1 && fn.Args()[0]) {
+      int64_t kv = 0;
+      const std::string low = AsciiToLower(fn.FuncName());
+      if (low != "extract_year" && AsI64C(*lit, &kv) && SafeDup(fn.Args()[0])) {
+        if (const OSB asb = ResolveSBType(fn.Args()[0], schema)) {
+          if (const auto pr = ExtractPartRange(low, asb->type)) {
+            if (op == BO::kNotEquals) {
+              if (kv < pr->lo || kv > pr->hi) {
+                return EmitNotNullOrTrue(fn.Args()[0]);
+              }
+            } else {
+              const I64Range hit =
+                  IntersectI64(*pr, SolveLinearI128(1, 0, op, kv));
+              if (hit.empty) {
+                return Lit(Value(false));
+              }
+              if (hit.lo == pr->lo && hit.hi == pr->hi) {
+                return EmitNotNullOrTrue(fn.Args()[0]);
+              }
             }
           }
         }
       }
     }
+    // 3. DATE_DIFF(d, c, 'DAY') <op> k and DATE_DIFF(c, d, 'DAY') <op> k.
+    int64_t kv = 0;
+    if (fn.Args().size() == 3 && IdEq(fn.FuncName(), "date_diff") &&
+        AsI64C(*lit, &kv) && IsConst(fn.Args()[2]) &&
+        !CVal(fn.Args()[2]).IsNull() &&
+        CVal(fn.Args()[2]).type == VT::kVarChar &&
+        IdEq(CVal(fn.Args()[2]).value.varchar_value, "day")) {
+      const auto is_date_col = [&](const E& e) {
+        if (!e || IsConst(e) || !SafeDup(e)) {
+          return false;
+        }
+        const OSB sb = ResolveSBType(e, schema);
+        return sb && sb->type == VT::kDate;
+      };
+      const auto is_date_lit = [](const E& e) {
+        return IsConst(e) && !CVal(e).IsNull() && CVal(e).type == VT::kDate &&
+               CVal(e).DateDays() >= kDateMinDays &&
+               CVal(e).DateDays() <= kDateMaxDays;
+      };
+      const E* d_ptr = nullptr;
+      int64_t c_days = 0;
+      bool d_first = true;
+      if (is_date_col(fn.Args()[0]) && is_date_lit(fn.Args()[1])) {
+        d_ptr = &fn.Args()[0];
+        c_days = CVal(fn.Args()[1]).DateDays();
+        d_first = true;
+      } else if (is_date_lit(fn.Args()[0]) && is_date_col(fn.Args()[1])) {
+        d_ptr = &fn.Args()[1];
+        c_days = CVal(fn.Args()[0]).DateDays();
+        d_first = false;
+      }
+      if (d_ptr != nullptr) {
+        const I64Range full{kDateMinDays, kDateMaxDays, false};
+        const I128 m = d_first ? 1 : -1;
+        const I128 off =
+            d_first ? -static_cast<I128>(c_days) : static_cast<I128>(c_days);
+        if (op == BO::kNotEquals) {
+          return EmitDateRangeMinus(*d_ptr, full,
+                                    SolveLinearI128(m, off, BO::kEquals, kv),
+                                    allow_null_collapse);
+        }
+        return EmitDateRangePred(
+            *d_ptr, IntersectI64(full, SolveLinearI128(m, off, op, kv)),
+            allow_null_collapse);
+      }
+    }
   }
-  // 3. DATE_ADD/DATE_SUB(d, INTERVAL k DAY/WEEK) <op> c when proven inside
+  // 4. DATE_ADD/DATE_SUB (DAY/WEEK/MONTH/QUARTER/YEAR), d +/- INTERVAL, and
+  //    d +/- int when preceding bounds prove all shifted dates stay inside
   //    [kDateMinDays, kDateMaxDays] (never masks OOB date errors).
-  if (cv.type == VT::kDate) {
-    if (const auto delta = ExtractDateAddDeltaDays(fn)) {
-      const E& d = fn.Args()[0];
-      const OSB dsb = ResolveSBType(d, schema);
-      if (dsb && dsb->type == VT::kDate && SafeDup(d)) {
+  if (cv.type == VT::kDate && cv.DateDays() >= kDateMinDays &&
+      cv.DateDays() <= kDateMaxDays) {
+    if (const auto sh = ExtractDateShift(*lhs, schema)) {
+      I64Range dr{kDateMinDays, kDateMaxDays, false};
+      for (const E& c : preceding) {
+        const E* pl = nullptr;
+        const E* pr_lit = nullptr;
+        BO pop = BO::kEquals;
+        if (!MatchExprCmpConst(c, &pl, &pop, &pr_lit) ||
+            pop == BO::kNotEquals || !Same(*pl, sh->d) ||
+            CVal(*pr_lit).IsNull() || CVal(*pr_lit).type != VT::kDate) {
+          continue;
+        }
+        dr = IntersectI64(dr,
+                          SolveLinearI128(1, 0, pop, CVal(*pr_lit).DateDays()));
+      }
+      if (sh->months == 0) {
         const I128 target_days =
-            static_cast<I128>(cv.DateDays()) - static_cast<I128>(*delta);
+            static_cast<I128>(cv.DateDays()) - static_cast<I128>(sh->days);
         if (target_days < kDateMinDays || target_days > kDateMaxDays) {
           return {};
         }
-        I64Range dr{kDateMinDays, kDateMaxDays, false};
-        for (const E& c : preceding) {
-          const E* pl = nullptr;
-          const E* pr_lit = nullptr;
-          BO pop = BO::kEquals;
-          if (!MatchExprCmpConst(c, &pl, &pop, &pr_lit) ||
-              pop == BO::kNotEquals || !Same(*pl, d) ||
-              CVal(*pr_lit).IsNull() || CVal(*pr_lit).type != VT::kDate) {
-            continue;
-          }
-          dr = IntersectI64(
-              dr, SolveLinearI128(1, 0, pop, CVal(*pr_lit).DateDays()));
-        }
-        if (*delta == 0 ||
-            (!dr.empty && static_cast<I128>(dr.lo) + *delta >= kDateMinDays &&
-             static_cast<I128>(dr.hi) + *delta <= kDateMaxDays)) {
+        if (sh->days == 0 ||
+            (!dr.empty && static_cast<I128>(dr.lo) + sh->days >= kDateMinDays &&
+             static_cast<I128>(dr.hi) + sh->days <= kDateMaxDays)) {
           return Bin(
-              d, op,
+              sh->d, op,
               Lit(Value::DateFromDays(static_cast<int64_t>(target_days))));
+        }
+      } else if (!dr.empty) {
+        const auto apply_shift = [&](int64_t base) -> StatusOr<int64_t> {
+          ASSIGN_OR_RETURN(int64_t, m,
+                           TryAddDateIntervalDays(base, sh->months, "month"));
+          return sh->days != 0 ? TryAddDateIntervalDays(m, sh->days, "day")
+                               : StatusOr<int64_t>(m);
+        };
+        if (apply_shift(dr.lo).HasValue() && apply_shift(dr.hi).HasValue()) {
+          const int64_t cv_days = cv.DateDays();
+          const auto eval_ge = [&](int64_t x) {
+            const auto r = apply_shift(x);
+            return r.HasValue() && r.Value() >= cv_days;
+          };
+          const auto eval_gt = [&](int64_t x) {
+            const auto r = apply_shift(x);
+            return r.HasValue() && r.Value() > cv_days;
+          };
+          const auto f_ge = FirstInClosedRange(dr.lo, dr.hi, eval_ge);
+          const auto f_gt = FirstInClosedRange(dr.lo, dr.hi, eval_gt);
+          const auto ge_r = [&](std::optional<int64_t> f) -> I64Range {
+            return f ? I64Range{*f, dr.hi, false} : I64Range{0, 0, true};
+          };
+          const auto lt_r = [&](std::optional<int64_t> f) -> I64Range {
+            if (!f) return dr;
+            return *f <= dr.lo ? I64Range{0, 0, true}
+                               : I64Range{dr.lo, *f - 1, false};
+          };
+          if (op == BO::kNotEquals) {
+            return EmitDateRangeMinus(sh->d, dr,
+                                      IntersectI64(ge_r(f_ge), lt_r(f_gt)),
+                                      allow_null_collapse);
+          }
+          I64Range sol{0, 0, true};
+          switch (op) {
+            case BO::kLessThan:
+              sol = lt_r(f_ge);
+              break;
+            case BO::kLessThanEquals:
+              sol = lt_r(f_gt);
+              break;
+            case BO::kGreaterThanEquals:
+              sol = ge_r(f_ge);
+              break;
+            case BO::kGreaterThan:
+              sol = ge_r(f_gt);
+              break;
+            case BO::kEquals:
+              sol = IntersectI64(ge_r(f_ge), lt_r(f_gt));
+              break;
+            default:
+              return {};
+          }
+          return EmitDateRangePred(sh->d, sol, allow_null_collapse);
         }
       }
     }
@@ -4439,7 +4777,7 @@ E TryRewriteDateArithOrExtractCmp(const E& cmp, const Schema& schema,
   return {};
 }
 
-std::optional<int> MatchJan1Year(const Value& v, VT expect) {
+std::optional<std::pair<int, int>> MatchMonthStart(const Value& v, VT expect) {
   if (v.IsNull() || v.type != expect) {
     return std::nullopt;
   }
@@ -4460,11 +4798,19 @@ std::optional<int> MatchJan1Year(const Value& v, VT expect) {
   }
   const std::chrono::year_month_day ymd{
       std::chrono::sys_days{std::chrono::days{days}}};
-  if (static_cast<unsigned>(ymd.month()) != 1 ||
-      static_cast<unsigned>(ymd.day()) != 1) {
+  if (static_cast<unsigned>(ymd.day()) != 1) {
     return std::nullopt;
   }
-  return static_cast<int>(ymd.year());
+  const int y = static_cast<int>(ymd.year());
+  const int m = static_cast<int>(static_cast<unsigned>(ymd.month()));
+  return (y >= 1 && y <= 9999 && m >= 1 && m <= 12)
+             ? std::optional<std::pair<int, int>>({y, m})
+             : std::nullopt;
+}
+
+std::optional<int> MatchJan1Year(const Value& v, VT expect) {
+  const auto ym = MatchMonthStart(v, expect);
+  return (ym && ym->second == 1) ? std::optional<int>(ym->first) : std::nullopt;
 }
 
 E R_DateArithAndExtractSargable(const E& expr) {
@@ -4566,6 +4912,120 @@ E R_DateArithAndExtractSargable(const E& expr) {
     conjs[*ihi] = Bin(d_copy, BO::kLessThan,
                       MakeTemporalBoundaryLit(dsb->type, ny, nm, 1));
     conjs[im].reset();
+    changed = true;
+  }
+  // Fuse d >= Y-M-01 AND d < next_month(Y, M) AND EXTRACT(DAY FROM d) = D into
+  // an exact day equality (DATE) or single-day half-open range (DATETIME), or
+  // FALSE when D exceeds the month's last day (e.g. Feb 30).
+  for (size_t id = 0; id < conjs.size(); ++id) {
+    if (!conjs[id]) continue;
+    const E* dl = nullptr;
+    const E* dlit = nullptr;
+    BO dop = BO::kEquals;
+    int64_t dv = 0;
+    if (!MatchExprCmpConst(conjs[id], &dl, &dop, &dlit) || dop != BO::kEquals ||
+        !HasType(*dl, TT::kFunctionCallExp) || !AsI64C(*dlit, &dv) || dv < 1 ||
+        dv > 31) {
+      continue;
+    }
+    const auto& fn = AsFn(*dl);
+    if (AsciiToLower(fn.FuncName()) != "extract_day" || fn.Args().size() != 1 ||
+        !fn.Args()[0] || !SafeDup(fn.Args()[0])) {
+      continue;
+    }
+    const E& d = fn.Args()[0];
+    const OSB dsb = ResolveSBType(d, *schema);
+    if (!dsb || (dsb->type != VT::kDate && dsb->type != VT::kDatetime)) {
+      continue;
+    }
+    std::optional<size_t> ilo;
+    std::optional<size_t> ihi;
+    int year = 0;
+    int month = 0;
+    for (size_t j = 0; j < conjs.size(); ++j) {
+      if (j == id || !conjs[j]) continue;
+      const E* jl = nullptr;
+      const E* jlit = nullptr;
+      BO jop = BO::kEquals;
+      if (!MatchExprCmpConst(conjs[j], &jl, &jop, &jlit) || !Same(*jl, d) ||
+          jop != BO::kGreaterThanEquals) {
+        continue;
+      }
+      if (const auto ym = MatchMonthStart(CVal(*jlit), dsb->type);
+          ym && ym->first >= 1 && ym->first <= 9998) {
+        ilo = j;
+        year = ym->first;
+        month = ym->second;
+        break;
+      }
+    }
+    if (!ilo) continue;
+    const int ny = month == 12 ? year + 1 : year;
+    const int nm = month == 12 ? 1 : month + 1;
+    for (size_t j = 0; j < conjs.size(); ++j) {
+      if (j == id || j == *ilo || !conjs[j]) continue;
+      const E* jl = nullptr;
+      const E* jlit = nullptr;
+      BO jop = BO::kEquals;
+      if (!MatchExprCmpConst(conjs[j], &jl, &jop, &jlit) || !Same(*jl, d) ||
+          jop != BO::kLessThan) {
+        continue;
+      }
+      if (const auto ym = MatchMonthStart(CVal(*jlit), dsb->type);
+          ym && ym->first == ny && ym->second == nm) {
+        ihi = j;
+        break;
+      }
+    }
+    if (!ihi) continue;
+    const size_t lo_idx = std::min({id, *ilo, *ihi});
+    const size_t hi_idx = std::max({id, *ilo, *ihi});
+    bool mid_safe = true;
+    for (size_t k = lo_idx; k <= hi_idx; ++k) {
+      if (k == id || k == *ilo || k == *ihi || !conjs[k]) continue;
+      if (!SafeBooleanOperand(conjs[k])) {
+        mid_safe = false;
+        break;
+      }
+    }
+    if (!mid_safe) continue;
+    const int day = static_cast<int>(dv);
+    const int last_day =
+        static_cast<int>(static_cast<unsigned>(std::chrono::year_month_day_last{
+            std::chrono::year{year},
+            std::chrono::month_day_last{std::chrono::month{
+                static_cast<unsigned>(month)}}}.day()));
+    if (day > last_day) {
+      bool after_safe = true;
+      for (size_t k = hi_idx + 1; k < conjs.size(); ++k) {
+        if (conjs[k] && !SafeBooleanOperand(conjs[k])) {
+          after_safe = false;
+          break;
+        }
+      }
+      if (!after_safe) continue;
+      conjs[lo_idx] = Lit(Value(false));
+      if (*ilo != lo_idx) conjs[*ilo].reset();
+      if (*ihi != lo_idx) conjs[*ihi].reset();
+      if (id != lo_idx) conjs[id].reset();
+      changed = true;
+      continue;
+    }
+    const E d_copy = d;
+    if (dsb->type == VT::kDate) {
+      conjs[*ilo] = Bin(d_copy, BO::kEquals,
+                        MakeTemporalBoundaryLit(VT::kDate, year, month, day));
+      conjs[*ihi].reset();
+    } else {
+      const int64_t next_days = CivilYmdToDays(year, month, day) + 1;
+      conjs[*ilo] =
+          Bin(d_copy, BO::kGreaterThanEquals,
+              MakeTemporalBoundaryLit(VT::kDatetime, year, month, day));
+      conjs[*ihi] = Bin(d_copy, BO::kLessThan,
+                        Lit(Value::Datetime(
+                            TimestampValue{next_days * kSecondsPerDay, 0, 0})));
+    }
+    conjs[id].reset();
     changed = true;
   }
   if (!changed) {
@@ -4770,12 +5230,43 @@ E R_StringCaseAndPrefixSimplify(const E& expr) {
   const E* lit = nullptr;
   BO op = BO::kEquals;
   if (!MatchExprCmpConst(expr, &lhs, &op, &lit) ||
-      (op != BO::kEquals && op != BO::kNotEquals) ||
-      !HasType(*lhs, TT::kFunctionCallExp) || !IsUncollatedPlainStrLit(*lit)) {
+      !HasType(*lhs, TT::kFunctionCallExp)) {
     return {};
   }
   const auto& fn = AsFn(*lhs);
   const std::string low = AsciiToLower(fn.FuncName());
+
+  int64_t nv = 0;
+  if (fn.Args().size() == 1 && fn.Args()[0] && !IsConst(fn.Args()[0]) &&
+      SafeDup(fn.Args()[0]) && IsPlainStr(fn.Args()[0]) && AsI64C(*lit, &nv) &&
+      WordIn(" length char_length character_length byte_length octet_length ",
+             low)) {
+    const E& x = fn.Args()[0];
+    const OSB xs = ResolveSBType(x, *schema);
+    if (xs && xs->type == VT::kVarChar && !xs->is_json) {
+      if (op == BO::kNotEquals) {
+        if (nv < 0) return EmitNotNullOrTrue(x);
+        if (nv == 0) return Bin(x, BO::kNotEquals, Lit(Value(std::string{})));
+        return {};
+      }
+      const I64Range hit =
+          IntersectI64({0, kI64Max, false}, SolveLinearI128(1, 0, op, nv));
+      if (hit.empty) return Lit(Value(false));
+      if (hit.lo == 0 && hit.hi == kI64Max) return EmitNotNullOrTrue(x);
+      if (hit.lo == 0 && hit.hi == 0) {
+        return Bin(x, BO::kEquals, Lit(Value(std::string{})));
+      }
+      if (hit.lo == 1 && hit.hi == kI64Max) {
+        return Bin(x, BO::kNotEquals, Lit(Value(std::string{})));
+      }
+    }
+    return {};
+  }
+
+  if ((op != BO::kEquals && op != BO::kNotEquals) ||
+      !IsUncollatedPlainStrLit(*lit)) {
+    return {};
+  }
   const SV sv = CVal(*lit).value.varchar_value;
   const bool is_eq = (op == BO::kEquals);
 
@@ -4891,6 +5382,10 @@ E R_ComparisonSelfSimplify(const E& expr) {
   return Lit(Value(false));
 }
 
+std::optional<SargDomain> ResolveSargDomain(
+    const E& target, const Schema& schema,
+    Collation lit_coll = Collation::kNone, bool allow_ci = true);
+
 E R_OrVarcharInEnvelope(const E& expr) {
   const Schema* schema = NEmpS();
   if (schema == nullptr) {
@@ -4903,53 +5398,70 @@ E R_OrVarcharInEnvelope(const E& expr) {
   result.reserve(conjuncts.size());
   bool changed = false;
 
+  const auto is_envelope_lit = [](const E& e, const SargDomain& dom) -> bool {
+    if (!IsConst(e) || HasParam(e) || !dom.IsValidValue(CVal(e))) {
+      return false;
+    }
+    return dom.type != VT::kVarChar ||
+           (IsPlainStr(e) && CollationOf(CVal(e)) == Collation::kNone &&
+            !CVal(e).IsCaseInsensitive());
+  };
+
   const auto extract_lits = [&](const E& atom, const E** tgt_out,
-                                std::vector<SV>* lits_out) -> bool {
+                                SargDomain* dom_out, VE* lits_out) -> bool {
     const E* lhs = nullptr;
     const E* lit = nullptr;
     BO op = BO::kEquals;
-    if (MatchExprCmpConst(atom, &lhs, &op, &lit) && op == BO::kEquals &&
-        IsUncollatedPlainStrTarget(*lhs, *schema) &&
-        IsUncollatedPlainStrLit(*lit)) {
-      *tgt_out = lhs;
-      lits_out->push_back(CVal(*lit).value.varchar_value);
-      return true;
+    if (MatchExprCmpConst(atom, &lhs, &op, &lit) && op == BO::kEquals) {
+      const auto dom = ResolveSargDomain(*lhs, *schema, Collation::kNone,
+                                         /*allow_ci=*/false);
+      if (dom && is_envelope_lit(*lit, *dom)) {
+        *tgt_out = lhs;
+        *dom_out = *dom;
+        lits_out->push_back(*lit);
+        return true;
+      }
+      return false;
     }
     if (HasType(atom, TT::kInExp)) {
       const auto& in = AsIn(atom);
-      if (in.list_.empty() || in.list_.size() > kMaxUnionSize ||
-          !IsUncollatedPlainStrTarget(in.child_, *schema)) {
+      if (in.list_.empty() || in.list_.size() > kMaxUnionSize) {
         return false;
       }
-      for (const E& item : in.list_) {
-        if (!IsUncollatedPlainStrLit(item)) {
-          return false;
-        }
+      const auto dom = ResolveSargDomain(in.child_, *schema, Collation::kNone,
+                                         /*allow_ci=*/false);
+      if (!dom || !AllOf(in.list_, [&](const E& item) {
+            return is_envelope_lit(item, *dom);
+          })) {
+        return false;
       }
       *tgt_out = &in.child_;
-      for (const E& item : in.list_) {
-        lits_out->push_back(CVal(item).value.varchar_value);
-      }
+      *dom_out = *dom;
+      lits_out->insert(lits_out->end(), in.list_.begin(), in.list_.end());
       return true;
     }
     return false;
   };
 
   const auto already_covered = [&](const VE& list, const E& target,
-                                   const std::unordered_set<SV>& env) -> bool {
+                                   const SargDomain& dom,
+                                   const VE& env) -> bool {
+    const auto in_env = [&](const Value& v) {
+      return AnyOf(env,
+                   [&](const E& k) { return dom.Compare(CVal(k), v) == 0; });
+    };
     for (const E& item : list) {
       const E* lhs = nullptr;
       const E* lit = nullptr;
       BO op = BO::kEquals;
       if (MatchExprCmpConst(item, &lhs, &op, &lit) && op == BO::kEquals &&
-          Same(*lhs, target) && IsUncollatedPlainStrLit(*lit)) {
+          Same(*lhs, target) && is_envelope_lit(*lit, dom)) {
         return true;
       }
       if (HasType(item, TT::kInExp) && Same(AsIn(item).child_, target)) {
         const auto& in = AsIn(item);
         const bool subset = AllOf(in.list_, [&](const E& it) {
-          return IsUncollatedPlainStrLit(it) &&
-                 env.contains(SV(CVal(it).value.varchar_value));
+          return is_envelope_lit(it, dom) && in_env(CVal(it));
         });
         if (subset) {
           return true;
@@ -4976,20 +5488,22 @@ E R_OrVarcharInEnvelope(const E& expr) {
           VE seen_targets;
           for (const E& a0 : dconjs[0]) {
             const E* tgt = nullptr;
-            std::vector<SV> init_lits;
-            if (!extract_lits(a0, &tgt, &init_lits) ||
+            SargDomain dom;
+            VE init_lits;
+            if (!extract_lits(a0, &tgt, &dom, &init_lits) ||
                 AnyOf(seen_targets,
                       [&](const E& t) { return Same(t, *tgt); })) {
               continue;
             }
             seen_targets.push_back(*tgt);
-            std::vector<SV> ordered;
-            std::unordered_set<SV> env;
+            VE ordered;
             bool ok = true;
-            const auto add_lits = [&](const std::vector<SV>& ls) {
-              for (SV s : ls) {
-                if (env.insert(s).second) {
-                  ordered.push_back(s);
+            const auto add_lits = [&](const VE& ls) {
+              for (const E& le : ls) {
+                if (!AnyOf(ordered, [&](const E& k) {
+                      return dom.Compare(CVal(k), CVal(le)) == 0;
+                    })) {
+                  ordered.push_back(le);
                   if (ordered.size() > kMaxUnionSize) {
                     ok = false;
                     return;
@@ -5002,8 +5516,10 @@ E R_OrVarcharInEnvelope(const E& expr) {
               bool found = false;
               for (const E& ad : dconjs[di]) {
                 const E* dt = nullptr;
-                std::vector<SV> dl;
-                if (extract_lits(ad, &dt, &dl) && Same(*dt, *tgt)) {
+                SargDomain ddom;
+                VE dl;
+                if (extract_lits(ad, &dt, &ddom, &dl) && ddom == dom &&
+                    Same(*dt, *tgt)) {
                   add_lits(dl);
                   found = true;
                   break;
@@ -5014,16 +5530,11 @@ E R_OrVarcharInEnvelope(const E& expr) {
               }
             }
             if (!ok || ordered.size() < 2 ||
-                already_covered(conjuncts, *tgt, env) ||
-                already_covered(result, *tgt, env)) {
+                already_covered(conjuncts, *tgt, dom, ordered) ||
+                already_covered(result, *tgt, dom, ordered)) {
               continue;
             }
-            VE in_items;
-            in_items.reserve(ordered.size());
-            for (SV s : ordered) {
-              in_items.push_back(Lit(Value(std::string(s))));
-            }
-            result.push_back(InExp(*tgt, std::move(in_items)));
+            result.push_back(InExp(*tgt, std::move(ordered)));
             changed = true;
           }
         }
@@ -5036,9 +5547,9 @@ E R_OrVarcharInEnvelope(const E& expr) {
 
 constexpr size_t kMaxSargAtomPoints = 256;
 
-std::optional<SargDomain> ResolveSargDomain(
-    const E& target, const Schema& schema,
-    Collation lit_coll = Collation::kNone, bool allow_ci = true) {
+std::optional<SargDomain> ResolveSargDomain(const E& target,
+                                            const Schema& schema,
+                                            Collation lit_coll, bool allow_ci) {
   if (!target || IsConst(target) || !SafeDup(target) || HasParam(target)) {
     return std::nullopt;
   }
@@ -5776,11 +6287,474 @@ E R_ArithOverflowEnvelope(const E& expr) {
             }
           }
         }
+      } else {
+        // Cover unbounded ABS(x) = c on signed INT64 by including INT64_MIN
+        // (where ABS overflows) in the seekable point envelope.
+        const E* lhs = nullptr;
+        const E* lit = nullptr;
+        BO op = BO::kEquals;
+        int64_t cv = 0;
+        if (MatchExprCmpConst(c, &lhs, &op, &lit) && op == BO::kEquals &&
+            AsI64C(*lit, &cv) && HasType(*lhs, TT::kFunctionCallExp)) {
+          const auto& fn = AsFn(*lhs);
+          if (IdEq(fn.FuncName(), "abs") && fn.Args().size() == 1 &&
+              fn.Args()[0] && !IsConst(fn.Args()[0]) && SafeDup(fn.Args()[0])) {
+            const E& x = fn.Args()[0];
+            const OSB xsb = ResolveSBType(x, *schema);
+            if (xsb && xsb->type == VT::kInt64 && !xsb->is_unsigned) {
+              const std::span<const E> prec(result.data(), result.size());
+              const I64Range pr = ProvenInt64Range(x, *xsb, *schema, prec);
+              if (!pr.empty && pr.lo == kI64Min) {
+                std::vector<Value> pts = {Value(kI64Min)};
+                if (cv == 0) {
+                  pts.push_back(Value(int64_t{0}));
+                } else if (cv > 0) {
+                  pts.push_back(Value(-cv));
+                  pts.push_back(Value(cv));
+                }
+                if (auto env = SargSet::FromPoints(i64_dom, pts);
+                    env &&
+                    !PrecedingImpliesSarg(prec, x, i64_dom, *env, *schema)) {
+                  if (pts.size() == 1) {
+                    result.push_back(Bin(x, BO::kEquals, Lit(pts.front())));
+                  } else {
+                    VE items;
+                    items.reserve(pts.size());
+                    for (const Value& v : pts) {
+                      items.push_back(Lit(v));
+                    }
+                    result.push_back(InExp(x, std::move(items)));
+                  }
+                  changed = true;
+                }
+              }
+            }
+          }
+        }
       }
     }
     result.push_back(c);
   }
   return changed ? CombineConjuncts(result) : E{};
+}
+
+E TryRewriteMathCmp(const E& cmp, const Schema& schema,
+                    std::span<const E> preceding, bool allow_null_collapse) {
+  const E* lhs = nullptr;
+  const E* lit = nullptr;
+  BO op = BO::kEquals;
+  if (!MatchExprCmpConst(cmp, &lhs, &op, &lit) ||
+      !HasType(*lhs, TT::kFunctionCallExp) || CVal(*lit).IsNull()) {
+    return {};
+  }
+  const auto& fn = AsFn(*lhs);
+  if (fn.Args().size() != 1 || !fn.Args()[0] || IsConst(fn.Args()[0]) ||
+      !SafeDup(fn.Args()[0])) {
+    return {};
+  }
+  const E& x = fn.Args()[0];
+  const OSB xsb = ResolveSBType(x, schema);
+  if (!xsb) {
+    return {};
+  }
+  const Value& cv = CVal(*lit);
+  const std::string low = AsciiToLower(fn.FuncName());
+  if (low == "abs") {
+    if (xsb->type == VT::kInt64 && xsb->is_unsigned) {
+      if (cv.type == VT::kInt64 && cv.IsUnsigned()) {
+        return Bin(x, op, *lit);
+      }
+      return {};
+    }
+    int64_t iv = 0;
+    if (xsb->type == VT::kInt64 && !xsb->is_unsigned && AsI64C(*lit, &iv)) {
+      const I64Range pr = ProvenInt64Range(x, *xsb, schema, preceding);
+      if (pr.empty) {
+        return allow_null_collapse ? Lit(Value(false)) : E{};
+      }
+      if (pr.lo == kI64Min) {
+        return {};
+      }
+      if (iv < 0) {
+        if (op == BO::kEquals || op == BO::kLessThan ||
+            op == BO::kLessThanEquals) {
+          return allow_null_collapse ? Lit(Value(false)) : E{};
+        }
+        return allow_null_collapse ? EmitNotNullOrTrue(x) : E{};
+      }
+      if (iv == 0) {
+        if (op == BO::kEquals || op == BO::kLessThanEquals) {
+          return Bin(x, BO::kEquals, Lit(Value(int64_t{0})));
+        }
+        if (op == BO::kLessThan) {
+          return allow_null_collapse ? Lit(Value(false)) : E{};
+        }
+        if (op == BO::kGreaterThan || op == BO::kNotEquals) {
+          return Bin(x, BO::kNotEquals, Lit(Value(int64_t{0})));
+        }
+        return allow_null_collapse ? EmitNotNullOrTrue(x) : E{};
+      }
+      switch (op) {
+        case BO::kEquals:
+          return InExp(x, {Lit(Value(-iv)), Lit(Value(iv))});
+        case BO::kNotEquals:
+          return Un(InExp(x, {Lit(Value(-iv)), Lit(Value(iv))}), UO::kNot);
+        case BO::kLessThanEquals:
+          return EmitI64RangePred(x, {-iv, iv, false}, allow_null_collapse);
+        case BO::kLessThan:
+          return EmitI64RangePred(x, {-(iv - 1), iv - 1, false},
+                                  allow_null_collapse);
+        case BO::kGreaterThanEquals:
+          return Bin(Bin(x, BO::kLessThanEquals, Lit(Value(-iv))), BO::kOr,
+                     Bin(x, BO::kGreaterThanEquals, Lit(Value(iv))));
+        case BO::kGreaterThan:
+          if (iv == kI64Max) {
+            return allow_null_collapse ? Lit(Value(false)) : E{};
+          }
+          return Bin(Bin(x, BO::kLessThan, Lit(Value(-iv))), BO::kOr,
+                     Bin(x, BO::kGreaterThan, Lit(Value(iv))));
+        default:
+          return {};
+      }
+    }
+    if (xsb->type == VT::kDouble && cv.type == VT::kDouble &&
+        op != BO::kNotEquals && std::isfinite(cv.value.double_value)) {
+      const double d =
+          cv.value.double_value == 0.0 ? 0.0 : cv.value.double_value;
+      if (d < 0.0) {
+        if (op == BO::kEquals || op == BO::kLessThan ||
+            op == BO::kLessThanEquals) {
+          return allow_null_collapse ? Lit(Value(false)) : E{};
+        }
+        return {};
+      }
+      if (d == 0.0) {
+        if (op == BO::kEquals || op == BO::kLessThanEquals) {
+          return Bin(x, BO::kEquals, Lit(Value(0.0)));
+        }
+        if (op == BO::kLessThan) {
+          return allow_null_collapse ? Lit(Value(false)) : E{};
+        }
+        if (op == BO::kGreaterThan) {
+          return Bin(Bin(x, BO::kLessThan, Lit(Value(0.0))), BO::kOr,
+                     Bin(x, BO::kGreaterThan, Lit(Value(0.0))));
+        }
+        return {};
+      }
+      switch (op) {
+        case BO::kEquals:
+          return Bin(Bin(x, BO::kEquals, Lit(Value(-d))), BO::kOr,
+                     Bin(x, BO::kEquals, Lit(Value(d))));
+        case BO::kLessThan:
+          return Bin(Bin(x, BO::kGreaterThan, Lit(Value(-d))), BO::kAnd,
+                     Bin(x, BO::kLessThan, Lit(Value(d))));
+        case BO::kLessThanEquals:
+          return Bin(Bin(x, BO::kGreaterThanEquals, Lit(Value(-d))), BO::kAnd,
+                     Bin(x, BO::kLessThanEquals, Lit(Value(d))));
+        case BO::kGreaterThan:
+          return Bin(Bin(x, BO::kLessThan, Lit(Value(-d))), BO::kOr,
+                     Bin(x, BO::kGreaterThan, Lit(Value(d))));
+        case BO::kGreaterThanEquals:
+          return Bin(Bin(x, BO::kLessThanEquals, Lit(Value(-d))), BO::kOr,
+                     Bin(x, BO::kGreaterThanEquals, Lit(Value(d))));
+        default:
+          return {};
+      }
+    }
+    if (xsb->type == VT::kNumeric && cv.type == VT::kNumeric) {
+      const Numeric128 n = cv.AsNumeric();
+      const int sgn = n.Sign();
+      if (sgn < 0) {
+        if (op == BO::kEquals || op == BO::kLessThan ||
+            op == BO::kLessThanEquals) {
+          return allow_null_collapse ? Lit(Value(false)) : E{};
+        }
+        return allow_null_collapse ? EmitNotNullOrTrue(x) : E{};
+      }
+      if (sgn == 0) {
+        const E z = Lit(Value::Numeric(Numeric128::Zero(0)));
+        if (op == BO::kEquals || op == BO::kLessThanEquals) {
+          return Bin(x, BO::kEquals, z);
+        }
+        if (op == BO::kLessThan) {
+          return allow_null_collapse ? Lit(Value(false)) : E{};
+        }
+        if (op == BO::kGreaterThan || op == BO::kNotEquals) {
+          return Bin(x, BO::kNotEquals, z);
+        }
+        return allow_null_collapse ? EmitNotNullOrTrue(x) : E{};
+      }
+      const auto neg = n.Negate();
+      if (!neg.HasValue()) {
+        return {};
+      }
+      const E nl = Lit(Value::Numeric(neg.Value()));
+      const E pl = *lit;
+      switch (op) {
+        case BO::kEquals:
+          return InExp(x, {nl, pl});
+        case BO::kNotEquals:
+          return Un(InExp(x, {nl, pl}), UO::kNot);
+        case BO::kLessThan:
+          return Bin(Bin(x, BO::kGreaterThan, nl), BO::kAnd,
+                     Bin(x, BO::kLessThan, pl));
+        case BO::kLessThanEquals:
+          return Bin(Bin(x, BO::kGreaterThanEquals, nl), BO::kAnd,
+                     Bin(x, BO::kLessThanEquals, pl));
+        case BO::kGreaterThan:
+          return Bin(Bin(x, BO::kLessThan, nl), BO::kOr,
+                     Bin(x, BO::kGreaterThan, pl));
+        case BO::kGreaterThanEquals:
+          return Bin(Bin(x, BO::kLessThanEquals, nl), BO::kOr,
+                     Bin(x, BO::kGreaterThanEquals, pl));
+        default:
+          return {};
+      }
+    }
+    return {};
+  }
+  const bool is_floor = (low == "floor");
+  const bool is_ceil = (low == "ceil" || low == "ceiling");
+  const bool is_round = (low == "round");
+  if ((!is_floor && !is_ceil && !is_round) || op == BO::kNotEquals) {
+    return {};
+  }
+  if (xsb->type == VT::kDouble && cv.type == VT::kDouble &&
+      std::isfinite(cv.value.double_value)) {
+    const double c = cv.value.double_value;
+    // Keep c +/- 1.0 and c +/- 0.5 strictly exact in IEEE-754 binary64.
+    constexpr double kExactHalfLimit = 4503599627370495.0;  // 2^52 - 1
+    if (std::fabs(c) >= kExactHalfLimit) {
+      return {};
+    }
+    const double fc = std::floor(c);
+    const double cc = std::ceil(c);
+    const bool is_int = (c == fc);
+    if (op == BO::kEquals && !is_int) {
+      return allow_null_collapse ? Lit(Value(false)) : E{};
+    }
+    auto emit_dbl = [&](double lo, bool has_lo, bool lo_inc, double hi,
+                        bool has_hi, bool hi_inc) -> E {
+      if (lo == 0.0) lo = 0.0;
+      if (hi == 0.0) hi = 0.0;
+      E le = has_lo ? Bin(x, lo_inc ? BO::kGreaterThanEquals : BO::kGreaterThan,
+                          Lit(Value(lo)))
+                    : E{};
+      E he = has_hi ? Bin(x, hi_inc ? BO::kLessThanEquals : BO::kLessThan,
+                          Lit(Value(hi)))
+                    : E{};
+      return (le && he) ? Bin(std::move(le), BO::kAnd, std::move(he))
+                        : (le ? std::move(le) : std::move(he));
+    };
+    if (is_floor) {
+      switch (op) {
+        case BO::kEquals:
+          return emit_dbl(fc, true, true, fc + 1.0, true, false);
+        case BO::kGreaterThanEquals:
+          return emit_dbl(cc, true, true, 0.0, false, false);
+        case BO::kGreaterThan:
+          return emit_dbl(fc + 1.0, true, true, 0.0, false, false);
+        case BO::kLessThanEquals:
+          return emit_dbl(0.0, false, false, fc + 1.0, true, false);
+        case BO::kLessThan:
+          return emit_dbl(0.0, false, false, cc, true, false);
+        default:
+          return {};
+      }
+    }
+    if (is_ceil) {
+      switch (op) {
+        case BO::kEquals:
+          return emit_dbl(fc - 1.0, true, false, fc, true, true);
+        case BO::kGreaterThanEquals:
+          return emit_dbl(cc - 1.0, true, false, 0.0, false, false);
+        case BO::kGreaterThan:
+          return emit_dbl(fc, true, false, 0.0, false, false);
+        case BO::kLessThanEquals:
+          return emit_dbl(0.0, false, false, fc, true, true);
+        case BO::kLessThan:
+          return emit_dbl(0.0, false, false, cc - 1.0, true, true);
+        default:
+          return {};
+      }
+    }
+    // ROUND(x) rounds half away from zero:
+    // n > 0 -> [n-0.5, n+0.5), n == 0 -> (-0.5, 0.5), n < 0 -> (n-0.5, n+0.5].
+    auto round_lo = [&](double n) {
+      return emit_dbl(n - 0.5, true, n > 0.0, 0.0, false, false);
+    };
+    auto round_hi = [&](double n) {
+      return emit_dbl(0.0, false, false, n + 0.5, true, n < 0.0);
+    };
+    switch (op) {
+      case BO::kEquals:
+        return emit_dbl(fc - 0.5, true, fc > 0.0, fc + 0.5, true, fc < 0.0);
+      case BO::kGreaterThanEquals:
+        return round_lo(cc);
+      case BO::kGreaterThan:
+        return round_lo(fc + 1.0);
+      case BO::kLessThanEquals:
+        return round_hi(fc);
+      case BO::kLessThan:
+        return round_hi(cc - 1.0);
+      default:
+        return {};
+    }
+  }
+  if (xsb->type == VT::kNumeric && cv.type == VT::kNumeric) {
+    const Numeric128 c = cv.AsNumeric();
+    const auto fc = c.Floor();
+    const auto cc = c.Ceil();
+    if (!fc.HasValue() || !cc.HasValue()) {
+      return {};
+    }
+    const bool is_int = (c == fc.Value());
+    if (op == BO::kEquals && !is_int) {
+      return allow_null_collapse ? Lit(Value(false)) : E{};
+    }
+    const Numeric128 one = Numeric128::FromInt64(1, 0);
+    const Numeric128 half = Numeric128::FromRaw(0, 5, 1);
+    auto emit_num = [&](std::optional<Numeric128> lo, bool lo_inc,
+                        std::optional<Numeric128> hi, bool hi_inc) -> E {
+      E le = lo ? Bin(x, lo_inc ? BO::kGreaterThanEquals : BO::kGreaterThan,
+                      Lit(Value::Numeric(*lo)))
+                : E{};
+      E he = hi ? Bin(x, hi_inc ? BO::kLessThanEquals : BO::kLessThan,
+                      Lit(Value::Numeric(*hi)))
+                : E{};
+      return (le && he) ? Bin(std::move(le), BO::kAnd, std::move(he))
+                        : (le ? std::move(le) : std::move(he));
+    };
+    if (is_floor) {
+      if (op == BO::kEquals) {
+        const auto fp1 = Numeric128::Add(fc.Value(), one);
+        return fp1.HasValue() ? emit_num(fc.Value(), true, fp1.Value(), false)
+                              : E{};
+      }
+      if (op == BO::kGreaterThanEquals) {
+        return emit_num(cc.Value(), true, std::nullopt, false);
+      }
+      if (op == BO::kGreaterThan) {
+        const auto fp1 = Numeric128::Add(fc.Value(), one);
+        return fp1.HasValue() ? emit_num(fp1.Value(), true, std::nullopt, false)
+                              : E{};
+      }
+      if (op == BO::kLessThanEquals) {
+        const auto fp1 = Numeric128::Add(fc.Value(), one);
+        return fp1.HasValue()
+                   ? emit_num(std::nullopt, false, fp1.Value(), false)
+                   : E{};
+      }
+      return emit_num(std::nullopt, false, cc.Value(), false);
+    }
+    if (is_ceil) {
+      if (op == BO::kEquals) {
+        const auto fm1 = Numeric128::Subtract(fc.Value(), one);
+        return fm1.HasValue() ? emit_num(fm1.Value(), false, fc.Value(), true)
+                              : E{};
+      }
+      if (op == BO::kGreaterThanEquals) {
+        const auto cm1 = Numeric128::Subtract(cc.Value(), one);
+        return cm1.HasValue()
+                   ? emit_num(cm1.Value(), false, std::nullopt, false)
+                   : E{};
+      }
+      if (op == BO::kGreaterThan) {
+        return emit_num(fc.Value(), false, std::nullopt, false);
+      }
+      if (op == BO::kLessThanEquals) {
+        return emit_num(std::nullopt, false, fc.Value(), true);
+      }
+      const auto cm1 = Numeric128::Subtract(cc.Value(), one);
+      return cm1.HasValue() ? emit_num(std::nullopt, false, cm1.Value(), true)
+                            : E{};
+    }
+    auto round_lo = [&](const Numeric128& n) -> E {
+      const auto lo = Numeric128::Subtract(n, half);
+      return lo.HasValue()
+                 ? emit_num(lo.Value(), n.Sign() > 0, std::nullopt, false)
+                 : E{};
+    };
+    auto round_hi = [&](const Numeric128& n) -> E {
+      const auto hi = Numeric128::Add(n, half);
+      return hi.HasValue()
+                 ? emit_num(std::nullopt, false, hi.Value(), n.Sign() < 0)
+                 : E{};
+    };
+    if (op == BO::kEquals) {
+      const auto lo = Numeric128::Subtract(fc.Value(), half);
+      const auto hi = Numeric128::Add(fc.Value(), half);
+      return (lo.HasValue() && hi.HasValue())
+                 ? emit_num(lo.Value(), fc.Value().Sign() > 0, hi.Value(),
+                            fc.Value().Sign() < 0)
+                 : E{};
+    }
+    if (op == BO::kGreaterThanEquals) return round_lo(cc.Value());
+    if (op == BO::kGreaterThan) {
+      const auto fp1 = Numeric128::Add(fc.Value(), one);
+      return fp1.HasValue() ? round_lo(fp1.Value()) : E{};
+    }
+    if (op == BO::kLessThanEquals) return round_hi(fc.Value());
+    const auto cm1 = Numeric128::Subtract(cc.Value(), one);
+    return cm1.HasValue() ? round_hi(cm1.Value()) : E{};
+  }
+  return {};
+}
+
+E R_MathInverseSargable(const E& expr) {
+  const Schema* schema = NEmpS();
+  if (schema == nullptr) {
+    return {};
+  }
+  if (AsBin(expr).Op() != BO::kAnd) {
+    return TryRewriteMathCmp(expr, *schema, {}, true);
+  }
+  VE conjs = SplitConjuncts(expr);
+  const std::vector<bool> tail_safe = TrailingConjunctsSafe(conjs);
+  bool changed = false;
+  for (size_t i = 0; i < conjs.size(); ++i) {
+    if (E rw = TryRewriteMathCmp(conjs[i], *schema,
+                                 std::span<const E>(conjs.data(), i),
+                                 tail_safe[i])) {
+      conjs[i] = std::move(rw);
+      changed = true;
+    }
+  }
+  return changed ? CombineConjuncts(conjs) : E{};
+}
+
+// In predicate context, `x IS NOT DISTINCT FROM c` with non-NULL, non-NaN `c`
+// is equivalent to `x = c` even when `x` is nullable or DOUBLE (NULL collapses
+// to FALSE in predicate context, and NaN != c for non-NaN c).
+E R_IsNotDistinctFromToEq(const E& expr) {
+  const Schema* schema = NEmpS();
+  if (schema == nullptr) {
+    return {};
+  }
+  const auto& bin = AsBin(expr);
+  if (bin.Op() != BO::kIsNotDistinctFrom || !bin.Left() || !bin.Right()) {
+    return {};
+  }
+  const E* x = nullptr;
+  const E* c = nullptr;
+  if (IsConst(bin.Right()) && !CVal(bin.Right()).IsNull()) {
+    x = &bin.Left();
+    c = &bin.Right();
+  } else if (IsConst(bin.Left()) && !CVal(bin.Left()).IsNull()) {
+    x = &bin.Right();
+    c = &bin.Left();
+  } else {
+    return {};
+  }
+  if (CVal(*c).type == VT::kDouble && std::isnan(CVal(*c).value.double_value)) {
+    return {};
+  }
+  const OSB xs = ResolveSBType(*x, *schema);
+  const OSB cs = ResolveSBType(*c, *schema);
+  if (!xs || !cs || !SBComparable(*xs, *cs)) {
+    return {};
+  }
+  return Bin(*x, BO::kEquals, *c);
 }
 
 }  // namespace
@@ -5935,6 +6909,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("is_distinct_from_simplify",
        bops({BO::kIsDistinctFrom, BO::kIsNotDistinctFrom}),
        R_IsDistinctSimplify);
+    a1("is_not_distinct_from_to_eq", bops({BO::kIsNotDistinctFrom}),
+       R_IsNotDistinctFromToEq, false, true);
     a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
     a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
     a1("left_or_substr_prefix_to_like", bops({BO::kEquals}),
@@ -5959,6 +6935,10 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
        bops({BO::kEquals, BO::kLessThan, BO::kLessThanEquals, BO::kGreaterThan,
              BO::kGreaterThanEquals, BO::kAnd}),
        R_ArithOverflowEnvelope, true, true);
+    a1("math_inverse_sargable",
+       bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
+             BO::kGreaterThan, BO::kGreaterThanEquals, BO::kAnd}),
+       R_MathInverseSargable, false, true);
     a1("cast_inverse_sargable",
        bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
              BO::kGreaterThan, BO::kGreaterThanEquals}),
@@ -5967,7 +6947,9 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
        bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
              BO::kGreaterThan, BO::kGreaterThanEquals, BO::kAnd}),
        R_DateArithAndExtractSargable, false, true);
-    a1("string_case_and_prefix_simplify", bops({BO::kEquals, BO::kNotEquals}),
+    a1("string_case_and_prefix_simplify",
+       bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
+             BO::kGreaterThan, BO::kGreaterThanEquals}),
        R_StringCaseAndPrefixSimplify, false, true);
     a1("coalesce_sargable",
        bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
@@ -6045,8 +7027,17 @@ RewriteContext ChildRewriteContext(const E& parent, size_t child_idx,
                  ? RewriteContext::kPredicate
                  : RewriteContext::kValue;
     }
+    case TT::kUnaryExp: {
+      const UO op = AsUn(parent).Op();
+      // IS TRUE and IS NOT TRUE observe only TRUE vs {FALSE, NULL} while still
+      // propagating non-BOOL/child errors, so their operand is in predicate
+      // context regardless of parent_ctx.
+      return (op == UO::kIsTrue || op == UO::kIsNotTrue)
+                 ? RewriteContext::kPredicate
+                 : RewriteContext::kValue;
+    }
     default:
-      // NOT, IS [NOT] NULL/TRUE/FALSE, comparisons, XOR, IN, CAST, function
+      // NOT, IS [NOT] NULL/FALSE, comparisons, XOR, IN, CAST, function
       // arguments, and all other nodes reset to kValue.
       return RewriteContext::kValue;
   }

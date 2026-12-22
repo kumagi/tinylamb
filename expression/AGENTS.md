@@ -13,9 +13,10 @@ truthiness collapses, `inner_join_not_null_inference`,
 in `kPredicate`; polarity tracking preserves `kPredicate` across `OR` children,
 `AND` right child (and `AND` left child only when the right child is a
 non-throwing boolean so `NULL -> FALSE` cannot mask an RHS error), searched
-`CASE` `WHEN` conditions, and `Aggregate`/`Window` `WHERE` filters, and resets
-to `kValue` under `NOT`, `IS [NOT] NULL/TRUE/FALSE`, `XOR`, comparisons, `CASE`
-`THEN`/`ELSE`, and all other nodes. `bytecode.cpp` shares
+`CASE` `WHEN` conditions, and `Aggregate`/`Window` `WHERE` filters, and `IS [NOT] TRUE` (which observes
+only `TRUE` vs `{FALSE, NULL}` while still propagating non-BOOL/child errors),
+and resets to `kValue` under `NOT`, `IS [NOT] NULL/FALSE`, `XOR`, comparisons,
+`CASE` `THEN`/`ELSE`, and all other nodes. `bytecode.cpp` shares
 `ExpressionRuleSet::DefaultValueContext()` / `FilterValueContext()` directly
 (the manual `MakeValueRules` removal list is retired), keeping bytecode values
 identical to AST values. `set_schema(schema, trust_not_null)` and
@@ -144,7 +145,10 @@ after clearing null-supplying columns via `Column::Projected`.
   the batch evaluator uses.
 - `rewrite.{hpp,cpp}` (`ExpressionPattern/Rule/RuleSet/Rewriter`,
   `ExpressionRuleSet::Default`: folding, boolean identity, De Morgan,
-  comparison canonicalization), `proto_text.*`/`proto_schema.*`
+  comparison canonicalization, `sarg_simplify`, and SARGability rewrites),
+  `sarg_set.{hpp,cpp}` (`SargDomain`/`SargInterval`/`SargSet` sorted disjoint
+  interval algebra over exact non-coercing scalar domains),
+  `proto_text.*`/`proto_schema.*`
   (serialization + `ScopedComplianceEnumOrdering`), `expr_simplify_oracle.*`
   (fuzz oracle).
 - `statement.hpp` — SQL `Statement` / `SelectStatement` / `JoinType` /
