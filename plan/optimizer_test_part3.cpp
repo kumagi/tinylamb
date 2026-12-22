@@ -5333,4 +5333,56 @@ TEST_F(OptimizerTest, SearchEngineHonorsCanceledRuleContextTransaction) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(OptimizerTest,
+       SargRangeMergeAndArithEnvelopeSeekIndexAndPreserveOverflow) {
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE sarg_t (id INT64 PRIMARY KEY, a INT64, pad STRING);");
+  (void)ExecSqlRows(*rs_, "CREATE INDEX idx_sarg_a ON sarg_t (a);");
+  std::string ins = "INSERT INTO sarg_t VALUES ";
+  for (int i = 0; i < 1000; ++i) {
+    if (i > 0) ins += ",";
+    ins += "(" + std::to_string(i) + "," + std::to_string(i) +
+           ",'padding_value_for_index_cost')";
+  }
+  ins += ";";
+  (void)ExecSqlRows(*rs_, ins);
+  (void)ExecSqlRows(*rs_, "ANALYZE TABLE sarg_t;");
+
+  const std::string q30_plan = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT id FROM sarg_t WHERE (a >= 10 AND a <= 12) OR (a >= 11 "
+      "AND a <= 14);");
+  const std::vector<Row> q30_rows = ExecSqlRows(
+      *rs_,
+      "SELECT id FROM sarg_t WHERE (a >= 10 AND a <= 12) OR (a >= 11 AND a <= "
+      "14);");
+  const std::string q31_plan =
+      ExecSqlExplain(*rs_, "EXPLAIN SELECT id FROM sarg_t WHERE a + 1 = 3;");
+  const std::vector<Row> q31_rows =
+      ExecSqlRows(*rs_, "SELECT id FROM sarg_t WHERE a + 1 = 3;");
+
+  EXPECT_NE(q30_plan.find("Index"), std::string::npos) << q30_plan;
+  EXPECT_EQ(q30_plan.find(" OR "), std::string::npos) << q30_plan;
+  EXPECT_EQ(q30_rows.size(), 5U);
+  EXPECT_NE(q31_plan.find("Index"), std::string::npos) << q31_plan;
+  ASSERT_EQ(q31_rows.size(), 1U);
+  EXPECT_EQ(q31_rows[0][0], Value(int64_t{2}));
+
+  (void)ExecSqlRows(
+      *rs_,
+      "INSERT INTO sarg_t VALUES (999999, 9223372036854775807, 'overflow');");
+  SqlEngine engine(*rs_);
+  TransactionContext ctx = rs_->BeginContext();
+  auto res = engine.Execute(ctx, "SELECT id FROM sarg_t WHERE a + 1 = 3;");
+  bool failed = !res.HasValue();
+  if (res.HasValue()) {
+    QueryResult qr = res.MoveValue();
+    (void)qr.Collect();
+    failed = qr.GetStatus() != Status::kSuccess;
+  }
+  (void)ctx.Abort();
+
+  EXPECT_TRUE(failed) << q31_plan;
+}
+
 }  // namespace tinylamb

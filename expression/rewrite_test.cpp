@@ -7048,4 +7048,396 @@ TEST(ExpressionRewriteTest, PartialAggModeCombineBigNumericAndWithChildren) {
             "BIGNUMERIC");
 }
 
+TEST(ExpressionRewriteTest, SargSimplifyMergesIntersectsAndPreservesErrors) {
+  using BO = BinaryOperation;
+  using UO = UnaryOperation;
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bool_col("flag", ValueType::kInt64);
+  bool_col.SetBool(true);
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("s", ValueType::kVarChar), Column("x", ValueType::kDouble),
+            Column("d", ValueType::kDate), ci_col, bool_col});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const Expression a = ColumnValueExp("a");
+  const Expression b = ColumnValueExp("b");
+  const Expression x = ColumnValueExp("x");
+  const Expression ci = ColumnValueExp("ci");
+  const Expression flag = ColumnValueExp("flag");
+  const auto i64 = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto str = [](const char* v) {
+    return ConstantValueExp(Value(std::string(v)));
+  };
+  const auto bin = [](Expression l, BO op, Expression r) {
+    return BinaryExpressionExp(std::move(l), op, std::move(r));
+  };
+
+  const Expression q30 =
+      bin(bin(bin(a, BO::kGreaterThanEquals, i64(1)), BO::kAnd,
+              bin(a, BO::kLessThanEquals, i64(3))),
+          BO::kOr,
+          bin(bin(a, BO::kGreaterThanEquals, i64(2)), BO::kAnd,
+              bin(a, BO::kLessThanEquals, i64(4))));
+  const Expression adj =
+      bin(bin(bin(a, BO::kGreaterThanEquals, i64(1)), BO::kAnd,
+              bin(a, BO::kLessThanEquals, i64(2))),
+          BO::kOr,
+          bin(bin(a, BO::kGreaterThanEquals, i64(3)), BO::kAnd,
+              bin(a, BO::kLessThanEquals, i64(4))));
+  const Expression empty_gap = bin(bin(a, BO::kGreaterThan, i64(5)), BO::kAnd,
+                                   bin(a, BO::kLessThan, i64(6)));
+  const Expression singleton =
+      bin(bin(a, BO::kGreaterThanEquals, i64(5)), BO::kAnd,
+          bin(a, BO::kLessThanEquals, i64(5)));
+  const Expression in_empty = bin(InExpressionExp(a, {i64(1), i64(2)}),
+                                  BO::kAnd, bin(a, BO::kGreaterThan, i64(5)));
+  const Expression in_prune =
+      bin(InExpressionExp(a, {i64(1), i64(5), i64(10)}), BO::kAnd,
+          bin(a, BO::kGreaterThanEquals, i64(3)));
+  const Expression ne_fold = bin(bin(a, BO::kNotEquals, i64(1)), BO::kAnd,
+                                 bin(a, BO::kNotEquals, i64(2)));
+  const Expression not_in_null = UnaryExpressionExp(
+      InExpressionExp(a, {i64(1), ConstantValueExp(Value())}), UO::kNot);
+  const Expression dbl_gap =
+      bin(bin(x, BO::kGreaterThan, ConstantValueExp(Value(1.0))), BO::kAnd,
+          bin(x, BO::kLessThan, ConstantValueExp(Value(2.0))));
+  const Expression err_tail =
+      bin(empty_gap, BO::kAnd,
+          bin(bin(i64(1), BO::kDivide, b), BO::kEquals, i64(1)));
+  const Expression ci_single =
+      bin(bin(ci, BO::kGreaterThanEquals, str("A")), BO::kAnd,
+          bin(ci, BO::kLessThanEquals, str("a")));
+  const Expression bool_range =
+      bin(bin(flag, BO::kGreaterThan, ConstantValueExp(Value(false))), BO::kAnd,
+          bin(flag, BO::kLessThanEquals, ConstantValueExp(Value(true))));
+
+  const Expression q30_rw = rw.Rewrite(q30, RewriteContext::kPredicate);
+  const Expression adj_rw = rw.Rewrite(adj, RewriteContext::kPredicate);
+  const Expression empty_rw = rw.Rewrite(empty_gap, RewriteContext::kPredicate);
+  const Expression single_rw =
+      rw.Rewrite(singleton, RewriteContext::kPredicate);
+  const Expression in_empty_rw =
+      rw.Rewrite(in_empty, RewriteContext::kPredicate);
+  const Expression in_prune_rw =
+      rw.Rewrite(in_prune, RewriteContext::kPredicate);
+  const Expression ne_rw = rw.Rewrite(ne_fold, RewriteContext::kPredicate);
+  const Expression nin_rw = rw.Rewrite(not_in_null, RewriteContext::kPredicate);
+  const Expression nin_val = rw.Rewrite(not_in_null, RewriteContext::kValue);
+  const Expression dbl_rw = rw.Rewrite(dbl_gap, RewriteContext::kPredicate);
+  const Expression err_rw = rw.Rewrite(err_tail, RewriteContext::kPredicate);
+  const Expression ci_rw = rw.Rewrite(ci_single, RewriteContext::kPredicate);
+
+  EXPECT_EQ(SplitConjuncts(q30_rw).size(), 2U) << q30_rw->ToString();
+  EXPECT_EQ(q30_rw->ToString(), adj_rw->ToString());
+  EXPECT_EQ(rw.Rewrite(q30_rw, RewriteContext::kPredicate)->ToString(),
+            q30_rw->ToString());
+  ASSERT_EQ(empty_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_FALSE(empty_rw->AsConstantValue().GetValue().Truthy());
+  ASSERT_EQ(single_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(single_rw->AsBinaryExpression().Op(), BO::kEquals);
+  ASSERT_EQ(in_empty_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_FALSE(in_empty_rw->AsConstantValue().GetValue().Truthy());
+  ASSERT_EQ(in_prune_rw->Type(), TypeTag::kInExp) << in_prune_rw->ToString();
+  EXPECT_EQ(in_prune_rw->AsInExpression().list_.size(), 2U);
+  ASSERT_EQ(ne_rw->Type(), TypeTag::kUnaryExp) << ne_rw->ToString();
+  EXPECT_EQ(ne_rw->AsUnaryExpression().Op(), UO::kNot);
+  ASSERT_EQ(ne_rw->AsUnaryExpression().Child()->Type(), TypeTag::kInExp);
+  ASSERT_EQ(nin_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_FALSE(nin_rw->AsConstantValue().GetValue().Truthy());
+  EXPECT_NE(nin_val->Type(), TypeTag::kConstantValue);
+  EXPECT_EQ(dbl_rw->ToString(), dbl_gap->ToString());
+  EXPECT_EQ(err_rw->Type(), TypeTag::kBinaryExp);
+  ASSERT_EQ(ci_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(ci_rw->AsBinaryExpression().Op(), BO::kEquals);
+  EXPECT_EQ(rw.Rewrite(bool_range, RewriteContext::kPredicate)->ToString(),
+            bool_range->ToString());
+}
+
+TEST(ExpressionRewriteTest, IntegerBitsAndOverflowSafeArithEnvelope) {
+  using BO = BinaryOperation;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  Column i32_col("i32", ValueType::kInt64);
+  i32_col.SetIntegerBits(32);
+  const Schema schema("t", {Column("a", ValueType::kInt64), i32_col});
+  ExpressionRewriter rw_untrusted(ExpressionRuleSet::Default());
+  rw_untrusted.set_schema(&schema, false);
+  ExpressionRewriter rw_trusted(ExpressionRuleSet::Default());
+  rw_trusted.set_schema(&schema, true);
+  const Expression a = ColumnValueExp("a");
+  const Expression i32 = ColumnValueExp("i32");
+  const auto i64 = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto bin = [](Expression l, BO op, Expression r) {
+    return BinaryExpressionExp(std::move(l), op, std::move(r));
+  };
+
+  const Expression i32_cmp =
+      bin(bin(i32, BO::kAdd, i64(1)), BO::kEquals, i64(3));
+  const Expression i64_eq = bin(bin(a, BO::kAdd, i64(1)), BO::kEquals, i64(3));
+  const Expression i64_ge =
+      bin(bin(a, BO::kAdd, i64(1)), BO::kGreaterThanEquals, i64(10));
+  const Expression abs_eq =
+      bin(FunctionCallExp("abs", {a}), BO::kEquals, i64(5));
+
+  const Expression i32_rw =
+      rw_trusted.Rewrite(i32_cmp, RewriteContext::kPredicate);
+  const Expression i32_untr =
+      rw_untrusted.Rewrite(i32_cmp, RewriteContext::kPredicate);
+  const Expression eq_rw =
+      rw_untrusted.Rewrite(i64_eq, RewriteContext::kPredicate);
+  const Expression ge_rw =
+      rw_untrusted.Rewrite(i64_ge, RewriteContext::kPredicate);
+  const Expression abs_rw =
+      rw_untrusted.Rewrite(abs_eq, RewriteContext::kPredicate);
+
+  ASSERT_EQ(i32_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(i32_rw->AsBinaryExpression().Op(), BO::kEquals);
+  EXPECT_EQ(i32_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
+            Value(int64_t{2}));
+  EXPECT_EQ(SplitConjuncts(i32_untr).size(), 2U);
+  const auto eq_parts = SplitConjuncts(eq_rw);
+  ASSERT_EQ(eq_parts.size(), 2U) << eq_rw->ToString();
+  ASSERT_EQ(eq_parts[0]->Type(), TypeTag::kInExp);
+  EXPECT_EQ(eq_parts[0]->AsInExpression().list_.size(), 2U);
+  EXPECT_EQ(rw_untrusted.Rewrite(eq_rw, RewriteContext::kPredicate)->ToString(),
+            eq_rw->ToString());
+  EXPECT_EQ(SplitConjuncts(ge_rw).size(), 2U) << ge_rw->ToString();
+  const auto abs_parts = SplitConjuncts(abs_rw);
+  ASSERT_EQ(abs_parts.size(), 2U) << abs_rw->ToString();
+  ASSERT_EQ(abs_parts[0]->Type(), TypeTag::kInExp);
+  EXPECT_EQ(abs_parts[0]->AsInExpression().list_.size(), 3U);
+
+  const std::vector<Row> rows = {
+      Row({Value(int64_t{2}), Value(int64_t{0})}),
+      Row({Value(int64_t{5}), Value(int64_t{0})}),
+      Row({Value(int64_t{-5}), Value(int64_t{0})}),
+      Row({Value(), Value(int64_t{0})}),
+  };
+  for (const Row& r : rows) {
+    EXPECT_EQ(eq_rw->TryEvaluate(r, schema).MoveValue(),
+              i64_eq->TryEvaluate(r, schema).MoveValue());
+    EXPECT_EQ(ge_rw->TryEvaluate(r, schema).MoveValue(),
+              i64_ge->TryEvaluate(r, schema).MoveValue());
+    EXPECT_EQ(abs_rw->TryEvaluate(r, schema).MoveValue(),
+              abs_eq->TryEvaluate(r, schema).MoveValue());
+  }
+  const Row ov_max({Value(kMax), Value(int64_t{0})});
+  const Row ov_min({Value(kMin), Value(int64_t{0})});
+  EXPECT_FALSE(eq_rw->TryEvaluate(ov_max, schema).HasValue());
+  EXPECT_FALSE(ge_rw->TryEvaluate(ov_max, schema).HasValue());
+  EXPECT_FALSE(abs_rw->TryEvaluate(ov_min, schema).HasValue());
+}
+
+TEST(ExpressionRewriteTest, IsTruePredicateContextAndSargabilityRewrites) {
+  using BO = BinaryOperation;
+  using UO = UnaryOperation;
+  Column i32_col("i32", ValueType::kInt64);
+  i32_col.SetIntegerBits(32);
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema(
+      "t",
+      {Column("s", ValueType::kVarChar), Column("d", ValueType::kDate),
+       Column("dt", ValueType::kDatetime), Column("ts", ValueType::kTimestamp),
+       Column("a", ValueType::kInt64), Column("x", ValueType::kDouble),
+       Column("n", ValueType::kNumeric), i32_col, ci_col});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema, true);
+  const Expression s = ColumnValueExp("s");
+  const Expression d = ColumnValueExp("d");
+  const Expression dt = ColumnValueExp("dt");
+  const Expression ts = ColumnValueExp("ts");
+  const Expression a = ColumnValueExp("a");
+  const Expression x = ColumnValueExp("x");
+  const Expression n = ColumnValueExp("n");
+  const Expression i32 = ColumnValueExp("i32");
+  const auto i64 = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto dbl = [](double v) { return ConstantValueExp(Value(v)); };
+  const auto str = [](const char* v) {
+    return ConstantValueExp(Value(std::string(v)));
+  };
+  const auto bin = [](Expression l, BO op, Expression r) {
+    return BinaryExpressionExp(std::move(l), op, std::move(r));
+  };
+
+  const Expression not_in_null = UnaryExpressionExp(
+      InExpressionExp(a, {i64(1), ConstantValueExp(Value())}), UO::kNot);
+  const Expression is_true_nin = UnaryExpressionExp(not_in_null, UO::kIsTrue);
+  const Expression is_not_true_nin =
+      UnaryExpressionExp(not_in_null, UO::kIsNotTrue);
+  const Expression is_false_nin = UnaryExpressionExp(not_in_null, UO::kIsFalse);
+  const Expression str_in1 = InExpressionExp(s, {str("abc")});
+  const Expression date_str_in1 = InExpressionExp(d, {str("2024-01-01")});
+  const Expression esc_like = bin(s, BO::kLike, str("a\\_b"));
+  const Expression trail_like = bin(s, BO::kLike, str("a\\"));
+  const Expression len0 =
+      bin(FunctionCallExp("length", {s}), BO::kEquals, i64(0));
+  const Expression len_gt0 =
+      bin(FunctionCallExp("char_length", {s}), BO::kGreaterThan, i64(0));
+  const Expression len_neg =
+      bin(FunctionCallExp("length", {s}), BO::kLessThan, i64(0));
+  const Expression indf_x = bin(x, BO::kIsNotDistinctFrom, dbl(2.5));
+  const Expression indf_nan = bin(
+      x, BO::kIsNotDistinctFrom, dbl(std::numeric_limits<double>::quiet_NaN()));
+  const Expression idf_a = bin(a, BO::kIsDistinctFrom, i64(5));
+  const Expression date_dt = bin(FunctionCallExp("date", {dt}), BO::kEquals,
+                                 ConstantValueExp(Value::Date("2024-02-29")));
+  const Expression date_ts_utc =
+      bin(FunctionCallExp("date", {ts, str("UTC")}), BO::kEquals,
+          ConstantValueExp(Value::Date("2024-02-29")));
+  const Expression date_ts_def =
+      bin(FunctionCallExp("date", {ts}), BO::kEquals,
+          ConstantValueExp(Value::Date("2024-02-29")));
+  const Expression ddiff =
+      bin(FunctionCallExp(
+              "date_diff",
+              {d, ConstantValueExp(Value::Date("2024-01-10")), str("DAY")}),
+          BO::kEquals, i64(5));
+  const Expression dadd_m = bin(
+      bin(bin(d, BO::kGreaterThanEquals,
+              ConstantValueExp(Value::Date("2024-01-01"))),
+          BO::kAnd,
+          bin(d, BO::kLessThanEquals,
+              ConstantValueExp(Value::Date("2024-12-31")))),
+      BO::kAnd,
+      bin(FunctionCallExp("date_add", {d, IntervalExpressionExp(1, "MONTH")}),
+          BO::kEquals, ConstantValueExp(Value::Date("2024-02-29"))));
+  const Expression ymd_feb30 = bin(
+      bin(bin(FunctionCallExp("extract_year", {d}), BO::kEquals, i64(2024)),
+          BO::kAnd,
+          bin(FunctionCallExp("extract_month", {d}), BO::kEquals, i64(2))),
+      BO::kAnd, bin(FunctionCallExp("extract_day", {d}), BO::kEquals, i64(30)));
+  const Expression ymd_ok = bin(
+      bin(bin(FunctionCallExp("extract_year", {d}), BO::kEquals, i64(2024)),
+          BO::kAnd,
+          bin(FunctionCallExp("extract_month", {d}), BO::kEquals, i64(2))),
+      BO::kAnd, bin(FunctionCallExp("extract_day", {d}), BO::kEquals, i64(29)));
+  const Expression abs_i32 =
+      bin(FunctionCallExp("abs", {i32}), BO::kLessThan, i64(5));
+  const Expression rnd0 =
+      bin(FunctionCallExp("round", {x}), BO::kEquals, dbl(0.0));
+  const Expression rnd_neg =
+      bin(FunctionCallExp("round", {x}), BO::kEquals, dbl(-1.0));
+  const Expression flr_n =
+      bin(FunctionCallExp("floor", {n}), BO::kEquals,
+          ConstantValueExp(Value::Numeric(Numeric128::FromInt64(3))));
+  const Expression ceil_d =
+      bin(FunctionCallExp("ceil", {x}), BO::kEquals, dbl(2.5));
+  const Expression or_int = bin(
+      bin(bin(a, BO::kEquals, i64(1)), BO::kAnd, bin(s, BO::kEquals, str("x"))),
+      BO::kOr,
+      bin(bin(a, BO::kEquals, i64(2)), BO::kAnd,
+          bin(s, BO::kEquals, str("y"))));
+
+  const Expression it_rw = rw.Rewrite(is_true_nin, RewriteContext::kValue);
+  const Expression int_rw = rw.Rewrite(is_not_true_nin, RewriteContext::kValue);
+  const Expression if_rw = rw.Rewrite(is_false_nin, RewriteContext::kValue);
+  const Expression esc_rw = rw.Rewrite(esc_like, RewriteContext::kValue);
+  const Expression dadd_rw = rw.Rewrite(dadd_m, RewriteContext::kPredicate);
+  const Expression ymd_ok_rw = rw.Rewrite(ymd_ok, RewriteContext::kPredicate);
+  const Expression ymd_bad_rw =
+      rw.Rewrite(ymd_feb30, RewriteContext::kPredicate);
+  const Expression rnd0_rw = rw.Rewrite(rnd0, RewriteContext::kPredicate);
+  const Expression rnd_neg_rw = rw.Rewrite(rnd_neg, RewriteContext::kPredicate);
+
+  ASSERT_EQ(it_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_FALSE(it_rw->AsConstantValue().GetValue().Truthy());
+  ASSERT_EQ(int_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_TRUE(int_rw->AsConstantValue().GetValue().Truthy());
+  EXPECT_NE(if_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_EQ(rw.Rewrite(str_in1, RewriteContext::kValue)->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(rw.Rewrite(date_str_in1, RewriteContext::kValue)->Type(),
+            TypeTag::kInExp);
+  ASSERT_EQ(esc_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(esc_rw->AsBinaryExpression().Op(), BO::kEquals);
+  EXPECT_EQ(esc_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
+            Value(std::string("a_b")));
+  EXPECT_EQ(rw.Rewrite(trail_like, RewriteContext::kValue)->ToString(),
+            trail_like->ToString());
+  EXPECT_EQ(
+      rw.Rewrite(len0, RewriteContext::kPredicate)->AsBinaryExpression().Op(),
+      BO::kEquals);
+  EXPECT_EQ(rw.Rewrite(len_gt0, RewriteContext::kPredicate)
+                ->AsBinaryExpression()
+                .Op(),
+            BO::kNotEquals);
+  EXPECT_FALSE(rw.Rewrite(len_neg, RewriteContext::kPredicate)
+                   ->AsConstantValue()
+                   .GetValue()
+                   .Truthy());
+  EXPECT_EQ(
+      rw.Rewrite(indf_x, RewriteContext::kPredicate)->AsBinaryExpression().Op(),
+      BO::kEquals);
+  EXPECT_EQ(
+      rw.Rewrite(indf_x, RewriteContext::kValue)->AsBinaryExpression().Op(),
+      BO::kIsNotDistinctFrom);
+  EXPECT_EQ(rw.Rewrite(indf_nan, RewriteContext::kPredicate)
+                ->AsBinaryExpression()
+                .Op(),
+            BO::kIsNotDistinctFrom);
+  EXPECT_EQ(
+      rw.Rewrite(idf_a, RewriteContext::kPredicate)->AsBinaryExpression().Op(),
+      BO::kIsDistinctFrom);
+  EXPECT_EQ(SplitConjuncts(rw.Rewrite(date_dt, RewriteContext::kValue)).size(),
+            2U);
+  EXPECT_EQ(
+      SplitConjuncts(rw.Rewrite(date_ts_utc, RewriteContext::kValue)).size(),
+      2U);
+  EXPECT_EQ(rw.Rewrite(date_ts_def, RewriteContext::kValue)->ToString(),
+            date_ts_def->ToString());
+  EXPECT_EQ(rw.Rewrite(ddiff, RewriteContext::kPredicate)
+                ->AsBinaryExpression()
+                .Right()
+                ->AsConstantValue()
+                .GetValue(),
+            Value::Date("2024-01-15"));
+  ASSERT_EQ(SplitConjuncts(dadd_rw).size(), 2U) << dadd_rw->ToString();
+  EXPECT_EQ(SplitConjuncts(dadd_rw)[0]
+                ->AsBinaryExpression()
+                .Right()
+                ->AsConstantValue()
+                .GetValue(),
+            Value::Date("2024-01-29"));
+  EXPECT_EQ(SplitConjuncts(dadd_rw)[1]
+                ->AsBinaryExpression()
+                .Right()
+                ->AsConstantValue()
+                .GetValue(),
+            Value::Date("2024-01-31"));
+  ASSERT_EQ(ymd_ok_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(ymd_ok_rw->AsBinaryExpression().Op(), BO::kEquals);
+  EXPECT_EQ(
+      ymd_ok_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
+      Value::Date("2024-02-29"));
+  ASSERT_EQ(ymd_bad_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_FALSE(ymd_bad_rw->AsConstantValue().GetValue().Truthy());
+  EXPECT_EQ(
+      SplitConjuncts(rw.Rewrite(abs_i32, RewriteContext::kPredicate)).size(),
+      2U);
+  EXPECT_EQ(
+      SplitConjuncts(rw.Rewrite(flr_n, RewriteContext::kPredicate)).size(), 2U);
+  EXPECT_FALSE(rw.Rewrite(ceil_d, RewriteContext::kPredicate)
+                   ->AsConstantValue()
+                   .GetValue()
+                   .Truthy());
+  EXPECT_EQ(
+      SplitConjuncts(rw.Rewrite(or_int, RewriteContext::kPredicate))[0]->Type(),
+      TypeTag::kInExp);
+
+  for (const double probe : {-1.5, -1.4, -0.5, -0.4, -0.0, 0.0, 0.4, 0.5, 1.5,
+                             std::numeric_limits<double>::quiet_NaN()}) {
+    const Row r({Value(), Value(), Value(), Value(), Value(), Value(probe),
+                 Value(), Value(), Value()});
+    EXPECT_EQ(rnd0_rw->TryEvaluate(r, schema).MoveValue().Truthy(),
+              rnd0->TryEvaluate(r, schema).MoveValue().Truthy())
+        << probe;
+    EXPECT_EQ(rnd_neg_rw->TryEvaluate(r, schema).MoveValue().Truthy(),
+              rnd_neg->TryEvaluate(r, schema).MoveValue().Truthy())
+        << probe;
+  }
+}
+
 }  // namespace tinylamb
