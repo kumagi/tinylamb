@@ -5635,4 +5635,128 @@ TEST_F(OptimizerTest, LogicalPropertiesSection32SqlEndToEnd) {
   EXPECT_TRUE(semi_empty.empty());
 }
 
+TEST_F(OptimizerTest, MixedJoinCdcReorderingSqlEndToEnd) {
+  (void)ExecSqlRows(*rs_, "CREATE TABLE mc_a (id INT64, k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE mc_b (id INT64, k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE mc_c (id INT64, k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE mc_d (id INT64, k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE mc_empty (id INT64, k INT64, v INT64);");
+  (void)ExecSqlRows(
+      *rs_,
+      "INSERT INTO mc_a VALUES (1, 10, 2), (2, 20, 0), (3, 30, 5), "
+      "(4, NULL, 1);");
+  (void)ExecSqlRows(
+      *rs_,
+      "INSERT INTO mc_b VALUES (1, 10, 100), (2, 10, 200), (3, 30, NULL);");
+  (void)ExecSqlRows(
+      *rs_, "INSERT INTO mc_c VALUES (1, 10, 100), (2, 20, 999), (3, 99, 50);");
+  (void)ExecSqlRows(
+      *rs_,
+      "INSERT INTO mc_d VALUES (1, 10, 100), (2, 30, 500), (3, 40, NULL);");
+
+  const std::string explain_text = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT a.id, b.id, c.id FROM (mc_a a LEFT JOIN mc_b b ON "
+      "a.k = b.k) JOIN mc_c c ON a.k = c.k ORDER BY a.id, b.id NULLS LAST, "
+      "c.id;");
+  const auto q1 = ExecSqlRows(
+      *rs_,
+      "SELECT a.id, b.id, c.id FROM (mc_a a LEFT JOIN mc_b b ON a.k = b.k) "
+      "JOIN mc_c c ON a.k = c.k ORDER BY a.id, b.id NULLS LAST, c.id;");
+  const auto q2 = ExecSqlRows(
+      *rs_,
+      "SELECT a.id, b.id, c.id, d.id FROM ((mc_a a JOIN mc_b b ON a.k = b.k) "
+      "LEFT JOIN mc_c c ON b.k = c.k) JOIN mc_d d ON (c.v IS NULL OR "
+      "c.v = d.v) ORDER BY a.id, b.id, c.id NULLS LAST, d.id;");
+  const auto q3_nr = ExecSqlRows(
+      *rs_,
+      "SELECT a.id, b.id, c.id FROM (mc_a a LEFT JOIN mc_b b ON a.k = b.k) "
+      "LEFT JOIN mc_c c ON b.k = c.k ORDER BY a.id, b.id NULLS LAST, "
+      "c.id NULLS LAST;");
+  const auto q3_non_nr = ExecSqlRows(
+      *rs_,
+      "SELECT a.id, b.id, c.id FROM (mc_a a LEFT JOIN mc_b b ON a.k = b.k) "
+      "LEFT JOIN mc_c c ON (b.v IS NULL OR b.v = c.v) ORDER BY a.id, "
+      "b.id NULLS LAST, c.id NULLS LAST;");
+  const auto q4_full = ExecSqlRows(
+      *rs_,
+      "SELECT a.id, c.id, d.id FROM (mc_a a FULL OUTER JOIN mc_c c ON "
+      "a.k = c.k) LEFT JOIN mc_d d ON c.k = d.k ORDER BY a.id NULLS LAST, "
+      "c.id NULLS LAST, d.id NULLS LAST;");
+  const auto q4_right = ExecSqlRows(
+      *rs_,
+      "SELECT c.id, a.id, b.id FROM mc_c c RIGHT JOIN (mc_a a JOIN mc_b b ON "
+      "a.k = b.k) ON a.k = c.k ORDER BY a.id, b.id, c.id NULLS LAST;");
+  const auto q5_exists = ExecSqlRows(
+      *rs_,
+      "SELECT a.id, b.id FROM mc_a a LEFT JOIN mc_b b ON a.k = b.k WHERE "
+      "EXISTS (SELECT 1 FROM mc_c c WHERE c.k = a.k) ORDER BY a.id, "
+      "b.id NULLS LAST;");
+  const auto q5_not_exists = ExecSqlRows(
+      *rs_,
+      "SELECT a.id, b.id FROM mc_a a LEFT JOIN mc_b b ON a.k = b.k WHERE "
+      "NOT EXISTS (SELECT 1 FROM mc_empty e WHERE e.k = a.k) ORDER BY a.id, "
+      "b.id NULLS LAST;");
+  const auto q6_guarded_div = ExecSqlRows(
+      *rs_,
+      "SELECT a.id, b.id, c.id FROM (mc_a a JOIN mc_b b ON a.k = b.k AND "
+      "b.id = 1) LEFT JOIN mc_c c ON a.k = c.k AND 100 / a.v > 0 "
+      "ORDER BY a.id, b.id, c.id NULLS LAST;");
+
+  EXPECT_NE(explain_text.find("join_enumeration"), std::string::npos)
+      << explain_text;
+
+  ASSERT_EQ(q1.size(), 3U);
+  EXPECT_EQ(q1[0][0], Value(int64_t{1}));
+  EXPECT_EQ(q1[0][1], Value(int64_t{1}));
+  EXPECT_EQ(q1[0][2], Value(int64_t{1}));
+  EXPECT_EQ(q1[1][0], Value(int64_t{1}));
+  EXPECT_EQ(q1[1][1], Value(int64_t{2}));
+  EXPECT_EQ(q1[1][2], Value(int64_t{1}));
+  EXPECT_EQ(q1[2][0], Value(int64_t{2}));
+  EXPECT_TRUE(q1[2][1].IsNull());
+  EXPECT_EQ(q1[2][2], Value(int64_t{2}));
+
+  ASSERT_EQ(q2.size(), 5U);
+  EXPECT_EQ(q2[0][0], Value(int64_t{1}));
+  EXPECT_EQ(q2[0][2], Value(int64_t{1}));
+  EXPECT_EQ(q2[0][3], Value(int64_t{1}));
+  EXPECT_EQ(q2[2][0], Value(int64_t{3}));
+  EXPECT_TRUE(q2[2][2].IsNull());
+  EXPECT_EQ(q2[2][3], Value(int64_t{1}));
+  EXPECT_EQ(q2[4][0], Value(int64_t{3}));
+  EXPECT_TRUE(q2[4][2].IsNull());
+  EXPECT_EQ(q2[4][3], Value(int64_t{3}));
+
+  ASSERT_EQ(q3_nr.size(), 5U);
+  EXPECT_EQ(q3_nr[2][0], Value(int64_t{2}));
+  EXPECT_TRUE(q3_nr[2][1].IsNull());
+  EXPECT_TRUE(q3_nr[2][2].IsNull());
+  ASSERT_EQ(q3_non_nr.size(), 11U);
+
+  ASSERT_EQ(q4_full.size(), 5U);
+  EXPECT_EQ(q4_full[0][0], Value(int64_t{1}));
+  EXPECT_EQ(q4_full[0][2], Value(int64_t{1}));
+  EXPECT_TRUE(q4_full[4][0].IsNull());
+  EXPECT_EQ(q4_full[4][1], Value(int64_t{3}));
+  EXPECT_TRUE(q4_full[4][2].IsNull());
+
+  ASSERT_EQ(q4_right.size(), 3U);
+  EXPECT_EQ(q4_right[0][0], Value(int64_t{1}));
+  EXPECT_EQ(q4_right[0][1], Value(int64_t{1}));
+  EXPECT_EQ(q4_right[2][1], Value(int64_t{3}));
+  EXPECT_TRUE(q4_right[2][0].IsNull());
+
+  ASSERT_EQ(q5_exists.size(), 3U);
+  EXPECT_EQ(q5_exists[2][0], Value(int64_t{2}));
+  EXPECT_TRUE(q5_exists[2][1].IsNull());
+  ASSERT_EQ(q5_not_exists.size(), 5U);
+
+  ASSERT_EQ(q6_guarded_div.size(), 1U);
+  EXPECT_EQ(q6_guarded_div[0][0], Value(int64_t{1}));
+  EXPECT_EQ(q6_guarded_div[0][1], Value(int64_t{1}));
+  EXPECT_EQ(q6_guarded_div[0][2], Value(int64_t{1}));
+}
+
 }  // namespace tinylamb

@@ -5218,4 +5218,394 @@ TEST(CascadesTest, LogicalPropertiesSection32GapsAndSharedTreeDerivation) {
   EXPECT_TRUE(normalize::ComputeLogicalTreeProperties(bad, m).empty());
 }
 
+TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
+  auto eq_cols = [](std::string_view l, std::string_view r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+
+  // 1. True-TES 4-table mixed join: ((a ⋈ b) ⟕ c) ⋈_{c.y IS NULL OR c.y=d.y} d
+  //    reorders to a ⋈ ((b ⟕ c) ⋈ d) without poisoning untagged base groups.
+  {
+    const Schema sa("a", {Column("k", ValueType::kInt64)});
+    const Schema sb("b", {Column("k", ValueType::kInt64)});
+    const Schema sc(
+        "c", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64)});
+    const Schema sd("d", {Column("y", ValueType::kInt64)});
+    Memo m;
+    m.SetTableSchemas({{"a", sa}, {"b", sb}, {"c", sc}, {"d", sd}});
+    ASSERT_TRUE(m.TryBuild({"a", "b", "c", "d"}, {}).HasValue());
+    m.SetRelationRows(
+        {{"a", 10000.0}, {"b", 200.0}, {"c", 100.0}, {"d", 50.0}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gd = m.EnsureGroup({"d"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "jt_ab");
+    ASSERT_TRUE(m.AddExpression(gab, m.NewJoin(ga, gb, eq_cols("a.k", "b.k"))));
+    const GroupId gabc = m.EnsureDerivedGroup({"a", "b", "c"}, "jt_abc");
+    ASSERT_TRUE(m.AddExpression(
+        gabc, Memo::NewOuterJoin(gab, gc, eq_cols("b.k", "c.k"), 0)));
+    const Expression non_nr = BinaryExpressionExp(
+        UnaryExpressionExp(ColumnValueExp("c.y"), UnaryOperation::kIsNull),
+        BinaryOperation::kOr, eq_cols("c.y", "d.y"));
+    const GroupId root = m.EnsureDerivedGroup({"a", "b", "c", "d"}, "jt_root");
+    ASSERT_TRUE(m.AddExpression(root, m.NewJoin(gabc, gd, non_nr)));
+
+    SearchEngine se(std::move(m), RuleSet::Default());
+    se.Explore(root);
+
+    const Memo& em = se.GetMemo();
+    EXPECT_TRUE(em.JoinEnumerationClaimed(root));
+    bool found_a_outside_bcd = false;
+    for (const LogicalExpression& ex : em.Get(root).expressions) {
+      if (ex.operation != LogicalOperator::kJoin || ex.children.size() != 2) {
+        continue;
+      }
+      const auto& lr = em.Get(ex.children[0]).relations;
+      const auto& rr = em.Get(ex.children[1]).relations;
+      if ((lr == std::vector<std::string>{"a"} &&
+           rr == std::vector<std::string>{"b", "c", "d"}) ||
+          (rr == std::vector<std::string>{"a"} &&
+           lr == std::vector<std::string>{"b", "c", "d"})) {
+        found_a_outside_bcd = true;
+      }
+    }
+    EXPECT_TRUE(found_a_outside_bcd);
+    for (const std::vector<std::string>& base_rels :
+         {std::vector<std::string>{"b", "c"},
+          std::vector<std::string>{"b", "c", "d"}}) {
+      const GroupId bg = em.FindGroup(base_rels);
+      if (bg != kInvalidGroup) {
+        for (const LogicalExpression& ex : em.Get(bg).expressions) {
+          EXPECT_NE(ex.operation, LogicalOperator::kOuterJoin);
+        }
+      }
+    }
+  }
+
+  // 2. Tagged leaf kSelection is preserved (not replaced by base EnsureGroup)
+  //    and kCrossJoin does not pull unrelated memo.conjuncts_.
+  {
+    const Schema sa(
+        "a", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+    const Schema sb("b", {Column("k", ValueType::kInt64)});
+    const Schema sc("c", {Column("k", ValueType::kInt64)});
+    Memo m;
+    m.SetTableSchemas({{"a", sa}, {"b", sb}, {"c", sc}});
+    ASSERT_TRUE(m.TryBuild({"a", "b", "c"},
+                           {ConjunctInfo{eq_cols("a.k", "b.k"), {"a", "b"}}})
+                    .HasValue());
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId sel_a = m.EnsureDerivedGroup({"a"}, "filt_a");
+    ASSERT_TRUE(m.AddExpression(
+        sel_a, LogicalExpression{
+                   .operation = LogicalOperator::kSelection,
+                   .children = {ga},
+                   .predicate = BinaryExpressionExp(
+                       ColumnValueExp("a.x"), BinaryOperation::kGreaterThan,
+                       ConstantValueExp(Value(int64_t{5})))}));
+    const GroupId cross_ab = m.EnsureDerivedGroup({"a", "b"}, "jt_cross_ab");
+    ASSERT_TRUE(m.AddExpression(
+        cross_ab, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                    .children = {sel_a, gb}}));
+    const GroupId root = m.EnsureDerivedGroup({"a", "b", "c"}, "jt_lo_root");
+    ASSERT_TRUE(m.AddExpression(
+        root, Memo::NewOuterJoin(cross_ab, gc, eq_cols("a.k", "c.k"), 0)));
+
+    SearchEngine se(std::move(m), RuleSet::Default());
+    se.Explore(root);
+
+    const Memo& em = se.GetMemo();
+    EXPECT_TRUE(em.JoinEnumerationClaimed(root));
+    bool found_reordered_cross_preserving_sel = false;
+    for (const LogicalExpression& ex : em.Get(root).expressions) {
+      if (ex.operation != LogicalOperator::kCrossJoin ||
+          ex.children.size() != 2) {
+        continue;
+      }
+      for (size_t s = 0; s < 2; ++s) {
+        const GroupId ac_g = ex.children[s];
+        const GroupId b_g = ex.children[1 - s];
+        if (em.FindGroup(b_g) != em.FindGroup(gb)) {
+          continue;
+        }
+        for (const LogicalExpression& sub : em.Get(ac_g).expressions) {
+          if (sub.operation == LogicalOperator::kOuterJoin &&
+              sub.join_type == 0 && sub.children.size() == 2 &&
+              em.FindGroup(sub.children[0]) == em.FindGroup(sel_a) &&
+              em.FindGroup(sub.children[1]) == em.FindGroup(gc)) {
+            found_reordered_cross_preserving_sel = true;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(found_reordered_cross_preserving_sel);
+  }
+
+  // 3. EmitJoinTreeForTest preserves commuted kFullOuter ON predicates,
+  //    combines multi-edge kInner conjuncts, and never poisons base groups.
+  {
+    const auto b0 = plan_ir::RelBitSet::Single(0);
+    const auto b1 = plan_ir::RelBitSet::Single(1);
+    const auto b2 = plan_ir::RelBitSet::Single(2);
+    const Expression on_fo = eq_cols("a.k", "b.k");
+    const Expression on_in1 = eq_cols("a.x", "b.x");
+    const Expression on_in2 = eq_cols("a.y", "b.y");
+    const std::vector<Expression> preds{on_fo, on_in1, on_in2};
+    const std::vector<join_order::CdcEdge> edges{
+        {.pred_id = 0,
+         .kind = JoinKind::kFullOuter,
+         .ses = b0.Union(b1),
+         .tes = b0.Union(b1),
+         .left = b0,
+         .right = b1,
+         .rules = {},
+         .selectivity = 0.1},
+        {.pred_id = 1,
+         .kind = JoinKind::kInner,
+         .ses = b0.Union(b1),
+         .tes = b0.Union(b1),
+         .left = b0,
+         .right = b1,
+         .rules = {},
+         .selectivity = 0.1},
+        {.pred_id = 2,
+         .kind = JoinKind::kInner,
+         .ses = b0.Union(b1),
+         .tes = b0.Union(b1),
+         .left = b0,
+         .right = b1,
+         .rules = {},
+         .selectivity = 0.1},
+    };
+    auto mk_leaf = [](int idx) {
+      auto n = std::make_shared<join_order::RelDpJoinNode>();
+      n->rel_idx = idx;
+      n->rels = plan_ir::RelBitSet::Single(static_cast<size_t>(idx));
+      return n;
+    };
+    auto mk_join = [](auto l, auto r, JoinKind k) {
+      auto n = std::make_shared<join_order::RelDpJoinNode>();
+      n->rels = l->rels.Union(r->rels);
+      n->left = std::move(l);
+      n->right = std::move(r);
+      n->kind = k;
+      return n;
+    };
+
+    Memo m;
+    ASSERT_TRUE(m.TryBuild({"a", "b", "c"}, {}).HasValue());
+    const GroupId g_fo = m.EnsureDerivedGroup({"a", "b"}, "fo_commuted");
+    EmitJoinTreeForTest(m, g_fo, {"a", "b", "c"},
+                        mk_join(mk_leaf(1), mk_leaf(0), JoinKind::kFullOuter),
+                        &edges, &preds);
+    bool fo_has_on = false;
+    for (const LogicalExpression& ex : m.Get(g_fo).expressions) {
+      if (ex.operation == LogicalOperator::kOuterJoin && ex.join_type == 2 &&
+          ex.predicate && (*ex.predicate)->ToString() == on_fo->ToString()) {
+        fo_has_on = true;
+      }
+    }
+    EXPECT_TRUE(fo_has_on);
+
+    const GroupId g_multi = m.EnsureDerivedGroup({"a", "b"}, "inner_multi");
+    EmitJoinTreeForTest(m, g_multi, {"a", "b", "c"},
+                        mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kInner),
+                        &edges, &preds);
+    bool combined_both = false;
+    for (const LogicalExpression& ex : m.Get(g_multi).expressions) {
+      if (ex.operation == LogicalOperator::kJoin && ex.predicate) {
+        const std::string s = (*ex.predicate)->ToString();
+        if (s.find("a.x") != std::string::npos &&
+            s.find("a.y") != std::string::npos) {
+          combined_both = true;
+        }
+      }
+    }
+    EXPECT_TRUE(combined_both);
+
+    const std::vector<join_order::CdcEdge> lo_edges{
+        {.pred_id = 0,
+         .kind = JoinKind::kLeftOuter,
+         .ses = b0.Union(b1),
+         .tes = b0.Union(b1),
+         .left = b0,
+         .right = b1,
+         .rules = {},
+         .selectivity = 0.1},
+        {.pred_id = 1,
+         .kind = JoinKind::kInner,
+         .ses = b0.Union(b2),
+         .tes = b0.Union(b2),
+         .left = b0,
+         .right = b2,
+         .rules = {},
+         .selectivity = 0.1},
+    };
+    const std::vector<Expression> lo_preds{eq_cols("a.k", "b.k"),
+                                           eq_cols("a.k", "c.k")};
+    const GroupId g_top = m.EnsureDerivedGroup({"a", "b", "c"}, "lo_top");
+    EmitJoinTreeForTest(
+        m, g_top, {"a", "b", "c"},
+        mk_join(mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kLeftOuter),
+                mk_leaf(2), JoinKind::kInner),
+        &lo_edges, &lo_preds);
+    const GroupId base_ab = m.FindGroup({"a", "b"});
+    if (base_ab != kInvalidGroup) {
+      for (const LogicalExpression& ex : m.Get(base_ab).expressions) {
+        EXPECT_NE(ex.operation, LogicalOperator::kOuterJoin);
+      }
+    }
+  }
+
+  // 4. GenerateCdcForRoot resolves unqualified columns, fails closed on
+  //    unmapped columns, blocks unsafe/throwing/volatile predicates, and
+  //    tracks kMark __mark dependencies.
+  {
+    const Schema sa("a", {Column("ak", ValueType::kInt64),
+                          Column("ax", ValueType::kInt64)});
+    const Schema sb("b", {Column("bk", ValueType::kInt64)});
+    const Schema sc("c", {Column("ck", ValueType::kInt64)});
+    Memo m;
+    m.SetTableSchemas({{"a", sa}, {"b", sb}, {"c", sc}});
+    ASSERT_TRUE(m.TryBuild({"a", "b", "c"}, {}).HasValue());
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+
+    // Unqualified `ak = bk` resolves to {0, 1} and allows l-asscom when typed.
+    const GroupId g_unq = m.EnsureDerivedGroup({"a", "b"}, "unq_lo");
+    ASSERT_TRUE(m.AddExpression(
+        g_unq, Memo::NewOuterJoin(ga, gb, eq_cols("ak", "bk"), 0)));
+    const GroupId g_unq_top =
+        m.EnsureDerivedGroup({"a", "b", "c"}, "unq_lo_top");
+    ASSERT_TRUE(
+        m.AddExpression(g_unq_top, m.NewJoin(g_unq, gc, eq_cols("ak", "ck"))));
+    const auto unq_cdc = m.GenerateCdcForRoot(g_unq_top, {"a", "b", "c"});
+    ASSERT_TRUE(unq_cdc.has_value());
+    ASSERT_EQ(unq_cdc->size(), 2U);
+    const auto it_unq_in =
+        std::ranges::find_if(*unq_cdc, [](const join_order::CdcEdge& ce) {
+          return ce.kind == JoinKind::kInner;
+        });
+    ASSERT_NE(it_unq_in, unq_cdc->end());
+    EXPECT_TRUE(it_unq_in->ses.Test(0));
+    EXPECT_TRUE(it_unq_in->ses.Test(2));
+    EXPECT_FALSE(it_unq_in->tes.Test(1));
+
+    // Unmapped column fails closed.
+    const GroupId g_bad = m.EnsureDerivedGroup({"a", "b"}, "bad_unmapped");
+    ASSERT_TRUE(m.AddExpression(
+        g_bad, Memo::NewOuterJoin(ga, gb, eq_cols("no_such_col", "bk"), 0)));
+    EXPECT_FALSE(m.GenerateCdcForRoot(g_bad, {"a", "b"}).has_value());
+
+    // Throwing `1 / a.ax = 1` blocks reordering across `a ⟕ b`.
+    const GroupId g_lo = m.EnsureDerivedGroup({"a", "b"}, "lo_safe");
+    ASSERT_TRUE(m.AddExpression(
+        g_lo, Memo::NewOuterJoin(ga, gb, eq_cols("a.ak", "b.bk"), 0)));
+    const Expression div_pred = BinaryExpressionExp(
+        eq_cols("a.ak", "c.ck"), BinaryOperation::kAnd,
+        BinaryExpressionExp(
+            BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                BinaryOperation::kDivide,
+                                ColumnValueExp("a.ax")),
+            BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1}))));
+    const GroupId g_throw = m.EnsureDerivedGroup({"a", "b", "c"}, "throw_top");
+    ASSERT_TRUE(m.AddExpression(g_throw, m.NewJoin(g_lo, gc, div_pred)));
+    const auto throw_cdc = m.GenerateCdcForRoot(g_throw, {"a", "b", "c"});
+    ASSERT_TRUE(throw_cdc.has_value());
+    const auto it_in =
+        std::ranges::find_if(*throw_cdc, [](const join_order::CdcEdge& ce) {
+          return ce.kind == JoinKind::kInner;
+        });
+    ASSERT_NE(it_in, throw_cdc->end());
+    EXPECT_TRUE(it_in->tes.Test(1));
+
+    // Volatile RAND() also blocks reordering across `a ⟕ b`.
+    const Expression rand_pred =
+        BinaryExpressionExp(eq_cols("a.ak", "c.ck"), BinaryOperation::kAnd,
+                            BinaryExpressionExp(FunctionCallExp("RAND", {}),
+                                                BinaryOperation::kLessThan,
+                                                ConstantValueExp(Value(0.5))));
+    const GroupId g_rand = m.EnsureDerivedGroup({"a", "b", "c"}, "rand_top");
+    ASSERT_TRUE(m.AddExpression(g_rand, m.NewJoin(g_lo, gc, rand_pred)));
+    const auto rand_cdc = m.GenerateCdcForRoot(g_rand, {"a", "b", "c"});
+    ASSERT_TRUE(rand_cdc.has_value());
+    const auto it_rin =
+        std::ranges::find_if(*rand_cdc, [](const join_order::CdcEdge& ce) {
+          return ce.kind == JoinKind::kInner;
+        });
+    ASSERT_NE(it_rin, rand_cdc->end());
+    EXPECT_TRUE(it_rin->tes.Test(1));
+
+    // kMark `__mark` reference forces inner join TES to include b.
+    const GroupId g_mk = m.EnsureDerivedGroup({"a", "b"}, "mark_ab");
+    ASSERT_TRUE(m.AddExpression(
+        g_mk,
+        LogicalExpression{.operation = LogicalOperator::kJoin,
+                          .children = {ga, gb},
+                          .predicate = eq_cols("a.ak", "b.bk"),
+                          .join_type = static_cast<uint8_t>(JoinKind::kMark)}));
+    const Expression mk_pred =
+        BinaryExpressionExp(eq_cols("a.ak", "c.ck"), BinaryOperation::kAnd,
+                            ColumnValueExp(ColumnName("", "__mark")));
+    const GroupId g_mktop = m.EnsureDerivedGroup({"a", "b", "c"}, "mark_top");
+    ASSERT_TRUE(m.AddExpression(g_mktop, m.NewJoin(g_mk, gc, mk_pred)));
+    const auto mk_cdc = m.GenerateCdcForRoot(g_mktop, {"a", "b", "c"});
+    ASSERT_TRUE(mk_cdc.has_value());
+    const auto it_mkin =
+        std::ranges::find_if(*mk_cdc, [](const join_order::CdcEdge& ce) {
+          return ce.kind == JoinKind::kInner;
+        });
+    ASSERT_NE(it_mkin, mk_cdc->end());
+    EXPECT_TRUE(it_mkin->tes.Test(0));
+    EXPECT_TRUE(it_mkin->tes.Test(1));
+    EXPECT_TRUE(it_mkin->tes.Test(2));
+  }
+
+  // 5. Pure-inner multi-cut (7-table cycle: 126 <= 512 cuts emits all 21*2=42
+  //    root join shapes) vs overflow cap (9-table star: 1024 > 512 cuts emits
+  //    res.root + top-4 alt root cuts, capped at <= 10 root join shapes).
+  {
+    std::vector<std::string> cyc_rels;
+    std::vector<ConjunctInfo> cyc_conjs;
+    for (size_t i = 0; i < 7; ++i) {
+      cyc_rels.push_back("c" + std::to_string(i));
+    }
+    for (size_t i = 0; i < 7; ++i) {
+      const std::string& l = cyc_rels[i];
+      const std::string& r = cyc_rels[(i + 1) % 7];
+      cyc_conjs.push_back(ConjunctInfo{eq_cols(l + ".k", r + ".k"), {l, r}});
+    }
+    Memo m_cyc;
+    const GroupId cyc_root = m_cyc.Build(cyc_rels, cyc_conjs);
+    SearchEngine se_cyc(std::move(m_cyc), RuleSet::Default());
+    se_cyc.Explore(cyc_root);
+    EXPECT_TRUE(se_cyc.GetMemo().JoinEnumerationClaimed(cyc_root));
+    EXPECT_EQ(se_cyc.GetMemo().ExpressionCount(cyc_root), 42U);
+
+    std::vector<std::string> star_rels;
+    std::vector<ConjunctInfo> star_conjs;
+    for (size_t i = 0; i < 9; ++i) {
+      star_rels.push_back("s" + std::to_string(i));
+    }
+    for (size_t i = 1; i < 9; ++i) {
+      star_conjs.push_back(ConjunctInfo{eq_cols("s0.k", star_rels[i] + ".k"),
+                                        {"s0", star_rels[i]}});
+    }
+    Memo m_star;
+    const GroupId star_root = m_star.Build(star_rels, star_conjs);
+    SearchEngine se_star(std::move(m_star), RuleSet::Default());
+    se_star.Explore(star_root);
+    EXPECT_TRUE(se_star.GetMemo().JoinEnumerationClaimed(star_root));
+    // Initial Build split (+ commute) + res.root + up to 4 alt root splits
+    // (each x2 commuted) <= 12, strictly below full 8-spoke star's 16 splits.
+    EXPECT_GE(se_star.GetMemo().ExpressionCount(star_root), 4U);
+    EXPECT_LE(se_star.GetMemo().ExpressionCount(star_root), 12U);
+  }
+}
+
 }  // namespace tinylamb::cascades
