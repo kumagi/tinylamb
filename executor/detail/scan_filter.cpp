@@ -1360,7 +1360,7 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
     }
     if (eff_predicate->Type() == TT::kBinaryExp &&
         eff_predicate->AsBinaryExpression().Op() == BO::kOr) {
-      Exprs disjuncts = SplitDisjuncts(eff_predicate);
+      Exprs disjuncts = relational_detail::SplitDisjuncts(eff_predicate);
       const bool had_query = ContainsQuery(eff_predicate);
       if (disjuncts.size() >= 2 && (!had_query || env != nullptr)) {
         bool all_branches_usable = true;
@@ -1384,7 +1384,8 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
             if (expanded_in != branch.residual[0] &&
                 expanded_in->Type() == TT::kBinaryExp &&
                 expanded_in->AsBinaryExpression().Op() == BO::kOr) {
-              const Exprs in_disjuncts = SplitDisjuncts(expanded_in);
+              const Exprs in_disjuncts =
+                  relational_detail::SplitDisjuncts(expanded_in);
               Vec<SimpleComparePredicate> in_simples;
               if (new_branches.size() + in_disjuncts.size() <=
                       kMaxDisjunctiveBranches &&
