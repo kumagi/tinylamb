@@ -5,9 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 
-// Retained for transitive callers in plan/ (e.g. plan/product_plan.cpp).
-#include "executor/detail/query_memory.hpp"
-
 namespace tinylamb {
 
 // Physical hash-join strategy: kInMemory (may reactively spill) or kHybrid
