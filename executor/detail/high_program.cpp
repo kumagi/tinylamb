@@ -1415,7 +1415,7 @@ std::vector<LambProjectionStage::Item> MatchReductionKeys(
 
 std::optional<LambProjectionStage::Item> MatchAggregateChild(
     size_t ordinal, const AggregateExpression& agg, const Schema& input) {
-  if (!LambAggregateTraits::Simple(agg) ||
+  if (!LambAggregateTraits::SimpleRawInput(agg) ||
       (agg.Child() && agg.Child()->Type() == TypeTag::kColumnValue))
     return {};
   return LambProjectionStage::Match(ordinal, agg.Child(), input);
@@ -1439,9 +1439,11 @@ LambAggregateTraits LambAggregateTraits::Analyze(const AggregateExpression& agg,
                            ? &input.GetColumn(*column)
                            : nullptr;
   const bool floating = direct && direct->Type() == ValueType::kDouble;
-  // COUNT and floating AVG can overflow their signed count at merge.
-  out.needs_count_bound = kind == A::kCount || (kind == A::kAvg && floating);
-  if (!Simple(agg)) return out;
+  // COUNT, floating AVG, and kPartial SUM/AVG can overflow their signed count
+  // at merge (kPartial serializes exact count for downstream AVG/empty checks).
+  out.needs_count_bound = kind == A::kCount || (kind == A::kAvg && floating) ||
+                          agg.GetPartialMode() == PartialAggMode::kPartial;
+  if (!SimpleRawInput(agg)) return out;
   const bool extreme = kind == A::kMin || kind == A::kMax;
   out.group_elision = extreme || out.needs_count_bound;
   if (direct && CompactKind(kind)) {

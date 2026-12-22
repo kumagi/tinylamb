@@ -499,6 +499,18 @@ struct LambAggregateTraits {
            !agg.NeedsGroupContext() && !agg.HasInnerGroupBy() &&
            agg.GetPartialMode() == PartialAggMode::kNone;
   }
+  // True for raw-input aggregates whose CompactState accumulation matches kNone
+  // (kPartial SUM/AVG differ only by tracking count and serializing the partial
+  // state blob on finalization).
+  [[nodiscard]] static bool SimpleRawInput(const AggregateExpression& agg) {
+    const auto mode = agg.GetPartialMode();
+    return !agg.Distinct() && !agg.HasWhereFilter() &&
+           !agg.NeedsGroupContext() && !agg.HasInnerGroupBy() &&
+           (mode == PartialAggMode::kNone ||
+            (mode == PartialAggMode::kPartial &&
+             (agg.GetType() == AggregationType::kSum ||
+              agg.GetType() == AggregationType::kAvg)));
+  }
   [[nodiscard]] static bool CompactKind(AggregationType kind) {
     using A = AggregationType;
     return kind == A::kCount || kind == A::kSum || kind == A::kAvg ||

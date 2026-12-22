@@ -3161,7 +3161,7 @@ std::shared_ptr<const StateBindings> ExtendStateBindings(
 
     std::optional<std::pair<size_t, AggregationType>> stage_key;
     std::optional<ExprCandidate> inline_cand;
-    if (agg != nullptr && LambAggregateTraits::Simple(*agg) &&
+    if (agg != nullptr && LambAggregateTraits::SimpleRawInput(*agg) &&
         agg->Child() != nullptr && !ContainsVolatileCall(agg->Child())) {
       if (const auto sk = share_kind(agg->GetType())) {
         const bool is_sum_avg = (*sk == AT::kSum);
@@ -3299,7 +3299,7 @@ void OocGroupAggSink::BindReduction(
       const size_t i = item.output;
       if (i >= aggregates_.size() || stages->outputs[i] != SIZE_MAX ||
           stages->keys[i] != SIZE_MAX || !aggregates_[i] ||
-          !LambAggregateTraits::Simple(*aggregates_[i]))
+          !LambAggregateTraits::SimpleRawInput(*aggregates_[i]))
         continue;
       auto bound = rebind(item, aggregates_[i]->Child());
       if (!bound) continue;
@@ -3375,6 +3375,7 @@ void OocGroupAggSink::BindReduction(
           stages->fused_sum_eligible =
               group_keys_.empty() && aggregates_.size() == 1 &&
               aggregates_[0] && aggregates_[0]->GetType() == AT::kSum &&
+              aggregates_[0]->GetPartialMode() == PartialAggMode::kNone &&
               !AggAcc::AnalyzeShape(aggregates_[0], &input_schema_)
                    .distinct_mode &&
               !stages->has_numeric && !stages->dag &&
@@ -3781,7 +3782,9 @@ struct OocGroupAggSink::CompactState {
       for (size_t a = 0; a < bindings.states.size(); ++a) {
         if (bindings.states[a] == i && a < aggs.size() && aggs[a] != nullptr &&
             (aggs[a]->GetType() == AT::kCount ||
-             aggs[a]->GetType() == AT::kAvg)) {
+             aggs[a]->GetType() == AT::kAvg ||
+             aggs[a]->GetPartialMode() == PartialAggMode::kPartial ||
+             aggs[a]->GetPartialMode() == PartialAggMode::kCombine)) {
           needs_count = true;
         }
       }
@@ -4447,6 +4450,24 @@ struct OocGroupAggSink::CompactState {
     }
     const uint8_t kind = GetKind(rec, f);
     const int64_t count = GetEffectiveCount(rec, f, kind);
+    const PartialAggMode pmode = agg->GetPartialMode();
+    if ((pmode == PartialAggMode::kPartial ||
+         pmode == PartialAggMode::kCombine) &&
+        (agg->GetType() == AT::kSum || agg->GetType() == AT::kAvg)) {
+      if (count == 0 || kind == kKindEmpty) {
+        return Value();
+      }
+      const platform::Int128 int_total =
+          kind == kKindInt64 ? AggStateLayout::LoadInt128(rec, f)
+                             : platform::Int128{0};
+      const double f64 = kind == kKindDouble ? LoadDouble(rec, f) : 0.0;
+      const ExactF64Sum* exact =
+          kind == kKindExact ? LoadExact(rec, f) : nullptr;
+      std::string bytes;
+      RETURN_IF_FAIL(SerializePartialFields(agg, kind, count, int_total, f64,
+                                            exact, &bytes));
+      return Value::Bytes(std::move(bytes));
+    }
     switch (agg->GetType()) {
       case AT::kCount:
         return Value(count);
@@ -5418,6 +5439,13 @@ struct OocGroupAggSink::CompactState {
                 return FinishSlotValue(agg, GroupPtr(gids[base + i]), f);
               });
         };
+        if ((agg->GetPartialMode() == PartialAggMode::kPartial ||
+             agg->GetPartialMode() == PartialAggMode::kCombine) &&
+            (agg->GetType() == AT::kSum || agg->GetType() == AT::kAvg)) {
+          ASSIGN_OR_RETURN(TileColumnView, cv, emit_finished_rows());
+          cols.push_back(cv);
+          continue;
+        }
         switch (agg->GetType()) {
           case AT::kCount: {
             const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
@@ -5582,6 +5610,8 @@ struct OocGroupAggSink::CompactState {
       const std::vector<const AggregateExpression*>& aggs) const {
     for (size_t a = 0; a < na; ++a) {
       if (aggs[a] != nullptr && aggs[a]->GetType() == AT::kSum &&
+          aggs[a]->GetPartialMode() != PartialAggMode::kPartial &&
+          aggs[a]->GetPartialMode() != PartialAggMode::kCombine &&
           (agg_expected_types[a] == VT::kInt64 ||
            agg_expected_types[a] == VT::kDouble ||
            agg_expected_types[a] == VT::kNull)) {
@@ -6060,7 +6090,7 @@ bool OocGroupAggSink::WillTryCompactMode() const noexcept {
   }
   for (const AggregateExpression* agg : aggregates_) {
     if (agg == nullptr) continue;
-    if (!LambAggregateTraits::Simple(*agg) ||
+    if (!LambAggregateTraits::SimpleRawInput(*agg) ||
         !LambAggregateTraits::CompactKind(agg->GetType())) {
       return false;
     }
@@ -6676,7 +6706,7 @@ void OocGroupAggSink::BindAggregateInputs() {
   agg_direct_slots_.resize(aggregates_.size());
   for (size_t ai = 0; ai < aggregates_.size(); ++ai) {
     const auto* agg = aggregates_[ai];
-    if (!agg || !LambAggregateTraits::Simple(*agg)) continue;
+    if (!agg || !LambAggregateTraits::SimpleRawInput(*agg)) continue;
     if (LambAggregateTraits::CountStar(*agg)) {
       agg_direct_slots_[ai].is_count_star = true;
       continue;
@@ -6693,7 +6723,7 @@ void OocGroupAggSink::SetGroupEstimate(size_t domain, size_t rows) {
     return;
   BindAggregateInputs();
   for (const auto* agg : aggregates_) {
-    if (!agg || !LambAggregateTraits::Simple(*agg) ||
+    if (!agg || !LambAggregateTraits::SimpleRawInput(*agg) ||
         !LambAggregateTraits::CompactKind(agg->GetType()))
       return;
   }
@@ -6862,7 +6892,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     if (agg == nullptr) {
       continue;
     }
-    if (!LambAggregateTraits::Simple(*agg)) {
+    if (!LambAggregateTraits::SimpleRawInput(*agg)) {
       all_aggregates_direct_ = false;
       compact_capable_ = false;
       continue;
