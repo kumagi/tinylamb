@@ -1189,25 +1189,32 @@ TEST_F(RptTransferPassTest, ExcludesNativeTemporalKeys) {
 
   const RptTransferPlan plan = ExtractRptForwardPlan(ImportHigh(join));
 
-  EXPECT_EQ(plan.components_analyzed, 0U);
-  EXPECT_TRUE(plan.edges.empty());
+  EXPECT_EQ(plan.components_analyzed, 1U);
+  ASSERT_EQ(plan.edges.size(), 1U);
+  EXPECT_EQ(plan.edges.front().key_types,
+            (std::vector<ValueType>{ValueType::kTime}));
 }
 
 TEST_F(RptTransferPassTest, ExtendedKeyTypesRecognizedAndGatedForSink) {
   Column ci_col("ci", ValueType::kVarChar);
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
   const std::vector<Column> extended_cols{
-      Column("d", ValueType::kDouble),     Column("num", ValueType::kNumeric),
-      Column("b", ValueType::kBytes),      ci_col,
-      Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
-      Column("tm", ValueType::kTime),      Column("iv", ValueType::kInterval),
+      Column("d", ValueType::kDouble),
+      Column("b", ValueType::kBytes),
+      ci_col,
+      Column("ts", ValueType::kTimestamp),
+      Column("dt", ValueType::kDatetime),
+      Column("iv", ValueType::kInterval),
   };
   for (const Column& col : extended_cols) {
     EXPECT_TRUE(IsTransferableKeyType(col)) << col.Name().ToString();
     EXPECT_FALSE(SupportsTransferKeyType(col)) << col.Name().ToString();
   }
+  EXPECT_FALSE(IsTransferableKeyType(Column("num", ValueType::kNumeric)));
+  EXPECT_FALSE(SupportsTransferKeyType(Column("num", ValueType::kNumeric)));
   EXPECT_TRUE(SupportsTransferKeyType(Column("i", ValueType::kInt64)));
   EXPECT_TRUE(SupportsTransferKeyType(Column("dt", ValueType::kDate)));
+  EXPECT_TRUE(SupportsTransferKeyType(Column("tm", ValueType::kTime)));
   EXPECT_TRUE(SupportsTransferKeyType(Column("s", ValueType::kVarChar)));
 
   auto ctx = database_->BeginContext();

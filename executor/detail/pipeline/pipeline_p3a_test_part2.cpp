@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -46,6 +47,7 @@
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
+#include "plan/rpt_transfer_pass.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "type/row_block_codec.hpp"
@@ -2958,6 +2960,336 @@ TEST(PipelineP3aTest,
     jc.reset();
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   }
+}
+
+TEST(PipelineP3aTest,
+     OocTransferFilterBuildSinkExtendedTypesAndZeroFalseNegatives) {
+  struct CaptureFilterSource final : PipelineSource {
+    Status Open(PipelineContext* /*ctx*/) override { return Status::kSuccess; }
+    StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* /*out*/,
+                             size_t /*max_rows*/) override {
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+        ValueType /*type*/) override {
+      single_[column] = group;
+      return true;
+    }
+    bool AttachCompositeRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group,
+        const std::vector<slot_t>& /*columns*/,
+        const std::vector<ValueType>& /*types*/,
+        const std::vector<bool>& /*ci*/) override {
+      composite_ = group;
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override { return "Capture"; }
+    std::map<slot_t, std::shared_ptr<const RuntimeFilterGroup>> single_;
+    std::shared_ptr<const RuntimeFilterGroup> composite_;
+  };
+
+  EXPECT_FALSE(IsTransferableKeyType(Column("n", ValueType::kNumeric)));
+  EXPECT_FALSE(SupportsTransferKeyType(Column("n", ValueType::kNumeric)));
+  EXPECT_TRUE(SupportsTransferKeyType(Column("tm", ValueType::kTime)));
+
+  const std::string db_name = "rpt_ext_rf_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema(
+      "ext_t",
+      {Column("id", ValueType::kInt64), Column("d", ValueType::kDouble),
+       Column("b", ValueType::kBytes), ci_col,
+       Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("num", ValueType::kNumeric)});
+
+  const double pos_zero = 0.0;
+  const double neg_zero = -0.0;
+  const double pos_inf = std::numeric_limits<double>::infinity();
+  const double neg_inf = -std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::string b0("a\0b", 3);
+  const std::string b1("AbC", 3);
+  const std::string b2("abc", 3);
+  const std::string b3("a\0c", 3);
+  const Value ts0 = Value::Timestamp({100, 5, 0});
+  const Value ts1 = Value::Timestamp({200, 9, 0});
+  const Value dt0 = Value::Datetime({300, 1, 0});
+  const Value dt1 = Value::Datetime({400, 2, 0});
+  const Value tm0 = Value::TimeFromNanos(1'000'000);
+  const Value tm1 = Value::TimeFromNanos(9'000'000);
+  const Value iv0 = Value::Interval({1, 2, 3});
+  const Value iv1 = Value::Interval({4, 5, 6});
+  const Value num0 = Value::Numeric(Numeric128::FromInt64(10));
+  const Value num1 = Value::Numeric(Numeric128::FromInt64(20));
+
+  const std::vector<Row> probe_rows{
+      Row({Value(int64_t{0}), Value(pos_zero), Value::Bytes(b0), Value("Alpha"),
+           ts0, dt0, tm0, iv0, num0}),
+      Row({Value(int64_t{1}), Value(neg_zero), Value::Bytes(b1), Value("alpha"),
+           ts0, dt1, tm0, iv1, num1}),
+      Row({Value(int64_t{2}), Value(-2.5), Value::Bytes(b2), Value("BETA"), ts1,
+           dt0, tm1, iv0, num0}),
+      Row({Value(int64_t{3}), Value(pos_inf), Value::Bytes(b3), Value("gamma"),
+           ts1, dt1, tm1, iv1, num1}),
+      Row({Value(int64_t{4}), Value(nan), Value::Bytes("z"), Value("delta"),
+           Value::Timestamp({500, 0, 0}), Value::Datetime({500, 0, 0}),
+           Value::TimeFromNanos(5'000'000), Value::Interval({7, 8, 9}),
+           Value::Numeric(Numeric128::FromInt64(30))}),
+      Row({Value(int64_t{5}), Value(1.5), Value::Bytes("miss"), Value("miss"),
+           Value::Timestamp({600, 0, 0}), Value::Datetime({600, 0, 0}),
+           Value::TimeFromNanos(6'000'000), Value::Interval({9, 9, 9}),
+           Value::Numeric(Numeric128::FromInt64(40))}),
+      Row({Value(int64_t{6}), Value(neg_inf), Value::Bytes("miss2"),
+           Value("miss2"), Value::Timestamp({700, 0, 0}),
+           Value::Datetime({700, 0, 0}), Value::TimeFromNanos(7'000'000),
+           Value::Interval({8, 8, 8}),
+           Value::Numeric(Numeric128::FromInt64(50))}),
+      Row({Value(int64_t{7}), Value(), Value(), Value(), Value(), Value(),
+           Value(), Value(), Value()}),
+  };
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(w, schema));
+    for (const Row& row : probe_rows) {
+      ASSERT_SUCCESS(table.Insert(w.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(ro, "ext_t"));
+
+  struct BuildResult {
+    std::vector<int64_t> ids;
+    bool has_rf{false};
+    bool rejects_all{false};
+    bool has_string_filter{false};
+    bool string_case_insensitive{false};
+    bool has_bounds{false};
+    bool has_minmax{false};
+    size_t targets_attached{0};
+  };
+
+  auto run_col = [&](slot_t col, ValueType vt,
+                     const std::vector<Value>& build_vals,
+                     bool force_spill) -> BuildResult {
+    BuildResult res;
+    QueryMemoryCoordinator coordinator(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(size_t{16} << 20));
+    PipelineContext ctx(&ro, std::move(grant), 2);
+    {
+      auto scan = std::make_shared<ParallelTableScanSource>(&table, schema);
+      auto capture = std::make_shared<CaptureFilterSource>();
+      {
+        const Schema bschema("b", {Column("k", vt)});
+        OocTransferFilterBuildSink sink({0}, {vt}, "RptExtTest", {0},
+                                        build_vals.size());
+        sink.AddTarget(scan, {col});
+        sink.AddTarget(capture, {col});
+        EXPECT_SUCCESS(sink.Init(&ctx, 2));
+        if (!build_vals.empty()) {
+          const size_t split =
+              force_spill ? (build_vals.size() + 1) / 2 : build_vals.size();
+          DataChunk w0(bschema, split);
+          for (size_t i = 0; i < split; ++i) {
+            w0.Append(Row({build_vals[i]}));
+          }
+          EXPECT_SUCCESS(sink.Consume(&ctx, 0, w0));
+          if (force_spill) {
+            EXPECT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+          }
+          if (split < build_vals.size()) {
+            DataChunk w1(bschema, build_vals.size() - split);
+            for (size_t i = split; i < build_vals.size(); ++i) {
+              w1.Append(Row({build_vals[i]}));
+            }
+            EXPECT_SUCCESS(sink.Consume(&ctx, 1, w1));
+          }
+        }
+        EXPECT_SUCCESS(sink.Combine(&ctx));
+        auto fin = sink.Finalize(&ctx);
+        EXPECT_TRUE(fin.HasValue()) << fin.GetStatus();
+        res.targets_attached = sink.TargetsAttached();
+      }
+      if (auto it = capture->single_.find(col);
+          it != capture->single_.end() && it->second != nullptr) {
+        const auto& rf = *it->second;
+        res.has_rf = true;
+        res.rejects_all = rf.RejectsAll();
+        res.has_string_filter = rf.HasStringFilter();
+        res.string_case_insensitive = rf.StringCaseInsensitive();
+        res.has_bounds = rf.has_bounds();
+        res.has_minmax = rf.Has(RuntimeFilterKind::kMinMax);
+      }
+      EXPECT_SUCCESS(scan->Open(&ctx));
+      DataChunk out;
+      for (;;) {
+        auto more = scan->NextBatch(&ctx, &out, 1024);
+        EXPECT_SUCCESS(more.GetStatus());
+        if (!more.HasValue() || !more.Value()) break;
+        for (size_t i = 0; i < out.Size(); ++i) {
+          res.ids.push_back(out.RowAt(i)[0].value.int_value);
+        }
+      }
+      std::sort(res.ids.begin(), res.ids.end());
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    return res;
+  };
+
+  auto expect_contains = [](const std::vector<int64_t>& actual,
+                            const std::vector<int64_t>& required,
+                            const char* label) {
+    for (int64_t id : required) {
+      EXPECT_NE(std::find(actual.begin(), actual.end(), id), actual.end())
+          << label << " missing id=" << id;
+    }
+  };
+
+  // kDouble: bloom-only (no MinMax/bounds), -0.0 == +0.0, NaN passthrough.
+  for (bool spill : {false, true}) {
+    const auto r = run_col(
+        1, ValueType::kDouble,
+        {Value(pos_zero), Value(-2.5), Value(pos_inf), Value(nan), Value()},
+        spill);
+    ASSERT_TRUE(r.has_rf);
+    EXPECT_FALSE(r.rejects_all);
+    EXPECT_FALSE(r.has_string_filter);
+    EXPECT_FALSE(r.has_bounds);
+    EXPECT_FALSE(r.has_minmax);
+    EXPECT_EQ(r.targets_attached, 2U);
+    expect_contains(r.ids, {0, 1, 2, 3, 4},
+                    spill ? "double_spill" : "double_exact");
+    EXPECT_EQ(std::find(r.ids.begin(), r.ids.end(), 7), r.ids.end());
+  }
+  {
+    const auto all_nan = run_col(1, ValueType::kDouble, {Value(nan)}, false);
+    EXPECT_FALSE(all_nan.has_rf);
+    EXPECT_EQ(all_nan.targets_attached, 0U);
+    EXPECT_EQ(all_nan.ids, (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+  }
+  {
+    const auto empty = run_col(1, ValueType::kDouble, {}, false);
+    ASSERT_TRUE(empty.has_rf);
+    EXPECT_TRUE(empty.rejects_all);
+    EXPECT_EQ(empty.ids, (std::vector<int64_t>{}));
+  }
+
+  // kBytes: case-sensitive and embedded '\0' preserved.
+  for (bool spill : {false, true}) {
+    const auto r =
+        run_col(2, ValueType::kBytes,
+                {Value::Bytes(b0), Value::Bytes(b1), Value()}, spill);
+    ASSERT_TRUE(r.has_rf);
+    EXPECT_TRUE(r.has_string_filter);
+    EXPECT_FALSE(r.string_case_insensitive);
+    EXPECT_EQ(r.targets_attached, 2U);
+    if (!spill) {
+      EXPECT_EQ(r.ids, (std::vector<int64_t>{0, 1}));
+    } else {
+      expect_contains(r.ids, {0, 1}, "bytes_spill");
+      EXPECT_EQ(std::find(r.ids.begin(), r.ids.end(), 7), r.ids.end());
+    }
+  }
+
+  // kVarChar (und:ci): case-insensitive on both exact and bloom-overflow paths.
+  for (bool spill : {false, true}) {
+    const auto r =
+        run_col(3, ValueType::kVarChar, {Value("alpha"), Value()}, spill);
+    ASSERT_TRUE(r.has_rf);
+    EXPECT_TRUE(r.has_string_filter);
+    EXPECT_TRUE(r.string_case_insensitive);
+    EXPECT_EQ(r.targets_attached, 2U);
+    if (!spill) {
+      EXPECT_EQ(r.ids, (std::vector<int64_t>{0, 1}));
+    } else {
+      expect_contains(r.ids, {0, 1}, "varchar_ci_spill");
+      EXPECT_EQ(std::find(r.ids.begin(), r.ids.end(), 7), r.ids.end());
+    }
+  }
+
+  // TIMESTAMP, DATETIME, TIME, INTERVAL.
+  for (bool spill : {false, true}) {
+    const auto ts = run_col(4, ValueType::kTimestamp, {ts0, Value()}, spill);
+    ASSERT_TRUE(ts.has_rf);
+    EXPECT_FALSE(ts.string_case_insensitive);
+    if (!spill) {
+      EXPECT_EQ(ts.ids, (std::vector<int64_t>{0, 1}));
+    } else {
+      expect_contains(ts.ids, {0, 1}, "ts_spill");
+    }
+
+    const auto dt = run_col(5, ValueType::kDatetime, {dt0, Value()}, spill);
+    ASSERT_TRUE(dt.has_rf);
+    EXPECT_FALSE(dt.string_case_insensitive);
+    if (!spill) {
+      EXPECT_EQ(dt.ids, (std::vector<int64_t>{0, 2}));
+    } else {
+      expect_contains(dt.ids, {0, 2}, "dt_spill");
+    }
+
+    const auto tm = run_col(6, ValueType::kTime, {tm0, Value()}, spill);
+    ASSERT_TRUE(tm.has_rf);
+    if (!spill) {
+      EXPECT_EQ(tm.ids, (std::vector<int64_t>{0, 1}));
+    } else {
+      expect_contains(tm.ids, {0, 1}, "tm_spill");
+    }
+
+    const auto iv = run_col(7, ValueType::kInterval, {iv0, Value()}, spill);
+    ASSERT_TRUE(iv.has_rf);
+    EXPECT_FALSE(iv.string_case_insensitive);
+    if (!spill) {
+      EXPECT_EQ(iv.ids, (std::vector<int64_t>{0, 2}));
+    } else {
+      expect_contains(iv.ids, {0, 2}, "iv_spill");
+    }
+  }
+
+  // kNumeric stays excluded from sink publishing and scan attachment.
+  {
+    const auto num = run_col(8, ValueType::kNumeric, {num0, num1}, false);
+    EXPECT_FALSE(num.has_rf);
+    EXPECT_EQ(num.targets_attached, 0U);
+    EXPECT_EQ(num.ids, (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+  }
+
+  // Extended types must keep composite tuple tracking disabled.
+  {
+    QueryMemoryCoordinator coordinator(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(size_t{16} << 20));
+    PipelineContext ctx(&ro, std::move(grant), 1);
+    auto capture = std::make_shared<CaptureFilterSource>();
+    {
+      const Schema bschema("bc", {Column("id", ValueType::kInt64),
+                                  Column("b", ValueType::kBytes)});
+      OocTransferFilterBuildSink sink({0, 1},
+                                      {ValueType::kInt64, ValueType::kBytes},
+                                      "RptExtComposite", {0, 0}, 2);
+      sink.AddTarget(capture, {0, 2});
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      DataChunk chunk(bschema, 2);
+      chunk.Append(Row({Value(int64_t{0}), Value::Bytes(b0)}));
+      chunk.Append(Row({Value(int64_t{1}), Value::Bytes(b1)}));
+      ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+    }
+    EXPECT_NE(capture->single_[0], nullptr);
+    EXPECT_NE(capture->single_[2], nullptr);
+    EXPECT_EQ(capture->composite_, nullptr);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 }  // namespace

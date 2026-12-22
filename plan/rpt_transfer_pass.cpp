@@ -355,7 +355,6 @@ bool IsTransferableKeyType(const Column& col) noexcept {
     case ValueType::kInt64:
     case ValueType::kDate:
     case ValueType::kDouble:
-    case ValueType::kNumeric:
     case ValueType::kBytes:
     case ValueType::kTimestamp:
     case ValueType::kDatetime:
@@ -375,7 +374,8 @@ bool SupportsTransferKeyType(const Column& col) noexcept {
   if (col.Type() == ValueType::kVarChar) {
     return CollationOf(col.GetCollation()) != Collation::kCaseInsensitive;
   }
-  return col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate;
+  return col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate ||
+         col.Type() == ValueType::kTime;
 }
 
 RptTransferPlan ExtractRptForwardPlan(const HighProgram& high,
