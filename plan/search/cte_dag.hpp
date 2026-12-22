@@ -9,8 +9,6 @@
 
 namespace tinylamb::cascades {
 
-inline constexpr size_t kMaxMemoLeavesForInline = 63;
-
 struct CteCostProfile {
   std::string name;
   size_t ref_count{0};
@@ -21,9 +19,6 @@ struct CteCostProfile {
   double avg_row_bytes{64.0};
   // Estimated filter selectivities pushed into each reference if inlined.
   std::vector<double> per_ref_pushdown_sel{};
-  // Total Memo leaf count if this CTE is inlined across all references; 0
-  // skips the Wave E RelBitSet guard (wave_d_design.md §4.2 item 11).
-  size_t inlined_total_leaves{0};
 };
 
 struct CteDecision {
@@ -34,15 +29,14 @@ struct CteDecision {
 
 // Cost-based decision for CTE inlining vs shared materialization (Phase 5D).
 // Accounts for:
-//   - Mandatory materialization for recursive, volatile, or >63-leaf CTEs.
+//   - Mandatory materialization for recursive or volatile CTEs.
 //   - Single-reference non-recursive CTEs always inline (zero duplication).
 //   - Multi-reference CTEs compare `compute + write + K * read` against
 //     `sum_i(compute * pushdown_benefit(sel_i))`.
 [[nodiscard]] inline CteDecision DecideCteMaterialization(
     const CteCostProfile& cte) noexcept {
   CteDecision d;
-  if (cte.is_recursive || cte.is_volatile ||
-      cte.inlined_total_leaves > kMaxMemoLeavesForInline) {
+  if (cte.is_recursive || cte.is_volatile) {
     d.materialize = true;
     return d;
   }

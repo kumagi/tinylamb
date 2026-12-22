@@ -459,9 +459,6 @@ ComputeLogicalTreeProperties(const LogicalNode& root,
                              const cascades::Memo& ctx_memo) {
   std::set<std::string> rels;
   CollectAllRelations(root, &rels);
-  if (rels.size() >= 64) {
-    return {};
-  }
   cascades::Memo scratch;
   for (const std::string& r : rels) {
     if (!scratch.RegisterAuxRelation(r)) {

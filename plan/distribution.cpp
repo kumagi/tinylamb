@@ -514,7 +514,7 @@ void EstimateTransfers(DistributedStage& stage) {
 }
 StatusOr<BestPlan> OptimizeStage(DistributedStage& stage,
                                  const std::vector<NamedExpression>* group) {
-  if (!stage.ranks || stage.inputs.empty() || stage.inputs.size() >= 64 ||
+  if (!stage.ranks || stage.inputs.empty() ||
       stage.edges.size() + 1 != stage.inputs.size() ||
       !std::isfinite(stage.stream_cost) || !std::isfinite(stage.row_cost) ||
       stage.stream_cost < 0 || stage.row_cost < 0)

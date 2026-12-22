@@ -5333,7 +5333,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       // opaque kDerivedPlan fence so apply_decorrelate and physical rules see
       // the base table, indexes, and statistics directly.
       if (spec.inner_having == nullptr && spec.from.size() == 1 &&
-          root_rels.size() + di + 1 < 63 && !rctx.tables.contains(sub_rel) &&
+          !rctx.tables.contains(sub_rel) &&
           rg::find(q.from_, spec.from[0]) == q.from_.end() &&
           rg::find(root_rels, spec.from[0]) == root_rels.end() &&
           !rg::any_of(spec.inner_conjs, HasQuery) &&

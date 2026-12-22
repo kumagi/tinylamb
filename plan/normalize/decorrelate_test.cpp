@@ -315,14 +315,22 @@ TEST(DecorrelateTest, CostBasedMagicSetsSelectivityGate) {
   EXPECT_FALSE(ShouldUseMagicSetDomain(8000.0, 10000.0, 50000.0, false));
   EXPECT_FALSE(ShouldUseMagicSetDomain(10.0, 10000.0, 50000.0, true));
 
-  cascades::CteCostProfile too_wide{
-      .name = "wide_cte",
+  cascades::CteCostProfile volatile_cte{
+      .name = "vol_cte",
+      .ref_count = 1,
+      .is_volatile = true,
+      .base_compute_cost = 100.0,
+      .output_rows = 100.0,
+  };
+  EXPECT_TRUE(cascades::DecideCteMaterialization(volatile_cte).materialize);
+  cascades::CteCostProfile selective_cte{
+      .name = "sel_cte",
       .ref_count = 2,
       .base_compute_cost = 100.0,
       .output_rows = 100.0,
-      .inlined_total_leaves = cascades::kMaxMemoLeavesForInline + 1,
+      .per_ref_pushdown_sel = {0.1, 0.1},
   };
-  EXPECT_TRUE(cascades::DecideCteMaterialization(too_wide).materialize);
+  EXPECT_FALSE(cascades::DecideCteMaterialization(selective_cte).materialize);
 }
 
 TEST(DecorrelateTest, Stage1bApplyDecorrelateInvokesNeumannKemperPass) {

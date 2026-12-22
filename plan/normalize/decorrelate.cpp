@@ -51,8 +51,6 @@ using StrSet = std::unordered_set<Str>;
 using StrVec = std::vector<Str>;
 using NodePtr = std::unique_ptr<LogicalNode>;
 
-constexpr size_t kMaxMemoRelationsForMagicDomain = 62;
-
 bool ExprTouchesRels(const Expr& e, const StrSet& rels) {
   if (!e || rels.empty()) {
     return false;
@@ -574,10 +572,6 @@ bool TryDecorrelateSelection(NodePtr& node, JoinKind kind,
         return false;
       }
     }
-    if (node->kids[0]->relations.size() * 2 + inner_set.size() >
-        kMaxMemoRelationsForMagicDomain) {
-      return false;
-    }
     NodePtr e_local = std::move(inner->kids[0]);
     if (!local_conjs.empty()) {
       e_local =
@@ -786,11 +780,8 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
       options.enable_cost_based_magic_sets &&
       ShouldUseMagicSetDomain(options.domain_rows_hint, options.inner_rows_hint,
                               options.inner_cost_hint, options.inner_volatile);
-  const bool can_magic =
-      node->kids[0]->relations.size() * 2 + inner_set.size() <=
-          kMaxMemoRelationsForMagicDomain &&
-      CanCloneForMagicDomain(*node->kids[0]) &&
-      DemandGuardSafeToDuplicate(options.demand_guard);
+  const bool can_magic = CanCloneForMagicDomain(*node->kids[0]) &&
+                         DemandGuardSafeToDuplicate(options.demand_guard);
   const bool use_magic =
       (need_magic_for_having || need_magic_for_guard || use_magic_cost) &&
       can_magic;
