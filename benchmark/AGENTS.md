@@ -46,9 +46,31 @@ not fetched for normal builds).
   (**`EXCLUDE_FROM_ALL`**): external-client three-engine TPC-C TCP benchmark
   driver (`TINYLAMB_TPCC_EXTERNAL_ONLY=1`; build explicitly with
   `--target tinylamb_tpcc_three_benchmark`).
-- `tpcds_benchmark.cpp`, `tpcds_compare.cpp`, `tpcc_tcp_benchmark.cpp`,
-  `spsc_aggregation_benchmark.cpp`, `wasm_spike/` — TPC-DS, external-client
-  TPC-C, SPSC aggregation, and WASM execution spike runners/benchmarks.
+- `tpcds_benchmark.cpp` + `tpcds_fixture.hpp` + `tpcds_queries.hpp` →
+  `tinylamb_tpcds_benchmark`: self-contained TPC-DS subset benchmark (default
+  `DOUBLE` DDL and RNG kept unchanged for baseline comparability). Releases each
+  generated table vector immediately after `Table::Insert` so high-scale runs
+  (`--scale 10` / `--scale 30`) do not retain fixture rows in RSS during
+  `ANALYZE` and queries. Supports opt-in `--numeric` (`NUMERIC(18, 2)` via
+  `NumericDdl()` + `ConvertRowDoublesToNumeric()`), `--reopen` (close and
+  reopen the DB after `ANALYZE` before running queries), and `--audit` (appends
+  `stages=`, `granted_bytes=`, `spill_bytes=`, `materialized_bytes=` to
+  `TPCDS_PROFILE` without altering its `roadmap_bench.py` prefix, plus a
+  trailing `TPCDS_AUDIT_SUMMARY` line).
+- `cardinality_oracle_benchmark.cpp` →
+  `tinylamb_cardinality_oracle_benchmark` (**`EXCLUDE_FROM_ALL`**): offline
+  3-way optimizer error decomposition harness (CE vs search-space vs cost-model
+  error) using `OptimizerOptions::cardinality_oracle` over a deterministic
+  skewed/correlated 5-table schema (6 SPJ queries: chain, star, cyclic
+  triangle, 5-table snowflake). Computes exact induced subset cardinalities,
+  verifies 0 row-count diffs across all deduplicated candidate plans, and
+  reports telescoping `ce_ratio`, `search_ratio`, `cost_ratio`, `total_ratio`
+  plus optional `--json` output (supports `--scale`, `--runs`, `--warmup`,
+  `--max-perms`, `--dop`, `--timeout-ms`, `--query`, `--reopen`, `--keep-db`,
+  `--force`).
+- `tpcds_compare.cpp`, `spsc_aggregation_benchmark.cpp`, `wasm_spike/` —
+  TPC-DS comparison, SPSC aggregation, and WASM execution spike
+  runners/benchmarks.
 
 Gate: `../scripts/bench_gate.py` compares against `../BenchmarkHistory.md`
 (paths relative to this directory; both files live at the repository root).
