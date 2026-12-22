@@ -36,6 +36,7 @@
 #include "executor/detail/ooc/partition_memory.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -357,9 +358,9 @@ class OocGroupAggSink final : public PipelineSink {
   OocGroupAggSink& operator=(OocGroupAggSink&&) = delete;
   ~OocGroupAggSink() override;
   bool AcceptsMultiplicity() const override;
-  StatusOr<bool> TryConsumeWeighted(PipelineContext* ctx, size_t worker_id,
-                                    const DataChunk& input,
-                                    std::span<const uint32_t> weights) override;
+  StatusOr<bool> TryConsumeWeightedTile(
+      PipelineContext* ctx, size_t worker_id, const TileView& input,
+      std::span<const uint32_t> weights) override;
   void BindReduction(HighRows rows, HighMultiplicity multiplicity,
                      std::shared_ptr<const StateBindings> bindings,
                      std::span<const LambProjectionStage::Item> children = {},
@@ -378,13 +379,14 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{64} << 10;
   }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
   Status Combine(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
@@ -600,10 +602,10 @@ class OocGroupAggSink final : public PipelineSink {
   struct ChildBatch;
   std::unique_ptr<ChildBatch> child_batch_;
   [[nodiscard]] Status ConsumeGroupJoinBatch(
-      PipelineContext* ctx, const DataChunk& input, size_t active_rows,
+      PipelineContext* ctx, const TileView& input, size_t active_rows,
       bool use_selection, ChildBatch& children, bool* handled);
   [[nodiscard]] Status TryConsumeCompactChunk(
-      PipelineContext* ctx, const DataChunk& input, size_t active_rows,
+      PipelineContext* ctx, const TileView& input, size_t active_rows,
       bool use_selection, bool always_spill, bool* handled,
       ChildBatch& children, std::span<const uint32_t> weights = {});
   [[nodiscard]] Status FlushPartialTableToPartitioner();
@@ -644,7 +646,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<const ChildStages> child_stages_;
   const Child* ChildStage(size_t i) const;
   StatusOr<AggregateInputView> EvaluateChild(PipelineContext* ctx, size_t i,
-                                             const DataChunk& input,
+                                             const TileView& input,
                                              ChildBatch& batch,
                                              ColumnVector& scratch);
   uint64_t lamb_agg_batches_{}, lamb_agg_jit_attempts_{},
@@ -744,9 +746,10 @@ class OocStreamGroupAggSource final : public PipelineSource {
       std::vector<Expression> agg_expressions, Expression having_predicate,
       Schema output_schema, std::string label = "StreamAggregate",
       std::string explain_header = "", bool require_ordered_input = false);
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
@@ -774,14 +777,15 @@ class OocStreamGroupAggSource final : public PipelineSource {
   std::unique_ptr<PipelineGroupTable> active_table_;
   Row active_key_;
   bool have_active_group_{false};
-  DataChunk in_chunk_;
-  DataChunk scratch_chunk_;
-  size_t in_idx_{0};
+  TileArena in_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView in_tile_;
+  uint32_t in_idx_{0};
   bool opened_{false};
   bool upstream_eof_{false};
   bool finished_{false};
   uint64_t input_rows_{0};
   uint64_t output_groups_{0};
+  StagedRowTileBuffer pending_out_;
 };
 
 class PipelineJoinHashIndex {

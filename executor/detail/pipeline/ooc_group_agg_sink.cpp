@@ -26,6 +26,7 @@
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -160,11 +161,45 @@ StatusOr<bool> EvaluateHavingOnRow(
   return relational_detail::Truthy(verdict);
 }
 
+uint32_t ClampAggTileRows(size_t max_rows) noexcept {
+  return static_cast<uint32_t>(
+      std::min<size_t>(max_rows, TileBuilder::kMaxRows));
+}
+
+bool HasUnresolvedRowRef(const TileView& tile) noexcept {
+  return std::ranges::any_of(tile.Columns(), [](const TileColumnView& col) {
+    return col.encoding == TileEncoding::kRowRef ||
+           col.phys_type.kind == PhysTypeKind::kRowRef;
+  });
+}
+
+bool SelectionHasNullRow(const TileView& tile) noexcept {
+  return tile.HasSelection() &&
+         std::ranges::any_of(tile.Selection(),
+                             [](uint32_t r) { return r == kNullRowIndex; });
+}
+
+bool SelectionHasOutOfRangeRow(const TileView& tile) noexcept {
+  if (!tile.HasSelection()) return false;
+  const uint32_t phys_n = tile.PhysicalSize();
+  return std::ranges::any_of(tile.Selection(), [phys_n](uint32_t r) {
+    return r != kNullRowIndex && r >= phys_n;
+  });
+}
+
+std::span<const uint64_t> TileNullSpan(const TileColumnView& col) noexcept {
+  return col.null_bm != nullptr ? std::span<const uint64_t>(
+                                      col.null_bm, TileNullWords(col.phys_rows))
+                                : std::span<const uint64_t>{};
+}
+
 Status AccumulateDirectColumnCell(const AggregateExpression* agg, AggAcc* state,
-                                  const ColumnVector& col, size_t r) {
+                                  const TileColumnView& col, uint32_t r) {
   const AggregationType agg_type = agg->GetType();
   const bool is_null =
-      (col.Type() == VT::kNull && !col.IsHeterogeneous()) || col.IsNull(r);
+      r == kNullRowIndex ||
+      (col.logical_type == VT::kNull && !col.is_heterogeneous) ||
+      col.IsNullPhysical(r);
   if (is_null) {
     switch (agg_type) {
       case AT::kCount:
@@ -186,15 +221,17 @@ Status AccumulateDirectColumnCell(const AggregateExpression* agg, AggAcc* state,
     state->count += 1;
     return Status::kSuccess;
   }
-  if (!col.IsHeterogeneous()) {
+  if (!col.is_heterogeneous) {
     if (agg_type == AT::kSum || agg_type == AT::kAvg) {
-      if (col.Type() == VT::kInt64 && !col.IsUnsigned() &&
+      if (col.logical_type == VT::kInt64 && !col.IsUnsigned() &&
           !state->sum_is_uint64 && !state->total_is_double &&
-          !state->total_is_numeric && col.IntegerData().size() > r) {
-        return state->AddSignedSum(col.IntegerData()[r]);
+          !state->total_is_numeric &&
+          tile_detail::IsIntLikePhysKind(col.phys_type.kind)) {
+        return state->AddSignedSum(tile_detail::ReadIntPhysical(col, r));
       }
-      if (col.Type() == VT::kDouble && col.DoubleData().size() > r) {
-        const double v = col.DoubleData()[r];
+      if (col.logical_type == VT::kDouble &&
+          col.phys_type.kind == PhysTypeKind::kF64) {
+        const double v = tile_detail::ReadDoublePhysical(col, r);
         if (agg_type == AT::kSum && std::isinf(v)) {
           state->sum_saw_infinite_input_ = true;
         }
@@ -209,7 +246,7 @@ Status AccumulateDirectColumnCell(const AggregateExpression* agg, AggAcc* state,
       }
     }
   }
-  return state->Add(col.ValueAt(r));
+  return state->Add(col.ValueAtPhysical(r));
 }
 
 // Matches ExternalSorter's ascending `ignore_collation_tags` OocSortKey
@@ -779,11 +816,103 @@ size_t SumStorage(const std::vector<const AggregateExpression*>& aggs,
   return Value(v);
 }
 
-[[nodiscard]] bool ColumnMatchesIntOrNull(const ColumnVector& col,
-                                          ValueType target) noexcept {
+[[nodiscard]] bool SchemaColMatchesIntOrNull(const Column& col,
+                                             ValueType target) noexcept {
   return (col.Type() == target &&
           (target != VT::kInt64 || !col.IsUnsigned())) ||
          col.Type() == VT::kNull;
+}
+
+AggregateInputView BorrowFlatTileColumn(const TileColumnView& col) noexcept {
+  AggregateInputView view{col.logical_type, col.phys_rows, TileNullSpan(col)};
+  view.is_unsigned = col.IsUnsigned();
+  view.heterogeneous = col.is_heterogeneous;
+  if (col.encoding != TileEncoding::kFlat || col.is_heterogeneous ||
+      col.phys_rows == 0) {
+    return view;
+  }
+  if (IsIntLikeType(view.col_type) &&
+      col.phys_type.kind == PhysTypeKind::kI64) {
+    view.i64 = col.As<int64_t>();
+  } else if (view.col_type == VT::kDouble &&
+             col.phys_type.kind == PhysTypeKind::kF64) {
+    view.f64 = col.data;
+  } else if (view.col_type == VT::kNumeric) {
+    if (col.phys_type.kind == PhysTypeKind::kDec64) {
+      view.i64 = col.As<int64_t>();
+      view.decimal_layout = DecimalLayout::kDec64;
+      view.decimal_scale = col.phys_type.scale;
+    } else if (col.phys_type.kind == PhysTypeKind::kDec128) {
+      view.dec128 = col.As<Decimal128Bits>();
+      view.decimal_layout = DecimalLayout::kDec128;
+      view.decimal_scale = col.phys_type.scale;
+    } else if (col.phys_type.kind == PhysTypeKind::kBoxedValue) {
+      view.numeric = col.As<Value>();
+    }
+  }
+  return view;
+}
+
+StatusOr<const int64_t*> WidenIntTileColumn(const TileColumnView& col,
+                                            TileArena& arena) {
+  ASSIGN_OR_RETURN(int64_t*, dst,
+                   arena.AllocTypedPadded<int64_t>(col.phys_rows, false));
+  if (!col.HasNulls()) {
+    for (uint32_t r = 0; r < col.phys_rows; ++r) {
+      dst[r] = tile_detail::ReadIntPhysical(col, r);
+    }
+  } else {
+    for (uint32_t r = 0; r < col.phys_rows; ++r) {
+      dst[r] = col.IsNullPhysical(r) ? 0 : tile_detail::ReadIntPhysical(col, r);
+    }
+  }
+  return dst;
+}
+
+// Borrows a flat TileColumnView with zero copy; flattens/widens non-flat
+// encodings (kConst/kDict/kRle/kForBp) and narrow integers (kI1..kI32) into
+// `scratch` when `need_values` is true and the column is not all-NULL.
+StatusOr<AggregateInputView> BorrowOrFlattenTileColumn(
+    const TileColumnView& col, bool need_values, TileArena& scratch,
+    bool* is_all_null_out = nullptr) {
+  if (col.encoding == TileEncoding::kRowRef ||
+      col.phys_type.kind == PhysTypeKind::kRowRef) {
+    return StatusError(SC::kInvalidArgument,
+                       "cannot aggregate unresolved kRowRef column");
+  }
+  const bool all_null = col.logical_type == VT::kNull ||
+                        col.phys_type.kind == PhysTypeKind::kNull ||
+                        col.IsAllNull();
+  if (is_all_null_out != nullptr) {
+    *is_all_null_out = all_null;
+  }
+  AggregateInputView view = BorrowFlatTileColumn(col);
+  if (!need_values || all_null || col.is_heterogeneous || col.phys_rows == 0) {
+    return view;
+  }
+  if (IsIntLikeType(col.logical_type) &&
+      tile_detail::IsIntLikePhysKind(col.phys_type.kind)) {
+    if (view.i64 == nullptr) {
+      ASSIGN_OR_RETURN(const int64_t*, widened,
+                       WidenIntTileColumn(col, scratch));
+      view.i64 = widened;
+    }
+    return view;
+  }
+  if ((col.logical_type == VT::kDouble &&
+       col.phys_type.kind == PhysTypeKind::kF64 && view.f64 == nullptr) ||
+      (col.logical_type == VT::kNumeric &&
+       (col.phys_type.kind == PhysTypeKind::kDec64 ||
+        col.phys_type.kind == PhysTypeKind::kDec128 ||
+        col.phys_type.kind == PhysTypeKind::kBoxedValue) &&
+       view.i64 == nullptr && view.dec128 == nullptr &&
+       view.numeric == nullptr)) {
+    ASSIGN_OR_RETURN(TileColumnView, flat,
+                     TileView::FlattenColumn(col, nullptr, col.phys_rows,
+                                             scratch, /*copy_strings=*/false));
+    return BorrowFlatTileColumn(flat);
+  }
+  return view;
 }
 
 template <typename Fn>
@@ -1179,8 +1308,9 @@ StatusOr<bool> TryBulkAccumulateColumn(
 }
 
 StatusOr<bool> TryBulkAccumulateUngroupedColumn(
-    const AggregateExpression* agg, AggAcc* state, const DataChunk& input,
-    const Schema& input_schema, std::span<const uint32_t> selected = {}) {
+    const AggregateExpression* agg, AggAcc* state, const TileView& input,
+    const Schema& input_schema, TileArena& scratch,
+    std::span<const uint32_t> selected = {}) {
   if (agg == nullptr || state == nullptr ||
       !LambAggregateTraits::Simple(*agg)) {
     return false;
@@ -1198,16 +1328,27 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
   if (!off.has_value() || static_cast<size_t>(*off) >= input.ColumnCount()) {
     return false;
   }
-  const ColumnVector& col = input.ColumnAt(static_cast<size_t>(*off));
+  const TileColumnView& col = input.Col(static_cast<size_t>(*off));
   if (input.HasSelection()) {
-    if (!selected.empty()) return false;
+    if (!selected.empty()) {
+      return false;
+    }
     selected = input.Selection();
   }
-  if (col.Size() != input.PhysicalSize() || col.IsHeterogeneous()) {
+  if (col.phys_rows != input.PhysicalSize() || col.is_heterogeneous ||
+      col.encoding == TileEncoding::kRowRef) {
     return false;
   }
-  return TryBulkAccumulateColumn(agg, state, AggregateInputView::Borrow(col), n,
-                                 selected);
+  if (col.logical_type == VT::kNull ||
+      col.phys_type.kind == PhysTypeKind::kNull || col.IsAllNull()) {
+    const AggregateInputView null_view{VT::kNull, col.phys_rows, {}};
+    return TryBulkAccumulateColumn(agg, state, null_view, n, selected);
+  }
+  scratch.Reset();
+  ASSIGN_OR_RETURN(
+      AggregateInputView, view,
+      BorrowOrFlattenTileColumn(col, agg->GetType() != AT::kCount, scratch));
+  return TryBulkAccumulateColumn(agg, state, view, n, selected);
 }
 
 bool IsStrippableDistinctAgg(const AggregateExpression* agg) {
@@ -1376,14 +1517,36 @@ class
 
   ~GroupAggLeafSource() override { ReleaseResources(); }
 
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
     out->Reset();
     if (max_rows == 0) {
       return false;
     }
+    auto flush_pending = [&]() -> StatusOr<bool> {
+      ASSIGN_OR_RETURN(
+          size_t, committed,
+          pending_out_.Flush(arena, out, max_rows, &output_schema_,
+                             /*keep_positions=*/false,
+                             ctx != nullptr ? &ctx->grant : nullptr));
+      if (committed == 0) {
+        return false;
+      }
+      emitted_groups_ += committed;
+      if (output_groups_ != nullptr) {
+        output_groups_->store(emitted_groups_, std::memory_order_relaxed);
+      }
+      return true;
+    };
+    if (!pending_out_.Empty()) {
+      return flush_pending();
+    }
+    const uint32_t max_cap = ClampAggTileRows(max_rows);
+    RETURN_IF_FAIL(pending_out_.Reserve(max_cap));
     size_t loop_iter = 0;
-    while (out->Empty()) {
+    while (pending_out_.Empty()) {
       if ((loop_iter++ & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
@@ -1394,26 +1557,25 @@ class
       if (multi_distinct_ready_row_.has_value()) {
         Row row = std::move(*multi_distinct_ready_row_);
         multi_distinct_ready_row_.reset();
-        ASSIGN_OR_RETURN(bool, emitted, TryEmitGroupRow(out, std::move(row)));
+        ASSIGN_OR_RETURN(bool, emitted, TryEmitGroupRow(std::move(row)));
         if (emitted) {
-          return true;
+          return flush_pending();
         }
         continue;
       }
       if (active_table_ != nullptr) {
         const size_t remaining_limit = RemainingLimit();
-        const size_t cap = std::min(max_rows, remaining_limit);
-        const size_t avail = active_table_->size() - active_table_cursor_;
-        out->Reserve(std::min(avail, cap));
+        const auto cap =
+            static_cast<uint32_t>(std::min<size_t>(max_cap, remaining_limit));
         size_t emit_iter = 0;
         while (active_table_cursor_ < active_table_->size() &&
-               out->Size() < cap && !LimitReached()) {
+               pending_out_.Size() < cap && !LimitReached()) {
           if ((emit_iter++ & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
           ASSIGN_OR_RETURN(Row, finished,
                            FinishLeaf(*active_table_, active_table_cursor_++));
-          RETURN_IF_FAIL(TryEmitGroupRow(out, std::move(finished)).GetStatus());
+          RETURN_IF_FAIL(TryEmitGroupRow(std::move(finished)).GetStatus());
         }
         if (active_table_cursor_ >= active_table_->size() || LimitReached()) {
           active_table_.reset();
@@ -1423,24 +1585,24 @@ class
             leaf_grant_cache_->ReleaseAll();
           }
         }
-        if (!out->Empty()) {
-          return true;
+        if (!pending_out_.Empty()) {
+          return flush_pending();
         }
         continue;
       }
 
       if (multi_distinct_grouped_ != nullptr) {
-        RETURN_IF_FAIL(PumpMultiDistinctGrouped(ctx, out, max_rows));
-        if (!out->Empty()) {
-          return true;
+        RETURN_IF_FAIL(PumpMultiDistinctGrouped(ctx, max_cap));
+        if (!pending_out_.Empty()) {
+          return flush_pending();
         }
         continue;
       }
 
       if (skew_sorter_ != nullptr) {
-        RETURN_IF_FAIL(PumpSkewSorter(ctx, out, max_rows));
-        if (!out->Empty()) {
-          return true;
+        RETURN_IF_FAIL(PumpSkewSorter(ctx, max_cap));
+        if (!pending_out_.Empty()) {
+          return flush_pending();
         }
         continue;
       }
@@ -1551,16 +1713,17 @@ class
     return FinishGroup(table, group, outputs_, layout_->states);
   }
   [[nodiscard]] bool LimitReached() const noexcept {
-    return output_limit_.has_value() && emitted_groups_ >= *output_limit_;
+    return output_limit_.has_value() &&
+           emitted_groups_ + pending_out_.Size() >= *output_limit_;
   }
   [[nodiscard]] size_t RemainingLimit() const noexcept {
     if (!output_limit_.has_value()) {
       return std::numeric_limits<size_t>::max();
     }
-    return *output_limit_ > emitted_groups_ ? *output_limit_ - emitted_groups_
-                                            : 0;
+    const size_t total = emitted_groups_ + pending_out_.Size();
+    return *output_limit_ > total ? *output_limit_ - total : 0;
   }
-  [[nodiscard]] StatusOr<bool> TryEmitGroupRow(DataChunk* out, Row&& row) {
+  [[nodiscard]] StatusOr<bool> TryEmitGroupRow(Row&& row) {
     if (LimitReached()) {
       return false;
     }
@@ -1572,11 +1735,7 @@ class
         return false;
       }
     }
-    out->Append(std::move(row));
-    ++emitted_groups_;
-    if (output_groups_ != nullptr) {
-      output_groups_->store(emitted_groups_, std::memory_order_relaxed);
-    }
+    RETURN_IF_FAIL(pending_out_.Push(std::move(row)));
     return true;
   }
 
@@ -1659,6 +1818,7 @@ class
       leaf_grant_cache_->ReleaseAll();
     }
     consumer_guard_.reset();
+    pending_out_.Release();
   }
 
   [[nodiscard]] size_t EffectiveLeafBudgetBytes() const noexcept {
@@ -1799,12 +1959,11 @@ class
     return Status::kSuccess;
   }
 
-  Status PumpMultiDistinctGrouped(PipelineContext* ctx, DataChunk* out,
-                                  size_t max_rows) {
+  Status PumpMultiDistinctGrouped(PipelineContext* ctx, uint32_t max_rows) {
     MultiDistinctGroupedState* st = multi_distinct_grouped_.get();
     const size_t gcnt = group_keys_.size();
     size_t step_iter = 0;
-    while (out->Size() < max_rows && !LimitReached()) {
+    while (pending_out_.Size() < max_rows && !LimitReached()) {
       if ((step_iter++ & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
@@ -1898,7 +2057,7 @@ class
         st->active_table.reset();
       }
       Row candidate = *st->pending_finished_row;
-      RETURN_IF_FAIL(TryEmitGroupRow(out, std::move(candidate)).GetStatus());
+      RETURN_IF_FAIL(TryEmitGroupRow(std::move(candidate)).GetStatus());
       st->pending_finished_row.reset();
       st->has_active_group = false;
     }
@@ -2408,13 +2567,13 @@ class
     return Status::kSuccess;
   }
 
-  Status PumpSkewSorter(PipelineContext* ctx, DataChunk* out, size_t max_rows) {
+  Status PumpSkewSorter(PipelineContext* ctx, uint32_t max_rows) {
     const size_t gcnt = group_keys_.size();
     const bool single_cd = !partial_mode_ && UseSingleCountDistinctSort();
     const size_t key_start = partial_mode_ ? 0 : skew_raw_width_;
     Row sorted_row;
     size_t pump_iter = 0;
-    while (out->Size() < max_rows && !LimitReached()) {
+    while (pending_out_.Size() < max_rows && !LimitReached()) {
       if ((pump_iter++ & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
@@ -2422,7 +2581,7 @@ class
       if (!has) {
         if (skew_table_ != nullptr && !skew_table_->empty()) {
           ASSIGN_OR_RETURN(Row, fin, FinishLeaf(*skew_table_, 0));
-          RETURN_IF_FAIL(TryEmitGroupRow(out, std::move(fin)).GetStatus());
+          RETURN_IF_FAIL(TryEmitGroupRow(std::move(fin)).GetStatus());
         }
         skew_table_.reset();
         have_active_skew_key_ = false;
@@ -2451,7 +2610,7 @@ class
         // bytes are O(1) on the stripped-distinct path and budget-guarded
         // (kTooBigData) for collection/distinct-state aggregates below.
         ASSIGN_OR_RETURN(Row, fin, FinishLeaf(*skew_table_, 0));
-        RETURN_IF_FAIL(TryEmitGroupRow(out, std::move(fin)).GetStatus());
+        RETURN_IF_FAIL(TryEmitGroupRow(std::move(fin)).GetStatus());
         skew_table_.reset();
         have_active_skew_key_ = false;
         have_prev_distinct_ = false;
@@ -2551,6 +2710,7 @@ class
   std::vector<Expression> having_conjuncts_;
   std::optional<size_t> output_limit_;
   size_t emitted_groups_{0};
+  StagedRowTileBuffer pending_out_;
   // AnalyzeShape scans strings; compute once per aggregate rather than on
   // every spilled partial-state merge below.
   std::vector<AggAcc::Shape> shapes_;
@@ -3307,7 +3467,7 @@ struct OocGroupAggSink::ChildBatch {
     if (!ctx || ctx->grant.SpillRequested()) ReleaseStorage();
   }
 
-  Status Prepare(PipelineContext* ctx, const DataChunk& input,
+  Status Prepare(PipelineContext* ctx, const TileView& input,
                  const Schema& schema, const ChildStages& stages,
                  size_t threshold) {
     prepared = true;
@@ -3317,12 +3477,8 @@ struct OocGroupAggSink::ChildBatch {
       ReleaseStorage();
       return Status::kSuccess;
     }
-    const auto n = input.Size(), width = stages.unique.size();
-    if (!n || !width || n > kDefaultVectorSize || !input.HasLayout(schema) ||
-        (input.HasSelection() &&
-         std::ranges::any_of(input.Selection(), [&](uint32_t r) {
-           return r >= input.PhysicalSize();
-         })))
+    const size_t n = input.Size(), width = stages.unique.size();
+    if (!n || !width || n > kDefaultVectorSize || !TileHasLayout(input, schema))
       return Status::kSuccess;
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     const size_t words = (n + 63) / 64;
@@ -3511,7 +3667,7 @@ struct OocGroupAggSink::ChildBatch {
 };
 
 StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
-    PipelineContext* ctx, size_t i, const DataChunk& input, ChildBatch& batch,
+    PipelineContext* ctx, size_t i, const TileView& input, ChildBatch& batch,
     ColumnVector& scratch) {
   if (const auto* stage = ChildStage(i)) {
     if ((child_stages_->want_jit || child_stages_->dag) && !batch.prepared) {
@@ -3539,7 +3695,7 @@ StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
     }
     bool attempted = false;
     ASSIGN_OR_RETURN(ColumnVector, result,
-                     stage->Evaluate(input, input_schema_, &attempted, false));
+                     stage->Evaluate(input, input_schema_, &attempted));
     scratch = std::move(result);
   } else {
     ASSIGN_OR_RETURN(
@@ -3846,15 +4002,15 @@ struct OocGroupAggSink::CompactState {
     // chunk headers while moving partitions into the output source.
     const Wide chunks = groups / kDefaultVectorSize + writers;
     const Wide output =
-        chunks * (2 * sizeof(DataChunk) +
-                  columns * (sizeof(ColumnVector) + sizeof(ZoneMap) +
-                             sizeof(std::string)));
-    Wide row_bytes = sizeof(RowPosition);
+        chunks * (2 * sizeof(TileView) +
+                  columns * (sizeof(TileColumnView) +
+                             2 * (kTileAlignBytes + kTileTailPadBytes)));
+    Wide row_bytes = 0;
     for (size_t c = 0; c < schema.ColumnCount(); ++c) {
       const auto type = schema.GetColumn(c).Type();
       row_bytes += 1;  // validity
       if (type == VT::kVarChar || type == VT::kBytes)
-        row_bytes += sizeof(std::string) + CompactState::kMaxInlineStrLen;
+        row_bytes += sizeof(StringSlice);
       else if (IsIntLikeType(type) || type == VT::kDouble)
         row_bytes += sizeof(int64_t);
       else if (type == VT::kTimestamp || type == VT::kDatetime)
@@ -4952,28 +5108,112 @@ struct OocGroupAggSink::CompactState {
     return Status::kSuccess;
   }
 
-  template <typename FallbackFn>
-  static Status EmitIntBatchOrRows(ColumnVector& dst, ValueType vt,
-                                   const int64_t* int_buf,
-                                   const uint8_t* null_buf, size_t count,
-                                   ZoneMap* zm, FallbackFn&& fallback) {
-    if (ColumnMatchesIntOrNull(dst, vt)) {
-      dst.AppendIntBatch(vt, false, int_buf, null_buf, count, zm);
-      return Status::kSuccess;
+  static StatusOr<TileColumnView> MakeSchemaNullCol(const Column& sc,
+                                                    uint32_t count,
+                                                    TileArena& arena) {
+    const bool is_u = sc.Type() == VT::kInt64 && sc.IsUnsigned();
+    uint8_t scale = kUnspecifiedDecimalScale;
+    const DecimalLayout dl = DeclaredDecimalLayout(sc, &scale);
+    const PhysType pt = sc.IsVector()
+                            ? PhysType{.kind = PhysTypeKind::kBoxedValue}
+                            : PhysType::FromLogical(sc.Type(), is_u, dl, scale);
+    ASSIGN_OR_RETURN(
+        TileColumnView, col,
+        TileColumnView::MakeConstNull(sc.Type(), pt, count, arena));
+    if (sc.Type() == VT::kVarChar) {
+      col.collation = static_cast<Collation>(sc.GetCollation());
     }
-    return fallback();
+    col.precision = sc.NumericPrecision();
+    col.is_bool = sc.IsBool();
+    col.is_heterogeneous = sc.IsVector();
+    return col;
   }
 
-  static void EmitDoubleBatchOrRows(ColumnVector& dst, const double* dbl_buf,
-                                    const uint8_t* null_buf, size_t count,
-                                    ZoneMap* zm) {
-    if (dst.Type() == VT::kDouble || dst.Type() == VT::kNull) {
-      dst.AppendDoubleBatch(dbl_buf, null_buf, count, zm);
-    } else {
-      for (size_t i = 0; i < count; ++i) {
-        dst.Append(null_buf[i] != 0 ? Value() : Value(dbl_buf[i]));
+  static StatusOr<TileColumnView> EmitFlatIntCol(TileArena& arena, ValueType vt,
+                                                 bool is_bool,
+                                                 const int64_t* int_buf,
+                                                 const uint8_t* null_buf,
+                                                 uint32_t count) {
+    uint32_t null_count = 0;
+    if (null_buf != nullptr) {
+      for (uint32_t i = 0; i < count; ++i) {
+        null_count += static_cast<uint32_t>(null_buf[i] != 0);
       }
     }
+    const PhysType pt = PhysType::FromLogical(vt, false);
+    if (null_count == count) {
+      ASSIGN_OR_RETURN(TileColumnView, col,
+                       TileColumnView::MakeConstNull(vt, pt, count, arena));
+      col.is_bool = is_bool;
+      return col;
+    }
+    TileColumnWriter::Options opts;
+    opts.is_bool = is_bool;
+    opts.zero_null_bitmap = (null_count > 0);
+    ASSIGN_OR_RETURN(TileColumnWriter, w,
+                     TileColumnWriter::BeginFlat(arena, vt, pt, count,
+                                                 null_count > 0, opts));
+    std::memcpy(w.DataAs<int64_t>(), int_buf,
+                static_cast<size_t>(count) * sizeof(int64_t));
+    if (null_count > 0) {
+      uint64_t* bm = w.NullBitmap();
+      for (uint32_t i = 0; i < count; ++i) {
+        if (null_buf[i] != 0) tile_detail::SetNullBit(bm, i);
+      }
+    }
+    return w.Commit(count, null_count);
+  }
+
+  static StatusOr<TileColumnView> EmitFlatDoubleCol(TileArena& arena,
+                                                    const double* dbl_buf,
+                                                    const uint8_t* null_buf,
+                                                    uint32_t count) {
+    uint32_t null_count = 0;
+    if (null_buf != nullptr) {
+      for (uint32_t i = 0; i < count; ++i) {
+        null_count += static_cast<uint32_t>(null_buf[i] != 0);
+      }
+    }
+    const PhysType pt = PhysType::FromLogical(VT::kDouble);
+    if (null_count == count) {
+      return TileColumnView::MakeConstNull(VT::kDouble, pt, count, arena);
+    }
+    TileColumnWriter::Options opts;
+    opts.zero_null_bitmap = (null_count > 0);
+    ASSIGN_OR_RETURN(TileColumnWriter, w,
+                     TileColumnWriter::BeginFlat(arena, VT::kDouble, pt, count,
+                                                 null_count > 0, opts));
+    std::memcpy(w.DataAs<double>(), dbl_buf,
+                static_cast<size_t>(count) * sizeof(double));
+    if (null_count > 0) {
+      uint64_t* bm = w.NullBitmap();
+      for (uint32_t i = 0; i < count; ++i) {
+        if (null_buf[i] != 0) tile_detail::SetNullBit(bm, i);
+      }
+    }
+    return w.Commit(count, null_count);
+  }
+
+  template <typename ValueAtFn>
+  static StatusOr<TileColumnView> EmitValuesTileCol(TileArena& arena,
+                                                    const Column& sc,
+                                                    uint32_t count,
+                                                    ValueAtFn&& value_at) {
+    TileBuilder b;
+    b.Reset(arena, Schema("", {sc}), count, /*keep_positions=*/false,
+            /*exact_capacity=*/true);
+    ScopeExit abort_b([&]() noexcept { b.Abort(); });
+    Row one;
+    one.values_.resize(1);
+    for (uint32_t i = 0; i < count; ++i) {
+      ASSIGN_OR_RETURN(Value, v, value_at(i));
+      one.values_[0] = std::move(v);
+      RETURN_IF_FAIL(b.AppendRow(one));
+    }
+    TileView tmp;
+    RETURN_IF_FAIL(b.Finish(&tmp));
+    abort_b.Release();
+    return tmp.Col(0);
   }
 
   [[nodiscard]] static double SlotAsDouble(const uint8_t* rec,
@@ -5001,7 +5241,7 @@ struct OocGroupAggSink::CompactState {
                           const std::vector<const AggregateExpression*>& aggs,
                           const Schema& output_schema,
                           std::span<const uint32_t> gids,
-                          std::vector<DataChunk>* out_chunks) const {
+                          std::vector<TileView>* out_chunks) const {
     if (gids.empty()) {
       return Status::kSuccess;
     }
@@ -5011,30 +5251,100 @@ struct OocGroupAggSink::CompactState {
     std::array<int64_t, kDefaultVectorSize> int_buf{};
     std::array<double, kDefaultVectorSize> dbl_buf{};
     std::array<uint8_t, kDefaultVectorSize> null_buf{};
+    const size_t ncols = ng + na;
 
     for (size_t base = 0; base < total; base += kDefaultVectorSize) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
-      const size_t count = std::min(kDefaultVectorSize, total - base);
-      DataChunk chunk;
-      chunk.Initialize(output_schema, count);
+      const auto count =
+          static_cast<uint32_t>(std::min(kDefaultVectorSize, total - base));
+      const auto chunk_est = ChunkOutputBytes(output_schema, count, 1);
+      size_t est_bytes = static_cast<size_t>(std::min(
+          chunk_est,
+          static_cast<platform::UInt128>(TileArena::kMaxGrowthSlabBytes)));
+      for (size_t k = 0; k < ng && est_bytes < TileArena::kMaxGrowthSlabBytes;
+           ++k) {
+        if (key_types[k] != VT::kVarChar) continue;
+        const auto mask = static_cast<uint16_t>(1U << k);
+        for (uint32_t i = 0; i < count; ++i) {
+          const size_t g = gids[base + i];
+          if ((key_nulls[g] & mask) != 0U) continue;
+          std::array<char, 8> sbuf{};
+          const size_t len = StoredStringView(keys[(g * ng) + k], &sbuf).size();
+          if (len > StringSlice::kInlineLimit) {
+            est_bytes = SaturatingAddBytes(est_bytes, len);
+          }
+        }
+      }
+      const size_t init_slab = std::clamp<size_t>(
+          est_bytes, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
+      // Caller owns the grant reservation (transferred to TileVectorSource).
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted,
+                      init_slab);
+      std::vector<TileColumnView> cols;
+      cols.reserve(ncols);
 
       for (size_t k = 0; k < ng; ++k) {
-        ColumnVector& dst = chunk.ColumnAt(k);
-        ZoneMap* zm = chunk.MutableZoneMapAt(k);
+        const Column& sc = output_schema.GetColumn(k);
         if (key_types[k] == VT::kNull) {
-          dst.AppendNullBatch(count, zm);
+          ASSIGN_OR_RETURN(TileColumnView, cv,
+                           MakeSchemaNullCol(sc, count, arena));
+          cols.push_back(cv);
           continue;
         }
         if (key_types[k] == VT::kVarChar) {
-          for (size_t i = 0; i < count; ++i) {
-            dst.Append(KeyValueAt(gids[base + i], k));
+          if ((sc.Type() == VT::kVarChar || sc.Type() == VT::kNull) &&
+              !sc.IsVector() && sc.GetCollation() == 0) {
+            TileColumnWriter::Options opts;
+            opts.zero_null_bitmap = true;
+            ASSIGN_OR_RETURN(
+                TileColumnWriter, w,
+                TileColumnWriter::BeginFlat(
+                    arena, VT::kVarChar, PhysType::FromLogical(VT::kVarChar),
+                    count, /*may_have_nulls=*/true, opts));
+            StringSlice* slices = w.DataAs<StringSlice>();
+            uint64_t* bm = w.NullBitmap();
+            const auto mask = static_cast<uint16_t>(1U << k);
+            uint32_t null_count = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+              const size_t g = gids[base + i];
+              if ((key_nulls[g] & mask) != 0U) {
+                tile_detail::SetNullBit(bm, i);
+                ++null_count;
+              } else {
+                std::array<char, 8> sbuf{};
+                const std::string_view sv =
+                    StoredStringView(keys[(g * ng) + k], &sbuf);
+                if (sv.size() <= StringSlice::kInlineLimit) {
+                  slices[i] = StringSlice::MakeInline(sv);
+                } else {
+                  ASSIGN_OR_RETURN(StringSlice, sl, arena.StoreSlice(sv));
+                  slices[i] = sl;
+                }
+              }
+            }
+            if (null_count == count) {
+              w.Abort();
+              ASSIGN_OR_RETURN(TileColumnView, cv,
+                               MakeSchemaNullCol(sc, count, arena));
+              cols.push_back(cv);
+            } else {
+              cols.push_back(w.Commit(count, null_count));
+            }
+          } else {
+            ASSIGN_OR_RETURN(
+                TileColumnView, cv,
+                EmitValuesTileCol(arena, sc, count,
+                                  [&](uint32_t i) -> StatusOr<Value> {
+                                    return KeyValueAt(gids[base + i], k);
+                                  }));
+            cols.push_back(cv);
           }
           continue;
         }
         if (key_types[k] == VT::kDouble) {
           bool any_valid = false;
           const auto mask = static_cast<uint16_t>(1U << k);
-          for (size_t i = 0; i < count; ++i) {
+          for (uint32_t i = 0; i < count; ++i) {
             const size_t g = gids[base + i];
             const bool is_null = (key_nulls[g] & mask) != 0U;
             null_buf[i] = is_null ? 1U : 0U;
@@ -5043,15 +5353,28 @@ struct OocGroupAggSink::CompactState {
             any_valid |= !is_null;
           }
           if (!any_valid) {
-            dst.AppendNullBatch(count, zm);
+            ASSIGN_OR_RETURN(TileColumnView, cv,
+                             MakeSchemaNullCol(sc, count, arena));
+            cols.push_back(cv);
+          } else if (sc.Type() == VT::kDouble || sc.Type() == VT::kNull) {
+            ASSIGN_OR_RETURN(TileColumnView, cv,
+                             EmitFlatDoubleCol(arena, dbl_buf.data(),
+                                               null_buf.data(), count));
+            cols.push_back(cv);
           } else {
-            dst.AppendDoubleBatch(dbl_buf.data(), null_buf.data(), count, zm);
+            ASSIGN_OR_RETURN(
+                TileColumnView, cv,
+                EmitValuesTileCol(
+                    arena, sc, count, [&](uint32_t i) -> StatusOr<Value> {
+                      return null_buf[i] != 0 ? Value() : Value(dbl_buf[i]);
+                    }));
+            cols.push_back(cv);
           }
           continue;
         }
         bool any_valid = false;
         const auto mask = static_cast<uint16_t>(1U << k);
-        for (size_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0; i < count; ++i) {
           const size_t g = gids[base + i];
           const bool is_null = (key_nulls[g] & mask) != 0U;
           null_buf[i] = is_null ? 1U : 0U;
@@ -5059,58 +5382,72 @@ struct OocGroupAggSink::CompactState {
           any_valid |= !is_null;
         }
         if (!any_valid) {
-          dst.AppendNullBatch(count, zm);
+          ASSIGN_OR_RETURN(TileColumnView, cv,
+                           MakeSchemaNullCol(sc, count, arena));
+          cols.push_back(cv);
+        } else if (SchemaColMatchesIntOrNull(sc, key_types[k])) {
+          ASSIGN_OR_RETURN(
+              TileColumnView, cv,
+              EmitFlatIntCol(arena, key_types[k],
+                             sc.Type() == VT::kInt64 && sc.IsBool(),
+                             int_buf.data(), null_buf.data(), count));
+          cols.push_back(cv);
         } else {
-          RETURN_IF_FAIL(
-              EmitIntBatchOrRows(dst, key_types[k], int_buf.data(),
-                                 null_buf.data(), count, zm, [&]() -> Status {
-                                   for (size_t i = 0; i < count; ++i) {
-                                     dst.Append(KeyValueAt(gids[base + i], k));
-                                   }
-                                   return Status::kSuccess;
-                                 }));
+          ASSIGN_OR_RETURN(
+              TileColumnView, cv,
+              EmitValuesTileCol(arena, sc, count,
+                                [&](uint32_t i) -> StatusOr<Value> {
+                                  return KeyValueAt(gids[base + i], k);
+                                }));
+          cols.push_back(cv);
         }
       }
 
       for (size_t a = 0; a < na; ++a) {
         const size_t col_idx = ng + a;
-        ColumnVector& dst = chunk.ColumnAt(col_idx);
-        ZoneMap* zm = chunk.MutableZoneMapAt(col_idx);
+        const Column& sc = output_schema.GetColumn(col_idx);
         const AggregateExpression* agg = aggs[a];
         if (agg == nullptr) {
-          dst.AppendNullBatch(count, zm);
+          ASSIGN_OR_RETURN(TileColumnView, cv,
+                           MakeSchemaNullCol(sc, count, arena));
+          cols.push_back(cv);
           continue;
         }
-        auto append_finished_rows = [&]() -> Status {
+        auto emit_finished_rows = [&]() -> StatusOr<TileColumnView> {
           const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
-          for (size_t i = 0; i < count; ++i) {
-            ASSIGN_OR_RETURN(Value, v,
-                             FinishSlotValue(agg, GroupPtr(gids[base + i]), f));
-            dst.Append(std::move(v));
-          }
-          return Status::kSuccess;
+          return EmitValuesTileCol(
+              arena, sc, count, [&](uint32_t i) -> StatusOr<Value> {
+                return FinishSlotValue(agg, GroupPtr(gids[base + i]), f);
+              });
         };
         switch (agg->GetType()) {
           case AT::kCount: {
             const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
-            for (size_t i = 0; i < count; ++i) {
+            for (uint32_t i = 0; i < count; ++i) {
               int_buf[i] = AggStateLayout::LoadI64(GroupPtr(gids[base + i]),
                                                    f.count_offset);
             }
-            RETURN_IF_FAIL(
-                EmitIntBatchOrRows(dst, VT::kInt64, int_buf.data(), nullptr,
-                                   count, zm, [&]() -> Status {
-                                     for (size_t i = 0; i < count; ++i) {
-                                       dst.Append(Value(int_buf[i]));
-                                     }
-                                     return Status::kSuccess;
-                                   }));
+            if (SchemaColMatchesIntOrNull(sc, VT::kInt64)) {
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  EmitFlatIntCol(arena, VT::kInt64, /*is_bool=*/false,
+                                 int_buf.data(), nullptr, count));
+              cols.push_back(cv);
+            } else {
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  EmitValuesTileCol(arena, sc, count,
+                                    [&](uint32_t i) -> StatusOr<Value> {
+                                      return Value(int_buf[i]);
+                                    }));
+              cols.push_back(cv);
+            }
             break;
           }
           case AT::kAvg: {
             bool any_valid = false;
             const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
-            for (size_t i = 0; i < count; ++i) {
+            for (uint32_t i = 0; i < count; ++i) {
               const uint8_t* rec = GroupPtr(gids[base + i]);
               const uint8_t kind = GetKind(rec, f);
               const int64_t cnt = GetEffectiveCount(rec, f, kind);
@@ -5119,10 +5456,22 @@ struct OocGroupAggSink::CompactState {
               any_valid |= (cnt != 0);
             }
             if (!any_valid) {
-              dst.AppendNullBatch(count, zm);
+              ASSIGN_OR_RETURN(TileColumnView, cv,
+                               MakeSchemaNullCol(sc, count, arena));
+              cols.push_back(cv);
+            } else if (sc.Type() == VT::kDouble || sc.Type() == VT::kNull) {
+              ASSIGN_OR_RETURN(TileColumnView, cv,
+                               EmitFlatDoubleCol(arena, dbl_buf.data(),
+                                                 null_buf.data(), count));
+              cols.push_back(cv);
             } else {
-              EmitDoubleBatchOrRows(dst, dbl_buf.data(), null_buf.data(), count,
-                                    zm);
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  EmitValuesTileCol(
+                      arena, sc, count, [&](uint32_t i) -> StatusOr<Value> {
+                        return null_buf[i] != 0 ? Value() : Value(dbl_buf[i]);
+                      }));
+              cols.push_back(cv);
             }
             break;
           }
@@ -5135,7 +5484,7 @@ struct OocGroupAggSink::CompactState {
             bool seen_date = false;
             bool seen_time = false;
             bool seen_dbl = false;
-            for (size_t i = 0; i < count; ++i) {
+            for (uint32_t i = 0; i < count; ++i) {
               const uint8_t* rec = GroupPtr(gids[base + i]);
               const uint8_t kind = GetKind(rec, f);
               const int64_t cnt = GetEffectiveCount(rec, f, kind);
@@ -5180,28 +5529,50 @@ struct OocGroupAggSink::CompactState {
                 static_cast<int>(seen_int) + static_cast<int>(seen_date) +
                 static_cast<int>(seen_time) + static_cast<int>(seen_dbl);
             if (modes == 0) {
-              dst.AppendNullBatch(count, zm);
+              ASSIGN_OR_RETURN(TileColumnView, cv,
+                               MakeSchemaNullCol(sc, count, arena));
+              cols.push_back(cv);
             } else if (modes == 1 && (seen_int || seen_date || seen_time)) {
               const ValueType out_vt =
                   seen_int ? VT::kInt64 : (seen_date ? VT::kDate : VT::kTime);
-              RETURN_IF_FAIL(EmitIntBatchOrRows(dst, out_vt, int_buf.data(),
-                                                null_buf.data(), count, zm,
-                                                append_finished_rows));
+              if (SchemaColMatchesIntOrNull(sc, out_vt)) {
+                ASSIGN_OR_RETURN(
+                    TileColumnView, cv,
+                    EmitFlatIntCol(
+                        arena, out_vt,
+                        !is_sum && sc.Type() == VT::kInt64 && sc.IsBool(),
+                        int_buf.data(), null_buf.data(), count));
+                cols.push_back(cv);
+              } else {
+                ASSIGN_OR_RETURN(TileColumnView, cv, emit_finished_rows());
+                cols.push_back(cv);
+              }
             } else if (modes == 1 && seen_dbl &&
-                       (dst.Type() == VT::kDouble || dst.Type() == VT::kNull)) {
-              dst.AppendDoubleBatch(dbl_buf.data(), null_buf.data(), count, zm);
+                       (sc.Type() == VT::kDouble || sc.Type() == VT::kNull)) {
+              ASSIGN_OR_RETURN(TileColumnView, cv,
+                               EmitFlatDoubleCol(arena, dbl_buf.data(),
+                                                 null_buf.data(), count));
+              cols.push_back(cv);
             } else {
-              RETURN_IF_FAIL(append_finished_rows());
+              ASSIGN_OR_RETURN(TileColumnView, cv, emit_finished_rows());
+              cols.push_back(cv);
             }
             break;
           }
-          default:
-            RETURN_IF_FAIL(append_finished_rows());
+          default: {
+            ASSIGN_OR_RETURN(TileColumnView, cv, emit_finished_rows());
+            cols.push_back(cv);
             break;
+          }
         }
       }
-      chunk.CommitBatchAppend(count);
-      out_chunks->push_back(std::move(chunk));
+      TileView tile;
+      tile.SetColumns(count, std::move(cols));
+      ASSIGN_OR_RETURN(BufferPin, pin, arena.FreezeToPin());
+      if (pin) {
+        tile.AddPin(std::move(pin));
+      }
+      out_chunks->push_back(std::move(tile));
     }
     return Status::kSuccess;
   }
@@ -5244,7 +5615,7 @@ struct OocGroupAggSink::CompactState {
                         const std::vector<const AggregateExpression*>& aggs,
                         const Schema& output_schema,
                         std::optional<size_t> output_limit,
-                        std::vector<DataChunk>* out_chunks,
+                        std::vector<TileView>* out_chunks,
                         size_t* out_group_count) const {
     if (output_limit.has_value() && *output_limit < num_groups) {
       RETURN_IF_FAIL(CheckAllGroupSumOverflows(ctx, aggs));
@@ -5277,7 +5648,7 @@ struct OocGroupAggSink::CompactState {
                             std::span<const uint32_t> gids,
                             const std::vector<const AggregateExpression*>& aggs,
                             const Schema& output_schema,
-                            std::vector<DataChunk>* out_chunks,
+                            std::vector<TileView>* out_chunks,
                             size_t* out_group_count) const {
     *out_group_count = 0;
     const size_t total = gids.size();
@@ -5438,7 +5809,7 @@ struct OocGroupAggSink::CompactState {
   Status FinishTopKToChunks(PipelineContext* ctx,
                             const std::vector<const AggregateExpression*>& aggs,
                             const Schema& output_schema, const TopKHint& topk,
-                            std::vector<DataChunk>* out_chunks,
+                            std::vector<TileView>* out_chunks,
                             size_t* out_group_count) const {
     if (topk.keys.empty()) {
       return FinishToChunks(ctx, aggs, output_schema, std::nullopt, out_chunks,
@@ -5894,7 +6265,7 @@ Status OocGroupAggSink::DemoteGroupJoinToAggTable() {
 }
 
 Status OocGroupAggSink::ConsumeGroupJoinBatch(
-    PipelineContext* ctx, const DataChunk& input, size_t active_rows,
+    PipelineContext* ctx, const TileView& input, size_t active_rows,
     bool use_selection, ChildBatch& children, bool* handled) {
   *handled = false;
   if (!group_join_active_ || group_join_state_ == nullptr ||
@@ -5933,6 +6304,7 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(
   if (compact_eval_cols_.size() != na) {
     compact_eval_cols_.resize(na);
   }
+  TileArena flatten_arena = MakePipelineWireArena();
   compact_agg_views_.assign(na, CompactAggInputView{});
   for (size_t a = 0; a < na; ++a) {
     const AggregateExpression* agg = aggregates_[a];
@@ -5945,13 +6317,18 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(
     }
     AggregateInputView& col = v;
     size_t expected_col_size = phys_n;
+    bool direct_all_null = false;
     if (agg_direct_slots_[a].child_slot.has_value()) {
       const slot_t cslot = *agg_direct_slots_[a].child_slot;
       if (cslot >= input.ColumnCount()) {
         RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
         return Status::kSuccess;
       }
-      col = AggregateInputView::Borrow(input.ColumnAt(cslot));
+      ASSIGN_OR_RETURN(
+          AggregateInputView, borrowed,
+          BorrowOrFlattenTileColumn(input.Col(cslot), v.agg_type != AT::kCount,
+                                    flatten_arena, &direct_all_null));
+      col = borrowed;
       v.is_physical_col = true;
     } else {
       auto result =
@@ -5994,7 +6371,7 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(
         return Status::kSuccess;
       }
     }
-    v.all_null = (ctype == VT::kNull);
+    v.all_null = (ctype == VT::kNull) || direct_all_null;
     v.has_nulls = v.all_null || HasNullBits(col.nulls, col.size);
     if (v.agg_type == AT::kCount || v.all_null) continue;
     if (ctype == VT::kInt64 && col.is_unsigned) {
@@ -6199,8 +6576,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::FinalizeGroupJoin(
       consumer_guard_.reset();
       auto out_cache = std::move(grant_cache_);
       grant_cache_.reset();
-      return std::make_shared<ChunkVectorSource>(
-          std::vector<DataChunk>{}, label_ + "Output", std::move(out_guard),
+      return std::make_shared<TileVectorSource>(
+          std::vector<TileView>{}, label_ + "Output", std::move(out_guard),
           std::move(out_cache));
     }
     dst = active[0];
@@ -7043,7 +7420,7 @@ Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
 }
 
 Status OocGroupAggSink::TryConsumeCompactChunk(
-    PipelineContext* ctx, const DataChunk& input, size_t active_rows,
+    PipelineContext* ctx, const TileView& input, size_t active_rows,
     bool use_selection, bool always_spill, bool* handled, ChildBatch& children,
     std::span<const uint32_t> multiplicities) {
   *handled = false;
@@ -7081,7 +7458,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       compact_->layout.updates[0] == 0 && !agg_direct_slots_[0].is_count_star &&
       !agg_direct_slots_[0].child_slot &&
       !agg_direct_slots_[0].volatile_child &&
-      input.HasNamedLayout(input_schema_) &&
+      TileHasLayout(input, input_schema_) &&
       (compact_->agg_expected_types[0] == VT::kNull ||
        compact_->agg_expected_types[0] == VT::kDouble)) {
     const auto& child = child_stages_->unique[0];
@@ -7161,51 +7538,170 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
   }
 
+  TileArena flatten_arena = MakePipelineWireArena();
   std::array<const int64_t*, CompactState::kMaxCompactKeys> key_ptrs{};
   std::array<const double*, CompactState::kMaxCompactKeys> key_dbl_ptrs{};
   std::array<const StringSlice*, CompactState::kMaxCompactKeys> key_str_ptrs{};
   std::array<const uint8_t*, CompactState::kMaxCompactKeys> key_dict_codes{};
+  std::array<const StringSlice*, CompactState::kMaxCompactKeys>
+      key_dict_slices{};
   std::array<const std::vector<std::string>*, CompactState::kMaxCompactKeys>
       key_dict_entries{};
+  std::array<uint32_t, CompactState::kMaxCompactKeys> key_dict_sizes{};
   // Populated lazily per dict-encoded VARCHAR key below to avoid a 32 KiB
   // per-batch zero-initialization on non-dictionary GROUP BY batches.
   std::array<std::array<int64_t, 256>, CompactState::kMaxCompactKeys>
       key_dict_packed;
   std::array<bool, CompactState::kMaxCompactKeys> key_dict_all_inline{};
-  std::array<const ColumnVector*, CompactState::kMaxCompactKeys> key_cols{};
+  std::array<std::span<const uint64_t>, CompactState::kMaxCompactKeys>
+      key_null_bms{};
   std::array<bool, CompactState::kMaxCompactKeys> key_all_null{};
   std::array<bool, CompactState::kMaxCompactKeys> key_has_nulls{};
   std::array<ValueType, CompactState::kMaxCompactKeys> chunk_key_types{};
+  const auto key_is_null = [&](size_t k, size_t phys_r) noexcept -> bool {
+    const auto bm = key_null_bms[k];
+    const size_t w = phys_r >> 6U;
+    return w < bm.size() && ((bm[w] >> (phys_r & 63U)) & 1ULL) != 0ULL;
+  };
   if (compact_key_eval_cols_.size() != ng) {
     compact_key_eval_cols_.resize(ng);
   }
   bool chunk_has_varchar = false;
   for (size_t k = 0; k < ng; ++k) {
-    const ColumnVector* col_ptr = nullptr;
     if (group_key_slots_[k].has_value()) {
       const slot_t slot = *group_key_slots_[k];
       if (slot >= input.ColumnCount()) {
         return demote();
       }
-      col_ptr = &input.ColumnAt(slot);
-    } else {
-      // Computed columns are dense in logical order. The compact probe
-      // still indexes physical lanes on selected inputs.
-      if (input_has_sel || k >= group_key_programs_.size() ||
-          !group_key_programs_[k])
-        return demote();
-      auto result = group_key_programs_[k]->Evaluate(
-          input, input_schema_, batch_threshold_, batch_early_threshold_,
-          key_jit_batches_, ctx ? ctx->JitSink() : JitCompileSink{});
-      if (!result.HasValue()) {
-        if (BatchExpression::MustAbort(result.GetStatus()))
-          return result.GetStatus();
+      const TileColumnView& col = input.Col(slot);
+      if (col.encoding == TileEncoding::kRowRef ||
+          col.phys_type.kind == PhysTypeKind::kRowRef) {
+        return StatusError(SC::kInvalidArgument,
+                           "cannot group by unresolved kRowRef column");
+      }
+      if (col.is_heterogeneous || col.is_json || col.phys_rows != phys_n) {
         return demote();
       }
-      compact_key_eval_cols_[k] = result.MoveValue();
-      col_ptr = &compact_key_eval_cols_[k];
+      const ValueType col_type = col.logical_type;
+      const bool is_int_like = IsIntLikeType(col_type);
+      const bool is_unsigned = (col_type == VT::kInt64 && col.IsUnsigned());
+      const bool is_uncollated_varchar = col_type == VT::kVarChar &&
+                                         col.collation == Collation::kNone &&
+                                         !col.has_mixed_collation;
+      const bool is_all_null = col_type == VT::kNull ||
+                               col.phys_type.kind == PhysTypeKind::kNull ||
+                               col.IsAllNull();
+      if (col_type != VT::kNull && compact_->key_types[k] != VT::kNull &&
+          compact_->key_types[k] != col_type) {
+        return demote();
+      }
+      if (is_all_null) {
+        if (col_type != VT::kNull && !(is_int_like && !is_unsigned) &&
+            col_type != VT::kDouble && !is_uncollated_varchar) {
+          return demote();
+        }
+        key_all_null[k] = true;
+        key_has_nulls[k] = true;
+        key_null_bms[k] = TileNullSpan(col);
+        chunk_key_types[k] = col_type;
+        if (is_uncollated_varchar) chunk_has_varchar = true;
+        continue;
+      }
+      key_null_bms[k] = TileNullSpan(col);
+      key_has_nulls[k] = col.HasNulls();
+      if (is_int_like && !is_unsigned &&
+          tile_detail::IsIntLikePhysKind(col.phys_type.kind)) {
+        if (col.encoding == TileEncoding::kFlat &&
+            col.phys_type.kind == PhysTypeKind::kI64) {
+          key_ptrs[k] = col.As<int64_t>();
+        } else {
+          ASSIGN_OR_RETURN(const int64_t*, widened,
+                           WidenIntTileColumn(col, flatten_arena));
+          key_ptrs[k] = widened;
+        }
+      } else if (col_type == VT::kDouble &&
+                 col.phys_type.kind == PhysTypeKind::kF64) {
+        if (col.encoding == TileEncoding::kFlat) {
+          key_dbl_ptrs[k] = col.As<double>();
+        } else {
+          ASSIGN_OR_RETURN(
+              TileColumnView, flat,
+              TileView::FlattenColumn(col, nullptr, col.phys_rows,
+                                      flatten_arena, /*copy_strings=*/false));
+          key_dbl_ptrs[k] = flat.As<double>();
+          key_null_bms[k] = TileNullSpan(flat);
+          key_has_nulls[k] = flat.HasNulls();
+        }
+      } else if (is_uncollated_varchar &&
+                 col.phys_type.kind == PhysTypeKind::kSlice16) {
+        if (col.encoding == TileEncoding::kDict &&
+            col.meta.dict.code_bytes == 1) {
+          const auto* dvals =
+              static_cast<const StringSlice*>(col.meta.dict.values);
+          const uint32_t dsz =
+              std::min<uint32_t>(col.meta.dict.dict_size, 256U);
+          key_dict_codes[k] = col.As<uint8_t>();
+          key_dict_slices[k] = dvals;
+          key_dict_sizes[k] = dsz;
+          key_dict_packed[k].fill(0);
+          bool all_in = true;
+          for (uint32_t c = 0; c < dsz; ++c) {
+            if (dvals[c].length > CompactState::kMaxArenaStrLen) {
+              return demote();
+            }
+            if (dvals[c].length <= CompactState::kMaxInlineStrLen) {
+              key_dict_packed[k][c] =
+                  CompactState::PackInlineString(dvals[c].View());
+            } else {
+              all_in = false;
+            }
+          }
+          key_dict_all_inline[k] = all_in;
+        } else {
+          TileColumnView flat = col;
+          if (col.encoding != TileEncoding::kFlat) {
+            ASSIGN_OR_RETURN(
+                TileColumnView, flattened,
+                TileView::FlattenColumn(col, nullptr, col.phys_rows,
+                                        flatten_arena, /*copy_strings=*/false));
+            flat = flattened;
+            key_null_bms[k] = TileNullSpan(flat);
+            key_has_nulls[k] = flat.HasNulls();
+          }
+          const StringSlice* slices = flat.As<StringSlice>();
+          const bool hn = flat.HasNulls();
+          // Demotion replays the entire tile. Validate the representation
+          // before a prefix can be committed to a spill partition.
+          for (uint32_t r = 0; r < flat.phys_rows; ++r) {
+            if ((!hn || !flat.IsNullPhysical(r)) &&
+                slices[r].length > CompactState::kMaxArenaStrLen) {
+              return demote();
+            }
+          }
+          key_str_ptrs[k] = slices;
+        }
+        chunk_has_varchar = true;
+      } else {
+        return demote();
+      }
+      chunk_key_types[k] = col_type;
+      continue;
     }
-    const ColumnVector& col = *col_ptr;
+    // Computed columns are dense in logical order. The compact probe
+    // still indexes physical lanes on selected inputs.
+    if (input_has_sel || k >= group_key_programs_.size() ||
+        !group_key_programs_[k])
+      return demote();
+    auto result = group_key_programs_[k]->Evaluate(
+        input, input_schema_, batch_threshold_, batch_early_threshold_,
+        key_jit_batches_, ctx ? ctx->JitSink() : JitCompileSink{});
+    if (!result.HasValue()) {
+      if (BatchExpression::MustAbort(result.GetStatus()))
+        return result.GetStatus();
+      return demote();
+    }
+    compact_key_eval_cols_[k] = result.MoveValue();
+    const ColumnVector& col = compact_key_eval_cols_[k];
     const ValueType col_type = col.Type();
     const bool is_int_like = IsIntLikeType(col_type);
     const bool is_double_key =
@@ -7229,7 +7725,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if (col.IsHeterogeneous() || col.Size() != phys_n || !type_ok) {
       return demote();
     }
-    key_cols[k] = &col;
+    key_null_bms[k] = col.NullBitmap();
     key_all_null[k] = (col_type == VT::kNull);
     key_has_nulls[k] = key_all_null[k] || HasAnyNullInColumn(col);
     key_ptrs[k] =
@@ -7240,6 +7736,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       key_dict_codes[k] = col.DictCodes();
       const auto& entries = col.DictEntries();
       key_dict_entries[k] = &entries;
+      key_dict_sizes[k] =
+          static_cast<uint32_t>(std::min<size_t>(entries.size(), 256));
       key_dict_packed[k].fill(0);
       bool all_in = true;
       for (size_t c = 0; c < entries.size() && c < 256; ++c) {
@@ -7283,19 +7781,24 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     AggregateInputView& col = v;
     size_t expected_col_size = phys_n;
+    bool direct_all_null = false;
     if (agg_direct_slots_[a].child_slot.has_value()) {
       const slot_t cslot = *agg_direct_slots_[a].child_slot;
       if (cslot >= input.ColumnCount()) {
         return demote();
       }
-      col = AggregateInputView::Borrow(input.ColumnAt(cslot));
+      ASSIGN_OR_RETURN(
+          AggregateInputView, borrowed,
+          BorrowOrFlattenTileColumn(input.Col(cslot), v.agg_type != AT::kCount,
+                                    flatten_arena, &direct_all_null));
+      col = borrowed;
       v.is_physical_col = true;
     } else if (child_stages_ && child_stages_->keys[a] != SIZE_MAX) {
       // These are the original evaluated values, before key canonicalization.
       // Computed keys on selected input have already demoted above.
       const auto key = child_stages_->keys[a];
       if (key >= ng || group_key_slots_[key] || input_has_sel) return demote();
-      col = AggregateInputView::Borrow(*key_cols[key]);
+      col = AggregateInputView::Borrow(compact_key_eval_cols_[key]);
       v.is_physical_col = false;
       ++shared_key_reads_;
     } else {
@@ -7335,7 +7838,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         return demote();
       }
     }
-    v.all_null = (ctype == VT::kNull);
+    v.all_null = (ctype == VT::kNull) || direct_all_null;
     v.has_nulls = v.all_null || HasNullBits(col.nulls, col.size);
     if (v.agg_type == AT::kCount || v.all_null) {
       continue;
@@ -7419,8 +7922,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     size_t extra_str_bytes = 0;
     if (!use_varchar_keys) {
       if (ng == 1) {
-        const bool is_null = key_all_null[0] ||
-                             (key_has_nulls[0] && key_cols[0]->IsNull(phys_r));
+        const bool is_null =
+            key_all_null[0] || (key_has_nulls[0] && key_is_null(0, phys_r));
         if (is_null) {
           null_mask = 1U;
           kvals[0] = 0;
@@ -7432,8 +7935,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
       } else {
         for (size_t k = 0; k < ng; ++k) {
-          const bool is_null = key_all_null[k] || (key_has_nulls[k] &&
-                                                   key_cols[k]->IsNull(phys_r));
+          const bool is_null =
+              key_all_null[k] || (key_has_nulls[k] && key_is_null(k, phys_r));
           if (is_null) {
             null_mask |= static_cast<uint16_t>(1U << k);
             kvals[k] = 0;
@@ -7447,8 +7950,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
     } else {
       for (size_t k = 0; k < ng; ++k) {
-        const bool is_null = key_all_null[k] ||
-                             (key_has_nulls[k] && key_cols[k]->IsNull(phys_r));
+        const bool is_null =
+            key_all_null[k] || (key_has_nulls[k] && key_is_null(k, phys_r));
         if (is_null) {
           null_mask |= static_cast<uint16_t>(1U << k);
           kvals[k] = 0;
@@ -7457,10 +7960,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           if (key_dict_all_inline[k]) {
             kvals[k] = key_dict_packed[k][code];
           } else {
-            const auto& entries = *key_dict_entries[k];
-            const std::string_view sv = code < entries.size()
-                                            ? std::string_view(entries[code])
-                                            : std::string_view{};
+            const std::string_view sv =
+                code >= key_dict_sizes[k]
+                    ? std::string_view{}
+                    : (key_dict_slices[k] != nullptr
+                           ? key_dict_slices[k][code].View()
+                           : std::string_view((*key_dict_entries[k])[code]));
             if (sv.size() <= CompactState::kMaxInlineStrLen) {
               kvals[k] = key_dict_packed[k][code];
             } else {
@@ -7566,7 +8071,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     std::optional<int64_t> first_valid_key;
     for (size_t idx = 0; idx < active_rows; ++idx) {
       const size_t phys_r = rows[idx];
-      if (!(key_has_nulls[0] && key_cols[0]->IsNull(phys_r))) {
+      if (!(key_has_nulls[0] && key_is_null(0, phys_r))) {
         first_valid_key = key_ptrs[0][phys_r];
         break;
       }
@@ -8273,10 +8778,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     compact_hashes_.resize(active_rows);
     const int64_t* kp = key_ptrs[0];
     const bool hn = key_has_nulls[0];
-    const ColumnVector* kc = key_cols[0];
     for (size_t i = 0; i < active_rows; ++i) {
       const size_t pr = rows[i];
-      const bool isn = hn && kc->IsNull(pr);
+      const bool isn = hn && key_is_null(0, pr);
       const int64_t kv = isn ? 0 : kp[pr];
       const uint16_t nm = isn ? uint16_t{1} : uint16_t{0};
       compact_hashes_[i] = CompactState::MixKey(&kv, nm, 1);
@@ -8649,17 +9153,34 @@ bool OocGroupAggSink::AcceptsMultiplicity() const {
          weight_operand_->use == HighMultiplicity::Use::kRuns;
 }
 
-StatusOr<bool> OocGroupAggSink::TryConsumeWeighted(
-    PipelineContext* ctx, size_t worker_id, const DataChunk& input,
+StatusOr<bool> OocGroupAggSink::TryConsumeWeightedTile(
+    PipelineContext* ctx, size_t worker_id, const TileView& raw_input,
     std::span<const uint32_t> weights) {
-  if (input.Size() != weights.size() || weights.size() > kDefaultVectorSize)
+  if (raw_input.Size() != weights.size() || weights.size() > kDefaultVectorSize)
     return Status::kInvalidArgument;
   if (!workers_.empty()) {
     RETURN_IF_FAIL(EnsureWorkerInitialized(ctx, worker_id));
-    return workers_[worker_id]->TryConsumeWeighted(ctx, 0, input, weights);
+    return workers_[worker_id]->TryConsumeWeightedTile(ctx, 0, raw_input,
+                                                       weights);
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
+  if (HasUnresolvedRowRef(raw_input)) {
+    return StatusError(SC::kInvalidArgument,
+                       "OocGroupAggSink cannot consume unresolved kRowRef");
+  }
+  if (SelectionHasOutOfRangeRow(raw_input)) {
+    return StatusError(SC::kInvalidArgument,
+                       "OocGroupAggSink selection index out of range");
+  }
   if (!all_combinable_ || !AcceptsMultiplicity()) return false;
+  TileArena null_sel_arena = MakePipelineWireArena();
+  TileView compacted_input;
+  const bool has_null_sel = SelectionHasNullRow(raw_input);
+  if (has_null_sel) {
+    RETURN_IF_FAIL(raw_input.CompactInto(null_sel_arena, &compacted_input,
+                                         /*copy_strings=*/false));
+  }
+  const TileView& input = has_null_sel ? compacted_input : raw_input;
   uint64_t logical = 0;
   for (auto weight : weights) {
     if (!weight) return Status::kInvalidArgument;
@@ -8693,10 +9214,10 @@ StatusOr<bool> OocGroupAggSink::TryConsumeWeighted(
   return true;
 }
 
-Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
-                                const DataChunk& input) {
+Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                                    const TileView& raw_input) {
   if (!workers_.empty()) {
-    if (input.Empty()) {
+    if (raw_input.Empty()) {
       return Status::kSuccess;
     }
     if (worker_id >= workers_.size()) {
@@ -8706,22 +9227,38 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     if (workers_[worker_id] == nullptr) {
       RETURN_IF_FAIL(EnsureWorkerInitialized(ctx, worker_id));
     }
-    return workers_[worker_id]->Consume(ctx, 0, input);
+    return workers_[worker_id]->ConsumeTile(ctx, 0, raw_input);
   }
-  if (input.Empty()) {
+  if (raw_input.Empty()) {
     return Status::kSuccess;
   }
+  if (HasUnresolvedRowRef(raw_input)) {
+    return StatusError(SC::kInvalidArgument,
+                       "OocGroupAggSink cannot consume unresolved kRowRef");
+  }
+  if (SelectionHasOutOfRangeRow(raw_input)) {
+    return StatusError(SC::kInvalidArgument,
+                       "OocGroupAggSink selection index out of range");
+  }
+  if (input_filter_ && input_filter_always_false_) {
+    const size_t prev_bucket = filtered_input_rows_ >> 12;
+    filtered_input_rows_ += raw_input.Size();
+    if (filtered_input_rows_ == raw_input.Size() ||
+        (filtered_input_rows_ >> 12) != prev_bucket) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+    }
+    return Status::kSuccess;
+  }
+  TileArena null_sel_arena = MakePipelineWireArena();
+  TileView compacted_input;
+  const bool has_null_sel = SelectionHasNullRow(raw_input);
+  if (has_null_sel) {
+    RETURN_IF_FAIL(raw_input.CompactInto(null_sel_arena, &compacted_input,
+                                         /*copy_strings=*/false));
+  }
+  const TileView& input = has_null_sel ? compacted_input : raw_input;
   bool use_selection = false;
   if (input_filter_) {
-    if (input_filter_always_false_) {
-      const size_t prev_bucket = filtered_input_rows_ >> 12;
-      filtered_input_rows_ += input.Size();
-      if (filtered_input_rows_ == input.Size() ||
-          (filtered_input_rows_ >> 12) != prev_bucket) {
-        RETURN_IF_FAIL(CheckOocCancel(ctx));
-      }
-      return Status::kSuccess;
-    }
     if (!input_filter_always_true_) {
       const size_t n = input.Size();
       input_filter_selected_.clear();
@@ -8739,7 +9276,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
         }
       }
       if (!used_batch) {
-        for (size_t i = 0; i < n; ++i) {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
           if ((i & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
@@ -8748,7 +9285,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
               EvaluateHavingOnRow(input_filter_, input_filter_conjuncts_,
                                   input_schema_, input.RowAt(i)));
           if (keep) {
-            input_filter_selected_.push_back(static_cast<uint32_t>(i));
+            input_filter_selected_.push_back(i);
           }
         }
       }
@@ -8855,6 +9392,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       handled_mask = heap_handled.data();
     }
     size_t handled_count = 0;
+    TileArena bulk_scratch = MakePipelineWireArena();
     for (size_t a = 0; a < aggregates_.size(); ++a) {
       if (aggregates_[a] == nullptr) {
         handled_mask[a] = 1;
@@ -8863,9 +9401,10 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       }
       ASSIGN_OR_RETURN(AggAcc*, state, agg_table_->StateFor(0, a));
       if (!use_selection) {
-        ASSIGN_OR_RETURN(bool, handled,
-                         TryBulkAccumulateUngroupedColumn(
-                             aggregates_[a], state, input, input_schema_));
+        ASSIGN_OR_RETURN(
+            bool, handled,
+            TryBulkAccumulateUngroupedColumn(aggregates_[a], state, input,
+                                             input_schema_, bulk_scratch));
         if (!handled &&
             (ChildStage(a) ||
              (!input.HasSelection() && agg_child_programs_[a])) &&
@@ -8909,15 +9448,15 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       if (!input.HasSelection() &&
           agg_direct_slots_[a].child_slot.has_value() &&
           *agg_direct_slots_[a].child_slot < input.ColumnCount() &&
-          input.ColumnAt(*agg_direct_slots_[a].child_slot).Size() ==
+          input.Col(*agg_direct_slots_[a].child_slot).phys_rows ==
               input.Size()) {
         ASSIGN_OR_RETURN(bool, handled,
                          TryBulkAccumulateUngroupedColumn(
                              aggregates_[a], state, input, input_schema_,
-                             input_filter_selected_));
+                             bulk_scratch, input_filter_selected_));
         if (!handled) {
-          const ColumnVector& col =
-              input.ColumnAt(*agg_direct_slots_[a].child_slot);
+          const TileColumnView& col =
+              input.Col(*agg_direct_slots_[a].child_slot);
           size_t sel_iter = 0;
           for (const uint32_t r : input_filter_selected_) {
             if (sel_iter > 0 && (sel_iter & 4095U) == 0) {
@@ -8938,7 +9477,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     std::vector<uint8_t> fallback_mask(handled_mask,
                                        handled_mask + aggregates_.size());
     if (!use_selection) {
-      for (size_t r = 0; r < input.Size(); ++r) {
+      for (uint32_t r = 0; r < input.Size(); ++r) {
         if (r > 0 && (r & 4095U) == 0) {
           RETURN_IF_FAIL(CheckOocCancel(ctx));
         }
@@ -9058,7 +9597,8 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             created_new_group = true;
             ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
           }
-          RETURN_IF_FAIL(agg_table_->Accumulate(gid, input.RowAt(r)));
+          RETURN_IF_FAIL(agg_table_->Accumulate(
+              gid, input.RowAt(static_cast<uint32_t>(r))));
           ++surrogate_fast_rows_;
           if (created_new_group && (grant_exhausted || would_exceed_for(0))) {
             RETURN_IF_FAIL(flush_if_needed(grant_exhausted));
@@ -9078,28 +9618,30 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       const slot_t key_slot = *group_key_slots_[0];
       bool use_fast_int64 = false;
       if (key_slot < input.ColumnCount()) {
-        const ColumnVector& key_col = input.ColumnAt(key_slot);
-        const ValueType col_type = key_col.Type();
-        const bool col_is_int_like = IsIntLikeType(col_type);
+        const TileColumnView& key_col = input.Col(key_slot);
+        const ValueType col_type = key_col.logical_type;
+        const bool col_is_int_like =
+            IsIntLikeType(col_type) &&
+            key_col.encoding != TileEncoding::kRowRef &&
+            (tile_detail::IsIntLikePhysKind(key_col.phys_type.kind) ||
+             key_col.phys_type.kind == PhysTypeKind::kNull);
         const bool col_unsigned =
             (col_type == VT::kInt64 && key_col.IsUnsigned());
         const bool type_compatible =
             (col_type == VT::kNull) ||
-            (col_is_int_like &&
-             key_col.IntegerData().size() >= input.PhysicalSize() &&
-             (int64_key_type_ == VT::kNull ||
-              (col_type == int64_key_type_ &&
-               col_unsigned == int64_key_is_unsigned_)));
-        use_fast_int64 = !key_col.IsHeterogeneous() &&
-                         key_col.Size() == input.PhysicalSize() &&
+            (col_is_int_like && (int64_key_type_ == VT::kNull ||
+                                 (col_type == int64_key_type_ &&
+                                  col_unsigned == int64_key_is_unsigned_)));
+        use_fast_int64 = !key_col.is_heterogeneous &&
+                         key_col.phys_rows == input.PhysicalSize() &&
                          type_compatible;
       }
       if (!use_fast_int64) {
         int64_key_index_active_ = false;
         ResetInt64KeyIndex();
       } else {
-        const ColumnVector& key_col = input.ColumnAt(key_slot);
-        const ValueType col_type = key_col.Type();
+        const TileColumnView& key_col = input.Col(key_slot);
+        const ValueType col_type = key_col.logical_type;
         const bool col_unsigned =
             (col_type == VT::kInt64 && key_col.IsUnsigned());
         if (int64_key_type_ == VT::kNull && col_type != VT::kNull) {
@@ -9115,28 +9657,33 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             }
             if (!agg_direct_slots_[a].child_slot.has_value() ||
                 *agg_direct_slots_[a].child_slot >= input.ColumnCount() ||
-                input.ColumnAt(*agg_direct_slots_[a].child_slot).Size() !=
+                input.Col(*agg_direct_slots_[a].child_slot).phys_rows !=
                     input.PhysicalSize()) {
               direct_aggs_ready = false;
               break;
             }
           }
         }
-        const bool all_null_keys = (col_type == VT::kNull);
-        const bool key_has_nulls = all_null_keys || HasAnyNullInColumn(key_col);
-        const int64_t* key_data =
-            all_null_keys ? nullptr : key_col.IntegerData().data();
+        const bool all_null_keys =
+            (col_type == VT::kNull) ||
+            (key_col.phys_type.kind == PhysTypeKind::kNull) ||
+            key_col.IsAllNull();
+        const bool key_has_nulls = all_null_keys || key_col.HasNulls();
+        const int64_t* flat_key_data =
+            (!all_null_keys && key_col.encoding == TileEncoding::kFlat &&
+             key_col.phys_type.kind == PhysTypeKind::kI64)
+                ? key_col.As<int64_t>()
+                : nullptr;
         std::vector<Value> key_scratch(1);
         for (size_t idx = 0; idx < active_rows; ++idx) {
           if (idx > 0 && (idx & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
-          const size_t logical =
-              use_selection ? static_cast<size_t>(input_filter_selected_[idx])
-                            : idx;
-          const size_t r = input.MapRowIndex(logical);
-          const bool is_null_key =
-              all_null_keys || (key_has_nulls && key_col.IsNull(r));
+          const uint32_t logical = use_selection ? input_filter_selected_[idx]
+                                                 : static_cast<uint32_t>(idx);
+          const uint32_t r = input.MapRow(logical);
+          const bool is_null_key = r == kNullRowIndex || all_null_keys ||
+                                   (key_has_nulls && key_col.IsNullPhysical(r));
           size_t gid = 0;
           bool grant_exhausted = false;
           bool inserted_new_group = false;
@@ -9206,7 +9753,10 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
               RETURN_IF_FAIL(insert_int64_group(Value(), false, 0));
             }
           } else {
-            const int64_t raw_key = key_data[r];
+            const int64_t raw_key =
+                flat_key_data != nullptr
+                    ? flat_key_data[r]
+                    : tile_detail::ReadIntPhysical(key_col, r);
             const uint32_t existing_gid = int64_group_index_.Find(raw_key);
             if (existing_gid != FlatInt64GroupMap::kEmpty) {
               gid = existing_gid;
@@ -9227,7 +9777,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
               } else {
                 RETURN_IF_FAIL(AccumulateDirectColumnCell(
                     aggregates_[a], state,
-                    input.ColumnAt(*agg_direct_slots_[a].child_slot), r));
+                    input.Col(*agg_direct_slots_[a].child_slot), r));
               }
             }
           } else {
@@ -9253,9 +9803,8 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       if (idx > 0 && (idx & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
-      const size_t r = use_selection
-                           ? static_cast<size_t>(input_filter_selected_[idx])
-                           : idx;
+      const uint32_t r = use_selection ? input_filter_selected_[idx]
+                                       : static_cast<uint32_t>(idx);
       const Row row = input.RowAt(r);
       RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &key));
       const size_t est_cost =
@@ -9313,8 +9862,8 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     if (idx > 0 && (idx & 4095U) == 0) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
     }
-    const size_t r =
-        use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
+    const uint32_t r = use_selection ? input_filter_selected_[idx]
+                                     : static_cast<uint32_t>(idx);
     Row row = input.RowAt(r);
     if (partition_.Partitioned()) {
       RETURN_IF_FAIL(partition_key_status_);
@@ -9473,7 +10022,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   };
   auto finish_chunk_source =
       [&](size_t out_count, size_t release_live_bytes,
-          std::vector<DataChunk>&& chunks) -> std::shared_ptr<PipelineSource> {
+          std::vector<TileView>&& chunks) -> std::shared_ptr<PipelineSource> {
     output_groups_ = std::make_shared<std::atomic<size_t>>(out_count);
     finalized_ = true;
     compact_.reset();
@@ -9488,7 +10037,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     consumer_guard_.reset();
     auto out_cache = std::move(grant_cache_);
     grant_cache_.reset();
-    return std::make_shared<ChunkVectorSource>(
+    return std::make_shared<TileVectorSource>(
         std::move(chunks), label_ + "Output", std::move(out_guard),
         std::move(out_cache));
   };
@@ -10037,7 +10586,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         ASSIGN_OR_RETURN(bool, admitted, prepare_merge());
         if (admitted) {
           compact_merge_width_ = static_cast<uint8_t>(merge_width);
-          std::vector<std::vector<DataChunk>> disjoint_out_chunks;
+          std::vector<std::vector<TileView>> disjoint_out_chunks;
           std::vector<size_t> disjoint_group_counts;
           if (used_disjoint) {
             disjoint_out_chunks.resize(num_active);
@@ -10128,7 +10677,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           };
 
           if (emit_compact_chunks) {
-            std::vector<std::vector<DataChunk>> part_out_chunks(num_parts);
+            std::vector<std::vector<TileView>> part_out_chunks(num_parts);
             std::vector<size_t> part_group_counts(num_parts, 0);
             RETURN_IF_FAIL(run_compact_merge(
                 [&](size_t p, const CompactState& lc,
@@ -10156,20 +10705,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               total_out_groups += part_group_counts[p];
               total_out_chunks += part_out_chunks[p].size();
             }
-            std::vector<DataChunk> all_chunks;
+            std::vector<TileView> all_chunks;
             all_chunks.reserve(total_out_chunks);
             for (auto& dc_vec : disjoint_out_chunks) {
-              for (DataChunk& dc : dc_vec) {
+              for (TileView& dc : dc_vec) {
                 all_chunks.push_back(std::move(dc));
               }
-              std::vector<DataChunk>().swap(dc_vec);
+              std::vector<TileView>().swap(dc_vec);
             }
             disjoint_out_chunks.clear();
             for (auto& pc : part_out_chunks) {
-              for (DataChunk& dc : pc) {
+              for (TileView& dc : pc) {
                 all_chunks.push_back(std::move(dc));
               }
-              std::vector<DataChunk>().swap(pc);
+              std::vector<TileView>().swap(pc);
             }
             part_out_chunks.clear();
             // Keep the output continuously charged through publication.
@@ -10177,7 +10726,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             for (const auto& chunk : all_chunks) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
               actual =
-                  SaturatingAddBytes(actual, EstimateChunkMemoryBytes(chunk));
+                  SaturatingAddBytes(actual, EstimateTileMemoryBytes(chunk));
             }
             if (!ctx->grant.SpillRequested() &&
                 (budget_bytes_ == 0 || actual <= budget_bytes_) &&
@@ -10203,11 +10752,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             sopts.grant = &ctx->grant;
             sopts.force_spill = true;
             auto ready_store = std::make_unique<SpillableStore>(sopts);
-            for (const DataChunk& dc : all_chunks) {
+            for (const TileView& dc : all_chunks) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
-              RETURN_IF_FAIL(ready_store->AppendChunk(dc));
+              RETURN_IF_FAIL(ready_store->AppendTile(dc));
             }
-            std::vector<DataChunk>().swap(all_chunks);
+            std::vector<TileView>().swap(all_chunks);
             RETURN_IF_FAIL(ready_store->Seal());
             RETURN_IF_FAIL(ready_store->ResetCursor());
             if (grant_cache_.has_value()) {
@@ -10750,7 +11299,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             (!grant_cache_ ||
              grant_cache_->Reserve(static_cast<size_t>(output)));
         if (grant_ok) {
-          std::vector<DataChunk> out_chunks;
+          std::vector<TileView> out_chunks;
           size_t out_count = 0;
           if (use_topk_hint) {
             RETURN_IF_FAIL(compact_->FinishTopKToChunks(
@@ -11024,19 +11573,31 @@ OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
   consumer_guard_.reset();
   if (!out_rows.empty() &&
       output_schema_.ColumnCount() == out_rows.front().Count()) {
-    std::vector<DataChunk> chunks;
-    chunks.reserve((out_rows.size() + kDefaultVectorSize - 1) /
-                   kDefaultVectorSize);
+    std::vector<TileView> tiles;
+    tiles.reserve((out_rows.size() + kDefaultVectorSize - 1) /
+                  kDefaultVectorSize);
     for (size_t base = 0; base < out_rows.size(); base += kDefaultVectorSize) {
       const size_t take = std::min(kDefaultVectorSize, out_rows.size() - base);
-      DataChunk chunk(output_schema_, take);
-      for (size_t i = 0; i < take; ++i) {
-        chunk.Append(std::move(out_rows[base + i]));
+      const size_t est =
+          std::max<size_t>(1, output_schema_.ColumnCount()) *
+          (take * sizeof(int64_t) + kTileAlignBytes + kTileTailPadBytes);
+      const size_t init_slab = std::clamp<size_t>(
+          est, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
+      // Single-row exact COUNT(*) shortcut releases the sink grant above.
+      TileArena owned(nullptr, TileArenaBilling::kExternallyAccounted,
+                      init_slab);
+      TileView tile;
+      RETURN_IF_FAIL(PackRowSpanToTile(
+          output_schema_, std::span<const Row>(out_rows.data() + base, take),
+          owned, &tile));
+      ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
+      if (pin) {
+        tile.AddPin(std::move(pin));
       }
-      chunks.push_back(std::move(chunk));
+      tiles.push_back(std::move(tile));
     }
-    return std::make_shared<ChunkVectorSource>(std::move(chunks),
-                                               label_ + "Output");
+    return std::make_shared<TileVectorSource>(std::move(tiles),
+                                              label_ + "Output");
   }
   return std::make_shared<RowVectorSource>(std::move(out_rows),
                                            label_ + "Output");
@@ -11170,8 +11731,9 @@ Status OocStreamGroupAggSource::Open(PipelineContext* ctx) {
       std::make_unique<PipelineGroupTable>(&input_schema_, &aggregates_);
   active_key_ = Row();
   have_active_group_ = false;
-  in_chunk_.Reset();
-  scratch_chunk_.Reset();
+  in_tile_.Reset();
+  in_arena_.ReleaseAll();
+  pending_out_.Release();
   in_idx_ = 0;
   upstream_eof_ = (upstream_source_ == nullptr);
   finished_ = false;
@@ -11189,22 +11751,44 @@ Status OocStreamGroupAggSource::ExtractCanonicalGroupKeys(
 
 StatusOr<bool> OocStreamGroupAggSource::PullNextUpstreamChunk(
     PipelineContext* ctx) {
+  in_tile_.Reset();
+  in_idx_ = 0;
   if (upstream_eof_) {
+    in_arena_.ReleaseAll();
     return false;
   }
-  ASSIGN_OR_RETURN(
-      bool, got,
-      PullStreamChunk(ctx, upstream_source_.get(), upstream_ops_, &in_chunk_,
-                      kDefaultVectorSize, &upstream_eof_));
-  if (got) {
-    in_idx_ = 0;
+  if (ctx != nullptr && ctx->grant.SpillRequested()) {
+    in_arena_.ReleaseAll();
+  } else {
+    in_arena_.Reset();
   }
-  return got;
+  StatusOr<bool> got_or =
+      PullStreamTile(ctx, upstream_source_.get(), upstream_ops_, in_arena_,
+                     &in_tile_, kDefaultVectorSize, &upstream_eof_);
+  if (!got_or.HasValue()) {
+    in_tile_.Reset();
+    in_arena_.ReleaseAll();
+    return got_or.GetStatus();
+  }
+  if (!got_or.Value() || in_tile_.Empty()) {
+    in_tile_.Reset();
+    in_arena_.ReleaseAll();
+    return false;
+  }
+  if (HasUnresolvedRowRef(in_tile_)) {
+    in_tile_.Reset();
+    in_arena_.ReleaseAll();
+    return StatusError(
+        SC::kInvalidArgument,
+        "OocStreamGroupAggSource cannot consume unresolved kRowRef");
+  }
+  return true;
 }
 
-StatusOr<bool> OocStreamGroupAggSource::NextBatch(PipelineContext* ctx,
-                                                  DataChunk* out,
-                                                  size_t max_rows) {
+StatusOr<bool> OocStreamGroupAggSource::NextTile(PipelineContext* ctx,
+                                                 TileArena& arena,
+                                                 TileView* out,
+                                                 size_t max_rows) {
   out->Reset();
   if (max_rows == 0) {
     return false;
@@ -11212,10 +11796,23 @@ StatusOr<bool> OocStreamGroupAggSource::NextBatch(PipelineContext* ctx,
   if (!opened_) {
     RETURN_IF_FAIL(Open(ctx));
   }
+  auto flush_pending = [&]() -> StatusOr<bool> {
+    ASSIGN_OR_RETURN(
+        size_t, committed,
+        pending_out_.Flush(arena, out, max_rows, &output_schema_,
+                           /*keep_positions=*/false,
+                           ctx != nullptr ? &ctx->grant : nullptr));
+    output_groups_ += committed;
+    return committed > 0;
+  };
+  if (!pending_out_.Empty()) {
+    return flush_pending();
+  }
   if (finished_) {
     return false;
   }
-  out->Reserve(std::min<size_t>(max_rows, kDefaultVectorSize));
+  const uint32_t cap = ClampAggTileRows(max_rows);
+  RETURN_IF_FAIL(pending_out_.Reserve(cap));
 
   auto flush_active_group = [&]() -> Status {
     ASSIGN_OR_RETURN(Row, finished_row, active_table_->Finish(0));
@@ -11225,22 +11822,23 @@ StatusOr<bool> OocStreamGroupAggSource::NextBatch(PipelineContext* ctx,
                      EvaluateHavingOnRow(having_predicate_, having_conjuncts_,
                                          output_schema_, finished_row));
     if (keep) {
-      out->Append(std::move(finished_row), RowPosition());
-      ++output_groups_;
+      RETURN_IF_FAIL(pending_out_.Push(std::move(finished_row)));
     }
     return Status::kSuccess;
   };
   Row cur_key;
   size_t stream_iter = 0;
-  while (out->Size() < max_rows) {
+  while (pending_out_.Size() < cap) {
     if ((stream_iter++ & 4095U) == 0) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
     }
-    if (in_idx_ >= in_chunk_.Size()) {
+    if (in_idx_ >= in_tile_.Size()) {
       if (upstream_eof_) {
         if (have_active_group_) {
           RETURN_IF_FAIL(flush_active_group());
         }
+        in_tile_.Reset();
+        in_arena_.ReleaseAll();
         finished_ = true;
         break;
       }
@@ -11250,7 +11848,7 @@ StatusOr<bool> OocStreamGroupAggSource::NextBatch(PipelineContext* ctx,
       }
     }
 
-    const Row row = in_chunk_.RowAt(in_idx_);
+    const Row row = in_tile_.RowAt(in_idx_);
     RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &cur_key));
     if (have_active_group_ &&
         !relational_detail::GroupKeyEqual{}(active_key_, cur_key)) {
@@ -11272,7 +11870,7 @@ StatusOr<bool> OocStreamGroupAggSource::NextBatch(PipelineContext* ctx,
     ++input_rows_;
     ++in_idx_;
   }
-  return !out->Empty();
+  return flush_pending();
 }
 
 namespace {
