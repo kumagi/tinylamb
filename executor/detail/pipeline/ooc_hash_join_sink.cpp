@@ -3436,15 +3436,14 @@ size_t PipelineJoinHashIndex::AllocatedBytes() const {
 }
 
 JitProbe PipelineJoinHashIndex::Kernels::Bind(KeyMode mode) {
-  auto& binding = mode == KeyMode::kInt64 ? integers : bytes;
-  std::call_once(binding.once, [&] {
+  // JitProbe::FindBatch only supports single-column inline (kInt64) keys;
+  // compiling a kBytes probe produces a dead kernel that is never executed.
+  if (mode != KeyMode::kInt64) return {};
+  std::call_once(integers.once, [&] {
     if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT"))
-      binding.probe =
-          JitProbe({mode == KeyMode::kInt64 ? LowProbe::Layout::kInline
-                                            : LowProbe::Layout::kBytes,
-                    1});
+      integers.probe = JitProbe({LowProbe::Layout::kInline, 1});
   });
-  return binding.probe;
+  return integers.probe;
 }
 
 void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries,

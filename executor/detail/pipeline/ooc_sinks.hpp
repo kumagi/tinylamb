@@ -795,7 +795,7 @@ class PipelineJoinHashIndex {
       std::once_flag once;
       JitProbe probe;
     };
-    Binding integers, bytes;
+    Binding integers;
     JitProbe Bind(KeyMode mode);
   };
   void Init(KeyMode mode, size_t expected_entries, Kernels* kernels = nullptr);
