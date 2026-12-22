@@ -186,7 +186,10 @@ bool StageProgram::Valid() const noexcept {
       domains[0].mask_id != LambScalar::kRootMask)
     return false;
   for (size_t d = 1; d < domains.size(); ++d) {
-    if (domains[d].parent >= d || domains[d].kind != DomainKind::kSubset ||
+    const DomainKind dk = domains[d].kind;
+    if (domains[d].parent >= d ||
+        (dk != DomainKind::kSubset && dk != DomainKind::kWeighted &&
+         dk != DomainKind::kExpand && dk != DomainKind::kGroup) ||
         domains[d].mask_id != LambScalar::kRootMask)
       return false;
   }
@@ -204,19 +207,84 @@ bool StageProgram::Valid() const noexcept {
       return false;
     switch (op.kind) {
       case OpKind::kScanCol:
-        if (saw_filter || saw_project || saw_barrier || op.domain_in != 0 ||
-            op.domain_out != 0 || op.scalar_id >= input_cols.size() ||
+        if (saw_filter || saw_project || saw_barrier || cur_domain != 0 ||
+            op.domain_in != 0 || op.domain_out != 0 ||
+            op.scalar_id >= input_cols.size() ||
             op.aux == ReprFacts::kUnknownAliasSet)
           return false;
         break;
       case OpKind::kFilter:
         if (saw_filter || saw_project || saw_barrier ||
             op.domain_in != cur_domain || op.domain_out != defined_domains ||
-            domains[op.domain_out].parent != op.domain_in || op.scalar_id != 0)
+            domains[op.domain_out].parent != op.domain_in ||
+            domains[op.domain_out].kind != DomainKind::kSubset ||
+            op.scalar_id != 0)
           return false;
         cur_domain = op.domain_out;
         ++defined_domains;
         saw_filter = true;
+        break;
+      case OpKind::kDomainWeight:
+      case OpKind::kDomainExpand: {
+        const DomainKind want = op.kind == OpKind::kDomainWeight
+                                    ? DomainKind::kWeighted
+                                    : DomainKind::kExpand;
+        if (saw_barrier || op.domain_in != cur_domain ||
+            op.domain_out != defined_domains ||
+            domains[op.domain_out].parent != op.domain_in ||
+            domains[op.domain_out].kind != want)
+          return false;
+        cur_domain = op.domain_out;
+        ++defined_domains;
+        break;
+      }
+      case OpKind::kRfApply:
+      case OpKind::kAggFinalize: {
+        if (saw_barrier || op.domain_in != cur_domain) return false;
+        if (op.domain_out != cur_domain) {
+          const DomainKind want = op.kind == OpKind::kRfApply
+                                      ? DomainKind::kSubset
+                                      : DomainKind::kGroup;
+          if (op.domain_out != defined_domains ||
+              domains[op.domain_out].parent != op.domain_in ||
+              domains[op.domain_out].kind != want)
+            return false;
+          cur_domain = op.domain_out;
+          ++defined_domains;
+        }
+        break;
+      }
+      case OpKind::kMaskOp:
+        if (saw_barrier || op.domain_in != cur_domain ||
+            op.domain_out != cur_domain ||
+            op.aux > static_cast<uint32_t>(MaskSubOp::kPhi))
+          return false;
+        break;
+      case OpKind::kCallRow:
+        if (saw_barrier || op.domain_in != cur_domain ||
+            op.domain_out != cur_domain || op.aux > UINT8_MAX)
+          return false;
+        break;
+      case OpKind::kDecode:
+      case OpKind::kGather:
+      case OpKind::kCompact:
+      case OpKind::kConst:
+      case OpKind::kKeyPack:
+      case OpKind::kKeyNorm:
+      case OpKind::kHash:
+      case OpKind::kRfInsert:
+      case OpKind::kHtProbe:
+      case OpKind::kHtUpsertHit:
+      case OpKind::kHtInsertBuild:
+      case OpKind::kAggUpdate:
+      case OpKind::kTopnFence:
+      case OpKind::kTopnOffer:
+      case OpKind::kSwcScatter:
+      case OpKind::kOutStore:
+      case OpKind::kGuardAssume:
+        if (saw_barrier || op.domain_in != cur_domain ||
+            op.domain_out != cur_domain)
+          return false;
         break;
       case OpKind::kProject:
         if (saw_barrier || op.domain_in != cur_domain ||
@@ -310,18 +378,52 @@ bool StageProgram::ValidFor(
   size_t proj_idx = 0;
   for (const Op& op : ops) {
     if (op.regime != ErrorRegime::kStrict) return false;
-    if (op.kind == OpKind::kFilter) {
-      if (filter == nullptr || op.aux != filter->code.size() - 1U) return false;
-      saw_filter = true;
-    } else if (op.kind == OpKind::kProject) {
-      if (proj_idx >= projections.size() ||
-          op.scalar_id != frame_base + static_cast<uint32_t>(proj_idx) ||
-          op.aux != RootCount(*projections[proj_idx]))
+    switch (op.kind) {
+      case OpKind::kScanCol:
+      case OpKind::kCallTile:
+        break;
+      case OpKind::kFilter:
+        if (filter == nullptr || op.aux != filter->code.size() - 1U)
+          return false;
+        saw_filter = true;
+        break;
+      case OpKind::kProject:
+        if (proj_idx >= projections.size() ||
+            op.scalar_id != frame_base + static_cast<uint32_t>(proj_idx) ||
+            op.aux != RootCount(*projections[proj_idx]))
+          return false;
+        ++proj_idx;
+        break;
+      case OpKind::kErrorBarrier:
+        if (op.aux == static_cast<uint32_t>(BarrierMode::kPostLoop)) {
+          any_post_loop = true;
+        }
+        break;
+      case OpKind::kGuardAssume:
+      case OpKind::kDecode:
+      case OpKind::kGather:
+      case OpKind::kMaskOp:
+      case OpKind::kDomainWeight:
+      case OpKind::kDomainExpand:
+      case OpKind::kCompact:
+      case OpKind::kConst:
+      case OpKind::kKeyPack:
+      case OpKind::kKeyNorm:
+      case OpKind::kHash:
+      case OpKind::kRfApply:
+      case OpKind::kRfInsert:
+      case OpKind::kHtProbe:
+      case OpKind::kHtUpsertHit:
+      case OpKind::kHtInsertBuild:
+      case OpKind::kAggUpdate:
+      case OpKind::kAggFinalize:
+      case OpKind::kTopnFence:
+      case OpKind::kTopnOffer:
+      case OpKind::kSwcScatter:
+      case OpKind::kOutStore:
+      case OpKind::kCallRow:
+        // Non-scalar pipeline ops require full fused-stage binding (2-J/3-J).
         return false;
-      ++proj_idx;
-    } else if (op.kind == OpKind::kErrorBarrier &&
-               op.aux == static_cast<uint32_t>(BarrierMode::kPostLoop)) {
-      any_post_loop = true;
     }
   }
   if (saw_filter != (filter != nullptr) || proj_idx != projections.size())
@@ -351,6 +453,7 @@ std::string StageProgram::Explain() const {
   size_t projects = 0;
   size_t call_tiles = 0;
   size_t roots = 0;
+  size_t other_ops = 0;
   ErrorRegime regime = ErrorRegime::kStrict;
   for (const Op& op : ops) {
     switch (op.kind) {
@@ -370,6 +473,31 @@ std::string StageProgram::Explain() const {
       case OpKind::kErrorBarrier:
         regime = op.regime;
         break;
+      case OpKind::kDecode:
+      case OpKind::kGather:
+      case OpKind::kMaskOp:
+      case OpKind::kDomainWeight:
+      case OpKind::kDomainExpand:
+      case OpKind::kCompact:
+      case OpKind::kConst:
+      case OpKind::kKeyPack:
+      case OpKind::kKeyNorm:
+      case OpKind::kHash:
+      case OpKind::kRfApply:
+      case OpKind::kRfInsert:
+      case OpKind::kHtProbe:
+      case OpKind::kHtUpsertHit:
+      case OpKind::kHtInsertBuild:
+      case OpKind::kAggUpdate:
+      case OpKind::kAggFinalize:
+      case OpKind::kTopnFence:
+      case OpKind::kTopnOffer:
+      case OpKind::kSwcScatter:
+      case OpKind::kOutStore:
+      case OpKind::kCallRow:
+      case OpKind::kGuardAssume:
+        ++other_ops;
+        break;
     }
   }
   std::string out = "stage(domains=";
@@ -387,6 +515,10 @@ std::string StageProgram::Explain() const {
   if (call_tiles > 0) {
     out += ",call_tile=";
     out += std::to_string(call_tiles);
+  }
+  if (other_ops > 0) {
+    out += ",other=";
+    out += std::to_string(other_ops);
   }
   if (!passthrough.empty()) {
     out += ",pass=";

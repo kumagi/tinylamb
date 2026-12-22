@@ -22,18 +22,128 @@ namespace tinylamb {
 // followed by each projection in order) so StageProgram stays compact,
 // value-copyable, and never drifts from or dangles into its LambScalar frames.
 struct StageProgram {
+  // U4b: 18 canonical first-class operation families unifying a single
+  // pipeline (`Source -> Sink.Consume`) in one StageProgram container.
+  enum class OpFamily : uint8_t {
+    kScanCol = 0,         // scan.col
+    kDecode = 1,          // decode
+    kGather = 2,          // gather
+    kMask = 3,            // mask.{and,or,not,andn,phi}
+    kDomain = 4,          // domain.{filter,weight,expand}
+    kCompact = 5,         // compact
+    kConst = 6,           // const.{imm,frame,derived}
+    kScalar = 7,          // scalar (alu/cmp/cast/in_range/lut/in_set/text/...)
+    kKey = 8,             // key.{pack,norm}
+    kHash = 9,            // hash(HashSpec)
+    kRuntimeFilter = 10,  // rf.{apply,insert}
+    kHashTable = 11,      // ht.{probe,upsert_hit,insert_build}
+    kAgg = 12,            // agg.{update,finalize}
+    kTopN = 13,           // topn.{fence,offer}
+    kSwcScatter = 14,     // swc.scatter
+    kOutStore = 15,       // out.store
+    kCall = 16,           // call.{row,tile}
+    kBarrier = 17,        // barrier (error.barrier, guard.assume)
+  };
+  static constexpr size_t kOpFamilyCount = 18;
+
+  // Sub-operation tag stored in `Op::aux` for `OpKind::kMaskOp`.
+  enum class MaskSubOp : uint32_t {
+    kAnd = 0,
+    kOr = 1,
+    kNot = 2,
+    kAndNot = 3,
+    kPhi = 4,
+  };
+
+  // Enumerators 0..4 preserve their Wave B.3 names and numeric values.
   enum class OpKind : uint8_t {
     kScanCol = 0,       // Input column ref (scalar_id = input_cols idx, aux =
                         // AliasSetId).
-    kFilter = 1,        // Predicate frame -> fresh kSubset domain (scalar_id =
-                        // frame idx 0, aux = root SSA id).
-    kProject = 2,       // Projection frame on current domain (scalar_id = frame
-                        // idx, aux = root count >= 1).
-    kErrorBarrier = 3,  // Error-commit point before publication (aux =
-                        // BarrierMode).
-    kCallTile = 4,      // Generic tile builtin ABI call on current domain
+    kFilter = 1,        // domain.filter: predicate frame -> fresh kSubset
+                        // domain (scalar_id = frame idx 0, aux = root SSA id).
+    kProject = 2,       // scalar: projection frame on current domain
+                        // (scalar_id = frame idx, aux = root count >= 1).
+    kErrorBarrier = 3,  // barrier: error-commit point before publication
+                        // (aux = BarrierMode).
+    kCallTile = 4,      // call.tile: generic tile builtin ABI call
                         // (scalar_id = ScalarFunctionId, aux = arity).
+    kDecode = 5,        // decode: encoded TileColumnView -> flat/narrow.
+    kGather = 6,        // gather: late-materialize via rowref/selection.
+    kMaskOp = 7,        // mask.{and,or,not,andn,phi} (aux = MaskSubOp).
+    kDomainWeight = 8,  // domain.weight -> fresh kWeighted domain.
+    kDomainExpand = 9,  // domain.expand -> fresh kExpand domain (1:N).
+    kCompact = 10,      // compact: dense active-lane compaction.
+    kConst = 11,        // const.{imm,frame,derived} (prologue materialization).
+    kKeyPack = 12,      // key.pack: equality key packing (K1b).
+    kKeyNorm = 13,      // key.norm: order-preserving normalized key (K1a).
+    kHash = 14,         // hash(HashSpec) (K14).
+    kRfApply = 15,      // rf.apply: optional fresh kSubset domain.
+    kRfInsert = 16,     // rf.insert: runtime-filter build insert.
+    kHtProbe = 17,      // ht.probe: hash-table probe (K12/L15).
+    kHtUpsertHit = 18,  // ht.upsert_hit: grouped-agg hit/miss probe (L11).
+    kHtInsertBuild = 19,  // ht.insert_build: hash-join build insert.
+    kAggUpdate = 20,      // agg.update: accumulator update (K4/K5/K13).
+    kAggFinalize = 21,    // agg.finalize: optional fresh kGroup domain (L16).
+    kTopnFence = 22,      // topn.fence: dynamic threshold filter (K8).
+    kTopnOffer = 23,      // topn.offer: bounded heap/sink offer (K8).
+    kSwcScatter = 24,     // swc.scatter: software write-combining partition.
+    kOutStore = 25,       // out.store: DPS tile output store (L22).
+    kCallRow = 26,        // call.row: per-row fallback call (aux = arity).
+    kGuardAssume = 27,    // barrier: C14/S8 prologue WP guard assertion.
   };
+
+  [[nodiscard]] static constexpr OpFamily FamilyOf(OpKind kind) noexcept {
+    using enum OpKind;
+    switch (kind) {
+      case kScanCol:
+        return OpFamily::kScanCol;
+      case kDecode:
+        return OpFamily::kDecode;
+      case kGather:
+        return OpFamily::kGather;
+      case kMaskOp:
+        return OpFamily::kMask;
+      case kFilter:
+      case kDomainWeight:
+      case kDomainExpand:
+        return OpFamily::kDomain;
+      case kCompact:
+        return OpFamily::kCompact;
+      case kConst:
+        return OpFamily::kConst;
+      case kProject:
+        return OpFamily::kScalar;
+      case kKeyPack:
+      case kKeyNorm:
+        return OpFamily::kKey;
+      case kHash:
+        return OpFamily::kHash;
+      case kRfApply:
+      case kRfInsert:
+        return OpFamily::kRuntimeFilter;
+      case kHtProbe:
+      case kHtUpsertHit:
+      case kHtInsertBuild:
+        return OpFamily::kHashTable;
+      case kAggUpdate:
+      case kAggFinalize:
+        return OpFamily::kAgg;
+      case kTopnFence:
+      case kTopnOffer:
+        return OpFamily::kTopN;
+      case kSwcScatter:
+        return OpFamily::kSwcScatter;
+      case kOutStore:
+        return OpFamily::kOutStore;
+      case kCallTile:
+      case kCallRow:
+        return OpFamily::kCall;
+      case kErrorBarrier:
+      case kGuardAssume:
+        return OpFamily::kBarrier;
+    }
+    return OpFamily::kBarrier;
+  }
 
   enum class BarrierMode : uint32_t {
     kPerLane = 0,  // Exit on the first failing lane (required for arena/fatal).

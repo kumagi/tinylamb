@@ -2142,11 +2142,19 @@ void PlanStageRegions(StageProgram& stage,
   std::vector<FrameCost> costs(n);
   for (size_t i = 0; i < n; ++i) {
     const StageProgram::Op& op = stage.ops[i];
-    if (op.kind == StageProgram::OpKind::kCallTile) {
+    if (StageProgram::FamilyOf(op.kind) == StageProgram::OpFamily::kCall) {
       costs[i].external = true;
       costs[i].may_error = true;
       costs[i].heavy = true;
       costs[i].icache_bytes += 96;
+    } else if (op.kind == StageProgram::OpKind::kRfInsert ||
+               op.kind == StageProgram::OpKind::kHtInsertBuild ||
+               op.kind == StageProgram::OpKind::kHtUpsertHit ||
+               op.kind == StageProgram::OpKind::kAggUpdate ||
+               op.kind == StageProgram::OpKind::kTopnOffer ||
+               op.kind == StageProgram::OpKind::kSwcScatter) {
+      costs[i].external = true;
+      costs[i].icache_bytes += 64;
     } else {
       const LambScalar* frame = frame_at(op);
       const StageOptResult* precomputed =
@@ -2204,9 +2212,10 @@ void PlanStageRegions(StageProgram& stage,
     const StageProgram::Op& op = stage.ops[i];
     const StageOpPlanHint h = hint_at(i);
     const FrameCost& c = costs[i];
-    const bool is_compute = op.kind == StageProgram::OpKind::kFilter ||
-                            op.kind == StageProgram::OpKind::kProject ||
-                            op.kind == StageProgram::OpKind::kCallTile;
+    const StageProgram::OpFamily fam = StageProgram::FamilyOf(op.kind);
+    const bool is_compute = fam != StageProgram::OpFamily::kScanCol &&
+                            fam != StageProgram::OpFamily::kConst &&
+                            fam != StageProgram::OpFamily::kBarrier;
 
     // Never emit scan-only leading regions or split off the trailing barrier.
     if (reg_has_compute && is_compute) {
