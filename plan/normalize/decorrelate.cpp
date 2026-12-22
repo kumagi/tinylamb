@@ -2932,6 +2932,16 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
       if (inner_cols.empty()) {
         return false;
       }
+      StrSet outer_names;
+      for (const Col& oc : outer_cols) {
+        outer_names.insert(AsciiToLower(oc.name));
+      }
+      if (rg::any_of(inner_cols, [&](const Col& ic) {
+            return ic.schema.empty() &&
+                   outer_names.contains(AsciiToLower(ic.name));
+          })) {
+        return false;
+      }
     }
   }
   if (!CanPushDependentJoin(inner, corr_cols, ctx_memo, 0)) {
@@ -3023,6 +3033,19 @@ DecorrelateOptions MergeNodeOptions(const LE& expr,
   return eff;
 }
 
+void RefreshNodeRelations(LogicalNode& node) {
+  if (node.kids.empty()) {
+    return;
+  }
+  StrVec rels;
+  for (const NodePtr& kid : node.kids) {
+    if (kid) {
+      rels = rd::UnionRels(rels, kid->relations);
+    }
+  }
+  node.relations = std::move(rels);
+}
+
 size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
                               const cascades::Memo* context_memo,
                               const DecorrelateOptions& options, size_t depth) {
@@ -3033,27 +3056,44 @@ size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
   if (root->expr.operation == LO::kApply && root->kids.size() == 2) {
     // Unnest any independent kApply inside the outer input first so the outer
     // subtree is D-cloneable before pushing D into the inner subtree.
-    rw += DecorrelateTreeTopDown(root->kids[0], context_memo,
-                                 DecorrelateOptions{}, depth + 1);
+    const size_t lhs_rw = DecorrelateTreeTopDown(
+        root->kids[0], context_memo, DecorrelateOptions{}, depth + 1);
+    if (lhs_rw > 0) {
+      RefreshNodeRelations(*root);
+      rw += lhs_rw;
+    }
     const DecorrelateOptions eff = MergeNodeOptions(root->expr, options);
     if (DecorrelateApplyNode(root, context_memo, eff)) {
       ++rw;
       // Recurse into the rewritten subtree in the SAME top-down pass so any
       // nested kApply whose outer D was just pushed into its left child is
       // immediately unnested without a second pass.
-      rw += DecorrelateTreeTopDown(root, context_memo, DecorrelateOptions{},
-                                   depth + 1);
+      const size_t sub_rw = DecorrelateTreeTopDown(
+          root, context_memo, DecorrelateOptions{}, depth + 1);
+      if (sub_rw > 0) {
+        RefreshNodeRelations(*root);
+        rw += sub_rw;
+      }
       return rw;
     }
     // Fail-closed outer kApply: still try to unnest inner kApply children.
-    rw += DecorrelateTreeTopDown(root->kids[1], context_memo,
-                                 DecorrelateOptions{}, depth + 1);
+    const size_t rhs_rw = DecorrelateTreeTopDown(
+        root->kids[1], context_memo, DecorrelateOptions{}, depth + 1);
+    if (rhs_rw > 0) {
+      RefreshNodeRelations(*root);
+      rw += rhs_rw;
+    }
     return rw;
   }
   // Do not forward root-specific demand_guard/mark_null_aware into descendants.
+  size_t child_rw = 0;
   for (NodePtr& kid : root->kids) {
-    rw += DecorrelateTreeTopDown(kid, context_memo, DecorrelateOptions{},
-                                 depth + 1);
+    child_rw += DecorrelateTreeTopDown(kid, context_memo, DecorrelateOptions{},
+                                       depth + 1);
+  }
+  if (child_rw > 0) {
+    RefreshNodeRelations(*root);
+    rw += child_rw;
   }
   return rw;
 }

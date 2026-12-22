@@ -162,12 +162,18 @@ Wave 10, resolving V4 layering debt).
   `rpt_transfer_pass.cpp`, and `pipeline_lowering.cpp`. Supports left-built
   `RightSemi`/`RightAnti` (`PreferBuildLeft()`), `kMark`/`kSingle`, and
   right-side NULL elimination CE for `kNullAwareAnti`.
-- `ir/column_id.hpp`, `normalize/pass_manager.hpp`, `join_order/{dphyp,ikkbz_lindp}.hpp`,
-  `search/{order_fsm,cte_dag}.hpp` — modular optimizer building blocks:
-  integer `ColumnId`/`TableOccId` and dynamic `RelBitSet`, deterministic
-  `PassManager<QueryData>`, bottom-up `RelDpHypSolver` + CD-C conflict rules +
-  Neumann–Radke `LinDP` (arbitrary $N > 63$), Neumann–Moerkotte
-  `ColumnOrderingEquivalenceSet`, and cost-based `DecideCteMaterialization`.
+- `ir/column_id.hpp`, `normalize/{pass_manager,logical_tree,decorrelate,rbo_passes}.*`,
+  `join_order/{dphyp,ikkbz_lindp}.hpp`, `search/{order_fsm,cte_dag}.hpp` —
+  modular optimizer building blocks: integer `ColumnId`/`TableOccId` and dynamic
+  `RelBitSet`, deterministic `PassManager<QueryData>`, Stage 1b `LogicalTree`
+  RBO (`rbo_passes.cpp`, incl. post-unnest `Single→LeftOuter`,
+  `NullAwareAnti→Anti`, and `Mark→Semi/Anti/NullAwareAnti` reductions) and
+  1-pass top-down Neumann D-Join unnesting (`decorrelate.cpp`, with cost-based
+  Magic Sets, `OocHashJoinSink`-compatible 3VL `kMark` / `kNullAwareAnti`
+  lowering, and `Memo::RegisterAuxTableAlias` on import), bottom-up
+  `RelDpHypSolver` + CD-C conflict rules + Neumann–Radke `LinDP` (arbitrary
+  $N > 63$), Neumann–Moerkotte `ColumnOrderingEquivalenceSet`, and cost-based
+  `DecideCteMaterialization`. Test: `./build/decorrelate_test`.
 - `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
   `PlanBase::NodeKind()` across all 33 `PlanKind`s, rejects `Interval` and
   case-insensitive keys, guards `Collation` compatibility, and uses
