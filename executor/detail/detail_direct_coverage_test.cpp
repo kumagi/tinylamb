@@ -878,6 +878,100 @@ TEST(RptTransferGraphTest, SolvesAllComponentsCyclePassAndBudgetNdvGate) {
   const auto no_gain =
       SolveRptTransferGraph(full_overlap_nodes, big_edges, generous);
   EXPECT_EQ(no_gain.forward_edges, 0U);
+  EXPECT_GE(no_gain.edges_pruned_unselective, 1U);
+}
+
+TEST(RptTransferGraphTest, R7aRoiGatePreventsStarBackwardRescanAndUnfiltered) {
+  const std::vector<RptGraphNode> star_nodes = {
+      {.est_rows = 200'000, .has_selective_pred = false},
+      {.est_rows = 3'200, .has_selective_pred = true},
+      {.est_rows = 1'500, .has_selective_pred = true},
+      {.est_rows = 750, .has_selective_pred = true},
+  };
+  const std::vector<RptGraphEdge> star_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_v_to_u = true,
+       .covered_by_existing_df_v_to_u = true,
+       .u_est_ndv = 4'000,
+       .v_est_ndv = 3'200},
+      {.u = 0,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_v_to_u = true,
+       .covered_by_existing_df_v_to_u = true,
+       .u_est_ndv = 2'000,
+       .v_est_ndv = 1'500},
+      {.u = 0,
+       .v = 3,
+       .u_slots = {2},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_v_to_u = true,
+       .covered_by_existing_df_v_to_u = true,
+       .u_est_ndv = 1'000,
+       .v_est_ndv = 750},
+  };
+  const std::vector<RptGraphNode> small_gain_nodes = {
+      {.est_rows = 200'000, .has_selective_pred = true, .est_ndv = 10},
+      {.est_rows = 4'000, .has_selective_pred = false, .est_ndv = 4'000},
+  };
+  const std::vector<RptGraphEdge> small_gain_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_v_to_u = true},
+  };
+  const std::vector<RptGraphNode> profitable_bwd_nodes = {
+      {.est_rows = 100'000, .has_selective_pred = false, .est_ndv = 100'000},
+      {.est_rows = 2'000, .has_selective_pred = true, .est_ndv = 100},
+      {.est_rows = 20'000, .has_selective_pred = false, .est_ndv = 20'000},
+  };
+  const std::vector<RptGraphEdge> profitable_bwd_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+      {.u = 1,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+  };
+  const std::vector<RptGraphNode> build_cost_nodes = {
+      {.est_rows = 10'000, .est_ndv = 10'000},
+      {.est_rows = 4'800, .has_selective_pred = true, .est_ndv = 4'800},
+  };
+  const std::vector<RptGraphEdge> build_cost_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+  };
+
+  const auto star = SolveRptTransferGraph(star_nodes, star_edges);
+  const auto small_gain =
+      SolveRptTransferGraph(small_gain_nodes, small_gain_edges);
+  const auto profitable =
+      SolveRptTransferGraph(profitable_bwd_nodes, profitable_bwd_edges);
+  const auto build_cost =
+      SolveRptTransferGraph(build_cost_nodes, build_cost_edges);
+
+  EXPECT_EQ(star.forward_edges, 0U);
+  EXPECT_EQ(star.backward_edges, 0U);
+  EXPECT_EQ(small_gain.forward_edges, 0U);
+  EXPECT_EQ(small_gain.backward_edges, 0U);
+  EXPECT_EQ(profitable.backward_edges, 1U);
+  EXPECT_EQ(build_cost.forward_edges, 0U);
 }
 
 TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
