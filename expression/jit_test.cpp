@@ -402,7 +402,22 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
 TEST(JitTest, NumericArenaFailureCannotBeCaughtByIsError) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
-  LambScalar program{{{kInput, 0, 0, {}, ValueType::kNumeric}, {kIsError, 0}}};
+  // E10: reading a boxed NUMERIC input uses zero arena bytes (no per-row
+  // arena leaf copy).
+  LambScalar read_only{
+      {{kInput, 0, 0, {}, ValueType::kNumeric}, {kIsError, 0}}};
+  ASSERT_TRUE(read_only.Valid());
+  ASSERT_TRUE(read_only.NeedsArena());
+  auto read_kernel = JitInt64Kernels::CompileStage(read_only);
+  ASSERT_TRUE(read_kernel);
+
+  // An arena-allocating NUMERIC op (DIVIDE) still reports fatal OOM that
+  // ISERROR cannot catch.
+  LambScalar program{
+      {{kInput, 0, 0, {}, ValueType::kNumeric},
+       {kInput, 1, 0, {}, ValueType::kNumeric},
+       {kBinary, 0, 1, BinaryOperation::kDivide, ValueType::kNumeric},
+       {kIsError, 2}}};
   ASSERT_TRUE(program.Valid());
   ASSERT_TRUE(program.NeedsArena());
   auto kernel = JitInt64Kernels::CompileStage(program);
@@ -411,15 +426,27 @@ TEST(JitTest, NumericArenaFailureCannotBeCaughtByIsError) {
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coordinator.AcquireGrant(1));
   LambStageArena arena(&grant);
   const Value cell = Value::Numeric(Numeric128::FromInt64(123));
+  const Value denom = Value::Numeric(Numeric128::FromInt64(3));
   uint64_t missing = 1;
-  const LambScalar::Input input{&cell, &missing};
+  const LambScalar::Input inputs[2]{{&cell, &missing}, {&denom, &missing}};
   int64_t bits{};
   uint64_t nulls{};
+  auto run_read = [&] {
+    return read_kernel->RunStage(inputs, nullptr, nullptr, 1, &bits, &nulls,
+                                 nullptr, nullptr, nullptr, &arena);
+  };
   auto run = [&] {
-    return kernel->RunStage(&input, nullptr, nullptr, 1, &bits, &nulls, nullptr,
+    return kernel->RunStage(inputs, nullptr, nullptr, 1, &bits, &nulls, nullptr,
                             nullptr, nullptr, &arena);
   };
 
+  missing = 0;
+  EXPECT_EQ(run_read(), 1U);
+  EXPECT_EQ(bits, 0);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+  ASSERT_SUCCESS(arena.GetStatus());
+
+  missing = 1;
   EXPECT_EQ(run(), 1U);
   EXPECT_EQ(bits, 0);
   ASSERT_SUCCESS(arena.GetStatus());
@@ -4990,16 +5017,16 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
              "inaccessiblemem: readwrite");
   check_decl("TinylambCastScalarText", "{ i64, i64 } @TinylambCastScalarText(",
              false);
-  check_decl("TinylambNumericLeaf", "ptr @TinylambNumericLeaf(", false);
-  check_decl("TinylambStoreNumeric", "ptr @TinylambStoreNumeric(", true,
-             "memory(readwrite");
+  check_decl("TinylambReadNumericLeaf", "i64 @TinylambReadNumericLeaf(", true);
+  check_decl("TinylambStoreNumericParts", "ptr @TinylambStoreNumericParts(",
+             true, "memory(readwrite");
   check_decl("TinylambConcat3", "{ ptr, i64 } @TinylambConcat3(", true,
              "memory(readwrite");
   // B1: all arena-allocating helper declarations must allow Other=ModRef
   // (never narrow `other: read` or `other: none`).
   for (std::string_view alloc_sym :
-       {"TinylambStoreNumeric", "TinylambNumericLeaf", "TinylambLiteralSlice",
-        "TinylambConcat3", "TinylambTextResult", "TinylambNumericOp"}) {
+       {"TinylambStoreNumericParts", "TinylambLiteralSlice", "TinylambConcat3",
+        "TinylambTextResult", "TinylambNumericOp"}) {
     const auto decl = ExtractIrDeclare(all_pre, alloc_sym);
     ASSERT_FALSE(decl.empty()) << alloc_sym;
     for (const auto& pre :
@@ -6979,12 +7006,19 @@ TEST(JitTest, U3PackedDecimalDirectLoadIrAndZeroArenaLeafAlloc) {
   for (size_t i = 0; i < pre_files.size(); ++i) {
     ExpectCommonIrInvariants(pre_files[i], "dec.pre." + std::to_string(i));
     ExpectCommonIrInvariants(opt_files[i], "dec.ll." + std::to_string(i));
-    EXPECT_EQ(pre_files[i].find("TinylambNumericLeaf"), std::string::npos) << i;
-    EXPECT_EQ(opt_files[i].find("TinylambNumericLeaf"), std::string::npos) << i;
+    EXPECT_EQ(pre_files[i].find("TinylambReadNumericLeaf"), std::string::npos)
+        << i;
+    EXPECT_EQ(opt_files[i].find("TinylambReadNumericLeaf"), std::string::npos)
+        << i;
     EXPECT_EQ(pre_files[i].find("TinylambFinishLane"), std::string::npos) << i;
     EXPECT_EQ(opt_files[i].find("TinylambFinishLane"), std::string::npos) << i;
     EXPECT_EQ(pre_files[i].find("alloca i64"), std::string::npos) << i;
   }
+  // E10: static-scale kDec64/kDec128 pair comparison & passthrough emit zero
+  // stack allocas and zero TinylambNumericOpPtr fallback calls.
+  EXPECT_EQ(pre_files[2].find("alloca "), std::string::npos);
+  EXPECT_EQ(pre_files[2].find("TinylambNumericOpPtr"), std::string::npos);
+  EXPECT_EQ(pre_files[4].find("alloca "), std::string::npos);
 
   // Non-allocating packed comparison succeeds under a 1-byte arena grant with
   // zero bytes allocated, including an all-NULL values == nullptr column.

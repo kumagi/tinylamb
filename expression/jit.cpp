@@ -6597,31 +6597,32 @@ constexpr uint32_t FixedSignature(ValueType lhs, ValueType rhs,
   return static_cast<uint32_t>(lhs) | (static_cast<uint32_t>(rhs) << 8) |
          (static_cast<uint32_t>(result) << 16);
 }
-// A boxed numeric input comes from a nested Value column (packed inputs and
-// frame literals are materialized directly into lane-local stack slots).
-// Only active, non-NULL lanes may inspect the cell.
-extern "C" TINYLAMB_JIT_HELPER_CC const Numeric128* TinylambNumericLeaf(
-    LambStageArena* arena, const void* base, uint64_t index) noexcept {
+// Copies a boxed numeric Value cell into caller-supplied `out_slot` without
+// allocating into `LambStageArena`. Returns 1 on success, or 0 after recording
+// kCorrupt on a non-numeric cell. Only active, non-NULL lanes may inspect it.
+extern "C" TINYLAMB_JIT_HELPER_CC uint64_t
+TinylambReadNumericLeaf(LambStageArena* arena, const void* base, uint64_t index,
+                        Numeric128* out_slot) noexcept {
   const auto& cell = static_cast<const Value*>(base)[index];
   if (!cell.IsNumeric()) {
-    arena->RecordFailure(StatusCode::kCorrupt);
-    return nullptr;
+    if (arena) arena->RecordFailure(StatusCode::kCorrupt);
+    return 0;
   }
-  return arena->StoreNumeric(cell.AsNumeric());
+  *out_slot = cell.AsNumeric();
+  return 1;
 }
 
-// Copies a lane-local stack Numeric128 (from a packed Decimal64/Decimal128
-// input or numeric literal) into the batch arena when it escapes as a stage
-// output. A zero word records kCorrupt (e.g. an out-of-range literal scale).
-// Takes the address as uint64_t (matching TinylambNumericOp) so emitted LLVM
-// IR contains no inttoptr.
-extern "C" TINYLAMB_JIT_HELPER_CC const Numeric128* TinylambStoreNumeric(
-    LambStageArena* arena, uint64_t value_word) noexcept {
-  if (value_word == 0) {
-    arena->RecordFailure(StatusCode::kCorrupt);
+// Stores a register-resident Numeric128 triple {hi, lo, scale} into the batch
+// arena when it escapes as a stage output (or records kCorrupt if `scale >
+// 38`).
+extern "C" TINYLAMB_JIT_HELPER_CC const Numeric128* TinylambStoreNumericParts(
+    LambStageArena* arena, int64_t hi, uint64_t lo, uint64_t scale) noexcept {
+  if (scale > Numeric128::kMaxScale) {
+    if (arena) arena->RecordFailure(StatusCode::kCorrupt);
     return nullptr;
   }
-  return arena->StoreNumeric(*std::bit_cast<const Numeric128*>(value_word));
+  return arena->StoreNumeric(
+      Numeric128::FromRaw(hi, lo, static_cast<uint8_t>(scale)));
 }
 
 JitWordResult TinylambNumericOpImpl(uint32_t tags, uint32_t signature,
@@ -7179,7 +7180,6 @@ void CodegenBuilder::EmitStage(
     uint32_t col_idx{};
     bool is_slice{};
     LambScalar::DecimalInput decimal{};
-    Val* num_slot{};
   };
   size_t total_in_sets = 0;
   size_t total_likes = 0;
@@ -7234,15 +7234,14 @@ void CodegenBuilder::EmitStage(
                           inputs_ptr,
                           inst.lhs,
                           LambScalar::SliceInput(inst.type),
-                          dec,
-                          nullptr};
+                          dec};
       } else {
         const auto base = uint64_t{inst.lhs} * 2;
         Val* bm = is_single_hot ? nullptr
                                 : u.LoadAt(u.ptr, inputs_ptr, u.I64(base + 1));
         cols[inst.lhs] = {
-            u.LoadAt(u.ptr, inputs_ptr, u.I64(base)), bm,  nullptr, inst.lhs,
-            LambScalar::SliceInput(inst.type),        dec, nullptr};
+            u.LoadAt(u.ptr, inputs_ptr, u.I64(base)), bm, nullptr, inst.lhs,
+            LambScalar::SliceInput(inst.type),        dec};
       }
     }
     return cols;
@@ -7296,11 +7295,17 @@ void CodegenBuilder::EmitStage(
                 offsetof(Output, literals) == sizeof(void*) &&
                 offsetof(Output, values) == 2 * sizeof(void*) &&
                 offsetof(Output, nulls) == 3 * sizeof(void*));
+  struct HoistedNumLit {
+    Val* i128_val{};
+    Val* scale_i64{};
+    Val* bad_scale{};
+  };
   struct Binding {
     vector<InputBinding> cols;
     Val *literals{}, *values{}, *nulls{};
     DerivedMap derived;
-    vector<Val*> num_lit_slots;
+    vector<Val*> imm_str_globals;
+    vector<HoistedNumLit> hoisted_num_lits;
     llvm::MDNode *val_scope{}, *val_noalias{};
     llvm::MDNode *null_scope{}, *null_noalias{};
     size_t output_idx{};
@@ -7335,7 +7340,7 @@ void CodegenBuilder::EmitStage(
     if (is_reduce) {
       if (i >= programs.size()) {
         bindings.push_back(
-            {{}, nullptr, nullptr, nullptr, {}, {}, {}, {}, {}, {}, i});
+            {{}, nullptr, nullptr, nullptr, {}, {}, {}, {}, {}, {}, {}, i});
         continue;
       }
       const auto req = programs[i]->RequiredBindings();
@@ -7355,6 +7360,7 @@ void CodegenBuilder::EmitStage(
                           {},
                           {},
                           {},
+                          {},
                           i});
       continue;
     }
@@ -7366,7 +7372,7 @@ void CodegenBuilder::EmitStage(
     // Only the first output binds operands for a multi-root graph.
     if (i >= programs.size()) {
       bindings.push_back(
-          {{}, nullptr, out_vals, out_nulls, {}, {}, {}, {}, {}, {}, i});
+          {{}, nullptr, out_vals, out_nulls, {}, {}, {}, {}, {}, {}, {}, i});
       continue;
     }
     const auto req = programs[i]->RequiredBindings();
@@ -7381,6 +7387,7 @@ void CodegenBuilder::EmitStage(
                         literals,
                         out_vals,
                         out_nulls,
+                        {},
                         {},
                         {},
                         {},
@@ -7645,144 +7652,112 @@ void CodegenBuilder::EmitStage(
     }
   }
   Val* const arena_val = arena_arg ? arena_arg : static_cast<Val*>(null_ptr);
-  // Allocate reusable lane-local Numeric128 slots in fn's true entry block
-  // (shared by both dense and selected loops) so packed Decimal64/Decimal128
-  // inputs and numeric literals avoid per-row TinylambNumericLeaf arena calls.
+  // E10: register-resident Dec64/Dec128 keeps hot numeric paths alloca-free.
+  // Lazily allocate at most 3 shared 24-byte entry-block scratch slots ONLY if
+  // a stage actually emits a cold fallback or boxed-Value helper call.
   auto* num_slot_ty = llvm::ArrayType::get(u.i8, sizeof(Numeric128));
-  auto alloc_num_slot = [&](optional<uint8_t> fixed_scale,
-                            optional<std::pair<uint64_t, uint64_t>> init_hilo =
-                                std::nullopt) -> Val* {
+  auto alloc_cold_num_slot = [&]() -> Val* {
     llvm::IRBuilder<> eb(&fn->getEntryBlock(), fn->getEntryBlock().begin());
     auto* slot = eb.CreateAlloca(num_slot_ty);
     slot->setAlignment(llvm::Align(alignof(Numeric128)));
-    if (init_hilo) {
-      eb.CreateStore(eb.getInt64(init_hilo->first), slot);
-      eb.CreateStore(eb.getInt64(init_hilo->second),
-                     eb.CreateGEP(u.i8, slot, eb.getInt64(8)));
-    }
-    // Zero scale + 7 trailing padding bytes in a single aligned i64 store so
-    // by-value copies of Numeric128 never touch uninitialized stack bytes.
-    auto* tail = eb.CreateGEP(u.i8, slot, eb.getInt64(16));
-    uint64_t sc_word = 0;
-    if (fixed_scale) {
-      sc_word = std::endian::native == std::endian::big
-                    ? (uint64_t{*fixed_scale} << 56)
-                    : uint64_t{*fixed_scale};
-    }
-    eb.CreateStore(eb.getInt64(sc_word), tail);
+    // Zero scale + 7 trailing padding bytes once in entry so by-value copies
+    // never observe uninitialized stack bytes.
+    eb.CreateStore(eb.getInt64(0), eb.CreateGEP(u.i8, slot, eb.getInt64(16)));
     return slot;
   };
-  vector<Val*> shared_proj_num_slots;
-  std::unordered_map<uint8_t, vector<Val*>> shared_proj_scaled_slots;
-  auto init_num_slots =
-      [&](const LambScalar& program, vector<InputBinding>& cols,
-          vector<Val*>& lit_slots, vector<Val*>* pool,
-          std::unordered_map<uint8_t, vector<Val*>>* scaled_pool) {
-        size_t pool_cursor = 0;
-        std::unordered_map<uint8_t, size_t> scaled_cursors;
-        auto take_unscaled_slot = [&]() -> Val* {
-          if (pool != nullptr) {
-            if (pool_cursor < pool->size()) return (*pool)[pool_cursor++];
-            Val* s = alloc_num_slot(std::nullopt);
-            pool->push_back(s);
-            ++pool_cursor;
-            return s;
-          }
-          return alloc_num_slot(std::nullopt);
-        };
-        auto take_scaled_slot = [&](uint8_t scale) -> Val* {
-          if (scaled_pool != nullptr) {
-            auto& vec = (*scaled_pool)[scale];
-            size_t& cur = scaled_cursors[scale];
-            if (cur < vec.size()) return vec[cur++];
-            Val* s = alloc_num_slot(scale);
-            vec.push_back(s);
-            ++cur;
-            return s;
-          }
-          return alloc_num_slot(scale);
-        };
-        for (auto& col : cols) {
-          if ((col.data || col.inputs_base) &&
-              col.decimal.layout != DecimalLayout::kNone)
-            col.num_slot = take_scaled_slot(col.decimal.scale);
-        }
-        for (size_t id = 0; id < program.code.size(); ++id) {
-          const auto& inst = program.code[id];
-          if (inst.kind == LambScalar::Kind::kFrameSlot &&
-              inst.type == ValueType::kNumeric) {
-            if (lit_slots.empty()) lit_slots.resize(program.code.size());
-            lit_slots[id] = take_unscaled_slot();
-          } else if (inst.kind == LambScalar::Kind::kBinary &&
-                     inst.type == ValueType::kNumeric &&
-                     (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
-                      inst.op == BO::kMultiply) &&
-                     program.code[inst.lhs].type == ValueType::kNumeric &&
-                     program.code[inst.rhs].type == ValueType::kNumeric) {
-            if (lit_slots.empty()) lit_slots.resize(program.code.size());
-            lit_slots[id] = take_unscaled_slot();
-          } else if (inst.kind == LambScalar::Kind::kImm &&
-                     inst.type == ValueType::kNumeric) {
-            if (lit_slots.empty()) lit_slots.resize(program.code.size());
-            const auto hi =
-                std::bit_cast<uint64_t>(program.imm_words[inst.lhs]);
-            const auto lo =
-                std::bit_cast<uint64_t>(program.imm_words[inst.lhs + 1]);
-            const auto sc =
-                static_cast<uint8_t>(program.imm_words[inst.lhs + 2]);
-            static_assert(sizeof(Numeric128) == 24);
-            const uint64_t sc_word = std::endian::native == std::endian::big
-                                         ? (uint64_t{sc} << 56)
-                                         : sc;
-            auto* gv_ty = llvm::ArrayType::get(u.i64, 3);
-            auto* init = llvm::ConstantArray::get(
-                gv_ty, {u.I64(hi), u.I64(lo), u.I64(sc_word)});
-            auto* gv = new llvm::GlobalVariable(
-                *fn->getParent(), gv_ty, /*isConstant=*/true,
-                llvm::GlobalValue::PrivateLinkage, init, "lamb.imm.num");
-            gv->setAlignment(llvm::Align(alignof(Numeric128)));
-            gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-            lit_slots[id] = gv;
-          } else if (inst.kind == LambScalar::Kind::kImm &&
-                     LambScalar::SliceInput(inst.type)) {
-            if (lit_slots.empty()) lit_slots.resize(program.code.size());
-            // Match the frame-literal {int64_t len, bytes...} layout so
-            // EmitSliceView and StageTextView read kImm slices uniformly.
-            const auto text = program.ImmText(inst);
-            vector<uint8_t> buf(sizeof(int64_t) + text.size(), 0);
-            const auto len = static_cast<int64_t>(text.size());
-            std::memcpy(buf.data(), &len, sizeof(len));
-            if (!text.empty())
-              std::memcpy(buf.data() + sizeof(len), text.data(), text.size());
-            auto* init = llvm::ConstantDataArray::get(*u.ctx, buf);
-            auto* gv = new llvm::GlobalVariable(
-                *fn->getParent(), init->getType(), /*isConstant=*/true,
-                llvm::GlobalValue::PrivateLinkage, init, "lamb.imm.str");
-            gv->setAlignment(llvm::Align(alignof(int64_t)));
-            gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-            lit_slots[id] = gv;
-          }
-        }
-      };
-  vector<Val*> filter_num_lit_slots;
-  if (filter)
-    init_num_slots(*filter, filter_cols, filter_num_lit_slots, nullptr,
-                   nullptr);
-  for (size_t i = 0; i < programs.size(); ++i)
-    init_num_slots(*programs[i], bindings[i].cols, bindings[i].num_lit_slots,
-                   &shared_proj_num_slots, &shared_proj_scaled_slots);
-  auto call_store_numeric = [&](Val* word) -> Val* {
-    auto* callee =
-        u.DeclareHelper("TinylambStoreNumeric", u.ptr, {u.ptr, u.i64},
-                        arena_alloc_mem, {}, {0}, false, true);
-    auto* call = u.b.CreateCall(callee, {arena_val, word});
-    TagAlias(call, nullptr, all_out_md);
-    return call;
+  Val* cold_num_lhs = nullptr;
+  Val* cold_num_rhs = nullptr;
+  Val* cold_num_out = nullptr;
+  auto get_cold_lhs = [&]() -> Val* {
+    if (!cold_num_lhs) cold_num_lhs = alloc_cold_num_slot();
+    return cold_num_lhs;
+  };
+  auto get_cold_rhs = [&]() -> Val* {
+    if (!cold_num_rhs) cold_num_rhs = alloc_cold_num_slot();
+    return cold_num_rhs;
+  };
+  auto get_cold_out = [&]() -> Val* {
+    if (!cold_num_out) cold_num_out = alloc_cold_num_slot();
+    return cold_num_out;
   };
   auto load_in = [&](Ty* ty, Val* base, Val* idx, bool inbounds = false) {
     auto* ld = u.LoadAt(ty, base, idx, 0, inbounds);
     TagAlias(ld, in_scope_md, in_noalias_md);
     return ld;
+  };
+  auto init_imm_str_globals = [&](const LambScalar& program,
+                                  vector<Val*>& str_globals) {
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      const auto& inst = program.code[id];
+      if (inst.kind != LambScalar::Kind::kImm ||
+          !LambScalar::SliceInput(inst.type))
+        continue;
+      if (str_globals.empty()) str_globals.resize(program.code.size());
+      // Match the frame-literal {int64_t len, bytes...} layout so
+      // EmitSliceView and StageTextView read kImm slices uniformly.
+      const auto text = program.ImmText(inst);
+      vector<uint8_t> buf(sizeof(int64_t) + text.size(), 0);
+      const auto len = static_cast<int64_t>(text.size());
+      std::memcpy(buf.data(), &len, sizeof(len));
+      if (!text.empty())
+        std::memcpy(buf.data() + sizeof(len), text.data(), text.size());
+      auto* init = llvm::ConstantDataArray::get(*u.ctx, buf);
+      auto* gv = new llvm::GlobalVariable(
+          *fn->getParent(), init->getType(), /*isConstant=*/true,
+          llvm::GlobalValue::PrivateLinkage, init, "lamb.imm.str");
+      gv->setAlignment(llvm::Align(alignof(int64_t)));
+      gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      str_globals[id] = gv;
+    }
+  };
+  // E10: hoist root-mask query-invariant kFrameSlot kNumeric literals once in
+  // the prologue into SSA registers (deferring any corrupt-scale error to
+  // active lanes so empty/filtered batches preserve exact error semantics).
+  auto init_hoisted_num_lits = [&](const LambScalar& program, Val* lits,
+                                   vector<HoistedNumLit>& out_lits) {
+    if (lits == nullptr) return;
+    std::unordered_map<uint32_t, HoistedNumLit> by_slot;
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      const auto& inst = program.code[id];
+      if (inst.kind != LambScalar::Kind::kFrameSlot ||
+          inst.type != ValueType::kNumeric ||
+          program.MaskOf(id) != LambScalar::kRootMask) {
+        continue;
+      }
+      if (out_lits.empty()) out_lits.resize(program.code.size());
+      auto [it, fresh] = by_slot.try_emplace(inst.lhs);
+      if (fresh) {
+        auto* offset = load_in(u.i64, lits, u.I64(inst.lhs));
+        auto* body = Gep(u, u.i64, lits, offset);
+        auto* hi = load_in(u.i64, body, u.I64(0));
+        auto* lo = load_in(u.i64, body, u.I64(1));
+        auto* sc = load_in(u.i64, body, u.I64(2));
+        Val* v128 = u.b.CreateOr(u.b.CreateShl(u.b.CreateZExt(hi, u.i128), 64),
+                                 u.b.CreateZExt(lo, u.i128));
+        Val* bad = u.Ult(u.I64(Numeric128::kMaxScale), sc);
+        it->second = HoistedNumLit{v128, sc, bad};
+      }
+      out_lits[id] = it->second;
+    }
+  };
+  vector<Val*> filter_imm_str_globals;
+  vector<HoistedNumLit> filter_hoisted_num_lits;
+  if (filter) {
+    init_imm_str_globals(*filter, filter_imm_str_globals);
+    init_hoisted_num_lits(*filter, filter_literals, filter_hoisted_num_lits);
+  }
+  for (size_t i = 0; i < programs.size(); ++i) {
+    init_imm_str_globals(*programs[i], bindings[i].imm_str_globals);
+    init_hoisted_num_lits(*programs[i], bindings[i].literals,
+                          bindings[i].hoisted_num_lits);
+  }
+  auto call_store_numeric_parts = [&](Val* hi, Val* lo, Val* scale) -> Val* {
+    auto* callee = u.DeclareHelper("TinylambStoreNumericParts", u.ptr,
+                                   {u.ptr, u.i64, u.i64, u.i64},
+                                   arena_alloc_mem, {}, {0}, false, true);
+    auto* call = u.b.CreateCall(callee, {arena_val, hi, lo, scale});
+    TagAlias(call, nullptr, all_out_md);
+    return call;
   };
   // Hoist precomputed kDerivedFrame descriptors (C8) once in fn's prologue,
   // before both dense and selected loops. No runtime bind helpers are called
@@ -7885,12 +7860,19 @@ void CodegenBuilder::EmitStage(
   for (size_t i = 0; i < programs.size(); ++i)
     bindings[i].derived = init_derived(*programs[i], bindings[i].literals);
   const DerivedMap empty_derived;
+  // E10: register-resident Numeric128 value (zero stack alloca on hot paths).
+  struct DecReg {
+    Val* i128_val{};
+    Val* scale_i64{};
+    optional<uint8_t> static_scale{};
+    Val* i64_val{};  // non-null iff i128_val == sext(i64_val, i128)
+    bool in_arena{};
+  };
   struct Checked {
     SsaLane value;
     Val* failed{};
-    bool stack_numeric{};
+    DecReg dec{};
     optional<Proven<IntRange>> range{};
-    Val* num_ptr{};
   };
   StageOptResult filter_opt;
   vector<StageOptResult> proj_opts;
@@ -7918,7 +7900,8 @@ void CodegenBuilder::EmitStage(
   };
   auto evaluate = [&](const LambScalar& program, span<const InputBinding> cols,
                       Val* literals, const DerivedMap& derived,
-                      span<Val* const> num_lit_slots, Val* physical,
+                      span<Val* const> imm_str_globals,
+                      span<const HoistedNumLit> hoisted_num_lits, Val* physical,
                       span<const Checked> cached, span<const uint8_t> hoist,
                       const SsaLane* decoded = nullptr,
                       Val* invalid_code = nullptr,
@@ -8137,24 +8120,64 @@ void CodegenBuilder::EmitStage(
     auto mark_arena_dirty = [&](Val* active) {
       if (arena_dirty) *arena_dirty = u.Or(*arena_dirty, active);
     };
-    auto numeric_leaf = [&](Val* base, Val* index,
-                            Val* missing) -> pair<SsaLane, Val*> {
+    auto load_num128 = [&](Val* ptr) -> pair<Val*, Val*> {
+      Val* hi = u.b.CreateZExt(u.Load(u.i64, ptr), u.i128);
+      Val* lo =
+          u.b.CreateZExt(u.Load(u.i64, Gep(u, u.i8, ptr, u.I64(8))), u.i128);
+      Val* sc = u.Z64(u.Load(u.i8, Gep(u, u.i8, ptr, u.I64(16))));
+      Val* v = u.b.CreateOr(u.b.CreateShl(hi, 64), lo);
+      return {v, sc};
+    };
+    auto materialize_dec = [&](const DecReg& d, Val* slot) {
+      u.Store(u.b.CreateTrunc(u.b.CreateLShr(d.i128_val, 64), u.i64), slot);
+      u.Store(u.b.CreateTrunc(d.i128_val, u.i64), Gep(u, u.i8, slot, u.I64(8)));
+      u.Store(u.b.CreateTrunc(d.scale_i64, u.i8),
+              Gep(u, u.i8, slot, u.I64(16)));
+    };
+    auto read_numeric_leaf = [&](Val* base, Val* index,
+                                 Val* missing) -> pair<SsaLane, DecReg> {
       auto* active = call_active(missing, BFalse(u));
-      mark_arena_dirty(active);
-      auto* number = u.IfElse(
-          active, "numeric_leaf",
-          [&]() -> Val* {
-            auto* callee = u.DeclareHelper(
-                "TinylambNumericLeaf", u.ptr, {u.ptr, u.ptr, u.i64},
-                arena_alloc_mem, {1}, {0, 1}, false, true);
-            auto* call = u.b.CreateCall(callee, {arena_val, base, index});
-            TagAlias(call, nullptr, all_out_md);
-            return call;
-          },
-          [&] { return null_ptr; });
-      auto* absent = u.b.CreateIsNull(number);
-      runtime_failure = u.Or(runtime_failure, u.And(active, absent));
-      return {SsaLane{u.b.CreatePtrToInt(number, u.i64), absent}, number};
+      Val* slot = get_cold_out();
+      auto* zero128 = llvm::ConstantInt::get(u.i128, 0);
+      auto* cur_bb = u.b.GetInsertBlock();
+      auto* ld_bb = u.BB(fn, "numeric_leaf");
+      auto* ok_bb = u.BB(fn, "numeric_leaf.ok");
+      auto* done_bb = u.BB(fn, "numeric_leaf.m");
+      CBr(u, active, ld_bb, done_bb);
+      SetIP(u, ld_bb);
+      auto* callee = u.DeclareHelper(
+          "TinylambReadNumericLeaf", u.i64, {u.ptr, u.ptr, u.i64, u.ptr},
+          numeric_ptr_mem, {1}, {0, 1, 3}, false, true);
+      auto* ok_word = u.b.CreateCall(callee, {arena_val, base, index, slot});
+      TagAlias(ok_word, nullptr, all_out_md);
+      auto* ok_i1 = u.Ne(ok_word, u.I64(0));
+      CBr(u, ok_i1, ok_bb, done_bb, u.LikelyWeights());
+      SetIP(u, ok_bb);
+      const auto [v128, sc] = load_num128(slot);
+      Br(u, done_bb);
+      SetIP(u, done_bb);
+      auto* fail_p = u.b.CreatePHI(u.i1, 3, "nl.fail");
+      fail_p->addIncoming(BFalse(u), cur_bb);
+      fail_p->addIncoming(BTrue(u), ld_bb);
+      fail_p->addIncoming(BFalse(u), ok_bb);
+      auto* v_p = u.b.CreatePHI(u.i128, 3, "nl.v");
+      v_p->addIncoming(zero128, cur_bb);
+      v_p->addIncoming(zero128, ld_bb);
+      v_p->addIncoming(v128, ok_bb);
+      auto* sc_p = u.b.CreatePHI(u.i64, 3, "nl.sc");
+      sc_p->addIncoming(u.I64(0), cur_bb);
+      sc_p->addIncoming(u.I64(0), ld_bb);
+      sc_p->addIncoming(sc, ok_bb);
+      runtime_failure = u.Or(runtime_failure, fail_p);
+      return {SsaLane{u.I64(0), u.Or(missing, fail_p), false},
+              DecReg{v_p, sc_p, std::nullopt, nullptr, false}};
+    };
+    auto pow10_i128 = [&](uint8_t exp) -> Val* {
+      __uint128_t v = 1;
+      for (uint8_t k = 0; k < exp; ++k) v *= 10;
+      return llvm::ConstantInt::get(
+          u.i128, llvm::APInt(128, {static_cast<uint64_t>(v),
+                                    static_cast<uint64_t>(v >> 64)}));
     };
     // E10: constant 10^0..10^18 table for inline register scale alignment.
     auto get_pow10_i64 = [&](Val* exp_i64) -> Val* {
@@ -8178,23 +8201,8 @@ void CodegenBuilder::EmitStage(
       }
       return u.b.CreateZExt(u.LoadAt(u.i64, gv, exp_i64), u.i128);
     };
-    auto load_num128 = [&](Val* ptr) -> pair<Val*, Val*> {
-      Val* hi = u.b.CreateZExt(u.Load(u.i64, ptr), u.i128);
-      Val* lo =
-          u.b.CreateZExt(u.Load(u.i64, Gep(u, u.i8, ptr, u.I64(8))), u.i128);
-      Val* sc = u.Z64(u.Load(u.i8, Gep(u, u.i8, ptr, u.I64(16))));
-      Val* v = u.b.CreateOr(u.b.CreateShl(hi, 64), lo);
-      return {v, sc};
-    };
-    // 10^38 fits in uint128; |unscaled| < 10^38 mirrors Numeric128 invariant.
-    constexpr __uint128_t kNumBound128 = [] {
-      __uint128_t v = 1;
-      for (int k = 0; k < 38; ++k) v *= 10;
-      return v;
-    }();
-    Val* num_bound = llvm::ConstantInt::get(
-        u.i128, llvm::APInt(128, {static_cast<uint64_t>(kNumBound128),
-                                  static_cast<uint64_t>(kNumBound128 >> 64)}));
+    Val* num_bound = pow10_i128(Numeric128::kMaxPrecision);
+    Val* zero128 = llvm::ConstantInt::get(u.i128, 0);
     auto align_i128_pair = [&](Val* lv, Val* lsc, Val* rv,
                                Val* rsc) -> array<Val*, 4> {
       // Returns {ok_i1, aligned_l, aligned_r, common_scale_i64}.
@@ -8223,6 +8231,20 @@ void CodegenBuilder::EmitStage(
       Val* ar_p = u.Phi2(u.i128, ar, do_bb, rv, cur_bb);
       return {ok_p, al_p, ar_p, common};
     };
+    auto dec_to_arena = [&](const DecReg& d, Val* live) -> Val* {
+      mark_arena_dirty(live);
+      auto* stored = u.IfElse(
+          live, "numeric_store",
+          [&]() -> Val* {
+            Val* hi = u.b.CreateTrunc(u.b.CreateLShr(d.i128_val, 64), u.i64);
+            Val* lo = u.b.CreateTrunc(d.i128_val, u.i64);
+            return call_store_numeric_parts(hi, lo, d.scale_i64);
+          },
+          [&] { return null_ptr; });
+      runtime_failure =
+          u.Or(runtime_failure, u.And(live, u.b.CreateIsNull(stored)));
+      return u.b.CreatePtrToInt(stored, u.i64);
+    };
     for (size_t id = 0; id < count; ++id) {
       if (!hoist.empty() && !hoist[id]) {
         // Preserve definition IDs. No hoisted operation can read this slot.
@@ -8246,8 +8268,7 @@ void CodegenBuilder::EmitStage(
       }
       SsaLane value;
       Val* failed = BFalse(u);
-      bool stack_numeric = false;
-      Val* num_ptr = nullptr;
+      DecReg dec{};
       optional<Proven<IntRange>> range;
       bool date_in_range = false;
       auto apply_nullif = [&] {
@@ -8256,8 +8277,7 @@ void CodegenBuilder::EmitStage(
         auto* equal = u.And(u.Not(value.is_null), u.Ne(value.bits, u.I64(0)));
         value = values[inst.lhs].value;
         value.is_null = u.Or(value.is_null, equal);
-        stack_numeric = values[inst.lhs].stack_numeric;
-        num_ptr = values[inst.lhs].num_ptr;
+        dec = values[inst.lhs].dec;
       };
       const bool two_args = inst.kind == kBinary || inst.kind == kNullIf ||
                             (inst.kind == kCallBuiltin && inst.arity == 2);
@@ -8270,45 +8290,285 @@ void CodegenBuilder::EmitStage(
         const auto& left = values[inst.lhs];
         const auto& right = two_args ? values[inst.rhs] : left;
         auto* child_failed = u.Or(left.failed, right.failed);
-        const bool both_num_bin =
-            (inst.kind == kBinary || inst.kind == kNullIf) &&
-            program.code[inst.lhs].type == ValueType::kNumeric &&
-            program.code[inst.rhs].type == ValueType::kNumeric &&
-            left.num_ptr != nullptr && right.num_ptr != nullptr;
+        const ValueType l_ty = program.code[inst.lhs].type;
+        const ValueType r_ty =
+            two_args ? program.code[inst.rhs].type : ValueType::kNull;
+
+        // E10: inline register-resident unary/cast/promote/abs numeric ops
+        // (zero stack allocas, zero helper calls, zero arena allocation).
+        if (inst.kind == kUnary &&
+            (inst.unary == UO::kIsNull || inst.unary == UO::kIsNotNull)) {
+          value = {u.Z64(inst.unary == UO::kIsNull ? left.value.is_null
+                                                   : u.Not(left.value.is_null)),
+                   BFalse(u), false};
+          failed = left.failed;
+          note_uncaught(id, failed);
+          values.push_back({value, failed, dec});
+          continue;
+        }
+        if (inst.kind == kUnary && inst.unary == UO::kMinus &&
+            l_ty == ValueType::kNumeric && left.dec.i128_val != nullptr) {
+          // |unscaled| < 10^38 guarantees exact negation with zero overflow.
+          Val* neg_v = u.b.CreateNeg(left.dec.i128_val);
+          dec = DecReg{neg_v, left.dec.scale_i64, left.dec.static_scale,
+                       nullptr, false};
+          value = {u.I64(0), left.value.is_null, false};
+          failed = left.failed;
+          note_uncaught(id, failed);
+          values.push_back({value, failed, dec});
+          continue;
+        }
+        if (inst.kind == kCallBuiltin &&
+            inst.builtin == ScalarFunctionId::kAbs && inst.arity == 1 &&
+            l_ty == ValueType::kNumeric && left.dec.i128_val != nullptr) {
+          Val* lv = left.dec.i128_val;
+          Val* av =
+              u.Sel(u.b.CreateICmpSLT(lv, zero128), u.b.CreateNeg(lv), lv);
+          dec = DecReg{av, left.dec.scale_i64, left.dec.static_scale, nullptr,
+                       false};
+          value = {u.I64(0), left.value.is_null, false};
+          failed = left.failed;
+          note_uncaught(id, failed);
+          values.push_back({value, failed, dec});
+          continue;
+        }
+        if (inst.kind == kPromoteNumeric && l_ty == ValueType::kInt64) {
+          Val* lo = left.value.bits;
+          Val* v128 = u.b.CreateSExt(lo, u.i128);
+          dec = DecReg{v128, u.I64(0), uint8_t{0}, lo, false};
+          value = {u.I64(0), left.value.is_null, false};
+          failed = left.failed;
+          note_uncaught(id, failed);
+          values.push_back({value, failed, dec});
+          continue;
+        }
+        if ((inst.kind == kCast || inst.kind == kSafeCast) &&
+            inst.predicate_result && l_ty == ValueType::kNumeric &&
+            left.dec.i128_val != nullptr) {
+          Val* nz = u.b.CreateICmpNE(left.dec.i128_val, zero128);
+          value = {u.Z64(nz), left.value.is_null, false};
+          failed = left.failed;
+          note_uncaught(id, failed);
+          values.push_back({value, failed, dec});
+          continue;
+        }
+        if ((inst.kind == kCast || inst.kind == kSafeCast) &&
+            inst.type == ValueType::kNumeric && l_ty == ValueType::kInt64) {
+          const NumericCastSpec spec = NumericCastSpec::Decode(inst.rhs);
+          const uint8_t p = spec.precision;
+          const uint8_t s = spec.scale;
+          const uint8_t int_digits = static_cast<uint8_t>(p - s);
+          Val* x64 = left.value.bits;
+          Val* x128 = u.b.CreateSExt(x64, u.i128);
+          Val* valid = BTrue(u);
+          if (int_digits == 0) {
+            valid = u.Eq(x64, u.I64(0));
+          } else if (int_digits < 20) {
+            Val* mag = u.Sel(u.b.CreateICmpSLT(x128, zero128),
+                             u.b.CreateNeg(x128), x128);
+            valid = u.b.CreateICmpULT(mag, pow10_i128(int_digits));
+          }
+          Val* safe_x = u.Sel(valid, x128, zero128);
+          Val* unscaled =
+              s == 0 ? safe_x : u.b.CreateMul(safe_x, pow10_i128(s));
+          Val* inv = u.And(u.Not(left.value.is_null), u.Not(valid));
+          if (inst.kind == kSafeCast) {
+            value = {u.I64(0), u.Or(left.value.is_null, inv), false};
+            failed = left.failed;
+          } else {
+            value = {u.I64(0), left.value.is_null, false};
+            failed = u.Or(left.failed, inv);
+          }
+          dec = DecReg{unscaled, u.I64(s), s,
+                       s == 0 ? u.Sel(valid, x64, u.I64(0)) : nullptr, false};
+          note_uncaught(id, failed);
+          values.push_back({value, failed, dec});
+          continue;
+        }
+        if ((inst.kind == kCast || inst.kind == kSafeCast) &&
+            inst.type == ValueType::kNumeric && l_ty == ValueType::kNumeric &&
+            left.dec.i128_val != nullptr && left.dec.static_scale.has_value()) {
+          const NumericCastSpec spec = NumericCastSpec::Decode(inst.rhs);
+          if (*left.dec.static_scale == spec.scale) {
+            Val* lv = left.dec.i128_val;
+            Val* valid = BTrue(u);
+            if (spec.precision < Numeric128::kMaxPrecision) {
+              Val* mag =
+                  u.Sel(u.b.CreateICmpSLT(lv, zero128), u.b.CreateNeg(lv), lv);
+              valid = u.b.CreateICmpULT(mag, pow10_i128(spec.precision));
+            }
+            Val* inv = u.And(u.Not(left.value.is_null), u.Not(valid));
+            if (inst.kind == kSafeCast) {
+              value = {u.I64(0), u.Or(left.value.is_null, inv), false};
+              failed = left.failed;
+            } else {
+              value = {u.I64(0), left.value.is_null, false};
+              failed = u.Or(left.failed, inv);
+            }
+            dec = DecReg{lv, left.dec.scale_i64, left.dec.static_scale,
+                         left.dec.i64_val, false};
+            note_uncaught(id, failed);
+            values.push_back({value, failed, dec});
+            continue;
+          }
+        }
+
+        // Lift non-predicate INT64 operand to scale-0 DecReg for mixed
+        // NUMERIC <-> INT64 comparisons and arithmetic.
+        auto as_dec_reg = [&](size_t op_id,
+                              const Checked& ch) -> optional<DecReg> {
+          const auto& op_inst = program.code[op_id];
+          if (op_inst.type == ValueType::kNumeric) {
+            if (ch.dec.i128_val != nullptr) return ch.dec;
+            return std::nullopt;
+          }
+          if (op_inst.type == ValueType::kInt64 &&
+              !LambScalar::Predicate(op_inst)) {
+            return DecReg{u.b.CreateSExt(ch.value.bits, u.i128), u.I64(0),
+                          uint8_t{0}, ch.value.bits, false};
+          }
+          return std::nullopt;
+        };
+        const bool is_num_bin = (inst.kind == kBinary || inst.kind == kNullIf);
         const bool is_num_cmp =
-            both_num_bin && LambScalar::IsComparisonPredicate(inst.op);
+            is_num_bin && LambScalar::IsComparisonPredicate(inst.op);
         const bool is_num_arith =
-            both_num_bin && inst.kind == kBinary &&
+            inst.kind == kBinary && inst.type == ValueType::kNumeric &&
             (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
-             inst.op == BO::kMultiply) &&
-            id < num_lit_slots.size() && num_lit_slots[id] != nullptr;
-        if (is_num_cmp || is_num_arith) {
+             inst.op == BO::kMultiply);
+        optional<DecReg> ldec = (is_num_cmp || is_num_arith)
+                                    ? as_dec_reg(inst.lhs, left)
+                                    : std::nullopt;
+        optional<DecReg> rdec = (is_num_cmp || is_num_arith)
+                                    ? as_dec_reg(inst.rhs, right)
+                                    : std::nullopt;
+        if (ldec.has_value() && rdec.has_value()) {
           auto* missing_lr = u.Or(left.value.is_null, right.value.is_null);
+          // Subcase 1: both operands have compile-time known static_scale.
+          if (ldec->static_scale.has_value() &&
+              rdec->static_scale.has_value()) {
+            const uint8_t lsc = *ldec->static_scale;
+            const uint8_t rsc = *rdec->static_scale;
+            const uint8_t common_sc = std::max(lsc, rsc);
+            const uint8_t diff = lsc >= rsc ? static_cast<uint8_t>(lsc - rsc)
+                                            : static_cast<uint8_t>(rsc - lsc);
+            const bool small_fits_i64 =
+                diff == 0 || (lsc < rsc ? ldec->i64_val != nullptr
+                                        : rdec->i64_val != nullptr);
+            if (is_num_cmp && (diff == 0 || (diff <= 18 && small_fits_i64))) {
+              const BO cmp_op =
+                  LambScalar::IsDistinct(inst.op) ? BO::kEquals : inst.op;
+              Val* c_i1 = nullptr;
+              if (diff == 0 && ldec->i64_val && rdec->i64_val) {
+                c_i1 = u.b.CreateICmp(*CmpPred(cmp_op), ldec->i64_val,
+                                      rdec->i64_val);
+              } else {
+                Val* al = lsc < rsc
+                              ? u.b.CreateMul(ldec->i128_val, pow10_i128(diff))
+                              : ldec->i128_val;
+                Val* ar = rsc < lsc
+                              ? u.b.CreateMul(rdec->i128_val, pow10_i128(diff))
+                              : rdec->i128_val;
+                c_i1 = u.b.CreateICmp(*CmpPred(cmp_op), al, ar);
+              }
+              failed = child_failed;
+              if (LambScalar::IsDistinct(inst.op)) {
+                value =
+                    EmitDistinctSsa(u, inst.op, left.value, right.value, c_i1);
+              } else {
+                value = {u.Z64(c_i1), missing_lr, false};
+              }
+              if (inst.kind == kNullIf) apply_nullif();
+              note_uncaught(id, failed);
+              values.push_back({value, failed, dec});
+              continue;
+            }
+            if (is_num_arith &&
+                (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
+                ldec->i64_val != nullptr && rdec->i64_val != nullptr &&
+                lsc <= Numeric128::kMaxNumericScale &&
+                rsc <= Numeric128::kMaxNumericScale) {
+              // |x|,|y| <= 2^63 and diff <= 9 => |al +- ar| <= 1.85e28 < 10^38.
+              Val* al = lsc < rsc
+                            ? u.b.CreateMul(ldec->i128_val, pow10_i128(diff))
+                            : ldec->i128_val;
+              Val* ar = rsc < lsc
+                            ? u.b.CreateMul(rdec->i128_val, pow10_i128(diff))
+                            : rdec->i128_val;
+              Val* sum = inst.op == BO::kAdd ? u.b.CreateAdd(al, ar)
+                                             : u.b.CreateSub(al, ar);
+              dec = DecReg{sum, u.I64(common_sc), common_sc, nullptr, false};
+              value = {u.I64(0), missing_lr, false};
+              failed = child_failed;
+              note_uncaught(id, failed);
+              values.push_back({value, failed, dec});
+              continue;
+            }
+            if (is_num_arith && inst.op == BO::kMultiply &&
+                ldec->i64_val != nullptr && rdec->i64_val != nullptr &&
+                static_cast<unsigned>(lsc) + rsc <= Numeric128::kMaxScale) {
+              // |x|*|y| <= 2^126 ~= 8.507e37 < 10^38; sum_sc <= 38 exact.
+              const auto sum_sc = static_cast<uint8_t>(lsc + rsc);
+              Val* prod = u.b.CreateMul(ldec->i128_val, rdec->i128_val);
+              dec = DecReg{prod, u.I64(sum_sc), sum_sc, nullptr, false};
+              value = {u.I64(0), missing_lr, false};
+              failed = child_failed;
+              note_uncaught(id, failed);
+              values.push_back({value, failed, dec});
+              continue;
+            }
+          }
+
+          // Subcase 2: register-resident fast path with cold helper fallback
+          // (no stack allocas on the fast path; NULL lanes skip both paths).
           auto* active = call_active(missing_lr, child_failed);
-          auto* ptrs_ok =
-              u.And(active, u.And(u.b.CreateIsNotNull(left.num_ptr),
-                                  u.b.CreateIsNotNull(right.num_ptr)));
+          auto* skip_bb = u.b.GetInsertBlock();
           auto* fast_bb = u.BB(fn, "num.fast");
-          auto* fb_check_bb = u.BB(fn, "num.fbchk");
           auto* fb_bb = u.BB(fn, "num.fb");
           auto* join_bb = u.BB(fn, "num.join");
-          CBr(u, ptrs_ok, fast_bb, fb_check_bb);
+          CBr(u, active, fast_bb, join_bb);
 
           SetIP(u, fast_bb);
-          const auto [lv, lsc] = load_num128(left.num_ptr);
-          const auto [rv, rsc] = load_num128(right.num_ptr);
+          Val* lv = ldec->i128_val;
+          Val* lsc = ldec->scale_i64;
+          Val* rv = rdec->i128_val;
+          Val* rsc = rdec->scale_i64;
           Val* fast_ok = BFalse(u);
           Val* fast_bits = u.I64(0);
+          Val* fast_v128 = zero128;
+          Val* fast_sc = u.I64(0);
+          auto align_regs = [&]() -> array<Val*, 4> {
+            if (ldec->static_scale.has_value() &&
+                rdec->static_scale.has_value()) {
+              const uint8_t ls = *ldec->static_scale;
+              const uint8_t rs = *rdec->static_scale;
+              const uint8_t cs = std::max(ls, rs);
+              const uint8_t d = ls >= rs ? static_cast<uint8_t>(ls - rs)
+                                         : static_cast<uint8_t>(rs - ls);
+              if (d == 0) return {BTrue(u), lv, rv, u.I64(cs)};
+              if (d <= 18) {
+                const bool l_small = ls < rs;
+                Val* target = l_small ? lv : rv;
+                auto* smul = u.b.CreateCall(
+                    u.Intrinsic(Intr::smul_with_overflow, {u.i128}),
+                    {target, pow10_i128(d)});
+                Val* prod = u.b.CreateExtractValue(smul, 0);
+                Val* ovf = u.b.CreateExtractValue(smul, 1);
+                return {u.Not(ovf), l_small ? prod : lv, l_small ? rv : prod,
+                        u.I64(cs)};
+              }
+              return {BFalse(u), lv, rv, u.I64(cs)};
+            }
+            return align_i128_pair(lv, lsc, rv, rsc);
+          };
           if (is_num_cmp) {
-            const auto [al_ok, al, ar, _] = align_i128_pair(lv, lsc, rv, rsc);
+            const auto [al_ok, al, ar, _] = align_regs();
             const BO cmp_op =
                 LambScalar::IsDistinct(inst.op) ? BO::kEquals : inst.op;
-            Val* c = u.Z64(u.b.CreateICmp(*CmpPred(cmp_op), al, ar));
             fast_ok = al_ok;
-            fast_bits = c;
+            fast_bits = u.Z64(u.b.CreateICmp(*CmpPred(cmp_op), al, ar));
           } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract) {
-            const auto [al_ok, al, ar, common] =
-                align_i128_pair(lv, lsc, rv, rsc);
+            const auto [al_ok, al, ar, common] = align_regs();
             auto* ovf_call = u.b.CreateCall(
                 u.Intrinsic(inst.op == BO::kAdd ? Intr::sadd_with_overflow
                                                 : Intr::ssub_with_overflow,
@@ -8317,59 +8577,36 @@ void CodegenBuilder::EmitStage(
             Val* sum = u.b.CreateExtractValue(ovf_call, 0);
             Val* ovf = u.b.CreateExtractValue(ovf_call, 1);
             Val* mag =
-                u.Sel(u.b.CreateICmpSLT(sum, llvm::ConstantInt::get(u.i128, 0)),
-                      u.b.CreateNeg(sum), sum);
-            Val* fits = u.And(
+                u.Sel(u.b.CreateICmpSLT(sum, zero128), u.b.CreateNeg(sum), sum);
+            fast_ok = u.And(
                 al_ok, u.And(u.Not(ovf), u.b.CreateICmpULT(mag, num_bound)));
-            Val* slot = num_lit_slots[id];
-            auto* wr_bb = u.BB(fn, "num.wr");
-            auto* sk_bb = u.BB(fn, "num.sk");
-            CBr(u, fits, wr_bb, sk_bb);
-            SetIP(u, wr_bb);
-            u.Store(u.b.CreateTrunc(u.b.CreateLShr(sum, 64), u.i64), slot);
-            u.Store(u.b.CreateTrunc(sum, u.i64), Gep(u, u.i8, slot, u.I64(8)));
-            u.Store(u.b.CreateTrunc(common, u.i8),
-                    Gep(u, u.i8, slot, u.I64(16)));
-            Br(u, sk_bb);
-            SetIP(u, sk_bb);
-            fast_ok = fits;
-            fast_bits = u.b.CreatePtrToInt(slot, u.i64);
+            fast_v128 = sum;
+            fast_sc = common;
           } else {
             // kMultiply: exact when sum_sc <= 38 and |prod| < 10^38; overflow
-            // or scale > 38 falls back to TinylambNumericOp (256-bit round).
+            // or scale > 38 falls back to TinylambNumericOpPtr (256-bit round).
             Val* sum_sc = u.Add(lsc, rsc);
             Val* sc_ok = u.Ule(sum_sc, u.I64(Numeric128::kMaxScale));
             auto* smul = u.b.CreateCall(
                 u.Intrinsic(Intr::smul_with_overflow, {u.i128}), {lv, rv});
             Val* prod = u.b.CreateExtractValue(smul, 0);
             Val* ovf = u.b.CreateExtractValue(smul, 1);
-            Val* mag = u.Sel(
-                u.b.CreateICmpSLT(prod, llvm::ConstantInt::get(u.i128, 0)),
-                u.b.CreateNeg(prod), prod);
-            Val* fits = u.And(
+            Val* mag = u.Sel(u.b.CreateICmpSLT(prod, zero128),
+                             u.b.CreateNeg(prod), prod);
+            fast_ok = u.And(
                 sc_ok, u.And(u.Not(ovf), u.b.CreateICmpULT(mag, num_bound)));
-            Val* slot = num_lit_slots[id];
-            auto* wr_bb = u.BB(fn, "num.mwr");
-            auto* sk_bb = u.BB(fn, "num.msk");
-            CBr(u, fits, wr_bb, sk_bb);
-            SetIP(u, wr_bb);
-            u.Store(u.b.CreateTrunc(u.b.CreateLShr(prod, 64), u.i64), slot);
-            u.Store(u.b.CreateTrunc(prod, u.i64), Gep(u, u.i8, slot, u.I64(8)));
-            u.Store(u.b.CreateTrunc(sum_sc, u.i8),
-                    Gep(u, u.i8, slot, u.I64(16)));
-            Br(u, sk_bb);
-            SetIP(u, sk_bb);
-            fast_ok = fits;
-            fast_bits = u.b.CreatePtrToInt(slot, u.i64);
+            fast_v128 = prod;
+            fast_sc = sum_sc;
           }
           BB* fast_end = u.b.GetInsertBlock();
           CBr(u, fast_ok, join_bb, fb_bb, u.LikelyWeights());
 
-          SetIP(u, fb_check_bb);
-          auto* fb_active = call_active(BFalse(u), child_failed);
-          CBr(u, fb_active, fb_bb, join_bb);
-
           SetIP(u, fb_bb);
+          Val* fb_lslot = get_cold_lhs();
+          Val* fb_rslot = get_cold_rhs();
+          materialize_dec(*ldec, fb_lslot);
+          materialize_dec(*rdec, fb_rslot);
+          Val* fb_oslot = is_num_arith ? get_cold_out() : null_ptr;
           const BO fb_op = (is_num_cmp && LambScalar::IsDistinct(inst.op))
                                ? BO::kEquals
                                : inst.op;
@@ -8378,27 +8615,26 @@ void CodegenBuilder::EmitStage(
           const auto tags = static_cast<uint32_t>(kind) | (opcode << 8);
           const auto signature =
               FixedSignature(
-                  program.code[inst.lhs].type, program.code[inst.rhs].type,
+                  ValueType::kNumeric, ValueType::kNumeric,
                   inst.kind == kNullIf ? ValueType::kInt64 : inst.type) |
               (inst.predicate_result ? kPredicateCast : 0U);
-          Val* out_slot_arg = is_num_arith ? num_lit_slots[id] : null_ptr;
+          // fb_bb is reached only when `active` holds (both operands non-NULL).
           const uint64_t base_meta =
               uint64_t{tags & 0xffffu} | (uint64_t{signature} << 32);
-          Val* num_meta =
-              u.Or(u.I64(base_meta),
-                   u.Or(u.b.CreateShl(u.Z64(left.value.is_null), 24),
-                        u.b.CreateShl(u.Z64(right.value.is_null), 25)));
           auto* callee = u.DeclareHelper("TinylambNumericOpPtr", word_res_ty,
                                          {u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
                                          numeric_ptr_mem, {1, 2}, {1, 2, 3, 4},
                                          false, true);
-          auto* call = u.b.CreateCall(
-              callee,
-              {num_meta, left.num_ptr, right.num_ptr, arena_val, out_slot_arg});
+          auto* call = u.b.CreateCall(callee, {u.I64(base_meta), fb_lslot,
+                                               fb_rslot, arena_val, fb_oslot});
           Val* fb_bits = u.b.CreateExtractValue(call, 0);
           Val* fb_code = u.b.CreateExtractValue(call, 1);
+          Val* fb_v128 = zero128;
+          Val* fb_sc = u.I64(0);
           if (is_num_arith) {
-            fb_bits = u.b.CreatePtrToInt(num_lit_slots[id], u.i64);
+            auto [rv128, rsc64] = load_num128(fb_oslot);
+            fb_v128 = rv128;
+            fb_sc = rsc64;
           }
           BB* fb_end = u.b.GetInsertBlock();
           Br(u, join_bb);
@@ -8406,12 +8642,23 @@ void CodegenBuilder::EmitStage(
           SetIP(u, join_bb);
           auto* b_phi = u.b.CreatePHI(u.i64, 3, "num.bits");
           auto* c_phi = u.b.CreatePHI(u.i64, 3, "num.code");
+          b_phi->addIncoming(u.I64(0), skip_bb);
+          c_phi->addIncoming(u.I64(3), skip_bb);
           b_phi->addIncoming(fast_bits, fast_end);
           c_phi->addIncoming(u.I64(0), fast_end);
-          b_phi->addIncoming(u.I64(0), fb_check_bb);
-          c_phi->addIncoming(u.I64(3), fb_check_bb);
           b_phi->addIncoming(fb_bits, fb_end);
           c_phi->addIncoming(fb_code, fb_end);
+          if (is_num_arith) {
+            auto* v_phi = u.b.CreatePHI(u.i128, 3, "num.v");
+            auto* s_phi = u.b.CreatePHI(u.i64, 3, "num.sc");
+            v_phi->addIncoming(zero128, skip_bb);
+            s_phi->addIncoming(u.I64(0), skip_bb);
+            v_phi->addIncoming(fast_v128, fast_end);
+            s_phi->addIncoming(fast_sc, fast_end);
+            v_phi->addIncoming(fb_v128, fb_end);
+            s_phi->addIncoming(fb_sc, fb_end);
+            dec = DecReg{v_phi, s_phi, std::nullopt, nullptr, false};
+          }
 
           runtime_failure = u.Or(runtime_failure, u.Eq(c_phi, u.I64(2)));
           failed = u.Or(child_failed, u.Eq(c_phi, u.I64(1)));
@@ -8420,13 +8667,9 @@ void CodegenBuilder::EmitStage(
             value = EmitDistinctSsa(u, inst.op, left.value, right.value,
                                     u.Eq(b_phi, u.I64(1)));
           }
-          stack_numeric = is_num_arith;
-          // Always point at the non-null stack alloca (guarded by is_null) so
-          // SROA never pushes GEP +8/+16 onto a null PHI arm as inttoptr.
-          num_ptr = is_num_arith ? num_lit_slots[id] : nullptr;
           if (inst.kind == kNullIf) apply_nullif();
           note_uncaught(id, failed);
-          values.push_back({value, failed, stack_numeric, {}, num_ptr});
+          values.push_back({value, failed, dec});
           continue;
         }
         const auto opcode =
@@ -8438,8 +8681,7 @@ void CodegenBuilder::EmitStage(
         const auto tags = static_cast<uint32_t>(kind) | (opcode << 8);
         const auto signature =
             FixedSignature(
-                program.code[inst.lhs].type,
-                two_args ? program.code[inst.rhs].type : ValueType::kNull,
+                l_ty, two_args ? r_ty : ValueType::kNull,
                 inst.kind == kNullIf ? ValueType::kInt64 : inst.type) |
             (inst.predicate_result ? kPredicateCast : 0U);
         const bool allocates_numeric =
@@ -8449,6 +8691,20 @@ void CodegenBuilder::EmitStage(
         auto* res = u.IfElse(
             active, "numeric_op",
             [&]() -> Val* {
+              Val* lhs_word = left.value.bits;
+              if (l_ty == ValueType::kNumeric && !left.dec.in_arena &&
+                  left.dec.i128_val != nullptr) {
+                Val* slot = get_cold_lhs();
+                materialize_dec(left.dec, slot);
+                lhs_word = u.b.CreatePtrToInt(slot, u.i64);
+              }
+              Val* rhs_word = right.value.bits;
+              if (two_args && r_ty == ValueType::kNumeric &&
+                  !right.dec.in_arena && right.dec.i128_val != nullptr) {
+                Val* slot = get_cold_rhs();
+                materialize_dec(right.dec, slot);
+                rhs_word = u.b.CreatePtrToInt(slot, u.i64);
+              }
               const auto op_mem =
                   allocates_numeric ? arena_alloc_mem : numeric_ptr_mem;
               auto* callee = u.DeclareHelper(
@@ -8456,8 +8712,8 @@ void CodegenBuilder::EmitStage(
                   {u.i32, u.i32, u.i64, u.i64, u.i64, u.i64, u.ptr}, op_mem, {},
                   {6}, false, true);
               auto* call = u.b.CreateCall(
-                  callee, {u.I32(tags), u.I32(signature), left.value.bits,
-                           right.value.bits, u.Z64(left.value.is_null),
+                  callee, {u.I32(tags), u.I32(signature), lhs_word, rhs_word,
+                           u.Z64(left.value.is_null),
                            u.Z64(right.value.is_null), arena_val});
               if (!allocates_numeric) call->setMemoryEffects(numeric_ptr_mem);
               TagAlias(call, nullptr, all_out_md);
@@ -8469,9 +8725,10 @@ void CodegenBuilder::EmitStage(
         failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
         value = {u.b.CreateExtractValue(res, 0), u.Eq(code, u.I64(3)),
                  inst.type == ValueType::kDouble};
+        dec.in_arena = allocates_numeric;
         if (inst.kind == kNullIf) apply_nullif();
         note_uncaught(id, failed);
-        values.push_back({value, failed, stack_numeric});
+        values.push_back({value, failed, dec});
         continue;
       }
       switch (inst.kind) {
@@ -8518,38 +8775,54 @@ void CodegenBuilder::EmitStage(
           if (inst.type == ValueType::kNumeric) {
             const auto& col = cols[inst.lhs];
             if (col.decimal.layout == DecimalLayout::kNone) {
-              auto [lane, ptr] = numeric_leaf(data, physical, missing);
+              auto [lane, dreg] = read_numeric_leaf(data, physical, missing);
               value = lane;
-              num_ptr = ptr;
+              dec = dreg;
+            } else if (col.decimal.layout == DecimalLayout::kDec64) {
+              Val* lo = nullptr;
+              if (assume_nonnull) {
+                lo = load_in(u.i64, data, physical, dense_inbounds);
+              } else {
+                auto* active = call_active(missing, BFalse(u));
+                lo = u.IfElse(
+                    active, "dec64.ld",
+                    [&]() -> Val* {
+                      return load_in(u.i64, data, physical, dense_inbounds);
+                    },
+                    [&] { return u.I64(0); });
+              }
+              dec = DecReg{u.b.CreateSExt(lo, u.i128), u.I64(col.decimal.scale),
+                           col.decimal.scale, lo, false};
+              value = {u.I64(0), missing, false};
             } else {
-              auto* active = call_active(missing, BFalse(u));
-              Val* slot = col.num_slot;
-              auto* number = u.IfElse(
-                  active, "numeric_packed",
-                  [&]() -> Val* {
-                    Val* hi = nullptr;
-                    Val* lo = nullptr;
-                    if (col.decimal.layout == DecimalLayout::kDec64) {
-                      lo = load_in(u.i64, data, physical);
-                      hi = u.b.CreateAShr(lo, u.I64(63));
-                    } else {
-                      // Decimal128Bits is {lo @0, hi @8}; Numeric128 is
-                      // {hi @0, lo @8, scale @16} (scale stored in entry).
+              // Decimal128Bits is {lo @0, hi @8}; load straight to i128.
+              Val* v128 = nullptr;
+              if (assume_nonnull) {
+                Val* base_idx = u.Shl(physical, u.I64(1));
+                Val* lo = load_in(u.i64, data, base_idx, dense_inbounds);
+                Val* hi = load_in(u.i64, data, u.Or(base_idx, u.I64(1)),
+                                  dense_inbounds);
+                v128 =
+                    u.b.CreateOr(u.b.CreateShl(u.b.CreateZExt(hi, u.i128), 64),
+                                 u.b.CreateZExt(lo, u.i128));
+              } else {
+                auto* active = call_active(missing, BFalse(u));
+                v128 = u.IfElse(
+                    active, "dec128.ld",
+                    [&]() -> Val* {
                       Val* base_idx = u.Shl(physical, u.I64(1));
-                      lo = load_in(u.i64, data, base_idx);
-                      hi = load_in(u.i64, data, u.Or(base_idx, u.I64(1)));
-                    }
-                    u.Store(hi, slot);
-                    u.Store(lo, Gep(u, u.i8, slot, u.I64(8)));
-                    return slot;
-                  },
-                  [&] { return null_ptr; });
-              value = {u.b.CreatePtrToInt(number, u.i64),
-                       u.b.CreateIsNull(number)};
-              stack_numeric = true;
-              // Pass the non-null stack alloca (guarded by is_null) so SROA
-              // never pushes GEP +8/+16 onto a null PHI arm as inttoptr.
-              num_ptr = slot;
+                      Val* lo = load_in(u.i64, data, base_idx, dense_inbounds);
+                      Val* hi = load_in(u.i64, data, u.Or(base_idx, u.I64(1)),
+                                        dense_inbounds);
+                      return u.b.CreateOr(
+                          u.b.CreateShl(u.b.CreateZExt(hi, u.i128), 64),
+                          u.b.CreateZExt(lo, u.i128));
+                    },
+                    [&] { return zero128; });
+              }
+              dec = DecReg{v128, u.I64(col.decimal.scale), col.decimal.scale,
+                           nullptr, false};
+              value = {u.I64(0), missing, false};
             }
             break;
           }
@@ -8572,52 +8845,67 @@ void CodegenBuilder::EmitStage(
           const bool is_imm = inst.kind == kImm;
           if (inst.type == ValueType::kNumeric) {
             if (is_imm) {
-              // Valid() guarantees 0 <= scale <= kMaxScale; entry block wrote
-              // the immutable {hi, lo, scale} triple into num_lit_slots[id].
-              value = {u.b.CreatePtrToInt(num_lit_slots[id], u.i64), BFalse(u)};
-              stack_numeric = true;
-              num_ptr = num_lit_slots[id];
+              const auto hi =
+                  std::bit_cast<uint64_t>(program.imm_words[inst.lhs]);
+              const auto lo =
+                  std::bit_cast<uint64_t>(program.imm_words[inst.lhs + 1]);
+              const auto sc =
+                  static_cast<uint8_t>(program.imm_words[inst.lhs + 2]);
+              Val* v128 =
+                  llvm::ConstantInt::get(u.i128, llvm::APInt(128, {lo, hi}));
+              const bool fits64 =
+                  static_cast<int64_t>(hi) ==
+                  (static_cast<int64_t>(lo) < 0 ? int64_t{-1} : int64_t{0});
+              dec = DecReg{v128, u.I64(sc), sc, fits64 ? u.I64(lo) : nullptr,
+                           false};
+              value = {u.I64(0), BFalse(u), false};
               break;
             }
             auto* active = call_active(BFalse(u), BFalse(u));
-            Val* slot = num_lit_slots[id];
-            auto* number = u.IfElse(
-                active, "numeric_lit",
-                [&]() -> Val* {
-                  auto* offset = load_in(u.i64, literals, u.I64(inst.lhs));
-                  auto* body = Gep(u, u.i64, literals, offset);
-                  auto* hi = load_in(u.i64, body, u.I64(0));
-                  auto* lo = load_in(u.i64, body, u.I64(1));
-                  auto* sc = load_in(u.i64, body, u.I64(2));
-                  auto* bad = u.Ult(u.I64(Numeric128::kMaxScale), sc);
-                  auto* bad_bb = u.BB(fn, "numeric_lit.bad");
-                  auto* ok_bb = u.BB(fn, "numeric_lit.ok");
-                  auto* join_bb = u.BB(fn, "numeric_lit.m");
-                  CBr(u, bad, bad_bb, ok_bb, u.UnlikelyWeights());
-                  SetIP(u, bad_bb);
-                  auto* err_ptr = call_store_numeric(u.I64(0));
-                  Br(u, join_bb);
-                  SetIP(u, ok_bb);
-                  u.Store(hi, slot);
-                  u.Store(lo, Gep(u, u.i8, slot, u.I64(8)));
-                  u.Store(u.b.CreateTrunc(sc, u.i8),
-                          Gep(u, u.i8, slot, u.I64(16)));
-                  Br(u, join_bb);
-                  SetIP(u, join_bb);
-                  return u.Phi2(u.ptr, err_ptr, bad_bb, slot, ok_bb);
-                },
-                [&] { return null_ptr; });
-            auto* absent = u.b.CreateIsNull(number);
-            runtime_failure = u.Or(runtime_failure, u.And(active, absent));
-            value = {u.b.CreatePtrToInt(number, u.i64), absent};
-            stack_numeric = true;
-            // Pass the non-null stack alloca (guarded by is_null) so SROA
-            // never pushes GEP +8/+16 onto a null PHI arm as inttoptr.
-            num_ptr = slot;
+            Val* v128 = zero128;
+            Val* sc = u.I64(0);
+            Val* bad_active = BFalse(u);
+            if (id < hoisted_num_lits.size() &&
+                hoisted_num_lits[id].i128_val != nullptr) {
+              v128 = hoisted_num_lits[id].i128_val;
+              sc = hoisted_num_lits[id].scale_i64;
+              bad_active = u.And(active, hoisted_num_lits[id].bad_scale);
+            } else {
+              auto* cur_bb = u.b.GetInsertBlock();
+              auto* ld_bb = u.BB(fn, "numeric_lit");
+              auto* done_bb = u.BB(fn, "numeric_lit.m");
+              CBr(u, active, ld_bb, done_bb);
+              SetIP(u, ld_bb);
+              auto* offset = load_in(u.i64, literals, u.I64(inst.lhs));
+              auto* body = Gep(u, u.i64, literals, offset);
+              auto* hi = load_in(u.i64, body, u.I64(0));
+              auto* lo = load_in(u.i64, body, u.I64(1));
+              auto* sc_ld = load_in(u.i64, body, u.I64(2));
+              Val* v_ld =
+                  u.b.CreateOr(u.b.CreateShl(u.b.CreateZExt(hi, u.i128), 64),
+                               u.b.CreateZExt(lo, u.i128));
+              Val* bad_ld = u.Ult(u.I64(Numeric128::kMaxScale), sc_ld);
+              Br(u, done_bb);
+              SetIP(u, done_bb);
+              v128 = u.Phi2(u.i128, v_ld, ld_bb, zero128, cur_bb);
+              sc = u.Phi2(u.i64, sc_ld, ld_bb, u.I64(0), cur_bb);
+              bad_active = u.Phi2(u.i1, bad_ld, ld_bb, BFalse(u), cur_bb);
+            }
+            // Record kCorrupt on arena only when a bad-scale slot is active.
+            auto* bad_bb = u.BB(fn, "numeric_lit.bad");
+            auto* cont_bb = u.BB(fn, "numeric_lit.ok");
+            CBr(u, bad_active, bad_bb, cont_bb, u.UnlikelyWeights());
+            SetIP(u, bad_bb);
+            (void)call_store_numeric_parts(u.I64(0), u.I64(0), u.I64(0xFF));
+            Br(u, cont_bb);
+            SetIP(u, cont_bb);
+            runtime_failure = u.Or(runtime_failure, bad_active);
+            dec = DecReg{v128, sc, std::nullopt, nullptr, false};
+            value = {u.I64(0), bad_active, false};
             break;
           }
           if (LambScalar::SliceInput(inst.type)) {
-            Val* body = is_imm ? num_lit_slots[id]
+            Val* body = is_imm ? imm_str_globals[id]
                                : Gep(u, u.i64, literals,
                                      load_in(u.i64, literals, u.I64(inst.lhs)));
             value = {body, BFalse(u)};
@@ -8655,6 +8943,9 @@ void CodegenBuilder::EmitStage(
                        ? llvm::Constant::getNullValue(u.ptr)
                        : u.I64(0),
                    BTrue(u), inst.type == ValueType::kDouble};
+          if (inst.type == ValueType::kNumeric) {
+            dec = DecReg{zero128, u.I64(0), uint8_t{0}, u.I64(0), false};
+          }
           break;
         case kPromoteNumeric:
         case kCast:
@@ -8697,6 +8988,7 @@ void CodegenBuilder::EmitStage(
             value = {u.b.CreateExtractValue(res, 0),
                      u.Or(arg.is_null, u.Eq(code, u.I64(3))),
                      inst.type == ValueType::kDouble};
+            if (allocates_numeric) dec.in_arena = true;
             if (inst.kind == kSafeCast)
               value.is_null = u.Or(value.is_null, invalid);
             else
@@ -9112,7 +9404,7 @@ void CodegenBuilder::EmitStage(
           break;
         }
         case kDerivedFrame:
-          values.push_back({{u.I64(0), BFalse(u)}, BFalse(u), false});
+          values.push_back({{u.I64(0), BFalse(u)}, BFalse(u)});
           continue;
         case kMask: {
           if (!mask_vals.empty()) {
@@ -9149,7 +9441,7 @@ void CodegenBuilder::EmitStage(
             }
             mask_vals[id] = u.And(mask_of(id), cond);
           }
-          values.push_back({{u.I64(0), BFalse(u)}, BFalse(u), false});
+          values.push_back({{u.I64(0), BFalse(u)}, BFalse(u)});
           continue;
         }
         case kCheckBool: {
@@ -9418,8 +9710,7 @@ void CodegenBuilder::EmitStage(
           const auto& input = values[inst.lhs];
           value = input.value;
           value.is_null = u.Or(value.is_null, input.failed);
-          stack_numeric = input.stack_numeric;
-          num_ptr = input.num_ptr;
+          dec = input.dec;
           break;
         }
         case kInRange: {
@@ -9455,12 +9746,51 @@ void CodegenBuilder::EmitStage(
                        ? u.b.CreateBitCast(EmitLaneToF64(u, arm), u.i64)
                        : arm.bits;
           };
-          value = {u.Sel(take, bits(yes.value), bits(no.value)),
-                   u.Sel(take, yes.value.is_null, no.value.is_null), floating};
-          stack_numeric = inst.type == ValueType::kNumeric &&
-                          (yes.stack_numeric || no.stack_numeric);
-          if (inst.type == ValueType::kNumeric && yes.num_ptr && no.num_ptr) {
-            num_ptr = u.Sel(take, yes.num_ptr, no.num_ptr);
+          if (inst.type == ValueType::kNumeric) {
+            if (yes.dec.i128_val != nullptr && no.dec.i128_val != nullptr) {
+              const bool same_sc =
+                  yes.dec.static_scale.has_value() &&
+                  no.dec.static_scale.has_value() &&
+                  *yes.dec.static_scale == *no.dec.static_scale;
+              const bool both_arena = yes.dec.in_arena && no.dec.in_arena;
+              dec = DecReg{u.Sel(take, yes.dec.i128_val, no.dec.i128_val),
+                           u.Sel(take, yes.dec.scale_i64, no.dec.scale_i64),
+                           same_sc ? yes.dec.static_scale : std::nullopt,
+                           (yes.dec.i64_val && no.dec.i64_val)
+                               ? u.Sel(take, yes.dec.i64_val, no.dec.i64_val)
+                               : nullptr,
+                           both_arena};
+              value = {both_arena ? u.Sel(take, yes.value.bits, no.value.bits)
+                                  : u.I64(0),
+                       u.Sel(take, yes.value.is_null, no.value.is_null), false};
+            } else {
+              // Mixed arena-backed arm (e.g. DIVIDE or CAST(VARCHAR AS
+              // NUMERIC)) and register-resident arm: spill the selected
+              // register arm.
+              Val* arm_ok =
+                  u.Not(recover ? u.And(lhs.failed, no.failed)
+                                : u.Or(lhs.failed,
+                                       u.Sel(take, yes.failed, no.failed)));
+              Val* base_act = u.And(mask_of(id), arm_ok);
+              Val* y_bits = yes.value.bits;
+              if (!yes.dec.in_arena && yes.dec.i128_val != nullptr) {
+                y_bits = dec_to_arena(yes.dec, u.And(u.And(base_act, take),
+                                                     u.Not(yes.value.is_null)));
+              }
+              Val* n_bits = no.value.bits;
+              if (!no.dec.in_arena && no.dec.i128_val != nullptr) {
+                n_bits =
+                    dec_to_arena(no.dec, u.And(u.And(base_act, u.Not(take)),
+                                               u.Not(no.value.is_null)));
+              }
+              value = {u.Sel(take, y_bits, n_bits),
+                       u.Sel(take, yes.value.is_null, no.value.is_null), false};
+              dec.in_arena = true;
+            }
+          } else {
+            value = {u.Sel(take, bits(yes.value), bits(no.value)),
+                     u.Sel(take, yes.value.is_null, no.value.is_null),
+                     floating};
           }
           // IFERROR alone consumes a failure in its first argument.
           failed = recover
@@ -9813,7 +10143,7 @@ void CodegenBuilder::EmitStage(
         }
       }
       note_uncaught(id, failed);
-      values.push_back({value, failed, stack_numeric, range, num_ptr});
+      values.push_back({value, failed, dec, range});
     }
     // The preheader computes facts only. A rejected row must never
     // observe an overflow in its projection.
@@ -9845,8 +10175,8 @@ void CodegenBuilder::EmitStage(
                         const StageOptResult* opt) {
     const auto mask = program.InvariantMask();
     return !mask.empty() ? evaluate(program, {}, literals, empty_derived, {},
-                                    nullptr, {}, mask, nullptr, nullptr, {}, {},
-                                    nullptr, nullptr, false, false, opt)
+                                    {}, nullptr, {}, mask, nullptr, nullptr, {},
+                                    {}, nullptr, nullptr, false, false, opt)
                          : vector<Checked>{};
   };
   const auto filter_cache =
@@ -10063,8 +10393,9 @@ void CodegenBuilder::EmitStage(
             const auto& out = bindings[i];
             const auto& program = *programs[i];
             const auto values = evaluate(
-                program, out.cols, out.literals, out.derived, out.num_lit_slots,
-                physical, precomputed[i], {}, nullptr, nullptr, passing,
+                program, out.cols, out.literals, out.derived,
+                out.imm_str_globals, out.hoisted_num_lits, physical,
+                precomputed[i], {}, nullptr, nullptr, passing,
                 links.sources.empty() ? span<const uint32_t>{}
                                       : span<const uint32_t>{links.sources[i]},
                 dirty_io, err_io, is_dense, assume_nonnull,
@@ -10074,14 +10405,21 @@ void CodegenBuilder::EmitStage(
               auto result = values[id].value;
               if (LambScalar::SliceInput(program.code[id].type)) {
                 result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
-              } else if (values[id].stack_numeric) {
-                // Lane-local stack slots are overwritten on the next row and
-                // die when RunStage returns; copy live escaping values to the
-                // arena.
+              } else if (program.code[id].type == ValueType::kNumeric &&
+                         !values[id].dec.in_arena &&
+                         values[id].dec.i128_val != nullptr) {
+                // Register-resident numeric values materialize directly into
+                // the arena on escape without any stack alloca.
                 auto* live = u.Not(result.is_null);
+                const auto& d = values[id].dec;
                 auto* stored = u.IfElse(
                     live, "numeric_out",
-                    [&]() -> Val* { return call_store_numeric(result.bits); },
+                    [&]() -> Val* {
+                      Val* hi = u.b.CreateTrunc(u.b.CreateLShr(d.i128_val, 64),
+                                                u.i64);
+                      Val* lo = u.b.CreateTrunc(d.i128_val, u.i64);
+                      return call_store_numeric_parts(hi, lo, d.scale_i64);
+                    },
                     [&] { return null_ptr; });
                 auto* ok = u.BB(fn, "numeric_out.ok");
                 CBr(u, u.And(live, u.b.CreateIsNull(stored)), overflow, ok,
@@ -10157,12 +10495,13 @@ void CodegenBuilder::EmitStage(
           }
         }
         Val* filter_err = BFalse(u);
-        passing = evaluate(
-            *filter, filter_cols, filter_literals, filter_derived,
-            filter_num_lit_slots, physical, filter_cache, {},
-            packed ? decoded.data() : nullptr, invalid_code, {}, {},
-            reuse ? &lane_dirty : nullptr, sink_errors ? &filter_err : nullptr,
-            is_dense, assume_nonnull, use_opt_facts ? &filter_opt : nullptr);
+        passing =
+            evaluate(*filter, filter_cols, filter_literals, filter_derived,
+                     filter_imm_str_globals, filter_hoisted_num_lits, physical,
+                     filter_cache, {}, packed ? decoded.data() : nullptr,
+                     invalid_code, {}, {}, reuse ? &lane_dirty : nullptr,
+                     sink_errors ? &filter_err : nullptr, is_dense,
+                     assume_nonnull, use_opt_facts ? &filter_opt : nullptr);
         auto test = passing.back().value;
         auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
         if (programs.empty()) {
@@ -11729,9 +12068,9 @@ void CodegenBuilder::EmitStage(
         const auto& out = bindings[i];
         const auto& program = *programs[i];
         const auto values = evaluate(
-            program, out.cols, out.literals, out.derived, out.num_lit_slots,
-            lane, precomputed[i], {}, nullptr, nullptr, {}, {}, nullptr,
-            &lane_err, /*dense_inbounds=*/true, assume_nn,
+            program, out.cols, out.literals, out.derived, out.imm_str_globals,
+            out.hoisted_num_lits, lane, precomputed[i], {}, nullptr, nullptr,
+            {}, {}, nullptr, &lane_err, /*dense_inbounds=*/true, assume_nn,
             use_opt_facts ? &proj_opts[i] : nullptr);
         auto st_one = [&](size_t id, size_t out_idx) {
           const Binding& dest = bindings[out_idx];
@@ -13383,19 +13722,16 @@ void CodegenBuilder::EmitStage(
               cur[matched_slot] =
                   u.b.CreateAdd(cur[matched_slot], u.I64(1), "", true, false);
             }
-            vector<vector<typename decltype(evaluate(
-                *filter, filter_cols, filter_literals, filter_derived,
-                filter_num_lit_slots, lane, filter_cache, {}, nullptr, nullptr,
-                {}, {}, nullptr, nullptr, true, false))::value_type>>
-                evals(programs.size());
+            vector<vector<Checked>> evals(programs.size());
             for (size_t e = 0; e < programs.size(); ++e) {
               Val* pe = BFalse(u);
-              evals[e] = evaluate(
-                  *programs[e], bindings[e].cols, bindings[e].literals,
-                  bindings[e].derived, bindings[e].num_lit_slots, lane,
-                  precomputed[e], {}, nullptr, nullptr, {}, {}, nullptr, &pe,
-                  /*dense_inbounds=*/false, false,
-                  use_opt_facts ? &proj_opts[e] : nullptr);
+              evals[e] =
+                  evaluate(*programs[e], bindings[e].cols, bindings[e].literals,
+                           bindings[e].derived, bindings[e].imm_str_globals,
+                           bindings[e].hoisted_num_lits, lane, precomputed[e],
+                           {}, nullptr, nullptr, {}, {}, nullptr, &pe,
+                           /*dense_inbounds=*/false, false,
+                           use_opt_facts ? &proj_opts[e] : nullptr);
               cur[0] = set_flag_if(cur[0], pe, kErrBit);
             }
             for (size_t a = 0; a < na; ++a) {
@@ -13541,9 +13877,10 @@ void CodegenBuilder::EmitStage(
           Val* fe = BFalse(u);
           auto fv =
               evaluate(*filter, filter_cols, filter_literals, filter_derived,
-                       filter_num_lit_slots, lane, filter_cache, {}, nullptr,
-                       nullptr, {}, {}, nullptr, &fe, /*dense_inbounds=*/false,
-                       false, use_opt_facts ? &filter_opt : nullptr);
+                       filter_imm_str_globals, filter_hoisted_num_lits, lane,
+                       filter_cache, {}, nullptr, nullptr, {}, {}, nullptr, &fe,
+                       /*dense_inbounds=*/false, false,
+                       use_opt_facts ? &filter_opt : nullptr);
           const auto& t = fv.back().value;
           Val* keep = u.b.CreateLogicalAnd(
               u.Not(fe),
@@ -15712,8 +16049,8 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambConcat3", &TinylambConcat3);
   add("TinylambCompareText", &TinylambCompareText);
   add("TinylambCastScalarText", &TinylambCastScalarText);
-  add("TinylambNumericLeaf", &TinylambNumericLeaf);
-  add("TinylambStoreNumeric", &TinylambStoreNumeric);
+  add("TinylambReadNumericLeaf", &TinylambReadNumericLeaf);
+  add("TinylambStoreNumericParts", &TinylambStoreNumericParts);
   add("TinylambNumericOp", &TinylambNumericOp);
   add("TinylambNumericOpPtr", &TinylambNumericOpPtr);
   add("TinylambFixedBuiltin", &TinylambFixedBuiltin);
