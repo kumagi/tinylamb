@@ -424,6 +424,16 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] size_t SurrogateGroupsCreated() const noexcept {
     return surrogate_groups_created_;
   }
+  void SetGroupJoinSource(std::shared_ptr<OocHashJoinContext> join_ctx,
+                          std::shared_ptr<OocAdaptiveHashProbeSource> probe_src,
+                          std::vector<slot_t> build_key_cols, bool is_inner,
+                          bool allow_null_pad);
+  [[nodiscard]] uint64_t GroupJoinFastRows() const noexcept {
+    return group_join_fast_rows_;
+  }
+  [[nodiscard]] size_t GroupJoinGroupsEmitted() const noexcept {
+    return group_join_groups_emitted_;
+  }
   [[nodiscard]] const Schema& InputSchema() const noexcept {
     return input_schema_;
   }
@@ -571,6 +581,12 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] StatusOr<bool> KeepsGroupRow(const Row& group_row) const;
   void ResetInt64KeyIndex() noexcept;
   void ReleaseSurrogateState() noexcept;
+  void ReleaseGroupJoinState() noexcept;
+  [[nodiscard]] Status TryActivateGroupJoin(PipelineContext* ctx,
+                                            bool always_spill);
+  [[nodiscard]] Status DemoteGroupJoinToAggTable();
+  [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>> FinalizeGroupJoin(
+      PipelineContext* ctx);
   void ChargeMemBytes(size_t delta) noexcept;
   void ReleaseMemBytes(size_t delta) noexcept;
   void ResetAllMemBytes() noexcept;
@@ -580,6 +596,9 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
   struct ChildBatch;
   std::unique_ptr<ChildBatch> child_batch_;
+  [[nodiscard]] Status ConsumeGroupJoinBatch(
+      PipelineContext* ctx, const DataChunk& input, size_t active_rows,
+      bool use_selection, ChildBatch& children, bool* handled);
   [[nodiscard]] Status TryConsumeCompactChunk(
       PipelineContext* ctx, const DataChunk& input, size_t active_rows,
       bool use_selection, bool always_spill, bool* handled,
@@ -677,6 +696,22 @@ class OocGroupAggSink final : public PipelineSink {
   bool surrogate_active_{false};
   uint64_t surrogate_fast_rows_{0};
   size_t surrogate_groups_created_{0};
+  std::shared_ptr<OocHashJoinContext> group_join_ctx_;
+  std::shared_ptr<OocAdaptiveHashProbeSource> group_join_probe_src_;
+  size_t group_join_worker_id_{0};
+  bool group_join_is_worker_{false};
+  std::vector<slot_t> group_join_build_cols_;
+  bool group_join_is_inner_{false};
+  bool group_join_allow_null_pad_{false};
+  bool group_join_checked_{false};
+  bool group_join_active_{false};
+  bool group_join_has_null_pad_{false};
+  size_t group_join_build_count_{0};
+  std::unique_ptr<CompactState> group_join_state_;
+  std::vector<uint8_t> group_join_touched_;
+  size_t group_join_bytes_{0};
+  uint64_t group_join_fast_rows_{0};
+  size_t group_join_groups_emitted_{0};
   std::mutex non_combinable_mu_;
   std::vector<Row> raw_rows_;
   size_t mem_bytes_{0};
@@ -945,6 +980,11 @@ struct OocHashJoinContext {
   std::vector<size_t> tuple_build_keys;
   std::vector<size_t> tuple_probe_keys;
   bool tuple_index_ready{false};
+  bool tuple_keys_unique{false};
+  [[nodiscard]] bool HasUniqueBuildKeys() const noexcept;
+  [[nodiscard]] bool ExtractBuildRowValues(size_t row_idx,
+                                           std::span<const slot_t> build_cols,
+                                           std::vector<Value>* out) const;
   OocHashJoinSpec spec;
   // Bound once before execution. Ordinary probes, fused consumers and
   // partition replay share the same output contract.
@@ -1361,6 +1401,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   void EnableSurrogateIdEmission(bool enable) noexcept {
     emit_surrogate_ids_ = enable;
   }
+  void EnableBuildRowIdEmission(bool enable) noexcept {
+    emit_build_row_ids_ = enable;
+  }
   [[nodiscard]] bool HasParallelWorkers() const noexcept {
     return !parallel_workers_.empty();
   }
@@ -1448,6 +1491,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   bool drain_unmatched_build_{false};
   bool parallel_drain_unmatched_{false};
   bool emit_surrogate_ids_{false};
+  bool emit_build_row_ids_{false};
   std::atomic<size_t> parallel_remaining_probe_workers_{0};
   size_t unmatched_build_idx_{0};
   DataChunk active_probe_chunk_;

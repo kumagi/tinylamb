@@ -5475,6 +5475,10 @@ OocGroupAggSink::~OocGroupAggSink() {
   agg_table_.reset();
   ResetInt64KeyIndex();
   ReleaseSurrogateState();
+  ReleaseGroupJoinState();
+  if (!group_join_is_worker_ && group_join_ctx_ != nullptr) {
+    group_join_ctx_->ReleaseResidentMemory();
+  }
   ResetAllMemBytes();
   ReleaseCompactMissBuf();
   raw_rows_.clear();
@@ -5499,6 +5503,11 @@ void OocGroupAggSink::ResetAllMemBytes() noexcept {
 }
 
 bool OocGroupAggSink::HasPendingGroups() const noexcept {
+  if (group_join_active_ && group_join_state_ != nullptr &&
+      std::ranges::any_of(group_join_touched_,
+                          [](uint8_t t) { return t != 0; })) {
+    return true;
+  }
   if (compact_active_ && compact_ != nullptr && !compact_->Empty()) {
     return true;
   }
@@ -5603,6 +5612,576 @@ void OocGroupAggSink::ReleaseSurrogateState() noexcept {
     surrogate_slot_bytes_ = 0;
   }
   surrogate_dim_holder_.reset();
+}
+
+void OocGroupAggSink::SetGroupJoinSource(
+    std::shared_ptr<OocHashJoinContext> join_ctx,
+    std::shared_ptr<OocAdaptiveHashProbeSource> probe_src,
+    std::vector<slot_t> build_key_cols, bool is_inner, bool allow_null_pad) {
+  surrogate_join_ctx_.reset();
+  surrogate_probe_src_.reset();
+  group_join_ctx_ = std::move(join_ctx);
+  group_join_probe_src_ = std::move(probe_src);
+  group_join_build_cols_ = std::move(build_key_cols);
+  group_join_is_inner_ = is_inner;
+  group_join_allow_null_pad_ = allow_null_pad;
+  group_join_is_worker_ = false;
+  group_join_checked_ = false;
+  group_join_active_ = false;
+}
+
+void OocGroupAggSink::ReleaseGroupJoinState() noexcept {
+  group_join_active_ = false;
+  group_join_state_.reset();
+  std::vector<uint8_t>().swap(group_join_touched_);
+  if (group_join_bytes_ > 0) {
+    ReleaseMemBytes(group_join_bytes_);
+    if (grant_cache_.has_value()) {
+      grant_cache_->Release(group_join_bytes_);
+    }
+    group_join_bytes_ = 0;
+  }
+}
+
+Status OocGroupAggSink::TryActivateGroupJoin(PipelineContext* /*ctx*/,
+                                             bool always_spill) {
+  group_join_checked_ = true;
+  if (group_join_ctx_ == nullptr || group_join_probe_src_ == nullptr) {
+    return Status::kSuccess;
+  }
+  const bool safe_side_channel =
+      group_join_probe_src_->HasParallelWorkers() || worker_count_ == 1;
+  const auto& jc = *group_join_ctx_;
+  const size_t bn = jc.BuildRowCount();
+  if (!safe_side_channel || jc.spilled || partition_.Partitioned() ||
+      always_spill || HasPendingGroups() || !compact_capable_ ||
+      !all_combinable_ || compact_ == nullptr || group_keys_.empty() ||
+      input_filter_ != nullptr ||
+      group_join_build_cols_.size() != group_keys_.size() ||
+      !jc.HasUniqueBuildKeys() || bn == 0 ||
+      bn >= std::numeric_limits<uint32_t>::max() ||
+      (group_join_allow_null_pad_ && jc.build_has_null_key)) {
+    return Status::kSuccess;
+  }
+  const size_t domain = bn + (group_join_allow_null_pad_ ? 1U : 0U);
+  const size_t rec_bytes = compact_->state_layout.record_bytes;
+  const size_t words_per_group = rec_bytes / sizeof(uint64_t);
+  if (rec_bytes == 0 || words_per_group == 0 ||
+      domain > std::numeric_limits<size_t>::max() / rec_bytes) {
+    return Status::kSuccess;
+  }
+  const size_t state_bytes = SaturatingAddBytes(domain * rec_bytes, domain);
+  if ((budget_bytes_ > 0 &&
+       WillAddExceed(mem_bytes_, state_bytes, budget_bytes_)) ||
+      (grant_cache_.has_value() && !grant_cache_->Reserve(state_bytes))) {
+    return Status::kSuccess;
+  }
+  std::unique_ptr<CompactState> st;
+  std::vector<uint8_t> touched;
+  const Status alloc_st = RunAllocSafeWithRollback(
+      [&]() -> Status {
+        st = std::make_unique<CompactState>(
+            group_keys_.size(), *compact_layout_, compact_->state_layout);
+        st->state_words.assign(domain * words_per_group, 0);
+        st->num_groups = domain;
+        touched.assign(domain, 0);
+        return Status::kSuccess;
+      },
+      [&]() {
+        if (grant_cache_.has_value()) {
+          grant_cache_->Release(state_bytes);
+        }
+      });
+  if (!alloc_st.ok()) {
+    return Status::kSuccess;
+  }
+  group_join_state_ = std::move(st);
+  group_join_touched_ = std::move(touched);
+  group_join_bytes_ = state_bytes;
+  group_join_build_count_ = bn;
+  group_join_has_null_pad_ = group_join_allow_null_pad_;
+  group_join_active_ = true;
+  compact_active_ = false;
+  int64_key_index_active_ = false;
+  compact_.reset();
+  ChargeMemBytes(state_bytes);
+  ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+  return Status::kSuccess;
+}
+
+Status OocGroupAggSink::DemoteGroupJoinToAggTable() {
+  if (!group_join_active_ || group_join_state_ == nullptr) {
+    ReleaseGroupJoinState();
+    return Status::kSuccess;
+  }
+  if (agg_table_ == nullptr) {
+    agg_table_ =
+        std::make_unique<PipelineGroupTable>(&input_schema_, &aggregates_);
+  }
+  ResetInt64KeyIndex();
+  const size_t ng = group_keys_.size();
+  const size_t na = aggregates_.size();
+  size_t new_mem = 0;
+  std::vector<Value> key_vals(ng);
+  for (size_t slot = 0; slot < group_join_touched_.size(); ++slot) {
+    if (group_join_touched_[slot] == 0) continue;
+    if ((slot & 4095U) == 0) {
+      RETURN_IF_FAIL(CheckOocCancel(nullptr));
+    }
+    if (slot < group_join_build_count_) {
+      if (group_join_ctx_ == nullptr ||
+          !group_join_ctx_->ExtractBuildRowValues(slot, group_join_build_cols_,
+                                                  &key_vals)) {
+        return StatusError(SC::kCorrupt,
+                           "failed to read build key during group-join demote");
+      }
+    } else {
+      std::fill(key_vals.begin(), key_vals.end(), Value());
+    }
+    ASSIGN_OR_RETURN(size_t, gid, agg_table_->FindOrCreate(key_vals));
+    const uint8_t* rec = group_join_state_->GroupPtr(slot);
+    for (size_t a = 0; a < na; ++a) {
+      if (aggregates_[a] == nullptr) continue;
+      ASSIGN_OR_RETURN(AggAcc*, dst, agg_table_->StateFor(gid, a));
+      const AggFieldLayout& f = group_join_state_->state_layout
+                                    .fields[group_join_state_->SlotIndex(a)];
+      const uint8_t kind = group_join_state_->GetKind(rec, f);
+      dst->count = group_join_state_->GetEffectiveCount(rec, f, kind);
+      switch (aggregates_[a]->GetType()) {
+        case AT::kCount:
+          break;
+        case AT::kSum:
+        case AT::kAvg:
+          if (kind == CompactState::kKindInt64) {
+            dst->int_total = AggStateLayout::LoadInt128(rec, f);
+          } else if (kind == CompactState::kKindDouble) {
+            dst->Floating().Add(CompactState::LoadDouble(rec, f));
+            dst->total_is_double = true;
+          } else if (kind == CompactState::kKindExact) {
+            ExactF64Sum* ex = CompactState::LoadExact(rec, f);
+            dst->Floating() = *ex;
+            dst->total_is_double = true;
+            dst->sum_saw_infinite_input_ = ex->InfiniteInput();
+          }
+          break;
+        case AT::kMin:
+        case AT::kMax:
+          dst->saw_nan_ = (kind == CompactState::kKindNan);
+          if (kind == CompactState::kKindDate) {
+            dst->extreme = Value::DateFromDays(
+                AggStateLayout::LoadI64(rec, f.value_offset));
+          } else if (kind == CompactState::kKindTime) {
+            dst->extreme = Value::TimeFromNanos(
+                AggStateLayout::LoadI64(rec, f.value_offset));
+          } else if (kind == CompactState::kKindInt64) {
+            dst->extreme = Value(AggStateLayout::LoadI64(rec, f.value_offset));
+          } else if (kind == CompactState::kKindDouble) {
+            dst->extreme = Value(CompactState::LoadDouble(rec, f));
+          }
+          break;
+        default:
+          return StatusError(SC::kInvalidArgument,
+                             "unsupported group-join aggregate demotion");
+      }
+    }
+    new_mem += EstimateAggGroupCost(
+        EstimateRowMemoryBytes(agg_table_->Key(gid)), aggregates_, 80);
+  }
+  ReleaseGroupJoinState();
+  ChargeMemBytes(new_mem);
+  if (grant_cache_.has_value() && new_mem > 0) {
+    (void)grant_cache_->Reserve(new_mem);
+  }
+  return Status::kSuccess;
+}
+
+Status OocGroupAggSink::ConsumeGroupJoinBatch(
+    PipelineContext* ctx, const DataChunk& input, size_t active_rows,
+    bool use_selection, ChildBatch& children, bool* handled) {
+  *handled = false;
+  if (!group_join_active_ || group_join_state_ == nullptr ||
+      group_join_probe_src_ == nullptr) {
+    return Status::kSuccess;
+  }
+  const std::span<const uint32_t> batch_ids =
+      group_join_probe_src_->LastBatchSurrogateIds(group_join_worker_id_);
+  if (batch_ids.size() != input.Size()) {
+    RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+    return Status::kSuccess;
+  }
+  const size_t domain = group_join_touched_.size();
+  for (size_t idx = 0; idx < active_rows; ++idx) {
+    const size_t r =
+        use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
+    if (batch_ids[r] >= domain) {
+      RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+      return Status::kSuccess;
+    }
+  }
+  const size_t n = input.Size();
+  const size_t phys_n = input.PhysicalSize();
+  const bool input_has_sel = input.HasSelection();
+  if (use_selection || input_has_sel) {
+    for (size_t a = 0; a < aggregates_.size(); ++a) {
+      const auto& slot = agg_direct_slots_[a];
+      if (aggregates_[a] && !slot.is_count_star && !slot.child_slot &&
+          (use_selection || slot.volatile_child)) {
+        RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+        return Status::kSuccess;
+      }
+    }
+  }
+  const size_t na = group_join_state_->na;
+  if (compact_eval_cols_.size() != na) {
+    compact_eval_cols_.resize(na);
+  }
+  compact_agg_views_.assign(na, CompactAggInputView{});
+  for (size_t a = 0; a < na; ++a) {
+    const AggregateExpression* agg = aggregates_[a];
+    if (agg == nullptr) continue;
+    CompactAggInputView& v = compact_agg_views_[a];
+    v.agg_type = agg->GetType();
+    if (agg_direct_slots_[a].is_count_star) {
+      v.is_count_star = true;
+      continue;
+    }
+    AggregateInputView& col = v;
+    size_t expected_col_size = phys_n;
+    if (agg_direct_slots_[a].child_slot.has_value()) {
+      const slot_t cslot = *agg_direct_slots_[a].child_slot;
+      if (cslot >= input.ColumnCount()) {
+        RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+        return Status::kSuccess;
+      }
+      col = AggregateInputView::Borrow(input.ColumnAt(cslot));
+      v.is_physical_col = true;
+    } else {
+      auto result =
+          EvaluateChild(ctx, a, input, children, compact_eval_cols_[a]);
+      if (!result.HasValue()) {
+        const auto code = result.GetStatus().GetCode();
+        if ((input_has_sel || ChildStage(a)) &&
+            (code == SC::kIsInfinity || code == SC::kInvalidArgument ||
+             code == SC::kRuntimeError)) {
+          RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+          return Status::kSuccess;
+        }
+        return result.GetStatus();
+      }
+      col = result.MoveValue();
+      v.is_physical_col = false;
+      expected_col_size = n;
+    }
+    if (col.heterogeneous || col.size != expected_col_size) {
+      RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+      return Status::kSuccess;
+    }
+    const ValueType ctype = col.col_type;
+    if (group_join_state_->layout.exact_input[a] && ctype != VT::kNull) {
+      if (const auto slot = agg_direct_slots_[a].child_slot) {
+        if (*slot >= input_schema_.ColumnCount() ||
+            ctype != input_schema_.GetColumn(*slot).Type()) {
+          RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+          return Status::kSuccess;
+        }
+      } else if (const auto* stage = ChildStage(a);
+                 stage != nullptr && !stage->stage.program.code.empty()) {
+        if (ctype != stage->stage.program.code.back().type) {
+          RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+          return Status::kSuccess;
+        }
+      } else if (group_join_state_->agg_expected_types[a] != VT::kNull &&
+                 ctype != group_join_state_->agg_expected_types[a]) {
+        RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+        return Status::kSuccess;
+      }
+    }
+    v.all_null = (ctype == VT::kNull);
+    v.has_nulls = v.all_null || HasNullBits(col.nulls, col.size);
+    if (v.agg_type == AT::kCount || v.all_null) continue;
+    if (ctype == VT::kInt64 && col.is_unsigned) {
+      RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+      return Status::kSuccess;
+    }
+    const bool is_sum_avg = (v.agg_type == AT::kSum || v.agg_type == AT::kAvg);
+    const bool is_min_max = (v.agg_type == AT::kMin || v.agg_type == AT::kMax);
+    if (is_sum_avg || is_min_max) {
+      const bool int_ok =
+          ctype == VT::kInt64 ||
+          (is_min_max && (ctype == VT::kDate || ctype == VT::kTime));
+      if (!(int_ok && v.i64) && !(ctype == VT::kDouble && v.f64)) {
+        RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+        return Status::kSuccess;
+      }
+      if (group_join_state_->agg_expected_types[a] != VT::kNull &&
+          group_join_state_->agg_expected_types[a] != ctype) {
+        RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+        return Status::kSuccess;
+      }
+      const AggFieldLayout& f = group_join_state_->state_layout
+                                    .fields[group_join_state_->SlotIndex(a)];
+      if (!CompactState::MatchesStaticKind(f, v)) {
+        RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+        return Status::kSuccess;
+      }
+    }
+  }
+  for (size_t a = 0; a < na; ++a) {
+    if (aggregates_[a] != nullptr && !compact_agg_views_[a].is_count_star &&
+        !compact_agg_views_[a].all_null &&
+        (compact_agg_views_[a].agg_type == AT::kSum ||
+         compact_agg_views_[a].agg_type == AT::kAvg ||
+         compact_agg_views_[a].agg_type == AT::kMin ||
+         compact_agg_views_[a].agg_type == AT::kMax) &&
+        group_join_state_->agg_expected_types[a] == VT::kNull) {
+      group_join_state_->agg_expected_types[a] = compact_agg_views_[a].col_type;
+    }
+  }
+  RowMapping rows{0, input_has_sel ? input.Selection().data() : nullptr};
+  if (use_selection) {
+    if (input_has_sel) {
+      ComposeRowMapping(rows, input_filter_selected_, &compact_phys_rows_);
+      rows.indices = compact_phys_rows_.data();
+    } else {
+      rows.indices = input_filter_selected_.data();
+    }
+  }
+  const auto& updates = group_join_state_->layout.updates;
+  const size_t width = updates.size();
+  const AggStateLayout& sl = group_join_state_->state_layout;
+  for (size_t idx = 0; idx < active_rows; ++idx) {
+    if (idx > 0 && (idx & 4095U) == 0) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+    }
+    const size_t r =
+        use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
+    const uint32_t slot = batch_ids[r];
+    uint8_t* rec = group_join_state_->GroupPtr(slot);
+    auto active = [&](size_t a, const CompactAggInputView& av, size_t ar) {
+      return aggregates_[updates[a]] && !av.all_null &&
+             !(av.has_nulls && av.IsNull(ar));
+    };
+    for (size_t a = 0; a < width; ++a) {
+      const auto& av = compact_agg_views_[updates[a]];
+      const size_t ar = av.RowAt(rows, idx);
+      if (!active(a, av, ar)) continue;
+      const AggFieldLayout& f = sl.fields[a];
+      if (f.has_count) {
+        RETURN_IF_FAIL(CheckAggregateCount(
+            AggStateLayout::LoadI64(rec, f.count_offset), 1));
+      }
+    }
+    group_join_touched_[slot] = 1;
+    try {
+      for (size_t a = 0; a < width; ++a) {
+        const auto& av = compact_agg_views_[updates[a]];
+        const size_t ar = av.RowAt(rows, idx);
+        if (!active(a, av, ar)) continue;
+        const AggFieldLayout& f = sl.fields[a];
+        switch (av.agg_type) {
+          case AT::kCount:
+            AggStateLayout::StoreI64(
+                rec, f.count_offset,
+                AggStateLayout::LoadI64(rec, f.count_offset) + 1);
+            break;
+          case AT::kSum:
+          case AT::kAvg:
+            if (av.i64 != nullptr) {
+              const uint8_t cur_k = group_join_state_->GetKind(rec, f);
+              const platform::Int128 prior =
+                  cur_k == CompactState::kKindEmpty
+                      ? platform::Int128{0}
+                      : AggStateLayout::LoadInt128(rec, f);
+              AggStateLayout::StoreInt128(
+                  rec, f, prior + static_cast<platform::Int128>(av.i64[ar]));
+              group_join_state_->SetKind(rec, f, CompactState::kKindInt64);
+              if (f.has_count) {
+                AggStateLayout::StoreI64(
+                    rec, f.count_offset,
+                    AggStateLayout::LoadI64(rec, f.count_offset) + 1);
+              }
+            } else {
+              group_join_state_->AddDoubleExactLazy(rec, f, av.DoubleAt(ar));
+            }
+            break;
+          case AT::kMin:
+          case AT::kMax: {
+            const bool is_min = (av.agg_type == AT::kMin);
+            const uint8_t cur_k = group_join_state_->GetKind(rec, f);
+            if (av.i64 != nullptr) {
+              const int64_t val = av.i64[ar];
+              const uint8_t kind = CompactState::IntExtremeKind(av.col_type);
+              if (cur_k == CompactState::kKindEmpty) {
+                group_join_state_->SetKind(rec, f, kind);
+                AggStateLayout::StoreI64(rec, f.value_offset, val);
+                if (f.has_count) {
+                  AggStateLayout::StoreI64(rec, f.count_offset, 1);
+                }
+              } else {
+                const int64_t cur =
+                    AggStateLayout::LoadI64(rec, f.value_offset);
+                if (is_min ? (val < cur) : (val > cur)) {
+                  AggStateLayout::StoreI64(rec, f.value_offset, val);
+                }
+                if (f.has_count) {
+                  AggStateLayout::StoreI64(
+                      rec, f.count_offset,
+                      AggStateLayout::LoadI64(rec, f.count_offset) + 1);
+                }
+              }
+            } else {
+              const double val = av.DoubleAt(ar);
+              if (std::isnan(val)) {
+                group_join_state_->SetKind(rec, f, CompactState::kKindNan);
+              } else if (cur_k == CompactState::kKindEmpty) {
+                group_join_state_->SetKind(rec, f, CompactState::kKindDouble);
+                CompactState::StoreDouble(rec, f, val);
+              } else if (cur_k == CompactState::kKindDouble) {
+                const double cur = CompactState::LoadDouble(rec, f);
+                if (is_min ? (val < cur) : (val > cur)) {
+                  CompactState::StoreDouble(rec, f, val);
+                }
+              }
+              if (f.has_count) {
+                AggStateLayout::StoreI64(
+                    rec, f.count_offset,
+                    AggStateLayout::LoadI64(rec, f.count_offset) + 1);
+              }
+            }
+            break;
+          }
+          default:
+            return StatusError(SC::kInvalidArgument,
+                               "unsupported group-join aggregate op");
+        }
+      }
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
+    }
+  }
+  total_input_rows_ += active_rows;
+  group_join_fast_rows_ += active_rows;
+  *handled = true;
+  return Status::kSuccess;
+}
+
+StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::FinalizeGroupJoin(
+    PipelineContext* ctx) {
+  const ScopeExit cleanup([&]() noexcept {
+    for (auto& w : workers_) {
+      if (w != nullptr) {
+        w->ReleaseGroupJoinState();
+        if (w->grant_cache_.has_value()) {
+          w->grant_cache_->ReleaseAll();
+        }
+        w.reset();
+      }
+    }
+    workers_.clear();
+    ReleaseGroupJoinState();
+    if (group_join_ctx_ != nullptr) {
+      group_join_ctx_->ReleaseResidentMemory();
+    }
+  });
+  OocGroupAggSink* dst = this;
+  if (!workers_.empty()) {
+    std::vector<OocGroupAggSink*> active;
+    for (auto& w : workers_) {
+      if (w == nullptr) continue;
+      FlushOocPeakMemory(w->mem_bytes_, &w->last_reported_peak_bytes_);
+      total_input_rows_ += w->total_input_rows_;
+      if (w->group_join_active_ && w->group_join_state_ != nullptr) {
+        active.push_back(w.get());
+      }
+    }
+    if (active.empty()) {
+      output_groups_ = std::make_shared<std::atomic<size_t>>(0);
+      finalized_ = true;
+      auto out_guard = std::move(consumer_guard_);
+      consumer_guard_.reset();
+      auto out_cache = std::move(grant_cache_);
+      grant_cache_.reset();
+      return std::make_shared<ChunkVectorSource>(
+          std::vector<DataChunk>{}, label_ + "Output", std::move(out_guard),
+          std::move(out_cache));
+    }
+    dst = active[0];
+    const auto& updates = dst->group_join_state_->layout.updates;
+    const size_t width = updates.size();
+    for (size_t wi = 1; wi < active.size(); ++wi) {
+      OocGroupAggSink* src = active[wi];
+      for (size_t slot = 0; slot < src->group_join_touched_.size(); ++slot) {
+        if (src->group_join_touched_[slot] == 0) continue;
+        if ((slot & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        dst->group_join_touched_[slot] = 1;
+        uint8_t* dst_rec = dst->group_join_state_->GroupPtr(slot);
+        const uint8_t* src_rec = src->group_join_state_->GroupPtr(slot);
+        try {
+          for (size_t i = 0; i < width; ++i) {
+            const AggFieldLayout& df =
+                dst->group_join_state_->state_layout.fields[i];
+            const AggFieldLayout& sf =
+                src->group_join_state_->state_layout.fields[i];
+            RETURN_IF_FAIL(dst->group_join_state_->MergeSlot(
+                aggregates_[updates[i]], dst_rec, df, *src->group_join_state_,
+                src_rec, sf));
+          }
+        } catch (const std::bad_alloc&) {
+          return Status::kMemoryLimitExceeded;
+        }
+      }
+    }
+  }
+  std::vector<uint32_t> active_slots;
+  if (dst->group_join_state_ != nullptr) {
+    active_slots.reserve(dst->group_join_touched_.size());
+    for (size_t slot = 0; slot < dst->group_join_touched_.size(); ++slot) {
+      if (dst->group_join_touched_[slot] != 0) {
+        active_slots.push_back(static_cast<uint32_t>(slot));
+      }
+    }
+  }
+  const size_t ng = group_keys_.size();
+  const size_t na = aggregates_.size();
+  const auto& jc = *group_join_ctx_;
+  const size_t bn = dst->group_join_build_count_;
+  auto build_row = [&](size_t idx) -> StatusOr<std::optional<Row>> {
+    const uint32_t slot = active_slots[idx];
+    Row row(std::vector<Value>(ng + na));
+    if (slot < bn) {
+      std::vector<Value> kvals;
+      if (!jc.ExtractBuildRowValues(slot, group_join_build_cols_, &kvals)) {
+        return StatusError(SC::kCorrupt,
+                           "failed to read build key during group-join output");
+      }
+      for (size_t k = 0; k < ng; ++k) {
+        row[k] = std::move(kvals[k]);
+      }
+    }
+    const uint8_t* rec = dst->group_join_state_->GroupPtr(slot);
+    for (size_t a = 0; a < na; ++a) {
+      if (aggregates_[a] == nullptr) continue;
+      const AggFieldLayout& f =
+          dst->group_join_state_->state_layout
+              .fields[dst->group_join_state_->SlotIndex(a)];
+      ASSIGN_OR_RETURN(
+          Value, v,
+          dst->group_join_state_->FinishSlotValue(aggregates_[a], rec, f));
+      row[ng + a] = std::move(v);
+    }
+    if (having_predicate_) {
+      ASSIGN_OR_RETURN(bool, keep, KeepsGroupRow(row));
+      if (!keep) return std::optional<Row>{std::nullopt};
+    }
+    return std::optional<Row>{std::move(row)};
+  };
+  ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                   FinalizeBufferedOutput(ctx, dst->mem_bytes_,
+                                          active_slots.size(), build_row));
+  group_join_groups_emitted_ = output_groups_->load();
+  return src;
 }
 
 void OocGroupAggSink::ResetInt64KeyIndex() noexcept {
@@ -5860,6 +6439,10 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   total_input_rows_ = 0;
   lamb_agg_batches_ = lamb_agg_jit_attempts_ = 0;
   group_agg_jit_batches_ = fused_child_batches_ = shared_key_reads_ = 0;
+  group_join_checked_ = false;
+  group_join_active_ = false;
+  group_join_fast_rows_ = 0;
+  group_join_groups_emitted_ = 0;
   compact_merge_width_ = 0;
   folded_rows_ = represented_rows_ = representative_rows_ = 0;
   filtered_input_rows_ = 0;
@@ -5924,6 +6507,13 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   child->surrogate_join_ctx_ = surrogate_join_ctx_;
   child->surrogate_probe_src_ = surrogate_probe_src_;
   child->surrogate_worker_id_ = worker_id;
+  child->group_join_ctx_ = group_join_ctx_;
+  child->group_join_probe_src_ = group_join_probe_src_;
+  child->group_join_build_cols_ = group_join_build_cols_;
+  child->group_join_is_inner_ = group_join_is_inner_;
+  child->group_join_allow_null_pad_ = group_join_allow_null_pad_;
+  child->group_join_worker_id_ = worker_id;
+  child->group_join_is_worker_ = true;
   child->partition_.Attach(partition_budget_);
   child->worker_count_ = worker_count_;
   RETURN_IF_FAIL(child->InitSingleWorker(ctx, per_worker_budget_,
@@ -5964,6 +6554,9 @@ Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
   }
   if (all_combinable_) {
     if (child_batch_) child_batch_->Release();
+    if (group_join_active_) {
+      RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+    }
     if (!group_keys_.empty() && HasPendingGroups()) {
       RETURN_IF_FAIL(EnsurePartitioner(ctx));
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
@@ -6016,6 +6609,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     lamb_agg_jit_attempts_ += workers_[wi]->lamb_agg_jit_attempts_;
     surrogate_fast_rows_ += workers_[wi]->surrogate_fast_rows_;
     surrogate_groups_created_ += workers_[wi]->surrogate_groups_created_;
+    group_join_fast_rows_ += workers_[wi]->group_join_fast_rows_;
     workers_[wi]->ReleaseSurrogateState();
     if (workers_[wi]->partition_.Partitioned()) {
       any_spilled = true;
@@ -7803,6 +8397,18 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   const ScopeExit end_children(
       [&]() noexcept { active_children->EndChunk(ctx); });
   ChildBatch& children = *active_children;
+  if (!group_join_checked_ && group_join_ctx_ != nullptr &&
+      group_join_probe_src_ != nullptr) {
+    RETURN_IF_FAIL(TryActivateGroupJoin(ctx, always_spill));
+  }
+  if (group_join_active_) {
+    bool handled = false;
+    RETURN_IF_FAIL(ConsumeGroupJoinBatch(ctx, input, active_rows, use_selection,
+                                         children, &handled));
+    if (handled) {
+      return Status::kSuccess;
+    }
+  }
   if (compact_active_ && (!surrogate_join_ctx_ || !surrogate_probe_src_ ||
                           (surrogate_checked_ && !surrogate_active_))) {
     bool handled = false;
@@ -8440,6 +9046,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   std::unique_ptr<OocGroupAggSink> adopted_base_worker;
   const ScopeExit destroy_adopted_table([&]() noexcept {
     ReleaseSurrogateState();
+    ReleaseGroupJoinState();
+    if (!group_join_is_worker_ && group_join_ctx_ != nullptr) {
+      group_join_ctx_->ReleaseResidentMemory();
+    }
     if (adopted_base_worker != nullptr) {
       compact_.reset();
       agg_table_.reset();
@@ -8489,6 +9099,37 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         std::move(out_cache));
   };
   if (!combined_) RETURN_IF_FAIL(Combine(ctx));
+  if (workers_.empty() && group_join_active_) {
+    if (!topk_hint_.has_value() && !partition_.Partitioned()) {
+      return FinalizeGroupJoin(ctx);
+    }
+    RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
+  }
+  if (!workers_.empty()) {
+    bool any_gj = false;
+    bool all_non_empty_gj = true;
+    for (const auto& w : workers_) {
+      if (w == nullptr) continue;
+      if (w->group_join_active_) {
+        any_gj = true;
+      } else if (w->partition_.Partitioned() || w->HasPendingGroups()) {
+        all_non_empty_gj = false;
+      }
+      if (w->partition_.Partitioned()) {
+        all_non_empty_gj = false;
+      }
+    }
+    if (any_gj) {
+      if (all_non_empty_gj && !topk_hint_.has_value()) {
+        return FinalizeGroupJoin(ctx);
+      }
+      for (auto& w : workers_) {
+        if (w != nullptr && w->group_join_active_) {
+          RETURN_IF_FAIL(w->DemoteGroupJoinToAggTable());
+        }
+      }
+    }
+  }
   if (!workers_.empty()) {
     bool partition_merge = false;
     std::vector<size_t> active_indices;
@@ -10063,6 +10704,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     if (surrogate_fast_rows_ > 0)
       out << " [surrogate_dim_rows=" << surrogate_fast_rows_
           << " surrogate_dim_groups=" << surrogate_groups_created_ << "]";
+    if (group_join_fast_rows_ > 0)
+      out << " [group_join_rows=" << group_join_fast_rows_
+          << " group_join_groups=" << group_join_groups_emitted_ << "]";
     if (child_stages_ && child_stages_->dag)
       out << " [lamb_agg_dag_defs="
           << child_stages_->dag->stage.program.code.size() << "]";

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
@@ -3290,6 +3291,425 @@ TEST(PipelineP3aTest,
   }
 
   ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest,
+     K11GroupJoinFuseCoversInnerOuterPermCollationFallbackParallelHaving) {
+  auto make_rows_src = [](std::vector<Row> rows, Schema sc) {
+    struct VecSrc final : PipelineSource {
+      VecSrc(std::vector<Row> r, Schema s)
+          : rows_(std::move(r)), schema_(std::move(s)) {}
+      Status Open(PipelineContext*) override {
+        idx_ = 0;
+        return Status::kSuccess;
+      }
+      StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
+                               size_t max_rows) override {
+        if (idx_ >= rows_.size()) return false;
+        out->Reset();
+        const size_t take = std::min(max_rows, rows_.size() - idx_);
+        for (size_t i = 0; i < take; ++i) {
+          out->Append(rows_[idx_++]);
+        }
+        return true;
+      }
+      [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+        return true;
+      }
+      Status OpenParallel(PipelineContext*, size_t wc) override {
+        wc_ = std::max<size_t>(1, wc);
+        next_.assign(wc_, 0);
+        for (size_t w = 0; w < wc_; ++w) next_[w] = w;
+        return Status::kSuccess;
+      }
+      StatusOr<bool> NextBatchParallel(PipelineContext*, size_t wid,
+                                       DataChunk* out,
+                                       size_t max_rows) override {
+        if (wid >= next_.size() || next_[wid] >= rows_.size()) return false;
+        out->Reset();
+        size_t emitted = 0;
+        while (emitted < max_rows && next_[wid] < rows_.size()) {
+          out->Append(rows_[next_[wid]]);
+          next_[wid] += wc_;
+          ++emitted;
+        }
+        return emitted > 0;
+      }
+      [[nodiscard]] std::string Describe() const override { return "VecSrc"; }
+      std::vector<Row> rows_;
+      Schema schema_;
+      size_t idx_{0};
+      size_t wc_{1};
+      std::vector<size_t> next_;
+    };
+    return std::make_shared<VecSrc>(std::move(rows), std::move(sc));
+  };
+
+  auto run_case =
+      [&](JoinKind kind, bool build_left, const Schema& left_sc,
+          const Schema& right_sc, const std::vector<slot_t>& lcols,
+          const std::vector<slot_t>& rcols, const std::vector<Row>& left_rows,
+          const std::vector<Row>& right_rows,
+          const std::vector<Expression>& group_keys,
+          const std::vector<slot_t>& build_key_cols,
+          const std::vector<Expression>& aggs, const Schema& agg_sc,
+          size_t workers, size_t grant_limit, const Expression& having,
+          const Expression& input_filter, uint64_t* fast_rows,
+          size_t* groups_emitted) -> std::vector<Row> {
+    std::vector<Row> result;
+    QueryMemoryCoordinator coord(nullptr);
+    auto grant_or = coord.AcquireGrant(grant_limit,
+                                       std::min(grant_limit, size_t{64} << 10));
+    EXPECT_TRUE(grant_or.HasValue());
+    PipelineContext ctx(nullptr, std::move(grant_or.Value()), workers);
+    {
+      OocHashJoinSpec spec;
+      spec.left_cols = lcols;
+      spec.right_cols = rcols;
+      spec.left_schema = left_sc;
+      spec.right_schema = right_sc;
+      spec.kind = kind;
+      spec.build_left = build_left;
+      auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+      const Schema& build_sc = build_left ? left_sc : right_sc;
+      const auto& build_rows = build_left ? left_rows : right_rows;
+      const Schema& probe_sc = build_left ? right_sc : left_sc;
+      const auto& probe_rows = build_left ? right_rows : left_rows;
+      {
+        OocHashBuildSink build(jc);
+        EXPECT_SUCCESS(build.Init(&ctx, 1));
+        DataChunk bchunk(build_sc, std::max<size_t>(1, build_rows.size()));
+        for (const Row& r : build_rows) bchunk.Append(r);
+        if (!build_rows.empty()) {
+          EXPECT_SUCCESS(build.Consume(&ctx, 0, bchunk));
+        }
+        EXPECT_SUCCESS(build.Combine(&ctx));
+        EXPECT_TRUE(build.Finalize(&ctx).HasValue());
+      }
+      auto psrc = make_rows_src(probe_rows, probe_sc);
+      auto probe = std::make_shared<OocAdaptiveHashProbeSource>(
+          jc, psrc, std::vector<std::shared_ptr<PipelineOperator>>{},
+          "K11Probe");
+      probe->EnableBuildRowIdEmission(true);
+      std::vector<Column> joined_cols;
+      for (size_t i = 0; i < left_sc.ColumnCount(); ++i)
+        joined_cols.push_back(left_sc.GetColumn(i));
+      for (size_t i = 0; i < right_sc.ColumnCount(); ++i)
+        joined_cols.push_back(right_sc.GetColumn(i));
+      const Schema joined_sc("j", joined_cols);
+      const bool allow_null_pad =
+          kind == JoinKind::kFullOuter ||
+          (kind == JoinKind::kLeftOuter && !build_left) ||
+          (kind == JoinKind::kRightOuter && build_left);
+      OocGroupAggSink agg(joined_sc, group_keys, aggs, agg_sc, "K11Agg");
+      if (having) agg.SetHavingPredicate(having);
+      if (input_filter) agg.SetInputFilter(input_filter);
+      agg.SetGroupJoinSource(jc, probe, build_key_cols,
+                             kind == JoinKind::kInner, allow_null_pad);
+      EXPECT_SUCCESS(agg.Init(&ctx, workers));
+      if (workers > 1) {
+        EXPECT_SUCCESS(probe->OpenParallel(&ctx, workers));
+        const Status pst = RunParallelTasks(workers, [&](size_t wid) {
+          DataChunk batch(joined_sc, 64);
+          while (true) {
+            auto has = probe->NextBatchParallel(&ctx, wid, &batch, 64);
+            EXPECT_TRUE(has.HasValue());
+            if (!has.HasValue() || !has.Value()) break;
+            EXPECT_SUCCESS(agg.Consume(&ctx, wid, batch));
+            batch.Reset();
+          }
+        });
+        EXPECT_SUCCESS(pst);
+      } else {
+        EXPECT_SUCCESS(probe->Open(&ctx));
+        DataChunk batch(joined_sc, 64);
+        while (true) {
+          auto has = probe->NextBatch(&ctx, &batch, 64);
+          EXPECT_TRUE(has.HasValue());
+          if (!has.HasValue() || !has.Value()) break;
+          EXPECT_SUCCESS(agg.Consume(&ctx, 0, batch));
+          batch.Reset();
+        }
+      }
+      EXPECT_SUCCESS(agg.Combine(&ctx));
+      auto out_or = agg.Finalize(&ctx);
+      EXPECT_TRUE(out_or.HasValue());
+      if (fast_rows) *fast_rows = agg.GroupJoinFastRows();
+      if (groups_emitted) *groups_emitted = agg.GroupJoinGroupsEmitted();
+      auto out_src = out_or.MoveValue();
+      EXPECT_SUCCESS(out_src->Open(&ctx));
+      DataChunk obatch(agg_sc, 64);
+      while (true) {
+        auto has = out_src->NextBatch(&ctx, &obatch, 64);
+        EXPECT_TRUE(has.HasValue());
+        if (!has.HasValue() || !has.Value()) break;
+        for (size_t r = 0; r < obatch.Size(); ++r) {
+          result.push_back(obatch.RowAt(r));
+        }
+        obatch.Reset();
+      }
+      probe.reset();
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    return result;
+  };
+
+  const Schema dim_sc("d", {Column("id", ValueType::kInt64)});
+  const Schema fact_sc(
+      "f", {Column("did", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema agg_sc(
+      "a",
+      {Column("id", ValueType::kInt64), Column("cnt_star", ValueType::kInt64),
+       Column("cnt_v", ValueType::kInt64), Column("sum_v", ValueType::kInt64)});
+  const std::vector<Expression> agg_exprs{
+      AggregateExpressionExp(AggregationType::kCount, nullptr),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("v")),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))};
+  const std::vector<Row> dim_rows{Row({Value(int64_t{1})}),
+                                  Row({Value(int64_t{2})}),
+                                  Row({Value(int64_t{3})})};
+  const std::vector<Row> fact_rows{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                                   Row({Value(int64_t{1}), Value(int64_t{20})}),
+                                   Row({Value(int64_t{2}), Value(int64_t{5})})};
+
+  // 1. INNER join: unmatched build row 3 excluded.
+  {
+    uint64_t fast = 0;
+    size_t emitted = 0;
+    auto out =
+        run_case(JoinKind::kInner, true, dim_sc, fact_sc, {0}, {0}, dim_rows,
+                 fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
+                 size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+    EXPECT_EQ(fast, 3U);
+    EXPECT_EQ(emitted, 2U);
+    std::ranges::sort(out, [](const Row& a, const Row& b) {
+      return a[0].value.int_value < b[0].value.int_value;
+    });
+    ASSERT_EQ(out.size(), 2U);
+    EXPECT_EQ(out[0], Row({Value(int64_t{1}), Value(int64_t{2}),
+                           Value(int64_t{2}), Value(int64_t{30})}));
+    EXPECT_EQ(out[1], Row({Value(int64_t{2}), Value(int64_t{1}),
+                           Value(int64_t{1}), Value(int64_t{5})}));
+  }
+
+  // 2. Build-preserved LEFT OUTER: unmatched build row 3 emits COUNT(*)=1,
+  //    COUNT(v)=0, SUM(v)=NULL.
+  {
+    uint64_t fast = 0;
+    size_t emitted = 0;
+    auto out =
+        run_case(JoinKind::kLeftOuter, true, dim_sc, fact_sc, {0}, {0},
+                 dim_rows, fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs,
+                 agg_sc, 1, size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+    EXPECT_EQ(fast, 4U);
+    EXPECT_EQ(emitted, 3U);
+    std::ranges::sort(out, [](const Row& a, const Row& b) {
+      return a[0].value.int_value < b[0].value.int_value;
+    });
+    ASSERT_EQ(out.size(), 3U);
+    EXPECT_EQ(out[2], Row({Value(int64_t{3}), Value(int64_t{1}),
+                           Value(int64_t{0}), Value()}));
+  }
+
+  // 3. Key permutation (k2, k1) over (k1, k2) + per-column collation
+  //    (und:ci vs binary).
+  {
+    Column ci_col("k1", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema cd_sc("cd", {ci_col, Column("k2", ValueType::kVarChar)});
+    Column pci_col("p1", ValueType::kVarChar);
+    pci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema cf_sc("cf", {pci_col, Column("p2", ValueType::kVarChar),
+                              Column("v", ValueType::kInt64)});
+    const Schema ca_sc("ca", {Column("k2", ValueType::kVarChar),
+                              Column("k1", ValueType::kVarChar),
+                              Column("s", ValueType::kInt64)});
+    auto ci_val = [](const char* s) {
+      Value v(s);
+      v.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+      return v;
+    };
+    uint64_t fast = 0;
+    size_t emitted = 0;
+    auto out = run_case(
+        JoinKind::kInner, true, cd_sc, cf_sc, {0, 1}, {0, 1},
+        {Row({ci_val("East"), Value("Ab")}),
+         Row({ci_val("East"), Value("ab")})},
+        {Row({ci_val("east"), Value("Ab"), Value(int64_t{10})}),
+         Row({ci_val("EAST"), Value("Ab"), Value(int64_t{20})}),
+         Row({ci_val("east"), Value("ab"), Value(int64_t{30})})},
+        {ColumnValueExp("k2"), ColumnValueExp("k1")}, {1, 0},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        ca_sc, 1, size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+    std::ranges::sort(out, [](const Row& a, const Row& b) {
+      return a[0].value.varchar_value < b[0].value.varchar_value;
+    });
+    ASSERT_EQ(out.size(), 2U);
+    EXPECT_EQ(out[0][0], Value("Ab"));
+    EXPECT_EQ(out[0][1].value.varchar_value, "East");
+    EXPECT_EQ(out[0][2], Value(int64_t{30}));
+    EXPECT_EQ(out[1][0], Value("ab"));
+    EXPECT_EQ(out[1][1].value.varchar_value, "East");
+    EXPECT_EQ(out[1][2], Value(int64_t{30}));
+    EXPECT_EQ(fast, 3U);
+    EXPECT_EQ(emitted, 2U);
+  }
+  {
+    const Schema cd_sc("cd", {Column("k1", ValueType::kInt64),
+                              Column("k2", ValueType::kVarChar)});
+    const Schema cf_sc("cf", {Column("p1", ValueType::kInt64),
+                              Column("p2", ValueType::kVarChar),
+                              Column("v", ValueType::kInt64)});
+    const Schema ca_sc("ca", {Column("k2", ValueType::kVarChar),
+                              Column("k1", ValueType::kInt64),
+                              Column("s", ValueType::kInt64)});
+    uint64_t fast = 0;
+    size_t emitted = 0;
+    auto out = run_case(
+        JoinKind::kInner, true, cd_sc, cf_sc, {0, 1}, {0, 1},
+        {Row({Value(int64_t{1}), Value("Ab")}),
+         Row({Value(int64_t{1}), Value("ab")})},
+        {Row({Value(int64_t{1}), Value("Ab"), Value(int64_t{10})}),
+         Row({Value(int64_t{1}), Value("Ab"), Value(int64_t{20})}),
+         Row({Value(int64_t{1}), Value("ab"), Value(int64_t{30})})},
+        {ColumnValueExp("k2"), ColumnValueExp("k1")}, {1, 0},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        ca_sc, 1, size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+    EXPECT_EQ(fast, 3U);
+    EXPECT_EQ(emitted, 2U);
+    std::ranges::sort(out, [](const Row& a, const Row& b) {
+      return a[0].value.varchar_value < b[0].value.varchar_value;
+    });
+    ASSERT_EQ(out.size(), 2U);
+    EXPECT_EQ(out[0][0], Value("Ab"));
+    EXPECT_EQ(out[0][1], Value(int64_t{1}));
+    EXPECT_EQ(out[0][2], Value(int64_t{30}));
+    EXPECT_EQ(out[1][0], Value("ab"));
+    EXPECT_EQ(out[1][1], Value(int64_t{1}));
+    EXPECT_EQ(out[1][2], Value(int64_t{30}));
+  }
+
+  // 4. Non-unique build key falls back cleanly.
+  {
+    uint64_t fast = 0;
+    auto out = run_case(JoinKind::kInner, true, dim_sc, fact_sc, {0}, {0},
+                        {Row({Value(int64_t{1})}), Row({Value(int64_t{1})})},
+                        {Row({Value(int64_t{1}), Value(int64_t{7})})},
+                        {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
+                        size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+    EXPECT_EQ(fast, 0U);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0][1], Value(int64_t{2}));
+    EXPECT_EQ(out[0][3], Value(int64_t{14}));
+  }
+
+  // 5. Tight grant forces clean fallback with zero leaks.
+  {
+    uint64_t fast = 0;
+    std::vector<Row> many_dim;
+    for (int64_t i = 0; i < 512; ++i) many_dim.push_back(Row({Value(i)}));
+    auto out =
+        run_case(JoinKind::kInner, true, dim_sc, fact_sc, {0}, {0}, many_dim,
+                 fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
+                 size_t{4} << 10, nullptr, nullptr, &fast, nullptr);
+    EXPECT_EQ(fast, 0U);
+    ASSERT_EQ(out.size(), 2U);
+  }
+
+  // 6. Parallel Combine (2 workers).
+  {
+    uint64_t fast = 0;
+    size_t emitted = 0;
+    auto out =
+        run_case(JoinKind::kInner, true, dim_sc, fact_sc, {0}, {0}, dim_rows,
+                 {Row({Value(int64_t{1}), Value(int64_t{10})}),
+                  Row({Value(int64_t{1}), Value(int64_t{20})}),
+                  Row({Value(int64_t{2}), Value(int64_t{5})}),
+                  Row({Value(int64_t{2}), Value(int64_t{15})})},
+                 {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 2,
+                 size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+    EXPECT_EQ(fast, 4U);
+    EXPECT_EQ(emitted, 2U);
+    std::ranges::sort(out, [](const Row& a, const Row& b) {
+      return a[0].value.int_value < b[0].value.int_value;
+    });
+    ASSERT_EQ(out.size(), 2U);
+    EXPECT_EQ(out[0][3], Value(int64_t{30}));
+    EXPECT_EQ(out[1][3], Value(int64_t{20}));
+  }
+
+  // 7. HAVING post-finalize filtering.
+  {
+    uint64_t fast = 0;
+    size_t emitted = 0;
+    const Expression having = BinaryExpressionExp(
+        ColumnValueExp("cnt_star"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{2})));
+    auto out =
+        run_case(JoinKind::kInner, true, dim_sc, fact_sc, {0}, {0}, dim_rows,
+                 fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
+                 size_t{8} << 20, having, nullptr, &fast, &emitted);
+    EXPECT_EQ(fast, 3U);
+    EXPECT_EQ(emitted, 1U);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0][0], Value(int64_t{1}));
+  }
+
+  // 8. Probe-preserved LEFT OUTER (build_left=false): sentinel B stays distinct
+  //    from [0, B), and build_has_null_key fails closed.
+  {
+    uint64_t fast = 0;
+    auto out =
+        run_case(JoinKind::kLeftOuter, false, fact_sc, dim_sc, {0}, {0},
+                 {Row({Value(int64_t{1}), Value(int64_t{10})}),
+                  Row({Value(int64_t{99}), Value(int64_t{100})}),
+                  Row({Value(), Value(int64_t{50})})},
+                 dim_rows, {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
+                 size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+    EXPECT_EQ(fast, 3U);
+    ASSERT_EQ(out.size(), 2U);
+    bool saw_null = false;
+    bool saw_one = false;
+    for (const Row& r : out) {
+      if (r[0].IsNull()) {
+        saw_null = true;
+        EXPECT_EQ(r[1], Value(int64_t{2}));
+        EXPECT_EQ(r[3], Value(int64_t{150}));
+      } else {
+        saw_one = true;
+        EXPECT_EQ(r[0], Value(int64_t{1}));
+        EXPECT_EQ(r[3], Value(int64_t{10}));
+      }
+    }
+    EXPECT_TRUE(saw_null);
+    EXPECT_TRUE(saw_one);
+  }
+  {
+    uint64_t fast = 0;
+    auto out = run_case(JoinKind::kLeftOuter, false, fact_sc, dim_sc, {0}, {0},
+                        {Row({Value(int64_t{99}), Value(int64_t{100})})},
+                        {Row({Value(int64_t{1})}), Row({Value()})},
+                        {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
+                        size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+    EXPECT_EQ(fast, 0U);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_TRUE(out[0][0].IsNull());
+    EXPECT_EQ(out[0][3], Value(int64_t{100}));
+  }
+
+  // 9. input_filter disallows K11 activation.
+  {
+    uint64_t fast = 0;
+    const Expression filt =
+        BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0})));
+    auto out =
+        run_case(JoinKind::kLeftOuter, true, dim_sc, fact_sc, {0}, {0},
+                 dim_rows, fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs,
+                 agg_sc, 1, size_t{8} << 20, nullptr, filt, &fast, nullptr);
+    EXPECT_EQ(fast, 0U);
+    ASSERT_EQ(out.size(), 2U);
+  }
 }
 
 }  // namespace
