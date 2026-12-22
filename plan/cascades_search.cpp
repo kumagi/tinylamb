@@ -471,6 +471,12 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
             ++matched;
           }
           best = std::max(best, matched);
+        } else if (OneOf(ge.operation, LO::kUnionAll, LO::kUnion,
+                         LO::kIntersect, LO::kIntersectAll, LO::kExcept,
+                         LO::kExceptAll)) {
+          // Set-ops can deliver parent ordering via MergeAppend when children
+          // are ordered (e.g. TopN pushed into UNION ALL branches).
+          best = cols.size();
         }
         if (best == cols.size()) {
           break;
@@ -478,6 +484,17 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
       }
     }
     return best;
+  };
+  const auto uniform_dir_prefix = [](const std::vector<bool>& asc,
+                                     size_t max_pfx) {
+    if (max_pfx < 2 || asc.size() < 2) {
+      return max_pfx;
+    }
+    size_t u = 1;
+    while (u < max_pfx && u < asc.size() && asc[u] == asc[0]) {
+      ++u;
+    }
+    return u;
   };
   const auto group_may_deliver_order = [&](GroupId cg, const Col& lead_col) {
     return group_max_order_prefix(cg, {lead_col}) > 0;
@@ -496,7 +513,8 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
   if (is_topn1 && !base[0].ordering.empty() && !base[0].ordering_required) {
     // Always offer unordered input so TopN compares OocTopNSink heap against
     // an ordered child (e.g. IndexScan + Limit), and only spawn the longest
-    // prefix that the child can plausibly deliver without sorting.
+    // deliverable prefix (plus the uniform-direction prefix for mixed ASC/DESC
+    // keys so IncrementalSort can reuse a single-direction index scan).
     PP unord = base[0];
     ClearOrdering(unord);
     add_cand({std::move(unord)});
@@ -508,6 +526,12 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
         TrimOrderProps(part[0], max_pfx);
       }
       add_cand(std::move(part));
+      const size_t upfx = uniform_dir_prefix(base[0].sort_ascending, max_pfx);
+      if (upfx > 0 && upfx < max_pfx) {
+        auto u_part = base;
+        TrimOrderProps(u_part[0], upfx);
+        add_cand(std::move(u_part));
+      }
     }
   } else {
     sets.push_back(base);
@@ -518,6 +542,12 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
         auto part = base;
         TrimOrderProps(part[0], max_pfx);
         add_cand(std::move(part));
+      }
+      const size_t upfx = uniform_dir_prefix(base[0].sort_ascending, max_pfx);
+      if (upfx > 0 && upfx < max_pfx) {
+        auto u_part = base;
+        TrimOrderProps(u_part[0], upfx);
+        add_cand(std::move(u_part));
       }
     }
   }
@@ -554,6 +584,13 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
             TrimOrderProps(ord, max_pfx);
           }
           add_cand({std::move(ord)});
+          const size_t upfx = uniform_dir_prefix(asc, max_pfx);
+          if (upfx > 0 && upfx < max_pfx) {
+            PP uord =
+                make_soft_ord(e.children[0], cols, asc, nf, colls, base[0]);
+            TrimOrderProps(uord, upfx);
+            add_cand({std::move(uord)});
+          }
         }
       } else {
         if (max_pfx == cols.size()) {
