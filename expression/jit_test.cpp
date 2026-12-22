@@ -10265,342 +10265,47 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
   EXPECT_FALSE(JitGroupAggKernel::Compile(std::span(&bad_spec, 1)).has_value());
 }
 
-TEST(JitTest, C2Q6FusedSumDoubleIrAndK5bParity) {
+TEST(JitTest, GroupAggK5bUnalignedBitmapStraddle) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  using enum LambScalar::Kind;
-  using enum BinaryOperation;
   using Agg = JitStageAggKind;
-  using Tier = jit_detail::JitCompileTier;
-  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
-
-  auto serialize_sum = [](const ExactF64Sum& s) {
-    std::string out;
-    s.Append(&out);
-    return out;
-  };
   auto bits = [](double v) { return std::bit_cast<uint64_t>(v); };
-
-  // Q6-shape: shipdate >= d0 AND shipdate < d1 AND discount >= 0.05 AND
-  // discount <= 0.07 AND quantity < 24 -> extendedprice * discount -> SUM.
-  LambScalar q6_filter({{kInput, 0, 0, {}, ValueType::kDate},
-                        {kFrameSlot, 0, 0, {}, ValueType::kDate},
-                        {kBinary, 0, 1, kGreaterThanEquals, ValueType::kInt64},
-                        {kFrameSlot, 1, 0, {}, ValueType::kDate},
-                        {kBinary, 0, 3, kLessThan, ValueType::kInt64},
-                        {kBinary, 2, 4, kAnd, ValueType::kInt64},
-                        {kInput, 1, 0, {}, ValueType::kDouble},
-                        {kFrameSlot, 2, 0, {}, ValueType::kDouble},
-                        {kBinary, 6, 7, kGreaterThanEquals, ValueType::kInt64},
-                        {kFrameSlot, 3, 0, {}, ValueType::kDouble},
-                        {kBinary, 6, 9, kLessThanEquals, ValueType::kInt64},
-                        {kBinary, 8, 10, kAnd, ValueType::kInt64},
-                        {kBinary, 5, 11, kAnd, ValueType::kInt64},
-                        {kInput, 2, 0, {}, ValueType::kDouble},
-                        {kFrameSlot, 4, 0, {}, ValueType::kDouble},
-                        {kBinary, 13, 14, kLessThan, ValueType::kInt64},
-                        {kBinary, 12, 15, kAnd, ValueType::kInt64}});
-  LambScalar q6_expr({{kInput, 0, 0, {}, ValueType::kDouble},
-                      {kInput, 1, 0, {}, ValueType::kDouble},
-                      {kBinary, 0, 1, kMultiply, ValueType::kDouble}});
-  ASSERT_TRUE(q6_filter.Valid());
-  ASSERT_TRUE(q6_expr.Valid());
-
-  {
-    IrDumpCapture dump;
-    const uint64_t a_before =
-        jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA);
-    ASSERT_TRUE(JitInt64Kernels::CompileFusedSumDouble(q6_expr, &q6_filter));
-    EXPECT_EQ(
-        jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA) - a_before, 1U);
-    const auto pres =
-        dump.ReadMatching("tinylamb_fused_sum_double-", ".pre.ll");
-    const auto opts = dump.ReadMatching("tinylamb_fused_sum_double-", ".ll");
-    ASSERT_EQ(pres.size(), 1U);
-    ASSERT_EQ(opts.size(), 1U);
-    ExpectCommonIrInvariants(pres[0], "q6_fused.pre");
-    ExpectCommonIrInvariants(opts[0], "q6_fused.ll");
-    EXPECT_EQ(pres[0].find("!invariant.load"), std::string::npos);
-    EXPECT_EQ(opts[0].find("!invariant.load"), std::string::npos);
-    EXPECT_NE(opts[0].find("@tinylamb_fused_sum_double("), std::string::npos);
-    EXPECT_TRUE(
-        ExtractIrFunction(opts[0], "tinylamb_fused_sum_double_inner").empty());
-    size_t fn_defs = 0;
-    for (size_t p = 0; (p = opts[0].find("\ndefine ", p)) != std::string::npos;
-         ++p) {
-      ++fn_defs;
-    }
-    if (opts[0].starts_with("define ")) ++fn_defs;
-    EXPECT_EQ(fn_defs, 2U)
-        << "expected fused main + outlined _replay_cold function in .ll";
-    const auto main_opt =
-        ExtractIrFunction(opts[0], "tinylamb_fused_sum_double");
-    EXPECT_EQ(main_opt.find("@TinylambExactAddBits("), std::string::npos);
-    EXPECT_FALSE(
-        ExtractIrFunction(opts[0], "tinylamb_fused_sum_double_replay_cold")
-            .empty());
-    EXPECT_TRUE(HasFixedVectorType(opts[0]));
-    EXPECT_NE(pres[0].find("llvm.loop.vectorize.enable"), std::string::npos);
-    EXPECT_NE(pres[0].find("i1 false"), std::string::npos);
-    EXPECT_NE(pres[0].find("@TinylambExactAddWindow3("), std::string::npos);
-    for (const auto& blk : ParseIrBlocks(pres[0])) {
-      if (blk.label.starts_with("simd.prj") || blk.label.starts_with("l10.b")) {
-        EXPECT_EQ(blk.body.find("@TinylambExactAddBits("), std::string::npos)
-            << blk.label << "\n"
-            << blk.body;
-      }
-      if (blk.label.starts_with("simd.flt") ||
-          blk.label.starts_with("simd.prj") || blk.label.starts_with("l10.b")) {
-        EXPECT_EQ(std::find(blk.succs.begin(), blk.succs.end(), "overflow"),
-                  blk.succs.end())
-            << blk.label << "\n"
-            << blk.body;
-      }
-    }
-    const auto loop_stats = AnalyzeNaturalLoops(opts[0]);
-    EXPECT_GE(loop_stats.loop_count, 1U);
-  }
-
-  auto fused = JitInt64Kernels::CompileFusedSumDouble(q6_expr, &q6_filter);
-  ASSERT_TRUE(fused);
-  const LambScalar plain_dbl({{kInput, 0, 0, {}, ValueType::kDouble}});
-  auto fused_plain = JitInt64Kernels::CompileFusedSumDouble(plain_dbl, nullptr);
-  ASSERT_TRUE(fused_plain);
   const std::vector<JitGroupAggSpec> sum_d_spec = {
       {.kind = Agg::kSumDouble, .nullable = true, .lazy_exact_f64 = false}};
   auto ga_sum_d = JitGroupAggKernel::Compile(sum_d_spec);
   ASSERT_TRUE(ga_sum_d);
 
-  // Q6 bit-exact parity across lengths and NULL patterns (including Tier D).
-  std::optional<JitInt64Kernels> fused_d;
-  {
-    const ScopedTier force_d(Tier::kTierD);
-    fused_d = JitInt64Kernels::CompileFusedSumDouble(q6_expr, &q6_filter);
-    ASSERT_TRUE(fused_d);
+  std::vector<double> vals(130);
+  std::vector<uint64_t> nulls((vals.size() + 63U) / 64U, 0);
+  for (size_t i = 0; i < vals.size(); ++i) {
+    vals[i] = static_cast<double>(i + 1) * 0.5;
+    if (i == 63 || i == 64 || i == 127 || i == 128)
+      nulls[i / 64U] |= uint64_t{1} << (i % 64U);
   }
-  const int64_t flits[] = {1000, 1365, std::bit_cast<int64_t>(0.05),
-                           std::bit_cast<int64_t>(0.07),
-                           std::bit_cast<int64_t>(24.0)};
-  for (size_t n : {size_t{0}, size_t{1}, size_t{63}, size_t{64}, size_t{65},
-                   size_t{1023}, size_t{1024}, size_t{1025}, size_t{2050}}) {
-    const size_t cap = std::max<size_t>(n, 1);
-    std::vector<int64_t> dates(cap);
-    std::vector<double> disc(cap), qty(cap), price(cap);
-    std::vector<uint64_t> n_date((cap + 63U) / 64U, 0);
-    std::vector<uint64_t> n_price((cap + 63U) / 64U, 0);
-    ExactF64Sum ref;
-    uint64_t ref_matched = 0;
-    for (size_t i = 0; i < n; ++i) {
-      dates[i] = 950 + static_cast<int64_t>(i % 500U);
-      disc[i] = 0.04 + 0.01 * static_cast<double>(i % 5U);
-      qty[i] = 10.0 + static_cast<double>(i % 20U);
-      price[i] = 100.0 + static_cast<double>((i * 7U) % 97U) * 0.25;
-      if (i % 13U == 0) n_date[i / 64U] |= uint64_t{1} << (i % 64U);
-      if (i % 17U == 0) n_price[i / 64U] |= uint64_t{1} << (i % 64U);
-      const bool d_null = (i % 13U == 0);
-      const bool p_null = (i % 17U == 0);
-      if (!d_null && dates[i] >= 1000 && dates[i] < 1365 && disc[i] >= 0.05 &&
-          disc[i] <= 0.07 && qty[i] < 24.0) {
-        ++ref_matched;
-        if (!p_null) ref.Add(price[i] * disc[i]);
-      }
-    }
-    const LambScalar::Input fins[] = {
-        {dates.data(), n_date.data()},
-        {disc.data(), nullptr},
-        {qty.data(), nullptr},
-    };
-    const LambScalar::Input eins[] = {
-        {price.data(), n_price.data()},
-        {disc.data(), nullptr},
-    };
-    ExactF64Sum got_a, got_d;
-
-    const uint64_t ma =
-        fused->RunFusedSumDouble(eins, nullptr, n, &got_a, fins, flits);
-    const uint64_t md =
-        fused_d->RunFusedSumDouble(eins, nullptr, n, &got_d, fins, flits);
-
-    EXPECT_EQ(ma, ref_matched) << "n=" << n;
-    EXPECT_EQ(md, ref_matched) << "n=" << n;
-    EXPECT_EQ(bits(got_a.Round()), bits(ref.Round())) << "n=" << n;
-    EXPECT_EQ(bits(got_d.Round()), bits(ref.Round())) << "n=" << n;
-    EXPECT_EQ(got_a.InfiniteInput(), ref.InfiniteInput()) << "n=" << n;
-    EXPECT_EQ(bits(got_a.RoundWith(1e-20)), bits(ref.RoundWith(1e-20)))
-        << "n=" << n;
+  const size_t off = 63;
+  const size_t cnt = 67;
+  ExactF64Sum ref, got_s, got_g;
+  for (size_t i = 0; i < cnt; ++i) {
+    const size_t row = off + i;
+    if ((nulls[row / 64U] & (uint64_t{1} << (row % 64U))) == 0)
+      ref.Add(vals[row]);
   }
+  std::vector<uint32_t> gids(cnt, 0);
+  const int64_t* cv[] = {reinterpret_cast<const int64_t*>(vals.data())};
+  const uint64_t* cn[] = {nulls.data()};
+  AggStateBuf s_buf(ga_sum_d->Layout(), 1);
+  AggStateBuf g_buf(ga_sum_d->Layout(), 1);
+  s_buf.SetExact(0, 0, &got_s);
+  g_buf.SetExact(0, 0, &got_g);
 
-  // Edge values: window boundaries (2^-30, 2^34), dynamic w0=20/40, clamped
-  // w0=0/99, all -0.0, mixed ±0.0, exact cancellation, NaN, ±Inf, subnormals,
-  // and oow replay (verifying 0 double-add).
-  const std::vector<std::vector<double>> edge_seqs = {
-      {-0.0, -0.0, -0.0},
-      {-0.0, +0.0, -0.0},
-      {1.0, -1.0, -0.0},
-      {std::ldexp(1.0, -30), std::ldexp(1.0, 34), 1.5, -1.5},
-      {std::ldexp(1.0, -31), std::ldexp(1.0, 35), 2.0, 1.0},
-      {std::numeric_limits<double>::denorm_min(), 1.0,
-       -std::numeric_limits<double>::denorm_min()},
-      {std::numeric_limits<double>::infinity(), 1.0, -2.0},
-      {-std::numeric_limits<double>::infinity(), 1.0},
-      {std::numeric_limits<double>::quiet_NaN(), 1.0, 2.0},
-  };
-  for (const auto& seq : edge_seqs) {
-    for (int32_t w0 : {0, 20, 31, 40, 99}) {
-      ExactF64Sum ref, got_f, got_ga;
-      for (double v : seq) ref.Add(v);
-      const LambScalar::Input in{seq.data(), nullptr};
-      const int64_t* cv[] = {reinterpret_cast<const int64_t*>(seq.data())};
-      const uint64_t no_null = 0;
-      const uint64_t* cn[] = {&no_null};
-      AggStateBuf state(ga_sum_d->Layout(), 1);
-      state.SetExact(0, 0, &got_ga);
+  ASSERT_EQ(ga_sum_d->Execute(nullptr, cnt, cv, cn, s_buf.data(), nullptr, off),
+            cnt);
+  ASSERT_EQ(
+      ga_sum_d->Execute(gids.data(), cnt, cv, cn, g_buf.data(), nullptr, off),
+      cnt);
 
-      ASSERT_EQ(fused_plain->RunFusedSumDouble(&in, nullptr, seq.size(), &got_f,
-                                               nullptr, nullptr, w0),
-                seq.size());
-      ASSERT_EQ(ga_sum_d->Execute(nullptr, seq.size(), cv, cn, state.data()),
-                seq.size());
-
-      EXPECT_EQ(bits(got_f.Round()), bits(ref.Round())) << "w0=" << w0;
-      EXPECT_EQ(bits(got_ga.Round()), bits(ref.Round())) << "w0=" << w0;
-      EXPECT_EQ(got_f.InfiniteInput(), ref.InfiniteInput()) << "w0=" << w0;
-      EXPECT_EQ(got_ga.InfiniteInput(), ref.InfiniteInput()) << "w0=" << w0;
-      EXPECT_EQ(bits(got_f.RoundWith(1e-20)), bits(ref.RoundWith(1e-20)))
-          << "w0=" << w0;
-      EXPECT_EQ(bits(got_ga.RoundWith(1e-20)), bits(ref.RoundWith(1e-20)))
-          << "w0=" << w0;
-    }
-  }
-
-  // Unaligned offset = 63 bitmap straddle in JitGroupAggKernel K5b path.
-  {
-    std::vector<double> vals(130);
-    std::vector<uint64_t> nulls((vals.size() + 63U) / 64U, 0);
-    for (size_t i = 0; i < vals.size(); ++i) {
-      vals[i] = static_cast<double>(i + 1) * 0.5;
-      if (i == 63 || i == 64 || i == 127 || i == 128)
-        nulls[i / 64U] |= uint64_t{1} << (i % 64U);
-    }
-    const size_t off = 63;
-    const size_t cnt = 67;
-    ExactF64Sum ref, got_s, got_g;
-    for (size_t i = 0; i < cnt; ++i) {
-      const size_t row = off + i;
-      if ((nulls[row / 64U] & (uint64_t{1} << (row % 64U))) == 0)
-        ref.Add(vals[row]);
-    }
-    std::vector<uint32_t> gids(cnt, 0);
-    const int64_t* cv[] = {reinterpret_cast<const int64_t*>(vals.data())};
-    const uint64_t* cn[] = {nulls.data()};
-    AggStateBuf s_buf(ga_sum_d->Layout(), 1);
-    AggStateBuf g_buf(ga_sum_d->Layout(), 1);
-    s_buf.SetExact(0, 0, &got_s);
-    g_buf.SetExact(0, 0, &got_g);
-
-    ASSERT_EQ(
-        ga_sum_d->Execute(nullptr, cnt, cv, cn, s_buf.data(), nullptr, off),
-        cnt);
-    ASSERT_EQ(
-        ga_sum_d->Execute(gids.data(), cnt, cv, cn, g_buf.data(), nullptr, off),
-        cnt);
-
-    EXPECT_EQ(s_buf.Count(0, 0), g_buf.Count(0, 0));
-    EXPECT_EQ(bits(got_s.Round()), bits(ref.Round()));
-    EXPECT_EQ(bits(got_g.Round()), bits(ref.Round()));
-  }
-
-  // SQL error atomicity: failing expression leaves `*dst` intact, and an error
-  // on a rejected filter row is suppressed.
-  {
-    const LambScalar err_expr({{kInput, 0, 0, {}, ValueType::kDouble},
-                               {kInput, 1, 0, {}, ValueType::kDouble},
-                               {kBinary, 0, 1, kDivide, ValueType::kDouble}});
-    const LambScalar err_flt({{kInput, 0, 0, {}, ValueType::kInt64},
-                              {kImm, 0, 0, {}, ValueType::kInt64},
-                              {kBinary, 0, 1, kGreaterThan, ValueType::kInt64}},
-                             {}, {}, {}, {0});
-    ASSERT_TRUE(err_expr.Valid());
-    ASSERT_TRUE(err_flt.Valid());
-    auto ek = JitInt64Kernels::CompileFusedSumDouble(err_expr, &err_flt);
-    ASSERT_TRUE(ek);
-    const int64_t keep_flags[] = {0, 1, 1};
-    const double num[] = {1.0, 4.0, 6.0};
-    const double den[] = {0.0, 2.0, 3.0};
-    const LambScalar::Input fin{keep_flags, nullptr};
-    const LambScalar::Input eins[] = {{num, nullptr}, {den, nullptr}};
-    ExactF64Sum dst;
-    dst.Add(10.0);
-    const std::string before = serialize_sum(dst);
-
-    ASSERT_EQ(ek->RunFusedSumDouble(eins, nullptr, 3, &dst, &fin, nullptr), 2U);
-    EXPECT_EQ(bits(dst.Round()), bits(14.0));
-
-    const double bad_den[] = {0.0, 2.0, 0.0};
-    const LambScalar::Input bad_eins[] = {{num, nullptr}, {bad_den, nullptr}};
-    const std::string before_err = serialize_sum(dst);
-    EXPECT_EQ(ek->RunFusedSumDouble(bad_eins, nullptr, 3, &dst, &fin, nullptr),
-              UINT64_MAX);
-    EXPECT_EQ(serialize_sum(dst), before_err);
-    EXPECT_NE(before, before_err);
-  }
-
-  // Wide OOM under tight QueryMemoryGrant leaves `*dst` intact on both tile 0
-  // and tile 1.
-  {
-    auto& budget = ProcessMemoryBudget::Global();
-    QueryMemoryCoordinator coordinator(&budget);
-    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
-                          coordinator.AcquireGrant(1U << 20));
-    ASSERT_FALSE(grant.Unlimited());
-    OocQueryMetrics metrics;
-    OocQueryScope scope(&metrics, &grant);
-    QueryMemoryGrant::LocalBatchCache blocker(&grant, 0);
-
-    const std::vector<double> two_tiles(1100, 1.5);
-    const LambScalar::Input in{two_tiles.data(), nullptr};
-    const double seed = std::numeric_limits<double>::denorm_min();
-    for (size_t tile_case : {size_t{0}, size_t{1}}) {
-      ExactF64Sum dst;
-      for (int i = 0; i < 1023; ++i) dst.Add(seed);
-      const std::string before = serialize_sum(dst);
-      std::vector<double> buf = two_tiles;
-      if (tile_case == 1) {
-        // Tile 0 holds 1024 zeros (no Wide allocation); tile 1 triggers Wide.
-        std::fill(buf.begin(), buf.begin() + 1024, 0.0);
-      }
-      const LambScalar::Input t_in{buf.data(), nullptr};
-      ASSERT_TRUE(blocker.Reserve(grant.GrantedBytes()));
-
-      const uint64_t res = fused_plain->RunFusedSumDouble(
-          &t_in, nullptr, buf.size(), &dst, nullptr, nullptr, 31);
-
-      EXPECT_EQ(res, UINT64_MAX) << "tile_case=" << tile_case;
-      EXPECT_EQ(serialize_sum(dst), before) << "tile_case=" << tile_case;
-      blocker.ReleaseAll();
-    }
-    ExactF64Sum ok_dst;
-    EXPECT_EQ(fused_plain->RunFusedSumDouble(&in, nullptr, two_tiles.size(),
-                                             &ok_dst, nullptr, nullptr),
-              two_tiles.size());
-    EXPECT_EQ(bits(ok_dst.Round()), bits(two_tiles.size() * 1.5));
-
-    // Wide OOM during dst->Merge(local) must leave dst value and flags intact
-    // (local holds inline 1e100 + kNan with zero Wide allocation).
-    ExactF64Sum merge_dst;
-    merge_dst.Add(1.0);
-    const std::string before_merge = serialize_sum(merge_dst);
-    const std::array<double, 2> far_nan{
-        1e100, std::numeric_limits<double>::quiet_NaN()};
-    const LambScalar::Input far_in{far_nan.data(), nullptr};
-    ASSERT_TRUE(blocker.Reserve(grant.GrantedBytes()));
-
-    EXPECT_EQ(fused_plain->RunFusedSumDouble(&far_in, nullptr, far_nan.size(),
-                                             &merge_dst, nullptr, nullptr, 31),
-              UINT64_MAX);
-    EXPECT_EQ(bits(merge_dst.Round()), bits(1.0));
-    EXPECT_EQ(serialize_sum(merge_dst), before_merge);
-    blocker.ReleaseAll();
-  }
+  EXPECT_EQ(s_buf.Count(0, 0), g_buf.Count(0, 0));
+  EXPECT_EQ(bits(got_s.Round()), bits(ref.Round()));
+  EXPECT_EQ(bits(got_g.Round()), bits(ref.Round()));
 }
 
 TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
@@ -12625,38 +12330,6 @@ TEST(JitTest, C9ZeroNullRmwAndBmScanAndL17SingleK5bReduce) {
       EXPECT_EQ(out_sel[i], pv[i] + 551);
     }
   }
-
-  // L17: unfiltered fused_sum_double reduces the 3 K5b limbs once per tile.
-  const LambScalar dbl_expr(
-      {{kInput, 0, 0, {}, ValueType::kDouble},
-       {kImm, 0, 0, {}, ValueType::kDouble},
-       {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kDouble}},
-      {}, {}, {}, {std::bit_cast<int64_t>(0.25)});
-  auto fs = JitInt64Kernels::CompileFusedSumDouble(dbl_expr);
-  ASSERT_TRUE(fs);
-  const auto fs_pre =
-      dump.ReadMatching("tinylamb_fused_sum_double-", ".pre.ll");
-  ASSERT_EQ(fs_pre.size(), 1U);
-  size_t add_reduces = 0;
-  for (size_t pos = fs_pre[0].find("call i64 @llvm.vector.reduce.add.");
-       pos != std::string::npos;
-       pos = fs_pre[0].find("call i64 @llvm.vector.reduce.add.", pos + 1)) {
-    ++add_reduces;
-  }
-  EXPECT_EQ(add_reduces, 3U);
-
-  constexpr size_t kF = 1093;
-  std::vector<double> dv(kF);
-  ExactF64Sum ref, got;
-  for (size_t i = 0; i < kF; ++i) {
-    dv[i] = (i % 7 == 0) ? -0.25 : (static_cast<double>(i % 97) * 0.1);
-    ref.Add(dv[i] + 0.25);
-  }
-  const LambScalar::Input din{reinterpret_cast<const int64_t*>(dv.data()),
-                              nullptr};
-  ASSERT_EQ(fs->RunFusedSumDouble(&din, nullptr, kF, &got), kF);
-  EXPECT_EQ(std::bit_cast<uint64_t>(got.Round()),
-            std::bit_cast<uint64_t>(ref.Round()));
 }
 
 TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
@@ -13164,11 +12837,6 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
   const LambScalar stage(
       {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
       {}, {44556677});
-  const LambScalar dbl_expr(
-      {{kInput, 0, 0, {}, ValueType::kDouble},
-       {kImm, 0, 0, {}, ValueType::kDouble},
-       {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kDouble}},
-      {}, {}, {}, {std::bit_cast<int64_t>(1.5)});
   const JitGroupAggSpec ga_specs[] = {
       {.kind = JitStageAggKind::kCountStar},
       {.kind = JitStageAggKind::kMaxInt64,
@@ -13181,11 +12849,9 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
   const std::vector<JitGroupAggSpec> too_many(
       33, JitGroupAggSpec{.kind = JitStageAggKind::kCountStar});
 
-  EXPECT_FALSE(JitInt64Kernels::LookupFusedSumDouble(stage).has_value());
   EXPECT_FALSE(JitGroupAggKernel::Lookup({}).has_value());
   EXPECT_FALSE(JitGroupAggKernel::Lookup(too_many).has_value());
   if (!JitInt64Kernels::Available()) {
-    EXPECT_FALSE(JitInt64Kernels::LookupFusedSumDouble(dbl_expr).has_value());
     EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
     return;
   }
@@ -13194,33 +12860,25 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
   const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
 
   EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
-  EXPECT_FALSE(JitInt64Kernels::LookupFusedSumDouble(dbl_expr).has_value());
   EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0);
 
   auto s_cold = JitInt64Kernels::CompileStage(stage);
-  auto f_cold = JitInt64Kernels::CompileFusedSumDouble(dbl_expr);
   auto g_cold = JitGroupAggKernel::Compile(ga_specs);
   ASSERT_TRUE(WarmStage(s_cold));
-  ASSERT_TRUE(f_cold.has_value());
   ASSERT_TRUE(g_cold.has_value());
   EXPECT_FALSE(s_cold->WasCacheHit());
-  EXPECT_FALSE(f_cold->WasCacheHit());
   EXPECT_FALSE(g_cold->WasCacheHit());
   const uint64_t c1 = jit_detail::TotalJitCompilesForTest();
-  EXPECT_EQ(c1 - c0, 3U);
+  EXPECT_EQ(c1 - c0, 2U);
 
   auto s_look = JitInt64Kernels::LookupStage(stage);
   auto s_warm = JitInt64Kernels::CompileStage(stage);
-  auto f_look = JitInt64Kernels::LookupFusedSumDouble(dbl_expr);
-  auto f_warm = JitInt64Kernels::CompileFusedSumDouble(dbl_expr);
   auto g_look = JitGroupAggKernel::Lookup(ga_specs);
   auto g_warm = JitGroupAggKernel::Compile(ga_specs);
-  ASSERT_TRUE(s_look && s_warm && f_look && f_warm && g_look && g_warm);
+  ASSERT_TRUE(s_look && s_warm && g_look && g_warm);
   EXPECT_TRUE(s_look->WasCacheHit());
   EXPECT_TRUE(s_warm->WasCacheHit());
-  EXPECT_TRUE(f_look->WasCacheHit());
-  EXPECT_TRUE(f_warm->WasCacheHit());
   EXPECT_TRUE(g_look->WasCacheHit());
   EXPECT_TRUE(g_warm->WasCacheHit());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c1);
@@ -13241,18 +12899,9 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
           : Tier::kTierD;
   {
     const ScopedTier scoped(alt);
-    EXPECT_FALSE(JitInt64Kernels::LookupFusedSumDouble(dbl_expr).has_value());
     EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
   }
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c1);
-
-  const std::array<int64_t, 4> vals{
-      std::bit_cast<int64_t>(1.0), std::bit_cast<int64_t>(2.0),
-      std::bit_cast<int64_t>(3.0), std::bit_cast<int64_t>(4.0)};
-  const LambScalar::Input in{vals.data(), nullptr};
-  ExactF64Sum sum;
-  ASSERT_EQ(f_look->RunFusedSumDouble(&in, nullptr, vals.size(), &sum), 4U);
-  EXPECT_EQ(sum.Round(), 16.0);
 }
 
 TEST(JitTest, ProbeInlineInt64BatchDirectAndPrefetchRingZeroLlvm) {

@@ -59,11 +59,12 @@ after clearing null-supplying columns via `Column::Projected`.
   **deleted** (replaced in Phase 1 by zero-LLVM `Tier C0` AOT C++
   `ProbeInlineInt64Batch`, `de2b050f`, which also works under LLVM-OFF;
   `JitProbe(kBytes)` and `CompileCallTile`/`RunCallTile` were deleted in
-  Phase 0). Remaining transitional standalone LLVM entry points are
-  **scheduled for retirement, not expansion**: `CompileFusedSumDouble`
-  and standalone `JitGroupAggKernel` / `EmitGroupAgg` (absorbed into
-  `StageProgram` + `EmitRegion<W>` in Phase 2, alongside Wave F's `K8`/`K11`
-  side paths). Legacy `JitBranchlessProgram` / `BranchlessCache` /
+  Phase 0). `CompileFusedSumDouble` is **deleted** (replaced by unified
+  `CompileReduceStage` / `RunReduceStage` in Phase 2-J Slice A). The
+  remaining transitional standalone LLVM entry point is **scheduled for
+  retirement, not expansion**: standalone `JitGroupAggKernel` / `EmitGroupAgg`
+  (absorbed into `StageProgram` + `EmitRegion<W>` in Phase 2, alongside Wave
+  F's `K8`/`K11` side paths). Legacy `JitBranchlessProgram` / `BranchlessCache` /
   `TINYLAMB_DISABLE_FAST_COMPOSE` are already retired, and `JitBatchKernel` in
   `jit_batch.hpp` is a thin C++ control loop with no LLVM codegen.
   - **Tiered `M5` pipeline & compiler pool**: `TINYLAMB_JIT_TIER=a|b|d`

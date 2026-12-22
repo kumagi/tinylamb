@@ -2801,9 +2801,6 @@ struct JitInt64Kernels::Impl {
   };
   using PackedFn = uint64_t (*)(const PackedColumn*, const int64_t*, uint64_t,
                                 uint32_t*);
-  using FusedSumFn = uint64_t (*)(const LambScalar::Input*, const int64_t*,
-                                  uint64_t, const LambScalar::Input*,
-                                  const int64_t*, ExactF64Sum*, int32_t);
   struct ReduceExecDesc {
     const LambScalar::Input* const* expr_inputs{nullptr};  // 0
     const int64_t* const* expr_literals{nullptr};          // 1
@@ -2821,14 +2818,16 @@ struct JitInt64Kernels::Impl {
   };
   static_assert(sizeof(ReduceExecDesc) == 13 * sizeof(void*));
   using ReduceFn = uint64_t (*)(const ReduceExecDesc*, uint8_t*, uint64_t);
-  static OptK Compile(
-      span<const LambScalar* const> programs, const LambScalar* filter,
-      span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
-      LambScalar::Columns columns = {},
-      LambScalar::DecimalInputs decimal_inputs = {},
-      bool compile_on_miss = true, const StageProgram* stage = nullptr,
-      bool fused_sum_double = false, const StageInputGuards* guards = nullptr,
-      span<const StageAggBinding> reduce_aggs = {});
+  static OptK Compile(span<const LambScalar* const> programs,
+                      const LambScalar* filter,
+                      span<const JitPackedLayout> layouts,
+                      span<const uint8_t> input_columns,
+                      LambScalar::Columns columns = {},
+                      LambScalar::DecimalInputs decimal_inputs = {},
+                      bool compile_on_miss = true,
+                      const StageProgram* stage = nullptr,
+                      const StageInputGuards* guards = nullptr,
+                      span<const StageAggBinding> reduce_aggs = {});
 #ifdef TINYLAMB_HAS_LLVM
   StageFn CompileVariantUnlocked(
       Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
@@ -2853,7 +2852,6 @@ struct JitInt64Kernels::Impl {
   vector<LambScalar::Dominance::Alias> aliases;
   vector<SameFrameAlias> same_frame_aliases;
   PackedFn packed_selection{};
-  FusedSumFn fused_sum{};
   array<std::atomic<ReduceFn>, 2> reduce_fns{};  // 0 = 3-limb, 1 = 2-limb
   array<std::atomic<uint64_t>, 2> reduce_failed_epoch{};
 #ifdef TINYLAMB_HAS_LLVM
@@ -3029,7 +3027,6 @@ class CodegenBuilder {
  public:
   enum class StageVariant : uint8_t {
     kEntry = 0,
-    kFusedReplay = 1,
     kSingleHot = 2,
     kSingleWarm = 3,
     kSingleGen = 4,
@@ -3055,7 +3052,7 @@ class CodegenBuilder {
                  const LambScalar::Dominance& links,
                  LambScalar::DecimalInputs decimal_inputs,
                  const StageProgram& stage_ir, unsigned simd_width = 0,
-                 bool fused_sum_double = false, bool use_opt_facts = true,
+                 bool use_opt_facts = true,
                  const StageInputGuards* guards = nullptr,
                  LambScalar::Columns frame_columns = {},
                  StageVariant variant = StageVariant::kEntry,
@@ -3164,7 +3161,7 @@ bool JitInt64Kernels::WarmStageVariantForTest(uint8_t variant) const noexcept {
 #ifdef TINYLAMB_HAS_LLVM
   if (!impl_) return false;
   if (!impl_->is_stage) {
-    return impl_->packed_selection != nullptr || impl_->fused_sum != nullptr;
+    return impl_->packed_selection != nullptr;
   }
   if (variant >= Impl::kVariantCount) return false;
   auto v = static_cast<Impl::Variant>(variant);
@@ -3207,8 +3204,7 @@ OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
                                    const StageProgram* stage,
                                    const StageInputGuards* guards) {
   return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs,
-                       /*compile_on_miss=*/true, stage,
-                       /*fused_sum_double=*/false, guards);
+                       /*compile_on_miss=*/true, stage, guards);
 }
 namespace {
 bool ValidatePackedSelection(const LambScalar& predicate,
@@ -3381,34 +3377,7 @@ bool CanEmitSimdProgram(const LambScalar& program) noexcept {
   }
   return filter != nullptr || !programs.empty();
 }
-bool ValidFusedSumDoubleArgs(const LambScalar& expr, const LambScalar* filter) {
-  if (!expr.outputs.empty() || !expr.Valid() ||
-      expr.code.back().type != ValueType::kDouble || !CanEmitSimdProgram(expr))
-    return false;
-  if (filter && (!filter->outputs.empty() || !filter->Valid() ||
-                 !filter->IsPredicate() || !CanEmitSimdProgram(*filter)))
-    return false;
-  return true;
-}
 }  // namespace
-OptK JitInt64Kernels::CompileFusedSumDouble(const LambScalar& expr,
-                                            const LambScalar* filter,
-                                            const StageProgram* stage) {
-  if (!ValidFusedSumDoubleArgs(expr, filter)) return std::nullopt;
-  const LambScalar* programs[] = {&expr};
-  return Impl::Compile(programs, filter, {}, {}, {}, {},
-                       /*compile_on_miss=*/true, stage,
-                       /*fused_sum_double=*/true);
-}
-OptK JitInt64Kernels::LookupFusedSumDouble(const LambScalar& expr,
-                                           const LambScalar* filter,
-                                           const StageProgram* stage) {
-  if (!ValidFusedSumDoubleArgs(expr, filter)) return std::nullopt;
-  const LambScalar* programs[] = {&expr};
-  return Impl::Compile(programs, filter, {}, {}, {}, {},
-                       /*compile_on_miss=*/false, stage,
-                       /*fused_sum_double=*/true);
-}
 namespace {
 [[nodiscard]] AggregationType StageAggToAggregationType(
     JitStageAggKind kind) noexcept {
@@ -3504,8 +3473,7 @@ OptK JitInt64Kernels::CompileReduceStage(span<const StageAggBinding> aggs,
                                          const StageInputGuards* guards) {
   if (!ValidReduceStageArgs(aggs, exprs, filter, guards)) return std::nullopt;
   return Impl::Compile(exprs, filter, {}, {}, {}, {},
-                       /*compile_on_miss=*/true, stage,
-                       /*fused_sum_double=*/false, guards, aggs);
+                       /*compile_on_miss=*/true, stage, guards, aggs);
 }
 OptK JitInt64Kernels::LookupReduceStage(span<const StageAggBinding> aggs,
                                         span<const LambScalar* const> exprs,
@@ -3513,14 +3481,13 @@ OptK JitInt64Kernels::LookupReduceStage(span<const StageAggBinding> aggs,
                                         const StageProgram* stage) {
   if (!ValidReduceStageArgs(aggs, exprs, filter, nullptr)) return std::nullopt;
   return Impl::Compile(exprs, filter, {}, {}, {}, {},
-                       /*compile_on_miss=*/false, stage,
-                       /*fused_sum_double=*/false, nullptr, aggs);
+                       /*compile_on_miss=*/false, stage, nullptr, aggs);
 }
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::Impl::Compile(
     span<const LambScalar* const>, const LambScalar*,
     span<const JitPackedLayout>, span<const uint8_t>, LambScalar::Columns,
-    LambScalar::DecimalInputs, bool, const StageProgram*, bool,
+    LambScalar::DecimalInputs, bool, const StageProgram*,
     const StageInputGuards*, span<const StageAggBinding>) {
   return std::nullopt;
 }
@@ -3599,7 +3566,7 @@ OptK JitInt64Kernels::Impl::Compile(
     span<const LambScalar* const> programs, const LambScalar* filter,
     span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
     LambScalar::Columns columns, LambScalar::DecimalInputs decimal_inputs,
-    bool compile_on_miss, const StageProgram* stage, bool fused_sum_double,
+    bool compile_on_miss, const StageProgram* stage,
     const StageInputGuards* guards, span<const StageAggBinding> reduce_aggs) {
   const bool is_reduce = !reduce_aggs.empty();
   if ((!filter && programs.empty() && !is_reduce) ||
@@ -3822,13 +3789,12 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     }
   }
-  constexpr uint8_t kStageAbiVersion = 10;
+  constexpr uint8_t kStageAbiVersion = 11;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
   key.push_back(static_cast<char>(jit_detail::IsJitOptDisabled()));
   key.push_back(static_cast<char>(simd_width));
-  key.push_back(static_cast<char>(fused_sum_double));
   key.push_back(static_cast<char>(is_reduce));
   if (is_reduce) {
     key.push_back(static_cast<char>(reduce_aggs.size()));
@@ -4200,8 +4166,7 @@ OptK JitInt64Kernels::Impl::Compile(
           if (diag_bytes > 0 && !impl->output_charge.TryAdd(diag_bytes))
             return nullptr;
         }
-        const bool uses_lazy =
-            layouts.empty() && !fused_sum_double && !is_reduce;
+        const bool uses_lazy = layouts.empty() && !is_reduce;
         size_t initial_jit_bytes = 0;
         if (uses_lazy) {
           // L18: snapshot lowered frames + StageOptResult values (never raw
@@ -4355,10 +4320,9 @@ OptK JitInt64Kernels::Impl::Compile(
           IrUnit unit(sym);
           CodegenBuilder(unit).EmitStage(
               impl->recipe->program_ptrs, flt, {}, {}, impl->recipe->links, {},
-              impl->recipe->stage_ir, simd_width, /*fused_sum_double=*/false,
-              use_opt_facts, nullptr, {}, CodegenBuilder::StageVariant::kEntry,
-              nullptr, emit_wp_unchecked, flt_opt, p_opts, impl->reduce_aggs,
-              init_2l);
+              impl->recipe->stage_ir, simd_width, use_opt_facts, nullptr, {},
+              CodegenBuilder::StageVariant::kEntry, nullptr, emit_wp_unchecked,
+              flt_opt, p_opts, impl->reduce_aggs, init_2l);
           ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
           auto jit = unit.Compile(sym, tier);
           if (!jit) return nullptr;
@@ -4368,26 +4332,19 @@ OptK JitInt64Kernels::Impl::Compile(
           impl->reduce_jits[slot] = std::move(jit);
           impl->reduce_fns[slot].store(rfn, std::memory_order_release);
         } else {
-          const auto sym = fused_sum_double ? "tinylamb_fused_sum_double"
-                                            : "tinylamb_scalar_stage";
+          const auto sym = "tinylamb_scalar_stage";
           IrUnit unit(sym);
           CodegenBuilder(unit).EmitStage(
               programs, filter, layouts, input_columns, links, decimal_inputs,
-              *stage_ir, simd_width, fused_sum_double, use_opt_facts,
-              effective_guards, columns, CodegenBuilder::StageVariant::kEntry,
-              nullptr, emit_wp_unchecked);
+              *stage_ir, simd_width, use_opt_facts, effective_guards, columns,
+              CodegenBuilder::StageVariant::kEntry, nullptr, emit_wp_unchecked);
           ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
           auto jit = unit.Compile(sym, tier);
           if (!jit) return nullptr;
-          if (fused_sum_double) {
-            impl->fused_sum = jit->Lookup<FusedSumFn>(sym);
-            if (!impl->fused_sum) return nullptr;
-          } else {
-            impl->packed_selection = jit->Lookup<PackedFn>(sym);
-            if (!impl->packed_selection) return nullptr;
-            impl->column_count = layouts.size();
-            std::copy(layouts.begin(), layouts.end(), impl->layouts.begin());
-          }
+          impl->packed_selection = jit->Lookup<PackedFn>(sym);
+          if (!impl->packed_selection) return nullptr;
+          impl->column_count = layouts.size();
+          std::copy(layouts.begin(), layouts.end(), impl->layouts.begin());
           initial_jit_bytes = jit->ChargedBytes();
           impl->jit = std::move(jit);
         }
@@ -4584,37 +4541,6 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   (void)arena;
   return UINT64_MAX;
 #endif
-}
-
-TINYLAMB_JIT_CALL_BOUNDARY
-uint64_t JitInt64Kernels::RunFusedSumDouble(
-    const LambScalar::Input* inputs, const int64_t* literals, uint64_t count,
-    ExactF64Sum* dst, const LambScalar::Input* filter_inputs,
-    const int64_t* filter_literals, int32_t window_base) const noexcept {
-  CHECK_MSG(impl_ && impl_->fused_sum, "not a fused SUM(DOUBLE) kernel");
-  if (!dst) return UINT64_MAX;
-  if (!count) return 0;
-  if (!impl_->filter_bindings.Accepts(filter_inputs, filter_literals) ||
-      impl_->output_bindings.empty() ||
-      !impl_->output_bindings[0].Accepts(inputs, literals))
-    return UINT64_MAX;
-  const int32_t w0 = std::clamp(window_base, ExactF64Sum::kMinWindowBase,
-                                ExactF64Sum::kMaxWindowBase);
-  // Accumulate into a stack-local ExactF64Sum and merge only on full batch
-  // success so SQL errors or Wide OOM on any tile leave `*dst` intact.
-  ExactF64Sum local;
-#ifdef TINYLAMB_HAS_LLVM
-  if (impl_->jit) impl_->jit->RecordExecution(count);
-#endif
-  const uint64_t matched = impl_->fused_sum(
-      inputs, literals, count, filter_inputs, filter_literals, &local, w0);
-  if (matched == UINT64_MAX) return UINT64_MAX;
-  try {
-    dst->Merge(local);
-  } catch (const std::bad_alloc&) {
-    return UINT64_MAX;
-  }
-  return matched;
 }
 
 namespace {
@@ -6439,9 +6365,9 @@ void CodegenBuilder::EmitStage(
     span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
     const LambScalar::Dominance& links,
     LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
-    unsigned simd_width, bool fused_sum_double, bool use_opt_facts,
-    const StageInputGuards* guards, LambScalar::Columns frame_columns,
-    StageVariant variant, LFn* precreated_outer, bool wp_all_unchecked,
+    unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
+    LambScalar::Columns frame_columns, StageVariant variant,
+    LFn* precreated_outer, bool wp_all_unchecked,
     const StageOptResult* precomputed_filter_opt,
     span<const StageOptResult> precomputed_proj_opts,
     span<const StageAggBinding> reduce_aggs, bool reduce_two_limb) {
@@ -6469,8 +6395,6 @@ void CodegenBuilder::EmitStage(
   vector<unsigned> outer_nc;
   if (is_reduce) {
     outer_nc = {0, 1};
-  } else if (fused_sum_double) {
-    outer_nc = {0, 1, 3, 4, 5};
   } else if (packed) {
     outer_nc = {0, 3};
     if (!has_slice_literal(filter)) outer_nc.push_back(1);
@@ -6485,11 +6409,6 @@ void CodegenBuilder::EmitStage(
                                          : "tinylamb_reduce_stage";
       outer = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64}, rsym,
                          LFn::ExternalLinkage, {1}, {0}, {}, outer_nc);
-    } else if (fused_sum_double) {
-      outer =
-          u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.i32},
-                     "tinylamb_fused_sum_double", LFn::ExternalLinkage, {5},
-                     {0, 1, 3, 4}, {}, outer_nc);
     } else if (packed) {
       outer = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr},
                          "tinylamb_scalar_stage", LFn::ExternalLinkage, {3},
@@ -6610,8 +6529,8 @@ void CodegenBuilder::EmitStage(
   // Wide scalar stages load Input {values, nulls} descriptors on demand via
   // `inputs_base` instead of hoisting many pointers into `entry` and spilling
   // them to `(%rsp)`.
-  const bool defer_in_ptrs = !is_reduce && !fused_sum_double && !packed &&
-                             simd_width == 0 && total_in_cols >= 5U;
+  const bool defer_in_ptrs =
+      !is_reduce && !packed && simd_width == 0 && total_in_cols >= 5U;
   // Hoist Input {values, nulls} descriptors once in the outer entry block when
   // they fit in GPRs, or record `inputs_base` + `col_idx` for deferred loads.
   auto load_inputs = [&](const LambScalar& program, Val* inputs_ptr,
@@ -6649,41 +6568,26 @@ void CodegenBuilder::EmitStage(
     return cols;
   };
   Val* count_arg = is_packed_edge ? outer->getArg(3) : outer->getArg(2);
-  Val* start_arg =
-      is_packed_edge ? outer->getArg(2)
-                     : (variant == StageVariant::kFusedReplay ? outer->getArg(7)
-                                                              : nullptr);
+  Val* start_arg = is_packed_edge ? outer->getArg(2) : nullptr;
   Val* init_cursor_arg = is_packed_edge ? outer->getArg(4) : nullptr;
-  LFn* fused_replay_fn = nullptr;
   LFn* packed_edge_fn = nullptr;
   LFn* reduce_sel_fn = nullptr;
   Val* reduce_desc = is_reduce ? outer->getArg(0) : nullptr;
   Val* reduce_state = is_reduce ? outer->getArg(1) : nullptr;
   Val* selection_arg =
-      is_reduce ? static_cast<Val*>(u.LoadAt(u.ptr, reduce_desc, u.I64(6)))
-                : ((!packed && !fused_sum_double && is_single_gen)
-                       ? static_cast<Val*>(outer->getArg(1))
-                       : nullptr);
+      is_reduce
+          ? static_cast<Val*>(u.LoadAt(u.ptr, reduce_desc, u.I64(6)))
+          : ((!packed && is_single_gen) ? static_cast<Val*>(outer->getArg(1))
+                                        : nullptr);
   Val* logical_rows_arg =
-      is_reduce ? nullptr
-                : (is_packed_edge
-                       ? static_cast<Val*>(outer->getArg(5))
-                       : ((filter && !fused_sum_double)
-                              ? static_cast<Val*>(outer->getArg(packed ? 3 : 5))
-                              : nullptr));
-  Val* arena_arg = (!is_reduce && !packed && !fused_sum_double && any_call)
-                       ? outer->getArg(6)
-                       : nullptr;
-  Val* fused_dst_arg = fused_sum_double ? outer->getArg(5)
-                                        : (is_reduce ? reduce_state : nullptr);
-  Val* fused_w0_arg = nullptr;
-  if (fused_sum_double) {
-    Val* raw_w0 = u.b.CreateSExt(outer->getArg(6), u.i64);
-    Val* lo = u.Sel(u.Slt(raw_w0, u.I64(ExactF64Sum::kMinWindowBase)),
-                    u.I64(ExactF64Sum::kMinWindowBase), raw_w0);
-    fused_w0_arg = u.Sel(u.Sgt(lo, u.I64(ExactF64Sum::kMaxWindowBase)),
-                         u.I64(ExactF64Sum::kMaxWindowBase), lo);
-  }
+      is_reduce
+          ? nullptr
+          : (is_packed_edge
+                 ? static_cast<Val*>(outer->getArg(5))
+                 : (filter ? static_cast<Val*>(outer->getArg(packed ? 3 : 5))
+                           : nullptr));
+  Val* arena_arg =
+      (!is_reduce && !packed && any_call) ? outer->getArg(6) : nullptr;
   Val* filter_literals =
       (filter && filter->RequiredBindings().query)
           ? (is_reduce
@@ -6718,8 +6622,8 @@ void CodegenBuilder::EmitStage(
   // Defer output descriptor pointer loads when a scalar stage has enough
   // outputs to spill them into `(%rsp)` if hoisted in `entry`; combined with
   // `llvm.licm.disable`, backend MachineLICM hoists only what fits.
-  const bool defer_out_ptrs = !is_reduce && !fused_sum_double && !packed &&
-                              simd_width == 0 && output_count >= 2U &&
+  const bool defer_out_ptrs = !is_reduce && !packed && simd_width == 0 &&
+                              output_count >= 2U &&
                               (any_call || output_count >= 4U);
   Val* reduce_expr_in_arr = nullptr;
   Val* reduce_expr_lit_arr = nullptr;
@@ -6749,24 +6653,6 @@ void CodegenBuilder::EmitStage(
                           : vector<InputBinding>{};
       Val* literals =
           req.query ? u.LoadAt(u.ptr, reduce_expr_lit_arr, u.I64(i)) : nullptr;
-      bindings.push_back({std::move(cols),
-                          literals,
-                          nullptr,
-                          nullptr,
-                          {},
-                          {},
-                          {},
-                          {},
-                          {},
-                          {},
-                          i});
-      continue;
-    }
-    if (fused_sum_double) {
-      const auto req = programs[i]->RequiredBindings();
-      auto cols = req.row ? load_inputs(*programs[i], outer->getArg(0), {}, {})
-                          : vector<InputBinding>{};
-      Val* literals = req.query ? outer->getArg(1) : nullptr;
       bindings.push_back({std::move(cols),
                           literals,
                           nullptr,
@@ -6865,8 +6751,8 @@ void CodegenBuilder::EmitStage(
   const bool has_s8_derived =
       prog_has_s8_derived(filter) ||
       std::any_of(programs.begin(), programs.end(), prog_has_s8_derived);
-  const bool s8_hoist = !is_reduce && !packed && !fused_sum_double &&
-                        use_opt_facts && has_s8_derived;
+  const bool s8_hoist =
+      !is_reduce && !packed && use_opt_facts && has_s8_derived;
   const bool derived_err_free = s8_hoist && (is_single_hot || is_single_warm);
   const bool dm_normal_only = derived_err_free;
 
@@ -6947,8 +6833,8 @@ void CodegenBuilder::EmitStage(
 
   // M11: attach proven nonnull/align/dereferenceable directly to `outer`'s
   // ExternalLinkage parameters (never to internal helpers where DAE/inlining
-  // could drop them). RunStage, RunPackedSelection, and RunFusedSumDouble
-  // return early on count == 0 and validate these pointers at the boundary.
+  // could drop them). RunStage and RunPackedSelection return early on
+  // count == 0 and validate these pointers at the boundary.
   outer->addParamAttr(2, llvm::Attribute::NoUndef);
   if (outer->hasExternalLinkage()) {
     using jit_detail::SetParamNonNullAlignDeref;
@@ -6961,25 +6847,6 @@ void CodegenBuilder::EmitStage(
         SetParamNonNullAlignDeref(outer, 1, AggStateLayout::kRecordAlign,
                                   reduce_layout.record_bytes);
       }
-    } else if (fused_sum_double) {
-      outer->addParamAttr(6, llvm::Attribute::NoUndef);
-      const auto req = programs[0]->RequiredBindings();
-      if (req.row) {
-        SetParamNonNullAlignDeref(outer, 0, alignof(LambScalar::Input),
-                                  sizeof(LambScalar::Input));
-      }
-      if (req.query) {
-        SetParamNonNullAlignDeref(outer, 1, alignof(int64_t), sizeof(int64_t));
-      }
-      if (filter_req.row) {
-        SetParamNonNullAlignDeref(outer, 3, alignof(LambScalar::Input),
-                                  sizeof(LambScalar::Input));
-      }
-      if (filter_req.query) {
-        SetParamNonNullAlignDeref(outer, 4, alignof(int64_t), sizeof(int64_t));
-      }
-      SetParamNonNullAlignDeref(outer, 5, alignof(ExactF64Sum),
-                                sizeof(ExactF64Sum));
     } else if (packed) {
       if (!layouts.empty()) {
         SetParamNonNullAlignDeref(outer, 0, alignof(Column),
@@ -7022,7 +6889,8 @@ void CodegenBuilder::EmitStage(
 
   // M11: emit `!alias.scope` / `!noalias` directly on `outer` (inputs share one
   // `in` scope because they may alias each other; each output value/null array,
-  // `logical_rows`, `fused_dst`, and `arena` gets a distinct disjoint scope).
+  // `logical_rows`, `reduce_state`, and `arena` gets a distinct disjoint
+  // scope).
   LFn* fn = outer;
   if (is_reduce) {
     if (!any_call && !reduce_any_sum_double) {
@@ -7032,7 +6900,7 @@ void CodegenBuilder::EmitStage(
       fn->addFnAttr(llvm::Attribute::NoSync);
       fn->addFnAttr(llvm::Attribute::NoFree);
     }
-  } else if (!any_call && !fused_sum_double) {
+  } else if (!any_call) {
     jit_detail::SetFunctionMemoryEffects(
         fn, jit_detail::HelperMemoryEffects(
                 filter ? llvm::ModRefInfo::ModRef : llvm::ModRefInfo::Ref,
@@ -7048,7 +6916,7 @@ void CodegenBuilder::EmitStage(
   llvm::MDNode* in_and_out_md = nullptr;
   llvm::MDNode* arena_scope_md = nullptr;
   AliasTag rows_alias{};
-  AliasTag fused_dst_alias{};
+  AliasTag reduce_state_alias{};
   {
     llvm::MDBuilder mdb(*u.ctx);
     auto* domain = mdb.createAliasScopeDomain("tinylamb.stage");
@@ -7075,10 +6943,10 @@ void CodegenBuilder::EmitStage(
       rows_idx = out_scopes.size();
       out_scopes.push_back(mdb.createAliasScope("out.rows", domain));
     }
-    size_t fused_idx = SIZE_MAX;
-    if (fused_dst_arg) {
-      fused_idx = out_scopes.size();
-      out_scopes.push_back(mdb.createAliasScope("fused.dst", domain));
+    size_t reduce_idx = SIZE_MAX;
+    if (reduce_state) {
+      reduce_idx = out_scopes.size();
+      out_scopes.push_back(mdb.createAliasScope("reduce.state", domain));
     }
     if (!out_scopes.empty() || arena_scope != nullptr) {
       in_scope_md = llvm::MDNode::get(*u.ctx, {in_scope});
@@ -7122,9 +6990,10 @@ void CodegenBuilder::EmitStage(
         rows_alias = {llvm::MDNode::get(*u.ctx, {out_scopes[rows_idx]}),
                       make_other(rows_idx)};
       }
-      if (fused_idx != SIZE_MAX) {
-        fused_dst_alias = {llvm::MDNode::get(*u.ctx, {out_scopes[fused_idx]}),
-                           make_other(fused_idx)};
+      if (reduce_idx != SIZE_MAX) {
+        reduce_state_alias = {
+            llvm::MDNode::get(*u.ctx, {out_scopes[reduce_idx]}),
+            make_other(reduce_idx)};
       }
     }
   }
@@ -12367,330 +12236,6 @@ void CodegenBuilder::EmitStage(
     }
 
     // Main 64-row Word64MaskSkip block loop (single post-loop error exit).
-    // In fused_sum_double mode, wrap <= 1024-row tiles around the 64-row
-    // blocks so K5b 3-limb register windows flush once per tile via
-    // ExactF64Sum::TryAddWindow3 (zero TinylambExactAddBits in the hot loop).
-    if (fused_sum_double) {
-      // ExactF64Sum helpers write heap-backed wide buffers alongside dst
-      // (ArgMem) and budget atomics (InaccessibleMem), so keep Other=ModRef via
-      // arena_alloc_mem (matches EmitExactAdd's ga_exact_mem).
-      const auto fused_exact_mem = arena_alloc_mem;
-      fused_replay_fn = u.CreateFn(
-          u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.i32, u.i64},
-          "tinylamb_fused_sum_double_replay_cold", LFn::InternalLinkage, {5},
-          {0, 1, 3, 4}, {}, outer_nc);
-#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
-      fused_replay_fn->setCallingConv(llvm::CallingConv::PreserveAll);
-#endif
-      fused_replay_fn->addFnAttr(llvm::Attribute::NoInline);
-      fused_replay_fn->addFnAttr(llvm::Attribute::Cold);
-      fused_replay_fn->addFnAttr(llvm::Attribute::NoUnwind);
-      fused_replay_fn->addFnAttr(llvm::Attribute::WillReturn);
-      auto call_fused_replay = [&](Val* r_start, Val* r_end) -> Val* {
-        auto* rc = u.b.CreateCall(
-            fused_replay_fn,
-            {outer->getArg(0), outer->getArg(1), r_end, outer->getArg(3),
-             outer->getArg(4), fused_dst_arg, outer->getArg(6), r_start});
-        BB* ok_bb = u.BB(fn, "k5b.rep.ok");
-        CBr(u, u.Eq(rc, u.I64(UINT64_MAX)), overflow, ok_bb,
-            u.UnlikelyWeights());
-        SetIP(u, ok_bb);
-        return rc;
-      };
-      auto z_k5b = MakeZeroK5bState(u, W);
-      auto reduce_k5b = [&](const std::vector<Val*>& s, size_t off) {
-        return K5bWindowState{
-            u.b.CreateAddReduce(s[off + 0]), u.b.CreateAddReduce(s[off + 1]),
-            u.b.CreateAddReduce(s[off + 2]), u.b.CreateOrReduce(s[off + 3]),
-            u.b.CreateOrReduce(s[off + 4]),  u.b.CreateOrReduce(s[off + 5]),
-        };
-      };
-      auto scalar_one_k5b = [&](Val* lane, const K5bWindowState& ks)
-          -> std::tuple<Val*, Val*, K5bWindowState> {
-        auto eval_proj = [&]() -> std::pair<Val*, K5bWindowState> {
-          Val* pe = BFalse(u);
-          const auto& out = bindings[0];
-          const auto& prog = *programs[0];
-          auto ev = evaluate(prog, out.cols, out.literals, out.derived,
-                             out.num_lit_slots, lane, precomputed[0], {},
-                             nullptr, nullptr, {}, {}, nullptr, &pe, true,
-                             false, use_opt_facts ? &proj_opts[0] : nullptr);
-          const auto& res = ev.back().value;
-          return {pe, EmitK5bWindow3Step(u, 1, res.bits, u.Not(res.is_null),
-                                         fused_w0_arg, ks)};
-        };
-        if (!filter) {
-          auto [pe, next_ks] = eval_proj();
-          return {u.I64(1), pe, next_ks};
-        }
-        Val* fe = BFalse(u);
-        auto fv =
-            evaluate(*filter, filter_cols, filter_literals, filter_derived,
-                     filter_num_lit_slots, lane, filter_cache, {}, nullptr,
-                     nullptr, {}, {}, nullptr, &fe, true, false,
-                     use_opt_facts ? &filter_opt : nullptr);
-        const auto& t = fv.back().value;
-        Val* keep =
-            u.And(u.Not(fe), u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0))));
-        BB* pre_bb = u.b.GetInsertBlock();
-        BB* keep_bb = u.BB(fn, "k5b.keep");
-        BB* merge_bb = u.BB(fn, "k5b.m");
-        CBr(u, keep, keep_bb, merge_bb);
-        SetIP(u, keep_bb);
-        auto [pe, k_next] = eval_proj();
-        BB* keep_end = u.b.GetInsertBlock();
-        Br(u, merge_bb);
-        SetIP(u, merge_bb);
-        Val* taken_pe = u.Phi2(u.i1, pe, keep_end, BFalse(u), pre_bb);
-        K5bWindowState merged{
-            u.Phi2(u.i64, k_next.l0, keep_end, ks.l0, pre_bb),
-            u.Phi2(u.i64, k_next.l1, keep_end, ks.l1, pre_bb),
-            u.Phi2(u.i64, k_next.l2, keep_end, ks.l2, pre_bb),
-            u.Phi2(u.i1, k_next.seen, keep_end, ks.seen, pre_bb),
-            u.Phi2(u.i1, k_next.nnz, keep_end, ks.nnz, pre_bb),
-            u.Phi2(u.i1, k_next.oow, keep_end, ks.oow, pre_bb),
-        };
-        return {u.Z64(keep), u.Or(fe, taken_pe), merged};
-      };
-      auto fold_scalar_lane0 = [&](const K5bWindowState& kst, Val* l0, Val* l1,
-                                   Val* l2, Val* s, Val* n, Val* o) {
-        return K5bWindowState{
-            u.b.CreateInsertElement(
-                kst.l0,
-                u.b.CreateAdd(u.b.CreateExtractElement(kst.l0, u.I64(0)), l0),
-                u.I64(0)),
-            u.b.CreateInsertElement(
-                kst.l1,
-                u.b.CreateAdd(u.b.CreateExtractElement(kst.l1, u.I64(0)), l1),
-                u.I64(0)),
-            u.b.CreateInsertElement(
-                kst.l2,
-                u.b.CreateAdd(u.b.CreateExtractElement(kst.l2, u.I64(0)), l2),
-                u.I64(0)),
-            u.b.CreateInsertElement(
-                kst.seen,
-                u.b.CreateOr(u.b.CreateExtractElement(kst.seen, u.I64(0)), s),
-                u.I64(0)),
-            u.b.CreateInsertElement(
-                kst.nnz,
-                u.b.CreateOr(u.b.CreateExtractElement(kst.nnz, u.I64(0)), n),
-                u.I64(0)),
-            u.b.CreateInsertElement(
-                kst.oow,
-                u.b.CreateOr(u.b.CreateExtractElement(kst.oow, u.I64(0)), o),
-                u.I64(0))};
-      };
-      auto tile_end_res = u.ForLoop(
-          fn, u.I64(0), count_arg, u.I64(ExactF64Sum::kWindowMaxRows),
-          {u.I64(0)}, nullptr, "k5b.tile",
-          [&](Val* tile_start, const auto& ts) -> vector<Val*> {
-            Val* rem_t = u.Sub(count_arg, tile_start);
-            Val* tile_len =
-                u.Sel(u.Ult(rem_t, u.I64(ExactF64Sum::kWindowMaxRows)), rem_t,
-                      u.I64(ExactF64Sum::kWindowMaxRows));
-            Val* tile_end =
-                u.b.CreateAdd(tile_start, tile_len, "", true, false);
-            // L17: peel the <64-row tail outside simd.w64 and keep <W x i64>
-            // K5b accumulators unreduced until tile end (tile_len <= 1024).
-            Val* tile_full_end =
-                u.b.CreateAdd(tile_start, u.And(tile_len, u.I64(~uint64_t{63})),
-                              "", true, false);
-            auto blk_res = u.ForLoop(
-                fn, tile_start, tile_full_end, u.I64(64),
-                {u.I64(0), BFalse(u), z_k5b.l0, z_k5b.l1, z_k5b.l2, z_k5b.seen,
-                 z_k5b.nnz, z_k5b.oow},
-                nullptr, "simd.w64",
-                [&](Val* blk, const auto& st) -> vector<Val*> {
-                  Val* mcnt = st[0];
-                  Val* err_acc = st[1];
-                  K5bWindowState kst{st[2], st[3], st[4], st[5], st[6], st[7]};
-                  Val* word_idx = u.LShr(blk, u.I64(6));
-                  std::unordered_map<Val*, Val*> bm_words;
-                  for (Val* bm : unique_bitmaps) {
-                    bm_words.emplace(bm, load_bm_word(bm, word_idx));
-                  }
-                  auto run_expr_vec = [&](Val* lim, bool all_nn,
-                                          const K5bWindowState& init_ks)
-                      -> std::pair<Val*, K5bWindowState> {
-                    auto pv = u.ForLoop(
-                        fn, u.I64(0), lim, u.I64(W),
-                        {vi1(false), vi1(false), init_ks.l0, init_ks.l1,
-                         init_ks.l2, init_ks.seen, init_ks.nnz, init_ks.oow},
-                        nullptr, all_nn ? "simd.prj" : "simd.warm",
-                        [&](Val* off, const auto& ps) -> vector<Val*> {
-                          Val* verr = ps[0];
-                          Val* vrep = ps[1];
-                          Val* lb = u.b.CreateAdd(blk, off, "", true, false);
-                          auto vals = eval_vec(
-                              *programs[0], bindings[0].cols,
-                              bindings[0].literals, bindings[0].derived,
-                              bm_words, lb, off, all_nn, &verr, &vrep,
-                              use_opt_facts ? &proj_opts[0] : nullptr);
-                          const auto& rv = vals.back().value;
-                          Val* vvalid = u.b.CreateNot(rv.is_null);
-                          auto nks = EmitK5bWindow3Step(
-                              u, W, as_i64(rv), vvalid, fused_w0_arg,
-                              {ps[2], ps[3], ps[4], ps[5], ps[6], ps[7]});
-                          return {verr,   vrep,     nks.l0,  nks.l1,
-                                  nks.l2, nks.seen, nks.nnz, nks.oow};
-                        },
-                        /*nuw_step=*/true);
-                    return {u.Or(u.b.CreateOrReduce(pv[0]),
-                                 u.b.CreateOrReduce(pv[1])),
-                            {pv[2], pv[3], pv[4], pv[5], pv[6], pv[7]}};
-                  };
-                  if (!filter) {
-                    auto [verr, nks] = run_expr_vec(u.I64(64), false, kst);
-                    return {u.b.CreateAdd(mcnt, u.I64(64), "", true, false),
-                            u.Or(err_acc, verr),
-                            nks.l0,
-                            nks.l1,
-                            nks.l2,
-                            nks.seen,
-                            nks.nnz,
-                            nks.oow};
-                  }
-                  auto f_vec = u.ForLoop(
-                      fn, u.I64(0), u.I64(64), u.I64(W),
-                      {u.I64(0), vi1(false), vi1(false)}, nullptr, "simd.flt",
-                      [&](Val* off, const auto& fs) -> vector<Val*> {
-                        Val* verr = fs[1];
-                        Val* vrep = fs[2];
-                        auto vals = eval_vec(
-                            *filter, filter_cols, filter_literals,
-                            filter_derived, bm_words,
-                            u.b.CreateAdd(blk, off, "", true, false), off,
-                            /*all_nn=*/false, &verr, &vrep,
-                            use_opt_facts ? &filter_opt : nullptr);
-                        const auto& t = vals.back().value;
-                        Val* keep =
-                            u.b.CreateAnd(u.b.CreateNot(t.is_null),
-                                          u.b.CreateICmpNE(as_i64(t), vi64(0)));
-                        return {u.Or(fs[0], u.Shl(pack_mask(keep), off)), verr,
-                                vrep};
-                      },
-                      /*nuw_step=*/true);
-                  Val* f_err = u.Or(u.b.CreateOrReduce(f_vec[1]),
-                                    u.b.CreateOrReduce(f_vec[2]));
-                  Val* pass_word = u.Sel(f_err, u.I64(0), f_vec[0]);
-                  BB* skip_bb = u.BB(fn, "l10.skip");
-                  BB* non0_bb = u.BB(fn, "l10.non0");
-                  BB* all_bb = u.BB(fn, "l10.all");
-                  BB* mix_bb = u.BB(fn, "l10.mix");
-                  BB* join_bb = u.BB(fn, "l10.j");
-                  CBr(u, u.Eq(pass_word, u.I64(0)), skip_bb, non0_bb);
-                  SetIP(u, skip_bb);
-                  Br(u, join_bb);
-                  SetIP(u, non0_bb);
-                  CBr(u, u.Eq(pass_word, u.I64(~uint64_t{0})), all_bb, mix_bb);
-                  SetIP(u, all_bb);
-                  auto [all_err, all_m] = run_expr_vec(u.I64(64), false, kst);
-                  Val* all_cnt =
-                      u.b.CreateAdd(mcnt, u.I64(64), "", true, false);
-                  BB* all_end = u.b.GetInsertBlock();
-                  Br(u, join_bb);
-                  SetIP(u, mix_bb);
-                  BB* mpre = u.b.GetInsertBlock();
-                  BB* mhdr = u.BB(fn, "l10.h");
-                  BB* mbody = u.BB(fn, "l10.b");
-                  BB* mdone = u.BB(fn, "l10.d");
-                  Br(u, mhdr);
-                  SetIP(u, mhdr);
-                  auto* mw = u.b.CreatePHI(u.i64, 2, "l10.w");
-                  auto* mc = u.b.CreatePHI(u.i64, 2, "l10.c");
-                  auto* me = u.b.CreatePHI(u.i1, 2, "l10.e");
-                  auto* ml0 = u.b.CreatePHI(u.i64, 2);
-                  auto* ml1 = u.b.CreatePHI(u.i64, 2);
-                  auto* ml2 = u.b.CreatePHI(u.i64, 2);
-                  auto* ms = u.b.CreatePHI(u.i1, 2);
-                  auto* mn = u.b.CreatePHI(u.i1, 2);
-                  auto* mo = u.b.CreatePHI(u.i1, 2);
-                  mw->addIncoming(pass_word, mpre);
-                  mc->addIncoming(mcnt, mpre);
-                  me->addIncoming(BFalse(u), mpre);
-                  ml0->addIncoming(u.I64(0), mpre);
-                  ml1->addIncoming(u.I64(0), mpre);
-                  ml2->addIncoming(u.I64(0), mpre);
-                  ms->addIncoming(BFalse(u), mpre);
-                  mn->addIncoming(BFalse(u), mpre);
-                  mo->addIncoming(BFalse(u), mpre);
-                  CBr(u, u.Ne(mw, u.I64(0)), mbody, mdone);
-                  SetIP(u, mbody);
-                  Val* bit = u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
-                                            {mw, u.b.getTrue()});
-                  Val* lane = u.b.CreateAdd(blk, bit, "", true, false);
-                  auto [_, pe, nsk] =
-                      scalar_one_k5b(lane, {ml0, ml1, ml2, ms, mn, mo});
-                  Val* next_w = u.And(mw, u.Sub(mw, u.I64(1)));
-                  Val* next_c = u.b.CreateAdd(mc, u.I64(1), "", true, false);
-                  Val* next_e = u.Or(me, pe);
-                  BB* mlatch = u.b.GetInsertBlock();
-                  mw->addIncoming(next_w, mlatch);
-                  mc->addIncoming(next_c, mlatch);
-                  me->addIncoming(next_e, mlatch);
-                  ml0->addIncoming(nsk.l0, mlatch);
-                  ml1->addIncoming(nsk.l1, mlatch);
-                  ml2->addIncoming(nsk.l2, mlatch);
-                  ms->addIncoming(nsk.seen, mlatch);
-                  mn->addIncoming(nsk.nnz, mlatch);
-                  mo->addIncoming(nsk.oow, mlatch);
-                  Br(u, mhdr);
-                  SetIP(u, mdone);
-                  auto mix_ks =
-                      fold_scalar_lane0(kst, ml0, ml1, ml2, ms, mn, mo);
-                  BB* mix_end = u.b.GetInsertBlock();
-                  Br(u, join_bb);
-                  SetIP(u, join_bb);
-                  auto mk_phi = [&](Ty* ty, Val* v0, Val* v1, Val* v2) {
-                    auto* p = u.b.CreatePHI(ty, 3);
-                    p->addIncoming(v0, skip_bb);
-                    p->addIncoming(v1, all_end);
-                    p->addIncoming(v2, mix_end);
-                    return p;
-                  };
-                  Val* jc = mk_phi(u.i64, mcnt, all_cnt, mc);
-                  Val* je = mk_phi(u.i1, BFalse(u), all_err, me);
-                  Val* jl0 = mk_phi(v64, kst.l0, all_m.l0, mix_ks.l0);
-                  Val* jl1 = mk_phi(v64, kst.l1, all_m.l1, mix_ks.l1);
-                  Val* jl2 = mk_phi(v64, kst.l2, all_m.l2, mix_ks.l2);
-                  Val* js = mk_phi(v1, kst.seen, all_m.seen, mix_ks.seen);
-                  Val* jn = mk_phi(v1, kst.nnz, all_m.nnz, mix_ks.nnz);
-                  Val* jo = mk_phi(v1, kst.oow, all_m.oow, mix_ks.oow);
-                  return {
-                      jc, u.Or(err_acc, u.Or(f_err, je)), jl0, jl1, jl2, js, jn,
-                      jo};
-                },
-                /*nuw_step=*/true);
-            auto red = reduce_k5b(blk_res, 2);
-            // Never commit a failing tile; return UINT64_MAX for replay.
-            BB* commit_bb = u.BB(fn, "k5b.chk_ok");
-            CBr(u, blk_res[1], overflow, commit_bb, u.UnlikelyWeights());
-            SetIP(u, commit_bb);
-            EmitK5bWindow3Commit(
-                u, fn, fused_dst_arg, fused_w0_arg, red, overflow,
-                fused_exact_mem,
-                [&] { (void)call_fused_replay(tile_start, tile_full_end); });
-            Val* tile_matched = blk_res[0];
-            BB* pre_t = u.b.GetInsertBlock();
-            BB* do_t = u.BB(fn, "k5b.tail");
-            BB* done_t = u.BB(fn, "k5b.tail.d");
-            CBr(u, u.Ult(tile_full_end, tile_end), do_t, done_t,
-                u.UnlikelyWeights());
-            SetIP(u, do_t);
-            Val* tail_cnt = call_fused_replay(tile_full_end, tile_end);
-            Val* sum_cnt =
-                u.b.CreateAdd(tile_matched, tail_cnt, "", true, false);
-            BB* do_t_end = u.b.GetInsertBlock();
-            Br(u, done_t);
-            SetIP(u, done_t);
-            Val* final_cnt =
-                u.Phi2(u.i64, tile_matched, pre_t, sum_cnt, do_t_end);
-            return {u.b.CreateAdd(ts[0], final_cnt, "", true, false)};
-          },
-          /*nuw_step=*/false);
-      Ret(u, tile_end_res[0]);
-      return;
-    }
     // L17 + C9 + M9 + S7: full 64-row SIMD body with `<W x i1>` error/replay
     // accumulators deferred to loop exit (and omitted entirely when every
     // frame is `all_unchecked`), `M9` masked compressstore, and `S7` 4-band
@@ -13675,57 +13220,6 @@ void CodegenBuilder::EmitStage(
     emit_simd_dense();
   } else if (packed) {
     emit_loop(nullptr, /*assume_nonnull=*/false, "scalar_stage");
-  } else if (fused_sum_double && simd_width >= 2U) {
-    emit_simd_dense();
-  } else if (fused_sum_double) {
-    // Tier D scalar diagnostic path & outlined k5b tail/replay helper.
-    auto* exact_add_bits =
-        u.DeclareHelper("TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
-                        arena_alloc_mem, {}, {0}, false, true);
-    Val* loop_begin = start_arg != nullptr ? start_arg : u.I64(0);
-    auto res = u.ForLoop(
-        fn, loop_begin, count_arg, u.I64(1), {u.I64(0)}, nullptr, "fused_d",
-        [&](Val* lane, const auto& st) -> vector<Val*> {
-          Val* keep = BTrue(u);
-          Val* fe = BFalse(u);
-          if (filter) {
-            auto fv =
-                evaluate(*filter, filter_cols, filter_literals, filter_derived,
-                         filter_num_lit_slots, lane, filter_cache, {}, nullptr,
-                         nullptr, {}, {}, nullptr, &fe, false, false);
-            const auto& t = fv.back().value;
-            keep = u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0)));
-          }
-          BB* ferr_ok = u.BB(fn, "fd.fok");
-          CBr(u, fe, overflow, ferr_ok);
-          SetIP(u, ferr_ok);
-          BB* k_bb = u.BB(fn, "fd.keep");
-          BB* s_bb = u.BB(fn, "fd.skip");
-          BB* m_bb = u.BB(fn, "fd.m");
-          CBr(u, keep, k_bb, s_bb);
-          SetIP(u, k_bb);
-          Val* pe = BFalse(u);
-          auto ev =
-              evaluate(*programs[0], bindings[0].cols, bindings[0].literals,
-                       bindings[0].derived, bindings[0].num_lit_slots, lane,
-                       precomputed[0], {}, nullptr, nullptr, {}, {}, nullptr,
-                       &pe, false, false);
-          const auto& rv = ev.back().value;
-          BB* pok = u.BB(fn, "fd.pok");
-          CBr(u, pe, overflow, pok);
-          SetIP(u, pok);
-          BB* add_bb = u.BB(fn, "fd.add");
-          CBr(u, u.Not(rv.is_null), add_bb, m_bb);
-          SetIP(u, add_bb);
-          Val* ok = u.b.CreateCall(exact_add_bits,
-                                   {fused_dst_arg, rv.bits, u.I64(1)});
-          CBr(u, u.Eq(ok, u.I64(0)), overflow, m_bb);
-          SetIP(u, s_bb);
-          Br(u, m_bb);
-          SetIP(u, m_bb);
-          return {u.Add(st[0], u.Z64(keep))};
-        });
-    Ret(u, res[0]);
   } else if (is_single_gen) {
     emit_loop(selection_arg, /*assume_nonnull=*/false, "stage_gen");
   } else if (simd_width >= 2U) {
@@ -13749,7 +13243,7 @@ void CodegenBuilder::EmitStage(
     for (Val* p : reduce_dnulls) add_in(p);
     if (packed) {
       add_in(outer->getArg(0));
-    } else if (filter && !fused_sum_double && !is_reduce) {
+    } else if (filter && !is_reduce) {
       add_in(outer->getArg(3));
     }
     for (const auto& c : filter_cols) {
@@ -13773,8 +13267,8 @@ void CodegenBuilder::EmitStage(
         alias_bases.emplace(b.nulls, AliasTag{b.null_scope, b.null_noalias});
     }
     if (logical_rows_arg) alias_bases.emplace(logical_rows_arg, rows_alias);
-    if (fused_dst_arg) alias_bases.emplace(fused_dst_arg, fused_dst_alias);
-    TagUntaggedMemOps(fn, alias_bases, fused_dst_alias);
+    if (reduce_state) alias_bases.emplace(reduce_state, reduce_state_alias);
+    TagUntaggedMemOps(fn, alias_bases, reduce_state_alias);
   }
   if (simd_width >= 2U && !is_single_gen) {
     jit_detail::DisableFnLoopVectorization(*fn);
@@ -13794,7 +13288,7 @@ void CodegenBuilder::EmitStage(
       (reduce_aggs.size() >= 6U || any_call || has_external_call(*fn))) {
     jit_detail::DisableFnLoopLicm(*fn);
   }
-  if (!is_reduce && !fused_sum_double && simd_width == 0 &&
+  if (!is_reduce && simd_width == 0 &&
       (packed ? layouts.size() > 4U
               : (total_in_sets >= 1U || total_likes >= 1U ||
                  total_str_cmps >= 2U || has_external_call(*fn) ||
@@ -13803,22 +13297,14 @@ void CodegenBuilder::EmitStage(
   }
   if (packed_edge_fn != nullptr) {
     EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
-              stage_ir, /*simd_width=*/0, /*fused_sum_double=*/false,
-              use_opt_facts, guards, frame_columns, StageVariant::kPackedEdge,
-              packed_edge_fn, wp_all_unchecked);
+              stage_ir, /*simd_width=*/0, use_opt_facts, guards, frame_columns,
+              StageVariant::kPackedEdge, packed_edge_fn, wp_all_unchecked);
   }
   if (reduce_sel_fn != nullptr) {
     EmitStage(programs, filter, {}, {}, links, {}, stage_ir, /*simd_width=*/0,
-              /*fused_sum_double=*/false, use_opt_facts, guards, frame_columns,
-              StageVariant::kReduceSel, reduce_sel_fn, wp_all_unchecked,
-              precomputed_filter_opt, precomputed_proj_opts, reduce_aggs,
-              reduce_two_limb);
-  }
-  if (fused_replay_fn != nullptr) {
-    EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
-              stage_ir, /*simd_width=*/0, /*fused_sum_double=*/true,
-              use_opt_facts, guards, frame_columns, StageVariant::kFusedReplay,
-              fused_replay_fn, wp_all_unchecked);
+              use_opt_facts, guards, frame_columns, StageVariant::kReduceSel,
+              reduce_sel_fn, wp_all_unchecked, precomputed_filter_opt,
+              precomputed_proj_opts, reduce_aggs, reduce_two_limb);
   }
 }
 
@@ -15518,10 +15004,10 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
       r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
                       : span<const StageOptResult>{};
   IrUnit unit(sym);
-  CodegenBuilder(unit).EmitStage(
-      r.program_ptrs, flt, {}, {}, r.links, r.decimal_spans, r.stage_ir,
-      v_simd_w, /*fused_sum_double=*/false, r.use_opt_facts, nullptr, {}, sv,
-      nullptr, r.wp_all_unchecked, flt_opt, p_opts);
+  CodegenBuilder(unit).EmitStage(r.program_ptrs, flt, {}, {}, r.links,
+                                 r.decimal_spans, r.stage_ir, v_simd_w,
+                                 r.use_opt_facts, nullptr, {}, sv, nullptr,
+                                 r.wp_all_unchecked, flt_opt, p_opts);
   ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
   auto handle = unit.Compile(sym, tier);
   if (!handle) return nullptr;
@@ -15649,9 +15135,8 @@ JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
     IrUnit unit(sym);
     CodegenBuilder(unit).EmitStage(
         r.program_ptrs, flt, {}, {}, r.links, {}, r.stage_ir, simd_width,
-        /*fused_sum_double=*/false, r.use_opt_facts, nullptr, {},
-        CodegenBuilder::StageVariant::kEntry, nullptr, r.wp_all_unchecked,
-        flt_opt, p_opts, r.reduce_aggs, two_limb);
+        r.use_opt_facts, nullptr, {}, CodegenBuilder::StageVariant::kEntry,
+        nullptr, r.wp_all_unchecked, flt_opt, p_opts, r.reduce_aggs, two_limb);
     ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
     auto handle = unit.Compile(sym, tier);
     if (!handle) {

@@ -165,25 +165,6 @@ class JitInt64Kernels {
       uint32_t* logical_rows = nullptr,
       LambStageArena* arena = nullptr) const noexcept;
 
-  // Compiles and executes a fused ungrouped (ng == 0) `filter -> expr ->
-  // SUM(DOUBLE)` kernel using explicit <W x T> SIMD, L10 Word64MaskSkip,
-  // Tier A, and K5b 3-limb ExactF64Sum register windows (flushed once per
-  // <= 1024-row tile via ExactF64Sum::TryAddWindow3). Returns the matched row
-  // count, or UINT64_MAX on SQL error or Wide OOM while leaving `*dst` intact.
-  [[nodiscard]] static std::optional<JitInt64Kernels> CompileFusedSumDouble(
-      const LambScalar& expr, const LambScalar* filter = nullptr,
-      const StageProgram* stage = nullptr);
-  // Non-compiling, non-blocking cache-hit lookup for CompileFusedSumDouble
-  // (R4b). Refreshes LRU on hit; never starts or waits on LLVM compilation.
-  [[nodiscard]] static std::optional<JitInt64Kernels> LookupFusedSumDouble(
-      const LambScalar& expr, const LambScalar* filter = nullptr,
-      const StageProgram* stage = nullptr);
-  [[nodiscard]] uint64_t RunFusedSumDouble(
-      const LambScalar::Input* inputs, const int64_t* literals, uint64_t count,
-      ExactF64Sum* dst, const LambScalar::Input* filter_inputs = nullptr,
-      const int64_t* filter_literals = nullptr,
-      int32_t window_base = 31) const noexcept;
-
   // Arguments for `RunReduceStage` (96 bytes; passed via `const&` as 1 GPR).
   struct ReduceStageArgs {
     const LambScalar::Input* const* expr_inputs{nullptr};  // [exprs.size()]
