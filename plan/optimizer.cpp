@@ -4365,33 +4365,34 @@ void ApplyOptimizerOptionsToRuleContext(const OptimizerOptions& opts,
   rctx->ce_feedback = opts.ce_feedback;
 }
 
-void MaybeLoadFreshTlcsStats(const Table& tbl,
-                             std::shared_ptr<TableStatistics>* st) {
+Status MaybeLoadFreshTlcsStats(const Table& tbl,
+                               std::shared_ptr<TableStatistics>* st) {
   const uint64_t gen = tbl.LayoutGeneration();
   if ((*st)->IsMeasured() && (gen == 0 || (*st)->LayoutGeneration() == gen)) {
-    return;
+    return Status::kSuccess;
   }
   const Schema& tsc = tbl.GetSchema();
   const auto try_load_tlcs = [&](std::string_view encoded,
-                                 uint64_t total_rows) -> bool {
+                                 uint64_t total_rows) -> StatusOr<bool> {
     if (encoded.empty() || gen == 0 || tbl.RowsRewrittenInPlace()) {
       return false;
     }
-    auto decoded = DecodeTlcsStats(encoded, tsc.ColumnCount());
-    if (!decoded.has_value() || !decoded->is_measured ||
-        tbl.LayoutGeneration() != gen) {
+    ASSIGN_OR_RETURN(TlcsStatsBundle, decoded,
+                     DecodeTlcsStatsV9(encoded, tsc.ColumnCount()));
+    if (!decoded.is_measured || tbl.LayoutGeneration() != gen) {
       return false;
     }
     for (size_t i = 0; i < tsc.ColumnCount(); ++i) {
       if (tsc.GetColumn(i).IsVector() && total_rows > 0 &&
-          !decoded->columns[i].VectorStats().has_value()) {
+          !decoded.columns[i].VectorStats().has_value()) {
         return false;
       }
     }
     auto live = std::make_shared<TableStatistics>(tsc);
-    live->Assign(static_cast<size_t>(total_rows), std::move(decoded->columns),
-                 gen, decoded->is_measured, std::move(decoded->row_sample),
-                 std::move(decoded->functional_deps));
+    live->Assign(static_cast<size_t>(total_rows), std::move(decoded.columns),
+                 gen, decoded.is_measured, std::move(decoded.row_sample),
+                 std::move(decoded.functional_deps),
+                 std::move(decoded.extended_stats));
     *st = std::move(live);
     return true;
   };
@@ -4400,16 +4401,22 @@ void MaybeLoadFreshTlcsStats(const Table& tbl,
       lstable != nullptr && lstable->is_persistent_tlcs &&
       lstable->layout_generation == gen &&
       lstable->first_pid == tbl.FirstPageId()) {
-    loaded =
-        try_load_tlcs(lstable->serialized_column_stats, lstable->total_rows);
+    ASSIGN_OR_RETURN(
+        bool, ok,
+        try_load_tlcs(lstable->serialized_column_stats, lstable->total_rows));
+    loaded = ok;
   }
   if (!loaded) {
     if (const auto tlcs = tbl.GetBackingTlcsStore();
         tlcs != nullptr && tlcs->LayoutGeneration() == gen &&
         tlcs->FirstPageId() == tbl.FirstPageId()) {
-      (void)try_load_tlcs(tlcs->SerializedColumnStats(), tlcs->TotalRows());
+      ASSIGN_OR_RETURN(
+          bool, ok,
+          try_load_tlcs(tlcs->SerializedColumnStats(), tlcs->TotalRows()));
+      (void)ok;
     }
   }
+  return Status::kSuccess;
 }
 
 // Collects all FROM aliases appearing on a null-supplying side of any outer
@@ -4798,7 +4805,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     const Str& phys = PhysName(input_query.aliases_, rel);
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl, ctx.GetTable(phys));
     ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, st, ctx.GetStats(phys));
-    MaybeLoadFreshTlcsStats(*tbl, &st);
+    RETURN_IF_FAIL(MaybeLoadFreshTlcsStats(*tbl, &st));
     rctx.tables.emplace(rel, std::move(tbl));
     rctx.statistics.emplace(rel, std::move(st));
   }
@@ -5654,7 +5661,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         if (tbl_or.HasValue() && st_or.HasValue()) {
           std::shared_ptr<Table> tbl = std::move(tbl_or).MoveValue();
           std::shared_ptr<TableStatistics> st = std::move(st_or).MoveValue();
-          MaybeLoadFreshTlcsStats(*tbl, &st);
+          RETURN_IF_FAIL(MaybeLoadFreshTlcsStats(*tbl, &st));
           std::unordered_map<Str, Col> inner_col_map;
           std::unordered_map<Str, Col> inner_only_col_map;
           const Schema& tsc = tbl->GetSchema();

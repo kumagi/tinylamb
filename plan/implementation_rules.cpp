@@ -494,10 +494,46 @@ cost_model::PlanCost ComputeFullScanPlanCost(const Table& tbl, const TS& st,
                                                     base.GetSchema(), 0)))
              : tb;
   const double wscale = std::clamp(std::sqrt(ToD(tb) / 32.0), 1.0, 4.0);
-  const double ratio = std::clamp(ToD(rb) / ToD(tb), 0.1, 1.0);
   const auto tlcs = tbl.GetBackingTlcsStore();
+  double ratio = std::clamp(ToD(rb) / ToD(tb), 0.1, 1.0);
+  if (tlcs && narrow && st.Columns() == tbl.GetSchema().ColumnCount()) {
+    double total_comp = 0.0;
+    bool all_comp = st.Columns() > 0;
+    for (size_t c = 0; c < st.Columns(); ++c) {
+      const uint64_t cb = st.Column(c).CompressedBytes();
+      if (cb == 0) {
+        all_comp = false;
+        break;
+      }
+      total_comp += ToD(cb);
+    }
+    if (all_comp && total_comp > 0.0) {
+      double kept_comp = 0.0;
+      bool kept_ok = true;
+      for (size_t i = 0; i < base.GetSchema().ColumnCount(); ++i) {
+        const int off =
+            tbl.GetSchema().Offset(base.GetSchema().GetColumn(i).Name());
+        if (off < 0 || ToSz(off) >= st.Columns()) {
+          kept_ok = false;
+          break;
+        }
+        kept_comp += ToD(st.Column(ToSz(off)).CompressedBytes());
+      }
+      if (kept_ok) {
+        ratio = std::clamp(kept_comp / total_comp, 0.1, 1.0);
+      }
+    }
+  }
   const double pfac = tlcs ? (0.15 + (0.85 * ratio)) : (0.4 + (0.6 * ratio));
   double tfac = tlcs ? cost_model::kDefaultWeights.tlcs_column_decode : 1.0;
+  if (tlcs && st.PhysicalStats().has_value()) {
+    const PhysicalTableStats& phys = *st.PhysicalStats();
+    if (phys.tlcs_compressed_bytes > 0 && phys.tlcs_uncompressed_bytes > 0) {
+      tfac *= std::clamp(
+          ToD(phys.tlcs_compressed_bytes) / ToD(phys.tlcs_uncompressed_bytes),
+          0.1, 1.0);
+    }
+  }
   const uint32_t blks = tlcs ? tlcs->BlockCount() : 0;
   if (const auto& peeks = base.PeekCompares(); blks > 0 && !peeks.empty()) {
     const uint32_t step = blks <= 64 ? 1 : (blks + 63) / 64;
@@ -549,6 +585,20 @@ SearchIndexEstimate EstimateSearchIndexSelectivity(const TS& st,
   if (bigrams.empty()) {
     return {};
   }
+  const double rows =
+      std::max(1.0, nominal_rows > 0.0 ? nominal_rows : ToD(st.Rows()));
+  const double min_sel = std::max(1.0 / rows, 0.0005);
+  if (col_slot < st.Columns()) {
+    const ColumnStats& cs = st.Column(col_slot);
+    if (cs.BigramDf() != nullptr) {
+      if (const auto sel = cs.EstimateBigramSelectivity(query, st.IsSampled());
+          sel.has_value()) {
+        return SearchIndexEstimate{
+            .distinct_bigrams = bigrams.size(),
+            .selectivity = std::clamp(*sel, min_sel, 1.0)};
+      }
+    }
+  }
   double avg_len = 64.0;
   if (col_slot < st.Columns()) {
     const double w = st.Column(col_slot).AvgWidthBytes();
@@ -556,16 +606,15 @@ SearchIndexEstimate EstimateSearchIndexSelectivity(const TS& st,
       avg_len = w;
     }
   }
-  constexpr double kBigramDomain = 1024.0;
+  // Fallback when BigramDfStats is absent (un-analyzed or synthetic stats):
+  // approximate single-bigram hit rate over the 26x26 folded-ASCII letter grid.
+  constexpr double kAsciiLetterBigrams = 26.0 * 26.0;
   const double clamped_len = std::clamp(avg_len, 2.0, 4096.0);
   const double p_gram =
-      std::clamp((clamped_len - 1.0) / kBigramDomain, 0.005, 0.85);
+      std::clamp((clamped_len - 1.0) / kAsciiLetterBigrams, 0.005, 0.85);
   // Adjacent bigrams are correlated, so attenuate additional grams with 0.5
   // weight capped to avoid collapsing selectivity on long literals.
   const double w_eff = 1.0 + (0.5 * std::min(6.0, ToD(bigrams.size() - 1)));
-  const double rows =
-      std::max(1.0, nominal_rows > 0.0 ? nominal_rows : ToD(st.Rows()));
-  const double min_sel = std::max(1.0 / rows, 0.0005);
   return SearchIndexEstimate{
       .distinct_bigrams = bigrams.size(),
       .selectivity = std::clamp(std::pow(p_gram, w_eff), min_sel, 1.0)};
@@ -914,17 +963,62 @@ bool DeliversProbeOrder(const Plan& p, const Cols& cols) {
          p->IsOrderedBy(ToColumnExprs(cols), Bools(cols.size(), true));
 }
 
+const IndexStats* FindIndexStats(const TS& st, const Index& idx) {
+  const auto* indexes = st.Indexes();
+  if (indexes == nullptr) {
+    return nullptr;
+  }
+  const uint64_t root = static_cast<uint64_t>(idx.Root());
+  for (const IndexStats& is : *indexes) {
+    if (root != 0 && is.root_pid != 0) {
+      if (is.root_pid == root) {
+        return &is;
+      }
+      continue;
+    }
+    if (!idx.sc_.name_.empty() &&
+        IdentifierEquals(is.index_name, idx.sc_.name_)) {
+      return &is;
+    }
+  }
+  return nullptr;
+}
+
+double IndexBloatFactor(const TS& st, const Index& idx) {
+  const IndexStats* is = FindIndexStats(st, idx);
+  if (is == nullptr || is->entry_count == 0) {
+    return 1.0;
+  }
+  const double bloat = is->BloatRatio();
+  return std::isfinite(bloat) ? std::clamp(bloat, 1.0, 4.0) : 1.0;
+}
+
 double EqualityPrefixRows(const TS& st, const Index& idx, const Vals& eq_vals) {
   if (st.Rows() == 0) {
     return 0;
   }
-  double rows = ToD(st.Rows());
+  const double total = ToD(st.Rows());
+  double rows = total;
+  double min_single = total;
   const size_t n = std::min(eq_vals.size(), idx.sc_.key_.size());
   for (size_t k = 0; k < n && idx.sc_.key_[k] < st.Columns(); ++k) {
     const ColumnStats& cs = st.Column(idx.sc_.key_[k]);
-    const double sel =
-        cs.Unmeasured() ? 1.0 : cs.EstimateEqual(eq_vals[k]) / ToD(st.Rows());
-    rows *= std::clamp(sel, 0.0, 1.0);
+    const double sel = std::clamp(
+        cs.Unmeasured() ? 1.0 : cs.EstimateEqual(eq_vals[k]) / total, 0.0, 1.0);
+    rows *= sel;
+    min_single = std::min(min_single, total * sel);
+  }
+  if (n >= 2 && rows > 0.0) {
+    if (const IndexStats* is = FindIndexStats(st, idx);
+        is != nullptr && n - 1 < is->prefix_ndv.size() &&
+        is->prefix_ndv[n - 1] > 0) {
+      // Guard correlated composite prefixes against independence
+      // under-estimation without inflating above any single-column estimate,
+      // while still preserving exact 0-row and MCV skew.
+      const double pndv_rows =
+          std::min(min_single, total / ToD(is->prefix_ndv[n - 1]));
+      rows = std::max(rows, pndv_rows);
+    }
   }
   return rows;
 }
@@ -1459,6 +1553,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
               1.0 * ((!filter && card_ov.has_value()) ? std::min(ndv, base_rows)
                                                       : ndv);
         }
+        cost *= IndexBloatFactor(st, idx);
         const double out_rows = card_ov.value_or(unmeasured_rows * fsel);
         push(fin(std::move(p), false), cost, out_rows);
       }
@@ -1638,7 +1733,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       double cost = (has_rng && (acc > 0 || card_ov.has_value()))
                         ? eff_acc * (cov ? 1.0 : rpen * heap_fetch)
                         : std::max(1.0, eff_acc) * (cov ? 1.0 : heap_fetch);
-      cost = std::max(1.0, cost * (cov ? kCoveringIndexCostFactor : 1.0));
+      cost = std::max(1.0, cost * (cov ? kCoveringIndexCostFactor : 1.0) *
+                               IndexBloatFactor(st, idx));
       const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
       push(std::move(p), cost, rows);
     }
@@ -2060,7 +2156,9 @@ bool IsForeignKeyTo(const BP& fk_side, const CN& fk_col, const BP& pk_side,
   const std::string_view parent_tbl = pk_tbl->GetSchema().Name();
   const std::string& parent_col =
       pk_tbl->GetSchema().GetColumn(ToSz(pk_slot)).Name().name;
-  for (const TableForeignKey& fk : fk_tbl->EnforcedForeignKeys()) {
+  // Strictly Estimate-only: JoinCardinality CE may use NOT ENFORCED FKs;
+  // never call IsForeignKeyTo from rewrite/elimination rules.
+  for (const TableForeignKey& fk : fk_tbl->AllForeignKeysForEstimation()) {
     if (fk.child_columns.size() == 1 && fk.parent_columns.size() == 1 &&
         IdentifierEquals(fk.child_columns[0], child_col) &&
         IdentifierEquals(fk.parent_table, parent_tbl) &&
@@ -2268,7 +2366,7 @@ double SoundLinfUpper(const ColumnStats& base_col, double base_l1,
     return 0.0;
   }
   double best = proven_unique ? std::min(1.0, base_l1) : 0.0;
-  if (base_col.NormsExactUpper()) {
+  if (base_col.NormsExactUpper() || base_col.LinfExactUpper()) {
     if (const double linf = base_col.DegreeLinfNorm();
         std::isfinite(linf) && linf > 0.0) {
       const double clamped = std::min(linf, base_l1);
@@ -2290,6 +2388,8 @@ double SoundL2Upper(const ColumnStats& base_col, double base_l1,
       const double clamped = std::min(l2, base_l1);
       best = best > 0.0 ? std::min(best, clamped) : clamped;
     }
+  }
+  if (base_col.NormsExactUpper() || base_col.LinfExactUpper()) {
     if (const double linf = base_col.DegreeLinfNorm();
         std::isfinite(linf) && linf > 0.0 && linf <= 1.0 + 1e-9) {
       const double unit_l2 = std::sqrt(base_l1);

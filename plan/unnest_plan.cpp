@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -305,12 +306,31 @@ UnnestLenEstimate EstimateUnnestLength(const TableStatistics* child_stats,
     if (uoff < child_stats->Columns() &&
         child_stats->Column(uoff).IsMeasured()) {
       const ColumnStats& cs = child_stats->Column(uoff);
-      const double tot = static_cast<double>(cs.NonNullCount()) +
-                         static_cast<double>(cs.NullCount());
+      const uint64_t nn = cs.NonNullCount();
+      const uint64_t nulls = cs.NullCount();
+      const double tot = static_cast<double>(nn) + static_cast<double>(nulls);
       if (tot > 0.0) {
+        if (const CompositeColumnStats* comp = cs.CompositeStats();
+            comp != nullptr) {
+          if (const auto* arr = std::get_if<ArrayColumnStats>(&comp->data);
+              arr != nullptr && std::isfinite(arr->avg_len)) {
+            const uint64_t empty = std::min(arr->empty_count, nn);
+            const uint64_t non_empty = nn - empty;
+            est.known = true;
+            est.empty_or_null_frac = std::clamp(
+                (static_cast<double>(nulls) + static_cast<double>(empty)) / tot,
+                0.0, 1.0);
+            est.non_empty_len =
+                non_empty > 0
+                    ? std::max(0.0, (arr->avg_len * static_cast<double>(nn)) /
+                                        static_cast<double>(non_empty))
+                    : 0.0;
+            return est;
+          }
+        }
         est.known = true;
-        est.empty_or_null_frac = static_cast<double>(cs.NullCount()) / tot;
-        est.non_empty_len = cs.NonNullCount() == 0 ? 0.0 : kDefaultUnnestLen;
+        est.empty_or_null_frac = static_cast<double>(nulls) / tot;
+        est.non_empty_len = nn == 0 ? 0.0 : kDefaultUnnestLen;
       }
     }
   }
