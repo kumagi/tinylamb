@@ -5,7 +5,9 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
+#include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/tile_view_adapter.hpp"
@@ -122,3 +124,172 @@ inline Expression MakeWindowCall(
 }
 
 }  // namespace tinylamb::pipeline_p3b_test
+
+namespace tinylamb::pipeline_tile_test {
+
+inline bool TileHasAnyZoneMap(const TileView& tile) noexcept {
+  for (size_t c = 0; c < tile.ColumnCount(); ++c) {
+    if (tile.ZoneMapAt(c) != nullptr) return true;
+  }
+  return false;
+}
+
+inline StatusOr<bool> TestNextChunk(PipelineSource& src, PipelineContext* ctx,
+                                    DataChunk* out,
+                                    size_t max_rows = kDefaultVectorSize) {
+  out->Reset();
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSIGN_OR_RETURN(bool, got, src.NextTile(ctx, arena, &tile, max_rows));
+  if (!got) return false;
+  RETURN_IF_FAIL(
+      MaterializeTileToDataChunk(tile, out, nullptr, TileHasAnyZoneMap(tile)));
+  return true;
+}
+
+inline StatusOr<bool> TestNextChunkParallel(
+    PipelineSource& src, PipelineContext* ctx, size_t worker_id, DataChunk* out,
+    size_t max_rows = kDefaultVectorSize) {
+  out->Reset();
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSIGN_OR_RETURN(
+      bool, got, src.NextTileParallel(ctx, worker_id, arena, &tile, max_rows));
+  if (!got) return false;
+  RETURN_IF_FAIL(
+      MaterializeTileToDataChunk(tile, out, nullptr, TileHasAnyZoneMap(tile)));
+  return true;
+}
+
+inline StatusOr<bool> TestPullChunk(PipelineSource& src, PipelineContext* ctx,
+                                    std::optional<size_t> worker,
+                                    DataChunk* out, size_t limit,
+                                    PipelineWeights* weights) {
+  out->Reset();
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSIGN_OR_RETURN(bool, got,
+                   src.PullTile(ctx, worker, arena, &tile, limit, weights));
+  if (!got) return false;
+  RETURN_IF_FAIL(
+      MaterializeTileToDataChunk(tile, out, nullptr, TileHasAnyZoneMap(tile)));
+  return true;
+}
+
+inline Status TestConsumeChunk(PipelineSink& sink, PipelineContext* ctx,
+                               size_t worker_id, const DataChunk& input) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(input, arena, &tile));
+  return sink.ConsumeTile(ctx, worker_id, tile);
+}
+
+inline StatusOr<bool> TestTryConsumeWeightedChunk(
+    PipelineSink& sink, PipelineContext* ctx, size_t worker_id,
+    const DataChunk& input, std::span<const uint32_t> weights) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(input, arena, &tile));
+  return sink.TryConsumeWeightedTile(ctx, worker_id, tile, weights);
+}
+
+inline Status TestProcessChunk(PipelineOperator& op, PipelineContext* ctx,
+                               const DataChunk& input, DataChunk* output,
+                               bool* exhausted) {
+  output->Reset();
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView in_tile;
+  TileView out_tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(input, arena, &in_tile));
+  RETURN_IF_FAIL(op.ProcessTile(ctx, in_tile, arena, &out_tile, exhausted));
+  return MaterializeTileToDataChunk(out_tile, output, nullptr,
+                                    TileHasAnyZoneMap(out_tile));
+}
+
+inline Status TestProcessPassThroughChunk(PipelineOperator& op,
+                                          PipelineContext* ctx,
+                                          const DataChunk& input,
+                                          DataChunk* output, bool* exhausted,
+                                          bool* passed_through) {
+  output->Reset();
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView in_tile;
+  TileView out_tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(input, arena, &in_tile));
+  RETURN_IF_FAIL(op.ProcessTilePassThrough(ctx, in_tile, arena, &out_tile,
+                                           exhausted, passed_through));
+  if (*passed_through) return Status::kSuccess;
+  return MaterializeTileToDataChunk(out_tile, output, nullptr,
+                                    TileHasAnyZoneMap(out_tile));
+}
+
+inline Status TestProcessOwnedChunk(PipelineOperator& op, PipelineContext* ctx,
+                                    DataChunk* input, DataChunk* output,
+                                    bool* exhausted, bool* passed) {
+  output->Reset();
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView in_tile;
+  TileView out_tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(*input, arena, &in_tile));
+  RETURN_IF_FAIL(
+      op.ProcessTileOwned(ctx, &in_tile, arena, &out_tile, exhausted, passed));
+  if (*passed) return Status::kSuccess;
+  return MaterializeTileToDataChunk(out_tile, output, nullptr,
+                                    TileHasAnyZoneMap(out_tile));
+}
+
+inline Status TestApplyOperatorChain(
+    PipelineContext* ctx,
+    std::span<const std::shared_ptr<PipelineOperator>> ops, DataChunk* chunk,
+    DataChunk* /*scratch*/, bool* exhausted, bool materialize_selection = true,
+    std::optional<JitBatchKernel>* cached_kernel = nullptr) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  TileView scratch_tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(*chunk, arena, &tile));
+  RETURN_IF_FAIL(ApplyOperatorChainTile(ctx, ops, arena, &tile, &scratch_tile,
+                                        exhausted, materialize_selection,
+                                        cached_kernel));
+  return MaterializeTileToDataChunk(tile, chunk, nullptr,
+                                    TileHasAnyZoneMap(tile));
+}
+
+inline StatusOr<bool> TestPullStreamChunk(
+    PipelineContext* ctx, PipelineSource* src,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* out,
+    size_t max_rows, bool* stream_eof,
+    std::optional<size_t> parallel_worker_id = std::nullopt) {
+  out->Reset();
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSIGN_OR_RETURN(bool, got,
+                   PullStreamTile(ctx, src, ops, arena, &tile, max_rows,
+                                  stream_eof, parallel_worker_id));
+  if (!got) return false;
+  RETURN_IF_FAIL(
+      MaterializeTileToDataChunk(tile, out, nullptr, TileHasAnyZoneMap(tile)));
+  return true;
+}
+
+inline std::shared_ptr<TileVectorSource> MakeTestTileSource(
+    const std::vector<DataChunk>& chunks, std::string label = "TileVector",
+    std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache =
+        std::nullopt) {
+  std::vector<TileView> tiles;
+  tiles.reserve(chunks.size());
+  for (const DataChunk& c : chunks) {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    CHECK(TileViewFromDataChunk(c, arena, &tile).ok());
+    auto pin = arena.FreezeToPin();
+    CHECK(pin.HasValue());
+    if (pin.Value()) tile.AddPin(pin.MoveValue());
+    tiles.push_back(std::move(tile));
+  }
+  return std::make_shared<TileVectorSource>(std::move(tiles), std::move(label),
+                                            std::move(guard),
+                                            std::move(grant_cache));
+}
+
+}  // namespace tinylamb::pipeline_tile_test
