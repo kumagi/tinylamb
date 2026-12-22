@@ -38,6 +38,8 @@ struct PipelineLoweringOptions {
   bool keep_plan_explain_text{false};
   // True for EXPLAIN/Dump callers so blocking stages snapshot explain text.
   bool capture_explain{false};
+  // True when the caller wants per-plan-node RuntimeFacts (e.g. CE feedback).
+  bool collect_runtime_facts{false};
   // SQL requests sizing after the last estimate-changing rewrite. Direct
   // callers can still pin the maximum worker count explicitly.
   static constexpr size_t kAutoDop = 0;

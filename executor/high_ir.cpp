@@ -383,6 +383,7 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
   if (prepared) prepared->reset();
   PipelineGraph graph;
   graph.capture_explain = options.capture_explain;
+  graph.collect_runtime_facts = options.collect_runtime_facts;
   graph.subquery_executor = options.subquery_executor;
   if (options.keep_plan_explain_text && plan != nullptr) {
     std::ostringstream oss;

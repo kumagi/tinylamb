@@ -97,6 +97,8 @@ struct LowerCtx {
   Status Output(LoweredStream* out) const;
   Status Emit(size_t id, LoweredStream* out,
               vector<size_t>* output_slots = nullptr) const;
+  Status EmitImpl(size_t id, LoweredStream* out,
+                  vector<size_t>* output_slots = nullptr) const;
   Status BindInputColumns(const HighInput& input, LoweredStream& stream,
                           vector<size_t>& layout, bool binds_columns) const;
   Status Input(LoweredStream* stream, vector<size_t>* layout = nullptr,
@@ -839,6 +841,10 @@ shared_ptr<OocHashJoinContext> MakeHashState(PipelineGraph* graph,
 void ScheduleHashBuild(PipelineGraph* graph, const LambOp& producer,
                        const shared_ptr<OocHashJoinContext>& join_ctx,
                        SrcPtr src, OpVec ops, RptLoweringTracker* rpt) {
+  if (producer.resource_id && join_ctx != nullptr &&
+      (rpt == nullptr || !rpt->recording_transfer_scan)) {
+    join_ctx->spec.join_resource_id = producer.resource_id;
+  }
   const char* label = join_ctx->spec.build_left ? "HashBuildLeft" : "HashBuild";
   const bool is_leaf_scan =
       Dyn<const ParallelTableScanSource>(src.get()) != nullptr ||
@@ -1988,6 +1994,50 @@ Status HighProgram::BuildRegions(TransactionContext& ctx,
 
 Status LowerCtx::Emit(size_t id, LoweredStream* out,
                       vector<size_t>* output_slots) const {
+  RETURN_IF_FAIL(EmitImpl(id, out, output_slots));
+  const auto& reg = graph->runtime_facts;
+  if (!reg || (rpt != nullptr && rpt->recording_transfer_scan)) {
+    return Status::kSuccess;
+  }
+  const auto code = high.Instructions();
+  if (id >= code.size()) return Status::kSuccess;
+  const LambOp& ins = code[id];
+  if (ins.resource_id == 0 || out->source == nullptr) {
+    return Status::kSuccess;
+  }
+  for (const auto& edge : ins.inputs) {
+    if (edge.producer < code.size()) {
+      reg->AddChildEdge(ins.resource_id, code[edge.producer].resource_id);
+    }
+  }
+  auto src_counter = reg->Ensure(out->source->MutableRuntimeFactCounter());
+  reg->BindRfSource(ins.resource_id, src_counter);
+  if (ins.op == HighOp::kScan && ins.Scan() && !ins.Scan()->peek.empty()) {
+    // docs/ir/74-lambir.md §4.12: peek-filtered scans emit post-filter rows,
+    // so omit the scan's own pre-filter count rather than misreporting.
+    reg->MarkPeekFiltered(out->source.get());
+    return Status::kSuccess;
+  }
+  if (ins.op == HighOp::kFilter) {
+    reg->ClearPeekFiltered(out->source.get());
+  }
+  PipelineOperator* anchor_op = nullptr;
+  for (auto it = out->operators.rbegin(); it != out->operators.rend(); ++it) {
+    if (*it != nullptr && !(*it)->IsPassThrough()) {
+      anchor_op = it->get();
+      break;
+    }
+  }
+  if (anchor_op != nullptr) {
+    reg->Attach(anchor_op->MutableRuntimeFactCounter(), ins.resource_id);
+  } else if (!reg->IsPeekFiltered(out->source.get())) {
+    reg->Attach(out->source->MutableRuntimeFactCounter(), ins.resource_id);
+  }
+  return Status::kSuccess;
+}
+
+Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
+                          vector<size_t>* output_slots) const {
   const auto code = high.Instructions();
   RETURN_IF_FAIL(high.GetStatus());
   if (id >= code.size())
@@ -2224,6 +2274,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                      exact = si->exact](auto& scan) {
                       scan.SetSearchIndexHint(pos, query, exact);
                     });
+                if (graph->runtime_facts &&
+                    (rpt == nullptr || !rpt->recording_transfer_scan)) {
+                  graph->runtime_facts->DetachResourceIds(
+                      out->source->MutableRuntimeFactCounter());
+                }
               }
             }
           } else {
@@ -2258,6 +2313,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                        exact = matched->exact](auto& scan) {
                         scan.SetSearchIndexHint(i, query, exact);
                       });
+                  if (graph->runtime_facts &&
+                      (rpt == nullptr || !rpt->recording_transfer_scan)) {
+                    graph->runtime_facts->DetachResourceIds(
+                        out->source->MutableRuntimeFactCounter());
+                  }
                   bound = true;
                   break;
                 }
@@ -2392,6 +2452,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                         scan.SetRowFilter(simple_conjuncts, simple_filter,
                                           simple_programs);
                       });
+                  if (graph->runtime_facts &&
+                      (rpt == nullptr || !rpt->recording_transfer_scan)) {
+                    graph->runtime_facts->DetachResourceIds(
+                        out->source->MutableRuntimeFactCounter());
+                  }
                 }
               }
             }
@@ -2409,6 +2474,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                    programs = std::move(programs)](auto& scan) {
                     scan.SetRowFilter(conjuncts, filter, programs);
                   });
+              if (graph->runtime_facts &&
+                  (rpt == nullptr || !rpt->recording_transfer_scan)) {
+                graph->runtime_facts->DetachResourceIds(
+                    out->source->MutableRuntimeFactCounter());
+              }
               enforced = true;
             }
           }
@@ -2774,6 +2844,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           if (auto* cov = Dyn<IndexOnlyScan>(ses->Underlying().get());
               cov != nullptr && cov->TryEnableKeyDeduplication()) {
             ses->DisableReset();
+            if (graph->runtime_facts &&
+                (rpt == nullptr || !rpt->recording_transfer_scan)) {
+              graph->runtime_facts->DetachResourceIds(
+                  out->source->MutableRuntimeFactCounter());
+            }
           }
         }
       }
@@ -3923,6 +3998,12 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
         "Rules fired: lamb:R7a=" + std::to_string(query.transfers.size()) +
         "\n";
   }
+  if ((graph->capture_explain || graph->collect_runtime_facts) &&
+      !graph->state_plan) {
+    graph->runtime_facts = make_shared<RuntimeFactRegistry>();
+  } else {
+    graph->runtime_facts.reset();
+  }
   LoweredStream output;
   RptLoweringTracker tracker;
   vector<std::pair<shared_ptr<OocTransferFilterBuildSink>, const HighTransfer*>>
@@ -4087,6 +4168,9 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
                       high,    query.transfers.empty() ? nullptr : &tracker,
                       nullptr, frame};
   RETURN_IF_FAIL(main.Output(&output));
+  if (graph->runtime_facts) {
+    graph->runtime_facts->FinishLowering();
+  }
   for (const auto& [sink, edge] : standalone_sinks) {
     if (const auto it = tracker.main_leaf_sources.find(edge->target);
         it != tracker.main_leaf_sources.end()) {
