@@ -2674,11 +2674,6 @@ TEST(StageOptTest, U4bStageProgramEighteenFamiliesAndStageEditor) {
 }
 
 TEST(StageOptTest, U4cKnownBitsLogicalShiftAndBoolCanonicalNoLaundering) {
-  static_assert(!MayRaiseObservableError(ErrorClass::kTotal));
-  static_assert(!MayRaiseObservableError(ErrorClass::kDeopt));
-  static_assert(MayRaiseObservableError(ErrorClass::kDataError));
-  static_assert(MayRaiseObservableError(ErrorClass::kFatal));
-  static_assert(MayRaiseObservableError(OpTraits{}.error_class));
   static_assert(KnownBits::Lshr(KnownBits::Constant(-1), 63).ToIntRange() ==
                 IntRange::Singleton(1));
   static_assert(KnownBits::Shl(KnownBits::Constant(3), 64).ToIntRange() ==

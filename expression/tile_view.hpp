@@ -176,7 +176,6 @@ class TileArena {
   }
   [[nodiscard]] size_t CapacityBytes() const noexcept;
   [[nodiscard]] size_t UsedBytes() const noexcept;
-  [[nodiscard]] size_t SlabCount() const noexcept { return slabs_.size(); }
   [[nodiscard]] TileArenaBilling Billing() const noexcept { return billing_; }
 
  private:
@@ -297,10 +296,6 @@ struct TileColumnView {
   [[nodiscard]] DecimalLayout GetDecimalLayout() const noexcept {
     return phys_type.ToDecimalLayout();
   }
-  [[nodiscard]] bool IsAlignedAndPadded() const noexcept {
-    return repr.alignment >= kTileAlignBytes &&
-           repr.tail_padding_bytes >= kTileTailPadBytes;
-  }
 
   [[nodiscard]] bool IsNullPhysical(uint32_t phys_row) const noexcept {
     assert(phys_row < phys_rows);
@@ -316,7 +311,6 @@ struct TileColumnView {
   [[nodiscard]] uint32_t DictCodeAt(uint32_t phys_row) const noexcept;
   [[nodiscard]] uint32_t RleRunIndex(uint32_t phys_row) const noexcept;
   [[nodiscard]] int64_t ForBpValueAt(uint32_t phys_row) const noexcept;
-  [[nodiscard]] uint64_t RowRefAt(uint32_t phys_row) const noexcept;
 
   // Cold/boundary cell materialization (not valid for unresolved kRowRef).
   [[nodiscard]] Value ValueAtPhysical(uint32_t phys_row) const;
@@ -335,12 +329,6 @@ struct TileColumnView {
       TileArena& arena, AliasSetId alias_set = ReprFacts::kUnknownAliasSet);
   [[nodiscard]] static StatusOr<TileColumnView> MakeConstValue(
       const Value& value, uint32_t phys_rows, TileArena& arena,
-      AliasSetId alias_set = ReprFacts::kUnknownAliasSet);
-  [[nodiscard]] static StatusOr<TileColumnView> MakeRle(
-      ValueType logical_type, PhysType phys_type, const void* run_values,
-      const uint32_t* run_ends, const uint64_t* run_null_bm, uint32_t run_count,
-      uint32_t phys_rows, uint64_t run_id, TileArena& arena,
-      Collation collation = Collation::kNone,
       AliasSetId alias_set = ReprFacts::kUnknownAliasSet);
 };
 static_assert(std::is_trivially_copyable_v<TileColumnView>);
@@ -384,10 +372,9 @@ class TileColumnWriter {
     return static_cast<T*>(data_);
   }
   [[nodiscard]] uint64_t* NullBitmap() const noexcept { return null_bm_; }
-  [[nodiscard]] uint32_t Capacity() const noexcept { return max_rows_; }
   [[nodiscard]] bool Active() const noexcept { return active_; }
 
-  // Publishes `actual_rows <= Capacity()`. Masks trailing bits in the final
+  // Publishes `actual_rows <= max_rows`. Masks trailing bits in the final
   // null-bitmap word, computes `null_count` via `std::popcount` when
   // `known_null_count` is omitted, clears `null_bm` to `nullptr` when
   // `null_count == 0`, zeroes NULL `StringSlice` lanes (so `slice_zero_padded`
@@ -451,10 +438,6 @@ class TileView {
     CHECK_MSG(slot < cols_.size(), "TileView::Col out of range");
     return cols_[slot];
   }
-  [[nodiscard]] TileColumnView& MutableCol(size_t slot) noexcept {
-    CHECK_MSG(slot < cols_.size(), "TileView::MutableCol out of range");
-    return cols_[slot];
-  }
   [[nodiscard]] std::span<const TileColumnView> Columns() const noexcept {
     return cols_;
   }
@@ -482,9 +465,6 @@ class TileView {
     selection_ = nullptr;
     sel_count_ = 0;
   }
-  [[nodiscard]] TileView WithSelection(const uint32_t* phys_indices,
-                                       uint32_t count,
-                                       BufferPin pin = {}) const;
 
   // Slices logical rows to `[offset, offset + count)`. Zero-copy when already
   // selected (or `offset == 0 && count == Size()`); otherwise allocates a
@@ -512,7 +492,6 @@ class TileView {
   // outer-join NULL extension can never be treated as proven non-NULL.
   [[nodiscard]] const ZoneMap* ZoneMapAt(size_t slot) const noexcept;
   void SetZoneMaps(std::vector<const ZoneMap*> maps);
-  void SetZoneMap(size_t slot, const ZoneMap* zm);
 
   // Lifetime pins (deduplicated by `Identity()` when non-empty).
   void AddPin(BufferPin pin);

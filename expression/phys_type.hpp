@@ -47,11 +47,6 @@ struct StringSlice {
   [[nodiscard]] std::string_view View() const noexcept {
     return {Data(), length};
   }
-  [[nodiscard]] uint32_t PrefixU32() const noexcept {
-    uint32_t v = 0;
-    std::memcpy(&v, prefix, 4);
-    return v;
-  }
   [[nodiscard]] bool IsZeroPadded() const noexcept {
     if (!IsInlined()) {
       return true;

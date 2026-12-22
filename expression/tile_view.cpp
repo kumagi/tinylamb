@@ -61,23 +61,6 @@ constexpr void SetBit(uint64_t* bm, uint32_t idx) noexcept {
   bm[idx >> 6U] |= uint64_t{1} << (idx & 63U);
 }
 
-void SetBitRange(uint64_t* bm, uint32_t begin, uint32_t end) noexcept {
-  if (begin >= end) return;
-  const size_t first_word = begin >> 6U;
-  const size_t last_word = (end - 1U) >> 6U;
-  const uint64_t first_mask = ~uint64_t{0} << (begin & 63U);
-  const uint64_t last_mask = TailWordMask(end);
-  if (first_word == last_word) {
-    bm[first_word] |= first_mask & last_mask;
-    return;
-  }
-  bm[first_word] |= first_mask;
-  for (size_t w = first_word + 1U; w < last_word; ++w) {
-    bm[w] = ~uint64_t{0};
-  }
-  bm[last_word] |= last_mask;
-}
-
 bool IsBitRangeAllOnes(const uint64_t* bm, uint32_t begin,
                        uint32_t end) noexcept {
   if (begin >= end) return true;
@@ -136,16 +119,6 @@ Status CopyNullBitmap(const uint64_t* src_bm, size_t src_words,
   *out_bm = dst;
   *out_count = count;
   return Status::kSuccess;
-}
-
-uint32_t ObservedAlignment(const void* ptr) noexcept {
-  if (ptr == nullptr) return static_cast<uint32_t>(kTileAlignBytes);
-  const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  const uintptr_t low = addr & (~addr + 1U);
-  if (low == 0 || low >= kTileAlignBytes) {
-    return static_cast<uint32_t>(kTileAlignBytes);
-  }
-  return static_cast<uint32_t>(low);
 }
 
 constexpr ReprFacts ArenaRepr(AliasSetId alias_set,
@@ -554,6 +527,7 @@ StatusOr<TileColumnView> ConvertColumnFromChunk(
     out.is_heterogeneous = cv.IsHeterogeneous();
     out.has_mixed_collation = cv.HasMixedCollation();
     out.repr = ArenaRepr(opts.alias_set);
+    out.repr.tail_padding_bytes = 0;
     return out;
   }
 
@@ -733,6 +707,9 @@ StatusOr<TileColumnView> ConvertColumnFromChunk(
   out.encoding = TileEncoding::kFlat;
   out.collation = coll;
   out.repr = ArenaRepr(opts.alias_set, true);
+  if (!pt.IsTrivial()) {
+    out.repr.tail_padding_bytes = 0;
+  }
   return out;
 }
 
@@ -1196,15 +1173,6 @@ int64_t TileColumnView::ForBpValueAt(uint32_t phys_row) const noexcept {
                           phys_type);
 }
 
-uint64_t TileColumnView::RowRefAt(uint32_t phys_row) const noexcept {
-  assert(encoding == TileEncoding::kRowRef && phys_row < phys_rows);
-  if (meta.row_ref.ref_bytes == 4) {
-    return static_cast<const uint32_t*>(data)[phys_row];
-  }
-  assert(meta.row_ref.ref_bytes == 8);
-  return static_cast<const uint64_t*>(data)[phys_row];
-}
-
 Value TileColumnView::ValueAtPhysical(uint32_t phys_row) const {
   CHECK_MSG(phys_row < phys_rows,
             "TileColumnView::ValueAtPhysical out of range");
@@ -1238,6 +1206,10 @@ bool TileColumnView::Valid() const noexcept {
     return false;
   }
   if (repr.alignment == 0 || !std::has_single_bit(repr.alignment)) {
+    return false;
+  }
+  if (encoding == TileEncoding::kFlat && !phys_type.IsTrivial() &&
+      repr.tail_padding_bytes != 0U) {
     return false;
   }
   const uintptr_t align_mask = static_cast<uintptr_t>(repr.alignment) - 1U;
@@ -1578,99 +1550,6 @@ StatusOr<TileColumnView> TileColumnView::MakeConstValue(const Value& value,
   return col;
 }
 
-StatusOr<TileColumnView> TileColumnView::MakeRle(
-    ValueType logical_type, PhysType phys_type, const void* run_values,
-    const uint32_t* run_ends, const uint64_t* run_null_bm, uint32_t run_count,
-    uint32_t phys_rows, uint64_t run_id, TileArena& arena, Collation collation,
-    AliasSetId alias_set) {
-  if (!IsValidPhysTypeForTile(phys_type)) {
-    return Status(StatusCode::kInvalidArgument);
-  }
-  if (phys_rows == 0) {
-    if (run_count != 0) {
-      return Status(StatusCode::kInvalidArgument);
-    }
-    TileColumnView col;
-    col.logical_type = logical_type;
-    col.phys_type = phys_type;
-    col.encoding = TileEncoding::kRle;
-    col.collation = collation;
-    col.repr = ArenaRepr(alias_set, false);
-    col.meta.rle = TileRleMeta{nullptr, nullptr, 0, run_id};
-    return col;
-  }
-  if (run_count == 0 || run_ends == nullptr) {
-    return Status(StatusCode::kInvalidArgument);
-  }
-  uint32_t prev = 0;
-  uint64_t null_total = 0;
-  for (uint32_t i = 0; i < run_count; ++i) {
-    const uint32_t end = run_ends[i];
-    if (end <= prev || end > phys_rows) {
-      return Status(StatusCode::kInvalidArgument);
-    }
-    if (BitAt(run_null_bm, i)) {
-      null_total += end - prev;
-    }
-    prev = end;
-  }
-  if (prev != phys_rows) {
-    return Status(StatusCode::kInvalidArgument);
-  }
-  if (phys_type.kind == PhysTypeKind::kNull && null_total != phys_rows) {
-    return Status(StatusCode::kInvalidArgument);
-  }
-  if (null_total < phys_rows && phys_type.kind != PhysTypeKind::kNull &&
-      run_values == nullptr) {
-    return Status(StatusCode::kInvalidArgument);
-  }
-
-  const uint64_t* row_null_bm = nullptr;
-  const uint64_t* effective_run_null_bm = nullptr;
-  if (null_total > 0) {
-    if (null_total == phys_rows) {
-      ASSIGN_OR_RETURN(const uint64_t*, all_ones,
-                       arena.AllocAllOnesBitmap(phys_rows));
-      row_null_bm = all_ones;
-    } else {
-      ASSIGN_OR_RETURN(uint64_t*, bm, arena.AllocNullBitmap(phys_rows, true));
-      uint32_t start = 0;
-      for (uint32_t i = 0; i < run_count; ++i) {
-        const uint32_t end = run_ends[i];
-        if (BitAt(run_null_bm, i)) {
-          SetBitRange(bm, start, end);
-        }
-        start = end;
-      }
-      row_null_bm = bm;
-    }
-    effective_run_null_bm = run_null_bm;
-  }
-
-  TileColumnView col;
-  col.data = run_values;
-  col.null_bm = row_null_bm;
-  col.phys_rows = phys_rows;
-  col.null_count = static_cast<uint32_t>(null_total);
-  col.logical_type = logical_type;
-  col.phys_type = phys_type;
-  col.encoding = TileEncoding::kRle;
-  col.collation = collation;
-  col.repr = ReprFacts{
-      .alias_set = alias_set,
-      .alignment = ObservedAlignment(run_values),
-      .tail_padding_bytes = 0,
-      .slice_zero_padded = false,
-  };
-  col.meta.rle = TileRleMeta{
-      .run_ends = run_ends,
-      .run_null_bm = effective_run_null_bm,
-      .run_count = run_count,
-      .run_id = run_id,
-  };
-  return col;
-}
-
 // ============================================================================
 // TileColumnWriter
 // ============================================================================
@@ -1921,16 +1800,6 @@ void TileView::SetSelection(const uint32_t* phys_indices,
   sel_count_ = phys_indices != nullptr ? count : 0;
 }
 
-TileView TileView::WithSelection(const uint32_t* phys_indices, uint32_t count,
-                                 BufferPin pin) const {
-  TileView copy = *this;
-  copy.SetSelection(phys_indices, count);
-  if (pin) {
-    copy.AddPin(std::move(pin));
-  }
-  return copy;
-}
-
 Status TileView::SliceInPlace(uint32_t offset, uint32_t count,
                               TileArena& arena) {
   const uint32_t cur = Size();
@@ -1994,14 +1863,6 @@ void TileView::SetZoneMaps(std::vector<const ZoneMap*> maps) {
   CHECK_MSG(maps.empty() || maps.size() == cols_.size(),
             "TileView::SetZoneMaps size mismatch");
   zone_maps_ = std::move(maps);
-}
-
-void TileView::SetZoneMap(size_t slot, const ZoneMap* zm) {
-  CHECK_MSG(slot < cols_.size(), "TileView::SetZoneMap out of range");
-  if (zone_maps_.size() < cols_.size()) {
-    zone_maps_.resize(cols_.size(), nullptr);
-  }
-  zone_maps_[slot] = zm;
 }
 
 void TileView::AddPin(BufferPin pin) {

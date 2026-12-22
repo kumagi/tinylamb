@@ -41,6 +41,60 @@ struct BudgetResetGuard {
   ~BudgetResetGuard() { budget.ResetForTest(0); }
 };
 
+TileColumnView MakeTestRle(ValueType logical_type, PhysType phys_type,
+                           const void* run_values, const uint32_t* run_ends,
+                           const uint64_t* run_null_bm, uint32_t run_count,
+                           uint32_t phys_rows, uint64_t run_id,
+                           TileArena& arena) {
+  uint32_t null_total = 0;
+  uint32_t prev = 0;
+  for (uint32_t i = 0; i < run_count; ++i) {
+    if (run_null_bm != nullptr &&
+        ((run_null_bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL) {
+      null_total += run_ends[i] - prev;
+    }
+    prev = run_ends[i];
+  }
+  const uint64_t* row_null_bm = nullptr;
+  if (null_total == phys_rows && phys_rows > 0) {
+    auto all_ones = arena.AllocAllOnesBitmap(phys_rows);
+    EXPECT_TRUE(all_ones.HasValue());
+    row_null_bm = all_ones.Value();
+  } else if (null_total > 0) {
+    auto bm_res = arena.AllocNullBitmap(phys_rows, true);
+    EXPECT_TRUE(bm_res.HasValue());
+    uint64_t* bm = bm_res.Value();
+    uint32_t start = 0;
+    for (uint32_t i = 0; i < run_count; ++i) {
+      if (run_null_bm != nullptr &&
+          ((run_null_bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL) {
+        for (uint32_t r = start; r < run_ends[i]; ++r) {
+          bm[r >> 6U] |= uint64_t{1} << (r & 63U);
+        }
+      }
+      start = run_ends[i];
+    }
+    row_null_bm = bm;
+  }
+  TileColumnView col;
+  col.data = run_values;
+  col.null_bm = row_null_bm;
+  col.phys_rows = phys_rows;
+  col.null_count = null_total;
+  col.logical_type = logical_type;
+  col.phys_type = phys_type;
+  col.encoding = TileEncoding::kRle;
+  col.repr = ReprFacts{
+      .alignment = run_values != nullptr ? uint32_t{alignof(int64_t)} : 1U};
+  col.meta.rle = TileRleMeta{
+      .run_ends = run_ends,
+      .run_null_bm = null_total > 0 ? run_null_bm : nullptr,
+      .run_count = run_count,
+      .run_id = run_id,
+  };
+  return col;
+}
+
 void ExpectAlignedAndZeroTail(const void* ptr, size_t payload_bytes) {
   ASSERT_NE(ptr, nullptr);
   EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % kTileAlignBytes, 0U);
@@ -190,12 +244,12 @@ TEST(TileViewTest, ArenaMarkRewindResetAndNonTrivialDtors) {
   zms[0].AddString(std::string(96, 'z'));
   ASSIGN_OR_ASSERT_FAIL(void*, big, arena.AllocPadded(4096));
   ASSERT_NE(big, nullptr);
-  EXPECT_GT(arena.SlabCount(), 1U);
+  EXPECT_GT(arena.CapacityBytes(), base_charged);
   EXPECT_GT(arena.ChargedBytes(), base_charged);
 
   arena.Rewind(wm);
 
-  EXPECT_EQ(arena.SlabCount(), 1U);
+  EXPECT_EQ(arena.CapacityBytes(), 1024U);
   EXPECT_EQ(arena.ChargedBytes(), base_charged);
   EXPECT_EQ(grant.UsedBytes(), base_charged);
   EXPECT_EQ(arena.Mark(), wm);
@@ -203,12 +257,11 @@ TEST(TileViewTest, ArenaMarkRewindResetAndNonTrivialDtors) {
   ASSIGN_OR_ASSERT_FAIL(void*, second, arena.AllocPadded(8192));
   ASSERT_NE(second, nullptr);
   arena.Reset();
-  EXPECT_EQ(arena.SlabCount(), 1U);
   EXPECT_EQ(arena.UsedBytes(), 0U);
   EXPECT_EQ(arena.CapacityBytes(), 1024U);
 
   TileArena moved(std::move(arena));
-  EXPECT_EQ(arena.SlabCount(), 0U);
+  EXPECT_EQ(arena.CapacityBytes(), 0U);
   EXPECT_EQ(moved.ChargedBytes(), 1024U);
   moved.ReleaseAll();
   EXPECT_EQ(grant.UsedBytes(), 0U);
@@ -217,7 +270,7 @@ TEST(TileViewTest, ArenaMarkRewindResetAndNonTrivialDtors) {
   ASSIGN_OR_ASSERT_FAIL(void*, huge, moved.AllocPadded(size_t{300} << 10));
   ASSERT_NE(huge, nullptr);
   moved.Reset();
-  EXPECT_EQ(moved.SlabCount(), 0U);
+  EXPECT_EQ(moved.CapacityBytes(), 0U);
   EXPECT_EQ(grant.UsedBytes(), 0U);
 }
 
@@ -247,7 +300,7 @@ TEST(TileViewTest, ArenaFreezeToPinAndLateDropAfterGrantDestroyed) {
     BufferPin pin2 = pin1;
     arena.Reset();
 
-    EXPECT_EQ(arena.SlabCount(), 0U);
+    EXPECT_EQ(arena.CapacityBytes(), 0U);
     EXPECT_EQ(arena.ChargedBytes(), 0U);
     EXPECT_EQ(grant.UsedBytes(), frozen_bytes);
     EXPECT_EQ(buf[0], 42);
@@ -289,7 +342,7 @@ TEST(TileViewTest, ConstNullAndConstValueAllSizes) {
     EXPECT_EQ(col.null_bm == nullptr, rows == 0);
     EXPECT_EQ(col.repr.alias_set, 7U);
     if (rows == 0 || rows == kDefaultVectorSize) {
-      EXPECT_EQ(arena.SlabCount(), 0U) << "rows=" << rows;
+      EXPECT_EQ(arena.CapacityBytes(), 0U) << "rows=" << rows;
     }
     if (rows > 0) {
       ExpectAlignedAndZeroTail(col.null_bm,
@@ -347,27 +400,21 @@ TEST(TileViewTest, RleEncodingWithAndWithoutNullRuns) {
   const uint64_t all_run_null = 0b111ULL;
   const PhysType i64{.kind = PhysTypeKind::kI64};
 
-  ASSIGN_OR_ASSERT_FAIL(
-      TileColumnView, no_null,
-      TileColumnView::MakeRle(ValueType::kInt64, i64, run_vals.data(),
-                              run_ends.data(), &zero_run_nulls, 3, 100, 11,
-                              arena));
-  ASSIGN_OR_ASSERT_FAIL(TileColumnView, with_null,
-                        TileColumnView::MakeRle(
-                            ValueType::kInt64, i64, run_vals.data(),
-                            run_ends.data(), &mid_run_null, 3, 100, 12, arena));
-  ASSIGN_OR_ASSERT_FAIL(
-      TileColumnView, all_null,
-      TileColumnView::MakeRle(ValueType::kInt64, i64, nullptr, run_ends.data(),
-                              &all_run_null, 3, 100, 13, arena));
-  ASSIGN_OR_ASSERT_FAIL(
-      TileColumnView, empty_rle,
-      TileColumnView::MakeRle(ValueType::kInt64, i64, nullptr, nullptr, nullptr,
-                              0, 0, 14, arena));
+  const TileColumnView no_null =
+      MakeTestRle(ValueType::kInt64, i64, run_vals.data(), run_ends.data(),
+                  &zero_run_nulls, 3, 100, 11, arena);
+  const TileColumnView with_null =
+      MakeTestRle(ValueType::kInt64, i64, run_vals.data(), run_ends.data(),
+                  &mid_run_null, 3, 100, 12, arena);
+  const TileColumnView all_null =
+      MakeTestRle(ValueType::kInt64, i64, nullptr, run_ends.data(),
+                  &all_run_null, 3, 100, 13, arena);
+  const TileColumnView empty_rle = MakeTestRle(
+      ValueType::kInt64, i64, nullptr, nullptr, nullptr, 0, 0, 14, arena);
   const std::array<uint32_t, 2> bad_ends = {50, 50};
-  const auto bad =
-      TileColumnView::MakeRle(ValueType::kInt64, i64, run_vals.data(),
-                              bad_ends.data(), nullptr, 2, 100, 15, arena);
+  const TileColumnView bad =
+      MakeTestRle(ValueType::kInt64, i64, run_vals.data(), bad_ends.data(),
+                  nullptr, 2, 100, 15, arena);
 
   EXPECT_TRUE(no_null.Valid());
   EXPECT_EQ(no_null.null_bm, nullptr);
@@ -390,7 +437,7 @@ TEST(TileViewTest, RleEncodingWithAndWithoutNullRuns) {
   EXPECT_TRUE(all_null.Valid());
   EXPECT_TRUE(all_null.IsAllNull());
   EXPECT_TRUE(empty_rle.Valid());
-  EXPECT_EQ(bad.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_FALSE(bad.Valid());
 }
 
 TEST(TileViewTest, ForBpEncodingLeAndMsbFirst) {
@@ -544,8 +591,8 @@ TEST(TileViewTest, RowRefEncodingU32U64AndRejectedAtBoundary) {
   DataChunk out;
 
   EXPECT_TRUE(tile.Valid());
-  EXPECT_EQ(c32.RowRefAt(1), 99U);
-  EXPECT_EQ(c64.RowRefAt(0), 1ULL << 40);
+  EXPECT_EQ(static_cast<const uint32_t*>(c32.data)[1], 99U);
+  EXPECT_EQ(static_cast<const uint64_t*>(c64.data)[0], 1ULL << 40);
   EXPECT_EQ(
       TileView::FlattenColumn(c32, nullptr, 2, arena).GetStatus().GetCode(),
       StatusCode::kInvalidArgument);
@@ -580,7 +627,8 @@ TEST(TileViewTest, ColumnWriterCommitShortTailPadScrubAndAbort) {
   const TileColumnView col = sw.Commit(3);
 
   ASSERT_TRUE(col.Valid());
-  EXPECT_TRUE(col.IsAlignedAndPadded());
+  EXPECT_GE(col.repr.alignment, kTileAlignBytes);
+  EXPECT_GE(col.repr.tail_padding_bytes, kTileTailPadBytes);
   EXPECT_EQ(col.null_count, 1U);
   EXPECT_EQ(col.null_bm[0], 0b010ULL);
   const auto* slices = col.As<StringSlice>();
@@ -994,10 +1042,8 @@ TEST(TileViewTest, ZoneMapNullRowIndexRleBitmapMismatchAndNarrowForBp) {
   alignas(64) const std::array<int64_t, 2> rv2 = {10, 20};
   const std::array<uint32_t, 2> re2 = {2, 4};
   const uint64_t rn2 = 0b01ULL;  // run 0 [0, 2) is NULL
-  ASSIGN_OR_ASSERT_FAIL(
-      TileColumnView, rle_small,
-      TileColumnView::MakeRle(ValueType::kInt64, i64, rv2.data(), re2.data(),
-                              &rn2, 2, 4, 21, arena));
+  TileColumnView rle_small = MakeTestRle(ValueType::kInt64, i64, rv2.data(),
+                                         re2.data(), &rn2, 2, 4, 21, arena);
   ASSERT_TRUE(rle_small.Valid());
   alignas(64) const uint64_t swapped_bm = 0b1100ULL;
   rle_small.null_bm = &swapped_bm;
@@ -1006,10 +1052,8 @@ TEST(TileViewTest, ZoneMapNullRowIndexRleBitmapMismatchAndNarrowForBp) {
   alignas(64) const std::array<int64_t, 3> rv3 = {1, 2, 3};
   const std::array<uint32_t, 3> re3 = {60, 130, 140};
   const uint64_t rn3 = 0b010ULL;  // run 1 [60, 130) spans 3 uint64_t words
-  ASSIGN_OR_ASSERT_FAIL(
-      TileColumnView, rle_wide,
-      TileColumnView::MakeRle(ValueType::kInt64, i64, rv3.data(), re3.data(),
-                              &rn3, 3, 140, 22, arena));
+  TileColumnView rle_wide = MakeTestRle(ValueType::kInt64, i64, rv3.data(),
+                                        re3.data(), &rn3, 3, 140, 22, arena);
   ASSERT_TRUE(rle_wide.Valid());
   alignas(64) std::array<uint64_t, 3> wide_bm = {
       rle_wide.null_bm[0], rle_wide.null_bm[1], rle_wide.null_bm[2]};

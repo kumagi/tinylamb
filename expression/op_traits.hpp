@@ -40,23 +40,9 @@ enum class ErrorClass : uint8_t {
   kFatal = 1U << 2,      // Uncatchable failure (OOM, I/O, corrupt, cancel).
 };
 
-[[nodiscard]] constexpr ErrorClass JoinErrorClass(ErrorClass a,
-                                                  ErrorClass b) noexcept {
-  return static_cast<ErrorClass>(static_cast<uint8_t>(a) |
-                                 static_cast<uint8_t>(b));
-}
-
 [[nodiscard]] constexpr bool HasErrorClass(ErrorClass mask,
                                            ErrorClass bit) noexcept {
   return (static_cast<uint8_t>(mask) & static_cast<uint8_t>(bit)) != 0;
-}
-
-// True iff `mask` may raise a user-observable error (catchable SQL error or
-// uncatchable fatal failure; `kFatal` dominates, while `kDeopt` alone is an
-// invisible speculative bailout to Tier C0).
-[[nodiscard]] constexpr bool MayRaiseObservableError(ErrorClass mask) noexcept {
-  return HasErrorClass(mask, ErrorClass::kDataError) ||
-         HasErrorClass(mask, ErrorClass::kFatal);
 }
 
 // G6/C4: order-preservation property over totally ordered non-NaN domain
@@ -138,16 +124,6 @@ struct AggregateTraits {
          op == kGreaterThanEquals;
 }
 
-[[nodiscard]] constexpr bool IsDistinctComparison(BinaryOperation op) noexcept {
-  return op == BinaryOperation::kIsDistinctFrom ||
-         op == BinaryOperation::kIsNotDistinctFrom;
-}
-
-[[nodiscard]] constexpr bool IsLogicalBinaryOp(BinaryOperation op) noexcept {
-  return op == BinaryOperation::kAnd || op == BinaryOperation::kOr ||
-         op == BinaryOperation::kXor;
-}
-
 // Reverses operand order of a comparison (`a <op> b` == `b <flip(op)> a`,
 // exact including IEEE NaN and NULL). Non-ordered ops are returned unchanged.
 [[nodiscard]] constexpr BinaryOperation FlipComparison(
@@ -164,30 +140,6 @@ struct AggregateTraits {
       return kLessThanEquals;
     default:
       return op;
-  }
-}
-
-// Returns the flipped relational comparison, or std::nullopt for
-// non-relational ops (and for kNotEquals when !allow_not_equals).
-[[nodiscard]] constexpr std::optional<BinaryOperation> TryFlipComparison(
-    BinaryOperation op, bool allow_not_equals = true) noexcept {
-  using enum BinaryOperation;
-  switch (op) {
-    case kEquals:
-      return kEquals;
-    case kNotEquals:
-      return allow_not_equals ? std::optional<BinaryOperation>(kNotEquals)
-                              : std::nullopt;
-    case kLessThan:
-      return kGreaterThan;
-    case kLessThanEquals:
-      return kGreaterThanEquals;
-    case kGreaterThan:
-      return kLessThan;
-    case kGreaterThanEquals:
-      return kLessThanEquals;
-    default:
-      return std::nullopt;
   }
 }
 
@@ -447,117 +399,6 @@ inline constexpr std::array<OpTraits, detail::kScalarFunctionIdTableSize>
   return idx < op_traits_detail::kScalarFunctionTraits.size()
              ? op_traits_detail::kScalarFunctionTraits[idx]
              : OpTraits{};
-}
-
-// O(1) constexpr trait lookup for every BinaryOperation (type-independent
-// baseline; callers refine error_class with resolved operand types/collations).
-[[nodiscard]] constexpr OpTraits GetBinaryOpTraits(
-    BinaryOperation op) noexcept {
-  using enum BinaryOperation;
-  using EC = ErrorClass;
-  using op_traits_detail::StrictScalar;
-  switch (op) {
-    case kAdd:
-      // Untyped baseline: kVarChar + kVarChar concatenates (allocates and is
-      // non-commutative); typed callers refine on numeric/interval operands.
-      return StrictScalar(EC::kDataError, /*may_alloc=*/true, false,
-                          /*comm=*/false);
-    case kMultiply:
-      return StrictScalar(EC::kDataError, false, false, /*comm=*/true);
-    case kSubtract:
-    case kDivide:
-    case kModulo:
-    case kShiftLeft:
-    case kShiftRight:
-      return StrictScalar(EC::kDataError);
-    case kEquals:
-    case kNotEquals:
-    case kLessThan:
-    case kLessThanEquals:
-    case kGreaterThan:
-    case kGreaterThanEquals: {
-      // May fail on incompatible types / collation conflict / STRUCT arity
-      // mismatch, and two non-NULL STRUCTs containing a NULL field compare to
-      // NULL in TryEvaluateBinary. Typed callers refine non_null_on_non_null
-      // to true on non-composite scalar types.
-      OpTraits tr = StrictScalar(EC::kDataError, false, /*ret_bool=*/true,
-                                 /*comm=*/(op == kEquals || op == kNotEquals));
-      tr.non_null_on_non_null = false;
-      return tr;
-    }
-    case kLike:
-    case kNotLike:
-      return StrictScalar(EC::kDataError, /*may_alloc=*/true,
-                          /*ret_bool=*/true);
-    case kIsDistinctFrom:
-    case kIsNotDistinctFrom:
-      return OpTraits{
-          .volatility = Volatility::kImmutable,
-          .error_class = EC::kDataError,
-          .null_strict = false,
-          .non_null_on_non_null = true,
-          .commutative = true,
-          .returns_bool = true,
-          .may_allocate = false,
-      };
-    case kAnd:
-    case kOr:
-      return OpTraits{
-          .volatility = Volatility::kImmutable,
-          .error_class = EC::kDataError,
-          .null_strict = false,
-          .non_null_on_non_null = true,
-          .commutative = false,  // Short-circuit order matters if RHS throws.
-          .returns_bool = true,
-          .may_allocate = false,
-          .short_circuits = true,
-      };
-    case kXor:
-      return StrictScalar(EC::kDataError, false, /*ret_bool=*/true,
-                          /*comm=*/true);
-  }
-  return OpTraits{};
-}
-
-// O(1) constexpr trait lookup for every UnaryOperation.
-[[nodiscard]] constexpr OpTraits GetUnaryOpTraits(UnaryOperation op) noexcept {
-  using enum UnaryOperation;
-  using EC = ErrorClass;
-  using op_traits_detail::StrictScalar;
-  switch (op) {
-    case kIsNull:
-    case kIsNotNull:
-      return OpTraits{
-          .volatility = Volatility::kImmutable,
-          .error_class = EC::kTotal,
-          .null_strict = false,
-          .non_null_on_non_null = true,
-          .returns_bool = true,
-          .may_allocate = false,
-      };
-    case kIsTrue:
-    case kIsNotTrue:
-    case kIsFalse:
-    case kIsNotFalse:
-      return OpTraits{
-          .volatility = Volatility::kImmutable,
-          .error_class = EC::kDataError,  // Requires canonical BOOL operand.
-          .null_strict = false,
-          .non_null_on_non_null = true,
-          .returns_bool = true,
-          .may_allocate = false,
-      };
-    case kNot:
-      return StrictScalar(EC::kDataError, false, /*ret_bool=*/true, false,
-                          /*inj=*/true, Monotonicity::kDesc);
-    case kMinus:
-      return StrictScalar(EC::kDataError, false, false, false, /*inj=*/true,
-                          Monotonicity::kDesc);
-    case kBitwiseNot:
-      return StrictScalar(EC::kTotal, false, false, false, /*inj=*/true,
-                          Monotonicity::kDesc);
-  }
-  return OpTraits{};
 }
 
 // O(1) constexpr capability lookup for every AggregationType.

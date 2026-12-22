@@ -6851,21 +6851,13 @@ TEST(ExpressionRewriteTest, OpTraitsAndComparisonHelpersAreConsistent) {
                 BinaryOperation::kGreaterThanEquals);
   static_assert(FlipComparison(BinaryOperation::kEquals) ==
                 BinaryOperation::kEquals);
-  static_assert(TryFlipComparison(BinaryOperation::kNotEquals, false) ==
-                std::nullopt);
-  static_assert(TryFlipComparison(BinaryOperation::kNotEquals, true) ==
-                BinaryOperation::kNotEquals);
-  static_assert(TryFlipComparison(BinaryOperation::kAdd) == std::nullopt);
   static_assert(NegateComparison(BinaryOperation::kLessThan) ==
                 BinaryOperation::kGreaterThanEquals);
   static_assert(IsRelationalComparison(BinaryOperation::kGreaterThan));
   static_assert(!IsRelationalComparison(BinaryOperation::kIsDistinctFrom));
-  static_assert(IsDistinctComparison(BinaryOperation::kIsNotDistinctFrom));
-  static_assert(IsLogicalBinaryOp(BinaryOperation::kXor));
 
   const OpTraits rev = GetScalarFunctionTraits(ScalarFunctionId::kByteReverse);
   const OpTraits flr = GetScalarFunctionTraits(ScalarFunctionId::kFloor);
-  const OpTraits neg = GetUnaryOpTraits(UnaryOperation::kMinus);
   const OpTraits safe_add = GetScalarFunctionTraits(ScalarFunctionId::kSafeAdd);
   const OpTraits nullif = GetScalarFunctionTraits(ScalarFunctionId::kNullif);
   const OpTraits rand_tr = GetScalarFunctionTraits(ScalarFunctionId::kRand);
@@ -6878,8 +6870,6 @@ TEST(ExpressionRewriteTest, OpTraitsAndComparisonHelpersAreConsistent) {
   EXPECT_EQ(rev.monotonicity, Monotonicity::kNone);
   EXPECT_FALSE(flr.injective);
   EXPECT_EQ(flr.monotonicity, Monotonicity::kAsc);
-  EXPECT_TRUE(neg.injective);
-  EXPECT_EQ(neg.monotonicity, Monotonicity::kDesc);
   EXPECT_TRUE(safe_add.null_strict);
   EXPECT_FALSE(safe_add.non_null_on_non_null);
   EXPECT_FALSE(safe_add.suppresses_data_error);
@@ -6889,31 +6879,18 @@ TEST(ExpressionRewriteTest, OpTraitsAndComparisonHelpersAreConsistent) {
                   .suppresses_data_error);
   EXPECT_TRUE(GetScalarFunctionTraits(ScalarFunctionId::kIserror)
                   .suppresses_data_error);
-  constexpr ErrorClass joined =
-      JoinErrorClass(ErrorClass::kDataError, ErrorClass::kDeopt);
+  constexpr auto joined =
+      static_cast<ErrorClass>(static_cast<uint8_t>(ErrorClass::kDataError) |
+                              static_cast<uint8_t>(ErrorClass::kDeopt));
   static_assert(HasErrorClass(joined, ErrorClass::kDataError));
   static_assert(HasErrorClass(joined, ErrorClass::kDeopt));
   static_assert(!HasErrorClass(joined, ErrorClass::kFatal));
-  static_assert(JoinErrorClass(ErrorClass::kTotal, ErrorClass::kDeopt) ==
-                ErrorClass::kDeopt);
-  const OpTraits joined_fatal{
-      .volatility = Volatility::kImmutable,
-      .error_class = JoinErrorClass(ErrorClass::kDataError, ErrorClass::kFatal),
-      .may_allocate = false};
+  const OpTraits joined_fatal{.volatility = Volatility::kImmutable,
+                              .error_class = static_cast<ErrorClass>(
+                                  static_cast<uint8_t>(ErrorClass::kDataError) |
+                                  static_cast<uint8_t>(ErrorClass::kFatal)),
+                              .may_allocate = false};
   EXPECT_FALSE(joined_fatal.ToEffectFlags().can_duplicate);
-  const OpTraits add_tr = GetBinaryOpTraits(BinaryOperation::kAdd);
-  const OpTraits mul_tr = GetBinaryOpTraits(BinaryOperation::kMultiply);
-  const OpTraits eq_tr = GetBinaryOpTraits(BinaryOperation::kEquals);
-  const OpTraits lt_tr = GetBinaryOpTraits(BinaryOperation::kLessThan);
-  EXPECT_TRUE(add_tr.may_allocate);
-  EXPECT_FALSE(add_tr.commutative);
-  EXPECT_FALSE(mul_tr.may_allocate);
-  EXPECT_TRUE(mul_tr.commutative);
-  EXPECT_TRUE(eq_tr.null_strict);
-  EXPECT_FALSE(eq_tr.non_null_on_non_null);
-  EXPECT_TRUE(eq_tr.commutative);
-  EXPECT_FALSE(lt_tr.non_null_on_non_null);
-  EXPECT_FALSE(lt_tr.commutative);
   for (ScalarFunctionId id :
        {ScalarFunctionId::kBitCastToInt64, ScalarFunctionId::kBitCastToUint64,
         ScalarFunctionId::kUnixDate}) {

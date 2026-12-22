@@ -4354,7 +4354,8 @@ TEST(OocTilePrimitivesTest, TileBuilderEmptyZeroColAllNullAndGrowth) {
   ASSERT_EQ(grown.Size(), 80U);
   EXPECT_EQ(grown.Col(0).null_bm, nullptr);
   EXPECT_EQ(grown.Col(0).null_count, 0U);
-  EXPECT_TRUE(grown.Col(0).IsAlignedAndPadded());
+  EXPECT_GE(grown.Col(0).repr.alignment, kTileAlignBytes);
+  EXPECT_GE(grown.Col(0).repr.tail_padding_bytes, kTileTailPadBytes);
   EXPECT_EQ(grown.Col(1).encoding, TileEncoding::kConst);
   EXPECT_TRUE(grown.Col(1).const_is_null);
   EXPECT_NE(grown.Col(1).null_bm, nullptr);
@@ -4519,11 +4520,22 @@ TEST(OocTilePrimitivesTest, TileBuilderGatherAndJoinedGatherAllEncodings) {
   rle_ends[1] = 4;
   ASSIGN_OR_ASSERT_FAIL(uint64_t*, rle_nulls, arena.AllocNullBitmap(2, true));
   rle_nulls[0] = 1ULL;
-  ASSIGN_OR_ASSERT_FAIL(
-      TileColumnView, c_rle,
-      TileColumnView::MakeRle(ValueType::kInt64,
-                              PhysType{.kind = PhysTypeKind::kI64}, rle_vals,
-                              rle_ends, rle_nulls, 2, kRows, 1, arena));
+  ASSIGN_OR_ASSERT_FAIL(uint64_t*, rle_row_nulls,
+                        arena.AllocNullBitmap(kRows, true));
+  rle_row_nulls[0] = 0b11ULL;  // run 0 [0, 2) is NULL
+  TileColumnView c_rle;
+  c_rle.data = rle_vals;
+  c_rle.null_bm = rle_row_nulls;
+  c_rle.phys_rows = kRows;
+  c_rle.null_count = 2;
+  c_rle.logical_type = ValueType::kInt64;
+  c_rle.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  c_rle.encoding = TileEncoding::kRle;
+  c_rle.repr = {.alignment = 64};
+  c_rle.meta.rle = {.run_ends = rle_ends,
+                    .run_null_bm = rle_nulls,
+                    .run_count = 2,
+                    .run_id = 1};
 
   ASSIGN_OR_ASSERT_FAIL(uint8_t*, bp_data, arena.AllocTypedPadded<uint8_t>(2));
   bp_data[0] = 0x31U;  // deltas: row0=1, row1=3 (LE 4-bit)
@@ -4635,7 +4647,8 @@ TEST(OocTilePrimitivesTest, TileCodecAndSpillableStoreRoundTrip) {
             tile.EstimateBytes() + big.size() + 500U);
 
   const std::array<uint32_t, 3> sel{1, kNullRowIndex, 0};
-  TileView selected = tile.WithSelection(sel.data(), 3);
+  TileView selected = tile;
+  selected.SetSelection(sel.data(), 3);
   std::string encoded;
   ASSERT_SUCCESS(EncodeTile(selected, &encoded));
 

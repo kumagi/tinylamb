@@ -103,7 +103,8 @@ void ExpectL22Tile(const TileView& tile) {
     const TileColumnView& col = tile.Col(c);
     EXPECT_EQ(col.null_bm == nullptr, col.null_count == 0U);
     if (col.phys_type.IsTrivial()) {
-      EXPECT_TRUE(col.IsAlignedAndPadded());
+      EXPECT_GE(col.repr.alignment, kTileAlignBytes);
+      EXPECT_GE(col.repr.tail_padding_bytes, kTileTailPadBytes);
     } else {
       EXPECT_GE(col.repr.alignment, kTileAlignBytes);
       EXPECT_EQ(col.repr.tail_padding_bytes, 0U);
@@ -1659,10 +1660,20 @@ TEST(TierC0Test, ExecuteStageAllFiveEncodingsAndNullRowIndex) {
   rends[2] = kRows;
   ASSIGN_OR_ASSERT_FAIL(uint64_t*, rnull, in_arena.AllocNullBitmap(3, true));
   rnull[0] = 1ULL << 1U;
-  ASSIGN_OR_ASSERT_FAIL(
-      TileColumnView, c_rle,
-      TileColumnView::MakeRle(VT::kInt64, PhysType{.kind = PhysTypeKind::kI64},
-                              rvals, rends, rnull, 3, kRows, 1, in_arena));
+  ASSIGN_OR_ASSERT_FAIL(uint64_t*, rrow_null,
+                        in_arena.AllocNullBitmap(kRows, true));
+  for (uint32_t r = 20; r < 25; ++r) rrow_null[0] |= uint64_t{1} << r;
+  TileColumnView c_rle;
+  c_rle.data = rvals;
+  c_rle.null_bm = rrow_null;
+  c_rle.phys_rows = kRows;
+  c_rle.null_count = 5;
+  c_rle.logical_type = VT::kInt64;
+  c_rle.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  c_rle.encoding = TileEncoding::kRle;
+  c_rle.repr = {.alignment = kTileAlignBytes};
+  c_rle.meta.rle = {
+      .run_ends = rends, .run_null_bm = rnull, .run_count = 3, .run_id = 1};
 
   // Col 4: kForBp LE INT64 (first_row = 2, bit_width = 5, base = 1000).
   std::vector<uint64_t> deltas(kRows + 2U);

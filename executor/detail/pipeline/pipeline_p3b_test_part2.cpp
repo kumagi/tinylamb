@@ -16063,7 +16063,8 @@ TEST(PipelineP3bTest, TileViewAllFiveEncodingsAndRowRefRejection) {
   ASSERT_TRUE(tile.Valid());
   for (const TileColumnView& col : tile.Columns()) {
     EXPECT_EQ((col.null_bm == nullptr), (col.null_count == 0));
-    EXPECT_TRUE(col.IsAlignedAndPadded());
+    EXPECT_GE(col.repr.alignment, kTileAlignBytes);
+    EXPECT_GE(col.repr.tail_padding_bytes, kTileTailPadBytes);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(col.data) % kTileAlignBytes, 0U);
   }
   const auto* flat_tail = reinterpret_cast<const uint8_t*>(flat_data + kRows);
