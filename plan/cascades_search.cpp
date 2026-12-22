@@ -1613,10 +1613,47 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       return;
     }
     // Check all overlapping classes first (fail closed if ANY overlap has
-    // mismatched type/signedness/collation/scale), then merge all compatible
-    // overlapping classes in one pass to preserve transitivity.
+    // mismatched type/signedness/collation/scale). Fast-path when `incoming`
+    // is already contained in a single compatible class or disjoint from all.
+    size_t overlap_count = 0;
+    bool all_in_first = true;
+    for (const auto& ex : props.typed_equivalence_classes) {
+      const bool overlaps = rg::any_of(
+          incoming.columns,
+          [&](const std::string& col) { return Has(ex.columns, col); });
+      if (!overlaps) {
+        continue;
+      }
+      if (ex.type != incoming.type || ex.is_unsigned != incoming.is_unsigned ||
+          ex.collation != incoming.collation ||
+          ex.numeric_scale != incoming.numeric_scale) {
+        return;
+      }
+      if (overlap_count == 0) {
+        all_in_first =
+            rg::all_of(
+                incoming.columns,
+                [&](const std::string& c) { return Has(ex.columns, c); }) &&
+            rg::all_of(incoming.column_ids, [&](plan_ir::ColumnId id) {
+              return Has(ex.column_ids, id);
+            });
+      }
+      ++overlap_count;
+    }
+    if (overlap_count == 1 && all_in_first) {
+      return;
+    }
+    if (overlap_count == 0) {
+      TypedEquivalenceClass added = incoming;
+      rg::sort(added.columns);
+      rg::sort(added.column_ids);
+      props.typed_equivalence_classes.push_back(std::move(added));
+      return;
+    }
+    // Merge all compatible overlapping classes in one pass to preserve
+    // transitivity.
     std::vector<TypedEquivalenceClass> kept;
-    kept.reserve(props.typed_equivalence_classes.size() + 1);
+    kept.reserve(props.typed_equivalence_classes.size() - overlap_count + 1);
     TypedEquivalenceClass merged = incoming;
     for (auto& ex : props.typed_equivalence_classes) {
       const bool overlaps = rg::any_of(
@@ -1651,27 +1688,48 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     if (s.size() < 2) {
       return;
     }
-    bool merged_any = false;
+    size_t overlap_count = 0;
+    size_t first_overlap = 0;
+    for (size_t i = 0; i < props.equivalence_classes.size(); ++i) {
+      const auto& existing = props.equivalence_classes[i];
+      const bool overlaps = rg::any_of(
+          s, [&](const std::string& col) { return existing.contains(col); });
+      if (!overlaps) {
+        continue;
+      }
+      if (overlap_count == 0) {
+        first_overlap = i;
+      }
+      ++overlap_count;
+    }
+    if (overlap_count == 0) {
+      PushUnique(props.equivalence_classes, seen_ec, std::move(s), 2);
+      return;
+    }
+    if (overlap_count == 1) {
+      auto& existing = props.equivalence_classes[first_overlap];
+      if (s.size() <= existing.size() &&
+          rg::all_of(s, [&](const std::string& col) {
+            return existing.contains(col);
+          })) {
+        return;
+      }
+    }
     std::vector<StrSet> kept;
-    kept.reserve(props.equivalence_classes.size() + 1);
+    kept.reserve(props.equivalence_classes.size() - overlap_count + 1);
     for (auto& existing : props.equivalence_classes) {
       const bool overlaps = rg::any_of(
           s, [&](const std::string& col) { return existing.contains(col); });
       if (overlaps) {
         s.insert(existing.begin(), existing.end());
-        merged_any = true;
       } else {
         kept.push_back(std::move(existing));
       }
     }
-    if (merged_any) {
-      props.equivalence_classes = std::move(kept);
-      seen_ec.clear();
-      for (const auto& ec : props.equivalence_classes) {
-        seen_ec.insert(SetKey(ec));
-      }
-    } else {
-      props.equivalence_classes = std::move(kept);
+    props.equivalence_classes = std::move(kept);
+    seen_ec.clear();
+    for (const auto& ec : props.equivalence_classes) {
+      seen_ec.insert(SetKey(ec));
     }
     PushUnique(props.equivalence_classes, seen_ec, std::move(s), 2);
   };
