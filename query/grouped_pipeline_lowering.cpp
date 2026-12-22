@@ -956,6 +956,7 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
       if (!ae.ArrayElementSqlType().empty()) {
         copy->SetArrayElementSqlType(ae.ArrayElementSqlType());
       }
+      copy->SetPartialMode(ae.GetPartialMode());
       if (!ae.InnerGroupBy().empty()) {
         copy->SetInnerGroupBy(ae.InnerGroupBy());
       }
@@ -1341,6 +1342,7 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
         if (!agg.Distinct() || agg.HasWhereFilter() ||
             agg.NeedsGroupContext() || !agg.InnerOrderBy().empty() ||
             agg.InnerLimit().has_value() ||
+            agg.GetPartialMode() != PartialAggMode::kNone ||
             (at != AT::kCount && at != AT::kSum && at != AT::kAvg) ||
             !agg.Child() || agg.Child()->Type() != TT::kColumnValue) {
           ok = false;

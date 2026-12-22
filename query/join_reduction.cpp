@@ -110,7 +110,8 @@ bool IsImpureOrAgg(const Expr& e) {
          });
 }
 bool IsPlainAgg(const AggregateExpression& a) {
-  return !a.NeedsGroupContext() && !a.HasWhereFilter() && !a.HasInnerGroupBy();
+  return !a.NeedsGroupContext() && !a.HasWhereFilter() &&
+         !a.HasInnerGroupBy() && a.GetPartialMode() == PartialAggMode::kNone;
 }
 bool NullOnEmpty(AT t) { return In(t, AT::kSum, AT::kAvg, AT::kMin, AT::kMax); }
 bool IsArith(BO op) {

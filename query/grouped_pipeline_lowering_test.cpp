@@ -34,6 +34,7 @@
 #include "plan/product_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "query/sql_normalizer.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
@@ -733,6 +734,92 @@ TEST(GroupedPipelineLoweringTest,
   ASSERT_EQ(got.size(), 1U);
   EXPECT_TRUE(got[0][0].IsNull());
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(GroupedPipelineLoweringPartialAggTest,
+     PreservesAndDistinguishesPartialAggMode) {
+  const auto make_sum = [](PartialAggMode mode) {
+    auto agg = std::make_shared<AggregateExpression>(
+        AggregationType::kSum, ColumnValueExp("x"), /*distinct=*/false);
+    agg->SetArrayElementSqlType("INT64");
+    agg->SetPartialMode(mode);
+    return Expression(std::move(agg));
+  };
+  const Expression s_none = make_sum(PartialAggMode::kNone);
+  const Expression s_none2 = make_sum(PartialAggMode::kNone);
+  const Expression s_part = make_sum(PartialAggMode::kPartial);
+  const Expression s_part2 = make_sum(PartialAggMode::kPartial);
+  const Expression s_fin = make_sum(PartialAggMode::kFinal);
+  auto min_dist = std::make_shared<AggregateExpression>(
+      AggregationType::kMin, ColumnValueExp("x"), /*distinct=*/true);
+  min_dist->SetArrayElementSqlType("INT64");
+  min_dist->SetPartialMode(PartialAggMode::kPartial);
+  SelectStatement strip_stmt;
+  strip_stmt.SetSelectList({NamedExpression("m", std::move(min_dist))});
+  const auto make_sibling_join = [](PartialAggMode rhs_mode) {
+    auto lhs = std::make_shared<SelectStatement>();
+    SelectSource ls;
+    ls.table = "events";
+    lhs->SetSources({std::move(ls)});
+    lhs->SetGroupBy({ColumnValueExp("g")});
+    lhs->SetSelectList(
+        {NamedExpression("g", ColumnValueExp("g")),
+         NamedExpression("n", std::make_shared<AggregateExpression>(
+                                  AggregationType::kCount, ColumnValueExp("*"),
+                                  /*distinct=*/false))});
+    auto rhs = std::make_shared<SelectStatement>();
+    SelectSource rs;
+    rs.table = "events";
+    rhs->SetSources({std::move(rs)});
+    rhs->SetGroupBy({ColumnValueExp("g")});
+    auto rsum = std::make_shared<AggregateExpression>(
+        AggregationType::kSum, ColumnValueExp("v"), /*distinct=*/false);
+    rsum->SetArrayElementSqlType("INT64");
+    rsum->SetPartialMode(rhs_mode);
+    rhs->SetSelectList({NamedExpression("g", ColumnValueExp("g")),
+                        NamedExpression("total", std::move(rsum))});
+    SelectSource oa;
+    oa.alias = "a";
+    oa.query = std::move(lhs);
+    SelectSource ob;
+    ob.alias = "b";
+    ob.query = std::move(rhs);
+    ob.join_type = JoinType::kInner;
+    ob.join_condition = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "g")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "g")));
+    SelectStatement outer;
+    outer.SetSources({std::move(oa), std::move(ob)});
+    outer.SetSelectList(
+        {NamedExpression("g", ColumnValueExp(ColumnName("a", "g"))),
+         NamedExpression("n", ColumnValueExp(ColumnName("a", "n"))),
+         NamedExpression("total", ColumnValueExp(ColumnName("b", "total")))});
+    return outer;
+  };
+  SelectStatement fuse_plain = make_sibling_join(PartialAggMode::kNone);
+  SelectStatement fuse_partial = make_sibling_join(PartialAggMode::kPartial);
+  SelectStatement fuse_final = make_sibling_join(PartialAggMode::kFinal);
+
+  const bool stripped = StripIdempotentDistinctAggregates(&strip_stmt);
+  const size_t fused_plain = FuseSiblingDerivedAggregates(&fuse_plain);
+  const size_t fused_partial = FuseSiblingDerivedAggregates(&fuse_partial);
+  const size_t fused_final = FuseSiblingDerivedAggregates(&fuse_final);
+
+  EXPECT_TRUE(select_rewrite_detail::ExprAstEquals(s_none, s_none2));
+  EXPECT_TRUE(select_rewrite_detail::ExprAstEquals(s_part, s_part2));
+  EXPECT_FALSE(select_rewrite_detail::ExprAstEquals(s_none, s_part));
+  EXPECT_FALSE(select_rewrite_detail::ExprAstEquals(s_none, s_fin));
+  EXPECT_FALSE(select_rewrite_detail::ExprAstEquals(s_part, s_fin));
+  ASSERT_TRUE(stripped);
+  ASSERT_EQ(strip_stmt.SelectList().size(), 1U);
+  const auto& stripped_agg =
+      strip_stmt.SelectList()[0].expression->AsAggregateExpression();
+  EXPECT_FALSE(stripped_agg.Distinct());
+  EXPECT_EQ(stripped_agg.GetPartialMode(), PartialAggMode::kPartial);
+  EXPECT_EQ(stripped_agg.ArrayElementSqlType(), "INT64");
+  EXPECT_EQ(fused_plain, 1U);
+  EXPECT_EQ(fused_partial, 0U);
+  EXPECT_EQ(fused_final, 0U);
 }
 
 }  // namespace

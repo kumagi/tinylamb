@@ -5469,6 +5469,7 @@ bool IsSafeTrivialSingleRowAgg(const AggregateExpression& agg,
       agg.HasInnerGroupBy() || !agg.InnerOrderBy().empty() ||
       agg.InnerLimit().has_value() ||
       agg.Having() != AggregateHavingModifier::kNone ||
+      agg.GetPartialMode() != PartialAggMode::kNone ||
       agg.SecondaryArg() != nullptr || !agg.TrailingArgs().empty() ||
       rd::ContainsAggregate(agg.Child()) ||
       ContainsQueryExpression(agg.Child()) ||
@@ -8521,6 +8522,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       const auto& a = AsAgg(e);
       const auto k = a.GetType();
       if (a.HasWhereFilter() || a.NeedsGroupContext() || a.HasInnerGroupBy() ||
+          a.GetPartialMode() != PartialAggMode::kNone ||
           (k != AT::kCount && k != AT::kSum && k != AT::kMin && k != AT::kMax &&
            k != AT::kAvg)) {
         return false;

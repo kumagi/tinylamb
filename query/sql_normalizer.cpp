@@ -664,6 +664,7 @@ bool ExprAstEquals(const Expr& a, const Expr& b) {  // NOLINT(misc-no-recursion)
              x.GetNullHandling() == y.GetNullHandling() &&
              x.Having() == y.Having() && x.InnerLimit() == y.InnerLimit() &&
              x.ArrayElementSqlType() == y.ArrayElementSqlType() &&
+             x.GetPartialMode() == y.GetPartialMode() &&
              ExprAstEquals(x.Child(), y.Child()) &&
              ExprAstEquals(x.SecondaryArg(), y.SecondaryArg()) &&
              ExprAstEquals(x.WhereFilter(), y.WhereFilter()) &&
@@ -3577,7 +3578,7 @@ bool FusableAgg(const AggregateExpression& a) {
       a.Having() != AggregateHavingModifier::kNone || a.HavingCondition() ||
       a.HasWhereFilter() || !a.InnerOrderBy().empty() || a.InnerLimit() ||
       !a.TrailingArgs().empty() || a.SecondaryArg() || a.IgnoreNulls() ||
-      !a.Child()) {
+      a.GetPartialMode() != PartialAggMode::kNone || !a.Child()) {
     return false;
   }
   return IsStarColumn(a.Child()) ? (t == AT::kCount && !a.Distinct())
@@ -4326,6 +4327,7 @@ bool StripIdempotentDistinctAggregates(Stmt* s) {  // NOLINT(misc-no-recursion)
             cp->SetWhereFilter(a.WhereFilter());
           }
           cp->SetArrayElementSqlType(a.ArrayElementSqlType());
+          cp->SetPartialMode(a.GetPartialMode());
           cp->SetInnerGroupBy(a.InnerGroupBy());
           *out_ch = true;
           return cp;
@@ -4445,7 +4447,8 @@ bool PushHavingExtremumBounds(Stmt* s, Txn& ctx) {
     CN cn;
     VT ty = VT::kNull;
     if (a.GetType() != ext || a.NeedsGroupContext() || a.HasWhereFilter() ||
-        !a.InnerGroupBy().empty() || !IsCol(a.Child()) ||
+        !a.InnerGroupBy().empty() ||
+        a.GetPartialMode() != PartialAggMode::kNone || !IsCol(a.Child()) ||
         !resolve_col(Col(a.Child()), &cn, &ty)) {
       return false;
     }
