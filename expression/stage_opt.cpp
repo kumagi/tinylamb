@@ -1006,7 +1006,6 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
       }
       case Kind::kUnary: {
         const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
-        const Inst& li = program.code[inst.lhs];
         using enum UnaryOperation;
         if (inst.unary == kIsNull || inst.unary == kIsNotNull) {
           set_null(f, NullState::kNotNull, FactStrength::kProven);
@@ -1025,8 +1024,10 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
           f.bool_canonical = FactStrength::kProven;
           set_bool_range(f);
-          f.unchecked = LambScalar::Predicate(li) ? FactStrength::kProven
-                                                  : lf.bool_canonical;
+          // A raw kInput/kFrameSlot with predicate_result=true may hold a
+          // non-canonical payload (e.g. 2) unless guarded by bool_canonical or
+          // a [0, 1] ZoneMap; rely strictly on `lf.bool_canonical`.
+          f.unchecked = lf.bool_canonical;
           set_checked_err(f, lf.error_state, lf.error_strength, f.unchecked);
         } else if (inst.unary == kBitwiseNot) {
           set_null(f, lf.null_state, lf.null_strength);
@@ -1098,8 +1099,14 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
               lf.null_state, lf.null_strength, rf.null_state, rf.null_strength);
           set_null(f, ns, ns_s);
           set_bool_range(f);
-          f.unchecked = FactStrength::kProven;
-          set_err(f, child_err, child_err_s);
+          // Logical AND/OR validate non-bool payloads on raw kInput/kFrameSlot
+          // operands when not proved/guarded canonical {0, 1}.
+          if (lf.bool_canonical != FactStrength::kNone &&
+              rf.bool_canonical != FactStrength::kNone) {
+            f.unchecked =
+                MeetFactStrength(lf.bool_canonical, rf.bool_canonical);
+          }
+          set_checked_err(f, child_err, child_err_s, f.unchecked);
           // Count unlowered `x >= lo && x <= hi` pairs for EXPLAIN/planner
           // stats (execution lowers directly to `kInRange`).
           if (inst.op == BinaryOperation::kAnd) {
@@ -1120,18 +1127,10 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           f.bool_canonical = FactStrength::kProven;
           apply_strict_null();
           set_bool_range(f);
-          const bool l_ok = LambScalar::Predicate(li) ||
-                            lf.bool_canonical != FactStrength::kNone;
-          const bool r_ok = LambScalar::Predicate(ri) ||
-                            rf.bool_canonical != FactStrength::kNone;
-          if (l_ok && r_ok) {
-            const FactStrength ls = LambScalar::Predicate(li)
-                                        ? FactStrength::kProven
-                                        : lf.bool_canonical;
-            const FactStrength rs = LambScalar::Predicate(ri)
-                                        ? FactStrength::kProven
-                                        : rf.bool_canonical;
-            f.unchecked = MeetFactStrength(ls, rs);
+          if (lf.bool_canonical != FactStrength::kNone &&
+              rf.bool_canonical != FactStrength::kNone) {
+            f.unchecked =
+                MeetFactStrength(lf.bool_canonical, rf.bool_canonical);
           }
           set_checked_err(f, child_err, child_err_s, f.unchecked);
         } else if (inst.type == ValueType::kDate &&
@@ -1569,14 +1568,18 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             f.date_clamp_redundant = lf.range_strength;
           }
           set_checked_err(f, lf.error_state, lf.error_strength, f.unchecked);
-        } else if (inst.predicate_result) {
+        } else if (inst.predicate_result && !meta[i].MayError()) {
           f.bool_canonical = FactStrength::kProven;
           set_bool_range(f);
           f.unchecked = FactStrength::kProven;
           set_err(f, lf.error_state, lf.error_strength);
         } else if (LambScalar::Predicate(li) &&
                    inst.type == ValueType::kInt64) {
-          set_bool_range(f);
+          if (lf.bool_canonical != FactStrength::kNone) {
+            f.bool_canonical = lf.bool_canonical;
+            f.int_range = IntRange::Bounded(0, 1);
+            f.range_strength = lf.bool_canonical;
+          }
           f.unchecked = FactStrength::kProven;
           set_err(f, lf.error_state, lf.error_strength);
         } else {
@@ -1905,43 +1908,6 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                                  needs_3vl[child] = 1;
                                });
         break;
-    }
-  }
-
-  // E3: under kPermissiveConj, a catchable SQL error on a single-use conjunct
-  // of a `true_only` AND may be masked on lanes where its non-fatal sibling is
-  // FALSE/NULL. Never mark non-`true_only` ANDs (where NULL vs FALSE/error is
-  // observable) or shared DAG nodes consumed elsewhere.
-  if (options.regime == ErrorRegime::kPermissiveConj) {
-    std::vector<uint32_t> live_uses(n, 0);
-    if (program.outputs.empty()) {
-      ++live_uses[n - 1];
-    } else {
-      for (const uint32_t root : program.outputs) ++live_uses[root];
-    }
-    for (size_t i = 0; i < n; ++i) {
-      if (!meta[i].IsLive()) continue;
-      program.ForEachOperand(
-          static_cast<uint32_t>(i),
-          [&](uint32_t child, LambScalar::Mask) { ++live_uses[child]; });
-    }
-    for (size_t i = 0; i < n; ++i) {
-      if (!meta[i].IsLive() || !result.facts[i].true_only) continue;
-      const Inst& inst = program.code[i];
-      if (inst.kind != Kind::kBinary || inst.op != BinaryOperation::kAnd)
-        continue;
-      const auto& lf = result.facts[inst.lhs];
-      const auto& rf = result.facts[inst.rhs];
-      if (live_uses[inst.lhs] == 1 &&
-          lf.error_state == ErrorState::kMaySqlError &&
-          rf.error_state != ErrorState::kMayFatal) {
-        result.facts[inst.lhs].permissive_conj_maskable = true;
-      }
-      if (live_uses[inst.rhs] == 1 &&
-          rf.error_state == ErrorState::kMaySqlError &&
-          lf.error_state != ErrorState::kMayFatal) {
-        result.facts[inst.rhs].permissive_conj_maskable = true;
-      }
     }
   }
 
@@ -2832,7 +2798,9 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
         } else if (inst.unary == kIsTrue || inst.unary == kIsNotTrue ||
                    inst.unary == kIsFalse || inst.unary == kIsNotFalse ||
                    inst.unary == kNot) {
-          if (!LambScalar::Predicate(program.code[inst.lhs])) {
+          if (!LambScalar::Predicate(program.code[inst.lhs]) ||
+              program.code[inst.lhs].kind == Kind::kInput ||
+              program.code[inst.lhs].kind == Kind::kFrameSlot) {
             reqs[inst.lhs].need_bool = true;
             tighten_int(inst.lhs, IntRange::Bounded(0, 1));
           }
@@ -2906,11 +2874,13 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
             break;
           }
           if (LambScalar::IsLogical(inst.op)) {
-            if (!LambScalar::Predicate(li)) {
+            if (!LambScalar::Predicate(li) || li.kind == Kind::kInput ||
+                li.kind == Kind::kFrameSlot) {
               reqs[inst.lhs].need_bool = true;
               tighten_int(inst.lhs, IntRange::Bounded(0, 1));
             }
-            if (!LambScalar::Predicate(ri)) {
+            if (!LambScalar::Predicate(ri) || ri.kind == Kind::kInput ||
+                ri.kind == Kind::kFrameSlot) {
               reqs[inst.rhs].need_bool = true;
               tighten_int(inst.rhs, IntRange::Bounded(0, 1));
             }
@@ -2920,11 +2890,13 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
           break;
         }
         if (inst.op == kXor) {
-          if (!LambScalar::Predicate(li)) {
+          if (!LambScalar::Predicate(li) || li.kind == Kind::kInput ||
+              li.kind == Kind::kFrameSlot) {
             reqs[inst.lhs].need_bool = true;
             tighten_int(inst.lhs, IntRange::Bounded(0, 1));
           }
-          if (!LambScalar::Predicate(ri)) {
+          if (!LambScalar::Predicate(ri) || ri.kind == Kind::kInput ||
+              ri.kind == Kind::kFrameSlot) {
             reqs[inst.rhs].need_bool = true;
             tighten_int(inst.rhs, IntRange::Bounded(0, 1));
           }
@@ -3105,7 +3077,9 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
         break;
       }
       case Kind::kSelect: {
-        if (!LambScalar::Predicate(program.code[inst.lhs])) {
+        if (!LambScalar::Predicate(program.code[inst.lhs]) ||
+            program.code[inst.lhs].kind == Kind::kInput ||
+            program.code[inst.lhs].kind == Kind::kFrameSlot) {
           reqs[inst.lhs].need_bool = true;
           tighten_int(inst.lhs, IntRange::Bounded(0, 1));
         }

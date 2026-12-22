@@ -169,9 +169,6 @@ struct ScalarInstFacts {
   bool true_only{false};
   // E3: this operator catches/converts a catchable SQL error (never fatal).
   bool error_suppressed{false};
-  // E3: under `ErrorRegime::kPermissiveConj`, this conjunct's catchable SQL
-  // error may be masked on lanes where a non-fatal sibling is FALSE/NULL.
-  bool permissive_conj_maskable{false};
   IntRange int_range{IntRange::Full()};
   DoubleRange double_range{DoubleRange::Full()};
 
