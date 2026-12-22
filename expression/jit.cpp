@@ -2350,47 +2350,6 @@ bool CheckPackedSelectionDisjoint(span<const JitPackedInput> columns,
   }
   return true;
 }
-bool CheckProbeBatchDisjoint(const size_t* heads, size_t mask,
-                             const int64_t* keys, const int64_t* column,
-                             const uint32_t* selection, size_t base,
-                             size_t begin, size_t count,
-                             const size_t* out) noexcept {
-  if (out == nullptr) return false;
-  if (mask == std::numeric_limits<size_t>::max() ||
-      begin > std::numeric_limits<size_t>::max() - count) {
-    return FailOverlap();
-  }
-  const uint64_t buckets = uint64_t{mask} + 1;
-  ByteSpan out_sp{}, sp{};
-  if (!MakeByteSpan(out, 0, count, sizeof(size_t), &out_sp) ||
-      !MakeByteSpan(heads, 0, buckets, sizeof(size_t), &sp) ||
-      ByteSpansOverlap(out_sp, sp) ||
-      !MakeByteSpan(keys, 0, buckets, sizeof(int64_t), &sp) ||
-      ByteSpansOverlap(out_sp, sp)) {
-    return FailOverlap();
-  }
-  uint64_t min_row = begin, max_row = begin + count - 1;
-  if (selection != nullptr) {
-    if (!MakeByteSpan(selection, begin, count, sizeof(uint32_t), &sp) ||
-        ByteSpansOverlap(out_sp, sp)) {
-      return FailOverlap();
-    }
-    uint32_t lo = selection[begin], hi = selection[begin];
-    for (size_t k = 1; k < count; ++k) {
-      lo = std::min(lo, selection[begin + k]);
-      hi = std::max(hi, selection[begin + k]);
-    }
-    min_row = lo;
-    max_row = hi;
-  }
-  if (base > std::numeric_limits<uint64_t>::max() - max_row ||
-      !MakeByteSpan(column, uint64_t{base} + min_row, (max_row - min_row) + 1,
-                    sizeof(int64_t), &sp) ||
-      ByteSpansOverlap(out_sp, sp)) {
-    return FailOverlap();
-  }
-  return true;
-}
 bool CheckGroupAggDisjoint(const AggStateLayout& layout,
                            span<const JitGroupAggSpec> specs,
                            const uint32_t* gids, size_t count,
@@ -9604,29 +9563,6 @@ void ProbeInlineInt64Batch(const size_t* heads, size_t mask,
     ProbeInlineInt64BatchImpl<true>(heads, mask, keys, column, selection, base,
                                     begin, count, out);
   }
-}
-
-JitProbe::JitProbe(LowProbe probe) noexcept {
-  if (!probe.Valid() || sizeof(size_t) != 8) return;
-  valid_ = true;
-  supports_batch_ = probe.SupportsBatch();
-  check_disjoint_ =
-      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB) ==
-      jit_detail::JitCompileTier::kTierD;
-}
-bool JitProbe::FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
-                         const int64_t* column, const uint32_t* selection,
-                         size_t base, size_t begin, size_t count,
-                         size_t* out) const noexcept {
-  if (!supports_batch_) return false;
-  if (check_disjoint_ && count > 0 &&
-      !CheckProbeBatchDisjoint(heads, mask, keys, column, selection, base,
-                               begin, count, out)) {
-    return false;
-  }
-  ProbeInlineInt64Batch(heads, mask, keys, column, selection, base, begin,
-                        count, out);
-  return true;
 }
 
 struct JitGroupAggKernel::Impl {

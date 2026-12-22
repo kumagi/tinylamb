@@ -208,25 +208,6 @@ void ProbeInlineInt64Batch(const size_t* heads, size_t mask,
                            const uint32_t* selection, size_t base, size_t begin,
                            size_t count, size_t* out) noexcept;
 
-// Thin zero-LLVM compatibility wrapper over ProbeInlineInt64Batch retained
-// until executor callers invoke ProbeInlineInt64Batch directly.
-class JitProbe {
- public:
-  JitProbe() = default;
-  explicit JitProbe(LowProbe probe) noexcept;
-  [[nodiscard]] explicit operator bool() const noexcept { return valid_; }
-  // Output for NULL rows is ignored by the consumer, which applies its
-  // own NULL policy. The input integers are the physical column storage.
-  bool FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
-                 const int64_t* column, const uint32_t* selection, size_t base,
-                 size_t begin, size_t count, size_t* out) const noexcept;
-
- private:
-  bool valid_{false};
-  bool supports_batch_{false};
-  bool check_disjoint_{false};
-};
-
 // Whole-Stage LLVM ORC JIT kernel that fuses all `specs.size()` grouped
 // aggregate updates into a single pass over `gids[0..count)` over packed
 // `AggStateLayout` per-group records in `state_buf` (8-byte aligned, stride

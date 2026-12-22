@@ -279,12 +279,10 @@ struct AggStateLayout {
   }
 };
 
-// The result is a bucket, suitable for both lookup and insertion. Arena
-// allocation, resize and spill stay with the owner. Addresses are passed at
-// invocation so a rehash never invalidates compiled code.
+// Shared open-addressed join hash-table storage records used by
+// `PipelineJoinHashIndex` alongside Tier C0 `ProbeInlineInt64Batch`.
+// Arena allocation, resize, and spill stay with the owner.
 struct LowProbe {
-  enum class Layout : uint8_t { kInline, kGroupId, kBytes };
-  static constexpr size_t kMaxKeys = 16;
   struct Entry {
     size_t row, next;
   };
@@ -292,15 +290,6 @@ struct LowProbe {
   struct Slice {
     uint64_t offset, length;
   };
-  [[nodiscard]] constexpr bool Valid() const {
-    return width && width <= kMaxKeys && layout <= Layout::kBytes &&
-           (layout != Layout::kBytes || width == 1);
-  }
-  [[nodiscard]] constexpr bool SupportsBatch() const {
-    return layout == Layout::kInline && width == 1;
-  }
-  Layout layout;
-  size_t width;
 };
 
 }  // namespace tinylamb

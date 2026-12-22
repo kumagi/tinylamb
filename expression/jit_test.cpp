@@ -2728,33 +2728,13 @@ TEST(JitTest, JitKernelRejectsWrongAccessorAndOutputArity) {
             UINT64_MAX);
 }
 
-TEST(JitTest, ProbeRejectsInvalidLayoutsBeforeCacheLookup) {
-  using Layout = LowProbe::Layout;
-  const JitProbe valid({Layout::kInline, 2});
-  EXPECT_EQ(bool(valid), sizeof(size_t) == 8);
-  const size_t heads[] = {SIZE_MAX, SIZE_MAX};
-  const int64_t keys[] = {0, 0}, input[] = {0};
-  size_t out = 0;
-  EXPECT_FALSE(valid.FindBatch(heads, 1, keys, input, nullptr, 0, 0, 1, &out));
-  EXPECT_FALSE(JitProbe({Layout::kBytes, 1})
-                   .FindBatch(heads, 1, keys, input, nullptr, 0, 0, 1, &out));
-  for (LowProbe shape :
-       {LowProbe{Layout::kGroupId, 0}, LowProbe{Layout::kBytes, 2},
-        LowProbe{Layout::kGroupId, LowProbe::kMaxKeys + 1},
-        LowProbe{static_cast<Layout>(3), 1}}) {
-    EXPECT_FALSE(shape.Valid());
-    EXPECT_FALSE(JitProbe(shape));
-  }
-}
-
 TEST(JitTest, BatchProbeUsesPhysicalRowMappingAndBase) {
-  JitProbe probe({LowProbe::Layout::kInline, 1});
   const size_t heads[] = {11, SIZE_MAX, SIZE_MAX, SIZE_MAX};
   const int64_t keys[] = {0, 0, 0, 0}, input[] = {1, 0, -9};
   const uint32_t sel[] = {1, 0, 1, 0};
   size_t out[3]{};
 
-  ASSERT_TRUE(probe.FindBatch(heads, 3, keys, input, sel, 1, 1, 3, out));
+  ProbeInlineInt64Batch(heads, 3, keys, input, sel, 1, 1, 3, out);
 
   EXPECT_EQ(out[0], 11U);
   EXPECT_EQ(out[1], SIZE_MAX);
@@ -3723,14 +3703,11 @@ TEST(JitTest, FullProbeStopsAfterOneCycleWithoutWriting) {
   size_t heads[] = {0, 1};
   int64_t keys[] = {11, 22};
   const int64_t miss = 33;
-  const JitProbe compiled({LowProbe::Layout::kInline, 1});
+  size_t out = 0;
 
-  if (compiled) {
-    size_t out = 0;
-    ASSERT_TRUE(
-        compiled.FindBatch(heads, 1, keys, &miss, nullptr, 0, 0, 1, &out));
-    EXPECT_EQ(out, SIZE_MAX);
-  }
+  ProbeInlineInt64Batch(heads, 1, keys, &miss, nullptr, 0, 0, 1, &out);
+
+  EXPECT_EQ(out, SIZE_MAX);
   EXPECT_EQ(heads[0], 0U);
   EXPECT_EQ(heads[1], 1U);
 }
@@ -4405,6 +4382,7 @@ struct IrDumpCapture {
     // so callers indexing in compile order stay stable across 10^k boundaries
     // (e.g. `-9` before `-10` under `--gtest_shuffle`).
     auto parse_seq = [&](const std::string& name, uint64_t* out_seq) {
+      if (name.size() <= tag_prefix.size() + suffix.size()) return false;
       const auto mid = std::string_view(name).substr(
           tag_prefix.size(), name.size() - tag_prefix.size() - suffix.size());
       if (mid.empty()) return false;
@@ -4993,9 +4971,6 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
 
   ASSERT_TRUE(JitGroupAggKernel::Compile(int_specs));
   ASSERT_TRUE(JitGroupAggKernel::Compile(f64_specs));
-  ASSERT_TRUE(JitProbe({LowProbe::Layout::kInline, 1}));
-  ASSERT_TRUE(JitProbe({LowProbe::Layout::kGroupId, 2}));
-  ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
 
   const auto ga_pre = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   const auto ga_opt = dump.ReadMatching("tinylamb_group_agg-", ".ll");
@@ -5052,8 +5027,8 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
   EXPECT_TRUE(saw_int_ga);
   EXPECT_TRUE(saw_exact_ga);
 
-  // JitProbe is backed by Tier C0 AOT C++ ProbeInlineInt64Batch and emits zero
-  // LLVM modules.
+  // Inline INT64 probing is Tier C0 AOT C++ ProbeInlineInt64Batch and emits
+  // zero LLVM modules.
   EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".pre.ll").empty());
   EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".ll").empty());
 }
@@ -5299,9 +5274,6 @@ TEST(JitTest, Step0ArenaStageStopsBeforeLaterOomAndRewindsDirtyLanes) {
 }
 
 TEST(JitTest, Step0ProbeBatchPrefetchBoundaries) {
-  const JitProbe int_probe({LowProbe::Layout::kInline, 1});
-  ASSERT_TRUE(int_probe);
-
   auto link_key = [](std::vector<size_t>& heads, size_t mask,
                      std::vector<int64_t>& keys,
                      std::vector<LowProbe::Entry>& entries, size_t entry,
@@ -5353,12 +5325,10 @@ TEST(JitTest, Step0ProbeBatchPrefetchBoundaries) {
       std::vector<size_t> out_dense(std::max<size_t>(count, 1), 12345);
       std::vector<size_t> out_sel(std::max<size_t>(count, 1), 12345);
 
-      ASSERT_TRUE(int_probe.FindBatch(heads.data(), mask, keys.data(),
-                                      col.data(), nullptr, kBase, kBegin, count,
-                                      out_dense.data()));
-      ASSERT_TRUE(int_probe.FindBatch(heads.data(), mask, keys.data(),
-                                      col.data(), sel.data(), kBase, kBegin,
-                                      count, out_sel.data()));
+      ProbeInlineInt64Batch(heads.data(), mask, keys.data(), col.data(),
+                            nullptr, kBase, kBegin, count, out_dense.data());
+      ProbeInlineInt64Batch(heads.data(), mask, keys.data(), col.data(),
+                            sel.data(), kBase, kBegin, count, out_sel.data());
       for (size_t i = 0; i < count; ++i) {
         EXPECT_EQ(out_dense[i], expected_head(col[kBase + kBegin + i]))
             << "mask=" << mask << " count=" << count << " i=" << i;
@@ -5379,9 +5349,8 @@ TEST(JitTest, Step0ProbeBatchPrefetchBoundaries) {
     }
     std::vector<int64_t> misses(17, -999999);
     std::vector<size_t> out(17, 0);
-    ASSERT_TRUE(int_probe.FindBatch(heads.data(), kMask, keys.data(),
-                                    misses.data(), nullptr, 0, 0, 17,
-                                    out.data()));
+    ProbeInlineInt64Batch(heads.data(), kMask, keys.data(), misses.data(),
+                          nullptr, 0, 0, 17, out.data());
     for (size_t v : out) EXPECT_EQ(v, SIZE_MAX);
   }
 }
@@ -5625,7 +5594,6 @@ uint64_t MixProbeKey(int64_t key) noexcept {
 TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   using Tier = jit_detail::JitCompileTier;
   using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
-  using Layout = LowProbe::Layout;
   const ScopedEnvVar clear_tier("TINYLAMB_JIT_TIER", nullptr);
 
   EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierA), Tier::kTierA);
@@ -5673,16 +5641,8 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   const JitGroupAggSpec ga_specs[] = {
       {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
 
-  // JitProbe is a zero-LLVM Tier C0 AOT C++ wrapper.
-  const auto c0 = counts();
-  ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
-  ASSERT_TRUE(JitProbe({Layout::kBytes, 1}));
-  ASSERT_TRUE(JitProbe({Layout::kInline, 2}));
-  const auto c1 = counts();
-  EXPECT_EQ(c1, c0);
-
   // Non-SIMD stages default to Tier B (O2); group-agg defaults to Tier A.
-  ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
+  const auto c1 = counts();
   ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   const auto c2 = counts();
@@ -5696,8 +5656,6 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
     EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
-    ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
-    ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   }
   const auto c3 = counts();
@@ -5707,8 +5665,6 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
 
   // Re-requesting default-tier kernels hits their existing A/B cache entries.
   EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
-  ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
-  ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   EXPECT_EQ(counts(), c3);
 
@@ -5767,8 +5723,6 @@ TEST(JitTest, M5TierALeanPipelineSkipsLoopVectorize) {
     ASSERT_TRUE(JitInt64Kernels::CompileStage(affine));
     ASSERT_TRUE(JitInt64Kernels::CompileStage(dbl_add));
   }
-  ASSERT_TRUE(JitProbe({LowProbe::Layout::kGroupId, 3}));
-  ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
 
   EXPECT_EQ(jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA) - a_before,
             3U);
@@ -5839,8 +5793,6 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
     ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
         packed_pred, std::span(&packed_layout, 1), packed_map));
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
-    ASSERT_TRUE(JitProbe({LowProbe::Layout::kInline, 1}));
-    ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
   }
   EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".pre.ll").empty());
 
@@ -5974,7 +5926,6 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
     std::optional<JitInt64Kernels> k_i, k_fused, k_div, k_dist, k_safe, k_iferr,
         k_packed;
     std::optional<JitGroupAggKernel> ga;
-    JitProbe probe_inline1, probe_bytes;
   };
   std::array<Bundle, 3> bundles;
   for (size_t t = 0; t < kTiers.size(); ++t) {
@@ -5989,11 +5940,8 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
     b.k_packed = JitInt64Kernels::CompilePackedSelection(
         i_pred, std::span(&packed_layout, 1), packed_map);
     b.ga = JitGroupAggKernel::Compile(ga_specs);
-    b.probe_inline1 = JitProbe({LowProbe::Layout::kInline, 1});
-    b.probe_bytes = JitProbe({LowProbe::Layout::kBytes, 1});
     ASSERT_TRUE(b.k_i && b.k_fused && b.k_div && b.k_dist && b.k_safe &&
-                b.k_iferr && b.k_packed && b.ga && b.probe_inline1 &&
-                b.probe_bytes)
+                b.k_iferr && b.k_packed && b.ga)
         << "tier=" << t;
   }
 
@@ -6219,9 +6167,9 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
       heads[pos] = i;
     }
     found[t].assign(probe_col.size(), 0);
-    ASSERT_TRUE(bundles[t].probe_inline1.FindBatch(
-        heads.data(), kBucketMask, keys.data(), probe_col.data(), nullptr, 0, 0,
-        probe_col.size(), found[t].data()));
+    ProbeInlineInt64Batch(heads.data(), kBucketMask, keys.data(),
+                          probe_col.data(), nullptr, 0, 0, probe_col.size(),
+                          found[t].data());
 
     if (ExactF64Sum::CanUseTwoSum()) {
       const uint32_t gids[] = {0, 0, 0};
@@ -6279,10 +6227,9 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   auto k_fused = JitInt64Kernels::CompileStage(affine, &pred);
   auto k_packed = JitInt64Kernels::CompilePackedSelection(
       pred, std::span(&dict_layout, 1), col_map);
-  JitProbe probe({LowProbe::Layout::kInline, 1});
   auto ga = JitGroupAggKernel::Compile(ga_specs);
   auto ga_cnt = JitGroupAggKernel::Compile(count_specs);
-  ASSERT_TRUE(k_stage && k_two && k_fused && k_packed && probe && ga && ga_cnt);
+  ASSERT_TRUE(k_stage && k_two && k_fused && k_packed && ga && ga_cnt);
 
   uint64_t expected_violations = jit_detail::TotalJitOverlapViolationsForTest();
   auto expect_violation = [&](auto&& fn, std::string_view what) {
@@ -6435,45 +6382,6 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   EXPECT_EQ(k_packed->RunPackedSelection(std::span(&p_in, 1), 4, lits.data(),
                                          lrows.data()),
             4U);
-  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
-            expected_violations);
-
-  // JitProbe::FindBatch.
-  std::array<size_t, 4> heads{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
-  std::array<int64_t, 4> keys{0, 0, 0, 0};
-  std::array<int64_t, 8> pcol{1, 2, 3, 4, 5, 6, 7, 8};
-  alignas(8) std::array<uint32_t, 4> psel{0, 1, 2, 3};
-  expect_violation(
-      [&] {
-        EXPECT_FALSE(probe.FindBatch(heads.data(), 3, keys.data(), pcol.data(),
-                                     nullptr, 0, 0, 2, heads.data()));
-      },
-      "findbatch out==heads");
-  expect_violation(
-      [&] {
-        EXPECT_FALSE(probe.FindBatch(heads.data(), 3, keys.data(), pcol.data(),
-                                     nullptr, 0, 0, 2,
-                                     reinterpret_cast<size_t*>(keys.data())));
-      },
-      "findbatch out==keys");
-  expect_violation(
-      [&] {
-        EXPECT_FALSE(probe.FindBatch(
-            heads.data(), 3, keys.data(), pcol.data(), nullptr, 0, 2, 2,
-            reinterpret_cast<size_t*>(pcol.data() + 3)));
-      },
-      "findbatch out overlaps column[begin..)");
-  expect_violation(
-      [&] {
-        EXPECT_FALSE(probe.FindBatch(heads.data(), 3, keys.data(), pcol.data(),
-                                     psel.data(), 0, 0, 2,
-                                     reinterpret_cast<size_t*>(psel.data())));
-      },
-      "findbatch out==selection");
-  // Non-overlapping prefix pcol[0..2) while reading pcol[4..6) is allowed.
-  EXPECT_TRUE(probe.FindBatch(heads.data(), 3, keys.data(), pcol.data(),
-                              nullptr, 0, 4, 2,
-                              reinterpret_cast<size_t*>(pcol.data())));
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
             expected_violations);
 
@@ -12213,10 +12121,9 @@ TEST(JitTest, CastInt64ToDateGuardedLowerBoundRejectsBeforeYearOne) {
             UINT64_MAX);
 }
 
-TEST(JitTest, DisableOptEnvIsolatesAllThreeJitCaches) {
+TEST(JitTest, DisableOptEnvIsolatesJitCaches) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
-  using Layout = LowProbe::Layout;
   const ScopedEnvVar clear_opt("TINYLAMB_JIT_DISABLE_OPT", "0");
   const ScopedEnvVar clear_tier("TINYLAMB_JIT_TIER", nullptr);
   const LambScalar stage(
@@ -12232,7 +12139,6 @@ TEST(JitTest, DisableOptEnvIsolatesAllThreeJitCaches) {
       {.kind = JitStageAggKind::kCountStar},
   };
   ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
-  ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   const uint64_t before = jit_detail::TotalJitCompilesForTest();
 
@@ -12241,16 +12147,14 @@ TEST(JitTest, DisableOptEnvIsolatesAllThreeJitCaches) {
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
     EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
     ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
-    ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   }
   const uint64_t after_disabled = jit_detail::TotalJitCompilesForTest();
-  // Stage and group-agg caches recompile; JitProbe is zero-LLVM AOT C++.
+  // Both stage and group-agg caches recompile.
   EXPECT_EQ(after_disabled - before, 2U);
 
   EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
   EXPECT_TRUE(JitGroupAggKernel::Lookup(ga_specs).has_value());
-  ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), after_disabled);
 }
