@@ -1,7 +1,11 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <string_view>
 
+#include "common/random_string.hpp"
 #include "common/statement_deadline.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "plan/cascades_test.hpp"
@@ -10,6 +14,7 @@
 #include "plan/projection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "table/table.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb::cascades {
@@ -3774,6 +3779,163 @@ TEST(CascadesTest, OptionalLimitCountDistinguishesZeroFromUnbounded) {
                e.children == std::vector<GroupId>{mscan} &&
                e.limit_count == std::optional<size_t>{0} && e.limit_offset == 2;
       }));
+}
+
+TEST(CascadesTest, JoinInterestingOrdersSkipUnindexedAndDeduplicateEcKeys) {
+  const std::string prefix = "cascades_join_io_" + RandomString();
+  auto db = Database::Create(prefix).MoveValue();
+  const Schema s_a("a", {Column("k", ValueType::kInt64)});
+  const Schema s_b("b", {Column("k", ValueType::kInt64)});
+  const Schema s_c("c", {Column("k", ValueType::kInt64)});
+  const Schema s_d("d", {Column("k", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(tx, s_a).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(tx, s_b).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(tx, s_c).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(tx, s_d).GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(tx, "d", IndexSchema("idx_d_k", {0})));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, tx.GetTable("a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, tx.GetTable("b"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, tx.GetTable("c"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, td, tx.GetTable("d"));
+  RuleContext rctx;
+  rctx.transaction = &tx;
+  rctx.tables = {{"a", ta}, {"b", tb}, {"c", tc}, {"d", td}};
+
+  const RuleSet empty_rules;
+  auto make_recorder =
+      [&](std::vector<std::pair<GroupId, PhysicalProperties>>* seen) {
+        return [seen](GroupId g, const Memo&, const LogicalExpression& e,
+                      const std::vector<BestPlan>& kids,
+                      const PhysicalProperties& req, const RuleContext&) {
+          seen->emplace_back(g, req);
+          const Schema dummy("t", {Column("k", ValueType::kInt64)});
+          Plan p;
+          if (e.operation == LogicalOperator::kScan) {
+            p = std::make_shared<ValuesPlan>(
+                Schema(e.table, {Column("k", ValueType::kInt64)}),
+                std::vector<Row>{});
+          } else if (!kids.empty()) {
+            p = kids[0].plan;
+          } else {
+            p = std::make_shared<ValuesPlan>(dummy, std::vector<Row>{});
+          }
+          return std::vector<PlanAlternative>{PlanAlternative{
+              .plan = std::move(p), .local_cost = 1.0, .estimated_rows = 10.0}};
+        };
+      };
+
+  // 1. Unindexed 3-way EC join emits zero soft join-order subproblems.
+  {
+    Memo m;
+    m.SetTableSchemas({{"a", s_a}, {"b", s_b}, {"c", s_c}});
+    const GroupId gabc = m.Build({"a", "b", "c"});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gab = m.EnsureGroup({"a", "b"});
+    const Expression eq_ab = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    const Expression eq_ac = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("c", "k")));
+    const Expression eq_bc = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("b", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("c", "k")));
+    ASSERT_TRUE(m.AddExpression(
+        gab, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {ga, gb},
+                               .predicate = eq_ab}));
+    ASSERT_TRUE(m.AddExpression(
+        gabc, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                .children = {gab, gc},
+                                .predicate = BinaryExpressionExp(
+                                    eq_ac, BinaryOperation::kAnd, eq_bc)}));
+    std::vector<std::pair<GroupId, PhysicalProperties>> seen;
+    SearchEngine engine(std::move(m), empty_rules);
+    ASSERT_TRUE(
+        engine.Optimize(gabc, PhysicalProperties{}, make_recorder(&seen), rctx)
+            .has_value());
+    for (const auto& [g, req] : seen) {
+      EXPECT_TRUE(req.ordering.empty())
+          << "unexpected soft order on group " << g;
+    }
+  }
+
+  // 2. When only `d` is indexed on `k`, soft order is requested on `d` ONLY
+  // with SQL default NULLS FIRST normalized (`true`, not `std::nullopt`).
+  {
+    Memo m;
+    m.SetTableSchemas({{"a", s_a}, {"d", s_d}});
+    const GroupId gad = m.Build({"a", "d"});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gd = m.EnsureGroup({"d"});
+    ASSERT_TRUE(m.AddExpression(
+        gad, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {ga, gd},
+                               .predicate = BinaryExpressionExp(
+                                   ColumnValueExp(ColumnName("a", "k")),
+                                   BinaryOperation::kEquals,
+                                   ColumnValueExp(ColumnName("d", "k")))}));
+    std::vector<std::pair<GroupId, PhysicalProperties>> seen;
+    SearchEngine engine(std::move(m), empty_rules);
+    ASSERT_TRUE(
+        engine.Optimize(gad, PhysicalProperties{}, make_recorder(&seen), rctx)
+            .has_value());
+    bool saw_d_soft = false;
+    for (const auto& [g, req] : seen) {
+      if (g == ga) {
+        EXPECT_TRUE(req.ordering.empty());
+      }
+      if (g == gd && !req.ordering.empty()) {
+        saw_d_soft = true;
+        EXPECT_FALSE(req.ordering_required);
+        EXPECT_EQ(req.ordering,
+                  (std::vector<ColumnName>{ColumnName("d", "k")}));
+        EXPECT_EQ(req.sort_nulls_first,
+                  (std::vector<std::optional<bool>>{true}));
+      }
+    }
+    EXPECT_TRUE(saw_d_soft);
+  }
+
+  // 3. RIGHT OUTER join must NOT push left_ord to the left child.
+  {
+    Memo m;
+    m.SetTableSchemas({{"a", s_a}, {"d", s_d}});
+    (void)m.Build({"a", "d"});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gd = m.EnsureGroup({"d"});
+    const GroupId gro = m.EnsureDerivedGroup({"a", "d"}, "right_outer");
+    ASSERT_TRUE(m.AddExpression(
+        gro, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                               .children = {ga, gd},
+                               .predicate = BinaryExpressionExp(
+                                   ColumnValueExp(ColumnName("a", "k")),
+                                   BinaryOperation::kEquals,
+                                   ColumnValueExp(ColumnName("d", "k"))),
+                               .join_type = 1}));
+    PhysicalProperties req;
+    req.ordering = {ColumnName("a", "k")};
+    req.sort_ascending = {true};
+    req.ordering_required = true;
+    std::vector<std::pair<GroupId, PhysicalProperties>> seen;
+    SearchEngine engine(std::move(m), empty_rules);
+    (void)engine.Optimize(gro, req, make_recorder(&seen), rctx);
+    for (const auto& [g, child_req] : seen) {
+      if (g == ga) {
+        EXPECT_TRUE(child_req.ordering.empty());
+      }
+    }
+  }
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

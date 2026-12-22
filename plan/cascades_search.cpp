@@ -353,12 +353,87 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
         PP p = tmpl;
         p.ordering = cols;
         p.sort_ascending = std::move(asc);
+        // Normalize SQL default NULLS ordering so `:a:?` and `:a:f` share one
+        // memo key (ASC -> NULLS FIRST, DESC -> NULLS LAST).
+        if (nf.size() < p.sort_ascending.size()) {
+          nf.resize(p.sort_ascending.size());
+        }
+        for (size_t i = 0; i < p.sort_ascending.size(); ++i) {
+          if (!nf[i].has_value()) {
+            nf[i] = p.sort_ascending[i];
+          }
+        }
         p.sort_nulls_first = std::move(nf);
         p.sort_collations = std::move(colls);
         p.ordering_required = false;
         fill_coll(cg, p);
         return p;
       };
+  // True only when `cg` has a plausible zero-sort source for `lead_col` (an
+  // index/clustered order on that column, or a Sort/TopN/Agg/DerivedPlan on
+  // it). Avoids spawning redundant soft-order OptimizeGroup subproblems when
+  // no physical path can deliver the order without sorting anyway.
+  const auto group_may_deliver_order = [&](GroupId cg, const Col& lead_col) {
+    if (cg >= m.GroupCount()) {
+      return false;
+    }
+    const Group& grp = m.Get(cg);
+    const std::string rel =
+        !lead_col.schema.empty()
+            ? lead_col.schema
+            : (grp.relations.size() == 1 ? grp.relations[0] : std::string{});
+    if (!rel.empty() && Has(grp.relations, rel)) {
+      if (const auto tit = ctx.tables.find(rel);
+          tit != ctx.tables.end() && tit->second != nullptr) {
+        const Table& tbl = *tit->second;
+        const Schema& tsc = tbl.GetSchema();
+        for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+          const Index& idx = tbl.GetIndex(i);
+          if (!idx.sc_.key_.empty()) {
+            const slot_t slot = idx.sc_.key_[0];
+            if (slot < tsc.ColumnCount() &&
+                IdentifierEquals(tsc.GetColumn(slot).Name().name,
+                                 lead_col.name)) {
+              return true;
+            }
+          }
+        }
+        if (const auto sit = ctx.statistics.find(rel);
+            sit != ctx.statistics.end() && sit->second != nullptr) {
+          const slot_t cslot = ClusteredOrderColumn(tbl, *sit->second);
+          if (cslot != kNoClusteredColumn && cslot < tsc.ColumnCount() &&
+              IdentifierEquals(tsc.GetColumn(cslot).Name().name,
+                               lead_col.name)) {
+            return true;
+          }
+        }
+      }
+    }
+    for (const LE& ge : grp.expressions) {
+      if (ge.operation == LO::kDerivedPlan && ge.derived_plan != nullptr) {
+        if (ge.derived_plan->IsOrderedBy({ColumnValueExp(lead_col)}, {true}) ||
+            ge.derived_plan->IsOrderedBy({ColumnValueExp(lead_col)}, {false})) {
+          return true;
+        }
+      } else if (OneOf(ge.operation, LO::kSort, LO::kTopN) &&
+                 !ge.target_list.empty() &&
+                 IsCol(ge.target_list[0].expression) &&
+                 IdentifierEquals(ColOf(ge.target_list[0].expression).name,
+                                  lead_col.name)) {
+        return true;
+      } else if (ge.operation == LO::kAggregation) {
+        const auto& ak =
+            ge.grouping_sets.empty() ? ge.partition_by : ge.grouping_sets;
+        if (rg::any_of(ak, [&](const Expr& ke) {
+              return IsCol(ke) &&
+                     IdentifierEquals(ColOf(ke).name, lead_col.name);
+            })) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   const bool is_topn1 = e.operation == LO::kTopN && base.size() == 1;
   if (is_topn1 && !base[0].ordering.empty()) {
     fill_coll(e.children[0], base[0]);
@@ -511,19 +586,46 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
              OneOf(e.operation, LO::kJoin, LO::kOuterJoin, LO::kSemiJoin,
                    LO::kAntiJoin) &&
              base.size() == 2) {
-    // Preserve probe-side order for IndexJoin / Left-preserving joins.
-    if (!props.ordering.empty()) {
-      std::vector<PP> left_ord = base;
-      left_ord[0] =
-          make_soft_ord(e.children[0], props.ordering, props.sort_ascending,
-                        props.sort_nulls_first, props.sort_collations, base[0]);
-      add_cand(std::move(left_ord));
+    const bool has_children =
+        e.children[0] < m.GroupCount() && e.children[1] < m.GroupCount();
+    // Preserve probe-side order only when the join preserves left order and
+    // every requested column lives in the left child's relation set.
+    if (!props.ordering.empty() && has_children &&
+        (e.operation != LO::kOuterJoin || e.join_type == 0)) {
+      const auto& lrels = m.Get(e.children[0]).relations;
+      const bool all_in_left = rg::all_of(props.ordering, [&](const Col& c) {
+        return !c.schema.empty() ? Has(lrels, c.schema) : lrels.size() == 1;
+      });
+      if (all_in_left &&
+          (props.ordering_required ||
+           group_may_deliver_order(e.children[0], props.ordering[0]))) {
+        std::vector<PP> left_ord = base;
+        left_ord[0] = make_soft_ord(
+            e.children[0], props.ordering, props.sort_ascending,
+            props.sort_nulls_first, props.sort_collations, base[0]);
+        add_cand(std::move(left_ord));
+      }
     }
     // Equi-join / band-join key interesting orders for MergeJoin / BandJoin.
-    if (e.predicate && *e.predicate && e.children[0] < m.GroupCount() &&
-        e.children[1] < m.GroupCount()) {
-      const auto& lrels = m.Get(e.children[0]).relations;
-      const auto& rrels = m.Get(e.children[1]).relations;
+    // Deduplicate repeated and EC-redundant columns so multi-way equivalence
+    // classes do not explode `best_` with identical key permutations.
+    if (e.predicate && *e.predicate && has_children) {
+      const Group& lg = m.Get(e.children[0]);
+      const Group& rg = m.Get(e.children[1]);
+      const auto& lrels = lg.relations;
+      const auto& rrels = rg.relations;
+      const auto same_in_group = [](const Group& grp, const Col& a,
+                                    const Col& b) {
+        if (a == b) {
+          return true;
+        }
+        const std::string sa = a.ToString();
+        const std::string sb = b.ToString();
+        return rg::any_of(grp.logical_properties.typed_equivalence_classes,
+                          [&](const auto& tec) {
+                            return Has(tec.columns, sa) && Has(tec.columns, sb);
+                          });
+      };
       std::vector<Col> lkeys, rkeys;
       std::vector<std::string> kcolls;
       for (const Expr& conj : SplitConjuncts(*e.predicate)) {
@@ -540,47 +642,86 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
         }
         const Col& c1 = ColOf(b.Left());
         const Col& c2 = ColOf(b.Right());
+        Col lc, rc;
+        std::string kc;
         if (Has(lrels, c1.schema) && Has(rrels, c2.schema)) {
-          lkeys.push_back(c1);
-          rkeys.push_back(c2);
-          kcolls.emplace_back(CollationName(CollationOfExpression(b.Left())));
+          lc = c1;
+          rc = c2;
+          kc = CollationName(CollationOfExpression(b.Left()));
         } else if (Has(rrels, c1.schema) && Has(lrels, c2.schema)) {
-          lkeys.push_back(c2);
-          rkeys.push_back(c1);
-          kcolls.emplace_back(CollationName(CollationOfExpression(b.Right())));
+          lc = c2;
+          rc = c1;
+          kc = CollationName(CollationOfExpression(b.Right()));
+        } else {
+          continue;
         }
+        // Skip duplicate/EC-equivalent keys already represented on either side.
+        bool dup = false;
+        for (size_t i = 0; i < lkeys.size(); ++i) {
+          if (same_in_group(lg, lkeys[i], lc) ||
+              same_in_group(rg, rkeys[i], rc)) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup) {
+          continue;
+        }
+        lkeys.push_back(std::move(lc));
+        rkeys.push_back(std::move(rc));
+        kcolls.push_back(std::move(kc));
       }
       if (!lkeys.empty()) {
-        for (const bool asc : {true, false}) {
-          std::vector<PP> mj = base;
-          mj[0] = make_soft_ord(
-              e.children[0], lkeys, std::vector<bool>(lkeys.size(), asc),
-              std::vector<std::optional<bool>>(lkeys.size(), asc), kcolls,
-              base[0]);
-          mj[1] = make_soft_ord(
-              e.children[1], rkeys, std::vector<bool>(rkeys.size(), asc),
-              std::vector<std::optional<bool>>(rkeys.size(), asc), kcolls,
-              base[1]);
-          add_cand(std::move(mj));
-        }
-        // EC-aligned parent order on join keys when group has typed ECs.
-        if (!props.ordering.empty() && grp_id < m.GroupCount() &&
-            !m.Get(grp_id)
-                 .logical_properties.typed_equivalence_classes.empty()) {
-          const auto& tecs =
-              m.Get(grp_id).logical_properties.typed_equivalence_classes;
-          const bool aligned = rg::any_of(tecs, [&](const auto& tec) {
-            return Has(tec.columns, props.ordering.front().ToString()) &&
-                   (Has(tec.columns, lkeys.front().ToString()) ||
-                    Has(tec.columns, rkeys.front().ToString()));
-          });
-          if (aligned) {
+        const bool l_may = group_may_deliver_order(e.children[0], lkeys[0]);
+        const bool r_may = group_may_deliver_order(e.children[1], rkeys[0]);
+        if (l_may || r_may) {
+          const bool want_desc =
+              !props.sort_ascending.empty() && !props.sort_ascending[0];
+          auto emit_mj = [&](bool asc) {
             std::vector<PP> mj = base;
-            mj[0] = make_soft_ord(e.children[0], lkeys, props.sort_ascending,
-                                  props.sort_nulls_first, kcolls, base[0]);
-            mj[1] = make_soft_ord(e.children[1], rkeys, props.sort_ascending,
-                                  props.sort_nulls_first, kcolls, base[1]);
+            if (l_may) {
+              mj[0] = make_soft_ord(
+                  e.children[0], lkeys, std::vector<bool>(lkeys.size(), asc),
+                  std::vector<std::optional<bool>>(lkeys.size(), asc), kcolls,
+                  base[0]);
+            }
+            if (r_may) {
+              mj[1] = make_soft_ord(
+                  e.children[1], rkeys, std::vector<bool>(rkeys.size(), asc),
+                  std::vector<std::optional<bool>>(rkeys.size(), asc), kcolls,
+                  base[1]);
+            }
             add_cand(std::move(mj));
+          };
+          emit_mj(true);
+          if (want_desc) {
+            emit_mj(false);
+          }
+          // EC-aligned parent order on join keys when group has typed ECs.
+          if (!props.ordering.empty() && grp_id < m.GroupCount() &&
+              !m.Get(grp_id)
+                   .logical_properties.typed_equivalence_classes.empty()) {
+            const auto& tecs =
+                m.Get(grp_id).logical_properties.typed_equivalence_classes;
+            const bool aligned = rg::any_of(tecs, [&](const auto& tec) {
+              return Has(tec.columns, props.ordering.front().ToString()) &&
+                     (Has(tec.columns, lkeys.front().ToString()) ||
+                      Has(tec.columns, rkeys.front().ToString()));
+            });
+            if (aligned) {
+              std::vector<PP> mj = base;
+              if (l_may) {
+                mj[0] =
+                    make_soft_ord(e.children[0], lkeys, props.sort_ascending,
+                                  props.sort_nulls_first, kcolls, base[0]);
+              }
+              if (r_may) {
+                mj[1] =
+                    make_soft_ord(e.children[1], rkeys, props.sort_ascending,
+                                  props.sort_nulls_first, kcolls, base[1]);
+              }
+              add_cand(std::move(mj));
+            }
           }
         }
       }
