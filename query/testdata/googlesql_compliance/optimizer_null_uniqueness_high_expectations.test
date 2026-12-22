@@ -175,7 +175,7 @@ ARRAY<STRUCT<child_id INT64, label STRING>>[
 
 [mode=explain]
 [plan_contains=StreamAggregate]
-[plan_contains=ANY_VALUE(label)]
+[plan_contains=ANY_VALUE(opt_unique_parent.label)]
 [name=functional_dependency_prunes_redundant_group_key]
 SELECT parent_id, label, COUNT(*) AS n
 FROM opt_unique_parent GROUP BY parent_id, label ORDER BY parent_id

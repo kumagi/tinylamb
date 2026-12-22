@@ -302,7 +302,8 @@ TEST_F(SqlEngineCoverageTest, PrimaryKeyDefinitionCreatesUniqueIndex) {
   }
   EXPECT_NE(plan.find("HashAggregate: [catalog_pk.id]"), std::string::npos)
       << plan;
-  EXPECT_NE(plan.find("ANY_VALUE(payload)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("ANY_VALUE(catalog_pk.payload)"), std::string::npos)
+      << plan;
   EXPECT_NE(plan.find("catalog_pk.id AS id, $group_aggregate_0 AS payload"),
             std::string::npos)
       << plan;
@@ -378,7 +379,8 @@ TEST_F(SqlEngineCoverageTest,
   }
   EXPECT_NE(plan.find("HashAggregate: [non_null_pk.id]"), std::string::npos)
       << plan;
-  EXPECT_NE(plan.find("ANY_VALUE(payload)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("ANY_VALUE(non_null_pk.payload)"), std::string::npos)
+      << plan;
   EXPECT_NE(plan.find("non_null_pk.id AS id, $group_aggregate_0 AS payload"),
             std::string::npos)
       << plan;

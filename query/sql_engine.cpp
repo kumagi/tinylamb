@@ -6240,13 +6240,92 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     return WithPlanExplain(std::move(exec), std::move(explain_plan),
                            &result_column_types_, &result_columns_);
   };
+  // Qualify unambiguous bare columns inside aggregate arguments before
+  // single-memo OptimizeGrouping: register_agg keeps aggregate expressions
+  // verbatim, and Stage 1b LookupMemoCol (e.g. simplify_aggregates'
+  // having_extremum_bound_pushdown) requires a non-empty relation qualifier.
+  const auto qualify_bare_col = [&](const Expr& n) -> Expr {
+    if (!IsBareCol(n)) {
+      return n;
+    }
+    const string& name = AsCol(n).name;
+    if (name.empty() || name == "*") {
+      return n;
+    }
+    string matched_rel;
+    string matched_col;
+    size_t matches = 0;
+    for (const SelSrc& src : select.Sources()) {
+      if (src.unnest) {
+        return n;
+      }
+      shared_ptr<Table> holder;
+      const Schema* s =
+          ResolveSourceSchema(src, ctx, lifted, derived_plans, &holder);
+      if (!s) {
+        return n;
+      }
+      for (slot_t ci = 0; ci < s->ColumnCount(); ++ci) {
+        const string& cname = s->GetColumn(ci).Name().name;
+        if (EqCi(cname, name)) {
+          if (++matches > 1) {
+            return n;
+          }
+          matched_rel = SourceEffectiveName(src);
+          matched_col = cname;
+        }
+      }
+    }
+    if (matches != 1 || matched_rel.empty() ||
+        rg::find(core.from_, matched_rel) == core.from_.end()) {
+      return n;
+    }
+    return ColumnValueExp(CN(std::move(matched_rel), std::move(matched_col)));
+  };
+  const auto qualify_agg_exprs = [&](const Expr& expr) -> Expr {
+    if (!expr) {
+      return expr;
+    }
+    return MapExpression(
+        expr,
+        [](const Expr& n) {
+          return n && n->Type() != TT::kQueryExp &&
+                 n->Type() != TT::kLambdaExp &&
+                 n->Type() != TT::kWindowFunctionExp &&
+                 n->Type() != TT::kAggregateExp;
+        },
+        [&](const Expr& n) -> Expr {
+          if (!n || n->Type() != TT::kAggregateExp) {
+            return n;
+          }
+          return MapExpression(
+              n,
+              [](const Expr& inner) {
+                return inner && inner->Type() != TT::kQueryExp &&
+                       inner->Type() != TT::kLambdaExp &&
+                       inner->Type() != TT::kWindowFunctionExp;
+              },
+              qualify_bare_col);
+        });
+  };
+  const auto optimize_grouping_single_memo = [&]() -> StatusOr<Plan> {
+    vector<NamedExpr> q_select = select.SelectList();
+    for (NamedExpr& ne : q_select) {
+      ne.expression = qualify_agg_exprs(ne.expression);
+    }
+    GroupingTailSpec tail = BuildGroupingTailSpec(select);
+    tail.having = qualify_agg_exprs(tail.having);
+    for (Expr& ord : tail.order_expressions) {
+      ord = qualify_agg_exprs(ord);
+    }
+    return Optimizer::OptimizeGrouping(core, Plan{}, select.GroupBy(), q_select,
+                                       ctx, core_opt_options, tail.having,
+                                       tail);
+  };
   if (derived_plan_out != nullptr) {
     if (IsSimpleGroupedMemoShape(select, core.from_.size()) &&
         select.WithQueries().empty()) {
-      const GroupingTailSpec tail = BuildGroupingTailSpec(select);
-      if (auto grouped = Optimizer::OptimizeGrouping(
-              core, Plan{}, select.GroupBy(), select.SelectList(), ctx,
-              core_opt_options, select.Having(), tail);
+      if (auto grouped = optimize_grouping_single_memo();
           grouped.HasValue() && grouped.Value() != nullptr) {
         *derived_plan_out = grouped.Value();
         const Schema& gsc = (*derived_plan_out)->GetSchema();
@@ -6361,10 +6440,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   // without double optimizing the core first.
   if (IsSimpleGroupedMemoShape(select, core.from_.size()) &&
       select.WithQueries().empty()) {
-    const GroupingTailSpec tail = BuildGroupingTailSpec(select);
-    auto grouped = Optimizer::OptimizeGrouping(
-        core, Plan{}, select.GroupBy(), select.SelectList(), ctx,
-        core_opt_options, select.Having(), tail);
+    auto grouped = optimize_grouping_single_memo();
     if (grouped.HasValue()) {
       return lower_memo_group(grouped.Value());
     }
@@ -7712,10 +7788,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     (void)FlattenDerivedSources(&sel, ctx, &lifted);
     (void)DecorrelateSingleTableLaterals(&sel, ctx);
   }
-  const bool defer_agg_to_stage1b =
-      !HasSetOps(sel) && sel.WithQueries().empty() &&
-      IsSimpleGroupedMemoShape(sel, sel.Sources().size());
-  if ((features & SF::kHasDistinct) != 0U && !defer_agg_to_stage1b) {
+  // Always strip idempotent DISTINCT before OptimizeGrouping because
+  // IsSupportedGroupingAgg rejects a.Distinct() (so deferring MIN/MAX(DISTINCT)
+  // drops simple grouped queries onto GroupedPipeline). Defer HAVING extremum
+  // pushdown to Stage 1b simplify_aggregates only when OptimizeGrouping will
+  // actually accept the query (otherwise Stage 1b is never reached).
+  if ((features & SF::kHasDistinct) != 0U) {
     (void)StripIdempotentDistinctAggregates(&sel);
   }
   if (has_all(features, SF::kHasDerivedSource | SF::kHasMultiSource)) {
@@ -7724,8 +7802,41 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       clear_plan_cache_candidate();
     }
   }
-  if ((features & SF::kHasHaving) != 0U && !defer_agg_to_stage1b) {
-    (void)PushHavingExtremumBounds(&sel, ctx);
+  if ((features & SF::kHasHaving) != 0U && sel.Having()) {
+    const bool defer_having_to_stage1b =
+        !HasSetOps(sel) && sel.WithQueries().empty() &&
+        IsSimpleGroupedMemoShape(sel, sel.Sources().size()) &&
+        !rd::HasWindowFunctions(sel) &&
+        !ContainsQueryExpression(sel.WhereClause()) &&
+        !ContainsQueryExpression(sel.Having()) &&
+        Optimizer::SupportsGrouping(sel.GroupBy(), sel.SelectList()) &&
+        Optimizer::SupportsGrouping(sel.GroupBy(),
+                                    {NamedExpr("", sel.Having())}) &&
+        rg::none_of(sel.Sources(),
+                    [](const SelSrc& s) {
+                      return s.unnest || s.is_lateral ||
+                             s.vector_search.has_value() ||
+                             IsOuterJoinType(s.join_type);
+                    }) &&
+        rg::none_of(sel.OrderBy(),
+                    [](const SelStmt::OrderByTerm& t) {
+                      return !t.expression ||
+                             ContainsQueryExpression(t.expression) ||
+                             AnyExpressionNode(t.expression, [](const Expr& n) {
+                               return n && n->Type() == TT::kWindowFunctionExp;
+                             });
+                    }) &&
+        // OptimizeGrouping's bind_post_agg does not substitute SELECT-list
+        // aliases inside HAVING (e.g. `HAVING m > 2`).
+        rg::none_of(sel.Having()->TouchedColumns(), [&](const CN& c) {
+          return c.schema.empty() &&
+                 rg::any_of(sel.SelectList(), [&](const NamedExpr& ne) {
+                   return !ne.name.empty() && EqCi(ne.name, c.name);
+                 });
+        });
+    if (!defer_having_to_stage1b) {
+      (void)PushHavingExtremumBounds(&sel, ctx);
+    }
   }
   if ((features & SF::kHasOuterJoin) != 0U) {
     ReduceOuterJoins(&sel, &ctx);

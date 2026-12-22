@@ -6141,4 +6141,60 @@ TEST_F(SqlEngineExtraTest, OrderByOutputAliasPreservesIndexScanAndLimit) {
   ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, MinDistinctAndHavingExtremumUseOptimizeGrouping) {
+  TransactionContext setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE md_d (id INT64 PRIMARY KEY, v INT64)");
+  RunSql(engine_.get(), &setup,
+         "INSERT INTO md_d VALUES (1, 10), (2, 10), (3, 20), (4, 20), (5, 30)");
+  RunSql(engine_.get(), &setup, "ANALYZE md_d");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  auto explain_str = [&](TransactionContext& c, const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), &c, "EXPLAIN " + sql)) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const std::string min_plan =
+      explain_str(ro, "SELECT v, MIN(DISTINCT id) FROM md_d GROUP BY v");
+  EXPECT_EQ(min_plan.find("GroupedPipeline (OOC)"), std::string::npos)
+      << min_plan;
+  EXPECT_NE(min_plan.find("Search:"), std::string::npos) << min_plan;
+  EXPECT_EQ(
+      RunSql(engine_.get(), &ro,
+             "SELECT v, MIN(DISTINCT id) FROM md_d GROUP BY v ORDER BY v"),
+      (std::vector<Row>{Row({Value(int64_t{10}), Value(int64_t{1})}),
+                        Row({Value(int64_t{20}), Value(int64_t{3})}),
+                        Row({Value(int64_t{30}), Value(int64_t{5})})}));
+
+  const std::string hav_sql =
+      "SELECT v, MAX(DISTINCT id) AS m FROM md_d GROUP BY v "
+      "HAVING MAX(DISTINCT id) > 2 ORDER BY v";
+  const std::string hav_plan = explain_str(ro, hav_sql);
+  EXPECT_EQ(hav_plan.find("GroupedPipeline (OOC)"), std::string::npos)
+      << hav_plan;
+  EXPECT_NE(hav_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << hav_plan;
+  EXPECT_EQ(RunSql(engine_.get(), &ro, hav_sql),
+            (std::vector<Row>{Row({Value(int64_t{20}), Value(int64_t{4})}),
+                              Row({Value(int64_t{30}), Value(int64_t{5})})}));
+
+  // HAVING referencing an output alias falls back from OptimizeGrouping;
+  // PushHavingExtremumBounds still pushes `id > 2` and keeps exact results.
+  const std::string alias_hav_sql =
+      "SELECT v, MAX(id) AS m FROM md_d GROUP BY v HAVING m > 2 ORDER BY v";
+  const std::string alias_hav_plan = explain_str(ro, alias_hav_sql);
+  EXPECT_NE(alias_hav_plan.find("(md_d.id > 2)"), std::string::npos)
+      << alias_hav_plan;
+  EXPECT_EQ(RunSql(engine_.get(), &ro, alias_hav_sql),
+            (std::vector<Row>{Row({Value(int64_t{20}), Value(int64_t{4})}),
+                              Row({Value(int64_t{30}), Value(int64_t{5})})}));
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
