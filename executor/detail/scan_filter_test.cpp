@@ -805,6 +805,18 @@ TEST(ScanFilterTest, EvaluateConjunctsTolerantSuppressesSiblingErrorsOnReject) {
   }
   EXPECT_FALSE(suppressed.Value());
 
+  // Error + NULL -> NULL rejects in WHERE and suppresses non-fatal errors
+  // (docs/ir/70-pipeline-ir-v0.1.md §8.17, docs/ir/73-execution-contract.md).
+  const Expression null_expr = ConstantValueExp(Value());
+  StatusOr<bool> null_suppressed =
+      EvaluateConjunctsTolerant({error_expr, null_expr}, eval);
+  ASSERT_TRUE(null_suppressed.HasValue());
+  EXPECT_FALSE(null_suppressed.Value());
+  StatusOr<bool> null_first =
+      EvaluateConjunctsTolerant({null_expr, error_expr}, eval);
+  ASSERT_TRUE(null_first.HasValue());
+  EXPECT_FALSE(null_first.Value());
+
   // Error + TRUE -> error surfaces.
   StatusOr<bool> surfaced =
       EvaluateConjunctsTolerant({pass_expr, error_expr}, eval);

@@ -2303,12 +2303,21 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             return CanFuseStageEdge(prod_desc, cons_desc);
           }();
           if (consumer_fuses_filter && has_residual(filter)) {
-            // Push simple leading conjuncts to the scan for ZoneMap/peek/block
-            // pruning and keep only the remaining suffix for FilterOp+ProjectOp
-            // fusion so the pushed prefix is not evaluated twice.
+            // Push non-throwing simple leading conjuncts to the scan for
+            // ZoneMap/peek/block pruning and keep only the remaining suffix for
+            // FilterOp+ProjectOp fusion so the pushed prefix is not evaluated
+            // twice. Dropping FALSE/NULL prefix rows before `rem` matches
+            // HighOp::kFilter's commutative WHERE error-suppression contract
+            // (EvaluateConjunctsTolerant; docs/ir/70-pipeline-ir-v0.1.md §8.17,
+            // docs/ir/73-execution-contract.md); outer-join ON stays strict in
+            // HighJoin::residual.
             if (conjuncts.size() > 1) {
               vector<Expression> simple_conjuncts;
               for (const auto& c : conjuncts) {
+                if (!relational_detail::IsNonThrowingScanFilter(c,
+                                                                out->schema)) {
+                  break;
+                }
                 const auto cf = relational_detail::CompileScanFilter(
                     {c}, out->schema, nullptr, /*compile_residual=*/false);
                 if (has_residual(cf)) break;
