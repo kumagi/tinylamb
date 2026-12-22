@@ -6838,16 +6838,38 @@ constexpr uint32_t FixedSignature(ValueType lhs, ValueType rhs,
 // Copies a boxed numeric Value cell into caller-supplied `out_slot` without
 // allocating into `LambStageArena`. Returns 1 on success, or 0 after recording
 // kCorrupt on a non-numeric cell. Only active, non-NULL lanes may inspect it.
-extern "C" TINYLAMB_JIT_HELPER_CC uint64_t
-TinylambReadNumericLeaf(LambStageArena* arena, const void* base, uint64_t index,
-                        Numeric128* out_slot) noexcept {
+// Zero-allocation leaf read for boxed Value[] kNumeric columns: returns a
+// direct pointer to the cell's inline ValueStorage ({hi@0, lo@8, scale@16},
+// alive for the entire RunStage call), or nullptr after recording kCorrupt.
+extern "C" TINYLAMB_JIT_HELPER_CC const void* TinylambReadNumericLeaf(
+    LambStageArena* arena, const void* base, uint64_t index) noexcept {
+  static_assert(offsetof(Value::ValueStorage, numeric_bits) == 0);
+  static_assert(offsetof(Value::ValueStorage::NumericBits, hi) == 0);
+  static_assert(offsetof(Value::ValueStorage::NumericBits, lo) == 8);
+  static_assert(offsetof(Value::ValueStorage, numeric_scale) == 16);
   const auto& cell = static_cast<const Value*>(base)[index];
   if (!cell.IsNumeric()) {
     if (arena) arena->RecordFailure(StatusCode::kCorrupt);
-    return 0;
+    return nullptr;
   }
-  *out_slot = cell.AsNumeric();
-  return 1;
+  return &cell.value;
+}
+
+// Cold register-arg fallback for Numeric128 -> double when |unscaled| > 2^53
+// or scale > 22.
+extern "C" TINYLAMB_JIT_HELPER_CC double TinylambNumericToDouble(
+    int64_t hi, uint64_t lo, uint64_t scale) noexcept {
+  if (scale > Numeric128::kMaxScale) return 0.0;
+  return Numeric128::FromRaw(hi, lo, static_cast<uint8_t>(scale)).ToDouble();
+}
+
+// Cold register-arg tie-breaker for exact Numeric128 vs double comparison
+// when round_to_double(num) == d.
+extern "C" TINYLAMB_JIT_HELPER_CC int64_t TinylambNumericCmpDouble(
+    int64_t hi, uint64_t lo, uint64_t scale, double d) noexcept {
+  if (scale > Numeric128::kMaxScale) return 0;
+  return Numeric128::FromRaw(hi, lo, static_cast<uint8_t>(scale))
+      .CompareWithDouble(d);
 }
 
 // Stores a register-resident Numeric128 triple {hi, lo, scale} into the batch
@@ -8502,7 +8524,6 @@ void CodegenBuilder::EmitStage(
     auto read_numeric_leaf = [&](Val* base, Val* index,
                                  Val* missing) -> pair<SsaLane, DecReg> {
       auto* active = call_active(missing, BFalse(u));
-      Val* slot = get_cold_out();
       auto* zero128 = llvm::ConstantInt::get(u.i128, 0);
       auto* cur_bb = u.b.GetInsertBlock();
       auto* ld_bb = u.BB(fn, "numeric_leaf");
@@ -8510,15 +8531,15 @@ void CodegenBuilder::EmitStage(
       auto* done_bb = u.BB(fn, "numeric_leaf.m");
       CBr(u, active, ld_bb, done_bb);
       SetIP(u, ld_bb);
-      auto* callee = u.DeclareHelper(
-          "TinylambReadNumericLeaf", u.i64, {u.ptr, u.ptr, u.i64, u.ptr},
-          numeric_ptr_mem, {1}, {0, 1, 3}, false, true);
-      auto* ok_word = u.b.CreateCall(callee, {arena_val, base, index, slot});
-      TagAlias(ok_word, nullptr, all_out_md);
-      auto* ok_i1 = u.Ne(ok_word, u.I64(0));
+      auto* callee = u.DeclareHelper("TinylambReadNumericLeaf", u.ptr,
+                                     {u.ptr, u.ptr, u.i64}, numeric_ptr_mem,
+                                     {1}, {0}, false, true);
+      auto* num_ptr = u.b.CreateCall(callee, {arena_val, base, index});
+      TagAlias(num_ptr, nullptr, all_out_md);
+      auto* ok_i1 = u.b.CreateIsNotNull(num_ptr);
       CBr(u, ok_i1, ok_bb, done_bb, u.LikelyWeights());
       SetIP(u, ok_bb);
-      const auto [v128, sc] = load_num128(slot);
+      const auto [v128, sc] = load_num128(num_ptr);
       Br(u, done_bb);
       SetIP(u, done_bb);
       auto* fail_p = u.b.CreatePHI(u.i1, 3, "nl.fail");
@@ -8536,6 +8557,83 @@ void CodegenBuilder::EmitStage(
       runtime_failure = u.Or(runtime_failure, fail_p);
       return {SsaLane{u.I64(0), u.Or(missing, fail_p), false},
               DecReg{v_p, sc_p, std::nullopt, nullptr, false}};
+    };
+    const auto pure_no_mem = jit_detail::HelperMemoryEffects(
+        llvm::ModRefInfo::NoModRef, llvm::ModRefInfo::NoModRef);
+    auto get_pow10_f64 = [&](Val* exp_i64) -> Val* {
+      // 10^0 .. 10^22 are all bit-exact in IEEE-754 double (5^22 < 2^53).
+      static constexpr array<double, 23> kPow10F64 = {
+          1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+          1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+          1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+      auto* gv = fn->getParent()->getGlobalVariable("lamb.pow10.f64", true);
+      if (!gv) {
+        auto* init = llvm::ConstantDataArray::get(*u.ctx, kPow10F64);
+        gv = new llvm::GlobalVariable(
+            *fn->getParent(), init->getType(), /*isConstant=*/true,
+            llvm::GlobalValue::PrivateLinkage, init, "lamb.pow10.f64");
+        gv->setAlignment(llvm::Align(alignof(double)));
+        gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      }
+      return u.LoadAt(u.b.getDoubleTy(), gv, exp_i64);
+    };
+    // Exact IEEE-754 Numeric128 -> double: for |unscaled| <= 2^53 and
+    // scale <= 22, both `double(unscaled)` and `10^scale` are bit-exact so a
+    // single hardware `fdiv` is correctly rounded to nearest-even with zero
+    // double-rounding; falls back to TinylambNumericToDouble outside that band.
+    auto emit_dec_to_double = [&](const DecReg& dreg, Val* is_null) -> Val* {
+      Ty* f64 = u.b.getDoubleTy();
+      Val* lo = dreg.i64_val != nullptr ? dreg.i64_val
+                                        : u.b.CreateTrunc(dreg.i128_val, u.i64);
+      Val* hi = u.b.CreateTrunc(u.b.CreateLShr(dreg.i128_val, 64), u.i64);
+      Val* fits64 = dreg.i64_val != nullptr
+                        ? static_cast<Val*>(BTrue(u))
+                        : u.Eq(hi, u.b.CreateAShr(lo, u.I64(63)));
+      constexpr uint64_t kHalf54 = uint64_t{1} << 53U;
+      constexpr uint64_t kSpan54 = uint64_t{1} << 54U;
+      Val* in_53 = u.Ule(u.Add(lo, u.I64(kHalf54)), u.I64(kSpan54));
+      const bool static_sc = dreg.static_scale.has_value();
+      Val* sc_ok =
+          static_sc ? static_cast<Val*>(*dreg.static_scale <= 22U ? BTrue(u)
+                                                                  : BFalse(u))
+                    : u.Ule(dreg.scale_i64, u.I64(22));
+      Val* fast = u.Or(is_null, u.And(u.And(fits64, in_53), sc_ok));
+      auto call_slow = [&]() -> Val* {
+        auto* callee = u.DeclareHelper(
+            "TinylambNumericToDouble", f64, {u.i64, u.i64, u.i64}, pure_no_mem,
+            {}, {}, /*no_sync_no_free=*/true, /*preserve_most=*/true);
+        return u.b.CreateCall(callee, {hi, lo, dreg.scale_i64});
+      };
+      if (fast == BFalse(u)) {
+        return call_slow();
+      }
+      BB* fast_bb = u.BB(fn, "dec2dbl.fast");
+      BB* slow_bb = u.BB(fn, "dec2dbl.slow");
+      BB* join_bb = u.BB(fn, "dec2dbl.j");
+      CBr(u, fast, fast_bb, slow_bb, u.LikelyWeights());
+      SetIP(u, fast_bb);
+      Val* safe_lo = u.Sel(is_null, u.I64(0), lo);
+      Val* df = u.b.CreateSIToFP(safe_lo, f64);
+      Val* fast_res = df;
+      if (static_sc) {
+        if (*dreg.static_scale > 0U && *dreg.static_scale <= 22U) {
+          double p10 = 1.0;
+          for (uint8_t k = 0; k < *dreg.static_scale; ++k) p10 *= 10.0;
+          fast_res = u.b.CreateFDiv(df, llvm::ConstantFP::get(f64, p10));
+        }
+      } else {
+        Val* safe_sc = u.Sel(is_null, u.I64(0), dreg.scale_i64);
+        Val* denom = get_pow10_f64(safe_sc);
+        fast_res = u.b.CreateFDiv(df, denom);
+      }
+      BB* fast_end = u.b.GetInsertBlock();
+      Br(u, join_bb);
+      SetIP(u, slow_bb);
+      Val* slow_res = call_slow();
+      BB* slow_end = u.b.GetInsertBlock();
+      Br(u, join_bb);
+      SetIP(u, join_bb);
+      return u.Phi2(f64, fast_res, fast_end, slow_res, slow_end);
     };
     auto pow10_i128 = [&](uint8_t exp) -> Val* {
       __uint128_t v = 1;
@@ -8746,6 +8844,99 @@ void CodegenBuilder::EmitStage(
           }
           dec = DecReg{unscaled, u.I64(s), s,
                        s == 0 ? u.Sel(valid, x64, u.I64(0)) : nullptr, false};
+          note_uncaught(id, failed);
+          values.push_back({value, failed, dec});
+          continue;
+        }
+        if ((inst.kind == kCast || inst.kind == kSafeCast) &&
+            !inst.predicate_result && inst.type == ValueType::kDouble &&
+            l_ty == ValueType::kNumeric && left.dec.i128_val != nullptr) {
+          Val* d = emit_dec_to_double(left.dec, left.value.is_null);
+          value = {u.b.CreateBitCast(d, u.i64), left.value.is_null, true};
+          failed = left.failed;
+          note_uncaught(id, failed);
+          values.push_back({value, failed, dec});
+          continue;
+        }
+        if (inst.kind == kBinary && inst.type == ValueType::kDouble &&
+            (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+             inst.op == BO::kMultiply || inst.op == BO::kDivide) &&
+            ((l_ty == ValueType::kNumeric && r_ty == ValueType::kDouble &&
+              left.dec.i128_val != nullptr) ||
+             (l_ty == ValueType::kDouble && r_ty == ValueType::kNumeric &&
+              right.dec.i128_val != nullptr))) {
+          Val* en = u.Or(left.value.is_null, right.value.is_null);
+          SsaLane dl = left.value;
+          SsaLane dr = right.value;
+          if (l_ty == ValueType::kNumeric) {
+            Val* d = emit_dec_to_double(left.dec, en);
+            dl = {u.b.CreateBitCast(d, u.i64), left.value.is_null, true};
+          } else {
+            Val* d = emit_dec_to_double(right.dec, en);
+            dr = {u.b.CreateBitCast(d, u.i64), right.value.is_null, true};
+          }
+          Val* op_err = BFalse(u);
+          value = EmitBinaryDoubleSsa(u, inst.op, dl, dr, &op_err);
+          failed = u.Or(child_failed, op_err);
+          note_uncaught(id, failed);
+          values.push_back({value, failed, dec});
+          continue;
+        }
+        if ((inst.kind == kBinary || inst.kind == kNullIf) &&
+            LambScalar::IsComparisonPredicate(inst.op) &&
+            ((l_ty == ValueType::kNumeric && r_ty == ValueType::kDouble &&
+              left.dec.i128_val != nullptr) ||
+             (l_ty == ValueType::kDouble && r_ty == ValueType::kNumeric &&
+              right.dec.i128_val != nullptr))) {
+          const bool l_dbl = (l_ty == ValueType::kDouble);
+          const DecReg& ndec = l_dbl ? right.dec : left.dec;
+          Val* dv = EmitLaneToF64(u, l_dbl ? left.value : right.value);
+          Val* en = u.Or(left.value.is_null, right.value.is_null);
+          Val* nv = emit_dec_to_double(ndec, en);
+          Val* d_nan = u.b.CreateFCmpUNO(dv, dv);
+          Val* lt = u.b.CreateFCmpOLT(nv, dv);
+          Val* gt = u.b.CreateFCmpOGT(nv, dv);
+          Val* need_tie =
+              u.And(u.Not(en), u.And(u.Not(d_nan), u.Not(u.Or(lt, gt))));
+          Val* fast_cmp = u.Sel(lt, u.I64(U64(int64_t{-1})), u.I64(1));
+          BB* pre_bb = u.b.GetInsertBlock();
+          BB* tie_bb = u.BB(fn, "num.cmp.tie");
+          BB* join_bb = u.BB(fn, "num.cmp.j");
+          CBr(u, need_tie, tie_bb, join_bb, u.UnlikelyWeights());
+          SetIP(u, tie_bb);
+          Val* hi = u.b.CreateTrunc(u.b.CreateLShr(ndec.i128_val, 64), u.i64);
+          Val* lo = ndec.i64_val != nullptr
+                        ? ndec.i64_val
+                        : u.b.CreateTrunc(ndec.i128_val, u.i64);
+          auto* callee = u.DeclareHelper(
+              "TinylambNumericCmpDouble", u.i64,
+              {u.i64, u.i64, u.i64, u.b.getDoubleTy()}, pure_no_mem, {}, {},
+              /*no_sync_no_free=*/true, /*preserve_most=*/true);
+          Val* tie_cmp = u.b.CreateCall(callee, {hi, lo, ndec.scale_i64, dv});
+          BB* tie_end = u.b.GetInsertBlock();
+          Br(u, join_bb);
+          SetIP(u, join_bb);
+          Val* num_vs_d = u.Phi2(u.i64, tie_cmp, tie_end, fast_cmp, pre_bb);
+          Val* cmp = l_dbl ? u.b.CreateNeg(num_vs_d) : num_vs_d;
+          if (LambScalar::IsDistinct(inst.op)) {
+            Val* eq = u.And(u.Not(d_nan), u.Eq(cmp, u.I64(0)));
+            Val* same =
+                u.Sel(en, u.And(left.value.is_null, right.value.is_null), eq);
+            value = {
+                u.Z64(inst.op == BO::kIsNotDistinctFrom ? same : u.Not(same)),
+                BFalse(u), false};
+          } else {
+            const auto pred = *CmpPred(inst.op);
+            Val* ord = u.b.CreateICmp(pred, cmp, u.I64(0));
+            Val* res_b =
+                u.Sel(d_nan,
+                      inst.op == BO::kNotEquals ? static_cast<Val*>(BTrue(u))
+                                                : static_cast<Val*>(BFalse(u)),
+                      ord);
+            value = {u.Z64(res_b), en, false};
+          }
+          failed = child_failed;
+          if (inst.kind == kNullIf) apply_nullif();
           note_uncaught(id, failed);
           values.push_back({value, failed, dec});
           continue;
@@ -16952,6 +17143,8 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambCompareText", &TinylambCompareText);
   add("TinylambCastScalarText", &TinylambCastScalarText);
   add("TinylambReadNumericLeaf", &TinylambReadNumericLeaf);
+  add("TinylambNumericToDouble", &TinylambNumericToDouble);
+  add("TinylambNumericCmpDouble", &TinylambNumericCmpDouble);
   add("TinylambStoreNumericParts", &TinylambStoreNumericParts);
   add("TinylambPrepareDec64Cmp", &TinylambPrepareDec64Cmp);
   add("TinylambPrepareDec64CmpParts", &TinylambPrepareDec64CmpParts);

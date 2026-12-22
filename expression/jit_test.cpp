@@ -5017,7 +5017,7 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
              "inaccessiblemem: readwrite");
   check_decl("TinylambCastScalarText", "{ i64, i64 } @TinylambCastScalarText(",
              false);
-  check_decl("TinylambReadNumericLeaf", "i64 @TinylambReadNumericLeaf(", true);
+  check_decl("TinylambReadNumericLeaf", "ptr @TinylambReadNumericLeaf(", true);
   check_decl("TinylambStoreNumericParts", "ptr @TinylambStoreNumericParts(",
              true, "memory(readwrite");
   check_decl("TinylambConcat3", "{ ptr, i64 } @TinylambConcat3(", true,
@@ -16767,6 +16767,137 @@ TEST(JitTest, E10StaticScaleRegisterOpsAndDec64SimdParityAcrossTiers) {
       EXPECT_EQ(*std::bit_cast<const Numeric128*>(gmv[i]),
                 *std::bit_cast<const Numeric128*>(rmv[i]))
           << i;
+    }
+  }
+
+  // (f) Register-resident NUMERIC <-> DOUBLE lowering & zero-alloca
+  // TinylambReadNumericLeaf: TPC-DS Q1 shape `dec64 > 1.2 * boxed_numeric`,
+  // CAST(NUMERIC AS DOUBLE) across 2^53 / scale=22 boundaries, and exact
+  // sub-ULP tie-break comparisons (`1.1` vs `double(1.1)`, `2^53+1` vs `2^53`,
+  // `0.25`, `NaN`, `±inf`, `-0.0`, `NULLIF`, `IS [NOT] DISTINCT FROM`).
+  {
+    const LambScalar q1_flt{{{kInput, 0, 0, {}, VT::kNumeric},
+                             {kInput, 1, 0, {}, VT::kNumeric},
+                             {kFrameSlot, 0, 0, {}, VT::kDouble},
+                             {kBinary, 2, 1, Op::kMultiply, VT::kDouble},
+                             {kBinary, 0, 3, Op::kGreaterThan, VT::kInt64}}};
+    const DI q1_d[] = {{DecimalLayout::kDec64, 2}, {}};
+    const std::span<const DI> f_q1[] = {q1_d};
+
+    IrDumpCapture dump;
+    auto k_q1 = JitInt64Kernels::CompileSelection(q1_flt, q1_d);
+    ASSERT_TRUE(WarmStage(k_q1));
+    const auto pre = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    const auto opt = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+    ASSERT_EQ(pre.size(), 1U);
+    ASSERT_EQ(opt.size(), 1U);
+    ExpectCommonIrInvariants(pre[0], "e10.num_dbl_q1.pre");
+    ExpectCommonIrInvariants(opt[0], "e10.num_dbl_q1.opt");
+    EXPECT_EQ(pre[0].find("alloca "), std::string::npos);
+    EXPECT_EQ(pre[0].find("TinylambNumericOp("), std::string::npos);
+    EXPECT_NE(pre[0].find("ptr @TinylambReadNumericLeaf("), std::string::npos);
+    EXPECT_NE(pre[0].find("@TinylambNumericCmpDouble("), std::string::npos);
+
+    const std::array<int64_t, 5> lhs64{119, 120, 121, 0, -50};
+    const std::array<Value, 5> rhs_box{
+        Value::Numeric(parse_num("1.00", 10, 2)),
+        Value::Numeric(parse_num("1.00", 10, 2)),
+        Value::Numeric(parse_num("1.00", 10, 2)),
+        Value::Numeric(parse_num("0.00", 10, 2)),
+        Value::Numeric(parse_num("-1.00", 10, 2))};
+    const std::array<LambScalar::Input, 2> q1_in{
+        {{lhs64.data(), nullptr}, {rhs_box.data(), nullptr}}};
+    const int64_t lit_1_2 = std::bit_cast<int64_t>(1.2);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny, coord.AcquireGrant(1));
+    LambStageArena tiny_arena(&tiny);
+    std::array<uint32_t, 5> got_k{}, ref_k{};
+    const uint64_t gn = k_q1->RunSelection(q1_in.data(), &lit_1_2, nullptr, 5,
+                                           got_k.data(), &tiny_arena);
+    const uint64_t rn =
+        RunStageTierC0({}, &q1_flt, {}, nullptr, 0, 5, q1_in.data(), &lit_1_2,
+                       ref_k.data(), &tiny_arena, f_q1);
+    ASSERT_EQ(gn, rn);
+    EXPECT_EQ(tiny.UsedBytes(), 0U);
+    for (size_t i = 0; i < rn; ++i) EXPECT_EQ(got_k[i], ref_k[i]);
+
+    // Sub-ULP tie-breaks & special doubles across all 8 comparison ops and
+    // both orientations (NUMERIC <op> DOUBLE and DOUBLE <op> NUMERIC).
+    const std::array<Value, 9> num_vals{
+        Value::Numeric(parse_num("1.1", 10, 1)),
+        Value::Numeric(parse_num("0.1", 10, 1)),
+        Value::Numeric(parse_num("0.25", 10, 2)),
+        Value::Numeric(parse_num("9007199254740993", 38, 0)),  // 2^53 + 1
+        Value::Numeric(parse_num("9007199254740992", 38, 0)),  // 2^53
+        Value::Numeric(parse_num("0.00", 10, 2)),
+        Value::Numeric(parse_num("1.00", 10, 2)),
+        Value::Numeric(parse_num("-1.00", 10, 2)),
+        Value::Numeric(parse_num("100000000000000000000000.00", 38, 2))};
+    const std::array<double, 9> dbl_vals{
+        1.1,
+        0.1,
+        0.25,
+        9007199254740992.0,  // rounds == 2^53 + 1!
+        9007199254740992.0,
+        -0.0,
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity()};
+    const uint64_t nbm = 1ULL << 8;
+    const std::array<LambScalar::Input, 2> cin{
+        {{num_vals.data(), &nbm}, {dbl_vals.data(), nullptr}}};
+    const std::array<Op, 8> ops{Op::kEquals,         Op::kNotEquals,
+                                Op::kLessThan,       Op::kLessThanEquals,
+                                Op::kGreaterThan,    Op::kGreaterThanEquals,
+                                Op::kIsDistinctFrom, Op::kIsNotDistinctFrom};
+    for (const Op op : ops) {
+      for (const bool dbl_lhs : {false, true}) {
+        const LambScalar pred{
+            {{kInput, 0, 0, {}, VT::kNumeric},
+             {kInput, 1, 0, {}, VT::kDouble},
+             {kBinary, dbl_lhs ? 1U : 0U, dbl_lhs ? 0U : 1U, op, VT::kInt64}}};
+        auto kc = JitInt64Kernels::CompileSelection(pred);
+        ASSERT_TRUE(kc);
+        std::array<uint32_t, 9> gk{}, rk{};
+        const uint64_t cgn = kc->RunSelection(cin.data(), nullptr, nullptr, 9,
+                                              gk.data(), &tiny_arena);
+        const uint64_t crn =
+            RunStageTierC0({}, &pred, {}, nullptr, 0, 9, cin.data(), nullptr,
+                           rk.data(), &tiny_arena);
+        ASSERT_EQ(cgn, crn)
+            << "op=" << static_cast<int>(op) << " dbl_lhs=" << dbl_lhs;
+        for (size_t i = 0; i < crn; ++i) EXPECT_EQ(gk[i], rk[i]);
+      }
+    }
+
+    // CAST(NUMERIC AS DOUBLE) parity across <=2^53, >2^53, scale=22, scale=38.
+    const LambScalar cast_d{
+        {{kInput, 0, 0, {}, VT::kNumeric}, {kCast, 0, 0, {}, VT::kDouble}}};
+    const LambScalar* cd_projs[] = {&cast_d};
+    auto k_cd = JitInt64Kernels::CompileStage(cd_projs);
+    ASSERT_TRUE(k_cd);
+    const std::array<Value, 6> cnums{
+        Value::Numeric(parse_num("0.00", 10, 2)),
+        Value::Numeric(parse_num("-9007199254740992", 38, 0)),
+        Value::Numeric(parse_num("9007199254740993", 38, 0)),
+        Value::Numeric(parse_num("123456.7890123456789012345678", 38, 22)),
+        Value::Numeric(
+            parse_num("0.00000000000000000000000000000000000001", 38, 38)),
+        Value::Numeric(parse_num(std::string(38, '9'), 38, 0))};
+    const LambScalar::Input cd_in{cnums.data(), nullptr};
+    std::array<int64_t, 6> gdv{}, rdv{};
+    uint64_t gdn = 0, rdn = 0;
+    const LambScalar::Output gdo{&cd_in, nullptr, gdv.data(), &gdn};
+    const LambScalar::Output rdo{&cd_in, nullptr, rdv.data(), &rdn};
+    ASSERT_EQ(k_cd->RunStage(std::span(&gdo, 1), nullptr, 6, nullptr, nullptr,
+                             nullptr, &tiny_arena),
+              6U);
+    ASSERT_EQ(RunStageTierC0(cd_projs, nullptr, std::span(&rdo, 1), nullptr, 0,
+                             6, nullptr, nullptr, nullptr, &tiny_arena),
+              6U);
+    EXPECT_EQ(gdn, rdn);
+    for (size_t i = 0; i < 6; ++i) {
+      EXPECT_EQ(gdv[i], rdv[i]) << i;
     }
   }
 }
