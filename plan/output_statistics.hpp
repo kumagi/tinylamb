@@ -105,14 +105,46 @@ std::shared_ptr<const RowSampleData> RemapRowSample(
 [[nodiscard]] double EstimateDistinctExprs(const TableStatistics& stats,
                                            const Schema& schema,
                                            std::span<const Expression> exprs);
+// Builds measured kInt64 ColumnStats uniformly distributed over [lo, hi] (with
+// a single MCV when lo >= hi, or a single HistogramBucket plus synthetic
+// count == 0 boundary values when lo < hi).
+[[nodiscard]] ColumnStats MakeUniformIntRangeStats(int64_t lo, int64_t hi,
+                                                   size_t non_null_count,
+                                                   size_t null_count);
+
+struct NumericMoments {
+  double mean{0.0};
+  double variance{0.0};
+  double min_value{0.0};
+  double max_value{0.0};
+};
+
+// Extracts finite (mean, variance, min, max) from a measured numeric
+// ColumnStats (kInt64, kDouble, kNumeric) using MCVs and histogram buckets
+// (falling back to a uniform distribution over [lowest, highest]).
+[[nodiscard]] std::optional<NumericMoments> ExtractNumericMoments(
+    const ColumnStats& cs);
+
+// Builds measured numeric ColumnStats (kInt64 signed, kDouble, or kNumeric)
+// approximating a normal distribution with (mean, variance) clamped to
+// [lo, hi] using up to 8 octile histogram buckets (or a single MCV when
+// degenerate). Returns unmeasured ColumnStats(type) on non-finite/unencodable
+// inputs.
+[[nodiscard]] ColumnStats MakeBoundedNormalStats(ValueType type,
+                                                 size_t non_null_count,
+                                                 size_t null_count, double mean,
+                                                 double variance, double lo,
+                                                 double hi, size_t max_ndv);
+
 // Shared by physical plans and bound instructions exposed to a parent memo.
 TableStatistics ProjectedStats(const TableStatistics& input,
                                const Schema& source,
                                const std::vector<NamedExpression>& columns,
                                const Schema& output);
-TableStatistics GroupedStats(const TableStatistics& input, const Schema& source,
-                             const std::vector<NamedExpression>& keys,
-                             const Schema& output, size_t rows);
+TableStatistics GroupedStats(
+    const TableStatistics& input, const Schema& source,
+    const std::vector<NamedExpression>& keys, const Schema& output, size_t rows,
+    const std::vector<NamedExpression>& aggregates = {});
 
 struct JoinedStatsOptions {
   const std::vector<bool>* key_null_safe{nullptr};

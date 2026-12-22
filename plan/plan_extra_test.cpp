@@ -1656,7 +1656,7 @@ TEST(PlanExtraTest, GroupedStatsPreservesMetadataHandlesAllNullAndHaving) {
   EXPECT_EQ(gs.Column(0).NullCount(), 1U);
   EXPECT_EQ(gs.Column(0).NonNullCount(), 9U);
   EXPECT_EQ(gs.Column(0).Distinct(), 9U);
-  EXPECT_TRUE(gs.Column(0).NormsExactUpper());
+  EXPECT_FALSE(gs.Column(0).NormsExactUpper());
   EXPECT_DOUBLE_EQ(gs.Column(0).DegreeLinfNorm(), 1.0);
   EXPECT_DOUBLE_EQ(gs.Column(0).DegreeL2Norm(), 3.0);
   EXPECT_DOUBLE_EQ(gs.Column(0).AvgWidthBytes(), 12.5);
@@ -1666,7 +1666,135 @@ TEST(PlanExtraTest, GroupedStatsPreservesMetadataHandlesAllNullAndHaving) {
   EXPECT_EQ(gs.Column(0).LowestValues().front().count, 1U);
   EXPECT_EQ(gs_null.Column(0).NonNullCount(), 0U);
   EXPECT_EQ(gs_null.Column(0).Distinct(), 0U);
-  EXPECT_LT(agg_having.EmitRowCount(), 10U);
+  // 100 rows / 10 groups -> mean 10, sd 3: most groups pass cnt > 5, few pass
+  // cnt > 12, and none pass cnt > 100.
+  EXPECT_GE(agg_having.EmitRowCount(), 7U);
+  EXPECT_LE(agg_having.EmitRowCount(), 10U);
+  pl.having = BinaryExpressionExp(ColumnValueExp(ColumnName("", "cnt")),
+                                  BinaryOperation::kGreaterThan,
+                                  ConstantValueExp(Value(int64_t{12})));
+  const HashAggregatePlan agg_hi(std::make_shared<FullScanPlan>(tbl, in_st),
+                                 pl);
+  EXPECT_LT(agg_hi.EmitRowCount(), 6U);
+  pl.having = BinaryExpressionExp(ColumnValueExp(ColumnName("", "cnt")),
+                                  BinaryOperation::kGreaterThan,
+                                  ConstantValueExp(Value(int64_t{100})));
+  const HashAggregatePlan agg_none(std::make_shared<FullScanPlan>(tbl, in_st),
+                                   pl);
+  EXPECT_EQ(agg_none.EmitRowCount(), 1U);
+  EXPECT_DOUBLE_EQ(agg_none.GetStats().Column(1).EstimateRange(
+                       Value(int64_t{100}), false, std::nullopt, false),
+                   0.0);
+}
+
+TEST(PlanExtraTest, AggregationPlanDerivesFentNeumannStatsAndKeepsKeyDist) {
+  const Schema sc(
+      "t", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  TableStatistics st(sc);
+  const ColumnStats k1_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 100,
+      {HistogramBucket{Value(int64_t{1}), Value(int64_t{50}), 450, 49, 10},
+       HistogramBucket{Value(int64_t{50}), Value(int64_t{100}), 450, 50, 10}},
+      {ValueFrequency{Value(int64_t{1}), 0, false}},
+      {ValueFrequency{Value(int64_t{100}), 10, false}},
+      {ValueFrequency{Value(int64_t{25}), 100, false}}, 0.0, 0.0, 0.0, 8.0, 0,
+      false, true);
+  const ColumnStats k2_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 800, 200, 10, {}, {}, {}, {},
+                                0.0, 0.0, 0.0, 8.0, 0, false, true);
+  const ColumnStats v_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 100,
+      {HistogramBucket{Value(int64_t{1}), Value(int64_t{50}), 500, 50, 10},
+       HistogramBucket{Value(int64_t{50}), Value(int64_t{100}), 500, 50, 10}},
+      {ValueFrequency{Value(int64_t{1}), 10, false}},
+      {ValueFrequency{Value(int64_t{100}), 10, false}}, {}, 0.0, 0.0, 0.0, 8.0,
+      0, false, true);
+  st.Assign(1000, {k1_cs, k2_cs, v_cs}, 0, true);
+  st.SetFunctionalDepsForTesting({stats::FunctionalDependencyStat{
+      .determinant_cols = {0}, .dependent_col = 1, .degree = 1.0}});
+  const Plan src = std::make_shared<FullScanPlan>(tbl, st);
+  const Expression k1 = ColumnValueExp(ColumnName("t", "k1"));
+  const Expression k2 = ColumnValueExp(ColumnName("t", "k2"));
+  const Expression v = ColumnValueExp(ColumnName("t", "v"));
+
+  AggregatePayload pl;
+  pl.group_keys = {NamedExpression("k1", k1)};
+  pl.aggregates = {
+      NamedExpression("cnt",
+                      AggregateExpressionExp(AggregationType::kCount, nullptr)),
+      NamedExpression("cd", std::make_shared<AggregateExpression>(
+                                AggregationType::kCount, v, /*distinct=*/true)),
+      NamedExpression("sm", AggregateExpressionExp(AggregationType::kSum, v)),
+      NamedExpression("av", AggregateExpressionExp(AggregationType::kAvg, v)),
+      NamedExpression("mn", AggregateExpressionExp(AggregationType::kMin, v)),
+      NamedExpression("mx", AggregateExpressionExp(AggregationType::kMax, v)),
+      NamedExpression("any_v",
+                      AggregateExpressionExp(AggregationType::kAnyValue, v)),
+  };
+  pl.estimated_groups = 100.0;
+  const HashAggregatePlan agg(src, pl);
+  const TableStatistics& out = agg.GetStats();
+
+  // Single-key MCV has count=1, synthetic count==0 bound stays 0, hist kept.
+  ASSERT_EQ(out.Column(0).MostCommonValues().size(), 1U);
+  EXPECT_EQ(out.Column(0).MostCommonValues()[0].count, 1U);
+  ASSERT_EQ(out.Column(0).LowestValues().size(), 1U);
+  EXPECT_EQ(out.Column(0).LowestValues()[0].count, 0U);
+  EXPECT_EQ(out.Column(0).Histogram().size(), 2U);
+  EXPECT_FALSE(out.Column(0).NormsExactUpper());
+
+  // COUNT, COUNT(DISTINCT), SUM, AVG, MIN, MAX, ANY_VALUE are all measured.
+  for (size_t i = 1; i <= 7; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(out.Column(i).IsMeasured());
+    EXPECT_EQ(out.Column(i).NonNullCount(), 100U);
+  }
+  // AVG(v) stays within [1, 100] and concentrates near 50.
+  EXPECT_DOUBLE_EQ(
+      out.Column(4).EstimateRange(Value(101.0), true, std::nullopt, false),
+      0.0);
+  EXPECT_GT(out.Column(4).EstimateRange(Value(30.0), true, Value(70.0), true),
+            60.0);
+  // MIN(v) shifts toward [1, 50] while MAX(v) shifts toward (50, 100].
+  EXPECT_GT(out.Column(5).EstimateRange(std::nullopt, false, Value(int64_t{50}),
+                                        true),
+            90.0);
+  EXPECT_GT(out.Column(6).EstimateRange(Value(int64_t{50}), false, std::nullopt,
+                                        false),
+            90.0);
+  // SUM(v) centers around ~500 (10 * 50), so SUM(v) > 100000 is 0.
+  EXPECT_DOUBLE_EQ(out.Column(3).EstimateRange(Value(int64_t{100000}), false,
+                                               std::nullopt, false),
+                   0.0);
+
+  // Multi-key GROUP BY remaps FDs and scales NULL count proportionally.
+  AggregatePayload mpl;
+  mpl.group_keys = {NamedExpression("k2", k2), NamedExpression("k1", k1)};
+  mpl.estimated_groups = 100.0;
+  const HashAggregatePlan magg(src, mpl);
+  ASSERT_NE(magg.GetStats().FunctionalDeps(), nullptr);
+  ASSERT_EQ(magg.GetStats().FunctionalDeps()->size(), 1U);
+  EXPECT_EQ((*magg.GetStats().FunctionalDeps())[0].determinant_cols,
+            (std::vector<size_t>{1}));
+  EXPECT_EQ((*magg.GetStats().FunctionalDeps())[0].dependent_col, 0U);
+  EXPECT_EQ(magg.GetStats().Column(0).NullCount(), 20U);
+
+  // Empty-input scalar agg: COUNT = 0, SUM = NULL.
+  const Plan empty_src = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  AggregatePayload epl;
+  epl.aggregates = {
+      NamedExpression("cnt",
+                      AggregateExpressionExp(AggregationType::kCount, nullptr)),
+      NamedExpression("sm", AggregateExpressionExp(AggregationType::kSum, v)),
+  };
+  const HashAggregatePlan eagg(empty_src, epl);
+  EXPECT_EQ(eagg.EmitRowCount(), 1U);
+  EXPECT_DOUBLE_EQ(eagg.GetStats().Column(0).EstimateEqual(Value(int64_t{0})),
+                   1.0);
+  EXPECT_EQ(eagg.GetStats().Column(1).NonNullCount(), 0U);
+  EXPECT_EQ(eagg.GetStats().Column(1).NullCount(), 1U);
 }
 
 TEST(PlanExtraTest, ProjectedStatsKeepsPriorOnlyForInjectiveNullPreservingOps) {
