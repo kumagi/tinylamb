@@ -4017,13 +4017,44 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
   return agg_plan;
 }
 
+namespace {
+void ApplyOptimizerOptionsToRuleContext(const OptimizerOptions& opts,
+                                        size_t blocking_ops,
+                                        cascades::RuleContext* rctx) {
+  const size_t ops = std::max<size_t>(1, blocking_ops);
+  rctx->concurrent_blocking_ops = ops;
+  if (opts.operator_memory_budget_bytes > 0) {
+    rctx->operator_memory_budget_bytes = opts.operator_memory_budget_bytes;
+  } else if (opts.query_memory_budget_bytes > 0) {
+    const auto& pb = ProcessMemoryBudget::Global();
+    const size_t ov = pb.OpMemoryOverrideBytes();
+    const size_t split = std::max<size_t>(size_t{256} << 10,
+                                          opts.query_memory_budget_bytes / ops);
+    if (pb.AlwaysSpillEnabled()) {
+      constexpr size_t kSpill = size_t{256} << 10;
+      rctx->operator_memory_budget_bytes =
+          ov > 0 ? std::min({ov, kSpill, split}) : std::min(kSpill, split);
+    } else {
+      rctx->operator_memory_budget_bytes = ov > 0 ? std::min(ov, split) : split;
+    }
+  } else {
+    rctx->operator_memory_budget_bytes =
+        cascades::DefaultPlannerOperatorMemoryBudgetBytes(ops);
+  }
+  rctx->effective_dop = opts.effective_dop;
+  rctx->cardinality_oracle = opts.cardinality_oracle;
+  rctx->ce_feedback = opts.ce_feedback;
+}
+}  // namespace
+
 StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     const std::vector<Plan>& children,
     const std::vector<Expression>& order_expressions,
     const std::vector<bool>& order_ascending,
     const std::vector<std::optional<bool>>& order_nulls_first,
     const std::vector<std::string>& order_collations, size_t limit_count,
-    size_t limit_offset, bool with_ties, TransactionContext& ctx) {
+    size_t limit_offset, bool with_ties, TransactionContext& ctx,
+    const OptimizerOptions& options) {
   if (children.size() < 2 || order_expressions.empty() ||
       order_expressions.size() != order_ascending.size() ||
       order_expressions.size() != order_nulls_first.size() ||
@@ -4139,7 +4170,9 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
   normalize::LogicalTree ltree;
   ltree.root = std::move(top_node);
   ltree.context_memo = &memo;
-  auto rbo_or = normalize::NormalizeLogicalTree(ltree);
+  normalize::RboOptions rbo_opts;
+  rbo_opts.disabled_passes = options.disabled_rbo_passes;
+  auto rbo_or = normalize::NormalizeLogicalTree(ltree, rbo_opts);
   if (!rbo_or.HasValue()) {
     return Status::kNotImplemented;
   }
@@ -4161,10 +4194,27 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
   }
   cascades::RuleContext rctx;
   rctx.transaction = &ctx;
-  rctx.operator_memory_budget_bytes =
-      cascades::DefaultPlannerOperatorMemoryBudgetBytes(1);
-  cascades::SearchEngine eng(memo, cascades::RuleSet::Default());
-  auto best = eng.Optimize(top_group, req, DefaultImplementationRules(), rctx);
+  ApplyOptimizerOptionsToRuleContext(options, /*blocking_ops=*/1, &rctx);
+  req.access_method = options.access_method;
+  memo.SetGroupCap(options.max_memo_groups);
+  memo.SetTotalExpressionCap(options.max_memo_exprs);
+  const cascades::ImplementationRuleSet* impl = &DefaultImplementationRules();
+  Opt<cascades::ImplementationRuleSet> custom_impl;
+  if (!options.extra_implementation_rules.empty() ||
+      !options.disabled_implementation_rules.empty()) {
+    custom_impl = DefaultImplementationRules();
+    for (const Str& dis : options.disabled_implementation_rules) {
+      custom_impl->Remove(dis);
+    }
+    for (const auto& extra : options.extra_implementation_rules) {
+      custom_impl->Add(extra);
+    }
+    impl = &*custom_impl;
+  }
+  rctx.implementation_rules = impl;
+  cascades::SearchEngine eng(std::move(memo), options.relational_rules);
+  eng.SetStepBudget(options.search_step_budget);
+  auto best = eng.Optimize(top_group, req, *impl, rctx);
   if (!best || !best->plan) {
     RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
     return Status::kNotImplemented;
@@ -4203,28 +4253,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
              (!input_query.grouping_keys_.empty() ? 1U : 0U) +
              (!input_query.order_expressions_.empty() ? 1U : 0U) +
              (input_query.distinct_ ? 1U : 0U));
-  rctx.concurrent_blocking_ops = blocking_ops;
-  if (opts.operator_memory_budget_bytes > 0) {
-    rctx.operator_memory_budget_bytes = opts.operator_memory_budget_bytes;
-  } else if (opts.query_memory_budget_bytes > 0) {
-    const auto& pb = ProcessMemoryBudget::Global();
-    const size_t ov = pb.OpMemoryOverrideBytes();
-    const size_t split = std::max<size_t>(
-        size_t{256} << 10, opts.query_memory_budget_bytes / blocking_ops);
-    if (pb.AlwaysSpillEnabled()) {
-      constexpr size_t kSpill = size_t{256} << 10;
-      rctx.operator_memory_budget_bytes =
-          ov > 0 ? std::min({ov, kSpill, split}) : std::min(kSpill, split);
-    } else {
-      rctx.operator_memory_budget_bytes = ov > 0 ? std::min(ov, split) : split;
-    }
-  } else {
-    rctx.operator_memory_budget_bytes =
-        cascades::DefaultPlannerOperatorMemoryBudgetBytes(blocking_ops);
-  }
-  rctx.effective_dop = opts.effective_dop;
-  rctx.cardinality_oracle = opts.cardinality_oracle;
-  rctx.ce_feedback = opts.ce_feedback;
+  ApplyOptimizerOptionsToRuleContext(opts, blocking_ops, &rctx);
 
   std::set<Str> rel_ids;
   Schema in_sc, lifted_sc;

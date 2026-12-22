@@ -96,7 +96,8 @@ class Optimizer {
       const std::vector<bool>& order_ascending,
       const std::vector<std::optional<bool>>& order_nulls_first,
       const std::vector<std::string>& order_collations, size_t limit_count,
-      size_t limit_offset, bool with_ties, TransactionContext& ctx);
+      size_t limit_offset, bool with_ties, TransactionContext& ctx,
+      const OptimizerOptions& options = OptimizerOptions::Default());
 };
 
 }  // namespace tinylamb

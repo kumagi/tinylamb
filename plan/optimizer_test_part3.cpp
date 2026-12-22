@@ -4990,4 +4990,38 @@ TEST_F(OptimizerTest, QueryDataRewritePreservesPartialAggMode) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest, OptimizeUnionAllOrderingAppliesOptimizerOptions) {
+  const Schema sc("u", {Column("k", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int64_t i = 64; i >= 1; --i) {
+    rows.emplace_back(std::vector<Value>{Value(i)});
+  }
+  const Plan b1 = std::make_shared<ValuesPlan>(sc, rows);
+  const Plan b2 = std::make_shared<ValuesPlan>(sc, rows);
+  const std::vector<Expression> ord{ColumnValueExp(ColumnName("", "k"))};
+  OptimizerOptions tight = OptimizerOptions::Default();
+  tight.operator_memory_budget_bytes = 64;
+  tight.effective_dop = 1;
+  OptimizerOptions wide = OptimizerOptions::Default();
+  wide.operator_memory_budget_bytes = size_t{64} << 20;
+  wide.effective_dop = 1;
+  TransactionContext ctx = rs_->BeginContext();
+
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, tight_plan,
+      Optimizer::OptimizeUnionAllOrdering({b1, b2}, ord, {true}, {std::nullopt},
+                                          {""}, 0, 0, false, ctx, tight));
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, wide_plan,
+      Optimizer::OptimizeUnionAllOrdering({b1, b2}, ord, {true}, {std::nullopt},
+                                          {""}, 0, 0, false, ctx, wide));
+
+  ASSERT_TRUE(tight_plan->ExplainInfo().cumulative_cost.has_value());
+  ASSERT_TRUE(wide_plan->ExplainInfo().cumulative_cost.has_value());
+  EXPECT_GT(*tight_plan->ExplainInfo().cumulative_cost,
+            *wide_plan->ExplainInfo().cumulative_cost);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb
