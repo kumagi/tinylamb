@@ -483,4 +483,36 @@ TEST(ParameterSlotTest, NativeTemporalSlotsReportTypesAndBindability) {
   EXPECT_EQ(slotted->ResultType(empty).GetType(), TypeTag::kTimestamp);
 }
 
+TEST(ParameterSlotTest, SameQuerySubtreesDistinguishesUnsignedJsonAndFromIf) {
+  const Expression signed_one = ConstantValueExp(Value(int64_t{1}));
+  const Expression unsigned_one =
+      ConstantValueExp(Value(int64_t{1}).WithUnsigned());
+  const Expression plain_str = ConstantValueExp(Value(std::string("1")));
+  const Expression json_str =
+      ConstantValueExp(Value(std::string("1")).WithJson());
+  const Expression case_expr(std::make_shared<CaseExpression>(
+      std::vector<std::pair<Expression, Expression>>{
+          {ColumnValueExp("c"), ConstantValueExp(Value(int64_t{1}))}},
+      ConstantValueExp(Value(int64_t{2})), /*from_if=*/false));
+  const Expression if_expr(std::make_shared<CaseExpression>(
+      std::vector<std::pair<Expression, Expression>>{
+          {ColumnValueExp("c"), ConstantValueExp(Value(int64_t{1}))}},
+      ConstantValueExp(Value(int64_t{2})), /*from_if=*/true));
+
+  EXPECT_FALSE(SameQuerySubtrees(signed_one, unsigned_one));
+  EXPECT_FALSE(SamePrintedExpression(signed_one, unsigned_one));
+  EXPECT_FALSE(SameQuerySubtrees(plain_str, json_str));
+  EXPECT_FALSE(SamePrintedExpression(plain_str, json_str));
+  EXPECT_TRUE(SameQuerySubtrees(
+      json_str, ConstantValueExp(Value(std::string("1")).WithJson())));
+  EXPECT_FALSE(SameQuerySubtrees(case_expr, if_expr));
+  EXPECT_FALSE(SamePrintedExpression(case_expr, if_expr));
+  EXPECT_TRUE(SameQuerySubtrees(
+      if_expr,
+      Expression(std::make_shared<CaseExpression>(
+          std::vector<std::pair<Expression, Expression>>{
+              {ColumnValueExp("c"), ConstantValueExp(Value(int64_t{1}))}},
+          ConstantValueExp(Value(int64_t{2})), /*from_if=*/true))));
+}
+
 }  // namespace tinylamb

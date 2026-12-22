@@ -338,7 +338,8 @@ inline bool SameQuerySubtrees(  // NOLINT(misc-no-recursion)
     case TypeTag::kCaseExp: {
       const auto& lc = left->AsCaseExpression();
       const auto& rc = right->AsCaseExpression();
-      return std::ranges::equal(lc.when_clauses_, rc.when_clauses_,
+      return lc.IsFromIf() == rc.IsFromIf() &&
+             std::ranges::equal(lc.when_clauses_, rc.when_clauses_,
                                 [](const auto& a, const auto& b) {
                                   return SameQuerySubtrees(a.first, b.first) &&
                                          SameQuerySubtrees(a.second, b.second);
@@ -410,7 +411,7 @@ inline bool SameQuerySubtrees(  // NOLINT(misc-no-recursion)
       const Value& lv = lc.GetValue();
       const Value& rv = rc.GetValue();
       return lv.type == rv.type && lv.IsUnsigned() == rv.IsUnsigned() &&
-             lv.Collation() == rv.Collation();
+             lv.IsJson() == rv.IsJson() && lv.Collation() == rv.Collation();
     }
     case TypeTag::kColumnValue:
     case TypeTag::kIntervalExp:

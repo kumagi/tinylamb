@@ -569,10 +569,19 @@ bool ExtractRegexPrefix(SV pat, std::string& prefix, std::string& rem) {
   return true;
 }
 bool Same(const E& l, const E& r) {
-  return SamePrintedExpression(l, r) &&
-         (!HasType(l, TT::kConstantValue) || !HasType(r, TT::kConstantValue) ||
-          (CVal(l).type == CVal(r).type &&
-           CVal(l).Collation() == CVal(r).Collation()));
+  if (!SamePrintedExpression(l, r)) {
+    return false;
+  }
+  if (HasType(l, TT::kConstantValue) && HasType(r, TT::kConstantValue)) {
+    const Value& lv = CVal(l);
+    const Value& rv = CVal(r);
+    return lv.type == rv.type && lv.IsUnsigned() == rv.IsUnsigned() &&
+           lv.IsJson() == rv.IsJson() && lv.Collation() == rv.Collation();
+  }
+  if (HasType(l, TT::kCaseExp) && HasType(r, TT::kCaseExp)) {
+    return l->AsCaseExpression().IsFromIf() == r->AsCaseExpression().IsFromIf();
+  }
+  return true;
 }
 bool HasParam(const E& e) { return ContainsParameterSlot(e); }
 bool IsParamLeaf(const E& e) {

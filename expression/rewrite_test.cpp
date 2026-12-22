@@ -6719,4 +6719,67 @@ TEST(ExpressionRewriteTest, FalseOrCastNullPreservesNullInValueContext) {
   EXPECT_TRUE(not_eval.Value().IsNull());
 }
 
+TEST(ExpressionRewriteTest, SameDoesNotCollapseUnsignedJsonOrFromIfBranches) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const Expression cond =
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0})));
+  const Expression inner_cond =
+      BinaryExpressionExp(ColumnValueExp("y"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0})));
+  const Expression signed_vs_unsigned =
+      CaseExpressionExp({{cond, ConstantValueExp(Value(int64_t{1}))}},
+                        ConstantValueExp(Value(int64_t{1}).WithUnsigned()));
+  const Expression str_vs_json =
+      CaseExpressionExp({{cond, ConstantValueExp(Value(std::string("1")))}},
+                        ConstantValueExp(Value(std::string("1")).WithJson()));
+  const Expression inner_case(std::make_shared<CaseExpression>(
+      std::vector<std::pair<Expression, Expression>>{
+          {inner_cond, ConstantValueExp(Value(int64_t{1}))}},
+      ConstantValueExp(Value(int64_t{2})), /*from_if=*/false));
+  const Expression inner_if(std::make_shared<CaseExpression>(
+      std::vector<std::pair<Expression, Expression>>{
+          {inner_cond, ConstantValueExp(Value(int64_t{1}))}},
+      ConstantValueExp(Value(int64_t{2})), /*from_if=*/true));
+  const Expression inner_if_copy(std::make_shared<CaseExpression>(
+      std::vector<std::pair<Expression, Expression>>{
+          {inner_cond, ConstantValueExp(Value(int64_t{1}))}},
+      ConstantValueExp(Value(int64_t{2})), /*from_if=*/true));
+  const Expression in_u =
+      InExpressionExp(ColumnValueExp("x"),
+                      {ConstantValueExp(Value(int64_t{1})),
+                       ConstantValueExp(Value(int64_t{1}).WithUnsigned())});
+  const Expression in_j =
+      InExpressionExp(ColumnValueExp("s"),
+                      {ConstantValueExp(Value(std::string("1"))),
+                       ConstantValueExp(Value(std::string("1")).WithJson())});
+  const Expression in_case_vs_if =
+      InExpressionExp(ColumnValueExp("x"), {inner_case, inner_if});
+  const Expression in_if_dup =
+      InExpressionExp(ColumnValueExp("x"), {inner_if, inner_if_copy});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+
+  const Expression rw_u =
+      rw.Rewrite(signed_vs_unsigned, RewriteContext::kValue);
+  const Expression rw_j = rw.Rewrite(str_vs_json, RewriteContext::kValue);
+  const Expression rw_in_u = rw.Rewrite(in_u, RewriteContext::kValue);
+  const Expression rw_in_j = rw.Rewrite(in_j, RewriteContext::kValue);
+  const Expression rw_in_if = rw.Rewrite(in_case_vs_if, RewriteContext::kValue);
+  const Expression rw_in_dup = rw.Rewrite(in_if_dup, RewriteContext::kValue);
+
+  EXPECT_EQ(rw_u->Type(), TypeTag::kCaseExp);
+  EXPECT_EQ(rw_j->Type(), TypeTag::kCaseExp);
+  ASSERT_EQ(rw_in_u->Type(), TypeTag::kInExp);
+  EXPECT_EQ(rw_in_u->AsInExpression().list_.size(), 2U);
+  ASSERT_EQ(rw_in_j->Type(), TypeTag::kInExp);
+  EXPECT_EQ(rw_in_j->AsInExpression().list_.size(), 2U);
+  ASSERT_EQ(rw_in_if->Type(), TypeTag::kInExp);
+  EXPECT_EQ(rw_in_if->AsInExpression().list_.size(), 2U);
+  ASSERT_EQ(rw_in_dup->Type(), TypeTag::kInExp);
+  EXPECT_EQ(rw_in_dup->AsInExpression().list_.size(), 1U);
+}
+
 }  // namespace tinylamb
