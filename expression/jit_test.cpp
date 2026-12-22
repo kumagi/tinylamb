@@ -2731,7 +2731,13 @@ TEST(JitTest, JitKernelRejectsWrongAccessorAndOutputArity) {
 TEST(JitTest, ProbeRejectsInvalidLayoutsBeforeCacheLookup) {
   using Layout = LowProbe::Layout;
   const JitProbe valid({Layout::kInline, 2});
-  EXPECT_EQ(bool(valid), JitInt64Kernels::Available());
+  EXPECT_EQ(bool(valid), sizeof(size_t) == 8);
+  const size_t heads[] = {SIZE_MAX, SIZE_MAX};
+  const int64_t keys[] = {0, 0}, input[] = {0};
+  size_t out = 0;
+  EXPECT_FALSE(valid.FindBatch(heads, 1, keys, input, nullptr, 0, 0, 1, &out));
+  EXPECT_FALSE(JitProbe({Layout::kBytes, 1})
+                   .FindBatch(heads, 1, keys, input, nullptr, 0, 0, 1, &out));
   for (LowProbe shape :
        {LowProbe{Layout::kGroupId, 0}, LowProbe{Layout::kBytes, 2},
         LowProbe{Layout::kGroupId, LowProbe::kMaxKeys + 1},
@@ -2742,7 +2748,6 @@ TEST(JitTest, ProbeRejectsInvalidLayoutsBeforeCacheLookup) {
 }
 
 TEST(JitTest, BatchProbeUsesPhysicalRowMappingAndBase) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
   JitProbe probe({LowProbe::Layout::kInline, 1});
   const size_t heads[] = {11, SIZE_MAX, SIZE_MAX, SIZE_MAX};
   const int64_t keys[] = {0, 0, 0, 0}, input[] = {1, 0, -9};
@@ -5022,52 +5027,10 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
   EXPECT_TRUE(saw_int_ga);
   EXPECT_TRUE(saw_exact_ga);
 
-  const auto pr_pre = dump.ReadMatching("tinylamb_probe-", ".pre.ll");
-  const auto pr_opt = dump.ReadMatching("tinylamb_probe-", ".ll");
-  ASSERT_EQ(pr_pre.size(), 3U);
-  ASSERT_EQ(pr_opt.size(), 3U);
-  bool saw_batch = false, saw_bytes = false;
-  for (size_t i = 0; i < pr_pre.size(); ++i) {
-    ExpectCommonIrInvariants(pr_pre[i], "probe.pre." + std::to_string(i));
-    ExpectCommonIrInvariants(pr_opt[i], "probe.ll." + std::to_string(i));
-    EXPECT_NE(pr_pre[i].find("!prof"), std::string::npos);
-    EXPECT_NE(pr_opt[i].find("!prof"), std::string::npos);
-
-    const auto probe_fn = ExtractIrFunction(pr_pre[i], "tinylamb_probe");
-    ASSERT_FALSE(probe_fn.empty());
-    const auto p_header = probe_fn.substr(0, probe_fn.find('\n'));
-    for (const auto& param : ExtractIrParams(p_header)) {
-      if (param.find("ptr") == std::string::npos) continue;
-      EXPECT_NE(param.find("readonly"), std::string::npos) << param;
-      EXPECT_EQ(param.find("noalias"), std::string::npos) << param;
-      EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
-    }
-    if (probe_fn.find("bytes.word.b:") != std::string::npos) {
-      saw_bytes = true;
-      EXPECT_NE(probe_fn.find("load i64, ptr"), std::string::npos);
-      EXPECT_NE(probe_fn.find("align 1"), std::string::npos);
-      EXPECT_NE(probe_fn.find("load i32, ptr"), std::string::npos);
-    }
-    const auto batch_pre = ExtractIrFunction(pr_pre[i], "tinylamb_probe_batch");
-    if (!batch_pre.empty()) {
-      saw_batch = true;
-      EXPECT_NE(batch_pre.find("@llvm.prefetch"), std::string::npos);
-      const auto batch_opt =
-          ExtractIrFunction(pr_opt[i], "tinylamb_probe_batch");
-      EXPECT_NE(batch_opt.find("@llvm.prefetch"), std::string::npos);
-      const auto bp =
-          ExtractIrParams(batch_pre.substr(0, batch_pre.find('\n')));
-      ASSERT_EQ(bp.size(), 9U);
-      for (size_t idx : {0U, 2U, 3U, 4U}) {
-        EXPECT_NE(bp[idx].find("readonly"), std::string::npos) << bp[idx];
-        EXPECT_EQ(bp[idx].find("noalias"), std::string::npos) << bp[idx];
-      }
-      EXPECT_NE(bp[8].find("noalias"), std::string::npos) << bp[8];
-      EXPECT_NE(bp[8].find("writeonly"), std::string::npos) << bp[8];
-    }
-  }
-  EXPECT_TRUE(saw_batch);
-  EXPECT_TRUE(saw_bytes);
+  // JitProbe is backed by Tier C0 AOT C++ ProbeInlineInt64Batch and emits zero
+  // LLVM modules.
+  EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".pre.ll").empty());
+  EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".ll").empty());
 }
 
 TEST(JitTest, Step0StageParityAcrossBoundaryLengthsSpecialFloatsAndErrors) {
@@ -5311,7 +5274,6 @@ TEST(JitTest, Step0ArenaStageStopsBeforeLaterOomAndRewindsDirtyLanes) {
 }
 
 TEST(JitTest, Step0ProbeBatchPrefetchBoundaries) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const JitProbe int_probe({LowProbe::Layout::kInline, 1});
   ASSERT_TRUE(int_probe);
 
@@ -5686,26 +5648,24 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   const JitGroupAggSpec ga_specs[] = {
       {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
 
+  // JitProbe is a zero-LLVM Tier C0 AOT C++ wrapper.
   const auto c0 = counts();
   ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
   ASSERT_TRUE(JitProbe({Layout::kBytes, 1}));
   ASSERT_TRUE(JitProbe({Layout::kInline, 2}));
   const auto c1 = counts();
-  EXPECT_EQ(c1[0] - c0[0], 3U);
-  EXPECT_EQ(c1[1] - c0[1], 0U);
-  EXPECT_EQ(c1[2] - c0[2], 0U);
+  EXPECT_EQ(c1, c0);
 
-  // Non-SIMD stages and batch probes default to Tier B (O2); group-agg defaults
-  // to Tier A.
+  // Non-SIMD stages default to Tier B (O2); group-agg defaults to Tier A.
   ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
   ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   const auto c2 = counts();
   EXPECT_EQ(c2[0] - c1[0], 1U);
-  EXPECT_EQ(c2[1] - c1[1], 2U);
+  EXPECT_EQ(c2[1] - c1[1], 1U);
   EXPECT_EQ(c2[2] - c1[2], 0U);
 
-  // All three caches partition by tier.
+  // Both JIT caches partition by tier.
   {
     const ScopedTier force_d(Tier::kTierD);
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
@@ -5718,7 +5678,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   const auto c3 = counts();
   EXPECT_EQ(c3[0] - c2[0], 0U);
   EXPECT_EQ(c3[1] - c2[1], 0U);
-  EXPECT_EQ(c3[2] - c2[2], 4U);
+  EXPECT_EQ(c3[2] - c2[2], 2U);
 
   // Re-requesting default-tier kernels hits their existing A/B cache entries.
   EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
@@ -5786,8 +5746,9 @@ TEST(JitTest, M5TierALeanPipelineSkipsLoopVectorize) {
   ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
 
   EXPECT_EQ(jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA) - a_before,
-            5U);
-  for (std::string_view tag : {"tinylamb_scalar_stage-", "tinylamb_probe-"}) {
+            3U);
+  EXPECT_TRUE(dump_a.ReadMatching("tinylamb_probe-", ".pre.ll").empty());
+  for (std::string_view tag : {"tinylamb_scalar_stage-"}) {
     const auto pre_files = dump_a.ReadMatching(tag, ".pre.ll");
     const auto opt_files = dump_a.ReadMatching(tag, ".ll");
     ASSERT_FALSE(opt_files.empty()) << tag;
@@ -5839,6 +5800,9 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
                                        .nullable = true,
                                        .lazy_exact_f64 = true}};
 
+  const JitPackedLayout packed_layout{.bits = 64};
+  const uint8_t packed_map[] = {0};
+  const auto packed_pred = PredicateStage(BinaryOperation::kLessThan);
   IrDumpCapture dump;
   {
     const ScopedTier force_d(Tier::kTierD);
@@ -5847,17 +5811,34 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
     ASSERT_TRUE(JitInt64Kernels::CompileStage(text_cmp));
     ASSERT_TRUE(JitInt64Kernels::CompileStage(num_cmp));
     ASSERT_TRUE(JitInt64Kernels::CompileStage(wide_progs));
+    ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
+        packed_pred, std::span(&packed_layout, 1), packed_map));
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
     ASSERT_TRUE(JitProbe({LowProbe::Layout::kInline, 1}));
     ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
   }
+  EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".pre.ll").empty());
 
+  auto has_unaligned_i64_load = [](std::string_view ir) {
+    size_t pos = 0;
+    while ((pos = ir.find("load i64, ptr", pos)) != std::string_view::npos) {
+      const size_t eol = ir.find('\n', pos);
+      const auto line = ir.substr(
+          pos, eol == std::string_view::npos ? ir.size() - pos : eol - pos);
+      if (line.ends_with("align 1") ||
+          line.find("align 1,") != std::string_view::npos) {
+        return true;
+      }
+      pos += 13;
+    }
+    return false;
+  };
   size_t total_checked = 0;
-  bool saw_bytes_align1 = false;
+  bool saw_unaligned_i64 = false;
   bool saw_text_helper = false;
   bool saw_numeric_helper = false;
   for (std::string_view tag :
-       {"tinylamb_scalar_stage-", "tinylamb_group_agg-", "tinylamb_probe-"}) {
+       {"tinylamb_scalar_stage-", "tinylamb_group_agg-"}) {
     const auto pre_files = dump.ReadMatching(tag, ".pre.ll");
     const auto opt_files = dump.ReadMatching(tag, ".ll");
     ASSERT_FALSE(pre_files.empty()) << tag;
@@ -5866,9 +5847,8 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
       const std::string label = std::string(tag) + std::to_string(i);
       ExpectNoOptionalTierDAnnotations(pre_files[i], label + ".pre", true);
       ExpectNoOptionalTierDAnnotations(opt_files[i], label + ".ll", true);
-      if (pre_files[i].find("bytes.word.b:") != std::string::npos) {
-        saw_bytes_align1 = pre_files[i].find("align 1") != std::string::npos &&
-                           opt_files[i].find("align 1") != std::string::npos;
+      if (has_unaligned_i64_load(pre_files[i])) {
+        saw_unaligned_i64 |= has_unaligned_i64_load(opt_files[i]);
       }
       saw_text_helper |=
           pre_files[i].find("@TinylambCompareText(") != std::string::npos;
@@ -5878,8 +5858,8 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
       ++total_checked;
     }
   }
-  EXPECT_EQ(total_checked, 8U);
-  EXPECT_TRUE(saw_bytes_align1);
+  EXPECT_EQ(total_checked, 7U);
+  EXPECT_TRUE(saw_unaligned_i64);
   EXPECT_TRUE(saw_text_helper);
   EXPECT_TRUE(saw_numeric_helper);
 
@@ -12234,14 +12214,17 @@ TEST(JitTest, DisableOptEnvIsolatesAllThreeJitCaches) {
   {
     const ScopedEnvVar disable_opt("TINYLAMB_JIT_DISABLE_OPT", "1");
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
+    EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
     ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
     ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   }
   const uint64_t after_disabled = jit_detail::TotalJitCompilesForTest();
-  EXPECT_EQ(after_disabled - before, 3U);
+  // Stage and group-agg caches recompile; JitProbe is zero-LLVM AOT C++.
+  EXPECT_EQ(after_disabled - before, 2U);
 
   EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
+  EXPECT_TRUE(JitGroupAggKernel::Lookup(ga_specs).has_value());
   ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), after_disabled);
@@ -13163,6 +13146,95 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
   ExactF64Sum sum;
   ASSERT_EQ(f_look->RunFusedSumDouble(&in, nullptr, vals.size(), &sum), 4U);
   EXPECT_EQ(sum.Round(), 16.0);
+}
+
+TEST(JitTest, ProbeInlineInt64BatchDirectAndPrefetchRingZeroLlvm) {
+  const uint64_t compiles_before = jit_detail::TotalJitCompilesForTest();
+  // count == 0 must never dereference any pointer.
+  ProbeInlineInt64Batch(nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0,
+                        nullptr);
+
+  auto ref_probe = [](const std::vector<size_t>& heads, size_t mask,
+                      const std::vector<int64_t>& keys, int64_t needle) {
+    const size_t start =
+        static_cast<size_t>(MixJoinHash(static_cast<uint64_t>(needle))) & mask;
+    size_t pos = start;
+    do {
+      if (heads[pos] == SIZE_MAX) return SIZE_MAX;
+      if (keys[pos] == needle) return heads[pos];
+      pos = (pos + 1U) & mask;
+    } while (pos != start);
+    return SIZE_MAX;
+  };
+
+  for (const size_t cap : {size_t{4}, size_t{4096}}) {
+    const size_t mask = cap - 1U;
+    std::vector<size_t> heads(cap, SIZE_MAX);
+    std::vector<int64_t> keys(cap, 0);
+    auto insert = [&](int64_t k, size_t head) {
+      size_t pos =
+          static_cast<size_t>(MixJoinHash(static_cast<uint64_t>(k))) & mask;
+      while (heads[pos] != SIZE_MAX) pos = (pos + 1U) & mask;
+      heads[pos] = head;
+      keys[pos] = k;
+    };
+    insert(INT64_MIN, 101);
+    insert(INT64_MAX, 202);
+    insert(0, 303);
+    if (cap == 4096) {
+      insert(-1, 404);
+      for (int64_t i = 1; i <= 2000; ++i) {
+        insert(i * 17 - 5000, static_cast<size_t>(1000 + i));
+      }
+    }
+
+    constexpr size_t kBase = 3;
+    constexpr size_t kBegin = 2;
+    std::vector<int64_t> col(kBase + 80, 999999);
+    col[kBase + 0] = INT64_MIN;
+    col[kBase + 1] = INT64_MAX;
+    col[kBase + 2] = 0;
+    col[kBase + 3] = -1;
+    for (size_t i = 4; i < 80; ++i) {
+      col[kBase + i] = (i % 3 == 0) ? (static_cast<int64_t>(i) * 17 - 5000)
+                                    : (static_cast<int64_t>(i) * 13 + 777777);
+    }
+    std::vector<uint32_t> sel(80);
+    for (size_t i = 0; i < sel.size(); ++i) {
+      sel[i] = static_cast<uint32_t>((i * 7U + 3U) % 80U);
+    }
+
+    for (const size_t n : {size_t{1}, size_t{7}, size_t{8}, size_t{9},
+                           size_t{16}, size_t{17}, size_t{65}}) {
+      std::vector<size_t> out_dense(n, 0xDEAD);
+      std::vector<size_t> out_sel(n, 0xDEAD);
+
+      ProbeInlineInt64Batch(heads.data(), mask, keys.data(), col.data(),
+                            nullptr, kBase, kBegin, n, out_dense.data());
+      ProbeInlineInt64Batch(heads.data(), mask, keys.data(), col.data(),
+                            sel.data(), kBase, kBegin, n, out_sel.data());
+
+      for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(out_dense[i],
+                  ref_probe(heads, mask, keys, col[kBase + kBegin + i]))
+            << "cap=" << cap << " n=" << n << " i=" << i;
+        EXPECT_EQ(out_sel[i],
+                  ref_probe(heads, mask, keys, col[kBase + sel[kBegin + i]]))
+            << "cap=" << cap << " n=" << n << " i=" << i;
+      }
+    }
+  }
+
+  // Full table terminates after one cycle with SIZE_MAX for a missing key.
+  const std::array<size_t, 4> full_heads{10, 20, 30, 40};
+  const std::array<int64_t, 4> full_keys{1, 2, 3, 4};
+  const std::array<int64_t, 2> probe_keys{3, 99};
+  std::array<size_t, 2> full_out{0, 0};
+  ProbeInlineInt64Batch(full_heads.data(), 3, full_keys.data(),
+                        probe_keys.data(), nullptr, 0, 0, 2, full_out.data());
+  EXPECT_EQ(full_out[0], 30U);
+  EXPECT_EQ(full_out[1], SIZE_MAX);
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before);
 }
 
 }  // namespace tinylamb

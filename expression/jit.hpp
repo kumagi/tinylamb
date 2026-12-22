@@ -196,13 +196,25 @@ class JitInt64Kernels {
   bool cache_hit_{false};
 };
 
+// Tier C0 AOT C++ batch probe for single-column inline INT64 open-addressed
+// linear-probing join hash tables (`heads[0..mask]`, `keys[0..mask]`, empty
+// sentinel `SIZE_MAX`, `mask + 1` a power of two). Uses an 8-slot prefetch
+// ring when `mask >= 4095` (64 KiB, above L1) and runs identically with or
+// without LLVM JIT (zero JIT compilation). Inputs may alias each other;
+// `out[0..count)` must be disjoint from all inputs. Output for NULL rows is
+// ignored by the consumer, which applies its own NULL policy.
+void ProbeInlineInt64Batch(const size_t* heads, size_t mask,
+                           const int64_t* keys, const int64_t* column,
+                           const uint32_t* selection, size_t base, size_t begin,
+                           size_t count, size_t* out) noexcept;
+
+// Thin zero-LLVM compatibility wrapper over ProbeInlineInt64Batch retained
+// until executor callers invoke ProbeInlineInt64Batch directly.
 class JitProbe {
  public:
   JitProbe() = default;
-  explicit JitProbe(LowProbe probe);
-  [[nodiscard]] explicit operator bool() const noexcept {
-    return fn_ != nullptr;
-  }
+  explicit JitProbe(LowProbe probe) noexcept;
+  [[nodiscard]] explicit operator bool() const noexcept { return valid_; }
   // Output for NULL rows is ignored by the consumer, which applies its
   // own NULL policy. The input integers are the physical column storage.
   bool FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
@@ -210,15 +222,9 @@ class JitProbe {
                  size_t begin, size_t count, size_t* out) const noexcept;
 
  private:
-  using BatchFn = void (*)(const size_t*, uint64_t, const int64_t*,
-                           const int64_t*, const uint32_t*, uint64_t, uint64_t,
-                           uint64_t, size_t*);
-  struct Module;
-  using Fn = uint64_t (*)(const void*, uint64_t, uint64_t, const void*,
-                          const void*, const void*, const void*, uint64_t,
-                          uint64_t);
-  std::shared_ptr<const Module> module_;
-  Fn fn_{};
+  bool valid_{false};
+  bool supports_batch_{false};
+  bool check_disjoint_{false};
 };
 
 // Whole-Stage LLVM ORC JIT kernel that fuses all `specs.size()` grouped
