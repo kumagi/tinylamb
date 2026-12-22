@@ -55,6 +55,9 @@ inline constexpr uint64_t kTlcsStatsMagicV8 =
 
 struct ValueFrequency {
   Value value;
+  // In lowest/highest boundary lists, count == 0 denotes a synthetic
+  // value-only bound with unknown frequency (Stats v8 sentinel; skipped by
+  // exact-frequency lookups in EstimateEqual/EstimateRange/EstimateNaNCount).
   size_t count{0};
   bool truncated{false};
 
@@ -229,7 +232,9 @@ class ColumnStats {
     norms_exact_upper_ = false;
   }
   // Clips stored distribution/boundaries to [lower, upper] (preserving
-  // base_domain_ndv_ and clearing HLL when restricted).
+  // base_domain_ndv_, clearing HLL when restricted, and renormalizing
+  // dist_scale_ to non_null_count_ when non_null_count_ > 0; callers that
+  // update counts must call SetCounts() before ClipToRange()).
   void ClipToRange(const std::optional<Value>& lower, bool lower_inclusive,
                    const std::optional<Value>& upper, bool upper_inclusive);
   // Preserves row mass and NDV upper bound across transforms, dropping values.

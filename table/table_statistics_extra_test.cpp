@@ -2149,4 +2149,62 @@ TEST_F(TableStatisticsExtraTest, EstimateJoinMatchesFastPathParity) {
   }
 }
 
+TEST(StatsV8PropagationTest, ClipToRangeRenormalizesDistScaleForPointAndRange) {
+  ColumnStats dim = ColumnStats::FromRawParts(
+      ValueType::kInt64, 200, 0, 200,
+      {{Value(int64_t{1}), Value(int64_t{100}), 100, 100, 1},
+       {Value(int64_t{100}), Value(int64_t{200}), 100, 100, 1}},
+      {{Value(int64_t{1}), 1, false}}, {{Value(int64_t{200}), 1, false}}, {},
+      1.0);
+  const ColumnStats fact = ColumnStats::FromRawParts(
+      ValueType::kInt64, 10000, 0, 200,
+      {{Value(int64_t{2}), Value(int64_t{200}), 5000, 199, 25}},
+      {{Value(int64_t{1}), 5000, false}}, {{Value(int64_t{200}), 25, false}},
+      {{Value(int64_t{1}), 5000, false}}, 0.0);
+
+  // Simulate TransformBy scaling dim by 1/200 before clipping to d.id = 1.
+  ColumnStats dim_eq = dim;
+  dim_eq *= (1.0 / 200.0);
+  dim_eq.SetCounts(1, 0, 1);
+  dim_eq.ClipToRange(Value(int64_t{1}), true, Value(int64_t{1}), true);
+
+  EXPECT_DOUBLE_EQ(dim_eq.DistScale(), 1.0);
+  EXPECT_DOUBLE_EQ(dim_eq.EstimateEqual(Value(int64_t{1})), 1.0);
+  EXPECT_NEAR(fact.EstimateJoinMatches(dim_eq), 5000.0, 1e-6);
+
+  // Range clip after scaling by 10/200 must renormalize surviving mass to 10.
+  ColumnStats dim_range = dim;
+  dim_range *= 0.05;
+  dim_range.SetCounts(10, 0, 10);
+  dim_range.ClipToRange(Value(int64_t{1}), true, Value(int64_t{10}), true);
+
+  double scaled_mass = 0.0;
+  for (const auto& b : dim_range.Histogram()) {
+    scaled_mass += static_cast<double>(b.count) * dim_range.DistScale();
+  }
+  EXPECT_NEAR(scaled_mass, 10.0, 1e-6);
+}
+
+TEST(StatsV8PropagationTest,
+     SyntheticZeroCountBoundsDoNotActAsExactFrequencies) {
+  const ColumnStats synth = ColumnStats::FromRawParts(
+      ValueType::kInt64, 2000, 0, 5, {}, {{Value(int64_t{0}), 0, false}},
+      {{Value(int64_t{4}), 0, false}}, {}, 0.0);
+
+  const double eq0 = synth.EstimateEqual(Value(int64_t{0}));
+  const double eq4 = synth.EstimateEqual(Value(int64_t{4}));
+
+  EXPECT_DOUBLE_EQ(eq0, 400.0);
+  EXPECT_DOUBLE_EQ(eq4, 400.0);
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const ColumnStats synth_nan = ColumnStats::FromRawParts(
+      ValueType::kDouble, 100, 0, 10,
+      {{Value(nan), Value(nan), 20, 1, 20},
+       {Value(1.0), Value(10.0), 80, 9, 8}},
+      {{Value(nan), 0, false}}, {{Value(10.0), 0, false}}, {}, 0.0);
+  EXPECT_NEAR(synth_nan.EstimateRange(Value(1.0), true, Value(10.0), true),
+              80.0, 1e-6);
+}
+
 }  // namespace tinylamb

@@ -2107,7 +2107,7 @@ double EstimateNaNCount(const ColumnStats& stats) noexcept {
       return std::min(nn, Dbl(f.count) * ds);
     }
   }
-  if (!stats.LowestValues().empty() &&
+  if (!stats.LowestValues().empty() && stats.LowestValues().front().count > 0 &&
       IsDoubleNaN(stats.LowestValues().front().value)) {
     return std::min(nn, Dbl(stats.LowestValues().front().count) * ds);
   }
@@ -4061,6 +4061,62 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
   if (d.Empty()) {
     dist_.reset();
     dist_scale_ = 1.0;
+    return;
+  }
+  if (non_null_count_ > 0) {
+    // Collapse an exact non-truncated singleton [v, v] so surviving
+    // lowest/highest/MCV counts match non_null_count_ without rounding skew
+    // from a clipped histogram bucket.
+    if (clo && chi && lo_inc && hi_inc && !lo_cr->truncated &&
+        !hi_cr->truncated && !has_truncated_values_ &&
+        CompareUnderCollation(*clo, *chi, coll) == 0) {
+      const ValueFrequency vf{
+          .value = *clo, .count = non_null_count_, .truncated = false};
+      d.histogram.clear();
+      d.most_common = {vf};
+      d.lowest = {vf};
+      d.highest = {vf};
+      dist_scale_ = 1.0;
+      return;
+    }
+    double raw_mass = 0.0;
+    for (const ValueFrequency& f : d.most_common) {
+      raw_mass += Dbl(f.count);
+    }
+    for (const HistogramBucket& b : d.histogram) {
+      raw_mass += Dbl(b.count);
+    }
+    if (raw_mass <= 0.0 && distinct_count_ > 0) {
+      // Only boundary values survived; renormalize from them only when they
+      // cover the full distinct domain (never inflate 2 endpoints of a wide
+      // domain to non_null_count_).
+      std::vector<const ValueFrequency*> seen;
+      seen.reserve(d.lowest.size() + d.highest.size());
+      double boundary_mass = 0.0;
+      for (const auto* list : {&d.lowest, &d.highest}) {
+        for (const ValueFrequency& f : *list) {
+          if (f.count == 0 || f.truncated) {
+            continue;
+          }
+          if (std::ranges::none_of(seen, [&](const ValueFrequency* k) {
+                return k->value.type == f.value.type &&
+                       CompareUnderCollation(k->value, f.value, coll) == 0;
+              })) {
+            seen.push_back(&f);
+            boundary_mass += Dbl(f.count);
+          }
+        }
+      }
+      if (seen.size() >= distinct_count_) {
+        raw_mass = boundary_mass;
+      }
+    }
+    if (raw_mass > 0.0) {
+      const double next_scale = Dbl(non_null_count_) / raw_mass;
+      dist_scale_ = std::isfinite(next_scale)
+                        ? next_scale
+                        : std::numeric_limits<double>::max();
+    }
   }
 }
 
@@ -4621,7 +4677,7 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
     double tracked_total = 0.0;
     for (const auto* list : {&mcv, &lowest, &highest}) {
       for (const ValueFrequency& f : *list) {
-        if (f.truncated) {
+        if (f.truncated || f.count == 0) {
           continue;
         }
         if (std::ranges::none_of(tracked, [&](const ValueFrequency* k) {
@@ -4766,8 +4822,11 @@ double ColumnStats::EstimateRange(const std::optional<Value>& raw_lower,
   if (est <= 0.0 && has_truncated_values_ && lower && !highest.empty() &&
       highest.back().truncated &&
       SharesTruncatedPrefix(*lower, highest.back().value, coll)) {
-    est = std::min(finite_nn, std::max(1.0, Dbl(highest.back().count) *
-                                                dist_scale_ * 0.5));
+    const double hi_mass =
+        highest.back().count > 0
+            ? Dbl(highest.back().count) * dist_scale_
+            : (distinct_count_ > 0 ? finite_nn / Dbl(distinct_count_) : 1.0);
+    est = std::min(finite_nn, std::max(1.0, hi_mass * 0.5));
   }
   return est;
 }
@@ -6480,6 +6539,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
           s.dist_ = std::move(d);
           s.dist_scale_ = 1.0;
         } else {
+          s.non_null_count_ = new_nn;
           s.ClipToRange(dc.eq, true, dc.eq, true);
         }
         s.non_null_count_ = new_nn;
@@ -6487,6 +6547,8 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
         s.distinct_count_ = 1;
       } else if (dc.has_constraint) {
         s.hll_.reset();
+        const double orig_dist_scale = s.dist_scale_;
+        s.non_null_count_ = new_nn;
         if (dc.lower.has_value() || dc.upper.has_value()) {
           s.ClipToRange(dc.lower, dc.lower_inc, dc.upper, dc.upper_inc);
         }
@@ -6544,7 +6606,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
             s.dist_scale_ = 1.0;
           }
         }
-        const double scaled_surviving = raw_mass * s.dist_scale_;
+        const double scaled_surviving = raw_mass * orig_dist_scale;
         if (raw_mass > 0.0) {
           s.dist_scale_ = Dbl(new_nn) / raw_mass;
         }
