@@ -124,6 +124,8 @@ struct LogicalExpression {
   }
 
   [[nodiscard]] std::string Fingerprint() const;
+  [[nodiscard]] uint64_t StructuralHash() const;
+  [[nodiscard]] bool StructurallyEquals(const LogicalExpression& other) const;
 };
 
 class LogicalExpressionList {
@@ -523,15 +525,36 @@ class Memo {
   void EnsureLogicalProperties(GroupId group);
 
  private:
-  struct ExprKey {
-    uint64_t hash{0};
-    std::string key{};
-    bool operator==(const ExprKey& o) const noexcept {
-      return hash == o.hash && key == o.key;
-    }
+  struct ExprLoc {
+    GroupId group{kInvalidGroup};
+    size_t index{0};
+    bool operator==(const ExprLoc&) const noexcept = default;
   };
-  struct ExprKeyHash {
-    uint64_t operator()(const ExprKey& k) const noexcept { return k.hash; }
+  // Hash-indexed ExprLoc table with exact-collision overflow so 64-bit hash
+  // collisions never cause false deduplication or false congruence merges.
+  struct ExprLocBucket {
+    FlatHashMap<uint64_t, ExprLoc> primary{};
+    std::vector<std::pair<uint64_t, ExprLoc>> overflow{};
+
+    void Insert(uint64_t key, ExprLoc loc);
+    void Erase(uint64_t key, ExprLoc loc);
+    template <typename Pred>
+    [[nodiscard]] std::optional<ExprLoc> FindIf(uint64_t key,
+                                                Pred&& pred) const {
+      const auto it = primary.find(key);
+      if (it == primary.end()) {
+        return std::nullopt;
+      }
+      if (pred(it->second)) {
+        return it->second;
+      }
+      for (const auto& [ok, oloc] : overflow) {
+        if (ok == key && pred(oloc)) {
+          return oloc;
+        }
+      }
+      return std::nullopt;
+    }
   };
 
   void RefreshLogicalProperties();
@@ -539,16 +562,21 @@ class Memo {
   GroupId FindGroupCompress(GroupId group) noexcept;
   void EnsureGroupSlot(GroupId id);
   [[nodiscard]] bool CheckMemoLimits(bool adding_group, size_t est_bytes = 0);
-  [[nodiscard]] std::string CanonicalExprFingerprint(
-      const LogicalExpression& expr) const;
-  [[nodiscard]] ExprKey MakeGroupExprKey(GroupId group,
-                                         std::string_view fp) const;
-  [[nodiscard]] ExprKey MakeCongruenceKey(const Group& group,
-                                          std::string_view fp) const;
-  using CongruenceMap = FlatHashMap<ExprKey, GroupId, ExprKeyHash>;
+  [[nodiscard]] static uint64_t GroupExprHash(GroupId group,
+                                              uint64_t expr_hash) noexcept;
+  [[nodiscard]] bool HasGroupExpr(GroupId group, uint64_t expr_hash,
+                                  const LogicalExpression& expr) const;
+  void InsertGroupExpr(GroupId group, size_t index, uint64_t expr_hash);
+  void EraseGroupExpr(GroupId group, size_t index, uint64_t expr_hash);
+  [[nodiscard]] static uint64_t CongruenceHash(const Group& group,
+                                               uint64_t expr_hash);
+  [[nodiscard]] GroupId FindCongruentIn(const ExprLocBucket& bucket,
+                                        const Group& group, uint64_t expr_hash,
+                                        const LogicalExpression& expr,
+                                        uint64_t ck) const;
   void RecordUse(GroupId parent, const std::vector<GroupId>& children);
   void RewriteGroupExpressionsForMerge(
-      GroupId raw_parent, CongruenceMap* congruence,
+      GroupId raw_parent, ExprLocBucket* congruence,
       std::vector<std::pair<GroupId, GroupId>>* pending_merges);
   plan_ir::TableOccId EnsureTableOccurrence(const std::string& rel);
   void RegisterKnownSchemaColumns();
@@ -561,7 +589,8 @@ class Memo {
   std::deque<Group> groups_;
   std::vector<GroupId> group_parent_;
   std::vector<std::vector<GroupId>> use_list_;
-  std::unordered_set<ExprKey, ExprKeyHash> expr_table_;
+  std::vector<std::vector<uint64_t>> expr_hashes_;
+  ExprLocBucket expr_table_;
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
   plan_ir::ColumnRegistry column_registry_;

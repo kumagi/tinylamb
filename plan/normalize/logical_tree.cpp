@@ -303,9 +303,9 @@ StatusOr<GId> ImportNode(
           node.relations.size() == 1) {
         const bool is_scan = op == LO::kScan;
         const bool expr_present =
-            is_scan ||
-            rg::any_of(bgrp.expressions, [fp = le.Fingerprint()](const LE& ex) {
-              return ex.operation == LO::kDerivedPlan && ex.Fingerprint() == fp;
+            is_scan || rg::any_of(bgrp.expressions, [&](const LE& ex) {
+              return ex.operation == LO::kDerivedPlan &&
+                     ex.StructurallyEquals(le);
             });
         const auto add_missing_scan = [&]() -> Status {
           if (is_scan && !rd::HasScanOf(memo, bg, le.table)) {
@@ -330,19 +330,17 @@ StatusOr<GId> ImportNode(
       } else if (rd::OneOf(op, LO::kValues, LO::kRecursiveCte,
                            LO::kDerivedPlan)) {
         if (SameFilter(node.scan_filter, bgrp.filter)) {
-          const std::string fp = le.Fingerprint();
           if (rg::any_of(bgrp.expressions, [&](const LE& ex) {
-                return ex.operation == op && ex.Fingerprint() == fp;
+                return ex.operation == op && ex.StructurallyEquals(le);
               })) {
             return finish(bg, true);
           }
         }
       } else if (rd::OneOf(op, LO::kJoin, LO::kCrossJoin) && all_kids_base &&
                  !node.sample_barrier && !bgrp.sample_barrier) {
-        const std::string fp = le.Fingerprint();
         if (rg::any_of(bgrp.expressions, [&](const LE& ex) {
               return ex.operation == op && ex.children == le.children &&
-                     ex.join_type == le.join_type && ex.Fingerprint() == fp;
+                     ex.join_type == le.join_type && ex.StructurallyEquals(le);
             })) {
           return finish(bg, true);
         }

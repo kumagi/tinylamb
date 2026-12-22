@@ -9,6 +9,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "common/container_util.hpp"
+#include "common/hash.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/process.hpp"
 #include "common/statement_deadline.hpp"
@@ -44,6 +46,8 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/interval_expression.hpp"
+#include "expression/lambda_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
@@ -82,10 +86,8 @@ using Col = ColumnName;
 using StrVec = std::vector<std::string>;
 using StrSet = std::unordered_set<std::string>;
 
-bool SameExpr(const Expr& a, const Expr& b) {
-  return (!a && !b) ||
-         (a && b && ExpressionIdentity(a) == ExpressionIdentity(b));
-}
+bool ExprStructEq(const Expr& a, const Expr& b);
+bool SameExpr(const Expr& a, const Expr& b) { return ExprStructEq(a, b); }
 template <typename Range>
 std::string FormatIds(const Range& ids, char prefix, char suffix) {
   std::string out;
@@ -770,7 +772,9 @@ class IdBuf {
   IdBuf& Val(const Value& v) {
     *this << 'v' << static_cast<int>(v.type) << ':'
           << static_cast<unsigned>(v.Collation()) << ':'
-          << static_cast<int>(v.IsUnsigned()) << ':';
+          << static_cast<int>(v.IsUnsigned()) << ':'
+          << static_cast<int>(v.IsJson()) << ':'
+          << static_cast<int>(v.IsVector()) << ':';
     switch (v.type) {
       case VT::kNull:
         return *this;
@@ -928,8 +932,596 @@ IdBuf& IdBuf::E(const Expr& e) {
       return (Str(a.ElementSqlType()) << ':' << a.Elements().size() << ':')
           .List(a.Elements());
     }
+    case TT::kIntervalExp: {
+      const auto& iv = e->AsIntervalExpression();
+      const IntervalValue& v = iv.GetIntervalValue();
+      ((*this << iv.Amount() << ':').Str(iv.Unit()) << ':').Str(iv.RawAmount());
+      return *this << ':' << v.months << ':' << v.days << ':' << v.nanos;
+    }
+    case TT::kLambdaExp: {
+      const auto& lm = e->AsLambdaExpression();
+      *this << lm.Parameters().size() << ':';
+      for (const std::string& p : lm.Parameters()) {
+        Str(p) << ';';
+      }
+      return E(lm.Body());
+    }
     default:
       return Str(e->ToString());
+  }
+}
+
+uint64_t HashBytes(std::string_view sv) noexcept {
+  uint64_t h = SplitMix64(static_cast<uint64_t>(sv.size()));
+  const char* p = sv.data();
+  size_t rem = sv.size();
+  while (rem >= 8) {
+    uint64_t word = 0;
+    std::memcpy(&word, p, 8);
+    h = HashCombine64(h, SplitMix64Finalizer(word));
+    p += 8;
+    rem -= 8;
+  }
+  if (rem > 0) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p, rem);
+    h = HashCombine64(h, SplitMix64Finalizer(tail));
+  }
+  return h;
+}
+
+struct StructHasher {
+  uint64_t h{0x9E3779B97F4A7C15ULL};
+
+  void U64(uint64_t v) noexcept {
+    h = HashCombine64(h, SplitMix64Finalizer(v));
+  }
+  void I64(int64_t v) noexcept { U64(static_cast<uint64_t>(v)); }
+  void Bool(bool v) noexcept { U64(v ? 1ULL : 0ULL); }
+  void Str(std::string_view sv) noexcept {
+    h = HashCombine64(h, HashBytes(sv));
+  }
+  void OptSize(std::optional<size_t> v) noexcept {
+    Bool(v.has_value());
+    if (v) {
+      U64(static_cast<uint64_t>(*v));
+    }
+  }
+  void OptBool(std::optional<bool> v) noexcept {
+    U64(!v ? 0ULL : (*v ? 1ULL : 2ULL));
+  }
+  void Val(const Value& v) noexcept {  // NOLINT(misc-no-recursion)
+    const uint64_t meta = (static_cast<uint64_t>(v.type) << 16) |
+                          (static_cast<uint64_t>(v.Collation()) << 8) |
+                          (v.IsUnsigned() ? 1ULL : 0ULL) |
+                          (v.IsJson() ? 2ULL : 0ULL) |
+                          (v.IsVector() ? 4ULL : 0ULL);
+    U64(meta);
+    switch (v.type) {
+      case VT::kNull:
+        return;
+      case VT::kInt64:
+      case VT::kDate:
+      case VT::kTime:
+        I64(v.value.int_value);
+        return;
+      case VT::kTimestamp:
+      case VT::kDatetime:
+        I64(v.value.timestamp_value.seconds);
+        I64(v.value.timestamp_value.nanos);
+        return;
+      case VT::kInterval: {
+        const IntervalValue& iv = v.AsInterval();
+        I64(iv.months);
+        I64(iv.days);
+        I64(iv.nanos);
+        return;
+      }
+      case VT::kDouble:
+        U64(std::bit_cast<uint64_t>(v.value.double_value));
+        return;
+      case VT::kNumeric:
+        I64(v.value.numeric_value.RawHi());
+        U64(v.value.numeric_value.RawLo());
+        U64(v.value.numeric_value.Scale());
+        return;
+      case VT::kVarChar:
+      case VT::kBytes:
+        Str(v.value.varchar_value);
+        return;
+      case VT::kArray:
+        U64(v.ArrayElements().size());
+        for (const Value& el : v.ArrayElements()) {
+          Val(el);
+        }
+        Str(v.ArrayElementSqlType());
+        return;
+      case VT::kStruct:
+        U64(v.StructFields().size());
+        for (const auto& [name, field] : v.StructFields()) {
+          Str(name);
+          Val(field);
+        }
+        return;
+    }
+  }
+  void E(const Expr& e);
+  void List(const std::vector<Expr>& list) {
+    U64(list.size());
+    for (const Expr& e : list) {
+      E(e);
+    }
+  }
+  void Orders(const std::vector<WindowOrderTerm>& terms) {
+    U64(terms.size());
+    for (const auto& t : terms) {
+      E(t.expression);
+      Bool(t.ascending);
+      OptBool(t.nulls_first);
+    }
+  }
+  void ColMeta(const Column& col) {  // NOLINT(misc-no-recursion)
+    Str(col.Name().schema);
+    Str(col.Name().name);
+    const uint64_t packed =
+        (static_cast<uint64_t>(col.Type()) & 0xFFULL) |
+        ((static_cast<uint64_t>(col.GetConstraint().ctype) & 0xFFULL) << 8) |
+        (static_cast<uint64_t>(col.GetCollation()) << 16) |
+        (static_cast<uint64_t>(col.IntegerBits()) << 24) |
+        (static_cast<uint64_t>(col.NumericPrecision()) << 32) |
+        (static_cast<uint64_t>(col.NumericScale()) << 40) |
+        ((static_cast<uint64_t>(col.GetDeclaredNumericKind()) & 0xFFULL)
+         << 48) |
+        (col.IsNotNull() ? (1ULL << 56) : 0ULL) |
+        (col.IsUnsigned() ? (1ULL << 57) : 0ULL) |
+        (col.IsVector() ? (1ULL << 58) : 0ULL) |
+        (col.IsBool() ? (1ULL << 59) : 0ULL);
+    U64(packed);
+    U64(col.VectorDimension());
+    U64(col.MaxLength());
+    const auto def = col.DefaultValue();
+    Bool(def.has_value());
+    if (def.has_value()) {
+      Val(*def);
+    }
+    const auto& nested = col.NestedColumns();
+    U64(nested.size());
+    for (const Column& ch : nested) {
+      ColMeta(ch);
+    }
+  }
+  [[nodiscard]] uint64_t Finish() const noexcept {
+    return SplitMix64Finalizer(h);
+  }
+};
+
+void StructHasher::E(const Expr& e) {  // NOLINT(misc-no-recursion)
+  if (!e) {
+    U64(0xFFFFFFFFFFFFFFFFULL);
+    return;
+  }
+  U64(static_cast<uint64_t>(e->Type()));
+  switch (e->Type()) {
+    case TT::kColumnValue:
+      Str(ColOf(e).schema);
+      Str(ColOf(e).name);
+      return;
+    case TT::kConstantValue:
+      if (const auto* slot = dynamic_cast<const ParameterSlot*>(e.get())) {
+        U64(1);
+        U64(slot->Index());
+        U64(static_cast<uint64_t>(slot->ExpectedType()));
+        Bool(slot->UsesPreparedValues());
+        return;
+      }
+      U64(0);
+      Val(ValOf(e));
+      return;
+    case TT::kBinaryExp: {
+      const auto& b = e->AsBinaryExpression();
+      U64(static_cast<uint64_t>(b.Op()));
+      E(b.Left());
+      E(b.Right());
+      return;
+    }
+    case TT::kUnaryExp: {
+      const auto& u = e->AsUnaryExpression();
+      U64(static_cast<uint64_t>(u.Op()));
+      E(u.Child());
+      return;
+    }
+    case TT::kAggregateExp: {
+      const auto& a = e->AsAggregateExpression();
+      U64(static_cast<uint64_t>(a.GetType()));
+      Bool(a.Distinct());
+      U64(static_cast<uint64_t>(a.GetNullHandling()));
+      U64(static_cast<uint64_t>(a.Having()));
+      U64(static_cast<uint64_t>(a.GetPartialMode()));
+      E(a.Child());
+      E(a.HavingCondition());
+      E(a.SecondaryArg());
+      List(a.TrailingArgs());
+      E(a.WhereFilter());
+      Str(a.ArrayElementSqlType());
+      OptSize(a.InnerLimit());
+      Orders(a.InnerOrderBy());
+      List(a.InnerGroupBy());
+      return;
+    }
+    case TT::kFunctionCallExp: {
+      const auto& fn = e->AsFunctionCallExpression();
+      Str(fn.FuncName());
+      List(fn.Args());
+      return;
+    }
+    case TT::kQueryExp: {
+      const auto& q = e->AsQueryExpression();
+      Bool(q.Query() != nullptr);
+      if (q.Query()) {
+        Str(q.Query()->Fingerprint());
+      }
+      Bool(q.Exists());
+      Bool(q.Negated());
+      U64(static_cast<uint64_t>(q.Op()));
+      U64(static_cast<uint64_t>(q.Mode()));
+      Bool(q.ArrayResult());
+      Str(q.ArrayElementSqlType());
+      E(q.Test());
+      return;
+    }
+    case TT::kWindowFunctionExp: {
+      const auto& w = e->AsWindowFunctionCallExpression();
+      Str(w.function);
+      Bool(w.distinct);
+      Bool(w.respect_nulls);
+      Bool(w.ignore_nulls);
+      List(w.args);
+      E(w.where_filter);
+      List(w.partition_by);
+      Orders(w.order_by);
+      U64(static_cast<uint64_t>(w.frame_unit));
+      U64(static_cast<uint64_t>(w.frame_start.type));
+      E(w.frame_start.offset);
+      U64(static_cast<uint64_t>(w.frame_end.type));
+      E(w.frame_end.offset);
+      Bool(w.has_frame);
+      U64(static_cast<uint64_t>(w.exclusion));
+      OptSize(w.inner_limit);
+      Orders(w.inner_order_by);
+      return;
+    }
+    case TT::kCastExp: {
+      const auto& c = e->AsCastExpression();
+      Str(c.TargetTypeName());
+      U64(static_cast<uint64_t>(c.TargetValueType()));
+      Bool(c.ReturnNullOnError());
+      E(c.Child());
+      return;
+    }
+    case TT::kCaseExp: {
+      const auto& c = e->AsCaseExpression();
+      Bool(c.IsFromIf());
+      U64(c.when_clauses_.size());
+      for (const auto& [cond, then_e] : c.when_clauses_) {
+        E(cond);
+        E(then_e);
+      }
+      E(c.else_clause_);
+      return;
+    }
+    case TT::kInExp: {
+      const auto& in = e->AsInExpression();
+      E(in.child_);
+      List(in.list_);
+      return;
+    }
+    case TT::kArrayExp: {
+      const auto& a = e->AsArrayExpression();
+      Str(a.ElementSqlType());
+      List(a.Elements());
+      return;
+    }
+    case TT::kIntervalExp: {
+      const auto& iv = e->AsIntervalExpression();
+      const IntervalValue& v = iv.GetIntervalValue();
+      I64(iv.Amount());
+      Str(iv.Unit());
+      Str(iv.RawAmount());
+      I64(v.months);
+      I64(v.days);
+      I64(v.nanos);
+      return;
+    }
+    case TT::kLambdaExp: {
+      const auto& lm = e->AsLambdaExpression();
+      U64(lm.Parameters().size());
+      for (const std::string& p : lm.Parameters()) {
+        Str(p);
+      }
+      E(lm.Body());
+      return;
+    }
+    default:
+      U64(static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(e.get())));
+      return;
+  }
+}
+
+bool ValueStructEq(const Value& a,
+                   const Value& b) noexcept {  // NOLINT(misc-no-recursion)
+  if (a.type != b.type || a.Collation() != b.Collation() ||
+      a.IsUnsigned() != b.IsUnsigned() || a.IsJson() != b.IsJson() ||
+      a.IsVector() != b.IsVector()) {
+    return false;
+  }
+  switch (a.type) {
+    case VT::kNull:
+      return true;
+    case VT::kInt64:
+    case VT::kDate:
+    case VT::kTime:
+      return a.value.int_value == b.value.int_value;
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      return a.value.timestamp_value.seconds ==
+                 b.value.timestamp_value.seconds &&
+             a.value.timestamp_value.nanos == b.value.timestamp_value.nanos;
+    case VT::kInterval: {
+      const IntervalValue& ia = a.AsInterval();
+      const IntervalValue& ib = b.AsInterval();
+      return ia.months == ib.months && ia.days == ib.days &&
+             ia.nanos == ib.nanos;
+    }
+    case VT::kDouble:
+      return std::bit_cast<uint64_t>(a.value.double_value) ==
+             std::bit_cast<uint64_t>(b.value.double_value);
+    case VT::kNumeric:
+      return a.value.numeric_value.RawHi() == b.value.numeric_value.RawHi() &&
+             a.value.numeric_value.RawLo() == b.value.numeric_value.RawLo() &&
+             a.value.numeric_value.Scale() == b.value.numeric_value.Scale();
+    case VT::kVarChar:
+    case VT::kBytes:
+      return a.value.varchar_value == b.value.varchar_value;
+    case VT::kArray: {
+      const auto& ea = a.ArrayElements();
+      const auto& eb = b.ArrayElements();
+      if (ea.size() != eb.size() ||
+          a.ArrayElementSqlType() != b.ArrayElementSqlType()) {
+        return false;
+      }
+      for (size_t i = 0; i < ea.size(); ++i) {
+        if (!ValueStructEq(ea[i], eb[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case VT::kStruct: {
+      const auto& fa = a.StructFields();
+      const auto& fb = b.StructFields();
+      if (fa.size() != fb.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < fa.size(); ++i) {
+        if (fa[i].first != fb[i].first ||
+            !ValueStructEq(fa[i].second, fb[i].second)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ExprListStructEq(const std::vector<Expr>& a, const std::vector<Expr>& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (!ExprStructEq(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool OrdersStructEq(const std::vector<WindowOrderTerm>& a,
+                    const std::vector<WindowOrderTerm>& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].ascending != b[i].ascending ||
+        a[i].nulls_first != b[i].nulls_first ||
+        !ExprStructEq(a[i].expression, b[i].expression)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ColumnStructEq(const Column& a,
+                    const Column& b) {  // NOLINT(misc-no-recursion)
+  if (a.Name().schema != b.Name().schema || a.Name().name != b.Name().name ||
+      a.Type() != b.Type() ||
+      a.GetConstraint().ctype != b.GetConstraint().ctype ||
+      a.IsNotNull() != b.IsNotNull() || a.IsUnsigned() != b.IsUnsigned() ||
+      a.GetCollation() != b.GetCollation() ||
+      a.IntegerBits() != b.IntegerBits() ||
+      a.NumericPrecision() != b.NumericPrecision() ||
+      a.NumericScale() != b.NumericScale() || a.IsVector() != b.IsVector() ||
+      a.VectorDimension() != b.VectorDimension() ||
+      a.MaxLength() != b.MaxLength() || a.IsBool() != b.IsBool() ||
+      a.GetDeclaredNumericKind() != b.GetDeclaredNumericKind()) {
+    return false;
+  }
+  const auto da = a.DefaultValue();
+  const auto db = b.DefaultValue();
+  if (da.has_value() != db.has_value() ||
+      (da.has_value() && !ValueStructEq(*da, *db))) {
+    return false;
+  }
+  const auto& na = a.NestedColumns();
+  const auto& nb = b.NestedColumns();
+  if (na.size() != nb.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < na.size(); ++i) {
+    if (!ColumnStructEq(na[i], nb[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ExprStructEq(const Expr& a, const Expr& b) {  // NOLINT(misc-no-recursion)
+  if (a.get() == b.get()) {
+    return true;
+  }
+  if (!a || !b || a->Type() != b->Type()) {
+    return false;
+  }
+  switch (a->Type()) {
+    case TT::kColumnValue:
+      return ColOf(a).schema == ColOf(b).schema &&
+             ColOf(a).name == ColOf(b).name;
+    case TT::kConstantValue: {
+      const auto* sa = dynamic_cast<const ParameterSlot*>(a.get());
+      const auto* sb = dynamic_cast<const ParameterSlot*>(b.get());
+      if ((sa != nullptr) != (sb != nullptr)) {
+        return false;
+      }
+      if (sa != nullptr) {
+        return sa->Index() == sb->Index() &&
+               sa->ExpectedType() == sb->ExpectedType() &&
+               sa->UsesPreparedValues() == sb->UsesPreparedValues();
+      }
+      return ValueStructEq(ValOf(a), ValOf(b));
+    }
+    case TT::kBinaryExp: {
+      const auto& ba = a->AsBinaryExpression();
+      const auto& bb = b->AsBinaryExpression();
+      return ba.Op() == bb.Op() && ExprStructEq(ba.Left(), bb.Left()) &&
+             ExprStructEq(ba.Right(), bb.Right());
+    }
+    case TT::kUnaryExp: {
+      const auto& ua = a->AsUnaryExpression();
+      const auto& ub = b->AsUnaryExpression();
+      return ua.Op() == ub.Op() && ExprStructEq(ua.Child(), ub.Child());
+    }
+    case TT::kAggregateExp: {
+      const auto& aa = a->AsAggregateExpression();
+      const auto& ab = b->AsAggregateExpression();
+      return aa.GetType() == ab.GetType() && aa.Distinct() == ab.Distinct() &&
+             aa.GetNullHandling() == ab.GetNullHandling() &&
+             aa.Having() == ab.Having() &&
+             aa.GetPartialMode() == ab.GetPartialMode() &&
+             aa.InnerLimit() == ab.InnerLimit() &&
+             aa.ArrayElementSqlType() == ab.ArrayElementSqlType() &&
+             ExprStructEq(aa.Child(), ab.Child()) &&
+             ExprStructEq(aa.HavingCondition(), ab.HavingCondition()) &&
+             ExprStructEq(aa.SecondaryArg(), ab.SecondaryArg()) &&
+             ExprListStructEq(aa.TrailingArgs(), ab.TrailingArgs()) &&
+             ExprStructEq(aa.WhereFilter(), ab.WhereFilter()) &&
+             OrdersStructEq(aa.InnerOrderBy(), ab.InnerOrderBy()) &&
+             ExprListStructEq(aa.InnerGroupBy(), ab.InnerGroupBy());
+    }
+    case TT::kFunctionCallExp: {
+      const auto& fa = a->AsFunctionCallExpression();
+      const auto& fb = b->AsFunctionCallExpression();
+      return fa.FuncName() == fb.FuncName() &&
+             ExprListStructEq(fa.Args(), fb.Args());
+    }
+    case TT::kQueryExp: {
+      const auto& qa = a->AsQueryExpression();
+      const auto& qb = b->AsQueryExpression();
+      if (qa.Exists() != qb.Exists() || qa.Negated() != qb.Negated() ||
+          qa.Op() != qb.Op() || qa.Mode() != qb.Mode() ||
+          qa.ArrayResult() != qb.ArrayResult() ||
+          qa.ArrayElementSqlType() != qb.ArrayElementSqlType() ||
+          !ExprStructEq(qa.Test(), qb.Test())) {
+        return false;
+      }
+      if (qa.Query().get() == qb.Query().get()) {
+        return true;
+      }
+      return qa.Query() && qb.Query() &&
+             qa.Query()->Fingerprint() == qb.Query()->Fingerprint();
+    }
+    case TT::kWindowFunctionExp: {
+      const auto& wa = a->AsWindowFunctionCallExpression();
+      const auto& wb = b->AsWindowFunctionCallExpression();
+      return wa.function == wb.function && wa.distinct == wb.distinct &&
+             wa.respect_nulls == wb.respect_nulls &&
+             wa.ignore_nulls == wb.ignore_nulls &&
+             wa.frame_unit == wb.frame_unit &&
+             wa.frame_start.type == wb.frame_start.type &&
+             wa.frame_end.type == wb.frame_end.type &&
+             wa.has_frame == wb.has_frame && wa.exclusion == wb.exclusion &&
+             wa.inner_limit == wb.inner_limit &&
+             ExprListStructEq(wa.args, wb.args) &&
+             ExprStructEq(wa.where_filter, wb.where_filter) &&
+             ExprListStructEq(wa.partition_by, wb.partition_by) &&
+             OrdersStructEq(wa.order_by, wb.order_by) &&
+             ExprStructEq(wa.frame_start.offset, wb.frame_start.offset) &&
+             ExprStructEq(wa.frame_end.offset, wb.frame_end.offset) &&
+             OrdersStructEq(wa.inner_order_by, wb.inner_order_by);
+    }
+    case TT::kCastExp: {
+      const auto& ca = a->AsCastExpression();
+      const auto& cb = b->AsCastExpression();
+      return ca.TargetValueType() == cb.TargetValueType() &&
+             ca.ReturnNullOnError() == cb.ReturnNullOnError() &&
+             ca.TargetTypeName() == cb.TargetTypeName() &&
+             ExprStructEq(ca.Child(), cb.Child());
+    }
+    case TT::kCaseExp: {
+      const auto& ca = a->AsCaseExpression();
+      const auto& cb = b->AsCaseExpression();
+      if (ca.IsFromIf() != cb.IsFromIf() ||
+          ca.when_clauses_.size() != cb.when_clauses_.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < ca.when_clauses_.size(); ++i) {
+        if (!ExprStructEq(ca.when_clauses_[i].first,
+                          cb.when_clauses_[i].first) ||
+            !ExprStructEq(ca.when_clauses_[i].second,
+                          cb.when_clauses_[i].second)) {
+          return false;
+        }
+      }
+      return ExprStructEq(ca.else_clause_, cb.else_clause_);
+    }
+    case TT::kInExp: {
+      const auto& ia = a->AsInExpression();
+      const auto& ib = b->AsInExpression();
+      return ExprStructEq(ia.child_, ib.child_) &&
+             ExprListStructEq(ia.list_, ib.list_);
+    }
+    case TT::kArrayExp: {
+      const auto& aa = a->AsArrayExpression();
+      const auto& ab = b->AsArrayExpression();
+      return aa.ElementSqlType() == ab.ElementSqlType() &&
+             ExprListStructEq(aa.Elements(), ab.Elements());
+    }
+    case TT::kIntervalExp: {
+      const auto& ia = a->AsIntervalExpression();
+      const auto& ib = b->AsIntervalExpression();
+      const IntervalValue& va = ia.GetIntervalValue();
+      const IntervalValue& vb = ib.GetIntervalValue();
+      return ia.Amount() == ib.Amount() && ia.Unit() == ib.Unit() &&
+             ia.RawAmount() == ib.RawAmount() && va.months == vb.months &&
+             va.days == vb.days && va.nanos == vb.nanos;
+    }
+    case TT::kLambdaExp: {
+      const auto& la = a->AsLambdaExpression();
+      const auto& lb = b->AsLambdaExpression();
+      return la.Parameters() == lb.Parameters() &&
+             ExprStructEq(la.Body(), lb.Body());
+    }
+    default:
+      return false;
   }
 }
 
@@ -1362,28 +1954,199 @@ std::string LogicalExpression::Fingerprint() const {
   return std::move(out).Take();
 }
 
-size_t DecimalDigits(size_t v) noexcept {
-  size_t n = 1;
-  while (v >= 10) {
-    v /= 10;
-    ++n;
+uint64_t LogicalExpression::StructuralHash() const {
+  StructHasher sh;
+  sh.U64(static_cast<uint64_t>(operation));
+  sh.U64(join_type);
+  sh.Str(table);
+  sh.U64(children.size());
+  for (GroupId c : children) {
+    sh.U64(c);
   }
-  return n;
+  const Expr pred = (predicate && *predicate) ? *predicate : Expr{};
+  sh.E(pred);
+  sh.U64(target_list.size());
+  for (const NE& item : target_list) {
+    sh.Str(item.name);
+    sh.E(item.expression);
+  }
+  sh.U64(sort_ascending.size());
+  for (bool asc : sort_ascending) {
+    sh.Bool(asc);
+  }
+  sh.U64(sort_nulls_first.size());
+  for (std::optional<bool> nf : sort_nulls_first) {
+    sh.OptBool(nf);
+  }
+  sh.Bool(with_ties);
+  if (OneOf(operation, LO::kLimit, LO::kTopN) || with_ties) {
+    sh.U64(limit_offset);
+    sh.OptSize(limit_count);
+    sh.U64(prior_limit_offset);
+  }
+  if (operation == LO::kDerivedPlan) {
+    sh.U64(derived_plan ? derived_plan->ResourceId() : 0ULL);
+  } else if (operation == LO::kValues) {
+    const auto& rows = ValuesRows();
+    sh.U64(rows.size());
+    for (const Row& row : rows) {
+      sh.U64(row.Count());
+      for (size_t c = 0; c < row.Count(); ++c) {
+        sh.Val(row[c]);
+      }
+    }
+  }
+  sh.U64(output_schema.ColumnCount());
+  if (output_schema.ColumnCount() > 0) {
+    sh.Str(output_schema.Name());
+    for (size_t i = 0; i < output_schema.ColumnCount(); ++i) {
+      sh.ColMeta(output_schema.GetColumn(i));
+    }
+  }
+  sh.U64(correlated_columns.size());
+  for (const Col& c : correlated_columns) {
+    sh.Str(c.schema);
+    sh.Str(c.name);
+  }
+  sh.List(partition_by);
+  sh.List(grouping_sets);
+  sh.OptSize(ranking_limit);
+  sh.Str(unnest_alias);
+  sh.Str(offset_alias);
+  sh.Str(cte_name);
+  sh.U64(depth_limit);
+  sh.Bool(depth_spec.has_value());
+  if (depth_spec) {
+    sh.Str(depth_spec->column);
+    sh.I64(depth_spec->lower);
+    sh.I64(depth_spec->upper);
+  }
+  sh.Bool(relational_statement != nullptr);
+  if (relational_statement) {
+    sh.Str(relational_statement->Fingerprint());
+  }
+  if (operation == LO::kSample) {
+    sh.U64(static_cast<uint64_t>(sample_method));
+    sh.U64(static_cast<uint64_t>(sample_unit));
+    sh.E(sample_size);
+    sh.E((sample_seed && *sample_seed) ? *sample_seed : Expr{});
+    sh.Bool(sample_with_weight);
+    sh.Str(sample_weight_alias);
+  }
+  return sh.Finish();
 }
+
+bool LogicalExpression::StructurallyEquals(const LogicalExpression& o) const {
+  if (this == &o) {
+    return true;
+  }
+  if (operation != o.operation || join_type != o.join_type ||
+      with_ties != o.with_ties || children != o.children || table != o.table ||
+      target_list.size() != o.target_list.size() ||
+      sort_ascending != o.sort_ascending ||
+      sort_nulls_first != o.sort_nulls_first ||
+      ranking_limit != o.ranking_limit || unnest_alias != o.unnest_alias ||
+      offset_alias != o.offset_alias || cte_name != o.cte_name ||
+      depth_limit != o.depth_limit ||
+      output_schema.ColumnCount() != o.output_schema.ColumnCount() ||
+      correlated_columns.size() != o.correlated_columns.size() ||
+      depth_spec.has_value() != o.depth_spec.has_value() ||
+      (relational_statement != nullptr) !=
+          (o.relational_statement != nullptr)) {
+    return false;
+  }
+  if ((OneOf(operation, LO::kLimit, LO::kTopN) || with_ties) &&
+      (limit_offset != o.limit_offset || limit_count != o.limit_count ||
+       prior_limit_offset != o.prior_limit_offset)) {
+    return false;
+  }
+  if (depth_spec && (depth_spec->column != o.depth_spec->column ||
+                     depth_spec->lower != o.depth_spec->lower ||
+                     depth_spec->upper != o.depth_spec->upper)) {
+    return false;
+  }
+  for (size_t i = 0; i < correlated_columns.size(); ++i) {
+    if (correlated_columns[i].schema != o.correlated_columns[i].schema ||
+        correlated_columns[i].name != o.correlated_columns[i].name) {
+      return false;
+    }
+  }
+  const Expr pa = (predicate && *predicate) ? *predicate : Expr{};
+  const Expr pb = (o.predicate && *o.predicate) ? *o.predicate : Expr{};
+  if (!ExprStructEq(pa, pb)) {
+    return false;
+  }
+  for (size_t i = 0; i < target_list.size(); ++i) {
+    if (target_list[i].name != o.target_list[i].name ||
+        !ExprStructEq(target_list[i].expression, o.target_list[i].expression)) {
+      return false;
+    }
+  }
+  if (!ExprListStructEq(partition_by, o.partition_by) ||
+      !ExprListStructEq(grouping_sets, o.grouping_sets)) {
+    return false;
+  }
+  if (operation == LO::kDerivedPlan) {
+    const uint64_t ida = derived_plan ? derived_plan->ResourceId() : 0ULL;
+    const uint64_t idb = o.derived_plan ? o.derived_plan->ResourceId() : 0ULL;
+    if (ida != idb) {
+      return false;
+    }
+  } else if (operation == LO::kValues) {
+    if (!(shared_values && shared_values == o.shared_values)) {
+      const auto& ra = ValuesRows();
+      const auto& rb = o.ValuesRows();
+      if (ra.size() != rb.size()) {
+        return false;
+      }
+      for (size_t r = 0; r < ra.size(); ++r) {
+        if (ra[r].Count() != rb[r].Count()) {
+          return false;
+        }
+        for (size_t c = 0; c < ra[r].Count(); ++c) {
+          if (!ValueStructEq(ra[r][c], rb[r][c])) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  if (output_schema.ColumnCount() > 0) {
+    if (output_schema.Name() != o.output_schema.Name()) {
+      return false;
+    }
+    for (size_t i = 0; i < output_schema.ColumnCount(); ++i) {
+      if (!ColumnStructEq(output_schema.GetColumn(i),
+                          o.output_schema.GetColumn(i))) {
+        return false;
+      }
+    }
+  }
+  if (operation == LO::kSample) {
+    if (sample_method != o.sample_method || sample_unit != o.sample_unit ||
+        sample_with_weight != o.sample_with_weight ||
+        sample_weight_alias != o.sample_weight_alias ||
+        !ExprStructEq(sample_size, o.sample_size) ||
+        !ExprStructEq(
+            (sample_seed && *sample_seed) ? *sample_seed : Expr{},
+            (o.sample_seed && *o.sample_seed) ? *o.sample_seed : Expr{})) {
+      return false;
+    }
+  }
+  if (relational_statement &&
+      relational_statement.get() != o.relational_statement.get() &&
+      relational_statement->Fingerprint() !=
+          o.relational_statement->Fingerprint()) {
+    return false;
+  }
+  return true;
+}
+
 void AppendGroupKey(std::string& key, const StrVec& relations) {
   for (const std::string& r : relations) {
     AppendLen(key, r);
     key.push_back(';');
   }
-}
-void AppendLenGroupKey(std::string& key, const StrVec& relations) {
-  size_t gk_len = 0;
-  for (const std::string& r : relations) {
-    gk_len += DecimalDigits(r.size()) + 1 + r.size() + 1;
-  }
-  AppendInteger(key, gk_len);
-  key.push_back(':');
-  AppendGroupKey(key, relations);
 }
 std::string Memo::GroupKey(const StrVec& relations) {
   std::string key;
@@ -1589,11 +2352,11 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
         const Expr ref =
             JoinConditionFor(Get(e.children[0]), Get(e.children[1]));
         if (!SameExpr(e.predicate.value_or(Expr{}), ref)) {
-          const std::string old_fp = CanonicalExprFingerprint(e);
-          expr_table_.erase(MakeGroupExprKey(g.id, old_fp));
+          EraseGroupExpr(g.id, ei, expr_hashes_[g.id][ei]);
           e.predicate = ref ? OptExpr(ref) : std::nullopt;
-          const std::string new_fp = CanonicalExprFingerprint(e);
-          expr_table_.emplace(MakeGroupExprKey(g.id, new_fp));
+          const uint64_t nh = e.StructuralHash();
+          expr_hashes_[g.id][ei] = nh;
+          InsertGroupExpr(g.id, ei, nh);
           changed = true;
         }
       }
@@ -1848,6 +2611,9 @@ void Memo::EnsureGroupSlot(GroupId id) {
   if (use_list_.size() <= id) {
     use_list_.resize(id + 1);
   }
+  if (expr_hashes_.size() <= id) {
+    expr_hashes_.resize(id + 1);
+  }
 }
 bool Memo::CheckMemoLimits(bool adding_group, size_t est_bytes) {
   if (adding_group && max_memo_groups_ > 0 &&
@@ -1885,36 +2651,99 @@ bool Memo::CheckMemoLimits(bool adding_group, size_t est_bytes) {
   }
   return true;
 }
-std::string Memo::CanonicalExprFingerprint(const LE& expr) const {
-  return expr.Fingerprint();
-}
-Memo::ExprKey Memo::MakeGroupExprKey(GroupId group, std::string_view fp) const {
-  std::string k;
-  k.reserve(24 + fp.size());
-  AppendInteger(k, group);
-  k.push_back('/');
-  k.append(fp);
-  return ExprKey{.hash = Fnv1a64(k), .key = std::move(k)};
-}
-Memo::ExprKey Memo::MakeCongruenceKey(const Group& group,
-                                      std::string_view fp) const {
-  std::string k;
-  k.reserve(64 + fp.size() + group.tag.size() + (group.relations.size() * 24));
-  AppendLen(k, group.tag);
-  k.push_back('|');
-  AppendLenGroupKey(k, group.relations);
-  k.push_back('|');
-  if (group.filter) {
-    AppendLen(k, ExpressionIdentity(group.filter));
-  } else {
-    k.append("0:");
+void Memo::ExprLocBucket::Insert(uint64_t key, ExprLoc loc) {
+  if (!primary.try_emplace(key, loc).second) {
+    overflow.emplace_back(key, loc);
   }
-  k.push_back(group.sample_barrier ? '1' : '0');
-  k.push_back(group.branch_local ? '1' : '0');
-  k.push_back(group.preserves_base_cardinality ? '1' : '0');
-  k.push_back('|');
-  k.append(fp);
-  return ExprKey{.hash = Fnv1a64(k), .key = std::move(k)};
+}
+void Memo::ExprLocBucket::Erase(uint64_t key, ExprLoc loc) {
+  const auto it = primary.find(key);
+  if (it == primary.end()) {
+    return;
+  }
+  if (it->second == loc) {
+    for (size_t i = 0; i < overflow.size(); ++i) {
+      if (overflow[i].first == key) {
+        it->second = overflow[i].second;
+        overflow[i] = overflow.back();
+        overflow.pop_back();
+        return;
+      }
+    }
+    primary.erase(it);
+    return;
+  }
+  for (size_t i = 0; i < overflow.size(); ++i) {
+    if (overflow[i].first == key && overflow[i].second == loc) {
+      overflow[i] = overflow.back();
+      overflow.pop_back();
+      return;
+    }
+  }
+}
+uint64_t Memo::GroupExprHash(GroupId group, uint64_t expr_hash) noexcept {
+  return HashCombine64(SplitMix64(group), expr_hash);
+}
+bool Memo::HasGroupExpr(GroupId group, uint64_t expr_hash,
+                        const LE& expr) const {
+  if (group >= groups_.size() || group >= expr_hashes_.size()) {
+    return false;
+  }
+  const uint64_t key = GroupExprHash(group, expr_hash);
+  return expr_table_
+      .FindIf(key,
+              [&](ExprLoc loc) {
+                return loc.group == group &&
+                       loc.index < groups_[group].expressions.size() &&
+                       expr_hashes_[group][loc.index] == expr_hash &&
+                       groups_[group].expressions[loc.index].StructurallyEquals(
+                           expr);
+              })
+      .has_value();
+}
+void Memo::InsertGroupExpr(GroupId group, size_t index, uint64_t expr_hash) {
+  expr_table_.Insert(GroupExprHash(group, expr_hash),
+                     ExprLoc{.group = group, .index = index});
+}
+void Memo::EraseGroupExpr(GroupId group, size_t index, uint64_t expr_hash) {
+  expr_table_.Erase(GroupExprHash(group, expr_hash),
+                    ExprLoc{.group = group, .index = index});
+}
+uint64_t Memo::CongruenceHash(const Group& group, uint64_t expr_hash) {
+  StructHasher sh;
+  sh.Str(group.tag);
+  sh.U64(group.relations.size());
+  for (const std::string& r : group.relations) {
+    sh.Str(r);
+  }
+  sh.E(group.filter);
+  sh.Bool(group.sample_barrier);
+  sh.Bool(group.branch_local);
+  sh.Bool(group.preserves_base_cardinality);
+  sh.U64(expr_hash);
+  return sh.Finish();
+}
+GroupId Memo::FindCongruentIn(const ExprLocBucket& bucket, const Group& group,
+                              uint64_t expr_hash, const LE& expr,
+                              uint64_t ck) const {
+  const auto hit = bucket.FindIf(ck, [&](ExprLoc loc) {
+    if (loc.group >= groups_.size() || loc.group == group.id ||
+        IsMergedAway(loc.group)) {
+      return false;
+    }
+    const Group& og = groups_[loc.group];
+    if (loc.index >= og.expressions.size() ||
+        expr_hashes_[loc.group][loc.index] != expr_hash) {
+      return false;
+    }
+    return og.sample_barrier == group.sample_barrier &&
+           og.branch_local == group.branch_local &&
+           og.preserves_base_cardinality == group.preserves_base_cardinality &&
+           og.tag == group.tag && og.relations == group.relations &&
+           SameExpr(og.filter, group.filter) &&
+           og.expressions[loc.index].StructurallyEquals(expr);
+  });
+  return hit ? hit->group : kInvalidGroup;
 }
 void Memo::RecordUse(GroupId parent, const std::vector<GroupId>& children) {
   for (GroupId c : children) {
@@ -1931,7 +2760,7 @@ void Memo::RecordUse(GroupId parent, const std::vector<GroupId>& children) {
   }
 }
 void Memo::RewriteGroupExpressionsForMerge(
-    GroupId raw_parent, CongruenceMap* congruence,
+    GroupId raw_parent, ExprLocBucket* congruence,
     std::vector<std::pair<GroupId, GroupId>>* pending) {
   const GroupId p = FindGroupCompress(raw_parent);
   if (p >= groups_.size()) {
@@ -1939,25 +2768,24 @@ void Memo::RewriteGroupExpressionsForMerge(
   }
   Group& pg = groups_[p];
   std::vector<LE> old_exprs;
+  std::vector<uint64_t> old_hashes;
   old_exprs.swap(pg.expressions.expressions_);
-  // Erase stale expr_table_ entries for `p` before reinserting canonicalized
-  // forms.
-  for (const LE& oe : old_exprs) {
-    const std::string ofp = oe.Fingerprint();
-    expr_table_.erase(MakeGroupExprKey(p, ofp));
-    const ExprKey ck = MakeCongruenceKey(pg, ofp);
-    if (auto it = congruence->find(ck);
-        it != congruence->end() && FindGroup(it->second) == p) {
-      congruence->erase(it);
-    }
+  old_hashes.swap(expr_hashes_[p]);
+  for (size_t i = 0; i < old_exprs.size(); ++i) {
+    EraseGroupExpr(p, i, old_hashes[i]);
+    congruence->Erase(CongruenceHash(pg, old_hashes[i]),
+                      ExprLoc{.group = p, .index = i});
   }
   bool changed = false;
-  for (LE& e : old_exprs) {
+  for (size_t i = 0; i < old_exprs.size(); ++i) {
+    LE& e = old_exprs[i];
     bool self_loop = false;
+    bool expr_changed = false;
     for (GroupId& ch : e.children) {
       const GroupId canon = FindGroupCompress(ch);
       if (canon != ch) {
         changed = true;
+        expr_changed = true;
         ch = canon;
       }
       if (canon == p) {
@@ -1971,27 +2799,26 @@ void Memo::RewriteGroupExpressionsForMerge(
       }
       continue;
     }
-    const std::string fp = CanonicalExprFingerprint(e);
-    const ExprKey ek = MakeGroupExprKey(p, fp);
-    if (expr_table_.contains(ek)) {
+    const uint64_t h = expr_changed ? e.StructuralHash() : old_hashes[i];
+    if (HasGroupExpr(p, h, e)) {
       changed = true;
       if (total_expressions_ > 0) {
         --total_expressions_;
       }
       continue;
     }
-    expr_table_.emplace(ek);
+    const size_t new_idx = pg.expressions.size();
     RecordUse(p, e.children);
-    const ExprKey ck = MakeCongruenceKey(pg, fp);
-    auto [cit, ins] = congruence->emplace(ck, p);
-    if (!ins) {
-      const GroupId other = FindGroupCompress(cit->second);
-      cit->second = other;
-      if (other != p && other < groups_.size()) {
-        pending->emplace_back(other, p);
-      }
-    }
     pg.expressions.PushBack(std::move(e));
+    expr_hashes_[p].push_back(h);
+    InsertGroupExpr(p, new_idx, h);
+    const uint64_t ck = CongruenceHash(pg, h);
+    const GroupId other =
+        FindCongruentIn(*congruence, pg, h, pg.expressions[new_idx], ck);
+    if (other != kInvalidGroup && other != p) {
+      pending->emplace_back(other, p);
+    }
+    congruence->Insert(ck, ExprLoc{.group = p, .index = new_idx});
   }
   if (changed) {
     pg.logical_properties_expression_count.reset();
@@ -2011,16 +2838,14 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
   if (first_keep == FindGroupCompress(raw_drop)) {
     return first_keep;
   }
-  // Build the congruence index lazily for MergeGroups instead of paying
-  // per-expression string/hash overhead on every TryAddExpression/filter edit.
-  CongruenceMap congruence;
+  ExprLocBucket congruence;
   for (const Group& g : groups_) {
     if (IsMergedAway(g.id)) {
       continue;
     }
-    for (const LE& e : g.expressions) {
-      congruence.try_emplace(MakeCongruenceKey(g, CanonicalExprFingerprint(e)),
-                             g.id);
+    for (size_t i = 0; i < g.expressions.size(); ++i) {
+      congruence.Insert(CongruenceHash(g, expr_hashes_[g.id][i]),
+                        ExprLoc{.group = g.id, .index = i});
     }
   }
   std::vector<std::pair<GroupId, GroupId>> pending{{raw_keep, raw_drop}};
@@ -2058,13 +2883,9 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
         (new_sample != kg.sample_barrier) || (new_branch != kg.branch_local) ||
         (new_preserves != kg.preserves_base_cardinality) || filter_changed;
     if (ctx_changed) {
-      for (const LE& ke : kg.expressions) {
-        const ExprKey old_ck =
-            MakeCongruenceKey(kg, CanonicalExprFingerprint(ke));
-        if (auto it = congruence.find(old_ck);
-            it != congruence.end() && FindGroup(it->second) == keep) {
-          congruence.erase(it);
-        }
+      for (size_t i = 0; i < kg.expressions.size(); ++i) {
+        congruence.Erase(CongruenceHash(kg, expr_hashes_[keep][i]),
+                         ExprLoc{.group = keep, .index = i});
       }
       kg.sample_barrier = new_sample;
       kg.branch_local = new_branch;
@@ -2073,36 +2894,38 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
         kg.filter = std::move(merged_filter);
         ++kg.filter_version;
       }
-      for (const LE& ke : kg.expressions) {
-        const ExprKey new_ck =
-            MakeCongruenceKey(kg, CanonicalExprFingerprint(ke));
-        auto [cit, ins] = congruence.emplace(new_ck, keep);
-        if (!ins) {
-          const GroupId other = FindGroupCompress(cit->second);
-          cit->second = other;
-          if (other != keep && other < groups_.size()) {
-            pending.emplace_back(other, keep);
-          }
+      for (size_t i = 0; i < kg.expressions.size(); ++i) {
+        const uint64_t h = expr_hashes_[keep][i];
+        const uint64_t new_ck = CongruenceHash(kg, h);
+        const GroupId other =
+            FindCongruentIn(congruence, kg, h, kg.expressions[i], new_ck);
+        if (other != kInvalidGroup && other != keep) {
+          pending.emplace_back(other, keep);
         }
+        congruence.Insert(new_ck, ExprLoc{.group = keep, .index = i});
       }
     }
     // Move drop's expressions into keep, canonicalizing children and removing
-    // self-loops (`child == keep`). Always erase `dg`'s old congruence key
-    // instead of rewriting it under `dg`'s old tag/filter/flags.
+    // self-loops (`child == keep`).
     std::vector<LE> moved;
+    std::vector<uint64_t> moved_hashes;
     moved.swap(dg.expressions.expressions_);
-    for (LE& oe : moved) {
-      const std::string ofp = oe.Fingerprint();
-      expr_table_.erase(MakeGroupExprKey(drop, ofp));
-      const ExprKey ock = MakeCongruenceKey(dg, ofp);
-      if (auto it = congruence.find(ock);
-          it != congruence.end() &&
-          (FindGroup(it->second) == drop || FindGroup(it->second) == keep)) {
-        congruence.erase(it);
-      }
+    moved_hashes.swap(expr_hashes_[drop]);
+    for (size_t i = 0; i < moved.size(); ++i) {
+      EraseGroupExpr(drop, i, moved_hashes[i]);
+      congruence.Erase(CongruenceHash(dg, moved_hashes[i]),
+                       ExprLoc{.group = drop, .index = i});
+    }
+    for (size_t i = 0; i < moved.size(); ++i) {
+      LE& oe = moved[i];
       bool self_loop = false;
+      bool expr_changed = false;
       for (GroupId& ch : oe.children) {
-        ch = FindGroupCompress(ch);
+        const GroupId canon = FindGroupCompress(ch);
+        if (canon != ch) {
+          expr_changed = true;
+          ch = canon;
+        }
         if (ch == keep) {
           self_loop = true;
         }
@@ -2113,26 +2936,25 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
         }
         continue;
       }
-      const std::string fp = CanonicalExprFingerprint(oe);
-      const ExprKey ek = MakeGroupExprKey(keep, fp);
-      if (expr_table_.contains(ek)) {
+      const uint64_t h = expr_changed ? oe.StructuralHash() : moved_hashes[i];
+      if (HasGroupExpr(keep, h, oe)) {
         if (total_expressions_ > 0) {
           --total_expressions_;
         }
         continue;
       }
-      expr_table_.emplace(ek);
+      const size_t new_idx = kg.expressions.size();
       RecordUse(keep, oe.children);
-      const ExprKey ck = MakeCongruenceKey(kg, fp);
-      auto [cit, ins] = congruence.emplace(ck, keep);
-      if (!ins) {
-        const GroupId other = FindGroupCompress(cit->second);
-        cit->second = other;
-        if (other != keep && other < groups_.size()) {
-          pending.emplace_back(other, keep);
-        }
-      }
       kg.expressions.PushBack(std::move(oe));
+      expr_hashes_[keep].push_back(h);
+      InsertGroupExpr(keep, new_idx, h);
+      const uint64_t ck = CongruenceHash(kg, h);
+      const GroupId other =
+          FindCongruentIn(congruence, kg, h, kg.expressions[new_idx], ck);
+      if (other != kInvalidGroup && other != keep) {
+        pending.emplace_back(other, keep);
+      }
+      congruence.Insert(ck, ExprLoc{.group = keep, .index = new_idx});
     }
     // Transfer logical property dependents and clear self-reference.
     for (GroupId dep : dg.logical_property_dependents) {
@@ -2226,6 +3048,9 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
       if (use_list_.size() == id + 1) {
         use_list_.pop_back();
       }
+      if (expr_hashes_.size() == id + 1) {
+        expr_hashes_.pop_back();
+      }
     }
   };
   if (rels.size() == 1) {
@@ -2291,6 +3116,9 @@ GroupId Memo::EnsureJoinGroup(GroupId left, GroupId right) {
       }
       if (use_list_.size() == id + 1) {
         use_list_.pop_back();
+      }
+      if (expr_hashes_.size() == id + 1) {
+        expr_hashes_.pop_back();
       }
     }
   };
@@ -2516,9 +3344,8 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
       return bad("top-n needs a finite limit");
     }
   }
-  const std::string fp = CanonicalExprFingerprint(expr);
-  const ExprKey ek = MakeGroupExprKey(group, fp);
-  if (expr_table_.contains(ek)) {
+  const uint64_t expr_hash = expr.StructuralHash();
+  if (HasGroupExpr(group, expr_hash, expr)) {
     return false;
   }
   if (tgt.expressions.size() >= expression_cap_) {
@@ -2530,7 +3357,7 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     degraded_ = true;
     return false;
   }
-  const size_t expr_bytes = sizeof(LE) + sizeof(ExprKey) + ek.key.size() +
+  const size_t expr_bytes = sizeof(LE) + sizeof(ExprLoc) + sizeof(uint64_t) +
                             (expr.children.size() * sizeof(GroupId)) +
                             (expr.target_list.size() * sizeof(NE)) + 64;
   if (!CheckMemoLimits(/*adding_group=*/false, expr_bytes)) {
@@ -2540,9 +3367,11 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     tgt.logical_properties_expression_count.reset();
     tgt.logical_properties_stale = true;
   }
+  const size_t new_idx = tgt.expressions.size();
   RecordUse(group, expr.children);
-  expr_table_.emplace(ek);
   tgt.expressions.PushBack(std::move(expr));
+  expr_hashes_[group].push_back(expr_hash);
+  InsertGroupExpr(group, new_idx, expr_hash);
   ++total_expressions_;
   ++revision_;
   touched_groups_.push_back(group);
@@ -3094,8 +3923,8 @@ bool HasCanonicalStoredJoinPred(const Memo& m, GroupId l, GroupId r,
   const Expr stored = m.JoinConditionFor(m.Get(l), m.Get(r));
   return (!e.predicate || !*e.predicate)
              ? !stored
-             : (stored && ExpressionIdentity(CanonicalizeConjuncts(
-                              *e.predicate)) == ExpressionIdentity(stored));
+             : (stored &&
+                SameExpr(CanonicalizeConjuncts(*e.predicate), stored));
 }
 
 void EmitBipartition(Memo& m, GroupId g, const StrVec& rels,
