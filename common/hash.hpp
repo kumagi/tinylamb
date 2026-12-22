@@ -54,10 +54,6 @@ constexpr uint64_t Fmix64(uint64_t k) noexcept {
 //   [48 .. 63] (16b): OOC radix partition bits (`Radix`, MSB-first, up to 16b).
 //                     For recursive depth beyond 16 bits, re-mix with
 //                     `HashUint64(h, level_seed)`.
-enum class HashAlgo : uint8_t {
-  kSplitMix64WyhashV1 = 0,
-};
-
 struct HashSpec {
   static constexpr unsigned kBucketShift = 0;
   static constexpr unsigned kBucketBits = 32;
@@ -67,11 +63,10 @@ struct HashSpec {
   static constexpr unsigned kRadixBits = 16;
   static constexpr uint8_t kTag7Mask = 0x7FU;
 
-  HashAlgo algo{HashAlgo::kSplitMix64WyhashV1};
-  uint8_t collation{0};      // 0 = none/binary, matches Collation ordinal
-  bool null_eq_null{false};  // GROUP BY / DISTINCT / IS NOT DISTINCT FROM
-  bool nan_canonical{false};
-  uint64_t seed{0};
+  static_assert(kBucketShift == 0U &&
+                kBucketShift + kBucketBits == kSaltShift &&
+                kSaltShift + kSaltBits == kRadixShift &&
+                kRadixShift + kRadixBits == 64U && kSaltBits >= 7U);
 
   [[nodiscard]] static constexpr size_t Bucket(uint64_t h,
                                                size_t mask) noexcept {
@@ -93,11 +88,6 @@ struct HashSpec {
     return static_cast<uint32_t>((h >> shift) &
                                  ((uint64_t{1} << radix_bits) - 1U));
   }
-  [[nodiscard]] static constexpr bool DisjointFor(
-      unsigned bucket_bits, unsigned radix_bits) noexcept {
-    return bucket_bits <= kBucketBits && radix_bits <= kRadixBits;
-  }
-  bool operator==(const HashSpec&) const = default;
 };
 
 // Canonical IEEE-754 quiet NaN bit pattern shared by GROUP BY / DISTINCT /
@@ -359,11 +349,6 @@ inline void HashInt64BatchNeon(const int64_t* keys, size_t count, uint64_t* out,
 #endif
 
 }  // namespace hash_detail
-
-[[nodiscard]] inline uint64_t HashBytes64(const void* data, size_t size,
-                                          uint64_t seed = 0) noexcept {
-  return hash_detail::HashBytes64Impl<false>(data, size, seed);
-}
 
 [[nodiscard]] inline uint64_t HashBytes64(std::string_view sv,
                                           uint64_t seed = 0) noexcept {

@@ -186,11 +186,10 @@ TEST(HashUtilTest, K14HashSpecDisjointSlicesAndCanonicalScalars) {
   EXPECT_EQ(HashSpec::Radix(kWord, 16, 0), 0xA53CU);
   EXPECT_EQ(HashSpec::Radix(kWord, 0, 0), 0U);
   EXPECT_EQ(HashSpec::Radix(kWord, 9, 8), 0U);
-  EXPECT_TRUE(HashSpec::DisjointFor(32, 16));
-  EXPECT_FALSE(HashSpec::DisjointFor(33, 16));
-  EXPECT_FALSE(HashSpec::DisjointFor(32, 17));
-  EXPECT_EQ(HashSpec{}, HashSpec{});
-  EXPECT_NE(HashSpec{}, (HashSpec{.seed = 1}));
+  EXPECT_EQ(HashSpec::kBucketShift + HashSpec::kBucketBits,
+            HashSpec::kSaltShift);
+  EXPECT_EQ(HashSpec::kSaltShift + HashSpec::kSaltBits, HashSpec::kRadixShift);
+  EXPECT_EQ(HashSpec::kRadixShift + HashSpec::kRadixBits, 64U);
 
   EXPECT_EQ(HashDouble64(-0.0), HashDouble64(0.0));
   EXPECT_EQ(HashDouble64(std::bit_cast<double>(0x7FF8000000000001ULL)),
@@ -204,8 +203,11 @@ TEST(HashUtilTest, K14HashBytes64AllLengthBandsAndAsciiCiParity) {
   for (size_t i = 0; i < buf.size(); ++i) {
     buf[i] = static_cast<char>((i * 37U + 13U) & 0xFFU);
   }
-  EXPECT_EQ(HashBytes64(nullptr, 0), HashBytes64(""));
+  EXPECT_EQ(HashBytes64(std::string_view{nullptr, 0}), HashBytes64(""));
   EXPECT_NE(HashBytes64("abc", 0), HashBytes64("abc", 1));
+  EXPECT_NE(HashBytes64("abc", 0), HashBytes64("abc", 0x1234ULL));
+  EXPECT_EQ(HashBytes64("abc", 0x1234ULL),
+            HashBytes64(std::string_view("abc"), 0x1234ULL));
   EXPECT_NE(HashBytes64(std::string_view("a\0b", 3)),
             HashBytes64(std::string_view("a\0c", 3)));
 

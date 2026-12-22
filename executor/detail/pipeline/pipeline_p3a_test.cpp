@@ -1031,7 +1031,8 @@ TEST(PipelineP3aTest, JoinIndexFlatAoS16SwissGroupAndK14HashParity) {
     EXPECT_EQ(Index::HashBytes(s),
               BlockedBloomRuntimeFilter::HashBytesKey(s, false));
   }
-  EXPECT_TRUE(HashSpec::DisjointFor(32, 16));
+  EXPECT_EQ(HashSpec::kBucketBits + HashSpec::kSaltBits + HashSpec::kRadixBits,
+            64U);
 
   Index int_idx;
   int_idx.Init(Index::KeyMode::kInt64, 0);
