@@ -701,10 +701,7 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kLimit: {
       const auto& ins = *static_cast<const LimitPlan*>(p);
-      // A zero count in LimitPlan denotes an offset-only plan.
-      node.attrs = LambSlice{
-          ins.LimitCount() ? std::optional(ins.LimitCount()) : std::nullopt,
-          ins.LimitOffset()};
+      node.attrs = LambSlice{ins.LimitCountOpt(), ins.LimitOffset()};
       input(ins.Src());
       break;
     }
