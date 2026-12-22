@@ -1437,20 +1437,29 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         Plan p = BuildIndexScan(tbl, idx, st, {}, {}, asc, scan_pred, fb_sel,
                                 req, full_ord, req.limit_hint);
         const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
+        const double unmeasured_rows =
+            (!st.IsMeasured() && st.Rows() == 0)
+                ? ToD(plan_detail::EstimateUnmeasuredTableRows(tbl))
+                : ToD(st.Rows());
         const double base_rows =
-            (!filter && card_ov.has_value()) ? *card_ov : ToD(st.Rows());
+            (!filter && card_ov.has_value()) ? *card_ov : unmeasured_rows;
         double cost =
             base_rows * (cov ? kCoveringIndexCostFactor
                              : cost_model::kDefaultWeights.random_heap_fetch);
         if (cov && !ks.empty()) {
           // Calibrated LSM distinct-key navigation cost (1.5N total for
           // unfiltered distinct IndexOnlyScan, down from 4.5N).
-          const double ndv = st.EstimateDistinctRows({ks.begin(), ks.end()});
+          const double raw_ndv =
+              st.EstimateDistinctRows({ks.begin(), ks.end()});
+          const double ndv =
+              (!st.IsMeasured() && st.Rows() == 0 && raw_ndv <= 0.0)
+                  ? unmeasured_rows
+                  : raw_ndv;
           cost +=
               1.0 * ((!filter && card_ov.has_value()) ? std::min(ndv, base_rows)
                                                       : ndv);
         }
-        const double out_rows = card_ov.value_or(ToD(st.Rows()) * fsel);
+        const double out_rows = card_ov.value_or(unmeasured_rows * fsel);
         push(fin(std::move(p), false), cost, out_rows);
       }
     }
@@ -7029,9 +7038,16 @@ Alts ImplSkipScanDistinct(const RuleArgs& a) {
                                ? proj->Columns()[0].name
                                : dcol.name;
   NEs items{NE(name, ColumnValueExp(dcol))};
-  double rows = ios->GetStats().EstimateDistinctRows({0});
+  const TS& ist = ios->GetStats();
+  const double total_rows =
+      (!ist.IsMeasured() && ist.Rows() == 0)
+          ? ToD(plan_detail::EstimateUnmeasuredTableRows(*tbl))
+          : ToD(ist.Rows());
+  double rows = ist.EstimateDistinctRows({0});
   rows = (!std::isfinite(rows) || rows < 0.0) ? 0.0 : rows;
-  const double total_rows = ToD(ios->GetStats().Rows());
+  if (!ist.IsMeasured() && ist.Rows() == 0 && rows <= 0.0) {
+    rows = total_rows;
+  }
   const double cost =
       rows <= 0.0
           ? 0.0

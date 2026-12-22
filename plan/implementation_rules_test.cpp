@@ -1255,6 +1255,37 @@ TEST_F(ImplementationRulesTest,
             hj8[0].cost_breakdown.spill_io * 2.0);
 }
 
+TEST_F(ImplementationRulesTest, UnmeasuredIndexScanMatchesFullScanRowHint) {
+  TransactionContext rtx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl, rtx.GetTable("fact"));
+  auto tbl = std::make_shared<Table>(*fact_tbl);
+  auto dir = std::make_shared<TablePageDirectory>();
+  dir->first_pid = tbl->FirstPageId();
+  dir->page_ids = {tbl->FirstPageId(), tbl->FirstPageId() + 1,
+                   tbl->FirstPageId() + 2, tbl->FirstPageId() + 3};
+  tbl->SetCleanPageDirectory(dir);
+  TableStatistics empty_st(tbl->GetSchema());
+  ASSERT_FALSE(empty_st.IsMeasured());
+  Memo memo;
+  const GroupId g = memo.Build({"fact"});
+  const LogicalExpression le = memo.Get(g).expressions.front();
+  RuleContext rctx;
+  rctx.tables["fact"] = tbl;
+  rctx.statistics["fact"] = std::make_shared<TableStatistics>(empty_st);
+  rctx.scan_projections["fact"] = {NamedExpression(ColumnName("fact", "k")),
+                                   NamedExpression(ColumnName("fact", "v"))};
+
+  const auto idx_alts =
+      FindRule("index_scan").Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+  const auto fs_alts =
+      FindRule("full_scan").Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+
+  ASSERT_FALSE(idx_alts.empty());
+  ASSERT_EQ(fs_alts.size(), 1U);
+  EXPECT_GT(idx_alts[0].local_cost, 0.0);
+  EXPECT_GT(idx_alts[0].local_cost, fs_alts[0].local_cost);
+}
+
 TEST_F(ImplementationRulesTest, HashJoinDeduplicatesKeysEnforcedBelowProj) {
   auto make_leaf = [](const std::string& name, std::vector<Column> cols) {
     return Plan(std::make_shared<ValuesPlan>(Schema(name, std::move(cols)),
