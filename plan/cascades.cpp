@@ -3251,38 +3251,41 @@ bool Memo::RegisterAuxRelation(const std::string& name) {
 }
 bool Memo::RegisterAuxTableAlias(const std::string& alias,
                                  const std::string& source_rel) {
-  if (alias.empty()) {
+  if (alias.empty() || !RegisterAuxRelation(alias)) {
     return false;
   }
   aux_table_aliases_.try_emplace(alias, source_rel);
-  if (!table_schemas_.contains(alias)) {
-    auto sit = table_schemas_.find(source_rel);
-    if (sit == table_schemas_.end()) {
-      for (auto it = table_schemas_.begin(); it != table_schemas_.end(); ++it) {
-        if (it->second.Name() == source_rel) {
-          sit = it;
-          break;
-        }
+  auto sit = table_schemas_.find(source_rel);
+  if (sit == table_schemas_.end()) {
+    for (auto it = table_schemas_.begin(); it != table_schemas_.end(); ++it) {
+      if (it->second.Name() == source_rel) {
+        sit = it;
+        break;
       }
     }
-    if (sit != table_schemas_.end()) {
-      table_schemas_.emplace(alias, sit->second);
-    }
+  }
+  const std::string& resolved_src =
+      (sit != table_schemas_.end()) ? sit->first : source_rel;
+  if (!table_schemas_.contains(alias) && sit != table_schemas_.end()) {
+    table_schemas_.emplace(alias, sit->second);
   }
   if (!table_unique_keys_.contains(alias)) {
-    if (const auto uit = table_unique_keys_.find(source_rel);
-        uit != table_unique_keys_.end()) {
+    auto uit = table_unique_keys_.find(resolved_src);
+    if (uit == table_unique_keys_.end() && resolved_src != source_rel) {
+      uit = table_unique_keys_.find(source_rel);
+    }
+    if (uit != table_unique_keys_.end()) {
       table_unique_keys_.emplace(alias, uit->second);
     }
   }
   if (!relation_rows_.contains(alias)) {
-    if (const auto rit = relation_rows_.find(source_rel);
-        rit != relation_rows_.end()) {
+    auto rit = relation_rows_.find(resolved_src);
+    if (rit == relation_rows_.end() && resolved_src != source_rel) {
+      rit = relation_rows_.find(source_rel);
+    }
+    if (rit != relation_rows_.end()) {
       relation_rows_.emplace(alias, rit->second);
     }
-  }
-  if (!RegisterAuxRelation(alias)) {
-    return false;
   }
   if (const auto si = table_schemas_.find(alias); si != table_schemas_.end()) {
     const plan_ir::TableOccId occ = EnsureTableOccurrence(alias);

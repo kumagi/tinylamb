@@ -718,7 +718,8 @@ bool AncestorsAllowDropMarkCol(const std::vector<AntiAncestor>& ancestors,
     if (refs) {
       return false;
     }
-    if (rd::OneOf(op, LO::kProjection, LO::kAggregation)) {
+    if (rd::OneOf(op, LO::kProjection, LO::kAggregation) &&
+        !ae.target_list.empty()) {
       return true;
     }
     if (op == LO::kDistinct && ae.target_list.empty()) {
@@ -1018,13 +1019,9 @@ size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
             const bool bl = node->branch_local;
             const bool sb = node->sample_barrier;
             TVec st = std::move(node->expr.target_list);
-            Schema ss = std::move(node->expr.output_schema);
             NodePtr unwrapped = std::move(node->kids[0]);
             if (!st.empty()) {
               unwrapped->expr.target_list = std::move(st);
-            }
-            if (ss.ColumnCount() > 0) {
-              unwrapped->expr.output_schema = std::move(ss);
             }
             PropagateFlags(*unwrapped, bl, sb);
             node = std::move(unwrapped);
