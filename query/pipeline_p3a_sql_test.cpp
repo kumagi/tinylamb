@@ -29,6 +29,7 @@
 #include "expression/column_value.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
+#include "plan/cascades.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/grouped_pipeline_lowering.hpp"
@@ -925,6 +926,350 @@ TEST(RecursiveCteTemporalCoercionSqlTest, CoercesStringTermToTemporalAnchor) {
             (std::vector<Row>{Row({Value::Interval(IntervalValue{0, 1, 0})}),
                               Row({Value::Interval(IntervalValue{0, 2, 0})})}));
   EXPECT_FALSE(bad.HasValue());
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     ExplainAnalyzeReportsIntermediateNodeRowsTextAndJson) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_obs_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE obs_f (id INT64, d1 INT64, d2 INT64)");
+  exec_all("CREATE TABLE obs_d1 (id INT64, v INT64)");
+  exec_all("CREATE TABLE obs_d2 (id INT64, tag INT64)");
+  exec_all(
+      "INSERT INTO obs_d1 VALUES (0,0),(1,10),(2,20),(3,30),(4,40),"
+      "(5,50),(6,60),(7,70),(8,80),(9,90)");
+  exec_all("INSERT INTO obs_d2 VALUES (0,1),(1,1),(2,0),(3,0),(4,0),(5,0)");
+  std::string f_vals = "INSERT INTO obs_f VALUES ";
+  for (int i = 0; i < 20; ++i) {
+    if (i > 0) f_vals.push_back(',');
+    f_vals += "(" + std::to_string(i) + "," + std::to_string(i % 10) + "," +
+              std::to_string(i % 6) + ")";
+  }
+  exec_all(f_vals);
+  exec_all("ANALYZE obs_f");
+  exec_all("ANALYZE obs_d1");
+  exec_all("ANALYZE obs_d2");
+
+  const auto text_rows = exec_all(
+      "EXPLAIN ANALYZE SELECT obs_f.id, obs_d1.v "
+      "FROM obs_f JOIN obs_d1 ON obs_f.d1 = obs_d1.id "
+      "JOIN obs_d2 ON obs_f.d2 = obs_d2.id WHERE obs_d2.tag = 1");
+  const auto json_rows = exec_all(
+      "EXPLAIN (ANALYZE, FORMAT JSON) SELECT obs_f.id, obs_d1.v "
+      "FROM obs_f JOIN obs_d1 ON obs_f.d1 = obs_d1.id "
+      "JOIN obs_d2 ON obs_f.d2 = obs_d2.id WHERE obs_d2.tag = 1");
+
+  std::string text;
+  for (const Row& r : text_rows) {
+    text.append(r[0].AsStringView());
+    text.push_back('\n');
+  }
+  ASSERT_NE(text.find("Plan nodes:"), std::string::npos) << text;
+  EXPECT_NE(text.find("actual_rows=2 "), std::string::npos) << text;
+  EXPECT_NE(text.find("actual_rows=10 "), std::string::npos) << text;
+  EXPECT_NE(text.find("actual_rows=8 "), std::string::npos) << text;
+  EXPECT_NE(text.find("FullScan est_rows=6 actual_rows=n/a q_error=n/a"),
+            std::string::npos)
+      << text;
+  ASSERT_EQ(json_rows.size(), 1U);
+  const std::string_view js = json_rows[0][0].AsStringView();
+  EXPECT_NE(js.find("\"resource_id\":"), std::string_view::npos) << js;
+  EXPECT_NE(js.find("\"actual_rows\":2"), std::string_view::npos) << js;
+  EXPECT_NE(js.find("\"actual_rows\":10"), std::string_view::npos) << js;
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackRecordsCompleteBuildNotPartialRfPrunedOrExplain) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_cefb_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE fb_f (id INT64 NOT NULL, d INT64 NOT NULL)");
+  exec_all("CREATE TABLE fb_d (id INT64 NOT NULL, tag INT64 NOT NULL)");
+  std::string d_vals = "INSERT INTO fb_d VALUES ";
+  for (int i = 0; i < 40; ++i) {
+    if (i > 0) d_vals.push_back(',');
+    d_vals +=
+        "(" + std::to_string(i) + "," + std::to_string(i < 5 ? 1 : 0) + ")";
+  }
+  exec_all(d_vals);
+  std::string f_vals = "INSERT INTO fb_f VALUES ";
+  for (int i = 0; i < 200; ++i) {
+    if (i > 0) f_vals.push_back(',');
+    f_vals += "(" + std::to_string(i) + "," + std::to_string(i % 40) + ")";
+  }
+  exec_all(f_vals);
+  exec_all("ANALYZE fb_f");
+  exec_all("ANALYZE fb_d");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  engine.CeFeedback().Clear();
+  ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tf, ctx.GetTable("fb_f"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, td, ctx.GetTable("fb_d"));
+  const std::vector<std::string> d_rels{"fb_d"};
+  const std::vector<std::string> f_rels{"fb_f"};
+  const uint64_t d_gen =
+      feedback::MixHash64(0, std::hash<uint64_t>{}(td->LayoutGeneration()));
+  const uint64_t f_gen =
+      feedback::MixHash64(0, std::hash<uint64_t>{}(tf->LayoutGeneration()));
+  const feedback::FeedbackKey d_key{
+      feedback::MakePlanFeedbackSignature(
+          static_cast<uint8_t>(cascades::LogicalOperator::kScan), d_rels,
+          "(fb_d.tag = 1)"),
+      d_gen};
+  const feedback::FeedbackKey f_key{
+      feedback::MakePlanFeedbackSignature(
+          static_cast<uint8_t>(cascades::LogicalOperator::kScan), f_rels, ""),
+      f_gen};
+
+  const auto explain_full_rows = exec_all(
+      "EXPLAIN ANALYZE SELECT fb_f.id, fb_d.tag FROM fb_f "
+      "JOIN fb_d ON fb_f.d = fb_d.id WHERE fb_d.tag = 1");
+  const size_t size_after_explain = engine.CeFeedback().Size();
+  const auto explain_rows = exec_all(
+      "EXPLAIN ANALYZE SELECT fb_f.id FROM fb_f JOIN fb_d ON fb_f.d = fb_d.id "
+      "WHERE fb_d.tag = 1 LIMIT 1");
+  const auto lim_rows = exec_all(
+      "SELECT fb_f.id FROM fb_f JOIN fb_d ON fb_f.d = fb_d.id "
+      "WHERE fb_d.tag = 1 LIMIT 1");
+  const size_t size_after_limit = engine.CeFeedback().Size();
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, partial_exec,
+        engine.Prepare(ctx,
+                       "SELECT fb_f.d FROM fb_f JOIN fb_d ON fb_f.d = fb_d.id "
+                       "WHERE fb_d.tag = 1"));
+    DataChunk one;
+    EXPECT_EQ(partial_exec->NextBatch(&one, 1), 1U);
+  }
+  const size_t size_after_partial = engine.CeFeedback().Size();
+  const auto full_rows = exec_all(
+      "SELECT fb_f.id FROM fb_f JOIN fb_d ON fb_f.d = fb_d.id "
+      "WHERE fb_d.tag = 1");
+  const auto d_obs_full = engine.CeFeedback().Peek(d_key);
+  const auto f_obs_full = engine.CeFeedback().Peek(f_key);
+
+  std::string explain_text;
+  for (const Row& r : explain_rows) {
+    explain_text.append(r[0].AsStringView());
+    explain_text.push_back('\n');
+  }
+  EXPECT_FALSE(explain_full_rows.empty());
+  EXPECT_NE(explain_text.find("Limit est_rows=1"), std::string::npos)
+      << explain_text;
+  EXPECT_NE(explain_text.find("actual_rows=1 q_error=1.00"), std::string::npos)
+      << explain_text;
+  EXPECT_NE(explain_text.find("actual_rows=1 q_error=n/a"), std::string::npos)
+      << explain_text;
+  EXPECT_EQ(size_after_explain, 0U);
+  EXPECT_EQ(lim_rows.size(), 1U);
+  EXPECT_EQ(size_after_limit, 0U);
+  EXPECT_EQ(size_after_partial, 0U);
+  EXPECT_EQ(full_rows.size(), 25U);
+  ASSERT_TRUE(d_obs_full.has_value());
+  EXPECT_DOUBLE_EQ(d_obs_full->observed_rows, 5.0);
+  EXPECT_FALSE(f_obs_full.has_value());
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackDoesNotRecordEcDerivedJoinUnderSubsetKey) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_ecfb_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE ec_a (x INT64 NOT NULL, p INT64 NOT NULL)");
+  exec_all("CREATE TABLE ec_b (y INT64 NOT NULL)");
+  exec_all("CREATE TABLE ec_c (z INT64 NOT NULL, q INT64 NOT NULL)");
+  std::string a_vals = "INSERT INTO ec_a VALUES ";
+  std::string c_vals = "INSERT INTO ec_c VALUES ";
+  for (int i = 0; i < 20; ++i) {
+    if (i > 0) {
+      a_vals.push_back(',');
+      c_vals.push_back(',');
+    }
+    a_vals += "(" + std::to_string(i % 4) + "," + std::to_string(i) + ")";
+    c_vals += "(" + std::to_string(i % 4) + "," + std::to_string(i) + ")";
+  }
+  std::string b_vals = "INSERT INTO ec_b VALUES ";
+  for (int i = 0; i < 500; ++i) {
+    if (i > 0) b_vals.push_back(',');
+    b_vals += "(" + std::to_string(i % 4) + ")";
+  }
+  exec_all(a_vals);
+  exec_all(b_vals);
+  exec_all(c_vals);
+  exec_all("ANALYZE ec_a");
+  exec_all("ANALYZE ec_b");
+  exec_all("ANALYZE ec_c");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  engine.CeFeedback().Clear();
+  ctx = db->BeginContext();
+
+  const auto extract_est = [](const std::vector<Row>& rows) -> std::string {
+    for (const Row& r : rows) {
+      const std::string_view line = r[0].AsStringView();
+      if (line.starts_with("Estimated rows:")) {
+        return std::string(line);
+      }
+    }
+    return {};
+  };
+  const std::string subset_est_before = extract_est(exec_all(
+      "EXPLAIN SELECT ec_a.p FROM ec_a, ec_c WHERE ec_a.p + ec_c.q > 3"));
+  const auto explain_rows = exec_all(
+      "EXPLAIN SELECT ec_a.p, ec_c.q FROM ec_a JOIN ec_b ON ec_a.x = ec_b.y "
+      "JOIN ec_c ON ec_b.y = ec_c.z WHERE ec_a.p + ec_c.q > 3");
+  const auto run_rows = exec_all(
+      "SELECT ec_a.p FROM ec_a JOIN ec_b ON ec_a.x = ec_b.y "
+      "JOIN ec_c ON ec_b.y = ec_c.z WHERE ec_a.p + ec_c.q > 3");
+  const std::string subset_est_after = extract_est(exec_all(
+      "EXPLAIN SELECT ec_a.p FROM ec_a, ec_c WHERE ec_a.p + ec_c.q > 3"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("ec_a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ctx.GetTable("ec_c"));
+  const std::vector<std::string> a_rels{"ec_a"};
+  const std::vector<std::string> c_rels{"ec_c"};
+  const std::vector<std::string> ac_rels{"ec_a", "ec_c"};
+  const uint64_t a_gen =
+      feedback::MixHash64(0, std::hash<uint64_t>{}(ta->LayoutGeneration()));
+  const uint64_t c_gen =
+      feedback::MixHash64(0, std::hash<uint64_t>{}(tc->LayoutGeneration()));
+  const uint64_t ac_gen =
+      feedback::MixHash64(a_gen, std::hash<uint64_t>{}(tc->LayoutGeneration()));
+  const feedback::FeedbackKey a_key{
+      feedback::MakePlanFeedbackSignature(
+          static_cast<uint8_t>(cascades::LogicalOperator::kScan), a_rels, ""),
+      a_gen};
+  const feedback::FeedbackKey c_key{
+      feedback::MakePlanFeedbackSignature(
+          static_cast<uint8_t>(cascades::LogicalOperator::kScan), c_rels, ""),
+      c_gen};
+  const feedback::FeedbackKey ac_key{
+      feedback::MakePlanFeedbackSignature(
+          static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_rels,
+          "((ec_a.p + ec_c.q) > 3)"),
+      ac_gen};
+  const feedback::FeedbackKey ac_cross_key{
+      feedback::MakePlanFeedbackSignature(
+          static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_rels, ""),
+      ac_gen};
+  const feedback::FeedbackKey ac_eq_key{
+      feedback::MakePlanFeedbackSignature(
+          static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_rels,
+          "((ec_a.p + ec_c.q) > 3)\x1f(ec_a.x = ec_c.z)"),
+      ac_gen};
+  const auto ac_obs = engine.CeFeedback().Peek(ac_key);
+  const auto ac_cross_obs = engine.CeFeedback().Peek(ac_cross_key);
+  // Drop entries referencing ec_b (including the 3-table root); only the
+  // unfiltered base scans and the exact {ec_a, ec_c} key carrying the closed
+  // transitive equality (ec_a.x = ec_c.z) may survive — never a subset key.
+  (void)engine.CeFeedback().InvalidateTable("ec_b");
+  const auto a_obs = engine.CeFeedback().Peek(a_key);
+  const auto c_obs = engine.CeFeedback().Peek(c_key);
+  const auto ac_eq_obs = engine.CeFeedback().Peek(ac_eq_key);
+  const size_t expected_surviving = (a_obs.has_value() ? 1U : 0U) +
+                                    (c_obs.has_value() ? 1U : 0U) +
+                                    (ac_eq_obs.has_value() ? 1U : 0U);
+  const size_t remaining_after_b = engine.CeFeedback().Size();
+
+  std::string explain_text;
+  for (const Row& r : explain_rows) {
+    explain_text.append(r[0].AsStringView());
+    explain_text.push_back('\n');
+  }
+  EXPECT_TRUE(explain_text.find("ec_a.x=ec_c.z") != std::string::npos ||
+              explain_text.find("ec_c.z=ec_a.x") != std::string::npos)
+      << explain_text;
+  EXPECT_FALSE(run_rows.empty());
+  EXPECT_FALSE(ac_obs.has_value());
+  EXPECT_FALSE(ac_cross_obs.has_value());
+  ASSERT_TRUE(ac_eq_obs.has_value());
+  EXPECT_DOUBLE_EQ(ac_eq_obs->observed_rows, 98.0);
+  EXPECT_EQ(remaining_after_b, expected_surviving);
+  if (a_obs.has_value()) {
+    EXPECT_DOUBLE_EQ(a_obs->observed_rows, 20.0);
+  }
+  if (c_obs.has_value()) {
+    EXPECT_DOUBLE_EQ(c_obs->observed_rows, 20.0);
+  }
+  EXPECT_FALSE(subset_est_before.empty());
+  EXPECT_EQ(subset_est_after, subset_est_before);
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineRuntimeFactsSqlTest,
+     CeFeedbackSkipsBoundedIndexScanEvenUnderSelection) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_ixfb_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto exec_all = [&](std::string_view sql) -> std::vector<Row> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+  exec_all("CREATE TABLE ix_a (x INT64 NOT NULL, p INT64 NOT NULL)");
+  exec_all("CREATE TABLE ix_b (y INT64 NOT NULL, q INT64 NOT NULL)");
+  exec_all(
+      "INSERT INTO ix_a SELECT n, n FROM UNNEST(GENERATE_ARRAY(0, 499)) AS n");
+  exec_all(
+      "INSERT INTO ix_b SELECT MOD(n, 500), n FROM "
+      "UNNEST(GENERATE_ARRAY(0, 499)) AS n");
+  exec_all("CREATE INDEX ix_a_x ON ix_a (x)");
+  exec_all("ANALYZE ix_a");
+  exec_all("ANALYZE ix_b");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  engine.CeFeedback().Clear();
+  ctx = db->BeginContext();
+
+  const auto explain_rows = exec_all(
+      "EXPLAIN SELECT ix_a.p FROM ix_a JOIN ix_b ON ix_a.x = ix_b.y "
+      "WHERE ix_a.x = 7 AND ix_a.p > 0");
+  const auto run_rows = exec_all(
+      "SELECT ix_a.p FROM ix_a JOIN ix_b ON ix_a.x = ix_b.y "
+      "WHERE ix_a.x = 7 AND ix_a.p > 0");
+  (void)engine.CeFeedback().InvalidateTable("ix_b");
+  const size_t remaining_ix_a = engine.CeFeedback().Size();
+
+  std::string explain_text;
+  for (const Row& r : explain_rows) {
+    explain_text.append(r[0].AsStringView());
+    explain_text.push_back('\n');
+  }
+  EXPECT_NE(explain_text.find("IndexScan"), std::string::npos) << explain_text;
+  EXPECT_EQ(run_rows.size(), 1U);
+  EXPECT_EQ(remaining_ix_a, 0U);
   ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 

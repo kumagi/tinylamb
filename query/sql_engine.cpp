@@ -48,6 +48,7 @@
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -82,11 +83,15 @@
 #include "plan/full_scan_plan.hpp"
 #include "plan/group_by_plan.hpp"
 #include "plan/implementation_rules.hpp"
+#include "plan/incremental_sort_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
+#include "plan/index_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/merge_join_plan.hpp"
 #include "plan/normalize/rbo_passes.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/plan.hpp"
+#include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
 #include "plan/recursive_cte_plan.hpp"
@@ -952,6 +957,13 @@ struct SqlEngine::PrecomputedTemplateArg {
   bool bind_parsed_literals{false};
 };
 
+struct CeFeedbackNodeTarget {
+  uint64_t resource_id{0};
+  feedback::FeedbackKey key{};
+  double estimated_rows{0.0};
+  vector<string> tables;
+};
+
 class CeFeedbackObserverExecutor final : public ExecutorBase {
  public:
   CeFeedbackObserverExecutor(
@@ -959,14 +971,16 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
       feedback::FeedbackKey key, double estimated_rows,
       uint64_t expected_generation,
       std::shared_ptr<const std::atomic<bool>> cancel_signal,
-      vector<string> tables = {})
+      vector<string> tables = {},
+      vector<CeFeedbackNodeTarget> node_targets = {})
       : inner_(std::move(inner)),
         cache_(std::move(cache)),
         key_(key),
         estimated_rows_(estimated_rows),
         expected_generation_(expected_generation),
         cancel_signal_(std::move(cancel_signal)),
-        tables_(std::move(tables)) {}
+        tables_(std::move(tables)),
+        node_targets_(std::move(node_targets)) {}
 
   size_t NextBatch(DataChunk* dst, size_t max_rows) override {
     const size_t n = inner_->NextBatch(dst, max_rows);
@@ -1006,9 +1020,41 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
         inner_->GetStatus() == Status::kSuccess && !IsCanceled() &&
         Transaction::CheckThreadStatementTimeout().ok()) {
       recorded_ = true;
-      cache_->RecordIfGeneration(
-          key_, estimated_rows_, static_cast<double>(observed_rows_),
-          expected_generation_, feedback::ObservationKind::kComplete, tables_);
+      const ExecutorBase* cur = inner_.get();
+      while (const auto* w =
+                 dynamic_cast<const CeFeedbackObserverExecutor*>(cur)) {
+        cur = w->Inner();
+      }
+      const auto* pipe = dynamic_cast<const PipelineExecutor*>(cur);
+      if (pipe == nullptr || !pipe->RootExternallyRuntimeFilterPruned()) {
+        cache_->RecordIfGeneration(
+            key_, estimated_rows_, static_cast<double>(observed_rows_),
+            expected_generation_, feedback::ObservationKind::kComplete,
+            tables_);
+      }
+      if (!node_targets_.empty() && pipe != nullptr) {
+        const auto facts = pipe->CollectRuntimeFacts();
+        if (!facts.empty()) {
+          unordered_map<uint64_t, const RuntimeFacts*> by_rid;
+          by_rid.reserve(facts.size());
+          for (const RuntimeFacts& f : facts) {
+            by_rid.emplace(f.plan_resource_id, &f);
+          }
+          for (const CeFeedbackNodeTarget& t : node_targets_) {
+            const auto it = by_rid.find(t.resource_id);
+            if (it == by_rid.end()) continue;
+            const RuntimeFacts& f = *it->second;
+            if (f.kind != feedback::ObservationKind::kComplete ||
+                f.pruned_by_external_runtime_filter) {
+              continue;
+            }
+            cache_->RecordIfGeneration(
+                t.key, t.estimated_rows, static_cast<double>(f.output_rows),
+                expected_generation_, feedback::ObservationKind::kComplete,
+                t.tables);
+          }
+        }
+      }
     }
   }
 
@@ -1019,6 +1065,7 @@ class CeFeedbackObserverExecutor final : public ExecutorBase {
   uint64_t expected_generation_{0};
   std::shared_ptr<const std::atomic<bool>> cancel_signal_;
   vector<string> tables_;
+  vector<CeFeedbackNodeTarget> node_targets_;
   size_t observed_rows_{0};
   bool recorded_{false};
   bool aborted_{false};
@@ -1319,6 +1366,533 @@ optional<feedback::FeedbackKey> TryBuildReplayedCeFeedbackKey(
   return feedback::FeedbackKey{feedback::MakePlanFeedbackSignature(
                                    spec.root_op, spec.canon_rels, pred_text),
                                layout_hash};
+}
+
+struct CeFeedbackRelEntry {
+  string alias;
+  string phys;
+  uint64_t layout_generation{0};
+};
+
+// Isolated key builder for intermediate RuntimeFacts targets; kept separate
+// from TryBuildCeFeedbackKey so swapping to BuildCanonicalFeedbackKey post-G1
+// is a single-function edit.
+feedback::FeedbackKey BuildCeFeedbackKeyFromParts(
+    uint8_t op_tag, std::span<const CeFeedbackRelEntry> rels,
+    std::span<const Expr> conjuncts, vector<string>* lower_tables_out) {
+  struct CanonRel {
+    string canon;
+    string phys;
+    uint64_t gen{0};
+  };
+  vector<CanonRel> sorted;
+  sorted.reserve(rels.size());
+  for (const CeFeedbackRelEntry& r : rels) {
+    string canon =
+        IdentifierEquals(r.alias, r.phys) ? r.alias : (r.alias + "=" + r.phys);
+    sorted.push_back({std::move(canon), r.phys, r.layout_generation});
+  }
+  rg::sort(sorted, {}, &CanonRel::canon);
+  sorted.erase(std::unique(sorted.begin(), sorted.end(),
+                           [](const CanonRel& a, const CanonRel& b) {
+                             return a.canon == b.canon;
+                           }),
+               sorted.end());
+  vector<string> canon_rels;
+  canon_rels.reserve(sorted.size());
+  uint64_t layout_hash = 0;
+  if (lower_tables_out != nullptr) lower_tables_out->clear();
+  for (const CanonRel& cr : sorted) {
+    canon_rels.push_back(cr.canon);
+    layout_hash =
+        feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(cr.gen));
+    if (lower_tables_out != nullptr) {
+      string lower = AsciiToLower(cr.phys);
+      if (rg::find(*lower_tables_out, lower) == lower_tables_out->end()) {
+        lower_tables_out->push_back(std::move(lower));
+      }
+    }
+  }
+  vector<string> parts;
+  parts.reserve(conjuncts.size());
+  for (const Expr& c : conjuncts) {
+    if (c) parts.push_back(c->ToString());
+  }
+  rg::sort(parts);
+  parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
+  string pred_text;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) pred_text.push_back('\x1f');
+    pred_text += parts[i];
+  }
+  return feedback::FeedbackKey{
+      feedback::MakePlanFeedbackSignature(op_tag, canon_rels, pred_text),
+      layout_hash};
+}
+
+vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
+    const Plan& plan, const QueryData& query, TxnCtx& ctx,
+    const OptimizerOptions& opt_options,
+    const unordered_map<string, Plan>& inherited_shared_ctes,
+    feedback::FeedbackKey root_key,
+    const vector<Expr>* pre_rewritten_where = nullptr) {
+  if (!plan || query.from_.size() <= 1 || !query.samples_.empty() ||
+      !query.outer_joins_.empty() || query.join_tree_ != nullptr ||
+      !query.derived_plans_.empty() || !query.lifted_ctes_.recursive.empty()) {
+    return {};
+  }
+  vector<CeFeedbackRelEntry> rels;
+  rels.reserve(query.from_.size());
+  vector<Schema> rel_schemas;
+  rel_schemas.reserve(query.from_.size());
+  Schema in_sc;
+  for (const string& rel : query.from_) {
+    const auto ait = query.aliases_.find(rel);
+    const string& phys = ait != query.aliases_.end() ? ait->second : rel;
+    if (inherited_shared_ctes.contains(phys) ||
+        inherited_shared_ctes.contains(rel)) {
+      return {};
+    }
+    if (rg::any_of(rels, [&](const CeFeedbackRelEntry& e) {
+          return IdentifierEquals(e.alias, rel);
+        })) {
+      return {};
+    }
+    auto tbl_or = ctx.GetTable(phys);
+    if (!tbl_or.HasValue() || !tbl_or.Value()) {
+      return {};
+    }
+    const Table& tbl = *tbl_or.Value();
+    rels.push_back(
+        {rel, string(tbl.GetSchema().Name()), tbl.LayoutGeneration()});
+    rel_schemas.push_back(tbl.GetSchema());
+    in_sc = in_sc + rd::QualifySchema(tbl.GetSchema(), rel);
+  }
+  auto has_disallowed_expr = [](const Expr& e) {
+    if (!e) return false;
+    if (rd::ContainsQuery(e) || rd::ContainsAggregate(e) ||
+        ContainsVolatileCall(e)) {
+      return true;
+    }
+    return sr::AnyExpressionNode(e, [](const Expr& n) {
+      if (n != nullptr && n->Type() == TT::kWindowFunctionExp) return true;
+      const auto* ps = dynamic_cast<const ParameterSlot*>(n.get());
+      return ps != nullptr && ps->UsesPreparedValues();
+    });
+  };
+  auto rewrite_conjuncts = [&](const Expr& raw) -> optional<vector<Expr>> {
+    if (!raw) return vector<Expr>{};
+    if (has_disallowed_expr(raw)) return nullopt;
+    const ScopedActiveRewriteSchema schema_guard(&in_sc);
+    const auto rewrite_once = [&](const Expr& e) -> StatusOr<Expr> {
+      ExpressionRewriter rw(ContainsNotOfOrderedDoubleComparison(e, in_sc)
+                                ? NotComparisonFreeRules()
+                                : opt_options.expression_rules);
+      rw.set_schema(&in_sc);
+      return rw.TryRewrite(e, RewriteContext::kPredicate);
+    };
+    auto rw1 = rewrite_once(raw);
+    if (!rw1.HasValue() || !rw1.Value()) return nullopt;
+    auto rw2 = rewrite_once(rw1.Value());
+    if (!rw2.HasValue() || !rw2.Value()) return nullopt;
+    const Expr rewritten = RewriteTypedArithmetic(rw2.Value(), in_sc);
+    if (!rewritten) return nullopt;
+    vector<Expr> out;
+    for (const Expr& c : SplitConjuncts(rewritten)) {
+      if (!c) continue;
+      if (c->Type() == TT::kConstantValue && !ContainsParameterSlot(c) &&
+          !c->AsConstantValue().GetValue().IsNull() &&
+          c->AsConstantValue().GetValue().Truthy()) {
+        continue;
+      }
+      out.push_back(c);
+    }
+    return out;
+  };
+  auto map_col_rel = [&](const CN& col) -> optional<size_t> {
+    if (!col.schema.empty()) {
+      optional<size_t> found;
+      for (size_t i = 0; i < rels.size(); ++i) {
+        if (IdentifierEquals(rels[i].alias, col.schema)) {
+          if (found.has_value()) return nullopt;
+          found = i;
+        }
+      }
+      return found;
+    }
+    optional<size_t> found;
+    for (size_t i = 0; i < rel_schemas.size(); ++i) {
+      if (rel_schemas[i].Offset(col) >= 0) {
+        if (found.has_value()) return nullopt;
+        found = i;
+      }
+    }
+    return found;
+  };
+  struct ExpectedConj {
+    Expr expr;
+    string text;
+    vector<size_t> rel_ids;
+  };
+  // Sound strictly because the entry guard (ce_feedback_eligible,
+  // outer_joins_.empty(), join_tree_ == nullptr) and the JoinKind::kInner
+  // check exclude outer-join null-supplying sides; Schema::operator+ above
+  // relies on the same guard so NOT NULL bits cannot be invalidated by padding.
+  auto is_tautological_not_null = [&](const Expr& c) -> bool {
+    const auto* u = dynamic_cast<const UnaryExpression*>(c.get());
+    if (u == nullptr || u->Op() != UnaryOperation::kIsNotNull || !u->Child() ||
+        u->Child()->Type() != TT::kColumnValue) {
+      return false;
+    }
+    const CN& cn = AsCol(u->Child());
+    const auto rid = map_col_rel(cn);
+    if (!rid.has_value()) return false;
+    const int off = rel_schemas[*rid].Offset(CN("", cn.name));
+    return off >= 0 &&
+           rel_schemas[*rid].GetColumn(static_cast<size_t>(off)).IsNotNull();
+  };
+  vector<ExpectedConj> expected_conjs;
+  unordered_set<string> expected_all;
+  if (query.where_) {
+    optional<vector<Expr>> owned_conjs;
+    const vector<Expr>* conjs = pre_rewritten_where;
+    if (conjs == nullptr) {
+      owned_conjs = rewrite_conjuncts(query.where_);
+      if (!owned_conjs.has_value()) return {};
+      conjs = &*owned_conjs;
+    }
+    for (const Expr& c : *conjs) {
+      if (!c || is_tautological_not_null(c)) continue;
+      const auto touched = c->TouchedColumns();
+      if (touched.empty()) return {};
+      vector<size_t> rids;
+      for (const CN& cn : touched) {
+        const auto rid = map_col_rel(cn);
+        if (!rid.has_value()) return {};
+        rids.push_back(*rid);
+      }
+      rg::sort(rids);
+      rids.erase(std::unique(rids.begin(), rids.end()), rids.end());
+      string txt = c->ToString();
+      expected_all.insert(txt);
+      expected_conjs.push_back({c, std::move(txt), std::move(rids)});
+    }
+  }
+  auto is_subset = [](const vector<size_t>& sub, const vector<size_t>& sup) {
+    return std::includes(sup.begin(), sup.end(), sub.begin(), sub.end());
+  };
+  auto expected_for = [&](const vector<size_t>& rids, vector<Expr>* exprs_out) {
+    unordered_set<string> texts;
+    if (exprs_out != nullptr) exprs_out->clear();
+    for (const ExpectedConj& ec : expected_conjs) {
+      if (is_subset(ec.rel_ids, rids)) {
+        if (texts.insert(ec.text).second && exprs_out != nullptr) {
+          exprs_out->push_back(ec.expr);
+        }
+      }
+    }
+    return texts;
+  };
+  auto requalify_single = [&](const Expr& e, size_t rel_id) -> Expr {
+    if (!e) return e;
+    const string& alias = rels[rel_id].alias;
+    const string& phys = rels[rel_id].phys;
+    return sr::MapExpression(
+        e, [](const Expr&) { return true; },
+        [&](const Expr& node) -> Expr {
+          if (node && node->Type() == TT::kColumnValue) {
+            const CN& cn = AsCol(node);
+            if (cn.schema.empty() || IdentifierEquals(cn.schema, phys)) {
+              return ColumnValueExp(CN(alias, cn.name));
+            }
+          }
+          return node;
+        });
+  };
+  auto add_expr_preds = [&](const Expr& e, optional<size_t> single_rel,
+                            unordered_set<string>* applied) -> bool {
+    if (!e) return true;
+    const Expr norm = single_rel ? requalify_single(e, *single_rel) : e;
+    for (const Expr& piece : SplitConjuncts(norm)) {
+      if (!piece) continue;
+      if (has_disallowed_expr(piece)) return false;
+      if (is_tautological_not_null(piece)) continue;
+      if (piece->Type() == TT::kConstantValue &&
+          !ContainsParameterSlot(piece) &&
+          !piece->AsConstantValue().GetValue().IsNull() &&
+          piece->AsConstantValue().GetValue().Truthy()) {
+        continue;
+      }
+      string raw_txt = piece->ToString();
+      if (expected_all.contains(raw_txt)) {
+        applied->insert(std::move(raw_txt));
+        continue;
+      }
+      auto conjs = rewrite_conjuncts(piece);
+      if (!conjs.has_value()) return false;
+      for (const Expr& c : *conjs) {
+        if (is_tautological_not_null(c)) continue;
+        applied->insert(c->ToString());
+      }
+    }
+    return true;
+  };
+  auto resolve_scan_rel = [&](const PlanBase& p,
+                              optional<size_t> active_rel) -> optional<size_t> {
+    if (active_rel.has_value()) return active_rel;
+    const string_view sname = p.ScanSource() != nullptr
+                                  ? p.ScanSource()->GetSchema().Name()
+                                  : p.GetSchema().Name();
+    if (sname.empty()) return nullopt;
+    optional<size_t> found;
+    for (size_t i = 0; i < rels.size(); ++i) {
+      if (IdentifierEquals(rels[i].alias, sname) ||
+          IdentifierEquals(rels[i].phys, sname)) {
+        if (found.has_value()) return nullopt;
+        found = i;
+      }
+    }
+    return found;
+  };
+  auto node_est_rows = [](const PlanBase& p) -> double {
+    const auto& est = p.ExplainInfo().estimated_rows;
+    if (est.has_value() && std::isfinite(*est) && *est >= 0.0) return *est;
+    return static_cast<double>(p.EmitRowCount());
+  };
+  struct SubtreeInfo {
+    bool eligible{false};
+    vector<size_t> rel_ids;
+    unordered_set<string> applied;
+  };
+  vector<CeFeedbackNodeTarget> targets;
+  unordered_set<feedback::FeedbackKey, feedback::FeedbackKeyHash> seen_keys;
+  seen_keys.insert(root_key);
+  auto maybe_emit = [&](const PlanBase& p, const SubtreeInfo& info) {
+    if (!info.eligible || info.rel_ids.empty()) {
+      return;
+    }
+    vector<Expr> exp_exprs;
+    const auto exp_texts = expected_for(info.rel_ids, &exp_exprs);
+    if (info.applied != exp_texts) return;
+    vector<CeFeedbackRelEntry> sub_rels;
+    sub_rels.reserve(info.rel_ids.size());
+    for (size_t idx : info.rel_ids) sub_rels.push_back(rels[idx]);
+    const uint8_t op_tag = static_cast<uint8_t>(
+        sub_rels.size() == 1 ? cascades::LogicalOperator::kScan
+                             : cascades::LogicalOperator::kJoin);
+    vector<string> lower_tbls;
+    const feedback::FeedbackKey key =
+        BuildCeFeedbackKeyFromParts(op_tag, sub_rels, exp_exprs, &lower_tbls);
+    if (seen_keys.insert(key).second) {
+      targets.push_back(CeFeedbackNodeTarget{
+          .resource_id = p.ResourceId(),
+          .key = key,
+          .estimated_rows = node_est_rows(p),
+          .tables = std::move(lower_tbls),
+      });
+    }
+  };
+  auto visit = [&](auto&& self, const PlanBase* p,
+                   optional<size_t> active_rel) -> SubtreeInfo {
+    if (p == nullptr) return {};
+    switch (p->NodeKind()) {
+      case PlanKind::kRelationRename: {
+        const auto& rn = static_cast<const RelationRenamePlan&>(*p);
+        optional<size_t> next_rel = active_rel;
+        for (size_t i = 0; i < rels.size(); ++i) {
+          if (IdentifierEquals(rels[i].alias, rn.RelationName())) {
+            next_rel = i;
+            break;
+          }
+        }
+        SubtreeInfo sub = self(self, rn.GetSource().get(), next_rel);
+        maybe_emit(*p, sub);
+        return sub;
+      }
+      case PlanKind::kProjection: {
+        const auto& pr = static_cast<const ProjectionPlan&>(*p);
+        SubtreeInfo sub = self(self, pr.GetSource().get(), active_rel);
+        maybe_emit(*p, sub);
+        return sub;
+      }
+      case PlanKind::kFullScan: {
+        const auto& fs = static_cast<const FullScanPlan&>(*p);
+        const auto rid = resolve_scan_rel(*p, active_rel);
+        if (!rid.has_value() ||
+            fs.MaxRows() != std::numeric_limits<size_t>::max()) {
+          return {};
+        }
+        SubtreeInfo info;
+        info.eligible = true;
+        info.rel_ids = {*rid};
+        for (const IntegerPeekCompare& pc : fs.PeekCompares()) {
+          if (pc.column >= rel_schemas[*rid].ColumnCount()) return {};
+          const Column& col = rel_schemas[*rid].GetColumn(pc.column);
+          if (col.IsUnsigned() || col.Type() != VT::kInt64) return {};
+          const Expr peek_expr = BinaryExpressionExp(
+              ColumnValueExp(CN(rels[*rid].alias, col.Name().name)), pc.op,
+              ConstantValueExp(Value(pc.constant)));
+          if (!add_expr_preds(peek_expr, *rid, &info.applied)) return {};
+        }
+        if (fs.PeekCompares().empty()) {
+          maybe_emit(*p, info);
+        }
+        return info;
+      }
+      case PlanKind::kIndexScan:
+      case PlanKind::kIndexOnlyScan: {
+        const auto rid = resolve_scan_rel(*p, active_rel);
+        if (!rid.has_value()) return {};
+        const bool is_idx = p->NodeKind() == PlanKind::kIndexScan;
+        const bool has_bounds =
+            is_idx
+                ? (!static_cast<const IndexScanPlan&>(*p).BeginKey().empty() ||
+                   !static_cast<const IndexScanPlan&>(*p).EndKey().empty() ||
+                   !static_cast<const IndexScanPlan&>(*p).PointRanges().empty())
+                : (!static_cast<const IndexOnlyScanPlan&>(*p)
+                        .BeginKey()
+                        .empty() ||
+                   !static_cast<const IndexOnlyScanPlan&>(*p).EndKey().empty());
+        // Seek bounds may carry EC-derived predicates absent from
+        // ScanPredicate(); stay monotonically ineligible when bounded.
+        if (has_bounds) return {};
+        SubtreeInfo info;
+        info.eligible = true;
+        info.rel_ids = {*rid};
+        const Expr& scan_pred =
+            is_idx ? static_cast<const IndexScanPlan&>(*p).ScanPredicate()
+                   : static_cast<const IndexOnlyScanPlan&>(*p).ScanPredicate();
+        if (!add_expr_preds(scan_pred, *rid, &info.applied)) return {};
+        maybe_emit(*p, info);
+        return info;
+      }
+      case PlanKind::kSelection: {
+        const auto& sp = static_cast<const SelectionPlan&>(*p);
+        SubtreeInfo sub = self(self, sp.Src().get(), active_rel);
+        if (!sub.eligible) return {};
+        const optional<size_t> single =
+            sub.rel_ids.size() == 1 ? optional<size_t>(sub.rel_ids.front())
+                                    : nullopt;
+        if (!add_expr_preds(sp.Predicate(), single, &sub.applied)) {
+          return {};
+        }
+        maybe_emit(*p, sub);
+        return sub;
+      }
+      case PlanKind::kProduct:
+      case PlanKind::kMergeJoin: {
+        const bool is_prod = p->NodeKind() == PlanKind::kProduct;
+        const PlanBase* lp =
+            is_prod ? static_cast<const ProductPlan&>(*p).Left().get()
+                    : static_cast<const MergeJoinPlan&>(*p).Left().get();
+        const PlanBase* rp =
+            is_prod ? static_cast<const ProductPlan&>(*p).Right().get()
+                    : static_cast<const MergeJoinPlan&>(*p).Right().get();
+        if (lp == nullptr || rp == nullptr) {
+          if (lp != nullptr) (void)self(self, lp, nullopt);
+          if (rp != nullptr) (void)self(self, rp, nullopt);
+          return {};
+        }
+        SubtreeInfo left = self(self, lp, nullopt);
+        SubtreeInfo right = self(self, rp, nullopt);
+        const JoinKind jk = is_prod
+                                ? static_cast<const ProductPlan&>(*p).Kind()
+                                : static_cast<const MergeJoinPlan&>(*p).Kind();
+        if (jk != JoinKind::kInner || !left.eligible || !right.eligible) {
+          return {};
+        }
+        SubtreeInfo joined;
+        joined.rel_ids.reserve(left.rel_ids.size() + right.rel_ids.size());
+        std::merge(left.rel_ids.begin(), left.rel_ids.end(),
+                   right.rel_ids.begin(), right.rel_ids.end(),
+                   std::back_inserter(joined.rel_ids));
+        if (std::adjacent_find(joined.rel_ids.begin(), joined.rel_ids.end()) !=
+            joined.rel_ids.end()) {
+          return {};
+        }
+        joined.eligible = true;
+        joined.applied = std::move(left.applied);
+        joined.applied.insert(right.applied.begin(), right.applied.end());
+        const auto& lkeys =
+            is_prod ? static_cast<const ProductPlan&>(*p).LeftKeys()
+                    : static_cast<const MergeJoinPlan&>(*p).LeftKeys();
+        const auto& rkeys =
+            is_prod ? static_cast<const ProductPlan&>(*p).RightKeys()
+                    : static_cast<const MergeJoinPlan&>(*p).RightKeys();
+        const auto* null_safe =
+            is_prod ? &static_cast<const ProductPlan&>(*p).KeyNullSafe()
+                    : nullptr;
+        const auto exp_texts = expected_for(joined.rel_ids, nullptr);
+        auto add_eq_if_expected = [&](const CN& a, const CN& b) {
+          const Expr eq = BinaryExpressionExp(
+              ColumnValueExp(a), BinaryOperation::kEquals, ColumnValueExp(b));
+          string raw_txt = eq->ToString();
+          if (exp_texts.contains(raw_txt)) {
+            joined.applied.insert(std::move(raw_txt));
+            return true;
+          }
+          auto conjs = rewrite_conjuncts(eq);
+          if (!conjs.has_value() || conjs->size() != 1) return false;
+          string txt = conjs->front()->ToString();
+          if (exp_texts.contains(txt)) {
+            joined.applied.insert(std::move(txt));
+            return true;
+          }
+          return false;
+        };
+        for (size_t ki = 0; ki < lkeys.size() && ki < rkeys.size(); ++ki) {
+          if (null_safe != nullptr && ki < null_safe->size() &&
+              (*null_safe)[ki]) {
+            return {};
+          }
+          if (!add_eq_if_expected(lkeys[ki], rkeys[ki]) &&
+              !add_eq_if_expected(rkeys[ki], lkeys[ki])) {
+            return {};
+          }
+        }
+        const Expr residual =
+            is_prod ? static_cast<const ProductPlan&>(*p).ResidualNote()
+                    : static_cast<const MergeJoinPlan&>(*p).Residual();
+        if (residual && !add_expr_preds(residual, nullopt, &joined.applied)) {
+          return {};
+        }
+        maybe_emit(*p, joined);
+        return joined;
+      }
+      case PlanKind::kEmpty:
+        return {};
+      case PlanKind::kLimit:
+        (void)self(self, static_cast<const LimitPlan&>(*p).Src().get(),
+                   nullopt);
+        return {};
+      case PlanKind::kSort:
+        (void)self(self, static_cast<const SortPlan&>(*p).Child().get(),
+                   nullopt);
+        return {};
+      case PlanKind::kIncrementalSort:
+        (void)self(self,
+                   static_cast<const IncrementalSortPlan&>(*p).Child().get(),
+                   nullopt);
+        return {};
+      case PlanKind::kTopN:
+        (void)self(self, static_cast<const TopNPlan&>(*p).Child().get(),
+                   nullopt);
+        return {};
+      case PlanKind::kSetOperation:
+        for (const Plan& ch :
+             static_cast<const SetOperationPlan&>(*p).Children()) {
+          (void)self(self, ch.get(), nullopt);
+        }
+        return {};
+      default:
+        for (const PlanBase* ch : p->PlanChildren()) {
+          (void)self(self, ch, nullopt);
+        }
+        return {};
+    }
+  };
+  (void)visit(visit, plan.get(), nullopt);
+  return targets;
 }
 }  // namespace
 
@@ -3182,7 +3756,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     bool capture_explain = false, SubqFn subquery_executor = {},
     const vector<Expr>& distinct_on = {}, bool wrap_as_struct = false,
     const vector<string>& as_struct_names = {}, Plan* output = nullptr,
-    optional<HighQuery>* prepared = nullptr) {
+    optional<HighQuery>* prepared = nullptr,
+    bool collect_runtime_facts = false) {
   if (rg::any_of(order_expressions, [](const Expr& expr) { return !expr; }) ||
       rg::any_of(sort_keys, [](const auto& key) { return !key.expression; })) {
     return StatusError(SC::kInvalidArgument,
@@ -3201,6 +3776,7 @@ StatusOr<Executor> LowerSelectPlanExecutor(
   auto opts = MakePipeOpts(POpts::kAutoDop, capture_explain,
                            std::move(subquery_executor), MakeGroupedBinder(),
                            keep_plan_explain_text);
+  opts.collect_runtime_facts = collect_runtime_facts;
   if (!distinct_on.empty()) {
     if (need_sort && !sort_keys.empty()) {
       vector<SortKey> skeys;
@@ -12909,6 +13485,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                !s.sample.has_value() && !s.vector_search.has_value() &&
                !IsOuterJoinType(s.join_type);
       });
+  vector<CeFeedbackNodeTarget> intermediate_ce_targets;
   if (ce_feedback_eligible) {
     optional<CompiledPlan::SelectShape::CeFeedbackSpec> local_spec;
     vector<string> fb_phys_tables;
@@ -12928,6 +13505,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       if (local_spec.has_value() && !plan_cache_fingerprint_.empty()) {
         local_spec->estimated_rows = est_rows;
         pending_ce_feedback_spec = std::move(local_spec);
+      }
+      if (query.from_.size() > 1) {
+        const vector<Expr>* pre_where =
+            pending_ce_feedback_spec.has_value()
+                ? &pending_ce_feedback_spec->conjuncts
+                : (local_spec.has_value() ? &local_spec->conjuncts : nullptr);
+        intermediate_ce_targets = CollectIntermediateCeFeedbackTargets(
+            plan, query, ctx, opt_options, inherited_shared_ctes_, *key,
+            pre_where);
       }
       pending_ce_feedback = LocalPendingCeFeedback{
           .key = *key,
@@ -12975,7 +13561,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           /*keep_plan_explain_text=*/false, capture_pipeline_explain_,
           MakeSubqueryExecutor(), distinct_on_exprs, wrap_as_struct,
           result_column_names_, derived_plan_out,
-          can_cache_select_plan ? &prepared_select : nullptr));
+          can_cache_select_plan ? &prepared_select : nullptr,
+          /*collect_runtime_facts=*/!intermediate_ce_targets.empty()));
   if (wrap_as_struct) {
     result_column_names_ = {""};
     result_column_types_ = {VT::kStruct};
@@ -13021,7 +13608,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     executor = make_shared<CeFeedbackObserverExecutor>(
         std::move(executor), ce_feedback_, pending_ce_feedback->key,
         pending_ce_feedback->estimated_rows, pending_ce_feedback->generation,
-        ctx.txn_.CancelSignal(), std::move(pending_ce_feedback->tables));
+        ctx.txn_.CancelSignal(), std::move(pending_ce_feedback->tables),
+        std::move(intermediate_ce_targets));
   }
   const bool explain_root_rows_exact =
       !(needs_distinct && !plan->EnforcesDistinct()) &&

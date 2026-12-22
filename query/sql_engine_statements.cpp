@@ -56,6 +56,7 @@
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "plan/window_plan.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_ast_visitor_internal.hpp"
@@ -632,6 +633,7 @@ bool ExpandStructInsertValue(const Value& single, size_t width,
 }
 struct PlanNodeExplain {
   size_t depth{0};
+  uint64_t resource_id{0};
   Str label;
   size_t est_rows{0};
   optional<double> local_cost;
@@ -858,6 +860,7 @@ vector<PlanNodeExplain> SnapshotPlanNodes(const PlanBase* root,
     const PlanKind kind = p.NodeKind();
     PlanNodeExplain entry;
     entry.depth = f.depth;
+    entry.resource_id = p.ResourceId();
     entry.label = Str(PlanNodeExplainLabel(p));
     entry.est_rows = ExplainEstimatedRows(p);
     entry.local_cost = pi.local_cost;
@@ -890,7 +893,8 @@ vector<PlanNodeExplain> SnapshotPlanNodes(const PlanBase* root,
     entry.row_preserving_unary =
         kind == PlanKind::kProjection || kind == PlanKind::kRelationRename ||
         kind == PlanKind::kSort || kind == PlanKind::kIncrementalSort ||
-        kind == PlanKind::kWindow;
+        (kind == PlanKind::kWindow &&
+         !static_cast<const WindowPlan&>(p).RankingLimit().has_value());
     entry.shares_root_rows = f.shares_root;
     entry.truncation_reason = pi.truncation_reason;
     entry.fallback_reason = pi.fallback_reason;
@@ -983,7 +987,8 @@ class PlannedExplainExecutor final : public ExecutorBase {
     // that truncate before "Rule:" keep counting only the main plan tree.
     if (!nodes_.empty()) {
       out << "\n" << pad << "Plan nodes:";
-      for (const PlanNodeExplain& n : nodes_) {
+      for (size_t ni = 0; ni < nodes_.size(); ++ni) {
+        const PlanNodeExplain& n = nodes_[ni];
         out << "\n"
             << pad << "  " << Str(n.depth * 2, ' ') << n.label
             << " est_rows=" << n.est_rows;
@@ -1013,9 +1018,10 @@ class PlannedExplainExecutor final : public ExecutorBase {
           out << ']';
         }
         if (observed_root_rows_.has_value()) {
-          if (n.shares_root_rows) {
-            out << " actual_rows=" << *observed_root_rows_ << " q_error="
-                << FormatQError(n.est_rows, *observed_root_rows_);
+          if (const auto obs = ObservedNode(ni); obs.has_value()) {
+            out << " actual_rows=" << obs->rows << " q_error="
+                << (obs->exact_for_q_error ? FormatQError(n.est_rows, obs->rows)
+                                           : Str("n/a"));
           } else {
             out << " actual_rows=n/a q_error=n/a";
           }
@@ -1040,8 +1046,89 @@ class PlannedExplainExecutor final : public ExecutorBase {
     return search_incomplete_;
   }
   [[nodiscard]] bool RootRowsExact() const noexcept { return root_rows_exact_; }
+  struct ObservedNodeRows {
+    uint64_t rows{0};
+    bool exact_for_q_error{false};
+  };
   void SetObservedRootRows(uint64_t rows) const noexcept {
     observed_root_rows_ = rows;
+  }
+  void SetObservedNodeFacts(std::span<const RuntimeFacts> facts) const {
+    observed_node_rows_.assign(nodes_.size(), nullopt);
+    if (!facts.empty()) {
+      std::unordered_map<uint64_t, const RuntimeFacts*> by_rid;
+      by_rid.reserve(facts.size());
+      for (const RuntimeFacts& f : facts) {
+        by_rid.emplace(f.plan_resource_id, &f);
+      }
+      for (size_t i = 0; i < nodes_.size(); ++i) {
+        if (const auto it = by_rid.find(nodes_[i].resource_id);
+            it != by_rid.end()) {
+          const RuntimeFacts& f = *it->second;
+          observed_node_rows_[i] = ObservedNodeRows{
+              .rows = f.output_rows,
+              .exact_for_q_error =
+                  f.kind == feedback::ObservationKind::kComplete &&
+                  !f.pruned_by_external_runtime_filter,
+          };
+        }
+      }
+    }
+    if (observed_root_rows_.has_value()) {
+      for (size_t i = 0; i < nodes_.size(); ++i) {
+        if (nodes_[i].shares_root_rows) {
+          observed_node_rows_[i] = ObservedNodeRows{
+              .rows = *observed_root_rows_,
+              .exact_for_q_error = true,
+          };
+        }
+      }
+    }
+    auto unique_child = [&](size_t i) -> optional<size_t> {
+      const size_t next = i + 1;
+      if (next >= nodes_.size() || nodes_[next].depth != nodes_[i].depth + 1) {
+        return nullopt;
+      }
+      for (size_t j = next + 1; j < nodes_.size(); ++j) {
+        if (nodes_[j].depth <= nodes_[i].depth) break;
+        if (nodes_[j].depth == nodes_[i].depth + 1) return nullopt;
+      }
+      return next;
+    };
+    for (size_t i = nodes_.size(); i > 0; --i) {
+      const size_t idx = i - 1;
+      if (!observed_node_rows_[idx].has_value() &&
+          nodes_[idx].row_preserving_unary) {
+        if (const auto child = unique_child(idx);
+            child.has_value() && observed_node_rows_[*child].has_value()) {
+          observed_node_rows_[idx] = observed_node_rows_[*child];
+        }
+      }
+    }
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+      if (observed_node_rows_[i].has_value() &&
+          nodes_[i].row_preserving_unary) {
+        if (const auto child = unique_child(i);
+            child.has_value() && !observed_node_rows_[*child].has_value()) {
+          observed_node_rows_[*child] = observed_node_rows_[i];
+        }
+      }
+    }
+  }
+  [[nodiscard]] optional<ObservedNodeRows> ObservedNode(
+      size_t index) const noexcept {
+    if (index < observed_node_rows_.size() &&
+        observed_node_rows_[index].has_value()) {
+      return observed_node_rows_[index];
+    }
+    if (observed_root_rows_.has_value() && index < nodes_.size() &&
+        nodes_[index].shares_root_rows) {
+      return ObservedNodeRows{
+          .rows = *observed_root_rows_,
+          .exact_for_q_error = true,
+      };
+    }
+    return nullopt;
   }
 
  private:
@@ -1051,6 +1138,7 @@ class PlannedExplainExecutor final : public ExecutorBase {
   bool search_incomplete_{false};
   bool root_rows_exact_{true};
   mutable optional<uint64_t> observed_root_rows_;
+  mutable vector<optional<ObservedNodeRows>> observed_node_rows_;
   Executor inner_;
 };
 const PlannedExplainExecutor* FindPlannedExplain(const ExecutorBase* exec) {
@@ -4816,12 +4904,15 @@ ExecOr SqlEngine::ExecuteExplain(
   }
   const PlannedExplainExecutor* planned_explain =
       FindPlannedExplain(prepared.Value().get());
-  if (explain.analyze && planned_explain != nullptr) {
-    planned_explain->SetObservedRootRows(rows);
-  }
-  const auto* pipe = (explain.pipeline || explain.ir)
+  const auto* pipe = (explain.analyze || explain.pipeline || explain.ir)
                          ? UnwrapPipeline(prepared.Value().get())
                          : nullptr;
+  if (explain.analyze && planned_explain != nullptr) {
+    planned_explain->SetObservedRootRows(rows);
+    if (pipe != nullptr) {
+      planned_explain->SetObservedNodeFacts(pipe->CollectRuntimeFacts());
+    }
+  }
   const Str ir_text =
       (explain.ir && pipe != nullptr) ? pipe->ExplainIr() : Str{};
   std::ostringstream out;
@@ -4989,8 +5080,9 @@ ExecOr SqlEngine::ExecuteExplain(
       for (size_t ni = 0; ni < pe->Nodes().size(); ++ni) {
         const PlanNodeExplain& n = pe->Nodes()[ni];
         if (ni > 0) js << ',';
-        js << "{\"depth\":" << n.depth << ",\"operator\":\""
-           << json_escape(n.label) << "\",\"est_rows\":" << n.est_rows;
+        js << "{\"depth\":" << n.depth << ",\"resource_id\":" << n.resource_id
+           << ",\"operator\":\"" << json_escape(n.label)
+           << "\",\"est_rows\":" << n.est_rows;
         if (n.local_cost.has_value() && std::isfinite(*n.local_cost)) {
           js << ",\"local_cost\":" << *n.local_cost;
         }
@@ -5014,9 +5106,14 @@ ExecOr SqlEngine::ExecuteExplain(
           js << ']';
         }
         if (explain.analyze) {
-          if (n.shares_root_rows) {
-            js << ",\"actual_rows\":" << rows << ",\"q_error\":\""
-               << json_escape(FormatQError(n.est_rows, rows)) << "\"";
+          if (const auto obs = pe->ObservedNode(ni); obs.has_value()) {
+            js << ",\"actual_rows\":" << obs->rows;
+            if (obs->exact_for_q_error) {
+              js << ",\"q_error\":\""
+                 << json_escape(FormatQError(n.est_rows, obs->rows)) << "\"";
+            } else {
+              js << ",\"q_error\":null";
+            }
           } else {
             js << ",\"actual_rows\":null,\"q_error\":null";
           }

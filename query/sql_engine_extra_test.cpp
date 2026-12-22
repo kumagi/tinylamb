@@ -4840,20 +4840,50 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 
   // 5. Post-DML INSERT invalidates corr_a (and joins referencing corr_a)
-  // while preserving unrelated corr_stale's cached feedback entry.
+  // while preserving unrelated corr_stale's and untouched corr_b build-side
+  // cached feedback entries.
   auto ctx_dml = database_->BeginContext();
   RunSql(engine_.get(), &ctx_dml,
          "INSERT INTO corr_a VALUES (999999, 7, 7, 1.0)");
   ASSERT_EQ(ctx_dml.PreCommit(), Status::kSuccess);
-  EXPECT_EQ(engine_->CeFeedback().Size(), 1U);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 3U);
 
   auto ctx_post = database_->BeginReadOnlyContext();
   const uint64_t hits_post_before = engine_->CeFeedback().HitCount();
   const ExplainMetrics scan_post = explain_json(&ctx_post, scan_hit_sql);
-  const ExplainMetrics join_post = explain_json(&ctx_post, join_alias_sql);
-  ASSERT_EQ(ctx_post.PreCommit(), Status::kSuccess);
   EXPECT_EQ(engine_->CeFeedback().HitCount(), hits_post_before);
   EXPECT_EQ(scan_post.est_rows, scan_hit_before.est_rows);
+  (void)explain_json(&ctx_post, "SELECT id FROM corr_stale");
+  const uint64_t hits_after_stale = engine_->CeFeedback().HitCount();
+  EXPECT_GT(hits_after_stale, hits_post_before);
+  // Verify the two surviving corr_b build-side entries (from whichever two of
+  // the three joins above chose corr_b as build side) are genuine 100-row scan
+  // observations; IS NOT NULL is present because corr_b.id is nullable.
+  const std::vector<std::string> corr_b_probes = {
+      "SELECT y.id FROM corr_b y "
+      "WHERE y.a = 7 AND y.b = 7 AND y.id IS NOT NULL",
+      "SELECT corr_b.id FROM corr_b "
+      "WHERE corr_b.a = 9 AND corr_b.b = 9 AND corr_b.id IS NOT NULL",
+      "SELECT y.id FROM corr_b y WHERE y.b = 8 AND y.id IS NOT NULL",
+  };
+  size_t corr_b_hits = 0;
+  for (const std::string& b_sql : corr_b_probes) {
+    const uint64_t before_b = engine_->CeFeedback().HitCount();
+    const ExplainMetrics b_post = explain_json(&ctx_post, b_sql);
+    if (engine_->CeFeedback().HitCount() > before_b) {
+      ++corr_b_hits;
+      EXPECT_EQ(b_post.est_rows, 100U) << b_sql;
+    }
+  }
+  EXPECT_EQ(corr_b_hits, 2U);
+  // Drop corr_b's surviving build-side entries before checking join_alias_sql
+  // so a hit on corr_b's child group is not confused with the invalidated join.
+  EXPECT_TRUE(engine_->CeFeedback().InvalidateTable("corr_b"));
+  EXPECT_EQ(engine_->CeFeedback().Size(), 1U);
+  const uint64_t hits_before_join = engine_->CeFeedback().HitCount();
+  const ExplainMetrics join_post = explain_json(&ctx_post, join_alias_sql);
+  ASSERT_EQ(ctx_post.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(engine_->CeFeedback().HitCount(), hits_before_join);
   EXPECT_EQ(join_post.est_rows, join_alias_before.est_rows);
 }
 
