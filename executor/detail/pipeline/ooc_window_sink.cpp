@@ -1720,8 +1720,9 @@ class StreamingWindowAggState {
         return Value(static_cast<int64_t>(s_.uint_sum)).WithUnsigned();
       }
       if (s_.any_double) {
-        return Value(s_.double_sum.RoundWith(
-            s_.sum_is_uint64 ? static_cast<double>(s_.uint_sum) : 0.0));
+        return Value(s_.sum_is_uint64 ? s_.double_sum.RoundWith(
+                                            static_cast<double>(s_.uint_sum))
+                                      : s_.double_sum.Round());
       }
       return relational_detail::FinalizeInt64Sum(s_.int_sum);
     }
@@ -1844,11 +1845,17 @@ class StreamingWindowAggState {
 
   void PromoteIntSumToDouble() {
     if (!s_.any_double) {
-      if (fn_ == "AVG")
-        relational_detail::AddInt128ToExactSum(s_.double_sum, s_.int_sum);
-      else if (s_.uint_sum || s_.int_sum)
+      if (fn_ == "AVG") {
+        if (s_.int_sum != 0) {
+          relational_detail::AddInt128ToExactSum(s_.double_sum, s_.int_sum);
+        } else if (!s_.any_numeric && s_.non_null_count > 1) {
+          s_.double_sum.Add(0.0);
+        }
+      } else if (s_.uint_sum || s_.int_sum ||
+                 (!s_.any_numeric && s_.non_null_count > 1)) {
         s_.double_sum.Add(s_.sum_is_uint64 ? static_cast<double>(s_.uint_sum)
                                            : static_cast<double>(s_.int_sum));
+      }
       s_.int_sum = 0;
       s_.uint_sum = 0;
       s_.sum_is_uint64 = false;
@@ -1949,11 +1956,16 @@ class StreamingWindowAggState {
     }
     if (s_.any_double || (fn_ == "AVG" && v.IsUnsigned())) {
       PromoteIntSumToDouble();
-      if (fn_ == "AVG" && !v.IsUnsigned())
-        relational_detail::AddInt128ToExactSum(s_.double_sum,
-                                               v.value.int_value);
-      else
+      if (fn_ == "AVG" && !v.IsUnsigned()) {
+        if (v.value.int_value != 0) {
+          relational_detail::AddInt128ToExactSum(s_.double_sum,
+                                                 v.value.int_value);
+        } else {
+          s_.double_sum.Add(0.0);
+        }
+      } else {
         s_.double_sum.Add(NumericValueOf(v));
+      }
       return Status::kSuccess;
     }
     if (s_.sum_is_uint64 || v.IsUnsigned()) {

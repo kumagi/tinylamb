@@ -668,7 +668,8 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
   I128 i128 = 0;
   uint64_t u_tot = 0;
   I128 i_tot = 0;
-  bool sum_u64 = false, is_dbl = false, is_num = false, all_int = true;
+  bool sum_u64 = false, is_dbl = false, is_num = false, all_int = true,
+       saw_int = false;
   size_t seen = 0;
   auto as_i128 = [](const Value& v) {
     return v.IsUnsigned() ? static_cast<I128>(U64(v.value.int_value))
@@ -741,9 +742,11 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
         return InfError("uint64 overflow in SUM");
       }
       sum_u64 = true;
+      saw_int = true;
       u_tot = static_cast<uint64_t>(next);
       i_tot = 0;
     } else {
+      saw_int = true;
       i_tot += v.value.int_value;
     }
     ++seen;
@@ -765,6 +768,7 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
     if (sum_u64) return Value(static_cast<int64_t>(u_tot)).WithUnsigned();
     return FinalizeInt64Sum(i_tot);
   }
+  if (!saw_int) return Value(dacc.Round());
   return Value(dacc.RoundWith(sum_u64 ? static_cast<double>(u_tot)
                                       : static_cast<double>(i_tot)));
 }
@@ -1054,6 +1058,7 @@ StatusOr<Value> EvalElementwiseArrayWindow(const string& fn,
   out.reserve(width);
   for (size_t pos = 0; pos < width; ++pos) {
     bool any_dbl = false;
+    bool any_int = false;
     int64_t int_sum = 0, seen = 0;
     I128 avg_i128 = 0;
     ExactF64Sum dacc;
@@ -1068,6 +1073,7 @@ StatusOr<Value> EvalElementwiseArrayWindow(const string& fn,
         any_dbl = true;
         dacc.Add(el.value.double_value);
       } else if (el.type == VT::kInt64 || el.type == VT::kDate) {
+        any_int = true;
         if (is_avg) {
           avg_i128 += static_cast<I128>(el.value.int_value);
         } else if (__builtin_add_overflow(int_sum, el.value.int_value,
@@ -1088,11 +1094,13 @@ StatusOr<Value> EvalElementwiseArrayWindow(const string& fn,
       if (!any_dbl) {
         out.emplace_back(FinalizeInt128Avg(avg_i128, seen));
       } else {
-        out.emplace_back(dacc.RoundWith(static_cast<double>(avg_i128)) /
-                         static_cast<double>(seen));
+        const double s = any_int ? dacc.RoundWith(static_cast<double>(avg_i128))
+                                 : dacc.Round();
+        out.emplace_back(s / static_cast<double>(seen));
       }
     } else if (any_dbl) {
-      out.emplace_back(dacc.RoundWith(static_cast<double>(int_sum)));
+      out.emplace_back(any_int ? dacc.RoundWith(static_cast<double>(int_sum))
+                               : dacc.Round());
     } else {
       out.emplace_back(Value(int_sum));  // NOLINT(modernize-use-emplace)
     }

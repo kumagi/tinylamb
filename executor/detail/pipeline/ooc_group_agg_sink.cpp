@@ -189,8 +189,7 @@ Status AccumulateDirectColumnCell(const AggregateExpression* agg, AggAcc* state,
   if (!col.IsHeterogeneous()) {
     if (agg_type == AT::kSum || agg_type == AT::kAvg) {
       if (col.Type() == VT::kInt64 && !col.IsUnsigned() &&
-          !state->sum_is_uint64 &&
-          (agg_type == AT::kAvg || !state->total_is_double) &&
+          !state->sum_is_uint64 && !state->total_is_double &&
           !state->total_is_numeric && col.IntegerData().size() > r) {
         return state->AddSignedSum(col.IntegerData()[r]);
       }
@@ -198,6 +197,10 @@ Status AccumulateDirectColumnCell(const AggregateExpression* agg, AggAcc* state,
         const double v = col.DoubleData()[r];
         if (agg_type == AT::kSum && std::isinf(v)) {
           state->sum_saw_infinite_input_ = true;
+        }
+        if (!state->total_is_double && !state->total_is_numeric &&
+            state->count > 0 && state->int_total == 0) {
+          state->Floating().Add(0.0);
         }
         state->Floating().Add(v);
         state->total_is_double = true;
@@ -1058,6 +1061,9 @@ StatusOr<bool> TryBulkAccumulateColumn(
             },
             add_i64);
         RETURN_IF_FAIL(state->AddSignedSum(subtotal, valid));
+        if (valid > 0 && state->total_is_double && state->int_total == 0) {
+          state->Floating().Add(0.0);
+        }
         return true;
       }
       if (col.col_type == VT::kDouble) {
@@ -1068,6 +1074,10 @@ StatusOr<bool> TryBulkAccumulateColumn(
         const Status st =
             AccumulateFloating(col, n, has_nulls, selected, state);
         if (before != state->count) {
+          if (!state->total_is_double && !state->total_is_numeric &&
+              before > 0 && state->int_total == 0) {
+            state->Floating().Add(0.0);
+          }
           state->total_is_double = true;
           if (agg_type == AT::kSum)
             state->sum_saw_infinite_input_ = state->total->InfiniteInput();
