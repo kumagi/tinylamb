@@ -17198,6 +17198,7 @@ TEST(PipelineP3bTest, UniqueReduceOpStreamsRollupFinalAndPreservesSemantics) {
   EXPECT_NE(explain.find("legacy_source_ms=0"), std::string::npos) << explain;
   EXPECT_NE(explain.find("strategy=unique_reduce"), std::string::npos)
       << explain;
+  EXPECT_NE(explain.find("FINAL"), std::string::npos) << explain;
   EXPECT_NE(red_explain.find("strategy=unique_reduce"), std::string::npos)
       << red_explain;
   ASSERT_EQ(got.size(), 6U) << "explain:\n" << explain;
@@ -17213,6 +17214,84 @@ TEST(PipelineP3bTest, UniqueReduceOpStreamsRollupFinalAndPreservesSemantics) {
   EXPECT_EQ(empty_res[0][2], Value(int64_t{0}));
   EXPECT_FALSE(ovf_res.HasValue());
   EXPECT_EQ(ovf_res.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineP3bTest, PartialAggGroupElisionAndUniqueReduceGuards) {
+  Column bool_col("b", ValueType::kInt64);
+  bool_col.SetBool(true);
+  const Schema sc(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("n", ValueType::kNumeric), Column("s", ValueType::kVarChar),
+            bool_col});
+  auto analyze_partial = [&](AggregationType at, Expression child,
+                             std::optional<size_t> slot) {
+    AggregateExpression agg(at, std::move(child), /*distinct=*/false);
+    agg.SetPartialMode(PartialAggMode::kPartial);
+    return LambAggregateTraits::Analyze(agg, sc, slot);
+  };
+  const auto expr_child = BinaryExpressionExp(
+      ColumnValueExp("i"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+
+  const auto ti =
+      analyze_partial(AggregationType::kSum, ColumnValueExp("i"), 0);
+  const auto td =
+      analyze_partial(AggregationType::kAvg, ColumnValueExp("d"), 1);
+  const auto tn =
+      analyze_partial(AggregationType::kSum, ColumnValueExp("n"), 2);
+  const auto ts =
+      analyze_partial(AggregationType::kSum, ColumnValueExp("s"), 3);
+  const auto tb =
+      analyze_partial(AggregationType::kSum, ColumnValueExp("b"), 4);
+  const auto te =
+      analyze_partial(AggregationType::kSum, expr_child, std::nullopt);
+
+  EXPECT_TRUE(ti.group_elision);
+  EXPECT_TRUE(td.group_elision);
+  EXPECT_FALSE(tn.group_elision);
+  EXPECT_FALSE(ts.group_elision);
+  EXPECT_FALSE(tb.group_elision);
+  EXPECT_FALSE(te.group_elision);
+  EXPECT_TRUE(tn.needs_count_bound);
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ur_guard_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tc,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tc, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    auto w = db->BeginContext();
+    ASSERT_SUCCESS(
+        run_sql(w, "CREATE TABLE g (k INT64, s STRING);").GetStatus());
+    ASSERT_SUCCESS(
+        run_sql(w, "INSERT INTO g VALUES (1, 'Alpha'), (1, 'alpha');")
+            .GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  const auto arr_min =
+      run_sql(ro,
+              "SELECT k, MIN(arr) FROM (SELECT k, ARRAY_AGG(s) AS arr FROM g "
+              "GROUP BY k) GROUP BY k;");
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, ci_rows,
+      run_sql(ro,
+              "SELECT COUNT(*) FROM (SELECT DISTINCT s FROM g) "
+              "GROUP BY COLLATE(s, 'und:ci');"));
+
+  EXPECT_FALSE(arr_min.HasValue());
+  EXPECT_EQ(arr_min.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_EQ(ci_rows.size(), 1U);
+  EXPECT_EQ(ci_rows[0][0], Value(int64_t{2}));
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 

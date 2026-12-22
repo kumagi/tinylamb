@@ -1441,11 +1441,16 @@ LambAggregateTraits LambAggregateTraits::Analyze(const AggregateExpression& agg,
   const bool floating = direct && direct->Type() == ValueType::kDouble;
   // COUNT, floating AVG, and kPartial SUM/AVG can overflow their signed count
   // at merge (kPartial serializes exact count for downstream AVG/empty checks).
+  const bool partial_no_throw =
+      agg.GetPartialMode() == PartialAggMode::kPartial &&
+      (kind == A::kSum || kind == A::kAvg) && direct != nullptr &&
+      (floating || (direct->Type() == ValueType::kInt64 && !direct->IsBool()));
   out.needs_count_bound = kind == A::kCount || (kind == A::kAvg && floating) ||
                           agg.GetPartialMode() == PartialAggMode::kPartial;
   if (!SimpleRawInput(agg)) return out;
   const bool extreme = kind == A::kMin || kind == A::kMax;
-  out.group_elision = extreme || out.needs_count_bound;
+  out.group_elision = extreme || kind == A::kCount ||
+                      (kind == A::kAvg && floating) || partial_no_throw;
   if (direct && CompactKind(kind)) {
     const bool integer = direct->Type() == ValueType::kInt64 &&
                          !direct->IsUnsigned() && !direct->IsBool();

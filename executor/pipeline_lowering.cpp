@@ -627,13 +627,15 @@ class UniqueReduceOp final : public PipelineOperator {
  public:
   UniqueReduceOp(Schema input_schema, Schema output_schema,
                  vector<size_t> group_slots, vector<Expression> agg_owners,
-                 vector<optional<size_t>> agg_child_slots, string label)
+                 vector<optional<size_t>> agg_child_slots, string label,
+                 string explain_header = {})
       : input_schema_(std::move(input_schema)),
         output_schema_(std::move(output_schema)),
         group_slots_(std::move(group_slots)),
         agg_owners_(std::move(agg_owners)),
         agg_child_slots_(std::move(agg_child_slots)),
-        label_(std::move(label)) {
+        label_(std::move(label)),
+        explain_header_(std::move(explain_header)) {
     shapes_.reserve(agg_owners_.size());
     for (const Expression& expr : agg_owners_) {
       shapes_.push_back(relational_detail::AggregateAccumulator::AnalyzeShape(
@@ -664,6 +666,11 @@ class UniqueReduceOp final : public PipelineOperator {
       output->SetColumns(0, std::move(cols));
       return Status::kSuccess;
     }
+    const TileArena::Watermark arena_mark = arena.Mark();
+    ScopeExit rollback_out([&]() noexcept {
+      output->Reset();
+      arena.Rewind(arena_mark);
+    });
     for (const auto& pin : input.Pins()) {
       output->AddPin(pin);
     }
@@ -744,9 +751,13 @@ class UniqueReduceOp final : public PipelineOperator {
           continue;
         }
         if (pmode == PartialAggMode::kNone && same_type &&
-            (at == AT::kMin || at == AT::kMax || at == AT::kAnyValue ||
-             (at == AT::kSum && (src.logical_type == VT::kInt64 ||
-                                 src.logical_type == VT::kDouble)))) {
+            (((at == AT::kMin || at == AT::kMax) &&
+              src.logical_type != VT::kArray &&
+              src.logical_type != VT::kDouble) ||
+             at == AT::kAnyValue ||
+             (at == AT::kSum &&
+              ((src.logical_type == VT::kInt64 && !src.is_bool) ||
+               src.logical_type == VT::kDouble)))) {
           cols.push_back(src);
           continue;
         }
@@ -856,6 +867,7 @@ class UniqueReduceOp final : public PipelineOperator {
       cols.push_back(cv);
     }
     output->SetColumns(n, std::move(cols));
+    rollback_out.Release();
     return Status::kSuccess;
   }
 
@@ -869,7 +881,8 @@ class UniqueReduceOp final : public PipelineOperator {
     return true;
   }
   void DumpExplain(std::ostream& out, int indent) const override {
-    out << string(static_cast<size_t>(std::max(0, indent)), ' ') << label_
+    out << string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << (explain_header_.empty() ? label_ : explain_header_)
         << " Aggregate strategy=unique_reduce\n";
   }
 
@@ -881,6 +894,7 @@ class UniqueReduceOp final : public PipelineOperator {
   vector<optional<size_t>> agg_child_slots_;
   vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   string label_;
+  string explain_header_;
 };
 
 bool InputProvenUniqueOn(std::span<const LambOp> code, size_t start_id,
@@ -949,8 +963,11 @@ bool InputProvenUniqueOn(std::span<const LambOp> code, size_t start_id,
           return false;
         }
         for (size_t g = 0; g < rspec->groups.size(); ++g) {
+          const Column& gc = node.schema.GetColumn(g);
           const Collation prod_coll =
-              CollationOf(node.schema.GetColumn(g).GetCollation());
+              (rspec->case_insensitive && gc.Type() == VT::kVarChar)
+                  ? Collation::kCaseInsensitive
+                  : CollationOf(gc.GetCollation());
           if (!covers_slot(g, prod_coll)) {
             return false;
           }
@@ -999,9 +1016,9 @@ bool TryBuildUniqueReduceSlots(const LambOp& ins, std::span<const LambOp> code,
                                const Schema& agg_schema,
                                vector<size_t>* group_slots_out,
                                vector<optional<size_t>>* agg_child_slots_out) {
-  if (spec.groups.empty() || (spec.stream_aggregate && spec.ordered) ||
-      !ins.regions.empty() || ins.ContainsParameterSlots() ||
-      in_prod >= code.size() ||
+  if (spec.groups.empty() || spec.case_insensitive ||
+      (spec.stream_aggregate && spec.ordered) || !ins.regions.empty() ||
+      ins.ContainsParameterSlots() || in_prod >= code.size() ||
       group_key_exprs.size() > agg_schema.ColumnCount()) {
     return false;
   }
@@ -1022,7 +1039,8 @@ bool TryBuildUniqueReduceSlots(const LambOp& ins, std::span<const LambOp> code,
       return false;
     }
     const Collation kc = CollationOf(agg_schema.GetColumn(k).GetCollation());
-    if (CollationOf(stream_schema.GetColumn(*s_off).GetCollation()) != kc) {
+    if (CollationOf(stream_schema.GetColumn(*s_off).GetCollation()) != kc ||
+        CollationOfExpression(group_key_exprs[k], stream_schema) != kc) {
       return false;
     }
     prod_slots.push_back(*p_off);
@@ -3223,7 +3241,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                      &unique_agg_slots)) {
         out->operators.push_back(MakeState<UniqueReduceOp>(
             graph, out->schema, raw_schema, std::move(unique_group_slots),
-            std::move(agg_owners), std::move(unique_agg_slots), ins.label));
+            std::move(agg_owners), std::move(unique_agg_slots), ins.label,
+            spec.explain));
         out->schema = raw_schema;
         RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, raw_schema));
       } else {
@@ -3292,7 +3311,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                                   &unique_group_slots, &unique_agg_slots)) {
       out->operators.push_back(MakeState<UniqueReduceOp>(
           graph, out->schema, agg_schema, std::move(unique_group_slots),
-          std::move(agg_owners), std::move(unique_agg_slots), ins.label));
+          std::move(agg_owners), std::move(unique_agg_slots), ins.label,
+          spec.explain));
       out->schema = agg_schema;
       RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, agg_schema));
       if (spec.having) {
