@@ -16,6 +16,7 @@
 
 #include "common/log_message.hpp"
 #include "common/value_type.hpp"
+#include "expression/phys_type.hpp"
 #include "expression/selection_vector.hpp"
 #include "expression/zone_map.hpp"
 #include "page/row_position.hpp"
@@ -28,197 +29,6 @@
 namespace tinylamb {
 
 class ColumnVector;
-
-inline constexpr size_t kDefaultVectorSize = 1024;
-
-// DuckDB-style 16-byte string descriptor:
-//   - len <= 12: inline in `inlined[12]` (zero pointer chase, zero malloc)
-//   - len > 12:  4-byte `prefix` + 8-byte `ptr` into a chunk-owned StringArena
-struct StringSlice {
-  static constexpr uint32_t kInlineLimit = 12;
-  uint32_t length{0};
-  char prefix[4]{};
-  union {
-    const char* ptr;
-    char inlined_tail[8];
-  } tail{};
-
-  [[nodiscard]] bool IsInlined() const noexcept {
-    return length <= kInlineLimit;
-  }
-  [[nodiscard]] const char* Data() const noexcept {
-    return IsInlined() ? prefix : tail.ptr;
-  }
-  [[nodiscard]] std::string_view View() const noexcept {
-    return {Data(), length};
-  }
-  [[nodiscard]] uint32_t PrefixU32() const noexcept {
-    uint32_t v = 0;
-    std::memcpy(&v, prefix, 4);
-    return v;
-  }
-  [[nodiscard]] bool IsZeroPadded() const noexcept {
-    if (!IsInlined()) {
-      return true;
-    }
-    unsigned char raw[16];
-    std::memcpy(raw, this, sizeof(raw));
-    for (size_t i = 4U + length; i < sizeof(raw); ++i) {
-      if (raw[i] != 0) {
-        return false;
-      }
-    }
-    return true;
-  }
-  [[nodiscard]] bool Equals(const StringSlice& o) const noexcept {
-    assert(IsZeroPadded() && "StringSlice lhs must be zero-padded");
-    assert(o.IsZeroPadded() && "StringSlice rhs must be zero-padded");
-    uint64_t lhs_lo = 0;
-    uint64_t rhs_lo = 0;
-    std::memcpy(&lhs_lo, this, sizeof(lhs_lo));
-    std::memcpy(&rhs_lo, &o, sizeof(rhs_lo));
-    if (lhs_lo != rhs_lo) {
-      return false;
-    }
-    if (IsInlined()) {
-      uint64_t lhs_hi = 0;
-      uint64_t rhs_hi = 0;
-      std::memcpy(&lhs_hi, reinterpret_cast<const char*>(this) + 8,
-                  sizeof(lhs_hi));
-      std::memcpy(&rhs_hi, reinterpret_cast<const char*>(&o) + 8,
-                  sizeof(rhs_hi));
-      return lhs_hi == rhs_hi;
-    }
-    return std::memcmp(tail.ptr + 4, o.tail.ptr + 4, length - 4) == 0;
-  }
-  static StringSlice MakeInline(std::string_view sv) noexcept {
-    assert(sv.size() <= kInlineLimit &&
-           "StringSlice::MakeInline exceeds kInlineLimit");
-    StringSlice s;
-    std::memset(&s, 0, sizeof(s));
-    s.length = static_cast<uint32_t>(sv.size());
-    if (!sv.empty()) {
-      const size_t head = std::min<size_t>(sv.size(), 4);
-      std::memcpy(s.prefix, sv.data(), head);
-      if (sv.size() > 4) {
-        std::memcpy(s.tail.inlined_tail, sv.data() + 4, sv.size() - 4);
-      }
-    }
-    return s;
-  }
-  static StringSlice MakePointer(const char* ptr, uint32_t len) noexcept {
-    assert(len > kInlineLimit &&
-           "StringSlice::MakePointer requires len > kInlineLimit");
-    assert(ptr != nullptr && "StringSlice::MakePointer requires non-null ptr");
-    StringSlice s;
-    s.length = len;
-    std::memcpy(s.prefix, ptr, 4);
-    s.tail.ptr = ptr;
-    return s;
-  }
-};
-static_assert(sizeof(StringSlice) == 16, "StringSlice must be 16 bytes");
-static_assert(alignof(StringSlice) == 8, "StringSlice must be 8-byte aligned");
-static_assert(std::is_standard_layout_v<StringSlice>);
-static_assert(std::is_trivially_copyable_v<StringSlice>);
-static_assert(offsetof(StringSlice, length) == 0);
-static_assert(offsetof(StringSlice, prefix) == 4);
-static_assert(offsetof(StringSlice, tail) == 8);
-static_assert(sizeof(decltype(StringSlice::tail)) == 8);
-static_assert(sizeof(const char*) == 8);
-static_assert(std::has_unique_object_representations_v<StringSlice>);
-
-class StringArena {
- public:
-  static constexpr size_t kDefaultSlabBytes = 4096;
-  // Predict consecutive Store calls on an append-only arena without
-  // allocating slabs. The same growth rule drives actual allocation.
-  struct AppendCursor {
-    size_t capacity{};
-    size_t remaining{};
-    size_t Consume(size_t n) {
-      if (n <= remaining) {
-        remaining -= n;
-        return 0;
-      }
-      capacity =
-          std::max(n, capacity == 0 ? kDefaultSlabBytes
-                                    : std::min(capacity, size_t{131072}) * 2);
-      remaining = capacity - n;
-      return capacity;
-    }
-  };
-  [[nodiscard]] AppendCursor Cursor() const noexcept {
-    return slabs_.empty() ? AppendCursor{}
-                          : AppendCursor{slabs_.back().size(),
-                                         slabs_[active_slab_].size() - offset_};
-  }
-  const char* Store(std::string_view sv) {
-    if (sv.empty()) return "";
-    char* dst = Allocate(sv.size());
-    std::memcpy(dst, sv.data(), sv.size());
-    return dst;
-  }
-  // Reserve contiguous uninitialized output for callers that write directly.
-  [[nodiscard]] char* Allocate(size_t n) {
-    if (!n) return nullptr;
-    if (active_slab_ < slabs_.size() &&
-        slabs_[active_slab_].size() - offset_ >= n) {
-      char* dst = slabs_[active_slab_].data() + offset_;
-      offset_ += n;
-      return dst;
-    }
-    if (active_slab_ + 1 < slabs_.size() &&
-        slabs_[active_slab_ + 1].size() >= n) {
-      ++active_slab_;
-    } else {
-      slabs_.emplace_back(Cursor().Consume(n));
-      active_slab_ = slabs_.size() - 1;
-    }
-    offset_ = n;
-    return slabs_[active_slab_].data();
-  }
-  void Reset() noexcept {
-    if (slabs_.size() > 4) {
-      slabs_.resize(4);
-    }
-    active_slab_ = 0;
-    offset_ = 0;
-  }
-  void Clear() noexcept {
-    std::vector<std::vector<char>>().swap(slabs_);
-    active_slab_ = 0;
-    offset_ = 0;
-  }
-  struct Watermark {
-    size_t slab_count{0};
-    size_t active_slab{0};
-    size_t offset{0};
-    [[nodiscard]] bool operator==(const Watermark&) const noexcept = default;
-  };
-  [[nodiscard]] Watermark Mark() const noexcept {
-    return {slabs_.size(), active_slab_, offset_};
-  }
-  void Rewind(Watermark mark) noexcept {
-    assert(mark.slab_count <= slabs_.size());
-    assert(mark.slab_count == 0
-               ? (mark.active_slab == 0 && mark.offset == 0)
-               : (mark.active_slab < mark.slab_count &&
-                  mark.offset <= slabs_[mark.active_slab].size()));
-    if (slabs_.size() > mark.slab_count) {
-      slabs_.resize(mark.slab_count);
-    }
-    active_slab_ = mark.active_slab;
-    offset_ = mark.offset;
-  }
-  [[nodiscard]] size_t SlabCount() const noexcept { return slabs_.size(); }
-
- private:
-  std::vector<std::vector<char>> slabs_;
-  size_t active_slab_{0};
-  size_t offset_{0};
-};
-
 class DataChunk;
 
 enum class VectorFormat : uint8_t {
@@ -226,108 +36,6 @@ enum class VectorFormat : uint8_t {
   kConstant = 1,
   kDict8 = 2,
 };
-
-// Physical storage layout for non-heterogeneous ValueType::kNumeric columns.
-// Logical ValueType::kNumeric stays a single tag; mixed-scale columns and
-// BIGNUMERIC values (scale > Numeric128::kMaxNumericScale) fall back to
-// ColumnVector::nested_ (kNone) to preserve exact per-row Numeric128::Scale().
-enum class DecimalLayout : uint8_t {
-  kNone = 0,
-  kDec64 = 1,   // Uniform scale <= 9, |unscaled| < 10^18 (integers_, 8B/row).
-  kDec128 = 2,  // Uniform scale <= 9, |unscaled| < 10^38 (decimals128_, 16B).
-};
-
-inline constexpr uint8_t kUnspecifiedDecimalScale = 0xFFU;
-inline constexpr uint8_t kDecimal64MaxPrecision = 18;
-inline constexpr int64_t kDecimal64MaxUnscaled = 999'999'999'999'999'999LL;
-inline constexpr int64_t kDecimal64MinUnscaled = -999'999'999'999'999'999LL;
-
-struct alignas(16) Decimal128Bits {
-  uint64_t lo{0};
-  int64_t hi{0};
-
-  [[nodiscard]] constexpr bool operator==(
-      const Decimal128Bits& o) const noexcept = default;
-
-  [[nodiscard]] static constexpr Decimal128Bits FromInt64(int64_t v) noexcept {
-    return {static_cast<uint64_t>(v), v < 0 ? int64_t{-1} : int64_t{0}};
-  }
-  [[nodiscard]] static constexpr Decimal128Bits FromNumeric(
-      const Numeric128& n) noexcept {
-    return {n.RawLo(), n.RawHi()};
-  }
-  [[nodiscard]] constexpr Numeric128 ToNumeric(uint8_t scale) const noexcept {
-    return Numeric128::FromRaw(hi, lo, scale);
-  }
-};
-static_assert(sizeof(Decimal128Bits) == 16);
-static_assert(alignof(Decimal128Bits) == 16);
-static_assert(std::is_standard_layout_v<Decimal128Bits>);
-static_assert(std::is_trivially_copyable_v<Decimal128Bits>);
-static_assert(offsetof(Decimal128Bits, lo) == 0);
-static_assert(offsetof(Decimal128Bits, hi) == 8);
-static_assert(std::has_unique_object_representations_v<Decimal128Bits>);
-
-[[nodiscard]] constexpr bool IsValidDecimal64Unscaled(int64_t v) noexcept {
-  return v >= kDecimal64MinUnscaled && v <= kDecimal64MaxUnscaled;
-}
-
-[[nodiscard]] constexpr bool IsValidDecimal128Bits(Decimal128Bits b) noexcept {
-  // Exact check for |((hi << 64) | lo)| < 10^38 without UB on INT128_MIN.
-  constexpr uint64_t kBoundHi = 0x4b3b4ca85a86c47aULL;
-  constexpr uint64_t kBoundLo = 0x098a224000000000ULL;
-  auto mag_hi = static_cast<uint64_t>(b.hi);
-  uint64_t mag_lo = b.lo;
-  if (b.hi < 0) {
-    mag_lo = ~mag_lo + 1ULL;
-    mag_hi = ~mag_hi + (mag_lo == 0 ? 1ULL : 0ULL);
-  }
-  return mag_hi < kBoundHi || (mag_hi == kBoundHi && mag_lo < kBoundLo);
-}
-
-[[nodiscard]] constexpr bool FitsDecimal64(int64_t hi, uint64_t lo,
-                                           int64_t* out = nullptr) noexcept {
-  if (hi == 0 && lo <= static_cast<uint64_t>(kDecimal64MaxUnscaled)) {
-    if (out != nullptr) *out = static_cast<int64_t>(lo);
-    return true;
-  }
-  if (hi == -1 && lo >= static_cast<uint64_t>(kDecimal64MinUnscaled)) {
-    if (out != nullptr) *out = static_cast<int64_t>(lo);
-    return true;
-  }
-  return false;
-}
-
-[[nodiscard]] constexpr bool FitsDecimal64(const Numeric128& n,
-                                           int64_t* out = nullptr) noexcept {
-  return FitsDecimal64(n.RawHi(), n.RawLo(), out);
-}
-
-[[nodiscard]] constexpr Numeric128 Decimal64ToNumeric(int64_t v,
-                                                      uint8_t scale) noexcept {
-  return Numeric128::FromRaw(v < 0 ? int64_t{-1} : int64_t{0},
-                             static_cast<uint64_t>(v), scale);
-}
-
-// Returns the declared uniform-scale DecimalLayout for a schema Column, or
-// kNone when unspecified, non-NUMERIC, or BIGNUMERIC.
-[[nodiscard]] inline DecimalLayout DeclaredDecimalLayout(
-    const Column& col, uint8_t* scale_out = nullptr) noexcept {
-  if (col.Type() != ValueType::kNumeric ||
-      col.GetDeclaredNumericKind() != DeclaredNumericKind::kNumeric ||
-      !col.HasNumericScale()) {
-    return DecimalLayout::kNone;
-  }
-  const uint8_t p = col.NumericPrecision();
-  const uint8_t s = col.NumericScale();
-  if (p < 1 || p > Numeric128::kMaxPrecision ||
-      s > Numeric128::kMaxNumericScale || s > p) {
-    return DecimalLayout::kNone;
-  }
-  if (scale_out != nullptr) *scale_out = s;
-  return p <= kDecimal64MaxPrecision ? DecimalLayout::kDec64
-                                     : DecimalLayout::kDec128;
-}
 
 // Unified read-only view over Flat, Constant, and Dict8 ColumnVectors
 // (optionally combined with a DataChunk's SelectionVector).
@@ -645,6 +353,10 @@ class ColumnVector {
   [[nodiscard]] const void* DictIdentity() const noexcept {
     return dict_entries_.get();
   }
+  [[nodiscard]] const std::shared_ptr<const std::vector<std::string>>&
+  DictEntriesPin() const noexcept {
+    return dict_entries_;
+  }
   [[nodiscard]] uint64_t Generation() const noexcept { return generation_; }
   [[nodiscard]] const std::vector<Value>& NestedData() const noexcept {
     return nested_;
@@ -863,6 +575,13 @@ class DataChunk {
   void ProjectColumnsInPlace(std::span<const size_t> projected_cols);
 
   [[nodiscard]] Row RowAt(size_t row_index) const;
+  [[nodiscard]] bool HasPositions() const noexcept {
+    return !positions_.empty();
+  }
+  [[nodiscard]] std::span<const RowPosition> PhysicalPositions()
+      const noexcept {
+    return positions_;
+  }
   [[nodiscard]] const RowPosition& PositionAt(size_t row_index) const {
     // CHECK is active in release builds; assert() vanishes under NDEBUG and
     // leaves the vector subscript unchecked.
