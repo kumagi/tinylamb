@@ -390,6 +390,48 @@ bool HasNestedWindowCall(const E& node) {  // NOLINT(misc-no-recursion)
           AnyKid(node, HasNestedWindowCall));
 }
 
+void CollectEffectFlags(const E& expr,  // NOLINT(misc-no-recursion)
+                        EffectSummary* out) {
+  if (!expr) {
+    return;
+  }
+  switch (expr->Type()) {
+    case TT::kConstantValue:
+      if (ContainsParameterSlot(expr)) {
+        out->has_param_slot = true;
+      }
+      return;
+    case TT::kQueryExp:
+      out->has_query = true;
+      if (!out->has_param_slot && ContainsParameterSlot(expr)) {
+        out->has_param_slot = true;
+      }
+      break;
+    case TT::kAggregateExp:
+      out->has_aggregate = true;
+      break;
+    case TT::kWindowFunctionExp:
+      out->has_window = true;
+      out->volatility = JoinVolatility(
+          out->volatility, GetFunctionVolatility(AsWin(expr).function));
+      break;
+    case TT::kLambdaExp:
+      out->has_lambda = true;
+      CollectEffectFlags(expr->AsLambdaExpression().Body(), out);
+      return;
+    case TT::kFunctionCallExp:
+      out->volatility = JoinVolatility(
+          out->volatility, GetFunctionVolatility(AsFn(expr).FuncName()));
+      break;
+    default:
+      break;
+  }
+  (void)AllKids(expr, [&](const E& ch) {
+    CollectEffectFlags(ch, out);
+    return true;
+  });
+}
+
 bool IsPureScalarExpr(const E& expr) {  // NOLINT(misc-no-recursion)
   return expr && !HasType(expr, TT::kQueryExp) &&
          !HasType(expr, TT::kAggregateExp) &&
@@ -402,6 +444,16 @@ bool IsPureScalarExpr(const E& expr) {  // NOLINT(misc-no-recursion)
 }
 
 }  // namespace
+
+bool IsPureScalarExpression(const E& expr) { return IsPureScalarExpr(expr); }
+
+bool ExpressionContainsQuery(const E& expr) {  // NOLINT(misc-no-recursion)
+  return expr &&
+         (HasType(expr, TT::kQueryExp) ||
+          (HasType(expr, TT::kLambdaExp)
+               ? ExpressionContainsQuery(expr->AsLambdaExpression().Body())
+               : AnyKid(expr, ExpressionContainsQuery)));
+}
 
 bool SafeToReduceEvaluationCount(const E& expr) {
   return IsPureScalarExpr(expr) && ExpressionCannotThrowForPlanner(expr);
@@ -528,10 +580,6 @@ E CombineBinaryChain(const VE& exprs, BO op, bool empty_default) {
   }
   return res;
 }
-VE SplitDisjuncts(const E& expr) { return SplitBinaryChain(expr, BO::kOr); }
-E CombineDisjuncts(const VE& exprs) {
-  return CombineBinaryChain(exprs, BO::kOr, false);
-}
 bool ExtractRegexPrefix(SV pat, std::string& prefix, std::string& rem) {
   if (pat.empty() || pat.front() != '^') {
     return false;
@@ -581,9 +629,10 @@ bool IsBoolInt64(const Value& v) {
          (v.value.int_value == 0 || v.value.int_value == 1);
 }
 bool IsSBBaseType(VT t) {
-  return t == VT::kInt64 || t == VT::kDouble || t == VT::kDate ||
-         t == VT::kVarChar || t == VT::kTimestamp || t == VT::kDatetime ||
-         t == VT::kTime || t == VT::kInterval;
+  return t == VT::kInt64 || t == VT::kDouble || t == VT::kNumeric ||
+         t == VT::kDate || t == VT::kVarChar || t == VT::kBytes ||
+         t == VT::kTimestamp || t == VT::kDatetime || t == VT::kTime ||
+         t == VT::kInterval;
 }
 bool AsI64C(const E& expr, int64_t* out = nullptr) {
   if (!IsConst(expr) || CVal(expr).IsNull() || CVal(expr).type != VT::kInt64 ||
@@ -620,7 +669,9 @@ bool SBComparable(const SB& a, const SB& b) {
        a.collation != b.collation)) {
     return false;
   }
-  const auto num = [](VT t) { return t == VT::kInt64 || t == VT::kDouble; };
+  const auto num = [](VT t) {
+    return t == VT::kInt64 || t == VT::kDouble || t == VT::kNumeric;
+  };
   const auto date_str = [](const SB& d, const SB& s) {
     return d.type == VT::kDate && !d.is_unsigned && s.is_constant &&
            s.type == VT::kVarChar && !s.is_json &&
@@ -633,7 +684,8 @@ bool SBComparable(const SB& a, const SB& b) {
           !b.is_unsigned) ||
          (a.type == b.type &&
           (a.type == VT::kTimestamp || a.type == VT::kDatetime ||
-           a.type == VT::kTime || a.type == VT::kInterval)) ||
+           a.type == VT::kTime || a.type == VT::kInterval ||
+           a.type == VT::kBytes)) ||
          (a.type == VT::kVarChar && b.type == VT::kVarChar) || date_str(a, b) ||
          date_str(b, a);
 }
@@ -731,6 +783,19 @@ OSB ResolveBinSB(const BinaryExpression& bin, const SB& lt, const SB& rt) {
   if (IsCmpOrDistinct(op)) {
     return SBComparable(lt, rt) ? OSB(BoolSB()) : std::nullopt;
   }
+  if ((op == BO::kAdd || op == BO::kSubtract || op == BO::kMultiply) &&
+      lt.type == VT::kInt64 && rt.type == VT::kInt64 && !lt.is_unsigned &&
+      !rt.is_unsigned) {
+    int64_t lv = 0, rv = 0;
+    const bool has_l = lt.is_constant && AsI64C(bin.Left(), &lv);
+    const bool has_r = rt.is_constant && AsI64C(bin.Right(), &rv);
+    if ((op == BO::kAdd && ((has_l && lv == 0) || (has_r && rv == 0))) ||
+        (op == BO::kSubtract && has_r && rv == 0) ||
+        (op == BO::kMultiply && ((has_l && (lv == 0 || lv == 1)) ||
+                                 (has_r && (rv == 0 || rv == 1))))) {
+      return MakeSB(VT::kInt64);
+    }
+  }
   return (op == BO::kLike || op == BO::kNotLike)
              ? ((IsStrSB(lt) && NoCISB(lt) && IsStrSB(rt) && NoCISB(rt) &&
                  (HasType(bin.Right(), TT::kConstantValue)
@@ -783,6 +848,51 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
       return MakeSB(VT::kInt64);
     }
   }
+  if (ats.size() == 1 && ats[0].type == VT::kBytes &&
+      WordIn(" length byte_length octet_length ", name)) {
+    return MakeSB(VT::kInt64);
+  }
+  if (ats.size() == 2 && WordIn(" trim ltrim rtrim ", name)) {
+    if (IsStrSB(ats[0]) && IsStrSB(ats[1]) && NoCISB(ats[0]) &&
+        NoCISB(ats[1])) {
+      return StrSB(Collation::kNone);
+    }
+    const bool b0 = ats[0].type == VT::kBytes || ats[0].type == VT::kNull;
+    const bool b1 = ats[1].type == VT::kBytes || ats[1].type == VT::kNull;
+    if (b0 && b1) {
+      return MakeSB(VT::kBytes);
+    }
+  }
+  if (ats.size() == 1) {
+    const VT t0 = ats[0].type;
+    const bool num_or_null = t0 == VT::kInt64 || t0 == VT::kDouble ||
+                             t0 == VT::kNumeric || t0 == VT::kNull;
+    if (name == "abs" && (t0 == VT::kDouble || t0 == VT::kNull ||
+                          (t0 == VT::kInt64 && ats[0].is_unsigned))) {
+      return MakeSB(t0, false, ats[0].is_unsigned);
+    }
+    if (name == "sign" && num_or_null) {
+      return MakeSB(t0);
+    }
+    if ((name == "is_nan" || name == "is_inf") && num_or_null) {
+      return BoolSB();
+    }
+    if (name == "bit_count" && (t0 == VT::kInt64 || t0 == VT::kNull)) {
+      return MakeSB(VT::kInt64);
+    }
+    if (WordIn(" floor ceil ceiling ", name) &&
+        (t0 == VT::kDouble || t0 == VT::kInt64 || t0 == VT::kNull)) {
+      return MakeSB(t0, false, ats[0].is_unsigned);
+    }
+  }
+  if (name == "ieee_divide" && ats.size() == 2) {
+    const auto fp_in = [](VT t) {
+      return t == VT::kInt64 || t == VT::kDouble || t == VT::kNull;
+    };
+    if (fp_in(ats[0].type) && fp_in(ats[1].type)) {
+      return MakeSB(VT::kDouble);
+    }
+  }
   if ((name == "starts_with" || name == "ends_with") && ats.size() == 2 &&
       IsStrSB(ats[0]) && IsStrSB(ats[1]) && NoCISB(ats[0]) && NoCISB(ats[1])) {
     return BoolSB();
@@ -821,19 +931,40 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
 
 // Lean proof: lean/TinylambOpt/Optimizer/PredicateAndRelationalLowering.lean
 
-OSB ResolveSBType(const E& expr, const Schema& schema,  // NOLINT
-                  size_t depth = 0) {
+struct ColLookupRef {
+  const void* ctx{nullptr};
+  const Column* (*fn)(const void*, const ColumnName&){nullptr};
+  [[nodiscard]] const Column* operator()(const ColumnName& col) const {
+    return fn != nullptr ? fn(ctx, col) : nullptr;
+  }
+  [[nodiscard]] static ColLookupRef FromSchema(const Schema& schema) noexcept {
+    return {&schema, [](const void* p, const ColumnName& c) {
+              return FindUniqueCol(*static_cast<const Schema*>(p), c);
+            }};
+  }
+  [[nodiscard]] static ColLookupRef FromFn(const ColumnLookupFn& cb) noexcept {
+    if (!cb) {
+      return {};
+    }
+    return {&cb, [](const void* p, const ColumnName& c) {
+              return (*static_cast<const ColumnLookupFn*>(p))(c);
+            }};
+  }
+};
+
+OSB ResolveSBTypeWithLookup(const E& expr, ColLookupRef lookup,  // NOLINT
+                            size_t depth = 0) {
   if (!expr || depth > 128) {
     return std::nullopt;
   }
   const auto rec = [&](const E& x) {
-    return ResolveSBType(x, schema, depth + 1);
+    return ResolveSBTypeWithLookup(x, lookup, depth + 1);
   };
   switch (expr->Type()) {
     case TT::kConstantValue:
       return HasParam(expr) ? std::nullopt : ConstSB(CVal(expr));
     case TT::kColumnValue: {
-      const Column* hit = FindUniqueCol(schema, AsCol(expr).GetColumnName());
+      const Column* hit = lookup(AsCol(expr).GetColumnName());
       if (hit == nullptr ||
           (!IsSBBaseType(hit->Type()) && hit->Type() != VT::kArray)) {
         return std::nullopt;
@@ -932,11 +1063,16 @@ OSB ResolveSBType(const E& expr, const Schema& schema,  // NOLINT
   }
 }
 
-bool NoThrow(const E& expr) {  // NOLINT(misc-no-recursion)
+OSB ResolveSBType(const E& expr, const Schema& schema, size_t depth = 0) {
+  return ResolveSBTypeWithLookup(expr, ColLookupRef::FromSchema(schema), depth);
+}
+
+bool NoThrowWithLookup(const E& expr,  // NOLINT(misc-no-recursion)
+                       ColLookupRef lookup) {
   if (!expr) {
     return false;
   }
-  if (ResolveSBType(expr, CurS())) {
+  if (ResolveSBTypeWithLookup(expr, lookup)) {
     return true;
   }
   switch (expr->Type()) {
@@ -946,7 +1082,8 @@ bool NoThrow(const E& expr) {  // NOLINT(misc-no-recursion)
     case TT::kBinaryExp: {
       const auto& b = AsBin(expr);
       return (IsCmpOrDistinct(b.Op()) || IsBoolBin(b.Op())) &&
-             NoThrow(b.Left()) && NoThrow(b.Right()) && IsConst(b.Left()) &&
+             NoThrowWithLookup(b.Left(), lookup) &&
+             NoThrowWithLookup(b.Right(), lookup) && IsConst(b.Left()) &&
              IsConst(b.Right()) &&
              TryEvaluateBinary(b.Op(), CVal(b.Left()), CVal(b.Right()))
                  .HasValue();
@@ -954,11 +1091,11 @@ bool NoThrow(const E& expr) {  // NOLINT(misc-no-recursion)
     case TT::kUnaryExp:
       return (AsUn(expr).Op() == UO::kIsNull ||
               AsUn(expr).Op() == UO::kIsNotNull) &&
-             NoThrow(AsUn(expr).Child());
+             NoThrowWithLookup(AsUn(expr).Child(), lookup);
     case TT::kInExp: {
       const auto& in = AsIn(expr);
-      if (!NoThrow(in.child_) || !IsConst(in.child_)) {
-        return NoThrow(in.child_) && in.list_.empty();
+      if (!NoThrowWithLookup(in.child_, lookup) || !IsConst(in.child_)) {
+        return NoThrowWithLookup(in.child_, lookup) && in.list_.empty();
       }
       const Value& ch = CVal(in.child_);
       return AllOf(in.list_, [&](const E& item) {
@@ -970,6 +1107,23 @@ bool NoThrow(const E& expr) {  // NOLINT(misc-no-recursion)
     default:
       return false;
   }
+}
+bool NoThrow(const E& expr) {
+  return NoThrowWithLookup(expr, ColLookupRef::FromSchema(CurS()));
+}
+EffectSummary SummarizeEffectsWithLookup(const E& expr, ColLookupRef lookup) {
+  EffectSummary out;
+  if (!expr) {
+    return out;
+  }
+  CollectEffectFlags(expr, &out);
+  out.is_deterministic = out.volatility == Volatility::kImmutable &&
+                         !out.has_query && !out.has_aggregate &&
+                         !out.has_window && !out.has_lambda;
+  const bool no_throw = NoThrowWithLookup(expr, lookup);
+  out.may_throw = !no_throw;
+  out.error_class = no_throw ? ErrorClass::kTotal : ErrorClass::kDataError;
+  return out;
 }
 bool ConstantBool(const E& expr, bool* value) {
   if (!IsConst(expr) || !IsBoolInt64(CVal(expr))) {
@@ -1137,6 +1291,13 @@ bool NonBool(const E& expr) {  // NOLINT(misc-no-recursion)
 
 }  // namespace
 
+EffectSummary SummarizeEffects(const E& expr, const Schema* schema) {
+  return SummarizeEffectsWithLookup(
+      expr, ColLookupRef::FromSchema(schema != nullptr ? *schema : CurS()));
+}
+EffectSummary SummarizeEffects(const E& expr, const ColumnLookupFn& lookup) {
+  return SummarizeEffectsWithLookup(expr, ColLookupRef::FromFn(lookup));
+}
 bool ExpressionCannotThrowForPlanner(const E& expr) { return NoThrow(expr); }
 
 void ExpressionBindings::Truncate(size_t new_size) noexcept {
@@ -5451,6 +5612,10 @@ E RewriteTypedArithmetic(const E& expression,  // NOLINT(misc-no-recursion)
 VE SplitConjuncts(const E& expr) { return SplitBinaryChain(expr, BO::kAnd); }
 E CombineConjuncts(const VE& expressions) {
   return CombineBinaryChain(expressions, BO::kAnd, true);
+}
+VE SplitDisjuncts(const E& expr) { return SplitBinaryChain(expr, BO::kOr); }
+E CombineDisjuncts(const VE& expressions) {
+  return CombineBinaryChain(expressions, BO::kOr, false);
 }
 bool ReferencesOnly(const E& expression,
                     const std::unordered_set<std::string>& relation_names) {

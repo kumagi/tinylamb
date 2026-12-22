@@ -20,6 +20,8 @@
 
 namespace tinylamb {
 
+class Column;
+
 // Small-buffer capture map for ExpressionPattern::Match. Keeps up to 8
 // captures inline with SSO-backed keys (zero heap allocations for typical
 // rules and safe when matched against a temporary ExpressionPattern) and
@@ -285,6 +287,12 @@ class ExpressionRewriter {
     const Expression& expression);
 [[nodiscard]] Expression CombineConjuncts(
     const std::vector<Expression>& expressions);
+[[nodiscard]] std::vector<Expression> SplitDisjuncts(
+    const Expression& expression);
+// Combines `expressions` with OR; returns literal FALSE when empty (mirroring
+// `CombineConjuncts({})` returning literal TRUE).
+[[nodiscard]] Expression CombineDisjuncts(
+    const std::vector<Expression>& expressions);
 [[nodiscard]] bool ReferencesOnly(
     const Expression& expression,
     const std::unordered_set<std::string>& relation_names);
@@ -333,6 +341,58 @@ class ScopedActiveRewriteSchema {
   const Schema* saved_;
   bool saved_trust_not_null_;
 };
+
+// Column-metadata resolver used by `SummarizeEffects` so callers with
+// multi-table catalogs (e.g. Cascades `Memo::GetTableSchemas()`) avoid
+// materializing a merged `Schema`. Return `nullptr` for unknown or ambiguous
+// columns.
+using ColumnLookupFn = std::function<const Column*(const ColumnName&)>;
+
+// Single canonical AST effect/purity summary (1-S, G4/G6).
+struct EffectSummary {
+  Volatility volatility{Volatility::kImmutable};
+  ErrorClass error_class{ErrorClass::kDataError};
+  // False iff proven free of catchable SQL errors under the supplied
+  // schema/lookup (or schema-free when none is supplied).
+  bool may_throw{true};
+  // True iff immutable and free of subqueries, aggregates, windows, and
+  // lambdas.
+  bool is_deterministic{false};
+  bool has_query{false};
+  bool has_aggregate{false};
+  bool has_window{false};
+  bool has_lambda{false};
+  bool has_param_slot{false};
+
+  [[nodiscard]] constexpr bool IsPure() const noexcept {
+    return is_deterministic;
+  }
+  [[nodiscard]] constexpr bool IsVolatile() const noexcept {
+    return volatility == Volatility::kVolatile;
+  }
+  [[nodiscard]] constexpr bool SafeToDuplicateOrDrop() const noexcept {
+    return is_deterministic && !may_throw;
+  }
+  [[nodiscard]] constexpr bool SafeToPushDown() const noexcept {
+    return is_deterministic && !may_throw && !has_query && !has_aggregate &&
+           !has_window;
+  }
+  constexpr bool operator==(const EffectSummary&) const noexcept = default;
+};
+
+// When `schema == nullptr`, uses the active `ScopedActiveRewriteSchema` if one
+// is installed on the current thread, otherwise performs schema-free analysis.
+[[nodiscard]] EffectSummary SummarizeEffects(const Expression& expression,
+                                             const Schema* schema = nullptr);
+[[nodiscard]] EffectSummary SummarizeEffects(const Expression& expression,
+                                             const ColumnLookupFn& lookup);
+
+// True when `expression` contains a `kQueryExp` node (including inside lambda
+// bodies).
+[[nodiscard]] bool ExpressionContainsQuery(const Expression& expression);
+// True when `expression` is non-null, immutable, and contains no subquery,
+// aggregate, window, or lambda node (may still raise a SQL error).
+[[nodiscard]] bool IsPureScalarExpression(const Expression& expression);
 
 // True when deterministic and cannot raise (safe to duplicate/fan-out).
 [[nodiscard]] bool SafeToReduceEvaluationCount(const Expression& expression);
