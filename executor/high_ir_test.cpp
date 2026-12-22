@@ -653,6 +653,7 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
 }
 
 TEST(HighProgramTest, SharedDecimalIntermediatesStayInsideOneLane) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!BytecodeEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
   const Schema schema("t", {Column("n", ValueType::kNumeric)});
@@ -877,6 +878,7 @@ TEST(HighProgramTest, DecimalDagRebasesTextAndDecimalBodiesIndependently) {
 }
 
 TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!BytecodeEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
   const Schema schema(
@@ -945,6 +947,7 @@ TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
 }
 
 TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!BytecodeEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
   const Schema schema(
@@ -1043,6 +1046,7 @@ TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
 }
 
 TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("d", ValueType::kDouble)});
   auto cast = [](bool safe) {
@@ -1094,6 +1098,7 @@ TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
 }
 
 TEST(HighProgramTest, SharedBuiltinCallsKeepFunctionArityAndOperandOrder) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
@@ -7215,6 +7220,7 @@ TEST(HighProgramTest, FilterObservationRequiresActualEofAfterWorkersFinish) {
 }
 
 TEST(HighProgramTest, ProjectionBindsPhysicalSlotsWithoutAnAttachedStage) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto expr = BinaryExpressionExp(
       ColumnValueExp("t.k"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
@@ -7238,6 +7244,7 @@ TEST(HighProgramTest, ProjectionBindsPhysicalSlotsWithoutAnAttachedStage) {
 }
 
 TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto expr = BinaryExpressionExp(
       ColumnValueExp("t.k"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
@@ -7283,6 +7290,7 @@ TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
 }
 
 TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("project_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -7394,6 +7402,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
 
 TEST(HighProgramTest,
      StandaloneProjectionSharesOneAttemptAndReplaysInColumnOrder) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema(
       "t", {Column("n", ValueType::kInt64), Column("d", ValueType::kInt64),
             Column("s", ValueType::kVarChar)});
@@ -7520,6 +7529,7 @@ TEST(HighProgramTest, ScalarStageKeepsOperandOrderAndReplaysLiveErrors) {
 }
 
 TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   auto with_literal = [](Expression input, BinaryOperation op, int64_t n) {
     return BinaryExpressionExp(std::move(input), op,
@@ -8104,6 +8114,7 @@ TEST(HighProgramTest, ComputedGroupKeyFeedsOnlyIdenticalBoundTransitions) {
 }
 
 TEST(HighProgramTest, DecimalReductionSurvivesPlanImportAndBinding) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("decimal_roots_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -8158,6 +8169,7 @@ TEST(HighProgramTest, DecimalReductionSurvivesPlanImportAndBinding) {
 }
 
 TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("reduce_ssa_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -8218,6 +8230,7 @@ TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {
 }
 
 TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
             Column("v", ValueType::kInt64)});
@@ -9106,6 +9119,7 @@ TEST(HighProgramTest, MaskedCallUsesBoundRegionOnlyForLiveRows) {
 }
 
 TEST(HighProgramTest, MaskedCallPreservesSelectionAndFirstError) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   struct Calls : EvaluationContext {
     std::vector<int64_t> seen;
     StatusOr<std::vector<Value>> RunSubquery(const SelectStatement&,
@@ -13431,17 +13445,26 @@ TEST(HighProgramTest, InputStagePromotionStaysLocalAndReadsSelectedRows) {
   };
 
   // Evict the process-wide JIT cache before each binding so R4b cache-hit
-  // promotion does not mask the cold per-worker warmup assertions.
+  // promotion does not mask warmup vs worker-shared counter assertions.
   (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   check(binding, 0);
   check(binding, promoted);
   (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   auto worker = binding.CloneForWorker();
-  check(worker, promoted);
+  // CloneForWorker shares the R4b row counter (already 6 >= 6), so the worker
+  // promotes immediately even after cache eviction.
   check(worker, 2 * promoted);
+  check(worker, 3 * promoted);
   input.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
-  check(binding, 3 * promoted);
-  check(worker, 4 * promoted);
+  check(binding, 4 * promoted);
+  check(worker, 5 * promoted);
+  // A distinct BatchExpression keeps an independent R4b row counter.
+  input.SetSelection(std::array<uint32_t, 3>{0, 1, 2});
+  input.MaterializeSelection();
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  BatchExpression fresh(column, schema, 0);
+  check(fresh, 5 * promoted);
+  check(fresh, 6 * promoted);
 }
 
 TEST(HighProgramTest, SnapshotSourceStopsAtOrderAndRebindsAfterEdit) {
@@ -13928,6 +13951,7 @@ TEST(HighProgramTest, MergeAndBandJoinOrderHoldsUnderForcedSpillAndRebind) {
 }
 
 TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema(
       "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
   const Expression e0 = BinaryExpressionExp(

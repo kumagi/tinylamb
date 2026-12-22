@@ -511,7 +511,8 @@ class ParallelTableScanSource final : public PipelineSource {
     };
     mutable std::array<PackedBinding, 4> compressed;
     const JitInt64Kernels* BindPacked(std::span<const JitPackedLayout> layouts,
-                                      size_t rows) const;
+                                      size_t rows,
+                                      JitCompileSink jit_sink = {}) const;
   };
   std::variant<std::monostate, ScanPredicate, BatchExpression::Bytecode>
       row_filter_batch_;
@@ -779,8 +780,11 @@ class ProjectOp final : public PipelineOperator {
     std::vector<Output> outputs;
     size_t bound_count{};
     bool wide{};
-    mutable std::once_flag compile_wide;
-    mutable std::optional<JitInt64Kernels> wide_kernel;
+    size_t threshold{SIZE_MAX};
+    mutable std::atomic<size_t> rows_seen{0};
+    mutable LambSelectionKernel call_guard_jit;
+    std::unique_ptr<LambSelectionKernel[]> output_jit;
+    mutable R4bSlot<JitInt64Kernels> wide_slot;
     struct GuardedStage {
       struct SlotBound {
         ValueType type{ValueType::kNull};

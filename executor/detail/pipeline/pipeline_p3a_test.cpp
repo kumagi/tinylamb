@@ -6302,6 +6302,7 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bParallelPermutationsBitExact) {
 }
 
 TEST(PipelineP3aTest, UngroupedIntAggRunsSingleGroupKernel) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema in_schema("t", {Column("x", ValueType::kInt64)});
   const Schema out_schema(
       "out",

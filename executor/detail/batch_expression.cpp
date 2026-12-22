@@ -13,7 +13,9 @@ namespace tinylamb {
 BatchExpression::BatchExpression(const Expression& expression,
                                  const Schema& schema,
                                  std::optional<size_t> output)
-    : code_(Bind(expression, schema, output)), predicate_(!output) {}
+    : code_(Bind(expression, schema, output)),
+      rows_seen_(std::make_shared<std::atomic<size_t>>(0)),
+      predicate_(!output) {}
 
 BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
                                                const Schema& schema,
@@ -34,8 +36,10 @@ BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
 }
 
 BatchExpression BatchExpression::CloneForWorker() const {
-  // Share immutable bytecode. Each worker owns its promotion and JIT handles.
+  // Share immutable bytecode and the R4b row counter; each worker owns its
+  // own JIT handle.
   BatchExpression copy(predicate_);
+  copy.rows_seen_ = rows_seen_;
   if (auto* stage = std::get_if<LambProjectionStage::Bound>(&code_))
     copy.code_.emplace<LambProjectionStage::Bound>(
         stage->stage, stage->literals, std::nullopt);
@@ -57,15 +61,16 @@ StatusOr<ColumnVector> BatchExpression::Bytecode::Evaluate(
   return program->TryEvaluateBatch(input);
 }
 
-StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
-                                                 const Schema& schema,
-                                                 size_t threshold,
-                                                 size_t early_threshold,
-                                                 size_t& jit_batches) {
+StatusOr<ColumnVector> BatchExpression::Evaluate(
+    const DataChunk& input, const Schema& schema, size_t threshold,
+    size_t early_threshold, size_t& jit_batches, JitCompileSink jit_sink) {
   if (Empty()) return Status::kInvalidArgument;
   auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
   auto* bytecode = std::get_if<Bytecode>(&code_);
-  rows_seen_ += input.Size();
+  if (!rows_seen_) rows_seen_ = std::make_shared<std::atomic<size_t>>(0);
+  const bool reached =
+      R4bGate::ObserveRows(*rows_seen_, input.Size(), threshold,
+                           early_threshold, kDefaultVectorSize);
   if (!attempted_) {
     auto bind_stage = [&](auto&& resolve) {
       std::vector<LambScalar::DecimalInput> decimals;
@@ -102,14 +107,15 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
       PlanStageRegions(sp, projs);
       return sp;
     };
-    if (rows_seen_ >= threshold ||
-        (rows_seen_ >= early_threshold && input.Size() >= kDefaultVectorSize)) {
+    if (reached) {
       attempted_ = true;
-      if (stage) {
+      if (stage && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
         const StageProgram sp = build_stage_program();
         (void)bind_stage([&](LambScalar::DecimalInputs frames) {
-          return JitInt64Kernels::CompileStage(stage->stage.program, nullptr,
-                                               frames, &sp);
+          auto k = JitInt64Kernels::CompileStage(stage->stage.program, nullptr,
+                                                 frames, &sp);
+          jit_sink.RecordIfFresh(k);
+          return k;
         });
       }
     } else if (stage && !input.Empty() && threshold != SIZE_MAX &&
@@ -130,7 +136,8 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
     bool attempted = false;
     // Like bytecode, Projection binds by ordinal. AdoptColumns drops names
     // when constructing the augmented CSE layout.
-    auto result = stage->Evaluate(input, schema, &attempted, predicate_);
+    auto result = stage->Evaluate(input, schema, &attempted, predicate_,
+                                  nullptr, jit_sink);
     if (attempted) ++jit_batches;
     return result;
   }

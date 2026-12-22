@@ -260,9 +260,10 @@ TEST(PipelineP3bTest, LazyCrossResidualPromotesEachWorkerAfterSelection) {
   ASSERT_EQ(join.OpenParallel(&ctx, 2), Status::kSuccess);
 
   size_t expected_jit = 0;
+  size_t total_rows = 0;
   for (size_t worker : {0U, 1U}) {
-    // Evict cached kernels between workers so R4b cache-hit promotion does not
-    // mask the cold per-worker warmup check.
+    // Evict cached kernels between workers so worker 1 exercises the shared
+    // R4b row counter rather than a process-wide JIT cache hit.
     (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
     DataChunk out;
     for (size_t i = 1; i <= batches; ++i) {
@@ -274,9 +275,10 @@ TEST(PipelineP3bTest, LazyCrossResidualPromotesEachWorkerAfterSelection) {
       EXPECT_EQ(out.PositionAt(0), RowPosition(9, 3));
       EXPECT_EQ(out.RowAt(0)[0], Value(2));
       EXPECT_EQ(out.RowAt(out.Size() - 1)[1], Value(4));
+      total_rows += kDefaultVectorSize;
       if (JitInt64Kernels::Available() &&
           !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
-          i * kDefaultVectorSize >=
+          total_rows >=
               std::min(JitDefaultThresholdRows(), JitEarlyPromotionRows()))
         ++expected_jit;
     }

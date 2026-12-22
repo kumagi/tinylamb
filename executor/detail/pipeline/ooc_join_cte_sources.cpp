@@ -2779,9 +2779,10 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
                             /*position_from_left=*/true);
     if (!pw.residual) return !out->Empty();
     size_t jit_batches = 0;
-    auto result = pw.residual->Evaluate(*out, cross_ctx_->combined_schema,
-                                        residual_threshold_,
-                                        residual_early_threshold_, jit_batches);
+    auto result = pw.residual->Evaluate(
+        *out, cross_ctx_->combined_schema, residual_threshold_,
+        residual_early_threshold_, jit_batches,
+        ctx ? ctx->JitSink() : JitCompileSink{});
     if (jit_batches)
       residual_jit_batches_.fetch_add(jit_batches, std::memory_order_relaxed);
     const size_t n = out->Size();

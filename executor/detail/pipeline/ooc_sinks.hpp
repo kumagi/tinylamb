@@ -652,6 +652,9 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<std::optional<BatchExpression>> agg_child_programs_;
   std::optional<JitGroupAggKernel> group_agg_jit_;
   std::vector<JitGroupAggSpec> group_agg_jit_specs_;
+  std::shared_ptr<std::atomic<size_t>> group_agg_jit_rows_;
+  bool group_agg_jit_attempted_{false};
+  bool group_agg_jit_lookup_done_{false};
   size_t folded_rows_{};
   uint64_t represented_rows_{}, representative_rows_{};
   uint64_t group_agg_jit_batches_{0};

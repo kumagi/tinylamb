@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_BATCH_EXPRESSION_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_BATCH_EXPRESSION_HPP
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -81,12 +82,14 @@ class BatchExpression {
                                                 const Schema& schema,
                                                 size_t threshold,
                                                 size_t early_threshold,
-                                                size_t& jit_batches);
+                                                size_t& jit_batches,
+                                                JitCompileSink jit_sink = {});
 
  private:
   explicit BatchExpression(bool predicate) : predicate_(predicate) {}
   Binding code_;
-  size_t rows_seen_{};
+  // Shared across CloneForWorker() so R4b observes aggregate worker volume.
+  std::shared_ptr<std::atomic<size_t>> rows_seen_;
   bool attempted_{};
   bool cache_checked_{};
   bool predicate_;

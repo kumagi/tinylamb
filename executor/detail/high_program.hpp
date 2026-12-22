@@ -22,6 +22,7 @@
 #include "common/constants.hpp"
 #include "common/set_operation.hpp"
 #include "executor/detail/lamb_value.hpp"
+#include "executor/detail/r4b_gate.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/jit.hpp"
@@ -208,11 +209,15 @@ struct LambDecimalKernelCache {
 
   template <typename Compile>
   [[nodiscard]] const JitInt64Kernels* GetOrCompile(
-      std::span<const LambScalar::DecimalInput> key, Compile&& compile) {
+      std::span<const LambScalar::DecimalInput> key, Compile&& compile,
+      JitCompileSink sink = {}) {
     Slot* slot = FindOrClaim(key);
     if (!slot) return nullptr;
     if (!slot->promoted.load(std::memory_order_acquire)) {
-      std::call_once(slot->promote, [&] { slot->kernel = compile(); });
+      std::call_once(slot->promote, [&] {
+        slot->kernel = compile();
+        sink.RecordIfFresh(slot->kernel);
+      });
       slot->promoted.store(true, std::memory_order_release);
     }
     return slot->kernel ? &*slot->kernel : nullptr;
@@ -277,7 +282,9 @@ struct LambProjectionStage {
     std::shared_ptr<LambDecimalKernelCache> decimal_kernels{};
     [[nodiscard]] StatusOr<ColumnVector> Evaluate(
         const DataChunk& input, const Schema& schema, bool* attempted,
-        bool require_names = true) const;
+        bool require_names = true,
+        const JitInt64Kernels* override_kernel = nullptr,
+        JitCompileSink jit_sink = {}) const;
   };
   // In output order. The returned program has one binding frame and
   // explicit result IDs, including repeated uses of the same result.

@@ -2060,49 +2060,6 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
 }
 
 namespace {
-template <typename Slot, typename Lookup, typename Compile>
-const JitInt64Kernels* BindSelectionSlot(std::atomic<size_t>& row_counter,
-                                         Slot& slot, size_t rows,
-                                         size_t threshold, Lookup lookup,
-                                         Compile compile) {
-  if (threshold == SIZE_MAX) return nullptr;
-  // Keep counting up to threshold even after an R4b cache hit so callers
-  // sharing this counter (e.g. ProjectOp::TryRunFusedStage) still observe
-  // true row volume when deciding whether to compile an uncached fused kernel.
-  bool reached = true;
-  if (row_counter.load(std::memory_order_relaxed) < threshold) {
-    const auto before = row_counter.fetch_add(rows, std::memory_order_relaxed);
-    reached = before >= threshold || rows >= threshold - before;
-  }
-  if (slot.promoted.load(std::memory_order_acquire))
-    return slot.kernel ? &*slot.kernel : nullptr;
-  if (!reached) {
-    // R4b: probe the process-wide JIT cache once per binding without
-    // compiling or blocking so already-resident kernels skip warmup.
-    if (rows > 0 &&
-        !slot.lookup_done.exchange(true, std::memory_order_relaxed) &&
-        !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-      if (auto cached = lookup()) {
-        std::call_once(slot.promote, [&] { slot.kernel = std::move(cached); });
-        slot.promoted.store(true, std::memory_order_release);
-        return slot.kernel ? &*slot.kernel : nullptr;
-      }
-    }
-    return nullptr;
-  }
-  std::call_once(slot.promote, [&] { slot.kernel = compile(); });
-  slot.promoted.store(true, std::memory_order_release);
-  return slot.kernel ? &*slot.kernel : nullptr;
-}
-
-template <typename Lookup, typename Compile>
-const JitInt64Kernels* BindSelectionKernel(LambSelectionKernel& binding,
-                                           size_t rows, size_t threshold,
-                                           Lookup lookup, Compile compile) {
-  return BindSelectionSlot(binding.rows, binding, rows, threshold,
-                           std::move(lookup), std::move(compile));
-}
-
 [[nodiscard]] StageProgram BuildPlannedStage(
     const LambScalar* filter, std::span<const LambScalar* const> projections,
     std::span<const size_t> in_cols = {},
@@ -2133,34 +2090,64 @@ const JitInt64Kernels* BindSelectionKernel(LambSelectionKernel& binding,
       nullptr, std::span<const LambScalar* const>(&prog, 1), in_cols);
 }
 
-void CompileBoundStage(LambProjectionStage::Bound& bound,
-                       const Schema& schema) {
-  bound.kernel_decimals.clear();
-  const StageProgram sp = BuildSinglePlannedStage(bound.stage);
-  if (HasNumericStageInput(bound.stage.program)) {
-    std::vector<LambScalar::DecimalInput> decimals;
-    const bool packed =
-        AppendDeclaredStageDecimals(schema, bound.stage, decimals);
-    const std::span<const LambScalar::DecimalInput> frame(decimals);
-    const LambScalar::DecimalInputs frames =
-        packed ? LambScalar::DecimalInputs(&frame, 1)
-               : LambScalar::DecimalInputs{};
-    bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program, nullptr,
-                                                 frames, &sp);
-    if (bound.kernel) {
-      if (packed) bound.kernel_decimals = std::move(decimals);
-      bound.decimal_kernels = std::make_shared<LambDecimalKernelCache>();
-    }
-    return;
+const JitInt64Kernels* ResolveBoundStageKernel(
+    const LambProjectionStage::Bound& bound, const DataChunk& input,
+    const Schema& schema, LambSelectionKernel& binding, bool reached,
+    size_t threshold, JitCompileSink sink) {
+  const size_t n = input.Size();
+  if (!JitInt64Kernels::Available() || threshold == SIZE_MAX || n == 0 ||
+      n > kDefaultVectorSize || !input.HasNamedLayout(schema)) {
+    return nullptr;
   }
-  bound.kernel =
-      JitInt64Kernels::CompileStage(bound.stage.program, nullptr, {}, &sp);
+  const bool has_numeric = HasNumericStageInput(bound.stage.program);
+  std::vector<LambScalar::Input> views;
+  std::vector<LambScalar::DecimalInput> decimals;
+  if (!BindStageInputs(input, bound.stage, views,
+                       has_numeric ? &decimals : nullptr)) {
+    return nullptr;
+  }
+  if (!HasPackedDecimal(decimals)) {
+    return R4bGate::ResolveWithDecision(
+        reached, binding, n, threshold,
+        [&] {
+          const StageProgram sp = BuildSinglePlannedStage(bound.stage);
+          return JitInt64Kernels::LookupStage(bound.stage.program, nullptr, {},
+                                              &sp);
+        },
+        [&] {
+          const StageProgram sp = BuildSinglePlannedStage(bound.stage);
+          return JitInt64Kernels::CompileStage(bound.stage.program, nullptr, {},
+                                               &sp);
+        },
+        sink);
+  }
+  std::call_once(binding.init_decimal, [&] {
+    binding.decimal_kernels = std::make_unique<LambDecimalKernelCache>();
+  });
+  auto* slot = binding.decimal_kernels->FindOrClaim(decimals);
+  if (!slot) return nullptr;
+  const std::span<const LambScalar::DecimalInput> frame(decimals);
+  const LambScalar::DecimalInputs frames(&frame, 1);
+  return R4bGate::ResolveWithDecision(
+      reached, *slot, n, threshold,
+      [&] {
+        const StageProgram sp = BuildSinglePlannedStage(bound.stage);
+        return JitInt64Kernels::LookupStage(bound.stage.program, nullptr,
+                                            frames, &sp);
+      },
+      [&] {
+        const StageProgram sp = BuildSinglePlannedStage(bound.stage);
+        return JitInt64Kernels::CompileStage(bound.stage.program, nullptr,
+                                             frames, &sp);
+      },
+      sink);
 }
 
 }  // namespace
 
 const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
-    std::span<const JitPackedLayout> layouts, size_t rows) const {
+    std::span<const JitPackedLayout> layouts, size_t rows,
+    JitCompileSink jit_sink) const {
   if (!JitInt64Kernels::Available()) return nullptr;
   // The physical column count and operand mapping are immutable for this
   // activation. Publish each observed layout tuple exactly once. Compare
@@ -2174,8 +2161,8 @@ const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
                             std::span(binding.layouts).first(slot_count)))
       continue;
     const auto bound_layouts = std::span(binding.layouts).first(slot_count);
-    return BindSelectionKernel(
-        binding.selection, rows, threshold,
+    return R4bGate::Resolve(
+        binding.selection.rows, binding.selection, rows, threshold,
         [&] {
           return JitInt64Kernels::LookupPackedSelection(
               cold.stage.program, bound_layouts, input_columns);
@@ -2183,7 +2170,8 @@ const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
         [&] {
           return JitInt64Kernels::CompilePackedSelection(
               cold.stage.program, bound_layouts, input_columns);
-        });
+        },
+        jit_sink);
   }
   return nullptr;
 }
@@ -3614,7 +3602,8 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     run_level[i] = pred_plan.run_level;
   }
   const auto* kernel =
-      predicate->BindPacked(std::span(layouts).first(columns.size()), n);
+      predicate->BindPacked(std::span(layouts).first(columns.size()), n,
+                            ctx ? ctx->JitSink() : JitCompileSink{});
   if (!kernel) return false;
   RETURN_IF_FAIL(ctx->CheckCancelled());
   out_sel->resize(n);
@@ -6672,10 +6661,11 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
                      : input.HasLayout(schema)) &&
       BindStageInputs(input, filter.stage, views,
                       has_numeric ? &decimals : nullptr)) {
+    const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
     const JitInt64Kernels* kernel = nullptr;
     if (!HasPackedDecimal(decimals)) {
-      kernel = BindSelectionKernel(
-          binding, n, threshold,
+      kernel = R4bGate::Resolve(
+          binding.rows, binding, n, threshold,
           [&] {
             return JitInt64Kernels::LookupSelection(filter.stage.program, {},
                                                     stage_program);
@@ -6683,13 +6673,14 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
           [&] {
             return JitInt64Kernels::CompileSelection(filter.stage.program, {},
                                                      stage_program);
-          });
+          },
+          sink);
     } else if (threshold != SIZE_MAX) {
       std::call_once(binding.init_decimal, [&] {
         binding.decimal_kernels = std::make_unique<LambDecimalKernelCache>();
       });
       if (auto* slot = binding.decimal_kernels->FindOrClaim(decimals)) {
-        kernel = BindSelectionSlot(
+        kernel = R4bGate::Resolve(
             binding.rows, *slot, n, threshold,
             [&] {
               return JitInt64Kernels::LookupSelection(filter.stage.program,
@@ -6698,7 +6689,8 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
             [&] {
               return JitInt64Kernels::CompileSelection(filter.stage.program,
                                                        decimals, stage_program);
-            });
+            },
+            sink);
       }
     }
     if (kernel) {
@@ -6819,7 +6811,8 @@ StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
 
 StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
     const DataChunk& input, const Schema& schema, bool* attempted,
-    bool require_names) const {
+    bool require_names, const JitInt64Kernels* override_kernel,
+    JitCompileSink jit_sink) const {
   *attempted = false;
   if (!stage.program.outputs.empty()) return Status::kInvalidArgument;
   RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
@@ -6832,17 +6825,21 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   const auto* rows = input.HasSelection() ? input.Selection().data() : nullptr;
   std::optional<LambStageArena> arena;
   if (stage.program.NeedsArena()) arena.emplace();
-  const bool has_numeric = kernel && HasNumericStageInput(stage.program);
+  const JitInt64Kernels* base_kernel =
+      override_kernel ? override_kernel : (kernel ? &*kernel : nullptr);
+  const bool has_numeric = base_kernel && HasNumericStageInput(stage.program);
   std::vector<LambScalar::Input> views;
   std::vector<LambScalar::DecimalInput> decimals;
-  if (kernel && input.Size() <= kDefaultVectorSize &&
+  if (base_kernel && !input.Empty() && input.Size() <= kDefaultVectorSize &&
       (require_names ? input.HasNamedLayout(schema)
                      : input.HasLayout(schema)) &&
       BindStageInputs(input, stage, views, has_numeric ? &decimals : nullptr)) {
     if (!HasPackedDecimal(decimals)) decimals.clear();
     const JitInt64Kernels* active = nullptr;
     std::optional<JitInt64Kernels> local_kernel;
-    if (decimals == kernel_decimals) {
+    if (override_kernel != nullptr) {
+      active = override_kernel;
+    } else if (decimals == kernel_decimals) {
       active = &*kernel;
     } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
       auto compile = [&] {
@@ -6855,9 +6852,10 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
                                              &sp);
       };
       if (decimal_kernels) {
-        active = decimal_kernels->GetOrCompile(decimals, compile);
+        active = decimal_kernels->GetOrCompile(decimals, compile, jit_sink);
       } else {
         local_kernel = compile();
+        jit_sink.RecordIfFresh(local_kernel);
         if (local_kernel) active = &*local_kernel;
       }
     }
@@ -6908,10 +6906,9 @@ StatusOr<bool> ProjectOp::TryRunFusedStage(PipelineContext* ctx,
   // Only the path that publishes a batch may consume eligibility credit.
   const size_t before =
       filter.compiled_->flat.rows.load(std::memory_order_relaxed);
-  const bool allow_jit =
-      JitInt64Kernels::Available() && filter.compiled_->threshold != SIZE_MAX;
-  const bool native = allow_jit && (before >= filter.compiled_->threshold ||
-                                    n >= filter.compiled_->threshold - before);
+  const bool native =
+      JitInt64Kernels::Available() &&
+      R4bGate::WouldReach(before, n, filter.compiled_->threshold);
   bool ran_native = false;
   ASSIGN_OR_RETURN(
       bool, ran,
@@ -7105,8 +7102,20 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
           append(item->stage);
     return consume(programs, columns);
   };
-  // R4b: promote a fused filter-project pair immediately when its compiled
-  // stage is already resident in the JIT cache, without compiling or blocking.
+  const bool allow_compile = native;
+  const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
+  auto lookup_wide = [&] {
+    return bind([&](const auto& programs, const auto& columns) {
+      const StageProgram* sp = projection.stage_program.ops.empty()
+                                   ? nullptr
+                                   : &projection.stage_program;
+      return JitInt64Kernels::LookupStage(programs, nullptr, columns,
+                                          decimal_frames, sp);
+    });
+  };
+  // R4b: promote a fused filter-project pair or standalone wide projection
+  // immediately when its compiled stage is already resident in the JIT cache,
+  // without compiling or blocking.
   if (!native && filter && stage && JitInt64Kernels::Available() &&
       filter->compiled_->threshold != SIZE_MAX) {
     if (filter->fused_project_.lock() == compiled_ &&
@@ -7131,6 +7140,27 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
           filter->fused_decimals_ = flat_decimals;
           native = true;
         }
+      }
+    }
+  } else if (!native && !filter && JitInt64Kernels::Available() &&
+             projection.threshold != SIZE_MAX) {
+    auto no_compile = []() -> std::optional<JitInt64Kernels> {
+      return std::nullopt;
+    };
+    if (flat_decimals.empty()) {
+      native = R4bGate::ResolveWithDecision(false, projection.wide_slot, n,
+                                            projection.threshold, lookup_wide,
+                                            no_compile) != nullptr;
+    } else {
+      std::call_once(projection.init_wide_decimal, [&] {
+        projection.wide_decimal_kernels =
+            std::make_unique<LambDecimalKernelCache>();
+      });
+      if (auto* slot =
+              projection.wide_decimal_kernels->FindOrClaim(flat_decimals)) {
+        native =
+            R4bGate::ResolveWithDecision(false, *slot, n, projection.threshold,
+                                         lookup_wide, no_compile) != nullptr;
       }
     }
   }
@@ -7294,9 +7324,14 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   } else {
     const JitInt64Kernels* kernel = nullptr;
     if (filter) {
-      if (filter->fused_project_.lock() != compiled_ ||
-          filter->fused_decimals_ != flat_decimals) {
-        filter->fused_ = compile();
+      if (allow_compile && (filter->fused_project_.lock() != compiled_ ||
+                            filter->fused_decimals_ != flat_decimals)) {
+        if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+          filter->fused_ = compile();
+          sink.RecordIfFresh(filter->fused_);
+        } else {
+          filter->fused_.reset();
+        }
         filter->fused_project_ = compiled_;
         filter->fused_decimals_ = flat_decimals;
       }
@@ -7339,8 +7374,9 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
             }
             return true;
           };
-      if (single) {
+      if (single && allow_compile) {
         std::call_once(projection.init_guarded, [&] {
+          if (platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) return;
           const size_t nslots = single->stage.inputs.size();
           std::vector<const ZoneMap*> zms(nslots, nullptr);
           std::vector<Guard<const ZoneMap*>> g_zms;
@@ -7393,6 +7429,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                                          : &projection.stage_program;
             if (auto gk = JitInt64Kernels::CompileStage(
                     single->stage.program, nullptr, {}, sp, &guards)) {
+              sink.RecordIfFresh(gk);
               projection.guarded_stage.emplace(
                   SharedCompiledProject::GuardedStage{std::move(bounds),
                                                       std::move(*gk)});
@@ -7405,17 +7442,21 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
         }
       }
       if (!kernel) {
-        std::call_once(projection.compile_wide,
-                       [&] { projection.wide_kernel = compile(); });
-        kernel = projection.wide_kernel ? &*projection.wide_kernel : nullptr;
+        kernel = R4bGate::ResolveWithDecision(
+            allow_compile, projection.wide_slot, n, projection.threshold,
+            lookup_wide, compile, sink);
       }
     } else {
       std::call_once(projection.init_wide_decimal, [&] {
         projection.wide_decimal_kernels =
             std::make_unique<LambDecimalKernelCache>();
       });
-      kernel =
-          projection.wide_decimal_kernels->GetOrCompile(flat_decimals, compile);
+      if (auto* slot =
+              projection.wide_decimal_kernels->FindOrClaim(flat_decimals)) {
+        kernel = R4bGate::ResolveWithDecision(allow_compile, *slot, n,
+                                              projection.threshold, lookup_wide,
+                                              compile, sink);
+      }
     }
     if (!kernel) return false;
     RETURN_IF_FAIL(check());
@@ -7697,6 +7738,9 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
     : expressions_(std::move(expressions)),
       input_schema_(std::move(input_schema)) {
   auto compiled = std::make_shared<SharedCompiledProject>();
+  compiled->threshold = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")
+                            ? SIZE_MAX
+                            : JitDefaultThresholdRows();
   compiled->has_query =
       std::ranges::any_of(expressions_, [](const NamedExpression& named) {
         return ExprContainsQuery(named.expression);
@@ -7708,9 +7752,6 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         stage->masked_call) {
       compiled->call_guard = BatchExpression::Bind(
           expr->AsBinaryExpression().Left(), input_schema_, 0);
-      if (auto* bound =
-              std::get_if<LambProjectionStage::Bound>(&compiled->call_guard))
-        CompileBoundStage(*bound, input_schema_);
     }
   }
   for (const NamedExpression& named : expressions_) {
@@ -7844,10 +7885,13 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           PlanStageRegions(compiled->stage_program, projs);
         }
       }
-      if (!compiled->wide)
-        for (auto& output : outputs)
-          if (auto* map = std::get_if<LambProjectionStage::Bound>(&output))
-            CompileBoundStage(*map, input_schema_);
+      if (!compiled->wide &&
+          std::ranges::any_of(outputs, [](const auto& output) {
+            return std::holds_alternative<LambProjectionStage::Bound>(output);
+          })) {
+        compiled->output_jit =
+            std::make_unique<LambSelectionKernel[]>(outputs.size());
+      }
       // A stale descriptor or any bytecode fallback invalidates the pair.
       if (matches && !stage->result_slots.empty())
         matches = stage->items.size() == 1 && compiled->dag &&
@@ -7951,7 +7995,17 @@ Status ProjectOp::Process(PipelineContext* ctx, const DataChunk& input,
     const auto& guard = compiled_->call_guard;
     bool attempted = false;
     auto* stage = std::get_if<LambProjectionStage::Bound>(&guard);
-    auto left = stage ? stage->Evaluate(input, input_schema_, &attempted)
+    const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
+    const JitInt64Kernels* guard_kernel = nullptr;
+    if (stage) {
+      const bool reached = R4bGate::ObserveRows(
+          compiled_->rows_seen, input.Size(), compiled_->threshold);
+      guard_kernel = ResolveBoundStageKernel(*stage, input, input_schema_,
+                                             compiled_->call_guard_jit, reached,
+                                             compiled_->threshold, sink);
+    }
+    auto left = stage ? stage->Evaluate(input, input_schema_, &attempted, true,
+                                        guard_kernel, sink)
                       : std::get<BatchExpression::Bytecode>(guard)
                             .program->TryEvaluateBatch(input);
     if (attempted && ctx)
@@ -8008,9 +8062,14 @@ Status ProjectOp::ProcessOwned(PipelineContext* ctx, DataChunk* input,
 Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                                   DataChunk* output, DataChunk* owned) {
   RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
+  const bool reached = (compiled_->wide || compiled_->output_jit != nullptr) &&
+                       R4bGate::ObserveRows(compiled_->rows_seen, input.Size(),
+                                            compiled_->threshold);
   if (compiled_->wide) {
+    const bool native = JitInt64Kernels::Available() && reached;
     ASSIGN_OR_RETURN(bool, ran,
-                     TryRunStage(ctx, input, output, owned, nullptr));
+                     TryRunStage(ctx, input, output, owned, nullptr, native));
     if (ran) return Status::kSuccess;
   }
   std::vector<ColumnVector> cols;
@@ -8047,7 +8106,14 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
     }
     if (auto map = std::get_if<LambProjectionStage::Bound>(&binding)) {
       bool attempted = false;
-      auto result = map->Evaluate(input, input_schema_, &attempted);
+      const JitInt64Kernels* map_kernel =
+          compiled_->output_jit
+              ? ResolveBoundStageKernel(*map, input, input_schema_,
+                                        compiled_->output_jit[i], reached,
+                                        compiled_->threshold, sink)
+              : nullptr;
+      auto result = map->Evaluate(input, input_schema_, &attempted, true,
+                                  map_kernel, sink);
       if (attempted && ctx)
         ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
       if (!result.HasValue()) return result.GetStatus();

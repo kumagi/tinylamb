@@ -4002,6 +4002,7 @@ TEST(PipelineP3aTest,
 
 TEST(PipelineP3aTest,
      ProjectOpSingleOutputStageInputGuardsFallbackAndCachedOperatorChain) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema in_schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});

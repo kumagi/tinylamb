@@ -5531,6 +5531,7 @@ TEST(PipelineP3bTest, ReductionSharesDecimalBeforeFixedWidthTransitions) {
 
 TEST(PipelineP3bTest,
      DecimalReductionKeepsSelectedWordsUntilAllTransitionsFinish) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("x", ValueType::kNumeric)});
   const auto x = ColumnValueExp("t.x");
@@ -5672,6 +5673,7 @@ TEST(PipelineP3bTest, DecimalReductionSharesNullableInputsAcrossTransitions) {
 }
 
 TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const Schema output(
       "o", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
@@ -14999,6 +15001,7 @@ TEST(PipelineP3bTest,
 }
 
 TEST(PipelineP3bTest, UngroupedAggFusedSumDoubleLazyCompileAndMixedSiblingJit) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("ng0_agg_jit_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -15530,6 +15533,7 @@ TEST(PipelineP3bTest, TwoLevelCorrelatedSubqueryPreservesAncestorCaptures) {
 }
 
 TEST(PipelineP3bTest, GroupedJitAggExceedingL2PrefetchThresholdMatchesExact) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   constexpr size_t kGroups = 5000;
   constexpr size_t kBatch = 1024;
   const std::array<JitGroupAggSpec, 6> layout_specs{{
@@ -15665,6 +15669,244 @@ TEST(PipelineP3bTest, GroupedJitAggExceedingL2PrefetchThresholdMatchesExact) {
       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
     EXPECT_GE(ctx.lamb_group_jit_batches.load(), 12U);
   }
+}
+
+TEST(PipelineP3bTest, R4bGateZeroAndOneRowNoCompileSharedWorkersAndTelemetry) {
+  std::atomic<size_t> counter{0};
+  EXPECT_FALSE(R4bGate::WouldReach(0, 0, 0));
+  EXPECT_FALSE(R4bGate::WouldReach(10, 0, 1));
+  EXPECT_FALSE(R4bGate::WouldReach(0, 100, SIZE_MAX));
+  EXPECT_TRUE(R4bGate::WouldReach(SIZE_MAX - 2, 10, SIZE_MAX - 1));
+  EXPECT_FALSE(R4bGate::ObserveRows(counter, 0, 0));
+  EXPECT_FALSE(R4bGate::ObserveRows(counter, 100, SIZE_MAX));
+  EXPECT_EQ(counter.load(), 0U);
+  counter.store(SIZE_MAX - 2);
+  EXPECT_TRUE(R4bGate::ObserveRows(counter, 10, SIZE_MAX - 1));
+  EXPECT_EQ(counter.load(), SIZE_MAX);
+  EXPECT_TRUE(R4bGate::ObserveRows(counter, 1, SIZE_MAX - 1));
+
+  std::atomic<uint64_t> compile_ns{0};
+  std::atomic<uint64_t> compiles{0};
+  const JitCompileSink sink{&compile_ns, &compiles};
+  sink.RecordMs(std::numeric_limits<double>::quiet_NaN());
+  sink.RecordMs(-1.0);
+  sink.RecordMs(std::numeric_limits<double>::infinity());
+  EXPECT_EQ(compiles.load(), 3U);
+  EXPECT_EQ(compile_ns.load(), 0U);
+  sink.RecordMs(1e30);
+  EXPECT_EQ(compiles.load(), 4U);
+  EXPECT_EQ(compile_ns.load(),
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+
+  const bool jit_on = BytecodeEnabled() && JitInt64Kernels::Available() &&
+                      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  const Schema proj_in("t", {Column("x", ValueType::kInt64)});
+  const auto make_eq_expr = [] {
+    return std::vector<NamedExpression>{NamedExpression(
+        "eq",
+        BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))))};
+  };
+  const Schema agg_in(
+      "g", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema agg_out(
+      "o", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  const auto make_agg_chunk = [&](size_t rows, int64_t base) {
+    DataChunk ch(agg_in, rows);
+    for (size_t i = 0; i < rows; ++i) {
+      ch.Append(Row({Value(static_cast<int64_t>(i % 2)),
+                     Value(base + static_cast<int64_t>(i))}));
+    }
+    return ch;
+  };
+  const auto drain_agg = [&](PipelineContext& ctx, OocGroupAggSink& agg) {
+    std::vector<Row> rows;
+    EXPECT_EQ(agg.Combine(&ctx), Status::kSuccess);
+    auto src_or = agg.Finalize(&ctx);
+    EXPECT_TRUE(src_or.HasValue());
+    if (!src_or.HasValue()) return rows;
+    auto src = src_or.MoveValue();
+    EXPECT_EQ(src->Open(&ctx), Status::kSuccess);
+    DataChunk out;
+    for (;;) {
+      out.Reset();
+      auto has = src->NextBatch(&ctx, &out, 64);
+      EXPECT_TRUE(has.HasValue());
+      if (!has.HasValue() || !has.Value()) break;
+      for (size_t r = 0; r < out.Size(); ++r) rows.push_back(out.RowAt(r));
+    }
+    return rows;
+  };
+
+  {
+    const ScopedEnvVar default_thresh("TINYLAMB_JIT_THRESHOLD_ROWS", nullptr);
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+    PipelineContext pctx(nullptr, QueryMemoryGrant{});
+    ProjectOp proj(make_eq_expr(), proj_in);
+    ASSERT_SUCCESS(proj.Open(&pctx));
+    DataChunk empty_in(proj_in, 0);
+    DataChunk one_in(proj_in, 1);
+    one_in.Append(Row({Value(int64_t{1})}));
+    DataChunk out;
+    bool exhausted = false;
+    ASSERT_SUCCESS(proj.Process(&pctx, empty_in, &out, &exhausted));
+    EXPECT_EQ(out.Size(), 0U);
+    out.Reset();
+    ASSERT_SUCCESS(proj.Process(&pctx, one_in, &out, &exhausted));
+    ASSERT_EQ(out.Size(), 1U);
+    EXPECT_EQ(out.RowAt(0)[0], Value(int64_t{1}));
+    EXPECT_EQ(pctx.jit_compiles.load(), 0U);
+    EXPECT_EQ(pctx.jit_compile_ns.load(), 0U);
+    EXPECT_EQ(pctx.lamb_project_jit_batches.load(), 0U);
+
+    PipelineContext actx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink agg(
+        agg_in, {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
+        agg_out);
+    ASSERT_SUCCESS(agg.Init(&actx, 1));
+    ASSERT_SUCCESS(agg.Consume(&actx, 0, make_agg_chunk(0, 0)));
+    ASSERT_SUCCESS(agg.Consume(&actx, 0, make_agg_chunk(1, 7)));
+    const auto rows = drain_agg(actx, agg);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{0}), Value(int64_t{7})}));
+    EXPECT_EQ(actx.jit_compiles.load(), 0U);
+    EXPECT_EQ(actx.jit_compile_ns.load(), 0U);
+    EXPECT_EQ(actx.lamb_group_jit_batches.load(), 0U);
+  }
+
+  {
+    const ScopedEnvVar zero_thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "0");
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ProjectOp proj(make_eq_expr(), proj_in);
+    ASSERT_SUCCESS(proj.Open(&ctx));
+    DataChunk empty_in(proj_in, 0);
+    DataChunk out;
+    bool exhausted = false;
+    ASSERT_SUCCESS(proj.Process(&ctx, empty_in, &out, &exhausted));
+    OocGroupAggSink agg(
+        agg_in, {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
+        agg_out);
+    ASSERT_SUCCESS(agg.Init(&ctx, 1));
+    ASSERT_SUCCESS(agg.Consume(&ctx, 0, make_agg_chunk(0, 0)));
+    EXPECT_TRUE(drain_agg(ctx, agg).empty());
+    EXPECT_EQ(ctx.jit_compiles.load(), 0U);
+    EXPECT_EQ(ctx.jit_compile_ns.load(), 0U);
+  }
+
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    {
+      const ScopedEnvVar shared_thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "8");
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      OocGroupAggSink agg(
+          agg_in, {ColumnValueExp("k")},
+          {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
+          agg_out);
+      ASSERT_SUCCESS(agg.Init(&ctx, 2));
+      ASSERT_SUCCESS(agg.Consume(&ctx, 0, make_agg_chunk(5, 1)));
+      EXPECT_EQ(ctx.jit_compiles.load(), 0U);
+      ASSERT_SUCCESS(agg.Consume(&ctx, 1, make_agg_chunk(5, 10)));
+      const auto rows = drain_agg(ctx, agg);
+      ASSERT_EQ(rows.size(), 2U);
+      int64_t sum0 = 0;
+      int64_t sum1 = 0;
+      for (const Row& r : rows) {
+        (r[0].AsInt64() == 0 ? sum0 : sum1) = r[1].AsInt64();
+      }
+      EXPECT_EQ(sum0, (1 + 3 + 5) + (10 + 12 + 14));
+      EXPECT_EQ(sum1, (2 + 4) + (11 + 13));
+      if (jit_on) {
+        EXPECT_GE(ctx.jit_compiles.load(), 1U);
+        EXPECT_GE(ctx.lamb_group_jit_batches.load(), 1U);
+      }
+    }
+    {
+      const ScopedEnvVar high_thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "100000");
+      PipelineContext ctx2(nullptr, QueryMemoryGrant{});
+      OocGroupAggSink agg(
+          agg_in, {ColumnValueExp("k")},
+          {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
+          agg_out);
+      ASSERT_SUCCESS(agg.Init(&ctx2, 1));
+      ASSERT_SUCCESS(agg.Consume(&ctx2, 0, make_agg_chunk(1, 42)));
+      const auto rows = drain_agg(ctx2, agg);
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_EQ(rows[0], Row({Value(int64_t{0}), Value(int64_t{42})}));
+      EXPECT_EQ(ctx2.jit_compiles.load(), 0U);
+      EXPECT_EQ(ctx2.jit_compile_ns.load(), 0U);
+      if (jit_on) {
+        EXPECT_EQ(ctx2.lamb_group_jit_batches.load(), 1U);
+      }
+    }
+  }
+
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    DataChunk one_in(proj_in, 1);
+    one_in.Append(Row({Value(int64_t{2})}));
+    {
+      const ScopedEnvVar eager_thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      ProjectOp proj(make_eq_expr(), proj_in);
+      ASSERT_SUCCESS(proj.Open(&ctx));
+      DataChunk out;
+      bool exhausted = false;
+      ASSERT_SUCCESS(proj.Process(&ctx, one_in, &out, &exhausted));
+      ASSERT_EQ(out.Size(), 1U);
+      EXPECT_EQ(out.RowAt(0)[0], Value(int64_t{0}));
+      if (jit_on) {
+        EXPECT_GE(ctx.jit_compiles.load(), 1U);
+        EXPECT_EQ(ctx.lamb_project_jit_batches.load(), 1U);
+      }
+    }
+    {
+      const ScopedEnvVar high_thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "100000");
+      PipelineContext ctx2(nullptr, QueryMemoryGrant{});
+      ProjectOp proj(make_eq_expr(), proj_in);
+      ASSERT_SUCCESS(proj.Open(&ctx2));
+      DataChunk out;
+      bool exhausted = false;
+      ASSERT_SUCCESS(proj.Process(&ctx2, one_in, &out, &exhausted));
+      ASSERT_EQ(out.Size(), 1U);
+      EXPECT_EQ(out.RowAt(0)[0], Value(int64_t{0}));
+      EXPECT_EQ(ctx2.jit_compiles.load(), 0U);
+      EXPECT_EQ(ctx2.jit_compile_ns.load(), 0U);
+      if (jit_on) {
+        EXPECT_EQ(ctx2.lamb_project_jit_batches.load(), 1U);
+      }
+    }
+  }
+
+  PipelineGraph graph;
+  graph.output_schema = proj_in;
+  graph.capture_explain = true;
+  PipelineStage stage;
+  stage.id = 0;
+  stage.name = "R4bTelemetry";
+  stage.source = std::make_shared<RowVectorSource>(
+      std::vector<Row>{Row({Value(int64_t{1})})});
+  graph.stages.push_back(std::move(stage));
+  PipelineExecutor exec(nullptr, std::move(graph));
+  DataChunk out;
+  while (exec.NextBatch(&out) > 0) {
+  }
+  ASSERT_SUCCESS(exec.GetStatus());
+  const std::string explain = exec.ExplainPipeline();
+  std::ostringstream dumped;
+  exec.Dump(dumped, 0);
+  EXPECT_NE(explain.find("legacy_source_ms=0 jit_compiles="), std::string::npos)
+      << explain;
+  EXPECT_NE(explain.find(" jit_compile_ms="), std::string::npos) << explain;
+  EXPECT_NE(dumped.str().find("legacy_source_ms=0 jit_compiles="),
+            std::string::npos)
+      << dumped.str();
+  EXPECT_NE(dumped.str().find(" jit_compile_ms="), std::string::npos)
+      << dumped.str();
 }
 
 }  // namespace

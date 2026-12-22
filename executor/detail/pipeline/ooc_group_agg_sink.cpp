@@ -2849,41 +2849,74 @@ struct OocGroupAggSink::ChildStages {
   std::vector<size_t> outputs;
   std::vector<LambScalar::DecimalInput> declared_decimals;
   std::vector<std::pair<size_t, size_t>> declared_decimal_ranges;
-  mutable std::once_flag init_kernel;
-  mutable std::optional<JitInt64Kernels> kernel;
-  mutable std::once_flag init_fused_sum;
-  mutable std::optional<JitInt64Kernels> fused_sum_kernel;
+  // Separate row counters prevent a sub-threshold fused SUM(DOUBLE) batch
+  // that falls through to ChildBatch::Prepare from double-counting or
+  // compiling a redundant non-fused StageProgram kernel before fused_sum_slot.
+  mutable std::atomic<size_t> rows_seen{0};
+  mutable std::atomic<size_t> fused_sum_rows{0};
+  mutable R4bSlot<JitInt64Kernels> kernel_slot;
+  mutable R4bSlot<JitInt64Kernels> fused_sum_slot;
   mutable std::once_flag init_decimal;
   mutable std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
 
-  const JitInt64Kernels* EnsureKernel() const {
-    if (!want_jit) return nullptr;
-    std::call_once(init_kernel, [&] {
-      std::vector<const LambScalar*> programs;
-      if (dag)
-        programs.push_back(&dag->stage.program);
-      else
-        for (const auto& child : unique)
-          programs.push_back(&child.stage.program);
-      std::vector<std::span<const LambScalar::DecimalInput>> frames;
-      if (!declared_decimal_ranges.empty()) {
-        frames.reserve(declared_decimal_ranges.size());
-        for (const auto& [begin, len] : declared_decimal_ranges)
-          frames.emplace_back(declared_decimals.data() + begin, len);
-      }
-      kernel = JitInt64Kernels::CompileStage(programs, nullptr, {}, frames,
-                                             &stage_program);
-    });
-    return kernel ? &*kernel : nullptr;
+  template <typename Fn>
+  auto WithProgramsAndFrames(std::span<const LambScalar::DecimalInput> decimals,
+                             std::span<const std::pair<size_t, size_t>> ranges,
+                             Fn&& fn) const {
+    std::vector<const LambScalar*> programs;
+    if (dag)
+      programs.push_back(&dag->stage.program);
+    else
+      for (const auto& child : unique) programs.push_back(&child.stage.program);
+    std::vector<std::span<const LambScalar::DecimalInput>> frames;
+    if (!decimals.empty() && !ranges.empty()) {
+      frames.reserve(ranges.size());
+      for (const auto& [begin, len] : ranges)
+        frames.emplace_back(decimals.data() + begin, len);
+    }
+    return fn(programs, frames);
   }
 
-  const JitInt64Kernels* EnsureFusedSumKernel() const {
-    if (!want_jit || !fused_sum_eligible) return nullptr;
-    std::call_once(init_fused_sum, [&] {
-      fused_sum_kernel = JitInt64Kernels::CompileFusedSumDouble(
-          unique[0].stage.program, nullptr, &stage_program);
-    });
-    return fused_sum_kernel ? &*fused_sum_kernel : nullptr;
+  const JitInt64Kernels* EnsureKernel(size_t rows, size_t threshold,
+                                      JitCompileSink sink) const {
+    if (!want_jit || !JitInt64Kernels::Available()) return nullptr;
+    return R4bGate::Resolve(
+        rows_seen, kernel_slot, rows, threshold,
+        [&] {
+          return WithProgramsAndFrames(
+              declared_decimals, declared_decimal_ranges,
+              [&](const auto& programs, const auto& frames) {
+                return JitInt64Kernels::LookupStage(programs, nullptr, {},
+                                                    frames, &stage_program);
+              });
+        },
+        [&] {
+          return WithProgramsAndFrames(
+              declared_decimals, declared_decimal_ranges,
+              [&](const auto& programs, const auto& frames) {
+                return JitInt64Kernels::CompileStage(programs, nullptr, {},
+                                                     frames, &stage_program);
+              });
+        },
+        sink);
+  }
+
+  const JitInt64Kernels* EnsureFusedSumKernel(size_t rows, size_t threshold,
+                                              JitCompileSink sink) const {
+    if (!want_jit || !fused_sum_eligible || !JitInt64Kernels::Available()) {
+      return nullptr;
+    }
+    return R4bGate::Resolve(
+        fused_sum_rows, fused_sum_slot, rows, threshold,
+        [&] {
+          return JitInt64Kernels::LookupFusedSumDouble(unique[0].stage.program,
+                                                       nullptr, &stage_program);
+        },
+        [&] {
+          return JitInt64Kernels::CompileFusedSumDouble(
+              unique[0].stage.program, nullptr, &stage_program);
+        },
+        sink);
   }
 };
 
@@ -3275,7 +3308,8 @@ struct OocGroupAggSink::ChildBatch {
   }
 
   Status Prepare(PipelineContext* ctx, const DataChunk& input,
-                 const Schema& schema, const ChildStages& stages) {
+                 const Schema& schema, const ChildStages& stages,
+                 size_t threshold) {
     prepared = true;
     attempted = false;
     ready = false;
@@ -3393,36 +3427,43 @@ struct OocGroupAggSink::ChildBatch {
                  values_buf.get() + i * n, nulls_buf.get() + i * words});
           }
           const JitInt64Kernels* active_kernel = nullptr;
-          if (stages.want_jit) {
+          if (stages.want_jit && JitInt64Kernels::Available() &&
+              threshold != SIZE_MAX) {
+            const JitCompileSink sink = ctx->JitSink();
             if (stages.has_numeric && !HasPackedDecimal(decimals)) {
               decimals.clear();
               decimal_ranges.clear();
             }
             if (decimals == stages.declared_decimals) {
-              active_kernel = stages.EnsureKernel();
-            } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+              active_kernel = stages.EnsureKernel(n, threshold, sink);
+            } else {
               std::call_once(stages.init_decimal, [&] {
                 stages.decimal_kernels =
                     std::make_unique<LambDecimalKernelCache>();
               });
-              active_kernel =
-                  stages.decimal_kernels->GetOrCompile(decimals, [&] {
-                    std::vector<const LambScalar*> programs;
-                    if (dag)
-                      programs.push_back(&dag->stage.program);
-                    else
-                      for (const auto& child : stages.unique)
-                        programs.push_back(&child.stage.program);
-                    std::vector<std::span<const LambScalar::DecimalInput>>
-                        frames;
-                    if (!decimals.empty()) {
-                      frames.reserve(decimal_ranges.size());
-                      for (const auto& [begin, len] : decimal_ranges)
-                        frames.emplace_back(decimals.data() + begin, len);
-                    }
-                    return JitInt64Kernels::CompileStage(
-                        programs, nullptr, {}, frames, &stages.stage_program);
-                  });
+              if (auto* slot = stages.decimal_kernels->FindOrClaim(decimals)) {
+                active_kernel = R4bGate::Resolve(
+                    stages.rows_seen, *slot, n, threshold,
+                    [&] {
+                      return stages.WithProgramsAndFrames(
+                          decimals, decimal_ranges,
+                          [&](const auto& programs, const auto& frames) {
+                            return JitInt64Kernels::LookupStage(
+                                programs, nullptr, {}, frames,
+                                &stages.stage_program);
+                          });
+                    },
+                    [&] {
+                      return stages.WithProgramsAndFrames(
+                          decimals, decimal_ranges,
+                          [&](const auto& programs, const auto& frames) {
+                            return JitInt64Kernels::CompileStage(
+                                programs, nullptr, {}, frames,
+                                &stages.stage_program);
+                          });
+                    },
+                    sink);
+              }
             }
           }
           size_t count = 0;
@@ -3474,7 +3515,8 @@ StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
     ColumnVector& scratch) {
   if (const auto* stage = ChildStage(i)) {
     if ((child_stages_->want_jit || child_stages_->dag) && !batch.prepared) {
-      RETURN_IF_FAIL(batch.Prepare(ctx, input, input_schema_, *child_stages_));
+      RETURN_IF_FAIL(batch.Prepare(ctx, input, input_schema_, *child_stages_,
+                                   batch_threshold_));
       fused_child_batches_ += child_stages_->fused && batch.ready;
     }
     ++lamb_agg_batches_;
@@ -3500,10 +3542,11 @@ StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
                      stage->Evaluate(input, input_schema_, &attempted, false));
     scratch = std::move(result);
   } else {
-    ASSIGN_OR_RETURN(ColumnVector, result,
-                     agg_child_programs_[i]->Evaluate(
-                         input, input_schema_, batch_threshold_,
-                         batch_early_threshold_, child_jit_batches_));
+    ASSIGN_OR_RETURN(
+        ColumnVector, result,
+        agg_child_programs_[i]->Evaluate(
+            input, input_schema_, batch_threshold_, batch_early_threshold_,
+            child_jit_batches_, ctx ? ctx->JitSink() : JitCompileSink{}));
     scratch = std::move(result);
   }
   return AggregateInputView::Borrow(scratch);
@@ -6512,6 +6555,13 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   total_input_rows_ = 0;
   lamb_agg_batches_ = lamb_agg_jit_attempts_ = 0;
   group_agg_jit_batches_ = fused_child_batches_ = shared_key_reads_ = 0;
+  group_agg_jit_.reset();
+  group_agg_jit_specs_.clear();
+  group_agg_jit_attempted_ = false;
+  group_agg_jit_lookup_done_ = false;
+  if (!group_agg_jit_rows_) {
+    group_agg_jit_rows_ = std::make_shared<std::atomic<size_t>>(0);
+  }
   group_join_checked_ = false;
   group_join_active_ = false;
   group_join_fast_rows_ = 0;
@@ -6533,6 +6583,7 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t worker_count) {
   // Register consumer_guard_ BEFORE reading OperatorBudgetBytes() so the
   // per-operator budget reflects this consumer in ActiveConsumerCount.
   consumer_guard_.emplace(&ctx->grant);
+  group_agg_jit_rows_ = std::make_shared<std::atomic<size_t>>(0);
   RETURN_IF_FAIL(InitSingleWorker(ctx, ctx->OperatorBudgetBytes(),
                                   /*register_consumer_guard=*/false));
   partition_budget_.SetLimit(budget_bytes_);
@@ -6575,6 +6626,7 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   }
   child->compact_layout_ = compact_layout_;
   child->child_stages_ = child_stages_;
+  child->group_agg_jit_rows_ = group_agg_jit_rows_;
   child->row_operand_ = row_operand_;
   child->weight_operand_ = weight_operand_;
   child->surrogate_join_ctx_ = surrogate_join_ctx_;
@@ -6591,6 +6643,23 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   child->worker_count_ = worker_count_;
   RETURN_IF_FAIL(child->InitSingleWorker(ctx, per_worker_budget_,
                                          /*register_consumer_guard=*/false));
+  // Share R4b row counters with the parent's BatchExpression bindings.
+  for (size_t ki = 0; ki < std::min(group_key_programs_.size(),
+                                    child->group_key_programs_.size());
+       ++ki) {
+    if (group_key_programs_[ki] && child->group_key_programs_[ki]) {
+      child->group_key_programs_[ki] =
+          group_key_programs_[ki]->CloneForWorker();
+    }
+  }
+  for (size_t ai = 0; ai < std::min(agg_child_programs_.size(),
+                                    child->agg_child_programs_.size());
+       ++ai) {
+    if (agg_child_programs_[ai] && child->agg_child_programs_[ai]) {
+      child->agg_child_programs_[ai] =
+          agg_child_programs_[ai]->CloneForWorker();
+    }
+  }
   workers_[worker_id] = std::move(child);
   return Status::kSuccess;
 }
@@ -7018,8 +7087,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const auto& child = child_stages_->unique[0];
     std::vector<LambScalar::Input> views;
     if (BindStageInputs(input, child.stage, views, nullptr)) {
-      const JitInt64Kernels* fused_kernel =
-          child_stages_->EnsureFusedSumKernel();
+      const JitInt64Kernels* fused_kernel = child_stages_->EnsureFusedSumKernel(
+          n, batch_threshold_, ctx ? ctx->JitSink() : JitCompileSink{});
       ExactF64Sum local;
       const uint64_t matched =
           fused_kernel != nullptr
@@ -7127,7 +7196,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         return demote();
       auto result = group_key_programs_[k]->Evaluate(
           input, input_schema_, batch_threshold_, batch_early_threshold_,
-          key_jit_batches_);
+          key_jit_batches_, ctx ? ctx->JitSink() : JitCompileSink{});
       if (!result.HasValue()) {
         if (BatchExpression::MustAbort(result.GetStatus()))
           return result.GetStatus();
@@ -7820,12 +7889,32 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         };
         if (!std::ranges::equal(group_agg_jit_specs_, shape)) {
           group_agg_jit_specs_.assign(shape.begin(), shape.end());
+          group_agg_jit_.reset();
+          group_agg_jit_lookup_done_ = false;
           // Check the planned layout before invoking LLVM so an incompatible
           // shape never yields a compiled-but-never-executed kernel.
-          if (layout_compatible(AggStateLayout::Build(shape))) {
-            group_agg_jit_ = JitGroupAggKernel::Compile(shape);
-          } else {
-            group_agg_jit_.reset();
+          group_agg_jit_attempted_ =
+              !layout_compatible(AggStateLayout::Build(shape));
+        }
+        const size_t range_rows = range_end - range_begin;
+        if (batch_threshold_ != SIZE_MAX && range_rows > 0) {
+          if (!group_agg_jit_rows_) {
+            group_agg_jit_rows_ = std::make_shared<std::atomic<size_t>>(0);
+          }
+          const bool reached = R4bGate::ObserveRows(
+              *group_agg_jit_rows_, range_rows, batch_threshold_);
+          if (!group_agg_jit_attempted_) {
+            if (reached) {
+              group_agg_jit_attempted_ = true;
+              group_agg_jit_ = JitGroupAggKernel::Compile(shape);
+              if (ctx) ctx->JitSink().RecordIfFresh(group_agg_jit_);
+            } else if (!group_agg_jit_lookup_done_) {
+              group_agg_jit_lookup_done_ = true;
+              if (auto cached = JitGroupAggKernel::Lookup(shape)) {
+                group_agg_jit_ = std::move(cached);
+                group_agg_jit_attempted_ = true;
+              }
+            }
           }
         }
         if (group_agg_jit_ && layout_compatible(group_agg_jit_->Layout())) {
@@ -8578,7 +8667,7 @@ StatusOr<bool> OocGroupAggSink::TryConsumeWeighted(
   }
   ChildBatch local_children;
   ChildBatch* active_children = &local_children;
-  if (child_stages_ && (child_stages_->kernel || child_stages_->dag)) {
+  if (child_stages_ && (child_stages_->want_jit || child_stages_->dag)) {
     if (!child_batch_) {
       RETURN_IF_FAIL(RunAllocSafe([&] {
         child_batch_ = std::make_unique<ChildBatch>();
@@ -8642,7 +8731,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
           input.ColumnCount() == input_schema_.ColumnCount()) {
         StatusOr<ColumnVector> batch = input_filter_program_->Evaluate(
             input, input_schema_, batch_threshold_, batch_early_threshold_,
-            filter_jit_batches_);
+            filter_jit_batches_, ctx ? ctx->JitSink() : JitCompileSink{});
         if (batch.HasValue()) {
           used_batch = true;
           RETURN_IF_FAIL(
@@ -8688,7 +8777,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   ChildBatch local_children;
   ChildBatch* active_children = &local_children;
   if (all_combinable_ && child_stages_ &&
-      (child_stages_->kernel || child_stages_->dag)) {
+      (child_stages_->want_jit || child_stages_->dag)) {
     if (!child_batch_) {
       RETURN_IF_FAIL(RunAllocSafe([&] {
         child_batch_ = std::make_unique<ChildBatch>();

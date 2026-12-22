@@ -299,7 +299,9 @@ TEST(BatchExpressionTest, LogicalColumnsCheckOnlyDemandedBooleanOperands) {
       const auto result = cold_worker.Evaluate(input, schema, 2 * safe.size(),
                                                2 * safe.size(), cold_local);
       ASSERT_TRUE(result.HasValue());
-      EXPECT_EQ(cold_local, JitInt64Kernels::Available() ? pass : 0U);
+      // CloneForWorker shares the R4b row counter, so a sibling worker
+      // promotes immediately once the parent binding has crossed threshold.
+      EXPECT_EQ(cold_local, JitInt64Kernels::Available() ? pass + 1 : 0U);
     }
   }
 }
