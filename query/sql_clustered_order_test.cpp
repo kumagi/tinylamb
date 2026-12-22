@@ -665,4 +665,74 @@ TEST_F(SqlClusteredOrderTest, ClusteredOrderSurvivesReopenAndRevokesOnInsert) {
   }
 }
 
+TEST_F(SqlClusteredOrderTest, InListPointUnionDescendingReturnsReverseOrder) {
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(ctx, *database_,
+           "CREATE TABLE dup_in (id INT64, x INT64, pad INT64);");
+    RunSql(ctx, *database_, "CREATE INDEX idx_dup_in_x ON dup_in (x);");
+    std::string sql = "INSERT INTO dup_in VALUES ";
+    int64_t id = 0;
+    for (int64_t x = 1; x <= 200; ++x) {
+      for (int r = 0; r < 5; ++r) {
+        if (id > 0) {
+          sql += ", ";
+        }
+        sql += "(" + std::to_string(id++) + ", " + std::to_string(x) + ", " +
+               std::to_string(x * 10) + ")";
+      }
+    }
+    sql += ";";
+    RunSql(ctx, *database_, sql);
+    RunSql(ctx, *database_, "ANALYZE dup_in;");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  SqlEngine engine(*database_);
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  // Select the non-covered `pad` column on 1,000 rows so the planner picks
+  // multi-range `IndexScan` (not `IndexOnlyScan`) without a Sort/TopN.
+  const std::string plan = Explain(
+      ctx, *database_,
+      "EXPLAIN SELECT x, pad FROM dup_in WHERE x IN (1, 2, 3) ORDER BY x DESC "
+      "LIMIT 6;");
+  EXPECT_NE(plan.find("IndexScan:"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("x3 points"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("TopN"), std::string::npos) << plan;
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, first,
+      engine.Execute(
+          ctx,
+          "SELECT x, pad FROM dup_in WHERE x IN (1, 2, 3) ORDER BY x DESC "
+          "LIMIT 6;"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, first.Collect());
+
+  const std::vector<int64_t> expected = {3, 3, 3, 3, 3, 2};
+  ASSERT_EQ(rows.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(rows[i][0], Value(expected[i])) << i;
+    EXPECT_EQ(rows[i][1], Value(expected[i] * 10)) << i;
+  }
+
+  // Repeat with different literals on the same engine to exercise plan-cache
+  // ParameterSlot rebinding (ReboundIndexKeysFromPredicate).
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, second,
+      engine.Execute(
+          ctx,
+          "SELECT x, pad FROM dup_in WHERE x IN (2, 4, 5) ORDER BY x DESC "
+          "LIMIT 6;"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows2, second.Collect());
+
+  const std::vector<int64_t> expected2 = {5, 5, 5, 5, 5, 4};
+  ASSERT_EQ(rows2.size(), expected2.size());
+  for (size_t i = 0; i < expected2.size(); ++i) {
+    EXPECT_EQ(rows2[i][0], Value(expected2[i])) << i;
+    EXPECT_EQ(rows2[i][1], Value(expected2[i] * 10)) << i;
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

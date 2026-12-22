@@ -38,8 +38,10 @@ class IndexScan : public ExecutorBase {
             bool wait_for_write_intent = true,
             TransactionManager::IndexReadGuard index_read_guard = {},
             bool prefetch = true);
-  // Point-union access (IN lists): scans each [begin,end] key range
-  // in sequence. Ranges must be sorted and disjoint for ordered output.
+  // Point-union access (IN lists / disjunctive prefixes): `ranges` must be
+  // sorted in ascending key order and disjoint. When `!ascending`, this
+  // constructor reverses `ranges` once so both literal and rebound
+  // parameterized scans emit ranges in descending order.
   IndexScan(
       Transaction& txn, const Table& table, const Index& index,
       std::vector<std::pair<std::vector<Value>, std::vector<Value>>> ranges,

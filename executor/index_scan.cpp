@@ -225,22 +225,21 @@ IndexScan::IndexScan(
       wait_for_write_intent_(wait_for_write_intent),
       index_read_guard_(AcquireScanIndexReadGuard(txn, index, lock_rows,
                                                   std::move(index_read_guard))),
-      // Contract: at least one range. Callers build one entry per distinct
-      // IN value.
-      iter_(ranges.empty()
-                ? nullptr
-                : new IndexScanIterator(table, index, txn, ranges.front().first,
-                                        ranges.front().second, ascending,
-                                        lock_rows, &index_read_guard_)),
       cond_(std::move(where)),
       schema_(std::move(sc)),
       prefetch_enabled_(prefetch) {
   range_count_ = ranges.size();
   if (!ranges.empty()) {
+    if (!ascending_ && range_count_ > 1) {
+      std::ranges::reverse(ranges);
+    }
     if (range_count_ > 1) {
       multi_range_bounds_ = "[" + FormatKeyParts(ranges.front().first) +
                             " .. " + FormatKeyParts(ranges.back().second) + "]";
     }
+    iter_ = std::make_unique<IndexScanIterator>(
+        table_, index_, txn_, ranges.front().first, ranges.front().second,
+        ascending_, lock_rows_, &index_read_guard_);
     CompileIntegerPeeks();
     OpenPrefetch(ranges.front().first, ranges.front().second);
     pending_.assign(std::make_move_iterator(ranges.begin()) + 1,
