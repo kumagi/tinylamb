@@ -70,9 +70,6 @@ class ExactF64Sum {
   // without setting InfiniteInput().
   [[nodiscard]] bool TryAddScaled(const ExactF64Sum& other,
                                   uint64_t weight) noexcept;
-  void AddScaled(const ExactF64Sum& other, uint64_t weight) {
-    if (!TryAddScaled(other, weight)) throw std::bad_alloc();
-  }
   [[nodiscard]] double Round() const noexcept;
   // Integer lanes are held separately until finalization. Include their
   // contribution before rounding without modifying a reusable window state.

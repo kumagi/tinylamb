@@ -5676,7 +5676,7 @@ SsaLane EmitDictionaryLookup(IrUnit& u, Val* dict, Val* size, Val* code,
   Val* ok = u.Ult(code, size);
   *err_io = u.Or(*err_io, u.And(u.Not(missing), u.Not(ok)));
   Val* bits = u.LoadAt(u.i64, dict, u.Sel(ok, code, u.I64(0)), 1);
-  if (big_endian && std::endian::native == std::endian::little)
+  if (big_endian != (std::endian::native == std::endian::big))
     bits = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {bits});
   return {bits, missing};
 }

@@ -879,7 +879,7 @@ TEST(TileViewTest, DataChunkRoundTripAllTypesLossless) {
 
     auto dict = std::make_shared<const std::vector<std::string>>(
         std::vector<std::string>{"short", "dictionary-entry-longer-than-12B"});
-    const std::array<uint8_t, 3> dcodes = {1, 0, 0};
+    const std::array<uint8_t, 3> dcodes = {1, 0xFFU, 0};
     const std::array<uint8_t, 3> dnulls = {0, 1, 0};
     ColumnVector dcv(ValueType::kVarChar, 3);
     dcv.AppendDictCodeBatch(dict, dcodes.data(), dnulls.data(), 3);
@@ -925,6 +925,7 @@ TEST(TileViewTest, DataChunkRoundTripAllTypesLossless) {
 
     ASSERT_EQ(TileViewFromDataChunk(src, arena, &tile), Status::kSuccess);
     EXPECT_EQ(tile.Col(14).encoding, TileEncoding::kDict);
+    EXPECT_EQ(tile.Col(14).DictCodeAt(1), 0U);
     EXPECT_EQ(tile.Col(21).encoding, TileEncoding::kConst);
     EXPECT_EQ(tile.Col(22).encoding, TileEncoding::kConst);
     EXPECT_NE(tile.ZoneMapAt(0), nullptr);
@@ -1133,6 +1134,36 @@ TEST(TileViewTest, ZoneMapNullRowIndexRleBitmapMismatchAndNarrowForBp) {
   EXPECT_FALSE(rr.Valid());
   rr.meta.row_ref = TileRowRefMeta{.owner_id = 9, .ref_bytes = 8};
   EXPECT_FALSE(rr.Valid());
+}
+
+TEST(TileViewTest, DictNullCodesNormalizedToZero) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  auto dict = std::make_shared<const std::vector<std::string>>(
+      std::vector<std::string>{"only-entry"});
+  const std::array<uint8_t, 3> codes = {0xFFU, 0, 0xFFU};
+  const std::array<uint8_t, 3> nulls = {1, 0, 1};
+  ColumnVector cv(ValueType::kVarChar, 3);
+  cv.AppendDictCodeBatch(dict, codes.data(), nulls.data(), 3);
+  DataChunk chunk;
+  std::vector<ColumnVector> cols;
+  cols.push_back(std::move(cv));
+  chunk.AdoptColumns(std::move(cols), 3, nullptr);
+
+  TileView tile;
+  ASSERT_EQ(TileViewFromDataChunk(chunk, arena, &tile), Status::kSuccess);
+
+  ASSERT_TRUE(tile.Valid());
+  ASSERT_EQ(tile.ColumnCount(), 1U);
+  const TileColumnView& col = tile.Col(0);
+  EXPECT_EQ(col.encoding, TileEncoding::kDict);
+  EXPECT_EQ(col.null_count, 2U);
+  EXPECT_EQ(col.DictCodeAt(0), 0U);
+  EXPECT_EQ(col.DictCodeAt(1), 0U);
+  EXPECT_EQ(col.DictCodeAt(2), 0U);
+  EXPECT_TRUE(col.IsNullPhysical(0));
+  EXPECT_FALSE(col.IsNullPhysical(1));
+  EXPECT_TRUE(col.IsNullPhysical(2));
+  EXPECT_EQ(col.ValueAtPhysical(1).AsStringView(), "only-entry");
 }
 
 }  // namespace

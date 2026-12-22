@@ -1752,6 +1752,11 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
       false, false, 64, 0, 9, 1, 8);
   EXPECT_EQ(PlanDictCodeJoin(dict_av, dict_other, 1000).strategy,
             DictJoinStrategy::kBuildCodeRemap);
+  const CodecDesc dict_huge = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kInt64, BlockVisibility::kAllVisible,
+      false, false, 64, 0, 10, 1, 5000);
+  EXPECT_EQ(PlanDictCodeJoin(dict_av, dict_huge, 1000000).strategy,
+            DictJoinStrategy::kDecode);
   EXPECT_TRUE(PlanDictCodeJoin(dict_ci, dict_ci, 1000).many_to_one);
   EXPECT_NE(PlanDictCodeJoin(dict_ci, dict_ci, 1000).strategy,
             DictJoinStrategy::kDirectCodeCompare);

@@ -4306,7 +4306,8 @@ DictJoinPlan PlanDictCodeJoin(const CodecDesc& lhs, const CodecDesc& rhs,
     return out;
   }
   const uint32_t small_dict = std::min(lhs.dict_size, rhs.dict_size);
-  if (small_dict > 0 && small_dict <= 4096 &&
+  const uint32_t large_dict = std::max(lhs.dict_size, rhs.dict_size);
+  if (small_dict > 0 && large_dict <= 4096 &&
       static_cast<uint64_t>(small_dict) * 8ULL < est_rows) {
     out.strategy = DictJoinStrategy::kBuildCodeRemap;
   }

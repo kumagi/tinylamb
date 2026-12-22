@@ -548,6 +548,17 @@ StatusOr<TileColumnView> ConvertColumnFromChunk(
     const Status ns = CopyNullBitmap(uvf.null_bitmap, uvf.null_words, phys_rows,
                                      arena, &null_bm, &null_count);
     if (!ns.ok()) return ns;
+    if (entries.empty()) {
+      if (null_count < phys_rows) {
+        return Status(StatusCode::kCorrupt);
+      }
+      ASSIGN_OR_RETURN(TileColumnView, out,
+                       TileColumnView::MakeConstNull(
+                           vt, PhysType{.kind = PhysTypeKind::kSlice16},
+                           phys_rows, arena, opts.alias_set));
+      out.collation = coll;
+      return out;
+    }
     ASSIGN_OR_RETURN(
         StringSlice*, dict_slices,
         arena.AllocTypedPadded<StringSlice>(entries.size(), false));
@@ -565,11 +576,12 @@ StatusOr<TileColumnView> ConvertColumnFromChunk(
                      arena.AllocTypedPadded<uint8_t>(phys_rows, false));
     if (phys_rows > 0) {
       for (uint32_t r = 0; r < phys_rows; ++r) {
+        const bool is_null = BitAt(null_bm, r);
         const uint8_t code = uvf.dict_codes[r];
-        if (!BitAt(null_bm, r) && code >= entries.size()) {
+        if (!is_null && code >= entries.size()) {
           return Status(StatusCode::kCorrupt);
         }
-        codes[r] = code;
+        codes[r] = is_null ? uint8_t{0} : code;
       }
     }
     if (dict_pin != nullptr) {
