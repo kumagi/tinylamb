@@ -14533,6 +14533,168 @@ TEST(JitTest, ReduceStageAdaptiveTwoLimbToThreeLimbAndNegativeZero) {
   for (int i = 0; i < 3; ++i) {
     EXPECT_DOUBLE_EQ(out[i].Round(), 2.0 * ref.Round());
   }
+
+  // Dense 64-row SIMD path also preserves -0.0 and flips to +0.0 on one +0.0.
+  std::vector<int64_t> nz64(64, bits(-0.0));
+  std::vector<int64_t> pz64(64, bits(-0.0));
+  pz64[63] = bits(0.0);
+  const int64_t* z64_vals[] = {nz64.data(), pz64.data(), nz64.data()};
+  ExactF64Sum zs[3];
+  ExactF64Sum* zsp[] = {&zs[0], &zs[1], &zs[2]};
+  args.direct_vals = z64_vals;
+  args.exact_sums = zsp;
+  args.miss_buf = nullptr;
+  args.count = 64;
+  ASSERT_EQ(kernel->RunReduceStage(args), 64U);
+  EXPECT_EQ(bits(zs[0].Round()), bits(-0.0));
+  EXPECT_EQ(bits(zs[1].Round()), bits(0.0));
+  EXPECT_EQ(bits(zs[2].Round()), bits(-0.0));
+}
+
+TEST(JitTest, ReduceStageSentinelsPackedCountsAndDenseTailAtomicity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+
+  const StageAggBinding cnt_aggs[] = {
+      {.spec = {.kind = Agg::kCountExpr, .nullable = true}},
+      {.spec = {.kind = Agg::kCountExpr, .nullable = true}},
+      {.spec = {.kind = Agg::kCountExpr, .nullable = true}},
+      {.spec = {.kind = Agg::kCountExpr, .nullable = true}},
+      {.spec = {.kind = Agg::kCountExpr, .nullable = true}},
+      {.spec = {.kind = Agg::kCountExpr, .nullable = true}},
+  };
+  std::vector<JitGroupAggSpec> cnt_specs;
+  for (const auto& a : cnt_aggs) cnt_specs.push_back(a.spec);
+  const auto cnt_layout = AggStateLayout::Build(cnt_specs);
+  std::vector<uint8_t> cnt_state(cnt_layout.record_bytes, 0);
+  std::array<std::array<uint64_t, 16>, 6> bms{};
+  const uint64_t expected_cnt[6] = {1024, 1023, 1020, 960, 512, 0};
+  bms[1][0] = 1ULL;
+  bms[2][15] = 0xFULL;
+  bms[3][7] = ~uint64_t{0};
+  for (size_t w = 0; w < 8; ++w) bms[4][w] = ~uint64_t{0};
+  bms[5].fill(~uint64_t{0});
+  const uint64_t* cnt_nulls[6] = {nullptr,       bms[1].data(), bms[2].data(),
+                                  bms[3].data(), bms[4].data(), bms[5].data()};
+  const auto cnt_k = JitInt64Kernels::CompileReduceStage(cnt_aggs);
+  ASSERT_TRUE(cnt_k);
+
+  const uint64_t cnt_m = cnt_k->RunReduceStage({
+      .direct_nulls = cnt_nulls,
+      .state_buf = cnt_state.data(),
+      .count = 1024,
+  });
+
+  ASSERT_EQ(cnt_m, 1024U);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(AggStateLayout::LoadI64(cnt_state.data(),
+                                      cnt_layout.fields[i].count_offset),
+              static_cast<int64_t>(expected_cnt[i]));
+  }
+
+  const StageAggBinding mm_aggs[] = {
+      {.spec = {.kind = Agg::kMinInt64, .nullable = true}},
+      {.spec = {.kind = Agg::kMaxInt64, .nullable = true}},
+      {.spec = {.kind = Agg::kMinDouble, .nullable = true}},
+      {.spec = {.kind = Agg::kMaxDouble, .nullable = true}},
+      {.spec = {.kind = Agg::kSumDouble, .nullable = true}},
+  };
+  std::vector<JitGroupAggSpec> mm_specs;
+  for (const auto& a : mm_aggs) mm_specs.push_back(a.spec);
+  const auto mm_layout = AggStateLayout::Build(mm_specs);
+  std::vector<uint8_t> mm_state(mm_layout.record_bytes, 0);
+  const auto mm_k = JitInt64Kernels::CompileReduceStage(mm_aggs);
+  ASSERT_TRUE(mm_k);
+  constexpr size_t kN = 70;
+  std::vector<int64_t> imax(kN, std::numeric_limits<int64_t>::max());
+  std::vector<int64_t> imin(kN, std::numeric_limits<int64_t>::min());
+  std::vector<int64_t> pinf(kN, bits(std::numeric_limits<double>::infinity()));
+  std::vector<int64_t> ninf(kN, bits(-std::numeric_limits<double>::infinity()));
+  std::vector<int64_t> svals(kN, bits(1.0));
+  const int64_t* mm_vals[5] = {imax.data(), imin.data(), pinf.data(),
+                               ninf.data(), svals.data()};
+  const uint64_t all_null[2] = {~uint64_t{0}, ~uint64_t{0}};
+  const uint64_t* all_nulls[5] = {all_null, all_null, all_null, all_null,
+                                  all_null};
+  ExactF64Sum sum;
+  ExactF64Sum* es[5] = {nullptr, nullptr, nullptr, nullptr, &sum};
+
+  ASSERT_EQ(mm_k->RunReduceStage({.direct_vals = mm_vals,
+                                  .direct_nulls = all_nulls,
+                                  .state_buf = mm_state.data(),
+                                  .exact_sums = es,
+                                  .count = kN}),
+            kN);
+
+  for (size_t i = 0; i < 5; ++i) {
+    EXPECT_FALSE(AggStateLayout::TestBit(mm_state.data(),
+                                         mm_layout.non_empty_offset,
+                                         mm_layout.fields[i].non_empty_bit));
+  }
+  EXPECT_FALSE(sum.Seen());
+
+  // 2 OOW rows in dense [0, 64) + 1 OOW row in tail [64, 70) must share
+  // miss_buf capacity and abort atomically when capacity == 2.
+  svals[3] = bits(1e40);
+  svals[60] = bits(-1e40);
+  svals[67] = bits(1e-40);
+  uint64_t mb_bits[4]{};
+  uint16_t mb_agg[4]{};
+  ExactF64MissBuf mb{mb_bits, mb_agg, nullptr, 2, 0};
+
+  EXPECT_EQ(mm_k->RunReduceStage({.direct_vals = mm_vals,
+                                  .state_buf = mm_state.data(),
+                                  .exact_sums = es,
+                                  .miss_buf = &mb,
+                                  .count = kN}),
+            UINT64_MAX);
+  EXPECT_EQ(mb.count, 0U);
+  EXPECT_FALSE(sum.Seen());
+  EXPECT_FALSE(AggStateLayout::TestBit(mm_state.data(),
+                                       mm_layout.non_empty_offset,
+                                       mm_layout.fields[0].non_empty_bit));
+
+  // NaN in tail [64, 70) for MIN(DOUBLE) also aborts atomically.
+  mb.capacity = 3;
+  pinf[65] = bits(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_EQ(mm_k->RunReduceStage({.direct_vals = mm_vals,
+                                  .state_buf = mm_state.data(),
+                                  .exact_sums = es,
+                                  .miss_buf = &mb,
+                                  .count = kN}),
+            UINT64_MAX);
+  EXPECT_EQ(mb.count, 0U);
+  EXPECT_FALSE(sum.Seen());
+
+  // Removing NaN commits exact sentinel values and exact OOW-cancelled sum.
+  pinf[65] = bits(std::numeric_limits<double>::infinity());
+  ASSERT_EQ(mm_k->RunReduceStage({.direct_vals = mm_vals,
+                                  .state_buf = mm_state.data(),
+                                  .exact_sums = es,
+                                  .miss_buf = &mb,
+                                  .count = kN}),
+            kN);
+
+  for (size_t i = 0; i < 5; ++i) {
+    EXPECT_TRUE(AggStateLayout::TestBit(mm_state.data(),
+                                        mm_layout.non_empty_offset,
+                                        mm_layout.fields[i].non_empty_bit));
+  }
+  EXPECT_EQ(AggStateLayout::LoadI64(mm_state.data(),
+                                    mm_layout.fields[0].value_offset),
+            std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(AggStateLayout::LoadI64(mm_state.data(),
+                                    mm_layout.fields[1].value_offset),
+            std::numeric_limits<int64_t>::min());
+  EXPECT_EQ(AggStateLayout::LoadI64(mm_state.data(),
+                                    mm_layout.fields[2].value_offset),
+            bits(std::numeric_limits<double>::infinity()));
+  EXPECT_EQ(AggStateLayout::LoadI64(mm_state.data(),
+                                    mm_layout.fields[3].value_offset),
+            bits(-std::numeric_limits<double>::infinity()));
+  EXPECT_DOUBLE_EQ(sum.Round(), 67.0);
+  EXPECT_EQ(mb.count, 0U);
 }
 
 }  // namespace tinylamb
