@@ -16,24 +16,12 @@
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
-#include "type/row.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
 class PlanBase;
 class TransactionContext;
 using Plan = std::shared_ptr<PlanBase>;
-
-// Eagerly materialized CTE (M4) shared across reference sites.
-struct MaterializedCte {
-  Schema schema;
-  std::shared_ptr<const std::vector<Row>> rows;
-
-  [[nodiscard]] const std::vector<Row>& Rows() const {
-    static const std::vector<Row> kEmpty;
-    return rows ? *rows : kEmpty;
-  }
-};
 
 // Opaque recursive-CTE leaf (M4); executed via worktable driver.
 struct RecursiveCteRef {
@@ -42,9 +30,8 @@ struct RecursiveCteRef {
   std::optional<RecursiveDepthSpec> depth_spec;
 };
 
-// Lifted CTE layer (M4): materialized cells or opaque recursive leaves.
+// Lifted CTE layer (M4): opaque recursive leaves.
 struct LiftedCtes {
-  std::unordered_map<std::string, std::shared_ptr<MaterializedCte>> cells;
   std::unordered_map<std::string, RecursiveCteRef> recursive;
   std::unordered_set<std::string> covered;
   bool fully_covered = false;
@@ -84,10 +71,6 @@ struct QueryData {
     for (const OuterJoinEdge& edge : q.outer_joins_) {
       o << "\nOUTER JOIN " << q.from_[edge.right_index] << " ON ";
       opt_expr(edge.on_condition);
-    }
-    for (const auto& [alias, cte] : q.lifted_ctes_.cells) {
-      o << "\nMATERIALIZED " << alias
-        << " rows=" << (cte ? cte->Rows().size() : 0);
     }
     for (const auto& [alias, ref] : q.lifted_ctes_.recursive) {
       o << "\nRECURSIVE " << alias << " schema=" << ref.output_schema;
@@ -154,10 +137,8 @@ struct QueryData {
     std::shared_ptr<JoinTreeNode> right;
   };
   std::shared_ptr<JoinTreeNode> join_tree_;
-  // Lifted CTE layer (M4): shared eager cells and opaque recursive leaves
-  // keyed by FROM-alias. Empty for statements without lifted CTEs. Plans
-  // embedding eager cells must never enter the plan cache (rows are data);
-  // the lifter disarms the fill site when it builds any.
+  // Lifted CTE layer (M4): opaque recursive leaves keyed by FROM-alias. Empty
+  // for statements without lifted CTEs.
   LiftedCtes lifted_ctes_;
   // Optimized non-correlated derived subqueries (e.g., grouped or windowed
   // subqueries) keyed by FROM relation alias. Treated as opaque leaves in the

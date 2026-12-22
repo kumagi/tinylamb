@@ -672,11 +672,8 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
 
   for (const auto& rel : from_) {
     const Schema* leaf = nullptr;
-    if (const auto m = lifted_ctes_.cells.find(rel);
-        m != lifted_ctes_.cells.end() && m->second != nullptr) {
-      leaf = &m->second->schema;
-    } else if (const auto r = lifted_ctes_.recursive.find(rel);
-               r != lifted_ctes_.recursive.end()) {
+    if (const auto r = lifted_ctes_.recursive.find(rel);
+        r != lifted_ctes_.recursive.end()) {
       leaf = &r->second.output_schema;
     } else if (const auto d = derived_plans_.find(rel);
                d != derived_plans_.end() && d->second != nullptr) {

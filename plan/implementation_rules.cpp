@@ -5071,10 +5071,6 @@ std::optional<VT> ResolveAntiColType(const CN& col,
     if (const auto it = q.aliases_.find(col.schema); it != q.aliases_.end()) {
       try_name(it->second);
     }
-    if (const auto it = q.lifted_ctes_.cells.find(col.schema);
-        it != q.lifted_ctes_.cells.end() && it->second) {
-      try_sc(it->second->schema, true);
-    }
     if (const auto it = q.lifted_ctes_.recursive.find(col.schema);
         it != q.lifted_ctes_.recursive.end()) {
       try_sc(it->second.output_schema, true);

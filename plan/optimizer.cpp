@@ -124,10 +124,6 @@ bool LookupNonTableSchema(const QueryData& q, const Str& rel,
                           const Schema** schema_out,
                           Plan* derived_out = nullptr) {
   const auto& lc = q.lifted_ctes_;
-  if (const auto ci = lc.cells.find(rel); ci != lc.cells.end()) {
-    *schema_out = ci->second ? &ci->second->schema : nullptr;
-    return true;
-  }
   if (const auto ri = lc.recursive.find(rel); ri != lc.recursive.end()) {
     *schema_out = &ri->second.output_schema;
     return true;
@@ -2288,9 +2284,8 @@ StatusOr<size_t> NormalizeOrderBy(const QueryData& qd, const Tables& tables,
   const bool can_reduce_keys =
       qd.order_ascending_.size() == qd.order_expressions_.size();
   const bool is_outer = !qd.outer_joins_.empty() || qd.join_tree_ != nullptr;
-  const bool has_opaque = !qd.derived_plans_.empty() ||
-                          !qd.lifted_ctes_.cells.empty() ||
-                          !qd.lifted_ctes_.recursive.empty();
+  const bool has_opaque =
+      !qd.derived_plans_.empty() || !qd.lifted_ctes_.recursive.empty();
   const bool has_agg =
       !qd.grouping_keys_.empty() || rg::any_of(qd.select_, [](const Named& n) {
         return rd::ContainsAggregate(n.expression);
@@ -3541,15 +3536,6 @@ struct LiftedLeaf {
 
 std::vector<LiftedLeaf> CollectLiftedLeaves(const QueryData& q) {
   std::vector<LiftedLeaf> out;
-  for (const auto& [a, cell] : q.lifted_ctes_.cells) {
-    if (cell != nullptr) {
-      out.push_back({a,
-                     {.operation = Op::kValues,
-                      .shared_values = cell->rows,
-                      .output_schema = cell->schema},
-                     static_cast<double>(cell->Rows().size())});
-    }
-  }
   for (const auto& [a, ref] : q.lifted_ctes_.recursive) {
     if (ref.body != nullptr) {
       out.push_back({a,
@@ -3779,12 +3765,6 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
           dit != core.derived_plans_.end() && dit->second != nullptr) {
         computed_sc = computed_sc + BuildRelSchema(dit->second->GetSchema(),
                                                    rel, true, &core);
-        continue;
-      }
-      if (const auto cit = core.lifted_ctes_.cells.find(rel);
-          cit != core.lifted_ctes_.cells.end() && cit->second != nullptr) {
-        computed_sc =
-            computed_sc + BuildRelSchema(cit->second->schema, rel, true, &core);
         continue;
       }
       if (const auto rit = core.lifted_ctes_.recursive.find(rel);

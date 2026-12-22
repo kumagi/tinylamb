@@ -2086,10 +2086,8 @@ TEST_F(SelectRewritesTest, MaterializedCteSharesBackingRowVectorZeroCopy) {
                        Row({Value(int64_t{2}), Value(int64_t{200})})});
   const Schema schema("cte_shared", {Column("id", ValueType::kInt64),
                                      Column("price", ValueType::kInt64)});
-  MaterializedCte cte{.schema = schema, .rows = shared_rows};
-
-  const ValuesPlan site1(schema, cte.rows);
-  const ValuesPlan site2(schema, cte.rows);
+  const ValuesPlan site1(schema, shared_rows);
+  const ValuesPlan site2(schema, shared_rows);
   auto sql_res = engine_->Execute(*ctx_,
                                   "WITH c AS (SELECT id, price FROM items) "
                                   "SELECT COUNT(*), SUM(c1.price + c2.price) "
@@ -2098,7 +2096,7 @@ TEST_F(SelectRewritesTest, MaterializedCteSharesBackingRowVectorZeroCopy) {
   EXPECT_EQ(site1.SharedRows().get(), shared_rows.get());
   EXPECT_EQ(site2.SharedRows().get(), shared_rows.get());
   EXPECT_EQ(&site1.Rows(), &site2.Rows());
-  EXPECT_GE(shared_rows.use_count(), 4);
+  EXPECT_GE(shared_rows.use_count(), 3);
   ASSERT_TRUE(sql_res.HasValue()) << engine_->LastError();
   const auto rows = sql_res.Value().Collect();
   ASSERT_EQ(rows.size(), 1U);
