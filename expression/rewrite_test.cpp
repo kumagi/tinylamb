@@ -6844,4 +6844,238 @@ TEST(ExpressionRewriteTest, SameDoesNotCollapseUnsignedJsonOrFromIfBranches) {
   EXPECT_EQ(rw_in_dup->AsInExpression().list_.size(), 1U);
 }
 
+TEST(ExpressionRewriteTest, OpTraitsAndComparisonHelpersAreConsistent) {
+  static_assert(FlipComparison(BinaryOperation::kLessThan) ==
+                BinaryOperation::kGreaterThan);
+  static_assert(FlipComparison(BinaryOperation::kLessThanEquals) ==
+                BinaryOperation::kGreaterThanEquals);
+  static_assert(FlipComparison(BinaryOperation::kEquals) ==
+                BinaryOperation::kEquals);
+  static_assert(TryFlipComparison(BinaryOperation::kNotEquals, false) ==
+                std::nullopt);
+  static_assert(TryFlipComparison(BinaryOperation::kNotEquals, true) ==
+                BinaryOperation::kNotEquals);
+  static_assert(TryFlipComparison(BinaryOperation::kAdd) == std::nullopt);
+  static_assert(NegateComparison(BinaryOperation::kLessThan) ==
+                BinaryOperation::kGreaterThanEquals);
+  static_assert(IsRelationalComparison(BinaryOperation::kGreaterThan));
+  static_assert(!IsRelationalComparison(BinaryOperation::kIsDistinctFrom));
+  static_assert(IsDistinctComparison(BinaryOperation::kIsNotDistinctFrom));
+  static_assert(IsLogicalBinaryOp(BinaryOperation::kXor));
+
+  const OpTraits rev = GetScalarFunctionTraits(ScalarFunctionId::kByteReverse);
+  const OpTraits flr = GetScalarFunctionTraits(ScalarFunctionId::kFloor);
+  const OpTraits neg = GetUnaryOpTraits(UnaryOperation::kMinus);
+  const OpTraits safe_add = GetScalarFunctionTraits(ScalarFunctionId::kSafeAdd);
+  const OpTraits nullif = GetScalarFunctionTraits(ScalarFunctionId::kNullif);
+  const OpTraits rand_tr = GetScalarFunctionTraits(ScalarFunctionId::kRand);
+  const OpTraits cur_dt =
+      GetScalarFunctionTraits(ScalarFunctionId::kCurrentDate);
+  const OpTraits unk = GetScalarFunctionTraits(ScalarFunctionId::kUnknown);
+  const OpTraits bit_cnt = GetScalarFunctionTraits(ScalarFunctionId::kBitCount);
+
+  EXPECT_TRUE(rev.injective);
+  EXPECT_EQ(rev.monotonicity, Monotonicity::kNone);
+  EXPECT_FALSE(flr.injective);
+  EXPECT_EQ(flr.monotonicity, Monotonicity::kAsc);
+  EXPECT_TRUE(neg.injective);
+  EXPECT_EQ(neg.monotonicity, Monotonicity::kDesc);
+  EXPECT_TRUE(safe_add.null_strict);
+  EXPECT_FALSE(safe_add.non_null_on_non_null);
+  EXPECT_FALSE(safe_add.suppresses_data_error);
+  EXPECT_TRUE(GetScalarFunctionTraits(ScalarFunctionId::kIferror)
+                  .suppresses_data_error);
+  EXPECT_TRUE(GetScalarFunctionTraits(ScalarFunctionId::kNulliferror)
+                  .suppresses_data_error);
+  EXPECT_TRUE(GetScalarFunctionTraits(ScalarFunctionId::kIserror)
+                  .suppresses_data_error);
+  constexpr ErrorClass joined =
+      JoinErrorClass(ErrorClass::kDataError, ErrorClass::kDeopt);
+  static_assert(HasErrorClass(joined, ErrorClass::kDataError));
+  static_assert(HasErrorClass(joined, ErrorClass::kDeopt));
+  static_assert(!HasErrorClass(joined, ErrorClass::kFatal));
+  static_assert(JoinErrorClass(ErrorClass::kTotal, ErrorClass::kDeopt) ==
+                ErrorClass::kDeopt);
+  const OpTraits joined_fatal{
+      .volatility = Volatility::kImmutable,
+      .error_class = JoinErrorClass(ErrorClass::kDataError, ErrorClass::kFatal),
+      .may_allocate = false};
+  EXPECT_FALSE(joined_fatal.ToEffectFlags().can_duplicate);
+  const OpTraits add_tr = GetBinaryOpTraits(BinaryOperation::kAdd);
+  const OpTraits mul_tr = GetBinaryOpTraits(BinaryOperation::kMultiply);
+  const OpTraits eq_tr = GetBinaryOpTraits(BinaryOperation::kEquals);
+  const OpTraits lt_tr = GetBinaryOpTraits(BinaryOperation::kLessThan);
+  EXPECT_TRUE(add_tr.may_allocate);
+  EXPECT_FALSE(add_tr.commutative);
+  EXPECT_FALSE(mul_tr.may_allocate);
+  EXPECT_TRUE(mul_tr.commutative);
+  EXPECT_TRUE(eq_tr.null_strict);
+  EXPECT_FALSE(eq_tr.non_null_on_non_null);
+  EXPECT_TRUE(eq_tr.commutative);
+  EXPECT_FALSE(lt_tr.non_null_on_non_null);
+  EXPECT_FALSE(lt_tr.commutative);
+  for (ScalarFunctionId id :
+       {ScalarFunctionId::kBitCastToInt64, ScalarFunctionId::kBitCastToUint64,
+        ScalarFunctionId::kUnixDate}) {
+    const OpTraits tr = GetScalarFunctionTraits(id);
+    EXPECT_EQ(tr.error_class, ErrorClass::kDataError);
+    EXPECT_FALSE(tr.injective);
+    EXPECT_EQ(tr.monotonicity, Monotonicity::kNone);
+  }
+  EXPECT_FALSE(nullif.null_strict);
+  EXPECT_FALSE(nullif.non_null_on_non_null);
+  EXPECT_EQ(rand_tr.volatility, Volatility::kVolatile);
+  EXPECT_EQ(cur_dt.volatility, Volatility::kStable);
+  EXPECT_EQ(unk.volatility, Volatility::kVolatile);
+  EXPECT_EQ(unk.error_class, ErrorClass::kFatal);
+  EXPECT_EQ(bit_cnt.ToEffectFlags(), EffectFlags::Pure());
+  EXPECT_TRUE(GetAggregateTraits(AggregationType::kSum).supports_partial_mode);
+  EXPECT_TRUE(GetAggregateTraits(AggregationType::kAvg).supports_partial_mode);
+  EXPECT_TRUE(GetAggregateTraits(AggregationType::kMin).idempotent_distinct);
+  EXPECT_TRUE(GetAggregateTraits(AggregationType::kCount).empty_is_zero);
+  EXPECT_FALSE(
+      GetAggregateTraits(AggregationType::kArrayAgg).ignores_nulls_default);
+  EXPECT_FALSE(GetAggregateTraits(AggregationType::kAnyValue).is_deterministic);
+}
+
+TEST(ExpressionRewriteTest, SummarizeEffectsNumericBytesLookupAndSoundness) {
+  using BO = BinaryOperation;
+  Column cb("flag", ValueType::kInt64);
+  cb.SetBool(true);
+  Column cu("u", ValueType::kInt64);
+  cu.SetUnsigned(true);
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), cu, cb,
+            Column("d", ValueType::kDouble), Column("n", ValueType::kNumeric),
+            Column("b", ValueType::kBytes), Column("s", ValueType::kVarChar)});
+  const ColumnLookupFn lookup = [&](const ColumnName& cn) -> const Column* {
+    const int off = schema.Offset(cn);
+    return off >= 0 ? &schema.GetColumn(static_cast<size_t>(off)) : nullptr;
+  };
+  const Expression i = ColumnValueExp("i");
+  const Expression u = ColumnValueExp("u");
+  const Expression d = ColumnValueExp("d");
+  const Expression n = ColumnValueExp("n");
+  const Expression b = ColumnValueExp("b");
+  const Expression s = ColumnValueExp("s");
+  const Expression p0 = std::make_shared<ParameterSlot>(0, Value(int64_t{7}));
+  const Expression q =
+      std::make_shared<QueryExpression>(nullptr, nullptr, false, false);
+
+  const auto n_eq_i =
+      SummarizeEffects(BinaryExpressionExp(n, BO::kEquals, i), &schema);
+  const auto n_lt_u =
+      SummarizeEffects(BinaryExpressionExp(n, BO::kLessThan, u), lookup);
+  const auto n_df_d =
+      SummarizeEffects(BinaryExpressionExp(n, BO::kIsDistinctFrom, d), &schema);
+  const auto b_lt_b =
+      SummarizeEffects(BinaryExpressionExp(b, BO::kLessThan, b), lookup);
+  const auto b_eq_s =
+      SummarizeEffects(BinaryExpressionExp(b, BO::kEquals, s), &schema);
+  const auto d_add_d =
+      SummarizeEffects(BinaryExpressionExp(d, BO::kAdd, d), &schema);
+  const auto s_add_s =
+      SummarizeEffects(BinaryExpressionExp(s, BO::kAdd, s), &schema);
+  const auto i_and_i =
+      SummarizeEffects(BinaryExpressionExp(i, BO::kAnd, i), &schema);
+  const auto i_add_0 = SummarizeEffects(
+      BinaryExpressionExp(i, BO::kAdd, ConstantValueExp(Value(int64_t{0}))),
+      &schema);
+  const auto zero_sub_i =
+      SummarizeEffects(BinaryExpressionExp(ConstantValueExp(Value(int64_t{0})),
+                                           BO::kSubtract, i),
+                       &schema);
+  const auto abs_d = SummarizeEffects(FunctionCallExp("abs", {d}), &schema);
+  const auto abs_i = SummarizeEffects(FunctionCallExp("abs", {i}), &schema);
+  const auto trim2 = SummarizeEffects(
+      FunctionCallExp("trim", {s, ConstantValueExp(Value(std::string("x")))}),
+      &schema);
+  const auto blen =
+      SummarizeEffects(FunctionCallExp("byte_length", {b}), &schema);
+  const auto bcnt_i =
+      SummarizeEffects(FunctionCallExp("bit_count", {i}), &schema);
+  const auto bcnt_b =
+      SummarizeEffects(FunctionCallExp("bit_count", {b}), &schema);
+  const auto ieee =
+      SummarizeEffects(FunctionCallExp("ieee_divide", {d, i}), &schema);
+  const auto param_eq =
+      SummarizeEffects(BinaryExpressionExp(i, BO::kEquals, p0), &schema);
+  const auto rand_s = SummarizeEffects(FunctionCallExp("rand", {}), &schema);
+  const auto qry_s =
+      SummarizeEffects(BinaryExpressionExp(i, BO::kEquals, q), &schema);
+  const auto agg_s = SummarizeEffects(
+      AggregateExpressionExp(AggregationType::kSum, i), &schema);
+  const auto null_s = SummarizeEffects(Expression{}, &schema);
+
+  EXPECT_TRUE(n_eq_i.SafeToPushDown());
+  EXPECT_EQ(n_eq_i.error_class, ErrorClass::kTotal);
+  EXPECT_TRUE(n_lt_u.SafeToPushDown());
+  EXPECT_TRUE(n_df_d.SafeToPushDown());
+  EXPECT_TRUE(b_lt_b.SafeToPushDown());
+  EXPECT_TRUE(b_eq_s.may_throw);
+  EXPECT_TRUE(d_add_d.may_throw);
+  EXPECT_TRUE(s_add_s.may_throw);
+  EXPECT_TRUE(i_and_i.may_throw);
+  EXPECT_FALSE(i_add_0.may_throw);
+  EXPECT_TRUE(zero_sub_i.may_throw);
+  EXPECT_FALSE(abs_d.may_throw);
+  EXPECT_TRUE(abs_i.may_throw);
+  EXPECT_FALSE(trim2.may_throw);
+  EXPECT_FALSE(blen.may_throw);
+  EXPECT_FALSE(bcnt_i.may_throw);
+  EXPECT_TRUE(bcnt_b.may_throw);
+  EXPECT_FALSE(ieee.may_throw);
+  EXPECT_TRUE(param_eq.has_param_slot);
+  EXPECT_TRUE(param_eq.may_throw);
+  EXPECT_TRUE(rand_s.IsVolatile());
+  EXPECT_FALSE(rand_s.IsPure());
+  EXPECT_TRUE(qry_s.has_query);
+  EXPECT_FALSE(qry_s.is_deterministic);
+  EXPECT_TRUE(ExpressionContainsQuery(BinaryExpressionExp(i, BO::kEquals, q)));
+  EXPECT_FALSE(ExpressionContainsQuery(i));
+  EXPECT_TRUE(IsPureScalarExpression(d));
+  EXPECT_FALSE(IsPureScalarExpression(q));
+  EXPECT_TRUE(agg_s.has_aggregate);
+  EXPECT_FALSE(agg_s.is_deterministic);
+  EXPECT_TRUE(null_s.may_throw);
+  EXPECT_FALSE(null_s.is_deterministic);
+
+  const Expression or_chain =
+      BinaryExpressionExp(BinaryExpressionExp(i, BO::kOr, d), BO::kOr, s);
+  const auto parts = SplitDisjuncts(or_chain);
+  ASSERT_EQ(parts.size(), 3U);
+  const Expression empty_or = CombineDisjuncts({});
+  ASSERT_EQ(empty_or->Type(), TypeTag::kConstantValue);
+  EXPECT_FALSE(empty_or->AsConstantValue().GetValue().Truthy());
+}
+
+TEST(ExpressionRewriteTest, PartialAggModeCombineBigNumericAndWithChildren) {
+  const Schema schema("t", {Column("x", ValueType::kBytes)});
+  auto comb = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                    ColumnValueExp("x"), false);
+  comb->SetPartialMode(PartialAggMode::kCombine);
+  comb->SetArrayElementSqlType("BIGNUMERIC");
+  auto fin_sum = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp("x"), false);
+  fin_sum->SetPartialMode(PartialAggMode::kFinal);
+  fin_sum->SetArrayElementSqlType("BIGNUMERIC");
+  auto fin_avg = std::make_shared<AggregateExpression>(
+      AggregationType::kAvg, ColumnValueExp("x"), false);
+  fin_avg->SetPartialMode(PartialAggMode::kFinal);
+  fin_avg->SetArrayElementSqlType("BIGNUMERIC");
+
+  const Expression rebuilt =
+      WithExpressionChildren(comb, {ColumnValueExp("y")});
+
+  EXPECT_EQ(comb->ResultType(schema).GetType(), TypeTag::kBytes);
+  EXPECT_NE(comb->ToString().find(" COMBINE"), std::string::npos);
+  EXPECT_EQ(fin_sum->ResultType(schema).GetType(), TypeTag::kNumeric);
+  EXPECT_EQ(fin_avg->ResultType(schema).GetType(), TypeTag::kNumeric);
+  ASSERT_EQ(rebuilt->Type(), TypeTag::kAggregateExp);
+  EXPECT_EQ(rebuilt->AsAggregateExpression().GetPartialMode(),
+            PartialAggMode::kCombine);
+  EXPECT_EQ(rebuilt->AsAggregateExpression().ArrayElementSqlType(),
+            "BIGNUMERIC");
+}
+
 }  // namespace tinylamb

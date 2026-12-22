@@ -2203,5 +2203,86 @@ TEST(StageOptTest, ExactF64SumRoundWithSignedZeroMatchesAddThenRound) {
   EXPECT_FALSE(std::signbit(cancelled.RoundWith(-0.0)));
 }
 
+TEST(StageOptTest, CallBuiltinPropagatesStrictNullabilityFromOpTraits) {
+  const LambScalar greatest{
+      {{Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kInput, 1, 0, {}, VT::kInt64},
+       {Kind::kCallBuiltin,
+        0,
+        1,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kGreatest,
+        2}},
+  };
+  const LambScalar safe_add{
+      {{Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kInput, 1, 0, {}, VT::kInt64},
+       {Kind::kCallBuiltin,
+        0,
+        1,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kSafeAdd,
+        2}},
+  };
+  const LambScalar safe_add_null{
+      {{Kind::kNull, 0, 0, {}, VT::kInt64},
+       {Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kCallBuiltin,
+        0,
+        1,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kSafeAdd,
+        2}},
+  };
+  const LambScalar sign_dbl{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kDouble,
+        {},
+        ScalarFunctionId::kSign,
+        1}},
+  };
+  ASSERT_TRUE(greatest.Valid());
+  ASSERT_TRUE(safe_add.Valid());
+  ASSERT_TRUE(safe_add_null.Valid());
+  ASSERT_TRUE(sign_dbl.Valid());
+  const Proven<bool> both_nn[] = {Proven<bool>{true}, Proven<bool>{true}};
+  const Proven<bool> one_nn[] = {Proven<bool>{true}, Proven<bool>{false}};
+  ZoneMap zm_nn;
+  zm_nn.AddIntRange(1, 10, 4);
+  const Guard<const ZoneMap*> g_second[] = {Guard<const ZoneMap*>(nullptr),
+                                            Guard<const ZoneMap*>(&zm_nn)};
+
+  const auto r_g_proven =
+      AnalyzeLambScalar(greatest, {}, {.not_null = both_nn});
+  const auto r_g_guarded = AnalyzeLambScalar(
+      greatest, {}, {.zone_maps = g_second, .not_null = one_nn});
+  const auto r_g_may = AnalyzeLambScalar(greatest, {}, {.not_null = one_nn});
+  const auto r_sa_nn = AnalyzeLambScalar(safe_add, {}, {.not_null = both_nn});
+  const auto r_sa_null = AnalyzeLambScalar(safe_add_null);
+  const auto r_sign =
+      AnalyzeLambScalar(sign_dbl, {}, {.not_null = std::span{both_nn, 1}});
+
+  EXPECT_EQ(r_g_proven.facts[2].null_state, NullState::kNotNull);
+  EXPECT_EQ(r_g_proven.facts[2].null_strength, FactStrength::kProven);
+  EXPECT_EQ(r_g_guarded.facts[2].null_state, NullState::kNotNull);
+  EXPECT_EQ(r_g_guarded.facts[2].null_strength, FactStrength::kGuarded);
+  EXPECT_EQ(r_g_may.facts[2].null_state, NullState::kMayNull);
+  EXPECT_EQ(r_sa_nn.facts[2].null_state, NullState::kMayNull);
+  EXPECT_EQ(r_sa_null.facts[2].null_state, NullState::kAlwaysNull);
+  EXPECT_EQ(r_sa_null.facts[2].null_strength, FactStrength::kProven);
+  EXPECT_EQ(r_sign.facts[1].null_state, NullState::kNotNull);
+  EXPECT_EQ(r_sign.facts[1].null_strength, FactStrength::kProven);
+}
+
 }  // namespace
 }  // namespace tinylamb

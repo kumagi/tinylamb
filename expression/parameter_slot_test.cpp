@@ -515,4 +515,36 @@ TEST(ParameterSlotTest, SameQuerySubtreesDistinguishesUnsignedJsonAndFromIf) {
           ConstantValueExp(Value(int64_t{2})), /*from_if=*/true))));
 }
 
+TEST(ParameterSlotTest, PreservesAndDistinguishesPartialAggMode) {
+  auto make_agg = [](PartialAggMode mode) {
+    auto a = std::make_shared<AggregateExpression>(
+        AggregationType::kSum,
+        BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
+                            ConstantValueExp(Value(int64_t{1}))),
+        false);
+    a->SetPartialMode(mode);
+    a->SetArrayElementSqlType("NUMERIC");
+    return Expression(std::move(a));
+  };
+  const Expression a_none = make_agg(PartialAggMode::kNone);
+  const Expression a_part = make_agg(PartialAggMode::kPartial);
+  const Expression a_comb = make_agg(PartialAggMode::kCombine);
+  const Expression a_fin = make_agg(PartialAggMode::kFinal);
+
+  size_t cursor = 0;
+  bool ok = true;
+  const std::vector<Value> params{Value(int64_t{1})};
+  const Expression slotted_comb =
+      SlotizeLiterals(a_comb, &cursor, &ok, &params, nullptr);
+
+  ASSERT_TRUE(ok);
+  ASSERT_EQ(slotted_comb->Type(), TypeTag::kAggregateExp);
+  EXPECT_EQ(slotted_comb->AsAggregateExpression().GetPartialMode(),
+            PartialAggMode::kCombine);
+  EXPECT_TRUE(SameQuerySubtrees(a_comb, make_agg(PartialAggMode::kCombine)));
+  EXPECT_FALSE(SameQuerySubtrees(a_none, a_part));
+  EXPECT_FALSE(SameQuerySubtrees(a_part, a_comb));
+  EXPECT_FALSE(SameQuerySubtrees(a_comb, a_fin));
+}
+
 }  // namespace tinylamb
