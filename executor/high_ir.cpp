@@ -182,8 +182,14 @@ std::vector<LambOrderKey> ImportOrder(const PlanBase& source) {
           continue;
         }
       }
-      result.push_back(
-          {slot, ascending.back(), std::nullopt, source.OrderCollation()});
+      const size_t skip =
+          std::min(prefix.size(), source.PinnedOrderSkip(prefix));
+      const size_t idx = prefix.size() - 1;
+      const Collation coll =
+          idx < skip
+              ? static_cast<Collation>(schema.GetColumn(slot).GetCollation())
+              : source.OrderCollationAt(idx - skip);
+      result.push_back({slot, ascending.back(), std::nullopt, coll});
       used[slot] = true;
       break;
     }
@@ -223,14 +229,29 @@ void BindHighProperties(const PlanBase& plan, LambOp& ins) {
     }
     spec->explain = agg.ToString();
     spec->ordered = agg.Strategy() == AggregationStrategy::kStream;
-    spec->case_insensitive =
-        agg.OrderCollation() == Collation::kCaseInsensitive;
+    spec->case_insensitive = false;
+    for (size_t i = 0; i < spec->groups.size(); ++i) {
+      if (agg.OrderCollationAt(i) == Collation::kCaseInsensitive) {
+        spec->case_insensitive = true;
+        break;
+      }
+    }
     if (agg.Strategy() == AggregationStrategy::kStream && agg.Child() &&
         !spec->groups.empty()) {
       auto keys = ExtractGroupKeyExprs(spec->groups);
-      const bool coll_ok =
-          spec->case_insensitive ==
-          (agg.Child()->OrderCollation() == Collation::kCaseInsensitive);
+      const size_t skip =
+          std::min(keys.size(), agg.Child()->PinnedOrderSkip(keys));
+      bool coll_ok = true;
+      for (size_t i = skip; i < keys.size(); ++i) {
+        const bool want_ci =
+            agg.OrderCollationAt(i) == Collation::kCaseInsensitive;
+        const bool have_ci = agg.Child()->OrderCollationAt(i - skip) ==
+                             Collation::kCaseInsensitive;
+        if (want_ci != have_ci) {
+          coll_ok = false;
+          break;
+        }
+      }
       spec->stream_aggregate =
           coll_ok &&
           agg.Child()->IsOrderedBy(keys, vector<bool>(keys.size(), true),
