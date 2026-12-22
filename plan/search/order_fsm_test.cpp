@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "plan/search/order_fsm.hpp"
 
+#include <random>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -151,6 +152,132 @@ TEST(OrderFsmTest, SatisfiesAcceptsIdBitSetNotNullIncludingHighIds) {
   EXPECT_TRUE(relaxed);
   EXPECT_FALSE(strict_missing);
   EXPECT_FALSE(invalid_safe);
+}
+
+TEST(OrderFsmTest, OrderDfsaMatchesBasicOrderingEquivalenceSetRandomized) {
+  std::mt19937_64 rng(0x5eed3c2df5aULL);
+  auto rand_coll = [&]() -> Collation {
+    return (rng() % 3 == 0) ? Collation::kCaseInsensitive : Collation::kBinary;
+  };
+  auto rand_col = [&]() -> plan_ir::ColumnId {
+    return plan_ir::ColumnId{static_cast<uint32_t>(1 + (rng() % 5))};
+  };
+
+  for (int trial = 0; trial < 500; ++trial) {
+    OrderDfsa dfsa;
+    OrderDfsa::GroupContext ctx;
+    const size_t n_consts = rng() % 3;
+    for (size_t i = 0; i < n_consts; ++i) {
+      ctx.AddConstant(rand_col(), rand_coll());
+    }
+    const size_t n_eqs = rng() % 4;
+    for (size_t i = 0; i < n_eqs; ++i) {
+      ctx.AddEquivalence(rand_col(), rand_col(), rand_coll());
+    }
+    const size_t n_fds = rng() % 3;
+    for (size_t i = 0; i < n_fds; ++i) {
+      ColumnFunctionalDep fd;
+      const size_t lhs_n = 1 + (rng() % 2);
+      for (size_t j = 0; j < lhs_n; ++j) {
+        fd.determinant.push_back(rand_col());
+      }
+      fd.dependent.push_back(rand_col());
+      fd.collation = rand_coll();
+      ctx.AddFunctionalDep(std::move(fd));
+    }
+    for (uint32_t c = 1; c <= 5; ++c) {
+      if (rng() % 2 == 0) {
+        ctx.not_null.Set(c);
+      }
+    }
+
+    auto make_order = [&]() {
+      const size_t len = rng() % 5;
+      std::vector<OrderAtom> atoms;
+      std::vector<ColumnOrderKeySpec> specs;
+      atoms.reserve(len);
+      specs.reserve(len);
+      for (size_t i = 0; i < len; ++i) {
+        const auto col = rand_col();
+        const bool asc = (rng() % 2 == 0);
+        const bool nf = (rng() % 2 == 0);
+        const Collation coll = rand_coll();
+        atoms.push_back(OrderAtom{col, asc, nf, coll});
+        specs.push_back(ColumnOrderKeySpec{col, asc, nf, coll});
+      }
+      return std::pair{atoms, specs};
+    };
+
+    const auto [prov_atoms, prov_specs] = make_order();
+    const auto [req_atoms, req_specs] = make_order();
+    const uint32_t prov_id = dfsa.Intern(prov_atoms);
+    const uint32_t req_id = dfsa.Intern(req_atoms);
+    const uint32_t red_id = dfsa.ReduceRequired(ctx, req_id);
+
+    const bool expected =
+        ctx.oeq.Satisfies(prov_specs, req_specs, ctx.not_null);
+    const bool actual = dfsa.Satisfies(ctx, prov_id, req_id);
+    const bool reduced_actual = dfsa.Satisfies(ctx, prov_id, red_id);
+    const bool cached_actual = dfsa.Satisfies(ctx, prov_id, req_id);
+
+    EXPECT_EQ(actual, expected) << "trial=" << trial;
+    EXPECT_EQ(reduced_actual, expected) << "trial=" << trial;
+    EXPECT_EQ(cached_actual, expected) << "trial=" << trial;
+
+    uint16_t expected_prefix = 0;
+    for (size_t k = req_specs.size(); k > 0; --k) {
+      std::vector<ColumnOrderKeySpec> prefix(req_specs.begin(),
+                                             req_specs.begin() + k);
+      if (ctx.oeq.Satisfies(prov_specs, prefix, ctx.not_null)) {
+        expected_prefix = static_cast<uint16_t>(k);
+        break;
+      }
+    }
+    EXPECT_EQ(dfsa.LongestPrefix(ctx, prov_id, req_id), expected_prefix)
+        << "trial=" << trial;
+  }
+}
+
+TEST(OrderFsmTest, OrderDfsaInternNormalizesCollationAndBoundsOverflow) {
+  OrderDfsa dfsa;
+  const std::vector<OrderAtom> none_key = {
+      OrderAtom{plan_ir::ColumnId{1}, true, true, Collation::kNone}};
+  const std::vector<OrderAtom> bin_key = {
+      OrderAtom{plan_ir::ColumnId{1}, true, true, Collation::kBinary}};
+  const uint32_t id_none = dfsa.Intern(none_key);
+  const uint32_t id_bin = dfsa.Intern(bin_key);
+  const uint32_t id_empty = dfsa.Intern({});
+
+  EXPECT_EQ(id_empty, OrderDfsa::kAnyOrder);
+  EXPECT_EQ(id_none, id_bin);
+  EXPECT_EQ(dfsa.Keys(id_none).size(), 1U);
+  EXPECT_EQ(dfsa.Keys(id_none)[0].collation, Collation::kBinary);
+
+  uint32_t last_valid = id_none;
+  uint32_t overflow_id = 0;
+  for (uint32_t c = 2; c <= OrderDfsa::kMaxStates + 5; ++c) {
+    const std::vector<OrderAtom> key = {
+        OrderAtom{plan_ir::ColumnId{c}, true, true, Collation::kBinary}};
+    const uint32_t id = dfsa.Intern(key);
+    if (id == OrderDfsa::kOverflowState) {
+      overflow_id = id;
+      break;
+    }
+    last_valid = id;
+  }
+
+  EXPECT_EQ(overflow_id, OrderDfsa::kOverflowState);
+  EXPECT_EQ(dfsa.StateCountForTest(), OrderDfsa::kMaxStates);
+  EXPECT_NE(last_valid, OrderDfsa::kOverflowState);
+
+  OrderDfsa::GroupContext ctx;
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, OrderDfsa::kOverflowState),
+            OrderDfsa::kOverflowState);
+  EXPECT_FALSE(dfsa.Satisfies(ctx, last_valid, OrderDfsa::kOverflowState));
+  EXPECT_EQ(dfsa.LongestPrefix(ctx, last_valid, OrderDfsa::kOverflowState), 0U);
+
+  dfsa.Clear();
+  EXPECT_EQ(dfsa.StateCountForTest(), 1U);
 }
 
 }  // namespace
