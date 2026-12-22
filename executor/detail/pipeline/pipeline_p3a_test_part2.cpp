@@ -954,10 +954,10 @@ TEST(PipelineP3aTest, FailedHashBuildTransitionRetainsRowsAndByteCount) {
   ASSERT_EQ(io_error, Status::kIOError);
   EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
   EXPECT_EQ(join->total_build_bytes, 0U);
-  ASSERT_TRUE(join->build_chunk);
-  ASSERT_EQ(join->build_chunk->Size(), 4U);
-  for (size_t i = 0; i < 4; ++i) {
-    EXPECT_EQ(join->build_chunk->RowAt(i), resident.RowAt(i));
+  ASSERT_TRUE(join->build_tile);
+  ASSERT_EQ(join->build_tile->Size(), 4U);
+  for (uint32_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(join->build_tile->RowAt(i), resident.RowAt(i));
   }
   // A failed handoff must be retried even after forced pressure ends.
   budget.SetTestAlwaysSpill(false);

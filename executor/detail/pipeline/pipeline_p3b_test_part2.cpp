@@ -7702,8 +7702,8 @@ TEST(PipelineP3bTest, SemiReductionGathersSelectedBuildKeysAcrossWorkers) {
       EXPECT_EQ(join->semi_duplicate_keys_pruned, 2U);
       EXPECT_EQ(join->spilled, spill);
       if (!spill) {
-        ASSERT_TRUE(join->build_chunk);
-        EXPECT_EQ(join->build_chunk->Size(), 2U);
+        ASSERT_TRUE(join->build_tile);
+        EXPECT_EQ(join->build_tile->Size(), 2U);
       }
       OocAdaptiveHashProbeSource source(join, nullptr, {});
       ASSERT_SUCCESS(source.Open(&ctx));
@@ -9918,7 +9918,7 @@ TEST(PipelineP3bTest,
         EXPECT_EQ(metrics.Snapshot().row_conversions, 0U);
         EXPECT_TRUE(join->build_rows.empty());
         EXPECT_EQ(join->tuple_index_ready, composite);
-        EXPECT_EQ(join->build_chunk.has_value(), !composite);
+        EXPECT_EQ(join->build_tile.has_value(), !composite);
       }
       OocAdaptiveHashProbeSource source(
           join, std::make_shared<RowVectorSource>(std::move(probe)), {});
@@ -10526,7 +10526,7 @@ TEST(PipelineP3bTest, ResidualProbeKeepsColumnarBuildAcrossChainSplits) {
     ASSERT_SUCCESS(sink.Init(&ctx, 2));
     ASSERT_SUCCESS(sink.Consume(&ctx, 0, candidates));
     ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
-    ASSERT_TRUE(jc->build_chunk.has_value());
+    ASSERT_TRUE(jc->build_tile.has_value());
     auto input =
         std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{keys});
     OocAdaptiveHashProbeSource source(jc, input, {}, "Probe");
@@ -10598,7 +10598,7 @@ TEST(PipelineP3bTest, VectorizedInt64HashProbeInnerSemiAndBuildLeftParity) {
     }
     EXPECT_EQ(build_sink->Consume(&pctx, 0, bchunk), Status::kSuccess);
     EXPECT_TRUE(build_sink->Finalize(&pctx).HasValue());
-    EXPECT_TRUE(join_ctx->build_chunk.has_value());
+    EXPECT_TRUE(join_ctx->build_tile.has_value());
     const bool native =
         join_ctx->key_mode == PipelineJoinHashIndex::KeyMode::kInt64;
 

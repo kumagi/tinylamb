@@ -803,7 +803,7 @@ class PipelineJoinHashIndex {
   Status BuildInt64Parallel(const std::vector<Row>& rows, slot_t key_col,
                             size_t dop, RuntimeFilterBuilder* rf_builder,
                             PipelineContext* ctx = nullptr);
-  Status BuildInt64Parallel(const DataChunk& chunk, slot_t key_col, size_t dop,
+  Status BuildInt64Parallel(const TileView& tile, slot_t key_col, size_t dop,
                             RuntimeFilterBuilder* rf_builder,
                             PipelineContext* ctx = nullptr);
   [[nodiscard]] size_t Find(uint64_t hash, int64_t int_key,
@@ -968,7 +968,7 @@ struct OocHashJoinContext {
   std::string semi_reduction_description;
   std::string dynamic_filter_description;
   PipelineJoinHashIndex hash_index;
-  std::optional<DataChunk> build_chunk;
+  std::optional<TileView> build_tile;
   std::optional<ooc::TupleDataCollection> build_tuples;
   std::vector<const uint8_t*> build_tuple_ptrs;
   std::vector<uint32_t> tuple_ht_heads;
@@ -1062,8 +1062,8 @@ struct OocHashJoinContext {
     if (!build_rows.empty()) {
       return build_rows.size();
     }
-    if (build_chunk.has_value()) {
-      return build_chunk->Size();
+    if (build_tile.has_value()) {
+      return build_tile->Size();
     }
     if (build_tuples.has_value()) {
       return build_tuples->RowCount();
@@ -1091,9 +1091,10 @@ class OocSemiProbeIntakeSink final : public PipelineSink {
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{128} << 10;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
@@ -1144,10 +1145,11 @@ class OocHashBuildSink final : public PipelineSink {
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
   Status Combine(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
@@ -1156,11 +1158,13 @@ class OocHashBuildSink final : public PipelineSink {
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
+  using BucketBatch = std::vector<std::pair<Row, RowPosition>>;
   struct alignas(64) WorkerState {
     GraceBloom grace_bloom;
     std::vector<Row> build_rows;
     std::vector<RowPosition> build_positions;
-    std::optional<DataChunk> build_chunk;
+    std::vector<TileView> build_tiles;
+    size_t build_tile_rows{0};
     std::optional<ooc::TupleDataCollection> build_tuples;
     std::vector<uint8_t> build_key_ci;
     uint64_t build_total_rows{0};
@@ -1180,7 +1184,7 @@ class OocHashBuildSink final : public PipelineSink {
     bool initialized{false};
     std::unique_ptr<QueryMemoryGrant::LocalBatchCache> grant_cache;
     std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers;
-    std::vector<DataChunk> bucket_chunks;
+    std::vector<BucketBatch> bucket_batches;
     std::vector<size_t> bucket_batch_bytes;
     std::vector<uint64_t> bucket_row_counts;
     std::vector<uint64_t> bucket_est_bytes;
@@ -1195,9 +1199,9 @@ class OocHashBuildSink final : public PipelineSink {
   [[nodiscard]] Status TransitionWorkerToSpill(PipelineContext* ctx,
                                                WorkerState* w);
   [[nodiscard]] Status ConsumeSerial(PipelineContext* ctx,
-                                     const DataChunk& input);
+                                     const TileView& input);
   [[nodiscard]] Status ConsumeWorker(PipelineContext* ctx, WorkerState* w,
-                                     const DataChunk& input);
+                                     const TileView& input);
   [[nodiscard]] Status MergeWorkersIntoContext(PipelineContext* ctx);
   std::shared_ptr<OocHashJoinContext> join_ctx_;
   std::string label_;
@@ -1213,7 +1217,7 @@ class OocHashBuildSink final : public PipelineSink {
   bool combined_{false};
   std::vector<WorkerState> workers_;
   std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers_;
-  std::vector<DataChunk> bucket_chunks_;
+  std::vector<BucketBatch> bucket_batches_;
   std::vector<size_t> bucket_batch_bytes_;
   std::vector<uint64_t> bucket_row_counts_;
   std::vector<uint64_t> bucket_est_bytes_;
@@ -1250,10 +1254,11 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{64} << 10;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
   Status Combine(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
@@ -1412,10 +1417,11 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   OocAdaptiveHashProbeSource(OocAdaptiveHashProbeSource&&) = delete;
   OocAdaptiveHashProbeSource& operator=(OocAdaptiveHashProbeSource&&) = delete;
   ~OocAdaptiveHashProbeSource() override;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> PrepareMultiplicity(PipelineContext* ctx) override;
-  StatusOr<bool> PullBatch(PipelineContext* ctx, std::optional<size_t> worker,
-                           DataChunk* out, size_t limit,
-                           PipelineWeights* weights) override;
+  StatusOr<bool> PullTile(PipelineContext* ctx, std::optional<size_t> worker,
+                          TileArena& arena, TileView* out, size_t limit,
+                          PipelineWeights* weights) override;
   bool BindOutputColumns(const std::vector<size_t>& slots,
                          size_t input_width) override;
   Status Open(PipelineContext* ctx) override;
@@ -1424,10 +1430,11 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     return SupportsParallelPull();
   }
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
-  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
@@ -1436,12 +1443,14 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
 
  private:
   void RenderTree(std::ostream& out, int indent, bool is_dump) const;
-  StatusOr<bool> ReadBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows, PipelineWeights* weights = nullptr);
-  StatusOr<bool> ReadBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows,
-                                   PipelineWeights* weights);
-  StatusOr<bool> FinishOutput(StatusOr<bool> result, DataChunk* out) const;
+  StatusOr<bool> ReadProbeTile(PipelineContext* ctx, TileArena& arena,
+                               TileView* out, size_t max_rows,
+                               PipelineWeights* weights = nullptr);
+  StatusOr<bool> ReadProbeTileParallel(PipelineContext* ctx, size_t worker_id,
+                                       TileArena& arena, TileView* out,
+                                       size_t max_rows,
+                                       PipelineWeights* weights);
+  StatusOr<bool> FinishOutput(StatusOr<bool> result, TileView* out) const;
   void ClearSurrogateIds(std::optional<size_t> worker) noexcept;
   struct PendingJoinPair {
     std::vector<SpillSegmentId> build_segs;
@@ -1464,11 +1473,12 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     size_t shares{1};
   };
   StatusOr<bool> PullGrace(PipelineContext* ctx, GraceWork& work,
-                           DataChunk* out, size_t max_rows);
+                           TileArena& arena, TileView* out, size_t max_rows);
 
   struct HybridGraceProbeState;
   struct ParallelProbeWorkerState;
-  [[nodiscard]] Status PullNextProbeChunk(PipelineContext* ctx, DataChunk* out);
+  [[nodiscard]] Status PullNextProbeTile(PipelineContext* ctx, TileArena& arena,
+                                         TileView* out);
   [[nodiscard]] Status OpenHybridGraceProbe(PipelineContext* ctx);
   [[nodiscard]] Status FinishHybridGracePartitioning(PipelineContext* ctx);
   [[nodiscard]] Status PrepareGracePartitions(PipelineContext* ctx);
@@ -1492,7 +1502,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   bool emit_build_row_ids_{false};
   std::atomic<size_t> parallel_remaining_probe_workers_{0};
   size_t unmatched_build_idx_{0};
-  DataChunk active_probe_chunk_;
+  TileArena active_probe_arena_{nullptr,
+                                TileArenaBilling::kExternallyAccounted};
+  TileView active_probe_tile_;
   size_t active_probe_row_{0};
   size_t batch_chain_cursor_{PipelineJoinHashIndex::kNil};
   std::vector<uint32_t> probe_match_indices_;

@@ -924,25 +924,35 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsCombinableDistinctAndHandlesSkew) {
   }
 }
 
-TEST(PipelineP3aTest, HashJoinPreservesBuildRowAtNullGatherSentinel) {
+TEST(PipelineP3aTest, HashJoinPreservesBuildRowAtMaxTileRow) {
   using Index = PipelineJoinHashIndex;
   const Schema schema("t", {Column("key", ValueType::kInt64)});
-  const auto row = static_cast<size_t>(UINT32_MAX);
+  // TileView row counts are uint32_t, so the highest addressable build row is
+  // kNullRowIndex - 1 (a 2^32-row tile cannot be constructed, preventing any
+  // row index from aliasing kNullRowIndex).
+  const uint32_t row = kNullRowIndex - 1U;
   OocHashJoinSpec spec;
   spec.left_schema = spec.right_schema = schema;
   spec.left_cols = spec.right_cols = {0};
   auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
-  // Model a single candidate at a high logical offset without materializing
-  // billions of preceding rows or their hash entries.
-  std::vector<ColumnVector> columns(1);
-  columns[0].SetConstant(Value(7), row + 1);
-  join->build_chunk.emplace();
-  join->build_chunk->AdoptColumns(std::move(columns), row + 1);
+  // Model a single candidate at the highest logical offset without
+  // materializing billions of preceding rows or their hash entries.
+  {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnView, col,
+        TileColumnView::MakeConstValue(Value(7), row + 1U, arena));
+    TileView tile;
+    tile.SetColumns(row + 1U, {col});
+    ASSIGN_OR_ASSERT_FAIL(BufferPin, pin, arena.FreezeToPin());
+    if (pin) tile.AddPin(std::move(pin));
+    join->build_tile = std::move(tile);
+  }
   join->key_mode = Index::KeyMode::kInt64;
   join->int_key_type = ValueType::kInt64;
   join->hash_index.Init(join->key_mode, 1);
   join->hash_index.Insert(Index::HashInt64(7), 7, {}, row);
-  join->build_total_rows = row + 1;
+  join->build_total_rows = static_cast<uint64_t>(row) + 1U;
   join->finalized = true;
   std::vector<DataChunk> chunks(1);
   chunks.front().Append(Row({Value(7)}));
@@ -1023,7 +1033,7 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
     ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSERT_EQ(join->build_tuples.has_value(), tuple);
-    ASSERT_EQ(join->build_chunk.has_value(), !tuple);
+    ASSERT_EQ(join->build_tile.has_value(), !tuple);
     // Leave room for a spill batch but not for the fixed hash index.
     join->resident_grant_cache->FlushUnusedCache();
     const auto held = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() - 4096;
@@ -1041,7 +1051,7 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
     EXPECT_TRUE(join->build_rows.empty());
     EXPECT_TRUE(join->build_positions.empty());
     EXPECT_EQ(join->build_tuples.has_value(), tuple);
-    EXPECT_EQ(join->build_chunk.has_value(), !tuple);
+    EXPECT_EQ(join->build_tile.has_value(), !tuple);
     EXPECT_EQ(join->BuildRowCount(), input.Size());
 
     if (reclaim) {
@@ -1052,7 +1062,7 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
     ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
 
     ASSERT_TRUE(join->spilled);
-    EXPECT_FALSE(join->build_chunk);
+    EXPECT_FALSE(join->build_tile);
     EXPECT_FALSE(join->build_tuples);
     EXPECT_EQ(join->BuildRowCount(), 0U);
     size_t spilled = 0;
@@ -1088,7 +1098,7 @@ TEST(PipelineP3aTest, BuildMatchFlagsMustFitBeforePublication) {
     ASSERT_SUCCESS(sink.Init(&ctx, 2));
     ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
     ASSERT_SUCCESS(sink.Combine(&ctx));
-    ASSERT_TRUE(join->build_chunk);
+    ASSERT_TRUE(join->build_tile);
     join->resident_grant_cache->FlushUnusedCache();
     const size_t available = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
     ASSERT_GT(available, index);
@@ -1246,6 +1256,9 @@ TEST(PipelineP3aTest, ParallelIndexOwnsDisjointRangesWithinGrant) {
   for (size_t i = 0; i < selected.size(); ++i)
     selected[i] = i % 3 ? static_cast<uint32_t>(i % 194) : 42;
   chunk.SetSelection(selected);
+  TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(chunk, tile_arena, &tile));
 
   for (bool exhausted : {false, true}) {
     const auto held = exhausted ? ctx.grant.GrantedBytes() : 0;
@@ -1253,7 +1266,7 @@ TEST(PipelineP3aTest, ParallelIndexOwnsDisjointRangesWithinGrant) {
     Index index;
     RuntimeFilterBuilder filter;
 
-    ASSERT_SUCCESS(index.BuildInt64Parallel(chunk, 0, 3, &filter, &ctx));
+    ASSERT_SUCCESS(index.BuildInt64Parallel(tile, 0, 3, &filter, &ctx));
 
     EXPECT_EQ(ctx.grant.UsedBytes(), held);
     ctx.grant.ReleaseConsumed(held);
@@ -1276,7 +1289,7 @@ TEST(PipelineP3aTest, ParallelIndexOwnsDisjointRangesWithinGrant) {
   RuntimeFilterBuilder unpublished;
   Transaction::ScopedThreadStatementDeadline expired(1);
   EXPECT_EQ(
-      cancelled.BuildInt64Parallel(chunk, 0, 3, &unpublished, &ctx).GetCode(),
+      cancelled.BuildInt64Parallel(tile, 0, 3, &unpublished, &ctx).GetCode(),
       StatusCode::kQueryCanceled);
   EXPECT_TRUE(unpublished.empty());
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
@@ -1300,10 +1313,13 @@ TEST(PipelineP3aTest, ParallelIndexLinksLogicalRowsAcrossPartitionOverflow) {
   chunk.SetSelection(selected);
   std::vector<Row> rows;
   for (size_t i = 0; i < chunk.Size(); ++i) rows.push_back(chunk.RowAt(i));
+  TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(chunk, tile_arena, &tile));
 
   for (size_t dop : {1U, 4U}) {
     Index columnar, ordinary;
-    ASSERT_SUCCESS(columnar.BuildInt64Parallel(chunk, 0, dop, nullptr));
+    ASSERT_SUCCESS(columnar.BuildInt64Parallel(tile, 0, dop, nullptr));
     ASSERT_SUCCESS(ordinary.BuildInt64Parallel(rows, 0, dop, nullptr));
 
     for (auto k : keys) {
@@ -6678,12 +6694,16 @@ TEST(PipelineP3aTest, HashIndexUniqueKeysShortCircuitAndSpillParity) {
       uniq_chunk.Append(Row({Value(k)}));
       dup_chunk.Append(Row({Value(k == 1700 ? 17 : k)}));
     }
+    TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView uniq_tile, dup_tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(uniq_chunk, tile_arena, &uniq_tile));
+    ASSERT_SUCCESS(TileViewFromDataChunk(dup_chunk, tile_arena, &dup_tile));
     for (size_t dop : {size_t{1}, size_t{3}}) {
       Index u;
-      ASSERT_SUCCESS(u.BuildInt64Parallel(uniq_chunk, 0, dop, nullptr));
+      ASSERT_SUCCESS(u.BuildInt64Parallel(uniq_tile, 0, dop, nullptr));
       EXPECT_TRUE(u.HasUniqueKeys());
       Index d;
-      ASSERT_SUCCESS(d.BuildInt64Parallel(dup_chunk, 0, dop, nullptr));
+      ASSERT_SUCCESS(d.BuildInt64Parallel(dup_tile, 0, dop, nullptr));
       EXPECT_FALSE(d.HasUniqueKeys());
     }
   }
@@ -6788,13 +6808,21 @@ TEST(PipelineP3aTest, HashIndexUniqueKeysShortCircuitAndSpillParity) {
           spec.residual_predicate = ConstantValueExp(Value(true));
         }
         auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
-        join->build_chunk = make_build(duplicate);
+        {
+          DataChunk built = make_build(duplicate);
+          TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+          TileView tile;
+          ASSERT_SUCCESS(TileViewFromDataChunk(built, arena, &tile));
+          ASSIGN_OR_ASSERT_FAIL(BufferPin, pin, arena.FreezeToPin());
+          if (pin) tile.AddPin(std::move(pin));
+          join->build_tile = std::move(tile);
+        }
         join->key_mode = Index::KeyMode::kInt64;
         join->int_key_type = ValueType::kInt64;
-        join->build_total_rows = join->build_chunk->Size();
+        join->build_total_rows = join->build_tile->Size();
         join->finalized = true;
-        ASSERT_SUCCESS(join->hash_index.BuildInt64Parallel(*join->build_chunk,
-                                                           0, 1, nullptr));
+        ASSERT_SUCCESS(join->hash_index.BuildInt64Parallel(*join->build_tile, 0,
+                                                           1, nullptr));
         ASSERT_EQ(join->hash_index.HasUniqueKeys(), !duplicate);
         PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
         std::vector<DataChunk> pchunks{probe};

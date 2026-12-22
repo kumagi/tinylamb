@@ -16617,6 +16617,11 @@ TEST(HighProgramTest, AmacProbeAndInlineLinkBucketMatchExactJoinSemantics) {
     if (i == 10 || i == 20 || i == 30) k = 7;
     build_chunk->Append(Row({Value(k)}));
   }
+  TileArena build_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView build_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(*build_chunk, build_arena, &build_tile));
+  ASSIGN_OR_ASSERT_FAIL(BufferPin, build_pin, build_arena.FreezeToPin());
+  if (build_pin) build_tile.AddPin(std::move(build_pin));
   auto make_join = [&](JoinKind kind, bool with_rf,
                        bool build_has_null = false) {
     OocHashJoinSpec spec;
@@ -16624,14 +16629,14 @@ TEST(HighProgramTest, AmacProbeAndInlineLinkBucketMatchExactJoinSemantics) {
     spec.left_cols = spec.right_cols = {0};
     spec.kind = kind;
     auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
-    join->build_chunk = *build_chunk;
+    join->build_tile = build_tile;
     join->key_mode = Index::KeyMode::kInt64;
     join->int_key_type = ValueType::kInt64;
     join->build_total_rows = kBuildRows;
     join->build_has_null_key = build_has_null;
     join->finalized = true;
     EXPECT_SUCCESS(
-        join->hash_index.BuildInt64Parallel(*join->build_chunk, 0, 1, nullptr));
+        join->hash_index.BuildInt64Parallel(*join->build_tile, 0, 1, nullptr));
     if (with_rf) {
       join->runtime_filter = RuntimeFilterBuilder::FromKeys({7, 100, 1000});
     }
