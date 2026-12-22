@@ -4647,6 +4647,11 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   for (Named& sel : exp_sel) {
     sel.expression = RewriteTypedArithmetic(sel.expression, in_sc);
   }
+  for (Expr& ord : eff_order) {
+    if (ord) {
+      ord = RewriteTypedArithmetic(ord, in_sc);
+    }
+  }
   Expr pred = q.where_ ? q.where_ : True();
 
   const bool has_join_tree = q.join_tree_ != nullptr;

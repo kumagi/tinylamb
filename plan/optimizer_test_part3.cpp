@@ -5024,4 +5024,43 @@ TEST_F(OptimizerTest, OptimizeUnionAllOrderingAppliesOptimizerOptions) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest, RewriteTypedArithmeticAppliesToOrderByMatchingSelect) {
+  const Schema sc("OrdArithT", {Column("x", ValueType::kInt64)});
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(ctx, sc));
+    for (int64_t v : {int64_t{3}, int64_t{1}, int64_t{5}, int64_t{2}}) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(v)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const auto mul_neg1 = [] {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("OrdArithT", "x")),
+                               BinaryOperation::kMultiply,
+                               ConstantValueExp(Value(int64_t{-1})));
+  };
+  QueryData q{{"OrdArithT"}, nullptr, {NamedExpression("nx", mul_neg1())}};
+  q.order_expressions_ = {mul_neg1()};
+  q.order_ascending_ = {true};
+  q.limit_count_ = 2;
+  TransactionContext ctx = rs_->BeginContext();
+  ASSERT_SUCCESS(q.Rewrite(ctx));
+
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  std::ostringstream dump;
+  plan->Dump(dump, 0);
+
+  EXPECT_EQ(dump.str().find("* -1"), std::string::npos) << dump.str();
+  EXPECT_TRUE(plan->EnforcesLimit(2, 0)) << dump.str();
+  Executor exec = plan->EmitExecutor(ctx);
+  std::vector<int64_t> got;
+  Row row;
+  while (exec->Next(&row, nullptr)) {
+    got.push_back(row[0].value.int_value);
+  }
+  EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(got, (std::vector<int64_t>{-5, -3}));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb
