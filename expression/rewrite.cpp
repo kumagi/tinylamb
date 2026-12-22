@@ -815,6 +815,22 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
       WordIn(" extract_hour extract_minute extract_second ", name)) {
     return ats[0].is_constant ? EvalConstSB(expr) : OSB(MakeSB(VT::kInt64));
   }
+  // Internal bitwise ops (__bit_and/__bit_or/__bit_xor) are null-propagating
+  // and total on INT64/UINT64 (preserving lhs signedness; do not reject
+  // is_boolean since ConstSB marks 0/1 INT64 literals as is_boolean, matching
+  // ResolveUnSB kBitwiseNot).
+  if (ats.size() == 2 &&
+      (ats[0].type == VT::kInt64 || ats[0].type == VT::kNull) &&
+      (ats[1].type == VT::kInt64 || ats[1].type == VT::kNull) &&
+      WordIn(" __bit_and __bit_or __bit_xor ", name)) {
+    if (ats[0].is_constant && ats[1].is_constant) {
+      return EvalConstSB(expr);
+    }
+    if (ats[0].type == VT::kNull || ats[1].type == VT::kNull) {
+      return NullBoolSB();
+    }
+    return MakeSB(VT::kInt64, false, ats[0].is_unsigned);
+  }
   return AllOf(ats, &SB::is_constant) ? EvalConstSB(expr) : std::nullopt;
 }
 

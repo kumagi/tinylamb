@@ -4975,6 +4975,68 @@ TEST(ExpressionRewriteTest,
   EXPECT_EQ(rw.Rewrite(ci_like_conflict)->Type(), TypeTag::kBinaryExp);
 }
 
+TEST(ExpressionRewriteTest, InternalBitwiseOpsAreSafeToReduceOnInt64AndNull) {
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema schema("t", {Column("i", ValueType::kInt64), u_col,
+                            Column("s", ValueType::kVarChar)});
+  const Expression c1 = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{10}))),
+        ConstantValueExp(Value(int64_t{1}))}},
+      ConstantValueExp(Value(int64_t{0})));
+  const Expression c2 = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{20}))),
+        ConstantValueExp(Value(int64_t{2}))}},
+      ConstantValueExp(Value(int64_t{0})));
+
+  const Expression mask_or = FunctionCallExp("__bit_or", {c1, c2});
+  const Expression mask_and = FunctionCallExp(
+      "__bit_and", {ColumnValueExp("i"), ConstantValueExp(Value(int64_t{3}))});
+  const Expression mask_xor_u =
+      FunctionCallExp("__bit_xor", {ColumnValueExp("u"), ColumnValueExp("i")});
+  const Expression with_null = FunctionCallExp(
+      "__bit_or", {ColumnValueExp("i"), ConstantValueExp(Value{})});
+  const Expression const_or =
+      FunctionCallExp("__bit_or", {ConstantValueExp(Value(int64_t{1})),
+                                   ConstantValueExp(Value(int64_t{2}))});
+  const Expression bad_str = FunctionCallExp(
+      "__bit_or", {ColumnValueExp("s"), ConstantValueExp(Value(int64_t{1}))});
+  const Expression bad_arity =
+      FunctionCallExp("__bit_and", {ColumnValueExp("i")});
+  const Expression bad_shift = FunctionCallExp(
+      "__shift_left", {ColumnValueExp("i"), ColumnValueExp("i")});
+  const Expression substr_u_pos =
+      FunctionCallExp("substr", {ColumnValueExp("s"), mask_xor_u});
+  const Expression substr_s_pos = FunctionCallExp(
+      "substr", {ColumnValueExp("s"),
+                 FunctionCallExp("__bit_xor",
+                                 {ColumnValueExp("i"), ColumnValueExp("u")})});
+  const Expression not_bool = UnaryExpressionExp(mask_or, UnaryOperation::kNot);
+  const Expression not_null_bit =
+      UnaryExpressionExp(with_null, UnaryOperation::kNot);
+  const Expression throwing_arg = FunctionCallExp(
+      "__bit_or", {ColumnValueExp("i"),
+                   BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                       BinaryOperation::kDivide,
+                                       ConstantValueExp(Value(int64_t{0})))});
+
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(mask_or, schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(mask_and, schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(mask_xor_u, schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(with_null, schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(const_or, schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(not_null_bit, schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(substr_s_pos, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(substr_u_pos, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(not_bool, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(bad_str, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(bad_arity, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(bad_shift, schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(throwing_arg, schema));
+}
+
 TEST(ExpressionRewriteTest,
      NotComparisonVolatilityCasePromotionAndUintReassociateFailClosed) {
   Column u_col("u", ValueType::kInt64);
