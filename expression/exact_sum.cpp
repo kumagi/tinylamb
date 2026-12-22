@@ -316,7 +316,8 @@ bool ExactF64Sum::TryAddScaled(const ExactF64Sum& other,
     const size_t idx = start + i;
     if (idx >= kLimbs) {
       if (prod != 0) {
-        flags_ |= other.flags_ | (neg ? kNegInf : kPosInf);
+        flags_ |=
+            other.flags_ | (neg ? kFiniteNegOverflow : kFinitePosOverflow);
         return true;
       }
       break;
@@ -327,7 +328,7 @@ bool ExactF64Sum::TryAddScaled(const ExactF64Sum& other,
   }
   while (carry != 0) {
     if (out_len >= kLimbs) {
-      flags_ |= other.flags_ | (neg ? kNegInf : kPosInf);
+      flags_ |= other.flags_ | (neg ? kFiniteNegOverflow : kFinitePosOverflow);
       return true;
     }
     scaled[out_len++] = static_cast<uint32_t>(carry);
@@ -379,7 +380,7 @@ bool ExactF64Sum::Read(std::string_view* src) {
   const int first = static_cast<uint8_t>((*src)[1]) - 1,
             last = static_cast<uint8_t>((*src)[2]) - 1;
   const auto flags = static_cast<uint8_t>((*src)[0]);
-  if (flags >= 32 || first > last || last > 63 ||
+  if (flags >= 128 || first > last || last > 63 ||
       (first == kEmpty && last != kEmpty) ||
       (last - first > 1 && !(first == 0 && last == 63)))
     return false;
@@ -403,10 +404,12 @@ bool ExactF64Sum::Read(std::string_view* src) {
 }
 
 double ExactF64Sum::Round() const noexcept {
-  if ((flags_ & kNan) || ((flags_ & kPosInf) && (flags_ & kNegInf)))
+  const bool pos_inf = (flags_ & (kPosInf | kFinitePosOverflow)) != 0;
+  const bool neg_inf = (flags_ & (kNegInf | kFiniteNegOverflow)) != 0;
+  if ((flags_ & kNan) || (pos_inf && neg_inf))
     return std::numeric_limits<double>::quiet_NaN();
-  if (flags_ & kPosInf) return std::numeric_limits<double>::infinity();
-  if (flags_ & kNegInf) return -std::numeric_limits<double>::infinity();
+  if (pos_inf) return std::numeric_limits<double>::infinity();
+  if (neg_inf) return -std::numeric_limits<double>::infinity();
   if (base_ == kEmpty) return flags_ == kSeen ? -0.0 : 0.0;
   // Leave two more limbs to propagate the signed high word.
   std::array<int64_t, kLimbs + 2> buf;

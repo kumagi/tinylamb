@@ -63,6 +63,11 @@ class ExactF64Sum {
   // Exact non-rounded addition of `weight * other` (never computes `double`
   // `x * w`). Returns false only on Wide allocation failure without modifying
   // `*this`. `weight == 0` is a no-op (does not propagate NaN/Inf/-0.0).
+  // Any sum of <= INT64_MAX finite binary64 values fits within kLimbs = 72
+  // (max limb 67). Repeated huge scalings past kLimbs (~2^1230) saturate into
+  // finite-overflow flags (Round() returns ±Inf, or NaN if opposite finite
+  // overflows occur, because cancellation past kLimbs cannot be recovered)
+  // without setting InfiniteInput().
   [[nodiscard]] bool TryAddScaled(const ExactF64Sum& other,
                                   uint64_t weight) noexcept;
   void AddScaled(const ExactF64Sum& other, uint64_t weight) {
@@ -93,7 +98,9 @@ class ExactF64Sum {
     kPosInf = 2,
     kNegInf = 4,
     kNonNegativeZero = kFlagNonNegativeZero,
-    kSeen = kFlagSeen
+    kSeen = kFlagSeen,
+    kFinitePosOverflow = 32,
+    kFiniteNegOverflow = 64
   };
   static constexpr uint32_t kNormalizeEvery = kWindowMaxRows;
   struct Wide;

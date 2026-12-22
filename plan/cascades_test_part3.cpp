@@ -3719,6 +3719,11 @@ TEST(CascadesTest, EagerAggInnerAndLeftPreservedPushPartialSumAndAvg) {
     c.SetUnsigned(true);
     return c;
   };
+  auto bool_col = [](const char* n) {
+    Column c(n, ValueType::kInt64);
+    c.SetBool(true);
+    return c;
+  };
   auto has_eager = [&](AggregationType at, const char* col_name,
                        bool left_outer_unique_right) {
     Memo memo;
@@ -3729,7 +3734,7 @@ TEST(CascadesTest, EagerAggInnerAndLeftPreservedPushPartialSumAndAvg) {
                            Column("region", ValueType::kVarChar),
                            Column("vi", ValueType::kInt64), unsigned_col("vu"),
                            Column("vd", ValueType::kDouble),
-                           Column("vn", ValueType::kNumeric)})},
+                           Column("vn", ValueType::kNumeric), bool_col("vb")})},
          {"dept", Schema("dept", {Column("id", ValueType::kInt64,
                                          Constraint(Constraint::kPrimaryKey)),
                                   Column("region", ValueType::kVarChar)})}});
@@ -3777,6 +3782,8 @@ TEST(CascadesTest, EagerAggInnerAndLeftPreservedPushPartialSumAndAvg) {
     EXPECT_TRUE(has_eager(AggregationType::kAvg, "vi", lo));
     EXPECT_TRUE(has_eager(AggregationType::kAvg, "vd", lo));
     EXPECT_FALSE(has_eager(AggregationType::kAvg, "vn", lo));
+    EXPECT_FALSE(has_eager(AggregationType::kSum, "vb", lo));
+    EXPECT_FALSE(has_eager(AggregationType::kAvg, "vb", lo));
   }
 }
 

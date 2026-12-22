@@ -203,7 +203,7 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         const int off = it->second.Offset(Col("", c.name));
         if (off >= 0 && static_cast<size_t>(off) < it->second.ColumnCount()) {
           const Column& col = it->second.GetColumn(static_cast<size_t>(off));
-          if (col.Type() == VT::kInt64) {
+          if (col.Type() == VT::kInt64 && !col.IsBool()) {
             return col.IsUnsigned() ? "UINT64" : "INT64";
           }
           if (col.Type() == VT::kDouble) {

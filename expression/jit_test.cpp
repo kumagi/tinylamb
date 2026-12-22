@@ -4090,6 +4090,25 @@ TEST(ExactF64SumTest,
   EXPECT_TRUE(guarded.TryAddScaled(pair, 3));
   EXPECT_TRUE(guarded.TryAddScaled(cancel, 3));
   EXPECT_EQ(guarded.Round(), 5.0);
+
+  // Finite scaling past kLimbs=72 sets finite overflow without InfiniteInput().
+  ExactF64Sum sat;
+  sat.Add(max_d);
+  for (int i = 0; i < 6; ++i) {
+    ExactF64Sum next;
+    EXPECT_TRUE(next.TryAddScaled(sat, UINT64_MAX));
+    sat = std::move(next);
+  }
+  EXPECT_FALSE(sat.InfiniteInput());
+  EXPECT_TRUE(std::isinf(sat.Round()));
+  EXPECT_FALSE(std::signbit(sat.Round()));
+  std::string enc;
+  sat.Append(&enc);
+  std::string_view sv(enc);
+  ExactF64Sum restored;
+  EXPECT_TRUE(restored.Read(&sv));
+  EXPECT_FALSE(restored.InfiniteInput());
+  EXPECT_TRUE(std::isinf(restored.Round()));
 }
 
 TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {

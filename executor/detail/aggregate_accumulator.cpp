@@ -1666,14 +1666,89 @@ Status Acc::MergeScaled(const Acc& other, uint64_t weight) {
   if (OneOf(t, kSum, kAvg)) {
     const bool is_avg = (t == kAvg);
     if (total_is_numeric || other.total_is_numeric) {
-      for (uint64_t i = 0; i < weight; ++i) {
-        RETURN_IF_FAIL(MergeSumAvg(*this, other, is_avg));
+      const bool to_dbl =
+          total_is_double || other.total_is_double ||
+          (is_avg && ((!total_is_numeric && count > 0) ||
+                      (!other.total_is_numeric && other.count > 0)));
+      if (to_dbl) {
+        ExactF64Sum rhs_exact;
+        try {
+          if (other.total) rhs_exact.Merge(*other.total);
+          if (other.total_is_numeric) {
+            rhs_exact.Add(other.numeric_total.ToDouble());
+          } else if (is_avg && other.int_total) {
+            AddInt128ToExactSum(rhs_exact, other.int_total);
+          } else if (other.sum_is_uint64 || other.int_total) {
+            rhs_exact.Add(static_cast<double>(other.int_total));
+          }
+        } catch (const std::bad_alloc&) {
+          return Status::kMemoryLimitExceeded;
+        }
+        const bool had_total = (total != nullptr);
+        const bool saved_num = total_is_numeric;
+        const Numeric128 saved_nv = numeric_total;
+        try {
+          FlushNumericToDouble(*this);
+        } catch (const std::bad_alloc&) {
+          if (!had_total) total.reset();
+          total_is_numeric = saved_num;
+          numeric_total = saved_nv;
+          return Status::kMemoryLimitExceeded;
+        }
+        if (!Floating().TryAddScaled(rhs_exact, weight)) {
+          if (!had_total) total.reset();
+          total_is_numeric = saved_num;
+          numeric_total = saved_nv;
+          return Status::kMemoryLimitExceeded;
+        }
+        total_is_double = true;
+        sum_saw_infinite_input_ = sum_saw_infinite_input_ ||
+                                  (!is_avg && other.sum_saw_infinite_input_);
+        count += add_count;
+        return Ok();
       }
+      if (other.total_is_numeric || other.count > 0) {
+        Numeric128 base = AsNumericTotal(other);
+        Numeric128 scaled = Numeric128::Zero(base.Scale());
+        bool first = true;
+        for (uint64_t rem = weight; rem > 0;) {
+          if (rem & 1U) {
+            if (first) {
+              scaled = base;
+              first = false;
+            } else {
+              ASSIGN_OR_RETURN(Numeric128, next_scaled,
+                               Numeric128::Add(scaled, base));
+              scaled = next_scaled;
+            }
+          }
+          rem >>= 1;
+          if (rem > 0) {
+            ASSIGN_OR_RETURN(Numeric128, next_base,
+                             Numeric128::Add(base, base));
+            base = next_base;
+          }
+        }
+        if (!total_is_numeric && count == 0) {
+          SetNumericTotal(*this, scaled);
+        } else {
+          ASSIGN_OR_RETURN(Numeric128, m,
+                           Numeric128::Add(AsNumericTotal(*this), scaled));
+          SetNumericTotal(*this, m);
+        }
+      }
+      count += add_count;
       return Ok();
     }
+    const Int128 saved_int = int_total;
+    const bool saved_uns = sum_is_uint64;
+    const bool had_total = (total != nullptr);
     const Int128 scaled_int = other.int_total * static_cast<Int128>(weight);
     RETURN_IF_FAIL(AddCheckedSum(*this, other.sum_is_uint64, scaled_int));
     if (other.total && !Floating().TryAddScaled(*other.total, weight)) {
+      int_total = saved_int;
+      sum_is_uint64 = saved_uns;
+      if (!had_total) total.reset();
       return Status::kMemoryLimitExceeded;
     }
     total_is_double = total_is_double || other.total_is_double;
