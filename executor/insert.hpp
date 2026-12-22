@@ -82,6 +82,11 @@ class Insert : public ExecutorBase {
   ~Insert() override = default;
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
+  // Total eagerly buffered RETURNING rows (0 before the first NextBatch call or
+  // when RETURNING is not requested).
+  [[nodiscard]] size_t ReturningRowCount() const noexcept {
+    return returning_rows_.size();
+  }
   void Dump(std::ostream& o, int indent) const override;
 
  private:

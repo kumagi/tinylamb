@@ -3143,4 +3143,42 @@ TEST(ExtendedRuntimeFilterTest,
   ASSERT_SUCCESS(r.Abort());
 }
 
+TEST(InsertReturningTest, ReturningRowCountReportsEagerTotalOnEarlyStop) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ins_ret_cnt_" + RandomString()));
+  const Schema sc("t", {Column("id", ValueType::kInt64)});
+  TransactionContext w = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+  constexpr size_t kTotal = 1200;
+  std::vector<Row> rows;
+  rows.reserve(kTotal);
+  for (size_t i = 0; i < kTotal; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(static_cast<int64_t>(i))});
+  }
+  auto src = std::make_shared<ValuesExecutor>(std::move(rows));
+  OnConflictConfig oc;
+  oc.eval_ctx = &w;
+  Insert ins(w.txn_, &tbl, std::move(src), InsertExecutionMode::kDefault, false,
+             {}, -1, {}, {}, std::move(oc),
+             {NamedExpression("id", ColumnValueExp("id"))});
+  EXPECT_EQ(ins.ReturningRowCount(), 0U);
+
+  DataChunk first;
+  const size_t emitted = ins.NextBatch(&first, 10);
+
+  ASSERT_SUCCESS(ins.GetStatus());
+  EXPECT_EQ(emitted, 10U);
+  EXPECT_EQ(ins.ReturningRowCount(), kTotal);
+
+  auto plain_src = std::make_shared<ValuesExecutor>(
+      std::vector<Row>{Row({Value(int64_t{9999})})});
+  Insert plain(w.txn_, &tbl, std::move(plain_src));
+  DataChunk summary;
+  EXPECT_EQ(plain.NextBatch(&summary), 1U);
+  ASSERT_SUCCESS(plain.GetStatus());
+  EXPECT_EQ(plain.ReturningRowCount(), 0U);
+  ASSERT_SUCCESS(w.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
