@@ -53,6 +53,7 @@
 #include "multi_index_covering_scan_plan.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/derived_input_plan.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
@@ -68,6 +69,8 @@
 #include "table/tlcs_file.hpp"
 #include "topn_plan.hpp"
 #include "type/constraint.hpp"
+#include "type/interval.hpp"
+#include "type/numeric.hpp"
 #include "unnest_plan.hpp"
 #include "values_plan.hpp"
 #include "window_plan.hpp"
@@ -866,17 +869,8 @@ double EstimateDistinctRows(const Plan& input, const Exprs& cols) {
   if (rows <= 0.0 || cols.empty()) {
     return rows <= 0.0 ? 0.0 : rows;
   }
-  const Schema& sc = input->GetSchema();
-  std::vector<size_t> offs;
-  offs.reserve(cols.size());
-  for (const Expr& col : cols) {
-    const int off = ColOff(col, sc);
-    if (off < 0) {
-      return rows;
-    }
-    offs.push_back(ToSz(off));
-  }
-  return input->GetStats().EstimateDistinctRows(offs);
+  return plan_detail::EstimateDistinctExprs(input->GetStats(),
+                                            input->GetSchema(), cols);
 }
 
 double LimitOutputRows(double in, std::optional<size_t> lim, size_t off) {
@@ -1254,10 +1248,14 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
     fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
   }
   fs = RenameToRelation(std::move(fs), rel, sc.Name());
+  const size_t raw_access_rows =
+      (fs->AccessRowCount() == 0 && !st.IsMeasured() && st.Rows() == 0)
+          ? std::min(lim, plan_detail::EstimateUnmeasuredTableRows(tbl))
+          : fs->AccessRowCount();
   const size_t fs_access_rows =
       (!filter && ctx.cardinality_override.has_value())
           ? std::min(lim, RowEstimate(*ctx.cardinality_override))
-          : fs->AccessRowCount();
+          : raw_access_rows;
   cost_model::PlanCost scan_cost = ComputeFullScanPlanCost(
       tbl, st, *base, fs_access_rows, narrow, req, lim, ctx);
   scan_cost.total = req.require_row_position
@@ -2351,6 +2349,704 @@ bool ClassifyJoinExprSides(const BP& left, const BP& right, const Expr& expr,
   return true;
 }
 
+struct AffineColRef {
+  bool is_left{false};
+  int col_off{-1};
+  VT type{VT::kNull};
+  bool is_unsigned{false};
+  long double offset{0.0L};
+};
+
+int AffineTypeFamily(VT t) noexcept {
+  switch (t) {
+    case VT::kInt64:
+    case VT::kDouble:
+    case VT::kNumeric:
+      return 1;
+    case VT::kDate:
+      return 2;
+    case VT::kTime:
+      return 3;
+    case VT::kTimestamp:
+      return 4;
+    case VT::kDatetime:
+      return 5;
+    default:
+      return 0;
+  }
+}
+
+std::optional<long double> ScalarToLongDouble(const Value& v, VT expected_t) {
+  if (v.IsNull()) {
+    return std::nullopt;
+  }
+  long double out = 0.0L;
+  switch (v.type) {
+    case VT::kInt64:
+      out = v.IsUnsigned() ? static_cast<long double>(
+                                 static_cast<uint64_t>(v.value.int_value))
+                           : static_cast<long double>(v.value.int_value);
+      break;
+    case VT::kDouble:
+      out = static_cast<long double>(v.value.double_value);
+      break;
+    case VT::kNumeric:
+      out = static_cast<long double>(v.AsNumeric().ToDouble());
+      break;
+    case VT::kDate:
+      if (expected_t != VT::kDate) {
+        return std::nullopt;
+      }
+      out = static_cast<long double>(v.AsDateDays());
+      break;
+    case VT::kTime:
+      if (expected_t != VT::kTime) {
+        return std::nullopt;
+      }
+      out = static_cast<long double>(v.AsTimeNanos());
+      break;
+    case VT::kTimestamp: {
+      if (expected_t != VT::kTimestamp) {
+        return std::nullopt;
+      }
+      const TimestampValue tv = v.AsTimestamp();
+      out = (static_cast<long double>(tv.seconds) * 1e9L) +
+            static_cast<long double>(tv.nanos);
+      break;
+    }
+    case VT::kDatetime: {
+      if (expected_t != VT::kDatetime) {
+        return std::nullopt;
+      }
+      const TimestampValue tv = v.AsDatetime();
+      out = (static_cast<long double>(tv.seconds) * 1e9L) +
+            static_cast<long double>(tv.nanos);
+      break;
+    }
+    default:
+      return std::nullopt;
+  }
+  return std::isfinite(out) ? std::optional<long double>(out) : std::nullopt;
+}
+
+std::optional<long double> AffineOffsetToLongDouble(const Value& v, VT col_t) {
+  if (v.IsNull()) {
+    return std::nullopt;
+  }
+  const int fam = AffineTypeFamily(col_t);
+  if (fam == 1) {
+    if (v.type == VT::kInt64 || v.type == VT::kDouble ||
+        v.type == VT::kNumeric) {
+      return ScalarToLongDouble(v, v.type);
+    }
+    return std::nullopt;
+  }
+  if (fam == 2) {
+    if (v.type == VT::kInt64) {
+      return ScalarToLongDouble(v, VT::kInt64);
+    }
+    if (v.type == VT::kInterval) {
+      const IntervalValue& iv = v.AsInterval();
+      return (static_cast<long double>(iv.months) * 30.4375L) +
+             static_cast<long double>(iv.days) +
+             (static_cast<long double>(iv.nanos) / 86400e9L);
+    }
+    return std::nullopt;
+  }
+  if (fam == 3 || fam == 4 || fam == 5) {
+    if (v.type == VT::kInterval) {
+      const IntervalValue& iv = v.AsInterval();
+      return (((static_cast<long double>(iv.months) * 30.4375L) +
+               static_cast<long double>(iv.days)) *
+              86400e9L) +
+             static_cast<long double>(iv.nanos);
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+std::optional<AffineColRef> ParseAffineCol(const Expr& e, const Schema& lsc,
+                                           const Schema& rsc) {
+  if (!e || ContainsParameterSlot(e)) {
+    return std::nullopt;
+  }
+  const auto resolve_col = [&](const Expr& ce) -> std::optional<AffineColRef> {
+    if (!ce || ce->Type() != TT::kColumnValue) {
+      return std::nullopt;
+    }
+    const CN& cn = ce->AsColumnValue().GetColumnName();
+    const int lo = lsc.Offset(cn);
+    const int ro = rsc.Offset(cn);
+    if ((lo >= 0) == (ro >= 0)) {
+      return std::nullopt;
+    }
+    const bool is_left = lo >= 0;
+    const int off = is_left ? lo : ro;
+    const Column& col = (is_left ? lsc : rsc).GetColumn(ToSz(off));
+    if (AffineTypeFamily(col.Type()) == 0) {
+      return std::nullopt;
+    }
+    return AffineColRef{.is_left = is_left,
+                        .col_off = off,
+                        .type = col.Type(),
+                        .is_unsigned = col.IsUnsigned(),
+                        .offset = 0.0L};
+  };
+  if (auto r = resolve_col(e)) {
+    return r;
+  }
+  if (e->Type() != TT::kBinaryExp) {
+    return std::nullopt;
+  }
+  const auto& b = e->AsBinaryExpression();
+  if (b.Op() != BO::kAdd && b.Op() != BO::kSubtract) {
+    return std::nullopt;
+  }
+  if (b.Left() && b.Right() && b.Right()->Type() == TT::kConstantValue) {
+    auto r = resolve_col(b.Left());
+    if (!r) {
+      return std::nullopt;
+    }
+    const auto c = AffineOffsetToLongDouble(
+        b.Right()->AsConstantValue().GetValue(), r->type);
+    if (!c) {
+      return std::nullopt;
+    }
+    r->offset = (b.Op() == BO::kAdd) ? *c : -*c;
+    return r;
+  }
+  if (b.Op() == BO::kAdd && b.Left() && b.Right() &&
+      b.Left()->Type() == TT::kConstantValue) {
+    auto r = resolve_col(b.Right());
+    if (!r) {
+      return std::nullopt;
+    }
+    const auto c = AffineOffsetToLongDouble(
+        b.Left()->AsConstantValue().GetValue(), r->type);
+    if (!c) {
+      return std::nullopt;
+    }
+    r->offset = *c;
+    return r;
+  }
+  return std::nullopt;
+}
+
+struct DistSeg {
+  long double lo{0.0L};
+  long double hi{0.0L};
+  double mass{0.0};
+  bool point{false};
+};
+
+std::vector<DistSeg> BuildDistSegs(const ColumnStats& cs, bool discrete,
+                                   double* total_mass_out) {
+  std::vector<DistSeg> pts;
+  std::vector<DistSeg> ranges;
+  const double ds = cs.DistScale();
+  const VT vt = cs.Type();
+  double total = 0.0;
+  for (const ValueFrequency& vf : cs.MostCommonValues()) {
+    if (vf.count == 0) {
+      continue;
+    }
+    const auto x = ScalarToLongDouble(vf.value, vt);
+    const double m = ToD(vf.count) * ds;
+    if (x && m > 0.0 && std::isfinite(m)) {
+      pts.push_back(DistSeg{*x, *x, m, true});
+      total += m;
+    }
+  }
+  const auto& hist = cs.Histogram();
+  for (size_t bi = 0; bi < hist.size(); ++bi) {
+    const HistogramBucket& b = hist[bi];
+    if (b.count == 0) {
+      continue;
+    }
+    const auto lo = ScalarToLongDouble(b.lower, vt);
+    const auto hi = ScalarToLongDouble(b.upper, vt);
+    if (!lo || !hi || *lo > *hi) {
+      continue;
+    }
+    const size_t rep = std::min(b.repeat_count, b.count);
+    const size_t interior = b.count - rep;
+    if (rep > 0) {
+      const double m = ToD(rep) * ds;
+      if (m > 0.0 && std::isfinite(m)) {
+        pts.push_back(DistSeg{*hi, *hi, m, true});
+        total += m;
+      }
+    }
+    if (interior > 0) {
+      const double m = ToD(interior) * ds;
+      if (m > 0.0 && std::isfinite(m)) {
+        long double rlo = *lo;
+        long double rhi = *hi;
+        if (discrete) {
+          if (bi > 0 && rlo + 1.0L <= rhi) {
+            rlo += 1.0L;
+          }
+          if (rep > 0 && rhi - 1.0L >= rlo) {
+            rhi -= 1.0L;
+          }
+        }
+        ranges.push_back(DistSeg{rlo, rhi, m, rlo >= rhi});
+        total += m;
+      }
+    }
+  }
+  const double nn_d = ToD(cs.NonNullCount());
+  if ((pts.empty() && ranges.empty()) || (hist.empty() && total < nn_d)) {
+    std::optional<long double> min_v;
+    std::optional<long double> max_v;
+    for (const auto* list : {&cs.LowestValues(), &cs.HighestValues()}) {
+      for (const ValueFrequency& vf : *list) {
+        if (const auto x = ScalarToLongDouble(vf.value, vt)) {
+          min_v = min_v ? std::min(*min_v, *x) : *x;
+          max_v = max_v ? std::max(*max_v, *x) : *x;
+        }
+      }
+    }
+    const double rem = (pts.empty() && ranges.empty()) ? nn_d : (nn_d - total);
+    if (min_v && max_v && *min_v <= *max_v && rem > 0.0 && std::isfinite(rem)) {
+      ranges.push_back(DistSeg{*min_v, *max_v, rem, *min_v >= *max_v});
+      total += rem;
+    }
+  }
+  constexpr size_t kMaxSegs = 64;
+  constexpr size_t kKeepPts = 16;
+  std::vector<DistSeg> out;
+  if (pts.size() + ranges.size() <= kMaxSegs) {
+    out.reserve(pts.size() + ranges.size());
+    out.insert(out.end(), pts.begin(), pts.end());
+    out.insert(out.end(), ranges.begin(), ranges.end());
+  } else {
+    rg::stable_sort(pts, [](const DistSeg& a, const DistSeg& b) {
+      return a.mass > b.mass;
+    });
+    const size_t keep = std::min(kKeepPts, pts.size());
+    out.reserve(kMaxSegs);
+    for (size_t i = 0; i < keep; ++i) {
+      out.push_back(pts[i]);
+    }
+    for (size_t i = keep; i < pts.size(); ++i) {
+      ranges.push_back(pts[i]);
+    }
+    rg::sort(ranges, [](const DistSeg& a, const DistSeg& b) {
+      return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi;
+    });
+    const size_t budget = kMaxSegs - keep;
+    const size_t n = ranges.size();
+    for (size_t g = 0; g < budget && g < n; ++g) {
+      const size_t s0 = (g * n) / budget;
+      const size_t s1 = ((g + 1) * n) / budget;
+      if (s0 >= s1) {
+        continue;
+      }
+      DistSeg merged = ranges[s0];
+      for (size_t i = s0 + 1; i < s1; ++i) {
+        merged.lo = std::min(merged.lo, ranges[i].lo);
+        merged.hi = std::max(merged.hi, ranges[i].hi);
+        merged.mass += ranges[i].mass;
+      }
+      merged.point = merged.lo >= merged.hi;
+      out.push_back(merged);
+    }
+  }
+  *total_mass_out = total;
+  return out;
+}
+
+// Exact, cancellation-free P(d_lo <= X - Y <= d_hi) for independent uniform
+// (or point-mass) segments A and B via the 3-piece non-negative trapezoid
+// convolution of S = (X - a0) + (b1 - Y).
+double SegPairBandProb(const DistSeg& a, const DistSeg& b, bool discrete,
+                       bool has_lo, long double d_lo, bool lo_inc, bool has_hi,
+                       long double d_hi, bool hi_inc) noexcept {
+  if (discrete) {
+    const long double a0 = std::nearbyint(a.lo);
+    const long double a1 = std::max(a0, std::nearbyint(a.hi));
+    const long double b0 = std::nearbyint(b.lo);
+    const long double b1 = std::max(b0, std::nearbyint(b.hi));
+    const long double wa = (a1 - a0) + 1.0L;
+    const long double wb = (b1 - b0) + 1.0L;
+    const long double s_max = wa + wb - 2.0L;
+    long double s_lo = 0.0L;
+    long double s_hi = s_max;
+    if (has_lo) {
+      const long double ilo =
+          lo_inc ? std::ceil(d_lo) : (std::floor(d_lo) + 1.0L);
+      s_lo = std::max(s_lo, ilo - a0 + b1);
+    }
+    if (has_hi) {
+      const long double ihi =
+          hi_inc ? std::floor(d_hi) : (std::ceil(d_hi) - 1.0L);
+      s_hi = std::min(s_hi, ihi - a0 + b1);
+    }
+    if (s_lo > s_hi) {
+      return 0.0;
+    }
+    const long double m = std::min(wa, wb);
+    const long double big = std::max(wa, wb);
+    long double count = 0.0L;
+    // Piece 1: [0, m - 1], f(s) = s + 1.
+    if (const long double u = std::max(s_lo, 0.0L),
+        v = std::min(s_hi, m - 1.0L);
+        u <= v) {
+      count += ((v - u) + 1.0L) * ((u + 1.0L) + (v + 1.0L)) * 0.5L;
+    }
+    // Piece 2: [m, big - 1], f(s) = m.
+    if (const long double u = std::max(s_lo, m), v = std::min(s_hi, big - 1.0L);
+        u <= v) {
+      count += ((v - u) + 1.0L) * m;
+    }
+    // Piece 3: [big, m + big - 2], f(s) = (m + big - 1) - s.
+    if (const long double u = std::max(s_lo, big), v = std::min(s_hi, s_max);
+        u <= v) {
+      const long double top = m + big - 1.0L;
+      count += ((v - u) + 1.0L) * ((top - u) + (top - v)) * 0.5L;
+    }
+    const long double prob = count / (wa * wb);
+    return std::isfinite(prob) ? std::clamp(static_cast<double>(prob), 0.0, 1.0)
+                               : 0.0;
+  }
+
+  const long double wa = a.point ? 0.0L : std::max(0.0L, a.hi - a.lo);
+  const long double wb = b.point ? 0.0L : std::max(0.0L, b.hi - b.lo);
+  if (wa <= 0.0L && wb <= 0.0L) {
+    const long double d = a.lo - b.lo;
+    const bool ok_l = !has_lo || (lo_inc ? d >= d_lo : d > d_lo);
+    const bool ok_u = !has_hi || (hi_inc ? d <= d_hi : d < d_hi);
+    return (ok_l && ok_u) ? 1.0 : 0.0;
+  }
+  if (wa <= 0.0L) {
+    const long double y_lo = has_hi ? std::max(b.lo, a.lo - d_hi) : b.lo;
+    const long double y_hi = has_lo ? std::min(b.hi, a.lo - d_lo) : b.hi;
+    return y_hi > y_lo
+               ? std::clamp(static_cast<double>((y_hi - y_lo) / wb), 0.0, 1.0)
+               : 0.0;
+  }
+  if (wb <= 0.0L) {
+    const long double x_lo = has_lo ? std::max(a.lo, b.lo + d_lo) : a.lo;
+    const long double x_hi = has_hi ? std::min(a.hi, b.lo + d_hi) : a.hi;
+    return x_hi > x_lo
+               ? std::clamp(static_cast<double>((x_hi - x_lo) / wa), 0.0, 1.0)
+               : 0.0;
+  }
+  const long double s_max = wa + wb;
+  const long double s_lo = has_lo ? std::max(0.0L, d_lo - a.lo + b.hi) : 0.0L;
+  const long double s_hi = has_hi ? std::min(s_max, d_hi - a.lo + b.hi) : s_max;
+  if (s_lo >= s_hi) {
+    return 0.0;
+  }
+  const long double m = std::min(wa, wb);
+  const long double big = std::max(wa, wb);
+  long double area = 0.0L;
+  if (const long double u = std::max(s_lo, 0.0L), v = std::min(s_hi, m);
+      u < v) {
+    area += 0.5L * (v - u) * (u + v);
+  }
+  if (const long double u = std::max(s_lo, m), v = std::min(s_hi, big); u < v) {
+    area += m * (v - u);
+  }
+  if (const long double u = std::max(s_lo, big), v = std::min(s_hi, s_max);
+      u < v) {
+    area += 0.5L * (v - u) * ((s_max - u) + (s_max - v));
+  }
+  const long double prob = area / (wa * wb);
+  return std::isfinite(prob) ? std::clamp(static_cast<double>(prob), 0.0, 1.0)
+                             : 0.0;
+}
+
+std::optional<double> EstimateAffineBandSelectivity(
+    const ColumnStats& lcs, const ColumnStats& rcs, bool discrete, bool has_lo,
+    long double d_lo, bool lo_inc, bool has_hi, long double d_hi, bool hi_inc) {
+  if (lcs.Unmeasured() || rcs.Unmeasured()) {
+    return std::nullopt;
+  }
+  const double lt = ToD(lcs.NonNullCount()) + ToD(lcs.NullCount());
+  const double rt = ToD(rcs.NonNullCount()) + ToD(rcs.NullCount());
+  if (lt <= 0.0 || rt <= 0.0) {
+    return 0.0;
+  }
+  if (lcs.NonNullCount() == 0 || rcs.NonNullCount() == 0) {
+    return 0.0;
+  }
+  if (has_lo && has_hi &&
+      (d_lo > d_hi || (d_lo == d_hi && (!lo_inc || !hi_inc)))) {
+    return 0.0;
+  }
+  double l_mass = 0.0;
+  double r_mass = 0.0;
+  const auto l_segs = BuildDistSegs(lcs, discrete, &l_mass);
+  const auto r_segs = BuildDistSegs(rcs, discrete, &r_mass);
+  if (l_segs.empty() || r_segs.empty() || !(l_mass > 0.0) || !(r_mass > 0.0)) {
+    return std::nullopt;
+  }
+  double matched = 0.0;
+  for (const DistSeg& a : l_segs) {
+    for (const DistSeg& b : r_segs) {
+      const double p = SegPairBandProb(a, b, discrete, has_lo, d_lo, lo_inc,
+                                       has_hi, d_hi, hi_inc);
+      if (p > 0.0) {
+        matched += a.mass * b.mass * p;
+      }
+    }
+  }
+  const double nn_frac =
+      (ToD(lcs.NonNullCount()) / lt) * (ToD(rcs.NonNullCount()) / rt);
+  const double cond = matched / (l_mass * r_mass);
+  return std::isfinite(cond)
+             ? std::optional<double>(std::clamp(cond * nn_frac, 0.0, 1.0))
+             : std::nullopt;
+}
+
+std::optional<double> TryEstimateStringCrossIneq(const ColumnStats& lcs,
+                                                 const ColumnStats& rcs,
+                                                 BO op_l_vs_r) {
+  if (lcs.Unmeasured() || rcs.Unmeasured() || lcs.Type() != rcs.Type() ||
+      (lcs.Type() != VT::kVarChar && lcs.Type() != VT::kBytes) ||
+      lcs.CollationId() != rcs.CollationId() || lcs.HasTruncatedValues() ||
+      rcs.HasTruncatedValues()) {
+    return std::nullopt;
+  }
+  const double lt = ToD(lcs.NonNullCount()) + ToD(lcs.NullCount());
+  const double rt = ToD(rcs.NonNullCount()) + ToD(rcs.NullCount());
+  if (lt <= 0.0 || rt <= 0.0 || lcs.NonNullCount() == 0 ||
+      rcs.NonNullCount() == 0) {
+    return 0.0;
+  }
+  const double nn_frac =
+      (ToD(lcs.NonNullCount()) / lt) * (ToD(rcs.NonNullCount()) / rt);
+  const Collation coll = CollationOf(lcs.CollationId());
+  const bool l_lt =
+      op_l_vs_r == BO::kLessThan || op_l_vs_r == BO::kLessThanEquals;
+  const bool inc =
+      op_l_vs_r == BO::kLessThanEquals || op_l_vs_r == BO::kGreaterThanEquals;
+  if (!lcs.LowestValues().empty() && !lcs.HighestValues().empty() &&
+      !rcs.LowestValues().empty() && !rcs.HighestValues().empty()) {
+    const Value& l_lo = lcs.LowestValues().front().value;
+    const Value& l_hi = lcs.HighestValues().back().value;
+    const Value& r_lo = rcs.LowestValues().front().value;
+    const Value& r_hi = rcs.HighestValues().back().value;
+    if (l_lt) {
+      const int c_all = CompareUnderCollation(l_hi, r_lo, coll);
+      if (inc ? c_all <= 0 : c_all < 0) {
+        return nn_frac;
+      }
+      const int c_none = CompareUnderCollation(l_lo, r_hi, coll);
+      if (inc ? c_none > 0 : c_none >= 0) {
+        return 0.0;
+      }
+    } else {
+      const int c_all = CompareUnderCollation(l_lo, r_hi, coll);
+      if (inc ? c_all >= 0 : c_all > 0) {
+        return nn_frac;
+      }
+      const int c_none = CompareUnderCollation(l_hi, r_lo, coll);
+      if (inc ? c_none < 0 : c_none <= 0) {
+        return 0.0;
+      }
+    }
+  }
+  if ((lcs.Histogram().empty() && lcs.MostCommonValues().empty()) ||
+      (rcs.Histogram().empty() && rcs.MostCommonValues().empty())) {
+    return std::nullopt;
+  }
+  const auto r_match = [&](const Value& lv) -> double {
+    // l < r <=> r > l; l > r <=> r < l.
+    return l_lt ? rcs.EstimateRange(lv, inc, std::nullopt, false)
+                : rcs.EstimateRange(std::nullopt, false, lv, inc);
+  };
+  const double lds = lcs.DistScale();
+  double l_mass = 0.0;
+  double matched = 0.0;
+  for (const ValueFrequency& vf : lcs.MostCommonValues()) {
+    if (vf.count == 0 || vf.truncated) {
+      continue;
+    }
+    const double m = ToD(vf.count) * lds;
+    l_mass += m;
+    matched += m * r_match(vf.value);
+  }
+  const auto& lh = lcs.Histogram();
+  const size_t step = lh.size() > 64 ? (lh.size() + 63) / 64 : 1;
+  for (size_t i = 0; i < lh.size(); i += step) {
+    double m = 0.0;
+    const size_t end = std::min(lh.size(), i + step);
+    for (size_t j = i; j < end; ++j) {
+      m += ToD(lh[j].count) * lds;
+    }
+    if (m <= 0.0) {
+      continue;
+    }
+    l_mass += m;
+    matched += m * 0.5 * (r_match(lh[i].lower) + r_match(lh[end - 1].upper));
+  }
+  if (!(l_mass > 0.0)) {
+    return std::nullopt;
+  }
+  return std::clamp((matched / (l_mass * ToD(rcs.NonNullCount()))) * nn_frac,
+                    0.0, 1.0);
+}
+
+struct AffineCrossBound {
+  int l_off{-1};
+  int r_off{-1};
+  bool discrete{false};
+  bool is_lower{false};
+  bool inclusive{false};
+  long double delta{0.0L};
+};
+
+std::optional<AffineCrossBound> ParseAffineCrossIneq(const BinaryExpression& b,
+                                                     const Schema& lsc,
+                                                     const Schema& rsc) {
+  const BO op = b.Op();
+  if (op != BO::kLessThan && op != BO::kLessThanEquals &&
+      op != BO::kGreaterThan && op != BO::kGreaterThanEquals) {
+    return std::nullopt;
+  }
+  const auto a = ParseAffineCol(b.Left(), lsc, rsc);
+  const auto c = ParseAffineCol(b.Right(), lsc, rsc);
+  if (!a || !c || a->is_left == c->is_left ||
+      AffineTypeFamily(a->type) != AffineTypeFamily(c->type)) {
+    return std::nullopt;
+  }
+  const AffineColRef& lr = a->is_left ? *a : *c;
+  const AffineColRef& rr = a->is_left ? *c : *a;
+  const long double delta = rr.offset - lr.offset;
+  if (!std::isfinite(delta)) {
+    return std::nullopt;
+  }
+  const bool discrete = (lr.type == VT::kInt64 && rr.type == VT::kInt64) ||
+                        (lr.type == VT::kDate && rr.type == VT::kDate) ||
+                        (lr.type == VT::kTime && rr.type == VT::kTime);
+  const bool a_lt_c = op == BO::kLessThan || op == BO::kLessThanEquals;
+  const bool inc = op == BO::kLessThanEquals || op == BO::kGreaterThanEquals;
+  // a is left and a <= c -> L - R <= delta (upper); a is right and a <= c ->
+  // R + c_r <= L + c_l -> L - R >= delta (lower).
+  const bool is_lower = a->is_left ? !a_lt_c : a_lt_c;
+  return AffineCrossBound{.l_off = lr.col_off,
+                          .r_off = rr.col_off,
+                          .discrete = discrete,
+                          .is_lower = is_lower,
+                          .inclusive = inc,
+                          .delta = delta};
+}
+
+std::optional<double> TryEstimateSingleCrossCmp(const BP& left, const BP& right,
+                                                const BinaryExpression& b) {
+  if (!left.plan || !right.plan || !b.Left() || !b.Right()) {
+    return std::nullopt;
+  }
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  const TS& lst = left.plan->GetStats();
+  const TS& rst = right.plan->GetStats();
+  const BO op = b.Op();
+  if (const auto ab = ParseAffineCrossIneq(b, lsc, rsc)) {
+    if (ToSz(ab->l_off) < lst.Columns() && ToSz(ab->r_off) < rst.Columns()) {
+      return EstimateAffineBandSelectivity(
+          lst.Column(ToSz(ab->l_off)), rst.Column(ToSz(ab->r_off)),
+          ab->discrete, ab->is_lower, ab->delta, ab->inclusive, !ab->is_lower,
+          ab->delta, ab->inclusive);
+    }
+    return std::nullopt;
+  }
+  // Bare column != / IS DISTINCT FROM / string inequality.
+  if (b.Left()->Type() == TT::kColumnValue &&
+      b.Right()->Type() == TT::kColumnValue) {
+    const CN& c0 = b.Left()->AsColumnValue().GetColumnName();
+    const CN& c1 = b.Right()->AsColumnValue().GetColumnName();
+    int lo = lsc.Offset(c0);
+    int ro = rsc.Offset(c1);
+    bool swapped = false;
+    if (lo < 0 || ro < 0) {
+      lo = lsc.Offset(c1);
+      ro = rsc.Offset(c0);
+      swapped = true;
+    }
+    if (lo >= 0 && ro >= 0 && ToSz(lo) < lst.Columns() &&
+        ToSz(ro) < rst.Columns()) {
+      const ColumnStats& lcs = lst.Column(ToSz(lo));
+      const ColumnStats& rcs = rst.Column(ToSz(ro));
+      if (lcs.IsMeasured() && rcs.IsMeasured()) {
+        const double lt = ToD(lcs.NonNullCount()) + ToD(lcs.NullCount());
+        const double rt = ToD(rcs.NonNullCount()) + ToD(rcs.NullCount());
+        if (op == BO::kNotEquals || op == BO::kIsDistinctFrom) {
+          if (lt <= 0.0 || rt <= 0.0) {
+            return 0.0;
+          }
+          const bool ns = op == BO::kIsDistinctFrom;
+          const double eq_sel = std::clamp(
+              lcs.EstimateJoinMatches(rcs, ns) / (lt * rt), 0.0, 1.0);
+          const double base = ns ? 1.0
+                                 : (ToD(lcs.NonNullCount()) / lt) *
+                                       (ToD(rcs.NonNullCount()) / rt);
+          return std::clamp(base - eq_sel, 0.0, 1.0);
+        }
+        if (op == BO::kLessThan || op == BO::kLessThanEquals ||
+            op == BO::kGreaterThan || op == BO::kGreaterThanEquals) {
+          BO norm = op;
+          if (swapped) {
+            norm = op == BO::kLessThan         ? BO::kGreaterThan
+                   : op == BO::kLessThanEquals ? BO::kGreaterThanEquals
+                   : op == BO::kGreaterThan    ? BO::kLessThan
+                                               : BO::kLessThanEquals;
+          }
+          return TryEstimateStringCrossIneq(lcs, rcs, norm);
+        }
+      }
+    }
+  }
+  // Affine equality / inequality: L + c_l = R + c_r (or !=).
+  if (op == BO::kEquals || op == BO::kNotEquals) {
+    const auto a = ParseAffineCol(b.Left(), lsc, rsc);
+    const auto c = ParseAffineCol(b.Right(), lsc, rsc);
+    if (a && c && a->is_left != c->is_left &&
+        AffineTypeFamily(a->type) == AffineTypeFamily(c->type)) {
+      const AffineColRef& lr = a->is_left ? *a : *c;
+      const AffineColRef& rr = a->is_left ? *c : *a;
+      if (ToSz(lr.col_off) < lst.Columns() &&
+          ToSz(rr.col_off) < rst.Columns()) {
+        const ColumnStats& lcs = lst.Column(ToSz(lr.col_off));
+        const ColumnStats& rcs = rst.Column(ToSz(rr.col_off));
+        if (lcs.IsMeasured() && rcs.IsMeasured()) {
+          const double lt = ToD(lcs.NonNullCount()) + ToD(lcs.NullCount());
+          const double rt = ToD(rcs.NonNullCount()) + ToD(rcs.NullCount());
+          if (lt <= 0.0 || rt <= 0.0) {
+            return 0.0;
+          }
+          const double nn_frac =
+              (ToD(lcs.NonNullCount()) / lt) * (ToD(rcs.NonNullCount()) / rt);
+          const long double delta = rr.offset - lr.offset;
+          const bool discrete =
+              (lr.type == VT::kInt64 && rr.type == VT::kInt64) ||
+              (lr.type == VT::kDate && rr.type == VT::kDate) ||
+              (lr.type == VT::kTime && rr.type == VT::kTime);
+          std::optional<double> eq_sel;
+          if (discrete && std::isfinite(delta)) {
+            eq_sel = EstimateAffineBandSelectivity(lcs, rcs, true, true, delta,
+                                                   true, true, delta, true);
+          } else if (lcs.NonNullCount() > 0 && rcs.NonNullCount() > 0 &&
+                     (lcs.Distinct() > 0 || rcs.Distinct() > 0)) {
+            const double max_ndv =
+                std::max(1.0, ToD(std::max(lcs.Distinct(), rcs.Distinct())));
+            eq_sel = nn_frac / max_ndv;
+          }
+          if (eq_sel.has_value()) {
+            return op == BO::kEquals ? *eq_sel
+                                     : std::clamp(nn_frac - *eq_sel, 0.0, 1.0);
+          }
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 double CrossTableResidualSelectivity(const BP& left, const BP& right,
                                      const Expr& conj, int depth = 0) {
   if (!conj || depth > 16) {
@@ -2369,6 +3065,9 @@ double CrossTableResidualSelectivity(const BP& left, const BP& right,
   }
   if (conj->Type() == TT::kBinaryExp) {
     const auto& b = conj->AsBinaryExpression();
+    if (const auto est = TryEstimateSingleCrossCmp(left, right, b)) {
+      return *est;
+    }
     switch (b.Op()) {
       case BO::kLessThan:
       case BO::kLessThanEquals:
@@ -2466,6 +3165,11 @@ void CollectAppliedFilterConjuncts(
           }
         }
       }
+      return;
+    }
+    case PlanKind::kRelationRename: {
+      const auto& ren = static_cast<const RelationRenamePlan&>(*plan);
+      CollectAppliedFilterConjuncts(ren.GetSource(), out, depth + 1);
       return;
     }
     case PlanKind::kProjection: {
@@ -2887,9 +3591,27 @@ double EstimateResidualSelectivity(const BP& left, const BP& right,
   struct RangeConj {
     std::string lower_expr;
     std::string upper_expr;
+    Expr raw;
     bool paired{false};
   };
+  struct BandAccum {
+    int l_off{-1};
+    int r_off{-1};
+    bool discrete{false};
+    bool has_lo{false};
+    bool lo_inc{false};
+    long double d_lo{0.0L};
+    bool has_hi{false};
+    bool hi_inc{false};
+    long double d_hi{0.0L};
+    std::vector<RangeConj> fallback;
+  };
+  std::vector<BandAccum> bands;
   std::vector<RangeConj> cross_ranges;
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  const TS& lst = left.plan->GetStats();
+  const TS& rst = right.plan->GetStats();
   for (const Expr& conj : SplitConjuncts(residual)) {
     if (!conj) {
       continue;
@@ -2909,21 +3631,55 @@ double EstimateResidualSelectivity(const BP& left, const BP& right,
       fac *= Selectivity(side.plan->GetStats(), side.plan->GetSchema(), conj);
       continue;
     }
-    // Collect cross-table inequalities to recognize lowered BETWEEN
-    // (x >= lo AND x <= hi) as 0.1 rather than (1/3) * (1/3).
+    // Group affine cross-table inequalities by (l_off, r_off) so paired bands
+    // (e.g. f.ts >= d.ts AND f.ts <= d.ts + 5) integrate P(d_lo <= L - R <=
+    // d_hi) directly without independence error or cancellation.
     if (conj->Type() == TT::kBinaryExp) {
       const auto& b = conj->AsBinaryExpression();
-      if (b.Left() && b.Right()) {
-        if (b.Op() == BO::kLessThan || b.Op() == BO::kLessThanEquals) {
-          cross_ranges.push_back(
-              {b.Left()->ToString(), b.Right()->ToString(), false});
+      if (b.Left() && b.Right() &&
+          (b.Op() == BO::kLessThan || b.Op() == BO::kLessThanEquals ||
+           b.Op() == BO::kGreaterThan || b.Op() == BO::kGreaterThanEquals)) {
+        const bool is_lt =
+            b.Op() == BO::kLessThan || b.Op() == BO::kLessThanEquals;
+        RangeConj rc{is_lt ? b.Left()->ToString() : b.Right()->ToString(),
+                     is_lt ? b.Right()->ToString() : b.Left()->ToString(), conj,
+                     false};
+        if (const auto ab = ParseAffineCrossIneq(b, lsc, rsc);
+            ab.has_value() && ToSz(ab->l_off) < lst.Columns() &&
+            ToSz(ab->r_off) < rst.Columns() &&
+            lst.Column(ToSz(ab->l_off)).IsMeasured() &&
+            rst.Column(ToSz(ab->r_off)).IsMeasured()) {
+          auto it = rg::find_if(bands, [&](const BandAccum& ba) {
+            return ba.l_off == ab->l_off && ba.r_off == ab->r_off;
+          });
+          if (it == bands.end()) {
+            BandAccum ba;
+            ba.l_off = ab->l_off;
+            ba.r_off = ab->r_off;
+            ba.discrete = ab->discrete;
+            bands.push_back(std::move(ba));
+            it = bands.end() - 1;
+          }
+          if (ab->is_lower) {
+            if (!it->has_lo || ab->delta > it->d_lo ||
+                (ab->delta == it->d_lo && !ab->inclusive)) {
+              it->has_lo = true;
+              it->d_lo = ab->delta;
+              it->lo_inc = ab->inclusive;
+            }
+          } else {
+            if (!it->has_hi || ab->delta < it->d_hi ||
+                (ab->delta == it->d_hi && !ab->inclusive)) {
+              it->has_hi = true;
+              it->d_hi = ab->delta;
+              it->hi_inc = ab->inclusive;
+            }
+          }
+          it->fallback.push_back(std::move(rc));
           continue;
         }
-        if (b.Op() == BO::kGreaterThan || b.Op() == BO::kGreaterThanEquals) {
-          cross_ranges.push_back(
-              {b.Right()->ToString(), b.Left()->ToString(), false});
-          continue;
-        }
+        cross_ranges.push_back(std::move(rc));
+        continue;
       }
     }
     if (const auto disc = EstimateDiscountedOrResidual(left, right, conj);
@@ -2932,6 +3688,17 @@ double EstimateResidualSelectivity(const BP& left, const BP& right,
       continue;
     }
     fac *= CrossTableResidualSelectivity(left, right, conj);
+  }
+  for (BandAccum& ba : bands) {
+    if (const auto est = EstimateAffineBandSelectivity(
+            lst.Column(ToSz(ba.l_off)), rst.Column(ToSz(ba.r_off)), ba.discrete,
+            ba.has_lo, ba.d_lo, ba.lo_inc, ba.has_hi, ba.d_hi, ba.hi_inc)) {
+      fac *= *est;
+    } else {
+      for (RangeConj& rc : ba.fallback) {
+        cross_ranges.push_back(std::move(rc));
+      }
+    }
   }
   for (size_t i = 0; i < cross_ranges.size(); ++i) {
     if (cross_ranges[i].paired) {
@@ -2950,7 +3717,16 @@ double EstimateResidualSelectivity(const BP& left, const BP& right,
         break;
       }
     }
-    fac *= matched_between ? 0.1 : (1.0 / 3.0);
+    if (matched_between) {
+      fac *= 0.1;
+    } else if (cross_ranges[i].raw &&
+               cross_ranges[i].raw->Type() == TT::kBinaryExp) {
+      const auto est = TryEstimateSingleCrossCmp(
+          left, right, cross_ranges[i].raw->AsBinaryExpression());
+      fac *= est.value_or(1.0 / 3.0);
+    } else {
+      fac *= 1.0 / 3.0;
+    }
   }
   return std::clamp(fac, 0.0, 1.0);
 }
@@ -3003,15 +3779,21 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
       if (l_fk_r || r_fk_l) {
         const ColumnStats* pk_cs = l_fk_r ? r : l;
         const ColumnStats* fk_cs = l_fk_r ? l : r;
+        const Plan& pk_plan = l_fk_r ? right.plan : left.plan;
+        const Plan& fk_plan = l_fk_r ? left.plan : right.plan;
+        const CN& pk_col = l_fk_r ? eqs[k].second : eqs[k].first;
+        const CN& fk_col = l_fk_r ? eqs[k].first : eqs[k].second;
+        const bool same_key_dom =
+            pk_cs->Type() == fk_cs->Type() && pk_cs->Type() != VT::kNull &&
+            pk_cs->Type() != VT::kArray && pk_cs->Type() != VT::kStruct &&
+            pk_cs->CollationId() == fk_cs->CollationId();
+        const Collation coll = CollationOf(pk_cs->CollationId());
         // Skip the 1/D scaling when both sides are already pinned to the exact
         // same single key value (e.g. `dim.id = 5` propagated to `fact.dim_id
         // = 5` by infer_join_predicates), avoiding a D-fold underestimate.
         const bool same_pinned_key = [&]() {
-          if (pk_cs->Distinct() != 1 || fk_cs->Distinct() != 1 ||
-              pk_cs->Type() != fk_cs->Type() || pk_cs->Type() == VT::kNull ||
-              pk_cs->Type() == VT::kArray || pk_cs->Type() == VT::kStruct ||
-              pk_cs->CollationId() != fk_cs->CollationId() ||
-              pk_cs->LowestValues().size() != 1 ||
+          if (!same_key_dom || pk_cs->Distinct() != 1 ||
+              fk_cs->Distinct() != 1 || pk_cs->LowestValues().size() != 1 ||
               pk_cs->HighestValues().size() != 1 ||
               fk_cs->LowestValues().size() != 1 ||
               fk_cs->HighestValues().size() != 1 ||
@@ -3029,17 +3811,336 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
                                  std::isnan(pk_lo.value.double_value))) {
             return false;
           }
-          const Collation coll = CollationOf(pk_cs->CollationId());
           return CompareUnderCollation(pk_lo, pk_hi, coll) == 0 &&
                  CompareUnderCollation(pk_lo, fk_lo, coll) == 0 &&
                  CompareUnderCollation(pk_hi, fk_hi, coll) == 0;
         }();
         if (pk_cs->BaseDomainNdv() > 0 && !same_pinned_key) {
-          const double dom = ToD(std::max(
+          const double base_dom = ToD(std::max(
               {pk_cs->BaseDomainNdv(), pk_cs->Distinct(), fk_cs->Distinct()}));
-          const double nn_sel =
+          double eff_dom = base_dom;
+          double mcv_floor_sel = 0.0;
+          if (same_key_dom) {
+            struct KeyFilterSummary {
+              bool has_key_filter{false};
+              bool has_non_key_filter{false};
+              std::optional<Value> lo;
+              bool lo_inc{false};
+              std::optional<Value> hi;
+              bool hi_inc{false};
+              std::optional<std::vector<Value>> in_vals;
+              const ColumnStats* pre_cs{nullptr};
+            };
+            const auto usable_val = [&](const Value& v) {
+              return !v.IsNull() && v.type == pk_cs->Type() &&
+                     !(v.type == VT::kDouble &&
+                       std::isnan(v.value.double_value));
+            };
+            const auto summarize_key = [&](const Plan& p, const CN& key_cn) {
+              KeyFilterSummary s;
+              if (!p) {
+                s.has_non_key_filter = true;
+                return s;
+              }
+              const PlanBase* cur = p.get();
+              while (cur != nullptr) {
+                const PlanKind nk = cur->NodeKind();
+                if (nk == PlanKind::kSelection || nk == PlanKind::kProjection ||
+                    nk == PlanKind::kRelationRename || nk == PlanKind::kSort ||
+                    nk == PlanKind::kIncrementalSort) {
+                  const auto chs = cur->PlanChildren();
+                  cur = chs.empty() ? nullptr : chs[0];
+                } else {
+                  if (nk != PlanKind::kFullScan && nk != PlanKind::kIndexScan &&
+                      nk != PlanKind::kIndexOnlyScan &&
+                      nk != PlanKind::kBitmapScan &&
+                      nk != PlanKind::kMultiIndexCoveringScan &&
+                      nk != PlanKind::kValues) {
+                    s.has_non_key_filter = true;
+                  }
+                  break;
+                }
+              }
+              std::vector<AppliedFilter> filters;
+              CollectAppliedFilterConjuncts(p, &filters);
+              const auto is_key_col = [&](const Expr& e, const Schema* sc) {
+                if (!e || e->Type() != TT::kColumnValue) {
+                  return false;
+                }
+                const CN& cn = e->AsColumnValue().GetColumnName();
+                if (sc != nullptr) {
+                  const int ko = sc->Offset(key_cn);
+                  const int co = sc->Offset(cn);
+                  if (ko >= 0 && co >= 0) {
+                    return ko == co;
+                  }
+                }
+                return IdentifierEquals(cn.name, key_cn.name) &&
+                       (cn.schema.empty() || key_cn.schema.empty() ||
+                        IdentifierEquals(cn.schema, key_cn.schema));
+              };
+              const auto tighten_in = [&](std::vector<Value> vals) {
+                std::vector<Value> uniq;
+                uniq.reserve(vals.size());
+                for (Value& v : vals) {
+                  if (rg::none_of(uniq, [&](const Value& u) {
+                        return CompareUnderCollation(u, v, coll) == 0;
+                      })) {
+                    uniq.push_back(std::move(v));
+                  }
+                }
+                if (!s.in_vals.has_value()) {
+                  s.in_vals = std::move(uniq);
+                } else {
+                  std::vector<Value> inter;
+                  for (const Value& u : *s.in_vals) {
+                    if (rg::any_of(uniq, [&](const Value& v) {
+                          return CompareUnderCollation(u, v, coll) == 0;
+                        })) {
+                      inter.push_back(u);
+                    }
+                  }
+                  s.in_vals = std::move(inter);
+                }
+              };
+              const auto tighten_lo = [&](const Value& v, bool inc) {
+                if (!s.lo || CompareUnderCollation(v, *s.lo, coll) > 0 ||
+                    (CompareUnderCollation(v, *s.lo, coll) == 0 && !inc)) {
+                  s.lo = v;
+                  s.lo_inc = inc;
+                }
+              };
+              const auto tighten_hi = [&](const Value& v, bool inc) {
+                if (!s.hi || CompareUnderCollation(v, *s.hi, coll) < 0 ||
+                    (CompareUnderCollation(v, *s.hi, coll) == 0 && !inc)) {
+                  s.hi = v;
+                  s.hi_inc = inc;
+                }
+              };
+              for (const AppliedFilter& af : filters) {
+                if (af.pre_stats != nullptr && af.pre_schema != nullptr) {
+                  const int ko = af.pre_schema->Offset(key_cn);
+                  if (ko >= 0 && ToSz(ko) < af.pre_stats->Columns()) {
+                    const ColumnStats& cand = af.pre_stats->Column(ToSz(ko));
+                    if (cand.IsMeasured() &&
+                        (s.pre_cs == nullptr ||
+                         cand.NonNullCount() > s.pre_cs->NonNullCount())) {
+                      s.pre_cs = &cand;
+                    }
+                  }
+                }
+                const Expr& e = af.expr;
+                if (!e || ContainsParameterSlot(e)) {
+                  s.has_non_key_filter = true;
+                  continue;
+                }
+                if (e->Type() == TT::kUnaryExp &&
+                    e->AsUnaryExpression().Op() == UnaryOperation::kIsNotNull &&
+                    is_key_col(e->AsUnaryExpression().Child(), af.pre_schema)) {
+                  continue;
+                }
+                if (e->Type() == TT::kBinaryExp) {
+                  const auto& b = e->AsBinaryExpression();
+                  BO op = b.Op();
+                  const Value* cv = nullptr;
+                  if (is_key_col(b.Left(), af.pre_schema) && b.Right() &&
+                      b.Right()->Type() == TT::kConstantValue) {
+                    cv = &b.Right()->AsConstantValue().GetValue();
+                  } else if (is_key_col(b.Right(), af.pre_schema) && b.Left() &&
+                             b.Left()->Type() == TT::kConstantValue) {
+                    cv = &b.Left()->AsConstantValue().GetValue();
+                    if (op == BO::kLessThan) {
+                      op = BO::kGreaterThan;
+                    } else if (op == BO::kLessThanEquals) {
+                      op = BO::kGreaterThanEquals;
+                    } else if (op == BO::kGreaterThan) {
+                      op = BO::kLessThan;
+                    } else if (op == BO::kGreaterThanEquals) {
+                      op = BO::kLessThanEquals;
+                    }
+                  }
+                  if (cv != nullptr && usable_val(*cv)) {
+                    if (op == BO::kEquals) {
+                      s.has_key_filter = true;
+                      tighten_lo(*cv, true);
+                      tighten_hi(*cv, true);
+                      tighten_in({*cv});
+                      continue;
+                    }
+                    if (op == BO::kGreaterThan ||
+                        op == BO::kGreaterThanEquals) {
+                      s.has_key_filter = true;
+                      tighten_lo(*cv, op == BO::kGreaterThanEquals);
+                      continue;
+                    }
+                    if (op == BO::kLessThan || op == BO::kLessThanEquals) {
+                      s.has_key_filter = true;
+                      tighten_hi(*cv, op == BO::kLessThanEquals);
+                      continue;
+                    }
+                  }
+                } else if (e->Type() == TT::kInExp) {
+                  const auto& in = e->AsInExpression();
+                  if (is_key_col(in.child_, af.pre_schema) &&
+                      in.List().size() <= 256) {
+                    std::vector<Value> vals;
+                    bool ok = true;
+                    for (const Expr& item : in.List()) {
+                      if (!item || item->Type() != TT::kConstantValue) {
+                        ok = false;
+                        break;
+                      }
+                      const Value& v = item->AsConstantValue().GetValue();
+                      if (v.IsNull()) {
+                        continue;
+                      }
+                      if (!usable_val(v)) {
+                        ok = false;
+                        break;
+                      }
+                      vals.push_back(v);
+                    }
+                    if (ok && !vals.empty()) {
+                      s.has_key_filter = true;
+                      tighten_in(std::move(vals));
+                      continue;
+                    }
+                  }
+                }
+                s.has_non_key_filter = true;
+              }
+              return s;
+            };
+            const KeyFilterSummary pk_s = summarize_key(pk_plan, pk_col);
+            const KeyFilterSummary fk_s = summarize_key(fk_plan, fk_col);
+            // When both FK and PK carry a shared IN or range/BETWEEN filter
+            // (e.g. propagated by infer_join_predicates), shrink the effective
+            // PK domain from base_domain_ndv_ to the shared restricted domain
+            // so we do not double-discount the filter.
+            if (pk_s.has_key_filter && fk_s.has_key_filter) {
+              if (pk_s.in_vals.has_value() && fk_s.in_vals.has_value()) {
+                size_t union_sz = pk_s.in_vals->size();
+                for (const Value& fv : *fk_s.in_vals) {
+                  if (rg::none_of(*pk_s.in_vals, [&](const Value& pv) {
+                        return CompareUnderCollation(pv, fv, coll) == 0;
+                      })) {
+                    ++union_sz;
+                  }
+                }
+                if (union_sz > 0) {
+                  eff_dom = std::min(eff_dom, ToD(union_sz));
+                }
+              } else {
+                std::optional<Value> env_lo;
+                bool env_lo_inc = false;
+                if (pk_s.lo && fk_s.lo) {
+                  const int c = CompareUnderCollation(*pk_s.lo, *fk_s.lo, coll);
+                  env_lo = c <= 0 ? pk_s.lo : fk_s.lo;
+                  env_lo_inc = c < 0 ? pk_s.lo_inc
+                                     : (c > 0 ? fk_s.lo_inc
+                                              : (pk_s.lo_inc || fk_s.lo_inc));
+                }
+                std::optional<Value> env_hi;
+                bool env_hi_inc = false;
+                if (pk_s.hi && fk_s.hi) {
+                  const int c = CompareUnderCollation(*pk_s.hi, *fk_s.hi, coll);
+                  env_hi = c >= 0 ? pk_s.hi : fk_s.hi;
+                  env_hi_inc = c > 0 ? pk_s.hi_inc
+                                     : (c < 0 ? fk_s.hi_inc
+                                              : (pk_s.hi_inc || fk_s.hi_inc));
+                }
+                if (env_lo || env_hi) {
+                  if (pk_s.pre_cs != nullptr &&
+                      pk_s.pre_cs->NonNullCount() > 0 &&
+                      !pk_s.pre_cs->Histogram().empty()) {
+                    const double frac =
+                        pk_s.pre_cs->EstimateRange(env_lo, env_lo_inc, env_hi,
+                                                   env_hi_inc) /
+                        ToD(pk_s.pre_cs->NonNullCount());
+                    eff_dom = std::min(eff_dom, std::max(1.0, base_dom * frac));
+                  } else if (env_lo && env_hi &&
+                             (pk_cs->Type() == VT::kInt64 ||
+                              pk_cs->Type() == VT::kDate)) {
+                    const auto lo_d =
+                        ScalarToLongDouble(*env_lo, pk_cs->Type());
+                    const auto hi_d =
+                        ScalarToLongDouble(*env_hi, pk_cs->Type());
+                    if (lo_d && hi_d && *lo_d <= *hi_d) {
+                      const long double span = (*hi_d - *lo_d) + 1.0L -
+                                               (env_lo_inc ? 0.0L : 1.0L) -
+                                               (env_hi_inc ? 0.0L : 1.0L);
+                      if (span >= 1.0L) {
+                        eff_dom = std::min(eff_dom, static_cast<double>(span));
+                      }
+                    }
+                  } else if (!pk_s.has_non_key_filter &&
+                             pk_cs->Distinct() > 0) {
+                    eff_dom =
+                        std::min(eff_dom, std::max(ToD(pk_cs->Distinct()),
+                                                   ToD(fk_cs->Distinct())));
+                  }
+                }
+              }
+            }
+            // Do not let the uniform 1/D cap crush exact hot-MCV matches when
+            // the PK side has no non-key filter (e.g. `dim.id = 42` hitting a
+            // heavy-hitter FK MCV).
+            const bool pk_pinned_single =
+                pk_cs->Distinct() == 1 && pk_cs->LowestValues().size() == 1 &&
+                pk_cs->HighestValues().size() == 1 &&
+                !pk_cs->LowestValues()[0].truncated &&
+                !pk_cs->HighestValues()[0].truncated &&
+                usable_val(pk_cs->LowestValues()[0].value) &&
+                CompareUnderCollation(pk_cs->LowestValues()[0].value,
+                                      pk_cs->HighestValues()[0].value,
+                                      coll) == 0;
+            if (!pk_s.has_non_key_filter &&
+                (pk_s.has_key_filter || pk_pinned_single) &&
+                !fk_cs->MostCommonValues().empty() &&
+                pk_cs->NonNullCount() > 0) {
+              const double fk_ds = fk_cs->DistScale();
+              double mcv_pairs = 0.0;
+              for (const ValueFrequency& vf : fk_cs->MostCommonValues()) {
+                if (vf.count == 0 || vf.truncated || !usable_val(vf.value)) {
+                  continue;
+                }
+                if (pk_s.in_vals.has_value() &&
+                    rg::none_of(*pk_s.in_vals, [&](const Value& pv) {
+                      return CompareUnderCollation(pv, vf.value, coll) == 0;
+                    })) {
+                  continue;
+                }
+                if (pk_s.lo) {
+                  const int c = CompareUnderCollation(vf.value, *pk_s.lo, coll);
+                  if (pk_s.lo_inc ? c < 0 : c <= 0) {
+                    continue;
+                  }
+                }
+                if (pk_s.hi) {
+                  const int c = CompareUnderCollation(vf.value, *pk_s.hi, coll);
+                  if (pk_s.hi_inc ? c > 0 : c >= 0) {
+                    continue;
+                  }
+                }
+                const double pk_eq =
+                    pk_pinned_single
+                        ? (CompareUnderCollation(vf.value,
+                                                 pk_cs->LowestValues()[0].value,
+                                                 coll) == 0
+                               ? 1.0
+                               : 0.0)
+                        : std::min(1.0, pk_cs->EstimateEqual(vf.value));
+                if (pk_eq > 0.0) {
+                  mcv_pairs += (ToD(vf.count) * fk_ds) * pk_eq;
+                }
+              }
+              mcv_floor_sel = std::clamp(mcv_pairs / pop, 0.0, 1.0);
+            }
+          }
+          const double nn_sel = std::max(
+              mcv_floor_sel,
               ((ToD(l->NonNullCount()) / lt) * (ToD(r->NonNullCount()) / rt)) /
-              std::max(1.0, dom);
+                  std::max(1.0, eff_dom));
           const double null_sel =
               ns ? (ToD(l->NullCount()) / lt) * (ToD(r->NullCount()) / rt)
                  : 0.0;
@@ -3463,6 +4564,19 @@ JoinCardEstimate EstimateJoinOutput(JK kind, const BP& left, const BP& right,
         rcs != nullptr && rcs->IsMeasured() && rcs->NullCount() > 0) {
       res.out_rows = 0;
       return res;
+    }
+    if (const ColumnStats* lcs = FindColStats(left.plan, eqs[0].first);
+        lcs != nullptr && lcs->IsMeasured() && lcs->NullCount() > 0) {
+      const double l_tot = ToD(lcs->NonNullCount()) + ToD(lcs->NullCount());
+      if (l_tot > 0.0) {
+        const size_t l_nn_rows = std::min(
+            lr_sz,
+            RoundRowEstimate(ToD(lr_sz) * (ToD(lcs->NonNullCount()) / l_tot)));
+        const size_t matched =
+            std::min(l_nn_rows, res.left_matched.value_or(m_sz));
+        res.out_rows = l_nn_rows - matched;
+        return res;
+      }
     }
   }
   res.out_rows = EstimatedJoinRowCount(kind, lr_sz, rr_sz, m_sz,
@@ -6646,8 +7760,14 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
                                    .filter_version = grp.filter_version,
                                    .overridden = false};
       }
-      const double rows =
-          filter ? ToD(st.Filter(sc, filter).Rows()) : ToD(st.Rows());
+      double rows = 0.0;
+      if (!st.IsMeasured() && st.Rows() == 0) {
+        const double base = ToD(plan_detail::EstimateUnmeasuredTableRows(tbl));
+        rows =
+            filter ? std::max(0.0, base * Selectivity(st, sc, filter)) : base;
+      } else {
+        rows = filter ? ToD(st.Filter(sc, filter).Rows()) : ToD(st.Rows());
+      }
       return c::GroupCardinality{.rows = rows,
                                  .filter_version = grp.filter_version,
                                  .overridden = false};

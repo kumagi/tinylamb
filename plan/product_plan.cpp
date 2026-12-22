@@ -620,6 +620,24 @@ void ProductPlan::ApplyJoinCardinality(size_t out_rows,
         rst.Column(static_cast<size_t>(roff)).IsMeasured() &&
         rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
       out_rows = 0;
+    } else if (left_cols_.size() == 1) {
+      // Non-empty RHS rejects every NULL LHS key in `x NOT IN (SELECT y ...)`.
+      const int loff = left_src_->GetSchema().Offset(left_cols_[0]);
+      const TableStatistics& lst = left_src_->GetStats();
+      if (loff >= 0 && static_cast<size_t>(loff) < lst.Columns()) {
+        const ColumnStats& lcs = lst.Column(static_cast<size_t>(loff));
+        const double l_tot = static_cast<double>(lcs.NonNullCount()) +
+                             static_cast<double>(lcs.NullCount());
+        if (lcs.IsMeasured() && lcs.NullCount() > 0 && l_tot > 0.0) {
+          const size_t lr = left_src_->EmitRowCount();
+          const double nn_d = static_cast<double>(lr) *
+                              (static_cast<double>(lcs.NonNullCount()) / l_tot);
+          const size_t l_nn = nn_d >= static_cast<double>(lr)
+                                  ? lr
+                                  : static_cast<size_t>(std::floor(nn_d + 0.5));
+          out_rows = std::min(out_rows, l_nn);
+        }
+      }
     }
   }
   out_rows_ = out_rows;
@@ -757,16 +775,36 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
   std::tie(unmatched_left_, unmatched_right_) =
       DefaultUnmatchedRows(kind_, lr, rr, estimated_rows);
   bool naa_zero = false;
-  if (kind_ == JoinKind::kNullAwareAnti && right_cols_.size() == 1) {
+  std::optional<size_t> naa_lhs_nn_cap;
+  if (kind_ == JoinKind::kNullAwareAnti && rr > 0 && right_cols_.size() == 1) {
     const int roff = right_src_->GetSchema().Offset(right_cols_[0]);
     const TableStatistics& rst = right_src_->GetStats();
     if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
+        rst.Column(static_cast<size_t>(roff)).IsMeasured() &&
         rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
       naa_zero = true;
+    } else if (left_cols_.size() == 1) {
+      const int loff = left_src_->GetSchema().Offset(left_cols_[0]);
+      const TableStatistics& lst = left_src_->GetStats();
+      if (loff >= 0 && static_cast<size_t>(loff) < lst.Columns()) {
+        const ColumnStats& lcs = lst.Column(static_cast<size_t>(loff));
+        const double l_tot = static_cast<double>(lcs.NonNullCount()) +
+                             static_cast<double>(lcs.NullCount());
+        if (lcs.IsMeasured() && lcs.NullCount() > 0 && l_tot > 0.0) {
+          const double nn_d = static_cast<double>(lr) *
+                              (static_cast<double>(lcs.NonNullCount()) / l_tot);
+          naa_lhs_nn_cap = nn_d >= static_cast<double>(lr)
+                               ? lr
+                               : static_cast<size_t>(std::floor(nn_d + 0.5));
+        }
+      }
     }
   }
   out_rows_ =
       naa_zero ? 0 : EstimatedJoinRowCount(kind_, lr, rr, estimated_rows);
+  if (naa_lhs_nn_cap.has_value()) {
+    out_rows_ = std::min(out_rows_, *naa_lhs_nn_cap);
+  }
   unmeasured_rows_ = UnmeasuredRows();
 }
 
@@ -936,21 +974,69 @@ bool ProductPlan::HasExplicitBuildSide() const noexcept {
 // Keep this cost hint separate from cardinality. A parent must not price a
 // join of unmeasured inputs as a free, empty build. Compute it bottom-up so
 // comparing orientations never walks the candidate subtree again.
+size_t plan_detail::EstimateUnmeasuredTableRows(const Table& tbl) {
+  if (const uint64_t cr = tbl.BackingColumnarRowCount(); cr > 0) {
+    return static_cast<size_t>(
+        std::min<uint64_t>(cr, std::numeric_limits<size_t>::max()));
+  }
+  if (const auto dir = tbl.GetCleanPageDirectory();
+      dir != nullptr && !dir->page_ids.empty()) {
+    return SatMul(dir->page_ids.size(), size_t{64});
+  }
+  // LayoutGeneration includes a per-incarnation seed, not a row count.
+  return tbl.FirstPageId() != tbl.LastPageId() ? 128 : 1;
+}
+
 size_t ProductPlan::UnmeasuredRows() const {
   if (!right_src_ || out_rows_ > 0 ||
       (left_src_->EmitRowCount() && right_src_->EmitRowCount())) {
     return 0;
   }
-  const bool l_unmeas = StatsUnmeasured(left_src_->GetStats());
-  const bool r_unmeas =
-      IsSemiOrAnti(kind_) ? true : StatsUnmeasured(right_src_->GetStats());
-  if (!l_unmeas || !r_unmeas) {
+  const auto is_unmeas_zero = [](const Plan& side) {
+    if (side->EmitRowCount() != 0) {
+      return false;
+    }
+    if (side->NodeKind() == PlanKind::kProduct &&
+        static_cast<const ProductPlan&>(*side).unmeasured_rows_ > 0) {
+      return true;
+    }
+    return StatsUnmeasured(side->GetStats());
+  };
+  const bool l_zero = left_src_->EmitRowCount() == 0;
+  const bool r_zero = right_src_->EmitRowCount() == 0;
+  const bool l_unmeas = is_unmeas_zero(left_src_);
+  const bool r_unmeas = is_unmeas_zero(right_src_);
+  if (!l_unmeas && !r_unmeas) {
     return 0;
   }
+  const bool l_meas_empty = l_zero && !l_unmeas;
+  const bool r_meas_empty = r_zero && !r_unmeas;
+  if (kind_ == JoinKind::kInner || kind_ == JoinKind::kSemi) {
+    if (l_meas_empty || r_meas_empty) {
+      return 0;
+    }
+  } else if (IsSemiOrAnti(kind_) || kind_ == JoinKind::kLeftOuter ||
+             IsMarkOrSingleJoinKind(kind_)) {
+    if (l_meas_empty) {
+      return 0;
+    }
+  } else if (kind_ == JoinKind::kRightOuter) {
+    if (r_meas_empty) {
+      return 0;
+    }
+  }
   const size_t left = BuildRows(left_src_);
-  if (IsSemiOrAnti(kind_)) return left;
+  if (IsSemiOrAnti(kind_) || IsMarkOrSingleJoinKind(kind_)) {
+    return left;
+  }
   const size_t right = BuildRows(right_src_);
-  if (!left || !right) return 0;
+  if (kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kRightOuter ||
+      kind_ == JoinKind::kFullOuter) {
+    return std::max(left, right);
+  }
+  if (!left || !right) {
+    return 0;
+  }
   return left_cols_.empty() ? SatMul(left, right) : std::max(left, right);
 }
 
@@ -966,15 +1052,7 @@ size_t ProductPlan::BuildRows(const Plan& side) {
     if (tbl == nullptr || !StatsUnmeasured(side->GetStats())) {
       return 0;
     }
-    if (const uint64_t cr = tbl->BackingColumnarRowCount(); cr > 0) {
-      rows = static_cast<size_t>(cr);
-    } else if (const auto dir = tbl->GetCleanPageDirectory();
-               dir != nullptr && !dir->page_ids.empty()) {
-      rows = SatMul(dir->page_ids.size(), size_t{64});
-    } else {
-      // LayoutGeneration includes a per-incarnation seed, not a row count.
-      rows = tbl->FirstPageId() != tbl->LastPageId() ? 128 : 1;
-    }
+    rows = plan_detail::EstimateUnmeasuredTableRows(*tbl);
   }
   return rows;
 }

@@ -468,7 +468,8 @@ TEST_F(OptimizerTest, OuterJoinSliceKeepsFullJoinWithoutElimination) {
   ASSERT_EQ(plan_or.GetStatus(), Status::kSuccess);
   std::ostringstream dump;
   dump << *plan_or.Value();
-  EXPECT_NE(dump.str().find("Full Outer Join"), std::string::npos)
+  EXPECT_TRUE(dump.str().find("Full Outer Join") != std::string::npos ||
+              dump.str().find("MergeFullOuterJoin") != std::string::npos)
       << dump.str();
 
   Executor executor = plan_or.Value()->EmitExecutor(context);

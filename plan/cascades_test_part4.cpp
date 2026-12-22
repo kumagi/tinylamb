@@ -5892,7 +5892,8 @@ TEST(CascadesTest, JoinCeDomainSemiAntiOuterMarkSingleAndResiduals) {
   EXPECT_DOUBLE_EQ(single_j->estimated_rows, 100.0);
   EXPECT_DOUBLE_EQ(skew_semi->estimated_rows, 100.0);
   EXPECT_DOUBLE_EQ(res_lt->estimated_rows, 33334.0);
-  EXPECT_DOUBLE_EQ(res_ne->estimated_rows, 90000.0);
+  // Measured `a.b != b.b` uses 1 - EstimateJoinMatches / (|A|*|B|) = 0.99.
+  EXPECT_DOUBLE_EQ(res_ne->estimated_rows, 99000.0);
   EXPECT_DOUBLE_EQ(res_bw->estimated_rows, 10000.0);
 
   auto stb_null = std::make_shared<TableStatistics>(sb);

@@ -17,6 +17,10 @@
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
 
+namespace tinylamb {
+class Table;
+}  // namespace tinylamb
+
 namespace tinylamb::plan_detail {
 
 // Canonical per-column serialized/in-memory width estimate shared by
@@ -80,6 +84,11 @@ namespace tinylamb::plan_detail {
   }
   return std::max(floor_bytes, total);
 }
+
+// Physical-footprint row-count hint for an unanalyzed (unmeasured, 0-row)
+// table, shared by ProductPlan::BuildRows, BuildFullScanAlt, and
+// EstimateLogicalLeafCardinality so unmeasured tables are not priced as empty.
+[[nodiscard]] size_t EstimateUnmeasuredTableRows(const Table& table);
 // Remaps `src` functional dependencies through a projection where
 // `out_to_src[i]` is the passthrough source column index for output slot `i`,
 // or -1 when slot `i` is computed/non-passthrough. Drops any FD referencing a

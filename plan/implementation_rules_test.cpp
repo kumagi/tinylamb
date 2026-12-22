@@ -29,6 +29,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
@@ -2776,6 +2777,245 @@ TEST_F(ImplementationRulesTest,
   EXPECT_EQ(wide_unord_alts.size(), 1U);
   EXPECT_TRUE(wide_ord_alts.empty());
   EXPECT_TRUE(inc_alts.empty());
+}
+
+TEST_F(ImplementationRulesTest, BandJoinAndNullAwareAntiAndUnmeasuredCe) {
+  // Q46-style band join: f.ts >= d.ts AND f.ts <= d.ts + 5 on [1, 10000].
+  const Schema fsc("f", {Column("ts", ValueType::kInt64)});
+  const Schema dsc("d", {Column("ts", ValueType::kInt64)});
+  Table ft(fsc, 1), dt(dsc, 2);
+  TableStatistics fst(fsc), dst(dsc);
+  const ColumnStats ts_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 10000, 0, 10000,
+      {HistogramBucket{Value(int64_t{1}), Value(int64_t{10000}), 10000, 10000,
+                       1}},
+      {ValueFrequency{Value(int64_t{1}), 1, false}},
+      {ValueFrequency{Value(int64_t{10000}), 1, false}}, {}, 0.0, 0.0, 0.0, 8.0,
+      0, false, true);
+  fst.Assign(10000, {ts_cs}, 0, true);
+  dst.Assign(10000, {ts_cs}, 0, true);
+  const Plan fp = std::make_shared<FullScanPlan>(ft, fst);
+  const Plan dp = std::make_shared<FullScanPlan>(dt, dst);
+  const Expression f_ts = ColumnValueExp(ColumnName("f", "ts"));
+  const Expression d_ts = ColumnValueExp(ColumnName("d", "ts"));
+  const Expression band_pred = BinaryExpressionExp(
+      BinaryExpressionExp(f_ts, BinaryOperation::kGreaterThanEquals, d_ts),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          f_ts, BinaryOperation::kLessThanEquals,
+          BinaryExpressionExp(d_ts, BinaryOperation::kAdd,
+                              ConstantValueExp(Value(int64_t{5})))));
+  Memo memo;
+  (void)memo.Build({"f", "d"});
+  const GroupId gf = memo.EnsureGroup({"f"});
+  const GroupId gd = memo.EnsureGroup({"d"});
+  const GroupId gj = memo.EnsureDerivedGroup({"f", "d"}, "band");
+  const LogicalExpression band_le{.operation = LogicalOperator::kJoin,
+                                  .children = {gf, gd},
+                                  .predicate = band_pred};
+  const std::vector<BestPlan> band_kids{
+      BestPlan{.plan = fp, .estimated_rows = 10000.0, .group = gf},
+      BestPlan{.plan = dp, .estimated_rows = 10000.0, .group = gd}};
+  const auto band_est = EstimateLogicalJoinCardinality(
+      memo, gj, band_le, band_kids, RuleContext::Empty());
+  ASSERT_TRUE(band_est.has_value());
+  // Exact pair count is 59,985 (~6/10000 * 10^8), not 0.1 * 10^8.
+  EXPECT_NEAR(band_est->rows, 59985.0, 500.0);
+
+  // kNullAwareAnti subtracts LHS NULLs when RHS is non-empty and NULL-free.
+  TableStatistics l_naa_st(fsc), r_naa_st(dsc);
+  l_naa_st.Assign(
+      100,
+      {ColumnStats::FromRawParts(
+          ValueType::kInt64, 70, 30, 70,
+          {HistogramBucket{Value(int64_t{1}), Value(int64_t{70}), 70, 70, 1}},
+          {ValueFrequency{Value(int64_t{1}), 1, false}},
+          {ValueFrequency{Value(int64_t{70}), 1, false}}, {}, 0.0, 0.0, 0.0,
+          8.0, 0, false, true)},
+      0, true);
+  r_naa_st.Assign(
+      20,
+      {ColumnStats::FromRawParts(
+          ValueType::kInt64, 20, 0, 20,
+          {HistogramBucket{Value(int64_t{1}), Value(int64_t{20}), 20, 20, 1}},
+          {ValueFrequency{Value(int64_t{1}), 1, false}},
+          {ValueFrequency{Value(int64_t{20}), 1, false}}, {}, 0.0, 0.0, 0.0,
+          8.0, 0, false, true)},
+      0, true);
+  const Plan l_naa = std::make_shared<FullScanPlan>(ft, l_naa_st);
+  const Plan r_naa = std::make_shared<FullScanPlan>(dt, r_naa_st);
+  const LogicalExpression naa_le{
+      .operation = LogicalOperator::kAntiJoin,
+      .children = {gf, gd},
+      .predicate = BinaryExpressionExp(f_ts, BinaryOperation::kEquals, d_ts),
+      .join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti)};
+  const auto naa_est = EstimateLogicalJoinCardinality(
+      memo, gj, naa_le,
+      {BestPlan{.plan = l_naa, .estimated_rows = 100.0, .group = gf},
+       BestPlan{.plan = r_naa, .estimated_rows = 20.0, .group = gd}},
+      RuleContext::Empty());
+  ASSERT_TRUE(naa_est.has_value());
+  EXPECT_LE(naa_est->rows, 55.0);
+  EXPECT_GE(naa_est->rows, 45.0);
+
+  // One-side unmeasured table: parent ProductPlan sees the 10000-row hint (so
+  // it builds the smaller 100-row right side), while measured-empty stays 0 (so
+  // it builds the empty left side); EstimateLogicalLeafCardinality returns
+  // >= 1.
+  TableStatistics unmeas_st(dsc);
+  const Plan r_unmeas = std::make_shared<FullScanPlan>(dt, unmeas_st);
+  const Plan inner_one_unmeas = std::make_shared<ProductPlan>(
+      fp, std::vector<ColumnName>{ColumnName("f", "ts")}, r_unmeas,
+      std::vector<ColumnName>{ColumnName("d", "ts")});
+  const Plan empty_meas = std::make_shared<ValuesPlan>(fsc, std::vector<Row>{});
+  const Plan inner_meas_empty = std::make_shared<ProductPlan>(
+      empty_meas, std::vector<ColumnName>{ColumnName("f", "ts")}, r_unmeas,
+      std::vector<ColumnName>{ColumnName("d", "ts")});
+  const Schema ssc("s", {Column("ts", ValueType::kInt64)});
+  Table stbl(ssc, 3);
+  TableStatistics sst(ssc);
+  sst.Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true)},
+      0, true);
+  const Plan small_r = std::make_shared<FullScanPlan>(stbl, sst);
+  const ProductPlan parent_unmeas(
+      inner_one_unmeas, std::vector<ColumnName>{ColumnName("f", "ts")}, small_r,
+      std::vector<ColumnName>{ColumnName("s", "ts")});
+  const ProductPlan parent_empty(
+      inner_meas_empty, std::vector<ColumnName>{ColumnName("f", "ts")}, small_r,
+      std::vector<ColumnName>{ColumnName("s", "ts")});
+  EXPECT_FALSE(parent_unmeas.BuildLeft());
+  EXPECT_TRUE(parent_empty.BuildLeft());
+  RuleContext uctx;
+  uctx.tables["d"] = std::make_shared<Table>(dsc, 2);
+  uctx.statistics["d"] = std::make_shared<TableStatistics>(unmeas_st);
+  const auto leaf_est = EstimateLogicalLeafCardinality(
+      memo, gd,
+      LogicalExpression{.operation = LogicalOperator::kScan, .table = "d"},
+      uctx);
+  ASSERT_TRUE(leaf_est.has_value());
+  EXPECT_GE(leaf_est->rows, 1.0);
+}
+
+TEST_F(ImplementationRulesTest, FkJoinSharedRangeInAndHotMcvNotCrushed) {
+  const Schema dsc("dim", {Column("id", ValueType::kInt64,
+                                  Constraint(Constraint::kPrimaryKey))});
+  const Schema fsc("fact", {Column("dim_id", ValueType::kInt64,
+                                   Constraint(Constraint::kForeign,
+                                              Value(std::string("dim(id)"))))});
+  Table dt(dsc, 1), ft(fsc, 2);
+  TableStatistics dst(dsc), fst(fsc);
+  dst.Assign(1000,
+             {ColumnStats::FromRawParts(
+                 ValueType::kInt64, 1000, 0, 1000,
+                 {HistogramBucket{Value(int64_t{1}), Value(int64_t{1000}), 1000,
+                                  1000, 1}},
+                 {ValueFrequency{Value(int64_t{1}), 1, false}},
+                 {ValueFrequency{Value(int64_t{1000}), 1, false}}, {}, 0.0, 0.0,
+                 0.0, 8.0, 0, false, true, false, /*base_domain_ndv=*/1000)},
+             0, true);
+  fst.Assign(10000,
+             {ColumnStats::FromRawParts(
+                 ValueType::kInt64, 10000, 0, 1000,
+                 {HistogramBucket{Value(int64_t{1}), Value(int64_t{1000}),
+                                  10000, 1000, 10}},
+                 {ValueFrequency{Value(int64_t{1}), 10, false}},
+                 {ValueFrequency{Value(int64_t{1000}), 10, false}}, {}, 0.0,
+                 0.0, 0.0, 8.0, 0, false, true, false,
+                 /*base_domain_ndv=*/1000)},
+             0, true);
+  const Plan d_base = std::make_shared<FullScanPlan>(dt, dst);
+  const Plan f_base = std::make_shared<FullScanPlan>(ft, fst);
+  const Expression d_id = ColumnValueExp(ColumnName("dim", "id"));
+  const Expression f_id = ColumnValueExp(ColumnName("fact", "dim_id"));
+  const auto mk_between = [](const Expression& c, int64_t lo, int64_t hi) {
+    return BinaryExpressionExp(
+        BinaryExpressionExp(c, BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(lo))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(c, BinaryOperation::kLessThanEquals,
+                            ConstantValueExp(Value(hi))));
+  };
+  const Plan d_rng =
+      std::make_shared<SelectionPlan>(d_base, mk_between(d_id, 10, 19), dst);
+  const Plan f_rng =
+      std::make_shared<SelectionPlan>(f_base, mk_between(f_id, 10, 19), fst);
+
+  Memo memo;
+  (void)memo.Build({"fact", "dim"});
+  memo.SetTableSchemas({{"fact", fsc}, {"dim", dsc}});
+  const GroupId gf = memo.EnsureGroup({"fact"});
+  const GroupId gd = memo.EnsureGroup({"dim"});
+  const GroupId gj = memo.EnsureDerivedGroup({"fact", "dim"}, "fk");
+  const LogicalExpression jle{
+      .operation = LogicalOperator::kJoin,
+      .children = {gf, gd},
+      .predicate = BinaryExpressionExp(f_id, BinaryOperation::kEquals, d_id)};
+  const auto rng_est = EstimateLogicalJoinCardinality(
+      memo, gj, jle,
+      {BestPlan{.plan = f_rng,
+                .estimated_rows = static_cast<double>(f_rng->EmitRowCount()),
+                .group = gf},
+       BestPlan{.plan = d_rng,
+                .estimated_rows = static_cast<double>(d_rng->EmitRowCount()),
+                .group = gd}},
+      RuleContext::Empty());
+  ASSERT_TRUE(rng_est.has_value());
+  // Shared [10, 19] keeps ~100 fact rows (not 100 * 10 / 1000 = 1).
+  EXPECT_GE(rng_est->rows, 50.0);
+  EXPECT_LE(rng_est->rows, 150.0);
+
+  // Shared IN (1, 2, 3) keeps ~30 fact rows (not 30 * 3 / 1000 = 0).
+  const auto mk_in = [](const Expression& c) {
+    return std::make_shared<InExpression>(
+        c, std::vector<Expression>{ConstantValueExp(Value(int64_t{1})),
+                                   ConstantValueExp(Value(int64_t{2})),
+                                   ConstantValueExp(Value(int64_t{3}))});
+  };
+  const Plan d_in = std::make_shared<SelectionPlan>(d_base, mk_in(d_id), dst);
+  const Plan f_in = std::make_shared<SelectionPlan>(f_base, mk_in(f_id), fst);
+  const auto in_est = EstimateLogicalJoinCardinality(
+      memo, gj, jle,
+      {BestPlan{.plan = f_in,
+                .estimated_rows = static_cast<double>(f_in->EmitRowCount()),
+                .group = gf},
+       BestPlan{.plan = d_in,
+                .estimated_rows = static_cast<double>(d_in->EmitRowCount()),
+                .group = gd}},
+      RuleContext::Empty());
+  ASSERT_TRUE(in_est.has_value());
+  EXPECT_GE(in_est->rows, 15.0);
+  EXPECT_LE(in_est->rows, 45.0);
+
+  // Hot-MCV: dim.id = 42 (no non-key filter) against unfiltered fact with 5000
+  // rows at dim_id = 42 must stay ~5000 (not crushed to 10000 / 1000 = 10).
+  TableStatistics f_hot_st(fsc);
+  f_hot_st.Assign(
+      10000,
+      {ColumnStats::FromRawParts(
+          ValueType::kInt64, 10000, 0, 1000,
+          {HistogramBucket{Value(int64_t{1}), Value(int64_t{1000}), 5000, 999,
+                           5}},
+          {ValueFrequency{Value(int64_t{1}), 5, false}},
+          {ValueFrequency{Value(int64_t{1000}), 5, false}},
+          {ValueFrequency{Value(int64_t{42}), 5000, false}}, 0.0, 0.0, 0.0, 8.0,
+          0, false, true, false, /*base_domain_ndv=*/1000)},
+      0, true);
+  const Plan f_hot = std::make_shared<FullScanPlan>(ft, f_hot_st);
+  const Plan d_42 = std::make_shared<SelectionPlan>(
+      d_base,
+      BinaryExpressionExp(d_id, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{42}))),
+      dst);
+  const auto hot_est = EstimateLogicalJoinCardinality(
+      memo, gj, jle,
+      {BestPlan{.plan = f_hot, .estimated_rows = 10000.0, .group = gf},
+       BestPlan{.plan = d_42, .estimated_rows = 1.0, .group = gd}},
+      RuleContext::Empty());
+  ASSERT_TRUE(hot_est.has_value());
+  EXPECT_GE(hot_est->rows, 4000.0);
 }
 
 }  // namespace
