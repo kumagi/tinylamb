@@ -175,6 +175,8 @@ class ScopedJitCompileTierForTest {
     JitCompileTier tier) noexcept;
 [[nodiscard]] uint64_t TotalJitRemovalsForTest() noexcept;
 [[nodiscard]] uint64_t TotalJitOverlapViolationsForTest() noexcept;
+[[nodiscard]] uint64_t TotalJitContextReusesForTest() noexcept;
+[[nodiscard]] size_t IdleJitContextsForTest() noexcept;
 // Flushes accumulated per-kernel `jit_stats-<pid>.json` files for every
 // still-existing `TINYLAMB_JIT_DUMP_DIR` captured at compile time (also run
 // automatically at process exit). No-op when LLVM is disabled.
@@ -588,11 +590,18 @@ class SharedOrcJitEngine {
   [[nodiscard]] std::string_view TargetFeatures() const noexcept {
     return features_;
   }
+  struct PooledContext {
+    std::unique_ptr<llvm::LLVMContext> ctx;
+    uint32_t uses{0};
+  };
+  [[nodiscard]] PooledContext AcquireContext();
+  void ReleaseContext(PooledContext pooled) noexcept;
   [[nodiscard]] std::shared_ptr<const CompiledModuleHandle> CompileModule(
       std::unique_ptr<llvm::Module> module,
       std::unique_ptr<llvm::LLVMContext> context,
       std::string_view dump_tag = {},
-      JitCompileTier tier = JitCompileTier::kTierB, uint64_t ir_build_us = 0);
+      JitCompileTier tier = JitCompileTier::kTierB, uint64_t ir_build_us = 0,
+      uint32_t context_uses = UINT32_MAX);
   void RemoveTracker(const llvm::orc::ResourceTrackerSP& tracker) noexcept;
   [[nodiscard]] uint64_t TotalCompilesForTest() const noexcept {
     return total_compiles_.load(std::memory_order_relaxed);
@@ -609,6 +618,8 @@ class SharedOrcJitEngine {
   }
   [[nodiscard]] JitSlabStatsForTest SlabStatsForTest() const noexcept;
   [[nodiscard]] size_t SetSlabCapForTest(size_t max_committed_bytes) noexcept;
+  [[nodiscard]] uint64_t ContextReusesForTest() const noexcept;
+  [[nodiscard]] size_t IdleContextsForTest() const noexcept;
 
  private:
   struct CompilerPool;
@@ -676,7 +687,8 @@ inline void RemoveOptionalParamAttrs(AttrOwner* owner, unsigned idx,
       A::NonNull,         A::NoUndef,
       A::Dereferenceable, A::DereferenceableOrNull,
       A::NoFree,          A::Range,
-      A::Writable,        A::DeadOnUnwind,
+      A::NoFPClass,       A::Writable,
+      A::DeadOnUnwind,
 #if LLVM_VERSION_MAJOR >= 23
       A::DeadOnReturn,
 #endif
@@ -701,6 +713,7 @@ inline void RemoveOptionalRetAttrs(AttrOwner* owner) {
       A::DereferenceableOrNull,
       A::Alignment,
       A::Range,
+      A::NoFPClass,
   };
   for (A::AttrKind kind : kKinds) {
     owner->removeRetAttr(kind);
@@ -714,7 +727,7 @@ inline void RemoveOptionalFnAttrs(AttrOwner* owner) {
   using A = llvm::Attribute;
   static constexpr A::AttrKind kKinds[] = {
       A::Memory,     A::ReadOnly, A::WriteOnly, A::ReadNone,
-      A::WillReturn, A::NoFree,   A::NoSync,
+      A::WillReturn, A::NoFree,   A::NoSync,    A::Cold,
   };
   for (A::AttrKind kind : kKinds) {
     owner->removeFnAttr(kind);
@@ -818,13 +831,30 @@ inline llvm::MemoryEffects HelperMemoryEffects(
 struct IrUnit {
   std::chrono::steady_clock::time_point build_start;
   std::unique_ptr<llvm::LLVMContext> ctx;
+  uint32_t ctx_uses{0};
   std::unique_ptr<llvm::Module> mod;
   llvm::IRBuilder<> b;
   llvm::Type *i1, *i8, *i16, *i32, *i64, *i128, *ptr, *void_ty;
 
   explicit IrUnit(llvm::StringRef module_name)
+      : IrUnit(module_name, SharedOrcJitEngine::Global().AcquireContext()) {}
+
+  ~IrUnit() {
+    b.ClearInsertionPoint();
+    mod.reset();
+    if (ctx) {
+      SharedOrcJitEngine::Global().ReleaseContext({std::move(ctx), ctx_uses});
+    }
+  }
+
+  IrUnit(const IrUnit&) = delete;
+  IrUnit& operator=(const IrUnit&) = delete;
+
+ private:
+  IrUnit(llvm::StringRef module_name, SharedOrcJitEngine::PooledContext pooled)
       : build_start(std::chrono::steady_clock::now()),
-        ctx(std::make_unique<llvm::LLVMContext>()),
+        ctx(std::move(pooled.ctx)),
+        ctx_uses(pooled.uses),
         mod(std::make_unique<llvm::Module>(module_name, *ctx)),
         b(*ctx),
         i1(b.getInt1Ty()),
@@ -838,6 +868,7 @@ struct IrUnit {
     mod->setDataLayout(SharedOrcJitEngine::Global().HostDataLayout());
   }
 
+ public:
   [[nodiscard]] llvm::Function* CreateFn(
       llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args, llvm::StringRef name,
       llvm::GlobalValue::LinkageTypes linkage = llvm::Function::ExternalLinkage,
@@ -867,6 +898,14 @@ struct IrUnit {
       llvm::ArrayRef<unsigned> nocapture_args = {},
       bool no_sync_no_free = false) const {
     if (auto* existing = mod->getFunction(name)) {
+      const auto merged = existing->getMemoryEffects() | effects;
+      if (merged != existing->getMemoryEffects()) {
+        SetFunctionMemoryEffects(existing, merged);
+      }
+      if (!no_sync_no_free) {
+        existing->removeFnAttr(llvm::Attribute::NoSync);
+        existing->removeFnAttr(llvm::Attribute::NoFree);
+      }
       return existing;
     }
     auto* fn = CreateFn(ret, args, name, llvm::Function::ExternalLinkage, {},
@@ -936,7 +975,6 @@ struct IrUnit {
     return b.CreateCall(Intrinsic(llvm::Intrinsic::cttz, {v->getType()}),
                         {v, b.getTrue()});
   }
-  V InRangeU(V v, V lo, V span) { return b.CreateICmpULE(Sub(v, lo), span); }
   llvm::LoadInst* Load(T ty, V p, unsigned align = 0) {
     auto* ld = b.CreateLoad(ty, p);
     if (align > 0) {
@@ -1089,8 +1127,9 @@ struct IrUnit {
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - build_start)
             .count());
+    b.ClearInsertionPoint();
     return SharedOrcJitEngine::Global().CompileModule(
-        std::move(mod), std::move(ctx), dump_tag, tier, ir_build_us);
+        std::move(mod), std::move(ctx), dump_tag, tier, ir_build_us, ctx_uses);
   }
 };
 

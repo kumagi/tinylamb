@@ -4694,27 +4694,38 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
         << "stage.pre." << i;
     if (opt.find("!prof") != std::string::npos) ++prof_opt_count;
 
-    const auto inner_pre =
-        ExtractIrFunction(pre, "tinylamb_scalar_stage_inner");
-    ASSERT_FALSE(inner_pre.empty()) << "stage.pre." << i;
-    EXPECT_EQ(inner_pre.find("load ptr"), std::string::npos)
-        << "descriptor reload in inner stage.pre." << i;
-    EXPECT_EQ(inner_pre.find("alloca i64"), std::string::npos)
+    // M11: no `*_inner` alwaysinline trampoline; `!alias.scope`/`!noalias` and
+    // external-param `dereferenceable` are emitted directly on `outer` and
+    // preserved across optimization.
+    EXPECT_TRUE(ExtractIrFunction(pre, "tinylamb_scalar_stage_inner").empty())
         << "stage.pre." << i;
+    const auto outer_pre = ExtractIrFunction(pre, "tinylamb_scalar_stage");
+    ASSERT_FALSE(outer_pre.empty()) << "stage.pre." << i;
+    EXPECT_EQ(outer_pre.find("alloca i64"), std::string::npos)
+        << "stage.pre." << i;
+    for (const auto& blk : ParseIrBlocks(outer_pre)) {
+      if (blk.label == "entry" || blk.label == "stage.dense") continue;
+      EXPECT_EQ(blk.body.find("load ptr"), std::string::npos)
+          << "descriptor reload in stage.pre." << i << " block " << blk.label;
+    }
+    EXPECT_NE(pre.find("!alias.scope"), std::string::npos) << "stage.pre." << i;
+    EXPECT_NE(pre.find("!noalias"), std::string::npos) << "stage.pre." << i;
 
-    const auto header = inner_pre.substr(0, inner_pre.find('\n'));
-    EXPECT_NE(header.find("define internal "), std::string::npos) << header;
-    size_t ro_count = 0, out_count = 0, rmw_null_count = 0;
-    for (const auto& param : ExtractIrParams(header)) {
+    const auto header = outer_pre.substr(0, outer_pre.find('\n'));
+    EXPECT_NE(header.find("dereferenceable("), std::string::npos) << header;
+    size_t ro_count = 0, out_count = 0;
+    const auto params = ExtractIrParams(header);
+    for (size_t p = 0; p < params.size(); ++p) {
+      const auto& param = params[p];
       if (param.find("ptr") == std::string::npos) continue;
       if (param.find("writeonly") != std::string::npos) {
         EXPECT_NE(param.find("noalias"), std::string::npos) << param;
         EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
         ++out_count;
-      } else if (param.find("noalias") != std::string::npos) {
-        // C9: output uint64_t null bitmaps are writeonly (no RMW); no other
-        // non-writeonly noalias pointer should remain on these pure stages.
-        ++rmw_null_count;
+      } else if (i != 4 && p == 6) {
+        // Unused `arena` slot on the uniform 7-arg stage ABI.
+        EXPECT_NE(param.find("noalias"), std::string::npos) << param;
+        EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
       } else {
         EXPECT_NE(param.find("readonly"), std::string::npos) << param;
         EXPECT_EQ(param.find("noalias"), std::string::npos) << param;
@@ -4723,36 +4734,25 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
       }
     }
     EXPECT_GE(ro_count, 2U) << header;
-    EXPECT_GE(out_count, (i == 0 || i == 1 || i == 3) ? 2U : 1U) << header;
-    EXPECT_EQ(rmw_null_count, 0U) << header;
+    EXPECT_EQ(out_count, 1U) << header;
 
-    const auto pre_stats = AnalyzeNaturalLoops(inner_pre);
+    const auto pre_stats = AnalyzeNaturalLoops(outer_pre);
     EXPECT_GE(pre_stats.loop_count, 1U) << "stage.pre." << i;
     EXPECT_EQ(pre_stats.max_exits, 1U) << "stage.pre." << i << "\n"
-                                       << inner_pre;
-    // Only outlined `_warm` / `_gen` fallbacks (non-packed stages) may carry
-    // `noinline`; the M2 `*_inner` kernel is `alwaysinline` and verified
-    // absent from `opt` below.
-    const auto inner_pos =
-        pre.find("define internal i64 @tinylamb_scalar_stage_inner(");
-    ASSERT_NE(inner_pos, std::string::npos) << "stage.pre." << i;
-    const auto attr_pos = pre.rfind("; Function Attrs:", inner_pos);
-    ASSERT_NE(attr_pos, std::string::npos) << "stage.pre." << i;
-    const auto attr_line =
-        pre.substr(attr_pos, pre.find('\n', attr_pos) - attr_pos);
-    EXPECT_NE(attr_line.find("alwaysinline"), std::string::npos) << attr_line;
-    EXPECT_EQ(attr_line.find("noinline"), std::string::npos) << attr_line;
+                                       << outer_pre;
+    EXPECT_EQ(pre_stats.load_ptr_in_loops, 0U) << "stage.pre." << i;
     if (i == 4) {
       EXPECT_EQ(pre.find("noinline"), std::string::npos) << "stage.pre." << i;
     }
 
-    // Tier B (O2) inlines the internal M2 inner kernel into the outer entry
-    // function and lowers its `noalias` params into `!noalias` metadata so
-    // >6-arg stages avoid stack-passed ABI reloads.
     EXPECT_TRUE(ExtractIrFunction(opt, "tinylamb_scalar_stage_inner").empty())
         << "stage.ll." << i;
     const auto outer_opt = ExtractIrFunction(opt, "tinylamb_scalar_stage");
     ASSERT_FALSE(outer_opt.empty()) << "stage.ll." << i;
+    const auto opt_header = outer_opt.substr(0, outer_opt.find('\n'));
+    EXPECT_NE(opt_header.find("dereferenceable("), std::string::npos)
+        << opt_header;
+    EXPECT_NE(opt.find("!alias.scope"), std::string::npos) << "stage.ll." << i;
     EXPECT_NE(opt.find("!noalias"), std::string::npos) << "stage.ll." << i;
     const auto opt_stats = AnalyzeNaturalLoops(outer_opt);
     EXPECT_GE(opt_stats.loop_count, 1U) << "stage.ll." << i;
@@ -4862,8 +4862,31 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
       {{kInput, 0, 0, {}, ValueType::kDouble},
        {kCallBuiltin, 0, 0, {}, ValueType::kDouble, {}, SF::kLn, 1}}};
 
-  for (const auto* p : {&bytes_lt, &text_like, &in_set, &cast_int, &len_upper,
-                        &lit_coalesce, &num_add, &ln_dbl}) {
+  const LambScalar cast_num{{{kInput, 0, 0, {}, ValueType::kVarChar},
+                             {kCast, 0, 0, {}, ValueType::kNumeric}}};
+  const LambScalar concat3{
+      {{kInput, 0, 0, {}, ValueType::kVarChar},
+       {kInput, 1, 0, {}, ValueType::kVarChar},
+       {kInput, 2, 0, {}, ValueType::kVarChar},
+       {kCallBuiltin, 0, 1, {}, ValueType::kVarChar, {}, SF::kConcat, 2},
+       {kCallBuiltin, 3, 2, {}, ValueType::kVarChar, {}, SF::kConcat, 2}}};
+  // Mixed non-allocating numeric comparison followed by allocating numeric
+  // addition in one module verifies DeclareHelper widens cached MemoryEffects
+  // to Other=ModRef on the declaration.
+  const LambScalar num_cmp_and_add{
+      {{kInput, 0, 0, {}, ValueType::kNumeric},
+       {kInput, 1, 0, {}, ValueType::kNumeric},
+       {kBinary, 0, 1, BinaryOperation::kEquals, ValueType::kInt64},
+       {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kNumeric}},
+      {2, 3}};
+  const LambScalar num_div{
+      {{kInput, 0, 0, {}, ValueType::kNumeric},
+       {kInput, 1, 0, {}, ValueType::kNumeric},
+       {kBinary, 0, 1, BinaryOperation::kDivide, ValueType::kNumeric}}};
+
+  for (const auto* p : {&bytes_lt, &text_like, &in_set, &cast_int, &cast_num,
+                        &len_upper, &concat3, &lit_coalesce, &num_add,
+                        &num_cmp_and_add, &num_div, &ln_dbl}) {
     ASSERT_TRUE(p->Valid());
     ASSERT_TRUE(JitInt64Kernels::CompileStage(*p));
   }
@@ -4873,7 +4896,8 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
        dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
     ExpectCommonIrInvariants(pre, "helper.pre");
     EXPECT_EQ(pre.find("alloca i64"), std::string::npos);
-    if (pre.find("@TinylambCastScalarText(") != std::string::npos) {
+    if (pre.find("@TinylambCastScalarText(") != std::string::npos &&
+        pre.find("other: read") != std::string::npos) {
       EXPECT_EQ(pre.find("@TinylambFinishLane("), std::string::npos)
           << "non-allocating CAST(VARCHAR AS INT64) must not call FinishLane";
     }
@@ -4919,7 +4943,54 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   check_decl("TinylambCastScalarText", "{ i64, i64 } @TinylambCastScalarText(",
              false);
   check_decl("TinylambNumericLeaf", "ptr @TinylambNumericLeaf(", false);
-  check_decl("TinylambStoreNumeric", "ptr @TinylambStoreNumeric(", false);
+  check_decl("TinylambStoreNumeric", "ptr @TinylambStoreNumeric(", true,
+             "memory(readwrite");
+  check_decl("TinylambConcat3", "{ ptr, i64 } @TinylambConcat3(", true,
+             "memory(readwrite");
+  // B1: all arena-allocating helper declarations must allow Other=ModRef
+  // (never narrow `other: read` or `other: none`).
+  for (std::string_view alloc_sym :
+       {"TinylambStoreNumeric", "TinylambNumericLeaf", "TinylambLiteralSlice",
+        "TinylambConcat3", "TinylambTextResult", "TinylambNumericOp"}) {
+    const auto decl = ExtractIrDeclare(all_pre, alloc_sym);
+    ASSERT_FALSE(decl.empty()) << alloc_sym;
+    for (const auto& pre :
+         dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
+      const auto d = ExtractIrDeclare(pre, alloc_sym);
+      if (d.empty()) continue;
+      const auto attrs = ExtractAttrGroup(pre, d);
+      EXPECT_NE(attrs.find("memory(readwrite"), std::string::npos)
+          << alloc_sym << ": " << attrs;
+      EXPECT_EQ(attrs.find("other: read)"), std::string::npos)
+          << alloc_sym << ": " << attrs;
+      EXPECT_EQ(attrs.find("other: read,"), std::string::npos)
+          << alloc_sym << ": " << attrs;
+      EXPECT_EQ(attrs.find("other: none"), std::string::npos)
+          << alloc_sym << ": " << attrs;
+    }
+  }
+  // CAST(VARCHAR AS NUMERIC) allocates into the arena and must also allow
+  // Other=ModRef (unlike non-allocating CAST(VARCHAR AS INT64)).
+  bool saw_alloc_cast = false;
+  const std::string num_cast_arg =
+      ", i32 " + std::to_string(static_cast<uint32_t>(ValueType::kNumeric)) +
+      ", ptr";
+  for (const auto& pre :
+       dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
+    const auto d = ExtractIrDeclare(pre, "TinylambCastScalarText");
+    if (d.empty() || pre.find(num_cast_arg) == std::string::npos) {
+      continue;
+    }
+    saw_alloc_cast = true;
+    const auto attrs = ExtractAttrGroup(pre, d);
+    EXPECT_NE(attrs.find("memory(readwrite"), std::string::npos) << attrs;
+    EXPECT_EQ(attrs.find("other: read)"), std::string::npos) << attrs;
+    EXPECT_EQ(attrs.find("other: read,"), std::string::npos) << attrs;
+    EXPECT_EQ(attrs.find("other: none"), std::string::npos) << attrs;
+  }
+  EXPECT_TRUE(saw_alloc_cast);
+  EXPECT_NE(all_pre.find("!alias.scope"), std::string::npos);
+  EXPECT_NE(all_pre.find("out.val."), std::string::npos);
   check_decl("TinylambNumericOpPtr", "{ i64, i64 } @TinylambNumericOpPtr(",
              true);
   check_decl("TinylambFixedBuiltin", "{ i64, i64 } @TinylambFixedBuiltin(",
@@ -4986,31 +5057,29 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
         << "ga.pre." << i;
     EXPECT_NE(ga_opt[i].find("@llvm.prefetch"), std::string::npos)
         << "ga.ll." << i;
-    const auto inner =
-        ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec_inner");
-    ASSERT_FALSE(inner.empty());
-    const auto inner_pos =
-        ga_pre[i].find("define internal i64 @tinylamb_group_agg_exec_inner(");
-    ASSERT_NE(inner_pos, std::string::npos) << "ga.pre." << i;
-    const auto attr_pos = ga_pre[i].rfind("; Function Attrs:", inner_pos);
-    ASSERT_NE(attr_pos, std::string::npos) << "ga.pre." << i;
-    const auto attr_line =
-        ga_pre[i].substr(attr_pos, ga_pre[i].find('\n', attr_pos) - attr_pos);
-    EXPECT_NE(attr_line.find("alwaysinline"), std::string::npos) << attr_line;
-    EXPECT_EQ(attr_line.find("noinline"), std::string::npos) << attr_line;
+    EXPECT_TRUE(
+        ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec_inner").empty())
+        << "ga.pre." << i;
     EXPECT_TRUE(
         ExtractIrFunction(ga_opt[i], "tinylamb_group_agg_exec_inner").empty())
         << "ga.ll." << i;
+    const auto outer = ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec");
+    ASSERT_FALSE(outer.empty()) << "ga.pre." << i;
+    EXPECT_NE(ga_pre[i].find("!alias.scope"), std::string::npos)
+        << "ga.pre." << i;
+    EXPECT_NE(ga_pre[i].find("!noalias"), std::string::npos) << "ga.pre." << i;
+    EXPECT_NE(ga_opt[i].find("!alias.scope"), std::string::npos)
+        << "ga.ll." << i;
     EXPECT_NE(ga_opt[i].find("!noalias"), std::string::npos) << "ga.ll." << i;
-    const auto header = inner.substr(0, inner.find('\n'));
+    const auto header = outer.substr(0, outer.find('\n'));
     const auto params = ExtractIrParams(header);
-    // gids, count, state_buf, mapping, offset, flags, ... (`weights` is
-    // unswitched at outer entry into `_weighted_cold`).
-    ASSERT_GE(params.size(), 8U) << header;
-    EXPECT_NE(params[2].find("noalias"), std::string::npos) << header;
-    EXPECT_EQ(params[2].find("writeonly"), std::string::npos) << header;
-    EXPECT_TRUE(HasNoCaptureAttr(params[2])) << header;
-    for (size_t p = 6; p < params.size(); ++p) {
+    // gids, count, values, nulls, state_buf, mapping, offset, weights, flags.
+    ASSERT_EQ(params.size(), 9U) << header;
+    EXPECT_NE(params[4].find("noalias"), std::string::npos) << header;
+    EXPECT_NE(params[4].find("dereferenceable("), std::string::npos) << header;
+    EXPECT_EQ(params[4].find("writeonly"), std::string::npos) << header;
+    EXPECT_TRUE(HasNoCaptureAttr(params[4])) << header;
+    for (size_t p : {size_t{0}, size_t{2}, size_t{3}, size_t{5}, size_t{7}}) {
       EXPECT_NE(params[p].find("readonly"), std::string::npos) << params[p];
       EXPECT_EQ(params[p].find("noalias"), std::string::npos) << params[p];
       EXPECT_TRUE(HasNoCaptureAttr(params[p])) << params[p];
@@ -5021,7 +5090,10 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
       EXPECT_NE(ga_pre[i].find("twosum.check:"), std::string::npos);
     } else {
       saw_int_ga = true;
-      EXPECT_EQ(inner.find("load ptr"), std::string::npos) << inner;
+      for (const auto& blk : ParseIrBlocks(outer)) {
+        if (blk.label == "entry" || blk.label == "ga.unit") continue;
+        EXPECT_EQ(blk.body.find("load ptr"), std::string::npos) << blk.label;
+      }
     }
   }
   EXPECT_TRUE(saw_int_ga);
@@ -5474,14 +5546,23 @@ bool HasFixedVectorType(std::string_view ir) {
 
 void ExpectNoOptionalTierDAttrsInText(std::string_view raw,
                                       std::string_view label) {
-  static constexpr std::array<std::string_view, 14> kForbidden{
-      "noalias",         "readonly",
-      "writeonly",       "readnone",
-      "nocapture",       "captures(",
-      "nonnull",         "noundef",
-      "dereferenceable", "dereferenceable_or_null",
-      "willreturn",      "nofree",
-      "nosync",          "memory("};
+  static constexpr std::array<std::string_view, 16> kForbidden{
+      "noalias",
+      "readonly",
+      "writeonly",
+      "readnone",
+      "nocapture",
+      "captures(",
+      "nonnull",
+      "noundef",
+      "dereferenceable",
+      "dereferenceable_or_null",
+      "willreturn",
+      "nofree",
+      "nosync",
+      "memory(",
+      "cold",
+      "nofpclass"};
   const auto is_ident = [](char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$' ||
@@ -9694,12 +9775,16 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
         EXPECT_EQ(blk.body.find("bm.scan"), std::string::npos);
       }
     }
-    const auto inner =
-        ExtractIrFunction(pres[0], "tinylamb_scalar_stage_inner");
-    ASSERT_FALSE(inner.empty());
-    const auto hdr = inner.substr(0, inner.find('\n'));
+    const auto outer = ExtractIrFunction(pres[0], "tinylamb_scalar_stage");
+    ASSERT_FALSE(outer.empty());
+    const auto hdr = outer.substr(0, outer.find('\n'));
     EXPECT_NE(hdr.find("nonnull"), std::string::npos) << hdr;
-    EXPECT_NE(hdr.find("dereferenceable(8)"), std::string::npos) << hdr;
+    EXPECT_NE(hdr.find("dereferenceable(32)"), std::string::npos) << hdr;
+    const auto outer_opt = ExtractIrFunction(opts[0], "tinylamb_scalar_stage");
+    ASSERT_FALSE(outer_opt.empty());
+    const auto opt_hdr = outer_opt.substr(0, outer_opt.find('\n'));
+    EXPECT_NE(opt_hdr.find("dereferenceable(32)"), std::string::npos)
+        << opt_hdr;
   }
   {
     // Compile outside IrDumpCapture so runtime checks exercise the active tier.
@@ -12259,10 +12344,9 @@ TEST(JitTest, DivMagicFrameSlotSinksErrorsAndUsesPow2Simd) {
     const auto pres_s =
         dump_s.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres_s.size(), 1U);
-    const auto inner_s =
-        ExtractIrFunction(pres_s[0], "tinylamb_scalar_stage_inner");
-    ASSERT_FALSE(inner_s.empty());
-    EXPECT_EQ(AnalyzeNaturalLoops(inner_s).max_exits, 1U) << inner_s;
+    const auto outer_s = ExtractIrFunction(pres_s[0], "tinylamb_scalar_stage");
+    ASSERT_FALSE(outer_s.empty());
+    EXPECT_EQ(AnalyzeNaturalLoops(outer_s).max_exits, 1U) << outer_s;
 
     IrDumpCapture dump_v;
     auto kv = JitInt64Kernels::CompileStage(prog, nullptr, {}, &sp);
@@ -13702,4 +13786,28 @@ TEST(JitTest, C8DivMagicI32NegPow2AndS8PrologueErrTagHoist) {
   }
 }
 
+TEST(JitTest, M12ContextPoolReuseAndReleaseCode) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Mode = jit_detail::JitCacheRegistry::Mode;
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX,
+                                                       Mode::kReleaseCode);
+  EXPECT_EQ(jit_detail::IdleJitContextsForTest(), 0U);
+  const uint64_t r0 = jit_detail::TotalJitContextReusesForTest();
+
+  const LambScalar p1(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {100001});
+  const LambScalar p2(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {100002});
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(p1));
+  EXPECT_GE(jit_detail::IdleJitContextsForTest(), 1U);
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(p2));
+  EXPECT_GT(jit_detail::TotalJitContextReusesForTest(), r0);
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX,
+                                                       Mode::kReleaseCode);
+  EXPECT_EQ(jit_detail::IdleJitContextsForTest(), 0U);
+}
 }  // namespace tinylamb

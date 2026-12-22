@@ -75,6 +75,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/CodeGen.h>
@@ -663,18 +664,16 @@ struct CachedEnvTier {
 CachedEnvTier g_jit_tier_env;
 
 #ifdef TINYLAMB_HAS_LLVM
-// Lean middle-end pipeline for Tier A (M5): inlines single-use M2 inner
-// trampolines (lowering their `noalias` params into `!alias.scope`/`!noalias`
-// metadata without stack-passed ABI args), then simplifies explicit-SIMD and
-// single-row kernels without running LoopVectorize or SLPVectorize. Using
-// PassBuilder's textual parser avoids pass-constructor drift across LLVM
-// 19/21/23; `no-verify-fixpoint` matches `default<O2>` because textual
-// `instcombine` defaults to verifying a 1-iteration fixpoint via fatal error.
+// Lean middle-end pipeline for Tier A (M5/M11): simplifies explicit-SIMD
+// kernels (whose `!alias.scope`/`!noalias` metadata is emitted directly on
+// `outer` without an `alwaysinline` trampoline) without running LoopVectorize,
+// SLPVectorize, GVN, or DSE. Using PassBuilder's textual parser avoids
+// pass-constructor drift across LLVM 21+; `no-verify-fixpoint` matches
+// `default<O2>` because textual `instcombine` defaults to verifying a
+// 1-iteration fixpoint via fatal error.
 inline constexpr llvm::StringLiteral kTierAPipeline =
-    "always-inline,"
-    "function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,"
-    "loop(loop-rotate),loop-mssa(licm),gvn,dse,adce,"
-    "instcombine<no-verify-fixpoint>,simplifycfg)";
+    "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
+    "simplifycfg,loop(loop-rotate),loop-mssa(licm),adce,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
 
 void DisableLoopVectorization(llvm::Function& fn) {
@@ -953,6 +952,12 @@ SharedOrcJitEngine& SharedOrcJitEngine::Global() {
 }
 struct SharedOrcJitEngine::CompilerPool {
   static constexpr size_t kMaxPerTier = 4;
+  // M12: bounded LLVMContext pool; retire each context after kMaxContextReuses
+  // compiles so interned constants, types, and MDNodes stay strictly bounded.
+  // At most kMaxContexts (4) idle contexts (each <= 64 reuses) are retained
+  // outside ProcessMemoryBudget so cold/warm compiles avoid allocator churn.
+  static constexpr size_t kMaxContexts = 4;
+  static constexpr uint32_t kMaxContextReuses = 64;
   struct Entry {
     // Declaration order matters: mpm/AMs reference pb and tm, so tm dies last.
     std::unique_ptr<llvm::TargetMachine> tm;
@@ -1051,10 +1056,48 @@ struct SharedOrcJitEngine::CompilerPool {
     // `entry` is destroyed outside mu_.
   }
 
+  PooledContext AcquireContext() {
+    {
+      std::scoped_lock lk(mu_);
+      if (idle_ctx_count_ > 0) {
+        PooledContext out = std::move(idle_ctx_[--idle_ctx_count_]);
+        ++out.uses;
+        ctx_reuses_.fetch_add(1, std::memory_order_relaxed);
+        return out;
+      }
+    }
+    return {std::make_unique<llvm::LLVMContext>(), 1U};
+  }
+
+  void ReleaseContext(PooledContext pooled) noexcept {
+    if (!pooled.ctx || pooled.uses >= kMaxContextReuses ||
+        IsJitProcessExiting()) {
+      return;
+    }
+    {
+      std::scoped_lock lk(mu_);
+      if (idle_ctx_count_ < kMaxContexts) {
+        idle_ctx_[idle_ctx_count_++] = std::move(pooled);
+        return;
+      }
+    }
+    // `pooled.ctx` is destroyed outside mu_.
+  }
+
+  [[nodiscard]] uint64_t ContextReuses() const noexcept {
+    return ctx_reuses_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] size_t IdleContexts() const noexcept {
+    std::scoped_lock lk(mu_);
+    return idle_ctx_count_;
+  }
+
   void ClearIdle() noexcept {
     std::array<std::array<std::unique_ptr<Entry>, kMaxPerTier>,
                kJitCompileTierCount>
         victims{};
+    std::array<PooledContext, kMaxContexts> ctx_victims{};
     {
       std::unique_lock lk(mu_, std::try_to_lock);
       if (!lk.owns_lock()) return;
@@ -1064,6 +1107,10 @@ struct SharedOrcJitEngine::CompilerPool {
         }
         idle_[i].count = 0;
       }
+      for (size_t j = 0; j < idle_ctx_count_; ++j) {
+        ctx_victims[j] = std::move(idle_ctx_[j]);
+      }
+      idle_ctx_count_ = 0;
     }
   }
 
@@ -1072,8 +1119,11 @@ struct SharedOrcJitEngine::CompilerPool {
     std::array<std::unique_ptr<Entry>, kMaxPerTier> items{};
     size_t count{0};
   };
-  alignas(64) std::mutex mu_;
+  alignas(64) mutable std::mutex mu_;
   std::array<TierSlot, kJitCompileTierCount> idle_{};
+  std::array<PooledContext, kMaxContexts> idle_ctx_{};
+  size_t idle_ctx_count_{0};
+  std::atomic<uint64_t> ctx_reuses_{0};
 };
 
 // M10: single <2 GiB PROT_NONE MAP_NORESERVE virtual-address slab backing
@@ -1702,9 +1752,28 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   slab_mm_ = raw_slab;
   jit_ = std::move(*jit);
 }
+SharedOrcJitEngine::PooledContext SharedOrcJitEngine::AcquireContext() {
+  if (!compiler_pool_) return {std::make_unique<llvm::LLVMContext>(), 1U};
+  return compiler_pool_->AcquireContext();
+}
+
+void SharedOrcJitEngine::ReleaseContext(PooledContext pooled) noexcept {
+  if (!compiler_pool_) return;
+  compiler_pool_->ReleaseContext(std::move(pooled));
+}
+
+uint64_t SharedOrcJitEngine::ContextReusesForTest() const noexcept {
+  return compiler_pool_ ? compiler_pool_->ContextReuses() : 0;
+}
+
+size_t SharedOrcJitEngine::IdleContextsForTest() const noexcept {
+  return compiler_pool_ ? compiler_pool_->IdleContexts() : 0;
+}
+
 std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     unique_ptr<llvm::Module> input, unique_ptr<llvm::LLVMContext> context,
-    std::string_view dump_tag, JitCompileTier tier, uint64_t ir_build_us) {
+    std::string_view dump_tag, JitCompileTier tier, uint64_t ir_build_us,
+    uint32_t context_uses) {
   // All exits must destroy the module before its context, independent of
   // the compiler's parameter destruction order.
   auto module = std::move(input);
@@ -1838,7 +1907,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
         .write(obj_vec.data(), static_cast<std::streamsize>(obj_vec.size()));
   }
   module.reset();
-  context.reset();
+  ReleaseContext({std::move(context), context_uses});
   // Pre-reserve an estimated page budget via TryReserveWithReclaim outside
   // link_mu_ (docs/lock_order.md §9). SlabJitLinkMemoryManager draws the exact
   // committed page bytes from `pre_reserved` (or non-reclaiming TryReserve) and
@@ -2037,6 +2106,22 @@ void RecordOverlapViolation() noexcept {
 }
 uint64_t TotalJitOverlapViolationsForTest() noexcept {
   return g_overlap_violations.load(std::memory_order_relaxed);
+}
+uint64_t TotalJitContextReusesForTest() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  return engine ? engine->ContextReusesForTest() : 0;
+#else
+  return 0;
+#endif
+}
+size_t IdleJitContextsForTest() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  return engine ? engine->IdleContextsForTest() : 0;
+#else
+  return 0;
+#endif
 }
 void FlushJitStatsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
@@ -2699,10 +2784,59 @@ class CodegenBuilder {
                  bool wp_all_unchecked = false);
 
  private:
+  struct AliasTag {
+    llvm::MDNode* scope;
+    llvm::MDNode* noalias;
+  };
+
   static void TagAlias(llvm::Instruction* inst, llvm::MDNode* scope,
                        llvm::MDNode* noalias) {
     if (scope) inst->setMetadata(llvm::LLVMContext::MD_alias_scope, scope);
     if (noalias) inst->setMetadata(llvm::LLVMContext::MD_noalias, noalias);
+  }
+
+  static void TagUntaggedMemOps(
+      LFn* fn, const std::unordered_map<const Val*, AliasTag>& bases,
+      AliasTag exact_sum_call_tag = {}) {
+    if (bases.empty() && !exact_sum_call_tag.scope &&
+        !exact_sum_call_tag.noalias) {
+      return;
+    }
+    auto strip_gep = [](const Val* p) -> const Val* {
+      while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(p)) {
+        p = gep->getPointerOperand();
+      }
+      return p;
+    };
+    for (auto& bb : *fn) {
+      for (auto& inst : bb) {
+        if (inst.getMetadata(llvm::LLVMContext::MD_alias_scope) != nullptr ||
+            inst.getMetadata(llvm::LLVMContext::MD_noalias) != nullptr) {
+          continue;
+        }
+        const Val* ptr = nullptr;
+        if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          ptr = ld->getPointerOperand();
+        } else if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          ptr = st->getPointerOperand();
+        } else if (exact_sum_call_tag.scope || exact_sum_call_tag.noalias) {
+          if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+            const LFn* callee = cb->getCalledFunction();
+            if (callee && (callee->getName() == "TinylambExactAddBits" ||
+                           callee->getName() == "TinylambExactAddWindow3")) {
+              TagAlias(&inst, exact_sum_call_tag.scope,
+                       exact_sum_call_tag.noalias);
+            }
+          }
+          continue;
+        } else {
+          continue;
+        }
+        if (const auto it = bases.find(strip_gep(ptr)); it != bases.end()) {
+          TagAlias(&inst, it->second.scope, it->second.noalias);
+        }
+      }
+    }
   }
 
   Val* PhysicalRow(Val* rows, Val* lane, llvm::MDNode* scope = nullptr,
@@ -4778,84 +4912,6 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
   }
 }
 
-// Cap direct-pointer expansion into `internal alwaysinline` inner kernels (M2).
-// Inlining lowers `noalias` params to `!alias.scope` / `!noalias` metadata
-// without forcing >6-arg trampolines through stack-passed ABI slots. Wider
-// stages keep hoisted descriptor loads in the outer entry block and attach
-// !alias.scope / !noalias metadata directly.
-constexpr size_t kMaxInnerKernelArgs = 64;
-
-struct InnerArgBuilder {
-  struct DerefInfo {
-    unsigned idx{};
-    uint64_t align_bytes{};
-    uint64_t deref_bytes{};
-  };
-  vector<Ty*> types;
-  vector<Val*> call_args;
-  vector<Val**> slots;
-  vector<unsigned> noalias, readonly, writeonly, nocapture;
-  vector<DerefInfo> deref;
-
-  void Add(Val** slot, bool is_noalias = false, bool is_readonly = false,
-           bool is_writeonly = false, bool is_nocapture = false,
-           uint64_t deref_bytes = 0, uint64_t align_bytes = 0) {
-    if (!*slot) return;
-    const auto idx = static_cast<unsigned>(types.size());
-    types.push_back((*slot)->getType());
-    call_args.push_back(*slot);
-    slots.push_back(slot);
-    if (is_noalias) noalias.push_back(idx);
-    if (is_readonly) readonly.push_back(idx);
-    if (is_writeonly) writeonly.push_back(idx);
-    if (is_nocapture) nocapture.push_back(idx);
-    if (deref_bytes > 0) deref.push_back({idx, align_bytes, deref_bytes});
-  }
-  [[nodiscard]] size_t Size() const noexcept { return types.size(); }
-  LFn* EmitTrampoline(IrUnit& u, Ty* ret_ty, string_view name,
-                      LFn* tail_fn = nullptr, Val* tail_outputs = nullptr,
-                      Val* tail_count = nullptr) {
-    auto* inner = u.CreateFn(ret_ty, types, name, LFn::InternalLinkage, noalias,
-                             readonly, writeonly, nocapture);
-    for (const auto& d : deref) {
-      jit_detail::SetParamNonNullAlignDeref(inner, d.idx, d.align_bytes,
-                                            d.deref_bytes);
-    }
-    inner->addFnAttr(llvm::Attribute::AlwaysInline);
-    inner->addFnAttr(llvm::Attribute::NoUnwind);
-    inner->addFnAttr(llvm::Attribute::WillReturn);
-    auto* call = u.b.CreateCall(inner, call_args);
-    if (ret_ty->isVoidTy()) {
-      RetV(u);
-    } else if (tail_fn != nullptr) {
-      LFn* caller = u.b.GetInsertBlock()->getParent();
-      BB* err_bb = u.BB(caller, "stage.tail.err");
-      BB* chk_bb = u.BB(caller, "stage.tail.chk");
-      BB* run_bb = u.BB(caller, "stage.tail.run");
-      BB* ret_bb = u.BB(caller, "stage.tail.ret");
-      CBr(u, u.Eq(call, u.I64(UINT64_MAX)), err_bb, chk_bb,
-          u.UnlikelyWeights());
-      SetIP(u, err_bb);
-      Ret(u, u.I64(UINT64_MAX));
-      SetIP(u, chk_bb);
-      Val* full_end = u.And(tail_count, u.I64(~uint64_t{63}));
-      CBr(u, u.Ult(full_end, tail_count), run_bb, ret_bb, u.UnlikelyWeights());
-      SetIP(u, run_bb);
-      auto* tc = u.b.CreateCall(tail_fn, {tail_outputs, full_end, tail_count});
-      tc->setTailCallKind(llvm::CallInst::TCK_Tail);
-      Ret(u, tc);
-      SetIP(u, ret_bb);
-      Ret(u, tail_count);
-    } else {
-      Ret(u, call);
-    }
-    for (size_t i = 0; i < slots.size(); ++i)
-      *slots[i] = inner->getArg(static_cast<unsigned>(i));
-    u.Entry(inner);
-    return inner;
-  }
-};
-
 extern "C" uint64_t TinylambExactAddWindow3(ExactF64Sum* dst, int32_t w0,
                                             int64_t l0, int64_t l1, int64_t l2,
                                             uint32_t flags) noexcept {
@@ -5069,6 +5125,22 @@ void CodegenBuilder::EmitStage(
   const auto numeric_ptr_mem = jit_detail::HelperMemoryEffects(
       llvm::ModRefInfo::ModRef, llvm::ModRefInfo::Ref,
       llvm::ModRefInfo::ModRef);
+  // LambStageArena bump-allocates and writes into fresh slab bytes reachable
+  // through `arena` (non-argument heap memory), so allocating helpers MUST
+  // declare Other=ModRef (never Ref/NoModRef). Omit `noalias` on returned
+  // pointers so BasicAA never moves a lane's load across TinylambFinishLane's
+  // Other=ModRef barrier; omit NoSync/NoFree because slab growth/release
+  // touches ProcessMemoryBudget atomics and heap. Output alias disjointness
+  // is preserved via explicit `!noalias` tags against `all_out_md`.
+  const auto arena_alloc_mem = jit_detail::HelperMemoryEffects(
+      llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef,
+      llvm::ModRefInfo::ModRef);
+  const auto arena_alloc_errno_mem = jit_detail::HelperMemoryEffects(
+      llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef,
+      llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef);
+  const auto arena_finish_mem = jit_detail::HelperMemoryEffects(
+      llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef,
+      llvm::ModRefInfo::ModRef);
   auto literal_like = [](const LambScalar& program,
                          const LambScalar::Inst& inst) {
     return inst.kind == LambScalar::Kind::kBinary &&
@@ -5249,6 +5321,7 @@ void CodegenBuilder::EmitStage(
                          "tinylamb_scalar_stage_tail_cold",
                          LFn::InternalLinkage, {}, {0}, {}, {0});
     tail_fn->addFnAttr(llvm::Attribute::NoInline);
+    tail_fn->addFnAttr(llvm::Attribute::Cold);
     tail_fn->addFnAttr(llvm::Attribute::NoUnwind);
     tail_fn->addFnAttr(llvm::Attribute::WillReturn);
     emit_tail_body = true;
@@ -5371,109 +5444,167 @@ void CodegenBuilder::EmitStage(
       for (auto& c : b.cols) c.bitmap = nullptr;
   }
 
-  // Forward hoisted pointers into an `internal alwaysinline` inner kernel so
-  // LLVM sees direct `noalias writeonly` outputs and `readonly` inputs and
-  // lowers them to `!alias.scope` / `!noalias` metadata on inlining (inputs may
-  // alias each other, so never put `noalias` on inputs; slice pointers and
-  // slice-bearing literal frames may be borrowed into arena/output, so omit
-  // `nocapture` on them).
-  InnerArgBuilder inner_args;
-  // RunStage and RunPackedSelection return early on count == 0 and validate
-  // output, logical_rows, and query-literal pointers, so these pointers are
-  // proven nonnull and at least one element dereferenceable (M3).
-  inner_args.Add(&count_arg);
-  inner_args.Add(&start_arg);
-  inner_args.Add(&selection_arg, false, true, false, true);
-  inner_args.Add(&logical_rows_arg, true, false, true, true, sizeof(uint32_t),
-                 alignof(uint32_t));
-  inner_args.Add(&arena_arg, true, false, false, true);
-  inner_args.Add(&fused_dst_arg, true, false, false, true);
-  inner_args.Add(&fused_w0_arg);
-  auto add_program_args = [&](const LambScalar& program,
-                              vector<InputBinding>& cols, Val** literals) {
-    for (auto& col : cols) {
-      inner_args.Add(&col.data, false, true, false, !col.is_slice);
-      inner_args.Add(&col.bitmap, false, true, false, true);
+  // M11: attach proven nonnull/align/dereferenceable directly to `outer`'s
+  // ExternalLinkage parameters (never to internal helpers where DAE/inlining
+  // could drop them). RunStage, RunPackedSelection, and RunFusedSumDouble
+  // return early on count == 0 and validate these pointers at the boundary.
+  outer->addParamAttr(2, llvm::Attribute::NoUndef);
+  if (outer->hasExternalLinkage()) {
+    using jit_detail::SetParamNonNullAlignDeref;
+    const auto filter_req =
+        filter ? filter->RequiredBindings() : LambScalar::Bindings{};
+    if (fused_sum_double) {
+      outer->addParamAttr(6, llvm::Attribute::NoUndef);
+      const auto req = programs[0]->RequiredBindings();
+      if (req.row) {
+        SetParamNonNullAlignDeref(outer, 0, alignof(LambScalar::Input),
+                                  sizeof(LambScalar::Input));
+      }
+      if (req.query) {
+        SetParamNonNullAlignDeref(outer, 1, alignof(int64_t), sizeof(int64_t));
+      }
+      if (filter_req.row) {
+        SetParamNonNullAlignDeref(outer, 3, alignof(LambScalar::Input),
+                                  sizeof(LambScalar::Input));
+      }
+      if (filter_req.query) {
+        SetParamNonNullAlignDeref(outer, 4, alignof(int64_t), sizeof(int64_t));
+      }
+      SetParamNonNullAlignDeref(outer, 5, alignof(ExactF64Sum),
+                                sizeof(ExactF64Sum));
+    } else if (packed) {
+      if (!layouts.empty()) {
+        SetParamNonNullAlignDeref(outer, 0, alignof(Column),
+                                  sizeof(Column) * layouts.size());
+      }
+      if (filter_req.query) {
+        SetParamNonNullAlignDeref(outer, 1, alignof(int64_t), sizeof(int64_t));
+      }
+      SetParamNonNullAlignDeref(outer, 3, alignof(uint32_t), sizeof(uint32_t));
+    } else {
+      if (output_count > 0) {
+        SetParamNonNullAlignDeref(outer, 0, alignof(Output),
+                                  sizeof(Output) * output_count);
+      }
+      if (filter_req.row) {
+        SetParamNonNullAlignDeref(outer, 3, alignof(LambScalar::Input),
+                                  sizeof(LambScalar::Input));
+      }
+      if (filter_req.query) {
+        SetParamNonNullAlignDeref(outer, 4, alignof(int64_t), sizeof(int64_t));
+      }
+      if (filter) {
+        SetParamNonNullAlignDeref(outer, 5, alignof(uint32_t),
+                                  sizeof(uint32_t));
+      }
+      const bool needs_arena =
+          (filter && filter->NeedsArena()) ||
+          std::any_of(programs.begin(), programs.end(),
+                      [](const LambScalar* p) { return p && p->NeedsArena(); });
+      if (needs_arena) {
+        SetParamNonNullAlignDeref(outer, 6, alignof(LambStageArena),
+                                  sizeof(LambStageArena));
+      }
     }
-    inner_args.Add(literals, false, true, false, !has_slice_literal(&program),
-                   sizeof(int64_t), alignof(int64_t));
-  };
-  if (filter) add_program_args(*filter, filter_cols, &filter_literals);
-  for (size_t i = 0; i < layouts.size(); ++i) {
-    auto& col = columns[i];
-    inner_args.Add(&col.codes, false, true, false, true);
-    inner_args.Add(&col.nulls, false, true, false, true);
-    inner_args.Add(&col.entries, false, true, false, true);
-    inner_args.Add(&col.base);
-    inner_args.Add(&col.first);
-    inner_args.Add(&col.bytes);
-  }
-  for (size_t i = 0; i < output_count; ++i) {
-    auto& b = bindings[i];
-    if (i < programs.size())
-      add_program_args(*programs[i], b.cols, &b.literals);
-    inner_args.Add(&b.values, true, false, true, true, sizeof(int64_t),
-                   alignof(int64_t));
-    // Output uint64_t* null bitmap is accumulated in u64 registers and written
-    // once per 64 rows with zero loads (C9), so it is strictly writeonly.
-    inner_args.Add(&b.nulls, true, false, true, true, sizeof(uint64_t),
-                   alignof(uint64_t));
   }
 
+  // M11: emit `!alias.scope` / `!noalias` directly on `outer` (inputs share one
+  // `in` scope because they may alias each other; each output value/null array,
+  // `logical_rows`, `fused_dst`, and `arena` gets a distinct disjoint scope).
   LFn* fn = outer;
-  BB* overflow = nullptr;
+  if (!any_call && !fused_sum_double) {
+    jit_detail::SetFunctionMemoryEffects(
+        fn, jit_detail::HelperMemoryEffects(
+                filter ? llvm::ModRefInfo::ModRef : llvm::ModRefInfo::Ref,
+                output_count > 0 ? llvm::ModRefInfo::ModRef
+                                 : llvm::ModRefInfo::Ref));
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::NoFree);
+  }
+  BB* overflow = u.BB(fn, "overflow");
   llvm::MDNode* in_scope_md = nullptr;
+  llvm::MDNode* in_noalias_md = nullptr;
   llvm::MDNode* all_out_md = nullptr;
-  if (inner_args.Size() <= kMaxInnerKernelArgs) {
-    // Keep the non-hot suffix at the very end so Tier D (which skips
-    // `always-inline`) preserves the `_warm`/`_gen`/`_cold` naming contract.
-    const string_view inner_name =
-        fused_sum_double ? string_view("tinylamb_fused_sum_double_inner")
-        : variant == StageVariant::kDenseWarm
-            ? string_view("tinylamb_scalar_stage_inner_warm")
-        : variant == StageVariant::kSelectedGen
-            ? string_view("tinylamb_scalar_stage_inner_gen")
-        : variant == StageVariant::kDenseTail
-            ? string_view("tinylamb_scalar_stage_inner_tail_cold")
-            : string_view("tinylamb_scalar_stage_inner");
-    fn = inner_args.EmitTrampoline(
-        u, u.i64, inner_name, outline_simd_tail ? tail_fn : nullptr,
-        outline_simd_tail ? outer->getArg(0) : nullptr,
-        outline_simd_tail ? outer->getArg(2) : nullptr);
-    if (!any_call && !fused_sum_double) {
-      jit_detail::SetFunctionMemoryEffects(
-          fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
-    }
-    overflow = u.BB(fn, "overflow");
-  } else {
-    overflow = u.BB(fn, "overflow");
-    if (output_count > 0) {
-      llvm::MDBuilder mdb(*u.ctx);
-      auto* domain = mdb.createAliasScopeDomain("tinylamb.stage");
-      auto* in_scope = mdb.createAliasScope("in", domain);
-      vector<llvm::Metadata*> out_scopes;
-      out_scopes.reserve(output_count * 2);
-      for (size_t i = 0; i < output_count; ++i) {
+  llvm::MDNode* in_and_out_md = nullptr;
+  llvm::MDNode* arena_scope_md = nullptr;
+  AliasTag rows_alias{};
+  AliasTag fused_dst_alias{};
+  {
+    llvm::MDBuilder mdb(*u.ctx);
+    auto* domain = mdb.createAliasScopeDomain("tinylamb.stage");
+    auto* in_scope = mdb.createAliasScope("in", domain);
+    llvm::MDNode* arena_scope =
+        arena_arg ? mdb.createAliasScope("arena", domain) : nullptr;
+    vector<llvm::Metadata*> out_scopes;
+    out_scopes.reserve(output_count * 2 + 2);
+    vector<std::pair<size_t, size_t>> out_idx(output_count,
+                                              {SIZE_MAX, SIZE_MAX});
+    for (size_t i = 0; i < output_count; ++i) {
+      if (bindings[i].values) {
+        out_idx[i].first = out_scopes.size();
         out_scopes.push_back(mdb.createAliasScope("out.val." + Str(i), domain));
+      }
+      if (bindings[i].nulls) {
+        out_idx[i].second = out_scopes.size();
         out_scopes.push_back(
             mdb.createAliasScope("out.null." + Str(i), domain));
       }
+    }
+    size_t rows_idx = SIZE_MAX;
+    if (logical_rows_arg) {
+      rows_idx = out_scopes.size();
+      out_scopes.push_back(mdb.createAliasScope("out.rows", domain));
+    }
+    size_t fused_idx = SIZE_MAX;
+    if (fused_dst_arg) {
+      fused_idx = out_scopes.size();
+      out_scopes.push_back(mdb.createAliasScope("fused.dst", domain));
+    }
+    if (!out_scopes.empty() || arena_scope != nullptr) {
       in_scope_md = llvm::MDNode::get(*u.ctx, {in_scope});
-      all_out_md = llvm::MDNode::get(*u.ctx, out_scopes);
+      if (!out_scopes.empty()) {
+        all_out_md = llvm::MDNode::get(*u.ctx, out_scopes);
+      }
+      vector<llvm::Metadata*> in_na = out_scopes;
+      if (arena_scope) {
+        arena_scope_md = llvm::MDNode::get(*u.ctx, {arena_scope});
+        in_na.push_back(arena_scope);
+        vector<llvm::Metadata*> io;
+        io.reserve(out_scopes.size() + 1);
+        io.push_back(in_scope);
+        io.insert(io.end(), out_scopes.begin(), out_scopes.end());
+        in_and_out_md = llvm::MDNode::get(*u.ctx, io);
+      }
+      in_noalias_md = llvm::MDNode::get(*u.ctx, in_na);
       auto make_other = [&](size_t self) {
         vector<llvm::Metadata*> others;
-        others.reserve(out_scopes.size());
+        others.reserve(out_scopes.size() + (arena_scope ? 1 : 0));
         others.push_back(in_scope);
-        for (size_t k = 0; k < out_scopes.size(); ++k)
+        for (size_t k = 0; k < out_scopes.size(); ++k) {
           if (k != self) others.push_back(out_scopes[k]);
+        }
+        if (arena_scope) others.push_back(arena_scope);
         return llvm::MDNode::get(*u.ctx, others);
       };
       for (size_t i = 0; i < output_count; ++i) {
-        bindings[i].val_scope = llvm::MDNode::get(*u.ctx, {out_scopes[2 * i]});
-        bindings[i].val_noalias = make_other(2 * i);
-        bindings[i].null_scope =
-            llvm::MDNode::get(*u.ctx, {out_scopes[2 * i + 1]});
-        bindings[i].null_noalias = make_other(2 * i + 1);
+        if (out_idx[i].first != SIZE_MAX) {
+          bindings[i].val_scope =
+              llvm::MDNode::get(*u.ctx, {out_scopes[out_idx[i].first]});
+          bindings[i].val_noalias = make_other(out_idx[i].first);
+        }
+        if (out_idx[i].second != SIZE_MAX) {
+          bindings[i].null_scope =
+              llvm::MDNode::get(*u.ctx, {out_scopes[out_idx[i].second]});
+          bindings[i].null_noalias = make_other(out_idx[i].second);
+        }
+      }
+      if (rows_idx != SIZE_MAX) {
+        rows_alias = {llvm::MDNode::get(*u.ctx, {out_scopes[rows_idx]}),
+                      make_other(rows_idx)};
+      }
+      if (fused_idx != SIZE_MAX) {
+        fused_dst_alias = {llvm::MDNode::get(*u.ctx, {out_scopes[fused_idx]}),
+                           make_other(fused_idx)};
       }
     }
   }
@@ -5569,14 +5700,15 @@ void CodegenBuilder::EmitStage(
   for (size_t i = 0; i < programs.size(); ++i)
     init_num_slots(*programs[i], bindings[i].cols, bindings[i].num_lit_slots);
   auto call_store_numeric = [&](Val* word) -> Val* {
-    auto* callee =
-        u.DeclareHelper("TinylambStoreNumeric", u.ptr, {u.ptr, u.i64},
-                        llvm::MemoryEffects::unknown(), {}, {0});
-    return u.b.CreateCall(callee, {arena_val, word});
+    auto* callee = u.DeclareHelper("TinylambStoreNumeric", u.ptr,
+                                   {u.ptr, u.i64}, arena_alloc_mem, {}, {0});
+    auto* call = u.b.CreateCall(callee, {arena_val, word});
+    TagAlias(call, nullptr, all_out_md);
+    return call;
   };
   auto load_in = [&](Ty* ty, Val* base, Val* idx, bool inbounds = false) {
     auto* ld = u.LoadAt(ty, base, idx, 0, inbounds);
-    TagAlias(ld, in_scope_md, all_out_md);
+    TagAlias(ld, in_scope_md, in_noalias_md);
     return ld;
   };
   // Hoist precomputed kDerivedFrame descriptors (C8) once in fn's prologue,
@@ -5964,10 +6096,12 @@ void CodegenBuilder::EmitStage(
       auto* number = u.IfElse(
           active, "numeric_leaf",
           [&]() -> Val* {
-            auto* callee = u.DeclareHelper(
-                "TinylambNumericLeaf", u.ptr, {u.ptr, u.ptr, u.i64},
-                llvm::MemoryEffects::unknown(), {1}, {0, 1});
-            return u.b.CreateCall(callee, {arena_val, base, index});
+            auto* callee = u.DeclareHelper("TinylambNumericLeaf", u.ptr,
+                                           {u.ptr, u.ptr, u.i64},
+                                           arena_alloc_mem, {1}, {0, 1});
+            auto* call = u.b.CreateCall(callee, {arena_val, base, index});
+            TagAlias(call, nullptr, all_out_md);
+            return call;
           },
           [&] { return null_ptr; });
       auto* absent = u.b.CreateIsNull(number);
@@ -6262,17 +6396,18 @@ void CodegenBuilder::EmitStage(
         auto* res = u.IfElse(
             active, "numeric_op",
             [&]() -> Val* {
+              const auto op_mem =
+                  allocates_numeric ? arena_alloc_mem : numeric_ptr_mem;
               auto* callee = u.DeclareHelper(
                   "TinylambNumericOp", word_res_ty,
-                  {u.i32, u.i32, u.i64, u.i64, u.i64, u.i64, u.ptr},
-                  llvm::MemoryEffects::unknown(), {}, {6});
+                  {u.i32, u.i32, u.i64, u.i64, u.i64, u.i64, u.ptr}, op_mem, {},
+                  {6});
               auto* call = u.b.CreateCall(
                   callee, {u.I32(tags), u.I32(signature), left.value.bits,
                            right.value.bits, u.Z64(left.value.is_null),
                            u.Z64(right.value.is_null), arena_val});
-              if (!allocates_numeric)
-                jit_detail::SetCallMemoryEffects(call,
-                                                 write_arg_read_other_mem);
+              if (!allocates_numeric) call->setMemoryEffects(numeric_ptr_mem);
+              TagAlias(call, nullptr, all_out_md);
               return call;
             },
             [&] { return word_res_const(3); });
@@ -6435,8 +6570,11 @@ void CodegenBuilder::EmitStage(
                     // so arg 1 must NOT be marked nocapture.
                     auto* callee = u.DeclareHelper(
                         "TinylambLiteralSlice", u.ptr, {u.ptr, u.ptr},
-                        llvm::MemoryEffects::unknown(), {1}, {0});
-                    return u.b.CreateCall(callee, {arena_val, value.bits});
+                        arena_alloc_mem, {1}, {0});
+                    auto* call =
+                        u.b.CreateCall(callee, {arena_val, value.bits});
+                    TagAlias(call, nullptr, all_out_md);
+                    return call;
                   },
                   [&] { return null_ptr; });
               auto* absent = u.b.CreateIsNull(slice);
@@ -6471,10 +6609,13 @@ void CodegenBuilder::EmitStage(
             auto* res = u.IfElse(
                 active, "cast_text",
                 [&]() -> Val* {
-                  auto* callee = u.DeclareHelper(
-                      "TinylambCastScalarText", word_res_ty,
-                      {u.ptr, u.i32, u.i32, u.ptr},
-                      llvm::MemoryEffects::unknown(), {0}, {0, 3});
+                  const auto cast_mem = allocates_numeric
+                                            ? arena_alloc_errno_mem
+                                            : write_arg_read_other_mem;
+                  auto* callee = u.DeclareHelper("TinylambCastScalarText",
+                                                 word_res_ty,
+                                                 {u.ptr, u.i32, u.i32, u.ptr},
+                                                 cast_mem, {0}, {0, 3});
                   auto* call = u.b.CreateCall(
                       callee,
                       {arg.bits, u.I32(raw_literal(inst.lhs)),
@@ -6482,9 +6623,10 @@ void CodegenBuilder::EmitStage(
                              (inst.rhs << 8) |
                              (inst.predicate_result ? kPredicateCast : 0U)),
                        arena_val});
-                  if (!allocates_numeric)
-                    jit_detail::SetCallMemoryEffects(call,
-                                                     write_arg_read_other_mem);
+                  if (!allocates_numeric) {
+                    call->setMemoryEffects(write_arg_read_other_mem);
+                  }
+                  TagAlias(call, nullptr, all_out_md);
                   return call;
                 },
                 [&] { return word_res_const(0); });
@@ -6685,13 +6827,15 @@ void CodegenBuilder::EmitStage(
             auto* res3 = u.IfElse(
                 act3, "concat3",
                 [&]() -> Val* {
-                  auto* callee = u.DeclareHelper(
-                      "TinylambConcat3", ptr_res_ty,
-                      {u.ptr, u.i32, u.ptr, u.ptr, u.ptr},
-                      llvm::MemoryEffects::unknown(), {2, 3, 4}, {0});
-                  return u.b.CreateCall(callee,
-                                        {arena_val, u.I32(flags3), a.value.bits,
-                                         b.value.bits, c.value.bits});
+                  auto* callee =
+                      u.DeclareHelper("TinylambConcat3", ptr_res_ty,
+                                      {u.ptr, u.i32, u.ptr, u.ptr, u.ptr},
+                                      arena_alloc_mem, {2, 3, 4}, {0});
+                  auto* call = u.b.CreateCall(
+                      callee, {arena_val, u.I32(flags3), a.value.bits,
+                               b.value.bits, c.value.bits});
+                  TagAlias(call, nullptr, all_out_md);
+                  return call;
                 },
                 [&] { return ptr_res_const(3); });
             auto* code3 = u.b.CreateExtractValue(res3, 1);
@@ -6820,8 +6964,8 @@ void CodegenBuilder::EmitStage(
                         "TinylambTextResult", ptr_res_ty,
                         {u.ptr, u.i32, u.i32, u.ptr, u.ptr, u.i64, u.i64,
                          u.ptr},
-                        llvm::MemoryEffects::unknown(), {3, 4, 7}, {0});
-                    return u.b.CreateCall(
+                        arena_alloc_errno_mem, {3, 4, 7}, {0});
+                    auto* call = u.b.CreateCall(
                         callee,
                         {arena_val, u.I32(static_cast<uint32_t>(inst.builtin)),
                          u.I32(flags | third_flags), arg.value.bits,
@@ -6831,6 +6975,8 @@ void CodegenBuilder::EmitStage(
                              : u.I64(0),
                          third && !text_third ? third->value.bits : u.I64(0),
                          text_third ? third->value.bits : null_ptr});
+                    TagAlias(call, nullptr, all_out_md);
+                    return call;
                   },
                   [&] { return ptr_res_const(3); });
               auto* code = u.b.CreateExtractValue(res, 1);
@@ -7775,10 +7921,10 @@ void CodegenBuilder::EmitStage(
           auto* cont = u.BB(fn, "arena.done");
           CBr(u, dirty, rewind, cont);
           SetIP(u, rewind);
-          auto* callee =
-              u.DeclareHelper("TinylambFinishLane", u.void_ty, {u.ptr},
-                              llvm::MemoryEffects::unknown(), {}, {0});
-          u.b.CreateCall(callee, {arena_val});
+          auto* callee = u.DeclareHelper("TinylambFinishLane", u.void_ty,
+                                         {u.ptr}, arena_finish_mem, {}, {0});
+          auto* call = u.b.CreateCall(callee, {arena_val});
+          TagAlias(call, arena_scope_md, in_and_out_md);
           Br(u, cont);
           SetIP(u, cont);
         };
@@ -9014,11 +9160,10 @@ void CodegenBuilder::EmitStage(
     // blocks so K5b 3-limb register windows flush once per tile via
     // ExactF64Sum::TryAddWindow3 (zero TinylambExactAddBits in the hot loop).
     if (fused_sum_double) {
-      // EmitStage never accesses dst->wide_ in IR, so ExactF64Sum helpers only
-      // touch ArgMem (dst) and InaccessibleMem (Wide buffer + budget atomics).
-      const auto fused_exact_mem =
-          llvm::MemoryEffects::inaccessibleOrArgMemOnly(
-              llvm::ModRefInfo::ModRef);
+      // ExactF64Sum helpers write heap-backed wide buffers alongside dst
+      // (ArgMem) and budget atomics (InaccessibleMem), so keep Other=ModRef via
+      // arena_alloc_mem (matches EmitExactAdd's ga_exact_mem).
+      const auto fused_exact_mem = arena_alloc_mem;
       auto* exact_add_bits =
           u.DeclareHelper("TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
                           fused_exact_mem, {}, {0});
@@ -9571,20 +9716,16 @@ void CodegenBuilder::EmitStage(
       BB* ok = u.BB(fn, "stage.ok");
       CBr(u, end[0], overflow, ok, u.UnlikelyWeights());
       SetIP(u, ok);
-      if (fn == outer) {
-        BB* run_bb = u.BB(fn, "stage.tail.run");
-        BB* ret_bb = u.BB(fn, "stage.tail.ret");
-        CBr(u, u.Ult(full_end, count_arg), run_bb, ret_bb, u.UnlikelyWeights());
-        SetIP(u, run_bb);
-        auto* tc =
-            u.b.CreateCall(tail_fn, {outer->getArg(0), full_end, count_arg});
-        tc->setTailCallKind(llvm::CallInst::TCK_Tail);
-        Ret(u, tc);
-        SetIP(u, ret_bb);
-        Ret(u, count_arg);
-      } else {
-        Ret(u, full_end);
-      }
+      BB* run_bb = u.BB(fn, "stage.tail.run");
+      BB* ret_bb = u.BB(fn, "stage.tail.ret");
+      CBr(u, u.Ult(full_end, count_arg), run_bb, ret_bb, u.UnlikelyWeights());
+      SetIP(u, run_bb);
+      auto* tc =
+          u.b.CreateCall(tail_fn, {outer->getArg(0), full_end, count_arg});
+      tc->setTailCallKind(llvm::CallInst::TCK_Tail);
+      Ret(u, tc);
+      SetIP(u, ret_bb);
+      Ret(u, count_arg);
       return;
     }
     // Peeled <64-row remainder executed at most once per batch.
@@ -9702,8 +9843,7 @@ void CodegenBuilder::EmitStage(
   } else if (fused_sum_double) {
     // Tier D scalar diagnostic path: no explicit SIMD, direct TryAddBits.
     auto* exact_add_bits = u.DeclareHelper(
-        "TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
-        llvm::MemoryEffects::inaccessibleOrArgMemOnly(llvm::ModRefInfo::ModRef),
+        "TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64}, arena_alloc_mem,
         {}, {0});
     auto res = u.ForLoop(
         fn, u.I64(0), count_arg, u.I64(1), {u.I64(0)}, nullptr, "fused_d",
@@ -9773,6 +9913,38 @@ void CodegenBuilder::EmitStage(
   }
   SetIP(u, overflow);
   Ret(u, u.I64(UINT64_MAX));
+  if (in_scope_md != nullptr) {
+    std::unordered_map<const Val*, AliasTag> alias_bases;
+    const AliasTag in_tag{in_scope_md, in_noalias_md};
+    auto add_in = [&](const Val* p) {
+      if (p) alias_bases.emplace(p, in_tag);
+    };
+    add_in(selection_arg);
+    add_in(filter_literals);
+    for (const auto& c : filter_cols) {
+      add_in(c.data);
+      add_in(c.bitmap);
+    }
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      add_in(columns[i].codes);
+      add_in(columns[i].nulls);
+      add_in(columns[i].entries);
+    }
+    for (const auto& b : bindings) {
+      add_in(b.literals);
+      for (const auto& c : b.cols) {
+        add_in(c.data);
+        add_in(c.bitmap);
+      }
+      if (b.values)
+        alias_bases.emplace(b.values, AliasTag{b.val_scope, b.val_noalias});
+      if (b.nulls)
+        alias_bases.emplace(b.nulls, AliasTag{b.null_scope, b.null_noalias});
+    }
+    if (logical_rows_arg) alias_bases.emplace(logical_rows_arg, rows_alias);
+    if (fused_dst_arg) alias_bases.emplace(fused_dst_arg, fused_dst_alias);
+    TagUntaggedMemOps(fn, alias_bases, fused_dst_alias);
+  }
   if (simd_width >= 2U && !packed) jit_detail::DisableFnLoopVectorization(*fn);
   if (warm_fn != nullptr) {
     EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
@@ -10182,6 +10354,12 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
         {0, 2, 3, 4, 5, 7});
     outer->addFnAttr(llvm::Attribute::NoUnwind);
     outer->addFnAttr(llvm::Attribute::WillReturn);
+    outer->addParamAttr(1, llvm::Attribute::NoUndef);
+    outer->addParamAttr(6, llvm::Attribute::NoUndef);
+    outer->addParamAttr(8, llvm::Attribute::NoUndef);
+    // Callers may pass a std::array<uint8_t, N> in tests, so keep align = 1.
+    jit_detail::SetParamNonNullAlignDeref(outer, 4, /*align_bytes=*/1,
+                                          layout.record_bytes);
   }
   auto* it = outer->arg_begin();
   Val *gids = it++, *count = it++, *values = it++, *nulls = it++,
@@ -10201,6 +10379,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
         weighted_name, LFn::InternalLinkage, {4}, {0, 2, 3, 5, 7}, {},
         {0, 2, 3, 4, 5, 7});
     weighted_fn->addFnAttr(llvm::Attribute::NoInline);
+    weighted_fn->addFnAttr(llvm::Attribute::Cold);
     weighted_fn->addFnAttr(llvm::Attribute::NoUnwind);
     weighted_fn->addFnAttr(llvm::Attribute::WillReturn);
     BB* unit_bb = u.BB(outer, "ga.unit");
@@ -10229,29 +10408,16 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     }
     has_sum_double |= spec.kind == Agg::kSumDouble;
   }
-  InnerArgBuilder inner_args;
-  inner_args.Add(&gids, false, true, false, true);
-  inner_args.Add(&count);
-  inner_args.Add(&state_buf, true, false, false, true);
-  inner_args.Add(&mapping, false, true, false, true);
-  inner_args.Add(&offset);
-  inner_args.Add(&weights, false, true, false, true);
-  inner_args.Add(&flags_arg);
-  for (size_t a = 0; a < specs.size(); ++a) {
-    inner_args.Add(&col_vals[a], false, true, false, true);
-    inner_args.Add(&col_nulls[a], false, true, false, true);
-  }
   LFn* fn = outer;
-  if (inner_args.Size() <= kMaxInnerKernelArgs) {
-    const string inner_name = weighted_only ? string(fn_name) + "_inner_cold"
-                                            : string(fn_name) + "_inner";
-    fn = inner_args.EmitTrampoline(u, u.i64, inner_name);
-    if (!has_sum_double) {
-      // llvm.prefetch is inaccessiblemem_or_argmemonly.
-      jit_detail::SetFunctionMemoryEffects(
-          fn, llvm::MemoryEffects::inaccessibleOrArgMemOnly(
-                  llvm::ModRefInfo::ModRef));
-    }
+  if (!has_sum_double) {
+    // Reads column arrays via `values`/`nulls` (Other=Ref), updates `state_buf`
+    // (ArgMem=ModRef), and may issue llvm.prefetch (InaccessibleMem=ModRef).
+    jit_detail::SetFunctionMemoryEffects(
+        fn, jit_detail::HelperMemoryEffects(llvm::ModRefInfo::ModRef,
+                                            llvm::ModRefInfo::Ref,
+                                            llvm::ModRefInfo::ModRef));
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::NoFree);
   }
   BB *gen_entry = u.BB(fn, "gen.entry"), *done = u.BB(fn, "done");
   auto* packed = u.And(flags_arg, u.I64(1));
@@ -11188,6 +11354,26 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   }
   SetIP(u, done);
   Ret(u, count);
+  {
+    llvm::MDBuilder mdb(*u.ctx);
+    auto* domain = mdb.createAliasScopeDomain("tinylamb.group_agg");
+    auto* in_md =
+        llvm::MDNode::get(*u.ctx, {mdb.createAliasScope("in", domain)});
+    auto* state_md =
+        llvm::MDNode::get(*u.ctx, {mdb.createAliasScope("state", domain)});
+    std::unordered_map<const Val*, AliasTag> alias_bases;
+    const AliasTag in_tag{in_md, state_md};
+    const AliasTag state_tag{state_md, in_md};
+    for (const Val* p : {gids, values, nulls, mapping, weights}) {
+      if (p) alias_bases.emplace(p, in_tag);
+    }
+    for (size_t a = 0; a < specs.size(); ++a) {
+      if (col_vals[a]) alias_bases.emplace(col_vals[a], in_tag);
+      if (col_nulls[a]) alias_bases.emplace(col_nulls[a], in_tag);
+    }
+    alias_bases.emplace(state_buf, state_tag);
+    TagUntaggedMemOps(fn, alias_bases, state_tag);
+  }
   if (emitted_k5b) jit_detail::DisableFnLoopVectorization(*fn);
   if (weighted_fn != nullptr &&
       !EmitGroupAgg(specs, weighted_name, /*simd_width=*/0,
@@ -11348,6 +11534,7 @@ size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
   if (!impl_ || impl_->fn == nullptr || count == 0) {
     return count;
   }
+  if (state_buf == nullptr) return 0;
   // A cached kernel can run on a different worker than the compiler.
   // Reject before the first commit so scalar replay starts at row zero.
   if (impl_->uses_two_sum && !ExactF64Sum::CanUseTwoSum()) return 0;

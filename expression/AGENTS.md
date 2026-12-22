@@ -69,8 +69,10 @@ after clearing null-supplying columns via `Column::Projected`.
     Tier A is met). `CompilerPool` reuses `TargetMachine` / `PassBuilder` /
     analysis managers across compiles (and stateless `ModulePassManager` for
     Tier A/D; fresh `O2` `MPM` per Tier B compile because
-    `ModuleInlinerWrapperPass` is single-use). **Tier A** (`always-inline` +
-    lean `PassBuilder` pipeline, no `LoopVectorize`/`SLPVectorize`) is used
+    `ModuleInlinerWrapperPass` is single-use) and pools up to 4 idle
+    `LLVMContext`s (each retired after 64 compiles, M12; uncharged). **Tier A**
+    (lean `PassBuilder` pipeline without `always-inline`, `LoopVectorize`, or
+    `SLPVectorize`) is used
     only for explicit-SIMD (`want_simd`) stages (and transitional single-row /
     `JitGroupAggKernel` kernels); **Tier B** (target-aware `O2`,
     `CodeGenOptLevel::Default`) handles scalar/auto-vectorized stages;
