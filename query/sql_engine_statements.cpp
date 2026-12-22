@@ -5536,6 +5536,7 @@ ExecOr SqlEngine::ExecuteExplain(
     };
     const Str text = out.str();
     std::ostringstream js;
+    js << std::setprecision(std::numeric_limits<double>::digits10);
     js << "{\"format\":\"json\",\"planning_ms\":" << to_ms(total_prep - eager);
     if (explain.analyze) {
       js << ",\"execution_ms\":" << to_ms((exec_end - plan_end) + eager)
