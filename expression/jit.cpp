@@ -4810,7 +4810,8 @@ void CodegenBuilder::EmitStage(
   };
   struct DerivedBinding {
     Val* w0{};  // kLikeDesc: len; kInSetDesc: set ptr; kSliceHeader8: slot ptr
-    Val* w1{};  // kLikeDesc / kInSetDesc: deferred err_tag; kDivMagicI64: flags
+    Val* w1{};  // kLikeDesc / kInSetDesc: deferred err_tag;
+                // kDivMagicI64: flags; kSliceHeader8: literals base ptr
     Val* in_view{};  // kInSetDesc: prologue-populated CompiledInPhysicalView
     // Unpacked prologue invariants for kDivMagicI64 (E4).
     Val *shift{}, *is_zero{}, *is_err_replay{}, *is_add{}, *is_sub{},

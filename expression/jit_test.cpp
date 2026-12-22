@@ -4401,7 +4401,32 @@ struct IrDumpCapture {
       if (suffix == ".ll" && name.ends_with(".pre.ll")) continue;
       paths.push_back(entry.path());
     }
-    std::ranges::sort(paths);
+    // Sort numerically by the `<seq>` stem between `tag_prefix` and `suffix`
+    // so callers indexing in compile order stay stable across 10^k boundaries
+    // (e.g. `-9` before `-10` under `--gtest_shuffle`).
+    auto parse_seq = [&](const std::string& name, uint64_t* out_seq) {
+      const auto mid = std::string_view(name).substr(
+          tag_prefix.size(), name.size() - tag_prefix.size() - suffix.size());
+      if (mid.empty()) return false;
+      uint64_t v = 0;
+      for (char c : mid) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10U + static_cast<uint64_t>(c - '0');
+      }
+      *out_seq = v;
+      return true;
+    };
+    std::ranges::sort(paths, [&](const std::filesystem::path& a,
+                                 const std::filesystem::path& b) {
+      const auto na = a.filename().string();
+      const auto nb = b.filename().string();
+      uint64_t sa = 0, sb = 0;
+      const bool ha = parse_seq(na, &sa);
+      const bool hb = parse_seq(nb, &sb);
+      if (ha && hb && sa != sb) return sa < sb;
+      if (ha != hb) return ha;
+      return na < nb;
+    });
     std::vector<std::string> out;
     out.reserve(paths.size());
     for (const auto& p : paths) {
