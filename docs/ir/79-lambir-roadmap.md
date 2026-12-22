@@ -1,6 +1,6 @@
 # 79. LambIR 実装ロードマップ
 
-**現在地は統合 Wave A（Step 0）完了（`56b4afab`）・Wave B（Step 1: IR/型基盤 `U3`＋統計 v8/CE）進行中。** 2026-12-21 の Wave A 静穏時ペア A/B と LLVM 23.1.6 IR 実測（§2.1）を受け、[77](77-optimization-rules.md) を 48 規則から 86 原子規則へ改訂し、W2.2 の残余 152 組込み関数の個別移植を一時停止して Step 0–2（IR 品質・脱 postorder・融合/明示 SIMD）を前倒しした（§3.1）。Wave A で検出された 3 件の実性能課題（OR 包絡押し下げの走査フィルタ退行、TPC-DS `q4`/`q11`/`q74` 温間 `plan_ms`、式 JIT ベンチの `warm_filter_ms` 増加）は後続で原因修正中。なお `koguma` はオフラインかつ DuckDB 未導入のため、W0.4 の無負荷 DuckDB 12 スイート比較は引き続き別ホスト残課題（§5）として未完のまま分離する。
+**現在地は統合 Wave F / F.2 完了（`59ca58dc`、`539194fc0` から 460 コミット）。** Wave F ゲート（§2.2）で LLVM 有効非 scale CTest **7,484/7,485 成功（1 スキップ・0 失敗・0 タイムアウト）**、LLVM 無効 **10/10**、`ce_bench` **42/42 一致**、全 6 レーン差分 0、TPC-DS `total@1T` **1,929.4 ms**・`plan@1T/8T` **1,013.5 / 1,097.5 ms** の新記録を達成した（Phase 3 ファザーは `59ca58dc` 上で継続中）。2026-12-21 の Wave A 静穏時ペア A/B と LLVM 23.1.6 IR 実測（§2.1）を受け、[77](77-optimization-rules.md) を 48 規則から 86 原子規則へ改訂し、W2.2 の残余 152 組込み関数の個別移植を一時停止して Step 0–2（IR 品質・脱 postorder・融合/明示 SIMD）を前倒しした（§3.1）。なお `BytecodeProgram`（VM）は意図的に維持する（LOC はハード上限ではない）。また `koguma` はオフラインかつ DuckDB 未導入のため、W0.4 の無負荷 DuckDB 12 スイート比較は引き続き別ホスト残課題（§5）として未完のまま分離する。
 
 実装順と進捗はこの文書で管理する。[73](73-execution-contract.md) は現行の実行契約、[74](74-lambir.md) は全体設計と P 番号別の受入条件、[75](75-distributed.md) は分散設計、[76](76-lambir-proposal.md) は単機 OOC・HTAP の提案記録。[77](77-optimization-rules.md) に適用条件、[78](78-verification.md) に検証方法を置く。旧四段階の順序は以下の六つの Wave に置き換える。
 
@@ -101,6 +101,38 @@
 2. **TPC-DS `q4` / `q11` / `q74` の温間 `plan_ms` 退行（および `q18`）**: `year_total` `UNION ALL` CTE を持つ 3 問が 2〜4 回目でサブミリ秒のキャッシュ計画に当たらなくなり、1T で `q4` `0.8 → 127.2 ms`（`159x`）、`q11` `0.5 → 26.0 ms`（`52x`）、`q74` `0.5 → 27.1 ms`（`54x`）、8T でも `129.1` / `27.0` / `28.2 ms` へ増加した（8T `exec_ms` は 3 問とも改善）。`q18` も `483.9 → 644.2 ms`（`+160.3 ms`、`q72` の `303.5 → 144.7 ms` とほぼ相殺）。`q4`/`q11`/`q74` を除く `plan_ms` 合計は 1T `1969.8 → 1958.7 ms`（`0.994x`）、8T `2003.1 → 1985.5 ms`（`0.991x`）。
 3. **`tinylamb_expression_jit_benchmark` の `warm_filter_ms` 増加**（CPU 0 固定、3 回交互実行の中央値）: `compile_ms` は 100k `23.87 → 13.85 ms`（`-42.0%`）・1M `23.84 → 13.78 ms`（`-42.2%`）へ短縮した一方、`warm_filter_ms` は 100k `0.2733 → 0.3044 ms`（`+11.4%`）・1M `2.7706 → 3.0313 ms`（`+9.4%`）増加した。後続の IR 切り分けにより主因は `O3 → O2` ではなく、`M2` の 10 引数 `tinylamb_scalar_stage_inner` に付けた `noinline`（4 引数がスタック渡しとなりフラットループで毎行のスタックリロードが増加）と判明し、`InnerArgBuilder::EmitTrampoline` の `NoInline` を `AlwaysInline` へ置き換え（Tier A 先頭に `always-inline` 追加、インライン化で `noalias` 引数を `!noalias` メタデータへ降格）して対処した。
 
+### 2.2 Wave F / F.2 実測記録（2026-12-22、`59ca58dc`）
+
+`opt/unified-v3` HEAD **`59ca58dc`**（`539194fc0` から 460 コミット、Wave E `d0c9c332` から 34 コミット、非 `c2y-extensions` 警告 8 件）のゲート結果。`59ca58dc` での 5 種 Phase 3 ファザー（`rule_fuzzer`, `sql_oracle`, `expr_oracle`, `griffin`, 30 分 `ooc_fuzz.py`）は別途完了後に追記する（`c76f94bf` 時点の短時間 4 種は 4/4 rc=0・検出 0）。
+
+#### 正しさ・ゲート・パリティ
+
+- **ビルド・テスト**: `clang-23` / LLVM 23.1.6 / `ccache` / `ld.bfd`（146 秒、8/8 バイナリをアーカイブ）。非 scale CTest（`-LE scale -j32`, 357.73 秒）**7,484 件成功、1 件スキップ（`RepeatSeedForNondeterministicBugs`）、0 件失敗、0 件タイムアウト / 7,485**。Tier A/D 成功（`138+8+32` / `+308`）。
+- **LLVM 無効ビルド（`build-nollvm/`）**: **10/10 rc=0**（`NOLLVM_HAS_LLVM_COUNT=0`、`libLLVM` 非リンク）。内訳: `jit_test` 51、`stage_opt` 19、`tile_builtin` 6、`exact_sum` 8、`differential` 30、`bytecode` 69、`high_ir` 307、`p3a` 115、`p3b` 209、`data_chunk` 83。
+- **`ce_bench`（`--rows 4000` vs Wave E）**: **42/42 不変、差分 0**（root q-error geo `1.34 → 1.34` (`1.000x`)、nodes `1.36 → 1.36` (`1.000x`)）。
+- **静穏時 4 比較（`base` / `wave-d` / `wave-e` / `cand`、`loadavg 9.62 → 4.56`、全 4 バイナリ・6 レーン差分 0）**:
+  - `bench_gate --threshold-pct 10`（12/12 集計）: **`vs_base` PASS**（`geo=0.9918x`, `med=1.0185x`）、**`vs_wave_d` PASS**（`geo=0.9872x`, `med=0.9957x`）、**`vs_wave_e` PASS**（`geo=1.0077x`, `med=1.0057x`）。`bench_gate_all`（228 指標）vs Wave E: `geo=0.9898x`, `med=1.0000x`。
+  - **`tpcds_total@1T / 8T`**: **`1,929.4 / 1,931.3 ms`**（base 比 `0.6260x / 0.6570x`、Wave D 比 `0.9673x / 0.9938x`、Wave E 比 `0.9204x / 0.9238x` — **`@1T` 新記録**）。
+  - **`tpcds_plan@1T / 8T`**: **`1,013.5 / 1,097.5 ms`**（base 比 `0.4929x / 0.5270x`、Wave D 比 `0.9447x / 0.9989x`、Wave E 比 `0.8626x / 0.8671x` — **新記録**）。
+  - **`tpcds_exec@1T / 8T`**: **`915.9 / 834.1 ms`**（base 比 `0.8930x / 0.9742x`、`geo=0.9027x / 0.9459x`、`@1T` 63/94 勝）。`tpcds` RSS **`428.9 / 481.5 MiB`**（Wave D 比 `-41.3 / -50.9 MiB`）。
+  - **`sql_session@1T / 8T`**: **`184.56 / 39.46 ms`**（Wave D 比 `0.8596x / 0.8944x`、Wave E 比 `0.9947x / 1.0101x`）。`ooc_spill`: `32M/8M` `4,291.6 ms`（`374.6 MB`）/ `64M/8M` `4,266.8 ms`（`368.2 MB`）、RSS `204.3 / 207.3 MiB`。`jit_bench`（CPU 0）: `100k` `0.1338 / 12.55 ms`、`1M` `1.5000 / 12.98 ms`。`probe_s10 q7_tpch`: `4.30 / 2.51 ms`。`Q6`: `1.168 / 0.356 ms`。
+  - **K8 `CompactState` 退行回復（`c76f94bf` → `59ca58dc`）**: `q2@1T` `94.1 → 25.7 ms`（`@8T` `25.3 ms`）、`q43` `3.0 → 1.0 / 1.1 → 0.7 ms`、`q12` `1.4 / 1.2`、`q20` `1.4 / 1.2`、`q98` `1.5 / 1.3`、`q86` `8.4 → 6.9 / 4.9 → 4.1`、`q70` `11.5 → 9.1 / 4.8`、`q83` `4.8 → 4.0 / 5.1 → 4.2`。
+
+#### Wave F / F.2 着地項目
+
+| 項目 | コミット | 概要・既知の制限 |
+|---|---|---|
+| `R4a` 単一 `kReduce` | `71423d8f`, `ba1d1253` | `OocSingletonReduceSink` で `upper_bound <= 1` のグループ化・ハッシュを省略（EOF まで排出・`input_rows=` 出力） |
+| `R8a` / `R8b` | `1ed89e4f`, `aeffc829` | 互換ソート・境界共有（Window）、整列済み `DISTINCT ON` 葉の grant 課金 Top1 ハッシュ縮約 |
+| `C3–C5` PAX 接続 | `3087763d` | `pipeline_ops.cpp` に接続（`AllVisible` のみ、`kAlp` 整数和代用なし、`kFsst` は空文字判定のみ） |
+| 拡張 RF/RPT | `07c0d7d3`, `98a45ab2`, `ec16b20c` | `est_ndv` Bloom サイズ決定＋`kDouble`/`kBytes`/`kTimestamp`/`kDatetime`/`kInterval`/`kTime` 対応（`kNumeric` 除外、`allow_extended_key_types = true`） |
+| `EagerAggOverJoin` `SUM`/`AVG` | `7ee2c674`–`6df066e1` | `UINT64` 符号なし和、`Int128` 内部和、`ExactF64Sum::TryAddScaled` / `MergeScaled`、`PartialAggMode`（`CloneAggregate` は `f81323a3` で修正） |
+| `VECTOR_SEARCH` 葉化 | `e47ad856`, `93ae7750`, `5328b46b` | `LIMIT 0` 保持＋汎用派生スキャン葉化（厳密 `ORDER BY COSINE_DISTANCE LIMIT k` を HNSW ANN へ自動置換しない） |
+| `L12` `PartitionWiseStageChain` | `15a41ba5`, `f3e5b528` | IR・実行器・`R10` 解放・偏りフォールバックを実装（`PipelinePartitionChain` lowering 接続フックは未完） |
+| `K8` `SurrogateDimId` | `1ec0eba3`–`15af0035`, `c76f94bf`, `59ca58dc` | 直接バッチ ID 副経路。`WillTryCompactMode()` で非 compact 集約のみに制限（`CompactState` 直接接続は将来課題） |
+| `K11` `PhysicalGroupJoinFuse` | `f2b7548e`, `9b16a2bd` | `plan/` 無変更・`K8` ID 副経路再利用。外部結合の複数 `NULL` ビルドキーおよび `DOUBLE` キーは fail-closed |
+| `tpcds_plan` 改善 | `ca5977c1`–`37fcb043`, `e916da7e` | 別名解決、`group_rows` 再利用、`TopN NULLS` 正規化、混合方向接頭辞保持、`DeriveLogicalProperties` 高速化 |
+
 ## 3. 六つの Wave
 
 次表は規則の主な導入先と検証の対応を示す。規則の接頭辞 L はループなどの規則を表し、実行時の再計画レベル L0・L1a とは区別する。複数の Wave にまたがる条件は、最初に利用する変更で検証する。
@@ -126,7 +158,8 @@
 | **Wave B / Step 1**（IR/型基盤＋Stats v8/CE） | W1.1–1.2、W2.1、W4.1 | `U3`, `E8`（`kImm`/`kFrameSlot(eq_group)`）, `C8`（`kDerivedFrame`: `kLikeDesc`/`kInSetDesc`/`kSliceHeader8`）, `M5`（Tier A/B/D）, `G1–G6`, 明示マスク SSA（`kMask`/`extra_operands`）, 最小 `StageProgram`（`kErrorBarrier`）, `R1`/`R4a`（最小接続） | `NeedsPostorder`/`kInProbe`/`third_operands`、旧 `kLiteral`・毎バッチ `BindLike`/`BindIn`、`PlainStringComparable`/`LooksLikeTimestampText`、`TinylambNumericLeaf` 毎行確保、`TLSTATS v7` | 進行中（B.3/B.2c 完了待ち） |
 | **Wave C / Step 2**（垂直融合・明示 SIMD＋RBO/CBO 分離） | W2.1、W4.1、W4.3 | `E1, E2a–b, E3, E4, E6, L1–L4, L5a–b, L6, L9, L10, L13, K5a–b, M1, M3` | 旧 `JitBranchlessProgram`、`FilterOp::TrySelectProject` 1 ペア特例、`StageResult` 二重コピー、`uint8_t` NULL 再パック | 完了（`31199e87`） |
 | **Wave D / Step 3**（結合/集約/文字列＋単一 Memo/非相関化） | W2.2–2.3、W3.1–3.3 | `R11, R6a–b, K1a–b, K2–K3, K7–K11, L11, L7`(AMAC), `S1–S5, E5, E7a–b, E9–E13, M4`(タイル ABI) | 単一行 `JitProbe` 呼出（廃止済）、`JitGroupAggSlot`（`K4` `ef62c5bc` で廃止済）、`BytecodeProgram`（W2.3 進行中） | 完了（`5666c2d3`、最終ゲート 5/5 clean） |
-| **Wave E / Step 4**（圧縮/OOC/並列/共有＋Memo 刷新/DPhyp） | W1.3、W4.2、W5.1–5.3 | `E.1`: Memo/Search/DPhyp/CD-C/PSP/`stats_epoch`/RPT+/`K6`/`L8b`/`R7c`; `E.2`: `C1–C7, L14`(`PlanCodecStage`), `R2`, `R3`(拡張), `R7c`(scan fence), `R7d`, `R8d`, `R10`, `R12`, `SearchIndex` CBO, `limit_count` `optional<size_t>`, `MJ/HJ` 対称コスト, `EmitGroupAgg` prefetch, `kCallTile` 実行 | `RunPackedSelection` RLE 行ループ（均等 subrun 評価化）、`search_rows_` 一括物質化、`TINYLAMB_GROUPED_ROUTE`、`BytecodeColumnView`/`TryEvaluateColumnarBatch`（`-1,456` LOC） | 完了（`974ff207`、残 `K4`・`W2.3` 撤去・最終ゲート） |
+| **Wave E / Step 4**（圧縮/OOC/並列/共有＋Memo 刷新/DPhyp） | W1.3、W4.2、W5.1–5.3 | `E.1`: Memo/Search/DPhyp/CD-C/PSP/`stats_epoch`/RPT+/`K6`/`L8b`/`R7c`; `E.2`: `C1–C7, L14`(`PlanCodecStage`), `R2`, `R3`(拡張), `R7c`(scan fence), `R7d`, `R8d`, `R10`, `R12`, `SearchIndex` CBO, `limit_count` `optional<size_t>`, `MJ/HJ` 対称コスト, `EmitGroupAgg` prefetch, `kCallTile` 実行 | `RunPackedSelection` RLE 行ループ（均等 subrun 評価化）、`search_rows_` 一括物質化、`TINYLAMB_GROUPED_ROUTE`、`BytecodeColumnView`/`TryEvaluateColumnarBatch`（`-1,456` LOC） | 完了（`974ff207`、最終ゲート `d0c9c332`） |
+| **Wave F / F.2**（残余結合・集約・PAX・拡張 RF/RPT・`tpcds_plan`） | W1.3、W3、W4.2 | `R4a`, `R8a`, `R8b`, `C3–C5`（`pipeline_ops.cpp`）, 拡張 RF/RPT（`kDouble`/`kBytes`/`kTimestamp`/`kDatetime`/`kInterval`/`kTime`）, `EagerAggOverJoin` `SUM`/`AVG`, `VECTOR_SEARCH` 葉化, `L12`（lowering フック未完）, `K8`（非 compact 限定）, `K11`（`plan/` 無変更）, `tpcds_plan` 改善 | 未使用 `MaybeBuildSurrogateDimTable`（compact 集約時）、`OocTransferFilterBuildSink` バイト数→`est_ndv` 誤渡、`LIMIT 0` 欠落 | 完了（`59ca58dc`、7,484/1/0、LLVM-OFF 10/10） |
 
 **再編に伴う確定仕様（A3・A4・A6・A7）**:
 
@@ -219,7 +252,7 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 | W2.2 | W2.1。短絡、相関呼出し、SAFE、可変長、時刻・期間、数値型、複合型を移行。全組込みを棚卸しし、安全なものからインライン化 | 非選択行を評価せず最初のエラーが一致。未インラインの関数は同じ命令から共通 ABI を呼ぶ。ベンチ外も差分試験し、重複 JIT と型判定を削除 |
 | W2.3 | W2.2。全呼出元、非 LLVM ビルド、短命クエリ、キャッシュ再利用を確認 | AST オラクルとの全式差分と通常実行の非退行が揃ってから BytecodeProgram、VM、専用キャッシュとビルド参照を撤去。AST は維持 |
 
-> **W2.2 個別移植の一時停止と W2.3 進捗（2026-12-21、A3・`974ff207`）**: [78](78-verification.md) の全 286 ID（`kUnknown` 除く）のうち、`kCallBuiltin` 127 ID（325 シグネチャ）＋専用命令 7 ID は移行済み。残り **152 ID** は汎用タイル ABI（`TileBuiltinRegistry` 279/279 非制御 ID）へ `LambProjectionStage::tile_calls`（`cd3c1eb9`）および `ProjectOp` の `TinylambCallBuiltinTileWithSpec` 実行（`974ff207`）として接続済み。`dcd23751` で 0 呼出元の `BytecodeColumnView` / `BytecodeColumnSink` / `TryEvaluateColumnarBatch` / `EvaluateRow` / `HasSubstr` を撤去（**-1,456 LOC**）。W2.3 完全撤去の残ブロッカーは `expression/` 外の VM 呼出元（`executor/detail/batch_expression.*`、`pipeline_ops.cpp`、`benchmark/expression_jit_benchmark.cpp`、`expression/expression_fuzzer.cpp`）および分離待ち 6 ユーティリティ（`ScalarExpressionCacheKey`・`FreezeScalarBindings`・`AuditIsErrorFreePredicateForOrdering`・`BytecodeOptToggleBits`・`BytecodeEnabled`・`SetBytecodeDisabledForProcess`）。`Q9=C` 生産 C++ LOC（`common..tools` + `main.cpp`、テスト/ファザ/ベンチ/testdata 除外）は `974ff207` 時点で **572 ファイル・381,017 物理行 / 363,715 非空行**（基準 `539194fc0`: 561 ファイル・328,832 / 313,084）。
+> **W2.2 個別移植の一時停止と W2.3 方針（2026-12-22 追記: `BytecodeProgram` は意図的に維持）**: [78](78-verification.md) の全 286 ID（`kUnknown` 除く）のうち、`kCallBuiltin` 127 ID（325 シグネチャ）＋専用命令 7 ID は移行済み。残り **152 ID** は汎用タイル ABI（`TileBuiltinRegistry` 279/279 非制御 ID）へ `LambProjectionStage::tile_calls`（`cd3c1eb9`）および `ProjectOp` の `TinylambCallBuiltinTileWithSpec` 実行（`974ff207`）として接続済み。`dcd23751` で 0 呼出元の `BytecodeColumnView` / `BytecodeColumnSink` / `TryEvaluateColumnarBatch` / `EvaluateRow` / `HasSubstr` を撤去（**-1,456 LOC**）。全体の LOC はハード上限ではないため、`BytecodeProgram`（VM）および 6 ユーティリティ（`ScalarExpressionCacheKey`・`FreezeScalarBindings`・`AuditIsErrorFreePredicateForOrdering`・`BytecodeOptToggleBits`・`BytecodeEnabled`・`SetBytecodeDisabledForProcess`）は当面意図的に維持する（残 VM 呼出元: `executor/detail/batch_expression.*`、`pipeline_ops.cpp`、`benchmark/expression_jit_benchmark.cpp`、`expression/expression_fuzzer.cpp`）。`Q9=C` 生産 C++ LOC（`common..tools` + `main.cpp`、テスト/ファザ/ベンチ/testdata 除外）は `974ff207` 時点で **572 ファイル・381,017 物理行 / 363,715 非空行**（基準 `539194fc0`: 561 ファイル・328,832 / 313,084）。
 
 **W2.1 の制御情報**。通常評価と LLVM で `InstMeta` の短絡条件・回復範囲を共有。EXPLAIN は値と制御の依存を含む Static / Query / Row の件数とメタデータ量を表示する。Block / SubRegion / Tile の識別、異なるマスク間の共有と一般の不変式の移動は未完。
 

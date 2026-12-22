@@ -45,7 +45,7 @@
   6. **ステージ内演算の第一級化と編集**: `scan.col`（`CodecDesc`＋`visibility`）、`decode`、`gather`、`rf.apply`、`rf.insert`、`hash(HashSpec)`、`key.pack`、`ht.probe`、`ht.upsert_hit`、`agg.update`、`topn.fence`、`topn.offer`、`swc.scatter`、`call_builtin`（タイル ABI と単一行 ABI）を命令に含める。`LambEditor` は挿入・削除・置換・全利用先置換（RAUW: `ReplaceAllUsesWith`）・再採番・スキーマ縮小で利用リストと出力を同期更新する。
 - `outputs[]` で順序・型・NULL・観測点を指定する。同じ入力・リテラルの複数利用と入力ゼロの式を許し、行数は行ドメインから得る。検証器は定義の先行と支配、型、補助範囲、フレームの束縛、状態の効果順、マスク包含を確認する。
 - 各値は **active mask** 内だけ定義される。親マスクに可視行、選択、末尾の有効長を反映する。AND の右辺は左が TRUE または NULL、OR は FALSE または NULL、CASE の選択腕は TRUE、COALESCE の次項は未決の NULL、IFERROR の回復腕は捕捉可能な失敗だけで評価する。合流には各腕の定義域を使う。無効レーンからの読出し、例外、呼出し、状態更新、公開を禁止する。
-- 厳密評価では元の行と式の順で最初に観測するエラーを残す。投機が証明できなければ順次評価する。未対応の組込みは同一の `ScalarFunctionId` を列ビューとマスクで呼ぶ（汎用タイル ABI `call_builtin`）。純粋性、照合、NULL、境界値、エラーの AST 一致を確認した関数からインライン化する。VM の撤去は LLVM 無効構成、短い問合せ、残余関数を含め代替を確認して行う。
+- 厳密評価では元の行と式の順で最初に観測するエラーを残す。投機が証明できなければ順次評価する。未対応の組込みは同一の `ScalarFunctionId` を列ビューとマスクで呼ぶ（汎用タイル ABI `call_builtin`）。純粋性、照合、NULL、境界値、エラーの AST 一致を確認した関数からインライン化する。`BytecodeProgram`（VM）は意図的に維持する（全体の LOC はハード上限ではない）。完全撤去を行う場合は LLVM 無効構成、短い問合せ、残余関数を含め代替を確認して行う。
 
 Tier L の領域はタイル、ガード、マスク分岐、一時バッファ、ベクトル本体と末尾、先読みを表す。葉の `KernelRegion` は SSA 範囲、ドメイン、反復方式（単発、辞書、密、マスク付き、疎な行列挙、重み付き run、先行 probe、1:N 展開）、処理特性（SIMD、ランダムアクセス、外部処理・展開）、エラー確定点を持つ。ここで新しい SQL 式や任意の制御フローを定義しない。
 
@@ -117,15 +117,15 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `R1` | 維持 | `DemandTypedDce` | P1 | G3 の需要集合和から混合 Map、集約、結合、走査の不要列・不要集約・恒等写像を削り、物理スロットを再束縛する。 | HAVING、残余、Mark、照合、エラーの暗黙需要を保持する。`COUNT(*)` はゼロ列でも可視行数を維持する。 |
 | `R2` | 維持 | `ConstAndEquivColElide` | P1 | G1・G2 で定数列・同値キーを搬送・HT・退避対象から外し、利用先で再構築する。 | 比較で等しくても元の文字列（`und:ci` の大小差）や `±0.0` が観測される場合は置換しない。NULL 補完域をまたがない。 |
 | `R3` | 維持 | `LatticeFilterSimplify` | P1 | G2（`INT64`/`DATE`/`DOUBLE`/`Decimal`/NULL/文字長）で走査・写像・集約キーを通る制約を簡約し、恒真フィルタを削除、通過不能なら空にする。同一 AND 内も先行項から左→右へ簡約する。 | 述語自身を仮定した循環証明を禁じる。NULL、`NaN`、空入力の全体集約（1 行）と先行エラーを保存する。 |
-| `R4a` | 分割 | `EmptyAndSingletonFold` | P1 | G3 の確定上限 `upper_bound == 0` で空枝を畳み、`≤ 1` の Order・TopN・Distinct の省略および GroupAgg のグループ化・ハッシュ省略を行う。 | `upper_bound == 0` では、非グループ全体集約と空グループ集合 `()` を含む `GROUPING SETS`（`ROLLUP`/`CUBE`）は 1 行を返すため空へ畳まない。`LEFT`/`RIGHT`/`FULL` の空側は保存側の NULL 補完を維持し、`ANTI` の右空は左入力をそのまま保持する。`upper_bound ≤ 1` では、Order・TopN は `OFFSET == 0`（TopN はさらに `LIMIT > 0` かつ `WITH TIES` なし）を要求し、GroupAgg は集約評価・最終化（`COUNT(NULL) = 0`、`HAVING`、空入力の全体集約等）を保持してグループ化・ハッシュのみ省く。エラーを持ち得る入力の消費省略は G4 で禁止し、推定行数は使わない。 |
+| `R4a` | 分割 | `EmptyAndSingletonFold` | P1 | G3 の確定上限 `upper_bound == 0` で空枝を畳み、`≤ 1` の Order・TopN・Distinct の省略および GroupAgg のグループ化・ハッシュ省略を行う（Wave F `71423d8f` / `ba1d1253`: `OocSingletonReduceSink` で単一 `kReduce` 接続済み、`EXPLAIN` は `input_rows=` 出力）。 | `upper_bound == 0` では、非グループ全体集約と空グループ集合 `()` を含む `GROUPING SETS`（`ROLLUP`/`CUBE`）は 1 行を返すため空へ畳まない。`LEFT`/`RIGHT`/`FULL` の空側は保存側の NULL 補完を維持し、`ANTI` の右空は左入力をそのまま保持する。`upper_bound ≤ 1` では、Order・TopN は `OFFSET == 0`（TopN はさらに `LIMIT > 0` かつ `WITH TIES` なし）を要求し、GroupAgg は集約評価・最終化（`COUNT(NULL) = 0`、`HAVING`、空入力の全体集約等）を保持してグループ化・ハッシュのみ省く。エラーを持ち得る入力の消費省略は G4 で禁止し、推定行数は使わない。 |
 | `R6a` | 分割 | `SetDemandToSemi` | P1 | 下流が `Set` 需要で右側生存値が不要（または左キーで一意決定）なら `Inner → Semi` に縮約する。 | `DISTINCT` でも右側生存値が異なり得る場合は不可。残余後の全生存値が決まり復元可能な場合に限り、残余述語のエラーを保存する。 |
 | `R6b` | 分割 | `DomainCardinalityNarrow` | P1 | ① ビルド一意（PK または `Finalize` 時 `Guard`）なら結合を `Subset(1:0..1)` へ降格する。② 片側列のみ生存なら一致件数を `Weighted` で後続集約へ運ぶ。 | 重み積と集約の溢れ、外部結合の補完行を検査する。`ExactF64Sum` では `x * w` を `double` で先に丸めず厳密に加算する。 |
-| `R7a` | 分割 | `JoinRuntimeFilterPlan` | P1 | 結合 RF・RPT・退避時 Split-Block Bloom の `rf.build`/`merge`/`apply` を単一計画化する（`Inner`/`Semi`/方向付き `Anti`）。 | 偽陰性ゼロ。未完区画・飽和時は公開を停止する。通常 `Anti` の NULL 行を誤棄却しない。 |
+| `R7a` | 分割 | `JoinRuntimeFilterPlan` | P1 | 結合 RF・RPT・退避時 Split-Block Bloom の `rf.build`/`merge`/`apply` を単一計画化する（`Inner`/`Semi`/方向付き `Anti`）。Wave F（`07c0d7d3`, `98a45ab2`, `ec16b20c`）で `TableStatistics` の `est_ndv` による Bloom サイズ決定および拡張型（`kDouble`, `kBytes`, `kTimestamp`, `kDatetime`, `kInterval`, `kTime`; `kNumeric` 除外）の走査・シンク対応を有効化済み（`allow_extended_key_types = true`）。 | 偽陰性ゼロ。未完区画・飽和時は公開を停止する。通常 `Anti` の NULL 行を誤棄却しない。`kDouble` は Bloom のみ（`-0.0 → +0.0`、`NaN` 通過、`MinMax` なし）。 |
 | `R7b` | 分割 | `LimitAndRankPushdown` | P1 | `LIMIT + OFFSET`（DAG 全読者の最大値）を Sort・`UNION ALL`・Window 順位へ伝播する。`EXPLAIN` は `R7b=` を出力する（`dba9aa16`）。 | `WITH TIES`・同順位の欠落・エラー隠蔽を禁じる。共有 CTE は全読者が確定した場合のみ。加算の飽和時は適用しない。 |
 | `R7c` | 分割 | `TopNFencePushdown` | P1 | TopN の暫定 K 番目閾値を動的 `rf.apply` としてスキャン・ZoneMap・射影へ送る。 | 照合・`NULLS FIRST/LAST`・同順位を保存する（`WITH TIES` は**棄却条件**を厳密不等号とし、保持条件は非厳密 — 例: `ASC` なら `<= fence` を保持し `> fence` のみ棄却）。先行エラーを隠し得る列には適用しない。 |
 | `R7d` | 分割 | `GroupByLimitStop` | P1 | `ORDER BY`・HAVING のない `GROUP BY ... LIMIT K` で K 群到達後に新規キー受付を停止する。 | 既存 K 群の更新は最後まで継続する。破棄群の集約エラー（`SUM` 溢れ等）が観測され得る場合は不可。`DOUBLE` の有限入力だけでは和の安全を証明できない。 |
-| `R8a` | 分割 | `WindowSortAndBoundShare` | P1 | 複数 Window 間で互換なソートとパーティション境界計算を共有する。 | フレーム（`ROWS`/`RANGE`/`GROUPS`）、`EXCLUDE`、同順位、照合、NULL 順を保存する。 |
-| `R8b` | 分割 | `DistinctOnToTop1` | P1 | `DISTINCT ON` を群ごとの Top1 選択・共有へ変換する。 | 初出・順序キー・NULL・同順位・非キー列の対応と、後続行の評価エラー契約を保存する。 |
+| `R8a` | 分割 | `WindowSortAndBoundShare` | P1 | 複数 Window 間で互換なソートとパーティション境界計算を共有する（Wave F `1ed89e4f` で `ooc_window_sink.cpp` に正規化・接頭辞ソートおよび境界共有を実装済み）。 | フレーム（`ROWS`/`RANGE`/`GROUPS`）、`EXCLUDE`、同順位、照合、NULL 順を保存する。 |
+| `R8b` | 分割 | `DistinctOnToTop1` | P1 | `DISTINCT ON` を群ごとの Top1 選択・共有へ変換する（Wave F `aeffc829` で整列済み葉の grant 課金 Top1 ハッシュ縮約を実装済み）。 | 初出・順序キー・NULL・同順位・非キー列の対応と、後続行の評価エラー契約を保存する。 |
 | `R8c` | 分割 | `RollupLatticeReagg` | P1 | `ROLLUP`/`GROUPING SETS` を最細粒度からの階層再集約（ラティス）で共有する。 | G6 で分解可能な状態のみ再集約する。空群と `GROUPING` ビットを保存し、Reduce 内の状態束縛は `K3` に任せる。 |
 | `R8d` | 分割 | `SharedSnapshotScan` | P1 | 同一スナップショットの N 枝走査を共有し、各枝述語の OR 包絡を走査へ押し下げる。 | 各読者の選択・取消・途中離脱・背圧を保存する。異なるスナップショットを混在させない。 |
 | `R11` | 新規 | `DisjunctiveBranchMask` | P1 | 結合上の `∨(Ai(L) ∧ Bi(R))`（`k ≤ 64`）を左右で `u8/u16/u32/u64` の `l_mask`/`r_mask` に事前計算し、結合後を `(l_mask & r_mask) != 0` に置換する。`Inner` は `mask == 0` を事前棄却する（`LEFT ON` は右のみ棄却・左は探索スキップ）。 | TRUE-only 観測かつ持ち上げる項が G4 `total`（無例外・非揮発）であること。例外可能・両表またぎ項 `Ci` は後段に残しビット `i` でガードする。 |
@@ -136,9 +136,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 |---|:---:|---|:---:|---|---|
 | `C1` | 維持 | `TwoStageCodecBoundary` | P2 | 11 方式 PAX / 14 タグ TLCS を固定長 `CodecDesc` に束縛し、前段（1 列 × SubRegion 圧縮処理）と後段（`Flat`/`Const`/`DictCodes`/`ForBitPack`/`Rle`/`RowRef` の 6 正規表現）を 2 段分離する。 | 境界ごとに型・幅・辞書世代・NULL・符号・実長・MVCC `visibility` を再確認する。非対応なら同じステージの正規表現へ復号する。 |
 | `C2` | 維持 | `ScopeHoistGcmEarly` | P3 | GCM Schedule-Early。G1 の `safe_scope` に基づき、純粋式・記述子ロード・辞書上関数・辞書上 `ht.probe`・RLE run 評価・ガード判定を最外スコープへ移す。 | 支配マスク・初回実行の有無・状態公開・辞書世代を保存する。空入力で例外を新設しない（失敗可能式は `(val, err)` を前計算し要求時のみ観測）。 |
-| `C3` | 維持 | `CodecPredPushdown` | P2 | `Const` 即値判定、`ForBp` の基底・刻みを含む広幅逆算、`Dict`/`OpDict` ビット集合・順序範囲、`Rle` の run 判定、`Alp` 単調閾値＋例外パッチ、`Fsst` 空文字判定を行う。 | 逆算の溢れ、`Alp` の丸めと例外配列、`OpDict` の照合一致を確認する。`Fsst` は非正準符号のため証明済みの空文字判定に限定する。 |
-| `C4` | 維持 | `DictFunctorAndLutFuse` | P2 | 辞書上の多段関数適用を 1 枚の `(val, err)` LUT に合成する。小表（`dict_size ≤ 16`）は `pshufb`/`tbl` シャッフル、述語は `u64` ビット集合にする。 | 未参照辞書エントリの例外を出さず実参照行でのみ発火する。非単射写像では一意性と順序を再判定する。範囲外コードを拒否する。 |
-| `C5` | 維持 | `CodecAggPushdown` | P2 | ブロック/SubRegion 要約から件数・極値・和を直接応答する。`Const`/`Rle` は重み付き更新、ローカル `Dict` はコード添字のブロック内 2 段集約へ渡す。 | `visibility == AllVisible` かつ対象行と要約・述語範囲が一致し、NULL・削除・差分・群・精度を反映できる場合のみ。`Alp` の `SUM(DOUBLE)` を整数和で代用しない（`ExactF64Sum` 維持）。 |
+| `C3` | 維持 | `CodecPredPushdown` | P2 | `Const` 即値判定、`ForBp` の基底・刻みを含む広幅逆算、`Dict`/`OpDict` ビット集合・順序範囲、`Rle` の run 判定、`Alp` 単調閾値＋例外パッチ、`Fsst` 空文字判定を行う（Wave F `3087763d` で `pipeline_ops.cpp` に接続済み）。 | 逆算の溢れ、`Alp` の丸めと例外配列、`OpDict` の照合一致を確認する。`Fsst` は非正準符号のため証明済みの空文字判定に限定する。 |
+| `C4` | 維持 | `DictFunctorAndLutFuse` | P2 | 辞書上の多段関数適用を 1 枚の `(val, err)` LUT に合成する。小表（`dict_size ≤ 16`）は `pshufb`/`tbl` シャッフル、述語は `u64` ビット集合にする（Wave F `3087763d` で `pipeline_ops.cpp` に接続済み）。 | 未参照辞書エントリの例外を出さず実参照行でのみ発火する。非単射写像では一意性と順序を再判定する。範囲外コードを拒否する。 |
+| `C5` | 維持 | `CodecAggPushdown` | P2 | ブロック/SubRegion 要約から件数・極値・和を直接応答する。`Const`/`Rle` は重み付き更新、ローカル `Dict` はコード添字のブロック内 2 段集約へ渡す（Wave F `3087763d` で `pipeline_ops.cpp` に接続済み）。 | `visibility == AllVisible` かつ対象行と要約・述語範囲が一致し、NULL・削除・差分・群・精度を反映できる場合のみ。`Alp` の `SUM(DOUBLE)` を整数和で代用しない（`ExactF64Sum` 維持）。 |
 | `C7` | 新規 | `DictCodeJoinAndRemap` | P2 | 同一辞書・同一照合ならコードを直接比較する。異なる小辞書やビルド側 HT には `Dict(d)` スコープで `code → (bucket_head / target_code / miss)` 変換表を 1 回構築する。 | 照合で複数項目が同値になる場合、NULL、重複チェーン、辞書寿命、`dict_size << rows` の費用条件を確認する。 |
 | `C8` | 新規 | `DerivedFramePrecompute` | P2 | `kFrameSlot` から `Query` スコープで補助値（除算逆数 `{mul, shift, sign}`、`StringSlice` 8 B ヘッダ、コンパイル済み `LIKE`/Regex/`IN` 記述子、`DATE` 単位、再スケール済み `Decimal`）を生成する。 | コードキーを増やさず再束縛ごとに再計算する。空入力や未選択腕で不正パターン等の SQL エラーを先行発火させない（`err_tag` をフレームに保持し遅延観測）。 |
 
@@ -169,10 +169,10 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `K5b` | 分割 | `ExactF64RegWindow` | P3 | `SUM`/`AVG(DOUBLE)` で固定指数窓 `[w0, w0+1]`（64-bit 指数幅）の 3-limb `<W x i64>` レジスタ累積器を置き、窓内正規数と `±0.0` を分岐なし累積してタイル末に `ExactF64Sum` へ 1 回反映する。窓外レーンのみ `TryAddBits` へ送る。 | タイル長 `≤ 1,024`（`1024 × 2^52 = 2^62 < INT64_MAX` で溢れ不能）。`kSeen` と `kNonNegativeZero` を別ビットで保持し、`-0.0`・`NaN`・`±Inf`・非正規数をビット厳密に保存する。`fast`/`reassoc`/`contract` 禁止。 |
 | `K6` | 維持 | `WindowKernelSelect` | P3 | 累積・逆更新スライディング・Segment Tree・再集約、および単一巨大区画の並列レンジ評価を選ぶ。 | `ROWS`/`RANGE`/`GROUPS`、同順位、`EXCLUDE` を保存する。特殊値の有無だけを記録する `ExactF64Sum` は個数管理なしに逆更新しない。 |
 | `K7` | 維持 | `HashAndRfDedup` | P3 | 同一 `HashSpec`（キー正規化・照合・NULL・関数・seed）のハッシュを `rf.apply`・区画化・`ht.probe`・`agg.upsert`・再分割間で共有する。 | `HashSpec` が異なれば共有不可。`Semi` の探索省略は全キー・残余なしの正確な存在判定（非近似）に限る。通常 `Anti` の NULL 行を誤棄却しない。 |
-| `K8` | 新規 | `SurrogateDimId` | P1 | 結合ビルド側の低 NDV な `GROUP BY` 列を `Finalize` 時に `[0, D)` の密 ID（`u8/u16/u32`）へ写像し、最終化時だけ元値を復元する。 | `LEFT`/`FULL` の NULL 補完用に専用 ID `D` を予約する。照合・重複・直積 `∏ D_i` の溢れと L2 予算を検査する。 |
+| `K8` | 新規 | `SurrogateDimId` | P1 | 結合ビルド側の低 NDV な `GROUP BY` 列を `Finalize` 時に `[0, D)` の密 ID（`u8/u16/u32`）へ写像し、バッチ副経路で渡して最終化時だけ元値を復元する（Wave F.2 `1ec0eba3`–`15af0035`, `c76f94bf`, `59ca58dc`: `WillTryCompactMode()` により非 compact 集約のみに制限。`CompactState` への密 ID 直接接続は将来課題）。 | `LEFT`/`FULL` の NULL 補完用に専用 ID `D` を予約する。列別照合・重複・L2 予算を検査する（`CompactState`・`lamb_agg`・`lamb_group_jit` を置き換えない）。 |
 | `K9` | 新規 | `MaskedAggNormalize` | P2 | `SUM(CASE WHEN p THEN x ELSE 0 END)` / `COUNT(CASE WHEN p THEN 1 END)` / `COUNTIF(p)` / `agg(x) FILTER (WHERE p)` を遷移の `active_mask = m & is_true(p)` へ統一する。 | 全行 `p = false` でも `SUM(CASE ... ELSE 0 END)` は `0`（非 NULL）、`FILTER` は `NULL` となる差を `zero_on_false` フラグで厳密に区別する。空群、`x` の NULL、`ELSE` 側エラーを保存する。 |
 | `K10` | 新規 | `MultiDistinctAggFuse` | P3 | 同一キー上の複数 `DISTINCT` 集約（狭値域はビットセット/密配列）を単一走査の共有区画・タグ付き重複排除へ統合する。 | NULL 除外、非 `DISTINCT` 集約との多重度分離、OOC 退避時の区画互換を保存する。 |
-| `K11` | 新規 | `PhysicalGroupJoinFuse` | P1 | Cascades が決めた `Join → Reduce` で結合キー＝集約キーかつビルド側が常駐・一意（または統合可能）なとき、ビルド HT と集約状態スロットを 1 回の探索で更新する。 | 結合順は変えない。`LEFT` の未一致行、`INNER` の未一致ビルド行除外、並列ワーカー間の状態所有（局所または区画所有）を保存する。 |
+| `K11` | 新規 | `PhysicalGroupJoinFuse` | P1 | Cascades が決めた `Join → Reduce` で結合キー＝集約キーかつビルド側が常駐・一意（または統合可能）なとき、ビルド HT と集約状態スロットを 1 回の探索で更新する（Wave F.2 `f2b7548e`, `9b16a2bd`: `plan/` 無変更・`K8` バッチ ID 副経路再利用で実装済み。外部結合の複数 `NULL` ビルドキーと `DOUBLE` キーは fail-closed）。 | 結合順は変えない。`LEFT` の未一致行、`INNER` の未一致ビルド行除外、並列ワーカー間の状態所有（局所または区画所有）を保存する。ビルド保存型外部結合では `FilterOp` を禁止する。 |
 
 ### 4.4 軸 4 — Control, Mask & Speculation（順序・分岐/マスク・エラー確定・7 規則）
 
@@ -202,7 +202,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `L9` | 新規 | `RegisterStatePromote` | P4 | `K2(Single, ng=0)`・`StreamAgg` の現在群・極小定数群の状態をループ内 SSA `phi` レジスタへ昇格する（入口 1 ロード・出口 1 ストア）。 | エラー・中断時は出口ストアを抑止し、未公開のまま安全に再生可能とする。 |
 | `L10` | 新規 | `Word64MaskSkip` | P4 | 64 行単位で `active_word = vis & sel & ~null` を `u64` で保持し、全 0 スキップ／全 1 密パス／疎 `cttz`+`blsr` 列挙を切り替える。 | 末尾語は `(1ULL << rem) - 1` でマスクする。`cttz` の 0 入力をガードする。 |
 | `L11` | 新規 | `HitMissSplit` | P4 | `agg.upsert`・`ht.insert`・`ExactF64Sum` 昇格で既存キーヒット（＋窓内更新）のみ融合ループ内で完結させ、新規・満杯・昇格・長大衝突は `miss_buf` へ退避し C++ Proxy で一括処理する。 | グループ初出順・エラー順が観測される場合は `miss` 位置までの確定接頭辞を管理し、二重更新しない。 |
-| `L12` | 新規 | `PartitionWiseStageChain` | P1 | 同一 `HashSpec` で区画化された連続ブロッキング段を区画 `p` ごとに L2/LLC 常駐のまま連続実行し、`p` を解放してから `p+1` へ進む。 | 全入力の区画封印（`kReady`）、偏り区画の分割・退避、全体出力順の非要求を確認する。 |
+| `L12` | 新規 | `PartitionWiseStageChain` | P1 | 同一 `HashSpec` で区画化された連続ブロッキング段を区画 `p` ごとに L2/LLC 常駐のまま連続実行し、`p` を解放してから `p+1` へ進む（Wave F `15a41ba5`, `f3e5b528`: IR・実行器・`R10` 解放・偏りフォールバックを実装済み。`PipelinePartitionChain` の lowering 接続フックは未完）。 | 全入力の区画封印（`kReady`）、偏り区画の分割・退避、全体出力順の非要求を確認する。 |
 
 **`L3` の 6 定量カット条件**:
 
