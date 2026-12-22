@@ -619,6 +619,445 @@ class OocSingletonReduceSink final : public PipelineSink {
   size_t groups_emitted_{0};
 };
 
+// Streaming 1-row-per-group reduction operator for a grouped `HighOp::kReduce`
+// whose input is already proven unique on a subset of the grouping keys under
+// matching collations (e.g. `from_self` ROLLUP/CUBE lattice branches reading a
+// shared CTE solely to finalize `kBytes` partial-state blobs).
+class UniqueReduceOp final : public PipelineOperator {
+ public:
+  UniqueReduceOp(Schema input_schema, Schema output_schema,
+                 vector<size_t> group_slots, vector<Expression> agg_owners,
+                 vector<optional<size_t>> agg_child_slots, string label)
+      : input_schema_(std::move(input_schema)),
+        output_schema_(std::move(output_schema)),
+        group_slots_(std::move(group_slots)),
+        agg_owners_(std::move(agg_owners)),
+        agg_child_slots_(std::move(agg_child_slots)),
+        label_(std::move(label)) {
+    shapes_.reserve(agg_owners_.size());
+    for (const Expression& expr : agg_owners_) {
+      shapes_.push_back(relational_detail::AggregateAccumulator::AnalyzeShape(
+          &expr->AsAggregateExpression(), &input_schema_));
+    }
+  }
+
+  Status ProcessTile(PipelineContext* ctx, const TileView& input,
+                     TileArena& arena, TileView* output,
+                     bool* /*exhausted*/) override {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    output->Reset();
+    const uint32_t n = input.Size();
+    const size_t ng = group_slots_.size();
+    const size_t na = agg_owners_.size();
+    vector<TileColumnView> cols;
+    cols.reserve(ng + na);
+    if (n == 0) {
+      for (size_t c = 0; c < output_schema_.ColumnCount(); ++c) {
+        const Column& sc = output_schema_.GetColumn(c);
+        ASSIGN_OR_RETURN(
+            TileColumnView, empty_col,
+            TileColumnView::MakeConstNull(
+                sc.Type(), PhysType::FromLogical(sc.Type(), sc.IsUnsigned()), 0,
+                arena));
+        cols.push_back(empty_col);
+      }
+      output->SetColumns(0, std::move(cols));
+      return Status::kSuccess;
+    }
+    for (const auto& pin : input.Pins()) {
+      output->AddPin(pin);
+    }
+    for (size_t k = 0; k < ng; ++k) {
+      cols.push_back(input.Col(group_slots_[k]));
+    }
+    auto emit_via_acc = [&](size_t a,
+                            const Column& sc) -> StatusOr<TileColumnView> {
+      const auto& agg = agg_owners_[a]->AsAggregateExpression();
+      const bool is_star = !agg_child_slots_[a].has_value();
+      TileBuilder b;
+      b.Reset(arena, Schema("", {sc}), n, /*keep_positions=*/false,
+              /*exact_capacity=*/true);
+      ScopeExit abort_b([&]() noexcept { b.Abort(); });
+      Row one;
+      one.values_.resize(1);
+      for (uint32_t r = 0; r < n; ++r) {
+        if ((r & 4095U) == 0U) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        relational_detail::AggregateAccumulator acc(&agg, shapes_[a]);
+        relational_detail::AggregateInput agg_in;
+        agg_in.value = is_star ? Value(int64_t{1})
+                               : input.ValueAt(*agg_child_slots_[a], r);
+        RETURN_IF_FAIL(acc.Add(std::move(agg_in)));
+        ASSIGN_OR_RETURN(Value, fin, acc.TryFinish());
+        one.values_[0] = std::move(fin);
+        RETURN_IF_FAIL(b.AppendRow(one));
+      }
+      TileView tmp;
+      RETURN_IF_FAIL(b.Finish(&tmp));
+      abort_b.Release();
+      return tmp.Col(0);
+    };
+    for (size_t a = 0; a < na; ++a) {
+      const auto& agg = agg_owners_[a]->AsAggregateExpression();
+      const Column& sc = output_schema_.GetColumn(ng + a);
+      const AT at = agg.GetType();
+      const PartialAggMode pmode = agg.GetPartialMode();
+      const bool is_star = !agg_child_slots_[a].has_value();
+      const bool sc_signed_i64 = sc.Type() == VT::kNull ||
+                                 (sc.Type() == VT::kInt64 && !sc.IsUnsigned());
+      if (is_star && at == AT::kCount && sc_signed_i64) {
+        ASSIGN_OR_RETURN(
+            TileColumnWriter, w,
+            TileColumnWriter::BeginFlat(
+                arena, VT::kInt64, PhysType::FromLogical(VT::kInt64, false), n,
+                /*has_nulls=*/false));
+        std::fill_n(w.DataAs<int64_t>(), n, int64_t{1});
+        ASSIGN_OR_RETURN(TileColumnView, cv, w.Commit(n, 0));
+        cols.push_back(cv);
+        continue;
+      }
+      if (!is_star) {
+        const TileColumnView& src = input.Col(*agg_child_slots_[a]);
+        const bool same_type =
+            !src.is_heterogeneous &&
+            (sc.Type() == VT::kNull || (sc.Type() == src.logical_type &&
+                                        (sc.Type() != VT::kInt64 ||
+                                         sc.IsUnsigned() == src.IsUnsigned())));
+        if (pmode == PartialAggMode::kNone && at == AT::kCount &&
+            sc_signed_i64) {
+          ASSIGN_OR_RETURN(
+              TileColumnWriter, w,
+              TileColumnWriter::BeginFlat(
+                  arena, VT::kInt64, PhysType::FromLogical(VT::kInt64, false),
+                  n, /*has_nulls=*/false));
+          int64_t* dst = w.DataAs<int64_t>();
+          if (!src.HasNulls()) {
+            std::fill_n(dst, n, int64_t{1});
+          } else {
+            for (uint32_t r = 0; r < n; ++r) {
+              dst[r] = src.IsNullPhysical(r) ? int64_t{0} : int64_t{1};
+            }
+          }
+          ASSIGN_OR_RETURN(TileColumnView, cv, w.Commit(n, 0));
+          cols.push_back(cv);
+          continue;
+        }
+        if (pmode == PartialAggMode::kNone && same_type &&
+            (at == AT::kMin || at == AT::kMax || at == AT::kAnyValue ||
+             (at == AT::kSum && (src.logical_type == VT::kInt64 ||
+                                 src.logical_type == VT::kDouble)))) {
+          cols.push_back(src);
+          continue;
+        }
+        if (pmode == PartialAggMode::kFinal &&
+            (at == AT::kSum || at == AT::kAvg) && !src.is_heterogeneous &&
+            ((src.logical_type == VT::kNull || src.IsAllNull()) ||
+             (src.logical_type == VT::kBytes &&
+              src.phys_type.kind == PhysTypeKind::kSlice16)) &&
+            (at == AT::kAvg
+                 ? (sc.Type() == VT::kDouble || sc.Type() == VT::kNull)
+                 : sc_signed_i64)) {
+          const VT out_vt = at == AT::kAvg ? VT::kDouble : VT::kInt64;
+          const PhysType out_pt = PhysType::FromLogical(out_vt, false);
+          if (src.logical_type == VT::kNull || src.IsAllNull()) {
+            ASSIGN_OR_RETURN(
+                TileColumnView, cv,
+                TileColumnView::MakeConstNull(out_vt, out_pt, n, arena));
+            cols.push_back(cv);
+            continue;
+          }
+          TileColumnView flat = src;
+          if (flat.encoding != TileEncoding::kFlat) {
+            ASSIGN_OR_RETURN(TileColumnView, flattened,
+                             TileView::FlattenColumn(src, nullptr, n, arena,
+                                                     /*copy_strings=*/false));
+            flat = flattened;
+          }
+          const auto* slices = flat.As<StringSlice>();
+          bool all_signed_i64 = slices != nullptr;
+          uint32_t null_count = 0;
+          for (uint32_t r = 0; all_signed_i64 && r < n; ++r) {
+            if (flat.IsNullPhysical(r)) {
+              ++null_count;
+              continue;
+            }
+            PartialSumAvgHeader hdr;
+            if (!TryDecodePartialSumAvgHeader(slices[r].View(), &hdr) ||
+                !IsValidSignedInt64Partial(hdr)) {
+              all_signed_i64 = false;
+              break;
+            }
+            if (hdr.count == 0) {
+              ++null_count;
+            }
+          }
+          if (all_signed_i64) {
+            if (null_count == n) {
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  TileColumnView::MakeConstNull(out_vt, out_pt, n, arena));
+              cols.push_back(cv);
+              continue;
+            }
+            TileColumnWriter::Options opts;
+            opts.zero_null_bitmap = (null_count > 0);
+            ASSIGN_OR_RETURN(
+                TileColumnWriter, w,
+                TileColumnWriter::BeginFlat(arena, out_vt, out_pt, n,
+                                            null_count > 0, opts));
+            uint64_t* bm = w.NullBitmap();
+            if (at == AT::kAvg) {
+              double* dst = w.DataAs<double>();
+              for (uint32_t r = 0; r < n; ++r) {
+                if (flat.IsNullPhysical(r)) {
+                  tile_detail::SetNullBit(bm, r);
+                  dst[r] = 0.0;
+                  continue;
+                }
+                PartialSumAvgHeader hdr;
+                (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
+                if (hdr.count == 0) {
+                  tile_detail::SetNullBit(bm, r);
+                  dst[r] = 0.0;
+                } else {
+                  dst[r] = relational_detail::FinalizeInt128Avg(hdr.int_total,
+                                                                hdr.count);
+                }
+              }
+            } else {
+              int64_t* dst = w.DataAs<int64_t>();
+              for (uint32_t r = 0; r < n; ++r) {
+                if (flat.IsNullPhysical(r)) {
+                  tile_detail::SetNullBit(bm, r);
+                  dst[r] = 0;
+                  continue;
+                }
+                PartialSumAvgHeader hdr;
+                (void)TryDecodePartialSumAvgHeader(slices[r].View(), &hdr);
+                if (hdr.count == 0) {
+                  tile_detail::SetNullBit(bm, r);
+                  dst[r] = 0;
+                } else {
+                  ASSIGN_OR_RETURN(
+                      Value, fin,
+                      relational_detail::FinalizeInt64Sum(hdr.int_total));
+                  dst[r] = fin.value.int_value;
+                }
+              }
+            }
+            ASSIGN_OR_RETURN(TileColumnView, cv, w.Commit(n, null_count));
+            cols.push_back(cv);
+            continue;
+          }
+        }
+      }
+      ASSIGN_OR_RETURN(TileColumnView, cv, emit_via_acc(a, sc));
+      cols.push_back(cv);
+    }
+    output->SetColumns(n, std::move(cols));
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] string Describe() const override { return label_; }
+  [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return false;
+  }
+  [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
+    return true;
+  }
+  void DumpExplain(std::ostream& out, int indent) const override {
+    out << string(static_cast<size_t>(std::max(0, indent)), ' ') << label_
+        << " Aggregate strategy=unique_reduce\n";
+  }
+
+ private:
+  Schema input_schema_;
+  Schema output_schema_;
+  vector<size_t> group_slots_;
+  vector<Expression> agg_owners_;
+  vector<optional<size_t>> agg_child_slots_;
+  vector<relational_detail::AggregateAccumulator::Shape> shapes_;
+  string label_;
+};
+
+bool InputProvenUniqueOn(std::span<const LambOp> code, size_t start_id,
+                         std::span<const size_t> key_slots,
+                         std::span<const Collation> key_collations) {
+  if (start_id >= code.size() || key_slots.empty() ||
+      key_slots.size() != key_collations.size()) {
+    return false;
+  }
+  vector<std::pair<size_t, Collation>> tracked;
+  tracked.reserve(key_slots.size());
+  for (size_t i = 0; i < key_slots.size(); ++i) {
+    tracked.emplace_back(key_slots[i], key_collations[i]);
+  }
+  auto covers_slot = [&](size_t target, Collation req) {
+    return rg::any_of(tracked, [&](const auto& p) {
+      return p.first == target && p.second == req;
+    });
+  };
+  size_t cur = start_id;
+  for (int depth = 0; depth < 16 && cur < code.size(); ++depth) {
+    const LambOp& node = code[cur];
+    if (!node.regions.empty() || node.Repeat().has_value()) {
+      return false;
+    }
+    switch (node.op) {
+      case HighOp::kAlias:
+      case HighOp::kFilter:
+      case HighOp::kSlice:
+      case HighOp::kOrder:
+      case HighOp::kIncrementalSort:
+      case HighOp::kTopN:
+      case HighOp::kSample: {
+        if (node.inputs.size() != 1) return false;
+        const size_t src = node.inputs[0].producer;
+        if (src >= code.size() ||
+            code[src].schema.ColumnCount() != node.schema.ColumnCount()) {
+          return false;
+        }
+        cur = src;
+        continue;
+      }
+      case HighOp::kMap: {
+        if (node.inputs.size() != 1) return false;
+        const size_t src = node.inputs[0].producer;
+        if (src >= code.size()) return false;
+        const Schema& src_schema = code[src].schema;
+        vector<std::pair<size_t, Collation>> next;
+        for (const auto& [slot, coll] : tracked) {
+          if (slot >= node.columns.size()) continue;
+          if (const auto off = ResolveColumnExprOffset(
+                  src_schema, node.columns[slot].expression);
+              off.has_value() && *off < src_schema.ColumnCount()) {
+            next.emplace_back(*off, coll);
+          }
+        }
+        if (next.empty()) return false;
+        tracked = std::move(next);
+        cur = src;
+        continue;
+      }
+      case HighOp::kReduce: {
+        const auto rspec = node.ReduceSpec();
+        if (!rspec || rspec->groups.empty() ||
+            rspec->groups.size() > node.schema.ColumnCount()) {
+          return false;
+        }
+        for (size_t g = 0; g < rspec->groups.size(); ++g) {
+          const Collation prod_coll =
+              CollationOf(node.schema.GetColumn(g).GetCollation());
+          if (!covers_slot(g, prod_coll)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      case HighOp::kDistinct:
+      case HighOp::kUniqueAdjacent:
+      case HighOp::kSkipScanDistinct: {
+        const auto* d = node.Distinct();
+        if (d == nullptr) return false;
+        if (!d->KeySlots().empty()) {
+          for (slot_t ks : d->KeySlots()) {
+            if (ks >= node.schema.ColumnCount()) return false;
+            if (!covers_slot(
+                    ks,
+                    CollationOf(node.schema.GetColumn(ks).GetCollation()))) {
+              return false;
+            }
+          }
+          return true;
+        }
+        if (d->Readers().empty()) {
+          for (size_t c = 0; c < node.schema.ColumnCount(); ++c) {
+            if (!covers_slot(
+                    c, CollationOf(node.schema.GetColumn(c).GetCollation()))) {
+              return false;
+            }
+          }
+          return true;
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+bool TryBuildUniqueReduceSlots(const LambOp& ins, std::span<const LambOp> code,
+                               size_t in_prod, const LambReduceSpec& spec,
+                               const vector<Expression>& group_key_exprs,
+                               const vector<Expression>& agg_owners,
+                               const Schema& stream_schema,
+                               const Schema& agg_schema,
+                               vector<size_t>* group_slots_out,
+                               vector<optional<size_t>>* agg_child_slots_out) {
+  if (spec.groups.empty() || (spec.stream_aggregate && spec.ordered) ||
+      !ins.regions.empty() || ins.ContainsParameterSlots() ||
+      in_prod >= code.size() ||
+      group_key_exprs.size() > agg_schema.ColumnCount()) {
+    return false;
+  }
+  const Schema& prod_schema = code[in_prod].schema;
+  vector<size_t> prod_slots;
+  vector<Collation> colls;
+  group_slots_out->clear();
+  prod_slots.reserve(group_key_exprs.size());
+  colls.reserve(group_key_exprs.size());
+  group_slots_out->reserve(group_key_exprs.size());
+  for (size_t k = 0; k < group_key_exprs.size(); ++k) {
+    const auto p_off = ResolveColumnExprOffset(prod_schema, group_key_exprs[k]);
+    const auto s_off =
+        ResolveColumnExprOffset(stream_schema, group_key_exprs[k]);
+    if (!p_off.has_value() || !s_off.has_value() ||
+        *p_off >= prod_schema.ColumnCount() ||
+        *s_off >= stream_schema.ColumnCount()) {
+      return false;
+    }
+    const Collation kc = CollationOf(agg_schema.GetColumn(k).GetCollation());
+    if (CollationOf(stream_schema.GetColumn(*s_off).GetCollation()) != kc) {
+      return false;
+    }
+    prod_slots.push_back(*p_off);
+    colls.push_back(kc);
+    group_slots_out->push_back(*s_off);
+  }
+  if (!InputProvenUniqueOn(code, in_prod, prod_slots, colls)) {
+    return false;
+  }
+  agg_child_slots_out->clear();
+  agg_child_slots_out->reserve(agg_owners.size());
+  for (const Expression& expr : agg_owners) {
+    if (!expr || expr->Type() != TT::kAggregateExp) {
+      return false;
+    }
+    const auto& ae = expr->AsAggregateExpression();
+    if (ae.Distinct() || ae.HasWhereFilter() || ae.NeedsGroupContext() ||
+        ae.HasInnerGroupBy() || ae.InnerLimit().has_value() ||
+        ae.Having() != AggregateHavingModifier::kNone ||
+        !ae.TrailingArgs().empty() || ae.SecondaryArg()) {
+      return false;
+    }
+    if (LambAggregateTraits::CountStar(ae)) {
+      agg_child_slots_out->push_back(nullopt);
+      continue;
+    }
+    const auto c_off = ResolveColumnExprOffset(stream_schema, ae.Child());
+    if (!c_off.has_value() || *c_off >= stream_schema.ColumnCount()) {
+      return false;
+    }
+    agg_child_slots_out->push_back(*c_off);
+  }
+  return true;
+}
+
 class PipelineStreamExecutor final : public ExecutorBase {
  public:
   PipelineStreamExecutor(PipelineContext* pctx, SrcPtr source, OpVec ops,
@@ -2766,6 +3205,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       auto group_key_origin = ProjectGroupKeyScanOrigin(
           lower, id, ins, group_key_exprs, final_schema, out->schema,
           out->scan_origin);
+      vector<size_t> unique_group_slots;
+      vector<optional<size_t>> unique_agg_slots;
       if (singleton_reduce) {
         if (graph->capture_explain) {
           graph->column_flow += "Rules fired: lamb:R4a=1\n";
@@ -2776,6 +3217,15 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                    ins.label, raw_schema, false,
                                                    ins.Completion(id)));
+      } else if (TryBuildUniqueReduceSlots(
+                     ins, code, in_prod, spec, group_key_exprs, agg_owners,
+                     out->schema, raw_schema, &unique_group_slots,
+                     &unique_agg_slots)) {
+        out->operators.push_back(MakeState<UniqueReduceOp>(
+            graph, out->schema, raw_schema, std::move(unique_group_slots),
+            std::move(agg_owners), std::move(unique_agg_slots), ins.label));
+        out->schema = raw_schema;
+        RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, raw_schema));
       } else {
         if (graph->capture_explain && spec.stream_aggregate &&
             !group_key_exprs.empty()) {
@@ -2832,6 +3282,23 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
             MakeState<FilterOp>(graph, spec.having, agg_schema));
       }
       out->schema = agg_schema;
+      out->scan_origin = std::move(group_key_origin);
+      return Status::kSuccess;
+    }
+    vector<size_t> unique_group_slots;
+    vector<optional<size_t>> unique_agg_slots;
+    if (TryBuildUniqueReduceSlots(ins, code, in_prod, spec, group_key_exprs,
+                                  agg_owners, out->schema, agg_schema,
+                                  &unique_group_slots, &unique_agg_slots)) {
+      out->operators.push_back(MakeState<UniqueReduceOp>(
+          graph, out->schema, agg_schema, std::move(unique_group_slots),
+          std::move(agg_owners), std::move(unique_agg_slots), ins.label));
+      out->schema = agg_schema;
+      RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, agg_schema));
+      if (spec.having) {
+        out->operators.push_back(
+            MakeState<FilterOp>(graph, spec.having, agg_schema));
+      }
       out->scan_origin = std::move(group_key_origin);
       return Status::kSuccess;
     }
