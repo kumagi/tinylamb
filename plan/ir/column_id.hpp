@@ -16,7 +16,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "common/string_util.hpp"
+#include "type/column.hpp"
 #include "type/column_name.hpp"
 
 namespace tinylamb::plan_ir {
@@ -118,7 +120,7 @@ class RelBitSet {
     return !Disjoint(other);
   }
 
-  [[nodiscard]] bool IsInline() const noexcept { return extra_.empty(); }
+  [[nodiscard]] bool IsInlineForTest() const noexcept { return extra_.empty(); }
 
   [[nodiscard]] bool IsSubsetOf(const RelBitSet& sup) const noexcept {
     if (extra_.empty() && sup.extra_.empty()) {
@@ -203,6 +205,40 @@ class RelBitSet {
       res.extra_[i] = extra_[i] & ~other.WordAt(i);
     }
     return res;
+  }
+
+  // Sets all bits present in `other`; returns true if any bit was newly set.
+  bool OrWith(const RelBitSet& other) {
+    if (extra_.empty() && other.extra_.empty()) {
+      const uint64_t next = inline_ | other.inline_;
+      if (next == inline_) return false;
+      inline_ = next;
+      return true;
+    }
+    size_t other_last = 0;
+    for (size_t i = other.WordCount(); i > 0; --i) {
+      if (other.WordAt(i - 1) != 0) {
+        other_last = i;
+        break;
+      }
+    }
+    if (other_last == 0) return false;
+    if (extra_.empty() && other_last == 1) {
+      const uint64_t next = inline_ | other.WordAt(0);
+      if (next == inline_) return false;
+      inline_ = next;
+      return true;
+    }
+    PromoteIfNeeded((other_last * 64U) - 1U);
+    bool changed = false;
+    for (size_t i = 0; i < other_last; ++i) {
+      const uint64_t next = extra_[i] | other.WordAt(i);
+      if (next != extra_[i]) {
+        extra_[i] = next;
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   RelBitSet& AndNot(const RelBitSet& other) noexcept {
@@ -294,17 +330,24 @@ class RelBitSet {
   }
 
   [[nodiscard]] size_t Hash() const noexcept {
-    size_t h = 14695981039346656037ULL;
-    const size_t n = WordCount();
+    if (extra_.empty()) {
+      return static_cast<size_t>(SplitMix64(inline_));
+    }
     size_t last_nonzero = 0;
-    for (size_t i = 0; i < n; ++i) {
-      if (WordAt(i) != 0) last_nonzero = i + 1;
+    for (size_t i = extra_.size(); i > 0; --i) {
+      if (extra_[i - 1] != 0) {
+        last_nonzero = i;
+        break;
+      }
     }
-    for (size_t i = 0; i < last_nonzero; ++i) {
-      h ^= static_cast<size_t>(WordAt(i));
-      h *= 1099511628211ULL;
+    if (last_nonzero <= 1) {
+      return static_cast<size_t>(SplitMix64(last_nonzero == 0 ? 0 : extra_[0]));
     }
-    return h;
+    uint64_t h = SplitMix64(extra_[0]);
+    for (size_t i = 1; i < last_nonzero; ++i) {
+      h = HashCombine64(h, SplitMix64Finalizer(extra_[i]));
+    }
+    return static_cast<size_t>(h);
   }
 
  private:
@@ -330,6 +373,28 @@ class RelBitSet {
   std::vector<uint64_t> extra_;
 };
 
+// Dense ID bitset (shared SBO implementation with RelBitSet) for ColumnId sets.
+using IdBitSet = RelBitSet;
+
+// Compact domain metadata cached on ColumnRegistry::ColumnInfo for typed
+// equivalence-class and constant-propagation checks.
+struct ColumnMeta {
+  ValueType type{ValueType::kNull};
+  uint8_t collation{0};
+  uint8_t numeric_scale{Column::kUnspecifiedNumericScale};
+  bool is_unsigned{false};
+
+  [[nodiscard]] static ColumnMeta FromColumn(const Column& col) noexcept {
+    return ColumnMeta{
+        .type = col.Type(),
+        .collation = col.GetCollation(),
+        .numeric_scale = col.NumericScale(),
+        .is_unsigned = col.IsUnsigned(),
+    };
+  }
+  constexpr bool operator==(const ColumnMeta&) const noexcept = default;
+};
+
 // Memo-scoped registry assigning dense, unambiguous TableOccId / ColumnId
 // handles (preserving distinct occurrences for self-joins and avoiding
 // dotted-alias collisions via length-prefixed canonical lookup keys).
@@ -346,6 +411,7 @@ class ColumnRegistry {
     TableOccId table_occ{};
     std::string qualifier{};
     std::string name{};
+    ColumnMeta meta{};
 
     [[nodiscard]] ColumnName ToColumnName() const {
       return ColumnName(qualifier, name);
@@ -374,29 +440,33 @@ class ColumnRegistry {
   // case-folded names on the same occurrence). For synthetic columns not backed
   // by a table occurrence, call RegisterSynthetic().
   ColumnId RegisterColumn(TableOccId table_occ, std::string name,
-                          std::string qualifier = {}) {
+                          std::string qualifier = {}, ColumnMeta meta = {}) {
     if (!table_occ.Valid() || table_occ.value >= tables_.size()) {
       throw std::out_of_range("ColumnRegistry invalid TableOccId");
     }
     const std::string low_name = AsciiToLower(name);
     const std::string occ_key = MakeOccColKey(table_occ, low_name);
     if (auto it = occ_col_to_id_.find(occ_key); it != occ_col_to_id_.end()) {
+      if (meta.type != ValueType::kNull) {
+        columns_[it->second.value].meta = meta;
+      }
       return it->second;
     }
     if (qualifier.empty()) {
       qualifier = tables_[table_occ.value].alias;
     }
     const ColumnId id =
-        AppendColumn(table_occ, std::move(qualifier), std::move(name));
+        AppendColumn(table_occ, std::move(qualifier), std::move(name), meta);
     occ_col_to_id_.emplace(occ_key, id);
     return id;
   }
 
   // Always allocates a fresh ColumnId for a computed/synthetic column
   // (e.g. $pre_agg_*, $sub_*).
-  ColumnId RegisterSynthetic(std::string name, std::string qualifier = {}) {
+  ColumnId RegisterSynthetic(std::string name, std::string qualifier = {},
+                             ColumnMeta meta = {}) {
     return AppendColumn(TableOccId::Invalid(), std::move(qualifier),
-                        std::move(name));
+                        std::move(name), meta);
   }
 
   [[nodiscard]] const TableOccInfo* LookupTable(TableOccId id) const noexcept {
@@ -457,7 +527,9 @@ class ColumnRegistry {
     return FindColumn(cn.schema, cn.name);
   }
 
-  [[nodiscard]] size_t TableCount() const noexcept { return tables_.size(); }
+  [[nodiscard]] size_t TableCountForTest() const noexcept {
+    return tables_.size();
+  }
   [[nodiscard]] size_t ColumnCount() const noexcept { return columns_.size(); }
 
   void Clear() noexcept {
@@ -496,7 +568,7 @@ class ColumnRegistry {
   }
 
   ColumnId AppendColumn(TableOccId table_occ, std::string qualifier,
-                        std::string name) {
+                        std::string name, ColumnMeta meta) {
     if (columns_.size() >= std::numeric_limits<uint32_t>::max()) {
       throw std::overflow_error("ColumnRegistry column id overflow");
     }
@@ -509,7 +581,7 @@ class ColumnRegistry {
     }
     InsertOrMarkAmbiguous(bare_col_to_id_, low_name, id);
     columns_.push_back(
-        ColumnInfo{id, table_occ, std::move(qualifier), std::move(name)});
+        ColumnInfo{id, table_occ, std::move(qualifier), std::move(name), meta});
     return id;
   }
 
@@ -527,13 +599,13 @@ namespace std {
 template <>
 struct hash<tinylamb::plan_ir::ColumnId> {
   size_t operator()(tinylamb::plan_ir::ColumnId id) const noexcept {
-    return hash<uint32_t>{}(id.value);
+    return static_cast<size_t>(tinylamb::SplitMix64Finalizer(id.value));
   }
 };
 template <>
 struct hash<tinylamb::plan_ir::TableOccId> {
   size_t operator()(tinylamb::plan_ir::TableOccId id) const noexcept {
-    return hash<uint32_t>{}(id.value);
+    return static_cast<size_t>(tinylamb::SplitMix64Finalizer(id.value));
   }
 };
 template <>

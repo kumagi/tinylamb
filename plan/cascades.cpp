@@ -1409,8 +1409,9 @@ plan_ir::TableOccId Memo::EnsureTableOccurrence(const std::string& rel) {
   table_occ_by_rel_.emplace(rel, occ);
   if (const auto si = table_schemas_.find(rel); si != table_schemas_.end()) {
     for (size_t i = 0; i < si->second.ColumnCount(); ++i) {
-      column_registry_.RegisterColumn(occ, si->second.GetColumn(i).Name().name,
-                                      rel);
+      const Column& col = si->second.GetColumn(i);
+      column_registry_.RegisterColumn(occ, col.Name().name, rel,
+                                      plan_ir::ColumnMeta::FromColumn(col));
     }
   }
   return occ;
@@ -1423,8 +1424,9 @@ void Memo::RegisterKnownSchemaColumns() {
       continue;
     }
     for (size_t i = 0; i < si->second.ColumnCount(); ++i) {
-      column_registry_.RegisterColumn(occ, si->second.GetColumn(i).Name().name,
-                                      rel);
+      const Column& col = si->second.GetColumn(i);
+      column_registry_.RegisterColumn(occ, col.Name().name, rel,
+                                      plan_ir::ColumnMeta::FromColumn(col));
     }
   }
 }

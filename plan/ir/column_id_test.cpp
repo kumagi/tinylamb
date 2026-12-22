@@ -16,7 +16,7 @@ TEST(ColumnIdTest, RelBitSetInlineFastPathAndShrink) {
   a.Set(5);
   a.Set(63);
 
-  EXPECT_TRUE(a.IsInline());
+  EXPECT_TRUE(a.IsInlineForTest());
   EXPECT_EQ(a.MinBit(), 0U);
   EXPECT_EQ(a.MaxBit(), 63U);
   EXPECT_EQ(a.PopCount(), 3U);
@@ -27,7 +27,7 @@ TEST(ColumnIdTest, RelBitSetInlineFastPathAndShrink) {
 
   RelBitSet b = a;
   b.Set(130);
-  EXPECT_FALSE(b.IsInline());
+  EXPECT_FALSE(b.IsInlineForTest());
   EXPECT_EQ(b.MinBit(), 0U);
   EXPECT_EQ(b.MaxBit(), 130U);
   EXPECT_TRUE(a.Intersects(b));
@@ -42,23 +42,23 @@ TEST(ColumnIdTest, RelBitSetInlineFastPathAndShrink) {
 
   // Intersecting/differencing back into <= 64 releases heap storage.
   const RelBitSet inter = b.Intersect(a);
-  EXPECT_TRUE(inter.IsInline());
+  EXPECT_TRUE(inter.IsInlineForTest());
   EXPECT_EQ(inter, a);
 
   RelBitSet c = b;
   c.Reset(130);
-  EXPECT_TRUE(c.IsInline());
+  EXPECT_TRUE(c.IsInlineForTest());
   EXPECT_EQ(c, a);
   EXPECT_EQ(c.Hash(), a.Hash());
 
   RelBitSet d = b;
   d.AndNot(RelBitSet::Single(130));
-  EXPECT_TRUE(d.IsInline());
+  EXPECT_TRUE(d.IsInlineForTest());
   EXPECT_EQ(d, a);
 
   // Union with an all-zero-high-word set returns inline.
   const RelBitSet u = a.Union(RelBitSet::Single(10));
-  EXPECT_TRUE(u.IsInline());
+  EXPECT_TRUE(u.IsInlineForTest());
   EXPECT_EQ(u.PopCount(), 4U);
 }
 
@@ -87,7 +87,7 @@ TEST(ColumnIdTest, RelBitSetMultiWordIterationAndDifference) {
 
   const RelBitSet cleared = hi.Difference(hi);
   EXPECT_TRUE(cleared.Empty());
-  EXPECT_TRUE(cleared.IsInline());
+  EXPECT_TRUE(cleared.IsInlineForTest());
   EXPECT_EQ(cleared.MinBit(), std::nullopt);
   EXPECT_EQ(cleared.MaxBit(), std::nullopt);
 }
@@ -100,7 +100,7 @@ TEST(ColumnIdTest, ColumnRegistryHandlesSelfJoinsDottedAliasesAndSynthetics) {
   const TableOccId dotted2 = reg.RegisterTable("raw", "a");
 
   EXPECT_NE(t1, t2);
-  EXPECT_EQ(reg.TableCount(), 4U);
+  EXPECT_EQ(reg.TableCountForTest(), 4U);
   EXPECT_EQ(reg.FindTableByAlias("O1"), t1);
   EXPECT_EQ(reg.FindTableByAlias("o2"), t2);
   EXPECT_EQ(reg.FindTableByAlias("missing"), std::nullopt);
@@ -138,8 +138,59 @@ TEST(ColumnIdTest, ColumnRegistryHandlesSelfJoinsDottedAliasesAndSynthetics) {
   EXPECT_EQ(reg.FindTableByAlias("o1"), std::nullopt);
 
   reg.Clear();
-  EXPECT_EQ(reg.TableCount(), 0U);
+  EXPECT_EQ(reg.TableCountForTest(), 0U);
   EXPECT_EQ(reg.ColumnCount(), 0U);
+}
+
+TEST(ColumnIdTest, IdBitSetOrWithAndColumnMeta) {
+  IdBitSet a;
+  a.Set(1);
+  a.Set(63);
+  IdBitSet b;
+  b.Set(1);
+  IdBitSet c;
+  c.Set(2);
+  IdBitSet hi;
+  hi.Set(129);
+  IdBitSet empty;
+
+  EXPECT_FALSE(a.OrWith(empty));
+  EXPECT_FALSE(a.OrWith(b));
+  EXPECT_TRUE(a.IsInlineForTest());
+  EXPECT_TRUE(a.OrWith(c));
+  EXPECT_TRUE(a.IsInlineForTest());
+  EXPECT_TRUE(a.Test(2));
+  EXPECT_TRUE(a.OrWith(hi));
+  EXPECT_FALSE(a.IsInlineForTest());
+  EXPECT_FALSE(a.OrWith(hi));
+  EXPECT_FALSE(a.OrWith(c));
+  EXPECT_TRUE(a.OrWith(IdBitSet::Single(7)));
+  EXPECT_EQ(a.PopCount(), 5U);
+  EXPECT_NE(a.Hash(), b.Hash());
+
+  Column ucol("u", ValueType::kInt64);
+  ucol.SetUnsigned(true);
+  Column scol("s", ValueType::kVarChar);
+  scol.SetCollation(2);
+  Column ncol("n", ValueType::kNumeric);
+  ncol.SetNumericParameters(12, 4);
+
+  ColumnRegistry reg;
+  const TableOccId t = reg.RegisterTable("items", "i");
+  const ColumnId u_id = reg.RegisterColumn(t, "u");
+  EXPECT_EQ(reg.LookupColumn(u_id)->meta.type, ValueType::kNull);
+  EXPECT_EQ(reg.RegisterColumn(t, "U", "i", ColumnMeta::FromColumn(ucol)),
+            u_id);
+  EXPECT_EQ(reg.RegisterColumn(t, "u"), u_id);
+  const ColumnId s_id =
+      reg.RegisterColumn(t, "s", "i", ColumnMeta::FromColumn(scol));
+  const ColumnId n_id =
+      reg.RegisterSynthetic("$n", "", ColumnMeta::FromColumn(ncol));
+
+  EXPECT_EQ(reg.LookupColumn(u_id)->meta.type, ValueType::kInt64);
+  EXPECT_TRUE(reg.LookupColumn(u_id)->meta.is_unsigned);
+  EXPECT_EQ(reg.LookupColumn(s_id)->meta.collation, 2U);
+  EXPECT_EQ(reg.LookupColumn(n_id)->meta.numeric_scale, 4U);
 }
 
 }  // namespace
