@@ -219,14 +219,114 @@ Status GatherPositionsInto(const TileView& src,
   *out_pos = dst;
   return Status::kSuccess;
 }
-Status GatherJoinedToTile(const TileView& left,
-                          std::span<const uint32_t> left_rows,
-                          bool copy_left_strings, const TileView& right,
-                          std::span<const uint32_t> right_rows,
-                          bool copy_right_strings,
-                          TileJoinPositionSide pos_side,
-                          std::span<const size_t> output_columns,
-                          TileArena& arena, TileView* out) {
+bool CanGatherFlat8(const TileColumnView& sc, const TileView& side) noexcept {
+  return sc.encoding == TileEncoding::kFlat && sc.data != nullptr &&
+         !side.HasSelection() && sc.phys_rows >= side.Size() &&
+         (!sc.HasNulls() || sc.null_bm != nullptr) &&
+         (sc.phys_type.kind == PhysTypeKind::kI64 ||
+          sc.phys_type.kind == PhysTypeKind::kF64);
+}
+
+StatusOr<TileColumnView> GatherFlat8(const TileColumnView& sc,
+                                     const uint32_t* psel, uint32_t count,
+                                     TileArena& arena) {
+  const bool has_nulls = sc.HasNulls();
+  const TileColumnWriter::Options wopts{
+      .collation = sc.collation,
+      .precision = sc.precision,
+      .is_bool = sc.is_bool,
+      .is_json = sc.is_json,
+      .is_heterogeneous = sc.is_heterogeneous,
+      .has_mixed_collation = sc.has_mixed_collation,
+      .zero_null_bitmap = has_nulls,
+      .alias_set = sc.repr.alias_set,
+  };
+  ASSIGN_OR_RETURN(
+      TileColumnWriter, writer,
+      TileColumnWriter::BeginFlat(arena, sc.logical_type, sc.phys_type, count,
+                                  /*may_have_nulls=*/has_nulls, wopts));
+  const auto* __restrict src = static_cast<const uint64_t*>(sc.data);
+  auto* __restrict dst = writer.DataAs<uint64_t>();
+  if (!has_nulls) {
+    for (uint32_t i = 0; i < count; ++i) {
+      dst[i] = src[psel[i]];
+    }
+    return writer.Commit(count, /*null_count=*/0);
+  }
+  const uint64_t* __restrict src_bm = sc.null_bm;
+  uint64_t* __restrict dst_bm = writer.NullBitmap();
+  uint32_t null_count = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t pr = psel[i];
+    if (((src_bm[pr >> 6] >> (pr & 63U)) & 1ULL) != 0ULL) {
+      dst_bm[i >> 6] |= (uint64_t{1} << (i & 63U));
+      dst[i] = 0;
+      ++null_count;
+    } else {
+      dst[i] = src[pr];
+    }
+  }
+  return writer.Commit(count, null_count);
+}
+
+Status SaveTileSuffixToArena(const TileView& src, size_t from_row,
+                             TileArena& dst_arena, TileView* dst_tile) {
+  dst_tile->Reset();
+  dst_arena.Reset();
+  if (from_row >= src.Size()) {
+    return Status::kSuccess;
+  }
+  const uint32_t count = src.Size() - static_cast<uint32_t>(from_row);
+  bool can_gather = true;
+  for (size_t c = 0; c < src.ColumnCount(); ++c) {
+    const TileColumnView& col = src.Col(c);
+    if (col.encoding == TileEncoding::kRowRef ||
+        col.phys_type.kind == PhysTypeKind::kRowRef) {
+      can_gather = false;
+      break;
+    }
+  }
+  if (can_gather) {
+    if (count <= kDefaultVectorSize) {
+      std::array<uint32_t, kDefaultVectorSize> stack_idx;
+      for (uint32_t i = 0; i < count; ++i) {
+        stack_idx[i] = static_cast<uint32_t>(from_row) + i;
+      }
+      return TileView::GatherInto(
+          src, std::span<const uint32_t>(stack_idx.data(), count), dst_arena,
+          dst_tile, {}, /*copy_strings=*/true);
+    }
+    return RunAllocSafe(
+        [&]() -> Status {
+          std::vector<uint32_t> idx(count);
+          std::iota(idx.begin(), idx.end(), static_cast<uint32_t>(from_row));
+          return TileView::GatherInto(src, idx, dst_arena, dst_tile, {},
+                                      /*copy_strings=*/true);
+        },
+        "direct probe fallback gather failed");
+  }
+  TileBuilder builder;
+  ScopeExit abort_b([&]() { builder.Abort(); });
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() {
+        builder.ResetUntyped(dst_arena, src.ColumnCount(), count,
+                             src.HasPositions(), /*exact_capacity=*/true);
+      },
+      "direct probe fallback builder init failed"));
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t lr = static_cast<uint32_t>(from_row) + i;
+    RETURN_IF_FAIL(builder.AppendRow(src.RowAt(lr), src.PositionAt(lr)));
+  }
+  return builder.Finish(dst_tile);
+}
+
+Status GatherJoinedToTile(
+    const TileView& left, std::span<const uint32_t> left_rows,
+    bool copy_left_strings, const TileView& right,
+    std::span<const uint32_t> right_rows, bool copy_right_strings,
+    TileJoinPositionSide pos_side, std::span<const size_t> output_columns,
+    TileArena& arena, TileView* out, bool borrow_left_identity = false,
+    bool borrow_right_identity = false, bool indices_validated = false) {
   if (left_rows.size() != right_rows.size()) {
     return StatusError(Sc::kInvalidArgument, "unpaired join matches");
   }
@@ -235,6 +335,10 @@ Status GatherJoinedToTile(const TileView& left,
                        "joined gather exceeds TileView row limit");
   }
   const auto count = static_cast<uint32_t>(left_rows.size());
+  const bool borrow_left =
+      borrow_left_identity && !left.HasSelection() && count == left.Size();
+  const bool borrow_right =
+      borrow_right_identity && !right.HasSelection() && count == right.Size();
   const size_t ln = left.ColumnCount();
   const size_t rn = right.ColumnCount();
   const size_t total_cols =
@@ -265,33 +369,57 @@ Status GatherJoinedToTile(const TileView& left,
                                "joined gather slot out of range");
           }
           const bool from_left = src < ln;
+          const TileView& side = from_left ? left : right;
           const TileColumnView& sc =
               from_left ? left.Col(src) : right.Col(src - ln);
           const uint32_t* psel = from_left ? lphys : rphys;
           const bool copy_s =
               from_left ? copy_left_strings : copy_right_strings;
-          ASSIGN_OR_RETURN(
-              TileColumnView, flat,
-              TileView::FlattenColumn(sc, count > 0 ? psel : nullptr, count,
-                                      arena, copy_s, sc.repr.alias_set));
-          cols.push_back(flat);
+          const bool borrow = from_left ? borrow_left : borrow_right;
+          if (borrow && sc.phys_rows == count) {
+            cols.push_back(sc);
+          } else if (indices_validated && count > 0 && psel != nullptr &&
+                     CanGatherFlat8(sc, side)) {
+            ASSIGN_OR_RETURN(TileColumnView, flat,
+                             GatherFlat8(sc, psel, count, arena));
+            cols.push_back(flat);
+          } else {
+            ASSIGN_OR_RETURN(
+                TileColumnView, flat,
+                TileView::FlattenColumn(sc, count > 0 ? psel : nullptr, count,
+                                        arena, copy_s, sc.repr.alias_set));
+            cols.push_back(flat);
+          }
           used_left |= from_left;
           used_right |= !from_left;
         }
         const RowPosition* dst_pos = nullptr;
         if (pos_side == TileJoinPositionSide::kLeft) {
-          RETURN_IF_FAIL(GatherPositionsInto(left, left_rows, arena, &dst_pos));
+          if (borrow_left) {
+            dst_pos = left.Positions();
+          } else {
+            RETURN_IF_FAIL(
+                GatherPositionsInto(left, left_rows, arena, &dst_pos));
+          }
         } else if (pos_side == TileJoinPositionSide::kRight) {
-          RETURN_IF_FAIL(
-              GatherPositionsInto(right, right_rows, arena, &dst_pos));
+          if (borrow_right) {
+            dst_pos = right.Positions();
+          } else {
+            RETURN_IF_FAIL(
+                GatherPositionsInto(right, right_rows, arena, &dst_pos));
+          }
         }
         TileView res;
         res.SetColumns(count, std::move(cols));
         res.SetPositions(dst_pos);
-        if (used_left && !copy_left_strings) {
+        if ((used_left && (borrow_left || !copy_left_strings)) ||
+            (borrow_left && pos_side == TileJoinPositionSide::kLeft &&
+             dst_pos != nullptr)) {
           for (const BufferPin& pin : left.Pins()) res.AddPin(pin);
         }
-        if (used_right && !copy_right_strings) {
+        if ((used_right && (borrow_right || !copy_right_strings)) ||
+            (borrow_right && pos_side == TileJoinPositionSide::kRight &&
+             dst_pos != nullptr)) {
           for (const BufferPin& pin : right.Pins()) res.AddPin(pin);
         }
         rollback.Release();
@@ -2097,14 +2225,40 @@ StatusOr<bool> TryEmitEmptyBuildProbeBatch(
   return true;
 }
 
+bool CanDirectArenaProbe(const JoinCtx& jc) noexcept {
+  if (jc.spilled || !jc.hash_index.HasUniqueKeys() ||
+      jc.key_mode != KeyMode::kInt64 || jc.any_null_safe ||
+      jc.spec.residual_predicate != nullptr) {
+    return false;
+  }
+  const JoinKind kind = jc.spec.kind;
+  const bool build_only_outer = KeepBuildUnmatched(jc.spec) &&
+                                !KeepProbeUnmatched(jc.spec) &&
+                                !(jc.spec.build_left && IsExistenceJoin(kind));
+  const bool is_anti =
+      !jc.spec.build_left &&
+      (kind == JoinKind::kAnti ||
+       (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
+  const bool is_mark = !jc.spec.build_left && kind == JoinKind::kMark;
+  if (!build_only_outer && !is_anti && !is_mark &&
+      ((kind != JoinKind::kInner && kind != JoinKind::kSemi) ||
+       KeepBuildUnmatched(jc.spec) || KeepProbeUnmatched(jc.spec))) {
+    return false;
+  }
+  return jc.build_tile && !jc.build_tile->Empty() &&
+         !jc.build_tile->HasSelection();
+}
+
 StatusOr<bool> TryProbeInt64Batch(
     const JoinCtx& jc, const TileView& probe_chunk, const Slots& probe_cols,
     size_t max_rows, bool check_rf, size_t* rcur, size_t* ccur,
     std::vector<uint32_t>* psel, std::vector<uint32_t>* bsel, JoinOutTile* out,
     OocHashProbeStats& stats, std::vector<uint8_t>* build_matched = nullptr,
     std::span<const size_t> output_columns = {},
-    PipelineWeights* weights = nullptr, const BuildIdEmitter& id_emitter = {}) {
+    PipelineWeights* weights = nullptr, const BuildIdEmitter& id_emitter = {},
+    bool probe_in_out_arena = false) {
   if (*rcur >= probe_chunk.Size() || out->Size() >= max_rows) return false;
+  const size_t start_r = *rcur;
   const bool encode = weights && !jc.match_counts.empty() &&
                       !output_columns.empty() && out->Empty() &&
                       max_rows <= weights->values.size() && *ccur == kNil;
@@ -2284,14 +2438,29 @@ StatusOr<bool> TryProbeInt64Batch(
     }
     const TileColumnView mark_col = mark_writer.Commit(take, null_count);
     TileView marked;
-    RETURN_IF_FAIL(TileView::GatherInto(probe_chunk, *psel, out->arena, &marked,
-                                        {}, /*copy_strings=*/true));
-    const RowPosition* pos = marked.Positions();
-    std::vector<TileColumnView> cols(marked.Columns().begin(),
-                                     marked.Columns().end());
-    cols.push_back(mark_col);
-    marked.SetColumns(take, std::move(cols));
-    if (pos != nullptr) marked.SetPositions(pos);
+    if (probe_in_out_arena && *rcur == 0 && take == n &&
+        !probe_chunk.HasSelection() && out->Empty()) {
+      std::vector<TileColumnView> cols(probe_chunk.Columns().begin(),
+                                       probe_chunk.Columns().end());
+      cols.push_back(mark_col);
+      marked.SetColumns(take, std::move(cols));
+      if (probe_chunk.HasPositions()) {
+        marked.SetPositions(probe_chunk.Positions());
+      }
+      for (const BufferPin& pin : probe_chunk.Pins()) {
+        marked.AddPin(pin);
+      }
+    } else {
+      RETURN_IF_FAIL(
+          TileView::GatherInto(probe_chunk, *psel, out->arena, &marked, {},
+                               /*copy_strings=*/!probe_in_out_arena));
+      const RowPosition* pos = marked.Positions();
+      std::vector<TileColumnView> cols(marked.Columns().begin(),
+                                       marked.Columns().end());
+      cols.push_back(mark_col);
+      marked.SetColumns(take, std::move(cols));
+      if (pos != nullptr) marked.SetPositions(pos);
+    }
     RETURN_IF_FAIL(out->AppendTile(std::move(marked)));
     *rcur += take;
     stats.actual_probe_rows += take;
@@ -2299,7 +2468,78 @@ StatusOr<bool> TryProbeInt64Batch(
     return true;
   }
 
-  while (*rcur < n && psel->size() < cap) {
+  const bool fast_unique_i64 =
+      unique_keys && !is_semi && !is_anti && !is_mark && !encode && !check_rf &&
+      !all_null_col && !col_has_nulls && probe_sel == nullptr && flat_i64 &&
+      *ccur == kNil &&
+      (direct.mode == PipelineJoinHashIndex::DirectMode::kArray ||
+       use_singleton || batched);
+  if (fast_unique_i64) {
+    const size_t take = std::min(cap, n - start_r);
+    psel->resize(take);
+    bsel->resize(take);
+    uint32_t* __restrict ps = psel->data();
+    uint32_t* __restrict bs = bsel->data();
+    size_t out_n = 0;
+    if (direct.mode == PipelineJoinHashIndex::DirectMode::kArray) {
+      const int64_t* __restrict keys = flat_ints + start_r;
+      const uint64_t min_u = static_cast<uint64_t>(direct.min_key);
+      const uint64_t span_m1 = direct.span_minus_1;
+      const uint32_t* __restrict heads = direct.heads;
+      for (size_t i = 0; i < take; ++i) {
+        const uint64_t off = static_cast<uint64_t>(keys[i]) - min_u;
+        if (off <= span_m1) {
+          const uint32_t h = heads[off];
+          if (h != PipelineJoinHashIndex::kDirectNil) {
+            ps[out_n] = static_cast<uint32_t>(start_r + i);
+            bs[out_n] = h;
+            ++out_n;
+          }
+        }
+      }
+    } else if (use_singleton) {
+      const int64_t* __restrict keys = flat_ints + start_r;
+      const int64_t skey = singleton->key;
+      const uint32_t srow =
+          static_cast<uint32_t>(index.RowIndex(singleton->entry));
+      for (size_t i = 0; i < take; ++i) {
+        if (keys[i] == skey) {
+          ps[out_n] = static_cast<uint32_t>(start_r + i);
+          bs[out_n] = srow;
+          ++out_n;
+        }
+      }
+    } else {
+      for (size_t off = 0; off < take; off += kProbeBatchSize) {
+        const size_t cnt = std::min(kProbeBatchSize, take - off);
+        const size_t base = start_r + off;
+        HashInt64Batch(flat_ints + base, cnt, hashes.data());
+        if (use_amac) {
+          ProbeInt64Amac(slots, flat_ints + base, hashes.data(), cnt,
+                         matches.data());
+        } else {
+          ProbeFlatAoS16Batch(slots.slots, slots.mask, flat_ints, nullptr, 0,
+                              base, cnt, matches.data(), hashes.data());
+          ++stats.jit_probe_batches;
+        }
+        for (size_t i = 0; i < cnt; ++i) {
+          const size_t entry = matches[i];
+          if (entry != kNil) {
+            ps[out_n] = static_cast<uint32_t>(base + i);
+            bs[out_n] = static_cast<uint32_t>(index.RowIndex(entry));
+            ++out_n;
+          }
+        }
+      }
+    }
+    psel->resize(out_n);
+    bsel->resize(out_n);
+    *rcur = start_r + take;
+    actual_probe = take;
+    if (count_small) df_rej = take - out_n;
+  }
+
+  while (!fast_unique_i64 && *rcur < n && psel->size() < cap) {
     const size_t r = *rcur;
     size_t entry = *ccur;
     if (entry == kNil) {
@@ -2401,14 +2641,45 @@ StatusOr<bool> TryProbeInt64Batch(
         }
       }
     }
+    const bool copy_probe_s = !probe_in_out_arena;
+    const bool probe_is_identity =
+        probe_in_out_arena &&
+        (unique_keys || is_semi || is_anti || is_mark || encode) &&
+        start_r == 0 && emitted == n && !probe_chunk.HasSelection();
     if (encode) {
       weights->size = emitted;
-      RETURN_IF_FAIL(out->AppendGather(
-          probe_chunk, *psel, std::span<const size_t>(jc.output_layout.probe),
-          /*copy_strings=*/true));
+      if (probe_is_identity && out->Empty() &&
+          !jc.output_layout.probe.empty() &&
+          std::ranges::all_of(jc.output_layout.probe, [&](size_t slot) {
+            return slot < probe_chunk.ColumnCount();
+          })) {
+        std::vector<TileColumnView> cols;
+        cols.reserve(jc.output_layout.probe.size());
+        for (const size_t slot : jc.output_layout.probe) {
+          cols.push_back(probe_chunk.Col(slot));
+        }
+        TileView borrowed;
+        borrowed.SetColumns(static_cast<uint32_t>(emitted), std::move(cols));
+        if (probe_chunk.HasPositions()) {
+          borrowed.SetPositions(probe_chunk.Positions());
+        }
+        for (const BufferPin& pin : probe_chunk.Pins()) {
+          borrowed.AddPin(pin);
+        }
+        RETURN_IF_FAIL(out->AppendTile(std::move(borrowed)));
+      } else {
+        RETURN_IF_FAIL(out->AppendGather(
+            probe_chunk, *psel, std::span<const size_t>(jc.output_layout.probe),
+            /*copy_strings=*/copy_probe_s));
+      }
     } else if (is_semi || is_anti) {
-      RETURN_IF_FAIL(out->AppendGather(probe_chunk, *psel, std::nullopt,
-                                       /*copy_strings=*/true));
+      if (probe_is_identity && out->Empty()) {
+        TileView borrowed = probe_chunk;
+        RETURN_IF_FAIL(out->AppendTile(std::move(borrowed)));
+      } else {
+        RETURN_IF_FAIL(out->AppendGather(probe_chunk, *psel, std::nullopt,
+                                         /*copy_strings=*/copy_probe_s));
+      }
     } else {
       bool repeated = false;
       if (!output_columns.empty()) {
@@ -2432,10 +2703,12 @@ StatusOr<bool> TryProbeInt64Batch(
           TileView joined;
           RETURN_IF_FAIL(GatherJoinedToTile(
               bl ? build_tile : probe_chunk, bl ? *bsel : *psel,
-              bl ? copy_build_s : true, bl ? probe_chunk : build_tile,
-              bl ? *psel : *bsel, bl ? true : copy_build_s,
-              TileJoinPositionSide::kLeft, output_columns, out->arena,
-              &joined));
+              bl ? copy_build_s : copy_probe_s, bl ? probe_chunk : build_tile,
+              bl ? *psel : *bsel, bl ? copy_probe_s : copy_build_s,
+              TileJoinPositionSide::kLeft, output_columns, out->arena, &joined,
+              /*borrow_left_identity=*/!bl && probe_is_identity,
+              /*borrow_right_identity=*/bl && probe_is_identity,
+              /*indices_validated=*/true));
           RETURN_IF_FAIL(out->AppendTile(std::move(joined)));
         }
       }
@@ -9289,6 +9562,80 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
       }
       continue;
     }
+    if (out_b.Empty() && !pw.draining_unmatched && !pw.probe_state.active &&
+        !pw.probe_eof && pw.active_probe_row >= pw.active_probe_tile.Size() &&
+        CanDirectArenaProbe(jc) && probe_source_ != nullptr) {
+      bool fallback_to_buffered = false;
+      for (size_t iter = 0; !pw.probe_eof && out_b.Empty(); ++iter) {
+        if (iter > 0) {
+          RETURN_IF_FAIL(PollCancel(ctx, iter));
+        }
+        const TileArena::Watermark pull_mark = arena.Mark();
+        TileView direct_tile;
+        ASSIGN_OR_RETURN(bool, has,
+                         probe_source_->NextTileParallel(
+                             ctx, worker_id, arena, &direct_tile, row_cap));
+        if (!has) {
+          pw.probe_eof = true;
+          arena.Rewind(pull_mark);
+          break;
+        }
+        probe_source_->RecordObservedRows(direct_tile.Size());
+        if (!pw.probe_ops.empty()) {
+          TileView next;
+          RETURN_IF_FAIL(ApplyOperatorChainTile(
+              ctx, pw.probe_ops, arena, &direct_tile, &next, &pw.probe_eof,
+              /*materialize_selection=*/true, &pw.probe_ops_kernel));
+          if (pw.probe_eof) {
+            parallel_probe_early_stop_.store(true, std::memory_order_release);
+          }
+        }
+        if (direct_tile.Empty()) {
+          direct_tile.Reset();
+          arena.Rewind(pull_mark);
+          continue;
+        }
+        size_t direct_row = 0;
+        size_t direct_chain = kNil;
+        bool probed_i64 = false;
+        if (direct_tile.Size() <= row_cap) {
+          ASSIGN_OR_RETURN(
+              bool, ok,
+              TryProbeInt64Batch(
+                  jc, direct_tile, probe_cols, row_cap, false, &direct_row,
+                  &direct_chain, &pw.probe_match_indices,
+                  &pw.build_match_indices, &out_b, pw.stats,
+                  parallel_drain_unmatched_ ? &jc.build_matched : nullptr,
+                  std::span<const size_t>(join_ctx_->output_layout.slots),
+                  weights, id_emitter, /*probe_in_out_arena=*/true));
+          probed_i64 = ok;
+        }
+        if (!probed_i64 || direct_row < direct_tile.Size()) {
+          RETURN_IF_FAIL(SaveTileSuffixToArena(direct_tile, direct_row,
+                                               pw.active_probe_arena,
+                                               &pw.active_probe_tile));
+          pw.active_probe_row = 0;
+          pw.batch_chain_cursor = direct_chain;
+          pw.tuple_probe_hashes_valid = false;
+          direct_tile.Reset();
+          if (out_b.Empty()) {
+            arena.Rewind(pull_mark);
+          }
+          fallback_to_buffered = true;
+          break;
+        }
+        if (out_b.Empty()) {
+          direct_tile.Reset();
+          arena.Rewind(pull_mark);
+          continue;
+        }
+      }
+      if (!fallback_to_buffered && !out_b.Empty() &&
+          (!join_ctx_->output_layout.slots.empty() || out_b.Size() >= row_cap ||
+           out_b.Size() >= row_cap / 2)) {
+        break;
+      }
+    }
     for (size_t iter = 0; !pw.probe_state.active; ++iter) {
       if (iter > 0) {
         RETURN_IF_FAIL(PollCancel(ctx, iter));
@@ -9658,6 +10005,102 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
         }
       }
       continue;
+    }
+    const bool use_reduced =
+        jc.semi_intake_completed && jc.reduced_probe_store != nullptr;
+    if (out_b.Empty() && !drain_unmatched_build_ &&
+        !active_probe_state_.active && !probe_eof_ &&
+        active_probe_row_ >= active_probe_tile_.Size() && !use_reduced &&
+        probe_source_ != nullptr && CanDirectArenaProbe(jc)) {
+      bool fallback_to_buffered = false;
+      for (size_t iter = 0; !probe_eof_ && out_b.Empty(); ++iter) {
+        if (iter > 0) {
+          RETURN_IF_FAIL(PollCancel(ctx, iter));
+        }
+        const TileArena::Watermark pull_mark = arena.Mark();
+        TileView direct_tile;
+        ASSIGN_OR_RETURN(
+            bool, has,
+            probe_source_->NextTile(ctx, arena, &direct_tile, row_cap));
+        if (!has) {
+          probe_eof_ = true;
+          probe_source_->MarkObservedComplete();
+          for (const auto& op : probe_ops_) {
+            if (op) op->MarkObservedComplete();
+          }
+          arena.Rewind(pull_mark);
+          break;
+        }
+        probe_source_->RecordObservedRows(direct_tile.Size());
+        if (!probe_ops_.empty()) {
+          TileView next;
+          auto remaining = std::span(probe_ops_);
+          RETURN_IF_FAIL(ApplyOperatorChainTile(
+              ctx, remaining, arena, &direct_tile, &next, &probe_eof_,
+              /*materialize_selection=*/true, &probe_ops_kernel_));
+        }
+        if (direct_tile.Empty()) {
+          direct_tile.Reset();
+          arena.Rewind(pull_mark);
+          continue;
+        }
+        capture_snap();
+        size_t direct_row = 0;
+        size_t direct_chain = kNil;
+        bool probed_i64 = false;
+        if (direct_tile.Size() <= row_cap) {
+          auto probed_or = TryProbeInt64Batch(
+              jc, direct_tile, probe_cols, row_cap, check_rf, &direct_row,
+              &direct_chain, &probe_match_indices_, &build_match_indices_,
+              &out_b, jc.probe_stats,
+              KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr,
+              std::span<const size_t>(join_ctx_->output_layout.slots), weights,
+              id_emitter, /*probe_in_out_arena=*/true);
+          if (!probed_or.HasValue()) {
+            // Preserve the already-pulled tile out of caller `arena` before
+            // `~JoinOutTile` rewinds `arena` on error rollback.
+            if (SaveTileSuffixToArena(direct_tile, 0, active_probe_arena_,
+                                      &active_probe_tile_) ==
+                Status::kSuccess) {
+              snap.active_probe_row = 0;
+              snap.batch_chain_cursor = kNil;
+              snap.tuple_probe_hashes_valid = false;
+            }
+            return probed_or.GetStatus();
+          }
+          probed_i64 = probed_or.Value();
+        }
+        if (!probed_i64 || direct_row < direct_tile.Size()) {
+          RETURN_IF_FAIL(SaveTileSuffixToArena(direct_tile, direct_row,
+                                               active_probe_arena_,
+                                               &active_probe_tile_));
+          active_probe_row_ = 0;
+          batch_chain_cursor_ = direct_chain;
+          tuple_probe_hashes_valid_ = false;
+          direct_tile.Reset();
+          if (out_b.Empty()) {
+            arena.Rewind(pull_mark);
+            snap.valid = false;
+          } else {
+            snap.active_probe_row = 0;
+            snap.batch_chain_cursor = direct_chain;
+            snap.tuple_probe_hashes_valid = false;
+          }
+          fallback_to_buffered = true;
+          break;
+        }
+        if (out_b.Empty()) {
+          direct_tile.Reset();
+          arena.Rewind(pull_mark);
+          snap.valid = false;
+          continue;
+        }
+      }
+      if (!fallback_to_buffered && !out_b.Empty() &&
+          (!join_ctx_->output_layout.slots.empty() || out_b.Size() >= row_cap ||
+           out_b.Size() >= row_cap / 2)) {
+        break;
+      }
     }
     for (size_t iter = 0; !active_probe_state_.active; ++iter) {
       if (iter > 0) {
