@@ -25,11 +25,6 @@
 namespace tinylamb {
 namespace {
 
-bool IsProbeOnly(JoinKind kind) {
-  return IsSemiJoinKind(kind) || IsAntiJoinKind(kind) ||
-         IsNullAwareAntiJoinKind(kind);
-}
-
 bool IsOrderedComparison(BinaryOperation operation) {
   switch (operation) {
     case BinaryOperation::kLessThan:
@@ -63,8 +58,8 @@ BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
       kind_(kind),
       comparison_(comparison),
       predicate_(std::move(predicate)),
-      schema_(IsProbeOnly(kind_) ? left_->GetSchema()
-                                 : left_->GetSchema() + right_->GetSchema()),
+      schema_(plan_detail::BuildJoinOutputSchema(left_->GetSchema(),
+                                                 right_->GetSchema(), kind_)),
       stats_(plan_detail::JoinedStats(
           left_->GetStats(), left_->GetSchema(), right_->GetStats(),
           right_->GetSchema(), kind_,

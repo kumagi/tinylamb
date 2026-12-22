@@ -4156,4 +4156,65 @@ TEST(CascadesTest, TopNNormalizesNullsAndGatesMultiKeyPrefixes) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, FullOuterJoinDecompositionClearsNullSupplyingConstraints) {
+  Memo m;
+  const Schema ls(
+      "l",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  const Schema rs(
+      "r",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  m.SetTableSchemas({{"l", ls}, {"r", rs}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const GroupId gf = m.EnsureDerivedGroup({"l", "r"}, "foj");
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp("l.id"), BinaryOperation::kEquals, ColumnValueExp("r.id"));
+  ASSERT_TRUE(m.AddExpression(
+      gf, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                            .children = {gl, gr},
+                            .predicate = pred,
+                            .join_type = 2}));
+
+  RuleSet rules;
+  for (const auto& r : RuleSet::Default().Rules()) {
+    if (r.Name() == "full_outer_join_decomposition") {
+      rules.Add(r);
+    }
+  }
+  ASSERT_EQ(rules.Rules().size(), 1U);
+  SearchEngine search(std::move(m), rules);
+  search.Explore(gf);
+
+  bool saw_union = false;
+  for (const auto& expr : search.GetMemo().Get(gf).expressions) {
+    if (expr.operation != LogicalOperator::kUnionAll) {
+      continue;
+    }
+    saw_union = true;
+    ASSERT_EQ(expr.output_schema.ColumnCount(), 4U);
+    for (size_t i = 0; i < 4; ++i) {
+      const Column& c = expr.output_schema.GetColumn(i);
+      EXPECT_FALSE(c.IsNotNull()) << "union slot=" << i;
+      EXPECT_NE(c.GetConstraint().ctype, Constraint::kPrimaryKey);
+      EXPECT_NE(c.GetConstraint().ctype, Constraint::kNotNull);
+    }
+    ASSERT_EQ(expr.children.size(), 2U);
+    const auto& lo_exprs = search.GetMemo().Get(expr.children[0]).expressions;
+    ASSERT_FALSE(lo_exprs.empty());
+    const Schema& lo_sc = lo_exprs.front().output_schema;
+    ASSERT_EQ(lo_sc.ColumnCount(), 4U);
+    EXPECT_TRUE(lo_sc.GetColumn(0).IsNotNull());
+    EXPECT_TRUE(lo_sc.GetColumn(1).IsNotNull());
+    EXPECT_FALSE(lo_sc.GetColumn(2).IsNotNull());
+    EXPECT_FALSE(lo_sc.GetColumn(3).IsNotNull());
+    EXPECT_NE(lo_sc.GetColumn(2).GetConstraint().ctype,
+              Constraint::kPrimaryKey);
+  }
+  EXPECT_TRUE(saw_union);
+}
+
 }  // namespace tinylamb::cascades

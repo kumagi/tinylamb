@@ -8,6 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2412,6 +2413,56 @@ TEST(PlanExtraTest, IndexRangeStatsSetsPostRangeCountsAndPreservesNulls) {
   EXPECT_EQ(hi_st.Column(0).NonNullCount() + hi_st.Column(0).NullCount(),
             hi_st.Rows());
   EXPECT_GE(hi_st.Column(0).Distinct(), 1U);
+}
+
+TEST(PlanExtraTest, OuterJoinsClearNotNullAndPrimaryKeyOnNullSupplyingSide) {
+  Column l_pk("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+  Column l_nn("v", ValueType::kInt64, Constraint(Constraint::kNotNull));
+  Column l_flag("f", ValueType::kInt64);
+  l_flag.SetNotNull(true);
+  Column r_pk("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+  Column r_nn("v", ValueType::kInt64, Constraint(Constraint::kNotNull));
+  Column r_flag("f", ValueType::kInt64);
+  r_flag.SetNotNull(true);
+  const Schema lsc("l", {l_pk, l_nn, l_flag});
+  const Schema rsc("r", {r_pk, r_nn, r_flag});
+  const Plan lp = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan rp = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const std::vector<ColumnName> lk{ColumnName("l", "id")};
+  const std::vector<ColumnName> rk{ColumnName("r", "id")};
+  const Expression lt_pred = BinaryExpressionExp(
+      ColumnValueExp(lk[0]), BinaryOperation::kLessThan, ColumnValueExp(rk[0]));
+  const auto check_side = [](const Schema& sc, size_t base, bool expect_nn) {
+    for (size_t i = 0; i < 3; ++i) {
+      const Column& c = sc.GetColumn(base + i);
+      EXPECT_EQ(c.IsNotNull(), expect_nn) << "slot=" << (base + i);
+      if (!expect_nn) {
+        EXPECT_NE(c.GetConstraint().ctype, Constraint::kPrimaryKey);
+        EXPECT_NE(c.GetConstraint().ctype, Constraint::kNotNull);
+      }
+    }
+  };
+
+  for (const auto& [kind, l_nn_ok, r_nn_ok] :
+       std::vector<std::tuple<JoinKind, bool, bool>>{
+           {JoinKind::kInner, true, true},
+           {JoinKind::kLeftOuter, true, false},
+           {JoinKind::kRightOuter, false, true},
+           {JoinKind::kFullOuter, false, false},
+           {JoinKind::kSingle, true, false},
+       }) {
+    const ProductPlan pp(lp, lk, rp, rk, kind);
+    const MergeJoinPlan mj(lp, lk, rp, rk, kind);
+    const BandJoinPlan bj(lp, lk, rp, rk, kind, BinaryOperation::kLessThan,
+                          lt_pred);
+
+    check_side(pp.GetSchema(), 0, l_nn_ok);
+    check_side(pp.GetSchema(), 3, r_nn_ok);
+    check_side(mj.GetSchema(), 0, l_nn_ok);
+    check_side(mj.GetSchema(), 3, r_nn_ok);
+    check_side(bj.GetSchema(), 0, l_nn_ok);
+    check_side(bj.GetSchema(), 3, r_nn_ok);
+  }
 }
 
 }  // namespace tinylamb

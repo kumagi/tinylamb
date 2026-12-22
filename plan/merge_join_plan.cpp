@@ -44,10 +44,8 @@ MergeJoinPlan::MergeJoinPlan(Plan left, std::vector<ColumnName> left_keys,
       right_keys_(std::move(right_keys)),
       kind_(kind),
       residual_(std::move(residual)),
-      schema_(IsSemiJoinKind(kind_) || IsAntiJoinKind(kind_) ||
-                      IsNullAwareAntiJoinKind(kind_)
-                  ? left_->GetSchema()
-                  : left_->GetSchema() + right_->GetSchema()),
+      schema_(plan_detail::BuildJoinOutputSchema(left_->GetSchema(),
+                                                 right_->GetSchema(), kind_)),
       stats_([&]() {
         const size_t lr = left_->EmitRowCount();
         const size_t rr = right_->EmitRowCount();

@@ -27,6 +27,19 @@ class ExecutorBase;
     const std::vector<ColumnName>& right_columns,
     const std::vector<ColumnName>& left_columns);
 
+namespace plan_detail {
+// Returns a copy of `schema` with NOT NULL and PRIMARY KEY constraints cleared
+// for a null-supplying outer/single join side.
+[[nodiscard]] Schema MakeNullableSchema(const Schema& schema);
+
+// Builds the canonical output schema for a join of `kind`, clearing NOT NULL
+// and PRIMARY KEY on null-supplying sides (LEFT/RIGHT/FULL OUTER and SINGLE).
+[[nodiscard]] Schema BuildJoinOutputSchema(const Schema& left,
+                                           const Schema& right, JoinKind kind,
+                                           const ColumnName& mark_column = {},
+                                           bool mark_null_aware = false);
+}  // namespace plan_detail
+
 class ProductPlan final : public PlanBase {
  public:
   ProductPlan(Plan left_src, std::vector<ColumnName> left_cols, Plan right_src,

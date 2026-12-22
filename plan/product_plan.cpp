@@ -43,36 +43,7 @@ Column MakeMarkColumn(const ColumnName& mark_column, bool mark_null_aware) {
   return mk;
 }
 
-Schema NullableRightSchema(const Schema& right) {
-  std::vector<Column> cols;
-  cols.reserve(right.ColumnCount());
-  for (size_t i = 0; i < right.ColumnCount(); ++i) {
-    Column c = right.GetColumn(i);
-    c.SetNotNull(false);
-    const Constraint cst = c.GetConstraint();
-    if (cst.ctype == Constraint::kNotNull ||
-        cst.ctype == Constraint::kPrimaryKey) {
-      c = c.WithConstraint(Constraint());
-    }
-    cols.push_back(std::move(c));
-  }
-  return Schema(right.Name(), std::move(cols));
-}
-
-Schema BuildJoinOutputSchema(const Schema& left, const Schema& right,
-                             JoinKind kind, const ColumnName& mark_column,
-                             bool mark_null_aware) {
-  if (IsSemiOrAntiJoinKind(kind)) {
-    return left;
-  }
-  if (kind == JoinKind::kMark) {
-    return left + Schema("", {MakeMarkColumn(mark_column, mark_null_aware)});
-  }
-  if (kind == JoinKind::kSingle) {
-    return left + NullableRightSchema(right);
-  }
-  return left + right;
-}
+using plan_detail::BuildJoinOutputSchema;
 using plan_detail::SatAdd;
 using plan_detail::SatMul;
 
@@ -230,6 +201,44 @@ std::string FormatHeader(const ProductPlan& p, std::string_view probe,
 }
 
 }  // namespace
+
+Schema plan_detail::MakeNullableSchema(const Schema& schema) {
+  std::vector<Column> cols;
+  cols.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    Column c = schema.GetColumn(i);
+    c.SetNotNull(false);
+    const Constraint cst = c.GetConstraint();
+    if (cst.ctype == Constraint::kNotNull ||
+        cst.ctype == Constraint::kPrimaryKey) {
+      c = c.WithConstraint(Constraint());
+    }
+    cols.push_back(std::move(c));
+  }
+  return Schema(schema.Name(), std::move(cols));
+}
+
+Schema plan_detail::BuildJoinOutputSchema(const Schema& left,
+                                          const Schema& right, JoinKind kind,
+                                          const ColumnName& mark_column,
+                                          bool mark_null_aware) {
+  if (IsSemiOrAntiJoinKind(kind)) {
+    return left;
+  }
+  if (kind == JoinKind::kMark) {
+    return left + Schema("", {MakeMarkColumn(mark_column, mark_null_aware)});
+  }
+  if (kind == JoinKind::kSingle || kind == JoinKind::kLeftOuter) {
+    return left + MakeNullableSchema(right);
+  }
+  if (kind == JoinKind::kRightOuter) {
+    return MakeNullableSchema(left) + right;
+  }
+  if (kind == JoinKind::kFullOuter) {
+    return MakeNullableSchema(left) + MakeNullableSchema(right);
+  }
+  return left + right;
+}
 
 bool SupportsLookupRangeType(ValueType t) {
   return t == ValueType::kInt64 || t == ValueType::kDate;

@@ -50,6 +50,7 @@
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/join_order/dphyp.hpp"
+#include "plan/product_plan.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -3835,7 +3836,10 @@ void RuleFullOuterDecomp(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   if (ls.ColumnCount() == 0 || rs.ColumnCount() == 0) {
     return;
   }
-  const Schema full = ls + rs;
+  const Schema null_ls = plan_detail::MakeNullableSchema(ls);
+  const Schema null_rs = plan_detail::MakeNullableSchema(rs);
+  const Schema lo_schema = ls + null_rs;
+  const Schema full = null_ls + null_rs;
   std::vector<NE> padded;
   padded.reserve(static_cast<size_t>(ls.ColumnCount() + rs.ColumnCount()));
   for (size_t i = 0; i < ls.ColumnCount(); ++i) {
@@ -3849,15 +3853,15 @@ void RuleFullOuterDecomp(const Bindings& b, Memo& m, GroupId g, const LE& e) {
       std::to_string(lid) + ":" + std::to_string(rid) + ":" +
       (e.predicate ? (*e.predicate)->ToString() : std::string("<null>")) + ":" +
       TargetListFingerprint(e.target_list);
-  const StrVec& rels = m.Get(g).relations;
+  const StrVec rels = m.Get(g).relations;
   const GroupId lo = m.EnsureDerivedGroup(rels, "full_to_left_outer:" + sfx);
   const GroupId aj = m.EnsureDerivedGroup(rels, "full_to_anti_join:" + sfx);
   const GroupId pg = m.EnsureDerivedGroup(rels, "full_to_padded_anti:" + sfx);
-  if (OneOf(g, lo, aj, pg)) {
+  if (OneOf(kInvalidGroup, lo, aj, pg) || OneOf(g, lo, aj, pg)) {
     return;
   }
   m.AddExpression(lo, MakeBin(LO::kOuterJoin, lid, rid, e.predicate,
-                              e.target_list, full, 0));
+                              e.target_list, lo_schema, 0));
   m.AddExpression(aj, MakeBin(LO::kAntiJoin, rid, lid, e.predicate, {}, rs));
   m.AddExpression(pg, MakeProj(aj, std::move(padded), full));
   m.AddExpression(
