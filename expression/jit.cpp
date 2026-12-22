@@ -2728,6 +2728,7 @@ struct JitInt64Kernels::Impl {
     StageProgram stage_ir;
     StageOptResult filter_opt;
     vector<StageOptResult> proj_opts;
+    vector<StageAggBinding> reduce_aggs;
     bool use_opt_facts{false};
     bool wp_all_unchecked{false};
     uint16_t prefer_vector_width{0};
@@ -2803,18 +2804,37 @@ struct JitInt64Kernels::Impl {
   using FusedSumFn = uint64_t (*)(const LambScalar::Input*, const int64_t*,
                                   uint64_t, const LambScalar::Input*,
                                   const int64_t*, ExactF64Sum*, int32_t);
+  struct ReduceExecDesc {
+    const LambScalar::Input* const* expr_inputs{nullptr};  // 0
+    const int64_t* const* expr_literals{nullptr};          // 1
+    const int64_t* const* direct_vals{nullptr};            // 2
+    const uint64_t* const* direct_nulls{nullptr};          // 3
+    const LambScalar::Input* filter_inputs{nullptr};       // 4
+    const int64_t* filter_literals{nullptr};               // 5
+    const uint32_t* selection{nullptr};                    // 6
+    ExactF64Sum* const* exact_sums{nullptr};               // 7
+    const int32_t* window_bases{nullptr};                  // 8
+    ExactF64MissBuf* miss_buf{nullptr};                    // 9
+    const uint32_t* val_offsets{nullptr};                  // 10
+    uint32_t* miss_counts{nullptr};                        // 11
+    int32_t* first_miss_w0{nullptr};                       // 12
+  };
+  static_assert(sizeof(ReduceExecDesc) == 13 * sizeof(void*));
+  using ReduceFn = uint64_t (*)(const ReduceExecDesc*, uint8_t*, uint64_t);
   static OptK Compile(
       span<const LambScalar* const> programs, const LambScalar* filter,
       span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
       LambScalar::Columns columns = {},
       LambScalar::DecimalInputs decimal_inputs = {},
       bool compile_on_miss = true, const StageProgram* stage = nullptr,
-      bool fused_sum_double = false, const StageInputGuards* guards = nullptr);
+      bool fused_sum_double = false, const StageInputGuards* guards = nullptr,
+      span<const StageAggBinding> reduce_aggs = {});
 #ifdef TINYLAMB_HAS_LLVM
   StageFn CompileVariantUnlocked(
       Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
       bool* permanent_error) const;
   StageFn EnsureVariant(Variant v) noexcept;
+  ReduceFn EnsureReduceFn(bool two_limb) noexcept;
 #endif
   struct SameFrameAlias {
     uint32_t frame{};
@@ -2834,6 +2854,19 @@ struct JitInt64Kernels::Impl {
   vector<SameFrameAlias> same_frame_aliases;
   PackedFn packed_selection{};
   FusedSumFn fused_sum{};
+  array<std::atomic<ReduceFn>, 2> reduce_fns{};  // 0 = 3-limb, 1 = 2-limb
+  array<std::atomic<uint64_t>, 2> reduce_failed_epoch{};
+#ifdef TINYLAMB_HAS_LLVM
+  array<shared_ptr<const jit_detail::CompiledModuleHandle>, 2> reduce_jits{};
+#endif
+  vector<StageAggBinding> reduce_aggs;
+  AggStateLayout reduce_layout;
+  vector<uint32_t> reduce_val_offsets;
+  size_t reduce_expr_count{0};
+  bool is_reduce{false};
+  bool reduce_all_sum_double{false};
+  bool reduce_any_sum_double{false};
+  bool reduce_default_two_limb{false};
   array<JitPackedLayout, kMaxJitCols> layouts{};
   size_t column_count{};
   size_t cache_charged_bytes{};
@@ -3001,6 +3034,7 @@ class CodegenBuilder {
     kSingleWarm = 3,
     kSingleGen = 4,
     kPackedEdge = 5,
+    kReduceSel = 6,
   };
   enum class GroupAggMode : uint8_t {
     kEntry = 0,
@@ -3027,7 +3061,9 @@ class CodegenBuilder {
                  StageVariant variant = StageVariant::kEntry,
                  LFn* precreated_outer = nullptr, bool wp_all_unchecked = false,
                  const StageOptResult* precomputed_filter_opt = nullptr,
-                 span<const StageOptResult> precomputed_proj_opts = {});
+                 span<const StageOptResult> precomputed_proj_opts = {},
+                 span<const StageAggBinding> reduce_aggs = {},
+                 bool reduce_two_limb = false);
 
  private:
   struct AliasTag {
@@ -3373,14 +3409,119 @@ OptK JitInt64Kernels::LookupFusedSumDouble(const LambScalar& expr,
                        /*compile_on_miss=*/false, stage,
                        /*fused_sum_double=*/true);
 }
+namespace {
+[[nodiscard]] AggregationType StageAggToAggregationType(
+    JitStageAggKind kind) noexcept {
+  using enum JitStageAggKind;
+  switch (kind) {
+    case kCountStar:
+    case kCountExpr:
+      return AggregationType::kCount;
+    case kSumInt64:
+    case kSumDouble:
+      return AggregationType::kSum;
+    case kMinInt64:
+    case kMinDouble:
+      return AggregationType::kMin;
+    case kMaxInt64:
+    case kMaxDouble:
+      return AggregationType::kMax;
+  }
+  return AggregationType::kCount;
+}
+[[nodiscard]] bool ReduceAggDecomposable(JitStageAggKind kind) noexcept {
+  const AggregateTraits tr =
+      GetAggregateTraits(StageAggToAggregationType(kind));
+  return tr.ignores_nulls_default &&
+         (tr.count_decomposable || tr.self_decomposable ||
+          tr.supports_partial_mode);
+}
+[[nodiscard]] bool ValidReduceStageArgs(
+    span<const StageAggBinding> aggs, span<const LambScalar* const> exprs,
+    const LambScalar* filter, const StageInputGuards* guards) noexcept {
+  if (aggs.empty() || aggs.size() > kMaxReduceStageAggs) return false;
+  if (filter != nullptr && (!filter->outputs.empty() || !filter->Valid() ||
+                            !filter->IsPredicate() || filter->NeedsArena())) {
+    return false;
+  }
+  for (const LambScalar* e : exprs) {
+    if (e == nullptr || !e->Valid() || e->NeedsArena() ||
+        (!e->outputs.empty() && exprs.size() != 1U)) {
+      return false;
+    }
+  }
+  if (guards != nullptr) {
+    const bool single_frame = (filter != nullptr && exprs.empty()) ||
+                              (filter == nullptr && exprs.size() == 1U);
+    if (!single_frame) return false;
+  }
+  using enum JitStageAggKind;
+  for (const auto& a : aggs) {
+    if (a.spec.polymorphic || !ReduceAggDecomposable(a.spec.kind)) return false;
+    if (a.spec.kind == kCountStar) {
+      if (a.expr_index != StageAggBinding::kDirectInput || a.root_index != 0)
+        return false;
+      continue;
+    }
+    if (a.expr_index == StageAggBinding::kDirectInput) {
+      if (a.root_index != 0) return false;
+      continue;
+    }
+    if (a.expr_index >= exprs.size()) return false;
+    const LambScalar& prog = *exprs[a.expr_index];
+    const size_t nroots = prog.outputs.empty() ? 1U : prog.outputs.size();
+    if (a.root_index >= nroots) return false;
+    const uint32_t rid = prog.outputs.empty()
+                             ? static_cast<uint32_t>(prog.code.size() - 1U)
+                             : prog.outputs[a.root_index];
+    const ValueType vt = prog.code[rid].type;
+    switch (a.spec.kind) {
+      case kCountStar:
+      case kCountExpr:
+        break;
+      case kSumInt64:
+      case kMinInt64:
+      case kMaxInt64:
+        if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+            vt != ValueType::kTime) {
+          return false;
+        }
+        break;
+      case kSumDouble:
+      case kMinDouble:
+      case kMaxDouble:
+        if (vt != ValueType::kDouble) return false;
+        break;
+    }
+  }
+  return true;
+}
+}  // namespace
+OptK JitInt64Kernels::CompileReduceStage(span<const StageAggBinding> aggs,
+                                         span<const LambScalar* const> exprs,
+                                         const LambScalar* filter,
+                                         const StageProgram* stage,
+                                         const StageInputGuards* guards) {
+  if (!ValidReduceStageArgs(aggs, exprs, filter, guards)) return std::nullopt;
+  return Impl::Compile(exprs, filter, {}, {}, {}, {},
+                       /*compile_on_miss=*/true, stage,
+                       /*fused_sum_double=*/false, guards, aggs);
+}
+OptK JitInt64Kernels::LookupReduceStage(span<const StageAggBinding> aggs,
+                                        span<const LambScalar* const> exprs,
+                                        const LambScalar* filter,
+                                        const StageProgram* stage) {
+  if (!ValidReduceStageArgs(aggs, exprs, filter, nullptr)) return std::nullopt;
+  return Impl::Compile(exprs, filter, {}, {}, {}, {},
+                       /*compile_on_miss=*/false, stage,
+                       /*fused_sum_double=*/false, nullptr, aggs);
+}
 #ifndef TINYLAMB_HAS_LLVM
-OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const>,
-                                    const LambScalar*,
-                                    span<const JitPackedLayout>,
-                                    span<const uint8_t>, LambScalar::Columns,
-                                    LambScalar::DecimalInputs, bool,
-                                    const StageProgram*, bool,
-                                    const StageInputGuards*) {
+OptK JitInt64Kernels::Impl::Compile(
+    span<const LambScalar* const>, const LambScalar*,
+    span<const JitPackedLayout>, span<const uint8_t>, LambScalar::Columns,
+    LambScalar::DecimalInputs, bool, const StageProgram*, bool,
+    const StageInputGuards*, span<const StageAggBinding>) {
   return std::nullopt;
 }
 #else
@@ -3459,8 +3600,9 @@ OptK JitInt64Kernels::Impl::Compile(
     span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
     LambScalar::Columns columns, LambScalar::DecimalInputs decimal_inputs,
     bool compile_on_miss, const StageProgram* stage, bool fused_sum_double,
-    const StageInputGuards* guards) {
-  if ((!filter && programs.empty()) ||
+    const StageInputGuards* guards, span<const StageAggBinding> reduce_aggs) {
+  const bool is_reduce = !reduce_aggs.empty();
+  if ((!filter && programs.empty() && !is_reduce) ||
       (filter && (!filter->outputs.empty() || !filter->Valid() ||
                   !filter->IsPredicate())))
     return std::nullopt;
@@ -3490,7 +3632,8 @@ OptK JitInt64Kernels::Impl::Compile(
   // (filter and each projection have independent slot spaces; a single
   // multi-root DAG already satisfies single_frame).
   if (guards != nullptr && !single_frame) return std::nullopt;
-  if (stage != nullptr && !stage->ValidFor(filter, programs))
+  if (stage != nullptr &&
+      !stage->ValidFor(filter, programs, reduce_aggs.size()))
     return std::nullopt;
   const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
@@ -3629,12 +3772,31 @@ OptK JitInt64Kernels::Impl::Compile(
       }
       stage_ir = &owned_stage;
     }
-    if (use_opt_facts && !stage_ir->ValidFor(filter, programs)) {
+    if (use_opt_facts &&
+        !stage_ir->ValidFor(filter, programs, reduce_aggs.size())) {
       return std::nullopt;
     }
   } else {
     owned_stage = StageProgram::Build(filter, programs);
-    if (!owned_stage.ValidFor(filter, programs)) return std::nullopt;
+    if (is_reduce) {
+      const uint32_t cur_dom =
+          static_cast<uint32_t>(owned_stage.domains.size() - 1U);
+      const auto barrier = owned_stage.ops.back();
+      owned_stage.ops.pop_back();
+      for (size_t a = 0; a < reduce_aggs.size(); ++a) {
+        owned_stage.ops.push_back(StageProgram::Op{
+            .kind = StageProgram::OpKind::kAggUpdate,
+            .regime = ErrorRegime::kStrict,
+            .domain_in = cur_dom,
+            .domain_out = cur_dom,
+            .scalar_id = static_cast<uint32_t>(a),
+            .aux = reduce_aggs[a].expr_index,
+        });
+      }
+      owned_stage.ops.push_back(barrier);
+    }
+    if (!owned_stage.ValidFor(filter, programs, reduce_aggs.size()))
+      return std::nullopt;
     stage_ir = &owned_stage;
   }
   // U4d: every pure, error-sinkable fixed-width stage (and compact <=4-column
@@ -3642,7 +3804,8 @@ OptK JitInt64Kernels::Impl::Compile(
   // the lean Tier A pipeline.
   const bool want_simd = (layouts.empty() || layouts.size() <= 4U) &&
                          stage_ir->CanSinkErrors() &&
-                         CanEmitSimdStage(programs, filter);
+                         ((is_reduce && !filter && programs.empty()) ||
+                          CanEmitSimdStage(programs, filter));
   // Only explicit <W x T> SIMD stages use the lean Tier A pipeline; non-SIMD
   // scalar loops need Tier B (O2) so LoopVectorize/SLPVectorize can run.
   const bool lean_stage = want_simd;
@@ -3659,13 +3822,30 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     }
   }
-  constexpr uint8_t kStageAbiVersion = 9;
+  constexpr uint8_t kStageAbiVersion = 10;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
   key.push_back(static_cast<char>(jit_detail::IsJitOptDisabled()));
   key.push_back(static_cast<char>(simd_width));
   key.push_back(static_cast<char>(fused_sum_double));
+  key.push_back(static_cast<char>(is_reduce));
+  if (is_reduce) {
+    key.push_back(static_cast<char>(reduce_aggs.size()));
+    for (const auto& a : reduce_aggs) {
+      key.push_back(static_cast<char>(a.spec.kind));
+      key.push_back(static_cast<char>(a.spec.meta_kind_byte));
+      const uint8_t bits = static_cast<uint8_t>(
+          (a.spec.nullable ? 1U : 0U) | (a.spec.logical ? 2U : 0U) |
+          (a.spec.lazy_exact_f64 ? 4U : 0U) | (a.spec.needs_count ? 8U : 0U) |
+          (a.spec.polymorphic ? 16U : 0U));
+      key.push_back(static_cast<char>(bits));
+      key.append(reinterpret_cast<const char*>(&a.expr_index),
+                 sizeof(a.expr_index));
+      key.append(reinterpret_cast<const char*>(&a.root_index),
+                 sizeof(a.root_index));
+    }
+  }
   key.push_back(static_cast<char>(PreferWidthCacheTag(prefer_w)));
   bool needs_arena = filter && filter->NeedsArena();
   // A constant FOR input (width zero) still uses the compressed ABI.
@@ -4020,7 +4200,8 @@ OptK JitInt64Kernels::Impl::Compile(
           if (diag_bytes > 0 && !impl->output_charge.TryAdd(diag_bytes))
             return nullptr;
         }
-        const bool uses_lazy = layouts.empty() && !fused_sum_double;
+        const bool uses_lazy =
+            layouts.empty() && !fused_sum_double && !is_reduce;
         size_t initial_jit_bytes = 0;
         if (uses_lazy) {
           // L18: snapshot lowered frames + StageOptResult values (never raw
@@ -4108,6 +4289,84 @@ OptK JitInt64Kernels::Impl::Compile(
           if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
           impl->recipe = std::move(rec);
           impl->is_stage = true;
+        } else if (is_reduce) {
+          impl->is_reduce = true;
+          impl->cache_key = key;
+          impl->reduce_expr_count = programs.size();
+          impl->reduce_aggs.assign(reduce_aggs.begin(), reduce_aggs.end());
+          vector<JitGroupAggSpec> specs;
+          specs.reserve(reduce_aggs.size());
+          size_t na_f64 = 0;
+          bool all_f64 = true;
+          for (const auto& a : reduce_aggs) {
+            specs.push_back(a.spec);
+            if (a.spec.kind == JitStageAggKind::kSumDouble) {
+              ++na_f64;
+            } else {
+              all_f64 = false;
+            }
+          }
+          impl->reduce_layout = AggStateLayout::Build(specs);
+          impl->reduce_val_offsets.resize(reduce_aggs.size(), 0);
+          for (size_t a = 0; a < reduce_aggs.size(); ++a) {
+            impl->reduce_val_offsets[a] =
+                impl->reduce_layout.fields[a].value_offset;
+          }
+          impl->reduce_any_sum_double = na_f64 > 0;
+          impl->reduce_all_sum_double = all_f64;
+          impl->reduce_default_two_limb = na_f64 >= 3U;
+          auto rec = std::make_unique<StageRecipe>();
+          if (filter) rec->filter = *filter;
+          rec->programs.reserve(programs.size());
+          rec->program_ptrs.reserve(programs.size());
+          for (const LambScalar* p : programs) {
+            rec->programs.push_back(*p);
+            rec->program_ptrs.push_back(&rec->programs.back());
+          }
+          rec->links = links;
+          rec->stage_ir = *stage_ir;
+          rec->reduce_aggs = impl->reduce_aggs;
+          rec->use_opt_facts = use_opt_facts;
+          rec->wp_all_unchecked = emit_wp_unchecked;
+          rec->prefer_vector_width = prefer_w;
+          if (use_opt_facts) {
+            AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, columns,
+                               effective_guards, emit_wp_unchecked,
+                               &rec->filter_opt, &rec->proj_opts);
+          }
+          const size_t meta_bytes =
+              rec->EstimateBytes() + impl->cache_key.capacity() +
+              impl->reduce_aggs.capacity() * sizeof(StageAggBinding) +
+              impl->reduce_val_offsets.capacity() * sizeof(uint32_t);
+          if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
+          impl->recipe = std::move(rec);
+          const bool init_2l = impl->reduce_default_two_limb;
+          const size_t slot = init_2l ? 1U : 0U;
+          const char* sym =
+              init_2l ? "tinylamb_reduce_stage_2l" : "tinylamb_reduce_stage";
+          const LambScalar* flt =
+              impl->recipe->filter ? &*impl->recipe->filter : nullptr;
+          const StageOptResult* flt_opt =
+              (use_opt_facts && flt) ? &impl->recipe->filter_opt : nullptr;
+          const span<const StageOptResult> p_opts =
+              use_opt_facts
+                  ? span<const StageOptResult>{impl->recipe->proj_opts}
+                  : span<const StageOptResult>{};
+          IrUnit unit(sym);
+          CodegenBuilder(unit).EmitStage(
+              impl->recipe->program_ptrs, flt, {}, {}, impl->recipe->links, {},
+              impl->recipe->stage_ir, simd_width, /*fused_sum_double=*/false,
+              use_opt_facts, nullptr, {}, CodegenBuilder::StageVariant::kEntry,
+              nullptr, emit_wp_unchecked, flt_opt, p_opts, impl->reduce_aggs,
+              init_2l);
+          ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
+          auto jit = unit.Compile(sym, tier);
+          if (!jit) return nullptr;
+          ReduceFn rfn = jit->Lookup<ReduceFn>(sym);
+          if (!rfn) return nullptr;
+          initial_jit_bytes = jit->ChargedBytes();
+          impl->reduce_jits[slot] = std::move(jit);
+          impl->reduce_fns[slot].store(rfn, std::memory_order_release);
         } else {
           const auto sym = fused_sum_double ? "tinylamb_fused_sum_double"
                                             : "tinylamb_scalar_stage";
@@ -4355,6 +4614,315 @@ uint64_t JitInt64Kernels::RunFusedSumDouble(
   } catch (const std::bad_alloc&) {
     return UINT64_MAX;
   }
+  return matched;
+}
+
+namespace {
+[[nodiscard]] int32_t ClampK5bW0(int32_t w0) noexcept {
+  return std::clamp(w0, ExactF64Sum::kMinWindowBase,
+                    ExactF64Sum::kMaxWindowBase);
+}
+[[nodiscard]] int32_t AutoPickW0FromDirect(const int64_t* vals,
+                                           const uint64_t* nulls,
+                                           const uint32_t* selection,
+                                           uint64_t count) noexcept {
+  if (!vals || count == 0) return -1;
+  const uint64_t lim = std::min<uint64_t>(count, 64);
+  for (uint64_t i = 0; i < lim; ++i) {
+    const uint64_t row = selection != nullptr ? selection[i] : i;
+    if (nulls != nullptr && ((nulls[row >> 6] >> (row & 63U)) & 1ULL) != 0ULL) {
+      continue;
+    }
+    const auto bits = static_cast<uint64_t>(vals[row]);
+    const uint32_t exp = static_cast<uint32_t>((bits >> 52) & 0x7FFULL);
+    if (exp >= 1U && exp <= 2046U) {
+      return ClampK5bW0(static_cast<int32_t>((exp - 1U) >> 5));
+    }
+  }
+  return -1;
+}
+}  // namespace
+
+TINYLAMB_JIT_CALL_BOUNDARY
+uint64_t JitInt64Kernels::RunReduceStage(
+    const ReduceStageArgs& args) const noexcept {
+  if (!impl_ || !impl_->is_reduce) return UINT64_MAX;
+  const size_t na = impl_->reduce_aggs.size();
+  if (na == 0 || na > kMaxReduceStageAggs) return UINT64_MAX;
+  if (!impl_->reduce_all_sum_double && args.state_buf == nullptr) {
+    return UINT64_MAX;
+  }
+  if (impl_->filtered &&
+      !impl_->filter_bindings.Accepts(args.filter_inputs, args.filter_literals))
+    return UINT64_MAX;
+  for (size_t e = 0; e < impl_->reduce_expr_count; ++e) {
+    const auto& req = impl_->output_bindings[e];
+    const LambScalar::Input* ein =
+        args.expr_inputs != nullptr ? args.expr_inputs[e] : nullptr;
+    const int64_t* elit =
+        args.expr_literals != nullptr ? args.expr_literals[e] : nullptr;
+    if (!req.Accepts(ein, elit)) return UINT64_MAX;
+  }
+  if (args.count == 0) return 0;
+
+  using enum JitStageAggKind;
+  const auto& layout = impl_->reduce_layout;
+  array<ExactF64Sum*, kMaxReduceStageAggs> dst_exact{};
+  array<int32_t, kMaxReduceStageAggs> w0_arr{};
+  const bool any_sum_double = impl_->reduce_any_sum_double;
+  bool any_wants_3 = false;
+  bool any_wants_2 = false;
+  for (size_t a = 0; a < na; ++a) {
+    const auto& binding = impl_->reduce_aggs[a];
+    const auto& spec = binding.spec;
+    const bool is_direct = binding.expr_index == StageAggBinding::kDirectInput;
+    const int64_t* dval = (is_direct && args.direct_vals != nullptr)
+                              ? args.direct_vals[a]
+                              : nullptr;
+    const uint64_t* dnull = (is_direct && args.direct_nulls != nullptr)
+                                ? args.direct_nulls[a]
+                                : nullptr;
+    if (is_direct && spec.kind != kCountStar && spec.kind != kCountExpr &&
+        dval == nullptr) {
+      return UINT64_MAX;
+    }
+    if (spec.kind == kSumDouble) {
+      ExactF64Sum* dst =
+          (args.exact_sums != nullptr) ? args.exact_sums[a] : nullptr;
+      if (dst == nullptr) {
+        if (spec.lazy_exact_f64 || args.state_buf == nullptr) return UINT64_MAX;
+        std::memcpy(&dst, args.state_buf + layout.fields[a].value_offset,
+                    sizeof(dst));
+        if (dst == nullptr) return UINT64_MAX;
+      }
+      dst_exact[a] = dst;
+      int32_t w0 = 31;
+      if (args.window_hints != nullptr) {
+        auto& h = args.window_hints[a];
+        if (h.w0 >= ExactF64Sum::kMinWindowBase &&
+            h.w0 <= ExactF64Sum::kMaxWindowBase) {
+          w0 = h.w0;
+        } else if (is_direct && dval != nullptr) {
+          const int32_t picked =
+              AutoPickW0FromDirect(dval, spec.nullable ? dnull : nullptr,
+                                   args.selection, args.count);
+          if (picked > 0) {
+            w0 = picked;
+            h.w0 = static_cast<int8_t>(picked);
+          }
+        }
+        if (h.limbs == 0U) {
+          h.limbs = impl_->reduce_default_two_limb ? 2U : 3U;
+        }
+        if (h.limbs == 2U) {
+          any_wants_2 = true;
+        } else {
+          any_wants_3 = true;
+        }
+      }
+      w0_arr[a] = ClampK5bW0(w0);
+    }
+  }
+  const bool want_two_limb =
+      any_sum_double &&
+      (args.window_hints == nullptr ? impl_->reduce_default_two_limb
+                                    : (any_wants_2 && !any_wants_3));
+
+  const size_t slot = want_two_limb ? 1U : 0U;
+  Impl::ReduceFn fn = impl_->reduce_fns[slot].load(std::memory_order_acquire);
+#ifdef TINYLAMB_HAS_LLVM
+  if (!fn) fn = impl_->EnsureReduceFn(want_two_limb);
+#endif
+  if (!fn) return UINT64_MAX;
+
+  array<uint32_t, kMaxReduceStageAggs> miss_counts{};
+  array<int32_t, kMaxReduceStageAggs> first_miss_w0{};
+  first_miss_w0.fill(-1);
+  if (args.miss_buf != nullptr) args.miss_buf->count = 0;
+
+  Impl::ReduceExecDesc desc{
+      .expr_inputs = args.expr_inputs,
+      .expr_literals = args.expr_literals,
+      .direct_vals = args.direct_vals,
+      .direct_nulls = args.direct_nulls,
+      .filter_inputs = args.filter_inputs,
+      .filter_literals = args.filter_literals,
+      .selection = args.selection,
+      .exact_sums = args.exact_sums,
+      .window_bases = w0_arr.data(),
+      .miss_buf = args.miss_buf,
+      .val_offsets = impl_->reduce_val_offsets.data(),
+      .miss_counts = miss_counts.data(),
+      .first_miss_w0 = first_miss_w0.data(),
+  };
+
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_->reduce_jits[slot]) {
+    impl_->reduce_jits[slot]->RecordExecution(args.count);
+  }
+#endif
+
+  auto update_hints = [&](uint64_t matched_rows) noexcept {
+    if (args.window_hints == nullptr || !any_sum_double) return;
+    const uint32_t promote_thr = std::max<uint32_t>(
+        4U, static_cast<uint32_t>(std::min<uint64_t>(matched_rows, UINT32_MAX) /
+                                  50U));
+    for (size_t a = 0; a < na; ++a) {
+      if (impl_->reduce_aggs[a].spec.kind != kSumDouble) continue;
+      auto& h = args.window_hints[a];
+      const bool was_unset = h.w0 < ExactF64Sum::kMinWindowBase ||
+                             h.w0 > ExactF64Sum::kMaxWindowBase;
+      if (was_unset) {
+        if (first_miss_w0[a] >= ExactF64Sum::kMinWindowBase) {
+          h.w0 = static_cast<int8_t>(first_miss_w0[a]);
+        } else if (matched_rows > 0) {
+          h.w0 = static_cast<int8_t>(w0_arr[a]);
+        }
+      } else if (want_two_limb && miss_counts[a] > promote_thr) {
+        h.limbs = 3U;
+      }
+    }
+  };
+
+  if (args.count <= ExactF64Sum::kWindowMaxRows) {
+    const uint64_t matched = fn(&desc, args.state_buf, args.count);
+    if (matched == UINT64_MAX) {
+      if (args.miss_buf != nullptr) args.miss_buf->count = 0;
+      return UINT64_MAX;
+    }
+    update_hints(matched);
+    return matched;
+  }
+
+  // L20 multi-tile (> 1024 rows): accumulate into an empty local buffer and
+  // merge only on full success so SQL error / overflow / miss-buf exhaustion
+  // on a later tile leaves caller state untouched.
+  array<uint64_t, 64> stack_state{};
+  uint8_t* local_state = nullptr;
+  vector<uint64_t> heap_state;
+  if (args.state_buf != nullptr) {
+    if (layout.record_bytes <= sizeof(stack_state)) {
+      local_state = reinterpret_cast<uint8_t*>(stack_state.data());
+    } else {
+      try {
+        heap_state.assign((layout.record_bytes + 7U) / 8U, 0);
+      } catch (...) {
+        return UINT64_MAX;
+      }
+      local_state = reinterpret_cast<uint8_t*>(heap_state.data());
+    }
+    for (size_t a = 0; a < na; ++a) {
+      const auto& f = layout.fields[a];
+      if (f.has_nan_bit && AggStateLayout::TestBit(
+                               args.state_buf, layout.nan_offset, f.nan_bit)) {
+        return UINT64_MAX;
+      }
+    }
+  }
+  array<ExactF64Sum, kMaxReduceStageAggs> local_exact;
+  array<ExactF64Sum*, kMaxReduceStageAggs> local_exact_ptrs{};
+  if (any_sum_double) {
+    for (size_t a = 0; a < na; ++a) {
+      if (impl_->reduce_aggs[a].spec.kind == kSumDouble) {
+        local_exact_ptrs[a] = &local_exact[a];
+      }
+    }
+    desc.exact_sums = local_exact_ptrs.data();
+  }
+  const uint64_t matched = fn(&desc, local_state, args.count);
+  if (matched == UINT64_MAX) {
+    if (args.miss_buf != nullptr) args.miss_buf->count = 0;
+    return UINT64_MAX;
+  }
+  array<int64_t, kMaxReduceStageAggs> merged_cnt{};
+  if (args.state_buf != nullptr) {
+    for (size_t a = 0; a < na; ++a) {
+      const auto& f = layout.fields[a];
+      if (!f.has_count) continue;
+      const int64_t c0 =
+          AggStateLayout::LoadI64(args.state_buf, f.count_offset);
+      const int64_t c1 = AggStateLayout::LoadI64(local_state, f.count_offset);
+      if (__builtin_add_overflow(c0, c1, &merged_cnt[a])) return UINT64_MAX;
+    }
+  }
+  if (any_sum_double) {
+    try {
+      for (size_t a = 0; a < na; ++a) {
+        if (impl_->reduce_aggs[a].spec.kind == kSumDouble &&
+            local_exact[a].Seen()) {
+          dst_exact[a]->Merge(local_exact[a]);
+        }
+      }
+    } catch (const std::bad_alloc&) {
+      return UINT64_MAX;
+    }
+  }
+  if (args.state_buf != nullptr) {
+    for (size_t a = 0; a < na; ++a) {
+      const auto& f = layout.fields[a];
+      const bool loc_ne =
+          f.has_count
+              ? AggStateLayout::LoadI64(local_state, f.count_offset) > 0
+              : AggStateLayout::TestBit(local_state, layout.non_empty_offset,
+                                        f.non_empty_bit);
+      const bool dst_ne =
+          f.has_count
+              ? AggStateLayout::LoadI64(args.state_buf, f.count_offset) > 0
+              : AggStateLayout::TestBit(args.state_buf, layout.non_empty_offset,
+                                        f.non_empty_bit);
+      if (f.has_count) {
+        AggStateLayout::StoreI64(args.state_buf, f.count_offset, merged_cnt[a]);
+      } else if (f.needs_non_empty_bit && loc_ne) {
+        AggStateLayout::SetBit(args.state_buf, layout.non_empty_offset,
+                               f.non_empty_bit);
+      }
+      if (!loc_ne) continue;
+      switch (impl_->reduce_aggs[a].spec.kind) {
+        case kCountStar:
+        case kCountExpr:
+        case kSumDouble:
+          break;
+        case kSumInt64: {
+          const auto v1 = AggStateLayout::LoadInt128(local_state, f);
+          const auto v0 = dst_ne ? AggStateLayout::LoadInt128(args.state_buf, f)
+                                 : platform::Int128{0};
+          AggStateLayout::StoreInt128(args.state_buf, f, v0 + v1);
+          break;
+        }
+        case kMinInt64:
+        case kMaxInt64: {
+          const int64_t v1 =
+              AggStateLayout::LoadI64(local_state, f.value_offset);
+          const int64_t v0 =
+              AggStateLayout::LoadI64(args.state_buf, f.value_offset);
+          const bool take =
+              !dst_ne ||
+              (impl_->reduce_aggs[a].spec.kind == kMinInt64 ? v1 < v0
+                                                            : v1 > v0);
+          if (take)
+            AggStateLayout::StoreI64(args.state_buf, f.value_offset, v1);
+          break;
+        }
+        case kMinDouble:
+        case kMaxDouble: {
+          const int64_t b1 =
+              AggStateLayout::LoadI64(local_state, f.value_offset);
+          const int64_t b0 =
+              AggStateLayout::LoadI64(args.state_buf, f.value_offset);
+          const double d1 = std::bit_cast<double>(b1);
+          const double d0 = std::bit_cast<double>(b0);
+          const bool take =
+              !dst_ne ||
+              (impl_->reduce_aggs[a].spec.kind == kMinDouble ? d1 < d0
+                                                             : d1 > d0);
+          if (take)
+            AggStateLayout::StoreI64(args.state_buf, f.value_offset, b1);
+          break;
+        }
+      }
+    }
+  }
+  update_hints(matched);
   return matched;
 }
 
@@ -5701,6 +6269,61 @@ TinylambExactAddWindow3(ExactF64Sum* dst, int32_t w0, int64_t l0, int64_t l1,
                                     static_cast<uint8_t>(flags));
 }
 
+extern "C" TINYLAMB_JIT_HELPER_CC uint64_t
+TinylambK5bAppendMisses(ExactF64MissBuf* buf, uint32_t agg_idx,
+                        const uint64_t* bits, uint64_t mask) noexcept {
+  if (buf == nullptr || buf->bits == nullptr || buf->agg_idx == nullptr ||
+      bits == nullptr) {
+    if (buf != nullptr) buf->count = 0;
+    return 0;
+  }
+  while (mask != 0) {
+    const unsigned lane = static_cast<unsigned>(std::countr_zero(mask));
+    mask &= mask - 1U;
+    if (buf->count >= buf->capacity) {
+      buf->count = 0;
+      return 0;
+    }
+    buf->bits[buf->count] = bits[lane];
+    buf->agg_idx[buf->count] = static_cast<uint16_t>(agg_idx);
+    ++buf->count;
+  }
+  return 1;
+}
+
+extern "C" TINYLAMB_JIT_HELPER_CC uint64_t TinylambK5bDrainMissBuf(
+    ExactF64MissBuf* buf, ExactF64Sum* const* exact_sums, uint8_t* state_buf,
+    const uint32_t* val_offsets, uint32_t* miss_counts,
+    int32_t* first_miss_w0) noexcept {
+  if (buf == nullptr || buf->count == 0) return 1;
+  const uint32_t n = buf->count;
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint16_t a = buf->agg_idx[i];
+    const uint64_t b = buf->bits[i];
+    if (miss_counts != nullptr) ++miss_counts[a];
+    if (first_miss_w0 != nullptr && first_miss_w0[a] < 0) {
+      const uint32_t exp = static_cast<uint32_t>((b >> 52) & 0x7FFULL);
+      if (exp >= 1U && exp <= 2046U) {
+        first_miss_w0[a] = std::clamp(static_cast<int32_t>((exp - 1U) >> 5),
+                                      ExactF64Sum::kMinWindowBase,
+                                      ExactF64Sum::kMaxWindowBase);
+      }
+    }
+    ExactF64Sum* dst = (exact_sums != nullptr && exact_sums[a] != nullptr)
+                           ? exact_sums[a]
+                           : nullptr;
+    if (dst == nullptr && state_buf != nullptr && val_offsets != nullptr) {
+      std::memcpy(&dst, state_buf + val_offsets[a], sizeof(dst));
+    }
+    if (dst == nullptr || ExactF64Sum::TryAddBits(dst, b, 1) == 0) {
+      buf->count = 0;
+      return 0;
+    }
+  }
+  buf->count = 0;
+  return 1;
+}
+
 struct K5bWindowState {
   Val *l0{}, *l1{}, *l2{}, *seen{}, *nnz{}, *oow{};
 };
@@ -5711,11 +6334,15 @@ K5bWindowState MakeZeroK5bState(IrUnit& u, unsigned W) {
   return {z64, z64, z64, z1, z1, z1};
 }
 
-// Accumulates IEEE-754 binary64 bit patterns into a 3-limb fixed-exponent
-// window (K5b: w0 ∈ [1, 61], T <= 1024). Strictly AVX2/NEON-symmetric (unsigned
-// lshr + negate, NO vpsravq), zero fast-math flags, zero shift poison.
-K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
-                                  Val* w0_i64, const K5bWindowState& st) {
+// Accumulates IEEE-754 binary64 bit patterns into a 2- or 3-limb fixed-exponent
+// window (K5b: w0 ∈ [1, 61], T <= 1024). When `split_oow` is true, `seen` and
+// `nnz` track only `keep & (in_win | is_zero)` and `oow` returns ONLY the new
+// out-of-window / special lanes for this step (for `miss_buf` append).
+// Strictly AVX2/NEON-symmetric (unsigned lshr + negate, NO vpsravq), zero
+// fast-math flags, zero shift poison.
+K5bWindowState EmitK5bWindowStep(IrUnit& u, unsigned W, Val* bits, Val* keep,
+                                 Val* w0_i64, const K5bWindowState& st,
+                                 bool two_limb, bool split_oow) {
   auto c64 = [&](uint64_t v) -> Val* {
     return W > 1 ? u.b.CreateVectorSplat(W, u.I64(v)) : u.I64(v);
   };
@@ -5723,10 +6350,9 @@ K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
   Val* exp = u.b.CreateAnd(u.b.CreateLShr(bits, c64(52)), c64(0x7FFULL));
   Val* base_exp = u.b.CreateAdd(u.b.CreateShl(w0v, c64(5)), c64(1));
   Val* rel = u.b.CreateSub(exp, base_exp);
-  Val* in_win = u.b.CreateICmpULE(rel, c64(63));
+  Val* in_win = u.b.CreateICmpULE(rel, c64(two_limb ? 31ULL : 63ULL));
   Val* is_zero =
       u.b.CreateICmpEQ(u.b.CreateAnd(bits, c64(0x7FFFFFFFFFFFFFFFULL)), c64(0));
-  Val* is_hi = u.b.CreateICmpNE(u.b.CreateAnd(rel, c64(32)), c64(0));
   Val* off = u.b.CreateAnd(rel, c64(31));
   Val* inv_off = u.b.CreateSub(c64(32), off);
   Val* m = u.b.CreateOr(u.b.CreateAnd(bits, c64((uint64_t{1} << 52) - 1)),
@@ -5737,22 +6363,42 @@ K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
   Val* s_low = u.b.CreateSelect(neg, u.b.CreateNeg(u_low), u_low);
   Val* s_high = u.b.CreateSelect(neg, u.b.CreateNeg(u_high), u_high);
   Val* act = u.b.CreateAnd(keep, in_win);
-  Val* add0 =
-      u.b.CreateSelect(u.b.CreateAnd(act, u.b.CreateNot(is_hi)), s_low, c64(0));
-  Val* add1 =
-      u.b.CreateSelect(act, u.b.CreateSelect(is_hi, s_low, s_high), c64(0));
-  Val* add2 = u.b.CreateSelect(u.b.CreateAnd(act, is_hi), s_high, c64(0));
+  Val* new_l0 = nullptr;
+  Val* new_l1 = nullptr;
+  Val* new_l2 = st.l2;
+  if (two_limb) {
+    new_l0 = u.b.CreateAdd(st.l0, u.b.CreateSelect(act, s_low, c64(0)));
+    new_l1 = u.b.CreateAdd(st.l1, u.b.CreateSelect(act, s_high, c64(0)));
+  } else {
+    Val* is_hi = u.b.CreateICmpNE(u.b.CreateAnd(rel, c64(32)), c64(0));
+    Val* add0 = u.b.CreateSelect(u.b.CreateAnd(act, u.b.CreateNot(is_hi)),
+                                 s_low, c64(0));
+    Val* add1 =
+        u.b.CreateSelect(act, u.b.CreateSelect(is_hi, s_low, s_high), c64(0));
+    Val* add2 = u.b.CreateSelect(u.b.CreateAnd(act, is_hi), s_high, c64(0));
+    new_l0 = u.b.CreateAdd(st.l0, add0);
+    new_l1 = u.b.CreateAdd(st.l1, add1);
+    new_l2 = u.b.CreateAdd(st.l2, add2);
+  }
   Val* nnz_bit = u.b.CreateICmpNE(bits, c64(0x8000000000000000ULL));
+  Val* step_oow = u.b.CreateAnd(
+      keep, u.b.CreateAnd(u.b.CreateNot(is_zero), u.b.CreateNot(in_win)));
+  Val* seen_mask =
+      split_oow ? u.b.CreateAnd(keep, u.b.CreateOr(in_win, is_zero)) : keep;
   return {
-      u.b.CreateAdd(st.l0, add0),
-      u.b.CreateAdd(st.l1, add1),
-      u.b.CreateAdd(st.l2, add2),
-      u.b.CreateOr(st.seen, keep),
-      u.b.CreateOr(st.nnz, u.b.CreateAnd(keep, nnz_bit)),
-      u.b.CreateOr(st.oow,
-                   u.b.CreateAnd(keep, u.b.CreateAnd(u.b.CreateNot(is_zero),
-                                                     u.b.CreateNot(in_win)))),
+      new_l0,
+      new_l1,
+      new_l2,
+      u.b.CreateOr(st.seen, seen_mask),
+      u.b.CreateOr(st.nnz, u.b.CreateAnd(seen_mask, nnz_bit)),
+      split_oow ? step_oow : u.b.CreateOr(st.oow, step_oow),
   };
+}
+
+K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
+                                  Val* w0_i64, const K5bWindowState& st) {
+  return EmitK5bWindowStep(u, W, bits, keep, w0_i64, st, /*two_limb=*/false,
+                           /*split_oow=*/false);
 }
 
 // Emits tile-end flush for K5b window state: when `oow == 0 && seen != 0`,
@@ -5797,8 +6443,11 @@ void CodegenBuilder::EmitStage(
     const StageInputGuards* guards, LambScalar::Columns frame_columns,
     StageVariant variant, LFn* precreated_outer, bool wp_all_unchecked,
     const StageOptResult* precomputed_filter_opt,
-    span<const StageOptResult> precomputed_proj_opts) {
+    span<const StageOptResult> precomputed_proj_opts,
+    span<const StageAggBinding> reduce_aggs, bool reduce_two_limb) {
   const bool packed = !layouts.empty();
+  const bool is_reduce = !reduce_aggs.empty();
+  const bool is_reduce_sel = variant == StageVariant::kReduceSel;
   const bool is_single_hot = variant == StageVariant::kSingleHot;
   const bool is_single_warm = variant == StageVariant::kSingleWarm;
   const bool is_single_gen = variant == StageVariant::kSingleGen;
@@ -5818,7 +6467,9 @@ void CodegenBuilder::EmitStage(
                        });
   };
   vector<unsigned> outer_nc;
-  if (fused_sum_double) {
+  if (is_reduce) {
+    outer_nc = {0, 1};
+  } else if (fused_sum_double) {
     outer_nc = {0, 1, 3, 4, 5};
   } else if (packed) {
     outer_nc = {0, 3};
@@ -5829,7 +6480,12 @@ void CodegenBuilder::EmitStage(
   }
   LFn* outer = precreated_outer;
   if (outer == nullptr) {
-    if (fused_sum_double) {
+    if (is_reduce) {
+      const char* rsym = reduce_two_limb ? "tinylamb_reduce_stage_2l"
+                                         : "tinylamb_reduce_stage";
+      outer = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64}, rsym,
+                         LFn::ExternalLinkage, {1}, {0}, {}, outer_nc);
+    } else if (fused_sum_double) {
       outer =
           u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.i32},
                      "tinylamb_fused_sum_double", LFn::ExternalLinkage, {5},
@@ -5954,8 +6610,8 @@ void CodegenBuilder::EmitStage(
   // Wide scalar stages load Input {values, nulls} descriptors on demand via
   // `inputs_base` instead of hoisting many pointers into `entry` and spilling
   // them to `(%rsp)`.
-  const bool defer_in_ptrs =
-      !fused_sum_double && !packed && simd_width == 0 && total_in_cols >= 5U;
+  const bool defer_in_ptrs = !is_reduce && !fused_sum_double && !packed &&
+                             simd_width == 0 && total_in_cols >= 5U;
   // Hoist Input {values, nulls} descriptors once in the outer entry block when
   // they fit in GPRs, or record `inputs_base` + `col_idx` for deferred loads.
   auto load_inputs = [&](const LambScalar& program, Val* inputs_ptr,
@@ -6000,16 +6656,26 @@ void CodegenBuilder::EmitStage(
   Val* init_cursor_arg = is_packed_edge ? outer->getArg(4) : nullptr;
   LFn* fused_replay_fn = nullptr;
   LFn* packed_edge_fn = nullptr;
-  Val* selection_arg = (!packed && !fused_sum_double && is_single_gen)
-                           ? outer->getArg(1)
-                           : nullptr;
-  Val* logical_rows_arg = is_packed_edge ? outer->getArg(5)
-                                         : ((filter && !fused_sum_double)
-                                                ? outer->getArg(packed ? 3 : 5)
-                                                : nullptr);
-  Val* arena_arg =
-      (!packed && !fused_sum_double && any_call) ? outer->getArg(6) : nullptr;
-  Val* fused_dst_arg = fused_sum_double ? outer->getArg(5) : nullptr;
+  LFn* reduce_sel_fn = nullptr;
+  Val* reduce_desc = is_reduce ? outer->getArg(0) : nullptr;
+  Val* reduce_state = is_reduce ? outer->getArg(1) : nullptr;
+  Val* selection_arg =
+      is_reduce ? static_cast<Val*>(u.LoadAt(u.ptr, reduce_desc, u.I64(6)))
+                : ((!packed && !fused_sum_double && is_single_gen)
+                       ? static_cast<Val*>(outer->getArg(1))
+                       : nullptr);
+  Val* logical_rows_arg =
+      is_reduce ? nullptr
+                : (is_packed_edge
+                       ? static_cast<Val*>(outer->getArg(5))
+                       : ((filter && !fused_sum_double)
+                              ? static_cast<Val*>(outer->getArg(packed ? 3 : 5))
+                              : nullptr));
+  Val* arena_arg = (!is_reduce && !packed && !fused_sum_double && any_call)
+                       ? outer->getArg(6)
+                       : nullptr;
+  Val* fused_dst_arg = fused_sum_double ? outer->getArg(5)
+                                        : (is_reduce ? reduce_state : nullptr);
   Val* fused_w0_arg = nullptr;
   if (fused_sum_double) {
     Val* raw_w0 = u.b.CreateSExt(outer->getArg(6), u.i64);
@@ -6018,12 +6684,19 @@ void CodegenBuilder::EmitStage(
     fused_w0_arg = u.Sel(u.Sgt(lo, u.I64(ExactF64Sum::kMaxWindowBase)),
                          u.I64(ExactF64Sum::kMaxWindowBase), lo);
   }
-  Val* filter_literals = (filter && filter->RequiredBindings().query)
-                             ? outer->getArg(packed ? 1 : 4)
-                             : nullptr;
+  Val* filter_literals =
+      (filter && filter->RequiredBindings().query)
+          ? (is_reduce
+                 ? static_cast<Val*>(u.LoadAt(u.ptr, reduce_desc, u.I64(5)))
+                 : static_cast<Val*>(outer->getArg(packed ? 1 : 4)))
+          : nullptr;
   auto filter_cols =
-      (filter && !packed)
-          ? load_inputs(*filter, outer->getArg(3), {}, frame_decimals(0))
+      (filter && !packed && (!is_reduce || filter->RequiredBindings().row))
+          ? load_inputs(*filter,
+                        is_reduce ? static_cast<Val*>(
+                                        u.LoadAt(u.ptr, reduce_desc, u.I64(4)))
+                                  : static_cast<Val*>(outer->getArg(3)),
+                        {}, frame_decimals(0))
           : vector<InputBinding>{};
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
@@ -6045,11 +6718,50 @@ void CodegenBuilder::EmitStage(
   // Defer output descriptor pointer loads when a scalar stage has enough
   // outputs to spill them into `(%rsp)` if hoisted in `entry`; combined with
   // `llvm.licm.disable`, backend MachineLICM hoists only what fits.
-  const bool defer_out_ptrs = !fused_sum_double && !packed && simd_width == 0 &&
-                              output_count >= 2U &&
+  const bool defer_out_ptrs = !is_reduce && !fused_sum_double && !packed &&
+                              simd_width == 0 && output_count >= 2U &&
                               (any_call || output_count >= 4U);
+  Val* reduce_expr_in_arr = nullptr;
+  Val* reduce_expr_lit_arr = nullptr;
+  if (is_reduce) {
+    bool any_er = false;
+    bool any_el = false;
+    for (const LambScalar* p : programs) {
+      const auto req = p->RequiredBindings();
+      any_er |= req.row;
+      any_el |= req.query;
+    }
+    if (any_er) reduce_expr_in_arr = u.LoadAt(u.ptr, reduce_desc, u.I64(0));
+    if (any_el) reduce_expr_lit_arr = u.LoadAt(u.ptr, reduce_desc, u.I64(1));
+  }
   bindings.reserve(output_count);
   for (size_t i = 0; i < output_count; ++i) {
+    if (is_reduce) {
+      if (i >= programs.size()) {
+        bindings.push_back(
+            {{}, nullptr, nullptr, nullptr, {}, {}, {}, {}, {}, {}, i});
+        continue;
+      }
+      const auto req = programs[i]->RequiredBindings();
+      Val* ei =
+          req.row ? u.LoadAt(u.ptr, reduce_expr_in_arr, u.I64(i)) : nullptr;
+      auto cols = req.row ? load_inputs(*programs[i], ei, {}, {})
+                          : vector<InputBinding>{};
+      Val* literals =
+          req.query ? u.LoadAt(u.ptr, reduce_expr_lit_arr, u.I64(i)) : nullptr;
+      bindings.push_back({std::move(cols),
+                          literals,
+                          nullptr,
+                          nullptr,
+                          {},
+                          {},
+                          {},
+                          {},
+                          {},
+                          {},
+                          i});
+      continue;
+    }
     if (fused_sum_double) {
       const auto req = programs[i]->RequiredBindings();
       auto cols = req.row ? load_inputs(*programs[i], outer->getArg(0), {}, {})
@@ -6153,10 +6865,85 @@ void CodegenBuilder::EmitStage(
   const bool has_s8_derived =
       prog_has_s8_derived(filter) ||
       std::any_of(programs.begin(), programs.end(), prog_has_s8_derived);
-  const bool s8_hoist =
-      !packed && !fused_sum_double && use_opt_facts && has_s8_derived;
+  const bool s8_hoist = !is_reduce && !packed && !fused_sum_double &&
+                        use_opt_facts && has_s8_derived;
   const bool derived_err_free = s8_hoist && (is_single_hot || is_single_warm);
   const bool dm_normal_only = derived_err_free;
+
+  AggStateLayout reduce_layout;
+  vector<Val*> reduce_dvals;
+  vector<Val*> reduce_dnulls;
+  vector<Val*> reduce_w0;
+  Val* reduce_exact_sums_ptr = nullptr;
+  Val* reduce_miss_buf_ptr = nullptr;
+  Val* reduce_val_offsets_ptr = nullptr;
+  Val* reduce_miss_counts_ptr = nullptr;
+  Val* reduce_first_miss_w0_ptr = nullptr;
+  Val* reduce_oow_slot = nullptr;
+  bool reduce_any_sum_double = false;
+  bool reduce_all_sum_double = is_reduce;
+  if (is_reduce) {
+    using enum JitStageAggKind;
+    vector<JitGroupAggSpec> specs;
+    specs.reserve(reduce_aggs.size());
+    bool any_dv = false;
+    bool any_dn = false;
+    for (const auto& a : reduce_aggs) {
+      specs.push_back(a.spec);
+      const bool is_dir = a.expr_index == StageAggBinding::kDirectInput;
+      if (is_dir && a.spec.kind != kCountStar && a.spec.kind != kCountExpr) {
+        any_dv = true;
+      }
+      if (is_dir && a.spec.nullable && a.spec.kind != kCountStar) {
+        any_dn = true;
+      }
+      if (a.spec.kind == kSumDouble) {
+        reduce_any_sum_double = true;
+      } else {
+        reduce_all_sum_double = false;
+      }
+    }
+    reduce_layout = AggStateLayout::Build(specs);
+    if (reduce_any_sum_double) {
+      // Allocate in outer's true entry block before any IfElse splits it.
+      const unsigned slot_w =
+          (simd_width >= 2U && !is_reduce_sel) ? simd_width : 1U;
+      auto* slot_ai = u.b.CreateAlloca(llvm::ArrayType::get(u.i64, slot_w),
+                                       nullptr, "k5b.oow.slot");
+      slot_ai->setAlignment(llvm::Align(64));
+      reduce_oow_slot = slot_ai;
+      reduce_exact_sums_ptr = u.LoadAt(u.ptr, reduce_desc, u.I64(7));
+      Val* w0_arr = u.LoadAt(u.ptr, reduce_desc, u.I64(8));
+      reduce_miss_buf_ptr = u.LoadAt(u.ptr, reduce_desc, u.I64(9));
+      reduce_val_offsets_ptr = u.LoadAt(u.ptr, reduce_desc, u.I64(10));
+      reduce_miss_counts_ptr = u.LoadAt(u.ptr, reduce_desc, u.I64(11));
+      reduce_first_miss_w0_ptr = u.LoadAt(u.ptr, reduce_desc, u.I64(12));
+      reduce_w0.assign(reduce_aggs.size(), nullptr);
+      for (size_t a = 0; a < reduce_aggs.size(); ++a) {
+        if (reduce_aggs[a].spec.kind == kSumDouble) {
+          reduce_w0[a] =
+              u.b.CreateSExt(u.LoadAt(u.i32, w0_arr, u.I64(a)), u.i64);
+        }
+      }
+    }
+    reduce_dvals.assign(reduce_aggs.size(), nullptr);
+    reduce_dnulls.assign(reduce_aggs.size(), nullptr);
+    Val* dv_arr = any_dv ? u.LoadAt(u.ptr, reduce_desc, u.I64(2)) : nullptr;
+    Val* dn_arr = any_dn ? u.LoadAt(u.ptr, reduce_desc, u.I64(3)) : nullptr;
+    for (size_t a = 0; a < reduce_aggs.size(); ++a) {
+      const auto& ab = reduce_aggs[a];
+      const bool is_dir = ab.expr_index == StageAggBinding::kDirectInput;
+      if (is_dir && ab.spec.kind != kCountStar && ab.spec.kind != kCountExpr) {
+        reduce_dvals[a] = u.LoadAt(u.ptr, dv_arr, u.I64(a));
+      }
+      if (is_dir && ab.spec.nullable && ab.spec.kind != kCountStar) {
+        reduce_dnulls[a] = u.IfElse(
+            u.b.CreateIsNull(dn_arr), "rdn.0",
+            [&]() -> Val* { return null_ptr; },
+            [&]() -> Val* { return u.LoadAt(u.ptr, dn_arr, u.I64(a)); });
+      }
+    }
+  }
 
   // M11: attach proven nonnull/align/dereferenceable directly to `outer`'s
   // ExternalLinkage parameters (never to internal helpers where DAE/inlining
@@ -6167,7 +6954,14 @@ void CodegenBuilder::EmitStage(
     using jit_detail::SetParamNonNullAlignDeref;
     const auto filter_req =
         filter ? filter->RequiredBindings() : LambScalar::Bindings{};
-    if (fused_sum_double) {
+    if (is_reduce) {
+      using RD = JitInt64Kernels::Impl::ReduceExecDesc;
+      SetParamNonNullAlignDeref(outer, 0, alignof(RD), sizeof(RD));
+      if (!reduce_all_sum_double && reduce_layout.record_bytes > 0) {
+        SetParamNonNullAlignDeref(outer, 1, AggStateLayout::kRecordAlign,
+                                  reduce_layout.record_bytes);
+      }
+    } else if (fused_sum_double) {
       outer->addParamAttr(6, llvm::Attribute::NoUndef);
       const auto req = programs[0]->RequiredBindings();
       if (req.row) {
@@ -6230,7 +7024,15 @@ void CodegenBuilder::EmitStage(
   // `in` scope because they may alias each other; each output value/null array,
   // `logical_rows`, `fused_dst`, and `arena` gets a distinct disjoint scope).
   LFn* fn = outer;
-  if (!any_call && !fused_sum_double) {
+  if (is_reduce) {
+    if (!any_call && !reduce_any_sum_double) {
+      jit_detail::SetFunctionMemoryEffects(
+          fn, jit_detail::HelperMemoryEffects(llvm::ModRefInfo::ModRef,
+                                              llvm::ModRefInfo::Ref));
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->addFnAttr(llvm::Attribute::NoFree);
+    }
+  } else if (!any_call && !fused_sum_double) {
     jit_detail::SetFunctionMemoryEffects(
         fn, jit_detail::HelperMemoryEffects(
                 filter ? llvm::ModRefInfo::ModRef : llvm::ModRefInfo::Ref,
@@ -8668,6 +9470,10 @@ void CodegenBuilder::EmitStage(
   };
   if (filter) collect_bitmaps(filter_cols);
   for (const auto& b : bindings) collect_bitmaps(b.cols);
+  for (Val* bm : reduce_dnulls) {
+    if (bm && std::ranges::find(unique_bitmaps, bm) == unique_bitmaps.end())
+      unique_bitmaps.push_back(bm);
+  }
   auto can_elide_proj_nulls = [&] {
     if (output_count == 0 || !use_opt_facts) return false;
     for (size_t i = 0; i < programs.size(); ++i) {
@@ -10640,6 +11446,926 @@ void CodegenBuilder::EmitStage(
       return;
     }
 
+    if (is_reduce) {
+      using enum JitStageAggKind;
+      const size_t na = reduce_aggs.size();
+      auto* f64_ty = u.b.getDoubleTy();
+      auto* i128_ty = u.b.getInt128Ty();
+      auto r_byte = [&](Val* rec, uint32_t off) {
+        return Gep(u, u.i8, rec, u.I64(off));
+      };
+      auto r_bit_ptr = [&](Val* rec, uint32_t base_off, uint16_t bit) {
+        return r_byte(rec, base_off + (static_cast<uint32_t>(bit >> 6) * 8U));
+      };
+      auto r_test_bit = [&](Val* rec, uint32_t base_off, uint16_t bit) {
+        return u.Ne(u.And(u.Load(u.i64, r_bit_ptr(rec, base_off, bit)),
+                          u.I64(uint64_t{1} << (bit & 63U))),
+                    u.I64(0));
+      };
+      auto r_set_bit = [&](Val* rec, uint32_t base_off, uint16_t bit,
+                           Val* cond) {
+        Val* p = r_bit_ptr(rec, base_off, bit);
+        u.Store(u.Or(u.Load(u.i64, p),
+                     u.Sel(cond, u.I64(uint64_t{1} << (bit & 63U)), u.I64(0))),
+                p);
+      };
+      BB* r_abort = u.BB(fn, "r.abort");
+      {
+        auto* saved = u.b.GetInsertBlock();
+        SetIP(u, r_abort);
+        if (reduce_any_sum_double) {
+          BB* rst = u.BB(fn, "rm.rst");
+          BB* dn = u.BB(fn, "rm.dn");
+          CBr(u, u.b.CreateIsNotNull(reduce_miss_buf_ptr), rst, dn);
+          SetIP(u, rst);
+          u.Store(u.I32(0), r_byte(reduce_miss_buf_ptr,
+                                   offsetof(ExactF64MissBuf, count)));
+          Br(u, dn);
+          SetIP(u, dn);
+        }
+        Br(u, overflow);
+        SetIP(u, saved);
+      }
+      auto* append_misses_fn =
+          reduce_any_sum_double
+              ? u.DeclareHelper("TinylambK5bAppendMisses", u.i64,
+                                {u.ptr, u.i32, u.ptr, u.i64}, arena_alloc_mem,
+                                {2}, {0, 2}, /*no_sync_no_free=*/true,
+                                /*preserve_most=*/true)
+              : nullptr;
+      auto* drain_miss_fn =
+          reduce_any_sum_double
+              ? u.DeclareHelper("TinylambK5bDrainMissBuf", u.i64,
+                                {u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr},
+                                arena_alloc_mem, {1, 3}, {0, 1, 2, 3, 4, 5},
+                                /*no_sync_no_free=*/false,
+                                /*preserve_most=*/true)
+              : nullptr;
+      auto* add_win3_fn =
+          reduce_any_sum_double
+              ? u.DeclareHelper("TinylambExactAddWindow3", u.i64,
+                                {u.ptr, u.i32, u.i64, u.i64, u.i64, u.i32},
+                                arena_alloc_mem, {}, {0},
+                                /*no_sync_no_free=*/false,
+                                /*preserve_most=*/true)
+              : nullptr;
+      auto emit_append_oow = [&](size_t a, Val* bits_val, Val* mask64) {
+        BB* ob = u.BB(fn, "k5b.oow");
+        BB* okb = u.BB(fn, "k5b.ok");
+        CBr(u, u.Ne(mask64, u.I64(0)), ob, okb, u.UnlikelyWeights());
+        SetIP(u, ob);
+        auto* st = u.b.CreateStore(bits_val, reduce_oow_slot);
+        st->setAlignment(llvm::Align(8));
+        Val* ok = u.b.CreateCall(
+            append_misses_fn,
+            {reduce_miss_buf_ptr, u.I32(a), reduce_oow_slot, mask64});
+        CBr(u, u.Eq(ok, u.I64(0)), overflow, okb, u.UnlikelyWeights());
+        SetIP(u, okb);
+      };
+      for (size_t a = 0; a < na; ++a) {
+        const auto& f = reduce_layout.fields[a];
+        if (!f.has_nan_bit) continue;
+        BB* cont = u.BB(fn, "r.pnan.ok");
+        CBr(u, r_test_bit(reduce_state, reduce_layout.nan_offset, f.nan_bit),
+            r_abort, cont, u.UnlikelyWeights());
+        SetIP(u, cont);
+      }
+      struct SlotInfo {
+        bool narrow_i64{false};
+        bool needs_cnt{false};
+        bool needs_seen{false};
+        size_t s0{};
+      };
+      vector<SlotInfo> sinfo(na);
+      vector<Val*> zero_state;
+      zero_state.push_back(u.I64(0));   // [0] matched
+      zero_state.push_back(BFalse(u));  // [1] err_acc
+      for (size_t a = 0; a < na; ++a) {
+        const auto& ab = reduce_aggs[a];
+        const auto& f = reduce_layout.fields[a];
+        const bool is_dir = ab.expr_index == StageAggBinding::kDirectInput;
+        const bool may_null = !is_dir || ab.spec.nullable;
+        auto& si = sinfo[a];
+        si.s0 = zero_state.size();
+        si.needs_cnt = f.has_count && ab.spec.kind != kCountStar &&
+                       !(ab.spec.kind == kCountExpr && !may_null);
+        si.needs_seen = !f.has_count && f.needs_non_empty_bit && may_null;
+        switch (ab.spec.kind) {
+          case kCountStar:
+            break;
+          case kCountExpr:
+            if (si.needs_cnt) zero_state.push_back(u.I64(0));
+            break;
+          case kSumInt64:
+            if (!is_dir && use_opt_facts && ab.expr_index < proj_opts.size()) {
+              const auto& prog = *programs[ab.expr_index];
+              const uint32_t rid =
+                  prog.outputs.empty()
+                      ? static_cast<uint32_t>(prog.code.size() - 1U)
+                      : prog.outputs[ab.root_index];
+              if (rid < proj_opts[ab.expr_index].facts.size() &&
+                  proj_opts[ab.expr_index].facts[rid].narrow_signed_bits <= 32U)
+                si.narrow_i64 = true;
+            }
+            zero_state.push_back(vi64(0));
+            if (!si.narrow_i64) zero_state.push_back(vi64(0));
+            if (si.needs_cnt) zero_state.push_back(u.I64(0));
+            if (si.needs_seen) zero_state.push_back(BFalse(u));
+            break;
+          case kMinInt64:
+          case kMaxInt64:
+            zero_state.push_back(vi64(
+                ab.spec.kind == kMinInt64
+                    ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+                    : static_cast<uint64_t>(
+                          std::numeric_limits<int64_t>::min())));
+            zero_state.push_back(vi1(false));
+            if (si.needs_cnt) zero_state.push_back(u.I64(0));
+            break;
+          case kMinDouble:
+          case kMaxDouble:
+            zero_state.push_back(
+                vf(ab.spec.kind == kMinDouble
+                       ? std::numeric_limits<double>::infinity()
+                       : -std::numeric_limits<double>::infinity()));
+            zero_state.push_back(vi1(false));
+            if (si.needs_cnt) zero_state.push_back(u.I64(0));
+            break;
+          case kSumDouble:
+            zero_state.push_back(vi64(0));
+            zero_state.push_back(vi64(0));
+            if (!reduce_two_limb) zero_state.push_back(vi64(0));
+            zero_state.push_back(vi1(false));
+            zero_state.push_back(vi1(false));
+            if (si.needs_cnt) zero_state.push_back(u.I64(0));
+            if (si.needs_seen) zero_state.push_back(BFalse(u));
+            break;
+        }
+      }
+      const size_t nslots = zero_state.size();
+      auto step_vec_aggs =
+          [&](Val* lane_base, Val* bit_off, Val* keep_v, bool all_pass,
+              const std::unordered_map<Val*, Val*>& bmw, vector<Val*> st,
+              Val*& verr, Val*& vrep) -> vector<Val*> {
+        vector<vector<VecChecked>> evals(programs.size());
+        for (size_t e = 0; e < programs.size(); ++e) {
+          Val* pe = vi1(false);
+          Val* pr = vi1(false);
+          evals[e] = eval_vec(*programs[e], bindings[e].cols,
+                              bindings[e].literals, bindings[e].derived, bmw,
+                              lane_base, bit_off, /*all_nn=*/false, &pe, &pr,
+                              use_opt_facts ? &proj_opts[e] : nullptr);
+          if (all_pass) {
+            verr = u.b.CreateOr(verr, pe);
+            vrep = u.b.CreateOr(vrep, pr);
+          } else {
+            verr = u.b.CreateOr(verr, u.b.CreateSelect(keep_v, pe, vi1(false)));
+            vrep = u.b.CreateOr(vrep, u.b.CreateSelect(keep_v, pr, vi1(false)));
+          }
+        }
+        auto get_val = [&](size_t a) -> std::pair<Val*, Val*> {
+          const auto& ab = reduce_aggs[a];
+          if (ab.expr_index == StageAggBinding::kDirectInput) {
+            Val* vnull = vi1(false);
+            if (reduce_dnulls[a] != nullptr) {
+              vnull = bm_slice(bmw.at(reduce_dnulls[a]), bit_off);
+            }
+            Val* act = all_pass ? u.b.CreateNot(vnull)
+                                : u.b.CreateAnd(keep_v, u.b.CreateNot(vnull));
+            if (ab.spec.kind == kCountExpr) return {nullptr, act};
+            Val* ld = load_vec_lane(/*flt=*/false, reduce_dvals[a], lane_base);
+            return {ld, act};
+          }
+          const auto& prog = *programs[ab.expr_index];
+          const uint32_t rid =
+              prog.outputs.empty()
+                  ? static_cast<uint32_t>(prog.code.size() - 1U)
+                  : prog.outputs[ab.root_index];
+          const auto& rv = evals[ab.expr_index][rid].value;
+          Val* act = all_pass
+                         ? u.b.CreateNot(rv.is_null)
+                         : u.b.CreateAnd(keep_v, u.b.CreateNot(rv.is_null));
+          return {ab.spec.kind == kCountExpr ? nullptr : as_i64(rv), act};
+        };
+        for (size_t a = 0; a < na; ++a) {
+          const auto& ab = reduce_aggs[a];
+          const auto& si = sinfo[a];
+          if (ab.spec.kind == kCountStar) continue;
+          auto [bits_v, act] = get_val(a);
+          size_t idx = si.s0;
+          switch (ab.spec.kind) {
+            case kCountStar:
+              break;
+            case kCountExpr:
+              if (si.needs_cnt) st[idx] = u.Add(st[idx], popcnt_mask(act));
+              break;
+            case kSumInt64: {
+              Val* v_lo = u.b.CreateSelect(act, bits_v, vi64(0));
+              if (si.narrow_i64) {
+                st[idx] = u.b.CreateAdd(st[idx], v_lo);
+                ++idx;
+              } else {
+                Val* v_hi = u.b.CreateAShr(v_lo, vi64(63));
+                Val* nlo = u.b.CreateAdd(st[idx], v_lo);
+                Val* carry = u.b.CreateICmpULT(nlo, st[idx]);
+                st[idx] = nlo;
+                st[idx + 1] = u.b.CreateAdd(u.b.CreateAdd(st[idx + 1], v_hi),
+                                            u.b.CreateZExt(carry, v64));
+                idx += 2;
+              }
+              if (si.needs_cnt) {
+                st[idx] = u.Add(st[idx], popcnt_mask(act));
+                ++idx;
+              }
+              if (si.needs_seen) {
+                st[idx] = u.Or(st[idx], u.b.CreateOrReduce(act));
+              }
+              break;
+            }
+            case kMinInt64:
+            case kMaxInt64: {
+              Val* acc = st[idx];
+              Val* lseen = st[idx + 1];
+              Val* cmp = ab.spec.kind == kMinInt64
+                             ? u.b.CreateICmpSLT(bits_v, acc)
+                             : u.b.CreateICmpSGT(bits_v, acc);
+              Val* take =
+                  u.b.CreateAnd(act, u.b.CreateOr(u.b.CreateNot(lseen), cmp));
+              st[idx] = u.b.CreateSelect(take, bits_v, acc);
+              st[idx + 1] = u.b.CreateOr(lseen, act);
+              if (si.needs_cnt) {
+                st[idx + 2] = u.Add(st[idx + 2], popcnt_mask(act));
+              }
+              break;
+            }
+            case kMinDouble:
+            case kMaxDouble: {
+              Val* fv = u.b.CreateBitCast(bits_v, vf64);
+              Val* uno = u.b.CreateFCmpUNO(fv, fv);
+              verr = u.b.CreateOr(verr, u.b.CreateSelect(act, uno, vi1(false)));
+              Val* acc = st[idx];
+              Val* lseen = st[idx + 1];
+              Val* cmp = ab.spec.kind == kMinDouble
+                             ? u.b.CreateFCmpOLT(fv, acc)
+                             : u.b.CreateFCmpOGT(fv, acc);
+              Val* take =
+                  u.b.CreateAnd(act, u.b.CreateOr(u.b.CreateNot(lseen), cmp));
+              st[idx] = u.b.CreateSelect(take, fv, acc);
+              st[idx + 1] = u.b.CreateOr(lseen, act);
+              if (si.needs_cnt) {
+                st[idx + 2] = u.Add(st[idx + 2], popcnt_mask(act));
+              }
+              break;
+            }
+            case kSumDouble: {
+              Val* l0 = st[idx++];
+              Val* l1 = st[idx++];
+              Val* l2 = reduce_two_limb ? nullptr : st[idx++];
+              Val* ws = st[idx++];
+              Val* wn = st[idx++];
+              auto nks = EmitK5bWindowStep(u, W, bits_v, act, reduce_w0[a],
+                                           {l0, l1, l2, ws, wn, nullptr},
+                                           reduce_two_limb, /*split_oow=*/true);
+              emit_append_oow(a, bits_v, pack_mask(nks.oow));
+              size_t wi = si.s0;
+              st[wi++] = nks.l0;
+              st[wi++] = nks.l1;
+              if (!reduce_two_limb) st[wi++] = nks.l2;
+              st[wi++] = nks.seen;
+              st[wi++] = nks.nnz;
+              if (si.needs_cnt) {
+                st[wi] = u.Add(st[wi], popcnt_mask(act));
+                ++wi;
+              }
+              if (si.needs_seen) {
+                st[wi] = u.Or(st[wi], u.b.CreateOrReduce(act));
+              }
+              break;
+            }
+          }
+        }
+        return st;
+      };
+      auto step_scalar_into_vec = [&](Val* lane, bool check_filter,
+                                      vector<Val*> st) -> vector<Val*> {
+        auto apply_passing = [&](vector<Val*> cur) -> vector<Val*> {
+          cur[0] = u.b.CreateAdd(cur[0], u.I64(1), "", true, false);
+          vector<vector<typename decltype(evaluate(
+              *filter, filter_cols, filter_literals, filter_derived,
+              filter_num_lit_slots, lane, filter_cache, {}, nullptr, nullptr,
+              {}, {}, nullptr, nullptr, true, false))::value_type>>
+              evals(programs.size());
+          for (size_t e = 0; e < programs.size(); ++e) {
+            Val* pe = BFalse(u);
+            evals[e] = evaluate(
+                *programs[e], bindings[e].cols, bindings[e].literals,
+                bindings[e].derived, bindings[e].num_lit_slots, lane,
+                precomputed[e], {}, nullptr, nullptr, {}, {}, nullptr, &pe,
+                true, false, use_opt_facts ? &proj_opts[e] : nullptr);
+            cur[1] = u.Or(cur[1], pe);
+          }
+          auto load_sbit = [&](Val* bm) -> Val* {
+            if (bm == nullptr) return BFalse(u);
+            return u.IfElse(
+                u.b.CreateIsNull(bm), "rsb.0",
+                [&]() -> Val* { return BFalse(u); },
+                [&]() -> Val* {
+                  Val* w = load_in(u.i64, bm, u.LShr(lane, u.I64(6)), true);
+                  return u.Ne(
+                      u.And(u.LShr(w, u.And(lane, u.I64(63))), u.I64(1)),
+                      u.I64(0));
+                });
+          };
+          for (size_t a = 0; a < na; ++a) {
+            const auto& ab = reduce_aggs[a];
+            const auto& si = sinfo[a];
+            if (ab.spec.kind == kCountStar) continue;
+            Val* sbits = nullptr;
+            Val* valid = nullptr;
+            if (ab.expr_index == StageAggBinding::kDirectInput) {
+              valid = u.Not(load_sbit(reduce_dnulls[a]));
+              if (ab.spec.kind != kCountExpr) {
+                sbits = load_in(u.i64, reduce_dvals[a], lane, true);
+              }
+            } else {
+              const auto& prog = *programs[ab.expr_index];
+              const uint32_t rid =
+                  prog.outputs.empty()
+                      ? static_cast<uint32_t>(prog.code.size() - 1U)
+                      : prog.outputs[ab.root_index];
+              const auto& rv = evals[ab.expr_index][rid].value;
+              valid = u.Not(rv.is_null);
+              sbits = ab.spec.kind == kCountExpr ? nullptr : rv.bits;
+            }
+            size_t idx = si.s0;
+            switch (ab.spec.kind) {
+              case kCountStar:
+                break;
+              case kCountExpr:
+                if (si.needs_cnt) cur[idx] = u.Add(cur[idx], u.Z64(valid));
+                break;
+              case kSumInt64: {
+                Val* vlo = u.Sel(valid, sbits, u.I64(0));
+                Val* c0 = u.b.CreateExtractElement(cur[idx], u.I64(0));
+                if (si.narrow_i64) {
+                  cur[idx] = u.b.CreateInsertElement(cur[idx], u.Add(c0, vlo),
+                                                     u.I64(0));
+                  ++idx;
+                } else {
+                  Val* vhi = u.b.CreateAShr(vlo, u.I64(63));
+                  auto [nlo, cry] =
+                      EmitOvf(u, Intr::uadd_with_overflow, c0, vlo);
+                  Val* c1 = u.b.CreateExtractElement(cur[idx + 1], u.I64(0));
+                  cur[idx] = u.b.CreateInsertElement(cur[idx], nlo, u.I64(0));
+                  cur[idx + 1] = u.b.CreateInsertElement(
+                      cur[idx + 1], u.Add(u.Add(c1, vhi), u.Z64(cry)),
+                      u.I64(0));
+                  idx += 2;
+                }
+                if (si.needs_cnt) {
+                  cur[idx] = u.Add(cur[idx], u.Z64(valid));
+                  ++idx;
+                }
+                if (si.needs_seen) cur[idx] = u.Or(cur[idx], valid);
+                break;
+              }
+              case kMinInt64:
+              case kMaxInt64: {
+                Val* c0 = u.b.CreateExtractElement(cur[idx], u.I64(0));
+                Val* s0 = u.b.CreateExtractElement(cur[idx + 1], u.I64(0));
+                Val* cmp = ab.spec.kind == kMinInt64 ? u.Slt(sbits, c0)
+                                                     : u.Sgt(sbits, c0);
+                Val* take = u.And(valid, u.Or(u.Not(s0), cmp));
+                cur[idx] = u.b.CreateInsertElement(
+                    cur[idx], u.Sel(take, sbits, c0), u.I64(0));
+                cur[idx + 1] = u.b.CreateInsertElement(
+                    cur[idx + 1], u.Or(s0, valid), u.I64(0));
+                if (si.needs_cnt) {
+                  cur[idx + 2] = u.Add(cur[idx + 2], u.Z64(valid));
+                }
+                break;
+              }
+              case kMinDouble:
+              case kMaxDouble: {
+                Val* fv = u.b.CreateBitCast(sbits, f64_ty);
+                cur[1] = u.Or(cur[1], u.And(valid, u.b.CreateFCmpUNO(fv, fv)));
+                Val* c0 = u.b.CreateExtractElement(cur[idx], u.I64(0));
+                Val* s0 = u.b.CreateExtractElement(cur[idx + 1], u.I64(0));
+                Val* cmp = ab.spec.kind == kMinDouble
+                               ? u.b.CreateFCmpOLT(fv, c0)
+                               : u.b.CreateFCmpOGT(fv, c0);
+                Val* take = u.And(valid, u.Or(u.Not(s0), cmp));
+                cur[idx] = u.b.CreateInsertElement(
+                    cur[idx], u.Sel(take, fv, c0), u.I64(0));
+                cur[idx + 1] = u.b.CreateInsertElement(
+                    cur[idx + 1], u.Or(s0, valid), u.I64(0));
+                if (si.needs_cnt) {
+                  cur[idx + 2] = u.Add(cur[idx + 2], u.Z64(valid));
+                }
+                break;
+              }
+              case kSumDouble: {
+                Val* c0 = u.b.CreateExtractElement(cur[idx], u.I64(0));
+                Val* c1 = u.b.CreateExtractElement(cur[idx + 1], u.I64(0));
+                size_t wi = idx + 2;
+                Val* c2 = reduce_two_limb
+                              ? nullptr
+                              : u.b.CreateExtractElement(cur[wi++], u.I64(0));
+                Val* ws = u.b.CreateExtractElement(cur[wi++], u.I64(0));
+                Val* wn = u.b.CreateExtractElement(cur[wi++], u.I64(0));
+                auto nks = EmitK5bWindowStep(u, 1, sbits, valid, reduce_w0[a],
+                                             {c0, c1, c2, ws, wn, nullptr},
+                                             reduce_two_limb, true);
+                emit_append_oow(a, sbits, u.Z64(nks.oow));
+                size_t oi = idx;
+                cur[oi] = u.b.CreateInsertElement(cur[oi], nks.l0, u.I64(0));
+                ++oi;
+                cur[oi] = u.b.CreateInsertElement(cur[oi], nks.l1, u.I64(0));
+                ++oi;
+                if (!reduce_two_limb) {
+                  cur[oi] = u.b.CreateInsertElement(cur[oi], nks.l2, u.I64(0));
+                  ++oi;
+                }
+                cur[oi] = u.b.CreateInsertElement(cur[oi], nks.seen, u.I64(0));
+                ++oi;
+                cur[oi] = u.b.CreateInsertElement(cur[oi], nks.nnz, u.I64(0));
+                ++oi;
+                if (si.needs_cnt) {
+                  cur[oi] = u.Add(cur[oi], u.Z64(valid));
+                  ++oi;
+                }
+                if (si.needs_seen) cur[oi] = u.Or(cur[oi], valid);
+                break;
+              }
+            }
+          }
+          return cur;
+        };
+        if (!check_filter || !filter) return apply_passing(std::move(st));
+        Val* fe = BFalse(u);
+        auto fv =
+            evaluate(*filter, filter_cols, filter_literals, filter_derived,
+                     filter_num_lit_slots, lane, filter_cache, {}, nullptr,
+                     nullptr, {}, {}, nullptr, &fe, true, false,
+                     use_opt_facts ? &filter_opt : nullptr);
+        const auto& t = fv.back().value;
+        Val* keep =
+            u.And(u.Not(fe), u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0))));
+        st[1] = u.Or(st[1], fe);
+        BB* pre_bb = u.b.GetInsertBlock();
+        BB* keep_bb = u.BB(fn, "r.keep");
+        BB* merge_bb = u.BB(fn, "r.m");
+        CBr(u, keep, keep_bb, merge_bb);
+        SetIP(u, keep_bb);
+        auto next = apply_passing(st);
+        BB* keep_end = u.b.GetInsertBlock();
+        Br(u, merge_bb);
+        SetIP(u, merge_bb);
+        vector<Val*> merged(nslots);
+        for (size_t k = 0; k < nslots; ++k) {
+          merged[k] = (next[k] == st[k])
+                          ? st[k]
+                          : static_cast<Val*>(u.Phi2(st[k]->getType(), next[k],
+                                                     keep_end, st[k], pre_bb));
+        }
+        return merged;
+      };
+      auto tile_res = u.ForLoop(
+          fn, u.I64(0), count_arg, u.I64(ExactF64Sum::kWindowMaxRows),
+          {u.I64(0)}, nullptr, "r.tile",
+          [&](Val* tile_start, const auto& ts) -> vector<Val*> {
+            Val* rem = u.Sub(count_arg, tile_start);
+            Val* tlen = u.Sel(u.Ult(rem, u.I64(ExactF64Sum::kWindowMaxRows)),
+                              rem, u.I64(ExactF64Sum::kWindowMaxRows));
+            Val* tend = u.b.CreateAdd(tile_start, tlen, "", true, false);
+            Val* tfull = u.b.CreateAdd(
+                tile_start, u.And(tlen, u.I64(~uint64_t{63})), "", true, false);
+            auto blk_res = u.ForLoop(
+                fn, tile_start, tfull, u.I64(64), zero_state, nullptr,
+                "simd.w64",
+                [&](Val* blk, const auto& st) -> vector<Val*> {
+                  Val* wi = u.LShr(blk, u.I64(6));
+                  std::unordered_map<Val*, Val*> bmw;
+                  for (Val* bm : unique_bitmaps) {
+                    bmw.emplace(bm, load_bm_word(bm, wi));
+                  }
+                  auto run_vec_blk = [&](Val* pass_w,
+                                         bool all_pass) -> vector<Val*> {
+                    vector<Val*> inits;
+                    inits.reserve(2 + nslots);
+                    inits.push_back(vi1(false));
+                    inits.push_back(vi1(false));
+                    for (Val* v : st) inits.push_back(v);
+                    auto pv = u.ForLoop(
+                        fn, u.I64(0), u.I64(64), u.I64(W), inits, nullptr,
+                        all_pass ? "r.vec.all" : "r.vec.msk",
+                        [&](Val* off, const auto& ps) -> vector<Val*> {
+                          Val* verr = ps[0];
+                          Val* vrep = ps[1];
+                          Val* kv =
+                              all_pass ? vi1(true) : bm_slice(pass_w, off);
+                          vector<Val*> cur(ps.begin() + 2, ps.end());
+                          Val* lb = u.b.CreateAdd(blk, off, "", true, false);
+                          auto nxt = step_vec_aggs(lb, off, kv, all_pass, bmw,
+                                                   std::move(cur), verr, vrep);
+                          vector<Val*> ret;
+                          ret.reserve(2 + nslots);
+                          ret.push_back(verr);
+                          ret.push_back(vrep);
+                          for (Val* v : nxt) ret.push_back(v);
+                          return ret;
+                        },
+                        /*nuw_step=*/true);
+                    vector<Val*> out(pv.begin() + 2, pv.end());
+                    out[1] = u.Or(out[1], u.Or(u.b.CreateOrReduce(pv[0]),
+                                               u.b.CreateOrReduce(pv[1])));
+                    Val* add_m =
+                        all_pass
+                            ? u.I64(64)
+                            : static_cast<Val*>(u.b.CreateCall(
+                                  u.Intrinsic(Intr::ctpop, {u.i64}), {pass_w}));
+                    out[0] = u.b.CreateAdd(out[0], add_m, "", true, false);
+                    return out;
+                  };
+                  if (!filter) return run_vec_blk(u.I64(~uint64_t{0}), true);
+                  auto fv = u.ForLoop(
+                      fn, u.I64(0), u.I64(64), u.I64(W),
+                      {u.I64(0), vi1(false), vi1(false)}, nullptr, "simd.flt",
+                      [&](Val* off, const auto& fs) -> vector<Val*> {
+                        Val* verr = fs[1];
+                        Val* vrep = fs[2];
+                        auto vals = eval_vec(
+                            *filter, filter_cols, filter_literals,
+                            filter_derived, bmw,
+                            u.b.CreateAdd(blk, off, "", true, false), off,
+                            /*all_nn=*/false, &verr, &vrep,
+                            use_opt_facts ? &filter_opt : nullptr);
+                        const auto& t = vals.back().value;
+                        Val* kv =
+                            u.b.CreateAnd(u.b.CreateNot(t.is_null),
+                                          u.b.CreateICmpNE(as_i64(t), vi64(0)));
+                        return {u.Or(fs[0], u.Shl(pack_mask(kv), off)), verr,
+                                vrep};
+                      },
+                      /*nuw_step=*/true);
+                  Val* f_err = u.Or(u.b.CreateOrReduce(fv[1]),
+                                    u.b.CreateOrReduce(fv[2]));
+                  Val* pw = u.Sel(f_err, u.I64(0), fv[0]);
+                  vector<Val*> st_err(st.begin(), st.end());
+                  st_err[1] = u.Or(st_err[1], f_err);
+                  BB* skip_bb = u.BB(fn, "rl.skip");
+                  BB* non0_bb = u.BB(fn, "rl.non0");
+                  BB* all_bb = u.BB(fn, "rl.all");
+                  BB* part_bb = u.BB(fn, "rl.part");
+                  BB* sp_bb = u.BB(fn, "rl.sp");
+                  BB* mid_bb = u.BB(fn, "rl.mid");
+                  BB* join_bb = u.BB(fn, "rl.j");
+                  CBr(u, u.Eq(pw, u.I64(0)), skip_bb, non0_bb);
+                  SetIP(u, skip_bb);
+                  Br(u, join_bb);
+                  SetIP(u, non0_bb);
+                  CBr(u, u.Eq(pw, u.I64(~uint64_t{0})), all_bb, part_bb);
+                  SetIP(u, all_bb);
+                  auto all_out = run_vec_blk(pw, true);
+                  all_out[1] = u.Or(all_out[1], f_err);
+                  BB* all_end = u.b.GetInsertBlock();
+                  Br(u, join_bb);
+                  SetIP(u, part_bb);
+                  Val* pop =
+                      u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}), {pw});
+                  CBr(u, u.Ule(pop, u.I64(8)), sp_bb, mid_bb);
+                  SetIP(u, sp_bb);
+                  BB* sp_pre = u.b.GetInsertBlock();
+                  BB* sp_hdr = u.BB(fn, "rl.sh");
+                  BB* sp_body = u.BB(fn, "rl.sb");
+                  BB* sp_done = u.BB(fn, "rl.sd");
+                  Br(u, sp_hdr);
+                  SetIP(u, sp_hdr);
+                  auto* mw = u.b.CreatePHI(u.i64, 2);
+                  mw->addIncoming(pw, sp_pre);
+                  vector<Phi*> sph(nslots);
+                  for (size_t k = 0; k < nslots; ++k) {
+                    sph[k] = u.b.CreatePHI(st_err[k]->getType(), 2);
+                    sph[k]->addIncoming(st_err[k], sp_pre);
+                  }
+                  CBr(u, u.Ne(mw, u.I64(0)), sp_body, sp_done);
+                  SetIP(u, sp_body);
+                  Val* bit = u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
+                                            {mw, u.b.getTrue()});
+                  vector<Val*> scur(nslots);
+                  for (size_t k = 0; k < nslots; ++k) scur[k] = sph[k];
+                  auto snxt = step_scalar_into_vec(
+                      u.b.CreateAdd(blk, bit, "", true, false),
+                      /*check_filter=*/false, std::move(scur));
+                  Val* nmw = u.And(mw, u.Sub(mw, u.I64(1)));
+                  BB* sp_latch = u.b.GetInsertBlock();
+                  mw->addIncoming(nmw, sp_latch);
+                  for (size_t k = 0; k < nslots; ++k)
+                    sph[k]->addIncoming(snxt[k], sp_latch);
+                  Br(u, sp_hdr);
+                  SetIP(u, sp_done);
+                  BB* sp_end = u.b.GetInsertBlock();
+                  Br(u, join_bb);
+                  SetIP(u, mid_bb);
+                  auto mid_out = run_vec_blk(pw, false);
+                  mid_out[1] = u.Or(mid_out[1], f_err);
+                  BB* mid_end = u.b.GetInsertBlock();
+                  Br(u, join_bb);
+                  SetIP(u, join_bb);
+                  vector<Val*> jout(nslots);
+                  for (size_t k = 0; k < nslots; ++k) {
+                    auto* p = u.b.CreatePHI(st[k]->getType(), 4);
+                    p->addIncoming(st_err[k], skip_bb);
+                    p->addIncoming(all_out[k], all_end);
+                    p->addIncoming(sph[k], sp_end);
+                    p->addIncoming(mid_out[k], mid_end);
+                    jout[k] = p;
+                  }
+                  return jout;
+                },
+                /*nuw_step=*/true);
+            auto tail_res = u.ForLoop(
+                fn, tfull, tend, u.I64(1), blk_res, nullptr, "r.tail",
+                [&](Val* lane, const auto& st) -> vector<Val*> {
+                  return step_scalar_into_vec(
+                      lane, /*check_filter=*/true,
+                      vector<Val*>(st.begin(), st.end()));
+                },
+                /*nuw_step=*/true);
+            BB* ok_err = u.BB(fn, "r.ok");
+            CBr(u, tail_res[1], r_abort, ok_err, u.UnlikelyWeights());
+            SetIP(u, ok_err);
+            Val* t_matched = tail_res[0];
+            vector<Val*> new_cnt(na, nullptr);
+            vector<Val*> add_cnt(na, nullptr);
+            for (size_t a = 0; a < na; ++a) {
+              const auto& ab = reduce_aggs[a];
+              const auto& f = reduce_layout.fields[a];
+              const auto& si = sinfo[a];
+              if (!f.has_count) continue;
+              if (si.needs_cnt) {
+                size_t ci = si.s0;
+                if (ab.spec.kind == kSumInt64)
+                  ci += si.narrow_i64 ? 1 : 2;
+                else if (ab.spec.kind == kMinInt64 ||
+                         ab.spec.kind == kMaxInt64 ||
+                         ab.spec.kind == kMinDouble ||
+                         ab.spec.kind == kMaxDouble)
+                  ci += 2;
+                else if (ab.spec.kind == kSumDouble)
+                  ci += reduce_two_limb ? 4 : 5;
+                add_cnt[a] = tail_res[ci];
+              } else {
+                add_cnt[a] = t_matched;
+              }
+            }
+            if (!reduce_all_sum_double) {
+              for (size_t a = 0; a < na; ++a) {
+                const auto& f = reduce_layout.fields[a];
+                if (!f.has_count) continue;
+                Val* c0 = u.Load(u.i64, r_byte(reduce_state, f.count_offset));
+                auto [nc, ovf] =
+                    EmitOvf(u, Intr::sadd_with_overflow, c0, add_cnt[a]);
+                new_cnt[a] = nc;
+                BB* cok = u.BB(fn, "r.cok");
+                CBr(u, ovf, r_abort, cok, u.UnlikelyWeights());
+                SetIP(u, cok);
+              }
+            } else {
+              BB* chk_st = u.BB(fn, "r.cst");
+              BB* skip_st = u.BB(fn, "r.cst.d");
+              CBr(u, u.b.CreateIsNotNull(reduce_state), chk_st, skip_st);
+              SetIP(u, chk_st);
+              for (size_t a = 0; a < na; ++a) {
+                const auto& f = reduce_layout.fields[a];
+                if (!f.has_count) continue;
+                Val* c0 = u.Load(u.i64, r_byte(reduce_state, f.count_offset));
+                auto [nc, ovf] =
+                    EmitOvf(u, Intr::sadd_with_overflow, c0, add_cnt[a]);
+                new_cnt[a] = nc;
+                BB* cok = u.BB(fn, "r.cok");
+                CBr(u, ovf, r_abort, cok, u.UnlikelyWeights());
+                SetIP(u, cok);
+              }
+              BB* chk_end = u.b.GetInsertBlock();
+              Br(u, skip_st);
+              SetIP(u, skip_st);
+              for (size_t a = 0; a < na; ++a) {
+                if (new_cnt[a] != nullptr) {
+                  new_cnt[a] =
+                      u.Phi2(u.i64, new_cnt[a], chk_end, u.I64(0), ok_err);
+                }
+              }
+            }
+            for (size_t a = 0; a < na; ++a) {
+              const auto& ab = reduce_aggs[a];
+              const auto& f = reduce_layout.fields[a];
+              const auto& si = sinfo[a];
+              auto commit_meta = [&](Val* any_valid, bool guarded_state) {
+                auto do_meta = [&] {
+                  if (f.has_count) {
+                    u.Store(new_cnt[a], r_byte(reduce_state, f.count_offset));
+                  } else if (f.needs_non_empty_bit) {
+                    r_set_bit(reduce_state, reduce_layout.non_empty_offset,
+                              f.non_empty_bit, any_valid);
+                  }
+                };
+                if (!guarded_state) {
+                  do_meta();
+                  return;
+                }
+                BB* ms = u.BB(fn, "r.ms");
+                BB* md = u.BB(fn, "r.md");
+                CBr(u, u.b.CreateIsNotNull(reduce_state), ms, md);
+                SetIP(u, ms);
+                do_meta();
+                Br(u, md);
+                SetIP(u, md);
+              };
+              auto prior_ne = [&]() -> Val* {
+                if (f.has_count) {
+                  return u.Ne(
+                      u.Load(u.i64, r_byte(reduce_state, f.count_offset)),
+                      u.I64(0));
+                }
+                return r_test_bit(reduce_state, reduce_layout.non_empty_offset,
+                                  f.non_empty_bit);
+              };
+              switch (ab.spec.kind) {
+                case kCountStar:
+                case kCountExpr:
+                  commit_meta(BTrue(u), false);
+                  break;
+                case kSumInt64: {
+                  size_t idx = si.s0;
+                  Val* sum128 = nullptr;
+                  if (si.narrow_i64) {
+                    sum128 = u.b.CreateSExt(
+                        u.b.CreateAddReduce(tail_res[idx++]), i128_ty);
+                  } else {
+                    Val* vlo = tail_res[idx++];
+                    Val* vhi = tail_res[idx++];
+                    sum128 = llvm::ConstantInt::get(i128_ty, 0);
+                    for (unsigned k = 0; k < W; ++k) {
+                      Val* ek_lo = u.b.CreateZExt(
+                          u.b.CreateExtractElement(vlo, u.I64(k)), i128_ty);
+                      Val* ek_hi = u.b.CreateShl(
+                          u.b.CreateSExt(
+                              u.b.CreateExtractElement(vhi, u.I64(k)), i128_ty),
+                          llvm::ConstantInt::get(i128_ty, 64));
+                      sum128 =
+                          u.b.CreateAdd(sum128, u.b.CreateOr(ek_lo, ek_hi));
+                    }
+                  }
+                  Val* any_v = si.needs_cnt ? u.Ne(tail_res[idx++], u.I64(0))
+                                            : (si.needs_seen
+                                                   ? tail_res[idx]
+                                                   : u.Ne(t_matched, u.I64(0)));
+                  Val* pne = prior_ne();
+                  Val* p_lo =
+                      u.Load(u.i64, r_byte(reduce_state, f.value_offset));
+                  Val* p_hi =
+                      u.Load(u.i64, r_byte(reduce_state, f.high_offset));
+                  Val* p128 = u.b.CreateOr(
+                      u.b.CreateZExt(p_lo, i128_ty),
+                      u.b.CreateShl(u.b.CreateSExt(p_hi, i128_ty),
+                                    llvm::ConstantInt::get(i128_ty, 64)));
+                  Val* tot = u.b.CreateAdd(
+                      u.Sel(pne, p128, llvm::ConstantInt::get(i128_ty, 0)),
+                      sum128);
+                  u.Store(u.b.CreateTrunc(tot, u.i64),
+                          r_byte(reduce_state, f.value_offset));
+                  u.Store(u.b.CreateTrunc(
+                              u.b.CreateLShr(
+                                  tot, llvm::ConstantInt::get(i128_ty, 64)),
+                              u.i64),
+                          r_byte(reduce_state, f.high_offset));
+                  commit_meta(any_v, false);
+                  break;
+                }
+                case kMinInt64:
+                case kMaxInt64: {
+                  Val* vacc = tail_res[si.s0];
+                  Val* vseen = tail_res[si.s0 + 1];
+                  Val* cur = u.b.CreateExtractElement(vacc, u.I64(0));
+                  Val* cs = u.b.CreateExtractElement(vseen, u.I64(0));
+                  for (unsigned k = 1; k < W; ++k) {
+                    Val* ek = u.b.CreateExtractElement(vacc, u.I64(k));
+                    Val* sk = u.b.CreateExtractElement(vseen, u.I64(k));
+                    Val* cmp = ab.spec.kind == kMinInt64 ? u.Slt(ek, cur)
+                                                         : u.Sgt(ek, cur);
+                    Val* take = u.And(sk, u.Or(u.Not(cs), cmp));
+                    cur = u.Sel(take, ek, cur);
+                    cs = u.Or(cs, sk);
+                  }
+                  Val* pne = prior_ne();
+                  Val* pv = u.Load(u.i64, r_byte(reduce_state, f.value_offset));
+                  Val* cmp = ab.spec.kind == kMinInt64 ? u.Slt(cur, pv)
+                                                       : u.Sgt(cur, pv);
+                  Val* take = u.And(cs, u.Or(u.Not(pne), cmp));
+                  u.Store(u.Sel(take, cur, pv),
+                          r_byte(reduce_state, f.value_offset));
+                  commit_meta(cs, false);
+                  break;
+                }
+                case kMinDouble:
+                case kMaxDouble: {
+                  Val* vacc = tail_res[si.s0];
+                  Val* vseen = tail_res[si.s0 + 1];
+                  Val* cur = u.b.CreateExtractElement(vacc, u.I64(0));
+                  Val* cs = u.b.CreateExtractElement(vseen, u.I64(0));
+                  for (unsigned k = 1; k < W; ++k) {
+                    Val* ek = u.b.CreateExtractElement(vacc, u.I64(k));
+                    Val* sk = u.b.CreateExtractElement(vseen, u.I64(k));
+                    Val* cmp = ab.spec.kind == kMinDouble
+                                   ? u.b.CreateFCmpOLT(ek, cur)
+                                   : u.b.CreateFCmpOGT(ek, cur);
+                    Val* take = u.And(sk, u.Or(u.Not(cs), cmp));
+                    cur = u.Sel(take, ek, cur);
+                    cs = u.Or(cs, sk);
+                  }
+                  Val* pne = prior_ne();
+                  Val* pbits =
+                      u.Load(u.i64, r_byte(reduce_state, f.value_offset));
+                  Val* pf = u.b.CreateBitCast(pbits, f64_ty);
+                  Val* cmp = ab.spec.kind == kMinDouble
+                                 ? u.b.CreateFCmpOLT(cur, pf)
+                                 : u.b.CreateFCmpOGT(cur, pf);
+                  Val* take = u.And(cs, u.Or(u.Not(pne), cmp));
+                  u.Store(u.Sel(take, u.b.CreateBitCast(cur, u.i64), pbits),
+                          r_byte(reduce_state, f.value_offset));
+                  commit_meta(cs, false);
+                  break;
+                }
+                case kSumDouble: {
+                  size_t idx = si.s0;
+                  Val* sl0 = u.b.CreateAddReduce(tail_res[idx++]);
+                  Val* sl1 = u.b.CreateAddReduce(tail_res[idx++]);
+                  Val* sl2 = reduce_two_limb
+                                 ? u.I64(0)
+                                 : u.b.CreateAddReduce(tail_res[idx++]);
+                  Val* wseen = u.b.CreateOrReduce(tail_res[idx++]);
+                  Val* wnnz = u.b.CreateOrReduce(tail_res[idx++]);
+                  Val* any_v = si.needs_cnt ? u.Ne(tail_res[idx++], u.I64(0))
+                                            : (si.needs_seen
+                                                   ? tail_res[idx]
+                                                   : u.Ne(t_matched, u.I64(0)));
+                  commit_meta(any_v, reduce_all_sum_double);
+                  BB* wb = u.BB(fn, "r.w3");
+                  BB* wd = u.BB(fn, "r.w3.d");
+                  CBr(u, wseen, wb, wd);
+                  SetIP(u, wb);
+                  Val* dst_ov = u.IfElse(
+                      u.b.CreateIsNotNull(reduce_exact_sums_ptr), "r.es",
+                      [&]() -> Val* {
+                        return u.LoadAt(u.ptr, reduce_exact_sums_ptr, u.I64(a));
+                      },
+                      [&]() -> Val* { return null_ptr; });
+                  Val* dst_a = u.IfElse(
+                      u.b.CreateIsNotNull(dst_ov), "r.da",
+                      [&]() -> Val* { return dst_ov; },
+                      [&]() -> Val* {
+                        return u.Load(u.ptr,
+                                      r_byte(reduce_state, f.value_offset));
+                      });
+                  Val* flg =
+                      u.Or(u.I32(ExactF64Sum::kFlagSeen),
+                           u.Sel(wnnz, u.I32(ExactF64Sum::kFlagNonNegativeZero),
+                                 u.I32(0)));
+                  Val* ok = u.b.CreateCall(
+                      add_win3_fn, {dst_a, u.b.CreateTrunc(reduce_w0[a], u.i32),
+                                    sl0, sl1, sl2, flg});
+                  CBr(u, u.Eq(ok, u.I64(0)), r_abort, wd, u.UnlikelyWeights());
+                  SetIP(u, wd);
+                  break;
+                }
+              }
+            }
+            if (reduce_any_sum_double) {
+              BB* chk_mb = u.BB(fn, "r.mb");
+              BB* dr_bb = u.BB(fn, "r.mb.dr");
+              BB* mb_dn = u.BB(fn, "r.mb.d");
+              CBr(u, u.b.CreateIsNotNull(reduce_miss_buf_ptr), chk_mb, mb_dn);
+              SetIP(u, chk_mb);
+              Val* mc = u.Load(u.i32, r_byte(reduce_miss_buf_ptr,
+                                             offsetof(ExactF64MissBuf, count)));
+              CBr(u, u.Ne(mc, u.I32(0)), dr_bb, mb_dn, u.UnlikelyWeights());
+              SetIP(u, dr_bb);
+              Val* ok = u.b.CreateCall(
+                  drain_miss_fn,
+                  {reduce_miss_buf_ptr, reduce_exact_sums_ptr, reduce_state,
+                   reduce_val_offsets_ptr, reduce_miss_counts_ptr,
+                   reduce_first_miss_w0_ptr});
+              CBr(u, u.Eq(ok, u.I64(0)), overflow, mb_dn, u.UnlikelyWeights());
+              SetIP(u, mb_dn);
+            }
+            return {u.b.CreateAdd(ts[0], t_matched, "", true, false)};
+          },
+          /*nuw_step=*/false);
+      Ret(u, tile_res[0]);
+      return;
+    }
+
     // Main 64-row Word64MaskSkip block loop (single post-loop error exit).
     // In fused_sum_double mode, wrap <= 1024-row tiles around the 64-row
     // blocks so K5b 3-limb register windows flush once per tile via
@@ -11434,6 +13160,517 @@ void CodegenBuilder::EmitStage(
   };
   if (is_packed_edge) {
     emit_loop(nullptr, /*assume_nonnull=*/false, "packed.edge");
+  } else if (is_reduce && simd_width >= 2U && !is_reduce_sel) {
+    reduce_sel_fn =
+        u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64}, "tinylamb_reduce_stage_sel",
+                   LFn::InternalLinkage, {1}, {0}, {}, {0, 1});
+    reduce_sel_fn->addFnAttr(llvm::Attribute::NoInline);
+    reduce_sel_fn->addFnAttr(llvm::Attribute::NoUnwind);
+    reduce_sel_fn->addFnAttr(llvm::Attribute::WillReturn);
+    BB* sel_bb = u.BB(fn, "r.sel");
+    BB* dns_bb = u.BB(fn, "r.dns");
+    CBr(u, u.b.CreateIsNotNull(selection_arg), sel_bb, dns_bb,
+        u.UnlikelyWeights());
+    SetIP(u, sel_bb);
+    Ret(u,
+        u.b.CreateCall(reduce_sel_fn, {reduce_desc, reduce_state, count_arg}));
+    SetIP(u, dns_bb);
+    emit_simd_dense();
+  } else if (is_reduce) {
+    using enum JitStageAggKind;
+    const size_t na = reduce_aggs.size();
+    auto* f64_ty = u.b.getDoubleTy();
+    auto* i128_ty = u.b.getInt128Ty();
+    auto r_byte = [&](Val* rec, uint32_t off) {
+      return Gep(u, u.i8, rec, u.I64(off));
+    };
+    auto r_bit_ptr = [&](Val* rec, uint32_t base_off, uint16_t bit) {
+      return r_byte(rec, base_off + (static_cast<uint32_t>(bit >> 6) * 8U));
+    };
+    auto r_test_bit = [&](Val* rec, uint32_t base_off, uint16_t bit) {
+      return u.Ne(u.And(u.Load(u.i64, r_bit_ptr(rec, base_off, bit)),
+                        u.I64(uint64_t{1} << (bit & 63U))),
+                  u.I64(0));
+    };
+    auto r_set_bit = [&](Val* rec, uint32_t base_off, uint16_t bit, Val* cond) {
+      Val* p = r_bit_ptr(rec, base_off, bit);
+      u.Store(u.Or(u.Load(u.i64, p),
+                   u.Sel(cond, u.I64(uint64_t{1} << (bit & 63U)), u.I64(0))),
+              p);
+    };
+    BB* r_abort = u.BB(fn, "rs.abort");
+    {
+      auto* saved = u.b.GetInsertBlock();
+      SetIP(u, r_abort);
+      if (reduce_any_sum_double) {
+        BB* rst = u.BB(fn, "rsm.rst");
+        BB* dn = u.BB(fn, "rsm.dn");
+        CBr(u, u.b.CreateIsNotNull(reduce_miss_buf_ptr), rst, dn);
+        SetIP(u, rst);
+        u.Store(u.I32(0),
+                r_byte(reduce_miss_buf_ptr, offsetof(ExactF64MissBuf, count)));
+        Br(u, dn);
+        SetIP(u, dn);
+      }
+      Br(u, overflow);
+      SetIP(u, saved);
+    }
+    auto* append_misses_fn =
+        reduce_any_sum_double
+            ? u.DeclareHelper("TinylambK5bAppendMisses", u.i64,
+                              {u.ptr, u.i32, u.ptr, u.i64}, arena_alloc_mem,
+                              {2}, {0, 2}, true, true)
+            : nullptr;
+    auto* drain_miss_fn =
+        reduce_any_sum_double
+            ? u.DeclareHelper("TinylambK5bDrainMissBuf", u.i64,
+                              {u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr},
+                              arena_alloc_mem, {1, 3}, {0, 1, 2, 3, 4, 5},
+                              false, true)
+            : nullptr;
+    auto* add_win3_fn =
+        reduce_any_sum_double
+            ? u.DeclareHelper("TinylambExactAddWindow3", u.i64,
+                              {u.ptr, u.i32, u.i64, u.i64, u.i64, u.i32},
+                              arena_alloc_mem, {}, {0}, false, true)
+            : nullptr;
+    for (size_t a = 0; a < na; ++a) {
+      const auto& f = reduce_layout.fields[a];
+      if (!f.has_nan_bit) continue;
+      BB* cont = u.BB(fn, "rs.pnan.ok");
+      CBr(u, r_test_bit(reduce_state, reduce_layout.nan_offset, f.nan_bit),
+          r_abort, cont, u.UnlikelyWeights());
+      SetIP(u, cont);
+    }
+    vector<size_t> s0(na, 0);
+    vector<Val*> zst;
+    zst.push_back(u.I64(0));   // matched
+    zst.push_back(BFalse(u));  // err
+    for (size_t a = 0; a < na; ++a) {
+      const auto& f = reduce_layout.fields[a];
+      s0[a] = zst.size();
+      switch (reduce_aggs[a].spec.kind) {
+        case kCountStar:
+          break;
+        case kCountExpr:
+          zst.push_back(u.I64(0));
+          break;
+        case kSumInt64:
+          zst.push_back(llvm::ConstantInt::get(i128_ty, 0));
+          zst.push_back(f.has_count ? static_cast<Val*>(u.I64(0))
+                                    : static_cast<Val*>(BFalse(u)));
+          break;
+        case kMinInt64:
+        case kMaxInt64:
+          zst.push_back(u.I64(0));
+          zst.push_back(f.has_count ? static_cast<Val*>(u.I64(0))
+                                    : static_cast<Val*>(BFalse(u)));
+          break;
+        case kMinDouble:
+        case kMaxDouble:
+          zst.push_back(llvm::ConstantFP::get(f64_ty, 0.0));
+          zst.push_back(f.has_count ? static_cast<Val*>(u.I64(0))
+                                    : static_cast<Val*>(BFalse(u)));
+          break;
+        case kSumDouble:
+          zst.push_back(u.I64(0));
+          zst.push_back(u.I64(0));
+          if (!reduce_two_limb) zst.push_back(u.I64(0));
+          zst.push_back(BFalse(u));
+          zst.push_back(BFalse(u));
+          zst.push_back(f.has_count ? static_cast<Val*>(u.I64(0))
+                                    : static_cast<Val*>(BFalse(u)));
+          break;
+      }
+    }
+    const size_t nslots = zst.size();
+    Val* has_sel = u.b.CreateIsNotNull(selection_arg);
+    auto tile_res = u.ForLoop(
+        fn, u.I64(0), count_arg, u.I64(ExactF64Sum::kWindowMaxRows), {u.I64(0)},
+        nullptr, "rs.tile",
+        [&](Val* ts0, const auto& ts) -> vector<Val*> {
+          Val* rem = u.Sub(count_arg, ts0);
+          Val* tlen = u.Sel(u.Ult(rem, u.I64(ExactF64Sum::kWindowMaxRows)), rem,
+                            u.I64(ExactF64Sum::kWindowMaxRows));
+          Val* tend = u.b.CreateAdd(ts0, tlen, "", true, false);
+          auto row_res = u.ForLoop(
+              fn, ts0, tend, u.I64(1), zst, nullptr, "rs.row",
+              [&](Val* idx, const auto& st) -> vector<Val*> {
+                Val* lane = u.IfElse(
+                    has_sel, "rs.l",
+                    [&]() -> Val* {
+                      return u.b.CreateZExt(
+                          load_in(u.i32, selection_arg, idx, true), u.i64);
+                    },
+                    [&]() -> Val* { return idx; });
+                auto apply = [&](vector<Val*> cur) -> vector<Val*> {
+                  cur[0] = u.Add(cur[0], u.I64(1));
+                  vector<vector<typename decltype(evaluate(
+                      *filter, filter_cols, filter_literals, filter_derived,
+                      filter_num_lit_slots, lane, filter_cache, {}, nullptr,
+                      nullptr, {}, {}, nullptr, nullptr, true,
+                      false))::value_type>>
+                      evals(programs.size());
+                  for (size_t e = 0; e < programs.size(); ++e) {
+                    Val* pe = BFalse(u);
+                    evals[e] = evaluate(
+                        *programs[e], bindings[e].cols, bindings[e].literals,
+                        bindings[e].derived, bindings[e].num_lit_slots, lane,
+                        precomputed[e], {}, nullptr, nullptr, {}, {}, nullptr,
+                        &pe, true, false,
+                        use_opt_facts ? &proj_opts[e] : nullptr);
+                    cur[1] = u.Or(cur[1], pe);
+                  }
+                  for (size_t a = 0; a < na; ++a) {
+                    const auto& ab = reduce_aggs[a];
+                    const auto& f = reduce_layout.fields[a];
+                    if (ab.spec.kind == kCountStar) continue;
+                    Val* sbits = nullptr;
+                    Val* valid = nullptr;
+                    if (ab.expr_index == StageAggBinding::kDirectInput) {
+                      if (reduce_dnulls[a] != nullptr) {
+                        valid = u.IfElse(
+                            u.b.CreateIsNull(reduce_dnulls[a]), "rsn.0",
+                            [&]() -> Val* { return BTrue(u); },
+                            [&]() -> Val* {
+                              Val* w = load_in(u.i64, reduce_dnulls[a],
+                                               u.LShr(lane, u.I64(6)), true);
+                              return u.Eq(
+                                  u.And(u.LShr(w, u.And(lane, u.I64(63))),
+                                        u.I64(1)),
+                                  u.I64(0));
+                            });
+                      } else {
+                        valid = BTrue(u);
+                      }
+                      if (ab.spec.kind != kCountExpr) {
+                        sbits = load_in(u.i64, reduce_dvals[a], lane, true);
+                      }
+                    } else {
+                      const auto& prog = *programs[ab.expr_index];
+                      const uint32_t rid =
+                          prog.outputs.empty()
+                              ? static_cast<uint32_t>(prog.code.size() - 1U)
+                              : prog.outputs[ab.root_index];
+                      const auto& rv = evals[ab.expr_index][rid].value;
+                      valid = u.Not(rv.is_null);
+                      sbits = ab.spec.kind == kCountExpr ? nullptr : rv.bits;
+                    }
+                    size_t si = s0[a];
+                    switch (ab.spec.kind) {
+                      case kCountStar:
+                        break;
+                      case kCountExpr:
+                        cur[si] = u.Add(cur[si], u.Z64(valid));
+                        break;
+                      case kSumInt64:
+                        cur[si] = u.b.CreateAdd(
+                            cur[si],
+                            u.b.CreateSExt(u.Sel(valid, sbits, u.I64(0)),
+                                           i128_ty));
+                        cur[si + 1] =
+                            f.has_count
+                                ? static_cast<Val*>(
+                                      u.Add(cur[si + 1], u.Z64(valid)))
+                                : static_cast<Val*>(u.Or(cur[si + 1], valid));
+                        break;
+                      case kMinInt64:
+                      case kMaxInt64: {
+                        Val* seen = f.has_count ? u.Ne(cur[si + 1], u.I64(0))
+                                                : cur[si + 1];
+                        Val* cmp = ab.spec.kind == kMinInt64
+                                       ? u.Slt(sbits, cur[si])
+                                       : u.Sgt(sbits, cur[si]);
+                        cur[si] = u.Sel(u.And(valid, u.Or(u.Not(seen), cmp)),
+                                        sbits, cur[si]);
+                        cur[si + 1] =
+                            f.has_count
+                                ? static_cast<Val*>(
+                                      u.Add(cur[si + 1], u.Z64(valid)))
+                                : static_cast<Val*>(u.Or(cur[si + 1], valid));
+                        break;
+                      }
+                      case kMinDouble:
+                      case kMaxDouble: {
+                        Val* fv = u.b.CreateBitCast(sbits, f64_ty);
+                        cur[1] = u.Or(cur[1],
+                                      u.And(valid, u.b.CreateFCmpUNO(fv, fv)));
+                        Val* seen = f.has_count ? u.Ne(cur[si + 1], u.I64(0))
+                                                : cur[si + 1];
+                        Val* cmp = ab.spec.kind == kMinDouble
+                                       ? u.b.CreateFCmpOLT(fv, cur[si])
+                                       : u.b.CreateFCmpOGT(fv, cur[si]);
+                        cur[si] = u.Sel(u.And(valid, u.Or(u.Not(seen), cmp)),
+                                        fv, cur[si]);
+                        cur[si + 1] =
+                            f.has_count
+                                ? static_cast<Val*>(
+                                      u.Add(cur[si + 1], u.Z64(valid)))
+                                : static_cast<Val*>(u.Or(cur[si + 1], valid));
+                        break;
+                      }
+                      case kSumDouble: {
+                        size_t wi = si;
+                        Val* c0 = cur[wi++];
+                        Val* c1 = cur[wi++];
+                        Val* c2 = reduce_two_limb ? nullptr : cur[wi++];
+                        Val* ws = cur[wi++];
+                        Val* wn = cur[wi++];
+                        auto nks =
+                            EmitK5bWindowStep(u, 1, sbits, valid, reduce_w0[a],
+                                              {c0, c1, c2, ws, wn, nullptr},
+                                              reduce_two_limb, true);
+                        BB* ob = u.BB(fn, "rso.w");
+                        BB* okb = u.BB(fn, "rso.ok");
+                        CBr(u, nks.oow, ob, okb, u.UnlikelyWeights());
+                        SetIP(u, ob);
+                        auto* sv = u.b.CreateStore(sbits, reduce_oow_slot);
+                        sv->setAlignment(llvm::Align(8));
+                        Val* ok = u.b.CreateCall(append_misses_fn,
+                                                 {reduce_miss_buf_ptr, u.I32(a),
+                                                  reduce_oow_slot, u.I64(1)});
+                        CBr(u, u.Eq(ok, u.I64(0)), overflow, okb,
+                            u.UnlikelyWeights());
+                        SetIP(u, okb);
+                        size_t oi = si;
+                        cur[oi++] = nks.l0;
+                        cur[oi++] = nks.l1;
+                        if (!reduce_two_limb) cur[oi++] = nks.l2;
+                        cur[oi++] = nks.seen;
+                        cur[oi++] = nks.nnz;
+                        cur[oi] = f.has_count
+                                      ? static_cast<Val*>(
+                                            u.Add(cur[oi], u.Z64(valid)))
+                                      : static_cast<Val*>(u.Or(cur[oi], valid));
+                        break;
+                      }
+                    }
+                  }
+                  return cur;
+                };
+                if (!filter) return apply(vector<Val*>(st.begin(), st.end()));
+                Val* fe = BFalse(u);
+                auto fv = evaluate(*filter, filter_cols, filter_literals,
+                                   filter_derived, filter_num_lit_slots, lane,
+                                   filter_cache, {}, nullptr, nullptr, {}, {},
+                                   nullptr, &fe, true, false,
+                                   use_opt_facts ? &filter_opt : nullptr);
+                const auto& t = fv.back().value;
+                Val* keep = u.And(
+                    u.Not(fe), u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0))));
+                vector<Val*> st_e(st.begin(), st.end());
+                st_e[1] = u.Or(st_e[1], fe);
+                BB* pre = u.b.GetInsertBlock();
+                BB* kb = u.BB(fn, "rs.k");
+                BB* mb = u.BB(fn, "rs.m");
+                CBr(u, keep, kb, mb);
+                SetIP(u, kb);
+                auto nxt = apply(st_e);
+                BB* ke = u.b.GetInsertBlock();
+                Br(u, mb);
+                SetIP(u, mb);
+                vector<Val*> mg(nslots);
+                for (size_t k = 0; k < nslots; ++k) {
+                  mg[k] =
+                      (nxt[k] == st_e[k])
+                          ? st_e[k]
+                          : static_cast<Val*>(u.Phi2(st_e[k]->getType(), nxt[k],
+                                                     ke, st_e[k], pre));
+                }
+                return mg;
+              },
+              /*nuw_step=*/true);
+          BB* ok_e = u.BB(fn, "rs.ok");
+          CBr(u, row_res[1], r_abort, ok_e, u.UnlikelyWeights());
+          SetIP(u, ok_e);
+          Val* t_matched = row_res[0];
+          auto flag_slot = [&](size_t a) -> Val* {
+            const auto& ab = reduce_aggs[a];
+            if (ab.spec.kind == kCountStar) return t_matched;
+            if (ab.spec.kind == kCountExpr) return row_res[s0[a]];
+            if (ab.spec.kind == kSumDouble)
+              return row_res[s0[a] + (reduce_two_limb ? 4 : 5)];
+            return row_res[s0[a] + 1];
+          };
+          vector<Val*> new_cnt(na, nullptr);
+          if (!reduce_all_sum_double) {
+            for (size_t a = 0; a < na; ++a) {
+              const auto& f = reduce_layout.fields[a];
+              if (!f.has_count) continue;
+              Val* c0 = u.Load(u.i64, r_byte(reduce_state, f.count_offset));
+              auto [nc, ovf] =
+                  EmitOvf(u, Intr::sadd_with_overflow, c0, flag_slot(a));
+              new_cnt[a] = nc;
+              BB* cok = u.BB(fn, "rs.cok");
+              CBr(u, ovf, r_abort, cok, u.UnlikelyWeights());
+              SetIP(u, cok);
+            }
+          } else {
+            BB* cs = u.BB(fn, "rs.cs");
+            BB* cd = u.BB(fn, "rs.cd");
+            CBr(u, u.b.CreateIsNotNull(reduce_state), cs, cd);
+            SetIP(u, cs);
+            for (size_t a = 0; a < na; ++a) {
+              const auto& f = reduce_layout.fields[a];
+              if (!f.has_count) continue;
+              Val* c0 = u.Load(u.i64, r_byte(reduce_state, f.count_offset));
+              auto [nc, ovf] =
+                  EmitOvf(u, Intr::sadd_with_overflow, c0, flag_slot(a));
+              new_cnt[a] = nc;
+              BB* cok = u.BB(fn, "rs.cok");
+              CBr(u, ovf, r_abort, cok, u.UnlikelyWeights());
+              SetIP(u, cok);
+            }
+            BB* ce = u.b.GetInsertBlock();
+            Br(u, cd);
+            SetIP(u, cd);
+            for (size_t a = 0; a < na; ++a) {
+              if (new_cnt[a] != nullptr)
+                new_cnt[a] = u.Phi2(u.i64, new_cnt[a], ce, u.I64(0), ok_e);
+            }
+          }
+          for (size_t a = 0; a < na; ++a) {
+            const auto& ab = reduce_aggs[a];
+            const auto& f = reduce_layout.fields[a];
+            Val* fs = flag_slot(a);
+            Val* any_v = f.has_count ? u.Ne(fs, u.I64(0)) : fs;
+            auto commit_meta = [&](bool guarded) {
+              auto dm = [&] {
+                if (f.has_count)
+                  u.Store(new_cnt[a], r_byte(reduce_state, f.count_offset));
+                else if (f.needs_non_empty_bit)
+                  r_set_bit(reduce_state, reduce_layout.non_empty_offset,
+                            f.non_empty_bit, any_v);
+              };
+              if (!guarded) {
+                dm();
+                return;
+              }
+              BB* ms = u.BB(fn, "rsm.s");
+              BB* md = u.BB(fn, "rsm.d");
+              CBr(u, u.b.CreateIsNotNull(reduce_state), ms, md);
+              SetIP(u, ms);
+              dm();
+              Br(u, md);
+              SetIP(u, md);
+            };
+            auto pne = [&]() -> Val* {
+              if (f.has_count)
+                return u.Ne(u.Load(u.i64, r_byte(reduce_state, f.count_offset)),
+                            u.I64(0));
+              return r_test_bit(reduce_state, reduce_layout.non_empty_offset,
+                                f.non_empty_bit);
+            };
+            switch (ab.spec.kind) {
+              case kCountStar:
+              case kCountExpr:
+                commit_meta(false);
+                break;
+              case kSumInt64: {
+                Val* p_lo = u.Load(u.i64, r_byte(reduce_state, f.value_offset));
+                Val* p_hi = u.Load(u.i64, r_byte(reduce_state, f.high_offset));
+                Val* p128 = u.b.CreateOr(
+                    u.b.CreateZExt(p_lo, i128_ty),
+                    u.b.CreateShl(u.b.CreateSExt(p_hi, i128_ty),
+                                  llvm::ConstantInt::get(i128_ty, 64)));
+                Val* tot = u.b.CreateAdd(
+                    u.Sel(pne(), p128, llvm::ConstantInt::get(i128_ty, 0)),
+                    row_res[s0[a]]);
+                u.Store(u.b.CreateTrunc(tot, u.i64),
+                        r_byte(reduce_state, f.value_offset));
+                u.Store(
+                    u.b.CreateTrunc(u.b.CreateLShr(tot, llvm::ConstantInt::get(
+                                                            i128_ty, 64)),
+                                    u.i64),
+                    r_byte(reduce_state, f.high_offset));
+                commit_meta(false);
+                break;
+              }
+              case kMinInt64:
+              case kMaxInt64: {
+                Val* pv = u.Load(u.i64, r_byte(reduce_state, f.value_offset));
+                Val* cmp = ab.spec.kind == kMinInt64
+                               ? u.Slt(row_res[s0[a]], pv)
+                               : u.Sgt(row_res[s0[a]], pv);
+                u.Store(u.Sel(u.And(any_v, u.Or(u.Not(pne()), cmp)),
+                              row_res[s0[a]], pv),
+                        r_byte(reduce_state, f.value_offset));
+                commit_meta(false);
+                break;
+              }
+              case kMinDouble:
+              case kMaxDouble: {
+                Val* pb = u.Load(u.i64, r_byte(reduce_state, f.value_offset));
+                Val* pf = u.b.CreateBitCast(pb, f64_ty);
+                Val* cmp = ab.spec.kind == kMinDouble
+                               ? u.b.CreateFCmpOLT(row_res[s0[a]], pf)
+                               : u.b.CreateFCmpOGT(row_res[s0[a]], pf);
+                u.Store(u.Sel(u.And(any_v, u.Or(u.Not(pne()), cmp)),
+                              u.b.CreateBitCast(row_res[s0[a]], u.i64), pb),
+                        r_byte(reduce_state, f.value_offset));
+                commit_meta(false);
+                break;
+              }
+              case kSumDouble: {
+                size_t wi = s0[a];
+                Val* sl0 = row_res[wi++];
+                Val* sl1 = row_res[wi++];
+                Val* sl2 = reduce_two_limb ? u.I64(0) : row_res[wi++];
+                Val* ws = row_res[wi++];
+                Val* wn = row_res[wi++];
+                commit_meta(reduce_all_sum_double);
+                BB* wb = u.BB(fn, "rsw");
+                BB* wd = u.BB(fn, "rsw.d");
+                CBr(u, ws, wb, wd);
+                SetIP(u, wb);
+                Val* dst_ov = u.IfElse(
+                    u.b.CreateIsNotNull(reduce_exact_sums_ptr), "rs.es",
+                    [&]() -> Val* {
+                      return u.LoadAt(u.ptr, reduce_exact_sums_ptr, u.I64(a));
+                    },
+                    [&]() -> Val* { return null_ptr; });
+                Val* dst_a = u.IfElse(
+                    u.b.CreateIsNotNull(dst_ov), "rs.da",
+                    [&]() -> Val* { return dst_ov; },
+                    [&]() -> Val* {
+                      return u.Load(u.ptr,
+                                    r_byte(reduce_state, f.value_offset));
+                    });
+                Val* flg =
+                    u.Or(u.I32(ExactF64Sum::kFlagSeen),
+                         u.Sel(wn, u.I32(ExactF64Sum::kFlagNonNegativeZero),
+                               u.I32(0)));
+                Val* ok = u.b.CreateCall(
+                    add_win3_fn, {dst_a, u.b.CreateTrunc(reduce_w0[a], u.i32),
+                                  sl0, sl1, sl2, flg});
+                CBr(u, u.Eq(ok, u.I64(0)), r_abort, wd, u.UnlikelyWeights());
+                SetIP(u, wd);
+                break;
+              }
+            }
+          }
+          if (reduce_any_sum_double) {
+            BB* cmb = u.BB(fn, "rs.mb");
+            BB* dmb = u.BB(fn, "rs.mb.d");
+            BB* end_mb = u.BB(fn, "rs.mb.e");
+            CBr(u, u.b.CreateIsNotNull(reduce_miss_buf_ptr), cmb, end_mb);
+            SetIP(u, cmb);
+            Val* mc = u.Load(u.i32, r_byte(reduce_miss_buf_ptr,
+                                           offsetof(ExactF64MissBuf, count)));
+            CBr(u, u.Ne(mc, u.I32(0)), dmb, end_mb, u.UnlikelyWeights());
+            SetIP(u, dmb);
+            Val* ok = u.b.CreateCall(
+                drain_miss_fn,
+                {reduce_miss_buf_ptr, reduce_exact_sums_ptr, reduce_state,
+                 reduce_val_offsets_ptr, reduce_miss_counts_ptr,
+                 reduce_first_miss_w0_ptr});
+            CBr(u, u.Eq(ok, u.I64(0)), overflow, end_mb, u.UnlikelyWeights());
+            SetIP(u, end_mb);
+          }
+          return {u.Add(ts[0], t_matched)};
+        },
+        /*nuw_step=*/false);
+    Ret(u, tile_res[0]);
   } else if (packed && simd_width >= 2U) {
     emit_simd_dense();
   } else if (packed) {
@@ -11508,9 +13745,11 @@ void CodegenBuilder::EmitStage(
     };
     add_in(selection_arg);
     add_in(filter_literals);
+    for (Val* p : reduce_dvals) add_in(p);
+    for (Val* p : reduce_dnulls) add_in(p);
     if (packed) {
       add_in(outer->getArg(0));
-    } else if (filter && !fused_sum_double) {
+    } else if (filter && !fused_sum_double && !is_reduce) {
       add_in(outer->getArg(3));
     }
     for (const auto& c : filter_cols) {
@@ -11551,7 +13790,11 @@ void CodegenBuilder::EmitStage(
     }
     return false;
   };
-  if (!fused_sum_double && simd_width == 0 &&
+  if (is_reduce && simd_width == 0 &&
+      (reduce_aggs.size() >= 6U || any_call || has_external_call(*fn))) {
+    jit_detail::DisableFnLoopLicm(*fn);
+  }
+  if (!is_reduce && !fused_sum_double && simd_width == 0 &&
       (packed ? layouts.size() > 4U
               : (total_in_sets >= 1U || total_likes >= 1U ||
                  total_str_cmps >= 2U || has_external_call(*fn) ||
@@ -11563,6 +13806,13 @@ void CodegenBuilder::EmitStage(
               stage_ir, /*simd_width=*/0, /*fused_sum_double=*/false,
               use_opt_facts, guards, frame_columns, StageVariant::kPackedEdge,
               packed_edge_fn, wp_all_unchecked);
+  }
+  if (reduce_sel_fn != nullptr) {
+    EmitStage(programs, filter, {}, {}, links, {}, stage_ir, /*simd_width=*/0,
+              /*fused_sum_double=*/false, use_opt_facts, guards, frame_columns,
+              StageVariant::kReduceSel, reduce_sel_fn, wp_all_unchecked,
+              precomputed_filter_opt, precomputed_proj_opts, reduce_aggs,
+              reduce_two_limb);
   }
   if (fused_replay_fn != nullptr) {
     EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
@@ -13359,6 +15609,78 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::EnsureVariant(
   return fn;
 }
 
+JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
+    bool two_limb) noexcept {
+  const size_t slot = two_limb ? 1U : 0U;
+  if (!recipe || !is_reduce) return nullptr;
+  const auto failed_is_suppressed = [](uint64_t failed_ep) noexcept {
+    return failed_ep == UINT64_MAX ||
+           (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
+                                               std::memory_order_acquire));
+  };
+  if (failed_is_suppressed(
+          reduce_failed_epoch[slot].load(std::memory_order_acquire))) {
+    return nullptr;
+  }
+  std::unique_lock lk(variant_mu_, std::try_to_lock);
+  if (!lk.owns_lock()) return nullptr;
+  if (ReduceFn existing = reduce_fns[slot].load(std::memory_order_relaxed)) {
+    return existing;
+  }
+  const uint64_t epoch_before =
+      jit_detail::g_jit_reclaim_epoch.load(std::memory_order_acquire);
+  if (failed_is_suppressed(
+          reduce_failed_epoch[slot].load(std::memory_order_relaxed))) {
+    return nullptr;
+  }
+  ReduceFn fn = nullptr;
+  size_t charged_bytes = 0;
+  try {
+    InitializeLlvm();
+    const StageRecipe& r = *recipe;
+    const char* sym =
+        two_limb ? "tinylamb_reduce_stage_2l" : "tinylamb_reduce_stage";
+    const LambScalar* flt = r.filter ? &*r.filter : nullptr;
+    const StageOptResult* flt_opt =
+        (r.use_opt_facts && flt) ? &r.filter_opt : nullptr;
+    const span<const StageOptResult> p_opts =
+        r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
+                        : span<const StageOptResult>{};
+    IrUnit unit(sym);
+    CodegenBuilder(unit).EmitStage(
+        r.program_ptrs, flt, {}, {}, r.links, {}, r.stage_ir, simd_width,
+        /*fused_sum_double=*/false, r.use_opt_facts, nullptr, {},
+        CodegenBuilder::StageVariant::kEntry, nullptr, r.wp_all_unchecked,
+        flt_opt, p_opts, r.reduce_aggs, two_limb);
+    ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
+    auto handle = unit.Compile(sym, tier);
+    if (!handle) {
+      reduce_failed_epoch[slot].store(epoch_before, std::memory_order_release);
+      return nullptr;
+    }
+    fn = handle->Lookup<ReduceFn>(sym);
+    if (!fn) {
+      reduce_failed_epoch[slot].store(UINT64_MAX, std::memory_order_release);
+      return nullptr;
+    }
+    charged_bytes = handle->ChargedBytes();
+    reduce_jits[slot] = std::move(handle);
+    reduce_fns[slot].store(fn, std::memory_order_release);
+    reduce_failed_epoch[slot].store(0, std::memory_order_release);
+  } catch (...) {
+    reduce_failed_epoch[slot].store(UINT64_MAX, std::memory_order_release);
+    return nullptr;
+  }
+  lk.unlock();
+  if (charged_bytes > 0 && !cache_key.empty()) {
+    try {
+      (void)Int64KernelsCache().AddEntryBytes(cache_key, this, charged_bytes);
+    } catch (...) {
+    }
+  }
+  return fn;
+}
+
 namespace jit_detail {
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   llvm::orc::SymbolMap symbols;
@@ -13391,6 +15713,8 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambFixedBuiltin", &TinylambFixedBuiltin);
   add("TinylambExactAddBits", &TinylambExactAddBits);
   add("TinylambExactAddWindow3", &TinylambExactAddWindow3);
+  add("TinylambK5bAppendMisses", &TinylambK5bAppendMisses);
+  add("TinylambK5bDrainMissBuf", &TinylambK5bDrainMissBuf);
   if (auto err = jit.getMainJITDylib().define(
           llvm::orc::absoluteSymbols(std::move(symbols)))) {
     llvm::consumeError(std::move(err));

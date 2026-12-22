@@ -184,6 +184,57 @@ class JitInt64Kernels {
       const int64_t* filter_literals = nullptr,
       int32_t window_base = 31) const noexcept;
 
+  // Arguments for `RunReduceStage` (96 bytes; passed via `const&` as 1 GPR).
+  struct ReduceStageArgs {
+    const LambScalar::Input* const* expr_inputs{nullptr};  // [exprs.size()]
+    const int64_t* const* expr_literals{nullptr};          // [exprs.size()]
+    // Direct column value/null arrays indexed by aggregate ordinal [0, na).
+    // `direct_vals[i]` may be nullptr for `kCountStar` and `kCountExpr` (so
+    // e.g. `COUNT(varchar)` inspects only `direct_nulls[i]`).
+    const int64_t* const* direct_vals{nullptr};
+    const uint64_t* const* direct_nulls{nullptr};
+    const LambScalar::Input* filter_inputs{nullptr};
+    const int64_t* filter_literals{nullptr};
+    const uint32_t* selection{nullptr};  // optional logical row selection
+    // Optional single `AggStateLayout` record. May be nullptr only when every
+    // aggregate is `kSumDouble` and `exact_sums` is supplied for all of them.
+    // When non-null, `non_empty_bit` / `count` are updated for `kSumDouble`
+    // even when `exact_sums[i]` is supplied (without overwriting the pointer
+    // stored at `value_offset`).
+    uint8_t* state_buf{nullptr};
+    ExactF64Sum* const* exact_sums{nullptr};  // optional [na] override
+    K5bWindowHint* window_hints{nullptr};     // optional [na] adaptive state
+    // Optional K5b OOW/special-lane buffer. If any OOW lane occurs when
+    // `miss_buf == nullptr` or `miss_buf->count == miss_buf->capacity`,
+    // `RunReduceStage` resets `miss_buf->count = 0` and returns `UINT64_MAX`
+    // without committing so the caller can replay cleanly.
+    ExactF64MissBuf* miss_buf{nullptr};
+    uint64_t count{0};
+  };
+
+  // Compiles / looks up a unified ungrouped (`ng == 0`) `StageProgram` kernel:
+  // optional `filter` -> optional `exprs[0..M)` -> `aggs[0..N)` mixed updates
+  // (`1 <= N <= kMaxReduceStageAggs`) using `L9` SSA register promotion,
+  // `Word64MaskSkip`, `ctpop` `COUNT`, adaptive `w0` 2/3-limb `K5b` with OOW
+  // `ExactF64MissBuf`, and `L20` `<= 1024`-row tile batching.
+  [[nodiscard]] static std::optional<JitInt64Kernels> CompileReduceStage(
+      std::span<const StageAggBinding> aggs,
+      std::span<const LambScalar* const> exprs = {},
+      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr,
+      const StageInputGuards* guards = nullptr);
+  [[nodiscard]] static std::optional<JitInt64Kernels> LookupReduceStage(
+      std::span<const StageAggBinding> aggs,
+      std::span<const LambScalar* const> exprs = {},
+      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr);
+  // Returns matched row count (`== args.count` when `filter == nullptr`), or
+  // `UINT64_MAX` on SQL error, `NaN` in `MIN`/`MAX(DOUBLE)`, count overflow,
+  // `miss_buf` exhaustion, or `ExactF64Sum` Wide OOM while leaving `state_buf`
+  // and all `*exact_sums[i]` intact on SQL error / count overflow / miss-buf
+  // exhaustion (for `count > 1024`, accumulates into a local buffer and merges
+  // only on full success).
+  [[nodiscard]] uint64_t RunReduceStage(
+      const ReduceStageArgs& args) const noexcept;
+
   JitInt64Kernels(JitInt64Kernels&&) noexcept;
   JitInt64Kernels& operator=(JitInt64Kernels&&) noexcept;
   ~JitInt64Kernels();

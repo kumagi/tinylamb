@@ -14622,4 +14622,268 @@ TEST(JitTest, MultiVarCharCompareUsesCompareTextHelperAndLicmHint) {
   EXPECT_EQ((onf[2] >> 3U) & 1ULL, 1ULL);
 }
 
+TEST(JitTest, ReduceStageMixedDirectAndFilteredMultiAgg) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Agg = JitStageAggKind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+
+  // Filter: val1 >= 100 (frame input 0 = val1, literal 0 = 100).
+  const LambScalar flt({{kInput, 0, 0, {}, VT::kInt64},
+                        {kFrameSlot, 0, 0, {}, VT::kInt64},
+                        {kBinary, 0, 1, Op::kGreaterThanEquals, VT::kInt64}});
+  const StageAggBinding aggs[] = {
+      {.spec = {.kind = Agg::kCountStar}},
+      {.spec = {.kind = Agg::kCountExpr,
+                .nullable = true}},  // direct_vals=null
+      {.spec = {.kind = Agg::kSumInt64, .nullable = true, .needs_count = true}},
+      {.spec = {.kind = Agg::kMinInt64}},
+      {.spec = {.kind = Agg::kMaxInt64}},
+      {.spec = {.kind = Agg::kSumDouble, .nullable = true}},
+      {.spec = {.kind = Agg::kMinDouble, .nullable = true}},
+      {.spec = {.kind = Agg::kMaxDouble, .nullable = true}},
+  };
+  const JitGroupAggSpec specs[] = {aggs[0].spec, aggs[1].spec, aggs[2].spec,
+                                   aggs[3].spec, aggs[4].spec, aggs[5].spec,
+                                   aggs[6].spec, aggs[7].spec};
+  const auto kernel = JitInt64Kernels::CompileReduceStage(aggs, {}, &flt);
+  ASSERT_TRUE(kernel);
+  const auto hit = JitInt64Kernels::LookupReduceStage(aggs, {}, &flt);
+  ASSERT_TRUE(hit);
+  EXPECT_TRUE(hit->WasCacheHit());
+
+  constexpr size_t kN = 135;  // crosses two 64-row blocks + 7-row tail
+  std::vector<int64_t> v1(kN);
+  std::vector<int64_t> d2(kN);
+  std::vector<uint64_t> n1((kN + 63) / 64, 0);
+  std::vector<uint64_t> n2((kN + 63) / 64, 0);
+  uint64_t exp_matched = 0;
+  int64_t exp_cnt_expr = 0;
+  int64_t exp_sum_cnt = 0;
+  __int128 exp_sum = 0;
+  int64_t exp_min = INT64_MAX;
+  int64_t exp_max = INT64_MIN;
+  ExactF64Sum exp_fsum;
+  double exp_fmin = std::numeric_limits<double>::infinity();
+  double exp_fmax = -std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < kN; ++i) {
+    v1[i] = static_cast<int64_t>(i * 3 - 50);
+    if (i == 130) v1[i] = INT64_MAX - 5;
+    if (i % 7 == 0) n1[i >> 6] |= uint64_t{1} << (i & 63);
+    double dv = static_cast<double>(i) * 0.25 - 10.0;
+    if (i == 91) dv = 1e25;   // OOW relative to w0=31 (non-null: 91 % 5 != 0)
+    if (i == 92) dv = -1e25;  // exact cancellation via miss_buf
+    d2[i] = bits(dv);
+    if (i % 5 == 0) n2[i >> 6] |= uint64_t{1} << (i & 63);
+    if (v1[i] >= 100) {
+      ++exp_matched;
+      if (i % 7 != 0) {
+        ++exp_cnt_expr;
+        ++exp_sum_cnt;
+        exp_sum += v1[i];
+      }
+      exp_min = std::min(exp_min, v1[i]);
+      exp_max = std::max(exp_max, v1[i]);
+      if (i % 5 != 0) {
+        exp_fsum.Add(dv);
+        exp_fmin = std::min(exp_fmin, dv);
+        exp_fmax = std::max(exp_fmax, dv);
+      }
+    }
+  }
+
+  AggStateBuf st(AggStateLayout::Build(specs), 1);
+  ExactF64Sum fsum;
+  const int64_t* dvals[] = {nullptr,   nullptr,   v1.data(), v1.data(),
+                            v1.data(), d2.data(), d2.data(), d2.data()};
+  const uint64_t* dnulls[] = {nullptr, n1.data(), n1.data(), nullptr,
+                              nullptr, n2.data(), n2.data(), n2.data()};
+  ExactF64Sum* esums[] = {nullptr, nullptr, nullptr, nullptr,
+                          nullptr, &fsum,   nullptr, nullptr};
+  const LambScalar::Input fin[] = {{v1.data(), nullptr}};
+  const int64_t flit[] = {100};
+  uint64_t mb_bits[64];
+  uint16_t mb_agg[64];
+  ExactF64MissBuf mb{mb_bits, mb_agg, nullptr, 64, 0};
+
+  JitInt64Kernels::ReduceStageArgs args{
+      .direct_vals = dvals,
+      .direct_nulls = dnulls,
+      .filter_inputs = fin,
+      .filter_literals = flit,
+      .state_buf = st.data(),
+      .exact_sums = esums,
+      .miss_buf = &mb,
+      .count = kN,
+  };
+  ASSERT_EQ(kernel->RunReduceStage(args), exp_matched);
+  EXPECT_EQ(st.Count(0, 0), static_cast<int64_t>(exp_matched));
+  EXPECT_EQ(st.Count(0, 1), exp_cnt_expr);
+  EXPECT_EQ(st.Count(0, 2), exp_sum_cnt);
+  EXPECT_EQ(AggStateLayout::LoadInt128(st.Group(0), st.layout.fields[2]),
+            exp_sum);
+  EXPECT_EQ(st.Value(0, 3), exp_min);
+  EXPECT_EQ(st.Value(0, 4), exp_max);
+  EXPECT_TRUE(st.NonEmpty(0, 5));
+  EXPECT_TRUE(fsum.Seen());
+  EXPECT_EQ(bits(fsum.Round()), bits(exp_fsum.Round()));
+  EXPECT_EQ(bits(st.F64(0, 6)), bits(exp_fmin));
+  EXPECT_EQ(bits(st.F64(0, 7)), bits(exp_fmax));
+
+  // Verify selected-row path matches on a subset containing OOW & nulls.
+  const uint32_t sel[] = {0, 51, 90, 91, 92, 130, 134};
+  ExactF64Sum exp_sfsum;
+  uint64_t exp_smatched = 0;
+  for (uint32_t i : sel) {
+    if (v1[i] >= 100) {
+      ++exp_smatched;
+      if (i % 5 != 0) exp_sfsum.Add(std::bit_cast<double>(d2[i]));
+    }
+  }
+  AggStateBuf sst(AggStateLayout::Build(specs), 1);
+  ExactF64Sum sfsum;
+  ExactF64Sum* sesums[] = {nullptr, nullptr, nullptr, nullptr,
+                           nullptr, &sfsum,  nullptr, nullptr};
+  args.selection = sel;
+  args.state_buf = sst.data();
+  args.exact_sums = sesums;
+  args.count = std::size(sel);
+  ASSERT_EQ(kernel->RunReduceStage(args), exp_smatched);
+  EXPECT_EQ(sst.Count(0, 0), static_cast<int64_t>(exp_smatched));
+  EXPECT_TRUE(sst.NonEmpty(0, 5));
+  EXPECT_EQ(bits(sfsum.Round()), bits(exp_sfsum.Round()));
+}
+
+TEST(JitTest, ReduceStageSharedDagMissBufOverflowAndMultiTileAtomicity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Agg = JitStageAggKind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+
+  // Q6-style multi-root DAG: r0 = p * d, r1 = r0 * t (inputs 0=p, 1=d, 2=t).
+  LambScalar dag({{kInput, 0, 0, {}, VT::kDouble},
+                  {kInput, 1, 0, {}, VT::kDouble},
+                  {kBinary, 0, 1, Op::kMultiply, VT::kDouble},
+                  {kInput, 2, 0, {}, VT::kDouble},
+                  {kBinary, 2, 3, Op::kMultiply, VT::kDouble}});
+  dag.outputs = {2, 4};
+  const LambScalar* exprs[] = {&dag};
+  const StageAggBinding aggs[] = {
+      {.spec = {.kind = Agg::kSumDouble}, .expr_index = 0, .root_index = 0},
+      {.spec = {.kind = Agg::kSumDouble}, .expr_index = 0, .root_index = 1},
+  };
+  const auto kernel = JitInt64Kernels::CompileReduceStage(aggs, exprs);
+  ASSERT_TRUE(kernel);
+
+  constexpr size_t kN = 1300;  // multi-tile (> 1024)
+  std::vector<int64_t> p(kN), d(kN), t(kN);
+  ExactF64Sum e0, e1;
+  for (size_t i = 0; i < kN; ++i) {
+    const double pv = (i == 0) ? -0.0 : static_cast<double>(i % 17) * 0.5;
+    const double dv = (i == 0) ? 1.0 : 0.25;
+    const double tv = 1.5;
+    p[i] = bits(pv);
+    d[i] = bits(dv);
+    t[i] = bits(tv);
+    e0.Add(pv * dv);
+    e1.Add((pv * dv) * tv);
+  }
+  const LambScalar::Input ein_row[] = {
+      {p.data(), nullptr}, {d.data(), nullptr}, {t.data(), nullptr}};
+  const LambScalar::Input* ein[] = {ein_row};
+  ExactF64Sum s0, s1;
+  ExactF64Sum* esums[] = {&s0, &s1};
+  K5bWindowHint hints[2]{};
+  JitInt64Kernels::ReduceStageArgs args{
+      .expr_inputs = ein,
+      .exact_sums = esums,
+      .window_hints = hints,
+      .count = kN,
+  };
+  ASSERT_EQ(kernel->RunReduceStage(args), kN);
+  EXPECT_EQ(bits(s0.Round()), bits(e0.Round()));
+  EXPECT_EQ(bits(s1.Round()), bits(e1.Round()));
+  EXPECT_EQ(hints[0].limbs, 3U);
+
+  // Inject OOW value in tile 2 (index 1100) with miss_buf == nullptr -> must
+  // return UINT64_MAX and leave s0/s1 completely untouched.
+  const int64_t prev0 = bits(s0.Round());
+  const int64_t prev1 = bits(s1.Round());
+  p[1100] = bits(1e40);
+  EXPECT_EQ(kernel->RunReduceStage(args), UINT64_MAX);
+  EXPECT_EQ(bits(s0.Round()), prev0);
+  EXPECT_EQ(bits(s1.Round()), prev1);
+}
+
+TEST(JitTest, ReduceStageAdaptiveTwoLimbToThreeLimbAndNegativeZero) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+
+  const StageAggBinding aggs[] = {
+      {.spec = {.kind = Agg::kSumDouble}},
+      {.spec = {.kind = Agg::kSumDouble}},
+      {.spec = {.kind = Agg::kSumDouble}},
+  };
+  const auto kernel = JitInt64Kernels::CompileReduceStage(aggs);
+  ASSERT_TRUE(kernel);
+
+  // Preserves -0.0 when all lanes are -0.0.
+  int64_t nz[8];
+  for (auto& x : nz) x = bits(-0.0);
+  const int64_t* nz_vals[] = {nz, nz, nz};
+  ExactF64Sum ns[3];
+  ExactF64Sum* nsp[] = {&ns[0], &ns[1], &ns[2]};
+  K5bWindowHint hints[3]{};
+  JitInt64Kernels::ReduceStageArgs args{
+      .direct_vals = nz_vals,
+      .exact_sums = nsp,
+      .window_hints = hints,
+      .count = 8,
+  };
+  ASSERT_EQ(kernel->RunReduceStage(args), 8U);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_TRUE(ns[i].Seen());
+    EXPECT_EQ(bits(ns[i].Round()), bits(-0.0));
+  }
+  EXPECT_EQ(hints[0].limbs, 2U);
+
+  // Mix exponents spanning [2^-1, 2^10] (crosses 2-limb boundary w0=32 vs 31)
+  // so OOW rate > 2% promotes hints.limbs 2 -> 3.
+  std::vector<int64_t> col(128);
+  ExactF64Sum ref;
+  for (size_t i = 0; i < col.size(); ++i) {
+    const double v = (i % 2 == 0) ? 0.5 : 1024.0;
+    col[i] = bits(v);
+    ref.Add(v);
+  }
+  const int64_t* cvals[] = {col.data(), col.data(), col.data()};
+  ExactF64Sum out[3];
+  ExactF64Sum* outp[] = {&out[0], &out[1], &out[2]};
+  hints[0] = {31, 2};
+  hints[1] = {31, 2};
+  hints[2] = {31, 2};
+  uint64_t mb_bits[512];
+  uint16_t mb_agg[512];
+  ExactF64MissBuf mb{mb_bits, mb_agg, nullptr, 512, 0};
+  args.direct_vals = cvals;
+  args.exact_sums = outp;
+  args.miss_buf = &mb;
+  args.count = col.size();
+  ASSERT_EQ(kernel->RunReduceStage(args), col.size());
+  EXPECT_EQ(hints[0].limbs, 3U);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_DOUBLE_EQ(out[i].Round(), ref.Round());
+  }
+  // Second run executes lazily compiled 3-limb kernel with 0 misses.
+  ASSERT_EQ(kernel->RunReduceStage(args), col.size());
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_DOUBLE_EQ(out[i].Round(), 2.0 * ref.Round());
+  }
+}
+
 }  // namespace tinylamb
