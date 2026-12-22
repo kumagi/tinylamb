@@ -6332,26 +6332,41 @@ TEST(DatabaseLayoutEpochPersistenceTest,
       ASSERT_SUCCESS(ctx.PreCommit());
     }
 
-    // 5. Existing table INSERT + ANALYZE in one transaction still bumps at
-    //    commit so concurrent readers that observed the pre-commit generation
-    //    are invalidated.
+    // 5. Existing table INSERT + ANALYZE in one transaction bumps
+    //    LayoutGeneration to G + 1 at commit (invalidating readers that
+    //    observed G) and rewrites TLSTMET9 to G + 1 so the proof survives
+    //    commit, crash recovery, and checkpoint reopen.
     {
       TransactionContext ctx = db->BeginContext();
       ASSERT_SUCCESS(db->CreateTable(ctx, pk_schema("existing")).GetStatus());
       ASSERT_SUCCESS(ctx.PreCommit());
     }
+    uint64_t existing_pre_gen = 0;
     {
       TransactionContext ctx = db->BeginContext();
       ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "existing"));
-      ASSERT_SUCCESS(
-          tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
-              .GetStatus());
+      existing_pre_gen = tbl.LayoutGeneration();
+      for (int64_t i = 1; i <= 5; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+      }
       ASSERT_SUCCESS(db->RefreshStatistics(ctx, "existing"));
       ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
                             db->GetStatistics(ctx, "existing"));
       existing_gen = st.LayoutGeneration();
-      ASSERT_NE(existing_gen, 0U);
+      ASSERT_GT(existing_gen, existing_pre_gen);
       ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "existing"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "existing"));
+      EXPECT_EQ(tbl.LayoutGeneration(), existing_gen + 1);
+      EXPECT_EQ(st.LayoutGeneration(), existing_gen + 1);
+      EXPECT_GT(tbl.LayoutGeneration(), existing_pre_gen);
+      EXPECT_TRUE(st.Column(0).IsNonDecreasing());
+      ASSERT_SUCCESS(ro.PreCommit());
     }
 
     db->EmulateCrash();
@@ -6371,12 +6386,18 @@ TEST(DatabaseLayoutEpochPersistenceTest,
       EXPECT_TRUE(fresh_st.Column(0).IsNonDecreasing());
       EXPECT_EQ(db->TablePendingMutations("fresh"), 0U);
 
+      ASSIGN_OR_ASSERT_FAIL(Table, existing, db->GetTable(ro, "existing"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, existing_st,
+                            db->GetStatistics(ro, "existing"));
+      EXPECT_EQ(existing.LayoutGeneration(), existing_gen + 1);
+      EXPECT_EQ(existing_st.LayoutGeneration(), existing_gen + 1);
+      EXPECT_TRUE(existing_st.Column(0).IsNonDecreasing());
+
       for (const auto& [name, st_gen] :
            std::vector<std::pair<const char*, uint64_t>>{
                {"post_ins", post_ins_gen},
                {"upd", upd_gen},
                {"replaced", replaced_gen},
-               {"existing", existing_gen},
            }) {
         SCOPED_TRACE(name);
         ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, name));
@@ -6402,6 +6423,12 @@ TEST(DatabaseLayoutEpochPersistenceTest,
       EXPECT_EQ(fresh.LayoutGeneration(), fresh_gen);
       EXPECT_EQ(fresh_st.LayoutGeneration(), fresh_gen);
       EXPECT_TRUE(fresh_st.Column(0).IsNonDecreasing());
+      ASSIGN_OR_ASSERT_FAIL(Table, existing, db->GetTable(ro, "existing"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, existing_st,
+                            db->GetStatistics(ro, "existing"));
+      EXPECT_EQ(existing.LayoutGeneration(), existing_gen + 1);
+      EXPECT_EQ(existing_st.LayoutGeneration(), existing_gen + 1);
+      EXPECT_TRUE(existing_st.Column(0).IsNonDecreasing());
       ASSERT_SUCCESS(ro.PreCommit());
     }
     {
@@ -6427,6 +6454,204 @@ TEST(DatabaseLayoutEpochPersistenceTest,
     EXPECT_EQ(db->TablePendingMutations("fresh"), 1U);
     ASSERT_SUCCESS(ro.PreCommit());
   }
+}
+
+TEST(DatabaseLayoutEpochPersistenceTest,
+     SameTxnExistingTableAnalyzePreBumpEdgeCases) {
+  const std::string prefix = "layout_epoch_prebump_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  const auto pk_schema = [](std::string_view name) {
+    return Schema(
+        std::string(name),
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("v", ValueType::kInt64)});
+  };
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  {
+    TransactionContext setup = db->BeginContext();
+    for (const char* name :
+         {"post_no_delta", "concurrent", "double_analyze", "durable_reply",
+          "rewritten", "rename_src", "guard_race"}) {
+      ASSERT_SUCCESS(db->CreateTable(setup, pk_schema(name)).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  uint64_t post_gen = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "post_no_delta"));
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "post_no_delta"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ctx, "post_no_delta"));
+    post_gen = st.LayoutGeneration();
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{2}), Value(int64_t{2})}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  uint64_t conc_gen = 0;
+  {
+    TransactionContext t1 = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl1, db->GetTable(t1, "concurrent"));
+    ASSERT_SUCCESS(
+        tbl1.Insert(t1.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->RefreshStatistics(t1, "concurrent"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st1,
+                          db->GetStatistics(t1, "concurrent"));
+    conc_gen = st1.LayoutGeneration();
+    {
+      TransactionContext t2 = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl2, db->GetTable(t2, "concurrent"));
+      ASSERT_SUCCESS(
+          tbl2.Insert(t2.txn_, Row({Value(int64_t{0}), Value(int64_t{0})}))
+              .GetStatus());
+      ASSERT_SUCCESS(t2.PreCommit());
+    }
+    ASSERT_SUCCESS(t1.PreCommit());
+  }
+
+  uint64_t second_gen = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "double_analyze"));
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "double_analyze"));
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{2}), Value(int64_t{2})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "double_analyze"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ctx, "double_analyze"));
+    second_gen = st.LayoutGeneration();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  uint64_t durable_gen = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "durable_reply"));
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "durable_reply"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ctx, "durable_reply"));
+    durable_gen = st.LayoutGeneration();
+    ASSERT_SUCCESS(ctx.PrepareCommitForDurableReply().GetStatus());
+  }
+
+  uint64_t rewritten_gen = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "rewritten"));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, pos,
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})})));
+    ASSERT_SUCCESS(tbl.Delete(ctx.txn_, pos));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "rewritten"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ctx, "rewritten"));
+    rewritten_gen = st.LayoutGeneration();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "rename_src"));
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "rename_src"));
+    ASSERT_SUCCESS(db->RenameTable(ctx, "rename_src", "rename_dst"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  uint64_t guard_gen = 0;
+  {
+    TransactionContext t1 = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl1, db->GetTable(t1, "guard_race"));
+    ASSERT_SUCCESS(
+        tbl1.Insert(t1.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->RefreshStatistics(t1, "guard_race"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st1,
+                          db->GetStatistics(t1, "guard_race"));
+    guard_gen = st1.LayoutGeneration();
+    uint64_t published = guard_gen;
+    ASSERT_SUCCESS(db->RewriteSameTxnStatsLayoutGen(
+        t1, "guard_race", tbl1.FirstPageId(), guard_gen, &published));
+    ASSERT_EQ(published, guard_gen + 1);
+    {
+      TransactionContext t2 = db->BeginContext();
+      ASSERT_SUCCESS(
+          db->CreateTable(t2, pk_schema("unrelated_commit")).GetStatus());
+      ASSERT_SUCCESS(t2.PreCommit());
+    }
+    ASSERT_SUCCESS(t1.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "post_no_delta"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "post_no_delta"));
+    EXPECT_EQ(st.LayoutGeneration(), post_gen);
+    EXPECT_GT(tbl.LayoutGeneration(), post_gen);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "concurrent"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "concurrent"));
+    EXPECT_EQ(st.LayoutGeneration(), conc_gen);
+    EXPECT_GT(tbl.LayoutGeneration(), conc_gen);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "double_analyze"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "double_analyze"));
+    EXPECT_EQ(tbl.LayoutGeneration(), second_gen + 1);
+    EXPECT_EQ(st.LayoutGeneration(), second_gen + 1);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "durable_reply"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "durable_reply"));
+    EXPECT_EQ(tbl.LayoutGeneration(), durable_gen + 1);
+    EXPECT_EQ(st.LayoutGeneration(), durable_gen + 1);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "rewritten"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "rewritten"));
+    EXPECT_EQ(st.LayoutGeneration(), rewritten_gen);
+    EXPECT_GT(tbl.LayoutGeneration(), rewritten_gen);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "rename_dst"));
+    auto st_or = db->GetStatistics(ro, "rename_dst");
+    if (st_or.HasValue()) {
+      EXPECT_GT(tbl.LayoutGeneration(), st_or.Value().LayoutGeneration());
+    } else {
+      EXPECT_EQ(st_or.GetStatus(), Status::kNotExists);
+    }
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "guard_race"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "guard_race"));
+    EXPECT_EQ(st.LayoutGeneration(), guard_gen + 1);
+    EXPECT_EQ(tbl.LayoutGeneration(), guard_gen + 2);
+  }
+  ASSERT_SUCCESS(ro.PreCommit());
 }
 
 }  // namespace tinylamb

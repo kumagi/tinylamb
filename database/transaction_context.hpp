@@ -136,11 +136,13 @@ class TransactionContext {
         zero_scope_registry_(std::move(o.zero_scope_registry_)),
         evaluation_context_(std::exchange(o.evaluation_context_, nullptr)),
         execution_runtime_(std::exchange(o.execution_runtime_, nullptr)),
-        bulk_insert_tables_(std::move(o.bulk_insert_tables_)) {
+        bulk_insert_tables_(std::move(o.bulk_insert_tables_)),
+        pending_stats_rewrites_(std::move(o.pending_stats_rewrites_)) {
     o.catalog_alive_.reset();
     o.tables_.clear();
     o.stats_.clear();
     o.bulk_insert_tables_.clear();
+    o.pending_stats_rewrites_.clear();
   }
   TransactionContext& operator=(TransactionContext&& o) noexcept {
     if (this == &o) {
@@ -164,6 +166,8 @@ class TransactionContext {
     execution_runtime_ = std::exchange(o.execution_runtime_, nullptr);
     bulk_insert_tables_ = std::move(o.bulk_insert_tables_);
     o.bulk_insert_tables_.clear();
+    pending_stats_rewrites_ = std::move(o.pending_stats_rewrites_);
+    o.pending_stats_rewrites_.clear();
     return *this;
   }
   CatalogReader* GetCatalog() const { return catalog_; }
@@ -197,6 +201,28 @@ class TransactionContext {
       }
     }
     bulk_insert_tables_.emplace_back(table_name);
+  }
+  void NotePendingStatsGenRewrite(std::string canonical, page_id_t first_pid,
+                                  uint64_t analyzed_gen,
+                                  std::shared_ptr<uint64_t> published_gen) {
+    if (canonical.empty() || first_pid == 0 || analyzed_gen == 0 ||
+        published_gen == nullptr) {
+      return;
+    }
+    for (auto& existing : pending_stats_rewrites_) {
+      if (existing.first_pid == first_pid) {
+        existing.canonical = std::move(canonical);
+        existing.analyzed_gen = analyzed_gen;
+        existing.published_gen = std::move(published_gen);
+        return;
+      }
+    }
+    pending_stats_rewrites_.push_back(PendingStatsGenRewrite{
+        .canonical = std::move(canonical),
+        .first_pid = first_pid,
+        .analyzed_gen = analyzed_gen,
+        .published_gen = std::move(published_gen),
+    });
   }
   [[nodiscard]] bool IsFinished() const { return txn_.IsFinished(); }
   [[nodiscard]] bool HasUncommittedStatsUpdate() const noexcept {
@@ -252,11 +278,40 @@ class TransactionContext {
   std::unordered_map<std::string, std::shared_ptr<TableStatistics>> stats_;
 
  private:
+  struct PendingStatsGenRewrite {
+    std::string canonical;
+    page_id_t first_pid{0};
+    uint64_t analyzed_gen{0};
+    std::shared_ptr<uint64_t> published_gen;
+  };
   template <typename Fn>
   std::invoke_result_t<Fn> FinishWithInvalidation(Fn&& fn,
                                                   bool always_invalidate) {
-    const bool catalog_dirty = txn_.IsCatalogDirty();
     const bool manager_attached = txn_.IsManagerAttached();
+    if (!always_invalidate && !pending_stats_rewrites_.empty() &&
+        !txn_.IsFinished() && !txn_.IsReadOnly() && catalog_ != nullptr &&
+        !catalog_alive_.expired()) {
+      std::vector<PendingStatsGenRewrite> rewrites =
+          std::move(pending_stats_rewrites_);
+      pending_stats_rewrites_.clear();
+      for (const PendingStatsGenRewrite& req : rewrites) {
+        const Status st = catalog_->RewriteSameTxnStatsLayoutGen(
+            *this, req.canonical, req.first_pid, req.analyzed_gen,
+            req.published_gen.get());
+        if (!st.ok()) {
+          if (!txn_.IsFinished()) {
+            const Status ignored = txn_.Abort();
+            (void)ignored;
+          }
+          bulk_insert_tables_.clear();
+          InvalidateAfterAbort(txn_.IsCatalogDirty(), manager_attached);
+          return std::invoke_result_t<Fn>(st);
+        }
+      }
+    } else {
+      pending_stats_rewrites_.clear();
+    }
+    const bool catalog_dirty = txn_.IsCatalogDirty();
     auto res = fn();
     bool ok = false;
     if constexpr (std::is_same_v<decltype(res), Status>) {
@@ -307,6 +362,7 @@ class TransactionContext {
   EvaluationContext* evaluation_context_{nullptr};
   relational_detail::ExecutionRuntime* execution_runtime_{nullptr};
   std::vector<std::string> bulk_insert_tables_;
+  std::vector<PendingStatsGenRewrite> pending_stats_rewrites_;
 };
 
 namespace detail {

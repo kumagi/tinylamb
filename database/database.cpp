@@ -3603,6 +3603,53 @@ StatusOr<StatisticsMetaV9> Database::ReadStatisticsMeta(
   return DecodeStatsMetaV9(meta_bytes);
 }
 
+Status Database::RewriteSameTxnStatsLayoutGen(TransactionContext& ctx,
+                                              std::string_view canonical,
+                                              page_id_t first_pid,
+                                              uint64_t analyzed_gen,
+                                              uint64_t* published_gen_out) {
+  std::scoped_lock lock(catalog_mu_);
+  if (!ctx.txn_.CanPreBumpSameTxnStats(first_pid, analyzed_gen)) {
+    return Status::kSuccess;
+  }
+  auto tbl_or = GetTable(ctx, canonical);
+  if (!tbl_or.HasValue()) {
+    return tbl_or.GetStatus() == Status::kNotExists ? Status::kSuccess
+                                                    : tbl_or.GetStatus();
+  }
+  if (tbl_or.Value().FirstPageId() != first_pid) {
+    return Status::kSuccess;
+  }
+  const std::string resolved(tbl_or.Value().GetSchema().Name());
+  auto meta_or = ReadStatisticsMeta(ctx, resolved);
+  if (!meta_or.HasValue()) {
+    return meta_or.GetStatus() == Status::kNotExists ? Status::kSuccess
+                                                     : meta_or.GetStatus();
+  }
+  StatisticsMetaV9 meta = meta_or.MoveValue();
+  if (!meta.is_measured || meta.is_sampled || meta.modification_count != 0 ||
+      meta.layout_generation != analyzed_gen) {
+    return Status::kSuccess;
+  }
+  const uint64_t next_gen = analyzed_gen + 1;
+  meta.layout_generation = next_gen;
+  ASSIGN_OR_RETURN(std::string, encoded, EncodeStatsMetaV9(meta));
+  const Status updated =
+      UpsertStatistics(statistics_, ctx.txn_, resolved, encoded);
+  if (!updated.ok()) {
+    ctx.txn_.MarkFailed();
+    ctx.txn_.MarkStatsDirty(AsciiToLower(resolved));
+    ctx.EraseCachedRelation(resolved);
+    return updated;
+  }
+  ctx.txn_.MarkStatsPreBumped(first_pid, analyzed_gen);
+  ctx.EraseCachedRelation(resolved);
+  if (published_gen_out != nullptr) {
+    *published_gen_out = next_gen;
+  }
+  return Status::kSuccess;
+}
+
 Status Database::UpdateStatistics(TransactionContext& ctx,
                                   std::string_view schema_name,
                                   const TableStatistics& ts) {
@@ -3636,12 +3683,20 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
     }
     // A rolled-back ANALYZE must not clear pending work for committed rows or
     // advance TableStatsEpoch.
+    auto published_gen = std::make_shared<uint64_t>(ts.LayoutGeneration());
+    if (ts.IsMeasured() && !ts.IsSampled() && ts.ModificationCount() == 0 &&
+        ts.LayoutGeneration() != 0 && !tbl.RowsRewrittenInPlace() &&
+        ctx.txn_.CanPreBumpSameTxnStats(tbl.FirstPageId(),
+                                        ts.LayoutGeneration())) {
+      ctx.NotePendingStatsGenRewrite(canonical, tbl.FirstPageId(),
+                                     ts.LayoutGeneration(), published_gen);
+    }
     ctx.txn_.AddFinishHook(
         MakeFinishHook([this, canonical, pid = tbl.FirstPageId(),
-                        generation = ts.LayoutGeneration(),
+                        published_gen = std::move(published_gen),
                         rows = ts.Rows()](TransactionStatus status) {
           if (status == TransactionStatus::kCommitted) {
-            MarkTableStatsPublished(canonical, pid, generation, rows);
+            MarkTableStatsPublished(canonical, pid, *published_gen, rows);
           }
         }));
   } else if (any_written) {

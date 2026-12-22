@@ -48,6 +48,13 @@ class CatalogReader {
   }
   virtual void BumpCatalogEpoch() noexcept {}
   virtual void OnBulkInsertCommitted(std::string_view /*table_name*/) {}
+  virtual Status RewriteSameTxnStatsLayoutGen(TransactionContext& /*context*/,
+                                              std::string_view /*canonical*/,
+                                              page_id_t /*first_pid*/,
+                                              uint64_t /*analyzed_gen*/,
+                                              uint64_t* /*published_gen_out*/) {
+    return Status::kSuccess;
+  }
 
   virtual StatusOr<bool> TableExists(TransactionContext& context,
                                      std::string_view name) {

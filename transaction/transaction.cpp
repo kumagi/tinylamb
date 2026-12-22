@@ -1692,6 +1692,7 @@ void Transaction::NoteMutatedTableIncarnation(
     auto& entry = GetOrAddPendingTableLayoutMeta(first_pid);
     if (!entry.dropped) {
       entry.mutated = true;
+      entry.mutated_after_stats_reset = true;
       if (inc != nullptr) {
         entry.incarnation = inc;
       }
@@ -1708,6 +1709,7 @@ void Transaction::NoteTableMutationDelta(page_id_t first_pid, uint64_t delta) {
   if (entry.dropped) {
     return;
   }
+  entry.mutated_after_stats_reset = true;
   entry.mutation_delta =
       entry.mutation_delta > std::numeric_limits<uint64_t>::max() - delta
           ? std::numeric_limits<uint64_t>::max()
@@ -1725,6 +1727,8 @@ void Transaction::NoteTableStatsReset(
     return;
   }
   entry.stats_reset = true;
+  entry.mutated_after_stats_reset = false;
+  entry.expected_pre_bump_gen = 0;
   entry.stats_gen = std::max(entry.stats_gen, stats_gen);
   entry.mutation_delta = initial_mutations;
   if (inc != nullptr) {
@@ -1769,6 +1773,46 @@ void Transaction::NoteTableDropped(page_id_t first_pid) {
       .incarnation = {},
       .dropped = true,
   };
+}
+
+bool Transaction::CanPreBumpSameTxnStats(page_id_t first_pid,
+                                         uint64_t analyzed_gen) const {
+  if (first_pid == 0 || first_pid == std::numeric_limits<page_id_t>::max() ||
+      analyzed_gen == 0 ||
+      analyzed_gen > std::numeric_limits<uint64_t>::max() - 2 ||
+      HasCommitsAfterSnapshot()) {
+    return false;
+  }
+  const auto it = std::ranges::find(pending_table_layout_meta_, first_pid,
+                                    &PendingTableLayoutMeta::first_pid);
+  if (it == pending_table_layout_meta_.end()) {
+    return false;
+  }
+  const PendingTableLayoutMeta& entry = *it;
+  if (entry.dropped || entry.created || !entry.mutated || !entry.stats_reset ||
+      entry.mutated_after_stats_reset || entry.mutation_delta != 0 ||
+      entry.expected_pre_bump_gen != 0 || entry.stats_gen != analyzed_gen) {
+    return false;
+  }
+  const std::shared_ptr<TableIncarnation> inc = entry.incarnation.lock();
+  return inc != nullptr && !inc->RowsRewrittenInPlace() &&
+         inc->LayoutGeneration() == analyzed_gen;
+}
+
+void Transaction::MarkStatsPreBumped(page_id_t first_pid,
+                                     uint64_t analyzed_gen) {
+  if (first_pid == 0 || first_pid == std::numeric_limits<page_id_t>::max() ||
+      analyzed_gen == 0 ||
+      analyzed_gen > std::numeric_limits<uint64_t>::max() - 2) {
+    return;
+  }
+  const auto it = std::ranges::find(pending_table_layout_meta_, first_pid,
+                                    &PendingTableLayoutMeta::first_pid);
+  if (it != pending_table_layout_meta_.end() && !it->dropped && !it->created &&
+      it->stats_reset && it->stats_gen == analyzed_gen) {
+    it->expected_pre_bump_gen = analyzed_gen;
+    it->stats_gen = analyzed_gen + 1;
+  }
 }
 
 bool Transaction::HasDurableTableLayoutMeta() const noexcept {

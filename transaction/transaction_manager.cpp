@@ -1068,6 +1068,8 @@ Status TransactionManager::PreCommit(Transaction& txn,
     };
     std::vector<LoggedLayoutMeta> logged_layout_meta;
     std::vector<std::shared_ptr<TableIncarnation>> skip_commit_bump;
+    std::vector<std::pair<std::shared_ptr<TableIncarnation>, uint64_t>>
+        extra_bump_incarnations;
     lsn_t commit_start = 0;
     bool conflict = false;
     Status append_st = Status::kSuccess;
@@ -1108,17 +1110,37 @@ Status TransactionManager::PreCommit(Transaction& txn,
               // proof) survives commit and reopen.
               const bool keep_analyzed_gen =
                   entry.created && entry.created_unshared && entry.mutated &&
-                  entry.stats_reset && entry.stats_gen != 0 &&
-                  entry.mutation_delta == 0 && inc != nullptr &&
-                  !inc->RowsRewrittenInPlace() && cur_gen == entry.stats_gen;
+                  entry.stats_reset && !entry.mutated_after_stats_reset &&
+                  entry.stats_gen != 0 && entry.mutation_delta == 0 &&
+                  inc != nullptr && !inc->RowsRewrittenInPlace() &&
+                  cur_gen == entry.stats_gen;
               if (entry.mutated && !keep_analyzed_gen) {
                 flags |= LogRecord::kLayoutMetaMutate;
               }
-              const uint64_t post_gen =
+              uint64_t post_gen =
                   (entry.mutated && !keep_analyzed_gen &&
                    cur_gen < std::numeric_limits<uint64_t>::max())
                       ? cur_gen + 1
                       : cur_gen;
+              if (entry.expected_pre_bump_gen != 0) {
+                const bool pre_bump_valid =
+                    inc != nullptr && cur_gen == entry.expected_pre_bump_gen &&
+                    !inc->RowsRewrittenInPlace() && entry.mutation_delta == 0 &&
+                    !entry.mutated_after_stats_reset &&
+                    !txn.HasCommitsAfterSnapshot();
+                if (!pre_bump_valid) {
+                  const uint64_t past_stats =
+                      entry.stats_gen < std::numeric_limits<uint64_t>::max()
+                          ? entry.stats_gen + 1
+                          : std::numeric_limits<uint64_t>::max();
+                  if (post_gen < past_stats) {
+                    post_gen = past_stats;
+                    if (inc != nullptr) {
+                      extra_bump_incarnations.emplace_back(inc, past_stats);
+                    }
+                  }
+                }
+              }
               epoch = std::max({uint64_t{1}, post_gen, entry.stats_gen});
               delta = entry.mutation_delta;
               if (keep_analyzed_gen) {
@@ -1207,6 +1229,11 @@ Status TransactionManager::PreCommit(Transaction& txn,
         });
       }
       txn.BumpMutatedTableLayoutGenerations();
+      for (const auto& [inc, target_gen] : extra_bump_incarnations) {
+        while (inc->LayoutGeneration() < target_gen) {
+          inc->BumpLayoutGeneration();
+        }
+      }
       if (page_manager_ != nullptr) {
         for (const LoggedLayoutMeta& m : logged_layout_meta) {
           page_manager_->ApplyTableLayoutMeta(m.first_pid, m.layout_epoch,

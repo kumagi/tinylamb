@@ -291,6 +291,9 @@ class Transaction final {
   void ClearCreatedTableUnshared(
       const std::shared_ptr<TableIncarnation>& inc) noexcept;
   void NoteTableDropped(page_id_t first_pid);
+  [[nodiscard]] bool CanPreBumpSameTxnStats(page_id_t first_pid,
+                                            uint64_t analyzed_gen) const;
+  void MarkStatsPreBumped(page_id_t first_pid, uint64_t analyzed_gen);
   [[nodiscard]] bool HasDurableTableLayoutMeta() const noexcept;
   [[nodiscard]] bool NeedsExclusiveLayoutCommit() const noexcept;
   void AddLayoutGenerationCheck(std::shared_ptr<TableIncarnation> inc,
@@ -647,8 +650,10 @@ class Transaction final {
     std::weak_ptr<TableIncarnation> incarnation;
     uint64_t mutation_delta{0};
     uint64_t stats_gen{0};
+    uint64_t expected_pre_bump_gen{0};
     bool mutated{false};
     bool stats_reset{false};
+    bool mutated_after_stats_reset{false};
     bool created{false};
     bool created_unshared{false};
     bool dropped{false};

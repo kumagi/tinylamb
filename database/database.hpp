@@ -235,6 +235,11 @@ class Database final : public CatalogReader {
   bool AutoCompactTableForAnalyze(TransactionContext& ctx,
                                   std::string_view schema_name);
   void OnBulkInsertCommitted(std::string_view table_name) override;
+  Status RewriteSameTxnStatsLayoutGen(TransactionContext& ctx,
+                                      std::string_view canonical,
+                                      page_id_t first_pid,
+                                      uint64_t analyzed_gen,
+                                      uint64_t* published_gen_out) override;
 
   Status TryDeleteAll();
   void DeleteAll();
