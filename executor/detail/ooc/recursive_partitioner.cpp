@@ -216,12 +216,12 @@ uint32_t RecursivePartitioner::ComputeFanoutBits(
 uint32_t RecursivePartitioner::RadixBucketAtOffset(
     uint64_t hash, uint64_t bit_offset, uint32_t fanout_bits) noexcept {
   const uint32_t bits = std::clamp<uint32_t>(fanout_bits, 1U, 8U);
-  const uint32_t mask = (uint32_t{1} << bits) - 1U;
-  if (bit_offset <= 64U - bits) {
-    return static_cast<uint32_t>((hash >> (64U - bits - bit_offset)) & mask);
+  if (bit_offset <= HashSpec::kRadixBits - bits) {
+    return HashSpec::Radix(hash, bits, static_cast<unsigned>(bit_offset));
   }
-  const uint64_t mixed = MixHashWithDepth(hash, bit_offset);
-  return static_cast<uint32_t>((mixed >> (64U - bits)) & mask);
+  // Beyond the 16-bit K14 radix slice [48..63], remix so deeper recursion
+  // stays independent of Salt16 [32..47] and Bucket [0..31].
+  return HashSpec::Radix(MixHashWithDepth(hash, bit_offset), bits);
 }
 
 uint32_t RecursivePartitioner::RadixBucket(uint64_t hash, uint32_t depth,

@@ -53,14 +53,14 @@ IntervalValue ReadInterval(const uint8_t* slot) noexcept {
 
 uint64_t HashTimestamp(TimestampValue ts) noexcept {
   return HashCombine64(
-      SplitMix64(static_cast<uint64_t>(ts.seconds)),
-      SplitMix64(static_cast<uint64_t>(static_cast<uint32_t>(ts.nanos))));
+      HashInt64(ts.seconds),
+      HashUint64(static_cast<uint64_t>(static_cast<uint32_t>(ts.nanos))));
 }
 
 uint64_t HashInterval(const IntervalValue& iv) noexcept {
-  uint64_t h = SplitMix64(static_cast<uint64_t>(iv.months));
-  h = HashCombine64(h, SplitMix64(static_cast<uint64_t>(iv.days)));
-  return HashCombine64(h, SplitMix64(static_cast<uint64_t>(iv.nanos)));
+  uint64_t h = HashUint64(static_cast<uint64_t>(iv.months));
+  h = HashCombine64(h, HashUint64(static_cast<uint64_t>(iv.days)));
+  return HashCombine64(h, HashUint64(static_cast<uint64_t>(iv.nanos)));
 }
 
 Numeric128 ReadNumericSlot(const uint8_t* slot, DecimalLayout layout,
@@ -1316,7 +1316,7 @@ void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
       for (size_t i = 0; i < n; ++i) {
         const bool missing = view.type == ValueType::kNull || view.IsNull(i);
         if (missing && out_has_null) out_has_null[i] = 1;
-        const uint64_t h = missing ? 0x9e3779b97f4a7c15ULL : hash(i);
+        const uint64_t h = missing ? HashNull64() : hash(i);
         out_hashes[i] = ki == 0 ? h : HashCombine64(out_hashes[i], h);
       }
     };
@@ -1329,9 +1329,7 @@ void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
       case ValueType::kInt64:
       case ValueType::kDate:
       case ValueType::kTime:
-        hash_column([&](size_t i) {
-          return SplitMix64(static_cast<uint64_t>(view.IntAt(i)));
-        });
+        hash_column([&](size_t i) { return HashInt64(view.IntAt(i)); });
         break;
       case ValueType::kTimestamp:
       case ValueType::kDatetime:
@@ -1346,13 +1344,12 @@ void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
         break;
       }
       case ValueType::kDouble:
-        hash_column([&](size_t i) {
-          return SplitMix64(CanonicalDoubleBits(view.DoubleAt(i)));
-        });
+        hash_column([&](size_t i) { return HashDouble64(view.DoubleAt(i)); });
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
-        hash_column([&](size_t i) { return Fnv1a64(view.StringViewAt(i)); });
+        hash_column(
+            [&](size_t i) { return HashBytes64(view.StringViewAt(i)); });
         break;
       default:
         break;
@@ -1378,7 +1375,7 @@ void HashTupleKeys(const TileView& tile, std::span<const size_t> key_cols,
         const bool missing = all_null || pr == kNullRowIndex ||
                              (has_nulls && col.IsNullPhysical(pr));
         if (missing && out_has_null) out_has_null[i] = 1;
-        const uint64_t h = missing ? 0x9e3779b97f4a7c15ULL : hash(pr);
+        const uint64_t h = missing ? HashNull64() : hash(pr);
         out_hashes[i] = ki == 0 ? h : HashCombine64(out_hashes[i], h);
       }
     };
@@ -1393,10 +1390,15 @@ void HashTupleKeys(const TileView& tile, std::span<const size_t> key_cols,
       case ValueType::kInt64:
       case ValueType::kDate:
       case ValueType::kTime:
-        hash_column([&](uint32_t pr) {
-          return SplitMix64(
-              static_cast<uint64_t>(tile_detail::ReadIntPhysical(col, pr)));
-        });
+        if (ki == 0 && !all_null && !has_nulls && !tile.HasSelection() &&
+            col.encoding == TileEncoding::kFlat &&
+            col.phys_type.kind == PhysTypeKind::kI64 && col.data != nullptr) {
+          HashInt64Batch(col.As<int64_t>(), n, out_hashes);
+        } else {
+          hash_column([&](uint32_t pr) {
+            return HashInt64(tile_detail::ReadIntPhysical(col, pr));
+          });
+        }
         break;
       case ValueType::kTimestamp:
       case ValueType::kDatetime:
@@ -1411,14 +1413,13 @@ void HashTupleKeys(const TileView& tile, std::span<const size_t> key_cols,
         break;
       case ValueType::kDouble:
         hash_column([&](uint32_t pr) {
-          return SplitMix64(
-              CanonicalDoubleBits(tile_detail::ReadDoublePhysical(col, pr)));
+          return HashDouble64(tile_detail::ReadDoublePhysical(col, pr));
         });
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
         hash_column([&](uint32_t pr) {
-          return Fnv1a64(tile_detail::ReadSlicePhysical(col, pr).View());
+          return HashBytes64(tile_detail::ReadSlicePhysical(col, pr).View());
         });
         break;
       default:

@@ -4548,10 +4548,9 @@ struct OocGroupAggSink::CompactState {
                                        size_t ng) noexcept {
     uint64_t h = 0x9e3779b97f4a7c15ULL ^ null_mask;
     for (size_t i = 0; i < ng; ++i) {
-      h = HashCombine64(h,
-                        SplitMix64Finalizer(static_cast<uint64_t>(kvals[i])));
+      h = HashCombine64(h, HashInt64(kvals[i]));
     }
-    return SplitMix64Finalizer(h);
+    return HashUint64(h);
   }
 
   [[nodiscard]] static uint64_t MixKeyWithStrings(
@@ -4562,13 +4561,13 @@ struct OocGroupAggSink::CompactState {
       uint64_t elem_h = 0;
       if ((null_mask & (1U << i)) == 0U && ktypes[i] == VT::kVarChar &&
           !IsInlineString(kvals[i])) {
-        elem_h = SplitMix64Finalizer(Fnv1a64(strs[i]));
+        elem_h = HashBytes64(strs[i]);
       } else {
-        elem_h = SplitMix64Finalizer(static_cast<uint64_t>(kvals[i]));
+        elem_h = HashInt64(kvals[i]);
       }
       h = HashCombine64(h, elem_h);
     }
-    return SplitMix64Finalizer(h);
+    return HashUint64(h);
   }
 
   [[nodiscard]] uint64_t MixStoredKey(size_t gid) const noexcept {
@@ -4582,17 +4581,17 @@ struct OocGroupAggSink::CompactState {
       uint64_t elem_h = 0;
       if ((nm & (1U << i)) == 0U && key_types[i] == VT::kVarChar &&
           !IsInlineString(kv[i])) {
-        elem_h = SplitMix64Finalizer(Fnv1a64(UnpackArenaString(kv[i])));
+        elem_h = HashBytes64(UnpackArenaString(kv[i]));
       } else {
-        elem_h = SplitMix64Finalizer(static_cast<uint64_t>(kv[i]));
+        elem_h = HashInt64(kv[i]);
       }
       h = HashCombine64(h, elem_h);
     }
-    return SplitMix64Finalizer(h);
+    return HashUint64(h);
   }
 
   [[nodiscard]] uint64_t HashGroupKeyForPartition(size_t g) const noexcept {
-    return SplitMix64Finalizer(MixStoredKey(g));
+    return HashUint64(MixStoredKey(g));
   }
 
   void ReserveGroups(size_t expected) {
@@ -4613,7 +4612,7 @@ struct OocGroupAggSink::CompactState {
   }
 
   [[nodiscard]] static constexpr uint16_t HashSalt(uint64_t hash) noexcept {
-    return static_cast<uint16_t>(hash >> 48);
+    return HashSpec::Salt16(hash);
   }
 
   void Rehash(size_t new_cap) {
@@ -4621,7 +4620,7 @@ struct OocGroupAggSink::CompactState {
     const size_t mask = new_cap - 1;
     for (uint32_t gid = 0; gid < static_cast<uint32_t>(num_groups); ++gid) {
       const uint64_t h = key_hashes[gid];
-      size_t idx = static_cast<size_t>(h) & mask;
+      size_t idx = HashSpec::Bucket(h, mask);
       while (next[idx].gid != kEmptyBucket) {
         idx = (idx + 1) & mask;
       }
@@ -4635,7 +4634,7 @@ struct OocGroupAggSink::CompactState {
       const std::string_view* strs = nullptr) const noexcept {
     const size_t mask = buckets.size() - 1;
     const uint16_t salt = HashSalt(hash);
-    size_t idx = static_cast<size_t>(hash) & mask;
+    size_t idx = HashSpec::Bucket(hash, mask);
     while (buckets[idx].gid != kEmptyBucket &&
            (buckets[idx].salt != salt || key_hashes[buckets[idx].gid] != hash ||
             !KeysMatch(buckets[idx].gid, kvals, null_mask, strs))) {
@@ -11730,9 +11729,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                              auto is_unique) -> Status {
             auto& dst = buckets[ai];
             const auto n = src.Size();
+            const auto part_bits =
+                static_cast<unsigned>(std::countr_zero(num_parts));
             auto part = [&](size_t g) -> size_t {
               if (is_unique(g)) return num_parts;
-              return (src.key_hashes[g] >> 56) & (num_parts - 1);
+              return HashSpec::Radix(src.key_hashes[g], part_bits);
             };
             for (size_t g = 0; g < n; ++g) {
               if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -12265,13 +12266,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 for (size_t p = 0; p < num_parts; ++p) {
                   wb[p].reserve(est_per_part);
                 }
+                const auto part_bits =
+                    static_cast<unsigned>(std::countr_zero(num_parts));
                 for (size_t g = 0; g < ng; ++g) {
                   if ((g & 4095U) == 0) {
                     RETURN_IF_FAIL(CheckOocCancel(ctx));
                   }
-                  const auto p = static_cast<size_t>(
-                      HashGroupKeyForPartition(w->agg_table_->Key(g)) &
-                      (num_parts - 1));
+                  const auto p = static_cast<size_t>(HashSpec::Radix(
+                      HashGroupKeyForPartition(w->agg_table_->Key(g)),
+                      part_bits));
                   wb[p].push_back(static_cast<uint32_t>(g));
                 }
                 return Status::kSuccess;

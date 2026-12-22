@@ -1535,8 +1535,7 @@ CompiledScanFilter CompileScanFilter(const Exprs& predicates,
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   static auto* const cache = new ScanFilterCache();
   ProcessMemoryBudget& proc_budget = ProcessMemoryBudget::Global();
-  const size_t shard_idx =
-      static_cast<size_t>(Fnv1a64(*key)) & (kNumShards - 1);
+  const size_t shard_idx = HashSpec::Bucket(HashBytes64(*key), kNumShards - 1);
   CacheShard& shard = cache->shards[shard_idx];
   const uint64_t gen = ::tinylamb::platform::EnvGeneration();
   {

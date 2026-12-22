@@ -605,12 +605,8 @@ Status ReservePairs(Vec& pairs, size_t n) {
                       Sc::kMemoryLimitExceeded,
                       "Grace hash join pending_pairs_ buffer is too large");
 }
-uint64_t HashInt64Key(int64_t k) noexcept {
-  return MixJoinHash(static_cast<uint64_t>(k));
-}
-uint64_t HashBytesKey(std::string_view k) noexcept {
-  return MixJoinHash(Fnv1a64(k));
-}
+uint64_t HashInt64Key(int64_t k) noexcept { return HashInt64(k); }
+uint64_t HashBytesKey(std::string_view k) noexcept { return HashBytes64(k); }
 bool ContainsUnmatchableNaN(const Value& v) {
   if (v.type == Vt::kDouble) {
     return std::isnan(v.value.double_value);
@@ -1206,8 +1202,9 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
           }
           const uint32_t rid = static_cast<uint32_t>(row_base + i);
           const uint64_t h = hashes[i];
-          salt[rid] = static_cast<uint16_t>(h >> 48);
-          const uint32_t bucket = static_cast<uint32_t>(h & mask);
+          salt[rid] = HashSpec::Salt16(h);
+          const uint32_t bucket =
+              static_cast<uint32_t>(HashSpec::Bucket(h, mask));
           local_parts[bucket >> part_shift].push_back({bucket, rid});
         }
       }
@@ -1284,8 +1281,8 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
       }
       const uint32_t rid = static_cast<uint32_t>(row_base + i);
       const uint64_t h = hashes[i];
-      salt[rid] = static_cast<uint16_t>(h >> 48);
-      const size_t bucket = static_cast<size_t>(h) & mask;
+      salt[rid] = HashSpec::Salt16(h);
+      const size_t bucket = HashSpec::Bucket(h, mask);
       if ((dedup_existence || check_unique) && heads[bucket] != kTupleNil) {
         const ChainDup dup = bucket_chain_dup(rid, heads[bucket]);
         if (dup == ChainDup::kExact && dedup_existence) {
@@ -1647,10 +1644,10 @@ Status ProbeTupleBatch(
       continue;
     }
     const uint64_t h = hashes[r];
-    const uint16_t salt = static_cast<uint16_t>(h >> 48);
+    const uint16_t salt = HashSpec::Salt16(h);
     const bool resumed = (cur_entry != kTupleNil);
     if (!resumed) {
-      cur_entry = jc.tuple_ht_heads[static_cast<size_t>(h) & mask];
+      cur_entry = jc.tuple_ht_heads[HashSpec::Bucket(h, mask)];
     }
     if (is_semi || is_anti) {
       bool found = false;

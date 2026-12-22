@@ -120,15 +120,11 @@ enum class ColumnEncoding : uint8_t {
 }
 
 [[nodiscard]] inline uint64_t DictHash(int64_t v) noexcept {
-  auto x = static_cast<uint64_t>(v);
-  x ^= x >> 33;
-  x *= 0xff51afd7ed558ccdULL;
-  x ^= x >> 33;
-  return x;
+  return HashInt64(v);
 }
 
 [[nodiscard]] inline uint64_t DictHash(std::string_view s) noexcept {
-  return Fnv1a64(s, 14695981039346656037ULL ^ s.size());
+  return HashBytes64(s);
 }
 
 template <typename T>

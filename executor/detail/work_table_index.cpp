@@ -4,6 +4,7 @@
 #include <functional>
 #include <utility>
 
+#include "common/hash.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "type/collation.hpp"
 #include "type/value.hpp"
@@ -25,7 +26,7 @@ bool WorkTableRowEqual::operator()(const Row& left, const Row& right) const {
 }
 
 size_t WorkTableRowHash::operator()(const Row& row) const {
-  uint64_t hash = 14695981039346656037ULL;  // FNV-1a offset basis
+  uint64_t hash = HashNull64();
   for (const Value& value : row.values_) {
     uint64_t h = 0;
     if (value.type == ValueType::kVarChar && !value.IsNull()) {
@@ -34,10 +35,9 @@ size_t WorkTableRowHash::operator()(const Row& row) const {
     } else {
       h = std::hash<Value>()(CanonicalDistinctValue(value));
     }
-    hash ^= h;
-    hash *= 1099511628211ULL;  // FNV-1a prime
+    hash = HashCombine64(hash, h);
   }
-  return static_cast<size_t>(hash);
+  return static_cast<size_t>(HashUint64(hash));
 }
 
 WorkTableIndexCounters& WorkTableIndexStats() {

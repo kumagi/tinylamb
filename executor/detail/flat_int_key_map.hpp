@@ -200,7 +200,7 @@ class FlatIntKeyMap {
   [[nodiscard]] size_t Capacity() const { return mask_ + 1; }
   [[nodiscard]] static size_t SlotOfWithMask(int64_t key,
                                              size_t mask) noexcept {
-    return static_cast<size_t>(SplitMix64(static_cast<uint64_t>(key))) & mask;
+    return HashSpec::Bucket(HashInt64(key), mask);
   }
   [[nodiscard]] size_t SlotOf(int64_t key) const {
     return SlotOfWithMask(key, mask_);
@@ -637,7 +637,7 @@ class FlatIntSet {
   }
 
   [[nodiscard]] size_t SlotOf(int64_t key) const {
-    return static_cast<size_t>(SplitMix64(static_cast<uint64_t>(key))) & mask_;
+    return HashSpec::Bucket(HashInt64(key), mask_);
   }
 
   void InitDenseState(int64_t min_k, int64_t max_k,
