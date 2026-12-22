@@ -4690,4 +4690,46 @@ TEST(CascadesTest, CanonicalGroupCardinalityPinnedAndEnforcerClearsLimitHint) {
   }
 }
 
+TEST(CascadesTest, EmptySkipsOptimizingChildWhenSchemaIsKnown) {
+  Memo m;
+  const Schema sc(
+      "t", {Column("id", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  m.SetTableSchemas({{"t", sc}});
+  const GroupId scan = m.Build({"t"});
+  const GroupId empty_g = m.EnsureDerivedGroup({"t"}, "empty");
+  ASSERT_TRUE(m.AddExpression(
+      empty_g, LogicalExpression{.operation = LogicalOperator::kEmpty,
+                                 .children = {scan}}));
+  size_t scan_calls = 0;
+  ImplementationRuleSet impls;
+  impls.Add(ImplementationRule(
+      "scan_probe", dsl::Scan(),
+      [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+          const std::vector<BestPlan>&, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        ++scan_calls;
+        return {};
+      },
+      LogicalOperator::kScan));
+  for (const auto& r : DefaultImplementationRules().Rules()) {
+    if (r.Name() == "empty") {
+      impls.Add(r);
+    }
+  }
+  RuleSet empty_rules;
+  SearchEngine eng(std::move(m), empty_rules);
+
+  const auto best = eng.Optimize(empty_g, PhysicalProperties{}, impls);
+
+  ASSERT_TRUE(best.has_value());
+  ASSERT_NE(best->plan, nullptr);
+  EXPECT_EQ(best->plan->NodeKind(), PlanKind::kEmpty);
+  EXPECT_EQ(best->plan->GetSchema().ColumnCount(), 2U);
+  EXPECT_EQ(best->plan->ScanSource(), nullptr);
+  EXPECT_TRUE(best->plan->PlanChildren().empty());
+  EXPECT_EQ(scan_calls, 0U);
+  EXPECT_DOUBLE_EQ(best->cost, 0.0);
+  EXPECT_DOUBLE_EQ(best->estimated_rows, 0.0);
+}
+
 }  // namespace tinylamb::cascades

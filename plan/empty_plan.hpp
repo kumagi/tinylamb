@@ -10,6 +10,7 @@ namespace tinylamb {
 class EmptyPlan final : public PlanBase {
  public:
   explicit EmptyPlan(Plan child);
+  explicit EmptyPlan(Schema schema);
   EmptyPlan(const EmptyPlan&) = delete;
   EmptyPlan(EmptyPlan&&) = delete;
   EmptyPlan& operator=(const EmptyPlan&) = delete;
@@ -21,13 +22,13 @@ class EmptyPlan final : public PlanBase {
   }
 
   [[nodiscard]] const Table* ScanSource() const override {
-    return child_->ScanSource();
+    return child_ ? child_->ScanSource() : nullptr;
   }
   [[nodiscard]] const TableStatistics& GetStats() const override {
     return stats_;
   }
   [[nodiscard]] const Schema& GetSchema() const override {
-    return child_->GetSchema();
+    return child_ ? child_->GetSchema() : schema_;
   }
   [[nodiscard]] size_t AccessRowCount() const override { return 0; }
   [[nodiscard]] size_t EmitRowCount() const override { return 0; }
@@ -56,6 +57,7 @@ class EmptyPlan final : public PlanBase {
 
  private:
   Plan child_;
+  Schema schema_;
   TableStatistics stats_;
 };
 

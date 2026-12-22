@@ -6199,6 +6199,9 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     add1("window", d::Window(), ImplWindow);
     add("topn", d::TopN(), ImplTopN);
     add1("empty", d::Empty(), [](const RA& a) {
+      if (a.ch[0].plan->NodeKind() == PlanKind::kEmpty) {
+        return One(make_shared<EmptyPlan>(a.ch[0].plan->GetSchema()), 0, 0);
+      }
       return One(make_shared<EmptyPlan>(a.ch[0].plan), 0, 0);
     });
     add1("distinct", d::Distinct(), ImplDistinct);

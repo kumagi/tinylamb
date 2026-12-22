@@ -47,6 +47,7 @@
 #include "plan/band_join_plan.hpp"
 #include "plan/cascades.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/incremental_sort_plan.hpp"
@@ -4036,6 +4037,64 @@ size_t PickCanonicalExprIndex(const Memo& memo, GroupId g, const Group& mg,
   return best_idx;
 }
 
+std::optional<Schema> TryResolveEmptyGroupSchema(  // NOLINT(misc-no-recursion)
+    const Memo& memo, GroupId gid, const RuleContext& ctx, int depth,
+    std::unordered_set<GroupId>* visited) {
+  if (depth > 16 || gid >= memo.GroupCount()) {
+    return std::nullopt;
+  }
+  gid = memo.FindGroup(gid);
+  if (gid >= memo.GroupCount() || !visited->insert(gid).second) {
+    return std::nullopt;
+  }
+  const Group& g = memo.Get(gid);
+  for (const LE& ce : g.expressions) {
+    if (ce.operation == LO::kDerivedPlan && ce.derived_plan != nullptr &&
+        ce.derived_plan->GetSchema().ColumnCount() > 0) {
+      return ce.derived_plan->GetSchema();
+    }
+    if (OneOf(ce.operation, LO::kValues, LO::kDummyScan, LO::kProjection) &&
+        ce.output_schema.ColumnCount() > 0) {
+      return ce.output_schema;
+    }
+    if (ce.operation == LO::kScan && !ce.table.empty() &&
+        !ctx.scan_projections.contains(ce.table)) {
+      const Schema* base = nullptr;
+      if (const auto tit = ctx.tables.find(ce.table);
+          tit != ctx.tables.end() && tit->second != nullptr) {
+        base = &tit->second->GetSchema();
+      } else if (const auto sit = memo.GetTableSchemas().find(ce.table);
+                 sit != memo.GetTableSchemas().end()) {
+        base = &sit->second;
+      }
+      if (base != nullptr && base->ColumnCount() > 0) {
+        return base->Name() == ce.table ? *base : base->WithName(ce.table);
+      }
+    }
+    if (OneOf(ce.operation, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit,
+              LO::kDistinct, LO::kEmpty) &&
+        ce.children.size() == 1 && ce.children[0] != gid) {
+      if (auto sub = TryResolveEmptyGroupSchema(memo, ce.children[0], ctx,
+                                                depth + 1, visited)) {
+        return sub;
+      }
+    }
+    if (ce.operation == LO::kJoin && ce.join_type == 0 &&
+        ce.children.size() == 2 && ce.children[0] != gid &&
+        ce.children[1] != gid) {
+      auto ls = TryResolveEmptyGroupSchema(memo, ce.children[0], ctx, depth + 1,
+                                           visited);
+      auto rs = ls ? TryResolveEmptyGroupSchema(memo, ce.children[1], ctx,
+                                                depth + 1, visited)
+                   : std::nullopt;
+      if (ls && rs) {
+        return *ls + *rs;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 std::optional<GroupCardinality> SearchEngine::LookupCachedGroupCardinality(
@@ -4437,6 +4496,25 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
           return tit != ctx.tables.end() && tit->second != nullptr &&
                  tit->second->IndexCount() > 0;
         }();
+        if (is_empty && f.child_idx == 0 && f.kids.empty() &&
+            e.children.size() == 1 && ctx.implementation_rules != nullptr) {
+          std::optional<Schema> empty_sc;
+          if (e.output_schema.ColumnCount() > 0) {
+            empty_sc = e.output_schema;
+          } else {
+            std::unordered_set<GroupId> visited;
+            empty_sc = TryResolveEmptyGroupSchema(memo_, e.children[0], ctx, 0,
+                                                  &visited);
+          }
+          if (empty_sc.has_value()) {
+            f.kids.push_back(BestPlan{
+                .plan = std::make_shared<EmptyPlan>(std::move(*empty_sc)),
+                .cost = 0.0,
+                .estimated_rows = 0.0,
+                .group = e.children[0]});
+            f.child_idx = e.children.size();
+          }
+        }
         if (f.child_idx < e.children.size()) {
           const double cur = std::min(f.ub, f.best_score);
           double cb = kInf;

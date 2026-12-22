@@ -21,6 +21,9 @@ Plan RequireChild(Plan child) {
 EmptyPlan::EmptyPlan(Plan child)
     : child_(RequireChild(std::move(child))), stats_(child_->GetSchema()) {}
 
+EmptyPlan::EmptyPlan(Schema schema)
+    : schema_(std::move(schema)), stats_(schema_) {}
+
 // EmitExecutor lives in the relational factory
 // (executor/relational_factory.cpp).
 
