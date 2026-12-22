@@ -385,7 +385,8 @@ bool LateMaterializationJoin::LoadNextIdentity() {
 
 StatusOr<Row> LateMaterializationJoin::MaterializePayload(
     const Candidate& candidate, const Row& left_row) const {
-  StatusOr<Row> full = right_table_->Read(txn_, candidate.position);
+  StatusOr<Row> full =
+      right_table_->Read(txn_, candidate.position, /*resolve_head=*/false);
   if (!full.HasValue()) {
     return full.GetStatus();
   }

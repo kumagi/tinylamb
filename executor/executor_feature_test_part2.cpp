@@ -630,4 +630,45 @@ TEST_F(SkipScanDistinctTest,
   EXPECT_EQ(out[1][0], Value(int64_t{2}));
 }
 
+TEST_F(SkipScanDistinctTest,
+       ScanOnlyWriteIntentDoesNotLeakPostSnapshotCommittedInsert) {
+  const Schema schema("pt_mvcc_ssd", {Column("u", ValueType::kInt64),
+                                      Column("c1", ValueType::kDouble)});
+  {
+    TransactionContext seed = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->CreateTable(seed, schema));
+    ASSERT_TRUE(tbl.Insert(seed.txn_, Row({Value(int64_t{0}), Value(-1.5)}))
+                    .HasValue());
+    ASSERT_EQ(database_->CreateIndex(seed, "pt_mvcc_ssd",
+                                     IndexSchema("pt_mvcc_ssd_c1", {1}, {},
+                                                 IndexMode::kNonUnique)),
+              Status::kSuccess);
+    ASSERT_EQ(seed.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext t0 = database_->BeginContext();
+  TransactionContext t1 = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, t1_tbl, database_->GetTable(t1, "pt_mvcc_ssd"));
+  const RowPosition t1_pos =
+      t1_tbl.Insert(t1.txn_, Row({Value(int64_t{1}), Value(1.0)})).MoveValue();
+  ASSERT_EQ(t1.PreCommit(), Status::kSuccess);
+
+  // Unstaged scan-only intent on the post-snapshot slot (same state left by a
+  // concurrent UPDATE/DELETE scan that reserved the slot without staging).
+  ASSERT_TRUE(t0.txn_.TryAddWriteSet(t1_pos));
+  ASSIGN_OR_ASSERT_FAIL(Table, t0_tbl, database_->GetTable(t0, "pt_mvcc_ssd"));
+  ASSERT_FALSE(t0.txn_.IndexKeysMayBeStale(t0_tbl.GetIndex(0).Root()));
+  SkipScanDistinct scan(t0.txn_, t0_tbl, t0_tbl.GetIndex(0),
+                        std::vector<Value>{}, std::vector<Value>{}, true,
+                        ConstantValueExp(Value(true)), t0_tbl.GetSchema(),
+                        /*prefix_cols=*/0);
+  const std::vector<Row> out = Drain(&scan);
+
+  EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(out[0][0], Value(int64_t{0}));
+  EXPECT_EQ(out[0][1], Value(-1.5));
+  ASSERT_EQ(t0.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

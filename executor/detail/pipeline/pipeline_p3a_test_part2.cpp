@@ -3945,6 +3945,57 @@ TEST(PipelineP3aTest,
 }
 
 TEST(PipelineP3aTest,
+     ParallelSearchIndexScanIgnoresPostSnapshotCommittedInsertWithIntent) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("search_mvcc_scan_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("t", {Column("id", ValueType::kInt64),
+                            Column("body", ValueType::kVarChar)});
+  {
+    TransactionContext w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, schema).HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(w, "t"));
+    ASSERT_TRUE(tbl.Insert(w.txn_, Row({Value(int64_t{1}), Value("needle")}))
+                    .HasValue());
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "t", IndexSchema("si_body", {1}, {}, IndexMode::kSearchBigram)));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  TransactionContext t0 = db->BeginContext();
+  TransactionContext t1 = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, t1_tbl, db->GetTable(t1, "t"));
+  const RowPosition t1_pos =
+      t1_tbl.Insert(t1.txn_, Row({Value(int64_t{2}), Value("needle")}))
+          .MoveValue();
+  ASSERT_SUCCESS(t1.PreCommit());
+
+  ASSERT_TRUE(t0.txn_.TryAddWriteSet(t1_pos));
+  ASSIGN_OR_ASSERT_FAIL(Table, t0_tbl, db->GetTable(t0, "t"));
+  ASSERT_FALSE(t0.txn_.IndexKeysMayBeStale(t0_tbl.GetSearchIndex(0).Root()));
+  ParallelTableScanSource src(&t0_tbl, schema, std::nullopt, {});
+  src.SetSearchIndexHint(0, "needle", /*exact=*/true);
+  PipelineContext ctx(&t0, QueryMemoryGrant{});
+  ASSERT_SUCCESS(src.Open(&ctx));
+  std::vector<int64_t> ids;
+  DataChunk chunk;
+  for (;;) {
+    auto next = TestNextChunk(src, &ctx, &chunk, kDefaultVectorSize);
+    ASSERT_TRUE(next.HasValue()) << next.GetStatus();
+    if (!next.HasValue() || !next.Value()) {
+      break;
+    }
+    for (size_t r = 0; r < chunk.Size(); ++r) {
+      ids.push_back(chunk.RowAt(r)[0].AsInt64());
+    }
+    chunk.Reset();
+  }
+
+  EXPECT_EQ(ids, (std::vector<int64_t>{1}));
+  ASSERT_SUCCESS(t0.Abort());
+}
+
+TEST(PipelineP3aTest,
      ParallelScanPackedJitFilterStaysActiveWithIntRuntimeFilter) {
   if (!BytecodeEnabled() || !JitInt64Kernels::Available() ||
       platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {

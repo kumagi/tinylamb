@@ -504,5 +504,34 @@ TEST(LateMaterializationJoinTypeTest, NativeTemporalEquiKeysJoin) {
   }
 }
 
+TEST_F(LateMaterializationJoinTest,
+       ScanOnlyWriteIntentDoesNotLeakPostSnapshotCommittedInsert) {
+  TransactionContext t0 = database_->BeginContext();
+  TransactionContext t1 = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, t1_right, database_->GetTable(t1, "LMRight"));
+  const RowPosition t1_pos =
+      t1_right
+          .Insert(t1.txn_, Row({Value(2), Value(999), Value(998), Value(997),
+                                Value(996), Value(995)}))
+          .MoveValue();
+  ASSERT_SUCCESS(t1.PreCommit());
+
+  ASSERT_TRUE(t0.txn_.TryAddWriteSet(t1_pos));
+  ASSIGN_OR_ASSERT_FAIL(Table, t0_left, database_->GetTable(t0, "LMLeft"));
+  ASSIGN_OR_ASSERT_FAIL(Table, t0_right, database_->GetTable(t0, "LMRight"));
+  const Schema out_sc = LeftSchema() + RightSchema();
+  LateMaterializationJoin join(
+      t0.txn_, std::make_shared<FullScan>(t0.txn_, t0_left), {0}, t0_right,
+      t0_right.GetIndex(0), {0}, out_sc);
+  const std::vector<Row> rows = Drain(&join);
+
+  EXPECT_EQ(join.GetStatus(), Status::kSuccess);
+  for (const Row& r : rows) {
+    EXPECT_NE(r[3], Value(999));
+  }
+  ASSERT_EQ(rows.size(), 5U);
+  ASSERT_SUCCESS(t0.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

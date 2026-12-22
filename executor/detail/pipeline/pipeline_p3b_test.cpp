@@ -1379,6 +1379,86 @@ TEST(PipelineP3bTest,
   db->DeleteAll();
 }
 
+TEST(PipelineP3bTest,
+     BitmapAndMultiIndexCoveringIgnorePostSnapshotCommittedInsertWithIntent) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ooc_mvcc_scan_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("k1", ValueType::kInt64),
+            Column("k2", ValueType::kInt64), Column("p", ValueType::kInt64)});
+  {
+    TransactionContext w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, schema).HasValue());
+    ASSERT_EQ(db->CreateIndex(
+                  w, "t",
+                  IndexSchema("idx_t_k1", {1}, {0, 3}, IndexMode::kNonUnique)),
+              Status::kSuccess);
+    ASSERT_EQ(db->CreateIndex(
+                  w, "t",
+                  IndexSchema("idx_t_k2", {2}, {0, 3}, IndexMode::kNonUnique)),
+              Status::kSuccess);
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(w, "t"));
+    ASSERT_TRUE(
+        tbl.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{10}),
+                                Value(int64_t{10}), Value(int64_t{100})}))
+            .HasValue());
+    ASSERT_EQ(w.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext t0 = db->BeginContext();
+  TransactionContext t1 = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, t1_tbl, db->GetTable(t1, "t"));
+  const RowPosition t1_pos =
+      t1_tbl
+          .Insert(t1.txn_, Row({Value(int64_t{2}), Value(int64_t{10}),
+                                Value(int64_t{10}), Value(int64_t{200})}))
+          .MoveValue();
+  ASSERT_EQ(t1.PreCommit(), Status::kSuccess);
+
+  ASSERT_TRUE(t0.txn_.TryAddWriteSet(t1_pos));
+  ASSIGN_OR_ASSERT_FAIL(Table, t0_tbl, db->GetTable(t0, "t"));
+  ASSERT_FALSE(t0.txn_.IndexKeysMayBeStale(t0_tbl.GetIndex(0).Root()));
+  ASSERT_FALSE(t0.txn_.IndexKeysMayBeStale(t0_tbl.GetIndex(1).Root()));
+  const std::vector<OocIndexRange> ranges{
+      OocIndexRange{.index = &t0_tbl.GetIndex(0),
+                    .begin_key = {Value(int64_t{10})},
+                    .end_key = {Value(int64_t{10})}},
+      OocIndexRange{.index = &t0_tbl.GetIndex(1),
+                    .begin_key = {Value(int64_t{10})},
+                    .end_key = {Value(int64_t{10})}},
+  };
+  const auto collect_ids = [&](PipelineSource* src) {
+    PipelineContext ctx(&t0, QueryMemoryGrant{});
+    EXPECT_EQ(src->Open(&ctx), Status::kSuccess);
+    std::vector<int64_t> ids;
+    DataChunk chunk;
+    for (;;) {
+      auto next = TestNextChunk(*src, &ctx, &chunk, kDefaultVectorSize);
+      EXPECT_TRUE(next.HasValue()) << next.GetStatus();
+      if (!next.HasValue() || !next.Value()) {
+        break;
+      }
+      for (size_t r = 0; r < chunk.Size(); ++r) {
+        ids.push_back(chunk.RowAt(r)[0].AsInt64());
+      }
+      chunk.Reset();
+    }
+    return ids;
+  };
+  OocBitmapScanSource bitmap(&t0_tbl, ranges, /*is_and=*/true, Expression{},
+                             schema);
+  OocMultiIndexCoveringSource covering(&t0_tbl, ranges, Expression{},
+                                       std::vector<slot_t>{0, 1, 2, 3}, schema);
+
+  const std::vector<int64_t> bitmap_ids = collect_ids(&bitmap);
+  const std::vector<int64_t> covering_ids = collect_ids(&covering);
+
+  EXPECT_EQ(bitmap_ids, (std::vector<int64_t>{1}));
+  EXPECT_EQ(covering_ids, (std::vector<int64_t>{1}));
+  EXPECT_EQ(t0.Abort(), Status::kSuccess);
+}
+
 TEST(PipelineP3bTest, OocSetOpPrefixHashRespectsCollationAndDynamicWidening) {
   const auto consume_chunk = [](OocSetOpCoordinator& coord,
                                 PipelineContext* ctx, size_t source_idx,

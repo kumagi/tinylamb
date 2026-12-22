@@ -6151,7 +6151,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
           RETURN_IF_FAIL(ctx->CheckCancelled());
         }
         const RowPosition& pos = search_positions_[i];
-        StatusOr<Row> read = table_->Read(ctx->txn->txn_, pos);
+        StatusOr<Row> read =
+            table_->Read(ctx->txn->txn_, pos, /*resolve_head=*/false);
         if (!read.HasValue()) {
           if (read.GetStatus() == Status::kNotExists) {
             continue;

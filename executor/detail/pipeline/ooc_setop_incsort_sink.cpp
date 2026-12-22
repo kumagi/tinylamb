@@ -2385,7 +2385,8 @@ StatusOr<bool> OocBitmapScanSource::NextTile(PipelineContext* ctx,
       break;
     }
     ++scanned_positions_;
-    StatusOr<Row> row_or = table_->Read(txn_->txn_, pos);
+    StatusOr<Row> row_or =
+        table_->Read(txn_->txn_, pos, /*resolve_head=*/false);
     if (row_or.GetStatus() == Status::kNotExists) {
       continue;
     }
@@ -2553,7 +2554,8 @@ StatusOr<bool> OocMultiIndexCoveringSource::NextTile(PipelineContext* ctx,
       RETURN_IF_FAIL(AdvanceParticipant(&ps));
     }
     if (need_heap) {
-      StatusOr<Row> row_or = table_->Read(txn_->txn_, max_pos);
+      StatusOr<Row> row_or =
+          table_->Read(txn_->txn_, max_pos, /*resolve_head=*/false);
       if (row_or.GetStatus() == Status::kNotExists) {
         continue;
       }

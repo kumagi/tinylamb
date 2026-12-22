@@ -1119,7 +1119,8 @@ struct TableInternal {
   }
 
   static StatusOr<Row> ReadRow(const Table& t, Transaction& txn,
-                               RowPosition pos, bool latest) {
+                               RowPosition pos, bool latest,
+                               bool resolve_head) {
     std::optional<TableLease> lease;
     std::optional<PageRef> page;
     std::optional<Row> stub_row;
@@ -1135,7 +1136,8 @@ struct TableInternal {
     std::string_view read_row;
     std::optional<std::string> latest_version;
     if (!latest) {
-      RETURN_IF_FAIL(TakeInto(page_ref->Read(txn, pos.slot), &read_row));
+      RETURN_IF_FAIL(
+          TakeInto(page_ref->Read(txn, pos.slot, resolve_head), &read_row));
     } else {
       std::optional<std::string_view> physical;
       if (page_ref->body.row_page.IsSlotOccupied(pos.slot)) {
@@ -2354,12 +2356,15 @@ Status Table::AcquireReadableRowPage(Transaction& txn, RowPosition pos,
   return Status::kSuccess;
 }
 
-StatusOr<Row> Table::Read(Transaction& txn, RowPosition pos) const {
-  return TableInternal::ReadRow(*this, txn, pos, /*latest=*/false);
+StatusOr<Row> Table::Read(Transaction& txn, RowPosition pos,
+                          bool resolve_head) const {
+  return TableInternal::ReadRow(*this, txn, pos, /*latest=*/false,
+                                resolve_head);
 }
 
 StatusOr<Row> Table::ReadLatest(Transaction& txn, RowPosition pos) const {
-  return TableInternal::ReadRow(*this, txn, pos, /*latest=*/true);
+  return TableInternal::ReadRow(*this, txn, pos, /*latest=*/true,
+                                /*resolve_head=*/true);
 }
 
 StatusOr<std::optional<RowPosition>> Table::FindLatestUniqueConflict(

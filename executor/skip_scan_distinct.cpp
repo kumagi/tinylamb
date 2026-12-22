@@ -158,12 +158,13 @@ Status SkipScanDistinct::ResolveCurrentRow() {
         ds != Status::kSuccess) {
       return IgnoreNotExists(ds);
     }
-    const StatusOr<std::string_view> visible =
-        txn_.ReadVersion(current_pos_, std::string_view(stub_image));
+    const StatusOr<std::string_view> visible = txn_.ReadVersion(
+        current_pos_, std::string_view(stub_image), /*resolve_head=*/false);
     return visible.HasValue() ? decode(visible.Value())
                               : IgnoreNotExists(visible.GetStatus());
   }
-  StatusOr<std::string_view> row = ref->Read(txn_, current_pos_.slot);
+  StatusOr<std::string_view> row =
+      ref->Read(txn_, current_pos_.slot, /*resolve_head=*/false);
   return row.HasValue() ? decode(row.Value())
                         : IgnoreNotExists(row.GetStatus());
 }
