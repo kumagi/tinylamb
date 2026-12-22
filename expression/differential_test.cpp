@@ -47,6 +47,7 @@
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/tile_view.hpp"
 #include "gtest/gtest.h"
 #include "type/column_name.hpp"
 #include "type/date.hpp"
@@ -489,6 +490,12 @@ void CheckPredicateConsumers(const Expression& expr, const Schema& schema,
   left.SetSelection(reversed);
   reversed.push_back(0);
   right.SetSelection(reversed);
+  TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView left_tile, right_tile;
+  ASSERT_EQ(TileViewFromDataChunk(left, tile_arena, &left_tile),
+            Status::kSuccess);
+  ASSERT_EQ(TileViewFromDataChunk(right, tile_arena, &right_tile),
+            Status::kSuccess);
 
   for (size_t i = 0; i < rows.size(); ++i) {
     SCOPED_TRACE(DescribeRow(schema, rows[i]));
@@ -509,7 +516,7 @@ void CheckPredicateConsumers(const Expression& expr, const Schema& schema,
     const auto r = i + 1 == rows.size() ? rows.size() : i;
     check(eval.Match(rows[i]));
     check(eval.Match(left.RowAt(l), right.RowAt(r)));
-    check(eval.Match(left, l, right, r));
+    check(eval.Match(left_tile, l, right_tile, r));
   }
 }
 
@@ -555,10 +562,15 @@ void CheckScalarStage(const Expression& expr, const Schema& schema,
       bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
       ASSERT_TRUE(bound.kernel);
     }
-    auto evaluate = [&]() {
+    auto evaluate = [&]() -> StatusOr<ColumnVector> {
       if (!use_batch) {
         bool attempted = false;
-        auto result = bound.Evaluate(input, schema, &attempted);
+        TileArena ta(nullptr, TileArenaBilling::kExternallyAccounted);
+        TileView tv;
+        if (const Status s = TileViewFromDataChunk(input, ta, &tv); !s.ok()) {
+          return s;
+        }
+        auto result = bound.Evaluate(tv, schema, &attempted);
         EXPECT_EQ(attempted, jit);
         return result;
       }
@@ -622,9 +634,12 @@ TEST(DifferentialTest, BoundShiftsMatchAstWithSelectionAndCheckedReplay) {
         bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
       const std::array<uint32_t, 7> selected{6, 2, 3, 0, 4, 5, 2};
       input.SetSelection(selected);
+      TileArena ta(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView tv;
+      ASSERT_EQ(TileViewFromDataChunk(input, ta, &tv), Status::kSuccess);
       bool attempted = false;
 
-      auto result = bound.Evaluate(input, schema, &attempted);
+      auto result = bound.Evaluate(tv, schema, &attempted);
 
       ASSERT_TRUE(result.HasValue());
       EXPECT_EQ(attempted, compile && JitInt64Kernels::Available());
@@ -639,7 +654,8 @@ TEST(DifferentialTest, BoundShiftsMatchAstWithSelectionAndCheckedReplay) {
           EXPECT_EQ(value, expected.Value());
       }
       input.SetSelection(std::array<uint32_t, 3>{0, 1, 3});
-      auto error = bound.Evaluate(input, schema, &attempted);
+      ASSERT_EQ(TileViewFromDataChunk(input, ta, &tv), Status::kSuccess);
+      auto error = bound.Evaluate(tv, schema, &attempted);
       auto expected = expr->TryEvaluate(rows[1], schema);
       ASSERT_EQ(expected.GetStatus(), Status::kInvalidArgument);
       EXPECT_EQ(error.GetStatus(), expected.GetStatus());
