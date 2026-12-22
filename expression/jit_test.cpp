@@ -12705,6 +12705,202 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   EXPECT_EQ(rs.Count(1, 1), 4);
 }
 
+TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
+  if (!JitInt64Kernels::Available()) {
+    const jit_detail::ScopedJitSlabCapForTest cap(0);
+    EXPECT_EQ(jit_detail::GetJitSlabStatsForTest().capacity_bytes, 0U);
+    return;
+  }
+  using enum LambScalar::Kind;
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  (void)cache.Reclaim(SIZE_MAX);
+
+  // Warm the singleton engine before recording baseline, then clear cache.
+  const JitGroupAggSpec ga1[] = {{.kind = JitStageAggKind::kCountStar}};
+  const JitGroupAggSpec ga2[] = {{.kind = JitStageAggKind::kCountStar},
+                                 {.kind = JitStageAggKind::kCountStar}};
+  const JitGroupAggSpec ga3[] = {{.kind = JitStageAggKind::kCountStar},
+                                 {.kind = JitStageAggKind::kCountStar},
+                                 {.kind = JitStageAggKind::kCountStar}};
+  ASSERT_TRUE(JitGroupAggKernel::Compile(ga1).has_value());
+  (void)cache.Reclaim(SIZE_MAX);
+
+  const auto s0 = jit_detail::GetJitSlabStatsForTest();
+  ASSERT_NE(s0.base, 0U);
+  ASSERT_GT(s0.page_size, 0U);
+  EXPECT_EQ(s0.page_size & (s0.page_size - 1U), 0U);
+  EXPECT_GT(s0.capacity_bytes, 0U);
+  EXPECT_LE(s0.capacity_bytes, (size_t{2} << 30) - (size_t{64} << 20));
+  ASSERT_EQ(s0.committed_bytes, 0U);
+  ASSERT_EQ(s0.live_span_count, 0U);
+  ASSERT_EQ(s0.free_span_count, 1U);
+  const size_t baseline_used = budget.ColumnarUsed();
+
+#ifdef __linux__
+  auto scan_slab_maps = [&](bool* saw_rx, bool* saw_wx, bool* saw_non_none) {
+    *saw_rx = false;
+    *saw_wx = false;
+    *saw_non_none = false;
+    const uintptr_t slab_lo = s0.base;
+    const uintptr_t slab_hi = s0.base + s0.capacity_bytes;
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+      const size_t dash = line.find('-');
+      const size_t sp = line.find(' ', dash == std::string::npos ? 0 : dash);
+      if (dash == std::string::npos || sp == std::string::npos ||
+          sp + 4 > line.size()) {
+        continue;
+      }
+      const auto lo = static_cast<uintptr_t>(
+          std::stoull(line.substr(0, dash), nullptr, 16));
+      const auto hi = static_cast<uintptr_t>(
+          std::stoull(line.substr(dash + 1, sp - dash - 1), nullptr, 16));
+      if (hi <= slab_lo || lo >= slab_hi) continue;
+      const std::string_view perms(line.data() + sp + 1, 3);
+      if (perms[1] == 'w' && perms[2] == 'x') *saw_wx = true;
+      if (perms == "r-x") *saw_rx = true;
+      if (perms != "---") *saw_non_none = true;
+    }
+  };
+#endif
+
+  // 1. Exact page-level kColumnar billing, strict W^X, and hole coalescing.
+  {
+    auto k1 = JitGroupAggKernel::Compile(ga1);
+    auto k2 = JitGroupAggKernel::Compile(ga2);
+    auto k3 = JitGroupAggKernel::Compile(ga3);
+    ASSERT_TRUE(k1 && k2 && k3);
+    const auto s3 = jit_detail::GetJitSlabStatsForTest();
+    EXPECT_GT(s3.committed_bytes, 0U);
+    EXPECT_EQ(s3.committed_bytes % s0.page_size, 0U);
+    EXPECT_EQ(s3.live_span_count, 3U);
+    EXPECT_EQ(s3.free_span_count, 1U);
+    EXPECT_EQ(budget.ColumnarUsed() - baseline_used, s3.committed_bytes);
+    EXPECT_EQ(cache.TotalCachedBytes(), s3.committed_bytes);
+
+#ifdef __linux__
+    bool saw_rx = false, saw_wx = false, saw_non_none = false;
+    scan_slab_maps(&saw_rx, &saw_wx, &saw_non_none);
+    EXPECT_TRUE(saw_rx);
+    EXPECT_FALSE(saw_wx);
+#endif
+
+    // Evict cache entries while keeping k1/k2/k3 pinned by local handles.
+    (void)cache.Reclaim(SIZE_MAX);
+    EXPECT_EQ(jit_detail::GetJitSlabStatsForTest().live_span_count, 3U);
+
+    // Freeing the middle span creates an interior hole.
+    k2.reset();
+    const auto s_hole = jit_detail::GetJitSlabStatsForTest();
+    EXPECT_EQ(s_hole.live_span_count, 2U);
+    EXPECT_EQ(s_hole.free_span_count, 2U);
+    EXPECT_EQ(budget.ColumnarUsed() - baseline_used, s_hole.committed_bytes);
+
+    // Freeing k1 and k3 coalesces all spans back into a single free span.
+    k1.reset();
+    k3.reset();
+  }
+  const auto s_after = jit_detail::GetJitSlabStatsForTest();
+  EXPECT_EQ(s_after.committed_bytes, 0U);
+  EXPECT_EQ(s_after.live_span_count, 0U);
+  EXPECT_EQ(s_after.free_span_count, 1U);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_used);
+#ifdef __linux__
+  {
+    bool saw_rx = false, saw_wx = false, saw_non_none = false;
+    scan_slab_maps(&saw_rx, &saw_wx, &saw_non_none);
+    EXPECT_FALSE(saw_wx);
+    EXPECT_FALSE(saw_non_none);
+  }
+#endif
+
+  // 2. Graceful exhaustion when pinned, and reclaim-and-retry when unpinned.
+  const LambScalar p_a(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {11111});
+  const LambScalar p_b(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {22222});
+  size_t one_stage_bytes = 0;
+  {
+    auto ka = JitInt64Kernels::CompileStage(p_a);
+    ASSERT_TRUE(ka.has_value());
+    const auto sa = jit_detail::GetJitSlabStatsForTest();
+    one_stage_bytes = sa.committed_bytes;
+    ASSERT_GT(one_stage_bytes, 0U);
+    const size_t used_with_a = budget.ColumnarUsed();
+    {
+      const jit_detail::ScopedJitSlabCapForTest cap(one_stage_bytes);
+      EXPECT_FALSE(JitInt64Kernels::CompileStage(p_b).has_value());
+      EXPECT_GT(jit_detail::GetJitSlabStatsForTest().exhaustion_count,
+                sa.exhaustion_count);
+      EXPECT_EQ(jit_detail::GetJitSlabStatsForTest().committed_bytes,
+                one_stage_bytes);
+      EXPECT_EQ(budget.ColumnarUsed(), used_with_a);
+      EXPECT_TRUE(JitInt64Kernels::LookupStage(p_a).has_value());
+    }
+    const int64_t x = 7;
+    int64_t y = 0;
+    uint64_t nf = 1;
+    const LambScalar::Input in{&x, nullptr};
+    ASSERT_EQ(ka->RunStage(&in, nullptr, nullptr, 1, &y, &nf), 1U);
+    EXPECT_EQ(y, 11118);
+  }
+  // p_a is now unpinned (cache-only); compiling equal-sized p_b under the same
+  // slab cap reclaims p_a outside link_mu_ and succeeds on retry.
+  {
+    const jit_detail::ScopedJitSlabCapForTest cap(one_stage_bytes);
+    auto kb = JitInt64Kernels::CompileStage(p_b);
+    ASSERT_TRUE(kb.has_value());
+    EXPECT_FALSE(JitInt64Kernels::LookupStage(p_a).has_value());
+    const int64_t x = 7;
+    int64_t y = 0;
+    uint64_t nf = 1;
+    const LambScalar::Input in{&x, nullptr};
+    ASSERT_EQ(kb->RunStage(&in, nullptr, nullptr, 1, &y, &nf), 1U);
+    EXPECT_EQ(y, 22229);
+  }
+  {
+    const jit_detail::ScopedJitSlabCapForTest cap(0);
+    EXPECT_FALSE(JitInt64Kernels::CompileStage(p_a).has_value());
+  }
+  EXPECT_TRUE(JitInt64Kernels::CompileStage(p_a).has_value());
+
+  // 3. CodeModel::Small + Reloc::PIC_: no .ltext in emitted .o, and external
+  // absoluteSymbols runtime helper (TinylambCompareText) links via GOT/PLT.
+  {
+    IrDumpCapture dump;
+    const LambScalar like_prog{
+        {{kInput, 0, 0, {}, ValueType::kVarChar},
+         {kInput, 1, 0, {}, ValueType::kVarChar},
+         {kBinary, 0, 1, BinaryOperation::kLike, ValueType::kInt64}}};
+    auto kl = JitInt64Kernels::CompileStage(like_prog);
+    ASSERT_TRUE(kl.has_value());
+    const auto objs = dump.ReadMatching("tinylamb_scalar_stage-", ".o");
+    ASSERT_EQ(objs.size(), 1U);
+    EXPECT_NE(objs[0].find(".text"), std::string::npos);
+    EXPECT_EQ(objs[0].find(".ltext"), std::string::npos);
+
+    const StringSlice texts[] = {StringSlice::MakeInline("hello"),
+                                 StringSlice::MakeInline("world")};
+    const StringSlice pats[] = {StringSlice::MakeInline("h%o"),
+                                StringSlice::MakeInline("h%o")};
+    const LambScalar::Input ins[] = {{texts, nullptr}, {pats, nullptr}};
+    int64_t out[2]{-1, -1};
+    uint64_t nf = ~0ULL;
+    ASSERT_EQ(kl->RunStage(ins, nullptr, nullptr, 2, out, &nf), 2U);
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(out[1], 0);
+    EXPECT_EQ(nf, 0ULL);
+  }
+
+  (void)cache.Reclaim(SIZE_MAX);
+  EXPECT_EQ(jit_detail::GetJitSlabStatsForTest().committed_bytes, 0U);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline_used);
+}
+
 TEST(JitTest, SimdMulOverflowOutlinedTailSpecialDivAndNonInterleavedSingleAgg) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
