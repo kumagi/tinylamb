@@ -518,37 +518,83 @@ TEST(CascadesTest, SelfJoinEliminationRejectsNullableUniqueKey) {
 }
 
 TEST(CascadesTest, UniqueSemiToInnerRewrite) {
-  Memo memo;
-  (void)memo.Build({"t1", "t2"});
-  memo.SetTableSchemas(
-      {{"t2", Schema("t2", {Column("id", ValueType::kInt64,
-                                   Constraint(Constraint::kPrimaryKey))})}});
-  const GroupId left = memo.EnsureGroup({"t1"});
-  const GroupId right = memo.EnsureGroup({"t2"});
-  const GroupId semi_group =
-      memo.EnsureDerivedGroup({"t1", "t2"}, "semi_unique");
-  memo.AddExpression(
-      semi_group,
-      LogicalExpression{
-          .operation = LogicalOperator::kSemiJoin,
-          .children = {left, right},
-          .predicate = BinaryExpressionExp(
-              ColumnValueExp(ColumnName("t1", "id")), BinaryOperation::kEquals,
-              ColumnValueExp(ColumnName("t2", "id")))});
+  {
+    Memo memo;
+    (void)memo.Build({"t1", "t2"});
+    memo.SetTableSchemas(
+        {{"t1", Schema("t1", {Column("id", ValueType::kInt64),
+                              Column("v", ValueType::kVarChar)})},
+         {"t2", Schema("t2", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey)),
+                              Column("extra", ValueType::kInt64)})}});
+    const GroupId left = memo.EnsureGroup({"t1"});
+    const GroupId right = memo.EnsureGroup({"t2"});
+    const GroupId semi_group =
+        memo.EnsureDerivedGroup({"t1", "t2"}, "semi_unique");
+    memo.AddExpression(
+        semi_group,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {left, right},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("t1", "id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("t2", "id")))});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(semi_group);
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(semi_group);
 
-  const auto& exprs = search.GetMemo().Get(semi_group).expressions;
-  bool found_inner = false;
-  for (const auto& expr : exprs) {
-    if (expr.operation == LogicalOperator::kJoin && expr.children.size() == 2 &&
-        expr.children[0] == left && expr.children[1] == right) {
-      found_inner = true;
-      break;
+    const Memo& out = search.GetMemo();
+    bool found_raw_inner = false;
+    bool found_projected_inner = false;
+    for (const auto& expr : out.Get(semi_group).expressions) {
+      if (expr.operation == LogicalOperator::kJoin) {
+        found_raw_inner = true;
+      }
+      if (expr.operation == LogicalOperator::kProjection &&
+          expr.children.size() == 1 && expr.target_list.size() == 2 &&
+          expr.output_schema.ColumnCount() == 2) {
+        const auto& child_exprs = out.Get(expr.children[0]).expressions;
+        for (const auto& ce : child_exprs) {
+          if (ce.operation == LogicalOperator::kJoin &&
+              ce.children.size() == 2 && ce.children[0] == left &&
+              ce.children[1] == right) {
+            found_projected_inner = true;
+          }
+        }
+      }
+    }
+    EXPECT_FALSE(found_raw_inner);
+    EXPECT_TRUE(found_projected_inner);
+  }
+
+  // Unknown left schema declines cleanly instead of emitting L+R columns.
+  {
+    Memo memo;
+    (void)memo.Build({"t1", "t2"});
+    memo.SetTableSchemas(
+        {{"t2", Schema("t2", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId left = memo.EnsureGroup({"t1"});
+    const GroupId right = memo.EnsureGroup({"t2"});
+    const GroupId semi_group =
+        memo.EnsureDerivedGroup({"t1", "t2"}, "semi_unique_unknown_l");
+    memo.AddExpression(
+        semi_group,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {left, right},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("t1", "id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("t2", "id")))});
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(semi_group);
+
+    for (const auto& expr : search.GetMemo().Get(semi_group).expressions) {
+      EXPECT_NE(expr.operation, LogicalOperator::kJoin);
+      EXPECT_NE(expr.operation, LogicalOperator::kProjection);
     }
   }
-  EXPECT_TRUE(found_inner);
 }
 
 TEST(CascadesTest, OuterToAntiJoinRewrite) {

@@ -4041,14 +4041,55 @@ const RuleSet& RuleSet::Default() {
             return;
           }
           const GroupId l = b.at("left"), r = b.at("right");
-          const auto& lr = m.Get(l).relations;
-          const auto& rr = m.Get(r).relations;
-          if (rr.size() == 1 && UnionRels(lr, rr) == m.Get(g).relations &&
-              SingleUniqueKeyEquality(m, *e.predicate, lr.empty() ? "" : lr[0],
-                                      rr[0], rr[0])) {
-            m.AddExpression(g, MakeBin(LO::kJoin, l, r, e.predicate,
-                                       e.target_list, e.output_schema));
+          const StrVec lr = m.Get(l).relations;
+          const StrVec rr = m.Get(r).relations;
+          const StrVec grels = m.Get(g).relations;
+          // Note: SingleUniqueKeyEquality currently requires a single
+          // same-column-name equality against lr[0].
+          if (rr.size() != 1 || UnionRels(lr, rr) != grels ||
+              !SingleUniqueKeyEquality(m, *e.predicate, lr.empty() ? "" : lr[0],
+                                       rr[0], rr[0])) {
+            return;
           }
+          Schema ls = ResolveGroupSchema(m, l);
+          if (ls.ColumnCount() == 0 && e.output_schema.ColumnCount() > 0) {
+            ls = e.output_schema;
+            if (lr.size() == 1) {
+              std::vector<Column> qcols;
+              qcols.reserve(ls.ColumnCount());
+              for (size_t i = 0; i < ls.ColumnCount(); ++i) {
+                Column col = ls.GetColumn(i);
+                if (col.Name().schema.empty()) {
+                  col.Name() = Col(lr[0], col.Name().name);
+                }
+                qcols.push_back(std::move(col));
+              }
+              ls = Schema("", std::move(qcols));
+            }
+          }
+          if (ls.ColumnCount() == 0) {
+            return;
+          }
+          std::vector<NE> proj_tl;
+          proj_tl.reserve(ls.ColumnCount());
+          for (size_t i = 0; i < ls.ColumnCount(); ++i) {
+            const Col& cn = ls.GetColumn(i).Name();
+            if (cn.schema.empty()) {
+              return;
+            }
+            proj_tl.emplace_back(cn);
+          }
+          const Bld bld{m, g};
+          const GroupId jg = bld.Derive(
+              grels,
+              "unique_semi_inner:" + GroupIdsTag({l, r}) +
+                  PredicateTag(e.predicate),
+              MakeBin(LO::kJoin, l, r, e.predicate, {}, Schema{}), {l, r},
+              /*inherit=*/true);
+          if (jg == kInvalidGroup) {
+            return;
+          }
+          bld.Emit(MakeProj(jg, std::move(proj_tl), std::move(ls)));
         });
     add("right_to_left_outer_join", OuterJoin(Any("left"), Any("right")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {

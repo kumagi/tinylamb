@@ -1902,4 +1902,28 @@ TEST_F(CascadesRulesCoverageTest,
   EXPECT_EQ(rows.back()[0], Value(int64_t{20}));
 }
 
+TEST_F(CascadesRulesCoverageTest, UniqueSemiToInnerPreservesLeftOnlySchema) {
+  (void)Run("CREATE TABLE usi_l (id INT64, v INT64)");
+  (void)Run("CREATE TABLE usi_r (id INT64 PRIMARY KEY, extra INT64)");
+  (void)Run("INSERT INTO usi_l VALUES (1, 10), (2, 20), (1, 11), (3, 30)");
+  (void)Run("INSERT INTO usi_r VALUES (1, 100), (3, 300)");
+  (void)Run("ANALYZE usi_l");
+  (void)Run("ANALYZE usi_r");
+
+  const std::string sql =
+      "SELECT t1.* FROM usi_l t1 WHERE EXISTS ("
+      "SELECT 1 FROM usi_r t2 WHERE t1.id = t2.id) ORDER BY t1.id, t1.v";
+  const std::string plan = Explain(sql);
+  const std::vector<Row> rows = Run(sql);
+
+  EXPECT_NE(plan.find("unique_semi_to_inner"), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 3U);
+  for (const Row& r : rows) {
+    ASSERT_EQ(r.values_.size(), 2U);
+  }
+  EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{10})}));
+  EXPECT_EQ(rows[1], Row({Value(int64_t{1}), Value(int64_t{11})}));
+  EXPECT_EQ(rows[2], Row({Value(int64_t{3}), Value(int64_t{30})}));
+}
+
 }  // namespace tinylamb
