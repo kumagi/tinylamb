@@ -4636,15 +4636,22 @@ TEST(CascadesTest, CanonicalGroupCardinalityPinnedAndEnforcerClearsLimitHint) {
         m.Build({"a", "b", "c"}, {{eq_ab, {"a", "b"}}, {eq_bc, {"b", "c"}}});
     const GroupId ga = m.EnsureGroup({"a"});
     const GroupId gbc = m.EnsureGroup({"b", "c"});
+    const auto eq_ab_alt = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "v")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "v")));
+    const auto eq_bc_alt = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("b", "v")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("c", "v")));
     const GroupId g = m.EnsureDerivedGroup({"a", "b", "c"}, "mix");
     ASSERT_TRUE(m.AddExpression(
         g, LogicalExpression{.operation = LogicalOperator::kSelection,
                              .children = {root},
                              .predicate = ConstantValueExp(Value(true))}));
-    ASSERT_TRUE(m.AddExpression(g, m.NewJoin(ga, gbc)));
+    ASSERT_TRUE(m.AddExpression(g, m.NewJoin(ga, gbc, eq_ab_alt)));
     const GroupId gab = m.EnsureGroup({"a", "b"});
     const GroupId gc = m.EnsureGroup({"c"});
-    ASSERT_TRUE(m.AddExpression(g, m.NewJoin(gab, gc)));
+    ASSERT_TRUE(m.AddExpression(g, m.NewJoin(gab, gc, eq_bc_alt)));
+    ASSERT_NE(m.FindGroup(g), m.FindGroup(root));
     const Plan stub = std::make_shared<ValuesPlan>(
         Schema("v", {Column("k", ValueType::kInt64)}), std::vector<Row>{});
     RuleSet empty_rules;

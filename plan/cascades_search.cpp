@@ -3265,11 +3265,15 @@ void SearchEngine::Explore(GroupId root) {
   std::deque<GroupId> queue;
   std::unordered_set<GroupId> queued, visited;
   const std::function<void(GroupId)> enqueue = [&](GroupId g) {
-    if (g != kInvalidGroup && queued.insert(g).second) {
-      queue.push_back(g);
+    if (g == kInvalidGroup) {
+      return;
+    }
+    const GroupId cg = memo_.FindGroup(g);
+    if (queued.insert(cg).second) {
+      queue.push_back(cg);
     }
   };
-  std::vector<std::pair<GroupId, bool>> seed{{root, false}};
+  std::vector<std::pair<GroupId, bool>> seed{{memo_.FindGroup(root), false}};
   while (!seed.empty()) {
     const auto [g, expanded] = seed.back();
     seed.pop_back();
@@ -3301,7 +3305,7 @@ void SearchEngine::Explore(GroupId root) {
   while (!queue.empty() && pops < kMaxExploreSteps && !budget_exhausted_ &&
          !explore_limit_reached_) {
     if ((pops & 63U) == 0) {
-      if (SearchCanceledOrExpired(deadline_ns, nullptr)) {
+      if (SearchCanceledOrExpired(deadline_ns, active_txn_)) {
         explore_limit_reached_ = true;
         break;
       }
@@ -3311,6 +3315,9 @@ void SearchEngine::Explore(GroupId root) {
         explore_limit_reached_ = true;
         break;
       }
+    } else if (active_txn_ != nullptr && active_txn_->txn_.IsCanceled()) {
+      explore_limit_reached_ = true;
+      break;
     }
     ++pops;
     const GroupId raw_g = queue.front();
@@ -3340,8 +3347,9 @@ void SearchEngine::Explore(GroupId root) {
       if (cinv != inv) {
         next_expression_.erase(inv);
         dirty_children_.erase(inv);
+      } else {
+        next_expression_[cinv] = 0;
       }
-      next_expression_[cinv] = 0;
     }
     for (GroupId t : memo_.DrainTouchedGroups()) {
       const GroupId ct = memo_.FindGroup(t);
@@ -3429,10 +3437,18 @@ void SearchEngine::ExploreGroup(GroupId g,
         explore_limit_reached_ = true;
         return false;
       }
+      if ((steps_ & 63U) == 0 &&
+          SearchCanceledOrExpired(ThreadStatementDeadlineNs(), active_txn_)) {
+        explore_limit_reached_ = true;
+        return false;
+      }
       ++steps_;
       if (rule_stats_) {
         ++rule_attempt_counts_[rule.Name()];
       }
+      const GroupId g_before = g;
+      const size_t rev_before = memo_.Revision();
+      const uint64_t merge_before = memo_.Get(g).merge_epoch;
       const size_t e_before = memo_.Get(g).expressions.size();
       const auto t0 = rule_stats_ ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
@@ -3442,25 +3458,45 @@ void SearchEngine::ExploreGroup(GroupId g,
               applied_rules_.insert(rule.Name());
             }
           });
+      if (ok && rule_stats_) {
+        rule_attempt_nanos_[rule.Name()] += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count());
+      }
+      // If congruence closure merged `g` away or rewrote/compacted `g`'s
+      // expression list, `ei` and `e_before` are stale; return so Explore's
+      // DrainInvalidatedGroups / DrainTouchedGroups re-explores the survivor.
+      if (memo_.FindGroup(g_before) != g_before ||
+          (memo_.Revision() != rev_before &&
+           (ei >= memo_.Get(g).expressions.size() ||
+            !memo_.Get(g).expressions[ei].StructurallyEquals(e)))) {
+        return false;
+      }
       if (ok) {
         memo_.MarkRuleApplied(g, ei, ri);
         // Pellenkoft RS-B2: suppress immediate inverse re-derivation on newly
-        // added commutativity / associativity expressions.
-        const size_t e_after = memo_.Get(g).expressions.size();
-        for (size_t ne = e_before; ne < e_after; ++ne) {
-          if (comm_idx && ri == *comm_idx) {
-            memo_.MarkRuleApplied(g, ne, *comm_idx);
-          } else if (assoc_l_idx && assoc_r_idx && ri == *assoc_l_idx) {
-            memo_.MarkRuleApplied(g, ne, *assoc_r_idx);
-          } else if (assoc_l_idx && assoc_r_idx && ri == *assoc_r_idx) {
-            memo_.MarkRuleApplied(g, ne, *assoc_l_idx);
+        // added commutativity / associativity expressions. Skip if `g` absorbed
+        // a congruence merge during `rule.Apply`, since `[e_before, e_after)`
+        // may contain unrelated kJoin expressions moved from the dropped group.
+        if (memo_.Get(g).merge_epoch == merge_before) {
+          const size_t e_after = memo_.Get(g).expressions.size();
+          for (size_t ne = e_before; ne < e_after; ++ne) {
+            const LE& ne_expr = memo_.Get(g).expressions[ne];
+            if (ne_expr.operation != LO::kJoin) {
+              continue;
+            }
+            if (comm_idx && ri == *comm_idx && ne_expr.children.size() == 2 &&
+                e.children.size() == 2 &&
+                ne_expr.children[0] == e.children[1] &&
+                ne_expr.children[1] == e.children[0]) {
+              memo_.MarkRuleApplied(g, ne, *comm_idx);
+            } else if (assoc_l_idx && assoc_r_idx && ri == *assoc_l_idx) {
+              memo_.MarkRuleApplied(g, ne, *assoc_r_idx);
+            } else if (assoc_l_idx && assoc_r_idx && ri == *assoc_r_idx) {
+              memo_.MarkRuleApplied(g, ne, *assoc_l_idx);
+            }
           }
-        }
-        if (rule_stats_) {
-          rule_attempt_nanos_[rule.Name()] += static_cast<uint64_t>(
-              std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::steady_clock::now() - t0)
-                  .count());
         }
       }
     }
@@ -3583,6 +3619,9 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
     }
   }
   for (GroupId gid = 0; gid < memo_.GroupCount(); ++gid) {
+    if (memo_.IsMergedAway(gid)) {
+      continue;
+    }
     for (const LE& expr : memo_.Get(gid).expressions) {
       if (expr.operation == LO::kJoin || expr.operation == LO::kCrossJoin) {
         ++join_ops;
@@ -3631,7 +3670,21 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
   const bool prof =
       ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
   const auto t0 = std::chrono::steady_clock::now();
-  Explore(root);
+  {
+    struct ActiveTxnGuard {
+      TransactionContext*& slot;
+      TransactionContext* prev;
+      ~ActiveTxnGuard() { slot = prev; }
+    } txn_guard{active_txn_, active_txn_};
+    active_txn_ = context.transaction;
+    Explore(root);
+  }
+  if (context.transaction != nullptr &&
+      context.transaction->txn_.IsCanceled()) {
+    explore_limit_reached_ = true;
+    optimize_limit_reached_ = true;
+    return std::nullopt;
+  }
   if (BudgetExhausted()) {
     LOG(WARN) << "Cascades search step budget exhausted ("
               << EffectiveStepBudget()
@@ -3647,7 +3700,7 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
   }
   const double exp_ms = MsSince(t0);
   const auto t1 = std::chrono::steady_clock::now();
-  auto res = OptimizeGroup(root, properties, impl, context);
+  auto res = OptimizeGroup(memo_.FindGroup(root), properties, impl, context);
   if (OptimizeLimitReached()) {
     LOG(WARN) << "Cascades optimization step limit reached; returning best "
                  "plan from the explored subset";

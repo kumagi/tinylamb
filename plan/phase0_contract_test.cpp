@@ -721,12 +721,17 @@ TEST(CascadesNonConvergenceTest, SearchStepBudgetStopsUniqueExpansion) {
             current.children.empty()) {
           return;
         }
+        const size_t seq = target_memo.GroupCount();
+        const Expression child_pred = BinaryExpressionExp(
+            ColumnValueExp(ColumnName("t", "id")),
+            BinaryOperation::kGreaterThan,
+            ConstantValueExp(Value(static_cast<int64_t>(seq))));
         const cascades::GroupId child = target_memo.EnsureDerivedGroup(
-            {"t"}, "growth_child_" + std::to_string(target_memo.GroupCount()));
+            {"t"}, "growth_child_" + std::to_string(seq));
         target_memo.AddExpression(
             child, LogicalExpression{.operation = LogicalOperator::kSelection,
                                      .children = {base},
-                                     .predicate = predicate});
+                                     .predicate = child_pred});
         target_memo.AddExpression(
             group, LogicalExpression{.operation = LogicalOperator::kSelection,
                                      .children = {child},

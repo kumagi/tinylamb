@@ -1693,16 +1693,21 @@ Expr CanonicalizeConjuncts(const Expr& pred) {
   return CombineConjuncts(dedup);
 }
 void InheritBranchLocal(Memo& m, GroupId derived, GroupId source) {
-  if (m.Get(source).branch_local) {
+  if (m.Get(source).branch_local && !m.Get(derived).tag.empty()) {
     m.Get(derived).branch_local = true;
   }
 }
 bool AttachDerivedScanFilter(Memo& m, GroupId derived, GroupId input,
                              const Expr& predicate) {
-  if (derived == kInvalidGroup || input == kInvalidGroup || derived == input ||
-      derived >= m.GroupCount() || input >= m.GroupCount() || !predicate ||
-      m.Get(derived).relations.size() != 1 || m.Get(input).sample_barrier ||
-      m.Get(derived).sample_barrier || !HasOp(m, input, LO::kScan)) {
+  if (derived == kInvalidGroup || input == kInvalidGroup ||
+      derived >= m.GroupCount() || input >= m.GroupCount() || !predicate) {
+    return false;
+  }
+  derived = m.FindGroup(derived);
+  input = m.FindGroup(input);
+  if (derived == input || m.Get(derived).relations.size() != 1 ||
+      m.Get(input).sample_barrier || m.Get(derived).sample_barrier ||
+      !HasOp(m, input, LO::kScan)) {
     return false;
   }
   const auto has_query = [](auto&& self, const Expr& n) -> bool {
@@ -2338,8 +2343,10 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
     bool changed = false;
     if (g.relations.size() == 1) {
       if (const Expr ref = ScanFilterFor(g); !SameExpr(g.filter, ref)) {
+        EraseGroupCongruence(g.id);
         g.filter = ref;
         ++g.filter_version;
+        InsertGroupCongruence(g.id);
         changed = true;
       }
     } else if (g.relations.size() > 1) {
@@ -2352,11 +2359,18 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
         const Expr ref =
             JoinConditionFor(Get(e.children[0]), Get(e.children[1]));
         if (!SameExpr(e.predicate.value_or(Expr{}), ref)) {
-          EraseGroupExpr(g.id, ei, expr_hashes_[g.id][ei]);
+          const uint64_t old_h = expr_hashes_[g.id][ei];
+          EraseGroupExpr(g.id, ei, old_h);
+          congruence_table_.Erase(CongruenceHash(g, old_h),
+                                  ExprLoc{.group = g.id, .index = ei});
           e.predicate = ref ? OptExpr(ref) : std::nullopt;
           const uint64_t nh = e.StructuralHash();
           expr_hashes_[g.id][ei] = nh;
           InsertGroupExpr(g.id, ei, nh);
+          if (IsCongruenceEligible(g, e)) {
+            congruence_table_.Insert(CongruenceHash(g, nh),
+                                     ExprLoc{.group = g.id, .index = ei});
+          }
           changed = true;
         }
       }
@@ -2446,14 +2460,17 @@ bool Memo::MergeScanFilter(GroupId group, const Expr& pred) {
   const Expr next = CanonicalizeConjuncts(
       tgt.filter ? BinaryExpressionExp(tgt.filter, BO::kAnd, pred) : pred);
   if (!SameExpr(tgt.filter, next)) {
+    const GroupId gid = tgt.id;
+    EraseGroupCongruence(gid);
     tgt.filter = next;
     ++tgt.filter_version;
+    InsertGroupCongruence(gid);
     tgt.logical_properties_expression_count.reset();
     tgt.logical_properties_stale = true;
     ++revision_;
-    touched_groups_.push_back(group);
-    InvalidateLogicalPropertyDependents(group);
-    DeriveLogicalProperties(group);
+    touched_groups_.push_back(gid);
+    InvalidateLogicalPropertyDependents(gid);
+    DeriveLogicalProperties(gid);
   }
   return true;
 }
@@ -2709,41 +2726,90 @@ void Memo::EraseGroupExpr(GroupId group, size_t index, uint64_t expr_hash) {
   expr_table_.Erase(GroupExprHash(group, expr_hash),
                     ExprLoc{.group = group, .index = index});
 }
+bool Memo::IsCongruenceEligible(const Group& group, const LE& expr) {
+  if (group.sample_barrier || group.branch_local) {
+    return false;
+  }
+  // kScan is excluded until Group::filter moves into ScanOp::filter because
+  // callers may invoke MergeScanFilter after AddExpression(g, kScan).
+  if (OneOf(expr.operation, LO::kScan, LO::kSample, LO::kDerivedPlan) ||
+      expr.relational_statement != nullptr) {
+    return false;
+  }
+  const auto unsafe_expr = [](const Expr& x) {
+    return x && (ContainsVolatileCall(x) || ExpressionContainsQuery(x));
+  };
+  if (unsafe_expr(group.filter) ||
+      (HasPred(expr) && unsafe_expr(*expr.predicate)) ||
+      unsafe_expr(expr.sample_size) ||
+      (expr.sample_seed && unsafe_expr(*expr.sample_seed)) ||
+      rg::any_of(expr.target_list,
+                 [&](const NE& t) { return unsafe_expr(t.expression); }) ||
+      rg::any_of(expr.partition_by, unsafe_expr) ||
+      rg::any_of(expr.grouping_sets, unsafe_expr)) {
+    return false;
+  }
+  return true;
+}
 uint64_t Memo::CongruenceHash(const Group& group, uint64_t expr_hash) {
   StructHasher sh;
-  sh.Str(group.tag);
   sh.U64(group.relations.size());
   for (const std::string& r : group.relations) {
     sh.Str(r);
   }
   sh.E(group.filter);
-  sh.Bool(group.sample_barrier);
-  sh.Bool(group.branch_local);
-  sh.Bool(group.preserves_base_cardinality);
   sh.U64(expr_hash);
   return sh.Finish();
 }
-GroupId Memo::FindCongruentIn(const ExprLocBucket& bucket, const Group& group,
-                              uint64_t expr_hash, const LE& expr,
-                              uint64_t ck) const {
-  const auto hit = bucket.FindIf(ck, [&](ExprLoc loc) {
+GroupId Memo::FindCongruentGroup(const Group& group, uint64_t expr_hash,
+                                 const LE& expr, uint64_t ck) const {
+  const auto hit = congruence_table_.FindIf(ck, [&](ExprLoc loc) {
     if (loc.group >= groups_.size() || loc.group == group.id ||
         IsMergedAway(loc.group)) {
       return false;
     }
     const Group& og = groups_[loc.group];
-    if (loc.index >= og.expressions.size() ||
+    if (og.sample_barrier || og.branch_local ||
+        loc.index >= og.expressions.size() ||
         expr_hashes_[loc.group][loc.index] != expr_hash) {
       return false;
     }
-    return og.sample_barrier == group.sample_barrier &&
-           og.branch_local == group.branch_local &&
-           og.preserves_base_cardinality == group.preserves_base_cardinality &&
-           og.tag == group.tag && og.relations == group.relations &&
+    return og.relations == group.relations &&
            SameExpr(og.filter, group.filter) &&
            og.expressions[loc.index].StructurallyEquals(expr);
   });
   return hit ? hit->group : kInvalidGroup;
+}
+void Memo::EraseGroupCongruence(GroupId group) {
+  if (group >= groups_.size() || group >= expr_hashes_.size()) {
+    return;
+  }
+  const Group& grp = groups_[group];
+  for (size_t i = 0; i < grp.expressions.size(); ++i) {
+    congruence_table_.Erase(CongruenceHash(grp, expr_hashes_[group][i]),
+                            ExprLoc{.group = group, .index = i});
+  }
+}
+void Memo::InsertGroupCongruence(GroupId group) {
+  if (group >= groups_.size() || group >= expr_hashes_.size()) {
+    return;
+  }
+  const Group& grp = groups_[group];
+  for (size_t i = 0; i < grp.expressions.size(); ++i) {
+    if (IsCongruenceEligible(grp, grp.expressions[i])) {
+      congruence_table_.Insert(CongruenceHash(grp, expr_hashes_[group][i]),
+                               ExprLoc{.group = group, .index = i});
+    }
+  }
+}
+std::pair<GroupId, GroupId> Memo::OrderMergePair(GroupId a,
+                                                 GroupId b) const noexcept {
+  const bool a_untagged = groups_[a].tag.empty();
+  const bool b_untagged = groups_[b].tag.empty();
+  if (a_untagged != b_untagged) {
+    return a_untagged ? std::pair{a, b} : std::pair{b, a};
+  }
+  return a <= b ? std::pair{a, b} : std::pair{b, a};
 }
 void Memo::RecordUse(GroupId parent, const std::vector<GroupId>& children) {
   for (GroupId c : children) {
@@ -2760,8 +2826,7 @@ void Memo::RecordUse(GroupId parent, const std::vector<GroupId>& children) {
   }
 }
 void Memo::RewriteGroupExpressionsForMerge(
-    GroupId raw_parent, ExprLocBucket* congruence,
-    std::vector<std::pair<GroupId, GroupId>>* pending) {
+    GroupId raw_parent, std::vector<std::pair<GroupId, GroupId>>* pending) {
   const GroupId p = FindGroupCompress(raw_parent);
   if (p >= groups_.size()) {
     return;
@@ -2773,8 +2838,8 @@ void Memo::RewriteGroupExpressionsForMerge(
   old_hashes.swap(expr_hashes_[p]);
   for (size_t i = 0; i < old_exprs.size(); ++i) {
     EraseGroupExpr(p, i, old_hashes[i]);
-    congruence->Erase(CongruenceHash(pg, old_hashes[i]),
-                      ExprLoc{.group = p, .index = i});
+    congruence_table_.Erase(CongruenceHash(pg, old_hashes[i]),
+                            ExprLoc{.group = p, .index = i});
   }
   bool changed = false;
   for (size_t i = 0; i < old_exprs.size(); ++i) {
@@ -2812,15 +2877,18 @@ void Memo::RewriteGroupExpressionsForMerge(
     pg.expressions.PushBack(std::move(e));
     expr_hashes_[p].push_back(h);
     InsertGroupExpr(p, new_idx, h);
-    const uint64_t ck = CongruenceHash(pg, h);
-    const GroupId other =
-        FindCongruentIn(*congruence, pg, h, pg.expressions[new_idx], ck);
-    if (other != kInvalidGroup && other != p) {
-      pending->emplace_back(other, p);
+    if (IsCongruenceEligible(pg, pg.expressions[new_idx])) {
+      const uint64_t ck = CongruenceHash(pg, h);
+      const GroupId other =
+          FindCongruentGroup(pg, h, pg.expressions[new_idx], ck);
+      if (other != kInvalidGroup && other != p) {
+        pending->push_back(OrderMergePair(other, p));
+      }
+      congruence_table_.Insert(ck, ExprLoc{.group = p, .index = new_idx});
     }
-    congruence->Insert(ck, ExprLoc{.group = p, .index = new_idx});
   }
   if (changed) {
+    ++pg.merge_epoch;
     pg.logical_properties_expression_count.reset();
     pg.logical_properties_stale = true;
     ++revision_;
@@ -2838,17 +2906,8 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
   if (first_keep == FindGroupCompress(raw_drop)) {
     return first_keep;
   }
-  ExprLocBucket congruence;
-  for (const Group& g : groups_) {
-    if (IsMergedAway(g.id)) {
-      continue;
-    }
-    for (size_t i = 0; i < g.expressions.size(); ++i) {
-      congruence.Insert(CongruenceHash(g, expr_hashes_[g.id][i]),
-                        ExprLoc{.group = g.id, .index = i});
-    }
-  }
   std::vector<std::pair<GroupId, GroupId>> pending{{raw_keep, raw_drop}};
+  bool first_pair = true;
   while (!pending.empty()) {
     auto [rk, rd] = pending.back();
     pending.pop_back();
@@ -2857,17 +2916,31 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
     if (keep == drop || keep >= groups_.size() || drop >= groups_.size()) {
       continue;
     }
+    if (!first_pair) {
+      const auto [nk, nd] = OrderMergePair(keep, drop);
+      keep = nk;
+      drop = nd;
+    }
+    first_pair = false;
     EnsureGroupSlot(keep);
     EnsureGroupSlot(drop);
     group_parent_[drop] = keep;
+    bool je_changed = false;
+    if (drop < join_enumerated_.size() && join_enumerated_[drop] != 0) {
+      if (join_enumerated_.size() <= keep) {
+        join_enumerated_.resize(keep + 1, 0);
+      }
+      if (join_enumerated_[keep] == 0) {
+        join_enumerated_[keep] = 1;
+        je_changed = true;
+      }
+    }
     Group& kg = groups_[keep];
     Group& dg = groups_[drop];
     // Erase `kg`'s old congruence keys before updating flags/filter
     // so no stale context keys survive in the congruence table.
     const bool new_sample = kg.sample_barrier || dg.sample_barrier;
     const bool new_branch = kg.branch_local || dg.branch_local;
-    const bool new_preserves =
-        kg.preserves_base_cardinality && dg.preserves_base_cardinality;
     Expr merged_filter = kg.filter;
     bool filter_changed = false;
     if (dg.filter) {
@@ -2879,30 +2952,35 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
         filter_changed = true;
       }
     }
-    const bool ctx_changed =
-        (new_sample != kg.sample_barrier) || (new_branch != kg.branch_local) ||
-        (new_preserves != kg.preserves_base_cardinality) || filter_changed;
+    const bool new_preserves =
+        !new_sample && !new_branch &&
+        ((kg.preserves_base_cardinality && !filter_changed) ||
+         (dg.preserves_base_cardinality && SameExpr(merged_filter, dg.filter)));
+    const bool preserves_changed =
+        new_preserves != kg.preserves_base_cardinality;
+    kg.preserves_base_cardinality = new_preserves;
+    const bool ctx_changed = (new_sample != kg.sample_barrier) ||
+                             (new_branch != kg.branch_local) || filter_changed;
     if (ctx_changed) {
-      for (size_t i = 0; i < kg.expressions.size(); ++i) {
-        congruence.Erase(CongruenceHash(kg, expr_hashes_[keep][i]),
-                         ExprLoc{.group = keep, .index = i});
-      }
+      EraseGroupCongruence(keep);
       kg.sample_barrier = new_sample;
       kg.branch_local = new_branch;
-      kg.preserves_base_cardinality = new_preserves;
       if (filter_changed) {
         kg.filter = std::move(merged_filter);
         ++kg.filter_version;
       }
       for (size_t i = 0; i < kg.expressions.size(); ++i) {
+        if (!IsCongruenceEligible(kg, kg.expressions[i])) {
+          continue;
+        }
         const uint64_t h = expr_hashes_[keep][i];
         const uint64_t new_ck = CongruenceHash(kg, h);
         const GroupId other =
-            FindCongruentIn(congruence, kg, h, kg.expressions[i], new_ck);
+            FindCongruentGroup(kg, h, kg.expressions[i], new_ck);
         if (other != kInvalidGroup && other != keep) {
-          pending.emplace_back(other, keep);
+          pending.push_back(OrderMergePair(other, keep));
         }
-        congruence.Insert(new_ck, ExprLoc{.group = keep, .index = i});
+        congruence_table_.Insert(new_ck, ExprLoc{.group = keep, .index = i});
       }
     }
     // Move drop's expressions into keep, canonicalizing children and removing
@@ -2913,9 +2991,10 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
     moved_hashes.swap(expr_hashes_[drop]);
     for (size_t i = 0; i < moved.size(); ++i) {
       EraseGroupExpr(drop, i, moved_hashes[i]);
-      congruence.Erase(CongruenceHash(dg, moved_hashes[i]),
-                       ExprLoc{.group = drop, .index = i});
+      congruence_table_.Erase(CongruenceHash(dg, moved_hashes[i]),
+                              ExprLoc{.group = drop, .index = i});
     }
+    bool added_to_keep = false;
     for (size_t i = 0; i < moved.size(); ++i) {
       LE& oe = moved[i];
       bool self_loop = false;
@@ -2948,15 +3027,22 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       kg.expressions.PushBack(std::move(oe));
       expr_hashes_[keep].push_back(h);
       InsertGroupExpr(keep, new_idx, h);
-      const uint64_t ck = CongruenceHash(kg, h);
-      const GroupId other =
-          FindCongruentIn(congruence, kg, h, kg.expressions[new_idx], ck);
-      if (other != kInvalidGroup && other != keep) {
-        pending.emplace_back(other, keep);
+      added_to_keep = true;
+      if (IsCongruenceEligible(kg, kg.expressions[new_idx])) {
+        const uint64_t ck = CongruenceHash(kg, h);
+        const GroupId other =
+            FindCongruentGroup(kg, h, kg.expressions[new_idx], ck);
+        if (other != kInvalidGroup && other != keep) {
+          pending.push_back(OrderMergePair(other, keep));
+        }
+        congruence_table_.Insert(ck, ExprLoc{.group = keep, .index = new_idx});
       }
-      congruence.Insert(ck, ExprLoc{.group = keep, .index = new_idx});
+    }
+    if (added_to_keep) {
+      ++kg.merge_epoch;
     }
     // Transfer logical property dependents and clear self-reference.
+    const bool had_deps = !dg.logical_property_dependents.empty();
     for (GroupId dep : dg.logical_property_dependents) {
       const GroupId cd = FindGroupCompress(dep);
       if (cd != keep && !Has(kg.logical_property_dependents, cd)) {
@@ -2973,16 +3059,21 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       if (cp != keep && !Has(use_list_[keep], cp)) {
         use_list_[keep].push_back(cp);
       }
-      RewriteGroupExpressionsForMerge(cp, &congruence, &pending);
+      RewriteGroupExpressionsForMerge(cp, &pending);
     }
-    kg.logical_properties_expression_count.reset();
-    kg.logical_properties_stale = true;
-    ++revision_;
-    touched_groups_.push_back(keep);
     invalidated_groups_.push_back(drop);
-    invalidated_groups_.push_back(keep);
-    InvalidateLogicalPropertyDependents(keep);
-    DeriveLogicalProperties(keep);
+    // Avoid re-touching/invalidating `keep` when an empty, unreferenced fresh
+    // derived group simply aliases onto `keep` via TryAddExpression.
+    if (ctx_changed || added_to_keep || !parents.empty() || had_deps ||
+        preserves_changed || je_changed) {
+      kg.logical_properties_expression_count.reset();
+      kg.logical_properties_stale = true;
+      ++revision_;
+      touched_groups_.push_back(keep);
+      invalidated_groups_.push_back(keep);
+      InvalidateLogicalPropertyDependents(keep);
+      DeriveLogicalProperties(keep);
+    }
   }
   return FindGroupCompress(first_keep);
 }
@@ -3348,6 +3439,17 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
   if (HasGroupExpr(group, expr_hash, expr)) {
     return false;
   }
+  const bool cong_eligible = IsCongruenceEligible(tgt, expr);
+  const uint64_t cong_hash =
+      cong_eligible ? CongruenceHash(tgt, expr_hash) : 0ULL;
+  if (cong_eligible) {
+    const GroupId other = FindCongruentGroup(tgt, expr_hash, expr, cong_hash);
+    if (other != kInvalidGroup && other != group) {
+      const auto [keep, drop] = OrderMergePair(other, group);
+      (void)MergeGroups(keep, drop);
+      return true;
+    }
+  }
   if (tgt.expressions.size() >= expression_cap_) {
     if (!degraded_) {
       LOG(WARN) << "Cascades memo group " << group
@@ -3372,6 +3474,10 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
   tgt.expressions.PushBack(std::move(expr));
   expr_hashes_[group].push_back(expr_hash);
   InsertGroupExpr(group, new_idx, expr_hash);
+  if (cong_eligible) {
+    congruence_table_.Insert(cong_hash,
+                             ExprLoc{.group = group, .index = new_idx});
+  }
   ++total_expressions_;
   ++revision_;
   touched_groups_.push_back(group);
@@ -4847,7 +4953,7 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
         }
         m.AddExpression(pg, MakeProj(cid, std::move(tl)));
       }
-      return pg;
+      return m.FindGroup(pg);
     };
     const GroupId pl = side(0, lr);
     const GroupId pr = side(1, rr);

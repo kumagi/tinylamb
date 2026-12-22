@@ -282,16 +282,20 @@ StatusOr<GId> ImportNode(
                          "ImportLogicalTreeIntoMemo: relation cap exceeded");
     }
   }
+  for (GId& k : kid_ids) {
+    k = memo.FindGroup(k);
+  }
   LE le = node.expr;
   le.children = kid_ids;
   const LO op = le.operation;
 
   const auto finish = [&](GId gid, bool is_base) -> GId {
-    *is_base_out = is_base;
+    const GId cgid = memo.FindGroup(gid);
+    *is_base_out = is_base || memo.Get(cgid).tag.empty();
     if (node_to_gid != nullptr) {
-      node_to_gid->emplace(&node, gid);
+      node_to_gid->emplace(&node, cgid);
     }
-    return gid;
+    return cgid;
   };
 
   if (reuse_base_groups && node.is_base_group && !node.branch_local &&
@@ -366,9 +370,10 @@ StatusOr<GId> ImportNode(
   }
   ASSIGN_OR_RETURN(bool, added, memo.TryAddExpression(dg, std::move(le)));
   (void)added;
+  const GId cdg = memo.FindGroup(dg);
   if (filter_needs_wrapper) {
-    const GId sg =
-        AllocFreshDerivedGroup(memo, node.relations, "rbo_scan_sel", {dg}, seq);
+    const GId sg = AllocFreshDerivedGroup(memo, node.relations, "rbo_scan_sel",
+                                          {cdg}, seq);
     if (sg == cascades::kInvalidGroup) {
       return StatusError(StatusCode::kRuntimeError,
                          "ImportLogicalTreeIntoMemo: failed to wrap filter");
@@ -376,12 +381,12 @@ StatusOr<GId> ImportNode(
     memo.Get(sg).branch_local = node.branch_local;
     memo.Get(sg).sample_barrier = node.sample_barrier;
     ASSIGN_OR_RETURN(bool, sadded,
-                     memo.TryAddExpression(sg, rd::MakeLE(LO::kSelection, {dg},
+                     memo.TryAddExpression(sg, rd::MakeLE(LO::kSelection, {cdg},
                                                           node.scan_filter)));
     (void)sadded;
     return finish(sg, false);
   }
-  return finish(dg, false);
+  return finish(cdg, false);
 }
 
 }  // namespace

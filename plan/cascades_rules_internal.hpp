@@ -305,14 +305,26 @@ struct RuleBuilder {
     const GroupId id = Has(e.children, kInvalidGroup)
                            ? kInvalidGroup
                            : m.EnsureDerivedGroup(rels, tag);
-    if (id == kInvalidGroup || id == g || Has(forbid, id)) {
+    const auto is_forbidden = [&](GroupId cand) {
+      if (cand == kInvalidGroup || cand == m.FindGroup(g)) {
+        return true;
+      }
+      for (GroupId f : forbid) {
+        if (f != kInvalidGroup && m.FindGroup(f) == cand) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (is_forbidden(id)) {
       return kInvalidGroup;
     }
     if (inherit) {
       InheritBranchLocal(m, id, g);
     }
     m.AddExpression(id, std::move(e));
-    return id;
+    const GroupId cid = m.FindGroup(id);
+    return is_forbidden(cid) ? kInvalidGroup : cid;
   }
   [[nodiscard]] GroupId DeriveSel(const std::vector<std::string>& rels,
                                   std::string_view pfx, GroupId c,

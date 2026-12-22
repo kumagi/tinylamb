@@ -240,6 +240,7 @@ struct Group {
   LogicalExpressionList expressions{};
   Expression filter{};
   uint64_t filter_version{0};
+  uint64_t merge_epoch{0};
   // Full arbitrary-width relation bitset (canonical, supports N > 63).
   plan_ir::RelBitSet rel_bits{};
   std::string tag{};
@@ -568,15 +569,21 @@ class Memo {
                                   const LogicalExpression& expr) const;
   void InsertGroupExpr(GroupId group, size_t index, uint64_t expr_hash);
   void EraseGroupExpr(GroupId group, size_t index, uint64_t expr_hash);
+  [[nodiscard]] static bool IsCongruenceEligible(const Group& group,
+                                                 const LogicalExpression& expr);
   [[nodiscard]] static uint64_t CongruenceHash(const Group& group,
                                                uint64_t expr_hash);
-  [[nodiscard]] GroupId FindCongruentIn(const ExprLocBucket& bucket,
-                                        const Group& group, uint64_t expr_hash,
-                                        const LogicalExpression& expr,
-                                        uint64_t ck) const;
+  [[nodiscard]] GroupId FindCongruentGroup(const Group& group,
+                                           uint64_t expr_hash,
+                                           const LogicalExpression& expr,
+                                           uint64_t ck) const;
+  void EraseGroupCongruence(GroupId group);
+  void InsertGroupCongruence(GroupId group);
+  [[nodiscard]] std::pair<GroupId, GroupId> OrderMergePair(
+      GroupId a, GroupId b) const noexcept;
   void RecordUse(GroupId parent, const std::vector<GroupId>& children);
   void RewriteGroupExpressionsForMerge(
-      GroupId raw_parent, ExprLocBucket* congruence,
+      GroupId raw_parent,
       std::vector<std::pair<GroupId, GroupId>>* pending_merges);
   plan_ir::TableOccId EnsureTableOccurrence(const std::string& rel);
   void RegisterKnownSchemaColumns();
@@ -591,6 +598,7 @@ class Memo {
   std::vector<std::vector<GroupId>> use_list_;
   std::vector<std::vector<uint64_t>> expr_hashes_;
   ExprLocBucket expr_table_;
+  ExprLocBucket congruence_table_;
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
   plan_ir::ColumnRegistry column_registry_;
@@ -1212,6 +1220,7 @@ class SearchEngine {
   bool branch_and_bound_active_{false};
   size_t pruned_branches_{0};
   size_t rule_failure_count_{0};
+  TransactionContext* active_txn_{nullptr};
 };
 
 void EmitJoinTreeForTest(
