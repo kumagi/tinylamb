@@ -100,6 +100,9 @@ struct CompiledInConstantSet {
   size_t hash_mask{0};
   std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>
       string_set;
+  // Precomputed flat view populated once when the set is constructed so JIT
+  // stages can read physical tiers without copying into a per-batch alloca.
+  CompiledInPhysicalView physical_view{};
 
   // A materialized subquery's grant follows the shared index. An empty
   // result declines indexing; the original values remain authoritative.

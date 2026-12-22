@@ -131,6 +131,7 @@ std::shared_ptr<const CompiledInConstantSet> CompileIntegerKeys(
       out->hash_occupied[idx] = 1;
     }
   }
+  out->ExportPhysicalView(&out->physical_view);
   return out;
 }
 
@@ -166,6 +167,7 @@ std::shared_ptr<const CompiledInConstantSet> CompileSet(
     const auto& val = *read(i);
     if (!val.IsNull()) out->string_set.emplace(val.value.varchar_value);
   }
+  out->ExportPhysicalView(&out->physical_view);
   return out;
 }
 

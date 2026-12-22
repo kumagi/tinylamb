@@ -900,7 +900,7 @@ struct IrUnit {
       llvm::StringRef name, llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args,
       llvm::MemoryEffects effects, llvm::ArrayRef<unsigned> readonly_args = {},
       llvm::ArrayRef<unsigned> nocapture_args = {},
-      bool no_sync_no_free = false) const {
+      bool no_sync_no_free = false, bool preserve_most = false) const {
     if (auto* existing = mod->getFunction(name)) {
       const auto merged = existing->getMemoryEffects() | effects;
       if (merged != existing->getMemoryEffects()) {
@@ -914,6 +914,13 @@ struct IrUnit {
     }
     auto* fn = CreateFn(ret, args, name, llvm::Function::ExternalLinkage, {},
                         readonly_args, {}, nocapture_args);
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
+    if (preserve_most) {
+      fn->setCallingConv(llvm::CallingConv::PreserveMost);
+    }
+#else
+    (void)preserve_most;
+#endif
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::WillReturn);
     if (no_sync_no_free) {

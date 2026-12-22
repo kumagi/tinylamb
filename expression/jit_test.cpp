@@ -4753,7 +4753,10 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
                                        << outer_pre;
     EXPECT_EQ(pre_stats.load_ptr_in_loops, 0U) << "stage.pre." << i;
     if (i == 4) {
-      EXPECT_EQ(pre.find("noinline"), std::string::npos) << "stage.pre." << i;
+      // Compact packed selection outlines its clamped edge loop to a single
+      // shared `internal noinline cold` helper (`_edge_cold`).
+      EXPECT_NE(pre.find("tinylamb_scalar_stage_edge_cold"), std::string::npos)
+          << "stage.pre." << i;
     }
 
     EXPECT_TRUE(ExtractIrFunction(opt, "tinylamb_scalar_stage_inner").empty())
@@ -4926,6 +4929,11 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
       const auto decl = ExtractIrDeclare(pre, sym);
       if (decl.empty()) continue;
       EXPECT_NE(decl.find(ret_substr), std::string::npos) << decl;
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
+      if (sym.starts_with("Tinylamb")) {
+        EXPECT_NE(decl.find("preserve_mostcc"), std::string::npos) << decl;
+      }
+#endif
       const auto attrs = ExtractAttrGroup(pre, decl);
       EXPECT_NE(attrs.find("nounwind"), std::string::npos)
           << sym << ": " << attrs;
@@ -4945,7 +4953,7 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
     return std::string{};
   };
 
-  check_decl("memcmp", "i32 @memcmp(", true);
+  check_decl("TinylambMemcmp", "i32 @TinylambMemcmp(", true);
   EXPECT_EQ(all_pre.find("@TinylambBindLike"), std::string::npos);
   EXPECT_EQ(all_pre.find("@TinylambBindIn"), std::string::npos);
   check_decl("TinylambProbeIn", "i64 @TinylambProbeIn(", true);
@@ -5084,20 +5092,26 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
     EXPECT_NE(ga_opt[i].find("!noalias"), std::string::npos) << "ga.ll." << i;
     const auto header = outer.substr(0, outer.find('\n'));
     const auto params = ExtractIrParams(header);
-    // gids, count, values, nulls, state_buf, mapping, offset, weights, flags.
-    ASSERT_EQ(params.size(), 9U) << header;
-    EXPECT_NE(params[4].find("noalias"), std::string::npos) << header;
-    EXPECT_NE(params[4].find("dereferenceable("), std::string::npos) << header;
-    EXPECT_EQ(params[4].find("writeonly"), std::string::npos) << header;
-    EXPECT_TRUE(HasNoCaptureAttr(params[4])) << header;
-    for (size_t p : {size_t{0}, size_t{2}, size_t{3}, size_t{5}, size_t{7}}) {
+    // gids, count, desc, state_buf (4 register args).
+    ASSERT_EQ(params.size(), 4U) << header;
+    EXPECT_NE(params[3].find("noalias"), std::string::npos) << header;
+    EXPECT_NE(params[3].find("dereferenceable("), std::string::npos) << header;
+    EXPECT_EQ(params[3].find("writeonly"), std::string::npos) << header;
+    EXPECT_TRUE(HasNoCaptureAttr(params[3])) << header;
+    for (size_t p : {size_t{0}, size_t{2}}) {
       EXPECT_NE(params[p].find("readonly"), std::string::npos) << params[p];
       EXPECT_EQ(params[p].find("noalias"), std::string::npos) << params[p];
       EXPECT_TRUE(HasNoCaptureAttr(params[p])) << params[p];
     }
     if (ga_pre[i].find("@TinylambExactAddBits(") != std::string::npos) {
       saw_exact_ga = true;
-      EXPECT_FALSE(ExtractIrDeclare(ga_pre[i], "TinylambExactAddBits").empty());
+      const auto exact_decl =
+          ExtractIrDeclare(ga_pre[i], "TinylambExactAddBits");
+      EXPECT_FALSE(exact_decl.empty());
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
+      EXPECT_NE(exact_decl.find("preserve_mostcc"), std::string::npos)
+          << exact_decl;
+#endif
       EXPECT_NE(ga_pre[i].find("twosum.check:"), std::string::npos);
     } else {
       saw_int_ga = true;
@@ -7469,7 +7483,8 @@ TEST(JitTest, U3VarCharDirectSliceCompareIrAvoidsCompareTextHelper) {
     saw_ord_pfx |= pre_files[i].find("slice.ord.pfx") != std::string::npos;
     saw_bswap |= pre_files[i].find("llvm.bswap.i32") != std::string::npos &&
                  pre_files[i].find("llvm.bswap.i64") != std::string::npos;
-    saw_memcmp |= pre_files[i].find("@memcmp(") != std::string::npos;
+    saw_memcmp |= pre_files[i].find("@TinylambMemcmp(") != std::string::npos ||
+                  pre_files[i].find("@memcmp(") != std::string::npos;
   }
   EXPECT_TRUE(saw_eq_head);
   EXPECT_TRUE(saw_ord_pfx);
@@ -9296,7 +9311,7 @@ TEST(JitTest, C1BitUnpackPeelAndNineByteBoundaries) {
       ExpectCommonIrInvariants(pres[0], "peel.pre");
       bool saw_body = false;
       for (const auto& blk : ParseIrBlocks(pres[0])) {
-        if (blk.label == "packed.body.b") {
+        if (blk.label == "packed.body.b" || blk.label == "packed.simd.b") {
           saw_body = true;
           EXPECT_EQ(blk.body.find("icmp ult"), std::string::npos)
               << "w=" << int(w) << "\n"
@@ -9304,7 +9319,9 @@ TEST(JitTest, C1BitUnpackPeelAndNineByteBoundaries) {
           EXPECT_EQ(blk.body.find("load i24"), std::string::npos);
           EXPECT_EQ(blk.body.find("load i40"), std::string::npos);
           EXPECT_EQ(blk.body.find("load i56"), std::string::npos);
-          EXPECT_NE(blk.body.find("load i64"), std::string::npos)
+          EXPECT_TRUE(blk.body.find("load i64") != std::string::npos ||
+                      blk.body.find("llvm.masked.gather.v") !=
+                          std::string::npos)
               << "w=" << int(w) << "\n"
               << blk.body;
         }
