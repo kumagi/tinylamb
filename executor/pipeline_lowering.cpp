@@ -482,12 +482,10 @@ SrcPtr MakeSingleRowSource(PipelineGraph* graph) {
 class OocSingletonReduceSink final : public PipelineSink {
  public:
   OocSingletonReduceSink(Schema input_schema, vector<Expression> group_keys,
-                         vector<Expression> agg_owners, Schema output_schema,
-                         string label)
+                         vector<Expression> agg_owners, string label)
       : input_schema_(std::move(input_schema)),
         group_keys_(std::move(group_keys)),
         agg_owners_(std::move(agg_owners)),
-        output_schema_(std::move(output_schema)),
         label_(std::move(label)) {}
 
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
@@ -603,7 +601,6 @@ class OocSingletonReduceSink final : public PipelineSink {
       cells.push_back(std::move(fin));
     }
     groups_emitted_ = 1;
-    (void)output_schema_;
     return make_shared<StreamingExecutorSource>(
         make_shared<ValuesExecutor>(vector<Row>{Row(std::move(cells))}),
         label_);
@@ -630,7 +627,6 @@ class OocSingletonReduceSink final : public PipelineSink {
   Schema input_schema_;
   vector<Expression> group_keys_;
   vector<Expression> agg_owners_;
-  Schema output_schema_;
   string label_;
   vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   vector<relational_detail::AggregateAccumulator> accs_;
@@ -2513,7 +2509,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       if (singleton_reduce) {
         auto sink = MakeState<OocSingletonReduceSink>(
             graph, out->schema, std::move(group_key_exprs),
-            std::move(agg_owners), raw_schema, ins.label);
+            std::move(agg_owners), ins.label);
         RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                    ins.label, raw_schema, false,
                                                    ins.Completion(id)));
@@ -2554,7 +2550,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     if (singleton_reduce) {
       auto sink = MakeState<OocSingletonReduceSink>(
           graph, out->schema, std::move(group_key_exprs), std::move(agg_owners),
-          agg_schema, ins.label);
+          ins.label);
       RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                  ins.label, agg_schema, false,
                                                  ins.Completion(id)));
@@ -3816,11 +3812,30 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
           cur = child;
           continue;
         }
-        if (node.op == HighOp::kReduce && node.ReduceSpec() &&
-            *cur_slot < node.ReduceSpec()->groups.size()) {
-          cur_slot = ResolveColumnExprOffset(
-              code[child].schema,
-              node.ReduceSpec()->groups[*cur_slot].expression);
+        if (node.op == HighOp::kReduce && node.ReduceSpec()) {
+          const auto& rspec = *node.ReduceSpec();
+          const size_t out_off = *cur_slot;
+          optional<size_t> matched_in_slot;
+          if (out_off < rspec.outputs.size()) {
+            const auto out_in = ResolveColumnExprOffset(
+                code[child].schema, rspec.outputs[out_off].expression);
+            if (out_in.has_value()) {
+              size_t matches = 0;
+              for (const auto& g : rspec.groups) {
+                if (ResolveColumnExprOffset(code[child].schema, g.expression) ==
+                    out_in) {
+                  ++matches;
+                }
+              }
+              if (matches == 1) {
+                matched_in_slot = out_in;
+              }
+            }
+          } else if (rspec.outputs.empty() && out_off < rspec.groups.size()) {
+            matched_in_slot = ResolveColumnExprOffset(
+                code[child].schema, rspec.groups[out_off].expression);
+          }
+          cur_slot = matched_in_slot;
           cur = child;
           continue;
         }
