@@ -6819,4 +6819,66 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(database_->TablePendingMutations("dfc_t"), 2U);
 }
 
+TEST_F(SqlEngineExtraTest, UnnestAndDmlSyncCeFeedbackStatsEpoch) {
+  engine_->CeFeedback().Clear();
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE uo_a (id INT64, k INT64, xs ARRAY<INT64>)");
+    RunSql(engine_.get(), &setup, "CREATE TABLE uo_b (id INT64, k INT64)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO uo_a VALUES (1, 1, [10, 20]), (2, 2, [30])");
+    RunSql(engine_.get(), &setup, "INSERT INTO uo_b VALUES (1, 1), (2, 2)");
+    RunSql(engine_.get(), &setup, "ANALYZE uo_a");
+    RunSql(engine_.get(), &setup, "ANALYZE uo_b");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    EXPECT_EQ(
+        RunSql(engine_.get(), &ro, "SELECT id FROM uo_a WHERE k = 1").size(),
+        1U);
+    EXPECT_EQ(
+        RunSql(engine_.get(), &ro, "SELECT id FROM uo_b WHERE k = 1").size(),
+        1U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_EQ(engine_->CeFeedback().Size(), 2U);
+
+  // External ANALYZE on uo_a is observed by ExecuteUnnestSelect.
+  {
+    SqlEngine other(*database_);
+    TransactionContext an = database_->BeginContext();
+    RunSql(&other, &an, "ANALYZE uo_a");
+    ASSERT_EQ(an.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    EXPECT_EQ(RunSql(engine_.get(), &ro,
+                     "SELECT uo_a.id, x FROM uo_a, UNNEST(uo_a.xs) AS x "
+                     "WHERE uo_a.k = 1")
+                  .size(),
+              2U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(engine_->CeFeedback().Size(), 1U);
+
+  // External ANALYZE on uo_b is observed by EXPLAIN DELETE (OptimizeDmlSource)
+  // without invalidating via DML execution.
+  {
+    SqlEngine other(*database_);
+    TransactionContext an = database_->BeginContext();
+    RunSql(&other, &an, "ANALYZE uo_b");
+    ASSERT_EQ(an.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    EXPECT_FALSE(
+        RunSql(engine_.get(), &ro, "EXPLAIN DELETE FROM uo_b WHERE k = 1")
+            .empty());
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+}
+
 }  // namespace tinylamb

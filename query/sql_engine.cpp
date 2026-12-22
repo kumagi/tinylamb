@@ -5975,6 +5975,21 @@ Status ValidateGroupedSelectColumns(
 
 }  // namespace
 
+OptimizerOptions SqlEngine::BuildOptimizerOptions() const {
+  OptimizerOptions opts = OptimizerOptions::Default();
+  opts.query_memory_budget_bytes =
+      QueryMemoryCoordinator::Global().MaxGrantFromEnv();
+  const size_t avail_dop =
+      ParallelWorkerCount(std::numeric_limits<size_t>::max());
+  // Pin 1 when constrained to single-threaded execution; otherwise keep 0 so
+  // EffectivePlannerDop scales parallelism by work size instead of forcing
+  // full avail_dop onto tiny inputs.
+  opts.effective_dop = (avail_dop == 1) ? size_t{1} : size_t{0};
+  opts.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+  opts.ce_feedback = ce_feedback_.get();
+  return opts;
+}
+
 StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     const SelStmt& select, TxnCtx& ctx, const LiftedCtes* lifted,
     const unordered_map<string, Plan>* derived_plans, Plan* derived_plan_out) {
@@ -6153,19 +6168,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   const vector<pair<string, uint64_t>> core_fill_stats_epochs =
       database_ != nullptr ? SnapshotTableStatsEpochs(*database_, core, ctx)
                            : vector<pair<string, uint64_t>>{};
-  OptimizerOptions core_opt_options = OptimizerOptions::Default();
-  core_opt_options.query_memory_budget_bytes =
-      QueryMemoryCoordinator::Global().MaxGrantFromEnv();
-  {
-    const size_t avail_dop =
-        ParallelWorkerCount(std::numeric_limits<size_t>::max());
-    // Pin 1 when constrained to single-threaded execution; otherwise keep 0 so
-    // EffectivePlannerDop scales parallelism by work size instead of forcing
-    // full avail_dop onto tiny inputs.
-    core_opt_options.effective_dop = (avail_dop == 1) ? size_t{1} : size_t{0};
-  }
-  core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
-  core_opt_options.ce_feedback = ce_feedback_.get();
+  OptimizerOptions core_opt_options = BuildOptimizerOptions();
   if (ce_feedback_ != nullptr && database_ != nullptr &&
       !ctx.HasUncommittedStatsUpdate()) {
     for (const auto& [tbl, ep] : core_fill_stats_epochs) {
@@ -6849,19 +6852,55 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
       return nullopt;
     }
     current_group = normalized.Value().root;
+    const OptimizerOptions opt_options = BuildOptimizerOptions();
     cas::RuleContext rc;
     rc.transaction = &ctx;
+    const size_t blocking_ops = std::max<size_t>(
+        1, (table_relations.size() > 1 ? table_relations.size() - 1 : 0) +
+               (!select.GroupBy().empty() ? 1U : 0U) +
+               (!select.OrderBy().empty() ? 1U : 0U) +
+               (select.Distinct() ? 1U : 0U));
+    rc.concurrent_blocking_ops = blocking_ops;
+    if (opt_options.operator_memory_budget_bytes > 0) {
+      rc.operator_memory_budget_bytes =
+          opt_options.operator_memory_budget_bytes;
+    } else if (opt_options.query_memory_budget_bytes > 0) {
+      const auto& pb = ProcessMemoryBudget::Global();
+      const size_t ov = pb.OpMemoryOverrideBytes();
+      const size_t split = std::max<size_t>(
+          size_t{256} << 10,
+          opt_options.query_memory_budget_bytes / blocking_ops);
+      if (pb.AlwaysSpillEnabled()) {
+        constexpr size_t kSpill = size_t{256} << 10;
+        rc.operator_memory_budget_bytes =
+            ov > 0 ? std::min({ov, kSpill, split}) : std::min(kSpill, split);
+      } else {
+        rc.operator_memory_budget_bytes = ov > 0 ? std::min(ov, split) : split;
+      }
+    } else {
+      rc.operator_memory_budget_bytes =
+          cas::DefaultPlannerOperatorMemoryBudgetBytes(blocking_ops);
+    }
+    rc.effective_dop = opt_options.effective_dop;
+    rc.ce_feedback = opt_options.ce_feedback;
+    const bool sync_fb = ce_feedback_ != nullptr && database_ != nullptr &&
+                         !ctx.HasUncommittedStatsUpdate();
     for (const string& rel : table_relations) {
       const auto it = table_aliases.find(rel);
       const string& phys = it == table_aliases.end() ? rel : it->second;
       if (auto t = ctx.GetTable(phys); t.HasValue()) {
+        if (sync_fb && t.Value() != nullptr) {
+          const string lower = AsciiToLower(t.Value()->GetSchema().Name());
+          (void)ce_feedback_->SyncTableStatsEpoch(
+              lower, database_->TableStatsEpoch(lower));
+        }
         rc.tables.emplace(rel, t.Value());
       }
       if (auto s = ctx.GetStats(phys); s.HasValue()) {
         rc.statistics.emplace(rel, s.Value());
       }
     }
-    cas::SearchEngine search(std::move(memo), cas::RuleSet::Default());
+    cas::SearchEngine search(std::move(memo), opt_options.relational_rules);
     optional<cas::BestPlan> best =
         search.Optimize(current_group, cas::PhysicalProperties{},
                         DefaultImplementationRules(), rc);
@@ -12452,16 +12491,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       database_ != nullptr ? SnapshotTableStatsEpochs(*database_, query, ctx)
                            : vector<pair<string, uint64_t>>{};
   // Clustered order is a revocable proof; never cache plans that rely on it.
-  OptimizerOptions opt_options = OptimizerOptions::Default();
-  opt_options.query_memory_budget_bytes =
-      QueryMemoryCoordinator::Global().MaxGrantFromEnv();
-  {
-    const size_t avail_dop =
-        ParallelWorkerCount(std::numeric_limits<size_t>::max());
-    opt_options.effective_dop = (avail_dop == 1) ? size_t{1} : size_t{0};
-  }
-  opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
-  opt_options.ce_feedback = ce_feedback_.get();
+  OptimizerOptions opt_options = BuildOptimizerOptions();
   if (ce_feedback_ != nullptr && database_ != nullptr &&
       !ctx.HasUncommittedStatsUpdate()) {
     for (const auto& [tbl, ep] : fill_stats_epochs) {

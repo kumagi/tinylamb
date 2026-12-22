@@ -42,6 +42,7 @@ class DropTableStatement;
 class DropViewStatement;
 struct ExplainRequest;
 struct OocSharedCteState;
+struct OptimizerOptions;
 class InsertStatement;
 class MergeStatement;
 class SelectStatement;
@@ -224,6 +225,7 @@ class SqlEngine {
                             std::string* ir_text = nullptr);
 
   // Implemented in query/sql_engine.cpp.
+  [[nodiscard]] OptimizerOptions BuildOptimizerOptions() const;
   StatusOr<Executor> ExecuteSelect(TransactionContext& ctx,
                                    std::unique_ptr<SelectStatement> select);
   StatusOr<Executor> ExecuteSelectImpl(TransactionContext& ctx,

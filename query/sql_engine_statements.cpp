@@ -24,6 +24,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/delete.hpp"
+#include "executor/detail/ce_feedback.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/query_memory.hpp"
@@ -448,6 +449,7 @@ vector<NE> AllColSelect(const Str& table, const Schema& schema,
 }
 StatusOr<Plan> OptimizeDmlSource(Txn& ctx, const Str& table, Expr where,
                                  vector<NE> select, bool wait, Str* err,
+                                 const OptimizerOptions& opt_options,
                                  bool require_pos = true) {
   QueryData q;
   q.from_ = {table};
@@ -462,7 +464,7 @@ StatusOr<Plan> OptimizeDmlSource(Txn& ctx, const Str& table, Expr where,
     }
     return st;
   }
-  return Optimizer::Optimize(q, ctx);
+  return Optimizer::Optimize(q, ctx, opt_options);
 }
 std::shared_ptr<CompiledPlan> MakeCompiledPlan(CompiledPlan::Kind kind,
                                                const Database* db,
@@ -1143,7 +1145,8 @@ bool ConsumeKeyword(SV* in, SV kw, bool allow_lparen = false) {
 
 ExecOr ExecuteNestedArrayUpdate(
     Txn& ctx, const UpdateStatement& update, Table* table,
-    const PipelineContext::SubqueryExecuteFn& subq_exec) {
+    const PipelineContext::SubqueryExecuteFn& subq_exec,
+    const OptimizerOptions& opt_options) {
   const Schema& schema = table->GetSchema();
   struct ResolvedItem {
     size_t offset;
@@ -1168,7 +1171,7 @@ ExecOr ExecuteNestedArrayUpdate(
       Plan, plan,
       OptimizeDmlSource(ctx, update.TableName(), update.WhereClause(),
                         AllColSelect(update.TableName(), schema, true), true,
-                        nullptr));
+                        nullptr, opt_options));
   ASSIGN_OR_RETURN(Executor, source,
                    PipelineLowering::LowerToExecutor(plan, ctx, {}));
   // Sibling nested UPDATEs read from `baseline` and reject double-edits.
@@ -1626,7 +1629,9 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
                       PipelineContext::SubqueryExecuteFn subquery,
                       bool cache_ok, const Str& fp, uint64_t epoch,
                       const vector<Value>& params, CompiledPlan::Kind kind,
-                      CompiledPlanPtr* cached, Str* err) {
+                      CompiledPlanPtr* cached, Str* err,
+                      const OptimizerOptions& opt_options,
+                      feedback::CeFeedbackCache* ce_feedback) {
   if (subquery) {
     // Keep correlated expressions in the same filter/map instructions as
     // SELECT. Only the scan locks rows. Projection retains their positions.
@@ -1679,7 +1684,9 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
     return rg::any_of(fill_stats_epochs,
                       [&](const auto& kv) { return kv.first == lower; });
   };
-  if (cache_ok && db != nullptr) {
+  const bool sync_fb = ce_feedback != nullptr && db != nullptr &&
+                       !ctx.HasUncommittedStatsUpdate();
+  if ((cache_ok || sync_fb) && db != nullptr) {
     record_stats_epoch(table ? SV(table->GetSchema().Name()) : SV(tname));
     record_stats_epoch(tname);
     if (where_has_subq) {
@@ -1697,14 +1704,22 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
           record_stats_epoch(st_name);
         }
       }
-      for (const auto& [k, v] : ctx.tables_) {
-        record_stats_epoch(v ? SV(v->GetSchema().Name()) : SV(k));
+      if (cache_ok) {
+        for (const auto& [k, v] : ctx.tables_) {
+          record_stats_epoch(v ? SV(v->GetSchema().Name()) : SV(k));
+        }
+      }
+    }
+    if (sync_fb) {
+      for (const auto& [tbl, ep] : fill_stats_epochs) {
+        (void)ce_feedback->SyncTableStatsEpoch(tbl, ep);
       }
     }
   }
-  ASSIGN_OR_RETURN(Plan, plan,
-                   OptimizeDmlSource(ctx, tname, std::move(where),
-                                     std::move(select), wait, err));
+  ASSIGN_OR_RETURN(
+      Plan, plan,
+      OptimizeDmlSource(ctx, tname, std::move(where), std::move(select), wait,
+                        err, opt_options));
   if (cache_ok && !plan->SearchIncomplete() && !plan->OrderIsMeasured() &&
       !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof()) {
     auto slots = fp.empty() ? vector<Expr>{} : InstallPlanSlots(plan, params);
@@ -3905,7 +3920,14 @@ ExecOr SqlEngine::ExecuteUpdate(
   ASSIGN_OR_RETURN(TablePtr, table, GetTableOrErr(ctx, tname, &last_error_));
   last_dml_table_ = tname;
   if (update.HasNestedDml()) {
-    return ExecuteNestedArrayUpdate(ctx, update, table.get(), inputs);
+    if (ce_feedback_ != nullptr && database_ != nullptr &&
+        !ctx.HasUncommittedStatsUpdate()) {
+      const Str lower = AsciiToLower(table->GetSchema().Name());
+      (void)ce_feedback_->SyncTableStatsEpoch(
+          lower, database_->TableStatsEpoch(lower));
+    }
+    return ExecuteNestedArrayUpdate(ctx, update, table.get(), inputs,
+                                    BuildOptimizerOptions());
   }
   const Schema& schema = table->GetSchema();
   const bool single = schema.ColumnCount() == 1;
@@ -4027,7 +4049,8 @@ ExecOr SqlEngine::ExecuteUpdate(
                          !CompliancePrimaryKeyMode(),
                      plan_cache_fingerprint_, fill_epoch,
                      plan_cache_parameters_, CompiledPlan::Kind::kUpdate,
-                     &cached, &last_error_));
+                     &cached, &last_error_, BuildOptimizerOptions(),
+                     ce_feedback_.get()));
   Executor exec = make_shared<Update>(ctx.txn_, table.get(), std::move(src),
                                       update.AssertRowsModified(), touches_pk,
                                       std::move(fks), std::move(refs));
@@ -4071,7 +4094,8 @@ ExecOr SqlEngine::ExecuteDelete(
           has_subq ? inputs : PipelineContext::SubqueryExecuteFn{},
           !has_subq && !remove.HasAssert() && !dml_fold_applied_,
           plan_cache_fingerprint_, fill_epoch, plan_cache_parameters_,
-          CompiledPlan::Kind::kDelete, &cached, &last_error_));
+          CompiledPlan::Kind::kDelete, &cached, &last_error_,
+          BuildOptimizerOptions(), ce_feedback_.get()));
   Executor exec =
       make_shared<DeleteExecutor>(ctx.txn_, *table, std::move(src),
                                   remove.AssertRowsModified(), std::move(refs));
@@ -4482,9 +4506,16 @@ Status SqlEngine::ExplainDmlPlanOnly(Txn& ctx, const Statement& statement,
       if (where && !alias.empty() && schema.ColumnCount() > 1) {
         where = BindAliasQual(where, alias, false);
       }
-      if (auto plan = OptimizeDmlSource(ctx, tname, std::move(where),
-                                        AllColSelect(tname, schema), true,
-                                        nullptr, true)) {
+      if (ce_feedback_ != nullptr && database_ != nullptr &&
+          !ctx.HasUncommittedStatsUpdate()) {
+        const Str lower =
+            AsciiToLower(schema.Name().empty() ? SV(tname) : SV(schema.Name()));
+        (void)ce_feedback_->SyncTableStatsEpoch(
+            lower, database_->TableStatsEpoch(lower));
+      }
+      if (auto plan = OptimizeDmlSource(
+              ctx, tname, std::move(where), AllColSelect(tname, schema), true,
+              nullptr, BuildOptimizerOptions(), true)) {
         oss << "\n";
         plan.Value()->Explain(oss, 2);
       } else {
