@@ -169,6 +169,11 @@ class JitInt64Kernels {
   [[nodiscard]] static std::optional<JitInt64Kernels> CompileFusedSumDouble(
       const LambScalar& expr, const LambScalar* filter = nullptr,
       const StageProgram* stage = nullptr);
+  // Non-compiling, non-blocking cache-hit lookup for CompileFusedSumDouble
+  // (R4b). Refreshes LRU on hit; never starts or waits on LLVM compilation.
+  [[nodiscard]] static std::optional<JitInt64Kernels> LookupFusedSumDouble(
+      const LambScalar& expr, const LambScalar* filter = nullptr,
+      const StageProgram* stage = nullptr);
   [[nodiscard]] uint64_t RunFusedSumDouble(
       const LambScalar::Input* inputs, const int64_t* literals, uint64_t count,
       ExactF64Sum* dst, const LambScalar::Input* filter_inputs = nullptr,
@@ -180,10 +185,15 @@ class JitInt64Kernels {
   ~JitInt64Kernels();
 
   [[nodiscard]] double CompileMilliseconds() const;
+  // True when this handle was satisfied from the JIT cache (including via
+  // `Lookup*` or waiting on another thread's in-flight singleflight compile);
+  // false only for the caller that actually compiled the underlying module.
+  [[nodiscard]] bool WasCacheHit() const noexcept { return cache_hit_; }
 
  private:
-  explicit JitInt64Kernels(std::shared_ptr<Impl> impl);
+  explicit JitInt64Kernels(std::shared_ptr<Impl> impl, bool cache_hit = false);
   std::shared_ptr<Impl> impl_;
+  bool cache_hit_{false};
 };
 
 class JitProbe {
@@ -226,6 +236,10 @@ class JitGroupAggKernel {
 
   [[nodiscard]] static std::optional<JitGroupAggKernel> Compile(
       std::span<const JitGroupAggSpec> specs);
+  // Non-compiling, non-blocking cache-hit lookup (R4b). Refreshes LRU on hit;
+  // never starts or waits on LLVM compilation.
+  [[nodiscard]] static std::optional<JitGroupAggKernel> Lookup(
+      std::span<const JitGroupAggSpec> specs);
 
   // Processes rows `[0, count)`. When `gids == nullptr`, all rows belong to
   // group 0 (single-group / ng == 0): `gids` is never dereferenced, and when
@@ -259,10 +273,16 @@ class JitGroupAggKernel {
   [[nodiscard]] size_t RecordBytes() const noexcept;
   [[nodiscard]] size_t AggCount() const noexcept;
   [[nodiscard]] double CompileMilliseconds() const noexcept;
+  // True when this handle was satisfied from the JIT cache (including via
+  // `Lookup` or waiting on another thread's in-flight singleflight compile);
+  // false only for the caller that actually compiled the underlying module.
+  [[nodiscard]] bool WasCacheHit() const noexcept { return cache_hit_; }
 
  private:
-  explicit JitGroupAggKernel(std::shared_ptr<Impl> impl);
+  explicit JitGroupAggKernel(std::shared_ptr<Impl> impl,
+                             bool cache_hit = false);
   std::shared_ptr<Impl> impl_;
+  bool cache_hit_{false};
 };
 
 }  // namespace tinylamb

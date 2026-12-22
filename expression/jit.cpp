@@ -2477,8 +2477,8 @@ bool CheckGroupAggDisjoint(const AggStateLayout& layout,
 }
 }  // namespace
 struct JitInt64Kernels::Impl {
-  static OptK Wrap(shared_ptr<Impl> p) {
-    return p ? OptK(JitInt64Kernels(std::move(p))) : std::nullopt;
+  static OptK Wrap(shared_ptr<Impl> p, bool cache_hit) {
+    return p ? OptK(JitInt64Kernels(std::move(p), cache_hit)) : std::nullopt;
   }
 #ifdef TINYLAMB_HAS_LLVM
   shared_ptr<const jit_detail::CompiledModuleHandle> jit;
@@ -2654,8 +2654,8 @@ class CodegenBuilder {
 };
 }  // namespace
 #endif
-JitInt64Kernels::JitInt64Kernels(shared_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
+JitInt64Kernels::JitInt64Kernels(shared_ptr<Impl> impl, bool cache_hit)
+    : impl_(std::move(impl)), cache_hit_(cache_hit) {}
 JitInt64Kernels::JitInt64Kernels(JitInt64Kernels&&) noexcept = default;
 JitInt64Kernels& JitInt64Kernels::operator=(JitInt64Kernels&&) noexcept =
     default;
@@ -2848,19 +2848,32 @@ bool CanEmitSimdProgram(const LambScalar& program) noexcept {
   }
   return filter != nullptr || !programs.empty();
 }
+bool ValidFusedSumDoubleArgs(const LambScalar& expr, const LambScalar* filter) {
+  if (!expr.outputs.empty() || !expr.Valid() ||
+      expr.code.back().type != ValueType::kDouble || !CanEmitSimdProgram(expr))
+    return false;
+  if (filter && (!filter->outputs.empty() || !filter->Valid() ||
+                 !filter->IsPredicate() || !CanEmitSimdProgram(*filter)))
+    return false;
+  return true;
+}
 }  // namespace
 OptK JitInt64Kernels::CompileFusedSumDouble(const LambScalar& expr,
                                             const LambScalar* filter,
                                             const StageProgram* stage) {
-  if (!expr.outputs.empty() || !expr.Valid() ||
-      expr.code.back().type != ValueType::kDouble || !CanEmitSimdProgram(expr))
-    return std::nullopt;
-  if (filter && (!filter->outputs.empty() || !filter->Valid() ||
-                 !filter->IsPredicate() || !CanEmitSimdProgram(*filter)))
-    return std::nullopt;
+  if (!ValidFusedSumDoubleArgs(expr, filter)) return std::nullopt;
   const LambScalar* programs[] = {&expr};
   return Impl::Compile(programs, filter, {}, {}, {}, {},
                        /*compile_on_miss=*/true, stage,
+                       /*fused_sum_double=*/true);
+}
+OptK JitInt64Kernels::LookupFusedSumDouble(const LambScalar& expr,
+                                           const LambScalar* filter,
+                                           const StageProgram* stage) {
+  if (!ValidFusedSumDoubleArgs(expr, filter)) return std::nullopt;
+  const LambScalar* programs[] = {&expr};
+  return Impl::Compile(programs, filter, {}, {}, {}, {},
+                       /*compile_on_miss=*/false, stage,
                        /*fused_sum_double=*/true);
 }
 #ifndef TINYLAMB_HAS_LLVM
@@ -3137,8 +3150,11 @@ OptK JitInt64Kernels::Impl::Compile(
   }
   // Packed predicates do not receive the stage arena.
   if (needs_arena && !layouts.empty()) return std::nullopt;
-  if (!compile_on_miss) return Impl::Wrap(Int64KernelsCache().Lookup(key));
-  return Impl::Wrap(Int64KernelsCache().GetOrCompile(
+  if (!compile_on_miss) {
+    return Impl::Wrap(Int64KernelsCache().Lookup(key), /*cache_hit=*/true);
+  }
+  bool cache_hit = false;
+  auto compiled = Int64KernelsCache().GetOrCompile(
       key,
       [&]() -> KernelImplPtr {
         InitializeLlvm();
@@ -3208,7 +3224,9 @@ OptK JitInt64Kernels::Impl::Compile(
       },
       [](const KernelImplPtr& p) {
         return p->jit->ChargedBytes() + p->output_charge.Bytes();
-      }));
+      },
+      &cache_hit);
+  return Impl::Wrap(std::move(compiled), cache_hit);
 }
 #endif  // TINYLAMB_HAS_LLVM
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -10970,8 +10988,8 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
 }  // namespace jit_detail
 #endif  // TINYLAMB_HAS_LLVM
 
-JitGroupAggKernel::JitGroupAggKernel(shared_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
+JitGroupAggKernel::JitGroupAggKernel(shared_ptr<Impl> impl, bool cache_hit)
+    : impl_(std::move(impl)), cache_hit_(cache_hit) {}
 JitGroupAggKernel::JitGroupAggKernel(JitGroupAggKernel&&) noexcept = default;
 JitGroupAggKernel& JitGroupAggKernel::operator=(JitGroupAggKernel&&) noexcept =
     default;
@@ -10982,7 +11000,40 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
     span<const JitGroupAggSpec>) {
   return std::nullopt;
 }
+optional<JitGroupAggKernel> JitGroupAggKernel::Lookup(
+    span<const JitGroupAggSpec>) {
+  return std::nullopt;
+}
 #else
+namespace {
+string BuildGroupAggCacheKey(span<const JitGroupAggSpec> specs,
+                             jit_detail::JitCompileTier tier) {
+  string key = "GA;t=" + Str(tier) +
+               ";no=" + (jit_detail::IsJitOptDisabled() ? '1' : '0') + ";";
+  key.reserve(specs.size() * 12 + 16);
+  for (const auto& sp : specs) {
+    key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
+               (sp.nullable ? '1' : '0') + (sp.logical ? '1' : '0') +
+               (sp.lazy_exact_f64 ? '1' : '0') + (sp.needs_count ? '1' : '0') +
+               (sp.polymorphic ? '1' : '0') + ';');
+  }
+  return key;
+}
+}  // namespace
+
+optional<JitGroupAggKernel> JitGroupAggKernel::Lookup(
+    span<const JitGroupAggSpec> specs) {
+  if (specs.empty() || specs.size() > 32) {
+    return std::nullopt;
+  }
+  const auto tier =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
+  auto impl = group_agg_cache.Lookup(BuildGroupAggCacheKey(specs, tier));
+  return impl ? optional<JitGroupAggKernel>(
+                    JitGroupAggKernel(std::move(impl), /*cache_hit=*/true))
+              : std::nullopt;
+}
+
 optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
     span<const JitGroupAggSpec> specs) {
   if (specs.empty() || specs.size() > 32) {
@@ -10990,15 +11041,8 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
   }
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-  string key = "GA;t=" + Str(tier) +
-               ";no=" + (jit_detail::IsJitOptDisabled() ? '1' : '0') + ";";
-  key.reserve(specs.size() * 8 + 16);
-  for (const auto& sp : specs) {
-    key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
-               (sp.nullable ? '1' : '0') + (sp.logical ? '1' : '0') +
-               (sp.lazy_exact_f64 ? '1' : '0') + (sp.needs_count ? '1' : '0') +
-               (sp.polymorphic ? '1' : '0') + ';');
-  }
+  const string key = BuildGroupAggCacheKey(specs, tier);
+  bool cache_hit = false;
   auto impl = group_agg_cache.GetOrCompile(
       key,
       [&]() -> GroupAggImplPtr {
@@ -11035,8 +11079,10 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
       },
       [](const GroupAggImplPtr& p) {
         return p && p->jit ? p->jit->ChargedBytes() : 0;
-      });
-  return impl ? optional<JitGroupAggKernel>(JitGroupAggKernel(std::move(impl)))
+      },
+      &cache_hit);
+  return impl ? optional<JitGroupAggKernel>(
+                    JitGroupAggKernel(std::move(impl), cache_hit))
               : std::nullopt;
 }
 #endif

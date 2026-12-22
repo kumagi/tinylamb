@@ -13067,4 +13067,102 @@ TEST(JitTest, SimdMulOverflowOutlinedTailSpecialDivAndNonInterleavedSingleAgg) {
   EXPECT_EQ(got.words, ref.words);
 }
 
+TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
+  using enum LambScalar::Kind;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  const LambScalar stage(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {44556677});
+  const LambScalar dbl_expr(
+      {{kInput, 0, 0, {}, ValueType::kDouble},
+       {kImm, 0, 0, {}, ValueType::kDouble},
+       {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kDouble}},
+      {}, {}, {}, {std::bit_cast<int64_t>(1.5)});
+  const JitGroupAggSpec ga_specs[] = {
+      {.kind = JitStageAggKind::kCountStar},
+      {.kind = JitStageAggKind::kMaxInt64,
+       .meta_kind_byte = 1,
+       .nullable = false},
+      {.kind = JitStageAggKind::kMinInt64,
+       .meta_kind_byte = 1,
+       .nullable = true},
+  };
+  const std::vector<JitGroupAggSpec> too_many(
+      33, JitGroupAggSpec{.kind = JitStageAggKind::kCountStar});
+
+  EXPECT_FALSE(JitInt64Kernels::LookupFusedSumDouble(stage).has_value());
+  EXPECT_FALSE(JitGroupAggKernel::Lookup({}).has_value());
+  EXPECT_FALSE(JitGroupAggKernel::Lookup(too_many).has_value());
+  if (!JitInt64Kernels::Available()) {
+    EXPECT_FALSE(JitInt64Kernels::LookupFusedSumDouble(dbl_expr).has_value());
+    EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
+    return;
+  }
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
+
+  EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
+  EXPECT_FALSE(JitInt64Kernels::LookupFusedSumDouble(dbl_expr).has_value());
+  EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0);
+
+  auto s_cold = JitInt64Kernels::CompileStage(stage);
+  auto f_cold = JitInt64Kernels::CompileFusedSumDouble(dbl_expr);
+  auto g_cold = JitGroupAggKernel::Compile(ga_specs);
+  ASSERT_TRUE(s_cold.has_value());
+  ASSERT_TRUE(f_cold.has_value());
+  ASSERT_TRUE(g_cold.has_value());
+  EXPECT_FALSE(s_cold->WasCacheHit());
+  EXPECT_FALSE(f_cold->WasCacheHit());
+  EXPECT_FALSE(g_cold->WasCacheHit());
+  const uint64_t c1 = jit_detail::TotalJitCompilesForTest();
+  EXPECT_EQ(c1 - c0, 3U);
+
+  auto s_look = JitInt64Kernels::LookupStage(stage);
+  auto s_warm = JitInt64Kernels::CompileStage(stage);
+  auto f_look = JitInt64Kernels::LookupFusedSumDouble(dbl_expr);
+  auto f_warm = JitInt64Kernels::CompileFusedSumDouble(dbl_expr);
+  auto g_look = JitGroupAggKernel::Lookup(ga_specs);
+  auto g_warm = JitGroupAggKernel::Compile(ga_specs);
+  ASSERT_TRUE(s_look && s_warm && f_look && f_warm && g_look && g_warm);
+  EXPECT_TRUE(s_look->WasCacheHit());
+  EXPECT_TRUE(s_warm->WasCacheHit());
+  EXPECT_TRUE(f_look->WasCacheHit());
+  EXPECT_TRUE(f_warm->WasCacheHit());
+  EXPECT_TRUE(g_look->WasCacheHit());
+  EXPECT_TRUE(g_warm->WasCacheHit());
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c1);
+
+  // Move/copy preserves per-handle WasCacheHit without mutating the cold one.
+  JitInt64Kernels s_moved = std::move(*s_look);
+  JitGroupAggKernel g_copy = *g_cold;
+  EXPECT_TRUE(s_moved.WasCacheHit());
+  EXPECT_FALSE(g_copy.WasCacheHit());
+  EXPECT_FALSE(s_cold->WasCacheHit());
+  EXPECT_EQ(s_warm->CompileMilliseconds(), s_cold->CompileMilliseconds());
+  EXPECT_EQ(g_warm->CompileMilliseconds(), g_cold->CompileMilliseconds());
+
+  // Tier isolation: Lookup does not hit a different tier or trigger compile.
+  const Tier alt =
+      jit_detail::ResolveJitCompileTier(Tier::kTierA) == Tier::kTierD
+          ? Tier::kTierA
+          : Tier::kTierD;
+  {
+    const ScopedTier scoped(alt);
+    EXPECT_FALSE(JitInt64Kernels::LookupFusedSumDouble(dbl_expr).has_value());
+    EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
+  }
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c1);
+
+  const std::array<int64_t, 4> vals{
+      std::bit_cast<int64_t>(1.0), std::bit_cast<int64_t>(2.0),
+      std::bit_cast<int64_t>(3.0), std::bit_cast<int64_t>(4.0)};
+  const LambScalar::Input in{vals.data(), nullptr};
+  ExactF64Sum sum;
+  ASSERT_EQ(f_look->RunFusedSumDouble(&in, nullptr, vals.size(), &sum), 4U);
+  EXPECT_EQ(sum.Round(), 16.0);
+}
+
 }  // namespace tinylamb
