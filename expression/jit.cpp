@@ -1485,7 +1485,13 @@ struct JitInt64Kernels::Impl {
       LambScalar::DecimalInputs decimal_inputs = {},
       bool compile_on_miss = true, const StageProgram* stage = nullptr,
       bool fused_sum_double = false, const StageInputGuards* guards = nullptr);
+  struct SameFrameAlias {
+    uint32_t frame{};
+    uint32_t slot{};
+    uint32_t first_slot{};
+  };
   vector<LambScalar::Dominance::Alias> aliases;
+  vector<SameFrameAlias> same_frame_aliases;
   StageFn stage{};
   PackedFn packed_selection{};
   FusedSumFn fused_sum{};
@@ -1588,7 +1594,8 @@ class CodegenBuilder {
                  LambScalar::DecimalInputs decimal_inputs,
                  const StageProgram& stage_ir, unsigned simd_width = 0,
                  bool fused_sum_double = false, bool use_opt_facts = true,
-                 const StageInputGuards* guards = nullptr);
+                 const StageInputGuards* guards = nullptr,
+                 LambScalar::Columns frame_columns = {});
 
  private:
   // Specialize outside the loop. Each emitted branch ends in a return.
@@ -1870,12 +1877,17 @@ OptK JitInt64Kernels::Impl::Compile(
     owned_stage = StageProgram::Build(filter, programs);
     stage_ir = &owned_stage;
   }
-  const bool want_simd = (fused_sum_double || stage_ir->rof_planned) &&
-                         layouts.empty() && columns.empty() &&
-                         stage_ir->CanSinkErrors() &&
-                         CanEmitSimdStage(programs, filter);
-  const bool lean_stage =
-      want_simd || (layouts.empty() && stage_ir->CanSinkErrors());
+  // LLVM LoopVectorize cannot auto-vectorize `logical_rows[cursor++]` stream
+  // compaction, so pure `CanEmitSimdStage` filter / filter+project stages use
+  // explicit `<W x T>` SIMD + L10 Word64MaskSkip (and Tier A) even when the
+  // caller did not pass a `PlanStageRegions`-planned `StageProgram`.
+  const bool want_simd =
+      (fused_sum_double || stage_ir->rof_planned || filter != nullptr) &&
+      layouts.empty() && stage_ir->CanSinkErrors() &&
+      CanEmitSimdStage(programs, filter);
+  // Only explicit <W x T> SIMD stages use the lean Tier A pipeline; non-SIMD
+  // scalar loops need Tier B (O2) so LoopVectorize/SLPVectorize can run.
+  const bool lean_stage = want_simd;
   const auto tier = jit_detail::ResolveJitCompileTier(
       lean_stage ? jit_detail::JitCompileTier::kTierA
                  : jit_detail::JitCompileTier::kTierB);
@@ -1965,6 +1977,9 @@ OptK JitInt64Kernels::Impl::Compile(
   const bool use_opt_facts = tier != jit_detail::JitCompileTier::kTierD;
   const bool single_frame = (filter != nullptr && programs.empty()) ||
                             (filter == nullptr && programs.size() == 1);
+  // StageInputGuards is indexed by a single frame's kInput slot ordinal
+  // (filter and each projection have independent slot spaces; a single
+  // multi-root DAG already satisfies single_frame).
   if (guards != nullptr && !single_frame) return std::nullopt;
   key.push_back(static_cast<char>(use_opt_facts && guards != nullptr));
   if (use_opt_facts && guards != nullptr) {
@@ -2057,6 +2072,36 @@ OptK JitInt64Kernels::Impl::Compile(
     key.append(reinterpret_cast<const char*>(&alias.filter_slot),
                sizeof(alias.filter_slot));
   }
+  vector<SameFrameAlias> same_frame_aliases;
+  if (!columns.empty()) {
+    for (size_t f = 0; f < columns.size(); ++f) {
+      const LambScalar& fp = f == 0 ? *filter : *programs[f - 1];
+      vector<uint8_t> used(fp.num_inputs, 0);
+      for (const auto& inst : fp.code) {
+        if (inst.kind == LambScalar::Kind::kInput && inst.lhs < used.size())
+          used[inst.lhs] = 1;
+      }
+      for (uint32_t s = 0; s < columns[f].size(); ++s) {
+        if (!used[s]) continue;
+        for (uint32_t p = 0; p < s; ++p) {
+          if (used[p] && columns[f][p] == columns[f][s]) {
+            same_frame_aliases.push_back({static_cast<uint32_t>(f), s, p});
+            break;
+          }
+        }
+      }
+    }
+  }
+  const size_t same_alias_count = same_frame_aliases.size();
+  key.append(reinterpret_cast<const char*>(&same_alias_count),
+             sizeof(same_alias_count));
+  for (const auto& alias : same_frame_aliases) {
+    key.append(reinterpret_cast<const char*>(&alias.frame),
+               sizeof(alias.frame));
+    key.append(reinterpret_cast<const char*>(&alias.slot), sizeof(alias.slot));
+    key.append(reinterpret_cast<const char*>(&alias.first_slot),
+               sizeof(alias.first_slot));
+  }
   // Canonicalize all-kNone decimal specs to the same key as an empty span.
   key.push_back(static_cast<char>(has_packed_decimal));
   if (has_packed_decimal) {
@@ -2083,9 +2128,10 @@ OptK JitInt64Kernels::Impl::Compile(
         const auto sym = fused_sum_double ? "tinylamb_fused_sum_double"
                                           : "tinylamb_scalar_stage";
         IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(
-            programs, filter, layouts, input_columns, links, decimal_inputs,
-            *stage_ir, simd_width, fused_sum_double, use_opt_facts, guards);
+        CodegenBuilder(unit).EmitStage(programs, filter, layouts, input_columns,
+                                       links, decimal_inputs, *stage_ir,
+                                       simd_width, fused_sum_double,
+                                       use_opt_facts, guards, columns);
         auto jit = unit.Compile(sym, tier);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
@@ -2108,6 +2154,11 @@ OptK JitInt64Kernels::Impl::Compile(
         if (!impl->aliases.empty() &&
             !impl->output_charge.TryAdd(impl->aliases.capacity() *
                                         sizeof(LambScalar::Dominance::Alias)))
+          return nullptr;
+        impl->same_frame_aliases = std::move(same_frame_aliases);
+        if (!impl->same_frame_aliases.empty() &&
+            !impl->output_charge.TryAdd(impl->same_frame_aliases.capacity() *
+                                        sizeof(SameFrameAlias)))
           return nullptr;
         impl->output_bindings.resize(StageOutputCount(programs));
         if (!impl->output_charge.TryAdd(impl->output_bindings.capacity() *
@@ -2231,6 +2282,14 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
     const auto& dest = (alias.frame ? outputs[alias.frame - 1].inputs
                                     : filter_inputs)[alias.slot];
     if (source.values != dest.values || source.nulls != dest.nulls)
+      return UINT64_MAX;
+  }
+  for (const auto& alias : impl_->same_frame_aliases) {
+    const auto* frame_inputs =
+        alias.frame ? outputs[alias.frame - 1].inputs : filter_inputs;
+    if (frame_inputs[alias.slot].values !=
+            frame_inputs[alias.first_slot].values ||
+        frame_inputs[alias.slot].nulls != frame_inputs[alias.first_slot].nulls)
       return UINT64_MAX;
   }
   if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
@@ -3516,7 +3575,7 @@ void CodegenBuilder::EmitStage(
     const LambScalar::Dominance& links,
     LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
     unsigned simd_width, bool fused_sum_double, bool use_opt_facts,
-    const StageInputGuards* guards) {
+    const StageInputGuards* guards, LambScalar::Columns frame_columns) {
   const bool packed = !layouts.empty();
   const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
@@ -3560,14 +3619,18 @@ void CodegenBuilder::EmitStage(
   outer->addFnAttr(llvm::Attribute::WillReturn);
   u.Entry(outer);
   auto has_call = [](const LambScalar* program) {
-    return program &&
-           std::any_of(program->code.begin(), program->code.end(),
-                       [](const auto& inst) {
-                         return inst.kind == LambScalar::Kind::kCallBuiltin ||
-                                inst.kind == LambScalar::Kind::kInSet ||
-                                inst.type == ValueType::kNumeric ||
-                                LambScalar::SliceInput(inst.type);
-                       });
+    if (!program) return false;
+    for (size_t i = 0; i < program->code.size(); ++i) {
+      const auto& inst = program->code[i];
+      if ((inst.kind == LambScalar::Kind::kCallBuiltin &&
+           !program->IsInlineBuiltin(static_cast<uint32_t>(i))) ||
+          inst.kind == LambScalar::Kind::kInSet ||
+          inst.type == ValueType::kNumeric ||
+          LambScalar::SliceInput(inst.type)) {
+        return true;
+      }
+    }
+    return false;
   };
   const bool any_call = has_call(filter) ||
                         std::any_of(programs.begin(), programs.end(), has_call);
@@ -3600,7 +3663,7 @@ void CodegenBuilder::EmitStage(
     Val* in_view{};  // kInSetDesc: prologue-populated CompiledInPhysicalView
     // Unpacked prologue invariants for kDivMagicI64 (E4).
     Val *mul128{}, *shift{}, *is_zero{}, *is_err_replay{}, *is_add{}, *is_sub{},
-        *is_pos1{}, *is_neg1{};
+        *is_pos1{}, *is_neg1{}, *is_pow2{};
   };
   using DerivedMap = std::unordered_map<uint64_t, DerivedBinding>;
   struct InputBinding {
@@ -3819,6 +3882,20 @@ void CodegenBuilder::EmitStage(
       }
     }
   }
+  // Explicit SIMD evaluates projection frames directly without scalar
+  // `passing` forwarding, so mirror `kInput` bindings skipped via
+  // `links.sources` from `filter_cols` after the inner-kernel trampoline
+  // (avoids duplicate inner-kernel pointer args; RunStage verifies equality).
+  if (simd_width >= 2U && !links.aliases.empty()) {
+    for (const auto& alias : links.aliases) {
+      if (alias.frame == 0) continue;
+      auto& pcols = bindings[alias.frame - 1].cols;
+      if (alias.slot < pcols.size() && !pcols[alias.slot].data &&
+          alias.filter_slot < filter_cols.size()) {
+        pcols[alias.slot] = filter_cols[alias.filter_slot];
+      }
+    }
+  }
   Val* const arena_val = arena_arg ? arena_arg : static_cast<Val*>(null_ptr);
   // Allocate reusable lane-local Numeric128 slots in fn's true entry block
   // (shared by both dense and selected loops) so packed Decimal64/Decimal128
@@ -3962,6 +4039,9 @@ void CodegenBuilder::EmitStage(
             u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicPosOne)), u.I64(0));
         db.is_neg1 =
             u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicNegOne)), u.I64(0));
+        db.is_pow2 =
+            u.And(u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicPow2)), u.I64(0)),
+                  u.Ule(db.shift, u.I64(62)));
         out.emplace(key, db);
       } else {
         Ty* w0_ty = dk == DK::kInSetDesc ? u.ptr : u.i64;
@@ -4014,15 +4094,27 @@ void CodegenBuilder::EmitStage(
     const bool single_frame = (filter != nullptr && programs.empty()) ||
                               (filter == nullptr && programs.size() == 1);
     const StageInputGuards empty_guards;
+    vector<size_t> packed_in_cols;
+    if (packed && !input_columns.empty()) {
+      packed_in_cols.assign(input_columns.begin(), input_columns.end());
+    }
     if (filter) {
-      filter_opt =
-          AnalyzeLambScalar(*filter, {.root_true_only = true},
-                            (single_frame && guards) ? *guards : empty_guards);
+      const span<const size_t> f_cols =
+          packed ? span<const size_t>{packed_in_cols}
+                 : (!frame_columns.empty() ? frame_columns[0]
+                                           : span<const size_t>{});
+      filter_opt = AnalyzeLambScalar(
+          *filter, {.root_true_only = true, .input_columns = f_cols},
+          (single_frame && guards) ? *guards : empty_guards);
     }
     for (size_t i = 0; i < programs.size(); ++i) {
-      proj_opts[i] =
-          AnalyzeLambScalar(*programs[i], {.root_true_only = false},
-                            (single_frame && guards) ? *guards : empty_guards);
+      const span<const size_t> p_cols =
+          (filter_offset + i < frame_columns.size())
+              ? frame_columns[filter_offset + i]
+              : span<const size_t>{};
+      proj_opts[i] = AnalyzeLambScalar(
+          *programs[i], {.root_true_only = false, .input_columns = p_cols},
+          (single_frame && guards) ? *guards : empty_guards);
     }
   }
   auto find_in_range_hint = [](const StageOptResult* opt,
@@ -4155,6 +4247,10 @@ void CodegenBuilder::EmitStage(
              (meta.empty() || !meta[operand].NeedsSliceDesc());
     };
     Val* runtime_failure = BFalse(u);
+    // Side-effect-free replay requests (e.g. deferred kDivMagicI64 err_tag)
+    // still bypass IFERROR/ISERROR via `failed`, without blocking S6 post-loop
+    // error sinking like fatal arena/OOM `runtime_failure` does.
+    Val* pure_replay = BFalse(u);
     const auto count = hoist.empty() ? program.code.size() : hoist.size();
     // E12: count uses so single-use kConcat(kConcat(a, b), c) fuses to 1 alloc.
     vector<uint32_t> use_counts;
@@ -4973,8 +5069,9 @@ void CodegenBuilder::EmitStage(
             if (auto magic_res = try_div_mod_magic(
                     inst.builtin == ScalarFunctionId::kMod, inst.lhs, arg1_id,
                     arg.value, values[arg1_id].value, &failed, &replay)) {
-              runtime_failure =
-                  u.Or(runtime_failure, u.And(mask_of(id), replay));
+              pure_replay =
+                  u.Or(pure_replay,
+                       u.And(mask_of(id), u.And(u.Not(child_failed), replay)));
               value = *magic_res;
               failed = u.Or(child_failed, failed);
               break;
@@ -5692,11 +5789,13 @@ void CodegenBuilder::EmitStage(
             if (auto magic_res = try_div_mod_magic(
                     /*is_mod=*/true, inst.lhs, inst.rhs, lhs, rhs, &failed,
                     &replay)) {
-              runtime_failure =
-                  u.Or(runtime_failure, u.And(mask_of(id), replay));
+              Val* child_failed =
+                  u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
+              pure_replay =
+                  u.Or(pure_replay,
+                       u.And(mask_of(id), u.And(u.Not(child_failed), replay)));
               value = *magic_res;
-              failed = u.Or(failed, u.Or(values[inst.lhs].failed,
-                                         values[inst.rhs].failed));
+              failed = u.Or(failed, child_failed);
               break;
             }
           }
@@ -5840,7 +5939,7 @@ void CodegenBuilder::EmitStage(
       for (const uint32_t root : program.outputs)
         sql_failed = u.Or(sql_failed, values[root].failed);
     }
-    auto* failed = u.Or(runtime_failure, sql_failed);
+    auto* failed = u.Or(u.Or(runtime_failure, pure_replay), sql_failed);
     auto* row_failed = invalid_code ? u.Or(failed, invalid_code) : failed;
     // Sink the error barrier out of the loop only for pure, replayable stages
     // with no fatal runtime_failure channel (S6). Callers discard all output
@@ -6342,18 +6441,39 @@ void CodegenBuilder::EmitStage(
               derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
           if (it == derived.end()) return std::nullopt;
           const auto& dm = it->second;
-          Val* prod = u.b.CreateMul(u.b.CreateSExt(lv.bits, v128),
-                                    u.b.CreateVectorSplat(W, dm.mul128));
-          Val* q = u.b.CreateTrunc(
-              u.b.CreateLShr(prod, u.b.CreateVectorSplat(
+          Val* out_bits = u.IfElse(
+              dm.is_pow2, "dm.pow2",
+              [&]() -> Val* {
+                Val* sv = splat64(dm.shift);
+                Val* sp1 = splat64(u.Add(dm.shift, u.I64(1)));
+                Val* rsh = splat64(u.Sub(u.I64(63), dm.shift));
+                Val* sign = u.b.CreateAShr(lv.bits, sv);
+                Val* adj = u.b.CreateLShr(sign, rsh);
+                Val* q = u.b.CreateAShr(u.b.CreateAdd(lv.bits, adj), sp1);
+                return is_mod ? u.b.CreateSub(lv.bits, u.b.CreateShl(q, sp1))
+                              : q;
+              },
+              [&]() -> Val* {
+                Val* prod = u.b.CreateMul(u.b.CreateSExt(lv.bits, v128),
+                                          u.b.CreateVectorSplat(W, dm.mul128));
+                Val* q = u.b.CreateTrunc(
+                    u.b.CreateLShr(prod,
+                                   u.b.CreateVectorSplat(
                                        W, llvm::ConstantInt::get(u.i128, 64))),
-              v64);
-          q = u.b.CreateSelect(splat1(dm.is_add), u.b.CreateAdd(q, lv.bits), q);
-          q = u.b.CreateSelect(splat1(dm.is_sub), u.b.CreateSub(q, lv.bits), q);
-          q = u.b.CreateAShr(q, splat64(dm.shift));
-          q = u.b.CreateAdd(q, u.b.CreateLShr(q, vi64(63)));
-          q = u.b.CreateSelect(splat1(dm.is_pos1), lv.bits, q);
-          q = u.b.CreateSelect(splat1(dm.is_neg1), u.b.CreateNeg(lv.bits), q);
+                    v64);
+                q = u.b.CreateSelect(splat1(dm.is_add),
+                                     u.b.CreateAdd(q, lv.bits), q);
+                q = u.b.CreateSelect(splat1(dm.is_sub),
+                                     u.b.CreateSub(q, lv.bits), q);
+                q = u.b.CreateAShr(q, splat64(dm.shift));
+                q = u.b.CreateAdd(q, u.b.CreateLShr(q, vi64(63)));
+                q = u.b.CreateSelect(splat1(dm.is_pos1), lv.bits, q);
+                q = u.b.CreateSelect(splat1(dm.is_neg1), u.b.CreateNeg(lv.bits),
+                                     q);
+                return is_mod
+                           ? u.b.CreateSub(lv.bits, u.b.CreateMul(q, rv.bits))
+                           : q;
+              });
           Val* neg1_ovf =
               u.b.CreateAnd(splat1(dm.is_neg1),
                             u.b.CreateICmpEQ(lv.bits, vi64(U64(kI64Min))));
@@ -6363,9 +6483,7 @@ void CodegenBuilder::EmitStage(
               replay_v,
               u.b.CreateAnd(mask_of(vals.size()),
                             u.b.CreateAnd(nn, splat1(dm.is_err_replay))));
-          return VecLane{
-              is_mod ? u.b.CreateSub(lv.bits, u.b.CreateMul(q, rv.bits)) : q,
-              en, false};
+          return VecLane{out_bits, en, false};
         }
         return std::nullopt;
       };

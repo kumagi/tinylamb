@@ -5675,12 +5675,14 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   EXPECT_EQ(c1[1] - c0[1], 0U);
   EXPECT_EQ(c1[2] - c0[2], 0U);
 
+  // Non-SIMD stages and batch probes default to Tier B (O2); group-agg defaults
+  // to Tier A.
   ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
   ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   const auto c2 = counts();
-  EXPECT_EQ(c2[0] - c1[0], 2U);
-  EXPECT_EQ(c2[1] - c1[1], 1U);
+  EXPECT_EQ(c2[0] - c1[0], 1U);
+  EXPECT_EQ(c2[1] - c1[1], 2U);
   EXPECT_EQ(c2[2] - c1[2], 0U);
 
   // All three caches partition by tier.
@@ -5705,19 +5707,36 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   EXPECT_EQ(counts(), c3);
 
-  // TINYLAMB_JIT_TIER=b forces Tier B onto a stage/group-agg and isolates it
-  // from A/D.
+  // TINYLAMB_JIT_TIER=b forces Tier B onto group-agg (stage already uses B),
+  // and TINYLAMB_JIT_TIER=a forces Tier A onto the non-SIMD stage.
   {
     const ScopedEnvVar env_b("TINYLAMB_JIT_TIER", "b");
-    EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
     EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   }
+  {
+    const ScopedEnvVar env_a("TINYLAMB_JIT_TIER", "a");
+    EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+    EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
+  }
   const auto c4 = counts();
-  EXPECT_EQ(c4[0] - c3[0], 0U);
-  EXPECT_EQ(c4[1] - c3[1], 2U);
+  EXPECT_EQ(c4[0] - c3[0], 1U);
+  EXPECT_EQ(c4[1] - c3[1], 1U);
   EXPECT_EQ(c4[2] - c3[2], 0U);
+
+  // Explicit SIMD (rof_planned) stages default to Tier A.
+  {
+    const LambScalar* ps[] = {&stage};
+    StageProgram sp = StageProgram::Build(nullptr, ps);
+    PlanStageRegions(sp);
+    ASSERT_TRUE(sp.rof_planned);
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(stage, nullptr, {}, &sp));
+  }
+  const auto c5 = counts();
+  EXPECT_EQ(c5[0] - c4[0], 1U);
+  EXPECT_EQ(c5[1] - c4[1], 0U);
+  EXPECT_EQ(c5[2] - c4[2], 0U);
 }
 
 TEST(JitTest, M5TierALeanPipelineSkipsLoopVectorize) {
@@ -10744,9 +10763,10 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
               UINT64_MAX);
   }
 
-  // rof_planned = true with !columns.empty() (links.sources) must fall back
-  // cleanly off explicit SIMD without throwing std::out_of_range or crashing.
+  // rof_planned = true with !columns.empty() (links.sources) must stay on
+  // explicit SIMD by mirroring aliased filter input bindings (no out_of_range).
   {
+    IrDumpCapture fused_dump;
     const LambScalar f_col({{kInput, 0, 0, {}, ValueType::kInt64},
                             {kImm, 0, 0, {}, ValueType::kInt64},
                             {kBinary, 0, 1, kGreaterThan, ValueType::kInt64}},
@@ -10766,6 +10786,10 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     ASSERT_TRUE(sp.rof_planned);
     auto kc = JitInt64Kernels::CompileStage(ps, &f_col, cols, {}, &sp);
     ASSERT_TRUE(kc);
+    const auto fused_opts =
+        fused_dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+    ASSERT_EQ(fused_opts.size(), 1U);
+    EXPECT_TRUE(HasFixedVectorType(fused_opts[0]));
     std::vector<int64_t> xs(64), out(64, 0);
     std::vector<uint64_t> nf(1, 9);
     std::vector<uint32_t> rows(64, 0);
