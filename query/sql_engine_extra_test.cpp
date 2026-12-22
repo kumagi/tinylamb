@@ -6625,4 +6625,35 @@ TEST(SqlEngineSearchReuseTest,
   }
 }
 
+TEST_F(SqlEngineExtraTest, SetOpUnifiesDeclaredTypedNullsAcrossBranches) {
+  TransactionContext ro = database_->BeginReadOnlyContext();
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, num_res,
+      engine_->Execute(ro,
+                       "SELECT CAST(NULL AS INT64) AS x UNION ALL "
+                       "SELECT CAST(NULL AS NUMERIC) AS x"));
+  const std::vector<ValueType> num_types = num_res.ColumnTypes();
+  const std::vector<Row> num_rows = num_res.Collect();
+  ASSERT_EQ(num_res.GetStatus(), Status::kSuccess);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, dbl_res,
+      engine_->Execute(ro,
+                       "SELECT CAST(NULL AS INT64) AS x UNION ALL "
+                       "SELECT CAST(NULL AS NUMERIC) AS x UNION ALL "
+                       "SELECT CAST(NULL AS FLOAT64) AS x"));
+  const std::vector<ValueType> dbl_types = dbl_res.ColumnTypes();
+  const std::vector<Row> dbl_rows = dbl_res.Collect();
+  ASSERT_EQ(dbl_res.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+
+  ASSERT_EQ(num_types.size(), 1U);
+  EXPECT_EQ(num_types[0], ValueType::kNumeric);
+  EXPECT_EQ(num_rows.size(), 2U);
+  ASSERT_EQ(dbl_types.size(), 1U);
+  EXPECT_EQ(dbl_types[0], ValueType::kDouble);
+  EXPECT_EQ(dbl_rows.size(), 3U);
+}
+
 }  // namespace tinylamb

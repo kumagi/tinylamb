@@ -4774,7 +4774,38 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       return VT::kNull;
     }
     if (expr->Type() == TT::kAggregateExp) {
-      if (const auto kind = CanonicalAggregateResultKind(AsAgg(expr).GetType());
+      const auto& agg = AsAgg(expr);
+      if (agg.GetPartialMode() == PartialAggMode::kPartial) {
+        return VT::kBytes;
+      }
+      if (agg.GetPartialMode() == PartialAggMode::kFinal) {
+        const string& elem = agg.ArrayElementSqlType();
+        if (agg.GetType() == AT::kSum) {
+          if (elem == "FLOAT64" || elem == "DOUBLE") {
+            return VT::kDouble;
+          }
+          if (elem == "NUMERIC" || elem == "BIGNUMERIC") {
+            return VT::kNumeric;
+          }
+          return VT::kInt64;
+        }
+        if (agg.GetType() == AT::kAvg) {
+          return (elem == "NUMERIC" || elem == "BIGNUMERIC") ? VT::kNumeric
+                                                             : VT::kDouble;
+        }
+      }
+      if (agg.GetType() == AT::kAvg && agg.Child()) {
+        const ValueType ct = self(self, agg.Child());
+        if (ct == VT::kNumeric) {
+          return VT::kNumeric;
+        }
+        if (ct == VT::kNull) {
+          // Defer to sibling branches / runtime when the child type is not
+          // syntactically known so AVG(NUMERIC) is not mis-typed as DOUBLE.
+          return VT::kNull;
+        }
+      }
+      if (const auto kind = CanonicalAggregateResultKind(agg.GetType());
           kind.has_value()) {
         return *kind;
       }
@@ -4795,6 +4826,12 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       const ValueType rt = self(self, b.Right());
       if (lt == VT::kDouble || rt == VT::kDouble) {
         return VT::kDouble;
+      }
+      if (((lt == VT::kNumeric && (rt == VT::kNumeric || rt == VT::kInt64)) ||
+           (rt == VT::kNumeric && lt == VT::kInt64)) &&
+          (b.Op() == BO::kAdd || b.Op() == BO::kSubtract ||
+           b.Op() == BO::kMultiply || b.Op() == BO::kDivide)) {
+        return VT::kNumeric;
       }
       if (lt == VT::kInt64 && rt == VT::kInt64) {
         return VT::kInt64;
@@ -5099,8 +5136,11 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       const size_t src = has_align ? branch_alignments[i][c] : c;
       if (src < branch_declared_types[i].size() &&
           branch_declared_types[i][src] != VT::kNull) {
-        unified_types[c] = branch_declared_types[i][src];
-        break;
+        if (auto common = unify_setop_type(unified_types[c],
+                                           branch_declared_types[i][src]);
+            common.HasValue()) {
+          unified_types[c] = common.Value();
+        }
       }
     }
   }
@@ -6144,6 +6184,12 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           switch (rt.GetType()) {
             case TT::kBigInt:
               col.SetType(VT::kInt64);
+              if (e->Type() == TT::kAggregateExp &&
+                  AsAgg(e).GetPartialMode() == PartialAggMode::kFinal &&
+                  AsAgg(e).GetType() == AT::kSum &&
+                  AsAgg(e).ArrayElementSqlType() == "UINT64") {
+                col.SetUnsigned(true);
+              }
               break;
             case TT::kDouble:
               col.SetType(VT::kDouble);
