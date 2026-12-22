@@ -12083,6 +12083,249 @@ TEST(JitTest, JitStatsJsonRecordsSixStageCompileUsAndExecutions) {
         "\"backend\":", "\"jitlink\":", "\"total\":"}) {
     EXPECT_NE(body.find(key), std::string::npos) << key << " in " << body;
   }
+  EXPECT_NE(body.find("\"stage_opt\":{"), std::string::npos) << body;
+  for (const char* key :
+       {"\"commuted\":", "\"true_only_marked\":", "\"bool_canonical_marked\":",
+        "\"unchecked_proven\":", "\"unchecked_guarded\":",
+        "\"date_clamps_redundant\":", "\"errors_suppressed\":",
+        "\"in_range_detected\":", "\"case_luts_detected\":",
+        "\"narrowed_ints\":", "\"pow2_hints\":", "\"gvn_eliminated\":",
+        "\"dce_eliminated\":"}) {
+    EXPECT_NE(body.find(key), std::string::npos) << key << " in " << body;
+  }
+}
+
+TEST(JitTest, L3MultiRegionProjectionAndL14RematAcrossCut) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  auto count_label_prefix = [](std::string_view ir, std::string_view prefix) {
+    size_t n = 0;
+    std::istringstream in{std::string(ir)};
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.starts_with(prefix) && line.find(':') != std::string::npos) {
+        ++n;
+      }
+    }
+    return n;
+  };
+  auto count_substr = [](std::string_view ir, std::string_view needle) {
+    size_t n = 0;
+    for (size_t pos = ir.find(needle); pos != std::string_view::npos;
+         pos = ir.find(needle, pos + 1)) {
+      ++n;
+    }
+    return n;
+  };
+
+  IrDumpCapture dump;
+
+  // L3: p0 (unchecked x > 0) and p1 (checked y * 8, pow2_hint) + p2 (x + 11)
+  // split across 2 KernelRegions by register-pressure hint on p1.
+  const LambScalar p0(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, Op::kGreaterThan}}, {}, {}, {},
+      {0});
+  const LambScalar p1({{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, Op::kMultiply}},
+                      {}, {}, {}, {8});
+  const LambScalar p2({{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, Op::kAdd}}, {},
+                      {}, {}, {11});
+  const LambScalar* projs[] = {&p0, &p1, &p2};
+
+  StageProgram sp_one = StageProgram::Build(nullptr, projs);
+  PlanStageRegions(sp_one, projs);
+  ASSERT_EQ(sp_one.regions.size(), 1U);
+
+  StageProgram sp_two = StageProgram::Build(nullptr, projs);
+  std::vector<StageOpPlanHint> hints(sp_two.ops.size());
+  for (size_t oi = 0; oi < sp_two.ops.size(); ++oi) {
+    if (sp_two.ops[oi].kind == StageProgram::OpKind::kProject &&
+        sp_two.ops[oi].scalar_id == 1U) {
+      hints[oi].extra_live_gprs = 32U;
+    }
+  }
+  PlanStageRegions(sp_two, projs, {.op_hints = hints});
+  ASSERT_GE(sp_two.regions.size(), 2U);
+
+  auto k_unplanned = JitInt64Kernels::CompileStage(projs);
+  auto k_one = JitInt64Kernels::CompileStage(projs, nullptr, {}, {}, &sp_one);
+  auto k_two = JitInt64Kernels::CompileStage(projs, nullptr, {}, {}, &sp_two);
+  ASSERT_TRUE(k_unplanned);
+  ASSERT_TRUE(k_one);
+  ASSERT_TRUE(k_two);
+  EXPECT_TRUE(k_one->WasCacheHit());
+  EXPECT_FALSE(k_two->WasCacheHit());
+
+  constexpr size_t kN = 135;  // 2 full 64-row blocks + 7-row Tier C0 tail
+  std::vector<int64_t> xs(kN), ys(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    xs[i] = static_cast<int64_t>(i) - 50;
+    ys[i] = static_cast<int64_t>(i) * 3 - 20;
+  }
+  const LambScalar::Input in_x{xs.data(), nullptr};
+  const LambScalar::Input in_y{ys.data(), nullptr};
+  std::array<std::vector<int64_t>, 3> r1, r2;
+  std::array<std::array<uint64_t, 3>, 3> n1{}, n2{};
+  for (int c = 0; c < 3; ++c) {
+    r1[c].assign(kN, 0);
+    r2[c].assign(kN, 0);
+    n1[c].fill(~0ULL);
+    n2[c].fill(~0ULL);
+  }
+  const LambScalar::Output o1[] = {
+      {&in_x, nullptr, r1[0].data(), n1[0].data()},
+      {&in_y, nullptr, r1[1].data(), n1[1].data()},
+      {&in_x, nullptr, r1[2].data(), n1[2].data()}};
+  const LambScalar::Output o2[] = {
+      {&in_x, nullptr, r2[0].data(), n2[0].data()},
+      {&in_y, nullptr, r2[1].data(), n2[1].data()},
+      {&in_x, nullptr, r2[2].data(), n2[2].data()}};
+
+  ASSERT_EQ(k_unplanned->RunStage(o1, nullptr, kN), kN);
+  ASSERT_EQ(k_two->RunStage(o2, nullptr, kN), kN);
+
+  for (int c = 0; c < 3; ++c) {
+    EXPECT_EQ(r2[c], r1[c]) << "col=" << c;
+    EXPECT_EQ(n2[c][0], 0ULL);
+    EXPECT_EQ(n2[c][1], 0ULL);
+    EXPECT_EQ(n2[c][2] & 0x7FULL, 0ULL);
+  }
+  const auto hot_pre = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  ASSERT_EQ(hot_pre.size(), 2U);
+  EXPECT_EQ(count_label_prefix(hot_pre[0], "simd.hot.h"), 1U);
+  EXPECT_GE(count_label_prefix(hot_pre[1], "simd.hot.h"), 2U);
+
+  // Warm (nullable) multi-region path carries per-region bitmaps & null words.
+  std::array<uint64_t, 3> xbm{0x101ULL, 0x8000000000000001ULL, 0x4ULL};
+  std::array<uint64_t, 3> ybm{0x20ULL, 0x0ULL, 0x40ULL};
+  const LambScalar::Input in_xn{xs.data(), xbm.data()};
+  const LambScalar::Input in_yn{ys.data(), ybm.data()};
+  const LambScalar::Output ow1[] = {
+      {&in_xn, nullptr, r1[0].data(), n1[0].data()},
+      {&in_yn, nullptr, r1[1].data(), n1[1].data()},
+      {&in_xn, nullptr, r1[2].data(), n1[2].data()}};
+  const LambScalar::Output ow2[] = {
+      {&in_xn, nullptr, r2[0].data(), n2[0].data()},
+      {&in_yn, nullptr, r2[1].data(), n2[1].data()},
+      {&in_xn, nullptr, r2[2].data(), n2[2].data()}};
+
+  ASSERT_EQ(k_unplanned->RunStage(ow1, nullptr, kN), kN);
+  ASSERT_EQ(k_two->RunStage(ow2, nullptr, kN), kN);
+
+  for (int c = 0; c < 3; ++c) {
+    EXPECT_EQ(n2[c][0], n1[c][0]) << "col=" << c;
+    EXPECT_EQ(n2[c][1], n1[c][1]) << "col=" << c;
+    EXPECT_EQ(n2[c][2] & 0x7FULL, n1[c][2] & 0x7FULL) << "col=" << c;
+    for (size_t i = 0; i < kN; ++i) {
+      if (((n1[c][i >> 6] >> (i & 63U)) & 1ULL) == 0ULL) {
+        EXPECT_EQ(r2[c][i], r1[c][i]) << "col=" << c << " row=" << i;
+      }
+    }
+  }
+  const auto warm_pre =
+      dump.ReadMatching("tinylamb_scalar_stage_warm-", ".pre.ll");
+  ASSERT_EQ(warm_pre.size(), 2U);
+  EXPECT_EQ(count_label_prefix(warm_pre[0], "simd.w64.h"), 1U);
+  EXPECT_GE(count_label_prefix(warm_pre[1], "simd.w64.h"), 2U);
+
+  // Overflow in region 1 (p1 = y * 8) still triggers post-loop barrier while
+  // region 0 (p0 = x > 0) is unchecked.
+  ys[70] = std::numeric_limits<int64_t>::max();
+  EXPECT_EQ(k_two->RunStage(o2, nullptr, kN), UINT64_MAX);
+  ys[70] = 7;
+
+  // L14: cheap shared `x + y` is rematerialized across a filter->project cut,
+  // while expensive shared `x % y` remains forwarded from `filter`.
+  const size_t cols01[] = {0, 1};
+  const std::span<const size_t> cmap[] = {cols01, cols01};
+  const LambScalar f_add({{kInput, 0},
+                          {kInput, 1},
+                          {kBinary, 0, 1, Op::kAdd},
+                          {kImm, 0},
+                          {kBinary, 2, 3, Op::kGreaterThan}},
+                         {}, {}, {}, {0});
+  const LambScalar p_add({{kInput, 0}, {kInput, 1}, {kBinary, 0, 1, Op::kAdd}});
+  const LambScalar* pa[] = {&p_add};
+  const LambScalar* fa_frames[] = {&f_add, &p_add};
+  StageProgram sp_add_cut = StageProgram::Build(&f_add, pa);
+  std::vector<StageOpPlanHint> ahints(sp_add_cut.ops.size());
+  for (size_t oi = 0; oi < sp_add_cut.ops.size(); ++oi) {
+    if (sp_add_cut.ops[oi].kind == StageProgram::OpKind::kProject) {
+      ahints[oi].extra_live_gprs = 32U;
+    }
+  }
+  PlanStageRegions(sp_add_cut, fa_frames, {.op_hints = ahints});
+  ASSERT_GE(sp_add_cut.regions.size(), 2U);
+
+  auto ka_fused = JitInt64Kernels::CompileStage(pa, &f_add, cmap);
+  auto ka_cut =
+      JitInt64Kernels::CompileStage(pa, &f_add, cmap, {}, &sp_add_cut);
+  ASSERT_TRUE(ka_fused);
+  ASSERT_TRUE(ka_cut);
+  EXPECT_FALSE(ka_cut->WasCacheHit());
+
+  std::vector<uint32_t> sel(kN);
+  for (size_t i = 0; i < kN; ++i) sel[i] = static_cast<uint32_t>(i);
+  const LambScalar::Input in_xy[] = {{xs.data(), nullptr},
+                                     {ys.data(), nullptr}};
+  std::vector<int64_t> ao1(kN, 0), ao2(kN, 0);
+  std::array<uint64_t, 3> an1{}, an2{};
+  std::vector<uint32_t> l1(kN, 0), l2(kN, 0);
+  const LambScalar::Output aout1[] = {{in_xy, nullptr, ao1.data(), an1.data()}};
+  const LambScalar::Output aout2[] = {{in_xy, nullptr, ao2.data(), an2.data()}};
+  const uint64_t m1 =
+      ka_fused->RunStage(aout1, sel.data(), kN, in_xy, nullptr, l1.data());
+  const uint64_t m2 =
+      ka_cut->RunStage(aout2, sel.data(), kN, in_xy, nullptr, l2.data());
+  ASSERT_EQ(m2, m1);
+  ASSERT_GT(m1, 0U);
+  for (size_t i = 0; i < m1; ++i) {
+    EXPECT_EQ(l2[i], l1[i]);
+    EXPECT_EQ(ao2[i], ao1[i]);
+  }
+  const auto gen_pre =
+      dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+  ASSERT_EQ(gen_pre.size(), 2U);
+  EXPECT_GT(count_substr(gen_pre[1], "llvm.sadd.with.overflow.i64"),
+            count_substr(gen_pre[0], "llvm.sadd.with.overflow.i64"));
+
+  const LambScalar f_mod({{kInput, 0},
+                          {kInput, 1},
+                          {kBinary, 0, 1, Op::kModulo},
+                          {kImm, 0},
+                          {kBinary, 2, 3, Op::kGreaterThan}},
+                         {}, {}, {}, {0});
+  const LambScalar p_mod(
+      {{kInput, 0}, {kInput, 1}, {kBinary, 0, 1, Op::kModulo}});
+  const LambScalar* pm[] = {&p_mod};
+  const LambScalar* fm_frames[] = {&f_mod, &p_mod};
+  StageProgram sp_mod_cut = StageProgram::Build(&f_mod, pm);
+  std::vector<StageOpPlanHint> mhints(sp_mod_cut.ops.size());
+  for (size_t oi = 0; oi < sp_mod_cut.ops.size(); ++oi) {
+    if (sp_mod_cut.ops[oi].kind == StageProgram::OpKind::kProject) {
+      mhints[oi].extra_live_gprs = 32U;
+    }
+  }
+  PlanStageRegions(sp_mod_cut, fm_frames, {.op_hints = mhints});
+  ASSERT_GE(sp_mod_cut.regions.size(), 2U);
+
+  auto km_fused = JitInt64Kernels::CompileStage(pm, &f_mod, cmap);
+  auto km_cut =
+      JitInt64Kernels::CompileStage(pm, &f_mod, cmap, {}, &sp_mod_cut);
+  ASSERT_TRUE(km_fused);
+  ASSERT_TRUE(km_cut);
+  EXPECT_TRUE(km_cut->WasCacheHit());
+
+  // Confirm stage_opt counters recorded real non-zero analysis facts.
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  std::ifstream ifs(stats_path);
+  const std::string body((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+  EXPECT_NE(body.find("\"true_only_marked\":"), std::string::npos) << body;
+  EXPECT_EQ(body.find("\"true_only_marked\":0"), std::string::npos) << body;
+  EXPECT_EQ(body.find("\"pow2_hints\":0"), std::string::npos) << body;
 }
 
 TEST(JitTest, DivMagicFrameSlotSinksErrorsAndUsesPow2Simd) {

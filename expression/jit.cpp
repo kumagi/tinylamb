@@ -950,13 +950,39 @@ class JitStatsRegistry {
     entries_.push_back(std::move(entry));
   }
 
+  void RecordStageOpt(const StageOptStats& s) noexcept {
+    const char* dir = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR");
+    if (dir == nullptr || dir[0] == '\0') return;
+    try {
+      std::scoped_lock lk(mu_);
+      StageOptStats& acc = stage_opt_by_dir_[dir];
+      acc.commuted += s.commuted;
+      acc.true_only_marked += s.true_only_marked;
+      acc.bool_canonical_marked += s.bool_canonical_marked;
+      acc.unchecked_proven += s.unchecked_proven;
+      acc.unchecked_guarded += s.unchecked_guarded;
+      acc.date_clamps_redundant += s.date_clamps_redundant;
+      acc.errors_suppressed += s.errors_suppressed;
+      acc.in_range_detected += s.in_range_detected;
+      acc.case_luts_detected += s.case_luts_detected;
+      acc.narrowed_ints += s.narrowed_ints;
+      acc.pow2_hints += s.pow2_hints;
+      acc.gvn_eliminated += s.gvn_eliminated;
+      acc.dce_eliminated += s.dce_eliminated;
+    } catch (...) {
+      // Diagnostic stats recording must never fail a compile.
+    }
+  }
+
   void Flush() noexcept {
     try {
       vector<std::shared_ptr<JitKernelStatsEntry>> snapshot;
+      std::unordered_map<string, StageOptStats> opt_snapshot;
       {
         std::scoped_lock lk(mu_);
         if (entries_.empty()) return;
         snapshot = entries_;
+        opt_snapshot = stage_opt_by_dir_;
       }
       std::unordered_map<string, vector<std::shared_ptr<JitKernelStatsEntry>>>
           by_dir;
@@ -1006,7 +1032,36 @@ class JitStatsRegistry {
           json.append(std::to_string(cu.total));
           json.append("}}");
         }
-        json.append("]}\n");
+        const auto opt_it = opt_snapshot.find(dir);
+        const StageOptStats so =
+            opt_it != opt_snapshot.end() ? opt_it->second : StageOptStats{};
+        json.append("],\"stage_opt\":{\"commuted\":");
+        json.append(std::to_string(so.commuted));
+        json.append(",\"true_only_marked\":");
+        json.append(std::to_string(so.true_only_marked));
+        json.append(",\"bool_canonical_marked\":");
+        json.append(std::to_string(so.bool_canonical_marked));
+        json.append(",\"unchecked_proven\":");
+        json.append(std::to_string(so.unchecked_proven));
+        json.append(",\"unchecked_guarded\":");
+        json.append(std::to_string(so.unchecked_guarded));
+        json.append(",\"date_clamps_redundant\":");
+        json.append(std::to_string(so.date_clamps_redundant));
+        json.append(",\"errors_suppressed\":");
+        json.append(std::to_string(so.errors_suppressed));
+        json.append(",\"in_range_detected\":");
+        json.append(std::to_string(so.in_range_detected));
+        json.append(",\"case_luts_detected\":");
+        json.append(std::to_string(so.case_luts_detected));
+        json.append(",\"narrowed_ints\":");
+        json.append(std::to_string(so.narrowed_ints));
+        json.append(",\"pow2_hints\":");
+        json.append(std::to_string(so.pow2_hints));
+        json.append(",\"gvn_eliminated\":");
+        json.append(std::to_string(so.gvn_eliminated));
+        json.append(",\"dce_eliminated\":");
+        json.append(std::to_string(so.dce_eliminated));
+        json.append("}}\n");
         const fs::path dst = fs::path(dir) / fname;
         const fs::path tmp = fs::path(dir) / (fname + ".tmp");
         {
@@ -1030,6 +1085,7 @@ class JitStatsRegistry {
  private:
   std::mutex mu_;
   vector<std::shared_ptr<JitKernelStatsEntry>> entries_;
+  std::unordered_map<string, StageOptStats> stage_opt_by_dir_;
 };
 
 uint64_t ElapsedUs(std::chrono::steady_clock::time_point t0) noexcept {
@@ -3529,6 +3585,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
     *filter_opt = AnalyzeLambScalar(
         *filter, {.root_true_only = true, .input_columns = f_cols},
         (single_frame && guards) ? *guards : empty_guards);
+    jit_detail::JitStatsRegistry::Global().RecordStageOpt(filter_opt->stats);
   }
   proj_opts->resize(programs.size());
   for (size_t i = 0; i < programs.size(); ++i) {
@@ -3538,6 +3595,8 @@ void AnalyzeStageFrames(const LambScalar* filter,
     (*proj_opts)[i] = AnalyzeLambScalar(
         *programs[i], {.root_true_only = false, .input_columns = p_cols},
         (single_frame && guards) ? *guards : empty_guards);
+    jit_detail::JitStatsRegistry::Global().RecordStageOpt(
+        (*proj_opts)[i].stats);
   }
   if (wp_all_unchecked && single_frame) {
     // C14: caller proved `StageWpGuard::SatisfiedBy` with
@@ -3558,6 +3617,148 @@ void AnalyzeStageFrames(const LambScalar* filter,
       }
     }
     opt.all_unchecked = true;
+  }
+}
+
+// L3: partitions projection-only `programs` `[0, num_programs)` into per-region
+// groups matching `stage_ir.regions`. Returns a single group whenever there is
+// at most one projection-bearing region (or on malformed region coverage) so
+// single-region stages keep identical IR and cache keys.
+[[nodiscard]] vector<vector<size_t>> BuildProjRegionGroups(
+    const StageProgram& stage_ir, size_t num_programs) {
+  auto single = [&] {
+    vector<size_t> all(num_programs);
+    for (size_t i = 0; i < num_programs; ++i) all[i] = i;
+    return vector<vector<size_t>>{std::move(all)};
+  };
+  if (num_programs < 2U || stage_ir.regions.size() <= 1U) return single();
+  vector<vector<size_t>> groups;
+  vector<uint8_t> seen(num_programs, 0U);
+  size_t total = 0;
+  for (const auto& reg : stage_ir.regions) {
+    if (reg.op_begin > reg.op_end || reg.op_end > stage_ir.ops.size()) {
+      return single();
+    }
+    vector<size_t> grp;
+    for (uint32_t oi = reg.op_begin; oi < reg.op_end; ++oi) {
+      const auto& op = stage_ir.ops[oi];
+      if (op.kind != StageProgram::OpKind::kProject) continue;
+      if (op.scalar_id >= num_programs || seen[op.scalar_id] != 0U) {
+        return single();
+      }
+      seen[op.scalar_id] = 1U;
+      grp.push_back(op.scalar_id);
+      ++total;
+    }
+    if (!grp.empty()) groups.push_back(std::move(grp));
+  }
+  if (total != num_programs || groups.size() <= 1U) return single();
+  return groups;
+}
+
+// L14: when an L3 ROF cut separates `kFilter` from `kProject(i)`, drops cheap
+// duplicable computed `links.sources[i]` entries via `ShouldRematAcrossCut` so
+// they are rematerialized in the projection instead of held live across the
+// cut. `kInput` links remain intact to avoid adding duplicate column-pointer
+// arguments to the inner kernel.
+void ApplyL14RematAcrossCut(const LambScalar& filter,
+                            span<const LambScalar* const> programs,
+                            const StageProgram& stage_ir,
+                            LambScalar::Dominance& links) {
+  if (stage_ir.regions.size() <= 1U || links.sources.empty()) return;
+  uint32_t filter_region = UINT32_MAX;
+  vector<uint32_t> proj_region(programs.size(), UINT32_MAX);
+  for (uint32_t ri = 0; ri < stage_ir.regions.size(); ++ri) {
+    const auto& reg = stage_ir.regions[ri];
+    if (reg.op_begin > reg.op_end || reg.op_end > stage_ir.ops.size()) return;
+    for (uint32_t oi = reg.op_begin; oi < reg.op_end; ++oi) {
+      const auto& op = stage_ir.ops[oi];
+      if (op.kind == StageProgram::OpKind::kFilter) {
+        filter_region = ri;
+      } else if (op.kind == StageProgram::OpKind::kProject &&
+                 op.scalar_id >= 1U && op.scalar_id - 1U < programs.size()) {
+        proj_region[op.scalar_id - 1U] = ri;
+      }
+    }
+  }
+  if (filter_region == UINT32_MAX) return;
+  bool any_cut = false;
+  for (const uint32_t pr : proj_region) {
+    if (pr != UINT32_MAX && pr != filter_region) {
+      any_cut = true;
+      break;
+    }
+  }
+  if (!any_cut) return;
+
+  // `ControlMeta()` is empty when `!filter.HasShortCircuit()`.
+  vector<LambScalar::InstMeta> owned_meta;
+  const auto& meta = links.filter_meta.size() == filter.code.size()
+                         ? links.filter_meta
+                         : (owned_meta = filter.Analyze());
+  using Kind = LambScalar::Kind;
+  constexpr double kMaxCost = 1e12;
+  vector<double> cost(filter.code.size(), 0.0);
+  for (size_t id = 0; id < filter.code.size(); ++id) {
+    const auto& inst = filter.code[id];
+    if (inst.kind == Kind::kInput) {
+      cost[id] = (LambScalar::SliceInput(inst.type) ||
+                  inst.type == ValueType::kNumeric)
+                     ? 8.0
+                     : 0.0;  // kInput stays linked (already loaded).
+      continue;
+    }
+    if (inst.kind == Kind::kImm || inst.kind == Kind::kFrameSlot ||
+        inst.kind == Kind::kNull || inst.kind == Kind::kDerivedFrame) {
+      cost[id] = 0.0;
+      continue;
+    }
+    double c = 1.0;
+    if (inst.kind == Kind::kCallBuiltin) {
+      c = filter.IsInlineBuiltin(id) ? 3.0 : 25.0;
+    } else if (inst.kind == Kind::kInSet || inst.type == ValueType::kNumeric ||
+               (inst.kind == Kind::kBinary &&
+                LambScalar::SliceInput(filter.code[inst.lhs].type))) {
+      c = 16.0;
+    } else if (inst.kind == Kind::kBinary &&
+               (inst.op == BO::kDivide || inst.op == BO::kModulo)) {
+      c = 8.0;
+    }
+    filter.ForEachOperand(static_cast<uint32_t>(id),
+                          [&](uint32_t child, LambScalar::Mask) {
+                            c = std::min(kMaxCost, c + cost[child]);
+                          });
+    cost[id] = c;
+  }
+
+  for (size_t i = 0; i < programs.size() && i < links.sources.size(); ++i) {
+    if (proj_region[i] == UINT32_MAX || proj_region[i] == filter_region) {
+      continue;
+    }
+    auto& src_vec = links.sources[i];
+    const LambScalar& prog = *programs[i];
+    for (size_t id = 0; id < src_vec.size(); ++id) {
+      if (src_vec[id] == 0U) continue;
+      const uint32_t fid = src_vec[id] - 1U;
+      if (fid >= filter.code.size()) continue;
+      const auto& inst = prog.code[id];
+      if (inst.kind == Kind::kInput) continue;
+      const bool has_fatal = meta[fid].HasFatal();
+      const bool can_dup =
+          !has_fatal && !LambScalar::SliceInput(inst.type) &&
+          inst.type != ValueType::kNumeric && inst.kind != Kind::kInSet &&
+          !(inst.kind == Kind::kCallBuiltin && !prog.IsInlineBuiltin(id));
+      const bool error_free = !has_fatal && !meta[fid].MayError();
+      // LinkPassingRows only links definitions that must have succeeded on
+      // every passing lane, so non-fatal ops are proven OK upstream.
+      if (ShouldRematAcrossCut(can_dup, error_free,
+                               /*proven_ok_upstream=*/!has_fatal, cost[fid],
+                               /*scratch_write_cost=*/2.0,
+                               /*scratch_read_cost=*/2.0,
+                               /*l1_pressure_cost=*/1.0)) {
+        src_vec[id] = 0U;
+      }
+    }
   }
 }
 
@@ -3701,8 +3902,10 @@ OptK JitInt64Kernels::Impl::Compile(
                            : ((!columns.empty() && !has_packed_decimal)
                                   ? columns[0]
                                   : span<const size_t>{});
-      (void)LowerLambScalarForExec(
+      const StageOptStats fstats = LowerLambScalarForExec(
           lowered_filter, {.root_true_only = true, .input_columns = f_cols});
+      if (compile_on_miss)
+        jit_detail::JitStatsRegistry::Global().RecordStageOpt(fstats);
       if (!lowered_filter.outputs.empty() || !lowered_filter.Valid() ||
           !lowered_filter.IsPredicate()) {
         return std::nullopt;
@@ -3718,9 +3921,11 @@ OptK JitInt64Kernels::Impl::Compile(
             (!columns.empty() && !has_packed_decimal)
                 ? columns[filter_offset + i]
                 : span<const size_t>{};
-        (void)LowerLambScalarForExec(
+        const StageOptStats pstats = LowerLambScalarForExec(
             lowered_programs.back(),
             {.root_true_only = false, .input_columns = p_cols});
+        if (compile_on_miss)
+          jit_detail::JitStatsRegistry::Global().RecordStageOpt(pstats);
         if (!lowered_programs.back().Valid() ||
             (!lowered_programs.back().outputs.empty() &&
              programs.size() != 1U)) {
@@ -3883,12 +4088,38 @@ OptK JitInt64Kernels::Impl::Compile(
     append(program);
   }
   key.push_back(static_cast<char>(stage_ir->CanSinkErrors()));
+  // L3: encode multi-region projection splits only when > 1 projection-bearing
+  // region exists, so single-region planned stages share the unplanned key.
+  if (!filter && use_opt_facts && programs.size() >= 2U &&
+      stage_ir->regions.size() > 1U) {
+    const auto pgroups = BuildProjRegionGroups(*stage_ir, programs.size());
+    if (pgroups.size() > 1U) {
+      key.push_back(1);
+      const auto gc = static_cast<uint32_t>(pgroups.size());
+      key.append(reinterpret_cast<const char*>(&gc), sizeof(gc));
+      for (const auto& grp : pgroups) {
+        const auto gs = static_cast<uint32_t>(grp.size());
+        key.append(reinterpret_cast<const char*>(&gs), sizeof(gs));
+        for (const size_t idx : grp) {
+          const auto u = static_cast<uint32_t>(idx);
+          key.append(reinterpret_cast<const char*>(&u), sizeof(u));
+        }
+      }
+    } else {
+      key.push_back(0);
+    }
+  } else {
+    key.push_back(0);
+  }
   LambScalar::Dominance links;
   if (!columns.empty()) {
     if (!filter || programs.empty()) return std::nullopt;
     auto result = filter->LinkPassingRows(programs, columns);
     if (!result) return std::nullopt;
     links = std::move(*result);
+    if (use_opt_facts && stage_ir->regions.size() > 1U) {
+      ApplyL14RematAcrossCut(*filter, programs, *stage_ir, links);
+    }
   }
   if (has_packed_decimal) {
     for (const auto& alias : links.aliases) {
@@ -12169,123 +12400,166 @@ void CodegenBuilder::EmitStage(
         body_err = u.Or(u.b.CreateOrReduce(res[1]), u.b.CreateOrReduce(res[2]));
       }
     } else if (!filter) {
-      // Projection-only SIMD.
-      if (elide_simd_nulls) {
-        if (all_frames_unchecked) {
-          (void)u.ForLoop(
-              fn, u.I64(0), full_end, u.I64(W), {}, nullptr, "simd.hot",
-              [&](Val* lane_base, const auto&) -> vector<Val*> {
-                for (size_t i = 0; i < programs.size(); ++i) {
-                  Val* ve = vi1(false);
-                  Val* vr = vi1(false);
-                  const auto& out = bindings[i];
-                  const auto& prog = *programs[i];
-                  auto vals = eval_vec(prog, out.cols, out.literals,
-                                       out.derived, empty_bm_words, lane_base,
-                                       u.I64(0), /*all_nn=*/true, &ve, &vr,
-                                       use_opt_facts ? &proj_opts[i] : nullptr);
-                  auto sv = [&](size_t id, size_t out_idx) {
-                    store_vec_lane(vals[id].value, bindings[out_idx].values,
-                                   lane_base);
-                  };
-                  if (prog.outputs.empty())
-                    sv(vals.size() - 1, i);
-                  else
-                    for (size_t j = 0; j < prog.outputs.size(); ++j)
-                      sv(prog.outputs[j], j);
-                }
-                return {};
-              },
-              /*nuw_step=*/true);
-        } else {
-          auto res = u.ForLoop(
-              fn, u.I64(0), full_end, u.I64(W), {vi1(false), vi1(false)},
-              nullptr, "simd.hot",
-              [&](Val* lane_base, const auto& st) -> vector<Val*> {
-                Val* verr = st[0];
-                Val* vrep = st[1];
-                for (size_t i = 0; i < programs.size(); ++i) {
-                  const auto& out = bindings[i];
-                  const auto& prog = *programs[i];
-                  auto vals = eval_vec(prog, out.cols, out.literals,
-                                       out.derived, empty_bm_words, lane_base,
-                                       u.I64(0), /*all_nn=*/true, &verr, &vrep,
-                                       use_opt_facts ? &proj_opts[i] : nullptr);
-                  auto sv = [&](size_t id, size_t out_idx) {
-                    store_vec_lane(vals[id].value, bindings[out_idx].values,
-                                   lane_base);
-                  };
-                  if (prog.outputs.empty())
-                    sv(vals.size() - 1, i);
-                  else
-                    for (size_t j = 0; j < prog.outputs.size(); ++j)
-                      sv(prog.outputs[j], j);
-                }
-                return {verr, vrep};
-              },
-              /*nuw_step=*/true);
-          body_err =
-              u.Or(u.b.CreateOrReduce(res[0]), u.b.CreateOrReduce(res[1]));
-        }
+      // Projection-only SIMD (L3: when `stage_ir.regions` splits >= 2
+      // single-root projections across multiple regions, emit one loop per
+      // region so each loop holds only its own bitmaps and null-word PHIs;
+      // errors OR-reduce into `body_err` for the single post-loop barrier).
+      vector<vector<size_t>> proj_groups;
+      if (use_opt_facts) {
+        proj_groups = BuildProjRegionGroups(stage_ir, programs.size());
       } else {
-        auto res = u.ForLoop(
-            fn, u.I64(0), full_end, u.I64(64), {vi1(false), vi1(false)},
-            nullptr, "simd.w64",
-            [&](Val* blk, const auto& st) -> vector<Val*> {
-              Val* word_idx = u.LShr(blk, u.I64(6));
-              std::unordered_map<Val*, Val*> bmw;
-              for (Val* bm : unique_bitmaps) {
-                bmw.emplace(bm, load_bm_word(bm, word_idx));
+        vector<size_t> all(programs.size());
+        for (size_t i = 0; i < programs.size(); ++i) all[i] = i;
+        proj_groups.push_back(std::move(all));
+      }
+      const bool multi_region = proj_groups.size() > 1U;
+      auto merge_err = [&](Val* ve, Val* vr) {
+        Val* ge = u.Or(u.b.CreateOrReduce(ve), u.b.CreateOrReduce(vr));
+        body_err = (body_err == BFalse(u)) ? ge : u.Or(body_err, ge);
+      };
+      for (const auto& grp : proj_groups) {
+        bool grp_unchecked = use_opt_facts;
+        for (const size_t i : grp) {
+          grp_unchecked &=
+              proj_opts[i].all_unchecked && programs[i]->num_derived == 0;
+        }
+        if (elide_simd_nulls) {
+          if (grp_unchecked) {
+            (void)u.ForLoop(
+                fn, u.I64(0), full_end, u.I64(W), {}, nullptr, "simd.hot",
+                [&](Val* lane_base, const auto&) -> vector<Val*> {
+                  for (const size_t i : grp) {
+                    Val* ve = vi1(false);
+                    Val* vr = vi1(false);
+                    const auto& out = bindings[i];
+                    const auto& prog = *programs[i];
+                    auto vals =
+                        eval_vec(prog, out.cols, out.literals, out.derived,
+                                 empty_bm_words, lane_base, u.I64(0),
+                                 /*all_nn=*/true, &ve, &vr,
+                                 use_opt_facts ? &proj_opts[i] : nullptr);
+                    auto sv = [&](size_t id, size_t out_idx) {
+                      store_vec_lane(vals[id].value, bindings[out_idx].values,
+                                     lane_base);
+                    };
+                    if (prog.outputs.empty())
+                      sv(vals.size() - 1, i);
+                    else
+                      for (size_t j = 0; j < prog.outputs.size(); ++j)
+                        sv(prog.outputs[j], j);
+                  }
+                  return {};
+                },
+                /*nuw_step=*/true);
+          } else {
+            auto res = u.ForLoop(
+                fn, u.I64(0), full_end, u.I64(W), {vi1(false), vi1(false)},
+                nullptr, "simd.hot",
+                [&](Val* lane_base, const auto& st) -> vector<Val*> {
+                  Val* verr = st[0];
+                  Val* vrep = st[1];
+                  for (const size_t i : grp) {
+                    const auto& out = bindings[i];
+                    const auto& prog = *programs[i];
+                    auto vals =
+                        eval_vec(prog, out.cols, out.literals, out.derived,
+                                 empty_bm_words, lane_base, u.I64(0),
+                                 /*all_nn=*/true, &verr, &vrep,
+                                 use_opt_facts ? &proj_opts[i] : nullptr);
+                    auto sv = [&](size_t id, size_t out_idx) {
+                      store_vec_lane(vals[id].value, bindings[out_idx].values,
+                                     lane_base);
+                    };
+                    if (prog.outputs.empty())
+                      sv(vals.size() - 1, i);
+                    else
+                      for (size_t j = 0; j < prog.outputs.size(); ++j)
+                        sv(prog.outputs[j], j);
+                  }
+                  return {verr, vrep};
+                },
+                /*nuw_step=*/true);
+            merge_err(res[0], res[1]);
+          }
+        } else {
+          vector<Val*> grp_bms_storage;
+          if (multi_region && !simd_all_nn) {
+            for (const size_t i : grp) {
+              for (const auto& c : bindings[i].cols) {
+                if (c.bitmap != nullptr &&
+                    std::ranges::find(grp_bms_storage, c.bitmap) ==
+                        grp_bms_storage.end()) {
+                  grp_bms_storage.push_back(c.bitmap);
+                }
               }
-              vector<Val*> pv_inits;
-              pv_inits.reserve(2 + output_count);
-              pv_inits.push_back(st[0]);
-              pv_inits.push_back(st[1]);
-              for (size_t k = 0; k < output_count; ++k)
-                pv_inits.push_back(u.I64(0));
-              auto pv = u.ForLoop(
-                  fn, u.I64(0), u.I64(64), u.I64(W), pv_inits, nullptr,
-                  simd_all_nn ? "simd.hot" : "simd.warm",
-                  [&](Val* off, const auto& ps) -> vector<Val*> {
-                    Val* verr = ps[0];
-                    Val* vrep = ps[1];
-                    vector<Val*> blk_nw(output_count);
-                    for (size_t k = 0; k < output_count; ++k)
-                      blk_nw[k] = ps[2 + k];
-                    Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
-                    for (size_t i = 0; i < programs.size(); ++i) {
-                      const auto& out = bindings[i];
-                      const auto& prog = *programs[i];
-                      auto vals = eval_vec(
-                          prog, out.cols, out.literals, out.derived, bmw,
-                          lane_base, off, simd_all_nn, &verr, &vrep,
-                          use_opt_facts ? &proj_opts[i] : nullptr);
-                      auto sv = [&](size_t id, size_t out_idx) {
-                        store_vec_lane(vals[id].value, bindings[out_idx].values,
-                                       lane_base);
-                        blk_nw[out_idx] = append_vec_null(
-                            blk_nw[out_idx], vals[id].value.is_null, off);
-                      };
-                      if (prog.outputs.empty())
-                        sv(vals.size() - 1, i);
-                      else
-                        for (size_t j = 0; j < prog.outputs.size(); ++j)
-                          sv(prog.outputs[j], j);
-                    }
-                    vector<Val*> ret;
-                    ret.reserve(2 + output_count);
-                    ret.push_back(verr);
-                    ret.push_back(vrep);
-                    for (Val* w : blk_nw) ret.push_back(w);
-                    return ret;
-                  },
-                  /*nuw_step=*/true);
-              for (size_t k = 0; k < output_count; ++k)
-                store_null_word(pv[2 + k], bindings[k], word_idx);
-              return {pv[0], pv[1]};
-            },
-            /*nuw_step=*/true);
-        body_err = u.Or(u.b.CreateOrReduce(res[0]), u.b.CreateOrReduce(res[1]));
+            }
+          }
+          const auto& grp_bms = multi_region ? grp_bms_storage : unique_bitmaps;
+          const size_t grp_nw_cnt = multi_region ? grp.size() : output_count;
+          auto res = u.ForLoop(
+              fn, u.I64(0), full_end, u.I64(64), {vi1(false), vi1(false)},
+              nullptr, "simd.w64",
+              [&](Val* blk, const auto& st) -> vector<Val*> {
+                Val* word_idx = u.LShr(blk, u.I64(6));
+                std::unordered_map<Val*, Val*> bmw;
+                for (Val* bm : grp_bms) {
+                  bmw.emplace(bm, load_bm_word(bm, word_idx));
+                }
+                vector<Val*> pv_inits;
+                pv_inits.reserve(2 + grp_nw_cnt);
+                pv_inits.push_back(st[0]);
+                pv_inits.push_back(st[1]);
+                for (size_t k = 0; k < grp_nw_cnt; ++k)
+                  pv_inits.push_back(u.I64(0));
+                auto pv = u.ForLoop(
+                    fn, u.I64(0), u.I64(64), u.I64(W), pv_inits, nullptr,
+                    simd_all_nn ? "simd.hot" : "simd.warm",
+                    [&](Val* off, const auto& ps) -> vector<Val*> {
+                      Val* verr = ps[0];
+                      Val* vrep = ps[1];
+                      vector<Val*> blk_nw(grp_nw_cnt);
+                      for (size_t k = 0; k < grp_nw_cnt; ++k)
+                        blk_nw[k] = ps[2 + k];
+                      Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
+                      for (size_t gp = 0; gp < grp.size(); ++gp) {
+                        const size_t i = grp[gp];
+                        const auto& out = bindings[i];
+                        const auto& prog = *programs[i];
+                        auto vals = eval_vec(
+                            prog, out.cols, out.literals, out.derived, bmw,
+                            lane_base, off, simd_all_nn, &verr, &vrep,
+                            use_opt_facts ? &proj_opts[i] : nullptr);
+                        auto sv = [&](size_t id, size_t out_idx,
+                                      size_t nw_idx) {
+                          store_vec_lane(vals[id].value,
+                                         bindings[out_idx].values, lane_base);
+                          blk_nw[nw_idx] = append_vec_null(
+                              blk_nw[nw_idx], vals[id].value.is_null, off);
+                        };
+                        if (prog.outputs.empty()) {
+                          sv(vals.size() - 1, i, multi_region ? gp : i);
+                        } else {
+                          for (size_t j = 0; j < prog.outputs.size(); ++j)
+                            sv(prog.outputs[j], j, j);
+                        }
+                      }
+                      vector<Val*> ret;
+                      ret.reserve(2 + grp_nw_cnt);
+                      ret.push_back(verr);
+                      ret.push_back(vrep);
+                      for (Val* w : blk_nw) ret.push_back(w);
+                      return ret;
+                    },
+                    /*nuw_step=*/true);
+                for (size_t k = 0; k < grp_nw_cnt; ++k) {
+                  const size_t out_idx = multi_region ? grp[k] : k;
+                  store_null_word(pv[2 + k], bindings[out_idx], word_idx);
+                }
+                return {pv[0], pv[1]};
+              },
+              /*nuw_step=*/true);
+          merge_err(res[0], res[1]);
+        }
       }
     } else {
       // S7 4-band Word64 for filter + project:
