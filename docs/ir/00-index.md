@@ -55,7 +55,7 @@ Cascades が物理プランを選び、LambIR がその実現方法を決める�
 | [74-lambir.md](74-lambir.md) | **LambIR（設計案）**。上位の IR を HighProgram を土台にした 1 層にまとめ、関係・ステージ・圧縮列を同じ IR の命令の種類として持つ。行対応と MVCC 可視性、状態の公開、編集と分析の無効化、見積もり、キャッシュと実行の寿命、実行中の再最適化と JIT フック（4.12、4.13）、物理特性と CPU キャッシュを考慮した計画（4.14〜4.17）、書き込みと並列ハッシュ構築（4.18〜4.20）、LLVM IR の直接生成・スカラー式の完全対応・圧縮列の 2 段境界・ウォーム実行基盤とブロッキング演算高速化（6.1〜6.7）、分野別の完了条件（10〜10.4）、決定事項と今後の評価（11） |
 | [75-distributed.md](75-distributed.md) | **分散実行（設計案）**。S3 上の不変データを対象に、スピルと交換で共通の論理区画、ステージごとの台数選択、1 台での完遂、プールのスケジューラ、断片の再実行、移行順序、TPC-DS SF10000 の試算 |
 | [76-lambir-proposal.md](76-lambir-proposal.md) | 単機 OOC と HTAP の設計レビュー記録 |
-| [77-optimization-rules.md](77-optimization-rules.md) | 共有解析、上流 3 規則と LambIR 86 原子規則（維持 38・分割 24・新規 24、7 直交軸・6 フェーズ）、停止条件 |
+| [77-optimization-rules.md](77-optimization-rules.md) | 共有解析、上流 `U1–U3`・基盤契約 `U4a–U4d` と LambIR 127 原子規則（既存 86［維持 38・分割 24・新規 24］＋新規 41、予約親 10 不変、7 直交軸・6 フェーズ・16 パス・`実態` 列付き）、停止条件 |
 | [78-verification.md](78-verification.md) | Lean・TLA+、差分試験、LLVM IR と性能の確認 |
 | [79-lambir-roadmap.md](79-lambir-roadmap.md) | **実装順と進捗**。Wave 0〜5 の依存関係、削除対象、完了条件 |
 | [80-low-spec-v0.1.md](80-low-spec-v0.1.md) | **旧案・実装記録**。汎用 Low IR は移植しない。現行の設計は [74 §6](74-lambir.md) を参照 |
