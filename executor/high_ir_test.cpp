@@ -19413,5 +19413,125 @@ TEST(HighProgramTest, ImportHighPerKeyCollationAndLoweringAdmission) {
   EXPECT_FALSE(la::CanLowerBitmapScan(0, lit_pred));
   EXPECT_FALSE(la::CanLowerBitmapScan(1, slot_pred));
 }
+
+TEST(HighProgramTest, ShrinkFixpointUnlocksBoundedSortAfterEmptyFold) {
+  const Schema sc("a", {Column(ColumnName("a", "k"), ValueType::kInt64)});
+  auto make_code = [&]() {
+    HighProgram::Tail code;
+    LambOp vals;
+    vals.op = HighOp::kValues;
+    vals.schema = sc;
+    vals.attrs = std::make_shared<const std::vector<Row>>(
+        std::vector<Row>{Row({Value(int64_t{3})}), Row({Value(int64_t{1})}),
+                         Row({Value(int64_t{2})}), Row({Value(int64_t{4})})});
+    code.push_back(std::move(vals));
+
+    LambOp ord;
+    ord.op = HighOp::kOrder;
+    ord.schema = sc;
+    ord.inputs = {{0, {}, {}}};
+    ord.attrs = LambOrdering{
+        {{ColumnValueExp("a.k"), true, true, Collation::kNone}}, 0};
+    code.push_back(std::move(ord));
+
+    LambOp slice;
+    slice.op = HighOp::kSlice;
+    slice.schema = sc;
+    slice.inputs = {{1, {}, {}}};
+    slice.attrs = LambSlice{2, 0};
+    code.push_back(std::move(slice));
+
+    LambOp empty;
+    empty.op = HighOp::kEmpty;
+    empty.schema = sc;
+    code.push_back(std::move(empty));
+
+    LambOp inter;
+    inter.op = HighOp::kSet;
+    inter.schema = sc;
+    inter.inputs = {{1, {}, {}}, {3, {}, {}}};
+    inter.attrs.emplace<LambSet>().operation = SetOperationKind::kIntersect;
+    code.push_back(std::move(inter));
+
+    LambOp uni;
+    uni.op = HighOp::kSet;
+    uni.schema = sc;
+    uni.inputs = {{2, {}, {}}, {4, {}, {}}};
+    uni.attrs.emplace<LambSet>().operation = SetOperationKind::kUnionAll;
+    code.push_back(std::move(uni));
+    return code;
+  };
+
+  const HighProgram reusable =
+      LambEditor(make_code(), {}, LambBinding::kReusable).Finish();
+  const HighProgram stmt =
+      LambEditor(make_code(), {}, LambBinding::kStatement).Finish();
+
+  ASSERT_SUCCESS(reusable.GetStatus());
+  ASSERT_SUCCESS(stmt.GetStatus());
+  EXPECT_NE(reusable.Explain().find("bounded_sort(rewritten=0)"),
+            std::string::npos)
+      << reusable.Explain();
+  EXPECT_NE(stmt.Explain().find("empty_fold(rewritten=1)"), std::string::npos)
+      << stmt.Explain();
+  EXPECT_NE(stmt.Explain().find("bounded_sort(rewritten=1)"), std::string::npos)
+      << stmt.Explain();
+  EXPECT_TRUE(std::ranges::any_of(stmt.Instructions(), [](const LambOp& op) {
+    return op.op == HighOp::kTopN;
+  }));
+}
+
+TEST(HighProgramTest,
+     ShrinkFixpointKeepsSingleSidedR11IdempotentAcrossCompact) {
+  const Schema lschema("l", {Column(ColumnName("l", "a"), ValueType::kInt64),
+                             Column(ColumnName("l", "c"), ValueType::kInt64)});
+  const Schema rschema("r", {Column(ColumnName("r", "b"), ValueType::kInt64),
+                             Column(ColumnName("r", "d"), ValueType::kInt64)});
+  HighProgram::Tail code;
+  LambOp lv;
+  lv.op = HighOp::kValues;
+  lv.schema = lschema;
+  lv.attrs = std::make_shared<const std::vector<Row>>(
+      std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{9})}),
+                       Row({Value(int64_t{2}), Value(int64_t{1})})});
+  code.push_back(std::move(lv));
+  LambOp rv;
+  rv.op = HighOp::kValues;
+  rv.schema = rschema;
+  rv.attrs = std::make_shared<const std::vector<Row>>(
+      std::vector<Row>{Row({Value(int64_t{10}), Value(int64_t{5})})});
+  code.push_back(std::move(rv));
+  LambOp join;
+  join.op = HighOp::kJoin;
+  join.schema = lschema + rschema;
+  join.inputs = {{0, {}, {}}, {1, {}, {}}};
+  join.predicate = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("l.a"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(ColumnValueExp("l.c"), BinaryOperation::kLessThan,
+                          ColumnValueExp("r.d")));
+  auto meta = std::make_shared<HighJoin>();
+  meta->kind = JoinKind::kInner;
+  meta->nested_loop = true;
+  join.attrs = std::move(meta);
+  code.push_back(std::move(join));
+
+  const HighProgram prog =
+      LambEditor(std::move(code), {}, LambBinding::kStatement).Finish();
+
+  ASSERT_SUCCESS(prog.GetStatus());
+  const std::string exp = prog.Explain();
+  EXPECT_NE(exp.find("lamb:R11=1"), std::string::npos) << exp;
+  EXPECT_EQ(exp.find("lamb:R11=2"), std::string::npos) << exp;
+  const auto mask_l_count = std::ranges::count_if(
+      prog.Instructions(),
+      [](const LambOp& op) { return op.label == "DisjunctiveMaskL"; });
+  const auto mask_r_count = std::ranges::count_if(
+      prog.Instructions(),
+      [](const LambOp& op) { return op.label == "DisjunctiveMaskR"; });
+  EXPECT_EQ(mask_l_count, 1);
+  EXPECT_EQ(mask_r_count, 0);
+}
 }  // namespace
 }  // namespace tinylamb

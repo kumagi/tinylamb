@@ -4380,14 +4380,24 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
     }
     if (!schema_matches) continue;
 
-    const std::string lmask_name = "__r11_lmask_" + std::to_string(id);
-    const std::string rmask_name = "__r11_rmask_" + std::to_string(id);
-    if (lschema.Offset(ColumnName("", lmask_name)) >= 0 ||
-        rschema.Offset(ColumnName("", lmask_name)) >= 0 ||
-        lschema.Offset(ColumnName("", rmask_name)) >= 0 ||
-        rschema.Offset(ColumnName("", rmask_name)) >= 0) {
+    // Compact() inside the shrink fixpoint loop can renumber `id`, so skip any
+    // join whose inputs already carry an R11 mask column (DisjunctiveUnmask
+    // strips mask columns from the join output, leaving parent joins eligible).
+    auto has_r11_mask = [](const Schema& sc) {
+      for (size_t c = 0; c < sc.ColumnCount(); ++c) {
+        const std::string_view cname = sc.GetColumn(c).Name().name;
+        if (cname.starts_with("__r11_lmask_") ||
+            cname.starts_with("__r11_rmask_")) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (has_r11_mask(lschema) || has_r11_mask(rschema)) {
       continue;
     }
+    const std::string lmask_name = "__r11_lmask_" + std::to_string(id);
+    const std::string rmask_name = "__r11_rmask_" + std::to_string(id);
 
     const auto branches = SplitOrBranches(n.predicate, 64);
     if (branches.size() < 2) continue;
@@ -4661,49 +4671,67 @@ HighProgram::HighProgram(std::vector<LambOp> instructions) {
 void HighProgram::RunLambPipeline(LambEditor&& edit) {
   status_ = edit.GetStatus();
   if (Valid() && !edit.nodes_.empty()) {
-    // R1 (minimal): drop pure identity kMap nodes before R3/R7 so guaranteed
-    // predicates and sort demand flow directly across them.
-    if (auto removed = edit.EliminateIdentityMaps(); removed.HasValue())
-      passes_.removed_identity_maps = removed.Value();
-    else
-      status_ = removed.GetStatus();
-  }
-  if (Valid() && !edit.nodes_.empty()) {
-    // R3 consumes guaranteed predicates forward. R7 propagates demand
-    // backward through the residual predicates of that same revision.
-    // A bounded sort preserves every guarantee of the unbounded sort,
-    // so R7 never invalidates R3's evidence.
-    LambEditor::ShrinkPlan plan{edit.Revision(), {}, {}};
-    edit.AnalyzeFilters(plan);
-    edit.AnalyzeSortDemand(plan);
-    passes_.rewritten_filters = plan.redundant.size();
-    passes_.bounded_sorts = plan.sorts.size();
-    status_ = edit.ApplyShrink(std::move(plan));
-    // R4a (minimal): fold proven-empty branches on statement-bound programs.
-    // Reusable imports preserve logical operators for subsequent edits.
-    if (Valid() && edit.binding_ == LambBinding::kStatement) {
-      if (auto folded = edit.FoldEmptyBranches(); folded.HasValue())
-        passes_.folded_empty = folded.Value();
-      else
-        status_ = folded.GetStatus();
-      if (Valid()) {
+    // Bounded fixpoint over R1 (identity maps), R3/R7 (redundant filters &
+    // bounded sorts), R4a (empty branches), R2 (const cols), and R11
+    // (disjunctive branch masks) so later rewrites unlock earlier ones.
+    constexpr size_t kMaxShrinkPasses = 4;
+    for (size_t iter = 0;
+         iter < kMaxShrinkPasses && Valid() && !edit.nodes_.empty(); ++iter) {
+      size_t iter_edits = 0;
+      if (auto removed = edit.EliminateIdentityMaps(); removed.HasValue()) {
+        passes_.removed_identity_maps += removed.Value();
+        iter_edits += removed.Value();
+      } else {
+        status_ = removed.GetStatus();
+        break;
+      }
+      // R3 consumes guaranteed predicates forward. R7 propagates demand
+      // backward through the residual predicates of that same revision.
+      // A bounded sort preserves every guarantee of the unbounded sort,
+      // so R7 never invalidates R3's evidence.
+      LambEditor::ShrinkPlan plan{edit.Revision(), {}, {}};
+      edit.AnalyzeFilters(plan);
+      edit.AnalyzeSortDemand(plan);
+      const size_t redundant_count = plan.redundant.size();
+      const size_t bounded_count = plan.sorts.size();
+      passes_.rewritten_filters += redundant_count;
+      passes_.bounded_sorts += bounded_count;
+      iter_edits += redundant_count + bounded_count;
+      status_ = edit.ApplyShrink(std::move(plan));
+      if (!Valid()) break;
+      // R4a (minimal): fold proven-empty branches on statement-bound programs.
+      // Reusable imports preserve logical operators for subsequent edits.
+      if (edit.binding_ == LambBinding::kStatement) {
+        if (auto folded = edit.FoldEmptyBranches(); folded.HasValue()) {
+          passes_.folded_empty += folded.Value();
+          iter_edits += folded.Value();
+        } else {
+          status_ = folded.GetStatus();
+          break;
+        }
         if (auto elided = edit.ElideConstantColumns(); elided.HasValue()) {
-          passes_.elided_const_cols = elided.Value();
+          passes_.elided_const_cols += elided.Value();
+          iter_edits += elided.Value();
         } else {
           status_ = elided.GetStatus();
+          break;
         }
-      }
-      if (Valid()) {
         if (auto masked = edit.ApplyDisjunctiveBranchMasks();
             masked.HasValue()) {
-          passes_.disjunctive_masks = masked.Value();
+          passes_.disjunctive_masks += masked.Value();
+          iter_edits += masked.Value();
         } else {
           status_ = masked.GetStatus();
+          break;
         }
       }
+      if (edit.needs_compact_) {
+        status_ = edit.Compact();
+        if (!Valid()) break;
+      }
+      if (iter_edits == 0) break;
     }
     passes_.revision = edit.Revision();
-    if (Valid() && edit.needs_compact_) status_ = edit.Compact();
     if (Valid()) {
       (void)edit.Cardinalities();
       passes_.reanalyzed = edit.analyses_.reanalyzed;
