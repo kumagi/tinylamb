@@ -3636,21 +3636,71 @@ TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {
             }));
   }
 
-  // SUM(INT64/UINT64/DOUBLE/NUMERIC) and AVG(INT64/DOUBLE) fail closed until
-  // executor/plan expose Int128 / ExactF64Sum / unsigned kSum partial states.
-  for (const auto& [at, col] :
-       std::vector<std::pair<AggregationType, const char*>>{
-           {AggregationType::kSum, "v"},
-           {AggregationType::kSum, "u"},
-           {AggregationType::kSum, "d"},
-           {AggregationType::kSum, "n"},
-           {AggregationType::kAvg, "v"},
-           {AggregationType::kAvg, "d"}}) {
+  // INT64, UINT64, and DOUBLE SUM/AVG push via kPartial (kBytes) -> kFinal
+  // without COALESCE; NUMERIC SUM/AVG stays fail-closed.
+  struct Case {
+    AggregationType at;
+    const char* col;
+    const char* elem;
+  };
+  for (const Case& c : {Case{AggregationType::kSum, "v", "INT64"},
+                        Case{AggregationType::kSum, "u", "UINT64"},
+                        Case{AggregationType::kSum, "d", "FLOAT64"},
+                        Case{AggregationType::kAvg, "v", "INT64"},
+                        Case{AggregationType::kAvg, "d", "FLOAT64"}}) {
+    const AggregationType at = c.at;
+    const char* col = c.col;
+    const char* elem = c.elem;
     auto [search, root] = make_memo(
         {ColumnValueExp(ColumnName("l", "g"))},
         {NamedExpression("g", ColumnValueExp(ColumnName("l", "g"))),
          NamedExpression("m", AggregateExpressionExp(
                                   at, ColumnValueExp(ColumnName("r", col))))});
+    const Memo& m = search.GetMemo();
+    bool saw_partial_and_final = false;
+    for (const LogicalExpression& e : m.Get(root).expressions) {
+      if (e.operation != LogicalOperator::kAggregation ||
+          e.children.size() != 1 ||
+          !m.Get(e.children[0]).tag.starts_with("eager_agg_left_join:")) {
+        continue;
+      }
+      bool fin_ok = false;
+      for (const NamedExpression& t : e.target_list) {
+        if (t.name == "m" && t.expression &&
+            t.expression->Type() == TypeTag::kAggregateExp) {
+          const auto& fa = t.expression->AsAggregateExpression();
+          fin_ok = fa.GetPartialMode() == PartialAggMode::kFinal &&
+                   fa.ArrayElementSqlType() == elem;
+        }
+      }
+      bool pre_ok = false;
+      for (const LogicalExpression& oe : m.Get(e.children[0]).expressions) {
+        if (oe.operation != LogicalOperator::kOuterJoin ||
+            oe.children.size() != 2) {
+          continue;
+        }
+        for (const LogicalExpression& pe : m.Get(oe.children[1]).expressions) {
+          for (const NamedExpression& pt : pe.target_list) {
+            if (pt.expression &&
+                pt.expression->Type() == TypeTag::kAggregateExp) {
+              const auto& pa = pt.expression->AsAggregateExpression();
+              pre_ok = pa.GetPartialMode() == PartialAggMode::kPartial &&
+                       pa.ArrayElementSqlType() == elem;
+            }
+          }
+        }
+      }
+      saw_partial_and_final = saw_partial_and_final || (fin_ok && pre_ok);
+    }
+    EXPECT_TRUE(saw_partial_and_final) << col;
+  }
+  for (const AggregationType at :
+       {AggregationType::kSum, AggregationType::kAvg}) {
+    auto [search, root] = make_memo(
+        {ColumnValueExp(ColumnName("l", "g"))},
+        {NamedExpression("g", ColumnValueExp(ColumnName("l", "g"))),
+         NamedExpression("m", AggregateExpressionExp(
+                                  at, ColumnValueExp(ColumnName("r", "n"))))});
     const Memo& m = search.GetMemo();
     const bool pushed = std::ranges::any_of(
         m.Get(root).expressions, [&](const LogicalExpression& e) {
@@ -3659,11 +3709,11 @@ TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {
                       .tag.starts_with("eager_agg_left_join:") ||
                   m.Get(e.children[0]).tag.starts_with("eager_final_agg:"));
         });
-    EXPECT_FALSE(pushed) << col;
+    EXPECT_FALSE(pushed);
   }
 }
 
-TEST(CascadesTest, EagerAggInnerAndLeftPreservedFailClosedForSumAndAvg) {
+TEST(CascadesTest, EagerAggInnerAndLeftPreservedPushPartialSumAndAvg) {
   auto unsigned_col = [](const char* n) {
     Column c(n, ValueType::kInt64);
     c.SetUnsigned(true);
@@ -3720,12 +3770,13 @@ TEST(CascadesTest, EagerAggInnerAndLeftPreservedFailClosedForSumAndAvg) {
   };
 
   for (bool lo : {false, true}) {
-    EXPECT_FALSE(has_eager(AggregationType::kSum, "vi", lo));
-    EXPECT_FALSE(has_eager(AggregationType::kSum, "vu", lo));
-    EXPECT_FALSE(has_eager(AggregationType::kSum, "vd", lo));
+    EXPECT_TRUE(has_eager(AggregationType::kSum, "vi", lo));
+    EXPECT_TRUE(has_eager(AggregationType::kSum, "vu", lo));
+    EXPECT_TRUE(has_eager(AggregationType::kSum, "vd", lo));
     EXPECT_FALSE(has_eager(AggregationType::kSum, "vn", lo));
-    EXPECT_FALSE(has_eager(AggregationType::kAvg, "vi", lo));
-    EXPECT_FALSE(has_eager(AggregationType::kAvg, "vd", lo));
+    EXPECT_TRUE(has_eager(AggregationType::kAvg, "vi", lo));
+    EXPECT_TRUE(has_eager(AggregationType::kAvg, "vd", lo));
+    EXPECT_FALSE(has_eager(AggregationType::kAvg, "vn", lo));
   }
 }
 

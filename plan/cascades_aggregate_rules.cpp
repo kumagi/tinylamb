@@ -15,6 +15,7 @@
 #include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -188,6 +189,45 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     std::string array_elem_type;
     std::optional<Col> strict_count_col;
     bool nonnull_row_count{false};
+    bool is_partial_sum_avg{false};
+  };
+  auto resolve_sum_avg_elem_type = [&](const AggregateExpression& a) -> Str {
+    const Expr& ch = a.Child();
+    if (!ch) {
+      return "";
+    }
+    if (IsCol(ch)) {
+      const Col& c = ColOf(ch);
+      const auto& schemas = m.GetTableSchemas();
+      if (const auto it = schemas.find(c.schema); it != schemas.end()) {
+        const int off = it->second.Offset(Col("", c.name));
+        if (off >= 0 && static_cast<size_t>(off) < it->second.ColumnCount()) {
+          const Column& col = it->second.GetColumn(static_cast<size_t>(off));
+          if (col.Type() == VT::kInt64) {
+            return col.IsUnsigned() ? "UINT64" : "INT64";
+          }
+          if (col.Type() == VT::kDouble) {
+            return "FLOAT64";
+          }
+          return "";
+        }
+      }
+      return "";
+    }
+    if (ch->Type() == Tag::kCastExp) {
+      const Str up = AsciiToUpper(ch->AsCastExpression().TargetTypeName());
+      if (up == "INT64" || up == "BIGINT") {
+        return "INT64";
+      }
+      if (up == "UINT64") {
+        return "UINT64";
+      }
+      if (up == "FLOAT64" || up == "DOUBLE") {
+        return "FLOAT64";
+      }
+      return "";
+    }
+    return "";
   };
   TVec pre_tgts, fin_tgts;
   std::vector<AggItem> agg_items;
@@ -203,30 +243,37 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return;
     }
     const auto& a = t.expression->AsAggregateExpression();
-    // Fail closed on SUM/AVG until executor/plan expose non-overflowing,
-    // non-rounding partial-state representations:
-    // - INT64 SUM calls FinalizeInt64Sum at pre-agg end (needs Int128 partial).
-    // - UINT64 SUM loses IsUnsigned() in AggregationPlan::GenerateSchema().
-    // - DOUBLE SUM/AVG calls SumAsDouble (rounds/errors; no ExactF64Sum
-    //   partial state or ExactF64Sum::AddScaled).
-    // - NUMERIC SUM/AVG checks Numeric128::Add overflow per row/merge.
-    // - AVG lacks single-division (sum, count) finalization.
-    // - GroupJoin (K11) needs LogicalOperator::kGroupJoin in cascades.hpp /
-    //   implementation_rules.cpp / executor/.
     if (a.Distinct() || !SimpleAgg(a) ||
-        (a.GetType() != AT::kCount && a.GetType() != AT::kMin &&
-         a.GetType() != AT::kMax) ||
+        a.GetPartialMode() != PartialAggMode::kNone ||
         (a.Child() && !IsCol(a.Child()) &&
          !SafePlannerExpression(m, a.Child())) ||
         !CollectSchemas(t.expression, &agg_reqs, /*allow_star=*/true)) {
       return;
     }
+    const bool is_sum_avg =
+        (a.GetType() == AT::kSum || a.GetType() == AT::kAvg);
+    if (!is_sum_avg && a.GetType() != AT::kCount && a.GetType() != AT::kMin &&
+        a.GetType() != AT::kMax) {
+      return;
+    }
+    // Fail closed on NUMERIC SUM/AVG (per-row checked Numeric128::Add) and
+    // unknown/non-INT64/UINT64/DOUBLE SUM/AVG. INT64, UINT64, and DOUBLE
+    // SUM/AVG use exact kPartial (ValueType::kBytes: Int128 / ExactF64Sum /
+    // count) -> kFinal (single final range/Inf check and single division).
+    Str elem_type = a.ArrayElementSqlType();
+    if (is_sum_avg) {
+      elem_type = resolve_sum_avg_elem_type(a);
+      if (elem_type.empty()) {
+        return;
+      }
+    }
     AggItem item{.out_name = t.name,
                  .synth = "$pre_agg_" + IntegerToString(pidx++),
                  .type = a.GetType(),
-                 .array_elem_type = a.ArrayElementSqlType(),
+                 .array_elem_type = elem_type,
                  .strict_count_col = std::nullopt,
-                 .nonnull_row_count = false};
+                 .nonnull_row_count = false,
+                 .is_partial_sum_avg = is_sum_avg};
     if (a.GetType() == AT::kCount) {
       if (!a.Child() || (IsConst(a.Child()) && !ValOf(a.Child()).IsNull())) {
         item.nonnull_row_count = true;
@@ -237,10 +284,18 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         right_outer_aggs_ok = false;
       }
     }
-    pre_tgts.emplace_back(item.synth, CloneAggregate(a, false));
+    auto pre = CloneAggregate(a, false);
+    if (is_sum_avg) {
+      pre->SetPartialMode(PartialAggMode::kPartial);
+      pre->SetArrayElementSqlType(item.array_elem_type);
+    }
+    pre_tgts.emplace_back(item.synth, std::move(pre));
     auto fa = std::make_shared<AggregateExpression>(
         a.GetType() == AT::kCount ? AT::kSum : a.GetType(),
         ColumnValueExp(Col("", item.synth)), false);
+    if (is_sum_avg) {
+      fa->SetPartialMode(PartialAggMode::kFinal);
+    }
     fa->SetArrayElementSqlType(item.array_elem_type);
     fin_tgts.emplace_back(t.name, std::move(fa));
     agg_items.push_back(std::move(item));
@@ -366,6 +421,9 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
           auto fa = std::make_shared<AggregateExpression>(
               item.type == AT::kCount ? AT::kSum : item.type,
               std::move(fin_arg), false);
+          if (item.is_partial_sum_avg) {
+            fa->SetPartialMode(PartialAggMode::kFinal);
+          }
           fa->SetArrayElementSqlType(item.array_elem_type);
           ro_fin_tgts.emplace_back(fin_name, std::move(fa));
           if (needs_ro_coalesce_proj) {

@@ -1273,8 +1273,8 @@ TEST(CascadesTest, EagerAggregationOverJoinPushesTwoStagePreAgg) {
   EXPECT_TRUE(OffersEagerAggregation(AggregationType::kMax, "dept.region"));
 }
 
-TEST(CascadesTest, EagerAggregationSkipsSumEvenWithUniqueJoinPartner) {
-  EXPECT_FALSE(OffersEagerAggregation(AggregationType::kSum, "sales.region"));
+TEST(CascadesTest, EagerAggregationPushesPartialSumWithUniqueJoinPartner) {
+  EXPECT_TRUE(OffersEagerAggregation(AggregationType::kSum, "sales.region"));
 }
 
 TEST(CascadesTest, OuterJoinRightSelfEqualityDoesNotCertifyLeftCandidateKey) {
