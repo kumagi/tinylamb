@@ -528,10 +528,9 @@ class Finding:
     return (self.header, self.symbol, self.category)
 
 
-# Grounded in live `opt/unified-v3` @ `9ff8573b` + `p1/1j-licm-followup` @ `5ad3de92`
-# (153 entries across 23 always-on governed headers; 0 due G0, 0 due G1; down
-# from 174 at `g0-base` and 191 at `7c4cde52`, while expanding governed headers
-# 17 -> 23).
+# Grounded in live `opt/unified-v3` @ `00c779b8` + `p2/jit-2j-slice-b3` @ `b911858f`
+# (105 entries across 23 always-on governed headers; 0 due G0, 0 due G1, 0 due G2;
+# down from 153 at `g1-base`, 174 at `g0-base`, and 191 at `7c4cde52`).
 # Strictly monotonic-decreasing: never add entries (outside coordinator-approved
 # `DEFAULT_BASELINE_EXEMPTIONS`) or bump `due_phase`.
 # `due_phase` is the gate by which the item MUST be deleted or wired:
@@ -547,28 +546,14 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     # --- executor/detail/rpt_transfer_graph.hpp ---
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::components_solved", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::root_node", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
-    # --- expression/jit.hpp ---
-    ("expression/jit.hpp", "JitGroupAggKernel::AggCount", "zero_caller"): AllowEntry(2, "delete", "2-J retires standalone JitGroupAggKernel"),
-    ("expression/jit.hpp", "JitGroupAggKernel::RecordBytes", "zero_caller"): AllowEntry(2, "wire", "0-J2/2-J state_bytes sizing or retire with JitGroupAggKernel"),
     # --- expression/op_traits.hpp (locked 1-S G6 contract; promoted at G1) ---
-    ("expression/op_traits.hpp", "AggregateTraits::count_decomposable", "write_only"): AllowEntry(2, "wire", "2-J/3-C G6 aggregate decomposability contract"),
-    ("expression/op_traits.hpp", "AggregateTraits::ignores_nulls_default", "write_only"): AllowEntry(2, "wire", "2-J G6 aggregate null-handling contract"),
     ("expression/op_traits.hpp", "AggregateTraits::order_sensitive", "write_only"): AllowEntry(3, "wire", "3-C G6 order-sensitive aggregate contract"),
-    ("expression/op_traits.hpp", "AggregateTraits::self_decomposable", "write_only"): AllowEntry(2, "wire", "2-J/3-C G6 aggregate decomposability contract"),
-    ("expression/op_traits.hpp", "AggregateTraits::supports_partial_mode", "write_only"): AllowEntry(2, "wire", "2-J/3-C G6 PartialAggMode capability contract"),
     ("expression/op_traits.hpp", "OpTraits::injective", "write_only"): AllowEntry(3, "wire", "3-J C4 dict-functor injectivity contract"),
     ("expression/op_traits.hpp", "OpTraits::monotonicity", "write_only"): AllowEntry(3, "wire", "3-J C4 dict-functor monotonicity contract"),
     # --- expression/phys_type.hpp (locked Q10=B/U4 contract; promoted at G1) ---
     ("expression/phys_type.hpp", "PhysType::DictCode", "zero_caller"): AllowEntry(3, "wire", "3-J C1/C7 dict-code join physical type"),
     ("expression/phys_type.hpp", "PhysType::RowRef", "zero_caller"): AllowEntry(3, "wire", "3-J/4-J R9 RowRef physical type (wire or prune by G3)"),
     # --- expression/stage_opt.hpp ---
-    ("expression/stage_opt.hpp", "FusionSpan::begin_node", "unused_field"): AllowEntry(2, "wire", "2-J L1/L2 maximal fusion"),
-    ("expression/stage_opt.hpp", "FusionSpan::end_node", "unused_field"): AllowEntry(2, "wire", "2-J L1/L2 maximal fusion"),
-    ("expression/stage_opt.hpp", "FusionSpan::node_count", "unused_field"): AllowEntry(2, "wire", "2-J L1/L2 maximal fusion"),
-    ("expression/stage_opt.hpp", "AffineAggFactor::offset_c", "write_only"): AllowEntry(2, "wire", "2-J E7b affine SUM factoring"),
-    ("expression/stage_opt.hpp", "AffineAggFactor::proof_strength", "write_only"): AllowEntry(2, "wire", "2-J E7b affine SUM factoring"),
-    ("expression/stage_opt.hpp", "AffineAggFactor::scale_a", "write_only"): AllowEntry(2, "wire", "2-J E7b affine SUM factoring"),
-    ("expression/stage_opt.hpp", "AffineAggFactor::x_input_slot", "write_only"): AllowEntry(2, "wire", "2-J E7b affine SUM factoring"),
     ("expression/stage_opt.hpp", "CodecAggPlan::allow_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
     ("expression/stage_opt.hpp", "CodecAggPlan::can_push_summary", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
     ("expression/stage_opt.hpp", "CodecAggPlan::dict_two_stage_local", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
@@ -581,12 +566,6 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/stage_opt.hpp", "CodecStagePlan::pin_plan", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "CodecStagePlan::pred_plans", "write_only"): AllowEntry(3, "wire", "3-J C3 codec predicate pushdown"),
     ("expression/stage_opt.hpp", "CodecStagePlan::remat_recommended", "write_only"): AllowEntry(3, "wire", "3-J C1-C7/L14 integration"),
-    ("expression/stage_opt.hpp", "ConditionalAggMask::empty_is_zero", "write_only"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
-    ("expression/stage_opt.hpp", "ConditionalAggMask::has_value_expr", "write_only"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
-    ("expression/stage_opt.hpp", "ConditionalAggMask::is_count_one", "write_only"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
-    ("expression/stage_opt.hpp", "ConditionalAggMask::pred_id", "write_only"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
-    ("expression/stage_opt.hpp", "ConditionalAggMask::value_id", "write_only"): AllowEntry(2, "wire", "2-J K9 conditional agg mask (unmasked when InRangeHint deleted)"),
-    ("expression/stage_opt.hpp", "ConditionalAggMask::zero_on_false", "write_only"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
     ("expression/stage_opt.hpp", "DictFunctorPlan::invalidates_order", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
     ("expression/stage_opt.hpp", "DictFunctorPlan::invalidates_uniqueness", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
     ("expression/stage_opt.hpp", "DictFunctorPlan::monotonicity", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
@@ -596,51 +575,24 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/stage_opt.hpp", "DictJoinPlan::check_partial_frozen_exceptions", "write_only"): AllowEntry(3, "wire", "3-J C7 dict-code join"),
     ("expression/stage_opt.hpp", "DictJoinPlan::many_to_one", "write_only"): AllowEntry(3, "wire", "3-J C7 dict-code join"),
     ("expression/stage_opt.hpp", "DictJoinPlan::strategy", "write_only"): AllowEntry(3, "wire", "3-J C7 dict-code join"),
-    ("expression/stage_opt.hpp", "PredicateClusterPlan::cheap_simd_ids", "write_only"): AllowEntry(2, "wire", "2-J S2 predicate clustering"),
-    ("expression/stage_opt.hpp", "PredicateClusterPlan::emit_empty_mask_check", "write_only"): AllowEntry(2, "wire", "2-J S2 predicate clustering"),
-    ("expression/stage_opt.hpp", "PredicateClusterPlan::gated_heavy_ids", "write_only"): AllowEntry(2, "wire", "2-J S2 predicate clustering"),
     ("expression/stage_opt.hpp", "ScopeHoistPlan::observe_err_on_active_only", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
     ("expression/stage_opt.hpp", "ScopeHoistPlan::scopes", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
     ("expression/stage_opt.hpp", "SinkPinPlan::coalesce_gather", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "SinkPinPlan::late_mask_id", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "SinkPinPlan::owns_copy_before_spill", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "SinkPinPlan::requires_buffer_pin", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
-    ("expression/stage_opt.hpp", "StageOptStats::bool_canonical_marked", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::case_luts_detected", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::commuted", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::date_clamps_redundant", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::dce_eliminated", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::errors_suppressed", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::gvn_eliminated", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::narrowed_ints", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::pow2_hints", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::true_only_marked", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
-    ("expression/stage_opt.hpp", "StageOptStats::unchecked_guarded", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
     ("expression/stage_opt.hpp", "BindTlcsCodecDesc", "zero_caller"): AllowEntry(3, "wire", "3-J C1 TLCS codec binding"),
     ("expression/stage_opt.hpp", "CanPushCodecAggregate", "zero_caller"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
-    ("expression/stage_opt.hpp", "ChooseBranchStrategy", "zero_caller"): AllowEntry(2, "wire", "2-J S4 branch strategy"),
-    ("expression/stage_opt.hpp", "ChooseLoadStrategy", "zero_caller"): AllowEntry(2, "wire", "2-J S5 load strategy"),
-    ("expression/stage_opt.hpp", "ChooseMaskRepr", "zero_caller"): AllowEntry(2, "wire", "2-J S3 mask representation"),
-    ("expression/stage_opt.hpp", "CombineConditionalAggResult", "zero_caller"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
-    ("expression/stage_opt.hpp", "FinalizeAffineSum", "zero_caller"): AllowEntry(2, "wire", "2-J E7b affine SUM factoring"),
     ("expression/stage_opt.hpp", "PlanCodecStage", "zero_caller"): AllowEntry(3, "wire", "3-J C1-C7 StageProgram integration (dummy caller removed in 0-J2)"),
-    ("expression/stage_opt.hpp", "PlanConjunctOrder", "zero_caller"): AllowEntry(2, "wire", "2-J S1 conjunct ordering"),
     ("expression/stage_opt.hpp", "PlanDictCodeJoin", "zero_caller"): AllowEntry(3, "wire", "3-J C7 dict-code join"),
     ("expression/stage_opt.hpp", "PlanDictFunctorLut", "zero_caller"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
-    ("expression/stage_opt.hpp", "PlanPredicateClusters", "zero_caller"): AllowEntry(2, "wire", "2-J S2 predicate clustering"),
     ("expression/stage_opt.hpp", "PlanScopeHoist", "zero_caller"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
     ("expression/stage_opt.hpp", "PlanSinkGcmLateAndPin", "zero_caller"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
-    ("expression/stage_opt.hpp", "ShouldRematAcrossCut", "zero_caller"): AllowEntry(2, "wire", "2-J L14 rematerialization across ROF cut"),
-    ("expression/stage_opt.hpp", "TryExtractConditionalAggMask", "zero_caller"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
-    ("expression/stage_opt.hpp", "TryFactorAffineSum", "zero_caller"): AllowEntry(2, "wire", "2-J E7b affine SUM factoring"),
-    # --- expression/tier_c0.hpp (U4d TileView entry; registered at G1) ---
-    ("expression/tier_c0.hpp", "TierC0Result::error_row", "write_only"): AllowEntry(2, "wire", "P1->P2 carry-over (#369): ExecuteStageTierC0 output (wire in 2-J or delete at G2)"),
-    ("expression/tier_c0.hpp", "TierC0Result::selected_count", "write_only"): AllowEntry(2, "wire", "P1->P2 carry-over (#369): ExecuteStageTierC0 output (wire in 2-J or delete at G2)"),
-    ("expression/tier_c0.hpp", "TierC0Result::selected_rows", "write_only"): AllowEntry(2, "wire", "P1->P2 carry-over (#369): ExecuteStageTierC0 output (wire in 2-J or delete at G2)"),
-    ("expression/tier_c0.hpp", "ExecuteStageTierC0", "zero_caller"): AllowEntry(2, "wire", "P1->P2 carry-over (#369): TileView-native StageProgram entry (wire in 2-J or delete at G2)"),
+    # --- expression/tier_c0.hpp (all 4 P1->P2 carry-over entries cleared in 2-J Slice D) ---
     # --- expression/tile_view.hpp (locked Q10=B metadata; promoted at G1) ---
     ("expression/tile_view.hpp", "TileRleMeta::run_id", "unused_field"): AllowEntry(3, "wire", "3-J C1/C5 RLE run-identity metadata"),
     ("expression/tile_view.hpp", "TileDictMeta::dict_id", "write_only"): AllowEntry(3, "wire", "3-J C1/C4/C7 dictionary-identity metadata"),
+    ("expression/tile_view.hpp", "TileDictMeta::gen", "write_only"): AllowEntry(3, "wire", "3-J C1/C4/C7 dictionary-generation metadata (unmasked by sq-autoanalyze-psp)"),
     # --- plan/cascades.hpp ---
     ("plan/cascades.hpp", "ExpressionRejectsNullsOnColumn", "zero_caller"): AllowEntry(3, "delete", "3-C Memo/rule cleanup (wire or delete)"),
     ("plan/cascades.hpp", "LogicalProperties::Determines", "zero_caller"): AllowEntry(3, "wire", "3-C FD-based rewrite/order DFSA or delete"),
@@ -692,11 +644,9 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("table/tlcs_file.hpp", "TlcsFile::BufferPin::Chunk", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
     ("table/tlcs_file.hpp", "TlcsFile::BufferPin::CopyOwned", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
     ("table/tlcs_file.hpp", "TlcsFile::BufferPin::IsPinned", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
-    ("table/tlcs_file.hpp", "TlcsFile::ColumnSynopses", "zero_caller"): AllowEntry(2, "wire", "2-C Stats v9 / storage stats"),
     ("table/tlcs_file.hpp", "TlcsFile::DictKinds", "zero_caller"): AllowEntry(3, "wire", "3-J C1/C7 TLCS dict binding"),
     ("table/tlcs_file.hpp", "TlcsFile::Dictionary", "zero_caller"): AllowEntry(3, "wire", "3-J C1/C7 TLCS dict binding"),
     ("table/tlcs_file.hpp", "TlcsFile::Dicts", "zero_caller"): AllowEntry(3, "wire", "3-J C1/C7 TLCS dict binding"),
-    ("table/tlcs_file.hpp", "TlcsFile::DirGroupCount", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS v5 cleanup (wire or rename *ForTest)"),
     ("table/tlcs_file.hpp", "TlcsFile::GetColumnAccessTelemetry", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or rename *ForTest)"),
     ("table/tlcs_file.hpp", "TlcsFile::IsPagedDirectory", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or rename *ForTest)"),
     ("table/tlcs_file.hpp", "TlcsFile::Path", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or delete)"),
@@ -713,34 +663,10 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
 # closed, and whenever any exemption is exercised `len(DEFAULT_ALLOWLIST)` MUST
 # stay strictly less than `len(baseline_allowlist)`.
 DEFAULT_BASELINE_EXEMPTIONS: dict[tuple[str, str, str], BaselineExemption] = {
-    # 10 pre-existing g0-base sibling fields unmasked at G1 (coordinator #263.1).
-    ("expression/stage_opt.hpp", "ConditionalAggMask::value_id", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of 5 allowlisted ConditionalAggMask fields; previously masked by deleted InRangeHint::value_id"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::all_null", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of zero_caller BlockColumnSummary; unmasked by require_owner_type_in_file=True"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::dict_kind", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of zero_caller BlockColumnSummary; unmasked by require_owner_type_in_file=True"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::has_int_min_max", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of zero_caller BlockColumnSummary; unmasked by require_owner_type_in_file=True"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::has_nan", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of zero_caller BlockColumnSummary; unmasked by require_owner_type_in_file=True"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::has_null", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of zero_caller BlockColumnSummary; unmasked by require_owner_type_in_file=True"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::int_max", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of zero_caller BlockColumnSummary; unmasked by require_owner_type_in_file=True"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::int_min", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of zero_caller BlockColumnSummary; unmasked by require_owner_type_in_file=True"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::row_count", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of zero_caller BlockColumnSummary; unmasked by require_owner_type_in_file=True"),
-    ("table/tlcs_file.hpp", "TlcsFile::BufferPin::file", "write_only"): BaselineExemption(1, "unmasked_preexisting", "g0-base sibling of zero_caller BufferPin; unmasked by require_owner_type_in_file=True"),
-    # 15 audited entries on newly-governed P1 headers (coordinator #263.2 / #369):
-    # 11 locked 1-S/Q10=B/U4 contract fields/factories + 4 tier_c0 P1->P2 carry-over.
-    ("expression/op_traits.hpp", "AggregateTraits::count_decomposable", "write_only"): BaselineExemption(1, "new_header", "new P1 header; locked 1-S G6 AggregateTraits contract"),
-    ("expression/op_traits.hpp", "AggregateTraits::ignores_nulls_default", "write_only"): BaselineExemption(1, "new_header", "new P1 header; locked 1-S G6 AggregateTraits contract"),
-    ("expression/op_traits.hpp", "AggregateTraits::order_sensitive", "write_only"): BaselineExemption(1, "new_header", "new P1 header; locked 1-S G6 AggregateTraits contract"),
-    ("expression/op_traits.hpp", "AggregateTraits::self_decomposable", "write_only"): BaselineExemption(1, "new_header", "new P1 header; locked 1-S G6 AggregateTraits contract"),
-    ("expression/op_traits.hpp", "AggregateTraits::supports_partial_mode", "write_only"): BaselineExemption(1, "new_header", "new P1 header; locked 1-S G6 AggregateTraits contract"),
-    ("expression/op_traits.hpp", "OpTraits::injective", "write_only"): BaselineExemption(1, "new_header", "new P1 header; locked 1-S G6 OpTraits contract"),
-    ("expression/op_traits.hpp", "OpTraits::monotonicity", "write_only"): BaselineExemption(1, "new_header", "new P1 header; locked 1-S G6 OpTraits contract"),
-    ("expression/phys_type.hpp", "PhysType::DictCode", "zero_caller"): BaselineExemption(1, "new_header", "new P1 header; locked U4/Q10=B PhysType factory"),
-    ("expression/phys_type.hpp", "PhysType::RowRef", "zero_caller"): BaselineExemption(1, "new_header", "new P1 header; locked U4/Q10=B PhysType factory"),
-    ("expression/tier_c0.hpp", "TierC0Result::error_row", "write_only"): BaselineExemption(1, "new_header", "P1->P2 carry-over (#369); ExecuteStageTierC0 output (wire in 2-J or delete at G2)"),
-    ("expression/tier_c0.hpp", "TierC0Result::selected_count", "write_only"): BaselineExemption(1, "new_header", "P1->P2 carry-over (#369); ExecuteStageTierC0 output (wire in 2-J or delete at G2)"),
-    ("expression/tier_c0.hpp", "TierC0Result::selected_rows", "write_only"): BaselineExemption(1, "new_header", "P1->P2 carry-over (#369); ExecuteStageTierC0 output (wire in 2-J or delete at G2)"),
-    ("expression/tier_c0.hpp", "ExecuteStageTierC0", "zero_caller"): BaselineExemption(1, "new_header", "P1->P2 carry-over (#369); U4d TileView entry (wire in 2-J or delete at G2)"),
-    ("expression/tile_view.hpp", "TileRleMeta::run_id", "unused_field"): BaselineExemption(1, "new_header", "new P1 header; locked Q10=B TileRleMeta metadata field"),
-    ("expression/tile_view.hpp", "TileDictMeta::dict_id", "write_only"): BaselineExemption(1, "new_header", "new P1 header; locked Q10=B TileDictMeta metadata field"),
+    # Pre-existing g1-base sibling field unmasked when p2/sq-autoanalyze-psp
+    # drops unrelated `re.gen`/`cr.gen` reads in `query/sql_engine.cpp` (#477).
+    # (All 25 G1 exemptions are now present in `g1-base/lints/wiring.json`.)
+    ("expression/tile_view.hpp", "TileDictMeta::gen", "write_only"): BaselineExemption(2, "unmasked_preexisting", "g1-base sibling of TileDictMeta::dict_id; unmasked by dropping re.gen/cr.gen in query/sql_engine.cpp (#477)"),
 }
 
 
