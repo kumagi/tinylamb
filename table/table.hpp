@@ -169,9 +169,9 @@ class Table {
 
   // When `resolve_head` is false, reads strictly at `txn`'s MVCC snapshot
   // (required for SELECT/scan readers even when `txn` holds scan-only write
-  // intents); DML readers keep the default `true` to observe committed head.
+  // intents); DML readers pass `true` to observe committed head.
   StatusOr<Row> Read(Transaction& txn, RowPosition pos,
-                     bool resolve_head = true) const;
+                     bool resolve_head) const;
 
   // Probes unique index `idx` at latest committed head, waiting if needed on
   // foreign write intents.

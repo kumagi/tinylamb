@@ -1979,8 +1979,9 @@ TEST(TlcsFileTest, CompactionYieldsToPinnedVersionChains) {
       << "writer committed while a reader snapshot pins the old version";
 
   // Pre-compaction the pinned snapshot already answers the old image.
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, old_image,
-                              rtbl.Read(reader.txn_, first_pos));
+  ASSIGN_OR_ASSERT_FAIL_CONST(
+      Row, old_image,
+      rtbl.Read(reader.txn_, first_pos, /*resolve_head=*/false));
   ASSERT_EQ(old_image, (Row{Value(int64_t{0}), Value(int64_t{0})}));
 
   // The compaction attempt declines instead of flattening that history.
@@ -1991,8 +1992,9 @@ TEST(TlcsFileTest, CompactionYieldsToPinnedVersionChains) {
 
   // And the pinned reader still sees the old image (old code: 999 after the
   // compaction flattened the page into a stub).
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, still_old,
-                              rtbl.Read(reader.txn_, first_pos));
+  ASSIGN_OR_ASSERT_FAIL_CONST(
+      Row, still_old,
+      rtbl.Read(reader.txn_, first_pos, /*resolve_head=*/false));
   ASSERT_EQ(still_old, (Row{Value(int64_t{0}), Value(int64_t{0})}));
 
   db->DeleteAll();
@@ -3131,7 +3133,8 @@ TEST(TlcsFileTest, SparseVarcharForWidthsAndPointRowDecodePaths) {
     TransactionContext ro = db->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "sparse_for"));
     for (size_t idx : {size_t{0}, size_t{7}, size_t{31}, size_t{63}}) {
-      ASSIGN_OR_ASSERT_FAIL(Row, r, tbl.Read(ro.txn_, inserted_pos[idx]));
+      ASSIGN_OR_ASSERT_FAIL(
+          Row, r, tbl.Read(ro.txn_, inserted_pos[idx], /*resolve_head=*/false));
       EXPECT_EQ(r[0].value.int_value, 42);
       EXPECT_EQ(r[1].value.int_value, static_cast<int64_t>(idx % 50));
       EXPECT_EQ(r[2].value.int_value, static_cast<int64_t>(idx * 300));

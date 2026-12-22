@@ -1675,7 +1675,8 @@ ExecOr ExecuteStructFieldUpdate(Txn& ctx, const UpdateStatement& update,
   }
   int64_t modified = 0;
   for (auto& [unused_row, row_pos] : pending) {
-    ASSIGN_OR_RETURN(Row, new_row, table->Read(ctx.txn_, row_pos));
+    ASSIGN_OR_RETURN(Row, new_row,
+                     table->Read(ctx.txn_, row_pos, /*resolve_head=*/true));
     for (const auto& t : targets) {
       Value& cell = new_row.values_[t.offset];
       const bool is_vc = !cell.IsNull() && cell.type == VT::kVarChar;
@@ -2303,7 +2304,7 @@ Status ReadRowsAtPositions(Table& table, Transaction& txn,
         return item.first;
       }
     }();
-    ASSIGN_OR_RETURN(Row, cur, table.Read(txn, pos));
+    ASSIGN_OR_RETURN(Row, cur, table.Read(txn, pos, /*resolve_head=*/true));
     if (charge != nullptr && !charge->TryAdd(EstimateRowBytes(cur))) {
       return StatusError(SC::kMemoryLimitExceeded,
                          "MERGE exceeds query memory budget");

@@ -238,7 +238,7 @@ TEST(OutOfLineStorageTest, LargeBytesAndStringsInsertUpdateScanAndSql) {
     positions.push_back(p2.Value());
 
     // Own uncommitted write is readable inside the same transaction.
-    auto self_read = tbl.Read(ctx.txn_, p2.Value());
+    auto self_read = tbl.Read(ctx.txn_, p2.Value(), /*resolve_head=*/false);
     ASSERT_TRUE(self_read.HasValue()) << self_read.GetStatus();
     EXPECT_EQ(self_read.Value()[2], StrVal(v_65536));
     EXPECT_TRUE(self_read.Value()[3].IsNull());
@@ -302,7 +302,8 @@ TEST(OutOfLineStorageTest, LargeBytesAndStringsInsertUpdateScanAndSql) {
     auto ctx = db->BeginReadOnlyContext();
     auto tbl_or = ctx.GetTable("docs");
     ASSERT_TRUE(tbl_or.HasValue());
-    auto r = tbl_or.Value()->Read(ctx.txn_, positions[0]);
+    auto r =
+        tbl_or.Value()->Read(ctx.txn_, positions[0], /*resolve_head=*/false);
     ASSERT_TRUE(r.HasValue()) << r.GetStatus();
     EXPECT_EQ(r.Value()[1], Value("t1_renamed"));
     EXPECT_EQ(r.Value()[2], StrVal(v_32k));
@@ -364,14 +365,14 @@ TEST(OutOfLineStorageTest, MvccSnapshotIsolationAbortAndPartialRangeRead) {
   // Snapshot reader still sees X; new reader sees Y.
   {
     auto tbl = snap_reader.GetTable("t").MoveValue();
-    auto r = tbl->Read(snap_reader.txn_, pos);
+    auto r = tbl->Read(snap_reader.txn_, pos, /*resolve_head=*/false);
     ASSERT_TRUE(r.HasValue()) << r.GetStatus();
     EXPECT_EQ(r.Value()[1], StrVal(val_x));
   }
   {
     auto fresh = db->BeginReadOnlyContext();
     auto tbl = fresh.GetTable("t").MoveValue();
-    auto r = tbl->Read(fresh.txn_, pos);
+    auto r = tbl->Read(fresh.txn_, pos, /*resolve_head=*/false);
     ASSERT_TRUE(r.HasValue()) << r.GetStatus();
     EXPECT_EQ(r.Value()[1], StrVal(val_y));
   }
@@ -831,7 +832,7 @@ TEST(OutOfLineStorageTest, TightTxBudgetSpillsPendingReadsAndReleasesOnAbort) {
       tbl->Insert(ctx.txn_, Row({Value(int64_t{1}), Value::Bytes(payload)}));
   ASSERT_TRUE(pos_or.HasValue()) << pos_or.GetStatus();
   const uint64_t spilled_during_txn = store->IoStats().pending_spill_bytes;
-  auto full_read = tbl->Read(ctx.txn_, pos_or.Value());
+  auto full_read = tbl->Read(ctx.txn_, pos_or.Value(), /*resolve_head=*/false);
   ASSERT_TRUE(full_read.HasValue()) << full_read.GetStatus();
   OutOfLineValueId pending_id;
   {

@@ -1976,7 +1976,8 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
     return UpdateWithoutSearch(txn, pos, input_row, std::move(original_row));
   }
   if (original_row.Count() == 0) {
-    if (auto before = Read(txn, pos); before.HasValue()) {
+    if (auto before = Read(txn, pos, /*resolve_head=*/true);
+        before.HasValue()) {
       original_row = before.MoveValue();
     }
   }
@@ -2052,7 +2053,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
     }
     if (check_page->body.row_page.IsColumnarStub()) {
       check_page.PageUnlock();
-      StatusOr<Row> visible = Read(txn, pos);
+      StatusOr<Row> visible = Read(txn, pos, /*resolve_head=*/true);
       RETURN_IF_FAIL(contextualize(visible.GetStatus(), "before-image read"));
       original_row = visible.MoveValue();
     } else {
@@ -2535,7 +2536,7 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
 
 Status Table::IndexDelete(Transaction& txn, const Index& idx,
                           const RowPosition& pos) const {
-  ASSIGN_OR_RETURN(Row, original_row, Read(txn, pos));
+  ASSIGN_OR_RETURN(Row, original_row, Read(txn, pos, /*resolve_head=*/true));
   return IndexDelete(txn, idx, pos, original_row);
 }
 

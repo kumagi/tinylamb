@@ -64,7 +64,7 @@ class UpdatePreimageCache {
     if (const auto found = entries_.find(pos); found != entries_.end()) {
       return &found->second;
     }
-    ASSIGN_OR_RETURN(Row, image, target.Read(txn, pos));
+    ASSIGN_OR_RETURN(Row, image, target.Read(txn, pos, /*resolve_head=*/true));
     if (!charge_.TryAdd(EstimateRowMemoryBytes(image))) {
       *scratch = std::move(image);
       return scratch;

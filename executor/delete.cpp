@@ -58,7 +58,8 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
                 const std::unordered_map<std::string, int64_t>* vac) -> Status {
           return pending.ForEach([&](const RowPosition& pos) -> Status {
             RETURN_IF_FAIL(CheckTimeoutStep(*txn_, &check_steps));
-            ASSIGN_OR_RETURN(Row, old_row, target_->Read(*txn_, pos));
+            ASSIGN_OR_RETURN(Row, old_row,
+                             target_->Read(*txn_, pos, /*resolve_head=*/true));
             if (FkOffsetsInRange(poffs, old_row.Count())) {
               const Value pk = ForeignKeyTupleValue(old_row, poffs);
               if (!pk.IsNull() &&
@@ -115,7 +116,8 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
         ProcessMemoryCharge vac_charge(MemoryPoolKind::kQuery);
         RETURN_IF_FAIL(pending.ForEach([&](const RowPosition& pos) -> Status {
           RETURN_IF_FAIL(CheckTimeoutStep(*txn_, &check_steps));
-          ASSIGN_OR_RETURN(Row, old_row, target_->Read(*txn_, pos));
+          ASSIGN_OR_RETURN(Row, old_row,
+                           target_->Read(*txn_, pos, /*resolve_head=*/true));
           if (FkOffsetsInRange(poffs, old_row.Count())) {
             const Value ok = ForeignKeyTupleValue(old_row, poffs);
             if (!ok.IsNull()) {

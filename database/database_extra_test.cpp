@@ -3358,7 +3358,9 @@ TEST_F(DatabaseExtraTest,
   {
     TransactionContext verify = db_->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(verify, "dt_fail_page"));
-    ASSIGN_OR_ASSERT_FAIL(Row, row0, tbl.Read(verify.txn_, first_row_pos));
+    ASSIGN_OR_ASSERT_FAIL(
+        Row, row0,
+        tbl.Read(verify.txn_, first_row_pos, /*resolve_head=*/false));
     EXPECT_EQ(row0[0], Value(int64_t{0}));
     ASSERT_SUCCESS(verify.PreCommit());
   }

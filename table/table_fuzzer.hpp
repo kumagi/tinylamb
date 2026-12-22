@@ -128,7 +128,7 @@ inline void Try(const uint8_t* data, size_t size, bool verbose) {
       default: {  // Verify the whole model against the table.
         for (const auto& [rp, expected_row] : rows) {
           ASSIGN_OR_CRASH(  // NOLINT(performance-unnecessary-copy-initialization)
-              Row, read_row, table.Read(ctx.txn_, rp));
+              Row, read_row, table.Read(ctx.txn_, rp, /*resolve_head=*/false));
           assert(expected_row == read_row);
         }
         break;
@@ -153,7 +153,8 @@ inline void Try(const uint8_t* data, size_t size, bool verbose) {
                               recovered->GetTable(verify_ctx, "FuzzerTable"));
         for (const auto& [rp, expected_row] : rows) {
           ASSIGN_OR_CRASH(  // NOLINT(performance-unnecessary-copy-initialization)
-              Row, read_row, verify_table.Read(verify_ctx.txn_, rp));
+              Row, read_row,
+              verify_table.Read(verify_ctx.txn_, rp, /*resolve_head=*/false));
           assert(expected_row == read_row);
         }
         assert(verify_ctx.txn_.PreCommit() == Status::kSuccess);

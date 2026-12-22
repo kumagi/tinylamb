@@ -122,7 +122,8 @@ TEST_F(IndexTest, Read_AfterInsert_ReturnsInsertedRow) {
                               ctx.GetTable(kTableName));
   ASSIGN_OR_ASSERT_FAIL(RowPosition, rp, tbl->Insert(ctx.txn_, r));
 
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, rp));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read,
+                              tbl->Read(ctx.txn_, rp, /*resolve_head=*/false));
 
   ASSERT_EQ(read, r);
 }
@@ -137,7 +138,8 @@ TEST_F(IndexTest, Update_SingleRow_UpdatesRowSuccessfully) {
       tbl->Insert(ctx.txn_, Row({Value(1), Value("string"), Value(39)})));
 
   ASSERT_SUCCESS(tbl->Update(ctx.txn_, rp, new_row).GetStatus());
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, rp));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read,
+                              tbl->Read(ctx.txn_, rp, /*resolve_head=*/false));
 
   ASSERT_EQ(read, new_row);
 }
@@ -159,7 +161,8 @@ TEST_F(IndexTest, Update_MultipleRowsRepeatedly_UpdatesSuccessfully) {
     ASSIGN_OR_ASSERT_FAIL(RowPosition, new_pos,
                           tbl->Update(ctx.txn_, pos, new_row));
     rps[static_cast<size_t>(i) % rps.size()] = new_pos;
-    ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, new_pos));
+    ASSIGN_OR_ASSERT_FAIL_CONST(
+        Row, read, tbl->Read(ctx.txn_, new_pos, /*resolve_head=*/false));
     EXPECT_EQ(read, new_row);
   }
 }
@@ -174,7 +177,7 @@ TEST_F(IndexTest, Delete_ExistingRow_MakesRowUnreadable) {
 
   ASSERT_SUCCESS(tbl->Delete(ctx.txn_, rp));
 
-  ASSERT_FAIL(tbl->Read(ctx.txn_, rp).GetStatus());
+  ASSERT_FAIL(tbl->Read(ctx.txn_, rp, /*resolve_head=*/false).GetStatus());
 }
 
 TEST_F(IndexTest, Insert_MultipleRowsWithIndex_Succeeds) {
@@ -186,7 +189,8 @@ TEST_F(IndexTest, Insert_MultipleRowsWithIndex_Succeeds) {
                                   Row({Value(3), Value("foo"), Value(5)})};
   for (const Row& row : expected) {
     ASSIGN_OR_ASSERT_FAIL_CONST(RowPosition, pos, tbl->Insert(ctx.txn_, row));
-    ASSIGN_OR_ASSERT_FAIL_CONST(Row, restored, tbl->Read(ctx.txn_, pos));
+    ASSIGN_OR_ASSERT_FAIL_CONST(
+        Row, restored, tbl->Read(ctx.txn_, pos, /*resolve_head=*/false));
     EXPECT_EQ(restored, row);
   }
   ASSERT_EQ(tbl->IndexCount(), 2U);
@@ -247,9 +251,11 @@ TEST_F(IndexTest, Delete_RowWithIndex_PreservesRemainingRowPositions) {
   ASSERT_SUCCESS(tbl->Delete(ctx.txn_, rp1));
 
   ASSERT_NE(rp2, rp3);
-  ASSERT_FAIL(tbl->Read(ctx.txn_, rp1).GetStatus());
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, row2, tbl->Read(ctx.txn_, rp2));
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, row3, tbl->Read(ctx.txn_, rp3));
+  ASSERT_FAIL(tbl->Read(ctx.txn_, rp1, /*resolve_head=*/false).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, row2,
+                              tbl->Read(ctx.txn_, rp2, /*resolve_head=*/false));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, row3,
+                              tbl->Read(ctx.txn_, rp3, /*resolve_head=*/false));
   EXPECT_EQ(row2, Row({Value(2), Value("hoge"), Value(4)}));
   EXPECT_EQ(row3, Row({Value(3), Value("foo"), Value(5)}));
 }
@@ -275,13 +281,15 @@ TEST_F(IndexTest, Insert_ManyRows_AllRowsAreReadable) {
     Row new_row({Value(i), Value(std::move(key)), Value(i * 3)});
     ASSIGN_OR_ASSERT_FAIL(RowPosition, rp, tbl->Insert(ctx.txn_, new_row));
     rps.insert(rp);
-    ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, rp));
+    ASSIGN_OR_ASSERT_FAIL_CONST(
+        Row, read, tbl->Read(ctx.txn_, rp, /*resolve_head=*/false));
     ASSERT_EQ(read, new_row);
     rows.insert(new_row);
   }
 
   for (const auto& row : rps) {
-    ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, row));
+    ASSIGN_OR_ASSERT_FAIL_CONST(
+        Row, read, tbl->Read(ctx.txn_, row, /*resolve_head=*/false));
     ASSERT_NE(rows.find(read), rows.end());
   }
 }
@@ -316,7 +324,8 @@ TEST_F(IndexTest, Update_ManyRowsUnderHeavyLoad_UpdatesSuccessfully) {
     expected[index] = std::move(new_row);
   }
   for (size_t i = 0; i < rps.size(); ++i) {
-    ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, rps[i]));
+    ASSIGN_OR_ASSERT_FAIL_CONST(
+        Row, read, tbl->Read(ctx.txn_, rps[i], /*resolve_head=*/false));
     EXPECT_EQ(read, expected[i]);
   }
 }

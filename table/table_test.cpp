@@ -219,7 +219,8 @@ TEST_F(TableTest, Read_AfterInsert_ReturnsInsertedRow) {
                               ctx.GetTable(kTableName));
 
   ASSIGN_OR_ASSERT_FAIL(RowPosition, rp, tbl->Insert(ctx.txn_, r));
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, rp));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read,
+                              tbl->Read(ctx.txn_, rp, /*resolve_head=*/false));
 
   ASSERT_EQ(read, r);
 }
@@ -250,9 +251,9 @@ TEST_F(TableTest, Update_DuplicateKeyCompensation_DoesNotDeadlockOrLoseRow) {
   EXPECT_EQ(status, Status::kDuplicates);
 
   // Both rows must survive and read back their original values.
-  ASSERT_SUCCESS_AND_EQ(tbl->Read(ctx2.txn_, first),
+  ASSERT_SUCCESS_AND_EQ(tbl->Read(ctx2.txn_, first, /*resolve_head=*/false),
                         Row({Value(1), Value("a")}));
-  ASSERT_SUCCESS_AND_EQ(tbl->Read(ctx2.txn_, second),
+  ASSERT_SUCCESS_AND_EQ(tbl->Read(ctx2.txn_, second, /*resolve_head=*/false),
                         Row({Value(2), Value("b")}));
 
   size_t first_key_count = 0;
@@ -274,10 +275,12 @@ TEST_F(TableTest, Update_DuplicateKeyCompensation_DoesNotDeadlockOrLoseRow) {
   TransactionContext verify = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, verified,
                               verify.GetTable("uniq_upd_tbl"));
-  ASSERT_SUCCESS_AND_EQ(verified->Read(verify.txn_, first),
-                        Row({Value(1), Value("a")}));
-  ASSERT_SUCCESS_AND_EQ(verified->Read(verify.txn_, second),
-                        Row({Value(2), Value("b")}));
+  ASSERT_SUCCESS_AND_EQ(
+      verified->Read(verify.txn_, first, /*resolve_head=*/false),
+      Row({Value(1), Value("a")}));
+  ASSERT_SUCCESS_AND_EQ(
+      verified->Read(verify.txn_, second, /*resolve_head=*/false),
+      Row({Value(2), Value("b")}));
   size_t verified_count = 0;
   for (Iterator it = verified->BeginIndexScan(
            verify.txn_, verified->GetIndex(0), Value(2), Value(2));
@@ -314,17 +317,20 @@ TEST_F(TableTest, Update_DuplicateKeyCompensation_AbortKeepsHeapAndIndex) {
                 .GetStatus(),
             Status::kDuplicates);
   EXPECT_FALSE(update.txn_.IsFailed());
-  ASSERT_SUCCESS_AND_EQ(table->Read(update.txn_, second),
-                        Row({Value(2), Value("b")}));
+  ASSERT_SUCCESS_AND_EQ(
+      table->Read(update.txn_, second, /*resolve_head=*/false),
+      Row({Value(2), Value("b")}));
   ASSERT_SUCCESS(update.txn_.Abort());
 
   TransactionContext verify = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, verified,
                               verify.GetTable(schema.Name()));
-  ASSERT_SUCCESS_AND_EQ(verified->Read(verify.txn_, first),
-                        Row({Value(1), Value("a")}));
-  ASSERT_SUCCESS_AND_EQ(verified->Read(verify.txn_, second),
-                        Row({Value(2), Value("b")}));
+  ASSERT_SUCCESS_AND_EQ(
+      verified->Read(verify.txn_, first, /*resolve_head=*/false),
+      Row({Value(1), Value("a")}));
+  ASSERT_SUCCESS_AND_EQ(
+      verified->Read(verify.txn_, second, /*resolve_head=*/false),
+      Row({Value(2), Value("b")}));
   size_t key_one = 0;
   size_t key_two = 0;
   for (Iterator it = verified->BeginIndexScan(
@@ -368,7 +374,8 @@ TEST_F(TableTest, Update_NoSpaceRecovery_PreservesRowWithoutIndex) {
                   Row({Value(1), Value::Array(std::move(huge_elems), "INT64")}))
           .GetStatus();
   EXPECT_EQ(status.GetCode(), StatusCode::kTooBigData);
-  ASSERT_SUCCESS_AND_EQ(tbl->Read(ctx2.txn_, rp), Row({Value(1), orig_arr}));
+  ASSERT_SUCCESS_AND_EQ(tbl->Read(ctx2.txn_, rp, /*resolve_head=*/false),
+                        Row({Value(1), orig_arr}));
 }
 
 TEST_F(TableTest,
@@ -400,7 +407,8 @@ TEST_F(TableTest,
     position = moved;
   }
   EXPECT_NE(position.page_id, initial_page);
-  ASSERT_SUCCESS_AND_EQ(table->Read(ctx.txn_, position), expected);
+  ASSERT_SUCCESS_AND_EQ(table->Read(ctx.txn_, position, /*resolve_head=*/false),
+                        expected);
 }
 
 TEST_F(TableTest, Update_CommittedRelocationSurvivesCrashReplay) {
@@ -489,13 +497,16 @@ TEST_F(TableTest, UpdateRelocationHealsStaleTailHintAndKeepsOwnership) {
       ASSERT_NE(moved.page_id, original_position.page_id);
       EXPECT_EQ(pm->CheckTableTailPage(reader.txn_.ID(), first, moved.page_id),
                 Status::kConflicts);
-      ASSERT_SUCCESS_AND_EQ(table->Read(reader.txn_, original_position),
-                            original);
-      ASSERT_SUCCESS_AND_EQ(table->Read(writer.txn_, moved), expanded);
+      ASSERT_SUCCESS_AND_EQ(
+          table->Read(reader.txn_, original_position, /*resolve_head=*/false),
+          original);
+      ASSERT_SUCCESS_AND_EQ(
+          table->Read(writer.txn_, moved, /*resolve_head=*/false), expanded);
       if (commit) {
         ASSERT_SUCCESS(writer.PreCommit());
-        ASSERT_SUCCESS_AND_EQ(table->Read(reader.txn_, original_position),
-                              original);
+        ASSERT_SUCCESS_AND_EQ(
+            table->Read(reader.txn_, original_position, /*resolve_head=*/false),
+            original);
       } else {
         ASSERT_SUCCESS(writer.txn_.Abort());
       }
@@ -526,7 +537,8 @@ TEST_F(TableTest, Update_SingleRow_UpdatesRowSuccessfully) {
       RowPosition, rp,
       tbl->Insert(ctx.txn_, Row({Value(1), Value("string"), Value(3.3)})));
   ASSERT_SUCCESS(tbl->Update(ctx.txn_, rp, new_row).GetStatus());
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, rp));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read,
+                              tbl->Read(ctx.txn_, rp, /*resolve_head=*/false));
 
   ASSERT_EQ(read, new_row);
 }
@@ -545,7 +557,8 @@ TEST_F(TableTest, UpdateWithSuppliedPreimageKeepsHeapAndIndexConsistent) {
   const Row moved({Value(8), Value("orig"), Value(1.5)});
   ASSIGN_OR_ASSERT_FAIL(RowPosition, rp2,
                         tbl->Update(ctx.txn_, rp, moved, original));
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, rp2));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read,
+                              tbl->Read(ctx.txn_, rp2, /*resolve_head=*/false));
   ASSERT_EQ(read, moved);
 
   // The col1 index must have followed the key change: stale 7 gone, 8 present.
@@ -568,7 +581,8 @@ TEST_F(TableTest, UpdateWithSuppliedPreimageKeepsHeapAndIndexConsistent) {
   const Row moved2({Value(9), Value("again"), Value(2.5)});
   ASSIGN_OR_ASSERT_FAIL(RowPosition, rp3,
                         tbl->Update(ctx.txn_, rp2, moved2, Row()));
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read2, tbl->Read(ctx.txn_, rp3));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read2,
+                              tbl->Read(ctx.txn_, rp3, /*resolve_head=*/false));
   ASSERT_EQ(read2, moved2);
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
 }
@@ -590,7 +604,8 @@ TEST_F(TableTest, Update_MultipleRowsRepeatedly_UpdatesSuccessfully) {
     ASSIGN_OR_ASSERT_FAIL(RowPosition, new_pos,
                           tbl->Update(ctx.txn_, pos, new_row));
     rps[static_cast<size_t>(i) % rps.size()] = new_pos;
-    ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, new_pos));
+    ASSIGN_OR_ASSERT_FAIL_CONST(
+        Row, read, tbl->Read(ctx.txn_, new_pos, /*resolve_head=*/false));
     EXPECT_EQ(read, new_row);
   }
 }
@@ -605,7 +620,7 @@ TEST_F(TableTest, Delete_ExistingRow_MakesRowUnreadable) {
       tbl->Insert(ctx.txn_, Row({Value(1), Value("string"), Value(3.3)})));
   ASSERT_SUCCESS(tbl->Delete(ctx.txn_, rp));
 
-  ASSERT_FAIL(tbl->Read(ctx.txn_, rp).GetStatus());
+  ASSERT_FAIL(tbl->Read(ctx.txn_, rp, /*resolve_head=*/false).GetStatus());
 }
 
 TEST_F(TableTest, Insert_MultipleRowsWithIndex_Succeeds) {
@@ -665,9 +680,11 @@ TEST_F(TableTest, Delete_RowWithIndex_PreservesRemainingRowPositions) {
   ASSERT_NE(rp2, rp3);
   // Deleting rp1 must not disturb its neighbours: read both survivors back
   // and compare content, like index_test's delete coverage does.
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read2, tbl->Read(ctx.txn_, rp2));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read2,
+                              tbl->Read(ctx.txn_, rp2, /*resolve_head=*/false));
   EXPECT_EQ(read2, Row({Value(2), Value("hoge"), Value(4.8)}));
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read3, tbl->Read(ctx.txn_, rp3));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read3,
+                              tbl->Read(ctx.txn_, rp3, /*resolve_head=*/false));
   EXPECT_EQ(read3, Row({Value(3), Value("foo"), Value(1.5)}));
 }
 
@@ -776,7 +793,7 @@ TEST_F(TableTest, DmlRejectsNullPrimaryAndNotNullColumns) {
       table->Update(ctx.txn_, position, Row({Value(1), Value(), Value(3)}))
           .GetStatus(),
       Status::kInvalidArgument);
-  ASSERT_SUCCESS_AND_EQ(table->Read(ctx.txn_, position),
+  ASSERT_SUCCESS_AND_EQ(table->Read(ctx.txn_, position, /*resolve_head=*/false),
                         Row({Value(1), Value(2), Value()}));
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
 }
@@ -1052,13 +1069,15 @@ TEST_F(TableTest, Insert_ManyRows_AllRowsAreReadable) {
     Row new_row({Value(i), Value(std::move(key)), Value(i * 3.3)});
     ASSIGN_OR_ASSERT_FAIL(RowPosition, rp, tbl->Insert(ctx.txn_, new_row));
     rps.insert(rp);
-    ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, rp));
+    ASSIGN_OR_ASSERT_FAIL_CONST(
+        Row, read, tbl->Read(ctx.txn_, rp, /*resolve_head=*/false));
     ASSERT_EQ(read, new_row);
     rows.insert(new_row);
   }
 
   for (const auto& row : rps) {
-    ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, row));
+    ASSIGN_OR_ASSERT_FAIL_CONST(
+        Row, read, tbl->Read(ctx.txn_, row, /*resolve_head=*/false));
     ASSERT_NE(rows.find(read), rows.end());
   }
 }
@@ -1129,8 +1148,9 @@ TEST_F(TableTest, Insert_WhenPageIsFull_AllocatesNewPage) {
 
   ASSERT_NE(rps.front().page_id, rps.back().page_id);
   for (int i = 0; i < 600; ++i) {
-    ASSIGN_OR_ASSERT_FAIL_CONST(
-        Row, read, tbl->Read(ctx.txn_, rps[static_cast<size_t>(i)]));
+    ASSIGN_OR_ASSERT_FAIL_CONST(Row, read,
+                                tbl->Read(ctx.txn_, rps[static_cast<size_t>(i)],
+                                          /*resolve_head=*/false));
     ASSERT_EQ(read,
               Row({Value(i), Value(std::string(payload)), Value(i * 1.5)}));
   }
@@ -1217,7 +1237,8 @@ TEST_F(TableTest, AbortedTailReservationDoesNotClobberWaiterRow) {
                               verify.GetTable("tail_reservation"));
   ASSIGN_OR_ASSERT_FAIL_CONST(
       Row, committed_row,
-      verified->Read(verify.txn_, committed_position.Value()));
+      verified->Read(verify.txn_, committed_position.Value(),
+                     /*resolve_head=*/false));
   EXPECT_EQ(committed_row[0].value.varchar_value, std::string(32, 'w'));
   size_t rows = 0;
   Iterator iterator = verified->BeginFullScan(verify.txn_);
@@ -1243,7 +1264,8 @@ TEST_F(TableTest, Update_NonIndexedColumn_PreservesRowPosition) {
                         tbl->Update(ctx.txn_, rp, updated));
 
   ASSERT_EQ(new_pos, rp);
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, new_pos));
+  ASSIGN_OR_ASSERT_FAIL_CONST(
+      Row, read, tbl->Read(ctx.txn_, new_pos, /*resolve_head=*/false));
   ASSERT_EQ(read, updated);
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
 }
@@ -1266,7 +1288,8 @@ TEST_F(TableTest, Update_IncludeColumn_UpdatesRowSuccessfully) {
   TransactionContext read_ctx = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl2,
                               read_ctx.GetTable(kTableName));
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl2->Read(read_ctx.txn_, new_pos));
+  ASSIGN_OR_ASSERT_FAIL_CONST(
+      Row, read, tbl2->Read(read_ctx.txn_, new_pos, /*resolve_head=*/false));
   ASSERT_EQ(read, updated);
   ASSERT_SUCCESS(read_ctx.txn_.PreCommit());
 }
@@ -1382,7 +1405,8 @@ TEST_F(TableTest, Recover_AfterCommitAndCrash_RestoresCommittedRow) {
   TransactionContext ctx = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl,
                               ctx.GetTable(kTableName));
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read, tbl->Read(ctx.txn_, rp));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read,
+                              tbl->Read(ctx.txn_, rp, /*resolve_head=*/false));
   EXPECT_EQ(read, (Row({Value(42), Value("survivor"), Value(3.5)})));
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
 }
@@ -1445,7 +1469,8 @@ TEST_F(TableTest, Update_IndexedRow_ReadsBackUpdatedValues) {
   Row updated_row({Value(200), Value("updated"), Value(2.0)});
   ASSERT_SUCCESS(tbl->Update(ctx.txn_, pos, updated_row).GetStatus());
 
-  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read_back, tbl->Read(ctx.txn_, pos));
+  ASSIGN_OR_ASSERT_FAIL_CONST(Row, read_back,
+                              tbl->Read(ctx.txn_, pos, /*resolve_head=*/false));
   EXPECT_EQ(read_back[0], Value(200));
   EXPECT_EQ(read_back[1], Value("updated"));
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
@@ -1519,7 +1544,8 @@ TEST_F(TableTest, UnfinishedDropContextDestructorRestoresTable) {
                               reader.GetTable(kTableName));
   ASSIGN_OR_ASSERT_FAIL_CONST(
       Row, row,
-      restored->Read(reader.txn_, RowPosition(table->FirstPageId(), 0)));
+      restored->Read(reader.txn_, RowPosition(table->FirstPageId(), 0),
+                     /*resolve_head=*/false));
   EXPECT_EQ(row[0], Value(1));
 }
 
@@ -1549,8 +1575,9 @@ TEST_F(TableTest, UnfinishedDmlDestructorReleasesIndexMutation) {
                               reader.GetTable(kTableName));
   const Index& index = table->GetIndex(0);
   EXPECT_FALSE(reader.txn_.IndexKeysMayBeStale(index.Root()));
-  ASSERT_SUCCESS_AND_EQ(table->Read(reader.txn_, position),
-                        Row({Value(1), Value("old"), Value(1.0)}));
+  ASSERT_SUCCESS_AND_EQ(
+      table->Read(reader.txn_, position, /*resolve_head=*/false),
+      Row({Value(1), Value("old"), Value(1.0)}));
   size_t old_key_count = 0;
   size_t new_key_count = 0;
   for (Iterator it =
@@ -2191,7 +2218,7 @@ TEST_F(TableTest, OversizedIncludePayloadReturnsTooBigDataInsteadOfAborting) {
 
     EXPECT_EQ(ins_big.GetStatus(), Status::kTooBigData);
     EXPECT_EQ(upd_big.GetStatus(), Status::kTooBigData);
-    ASSERT_SUCCESS_AND_EQ(tbl.Read(ctx.txn_, ok_pos),
+    ASSERT_SUCCESS_AND_EQ(tbl.Read(ctx.txn_, ok_pos, /*resolve_head=*/false),
                           Row({Value(1), Value(std::string(max_ok))}));
     ASSERT_SUCCESS(ctx.PreCommit());
   }
@@ -2390,7 +2417,7 @@ TEST_F(TableTest, FailedRelocationUpdatePreservesVectorDeltaAndSearchPostings) {
     ASSERT_TRUE(cands_or.HasValue()) << cands_or.GetStatus();
     bool found_row1 = false;
     for (const RowPosition& rp : cands_or.Value().positions) {
-      auto r = tbl.Read(ctx.txn_, rp);
+      auto r = tbl.Read(ctx.txn_, rp, /*resolve_head=*/false);
       if (r.HasValue() && r.Value()[0].value.int_value == 1) {
         found_row1 = true;
         EXPECT_NE(rp, target_pos);

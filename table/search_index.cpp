@@ -367,7 +367,7 @@ StatusOr<SearchCompactionStats> CompactSearchPostings(Transaction& txn,
     }
     const uint64_t layout_gen = table.LayoutGeneration();
     std::unordered_set<std::string> live_keys;
-    StatusOr<Row> live_or = table.Read(txn, pos);
+    StatusOr<Row> live_or = table.Read(txn, pos, /*resolve_head=*/false);
     if (live_or.HasValue()) {
       if (const auto text = RowText(live_or.Value(), col); text.has_value()) {
         for (const std::string& gram : fulltext::BodyBigrams(*text)) {

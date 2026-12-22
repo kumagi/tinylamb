@@ -680,7 +680,8 @@ TEST_F(QueueTableTest, DeleteCompletesWhenPhysicalImageWasDisplaced) {
   StatusOr<std::shared_ptr<Table>> probe_table = probe.GetTable("new_order_t");
   ASSERT_TRUE(probe_table.HasValue());
   const RowPosition head = ten.front();
-  auto still_visible = probe_table.Value()->Read(probe.txn_, head);
+  auto still_visible =
+      probe_table.Value()->Read(probe.txn_, head, /*resolve_head=*/false);
   ASSERT_TRUE(still_visible.HasValue());
   ASSERT_EQ(probe.PreCommit(), Status::kSuccess);
 
@@ -713,7 +714,7 @@ TEST_F(QueueTableTest, DeleteCompletesWhenPhysicalImageWasDisplaced) {
     ++remaining_head;
   }
   EXPECT_EQ(remaining_head, 0);
-  auto gone = vtable.Value()->Read(verify.txn_, head);
+  auto gone = vtable.Value()->Read(verify.txn_, head, /*resolve_head=*/false);
   EXPECT_FALSE(gone.HasValue());
   ASSERT_EQ(verify.PreCommit(), Status::kSuccess);
 }
@@ -963,7 +964,7 @@ TEST_F(QueueTableTest, CommittedRowSurvivesGcThenUnstagedIntent) {
   }
   EXPECT_EQ(visible, inserted.size());
   for (const RowPosition& pos : inserted) {
-    auto row = rtable.Value()->Read(reader.txn_, pos);
+    auto row = rtable.Value()->Read(reader.txn_, pos, /*resolve_head=*/false);
     EXPECT_TRUE(row.HasValue()) << "row vanished after commit+GC+intent";
   }
   ASSERT_EQ(reader.PreCommit(), Status::kSuccess);

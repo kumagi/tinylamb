@@ -824,7 +824,8 @@ class InsertRunner {
           base = &it->second;
         } else {
           const RowPosition& pos = pk_tracker.existing_positions[key];
-          ASSIGN_OR_RETURN(Row, ex, target->Read(*txn, pos));
+          ASSIGN_OR_RETURN(Row, ex,
+                           target->Read(*txn, pos, /*resolve_head=*/true));
           RETURN_IF_FAIL(charge_sim(EstimateRowMemoryBytes(ex) + key.size() +
                                     sizeof(RowPosition) + 64));
           base = &upd_existing.emplace(key, std::make_pair(pos, std::move(ex)))
@@ -954,7 +955,8 @@ class InsertRunner {
           RETURN_IF_FAIL(
               tr.Lookup(*target, *txn, src_row, ckey, &pk_charge, &found_pos));
           if (found_pos.has_value()) {
-            ASSIGN_OR_RETURN(Row, ex, target->Read(*txn, *found_pos));
+            ASSIGN_OR_RETURN(
+                Row, ex, target->Read(*txn, *found_pos, /*resolve_head=*/true));
             RETURN_IF_FAIL(ChargeBudget(&sim_charge,
                                         (EstimateRowMemoryBytes(ex) * 2) +
                                             sizeof(SimRow) + ckey.size() + 64,
@@ -1153,7 +1155,7 @@ class InsertRunner {
         };
         ScopedWriteIntent intent;
         RETURN_IF_FAIL(intent.Acquire(*txn, pos));
-        StatusOr<Row> existing = target->Read(*txn, pos);
+        StatusOr<Row> existing = target->Read(*txn, pos, /*resolve_head=*/true);
         if (!existing.HasValue()) {
           if (existing.GetStatus() == Status::kNotExists && reset_stale()) {
             continue;
@@ -1274,7 +1276,8 @@ class InsertRunner {
       RETURN_IF_FAIL(intent.Acquire(*txn, pos));
       Row old_row;
       if (!is_replace || has_self_ref_fk) {
-        ASSIGN_OR_RETURN(Row, existing, target->Read(*txn, pos));
+        ASSIGN_OR_RETURN(Row, existing,
+                         target->Read(*txn, pos, /*resolve_head=*/true));
         old_row = std::move(existing);
       }
       ASSIGN_OR_RETURN(Row, updated,
