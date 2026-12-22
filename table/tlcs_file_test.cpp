@@ -6175,7 +6175,7 @@ TEST(TlcsFileTest, TlcsV4NativeTemporalRoundTripAndModes) {
       EXPECT_EQ(row_cursor, static_cast<size_t>(kRows));
     }
 
-    // Reopen: verify FullScanIterator, persisted TLCSST08 stats, and stub
+    // Reopen: verify FullScanIterator, persisted TLCSST09 stats, and stub
     // hydration on UPDATE/DELETE.
     ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                           Database::Create(prefix));
@@ -7271,7 +7271,7 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
   comp_tlcs.reset();
   raw_tlcs.reset();
 
-  // Both codecs decode to a valid TLCSST08 blob describing every row.
+  // Both codecs decode to a valid TLCSST09 blob describing every row.
   ASSERT_FALSE(comp_stats.empty());
   ASSERT_FALSE(raw_stats.empty());
   for (const std::string* s : {&comp_stats, &raw_stats}) {
@@ -7284,7 +7284,7 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
     EXPECT_NE(bundle->row_sample, nullptr);
   }
 
-  // Raw file: [codec=kRaw][u32 len][TLCSST08 bytes] right before synopses.
+  // Raw file: [codec=kRaw][u32 len][TLCSST09 bytes] right before synopses.
   const uint64_t raw_dir_off = rd64(raw.bytes.data() + kHdrDirOff);
   const uint64_t raw_dir_len = rd64(raw.bytes.data() + kHdrDirLen);
   const uint8_t* raw_dir = raw.bytes.data() + raw_dir_off;
@@ -7296,7 +7296,7 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
   EXPECT_EQ(std::memcmp(raw_dir + raw_pos, raw_stats.data(), raw_stats.size()),
             0);
 
-  // Compressed file: [codec=kZstd][u32 len][frame 'S' 0x08 orig_len ...].
+  // Compressed file: [codec=kZstd][u32 len][frame 'S' 0x09 orig_len ...].
   const uint64_t comp_dir_off = rd64(comp.bytes.data() + kHdrDirOff);
   const uint64_t comp_dir_len = rd64(comp.bytes.data() + kHdrDirLen);
   const uint8_t* comp_dir = comp.bytes.data() + comp_dir_off;
@@ -7321,7 +7321,7 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
     const char* name;
     std::function<void(uint8_t* dir)> mutate;
   };
-  const std::array<Corruption, 6> corruptions = {{
+  const std::array<Corruption, 7> corruptions = {{
       {"unknown_codec", [&](uint8_t* d) { d[frame_pos - 5] = 2; }},
       {"orig_len_over_cap",
        [&](uint8_t* d) {
@@ -7334,6 +7334,7 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
        }},
       {"payload_crc", [&](uint8_t* d) { d[frame_pos + 6] ^= 0xFFU; }},
       {"inner_tag", [&](uint8_t* d) { d[frame_pos] ^= 0x01U; }},
+      {"legacy_subtag_v8", [&](uint8_t* d) { d[frame_pos + 1] = 0x08U; }},
       {"truncated_frame",
        [&](uint8_t* d) {
          WriteLe32(d + frame_pos - 4, static_cast<uint32_t>(frame_len - 1));
@@ -7363,6 +7364,41 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
 
     EXPECT_EQ(st, Status::kCorrupt);
   }
+
+  // ADR-0011 stub-safety: both codec=0 (TLCSST08) and codec=1 (subtag=0x08)
+  // must fail closed with kCorrupt on TlcsFile::Open and Database::GetTable
+  // without EVER unlinking a stub-backed .tlcs file.
+  const auto check_stub_preserved = [&](const Built& b, uint64_t dir_off,
+                                        uint64_t dir_len, auto mutate) {
+    std::vector<uint8_t> bytes = b.bytes;
+    uint8_t* dir = bytes.data() + dir_off;
+    mutate(dir);
+    WriteLe32(bytes.data() + kHdrDirCrc, Crc32C(dir, dir_len));
+    WriteLe32(bytes.data() + kHdrCrc, Crc32C(bytes.data(), kHdrCrc));
+    {
+      std::ofstream out(b.path, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+      ASSERT_TRUE(out.good());
+    }
+    EXPECT_EQ(TlcsFile::Open(b.path, schema).GetStatus(), Status::kCorrupt);
+    EXPECT_TRUE(std::filesystem::exists(b.path));
+    {
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(b.prefix));
+      TransactionContext ro = db->BeginReadOnlyContext();
+      EXPECT_EQ(db->GetTable(ro, "stats_z").GetStatus().GetCode(),
+                StatusCode::kCorrupt);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    EXPECT_TRUE(std::filesystem::exists(b.path));
+  };
+  ASSERT_NO_FATAL_FAILURE(check_stub_preserved(
+      raw, raw_dir_off, raw_dir_len,
+      [&](uint8_t* d) { d[raw_pos + 7] = static_cast<uint8_t>('8'); }));
+  ASSERT_NO_FATAL_FAILURE(
+      check_stub_preserved(comp, comp_dir_off, comp_dir_len,
+                           [&](uint8_t* d) { d[frame_pos + 1] = 0x08U; }));
 
   cleanup(comp);
   cleanup(raw);

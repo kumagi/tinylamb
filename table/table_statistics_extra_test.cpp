@@ -17,11 +17,13 @@
 #include <utility>
 #include <vector>
 
+#include "common/crc32c.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/serdes.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "common/value_type.hpp"
@@ -421,16 +423,33 @@ TEST(LpBoundStatisticsTest, SublimeSketchBailsOutSafelyOnHighCardinality) {
 
 namespace {
 
-std::string BuildRawColV8(uint64_t magic, ValueType type, uint8_t flags,
+std::string BuildRawColV9(uint64_t magic, ValueType type, slot_t flags,
                           uint8_t collation, uint64_t nn, uint64_t nulls,
                           uint64_t ndv, uint64_t base_ndv, double corr,
-                          double l2, double linf, double width) {
+                          double l2, double linf, double width,
+                          uint64_t nans = 0, uint8_t syn_flags = 0,
+                          double l1 = -1.0, double l4 = -1.0,
+                          double l2_est = -1.0) {
+  const double eff_l1 = l1 < 0.0 ? static_cast<double>(nn) : l1;
+  const double eff_l4 = l4 < 0.0 ? l2 : l4;
+  const double eff_est = l2_est < 0.0 ? l2 : l2_est;
   std::string out;
   Encoder enc(out);
-  enc << magic << type << flags << collation << nn << nulls << ndv << base_ndv
-      << uint32_t{0} << uint32_t{0} << uint32_t{0} << uint32_t{0} << corr << l2
-      << linf << width;
+  enc << magic << type << flags << collation << nn << nulls << nans << ndv
+      << base_ndv << uint64_t{0} << syn_flags << uint32_t{0} << uint32_t{0}
+      << uint32_t{0} << uint32_t{0} << corr << width << eff_l1 << l2 << eff_l4
+      << linf << eff_est;
   return out;
+}
+
+std::string ResealTlcsCrc(std::string blob) {
+  if (blob.size() < 4) {
+    return blob;
+  }
+  const size_t body_len = blob.size() - 4;
+  const uint32_t crc = Crc32C(blob.data(), body_len);
+  SerializeU32(blob.data() + body_len, crc);
+  return blob;
 }
 
 ColumnStats CollectInt64(const std::vector<int64_t>& vals) {
@@ -463,7 +482,7 @@ Expression Or(Expression a, Expression b) {
 
 }  // namespace
 
-TEST(StatsV8CodecTest, ColumnStatsFailsClosedOnCorruptPayloads) {
+TEST(StatsV9CodecTest, ColumnStatsFailsClosedOnCorruptPayloads) {
   auto sparse_hll = std::make_shared<stats::HllSketch>();
   for (uint64_t i = 1; i <= 20; ++i) {
     sparse_hll->AddHash(i * 0x9E3779B97F4A7C15ULL);
@@ -483,13 +502,20 @@ TEST(StatsV8CodecTest, ColumnStatsFailsClosedOnCorruptPayloads) {
   EXPECT_EQ(dense_copy, *dense_hll);
 
   for (const auto& hll : {sparse_hll, dense_hll}) {
-    const ColumnStats cs = ColumnStats::FromRawParts(
+    ColumnStats cs = ColumnStats::FromRawParts(
         ValueType::kInt64, 100, 5, 40,
-        {{Value(int64_t{1}), Value(int64_t{10}), 50, 10, 7},
-         {Value(int64_t{10}), Value(int64_t{50}), 30, 29, 3}},
+        {{Value(int64_t{1}), Value(int64_t{10}), 50, 10, 7, 2},
+         {Value(int64_t{15}), Value(int64_t{50}), 30, 29, 3, 1}},
         {{Value(int64_t{1}), 2, false}}, {{Value(int64_t{50}), 3, false}},
         {{Value(int64_t{99}), 20, false}}, -0.5, 22.0, 20.0, 8.0, 0, true, true,
         false, 80, hll, false);
+    cs.SetMinMax(ColumnMinMax{.min_value = Value(int64_t{1}),
+                              .max_value = Value(int64_t{99}),
+                              .min_exact = true,
+                              .max_exact = true});
+    cs.SetCompressedBytes(4096);
+    cs.SetSynopsisFlags(kSynopsisHas | kSynopsisMonotonic);
+    cs.SetNormsV9(100.0, 22.0, 20.5, 20.0, 21.0, true, true);
     ASSIGN_OR_ASSERT_FAIL(std::string, enc, TryEncode(cs));
     ASSIGN_OR_ASSERT_FAIL(ColumnStats, dec, Decode<ColumnStats>(enc));
     EXPECT_EQ(dec, cs);
@@ -500,37 +526,70 @@ TEST(StatsV8CodecTest, ColumnStatsFailsClosedOnCorruptPayloads) {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const double inf = std::numeric_limits<double>::infinity();
   const std::string valid =
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
                     0.2, 3.0, 2.0, 8.0);
   ASSERT_TRUE(Decode<ColumnStats>(valid).HasValue());
 
   const std::vector<std::string> bad_payloads = {
-      BuildRawColV8(0x544C535441545302ULL, ValueType::kInt64, 0x01, 0, 10, 0, 5,
-                    5, 0.0, 0.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8 ^ 1ULL, ValueType::kInt64, 0x01, 0, 10, 0,
+      // Legacy v7 & v8 magics + bit-flipped v9 magic.
+      BuildRawColV9(0x544C535441545302ULL, ValueType::kInt64, 0x0001, 0, 10, 0,
                     5, 5, 0.0, 0.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x41, 0, 10, 0, 5, 5,
+      BuildRawColV9(0x544C5354434F4C38ULL, ValueType::kInt64, 0x0001, 0, 10, 0,
+                    5, 5, 0.0, 0.0, 0.0, 8.0),
+      BuildRawColV9(kStatsColMagicV9 ^ 1ULL, ValueType::kInt64, 0x0001, 0, 10,
+                    0, 5, 5, 0.0, 0.0, 0.0, 8.0),
+      // Reserved flag bits 13..15.
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x2001, 0, 10, 0, 5, 5,
                     0.0, 0.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x81, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x8001, 0, 10, 0, 5, 5,
                     0.0, 0.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 2, 10, 0, 5, 5,
+      // Type-flag / collation mismatches.
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 2, 10, 0, 5, 5,
                     0.0, 0.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 11, 11,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kDouble, 0x0021, 0, 10, 0, 5,
+                    5, 0.0, 0.0, 0.0, 8.0),
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0041, 0, 10, 0, 5, 5,
                     0.0, 0.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kVarChar, 0x0041, 2, 10, 0, 5,
+                    5, 0.0, 0.0, 0.0, 8.0),
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x00A1, 0, 10, 0, 5, 5,
+                    0.0, 0.0, 0.0, 8.0),
+      // nan_count / ndv / synopsis_flags.
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
+                    0.0, 0.0, 0.0, 8.0, /*nans=*/1),
+      BuildRawColV9(kStatsColMagicV9, ValueType::kDouble, 0x0001, 0, 10, 0, 5,
+                    5, 0.0, 0.0, 0.0, 8.0, /*nans=*/11),
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 11,
+                    11, 0.0, 0.0, 0.0, 8.0),
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
+                    0.0, 0.0, 0.0, 8.0, 0, /*syn_flags=*/0x02),
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
+                    0.0, 0.0, 0.0, 8.0, 0, /*syn_flags=*/0x11),
+      // Scalars & norms.
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
                     1.5, 0.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
                     nan, 0.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
                     -inf, 0.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
                     0.0, -1.0, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
                     0.0, inf, 0.0, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
                     0.0, 0.0, nan, 8.0),
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0001, 0, 10, 0, 5, 5,
                     0.0, 0.0, 0.0, -0.5),
+      // norms_exact_upper without linf_exact_upper, l1 < nn, l4 > l2, l2_est >
+      // l2.
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0003, 0, 10, 0, 5, 5,
+                    0.0, 5.0, 2.0, 8.0),
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0007, 0, 10, 0, 5, 5,
+                    0.0, 5.0, 2.0, 8.0, 0, 0, /*l1=*/9.0, 4.0, 4.0),
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0007, 0, 10, 0, 5, 5,
+                    0.0, 5.0, 2.0, 8.0, 0, 0, 10.0, /*l4=*/6.0, 4.0),
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0007, 0, 10, 0, 5, 5,
+                    0.0, 5.0, 2.0, 8.0, 0, 0, 10.0, 4.0, /*l2_est=*/5.5),
   };
   for (size_t i = 0; i < bad_payloads.size(); ++i) {
     const auto res = Decode<ColumnStats>(bad_payloads[i]);
@@ -538,56 +597,111 @@ TEST(StatsV8CodecTest, ColumnStatsFailsClosedOnCorruptPayloads) {
     EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kCorrupt) << "case " << i;
   }
 
-  // repeat_count > count
-  {
+  auto make_col = [](ValueType vt, slot_t flags, uint64_t nn, uint64_t nans,
+                     auto body_fn) {
     std::string raw;
     Encoder enc(raw);
-    enc << kStatsColMagicV8 << ValueType::kInt64 << uint8_t{0x01} << uint8_t{0}
-        << uint64_t{10} << uint64_t{0} << uint64_t{5} << uint64_t{5}
-        << uint32_t{1} << Value(int64_t{1}) << Value(int64_t{5}) << uint64_t{10}
-        << uint64_t{5} << uint64_t{11} << uint32_t{0} << uint32_t{0}
-        << uint32_t{0} << 0.0 << 0.0 << 0.0 << 8.0;
-    EXPECT_FALSE(Decode<ColumnStats>(raw).HasValue());
-  }
+    enc << kStatsColMagicV9 << vt << flags << uint8_t{0} << nn << uint64_t{0}
+        << nans << std::min<uint64_t>(nn, 5) << uint64_t{5} << uint64_t{0}
+        << uint8_t{0};
+    body_fn(enc);
+    enc << 0.0 << 8.0 << static_cast<double>(nn) << 0.0 << 0.0 << 0.0 << 0.0;
+    return raw;
+  };
+  // has_exact_minmax rejected when all-NaN or min_exact && min_truncated.
+  EXPECT_FALSE(Decode<ColumnStats>(make_col(ValueType::kDouble, 0x0101, 4, 4,
+                                            [](Encoder& e) {
+                                              e << uint8_t{0} << Value(1.0)
+                                                << Value(2.0) << uint32_t{0}
+                                                << uint32_t{0} << uint32_t{0}
+                                                << uint32_t{0};
+                                            }))
+                   .HasValue());
+  EXPECT_FALSE(Decode<ColumnStats>(make_col(ValueType::kInt64, 0x0101, 10, 0,
+                                            [](Encoder& e) {
+                                              e << uint8_t{0x05}
+                                                << Value(int64_t{1})
+                                                << Value(int64_t{2})
+                                                << uint32_t{0} << uint32_t{0}
+                                                << uint32_t{0} << uint32_t{0};
+                                            }))
+                   .HasValue());
+  // lower_repeat + upper_repeat > count, distinct==1 with lower<upper,
+  // touching closed buckets (rejected) vs open-lower (accepted).
+  EXPECT_FALSE(Decode<ColumnStats>(make_col(ValueType::kInt64, 0x0001, 10, 0,
+                                            [](Encoder& e) {
+                                              e << uint32_t{1}
+                                                << Value(int64_t{1})
+                                                << Value(int64_t{5})
+                                                << uint64_t{10} << uint64_t{5}
+                                                << uint64_t{6} << uint64_t{6}
+                                                << uint8_t{0x03} << uint32_t{0}
+                                                << uint32_t{0} << uint32_t{0};
+                                            }))
+                   .HasValue());
+  EXPECT_FALSE(Decode<ColumnStats>(make_col(ValueType::kInt64, 0x0001, 10, 0,
+                                            [](Encoder& e) {
+                                              e << uint32_t{1}
+                                                << Value(int64_t{1})
+                                                << Value(int64_t{5})
+                                                << uint64_t{10} << uint64_t{1}
+                                                << uint64_t{10} << uint64_t{10}
+                                                << uint8_t{0x03} << uint32_t{0}
+                                                << uint32_t{0} << uint32_t{0};
+                                            }))
+                   .HasValue());
+  auto touching = [&](uint8_t second_flags) {
+    return make_col(ValueType::kInt64, 0x0001, 10, 0, [&](Encoder& e) {
+      e << uint32_t{2} << Value(int64_t{1}) << Value(int64_t{5}) << uint64_t{5}
+        << uint64_t{3} << uint64_t{1} << uint64_t{1} << uint8_t{0x03}
+        << Value(int64_t{5}) << Value(int64_t{10}) << uint64_t{5} << uint64_t{2}
+        << uint64_t{0} << uint64_t{1} << second_flags << uint32_t{0}
+        << uint32_t{0} << uint32_t{0};
+    });
+  };
+  EXPECT_FALSE(Decode<ColumnStats>(touching(0x03)).HasValue());
+  EXPECT_TRUE(Decode<ColumnStats>(touching(0x02)).HasValue());
 
-  // Inverted histogram bucket (lower > upper) and unsorted bucket uppers.
-  {
-    std::string raw;
-    Encoder enc(raw);
-    enc << kStatsColMagicV8 << ValueType::kInt64 << uint8_t{0x01} << uint8_t{0}
-        << uint64_t{10} << uint64_t{0} << uint64_t{5} << uint64_t{5}
-        << uint32_t{1} << Value(int64_t{9}) << Value(int64_t{5}) << uint64_t{10}
-        << uint64_t{5} << uint64_t{1} << uint32_t{0} << uint32_t{0}
-        << uint32_t{0} << 0.0 << 0.0 << 0.0 << 8.0;
-    EXPECT_FALSE(Decode<ColumnStats>(raw).HasValue());
-  }
-  {
-    std::string raw;
-    Encoder enc(raw);
-    enc << kStatsColMagicV8 << ValueType::kInt64 << uint8_t{0x01} << uint8_t{0}
-        << uint64_t{10} << uint64_t{0} << uint64_t{5} << uint64_t{5}
-        << uint32_t{2} << Value(int64_t{10}) << Value(int64_t{20})
-        << uint64_t{5} << uint64_t{3} << uint64_t{1} << Value(int64_t{1})
-        << Value(int64_t{5}) << uint64_t{5} << uint64_t{2} << uint64_t{1}
-        << uint32_t{0} << uint32_t{0} << uint32_t{0} << 0.0 << 0.0 << 0.0
-        << 8.0;
-    EXPECT_FALSE(Decode<ColumnStats>(raw).HasValue());
-  }
-
-  // ValueFrequency.truncated == 2
-  {
-    std::string raw;
-    Encoder enc(raw);
-    enc << kStatsColMagicV8 << ValueType::kInt64 << uint8_t{0x01} << uint8_t{0}
-        << uint64_t{10} << uint64_t{0} << uint64_t{5} << uint64_t{5}
-        << uint32_t{0} << uint32_t{1} << Value(int64_t{1}) << uint64_t{2}
-        << uint8_t{2} << uint32_t{0} << uint32_t{0} << 0.0 << 0.0 << 0.0 << 8.0;
-    EXPECT_FALSE(Decode<ColumnStats>(raw).HasValue());
-  }
+  // ValueFrequency count==0, has_full_hash without truncated, NaN in MCV,
+  // and UINT64 tag mismatch all fail closed.
+  EXPECT_FALSE(Decode<ColumnStats>(make_col(ValueType::kInt64, 0x0001, 10, 0,
+                                            [](Encoder& e) {
+                                              e << uint32_t{0} << uint32_t{1}
+                                                << Value(int64_t{1})
+                                                << uint64_t{0} << uint8_t{0}
+                                                << uint32_t{0} << uint32_t{0};
+                                            }))
+                   .HasValue());
+  EXPECT_FALSE(Decode<ColumnStats>(make_col(ValueType::kInt64, 0x0001, 10, 0,
+                                            [](Encoder& e) {
+                                              e << uint32_t{0} << uint32_t{1}
+                                                << Value(int64_t{1})
+                                                << uint64_t{2} << uint8_t{0x02}
+                                                << uint32_t{10} << uint64_t{9}
+                                                << uint32_t{0} << uint32_t{0};
+                                            }))
+                   .HasValue());
+  EXPECT_FALSE(Decode<ColumnStats>(make_col(ValueType::kDouble, 0x0001, 10, 1,
+                                            [&](Encoder& e) {
+                                              e << uint32_t{0} << uint32_t{0}
+                                                << uint32_t{0} << uint32_t{1}
+                                                << Value(nan) << uint64_t{1}
+                                                << uint8_t{0};
+                                            }))
+                   .HasValue());
+  EXPECT_FALSE(
+      Decode<ColumnStats>(make_col(ValueType::kInt64, 0x0001, 10, 0,
+                                   [](Encoder& e) {
+                                     e << uint32_t{0} << uint32_t{0}
+                                       << uint32_t{0} << uint32_t{1}
+                                       << Value(int64_t{1}).WithUnsigned()
+                                       << uint64_t{2} << uint8_t{0};
+                                   }))
+          .HasValue());
 
   // HLL corrupt payloads: mode=2, sparse>256, unsorted, dup, dense reg>53.
   const std::string hll_prefix =
-      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x21, 0, 10, 0, 5, 5,
+      BuildRawColV9(kStatsColMagicV9, ValueType::kInt64, 0x0401, 0, 10, 0, 5, 5,
                     0.0, 0.0, 0.0, 8.0);
   auto with_hll = [&](auto fn) {
     std::string tail;
@@ -615,16 +729,18 @@ TEST(StatsV8CodecTest, ColumnStatsFailsClosedOnCorruptPayloads) {
                })).HasValue());
 }
 
-TEST(StatsV8CodecTest, FunctionalDepsSampleChunksAndTlcsBundleFailClosed) {
-  const std::vector<stats::FunctionalDependencyStat> fds = {{{0}, 1, 1.0},
-                                                            {{0, 1}, 2, 0.95}};
-  ASSIGN_OR_ASSERT_FAIL(std::string, fd_enc, EncodeFunctionalDepsV8(fds, 3));
+TEST(StatsV9CodecTest, FunctionalDepsSampleChunksAndTlcsBundleFailClosed) {
+  const std::vector<stats::FunctionalDependencyStat> fds = {
+      {{0}, 1, 1.0, 64, true}, {{0, 1}, 2, 0.95, 32, false}};
+  ASSIGN_OR_ASSERT_FAIL(std::string, fd_enc, EncodeFunctionalDepsV9(fds, 3));
   ASSIGN_OR_ASSERT_FAIL(std::vector<stats::FunctionalDependencyStat>, fd_dec,
-                        DecodeFunctionalDepsV8(fd_enc, 3));
+                        DecodeFunctionalDepsV9(fd_enc, 3));
   EXPECT_EQ(fd_dec, fds);
-  EXPECT_FALSE(DecodeFunctionalDepsV8(fd_enc.substr(0, fd_enc.size() - 1), 3)
+  EXPECT_FALSE(
+      DecodeFunctionalDepsV9(fd_enc, 3, /*table_is_sampled=*/true).HasValue());
+  EXPECT_FALSE(DecodeFunctionalDepsV9(fd_enc.substr(0, fd_enc.size() - 1), 3)
                    .HasValue());
-  EXPECT_FALSE(DecodeFunctionalDepsV8(fd_enc + '\0', 3).HasValue());
+  EXPECT_FALSE(DecodeFunctionalDepsV9(fd_enc + '\0', 3).HasValue());
 
   auto make_fd_raw = [](uint64_t magic, auto fn) {
     std::string s;
@@ -635,91 +751,122 @@ TEST(StatsV8CodecTest, FunctionalDepsSampleChunksAndTlcsBundleFailClosed) {
   };
   const double nan = std::numeric_limits<double>::quiet_NaN();
   EXPECT_FALSE(
-      DecodeFunctionalDepsV8(make_fd_raw(kStatsFdMagicV8 ^ 1ULL,
-                                         [](Encoder& e) { e << uint32_t{0}; }),
+      DecodeFunctionalDepsV9(make_fd_raw(0x544C535446443038ULL,
+                                         [](Encoder& e) { e << uint32_t{1}; }),
                              3)
           .HasValue());
-  EXPECT_FALSE(DecodeFunctionalDepsV8(make_fd_raw(kStatsFdMagicV8,
+  EXPECT_FALSE(
+      DecodeFunctionalDepsV9(
+          make_fd_raw(kStatsFdMagicV9, [](Encoder& e) { e << uint32_t{0}; }), 3)
+          .HasValue());
+  EXPECT_FALSE(DecodeFunctionalDepsV9(make_fd_raw(kStatsFdMagicV9,
                                                   [&](Encoder& e) {
                                                     e << uint32_t{1}
+                                                      << uint8_t{0}
                                                       << uint16_t{1}
                                                       << uint16_t{0}
-                                                      << uint16_t{1} << nan;
+                                                      << uint16_t{1} << nan
+                                                      << uint32_t{10};
                                                   }),
                                       3)
                    .HasValue());
-  EXPECT_FALSE(DecodeFunctionalDepsV8(make_fd_raw(kStatsFdMagicV8,
+  EXPECT_FALSE(DecodeFunctionalDepsV9(make_fd_raw(kStatsFdMagicV9,
                                                   [](Encoder& e) {
                                                     e << uint32_t{1}
+                                                      << uint8_t{0x02}
                                                       << uint16_t{1}
                                                       << uint16_t{0}
-                                                      << uint16_t{0} << 1.0;
+                                                      << uint16_t{1} << 1.0
+                                                      << uint32_t{10};
                                                   }),
                                       3)
                    .HasValue());
-  EXPECT_FALSE(DecodeFunctionalDepsV8(make_fd_raw(kStatsFdMagicV8,
+  EXPECT_FALSE(DecodeFunctionalDepsV9(make_fd_raw(kStatsFdMagicV9,
                                                   [](Encoder& e) {
                                                     e << uint32_t{1}
-                                                      << uint16_t{2}
+                                                      << uint8_t{0}
                                                       << uint16_t{1}
                                                       << uint16_t{0}
-                                                      << uint16_t{2} << 1.0;
+                                                      << uint16_t{1} << 1.0
+                                                      << uint32_t{0};
                                                   }),
                                       3)
                    .HasValue());
-  EXPECT_FALSE(DecodeFunctionalDepsV8(
-                   make_fd_raw(kStatsFdMagicV8,
+  EXPECT_FALSE(DecodeFunctionalDepsV9(
+                   make_fd_raw(kStatsFdMagicV9,
                                [](Encoder& e) {
-                                 e << uint32_t{2} << uint16_t{1} << uint16_t{0}
-                                   << uint16_t{1} << 1.0 << uint16_t{1}
-                                   << uint16_t{0} << uint16_t{1} << 0.9;
+                                 e << uint32_t{2} << uint8_t{0} << uint16_t{1}
+                                   << uint16_t{0} << uint16_t{1} << 1.0
+                                   << uint32_t{10} << uint8_t{0} << uint16_t{1}
+                                   << uint16_t{0} << uint16_t{1} << 0.9
+                                   << uint32_t{10};
                                }),
                    3)
                    .HasValue());
 
   RowSampleData sample;
-  sample.rows = {Row({Value(int64_t{1}), Value("a")}),
-                 Row({Value(), Value("b")})};
-  sample.truncated_col_mask = {0x02};
+  sample.rows = {Row({Value(int64_t{1}), Value()}), Row({Value(), Value()})};
+  sample.elided_col_mask = {0x02};
+  sample.MarkCellTruncated(0, 0, 2);
   RowSampleData sample_padded = sample;
-  sample_padded.truncated_col_mask.push_back(0x00);
+  sample_padded.elided_col_mask.push_back(0x00);
+  sample_padded.cell_trunc_mask.push_back(0x00);
   EXPECT_EQ(sample, sample_padded);
 
-  const std::vector<ValueType> types = {ValueType::kInt64, ValueType::kVarChar};
+  const std::vector<StatsColumnSpec> specs = {{.type = ValueType::kInt64},
+                                              {.type = ValueType::kVarChar}};
   ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, chunks,
-                        EncodeRowSampleChunksV8(sample, 2));
+                        EncodeRowSampleChunksV9(sample, 2));
   ASSERT_EQ(chunks.size(), 1U);
   RowSampleData decoded_sample;
-  ASSERT_SUCCESS(DecodeRowSampleChunkV8(chunks[0], 2, types, &decoded_sample));
+  ASSERT_SUCCESS(DecodeRowSampleChunkV9(chunks[0], specs, &decoded_sample));
   EXPECT_EQ(decoded_sample, sample);
+  EXPECT_TRUE(decoded_sample.IsCellTruncated(0, 0, 2));
+  EXPECT_FALSE(decoded_sample.IsCellTruncated(1, 0, 2));
 
   RowSampleData scratch;
-  EXPECT_FALSE(DecodeRowSampleChunkV8(chunks[0].substr(0, chunks[0].size() - 1),
-                                      2, types, &scratch)
+  EXPECT_FALSE(DecodeRowSampleChunkV9(chunks[0].substr(0, chunks[0].size() - 1),
+                                      specs, &scratch)
                    .ok());
-  EXPECT_FALSE(
-      DecodeRowSampleChunkV8(chunks[0] + '\0', 2, types, &scratch).ok());
+  EXPECT_FALSE(DecodeRowSampleChunkV9(chunks[0] + '\0', specs, &scratch).ok());
   {
-    // Unused high mask bit set (bit 2 for 2-column schema).
+    // Unused high elided mask bit set (bit 2 for 2-column schema).
     std::string bad_mask;
     Encoder e(bad_mask);
-    e << kStatsSampleMagicV8 << uint32_t{1} << uint16_t{1} << uint8_t{0x04}
-      << Value(int64_t{1}) << Value("a");
-    EXPECT_FALSE(DecodeRowSampleChunkV8(bad_mask, 2, types, &scratch).ok());
+    e << kStatsSampleMagicV9 << uint8_t{0} << uint32_t{1} << uint16_t{1}
+      << uint8_t{0x04} << uint32_t{0} << Value(int64_t{1}) << Value("a");
+    EXPECT_FALSE(DecodeRowSampleChunkV9(bad_mask, specs, &scratch).ok());
+  }
+  {
+    // Elided column carrying a non-NULL cell is rejected.
+    std::string bad_elided;
+    Encoder e(bad_elided);
+    e << kStatsSampleMagicV9 << uint8_t{0} << uint32_t{1} << uint16_t{1}
+      << uint8_t{0x02} << uint32_t{0} << Value(int64_t{1}) << Value("a");
+    EXPECT_FALSE(DecodeRowSampleChunkV9(bad_elided, specs, &scratch).ok());
+  }
+  {
+    // Elided column with cell_trunc_mask bit set is rejected.
+    std::string bad_ct;
+    Encoder e(bad_ct);
+    e << kStatsSampleMagicV9 << uint8_t{0} << uint32_t{1} << uint16_t{1}
+      << uint8_t{0x02} << uint32_t{1} << uint8_t{0x02} << Value(int64_t{1})
+      << Value();
+    EXPECT_FALSE(DecodeRowSampleChunkV9(bad_ct, specs, &scratch).ok());
   }
   {
     // Mismatched cell type (kVarChar in kInt64 slot).
     std::string bad_type;
     Encoder e(bad_type);
-    e << kStatsSampleMagicV8 << uint32_t{1} << uint16_t{1} << uint8_t{0x00}
-      << Value("oops") << Value("a");
-    EXPECT_FALSE(DecodeRowSampleChunkV8(bad_type, 2, types, &scratch).ok());
+    e << kStatsSampleMagicV9 << uint8_t{0} << uint32_t{1} << uint16_t{1}
+      << uint8_t{0x00} << uint32_t{0} << Value("oops") << Value("a");
+    EXPECT_FALSE(DecodeRowSampleChunkV9(bad_type, specs, &scratch).ok());
   }
   {
-    // Wrong magic.
+    // Legacy TLSTSMP8 magic.
     std::string bad_magic = chunks[0];
-    bad_magic[0] ^= 0x01;
-    EXPECT_FALSE(DecodeRowSampleChunkV8(bad_magic, 2, types, &scratch).ok());
+    bad_magic[7] = '8';
+    EXPECT_FALSE(DecodeRowSampleChunkV9(bad_magic, specs, &scratch).ok());
   }
 
   TlcsStatsBundle bundle;
@@ -733,27 +880,387 @@ TEST(StatsV8CodecTest, FunctionalDepsSampleChunksAndTlcsBundleFailClosed) {
   bundle.row_sample = std::make_shared<RowSampleData>(sample);
   bundle.functional_deps =
       std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
-          std::vector<stats::FunctionalDependencyStat>{{{0}, 1, 1.0}});
-  ASSIGN_OR_ASSERT_FAIL(std::string, tlcs_enc, EncodeTlcsStats(bundle));
-  const auto tlcs_dec = DecodeTlcsStats(tlcs_enc, 2);
-  ASSERT_TRUE(tlcs_dec.has_value());
-  EXPECT_EQ(tlcs_dec->columns, bundle.columns);
-  ASSERT_NE(tlcs_dec->row_sample, nullptr);
-  EXPECT_EQ(*tlcs_dec->row_sample, *bundle.row_sample);
-  ASSERT_NE(tlcs_dec->functional_deps, nullptr);
-  EXPECT_EQ(*tlcs_dec->functional_deps, *bundle.functional_deps);
+          std::vector<stats::FunctionalDependencyStat>{{{0}, 1, 1.0, 2, true}});
+  TlcsStatsBundle sampled_bundle = bundle;
+  sampled_bundle.is_sampled = true;
+  EXPECT_EQ(EncodeTlcsStats(sampled_bundle).GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
 
-  EXPECT_FALSE(DecodeTlcsStats(tlcs_enc, 1).has_value());
-  EXPECT_FALSE(
-      DecodeTlcsStats(tlcs_enc.substr(0, tlcs_enc.size() - 1), 2).has_value());
-  EXPECT_FALSE(DecodeTlcsStats(tlcs_enc + '\0', 2).has_value());
+  ASSIGN_OR_ASSERT_FAIL(std::string, tlcs_enc, EncodeTlcsStats(bundle));
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, tlcs_dec,
+                        DecodeTlcsStatsV9(tlcs_enc, 2));
+  EXPECT_EQ(tlcs_dec.columns, bundle.columns);
+  ASSERT_NE(tlcs_dec.row_sample, nullptr);
+  EXPECT_EQ(*tlcs_dec.row_sample, *bundle.row_sample);
+  ASSERT_NE(tlcs_dec.functional_deps, nullptr);
+  EXPECT_EQ(*tlcs_dec.functional_deps, *bundle.functional_deps);
+
+  EXPECT_EQ(DecodeTlcsStatsV9(tlcs_enc, 1).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+  EXPECT_EQ(DecodeTlcsStatsV9(tlcs_enc.substr(0, tlcs_enc.size() - 1), 2)
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kCorrupt);
+  EXPECT_EQ(DecodeTlcsStatsV9(tlcs_enc + '\0', 2).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+  std::string bad_crc = tlcs_enc;
+  bad_crc.back() ^= 0x01;
+  EXPECT_EQ(DecodeTlcsStatsV9(bad_crc, 2).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
   std::string bad_flag = tlcs_enc;
   bad_flag[sizeof(uint64_t)] = static_cast<char>(
-      static_cast<uint8_t>(bad_flag[sizeof(uint64_t)]) | 0x08);
-  EXPECT_FALSE(DecodeTlcsStats(bad_flag, 2).has_value());
+      static_cast<uint8_t>(bad_flag[sizeof(uint64_t)]) | 0x10);
+  EXPECT_EQ(DecodeTlcsStatsV9(ResealTlcsCrc(bad_flag), 2).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
   std::string bad_tlcs_magic = tlcs_enc;
-  bad_tlcs_magic[0] ^= 0x01;
-  EXPECT_FALSE(DecodeTlcsStats(bad_tlcs_magic, 2).has_value());
+  bad_tlcs_magic[7] = '8';
+  EXPECT_EQ(
+      DecodeTlcsStatsV9(ResealTlcsCrc(bad_tlcs_magic), 2).GetStatus().GetCode(),
+      StatusCode::kCorrupt);
+}
+
+TEST(StatsV9CodecTest, MetaBigramCompositeExtendedAndEqualityCompleteness) {
+  StatisticsMetaV9 meta{
+      .is_measured = true,
+      .is_sampled = false,
+      .column_count = 3,
+      .row_count = 100,
+      .layout_generation = 7,
+      .analyzed_at_ms = 123456,
+      .modification_count = 4,
+      .sample_rate = 1.0,
+      .sample_rows = 10,
+      .sample_chunks = 1,
+      .fd_count = 1,
+      .ext_count = 3,
+      .physical = PhysicalTableStats{.heap_page_count = 5,
+                                     .stub_page_count = 2,
+                                     .cold_page_count = 1,
+                                     .heap_bytes = 2048,
+                                     .tlcs_compressed_bytes = 512,
+                                     .tlcs_uncompressed_bytes = 4096,
+                                     .tlcs_block_count = 2},
+      .index_stats = {
+          IndexStats{.index_name = "a_lsm",
+                     .kind = IndexStatKind::kLsm,
+                     .is_unique = true,
+                     .root_pid = 11,
+                     .entry_count = 120,
+                     .live_entries = 100,
+                     .tombstone_count = 20,
+                     .run_count = 2,
+                     .level_count = 1,
+                     .size_bytes = 4096,
+                     .prefix_ndv = {10, 100}},
+          IndexStats{.index_name = "b_search",
+                     .kind = IndexStatKind::kBigramSearch,
+                     .root_pid = 12,
+                     .entry_count = 500,
+                     .live_entries = 480,
+                     .tombstone_count = 20,
+                     .prefix_ndv = {}},
+          IndexStats{.index_name = "c_hnsw",
+                     .kind = IndexStatKind::kHnsw,
+                     .root_pid = 0,
+                     .entry_count = 100,
+                     .live_entries = 100,
+                     .level_count = 3,
+                     .prefix_ndv = {}},
+      },
+  };
+  ASSIGN_OR_ASSERT_FAIL(std::string, meta_enc, EncodeStatsMetaV9(meta));
+  ASSIGN_OR_ASSERT_FAIL(StatisticsMetaV9, meta_dec,
+                        DecodeStatsMetaV9(meta_enc));
+  EXPECT_EQ(meta_dec, meta);
+  EXPECT_DOUBLE_EQ(meta_dec.index_stats[0].BloatRatio(), 1.2);
+  std::string meta_v8 = meta_enc;
+  meta_v8[7] = '8';
+  EXPECT_EQ(DecodeStatsMetaV9(meta_v8).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+  EXPECT_EQ(DecodeStatsMetaV9(std::string(kMaxStatsMetaBytes + 1, '\0'))
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kCorrupt);
+  {
+    StatisticsMetaV9 bad = meta;
+    bad.index_stats[2].root_pid = 99;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.index_stats[1].prefix_ndv = {5};
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.physical->cold_page_count = 6;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());
+    bad = meta;
+    bad.is_sampled = true;
+    bad.sample_rate = 0.5;
+    EXPECT_FALSE(EncodeStatsMetaV9(bad).HasValue());  // layout_generation != 0
+  }
+
+  // BigramDfStats + >256B hashed MCV (und:ci) round-trip and lookup.
+  const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const std::string long_raw = "HTTPS://EXAMPLE.COM/" + std::string(300, 'X');
+  const std::string long_folded = FoldCaseForCollation(long_raw);
+  ValueFrequency long_mcv{
+      .value =
+          Value(long_folded.substr(0, kStoredMcvMaxBytes)).WithCollation(ci),
+      .count = 80,
+      .truncated = true,
+      .has_full_hash = true,
+      .full_len = static_cast<uint32_t>(long_folded.size()),
+      .full_hash = StatsHash64V9(long_folded, kMcvHashSeed),
+  };
+  ColumnStats str_cs = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 100, 0, 10, {}, {}, {}, {long_mcv}, 0.0, 0.0, 0.0,
+      320.0, ci, false, true, false, 10, nullptr, true);
+  auto bd = std::make_shared<BigramDfStats>();
+  bd->doc_count = 100;
+  bd->distinct_grams = 2;
+  bd->total_gram_docs = 60;
+  bd->top = {{"ab", 50}};
+  bd->cms_rows = 4;
+  bd->cms_width_log2 = 8;
+  bd->cms_counters.assign(4 * 256, 0);
+  for (uint8_t r = 0; r < 4; ++r) {
+    bd->cms_counters[(r * 256) + (StatsHash64V9("cd", kBigramCmsSeed[r]) &
+                                  255)] = 6554;  // ~0.1
+  }
+  str_cs.SetBigramDf(bd);
+  ASSIGN_OR_ASSERT_FAIL(std::string, str_enc, TryEncode(str_cs));
+  ASSIGN_OR_ASSERT_FAIL(ColumnStats, str_dec, Decode<ColumnStats>(str_enc));
+  EXPECT_EQ(str_dec, str_cs);
+  EXPECT_DOUBLE_EQ(str_dec.EstimateEqual(Value(std::string(long_raw))), 80.0);
+  EXPECT_LT(str_dec.EstimateEqual(Value(long_raw + "y")), 10.0);
+  ASSERT_TRUE(str_dec.EstimateBigramSelectivity("ab").has_value());
+  EXPECT_NEAR(*str_dec.EstimateBigramSelectivity("ab"), 0.5, 1e-6);
+  EXPECT_NEAR(*str_dec.EstimateBigramSelectivity("cd"), 0.1, 1e-3);
+
+  // CompositeColumnStats: ARRAY, empty STRUCT<> (omitted), STRUCT, JSON ("").
+  ColumnStats arr_cs = ColumnStats::FromRawParts(ValueType::kArray, 10, 0, 5,
+                                                 {}, {}, {}, {}, 0.0);
+  arr_cs.SetCompositeStats(std::make_shared<CompositeColumnStats>(
+      CompositeColumnStats{ArrayColumnStats{
+          .empty_count = 1,
+          .min_len = 0,
+          .max_len = 4,
+          .avg_len = 2.5,
+          .elem_null_frac = 0.2,
+          .elem_ndv = 7,
+          .elem_mcv = {{Value(int64_t{42}), 3, false}},
+      }}));
+  ASSIGN_OR_ASSERT_FAIL(std::string, arr_enc, TryEncode(arr_cs));
+  EXPECT_EQ(Decode<ColumnStats>(arr_enc).MoveValue(), arr_cs);
+
+  ColumnStats empty_st = ColumnStats::FromRawParts(ValueType::kStruct, 5, 0, 1,
+                                                   {}, {}, {}, {}, 0.0);
+  empty_st.SetCompositeStats(std::make_shared<CompositeColumnStats>(
+      CompositeColumnStats{StructColumnStats{}}));
+  ASSIGN_OR_ASSERT_FAIL(std::string, empty_st_enc, TryEncode(empty_st));
+  EXPECT_EQ(Decode<ColumnStats>(empty_st_enc).MoveValue().CompositeStats(),
+            nullptr);
+
+  ColumnStats js_cs = ColumnStats::FromRawParts(ValueType::kVarChar, 10, 0, 8,
+                                                {}, {}, {}, {}, 0.0);
+  js_cs.SetTypeFlags(false, true, false);
+  js_cs.SetCompositeStats(std::make_shared<CompositeColumnStats>(
+      CompositeColumnStats{JsonColumnStats{
+          .type_counts = {1, 1, 1, 1, 1, 5},
+          .keys = {{"", 2, 2}, {"k", 5, 3}},
+      }}));
+  ASSIGN_OR_ASSERT_FAIL(std::string, js_enc, TryEncode(js_cs));
+  EXPECT_EQ(Decode<ColumnStats>(js_enc).MoveValue(), js_cs);
+
+  // TLSTEXT9 kinds 1, 2, 3 round-trip + ClearLayoutProofs + corrupt rejection.
+  const std::vector<StatsColumnSpec> specs = {
+      {.type = ValueType::kInt64},
+      {.type = ValueType::kVarChar},
+      {.type = ValueType::kInt64, .is_unsigned = true},
+  };
+  ExtendedStatEntry e1{
+      .user_declared = true,
+      .stat_name = "s_mc",
+      .cols = {0, 1},
+      .payload = MultiColStats{
+          .has_ndv = true,
+          .has_mcv = true,
+          .has_deps = true,
+          .ndv_subsets = {{0x03, 20, 18}},
+          .mcv = {
+              {15, 0.1, {Value(int64_t{1}), Value("pfx")}, 0x02, 0xBEEFULL}},
+          .deps = {{0x01, 1, 0.95, 50}},
+      },
+  };
+  ExtendedStatEntry e2{
+      .stat_name = "s_cs2",
+      .cols = {0, 2},
+      .payload = Cs2CorrelatedSample{
+          .hash_seed = 0x1234ULL,
+          .hash_algo = 1,
+          .key_cols = {2, 0},
+          .threshold_u64 = 1000,
+          .source_nn_rows = 100,
+          .proj_cols = {0, 1, 2},
+          .elided_proj_mask = {0x02},
+          .cell_trunc_mask = {0x01},
+          .rows = {
+              {500,
+               2,
+               {Value(int64_t{7}), Value(), Value(int64_t{9}).WithUnsigned()}}},
+      },
+  };
+  ExtendedStatEntry e3{
+      .stat_name = "s_lp",
+      .cols = {0, 1},
+      .payload = ConditionalLpNorms{
+          .cond_col = kUnconditionalLpCondCol,
+          .buckets = {{.cond_kind = 4,
+                       .bucket_flags = 0,
+                       .exact_flags = 0x03,
+                       .val_lo = {},
+                       .val_hi = {},
+                       .l1 = 100.0,
+                       .l2 = 20.0,
+                       .l4 = 12.0,
+                       .linf = 10.0}},
+      },
+  };
+  for (const ExtendedStatEntry* e : {&e1, &e2, &e3}) {
+    ASSIGN_OR_ASSERT_FAIL(std::string, enc,
+                          EncodeExtendedStatV9(*e, specs, 100, false));
+    ASSIGN_OR_ASSERT_FAIL(ExtendedStatEntry, dec,
+                          DecodeExtendedStatV9(enc, specs, 100, false));
+    EXPECT_EQ(dec, *e);
+    EXPECT_EQ(DecodeExtendedStatV9(enc.substr(0, enc.size() - 1), specs, 100)
+                  .GetStatus()
+                  .GetCode(),
+              StatusCode::kCorrupt);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::string, lp_enc,
+                          EncodeExtendedStatV9(e3, specs, 100, false));
+    EXPECT_EQ(
+        DecodeExtendedStatV9(lp_enc, specs, 100, /*table_is_sampled=*/true)
+            .GetStatus()
+            .GetCode(),
+        StatusCode::kCorrupt);
+    // TLCSST09 rejects embedded ext_flags.is_sampled.
+    ExtendedStatEntry sampled_e1 = e1;
+    sampled_e1.is_sampled = true;
+    ASSIGN_OR_ASSERT_FAIL(std::string, se_enc,
+                          EncodeExtendedStatV9(sampled_e1, specs, 100, false));
+    TlcsStatsBundle b;
+    b.columns = {
+        ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 10, {}, {}, {}, {},
+                                  0.0),
+        ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 10, {}, {}, {},
+                                  {}, 0.0),
+        ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 10, {}, {}, {}, {},
+                                  0.0),
+    };
+    b.columns[2].SetTypeFlags(true, false, false);
+    b.extended_stats = std::make_shared<std::vector<ExtendedStatEntry>>(
+        std::vector<ExtendedStatEntry>{e1});
+    ASSIGN_OR_ASSERT_FAIL(std::string, valid_b, EncodeTlcsStats(b));
+    EXPECT_EQ(DecodeTlcsStatsV9(valid_b, 3).MoveValue().extended_stats->size(),
+              1U);
+    // Splice sampled_e1 (same byte length as e1, only ext_flags bit 1 set).
+    ASSIGN_OR_ASSERT_FAIL(std::string, e1_enc,
+                          EncodeExtendedStatV9(e1, specs, 100, false));
+    ASSERT_EQ(e1_enc.size(), se_enc.size());
+    const size_t pos = valid_b.find(e1_enc);
+    ASSERT_NE(pos, std::string::npos);
+    std::string spliced = valid_b;
+    spliced.replace(pos, se_enc.size(), se_enc);
+    EXPECT_EQ(
+        DecodeTlcsStatsV9(ResealTlcsCrc(spliced), 3).GetStatus().GetCode(),
+        StatusCode::kCorrupt);
+  }
+
+  // Per-field operator== mutation checks (ColumnStats & TableStatistics) and
+  // ClearLayoutProofs clearing ConditionalLpNorms::exact_flags.
+  ColumnStats base = ColumnStats::FromRawParts(ValueType::kDouble, 10, 1, 5, {},
+                                               {}, {}, {}, 0.1);
+  base.SetNormsV9(10.0, 5.0, 4.0, 3.0, 4.5, true, true);
+  base.SetMinMax(
+      ColumnMinMax{Value(1.0), Value(9.0), true, true, false, false});
+  base.SetSynopsisFlags(kSynopsisHas | kSynopsisUniqueNonNull);
+  auto expect_col_ne = [&](auto mutate, const char* label) {
+    ColumnStats copy = base;
+    mutate(copy);
+    EXPECT_NE(copy, base) << label;
+  };
+  expect_col_ne([](ColumnStats& c) { c.SetNanCount(2); }, "nan_count");
+  expect_col_ne([](ColumnStats& c) { c.SetCompressedBytes(77); },
+                "compressed_bytes");
+  expect_col_ne([](ColumnStats& c) { c.SetSynopsisFlags(kSynopsisHas); },
+                "synopsis_flags");
+  expect_col_ne(
+      [](ColumnStats& c) {
+        c.SetMinMax(
+            ColumnMinMax{Value(1.0), Value(9.0), false, true, false, false});
+      },
+      "min_max.min_exact");
+  expect_col_ne(
+      [](ColumnStats& c) {
+        c.SetNormsV9(11.0, 5.0, 4.0, 3.0, 4.5, true, true);
+      },
+      "l1");
+  expect_col_ne(
+      [](ColumnStats& c) {
+        c.SetNormsV9(10.0, 5.0, 4.2, 3.0, 4.5, true, true);
+      },
+      "l4");
+  expect_col_ne(
+      [](ColumnStats& c) {
+        c.SetNormsV9(10.0, 5.0, 4.0, 3.0, 4.6, true, true);
+      },
+      "l2_est");
+  expect_col_ne(
+      [](ColumnStats& c) {
+        c.SetNormsV9(10.0, 5.0, 4.0, 3.0, 4.5, false, true);
+      },
+      "norms_exact_upper");
+  {
+    ColumnStats i0(ValueType::kInt64), iu(ValueType::kInt64),
+        ib(ValueType::kInt64);
+    iu.SetTypeFlags(true, false, false);
+    ib.SetTypeFlags(false, false, true);
+    EXPECT_NE(i0, iu);
+    EXPECT_NE(i0, ib);
+    ColumnStats s0(ValueType::kVarChar), sj(ValueType::kVarChar);
+    sj.SetTypeFlags(false, true, false);
+    EXPECT_NE(s0, sj);
+  }
+  TableStatistics ts(Schema("", {}));
+  ts.Assign(100, {base, str_cs}, 7, true);
+  ts.SetExtendedStats({e3});
+  {
+    TableStatistics t2 = ts;
+    t2.SetSampling(true, 0.5);
+    EXPECT_NE(t2, ts);
+    t2 = ts;
+    t2.SetPhysicalStats(PhysicalTableStats{.heap_page_count = 1});
+    EXPECT_NE(t2, ts);
+    t2 = ts;
+    t2.SetIndexStats(meta.index_stats);
+    EXPECT_NE(t2, ts);
+    t2 = ts;
+    t2.SetExtendedStats({});
+    EXPECT_NE(t2, ts);
+  }
+  ts.ClearLayoutProofs();
+  EXPECT_EQ(ts.LayoutGeneration(), 0U);
+  EXPECT_FALSE(ts.Column(0).NormsExactUpper());
+  EXPECT_FALSE(ts.Column(0).LinfExactUpper());
+  EXPECT_EQ(ts.Column(0).SynopsisFlags(), 0U);
+  EXPECT_FALSE(ts.Column(0).MinMax()->min_exact);
+  EXPECT_FALSE(ts.Column(0).MinMax()->max_exact);
+  EXPECT_DOUBLE_EQ(ts.Column(0).DegreeL2Est(), 4.5);
+  ASSERT_NE(ts.ExtendedStats(), nullptr);
+  EXPECT_EQ(std::get<ConditionalLpNorms>((*ts.ExtendedStats())[0].payload)
+                .buckets[0]
+                .exact_flags,
+            0U);
 }
 
 TEST(StatsV8QualityTest, UniformHighCardinalityProducesZeroNoiseMcvs) {
@@ -819,24 +1326,35 @@ TEST(StatsV8QualityTest, SkewedHybridHistogramInvariantsAndMassConservation) {
   }
   const auto& hist = ks.Histogram();
   ASSERT_FALSE(hist.empty());
-  ASSERT_LE(hist.size(), kHistogramBucketCount);
+  ASSERT_LE(hist.size(), kMaxHistogramBucketCount);
   for (size_t i = 0; i < hist.size(); ++i) {
     mass += hist[i].count;
+    EXPECT_LE(hist[i].lower_repeat, hist[i].count);
     EXPECT_LE(hist[i].repeat_count, hist[i].count);
+    EXPECT_TRUE(hist[i].lower_inclusive);
+    EXPECT_TRUE(hist[i].upper_inclusive);
     if (i > 0) {
-      EXPECT_EQ(hist[i].lower, hist[i - 1].upper);
+      EXPECT_LT(CompareForOrderBy(hist[i - 1].upper, hist[i].lower), 0);
     }
   }
   EXPECT_EQ(mass, ks.NonNullCount());
 
-  // Leading NaN is isolated in its own singleton bucket (never merged with
-  // finite values).
+  // Stats v9 isolates NaN in NanCount() (never inside finite histogram
+  // buckets) and conserves finite + NaN mass.
+  EXPECT_EQ(stats[1].NanCount(), 1U);
   const auto& dhist = stats[1].Histogram();
-  ASSERT_GE(dhist.size(), 2U);
-  EXPECT_TRUE(std::isnan(dhist[0].lower.value.double_value));
-  EXPECT_TRUE(std::isnan(dhist[0].upper.value.double_value));
-  EXPECT_EQ(dhist[0].count, 1U);
-  EXPECT_FALSE(std::isnan(dhist[1].lower.value.double_value));
+  ASSERT_FALSE(dhist.empty());
+  size_t dmass = stats[1].NanCount();
+  for (const auto& m : stats[1].MostCommonValues()) {
+    EXPECT_FALSE(std::isnan(m.value.value.double_value));
+    dmass += m.count;
+  }
+  for (const auto& b : dhist) {
+    EXPECT_FALSE(std::isnan(b.lower.value.double_value));
+    EXPECT_FALSE(std::isnan(b.upper.value.double_value));
+    dmass += b.count;
+  }
+  EXPECT_EQ(dmass, stats[1].NonNullCount());
 }
 
 TEST(StatsV8QualityTest, RankCorrelationOrderProofsAndPrefixTieAmbiguity) {
@@ -1818,7 +2336,7 @@ TEST(StatsV8NativeTemporalTest, AllFourTypesHllWidthPositionCoerceAndCodecs) {
                                       false),
               400.0, 20.0);
 
-  // TLSTCOL8, TLSTSMP8, and TLCSST08 round-trip for all 4 native types.
+  // TLSTCOL9, TLSTSMP9, and TLCSST09 round-trip for all 4 native types.
   std::vector<ColumnStats> native_cols;
   for (size_t c = 0; c < 4; ++c) {
     std::string buf;
@@ -1841,15 +2359,17 @@ TEST(StatsV8NativeTemporalTest, AllFourTypesHllWidthPositionCoerceAndCodecs) {
            Value::Interval(mid_iv)}),
       Row({Value(), Value(), Value(), Value()}),
   };
-  const std::vector<ValueType> native_types = {
-      ValueType::kTime, ValueType::kTimestamp, ValueType::kDatetime,
-      ValueType::kInterval};
+  const std::vector<StatsColumnSpec> native_specs = {
+      {.type = ValueType::kTime},
+      {.type = ValueType::kTimestamp},
+      {.type = ValueType::kDatetime},
+      {.type = ValueType::kInterval}};
   ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, chunks,
-                        EncodeRowSampleChunksV8(sample, 4));
+                        EncodeRowSampleChunksV9(sample, 4));
   ASSERT_EQ(chunks.size(), 1U);
   RowSampleData decoded_sample;
   ASSERT_SUCCESS(
-      DecodeRowSampleChunkV8(chunks[0], 4, native_types, &decoded_sample));
+      DecodeRowSampleChunkV9(chunks[0], native_specs, &decoded_sample));
   EXPECT_EQ(decoded_sample, sample);
 
   TlcsStatsBundle bundle;

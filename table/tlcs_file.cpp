@@ -5911,7 +5911,8 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
             tlcs_compression::DecompressZstdFrame(stats_span, &tag, &subtag,
                                                   &inflated,
                                                   kMaxSerializedStatsBytes) &&
-            tag == kStatsZstdInnerTag && subtag == kStatsZstdInnerSubtag,
+            tag == kStatsZstdInnerTag && subtag == kStatsZstdInnerSubtag &&
+            !inflated.empty(),
         "tlcs corrupt zstd stats"));
     stats_bytes.assign(reinterpret_cast<const char*>(inflated.data()),
                        inflated.size());
@@ -5919,6 +5920,14 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
     return Corrupt("tlcs unknown stats codec");
   }
   if (!stats_bytes.empty()) {
+    // ADR-0011: both codec=0 (raw) and codec=1 (Zstd) must carry the TLCSST09
+    // big-endian magic; fail closed with kCorrupt without unlinking the file.
+    RETURN_IF_FAIL(Require(stats_bytes.size() >= sizeof(uint64_t),
+                           "tlcs stats header truncated"));
+    uint64_t stats_magic = 0;
+    DeserializeU64(stats_bytes.data(), &stats_magic);
+    RETURN_IF_FAIL(Require(stats_magic == kTlcsStatsMagicV9,
+                           "tlcs unsupported or corrupt stats magic"));
     // Keep the single kColumnar reservation tied to the shared stats buffer so
     // LSTableBlockLayout / LSTableStore share it with zero copy and zero
     // double-charge, even when outliving the parent TlcsFile.

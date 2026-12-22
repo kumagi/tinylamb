@@ -14,9 +14,11 @@ Facade over everything below: DDL/catalog, statistics persistence, and the
   staleness; per-DB disjoint epoch ranges so a new DB never replays a
   destroyed predecessor's plans). `catalog_mu_` is held across the
   read→insert chain to prevent orphan page allocation on double registration.
-  Catalog statistics use the split v8 layout (`TLSTMET8` at `<table>`, tagged
-  subkeys `<table>\0C<u16_be>`, `<table>\0F`, `<table>\0S<u16_be>`; see
-  `docs/page_format.md`), cached in a `Database`-scoped byte-bounded LRU
+  Catalog statistics use the split v9 layout (`TLSTMET9` at `<table>`, tagged
+  subkeys `<table>\0C<u16_be>`, `<table>\0F`, `<table>\0S<u16_be>`,
+  `<table>\0E<u16_be>`; see `docs/page_format.md`), decoded lazily after startup
+  (`Database::Create` reads only `TLSTMET9` via `ReadStatisticsMeta`, failing
+  closed on `kCorrupt`), cached in a `Database`-scoped byte-bounded LRU
   (256 entries / 32 MiB, leaf lock `shared_stats_cache_mu_`, cleared on
   `(schema_epoch_, last_catalog_commit_ts_)` DDL changes and invalidated
   per-table via `InvalidateSharedStatsCache` on stats commits and

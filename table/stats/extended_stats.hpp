@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace tinylamb::stats {
@@ -15,6 +16,8 @@ struct FunctionalDependencyStat {
   std::vector<size_t> determinant_cols;
   size_t dependent_col{0};
   double degree{0.0};  // 1.0 == exact FD, 0.0 == independent
+  uint32_t support_rows{1};
+  bool exact_full_scan{false};
 
   bool operator==(const FunctionalDependencyStat&) const = default;
 };

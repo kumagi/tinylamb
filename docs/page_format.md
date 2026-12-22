@@ -37,7 +37,7 @@ temporary file + `fsync` + `rename` with the following layout:
 | Pages | `max_pid`, `free_range_count` followed by coalesced `[lo, hi]` free ID ranges, then `[chunk_count > 0 ... 0]` streaming page batches encoding `kDiskBackedSlotTag` (referencing `<dbname>.blocks` for gen 0 or `<dbname>.blocks.<gen>` for `gen > 0` via `{disk_offset (u64), disk_length (u32)}`), `kColumnarStubSlotTag`, or inline row-page state | Committed state of all live and evicted `RowPage` blocks bounded by chunk batching without holding a full-DB snapshot vector in RAM |
 | Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm` (gen 0) / `<dbname>.lsm.<gen>` (`gen > 0`) disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees (incremental checkpointing tracks per-tree dirty state since the previous checkpoint and skips re-merging unmodified disk runs) |
 | Blob directory | Length-prefixed `ool_dir` (`u32` byte length + bytes) | Out-of-line blob store directory (`OutOfLineStore::SerializeDirectory`) |
-| Table layout metadata (v7) | `layout_meta_count` (`u32`), followed by `layout_meta_count` entries of `(first_pid: u64, layout_epoch: u64, committed_mutations: u64, last_lsn: u64)` in strictly ascending `first_pid` order | Persistent per-table `TableIncarnation::LayoutGeneration()` epoch and committed DML mutation count (eliminating per-startup re-seeding so `TLSTMET8` / TLCS / clustered-order / `LpBound` proofs survive reopen and crash recovery). `last_lsn` uses `UINT64_MAX` (`LogRecord::kUnknownRecordLsn`) when no WAL record has been applied (since offset `0` is a valid LSN); during WAL replay, `kTableLayoutMeta` records with `lsn <= last_lsn` are skipped idempotently. Readers reject `first_pid == 0`, `first_pid == UINT64_MAX`, unsorted/duplicate `first_pid`, `layout_epoch == 0`, out-of-bounds counts, and trailing bytes with `Status::kCorrupt`. |
+| Table layout metadata (v7) | `layout_meta_count` (`u32`), followed by `layout_meta_count` entries of `(first_pid: u64, layout_epoch: u64, committed_mutations: u64, last_lsn: u64)` in strictly ascending `first_pid` order | Persistent per-table `TableIncarnation::LayoutGeneration()` epoch and committed DML mutation count (eliminating per-startup re-seeding so `TLSTMET9` / TLCS / clustered-order / `LpBound` proofs survive reopen and crash recovery). `last_lsn` uses `UINT64_MAX` (`LogRecord::kUnknownRecordLsn`) when no WAL record has been applied (since offset `0` is a valid LSN); during WAL replay, `kTableLayoutMeta` records with `lsn <= last_lsn` are skipped idempotently. Readers reject `first_pid == 0`, `first_pid == UINT64_MAX`, unsorted/duplicate `first_pid`, `layout_epoch == 0`, out-of-bounds counts, and trailing bytes with `Status::kCorrupt`. |
 | Footer | `crc32c` | Whole-payload standard CRC-32C (`Crc32C`: initial and final XOR `0xffffffff`) |
 
 The header is 52 bytes; integers are written in native byte order. Older
@@ -165,13 +165,16 @@ closed with `Status::kCorrupt` unless a matching v4 `.bak.*` restores it):
   `block_count`, `pid_crc32c`, `body_size`, `body_crc32c`, `first_pid`,
   `last_pid`, `min_pid`, `max_pid`, `pids_monotonic`), the embedded column
   statistics section `{codec: u8, stored_len: u32, bytes}` (`codec = 0` stores
-  raw `TLCSST08` bytes; `codec = 1` stores a `tlcs_compression` Zstd frame
-  `[u8 inner_tag = 0x53][u8 inner_subtag = 0x08][u32 orig_len][u32 crc32c]
-  [zstd]` whose decompressed payload is `TLCSST08`; writers use `codec = 0`
+  raw `TLCSST09` bytes; `codec = 1` stores a `tlcs_compression` Zstd frame
+  `[u8 inner_tag = 0x53][u8 inner_subtag = 0x09][u32 orig_len][u32 crc32c]
+  [zstd]` whose decompressed payload is `TLCSST09`; writers use `codec = 0`
   when compression is disabled or Zstd does not shrink the blob, and drop the
-  section (`stored_len = 0`) when the raw blob exceeds 64 MiB; readers reject
-  unknown codecs, `orig_len > 64 MiB` before allocating, content-size or
-  CRC32C mismatches, and wrong inner tags with `Status::kCorrupt`), allowing
+  section (`stored_len = 0`) when the raw blob exceeds 64 MiB; `TlcsFile::Open`
+  rejects unknown codecs, `orig_len > 64 MiB` before allocating, content-size or
+  CRC32C mismatches, wrong inner tags/subtags (including legacy `0x08`), empty
+  Zstd payloads, and any non-empty payload whose leading 8-byte big-endian
+  magic is not `TLCSST09` (including `codec = 0` `TLCSST08`) with
+  `Status::kCorrupt`, without unlinking the `.tlcs` file), allowing
   large tables to open with `O(N / 128)` directory index
   metadata in RAM and fault `DirGroup` slices through a bounded LRU cache.
 - **Column Synopsis Trailer (at the end of the compact meta directory)**:
@@ -197,68 +200,190 @@ query grant when available. If the grant cannot cover it or there is no
 limited grant, the scan requests space from the process query pool. The
 transient charge ends when the iterator releases the block.
 
-## Catalog Statistics Format (v8: `TLSTMET8` / `TLSTCOL8` / `TLSTFD08` / `TLSTSMP8` / `TLCSST08`)
+## Catalog Statistics Format (v9: `TLSTMET9` / `TLSTCOL9` / `TLSTFD09` / `TLSTSMP9` / `TLSTEXT9` / `TLCSST09`)
 
 Table and column statistics persisted in the `statistics_` catalog LSM index
 and embedded inside `.tlcs` directories follow ADR-0011 (no backward
-compatibility; legacy `TLSTMET7`, monolithic `TLSTATS` v7, and
-`kTlcsStatsNormsMagic` are retired). Every record carries its own `uint64_t`
-magic tag, enforces bounded lengths and finite/in-range scalars, and must end at
-exact EOF (wrong magic, truncation, trailing bytes, unknown flag bits,
-non-finite floats, or missing/unexpected subkeys fail closed with `kCorrupt`).
-`SublimeSketch` is transient during collection and is never persisted.
+compatibility; stats v8 `TLSTMET8`/`TLSTCOL8`/`TLSTFD08`/`TLSTSMP8`/`TLCSST08`,
+`TLSTMET7`, monolithic `TLSTATS` v7, and `kTlcsStatsNormsMagic` are retired).
+All scalars use `common/encoder.hpp` / `common/decoder.hpp` (big-endian
+fixed-width integers, IEEE-754 `f64`, tagged `Value`, and `Blob32` split into
+`<= 32 KiB` string slices). Every record carries its own 8-byte ASCII
+big-endian `uint64_t` magic tag, enforces bounded lengths and finite/in-range
+scalars, and must end at exact EOF (wrong magic, truncation, trailing bytes,
+unknown flag bits, non-finite floats, or missing/unexpected subkeys fail closed
+with `Status::kCorrupt`). `SublimeSketch` is transient during collection and is
+never persisted. `TlcsFile` stays v4, `<db>.db` checkpoint stays v7, and WAL
+stays v11.
+
+Every persisted 64-bit hash in Stats v9 (`ValueFrequency::full_hash`,
+`kMultiColStats` `tuple_hash`, `BigramDfStats` CMS row hashes, and
+`kCs2CorrelatedSample` `hash_algo = 1`) uses the frozen, endian-independent
+`StatsHash64V9(bytes, seed)` (explicit little-endian byte loads +
+`SplitMix64Finalizer`, decoupled from `std::hash` and `Fnv1a64`) and
+`StatsHashValueV9(value, collation, seed)` (tagging `(ValueType, is_unsigned,
+is_json, collation)`, folding `-0.0 -> +0.0` and all `NaN` to canonical qNaN
+`0x7ff8000000000000`, normalizing `Numeric128` trailing zeros, and folding
+`und:ci` `kVarChar` via `FoldCaseForCollation`).
+
+On `Database::Create` reopen, only the `<table>` `TLSTMET9` record is read and
+validated (`ReadStatisticsMeta`) to populate freshness tracking, failing closed
+with `Status::kCorrupt` on legacy/corrupt metadata (skipping only
+`kNotExists`); `<table>\0*` subkeys are decoded lazily on the first
+`GetStatistics` call.
 
 Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
 `<table>\0` (never colliding with `<table>_x` since `'\0' < '_'`):
 
-- **`<table>` — metadata (`TLSTMET8`, `0x544C53544D455438`)**:
-  `magic` (`u64`), `flags` (`u8`: bit 0 `is_measured`, bits 1–7 must be 0),
+- **`<table>` — metadata (`TLSTMET9`, `0x544C53544D455439`, `<= 256 KiB`;
+  encode returns `kTooBigData` if exceeded)**:
+  `magic` (`u64`), `flags` (`u16`: bit 0 `is_measured`, bit 1 `is_sampled`,
+  bit 2 `has_physical`, bit 3 `has_index_stats`; bits 4–15 must be 0),
   `column_count` (`u32`, `<= 4096`), `row_count` (`u64`),
-  `layout_generation` (`u64`), `analyzed_at_ms` (`i64`, epoch ms),
-  `modification_count` (`u64`), `sample_rows` (`u32`, `<= 2048`),
-  `sample_chunks` (`u16`, `<= 8`; zero iff `sample_rows == 0`),
-  `fd_count` (`u32`, `<= 128`). `CreateTable` writes `is_measured = false`.
-- **`<table>\0C<u16_be col>` — column (`TLSTCOL8`, `0x544C5354434F4C38`)**:
-  `magic` (`u64`), `type` (`ValueType` `u8`), `flags` (`u8`: bit 0
-  `is_measured`, bit 1 `norms_exact_upper`, bit 2 `is_non_decreasing`, bit 3
-  `has_truncated_values`, bit 4 `has_vector_stats`, bit 5 `has_hll`; bits 6–7
-  must be 0), `collation` (`u8`, `0..2`, must be `0` unless `kVarChar`),
-  `non_null_count` (`u64`), `null_count` (`u64`), `distinct_count` (`u64`,
-  `<= non_null_count`), `base_domain_ndv` (`u64`), `histogram` (`u32` len
-  `<= 128`, each `{lower: Value, upper: Value, count: u64, distinct: u64,
-  repeat_count: u64}` with `repeat_count <= count`, `lower <= upper`, and
-  non-decreasing `upper` under `collation`), `lowest` (`u32` len
-  `<= 5`), `highest` (`u32` len `<= 5`), `mcv` (`u32` len `<= 100`, each
-  `{value: Value, count: u64, truncated: u8 in {0, 1}}`), `pearson_corr`
-  (`f64` in `[-1, 1]`), `degree_l2_norm` (`f64 >= 0`), `degree_linf_norm`
-  (`f64 >= 0`), `avg_width_bytes` (`f64 >= 0`), optional `vector_stats`
-  (`u32` total len `1..1 MiB` split into `<= 32 KiB` `Encoder` string slices),
-  and optional `HllSketch` (`mode: u8`; `0` = sparse `u16 count <= 256` +
-  strictly increasing `u64[count]`; `1` = dense `4096` `u8` registers each
-  `<= 53`).
-- **`<table>\0F` — functional dependencies (`TLSTFD08`, `0x544C535446443038`,
-  present iff `fd_count > 0`)**:
-  `magic` (`u64`), `fd_count` (`u32`, `<= 128`), each `{det_len: u16 (1..16),
-  det_cols: u16[det_len] (strictly increasing, < column_count), dep_col: u16
-  (< column_count, not in det_cols), degree: f64 in [0, 1]}`, with no duplicate
-  `(det_cols, dep_col)` pairs (total `<= 64 KiB`).
-- **`<table>\0S<u16_be idx>` — row sample chunk (`TLSTSMP8`,
-  `0x544C5354534D5038`, `0 <= idx < sample_chunks`)**:
-  `magic` (`u64`), `chunk_rows` (`u32`, `1..2048`), `mask_bytes` (`u16`,
-  `== ceil(column_count / 8)`), `truncated_col_mask` (`u8[mask_bytes]`, unused
-  high bits must be 0), followed by `chunk_rows * column_count`
-  `Encoder`-serialized `Value` cells (preserving per-`Value` tags; each cell
-  must be `NULL` or match the column's `ValueType`; cells of columns marked in
-  `truncated_col_mask` are elided as `NULL` at finalization because sample
-  evaluation and FD detection skip those columns, and all-truncated samples are
-  omitted). Each chunk is `<= 256 KiB`
-  and total sample bytes are `<= 1 MiB` across at most 8 chunks.
-- **Embedded `.tlcs` directory stats (`TLCSST08`, `0x544C435353543038`)**:
-  self-versioned inside `serialized_column_stats` (after decoding the meta
-  directory stats codec above; `DecodeTlcsStats` returns
-  `std::nullopt` on mismatch so `TableStatistics::Update` falls back to
-  scanning): `magic`
-  (`u64`), `flags` (`u8`: bit 0 `is_measured`, bit 1 `has_fds`, bit 2
-  `has_sample`), `column_count` (`u32`), `column_count` × `TLSTCOL8`, optional
-  `{fd_len: u32, TLSTFD08 bytes}`, and optional `{sample_chunks: u16 (1..8),
-  sample_chunks × {chunk_len: u32, TLSTSMP8 bytes}}`.
+  `layout_generation` (`u64`, must be `0` when `is_sampled`),
+  `analyzed_at_ms` (`i64`, epoch ms), `modification_count` (`u64`),
+  `sample_rate` (`f64`: `0.0` when `!is_measured`, `1.0` when
+  `is_measured && !is_sampled`, `(0.0, 1.0]` when `is_measured && is_sampled`),
+  `sample_rows` (`u32`, `<= 4096`; default 2048), `sample_chunks` (`u16`,
+  `<= 8`; zero iff `sample_rows == 0`), `fd_count` (`u32`, `<= 512`),
+  `ext_count` (`u16`, `<= 64`). Optional `PhysicalTableStats` (56 B, iff
+  `has_physical`): `{heap_page_count, stub_page_count, cold_page_count
+  (<= heap_page_count), heap_bytes, tlcs_compressed_bytes,
+  tlcs_uncompressed_bytes, tlcs_block_count}` (each `u64`). Optional
+  `IndexStats[]` (iff `has_index_stats`): `index_count` (`u16`, `1..256`),
+  sorted strictly by `index_name` (no duplicates), each `{index_name: string
+  (1..256 B), kind: u8 (0=LSM, 1=bigram search, 2=HNSW), idx_flags: u8 (bit 0
+  is_unique, bit 1 has_prefix_ndv [must be 0 when kind != 0]; bits 2–7 = 0),
+  root_pid: u64 (0 iff kind == 2; != 0 && != UINT64_MAX for kind in {0, 1}),
+  entry_count: u64 (inclusive of tombstones), live_entries: u64
+  (<= entry_count), tombstone_count: u64 (<= entry_count), run_count: u32,
+  level_count: u16, size_bytes: u64, prefix_len: u16 (0..32; 0 iff
+  !has_prefix_ndv), prefix_ndv: u64[prefix_len] (non-decreasing, each
+  <= row_count)}`. `CreateTable` writes `flags = 0`, `sample_rate = 0.0`,
+  `ext_count = 0`.
+- **`<table>\0C<u16_be col>` — column (`TLSTCOL9`, `0x544C5354434F4C39`,
+  `<= 2 MiB`)**:
+  `magic` (`u64`), `type` (`ValueType` `u8`), `flags` (`u16`: bit 0
+  `is_measured`, bit 1 `norms_exact_upper`, bit 2 `linf_exact_upper`, bit 3
+  `is_non_decreasing`, bit 4 `has_truncated_values`, bit 5 `is_unsigned`
+  [`kInt64` only], bit 6 `is_json` [`kVarChar` only; observed from
+  `Value::IsJson()`], bit 7 `is_bool` [`kInt64 && !is_unsigned` only], bit 8
+  `has_exact_minmax` [must be 0 when `non_null_count == 0 || non_null_count ==
+  nan_count`], bit 9 `has_vector_stats`, bit 10 `has_hll`, bit 11
+  `has_bigram_df` [`kVarChar` only], bit 12 `has_composite_stats`
+  [`kArray`/`kStruct`/`is_json` only]; bits 13–15 must be 0), `collation`
+  (`u8`, `0..2`, must be `0` unless `kVarChar && !is_json`), `non_null_count`
+  (`u64`, `nn + nulls <= UINT64_MAX`), `null_count` (`u64`), `nan_count`
+  (`u64`, `0` unless `kDouble`, `<= non_null_count`), `distinct_count` (`u64`,
+  `<= non_null_count`), `base_domain_ndv` (`u64`), `compressed_bytes` (`u64`),
+  `synopsis_flags` (`u8`: bit 0 `has_synopsis`, bit 1 `is_unique_nonnull`,
+  bit 2 `is_identity_1_to_n`, bit 3 `is_monotonic`; bits 4–7 must be 0;
+  bit 0 == 0 forces bits 1–3 == 0; must be 0 when `is_sampled` or
+  `layout_generation == 0`). Every `Value` in `min/max`, `histogram`, `lowest`,
+  `highest`, and `mcv` must be non-null, non-`NaN` (`NaN` lives solely in
+  `nan_count`), match `type`, satisfy `v.IsUnsigned() == is_unsigned` for
+  `kInt64`, and `(!is_json || v.IsJson())` for `kVarChar`. Followed by:
+  1. Optional separated `min/max` (iff `has_exact_minmax`): `minmax_flags`
+     (`u8`: bit 0 `min_exact`, bit 1 `max_exact`, bit 2 `min_truncated`, bit 3
+     `max_truncated`; bits 4–7 = 0; `exact && truncated` rejected; `*_exact`
+     must be 0 when `is_sampled`), `min_value` (`Value`), `max_value` (`Value`,
+     `min <= max` under `collation`).
+  2. Gap-aware `histogram` (`u32` len `<= 256`, default 128, disjoint from MCVs
+     and `NaN`): each `{lower: Value, upper: Value, count: u64 (>= 1),
+     distinct: u64 (1..count), lower_repeat: u64 (<= count), upper_repeat: u64
+     (<= count), bucket_flags: u8 (bit 0 lower_inclusive, bit 1
+     upper_inclusive, bit 2 lower_truncated, bit 3 upper_truncated; bits 4–7 =
+     0)}`. When `lower == upper && !lower_truncated && !upper_truncated`,
+     requires `distinct == 1 && lower_repeat == count && upper_repeat ==
+     count`; when `distinct == 1`, requires `lower == upper && lower_repeat ==
+     count && upper_repeat == count`; otherwise `lower_repeat <= count -
+     upper_repeat`. Requires `lower <= upper` and `hist[i-1].upper <=
+     hist[i].lower` (strictly `<` when neither endpoint is truncated and
+     `hist[i]` is `lower_inclusive`).
+  3. `lowest` (`u32` len `<= 5`), `highest` (`u32` len `<= 5`), and `mcv`
+     (`u32` len `<= 200`, default 100): each `ValueFrequencyV9` is `{value:
+     Value (up to 256 B for kVarChar/kBytes, UTF-8-safe), count: u64 (>= 1),
+     vf_flags: u8 (bit 0 truncated, bit 1 has_full_hash [requires truncated &&
+     kVarChar/kBytes]; bits 2–7 = 0), [full_len: u32 (> value.size()),
+     full_hash: u64]}`.
+  4. Scalars: `pearson_corr` (`f64` in `[-1, 1]`), `avg_width_bytes` (`f64 >=
+     0`), `degree_l1_norm`, `degree_l2_norm`, `degree_l4_norm`,
+     `degree_linf_norm`, `degree_l2_est` (all finite `f64 >= 0`; when
+     `norms_exact_upper`, requires `linf_exact_upper`, `l1 >= double(nn)`,
+     `linf <= l4 <= l2 <= l1` and `l2_est <= l2` within `1e-9` relative
+     tolerance; `NaN` counts as one canonical group and `-0.0` folds to
+     `+0.0`).
+  5. Optional `vector_stats` (`Blob32`, `1..1 MiB`).
+  6. Optional `HllSketch` (`mode: u8`; `0` = sparse `u16 <= 256` + strictly
+     increasing `u64[]`; `1` = dense `4096` `u8` registers `<= 53`).
+  7. Optional `BigramDfStats` (iff `has_bigram_df`): `doc_count` (`u64 <= nn`),
+     `distinct_grams` (`u32`), `total_gram_docs` (`u64`), `top_count` (`u16
+     <= 512`), `top_count × {gram_len: u8 (1..8), gram_bytes: u8[gram_len],
+     df: u64 (1..doc_count)}` (sorted strictly by `gram_bytes`), `cms_rows`
+     (`u8`: `0` or `4`), `cms_width_log2` (`u8`: `0` if `cms_rows == 0`, else
+     `8..11`), and `cms_counters` (`u16[cms_rows * (1 << cms_width_log2)]`,
+     residual-only excluding `top`, `u128`-clamped
+     `min(65535, ceil(sum_df * 65535 / max(1, doc_count)))`).
+  8. Optional `CompositeColumnStats` (iff `has_composite_stats`): `comp_kind`
+     (`u8`: `1`=`ARRAY`, `2`=`STRUCT`, `3`=`JSON`, matching `type`/`is_json`).
+     `ARRAY`: `{empty_count: u64 (<= nn), min_len: u32, max_len: u32 (>=
+     min_len), avg_len: f64 (>= 0), elem_null_frac: f64 in [0, 1], elem_ndv:
+     u64, elem_mcv_len: u16 (<= 32), elem_mcv: ValueFrequencyV9[] (scalar,
+     non-null, non-NaN)}`. `STRUCT`: `{field_count: u16 (1..64; empty STRUCT<>
+     omits has_composite_stats), field_count × {field_idx: u16 (strictly
+     increasing), null_count: u64 (<= nn), ndv: u64 (<= nn - null_count)}}`.
+     `JSON`: `{type_counts: u64[6] (null/bool/number/string/array/object,
+     overflow-checked sum <= nn), key_count: u16 (<= 64), key_count × {key:
+     string (0..128 B, strictly sorted), present_cnt: u64 (1..type_counts[5]),
+     ndv: u64 (<= present_cnt)}}`.
+- **`<table>\0F` — functional dependencies (`TLSTFD09`, `0x544C535446443039`,
+  present iff `fd_count > 0`, `<= 128 KiB`)**:
+  `magic` (`u64`), `fd_count` (`u32`, `1..512`), each `{fd_flags: u8 (bit 0
+  exact_full_scan [must be 0 when is_sampled]; bits 1–7 = 0), det_len: u16
+  (1..16), det_cols: u16[det_len] (strictly increasing, < column_count),
+  dep_col: u16 (< column_count, not in det_cols), degree: f64 in [0, 1],
+  support_rows: u32 (>= 1)}`, with no duplicate `(det_cols, dep_col)` pairs.
+  Stores auto-detected FDs only; user-declared `CREATE STATISTICS
+  (dependencies)` FDs live solely in `TLSTEXT9` `kMultiColStats`.
+- **`<table>\0S<u16_be idx>` — row sample chunk (`TLSTSMP9`,
+  `0x544C5354534D5039`, `0 <= idx < sample_chunks`, `<= 256 KiB`/chunk,
+  `<= 2 MiB` total across `<= 8` chunks)**:
+  `magic` (`u64`), `chunk_flags` (`u8`, must be 0), `chunk_rows` (`u32`,
+  `1..4096`), `mask_bytes` (`u16`, `== ceil(column_count / 8)`),
+  `elided_col_mask` (`u8[mask_bytes]`, unused high bits 0), `row_trunc_bytes`
+  (`u32`: `0` or `(u64(chunk_rows) * column_count + 7) / 8`), optional
+  `cell_trunc_mask` (`u8[row_trunc_bytes]`, non-sticky per-cell truncation bit
+  at `u64(r) * column_count + c`, unused high bits 0), followed by
+  `chunk_rows * column_count` `Value` cells. Elided columns must have `NULL`
+  cells with `cell_trunc_mask` bit 0; non-null cells must match the column's
+  `ValueType`, `IsUnsigned()`, and `(!is_json || cell.IsJson())`.
+- **`<table>\0E<u16_be idx>` — extended stats & `CS2` slots (`TLSTEXT9`,
+  `0x544C535445585439`, `0 <= idx < ext_count`, `<= 256 KiB`/entry, `<= 4 MiB`
+  total across `<= 64` entries)**:
+  `magic` (`u64`), `ext_kind` (`u8`: `1`=`kMultiColStats`,
+  `2`=`kCs2CorrelatedSample`, `3`=`kConditionalLpNorms`), `ext_flags` (`u8`:
+  bit 0 `user_declared`, bit 1 `is_sampled`; bits 2–7 = 0), `stat_name`
+  (`string`, `0..256 B`), `col_count` (`u16`, `1..16`; `>= 2` for kind 1),
+  `cols` (`u16[col_count]`, strictly increasing, `< column_count`), followed by
+  the kind-specific payload (`kMultiColStats`: `kinds_mask` `{ndv, mcv, deps}`
+  with `trunc_col_mask` + `tuple_hash` on truncated MCV tuples;
+  `kCs2CorrelatedSample`: `hash_seed`, `hash_algo = 1`, `cs2_flags`, `key_cols`
+  `1..4`, `threshold_u64`, `source_nn_rows`, `proj_cols` `1..64`, `sample_rows`
+  `0..4096`, optional `elided_proj_mask`/`cell_trunc_mask`, and weighted rows;
+  `kConditionalLpNorms`: `cond_col` [`< column_count` or `0xFFFF` for
+  unconditional multi-column `col_count >= 2`], `bucket_count` `1..64` [`1` iff
+  `0xFFFF`], and `{cond_kind 0..4, bucket_flags, exact_flags, [val_lo],
+  [val_hi], l1, l2, l4, linf}`).
+- **Embedded `.tlcs` directory stats (`TLCSST09`, `0x544C435353543039`,
+  `<= 64 MiB`)**:
+  `magic` (`u64`), `flags` (`u8`: bit 0 `is_measured`, bit 1 `has_fds`, bit 2
+  `has_sample`, bit 3 `has_ext`; bits 4–7 = 0), `column_count` (`u32`,
+  `<= 4096`), `column_count × {col_len: u32 (1..2 MiB), TLSTCOL9 bytes}`,
+  optional `{fd_len: u32 (1..128 KiB), TLSTFD09 bytes}`, optional
+  `{sample_chunks: u16 (1..8), sample_chunks × {chunk_len: u32 (1..256 KiB),
+  TLSTSMP9 bytes}}`, optional `{ext_count: u16 (1..64), ext_count × {ext_len:
+  u32 (1..256 KiB), TLSTEXT9 bytes}}`, and trailing `crc32c` (`u32`, standard
+  `Crc32C` over all preceding bytes). `EncodeTlcsStats` rejects sampled bundles
+  with `Status::kInvalidArgument`; `DecodeTlcsStatsV9` rejects embedded
+  `TLSTEXT9` entries with `ext_flags.is_sampled`, CRC32C mismatches, or
+  trailing bytes with `Status::kCorrupt`.

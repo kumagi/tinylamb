@@ -322,7 +322,7 @@ TEST(TableStatisticsSerializationTest,
           << uint64_t{100} << uint64_t{100};
   const std::string legacy = stream.str();
 
-  // ADR-0011 / stats v8: pre-v8 payloads fail closed.
+  // ADR-0011 / stats v9: pre-v9 payloads (including v8) fail closed.
   EXPECT_FALSE(Decode<ColumnStats>(legacy).HasValue());
   EXPECT_FALSE(DecodeTlcsStats(legacy, 1).has_value());
 
@@ -331,6 +331,23 @@ TEST(TableStatisticsSerializationTest,
   v7_enc << uint64_t{0x544C535441545302ULL} << uint64_t{7} << uint64_t{0};
   EXPECT_FALSE(Decode<ColumnStats>(v7_stream.str()).HasValue());
   EXPECT_FALSE(DecodeTlcsStats(v7_stream.str(), 1).has_value());
+
+  std::string v8_col;
+  Encoder v8_col_enc(v8_col);
+  v8_col_enc << uint64_t{0x544C5354434F4C38ULL} << ValueType::kInt64
+             << uint8_t{0x01} << uint8_t{0} << uint64_t{10} << uint64_t{0}
+             << uint64_t{5} << uint64_t{5} << uint32_t{0} << uint32_t{0}
+             << uint32_t{0} << uint32_t{0} << 0.0 << 0.0 << 0.0 << 8.0;
+  EXPECT_EQ(Decode<ColumnStats>(v8_col).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+
+  std::string v8_tlcs;
+  Encoder v8_tlcs_enc(v8_tlcs);
+  v8_tlcs_enc << uint64_t{0x544C435353543038ULL} << uint8_t{0x01}
+              << uint32_t{1};
+  v8_tlcs.append(v8_col);
+  EXPECT_EQ(DecodeTlcsStatsV9(v8_tlcs, 1).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
 }
 
 TEST_F(TableStatisticsTest, Serialize_ColumnStats_FitsInOneLeafEntry) {
@@ -340,8 +357,11 @@ TEST_F(TableStatisticsTest, Serialize_ColumnStats_FitsInOneLeafEntry) {
   std::stringstream stream;
   Encoder encoder(stream);
   encoder << statistics.Column(1);
-  constexpr size_t kMaxLeafEntry = kPageBodySize / 6;
-  EXPECT_LT(stream.str().size() + 8, kMaxLeafEntry);
+  // statistics_ is LSM-backed (no legacy fixed-page B+Tree kPageBodySize/6
+  // cap); TLSTCOL9 adds per-bucket lower_repeat + flags, min/max, and L_p
+  // norms, so keep a tight compactness guard for this 100-row VARCHAR column.
+  EXPECT_LT(stream.str().size() + 8, kPageBodySize / 2);
+  EXPECT_LE(stream.str().size(), kMaxStatsColBytes);
   ASSERT_SUCCESS(context.PreCommit());
 }
 
@@ -373,13 +393,13 @@ TEST_F(TableStatisticsTest, Correlation_RoundTrip_PreservesValue) {
   encoder << column;
   const std::string payload = stream.str();
 
-  // TLSTCOL8 payloads round-trip the correlation and all v8 fields.
+  // TLSTCOL9 payloads round-trip the correlation and all v9 fields.
   ASSIGN_OR_ASSERT_FAIL(ColumnStats, decoded, Decode<ColumnStats>(payload));
   EXPECT_DOUBLE_EQ(decoded.Correlation(), -1.0);
   EXPECT_FALSE(decoded.IsNonDecreasing());
   EXPECT_EQ(decoded, column);
 
-  // ADR-0011: truncated TLSTCOL8 payloads must fail closed with kCorrupt.
+  // ADR-0011: truncated TLSTCOL9 payloads must fail closed with kCorrupt.
   constexpr size_t kPreCorrelationTrailerBytes =
       sizeof(double) + sizeof(bin_size_t) + (2 * sizeof(double)) +
       sizeof(double) + sizeof(uint8_t) + sizeof(bool);
@@ -531,31 +551,39 @@ TEST_F(TableStatisticsTest, BoundaryTrackersKeepCanonicalOrderWithNaN) {
                               db_->GetStatistics(stats_ctx, "NaNBounds"));
   const ColumnStats& column = stats.Column(0);
 
-  // All three NaN samples fold into one entry under the canonical sort.
+  // Stats v9 counts all three NaNs as one distinct value in NanCount() and
+  // excludes NaN from min/max, lowest/highest, MCVs, and histogram buckets.
   EXPECT_EQ(column.Distinct(), 5U);
+  EXPECT_EQ(column.NanCount(), 3U);
+  ASSERT_TRUE(column.MinMax().has_value());
+  EXPECT_EQ(column.MinMax()->min_value, Value(1.0));
+  EXPECT_EQ(column.MinMax()->max_value, Value(5.0));
+  EXPECT_TRUE(column.MinMax()->min_exact);
+  EXPECT_TRUE(column.MinMax()->max_exact);
 
   const auto& lowest = column.LowestValues();
-  ASSERT_EQ(lowest.size(), kBoundaryValueCount);
-  EXPECT_TRUE(std::isnan(lowest[0].value.value.double_value));
-  EXPECT_EQ(lowest[0].count, 3U);
-  EXPECT_EQ(lowest[1].value, Value(1.0));
-  EXPECT_EQ(lowest[2].value, Value(2.0));
-  EXPECT_EQ(lowest[3].value, Value(3.0));
-  EXPECT_EQ(lowest[4].value, Value(5.0));
+  ASSERT_EQ(lowest.size(), 4U);
+  EXPECT_EQ(lowest[0].value, Value(1.0));
+  EXPECT_EQ(lowest[1].value, Value(2.0));
+  EXPECT_EQ(lowest[2].value, Value(3.0));
+  EXPECT_EQ(lowest[3].value, Value(5.0));
 
-  // HighestValues() reports the top-k values smallest-first, so the
-  // canonical-min NaN leads there too.
   const auto& highest = column.HighestValues();
-  ASSERT_EQ(highest.size(), kBoundaryValueCount);
-  EXPECT_TRUE(std::isnan(highest[0].value.value.double_value));
-  EXPECT_EQ(highest[0].count, 3U);
-  EXPECT_EQ(highest[1].value, Value(1.0));
-  EXPECT_EQ(highest[4].value, Value(5.0));
+  ASSERT_EQ(highest.size(), 4U);
+  EXPECT_EQ(highest[0].value, Value(1.0));
+  EXPECT_EQ(highest[3].value, Value(5.0));
 
-  // Histogram bounds stay monotonic (and gap-free across non-NaN buckets)
-  // under the same canonical order.
+  for (const ValueFrequency& m : column.MostCommonValues()) {
+    EXPECT_FALSE(std::isnan(m.value.value.double_value));
+  }
+
+  // Histogram bounds stay finite and monotonic.
   const auto& histogram = column.Histogram();
   ASSERT_FALSE(histogram.empty());
+  for (const HistogramBucket& b : histogram) {
+    EXPECT_FALSE(std::isnan(b.lower.value.double_value));
+    EXPECT_FALSE(std::isnan(b.upper.value.double_value));
+  }
   for (size_t i = 1; i < histogram.size(); ++i) {
     EXPECT_LE(CompareForOrderBy(histogram[i - 1].upper, histogram[i].lower), 0);
     EXPECT_LT(CompareForOrderBy(histogram[i - 1].upper, histogram[i].upper), 0);
@@ -2210,6 +2238,47 @@ TEST_F(TableStatisticsTest,
   const auto decoded = DecodeTlcsStats(resident->serialized_column_stats, 3);
   ASSERT_TRUE(decoded.has_value());
   EXPECT_EQ(decoded->columns.size(), 3U);
+}
+
+TEST(StatsHashV9Test, GoldenHexVectorsAndCanonicalValueFolding) {
+  EXPECT_EQ(StatsHash64V9("", 0), 0x0000000000000000ULL);
+  EXPECT_EQ(StatsHash64V9("", kMcvHashSeed), 0x83953C516F48D9DFULL);
+  EXPECT_EQ(StatsHash64V9("abc", kMcvHashSeed), 0xDF6F7B8D20E3CB5AULL);
+  EXPECT_EQ(StatsHash64V9("01234567", kMcvHashSeed), 0xD917E04AAF85EB53ULL);
+  EXPECT_EQ(StatsHash64V9("tinylamb-v9!!", kMcvHashSeed),
+            0x250059904A92FE49ULL);
+  EXPECT_EQ(StatsHash64V9("ab", kBigramCmsSeed[0]), 0x8720200BADF0D4DCULL);
+  EXPECT_EQ(StatsHash64V9("ab", kBigramCmsSeed[1]), 0xF04D81D342F74961ULL);
+  EXPECT_EQ(StatsHash64V9("ab", kBigramCmsSeed[2]), 0xC9B682C405FB2E92ULL);
+  EXPECT_EQ(StatsHash64V9("ab", kBigramCmsSeed[3]), 0xABDDC118F3572407ULL);
+
+  constexpr uint64_t kSeed = kMultiColTupleHashSeed;
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double neg_nan = -qnan;
+  const double payload_nan = std::bit_cast<double>(0x7FF8000000001234ULL);
+  EXPECT_EQ(StatsHashValueV9(Value(-0.0), 0, kSeed),
+            StatsHashValueV9(Value(0.0), 0, kSeed));
+  EXPECT_EQ(StatsHashValueV9(Value(qnan), 0, kSeed),
+            StatsHashValueV9(Value(neg_nan), 0, kSeed));
+  EXPECT_EQ(StatsHashValueV9(Value(qnan), 0, kSeed),
+            StatsHashValueV9(Value(payload_nan), 0, kSeed));
+
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, n1, Numeric128::Parse("1.5", 38, 1));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, n2, Numeric128::Parse("1.500", 38, 3));
+  EXPECT_EQ(StatsHashValueV9(Value::Numeric(n1), 0, kSeed),
+            StatsHashValueV9(Value::Numeric(n2), 0, kSeed));
+  EXPECT_EQ(StatsHashValueV9(Value::Numeric(Numeric128::Zero(0)), 0, kSeed),
+            StatsHashValueV9(Value::Numeric(Numeric128::Zero(9)), 0, kSeed));
+
+  EXPECT_NE(StatsHashValueV9(Value(int64_t{7}), 0, kSeed),
+            StatsHashValueV9(Value(int64_t{7}).WithUnsigned(), 0, kSeed));
+  EXPECT_NE(StatsHashValueV9(Value("{\"a\":1}"), 0, kSeed),
+            StatsHashValueV9(Value("{\"a\":1}").WithJson(), 0, kSeed));
+  const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  EXPECT_EQ(StatsHashValueV9(Value("AbC"), ci, kSeed),
+            StatsHashValueV9(Value("abc"), ci, kSeed));
+  EXPECT_NE(StatsHashValueV9(Value("AbC"), 0, kSeed),
+            StatsHashValueV9(Value("abc"), 0, kSeed));
 }
 
 }  // namespace tinylamb

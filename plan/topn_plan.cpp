@@ -48,6 +48,8 @@ std::shared_ptr<const RowSampleData> ClipRowSampleForTopN(
       return nullptr;
     }
   }
+  const bool has_cell_trunc = sample.HasAnyCellTruncated();
+  std::vector<uint8_t> checked_key_col(width, 0);
   std::vector<SortKeyOrder> orders;
   orders.reserve(keys.size());
   for (const TopNKey& k : keys) {
@@ -61,9 +63,20 @@ std::shared_ptr<const RowSampleData> ClipRowSampleForTopN(
     }
     for (const ColumnName& cn : k.expression->TouchedColumns()) {
       const int off = schema.Offset(cn);
-      if (off < 0 || static_cast<size_t>(off) >= width ||
-          sample.IsColumnTruncated(static_cast<size_t>(off))) {
+      if (off < 0 || static_cast<size_t>(off) >= width) {
         return nullptr;
+      }
+      const auto uoff = static_cast<size_t>(off);
+      if (sample.IsColumnElided(uoff)) {
+        return nullptr;
+      }
+      if (has_cell_trunc && checked_key_col[uoff] == 0) {
+        checked_key_col[uoff] = 1;
+        for (size_t ri = 0; ri < sample.rows.size(); ++ri) {
+          if (sample.IsCellTruncated(ri, uoff, width)) {
+            return nullptr;
+          }
+        }
       }
     }
     orders.push_back(MakeSortKeyOrder(k));
@@ -125,10 +138,20 @@ std::shared_ptr<const RowSampleData> ClipRowSampleForTopN(
     return nullptr;
   }
   RowSampleData out;
-  out.truncated_col_mask = sample.truncated_col_mask;
+  out.elided_col_mask = sample.elided_col_mask;
   out.rows.reserve(s_end - s_off);
   for (size_t i = s_off; i < s_end; ++i) {
-    out.rows.push_back(sample.rows[order[i]]);
+    const size_t src_ri = order[i];
+    const size_t out_ri = i - s_off;
+    out.rows.push_back(sample.rows[src_ri]);
+    if (has_cell_trunc) {
+      for (size_t c = 0; c < width; ++c) {
+        if (!out.IsColumnElided(c) &&
+            sample.IsCellTruncated(src_ri, c, width)) {
+          out.MarkCellTruncated(out_ri, c, width);
+        }
+      }
+    }
   }
   out.NormalizeMask();
   return std::make_shared<const RowSampleData>(std::move(out));

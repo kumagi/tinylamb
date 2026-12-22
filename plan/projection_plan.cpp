@@ -755,7 +755,9 @@ std::shared_ptr<const RowSampleData> ProjectRowSample(
     }
   }
   const size_t out_width = targets.size();
+  const bool src_has_cell_trunc = src->HasAnyCellTruncated();
   std::vector<uint8_t> eval_col(out_width, 0);
+  std::vector<std::vector<size_t>> eval_deps(out_width);
   RowSampleData out;
   size_t live_cols = 0;
   for (size_t i = 0; i < out_width; ++i) {
@@ -764,8 +766,8 @@ std::shared_ptr<const RowSampleData> ProjectRowSample(
       if (s >= src_width) {
         return nullptr;
       }
-      if (src->IsColumnTruncated(s)) {
-        out.MarkColumnTruncated(i);
+      if (src->IsColumnElided(s)) {
+        out.MarkColumnElided(i);
       } else {
         ++live_cols;
       }
@@ -778,21 +780,26 @@ std::shared_ptr<const RowSampleData> ProjectRowSample(
       const EffectSummary eff = SummarizeEffects(e, &src_sc);
       can_eval = eff.is_deterministic && !eff.has_param_slot;
     }
+    std::vector<size_t> deps;
     if (can_eval) {
       for (const ColumnName& cn : e->TouchedColumns()) {
         const int off = src_sc.Offset(cn);
         if (off < 0 || static_cast<size_t>(off) >= src_width ||
-            src->IsColumnTruncated(static_cast<size_t>(off))) {
+            src->IsColumnElided(static_cast<size_t>(off))) {
           can_eval = false;
           break;
+        }
+        if (src_has_cell_trunc) {
+          deps.push_back(static_cast<size_t>(off));
         }
       }
     }
     if (can_eval) {
       eval_col[i] = 1;
+      eval_deps[i] = std::move(deps);
       ++live_cols;
     } else {
-      out.MarkColumnTruncated(i);
+      out.MarkColumnElided(i);
     }
   }
   if (live_cols == 0) {
@@ -805,22 +812,49 @@ std::shared_ptr<const RowSampleData> ProjectRowSample(
     std::vector<Value> vals(out_width);
     for (size_t i = 0; i < out_width; ++i) {
       if (out_to_src[i] >= 0) {
-        vals[i] = sr[static_cast<size_t>(out_to_src[i])];
-      } else if (eval_col[i] != 0) {
-        auto v_or = targets[i].expression->TryEvaluate(sr, src_sc);
-        if (!v_or.HasValue() || IsCompositeType(v_or.Value().type) ||
-            IsWideValue(v_or.Value(), kMaxProjectedSampleValueBytes)) {
-          eval_col[i] = 0;
-          out.MarkColumnTruncated(i);
-          for (size_t prev = 0; prev < ri; ++prev) {
-            out.rows[prev][i] = Value();
+        if (!out.IsColumnElided(i)) {
+          const auto s = static_cast<size_t>(out_to_src[i]);
+          if (src_has_cell_trunc && src->IsCellTruncated(ri, s, src_width)) {
+            out.MarkCellTruncated(ri, i, out_width);
+          } else {
+            vals[i] = sr[s];
           }
-          if (--live_cols == 0) {
-            return nullptr;
-          }
-          continue;
         }
-        vals[i] = v_or.MoveValue();
+      } else if (eval_col[i] != 0) {
+        bool dep_trunc = false;
+        if (src_has_cell_trunc) {
+          for (const size_t dep : eval_deps[i]) {
+            if (src->IsCellTruncated(ri, dep, src_width)) {
+              dep_trunc = true;
+              break;
+            }
+          }
+        }
+        if (dep_trunc) {
+          out.MarkCellTruncated(ri, i, out_width);
+        } else {
+          auto v_or = targets[i].expression->TryEvaluate(sr, src_sc);
+          if (!v_or.HasValue() || IsCompositeType(v_or.Value().type) ||
+              IsWideValue(v_or.Value(), kMaxProjectedSampleValueBytes)) {
+            eval_col[i] = 0;
+            out.MarkColumnElided(i);
+            for (size_t prev = 0; prev < ri; ++prev) {
+              out.rows[prev][i] = Value();
+              const uint64_t bit =
+                  (static_cast<uint64_t>(prev) * out_width) + i;
+              const auto byte = static_cast<size_t>(bit >> 3U);
+              if (byte < out.cell_trunc_mask.size()) {
+                out.cell_trunc_mask[byte] &=
+                    static_cast<uint8_t>(~(1U << (bit & 7U)));
+              }
+            }
+            if (--live_cols == 0) {
+              return nullptr;
+            }
+            continue;
+          }
+          vals[i] = v_or.MoveValue();
+        }
       }
       approx_bytes += sizeof(Value);
       if (vals[i].type == ValueType::kVarChar ||
@@ -1069,7 +1103,7 @@ std::shared_ptr<const RowSampleData> plan_detail::RemapRowSample(
   size_t live_cols = 0;
   for (size_t i = 0; i < out_to_src.size(); ++i) {
     if (out_to_src[i] < 0) {
-      out.MarkColumnTruncated(i);
+      out.MarkColumnElided(i);
       continue;
     }
     const auto s = static_cast<size_t>(out_to_src[i]);
@@ -1077,8 +1111,8 @@ std::shared_ptr<const RowSampleData> plan_detail::RemapRowSample(
       max_needed = s + 1;
       has_src = true;
     }
-    if (src->IsColumnTruncated(s)) {
-      out.MarkColumnTruncated(i);
+    if (src->IsColumnElided(s)) {
+      out.MarkColumnElided(i);
     } else {
       ++live_cols;
     }
@@ -1086,17 +1120,26 @@ std::shared_ptr<const RowSampleData> plan_detail::RemapRowSample(
   if (live_cols == 0) {
     return nullptr;
   }
+  const bool src_has_cell_trunc = src->HasAnyCellTruncated();
+  const size_t src_width = src->rows.front().Count();
   for (const Row& r : src->rows) {
-    if (r.Count() < max_needed) {
+    if (r.Count() < max_needed ||
+        (src_has_cell_trunc && r.Count() != src_width)) {
       return nullptr;
     }
   }
   out.rows.reserve(src->rows.size());
-  for (const Row& r : src->rows) {
+  for (size_t ri = 0; ri < src->rows.size(); ++ri) {
+    const Row& r = src->rows[ri];
     std::vector<Value> vals(out_to_src.size());
     for (size_t i = 0; i < out_to_src.size(); ++i) {
-      if (out_to_src[i] >= 0) {
-        vals[i] = r[static_cast<size_t>(out_to_src[i])];
+      if (out_to_src[i] >= 0 && !out.IsColumnElided(i)) {
+        const auto s = static_cast<size_t>(out_to_src[i]);
+        if (src_has_cell_trunc && src->IsCellTruncated(ri, s, src_width)) {
+          out.MarkCellTruncated(ri, i, out_to_src.size());
+        } else {
+          vals[i] = r[s];
+        }
       }
     }
     out.rows.emplace_back(std::move(vals));

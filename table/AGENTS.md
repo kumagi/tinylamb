@@ -48,16 +48,19 @@ and removed).
   truncated 64-byte string prefixes excluded), a decoupled 16,384-row
   per-column reservoir (`kStatSampleSize`), persisted `stats::HllSketch`
   (`table/stats/hll_sketch.hpp`, `p=12`, sparse `<= 256` / dense 4 KiB),
-  unbiased cell-compacted `row_sample_` (up to 2,048 rows / 1 MiB with
-  `truncated_col_mask`), and `functional_deps_` (up to 128, `group_size >= 2`).
+  unbiased cell-compacted `row_sample_` (default 2,048 / cap 4,096 rows, 2 MiB
+  with `elided_col_mask` and non-sticky per-cell `cell_trunc_mask`),
+  `functional_deps_` (up to 512, `group_size >= 2`), `extended_stats_` (up to
+  64 `TLSTEXT9` entries), `PhysicalTableStats`, and `IndexStats`.
   Collection charges `QueryMemoryGrant` / `ProcessMemoryBudget` (`kQuery`) in
   64 KiB batches, clamps workers and shrinks `sample_cap` down to 1,024 before
   failing closed with `kMemoryLimitExceeded`, checks statement timeouts, and
   block-samples non-vector heap tables above 4,096 morsels (1,024 morsels,
   disabling exact proofs). `Update()` stamps `LayoutGeneration()` (dropped on
   concurrent mutation, block sampling, or any derived estimate). Payload format
-  is stats v8 (`TLSTMET8`/`TLSTCOL8`/`TLSTFD08`/`TLSTSMP8` in `Database`,
-  `TLCSST08` in `.tlcs` directories; see `docs/page_format.md`); legacy
+  is stats v9 (`TLSTMET9`/`TLSTCOL9`/`TLSTFD09`/`TLSTSMP9`/`TLSTEXT9` in
+  `Database`, `TLCSST09` with trailing CRC32C and Zstd inner subtag `0x09` in
+  `.tlcs` directories; see `docs/page_format.md`); legacy stats v8,
   `TLSTATS` v7, `TLSTMET7`, and `kTlcsStatsNormsMagic` are retired and rejected
   fail-closed per ADR-0011 (`TINYLAMB_DISABLE_SUBLIME_SKETCH` disables transient
   `SublimeSketch` collection).
@@ -104,7 +107,7 @@ and removed).
   (alongside `committed_mutations`) via WAL v11 `kTableLayoutMeta` records and
   `<db>.db` snapshot v7 (`PageManager::TableLayoutMeta`), so `Database` restores
   each table's `LayoutGeneration()` across clean shutdown and crash recovery
-  without per-startup re-seeding (preserving `TLSTMET8`, TLCS, clustered-order,
+  without per-startup re-seeding (preserving `TLSTMET9`, TLCS, clustered-order,
   and `LpBound` proofs while advancing past any committed mutation).
 
 ## Layering notes (allowlisted edges)

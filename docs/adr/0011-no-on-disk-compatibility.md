@@ -39,9 +39,12 @@ Out-of-Core 化では、TLCS のディレクトリ、ページディレクトリ
   書くが、読取検証 (`VerifyFileCrc`) は旧式の zero-seeded raw-register CRC も受理する。
 
 かつて例外としていた次の2箇所は撤去済みで、旧形式は fail-closed で拒否する:
-- **テーブル統計レコード**: stats v8（`TLSTMET8` / `TLSTCOL8` / `TLSTFD08` / `TLSTSMP8`、
-  `.tlcs` 内は `TLCSST08`）のみを読み書きし、`TLSTATS` v7 以前と `TLSTMET7` は拒否する
-  （[`docs/page_format.md`](../page_format.md)）。
+- **テーブル統計レコード**: stats v9（`TLSTMET9` / `TLSTCOL9` / `TLSTFD09` / `TLSTSMP9` /
+  `TLSTEXT9`、`.tlcs` 内は `TLCSST09` および Zstd 内部サブタグ `0x09`）のみを読み書きし、
+  stats v8（`TLSTMET8` / `TLSTCOL8` / `TLSTFD08` / `TLSTSMP8` / `TLCSST08` / サブタグ `0x08`）
+  および `TLSTATS` v7 以前・`TLSTMET7` は `Status::kCorrupt` で fail-closed 拒否する
+  （`.tlcs` は `codec = 0` / `codec = 1` の双方で `TlcsFile::Open` 時に拒否し、
+  スタブページを持つ `.tlcs` を決して削除しない。[`docs/page_format.md`](../page_format.md)）。
 - **テーブルカタログ（`database/database.cpp`・`table/table.cpp`・`type/column.cpp`）**:
   `DecodeLegacyTable` / `DecodeLegacySchema` / `DecodeLegacyColumn` へのフォールバックは削除した。
   U3 B.2c で `VARCHAR` に載せていた旧 INTERVAL・テキスト領域（TIMESTAMP）・DATETIME/TIME の印も撤去し、

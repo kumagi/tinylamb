@@ -2002,12 +2002,13 @@ TEST(PlanExtraTest, NarrowedScanAndProjectionPreserveRowSampleAndDeriveStats) {
 
   // Row sample evaluated a + 1 cleanly, while truncating s_low (source s
   // truncated) and bad_div (division by zero).
+  ASSERT_NE(ps.RowSampleDataPtr(), nullptr);
   ASSERT_NE(ps.RowSample(), nullptr);
   EXPECT_EQ(ps.RowSample()->size(), 64U);
-  EXPECT_FALSE(ps.IsRowSampleColumnTruncated(8));
+  EXPECT_FALSE(ps.RowSampleDataPtr()->IsColumnElided(8));
   EXPECT_EQ((*ps.RowSample())[0][8], Value(int64_t{2}));
-  EXPECT_TRUE(ps.IsRowSampleColumnTruncated(7));
-  EXPECT_TRUE(ps.IsRowSampleColumnTruncated(9));
+  EXPECT_TRUE(ps.RowSampleDataPtr()->IsColumnElided(7));
+  EXPECT_TRUE(ps.RowSampleDataPtr()->IsColumnElided(9));
 }
 
 TEST(PlanExtraTest, EstimateDistinctExprsAppliesDomainCapsAndCoverageDedup) {

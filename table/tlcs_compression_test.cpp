@@ -371,7 +371,7 @@ TEST(TlcsCompressionTest, EndToEndTlcsFileShrinksStorageAndMatchesExactly) {
   };
 
   std::vector<Row> scanned;
-  // Whole-file sizes include the embedded TLCSST08 stats/row-sample section,
+  // Whole-file sizes include the embedded TLCSST09 stats/row-sample section,
   // which is Zstd-framed unless TINYLAMB_DISABLE_TLCS_COMPRESSION is set.
   const uint64_t comp_size = build_and_measure(false, &scanned);
   const uint64_t raw_size = build_and_measure(true, nullptr);

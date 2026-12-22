@@ -403,6 +403,8 @@ class Database final : public CatalogReader {
 
   StatusOr<std::string> ReadTableCatalogEntry(TransactionContext& ctx,
                                               std::string_view name);
+  StatusOr<StatisticsMetaV9> ReadStatisticsMeta(TransactionContext& ctx,
+                                                std::string_view canonical);
   Status MaybeAttachBackingTlcs(Table& table);
   Status ReconcileVersionMismatchedTlcsOnOpen();
   static void MarkCatalogMutated(TransactionContext& ctx);

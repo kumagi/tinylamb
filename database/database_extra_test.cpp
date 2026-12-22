@@ -4588,7 +4588,7 @@ TEST_F(DatabaseExtraTest, StatsV8HeapRoundTripAndSubkeyLifecycle) {
 
     // Wide table: col 0 is 140B (>128B, marked truncated and elided to NULL in
     // row_sample_), cols 1..19 are 120B (kept intact), producing >2 KiB/row and
-    // multiple 256 KiB TLSTSMP8 chunks across 150 rows.
+    // multiple 256 KiB TLSTSMP9 chunks across 150 rows.
     std::vector<Column> wide_cols;
     wide_cols.reserve(20);
     for (int c = 0; c < 20; ++c) {
@@ -4659,7 +4659,7 @@ TEST_F(DatabaseExtraTest, StatsV8HeapRoundTripAndSubkeyLifecycle) {
       empty_measured_before = std::move(e);
       wide_before = std::move(w);
 
-      // Verify wide row_sample_ actually spanned multiple TLSTSMP8 chunks.
+      // Verify wide row_sample_ actually spanned multiple TLSTSMP9 chunks.
       const auto wide_keys = ListStatsSubkeys(ro.txn_, "wide");
       size_t sample_chunk_keys = 0;
       for (const std::string& k : wide_keys) {
@@ -4683,7 +4683,8 @@ TEST_F(DatabaseExtraTest, StatsV8HeapRoundTripAndSubkeyLifecycle) {
   ASSERT_NE(rich_before.RowSample(), nullptr);
   ASSERT_NE(rich_before.FunctionalDeps(), nullptr);
   ASSERT_FALSE(rich_before.FunctionalDeps()->empty());
-  ASSERT_TRUE(wide_before.IsRowSampleColumnTruncated(0));
+  ASSERT_NE(wide_before.RowSampleDataPtr(), nullptr);
+  ASSERT_TRUE(wide_before.RowSampleDataPtr()->IsColumnElided(0));
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
                         Database::Create(path));
@@ -4708,8 +4709,9 @@ TEST_F(DatabaseExtraTest, StatsV8HeapRoundTripAndSubkeyLifecycle) {
     EXPECT_FALSE(unanalyzed_after.Column(0).IsMeasured());
     EXPECT_FALSE(unanalyzed_after.Column(0).IsNonDecreasing());
     EXPECT_EQ(wide_after, wide_before);
-    EXPECT_TRUE(wide_after.IsRowSampleColumnTruncated(0));
-    EXPECT_FALSE(wide_after.IsRowSampleColumnTruncated(1));
+    ASSERT_NE(wide_after.RowSampleDataPtr(), nullptr);
+    EXPECT_TRUE(wide_after.RowSampleDataPtr()->IsColumnElided(0));
+    EXPECT_FALSE(wide_after.RowSampleDataPtr()->IsColumnElided(1));
     ASSERT_NE(wide_after.RowSample(), nullptr);
     EXPECT_TRUE(wide_after.RowSample()->front()[0].IsNull());
     EXPECT_EQ(wide_after.RowSample()->front()[1].value.varchar_value.size(),
@@ -4901,6 +4903,155 @@ TEST_F(DatabaseExtraTest, StatsV8CatalogFailsClosedOnLegacyAndCorruptSubkeys) {
     ASSERT_SUCCESS(ctx.PreCommit());
   }
   ASSERT_NO_FATAL_FAILURE(expect_corrupt("corrupt_extra"));
+
+  // 7. Legacy TLSTMET8 metadata.
+  ASSERT_NO_FATAL_FAILURE(make_analyzed("corrupt_met8"));
+  {
+    std::string payload;
+    Encoder enc(payload);
+    enc << uint64_t{0x544C53544D455438ULL} << uint8_t{1} << uint32_t{2}
+        << uint64_t{160} << uint64_t{1} << int64_t{0} << uint64_t{0}
+        << uint32_t{0} << uint16_t{0} << uint32_t{0};
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(stats_tree.Update(ctx.txn_, "corrupt_met8", payload));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_corrupt("corrupt_met8"));
+}
+
+TEST_F(DatabaseExtraTest,
+       StatsV9LazyStartupDecodeMetaFailClosedAndExtendedRoundTrip) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  BPlusTree stats_tree(kTestStatisticsCatalogRoot);
+
+  // 1. PhysicalTableStats, IndexStats, and TLSTEXT9 survive reopen and
+  //    meta-only modification-count flush; missing E\0\0 fails closed.
+  {
+    const std::string path = "stats_v9_ext_" + RandomString();
+    const PhysicalTableStats phys{.heap_page_count = 3,
+                                  .stub_page_count = 0,
+                                  .cold_page_count = 1,
+                                  .heap_bytes = 1024};
+    const std::vector<IndexStats> idxs = {
+        IndexStats{.index_name = "idx_ab",
+                   .kind = IndexStatKind::kLsm,
+                   .root_pid = 42,
+                   .entry_count = 55,
+                   .live_entries = 50,
+                   .tombstone_count = 5,
+                   .run_count = 1,
+                   .level_count = 1,
+                   .size_bytes = 2048,
+                   .prefix_ndv = {10, 50}},
+    };
+    const ExtendedStatEntry ext{
+        .user_declared = true,
+        .stat_name = "s_ab",
+        .cols = {0, 1},
+        .payload = MultiColStats{.has_ndv = true,
+                                 .ndv_subsets = {{0x03, 25, 25}},
+                                 .mcv = {},
+                                 .deps = {}},
+    };
+    {
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(path));
+      TransactionContext ctx = db->BeginContext();
+      Schema sc("t", {Column("a", ValueType::kInt64),
+                      Column("b", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      for (int64_t i = 0; i < 50; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i % 10), Value(i)})).GetStatus());
+      }
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "t"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "t"));
+      st.SetPhysicalStats(phys);
+      st.SetIndexStats(idxs);
+      st.SetExtendedStats({ext});
+      ASSERT_SUCCESS(db->UpdateStatistics(ctx, "t", st));
+      ASSERT_SUCCESS(ctx.PreCommit());
+      db->RecordTableDmlCommitted("t", 7);
+      ASSERT_SUCCESS(
+          db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    const UnwindGuard cleanup([&] { reopened->DeleteAll(); });
+    {
+      TransactionContext ro = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            reopened->GetStatistics(ro, "t"));
+      EXPECT_EQ(st.PhysicalStats(), phys);
+      ASSERT_NE(st.Indexes(), nullptr);
+      EXPECT_EQ(*st.Indexes(), idxs);
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      ASSERT_EQ(st.ExtendedStats()->size(), 1U);
+      EXPECT_EQ((*st.ExtendedStats())[0], ext);
+      EXPECT_EQ(st.ModificationCount(), 7U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    {
+      std::string ext_key = "t";
+      ext_key.push_back('\0');
+      ext_key.push_back('E');
+      ext_key.push_back('\0');
+      ext_key.push_back('\0');
+      TransactionContext ctx = reopened->BeginContext();
+      ASSERT_SUCCESS(stats_tree.Delete(ctx.txn_, ext_key));
+      ASSERT_SUCCESS(ctx.PreCommit());
+      reopened->BumpSchemaEpoch();
+      TransactionContext ro = reopened->BeginReadOnlyContext();
+      EXPECT_EQ(reopened->GetStatistics(ro, "t").GetStatus().GetCode(),
+                StatusCode::kCorrupt);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+  }
+
+  // 2. Corrupt TLSTCOL9 subkey does NOT fail Database::Create (lazy startup
+  //    decode reads only TLSTMET9), then fails closed on GetStatistics.
+  {
+    const std::string path = "stats_v9_lazy_" + RandomString();
+    {
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(path));
+      TransactionContext ctx = db->BeginContext();
+      Schema sc("lazy_t", {Column("a", ValueType::kInt64)});
+      ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+      ASSERT_SUCCESS(
+          stats_tree.Update(ctx.txn_, MakeStatsColSubkey("lazy_t", 0), "bad"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    const UnwindGuard cleanup([&] { reopened->DeleteAll(); });
+    TransactionContext ro = reopened->BeginReadOnlyContext();
+    EXPECT_EQ(reopened->GetStatistics(ro, "lazy_t").GetStatus().GetCode(),
+              StatusCode::kCorrupt);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // 3. Legacy TLSTMET8 fails closed during Database::Create.
+  {
+    const std::string path = "stats_v9_met8_open_" + RandomString();
+    {
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(path));
+      TransactionContext ctx = db->BeginContext();
+      Schema sc("old_t", {Column("a", ValueType::kInt64)});
+      ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+      std::string v8_meta;
+      Encoder enc(v8_meta);
+      enc << uint64_t{0x544C53544D455438ULL} << uint8_t{0} << uint32_t{1}
+          << uint64_t{0} << uint64_t{0} << int64_t{0} << uint64_t{0}
+          << uint32_t{0} << uint16_t{0} << uint32_t{0};
+      ASSERT_SUCCESS(stats_tree.Update(ctx.txn_, "old_t", v8_meta));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    const auto reopened = Database::Create(path);
+    EXPECT_FALSE(reopened.HasValue());
+    EXPECT_EQ(reopened.GetStatus().GetCode(), StatusCode::kCorrupt);
+  }
 }
 
 TEST_F(DatabaseExtraTest,

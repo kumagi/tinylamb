@@ -26,15 +26,18 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/crc32c.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/flat_hash_map.hpp"
+#include "common/fulltext_analyzer.hpp"
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/platform/random.hpp"
 #include "common/query_grant.hpp"
+#include "common/serdes.hpp"
 #include "common/string_util.hpp"
 #include "common/sublime_sketch.hpp"
 #include "common/value_type.hpp"
@@ -61,9 +64,9 @@
 namespace tinylamb {
 namespace {
 
-// Stats v8 (ADR-0011): single canonical TLSTCOL8 / TLSTFD08 / TLSTSMP8 /
-// TLCSST08 codecs; legacy monolithic TLSTATS v7 and kTlcsStatsNormsMagic are
-// retired and rejected fail-closed.
+// Stats v9 (ADR-0011): single canonical TLSTMET9 / TLSTCOL9 / TLSTFD09 /
+// TLSTSMP9 / TLSTEXT9 / TLCSST09 codecs; stats v8, legacy monolithic TLSTATS
+// v7, TLSTMET7, and kTlcsStatsNormsMagic are retired and rejected fail-closed.
 constexpr size_t kMaxSublimeSketchBytes = size_t{36} * 1024;
 constexpr size_t kStoredStringPrefixLength = 64;
 constexpr size_t kMaxOrderTrackBytes = 256;
@@ -75,6 +78,45 @@ constexpr size_t kStatsMemoryBatchBytes = size_t{64} << 10;
 constexpr size_t kBlockSampleMorselThreshold = 4096;
 constexpr size_t kBlockSampleMorselTarget = 1024;
 constexpr uint64_t kStatsRngSeed = 0x544C53544D455438ULL;
+constexpr double kNormRelTol = 1e-9;
+
+double RoundUpU64ToDouble(uint64_t n) noexcept {
+  const double d = static_cast<double>(n);
+  if (n > (uint64_t{1} << 53U)) {
+    return std::nextafter(d, std::numeric_limits<double>::infinity());
+  }
+  return d;
+}
+
+double RoundUpNormCushion(double v, bool exact_int_within_53) noexcept {
+  if (!(v > 0.0) || !std::isfinite(v)) {
+    return 0.0;
+  }
+  if (exact_int_within_53) {
+    return v;
+  }
+  const double bumped = v * (1.0 + 1e-12);
+  if (!std::isfinite(bumped)) {
+    return std::numeric_limits<double>::max();
+  }
+  return std::nextafter(bumped, std::numeric_limits<double>::infinity());
+}
+
+bool LeWithinNormTol(double a, double b) noexcept {
+  return a <= b * (1.0 + kNormRelTol);
+}
+
+void StoreLe64(uint8_t* dst, uint64_t v) noexcept {
+  for (size_t i = 0; i < 8; ++i) {
+    dst[i] = static_cast<uint8_t>((v >> (i * 8U)) & 0xFFU);
+  }
+}
+
+void StoreLe32(uint8_t* dst, uint32_t v) noexcept {
+  for (size_t i = 0; i < 4; ++i) {
+    dst[i] = static_cast<uint8_t>((v >> (i * 8U)) & 0xFFU);
+  }
+}
 
 constexpr size_t SatAddSize(size_t a, size_t b) noexcept {
   return a > std::numeric_limits<size_t>::max() - b
@@ -457,10 +499,11 @@ CompactResult CompactValueWithInfo(
                        .omitted = false};
 }
 
-bool CompactFrequencies(std::vector<ValueFrequency>* frequencies) {
+bool CompactFrequencies(std::vector<ValueFrequency>* frequencies,
+                        size_t max_bytes = kStoredStringPrefixLength) {
   bool any_truncated = false;
   for (ValueFrequency& f : *frequencies) {
-    CompactResult res = CompactValueWithInfo(f.value);
+    CompactResult res = CompactValueWithInfo(f.value, max_bytes);
     if (!res.omitted) {
       f.value = std::move(res.value);
     }
@@ -503,21 +546,47 @@ struct SampleItem {
 struct CollectedColumn {
   size_t non_null_count{0};
   size_t null_count{0};
+  size_t nan_count{0};
   size_t distinct_count{0};
+  std::optional<ColumnMinMax> min_max;
   std::vector<HistogramBucket> histogram;
   std::vector<ValueFrequency> lowest;
   std::vector<ValueFrequency> highest;
   std::vector<ValueFrequency> most_common;
   double correlation{0.0};
+  double degree_l1_norm{0.0};
   double degree_l2_norm{0.0};
+  double degree_l4_norm{0.0};
   double degree_linf_norm{0.0};
+  double degree_l2_est{0.0};
   double avg_width_bytes{0.0};
   uint8_t collation{0};
   bool norms_exact_upper{false};
+  bool linf_exact_upper{false};
   bool is_non_decreasing{false};
   bool has_truncated_values{false};
+  bool is_unsigned{false};
+  bool is_json{false};
+  bool is_bool{false};
   std::shared_ptr<const HllSketch> hll;
 };
+
+ColumnStats BuildColumnStatsFromCollected(ValueType type, CollectedColumn&& c) {
+  ColumnStats stats = ColumnStats::FromRawParts(
+      type, c.non_null_count, c.null_count, c.distinct_count,
+      std::move(c.histogram), std::move(c.lowest), std::move(c.highest),
+      std::move(c.most_common), c.correlation, c.degree_l2_norm,
+      c.degree_linf_norm, c.avg_width_bytes, c.collation, c.norms_exact_upper,
+      /*is_measured=*/true, c.is_non_decreasing, c.distinct_count,
+      std::move(c.hll), c.has_truncated_values);
+  stats.SetTypeFlags(c.is_unsigned, c.is_json, c.is_bool);
+  stats.SetNanCount(c.nan_count);
+  stats.SetMinMax(std::move(c.min_max));
+  stats.SetNormsV9(c.degree_l1_norm, c.degree_l2_norm, c.degree_l4_norm,
+                   c.degree_linf_norm, c.degree_l2_est, c.norms_exact_upper,
+                   c.linf_exact_upper);
+  return stats;
+}
 
 bool IsDoubleNaN(const Value& v) noexcept {
   return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
@@ -603,7 +672,8 @@ class ColumnCollector {
   explicit ColumnCollector(ValueType type, uint64_t seed_salt = 0,
                            uint8_t collation = 0, bool is_vector = false,
                            size_t sample_cap = kStatSampleSize,
-                           bool allow_sketch = true)
+                           bool allow_sketch = true, bool is_unsigned = false,
+                           bool is_bool = false)
       : sample_cap_(std::max<size_t>(1, sample_cap)),
         rng_(kStatsRngSeed ^ 0x9E3779B97F4A7C15ULL ^ seed_salt),
         type_(type),
@@ -611,6 +681,8 @@ class ColumnCollector {
                        ? static_cast<uint8_t>(CollationOf(collation))
                        : uint8_t{0}),
         is_vector_(is_vector),
+        is_unsigned_(type == ValueType::kInt64 && is_unsigned),
+        is_bool_(type == ValueType::kInt64 && !is_unsigned && is_bool),
         sketch_disabled_(
             !allow_sketch ||
             platform::EnvTruthy("TINYLAMB_DISABLE_SUBLIME_SKETCH")) {}
@@ -625,6 +697,11 @@ class ColumnCollector {
     CHECK_MSG(value.type == type_, "column statistics type mismatch");
     const uint64_t pos = U64(non_null_count_);
     ++non_null_count_;
+    if (type_ == ValueType::kInt64 && value.IsUnsigned()) {
+      ++unsigned_count_;
+    } else if (type_ == ValueType::kVarChar && value.IsJson()) {
+      ++json_count_;
+    }
     total_width_bytes_ += ValueWidthBytes(value);
     const Collation coll = IsCaseInsensitiveVarChar()
                                ? Collation::kCaseInsensitive
@@ -654,6 +731,16 @@ class ColumnCollector {
         TrackOrderValue(value, false);
       }
     }
+    // Stats v9 accounts for kDouble NaN exclusively in nan_count_ so NaN never
+    // enters min/max, lowest/highest, MCVs, or histogram buckets.
+    if (IsDoubleNaN(value)) {
+      ++nan_count_;
+      const auto p = static_cast<long double>(pos);
+      const long double delta = p - nan_pos_mean_;
+      nan_pos_mean_ += delta / static_cast<long double>(nan_count_);
+      nan_pos_m2_ += delta * (p - nan_pos_mean_);
+      return;
+    }
     CompactResult cr = CompactValueWithInfo(value, kStoredStringPrefixLength);
     if (cr.truncated) {
       any_truncated_ = true;
@@ -673,6 +760,9 @@ class ColumnCollector {
     ++non_null_count_;
     total_width_bytes_ += val.size();
     const bool json_val = is_json && type_ == ValueType::kVarChar;
+    if (json_val) {
+      ++json_count_;
+    }
     uint64_t h = 0;
     if (json_val) {
       h = SplitMix64Finalizer(
@@ -723,6 +813,8 @@ class ColumnCollector {
       other.null_count_ = null_count_;
       other.rng_ = rng_;
       other.is_vector_ = is_vector_ || other.is_vector_;
+      other.is_unsigned_ = is_unsigned_ || other.is_unsigned_;
+      other.is_bool_ = (is_bool_ || other.is_bool_) && !other.is_unsigned_;
       other.sketch_disabled_ = sketch_disabled_ || other.sketch_disabled_;
       if (other.sketch_disabled_) {
         other.sketch_.reset();
@@ -736,9 +828,29 @@ class ColumnCollector {
     const size_t n1 = non_null_count_, n2 = other.non_null_count_;
     const size_t t1 = tracked_count_, t2 = other.tracked_count_;
     non_null_count_ = n1 + n2;
+    if (other.nan_count_ > 0) {
+      const long double other_mean =
+          other.nan_pos_mean_ + static_cast<long double>(n1);
+      if (nan_count_ == 0) {
+        nan_pos_mean_ = other_mean;
+        nan_pos_m2_ = other.nan_pos_m2_;
+      } else {
+        const auto c1 = static_cast<long double>(nan_count_);
+        const auto c2 = static_cast<long double>(other.nan_count_);
+        const long double tot = c1 + c2;
+        const long double delta = other_mean - nan_pos_mean_;
+        nan_pos_mean_ += delta * (c2 / tot);
+        nan_pos_m2_ += other.nan_pos_m2_ + (delta * delta * (c1 * c2 / tot));
+      }
+      nan_count_ += other.nan_count_;
+    }
+    unsigned_count_ += other.unsigned_count_;
+    json_count_ += other.json_count_;
     tracked_count_ = t1 + t2;
     total_width_bytes_ += other.total_width_bytes_;
     is_vector_ = is_vector_ || other.is_vector_;
+    is_unsigned_ = is_unsigned_ || other.is_unsigned_;
+    is_bool_ = (is_bool_ || other.is_bool_) && !is_unsigned_;
     any_truncated_ = any_truncated_ || other.any_truncated_;
     any_omitted_ = any_omitted_ || other.any_omitted_;
     order_ambiguous_ = order_ambiguous_ || other.order_ambiguous_;
@@ -818,7 +930,24 @@ class ColumnCollector {
     result.non_null_count = pop_scale > 1.0
                                 ? ScaleCount(non_null_count_, pop_scale)
                                 : non_null_count_;
-    result.collation = collation_;
+    result.nan_count =
+        type_ == ValueType::kDouble
+            ? std::min(result.non_null_count,
+                       pop_scale > 1.0 ? ScaleCount(nan_count_, pop_scale)
+                                       : nan_count_)
+            : 0;
+    const size_t finite_nn = result.non_null_count - result.nan_count;
+    const size_t raw_finite_nn =
+        non_null_count_ > nan_count_ ? non_null_count_ - nan_count_ : 0;
+    const size_t nan_ndv = result.nan_count > 0 ? size_t{1} : size_t{0};
+    result.is_unsigned = type_ == ValueType::kInt64 &&
+                         (is_unsigned_ || (non_null_count_ > 0 &&
+                                           unsigned_count_ == non_null_count_));
+    result.is_json = type_ == ValueType::kVarChar && non_null_count_ > 0 &&
+                     json_count_ == non_null_count_;
+    result.is_bool =
+        type_ == ValueType::kInt64 && !result.is_unsigned && is_bool_;
+    result.collation = result.is_json ? uint8_t{0} : collation_;
     result.has_truncated_values = any_truncated_;
     result.avg_width_bytes =
         non_null_count_ > 0 ? Dbl(total_width_bytes_) / Dbl(non_null_count_)
@@ -846,7 +975,8 @@ class ColumnCollector {
             .value = item.value, .count = 1, .truncated = item.truncated});
       }
     }
-    result.distinct_count = values.size();
+    const size_t observed_ndv = values.size() + nan_ndv;
+    result.distinct_count = observed_ndv;
     std::vector<size_t> raw_counts;
     raw_counts.reserve(values.size());
     size_t singletons = 0;
@@ -860,9 +990,9 @@ class ColumnCollector {
       }
     }
     const bool is_sampled =
-        block_sampled || any_omitted_ || non_null_count_ > sample_cap_;
+        block_sampled || any_omitted_ || raw_finite_nn > sample_cap_;
     const double scale = (!sorted.empty() && (is_sampled || pop_scale > 1.0))
-                             ? Dbl(result.non_null_count) / Dbl(sorted.size())
+                             ? Dbl(finite_nn) / Dbl(sorted.size())
                              : 1.0;
     if (scale != 1.0) {
       for (ValueFrequency& f : values) {
@@ -874,12 +1004,13 @@ class ColumnCollector {
     } else if (block_sampled) {
       result.distinct_count = EstimateBlockSampledGeeNdv(
           non_null_count_, result.non_null_count, pop_scale, hll_.Estimate(),
-          sorted.size(), values.size(), singletons, exact_repeats);
-    } else if (non_null_count_ > sample_cap_ || any_truncated_ ||
-               any_omitted_) {
+          sorted.size(), observed_ndv, singletons, exact_repeats);
+    } else if (raw_finite_nn > sample_cap_ || any_truncated_ || any_omitted_) {
       result.distinct_count = std::clamp(
-          hll_.Estimate(), std::min(values.size(), result.non_null_count),
+          hll_.Estimate(), std::min(observed_ndv, result.non_null_count),
           result.non_null_count);
+    } else {
+      result.distinct_count = std::min(observed_ndv, result.non_null_count);
     }
     result.lowest.assign(lowest_.begin(), lowest_.end());
     result.highest.assign(highest_.rbegin(), highest_.rend());
@@ -891,6 +1022,10 @@ class ColumnCollector {
         f.count = ScaleCount(f.count, pop_scale);
       }
     }
+    std::erase_if(result.lowest,
+                  [](const ValueFrequency& f) { return f.count == 0; });
+    std::erase_if(result.highest,
+                  [](const ValueFrequency& f) { return f.count == 0; });
     result.most_common = values;
     std::vector<bool> refined(result.most_common.size(), false);
     if (!block_sampled && !sketch_disabled_ && sketch_.has_value() &&
@@ -980,7 +1115,22 @@ class ColumnCollector {
         result.has_truncated_values = true;
       }
     }
-    if (values.empty()) {
+    if (finite_nn > 0 && !result.lowest.empty() && !result.highest.empty()) {
+      const ValueFrequency& lo = result.lowest.front();
+      const ValueFrequency& hi = result.highest.back();
+      if (CompareValue(lo.value, hi.value) <= 0) {
+        const bool exact_scan = !block_sampled && !any_omitted_;
+        result.min_max = ColumnMinMax{
+            .min_value = lo.value,
+            .max_value = hi.value,
+            .min_exact = exact_scan && !lo.truncated,
+            .max_exact = exact_scan && !hi.truncated,
+            .min_truncated = lo.truncated,
+            .max_truncated = hi.truncated,
+        };
+      }
+    }
+    if (values.empty() || finite_nn == 0) {
       return result;
     }
     // Always separate MCVs from the residual histogram so MCV frequency mass
@@ -1003,13 +1153,12 @@ class ColumnCollector {
         residual.push_back(ResidualEntry{.vf = f, .raw_count = raw_counts[i]});
       }
     }
-    // Enforce sum(mcv.count) <= non_null_count_ (reserving >= 1 row per
-    // residual entry when residual is non-empty).
+    // Enforce sum(mcv.count) <= finite_nn (reserving >= 1 row per residual
+    // entry when residual is non-empty; NaN mass lives in nan_count).
     const size_t min_residual =
-        residual.empty() ? 0 : std::min(residual.size(), result.non_null_count);
-    const size_t max_mcv_mass = result.non_null_count > min_residual
-                                    ? result.non_null_count - min_residual
-                                    : 0;
+        residual.empty() ? 0 : std::min(residual.size(), finite_nn);
+    const size_t max_mcv_mass =
+        finite_nn > min_residual ? finite_nn - min_residual : 0;
     uint64_t mcv_mass = 0;
     for (const ValueFrequency& mcv : result.most_common) {
       mcv_mass += mcv.count;
@@ -1081,45 +1230,48 @@ class ColumnCollector {
       return result;
     }
     const size_t residual_non_null =
-        result.non_null_count > mcv_mass
-            ? result.non_null_count - static_cast<size_t>(mcv_mass)
-            : 0;
+        finite_nn > mcv_mass ? finite_nn - static_cast<size_t>(mcv_mass) : 0;
+    if (residual_non_null == 0) {
+      return result;
+    }
     uint64_t residual_sum = 0;
     for (const ResidualEntry& e : residual) {
       residual_sum += std::max<size_t>(1, e.vf.count);
     }
     const uint64_t target = std::max<uint64_t>(
         1, (residual_sum + kHistogramBucketCount - 1) / kHistogramBucketCount);
+    std::vector<size_t> lower_raw_counts;
     std::vector<size_t> upper_raw_counts;
-    std::vector<bool> upper_truncated;
     HistogramBucket bucket;
+    size_t cur_lower_raw = 0;
     size_t cur_upper_raw = 0;
-    bool cur_upper_trunc = false;
     for (const ResidualEntry& e : residual) {
       const size_t c = std::max<size_t>(1, e.vf.count);
-      // Keep NaN isolated in its own leading singleton bucket so it never
-      // contaminates a finite bucket's lower bound.
-      if (bucket.distinct > 0 &&
-          (bucket.count >= target || IsDoubleNaN(bucket.upper)) &&
+      if (bucket.distinct > 0 && bucket.count >= target &&
           result.histogram.size() + 1 < kHistogramBucketCount) {
         result.histogram.push_back(std::move(bucket));
+        lower_raw_counts.push_back(cur_lower_raw);
         upper_raw_counts.push_back(cur_upper_raw);
-        upper_truncated.push_back(cur_upper_trunc);
         bucket = HistogramBucket{};
       }
       if (bucket.distinct == 0) {
         bucket.lower = e.vf.value;
+        bucket.lower_repeat = c;
+        bucket.lower_truncated = e.vf.truncated;
+        bucket.lower_inclusive = true;
+        bucket.upper_inclusive = true;
+        cur_lower_raw = e.raw_count;
       }
       bucket.upper = e.vf.value;
       bucket.count += c;
       bucket.repeat_count = c;
+      bucket.upper_truncated = e.vf.truncated;
       cur_upper_raw = e.raw_count;
-      cur_upper_trunc = e.vf.truncated;
       ++bucket.distinct;
     }
     result.histogram.push_back(std::move(bucket));
+    lower_raw_counts.push_back(cur_lower_raw);
     upper_raw_counts.push_back(cur_upper_raw);
-    upper_truncated.push_back(cur_upper_trunc);
 
     // Rescale bucket counts so they sum to residual_non_null.
     if (residual_sum > 0 && residual_sum != residual_non_null) {
@@ -1135,6 +1287,8 @@ class ColumnCollector {
         }
         const bool singleton =
             b.distinct == 1 && CompareValue(b.lower, b.upper) == 0;
+        b.lower_repeat =
+            singleton ? nc : std::min(nc, ScaleCount(b.lower_repeat, rscale));
         b.repeat_count =
             singleton ? nc : std::min(nc, ScaleCount(b.repeat_count, rscale));
         b.count = nc;
@@ -1149,6 +1303,7 @@ class ColumnCollector {
             b.distinct == 1 && CompareValue(b.lower, b.upper) == 0;
         b.count += residual_non_null - static_cast<size_t>(scaled_sum);
         if (singleton) {
+          b.lower_repeat = b.count;
           b.repeat_count = b.count;
         }
       } else if (scaled_sum > residual_non_null) {
@@ -1162,60 +1317,85 @@ class ColumnCollector {
           const size_t take = static_cast<size_t>(
               std::min<uint64_t>(excess, b.count - floor_c));
           b.count -= take;
+          b.lower_repeat = std::min(b.lower_repeat, b.count);
           b.repeat_count = std::min(b.repeat_count, b.count);
           excess -= take;
         }
       }
     }
 
-    const size_t residual_ndv =
-        result.distinct_count > result.most_common.size()
-            ? result.distinct_count - result.most_common.size()
-            : 0;
+    const size_t accounted_ndv = result.most_common.size() + nan_ndv;
+    const size_t residual_ndv = result.distinct_count > accounted_ndv
+                                    ? result.distinct_count - accounted_ndv
+                                    : 0;
     const double ndv_scale =
         ((is_sampled || any_truncated_) && residual_ndv > residual.size() &&
          !residual.empty())
             ? Dbl(residual_ndv) / Dbl(residual.size())
             : 1.0;
+    std::vector<HistogramBucket> final_hist;
+    final_hist.reserve(result.histogram.size());
     for (size_t i = 0; i < result.histogram.size(); ++i) {
       HistogramBucket& b = result.histogram[i];
-      const bool is_nan_singleton =
-          IsDoubleNaN(b.lower) && IsDoubleNaN(b.upper);
-      const bool is_exact_singleton = !is_sampled && !upper_truncated[i] &&
-                                      b.distinct == 1 &&
-                                      CompareValue(b.lower, b.upper) == 0;
-      if (is_nan_singleton) {
+      if (b.count == 0) {
+        continue;
+      }
+      const bool eq_bounds = CompareValue(b.lower, b.upper) == 0;
+      const bool exact_eq_bounds =
+          eq_bounds && !b.lower_truncated && !b.upper_truncated;
+      if (exact_eq_bounds) {
         b.distinct = 1;
+        b.lower_repeat = b.count;
         b.repeat_count = b.count;
-      } else if (ndv_scale > 1.0 && b.distinct > 0 && !is_exact_singleton) {
+        final_hist.push_back(std::move(b));
+        continue;
+      }
+      if (ndv_scale > 1.0 && b.distinct > 0) {
         const size_t scaled =
             SafeRoundToSize(static_cast<long double>(b.distinct) * ndv_scale);
-        b.distinct = std::clamp<size_t>(scaled, b.distinct,
-                                        std::max<size_t>(b.distinct, b.count));
+        b.distinct = std::max(b.distinct, scaled);
       }
-      if (b.count == 0) {
-        b.repeat_count = 0;
-      } else if (is_sampled && !is_nan_singleton && upper_raw_counts[i] == 1 &&
-                 b.distinct > 1) {
-        // A single sampled occurrence of b.upper represents roughly one
-        // average-frequency value in the bucket, not the full sample weight.
+      b.distinct = std::clamp<size_t>(b.distinct, 1, b.count);
+      if (b.distinct == 1) {
+        if (!eq_bounds) {
+          if (b.count >= 2) {
+            b.distinct = 2;
+          } else {
+            b.upper = b.lower;
+            b.upper_truncated = b.lower_truncated;
+          }
+        }
+        if (b.distinct == 1) {
+          b.lower_repeat = b.count;
+          b.repeat_count = b.count;
+          final_hist.push_back(std::move(b));
+          continue;
+        }
+      }
+      if (is_sampled) {
         const size_t avg_rep =
             std::max<size_t>(1, ScaleCount(b.count, 1.0 / Dbl(b.distinct)));
-        b.repeat_count = std::min(b.repeat_count, avg_rep);
-      } else if (b.distinct == 1 && !upper_truncated[i]) {
-        b.repeat_count = b.count;
-      } else {
-        b.repeat_count = std::min(b.repeat_count, b.count);
+        if (upper_raw_counts[i] == 1) {
+          b.repeat_count = std::min(b.repeat_count, avg_rep);
+        }
+        if (lower_raw_counts[i] == 1) {
+          b.lower_repeat = std::min(b.lower_repeat, avg_rep);
+        }
       }
-    }
-    // Gap-free hybrid boundaries: bucket 0 (and the first non-NaN bucket after
-    // a leading NaN singleton) is [lower, upper]; subsequent buckets are
-    // half-open (lower, upper] with lower == prev.upper.
-    for (size_t i = 1; i < result.histogram.size(); ++i) {
-      if (!IsDoubleNaN(result.histogram[i - 1].upper)) {
-        result.histogram[i].lower = result.histogram[i - 1].upper;
+      b.repeat_count = std::min(b.repeat_count, b.count);
+      b.lower_repeat = std::min(b.lower_repeat, b.count);
+      if (b.lower_repeat > b.count - b.repeat_count) {
+        const double sum_rep = Dbl(b.lower_repeat) + Dbl(b.repeat_count);
+        const auto new_lo = static_cast<size_t>(
+            std::floor(Dbl(b.count) * (Dbl(b.lower_repeat) / sum_rep)));
+        b.lower_repeat = std::min(new_lo, b.count);
+        b.repeat_count = std::min(b.repeat_count, b.count - b.lower_repeat);
       }
+      final_hist.push_back(std::move(b));
     }
+    // Stats v9 keeps each bucket's actual closed [lower, upper] bounds so
+    // (hist[i-1].upper, hist[i].lower) represents an explicit empty gap.
+    result.histogram = std::move(final_hist);
     return result;
   }
 
@@ -1224,26 +1404,49 @@ class ColumnCollector {
       const std::vector<SampleItem>& sorted) const {
     const size_t s = sorted.size();
     if (s == 0) {
-      return 0.0;
+      return nan_count_ > 0 ? 1.0 : 0.0;
     }
-    if (s == 1) {
+    if (s == 1 && nan_count_ == 0) {
       return 1.0;
     }
+    const size_t raw_finite_nn =
+        non_null_count_ > nan_count_ ? non_null_count_ - nan_count_ : 0;
+    // Include NaNs at canonical-min rank (matching CompareForOrderBy) using
+    // their exact O(1) Welford position moments, scaled to the finite sample
+    // fraction when the finite reservoir overflowed.
+    const long double nan_weight =
+        (nan_count_ > 0 && raw_finite_nn > 0 && s < raw_finite_nn)
+            ? (static_cast<long double>(s) /
+               static_cast<long double>(raw_finite_nn))
+            : 1.0L;
+    const long double nw =
+        nan_count_ > 0 ? static_cast<long double>(nan_count_) * nan_weight
+                       : 0.0L;
+    const long double tot = static_cast<long double>(s) + nw;
     long double sum_pos = 0.0L;
     for (const SampleItem& item : sorted) {
       sum_pos += static_cast<long double>(item.pos);
     }
-    const long double mean_pos = sum_pos / static_cast<long double>(s);
-    const long double mean_rank = 0.5L * static_cast<long double>(s - 1);
+    const long double mean_pos = (sum_pos + (nw * nan_pos_mean_)) / tot;
+    const long double mean_rank = 0.5L * (tot - 1.0L);
     long double cov = 0.0L;
     long double var_pos = 0.0L;
     long double var_rank = 0.0L;
+    if (nw > 0.0L) {
+      const long double nan_rank = 0.5L * (nw - 1.0L);
+      const long double dr = nan_rank - mean_rank;
+      const long double dp = nan_pos_mean_ - mean_pos;
+      cov += nw * dp * dr;
+      var_pos += (nan_weight * nan_pos_m2_) + (nw * dp * dp);
+      var_rank += nw * dr * dr;
+    }
     for (size_t i = 0; i < s;) {
       size_t j = i + 1;
       while (j < s && ValuesEqual(sorted[i].value, sorted[j].value)) {
         ++j;
       }
-      const long double avg_rank = 0.5L * static_cast<long double>(i + j - 1);
+      const long double avg_rank =
+          nw + (0.5L * static_cast<long double>(i + j - 1));
       const long double dr = avg_rank - mean_rank;
       for (size_t k = i; k < j; ++k) {
         const long double dp =
@@ -1269,28 +1472,84 @@ class ColumnCollector {
                     const std::vector<size_t>& raw_counts,
                     const std::vector<bool>& refined, size_t sample_sz,
                     double scale, bool block_sampled) const {
+    const double l1 = RoundUpU64ToDouble(U64(result->non_null_count));
+    result->degree_l1_norm = l1;
+    const size_t raw_finite_nn =
+        non_null_count_ > nan_count_ ? non_null_count_ - nan_count_ : 0;
     if (!block_sampled && !any_omitted_ && !is_vector_ &&
-        non_null_count_ <= sample_cap_) {
-      double sum_sq = 0.0, max_deg = 0.0;
+        raw_finite_nn <= sample_cap_) {
+      long double sum_sq = 0.0L;
+      long double sum_4 = 0.0L;
+      uint64_t max_deg_u = 0;
+      auto accum = [&](uint64_t cnt) {
+        if (cnt == 0) {
+          return;
+        }
+        const auto c = static_cast<long double>(cnt);
+        const long double c2 = c * c;
+        sum_sq += c2;
+        sum_4 += c2 * c2;
+        max_deg_u = std::max(max_deg_u, cnt);
+      };
       for (const ValueFrequency& vf : result->most_common) {
-        const double c = Dbl(vf.count);
-        sum_sq += c * c;
-        max_deg = std::max(c, max_deg);
+        accum(U64(vf.count));
       }
-      result->degree_l2_norm = std::sqrt(sum_sq);
-      result->degree_linf_norm = max_deg;
-      // Merging distinct strings sharing a truncated prefix only increases
-      // max(c) and sum(c^2), so this remains a sound upper bound as long as
-      // no non-null row was omitted from sample_.
+      // All NaN values form one canonical group (sound upper bound for both
+      // GROUP BY / IS NOT DISTINCT FROM and SQL `=` equi-joins).
+      accum(U64(nan_count_));
+      constexpr long double kExact53 = static_cast<long double>(1ULL << 53U);
+      const double raw_l2 = static_cast<double>(std::sqrt(sum_sq));
+      const double raw_l4 = static_cast<double>(std::sqrt(std::sqrt(sum_4)));
+      double l2 = raw_l2;
+      if (sum_sq <= kExact53) {
+        if (static_cast<long double>(l2) * static_cast<long double>(l2) <
+            sum_sq) {
+          l2 = std::nextafter(l2, std::numeric_limits<double>::infinity());
+        }
+      } else {
+        l2 = RoundUpNormCushion(raw_l2, false);
+      }
+      double l4 = raw_l4;
+      if (sum_4 <= kExact53) {
+        const auto l4_ld = static_cast<long double>(l4);
+        if ((l4_ld * l4_ld) * (l4_ld * l4_ld) < sum_4) {
+          l4 = std::nextafter(l4, std::numeric_limits<double>::infinity());
+        }
+      } else {
+        l4 = RoundUpNormCushion(raw_l4, false);
+      }
+      double linf = RoundUpU64ToDouble(max_deg_u);
+      // Monotonic clamp preserves soundness (||d||_inf <= ||d||_4 <= ||d||_2
+      // <= ||d||_1) and keeps exact integers such as linf == 1.0 unperturbed.
+      l2 = std::min(l2, l1);
+      l4 = std::min(l4, l2);
+      linf = std::min(linf, l4);
+      result->degree_l2_norm = l2;
+      result->degree_l4_norm = l4;
+      result->degree_linf_norm = linf;
+      result->degree_l2_est = std::min(raw_l2, l2);
       result->norms_exact_upper = true;
+      result->linf_exact_upper = true;
       return;
     }
-    if (result->most_common.empty() || result->non_null_count == 0) {
+    if (result->non_null_count == 0) {
       return;
     }
-    const double n = Dbl(result->non_null_count), s = Dbl(sample_sz);
+    if (result->most_common.empty()) {
+      if (result->nan_count > 0) {
+        const double nc = Dbl(result->nan_count);
+        result->degree_l2_norm = nc;
+        result->degree_l4_norm = nc;
+        result->degree_linf_norm = nc;
+        result->degree_l2_est = nc;
+      }
+      return;
+    }
+    const double n = Dbl(result->non_null_count);
+    const double fn = Dbl(result->non_null_count - result->nan_count);
+    const double s = Dbl(sample_sz);
     const double pair_scale =
-        (s > 1.0 && n > 1.0) ? ((n * (n - 1.0)) / (s * (s - 1.0))) : 0.0;
+        (s > 1.0 && fn > 1.0) ? ((fn * (fn - 1.0)) / (s * (s - 1.0))) : 0.0;
     const double avg_deg =
         result->distinct_count > 0
             ? std::clamp(n / Dbl(result->distinct_count), 1.0, n)
@@ -1298,7 +1557,8 @@ class ColumnCollector {
     double max_deg =
         (result->distinct_count * 20 >= result->non_null_count * 19) ? 1.0
                                                                      : avg_deg;
-    double sum_sq = 0.0;
+    double sum_sq = Dbl(result->nan_count) * Dbl(result->nan_count);
+    max_deg = std::max(max_deg, Dbl(result->nan_count));
     for (size_t i = 0; i < result->most_common.size(); ++i) {
       if (refined[i]) {
         const double c = Dbl(result->most_common[i].count);
@@ -1318,8 +1578,12 @@ class ColumnCollector {
         result->distinct_count > 0
             ? std::max(n, (n * n) / Dbl(result->distinct_count))
             : n;
-    result->degree_l2_norm = std::sqrt(std::clamp(sum_sq, min_f2, n * n));
-    result->degree_linf_norm = max_deg;
+    const double l2_est = std::sqrt(std::clamp(sum_sq, min_f2, n * n));
+    result->degree_l2_norm = l2_est;
+    result->degree_l2_est = l2_est;
+    result->degree_linf_norm = std::min(max_deg, n);
+    result->degree_l4_norm = std::min(
+        l2_est, std::sqrt(l2_est * std::min(result->degree_linf_norm, l2_est)));
   }
 
   [[nodiscard]] bool IsCaseInsensitiveVarChar() const noexcept {
@@ -1557,6 +1821,11 @@ class ColumnCollector {
 
   size_t null_count_{0};
   size_t non_null_count_{0};
+  size_t nan_count_{0};
+  long double nan_pos_mean_{0.0L};
+  long double nan_pos_m2_{0.0L};
+  size_t unsigned_count_{0};
+  size_t json_count_{0};
   size_t tracked_count_{0};
   size_t sample_cap_{kStatSampleSize};
   size_t sample_heap_bytes_{0};
@@ -1575,6 +1844,8 @@ class ColumnCollector {
   ValueType type_;
   uint8_t collation_{0};
   bool is_vector_{false};
+  bool is_unsigned_{false};
+  bool is_bool_{false};
   bool any_truncated_{false};
   bool any_omitted_{false};
   bool order_ambiguous_{false};
@@ -1881,6 +2152,9 @@ bool IsUnsignedIntColumn(const ColumnStats& stats) noexcept {
   if (stats.Type() != ValueType::kInt64) {
     return false;
   }
+  if (stats.IsUnsigned()) {
+    return true;
+  }
   if (!stats.LowestValues().empty()) {
     return stats.LowestValues().front().value.IsUnsigned();
   }
@@ -2108,8 +2382,13 @@ double EstimateNaNCount(const ColumnStats& stats) noexcept {
   if (stats.Type() != ValueType::kDouble || stats.NonNullCount() == 0) {
     return 0.0;
   }
-  const double ds = stats.DistScale();
   const double nn = Dbl(stats.NonNullCount());
+  if (stats.NanCount() > 0) {
+    return std::min(nn, Dbl(stats.NanCount()));
+  }
+  // Fallback for in-memory derived/test ColumnStats constructed via
+  // FromRawParts without SetNanCount().
+  const double ds = stats.DistScale();
   for (const ValueFrequency& f : stats.MostCommonValues()) {
     if (IsDoubleNaN(f.value)) {
       return std::min(nn, Dbl(f.count) * ds);
@@ -2155,7 +2434,11 @@ inline int CmpStatsVal(const Value& a, const Value& b, Collation coll) {
 
 bool IsBucketLeftOpen(const std::vector<HistogramBucket>& hist, size_t idx,
                       Collation coll) {
-  if (idx == 0 || IsDoubleNaN(hist[idx - 1].upper)) {
+  if (!hist[idx].lower_inclusive) {
+    return true;
+  }
+  if (idx == 0 || IsDoubleNaN(hist[idx - 1].upper) ||
+      hist[idx - 1].upper_truncated || hist[idx].lower_truncated) {
     return false;
   }
   return CmpStatsVal(hist[idx].lower, hist[idx - 1].upper, coll) == 0 &&
@@ -3621,7 +3904,6 @@ void ApplyScaledNorms(double orig_l2, double orig_linf, size_t new_nn,
 constexpr size_t kMaxVectorStatsBlobBytes = size_t{1} << 20;
 constexpr size_t kBlobSliceBytes = size_t{32} << 10;
 constexpr size_t kMaxFdDeterminantCols = 16;
-constexpr size_t kMaxFdBlobBytes = size_t{64} << 10;
 
 // Writes a length-prefixed byte blob using <= 32 KiB Encoder slices so payloads
 // of 65,536+ bytes (e.g. VectorColumnStatistics::kDefaultByteBudget) do not hit
@@ -3678,18 +3960,146 @@ bool IsValidStatsValue(const Value& v, ValueType expected_type) noexcept {
          Value::IsValidTagForType(v.type, v.Collation());
 }
 
+bool IsValidStatsValueV9(const Value& v, const StatsColumnSpec& spec,
+                         bool allow_nan) noexcept {
+  if (v.IsNull() || !IsValidStatsValue(v, spec.type)) {
+    return false;
+  }
+  if (!allow_nan && IsDoubleNaN(v)) {
+    return false;
+  }
+  if (spec.type == ValueType::kInt64 && v.IsUnsigned() != spec.is_unsigned) {
+    return false;
+  }
+  if (spec.type == ValueType::kVarChar && spec.is_json && !v.IsJson()) {
+    return false;
+  }
+  return true;
+}
+
+bool IsValidScalarElemValue(const Value& v) noexcept {
+  if (v.IsNull() || v.type == ValueType::kNull || v.type == ValueType::kArray ||
+      v.type == ValueType::kStruct || v.IsVector() || IsDoubleNaN(v)) {
+    return false;
+  }
+  return Value::IsValidTagForType(v.type, v.Collation());
+}
+
+bool ValueWithinCellCap(const Value& v, size_t max_bytes) noexcept {
+  if (v.IsNull()) {
+    return true;
+  }
+  if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
+    return v.value.varchar_value.size() <= max_bytes;
+  }
+  if (v.type == ValueType::kArray || v.type == ValueType::kStruct) {
+    return v.Size() <= max_bytes;
+  }
+  return true;
+}
+
+bool UnusedHighBitsZero(std::span<const uint8_t> mask,
+                        uint64_t bit_count) noexcept {
+  const uint64_t needed = (bit_count + 7U) >> 3U;
+  for (size_t i = static_cast<size_t>(std::min<uint64_t>(needed, mask.size()));
+       i < mask.size(); ++i) {
+    if (mask[i] != 0) {
+      return false;
+    }
+  }
+  const auto rem = static_cast<unsigned>(bit_count & 7U);
+  if (rem != 0 && needed > 0 && needed - 1 < mask.size()) {
+    const auto valid = static_cast<uint8_t>((1U << rem) - 1U);
+    if ((mask[static_cast<size_t>(needed - 1)] & ~valid) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsMaskBitSet(std::span<const uint8_t> mask, uint64_t bit) noexcept {
+  const uint64_t byte = bit >> 3U;
+  return byte < mask.size() && (mask[static_cast<size_t>(byte)] &
+                                static_cast<uint8_t>(1U << (bit & 7U))) != 0;
+}
+
+bool MasksEqualZeroPadded(std::span<const uint8_t> a,
+                          std::span<const uint8_t> b) noexcept {
+  const size_t n = std::max(a.size(), b.size());
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t x = i < a.size() ? a[i] : uint8_t{0};
+    const uint8_t y = i < b.size() ? b[i] : uint8_t{0};
+    if (x != y) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ValidateValueFrequencyV9(const ValueFrequency& f) noexcept {
+  if (f.count == 0) {
+    return false;
+  }
+  const bool is_str =
+      f.value.type == ValueType::kVarChar || f.value.type == ValueType::kBytes;
+  if (is_str && f.value.value.varchar_value.size() > kStoredMcvMaxBytes) {
+    return false;
+  }
+  if (f.has_full_hash) {
+    if (!f.truncated || !is_str ||
+        f.full_len <= f.value.value.varchar_value.size()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ValidateHistogramBucketV9(const HistogramBucket& b,
+                               const StatsColumnSpec& spec, Collation coll,
+                               const HistogramBucket* prev) {
+  if (b.count == 0 || b.distinct == 0 || b.distinct > b.count ||
+      b.lower_repeat > b.count || b.repeat_count > b.count) {
+    return false;
+  }
+  if (!IsValidStatsValueV9(b.lower, spec, /*allow_nan=*/false) ||
+      !IsValidStatsValueV9(b.upper, spec, /*allow_nan=*/false)) {
+    return false;
+  }
+  const int cmp = CompareUnderCollation(b.lower, b.upper, coll);
+  if (cmp > 0) {
+    return false;
+  }
+  if (cmp == 0 && !b.lower_truncated && !b.upper_truncated) {
+    if (b.distinct != 1 || b.lower_repeat != b.count ||
+        b.repeat_count != b.count) {
+      return false;
+    }
+  } else if (b.distinct == 1) {
+    if (cmp != 0 || b.lower_repeat != b.count || b.repeat_count != b.count) {
+      return false;
+    }
+  } else if (b.lower_repeat > b.count - b.repeat_count) {
+    return false;
+  }
+  if (prev != nullptr) {
+    const int pcmp = CompareUnderCollation(prev->upper, b.lower, coll);
+    if (pcmp > 0) {
+      return false;
+    }
+    if (pcmp == 0 && !prev->upper_truncated && !b.lower_truncated &&
+        b.lower_inclusive) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void EncodeVectorStatsBlob(const std::optional<VectorColumnStatistics>& vs,
                            std::string* out) {
   out->clear();
   if (vs && vs->Serialize(out) != Status::kSuccess) {
     out->clear();
   }
-}
-
-bool DecodeDegreeNormsPair(Decoder& decoder, double& l2, double& linf) {
-  decoder >> l2 >> linf;
-  return !decoder.Failed() && std::isfinite(l2) && l2 >= 0.0 &&
-         std::isfinite(linf) && linf >= 0.0;
 }
 
 template <typename State, typename RowFn>
@@ -3771,25 +4181,85 @@ double EstimateEqualImpl(const ColumnStats& st, const Value& raw_value,
     return 0.0;
   }
   const double nn = Dbl(non_null_count);
-  const double ds = st.DistScale();
-  const CompactResult cr = CompactValueWithInfo(*value);
-  if (cr.omitted) {
-    return nn / Dbl(distinct_count);
+  const double finite_nn = std::max(0.0, nn - EstimateNaNCount(st));
+  if (finite_nn == 0.0) {
+    return 0.0;
   }
-  const Value& q = cr.value;
-  const bool q_trunc = cr.truncated;
+  const double ds = st.DistScale();
   const Collation coll = CollationOf(st.CollationId());
   const auto& mcv = st.MostCommonValues();
   const auto& lowest = st.LowestValues();
   const auto& highest = st.HighestValues();
   const auto& hist = st.Histogram();
   const bool has_truncated = st.HasTruncatedValues();
-  if (!q_trunc) {
+  const bool is_str =
+      (type == ValueType::kVarChar || type == ValueType::kBytes);
+  // Check exact (up to 256 B) and hashed (>256 B) MCV/boundary entries before
+  // compacting the query value to the 64 B histogram prefix.
+  if (is_str) {
+    std::optional<std::string> folded_cache;
+    std::optional<uint64_t> hash_cache;
+    auto folded_view = [&]() -> std::string_view {
+      if (type == ValueType::kVarChar && coll == Collation::kCaseInsensitive &&
+          !value->IsJson()) {
+        if (!folded_cache.has_value()) {
+          folded_cache = FoldCaseForCollation(value->value.varchar_value);
+        }
+        return *folded_cache;
+      }
+      return value->value.varchar_value;
+    };
+    const auto scan_str_list = [&](const std::vector<ValueFrequency>& list) {
+      for (const ValueFrequency& f : list) {
+        if (f.count == 0 || f.value.type != value->type) {
+          continue;
+        }
+        if (!f.truncated) {
+          if (CmpStatsVal(f.value, *value, coll) == 0) {
+            return std::optional<double>(
+                std::min(finite_nn, Dbl(f.count) * ds));
+          }
+        } else if (f.has_full_hash) {
+          const std::string_view fv = folded_view();
+          const std::string_view fp = f.value.value.varchar_value;
+          if (fv.size() == f.full_len && fv.size() > fp.size() &&
+              fv.substr(0, fp.size()) == fp) {
+            if (!hash_cache.has_value()) {
+              hash_cache = StatsHash64V9(fv, kMcvHashSeed);
+            }
+            if (*hash_cache == f.full_hash) {
+              return std::optional<double>(
+                  std::min(finite_nn, Dbl(f.count) * ds));
+            }
+          }
+        }
+      }
+      return std::optional<double>{};
+    };
+    if (check_mcv) {
+      if (const auto hit = scan_str_list(mcv); hit.has_value()) {
+        return *hit;
+      }
+    }
+    if (const auto hit = scan_str_list(lowest); hit.has_value()) {
+      return *hit;
+    }
+    if (const auto hit = scan_str_list(highest); hit.has_value()) {
+      return *hit;
+    }
+  }
+  const CompactResult cr = CompactValueWithInfo(*value);
+  if (cr.omitted) {
+    return finite_nn / Dbl(distinct_count);
+  }
+  const Value& q = cr.value;
+  const bool q_trunc = cr.truncated;
+  if (!is_str && !q_trunc) {
     const auto scan_list = [&](const std::vector<ValueFrequency>& list) {
       for (const ValueFrequency& f : list) {
         if (!f.truncated && f.count > 0 && f.value.type == q.type &&
             !IsDoubleNaN(f.value) && CmpStatsVal(f.value, q, coll) == 0) {
-          return std::optional<double>(std::min(nn, Dbl(f.count) * ds));
+          return std::optional<double>(std::min(finite_nn, Dbl(f.count) * ds));
         }
       }
       return std::optional<double>{};
@@ -3815,36 +4285,56 @@ double EstimateEqualImpl(const ColumnStats& st, const Value& raw_value,
     if (it != hist.end() && !IsDoubleNaN(it->upper)) {
       const auto idx = static_cast<size_t>(it - hist.begin());
       const int cmp_lo = CmpStatsVal(q, it->lower, coll);
+      const int cmp_hi = CmpStatsVal(q, it->upper, coll);
       const bool left_open = IsBucketLeftOpen(hist, idx, coll);
-      if (cmp_lo > 0 || (cmp_lo == 0 && !left_open)) {
+      const bool right_open = !it->upper_inclusive;
+      if ((cmp_lo > 0 || (cmp_lo == 0 && !left_open)) &&
+          (cmp_hi < 0 ||
+           (cmp_hi == 0 && (!right_open || q_trunc || it->upper_truncated)))) {
         if (it->count == 0) {
           return 0.0;
         }
-        const int cmp_hi = CmpStatsVal(q, it->upper, coll);
         const bool upper_may_be_trunc =
-            q_trunc ||
-            (has_truncated && cmp_hi == 0 &&
-             (type == ValueType::kVarChar || type == ValueType::kBytes) &&
+            q_trunc || it->upper_truncated ||
+            (has_truncated && cmp_hi == 0 && is_str &&
              it->upper.value.varchar_value.size() + 3 >=
                  kStoredStringPrefixLength);
-        if (upper_may_be_trunc || it->repeat_count == 0) {
+        const bool lower_may_be_trunc =
+            q_trunc || it->lower_truncated ||
+            (has_truncated && cmp_lo == 0 && is_str &&
+             it->lower.value.varchar_value.size() + 3 >=
+                 kStoredStringPrefixLength);
+        if (cmp_hi == 0 && !upper_may_be_trunc && it->repeat_count > 0) {
+          return std::min(finite_nn,
+                          Dbl(std::min(it->repeat_count, it->count)) * ds);
+        }
+        if (cmp_lo == 0 && !lower_may_be_trunc && it->lower_repeat > 0) {
+          return std::min(finite_nn,
+                          Dbl(std::min(it->lower_repeat, it->count)) * ds);
+        }
+        if (upper_may_be_trunc || lower_may_be_trunc ||
+            (it->repeat_count == 0 && it->lower_repeat == 0)) {
           const size_t d = std::max<size_t>(1, it->distinct);
-          return std::min(nn, (Dbl(it->count) * ds) / Dbl(d));
+          return std::min(finite_nn, (Dbl(it->count) * ds) / Dbl(d));
         }
-        if (cmp_hi == 0) {
-          return std::min(nn, Dbl(std::min(it->repeat_count, it->count)) * ds);
-        }
-        const size_t rem_c =
-            it->count > it->repeat_count ? it->count - it->repeat_count : 0;
-        const size_t rem_d = it->distinct > 1 ? it->distinct - 1 : 1;
-        return std::min(nn, (Dbl(rem_c) * ds) / Dbl(rem_d));
+        const size_t hi_rep = std::min(it->repeat_count, it->count);
+        const size_t lo_rep =
+            (!left_open && it->lower_repeat > 0 &&
+             CmpStatsVal(it->lower, it->upper, coll) < 0)
+                ? std::min(it->lower_repeat, it->count - hi_rep)
+                : 0;
+        const size_t rem_c = it->count - hi_rep - lo_rep;
+        const size_t end_d = (hi_rep > 0 ? size_t{1} : size_t{0}) +
+                             (lo_rep > 0 ? size_t{1} : size_t{0});
+        const size_t rem_d = it->distinct > end_d ? it->distinct - end_d : 1;
+        return std::min(finite_nn, (Dbl(rem_c) * ds) / Dbl(rem_d));
       }
     }
     // Truncated upper-bound guard: a query string longer than the stored
     // prefix that shares highest.back()'s prefix is not provably out of range.
     if (has_truncated && !highest.empty() && highest.back().truncated &&
         SharesTruncatedPrefix(*value, highest.back().value, coll)) {
-      return std::min(nn, nn / Dbl(distinct_count));
+      return std::min(finite_nn, finite_nn / Dbl(distinct_count));
     }
     return 0.0;
   }
@@ -3855,7 +4345,7 @@ double EstimateEqualImpl(const ColumnStats& st, const Value& raw_value,
     mcv_ndv = mcv_summary->ndv;
   } else {
     for (const ValueFrequency& f : mcv) {
-      if (!f.truncated) {
+      if ((!f.truncated || f.has_full_hash) && !IsDoubleNaN(f.value)) {
         mcv_mass += Dbl(f.count) * ds;
         ++mcv_ndv;
       }
@@ -3866,13 +4356,15 @@ double EstimateEqualImpl(const ColumnStats& st, const Value& raw_value,
       mcv_summary->ready = true;
     }
   }
-  if (mcv_ndv > 0 && mcv_mass >= nn - 1e-9) {
+  if (mcv_ndv > 0 && mcv_mass >= finite_nn - 1e-9) {
     return 0.0;
   }
-  const double rem_rows = std::max(0.0, nn - mcv_mass);
-  const size_t rem_ndv =
-      distinct_count > mcv_ndv ? distinct_count - mcv_ndv : 1;
-  return std::min(nn, rem_rows / Dbl(rem_ndv));
+  const size_t nan_ndv = (nn > finite_nn) ? 1 : 0;
+  const size_t finite_ndv =
+      distinct_count > nan_ndv ? distinct_count - nan_ndv : 1;
+  const double rem_rows = std::max(0.0, finite_nn - mcv_mass);
+  const size_t rem_ndv = finite_ndv > mcv_ndv ? finite_ndv - mcv_ndv : 1;
+  return std::min(finite_nn, rem_rows / Dbl(rem_ndv));
 }
 
 }  // namespace
@@ -3891,6 +4383,12 @@ void ColumnStats::SetCounts(size_t non_null_count, size_t null_count,
                             size_t distinct_count) noexcept {
   non_null_count_ = non_null_count;
   null_count_ = null_count;
+  if (nan_count_ > non_null_count_) {
+    nan_count_ = non_null_count_;
+  }
+  if (non_null_count_ == 0 || non_null_count_ == nan_count_) {
+    min_max_.reset();
+  }
   distinct_count_ =
       non_null_count == 0 ? 0 : std::min(distinct_count, non_null_count);
 }
@@ -3903,6 +4401,41 @@ void ColumnStats::SetNorms(double degree_l2_norm, double degree_linf_norm,
   degree_l2_norm_ = l2_ok ? std::max(0.0, degree_l2_norm) : 0.0;
   degree_linf_norm_ = linf_ok ? std::max(0.0, degree_linf_norm) : 0.0;
   norms_exact_upper_ = exact_upper && l2_ok && linf_ok;
+  linf_exact_upper_ = norms_exact_upper_;
+  if (norms_exact_upper_) {
+    degree_l1_norm_ =
+        std::max(RoundUpU64ToDouble(U64(non_null_count_)), degree_l2_norm_);
+    degree_l4_norm_ = degree_l2_norm_;
+    degree_l2_est_ = degree_l2_norm_;
+  } else {
+    degree_l2_est_ = degree_l2_norm_;
+  }
+}
+
+void ColumnStats::SetNormsV9(double degree_l1_norm, double degree_l2_norm,
+                             double degree_l4_norm, double degree_linf_norm,
+                             double degree_l2_est, bool norms_exact_upper,
+                             bool linf_exact_upper) noexcept {
+  auto clean = [](double v, bool* ok) noexcept {
+    if (std::isfinite(v) && v >= 0.0) {
+      *ok = true;
+      return v == 0.0 ? 0.0 : v;
+    }
+    *ok = false;
+    return 0.0;
+  };
+  bool l1_ok = false, l2_ok = false, l4_ok = false, linf_ok = false,
+       est_ok = false;
+  degree_l1_norm_ = clean(degree_l1_norm, &l1_ok);
+  degree_l2_norm_ = clean(degree_l2_norm, &l2_ok);
+  degree_l4_norm_ = clean(degree_l4_norm, &l4_ok);
+  degree_linf_norm_ = clean(degree_linf_norm, &linf_ok);
+  degree_l2_est_ = clean(degree_l2_est, &est_ok);
+  norms_exact_upper_ = norms_exact_upper && l1_ok && l2_ok && l4_ok && linf_ok;
+  linf_exact_upper_ = (linf_exact_upper || norms_exact_upper_) && linf_ok;
+  if (!linf_exact_upper_) {
+    norms_exact_upper_ = false;
+  }
 }
 
 void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
@@ -3913,9 +4446,12 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
     return;
   }
   hll_.reset();
+  synopsis_flags_ = 0;
+  nan_count_ = 0;
   if ((raw_lower && IsDoubleNaN(*raw_lower)) ||
       (raw_upper && IsDoubleNaN(*raw_upper))) {
     dist_.reset();
+    min_max_.reset();
     dist_scale_ = 1.0;
     return;
   }
@@ -3923,11 +4459,12 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
       raw_lower ? CoerceValue(*raw_lower, type_) : std::nullopt;
   const std::optional<Value> hi =
       raw_upper ? CoerceValue(*raw_upper, type_) : std::nullopt;
-  if ((raw_lower && !lo) || (raw_upper && !hi) || dist_ == nullptr) {
+  if ((raw_lower && !lo) || (raw_upper && !hi)) {
     return;
   }
   if ((lo && IsDoubleNaN(*lo)) || (hi && IsDoubleNaN(*hi))) {
     dist_.reset();
+    min_max_.reset();
     dist_scale_ = 1.0;
     return;
   }
@@ -3936,6 +4473,7 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
     const int cmp = CompareUnderCollation(*lo, *hi, coll);
     if (cmp > 0 || (cmp == 0 && (!lower_inclusive || !upper_inclusive))) {
       dist_.reset();
+      min_max_.reset();
       dist_scale_ = 1.0;
       return;
     }
@@ -3959,9 +4497,43 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
     const int cmp = CompareUnderCollation(*clo, *chi, coll);
     if (cmp > 0 || (cmp == 0 && (!lo_inc || !hi_inc))) {
       dist_.reset();
+      min_max_.reset();
       dist_scale_ = 1.0;
       return;
     }
+  }
+  // Update separated min_max_ directly (never emit count == 0 sentinels).
+  if (min_max_.has_value()) {
+    if (clo && CompareUnderCollation(min_max_->min_value, *clo, coll) < 0) {
+      min_max_->min_value = *clo;
+      min_max_->min_truncated = lo_cr->truncated;
+      min_max_->min_exact = false;
+    } else if (clo && !lo_inc &&
+               CompareUnderCollation(min_max_->min_value, *clo, coll) == 0) {
+      min_max_->min_exact = false;
+    }
+    if (chi && CompareUnderCollation(min_max_->max_value, *chi, coll) > 0) {
+      min_max_->max_value = *chi;
+      min_max_->max_truncated = hi_cr->truncated;
+      min_max_->max_exact = false;
+    } else if (chi && !hi_inc &&
+               CompareUnderCollation(min_max_->max_value, *chi, coll) == 0) {
+      min_max_->max_exact = false;
+    }
+    if (CompareUnderCollation(min_max_->min_value, min_max_->max_value, coll) >
+        0) {
+      min_max_.reset();
+    }
+  } else if (clo && chi && non_null_count_ > 0) {
+    min_max_ = ColumnMinMax{.min_value = *clo,
+                            .max_value = *chi,
+                            .min_exact = false,
+                            .max_exact = false,
+                            .min_truncated = lo_cr->truncated,
+                            .max_truncated = hi_cr->truncated};
+  }
+  if (dist_ == nullptr) {
+    return;
   }
   const auto in_bounds = [&](const Value& v, bool v_trunc) {
     if (IsDoubleNaN(v)) {
@@ -4022,6 +4594,25 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
                                 : 0);
       b.count = b.count > rep ? b.count - rep : 0;
       b.repeat_count = 0;
+      b.upper_inclusive = false;
+      b.lower_repeat = std::min(b.lower_repeat, b.count);
+      b.distinct = b.distinct > 1 ? b.distinct - 1 : 0;
+      if (b.count == 0) {
+        continue;
+      }
+    }
+    const bool drop_lower = clo && !hist_lo_inc && !left_open &&
+                            CompareUnderCollation(b.lower, *clo, coll) == 0;
+    if (drop_lower) {
+      const size_t lrep =
+          b.lower_repeat > 0
+              ? std::min(b.lower_repeat, b.count)
+              : (b.distinct > 0 ? std::max<size_t>(1, b.count / b.distinct)
+                                : 0);
+      b.count = b.count > lrep ? b.count - lrep : 0;
+      b.lower_repeat = 0;
+      b.lower_inclusive = false;
+      b.repeat_count = std::min(b.repeat_count, b.count);
       b.distinct = b.distinct > 1 ? b.distinct - 1 : 0;
       if (b.count == 0) {
         continue;
@@ -4052,6 +4643,17 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
               : 0;
       b.count = new_interior + rep;
       b.repeat_count = clip_hi ? 0 : std::min(rep, b.count);
+      if (clip_lo) {
+        b.lower_repeat = 0;
+        b.lower_inclusive = lo_inc;
+        b.lower_truncated = lo_cr->truncated;
+      } else {
+        b.lower_repeat = std::min(b.lower_repeat, b.count - b.repeat_count);
+      }
+      if (clip_hi) {
+        b.upper_inclusive = hi_inc;
+        b.upper_truncated = hi_cr->truncated;
+      }
       if (b.count == 0) {
         continue;
       }
@@ -4084,6 +4686,12 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
       d.most_common = {vf};
       d.lowest = {vf};
       d.highest = {vf};
+      min_max_ = ColumnMinMax{.min_value = *clo,
+                              .max_value = *clo,
+                              .min_exact = false,
+                              .max_exact = false,
+                              .min_truncated = false,
+                              .max_truncated = false};
       dist_scale_ = 1.0;
       return;
     }
@@ -4131,21 +4739,99 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
 ColumnStats ColumnStats::UntransformedPrior() const {
   ColumnStats prior(*this);
   prior.dist_.reset();
+  prior.min_max_.reset();
   prior.dist_scale_ = 1.0;
+  prior.nan_count_ = 0;
   prior.base_domain_ndv_ = 0;
+  prior.compressed_bytes_ = 0;
+  prior.synopsis_flags_ = 0;
   prior.correlation_ = 0.0;
+  prior.degree_l1_norm_ = 0.0;
   prior.degree_l2_norm_ = 0.0;
+  prior.degree_l4_norm_ = 0.0;
   prior.degree_linf_norm_ = 0.0;
+  prior.degree_l2_est_ = 0.0;
   prior.is_non_decreasing_ = false;
   prior.has_truncated_values_ = false;
   prior.norms_exact_upper_ = false;
+  prior.linf_exact_upper_ = false;
   prior.vector_stats_.reset();
   prior.hll_.reset();
+  prior.bigram_df_.reset();
+  prior.composite_stats_.reset();
   return prior;
+}
+
+size_t BigramDfStats::EstimatedMemoryBytes() const noexcept {
+  size_t total = sizeof(*this);
+  total = SatAddSize(total, top.capacity() * sizeof(BigramDfEntry));
+  total = SatAddSize(total, cms_counters.capacity() * sizeof(uint16_t));
+  return total;
+}
+
+size_t CompositeColumnStats::EstimatedMemoryBytes() const noexcept {
+  size_t total = sizeof(*this);
+  if (const auto* arr = std::get_if<ArrayColumnStats>(&data)) {
+    total =
+        SatAddSize(total, arr->elem_mcv.capacity() * sizeof(ValueFrequency));
+    for (const ValueFrequency& f : arr->elem_mcv) {
+      total = SatAddSize(total, EstimateValueExtraBytes(f.value));
+    }
+  } else if (const auto* st = std::get_if<StructColumnStats>(&data)) {
+    total = SatAddSize(total, st->fields.capacity() * sizeof(StructFieldStat));
+  } else if (const auto* js = std::get_if<JsonColumnStats>(&data)) {
+    total = SatAddSize(total, js->keys.capacity() * sizeof(JsonKeyStat));
+    for (const JsonKeyStat& k : js->keys) {
+      total = SatAddSize(total, k.key.capacity());
+    }
+  }
+  return total;
+}
+
+size_t ExtendedStatEntry::EstimatedMemoryBytes() const noexcept {
+  size_t total = sizeof(*this) + stat_name.capacity() +
+                 (cols.capacity() * sizeof(uint16_t));
+  if (const auto* mc = std::get_if<MultiColStats>(&payload)) {
+    total = SatAddSize(
+        total, (mc->ndv_subsets.capacity() * sizeof(MultiColNdvSubset)) +
+                   (mc->mcv.capacity() * sizeof(MultiColMcvItem)) +
+                   (mc->deps.capacity() * sizeof(MultiColDep)));
+    for (const auto& item : mc->mcv) {
+      total = SatAddSize(total, item.values.capacity() * sizeof(Value));
+      for (const Value& v : item.values) {
+        total = SatAddSize(total, EstimateValueExtraBytes(v));
+      }
+    }
+  } else if (const auto* cs2 = std::get_if<Cs2CorrelatedSample>(&payload)) {
+    total =
+        SatAddSize(total, (cs2->key_cols.capacity() * sizeof(uint16_t)) +
+                              (cs2->proj_cols.capacity() * sizeof(uint16_t)) +
+                              cs2->elided_proj_mask.capacity() +
+                              cs2->cell_trunc_mask.capacity() +
+                              (cs2->rows.capacity() * sizeof(Cs2SampleRow)));
+    for (const auto& r : cs2->rows) {
+      total = SatAddSize(total, r.values.capacity() * sizeof(Value));
+      for (const Value& v : r.values) {
+        total = SatAddSize(total, EstimateValueExtraBytes(v));
+      }
+    }
+  } else if (const auto* lp = std::get_if<ConditionalLpNorms>(&payload)) {
+    total =
+        SatAddSize(total, lp->buckets.capacity() * sizeof(ConditionalLpBucket));
+    for (const auto& b : lp->buckets) {
+      total = SatAddSize(total, EstimateValueExtraBytes(b.val_lo) +
+                                    EstimateValueExtraBytes(b.val_hi));
+    }
+  }
+  return total;
 }
 
 size_t ColumnStats::EstimatedMemoryBytes() const noexcept {
   size_t total = sizeof(*this);
+  if (min_max_.has_value()) {
+    total = SatAddSize(total, EstimateValueExtraBytes(min_max_->min_value) +
+                                  EstimateValueExtraBytes(min_max_->max_value));
+  }
   const auto& hist = Histogram();
   total = SatAddSize(total, hist.capacity() * sizeof(HistogramBucket));
   for (const HistogramBucket& b : hist) {
@@ -4165,29 +4851,112 @@ size_t ColumnStats::EstimatedMemoryBytes() const noexcept {
   if (hll_ != nullptr) {
     total = SatAddSize(total, hll_->MemoryBytes());
   }
+  if (bigram_df_ != nullptr) {
+    total = SatAddSize(total, bigram_df_->EstimatedMemoryBytes());
+  }
+  if (composite_stats_ != nullptr) {
+    total = SatAddSize(total, composite_stats_->EstimatedMemoryBytes());
+  }
   return total;
 }
 
 bool ColumnStats::operator==(const ColumnStats& o) const {
-  const bool hll_eq =
-      (hll_ == o.hll_) ||
-      (hll_ != nullptr && o.hll_ != nullptr && *hll_ == *o.hll_);
+  const auto ptr_eq = [](const auto& a, const auto& b) {
+    return (a == b) || (a != nullptr && b != nullptr && *a == *b);
+  };
   return type_ == o.type_ && non_null_count_ == o.non_null_count_ &&
-         null_count_ == o.null_count_ && distinct_count_ == o.distinct_count_ &&
+         null_count_ == o.null_count_ && nan_count_ == o.nan_count_ &&
+         distinct_count_ == o.distinct_count_ &&
          base_domain_ndv_ == o.base_domain_ndv_ &&
+         compressed_bytes_ == o.compressed_bytes_ && min_max_ == o.min_max_ &&
          dist_scale_ == o.dist_scale_ && Histogram() == o.Histogram() &&
          LowestValues() == o.LowestValues() &&
          HighestValues() == o.HighestValues() &&
          MostCommonValues() == o.MostCommonValues() &&
          correlation_ == o.correlation_ &&
+         degree_l1_norm_ == o.degree_l1_norm_ &&
          degree_l2_norm_ == o.degree_l2_norm_ &&
+         degree_l4_norm_ == o.degree_l4_norm_ &&
          degree_linf_norm_ == o.degree_linf_norm_ &&
+         degree_l2_est_ == o.degree_l2_est_ &&
          avg_width_bytes_ == o.avg_width_bytes_ && collation_ == o.collation_ &&
+         synopsis_flags_ == o.synopsis_flags_ &&
          is_measured_ == o.is_measured_ &&
          is_non_decreasing_ == o.is_non_decreasing_ &&
          has_truncated_values_ == o.has_truncated_values_ &&
          norms_exact_upper_ == o.norms_exact_upper_ &&
-         vector_stats_ == o.vector_stats_ && hll_eq;
+         linf_exact_upper_ == o.linf_exact_upper_ &&
+         is_unsigned_ == o.is_unsigned_ && is_json_ == o.is_json_ &&
+         is_bool_ == o.is_bool_ && vector_stats_ == o.vector_stats_ &&
+         ptr_eq(hll_, o.hll_) && ptr_eq(bigram_df_, o.bigram_df_) &&
+         ptr_eq(composite_stats_, o.composite_stats_);
+}
+
+std::optional<double> ColumnStats::EstimateBigramSelectivity(
+    std::string_view query, bool is_sampled) const {
+  if (bigram_df_ == nullptr || type_ != ValueType::kVarChar) {
+    return std::nullopt;
+  }
+  const BigramDfStats& bd = *bigram_df_;
+  if (bd.doc_count == 0) {
+    return 0.0;
+  }
+  std::vector<std::string> grams;
+  for (const std::string& term : fulltext::SplitTerms(query)) {
+    for (std::string& g : fulltext::TermBigrams(fulltext::FoldAscii(term))) {
+      grams.push_back(std::move(g));
+    }
+  }
+  if (grams.empty()) {
+    return std::nullopt;
+  }
+  std::ranges::sort(grams);
+  grams.erase(std::unique(grams.begin(), grams.end()), grams.end());
+
+  const double docs = Dbl(bd.doc_count);
+  const size_t width =
+      bd.cms_rows > 0 ? (size_t{1} << bd.cms_width_log2) : size_t{0};
+  const uint64_t mask = width > 0 ? static_cast<uint64_t>(width - 1) : 0;
+  std::vector<double> probs;
+  probs.reserve(grams.size());
+  for (const std::string& g : grams) {
+    const auto it =
+        std::ranges::lower_bound(bd.top, g, {}, &BigramDfEntry::gram);
+    double p = 0.0;
+    if (it != bd.top.end() && it->gram == g) {
+      p = std::clamp(Dbl(it->df) / docs, 0.0, 1.0);
+    } else if (bd.cms_rows > 0 &&
+               bd.cms_counters.size() == bd.cms_rows * width) {
+      uint16_t min_q = std::numeric_limits<uint16_t>::max();
+      for (uint8_t r = 0; r < bd.cms_rows; ++r) {
+        const auto idx =
+            static_cast<size_t>(StatsHash64V9(g, kBigramCmsSeed[r]) & mask);
+        min_q = std::min(min_q, bd.cms_counters[(r * width) + idx]);
+      }
+      p = Dbl(min_q) / 65535.0;
+    } else {
+      // cms_rows == 0 means `top` covered all distinct bigrams observed.
+      p = is_sampled ? (0.5 / docs) : 0.0;
+    }
+    if (p == 0.0 && is_sampled) {
+      p = 0.5 / docs;
+    }
+    probs.push_back(p);
+  }
+  std::ranges::sort(probs);
+  double sel = probs.front();
+  if (sel <= 0.0) {
+    return 0.0;
+  }
+  // Adjacent bigrams are strongly correlated; attenuate remaining grams with
+  // decaying conditional exponents (capped to avoid underflow on long terms).
+  double weight = 0.5;
+  const size_t limit = std::min<size_t>(probs.size(), 7);
+  for (size_t i = 1; i < limit; ++i) {
+    sel *= std::pow(std::clamp(probs[i], 0.0, 1.0), weight);
+    weight *= 0.5;
+  }
+  return std::clamp(sel, 0.0, probs.front());
 }
 
 double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
@@ -4540,7 +5309,8 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
   // exceeds 3 * SE of the union estimate (exact when both stay sparse).
   if (same_collation && hll_ != nullptr && other.hll_ != nullptr &&
       !hll_->Empty() && !other.hll_->Empty() &&
-      IsUnsignedIntColumn(*this) == IsUnsignedIntColumn(other)) {
+      IsUnsignedIntColumn(*this) == IsUnsignedIntColumn(other) &&
+      is_json_ == other.is_json_) {
     const size_t a_sz = hll_->Estimate();
     const size_t b_sz = other.hll_->Estimate();
     const size_t u_sz = HllSketch::EstimateUnion(*hll_, *other.hll_);
@@ -4715,7 +5485,7 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
     double tracked_total = 0.0;
     for (const auto* list : {&mcv, &lowest, &highest}) {
       for (const ValueFrequency& f : *list) {
-        if (f.truncated || f.count == 0) {
+        if (f.truncated || f.count == 0 || IsDoubleNaN(f.value)) {
           continue;
         }
         if (std::ranges::none_of(tracked, [&](const ValueFrequency* k) {
@@ -4727,7 +5497,7 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
         }
       }
     }
-    if (!tracked.empty() && tracked_total >= nn - 1e-9) {
+    if (!tracked.empty() && tracked_total >= finite_nn - 1e-9) {
       double exact = 0.0;
       for (const ValueFrequency* f : tracked) {
         if (!IsDoubleNaN(f->value) &&
@@ -4768,15 +5538,20 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
       result += Dbl(b.count) * ds;
       continue;
     }
-    const double rep =
+    const double hi_rep =
         b.repeat_count > 0
             ? Dbl(std::min(b.repeat_count, b.count))
             : (b.distinct > 0 ? Dbl(b.count) / Dbl(b.distinct) : 0.0);
-    const double interior = std::max(0.0, Dbl(b.count) - rep);
+    const double without_hi = std::max(0.0, Dbl(b.count) - hi_rep);
     if (CompareUnderCollation(q, b.upper, coll) == 0) {
-      result += interior * ds;
+      result += without_hi * ds;
       break;
     }
+    const double lo_rep =
+        (b.lower_inclusive && b.lower_repeat > 0 && !b.lower_truncated)
+            ? std::min(without_hi, Dbl(b.lower_repeat))
+            : 0.0;
+    const double interior = std::max(0.0, without_hi - lo_rep);
     const size_t lcp = CommonPrefixLen(b.lower, b.upper, collation_);
     const long double lo = Position(b.lower, collation_, lcp),
                       hi = Position(b.upper, collation_, lcp),
@@ -4788,7 +5563,7 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
         frac = std::clamp(raw, 0.0, 1.0);
       }
     }
-    result += interior * ds * frac;
+    result += (lo_rep + (interior * frac)) * ds;
     break;
   }
   return std::clamp(result, 0.0, finite_nn);
@@ -4896,19 +5671,32 @@ ColumnStats& ColumnStats::operator*=(double multiplier) {
   if (!std::isfinite(multiplier) || multiplier <= 0.0) {
     non_null_count_ = 0;
     null_count_ = 0;
+    nan_count_ = 0;
     distinct_count_ = 0;
+    min_max_.reset();
     dist_.reset();
     dist_scale_ = 1.0;
+    degree_l1_norm_ = 0.0;
     degree_l2_norm_ = 0.0;
+    degree_l4_norm_ = 0.0;
     degree_linf_norm_ = 0.0;
+    degree_l2_est_ = 0.0;
     norms_exact_upper_ = false;
+    linf_exact_upper_ = false;
     is_non_decreasing_ = false;
+    synopsis_flags_ = 0;
     hll_.reset();
+    bigram_df_.reset();
+    composite_stats_.reset();
     return *this;
   }
   const size_t old_nn = non_null_count_;
   non_null_count_ = ScaleCount(non_null_count_, multiplier);
   null_count_ = ScaleCount(null_count_, multiplier);
+  nan_count_ = std::min(non_null_count_, ScaleCount(nan_count_, multiplier));
+  if (non_null_count_ == 0 || non_null_count_ == nan_count_) {
+    min_max_.reset();
+  }
   distinct_count_ =
       ScaleDistinctYao(distinct_count_, old_nn, non_null_count_, multiplier);
   if (dist_ != nullptr) {
@@ -4919,12 +5707,20 @@ ColumnStats& ColumnStats::operator*=(double multiplier) {
   }
   if (multiplier != 1.0) {
     hll_.reset();
-    norms_exact_upper_ = false;
-    is_non_decreasing_ = false;
+    bigram_df_.reset();
+    composite_stats_.reset();
+    ClearLayoutProofs();
   }
   if (!(multiplier == 1.0 && norms_exact_upper_)) {
+    degree_l1_norm_ = RoundUpU64ToDouble(U64(non_null_count_));
     ApplyScaledNorms(degree_l2_norm_, degree_linf_norm_, non_null_count_,
                      multiplier, &degree_l2_norm_, &degree_linf_norm_);
+    degree_l4_norm_ = multiplier >= 1.0 ? std::min(degree_l2_norm_,
+                                                   degree_l4_norm_ * multiplier)
+                                        : 0.0;
+    degree_l2_est_ = multiplier >= 1.0 ? std::min(degree_l1_norm_,
+                                                  degree_l2_est_ * multiplier)
+                                       : degree_l2_est_ * multiplier;
   }
   return *this;
 }
@@ -4937,17 +5733,22 @@ void ColumnStats::Duplicate(size_t multiplier) {
   const double m = Dbl(multiplier);
   non_null_count_ = ScaleCount(non_null_count_, m);
   null_count_ = ScaleCount(null_count_, m);
+  nan_count_ = std::min(non_null_count_, ScaleCount(nan_count_, m));
   if (dist_ != nullptr) {
     const double next_scale = dist_scale_ * m;
     dist_scale_ = std::isfinite(next_scale)
                       ? next_scale
                       : std::numeric_limits<double>::max();
   }
+  degree_l1_norm_ *= m;
   degree_l2_norm_ *= m;
+  degree_l4_norm_ *= m;
   degree_linf_norm_ *= m;
+  degree_l2_est_ *= m;
   if (multiplier != 1) {
-    norms_exact_upper_ = false;
-    is_non_decreasing_ = false;
+    bigram_df_.reset();
+    composite_stats_.reset();
+    ClearLayoutProofs();
   }
 }
 
@@ -4981,11 +5782,23 @@ ColumnStats ColumnStats::FromRawParts(
   stats.is_non_decreasing_ = is_non_decreasing;
   stats.has_truncated_values_ = has_truncated_values;
   stats.norms_exact_upper_ = norms_exact_upper && l2_ok && linf_ok;
+  stats.linf_exact_upper_ = stats.norms_exact_upper_;
+  stats.degree_l1_norm_ =
+      stats.norms_exact_upper_
+          ? std::max(RoundUpU64ToDouble(U64(non_null_count)),
+                     stats.degree_l2_norm_)
+          : (is_measured ? RoundUpU64ToDouble(U64(non_null_count)) : 0.0);
+  stats.degree_l4_norm_ =
+      stats.norms_exact_upper_ ? stats.degree_l2_norm_ : 0.0;
+  stats.degree_l2_est_ = stats.degree_l2_norm_;
   stats.hll_ = std::move(hll);
-  for (auto* v : {&lowest_values, &highest_values, &most_common_values}) {
-    if (CompactFrequencies(v)) {
+  for (auto* v : {&lowest_values, &highest_values}) {
+    if (CompactFrequencies(v, kStoredStringPrefixLength)) {
       stats.has_truncated_values_ = true;
     }
+  }
+  if (CompactFrequencies(&most_common_values, kStoredMcvMaxBytes)) {
+    stats.has_truncated_values_ = true;
   }
   for (HistogramBucket& b : histogram) {
     CompactResult lo = CompactValueWithInfo(b.lower);
@@ -4996,8 +5809,33 @@ ColumnStats ColumnStats::FromRawParts(
     if (!hi.omitted) {
       b.upper = std::move(hi.value);
     }
-    if (lo.truncated || hi.truncated) {
+    if (lo.truncated) {
+      b.lower_truncated = true;
       stats.has_truncated_values_ = true;
+    }
+    if (hi.truncated) {
+      b.upper_truncated = true;
+      stats.has_truncated_values_ = true;
+    }
+  }
+  if (type == ValueType::kInt64) {
+    size_t seen = 0, uns = 0;
+    auto obs = [&](const Value& v) {
+      if (!v.IsNull() && v.type == ValueType::kInt64) {
+        ++seen;
+        if (v.IsUnsigned()) ++uns;
+      }
+    };
+    for (const auto& b : histogram) {
+      obs(b.lower);
+      obs(b.upper);
+    }
+    for (const auto* list :
+         {&lowest_values, &highest_values, &most_common_values}) {
+      for (const auto& f : *list) obs(f.value);
+    }
+    if (seen > 0 && seen == uns) {
+      stats.is_unsigned_ = true;
     }
   }
   if (!histogram.empty() || !lowest_values.empty() || !highest_values.empty() ||
@@ -5015,22 +5853,185 @@ ColumnStats ColumnStats::FromRawParts(
 TableStatistics::TableStatistics(const Schema& schema) {
   stats_->reserve(schema.ColumnCount());
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    stats_->emplace_back(schema.GetColumn(i).Type());
+    const tinylamb::Column& col = schema.GetColumn(i);
+    ColumnStats cs(col.Type());
+    cs.SetTypeFlags(col.IsUnsigned(), /*is_json=*/false, col.IsBool());
+    stats_->push_back(std::move(cs));
   }
 }
 
+uint64_t StatsHash64V9(std::span<const uint8_t> data, uint64_t seed) noexcept {
+  constexpr uint64_t kMul = 0xC6A4A7935BD1E995ULL;
+  uint64_t h = seed ^ (static_cast<uint64_t>(data.size()) * kMul);
+  const uint8_t* p = data.data();
+  size_t n = data.size();
+  while (n >= 8) {
+    uint64_t w = static_cast<uint64_t>(p[0]) |
+                 (static_cast<uint64_t>(p[1]) << 8U) |
+                 (static_cast<uint64_t>(p[2]) << 16U) |
+                 (static_cast<uint64_t>(p[3]) << 24U) |
+                 (static_cast<uint64_t>(p[4]) << 32U) |
+                 (static_cast<uint64_t>(p[5]) << 40U) |
+                 (static_cast<uint64_t>(p[6]) << 48U) |
+                 (static_cast<uint64_t>(p[7]) << 56U);
+    w *= kMul;
+    w ^= w >> 47U;
+    w *= kMul;
+    h ^= w;
+    h *= kMul;
+    p += 8;
+    n -= 8;
+  }
+  if (n > 0) {
+    uint64_t tail = 0;
+    for (size_t i = 0; i < n; ++i) {
+      tail |= static_cast<uint64_t>(p[i]) << (i * 8U);
+    }
+    h ^= tail;
+    h *= kMul;
+  }
+  return SplitMix64Finalizer(h);
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+uint64_t StatsHashValueV9(const Value& value, uint8_t collation,
+                          uint64_t seed) {
+  const ValueType vt = value.IsNull() ? ValueType::kNull : value.type;
+  const uint8_t is_unsigned =
+      (vt == ValueType::kInt64 && value.IsUnsigned()) ? 1U : 0U;
+  const uint8_t is_json =
+      (vt == ValueType::kVarChar && value.IsJson()) ? 1U : 0U;
+  const uint8_t eff_coll =
+      (vt == ValueType::kVarChar && is_json == 0 &&
+       (CollationOf(collation) == Collation::kCaseInsensitive ||
+        value.IsCaseInsensitive()))
+          ? static_cast<uint8_t>(Collation::kCaseInsensitive)
+          : uint8_t{0};
+  std::array<uint8_t, 32> buf{};
+  buf[0] = static_cast<uint8_t>(vt);
+  buf[1] = is_unsigned;
+  buf[2] = is_json;
+  buf[3] = eff_coll;
+  switch (vt) {
+    case ValueType::kNull:
+      return StatsHash64V9(std::span<const uint8_t>(buf.data(), 4), seed);
+    case ValueType::kInt64:
+    case ValueType::kDate:
+    case ValueType::kTime:
+      StoreLe64(buf.data() + 4, U64(value.value.int_value));
+      return StatsHash64V9(std::span<const uint8_t>(buf.data(), 12), seed);
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime: {
+      const TimestampValue ts = value.value.timestamp_value;
+      StoreLe64(buf.data() + 4, U64(ts.seconds));
+      StoreLe32(buf.data() + 12, static_cast<uint32_t>(ts.nanos));
+      return StatsHash64V9(std::span<const uint8_t>(buf.data(), 16), seed);
+    }
+    case ValueType::kInterval: {
+      const IntervalValue& iv = value.AsInterval();
+      StoreLe64(buf.data() + 4, U64(iv.months));
+      StoreLe64(buf.data() + 12, U64(iv.days));
+      StoreLe64(buf.data() + 20, U64(iv.nanos));
+      return StatsHash64V9(std::span<const uint8_t>(buf.data(), 28), seed);
+    }
+    case ValueType::kDouble: {
+      const double d = value.value.double_value;
+      const uint64_t bits =
+          std::isnan(d) ? 0x7FF8000000000000ULL
+                        : (d == 0.0 ? 0ULL : std::bit_cast<uint64_t>(d));
+      StoreLe64(buf.data() + 4, bits);
+      return StatsHash64V9(std::span<const uint8_t>(buf.data(), 12), seed);
+    }
+    case ValueType::kNumeric: {
+      // Numeric128::ToString() strips trailing fractional zeros and emits
+      // canonical positive "0" for all zero scales.
+      const std::string canon = value.value.numeric_value.ToString();
+      const uint64_t ph = StatsHash64V9(canon, seed);
+      StoreLe64(buf.data() + 4, static_cast<uint64_t>(canon.size()));
+      StoreLe64(buf.data() + 12, ph);
+      return StatsHash64V9(std::span<const uint8_t>(buf.data(), 20), seed);
+    }
+    case ValueType::kVarChar: {
+      const std::string_view raw = value.value.varchar_value;
+      if (eff_coll == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+        const std::string folded = FoldCaseForCollation(raw);
+        StoreLe64(buf.data() + 4, static_cast<uint64_t>(folded.size()));
+        StoreLe64(buf.data() + 12, StatsHash64V9(folded, seed));
+      } else {
+        StoreLe64(buf.data() + 4, static_cast<uint64_t>(raw.size()));
+        StoreLe64(buf.data() + 12, StatsHash64V9(raw, seed));
+      }
+      return StatsHash64V9(std::span<const uint8_t>(buf.data(), 20), seed);
+    }
+    case ValueType::kBytes: {
+      const std::string_view raw = value.value.varchar_value;
+      buf[4] = value.IsVector() ? 1U : 0U;
+      StoreLe64(buf.data() + 5, static_cast<uint64_t>(raw.size()));
+      StoreLe64(buf.data() + 13, StatsHash64V9(raw, seed));
+      return StatsHash64V9(std::span<const uint8_t>(buf.data(), 21), seed);
+    }
+    case ValueType::kArray: {
+      const auto& elems = value.ArrayElements();
+      std::vector<uint8_t> packed(20 + (elems.size() * 8));
+      std::memcpy(packed.data(), buf.data(), 4);
+      StoreLe64(packed.data() + 4,
+                StatsHash64V9(value.ArrayElementSqlType(), seed));
+      StoreLe64(packed.data() + 12, static_cast<uint64_t>(elems.size()));
+      for (size_t i = 0; i < elems.size(); ++i) {
+        StoreLe64(packed.data() + 20 + (i * 8),
+                  StatsHashValueV9(elems[i], 0, seed));
+      }
+      return StatsHash64V9(packed, seed);
+    }
+    case ValueType::kStruct: {
+      const auto& fields = value.StructFields();
+      std::vector<uint8_t> packed(12 + (fields.size() * 8));
+      std::memcpy(packed.data(), buf.data(), 4);
+      StoreLe64(packed.data() + 4, static_cast<uint64_t>(fields.size()));
+      for (size_t i = 0; i < fields.size(); ++i) {
+        StoreLe64(packed.data() + 12 + (i * 8),
+                  StatsHashValueV9(fields[i].second, 0, seed));
+      }
+      return StatsHash64V9(packed, seed);
+    }
+  }
+  return StatsHash64V9(std::span<const uint8_t>(buf.data(), 4), seed);
+}
+
 StatusOr<std::string> EncodeTlcsStats(const TlcsStatsBundle& bundle) {
+  if (bundle.is_sampled) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TLCSST09 forbids sampled statistics");
+  }
   if (bundle.columns.size() > kMaxStatisticsColumns) {
     return StatusError(StatusCode::kTooBigData,
-                       "TLCSST08 column count exceeds limit");
+                       "TLCSST09 column count exceeds limit");
   }
+  std::vector<std::string> col_blobs;
+  col_blobs.reserve(bundle.columns.size());
+  std::vector<StatsColumnSpec> col_specs;
+  col_specs.reserve(bundle.columns.size());
+  for (const ColumnStats& cs : bundle.columns) {
+    ASSIGN_OR_RETURN(std::string, blob, TryEncode(cs));
+    if (blob.empty() || blob.size() > kMaxStatsColBytes) {
+      return StatusError(StatusCode::kTooBigData,
+                         "TLCSST09 column payload exceeds 2 MiB limit");
+    }
+    col_blobs.push_back(std::move(blob));
+    col_specs.push_back(cs.ColumnSpec());
+  }
+  const uint64_t row_count = bundle.columns.empty()
+                                 ? 0
+                                 : (U64(bundle.columns[0].NonNullCount()) +
+                                    U64(bundle.columns[0].NullCount()));
   std::string fd_blob;
   const bool has_fds =
       bundle.functional_deps != nullptr && !bundle.functional_deps->empty();
   if (has_fds) {
     ASSIGN_OR_RETURN(
         std::string, encoded_fd,
-        EncodeFunctionalDepsV8(*bundle.functional_deps, bundle.columns.size()));
+        EncodeFunctionalDepsV9(*bundle.functional_deps, bundle.columns.size(),
+                               /*table_is_sampled=*/false));
     fd_blob = std::move(encoded_fd);
   }
   std::vector<std::string> sample_chunks;
@@ -5039,27 +6040,58 @@ StatusOr<std::string> EncodeTlcsStats(const TlcsStatsBundle& bundle) {
   if (has_sample) {
     ASSIGN_OR_RETURN(
         std::vector<std::string>, encoded_chunks,
-        EncodeRowSampleChunksV8(*bundle.row_sample, bundle.columns.size()));
+        EncodeRowSampleChunksV9(*bundle.row_sample, bundle.columns.size()));
     sample_chunks = std::move(encoded_chunks);
   }
+  std::vector<std::string> ext_blobs;
+  if (bundle.extended_stats != nullptr && !bundle.extended_stats->empty()) {
+    if (bundle.extended_stats->size() > kMaxExtendedStatsEntries) {
+      return StatusError(StatusCode::kTooBigData,
+                         "TLCSST09 extended stats count exceeds limit");
+    }
+    ext_blobs.reserve(bundle.extended_stats->size());
+    std::vector<std::string_view> seen_names;
+    size_t total_ext = 0;
+    for (const ExtendedStatEntry& entry : *bundle.extended_stats) {
+      if (entry.is_sampled) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLCSST09 forbids block-sampled extended stats");
+      }
+      if (!entry.stat_name.empty()) {
+        if (std::ranges::find(seen_names, entry.stat_name) !=
+            seen_names.end()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "TLCSST09 duplicate extended stat name");
+        }
+        seen_names.push_back(entry.stat_name);
+      }
+      ASSIGN_OR_RETURN(std::string, blob,
+                       EncodeExtendedStatV9(entry, col_specs, row_count,
+                                            /*table_is_sampled=*/false));
+      if (blob.size() > kMaxExtendedStatBytes ||
+          total_ext > kMaxExtendedStatsTotalBytes - blob.size()) {
+        return StatusError(StatusCode::kTooBigData,
+                           "TLCSST09 extended stats exceed byte limit");
+      }
+      total_ext += blob.size();
+      ext_blobs.push_back(std::move(blob));
+    }
+  }
   uint8_t flags = 0;
-  if (bundle.is_measured) {
-    flags |= 0x01U;
-  }
-  if (has_fds) {
-    flags |= 0x02U;
-  }
-  if (!sample_chunks.empty()) {
-    flags |= 0x04U;
-  }
+  if (bundle.is_measured) flags |= 0x01U;
+  if (has_fds) flags |= 0x02U;
+  if (!sample_chunks.empty()) flags |= 0x04U;
+  if (!ext_blobs.empty()) flags |= 0x08U;
   std::string out;
   Encoder encoder(out);
-  encoder << kTlcsStatsMagicV8 << flags
-          << static_cast<uint32_t>(bundle.columns.size());
-  for (const ColumnStats& cs : bundle.columns) {
-    encoder << cs;
-  }
+  encoder << kTlcsStatsMagicV9 << flags
+          << static_cast<uint32_t>(col_blobs.size());
   RETURN_IF_FAIL(encoder.GetStatus());
+  for (const std::string& blob : col_blobs) {
+    encoder << static_cast<uint32_t>(blob.size());
+    RETURN_IF_FAIL(encoder.GetStatus());
+    out.append(blob);
+  }
   if (has_fds) {
     encoder << static_cast<uint32_t>(fd_blob.size());
     RETURN_IF_FAIL(encoder.GetStatus());
@@ -5074,44 +6106,57 @@ StatusOr<std::string> EncodeTlcsStats(const TlcsStatsBundle& bundle) {
       out.append(chunk);
     }
   }
+  if (!ext_blobs.empty()) {
+    encoder << static_cast<slot_t>(ext_blobs.size());
+    RETURN_IF_FAIL(encoder.GetStatus());
+    for (const std::string& blob : ext_blobs) {
+      encoder << static_cast<uint32_t>(blob.size());
+      RETURN_IF_FAIL(encoder.GetStatus());
+      out.append(blob);
+    }
+  }
+  const uint32_t crc = Crc32C(out.data(), out.size());
+  encoder << crc;
+  RETURN_IF_FAIL(encoder.GetStatus());
   return out;
 }
 
-std::optional<TlcsStatsBundle> DecodeTlcsStats(std::string_view encoded,
-                                               size_t column_count) {
-  if (encoded.empty() || column_count > kMaxStatisticsColumns) {
-    return std::nullopt;
+StatusOr<TlcsStatsBundle> DecodeTlcsStatsV9(std::string_view encoded,
+                                            size_t column_count) {
+  constexpr size_t kMinBytes =
+      sizeof(uint64_t) + sizeof(uint8_t) + sizeof(uint32_t) + sizeof(uint32_t);
+  if (encoded.size() < kMinBytes ||
+      encoded.size() > TlcsFile::kMaxSerializedStatsBytes ||
+      column_count > kMaxStatisticsColumns) {
+    return StatusError(StatusCode::kCorrupt, "TLCSST09 invalid payload size");
+  }
+  const std::string_view body = encoded.substr(0, encoded.size() - 4);
+  uint32_t stored_crc = 0;
+  DeserializeU32(encoded.data() + body.size(), &stored_crc);
+  if (Crc32C(body.data(), body.size()) != stored_crc) {
+    return StatusError(StatusCode::kCorrupt, "TLCSST09 CRC32C mismatch");
   }
   try {
-    detail::StringViewBuffer buffer(encoded);
+    detail::StringViewBuffer buffer(body);
     std::istream stream(&buffer);
     Decoder decoder(stream);
     uint64_t magic = 0;
     uint8_t flags = 0;
     uint32_t count = 0;
     decoder >> magic >> flags >> count;
-    if (decoder.Failed() || magic != kTlcsStatsMagicV8 ||
-        (flags & ~uint8_t{0x07U}) != 0 || count != column_count) {
-      return std::nullopt;
+    if (decoder.Failed() || magic != kTlcsStatsMagicV9 ||
+        (flags & ~uint8_t{0x0FU}) != 0 || count != column_count) {
+      return StatusError(StatusCode::kCorrupt, "TLCSST09 invalid header");
     }
     const bool is_measured = (flags & 0x01U) != 0;
     const bool has_fds = (flags & 0x02U) != 0;
     const bool has_sample = (flags & 0x04U) != 0;
-
-    std::vector<ColumnStats> columns(count);
-    std::vector<ValueType> expected_types;
-    expected_types.reserve(count);
-    for (ColumnStats& column : columns) {
-      decoder >> column;
-      if (decoder.Failed()) {
-        return std::nullopt;
-      }
-      expected_types.push_back(column.Type());
-    }
+    const bool has_ext = (flags & 0x08U) != 0;
 
     auto read_raw = [&](uint32_t len, size_t max_len,
                         std::string* dst) -> bool {
-      if (len == 0 || len > max_len || len > encoded.size()) {
+      if (len == 0 || len > max_len ||
+          static_cast<std::streamsize>(len) > buffer.in_avail()) {
         return false;
       }
       dst->resize(len);
@@ -5120,17 +6165,45 @@ std::optional<TlcsStatsBundle> DecodeTlcsStats(std::string_view encoded,
              !stream.fail();
     };
 
+    std::vector<ColumnStats> columns;
+    columns.reserve(count);
+    std::vector<StatsColumnSpec> col_specs;
+    col_specs.reserve(count);
+    std::string col_blob;
+    for (uint32_t i = 0; i < count; ++i) {
+      uint32_t col_len = 0;
+      decoder >> col_len;
+      if (decoder.Failed() ||
+          !read_raw(col_len, kMaxStatsColBytes, &col_blob)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLCSST09 invalid column slice");
+      }
+      auto col_or = Decode<ColumnStats>(col_blob);
+      if (!col_or.HasValue()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLCSST09 corrupt TLSTCOL9 entry");
+      }
+      ColumnStats col = col_or.MoveValue();
+      col_specs.push_back(col.ColumnSpec());
+      columns.push_back(std::move(col));
+    }
+    const uint64_t row_count =
+        columns.empty()
+            ? 0
+            : (U64(columns[0].NonNullCount()) + U64(columns[0].NullCount()));
+
     std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>> fds;
     if (has_fds) {
       uint32_t fd_len = 0;
       decoder >> fd_len;
       std::string fd_blob;
-      if (decoder.Failed() || !read_raw(fd_len, kMaxFdBlobBytes, &fd_blob)) {
-        return std::nullopt;
+      if (decoder.Failed() || !read_raw(fd_len, kMaxStatsFdBytes, &fd_blob)) {
+        return StatusError(StatusCode::kCorrupt, "TLCSST09 invalid FD slice");
       }
-      auto fds_or = DecodeFunctionalDepsV8(fd_blob, column_count);
+      auto fds_or = DecodeFunctionalDepsV9(fd_blob, column_count,
+                                           /*table_is_sampled=*/false);
       if (!fds_or.HasValue() || fds_or.Value().empty()) {
-        return std::nullopt;
+        return StatusError(StatusCode::kCorrupt, "TLCSST09 corrupt TLSTFD09");
       }
       fds = std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
           fds_or.MoveValue());
@@ -5142,7 +6215,8 @@ std::optional<TlcsStatsBundle> DecodeTlcsStats(std::string_view encoded,
       decoder >> num_chunks;
       if (decoder.Failed() || num_chunks == 0 ||
           num_chunks > kMaxRowSampleChunks) {
-        return std::nullopt;
+        return StatusError(StatusCode::kCorrupt,
+                           "TLCSST09 invalid sample chunk count");
       }
       auto sample = std::make_shared<RowSampleData>();
       size_t total_chunk_bytes = 0;
@@ -5153,35 +6227,89 @@ std::optional<TlcsStatsBundle> DecodeTlcsStats(std::string_view encoded,
         if (decoder.Failed() || chunk_len > kMaxRowSampleChunkBytes ||
             total_chunk_bytes > kMaxRowSampleTotalBytes - chunk_len ||
             !read_raw(chunk_len, kMaxRowSampleChunkBytes, &chunk_blob)) {
-          return std::nullopt;
+          return StatusError(StatusCode::kCorrupt,
+                             "TLCSST09 invalid sample chunk slice");
         }
         total_chunk_bytes += chunk_len;
-        if (!DecodeRowSampleChunkV8(chunk_blob, column_count, expected_types,
-                                    sample.get())
-                 .ok() ||
+        if (!DecodeRowSampleChunkV9(chunk_blob, col_specs, sample.get()).ok() ||
             sample->rows.size() > kMaxRowSampleRows) {
-          return std::nullopt;
+          return StatusError(StatusCode::kCorrupt,
+                             "TLCSST09 corrupt TLSTSMP9 chunk");
         }
       }
       if (sample->Empty()) {
-        return std::nullopt;
+        return StatusError(StatusCode::kCorrupt, "TLCSST09 empty row sample");
       }
       sample->NormalizeMask();
       row_sample = std::move(sample);
     }
 
+    std::shared_ptr<const std::vector<ExtendedStatEntry>> extended_stats;
+    if (has_ext) {
+      slot_t ext_count = 0;
+      decoder >> ext_count;
+      if (decoder.Failed() || ext_count == 0 ||
+          ext_count > kMaxExtendedStatsEntries) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLCSST09 invalid extended stats count");
+      }
+      auto exts = std::make_shared<std::vector<ExtendedStatEntry>>();
+      exts->reserve(ext_count);
+      size_t total_ext_bytes = 0;
+      std::string ext_blob;
+      for (slot_t i = 0; i < ext_count; ++i) {
+        uint32_t ext_len = 0;
+        decoder >> ext_len;
+        if (decoder.Failed() || ext_len > kMaxExtendedStatBytes ||
+            total_ext_bytes > kMaxExtendedStatsTotalBytes - ext_len ||
+            !read_raw(ext_len, kMaxExtendedStatBytes, &ext_blob)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLCSST09 invalid extended stats slice");
+        }
+        total_ext_bytes += ext_len;
+        auto ext_or = DecodeExtendedStatV9(ext_blob, col_specs, row_count,
+                                           /*table_is_sampled=*/false);
+        if (!ext_or.HasValue() || ext_or.Value().is_sampled) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLCSST09 corrupt or sampled TLSTEXT9 entry");
+        }
+        ExtendedStatEntry entry = ext_or.MoveValue();
+        if (!entry.stat_name.empty() &&
+            std::ranges::any_of(*exts, [&](const ExtendedStatEntry& prev) {
+              return prev.stat_name == entry.stat_name;
+            })) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLCSST09 duplicate extended stat name");
+        }
+        exts->push_back(std::move(entry));
+      }
+      extended_stats = std::move(exts);
+    }
+
     if (decoder.Failed() || !decoder.AtEnd()) {
-      return std::nullopt;
+      return StatusError(StatusCode::kCorrupt,
+                         "TLCSST09 truncated or trailing bytes");
     }
     return TlcsStatsBundle{
         .columns = std::move(columns),
         .row_sample = std::move(row_sample),
         .functional_deps = std::move(fds),
+        .extended_stats = std::move(extended_stats),
         .is_measured = is_measured,
+        .is_sampled = false,
     };
   } catch (...) {
+    return StatusFromCurrentException("DecodeTlcsStatsV9 failed");
+  }
+}
+
+std::optional<TlcsStatsBundle> DecodeTlcsStats(std::string_view encoded,
+                                               size_t column_count) {
+  auto res = DecodeTlcsStatsV9(encoded, column_count);
+  if (!res.HasValue()) {
     return std::nullopt;
   }
+  return res.MoveValue();
 }
 
 namespace {
@@ -5192,8 +6320,10 @@ size_t RowSampleMaskBytes(size_t column_count) noexcept {
 }
 
 size_t RowSampleChunkHeaderBytes(size_t column_count) noexcept {
-  return sizeof(uint64_t) + sizeof(uint32_t) + sizeof(slot_t) +
-         RowSampleMaskBytes(column_count);
+  // magic(u64) + chunk_flags(u8) + chunk_rows(u32) + mask_bytes(u16) +
+  // elided_col_mask[mask_bytes] + row_trunc_bytes(u32).
+  return sizeof(uint64_t) + sizeof(uint8_t) + sizeof(uint32_t) +
+         sizeof(slot_t) + RowSampleMaskBytes(column_count) + sizeof(uint32_t);
 }
 
 void MarkMaskBit(std::vector<uint8_t>* mask, size_t col) {
@@ -5223,7 +6353,7 @@ Value CompactSampleCell(const Value& v, bool is_vector, bool* truncated_out) {
   }
   CompactResult cr = CompactValueWithInfo(v, kMaxRowSampleCellBytes);
   if (cr.omitted || cr.truncated) {
-    // Columns marked in truncated_col_mask are declined by both sample
+    // Columns marked in elided_col_mask are declined by both sample
     // evaluation and FD detection; elide their bytes to keep samples compact.
     *truncated_out = true;
     return Value{};
@@ -5375,7 +6505,7 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
   }
   auto data = std::make_shared<RowSampleData>();
   data->rows = std::move(rows);
-  data->truncated_col_mask = std::move(truncated_mask);
+  data->elided_col_mask = std::move(truncated_mask);
   data->NormalizeMask();
   return data;
 }
@@ -5383,7 +6513,8 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
 std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
 DetectFunctionalDependencies(const Schema& schema,
                              const std::vector<ColumnStats>& cols,
-                             const RowSampleData* sample) {
+                             const RowSampleData* sample,
+                             bool exact_full_scan = false) {
   if (sample == nullptr || sample->rows.size() < 32 || cols.size() < 2 ||
       schema.ColumnCount() != cols.size()) {
     return nullptr;
@@ -5396,7 +6527,7 @@ DetectFunctionalDependencies(const Schema& schema,
     const Column& sc = schema.GetColumn(c);
     const ValueType vt = cols[c].Type();
     if (sc.IsVector() || vt == ValueType::kNull || vt == ValueType::kArray ||
-        vt == ValueType::kStruct || sample->IsColumnTruncated(c) ||
+        vt == ValueType::kStruct || sample->IsColumnElided(c) ||
         cols[c].Distinct() < 2) {
       continue;
     }
@@ -5511,6 +6642,9 @@ DetectFunctionalDependencies(const Schema& schema,
             .determinant_cols = {a},
             .dependent_col = b,
             .degree = std::clamp(degree, 0.0, 1.0),
+            .support_rows = static_cast<uint32_t>(std::clamp<size_t>(
+                supporting_rows, 1, std::numeric_limits<uint32_t>::max())),
+            .exact_full_scan = exact_full_scan,
         });
       }
     }
@@ -5544,27 +6678,37 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   QueryMemoryGrant* effective_grant = ResolveStatsGrant(grant);
   const Schema& schema = target.GetSchema();
   const uint64_t generation = target.LayoutGeneration();
-  auto try_load_tlcs_stats = [&](std::string_view encoded,
-                                 uint64_t total_rows) -> bool {
+  auto try_load_tlcs_stats = [&](std::string_view encoded, uint64_t total_rows,
+                                 Status* err_out) -> bool {
     if (encoded.empty() || generation == 0 || target.RowsRewrittenInPlace()) {
       return false;
     }
-    auto decoded = DecodeTlcsStats(encoded, schema.ColumnCount());
-    if (!decoded || target.LayoutGeneration() != generation) {
+    auto decoded_or = DecodeTlcsStatsV9(encoded, schema.ColumnCount());
+    if (!decoded_or.HasValue()) {
+      *err_out = decoded_or.GetStatus();
       return false;
     }
+    if (target.LayoutGeneration() != generation) {
+      return false;
+    }
+    TlcsStatsBundle decoded = decoded_or.MoveValue();
     for (size_t i = 0; i < schema.ColumnCount(); ++i) {
       if (schema.GetColumn(i).IsVector() && total_rows > 0 &&
-          !decoded->columns[i].VectorStats().has_value()) {
+          !decoded.columns[i].VectorStats().has_value()) {
         return false;
       }
     }
     row_count_ = static_cast<size_t>(total_rows);
     stats_ =
-        std::make_shared<std::vector<ColumnStats>>(std::move(decoded->columns));
-    row_sample_ = std::move(decoded->row_sample);
-    functional_deps_ = std::move(decoded->functional_deps);
-    is_measured_ = decoded->is_measured;
+        std::make_shared<std::vector<ColumnStats>>(std::move(decoded.columns));
+    row_sample_ = std::move(decoded.row_sample);
+    functional_deps_ = std::move(decoded.functional_deps);
+    extended_stats_ = std::move(decoded.extended_stats);
+    physical_stats_.reset();
+    index_stats_.reset();
+    is_measured_ = decoded.is_measured;
+    is_sampled_ = false;
+    sample_rate_ = is_measured_ ? 1.0 : 0.0;
     layout_generation_ = generation;
     modification_count_ = 0;
     analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -5572,19 +6716,25 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
                           .count();
     return true;
   };
+  Status tlcs_err = Status::kSuccess;
   if (auto tlcs = target.GetLSTableStore();
       tlcs && tlcs->is_persistent_tlcs &&
       tlcs->layout_generation == generation &&
-      tlcs->first_pid == target.FirstPageId() &&
-      try_load_tlcs_stats(tlcs->serialized_column_stats, tlcs->total_rows)) {
-    return Status::kSuccess;
+      tlcs->first_pid == target.FirstPageId()) {
+    if (try_load_tlcs_stats(tlcs->serialized_column_stats, tlcs->total_rows,
+                            &tlcs_err)) {
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(tlcs_err);
   }
   if (auto tlcs_file = target.GetBackingTlcsStore();
       tlcs_file && tlcs_file->LayoutGeneration() == generation &&
-      tlcs_file->FirstPageId() == target.FirstPageId() &&
-      try_load_tlcs_stats(tlcs_file->SerializedColumnStats(),
-                          tlcs_file->TotalRows())) {
-    return Status::kSuccess;
+      tlcs_file->FirstPageId() == target.FirstPageId()) {
+    if (try_load_tlcs_stats(tlcs_file->SerializedColumnStats(),
+                            tlcs_file->TotalRows(), &tlcs_err)) {
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(tlcs_err);
   }
 
   g_stats_full_scan_count.fetch_add(1, std::memory_order_relaxed);
@@ -5655,7 +6805,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       col_count == 0
           ? 0
           : std::min(
-                kMaxRowSampleRows,
+                kDefaultRowSampleRows,
                 std::max<size_t>(
                     1, (size_t{4} << 20) /
                            std::max<size_t>(1, col_count * sizeof(Value))));
@@ -5741,9 +6891,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     workers[w].vector_reservoirs.resize(col_count);
     for (size_t i = 0; i < col_count; ++i) {
       const tinylamb::Column& col = schema.GetColumn(i);
-      workers[w].collectors.emplace_back(col.Type(), salt, col.GetCollation(),
-                                         is_vector_col[i], sample_cap,
-                                         allow_sketch);
+      workers[w].collectors.emplace_back(
+          col.Type(), salt, col.GetCollation(), is_vector_col[i], sample_cap,
+          allow_sketch, col.IsUnsigned(), col.IsBool());
       if (is_vector_col[i]) {
         workers[w].vector_reservoirs[i] =
             std::make_unique<VectorReservoir>(salt);
@@ -5883,13 +7033,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   for (size_t i = 0; i < col_count; ++i) {
     CollectedColumn c =
         workers[0].collectors[i].Finish(block_sampled, block_scale);
-    ColumnStats stats = ColumnStats::FromRawParts(
-        schema.GetColumn(i).Type(), c.non_null_count, c.null_count,
-        c.distinct_count, std::move(c.histogram), std::move(c.lowest),
-        std::move(c.highest), std::move(c.most_common), c.correlation,
-        c.degree_l2_norm, c.degree_linf_norm, c.avg_width_bytes, c.collation,
-        c.norms_exact_upper, /*is_measured=*/true, c.is_non_decreasing,
-        c.distinct_count, std::move(c.hll), c.has_truncated_values);
+    ColumnStats stats =
+        BuildColumnStatsFromCollected(schema.GetColumn(i).Type(), std::move(c));
     if (is_vector_col[i] && workers[0].scanned_rows > 0) {
       VectorReservoir& res = *workers[0].vector_reservoirs[i];
       if (auto vs_or = VectorColumnStatistics::BuildCentroidsFromSample(
@@ -6040,12 +7185,20 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   row_count_ = block_sampled ? ScaleCount(workers[0].scanned_rows, block_scale)
                              : workers[0].scanned_rows;
   is_measured_ = true;
+  is_sampled_ = block_sampled;
+  sample_rate_ =
+      block_sampled ? std::clamp(1.0 / block_scale, 1e-12, 1.0) : 1.0;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(rebuilt));
   row_sample_ = FinalizeRowSample(std::move(workers[0].row_sample),
                                   std::move(workers[0].row_sample_trunc_mask),
                                   col_count, &workers[0].row_rng);
-  functional_deps_ =
-      DetectFunctionalDependencies(schema, *stats_, row_sample_.get());
+  const bool fd_exact = !block_sampled && row_sample_ != nullptr &&
+                        row_sample_->rows.size() == row_count_;
+  functional_deps_ = DetectFunctionalDependencies(schema, *stats_,
+                                                  row_sample_.get(), fd_exact);
+  extended_stats_.reset();
+  physical_stats_.reset();
+  index_stats_.reset();
   layout_generation_ = stable ? generation : 0;
   if (!block_sampled && generation != 0 && !stable) {
     ClearLayoutProofs();
@@ -6075,7 +7228,7 @@ bool CanEvaluateOnRowSample(const RowSampleData& sample, const Schema& schema,
   for (const ColumnName& col : predicate->TouchedColumns()) {
     const int off = ResolveColumn(schema, col);
     if (off < 0 || static_cast<size_t>(off) >= schema.ColumnCount() ||
-        sample.IsColumnTruncated(static_cast<size_t>(off))) {
+        sample.IsColumnElided(static_cast<size_t>(off))) {
       return false;
     }
   }
@@ -6532,13 +7685,17 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
     const DomainConstraint& dc = dcs[i];
     const size_t orig_base_ndv = orig.base_domain_ndv_;
     const bool orig_exact = orig.norms_exact_upper_;
+    const bool orig_linf_exact = orig.linf_exact_upper_;
+    const double orig_l1 = orig.DegreeL1Norm();
     const double orig_l2 = orig.DegreeL2Norm();
+    const double orig_l4 = orig.DegreeL4Norm();
     const double orig_linf = orig.DegreeLinfNorm();
     const double orig_nn_d = Dbl(orig.non_null_count_);
     auto reset_prior = [&](size_t null_c) {
       s = s.UntransformedPrior();
       s.non_null_count_ = 0;
       s.null_count_ = null_c;
+      s.nan_count_ = 0;
       s.distinct_count_ = 0;
       s.base_domain_ndv_ = orig_base_ndv;
     };
@@ -6546,11 +7703,19 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       reset_prior(0);
       if (orig_exact) {
         s.norms_exact_upper_ = true;
+        s.linf_exact_upper_ = true;
         if (!null_contradiction && ncs[i] != NullConstraint::kContradiction) {
           // Domain contradictions may stem from rounded cross-type coercions
           // (e.g. INT64/NUMERIC -> DOUBLE); preserve exact upper bounds rather
           // than stamping 0.0.
+          s.degree_l1_norm_ = orig_l1;
           s.degree_l2_norm_ = orig_l2;
+          s.degree_l4_norm_ = orig_l4;
+          s.degree_linf_norm_ = orig_linf;
+        }
+      } else if (orig_linf_exact) {
+        s.linf_exact_upper_ = true;
+        if (!null_contradiction && ncs[i] != NullConstraint::kContradiction) {
           s.degree_linf_norm_ = orig_linf;
         }
       }
@@ -6560,6 +7725,9 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       reset_prior(result.row_count_);
       if (orig_exact) {
         s.norms_exact_upper_ = true;
+        s.linf_exact_upper_ = true;
+      } else if (orig_linf_exact) {
+        s.linf_exact_upper_ = true;
       }
       continue;
     }
@@ -6576,6 +7744,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       const size_t new_nn = result.row_count_;
       if (dc.eq.has_value()) {
         s.hll_.reset();
+        s.nan_count_ = 0;
         const CompactResult cr = CompactValueWithInfo(*dc.eq);
         if (!cr.truncated && !cr.omitted) {
           auto d = std::make_shared<ColumnStats::ColumnDistribution>();
@@ -6585,6 +7754,12 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
           d->lowest.push_back(vf);
           d->highest.push_back(vf);
           s.dist_ = std::move(d);
+          s.min_max_ = ColumnMinMax{.min_value = cr.value,
+                                    .max_value = cr.value,
+                                    .min_exact = false,
+                                    .max_exact = false,
+                                    .min_truncated = false,
+                                    .max_truncated = false};
           s.dist_scale_ = 1.0;
         } else {
           s.non_null_count_ = new_nn;
@@ -6675,25 +7850,40 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
         }
         s.non_null_count_ = new_nn;
         s.null_count_ = 0;
+        if (dc.lower.has_value() || dc.upper.has_value() ||
+            dc.in_list.has_value()) {
+          s.nan_count_ = 0;
+        } else {
+          s.nan_count_ = std::min(s.nan_count_, new_nn);
+        }
         s.distinct_count_ = std::clamp<size_t>(est_ndv, 1, new_nn);
       } else {
         const double nn_mult = std::min(1.0, Dbl(new_nn) / orig_nn_d);
         s *= nn_mult;
         s.non_null_count_ = new_nn;
         s.null_count_ = 0;
+        s.nan_count_ = std::min(s.nan_count_, new_nn);
         s.distinct_count_ = std::min(s.distinct_count_, s.non_null_count_);
       }
       s.base_domain_ndv_ = orig_base_ndv;
     }
-    // Subsetting never increases L_2 or L_inf; preserve exact upper bounds
+    // Subsetting never increases L_p norms; preserve exact upper bounds
     // directly without clamping to an estimated non_null_count_ (which may
     // already underestimate the true subset after a prior Filter/Scale).
     if (orig_exact) {
       s.norms_exact_upper_ = true;
+      s.linf_exact_upper_ = true;
+      s.degree_l1_norm_ = orig_l1;
       s.degree_l2_norm_ = orig_l2;
+      s.degree_l4_norm_ = orig_l4;
+      s.degree_linf_norm_ = orig_linf;
+      s.degree_l2_est_ = std::min(s.degree_l2_est_, orig_l2);
+    } else if (orig_linf_exact) {
+      s.linf_exact_upper_ = true;
       s.degree_linf_norm_ = orig_linf;
     }
     s.is_non_decreasing_ = false;
+    s.synopsis_flags_ = 0;
   }
   if (contradiction || result.row_count_ == 0 || row_sample_ == nullptr ||
       predicate == nullptr ||
@@ -6721,12 +7911,16 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
     if (eval_ok && kept.size() >= 32) {
       result.row_sample_ = std::make_shared<RowSampleData>(RowSampleData{
           .rows = std::move(kept),
-          .truncated_col_mask = row_sample_->truncated_col_mask,
+          .elided_col_mask = row_sample_->elided_col_mask,
+          .cell_trunc_mask = {},
       });
     } else {
       result.row_sample_.reset();
     }
   }
+  result.extended_stats_.reset();
+  result.physical_stats_.reset();
+  result.index_stats_.reset();
   result.layout_generation_ = 0;
   return result;
 }
@@ -6737,10 +7931,14 @@ TableStatistics TableStatistics::ScaleToRows(size_t rows) const {
   result.row_count_ = rows;
   for (ColumnStats& stats : result.MutableColumns()) {
     stats *= mult;
+    stats.synopsis_flags_ = 0;
   }
   if (rows == 0) {
     result.row_sample_.reset();
   }
+  result.extended_stats_.reset();
+  result.physical_stats_.reset();
+  result.index_stats_.reset();
   result.layout_generation_ = 0;
   return result;
 }
@@ -6750,17 +7948,31 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows,
   TableStatistics result(Schema("", {}));
   result.row_count_ = rows;
   result.is_measured_ = is_measured_;
+  result.is_sampled_ = is_sampled_;
+  result.sample_rate_ = sample_rate_;
   const double mult = row_count_ == 0 ? 0 : Dbl(rows) / Dbl(row_count_);
   result.stats_->reserve(stats_->size());
   for (const ColumnStats& s : *stats_) {
     ColumnStats scaled(s.type_);
     scaled.is_measured_ = s.is_measured_;
+    scaled.is_unsigned_ = s.is_unsigned_;
+    scaled.is_json_ = s.is_json_;
+    scaled.is_bool_ = s.is_bool_;
     scaled.non_null_count_ = ScaleCount(s.non_null_count_, mult);
     scaled.null_count_ = ScaleCount(s.null_count_, mult);
+    scaled.nan_count_ =
+        std::min(scaled.non_null_count_, ScaleCount(s.nan_count_, mult));
     scaled.distinct_count_ = ScaleDistinctYao(
         s.distinct_count_, s.non_null_count_, scaled.non_null_count_, mult);
     scaled.base_domain_ndv_ = s.base_domain_ndv_;
     scaled.has_truncated_values_ = s.has_truncated_values_;
+    if (scaled.non_null_count_ > scaled.nan_count_ && s.min_max_.has_value()) {
+      scaled.min_max_ = s.min_max_;
+      if (!is_subset || mult != 1.0) {
+        scaled.min_max_->min_exact = false;
+        scaled.min_max_->max_exact = false;
+      }
+    }
     if (rows > 0 && mult > 0.0 && std::isfinite(mult) && s.dist_ != nullptr) {
       scaled.dist_ = s.dist_;
       const double next_scale = s.dist_scale_ * mult;
@@ -6774,20 +7986,30 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows,
     scaled.correlation_ = s.correlation_;
     scaled.avg_width_bytes_ = s.avg_width_bytes_;
     scaled.collation_ = s.collation_;
-    scaled.norms_exact_upper_ =
-        is_subset && rows <= row_count_ && s.norms_exact_upper_;
+    const bool keep_subset_ub = is_subset && rows <= row_count_;
+    scaled.norms_exact_upper_ = keep_subset_ub && s.norms_exact_upper_;
+    scaled.linf_exact_upper_ = keep_subset_ub && s.linf_exact_upper_;
     if (scaled.norms_exact_upper_) {
       // Preserve exact base-table upper bounds; do not clamp down to the
       // estimated subset cardinality in case `rows` underestimates the subset.
+      scaled.degree_l1_norm_ = s.DegreeL1Norm();
       scaled.degree_l2_norm_ = s.DegreeL2Norm();
+      scaled.degree_l4_norm_ = s.DegreeL4Norm();
       scaled.degree_linf_norm_ = s.DegreeLinfNorm();
+      scaled.degree_l2_est_ =
+          std::min(s.DegreeL2Est() * mult, scaled.degree_l2_norm_);
     } else {
+      scaled.degree_l1_norm_ = RoundUpU64ToDouble(U64(scaled.non_null_count_));
       ApplyScaledNorms(s.DegreeL2Norm(), s.DegreeLinfNorm(),
                        scaled.non_null_count_, mult, &scaled.degree_l2_norm_,
                        &scaled.degree_linf_norm_);
       if (mult < 1.0) {
         scaled.degree_l2_norm_ = 0.0;
       }
+      if (scaled.linf_exact_upper_) {
+        scaled.degree_linf_norm_ = s.DegreeLinfNorm();
+      }
+      scaled.degree_l2_est_ = s.DegreeL2Est() * mult;
     }
     result.stats_->push_back(std::move(scaled));
   }
@@ -6803,8 +8025,16 @@ void TableStatistics::Concat(const TableStatistics& rhs) {
   }
   auto& cols = MutableColumns();
   cols.insert(cols.end(), rhs.stats_->begin(), rhs.stats_->end());
+  for (ColumnStats& c : cols) {
+    c.synopsis_flags_ = 0;
+  }
   row_sample_.reset();
   functional_deps_.reset();
+  extended_stats_.reset();
+  physical_stats_.reset();
+  index_stats_.reset();
+  is_sampled_ = false;
+  sample_rate_ = is_measured_ ? 1.0 : 0.0;
   layout_generation_ = 0;
 }
 
@@ -6813,6 +8043,31 @@ void TableStatistics::ClearLayoutProofs() {
   for (ColumnStats& col : MutableColumns()) {
     col.ClearLayoutProofs();
   }
+  if (extended_stats_ != nullptr && !extended_stats_->empty()) {
+    bool needs_copy = false;
+    for (const ExtendedStatEntry& e : *extended_stats_) {
+      if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+        if (std::ranges::any_of(lp->buckets, [](const ConditionalLpBucket& b) {
+              return b.exact_flags != 0;
+            })) {
+          needs_copy = true;
+          break;
+        }
+      }
+    }
+    if (needs_copy) {
+      auto copy =
+          std::make_shared<std::vector<ExtendedStatEntry>>(*extended_stats_);
+      for (ExtendedStatEntry& e : *copy) {
+        if (auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+          for (ConditionalLpBucket& b : lp->buckets) {
+            b.exact_flags = 0;
+          }
+        }
+      }
+      extended_stats_ = std::move(copy);
+    }
+  }
 }
 
 void TableStatistics::Assign(
@@ -6820,11 +8075,17 @@ void TableStatistics::Assign(
     std::optional<bool> is_measured,
     std::shared_ptr<const RowSampleData> row_sample,
     std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
-        functional_deps) {
+        functional_deps,
+    std::shared_ptr<const std::vector<ExtendedStatEntry>> extended_stats) {
   row_count_ = rows;
   is_measured_ = is_measured.has_value()
                      ? *is_measured
                      : std::ranges::any_of(columns, &ColumnStats::IsMeasured);
+  if (layout_generation == 0) {
+    for (ColumnStats& col : columns) {
+      col.synopsis_flags_ = 0;
+    }
+  }
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(columns));
   row_sample_ = (row_sample != nullptr && !row_sample->Empty())
                     ? std::move(row_sample)
@@ -6832,6 +8093,13 @@ void TableStatistics::Assign(
   functional_deps_ = (functional_deps != nullptr && !functional_deps->empty())
                          ? std::move(functional_deps)
                          : nullptr;
+  extended_stats_ = (extended_stats != nullptr && !extended_stats->empty())
+                        ? std::move(extended_stats)
+                        : nullptr;
+  physical_stats_.reset();
+  index_stats_.reset();
+  is_sampled_ = false;
+  sample_rate_ = is_measured_ ? 1.0 : 0.0;
   layout_generation_ = layout_generation;
 }
 
@@ -6840,20 +8108,25 @@ TableStatistics TableStatistics::operator*(size_t multiplier) const {
   result.row_count_ = ScaleCount(result.row_count_, Dbl(multiplier));
   for (ColumnStats& stats : result.MutableColumns()) {
     stats.Duplicate(multiplier);
+    stats.synopsis_flags_ = 0;
   }
   if (multiplier == 0) {
     result.row_sample_.reset();
   }
+  result.extended_stats_.reset();
+  result.physical_stats_.reset();
+  result.index_stats_.reset();
   result.layout_generation_ = 0;
   return result;
 }
 
 bool TableStatistics::operator==(const TableStatistics& other) const {
-  if (is_measured_ != other.is_measured_ || row_count_ != other.row_count_ ||
+  if (is_measured_ != other.is_measured_ || is_sampled_ != other.is_sampled_ ||
+      sample_rate_ != other.sample_rate_ || row_count_ != other.row_count_ ||
       layout_generation_ != other.layout_generation_ ||
       analyzed_at_ms_ != other.analyzed_at_ms_ ||
       modification_count_ != other.modification_count_ ||
-      *stats_ != *other.stats_) {
+      physical_stats_ != other.physical_stats_ || *stats_ != *other.stats_) {
     return false;
   }
   const bool l_smp_empty = row_sample_ == nullptr || row_sample_->Empty();
@@ -6864,16 +8137,14 @@ bool TableStatistics::operator==(const TableStatistics& other) const {
        !(*row_sample_ == *other.row_sample_))) {
     return false;
   }
-  const bool l_fd_empty =
-      functional_deps_ == nullptr || functional_deps_->empty();
-  const bool r_fd_empty =
-      other.functional_deps_ == nullptr || other.functional_deps_->empty();
-  if (l_fd_empty != r_fd_empty ||
-      (!l_fd_empty && functional_deps_ != other.functional_deps_ &&
-       *functional_deps_ != *other.functional_deps_)) {
-    return false;
-  }
-  return true;
+  const auto vec_ptr_eq = [](const auto& l, const auto& r) {
+    const bool le = l == nullptr || l->empty();
+    const bool re = r == nullptr || r->empty();
+    return le == re && (le || l == r || *l == *r);
+  };
+  return vec_ptr_eq(functional_deps_, other.functional_deps_) &&
+         vec_ptr_eq(index_stats_, other.index_stats_) &&
+         vec_ptr_eq(extended_stats_, other.extended_stats_);
 }
 
 size_t TableStatistics::EstimatedMemoryBytes() const noexcept {
@@ -6886,7 +8157,8 @@ size_t TableStatistics::EstimatedMemoryBytes() const noexcept {
   }
   if (row_sample_ != nullptr) {
     total = SatAddSize(total, sizeof(*row_sample_) +
-                                  row_sample_->truncated_col_mask.capacity() +
+                                  row_sample_->elided_col_mask.capacity() +
+                                  row_sample_->cell_trunc_mask.capacity() +
                                   (row_sample_->rows.capacity() * sizeof(Row)));
     for (const Row& r : row_sample_->rows) {
       total = SatAddSize(total, EstimateSampleRowMemoryBytes(r));
@@ -6901,129 +8173,597 @@ size_t TableStatistics::EstimatedMemoryBytes() const noexcept {
           SatAddSize(total, fd.determinant_cols.capacity() * sizeof(size_t));
     }
   }
+  if (index_stats_ != nullptr) {
+    total =
+        SatAddSize(total, sizeof(*index_stats_) +
+                              (index_stats_->capacity() * sizeof(IndexStats)));
+    for (const IndexStats& idx : *index_stats_) {
+      total =
+          SatAddSize(total, idx.index_name.capacity() +
+                                (idx.prefix_ndv.capacity() * sizeof(uint64_t)));
+    }
+  }
+  if (extended_stats_ != nullptr) {
+    total = SatAddSize(total, sizeof(*extended_stats_));
+    for (const ExtendedStatEntry& e : *extended_stats_) {
+      total = SatAddSize(total, e.EstimatedMemoryBytes());
+    }
+  }
   return total;
 }
 
 Encoder& operator<<(Encoder& encoder, const ValueFrequency& f) {
-  return encoder << f.value << U64(f.count)
-                 << static_cast<uint8_t>(f.truncated ? 1U : 0U);
+  if (!ValidateValueFrequencyV9(f)) {
+    encoder.SetFormatError("ValueFrequencyV9 invalid entry");
+    return encoder;
+  }
+  uint8_t vf_flags = 0;
+  if (f.truncated) vf_flags |= 0x01U;
+  if (f.has_full_hash) vf_flags |= 0x02U;
+  encoder << f.value << U64(f.count) << vf_flags;
+  if (f.has_full_hash) {
+    encoder << f.full_len << f.full_hash;
+  }
+  return encoder;
 }
 
 Decoder& operator>>(Decoder& decoder, ValueFrequency& f) {
+  ValueFrequency out;
   uint64_t count = 0;
-  uint8_t trunc = 0;
-  decoder >> f.value >> count >> trunc;
-  if (decoder.Failed() || trunc > 1U) {
+  uint8_t vf_flags = 0;
+  decoder >> out.value >> count >> vf_flags;
+  if (decoder.Failed() || count == 0 || (vf_flags & ~uint8_t{0x03U}) != 0) {
     decoder.Fail();
     return decoder;
   }
-  f.count = static_cast<size_t>(count);
-  f.truncated = (trunc == 1U);
+  out.count = static_cast<size_t>(count);
+  out.truncated = (vf_flags & 0x01U) != 0;
+  out.has_full_hash = (vf_flags & 0x02U) != 0;
+  if (out.has_full_hash) {
+    decoder >> out.full_len >> out.full_hash;
+    if (decoder.Failed()) {
+      decoder.Fail();
+      return decoder;
+    }
+  }
+  if (!ValidateValueFrequencyV9(out)) {
+    decoder.Fail();
+    return decoder;
+  }
+  f = std::move(out);
   return decoder;
 }
 
 Encoder& operator<<(Encoder& encoder, const HistogramBucket& b) {
-  const uint64_t rep = std::min(U64(b.repeat_count), U64(b.count));
+  uint8_t bflags = 0;
+  if (b.lower_inclusive) bflags |= 0x01U;
+  if (b.upper_inclusive) bflags |= 0x02U;
+  if (b.lower_truncated) bflags |= 0x04U;
+  if (b.upper_truncated) bflags |= 0x08U;
   return encoder << b.lower << b.upper << U64(b.count) << U64(b.distinct)
-                 << rep;
+                 << U64(b.lower_repeat) << U64(b.repeat_count) << bflags;
 }
 
 Decoder& operator>>(Decoder& decoder, HistogramBucket& b) {
-  uint64_t count = 0, distinct = 0, repeat_count = 0;
-  decoder >> b.lower >> b.upper >> count >> distinct >> repeat_count;
-  if (decoder.Failed() || repeat_count > count) {
+  uint64_t count = 0, distinct = 0, lower_repeat = 0, upper_repeat = 0;
+  uint8_t bflags = 0;
+  decoder >> b.lower >> b.upper >> count >> distinct >> lower_repeat >>
+      upper_repeat >> bflags;
+  if (decoder.Failed() || count == 0 || distinct == 0 || distinct > count ||
+      lower_repeat > count || upper_repeat > count ||
+      (bflags & ~uint8_t{0x0FU}) != 0) {
     decoder.Fail();
     return decoder;
   }
   b.count = static_cast<size_t>(count);
   b.distinct = static_cast<size_t>(distinct);
-  b.repeat_count = static_cast<size_t>(repeat_count);
+  b.lower_repeat = static_cast<size_t>(lower_repeat);
+  b.repeat_count = static_cast<size_t>(upper_repeat);
+  b.lower_inclusive = (bflags & 0x01U) != 0;
+  b.upper_inclusive = (bflags & 0x02U) != 0;
+  b.lower_truncated = (bflags & 0x04U) != 0;
+  b.upper_truncated = (bflags & 0x08U) != 0;
   return decoder;
 }
+
+namespace {
+
+bool EncodeBigramDfV9(Encoder& encoder, const BigramDfStats& bd, uint64_t nn) {
+  if (bd.doc_count > nn || bd.top.size() > kMaxBigramTopCount ||
+      (bd.cms_rows != 0 && bd.cms_rows != 4)) {
+    return false;
+  }
+  if (bd.cms_rows == 0) {
+    if (bd.cms_width_log2 != 0 || !bd.cms_counters.empty()) {
+      return false;
+    }
+  } else {
+    if (bd.cms_width_log2 < 8 || bd.cms_width_log2 > 11) {
+      return false;
+    }
+    const size_t expected =
+        static_cast<size_t>(bd.cms_rows) * (size_t{1} << bd.cms_width_log2);
+    if (bd.cms_counters.size() != expected) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < bd.top.size(); ++i) {
+    const auto& e = bd.top[i];
+    if (e.gram.empty() || e.gram.size() > kMaxBigramBytes || e.df == 0 ||
+        e.df > bd.doc_count || (i > 0 && e.gram <= bd.top[i - 1].gram)) {
+      return false;
+    }
+  }
+  encoder << bd.doc_count << bd.distinct_grams << bd.total_gram_docs
+          << static_cast<slot_t>(bd.top.size());
+  for (const auto& e : bd.top) {
+    encoder << static_cast<uint8_t>(e.gram.size());
+    for (const char ch : e.gram) {
+      encoder << static_cast<uint8_t>(static_cast<unsigned char>(ch));
+    }
+    encoder << e.df;
+  }
+  encoder << bd.cms_rows << bd.cms_width_log2;
+  for (const uint16_t c : bd.cms_counters) {
+    encoder << static_cast<slot_t>(c);
+  }
+  return true;
+}
+
+bool DecodeBigramDfV9(Decoder& decoder, uint64_t nn, BigramDfStats* out) {
+  BigramDfStats bd;
+  slot_t top_count = 0;
+  decoder >> bd.doc_count >> bd.distinct_grams >> bd.total_gram_docs >>
+      top_count;
+  if (decoder.Failed() || bd.doc_count > nn || top_count > kMaxBigramTopCount) {
+    return false;
+  }
+  bd.top.reserve(top_count);
+  for (slot_t i = 0; i < top_count; ++i) {
+    uint8_t glen = 0;
+    decoder >> glen;
+    if (decoder.Failed() || glen == 0 || glen > kMaxBigramBytes) {
+      return false;
+    }
+    BigramDfEntry e;
+    e.gram.resize(glen);
+    for (uint8_t j = 0; j < glen; ++j) {
+      uint8_t byte = 0;
+      decoder >> byte;
+      e.gram[j] = static_cast<char>(byte);
+    }
+    decoder >> e.df;
+    if (decoder.Failed() || e.df == 0 || e.df > bd.doc_count ||
+        (!bd.top.empty() && e.gram <= bd.top.back().gram)) {
+      return false;
+    }
+    bd.top.push_back(std::move(e));
+  }
+  decoder >> bd.cms_rows >> bd.cms_width_log2;
+  if (decoder.Failed() || (bd.cms_rows != 0 && bd.cms_rows != 4)) {
+    return false;
+  }
+  if (bd.cms_rows == 0) {
+    if (bd.cms_width_log2 != 0) {
+      return false;
+    }
+  } else {
+    if (bd.cms_width_log2 < 8 || bd.cms_width_log2 > 11) {
+      return false;
+    }
+    const size_t total =
+        static_cast<size_t>(bd.cms_rows) * (size_t{1} << bd.cms_width_log2);
+    bd.cms_counters.resize(total);
+    for (size_t i = 0; i < total; ++i) {
+      slot_t c = 0;
+      decoder >> c;
+      if (decoder.Failed()) {
+        return false;
+      }
+      bd.cms_counters[i] = c;
+    }
+  }
+  *out = std::move(bd);
+  return true;
+}
+
+bool EncodeCompositeStatsV9(Encoder& encoder, const CompositeColumnStats& cs,
+                            ValueType type, bool is_json, uint64_t nn) {
+  if (const auto* arr = std::get_if<ArrayColumnStats>(&cs.data)) {
+    if (type != ValueType::kArray || arr->empty_count > nn ||
+        arr->max_len < arr->min_len || !std::isfinite(arr->avg_len) ||
+        arr->avg_len < 0.0 || !std::isfinite(arr->elem_null_frac) ||
+        arr->elem_null_frac < 0.0 || arr->elem_null_frac > 1.0 ||
+        arr->elem_mcv.size() > kMaxCompositeArrayMcv) {
+      return false;
+    }
+    for (const ValueFrequency& f : arr->elem_mcv) {
+      if (!IsValidScalarElemValue(f.value) || !ValidateValueFrequencyV9(f)) {
+        return false;
+      }
+    }
+    encoder << uint8_t{1} << arr->empty_count << arr->min_len << arr->max_len
+            << arr->avg_len << arr->elem_null_frac << arr->elem_ndv
+            << static_cast<slot_t>(arr->elem_mcv.size());
+    for (const ValueFrequency& f : arr->elem_mcv) {
+      encoder << f;
+    }
+    return true;
+  }
+  if (const auto* st = std::get_if<StructColumnStats>(&cs.data)) {
+    if (type != ValueType::kStruct || st->fields.empty() ||
+        st->fields.size() > kMaxCompositeStructFields) {
+      return false;
+    }
+    for (size_t i = 0; i < st->fields.size(); ++i) {
+      const auto& f = st->fields[i];
+      if (f.null_count > nn || f.ndv > nn - f.null_count ||
+          (i > 0 && f.field_idx <= st->fields[i - 1].field_idx)) {
+        return false;
+      }
+    }
+    encoder << uint8_t{2} << static_cast<slot_t>(st->fields.size());
+    for (const auto& f : st->fields) {
+      encoder << static_cast<slot_t>(f.field_idx) << f.null_count << f.ndv;
+    }
+    return true;
+  }
+  if (const auto* js = std::get_if<JsonColumnStats>(&cs.data)) {
+    if (type != ValueType::kVarChar || !is_json ||
+        js->keys.size() > kMaxCompositeJsonKeys) {
+      return false;
+    }
+    uint64_t acc = 0;
+    for (const uint64_t tc : js->type_counts) {
+      if (tc > nn - acc) {
+        return false;
+      }
+      acc += tc;
+    }
+    for (size_t i = 0; i < js->keys.size(); ++i) {
+      const auto& k = js->keys[i];
+      if (k.key.size() > kMaxCompositeJsonKeyBytes || k.present_count == 0 ||
+          k.present_count > js->type_counts[5] || k.ndv > k.present_count ||
+          (i > 0 && k.key <= js->keys[i - 1].key)) {
+        return false;
+      }
+    }
+    encoder << uint8_t{3};
+    for (const uint64_t tc : js->type_counts) {
+      encoder << tc;
+    }
+    encoder << static_cast<slot_t>(js->keys.size());
+    for (const auto& k : js->keys) {
+      encoder << std::string_view(k.key) << k.present_count << k.ndv;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool DecodeCompositeStatsV9(Decoder& decoder, ValueType type, bool is_json,
+                            uint64_t nn, CompositeColumnStats* out) {
+  uint8_t kind = 0;
+  decoder >> kind;
+  if (decoder.Failed()) {
+    return false;
+  }
+  if (kind == 1) {
+    if (type != ValueType::kArray) {
+      return false;
+    }
+    ArrayColumnStats arr;
+    slot_t mcv_len = 0;
+    decoder >> arr.empty_count >> arr.min_len >> arr.max_len >> arr.avg_len >>
+        arr.elem_null_frac >> arr.elem_ndv >> mcv_len;
+    if (decoder.Failed() || arr.empty_count > nn || arr.max_len < arr.min_len ||
+        !std::isfinite(arr.avg_len) || arr.avg_len < 0.0 ||
+        !std::isfinite(arr.elem_null_frac) || arr.elem_null_frac < 0.0 ||
+        arr.elem_null_frac > 1.0 || mcv_len > kMaxCompositeArrayMcv) {
+      return false;
+    }
+    arr.elem_mcv.reserve(mcv_len);
+    for (slot_t i = 0; i < mcv_len; ++i) {
+      ValueFrequency f;
+      decoder >> f;
+      if (decoder.Failed() || !IsValidScalarElemValue(f.value)) {
+        return false;
+      }
+      arr.elem_mcv.push_back(std::move(f));
+    }
+    out->data = std::move(arr);
+    return true;
+  }
+  if (kind == 2) {
+    if (type != ValueType::kStruct) {
+      return false;
+    }
+    slot_t fcount = 0;
+    decoder >> fcount;
+    if (decoder.Failed() || fcount == 0 || fcount > kMaxCompositeStructFields) {
+      return false;
+    }
+    StructColumnStats st;
+    st.fields.reserve(fcount);
+    for (slot_t i = 0; i < fcount; ++i) {
+      slot_t fidx = 0;
+      StructFieldStat f;
+      decoder >> fidx >> f.null_count >> f.ndv;
+      f.field_idx = fidx;
+      if (decoder.Failed() || f.null_count > nn || f.ndv > nn - f.null_count ||
+          (!st.fields.empty() && f.field_idx <= st.fields.back().field_idx)) {
+        return false;
+      }
+      st.fields.push_back(f);
+    }
+    out->data = std::move(st);
+    return true;
+  }
+  if (kind == 3) {
+    if (type != ValueType::kVarChar || !is_json) {
+      return false;
+    }
+    JsonColumnStats js;
+    uint64_t acc = 0;
+    for (uint64_t& tc : js.type_counts) {
+      decoder >> tc;
+      if (decoder.Failed() || tc > nn - acc) {
+        return false;
+      }
+      acc += tc;
+    }
+    slot_t kcount = 0;
+    decoder >> kcount;
+    if (decoder.Failed() || kcount > kMaxCompositeJsonKeys) {
+      return false;
+    }
+    js.keys.reserve(kcount);
+    for (slot_t i = 0; i < kcount; ++i) {
+      JsonKeyStat k;
+      decoder >> k.key >> k.present_count >> k.ndv;
+      if (decoder.Failed() || k.key.size() > kMaxCompositeJsonKeyBytes ||
+          k.present_count == 0 || k.present_count > js.type_counts[5] ||
+          k.ndv > k.present_count ||
+          (!js.keys.empty() && k.key <= js.keys.back().key)) {
+        return false;
+      }
+      js.keys.push_back(std::move(k));
+    }
+    out->data = std::move(js);
+    return true;
+  }
+  return false;
+}
+
+bool ValidateColumnNormsV9(uint64_t nn, double l1, double l2, double l4,
+                           double linf, double l2_est, bool norms_exact,
+                           bool linf_exact) noexcept {
+  for (const double v : {l1, l2, l4, linf, l2_est}) {
+    if (!std::isfinite(v) || v < 0.0) {
+      return false;
+    }
+  }
+  if (norms_exact) {
+    if (!linf_exact || l1 < static_cast<double>(nn) ||
+        !LeWithinNormTol(linf, l4) || !LeWithinNormTol(l4, l2) ||
+        !LeWithinNormTol(l2, l1) || !LeWithinNormTol(l2_est, l2)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 Encoder& operator<<(Encoder& encoder, const ColumnStats& stats) {
   const auto& hist = stats.Histogram();
   const auto& lowest = stats.LowestValues();
   const auto& highest = stats.HighestValues();
   const auto& mcv = stats.MostCommonValues();
-  if (hist.size() > kHistogramBucketCount ||
+  if (hist.size() > kMaxHistogramBucketCount ||
       lowest.size() > kBoundaryValueCount ||
       highest.size() > kBoundaryValueCount ||
-      mcv.size() > kMostCommonValueCount) {
-    encoder.SetFormatError("TLSTCOL8 distribution exceeds maximum cardinality");
+      mcv.size() > kMaxMostCommonValueCount) {
+    encoder.SetFormatError("TLSTCOL9 distribution exceeds maximum cardinality");
     return encoder;
   }
-  if (!std::isfinite(stats.correlation_) || stats.correlation_ < -1.0 ||
-      stats.correlation_ > 1.0 || !std::isfinite(stats.degree_l2_norm_) ||
-      stats.degree_l2_norm_ < 0.0 || !std::isfinite(stats.degree_linf_norm_) ||
-      stats.degree_linf_norm_ < 0.0 || !std::isfinite(stats.avg_width_bytes_) ||
-      stats.avg_width_bytes_ < 0.0 ||
+  const uint64_t nn = U64(stats.non_null_count_);
+  const uint64_t nulls = U64(stats.null_count_);
+  const uint64_t nans = U64(stats.nan_count_);
+  const bool valid_syn = (stats.synopsis_flags_ & ~kSynopsisValidMask) == 0 &&
+                         ((stats.synopsis_flags_ & kSynopsisHas) != 0 ||
+                          stats.synopsis_flags_ == 0);
+  if (nn > std::numeric_limits<uint64_t>::max() - nulls ||
+      (stats.type_ != ValueType::kDouble && nans != 0) || nans > nn ||
+      (stats.is_unsigned_ && stats.type_ != ValueType::kInt64) ||
+      (stats.is_json_ && stats.type_ != ValueType::kVarChar) ||
+      (stats.is_bool_ &&
+       (stats.type_ != ValueType::kInt64 || stats.is_unsigned_)) ||
       stats.collation_ > static_cast<uint8_t>(Collation::kCaseInsensitive) ||
-      (stats.type_ != ValueType::kVarChar && stats.collation_ != 0)) {
-    encoder.SetFormatError("TLSTCOL8 scalar field out of range");
+      ((stats.type_ != ValueType::kVarChar || stats.is_json_) &&
+       stats.collation_ != 0) ||
+      !valid_syn || !std::isfinite(stats.correlation_) ||
+      stats.correlation_ < -1.0 || stats.correlation_ > 1.0 ||
+      !std::isfinite(stats.avg_width_bytes_) || stats.avg_width_bytes_ < 0.0 ||
+      !ValidateColumnNormsV9(nn, stats.degree_l1_norm_, stats.degree_l2_norm_,
+                             stats.degree_l4_norm_, stats.degree_linf_norm_,
+                             stats.degree_l2_est_, stats.norms_exact_upper_,
+                             stats.linf_exact_upper_)) {
+    encoder.SetFormatError("TLSTCOL9 scalar or flag field out of range");
     return encoder;
+  }
+  const StatsColumnSpec spec = stats.ColumnSpec();
+  const Collation col_coll = CollationOf(stats.collation_);
+  const bool has_minmax = stats.min_max_.has_value() && nn > 0 && nn > nans;
+  if (has_minmax) {
+    const ColumnMinMax& mm = *stats.min_max_;
+    if ((mm.min_exact && mm.min_truncated) ||
+        (mm.max_exact && mm.max_truncated) ||
+        !IsValidStatsValueV9(mm.min_value, spec, /*allow_nan=*/false) ||
+        !IsValidStatsValueV9(mm.max_value, spec, /*allow_nan=*/false) ||
+        CompareUnderCollation(mm.min_value, mm.max_value, col_coll) > 0) {
+      encoder.SetFormatError("TLSTCOL9 invalid min/max bounds");
+      return encoder;
+    }
   }
   std::string vec_blob;
   EncodeVectorStatsBlob(stats.vector_stats_, &vec_blob);
   if (vec_blob.size() > kMaxVectorStatsBlobBytes) {
-    encoder.SetFormatError("TLSTCOL8 vector stats blob exceeds limit");
+    encoder.SetFormatError("TLSTCOL9 vector stats blob exceeds limit");
     return encoder;
   }
   const bool has_vec = !vec_blob.empty();
   const bool has_hll = stats.hll_ != nullptr && !stats.hll_->Empty();
-  uint8_t flags = 0;
-  if (stats.is_measured_) flags |= 0x01U;
-  if (stats.norms_exact_upper_) flags |= 0x02U;
-  if (stats.is_non_decreasing_) flags |= 0x04U;
-  if (stats.has_truncated_values_) flags |= 0x08U;
-  if (has_vec) flags |= 0x10U;
-  if (has_hll) flags |= 0x20U;
+  const bool has_bigram = stats.bigram_df_ != nullptr;
+  if (has_bigram && stats.type_ != ValueType::kVarChar) {
+    encoder.SetFormatError("TLSTCOL9 bigram_df requires kVarChar");
+    return encoder;
+  }
+  bool has_comp = stats.composite_stats_ != nullptr;
+  if (has_comp) {
+    if (const auto* st =
+            std::get_if<StructColumnStats>(&stats.composite_stats_->data);
+        st != nullptr && st->fields.empty()) {
+      has_comp = false;  // Empty STRUCT<> omits has_composite_stats.
+    }
+  }
+  if (has_comp && stats.type_ != ValueType::kArray &&
+      stats.type_ != ValueType::kStruct && !stats.is_json_) {
+    encoder.SetFormatError("TLSTCOL9 composite_stats type mismatch");
+    return encoder;
+  }
 
   const double ds = (std::isfinite(stats.dist_scale_) && stats.dist_scale_ >= 0)
                         ? stats.dist_scale_
                         : 0.0;
   const bool need_scale = (ds != 1.0);
-  const uint64_t distinct = std::min<uint64_t>(U64(stats.distinct_count_),
-                                               U64(stats.non_null_count_));
-  encoder << kStatsColMagicV8 << stats.type_ << flags << stats.collation_
-          << U64(stats.non_null_count_) << U64(stats.null_count_) << distinct
-          << U64(stats.base_domain_ndv_);
-
-  encoder << static_cast<uint32_t>(hist.size());
+  std::vector<HistogramBucket> enc_hist;
+  enc_hist.reserve(hist.size());
   for (const HistogramBucket& b : hist) {
-    if (!need_scale) {
-      encoder << b;
-    } else {
-      HistogramBucket sb = b;
+    HistogramBucket sb = b;
+    if (need_scale) {
       sb.count = ScaleCount(b.count, ds);
+      if (sb.count == 0) {
+        continue;
+      }
+      sb.distinct = std::clamp<size_t>(
+          ScaleDistinctYao(b.distinct, b.count, sb.count, ds), 1, sb.count);
+      sb.lower_repeat = std::min(sb.count, ScaleCount(b.lower_repeat, ds));
       sb.repeat_count = std::min(sb.count, ScaleCount(b.repeat_count, ds));
-      sb.distinct = ScaleDistinctYao(b.distinct, b.count, sb.count, ds);
-      encoder << sb;
-    }
-  }
-  auto write_freqs = [&](const std::vector<ValueFrequency>& list) {
-    encoder << static_cast<uint32_t>(list.size());
-    for (const ValueFrequency& f : list) {
-      if (!need_scale) {
-        encoder << f;
-      } else {
-        ValueFrequency sf = f;
-        sf.count = ScaleCount(f.count, ds);
-        encoder << sf;
+      const bool eq_b =
+          CompareUnderCollation(sb.lower, sb.upper, col_coll) == 0;
+      if ((eq_b && !sb.lower_truncated && !sb.upper_truncated) ||
+          (sb.distinct == 1 && eq_b)) {
+        sb.distinct = 1;
+        sb.lower_repeat = sb.count;
+        sb.repeat_count = sb.count;
+      } else if (sb.distinct == 1) {
+        if (sb.count >= 2) {
+          sb.distinct = 2;
+        } else {
+          sb.upper = sb.lower;
+          sb.upper_truncated = sb.lower_truncated;
+          sb.lower_repeat = 1;
+          sb.repeat_count = 1;
+        }
+      }
+      if (sb.distinct > 1 && sb.lower_repeat > sb.count - sb.repeat_count) {
+        sb.lower_repeat = sb.count - sb.repeat_count;
       }
     }
-  };
-  write_freqs(lowest);
-  write_freqs(highest);
-  write_freqs(mcv);
+    const HistogramBucket* prev = enc_hist.empty() ? nullptr : &enc_hist.back();
+    if (!ValidateHistogramBucketV9(sb, spec, col_coll, prev)) {
+      encoder.SetFormatError("TLSTCOL9 invalid histogram bucket");
+      return encoder;
+    }
+    enc_hist.push_back(std::move(sb));
+  }
 
-  encoder << stats.correlation_ << stats.degree_l2_norm_
-          << stats.degree_linf_norm_ << stats.avg_width_bytes_;
+  auto prep_freqs = [&](const std::vector<ValueFrequency>& list,
+                        std::vector<ValueFrequency>* out) -> bool {
+    out->reserve(list.size());
+    for (const ValueFrequency& f : list) {
+      ValueFrequency sf = f;
+      if (need_scale) {
+        sf.count = ScaleCount(f.count, ds);
+      }
+      if (sf.count == 0) {
+        continue;  // Skip in-memory synthetic count==0 sentinels / scaled-0.
+      }
+      if (!IsValidStatsValueV9(sf.value, spec, /*allow_nan=*/false) ||
+          !ValidateValueFrequencyV9(sf)) {
+        return false;
+      }
+      out->push_back(std::move(sf));
+    }
+    return true;
+  };
+  std::vector<ValueFrequency> enc_lo, enc_hi, enc_mcv;
+  if (!prep_freqs(lowest, &enc_lo) || !prep_freqs(highest, &enc_hi) ||
+      !prep_freqs(mcv, &enc_mcv)) {
+    encoder.SetFormatError("TLSTCOL9 invalid frequency entry");
+    return encoder;
+  }
+
+  slot_t flags = 0;
+  if (stats.is_measured_) flags |= 0x0001U;
+  if (stats.norms_exact_upper_) flags |= 0x0002U;
+  if (stats.linf_exact_upper_) flags |= 0x0004U;
+  if (stats.is_non_decreasing_) flags |= 0x0008U;
+  if (stats.has_truncated_values_) flags |= 0x0010U;
+  if (stats.is_unsigned_) flags |= 0x0020U;
+  if (stats.is_json_) flags |= 0x0040U;
+  if (stats.is_bool_) flags |= 0x0080U;
+  if (has_minmax) flags |= 0x0100U;
+  if (has_vec) flags |= 0x0200U;
+  if (has_hll) flags |= 0x0400U;
+  if (has_bigram) flags |= 0x0800U;
+  if (has_comp) flags |= 0x1000U;
+
+  const uint64_t distinct = std::min<uint64_t>(U64(stats.distinct_count_), nn);
+  encoder << kStatsColMagicV9 << stats.type_ << flags << stats.collation_ << nn
+          << nulls << nans << distinct << U64(stats.base_domain_ndv_)
+          << stats.compressed_bytes_ << stats.synopsis_flags_;
+
+  if (has_minmax) {
+    const ColumnMinMax& mm = *stats.min_max_;
+    uint8_t mm_flags = 0;
+    if (mm.min_exact) mm_flags |= 0x01U;
+    if (mm.max_exact) mm_flags |= 0x02U;
+    if (mm.min_truncated) mm_flags |= 0x04U;
+    if (mm.max_truncated) mm_flags |= 0x08U;
+    encoder << mm_flags << mm.min_value << mm.max_value;
+  }
+
+  encoder << static_cast<uint32_t>(enc_hist.size());
+  for (const HistogramBucket& b : enc_hist) {
+    encoder << b;
+  }
+  for (const auto* list : {&enc_lo, &enc_hi, &enc_mcv}) {
+    encoder << static_cast<uint32_t>(list->size());
+    for (const ValueFrequency& f : *list) {
+      encoder << f;
+    }
+  }
+
+  encoder << stats.correlation_ << stats.avg_width_bytes_
+          << stats.degree_l1_norm_ << stats.degree_l2_norm_
+          << stats.degree_l4_norm_ << stats.degree_linf_norm_
+          << stats.degree_l2_est_;
   if (has_vec) {
     WriteBlob32(encoder, vec_blob);
   }
   if (has_hll) {
     stats.hll_->Encode(encoder);
+  }
+  if (has_bigram && !EncodeBigramDfV9(encoder, *stats.bigram_df_, nn)) {
+    encoder.SetFormatError("TLSTCOL9 invalid BigramDfStats");
+    return encoder;
+  }
+  if (has_comp && !EncodeCompositeStatsV9(encoder, *stats.composite_stats_,
+                                          stats.type_, stats.is_json_, nn)) {
+    encoder.SetFormatError("TLSTCOL9 invalid CompositeColumnStats");
+    return encoder;
   }
   return encoder;
 }
@@ -7036,34 +8776,87 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
   };
   uint64_t magic = 0;
   ValueType type = ValueType::kNull;
-  uint8_t flags = 0;
+  slot_t flags = 0;
   uint8_t coll = 0;
-  uint64_t nn = 0, nulls = 0, ndv = 0, base_ndv = 0;
-  decoder >> magic >> type >> flags >> coll >> nn >> nulls >> ndv >> base_ndv;
-  if (decoder.Failed() || magic != kStatsColMagicV8 ||
-      (flags & ~uint8_t{0x3FU}) != 0 ||
-      coll > static_cast<uint8_t>(Collation::kCaseInsensitive) ||
-      (type != ValueType::kVarChar && coll != 0) ||
-      nn > std::numeric_limits<uint64_t>::max() - nulls || ndv > nn) {
+  uint64_t nn = 0, nulls = 0, nans = 0, ndv = 0, base_ndv = 0, comp_bytes = 0;
+  uint8_t syn_flags = 0;
+  decoder >> magic >> type >> flags >> coll >> nn >> nulls >> nans >> ndv >>
+      base_ndv >> comp_bytes >> syn_flags;
+  if (decoder.Failed() || magic != kStatsColMagicV9 ||
+      (flags & ~slot_t{0x1FFFU}) != 0) {
     return fail();
+  }
+  const bool is_measured = (flags & 0x0001U) != 0;
+  const bool norms_exact = (flags & 0x0002U) != 0;
+  const bool linf_exact = (flags & 0x0004U) != 0;
+  const bool is_non_dec = (flags & 0x0008U) != 0;
+  const bool has_trunc = (flags & 0x0010U) != 0;
+  const bool is_unsigned = (flags & 0x0020U) != 0;
+  const bool is_json = (flags & 0x0040U) != 0;
+  const bool is_bool = (flags & 0x0080U) != 0;
+  const bool has_minmax = (flags & 0x0100U) != 0;
+  const bool has_vec = (flags & 0x0200U) != 0;
+  const bool has_hll = (flags & 0x0400U) != 0;
+  const bool has_bigram = (flags & 0x0800U) != 0;
+  const bool has_comp = (flags & 0x1000U) != 0;
+
+  if ((is_unsigned && type != ValueType::kInt64) ||
+      (is_json && type != ValueType::kVarChar) ||
+      (is_bool && (type != ValueType::kInt64 || is_unsigned)) ||
+      (has_bigram && type != ValueType::kVarChar) ||
+      (has_comp && type != ValueType::kArray && type != ValueType::kStruct &&
+       !is_json) ||
+      coll > static_cast<uint8_t>(Collation::kCaseInsensitive) ||
+      ((type != ValueType::kVarChar || is_json) && coll != 0) ||
+      nn > std::numeric_limits<uint64_t>::max() - nulls ||
+      (type != ValueType::kDouble && nans != 0) || nans > nn || ndv > nn ||
+      (has_minmax && (nn == 0 || nn == nans)) ||
+      (syn_flags & ~kSynopsisValidMask) != 0 ||
+      ((syn_flags & kSynopsisHas) == 0 && syn_flags != 0)) {
+    return fail();
+  }
+
+  const StatsColumnSpec spec{.type = type,
+                             .collation = coll,
+                             .is_unsigned = is_unsigned,
+                             .is_json = is_json};
+  const Collation col_coll = CollationOf(coll);
+
+  std::optional<ColumnMinMax> min_max;
+  if (has_minmax) {
+    uint8_t mm_flags = 0;
+    ColumnMinMax mm;
+    decoder >> mm_flags >> mm.min_value >> mm.max_value;
+    if (decoder.Failed() || (mm_flags & ~uint8_t{0x0FU}) != 0) {
+      return fail();
+    }
+    mm.min_exact = (mm_flags & 0x01U) != 0;
+    mm.max_exact = (mm_flags & 0x02U) != 0;
+    mm.min_truncated = (mm_flags & 0x04U) != 0;
+    mm.max_truncated = (mm_flags & 0x08U) != 0;
+    if ((mm.min_exact && mm.min_truncated) ||
+        (mm.max_exact && mm.max_truncated) ||
+        !IsValidStatsValueV9(mm.min_value, spec, /*allow_nan=*/false) ||
+        !IsValidStatsValueV9(mm.max_value, spec, /*allow_nan=*/false) ||
+        CompareUnderCollation(mm.min_value, mm.max_value, col_coll) > 0) {
+      return fail();
+    }
+    min_max = std::move(mm);
   }
 
   uint32_t hist_len = 0;
   decoder >> hist_len;
-  if (decoder.Failed() || hist_len > kHistogramBucketCount) {
+  if (decoder.Failed() || hist_len > kMaxHistogramBucketCount) {
     return fail();
   }
   std::vector<HistogramBucket> hist;
   hist.reserve(hist_len);
-  const Collation col_coll = CollationOf(coll);
   for (uint32_t i = 0; i < hist_len; ++i) {
     HistogramBucket b;
     decoder >> b;
-    if (decoder.Failed() || !IsValidStatsValue(b.lower, type) ||
-        !IsValidStatsValue(b.upper, type) ||
-        CompareUnderCollation(b.lower, b.upper, col_coll) > 0 ||
-        (!hist.empty() &&
-         CompareUnderCollation(hist.back().upper, b.upper, col_coll) > 0)) {
+    const HistogramBucket* prev = hist.empty() ? nullptr : &hist.back();
+    if (decoder.Failed() ||
+        !ValidateHistogramBucketV9(b, spec, col_coll, prev)) {
       return fail();
     }
     hist.push_back(std::move(b));
@@ -7081,7 +8874,8 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
     for (uint32_t i = 0; i < len; ++i) {
       ValueFrequency f;
       decoder >> f;
-      if (decoder.Failed() || !IsValidStatsValue(f.value, type)) {
+      if (decoder.Failed() ||
+          !IsValidStatsValueV9(f.value, spec, /*allow_nan=*/false)) {
         return false;
       }
       out->push_back(std::move(f));
@@ -7091,25 +8885,22 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
   std::vector<ValueFrequency> lowest, highest, mcv;
   if (!read_freqs(kBoundaryValueCount, &lowest) ||
       !read_freqs(kBoundaryValueCount, &highest) ||
-      !read_freqs(kMostCommonValueCount, &mcv)) {
+      !read_freqs(kMaxMostCommonValueCount, &mcv)) {
     return fail();
   }
 
-  double corr = 0.0, l2 = 0.0, linf = 0.0, avg_w = 0.0;
-  decoder >> corr;
-  if (decoder.Failed() || !std::isfinite(corr) || corr < -1.0 || corr > 1.0) {
-    return fail();
-  }
-  if (!DecodeDegreeNormsPair(decoder, l2, linf)) {
-    return fail();
-  }
-  decoder >> avg_w;
-  if (decoder.Failed() || !std::isfinite(avg_w) || avg_w < 0.0) {
+  double corr = 0.0, avg_w = 0.0, l1 = 0.0, l2 = 0.0, l4 = 0.0, linf = 0.0,
+         l2_est = 0.0;
+  decoder >> corr >> avg_w >> l1 >> l2 >> l4 >> linf >> l2_est;
+  if (decoder.Failed() || !std::isfinite(corr) || corr < -1.0 || corr > 1.0 ||
+      !std::isfinite(avg_w) || avg_w < 0.0 ||
+      !ValidateColumnNormsV9(nn, l1, l2, l4, linf, l2_est, norms_exact,
+                             linf_exact)) {
     return fail();
   }
 
   std::optional<VectorColumnStatistics> vec_stats;
-  if ((flags & 0x10U) != 0) {
+  if (has_vec) {
     std::string blob;
     if (!ReadBlob32(decoder, kMaxVectorStatsBlobBytes, &blob)) {
       return fail();
@@ -7122,7 +8913,7 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
   }
 
   std::shared_ptr<const HllSketch> hll;
-  if ((flags & 0x20U) != 0) {
+  if (has_hll) {
     auto sketch = std::make_shared<HllSketch>();
     sketch->Decode(decoder);
     if (decoder.Failed() || sketch->Empty()) {
@@ -7131,11 +8922,32 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
     hll = std::move(sketch);
   }
 
+  std::shared_ptr<const BigramDfStats> bigram_df;
+  if (has_bigram) {
+    auto bd = std::make_shared<BigramDfStats>();
+    if (!DecodeBigramDfV9(decoder, nn, bd.get())) {
+      return fail();
+    }
+    bigram_df = std::move(bd);
+  }
+
+  std::shared_ptr<const CompositeColumnStats> comp_stats;
+  if (has_comp) {
+    auto cs = std::make_shared<CompositeColumnStats>();
+    if (!DecodeCompositeStatsV9(decoder, type, is_json, nn, cs.get())) {
+      return fail();
+    }
+    comp_stats = std::move(cs);
+  }
+
   ColumnStats out(type);
   out.non_null_count_ = static_cast<size_t>(nn);
   out.null_count_ = static_cast<size_t>(nulls);
+  out.nan_count_ = static_cast<size_t>(nans);
   out.distinct_count_ = static_cast<size_t>(ndv);
   out.base_domain_ndv_ = static_cast<size_t>(base_ndv);
+  out.compressed_bytes_ = comp_bytes;
+  out.min_max_ = std::move(min_max);
   if (!hist.empty() || !lowest.empty() || !highest.empty() || !mcv.empty()) {
     out.dist_ = std::make_shared<ColumnStats::ColumnDistribution>(
         ColumnStats::ColumnDistribution{
@@ -7147,46 +8959,266 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
   }
   out.dist_scale_ = 1.0;
   out.correlation_ = corr;
-  out.degree_l2_norm_ = l2;
-  out.degree_linf_norm_ = linf;
   out.avg_width_bytes_ = avg_w;
+  out.degree_l1_norm_ = l1;
+  out.degree_l2_norm_ = l2;
+  out.degree_l4_norm_ = l4;
+  out.degree_linf_norm_ = linf;
+  out.degree_l2_est_ = l2_est;
   out.collation_ = coll;
-  out.is_measured_ = (flags & 0x01U) != 0;
-  out.norms_exact_upper_ = (flags & 0x02U) != 0;
-  out.is_non_decreasing_ = (flags & 0x04U) != 0;
-  out.has_truncated_values_ = (flags & 0x08U) != 0;
+  out.synopsis_flags_ = syn_flags;
+  out.is_measured_ = is_measured;
+  out.norms_exact_upper_ = norms_exact;
+  out.linf_exact_upper_ = linf_exact;
+  out.is_non_decreasing_ = is_non_dec;
+  out.has_truncated_values_ = has_trunc;
+  out.is_unsigned_ = is_unsigned;
+  out.is_json_ = is_json;
+  out.is_bool_ = is_bool;
   out.vector_stats_ = std::move(vec_stats);
   out.hll_ = std::move(hll);
+  out.bigram_df_ = std::move(bigram_df);
+  out.composite_stats_ = std::move(comp_stats);
   stats = std::move(out);
   return decoder;
 }
 
-StatusOr<std::string> EncodeFunctionalDepsV8(
+StatusOr<std::string> EncodeStatsMetaV9(const StatisticsMetaV9& meta) {
+  const bool rate_ok =
+      std::isfinite(meta.sample_rate) &&
+      (!meta.is_measured ? (!meta.is_sampled && meta.sample_rate == 0.0)
+                         : (meta.is_sampled ? (meta.sample_rate > 0.0 &&
+                                               meta.sample_rate <= 1.0)
+                                            : (meta.sample_rate == 1.0)));
+  if (!rate_ok || meta.column_count > kMaxStatisticsColumns ||
+      (meta.is_sampled && meta.layout_generation != 0) ||
+      meta.sample_rows > kMaxRowSampleRows ||
+      meta.sample_chunks > kMaxRowSampleChunks ||
+      (meta.sample_rows == 0) != (meta.sample_chunks == 0) ||
+      meta.fd_count > kMaxFunctionalDeps ||
+      meta.ext_count > kMaxExtendedStatsEntries ||
+      meta.index_stats.size() > kMaxIndexStatsCount) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TLSTMET9 header field out of range");
+  }
+  if (meta.physical.has_value() &&
+      meta.physical->cold_page_count > meta.physical->heap_page_count) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TLSTMET9 cold_page_count exceeds heap_page_count");
+  }
+  for (size_t i = 0; i < meta.index_stats.size(); ++i) {
+    const IndexStats& idx = meta.index_stats[i];
+    const auto kind_u = static_cast<uint8_t>(idx.kind);
+    const bool pid_ok =
+        idx.kind == IndexStatKind::kHnsw
+            ? (idx.root_pid == 0)
+            : (idx.root_pid != 0 &&
+               idx.root_pid != std::numeric_limits<uint64_t>::max());
+    if (idx.index_name.empty() || idx.index_name.size() > 256 ||
+        (i > 0 && idx.index_name <= meta.index_stats[i - 1].index_name) ||
+        kind_u > 2 || !pid_ok || idx.live_entries > idx.entry_count ||
+        idx.tombstone_count > idx.entry_count ||
+        idx.prefix_ndv.size() > kMaxIndexPrefixLen ||
+        (idx.kind != IndexStatKind::kLsm && !idx.prefix_ndv.empty())) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TLSTMET9 invalid IndexStats entry");
+    }
+    for (size_t k = 0; k < idx.prefix_ndv.size(); ++k) {
+      if (idx.prefix_ndv[k] > meta.row_count ||
+          (k > 0 && idx.prefix_ndv[k] < idx.prefix_ndv[k - 1])) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTMET9 invalid IndexStats prefix_ndv");
+      }
+    }
+  }
+  slot_t flags = 0;
+  if (meta.is_measured) flags |= 0x0001U;
+  if (meta.is_sampled) flags |= 0x0002U;
+  if (meta.physical.has_value()) flags |= 0x0004U;
+  if (!meta.index_stats.empty()) flags |= 0x0008U;
+
+  std::string out;
+  out.reserve(128);
+  Encoder enc(out);
+  enc << kStatsMetaMagicV9 << flags << meta.column_count << meta.row_count
+      << meta.layout_generation << meta.analyzed_at_ms
+      << meta.modification_count << meta.sample_rate << meta.sample_rows
+      << meta.sample_chunks << meta.fd_count << meta.ext_count;
+  if (meta.physical.has_value()) {
+    const PhysicalTableStats& p = *meta.physical;
+    enc << p.heap_page_count << p.stub_page_count << p.cold_page_count
+        << p.heap_bytes << p.tlcs_compressed_bytes << p.tlcs_uncompressed_bytes
+        << p.tlcs_block_count;
+  }
+  if (!meta.index_stats.empty()) {
+    enc << static_cast<slot_t>(meta.index_stats.size());
+    for (const IndexStats& idx : meta.index_stats) {
+      uint8_t idx_flags = 0;
+      if (idx.is_unique) idx_flags |= 0x01U;
+      if (!idx.prefix_ndv.empty()) idx_flags |= 0x02U;
+      enc << std::string_view(idx.index_name) << static_cast<uint8_t>(idx.kind)
+          << idx_flags << idx.root_pid << idx.entry_count << idx.live_entries
+          << idx.tombstone_count << idx.run_count
+          << static_cast<slot_t>(idx.level_count) << idx.size_bytes
+          << static_cast<slot_t>(idx.prefix_ndv.size());
+      for (const uint64_t ndv : idx.prefix_ndv) {
+        enc << ndv;
+      }
+    }
+  }
+  RETURN_IF_FAIL(enc.GetStatus());
+  if (out.size() > kMaxStatsMetaBytes) {
+    return StatusError(StatusCode::kTooBigData,
+                       "TLSTMET9 encoded payload exceeds 256 KiB limit");
+  }
+  return out;
+}
+
+StatusOr<StatisticsMetaV9> DecodeStatsMetaV9(std::string_view encoded) {
+  if (encoded.empty() || encoded.size() > kMaxStatsMetaBytes) {
+    return StatusError(StatusCode::kCorrupt, "TLSTMET9 invalid payload size");
+  }
+  try {
+    detail::StringViewBuffer buffer(encoded);
+    std::istream stream(&buffer);
+    Decoder dec(stream);
+    uint64_t magic = 0;
+    slot_t flags = 0;
+    StatisticsMetaV9 m;
+    dec >> magic >> flags >> m.column_count >> m.row_count >>
+        m.layout_generation >> m.analyzed_at_ms >> m.modification_count >>
+        m.sample_rate >> m.sample_rows >> m.sample_chunks >> m.fd_count >>
+        m.ext_count;
+    if (dec.Failed() || magic != kStatsMetaMagicV9 ||
+        (flags & ~slot_t{0x000FU}) != 0) {
+      return StatusError(StatusCode::kCorrupt, "TLSTMET9 invalid header");
+    }
+    m.is_measured = (flags & 0x0001U) != 0;
+    m.is_sampled = (flags & 0x0002U) != 0;
+    const bool has_phys = (flags & 0x0004U) != 0;
+    const bool has_idx = (flags & 0x0008U) != 0;
+    const bool rate_ok =
+        std::isfinite(m.sample_rate) &&
+        (!m.is_measured
+             ? (!m.is_sampled && m.sample_rate == 0.0)
+             : (m.is_sampled ? (m.sample_rate > 0.0 && m.sample_rate <= 1.0)
+                             : (m.sample_rate == 1.0)));
+    if (!rate_ok || m.column_count > kMaxStatisticsColumns ||
+        (m.is_sampled && m.layout_generation != 0) ||
+        m.sample_rows > kMaxRowSampleRows ||
+        m.sample_chunks > kMaxRowSampleChunks ||
+        (m.sample_rows == 0) != (m.sample_chunks == 0) ||
+        m.fd_count > kMaxFunctionalDeps ||
+        m.ext_count > kMaxExtendedStatsEntries) {
+      return StatusError(StatusCode::kCorrupt,
+                         "TLSTMET9 header field out of range");
+    }
+    if (has_phys) {
+      PhysicalTableStats p;
+      dec >> p.heap_page_count >> p.stub_page_count >> p.cold_page_count >>
+          p.heap_bytes >> p.tlcs_compressed_bytes >>
+          p.tlcs_uncompressed_bytes >> p.tlcs_block_count;
+      if (dec.Failed() || p.cold_page_count > p.heap_page_count) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLSTMET9 invalid PhysicalTableStats");
+      }
+      m.physical = p;
+    }
+    if (has_idx) {
+      slot_t idx_count = 0;
+      dec >> idx_count;
+      if (dec.Failed() || idx_count == 0 || idx_count > kMaxIndexStatsCount) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLSTMET9 invalid index_count");
+      }
+      m.index_stats.reserve(idx_count);
+      for (slot_t i = 0; i < idx_count; ++i) {
+        IndexStats idx;
+        uint8_t kind_u = 0, idx_flags = 0;
+        slot_t level_u = 0, prefix_len = 0;
+        dec >> idx.index_name >> kind_u >> idx_flags >> idx.root_pid >>
+            idx.entry_count >> idx.live_entries >> idx.tombstone_count >>
+            idx.run_count >> level_u >> idx.size_bytes >> prefix_len;
+        if (dec.Failed() || idx.index_name.empty() ||
+            idx.index_name.size() > 256 ||
+            (!m.index_stats.empty() &&
+             idx.index_name <= m.index_stats.back().index_name) ||
+            kind_u > 2 || (idx_flags & ~uint8_t{0x03U}) != 0) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTMET9 invalid IndexStats header");
+        }
+        idx.kind = static_cast<IndexStatKind>(kind_u);
+        idx.is_unique = (idx_flags & 0x01U) != 0;
+        const bool has_prefix = (idx_flags & 0x02U) != 0;
+        idx.level_count = level_u;
+        const bool pid_ok =
+            idx.kind == IndexStatKind::kHnsw
+                ? (idx.root_pid == 0)
+                : (idx.root_pid != 0 &&
+                   idx.root_pid != std::numeric_limits<uint64_t>::max());
+        if (!pid_ok || idx.live_entries > idx.entry_count ||
+            idx.tombstone_count > idx.entry_count ||
+            (has_prefix && idx.kind != IndexStatKind::kLsm) ||
+            (prefix_len == 0) == has_prefix ||
+            prefix_len > kMaxIndexPrefixLen) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTMET9 invalid IndexStats fields");
+        }
+        idx.prefix_ndv.reserve(prefix_len);
+        for (slot_t k = 0; k < prefix_len; ++k) {
+          uint64_t ndv = 0;
+          dec >> ndv;
+          if (dec.Failed() || ndv > m.row_count ||
+              (!idx.prefix_ndv.empty() && ndv < idx.prefix_ndv.back())) {
+            return StatusError(StatusCode::kCorrupt,
+                               "TLSTMET9 invalid IndexStats prefix_ndv");
+          }
+          idx.prefix_ndv.push_back(ndv);
+        }
+        m.index_stats.push_back(std::move(idx));
+      }
+    }
+    if (dec.Failed() || !dec.AtEnd()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "TLSTMET9 truncated or trailing bytes");
+    }
+    return m;
+  } catch (...) {
+    return StatusFromCurrentException("DecodeStatsMetaV9 failed");
+  }
+}
+
+StatusOr<std::string> EncodeFunctionalDepsV9(
     const std::vector<stats::FunctionalDependencyStat>& fds,
-    size_t column_count) {
+    size_t column_count, bool table_is_sampled) {
+  if (fds.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TLSTFD09 requires at least one functional dependency");
+  }
   if (column_count > kMaxStatisticsColumns || fds.size() > kMaxFunctionalDeps) {
     return StatusError(StatusCode::kTooBigData,
-                       "TLSTFD08 exceeds maximum column or FD count");
+                       "TLSTFD09 exceeds maximum column or FD count");
   }
   std::string out;
   Encoder encoder(out);
-  encoder << kStatsFdMagicV8 << static_cast<uint32_t>(fds.size());
+  encoder << kStatsFdMagicV9 << static_cast<uint32_t>(fds.size());
   for (size_t i = 0; i < fds.size(); ++i) {
     const auto& fd = fds[i];
     if (fd.determinant_cols.empty() ||
         fd.determinant_cols.size() > kMaxFdDeterminantCols ||
         fd.determinant_cols.size() > column_count ||
         fd.dependent_col >= column_count || !std::isfinite(fd.degree) ||
-        fd.degree < 0.0 || fd.degree > 1.0) {
+        fd.degree < 0.0 || fd.degree > 1.0 || fd.support_rows == 0 ||
+        (table_is_sampled && fd.exact_full_scan)) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "TLSTFD08 invalid functional dependency entry");
+                         "TLSTFD09 invalid functional dependency entry");
     }
     for (size_t j = 0; j < fd.determinant_cols.size(); ++j) {
       if (fd.determinant_cols[j] >= column_count ||
           fd.determinant_cols[j] == fd.dependent_col ||
           (j > 0 && fd.determinant_cols[j] <= fd.determinant_cols[j - 1])) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "TLSTFD08 determinant columns must be sorted, "
+                           "TLSTFD09 determinant columns must be sorted, "
                            "unique, in-range, and exclude dependent column");
       }
     }
@@ -7194,28 +9226,30 @@ StatusOr<std::string> EncodeFunctionalDepsV8(
       if (fds[p].dependent_col == fd.dependent_col &&
           fds[p].determinant_cols == fd.determinant_cols) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "TLSTFD08 duplicate functional dependency");
+                           "TLSTFD09 duplicate functional dependency");
       }
     }
-    encoder << static_cast<slot_t>(fd.determinant_cols.size());
+    const uint8_t fd_flags = fd.exact_full_scan ? uint8_t{0x01U} : uint8_t{0};
+    encoder << fd_flags << static_cast<slot_t>(fd.determinant_cols.size());
     for (const size_t c : fd.determinant_cols) {
       encoder << static_cast<slot_t>(c);
     }
-    encoder << static_cast<slot_t>(fd.dependent_col) << fd.degree;
+    encoder << static_cast<slot_t>(fd.dependent_col) << fd.degree
+            << fd.support_rows;
   }
   RETURN_IF_FAIL(encoder.GetStatus());
-  if (out.size() > kMaxFdBlobBytes) {
+  if (out.size() > kMaxStatsFdBytes) {
     return StatusError(StatusCode::kTooBigData,
-                       "TLSTFD08 encoded payload exceeds limit");
+                       "TLSTFD09 encoded payload exceeds limit");
   }
   return out;
 }
 
-StatusOr<std::vector<stats::FunctionalDependencyStat>> DecodeFunctionalDepsV8(
-    std::string_view encoded, size_t column_count) {
-  if (encoded.empty() || encoded.size() > kMaxFdBlobBytes ||
+StatusOr<std::vector<stats::FunctionalDependencyStat>> DecodeFunctionalDepsV9(
+    std::string_view encoded, size_t column_count, bool table_is_sampled) {
+  if (encoded.empty() || encoded.size() > kMaxStatsFdBytes ||
       column_count > kMaxStatisticsColumns) {
-    return StatusError(StatusCode::kCorrupt, "TLSTFD08 invalid payload size");
+    return StatusError(StatusCode::kCorrupt, "TLSTFD09 invalid payload size");
   }
   try {
     detail::StringViewBuffer buffer(encoded);
@@ -7224,21 +9258,29 @@ StatusOr<std::vector<stats::FunctionalDependencyStat>> DecodeFunctionalDepsV8(
     uint64_t magic = 0;
     uint32_t fd_count = 0;
     decoder >> magic >> fd_count;
-    if (decoder.Failed() || magic != kStatsFdMagicV8 ||
+    if (decoder.Failed() || magic != kStatsFdMagicV9 || fd_count == 0 ||
         fd_count > kMaxFunctionalDeps) {
-      return StatusError(StatusCode::kCorrupt, "TLSTFD08 invalid header");
+      return StatusError(StatusCode::kCorrupt, "TLSTFD09 invalid header");
     }
     std::vector<stats::FunctionalDependencyStat> out;
     out.reserve(fd_count);
     for (uint32_t i = 0; i < fd_count; ++i) {
+      uint8_t fd_flags = 0;
       slot_t det_len = 0;
-      decoder >> det_len;
-      if (decoder.Failed() || det_len == 0 || det_len > kMaxFdDeterminantCols ||
+      decoder >> fd_flags >> det_len;
+      if (decoder.Failed() || (fd_flags & ~uint8_t{0x01U}) != 0 ||
+          det_len == 0 || det_len > kMaxFdDeterminantCols ||
           det_len > column_count) {
         return StatusError(StatusCode::kCorrupt,
-                           "TLSTFD08 invalid determinant length");
+                           "TLSTFD09 invalid flags or determinant length");
+      }
+      const bool exact = (fd_flags & 0x01U) != 0;
+      if (table_is_sampled && exact) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLSTFD09 exact_full_scan set on sampled table");
       }
       stats::FunctionalDependencyStat fd;
+      fd.exact_full_scan = exact;
       fd.determinant_cols.reserve(det_len);
       for (slot_t j = 0; j < det_len; ++j) {
         slot_t col = 0;
@@ -7246,184 +9288,243 @@ StatusOr<std::vector<stats::FunctionalDependencyStat>> DecodeFunctionalDepsV8(
         if (decoder.Failed() || col >= column_count ||
             (j > 0 && col <= fd.determinant_cols.back())) {
           return StatusError(StatusCode::kCorrupt,
-                             "TLSTFD08 invalid determinant column");
+                             "TLSTFD09 invalid determinant column");
         }
         fd.determinant_cols.push_back(col);
       }
       slot_t dep = 0;
       double degree = 0.0;
-      decoder >> dep >> degree;
+      uint32_t support_rows = 0;
+      decoder >> dep >> degree >> support_rows;
       if (decoder.Failed() || dep >= column_count || !std::isfinite(degree) ||
-          degree < 0.0 || degree > 1.0 ||
+          degree < 0.0 || degree > 1.0 || support_rows == 0 ||
           std::ranges::find(fd.determinant_cols, static_cast<size_t>(dep)) !=
               fd.determinant_cols.end()) {
         return StatusError(StatusCode::kCorrupt,
-                           "TLSTFD08 invalid dependent column or degree");
+                           "TLSTFD09 invalid dependent column, degree, or "
+                           "support_rows");
       }
       fd.dependent_col = dep;
       fd.degree = degree;
+      fd.support_rows = support_rows;
       for (const auto& prev : out) {
         if (prev.dependent_col == fd.dependent_col &&
             prev.determinant_cols == fd.determinant_cols) {
           return StatusError(StatusCode::kCorrupt,
-                             "TLSTFD08 duplicate functional dependency");
+                             "TLSTFD09 duplicate functional dependency");
         }
       }
       out.push_back(std::move(fd));
     }
     if (decoder.Failed() || !decoder.AtEnd()) {
       return StatusError(StatusCode::kCorrupt,
-                         "TLSTFD08 truncated or trailing bytes");
+                         "TLSTFD09 truncated or trailing bytes");
     }
     return out;
   } catch (...) {
-    return StatusFromCurrentException("DecodeFunctionalDepsV8 failed");
+    return StatusFromCurrentException("DecodeFunctionalDepsV9 failed");
   }
 }
 
-StatusOr<std::vector<std::string>> EncodeRowSampleChunksV8(
+StatusOr<std::vector<std::string>> EncodeRowSampleChunksV9(
     const RowSampleData& sample, size_t column_count) {
   if (sample.Empty()) {
     return std::vector<std::string>{};
   }
   if (column_count == 0 || column_count > kMaxStatisticsColumns) {
     return StatusError(StatusCode::kInvalidArgument,
-                       "TLSTSMP8 invalid column count");
+                       "TLSTSMP9 invalid column count");
   }
   if (sample.rows.size() > kMaxRowSampleRows) {
     return StatusError(StatusCode::kTooBigData,
-                       "TLSTSMP8 row count exceeds limit");
+                       "TLSTSMP9 row count exceeds limit");
   }
   const size_t mask_bytes = RowSampleMaskBytes(column_count);
-  for (size_t i = mask_bytes; i < sample.truncated_col_mask.size(); ++i) {
-    if (sample.truncated_col_mask[i] != 0) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "TLSTSMP8 truncation mask bit out of range");
-    }
+  if (!UnusedHighBitsZero(sample.elided_col_mask, column_count)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TLSTSMP9 elided_col_mask out-of-range bits set");
   }
-  if ((column_count & 7U) != 0 &&
-      mask_bytes - 1 < sample.truncated_col_mask.size()) {
-    const uint8_t valid_bits =
-        static_cast<uint8_t>((1U << (column_count & 7U)) - 1U);
-    if ((sample.truncated_col_mask[mask_bytes - 1] & ~valid_bits) != 0) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "TLSTSMP8 truncation mask unused high bits set");
-    }
+  const uint64_t all_cells =
+      static_cast<uint64_t>(sample.rows.size()) * column_count;
+  if (!UnusedHighBitsZero(sample.cell_trunc_mask, all_cells)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TLSTSMP9 cell_trunc_mask out-of-range bits set");
   }
   const size_t header_bytes = RowSampleChunkHeaderBytes(column_count);
-  const size_t max_body = kMaxRowSampleChunkBytes - header_bytes;
+  const bool sample_has_trunc = sample.HasAnyCellTruncated();
 
   std::vector<std::string> chunks;
   std::string cur_body;
+  size_t cur_start_row = 0;
   uint32_t cur_rows = 0;
+  bool cur_any_trunc = false;
   size_t total_bytes = 0;
+  auto trunc_bytes_for = [&](uint32_t nrows, bool any_t) noexcept -> size_t {
+    if (!any_t || nrows == 0) {
+      return 0;
+    }
+    const uint64_t cells = static_cast<uint64_t>(nrows) * column_count;
+    return static_cast<size_t>((cells + 7U) >> 3U);
+  };
   auto flush_chunk = [&]() -> Status {
     if (cur_rows == 0) {
       return Status::kSuccess;
     }
     if (chunks.size() >= kMaxRowSampleChunks) {
       return StatusError(StatusCode::kTooBigData,
-                         "TLSTSMP8 exceeds maximum chunk count");
+                         "TLSTSMP9 exceeds maximum chunk count");
     }
-    const size_t chunk_size = header_bytes + cur_body.size();
+    const size_t rt_bytes = trunc_bytes_for(cur_rows, cur_any_trunc);
+    const size_t chunk_size = header_bytes + rt_bytes + cur_body.size();
     if (chunk_size > kMaxRowSampleChunkBytes ||
         total_bytes > kMaxRowSampleTotalBytes - chunk_size) {
       return StatusError(StatusCode::kTooBigData,
-                         "TLSTSMP8 exceeds maximum sample byte budget");
+                         "TLSTSMP9 exceeds maximum sample byte budget");
     }
     std::string chunk;
     chunk.reserve(chunk_size);
     Encoder enc(chunk);
-    enc << kStatsSampleMagicV8 << cur_rows << static_cast<slot_t>(mask_bytes);
+    enc << kStatsSampleMagicV9 << uint8_t{0} << cur_rows
+        << static_cast<slot_t>(mask_bytes);
     for (size_t i = 0; i < mask_bytes; ++i) {
-      const uint8_t b = i < sample.truncated_col_mask.size()
-                            ? sample.truncated_col_mask[i]
+      const uint8_t b = i < sample.elided_col_mask.size()
+                            ? sample.elided_col_mask[i]
                             : uint8_t{0};
       enc << b;
     }
+    enc << static_cast<uint32_t>(rt_bytes);
     RETURN_IF_FAIL(enc.GetStatus());
+    if (rt_bytes > 0) {
+      std::vector<uint8_t> ctrunc(rt_bytes, 0);
+      for (uint32_t r = 0; r < cur_rows; ++r) {
+        for (size_t c = 0; c < column_count; ++c) {
+          if (sample.IsCellTruncated(cur_start_row + r, c, column_count)) {
+            const uint64_t bit = (static_cast<uint64_t>(r) * column_count) + c;
+            ctrunc[static_cast<size_t>(bit >> 3U)] |=
+                static_cast<uint8_t>(1U << (bit & 7U));
+          }
+        }
+      }
+      chunk.append(reinterpret_cast<const char*>(ctrunc.data()), ctrunc.size());
+    }
     chunk.append(cur_body);
     total_bytes += chunk.size();
     chunks.push_back(std::move(chunk));
     cur_body.clear();
+    cur_start_row += cur_rows;
     cur_rows = 0;
+    cur_any_trunc = false;
     return Status::kSuccess;
   };
 
   std::string row_buf;
-  for (const Row& row : sample.rows) {
+  for (size_t r = 0; r < sample.rows.size(); ++r) {
+    const Row& row = sample.rows[r];
     if (row.Count() != column_count) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "TLSTSMP8 row width does not match column count");
+                         "TLSTSMP9 row width does not match column count");
     }
+    bool row_has_trunc = false;
     row_buf.clear();
     Encoder enc(row_buf);
     for (size_t c = 0; c < column_count; ++c) {
+      const bool ct =
+          sample_has_trunc && sample.IsCellTruncated(r, c, column_count);
+      if (sample.IsColumnElided(c) && (!row[c].IsNull() || ct)) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "TLSTSMP9 elided column cell must be NULL with trunc bit 0");
+      }
+      row_has_trunc = row_has_trunc || ct;
       enc << row[c];
     }
     RETURN_IF_FAIL(enc.GetStatus());
-    if (row_buf.size() > max_body) {
+    const size_t single_rt = trunc_bytes_for(1, row_has_trunc);
+    if (header_bytes + single_rt + row_buf.size() > kMaxRowSampleChunkBytes) {
       return StatusError(StatusCode::kTooBigData,
-                         "TLSTSMP8 single row exceeds chunk byte limit");
+                         "TLSTSMP9 single row exceeds chunk byte limit");
     }
-    if (cur_rows > 0 && cur_body.size() + row_buf.size() > max_body) {
-      RETURN_IF_FAIL(flush_chunk());
+    if (cur_rows > 0) {
+      const size_t next_rt =
+          trunc_bytes_for(cur_rows + 1, cur_any_trunc || row_has_trunc);
+      if (header_bytes + next_rt + cur_body.size() + row_buf.size() >
+          kMaxRowSampleChunkBytes) {
+        RETURN_IF_FAIL(flush_chunk());
+      }
     }
     cur_body.append(row_buf);
+    cur_any_trunc = cur_any_trunc || row_has_trunc;
     ++cur_rows;
   }
   RETURN_IF_FAIL(flush_chunk());
   return chunks;
 }
 
-Status DecodeRowSampleChunkV8(std::string_view encoded, size_t column_count,
-                              const std::vector<ValueType>& expected_types,
+Status DecodeRowSampleChunkV9(std::string_view encoded,
+                              std::span<const StatsColumnSpec> expected_cols,
                               RowSampleData* out) {
+  const size_t column_count = expected_cols.size();
   if (out == nullptr || column_count == 0 ||
-      column_count > kMaxStatisticsColumns ||
-      expected_types.size() != column_count || encoded.empty() ||
+      column_count > kMaxStatisticsColumns || encoded.empty() ||
       encoded.size() > kMaxRowSampleChunkBytes) {
     return StatusError(StatusCode::kCorrupt,
-                       "TLSTSMP8 invalid chunk size or schema");
+                       "TLSTSMP9 invalid chunk size or schema");
   }
   try {
     detail::StringViewBuffer buffer(encoded);
     std::istream stream(&buffer);
     Decoder decoder(stream);
     uint64_t magic = 0;
+    uint8_t chunk_flags = 0;
     uint32_t chunk_rows = 0;
     slot_t mask_bytes = 0;
-    decoder >> magic >> chunk_rows >> mask_bytes;
+    decoder >> magic >> chunk_flags >> chunk_rows >> mask_bytes;
     const size_t expected_mask_bytes = RowSampleMaskBytes(column_count);
-    if (decoder.Failed() || magic != kStatsSampleMagicV8 || chunk_rows == 0 ||
-        chunk_rows > kMaxRowSampleRows ||
+    if (decoder.Failed() || magic != kStatsSampleMagicV9 || chunk_flags != 0 ||
+        chunk_rows == 0 || chunk_rows > kMaxRowSampleRows ||
         out->rows.size() > kMaxRowSampleRows - chunk_rows ||
         mask_bytes != expected_mask_bytes) {
-      return StatusError(StatusCode::kCorrupt, "TLSTSMP8 invalid header");
+      return StatusError(StatusCode::kCorrupt, "TLSTSMP9 invalid header");
     }
     std::vector<uint8_t> mask(mask_bytes, 0);
     for (slot_t i = 0; i < mask_bytes; ++i) {
       decoder >> mask[i];
     }
-    if (decoder.Failed()) {
+    uint32_t row_trunc_bytes = 0;
+    decoder >> row_trunc_bytes;
+    if (decoder.Failed() || !UnusedHighBitsZero(mask, column_count)) {
       return StatusError(StatusCode::kCorrupt,
-                         "TLSTSMP8 truncated column mask");
+                         "TLSTSMP9 invalid elided_col_mask");
     }
-    if ((column_count & 7U) != 0) {
-      const uint8_t valid_bits =
-          static_cast<uint8_t>((1U << (column_count & 7U)) - 1U);
-      if ((mask.back() & ~valid_bits) != 0) {
-        return StatusError(StatusCode::kCorrupt,
-                           "TLSTSMP8 unused mask bits non-zero");
-      }
+    if (!out->rows.empty() &&
+        !MasksEqualZeroPadded(out->elided_col_mask, mask)) {
+      return StatusError(StatusCode::kCorrupt,
+                         "TLSTSMP9 inconsistent elided_col_mask across chunks");
     }
-    // Every encoded Value is at least 1 byte (type/collation tag), so reject
-    // impossible row counts before allocating.
+    const uint64_t total_cells =
+        static_cast<uint64_t>(chunk_rows) * column_count;
+    const uint64_t expected_rt = (total_cells + 7U) >> 3U;
+    if (row_trunc_bytes != 0 && row_trunc_bytes != expected_rt) {
+      return StatusError(StatusCode::kCorrupt,
+                         "TLSTSMP9 invalid row_trunc_bytes");
+    }
     const size_t header_bytes = RowSampleChunkHeaderBytes(column_count);
     if (encoded.size() < header_bytes ||
-        SatMulSize(chunk_rows, column_count) > encoded.size() - header_bytes) {
+        row_trunc_bytes > encoded.size() - header_bytes ||
+        total_cells > encoded.size() - header_bytes - row_trunc_bytes) {
       return StatusError(StatusCode::kCorrupt,
-                         "TLSTSMP8 truncated row payload");
+                         "TLSTSMP9 truncated row payload");
+    }
+    std::vector<uint8_t> ctrunc;
+    if (row_trunc_bytes > 0) {
+      ctrunc.resize(row_trunc_bytes);
+      stream.read(reinterpret_cast<char*>(ctrunc.data()),
+                  static_cast<std::streamsize>(row_trunc_bytes));
+      if (stream.gcount() != static_cast<std::streamsize>(row_trunc_bytes) ||
+          stream.fail() || !UnusedHighBitsZero(ctrunc, total_cells)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLSTSMP9 invalid cell_trunc_mask");
+      }
     }
     std::vector<Row> decoded_rows;
     decoded_rows.reserve(chunk_rows);
@@ -7431,27 +9532,667 @@ Status DecodeRowSampleChunkV8(std::string_view encoded, size_t column_count,
       std::vector<Value> cells(column_count);
       for (size_t c = 0; c < column_count; ++c) {
         decoder >> cells[c];
-        if (decoder.Failed() ||
-            (!cells[c].IsNull() &&
-             !IsValidStatsValue(cells[c], expected_types[c]))) {
+        if (decoder.Failed()) {
+          return StatusError(StatusCode::kCorrupt, "TLSTSMP9 truncated cell");
+        }
+        const bool elided = IsMaskBitSet(mask, c);
+        const bool ct =
+            !ctrunc.empty() &&
+            IsMaskBitSet(ctrunc, (static_cast<uint64_t>(r) * column_count) + c);
+        if (elided) {
+          if (!cells[c].IsNull() || ct) {
+            return StatusError(
+                StatusCode::kCorrupt,
+                "TLSTSMP9 elided cell must be NULL with trunc bit 0");
+          }
+        } else if (!cells[c].IsNull() &&
+                   !IsValidStatsValueV9(cells[c], expected_cols[c],
+                                        /*allow_nan=*/true)) {
           return StatusError(StatusCode::kCorrupt,
-                             "TLSTSMP8 corrupt or mismatched cell value");
+                             "TLSTSMP9 corrupt or mismatched cell value");
         }
       }
       decoded_rows.emplace_back(std::move(cells));
     }
     if (decoder.Failed() || !decoder.AtEnd()) {
       return StatusError(StatusCode::kCorrupt,
-                         "TLSTSMP8 truncated or trailing bytes");
+                         "TLSTSMP9 truncated or trailing bytes");
     }
-    MergeMaskBits(&out->truncated_col_mask, mask);
-    out->NormalizeMask();
+    const size_t base_row = out->rows.size();
+    if (base_row == 0) {
+      out->elided_col_mask = std::move(mask);
+    }
+    if (!ctrunc.empty()) {
+      for (uint32_t r = 0; r < chunk_rows; ++r) {
+        for (size_t c = 0; c < column_count; ++c) {
+          if (IsMaskBitSet(ctrunc,
+                           (static_cast<uint64_t>(r) * column_count) + c)) {
+            out->MarkCellTruncated(base_row + r, c, column_count);
+          }
+        }
+      }
+    }
     out->rows.insert(out->rows.end(),
                      std::make_move_iterator(decoded_rows.begin()),
                      std::make_move_iterator(decoded_rows.end()));
+    out->NormalizeMask();
     return Status::kSuccess;
   } catch (...) {
-    return StatusFromCurrentException("DecodeRowSampleChunkV8 failed");
+    return StatusFromCurrentException("DecodeRowSampleChunkV9 failed");
+  }
+}
+
+StatusOr<std::string> EncodeExtendedStatV9(
+    const ExtendedStatEntry& entry, std::span<const StatsColumnSpec> cols,
+    uint64_t row_count, bool table_is_sampled) {
+  const size_t table_cols = cols.size();
+  const size_t k = entry.cols.size();
+  const ExtendedStatKind kind = entry.Kind();
+  if (table_cols > kMaxStatisticsColumns || entry.stat_name.size() > 256 ||
+      k == 0 || k > kMaxMultiColStatsCols ||
+      (kind == ExtendedStatKind::kMultiColStats && k < 2)) {
+    return StatusError(StatusCode::kInvalidArgument, "TLSTEXT9 invalid header");
+  }
+  for (size_t i = 0; i < k; ++i) {
+    if (entry.cols[i] >= table_cols ||
+        (i > 0 && entry.cols[i] <= entry.cols[i - 1])) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TLSTEXT9 cols must be strictly increasing in-range");
+    }
+  }
+  const auto valid_col_mask = static_cast<uint16_t>((uint32_t{1} << k) - 1U);
+  uint8_t ext_flags = 0;
+  if (entry.user_declared) ext_flags |= 0x01U;
+  if (entry.is_sampled) ext_flags |= 0x02U;
+
+  std::string out;
+  Encoder enc(out);
+  enc << kStatsExtMagicV9 << static_cast<uint8_t>(kind) << ext_flags
+      << std::string_view(entry.stat_name) << static_cast<slot_t>(k);
+  for (const uint16_t c : entry.cols) {
+    enc << static_cast<slot_t>(c);
+  }
+
+  if (const auto* mc = std::get_if<MultiColStats>(&entry.payload)) {
+    uint8_t km = 0;
+    if (mc->has_ndv) km |= 0x01U;
+    if (mc->has_mcv) km |= 0x02U;
+    if (mc->has_deps) km |= 0x04U;
+    if (km == 0 || (!mc->has_ndv && !mc->ndv_subsets.empty()) ||
+        (!mc->has_mcv && !mc->mcv.empty()) ||
+        (!mc->has_deps && !mc->deps.empty())) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TLSTEXT9 invalid MultiColStats kinds_mask");
+    }
+    enc << km;
+    if (mc->has_ndv) {
+      if (mc->ndv_subsets.empty() || mc->ndv_subsets.size() > 255) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTEXT9 invalid ndv subset_count");
+      }
+      enc << static_cast<slot_t>(mc->ndv_subsets.size());
+      for (size_t i = 0; i < mc->ndv_subsets.size(); ++i) {
+        const auto& s = mc->ndv_subsets[i];
+        if ((s.col_mask & ~valid_col_mask) != 0 ||
+            std::popcount(s.col_mask) < 2 ||
+            (i > 0 && s.col_mask <= mc->ndv_subsets[i - 1].col_mask) ||
+            s.ndv > row_count || s.all_nn_ndv > s.ndv) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "TLSTEXT9 invalid ndv subset entry");
+        }
+        enc << static_cast<slot_t>(s.col_mask) << s.ndv << s.all_nn_ndv;
+      }
+    }
+    if (mc->has_mcv) {
+      if (mc->mcv.size() > kMaxMultiColMcvCount) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTEXT9 mcv_count exceeds limit");
+      }
+      const size_t mcv_start = out.size();
+      enc << static_cast<slot_t>(mc->mcv.size());
+      for (const auto& item : mc->mcv) {
+        if (item.count == 0 || !std::isfinite(item.base_freq) ||
+            item.base_freq < 0.0 || item.base_freq > 1.0 ||
+            item.values.size() != k ||
+            (item.trunc_col_mask & ~valid_col_mask) != 0) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "TLSTEXT9 invalid multi-col MCV item");
+        }
+        const bool any_trunc = item.trunc_col_mask != 0;
+        enc << item.count << item.base_freq
+            << static_cast<uint8_t>(any_trunc ? 0x01U : 0x00U);
+        for (size_t j = 0; j < k; ++j) {
+          const Value& v = item.values[j];
+          if (!v.IsNull() &&
+              (!IsValidStatsValueV9(v, cols[entry.cols[j]],
+                                    /*allow_nan=*/true) ||
+               !ValueWithinCellCap(v, kMaxMultiColMcvCellBytes))) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "TLSTEXT9 invalid multi-col MCV cell");
+          }
+          enc << v;
+        }
+        if (any_trunc) {
+          enc << static_cast<slot_t>(item.trunc_col_mask) << item.tuple_hash;
+        }
+      }
+      RETURN_IF_FAIL(enc.GetStatus());
+      if (out.size() - mcv_start > kMaxMultiColMcvBytes) {
+        return StatusError(StatusCode::kTooBigData,
+                           "TLSTEXT9 multi-col MCV exceeds 128 KiB");
+      }
+    }
+    if (mc->has_deps) {
+      if (mc->deps.size() > kMaxMultiColDepCount) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTEXT9 dep_count exceeds limit");
+      }
+      enc << static_cast<slot_t>(mc->deps.size());
+      for (size_t i = 0; i < mc->deps.size(); ++i) {
+        const auto& d = mc->deps[i];
+        if (d.det_mask == 0 || (d.det_mask & ~valid_col_mask) != 0 ||
+            d.dep_idx >= k || (d.det_mask & (uint32_t{1} << d.dep_idx)) != 0 ||
+            !std::isfinite(d.degree) || d.degree < 0.0 || d.degree > 1.0 ||
+            d.support_rows == 0) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "TLSTEXT9 invalid multi-col dep entry");
+        }
+        for (size_t p = 0; p < i; ++p) {
+          if (mc->deps[p].det_mask == d.det_mask &&
+              mc->deps[p].dep_idx == d.dep_idx) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "TLSTEXT9 duplicate multi-col dep entry");
+          }
+        }
+        enc << static_cast<slot_t>(d.det_mask) << d.dep_idx << d.degree
+            << d.support_rows;
+      }
+    }
+  } else if (const auto* cs2 =
+                 std::get_if<Cs2CorrelatedSample>(&entry.payload)) {
+    if (cs2->hash_algo != 1 || cs2->key_cols.empty() ||
+        cs2->key_cols.size() > kMaxCs2KeyCols || cs2->proj_cols.empty() ||
+        cs2->proj_cols.size() > kMaxCs2ProjCols ||
+        cs2->rows.size() > kMaxRowSampleRows) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TLSTEXT9 invalid CS2 header");
+    }
+    for (size_t i = 0; i < cs2->key_cols.size(); ++i) {
+      const uint16_t kc = cs2->key_cols[i];
+      if (kc >= table_cols || !std::ranges::binary_search(entry.cols, kc) ||
+          std::find(cs2->key_cols.begin(),
+                    cs2->key_cols.begin() + static_cast<ptrdiff_t>(i),
+                    kc) != cs2->key_cols.begin() + static_cast<ptrdiff_t>(i)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTEXT9 invalid CS2 key_cols");
+      }
+    }
+    for (size_t i = 0; i < cs2->proj_cols.size(); ++i) {
+      if (cs2->proj_cols[i] >= table_cols ||
+          (i > 0 && cs2->proj_cols[i] <= cs2->proj_cols[i - 1])) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTEXT9 invalid CS2 proj_cols");
+      }
+    }
+    const size_t pcount = cs2->proj_cols.size();
+    const size_t elided_bytes = (pcount + 7U) >> 3U;
+    const uint64_t total_cells =
+        static_cast<uint64_t>(cs2->rows.size()) * pcount;
+    const size_t ct_bytes = static_cast<size_t>((total_cells + 7U) >> 3U);
+    const bool has_elided = !cs2->elided_proj_mask.empty();
+    const bool has_ct = !cs2->cell_trunc_mask.empty();
+    if ((has_elided && (cs2->elided_proj_mask.size() != elided_bytes ||
+                        !UnusedHighBitsZero(cs2->elided_proj_mask, pcount))) ||
+        (has_ct &&
+         (cs2->rows.empty() || cs2->cell_trunc_mask.size() != ct_bytes ||
+          !UnusedHighBitsZero(cs2->cell_trunc_mask, total_cells)))) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TLSTEXT9 invalid CS2 mask");
+    }
+    uint8_t cs2_flags = 0;
+    if (has_elided) cs2_flags |= 0x01U;
+    if (has_ct) cs2_flags |= 0x02U;
+    enc << cs2->hash_seed << cs2->hash_algo << cs2_flags
+        << static_cast<uint8_t>(cs2->key_cols.size());
+    for (const uint16_t kc : cs2->key_cols) {
+      enc << static_cast<slot_t>(kc);
+    }
+    enc << cs2->threshold_u64 << cs2->source_nn_rows
+        << static_cast<slot_t>(pcount);
+    for (const uint16_t pc : cs2->proj_cols) {
+      enc << static_cast<slot_t>(pc);
+    }
+    enc << static_cast<uint32_t>(cs2->rows.size());
+    RETURN_IF_FAIL(enc.GetStatus());
+    if (has_elided) {
+      out.append(reinterpret_cast<const char*>(cs2->elided_proj_mask.data()),
+                 cs2->elided_proj_mask.size());
+    }
+    if (has_ct) {
+      out.append(reinterpret_cast<const char*>(cs2->cell_trunc_mask.data()),
+                 cs2->cell_trunc_mask.size());
+    }
+    for (size_t r = 0; r < cs2->rows.size(); ++r) {
+      const Cs2SampleRow& row = cs2->rows[r];
+      if (row.key_hash > cs2->threshold_u64 || row.weight == 0 ||
+          row.values.size() != pcount) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTEXT9 invalid CS2 row");
+      }
+      enc << row.key_hash << row.weight;
+      for (size_t j = 0; j < pcount; ++j) {
+        const Value& v = row.values[j];
+        const bool elided =
+            has_elided && IsMaskBitSet(cs2->elided_proj_mask, j);
+        const bool ct =
+            has_ct && IsMaskBitSet(cs2->cell_trunc_mask,
+                                   (static_cast<uint64_t>(r) * pcount) + j);
+        if (elided) {
+          if (!v.IsNull() || ct) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "TLSTEXT9 CS2 elided cell must be NULL");
+          }
+        } else if (!v.IsNull() &&
+                   (!IsValidStatsValueV9(v, cols[cs2->proj_cols[j]],
+                                         /*allow_nan=*/true) ||
+                    !ValueWithinCellCap(v, kMaxCs2CellBytes))) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "TLSTEXT9 invalid CS2 cell");
+        }
+        enc << v;
+      }
+    }
+  } else if (const auto* lp = std::get_if<ConditionalLpNorms>(&entry.payload)) {
+    const bool uncond = lp->cond_col == kUnconditionalLpCondCol;
+    if ((uncond && (k < 2 || lp->buckets.size() != 1)) ||
+        (!uncond && lp->cond_col >= table_cols) || lp->buckets.empty() ||
+        lp->buckets.size() > kMaxConditionalLpBuckets) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TLSTEXT9 invalid ConditionalLpNorms header");
+    }
+    const bool any_sampled = entry.is_sampled || table_is_sampled;
+    enc << static_cast<slot_t>(lp->cond_col)
+        << static_cast<slot_t>(lp->buckets.size());
+    for (const ConditionalLpBucket& b : lp->buckets) {
+      if (b.cond_kind > 4 || (b.cond_kind == 4) != uncond ||
+          (b.bucket_flags & ~uint8_t{0x0FU}) != 0 ||
+          (b.cond_kind >= 2 && b.bucket_flags != 0) ||
+          (b.cond_kind == 0 && (b.bucket_flags & 0x0AU) != 0) ||
+          (b.exact_flags & ~uint8_t{0x03U}) != 0 ||
+          ((b.exact_flags & 0x01U) != 0 && (b.exact_flags & 0x02U) == 0) ||
+          (any_sampled && b.exact_flags != 0)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTEXT9 invalid ConditionalLpBucket flags");
+      }
+      if (!ValidateColumnNormsV9(0, b.l1, b.l2, b.l4, b.linf, 0.0,
+                                 (b.exact_flags & 0x01U) != 0,
+                                 (b.exact_flags & 0x02U) != 0)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TLSTEXT9 invalid ConditionalLpBucket norms");
+      }
+      enc << b.cond_kind << b.bucket_flags << b.exact_flags;
+      if (b.cond_kind == 0 || b.cond_kind == 1) {
+        const StatsColumnSpec& cspec = cols[lp->cond_col];
+        if (!IsValidStatsValueV9(b.val_lo, cspec, /*allow_nan=*/false)) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "TLSTEXT9 invalid ConditionalLpBucket val_lo");
+        }
+        enc << b.val_lo;
+        if (b.cond_kind == 1) {
+          if (!IsValidStatsValueV9(b.val_hi, cspec, /*allow_nan=*/false) ||
+              CompareUnderCollation(b.val_lo, b.val_hi,
+                                    CollationOf(cspec.collation)) > 0) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "TLSTEXT9 invalid ConditionalLpBucket val_hi");
+          }
+          enc << b.val_hi;
+        }
+      }
+      enc << b.l1 << b.l2 << b.l4 << b.linf;
+    }
+  }
+  RETURN_IF_FAIL(enc.GetStatus());
+  if (out.size() > kMaxExtendedStatBytes) {
+    return StatusError(StatusCode::kTooBigData,
+                       "TLSTEXT9 encoded payload exceeds 256 KiB limit");
+  }
+  return out;
+}
+
+StatusOr<ExtendedStatEntry> DecodeExtendedStatV9(
+    std::string_view encoded, std::span<const StatsColumnSpec> cols,
+    uint64_t row_count, bool table_is_sampled) {
+  const size_t table_cols = cols.size();
+  if (encoded.empty() || encoded.size() > kMaxExtendedStatBytes ||
+      table_cols > kMaxStatisticsColumns) {
+    return StatusError(StatusCode::kCorrupt, "TLSTEXT9 invalid payload size");
+  }
+  try {
+    detail::StringViewBuffer buffer(encoded);
+    std::istream stream(&buffer);
+    Decoder dec(stream);
+    uint64_t magic = 0;
+    uint8_t kind_u = 0, ext_flags = 0;
+    ExtendedStatEntry entry;
+    slot_t k = 0;
+    dec >> magic >> kind_u >> ext_flags >> entry.stat_name >> k;
+    if (dec.Failed() || magic != kStatsExtMagicV9 || kind_u < 1 || kind_u > 3 ||
+        (ext_flags & ~uint8_t{0x03U}) != 0 || entry.stat_name.size() > 256 ||
+        k == 0 || k > kMaxMultiColStatsCols || (kind_u == 1 && k < 2)) {
+      return StatusError(StatusCode::kCorrupt, "TLSTEXT9 invalid header");
+    }
+    entry.user_declared = (ext_flags & 0x01U) != 0;
+    entry.is_sampled = (ext_flags & 0x02U) != 0;
+    entry.cols.reserve(k);
+    for (slot_t i = 0; i < k; ++i) {
+      slot_t c = 0;
+      dec >> c;
+      if (dec.Failed() || c >= table_cols ||
+          (!entry.cols.empty() && c <= entry.cols.back())) {
+        return StatusError(StatusCode::kCorrupt, "TLSTEXT9 invalid cols");
+      }
+      entry.cols.push_back(c);
+    }
+    const auto valid_col_mask = static_cast<uint16_t>((uint32_t{1} << k) - 1U);
+
+    if (kind_u == 1) {
+      uint8_t km = 0;
+      dec >> km;
+      if (dec.Failed() || km == 0 || (km & ~uint8_t{0x07U}) != 0) {
+        return StatusError(StatusCode::kCorrupt, "TLSTEXT9 invalid kinds_mask");
+      }
+      MultiColStats mc;
+      mc.has_ndv = (km & 0x01U) != 0;
+      mc.has_mcv = (km & 0x02U) != 0;
+      mc.has_deps = (km & 0x04U) != 0;
+      if (mc.has_ndv) {
+        slot_t scount = 0;
+        dec >> scount;
+        if (dec.Failed() || scount == 0 || scount > 255) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid ndv subset_count");
+        }
+        mc.ndv_subsets.reserve(scount);
+        for (slot_t i = 0; i < scount; ++i) {
+          slot_t cm = 0;
+          MultiColNdvSubset s;
+          dec >> cm >> s.ndv >> s.all_nn_ndv;
+          s.col_mask = cm;
+          if (dec.Failed() || (s.col_mask & ~valid_col_mask) != 0 ||
+              std::popcount(s.col_mask) < 2 ||
+              (!mc.ndv_subsets.empty() &&
+               s.col_mask <= mc.ndv_subsets.back().col_mask) ||
+              s.ndv > row_count || s.all_nn_ndv > s.ndv) {
+            return StatusError(StatusCode::kCorrupt,
+                               "TLSTEXT9 invalid ndv subset");
+          }
+          mc.ndv_subsets.push_back(s);
+        }
+      }
+      if (mc.has_mcv) {
+        const std::streamsize before = buffer.in_avail();
+        slot_t mcount = 0;
+        dec >> mcount;
+        if (dec.Failed() || mcount > kMaxMultiColMcvCount) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid mcv_count");
+        }
+        mc.mcv.reserve(mcount);
+        for (slot_t i = 0; i < mcount; ++i) {
+          MultiColMcvItem item;
+          uint8_t iflags = 0;
+          dec >> item.count >> item.base_freq >> iflags;
+          if (dec.Failed() || item.count == 0 ||
+              !std::isfinite(item.base_freq) || item.base_freq < 0.0 ||
+              item.base_freq > 1.0 || (iflags & ~uint8_t{0x01U}) != 0) {
+            return StatusError(StatusCode::kCorrupt,
+                               "TLSTEXT9 invalid MCV item header");
+          }
+          item.values.resize(k);
+          for (slot_t j = 0; j < k; ++j) {
+            dec >> item.values[j];
+            if (dec.Failed() ||
+                (!item.values[j].IsNull() &&
+                 (!IsValidStatsValueV9(item.values[j], cols[entry.cols[j]],
+                                       /*allow_nan=*/true) ||
+                  !ValueWithinCellCap(item.values[j],
+                                      kMaxMultiColMcvCellBytes)))) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "TLSTEXT9 invalid MCV cell");
+            }
+          }
+          if ((iflags & 0x01U) != 0) {
+            slot_t tmask = 0;
+            dec >> tmask >> item.tuple_hash;
+            if (dec.Failed() || tmask == 0 || (tmask & ~valid_col_mask) != 0) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "TLSTEXT9 invalid MCV trunc_col_mask");
+            }
+            item.trunc_col_mask = tmask;
+          }
+          mc.mcv.push_back(std::move(item));
+        }
+        const std::streamsize after = buffer.in_avail();
+        if (before < after ||
+            static_cast<size_t>(before - after) > kMaxMultiColMcvBytes) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 MCV section exceeds 128 KiB");
+        }
+      }
+      if (mc.has_deps) {
+        slot_t dcount = 0;
+        dec >> dcount;
+        if (dec.Failed() || dcount > kMaxMultiColDepCount) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid dep_count");
+        }
+        mc.deps.reserve(dcount);
+        for (slot_t i = 0; i < dcount; ++i) {
+          slot_t dm = 0;
+          MultiColDep d;
+          dec >> dm >> d.dep_idx >> d.degree >> d.support_rows;
+          d.det_mask = dm;
+          if (dec.Failed() || d.det_mask == 0 ||
+              (d.det_mask & ~valid_col_mask) != 0 || d.dep_idx >= k ||
+              (d.det_mask & (uint32_t{1} << d.dep_idx)) != 0 ||
+              !std::isfinite(d.degree) || d.degree < 0.0 || d.degree > 1.0 ||
+              d.support_rows == 0) {
+            return StatusError(StatusCode::kCorrupt,
+                               "TLSTEXT9 invalid dep entry");
+          }
+          for (const auto& prev : mc.deps) {
+            if (prev.det_mask == d.det_mask && prev.dep_idx == d.dep_idx) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "TLSTEXT9 duplicate dep entry");
+            }
+          }
+          mc.deps.push_back(d);
+        }
+      }
+      entry.payload = std::move(mc);
+    } else if (kind_u == 2) {
+      Cs2CorrelatedSample cs2;
+      uint8_t cs2_flags = 0, kc_count = 0;
+      dec >> cs2.hash_seed >> cs2.hash_algo >> cs2_flags >> kc_count;
+      if (dec.Failed() || cs2.hash_algo != 1 ||
+          (cs2_flags & ~uint8_t{0x03U}) != 0 || kc_count == 0 ||
+          kc_count > kMaxCs2KeyCols) {
+        return StatusError(StatusCode::kCorrupt, "TLSTEXT9 invalid CS2 header");
+      }
+      cs2.key_cols.reserve(kc_count);
+      for (uint8_t i = 0; i < kc_count; ++i) {
+        slot_t kc = 0;
+        dec >> kc;
+        if (dec.Failed() || kc >= table_cols ||
+            !std::ranges::binary_search(entry.cols, kc) ||
+            std::ranges::find(cs2.key_cols, kc) != cs2.key_cols.end()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid CS2 key_cols");
+        }
+        cs2.key_cols.push_back(kc);
+      }
+      slot_t pcount = 0;
+      dec >> cs2.threshold_u64 >> cs2.source_nn_rows >> pcount;
+      if (dec.Failed() || pcount == 0 || pcount > kMaxCs2ProjCols) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLSTEXT9 invalid CS2 proj_col_count");
+      }
+      cs2.proj_cols.reserve(pcount);
+      for (slot_t i = 0; i < pcount; ++i) {
+        slot_t pc = 0;
+        dec >> pc;
+        if (dec.Failed() || pc >= table_cols ||
+            (!cs2.proj_cols.empty() && pc <= cs2.proj_cols.back())) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid CS2 proj_cols");
+        }
+        cs2.proj_cols.push_back(pc);
+      }
+      uint32_t srows = 0;
+      dec >> srows;
+      const bool has_elided = (cs2_flags & 0x01U) != 0;
+      const bool has_ct = (cs2_flags & 0x02U) != 0;
+      if (dec.Failed() || srows > kMaxRowSampleRows || (has_ct && srows == 0)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLSTEXT9 invalid CS2 sample_rows");
+      }
+      const size_t elided_bytes = has_elided ? ((pcount + 7U) >> 3U) : 0;
+      const uint64_t total_cells = static_cast<uint64_t>(srows) * pcount;
+      const size_t ct_bytes =
+          has_ct ? static_cast<size_t>((total_cells + 7U) >> 3U) : 0;
+      const uint64_t min_row_bytes =
+          static_cast<uint64_t>(srows) * (sizeof(uint64_t) + sizeof(uint32_t)) +
+          total_cells;
+      const auto avail = static_cast<uint64_t>(
+          std::max<std::streamsize>(0, buffer.in_avail()));
+      if (elided_bytes + ct_bytes + min_row_bytes > avail) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLSTEXT9 truncated CS2 payload");
+      }
+      if (has_elided) {
+        cs2.elided_proj_mask.resize(elided_bytes);
+        stream.read(reinterpret_cast<char*>(cs2.elided_proj_mask.data()),
+                    static_cast<std::streamsize>(elided_bytes));
+        if (stream.fail() ||
+            !UnusedHighBitsZero(cs2.elided_proj_mask, pcount)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid CS2 elided_proj_mask");
+        }
+      }
+      if (has_ct) {
+        cs2.cell_trunc_mask.resize(ct_bytes);
+        stream.read(reinterpret_cast<char*>(cs2.cell_trunc_mask.data()),
+                    static_cast<std::streamsize>(ct_bytes));
+        if (stream.fail() ||
+            !UnusedHighBitsZero(cs2.cell_trunc_mask, total_cells)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid CS2 cell_trunc_mask");
+        }
+      }
+      cs2.rows.reserve(srows);
+      for (uint32_t r = 0; r < srows; ++r) {
+        Cs2SampleRow row;
+        dec >> row.key_hash >> row.weight;
+        if (dec.Failed() || row.key_hash > cs2.threshold_u64 ||
+            row.weight == 0) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid CS2 row header");
+        }
+        row.values.resize(pcount);
+        for (slot_t j = 0; j < pcount; ++j) {
+          dec >> row.values[j];
+          if (dec.Failed()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "TLSTEXT9 truncated CS2 cell");
+          }
+          const bool elided =
+              has_elided && IsMaskBitSet(cs2.elided_proj_mask, j);
+          const bool ct =
+              has_ct && IsMaskBitSet(cs2.cell_trunc_mask,
+                                     (static_cast<uint64_t>(r) * pcount) + j);
+          if (elided) {
+            if (!row.values[j].IsNull() || ct) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "TLSTEXT9 CS2 elided cell must be NULL");
+            }
+          } else if (!row.values[j].IsNull() &&
+                     (!IsValidStatsValueV9(row.values[j],
+                                           cols[cs2.proj_cols[j]],
+                                           /*allow_nan=*/true) ||
+                      !ValueWithinCellCap(row.values[j], kMaxCs2CellBytes))) {
+            return StatusError(StatusCode::kCorrupt,
+                               "TLSTEXT9 invalid CS2 cell");
+          }
+        }
+        cs2.rows.push_back(std::move(row));
+      }
+      entry.payload = std::move(cs2);
+    } else {
+      ConditionalLpNorms lp;
+      slot_t cond_col = 0, bcount = 0;
+      dec >> cond_col >> bcount;
+      const bool uncond = cond_col == kUnconditionalLpCondCol;
+      if (dec.Failed() || (uncond && (k < 2 || bcount != 1)) ||
+          (!uncond && cond_col >= table_cols) || bcount == 0 ||
+          bcount > kMaxConditionalLpBuckets) {
+        return StatusError(StatusCode::kCorrupt,
+                           "TLSTEXT9 invalid ConditionalLpNorms header");
+      }
+      lp.cond_col = cond_col;
+      lp.buckets.reserve(bcount);
+      const bool any_sampled = entry.is_sampled || table_is_sampled;
+      for (slot_t i = 0; i < bcount; ++i) {
+        ConditionalLpBucket b;
+        dec >> b.cond_kind >> b.bucket_flags >> b.exact_flags;
+        if (dec.Failed() || b.cond_kind > 4 || (b.cond_kind == 4) != uncond ||
+            (b.bucket_flags & ~uint8_t{0x0FU}) != 0 ||
+            (b.cond_kind >= 2 && b.bucket_flags != 0) ||
+            (b.cond_kind == 0 && (b.bucket_flags & 0x0AU) != 0) ||
+            (b.exact_flags & ~uint8_t{0x03U}) != 0 ||
+            ((b.exact_flags & 0x01U) != 0 && (b.exact_flags & 0x02U) == 0) ||
+            (any_sampled && b.exact_flags != 0)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid ConditionalLpBucket flags");
+        }
+        if (b.cond_kind == 0 || b.cond_kind == 1) {
+          const StatsColumnSpec& cspec = cols[cond_col];
+          dec >> b.val_lo;
+          if (dec.Failed() ||
+              !IsValidStatsValueV9(b.val_lo, cspec, /*allow_nan=*/false)) {
+            return StatusError(StatusCode::kCorrupt,
+                               "TLSTEXT9 invalid ConditionalLpBucket val_lo");
+          }
+          if (b.cond_kind == 1) {
+            dec >> b.val_hi;
+            if (dec.Failed() ||
+                !IsValidStatsValueV9(b.val_hi, cspec, /*allow_nan=*/false) ||
+                CompareUnderCollation(b.val_lo, b.val_hi,
+                                      CollationOf(cspec.collation)) > 0) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "TLSTEXT9 invalid ConditionalLpBucket val_hi");
+            }
+          }
+        }
+        dec >> b.l1 >> b.l2 >> b.l4 >> b.linf;
+        if (dec.Failed() ||
+            !ValidateColumnNormsV9(0, b.l1, b.l2, b.l4, b.linf, 0.0,
+                                   (b.exact_flags & 0x01U) != 0,
+                                   (b.exact_flags & 0x02U) != 0)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "TLSTEXT9 invalid ConditionalLpBucket norms");
+        }
+        lp.buckets.push_back(std::move(b));
+      }
+      entry.payload = std::move(lp);
+    }
+
+    if (dec.Failed() || !dec.AtEnd()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "TLSTEXT9 truncated or trailing bytes");
+    }
+    return entry;
+  } catch (...) {
+    return StatusFromCurrentException("DecodeExtendedStatV9 failed");
   }
 }
 
@@ -7514,12 +10255,13 @@ struct StreamingStatsCollector::Impl {
         has_vector_columns = true;
         is_vector_col[i] = true;
       }
-      collectors.emplace_back(col.Type(), 0, col.GetCollation(),
-                              col.IsVector());
+      collectors.emplace_back(col.Type(), 0, col.GetCollation(), col.IsVector(),
+                              kStatSampleSize, /*allow_sketch=*/true,
+                              col.IsUnsigned(), col.IsBool());
     }
     row_sample_cap =
         cc == 0 ? 0
-                : std::min(kMaxRowSampleRows,
+                : std::min(kDefaultRowSampleRows,
                            std::max<size_t>(
                                1, (size_t{4} << 20) /
                                       std::max<size_t>(1, cc * sizeof(Value))));
@@ -7804,14 +10546,7 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
   out.reserve(impl_->collectors.size());
   for (size_t i = 0; i < impl_->collectors.size(); ++i) {
     CollectedColumn c = impl_->collectors[i].Finish();
-    ColumnStats cs = ColumnStats::FromRawParts(
-        impl_->types[i], c.non_null_count, c.null_count, c.distinct_count,
-        std::move(c.histogram), std::move(c.lowest), std::move(c.highest),
-        std::move(c.most_common), c.correlation, c.degree_l2_norm,
-        c.degree_linf_norm, c.avg_width_bytes, c.collation, c.norms_exact_upper,
-        /*is_measured=*/true, c.is_non_decreasing, c.distinct_count,
-        std::move(c.hll), c.has_truncated_values);
-    out.push_back(std::move(cs));
+    out.push_back(BuildColumnStatsFromCollected(impl_->types[i], std::move(c)));
   }
   return out;
 }
@@ -7828,8 +10563,10 @@ std::string StreamingStatsCollector::FinishEncoded() const {
     bundle.row_sample =
         FinalizeRowSample(impl_->row_sample, impl_->row_sample_trunc_mask,
                           impl_->collectors.size(), &rng_copy);
+    const bool fd_exact = bundle.row_sample != nullptr &&
+                          bundle.row_sample->rows.size() == impl_->row_count;
     bundle.functional_deps = DetectFunctionalDependencies(
-        impl_->schema, bundle.columns, bundle.row_sample.get());
+        impl_->schema, bundle.columns, bundle.row_sample.get(), fd_exact);
   }
   auto encoded = EncodeTlcsStats(bundle);
   return encoded.HasValue() ? encoded.MoveValue() : std::string{};

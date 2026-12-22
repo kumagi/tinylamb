@@ -73,10 +73,10 @@ enum class TlcsDictKind : uint8_t {
   kPartialFrozen = 2,
 };
 
-// On-disk codec of the embedded TLCSST08 stats section in the meta directory.
+// On-disk codec of the embedded TLCSST09 stats section in the meta directory.
 enum class TlcsStatsCodec : uint8_t {
   kRaw = 0,
-  kZstd = 1,  // tlcs_compression Zstd frame (inner tag 'S', subtag 0x08).
+  kZstd = 1,  // tlcs_compression Zstd frame (inner tag 'S', subtag 0x09).
 };
 
 // Persistent columnar file reader/directory (`<db>.tlcs.<first_pid>`).
@@ -90,12 +90,12 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
                                                       << 20;  // 64 MiB
   static constexpr uint32_t kFormatVersion = 4;
   static constexpr uint32_t kDirGroupSize = 128;
-  // Decompressed TLCSST08 cap: writers drop larger stats (readers fall back to
+  // Decompressed TLCSST09 cap: writers drop larger stats (readers fall back to
   // scanning) and readers reject larger payloads with kCorrupt before
   // allocating (decompression-bomb guard).
   static constexpr uint32_t kMaxSerializedStatsBytes = uint32_t{64} << 20;
   static constexpr uint8_t kStatsZstdInnerTag = 0x53;
-  static constexpr uint8_t kStatsZstdInnerSubtag = 0x08;
+  static constexpr uint8_t kStatsZstdInnerSubtag = 0x09;
 
   struct ColumnSynopsis {
     bool has_null{false};
@@ -814,7 +814,7 @@ struct PendingTlcsCommit {
   std::vector<TlcsFile::DirGroupMeta> dir_groups;
   std::vector<LSTableColumnDictionary> dicts;
   std::vector<TlcsDictKind> dict_kinds;
-  // On-disk TLCSST08 payload: raw bytes for kRaw, a Zstd frame for kZstd.
+  // On-disk TLCSST09 payload: raw bytes for kRaw, a Zstd frame for kZstd.
   TlcsStatsCodec stats_codec{TlcsStatsCodec::kRaw};
   std::string serialized_column_stats;
   std::vector<TlcsFile::ColumnSynopsis> col_synopses;

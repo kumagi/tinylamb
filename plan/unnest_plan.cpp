@@ -262,15 +262,21 @@ UnnestLenEstimate EstimateUnnestLength(const TableStatistics* child_stats,
       return est;
     }
     if (const auto& sp = child_stats->RowSampleDataPtr();
-        sp != nullptr && !sp->Empty() && !sp->IsColumnTruncated(uoff)) {
+        sp != nullptr && !sp->Empty() && !sp->IsColumnElided(uoff)) {
+      const size_t ncols = child_schema->ColumnCount();
+      const bool has_cell_trunc = sp->HasAnyCellTruncated();
       size_t seen = 0;
       size_t empty_or_null = 0;
       double len_sum = 0.0;
       size_t non_empty = 0;
-      for (const Row& r : sp->rows) {
+      for (size_t ri = 0; ri < sp->rows.size(); ++ri) {
+        const Row& r = sp->rows[ri];
         if (uoff >= r.Count()) {
           seen = 0;
           break;
+        }
+        if (has_cell_trunc && sp->IsCellTruncated(ri, uoff, ncols)) {
+          continue;
         }
         const Value& v = r[uoff];
         if (v.IsNull()) {

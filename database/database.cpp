@@ -850,6 +850,10 @@ StatusOr<uint64_t> Database::TryNextDatabaseEpochBase() {
   }
 }
 
+namespace {
+bool Deserialize(std::string_view from, Table* dst);
+}  // namespace
+
 StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
                                                      size_t wal_sync_ms,
                                                      bool preallocate_new_wal) {
@@ -927,31 +931,50 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       TransactionContext stats_ctx = database->BeginReadOnlyContext();
       for (const std::string& tname : persisted_tables) {
         page_id_t first_pid = 0;
+        uint32_t expected_cols = 0;
+        bool has_tbl = false;
         uint64_t pm_mods = 0;
-        if (auto tbl_or = database->GetTable(stats_ctx, tname);
-            tbl_or.HasValue()) {
-          first_pid = tbl_or.Value().FirstPageId();
+        // Read catalog_ directly (avoiding GetTable's TLCS attach) and decode
+        // only TLSTMET9; column/FD/sample/ext subkeys stay lazy until the first
+        // GetStatistics() call.
+        if (auto cat_or = database->catalog_.ReadVisible(stats_ctx.txn_, tname);
+            cat_or.HasValue()) {
+          Table tbl;
+          if (!Deserialize(cat_or.Value(), &tbl)) {
+            return Status::kCorrupt;
+          }
+          has_tbl = true;
+          first_pid = tbl.FirstPageId();
+          expected_cols = tbl.GetSchema().ColumnCount();
           if (database->storage_ != nullptr &&
               database->storage_->pm_ != nullptr) {
-            if (const auto meta =
+            if (const auto lmeta =
                     database->storage_->pm_->GetTableLayoutMeta(first_pid);
-                meta.has_value()) {
-              pm_mods = meta->committed_mutations;
+                lmeta.has_value()) {
+              pm_mods = lmeta->committed_mutations;
             }
           }
+        } else if (cat_or.GetStatus() != Status::kNotExists) {
+          return cat_or.GetStatus();
         }
-        auto st_or = database->GetStatistics(stats_ctx, tname);
-        if (!st_or.HasValue()) {
+        auto meta_or = database->ReadStatisticsMeta(stats_ctx, tname);
+        if (meta_or.GetStatus() == Status::kNotExists) {
           continue;
         }
-        const TableStatistics& st = st_or.Value();
+        if (!meta_or.HasValue()) {
+          return meta_or.GetStatus();
+        }
+        const StatisticsMetaV9& meta = meta_or.Value();
+        if (has_tbl && meta.column_count != expected_cols) {
+          return Status::kCorrupt;
+        }
         loaded.push_back(PersistedFreshness{
             .key = AsciiToLower(tname),
             .first_pid = first_pid,
-            .rows = st.Rows(),
-            .mods = std::max(st.ModificationCount(), pm_mods),
-            .analyzed_at_ms = st.AnalyzedAtMs(),
-            .layout_generation = st.LayoutGeneration(),
+            .rows = meta.row_count,
+            .mods = std::max(meta.modification_count, pm_mods),
+            .analyzed_at_ms = meta.analyzed_at_ms,
+            .layout_generation = meta.layout_generation,
         });
       }
     }
@@ -1277,51 +1300,32 @@ std::string StatisticsSampleChunkKey(std::string_view table, slot_t chunk_idx) {
   return key;
 }
 
-struct StatisticsMetaV8 {
-  bool is_measured{false};
-  uint32_t column_count{0};
-  uint64_t row_count{0};
-  uint64_t layout_generation{0};
-  int64_t analyzed_at_ms{0};
-  uint64_t modification_count{0};
-  uint32_t sample_rows{0};
-  slot_t sample_chunks{0};
-  uint32_t fd_count{0};
-};
-
-std::string EncodeStatisticsMeta(const StatisticsMetaV8& meta) {
-  std::string encoded;
-  encoded.reserve(64);
-  Encoder encoder(encoded);
-  const uint8_t flags = meta.is_measured ? uint8_t{0x01U} : uint8_t{0};
-  encoder << kStatsMetaMagicV8 << flags << meta.column_count << meta.row_count
-          << meta.layout_generation << meta.analyzed_at_ms
-          << meta.modification_count << meta.sample_rows << meta.sample_chunks
-          << meta.fd_count;
-  return encoded;
+std::string StatisticsExtKey(std::string_view table, slot_t ext_idx) {
+  std::string key;
+  key.reserve(table.size() + 4);
+  key.append(table);
+  key.push_back('\0');
+  key.push_back('E');
+  key.push_back(static_cast<char>((ext_idx >> 8) & 0xff));
+  key.push_back(static_cast<char>(ext_idx & 0xff));
+  return key;
 }
 
-bool DecodeStatisticsMeta(std::string_view payload, StatisticsMetaV8* out) {
-  uint64_t magic = 0;
-  uint8_t flags = 0;
-  StatisticsMetaV8 m;
-  if (!RunDecoder(payload, [&](Decoder& decoder) {
-        decoder >> magic >> flags >> m.column_count >> m.row_count >>
-            m.layout_generation >> m.analyzed_at_ms >> m.modification_count >>
-            m.sample_rows >> m.sample_chunks >> m.fd_count;
-      })) {
+bool ColumnStatsMatchesMetaProofs(const ColumnStats& col, bool is_sampled,
+                                  uint64_t layout_generation) noexcept {
+  if (layout_generation == 0 && col.SynopsisFlags() != 0) {
     return false;
   }
-  if (magic != kStatsMetaMagicV8 || (flags & ~uint8_t{0x01U}) != 0 ||
-      m.column_count > kMaxStatisticsColumns ||
-      m.sample_rows > kMaxRowSampleRows ||
-      m.sample_chunks > kMaxRowSampleChunks ||
-      (m.sample_rows == 0) != (m.sample_chunks == 0) ||
-      m.fd_count > kMaxFunctionalDeps) {
-    return false;
+  if (is_sampled) {
+    if (col.IsNonDecreasing() || col.NormsExactUpper() ||
+        col.LinfExactUpper() || col.SynopsisFlags() != 0) {
+      return false;
+    }
+    if (const auto& mm = col.MinMax();
+        mm.has_value() && (mm->min_exact || mm->max_exact)) {
+      return false;
+    }
   }
-  m.is_measured = (flags & 0x01U) != 0;
-  *out = m;
   return true;
 }
 
@@ -1360,16 +1364,30 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
   // existing catalog statistics untouched.
   std::vector<std::string> encoded_cols;
   encoded_cols.reserve(stats.Columns());
+  std::vector<StatsColumnSpec> col_specs;
+  col_specs.reserve(stats.Columns());
+  const bool is_sampled = stats.IsSampled();
   for (size_t column = 0; column < stats.Columns(); ++column) {
-    ASSIGN_OR_RETURN(std::string, encoded, TryEncode(stats.Column(column)));
+    const ColumnStats& cs = stats.Column(column);
+    if (!ColumnStatsMatchesMetaProofs(cs, is_sampled,
+                                      stats.LayoutGeneration())) {
+      return Err(StatusCode::kInvalidArgument,
+                 "TLSTCOL9 layout/exactness proof incompatible with TLSTMET9");
+    }
+    ASSIGN_OR_RETURN(std::string, encoded, TryEncode(cs));
+    if (encoded.size() > kMaxStatsColBytes) {
+      return Err(StatusCode::kTooBigData,
+                 "TLSTCOL9 encoded payload exceeds 2 MiB limit");
+    }
     encoded_cols.push_back(std::move(encoded));
+    col_specs.push_back(cs.ColumnSpec());
   }
   std::string encoded_fd;
   uint32_t fd_count = 0;
   if (const auto* fds = stats.FunctionalDeps();
       fds != nullptr && !fds->empty()) {
     ASSIGN_OR_RETURN(std::string, blob,
-                     EncodeFunctionalDepsV8(*fds, stats.Columns()));
+                     EncodeFunctionalDepsV9(*fds, stats.Columns(), is_sampled));
     encoded_fd = std::move(blob);
     fd_count = static_cast<uint32_t>(fds->size());
   }
@@ -1378,22 +1396,59 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
   if (const auto& sample = stats.RowSampleDataPtr();
       sample != nullptr && !sample->Empty()) {
     ASSIGN_OR_RETURN(std::vector<std::string>, chunks,
-                     EncodeRowSampleChunksV8(*sample, stats.Columns()));
+                     EncodeRowSampleChunksV9(*sample, stats.Columns()));
     encoded_chunks = std::move(chunks);
     sample_rows = static_cast<uint32_t>(sample->rows.size());
   }
-  const StatisticsMetaV8 meta{
+  std::vector<std::string> encoded_exts;
+  if (const auto* exts = stats.ExtendedStats();
+      exts != nullptr && !exts->empty()) {
+    if (exts->size() > kMaxExtendedStatsEntries) {
+      return Err(StatusCode::kTooBigData,
+                 "TLSTEXT9 entry count exceeds maximum");
+    }
+    encoded_exts.reserve(exts->size());
+    std::unordered_set<std::string_view> seen_names;
+    size_t total_ext_bytes = 0;
+    for (const ExtendedStatEntry& entry : *exts) {
+      if (!entry.stat_name.empty() &&
+          !seen_names.insert(entry.stat_name).second) {
+        return Err(StatusCode::kInvalidArgument,
+                   "TLSTEXT9 duplicate stat_name");
+      }
+      ASSIGN_OR_RETURN(std::string, blob,
+                       EncodeExtendedStatV9(entry, col_specs,
+                                            static_cast<uint64_t>(stats.Rows()),
+                                            is_sampled));
+      if (blob.size() > kMaxExtendedStatBytes ||
+          total_ext_bytes > kMaxExtendedStatsTotalBytes - blob.size()) {
+        return Err(StatusCode::kTooBigData,
+                   "TLSTEXT9 encoded payload exceeds byte limit");
+      }
+      total_ext_bytes += blob.size();
+      encoded_exts.push_back(std::move(blob));
+    }
+  }
+  const double sample_rate =
+      !stats.IsMeasured() ? 0.0 : (is_sampled ? stats.SampleRate() : 1.0);
+  const StatisticsMetaV9 meta{
       .is_measured = stats.IsMeasured(),
+      .is_sampled = is_sampled,
       .column_count = static_cast<uint32_t>(stats.Columns()),
       .row_count = static_cast<uint64_t>(stats.Rows()),
       .layout_generation = stats.LayoutGeneration(),
       .analyzed_at_ms = stats.AnalyzedAtMs(),
       .modification_count = stats.ModificationCount(),
+      .sample_rate = sample_rate,
       .sample_rows = sample_rows,
       .sample_chunks = static_cast<slot_t>(encoded_chunks.size()),
       .fd_count = fd_count,
+      .ext_count = static_cast<slot_t>(encoded_exts.size()),
+      .physical = stats.PhysicalStats(),
+      .index_stats = stats.Indexes() != nullptr ? *stats.Indexes()
+                                                : std::vector<IndexStats>{},
   };
-  const std::string encoded_meta = EncodeStatisticsMeta(meta);
+  ASSIGN_OR_RETURN(std::string, encoded_meta, EncodeStatsMetaV9(meta));
 
   ASSIGN_OR_RETURN(std::vector<std::string>, existing_subkeys,
                    CollectStatisticsSubkeys(tree, txn, table_name));
@@ -1406,7 +1461,8 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
   mark_written();
 
   std::unordered_set<std::string> live_subkeys;
-  live_subkeys.reserve(encoded_cols.size() + encoded_chunks.size() + 1);
+  live_subkeys.reserve(encoded_cols.size() + encoded_chunks.size() +
+                       encoded_exts.size() + 1);
   for (size_t column = 0; column < encoded_cols.size(); ++column) {
     std::string key =
         StatisticsColumnKey(table_name, static_cast<slot_t>(column));
@@ -1422,6 +1478,11 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
     std::string key =
         StatisticsSampleChunkKey(table_name, static_cast<slot_t>(i));
     RETURN_IF_FAIL(UpsertStatistics(tree, txn, key, encoded_chunks[i]));
+    live_subkeys.insert(std::move(key));
+  }
+  for (size_t i = 0; i < encoded_exts.size(); ++i) {
+    std::string key = StatisticsExtKey(table_name, static_cast<slot_t>(i));
+    RETURN_IF_FAIL(UpsertStatistics(tree, txn, key, encoded_exts[i]));
     live_subkeys.insert(std::move(key));
   }
   for (const std::string& old_key : existing_subkeys) {
@@ -3295,28 +3356,34 @@ StatusOr<TableStatistics> Database::GetStatistics(
   }
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   const std::string canonical(tbl.GetSchema().Name());
-  ASSIGN_OR_RETURN(std::string, meta_bytes,
-                   statistics_.ReadVisible(ctx.txn_, canonical));
   const Schema& schema = tbl.GetSchema();
   const slot_t col_count = schema.ColumnCount();
-  StatisticsMetaV8 meta;
-  if (!DecodeStatisticsMeta(meta_bytes, &meta) ||
-      meta.column_count != col_count) {
+  ASSIGN_OR_RETURN(StatisticsMetaV9, meta, ReadStatisticsMeta(ctx, canonical));
+  if (meta.column_count != col_count) {
     return Status::kCorrupt;
   }
   std::vector<ColumnStats> columns(col_count);
   std::vector<bool> loaded_col(col_count, false);
+  size_t loaded_col_count = 0;
   std::vector<ValueType> expected_types;
   expected_types.reserve(col_count);
   for (slot_t c = 0; c < col_count; ++c) {
     expected_types.push_back(schema.GetColumn(c).Type());
   }
+  std::vector<StatsColumnSpec> col_specs(col_count);
   std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>> fds;
   bool loaded_fd = false;
   std::shared_ptr<RowSampleData> row_sample =
       meta.sample_chunks > 0 ? std::make_shared<RowSampleData>() : nullptr;
   std::vector<bool> loaded_chunk(meta.sample_chunks, false);
   size_t total_sample_bytes = 0;
+  std::shared_ptr<std::vector<ExtendedStatEntry>> ext_entries =
+      meta.ext_count > 0
+          ? std::make_shared<std::vector<ExtendedStatEntry>>(meta.ext_count)
+          : nullptr;
+  std::vector<bool> loaded_ext(meta.ext_count, false);
+  std::unordered_set<std::string> seen_ext_names;
+  size_t total_ext_bytes = 0;
 
   const std::string prefix = StatisticsSubkeyPrefix(canonical);
   const std::string end = StatisticsSubkeyEnd(canonical);
@@ -3339,18 +3406,53 @@ StatusOr<TableStatistics> Database::GetStatistics(
       if (col >= col_count || loaded_col[col]) {
         return Status::kCorrupt;
       }
-      ColumnStats stats;
-      if (!Deserialize(iter.Value(), &stats) ||
-          stats.Type() != expected_types[col]) {
+      const std::string val(iter.Value());
+      if (val.size() > kMaxStatsColBytes) {
         return Status::kCorrupt;
       }
+      ColumnStats stats;
+      if (!Deserialize(val, &stats) || stats.Type() != expected_types[col] ||
+          !ColumnStatsMatchesMetaProofs(stats, meta.is_sampled,
+                                        meta.layout_generation)) {
+        return Status::kCorrupt;
+      }
+      col_specs[col] = stats.ColumnSpec();
       columns[col] = std::move(stats);
       loaded_col[col] = true;
+      ++loaded_col_count;
+    } else if (tag == 'E' && suffix.size() == 3) {
+      // Ascending scan visits all 'C' (0x43) before 'E' (0x45).
+      const auto idx = static_cast<slot_t>(
+          (static_cast<unsigned>(static_cast<unsigned char>(suffix[1])) << 8U) |
+          static_cast<unsigned>(static_cast<unsigned char>(suffix[2])));
+      if (loaded_col_count != col_count || idx >= meta.ext_count ||
+          loaded_ext[idx] || ext_entries == nullptr) {
+        return Status::kCorrupt;
+      }
+      const std::string val(iter.Value());
+      if (val.size() > kMaxExtendedStatBytes ||
+          total_ext_bytes > kMaxExtendedStatsTotalBytes - val.size()) {
+        return Status::kCorrupt;
+      }
+      total_ext_bytes += val.size();
+      auto ext_or =
+          DecodeExtendedStatV9(val, col_specs, meta.row_count, meta.is_sampled);
+      if (!ext_or.HasValue()) {
+        return Status::kCorrupt;
+      }
+      ExtendedStatEntry entry = ext_or.MoveValue();
+      if (!entry.stat_name.empty() &&
+          !seen_ext_names.insert(entry.stat_name).second) {
+        return Status::kCorrupt;
+      }
+      (*ext_entries)[idx] = std::move(entry);
+      loaded_ext[idx] = true;
     } else if (tag == 'F' && suffix.size() == 1) {
       if (meta.fd_count == 0 || loaded_fd) {
         return Status::kCorrupt;
       }
-      auto fds_or = DecodeFunctionalDepsV8(iter.Value(), col_count);
+      auto fds_or =
+          DecodeFunctionalDepsV9(iter.Value(), col_count, meta.is_sampled);
       if (!fds_or.HasValue() || fds_or.Value().size() != meta.fd_count) {
         return Status::kCorrupt;
       }
@@ -3361,8 +3463,8 @@ StatusOr<TableStatistics> Database::GetStatistics(
       const auto idx = static_cast<slot_t>(
           (static_cast<unsigned>(static_cast<unsigned char>(suffix[1])) << 8U) |
           static_cast<unsigned>(static_cast<unsigned char>(suffix[2])));
-      if (idx >= meta.sample_chunks || loaded_chunk[idx] ||
-          row_sample == nullptr) {
+      if (loaded_col_count != col_count || idx >= meta.sample_chunks ||
+          loaded_chunk[idx] || row_sample == nullptr) {
         return Status::kCorrupt;
       }
       const std::string val(iter.Value());
@@ -3371,9 +3473,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
         return Status::kCorrupt;
       }
       total_sample_bytes += val.size();
-      if (!DecodeRowSampleChunkV8(val, col_count, expected_types,
-                                  row_sample.get())
-               .ok()) {
+      if (!DecodeRowSampleChunkV9(val, col_specs, row_sample.get()).ok()) {
         return Status::kCorrupt;
       }
       loaded_chunk[idx] = true;
@@ -3382,16 +3482,19 @@ StatusOr<TableStatistics> Database::GetStatistics(
     }
   }
   RETURN_IF_FAIL(iter.GetStatus());
-  for (slot_t column = 0; column < col_count; ++column) {
-    if (!loaded_col[column]) {
-      return Status::kCorrupt;
-    }
+  if (loaded_col_count != col_count) {
+    return Status::kCorrupt;
   }
   if (meta.fd_count > 0 && !loaded_fd) {
     return Status::kCorrupt;
   }
   for (slot_t idx = 0; idx < meta.sample_chunks; ++idx) {
     if (!loaded_chunk[idx]) {
+      return Status::kCorrupt;
+    }
+  }
+  for (slot_t idx = 0; idx < meta.ext_count; ++idx) {
+    if (!loaded_ext[idx]) {
       return Status::kCorrupt;
     }
   }
@@ -3407,7 +3510,10 @@ StatusOr<TableStatistics> Database::GetStatistics(
   TableStatistics ts(schema);
   ts.Assign(static_cast<size_t>(meta.row_count), std::move(columns),
             meta.layout_generation, meta.is_measured, std::move(row_sample),
-            std::move(fds));
+            std::move(fds), std::move(ext_entries));
+  ts.SetSampling(meta.is_sampled, meta.sample_rate);
+  ts.SetPhysicalStats(std::move(meta.physical));
+  ts.SetIndexStats(std::move(meta.index_stats));
   ts.SetAnalyzedAtMs(meta.analyzed_at_ms);
   ts.SetModificationCount(meta.modification_count);
 
@@ -3475,6 +3581,13 @@ StatusOr<TableStatistics> Database::GetStatistics(
     }
   }
   return ts;
+}
+
+StatusOr<StatisticsMetaV9> Database::ReadStatisticsMeta(
+    TransactionContext& ctx, std::string_view canonical) {
+  ASSIGN_OR_RETURN(std::string, meta_bytes,
+                   statistics_.ReadVisible(ctx.txn_, canonical));
+  return DecodeStatsMetaV9(meta_bytes);
 }
 
 Status Database::UpdateStatistics(TransactionContext& ctx,
@@ -4002,18 +4115,17 @@ void Database::FlushPendingStatsModificationCounts() {
             continue;
           }
           const std::string canonical(tbl_or.Value().GetSchema().Name());
-          auto meta_or = statistics_.ReadVisible(flush_ctx.txn_, canonical);
-          if (!meta_or.HasValue()) {
+          auto meta_or = ReadStatisticsMeta(flush_ctx, canonical);
+          if (!meta_or.HasValue() ||
+              meta_or.Value().modification_count == mods) {
             continue;
           }
-          StatisticsMetaV8 meta;
-          if (!DecodeStatisticsMeta(meta_or.Value(), &meta) ||
-              meta.modification_count == mods) {
-            continue;
-          }
+          StatisticsMetaV9 meta = meta_or.MoveValue();
           meta.modification_count = mods;
-          if (!UpsertStatistics(statistics_, flush_ctx.txn_, canonical,
-                                EncodeStatisticsMeta(meta))
+          auto enc_or = EncodeStatsMetaV9(meta);
+          if (!enc_or.HasValue() ||
+              !UpsertStatistics(statistics_, flush_ctx.txn_, canonical,
+                                enc_or.Value())
                    .ok()) {
             ok = false;
             break;
@@ -4027,8 +4139,8 @@ void Database::FlushPendingStatsModificationCounts() {
       (void)flush_ctx.txn_.Abort();
       return;
     }
-    // Meta-only flush: intentionally avoids rewriting TLSTCOL8/TLSTSMP8 or
-    // bumping SchemaEpoch (PlanCache) on routine DML checkpoints.
+    // Meta-only flush: intentionally avoids rewriting TLSTCOL9/TLSTSMP9/
+    // TLSTEXT9 or bumping SchemaEpoch (PlanCache) on routine DML checkpoints.
     if (!flush_ctx.PreCommit().ok()) {
       return;
     }
