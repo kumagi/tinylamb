@@ -61,6 +61,84 @@ StatusOr<ColumnVector> BatchExpression::Bytecode::Evaluate(
   return program->TryEvaluateBatch(input);
 }
 
+StatusOr<ColumnVector> BatchExpression::Bytecode::Evaluate(
+    const TileView& input, bool, size_t*) const {
+  // Temporary bridge until Phase 3 (3-J) retires BytecodeProgram.
+  DataChunk chunk;
+  RETURN_IF_FAIL(MaterializeTileToDataChunk(input, &chunk, nullptr,
+                                            /*populate_zone_maps=*/false));
+  return program->TryEvaluateBatch(chunk);
+}
+
+namespace {
+
+StageProgram BuildBatchStageProgram(const LambProjectionStage::Item& item) {
+  std::vector<size_t> in_cols;
+  in_cols.reserve(item.inputs.size());
+  for (const size_t c : item.inputs) {
+    if (std::ranges::find(in_cols, c) == in_cols.end()) in_cols.push_back(c);
+  }
+  const LambScalar* prog = &item.program;
+  const std::span<const LambScalar* const> projs(&prog, 1);
+  StageProgram sp = StageProgram::Build(nullptr, projs, in_cols);
+  PlanStageRegions(sp, projs);
+  return sp;
+}
+
+template <typename AppendDecimals>
+void MaybePromoteStage(LambProjectionStage::Bound* stage, size_t rows,
+                       bool reached, size_t threshold, bool& attempted,
+                       bool& cache_checked, JitCompileSink jit_sink,
+                       AppendDecimals&& append_decimals) {
+  if (attempted) return;
+  auto bind_stage = [&](auto&& resolve) {
+    std::vector<LambScalar::DecimalInput> decimals;
+    const bool has_numeric = HasNumericStageInput(stage->stage.program);
+    if (has_numeric) {
+      bool packed = false;
+      if (!append_decimals(stage->stage, decimals, &packed) || !packed) {
+        decimals.clear();
+      }
+    }
+    const std::span<const LambScalar::DecimalInput> frame(decimals);
+    const LambScalar::DecimalInputs frames =
+        decimals.empty() ? LambScalar::DecimalInputs{}
+                         : LambScalar::DecimalInputs(&frame, 1);
+    auto resolved = resolve(frames);
+    if (!resolved) return false;
+    stage->kernel = std::move(resolved);
+    stage->kernel_decimals = std::move(decimals);
+    if (has_numeric)
+      stage->decimal_kernels = std::make_shared<LambDecimalKernelCache>();
+    return true;
+  };
+  if (reached) {
+    attempted = true;
+    if (stage && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+      const StageProgram sp = BuildBatchStageProgram(stage->stage);
+      (void)bind_stage([&](LambScalar::DecimalInputs frames) {
+        auto k = JitInt64Kernels::CompileStage(stage->stage.program, nullptr,
+                                               frames, &sp);
+        jit_sink.RecordIfFresh(k);
+        return k;
+      });
+    }
+  } else if (stage && rows > 0 && threshold != SIZE_MAX && !cache_checked) {
+    cache_checked = true;
+    if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+      const StageProgram sp = BuildBatchStageProgram(stage->stage);
+      if (bind_stage([&](LambScalar::DecimalInputs frames) {
+            return JitInt64Kernels::LookupStage(stage->stage.program, nullptr,
+                                                frames, &sp);
+          })) {
+        attempted = true;
+      }
+    }
+  }
+}
+
+}  // namespace
+
 StatusOr<ColumnVector> BatchExpression::Evaluate(
     const DataChunk& input, const Schema& schema, size_t threshold,
     size_t early_threshold, size_t& jit_batches, JitCompileSink jit_sink) {
@@ -71,73 +149,45 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(
   const bool reached =
       R4bGate::ObserveRows(*rows_seen_, input.Size(), threshold,
                            early_threshold, kDefaultVectorSize);
-  if (!attempted_) {
-    auto bind_stage = [&](auto&& resolve) {
-      std::vector<LambScalar::DecimalInput> decimals;
-      const bool has_numeric = HasNumericStageInput(stage->stage.program);
-      if (has_numeric) {
-        bool packed = false;
-        if (!AppendChunkStageDecimals(input, stage->stage, decimals, &packed) ||
-            !packed) {
-          decimals.clear();
-        }
-      }
-      const std::span<const LambScalar::DecimalInput> frame(decimals);
-      const LambScalar::DecimalInputs frames =
-          decimals.empty() ? LambScalar::DecimalInputs{}
-                           : LambScalar::DecimalInputs(&frame, 1);
-      auto resolved = resolve(frames);
-      if (!resolved) return false;
-      stage->kernel = std::move(resolved);
-      stage->kernel_decimals = std::move(decimals);
-      if (has_numeric)
-        stage->decimal_kernels = std::make_shared<LambDecimalKernelCache>();
-      return true;
-    };
-    auto build_stage_program = [&]() {
-      std::vector<size_t> in_cols;
-      in_cols.reserve(stage->stage.inputs.size());
-      for (const size_t c : stage->stage.inputs) {
-        if (std::ranges::find(in_cols, c) == in_cols.end())
-          in_cols.push_back(c);
-      }
-      const LambScalar* prog = &stage->stage.program;
-      const std::span<const LambScalar* const> projs(&prog, 1);
-      StageProgram sp = StageProgram::Build(nullptr, projs, in_cols);
-      PlanStageRegions(sp, projs);
-      return sp;
-    };
-    if (reached) {
-      attempted_ = true;
-      if (stage && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-        const StageProgram sp = build_stage_program();
-        (void)bind_stage([&](LambScalar::DecimalInputs frames) {
-          auto k = JitInt64Kernels::CompileStage(stage->stage.program, nullptr,
-                                                 frames, &sp);
-          jit_sink.RecordIfFresh(k);
-          return k;
-        });
-      }
-    } else if (stage && !input.Empty() && threshold != SIZE_MAX &&
-               !cache_checked_) {
-      cache_checked_ = true;
-      if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-        const StageProgram sp = build_stage_program();
-        if (bind_stage([&](LambScalar::DecimalInputs frames) {
-              return JitInt64Kernels::LookupStage(stage->stage.program, nullptr,
-                                                  frames, &sp);
-            })) {
-          attempted_ = true;
-        }
-      }
-    }
-  }
+  MaybePromoteStage(
+      stage, input.Size(), reached, threshold, attempted_, cache_checked_,
+      jit_sink,
+      [&](const LambProjectionStage::Item& item,
+          std::vector<LambScalar::DecimalInput>& decimals, bool* packed) {
+        return AppendChunkStageDecimals(input, item, decimals, packed);
+      });
   if (stage) {
     bool attempted = false;
     // Like bytecode, Projection binds by ordinal. AdoptColumns drops names
     // when constructing the augmented CSE layout.
     auto result = stage->Evaluate(input, schema, &attempted, predicate_,
                                   nullptr, jit_sink);
+    if (attempted) ++jit_batches;
+    return result;
+  }
+  return bytecode->Evaluate(input, false, &jit_batches);
+}
+
+StatusOr<ColumnVector> BatchExpression::Evaluate(
+    const TileView& input, const Schema& schema, size_t threshold,
+    size_t early_threshold, size_t& jit_batches, JitCompileSink jit_sink) {
+  if (Empty()) return Status::kInvalidArgument;
+  auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
+  auto* bytecode = std::get_if<Bytecode>(&code_);
+  if (!rows_seen_) rows_seen_ = std::make_shared<std::atomic<size_t>>(0);
+  const bool reached =
+      R4bGate::ObserveRows(*rows_seen_, input.Size(), threshold,
+                           early_threshold, kDefaultVectorSize);
+  MaybePromoteStage(
+      stage, input.Size(), reached, threshold, attempted_, cache_checked_,
+      jit_sink,
+      [&](const LambProjectionStage::Item& item,
+          std::vector<LambScalar::DecimalInput>& decimals, bool* packed) {
+        return AppendTileStageDecimals(input, item, decimals, packed);
+      });
+  if (stage) {
+    bool attempted = false;
+    auto result = stage->Evaluate(input, schema, &attempted, nullptr, jit_sink);
     if (attempted) ++jit_batches;
     return result;
   }

@@ -30,6 +30,7 @@
 #include "expression/lamb_scalar.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/stage_program.hpp"
+#include "expression/tile_view.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
@@ -285,6 +286,10 @@ struct LambProjectionStage {
         bool require_names = true,
         const JitInt64Kernels* override_kernel = nullptr,
         JitCompileSink jit_sink = {}) const;
+    [[nodiscard]] StatusOr<ColumnVector> Evaluate(
+        const TileView& input, const Schema& schema, bool* attempted,
+        const JitInt64Kernels* override_kernel = nullptr,
+        JitCompileSink jit_sink = {}) const;
   };
   // In output order. The returned program has one binding frame and
   // explicit result IDs, including repeated uses of the same result.
@@ -393,6 +398,70 @@ inline bool AppendChunkStageDecimals(const DataChunk& input,
         const DecimalLayout dl = col.GetDecimalLayout();
         if (dl != DecimalLayout::kNone) {
           const uint8_t scale = col.DecimalScale();
+          if (scale > Numeric128::kMaxNumericScale) {
+            out.resize(base);
+            return false;
+          }
+          out[base + inst.lhs] = {dl, scale};
+          packed = true;
+        }
+      }
+    }
+  }
+  if (has_packed && packed) *has_packed = true;
+  return true;
+}
+
+// Integer-slot layout check replacing DataChunk::HasLayout / HasNamedLayout
+// inside TileView pipelines (no per-batch column-name lookup).
+[[nodiscard]] inline bool TileHasLayout(const TileView& tile,
+                                        const Schema& schema) noexcept {
+  if (tile.ColumnCount() != schema.ColumnCount()) {
+    return false;
+  }
+  for (size_t i = 0; i < tile.ColumnCount(); ++i) {
+    const TileColumnView& col = tile.Col(i);
+    if (col.is_heterogeneous || col.is_json) {
+      return false;
+    }
+    if (col.logical_type != ValueType::kNull &&
+        col.logical_type != schema.GetColumn(i).Type()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// TileView counterpart of AppendChunkStageDecimals.
+inline bool AppendTileStageDecimals(const TileView& input,
+                                    const LambProjectionStage::Item& stage,
+                                    std::vector<LambScalar::DecimalInput>& out,
+                                    bool* has_packed = nullptr) {
+  const size_t base = out.size();
+  out.resize(base + stage.program.num_inputs);
+  bool packed = false;
+  for (const auto& inst : stage.program.code) {
+    if (inst.kind != LambScalar::Kind::kInput) continue;
+    if (inst.lhs >= stage.program.num_inputs) {
+      out.resize(base);
+      return false;
+    }
+    if (inst.type == ValueType::kNumeric) {
+      if (inst.lhs >= stage.inputs.size() ||
+          stage.inputs[inst.lhs] >= input.ColumnCount()) {
+        out.resize(base);
+        return false;
+      }
+      const TileColumnView& col = input.Col(stage.inputs[inst.lhs]);
+      if (col.logical_type == ValueType::kNumeric && !col.is_heterogeneous) {
+        DecimalLayout dl = DecimalLayout::kNone;
+        if (col.phys_type.kind == PhysTypeKind::kDec64) {
+          dl = DecimalLayout::kDec64;
+        } else if (col.phys_type.kind == PhysTypeKind::kDec128) {
+          dl = DecimalLayout::kDec128;
+        }
+        if (dl != DecimalLayout::kNone) {
+          const uint8_t scale = col.phys_type.scale;
           if (scale > Numeric128::kMaxNumericScale) {
             out.resize(base);
             return false;

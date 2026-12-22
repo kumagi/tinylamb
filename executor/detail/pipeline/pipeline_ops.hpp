@@ -49,6 +49,61 @@ class EmptyPipelineSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return "Empty"; }
 };
 
+// Streams a vector of self-contained (BufferPin-owned) TileViews with
+// zero-copy whole-tile handoff and SliceInPlace sub-batch slicing.
+// Single-owner rule: pass `grant_cache` when the tiles were allocated with
+// `TileArenaBilling::kExternallyAccounted`; omit it when each tile's
+// `BufferPin` already carries its own `TileArena::FreezeToPin()` charge.
+class TileVectorSource final : public PipelineSource {
+ public:
+  explicit TileVectorSource(
+      std::vector<TileView> tiles, std::string label = "TileVector",
+      std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
+      std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache =
+          std::nullopt);
+
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return true;
+  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return total_rows_;
+  }
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* /*ctx*/) override {
+    return total_rows_ == 0 ? size_t{1} : std::max<size_t>(1, tiles_.size());
+  }
+  [[nodiscard]] std::string Describe() const override { return label_; }
+
+ private:
+  struct alignas(64) WorkerCursor {
+    size_t next_tile{0};
+    size_t tile_idx{std::numeric_limits<size_t>::max()};
+    uint32_t row_in_tile{0};
+    bool finished{false};
+  };
+
+  void ReleaseResources();
+
+  std::vector<TileView> tiles_;
+  uint64_t total_rows_{0};
+  size_t idx_{0};
+  uint32_t row_in_tile_{0};
+  size_t parallel_worker_count_{1};
+  std::atomic<size_t> finished_workers_{0};
+  std::vector<WorkerCursor> worker_cursors_;
+  std::string label_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+};
+
 class ChunkVectorSource final : public PipelineSource {
  public:
   explicit ChunkVectorSource(
@@ -241,6 +296,12 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
                                LambSelectionKernel& binding, size_t threshold,
                                std::vector<uint32_t>& rows,
                                bool require_names = true,
+                               const StageProgram* stage_program = nullptr);
+StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
+                               const Schema& schema,
+                               const LambProjectionStage::Bound& filter,
+                               LambSelectionKernel& binding, size_t threshold,
+                               std::vector<uint32_t>& rows,
                                const StageProgram* stage_program = nullptr);
 
 // Lock-free morsel-driven parallel table scan source (`PIPE-02`).
@@ -586,10 +647,18 @@ bool BindStageInputs(const DataChunk& input,
                      const LambProjectionStage::Item& stage,
                      std::vector<LambScalar::Input>& views,
                      std::vector<LambScalar::DecimalInput>* decimals = nullptr);
+bool BindStageInputs(const TileView& input,
+                     const LambProjectionStage::Item& stage,
+                     std::vector<LambScalar::Input>& views,
+                     std::vector<LambScalar::DecimalInput>* decimals = nullptr);
 // The caller binds the merged numeric inputs and reserves one Value per
 // definition. NUMERIC roots borrow the caller's arena until consumption.
 // Outputs remain private until the entire chunk succeeds.
 Status InterpretNumericRoots(const DataChunk& input,
+                             const LambProjectionStage::Bound& dag,
+                             std::span<const LambScalar::Output> results,
+                             LambStageArena* arena = nullptr);
+Status InterpretNumericRoots(const TileView& input,
                              const LambProjectionStage::Bound& dag,
                              std::span<const LambScalar::Output> results,
                              LambStageArena* arena = nullptr);

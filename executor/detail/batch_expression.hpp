@@ -31,6 +31,9 @@ class BatchExpression {
     [[nodiscard]] StatusOr<ColumnVector> Evaluate(
         const DataChunk& input, bool layout_matches,
         size_t* jit_batches = nullptr) const;
+    [[nodiscard]] StatusOr<ColumnVector> Evaluate(
+        const TileView& input, bool layout_matches = false,
+        size_t* jit_batches = nullptr) const;
   };
   using Binding =
       std::variant<std::monostate, LambProjectionStage::Bound, Bytecode>;
@@ -61,6 +64,10 @@ class BatchExpression {
                                                       size_t lhs,
                                                       const DataChunk& right,
                                                       size_t rhs);
+    [[nodiscard]] StatusOr<std::optional<bool>> Match(const TileView& left,
+                                                      uint32_t lhs,
+                                                      const TileView& right,
+                                                      uint32_t rhs);
 
    private:
     const Binding* binding_;
@@ -79,6 +86,12 @@ class BatchExpression {
   }
   [[nodiscard]] ValueType ResultType() const;
   [[nodiscard]] StatusOr<ColumnVector> Evaluate(const DataChunk& input,
+                                                const Schema& schema,
+                                                size_t threshold,
+                                                size_t early_threshold,
+                                                size_t& jit_batches,
+                                                JitCompileSink jit_sink = {});
+  [[nodiscard]] StatusOr<ColumnVector> Evaluate(const TileView& input,
                                                 const Schema& schema,
                                                 size_t threshold,
                                                 size_t early_threshold,
