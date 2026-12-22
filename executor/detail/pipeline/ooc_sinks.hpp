@@ -337,6 +337,8 @@ struct AggregateInputView {
   }
 };
 
+struct OocHashJoinContext;
+
 class OocGroupAggSink final : public PipelineSink {
  public:
   OocGroupAggSink(Schema input_schema, std::vector<Expression> group_keys,
@@ -410,6 +412,14 @@ class OocGroupAggSink final : public PipelineSink {
   void SetTopKHint(TopKHint hint) { topk_hint_ = std::move(hint); }
   [[nodiscard]] const std::optional<TopKHint>& GetTopKHint() const noexcept {
     return topk_hint_;
+  }
+  void SetSurrogateDimSource(std::shared_ptr<OocHashJoinContext> join_ctx,
+                             std::vector<slot_t> key_slots);
+  [[nodiscard]] uint64_t SurrogateFastRows() const noexcept {
+    return surrogate_fast_rows_;
+  }
+  [[nodiscard]] size_t SurrogateGroupsCreated() const noexcept {
+    return surrogate_groups_created_;
   }
   [[nodiscard]] const Schema& InputSchema() const noexcept {
     return input_schema_;
@@ -557,6 +567,7 @@ class OocGroupAggSink final : public PipelineSink {
                                                  Row* canonical_out) const;
   [[nodiscard]] StatusOr<bool> KeepsGroupRow(const Row& group_row) const;
   void ResetInt64KeyIndex() noexcept;
+  void ReleaseSurrogateState() noexcept;
   void ChargeMemBytes(size_t delta) noexcept;
   void ReleaseMemBytes(size_t delta) noexcept;
   void ResetAllMemBytes() noexcept;
@@ -653,6 +664,15 @@ class OocGroupAggSink final : public PipelineSink {
   FlatInt64GroupMap int64_group_index_;
   std::optional<size_t> int64_null_group_id_;
   uint64_t int64_fast_key_rows_{0};
+  std::shared_ptr<OocHashJoinContext> surrogate_join_ctx_;
+  std::vector<slot_t> surrogate_key_slots_;
+  std::shared_ptr<const void> surrogate_dim_holder_;
+  std::vector<uint32_t> surrogate_slot_to_gid_;
+  size_t surrogate_slot_bytes_{0};
+  bool surrogate_checked_{false};
+  bool surrogate_active_{false};
+  uint64_t surrogate_fast_rows_{0};
+  size_t surrogate_groups_created_{0};
   std::mutex non_combinable_mu_;
   std::vector<Row> raw_rows_;
   size_t mem_bytes_{0};
@@ -822,6 +842,14 @@ struct OocHashJoinSpec {
   size_t estimated_build_bytes{0};
   size_t estimated_probe_rows{1};
   std::optional<size_t> semi_reduction_max_domain_keys;
+  struct SurrogateDimSpec {
+    std::vector<slot_t> build_cols;
+    size_t max_distinct{65536};
+    size_t l2_budget_bytes{size_t{256} << 10};
+    bool case_insensitive{false};
+    bool allow_null_pad_slot{false};
+  };
+  std::optional<SurrogateDimSpec> surrogate_dim_spec;
   std::optional<HighRepeat> repeat{};
 };
 
@@ -949,6 +977,41 @@ struct OocHashJoinContext {
   PipelineJoinHashIndex::KeyMode key_mode{
       PipelineJoinHashIndex::KeyMode::kBytes};
   ValueType int_key_type{ValueType::kInt64};
+  struct SurrogateDimTable {
+    enum class Width : uint8_t { kU8 = 1, kU16 = 2, kU32 = 4 };
+    SurrogateDimTable() = default;
+    SurrogateDimTable(const SurrogateDimTable&) = delete;
+    SurrogateDimTable& operator=(const SurrogateDimTable&) = delete;
+    SurrogateDimTable(SurrogateDimTable&&) = delete;
+    SurrogateDimTable& operator=(SurrogateDimTable&&) = delete;
+    ~SurrogateDimTable();
+    std::vector<slot_t> build_cols;
+    std::vector<Collation> collations;
+    std::vector<Row> dict;
+    size_t distinct_count{0};
+    uint32_t null_pad_id{0};
+    bool has_null_pad{false};
+    Width width{Width::kU8};
+    std::vector<size_t> per_col_ndv;
+    size_t product_ndv{0};
+    bool product_overflow{false};
+    std::vector<uint8_t> ids_u8;
+    std::vector<uint16_t> ids_u16;
+    std::vector<uint32_t> ids_u32;
+    relational_detail::GroupKeyMap key_to_id;
+    size_t charged_bytes{0};
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
+    [[nodiscard]] size_t DomainSize() const noexcept {
+      return distinct_count + (has_null_pad ? 1U : 0U);
+    }
+    [[nodiscard]] uint32_t IdForBuildRow(size_t row_idx) const noexcept;
+    [[nodiscard]] const Row& ValueForId(uint32_t id) const noexcept {
+      return dict[id];
+    }
+    [[nodiscard]] std::optional<uint32_t> Lookup(
+        const Row& canonical_key) const;
+  };
+  std::shared_ptr<const SurrogateDimTable> surrogate_dim;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> resident_guard;
   std::unique_ptr<QueryMemoryGrant::LocalBatchCache> resident_grant_cache;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> semi_domain_guard;
@@ -1033,6 +1096,9 @@ class OocHashBuildSink final : public PipelineSink {
   ~OocHashBuildSink() override;
   [[nodiscard]] const OocHashJoinContext* State() const {
     return join_ctx_.get();
+  }
+  [[nodiscard]] std::shared_ptr<OocHashJoinContext> MutableState() const {
+    return join_ctx_;
   }
   Status Publish(LambValue done);
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
@@ -1286,6 +1352,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
       std::optional<LambValue> required_ready = {});
   [[nodiscard]] const OocHashJoinContext* State() const {
     return join_ctx_.get();
+  }
+  [[nodiscard]] std::shared_ptr<OocHashJoinContext> MutableState() const {
+    return join_ctx_;
   }
   [[nodiscard]] std::optional<LambValue> RequiredReady() const {
     return required_ready_;

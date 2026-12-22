@@ -3662,12 +3662,318 @@ void OocHashJoinContext::ReleaseResidentMemory() noexcept {
   ReleaseRows(build_rows, build_positions);
   FreeContainer(build_matched);
   FreeContainer(match_counts);
+  surrogate_dim.reset();
   hash_index = PipelineJoinHashIndex();
   hybrid_p0_resident = false;
   resident_grant_cache.reset();
   resident_guard.reset();
   ClearSemiDomain(*this);
 }
+
+OocHashJoinContext::SurrogateDimTable::~SurrogateDimTable() {
+  dict.clear();
+  key_to_id.clear();
+  FreeContainer(ids_u8);
+  FreeContainer(ids_u16);
+  FreeContainer(ids_u32);
+  FreeContainer(per_col_ndv);
+  if (grant_cache.has_value()) {
+    grant_cache->ReleaseAll();
+    grant_cache.reset();
+  }
+}
+
+uint32_t OocHashJoinContext::SurrogateDimTable::IdForBuildRow(
+    size_t row_idx) const noexcept {
+  switch (width) {
+    case Width::kU8:
+      return ids_u8[row_idx];
+    case Width::kU16:
+      return ids_u16[row_idx];
+    case Width::kU32:
+      return ids_u32[row_idx];
+  }
+  return 0;
+}
+
+std::optional<uint32_t> OocHashJoinContext::SurrogateDimTable::Lookup(
+    const Row& canonical_key) const {
+  const auto it = key_to_id.find(canonical_key);
+  if (it == key_to_id.end()) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(it->second);
+}
+
+namespace {
+
+bool IsSurrogateScalarType(ValueType vt) noexcept {
+  return vt != ValueType::kArray && vt != ValueType::kStruct;
+}
+
+Value CanonicalSurrogateCell(const Value& raw, Collation coll) {
+  const Value collated =
+      (coll == Collation::kCaseInsensitive && raw.type == ValueType::kVarChar &&
+       !raw.IsNull() && !raw.IsJson())
+          ? ApplyCollation(raw, Collation::kCaseInsensitive)
+          : raw;
+  return relational_detail::CanonicalDistinctValue(collated);
+}
+
+void MaybeBuildSurrogateDimTable(PipelineContext* ctx, OocHashJoinContext& jc) {
+  jc.surrogate_dim.reset();
+  if (jc.spilled || !jc.spec.surrogate_dim_spec.has_value()) {
+    return;
+  }
+  const auto& sspec = *jc.spec.surrogate_dim_spec;
+  const Schema& bschema = BuildSchema(jc.spec);
+  if (sspec.build_cols.empty() || sspec.max_distinct == 0 ||
+      sspec.l2_budget_bytes == 0) {
+    return;
+  }
+  std::vector<Collation> collations;
+  collations.reserve(sspec.build_cols.size());
+  for (const slot_t col : sspec.build_cols) {
+    if (col >= bschema.ColumnCount()) {
+      return;
+    }
+    const Column& cdef = bschema.GetColumn(col);
+    if (!IsSurrogateScalarType(cdef.Type())) {
+      return;
+    }
+    Collation coll = CollationOf(cdef.GetCollation());
+    if (sspec.case_insensitive && cdef.Type() == ValueType::kVarChar) {
+      coll = Collation::kCaseInsensitive;
+    }
+    collations.push_back(coll);
+  }
+  const size_t op_budget =
+      ctx != nullptr ? ctx->OperatorBudgetBytes() : size_t{0};
+  const size_t budget_cap = op_budget > 0
+                                ? std::min(sspec.l2_budget_bytes, op_budget / 4)
+                                : sspec.l2_budget_bytes;
+  if (budget_cap == 0) {
+    return;
+  }
+  const size_t bn = jc.BuildRowCount();
+  const bool has_null_pad =
+      sspec.allow_null_pad_slot || KeepBuildUnmatched(jc.spec) ||
+      jc.spec.kind == JoinKind::kFullOuter ||
+      (jc.spec.kind == JoinKind::kLeftOuter && !jc.spec.build_left) ||
+      (jc.spec.kind == JoinKind::kRightOuter && jc.spec.build_left);
+
+  auto table = std::make_shared<OocHashJoinContext::SurrogateDimTable>();
+  table->build_cols = sspec.build_cols;
+  table->collations = std::move(collations);
+  table->has_null_pad = has_null_pad;
+  if (ctx != nullptr) {
+    table->grant_cache.emplace(
+        &ctx->grant, ComputeOocGrantRefillBytes(budget_cap, size_t{4096}));
+  }
+  auto reserve = [&](size_t bytes) -> bool {
+    if (bytes == 0) {
+      return true;
+    }
+    if (WillAddExceed(table->charged_bytes, bytes, budget_cap)) {
+      return false;
+    }
+    if (table->grant_cache.has_value() && !table->grant_cache->Reserve(bytes)) {
+      return false;
+    }
+    table->charged_bytes += bytes;
+    return true;
+  };
+  constexpr uint32_t kNullPadSentinel = std::numeric_limits<uint32_t>::max();
+  std::vector<uint32_t> raw_ids;
+  if (!reserve(bn * sizeof(uint32_t))) {
+    return;
+  }
+  raw_ids.reserve(bn);
+  std::vector<relational_detail::DistinctValueSet> col_seen(
+      sspec.build_cols.size());
+  size_t scratch_bytes = 0;
+
+  bool aborted = false;
+  auto process_row = [&](size_t /*r*/, const auto& get_cell) {
+    if (aborted) {
+      return;
+    }
+    std::vector<Value> raw_vals;
+    std::vector<Value> canon_vals;
+    raw_vals.reserve(sspec.build_cols.size());
+    canon_vals.reserve(sspec.build_cols.size());
+    bool all_null = true;
+    for (size_t k = 0; k < sspec.build_cols.size(); ++k) {
+      Value v = get_cell(sspec.build_cols[k]);
+      if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
+          v.IsJson()) {
+        aborted = true;
+        return;
+      }
+      if (!v.IsNull()) {
+        all_null = false;
+      }
+      Value cv = CanonicalSurrogateCell(v, table->collations[k]);
+      if (col_seen[k].find(cv) == col_seen[k].end()) {
+        const size_t entry_b = 48;
+        if (!reserve(entry_b)) {
+          aborted = true;
+          return;
+        }
+        scratch_bytes += entry_b;
+        col_seen[k].insert(cv);
+      }
+      raw_vals.push_back(std::move(v));
+      canon_vals.push_back(std::move(cv));
+    }
+    if (has_null_pad && all_null) {
+      raw_ids.push_back(kNullPadSentinel);
+      return;
+    }
+    Row canon_row(std::move(canon_vals));
+    const auto it = table->key_to_id.find(canon_row);
+    if (it != table->key_to_id.end()) {
+      raw_ids.push_back(static_cast<uint32_t>(it->second));
+      return;
+    }
+    const size_t next_id = table->dict.size();
+    if (next_id >= sspec.max_distinct ||
+        next_id >= std::numeric_limits<uint32_t>::max() - 1U) {
+      aborted = true;
+      return;
+    }
+    Row dict_row(std::move(raw_vals));
+    const size_t add_bytes = EstimateRowMemoryBytes(dict_row) +
+                             EstimateRowMemoryBytes(canon_row) + 64;
+    if (!reserve(add_bytes)) {
+      aborted = true;
+      return;
+    }
+    table->key_to_id.emplace(std::move(canon_row), next_id);
+    table->dict.push_back(std::move(dict_row));
+    raw_ids.push_back(static_cast<uint32_t>(next_id));
+  };
+
+  if (!jc.build_rows.empty()) {
+    for (size_t r = 0; r < jc.build_rows.size() && !aborted; ++r) {
+      const Row& row = jc.build_rows[r];
+      process_row(r, [&](slot_t col) {
+        return col < row.Count() ? row[col] : Value();
+      });
+    }
+  } else if (jc.build_chunk.has_value() && !jc.build_chunk->Empty()) {
+    const DataChunk& chunk = *jc.build_chunk;
+    for (size_t r = 0; r < chunk.Size() && !aborted; ++r) {
+      const size_t pr = chunk.MapRowIndex(r);
+      process_row(r,
+                  [&](slot_t col) { return chunk.ColumnAt(col).ValueAt(pr); });
+    }
+  } else if (jc.build_tuples.has_value() && !jc.build_tuple_ptrs.empty()) {
+    const size_t total = jc.build_tuple_ptrs.size();
+    DataChunk batch(bschema, 1024);
+    for (size_t off = 0; off < total && !aborted; off += 1024) {
+      const size_t take = std::min<size_t>(1024, total - off);
+      batch.Reset();
+      jc.build_tuples->GatherRowsToChunk(
+          std::span<const uint8_t* const>(jc.build_tuple_ptrs.data() + off,
+                                          take),
+          &batch);
+      for (size_t r = 0; r < batch.Size() && !aborted; ++r) {
+        const size_t pr = batch.MapRowIndex(r);
+        process_row(off + r, [&](slot_t col) {
+          return batch.ColumnAt(col).ValueAt(pr);
+        });
+      }
+    }
+  }
+  if (aborted) {
+    return;
+  }
+
+  table->per_col_ndv.reserve(col_seen.size());
+  size_t prod = 1;
+  bool prod_ovf = false;
+  for (auto& cs : col_seen) {
+    const size_t d = cs.size();
+    table->per_col_ndv.push_back(d);
+    if (d > 0) {
+      if (prod > std::numeric_limits<size_t>::max() / d) {
+        prod_ovf = true;
+      } else {
+        prod *= d;
+      }
+    } else {
+      prod = 0;
+    }
+    cs.clear();
+  }
+  col_seen.clear();
+  if (scratch_bytes > 0) {
+    const size_t drop = std::min(table->charged_bytes, scratch_bytes);
+    table->charged_bytes -= drop;
+    if (table->grant_cache.has_value()) {
+      table->grant_cache->Release(drop);
+    }
+  }
+  if (prod_ovf) {
+    table->product_overflow = true;
+    return;
+  }
+  table->product_ndv = prod;
+  table->distinct_count = table->dict.size();
+  if (has_null_pad) {
+    table->null_pad_id = static_cast<uint32_t>(table->distinct_count);
+    std::vector<Value> nulls(sspec.build_cols.size());
+    Row null_row(std::move(nulls));
+    const size_t null_b = EstimateRowMemoryBytes(null_row) + 16;
+    if (!reserve(null_b)) {
+      return;
+    }
+    table->dict.push_back(std::move(null_row));
+  }
+  const size_t max_id =
+      has_null_pad
+          ? table->distinct_count
+          : (table->distinct_count > 0 ? table->distinct_count - 1 : 0);
+  if (max_id <= std::numeric_limits<uint8_t>::max()) {
+    table->width = OocHashJoinContext::SurrogateDimTable::Width::kU8;
+    table->ids_u8.resize(raw_ids.size());
+    for (size_t i = 0; i < raw_ids.size(); ++i) {
+      const uint32_t id =
+          raw_ids[i] == kNullPadSentinel ? table->null_pad_id : raw_ids[i];
+      table->ids_u8[i] = static_cast<uint8_t>(id);
+    }
+  } else if (max_id <= std::numeric_limits<uint16_t>::max()) {
+    table->width = OocHashJoinContext::SurrogateDimTable::Width::kU16;
+    table->ids_u16.resize(raw_ids.size());
+    for (size_t i = 0; i < raw_ids.size(); ++i) {
+      const uint32_t id =
+          raw_ids[i] == kNullPadSentinel ? table->null_pad_id : raw_ids[i];
+      table->ids_u16[i] = static_cast<uint16_t>(id);
+    }
+  } else {
+    table->width = OocHashJoinContext::SurrogateDimTable::Width::kU32;
+    table->ids_u32.resize(raw_ids.size());
+    for (size_t i = 0; i < raw_ids.size(); ++i) {
+      table->ids_u32[i] =
+          raw_ids[i] == kNullPadSentinel ? table->null_pad_id : raw_ids[i];
+    }
+  }
+  const size_t packed_bytes =
+      raw_ids.size() * static_cast<size_t>(table->width);
+  const size_t raw_bytes = raw_ids.size() * sizeof(uint32_t);
+  if (raw_bytes > packed_bytes) {
+    const size_t drop =
+        std::min(table->charged_bytes, raw_bytes - packed_bytes);
+    table->charged_bytes -= drop;
+    if (table->grant_cache.has_value()) {
+      table->grant_cache->Release(drop);
+    }
+  }
+  jc.surrogate_dim = std::move(table);
+}
+
+}  // namespace
 
 bool OocHashJoinContext::TryBindTupleResidual(const Expression& predicate,
                                               const Schema& schema) {
@@ -5143,6 +5449,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         jc.build_matched.assign(bn, 0);
       }
       jc.resident_guard = std::move(consumer_guard_);
+      MaybeBuildSurrogateDimTable(ctx, jc);
       return EmptySource("BuildComplete");
     }
     EnsureBuildRowsMaterialized(jc);
@@ -5211,6 +5518,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       jc.build_matched.assign(bn, 0);
     }
     jc.resident_guard = std::move(consumer_guard_);
+    MaybeBuildSurrogateDimTable(ctx, jc);
     return EmptySource("BuildComplete");
   }
   Vt first_t = Vt::kNull;
@@ -5272,6 +5580,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   RETURN_IF_FAIL(TryBuildColumnarBuildChunk(ctx, jc, mem_bytes_));
   TryBuildTupleJoinIndex(jc, mem_bytes_, budget_bytes_);
   jc.resident_guard = std::move(consumer_guard_);
+  MaybeBuildSurrogateDimTable(ctx, jc);
   return EmptySource("BuildComplete");
 }
 

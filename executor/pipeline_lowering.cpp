@@ -866,6 +866,88 @@ void ScheduleHashBuild(PipelineGraph* graph, const LambOp& producer,
   }
 }
 
+void TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
+                         const LambReduceSpec& spec,
+                         const shared_ptr<OocGroupAggSink>& sink) {
+  if (spec.groups.empty() || spec.stream_aggregate ||
+      stream.source == nullptr) {
+    return;
+  }
+  auto* probe = Dyn<OocAdaptiveHashProbeSource>(stream.source.get());
+  if (probe == nullptr) {
+    return;
+  }
+  for (const auto& op : stream.operators) {
+    if (Dyn<FilterOp>(op.get()) == nullptr) {
+      return;
+    }
+  }
+  auto jc = probe->MutableState();
+  if (!jc || jc->spec.surrogate_dim_spec.has_value()) {
+    return;
+  }
+  const JK kind = jc->spec.kind;
+  if (kind != JK::kInner && kind != JK::kLeftOuter && kind != JK::kRightOuter &&
+      kind != JK::kFullOuter) {
+    return;
+  }
+  const size_t lw = jc->spec.left_schema.ColumnCount();
+  const auto& layout = jc->output_layout.slots;
+  vector<slot_t> build_cols;
+  vector<slot_t> agg_key_slots;
+  build_cols.reserve(spec.groups.size());
+  agg_key_slots.reserve(spec.groups.size());
+  for (const auto& ne : spec.groups) {
+    const auto slot = ResolveColumnExprOffset(stream.schema, ne.expression);
+    if (!slot.has_value()) {
+      return;
+    }
+    const size_t raw_slot =
+        layout.empty() ? *slot
+                       : (*slot < layout.size() ? layout[*slot] : SIZE_MAX);
+    if (raw_slot == SIZE_MAX) {
+      return;
+    }
+    const bool in_left = raw_slot < lw;
+    if (in_left != jc->spec.build_left) {
+      return;
+    }
+    const size_t bcol = in_left ? raw_slot : (raw_slot - lw);
+    const Schema& bschema =
+        jc->spec.build_left ? jc->spec.left_schema : jc->spec.right_schema;
+    if (bcol >= bschema.ColumnCount()) {
+      return;
+    }
+    const ValueType vt = bschema.GetColumn(bcol).Type();
+    if (vt == VT::kArray || vt == VT::kStruct) {
+      return;
+    }
+    build_cols.push_back(static_cast<slot_t>(bcol));
+    agg_key_slots.push_back(static_cast<slot_t>(*slot));
+  }
+  const bool allow_null_pad =
+      kind == JK::kFullOuter ||
+      (kind == JK::kLeftOuter && !jc->spec.build_left) ||
+      (kind == JK::kRightOuter && jc->spec.build_left);
+  OocHashJoinSpec::SurrogateDimSpec sspec;
+  sspec.build_cols = std::move(build_cols);
+  sspec.case_insensitive = spec.case_insensitive;
+  sspec.allow_null_pad_slot = allow_null_pad;
+  if (graph->state_plan) {
+    graph->state_plan->Add([jc, sspec, sink,
+                            agg_key_slots](PipelineSlots& slots) {
+      auto local_jc = slots.Get(jc);
+      auto local_sink = slots.Get(sink);
+      if (local_jc && local_sink) {
+        local_jc->spec.surrogate_dim_spec = sspec;
+        local_sink->SetSurrogateDimSource(std::move(local_jc), agg_key_slots);
+      }
+    });
+  }
+  jc->spec.surrogate_dim_spec = std::move(sspec);
+  sink->SetSurrogateDimSource(std::move(jc), std::move(agg_key_slots));
+}
+
 shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph, const LambOp& agg,
                                         const Schema& input_schema,
                                         vector<Expression> group_key_exprs,
@@ -2439,6 +2521,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         auto sink = MakeAggSink(
             graph, ins, out->schema, std::move(group_key_exprs),
             std::move(agg_owners), raw_schema, std::move(input_slots), true);
+        TryWireSurrogateDim(graph, *out, spec, sink);
         RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                    ins.label, raw_schema, false,
                                                    ins.Completion(id)));
@@ -2512,6 +2595,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     auto sink =
         MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
                     std::move(agg_owners), agg_schema, std::move(input_slots));
+    TryWireSurrogateDim(graph, *out, spec, sink);
     const auto label = sink->Describe();
     RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                label, agg_schema, false,

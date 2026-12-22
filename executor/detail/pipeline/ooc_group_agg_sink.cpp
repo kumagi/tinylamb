@@ -5474,6 +5474,7 @@ OocGroupAggSink::~OocGroupAggSink() {
   compact_.reset();
   agg_table_.reset();
   ResetInt64KeyIndex();
+  ReleaseSurrogateState();
   ResetAllMemBytes();
   ReleaseCompactMissBuf();
   raw_rows_.clear();
@@ -5580,6 +5581,28 @@ void OocGroupAggSink::SetInputFilter(Expression predicate) {
 StatusOr<bool> OocGroupAggSink::KeepsGroupRow(const Row& group_row) const {
   return EvaluateHavingOnRow(having_predicate_, having_conjuncts_,
                              output_schema_, group_row);
+}
+
+void OocGroupAggSink::SetSurrogateDimSource(
+    std::shared_ptr<OocHashJoinContext> join_ctx,
+    std::vector<slot_t> key_slots) {
+  surrogate_join_ctx_ = std::move(join_ctx);
+  surrogate_key_slots_ = std::move(key_slots);
+  surrogate_checked_ = false;
+  surrogate_active_ = false;
+}
+
+void OocGroupAggSink::ReleaseSurrogateState() noexcept {
+  surrogate_active_ = false;
+  std::vector<uint32_t>().swap(surrogate_slot_to_gid_);
+  if (surrogate_slot_bytes_ > 0) {
+    ReleaseMemBytes(surrogate_slot_bytes_);
+    if (grant_cache_.has_value()) {
+      grant_cache_->Release(surrogate_slot_bytes_);
+    }
+    surrogate_slot_bytes_ = 0;
+  }
+  surrogate_dim_holder_.reset();
 }
 
 void OocGroupAggSink::ResetInt64KeyIndex() noexcept {
@@ -5898,6 +5921,8 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   child->child_stages_ = child_stages_;
   child->row_operand_ = row_operand_;
   child->weight_operand_ = weight_operand_;
+  child->surrogate_join_ctx_ = surrogate_join_ctx_;
+  child->surrogate_key_slots_ = surrogate_key_slots_;
   child->partition_.Attach(partition_budget_);
   child->worker_count_ = worker_count_;
   RETURN_IF_FAIL(child->InitSingleWorker(ctx, per_worker_budget_,
@@ -5988,6 +6013,9 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     shared_key_reads_ += workers_[wi]->shared_key_reads_;
     lamb_agg_batches_ += workers_[wi]->lamb_agg_batches_;
     lamb_agg_jit_attempts_ += workers_[wi]->lamb_agg_jit_attempts_;
+    surrogate_fast_rows_ += workers_[wi]->surrogate_fast_rows_;
+    surrogate_groups_created_ += workers_[wi]->surrogate_groups_created_;
+    workers_[wi]->ReleaseSurrogateState();
     if (workers_[wi]->partition_.Partitioned()) {
       any_spilled = true;
       spilled_workers.push_back(wi);
@@ -6226,6 +6254,7 @@ Status OocGroupAggSink::FlushPartialTableInto(RecursivePartitioner* target) {
 }
 
 Status OocGroupAggSink::FlushPartialTableToPartitioner() {
+  ReleaseSurrogateState();
   return FlushPartialTableInto(partitioner_.get());
 }
 
@@ -7932,8 +7961,131 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       return FlushPartialTableToPartitioner();
     };
 
-    if (int64_key_index_active_ && group_keys_.size() == 1 &&
-        group_key_slots_[0].has_value()) {
+    if (!surrogate_checked_ && surrogate_join_ctx_ != nullptr &&
+        !partition_.Partitioned() && !always_spill && agg_table_->empty()) {
+      surrogate_checked_ = true;
+      const auto& sdim = surrogate_join_ctx_->surrogate_dim;
+      if (!surrogate_join_ctx_->spilled && sdim != nullptr &&
+          sdim->build_cols.size() == surrogate_key_slots_.size() &&
+          !sdim->build_cols.empty() &&
+          std::ranges::all_of(surrogate_key_slots_, [&](slot_t slot) {
+            return slot < input.ColumnCount();
+          })) {
+        const size_t dom = sdim->DomainSize();
+        const size_t slot_bytes = dom * sizeof(uint32_t);
+        if (!WillAddExceed(mem_bytes_, slot_bytes, budget_bytes_) &&
+            (!grant_cache_.has_value() || grant_cache_->Reserve(slot_bytes))) {
+          surrogate_slot_to_gid_.assign(dom,
+                                        std::numeric_limits<uint32_t>::max());
+          surrogate_slot_bytes_ = slot_bytes;
+          ChargeMemBytes(slot_bytes);
+          surrogate_dim_holder_ = sdim;
+          surrogate_active_ = true;
+          int64_key_index_active_ = false;
+        }
+      }
+    }
+    size_t surrogate_fallback_idx = 0;
+    if (surrogate_active_) {
+      const auto* sdim =
+          static_cast<const OocHashJoinContext::SurrogateDimTable*>(
+              surrogate_dim_holder_.get());
+      constexpr uint32_t kEmptySlot = std::numeric_limits<uint32_t>::max();
+      std::vector<Value> canon_vals;
+      canon_vals.reserve(sdim->build_cols.size());
+      bool fell_back = false;
+      for (size_t idx = 0; idx < active_rows; ++idx) {
+        if (idx > 0 && (idx & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        const size_t r = use_selection
+                             ? static_cast<size_t>(input_filter_selected_[idx])
+                             : idx;
+        const size_t pr = input.MapRowIndex(r);
+        canon_vals.clear();
+        bool all_null = true;
+        bool bad_type = false;
+        for (size_t k = 0; k < surrogate_key_slots_.size(); ++k) {
+          Value v = input.ColumnAt(surrogate_key_slots_[k]).ValueAt(pr);
+          if (v.type == VT::kArray || v.type == VT::kStruct || v.IsJson()) {
+            bad_type = true;
+            break;
+          }
+          if (!v.IsNull()) {
+            all_null = false;
+          }
+          const Collation coll = sdim->collations[k];
+          if (coll == Collation::kCaseInsensitive && v.type == VT::kVarChar &&
+              !v.IsNull()) {
+            v = ApplyCollation(v, Collation::kCaseInsensitive);
+          }
+          canon_vals.push_back(relational_detail::CanonicalDistinctValue(v));
+        }
+        uint32_t id = kEmptySlot;
+        if (!bad_type) {
+          if (sdim->has_null_pad && all_null) {
+            id = sdim->null_pad_id;
+          } else {
+            Row lookup_row(canon_vals);
+            if (auto found = sdim->Lookup(lookup_row)) {
+              id = *found;
+            }
+          }
+        }
+        if (id == kEmptySlot || id >= surrogate_slot_to_gid_.size()) {
+          ReleaseSurrogateState();
+          surrogate_fallback_idx = idx;
+          fell_back = true;
+          break;
+        }
+        uint32_t gid = surrogate_slot_to_gid_[id];
+        if (gid == kEmptySlot) {
+          const Row& restored_key = sdim->ValueForId(id);
+          const size_t est_cost = EstimateAggGroupCost(
+              EstimateRowMemoryBytes(restored_key), aggregates_, 64);
+          const bool reserved =
+              !grant_cache_.has_value() || grant_cache_->Reserve(est_cost);
+          if ((!reserved || would_exceed_for(est_cost)) &&
+              !agg_table_->empty()) {
+            if (reserved && grant_cache_.has_value()) {
+              grant_cache_->Release(est_cost);
+            }
+            RETURN_IF_FAIL(EnsurePartitioner(ctx));
+            RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+            surrogate_fallback_idx = idx;
+            fell_back = true;
+            break;
+          }
+          size_t created_gid = 0;
+          RETURN_IF_FAIL(RunAllocSafeWithRollback(
+              [&]() -> Status {
+                ASSIGN_OR_RETURN(
+                    size_t, cgid,
+                    agg_table_->FindOrCreate(restored_key.values_));
+                created_gid = cgid;
+                return Status::kSuccess;
+              },
+              [&]() {
+                if (reserved && grant_cache_.has_value()) {
+                  grant_cache_->Release(est_cost);
+                }
+              }));
+          gid = static_cast<uint32_t>(created_gid);
+          surrogate_slot_to_gid_[id] = gid;
+          ChargeMemBytes(est_cost);
+          ++surrogate_groups_created_;
+          ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+        }
+        RETURN_IF_FAIL(agg_table_->Accumulate(gid, input.RowAt(r)));
+        ++surrogate_fast_rows_;
+      }
+      if (!fell_back) {
+        return Status::kSuccess;
+      }
+    }
+
+    if (surrogate_fallback_idx == 0 && int64_key_index_active_ &&
+        group_keys_.size() == 1 && group_key_slots_[0].has_value()) {
       const slot_t key_slot = *group_key_slots_[0];
       bool use_fast_int64 = false;
       if (key_slot < input.ColumnCount()) {
@@ -8108,7 +8260,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     }
 
     Row key;
-    for (size_t idx = 0; idx < active_rows; ++idx) {
+    for (size_t idx = surrogate_fallback_idx; idx < active_rows; ++idx) {
       if (idx > 0 && (idx & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
@@ -8298,6 +8450,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   // are referenced by `agg_table_`) until `agg_table_` is explicitly destroyed.
   std::unique_ptr<OocGroupAggSink> adopted_base_worker;
   const ScopeExit destroy_adopted_table([&]() noexcept {
+    ReleaseSurrogateState();
     if (adopted_base_worker != nullptr) {
       compact_.reset();
       agg_table_.reset();
@@ -9918,6 +10071,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
           << " lamb_agg_jit_attempts=" << lamb_agg_jit_attempts_ << "]";
     if (shared_key_reads_)
       out << " [lamb_agg_key_reads=" << shared_key_reads_ << "]";
+    if (surrogate_fast_rows_ > 0)
+      out << " [surrogate_dim_rows=" << surrogate_fast_rows_
+          << " surrogate_dim_groups=" << surrogate_groups_created_ << "]";
     if (child_stages_ && child_stages_->dag)
       out << " [lamb_agg_dag_defs="
           << child_stages_->dag->stage.program.code.size() << "]";

@@ -2535,5 +2535,261 @@ TEST(PipelineP3aTest, R4aSingletonReduceSkipsGroupingAndPreservesSemantics) {
   }
 }
 
+TEST(PipelineP3aTest,
+     K8SurrogateDimIdCoversInnerLeftOuterCiDupesBudgetAndZeroLeak) {
+  const Schema fact_sc(
+      "f", {Column("dk", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema dim_sc("d", {Column("k", ValueType::kInt64),
+                            Column("region", ValueType::kVarChar)});
+
+  auto run_join_agg =
+      [&](JoinKind kind, std::vector<Row> fact_rows, std::vector<Row> dim_rows,
+          bool ci, size_t max_distinct = 65536,
+          size_t l2_budget = size_t{256} << 10,
+          size_t* out_surrogate_rows = nullptr,
+          std::shared_ptr<const OocHashJoinContext::SurrogateDimTable>*
+              out_table = nullptr) -> std::vector<Row> {
+    Schema dsc = dim_sc;
+    if (ci) {
+      Column rc("region", ValueType::kVarChar);
+      rc.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+      dsc = Schema("d", {Column("k", ValueType::kInt64), std::move(rc)});
+    }
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = fact_sc;
+    spec.right_schema = dsc;
+    spec.kind = kind;
+    spec.build_left = false;
+    OocHashJoinSpec::SurrogateDimSpec sspec;
+    sspec.build_cols = {1};
+    sspec.max_distinct = max_distinct;
+    sspec.l2_budget_bytes = l2_budget;
+    sspec.case_insensitive = ci;
+    sspec.allow_null_pad_slot =
+        (kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter);
+    spec.surrogate_dim_spec = std::move(sspec);
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+
+    QueryMemoryCoordinator coord(nullptr);
+    auto grant_or = coord.AcquireGrant(size_t{8} << 20, size_t{64} << 10);
+    EXPECT_TRUE(grant_or.HasValue());
+    PipelineContext ctx(nullptr, grant_or.MoveValue(), 1);
+    std::vector<Row> result;
+    {
+      OocHashBuildSink build(jc);
+      EXPECT_SUCCESS(build.Init(&ctx, 1));
+      DataChunk dchunk(dsc, 1024);
+      for (const Row& r : dim_rows) {
+        dchunk.Append(r);
+        if (dchunk.Size() == 1024) {
+          EXPECT_SUCCESS(build.Consume(&ctx, 0, dchunk));
+          dchunk.Reset();
+        }
+      }
+      if (!dchunk.Empty()) {
+        EXPECT_SUCCESS(build.Consume(&ctx, 0, dchunk));
+      }
+      EXPECT_SUCCESS(build.Combine(&ctx));
+      auto done_or = build.Finalize(&ctx);
+      EXPECT_TRUE(done_or.HasValue());
+      if (out_table != nullptr) {
+        *out_table = jc->surrogate_dim;
+      }
+
+      DataChunk fchunk(fact_sc, 1024);
+      std::vector<Row> fchunks_rows = std::move(fact_rows);
+      auto probe_src =
+          std::make_shared<RowVectorSource>(std::move(fchunks_rows), "Fact");
+      OocAdaptiveHashProbeSource probe(jc, probe_src, {}, "Probe");
+      EXPECT_SUCCESS(probe.Open(&ctx));
+
+      const Schema join_sc(
+          "j", {Column("dk", ValueType::kInt64), Column("v", ValueType::kInt64),
+                Column("k", ValueType::kInt64), dsc.GetColumn(1)});
+      const Schema agg_sc("a",
+                          {dsc.GetColumn(1), Column("s", ValueType::kInt64),
+                           Column("c", ValueType::kInt64)});
+      OocGroupAggSink agg(
+          join_sc, {ColumnValueExp(ColumnName("j", "region"))},
+          {AggregateExpressionExp(AggregationType::kSum,
+                                  ColumnValueExp(ColumnName("j", "v"))),
+           AggregateExpressionExp(AggregationType::kCount, Expression())},
+          agg_sc, "K8Agg");
+      agg.SetSurrogateDimSource(jc, {3});
+      EXPECT_SUCCESS(agg.Init(&ctx, 1));
+
+      DataChunk batch(join_sc, 256);
+      while (true) {
+        auto has = probe.NextBatch(&ctx, &batch, 256);
+        EXPECT_TRUE(has.HasValue());
+        if (!has.HasValue() || !has.Value()) break;
+        EXPECT_SUCCESS(agg.Consume(&ctx, 0, batch));
+        batch.Reset();
+      }
+      EXPECT_SUCCESS(agg.Combine(&ctx));
+      auto out_src_or = agg.Finalize(&ctx);
+      EXPECT_TRUE(out_src_or.HasValue());
+      if (out_surrogate_rows != nullptr) {
+        *out_surrogate_rows = agg.SurrogateFastRows();
+      }
+      auto out_src = out_src_or.MoveValue();
+      EXPECT_SUCCESS(out_src->Open(&ctx));
+      DataChunk obatch(agg_sc, 64);
+      while (true) {
+        auto has = out_src->NextBatch(&ctx, &obatch, 64);
+        EXPECT_TRUE(has.HasValue());
+        if (!has.HasValue() || !has.Value()) break;
+        for (size_t r = 0; r < obatch.Size(); ++r) {
+          result.push_back(obatch.RowAt(r));
+        }
+        obatch.Reset();
+      }
+    }
+    jc.reset();
+    if (out_table != nullptr) {
+      out_table->reset();
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    std::ranges::sort(result, [](const Row& a, const Row& b) {
+      if (a[0].IsNull() != b[0].IsNull()) return !a[0].IsNull();
+      if (a[0].IsNull()) return false;
+      return a[0].value.varchar_value < b[0].value.varchar_value;
+    });
+    return result;
+  };
+
+  // 1. INNER join with duplicate dim region strings (u8, shared surrogate ID).
+  {
+    uint64_t fast_rows = 0;
+    std::shared_ptr<const OocHashJoinContext::SurrogateDimTable> tbl;
+    const auto out =
+        run_join_agg(JoinKind::kInner,
+                     {Row({Value(int64_t{1}), Value(int64_t{10})}),
+                      Row({Value(int64_t{2}), Value(int64_t{20})}),
+                      Row({Value(int64_t{3}), Value(int64_t{5})}),
+                      Row({Value(int64_t{99}), Value(int64_t{100})})},
+                     {Row({Value(int64_t{1}), Value("east")}),
+                      Row({Value(int64_t{2}), Value("east")}),
+                      Row({Value(int64_t{3}), Value("west")})},
+                     /*ci=*/false, 65536, size_t{256} << 10, &fast_rows, &tbl);
+    EXPECT_EQ(fast_rows, 3U);
+    ASSERT_EQ(out.size(), 2U);
+    EXPECT_EQ(out[0],
+              Row({Value("east"), Value(int64_t{30}), Value(int64_t{2})}));
+    EXPECT_EQ(out[1],
+              Row({Value("west"), Value(int64_t{5}), Value(int64_t{1})}));
+    (void)tbl;
+  }
+
+  // 2. LEFT OUTER join: unmatched probe rows map to reserved ID D (NULL pad),
+  //    coalescing with any real NULL dim row cleanly.
+  {
+    uint64_t fast_rows = 0;
+    const auto out =
+        run_join_agg(JoinKind::kLeftOuter,
+                     {Row({Value(int64_t{1}), Value(int64_t{10})}),
+                      Row({Value(int64_t{2}), Value(int64_t{7})}),
+                      Row({Value(int64_t{99}), Value(int64_t{100})})},
+                     {Row({Value(int64_t{1}), Value("north")}),
+                      Row({Value(int64_t{2}), Value()})},
+                     /*ci=*/false, 65536, size_t{256} << 10, &fast_rows);
+    EXPECT_EQ(fast_rows, 3U);
+    ASSERT_EQ(out.size(), 2U);
+    EXPECT_EQ(out[0],
+              Row({Value("north"), Value(int64_t{10}), Value(int64_t{1})}));
+    EXPECT_EQ(out[1], Row({Value(), Value(int64_t{107}), Value(int64_t{2})}));
+  }
+
+  // 3. und:ci collation folds "Alpha" and "alpha" to one surrogate ID.
+  {
+    uint64_t fast_rows = 0;
+    const auto out =
+        run_join_agg(JoinKind::kInner,
+                     {Row({Value(int64_t{1}), Value(int64_t{3})}),
+                      Row({Value(int64_t{2}), Value(int64_t{4})})},
+                     {Row({Value(int64_t{1}), Value("Alpha")}),
+                      Row({Value(int64_t{2}), Value("alpha")})},
+                     /*ci=*/true, 65536, size_t{256} << 10, &fast_rows);
+    EXPECT_EQ(fast_rows, 2U);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0][1], Value(int64_t{7}));
+    EXPECT_EQ(out[0][2], Value(int64_t{2}));
+  }
+
+  // 4. L2 budget cap & max_distinct cap gracefully fall back (0 fast rows)
+  //    with exact parity and zero leaked grant bytes.
+  {
+    uint64_t fast_rows = 0;
+    const auto out = run_join_agg(JoinKind::kInner,
+                                  {Row({Value(int64_t{1}), Value(int64_t{1})}),
+                                   Row({Value(int64_t{2}), Value(int64_t{2})}),
+                                   Row({Value(int64_t{3}), Value(int64_t{3})})},
+                                  {Row({Value(int64_t{1}), Value("a")}),
+                                   Row({Value(int64_t{2}), Value("b")}),
+                                   Row({Value(int64_t{3}), Value("c")})},
+                                  /*ci=*/false, /*max_distinct=*/2,
+                                  size_t{256} << 10, &fast_rows);
+    EXPECT_EQ(fast_rows, 0U);
+    ASSERT_EQ(out.size(), 3U);
+  }
+  {
+    uint64_t fast_rows = 0;
+    const auto out = run_join_agg(
+        JoinKind::kInner,
+        {Row({Value(int64_t{1}), Value(int64_t{1})}),
+         Row({Value(int64_t{2}), Value(int64_t{2})})},
+        {Row({Value(int64_t{1}), Value("very_long_dim_string_0")}),
+         Row({Value(int64_t{2}), Value("very_long_dim_string_1")})},
+        /*ci=*/false, /*max_distinct=*/65536, /*l2_budget=*/64, &fast_rows);
+    EXPECT_EQ(fast_rows, 0U);
+    ASSERT_EQ(out.size(), 2U);
+  }
+
+  // 5. kU16 width (> 255 distinct dim values) and direct width/null_pad check.
+  {
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = fact_sc;
+    spec.right_schema = dim_sc;
+    spec.kind = JoinKind::kLeftOuter;
+    spec.surrogate_dim_spec =
+        OocHashJoinSpec::SurrogateDimSpec{.build_cols = {1},
+                                          .max_distinct = 65536,
+                                          .l2_budget_bytes = size_t{256} << 10,
+                                          .case_insensitive = false,
+                                          .allow_null_pad_slot = true};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{8} << 20, size_t{64} << 10));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    {
+      OocHashBuildSink build(jc);
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      DataChunk dchunk(dim_sc, 512);
+      for (int64_t i = 0; i < 300; ++i) {
+        dchunk.Append(Row({Value(i), Value("r_" + std::to_string(i))}));
+      }
+      ASSERT_SUCCESS(build.Consume(&ctx, 0, dchunk));
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+      ASSERT_NE(jc->surrogate_dim, nullptr);
+      EXPECT_EQ(jc->surrogate_dim->distinct_count, 300U);
+      EXPECT_TRUE(jc->surrogate_dim->has_null_pad);
+      EXPECT_EQ(jc->surrogate_dim->null_pad_id, 300U);
+      EXPECT_EQ(jc->surrogate_dim->width,
+                OocHashJoinContext::SurrogateDimTable::Width::kU16);
+      EXPECT_EQ(jc->surrogate_dim->IdForBuildRow(0), 0U);
+      EXPECT_EQ(jc->surrogate_dim->IdForBuildRow(299), 299U);
+    }
+    jc.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
