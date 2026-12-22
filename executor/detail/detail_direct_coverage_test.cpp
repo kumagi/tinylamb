@@ -1808,6 +1808,90 @@ TEST(DetailDirectCoverageTest, PartialNumericSumAvgDeferredOverflowAndCorrupt) {
   EXPECT_EQ(fc5.Add(Value::Bytes(bad_narrow_mag)), Status::kCorrupt);
 }
 
+TEST(DetailDirectCoverageTest, PartialAggModeCombineChainsExactness) {
+  using relational_detail::AggregateAccumulator;
+  auto make_agg = [](AggregationType at, PartialAggMode mode,
+                     const std::string& elem) {
+    auto a =
+        std::make_shared<AggregateExpression>(at, ColumnValueExp("x"), false);
+    a->SetPartialMode(mode);
+    a->SetArrayElementSqlType(elem);
+    return a;
+  };
+  auto fold = [](const AggregateExpression& expr,
+                 std::initializer_list<Value> vals) -> StatusOr<Value> {
+    AggregateAccumulator acc(&expr);
+    for (const Value& v : vals) RETURN_IF_FAIL(acc.Add(v));
+    return acc.TryFinish();
+  };
+
+  // INT64 SUM: kPartial -> kCombine -> kCombine -> kFinal (plus non-BYTES err).
+  const auto si_p =
+      make_agg(AggregationType::kSum, PartialAggMode::kPartial, "INT64");
+  const auto si_c =
+      make_agg(AggregationType::kSum, PartialAggMode::kCombine, "INT64");
+  const auto si_f =
+      make_agg(AggregationType::kSum, PartialAggMode::kFinal, "INT64");
+  ASSIGN_OR_ASSERT_FAIL(Value, i1, fold(*si_p, {Value(INT64_MAX)}));
+  ASSIGN_OR_ASSERT_FAIL(Value, i2, fold(*si_p, {Value(int64_t{5})}));
+  ASSIGN_OR_ASSERT_FAIL(Value, i3, fold(*si_p, {Value(int64_t{-10})}));
+  ASSIGN_OR_ASSERT_FAIL(Value, ic1, fold(*si_c, {i1, i2}));
+  ASSERT_EQ(ic1.type, ValueType::kBytes);
+  ASSIGN_OR_ASSERT_FAIL(Value, ic2, fold(*si_c, {ic1, Value(), i3}));
+  ASSIGN_OR_ASSERT_FAIL(Value, i_out, fold(*si_f, {ic2}));
+  EXPECT_EQ(i_out, Value(INT64_MAX - 5));
+  EXPECT_FALSE(fold(*si_c, {Value(int64_t{1})}).HasValue());
+  ASSIGN_OR_ASSERT_FAIL(Value, ic_null, fold(*si_c, {Value(), Value()}));
+  EXPECT_TRUE(ic_null.IsNull());
+
+  // UINT64 SUM: kCombine defers UINT64_MAX overflow until kFinal.
+  const auto su_p =
+      make_agg(AggregationType::kSum, PartialAggMode::kPartial, "UINT64");
+  const auto su_c =
+      make_agg(AggregationType::kSum, PartialAggMode::kCombine, "UINT64");
+  const auto su_f =
+      make_agg(AggregationType::kSum, PartialAggMode::kFinal, "UINT64");
+  const Value umax = Value(static_cast<int64_t>(UINT64_MAX)).WithUnsigned();
+  ASSIGN_OR_ASSERT_FAIL(Value, u1, fold(*su_p, {umax}));
+  ASSIGN_OR_ASSERT_FAIL(Value, u2, fold(*su_p, {umax}));
+  ASSIGN_OR_ASSERT_FAIL(Value, uc, fold(*su_c, {u1, u2}));
+  ASSERT_EQ(uc.type, ValueType::kBytes);
+  EXPECT_FALSE(fold(*su_f, {uc}).HasValue());
+
+  // FLOAT64 AVG: exact cancellation across kPartial -> kCombine -> kFinal.
+  const auto ad_p =
+      make_agg(AggregationType::kAvg, PartialAggMode::kPartial, "FLOAT64");
+  const auto ad_c =
+      make_agg(AggregationType::kAvg, PartialAggMode::kCombine, "FLOAT64");
+  const auto ad_f =
+      make_agg(AggregationType::kAvg, PartialAggMode::kFinal, "FLOAT64");
+  ASSIGN_OR_ASSERT_FAIL(Value, d1, fold(*ad_p, {Value(1e20), Value(3.0)}));
+  ASSIGN_OR_ASSERT_FAIL(Value, d2, fold(*ad_p, {Value(-1e20)}));
+  ASSIGN_OR_ASSERT_FAIL(Value, dc, fold(*ad_c, {d1, d2}));
+  ASSIGN_OR_ASSERT_FAIL(Value, d_out, fold(*ad_f, {dc}));
+  EXPECT_DOUBLE_EQ(d_out.AsDouble(), 1.0);
+
+  // NUMERIC SUM: wide > 10^38 state survives kCombine and cancels in kFinal.
+  const auto sn_p =
+      make_agg(AggregationType::kSum, PartialAggMode::kPartial, "NUMERIC");
+  const auto sn_c =
+      make_agg(AggregationType::kSum, PartialAggMode::kCombine, "NUMERIC");
+  const auto sn_f =
+      make_agg(AggregationType::kSum, PartialAggMode::kFinal, "NUMERIC");
+  ASSIGN_OR_ASSERT_FAIL(
+      Numeric128, huge,
+      Numeric128::Parse("90000000000000000000000000000000000000", 38, 0));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, neg_huge, huge.Negate());
+  ASSIGN_OR_ASSERT_FAIL(Value, n1, fold(*sn_p, {Value::Numeric(huge)}));
+  ASSIGN_OR_ASSERT_FAIL(Value, n2, fold(*sn_p, {Value::Numeric(huge)}));
+  ASSIGN_OR_ASSERT_FAIL(Value, n3, fold(*sn_p, {Value::Numeric(neg_huge)}));
+  ASSIGN_OR_ASSERT_FAIL(Value, nc, fold(*sn_c, {n1, n2}));
+  ASSERT_EQ(nc.type, ValueType::kBytes);
+  ASSIGN_OR_ASSERT_FAIL(Value, n_out, fold(*sn_f, {nc, n3}));
+  EXPECT_EQ(n_out.AsNumeric(), huge);
+  EXPECT_FALSE(fold(*sn_f, {nc}).HasValue());
+}
+
 TEST(DetailDirectCoverageTest,
      SumAndElementwisePreserveNegativeZeroWithoutIntegerInput) {
   using relational_detail::AggregateAccumulator;

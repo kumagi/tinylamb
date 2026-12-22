@@ -279,6 +279,7 @@ Status AddCheckedSum(Acc& a, bool rhs_uns, Int128 rhs) {
   const Int128 next = a.int_total + rhs;
   if (a.sum_is_uint64 || rhs_uns) {
     if (a.PartialMode() != PartialAggMode::kPartial &&
+        a.PartialMode() != PartialAggMode::kCombine &&
         (next < 0 || next > Int128{UINT64_MAX}))
       return OverflowErr("uint64 overflow in SUM");
     a.sum_is_uint64 = true;
@@ -1270,7 +1271,8 @@ Status Acc::TryApplyCore(const Value& value, const VV& trailing_values,
       (t != kApproxQuantiles || !expression->RespectNulls())) {
     return Ok();
   }
-  if (PartialMode() == PartialAggMode::kFinal) {
+  if (PartialMode() == PartialAggMode::kFinal ||
+      PartialMode() == PartialAggMode::kCombine) {
     if (value.type != kBytes) {
       return InvalidArg("partial aggregate state must be BYTES");
     }
@@ -2141,14 +2143,15 @@ Status Acc::Add(const Value& value) {
     cold_->buffer_->emplace_back().value = value;
     return Ok();
   }
-  if (core_type_ == kCount && !distinct_mode_) {
+  const bool consumes_partial = PartialMode() == PartialAggMode::kFinal ||
+                                PartialMode() == PartialAggMode::kCombine;
+  if (core_type_ == kCount && !distinct_mode_ && !consumes_partial) {
     count += value.IsNull() ? 0 : 1;
     return Ok();
   }
   if (OneOf(core_type_, kSum, kAvg) && !distinct_mode_ && !sum_is_uint64 &&
-      !total_is_numeric && !total_is_double &&
-      PartialMode() != PartialAggMode::kFinal && value.type == kInt64 &&
-      !value.IsNull() && !value.IsUnsigned()) {
+      !total_is_numeric && !total_is_double && !consumes_partial &&
+      value.type == kInt64 && !value.IsNull() && !value.IsUnsigned()) {
     return AddSignedSum(value.value.int_value);
   }
   return TryApplyCore(value);
@@ -2238,7 +2241,8 @@ StatusOr<Value> Acc::TryFinish() {
   }
 
   const AT t = expression->GetType();
-  if (PartialMode() == PartialAggMode::kPartial) {
+  if (PartialMode() == PartialAggMode::kPartial ||
+      PartialMode() == PartialAggMode::kCombine) {
     if (count == 0) {
       return Value();
     }
