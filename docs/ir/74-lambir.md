@@ -262,7 +262,7 @@ struct LambOp {
 
 ### 4.2 検証
 
-`VerifyLamb` は読み取り専用とする。`BindInstructions` 内の `BindOperands` や集約状態の束縛は、取り込みと編集の確定時に行う。検証中に壊れた参照を補正しない。公開する出力と各領域の戻り値を起点に、命令の逆順で入力辺の `required` の和集合を再構成する。各生成元の `live` と照合し、後続に読者のいる列への `last_use`、最終利用の欠落、出力列の欠落を拒否する。さらに直接生成するフィルタと射影について、ステージの読み取り列が入力辺の `required` に含まれることを検証する。同じ命令が共有入力を複数回読む場合は、入力辺の並び順を `AnalyzeLiveness` と一致させる。
+`VerifyLamb` は読み取り専用とする。`BindInstructions` 内の `BindOperands` や集約状態の束縛は、取り込みと編集の確定時に行う。検証中に壊れた参照を補正しない。公開する出力と各領域の戻り値を起点に、命令の逆順で入力辺の `required` の和集合を再構成する。各生成元の `live` と照合し、未知の要求ビットや出力列の欠落を拒否する。さらに直接生成するフィルタと射影について、ステージの読み取り列が入力辺の `required` に含まれることを検証する。同じ命令が共有入力を複数回読む場合は、入力辺の並び順を `AnalyzeLiveness` と一致させる。
 
 | 対象 | 拒否する例 |
 |---|---|
@@ -305,7 +305,7 @@ class LambEditor {
 | 分析 | 今の場所 | 移した後 |
 |---|---|---|
 | 利用者（def-use） | `LambEditor::Users` | 挿入・削除・再採番時にも整合性を保つ |
-| 列の生存（`live`、`required`、`last_use`、`projection`、`repeat`） | `AnalyzeLiveness`（`RunLambPipeline`） | 分析にする。出口が必要とするので、パイプラインの最後に必ず計算する |
+| 列の生存（`live`、`required`、`projection`、`repeat`） | `AnalyzeLiveness`（`RunLambPipeline`） | 分析にする。出口が必要とするので、パイプラインの最後に必ず計算する |
 | 成り立つ述語 | `LambEditor::AnalyzeFilters` の `guaranteed` | 分析 `FilterFacts` と、それを使うパス `RedundantFilter` に分ける |
 | 順序 | 取り込み時のアクセス順と明示ソートのキー | `HighProgram::AnalyzeOrder` が入力辺から保証できる先頭部分だけを伝える。射影で失ったキーより後の順序は使わない |
 | 行数の見積り | `LambEditor::Cardinalities` が取り込んだ統計と編集後の入力から計算 | 全命令に共通の見積り（4.8）。出力の行数は分析 `Cardinality` が計算する |

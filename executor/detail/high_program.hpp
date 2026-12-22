@@ -546,9 +546,6 @@ struct HighInput {
     return {producer, use};
   }
   std::vector<uint8_t> required;
-  // Last logical consumer of each producer slot in postorder. Runtime
-  // release still waits for all concurrent consumers of a shared producer.
-  std::vector<uint8_t> last_use;
   // Ordered key operands in the producer's logical schema, including repeats.
   std::vector<slot_t> keys{};
   size_t result{};

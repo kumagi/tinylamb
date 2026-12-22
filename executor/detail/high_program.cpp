@@ -1695,7 +1695,6 @@ size_t HighQuery::EstimatedBytes() const noexcept {
     for (const auto& edge : n.inputs) {
       add(edge.keys.capacity(), sizeof(slot_t));
       add(edge.required.capacity());
-      add(edge.last_use.capacity());
     }
     add(n.label.capacity());
     add(n.live.capacity());
@@ -2666,8 +2665,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
   if (code.empty()) return Status::kSuccess;
   if (output.producer >= code.size() ||
       code[output.producer].ResultType(output.result) != LambType::kRelation ||
-      output.required.size() != code[output.producer].schema.ColumnCount() ||
-      output.last_use.size() != output.required.size())
+      output.required.size() != code[output.producer].schema.ColumnCount())
     return StatusError(StatusCode::kInvalidArgument, "invalid HighIR output");
   // Region bodies are appended after their caller. Duplicate calls may
   // reference the same body, but an ordinary operand cannot cross scopes.
@@ -2782,7 +2780,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       if (code[value.producer].ResultType(value.result) != LambType::kRelation)
         return invalid("expected relation input");
       const auto width = code[value.producer].schema.ColumnCount();
-      if (edge.required.size() != width || edge.last_use.size() != width)
+      if (edge.required.size() != width)
         return invalid("invalid input mask width");
       for (auto key : edge.keys)
         if (key >= width) return invalid("key outside producer");
@@ -2974,15 +2972,13 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
     if (!std::equal(n.live.begin(), n.live.end(), seen.begin() + offsets[i]))
       return InvalidInstruction(i, n.op,
                                 "live columns disagree with consumers");
-    if (i == output.producer &&
-        (output.required != n.live || output.last_use != n.live))
+    if (i == output.producer && output.required != n.live)
       return InvalidInstruction(i, n.op, "invalid output column use");
     for (const auto& edge : n.inputs) {
       for (size_t col = 0; col < edge.required.size(); ++col) {
         auto& used = seen[offsets[edge.producer] + col];
-        if ((edge.required[col] & ~LambColumnDemand::kKnown) != 0 ||
-            edge.last_use[col] != (edge.required[col] && !used))
-          return InvalidInstruction(i, n.op, "invalid last column use");
+        if ((edge.required[col] & ~LambColumnDemand::kKnown) != 0)
+          return InvalidInstruction(i, n.op, "invalid column demand");
         used |= edge.required[col];
       }
     }
@@ -3589,12 +3585,6 @@ Status LambEditor::NarrowSchema(NodeId id, std::span<const size_t> kept_slots,
           edge.required = GatherSlots<uint8_t>(edge.required, kept_slots);
         else
           edge.required.clear();
-      }
-      if (!edge.last_use.empty()) {
-        if (edge.last_use.size() == old_width)
-          edge.last_use = GatherSlots<uint8_t>(edge.last_use, kept_slots);
-        else
-          edge.last_use.clear();
       }
     }
     if (uses_first_operand && u.op != HighOp::kSet) {
@@ -4607,7 +4597,6 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
       // stay valid; clear stale liveness vectors for reanalysis.
       nodes_[id].inputs[0].producer = new_l;
       nodes_[id].inputs[0].required.clear();
-      nodes_[id].inputs[0].last_use.clear();
       nodes_[id].inputs[0].result = 0;
     }
 
@@ -4632,7 +4621,6 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
       add_use(new_r, Use{id, 1});
       nodes_[id].inputs[1].producer = new_r;
       nodes_[id].inputs[1].required.clear();
-      nodes_[id].inputs[1].last_use.clear();
       nodes_[id].inputs[1].result = 0;
     }
 
@@ -6474,7 +6462,7 @@ void LambEditor::Changed(std::vector<uint8_t> changed) {
     }
     for (const Use& use : users_[i]) changed[use.user] |= prop;
   }
-  // Backward pass for demand invalidation (G3 demand, last_use, SortDemand).
+  // Backward pass for demand invalidation (G3 demand, SortDemand).
   for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
     const NodeId i = *it;
     if (!(changed[i] & Impact::kDemand)) continue;
@@ -6483,7 +6471,6 @@ void LambEditor::Changed(std::vector<uint8_t> changed) {
     analyses_.demand_stale[i] = true;
     nodes_[i].prefix_stop = LambOp::PrefixStop::kNone;
     for (auto& edge : nodes_[i].inputs) {
-      std::ranges::fill(edge.last_use, uint8_t{0});
       if (IsAlive(edge.producer)) changed[edge.producer] |= Impact::kDemand;
     }
   }
@@ -7190,7 +7177,7 @@ void HighProgram::AnalyzeLiveness() {
   }
   auto& live_out = nodes_[output_.producer].live;
   All(live_out);
-  output_.required = output_.last_use = live_out;
+  output_.required = live_out;
   // A call returns a relation. Its caller may inspect arity and every field.
   for (const auto& n : nodes_)
     for (const auto& r : n.regions)
@@ -7202,9 +7189,7 @@ void HighProgram::AnalyzeLiveness() {
     passes_.live_slots += LambColumnDemand::Count(it->live);
     for (auto& edge : it->inputs) {
       auto& live = nodes_[edge.producer].live;
-      edge.last_use.resize(live.size());
       for (size_t i = 0; i < live.size(); ++i) {
-        edge.last_use[i] = edge.required[i] && !live[i];
         live[i] |= edge.required[i];
       }
     }
@@ -7457,7 +7442,6 @@ std::string HighProgram::Explain() const {
           if ((demand & LambColumnDemand::kValue) &&
               demand != LambColumnDemand::kValue)
             out << "+value";
-          if (e.last_use[j]) out << '!';
           first = false;
         }
       out << "]";

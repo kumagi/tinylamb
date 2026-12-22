@@ -158,7 +158,7 @@ TEST(HighProgramTest, RejectsMismatchedOperationAttributesBeforeBinding) {
 
   LambOp map;
   map.op = HighOp::kMap;
-  map.inputs.push_back({.producer = 0, .required = {}, .last_use = {}});
+  map.inputs.push_back({.producer = 0, .required = {}});
   map.schema = leaf.schema;
   map.attrs = LambStage{HighRows{0}, LambFilterStage{}};
   EXPECT_FALSE(HighProgram({leaf, map}).Valid());
@@ -7410,9 +7410,9 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   // A self-consistent set of masks can still drop a kernel operand.
   auto& edge = broken.back().inputs.front();
   ASSERT_EQ(edge.required[0], 1U);
-  edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 0;
+  edge.required[0] = broken[edge.producer].live[0] = 0;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
-  edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 1;
+  edge.required[0] = broken[edge.producer].live[0] = 1;
   ASSERT_SUCCESS(VerifyLamb(broken, retained->program.Output()));
   auto invalid = std::make_shared<LambProjectionStage>(*stage);
   EXPECT_NE(retained->program.Explain().find("guard=flat_i64"),
@@ -7709,9 +7709,9 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   // A self-consistent set of masks can still drop a kernel operand.
   auto& edge = broken.back().inputs.front();
   ASSERT_EQ(edge.required[0], 1U);
-  edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 0;
+  edge.required[0] = broken[edge.producer].live[0] = 0;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
-  edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 1;
+  edge.required[0] = broken[edge.producer].live[0] = 1;
   ASSERT_SUCCESS(VerifyLamb(broken, retained->program.Output()));
   auto& filter_stage = std::get<LambFilterStage>(broken.back().Stage()->attrs);
   auto invalid =
@@ -8993,8 +8993,6 @@ TEST(HighProgramTest, SetInputsShareOneNumberingAndColumnLifetime) {
   EXPECT_EQ(code[0].live, HighProgram::Mask({1, 0, 1}));
   EXPECT_EQ(code[1].inputs.at(0).producer, 0U);
   EXPECT_EQ(code[2].inputs.at(0).producer, 0U);
-  EXPECT_EQ(code[1].inputs.at(0).last_use, HighProgram::Mask({1, 0, 0}));
-  EXPECT_EQ(code[2].inputs.at(0).last_use, HighProgram::Mask({0, 0, 1}));
   EXPECT_EQ(code[3].op, HighOp::kSet);
   EXPECT_EQ(code[3].inputs.at(0).producer, 1U);
   EXPECT_EQ(code[3].inputs.at(1).producer, 2U);
@@ -11751,8 +11749,6 @@ TEST(HighProgramTest, VerifyLambRejectsScopeEscapesAndStaleBindings) {
   code[3].Ordering()->keys.front().column_slot = 3;
   EXPECT_TRUE(rejects());
   code[3].Ordering()->keys.front().column_slot = 0;
-  code[3].inputs.front().last_use.clear();
-  EXPECT_TRUE(rejects());
 }
 
 TEST(HighProgramTest, VerifierReportsInstructionAndChecksStateOperands) {
@@ -12867,7 +12863,6 @@ TEST(HighProgramTest, SharedSlotExpiresAtLastConsumer) {
   ASSERT_EQ(node->inputs.size(), 2U);
   EXPECT_EQ(node->inputs[0].required, HighProgram::Mask({0, 1, 0}));
   EXPECT_EQ(node->inputs[1].required, node->inputs[0].required);
-  EXPECT_EQ(node->inputs[0].last_use[1] + node->inputs[1].last_use[1], 1);
 }
 
 TEST(HighProgramTest, SharedProducerUnionsDemandsWithoutWideningEitherEdge) {
@@ -13050,12 +13045,6 @@ TEST(HighProgramTest, RejectsPrematureTransferOnSharedInput) {
   ASSERT_EQ(edges[0].producer, edges[1].producer);
   ASSERT_SUCCESS(VerifyLamb(code, high.Output()));
 
-  edges[1].last_use[0] = 1;
-  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
-  edges[1].last_use[0] = 0;
-  edges[0].last_use[0] = 0;
-  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
-  edges[0].last_use[0] = 1;
   auto out = high.Output();
   out.required[0] = 0;
   EXPECT_FALSE(VerifyLamb(code, out).ok());
@@ -14419,7 +14408,7 @@ TEST(HighProgramTest, LambEditorInsertOnEdgeEraseAndStableIds) {
   EXPECT_FALSE(edit.Insert(bad_dead).HasValue());
 
   LambOp bad_result = bad_dead;
-  bad_result.inputs = {{0, {}, {}, {}, 1}};
+  bad_result.inputs = {{0, {}, {}, 1}};
   EXPECT_FALSE(edit.Insert(bad_result).HasValue());
 
   LambOp bad_cmd;
@@ -14728,7 +14717,7 @@ TEST(HighProgramTest, LambEditorNarrowSchemaRemapsSlotsAndRollsBackAtomically) {
     sj[1].op = HighOp::kJoin;
     sj[1].schema = schema + schema;
     sj[1].attrs = std::shared_ptr<const HighJoin>(std::move(hj));
-    sj[1].inputs = {{0, {}, {}, {2}}, {0, {}, {}, {2}}};
+    sj[1].inputs = {{0, {}, {2}}, {0, {}, {2}}};
     LambEditor sj_edit(std::move(sj));
     size_t calls = 0;
     const std::array<size_t, 4> keep_join{0, 2, 3, 5};
