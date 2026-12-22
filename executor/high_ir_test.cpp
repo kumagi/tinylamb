@@ -21,6 +21,7 @@
 #include "database/database.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "executor/detail/lowering_admission.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -10858,6 +10859,10 @@ TEST(HighProgramTest, DirectProbeFilterUsesResolvedHashBuild) {
     right_outer->kind = JoinKind::kRightOuter;
     join.attrs = right_outer;
     EXPECT_EQ(join.HasProbeFilter(), !left);
+    auto semi = std::make_shared<HighJoin>(*join.Join());
+    semi->kind = JoinKind::kSemi;
+    join.attrs = semi;
+    EXPECT_TRUE(join.HasProbeFilter());
     auto full_outer = std::make_shared<HighJoin>(*join.Join());
     full_outer->kind = JoinKind::kFullOuter;
     join.attrs = full_outer;
@@ -19143,6 +19148,108 @@ TEST(HighProgramTest, JoinAndSetPropagateAccessRowsOnlyWhenAllInputsKnown) {
   EXPECT_FALSE(j_partial.Cardinality(2).access_rows.has_value());
   EXPECT_EQ(s_known.Cardinality(2).access_rows, 30000U);
   EXPECT_FALSE(s_partial.Cardinality(2).access_rows.has_value());
+}
+
+TEST(HighProgramTest, ImportHighPerKeyCollationAndLoweringAdmission) {
+  namespace la = lowering_admission;
+  Column ci_col("b", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema mixed_sc("t", {Column("a", ValueType::kVarChar), ci_col,
+                              Column("v", ValueType::kInt64)});
+  const auto vals = std::make_shared<ValuesPlan>(mixed_sc, std::vector<Row>{});
+  const auto make_stream_agg = [&](Collation c0, Collation c1) {
+    auto sorted = std::make_shared<SortPlan>(
+        vals, std::vector<SortKey>{{ColumnValueExp("t.a"), true, true, c0},
+                                   {ColumnValueExp("t.b"), true, true, c1}});
+    AggregatePayload payload;
+    payload.group_keys = {NamedExpression("a", ColumnValueExp("t.a")),
+                          NamedExpression("b", ColumnValueExp("t.b"))};
+    payload.aggregates = {NamedExpression(
+        "s",
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.v")))};
+    return ImportHigh(std::make_shared<StreamAggregatePlan>(
+        std::move(sorted), std::move(payload)));
+  };
+
+  // Swapped (und:ci, binary) shares the same summary OrderCollation() as
+  // (binary, und:ci), so only per-key OrderCollationAt() catches the mismatch.
+  const auto matched =
+      make_stream_agg(Collation::kNone, Collation::kCaseInsensitive);
+  const auto swapped =
+      make_stream_agg(Collation::kCaseInsensitive, Collation::kNone);
+
+  ASSERT_SUCCESS(matched.GetStatus());
+  ASSERT_SUCCESS(swapped.GetStatus());
+  ASSERT_NE(matched.Instructions().back().ReduceSpec(), nullptr);
+  EXPECT_TRUE(matched.Instructions().back().ReduceSpec()->stream_aggregate);
+  EXPECT_TRUE(matched.Instructions().back().downgrade.empty());
+  ASSERT_NE(swapped.Instructions().back().ReduceSpec(), nullptr);
+  EXPECT_FALSE(swapped.Instructions().back().ReduceSpec()->stream_aggregate);
+  EXPECT_EQ(swapped.Instructions().back().downgrade,
+            "StreamAgg:collation_mismatch");
+
+  // StreamAgg admission.
+  const Expression sum_v =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.v"));
+  const Expression cnt_dist = std::make_shared<AggregateExpression>(
+      AggregationType::kCount, ColumnValueExp("t.v"), /*distinct=*/true);
+  const Expression compound = BinaryExpressionExp(
+      sum_v, BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{1})));
+  const std::vector<Expression> gkeys{ColumnValueExp("t.a")};
+  EXPECT_TRUE(la::CanLowerStreamAgg(std::span(&sum_v, 1), mixed_sc));
+  EXPECT_FALSE(la::CanLowerStreamAgg(std::span(&cnt_dist, 1), mixed_sc));
+  const std::vector<NamedExpression> ok_targets{{"a", ColumnValueExp("t.a")},
+                                                {"s", sum_v}};
+  const std::vector<NamedExpression> bad_targets{{"a", ColumnValueExp("t.a")},
+                                                 {"s", compound}};
+  EXPECT_TRUE(la::CanLowerStreamAggTargets(ok_targets, gkeys, mixed_sc));
+  EXPECT_FALSE(la::CanLowerStreamAggTargets(bad_targets, gkeys, mixed_sc));
+  EXPECT_FALSE(la::CanLowerStreamAggTargets(ok_targets, {}, mixed_sc));
+
+  // SortDistinct admission.
+  const Schema plain_sc(
+      "p", {Column("a", ValueType::kInt64), Column("b", ValueType::kVarChar)});
+  const Schema arr_sc("ar", {Column("a", ValueType::kArray)});
+  const Schema st_sc("st", {Column("a", ValueType::kStruct)});
+  const Schema dup_sc(
+      "d", {Column("a", ValueType::kInt64), Column("a", ValueType::kInt64)});
+  std::vector<Column> wide_cols;
+  for (size_t i = 0; i <= la::kMaxImportedOrderKeys; ++i) {
+    wide_cols.emplace_back("c" + std::to_string(i), ValueType::kInt64);
+  }
+  const Schema wide_sc("w", std::move(wide_cols));
+  EXPECT_TRUE(la::CanLowerSortDistinct(plain_sc));
+  EXPECT_FALSE(la::CanLowerSortDistinct(Schema{}));
+  EXPECT_FALSE(la::CanLowerSortDistinct(mixed_sc));
+  EXPECT_FALSE(la::CanLowerSortDistinct(arr_sc));
+  EXPECT_FALSE(la::CanLowerSortDistinct(st_sc));
+  EXPECT_FALSE(la::CanLowerSortDistinct(dup_sc));
+  EXPECT_FALSE(la::CanLowerSortDistinct(wide_sc, {}, true));
+  EXPECT_TRUE(la::CanLowerSortDistinct(wide_sc, {}, false));
+  const std::vector<Expression> don_ok{ColumnValueExp("t.a")};
+  const std::vector<Expression> don_ci{ColumnValueExp("t.b")};
+  EXPECT_TRUE(la::CanLowerSortDistinct(mixed_sc, don_ok));
+  EXPECT_FALSE(la::CanLowerSortDistinct(mixed_sc, don_ci));
+
+  // IncrementalSort prefix & BitmapScan admission.
+  const std::vector<Expression> pfx_ok{ColumnValueExp("t.a")};
+  const std::vector<Expression> pfx_expr{
+      BinaryExpressionExp(ColumnValueExp("t.v"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{1})))};
+  EXPECT_TRUE(la::CanLowerIncrementalSortPrefix(mixed_sc, pfx_ok));
+  EXPECT_FALSE(la::CanLowerIncrementalSortPrefix(mixed_sc, {}));
+  EXPECT_FALSE(la::CanLowerIncrementalSortPrefix(mixed_sc, pfx_ok, false));
+  EXPECT_FALSE(la::CanLowerIncrementalSortPrefix(mixed_sc, pfx_expr));
+  const Expression lit_pred =
+      BinaryExpressionExp(ColumnValueExp("t.v"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  const Expression slot_pred = BinaryExpressionExp(
+      ColumnValueExp("t.v"), BinaryOperation::kEquals,
+      std::make_shared<ParameterSlot>(0, Value(int64_t{1})));
+  EXPECT_TRUE(la::CanLowerBitmapScan(1, lit_pred));
+  EXPECT_TRUE(la::CanLowerBitmapScan(2, nullptr));
+  EXPECT_FALSE(la::CanLowerBitmapScan(0, lit_pred));
+  EXPECT_FALSE(la::CanLowerBitmapScan(1, slot_pred));
 }
 }  // namespace
 }  // namespace tinylamb
