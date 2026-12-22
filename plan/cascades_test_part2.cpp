@@ -5568,7 +5568,7 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
 
   // 5. Pure-inner multi-cut (7-table cycle: 126 <= 512 cuts emits all 21*2=42
   //    root join shapes) vs overflow cap (9-table star: 1024 > 512 cuts emits
-  //    res.root + top-4 alt root cuts, capped at <= 10 root join shapes).
+  //    res.root + top-4 alt root cuts, capped at <= 12 root join shapes).
   {
     std::vector<std::string> cyc_rels;
     std::vector<ConjunctInfo> cyc_conjs;
@@ -5605,6 +5605,96 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
     // (each x2 commuted) <= 12, strictly below full 8-spoke star's 16 splits.
     EXPECT_GE(se_star.GetMemo().ExpressionCount(star_root), 4U);
     EXPECT_LE(se_star.GetMemo().ExpressionCount(star_root), 12U);
+  }
+
+  // 6. Fail-closed guards: partial-schema scope (unqualified column and
+  //    unqualified __mark) and duplicate visible kMark names must not be
+  //    reordered or claimed by join_enumeration.
+  {
+    Memo m_partial;
+    const Schema sa("a", {Column("k", ValueType::kInt64)});
+    const Schema sb("b", {Column("x", ValueType::kInt64)});
+    m_partial.SetTableSchemas({{"a", sa}, {"b", sb}});
+    (void)m_partial.Build({"a", "b", "c"});
+    const GroupId ga = m_partial.EnsureGroup({"a"});
+    const GroupId gb = m_partial.EnsureGroup({"b"});
+    const GroupId gc = m_partial.EnsureGroup({"c"});
+    const GroupId loj_ab = m_partial.EnsureDerivedGroup({"a", "b"}, "loj_ab");
+    ASSERT_TRUE(m_partial.AddExpression(
+        loj_ab, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                                  .children = {ga, gb},
+                                  .predicate = eq_cols("a.k", "b.x"),
+                                  .join_type = 0}));
+    const GroupId root_u =
+        m_partial.EnsureDerivedGroup({"a", "b", "c"}, "partial_unqual");
+    ASSERT_TRUE(m_partial.AddExpression(
+        root_u, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                  .children = {loj_ab, gc},
+                                  .predicate = BinaryExpressionExp(
+                                      ColumnValueExp(ColumnName("", "k")),
+                                      BinaryOperation::kEquals,
+                                      ColumnValueExp(ColumnName("c", "k"))),
+                                  .join_type = 0}));
+    SearchEngine se_u(std::move(m_partial), RuleSet::Default());
+    se_u.Explore(root_u);
+    EXPECT_FALSE(se_u.GetMemo().JoinEnumerationClaimed(root_u));
+
+    Memo m_pmark;
+    m_pmark.SetTableSchemas({{"a", sa}, {"b", sb}});
+    (void)m_pmark.Build({"a", "b", "c"});
+    const GroupId ma = m_pmark.EnsureGroup({"a"});
+    const GroupId mb = m_pmark.EnsureGroup({"b"});
+    const GroupId mc = m_pmark.EnsureGroup({"c"});
+    const GroupId mk_ab = m_pmark.EnsureDerivedGroup({"a", "b"}, "mk_ab");
+    ASSERT_TRUE(m_pmark.AddExpression(
+        mk_ab,
+        LogicalExpression{.operation = LogicalOperator::kJoin,
+                          .children = {ma, mb},
+                          .predicate = eq_cols("a.k", "b.x"),
+                          .join_type = static_cast<uint8_t>(JoinKind::kMark)}));
+    const GroupId root_pm =
+        m_pmark.EnsureDerivedGroup({"a", "b", "c"}, "partial_mark");
+    ASSERT_TRUE(m_pmark.AddExpression(
+        root_pm,
+        LogicalExpression{
+            .operation = LogicalOperator::kJoin,
+            .children = {mk_ab, mc},
+            .predicate = BinaryExpressionExp(
+                BinaryExpressionExp(ColumnValueExp(ColumnName("", "__mark")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(true))),
+                BinaryOperation::kAnd, eq_cols("a.k", "c.k")),
+            .join_type = 0}));
+    SearchEngine se_pm(std::move(m_pmark), RuleSet::Default());
+    se_pm.Explore(root_pm);
+    EXPECT_FALSE(se_pm.GetMemo().JoinEnumerationClaimed(root_pm));
+
+    Memo m_dupmk;
+    const Schema sc("c", {Column("k", ValueType::kInt64)});
+    m_dupmk.SetTableSchemas({{"a", sa}, {"b", sb}, {"c", sc}});
+    (void)m_dupmk.Build({"a", "b", "c"});
+    const GroupId da = m_dupmk.EnsureGroup({"a"});
+    const GroupId db = m_dupmk.EnsureGroup({"b"});
+    const GroupId dc = m_dupmk.EnsureGroup({"c"});
+    const GroupId dmk_ab = m_dupmk.EnsureDerivedGroup({"a", "b"}, "dmk_ab");
+    ASSERT_TRUE(m_dupmk.AddExpression(
+        dmk_ab,
+        LogicalExpression{.operation = LogicalOperator::kJoin,
+                          .children = {da, db},
+                          .predicate = eq_cols("a.k", "b.x"),
+                          .join_type = static_cast<uint8_t>(JoinKind::kMark)}));
+    const GroupId root_dmk =
+        m_dupmk.EnsureDerivedGroup({"a", "b", "c"}, "dup_mark");
+    ASSERT_TRUE(m_dupmk.AddExpression(
+        root_dmk,
+        LogicalExpression{.operation = LogicalOperator::kJoin,
+                          .children = {dmk_ab, dc},
+                          .predicate = eq_cols("a.k", "c.k"),
+                          .join_type = static_cast<uint8_t>(JoinKind::kMark)}));
+    SearchEngine se_dmk(std::move(m_dupmk), RuleSet::Default());
+    se_dmk.Explore(root_dmk);
+    EXPECT_FALSE(se_dmk.GetMemo().JoinEnumerationClaimed(root_dmk));
+    EXPECT_EQ(se_dmk.GetMemo().ExpressionCount(root_dmk), 1U);
   }
 }
 

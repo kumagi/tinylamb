@@ -3896,6 +3896,12 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
   };
   auto resolve_unqualified_leaf =
       [&](const Col& col, const StrVec& scope) -> std::optional<size_t> {
+    const auto& schemas = m.GetTableSchemas();
+    for (const std::string& r : scope) {
+      if (!schemas.contains(r)) {
+        return std::nullopt;
+      }
+    }
     if (const auto cid = m.ResolveColumnId(col, &scope)) {
       if (const auto* info = m.Columns().LookupColumn(*cid); info != nullptr) {
         if (const auto* tbl = m.Columns().LookupTable(info->table_occ);
@@ -3921,12 +3927,13 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
         }
       }
     }
-    const auto& schemas = m.GetTableSchemas();
     std::optional<size_t> found_leaf;
     for (const std::string& r : scope) {
       const auto sit = schemas.find(r);
-      if (sit == schemas.end() ||
-          LookupSchemaCol(sit->second, col.name) == nullptr) {
+      if (sit == schemas.end()) {
+        return std::nullopt;
+      }
+      if (LookupSchemaCol(sit->second, col.name) == nullptr) {
         continue;
       }
       const auto lit = rel_to_leaf.find(r);
@@ -3940,24 +3947,36 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
     }
     return found_leaf;
   };
+  auto scope_may_shadow_mark = [&](const Col& col,
+                                   const StrVec& scope) -> bool {
+    const auto& schemas = m.GetTableSchemas();
+    for (const std::string& r : scope) {
+      const auto sit = schemas.find(r);
+      if (sit == schemas.end() ||
+          LookupSchemaCol(sit->second, col.name) != nullptr) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   for (size_t ii = internals.size(); ii > 0; --ii) {
     const InternalRec& rec = internals[ii - 1];
     const StrVec scope = UnionRels(get_node_rels(rec.node->left.get()),
                                    get_node_rels(rec.node->right.get()));
-    FlatHashMap<std::string, std::optional<size_t>> marks;
-    auto merge_marks = [&](const join_order::CdcNode* ch) {
+    FlatHashMap<std::string, std::optional<size_t>> pred_marks;
+    auto merge_pred_marks = [&](const join_order::CdcNode* ch) {
       if (const auto it = subtree_marks.find(ch); it != subtree_marks.end()) {
         for (const auto& [k, v] : it->second) {
-          auto [mit, ins] = marks.emplace(k, v);
+          auto [mit, ins] = pred_marks.emplace(k, v);
           if (!ins) {
             mit->second = std::nullopt;
           }
         }
       }
     };
-    merge_marks(rec.node->left.get());
-    merge_marks(rec.node->right.get());
+    merge_pred_marks(rec.node->left.get());
+    merge_pred_marks(rec.node->right.get());
 
     const Group& grp = m.Get(rec.gid);
     Expr pred = rec.chosen->predicate ? *rec.chosen->predicate : Expr{};
@@ -3980,9 +3999,9 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
           continue;
         }
         const std::string low_name = AsciiToLower(col.name);
-        if (const auto mit = marks.find(low_name); mit != marks.end()) {
-          if (!mit->second.has_value() ||
-              resolve_unqualified_leaf(col, scope).has_value()) {
+        if (const auto mit = pred_marks.find(low_name);
+            mit != pred_marks.end()) {
+          if (!mit->second.has_value() || scope_may_shadow_mark(col, scope)) {
             return std::nullopt;
           }
           if (!Has(rec.node->required_pred_ids, *mit->second)) {
@@ -4014,6 +4033,27 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
     blk.preds.push_back(std::move(pred));
     blk.pred_scopes.push_back(scope);
 
+    // Propagate output-visible kMark columns only (semi/anti/mark hide RHS).
+    // Fail closed if two visible kMark joins share an output column name,
+    // because reordering can swap identically-named output slots.
+    FlatHashMap<std::string, std::optional<size_t>> out_marks;
+    if (const auto it = subtree_marks.find(rec.node->left.get());
+        it != subtree_marks.end()) {
+      out_marks = it->second;
+    }
+    const bool hides_rhs =
+        OneOf(rec.node->kind, JoinKind::kSemi, JoinKind::kAnti,
+              JoinKind::kNullAwareAnti, JoinKind::kMark);
+    if (!hides_rhs) {
+      if (const auto it = subtree_marks.find(rec.node->right.get());
+          it != subtree_marks.end()) {
+        for (const auto& [k, v] : it->second) {
+          if (!out_marks.emplace(k, v).second) {
+            return std::nullopt;
+          }
+        }
+      }
+    }
     if (rec.node->kind == JoinKind::kMark) {
       const Col mk =
           rec.chosen->output_schema.ColumnCount() > 0
@@ -4022,14 +4062,13 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
                     .Name()
               : Col("", "__mark");
       const std::string low_mk = AsciiToLower(mk.name);
-      auto [mit, ins] = marks.emplace(low_mk, pid);
-      if (!ins) {
-        mit->second = std::nullopt;
+      if (!out_marks.emplace(low_mk, pid).second) {
+        return std::nullopt;
       }
     }
     node_rels.emplace(rec.node, std::move(scope));
-    if (!marks.empty()) {
-      subtree_marks.emplace(rec.node, std::move(marks));
+    if (!out_marks.empty()) {
+      subtree_marks.emplace(rec.node, std::move(out_marks));
     }
   }
   return blk;
@@ -4796,6 +4835,18 @@ void SolveAndEmitDphypCuts(Memo& m, GroupId root_group, size_t k,
   std::vector<AltRootCut> alt_roots;
   alt_roots.reserve(kTopAltRootCuts + 2);
 
+  const auto cheaper_alt_node = [](const join_order::RelDpJoinNode& a,
+                                   const join_order::RelDpJoinNode& b) {
+    if (a.cost < 1e300 && b.cost < 1e300) {
+      if (a.cost != b.cost) {
+        return a.cost < b.cost;
+      }
+    }
+    if (a.log_cost != b.log_cost) {
+      return a.log_cost < b.log_cost;
+    }
+    return a.log_rows < b.log_rows;
+  };
   join_order::EmitPairFn emit_fn;
   if (k <= 64) {
     emit_fn = [&](const std::shared_ptr<join_order::RelDpJoinNode>& cand) {
@@ -4822,20 +4873,10 @@ void SolveAndEmitDphypCuts(Memo& m, GroupId root_group, size_t k,
       if ((lm | rm) == full_mask) {
         const uint64_t cl = comm ? std::min(lm, rm) : lm;
         const uint64_t cr = comm ? std::max(lm, rm) : rm;
-        auto cheaper = [](const join_order::RelDpJoinNode& a,
-                          const join_order::RelDpJoinNode& b) {
-          if (a.log_cost != b.log_cost) {
-            return a.log_cost < b.log_cost;
-          }
-          if (a.cost != b.cost) {
-            return a.cost < b.cost;
-          }
-          return a.log_rows < b.log_rows;
-        };
         for (AltRootCut& existing : alt_roots) {
           if (existing.canon_l == cl && existing.canon_r == cr &&
               existing.kind == cand->kind) {
-            if (cheaper(*cand, *existing.node)) {
+            if (cheaper_alt_node(*cand, *existing.node)) {
               existing.node = cand;
             }
             return;
@@ -4847,11 +4888,11 @@ void SolveAndEmitDphypCuts(Memo& m, GroupId root_group, size_t k,
         } else {
           size_t worst = 0;
           for (size_t i = 1; i < alt_roots.size(); ++i) {
-            if (cheaper(*alt_roots[worst].node, *alt_roots[i].node)) {
+            if (cheaper_alt_node(*alt_roots[worst].node, *alt_roots[i].node)) {
               worst = i;
             }
           }
-          if (cheaper(*cand, *alt_roots[worst].node)) {
+          if (cheaper_alt_node(*cand, *alt_roots[worst].node)) {
             alt_roots[worst] = AltRootCut{
                 .canon_l = cl, .canon_r = cr, .kind = cand->kind, .node = cand};
           }
@@ -4936,6 +4977,10 @@ void SolveAndEmitDphypCuts(Memo& m, GroupId root_group, size_t k,
       }
       target = EmitJoinCut(m, target, lg, rg_, cut.kind, lbits, rbits,
                            cdc_edges, cdc_preds);
+      if (m.Get(target).expressions.empty()) {
+        hit_cap = true;
+        break;
+      }
       mask_group[merged] = target;
       if (merged == full_mask) {
         emitted_root = true;
@@ -4956,11 +5001,8 @@ void SolveAndEmitDphypCuts(Memo& m, GroupId root_group, size_t k,
   if (!res.root || alt_roots.empty() || (k > 10 && m.GroupCount() >= 200)) {
     return;
   }
-  rg::sort(alt_roots, [](const AltRootCut& a, const AltRootCut& b) {
-    if (a.node->log_cost != b.node->log_cost) {
-      return a.node->log_cost < b.node->log_cost;
-    }
-    return a.node->cost < b.node->cost;
+  rg::sort(alt_roots, [&](const AltRootCut& a, const AltRootCut& b) {
+    return cheaper_alt_node(*a.node, *b.node);
   });
   uint64_t best_cl = 0;
   uint64_t best_cr = 0;

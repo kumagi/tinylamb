@@ -353,6 +353,12 @@ class RelDpHypSolver {
       if (res.deadline_exceeded || rem_pairs == 0 || rem_visits == 0) {
         sr.root = sub_solver.SolveFallback(&sr.stage, &sr.deadline_exceeded,
                                            /*fast_only=*/res.deadline_exceeded);
+        if (sr.root && m <= 64 &&
+            (options_.cost_fn || options_.cardinality_fn) &&
+            !res.deadline_exceeded && !sr.deadline_exceeded) {
+          sub_solver.PrepareFastEdges(m);
+          sub_solver.RescoreTree64(*sr.root);
+        }
         sr.truncated = true;
       } else {
         sr = sub_solver.SolveConnected();

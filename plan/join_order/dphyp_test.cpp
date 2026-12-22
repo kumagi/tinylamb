@@ -529,5 +529,49 @@ TEST(DpHypTest, EmitPairFnCollectsOnlyValidConflictFreeCuts) {
   EXPECT_FALSE(saw_reversed_lo);
 }
 
+TEST(DpHypTest, DisconnectedBudgetExhaustedFallbackRescoresWithFastEdges) {
+  RelHyperGraph g;
+  g.num_relations = 5;
+  g.base_rows = {100.0, 200.0, 300.0, 40.0, 50.0};
+  g.edges.push_back(
+      RelHyperEdge{.left = Bits({0}), .right = Bits({1}), .selectivity = 0.1});
+  g.edges.push_back(
+      RelHyperEdge{.left = Bits({1}), .right = Bits({2}), .selectivity = 0.1});
+  g.edges.push_back(
+      RelHyperEdge{.left = Bits({3}), .right = Bits({4}), .selectivity = 0.05});
+
+  bool saw_comp2_card = false;
+  bool comp2_had_edge = false;
+  bool saw_comp2_cost = false;
+  bool comp2_was_cross = true;
+  DpHypOptions opts;
+  opts.max_pairs = 2;
+  opts.cardinality_fn = [&](const JoinCardinalityInput& in) -> double {
+    if ((in.lhs_rels == Bits({3}) && in.rhs_rels == Bits({4})) ||
+        (in.lhs_rels == Bits({4}) && in.rhs_rels == Bits({3}))) {
+      saw_comp2_card = true;
+      comp2_had_edge = !in.edge_indices.empty();
+    }
+    return std::max(1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+  };
+  opts.cost_fn = [&](const JoinCostInput& in) -> double {
+    if (in.lhs_rels != nullptr && in.rhs_rels != nullptr &&
+        ((*in.lhs_rels == Bits({3}) && *in.rhs_rels == Bits({4})) ||
+         (*in.lhs_rels == Bits({4}) && *in.rhs_rels == Bits({3})))) {
+      saw_comp2_cost = true;
+      comp2_was_cross = in.is_cross;
+    }
+    return in.lhs_rows + in.rhs_rows + in.out_rows;
+  };
+  const RelDpHypResult res = RelDpHypSolver(g, opts).Solve();
+
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_TRUE(res.truncated);
+  EXPECT_TRUE(saw_comp2_card);
+  EXPECT_TRUE(comp2_had_edge);
+  EXPECT_TRUE(saw_comp2_cost);
+  EXPECT_FALSE(comp2_was_cross);
+}
+
 }  // namespace
 }  // namespace tinylamb::join_order
