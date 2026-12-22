@@ -824,6 +824,93 @@ class OocSpillLaneTest(_StubGitInfoMixin, unittest.TestCase):
                 rep["lanes"]["ooc_spill"]["validation_errors"],
             )
 
+    def test_tpcds_s10_lane_is_opt_in_isolated_and_comparable(self):
+        self.assertIn("tpcds_s10", rb.ALL_LANES)
+        self.assertNotIn("tpcds_s10", rb.DEFAULT_LANES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_dir = root / "build"
+            build_dir.mkdir()
+            calls_log = root / "calls.log"
+            fake_tpcds = build_dir / "tinylamb_tpcds_benchmark"
+            _write_exec_script(
+                fake_tpcds,
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{calls_log}"\n'
+                'scale=1; runs=1\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    --scale) scale="$2"; shift 2 ;;\n'
+                '    --runs) runs="$2"; shift 2 ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'rows=$((scale * 7))\n'
+                'printf "load_seconds=0.50\\n"\n'
+                'i=1\n'
+                'while [ "$i" -le "$runs" ]; do\n'
+                '  printf "TPCDS_TRIAL q3 run=%s START\\n" "$i"\n'
+                '  printf "TPCDS_TRIAL q3 run=%s OK rows=%s\\n" "$i" "$rows"\n'
+                '  i=$((i + 1))\n'
+                'done\n'
+                'printf "TPCDS_PROFILE q3 10.0 ms plan=1.0 exec=9.0 rows=%s\\n" "$rows"\n'
+                'printf "TPCDS_TOTAL 10.0 ms failed=0\\n"\n',
+            )
+
+            out_s10 = root / "s10.json"
+            rc = rb.main([
+                "run",
+                "--build-dir", str(build_dir),
+                "--label", "s10",
+                "--lanes", "tpcds,tpcds_s10",
+                "--threads", "1",
+                "--tpcds-queries", "q3",
+                "--quick",
+                "--out", str(out_s10),
+            ])
+            out_s30 = root / "s30.json"
+            rc30 = rb.main([
+                "run",
+                "--build-dir", str(build_dir),
+                "--label", "s30",
+                "--lanes", "tpcds_s10",
+                "--threads", "1",
+                "--tpcds-queries", "q3",
+                "--tpcds-s10-scale", "30",
+                "--tpcds-s10-runs", "2",
+                "--out", str(out_s30),
+            ])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(rc30, 0)
+            calls = calls_log.read_text().splitlines()
+            self.assertEqual(len(calls), 3)
+            self.assertIn("tpcds_1t --scale 1 --runs 1", calls[0])
+            self.assertIn("tpcds_s10_1t --scale 10 --runs 1", calls[1])
+            self.assertIn("tpcds_s10_1t --scale 30 --runs 2", calls[2])
+
+            rep10 = json.loads(out_s10.read_text())
+            rep30 = json.loads(out_s30.read_text())
+            self.assertEqual(rep10["lanes"]["tpcds"]["scale"], 1)
+            self.assertEqual(rep10["lanes"]["tpcds_s10"]["scale"], 10)
+            self.assertEqual(rep30["lanes"]["tpcds_s10"]["scale"], 30)
+            md = rb.format_run_markdown(rep10)
+            self.assertIn("## TPC-DS Subset Scaling (scale=1, runs=1)", md)
+            self.assertIn("## TPC-DS Scale-10 Subset Scaling (scale=10, runs=1)", md)
+
+            same = rb.compare_reports(rep10, rep10)
+            self.assertEqual(same["lanes"]["tpcds_s10"]["1"]["sum_ratio"], 1.0)
+            self.assertIn("## TPC-DS Scale-10 Subset", rb.format_compare_markdown(same))
+
+            mismatch_scale = rb.compare_reports(rep10, rep30)
+            self.assertIn("error", mismatch_scale["lanes"]["tpcds_s10"]["1"])
+
+            rep10_bad_rows = json.loads(out_s10.read_text())
+            rep10_bad_rows["lanes"]["tpcds_s10"]["by_threads"]["1"]["rows"]["q3"] = 999
+            mismatch_rows = rb.compare_reports(rep10, rep10_bad_rows)
+            self.assertIn("error", mismatch_rows["lanes"]["tpcds_s10"]["1"])
+
 
 if __name__ == "__main__":
     unittest.main()

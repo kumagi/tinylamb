@@ -48,7 +48,7 @@ DEFAULT_THREADS = (1, 4, 8, 16, 32)
 DEFAULT_OOC_BUDGETS = ("512M", "1G")
 DEFAULT_OOC_SPILL_BUDGETS = ("32M/8M", "64M/8M")
 DEFAULT_OOC_SPILL_QUICK_BUDGETS = ("8M/1M", "16M/2M")
-ALL_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpch_std", "tpcc", "jit")
+ALL_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcds_s10", "tpch_std", "tpcc", "jit")
 DEFAULT_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcc")
 
 _SIZE_UNITS = {
@@ -1945,6 +1945,7 @@ def run_tpcds_lane(
     threads_list: Sequence[int],
     only_queries: Sequence[str],
     timeout_s: float,
+    db_prefix_name: str = "tpcds",
 ) -> dict[str, Any]:
     cpus = available_cpus()
     by_threads: dict[str, Any] = {}
@@ -1952,7 +1953,7 @@ def run_tpcds_lane(
     validation_errors: list[str] = []
 
     for t in threads_list:
-        db_path = work_dir / f"tpcds_{t}t"
+        db_path = work_dir / f"{db_prefix_name}_{t}t"
         cmd = [
             str(tpcds_bin),
             str(db_path),
@@ -2004,7 +2005,7 @@ def run_tpcds_lane(
             ref_rows = rows
         by_threads[str(t)] = parsed
         # Clean up DB artifacts immediately between thread counts.
-        for sidecar in work_dir.glob(f"tpcds_{t}t*"):
+        for sidecar in work_dir.glob(f"{db_prefix_name}_{t}t*"):
             if sidecar.is_dir():
                 shutil.rmtree(sidecar, ignore_errors=True)
             else:
@@ -2404,20 +2405,21 @@ def format_run_markdown(report: Mapping[str, Any]) -> str:
             )
         lines.append("")
 
-    tpcds = lanes.get("tpcds")
-    if tpcds and tpcds.get("status") in ("ok", "validation_error"):
-        lines.append(f"## TPC-DS Subset Scaling (scale={tpcds.get('scale')}, runs={tpcds.get('runs')})")
-        lines.append("")
-        lines.append("| Threads | OK/Total | Total (s) | Geomean (ms) | Median (ms) | Load (s) | Peak RSS (MiB) |")
-        lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for t in tpcds.get("threads", []):
-            e = tpcds["by_threads"][str(t)]
-            lines.append(
-                f"| {t}T | {e['ok']}/{e['total_q']} | {_fmt(e.get('total_s'), '.3f')} | "
-                f"{_fmt(e.get('geomean_ms'), '.1f')} | {_fmt(e.get('median_ms'), '.1f')} | "
-                f"{_fmt(e.get('load_seconds'), '.2f')} | {_fmt(e.get('peak_rss_mib'), '.1f')} |"
-            )
-        lines.append("")
+    for lane_key, title in (("tpcds", "TPC-DS Subset"), ("tpcds_s10", "TPC-DS Scale-10 Subset")):
+        tpcds = lanes.get(lane_key)
+        if tpcds and tpcds.get("status") in ("ok", "validation_error"):
+            lines.append(f"## {title} Scaling (scale={tpcds.get('scale')}, runs={tpcds.get('runs')})")
+            lines.append("")
+            lines.append("| Threads | OK/Total | Total (s) | Geomean (ms) | Median (ms) | Load (s) | Peak RSS (MiB) |")
+            lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            for t in tpcds.get("threads", []):
+                e = tpcds["by_threads"][str(t)]
+                lines.append(
+                    f"| {t}T | {e['ok']}/{e['total_q']} | {_fmt(e.get('total_s'), '.3f')} | "
+                    f"{_fmt(e.get('geomean_ms'), '.1f')} | {_fmt(e.get('median_ms'), '.1f')} | "
+                    f"{_fmt(e.get('load_seconds'), '.2f')} | {_fmt(e.get('peak_rss_mib'), '.1f')} |"
+                )
+            lines.append("")
 
     tpch_std = lanes.get("tpch_std")
     if tpch_std and tpch_std.get("status") in ("ok", "validation_error"):
@@ -2540,24 +2542,25 @@ def compare_reports(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -
                 spill_cmp[budget] = cmp
             diff["lanes"]["ooc_spill"] = spill_cmp
 
-    # 3. tpcds: compare per shared thread count.
-    if "tpcds" in base_lanes and "tpcds" in cand_lanes:
-        b_lane, c_lane = base_lanes["tpcds"], cand_lanes["tpcds"]
-        if b_lane.get("by_threads") and c_lane.get("by_threads"):
-            shared_t = sorted(
-                set(b_lane["by_threads"]) & set(c_lane["by_threads"]), key=int
-            )
-            comparisons = {}
-            for t in shared_t:
-                base, cand = b_lane["by_threads"][t], c_lane["by_threads"][t]
-                if any(not run.get("complete") or run.get("timed_out") or run.get("returncode")
-                       for run in (base, cand)):
-                    comparisons[t] = {"error": "incomplete TPC-DS run"}
-                elif base.get("rows") != cand.get("rows") or b_lane.get("scale") != c_lane.get("scale"):
-                    comparisons[t] = {"error": "TPC-DS scale, queries or row counts differ"}
-                else:
-                    comparisons[t] = compare_timing_maps(base["per_q_ms"], cand["per_q_ms"])
-            diff["lanes"]["tpcds"] = comparisons
+    # 3. tpcds / opt-in tpcds_s10: compare per shared thread count.
+    for lane_key in ("tpcds", "tpcds_s10"):
+        if lane_key in base_lanes and lane_key in cand_lanes:
+            b_lane, c_lane = base_lanes[lane_key], cand_lanes[lane_key]
+            if b_lane.get("by_threads") and c_lane.get("by_threads"):
+                shared_t = sorted(
+                    set(b_lane["by_threads"]) & set(c_lane["by_threads"]), key=int
+                )
+                comparisons = {}
+                for t in shared_t:
+                    base, cand = b_lane["by_threads"][t], c_lane["by_threads"][t]
+                    if any(not run.get("complete") or run.get("timed_out") or run.get("returncode")
+                           for run in (base, cand)):
+                        comparisons[t] = {"error": "incomplete TPC-DS run"}
+                    elif base.get("rows") != cand.get("rows") or b_lane.get("scale") != c_lane.get("scale"):
+                        comparisons[t] = {"error": "TPC-DS scale, queries or row counts differ"}
+                    else:
+                        comparisons[t] = compare_timing_maps(base["per_q_ms"], cand["per_q_ms"])
+                diff["lanes"][lane_key] = comparisons
 
     # 3b. tpch_std: compare per shared thread count (opt-in standard TPC-H).
     if "tpch_std" in base_lanes and "tpch_std" in cand_lanes:
@@ -2712,12 +2715,13 @@ def format_compare_markdown(diff: Mapping[str, Any]) -> str:
                 f"{_fmt(s.get('peak_rss_ratio'), '.2f', 'x')} |"
             )
         lines.append("")
-    if "tpcds" in lanes:
-        _emit_latency_table(
-            "TPC-DS Subset",
-            {f"{k}T": v for k, v in lanes["tpcds"].items()},
-            "Threads",
-        )
+    for lane_key, title in (("tpcds", "TPC-DS Subset"), ("tpcds_s10", "TPC-DS Scale-10 Subset")):
+        if lane_key in lanes:
+            _emit_latency_table(
+                title,
+                {f"{k}T": v for k, v in lanes[lane_key].items()},
+                "Threads",
+            )
     if "tpch_std" in lanes:
         _emit_latency_table(
             "Standard TPC-H (--standard-tpch)",
@@ -2815,6 +2819,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         ooc_spill_budgets = list(DEFAULT_OOC_SPILL_BUDGETS)
     tpcds_queries = _parse_str_csv(args.tpcds_queries) if args.tpcds_queries else []
+    tpcds_s10_scale = args.tpcds_s10_scale
+    if tpcds_s10_scale < 1:
+        raise SystemExit(f"--tpcds-s10-scale must be >= 1, got {tpcds_s10_scale}")
+    tpcds_s10_runs = (
+        args.tpcds_s10_runs
+        if args.tpcds_s10_runs is not None
+        else (1 if args.quick else tpcds_runs)
+    )
+    if tpcds_s10_runs < 1:
+        raise SystemExit(f"--tpcds-s10-runs must be >= 1, got {tpcds_s10_runs}")
 
     bins = {
         "tinylamb": build_dir / "tinylamb",
@@ -2947,6 +2961,24 @@ def cmd_run(args: argparse.Namespace) -> int:
                     threads_list=threads_list,
                     only_queries=tpcds_queries,
                     timeout_s=args.timeout,
+                )
+
+        if "tpcds_s10" in lanes_requested:
+            if not bins["tpcds"].is_file():
+                msg = f"binary not found: {bins['tpcds']}"
+                if args.require_all:
+                    raise FileNotFoundError(msg)
+                report["lanes"]["tpcds_s10"] = {"status": "skipped", "reason": msg}
+            else:
+                report["lanes"]["tpcds_s10"] = run_tpcds_lane(
+                    bins["tpcds"],
+                    work,
+                    scale=tpcds_s10_scale,
+                    runs=tpcds_s10_runs,
+                    threads_list=threads_list,
+                    only_queries=tpcds_queries,
+                    timeout_s=args.timeout,
+                    db_prefix_name="tpcds_s10",
                 )
 
         if "tpch_std" in lanes_requested:
@@ -3082,6 +3114,18 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--tpcds-scale", type=int, default=None)
     run_p.add_argument("--tpcds-runs", type=int, default=None)
     run_p.add_argument("--tpcds-queries", default=None, help="Comma-separated TPC-DS query names (e.g. q1,q3,q7)")
+    run_p.add_argument(
+        "--tpcds-s10-scale",
+        type=int,
+        default=10,
+        help="Scale factor for opt-in tpcds_s10 lane (default: 10; e.g. 30 for higher scale)",
+    )
+    run_p.add_argument(
+        "--tpcds-s10-runs",
+        type=int,
+        default=None,
+        help="Measured runs for opt-in tpcds_s10 lane (default: 1 with --quick, else --tpcds-runs)",
+    )
     run_p.add_argument("--tpch-scale", type=float, default=None,
                        help="Scale factor for opt-in tpch_std lane (default: 1.0, --quick: 0.01)")
     run_p.add_argument("--tpch-data-dir", type=Path, default=None,

@@ -112,7 +112,9 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   parser startup), 1T–32T multicore scaling, OOC memory budgets
   (`ooc_sql`: `512M`/`1G`/`always-spill`; `ooc_spill`: tight `32M/8M` &
   `64M/8M` budgets on 500k rows verifying real `spill_bytes > 0`, latency, and
-  Peak RSS), high-cardinality GROUP BY, multi-table JOIN, and OLTP; emits JSON
+  Peak RSS), high-cardinality GROUP BY, multi-table JOIN, opt-in high-scale
+  TPC-DS (`tpcds_s10`, excluded from `DEFAULT_LANES`, `--tpcds-s10-scale`
+  default `10`, `--tpcds-s10-runs`), and OLTP; emits JSON
   and Markdown tables with geomean, median, p90, win rate, and drop-best-1
   metrics.
 - `ce_bench.py` — opt-in offline cardinality-estimation harness (`run` /
@@ -126,6 +128,15 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `--lane block_sample`) or external `--data-dir` SQL+CSV suites (JOB /
   STATS-CEB), emitting JSON and Markdown `q-error` summaries
   (geomean/p50/p90/p99/max).
+- `frontier_bench.py` — opt-in offline Phase 4–5 synthetic benchmark suite
+  (`list-cases` / `run` / `compare`, stdlib-only, chunked `<16 MiB` stdin,
+  reopened warm-session `EXPLAIN ANALYZE` + exact/ANN oracle verification)
+  covering 12 deterministic cases across `IndexSkipScan`, `IEJoin`,
+  `VECTOR_SEARCH` (pre/post/exact), `DHJ`, `Yannakakis+`, `Parachute` (optional
+  `--compact-bin`), `FreeJoin` (triangle/4-clique), `L1a`, and `MV` SPJG
+  (match, rollup, DML stale invalidation, `REFRESH`/`DROP`); supports
+  `--gate G4|G5`, `--require-supported`, `--scale`, `--only`, `--json`,
+  `--markdown`, `--save-raw`, and `compare` (`--fail-on-diff` default on).
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and
   aggregates results. Default is `build/googlesql_compliance_test`; pass
   `--binary PATH` to use a custom build directory (e.g. `build-fuzz/`).
