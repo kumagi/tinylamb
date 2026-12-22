@@ -10579,7 +10579,8 @@ TEST(PipelineP3bTest, VectorizedInt64HashProbeInnerSemiAndBuildLeftParity) {
     EXPECT_EQ(build_sink->Consume(&pctx, 0, bchunk), Status::kSuccess);
     EXPECT_TRUE(build_sink->Finalize(&pctx).HasValue());
     EXPECT_TRUE(join_ctx->build_chunk.has_value());
-    const bool native = static_cast<bool>(join_ctx->hash_index.Probe());
+    const bool native =
+        join_ctx->key_mode == PipelineJoinHashIndex::KeyMode::kInt64;
 
     auto probe_src = std::make_shared<ChunkVectorSource>(probe_chunks);
     OocAdaptiveHashProbeSource join_src(join_ctx, std::move(probe_src), {},
@@ -12339,7 +12340,6 @@ TEST(PipelineP3bTest, Int64HashProbePrefiltersNullAndRuntimeFilterRows) {
   }
 
   auto inner_ctx = make_join(JoinKind::kInner, false, true);
-  const bool native = static_cast<bool>(inner_ctx->hash_index.Probe());
   std::string inner_dump;
   const auto inner_rows = drain(inner_ctx, {sparse}, 1024, &inner_dump);
 
@@ -12349,9 +12349,7 @@ TEST(PipelineP3bTest, Int64HashProbePrefiltersNullAndRuntimeFilterRows) {
   EXPECT_EQ(inner_ctx->probe_stats.dynamic_filter_null_rejected,
             expected_nulls);
   EXPECT_EQ(inner_ctx->probe_stats.dynamic_filter_rejected, expected_rf_rej);
-  if (native) {
-    EXPECT_EQ(inner_ctx->probe_stats.jit_probe_batches, 1U) << inner_dump;
-  }
+  EXPECT_EQ(inner_ctx->probe_stats.jit_probe_batches, 1U) << inner_dump;
 
   // Suspending mid duplicate chain with max_rows=1 must keep row results and
   // filter accounting exact without double-counting lookahead rows.
@@ -15293,10 +15291,6 @@ TEST(PipelineP3bTest, UngroupedAggFusedSumDoubleLazyCompileAndMixedSiblingJit) {
 
 TEST(PipelineP3bTest,
      HashJoinNoBytesJitProbeBuildLeftDfDynamicBypassAndTupleResume) {
-  PipelineJoinHashIndex::Kernels kernels;
-  EXPECT_FALSE(
-      static_cast<bool>(kernels.Bind(PipelineJoinHashIndex::KeyMode::kBytes)));
-
   const Schema k_sc(
       "k", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
   auto check_df = [&](JoinKind kind, bool build_left, bool expect_rf) {

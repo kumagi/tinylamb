@@ -788,17 +788,7 @@ class PipelineJoinHashIndex {
     const int64_t* keys;
     size_t mask;
   };
-  // A join can reload thousands of slices under cache pressure. Bind
-  // each layout once for that join, including a failed compile attempt.
-  struct Kernels {
-    struct Binding {
-      std::once_flag once;
-      JitProbe probe;
-    };
-    Binding integers;
-    JitProbe Bind(KeyMode mode);
-  };
-  void Init(KeyMode mode, size_t expected_entries, Kernels* kernels = nullptr);
+  void Init(KeyMode mode, size_t expected_entries);
   void Insert(uint64_t hash, int64_t int_key, std::string_view byte_key,
               size_t row_index);
   Status BuildInt64Parallel(const std::vector<Row>& rows, slot_t key_col,
@@ -812,7 +802,6 @@ class PipelineJoinHashIndex {
   [[nodiscard]] size_t ChainNext(size_t entry) const;
   [[nodiscard]] size_t RowIndex(size_t entry) const;
   [[nodiscard]] bool HasUniqueKeys() const noexcept { return unique_keys_; }
-  const JitProbe& Probe() const { return probe_; }
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
   void PrefetchInt64(uint64_t hash) const;
   // Until the input has been inspected, keys may require the wider slice
@@ -832,7 +821,6 @@ class PipelineJoinHashIndex {
                                    std::string_view byte_key) const;
   void Grow();
   [[nodiscard]] size_t Bucket(uint64_t, int64_t, std::string_view) const;
-  JitProbe probe_;
   KeyMode mode_{KeyMode::kBytes};
   std::vector<size_t> slots_;
   size_t mask_{0};
@@ -970,7 +958,6 @@ struct OocHashJoinContext {
   std::string probe_explain_snapshot;
   std::string semi_reduction_description;
   std::string dynamic_filter_description;
-  PipelineJoinHashIndex::Kernels kernels;
   PipelineJoinHashIndex hash_index;
   std::optional<DataChunk> build_chunk;
   std::optional<ooc::TupleDataCollection> build_tuples;

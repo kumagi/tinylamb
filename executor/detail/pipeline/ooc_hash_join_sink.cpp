@@ -1634,9 +1634,10 @@ bool TryProbeInt64Batch(
   const bool use_amac = keys.format != VectorFormat::kConstant &&
                         keys.ints != nullptr &&
                         index.AllocatedBytes() > kAmacLlcBytes;
-  bool native = !use_amac && keys.format != VectorFormat::kConstant &&
-                keys.ints && index.Probe();
-  bool batched = native || use_amac;
+  const bool native = !use_amac && keys.format != VectorFormat::kConstant &&
+                      keys.ints != nullptr && slots.heads != nullptr &&
+                      slots.keys != nullptr;
+  const bool batched = native || use_amac;
   auto find = [&](size_t r) {
     if (batched && r >= end) {
       begin = r;
@@ -1646,10 +1647,9 @@ bool TryProbeInt64Batch(
           ProbeInt64Amac(slots, keys.ints + keys.rows.base + begin, end - begin,
                          matches.data());
         } else {
-          native = index.Probe().FindBatch(
-              slots.heads, slots.mask, slots.keys, keys.ints, keys.rows.indices,
-              keys.rows.base, begin, end - begin, matches.data());
-          batched = native;
+          ProbeInlineInt64Batch(slots.heads, slots.mask, slots.keys, keys.ints,
+                                keys.rows.indices, keys.rows.base, begin,
+                                end - begin, matches.data());
         }
       } else {
         // Compact only non-NULL, RF-passing rows into a dense buffer so
@@ -1675,18 +1675,15 @@ bool TryProbeInt64Batch(
         if (use_amac) {
           ProbeInt64Amac(slots, live_keys.data(), live_count, matches.data());
         } else {
-          native = index.Probe().FindBatch(slots.heads, slots.mask, slots.keys,
-                                           live_keys.data(), nullptr, 0, 0,
-                                           live_count, matches.data());
-          batched = native;
+          ProbeInlineInt64Batch(slots.heads, slots.mask, slots.keys,
+                                live_keys.data(), nullptr, 0, 0, live_count,
+                                matches.data());
         }
       }
-      // Count actual native calls, not rows scanned or duplicate-chain resumes.
+      // Count actual batch probe calls, not rows scanned or duplicate-chain
+      // resumes.
       if (native) {
         ++stats.jit_probe_batches;
-      } else if (!use_amac) {
-        end = 0;
-        live_count = 0;
       }
     }
     if (batched) {
@@ -2267,7 +2264,6 @@ struct JoinSide {
   const std::vector<Row>& rows;
   std::vector<uint8_t>* ci;
   PipelineJoinHashIndex* idx;
-  PipelineJoinHashIndex::Kernels* kernels;
   KeyMode mode;
   Vt int_t;
   bool any_ns;
@@ -2279,7 +2275,6 @@ JoinSide SideOf(JoinCtx& jc) noexcept {
           .rows = jc.build_rows,
           .ci = &jc.build_key_ci,
           .idx = &jc.hash_index,
-          .kernels = &jc.kernels,
           .mode = jc.key_mode,
           .int_t = jc.int_key_type,
           .any_ns = jc.any_null_safe,
@@ -2294,7 +2289,7 @@ Status BuildHashIndexWithCallback(const Ctx* ctx, const JoinSide& s,
   const auto& bcols = BuildCols(s.spec);
   const auto* ns = NullSafePtr(s.spec, s.any_ns);
   const size_t n = s.rows.size();
-  s.idx->Init(s.mode, n, s.kernels);
+  s.idx->Init(s.mode, n);
   for (size_t i = n; i > 0; --i) {
     RETURN_IF_FAIL(PollCancel(ctx, n - i, mask));
     const size_t idx = i - 1;
@@ -3461,21 +3456,8 @@ size_t PipelineJoinHashIndex::AllocatedBytes() const {
          (arena_.empty() ? 0 : arena_.capacity());
 }
 
-JitProbe PipelineJoinHashIndex::Kernels::Bind(KeyMode mode) {
-  // JitProbe::FindBatch only supports single-column inline (kInt64) keys;
-  // compiling a kBytes probe produces a dead kernel that is never executed.
-  if (mode != KeyMode::kInt64) return {};
-  std::call_once(integers.once, [&] {
-    if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT"))
-      integers.probe = JitProbe({LowProbe::Layout::kInline, 1});
-  });
-  return integers.probe;
-}
-
-void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries,
-                                 Kernels* kernels) {
+void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
   mode_ = mode;
-  probe_ = kernels ? kernels->Bind(mode) : Kernels{}.Bind(mode);
   // A new build can carry a smaller grant than the previous one.
   FreeContainer(arena_);
   entries_.clear();
@@ -5688,7 +5670,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
           bchunk, bcols[0], parallel_dop, collect_rf ? &rf_builder : nullptr,
           ctx));
     } else {
-      jc.hash_index.Init(KeyMode::kInt64, bn, &jc.kernels);
+      jc.hash_index.Init(KeyMode::kInt64, bn);
       if (collect_rf) {
         rf_builder.Reserve(bn);
       }
@@ -6719,7 +6701,6 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   std::string key_scratch, codec_scratch;
   ProbeState probe_state;
   DataChunk active_probe_chunk, pending_build_chunk;
-  PipelineJoinHashIndex::Kernels* kernels{};
   PipelineJoinHashIndex slice_index;
   KeyMode key_mode{KeyMode::kBytes};
   Vt int_key_type{Vt::kInt64};
@@ -6738,7 +6719,6 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
             .rows = slice_build_rows,
             .ci = &slice_key_ci,
             .idx = &slice_index,
-            .kernels = kernels,
             .mode = key_mode,
             .int_t = int_key_type,
             .any_ns = any_null_safe};
@@ -7334,7 +7314,6 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     auto cur = std::make_unique<GracePartitionCursor>();
     cur->spill_store = &ctx->spill_store;
     cur->spec = &spec;
-    cur->kernels = &join_ctx_->kernels;
     cur->any_null_safe = join_ctx_->any_null_safe;
     cur->build_has_null_key = join_ctx_->build_has_null_key;
     cur->build_total_rows = join_ctx_->build_total_rows;
