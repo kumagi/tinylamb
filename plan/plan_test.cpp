@@ -3196,11 +3196,13 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
   EXPECT_DOUBLE_EQ(short_alts[0].local_cost, base[0].local_cost);
 
   // Low-selectivity LIKE on a wide column (est_sel > 0.25) falls back.
+  // Use a bigram ("xx") present in every row so BigramDfStats also reports
+  // high frequency (df = 1.0) rather than a 0-df miss.
   const auto wide_base = cost_for("SearchWideTbl", Expression());
   ASSERT_EQ(wide_base.size(), 1U);
   const Expression broad_like = BinaryExpressionExp(
       ColumnValueExp(ColumnName("SearchWideTbl", "body")),
-      BinaryOperation::kLike, ConstantValueExp(Value("%ab%")));
+      BinaryOperation::kLike, ConstantValueExp(Value("%xx%")));
   const auto wide_like = cost_for("SearchWideTbl", broad_like);
   ASSERT_EQ(wide_like.size(), 1U);
   EXPECT_DOUBLE_EQ(wide_like[0].local_cost, wide_base[0].local_cost);

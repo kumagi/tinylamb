@@ -55,6 +55,7 @@
 #include "plan/skip_scan_distinct_plan.hpp"
 #include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
+#include "plan/unnest_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "table/table.hpp"
@@ -3181,6 +3182,215 @@ TEST_F(ImplementationRulesTest,
                        {bp})
                        ->rows,
                    5.0);
+}
+
+TEST_F(ImplementationRulesTest,
+       StatsV9ConsumedForBigramIndexPrefixBloatAndArr) {
+  TransactionContext ctx = db_->BeginContext();
+  // 1. Search index uses BigramDfStats instead of a hardcoded 1024 domain.
+  const Schema text_sc("docs", {Column("id", ValueType::kInt64),
+                                Column("body", ValueType::kVarChar)});
+  ASSERT_SUCCESS(db_->CreateTable(ctx, text_sc).GetStatus());
+  ASSERT_SUCCESS(db_->CreateIndex(
+      ctx, "docs", IndexSchema("idx_body", {1}, {}, IndexMode::kSearchBigram)));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, text_tbl, ctx.GetTable("docs"));
+  auto rare_bd = std::make_shared<BigramDfStats>();
+  rare_bd->doc_count = 10000;
+  rare_bd->total_gram_docs = 10000;
+  rare_bd->top = {BigramDfEntry{.gram = "ab", .df = 1}};
+  auto hot_bd = std::make_shared<BigramDfStats>();
+  hot_bd->doc_count = 10000;
+  hot_bd->total_gram_docs = 100000;
+  hot_bd->top = {BigramDfEntry{.gram = "ab", .df = 9000}};
+  ColumnStats rare_cs =
+      ColumnStats::FromRawParts(ValueType::kVarChar, 10000, 0, 10000, {}, {},
+                                {}, {}, 0.0, 0.0, 0.0, 64.0, 0, false, true);
+  rare_cs.SetBigramDf(rare_bd);
+  ColumnStats hot_cs =
+      ColumnStats::FromRawParts(ValueType::kVarChar, 10000, 0, 10000, {}, {},
+                                {}, {}, 0.0, 0.0, 0.0, 64.0, 0, false, true);
+  hot_cs.SetBigramDf(hot_bd);
+  const ColumnStats id_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10000, {}, {}, {},
+                                {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  TableStatistics rare_st(text_sc);
+  rare_st.Assign(10000, {id_cs, rare_cs}, 0, true);
+  TableStatistics hot_st(text_sc);
+  hot_st.Assign(10000, {id_cs, hot_cs}, 0, true);
+  Memo memo;
+  const GroupId gd = memo.Build({"docs"});
+  const Expression like_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("docs", "body")), BinaryOperation::kLike,
+      ConstantValueExp(Value(std::string("%ab%"))));
+  memo.MergeScanFilter(gd, like_pred);
+  RuleContext rctx;
+  rctx.tables["docs"] = text_tbl;
+  rctx.scan_projections["docs"] = {NamedExpression(ColumnName("docs", "id"))};
+
+  rctx.statistics["docs"] = std::make_shared<TableStatistics>(rare_st);
+  const auto rare_alts = FindRule("full_scan")
+                             .Apply(memo, gd, memo.Get(gd).expressions.front(),
+                                    {}, PhysicalProperties{}, rctx);
+  rctx.statistics["docs"] = std::make_shared<TableStatistics>(hot_st);
+  const auto hot_alts = FindRule("full_scan")
+                            .Apply(memo, gd, memo.Get(gd).expressions.front(),
+                                   {}, PhysicalProperties{}, rctx);
+
+  const auto unwrap_fs =
+      [](const std::vector<PlanAlternative>& alts) -> const FullScanPlan* {
+    for (const auto& alt : alts) {
+      const PlanBase* cur = alt.plan.get();
+      while (cur != nullptr) {
+        if (cur->NodeKind() == PlanKind::kFullScan) {
+          return static_cast<const FullScanPlan*>(cur);
+        }
+        if (cur->NodeKind() == PlanKind::kProjection) {
+          cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+        } else if (cur->NodeKind() == PlanKind::kSelection) {
+          cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+        } else if (cur->NodeKind() == PlanKind::kRelationRename) {
+          cur = static_cast<const RelationRenamePlan*>(cur)->GetSource().get();
+        } else {
+          break;
+        }
+      }
+    }
+    return nullptr;
+  };
+  ASSERT_EQ(rare_alts.size(), 1U);
+  ASSERT_EQ(hot_alts.size(), 1U);
+  const FullScanPlan* rare_fs = unwrap_fs(rare_alts);
+  const FullScanPlan* hot_fs = unwrap_fs(hot_alts);
+  ASSERT_NE(rare_fs, nullptr);
+  ASSERT_NE(hot_fs, nullptr);
+  EXPECT_TRUE(rare_fs->SearchIndex().has_value());
+  EXPECT_FALSE(hot_fs->SearchIndex().has_value());
+
+  // 2. IndexStats::BloatRatio scales unfiltered index scan cost.
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl, ctx.GetTable("fact"));
+  const Index& fidx = fact_tbl->GetIndex(0);
+  const ColumnStats fact_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 200, {}, {}, {}, {},
+                                0.0, 0.0, 0.0, 8.0, 0, false, true);
+  TableStatistics base_fact_st(fact_tbl->GetSchema());
+  base_fact_st.Assign(200, {fact_cs, fact_cs}, 0, true);
+  IndexStats clean_is;
+  clean_is.index_name = fidx.sc_.name_;
+  clean_is.root_pid = static_cast<uint64_t>(fidx.Root());
+  clean_is.entry_count = 200;
+  clean_is.live_entries = 200;
+  TableStatistics clean_st = base_fact_st;
+  clean_st.SetIndexStats({clean_is});
+  IndexStats bloated_is = clean_is;
+  bloated_is.entry_count = 800;
+  TableStatistics bloated_st = base_fact_st;
+  bloated_st.SetIndexStats({bloated_is});
+  Memo fmemo;
+  const GroupId fg = fmemo.Build({"fact"});
+  RuleContext fctx;
+  fctx.tables["fact"] = fact_tbl;
+  fctx.scan_projections["fact"] = {NamedExpression(ColumnName("fact", "k")),
+                                   NamedExpression(ColumnName("fact", "v"))};
+
+  fctx.statistics["fact"] = std::make_shared<TableStatistics>(clean_st);
+  const auto clean_alts =
+      FindRule("index_scan")
+          .Apply(fmemo, fg, fmemo.Get(fg).expressions.front(), {},
+                 PhysicalProperties{}, fctx);
+  fctx.statistics["fact"] = std::make_shared<TableStatistics>(bloated_st);
+  const auto bloated_alts =
+      FindRule("index_scan")
+          .Apply(fmemo, fg, fmemo.Get(fg).expressions.front(), {},
+                 PhysicalProperties{}, fctx);
+
+  ASSERT_FALSE(clean_alts.empty());
+  ASSERT_FALSE(bloated_alts.empty());
+  EXPECT_GT(bloated_alts[0].local_cost, clean_alts[0].local_cost * 3.0);
+
+  // 2b. IndexStats::prefix_ndv prevents independence collapse on disjunctive
+  // composite equality prefixes.
+  const Schema pair_sc("pair_t", {Column("id", ValueType::kInt64),
+                                  Column("a", ValueType::kInt64),
+                                  Column("b", ValueType::kInt64)});
+  ASSERT_SUCCESS(db_->CreateTable(ctx, pair_sc).GetStatus());
+  ASSERT_SUCCESS(
+      db_->CreateIndex(ctx, "pair_t", IndexSchema("idx_ab", {1, 2})));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pair_tbl,
+                        ctx.GetTable("pair_t"));
+  const ColumnStats p_id_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 10000, {}, {}, {},
+                                {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  const ColumnStats p_ab_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 10000, 0, 100, {}, {}, {},
+                                {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  TableStatistics indep_st(pair_sc);
+  indep_st.Assign(10000, {p_id_cs, p_ab_cs, p_ab_cs}, 0, true);
+  TableStatistics corr_st = indep_st;
+  IndexStats corr_is;
+  corr_is.index_name = "idx_ab";
+  corr_is.root_pid = static_cast<uint64_t>(pair_tbl->GetIndex(0).Root());
+  corr_is.prefix_ndv = {100, 100};
+  corr_st.SetIndexStats({corr_is});
+  Memo pmemo;
+  const GroupId pg = pmemo.Build({"pair_t"});
+  const auto eq_col = [](const char* col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("pair_t", col)),
+                               BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  pmemo.MergeScanFilter(
+      pg, BinaryExpressionExp(
+              BinaryExpressionExp(eq_col("a", 1), BinaryOperation::kAnd,
+                                  eq_col("b", 1)),
+              BinaryOperation::kOr,
+              BinaryExpressionExp(eq_col("a", 2), BinaryOperation::kAnd,
+                                  eq_col("b", 2))));
+  RuleContext pctx;
+  pctx.tables["pair_t"] = pair_tbl;
+  pctx.scan_projections["pair_t"] = {
+      NamedExpression(ColumnName("pair_t", "id"))};
+
+  pctx.statistics["pair_t"] = std::make_shared<TableStatistics>(indep_st);
+  const auto indep_alts =
+      FindRule("index_scan")
+          .Apply(pmemo, pg, pmemo.Get(pg).expressions.front(), {},
+                 PhysicalProperties{}, pctx);
+  pctx.statistics["pair_t"] = std::make_shared<TableStatistics>(corr_st);
+  const auto corr_alts =
+      FindRule("index_scan")
+          .Apply(pmemo, pg, pmemo.Get(pg).expressions.front(), {},
+                 PhysicalProperties{}, pctx);
+
+  const auto min_cost = [](const std::vector<PlanAlternative>& alts) {
+    double best = std::numeric_limits<double>::infinity();
+    for (const auto& alt : alts) {
+      best = std::min(best, alt.local_cost);
+    }
+    return best;
+  };
+  ASSERT_FALSE(indep_alts.empty());
+  ASSERT_FALSE(corr_alts.empty());
+  EXPECT_GT(min_cost(corr_alts), min_cost(indep_alts) * 10.0);
+
+  // 3. UnnestPlan consumes ArrayColumnStats when RowSampleData is absent.
+  const Schema asc("arr_t", {Column("tags", ValueType::kArray)});
+  ColumnStats arr_cs =
+      ColumnStats::FromRawParts(ValueType::kArray, 80, 20, 1, {}, {}, {}, {},
+                                0.0, 0.0, 0.0, 16.0, 0, false, true);
+  ArrayColumnStats acs;
+  acs.empty_count = 40;
+  acs.avg_len = 3.0;  // 240 total elems across 80 non-null => 6.0 per non-empty
+  arr_cs.SetCompositeStats(std::make_shared<CompositeColumnStats>(
+      CompositeColumnStats{.data = std::move(acs)}));
+  TableStatistics ast(asc);
+  ast.Assign(100, {arr_cs}, 0, true);
+  Table arr_tbl(asc, 11);
+  const Plan scan_arr = std::make_shared<FullScanPlan>(arr_tbl, ast);
+  const Schema out_arr("tag", {Column("tags", ValueType::kArray),
+                               Column("tag", ValueType::kInt64)});
+  const UnnestPlan unnest(scan_arr, ColumnValueExp(ColumnName("arr_t", "tags")),
+                          "tag", "", out_arr, false);
+  EXPECT_EQ(unnest.EmitRowCount(), 240U);
 }
 
 }  // namespace

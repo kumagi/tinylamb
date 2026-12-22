@@ -32,6 +32,7 @@
 #include "plan/sort_distinct_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
+#include "table/lstable_bridge.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
@@ -5401,6 +5402,160 @@ TEST_F(OptimizerTest,
   (void)ctx.Abort();
 
   EXPECT_TRUE(failed) << q31_plan;
+}
+
+TEST_F(OptimizerTest,
+       EnforcedCheckConstraintFoldsContradictionAndPreservesNull) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE ck_t (id INT64 PRIMARY KEY, x INT64, "
+                    "CHECK (x > 0));");
+  (void)ExecSqlRows(*rs_, "INSERT INTO ck_t VALUES (1, 10), (2, NULL);");
+  (void)ExecSqlRows(*rs_, "ANALYZE ck_t;");
+
+  const std::string contra_plan =
+      ExecSqlExplain(*rs_, "EXPLAIN SELECT id FROM ck_t WHERE x < 0;");
+  const auto contra_rows =
+      ExecSqlRows(*rs_, "SELECT id FROM ck_t WHERE x < 0;");
+  const std::string null_plan =
+      ExecSqlExplain(*rs_, "EXPLAIN SELECT id FROM ck_t WHERE x IS NULL;");
+  const auto null_rows =
+      ExecSqlRows(*rs_, "SELECT id FROM ck_t WHERE x IS NULL;");
+
+  EXPECT_NE(contra_plan.find("EmptyResult"), std::string::npos) << contra_plan;
+  EXPECT_TRUE(contra_rows.empty());
+  EXPECT_EQ(null_plan.find("EmptyResult"), std::string::npos) << null_plan;
+  ASSERT_EQ(null_rows.size(), 1U);
+  EXPECT_EQ(null_rows[0][0], Value(int64_t{2}));
+
+  // Throwing sibling must not be folded away; both conjuncts stay in Selection
+  // in original order (at runtime, tolerant-WHERE suppresses sibling errors
+  // when `x < 0` cleanly rejects the row; see
+  // QueryTest.FilterOverflowSurfacesThroughDrainStatus).
+  const std::string throw_plan = ExecSqlExplain(
+      *rs_, "EXPLAIN SELECT id FROM ck_t WHERE x < 0 AND 1 / 0 = 1;");
+  EXPECT_EQ(throw_plan.find("EmptyResult"), std::string::npos) << throw_plan;
+  EXPECT_NE(throw_plan.find("1 / 0"), std::string::npos) << throw_plan;
+  const std::string throw_first_plan = ExecSqlExplain(
+      *rs_, "EXPLAIN SELECT id FROM ck_t WHERE 1 / (id - 1) = 1 AND x < 0;");
+  EXPECT_EQ(throw_first_plan.find("EmptyResult"), std::string::npos)
+      << throw_first_plan;
+  EXPECT_NE(throw_first_plan.find("1 / (ck_t.id - 1)"), std::string::npos)
+      << throw_first_plan;
+  EXPECT_NE(throw_first_plan.find("ck_t.x < 0"), std::string::npos)
+      << throw_first_plan;
+
+  // Disjunctive CHECK (a > 0 OR b > 0) allows (NULL, -1) since NULL OR FALSE
+  // is NULL; WHERE a IS NULL AND b < 0 must not fold.
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE ck_or (id INT64 PRIMARY KEY, a INT64, "
+                    "b INT64, CHECK (a > 0 OR b > 0));");
+  (void)ExecSqlRows(*rs_, "INSERT INTO ck_or VALUES (1, NULL, -1);");
+  const std::string or_plan = ExecSqlExplain(
+      *rs_, "EXPLAIN SELECT id FROM ck_or WHERE a IS NULL AND b < 0;");
+  const auto or_rows =
+      ExecSqlRows(*rs_, "SELECT id FROM ck_or WHERE a IS NULL AND b < 0;");
+  EXPECT_EQ(or_plan.find("EmptyResult"), std::string::npos) << or_plan;
+  ASSERT_EQ(or_rows.size(), 1U);
+  EXPECT_EQ(or_rows[0][0], Value(int64_t{1}));
+
+  // NOT ENFORCED CHECK must never fold a scan to EmptyResult.
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE ck_ne (id INT64 PRIMARY KEY, x INT64, "
+                    "CONSTRAINT c_ne CHECK (x > 0) NOT ENFORCED);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO ck_ne VALUES (1, -5);");
+  const std::string ne_plan =
+      ExecSqlExplain(*rs_, "EXPLAIN SELECT id FROM ck_ne WHERE x < 0;");
+  const auto ne_rows = ExecSqlRows(*rs_, "SELECT id FROM ck_ne WHERE x < 0;");
+  EXPECT_EQ(ne_plan.find("EmptyResult"), std::string::npos) << ne_plan;
+  ASSERT_EQ(ne_rows.size(), 1U);
+  EXPECT_EQ(ne_rows[0][0], Value(int64_t{1}));
+
+  // Non-NULL STRUCT containing a NULL field yields NULL on equality
+  // (STRUCT(1, NULL) = STRUCT(1, 1)), so CHECK accepts every row and must not
+  // fold WHERE x = 1 to EmptyResult.
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE ck_struct (id INT64 PRIMARY KEY, x INT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO ck_struct VALUES (1, 1);");
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, stbl,
+                          ctx.GetTable("ck_struct"));
+    const Value lhs = Value::Struct({{"f1", Value(int64_t{1})}, {"f2", {}}});
+    const Value rhs =
+        Value::Struct({{"f1", Value(int64_t{1})}, {"f2", Value(int64_t{1})}});
+    const Expression struct_eq = BinaryExpressionExp(
+        ConstantValueExp(lhs), BinaryOperation::kEquals, ConstantValueExp(rhs));
+    ASSIGN_OR_ASSERT_FAIL(std::string, blob,
+                          EncodeCheckExpression(struct_eq, stbl->GetSchema()));
+    ASSERT_SUCCESS(rs_->SetTableCheckConstraints(
+        ctx, "ck_struct",
+        {TableCheckConstraint{.name = "ck_s",
+                              .expr_sql = "STRUCT(1, NULL) = STRUCT(1, 1)",
+                              .expr_blob = std::move(blob)}}));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string struct_plan =
+      ExecSqlExplain(*rs_, "EXPLAIN SELECT id FROM ck_struct WHERE x = 1;");
+  const auto struct_rows =
+      ExecSqlRows(*rs_, "SELECT id FROM ck_struct WHERE x = 1;");
+  EXPECT_EQ(struct_plan.find("EmptyResult"), std::string::npos) << struct_plan;
+  ASSERT_EQ(struct_rows.size(), 1U);
+  EXPECT_EQ(struct_rows[0][0], Value(int64_t{1}));
+}
+
+TEST_F(OptimizerTest, CollatedSingletonStringNotInRetainsIn) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE coll_in_t (id INT64 PRIMARY KEY, "
+                    "state STRING COLLATE 'und:ci');");
+  (void)ExecSqlRows(*rs_,
+                    "INSERT INTO coll_in_t VALUES (1, 'open'), (2, 'Closed');");
+
+  const std::string plan =
+      ExecSqlExplain(*rs_,
+                     "EXPLAIN SELECT id FROM coll_in_t "
+                     "WHERE state NOT IN (COLLATE('closed', 'und:ci'));");
+  const auto rows =
+      ExecSqlRows(*rs_,
+                  "SELECT id FROM coll_in_t "
+                  "WHERE state NOT IN (COLLATE('closed', 'und:ci'));");
+
+  EXPECT_NE(plan.find(" IN ("), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+}
+
+TEST_F(OptimizerTest, CorruptTlcsStatsBlobFailsClosed) {
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(
+            ctx, Schema("tlcs_bad", {Column("id", ValueType::kInt64)})));
+    ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{1})})).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("tlcs_bad"));
+  ASSERT_GT(tbl->LayoutGeneration(), 0U);
+  auto bad_blob = std::make_shared<const std::string>("TLCSST09corrupt!");
+  auto store = std::make_shared<LSTableStore>();
+  store->is_persistent_tlcs = true;
+  store->layout_generation = tbl->LayoutGeneration();
+  store->first_pid = tbl->FirstPageId();
+  store->total_rows = 1;
+  store->owned_column_stats = bad_blob;
+  store->serialized_column_stats = *bad_blob;
+  tbl->SetLSTableStore(store);
+  QueryData q;
+  q.from_ = {"tlcs_bad"};
+  q.select_ = {NamedExpression(ColumnName("tlcs_bad", "id"))};
+
+  const StatusOr<Plan> res = Optimizer::Optimize(q, ctx);
+
+  EXPECT_FALSE(res.HasValue());
+  EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kCorrupt);
+  tbl->SetLSTableStore(nullptr);
+  (void)ctx.Abort();
 }
 
 }  // namespace tinylamb
