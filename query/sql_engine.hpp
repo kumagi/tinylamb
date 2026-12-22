@@ -220,7 +220,8 @@ class SqlEngine {
   Status ExplainDmlPlanOnly(TransactionContext& ctx, const Statement& statement,
                             std::string* plan_text,
                             bool* has_pipeline = nullptr,
-                            std::string* pipeline_text = nullptr);
+                            std::string* pipeline_text = nullptr,
+                            std::string* ir_text = nullptr);
 
   // Implemented in query/sql_engine.cpp.
   StatusOr<Executor> ExecuteSelect(TransactionContext& ctx,

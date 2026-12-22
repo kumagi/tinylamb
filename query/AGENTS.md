@@ -31,7 +31,8 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
 - `../expression/statement.hpp` — statement types and `SelectStatement`,
   `SelectSource`, `JoinType`, `SetOperationTree` (moved from `query/` in
   Wave 10 so `plan/` and `executor/` depend downward without layering debt). No
-  `kExplain`: **EXPLAIN [ANALYZE] is a Prepare-level string prefix for
+  `kExplain`: **EXPLAIN [ANALYZE] (and parenthesized options `ANALYZE`,
+  `PIPELINE`, `IR`, `FORMAT TEXT|JSON`) is a Prepare-level string prefix for
   SELECT/WITH and DML (INSERT/UPDATE/DELETE/MERGE)**, rejected for other
   statements without executing them.
 - `plan_cache.hpp`, `sql_template.{hpp,cpp}` — fingerprint/literal binding.

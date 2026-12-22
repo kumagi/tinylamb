@@ -322,4 +322,168 @@ TEST(SqlExplainEstimatedRowsTest,
       << huge;
 }
 
+TEST(SqlExplainParseTest, ParsesIrBooleanOptionAndRejectsInvalidValues) {
+  const auto plain = ParseExplain("EXPLAIN SELECT 1");
+  const auto ir = ParseExplain("EXPLAIN (IR) SELECT 1");
+  const auto analyze_ir = ParseExplain("EXPLAIN (ANALYZE, ir) SELECT 1");
+  const auto combo =
+      ParseExplain("EXPLAIN (IR TRUE, PIPELINE ON, FORMAT JSON) SELECT 1");
+  const auto ir_one = ParseExplain("EXPLAIN (IR 1) SELECT 1");
+  const auto ir_false = ParseExplain("EXPLAIN (IR FALSE) SELECT 1");
+  const auto ir_off = ParseExplain("EXPLAIN (IR OFF) SELECT 1");
+  const auto ir_zero = ParseExplain("EXPLAIN (IR 0) SELECT 1");
+  const auto ir_bad = ParseExplain("EXPLAIN (IR maybe) SELECT 1");
+
+  ASSERT_TRUE(plain.has_value());
+  EXPECT_TRUE(plain->error.empty());
+  EXPECT_FALSE(plain->ir);
+
+  ASSERT_TRUE(ir.has_value());
+  EXPECT_TRUE(ir->error.empty());
+  EXPECT_TRUE(ir->ir);
+  EXPECT_FALSE(ir->analyze);
+  EXPECT_FALSE(ir->pipeline);
+  EXPECT_FALSE(ir->format_json);
+  EXPECT_EQ(ir->query, "SELECT 1");
+
+  ASSERT_TRUE(analyze_ir.has_value());
+  EXPECT_TRUE(analyze_ir->error.empty());
+  EXPECT_TRUE(analyze_ir->ir);
+  EXPECT_TRUE(analyze_ir->analyze);
+
+  ASSERT_TRUE(combo.has_value());
+  EXPECT_TRUE(combo->error.empty());
+  EXPECT_TRUE(combo->ir);
+  EXPECT_TRUE(combo->pipeline);
+  EXPECT_TRUE(combo->format_json);
+
+  ASSERT_TRUE(ir_one.has_value());
+  EXPECT_TRUE(ir_one->error.empty());
+  EXPECT_TRUE(ir_one->ir);
+
+  for (const auto* off : {&ir_false, &ir_off, &ir_zero}) {
+    ASSERT_TRUE(off->has_value());
+    EXPECT_TRUE((*off)->error.empty());
+    EXPECT_FALSE((*off)->ir);
+  }
+
+  ASSERT_TRUE(ir_bad.has_value());
+  EXPECT_NE(ir_bad->error.find("IR"), std::string::npos) << ir_bad->error;
+}
+
+TEST_F(SqlExplainFormatCoverageTest, ExplainIrOptionAndDeduplication) {
+  const auto render = [&](const std::string& sql) {
+    std::string text;
+    for (const Row& row : RunSql(engine_.get(), context_.get(), sql)) {
+      text.append(row[0].type == ValueType::kVarChar ? row[0].AsStringView()
+                                                     : row[0].AsString());
+      text.push_back('\n');
+    }
+    return text;
+  };
+  const auto count_substr = [](const std::string& hay,
+                               const std::string& needle) {
+    size_t count = 0;
+    for (size_t p = hay.find(needle); p != std::string::npos;
+         p = hay.find(needle, p + needle.size())) {
+      ++count;
+    }
+    return count;
+  };
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE je_parent(parent_id INT64 PRIMARY KEY, "
+         "label STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE je_child(child_id INT64 PRIMARY KEY, "
+         "parent_id INT64 NOT NULL, val INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO je_parent VALUES (10, 'ten'), (20, 'twenty')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO je_child VALUES (101, 10, 5), (102, 20, 7)");
+  RunSql(engine_.get(), context_.get(), "ANALYZE je_parent");
+  RunSql(engine_.get(), context_.get(), "ANALYZE je_child");
+
+  const std::string probe = render("EXPLAIN (IR) SELECT 1");
+  const std::string sel_ir =
+      render("EXPLAIN (IR) SELECT id, amt FROM o ORDER BY id LIMIT 2");
+  const std::string sel_analyze_ir =
+      render("EXPLAIN (ANALYZE, IR) SELECT id, amt FROM o ORDER BY id LIMIT 2");
+  const std::string sel_ir_false =
+      render("EXPLAIN (IR FALSE) SELECT id, amt FROM o ORDER BY id LIMIT 2");
+  const std::string sel_ir_json =
+      render("EXPLAIN (IR, FORMAT JSON) SELECT id FROM o");
+  const std::string dml_sel_ir =
+      render("EXPLAIN (IR) INSERT INTO o SELECT id + 100, c, amt FROM o");
+  const std::string dml_vals_ir =
+      render("EXPLAIN (IR) INSERT INTO o VALUES (99, 10, 1.0)");
+  const auto o_count =
+      RunSql(engine_.get(), context_.get(), "SELECT COUNT(*) FROM o");
+  const std::string je_ir = render(
+      "EXPLAIN (IR) SELECT ch.child_id, ch.val "
+      "FROM je_child ch JOIN je_parent op ON ch.parent_id = op.parent_id "
+      "ORDER BY ch.child_id");
+  const std::string rule_ir = render(
+      "EXPLAIN (IR) SELECT id FROM (SELECT id FROM o ORDER BY id) LIMIT 1");
+  const std::string rule_analyze_ir = render(
+      "EXPLAIN (ANALYZE, IR) SELECT id FROM (SELECT id FROM o ORDER BY id) "
+      "LIMIT 1");
+  const std::string grouped_ir =
+      render("EXPLAIN (IR) SELECT c, COUNT(DISTINCT id) FROM o GROUP BY c");
+  const auto bad = engine_->Execute(*context_, "EXPLAIN (IR maybe) SELECT 1");
+
+  EXPECT_NE(probe.find("IR:"), std::string::npos) << probe;
+  EXPECT_EQ(probe.find("not supported"), std::string::npos) << probe;
+
+  const size_t ir_hdr = sel_ir.find("\nIR:\n");
+  ASSERT_NE(ir_hdr, std::string::npos) << sel_ir;
+  EXPECT_EQ(count_substr(sel_ir, "HighIR %0 "), 1U) << sel_ir;
+  EXPECT_GT(sel_ir.find("HighIR %0 "), ir_hdr) << sel_ir;
+  EXPECT_EQ(count_substr(sel_ir, "LambIR "), 1U) << sel_ir;
+  EXPECT_NE(sel_ir.find("Rule: "), std::string::npos) << sel_ir;
+
+  const size_t an_ir_hdr = sel_analyze_ir.find("\nIR:\n");
+  const size_t an_rt = sel_analyze_ir.find("\nRuntime: ");
+  ASSERT_NE(an_ir_hdr, std::string::npos) << sel_analyze_ir;
+  ASSERT_NE(an_rt, std::string::npos) << sel_analyze_ir;
+  EXPECT_LT(an_ir_hdr, an_rt) << sel_analyze_ir;
+  EXPECT_EQ(count_substr(sel_analyze_ir, "HighIR %0 "), 1U) << sel_analyze_ir;
+  EXPECT_EQ(count_substr(sel_analyze_ir, "LambIR "), 1U) << sel_analyze_ir;
+  EXPECT_NE(sel_analyze_ir.find("Actual Rows: 2"), std::string::npos)
+      << sel_analyze_ir;
+  EXPECT_NE(sel_analyze_ir.find("Planning Time:"), std::string::npos)
+      << sel_analyze_ir;
+  EXPECT_NE(sel_analyze_ir.find("Memory:"), std::string::npos)
+      << sel_analyze_ir;
+  EXPECT_NE(sel_analyze_ir.find("OOC:"), std::string::npos) << sel_analyze_ir;
+
+  EXPECT_EQ(sel_ir_false.find("\nIR:\n"), std::string::npos) << sel_ir_false;
+  EXPECT_EQ(sel_ir_false.find("\nIR: "), std::string::npos) << sel_ir_false;
+
+  EXPECT_NE(sel_ir_json.find("\"format\":\"json\""), std::string::npos)
+      << sel_ir_json;
+  EXPECT_NE(sel_ir_json.find("\"IR:\""), std::string::npos) << sel_ir_json;
+
+  EXPECT_NE(dml_sel_ir.find("\nIR:\n"), std::string::npos) << dml_sel_ir;
+  EXPECT_EQ(count_substr(dml_sel_ir, "HighIR %0 "), 1U) << dml_sel_ir;
+  EXPECT_NE(dml_vals_ir.find("IR: (not lowered to pipeline executor)"),
+            std::string::npos)
+      << dml_vals_ir;
+  ASSERT_EQ(o_count.size(), 1U);
+  EXPECT_EQ(o_count[0][0].AsInt64(), 3);
+
+  // `op` appears in `HighIR %0 ... op=...`; it must not suppress
+  // JoinElimination when the eliminated parent is aliased to `op`.
+  EXPECT_NE(je_ir.find("\nJoinElimination\n"), std::string::npos) << je_ir;
+  EXPECT_NE(je_ir.find("\nIR:\n"), std::string::npos) << je_ir;
+
+  EXPECT_NE(rule_ir.find("\nIR:\n"), std::string::npos) << rule_ir;
+  EXPECT_EQ(count_substr(rule_ir, "Rules fired: lamb:R7b=1"), 1U) << rule_ir;
+  EXPECT_EQ(count_substr(rule_analyze_ir, "Rules fired: lamb:R7b=1"), 1U)
+      << rule_analyze_ir;
+  EXPECT_NE(grouped_ir.find("\nIR:\n"), std::string::npos) << grouped_ir;
+  EXPECT_EQ(count_substr(grouped_ir, "HighIR %0 "), 1U) << grouped_ir;
+
+  EXPECT_FALSE(bad.HasValue());
+}
+
 }  // namespace tinylamb

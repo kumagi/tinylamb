@@ -2336,7 +2336,7 @@ optional<ExplainRequest> ParseExplain(SV sql) {
   auto err = [](Str m) {
     return ExplainRequest{.query = {}, .error = std::move(m)};
   };
-  bool analyze = false, pipeline = false, format_json = false,
+  bool analyze = false, pipeline = false, ir = false, format_json = false,
        paren_opts = false;
   rem = TrimSql(rem);
   // Distinguish EXPLAIN (ANALYZE ...) from EXPLAIN (SELECT ...) / ((SELECT)).
@@ -2370,6 +2370,7 @@ optional<ExplainRequest> ParseExplain(SV sql) {
         } else {
           bool* dst = opt == "ANALYZE"    ? &analyze
                       : opt == "PIPELINE" ? &pipeline
+                      : opt == "IR"       ? &ir
                                           : nullptr;
           if (dst == nullptr) {
             return err("EXPLAIN option '" + opt + "' is not supported");
@@ -2406,6 +2407,7 @@ optional<ExplainRequest> ParseExplain(SV sql) {
   }
   return ExplainRequest{.analyze = analyze,
                         .pipeline = pipeline,
+                        .ir = ir,
                         .format_json = format_json,
                         .query = TrimSql(rem),
                         .error = {}};
@@ -4425,7 +4427,7 @@ ExecOr SqlEngine::ExecuteAlterTable(Txn& ctx,
 
 Status SqlEngine::ExplainDmlPlanOnly(Txn& ctx, const Statement& statement,
                                      Str* plan_text, bool* has_pipeline,
-                                     Str* pipeline_text) {
+                                     Str* pipeline_text, Str* ir_text) {
   std::ostringstream oss;
   auto render_select = [&](const SelectStatement& src, int indent) -> Status {
     NestedPrepareState nested(*this);
@@ -4433,9 +4435,15 @@ Status SqlEngine::ExplainDmlPlanOnly(Txn& ctx, const Statement& statement,
         Executor, exec,
         PrepareStatement(ctx, std::make_unique<SelectStatement>(src)));
     exec->Explain(oss, indent);
-    if (const auto* pipe =
-            pipeline_text != nullptr ? UnwrapPipeline(exec.get()) : nullptr) {
-      *pipeline_text = pipe->ExplainPipeline();
+    if (const auto* pipe = (pipeline_text != nullptr || ir_text != nullptr)
+                               ? UnwrapPipeline(exec.get())
+                               : nullptr) {
+      if (pipeline_text != nullptr) {
+        *pipeline_text = pipe->ExplainPipeline();
+      }
+      if (ir_text != nullptr) {
+        *ir_text = pipe->ExplainIr();
+      }
       if (has_pipeline != nullptr) {
         *has_pipeline = true;
       }
@@ -4625,6 +4633,33 @@ ExecOr SqlEngine::ExecuteExplain(
     out << "\n"
         << (has ? text : "Pipeline: (not lowered to pipeline executor)");
   };
+  // PipelineExecutor::Explain and Dump both emit graph_.column_flow directly;
+  // strip those embedded copies when EXPLAIN (IR) prints the dedicated IR:
+  // section so Rules fired: / downgrade= lines are not double-counted and IR
+  // tokens cannot collide with JoinElimination alias matching.
+  auto strip_embedded_ir = [](Str* rendered, SV ir_text) {
+    if (ir_text.empty()) {
+      return;
+    }
+    for (size_t p = rendered->find(ir_text); p != kNpos;
+         p = rendered->find(ir_text, p)) {
+      rendered->erase(p, ir_text.size());
+    }
+  };
+  auto append_ir = [](std::ostringstream& out, bool has, SV text) {
+    if (!has) {
+      out << "\nIR: (not lowered to pipeline executor)";
+      return;
+    }
+    while (!text.empty() && text.back() == '\n') {
+      text.remove_suffix(1);
+    }
+    if (text.empty()) {
+      out << "\nIR: (empty)";
+      return;
+    }
+    out << "\nIR:\n" << text;
+  };
   auto to_ms = [](auto dur) {
     return std::chrono::duration<double, std::milli>(dur).count();
   };
@@ -4658,18 +4693,25 @@ ExecOr SqlEngine::ExecuteExplain(
                : kOk;
   };
   if (!explain.analyze && is_dml) {
-    Str dml_plan, dml_pipe;
+    Str dml_plan, dml_pipe, dml_ir;
     bool has_pipe = false;
     RETURN_IF_FAIL(run_scoped(nullptr, true, [&]() -> Status {
-      RETURN_IF_FAIL(
-          ExplainDmlPlanOnly(ctx, *statement, &dml_plan, &has_pipe, &dml_pipe));
+      RETURN_IF_FAIL(ExplainDmlPlanOnly(ctx, *statement, &dml_plan, &has_pipe,
+                                        explain.pipeline ? &dml_pipe : nullptr,
+                                        explain.ir ? &dml_ir : nullptr));
       return check_dl();
     }));
     const auto plan_end = std::chrono::steady_clock::now();
+    if (explain.ir && has_pipe) {
+      strip_embedded_ir(&dml_plan, dml_ir);
+    }
     std::ostringstream out;
     out << dml_plan;
     if (explain.pipeline) {
       append_pipe(out, has_pipe, dml_pipe);
+    }
+    if (explain.ir) {
+      append_ir(out, has_pipe, dml_ir);
     }
     out << "\nPlanning Time: " << to_ms(plan_end - planning_start) << " ms";
     return finish(out.str());
@@ -4716,10 +4758,22 @@ ExecOr SqlEngine::ExecuteExplain(
   if (explain.analyze && planned_explain != nullptr) {
     planned_explain->SetObservedRootRows(rows);
   }
+  const auto* pipe = (explain.pipeline || explain.ir)
+                         ? UnwrapPipeline(prepared.Value().get())
+                         : nullptr;
+  const Str ir_text =
+      (explain.ir && pipe != nullptr) ? pipe->ExplainIr() : Str{};
   std::ostringstream out;
-  prepared.Value()->Explain(out, 0);
+  {
+    std::ostringstream plan_oss;
+    prepared.Value()->Explain(plan_oss, 0);
+    Str plan_str = plan_oss.str();
+    if (explain.ir) {
+      strip_embedded_ir(&plan_str, ir_text);
+    }
+    out << plan_str;
+  }
   if (explain.pipeline) {
-    const auto* pipe = UnwrapPipeline(prepared.Value().get());
     append_pipe(out, pipe != nullptr,
                 pipe != nullptr ? pipe->ExplainPipeline() : "");
   }
@@ -4757,9 +4811,17 @@ ExecOr SqlEngine::ExecuteExplain(
       out << "\nJoinElimination";
     }
   }
+  if (explain.ir) {
+    append_ir(out, pipe != nullptr, ir_text);
+  }
   if (explain.analyze) {
-    out << "\nRuntime: ";
-    prepared.Value()->Dump(out, 0);
+    std::ostringstream dump_oss;
+    prepared.Value()->Dump(dump_oss, 0);
+    Str dump_str = dump_oss.str();
+    if (explain.ir) {
+      strip_embedded_ir(&dump_str, ir_text);
+    }
+    out << "\nRuntime: " << dump_str;
   }
   const auto total_prep = plan_end - planning_start;
   const auto eager = std::min(eager_execution_duration_, total_prep);
