@@ -4722,7 +4722,21 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
     EXPECT_GE(pre_stats.loop_count, 1U) << "stage.pre." << i;
     EXPECT_EQ(pre_stats.max_exits, 1U) << "stage.pre." << i << "\n"
                                        << inner_pre;
-    EXPECT_EQ(pre.find("noinline"), std::string::npos) << "stage.pre." << i;
+    // Only outlined `_warm` / `_gen` fallbacks (non-packed stages) may carry
+    // `noinline`; the M2 `*_inner` kernel is `alwaysinline` and verified
+    // absent from `opt` below.
+    const auto inner_pos =
+        pre.find("define internal i64 @tinylamb_scalar_stage_inner(");
+    ASSERT_NE(inner_pos, std::string::npos) << "stage.pre." << i;
+    const auto attr_pos = pre.rfind("; Function Attrs:", inner_pos);
+    ASSERT_NE(attr_pos, std::string::npos) << "stage.pre." << i;
+    const auto attr_line =
+        pre.substr(attr_pos, pre.find('\n', attr_pos) - attr_pos);
+    EXPECT_NE(attr_line.find("alwaysinline"), std::string::npos) << attr_line;
+    EXPECT_EQ(attr_line.find("noinline"), std::string::npos) << attr_line;
+    if (i == 4) {
+      EXPECT_EQ(pre.find("noinline"), std::string::npos) << "stage.pre." << i;
+    }
 
     // Tier B (O2) inlines the internal M2 inner kernel into the outer entry
     // function and lowers its `noalias` params into `!noalias` metadata so
@@ -4767,7 +4781,7 @@ TEST(JitTest, Step0WideStageUsesAliasScopeMetadataAndMatchesResults) {
   const auto outer_pre =
       ExtractIrFunction(pre_files[0], "tinylamb_scalar_stage");
   for (const auto& blk : ParseIrBlocks(outer_pre)) {
-    if (blk.label == "entry") continue;
+    if (blk.label == "entry" || blk.label == "stage.dense") continue;
     EXPECT_EQ(blk.body.find("load ptr"), std::string::npos) << blk.label;
   }
 
@@ -4970,19 +4984,28 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
     const auto inner =
         ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec_inner");
     ASSERT_FALSE(inner.empty());
-    EXPECT_EQ(ga_pre[i].find("noinline"), std::string::npos) << "ga.pre." << i;
+    const auto inner_pos =
+        ga_pre[i].find("define internal i64 @tinylamb_group_agg_exec_inner(");
+    ASSERT_NE(inner_pos, std::string::npos) << "ga.pre." << i;
+    const auto attr_pos = ga_pre[i].rfind("; Function Attrs:", inner_pos);
+    ASSERT_NE(attr_pos, std::string::npos) << "ga.pre." << i;
+    const auto attr_line =
+        ga_pre[i].substr(attr_pos, ga_pre[i].find('\n', attr_pos) - attr_pos);
+    EXPECT_NE(attr_line.find("alwaysinline"), std::string::npos) << attr_line;
+    EXPECT_EQ(attr_line.find("noinline"), std::string::npos) << attr_line;
     EXPECT_TRUE(
         ExtractIrFunction(ga_opt[i], "tinylamb_group_agg_exec_inner").empty())
         << "ga.ll." << i;
     EXPECT_NE(ga_opt[i].find("!noalias"), std::string::npos) << "ga.ll." << i;
     const auto header = inner.substr(0, inner.find('\n'));
     const auto params = ExtractIrParams(header);
-    // gids, count, state_buf, mapping, offset, weights, packed, ...
-    ASSERT_GE(params.size(), 9U) << header;
+    // gids, count, state_buf, mapping, offset, flags, ... (`weights` is
+    // unswitched at outer entry into `_weighted_cold`).
+    ASSERT_GE(params.size(), 8U) << header;
     EXPECT_NE(params[2].find("noalias"), std::string::npos) << header;
     EXPECT_EQ(params[2].find("writeonly"), std::string::npos) << header;
     EXPECT_TRUE(HasNoCaptureAttr(params[2])) << header;
-    for (size_t p = 7; p < params.size(); ++p) {
+    for (size_t p = 6; p < params.size(); ++p) {
       EXPECT_NE(params[p].find("readonly"), std::string::npos) << params[p];
       EXPECT_EQ(params[p].find("noalias"), std::string::npos) << params[p];
       EXPECT_TRUE(HasNoCaptureAttr(params[p])) << params[p];
@@ -9916,9 +9939,13 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
       {.kind = Agg::kMinInt64, .meta_kind_byte = 1, .nullable = true},
       {.kind = Agg::kMaxInt64, .meta_kind_byte = 1, .nullable = true},
   };
+  const std::vector<JitGroupAggSpec> k2_specs = {
+      {.kind = Agg::kCountStar},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1, .nullable = true},
+  };
   {
     IrDumpCapture dump;
-    ASSERT_TRUE(JitGroupAggKernel::Compile(int_specs));
+    ASSERT_TRUE(JitGroupAggKernel::Compile(k2_specs));
     const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     ExpectCommonIrInvariants(pres[0], "ga_single.pre");
@@ -9938,6 +9965,16 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     }
     EXPECT_EQ(ovf_calls, 2U) << k2_span;
     EXPECT_NE(pres[0].find("single.commit:"), std::string::npos);
+  }
+  {
+    // Wide (>3 non-COUNT(*)) specs skip SSA-PHI single-group promotion so
+    // accumulators stay in L1-hot `rec0` instead of spilling 20+ PHIs to stack.
+    IrDumpCapture dump;
+    ASSERT_TRUE(JitGroupAggKernel::Compile(int_specs));
+    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    ExpectCommonIrInvariants(pres[0], "ga_wide.pre");
+    EXPECT_EQ(pres[0].find("single.k2.b:"), std::string::npos);
   }
   // Compile outside IrDumpCapture so parity exercises the active tier (incl.
   // Tier D CheckGroupAggDisjoint with gids == nullptr).
@@ -12666,6 +12703,172 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   EXPECT_EQ(rs.IntTotal(1, 0), -12);
   EXPECT_EQ(rs.Count(0, 1), 5);
   EXPECT_EQ(rs.Count(1, 1), 4);
+}
+
+TEST(JitTest, SimdMulOverflowOutlinedTailSpecialDivAndNonInterleavedSingleAgg) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using DK = LambScalar::DerivedKind;
+  using VT = ValueType;
+  using Agg = JitStageAggKind;
+
+  // 1. SIMD INT64 kMultiply overflow via EmitSignedMulHi64Vec (plus NULL mask
+  // and overflow in the outlined <64-row tail_cold).
+  const LambScalar mul_prog(
+      {{kInput, 0}, {kInput, 1}, {kBinary, 0, 1, BinaryOperation::kMultiply}});
+  const LambScalar* mps[] = {&mul_prog};
+  StageProgram msp = StageProgram::Build(nullptr, mps);
+  PlanStageRegions(msp);
+  auto km = JitInt64Kernels::CompileStage(mul_prog, nullptr, {}, &msp);
+  ASSERT_TRUE(km);
+
+  constexpr size_t kN = 65;
+  std::vector<int64_t> a(kN, 2), b(kN, 3), out(kN, 0);
+  std::vector<uint64_t> nf((kN + 63U) / 64U, ~0ULL);
+  a[0] = INT64_MIN;
+  b[0] = 1;
+  a[1] = INT64_MIN;
+  b[1] = 0;
+  a[2] = INT64_MAX;
+  b[2] = -1;
+  a[3] = -(int64_t{1} << 32);
+  b[3] = int64_t{1} << 31;  // exact INT64_MIN, no overflow
+  a[4] = 0x1'0000'0001LL;
+  b[4] = 0x7FFF'FFFFLL;  // cross-32-bit carry, no overflow
+  a[5] = -0x1'0000'0001LL;
+  b[5] = -0x7FFF'FFFFLL;
+  a[64] = -7;
+  b[64] = 9;
+  const LambScalar::Input mins[] = {{a.data(), nullptr}, {b.data(), nullptr}};
+
+  ASSERT_EQ(km->RunStage(mins, nullptr, nullptr, kN, out.data(), nf.data()),
+            kN);
+  EXPECT_EQ(out[0], INT64_MIN);
+  EXPECT_EQ(out[1], 0);
+  EXPECT_EQ(out[2], -INT64_MAX);
+  EXPECT_EQ(out[3], INT64_MIN);
+  EXPECT_EQ(out[4], 0x1'0000'0001LL * 0x7FFF'FFFFLL);
+  EXPECT_EQ(out[5], 0x1'0000'0001LL * 0x7FFF'FFFFLL);
+  EXPECT_EQ(out[64], -63);
+  EXPECT_EQ(nf[0], 0ULL);
+  EXPECT_EQ(nf[1], 0ULL);
+
+  for (const auto [oa, ob] : std::array<std::pair<int64_t, int64_t>, 4>{
+           {{INT64_MIN, -1},
+            {INT64_MAX, 2},
+            {int64_t{1} << 32, int64_t{1} << 31},
+            {INT64_MIN, INT64_MIN}}}) {
+    auto aa = a;
+    auto bb = b;
+    aa[7] = oa;
+    bb[7] = ob;
+    const LambScalar::Input oin[] = {{aa.data(), nullptr},
+                                     {bb.data(), nullptr}};
+    EXPECT_EQ(km->RunStage(oin, nullptr, nullptr, kN, out.data(), nf.data()),
+              UINT64_MAX)
+        << oa << "*" << ob;
+
+    // Masking the overflowing lane as NULL suppresses the error (kDenseWarm).
+    const std::array<uint64_t, 2> nmask{uint64_t{1} << 7U, 0ULL};
+    const LambScalar::Input nin[] = {{aa.data(), nmask.data()},
+                                     {bb.data(), nullptr}};
+    std::fill(nf.begin(), nf.end(), ~0ULL);
+    ASSERT_EQ(km->RunStage(nin, nullptr, nullptr, kN, out.data(), nf.data()),
+              kN);
+    EXPECT_EQ(nf[0], uint64_t{1} << 7U);
+    EXPECT_EQ(nf[1], 0ULL);
+  }
+  {
+    // Overflow solely inside the outlined <64-row tail returns UINT64_MAX.
+    auto aa = a;
+    auto bb = b;
+    aa[64] = INT64_MIN;
+    bb[64] = -1;
+    const LambScalar::Input tin[] = {{aa.data(), nullptr},
+                                     {bb.data(), nullptr}};
+    EXPECT_EQ(km->RunStage(tin, nullptr, nullptr, kN, out.data(), nf.data()),
+              UINT64_MAX);
+  }
+
+  // 2. kDivMagicI64 special divisors routed to shared _tail_cold from start=0:
+  // d=0 on all-NULL must NOT fail eagerly; d=-1 across 130 rows (>2 words)
+  // and nullable d=-7 across 130 rows (kDenseWarm + _tail_cold).
+  LambScalar div_prog(
+      {{kInput, 0},
+       {kFrameSlot, 0},
+       LambScalar::Inst::MakeDerived(DK::kDivMagicI64, 0, 0, VT::kInt64),
+       LambScalar::Inst{
+           kCallBuiltin, 0, 1, {}, VT::kInt64, {}, ScalarFunctionId::kDiv, 2}});
+  div_prog.SyncSlotCounts();
+  ASSERT_TRUE(div_prog.Valid());
+  const LambScalar* dps[] = {&div_prog};
+  StageProgram dsp = StageProgram::Build(nullptr, dps);
+  PlanStageRegions(dsp);
+  auto kd = JitInt64Kernels::CompileStage(div_prog, nullptr, {}, &dsp);
+  ASSERT_TRUE(kd);
+
+  constexpr size_t kM = 130;
+  std::vector<int64_t> dx(kM), dout(kM, 0);
+  for (size_t i = 0; i < kM; ++i) dx[i] = static_cast<int64_t>(i) * 13 - 500;
+  std::vector<uint64_t> dnf((kM + 63U) / 64U, 0);
+  const std::array<uint64_t, 3> all_null{~0ULL, ~0ULL, 0b11ULL};
+  std::array<int64_t, 3> f0{0, 0, 0};
+  ASSERT_TRUE(PopulateLambDerivedFrame(div_prog, f0));
+  const LambScalar::Input din_null{dx.data(), all_null.data()};
+  ASSERT_EQ(
+      kd->RunStage(&din_null, f0.data(), nullptr, kM, dout.data(), dnf.data()),
+      kM);
+  EXPECT_EQ(dnf[0], ~0ULL);
+  EXPECT_EQ(dnf[1], ~0ULL);
+  EXPECT_EQ(dnf[2], 0b11ULL);
+
+  std::array<int64_t, 3> fm1{-1, 0, 0};
+  ASSERT_TRUE(PopulateLambDerivedFrame(div_prog, fm1));
+  const LambScalar::Input din_nn{dx.data(), nullptr};
+  std::fill(dnf.begin(), dnf.end(), ~0ULL);
+  ASSERT_EQ(
+      kd->RunStage(&din_nn, fm1.data(), nullptr, kM, dout.data(), dnf.data()),
+      kM);
+  for (size_t i = 0; i < kM; ++i) EXPECT_EQ(dout[i], -dx[i]);
+  EXPECT_EQ(dnf[0], 0ULL);
+  EXPECT_EQ(dnf[1], 0ULL);
+  EXPECT_EQ(dnf[2], 0ULL);
+
+  std::array<int64_t, 3> fm7{-7, 0, 0};
+  ASSERT_TRUE(PopulateLambDerivedFrame(div_prog, fm7));
+  const std::array<uint64_t, 3> sparse_null{uint64_t{1} << 63U, 1ULL, 0b10ULL};
+  const LambScalar::Input din_sp{dx.data(), sparse_null.data()};
+  std::fill(dnf.begin(), dnf.end(), ~0ULL);
+  ASSERT_EQ(
+      kd->RunStage(&din_sp, fm7.data(), nullptr, kM, dout.data(), dnf.data()),
+      kM);
+  EXPECT_EQ(dnf[0], sparse_null[0]);
+  EXPECT_EQ(dnf[1], sparse_null[1]);
+  EXPECT_EQ(dnf[2], sparse_null[2]);
+  for (size_t i = 0; i < kM; ++i) {
+    if (((sparse_null[i >> 6U] >> (i & 63U)) & 1ULL) == 0ULL) {
+      EXPECT_EQ(dout[i], dx[i] / -7) << "i=" << i;
+    }
+  }
+
+  // 3. EmitGroupAgg single-group path with non_cs_count == 3 (enable_single &&
+  // !interleave: exercises ti.s1 == -1 and ti.h1 == -1, incl. K5a overflow).
+  const std::vector<JitGroupAggSpec> s3 = {
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1, .nullable = true},
+      {.kind = Agg::kMinInt64, .meta_kind_byte = 1, .nullable = true},
+      {.kind = Agg::kMaxInt64, .meta_kind_byte = 1, .nullable = true},
+  };
+  auto k3 = JitGroupAggKernel::Compile(s3);
+  ASSERT_TRUE(k3);
+  const std::array<int64_t, 5> gv{INT64_MAX, 10, -5, 1, -20};
+  const uint64_t gn = 0b00100ULL;
+  const std::array<uint32_t, 5> gg{0, 0, 0, 0, 0};
+  const int64_t* gcv[3] = {gv.data(), gv.data(), gv.data()};
+  const uint64_t* gcn[3] = {&gn, &gn, &gn};
+  AggStateBuf ref(k3->Layout(), 1), got(k3->Layout(), 1);
+  ASSERT_EQ(k3->Execute(gg.data(), 5, gcv, gcn, ref.data()), 5U);
+  ASSERT_EQ(k3->Execute(nullptr, 5, gcv, gcn, got.data()), 5U);
+  EXPECT_EQ(got.words, ref.words);
 }
 
 }  // namespace tinylamb
