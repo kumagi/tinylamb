@@ -174,7 +174,9 @@ TableStatistics plan_detail::GroupedStats(
     }
     std::vector<ValueFrequency> out = src;
     for (ValueFrequency& vf : out) {
-      vf.count = unit ? 1 : std::min(std::max<size_t>(1, vf.count), cap);
+      // Preserve count == 0 (synthetic value-only bound with unknown frequency)
+      // on multi-key GROUP BY instead of inflating it to an exact count of 1.
+      vf.count = unit ? 1 : (vf.count == 0 ? 0 : std::min(vf.count, cap));
     }
     return out;
   };

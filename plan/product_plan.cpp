@@ -488,11 +488,23 @@ TableStatistics plan_detail::JoinedStats(
             dst.Histogram().empty() && dst.MostCommonValues().empty()) {
           std::vector<ValueFrequency> lo_vec = dst.LowestValues();
           std::vector<ValueFrequency> hi_vec = dst.HighestValues();
+          // FromRawParts resets dist_scale_ to 1.0; when no histogram/MCV
+          // survived to renormalize a scaled boundary, keep it value-only.
+          if (dst.DistScale() != 1.0) {
+            for (ValueFrequency& vf : lo_vec) {
+              vf.count = 0;
+            }
+            for (ValueFrequency& vf : hi_vec) {
+              vf.count = 0;
+            }
+          }
+          // count == 0 marks a value-only synthetic bound with unknown
+          // frequency (Stats v8); EstimateEqualImpl skips it instead of 1.
           if (lo_vec.empty() && lo_bound.has_value()) {
-            lo_vec.push_back(ValueFrequency{.value = *lo_bound, .count = 1});
+            lo_vec.push_back(ValueFrequency{.value = *lo_bound, .count = 0});
           }
           if (hi_vec.empty() && hi_bound.has_value()) {
-            hi_vec.push_back(ValueFrequency{.value = *hi_bound, .count = 1});
+            hi_vec.push_back(ValueFrequency{.value = *hi_bound, .count = 0});
           }
           auto vstats = dst.VectorStats();
           dst = ColumnStats::FromRawParts(

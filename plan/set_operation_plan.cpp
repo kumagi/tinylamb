@@ -341,8 +341,10 @@ TableStatistics SetOperationPlan::GenerateStats() const {
                  : first_cs.AvgWidthBytes();
     std::vector<ValueFrequency> lo_vec, hi_vec;
     if (union_bounds_ok && nn_cnt > 0 && union_lo && union_hi) {
-      lo_vec.push_back(ValueFrequency{.value = *union_lo, .count = 1});
-      hi_vec.push_back(ValueFrequency{.value = *union_hi, .count = 1});
+      // count == 0 marks a value-only synthetic bound with unknown frequency
+      // (Stats v8); EstimateEqualImpl skips it instead of returning 1.
+      lo_vec.push_back(ValueFrequency{.value = *union_lo, .count = 0});
+      hi_vec.push_back(ValueFrequency{.value = *union_hi, .count = 0});
     }
     const bool exact_unit = is_distinct && single_col && nn_cnt == ndv;
     const double linf = exact_unit ? (nn_cnt > 0 ? 1.0 : 0.0) : 0.0;

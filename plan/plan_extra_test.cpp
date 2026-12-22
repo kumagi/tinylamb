@@ -2297,4 +2297,72 @@ TEST(PlanExtraTest, IndexScanPointRangesMustBeStrictlyAscendingForOrder) {
   EXPECT_FALSE(bad_dup.IsOrderedBy(ord, {true}));
 }
 
+TEST(PlanExtraTest, SyntheticBoundaryStatsUseZeroCountSentinel) {
+  const Schema sc(
+      "u", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const auto make_branch = [&](int64_t lo, int64_t hi, size_t rows,
+                               size_t ndv) {
+    std::vector<Row> data;
+    data.reserve(rows);
+    for (size_t i = 0; i < rows; ++i) {
+      const int64_t v = lo + static_cast<int64_t>(i % std::max<size_t>(1, ndv));
+      data.emplace_back(
+          std::vector<Value>{Value(std::min(v, hi)), Value(int64_t{1})});
+    }
+    return std::make_shared<ValuesPlan>(sc, std::move(data));
+  };
+  const Plan b1 = make_branch(0, 4, 200, 5);
+  const Plan b2 = make_branch(0, 4, 200, 5);
+
+  const SetOperationPlan uall({b1, b2}, SetOperationKind::kUnionAll);
+  const ColumnStats& ua = uall.GetStats().Column(0);
+
+  ASSERT_FALSE(ua.LowestValues().empty());
+  ASSERT_FALSE(ua.HighestValues().empty());
+  EXPECT_EQ(ua.LowestValues().front().count, 0U);
+  EXPECT_EQ(ua.HighestValues().front().count, 0U);
+  EXPECT_GT(ua.EstimateEqual(Value(int64_t{0})), 10.0);
+
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc("r", {Column("k", ValueType::kInt64)});
+  TableStatistics lst(lsc);
+  TableStatistics rst(rsc);
+  lst.Assign(500,
+             {ColumnStats::FromRawParts(
+                 ValueType::kInt64, 500, 0, 10, {},
+                 {ValueFrequency{.value = Value(int64_t{0}), .count = 50}},
+                 {ValueFrequency{.value = Value(int64_t{9}), .count = 50}}, {},
+                 0.0, 0.0, 0.0, 8.0, 0, false, /*is_measured=*/true)},
+             0, true);
+  rst.Assign(500,
+             {ColumnStats::FromRawParts(
+                 ValueType::kInt64, 500, 0, 10, {},
+                 {ValueFrequency{.value = Value(int64_t{2}), .count = 50}},
+                 {ValueFrequency{.value = Value(int64_t{7}), .count = 50}}, {},
+                 0.0, 0.0, 0.0, 8.0, 0, false, /*is_measured=*/true)},
+             0, true);
+
+  const TableStatistics joined =
+      plan_detail::JoinedStats(lst, lsc, rst, rsc, JoinKind::kInner, 300,
+                               {ColumnName("l", "k")}, {ColumnName("r", "k")});
+  const ColumnStats& jk = joined.Column(0);
+
+  ASSERT_FALSE(jk.LowestValues().empty());
+  ASSERT_FALSE(jk.HighestValues().empty());
+  EXPECT_EQ(jk.LowestValues().front().value, Value(int64_t{2}));
+  EXPECT_EQ(jk.LowestValues().front().count, 0U);
+  EXPECT_EQ(jk.HighestValues().front().value, Value(int64_t{7}));
+  EXPECT_EQ(jk.HighestValues().front().count, 0U);
+  EXPECT_GT(jk.EstimateEqual(Value(int64_t{2})), 10.0);
+
+  const TableStatistics grouped = plan_detail::GroupedStats(
+      uall.GetStats(), sc,
+      {NamedExpression("a", ColumnValueExp(ColumnName("u", "a"))),
+       NamedExpression("b", ColumnValueExp(ColumnName("u", "b")))},
+      sc, 50);
+
+  ASSERT_FALSE(grouped.Column(0).LowestValues().empty());
+  EXPECT_EQ(grouped.Column(0).LowestValues().front().count, 0U);
+}
+
 }  // namespace tinylamb
