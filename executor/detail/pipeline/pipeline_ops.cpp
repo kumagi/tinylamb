@@ -3437,25 +3437,6 @@ struct ParallelTableScanSource::ScanTileWriter {
   bool active_{false};
 };
 
-Status ParallelTableScanSource::FillTypedTile(Iterator* iter,
-                                              TypedCellBatch* batch,
-                                              TileArena& arena, TileView* out,
-                                              size_t max_rows) const {
-  out->Reset();
-  const size_t limit = std::min(max_rows, kDefaultVectorSize);
-  batch->capture_positions = capture_positions_;
-  batch->prefer_columnar = true;
-  const size_t count = iter->DecodeNextTypedBatch(batch, limit);
-  iter->DropPageLatch();
-  if (const Status st = iter->GetStatus(); !st.ok()) {
-    return st;
-  }
-  if (count == 0) {
-    return Status::kSuccess;
-  }
-  return PackTypedBatchToTile(batch, count, arena, out);
-}
-
 Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
                                                      size_t count,
                                                      TileArena& arena,
@@ -6128,7 +6109,11 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
   if (w.pending_typed_count > 0) {
     const size_t n = w.pending_typed_count;
     RETURN_IF_FAIL(PackTypedBatchToTile(&w.typed_batch, n, arena, out));
+    if (w.pending_typed_project && !emit_slots_.empty()) {
+      out->ProjectSlotsInPlace(emit_slots_);
+    }
     w.pending_typed_count = 0;
+    w.pending_typed_project = false;
     return !out->Empty();
   }
   if (w.eof) {
@@ -6334,11 +6319,36 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
             };
         w.typed_batch.selection = &selection;
       }
-      const auto decoded =
-          FillTypedTile(&*w.iter, &w.typed_batch, w.typed_arena, &w.typed_tile,
-                        batch_cap - w.pending_rows.Size());
+      w.typed_batch.capture_positions = capture_positions_;
+      w.typed_batch.prefer_columnar = true;
+      const size_t decode_limit =
+          std::min(batch_cap - w.pending_rows.Size(), kDefaultVectorSize);
+      const size_t count =
+          w.iter->DecodeNextTypedBatch(&w.typed_batch, decode_limit);
+      w.iter->DropPageLatch();
       w.typed_batch.selection = nullptr;
-      RETURN_IF_FAIL(decoded);
+      RETURN_IF_FAIL(w.iter->GetStatus());
+      if (count > 0 && selection.applied && w.pending_rows.Empty()) {
+        w.pending_typed_count = count;
+        w.pending_typed_project = !emit_slots_.empty();
+        RETURN_IF_FAIL(PackTypedBatchToTile(&w.typed_batch, count, arena, out));
+        w.pending_typed_count = 0;
+        w.pending_typed_project = false;
+        if (!emit_slots_.empty()) {
+          out->ProjectSlotsInPlace(emit_slots_);
+        }
+        if (!w.iter->IsValid()) {
+          if (const Status rst = retire_invalid_iter(); !rst.ok()) {
+            out->Reset();
+            return rst;
+          }
+        }
+        return true;
+      }
+      if (count > 0) {
+        RETURN_IF_FAIL(PackTypedBatchToTile(&w.typed_batch, count,
+                                            w.typed_arena, &w.typed_tile));
+      }
       if (!w.typed_tile.Empty()) {
         const uint32_t n = w.typed_tile.Size();
         const bool applied = selection.applied;

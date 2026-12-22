@@ -402,6 +402,7 @@ class ParallelTableScanSource final : public PipelineSource {
     std::vector<LSTableSlice> replay_lstable_slices;
     StagedRowTileBuffer pending_rows;
     size_t pending_typed_count{0};
+    bool pending_typed_project{false};
     bool eof{false};
   };
 
@@ -478,9 +479,6 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] Status PackTypedBatchToTile(TypedCellBatch* batch, size_t count,
                                             TileArena& arena,
                                             TileView* out) const;
-  [[nodiscard]] Status FillTypedTile(Iterator* iter, TypedCellBatch* batch,
-                                     TileArena& arena, TileView* out,
-                                     size_t max_rows) const;
 
   struct SearchHint {
     size_t index_pos{0};
