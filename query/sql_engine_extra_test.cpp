@@ -7034,4 +7034,32 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, SetOpKeepsPreplannedGroupedCteSharedAcrossBranches) {
+  TransactionContext ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx, "CREATE TABLE spc_t (k INT64, v INT64)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO spc_t VALUES (1, 10), (1, 20), (2, 30)");
+  const std::string sql =
+      "WITH c AS (SELECT k, COUNT(*) AS cnt FROM spc_t GROUP BY k) "
+      "SELECT k, cnt FROM c "
+      "UNION ALL "
+      "SELECT NULL AS k, COALESCE(SUM(cnt), 0) AS cnt FROM c "
+      "ORDER BY k NULLS LAST";
+
+  std::string plan;
+  for (const Row& r : RunSql(engine_.get(), &ctx, "EXPLAIN " + sql)) {
+    plan += r[0].AsString();
+    plan.push_back('\n');
+  }
+  const std::vector<Row> rows = RunSql(engine_.get(), &ctx, sql);
+
+  EXPECT_NE(plan.find("SharedCteScan"), std::string::npos) << plan;
+  EXPECT_EQ(rows, (std::vector<Row>{
+                      Row({Value(int64_t{1}), Value(int64_t{2})}),
+                      Row({Value(int64_t{2}), Value(int64_t{1})}),
+                      Row({Value(), Value(int64_t{3})}),
+                  }));
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

@@ -7902,8 +7902,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     (void)ReduceGroupByFunctionalDependencies(&sel, ctx);
   }
   if ((features & SF::kHasWith) != 0U) {
-    (void)InlineSingleUseGroupedCtes(&sel, ctx);
-    (void)InlineSingleUseCtes(&sel);
+    // ExecuteSetOperation already ran single-use inlining and
+    // DecideCteMaterialization across the full set-op before preplanning its
+    // shared CTEs; keep them shared instead of re-inlining into individual
+    // branches whose local refcount is 1 (e.g. a 1-key ROLLUP lattice).
+    const bool has_preplanned_with = rg::any_of(
+        preplanned_from_setop_,
+        [&](const string& n) { return sel.WithQueries().contains(n); });
+    if (!has_preplanned_with) {
+      (void)InlineSingleUseGroupedCtes(&sel, ctx);
+      (void)InlineSingleUseCtes(&sel);
+    }
     if (SpecializeDiscriminatedUnionAllCtes(&sel, &ctx)) {
       plan_cache_exact_only_ = true;
     }
