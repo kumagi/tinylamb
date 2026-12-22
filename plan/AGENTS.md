@@ -124,22 +124,36 @@ Wave 10, resolving V4 layering debt).
   `(GroupId, filter_version)` (invalidated on `Memo::Revision()` / `Explore()`):
   `kEmpty` (`0`) → `cardinality_oracle` → `ce_feedback` (gated by
   `Group::HasBaseCardinality()`) → `GroupId`-independent canonical logical
-  estimate (`EstimateLogicalLeafCardinality` / `EstimateLogicalJoinCardinality`)
+  estimate (`EstimateLogicalLeafCardinality` /
+  `EstimateLogicalOperatorCardinality`, exhaustive over all `LogicalOperator`s
+  and sharing `EstimateOutputRows` with `WindowPlan`, `SetOperationPlan`,
+  `TopNPlan`, `UnnestPlan`, `RecursiveCtePlan`, `ApplyPlan`, and `SamplePlan`)
   → `max_1_row` clamp, exposed via `RuleContext::group_rows` and applied to
   every alternative's `estimated_rows` and sort-enforcer penalty; LIMIT
   early-stop scoring runs solely through `ScoreForLimitProps` over
   `(startup_cost, total_cost)` (former `ApplyLimitHint` is deleted).
 - `output_statistics.hpp` — shared `plan_detail::{ProjectedStats, GroupedStats,
-  JoinedStats}` (defined in `projection_plan.cpp`, `aggregation_plan.cpp`,
-  `product_plan.cpp`) plus inline `EstimateColumnBytes` /
-  `EstimatePlanRowBytes` (shared by `ProductPlan::BuildLeft()` and
-  `cascades_search.cpp`). `JoinedStats` is shared by `ProductPlan`,
-  `MergeJoinPlan`, `BandJoinPlan`, and `LateMaterializationJoinPlan` (equi-key
-  NDV clamp, `[min, max]` intersection, non-null-safe NULL clearing, outer-join
-  unmatched NULL padding, layout-proof clearing). `LpBound` in
-  `implementation_rules.cpp` accepts only unfiltered base-table counts from a
-  fresh `LayoutGeneration()` (`!RowsRewrittenInPlace()`) with
-  `NormsExactUpper()` or proven single-key uniqueness.
+  JoinedStats, RemapFunctionalDeps, RemapRowSample, EstimateDistinctExprs,
+  MakeUniformIntRangeStats, ExtractNumericMoments, MakeBoundedNormalStats,
+  EstimateUnmeasuredTableRows}` (defined in `projection_plan.cpp`,
+  `aggregation_plan.cpp`, `product_plan.cpp`) plus inline `EstimateColumnBytes`
+  / `EstimatePlanRowBytes` (shared by `ProductPlan::BuildLeft()` and
+  `cascades_search.cpp`). `ProjectedStats` derives stats for constants,
+  monotone/non-safe `CAST`, `COALESCE`/`IFNULL` (keeping MCV/histogram
+  disjoint), `LOWER`/`UPPER`, and evaluates safe expressions on `row_sample_`
+  (also preserved on narrowed `FullScanPlan` and unbounded `IndexOnlyScanPlan`).
+  `GroupedStats` keeps key MCV/histogram/FDs (with `norms_exact_upper=false` on
+  estimated `sqrt(nn)`) and derives Fent–Neumann output distributions for
+  `COUNT`/`COUNT(DISTINCT)`/`SUM`/`AVG`/`MIN`/`MAX`/`ANY_VALUE`. `JoinedStats`
+  is shared by `ProductPlan`, `MergeJoinPlan`, `BandJoinPlan`, and
+  `LateMaterializationJoinPlan` (equi-key NDV clamp, `[min, max]` intersection,
+  non-null-safe NULL clearing, outer-join unmatched NULL padding, layout-proof
+  clearing). `PlanBase::ResourceId()` is the canonical `Plan` node ID for
+  `EXPLAIN ANALYZE` / `RuntimeFacts`, and all non-leaf `PlanBase` subclasses
+  override `PlanChildren()`. `LpBound` in `implementation_rules.cpp` accepts
+  only unfiltered base-table counts from a fresh `LayoutGeneration()`
+  (`!RowsRewrittenInPlace()`) with `NormsExactUpper()` or proven single-key
+  uniqueness.
 - `product_plan.{hpp,cpp}` — `ProductPlan::HasExplicitBuildSide()` and
   `ProductPlan::BuildLeft()` (weighted by estimated row bytes via
   `ColumnStats::AvgWidthBytes()`) are the single source of truth for HashJoin

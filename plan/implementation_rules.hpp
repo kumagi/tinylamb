@@ -27,15 +27,16 @@ EstimateLogicalLeafCardinality(const cascades::Memo& memo,
                                const cascades::LogicalExpression& expr,
                                const cascades::RuleContext& context);
 
-// Canonical logical cardinality for a join / cross-join expression from its
-// children's unified BestPlan cardinalities, resolved before physical
-// alternatives are costed so Hash/Merge/Band/NL/BNL share one estimate.
+// Canonical logical cardinality for any LogicalOperator (exhaustive switch,
+// delegating leaves to EstimateLogicalLeafCardinality and joins/unary/set-ops
+// to the shared Plan::EstimateOutputRows helpers) from its children's unified
+// BestPlan cardinalities, resolved before physical alternatives are costed.
 [[nodiscard]] std::optional<cascades::GroupCardinality>
-EstimateLogicalJoinCardinality(const cascades::Memo& memo,
-                               cascades::GroupId group,
-                               const cascades::LogicalExpression& expr,
-                               const std::vector<cascades::BestPlan>& children,
-                               const cascades::RuleContext& context);
+EstimateLogicalOperatorCardinality(
+    const cascades::Memo& memo, cascades::GroupId group,
+    const cascades::LogicalExpression& expr,
+    const std::vector<cascades::BestPlan>& children,
+    const cascades::RuleContext& context);
 
 // Exact one-entry MIN/MAX optimization. All other single-table statements
 // participate in the same logical and physical rule search as joins.

@@ -24,6 +24,7 @@
 #include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -939,7 +940,7 @@ TEST_F(ImplementationRulesTest, OrResidualDiscountsAlreadyAppliedEnvelopes) {
                .group = g2}};
   const RuleContext rctx;
   const auto est_filtered =
-      EstimateLogicalJoinCardinality(memo, gr, le, kids_filtered, rctx);
+      EstimateLogicalOperatorCardinality(memo, gr, le, kids_filtered, rctx);
   ASSERT_TRUE(est_filtered.has_value());
   // With both 2/25 envelopes already applied, n1_sel x n2_sel has ~4 rows and
   // the disjoint 2-branch OR selects half of them (~2 rows, never ~0.16).
@@ -2816,7 +2817,7 @@ TEST_F(ImplementationRulesTest, BandJoinAndNullAwareAntiAndUnmeasuredCe) {
   const std::vector<BestPlan> band_kids{
       BestPlan{.plan = fp, .estimated_rows = 10000.0, .group = gf},
       BestPlan{.plan = dp, .estimated_rows = 10000.0, .group = gd}};
-  const auto band_est = EstimateLogicalJoinCardinality(
+  const auto band_est = EstimateLogicalOperatorCardinality(
       memo, gj, band_le, band_kids, RuleContext::Empty());
   ASSERT_TRUE(band_est.has_value());
   // Exact pair count is 59,985 (~6/10000 * 10^8), not 0.1 * 10^8.
@@ -2849,7 +2850,7 @@ TEST_F(ImplementationRulesTest, BandJoinAndNullAwareAntiAndUnmeasuredCe) {
       .children = {gf, gd},
       .predicate = BinaryExpressionExp(f_ts, BinaryOperation::kEquals, d_ts),
       .join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti)};
-  const auto naa_est = EstimateLogicalJoinCardinality(
+  const auto naa_est = EstimateLogicalOperatorCardinality(
       memo, gj, naa_le,
       {BestPlan{.plan = l_naa, .estimated_rows = 100.0, .group = gf},
        BestPlan{.plan = r_naa, .estimated_rows = 20.0, .group = gd}},
@@ -2953,7 +2954,7 @@ TEST_F(ImplementationRulesTest, FkJoinSharedRangeInAndHotMcvNotCrushed) {
       .operation = LogicalOperator::kJoin,
       .children = {gf, gd},
       .predicate = BinaryExpressionExp(f_id, BinaryOperation::kEquals, d_id)};
-  const auto rng_est = EstimateLogicalJoinCardinality(
+  const auto rng_est = EstimateLogicalOperatorCardinality(
       memo, gj, jle,
       {BestPlan{.plan = f_rng,
                 .estimated_rows = static_cast<double>(f_rng->EmitRowCount()),
@@ -2976,7 +2977,7 @@ TEST_F(ImplementationRulesTest, FkJoinSharedRangeInAndHotMcvNotCrushed) {
   };
   const Plan d_in = std::make_shared<SelectionPlan>(d_base, mk_in(d_id), dst);
   const Plan f_in = std::make_shared<SelectionPlan>(f_base, mk_in(f_id), fst);
-  const auto in_est = EstimateLogicalJoinCardinality(
+  const auto in_est = EstimateLogicalOperatorCardinality(
       memo, gj, jle,
       {BestPlan{.plan = f_in,
                 .estimated_rows = static_cast<double>(f_in->EmitRowCount()),
@@ -3009,13 +3010,143 @@ TEST_F(ImplementationRulesTest, FkJoinSharedRangeInAndHotMcvNotCrushed) {
       BinaryExpressionExp(d_id, BinaryOperation::kEquals,
                           ConstantValueExp(Value(int64_t{42}))),
       dst);
-  const auto hot_est = EstimateLogicalJoinCardinality(
+  const auto hot_est = EstimateLogicalOperatorCardinality(
       memo, gj, jle,
       {BestPlan{.plan = f_hot, .estimated_rows = 10000.0, .group = gf},
        BestPlan{.plan = d_42, .estimated_rows = 1.0, .group = gd}},
       RuleContext::Empty());
   ASSERT_TRUE(hot_est.has_value());
   EXPECT_GE(hot_est->rows, 4000.0);
+}
+
+TEST_F(ImplementationRulesTest,
+       EstimateLogicalOperatorCardinalityCoversAllOps) {
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(20);
+  for (int64_t i = 0; i < 20; ++i) {
+    rows.emplace_back(Row({Value(i % 4), Value(i)}));
+  }
+  const Plan leaf = std::make_shared<ValuesPlan>(sc, std::move(rows));
+  const Plan empty = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  const Expression k = ColumnValueExp(ColumnName("t", "k"));
+  const Expression v = ColumnValueExp(ColumnName("t", "v"));
+  const Expression eq0 = BinaryExpressionExp(
+      k, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0})));
+  const Plan sel_leaf =
+      std::make_shared<SelectionPlan>(leaf, eq0, leaf->GetStats());
+  Memo memo;
+  const GroupId g0 = memo.Build({"t"});
+  const GroupId g1 = memo.EnsureDerivedGroup({"t"}, "op");
+  const BestPlan bp{.plan = leaf, .estimated_rows = 20.0, .group = g0};
+  const BestPlan bp_sel{
+      .plan = sel_leaf,
+      .estimated_rows = static_cast<double>(sel_leaf->EmitRowCount()),
+      .group = g0};
+  const BestPlan bp_empty{.plan = empty, .estimated_rows = 0.0, .group = g0};
+  const auto est = [&](const LogicalExpression& le,
+                       const std::vector<BestPlan>& kids) {
+    return EstimateLogicalOperatorCardinality(memo, g1, le, kids,
+                                              RuleContext::Empty());
+  };
+
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kEmpty}, {})->rows, 0.0);
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kDummyScan}, {})->rows,
+                   1.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kValues, .output_schema = sc}, {})
+          ->rows,
+      0.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kDerivedPlan, .derived_plan = leaf},
+          {})
+          ->rows,
+      20.0);
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kProjection}, {bp})->rows,
+                   20.0);
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kSort}, {bp})->rows,
+                   20.0);
+  // Redundant selection matching SameFilterIgnoringQualifier is not discounted.
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kSelection, .predicate = eq0},
+          {bp_sel})
+          ->rows,
+      bp_sel.estimated_rows);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kAggregation, .partition_by = {k}},
+          {bp})
+          ->rows,
+      4.0);
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kDistinct,
+                        .target_list = {NamedExpression("k", k)}},
+                       {bp})
+                       ->rows,
+                   4.0);
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kLimit,
+                        .limit_count = 5,
+                        .limit_offset = 2},
+                       {bp})
+                       ->rows,
+                   5.0);
+  // TopN WITH TIES: 20 rows / 4 distinct k -> group size 5; limit 6 -> 10 rows.
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kTopN,
+                        .target_list = {NamedExpression("k", k)},
+                        .limit_count = 6,
+                        .with_ties = true},
+                       {bp})
+                       ->rows,
+                   10.0);
+  auto rn = std::make_shared<WindowFunctionCallExpression>();
+  rn->function = "ROW_NUMBER";
+  rn->order_by = {WindowOrderTerm{.expression = v, .ascending = true}};
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kWindow,
+                        .target_list = {NamedExpression("rn", rn)},
+                        .ranking_limit = 3},
+                       {bp})
+                       ->rows,
+                   3.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kUnionAll}, {bp, bp})->rows, 40.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kUnion}, {bp, bp_empty})->rows, 20.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kIntersect}, {bp, bp_empty})->rows,
+      0.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kIntersectAll}, {bp, bp_empty})->rows,
+      0.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kExcept}, {bp, bp_empty})->rows, 20.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kExceptAll}, {bp, bp_empty})->rows,
+      20.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kUnnest,
+           .predicate = std::make_shared<ArrayExpression>(
+               std::vector<Expression>{ConstantValueExp(Value(int64_t{1})),
+                                       ConstantValueExp(Value(int64_t{2}))},
+               "INT64")},
+          {bp})
+          ->rows,
+      40.0);
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kRecursiveCte,
+                        .depth_spec = RecursiveDepthSpec{
+                            .column = "d", .lower = 0, .upper = 2}},
+                       {bp})
+                       ->rows,
+                   60.0);
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kApply,
+                        .join_type = static_cast<uint8_t>(JoinKind::kSemi)},
+                       {bp, bp_empty})
+                       ->rows,
+                   0.0);
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kSample,
+                        .sample_method = TableSampleMethod::kBernoulli,
+                        .sample_size = ConstantValueExp(Value(25.0))},
+                       {bp})
+                       ->rows,
+                   5.0);
 }
 
 }  // namespace

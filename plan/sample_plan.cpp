@@ -84,11 +84,11 @@ SamplePlan::SamplePlan(Plan child, TableSampleSpec spec)
       stats_(SampleStatistics(child_->GetStats(), output_schema_,
                               EmitRowCount())) {}
 
-size_t SamplePlan::EmitRowCount() const {
-  const size_t child_rows = child_->EmitRowCount();
-  if (spec_.method == TableSampleMethod::kReservoir) {
+size_t SamplePlan::EstimateOutputRows(size_t child_rows,
+                                      const TableSampleSpec& spec) {
+  if (spec.method == TableSampleMethod::kReservoir) {
     const std::optional<uint64_t> rows =
-        spec_.partition_by.empty() ? ConstantRows(spec_.size) : std::nullopt;
+        spec.partition_by.empty() ? ConstantRows(spec.size) : std::nullopt;
     if (!rows.has_value()) {
       return child_rows;
     }
@@ -97,7 +97,7 @@ size_t SamplePlan::EmitRowCount() const {
         *rows, static_cast<uint64_t>(std::numeric_limits<size_t>::max()));
     return std::min(child_rows, static_cast<size_t>(limit));
   }
-  const std::optional<double> percent = ConstantNumber(spec_.size);
+  const std::optional<double> percent = ConstantNumber(spec.size);
   if (!percent.has_value() || !std::isfinite(*percent) || *percent < 0.0 ||
       *percent > 100.0) {
     return child_rows;
@@ -105,6 +105,10 @@ size_t SamplePlan::EmitRowCount() const {
   const auto input = static_cast<double>(child_rows);
   const double scaled = std::ceil(input * (*percent / 100.0));
   return !(scaled < input) ? child_rows : static_cast<size_t>(scaled);
+}
+
+size_t SamplePlan::EmitRowCount() const {
+  return EstimateOutputRows(child_->EmitRowCount(), spec_);
 }
 
 bool SamplePlan::ContainsParameterSlots() const {

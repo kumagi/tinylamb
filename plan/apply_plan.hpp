@@ -53,13 +53,6 @@ class ApplyPlan final : public PlanBase {
       size_t outer_rows, JoinKind kind, std::optional<size_t> inner_rows,
       bool inner_measured, const SelectStatement* inner_query,
       bool has_predicate);
-  [[nodiscard]] static constexpr size_t RowsPerOuterRowEstimate(JoinKind kind) {
-    return (kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
-            kind == JoinKind::kNullAwareAnti || kind == JoinKind::kMark ||
-            kind == JoinKind::kSingle)
-               ? 1
-               : 10;
-  }
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] const Plan& InnerChild() const { return inner_child_; }
   [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {

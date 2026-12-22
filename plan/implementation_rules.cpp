@@ -6349,11 +6349,21 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
     const SortMemoryPolicy m = MakeSortMem(child->GetSchema(), ctx);
     cost = SortPlanCost(in_rows, child->GetSchema(), ctx, m).total;
   }
+  Exprs key_exprs;
+  key_exprs.reserve(skeys.size());
+  for (const SortKey& k : skeys) {
+    key_exprs.push_back(k.expression);
+  }
+  const double out_rows =
+      le.with_ties && le.limit_count.has_value() && *le.limit_count != 0
+          ? ToD(TopNPlan::EstimateOutputRows(
+                RowEstimate(in_rows), &child->GetStats(), &child->GetSchema(),
+                key_exprs, le.limit_count, le.limit_offset, true))
+          : LimitOutputRows(in_rows, le.limit_count, le.limit_offset);
   return One(make_shared<TopNPlan>(std::move(child), std::move(keys),
                                    le.limit_count, le.limit_offset,
                                    le.with_ties, le.prior_limit_offset),
-             cost, LimitOutputRows(in_rows, le.limit_count, le.limit_offset),
-             cc);
+             cost, out_rows, cc);
 }
 
 bool ChildDeliversGroupKeyOrder(const BP& child, const Exprs& keys) {
@@ -7086,7 +7096,7 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   }
   std::vector<Plan> plans;
   std::vector<Plan> raw_plans;
-  double in_rows = 0, min_rows = a.ch.front().estimated_rows;
+  double in_rows = 0;
   double merge_sort_cost = 0.0;
   double merge_startup = 0.0;
   double children_total = 0.0;
@@ -7154,11 +7164,8 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     children_total += ch.cost;
     plans.push_back(std::move(p));
     in_rows += ch.estimated_rows;
-    min_rows = std::min(min_rows, ch.estimated_rows);
   }
   using SO = SetOperationKind;
-  const bool is_u = op == SO::kUnionAll || op == SO::kUnion;
-  const bool is_i = op == SO::kIntersect || op == SO::kIntersectAll;
   double op_cost = in_rows;
   if (op != SO::kUnionAll) {
     const c::MemoryBudget hmem =
@@ -7169,8 +7176,18 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     op_cost += c::EstimateMemorySpillCost(c::OperatorCostKind::kHashJoin,
                                           in_rows, hmem);
   }
+  std::vector<SetOperationPlan::BranchCardInput> card_inputs;
+  card_inputs.reserve(a.ch.size());
+  for (const BP& ch : a.ch) {
+    card_inputs.push_back(SetOperationPlan::BranchCardInput{
+        .rows = RowEstimate(ch.estimated_rows),
+        .stats = ch.plan ? &ch.plan->GetStats() : nullptr,
+        .schema = ch.plan ? &ch.plan->GetSchema() : nullptr});
+  }
   const double out_rows =
-      is_u ? in_rows : (is_i ? min_rows : a.ch.front().estimated_rows);
+      op == SO::kUnionAll
+          ? in_rows
+          : ToD(SetOperationPlan::EstimateOutputRows(op, card_inputs));
   const auto make_unsorted_alt = [&](std::vector<Plan> ps) {
     Alt alt = MkAlt(make_shared<SetOperationPlan>(std::move(ps), op), op_cost,
                     out_rows);
@@ -7265,8 +7282,17 @@ Alts ImplApply(const RuleArgs& a) {
   const double r = a.ch[0].estimated_rows;
   const double inner_total =
       a.ch.size() == 2 ? std::max(1.0, a.ch[1].cost) : 2.0;
-  return One(std::move(p), r * inner_total,
-             r * ToD(ApplyPlan::RowsPerOuterRowEstimate(k)));
+  const std::optional<size_t> inner_rows =
+      a.ch.size() == 2
+          ? std::optional<size_t>(RowEstimate(a.ch[1].estimated_rows))
+          : std::nullopt;
+  const bool inner_measured =
+      a.ch.size() == 2 && a.ch[1].plan && a.ch[1].plan->GetStats().IsMeasured();
+  const double out_rows = ToD(ApplyPlan::EstimateOutputRows(
+      RowEstimate(r), k, inner_rows, inner_measured,
+      le.relational_statement.get(),
+      le.predicate.has_value() && *le.predicate != nullptr));
+  return One(std::move(p), r * inner_total, out_rows);
 }
 Alts ImplRecCte(const RuleArgs& a) {
   if (a.ch.size() > 2) {
@@ -7279,6 +7305,7 @@ Alts ImplRecCte(const RuleArgs& a) {
                             .lower = 0,
                             .upper = static_cast<int64_t>(le.depth_limit)};
   }
+  const auto ds_for_card = ds;
   Plan p = a.ch.size() == 2
                ? make_shared<RecursiveCtePlan>(
                      a.ch[0].plan, a.ch[1].plan, le.cte_name,
@@ -7286,7 +7313,15 @@ Alts ImplRecCte(const RuleArgs& a) {
                : make_shared<RecursiveCtePlan>(
                      a.ch.empty() ? nullptr : a.ch[0].plan, le.cte_name,
                      le.relational_statement, std::move(ds), le.output_schema);
-  const double r = a.ch.empty() ? 10.0 : a.ch[0].estimated_rows * 10.0;
+  const size_t anchor_rows =
+      a.ch.empty() ? 1 : RowEstimate(a.ch[0].estimated_rows);
+  const std::optional<size_t> rec_rows =
+      (a.ch.size() == 2 && a.ch[1].plan &&
+       a.ch[1].plan->GetStats().IsMeasured())
+          ? std::optional<size_t>(RowEstimate(a.ch[1].estimated_rows))
+          : std::nullopt;
+  const double r = ToD(
+      RecursiveCtePlan::EstimateOutputRows(anchor_rows, rec_rows, ds_for_card));
   const double local = a.ch.empty() ? 10.0 : a.ch[0].estimated_rows * 2.0;
   double ch_total = 0.0;
   for (const BP& kp : a.ch) {
@@ -7345,9 +7380,16 @@ Alts ImplWindow(const RuleArgs& a) {
           rows * std::log2(heap_cap) * cost_model::kDefaultWeights.sort_compare;
     }
   }
+  const double out_rows =
+      a.le.ranking_limit.has_value()
+          ? ToD(WindowPlan::EstimateOutputRows(
+                RowEstimate(rows), &a.ch[0].plan->GetStats(),
+                &a.ch[0].plan->GetSchema(), a.le.target_list,
+                a.le.ranking_limit))
+          : rows;
   return One(make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol,
                                      a.le.ranking_limit),
-             cmp_cost + spill, rows);
+             cmp_cost + spill, out_rows);
 }
 Alts ImplDistinct(const RuleArgs& a) {
   const Schema& sc = a.ch[0].plan->GetSchema();
@@ -7505,13 +7547,16 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       return One(std::move(dp), access, emit);
     });
     add1("unnest", d::Unnest(), [](const RA& a) {
-      const double rows = a.ch[0].estimated_rows * 10.0;
-      return One(
-          make_shared<UnnestPlan>(
-              a.ch[0].plan, a.le.predicate.value_or(nullptr), a.le.unnest_alias,
-              a.le.offset_alias, a.le.output_schema,
-              a.le.join_type == static_cast<uint8_t>(JoinKind::kLeftOuter)),
-          rows, rows);
+      const Expr uexpr = a.le.predicate.value_or(nullptr);
+      const bool left_outer =
+          a.le.join_type == static_cast<uint8_t>(JoinKind::kLeftOuter);
+      const double rows = ToD(UnnestPlan::EstimateOutputRows(
+          RowEstimate(a.ch[0].estimated_rows), &a.ch[0].plan->GetStats(),
+          &a.ch[0].plan->GetSchema(), uexpr, left_outer));
+      return One(make_shared<UnnestPlan>(a.ch[0].plan, uexpr, a.le.unnest_alias,
+                                         a.le.offset_alias, a.le.output_schema,
+                                         left_outer),
+                 std::max(a.ch[0].estimated_rows, rows), rows);
     });
     add0("apply", LO::kApply, ImplApply);
     add0("recursive_cte", LO::kRecursiveCte, ImplRecCte);
@@ -7777,13 +7822,287 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
   }
 }
 
-std::optional<cascades::GroupCardinality> EstimateLogicalJoinCardinality(
+std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
     const cascades::Memo& memo, cascades::GroupId group,
     const cascades::LogicalExpression& expr,
     const std::vector<cascades::BestPlan>& children,
     const cascades::RuleContext& context) {
-  if (group >= memo.GroupCount() || children.size() != 2 || !children[0].plan ||
-      !children[1].plan) {
+  if (group >= memo.GroupCount()) {
+    return std::nullopt;
+  }
+  const uint64_t fver = memo.Get(group).filter_version;
+  const auto make_gc = [&](double rows) {
+    return c::GroupCardinality{
+        .rows = std::isfinite(rows) ? std::max(0.0, rows) : rows,
+        .filter_version = fver,
+        .overridden = false};
+  };
+  switch (expr.operation) {
+    case LO::kScan:
+    case LO::kValues:
+    case LO::kDummyScan:
+    case LO::kDerivedPlan:
+      return EstimateLogicalLeafCardinality(memo, group, expr, context);
+    case LO::kEmpty:
+      return make_gc(0.0);
+    case LO::kProjection:
+    case LO::kSort:
+      if (children.size() != 1) {
+        return std::nullopt;
+      }
+      return make_gc(children[0].estimated_rows);
+    case LO::kSelection: {
+      if (children.size() != 1 || !children[0].plan) {
+        return std::nullopt;
+      }
+      const BP& ch = children[0];
+      if (!expr.predicate || !*expr.predicate || IsConstTrue(*expr.predicate)) {
+        return make_gc(ch.estimated_rows);
+      }
+      const Expr& pred = *expr.predicate;
+      if (IsConstFalseOrNull(pred)) {
+        return make_gc(0.0);
+      }
+      Plan ip = ch.plan;
+      while (const auto* ren =
+                 dynamic_cast<const RelationRenamePlan*>(ip.get())) {
+        ip = ren->GetSource();
+      }
+      if (const auto* sel = dynamic_cast<const SelectionPlan*>(ip.get());
+          sel != nullptr && !ContainsVolatileCall(pred) &&
+          !ContainsVolatileCall(sel->Predicate()) &&
+          SameFilterIgnoringQualifier(sel->Predicate(), pred, ip->GetSchema(),
+                                      ch.plan->GetSchema())) {
+        return make_gc(ch.estimated_rows);
+      }
+      const TS& cst = ch.plan->GetStats();
+      const Schema& csc = ch.plan->GetSchema();
+      if (cst.IsMeasured() && cst.Rows() > 0 &&
+          std::fabs(ToD(cst.Rows()) - ch.estimated_rows) < 0.5) {
+        return make_gc(ToD(cst.Filter(csc, pred).Rows()));
+      }
+      return make_gc(ch.estimated_rows * Selectivity(cst, csc, pred));
+    }
+    case LO::kAggregation: {
+      if (children.size() != 1 || !children[0].plan) {
+        return std::nullopt;
+      }
+      const BP& ch = children[0];
+      const Exprs& gkeys =
+          expr.grouping_sets.empty() ? expr.partition_by : expr.grouping_sets;
+      const double groups =
+          gkeys.empty()
+              ? 1.0
+              : ((ch.plan->GetStats().Rows() == 0 && ch.estimated_rows > 0.0)
+                     ? ch.estimated_rows
+                     : std::min(ch.estimated_rows,
+                                EstimateDistinctRows(ch.plan, gkeys)));
+      if (!expr.predicate || !*expr.predicate || IsConstTrue(*expr.predicate)) {
+        return make_gc(groups);
+      }
+      if (IsConstFalseOrNull(*expr.predicate)) {
+        return make_gc(0.0);
+      }
+      AggregatePayload pl;
+      pl.group_keys.reserve(gkeys.size());
+      for (size_t i = 0; i < gkeys.size(); ++i) {
+        const Expr& k = gkeys[i];
+        pl.group_keys.emplace_back(
+            IsCol(k) ? AsCol(k).name : "group_key_" + std::to_string(i), k);
+      }
+      pl.aggregates = expr.target_list;
+      pl.having = *expr.predicate;
+      pl.estimated_groups = groups;
+      const HashAggregatePlan agg(ch.plan, std::move(pl));
+      return make_gc(ToD(agg.EmitRowCount()));
+    }
+    case LO::kDistinct: {
+      if (children.size() != 1 || !children[0].plan) {
+        return std::nullopt;
+      }
+      const BP& ch = children[0];
+      if (ch.estimated_rows <= 0.0) {
+        return make_gc(0.0);
+      }
+      if (ch.plan->GetStats().Rows() == 0) {
+        return make_gc(ch.estimated_rows);
+      }
+      const Schema& sc = ch.plan->GetSchema();
+      Exprs cols;
+      if (!expr.target_list.empty()) {
+        cols.reserve(expr.target_list.size());
+        for (const auto& it : expr.target_list) {
+          cols.push_back(it.expression);
+        }
+      } else {
+        cols.reserve(sc.ColumnCount());
+        for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+          cols.push_back(ColumnValueExp(sc.GetColumn(i).Name()));
+        }
+      }
+      return make_gc(
+          std::min(ch.estimated_rows, EstimateDistinctRows(ch.plan, cols)));
+    }
+    case LO::kLimit: {
+      if (children.size() != 1) {
+        return std::nullopt;
+      }
+      const BP& ch = children[0];
+      if (expr.with_ties && expr.limit_count.has_value() &&
+          *expr.limit_count != 0) {
+        if (const auto sort = std::dynamic_pointer_cast<SortPlan>(ch.plan)) {
+          Exprs kexprs;
+          kexprs.reserve(sort->Keys().size());
+          for (const SortKey& k : sort->Keys()) {
+            kexprs.push_back(k.expression);
+          }
+          return make_gc(ToD(TopNPlan::EstimateOutputRows(
+              RowEstimate(ch.estimated_rows), &sort->Child()->GetStats(),
+              &sort->Child()->GetSchema(), kexprs, expr.limit_count,
+              expr.limit_offset, true)));
+        }
+        return make_gc(LimitOutputRows(ch.estimated_rows, std::nullopt,
+                                       expr.limit_offset));
+      }
+      return make_gc(LimitOutputRows(ch.estimated_rows, expr.limit_count,
+                                     expr.limit_offset));
+    }
+    case LO::kTopN: {
+      if (children.size() != 1 || !children[0].plan) {
+        return std::nullopt;
+      }
+      const BP& ch = children[0];
+      Exprs kexprs;
+      kexprs.reserve(expr.target_list.size());
+      for (const NE& it : expr.target_list) {
+        kexprs.push_back(it.expression);
+      }
+      return make_gc(ToD(TopNPlan::EstimateOutputRows(
+          RowEstimate(ch.estimated_rows), &ch.plan->GetStats(),
+          &ch.plan->GetSchema(), kexprs, expr.limit_count, expr.limit_offset,
+          expr.with_ties)));
+    }
+    case LO::kWindow: {
+      if (children.size() != 1 || !children[0].plan) {
+        return std::nullopt;
+      }
+      const BP& ch = children[0];
+      if (!expr.ranking_limit.has_value()) {
+        return make_gc(ch.estimated_rows);
+      }
+      return make_gc(ToD(WindowPlan::EstimateOutputRows(
+          RowEstimate(ch.estimated_rows), &ch.plan->GetStats(),
+          &ch.plan->GetSchema(), expr.target_list, expr.ranking_limit)));
+    }
+    case LO::kUnion:
+    case LO::kUnionAll:
+    case LO::kIntersect:
+    case LO::kIntersectAll:
+    case LO::kExcept:
+    case LO::kExceptAll: {
+      if (children.empty()) {
+        return make_gc(0.0);
+      }
+      if (expr.operation == LO::kUnionAll) {
+        double sum = 0.0;
+        for (const BP& kp : children) {
+          sum += std::isfinite(kp.estimated_rows)
+                     ? std::max(0.0, kp.estimated_rows)
+                     : kp.estimated_rows;
+        }
+        return make_gc(sum);
+      }
+      using SO = SetOperationKind;
+      const SO so = expr.operation == LO::kUnion          ? SO::kUnion
+                    : expr.operation == LO::kIntersect    ? SO::kIntersect
+                    : expr.operation == LO::kIntersectAll ? SO::kIntersectAll
+                    : expr.operation == LO::kExcept       ? SO::kExcept
+                                                          : SO::kExceptAll;
+      std::vector<SetOperationPlan::BranchCardInput> inputs;
+      inputs.reserve(children.size());
+      for (const BP& kp : children) {
+        inputs.push_back(SetOperationPlan::BranchCardInput{
+            .rows = RowEstimate(kp.estimated_rows),
+            .stats = kp.plan ? &kp.plan->GetStats() : nullptr,
+            .schema = kp.plan ? &kp.plan->GetSchema() : nullptr});
+      }
+      return make_gc(ToD(SetOperationPlan::EstimateOutputRows(so, inputs)));
+    }
+    case LO::kUnnest: {
+      if (children.size() > 1) {
+        return std::nullopt;
+      }
+      const size_t in_rows =
+          children.empty() ? 1 : RowEstimate(children[0].estimated_rows);
+      const TS* cs = (!children.empty() && children[0].plan)
+                         ? &children[0].plan->GetStats()
+                         : nullptr;
+      const Schema* sc = (!children.empty() && children[0].plan)
+                             ? &children[0].plan->GetSchema()
+                             : nullptr;
+      return make_gc(ToD(UnnestPlan::EstimateOutputRows(
+          in_rows, cs, sc, expr.predicate.value_or(nullptr),
+          expr.join_type == static_cast<uint8_t>(JK::kLeftOuter))));
+    }
+    case LO::kRecursiveCte: {
+      if (children.size() > 2) {
+        return std::nullopt;
+      }
+      const size_t anchor_rows =
+          children.empty() ? 1 : RowEstimate(children[0].estimated_rows);
+      const std::optional<size_t> rec_rows =
+          (children.size() == 2 && children[1].plan &&
+           children[1].plan->GetStats().IsMeasured())
+              ? std::optional<size_t>(RowEstimate(children[1].estimated_rows))
+              : std::nullopt;
+      auto ds = expr.depth_spec;
+      if (!ds && expr.depth_limit > 0) {
+        ds =
+            RecursiveDepthSpec{.column = "depth",
+                               .lower = 0,
+                               .upper = static_cast<int64_t>(expr.depth_limit)};
+      }
+      return make_gc(
+          ToD(RecursiveCtePlan::EstimateOutputRows(anchor_rows, rec_rows, ds)));
+    }
+    case LO::kApply: {
+      if (children.size() != 1 && children.size() != 2) {
+        return std::nullopt;
+      }
+      const std::optional<size_t> inner_rows =
+          children.size() == 2
+              ? std::optional<size_t>(RowEstimate(children[1].estimated_rows))
+              : std::nullopt;
+      const bool inner_measured = children.size() == 2 && children[1].plan &&
+                                  children[1].plan->GetStats().IsMeasured();
+      return make_gc(ToD(ApplyPlan::EstimateOutputRows(
+          RowEstimate(children[0].estimated_rows),
+          static_cast<JK>(expr.join_type), inner_rows, inner_measured,
+          expr.relational_statement.get(),
+          expr.predicate.has_value() && *expr.predicate != nullptr)));
+    }
+    case LO::kSample: {
+      if (children.size() != 1 || !expr.sample_size) {
+        return std::nullopt;
+      }
+      const TableSampleSpec spec{.method = expr.sample_method,
+                                 .unit = expr.sample_unit,
+                                 .size = expr.sample_size,
+                                 .repeatable_seed = expr.sample_seed,
+                                 .partition_by = expr.partition_by,
+                                 .with_weight = expr.sample_with_weight,
+                                 .weight_alias = expr.sample_weight_alias};
+      return make_gc(ToD(SamplePlan::EstimateOutputRows(
+          RowEstimate(children[0].estimated_rows), spec)));
+    }
+    case LO::kCrossJoin:
+    case LO::kJoin:
+    case LO::kOuterJoin:
+    case LO::kSemiJoin:
+    case LO::kAntiJoin:
+      break;
+  }
+  if (children.size() != 2 || !children[0].plan || !children[1].plan) {
     return std::nullopt;
   }
   JK kind = JK::kInner;

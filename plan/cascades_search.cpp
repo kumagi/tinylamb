@@ -4680,25 +4680,8 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
         }
         if (!f.gc && ctx.implementation_rules != nullptr) {
           std::optional<GroupCardinality> est_gc =
-              ::tinylamb::EstimateLogicalJoinCardinality(memo_, f.g, e, f.kids,
-                                                         ctx);
-          if (!est_gc && f.kids.size() == 1 &&
-              OneOf(e.operation, LO::kProjection, LO::kSort, LO::kWindow)) {
-            est_gc = GroupCardinality{.rows = f.kids[0].estimated_rows,
-                                      .filter_version = mg.filter_version,
-                                      .overridden = false};
-          } else if (!est_gc && e.operation == LO::kUnionAll &&
-                     !f.kids.empty()) {
-            double sum = 0.0;
-            for (const BestPlan& kp : f.kids) {
-              sum += std::isfinite(kp.estimated_rows)
-                         ? std::max(0.0, kp.estimated_rows)
-                         : kp.estimated_rows;
-            }
-            est_gc = GroupCardinality{.rows = sum,
-                                      .filter_version = mg.filter_version,
-                                      .overridden = false};
-          }
+              ::tinylamb::EstimateLogicalOperatorCardinality(memo_, f.g, e,
+                                                             f.kids, ctx);
           if (est_gc && std::isfinite(est_gc->rows)) {
             est_gc->rows = ClampLogicalRows(est_gc->rows, mg, false);
             f.gc = *est_gc;

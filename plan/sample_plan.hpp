@@ -46,6 +46,8 @@ class SamplePlan final : public PlanBase {
     return child_->AccessRowCount();
   }
   [[nodiscard]] size_t EmitRowCount() const override;
+  [[nodiscard]] static size_t EstimateOutputRows(size_t child_rows,
+                                                 const TableSampleSpec& spec);
   [[nodiscard]] bool IsOrderedBy(
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending) const override {
