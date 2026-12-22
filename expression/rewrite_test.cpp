@@ -6864,7 +6864,7 @@ TEST(ExpressionRewriteTest, OpTraitsAndComparisonHelpersAreConsistent) {
   const OpTraits cur_dt =
       GetScalarFunctionTraits(ScalarFunctionId::kCurrentDate);
   const OpTraits unk = GetScalarFunctionTraits(ScalarFunctionId::kUnknown);
-  const OpTraits bit_cnt = GetScalarFunctionTraits(ScalarFunctionId::kBitCount);
+  const OpTraits is_err = GetScalarFunctionTraits(ScalarFunctionId::kIserror);
 
   EXPECT_TRUE(rev.injective);
   EXPECT_EQ(rev.monotonicity, Monotonicity::kNone);
@@ -6872,30 +6872,12 @@ TEST(ExpressionRewriteTest, OpTraitsAndComparisonHelpersAreConsistent) {
   EXPECT_EQ(flr.monotonicity, Monotonicity::kAsc);
   EXPECT_TRUE(safe_add.null_strict);
   EXPECT_FALSE(safe_add.non_null_on_non_null);
-  EXPECT_FALSE(safe_add.suppresses_data_error);
-  EXPECT_TRUE(GetScalarFunctionTraits(ScalarFunctionId::kIferror)
-                  .suppresses_data_error);
-  EXPECT_TRUE(GetScalarFunctionTraits(ScalarFunctionId::kNulliferror)
-                  .suppresses_data_error);
-  EXPECT_TRUE(GetScalarFunctionTraits(ScalarFunctionId::kIserror)
-                  .suppresses_data_error);
-  constexpr auto joined =
-      static_cast<ErrorClass>(static_cast<uint8_t>(ErrorClass::kDataError) |
-                              static_cast<uint8_t>(ErrorClass::kDeopt));
-  static_assert(HasErrorClass(joined, ErrorClass::kDataError));
-  static_assert(HasErrorClass(joined, ErrorClass::kDeopt));
-  static_assert(!HasErrorClass(joined, ErrorClass::kFatal));
-  const OpTraits joined_fatal{.volatility = Volatility::kImmutable,
-                              .error_class = static_cast<ErrorClass>(
-                                  static_cast<uint8_t>(ErrorClass::kDataError) |
-                                  static_cast<uint8_t>(ErrorClass::kFatal)),
-                              .may_allocate = false};
-  EXPECT_FALSE(joined_fatal.ToEffectFlags().can_duplicate);
+  EXPECT_FALSE(is_err.null_strict);
+  EXPECT_TRUE(is_err.non_null_on_non_null);
   for (ScalarFunctionId id :
        {ScalarFunctionId::kBitCastToInt64, ScalarFunctionId::kBitCastToUint64,
         ScalarFunctionId::kUnixDate}) {
     const OpTraits tr = GetScalarFunctionTraits(id);
-    EXPECT_EQ(tr.error_class, ErrorClass::kDataError);
     EXPECT_FALSE(tr.injective);
     EXPECT_EQ(tr.monotonicity, Monotonicity::kNone);
   }
@@ -6904,8 +6886,8 @@ TEST(ExpressionRewriteTest, OpTraitsAndComparisonHelpersAreConsistent) {
   EXPECT_EQ(rand_tr.volatility, Volatility::kVolatile);
   EXPECT_EQ(cur_dt.volatility, Volatility::kStable);
   EXPECT_EQ(unk.volatility, Volatility::kVolatile);
-  EXPECT_EQ(unk.error_class, ErrorClass::kFatal);
-  EXPECT_EQ(bit_cnt.ToEffectFlags(), EffectFlags::Pure());
+  EXPECT_FALSE(unk.null_strict);
+  EXPECT_FALSE(unk.non_null_on_non_null);
   EXPECT_TRUE(GetAggregateTraits(AggregationType::kSum).supports_partial_mode);
   EXPECT_TRUE(GetAggregateTraits(AggregationType::kAvg).supports_partial_mode);
   EXPECT_TRUE(GetAggregateTraits(AggregationType::kMin).idempotent_distinct);

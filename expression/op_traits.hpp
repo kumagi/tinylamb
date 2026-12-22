@@ -9,7 +9,6 @@
 
 #include "common/constants.hpp"
 #include "expression/function_registry.hpp"
-#include "expression/lamb_facts.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -40,11 +39,6 @@ enum class ErrorClass : uint8_t {
   kFatal = 1U << 2,      // Uncatchable failure (OOM, I/O, corrupt, cancel).
 };
 
-[[nodiscard]] constexpr bool HasErrorClass(ErrorClass mask,
-                                           ErrorClass bit) noexcept {
-  return (static_cast<uint8_t>(mask) & static_cast<uint8_t>(bit)) != 0;
-}
-
 // G6/C4: order-preservation property over totally ordered non-NaN domain
 // values, strictly separated from injectivity (e.g. `-x` is injective + kDesc,
 // `BYTE_REVERSE` is injective + kNone, `FLOOR(x)` is non-injective + kAsc).
@@ -54,48 +48,18 @@ enum class Monotonicity : uint8_t {
   kDesc = 2,
 };
 
-// G6: static per-operator algebraic, nullability, and effect traits.
+// G6: static per-operator algebraic, nullability, and stability traits.
 // Default-initialized traits are maximally conservative.
 struct OpTraits {
   Volatility volatility{Volatility::kVolatile};
-  ErrorClass error_class{ErrorClass::kFatal};
   // True iff ANY NULL operand guarantees a NULL result (assuming valid arity
   // and operand types, without raising a SQL error from this operator itself).
   bool null_strict{false};
   // True iff when ALL operands are non-NULL and the operator succeeds without
   // error, the result is guaranteed non-NULL.
   bool non_null_on_non_null{false};
-  // True iff `f(a, b) == f(b, a)` on equal-typed, non-erroring operands
-  // (callers must still check signedness, collation, and error order).
-  bool commutative{false};
   bool injective{false};
   Monotonicity monotonicity{Monotonicity::kNone};
-  // True iff non-NULL results are canonical BOOL (INT64 in {0, 1}).
-  bool returns_bool{false};
-  // True iff the operator may allocate variable-length/arena memory.
-  bool may_allocate{true};
-  // True iff the operator catches/suppresses *operand* catchable SQL errors
-  // (IFERROR/NULLIFERROR/ISERROR). SAFE_* arithmetic only turns its own
-  // overflow/div-by-zero into NULL (e.g. SAFE_ADD(1/0, 1) still errors), so it
-  // leaves this false and sets error_class=kTotal, non_null_on_non_null=false.
-  bool suppresses_data_error{false};
-  // True iff the operator does not evaluate all operands eagerly.
-  bool short_circuits{false};
-
-  [[nodiscard]] constexpr EffectFlags ToEffectFlags() const noexcept {
-    if (volatility != Volatility::kImmutable) {
-      return EffectFlags::Conservative();
-    }
-    if (error_class == ErrorClass::kTotal && !may_allocate) {
-      return EffectFlags::Pure();
-    }
-    // Immutable operators that may raise a data/fatal error cannot be freely
-    // speculated, hoisted, reordered, or dropped under kStrict, but may be
-    // duplicated on the same active mask (same deterministic outcome).
-    EffectFlags flags{};
-    flags.can_duplicate = !HasErrorClass(error_class, ErrorClass::kFatal);
-    return flags;
-  }
 
   constexpr bool operator==(const OpTraits&) const noexcept = default;
 };
@@ -168,57 +132,38 @@ struct AggregateTraits {
 
 namespace op_traits_detail {
 
-constexpr OpTraits StrictScalar(ErrorClass err, bool may_alloc = false,
-                                bool ret_bool = false, bool comm = false,
-                                bool inj = false,
+constexpr OpTraits StrictScalar(bool inj = false,
                                 Monotonicity mono = Monotonicity::kNone) {
   return OpTraits{
       .volatility = Volatility::kImmutable,
-      .error_class = err,
       .null_strict = true,
       .non_null_on_non_null = true,
-      .commutative = comm,
       .injective = inj,
       .monotonicity = mono,
-      .returns_bool = ret_bool,
-      .may_allocate = may_alloc,
-      .suppresses_data_error = false,
-      .short_circuits = false,
   };
 }
 
-constexpr OpTraits SafeArithScalar(bool comm = false) {
+constexpr OpTraits SafeArithScalar() {
   return OpTraits{
       .volatility = Volatility::kImmutable,
-      .error_class = ErrorClass::kTotal,
       .null_strict = true,
       .non_null_on_non_null = false,
-      .commutative = comm,
       .injective = false,
       .monotonicity = Monotonicity::kNone,
-      .returns_bool = false,
-      .may_allocate = false,
-      .suppresses_data_error = false,
-      .short_circuits = false,
   };
 }
 
 consteval std::array<OpTraits, detail::kScalarFunctionIdTableSize>
 BuildScalarFunctionTraitsTable() {
   using enum ScalarFunctionId;
-  using EC = ErrorClass;
   using M = Monotonicity;
 
   std::array<OpTraits, detail::kScalarFunctionIdTableSize> t{};
   // Every registered builtin except kUnknown defaults to immutable with
-  // conservative error/nullability/allocation traits; entries below tighten
-  // only properties verified against function_call_expression.cpp.
+  // conservative nullability/algebraic traits; entries below tighten only
+  // properties verified against function_call_expression.cpp.
   for (size_t i = 1; i < t.size(); ++i) {
-    t[i] = OpTraits{
-        .volatility = Volatility::kImmutable,
-        .error_class = EC::kDataError,
-        .may_allocate = true,
-    };
+    t[i] = OpTraits{.volatility = Volatility::kImmutable};
   }
   auto set = [&](ScalarFunctionId id, OpTraits tr) {
     t[static_cast<size_t>(id)] = tr;
@@ -237,108 +182,87 @@ BuildScalarFunctionTraitsTable() {
     set_vol(id, Volatility::kStable);
   }
 
-  // Error-suppressing / short-circuiting control builtins.
-  for (ScalarFunctionId id : {kCoalesce, kIfnull, kIf}) {
-    OpTraits tr = t[static_cast<size_t>(id)];
-    tr.error_class = EC::kTotal;
-    tr.may_allocate = false;
-    tr.short_circuits = true;
-    set(id, tr);
-  }
-  {
-    OpTraits tr = t[static_cast<size_t>(kIferror)];
-    tr.error_class = EC::kTotal;
-    tr.may_allocate = false;
-    tr.suppresses_data_error = true;
-    tr.short_circuits = true;
-    set(kIferror, tr);
-  }
-  {
-    OpTraits tr = t[static_cast<size_t>(kNulliferror)];
-    tr.error_class = EC::kTotal;
-    tr.may_allocate = false;
-    tr.suppresses_data_error = true;
-    set(kNulliferror, tr);
-  }
-  {
-    OpTraits tr = t[static_cast<size_t>(kIserror)];
-    tr.error_class = EC::kTotal;
-    tr.non_null_on_non_null = true;
-    tr.returns_bool = true;
-    tr.may_allocate = false;
-    tr.suppresses_data_error = true;
-    set(kIserror, tr);
-  }
-  // NULLIF(a, b) is NOT null-strict in b (NULLIF(1, NULL) == 1) and may return
-  // NULL on non-NULL equal inputs.
-  {
-    OpTraits tr = t[static_cast<size_t>(kNullif)];
-    tr.error_class = EC::kDataError;
-    tr.may_allocate = false;
-    set(kNullif, tr);
-  }
+  // ISERROR always yields a non-NULL boolean result; other control builtins
+  // (COALESCE, IFNULL, IF, IFERROR, NULLIFERROR, NULLIF) keep the default
+  // non-strict, nullable, immutable traits.
+  t[static_cast<size_t>(kIserror)].non_null_on_non_null = true;
 
   // SAFE_* arithmetic: null-strict, may produce NULL on overflow/div-by-zero.
-  set(kSafeAdd, SafeArithScalar(/*comm=*/true));
-  set(kSafeMultiply, SafeArithScalar(/*comm=*/true));
-  set(kSafeSubtract, SafeArithScalar());
-  set(kSafeDivide, SafeArithScalar());
-  set(kSafeNegate, SafeArithScalar());
+  for (ScalarFunctionId id :
+       {kSafeAdd, kSafeMultiply, kSafeSubtract, kSafeDivide, kSafeNegate}) {
+    set(id, SafeArithScalar());
+  }
 
-  // Total, fixed-width, strict scalar math/bitwise builtins (on valid types).
-  set(kSign, StrictScalar(EC::kTotal, false, false, false, false, M::kAsc));
-  set(kIsInf, StrictScalar(EC::kTotal, false, /*ret_bool=*/true));
-  set(kIsNan, StrictScalar(EC::kTotal, false, /*ret_bool=*/true));
-  set(kBitCount, StrictScalar(EC::kTotal));
-  set(kIeeeDivide, StrictScalar(EC::kTotal));
-  set(kInternalBitAnd, StrictScalar(EC::kTotal, false, false, /*comm=*/true));
-  set(kInternalBitOr, StrictScalar(EC::kTotal, false, false, /*comm=*/true));
-  set(kInternalBitXor, StrictScalar(EC::kTotal, false, false, /*comm=*/true));
-  // BIT_CAST_TO_{INT,UINT}64 also accept STRING/BYTES (fails when size > 8,
-  // non-injective: b"" and b"\x00" both yield 0) and DOUBLE (splits -0.0/+0.0);
-  // refine to kTotal/injective only on verified INT64/UINT64 inputs.
-  set(kBitCastToInt64, StrictScalar(EC::kDataError));
-  set(kBitCastToUint64, StrictScalar(EC::kDataError));
-  set(kPi, StrictScalar(EC::kTotal));
-  set(kAtan2, StrictScalar(EC::kTotal));
-  set(kCbrt, StrictScalar(EC::kTotal, false, false, false, false, M::kAsc));
-  // UNIX_DATE also accepts STRING (parse may fail, non-monotone on unpadded
-  // strings) and TIMESTAMP (truncates to day, non-injective; fails on invalid);
-  // refine to kTotal/injective/kAsc only on verified DATE inputs.
-  set(kUnixDate, StrictScalar(EC::kDataError));
+  // Strict scalar builtins with verified monotonicity / injectivity.
+  for (ScalarFunctionId id :
+       {kSign, kCbrt, kSqrt, kLn, kLog10, kAsin, kCeil, kCeiling, kFloor}) {
+    set(id, StrictScalar(/*inj=*/false, M::kAsc));
+  }
+  set(kAcos, StrictScalar(/*inj=*/false, M::kDesc));
+  set(kDateFromUnixDate, StrictScalar(/*inj=*/true, M::kAsc));
+  for (ScalarFunctionId id : {kByteReverse, kToHex, kToBase64, kToBase32}) {
+    set(id, StrictScalar(/*inj=*/true, M::kNone));
+  }
 
-  // Strict fixed-width math/bitwise builtins that may raise kDataError on some
-  // inputs (e.g. ABS(INT64_MIN), DIV/MOD by 0, negative shift, SQRT(<0),
-  // NUMERIC FLOOR/CEIL/ROUND overflow, GREATEST/LEAST collation conflict).
-  set(kAbs, StrictScalar(EC::kDataError));
-  set(kDiv, StrictScalar(EC::kDataError));
-  set(kMod, StrictScalar(EC::kDataError));
-  set(kInternalShiftLeft, StrictScalar(EC::kDataError));
-  set(kInternalShiftRight, StrictScalar(EC::kDataError));
-  set(kSqrt, StrictScalar(EC::kDataError, false, false, false, false, M::kAsc));
-  set(kLn, StrictScalar(EC::kDataError, false, false, false, false, M::kAsc));
-  set(kLog, StrictScalar(EC::kDataError));
-  set(kLog10,
-      StrictScalar(EC::kDataError, false, false, false, false, M::kAsc));
-  set(kPow, StrictScalar(EC::kDataError));
-  set(kPower, StrictScalar(EC::kDataError));
-  set(kAcos,
-      StrictScalar(EC::kDataError, false, false, false, false, M::kDesc));
-  set(kAsin, StrictScalar(EC::kDataError, false, false, false, false, M::kAsc));
-  set(kCeil, StrictScalar(EC::kDataError, false, false, false, false, M::kAsc));
-  set(kCeiling,
-      StrictScalar(EC::kDataError, false, false, false, false, M::kAsc));
-  set(kFloor,
-      StrictScalar(EC::kDataError, false, false, false, false, M::kAsc));
-  set(kRound, StrictScalar(EC::kDataError));
-  set(kTrunc, StrictScalar(EC::kDataError));
-  set(kTruncate, StrictScalar(EC::kDataError));
-  // GREATEST/LEAST are NOT marked commutative because of -0.0/+0.0 and
-  // case-insensitive tie-breaking keeping the first operand.
-  set(kGreatest, StrictScalar(EC::kDataError));
-  set(kLeast, StrictScalar(EC::kDataError));
-  set(kDateFromUnixDate, StrictScalar(EC::kDataError, false, false, false,
-                                      /*inj=*/true, M::kAsc));
+  // Strict scalar builtins without verified monotonicity / injectivity
+  // (e.g. BIT_CAST_TO_* and UNIX_DATE accept STRING/BYTES/TIMESTAMP/DOUBLE).
+  for (ScalarFunctionId id : {kIsInf,
+                              kIsNan,
+                              kBitCount,
+                              kIeeeDivide,
+                              kInternalBitAnd,
+                              kInternalBitOr,
+                              kInternalBitXor,
+                              kBitCastToInt64,
+                              kBitCastToUint64,
+                              kPi,
+                              kAtan2,
+                              kUnixDate,
+                              kAbs,
+                              kDiv,
+                              kMod,
+                              kInternalShiftLeft,
+                              kInternalShiftRight,
+                              kLog,
+                              kPow,
+                              kPower,
+                              kRound,
+                              kTrunc,
+                              kTruncate,
+                              kGreatest,
+                              kLeast,
+                              kLength,
+                              kCharLength,
+                              kCharacterLength,
+                              kByteLength,
+                              kOctetLength,
+                              kStartsWith,
+                              kEndsWith,
+                              kStrpos,
+                              kByteStrpos,
+                              kInstr,
+                              kAscii,
+                              kUnicode,
+                              kLower,
+                              kUpper,
+                              kTrim,
+                              kLtrim,
+                              kRtrim,
+                              kSubstr,
+                              kSubstring,
+                              kByteSubstr,
+                              kLeft,
+                              kRight,
+                              kByteLeft,
+                              kByteRight,
+                              kUtf8Left,
+                              kUtf8Right,
+                              kReplace,
+                              kConcat,
+                              kChr,
+                              kReverse}) {
+    set(id, StrictScalar());
+  }
 
   // Fixed single-argument integer EXTRACT parts (null-strict, non-null on
   // non-null; year/isoyear are monotonically non-decreasing on DATE/TIMESTAMP
@@ -348,40 +272,8 @@ BuildScalarFunctionTraitsTable() {
     if (IsIntegerDatePart(id)) {
       const M mono =
           (id == kExtractYear || id == kExtractIsoyear) ? M::kAsc : M::kNone;
-      set(id, StrictScalar(EC::kDataError, false, false, false, false, mono));
+      set(id, StrictScalar(/*inj=*/false, mono));
     }
-  }
-
-  // Strict fixed-width text-inspection builtins. `kTotal` holds strictly on
-  // matching STRING/BYTES inputs (e.g. LENGTH(DATE) calls TryFormatDateDays).
-  for (ScalarFunctionId id :
-       {kLength, kCharLength, kCharacterLength, kByteLength, kOctetLength}) {
-    set(id, StrictScalar(EC::kTotal));
-  }
-  set(kStartsWith, StrictScalar(EC::kTotal, false, /*ret_bool=*/true));
-  set(kEndsWith, StrictScalar(EC::kTotal, false, /*ret_bool=*/true));
-  set(kStrpos, StrictScalar(EC::kTotal));
-  set(kByteStrpos, StrictScalar(EC::kTotal));
-  set(kInstr, StrictScalar(EC::kDataError));
-  set(kAscii, StrictScalar(EC::kDataError));
-  set(kUnicode, StrictScalar(EC::kDataError));
-
-  // Strict allocating text-producing builtins (`kTotal` holds strictly on
-  // matching STRING/BYTES inputs).
-  for (ScalarFunctionId id : {kLower, kUpper, kTrim, kLtrim, kRtrim}) {
-    set(id, StrictScalar(EC::kTotal, /*may_alloc=*/true));
-  }
-  for (ScalarFunctionId id :
-       {kSubstr, kSubstring, kByteSubstr, kLeft, kRight, kByteLeft, kByteRight,
-        kUtf8Left, kUtf8Right, kReplace, kConcat, kChr}) {
-    set(id, StrictScalar(EC::kDataError, /*may_alloc=*/true));
-  }
-  set(kReverse, StrictScalar(EC::kDataError, /*may_alloc=*/true));
-  set(kByteReverse, StrictScalar(EC::kTotal, /*may_alloc=*/true, false, false,
-                                 /*inj=*/true, M::kNone));
-  for (ScalarFunctionId id : {kToHex, kToBase64, kToBase32}) {
-    set(id, StrictScalar(EC::kTotal, /*may_alloc=*/true, false, false,
-                         /*inj=*/true, M::kNone));
   }
 
   return t;
