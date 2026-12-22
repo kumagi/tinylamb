@@ -33,6 +33,7 @@
 #include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/cost_model.hpp"
+#include "executor/detail/lowering_admission.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
@@ -4937,7 +4938,16 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
           double enforcer_startup = 0.0;
           bool is_inc_sort = false;
           const char* rule_name = "sort_enforcer";
+          std::vector<Expression> pfx_exprs;
           if (prefix_len > 0 && prefix_len < enforcer_keys.size()) {
+            pfx_exprs.reserve(prefix_len);
+            for (size_t i = 0; i < prefix_len; ++i) {
+              pfx_exprs.push_back(enforcer_keys[i].expression);
+            }
+          }
+          if (!pfx_exprs.empty() &&
+              lowering_admission::CanLowerIncrementalSortPrefix(
+                  base_bp.plan->GetSchema(), pfx_exprs)) {
             std::vector<SortKey> pfx_keys(
                 enforcer_keys.begin(),
                 enforcer_keys.begin() +

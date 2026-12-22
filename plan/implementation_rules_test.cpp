@@ -1349,6 +1349,20 @@ TEST_F(ImplementationRulesTest, BitmapAndAndOrSumPerIndexRangeRows) {
   EXPECT_GE(bm_and->AccessRowCount(), 150U);
   ASSERT_NE(bm_or, nullptr);
   EXPECT_LT(bm_or->AccessRowCount(), 200U);
+
+  Memo param_memo;
+  const GroupId param_g = param_memo.Build({"bm_t"});
+  param_memo.Get(param_g).filter = BinaryExpressionExp(
+      and_memo.Get(and_g).filter, BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          ColumnValueExp(ColumnName("bm_t", "a")), BinaryOperation::kEquals,
+          std::make_shared<ParameterSlot>(0, Value(int64_t{0}))));
+  const auto param_alts =
+      FindRule("index_scan")
+          .Apply(param_memo, param_g,
+                 param_memo.Get(param_g).expressions.front(), {},
+                 PhysicalProperties{}, rctx);
+  EXPECT_EQ(find_bm(param_alts, BitmapCombine::kAnd), nullptr);
 }
 
 TEST_F(ImplementationRulesTest,
@@ -1460,27 +1474,49 @@ TEST_F(ImplementationRulesTest,
     const LogicalExpression le{.operation = LogicalOperator::kDistinct,
                                .children = {gl}};
 
+    // AdjacentDistinctOp rejects case-insensitive columns; sort_distinct must
+    // decline them rather than silently downgrading to OocDistinct.
+    EXPECT_TRUE(
+        FindRule("sort_distinct")
+            .Apply(m, gd, le, {bp(l_swapped)}, PhysicalProperties{}, rctx)
+            .empty());
+    EXPECT_TRUE(
+        FindRule("sort_distinct")
+            .Apply(m, gd, le, {bp(l_matching)}, PhysicalProperties{}, rctx)
+            .empty());
+
+    const Schema bin_sc("l", {Column("a", ValueType::kVarChar),
+                              Column("b", ValueType::kVarChar)});
+    const Plan bin_leaf =
+        std::make_shared<ValuesPlan>(bin_sc, std::vector<Row>{});
+    const Plan bin_ci_sorted = std::make_shared<SortPlan>(
+        bin_leaf,
+        std::vector<SortKey>{{la, true, true, Collation::kNone},
+                             {lb, true, true, Collation::kCaseInsensitive}});
+    const Plan bin_ok_sorted = std::make_shared<SortPlan>(
+        bin_leaf, std::vector<SortKey>{{la, true, true, Collation::kNone},
+                                       {lb, true, true, Collation::kNone}});
+
     const auto bad_alts =
         FindRule("sort_distinct")
-            .Apply(m, gd, le, {bp(l_swapped)}, PhysicalProperties{}, rctx);
+            .Apply(m, gd, le, {bp(bin_ci_sorted)}, PhysicalProperties{}, rctx);
     const auto ok_alts =
         FindRule("sort_distinct")
-            .Apply(m, gd, le, {bp(l_matching)}, PhysicalProperties{}, rctx);
+            .Apply(m, gd, le, {bp(bin_ok_sorted)}, PhysicalProperties{}, rctx);
 
     ASSERT_EQ(bad_alts.size(), 1U);
     const auto* bad_sd =
         dynamic_cast<const SortDistinctPlan*>(bad_alts[0].plan.get());
     ASSERT_NE(bad_sd, nullptr);
-    EXPECT_NE(bad_sd->Child().get(), l_swapped.get());
+    EXPECT_NE(bad_sd->Child().get(), bin_ci_sorted.get());
     EXPECT_EQ(bad_sd->Child()->OrderCollationAt(0), Collation::kNone);
-    EXPECT_EQ(bad_sd->Child()->OrderCollationAt(1),
-              Collation::kCaseInsensitive);
+    EXPECT_EQ(bad_sd->Child()->OrderCollationAt(1), Collation::kNone);
 
     ASSERT_EQ(ok_alts.size(), 1U);
     const auto* ok_sd =
         dynamic_cast<const SortDistinctPlan*>(ok_alts[0].plan.get());
     ASSERT_NE(ok_sd, nullptr);
-    EXPECT_EQ(ok_sd->Child().get(), l_matching.get());
+    EXPECT_EQ(ok_sd->Child().get(), bin_ok_sorted.get());
   }
 }
 
@@ -2465,6 +2501,70 @@ TEST_F(ImplementationRulesTest,
   EXPECT_GT(best->cost_breakdown.cpu, 0.0);
   EXPECT_GT(best->cost_breakdown.mem_bw, 0.0);
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       LoweringAdmissionRejectsUnlowerableSortDistinctAndIncrementalSort) {
+  Memo m;
+  const GroupId g = m.Build({"t"});
+  const LogicalExpression dle{.operation = LogicalOperator::kDistinct,
+                              .children = {g}};
+  const Schema arr_sc("t", {Column("a", ValueType::kArray)});
+  const Plan arr_leaf =
+      std::make_shared<ValuesPlan>(arr_sc, std::vector<Row>{});
+
+  std::vector<Column> wide_cols;
+  std::vector<SortKey> wide_keys;
+  for (size_t i = 0; i < 17; ++i) {
+    const std::string name = "c" + std::to_string(i);
+    wide_cols.emplace_back(name, ValueType::kInt64);
+    wide_keys.push_back(
+        SortKey{ColumnValueExp(ColumnName("t", name)), true, std::nullopt});
+  }
+  const Schema wide_sc("t", std::move(wide_cols));
+  const Plan wide_unord =
+      std::make_shared<ValuesPlan>(wide_sc, std::vector<Row>{});
+  const Plan wide_ord =
+      MakeSortPlan(wide_unord, wide_keys, 100.0, SortMemoryPolicy{});
+
+  const Plan kv_leaf = MakeValuesLeaf("t");
+  const Expression kp1 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t", "k")), BinaryOperation::kAdd,
+      ConstantValueExp(Value(int64_t{1})));
+  const Expression v = ColumnValueExp(ColumnName("t", "v"));
+  const Plan expr_sorted = MakeSortPlan(
+      kv_leaf, {SortKey{kp1, true, std::nullopt}}, 100.0, SortMemoryPolicy{});
+  const LogicalExpression sle{
+      .operation = LogicalOperator::kSort,
+      .children = {g},
+      .target_list = {NamedExpression("kp1", kp1), NamedExpression("v", v)},
+      .sort_ascending = {true, true}};
+
+  const auto arr_alts =
+      FindRule("sort_distinct")
+          .Apply(m, g, dle,
+                 {BestPlan{.plan = arr_leaf, .estimated_rows = 100.0}},
+                 PhysicalProperties{}, RuleContext::Empty());
+  const auto wide_unord_alts =
+      FindRule("sort_distinct")
+          .Apply(m, g, dle,
+                 {BestPlan{.plan = wide_unord, .estimated_rows = 100.0}},
+                 PhysicalProperties{}, RuleContext::Empty());
+  const auto wide_ord_alts =
+      FindRule("sort_distinct")
+          .Apply(m, g, dle,
+                 {BestPlan{.plan = wide_ord, .estimated_rows = 100.0}},
+                 PhysicalProperties{}, RuleContext::Empty());
+  const auto inc_alts =
+      FindRule("sort_incremental")
+          .Apply(m, g, sle,
+                 {BestPlan{.plan = expr_sorted, .estimated_rows = 100.0}},
+                 PhysicalProperties{}, RuleContext::Empty());
+
+  EXPECT_TRUE(arr_alts.empty());
+  EXPECT_EQ(wide_unord_alts.size(), 1U);
+  EXPECT_TRUE(wide_ord_alts.empty());
+  EXPECT_TRUE(inc_alts.empty());
 }
 
 }  // namespace

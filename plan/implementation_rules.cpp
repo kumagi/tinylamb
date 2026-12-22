@@ -26,6 +26,7 @@
 #include "executor/detail/cost_model.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/lowering_admission.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/search_predicate.hpp"
 #include "expression/binary_expression.hpp"
@@ -1294,6 +1295,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
   };
   const auto push_bm = [&](std::vector<BitmapIndexRange> br, BitmapCombine comb,
                            double br_rows, double acc) {
+    if (!lowering_admission::CanLowerBitmapScan(br.size(), scan_pred)) {
+      return;
+    }
     if (card_ov.has_value()) {
       br_rows = std::max(br_rows, *card_ov);
       acc = std::max(acc, br_rows);
@@ -5091,7 +5095,9 @@ bool TryBuildIncrementalSort(const Plan& child,
       dirs.push_back(keys[i].ascending);
       nf.push_back(keys[i].nulls_first);
     }
-    if (SatisfiesSortKeysCollation(child, keys, cnt) &&
+    if (lowering_admission::CanLowerIncrementalSortPrefix(child->GetSchema(),
+                                                          pe) &&
+        SatisfiesSortKeysCollation(child, keys, cnt) &&
         child->IsOrderedBy(pe, dirs, nf)) {
       const auto mid = keys.begin() + static_cast<std::ptrdiff_t>(cnt);
       *groups = std::max(1.0, EstimateDistinctRows(child, pe));
@@ -5638,39 +5644,6 @@ Alts ImplProjection(const RuleArgs& a) {
   alt.cost_breakdown = {.total = cost, .cpu = cost};
   return {std::move(alt)};
 }
-// Mirrors pipeline_lowering.cpp CanStreamCombineAggregates (plus rejecting
-// compound non-group-key target expressions that lower through finalizers) so
-// StreamAggregatePlan is not offered when it would silently demote to
-// OocGroupAggSink + OocSortSink.
-bool CanStreamCombineTargets(const NEs& targets, const Exprs& gkeys,
-                             const Schema& input_schema) {
-  const StrSet key_texts = ExprTextSet(gkeys);
-  for (const NE& target : targets) {
-    const Expr& expr = target.expression;
-    if (!expr) {
-      return false;
-    }
-    if (expr->Type() != TT::kAggregateExp) {
-      if (key_texts.contains(expr->ToString())) {
-        continue;
-      }
-      return false;
-    }
-    const AggregateExpression& ae = expr->AsAggregateExpression();
-    if (ae.Distinct() || ae.NeedsGroupContext() || ae.HasInnerGroupBy() ||
-        !ae.InnerOrderBy().empty()) {
-      return false;
-    }
-    const auto shape = relational_detail::AggregateAccumulator::AnalyzeShape(
-        &ae, &input_schema);
-    if (!relational_detail::AggregateAccumulator(&ae, shape)
-             .CanSerializePartial()) {
-      return false;
-    }
-  }
-  return true;
-}
-
 Alts ImplAggregation(const RuleArgs& a) {
   if (a.req.require_row_position) {
     return {};
@@ -5763,8 +5736,9 @@ Alts ImplAggregation(const RuleArgs& a) {
   halt.cost_breakdown = {
       .startup = hcost, .total = hcost, .cpu = agg_cpu, .spill_io = agg_spill};
   Alts alts{std::move(halt)};
-  if (gkeys.empty() || (ChildDeliversGroupKeyOrder(ch, gkeys) &&
-                        CanStreamCombineTargets(targets, gkeys, csc))) {
+  if (gkeys.empty() ||
+      (ChildDeliversGroupKeyOrder(ch, gkeys) &&
+       lowering_admission::CanLowerStreamAggTargets(targets, gkeys, csc))) {
     const double scost = (rows * 0.8 * row_unit) + state_codec + carg;
     Alt salt =
         MkAlt(make_shared<StreamAggregatePlan>(in, pl), scost, emit_rows);
@@ -6213,8 +6187,12 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   double cost = rows * 0.8;
   double sort_cost = 0.0;
   bool inserted_sort = false;
-  if (!SatisfiesSortKeysCollation(in, keys, keys.size()) ||
-      !in->IsOrderedBy(ord, Bools(ord.size(), true))) {
+  const bool need_sort = !SatisfiesSortKeysCollation(in, keys, keys.size()) ||
+                         !in->IsOrderedBy(ord, Bools(ord.size(), true));
+  if (!lowering_admission::CanLowerSortDistinct(sc, {}, !need_sort)) {
+    return {};
+  }
+  if (need_sort) {
     const auto m = MakeSortMem(sc, a.ctx);
     sort_cost = SortPlanCost(rows, sc, a.ctx, m).total;
     cost += sort_cost;
