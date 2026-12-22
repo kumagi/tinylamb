@@ -43,47 +43,76 @@ after clearing null-supplying columns via `Column::Projected`.
   Short-circuit jumps preserve three-valued AND/OR + error conditions;
   unsupported shapes return `nullopt`/false and fall back to AST
   (env var `TINYLAMB_DISABLE_BYTECODE` to disable).
-- `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`), strictly scoped to
-  **expression-tree & stage fusion** (`JitInt64Kernels` with direct `uint64_t*`
-  `LambScalar::Output::nulls` bitmaps, fused INT64/DOUBLE selection and
-  projection, `JitProbe`, and `JitGroupAggKernel` inner-loop fusion; the legacy
-  `JitBranchlessProgram` / `BranchlessCache` / `TINYLAMB_DISABLE_FAST_COMPOSE`
-  have been retired, and `JitBatchKernel` in `jit_batch.hpp` runs its thin
-  C++ control loop with general `kStage` / `kTryStage` span callbacks and no
-  LLVM codegen). It runs the tiered M5 LLVM middle-end (`TINYLAMB_JIT_TIER=a|b|d`
-  overrides; `tier` is part of all 3 JIT cache keys, with pre/post
-  `verifyModule`): Tier A (`always-inline` + lean `PassBuilder` pipeline with
-  `loop-rotate` + `licm`, no `LoopVectorize`/`SLPVectorize`, default for
-  single-row `JitProbe`, flat error-sinkable/explicit-SIMD stages, and
-  `JitGroupAggKernel`), Tier B (target-aware `O2`, `CodeGenOptLevel::Default`,
-  default for packed/non-sinkable stages and batch probe), and Tier D
-  (diagnostic: strips optional
-  attrs/metadata/poison flags, disables loop vectorization, `mem2reg`,
-  `CodeGenOptLevel::None`, plus entry-point pointer-disjointness checks);
-  `TINYLAMB_JIT_DISABLE_OPT=1` disables opt passes and `TINYLAMB_JIT_DUMP_DIR`
-  dumps `.pre.ll`/`.ll`/`.o` files, under
-  `JitCacheRegistry` budgeted singleflight caches (with non-compiling
-  `JitInt64Kernels::Lookup*` cache-hit queries). Runtime helpers are registered
-  via ORC `absoluteSymbols` (no `inttoptr` calls); LLVM-version attribute
-  differences are isolated in `jit_runtime.hpp`. **Do not add new operator-specific or
-  query-shape JIT kernels** — rely on the unified vectorized `DataChunk` /
-  `TupleDataCollection` runtime for operator baseline speed, reserving JIT for
-  general expression-tree fusion.
-- `lamb_facts.hpp`, `lamb_scalar.hpp`, `stage_program.{hpp,cpp}` — LLVM-free
-  LambIR scalar and stage IR shared by `jit.cpp` and `executor/detail/`.
-  `lamb_facts.hpp` defines the `Proven`/`Guard`/`Estimate` epistemic wrappers
-  and G1–G5 fact lattices (`FreqScope`, `DomainKind`, `ErrorRegime`,
-  `EffectFlags`, `ReprFacts`). `lamb_scalar.hpp` stores a topologically ordered,
-  non-postorder explicit-mask SSA DAG (`kMask` dominance tree in `masks`,
-  3-operand side table `extra_operands`, static `kImm` in `imm_words`,
-  query-bound `kFrameSlot(slot, eq_group)` for E8 literal sharing, and
-  `kDerivedFrame` for C8 frame-bound `LIKE`/`IN`/slice descriptors populated by
-  `PopulateLambDerivedFrame`), with explicit `num_inputs`/`num_frame_slots`/
-  `num_derived` bounds (no appearance-order constraint) and 16 B `InstMeta`
+- `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`, **LLVM ≥ 21**;
+  `CMakeLists.txt` rejects `LLVM_VERSION_MAJOR < 21` and `jit_runtime.hpp`
+  enforces `#error`, isolating only `LLVM_VERSION_MAJOR >= 23` differences).
+  **Canonical JIT scope (Q7=A, `docs/ir/77-optimization-rules.md`)**:
+  per-operator and query-shape-specific JIT kernels are **prohibited**; all JIT
+  compilation converges on a **single unified `StageProgram` (18 first-class op
+  families, `PhysType`, `TileView`) → single lane-width-parameterized
+  `EmitRegion<W>`** (`W ∈ {1, 2, 4, 8, 16, 32, 64}`), paired with the
+  vectorized C++ `Tier C0` executor over the same `StageProgram` (serving
+  LLVM-OFF, short-lived OLTP, `replay`, and async tier-up wait; `BytecodeProgram`
+  remains active until `Tier C0` completes and is retired in Phase 3).
+  Transitional standalone LLVM entry points currently still present in Phase 0
+  are **scheduled for retirement, not expansion**: standalone `JitProbe` LLVM
+  codegen (moves to `Tier C0` AOT C++ in Phase 1; `JitProbe(kBytes)` and
+  `CompileCallTile`/`RunCallTile` are already deleted), `CompileFusedSumDouble`
+  and standalone `JitGroupAggKernel` / `EmitGroupAgg` (absorbed into
+  `StageProgram` + `EmitRegion<W>` in Phase 2, alongside Wave F's `K8`/`K11`
+  side paths). Legacy `JitBranchlessProgram` / `BranchlessCache` /
+  `TINYLAMB_DISABLE_FAST_COMPOSE` are already retired, and `JitBatchKernel` in
+  `jit_batch.hpp` is a thin C++ control loop with no LLVM codegen.
+  - **Tiered `M5` pipeline & compiler pool**: `TINYLAMB_JIT_TIER=a|b|d`
+    overrides (`tier` is part of all JIT cache keys; pre/post `verifyModule`
+    stays enabled unless Q13b's post-`L18` threshold of `>20%` and `>0.3 ms` on
+    Tier A is met). `CompilerPool` reuses `TargetMachine` / `PassBuilder` /
+    analysis managers across compiles (and stateless `ModulePassManager` for
+    Tier A/D; fresh `O2` `MPM` per Tier B compile because
+    `ModuleInlinerWrapperPass` is single-use). **Tier A** (`always-inline` +
+    lean `PassBuilder` pipeline, no `LoopVectorize`/`SLPVectorize`) is used
+    only for explicit-SIMD (`want_simd`) stages (and transitional single-row /
+    `JitGroupAggKernel` kernels); **Tier B** (target-aware `O2`,
+    `CodeGenOptLevel::Default`) handles scalar/auto-vectorized stages;
+    **Tier D** (diagnostic) strips optional attrs/metadata/poison flags,
+    disables loop vectorization, runs `mem2reg` + `CodeGenOptLevel::None`, and
+    adds entry-point pointer-disjointness checks.
+  - **Strict FP, helpers, & observability**: `fast`/`reassoc`/`contract`/`nsz`
+    are strictly forbidden (`ExactF64Sum` is bit-exact, `±0.0` handled inline).
+    Runtime helpers are registered via ORC `absoluteSymbols` (no `inttoptr`
+    calls) with `HelperMemoryEffects` starting from `MemoryEffects::none()`
+    (never over-broad `unknown()` without documented external/arena mutation).
+    `TINYLAMB_JIT_DISABLE_OPT=1` disables opt passes; `TINYLAMB_JIT_DUMP_DIR`
+    dumps `.pre.ll`/`.ll`/`.o` plus `<dir>/jit_stats-<pid>.json` at exit
+    (`compiled`, `executed`, `rows`, and 6-stage `compile_us`:
+    `tm`/`ir_build`/`verify`/`middle_end`/`backend`/`jitlink`/`total`), gated
+    by `scripts/check_jit_ir_gate.py` (including `compiled > 0 && executed == 0`
+    == 0). All caches live under `JitCacheRegistry` budgeted singleflight LRU
+    caches with non-compiling `Lookup*` (R4b).
+- `lamb_facts.hpp`, `lamb_scalar.hpp`, `stage_program.{hpp,cpp}`,
+  `stage_opt.{hpp,cpp}` — LLVM-free LambIR scalar/stage IR and analyses shared
+  by `jit.cpp` and `executor/detail/`. `lamb_facts.hpp` defines the
+  `Proven`/`Guard`/`Estimate` epistemic wrappers and G1–G5 fact lattices,
+  including the `FreqScope = TemporalRank × IndexFiber` product lattice
+  (`TemporalRank: Static < Query < Block < SubRegion < Tile < Word64 < Row`;
+  `IndexFiber: Uniform < {Dict, Run} < Row`), `DomainKind`, `ErrorRegime`,
+  `EffectFlags`, and `ReprFacts`. `stage_opt.{hpp,cpp}` attaches per-field
+  `FactStrength` (`null_strength`/`error_strength`/`range_strength`, never
+  laundering `kGuarded` into `kProven`); new passes must follow `U4a` (direct
+  IR rewrite or exhaustively consumed fields — no advisory 0-reader `*Hint`
+  side tables, enforced by `scripts/check_wiring.py`). `lamb_scalar.hpp` stores
+  a topologically ordered, non-postorder explicit-mask SSA DAG (`kMask`
+  dominance tree in `masks`, 3-operand side table `extra_operands`, static
+  `kImm` in `imm_words`, query-bound `kFrameSlot(slot, eq_group)` for E8
+  literal sharing, and `kDerivedFrame` for C8 frame-bound
+  `LIKE`/`IN`/slice/`kDivMagicI64` descriptors populated by
+  `PopulateLambDerivedFrame`), with explicit
+  `num_inputs`/`num_frame_slots`/`num_derived` bounds and 16 B `InstMeta`
   Euler-tour dominance/scope metadata from `Analyze()`. `stage_program.{hpp,cpp}`
   defines the stage-level domain/op/barrier IR (`kScanCol`, `kFilter`,
-  `kProject`, `kErrorBarrier`), serving as the single source of truth for
-  `EmitStage` `kPostLoop` vs `kPerLane` error sinking.
+  `kProject`, `kErrorBarrier`; `Valid()` rejects duplicate `kErrorBarrier`),
+  serving as the single source of truth for `kPostLoop` vs `kPerLane` error
+  sinking and expanding to the 18-family `StageProgram` in Phase 1.
 - `collation.{hpp,cpp}` — the *static* collation an expression asks for:
   `CollationOfExpression` (a `COLLATE(x, 'spec')` call; everything else is
   kNone) and `CollationOfOrdering` (one collated key makes the whole ORDER BY
@@ -109,7 +138,13 @@ after clearing null-supplying columns via `Column::Projected`.
 
 ## Rules for new operators
 
-AST first, then Bytecode, then (only if INT64-narrow) JIT. Run
-`differential_test`, `bytecode_test`, `jit_test`, `rewrite_test`,
-`expression_test`, `function_call_test` (and `executor/data_chunk_test.cpp`
-for `DataChunk` / `SelectionVector` / `ZoneMap`).
+AST first (`Expression::Evaluate` is the semantic reference), then the
+canonical `StageProgram` / `Tier C0` path (and `BytecodeProgram` only while it
+remains active prior to Phase 3 retirement), then `EmitRegion<W>` in `jit.cpp`
+(general `StageProgram` ops only — never a standalone per-operator or
+query-shape JIT kernel; keep AVX2/NEON symmetry and 4-way parity across AST /
+`Tier C0` / `Tier D` / `Tier A-B`). Run `differential_test`, `stage_opt_test`,
+`bytecode_test`, `jit_test`, `rewrite_test`, `expression_test`,
+`function_call_test` (and `executor/data_chunk_test.cpp` for `DataChunk` /
+`SelectionVector` / `ZoneMap`), plus `scripts/check_wiring.py --strict-stale`
+and (for JIT edits) `scripts/check_jit_ir_gate.py`.
