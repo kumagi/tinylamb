@@ -18043,13 +18043,15 @@ TEST(HighProgramTest,
     PipelineGraph graph;
     graph.output_schema = out_schema;
     graph.requested_dop = 1;
+    graph.stages.reserve(2);
+    auto s0_out = std::make_shared<DeferredPipelineSource>("s0");
     auto& s0 = graph.stages.emplace_back();
     s0.id = 0;
     s0.source = std::make_shared<RowVectorSource>(rows);
-    s0.output_binding = std::make_shared<DeferredPipelineSource>("s0");
+    s0.output_binding = s0_out;
     auto& s1 = graph.stages.emplace_back();
     s1.id = 1;
-    s1.source = s0.output_binding;
+    s1.source = std::move(s0_out);
     graph.partition_chains.push_back(chain);
     RETURN_IF_FAIL(graph.Verify());
 
@@ -18156,13 +18158,15 @@ TEST(HighProgramTest,
     auto make_graph = [&]() {
       PipelineGraph g;
       g.output_schema = out_schema;
+      g.stages.reserve(2);
+      auto s0_out = std::make_shared<DeferredPipelineSource>("s0");
       auto& s0 = g.stages.emplace_back();
       s0.id = 0;
       s0.source = std::make_shared<RowVectorSource>(std::vector<Row>{});
-      s0.output_binding = std::make_shared<DeferredPipelineSource>("s0");
+      s0.output_binding = s0_out;
       auto& s1 = g.stages.emplace_back();
       s1.id = 1;
-      s1.source = s0.output_binding;
+      s1.source = std::move(s0_out);
       auto c = std::make_shared<PipelinePartitionChain>();
       c->stage_begin = 0;
       c->stage_end = 2;
