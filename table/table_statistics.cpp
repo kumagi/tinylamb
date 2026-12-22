@@ -8975,24 +8975,30 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
 }
 
 std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
-DetectFunctionalDependencies(const Schema& schema,
-                             const std::vector<ColumnStats>& cols,
-                             const RowSampleData* sample,
-                             bool exact_full_scan = false) {
+DetectFunctionalDependencies(
+    const Schema& schema, const std::vector<ColumnStats>& cols,
+    const RowSampleData* sample, bool exact_full_scan = false,
+    size_t row_count = 0, const std::vector<uint8_t>* priority_cols = nullptr,
+    const std::vector<ExtendedStatEntry>* covered_ext = nullptr) {
   if (sample == nullptr || sample->rows.size() < 32 || cols.size() < 2 ||
       schema.ColumnCount() != cols.size()) {
     return nullptr;
   }
-  constexpr size_t kMaxFdCandidateCols = 32;
+  const size_t nrows = sample->rows.size();
+  const size_t pop_rows = std::max(row_count, nrows);
+  const auto is_priority = [&](size_t c) -> uint8_t {
+    return (priority_cols != nullptr && c < priority_cols->size() &&
+            (*priority_cols)[c] != 0)
+               ? uint8_t{1}
+               : uint8_t{0};
+  };
   std::vector<size_t> cand_cols;
-  cand_cols.reserve(std::min(cols.size(), kMaxFdCandidateCols));
-  for (size_t c = 0; c < cols.size() && cand_cols.size() < kMaxFdCandidateCols;
-       ++c) {
+  for (size_t c = 0; c < cols.size(); ++c) {
     const Column& sc = schema.GetColumn(c);
     const ValueType vt = cols[c].Type();
-    if (sc.IsVector() || vt == ValueType::kNull || vt == ValueType::kArray ||
-        vt == ValueType::kStruct || sample->IsColumnElided(c) ||
-        cols[c].Distinct() < 2) {
+    if (sc.IsVector() || cols[c].IsJson() || vt == ValueType::kNull ||
+        vt == ValueType::kArray || vt == ValueType::kStruct ||
+        sample->IsColumnElided(c) || cols[c].Distinct() < 2) {
       continue;
     }
     cand_cols.push_back(c);
@@ -9000,14 +9006,133 @@ DetectFunctionalDependencies(const Schema& schema,
   if (cand_cols.size() < 2) {
     return nullptr;
   }
-  const size_t nrows = sample->rows.size();
-  std::vector<std::vector<uint64_t>> hashes(cand_cols.size(),
-                                            std::vector<uint64_t>(nrows, 0));
-  std::vector<std::vector<uint8_t>> is_null(cand_cols.size(),
-                                            std::vector<uint8_t>(nrows, 1));
+  const size_t half_pop = std::max<size_t>(2, pop_rows / 2);
+  const auto col_rank = [&](size_t c) {
+    const size_t ndv = cols[c].Distinct();
+    const bool sweet = ndv >= 2 && ndv <= half_pop;
+    return std::tuple<uint8_t, bool, size_t, size_t>(
+        is_priority(c) == 0 ? uint8_t{1} : uint8_t{0}, !sweet, ndv, c);
+  };
+  constexpr size_t kMaxRankedFdCols = 128;
+  if (cand_cols.size() > kMaxRankedFdCols) {
+    std::ranges::nth_element(
+        cand_cols, cand_cols.begin() + kMaxRankedFdCols,
+        [&](size_t l, size_t r) { return col_rank(l) < col_rank(r); });
+    cand_cols.resize(kMaxRankedFdCols);
+    std::ranges::sort(cand_cols);
+  }
+  FlatHashMap<uint32_t, uint8_t> covered_pairs;
+  if (covered_ext != nullptr) {
+    for (const ExtendedStatEntry& entry : *covered_ext) {
+      const auto* mc = std::get_if<MultiColStats>(&entry.payload);
+      if (mc == nullptr || !mc->has_deps) {
+        continue;
+      }
+      for (const MultiColDep& dep : mc->deps) {
+        if (std::popcount(dep.det_mask) != 1 ||
+            dep.dep_idx >= entry.cols.size()) {
+          continue;
+        }
+        const unsigned det_bit =
+            static_cast<unsigned>(std::countr_zero(dep.det_mask));
+        if (det_bit >= entry.cols.size()) {
+          continue;
+        }
+        const uint32_t det_c = entry.cols[det_bit];
+        const uint32_t dep_c = entry.cols[dep.dep_idx];
+        covered_pairs.emplace((det_c << 16) | dep_c, uint8_t{1});
+      }
+    }
+  }
+  struct CandidatePair {
+    uint16_t ai{0};
+    uint16_t bi{0};
+    uint8_t prio_sum{0};
+    bool det_sweet{false};
+    double ndv_ratio{0.0};
+  };
+  std::vector<CandidatePair> cand_pairs;
+  for (size_t ai = 0; ai < cand_cols.size(); ++ai) {
+    const size_t a = cand_cols[ai];
+    const Column& ca = schema.GetColumn(a);
+    // Declared single-column PK / UNIQUE NOT NULL determinants are handled
+    // directly by schema key properties.
+    if (ca.GetConstraint().ctype == Constraint::kPrimaryKey ||
+        (ca.GetConstraint().ctype == Constraint::kUnique && ca.IsNotNull())) {
+      continue;
+    }
+    const size_t ndv_a = cols[a].Distinct();
+    // High-NDV determinants on unsampled-incomplete scans are almost all
+    // singletons and produce spurious 1.0 FDs.
+    if (!exact_full_scan && Dbl(ndv_a) > 0.9 * Dbl(pop_rows)) {
+      continue;
+    }
+    const bool det_sweet = ndv_a >= 2 && ndv_a <= half_pop;
+    const uint8_t pa = is_priority(a);
+    for (size_t bi = 0; bi < cand_cols.size(); ++bi) {
+      if (ai == bi) {
+        continue;
+      }
+      const size_t b = cand_cols[bi];
+      const size_t ndv_b = cols[b].Distinct();
+      // Allow small HLL tolerance for near-bijections on sampled columns.
+      if (ndv_b > ndv_a + (ndv_a / 10) + 1) {
+        continue;
+      }
+      if (!covered_pairs.empty() &&
+          covered_pairs.contains((static_cast<uint32_t>(a) << 16) |
+                                 static_cast<uint32_t>(b))) {
+        continue;
+      }
+      cand_pairs.push_back(CandidatePair{
+          .ai = static_cast<uint16_t>(ai),
+          .bi = static_cast<uint16_t>(bi),
+          .prio_sum = static_cast<uint8_t>(pa + is_priority(b)),
+          .det_sweet = det_sweet,
+          .ndv_ratio = Dbl(ndv_b) / Dbl(std::max<size_t>(ndv_a, 1)),
+      });
+    }
+  }
+  if (cand_pairs.empty()) {
+    return nullptr;
+  }
+  constexpr size_t kMaxFdPairChecks = 4096;
+  const auto pair_less = [&](const CandidatePair& l, const CandidatePair& r) {
+    if (l.prio_sum != r.prio_sum) {
+      return l.prio_sum > r.prio_sum;
+    }
+    if (l.det_sweet != r.det_sweet) {
+      return l.det_sweet;
+    }
+    if (l.ndv_ratio != r.ndv_ratio) {
+      return l.ndv_ratio < r.ndv_ratio;
+    }
+    if (cand_cols[l.ai] != cand_cols[r.ai]) {
+      return cand_cols[l.ai] < cand_cols[r.ai];
+    }
+    return cand_cols[l.bi] < cand_cols[r.bi];
+  };
+  if (cand_pairs.size() > kMaxFdPairChecks) {
+    std::ranges::nth_element(cand_pairs, cand_pairs.begin() + kMaxFdPairChecks,
+                             pair_less);
+    cand_pairs.resize(kMaxFdPairChecks);
+    std::ranges::sort(cand_pairs, pair_less);
+  }
+  std::vector<uint8_t> needed(cand_cols.size(), 0);
+  for (const CandidatePair& cp : cand_pairs) {
+    needed[cp.ai] = 1;
+    needed[cp.bi] = 1;
+  }
+  std::vector<std::vector<uint64_t>> hashes(cand_cols.size());
+  std::vector<std::vector<uint8_t>> is_null(cand_cols.size());
   std::vector<uint8_t> col_has_trunc(cand_cols.size(), 0);
   const bool any_cell_trunc = sample->HasAnyCellTruncated();
   for (size_t ci = 0; ci < cand_cols.size(); ++ci) {
+    if (needed[ci] == 0) {
+      continue;
+    }
+    hashes[ci].assign(nrows, 0);
+    is_null[ci].assign(nrows, 1);
     const size_t c = cand_cols[ci];
     const Collation coll = CollationOf(cols[c].CollationId());
     for (size_t r = 0; r < nrows; ++r) {
@@ -9027,97 +9152,83 @@ DetectFunctionalDependencies(const Schema& schema,
   pairs.reserve(nrows);
   FlatHashMap<uint64_t, uint32_t> b_freq;
   b_freq.reserve(std::min<size_t>(nrows, 512));
-  for (size_t ai = 0; ai < cand_cols.size(); ++ai) {
+  for (const CandidatePair& cp : cand_pairs) {
+    const size_t ai = cp.ai;
+    const size_t bi = cp.bi;
     const size_t a = cand_cols[ai];
-    const Column& ca = schema.GetColumn(a);
-    // Declared single-column PK / UNIQUE NOT NULL determinants are handled
-    // directly by schema key properties.
-    if (ca.GetConstraint().ctype == Constraint::kPrimaryKey ||
-        (ca.GetConstraint().ctype == Constraint::kUnique && ca.IsNotNull())) {
+    const size_t b = cand_cols[bi];
+    pairs.clear();
+    b_freq.clear();
+    uint32_t max_b_count = 0;
+    for (size_t r = 0; r < nrows; ++r) {
+      if (is_null[ai][r] != 0 || is_null[bi][r] != 0) {
+        continue;
+      }
+      const uint64_t hb = hashes[bi][r];
+      pairs.emplace_back(hashes[ai][r], hb);
+      if (auto it = b_freq.find(hb); it != b_freq.end()) {
+        ++it->second;
+        max_b_count = std::max(max_b_count, it->second);
+      } else {
+        b_freq.emplace(hb, 1U);
+        max_b_count = std::max(max_b_count, 1U);
+      }
+    }
+    const size_t valid_rows = pairs.size();
+    if (valid_rows < 32 || b_freq.size() < 2) {
       continue;
     }
-    const size_t ndv_a = cols[a].Distinct();
-    for (size_t bi = 0; bi < cand_cols.size(); ++bi) {
-      if (ai == bi) {
-        continue;
+    const double max_b_freq = Dbl(max_b_count) / Dbl(valid_rows);
+    if (max_b_freq + 0.1 >= 1.0) {
+      continue;
+    }
+    std::ranges::sort(pairs);
+    size_t sample_ndv = 0;
+    size_t multi_groups = 0;
+    size_t supporting_rows = 0;
+    size_t num = 0;
+    size_t den = 0;
+    for (size_t i = 0; i < valid_rows;) {
+      size_t j = i + 1;
+      while (j < valid_rows && pairs[j].first == pairs[i].first) {
+        ++j;
       }
-      const size_t b = cand_cols[bi];
-      const size_t ndv_b = cols[b].Distinct();
-      // Allow small HLL tolerance for near-bijections on sampled columns.
-      if (ndv_b > ndv_a + (ndv_a / 10) + 1) {
-        continue;
-      }
-      pairs.clear();
-      b_freq.clear();
-      uint32_t max_b_count = 0;
-      for (size_t r = 0; r < nrows; ++r) {
-        if (is_null[ai][r] != 0 || is_null[bi][r] != 0) {
-          continue;
-        }
-        const uint64_t hb = hashes[bi][r];
-        pairs.emplace_back(hashes[ai][r], hb);
-        if (auto it = b_freq.find(hb); it != b_freq.end()) {
-          ++it->second;
-          max_b_count = std::max(max_b_count, it->second);
-        } else {
-          b_freq.emplace(hb, 1U);
-          max_b_count = std::max(max_b_count, 1U);
-        }
-      }
-      const size_t valid_rows = pairs.size();
-      if (valid_rows < 32 || b_freq.size() < 2) {
-        continue;
-      }
-      const double max_b_freq = Dbl(max_b_count) / Dbl(valid_rows);
-      if (max_b_freq + 0.1 >= 1.0) {
-        continue;
-      }
-      std::ranges::sort(pairs);
-      size_t multi_groups = 0;
-      size_t supporting_rows = 0;
-      size_t num = 0;
-      size_t den = 0;
-      for (size_t i = 0; i < valid_rows;) {
-        size_t j = i + 1;
-        while (j < valid_rows && pairs[j].first == pairs[i].first) {
-          ++j;
-        }
-        const size_t g = j - i;
-        // Singletons carry zero evidence of a functional dependency.
-        if (g >= 2) {
-          ++multi_groups;
-          supporting_rows += g;
-          size_t max_c = 1;
-          size_t run = 1;
-          for (size_t k = i + 1; k < j; ++k) {
-            if (pairs[k].second == pairs[k - 1].second) {
-              ++run;
-              max_c = std::max(max_c, run);
-            } else {
-              run = 1;
-            }
+      ++sample_ndv;
+      const size_t g = j - i;
+      // Singletons carry zero evidence of a functional dependency.
+      if (g >= 2) {
+        ++multi_groups;
+        supporting_rows += g;
+        size_t max_c = 1;
+        size_t run = 1;
+        for (size_t k = i + 1; k < j; ++k) {
+          if (pairs[k].second == pairs[k - 1].second) {
+            ++run;
+            max_c = std::max(max_c, run);
+          } else {
+            run = 1;
           }
-          num += max_c - 1;
-          den += g - 1;
         }
-        i = j;
+        num += max_c - 1;
+        den += g - 1;
       }
-      if (multi_groups < 2 || supporting_rows < 32 ||
-          supporting_rows * 4 < valid_rows || den == 0) {
-        continue;
-      }
-      const double degree = Dbl(num) / Dbl(den);
-      if (degree >= 0.90 && degree > max_b_freq + 0.1) {
-        detected.push_back(stats::FunctionalDependencyStat{
-            .determinant_cols = {a},
-            .dependent_col = b,
-            .degree = std::clamp(degree, 0.0, 1.0),
-            .support_rows = static_cast<uint32_t>(std::clamp<size_t>(
-                supporting_rows, 1, std::numeric_limits<uint32_t>::max())),
-            .exact_full_scan = exact_full_scan && col_has_trunc[ai] == 0 &&
-                               col_has_trunc[bi] == 0,
-        });
-      }
+      i = j;
+    }
+    if (Dbl(sample_ndv) > 0.8 * Dbl(valid_rows) || multi_groups < 2 ||
+        supporting_rows < 32 || supporting_rows * 4 < valid_rows || den == 0) {
+      continue;
+    }
+    const double degree = Dbl(num) / Dbl(den);
+    if (degree >= 0.90 && degree > max_b_freq + 0.1) {
+      detected.push_back(stats::FunctionalDependencyStat{
+          .determinant_cols = {a},
+          .dependent_col = b,
+          .degree = std::clamp(degree, 0.0, 1.0),
+          .support_rows = static_cast<uint32_t>(std::clamp<size_t>(
+              supporting_rows, 1, std::numeric_limits<uint32_t>::max())),
+          .exact_full_scan = exact_full_scan && col_has_trunc[ai] == 0 &&
+                             col_has_trunc[bi] == 0,
+      });
     }
   }
   if (detected.empty()) {
@@ -10183,11 +10294,23 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       block_sampled ? std::clamp(1.0 / block_scale, 1e-12, 1.0) : 1.0;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(rebuilt));
   row_sample_ = std::move(new_row_sample);
+  std::vector<uint8_t> fd_priority(col_count, 0);
+  for (size_t i = 0; i < target.IndexCount(); ++i) {
+    const Index& idx = target.GetIndex(i);
+    if (idx.sc_.key_.size() >= 2) {
+      for (const slot_t k : idx.sc_.key_) {
+        if (k < col_count) {
+          fd_priority[k] = 1;
+        }
+      }
+    }
+  }
   const bool fd_exact = !block_sampled && row_sample_ != nullptr &&
                         row_sample_->rows.size() == row_count_;
-  functional_deps_ = DetectFunctionalDependencies(schema, *stats_,
-                                                  row_sample_.get(), fd_exact);
   extended_stats_.reset();
+  functional_deps_ = DetectFunctionalDependencies(
+      schema, *stats_, row_sample_.get(), fd_exact, row_count_, &fd_priority,
+      extended_stats_.get());
   SetPhysicalStats(std::move(phys));
   SetIndexStats(std::move(idx_stats));
   layout_generation_ = new_layout_gen;
@@ -13620,7 +13743,8 @@ std::string StreamingStatsCollector::FinishEncoded() const {
     const bool fd_exact = bundle.row_sample != nullptr &&
                           bundle.row_sample->rows.size() == impl_->row_count;
     bundle.functional_deps = DetectFunctionalDependencies(
-        impl_->schema, bundle.columns, bundle.row_sample.get(), fd_exact);
+        impl_->schema, bundle.columns, bundle.row_sample.get(), fd_exact,
+        impl_->row_count);
   }
   auto encoded = EncodeTlcsStats(bundle);
   return encoded.HasValue() ? encoded.MoveValue() : std::string{};

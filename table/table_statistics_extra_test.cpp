@@ -1505,6 +1505,63 @@ TEST(StatsV8QualityTest, FunctionalDependencyDetectionAndDistinctRows) {
   EXPECT_LT(mixed, 20'000.0);
 }
 
+TEST(StatsV9AutoFdTest, WideTableHighNdvGuardAndJsonSkip) {
+  std::vector<Column> cols;
+  for (int i = 0; i < 40; ++i) {
+    if (i == 39) {
+      cols.emplace_back("j", ValueType::kVarChar);
+    } else {
+      cols.emplace_back("c" + std::to_string(i), ValueType::kInt64);
+    }
+  }
+  const Schema sc("wide_fd", cols);
+  StreamingStatsCollector c(sc);
+  std::mt19937_64 rng(777);
+  for (int64_t r = 0; r < 1000; ++r) {
+    std::vector<Value> vals;
+    vals.reserve(40);
+    for (int i = 0; i < 40; ++i) {
+      if (i == 35) {
+        vals.emplace_back(r % 25);
+      } else if (i == 38) {
+        vals.emplace_back((r % 25) * 10);
+      } else if (i == 36) {
+        // Near-singleton: 850 distinct values in 1000 rows (> 0.8 * 1000).
+        vals.emplace_back(r < 300 ? r / 2 : r);
+      } else if (i == 37) {
+        vals.emplace_back((r < 300 ? r / 2 : r) % 7);
+      } else if (i == 39) {
+        vals.push_back(
+            Value("{\"k\":" + std::to_string(r % 25) + "}").WithJson());
+      } else {
+        vals.emplace_back(static_cast<int64_t>(rng() % 500));
+      }
+    }
+    c.AddRow(Row(std::move(vals)));
+  }
+
+  const std::string encoded = c.FinishEncoded();
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, 40));
+  ASSERT_NE(bundle.functional_deps, nullptr);
+
+  bool saw_35_38 = false;
+  for (const auto& fd : *bundle.functional_deps) {
+    if (fd.determinant_cols == std::vector<size_t>{35} &&
+        fd.dependent_col == 38) {
+      saw_35_38 = true;
+    }
+    EXPECT_FALSE(fd.determinant_cols == std::vector<size_t>{36} &&
+                 fd.dependent_col == 37)
+        << "near-singleton determinant (>80% NDV) must be skipped";
+    EXPECT_NE(fd.dependent_col, 39U) << "JSON column must be skipped";
+    for (size_t d : fd.determinant_cols) {
+      EXPECT_NE(d, 39U) << "JSON column must be skipped";
+    }
+  }
+  EXPECT_TRUE(saw_35_38) << "FD beyond column 32 must be detected";
+}
+
 TEST(StatsV8SelectivityTest, UnmeasuredVsMeasuredEmptyAndCoerceBound) {
   const Schema sc(
       "t", {Column("n", ValueType::kInt64), Column("z", ValueType::kNull)});
