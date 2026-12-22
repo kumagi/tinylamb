@@ -974,11 +974,19 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
                          : kNoLimit;
   relational_detail::CompiledScanFilter pf;
   for (const Expr& conj : filter ? SplitConjuncts(filter) : Exprs{}) {
+    const Expr unq = RewriteQualifiers(conj, sc.Name(), "");
     if (!ContainsParameterSlot(conj)) {
-      if (auto s = relational_detail::TryCompileSimpleCompare(
-              RewriteQualifiers(conj, sc.Name(), ""), sc)) {
+      if (auto s = relational_detail::TryCompileSimpleCompare(unq, sc)) {
         pf.simple.push_back(std::move(*s));
+        continue;
       }
+    } else if (relational_detail::IsNonThrowingScanComparison(unq, sc)) {
+      continue;
+    }
+    // Mirror CompileScanFilter's seen_may_throw barrier: never hoist an integer
+    // peek ahead of a preceding throwing or volatile conjunct.
+    if (!SafeToReduceEvaluationCountWithSchema(conj, sc)) {
+      break;
     }
   }
   auto peeks = relational_detail::BuildIntegerPeeks(pf, nullptr, sc);

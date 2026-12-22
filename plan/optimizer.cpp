@@ -1033,7 +1033,8 @@ Opt<Collation> EffectiveCollation(const Expr& e, const Schema& sc) {
 }
 
 Expr RewritePrefixLike(const Expr& e, const Schema& sc) {
-  if (!IsBin(e, BO::kLike) || !IsConst(BinOf(e).Right())) {
+  if (!IsBin(e, BO::kLike) || !IsConst(BinOf(e).Right()) ||
+      ContainsParameterSlot(e)) {
     return e;
   }
   const auto& b = BinOf(e);
@@ -1076,7 +1077,12 @@ Expr RewritePrefixLike(const Expr& e, const Schema& sc) {
       return e;
     }
   } else {
-    ++hi.back();
+    const auto last = static_cast<unsigned char>(hi.back());
+    // Avoid signed-char overflow UB and producing an invalid UTF-8 0x80 byte.
+    if (last >= 0x7fU) {
+      return e;
+    }
+    hi.back() = static_cast<char>(last + 1);
   }
   return BinaryExpressionExp(
       BinaryExpressionExp(b.Left(), BO::kGreaterThanEquals,
@@ -1133,7 +1139,8 @@ Opt<bool> EvalConst(BO op, const Value& l, const Value& r) {
 }
 
 // Lean proof: lean/TinylambOpt/Optimizer/ScalarOverflowAndCoreAlgebra.lean
-bool PropagateEqConsts(Exprs* conjs, const Schema& sc) {
+bool PropagateEqConsts(Exprs* conjs, const Schema& sc,
+                       bool* safe_to_fold_false = nullptr) {
   struct EqClass {
     Exprs members;
     Opt<Value> val;
@@ -1204,7 +1211,11 @@ bool PropagateEqConsts(Exprs* conjs, const Schema& sc) {
       cls.erase(cls.begin() + static_cast<std::ptrdiff_t>(r));
     }
   }
+  constexpr size_t kNoIdx = std::numeric_limits<size_t>::max();
   std::vector<char> absorbed(conjs->size(), 0);
+  std::vector<size_t> absorbed_cls(conjs->size(), kNoIdx);
+  std::vector<Expr> absorbed_key(conjs->size());
+  std::vector<size_t> first_absorbed_pos(cls.size(), kNoIdx);
   for (size_t i = 0; i < conjs->size(); ++i) {
     const Expr& c = (*conjs)[i];
     Opt<SimpleCmp> cmp = ExtractSimpleCmp(c, /*mirror_eq=*/true);
@@ -1223,24 +1234,102 @@ bool PropagateEqConsts(Exprs* conjs, const Schema& sc) {
     if (!norm) {
       continue;
     }
-    EqClass& ec = cls[find_cls(cmp->key)];
+    const size_t ci = find_cls(cmp->key);
+    if (ci >= first_absorbed_pos.size()) {
+      first_absorbed_pos.resize(cls.size(), kNoIdx);
+    }
+    EqClass& ec = cls[ci];
     if ((ContainsParameterSlot(cnode) && (ec.members.size() > 1 || ec.val)) ||
         (ec.val && ec.node && ContainsParameterSlot(ec.node))) {
       continue;
     }
     if (ec.val && EvalConst(BO::kEquals, *ec.val, *norm) == false) {
+      if (safe_to_fold_false != nullptr) {
+        const size_t prev_i = first_absorbed_pos[ci];
+        bool ok = true;
+        for (size_t k = 0; k < conjs->size(); ++k) {
+          if (k != i && k != prev_i && !SafeNoThrow((*conjs)[k])) {
+            ok = false;
+            break;
+          }
+        }
+        *safe_to_fold_false = ok;
+      }
       return false;
+    }
+    if (!ec.val) {
+      first_absorbed_pos[ci] = i;
     }
     ec.val = *norm;
     ec.node = cnode;
     absorbed[i] = 1;
+    absorbed_cls[i] = ci;
+    absorbed_key[i] = cmp->key;
   }
+  // Emit each `member = const` in place at its earliest justifying conjunct so
+  // guards like `a = 1 AND DIV(10, b) > 1` are never moved past throwing or
+  // volatile siblings, and later equalities are never hoisted ahead of them.
+  const size_t init_cls_count = cls.size();
+  std::vector<std::vector<char>> member_emitted(init_cls_count);
+  std::vector<std::vector<char>> member_seen(init_cls_count);
+  for (size_t ci = 0; ci < init_cls_count; ++ci) {
+    if (cls[ci].val) {
+      member_emitted[ci].assign(cls[ci].members.size(), 0);
+      member_seen[ci].assign(cls[ci].members.size(), 0);
+    }
+  }
+  const auto has_unsafe_between = [&](size_t from, size_t to) {
+    for (size_t k = from + 1; k < to; ++k) {
+      if (!SafeNoThrow((*conjs)[k])) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto mark_seen = [&](size_t ci, const Expr& m) {
+    if (ci >= init_cls_count || !cls[ci].val) {
+      return;
+    }
+    for (size_t mi = 0; mi < cls[ci].members.size(); ++mi) {
+      if (SamePrintedExpression(cls[ci].members[mi], m)) {
+        member_seen[ci][mi] = 1;
+        return;
+      }
+    }
+  };
+  const auto emit_member = [&](size_t ci, size_t mi, Exprs& dst) {
+    if (member_emitted[ci][mi] != 0) {
+      return;
+    }
+    member_emitted[ci][mi] = 1;
+    // Reuse original node so ParameterSlots stay bound across replays.
+    const Expr rhs =
+        cls[ci].node ? cls[ci].node : Expr(ConstantValueExp(*cls[ci].val));
+    dst.push_back(BinaryExpressionExp(cls[ci].members[mi], BO::kEquals, rhs));
+  };
+  const auto emit_seen = [&](size_t ci, Exprs& dst) {
+    if (ci >= init_cls_count || !cls[ci].val) {
+      return;
+    }
+    for (size_t mi = 0; mi < cls[ci].members.size(); ++mi) {
+      if (member_seen[ci][mi] != 0) {
+        emit_member(ci, mi, dst);
+      }
+    }
+  };
   Exprs out;
-  out.reserve(conjs->size() + cls.size());
+  out.reserve(conjs->size() + init_cls_count);
   for (size_t i = 0; i < conjs->size(); ++i) {
     const Expr& c = (*conjs)[i];
-    bool rep = absorbed[i] != 0;
-    if (!rep && IsBin(c, BO::kEquals) && compat(BinOf(c))) {
+    if (absorbed[i] != 0) {
+      const size_t ci = absorbed_cls[i];
+      mark_seen(ci, absorbed_key[i]);
+      emit_seen(ci, out);
+      continue;
+    }
+    bool rep = false;
+    size_t eq_ci = kNoIdx;
+    if (IsBin(c, BO::kEquals) && compat(BinOf(c))) {
       const auto& b = BinOf(c);
       // Preserve cross-relation column equalities so joins (including outer
       // join ON clauses) keep their equijoin key instead of degrading to a
@@ -1249,21 +1338,29 @@ bool PropagateEqConsts(Exprs* conjs, const Schema& sc) {
           IsCol(b.Left()) && IsCol(b.Right()) &&
           !ColOf(b.Left()).schema.empty() && !ColOf(b.Right()).schema.empty() &&
           !IdentifierEquals(ColOf(b.Left()).schema, ColOf(b.Right()).schema);
-      if (!cross_rel_eq) {
-        const size_t lg = find_cls(b.Left());
-        rep = lg == find_cls(b.Right()) && cls[lg].val.has_value();
+      const size_t lg = find_cls(b.Left());
+      if (lg < init_cls_count && lg == find_cls(b.Right()) &&
+          cls[lg].val.has_value()) {
+        eq_ci = lg;
+        mark_seen(lg, b.Left());
+        mark_seen(lg, b.Right());
+        if (!cross_rel_eq) {
+          const size_t pos = first_absorbed_pos[lg];
+          rep = pos <= i || !has_unsafe_between(i, pos);
+        }
       }
     }
     if (!rep) {
       out.push_back(c);
     }
+    if (eq_ci != kNoIdx && first_absorbed_pos[eq_ci] <= i) {
+      emit_seen(eq_ci, out);
+    }
   }
-  for (const EqClass& ec : cls) {
-    if (ec.val) {
-      // Reuse original node so ParameterSlots stay bound across replays.
-      const Expr rhs = ec.node ? ec.node : Expr(ConstantValueExp(*ec.val));
-      for (const Expr& m : ec.members) {
-        out.push_back(BinaryExpressionExp(m, BO::kEquals, rhs));
+  for (size_t ci = 0; ci < init_cls_count; ++ci) {
+    if (cls[ci].val) {
+      for (size_t mi = 0; mi < cls[ci].members.size(); ++mi) {
+        emit_member(ci, mi, out);
       }
     }
   }
@@ -1303,7 +1400,16 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
     Exprs rw = SplitConjuncts(RewritePrefixLike(p, sc));
     conjs.insert(conjs.end(), rw.begin(), rw.end());
   }
-  for (Expr& c : conjs) {
+  const auto siblings_safe = [&](size_t skip_a, size_t skip_b) {
+    for (size_t k = 0; k < conjs.size(); ++k) {
+      if (k != skip_a && k != skip_b && !SafeNoThrow(conjs[k])) {
+        return false;
+      }
+    }
+    return true;
+  };
+  for (size_t ci = 0; ci < conjs.size(); ++ci) {
+    Expr& c = conjs[ci];
     if (!c || c->Type() != TT::kBinaryExp) {
       continue;
     }
@@ -1320,8 +1426,9 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
     if (b.Op() == BO::kEquals || b.Op() == BO::kLessThanEquals ||
         b.Op() == BO::kGreaterThanEquals) {
       c = UnaryExpressionExp(b.Left(), UO::kIsNotNull);
-    } else if (b.Op() == BO::kNotEquals || b.Op() == BO::kLessThan ||
-               b.Op() == BO::kGreaterThan) {
+    } else if ((b.Op() == BO::kNotEquals || b.Op() == BO::kLessThan ||
+                b.Op() == BO::kGreaterThan) &&
+               siblings_safe(ci, ci)) {
       return False();
     }
   }
@@ -1332,7 +1439,8 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
   };
   const auto in_subset = [&sc](const InExpression& sub_in,
                                const InExpression& sup_in) {
-    if (sub_in.list_.empty() || sup_in.list_.empty()) {
+    if (sub_in.list_.empty() || sup_in.list_.empty() ||
+        !rg::all_of(sup_in.list_, SafeNoThrow)) {
       return false;
     }
     Collation coll = Collation::kNone;
@@ -1344,11 +1452,11 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
       }
     }
     return rg::all_of(sub_in.list_, [&](const Expr& a) {
-      if (!IsConst(a) || ValOf(a).IsNull()) {
+      if (!IsConst(a) || ContainsParameterSlot(a) || ValOf(a).IsNull()) {
         return false;
       }
       return rg::any_of(sup_in.list_, [&](const Expr& b) {
-        if (!IsConst(b) || ValOf(b).IsNull()) {
+        if (!IsConst(b) || ContainsParameterSlot(b) || ValOf(b).IsNull()) {
           return false;
         }
         const Value& va = ValOf(a);
@@ -1362,17 +1470,19 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
     const auto li = ExtractIn(conjs[i]);
     for (size_t j = i + 1; j < conjs.size(); ++j) {
       const auto ri = li ? ExtractIn(conjs[j]) : nullopt;
-      if (opp(conjs[i], conjs[j], UO::kIsTrue, UO::kIsFalse) ||
-          opp(conjs[i], conjs[j], UO::kIsNull, UO::kIsNotNull) ||
-          (ri && li->second != ri->second && SafeNoThrow(li->first->child_) &&
-           SamePrintedExpression(li->first->child_, ri->first->child_) &&
-           in_subset(li->second ? *ri->first : *li->first,
-                     li->second ? *li->first : *ri->first))) {
+      if ((opp(conjs[i], conjs[j], UO::kIsTrue, UO::kIsFalse) ||
+           opp(conjs[i], conjs[j], UO::kIsNull, UO::kIsNotNull) ||
+           (ri && li->second != ri->second && SafeNoThrow(li->first->child_) &&
+            SamePrintedExpression(li->first->child_, ri->first->child_) &&
+            in_subset(li->second ? *ri->first : *li->first,
+                      li->second ? *li->first : *ri->first))) &&
+          siblings_safe(i, j)) {
         return False();
       }
     }
   }
-  if (!PropagateEqConsts(&conjs, sc)) {
+  bool eq_safe_to_fold = false;
+  if (!PropagateEqConsts(&conjs, sc, &eq_safe_to_fold) && eq_safe_to_fold) {
     return False();
   }
   std::vector<Opt<SimpleCmp>> cmps;
@@ -1394,7 +1504,10 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
         continue;
       }
       if (CmpContradicts(l, r)) {
-        return False();
+        if (siblings_safe(i, j)) {
+          return False();
+        }
+        continue;
       }
       if (l.val.IsCaseInsensitive() != r.val.IsCaseInsensitive()) {
         continue;
@@ -1430,9 +1543,11 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
       continue;
     }
     const Exprs brs = IsBin(conjs[i], BO::kOr) ? SplitOr(conjs[i]) : Exprs{};
-    if (!brs.empty() && rg::all_of(brs, [&](const Expr& br) {
+    if (!brs.empty() && siblings_safe(i, i) &&
+        rg::all_of(brs, [&](const Expr& br) {
           const Expr f = SimplifyFilter(br, sc);
-          return IsConst(f) && !ValOf(f).Truthy() && !ValOf(f).IsNull();
+          return IsConst(f) && !ContainsParameterSlot(f) &&
+                 !ValOf(f).Truthy() && !ValOf(f).IsNull();
         })) {
       return False();
     }

@@ -2465,4 +2465,48 @@ TEST(PlanExtraTest, OuterJoinsClearNotNullAndPrimaryKeyOnNullSupplyingSide) {
   }
 }
 
+TEST(PlanExtraTest, ExtractFilterBoundsRejectsNonConstInAndIntersectsInLists) {
+  const Schema sc(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Expression x = ColumnValueExp(ColumnName("t", "x"));
+  const Expression y = ColumnValueExp(ColumnName("t", "y"));
+  const auto lit = [](int64_t v) { return ConstantValueExp(Value(v)); };
+
+  {
+    std::unordered_map<slot_t, std::vector<Value>> pts;
+    const Expression pred = InExpressionExp(x, {lit(1), y});
+
+    (void)plan_detail::ExtractFilterBounds(pred, sc, &pts, nullptr, nullptr);
+
+    EXPECT_TRUE(pts.empty());
+  }
+
+  {
+    std::unordered_map<slot_t, std::vector<Value>> pts;
+    const Expression pred = BinaryExpressionExp(
+        InExpressionExp(x, {lit(1), lit(2)}), BinaryOperation::kAnd,
+        InExpressionExp(x, {lit(2), lit(3)}));
+
+    (void)plan_detail::ExtractFilterBounds(pred, sc, &pts, nullptr, nullptr);
+
+    ASSERT_EQ(pts.count(0), 1U);
+    ASSERT_EQ(pts[0].size(), 1U);
+    EXPECT_EQ(pts[0][0], Value(int64_t{2}));
+  }
+
+  {
+    std::unordered_map<slot_t, std::vector<Value>> pts;
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(InExpressionExp(x, {lit(1), lit(2)}),
+                            BinaryOperation::kAnd,
+                            InExpressionExp(x, {lit(3), lit(4)})),
+        BinaryOperation::kAnd, InExpressionExp(x, {lit(1), lit(5)}));
+
+    (void)plan_detail::ExtractFilterBounds(pred, sc, &pts, nullptr, nullptr);
+
+    ASSERT_EQ(pts.count(0), 1U);
+    EXPECT_TRUE(pts[0].empty());
+  }
+}
+
 }  // namespace tinylamb

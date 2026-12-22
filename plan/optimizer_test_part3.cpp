@@ -4551,4 +4551,301 @@ TEST_F(OptimizerTest, AliasedDistinctOrderByResolvesRootOrderingRequirement) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest, PropagateEqConstsPreservesGuardOrderAroundThrowingExpr) {
+  TransactionContext writer = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tbl,
+      rs_->CreateTable(writer,
+                       Schema("EqOrderT", {Column("a", ValueType::kInt64),
+                                           Column("b", ValueType::kInt64)})));
+  ASSERT_TRUE(
+      tbl.Insert(writer.txn_, Row({Value(int64_t{2}), Value(int64_t{0})}))
+          .HasValue());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  const Expression col_a = ColumnValueExp(ColumnName("EqOrderT", "a"));
+  const Expression col_b = ColumnValueExp(ColumnName("EqOrderT", "b"));
+  const Expression eq_a = BinaryExpressionExp(
+      col_a, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression div_gt = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                          BinaryOperation::kDivide, col_b),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+
+  {
+    QueryData q{{"EqOrderT"},
+                BinaryExpressionExp(eq_a, BinaryOperation::kAnd, div_gt),
+                {NamedExpression("a", col_a)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    const std::string text = dump.str();
+    const size_t eq_pos = text.find("EqOrderT.a = 1");
+    const size_t div_pos = text.find("10 / EqOrderT.b");
+    Executor exec = plan->EmitExecutor(ctx);
+    Row row;
+    const bool has_row = exec->Next(&row, nullptr);
+
+    ASSERT_NE(eq_pos, std::string::npos) << text;
+    ASSERT_NE(div_pos, std::string::npos) << text;
+    EXPECT_LT(eq_pos, div_pos) << text;
+    EXPECT_FALSE(has_row);
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess) << text;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    QueryData q{{"EqOrderT"},
+                BinaryExpressionExp(div_gt, BinaryOperation::kAnd, eq_a),
+                {NamedExpression("a", col_a)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    const std::string text = dump.str();
+    const size_t eq_pos = text.find("EqOrderT.a = 1");
+    const size_t div_pos = text.find("10 / EqOrderT.b");
+
+    ASSERT_NE(eq_pos, std::string::npos) << text;
+    ASSERT_NE(div_pos, std::string::npos) << text;
+    EXPECT_LT(div_pos, eq_pos) << text;
+    EXPECT_EQ(text.find("peek:"), std::string::npos) << text;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
+TEST_F(OptimizerTest, SimplifyFilterGuardsThrowingSiblingsAndParameterSlots) {
+  TransactionContext writer = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tbl,
+      rs_->CreateTable(writer,
+                       Schema("SimpGuardT", {Column("a", ValueType::kInt64),
+                                             Column("b", ValueType::kInt64)})));
+  ASSERT_TRUE(
+      tbl.Insert(writer.txn_, Row({Value(int64_t{1}), Value(int64_t{0})}))
+          .HasValue());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  const Expression col_a = ColumnValueExp(ColumnName("SimpGuardT", "a"));
+  const Expression col_b = ColumnValueExp(ColumnName("SimpGuardT", "b"));
+  const Expression div_gt = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                          BinaryOperation::kDivide, col_b),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+  const Expression a_gt_5 =
+      BinaryExpressionExp(col_a, BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{5})));
+  const Expression a_lt_3 = BinaryExpressionExp(
+      col_a, BinaryOperation::kLessThan, ConstantValueExp(Value(int64_t{3})));
+
+  {
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(div_gt, BinaryOperation::kAnd, a_gt_5),
+        BinaryOperation::kAnd, a_lt_3);
+    QueryData q{{"SimpGuardT"}, pred, {NamedExpression("a", col_a)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    const std::string text = dump.str();
+
+    EXPECT_EQ(text.find("EmptyResult"), std::string::npos) << text;
+    EXPECT_NE(text.find("10 / SimpGuardT.b"), std::string::npos) << text;
+    EXPECT_NE(text.find("SimpGuardT.a > 5"), std::string::npos) << text;
+    EXPECT_NE(text.find("SimpGuardT.a < 3"), std::string::npos) << text;
+    EXPECT_EQ(text.find("peek:"), std::string::npos) << text;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    // PropagateEqConsts contradiction (a = 1 AND a = 2) must also preserve a
+    // throwing sibling instead of folding to FALSE / EmptyResult.
+    const Expression a_eq_1 = BinaryExpressionExp(
+        col_a, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+    const Expression a_eq_2 = BinaryExpressionExp(
+        col_a, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{2})));
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(div_gt, BinaryOperation::kAnd, a_eq_1),
+        BinaryOperation::kAnd, a_eq_2);
+    QueryData q{{"SimpGuardT"}, pred, {NamedExpression("a", col_a)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    const std::string text = dump.str();
+
+    EXPECT_EQ(text.find("EmptyResult"), std::string::npos) << text;
+    EXPECT_NE(text.find("10 / SimpGuardT.b"), std::string::npos) << text;
+    EXPECT_EQ(text.find("peek:"), std::string::npos) << text;
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    // Control: without a throwing/volatile sibling, a > 5 AND a < 3 folds to
+    // EmptyResult.
+    QueryData q{{"SimpGuardT"},
+                BinaryExpressionExp(a_gt_5, BinaryOperation::kAnd, a_lt_3),
+                {NamedExpression("a", col_a)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+
+    EXPECT_NE(dump.str().find("EmptyResult"), std::string::npos) << dump.str();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    // Reference `a` alongside RAND() so the volatile conjunct stays on the same
+    // relation's scan filter instead of separating into a 0-rel root selection.
+    const Expression rand_gt = BinaryExpressionExp(
+        BinaryExpressionExp(std::make_shared<FunctionCallExpression>(
+                                "RAND", std::vector<Expression>{}),
+                            BinaryOperation::kAdd, col_a),
+        BinaryOperation::kGreaterThan, ConstantValueExp(Value(0.0)));
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(rand_gt, BinaryOperation::kAnd, a_gt_5),
+        BinaryOperation::kAnd, a_lt_3);
+    QueryData q{{"SimpGuardT"}, pred, {NamedExpression("a", col_a)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+
+    EXPECT_EQ(dump.str().find("EmptyResult"), std::string::npos) << dump.str();
+    EXPECT_NE(dump.str().find("rand()"), std::string::npos) << dump.str();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    const Expression in_1 =
+        InExpressionExp(col_a, {ConstantValueExp(Value(int64_t{1}))});
+    const Expression div_b = BinaryExpressionExp(
+        ConstantValueExp(Value(int64_t{1})), BinaryOperation::kDivide, col_b);
+    const Expression not_in_throw = UnaryExpressionExp(
+        InExpressionExp(col_a, {div_b, ConstantValueExp(Value(int64_t{1}))}),
+        UnaryOperation::kNot);
+    QueryData q{{"SimpGuardT"},
+                BinaryExpressionExp(in_1, BinaryOperation::kAnd, not_in_throw),
+                {NamedExpression("a", col_a)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    Executor exec = plan->EmitExecutor(ctx);
+    Row row;
+    const bool has_row = exec->Next(&row, nullptr);
+
+    EXPECT_FALSE(has_row);
+    EXPECT_NE(exec->GetStatus(), Status::kSuccess) << plan->ToString();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    auto p0 = std::make_shared<ParameterSlot>(0, Value(int64_t{1}));
+    auto p1 = std::make_shared<ParameterSlot>(1, Value(int64_t{1}));
+    const Expression in_p0 = InExpressionExp(col_a, {p0});
+    const Expression not_in_p1 =
+        UnaryExpressionExp(InExpressionExp(col_a, {p1}), UnaryOperation::kNot);
+    QueryData q{{"SimpGuardT"},
+                BinaryExpressionExp(in_p0, BinaryOperation::kAnd, not_in_p1),
+                {NamedExpression("a", col_a)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    p1->Bind(Value(int64_t{2}));
+    Executor exec = plan->EmitExecutor(ctx);
+    Row row;
+    const bool has_row = exec->Next(&row, nullptr);
+
+    EXPECT_TRUE(plan->ContainsParameterSlots()) << plan->ToString();
+    EXPECT_TRUE(has_row) << plan->ToString();
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
+TEST_F(OptimizerTest, RewritePrefixLikeSkipsParameterSlotAndAsciiDel) {
+  TransactionContext writer = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tbl,
+      rs_->CreateTable(
+          writer, Schema("LikeGuardT", {Column("s", ValueType::kVarChar)})));
+  ASSERT_TRUE(tbl.Insert(writer.txn_, Row({Value(std::string("a\x7f"
+                                                             "z"))}))
+                  .HasValue());
+  ASSERT_TRUE(
+      tbl.Insert(writer.txn_, Row({Value(std::string("xyz"))})).HasValue());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  const Expression col_s = ColumnValueExp(ColumnName("LikeGuardT", "s"));
+
+  {
+    auto pat = std::make_shared<ParameterSlot>(0, Value(std::string("ab%")));
+    QueryData q{{"LikeGuardT"},
+                BinaryExpressionExp(col_s, BinaryOperation::kLike, pat),
+                {NamedExpression("s", col_s)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    pat->Bind(Value(std::string("xy%")));
+    Executor exec = plan->EmitExecutor(ctx);
+    Row row;
+    const bool has_row = exec->Next(&row, nullptr);
+
+    EXPECT_TRUE(plan->ContainsParameterSlots()) << plan->ToString();
+    EXPECT_TRUE(has_row) << plan->ToString();
+    if (has_row) {
+      EXPECT_EQ(row[0].value.varchar_value, "xyz");
+    }
+    EXPECT_FALSE(exec->Next(&row, nullptr));
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    QueryData q{
+        {"LikeGuardT"},
+        BinaryExpressionExp(col_s, BinaryOperation::kLike,
+                            ConstantValueExp(Value(std::string("a\x7f%")))),
+        {NamedExpression("s", col_s)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    std::ostringstream dump_oss;
+    plan->Dump(dump_oss, 0);
+    const std::string dump = dump_oss.str();
+    Executor exec = plan->EmitExecutor(ctx);
+    Row row;
+    const bool has_row = exec->Next(&row, nullptr);
+
+    EXPECT_EQ(dump.find('\x80'), std::string::npos) << dump;
+    EXPECT_NE(dump.find("LIKE"), std::string::npos) << dump;
+    EXPECT_TRUE(has_row) << dump;
+    if (has_row) {
+      EXPECT_EQ(row[0].value.varchar_value, std::string("a\x7f"
+                                                        "z"));
+    }
+    EXPECT_FALSE(exec->Next(&row, nullptr));
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

@@ -451,10 +451,9 @@ FilterRangeMap ExtractFilterBounds(const Expr& pred, const Schema& sc,
       const auto& in = conj->AsInExpression();
       const int off = in.list_.empty() ? -1 : coff(in.child_);
       if (off < 0 ||
-          (rpreds != nullptr &&
-           !rg::all_of(
-               in.list_,
-               [&](const Expr& it) { return BoundConst(it) != nullptr; }))) {
+          !rg::all_of(
+              in.list_,
+              [&](const Expr& it) { return BoundConst(it) != nullptr; })) {
         continue;
       }
       const Column& col = sc.GetColumn(ToSz(off));
@@ -472,10 +471,22 @@ FilterRangeMap ExtractFilterBounds(const Expr& pred, const Schema& sc,
         }
         pts.push_back(*b);
       }
-      if (ok && !pts.empty()) {
-        auto& dst = (*pts_out)[ToSlot(off)];
-        dst.insert(dst.end(), std::make_move_iterator(pts.begin()),
-                   std::make_move_iterator(pts.end()));
+      if (ok) {
+        if (auto it = pts_out->find(ToSlot(off)); it != pts_out->end()) {
+          // Conjunctive `x IN (...) AND x IN (...)` intersects candidate sets;
+          // retain an empty vector so a later IN conjunct cannot widen it.
+          Vals inter;
+          for (Value& v : it->second) {
+            if (rg::any_of(pts, [&](const Value& p) {
+                  return CompareForOrderBy(v, p) == 0;
+                })) {
+              inter.push_back(std::move(v));
+            }
+          }
+          it->second = std::move(inter);
+        } else if (!pts.empty()) {
+          (*pts_out)[ToSlot(off)] = std::move(pts);
+        }
       }
       continue;
     }
