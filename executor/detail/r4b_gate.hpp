@@ -46,14 +46,6 @@ struct JitCompileSink {
     }
     RecordMs(kernel->CompileMilliseconds());
   }
-
-  void RecordIfFresh(
-      const std::optional<JitGroupAggKernel>& kernel) const noexcept {
-    if (!kernel.has_value() || kernel->WasCacheHit()) {
-      return;
-    }
-    RecordMs(kernel->CompileMilliseconds());
-  }
 };
 
 // Thread-safe single-promotion slot shared across pipeline workers (no mutex

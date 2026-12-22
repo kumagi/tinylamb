@@ -9357,6 +9357,383 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const size_t width = updates.size();
   const bool jit_enabled =
       width <= 32 && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  const AggStateLayout& compact_sl = compact_->state_layout;
+  auto apply_scalar_one_row =
+      [&](size_t idx, uint32_t weight,
+          std::span<const uint8_t> skip_aggs = {}) -> Status {
+    const bool has_skip = !skip_aggs.empty();
+    uint8_t* rec = compact_->GroupPtr(compact_gids_[idx]);
+    auto active = [&](size_t a, const CompactAggInputView& av, size_t r) {
+      return !(has_skip && skip_aggs[a]) && aggregates_[updates[a]] &&
+             !av.all_null && !(av.has_nulls && av.IsNull(r));
+    };
+    // Preflight every fallible transition before touching any mutable field.
+    for (size_t a = 0; a < width; ++a) {
+      const auto& av = compact_agg_views_[updates[a]];
+      const size_t r = av.RowAt(rows, idx);
+      if (!active(a, av, r)) continue;
+      const AggFieldLayout& f = compact_sl.fields[a];
+      if (av.is_partial_bytes) {
+        int64_t pc = 0;
+        std::memcpy(&pc, av.slices[r].View().data(), sizeof(pc));
+        if (AggStateLayout::LoadI64(rec, f.count_offset) > INT64_MAX - pc) {
+          return StatusError(SC::kIsInfinity, "aggregate count overflow");
+        }
+      } else if (f.has_count) {
+        RETURN_IF_FAIL(CheckAggregateCount(
+            AggStateLayout::LoadI64(rec, f.count_offset), weight));
+      }
+    }
+    for (size_t a = 0; a < width; ++a) {
+      const auto& av = compact_agg_views_[updates[a]];
+      const size_t r = av.RowAt(rows, idx);
+      if (!active(a, av, r)) continue;
+      const AggFieldLayout& f = compact_sl.fields[a];
+      switch (av.agg_type) {
+        case AT::kCount:
+          AggStateLayout::StoreI64(
+              rec, f.count_offset,
+              AggStateLayout::LoadI64(rec, f.count_offset) + weight);
+          break;
+        case AT::kSum:
+        case AT::kAvg:
+          if (av.is_partial_bytes) {
+            PartialSumAvgHeader hdr;
+            if (!TryDecodePartialSumAvgHeader(av.slices[r].View(), &hdr)) {
+              return Status::kCorrupt;
+            }
+            if (hdr.count == 0) {
+              break;
+            }
+            const uint8_t cur_k = compact_->GetKind(rec, f);
+            auto ensure_exact = [&]() -> StatusOr<ExactF64Sum*> {
+              if (cur_k == CompactState::kKindExact) {
+                return CompactState::LoadExact(rec, f);
+              }
+              ExactF64Sum* dst = nullptr;
+              try {
+                dst = &compact_->sums.emplace_back();
+              } catch (const std::bad_alloc&) {
+                return Status::kMemoryLimitExceeded;
+              }
+              try {
+                if (cur_k == CompactState::kKindInt64) {
+                  const auto prior = AggStateLayout::LoadInt128(rec, f);
+                  if (av.agg_type == AT::kAvg) {
+                    relational_detail::AddInt128ToExactSum(*dst, prior);
+                  } else {
+                    dst->Add(static_cast<double>(prior));
+                  }
+                } else if (cur_k == CompactState::kKindDouble) {
+                  dst->Add(CompactState::LoadDouble(rec, f));
+                }
+              } catch (const std::bad_alloc&) {
+                compact_->sums.pop_back();
+                return Status::kMemoryLimitExceeded;
+              }
+              CompactState::StoreExact(rec, f, dst);
+              compact_->SetKind(rec, f, CompactState::kKindExact);
+              return dst;
+            };
+            if (hdr.flags == 0U) {
+              if (cur_k == CompactState::kKindEmpty) {
+                AggStateLayout::StoreInt128(rec, f, hdr.int_total);
+                compact_->SetKind(rec, f, CompactState::kKindInt64);
+              } else if (cur_k == CompactState::kKindInt64) {
+                AggStateLayout::StoreInt128(
+                    rec, f, AggStateLayout::LoadInt128(rec, f) + hdr.int_total);
+              } else {
+                ASSIGN_OR_RETURN(ExactF64Sum*, dst, ensure_exact());
+                try {
+                  if (av.agg_type == AT::kAvg) {
+                    relational_detail::AddInt128ToExactSum(*dst, hdr.int_total);
+                  } else {
+                    dst->Add(static_cast<double>(hdr.int_total));
+                  }
+                } catch (const std::bad_alloc&) {
+                  return Status::kMemoryLimitExceeded;
+                }
+              }
+            } else {
+              std::string_view rem = hdr.tail;
+              ExactF64Sum tmp;
+              try {
+                if (!tmp.Read(&rem) || !rem.empty()) {
+                  return Status::kCorrupt;
+                }
+              } catch (const std::bad_alloc&) {
+                return Status::kMemoryLimitExceeded;
+              }
+              ASSIGN_OR_RETURN(ExactF64Sum*, dst, ensure_exact());
+              try {
+                dst->Merge(tmp);
+              } catch (const std::bad_alloc&) {
+                return Status::kMemoryLimitExceeded;
+              }
+            }
+            AggStateLayout::StoreI64(
+                rec, f.count_offset,
+                AggStateLayout::LoadI64(rec, f.count_offset) + hdr.count);
+            break;
+          }
+          if (av.i64 != nullptr) {
+            const uint8_t cur_k = compact_->GetKind(rec, f);
+            const platform::Int128 prior =
+                cur_k == CompactState::kKindEmpty
+                    ? platform::Int128{0}
+                    : AggStateLayout::LoadInt128(rec, f);
+            AggStateLayout::StoreInt128(
+                rec, f,
+                static_cast<platform::Int128>(av.i64[r]) * weight + prior);
+            compact_->SetKind(rec, f, CompactState::kKindInt64);
+            if (f.has_count) {
+              AggStateLayout::StoreI64(
+                  rec, f.count_offset,
+                  AggStateLayout::LoadI64(rec, f.count_offset) + weight);
+            }
+            break;
+          }
+          for (uint32_t k = 0; k < weight; ++k)
+            compact_->AddDoubleExactLazy(rec, f, av.DoubleAt(r));
+          break;
+        case AT::kMin:
+        case AT::kMax: {
+          const bool is_min = (av.agg_type == AT::kMin);
+          const uint8_t cur_k = compact_->GetKind(rec, f);
+          if (av.i64 != nullptr) {
+            const int64_t val = av.i64[r];
+            const uint8_t kind = CompactState::IntExtremeKind(av.col_type);
+            if (cur_k == CompactState::kKindEmpty) {
+              compact_->SetKind(rec, f, kind);
+              AggStateLayout::StoreI64(rec, f.value_offset, val);
+              if (f.has_count) {
+                AggStateLayout::StoreI64(rec, f.count_offset, weight);
+              }
+            } else {
+              const int64_t cur = AggStateLayout::LoadI64(rec, f.value_offset);
+              if (is_min ? (val < cur) : (val > cur)) {
+                AggStateLayout::StoreI64(rec, f.value_offset, val);
+              }
+              if (f.has_count) {
+                AggStateLayout::StoreI64(
+                    rec, f.count_offset,
+                    AggStateLayout::LoadI64(rec, f.count_offset) + weight);
+              }
+            }
+          } else {
+            const double val = av.DoubleAt(r);
+            if (std::isnan(val)) {
+              compact_->SetKind(rec, f, CompactState::kKindNan);
+            } else if (cur_k == CompactState::kKindEmpty) {
+              compact_->SetKind(rec, f, CompactState::kKindDouble);
+              CompactState::StoreDouble(rec, f, val);
+            } else if (cur_k == CompactState::kKindDouble) {
+              const double cur = CompactState::LoadDouble(rec, f);
+              if (is_min ? (val < cur) : (val > cur)) {
+                CompactState::StoreDouble(rec, f, val);
+              }
+            }
+            if (f.has_count) {
+              AggStateLayout::StoreI64(
+                  rec, f.count_offset,
+                  AggStateLayout::LoadI64(rec, f.count_offset) + weight);
+            }
+          }
+          break;
+        }
+        default:
+          return StatusError(SC::kInvalidArgument,
+                             "unsupported compact aggregate op");
+      }
+    }
+    return Status::kSuccess;
+  };
+  struct PreparedGroupedJit {
+    const JitInt64Kernels* kernel{nullptr};
+    bool use_sub_rec{false};
+    bool all_skipped{false};
+    size_t sub_width{0};
+    std::array<size_t, 32> sub_to_full{};
+    std::array<const int64_t*, 32> col_vals{};
+    std::array<const uint64_t*, 32> col_nulls{};
+  };
+  size_t grouped_jit_observed_end = 0;
+  auto prepare_grouped_jit =
+      [&](size_t range_end, std::span<const uint8_t> skip_aggs,
+          size_t max_sub_rec_bytes) -> PreparedGroupedJit {
+    PreparedGroupedJit prep;
+    const bool has_skip = !skip_aggs.empty();
+    if (!jit_enabled || (has_skip && ng != 0) || width == 0) {
+      return prep;
+    }
+    static_assert(CompactState::kKindDouble == 3U);
+    static_assert(CompactState::kKindExact == 5U);
+    std::array<JitGroupAggSpec, 32> specs{};
+    bool can_jit = true;
+    for (size_t a = 0; a < width; ++a) {
+      if (has_skip && skip_aggs[a]) {
+        continue;
+      }
+      if (aggregates_[updates[a]] == nullptr) {
+        if (has_skip) continue;
+        can_jit = false;
+        break;
+      }
+      const CompactAggInputView& av = compact_agg_views_[updates[a]];
+      const AggFieldLayout& f = compact_sl.fields[a];
+      if (has_skip &&
+          (f.has_exact_bit ||
+           (f.has_tag && compact_->GetKind(compact_->GroupPtr(0), f) ==
+                             CompactState::kKindExact))) {
+        can_jit = false;
+        break;
+      }
+      const size_t si = prep.sub_width;
+      if (av.is_count_star) {
+        specs[si] = {.kind = JitStageAggKind::kCountStar, .needs_count = true};
+        prep.sub_to_full[prep.sub_width++] = a;
+        continue;
+      }
+      if (av.all_null) {
+        if (has_skip) continue;
+        can_jit = false;
+        break;
+      }
+      if (av.has_nulls) {
+        const auto& bits = av.nulls;
+        if (bits.size() < (av.size + 63) / 64) {
+          can_jit = false;
+          break;
+        }
+        prep.col_nulls[si] = bits.data();
+      }
+      if (av.agg_type == AT::kCount) {
+        specs[si] = {.kind = JitStageAggKind::kCountExpr,
+                     .nullable = av.has_nulls,
+                     .needs_count = true};
+        prep.col_vals[si] = nullptr;
+      } else if (av.agg_type == AT::kSum || av.agg_type == AT::kAvg) {
+        if (av.i64 != nullptr) {
+          specs[si] = {.kind = JitStageAggKind::kSumInt64,
+                       .meta_kind_byte = CompactState::kKindInt64,
+                       .nullable = av.has_nulls,
+                       .needs_count = f.has_count,
+                       .polymorphic = f.has_tag};
+          prep.col_vals[si] = av.i64;
+        } else if (av.f64 != nullptr && !has_skip) {
+          specs[si] = {.kind = JitStageAggKind::kSumDouble,
+                       .meta_kind_byte = CompactState::kKindDouble,
+                       .nullable = av.has_nulls,
+                       .lazy_exact_f64 = true,
+                       .needs_count = f.has_count,
+                       .polymorphic = f.has_tag};
+          prep.col_vals[si] = reinterpret_cast<const int64_t*>(av.f64);
+        } else {
+          can_jit = false;
+          break;
+        }
+      } else if (av.agg_type == AT::kMin || av.agg_type == AT::kMax) {
+        const bool is_min = (av.agg_type == AT::kMin);
+        if (av.i64 != nullptr) {
+          specs[si] = {
+              .kind = is_min ? JitStageAggKind::kMinInt64
+                             : JitStageAggKind::kMaxInt64,
+              .meta_kind_byte = CompactState::IntExtremeKind(av.col_type),
+              .nullable = av.has_nulls,
+              .needs_count = f.has_count,
+              .polymorphic = f.has_tag};
+          prep.col_vals[si] = av.i64;
+        } else if (av.f64 != nullptr) {
+          specs[si] = {.kind = is_min ? JitStageAggKind::kMinDouble
+                                      : JitStageAggKind::kMaxDouble,
+                       .meta_kind_byte = CompactState::kKindDouble,
+                       .nullable = av.has_nulls,
+                       .needs_count = f.has_count,
+                       .polymorphic = f.has_tag};
+          prep.col_vals[si] = reinterpret_cast<const int64_t*>(av.f64);
+        } else {
+          can_jit = false;
+          break;
+        }
+      } else {
+        can_jit = false;
+        break;
+      }
+      specs[si].logical = !av.is_physical_col;
+      prep.sub_to_full[prep.sub_width++] = a;
+    }
+    if (can_jit && has_skip && prep.sub_width == 0) {
+      prep.all_skipped = true;
+      return prep;
+    }
+    if (!can_jit || prep.sub_width == 0) {
+      return prep;
+    }
+    const auto shape =
+        std::span<const JitGroupAggSpec>(specs.data(), prep.sub_width);
+    auto layout_compatible = [&](const AggStateLayout& ksl) {
+      if (!has_skip) return ksl == compact_sl;
+      if (ksl.record_bytes > max_sub_rec_bytes ||
+          ksl.fields.size() != prep.sub_width) {
+        return false;
+      }
+      for (size_t si = 0; si < prep.sub_width; ++si) {
+        const AggFieldLayout& sf = compact_sl.fields[prep.sub_to_full[si]];
+        const AggFieldLayout& df = ksl.fields[si];
+        if (sf.has_count != df.has_count || sf.has_value != df.has_value ||
+            sf.has_high != df.has_high || sf.has_tag != df.has_tag ||
+            sf.needs_non_empty_bit != df.needs_non_empty_bit ||
+            sf.has_nan_bit != df.has_nan_bit || df.has_exact_bit) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!std::ranges::equal(group_agg_jit_specs_, shape)) {
+      group_agg_jit_specs_.assign(shape.begin(), shape.end());
+      group_agg_jit_.reset();
+      group_agg_jit_lookup_done_ = false;
+      // Check the planned layout before invoking LLVM so an incompatible
+      // shape never yields a compiled-but-never-executed kernel.
+      group_agg_jit_attempted_ =
+          !layout_compatible(AggStateLayout::Build(shape));
+    }
+    const size_t observe_rows = range_end > grouped_jit_observed_end
+                                    ? (range_end - grouped_jit_observed_end)
+                                    : 0;
+    if (batch_threshold_ != SIZE_MAX && range_end > 0) {
+      if (!group_agg_jit_rows_) {
+        group_agg_jit_rows_ = std::make_shared<std::atomic<size_t>>(0);
+      }
+      bool reached = false;
+      if (observe_rows > 0) {
+        grouped_jit_observed_end = range_end;
+        reached = R4bGate::ObserveRows(*group_agg_jit_rows_, observe_rows,
+                                       batch_threshold_);
+      } else {
+        reached = group_agg_jit_rows_->load(std::memory_order_relaxed) >=
+                  batch_threshold_;
+      }
+      if (!group_agg_jit_attempted_) {
+        if (reached) {
+          group_agg_jit_attempted_ = true;
+          group_agg_jit_ = JitInt64Kernels::CompileGroupedAggStage(shape);
+          if (ctx) ctx->JitSink().RecordIfFresh(group_agg_jit_);
+        } else if (!group_agg_jit_lookup_done_) {
+          group_agg_jit_lookup_done_ = true;
+          if (auto cached = JitInt64Kernels::LookupGroupedAggStage(shape)) {
+            group_agg_jit_ = std::move(cached);
+            group_agg_jit_attempted_ = true;
+          }
+        }
+      }
+    }
+    if (group_agg_jit_ && layout_compatible(group_agg_jit_->AggLayout())) {
+      prep.kernel = &*group_agg_jit_;
+      prep.use_sub_rec = has_skip;
+    }
+    return prep;
+  };
   auto apply_aggregates =
       [&](size_t range_begin, size_t range_end,
           std::span<const uint8_t> skip_aggs = {}) -> Status {
@@ -9365,204 +9742,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     const bool has_skip = !skip_aggs.empty();
     const uint32_t* gids = compact_gids_.data();
-    const AggStateLayout& sl = compact_->state_layout;
-    auto apply_scalar_one_row = [&](size_t idx, uint32_t weight) -> Status {
-      uint8_t* rec = compact_->GroupPtr(gids[idx]);
-      auto active = [&](size_t a, const CompactAggInputView& av, size_t r) {
-        return !(has_skip && skip_aggs[a]) && aggregates_[updates[a]] &&
-               !av.all_null && !(av.has_nulls && av.IsNull(r));
-      };
-      // Preflight every fallible transition before touching any mutable field.
-      for (size_t a = 0; a < width; ++a) {
-        const auto& av = compact_agg_views_[updates[a]];
-        const size_t r = av.RowAt(rows, idx);
-        if (!active(a, av, r)) continue;
-        const AggFieldLayout& f = sl.fields[a];
-        if (av.is_partial_bytes) {
-          int64_t pc = 0;
-          std::memcpy(&pc, av.slices[r].View().data(), sizeof(pc));
-          if (AggStateLayout::LoadI64(rec, f.count_offset) > INT64_MAX - pc) {
-            return StatusError(SC::kIsInfinity, "aggregate count overflow");
-          }
-        } else if (f.has_count) {
-          RETURN_IF_FAIL(CheckAggregateCount(
-              AggStateLayout::LoadI64(rec, f.count_offset), weight));
-        }
-      }
-      for (size_t a = 0; a < width; ++a) {
-        const auto& av = compact_agg_views_[updates[a]];
-        const size_t r = av.RowAt(rows, idx);
-        if (!active(a, av, r)) continue;
-        const AggFieldLayout& f = sl.fields[a];
-        switch (av.agg_type) {
-          case AT::kCount:
-            AggStateLayout::StoreI64(
-                rec, f.count_offset,
-                AggStateLayout::LoadI64(rec, f.count_offset) + weight);
-            break;
-          case AT::kSum:
-          case AT::kAvg:
-            if (av.is_partial_bytes) {
-              PartialSumAvgHeader hdr;
-              if (!TryDecodePartialSumAvgHeader(av.slices[r].View(), &hdr)) {
-                return Status::kCorrupt;
-              }
-              if (hdr.count == 0) {
-                break;
-              }
-              const uint8_t cur_k = compact_->GetKind(rec, f);
-              auto ensure_exact = [&]() -> StatusOr<ExactF64Sum*> {
-                if (cur_k == CompactState::kKindExact) {
-                  return CompactState::LoadExact(rec, f);
-                }
-                ExactF64Sum* dst = nullptr;
-                try {
-                  dst = &compact_->sums.emplace_back();
-                } catch (const std::bad_alloc&) {
-                  return Status::kMemoryLimitExceeded;
-                }
-                try {
-                  if (cur_k == CompactState::kKindInt64) {
-                    const auto prior = AggStateLayout::LoadInt128(rec, f);
-                    if (av.agg_type == AT::kAvg) {
-                      relational_detail::AddInt128ToExactSum(*dst, prior);
-                    } else {
-                      dst->Add(static_cast<double>(prior));
-                    }
-                  } else if (cur_k == CompactState::kKindDouble) {
-                    dst->Add(CompactState::LoadDouble(rec, f));
-                  }
-                } catch (const std::bad_alloc&) {
-                  compact_->sums.pop_back();
-                  return Status::kMemoryLimitExceeded;
-                }
-                CompactState::StoreExact(rec, f, dst);
-                compact_->SetKind(rec, f, CompactState::kKindExact);
-                return dst;
-              };
-              if (hdr.flags == 0U) {
-                if (cur_k == CompactState::kKindEmpty) {
-                  AggStateLayout::StoreInt128(rec, f, hdr.int_total);
-                  compact_->SetKind(rec, f, CompactState::kKindInt64);
-                } else if (cur_k == CompactState::kKindInt64) {
-                  AggStateLayout::StoreInt128(
-                      rec, f,
-                      AggStateLayout::LoadInt128(rec, f) + hdr.int_total);
-                } else {
-                  ASSIGN_OR_RETURN(ExactF64Sum*, dst, ensure_exact());
-                  try {
-                    if (av.agg_type == AT::kAvg) {
-                      relational_detail::AddInt128ToExactSum(*dst,
-                                                             hdr.int_total);
-                    } else {
-                      dst->Add(static_cast<double>(hdr.int_total));
-                    }
-                  } catch (const std::bad_alloc&) {
-                    return Status::kMemoryLimitExceeded;
-                  }
-                }
-              } else {
-                std::string_view rem = hdr.tail;
-                ExactF64Sum tmp;
-                try {
-                  if (!tmp.Read(&rem) || !rem.empty()) {
-                    return Status::kCorrupt;
-                  }
-                } catch (const std::bad_alloc&) {
-                  return Status::kMemoryLimitExceeded;
-                }
-                ASSIGN_OR_RETURN(ExactF64Sum*, dst, ensure_exact());
-                try {
-                  dst->Merge(tmp);
-                } catch (const std::bad_alloc&) {
-                  return Status::kMemoryLimitExceeded;
-                }
-              }
-              AggStateLayout::StoreI64(
-                  rec, f.count_offset,
-                  AggStateLayout::LoadI64(rec, f.count_offset) + hdr.count);
-              break;
-            }
-            if (av.i64 != nullptr) {
-              const uint8_t cur_k = compact_->GetKind(rec, f);
-              const platform::Int128 prior =
-                  cur_k == CompactState::kKindEmpty
-                      ? platform::Int128{0}
-                      : AggStateLayout::LoadInt128(rec, f);
-              AggStateLayout::StoreInt128(
-                  rec, f,
-                  static_cast<platform::Int128>(av.i64[r]) * weight + prior);
-              compact_->SetKind(rec, f, CompactState::kKindInt64);
-              if (f.has_count) {
-                AggStateLayout::StoreI64(
-                    rec, f.count_offset,
-                    AggStateLayout::LoadI64(rec, f.count_offset) + weight);
-              }
-              break;
-            }
-            for (uint32_t k = 0; k < weight; ++k)
-              compact_->AddDoubleExactLazy(rec, f, av.DoubleAt(r));
-            break;
-          case AT::kMin:
-          case AT::kMax: {
-            const bool is_min = (av.agg_type == AT::kMin);
-            const uint8_t cur_k = compact_->GetKind(rec, f);
-            if (av.i64 != nullptr) {
-              const int64_t val = av.i64[r];
-              const uint8_t kind = CompactState::IntExtremeKind(av.col_type);
-              if (cur_k == CompactState::kKindEmpty) {
-                compact_->SetKind(rec, f, kind);
-                AggStateLayout::StoreI64(rec, f.value_offset, val);
-                if (f.has_count) {
-                  AggStateLayout::StoreI64(rec, f.count_offset, weight);
-                }
-              } else {
-                const int64_t cur =
-                    AggStateLayout::LoadI64(rec, f.value_offset);
-                if (is_min ? (val < cur) : (val > cur)) {
-                  AggStateLayout::StoreI64(rec, f.value_offset, val);
-                }
-                if (f.has_count) {
-                  AggStateLayout::StoreI64(
-                      rec, f.count_offset,
-                      AggStateLayout::LoadI64(rec, f.count_offset) + weight);
-                }
-              }
-            } else {
-              const double val = av.DoubleAt(r);
-              if (std::isnan(val)) {
-                compact_->SetKind(rec, f, CompactState::kKindNan);
-              } else if (cur_k == CompactState::kKindEmpty) {
-                compact_->SetKind(rec, f, CompactState::kKindDouble);
-                CompactState::StoreDouble(rec, f, val);
-              } else if (cur_k == CompactState::kKindDouble) {
-                const double cur = CompactState::LoadDouble(rec, f);
-                if (is_min ? (val < cur) : (val > cur)) {
-                  CompactState::StoreDouble(rec, f, val);
-                }
-              }
-              if (f.has_count) {
-                AggStateLayout::StoreI64(
-                    rec, f.count_offset,
-                    AggStateLayout::LoadI64(rec, f.count_offset) + weight);
-              }
-            }
-            break;
-          }
-          default:
-            return StatusError(SC::kInvalidArgument,
-                               "unsupported compact aggregate op");
-        }
-      }
-      return Status::kSuccess;
-    };
-    const JitGroupAggKernel* kernel = nullptr;
-    bool use_sub_rec = false;
-    size_t sub_width = 0;
-    std::array<size_t, 32> sub_to_full{};
+    const AggStateLayout& sl = compact_sl;
     std::array<uint64_t, 128> sub_rec_words;
-    std::array<const int64_t*, 32> col_vals{};
-    std::array<const uint64_t*, 32> col_nulls{};
     auto copy_agg_field = [](const uint8_t* src, const AggStateLayout& src_sl,
                              const AggFieldLayout& sf, uint8_t* dst,
                              const AggStateLayout& dst_sl,
@@ -9600,165 +9781,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
       }
     };
-    if (jit_enabled && (!has_skip || ng == 0)) {
-      static_assert(CompactState::kKindDouble == 3U);
-      static_assert(CompactState::kKindExact == 5U);
-      std::array<JitGroupAggSpec, 32> specs{};
-
-      bool can_jit = true;
-      for (size_t a = 0; a < width; ++a) {
-        if (has_skip && skip_aggs[a]) {
-          continue;
-        }
-        if (aggregates_[updates[a]] == nullptr) {
-          if (has_skip) continue;
-          can_jit = false;
-          break;
-        }
-        const CompactAggInputView& av = compact_agg_views_[updates[a]];
-        const AggFieldLayout& f = sl.fields[a];
-        if (has_skip &&
-            (f.has_exact_bit ||
-             (f.has_tag && compact_->GetKind(compact_->GroupPtr(0), f) ==
-                               CompactState::kKindExact))) {
-          can_jit = false;
-          break;
-        }
-        const size_t si = sub_width;
-        if (av.is_count_star) {
-          specs[si] = {.kind = JitStageAggKind::kCountStar,
-                       .needs_count = true};
-          sub_to_full[sub_width++] = a;
-          continue;
-        }
-        if (av.all_null) {
-          if (has_skip) continue;
-          can_jit = false;
-          break;
-        }
-        if (av.has_nulls) {
-          const auto& bits = av.nulls;
-          if (bits.size() < (av.size + 63) / 64) {
-            can_jit = false;
-            break;
-          }
-          col_nulls[si] = bits.data();
-        }
-        if (av.agg_type == AT::kCount) {
-          specs[si] = {.kind = JitStageAggKind::kCountExpr,
-                       .nullable = av.has_nulls,
-                       .needs_count = true};
-          col_vals[si] = nullptr;
-        } else if (av.agg_type == AT::kSum || av.agg_type == AT::kAvg) {
-          if (av.i64 != nullptr) {
-            specs[si] = {.kind = JitStageAggKind::kSumInt64,
-                         .meta_kind_byte = CompactState::kKindInt64,
-                         .nullable = av.has_nulls,
-                         .needs_count = f.has_count,
-                         .polymorphic = f.has_tag};
-            col_vals[si] = av.i64;
-          } else if (av.f64 != nullptr && !has_skip) {
-            specs[si] = {.kind = JitStageAggKind::kSumDouble,
-                         .meta_kind_byte = CompactState::kKindDouble,
-                         .nullable = av.has_nulls,
-                         .lazy_exact_f64 = true,
-                         .needs_count = f.has_count,
-                         .polymorphic = f.has_tag};
-            col_vals[si] = reinterpret_cast<const int64_t*>(av.f64);
-          } else {
-            can_jit = false;
-            break;
-          }
-        } else if (av.agg_type == AT::kMin || av.agg_type == AT::kMax) {
-          const bool is_min = (av.agg_type == AT::kMin);
-          if (av.i64 != nullptr) {
-            specs[si] = {
-                .kind = is_min ? JitStageAggKind::kMinInt64
-                               : JitStageAggKind::kMaxInt64,
-                .meta_kind_byte = CompactState::IntExtremeKind(av.col_type),
-                .nullable = av.has_nulls,
-                .needs_count = f.has_count,
-                .polymorphic = f.has_tag};
-            col_vals[si] = av.i64;
-          } else if (av.f64 != nullptr) {
-            specs[si] = {.kind = is_min ? JitStageAggKind::kMinDouble
-                                        : JitStageAggKind::kMaxDouble,
-                         .meta_kind_byte = CompactState::kKindDouble,
-                         .nullable = av.has_nulls,
-                         .needs_count = f.has_count,
-                         .polymorphic = f.has_tag};
-            col_vals[si] = reinterpret_cast<const int64_t*>(av.f64);
-          } else {
-            can_jit = false;
-            break;
-          }
-        } else {
-          can_jit = false;
-          break;
-        }
-        specs[si].logical = !av.is_physical_col;
-        sub_to_full[sub_width++] = a;
-      }
-      if (can_jit && has_skip && sub_width == 0) {
-        return Status::kSuccess;
-      }
-      if (can_jit && sub_width > 0) {
-        const auto shape =
-            std::span<const JitGroupAggSpec>(specs.data(), sub_width);
-        auto layout_compatible = [&](const AggStateLayout& ksl) {
-          if (!has_skip) return ksl == sl;
-          if (ksl.record_bytes > sizeof(sub_rec_words) ||
-              ksl.fields.size() != sub_width) {
-            return false;
-          }
-          for (size_t si = 0; si < sub_width; ++si) {
-            const AggFieldLayout& sf = sl.fields[sub_to_full[si]];
-            const AggFieldLayout& df = ksl.fields[si];
-            if (sf.has_count != df.has_count || sf.has_value != df.has_value ||
-                sf.has_high != df.has_high || sf.has_tag != df.has_tag ||
-                sf.needs_non_empty_bit != df.needs_non_empty_bit ||
-                sf.has_nan_bit != df.has_nan_bit || df.has_exact_bit) {
-              return false;
-            }
-          }
-          return true;
-        };
-        if (!std::ranges::equal(group_agg_jit_specs_, shape)) {
-          group_agg_jit_specs_.assign(shape.begin(), shape.end());
-          group_agg_jit_.reset();
-          group_agg_jit_lookup_done_ = false;
-          // Check the planned layout before invoking LLVM so an incompatible
-          // shape never yields a compiled-but-never-executed kernel.
-          group_agg_jit_attempted_ =
-              !layout_compatible(AggStateLayout::Build(shape));
-        }
-        const size_t range_rows = range_end - range_begin;
-        if (batch_threshold_ != SIZE_MAX && range_rows > 0) {
-          if (!group_agg_jit_rows_) {
-            group_agg_jit_rows_ = std::make_shared<std::atomic<size_t>>(0);
-          }
-          const bool reached = R4bGate::ObserveRows(
-              *group_agg_jit_rows_, range_rows, batch_threshold_);
-          if (!group_agg_jit_attempted_) {
-            if (reached) {
-              group_agg_jit_attempted_ = true;
-              group_agg_jit_ = JitGroupAggKernel::Compile(shape);
-              if (ctx) ctx->JitSink().RecordIfFresh(group_agg_jit_);
-            } else if (!group_agg_jit_lookup_done_) {
-              group_agg_jit_lookup_done_ = true;
-              if (auto cached = JitGroupAggKernel::Lookup(shape)) {
-                group_agg_jit_ = std::move(cached);
-                group_agg_jit_attempted_ = true;
-              }
-            }
-          }
-        }
-        if (group_agg_jit_ && layout_compatible(group_agg_jit_->Layout())) {
-          kernel = &*group_agg_jit_;
-          use_sub_rec = has_skip;
-        }
-      }
+    const PreparedGroupedJit prep =
+        prepare_grouped_jit(range_end, skip_aggs, sizeof(sub_rec_words));
+    if (prep.all_skipped) {
+      return Status::kSuccess;
     }
+    const JitInt64Kernels* kernel = prep.kernel;
+    const bool use_sub_rec = prep.use_sub_rec;
     // Group IDs and evaluated operands form the complete transition
     // input. Compare only adjacent rows, retaining all SQL error order.
     // Exact floating sums are never multiplied or reassociated.
@@ -9809,37 +9838,44 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if (kernel) {
           uint8_t* state_ptr = compact_->GroupPtr(0);
           if (use_sub_rec) {
-            const AggStateLayout& ksl = kernel->Layout();
+            const AggStateLayout& ksl = kernel->AggLayout();
             const size_t nwords = (ksl.record_bytes + 7U) / 8U;
             std::fill_n(sub_rec_words.data(), nwords, uint64_t{0});
             auto* sub_ptr = reinterpret_cast<uint8_t*>(sub_rec_words.data());
-            for (size_t si = 0; si < sub_width; ++si) {
-              copy_agg_field(state_ptr, sl, sl.fields[sub_to_full[si]], sub_ptr,
-                             ksl, ksl.fields[si]);
+            for (size_t si = 0; si < prep.sub_width; ++si) {
+              copy_agg_field(state_ptr, sl, sl.fields[prep.sub_to_full[si]],
+                             sub_ptr, ksl, ksl.fields[si]);
             }
             state_ptr = sub_ptr;
           }
-          const size_t rec_bytes = kernel->Layout().record_bytes;
+          const size_t rec_bytes = kernel->AggLayout().record_bytes;
           const size_t state_bytes = (ng == 0 || use_sub_rec || rec_bytes == 0)
                                          ? size_t{0}
                                      : (compact_->Size() > SIZE_MAX / rec_bytes)
                                          ? SIZE_MAX
                                          : compact_->Size() * rec_bytes;
-          const size_t done = kernel->Execute(
-              ng == 0 ? nullptr : gids + range_begin, batch.end - range_begin,
-              col_vals.data(), col_nulls.data(), state_ptr, rows.indices,
-              range_begin, weights,
+          JitInt64Kernels::GroupedAggStageArgs args{};
+          args.gids = ng == 0 ? nullptr : gids + range_begin;
+          args.col_vals = prep.col_vals.data();
+          args.col_nulls = prep.col_nulls.data();
+          args.state_buf = state_ptr;
+          args.mapping = rows.indices;
+          args.offset = range_begin;
+          args.multiplicities = weights;
+          args.encoding =
               multiplicities.empty()
-                  ? JitGroupAggKernel::Encoding::kExpanded
-                  : JitGroupAggKernel::Encoding::kRepresentatives,
-              state_bytes);
+                  ? JitInt64Kernels::GroupedAggEncoding::kExpanded
+                  : JitInt64Kernels::GroupedAggEncoding::kRepresentatives;
+          args.state_bytes = state_bytes;
+          args.count = batch.end - range_begin;
+          const size_t done = kernel->RunGroupedAggStage(args);
           if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
           if (use_sub_rec && done > 0) {
-            const AggStateLayout& ksl = kernel->Layout();
+            const AggStateLayout& ksl = kernel->AggLayout();
             uint8_t* rec0 = compact_->GroupPtr(0);
-            for (size_t si = 0; si < sub_width; ++si) {
+            for (size_t si = 0; si < prep.sub_width; ++si) {
               copy_agg_field(state_ptr, ksl, ksl.fields[si], rec0, sl,
-                             sl.fields[sub_to_full[si]]);
+                             sl.fields[prep.sub_to_full[si]]);
             }
           }
           ++group_agg_jit_batches_;
@@ -9850,7 +9886,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             multiplicities.empty()
                 ? (saved ? batch.weights[range_begin - batch.begin] : 1)
                 : multiplicities[range_begin];
-        RETURN_IF_FAIL(apply_scalar_one_row(range_begin, weight));
+        RETURN_IF_FAIL(apply_scalar_one_row(range_begin, weight, skip_aggs));
         range_begin += multiplicities.empty() ? weight : 1;
       }
     }
@@ -9881,7 +9917,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       if (all_counts_fit) {
         // For single-aggregate dense SUM/AVG(DOUBLE) with JIT available,
         // stage into a stack-local ExactF64Sum exposed as kKindExact on rec0
-        // so JitGroupAggKernel enters its LLVM K5b SIMD loop directly while
+        // so GroupedAggStage enters its LLVM K5b SIMD loop directly while
         // keeping prior state untouched on mid-tile Wide OOM or all-NULL input.
         if (width == 1 && jit_enabled && JitInt64Kernels::Available() &&
             aggregates_[updates[0]] != nullptr) {
@@ -10311,6 +10347,276 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   while (tile_start < active_rows) {
     tile_probed = active_rows - tile_start;
     tile_misses = 0;
+    // 1-pass K2 DenseArray + L11 miss_rows on unified GroupedAggStage:
+    // probe `dense_gids` and update all hit aggregates in a single LLVM pass,
+    // stashing only unseen/out-of-domain keys into a stack miss buffer.
+    auto prefer_run_folding = [&]() -> bool {
+      if (active_rows - tile_start <= 1 ||
+          (weight_operand_ ? weight_operand_->use : compact_->layout.use) ==
+              HighMultiplicity::Use::kOrdered) {
+        return false;
+      }
+      const bool repeatable = std::ranges::none_of(updates, [&](size_t a) {
+        const auto& v = compact_agg_views_[a];
+        return v.is_partial_bytes || v.agg_type == AT::kAvg ||
+               (v.agg_type == AT::kSum && v.f64);
+      });
+      if (!repeatable) return false;
+      const size_t pairs = active_rows - tile_start - 1;
+      const size_t probes = std::min(pairs, PipelineStateBatch::kSamplePairs);
+      size_t step = pairs / probes;
+      if (step > 1 && (step & 1U) == 0) --step;
+      const size_t needed = (probes + 1) / 2;
+      size_t hits = 0;
+      for (size_t p = 0; p < probes; ++p) {
+        const size_t i = tile_start + p * step;
+        const size_t r0 = rows[i];
+        const size_t r1 = rows[i + 1];
+        const bool n0 = key_has_nulls[0] && key_is_null(0, r0);
+        const bool n1 = key_has_nulls[0] && key_is_null(0, r1);
+        bool eq = (n0 == n1) && (n0 || key_ptrs[0][r0] == key_ptrs[0][r1]);
+        if (eq && r0 != r1) {
+          for (const size_t a : updates) {
+            const auto& v = compact_agg_views_[a];
+            if (v.is_count_star || v.all_null) continue;
+            const size_t l = v.RowAt(rows, i);
+            const size_t r = v.RowAt(rows, i + 1);
+            if (v.has_nulls) {
+              if (v.IsNull(l) != v.IsNull(r)) {
+                eq = false;
+                break;
+              }
+              if (v.IsNull(l)) continue;
+            }
+            if (v.agg_type == AT::kCount) continue;
+            if (v.i64 && v.i64[l] != v.i64[r]) {
+              eq = false;
+              break;
+            }
+            if (v.f64 && std::bit_cast<uint64_t>(v.DoubleAt(l)) !=
+                             std::bit_cast<uint64_t>(v.DoubleAt(r))) {
+              eq = false;
+              break;
+            }
+          }
+        }
+        if (eq) {
+          if (++hits >= needed) return true;
+        } else if (hits + (probes - 1 - p) < needed) {
+          return false;
+        }
+      }
+      return hits >= needed;
+    };
+    const bool can_dense_one_pass =
+        agg_batch_start == tile_start && ng == 1 && compact_->dense_active &&
+        !use_varchar_keys && !group_limit_stop && multiplicities.empty() &&
+        width > 0 && !key_all_null[0] && key_ptrs[0] != nullptr &&
+        key_dbl_ptrs[0] == nullptr &&
+        (!key_has_nulls[0] || key_null_bms[0].size() >= (phys_n + 63) / 64) &&
+        !prefer_run_folding();
+    if (can_dense_one_pass) {
+      auto insert_and_apply_one_row = [&](size_t idx) -> Status {
+        uint16_t null_mask = 0;
+        size_t extra_str_bytes = 0;
+        load_key(rows[idx], &null_mask, &extra_str_bytes);
+        uint32_t gid = CompactState::kEmptyBucket;
+        bool in_domain = false;
+        uint64_t khash = 0;
+        CompactState::Lookup loc{};
+        if (compact_->dense_active && ng == 1) {
+          gid = compact_->DenseFind(kvals[0], null_mask, &in_domain);
+        } else {
+          khash = CompactState::MixKey(kvals.data(), null_mask, ng);
+          loc = compact_->Locate(kvals.data(), null_mask, khash, nullptr);
+          gid = loc.gid;
+        }
+        bool grant_exhausted = false;
+        bool inserted_new_group = false;
+        if (gid == CompactState::kEmptyBucket) {
+          inserted_new_group = true;
+          auto flush_only = [&]() -> Status {
+            RETURN_IF_FAIL(EnsurePartitioner(ctx));
+            RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+            has_last_i64_key = false;
+            has_last_pair_key = false;
+            restore_latched_types();
+            return Status::kSuccess;
+          };
+          size_t initial_delta = 0;
+          size_t excess_release = 0;
+          if (compact_->dense_active && ng == 1) {
+            if (in_domain) {
+              initial_delta = group_cost;
+            } else {
+              const size_t hash_bytes = CompactState::HashCapacityForGroups(
+                                            compact_->num_groups + 1) *
+                                        CompactState::kBucketEntryBytes;
+              const size_t dense_bytes =
+                  compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
+              const size_t gross_add =
+                  SaturatingAddBytes(group_cost, hash_bytes);
+              initial_delta =
+                  gross_add > dense_bytes ? (gross_add - dense_bytes) : 0;
+              excess_release =
+                  dense_bytes > gross_add ? (dense_bytes - gross_add) : 0;
+            }
+          } else {
+            initial_delta = SaturatingAddBytes(
+                group_cost, compact_->NextRehashDeltaBytes());
+          }
+          auto release_if = [&](bool reserved, size_t bytes) {
+            if (reserved && bytes > 0 && grant_cache_.has_value()) {
+              grant_cache_->Release(bytes);
+            }
+          };
+          bool reserved = !grant_cache_.has_value() || initial_delta == 0 ||
+                          grant_cache_->Reserve(initial_delta);
+          size_t charged_delta = initial_delta;
+          bool flushed = false;
+          if ((!reserved ||
+               !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
+               would_exceed_with_delta(initial_delta)) &&
+              !compact_->Empty()) {
+            release_if(reserved, initial_delta);
+            RETURN_IF_FAIL(flush_only());
+            charged_delta = SaturatingAddBytes(
+                group_cost, compact_->NextRehashDeltaBytes());
+            reserved = !grant_cache_.has_value() ||
+                       grant_cache_->Reserve(charged_delta);
+            flushed = true;
+          }
+          grant_exhausted = !reserved;
+          RETURN_IF_FAIL(RunAllocSafeWithRollback(
+              [&]() -> Status {
+                if (flushed) {
+                  bool dummy = false;
+                  gid = compact_->FindOrInsert(kvals.data(), null_mask, &dummy);
+                } else if (compact_->dense_active && ng == 1) {
+                  if (in_domain) {
+                    gid = compact_->DenseInsertInDomain(kvals[0], null_mask);
+                  } else {
+                    compact_->DemoteDenseToHash(/*extra_reserve=*/1);
+                    bool dummy = false;
+                    gid =
+                        compact_->FindOrInsert(kvals.data(), null_mask, &dummy);
+                  }
+                } else {
+                  gid = compact_->InsertMissing(loc.bucket, kvals.data(),
+                                                null_mask, khash, nullptr);
+                }
+                return Status::kSuccess;
+              },
+              [&]() { release_if(reserved, charged_delta); }));
+          if (!flushed && excess_release > 0) {
+            ReleaseMemBytes(std::min(mem_bytes_, excess_release));
+            if (grant_cache_.has_value()) {
+              grant_cache_->Release(excess_release);
+            }
+          } else {
+            ChargeMemBytes(charged_delta);
+          }
+          if (!partition_.Partitioned()) {
+            ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+          }
+        }
+        compact_gids_[idx] = gid;
+        RETURN_IF_FAIL(apply_scalar_one_row(idx, 1));
+        if (inserted_new_group &&
+            (grant_exhausted || would_exceed_with_delta(0))) {
+          RETURN_IF_FAIL(EnsurePartitioner(ctx));
+          RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+          has_last_i64_key = false;
+          has_last_pair_key = false;
+          restore_latched_types();
+        }
+        return Status::kSuccess;
+      };
+      const PreparedGroupedJit prep = prepare_grouped_jit(active_rows, {}, 0);
+      if (prep.kernel != nullptr) {
+        size_t pos = tile_start;
+        if (compact_->num_groups == 0) {
+          uint16_t null_mask = 0;
+          size_t extra_str_bytes = 0;
+          load_key(rows[pos], &null_mask, &extra_str_bytes);
+          bool flushed_seed = false;
+          RETURN_IF_FAIL(insert_missing_key(pos, null_mask, extra_str_bytes,
+                                            &flushed_seed));
+          if (flushed_seed) {
+            pos = pos + 1;
+            tile_start = pos;
+            if (tile_start >= active_rows) {
+              break;
+            }
+          }
+        }
+        if (pos < active_rows && compact_->dense_active &&
+            compact_->num_groups > 0) {
+          // Use a stack-resident miss buffer so a mid-drain FlushCompactInto
+          // (which calls ReleaseCompactMissBuf) can never invalidate pending
+          // miss indices while draining `miss_rows[0..miss_count)`.
+          std::array<uint16_t, kDefaultVectorSize> stack_miss_buf;
+          constexpr uint32_t kMissCap =
+              static_cast<uint32_t>(kDefaultVectorSize);
+          while (pos < active_rows && compact_->dense_active &&
+                 compact_->num_groups > 0) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+            const size_t rec_bytes = prep.kernel->AggLayout().record_bytes;
+            const size_t state_bytes =
+                (rec_bytes == 0) ? size_t{0}
+                : (compact_->Size() > SIZE_MAX / rec_bytes)
+                    ? SIZE_MAX
+                    : compact_->Size() * rec_bytes;
+            uint32_t miss_count = 0;
+            JitInt64Kernels::GroupedAggStageArgs args{};
+            args.dense_keys = key_ptrs[0];
+            args.dense_key_nulls =
+                key_has_nulls[0] ? key_null_bms[0].data() : nullptr;
+            args.dense_gids = compact_->dense_gids.empty()
+                                  ? nullptr
+                                  : compact_->dense_gids.data();
+            args.dense_base = compact_->dense_base;
+            args.dense_span = compact_->dense_gids.size();
+            args.dense_null_gid = compact_->dense_null_gid;
+            args.miss_rows = stack_miss_buf.data();
+            args.miss_cap = kMissCap;
+            args.miss_count = &miss_count;
+            args.col_vals = prep.col_vals.data();
+            args.col_nulls = prep.col_nulls.data();
+            args.state_buf = compact_->GroupPtr(0);
+            args.mapping = rows.indices;
+            args.offset = pos;
+            args.state_bytes = state_bytes;
+            args.count = active_rows - pos;
+            const size_t done = prep.kernel->RunGroupedAggStage(args);
+            if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
+            ++group_agg_jit_batches_;
+            tile_misses += miss_count;
+            const size_t done_end = pos + done;
+            for (uint32_t m = 0; m < miss_count; ++m) {
+              if ((m & 4095U) == 0) {
+                RETURN_IF_FAIL(CheckOocCancel(ctx));
+              }
+              const size_t idx = pos + static_cast<size_t>(stack_miss_buf[m]);
+              RETURN_IF_FAIL(insert_and_apply_one_row(idx));
+            }
+            if (done_end < active_rows) {
+              RETURN_IF_FAIL(insert_and_apply_one_row(done_end));
+              pos = done_end + 1;
+            } else {
+              pos = done_end;
+            }
+          }
+          tile_start = pos;
+          agg_batch_start = pos;
+          has_last_i64_key = false;
+          if (tile_start >= active_rows) {
+            break;
+          }
+          continue;
+        }
+      }
+    }
     bool use_two_phase = false;
     if (group_limit_stop) {
       use_two_phase = false;
