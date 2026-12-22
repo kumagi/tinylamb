@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "expression/exact_sum.hpp"
+#include "expression/ir_editor.hpp"
+#include "expression/jit.hpp"
 #include "type/date.hpp"
 #include "type/value.hpp"
 
@@ -2282,6 +2284,399 @@ TEST(StageOptTest, CallBuiltinPropagatesStrictNullabilityFromOpTraits) {
   EXPECT_EQ(r_sa_null.facts[2].null_strength, FactStrength::kProven);
   EXPECT_EQ(r_sign.facts[1].null_state, NullState::kNotNull);
   EXPECT_EQ(r_sign.facts[1].null_strength, FactStrength::kProven);
+}
+
+TEST(StageOptTest, U4aSingleExplicitOutputAndNaryBuiltinsAndHeapFallback) {
+  LambScalar single_out(
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kAdd}},
+      {2}, {}, {}, {7});
+  LambScalar single_out_dead({{Kind::kInput, 0},
+                              {Kind::kImm, 0},
+                              {Kind::kImm, 1},
+                              {Kind::kBinary, 0, 1, Op::kAdd}},
+                             {3}, {}, {}, {7, 99});
+  LambScalar concat4({{Kind::kInput, 0, 0, {}, VT::kVarChar},
+                      {Kind::kInput, 1, 0, {}, VT::kVarChar},
+                      {Kind::kInput, 2, 0, {}, VT::kVarChar},
+                      {Kind::kInput, 3, 0, {}, VT::kVarChar},
+                      {Kind::kCallBuiltin,
+                       0,
+                       0,
+                       {},
+                       VT::kVarChar,
+                       {},
+                       ScalarFunctionId::kConcat,
+                       4}},
+                     {}, {}, {1, 2, 3});
+  LambScalar greatest4({{Kind::kInput, 0},
+                        {Kind::kInput, 1},
+                        {Kind::kInput, 2},
+                        {Kind::kInput, 3},
+                        {Kind::kCallBuiltin,
+                         0,
+                         0,
+                         {},
+                         VT::kInt64,
+                         {},
+                         ScalarFunctionId::kGreatest,
+                         4}},
+                       {}, {}, {1, 2, 3});
+  LambScalar least4({{Kind::kInput, 0},
+                     {Kind::kInput, 1},
+                     {Kind::kInput, 2},
+                     {Kind::kInput, 3},
+                     {Kind::kCallBuiltin,
+                      0,
+                      0,
+                      {},
+                      VT::kInt64,
+                      {},
+                      ScalarFunctionId::kLeast,
+                      4}},
+                    {}, {}, {1, 2, 3});
+  LambScalar big_dag;
+  big_dag.code.push_back(Inst{Kind::kInput, 0});
+  for (uint32_t i = 0; i < 300; ++i) {
+    big_dag.code.push_back(
+        Inst{Kind::kUnary, i, 0, {}, VT::kInt64, Unary::kBitwiseNot});
+  }
+  big_dag.SyncSlotCounts();
+  LambScalar many_derived;
+  many_derived.code.push_back(Inst{Kind::kInput, 0});
+  for (uint32_t s = 0; s < 40; ++s) {
+    many_derived.code.push_back(Inst::MakeDerived(
+        LambScalar::DerivedKind::kDivMagicI64, s, s, VT::kInt64));
+  }
+  many_derived.code.push_back(Inst{Kind::kFrameSlot, 0, 0});
+  many_derived.code.push_back(Inst{Kind::kBinary, 0, 41, Op::kModulo});
+  many_derived.SyncSlotCounts();
+  LambScalar dead_slice_lit(
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0, 2, {}, VT::kVarChar},
+       {Kind::kNull, 0, 0, {}, VT::kVarChar},
+       {Kind::kCoalesce, 1, 2, {}, VT::kVarChar},
+       {Kind::kUnary, 0, 0, {}, VT::kInt64, Unary::kBitwiseNot}},
+      {}, {}, {}, {0x6261});
+
+  const bool single_ok = single_out.Valid();
+  const bool single_dead_ok = single_out_dead.Valid();
+  const bool concat_ok = concat4.Valid();
+  const bool greatest_ok = greatest4.Valid();
+  const bool least_ok = least4.Valid();
+  const bool big_ok = big_dag.Valid();
+  const bool derived_ok = many_derived.Valid();
+  const bool dead_slice_ok = dead_slice_lit.Valid();
+
+  EXPECT_TRUE(single_ok);
+  EXPECT_FALSE(single_dead_ok);
+  EXPECT_TRUE(concat_ok);
+  EXPECT_TRUE(greatest_ok);
+  EXPECT_TRUE(least_ok);
+  EXPECT_FALSE(greatest4.IsInlineBuiltin(4));
+  EXPECT_FALSE(least4.IsInlineBuiltin(4));
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(concat4).has_value());
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(greatest4).has_value());
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(least4).has_value());
+  EXPECT_TRUE(big_ok);
+  EXPECT_TRUE(derived_ok);
+  EXPECT_FALSE(dead_slice_ok);
+}
+
+TEST(StageOptTest, U4aScalarEditorHashConsRauwCanonicalizeAndCycleReject) {
+  const size_t phys_cols[] = {5, 5, 9};
+  ScalarEditor ed(ScalarEditor::Options{.input_columns = phys_cols});
+  const uint32_t x0 = ed.AddInput(0, VT::kInt64);
+  const uint32_t x1 = ed.AddInput(1, VT::kInt64);
+  const uint32_t y = ed.AddInput(2, VT::kInt64);
+  const uint32_t pz = ed.AddImmFixed(VT::kDouble, std::bit_cast<int64_t>(+0.0));
+  const uint32_t nz = ed.AddImmFixed(VT::kDouble, std::bit_cast<int64_t>(-0.0));
+  const uint32_t s_a = ed.AddFrameSlot(0, 0, VT::kInt64);
+  const uint32_t s_b = ed.AddFrameSlot(1, 0, VT::kInt64);
+  (void)ed.AddDerived(LambScalar::DerivedKind::kDivMagicI64, 0, 2, VT::kInt64);
+  const uint32_t s_pin = ed.AddFrameSlot(2, 0, VT::kInt64);
+  const uint32_t mod_args[] = {x0, s_pin};
+  const uint32_t mod_id =
+      ed.AddCall(ScalarFunctionId::kMod, mod_args, VT::kInt64);
+  const uint32_t add_id = ed.AddBinary(Op::kAdd, mod_id, y, VT::kInt64);
+  const uint32_t repl_id = ed.AddBinary(Op::kSubtract, x0, s_a, VT::kInt64);
+  ed.SetSingleRoot(add_id);
+  ed.MarkClean(AnalysisMask::kAll);
+  ed.ClearDirtyNodes();
+
+  const bool replaced = ed.ReplaceAllUsesWith(mod_id, repl_id);
+  std::vector<uint32_t> repl_users;
+  ed.ForEachUser(repl_id, [&](uint32_t u) { repl_users.push_back(u); });
+  const AnalysisMask dirty_after_rauw = ed.DirtyAnalyses();
+  const auto committed = ed.Commit();
+
+  EXPECT_EQ(x0, x1);
+  EXPECT_NE(x0, y);
+  EXPECT_NE(pz, nz);
+  EXPECT_EQ(s_a, s_b);
+  EXPECT_NE(s_a, s_pin);
+  EXPECT_EQ(ed.CanonicalizedCount(), 1U);
+  EXPECT_TRUE(replaced);
+  EXPECT_EQ(ed.Resolve(mod_id), repl_id);
+  EXPECT_TRUE(ed.IsForwarded(mod_id));
+  EXPECT_EQ(repl_users.size(), 1U);
+  EXPECT_EQ(repl_users[0], add_id);
+  EXPECT_TRUE(HasAnalysis(dirty_after_rauw, AnalysisMask::kG2Data));
+  EXPECT_FALSE(ed.ReplaceAllUsesWith(repl_id, pz));
+  ASSERT_TRUE(committed.has_value());
+  EXPECT_TRUE(committed->Valid());
+  EXPECT_EQ(committed->code.back().op, Op::kAdd);
+  EXPECT_GE(ed.LastDceEliminated(), 3U);
+
+  ScalarEditor cyc;
+  const uint32_t a = cyc.AddInput(0, VT::kInt64);
+  const uint32_t b = cyc.AddUnary(Unary::kBitwiseNot, a, VT::kInt64);
+  cyc.SetSingleRoot(b);
+  EXPECT_TRUE(cyc.ReplaceAllUsesWith(a, b));
+  EXPECT_FALSE(cyc.Commit().has_value());
+
+  LambScalar with_mod({{Kind::kInput, 0},
+                       {Kind::kInput, 1},
+                       {Kind::kCallBuiltin,
+                        0,
+                        1,
+                        {},
+                        VT::kInt64,
+                        {},
+                        ScalarFunctionId::kMod,
+                        2}});
+  auto ed_canon = ScalarEditor::FromProgram(with_mod);
+  auto ed_keep = ScalarEditor::FromProgram(
+      with_mod, ScalarEditor::Options{.canonicalize_builtin_binary = false});
+  ASSERT_TRUE(ed_canon.has_value());
+  ASSERT_TRUE(ed_keep.has_value());
+  EXPECT_EQ(ed_canon->CanonicalizedCount(), 1U);
+  EXPECT_EQ(ed_canon->DirtyAnalyses(), AnalysisMask::kAll);
+  EXPECT_EQ(ed_canon->InstAt(2).kind, Kind::kBinary);
+  EXPECT_EQ(ed_canon->InstAt(2).op, Op::kModulo);
+  EXPECT_EQ(ed_keep->CanonicalizedCount(), 0U);
+  EXPECT_EQ(ed_keep->DirtyAnalyses(), AnalysisMask::kNone);
+}
+
+TEST(StageOptTest, U4aScalarEditorFromProgramCountsImportedDeadAndNaryGvn) {
+  LambScalar prog({{Kind::kInput, 0},
+                   {Kind::kImm, 0},
+                   {Kind::kInput, 1},
+                   {Kind::kInput, 2},
+                   {Kind::kInput, 3},
+                   {Kind::kCallBuiltin,
+                    0,
+                    0,
+                    {},
+                    VT::kInt64,
+                    {},
+                    ScalarFunctionId::kGreatest,
+                    4},
+                   {Kind::kCallBuiltin,
+                    0,
+                    3,
+                    {},
+                    VT::kInt64,
+                    {},
+                    ScalarFunctionId::kGreatest,
+                    4},
+                   {Kind::kBinary, 5, 6, Op::kAdd}},
+                  {}, {}, {2, 3, 4, 2, 3, 4}, {42});
+  ASSERT_TRUE(prog.Valid());
+
+  const StageOptStats stats = RewriteLambScalar(prog);
+
+  EXPECT_TRUE(prog.Valid());
+  EXPECT_EQ(stats.gvn_eliminated, 1U);
+  EXPECT_EQ(stats.dce_eliminated, 1U);
+  EXPECT_EQ(prog.code.size(), 6U);
+  EXPECT_EQ(prog.extra_operands.size(), 3U);
+
+  LambScalar sibling_order({{Kind::kInput, 0},
+                            {Kind::kInput, 1},
+                            {Kind::kBinary, 0, 1, Op::kSubtract},
+                            {Kind::kBinary, 0, 1, Op::kAdd},
+                            {Kind::kBinary, 3, 2, Op::kMultiply}},
+                           {});
+  ASSERT_TRUE(sibling_order.Valid());
+  auto ed_sib = ScalarEditor::FromProgram(sibling_order);
+  ASSERT_TRUE(ed_sib.has_value());
+  ASSERT_FALSE(ed_sib->NeedsRenumber());
+  const auto committed_sib = ed_sib->Commit();
+  ASSERT_TRUE(committed_sib.has_value());
+  ASSERT_EQ(committed_sib->code.size(), 5U);
+  EXPECT_EQ(committed_sib->code[2].op, Op::kSubtract);
+  EXPECT_EQ(committed_sib->code[3].op, Op::kAdd);
+
+  LambScalar rev_outputs({{Kind::kInput, 0},
+                          {Kind::kInput, 1},
+                          {Kind::kBinary, 0, 1, Op::kSubtract},
+                          {Kind::kBinary, 0, 1, Op::kAdd}},
+                         {3, 2});
+  ASSERT_TRUE(rev_outputs.Valid());
+  auto ed_rev = ScalarEditor::FromProgram(rev_outputs);
+  ASSERT_TRUE(ed_rev.has_value());
+  const auto committed_rev = ed_rev->Commit();
+  ASSERT_TRUE(committed_rev.has_value());
+  ASSERT_EQ(committed_rev->code.size(), 4U);
+  EXPECT_EQ(committed_rev->code[2].op, Op::kSubtract);
+  EXPECT_EQ(committed_rev->code[3].op, Op::kAdd);
+  EXPECT_EQ(committed_rev->outputs, (std::vector<uint32_t>{3, 2}));
+}
+
+TEST(StageOptTest, U4bStageProgramEighteenFamiliesAndStageEditor) {
+  using OK = StageProgram::OpKind;
+  using OF = StageProgram::OpFamily;
+  std::array<bool, StageProgram::kOpFamilyCount> seen{};
+  for (uint8_t k = 0; k <= static_cast<uint8_t>(OK::kGuardAssume); ++k) {
+    const auto fam = StageProgram::FamilyOf(static_cast<OK>(k));
+    seen[static_cast<size_t>(fam)] = true;
+  }
+  StageEditor se;
+  const uint32_t c0 = se.EnsureScanCol(3);
+  const uint32_t c0_dup = se.EnsureScanCol(3);
+  se.SetBarrierMode(StageProgram::BarrierMode::kPostLoop);
+  const uint32_t d_sub = se.AddDomain(0, DomainKind::kSubset);
+  se.AppendOpBeforeBarrier(StageProgram::Op{.kind = OK::kFilter,
+                                            .domain_in = 0,
+                                            .domain_out = d_sub,
+                                            .scalar_id = 0,
+                                            .aux = 2});
+  const uint32_t d_exp = se.AddDomain(d_sub, DomainKind::kExpand);
+  se.AppendOpBeforeBarrier(StageProgram::Op{
+      .kind = OK::kDomainExpand, .domain_in = d_sub, .domain_out = d_exp});
+  se.AppendOpBeforeBarrier(StageProgram::Op{.kind = OK::kProject,
+                                            .domain_in = d_exp,
+                                            .domain_out = d_exp,
+                                            .scalar_id = 1,
+                                            .aux = 1});
+  const auto built = se.Commit();
+  const LambScalar filt(
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kEquals}},
+      {}, {}, {}, {1});
+  const LambScalar proj(
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kAdd}}, {},
+      {}, {}, {2});
+  const LambScalar* projs[] = {&proj};
+  const LambScalar* frames[] = {&filt, &proj};
+
+  for (size_t i = 0; i < seen.size(); ++i) EXPECT_TRUE(seen[i]) << i;
+  EXPECT_EQ(c0, 0U);
+  EXPECT_EQ(c0_dup, 0U);
+  EXPECT_EQ(StageProgram::FamilyOf(OK::kDomainExpand), OF::kDomain);
+  EXPECT_EQ(StageProgram::FamilyOf(OK::kGuardAssume), OF::kBarrier);
+  ASSERT_TRUE(built.has_value());
+  EXPECT_EQ(built->ops.back().kind, OK::kErrorBarrier);
+  EXPECT_EQ(built->ops.back().domain_in, d_exp);
+  EXPECT_EQ(built->ops.back().domain_out, d_exp);
+  EXPECT_FALSE(built->ValidFor(&filt, projs));
+  EXPECT_NE(built->Explain().find(",other=1"), std::string::npos);
+
+  StageProgram planned = *built;
+  PlanStageRegions(planned, frames);
+  ASSERT_GE(planned.regions.size(), 2U);
+  EXPECT_EQ(planned.regions[1].entry_cut, Cut::kExpand);
+
+  StageEditor bad = StageEditor(*built);
+  EXPECT_TRUE(
+      bad.InsertOp(bad.Draft().ops.size() - 1U,
+                   StageProgram::Op{.kind = OK::kScanCol,
+                                    .domain_in = 0,
+                                    .domain_out = 0,
+                                    .scalar_id = 0,
+                                    .aux = StageProgram::kInputAliasSet}));
+  EXPECT_FALSE(bad.Commit().has_value());
+
+  StageEditor guarded;
+  guarded.EnsureScanCol(0);
+  guarded.SetBarrierMode(StageProgram::BarrierMode::kPostLoop);
+  guarded.AppendOpBeforeBarrier(StageProgram::Op{
+      .kind = OK::kGuardAssume, .domain_in = 0, .domain_out = 0});
+  guarded.AppendOpBeforeBarrier(StageProgram::Op{.kind = OK::kProject,
+                                                 .domain_in = 0,
+                                                 .domain_out = 0,
+                                                 .scalar_id = 0,
+                                                 .aux = 1});
+  const auto guarded_stage = guarded.Commit();
+  ASSERT_TRUE(guarded_stage.has_value());
+  EXPECT_TRUE(guarded_stage->Valid());
+  EXPECT_FALSE(guarded_stage->ValidFor(nullptr, projs));
+}
+
+TEST(StageOptTest, U4cKnownBitsLogicalShiftAndBoolCanonicalNoLaundering) {
+  static_assert(!MayRaiseObservableError(ErrorClass::kTotal));
+  static_assert(!MayRaiseObservableError(ErrorClass::kDeopt));
+  static_assert(MayRaiseObservableError(ErrorClass::kDataError));
+  static_assert(MayRaiseObservableError(ErrorClass::kFatal));
+  static_assert(MayRaiseObservableError(OpTraits{}.error_class));
+  static_assert(KnownBits::Lshr(KnownBits::Constant(-1), 63).ToIntRange() ==
+                IntRange::Singleton(1));
+  static_assert(KnownBits::Shl(KnownBits::Constant(3), 64).ToIntRange() ==
+                IntRange::Singleton(0));
+  static_assert(KnownBits::Lshr(KnownBits::Unknown(), 63).ToIntRange() ==
+                IntRange::Bounded(0, 1));
+
+  const LambScalar and1({{Kind::kInput, 0},
+                         {Kind::kImm, 0},
+                         {Kind::kCallBuiltin,
+                          0,
+                          1,
+                          {},
+                          VT::kInt64,
+                          {},
+                          ScalarFunctionId::kInternalBitAnd,
+                          2}},
+                        {}, {}, {}, {1});
+  const LambScalar and3({{Kind::kInput, 0},
+                         {Kind::kImm, 0},
+                         {Kind::kCallBuiltin,
+                          0,
+                          1,
+                          {},
+                          VT::kInt64,
+                          {},
+                          ScalarFunctionId::kInternalBitAnd,
+                          2}},
+                        {}, {}, {}, {3});
+  const LambScalar lshr63({{Kind::kInput, 0},
+                           {Kind::kImm, 0},
+                           {Kind::kBinary, 0, 1, Op::kShiftRight}},
+                          {}, {}, {}, {63});
+  const LambScalar and_ff({{Kind::kInput, 0},
+                           {Kind::kImm, 0},
+                           {Kind::kCallBuiltin,
+                            0,
+                            1,
+                            {},
+                            VT::kInt64,
+                            {},
+                            ScalarFunctionId::kInternalBitAnd,
+                            2}},
+                          {}, {}, {}, {0xFF});
+  ZoneMap zm_wide;
+  zm_wide.AddIntRange(10, 20, 4);
+  ZoneMap zm_bool;
+  zm_bool.AddIntRange(0, 1, 4);
+  const Guard<const ZoneMap*> g_wide[] = {Guard<const ZoneMap*>(&zm_wide)};
+  const Guard<const ZoneMap*> g_bool[] = {Guard<const ZoneMap*>(&zm_bool)};
+
+  const auto r_and1 = AnalyzeLambScalar(and1, {}, {.zone_maps = g_wide});
+  const auto r_and3_u = AnalyzeLambScalar(and3);
+  const auto r_and3_g = AnalyzeLambScalar(and3, {}, {.zone_maps = g_bool});
+  const auto r_lshr = AnalyzeLambScalar(lshr63);
+  const auto r_ff = AnalyzeLambScalar(and_ff);
+
+  EXPECT_EQ(r_and1.facts[2].int_range, IntRange::Bounded(0, 1));
+  EXPECT_EQ(r_and1.facts[2].range_strength, FactStrength::kProven);
+  EXPECT_EQ(r_and1.facts[2].bool_canonical, FactStrength::kProven);
+  EXPECT_EQ(r_and3_u.facts[2].int_range, IntRange::Bounded(0, 3));
+  EXPECT_EQ(r_and3_u.facts[2].bool_canonical, FactStrength::kNone);
+  EXPECT_EQ(r_and3_g.facts[2].int_range, IntRange::Bounded(0, 1));
+  EXPECT_EQ(r_and3_g.facts[2].range_strength, FactStrength::kGuarded);
+  EXPECT_EQ(r_and3_g.facts[2].bool_canonical, FactStrength::kGuarded);
+  EXPECT_EQ(r_lshr.facts[2].int_range, IntRange::Bounded(0, 1));
+  EXPECT_EQ(r_lshr.facts[2].bool_canonical, FactStrength::kProven);
+  EXPECT_EQ(r_ff.facts[2].int_range, IntRange::Bounded(0, 255));
+  EXPECT_EQ(r_ff.facts[2].narrow_signed_bits, 16U);
 }
 
 }  // namespace
