@@ -339,6 +339,8 @@ struct AggregateInputView {
 
 struct OocHashJoinContext;
 
+class OocAdaptiveHashProbeSource;
+
 class OocGroupAggSink final : public PipelineSink {
  public:
   OocGroupAggSink(Schema input_schema, std::vector<Expression> group_keys,
@@ -413,8 +415,9 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] const std::optional<TopKHint>& GetTopKHint() const noexcept {
     return topk_hint_;
   }
-  void SetSurrogateDimSource(std::shared_ptr<OocHashJoinContext> join_ctx,
-                             std::vector<slot_t> key_slots);
+  void SetSurrogateDimSource(
+      std::shared_ptr<OocHashJoinContext> join_ctx,
+      std::shared_ptr<OocAdaptiveHashProbeSource> probe_src);
   [[nodiscard]] uint64_t SurrogateFastRows() const noexcept {
     return surrogate_fast_rows_;
   }
@@ -665,7 +668,8 @@ class OocGroupAggSink final : public PipelineSink {
   std::optional<size_t> int64_null_group_id_;
   uint64_t int64_fast_key_rows_{0};
   std::shared_ptr<OocHashJoinContext> surrogate_join_ctx_;
-  std::vector<slot_t> surrogate_key_slots_;
+  std::shared_ptr<OocAdaptiveHashProbeSource> surrogate_probe_src_;
+  size_t surrogate_worker_id_{0};
   std::shared_ptr<const void> surrogate_dim_holder_;
   std::vector<uint32_t> surrogate_slot_to_gid_;
   size_t surrogate_slot_bytes_{0};
@@ -844,9 +848,9 @@ struct OocHashJoinSpec {
   std::optional<size_t> semi_reduction_max_domain_keys;
   struct SurrogateDimSpec {
     std::vector<slot_t> build_cols;
+    std::vector<Collation> collations;
     size_t max_distinct{65536};
     size_t l2_budget_bytes{size_t{256} << 10};
-    bool case_insensitive{false};
     bool allow_null_pad_slot{false};
   };
   std::optional<SurrogateDimSpec> surrogate_dim_spec;
@@ -985,20 +989,14 @@ struct OocHashJoinContext {
     SurrogateDimTable(SurrogateDimTable&&) = delete;
     SurrogateDimTable& operator=(SurrogateDimTable&&) = delete;
     ~SurrogateDimTable();
-    std::vector<slot_t> build_cols;
-    std::vector<Collation> collations;
     std::vector<Row> dict;
     size_t distinct_count{0};
     uint32_t null_pad_id{0};
     bool has_null_pad{false};
     Width width{Width::kU8};
-    std::vector<size_t> per_col_ndv;
-    size_t product_ndv{0};
-    bool product_overflow{false};
     std::vector<uint8_t> ids_u8;
     std::vector<uint16_t> ids_u16;
     std::vector<uint32_t> ids_u32;
-    relational_detail::GroupKeyMap key_to_id;
     size_t charged_bytes{0};
     std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
     [[nodiscard]] size_t DomainSize() const noexcept {
@@ -1008,8 +1006,6 @@ struct OocHashJoinContext {
     [[nodiscard]] const Row& ValueForId(uint32_t id) const noexcept {
       return dict[id];
     }
-    [[nodiscard]] std::optional<uint32_t> Lookup(
-        const Row& canonical_key) const;
   };
   std::shared_ptr<const SurrogateDimTable> surrogate_dim;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> resident_guard;
@@ -1362,6 +1358,14 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   [[nodiscard]] const PipelineSource* ProbeInput() const {
     return probe_source_.get();
   }
+  void EnableSurrogateIdEmission(bool enable) noexcept {
+    emit_surrogate_ids_ = enable;
+  }
+  [[nodiscard]] bool HasParallelWorkers() const noexcept {
+    return !parallel_workers_.empty();
+  }
+  [[nodiscard]] std::span<const uint32_t> LastBatchSurrogateIds(
+      size_t worker_id) const noexcept;
   OocAdaptiveHashProbeSource(const OocAdaptiveHashProbeSource&) = delete;
   OocAdaptiveHashProbeSource& operator=(const OocAdaptiveHashProbeSource&) =
       delete;
@@ -1398,6 +1402,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
                                    DataChunk* out, size_t max_rows,
                                    PipelineWeights* weights);
   StatusOr<bool> FinishOutput(StatusOr<bool> result, DataChunk* out) const;
+  void ClearSurrogateIds(std::optional<size_t> worker) noexcept;
   struct PendingJoinPair {
     std::vector<SpillSegmentId> build_segs;
     uint64_t build_rows{0};
@@ -1442,6 +1447,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   bool probe_eof_{false};
   bool drain_unmatched_build_{false};
   bool parallel_drain_unmatched_{false};
+  bool emit_surrogate_ids_{false};
   std::atomic<size_t> parallel_remaining_probe_workers_{0};
   size_t unmatched_build_idx_{0};
   DataChunk active_probe_chunk_;
@@ -1449,6 +1455,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   size_t batch_chain_cursor_{PipelineJoinHashIndex::kNil};
   std::vector<uint32_t> probe_match_indices_;
   std::vector<uint32_t> build_match_indices_;
+  std::vector<uint32_t> serial_surrogate_ids_;
   ActiveProbeRowState active_probe_state_;
   std::string key_scratch_;
   Status PublishGrace(PipelineContext* ctx);

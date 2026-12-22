@@ -866,18 +866,15 @@ void TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
                          const LambReduceSpec& spec,
                          const shared_ptr<OocGroupAggSink>& sink) {
   if (spec.groups.empty() || spec.stream_aggregate ||
-      stream.source == nullptr) {
+      stream.source == nullptr || !stream.operators.empty()) {
     return;
   }
   auto* probe = Dyn<OocAdaptiveHashProbeSource>(stream.source.get());
   if (probe == nullptr) {
     return;
   }
-  for (const auto& op : stream.operators) {
-    if (Dyn<FilterOp>(op.get()) == nullptr) {
-      return;
-    }
-  }
+  auto probe_sp =
+      std::static_pointer_cast<OocAdaptiveHashProbeSource>(stream.source);
   auto jc = probe->MutableState();
   if (!jc || jc->spec.surrogate_dim_spec.has_value()) {
     return;
@@ -890,9 +887,9 @@ void TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
   const size_t lw = jc->spec.left_schema.ColumnCount();
   const auto& layout = jc->output_layout.slots;
   vector<slot_t> build_cols;
-  vector<slot_t> agg_key_slots;
+  vector<Collation> collations;
   build_cols.reserve(spec.groups.size());
-  agg_key_slots.reserve(spec.groups.size());
+  collations.reserve(spec.groups.size());
   for (const auto& ne : spec.groups) {
     const auto slot = ResolveColumnExprOffset(stream.schema, ne.expression);
     if (!slot.has_value()) {
@@ -914,12 +911,19 @@ void TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
     if (bcol >= bschema.ColumnCount()) {
       return;
     }
-    const ValueType vt = bschema.GetColumn(bcol).Type();
+    const Column& cdef = bschema.GetColumn(bcol);
+    const ValueType vt = cdef.Type();
     if (vt == VT::kArray || vt == VT::kStruct) {
       return;
     }
+    const Collation expr_coll =
+        CollationOfExpression(ne.expression, stream.schema);
+    const Collation build_coll = CollationOf(cdef.GetCollation());
+    if (expr_coll != build_coll) {
+      return;
+    }
     build_cols.push_back(static_cast<slot_t>(bcol));
-    agg_key_slots.push_back(static_cast<slot_t>(*slot));
+    collations.push_back(build_coll);
   }
   const bool allow_null_pad =
       kind == JK::kFullOuter ||
@@ -927,21 +931,24 @@ void TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
       (kind == JK::kRightOuter && jc->spec.build_left);
   OocHashJoinSpec::SurrogateDimSpec sspec;
   sspec.build_cols = std::move(build_cols);
-  sspec.case_insensitive = spec.case_insensitive;
+  sspec.collations = std::move(collations);
   sspec.allow_null_pad_slot = allow_null_pad;
   if (graph->state_plan) {
-    graph->state_plan->Add([jc, sspec, sink,
-                            agg_key_slots](PipelineSlots& slots) {
+    graph->state_plan->Add([jc, sspec, sink, probe_sp](PipelineSlots& slots) {
       auto local_jc = slots.Get(jc);
       auto local_sink = slots.Get(sink);
-      if (local_jc && local_sink) {
+      auto local_probe = slots.Get(probe_sp);
+      if (local_jc && local_sink && local_probe) {
         local_jc->spec.surrogate_dim_spec = sspec;
-        local_sink->SetSurrogateDimSource(std::move(local_jc), agg_key_slots);
+        local_probe->EnableSurrogateIdEmission(true);
+        local_sink->SetSurrogateDimSource(std::move(local_jc),
+                                          std::move(local_probe));
       }
     });
   }
   jc->spec.surrogate_dim_spec = std::move(sspec);
-  sink->SetSurrogateDimSource(std::move(jc), std::move(agg_key_slots));
+  probe_sp->EnableSurrogateIdEmission(true);
+  sink->SetSurrogateDimSource(std::move(jc), std::move(probe_sp));
 }
 
 shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph, const LambOp& agg,
