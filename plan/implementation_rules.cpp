@@ -141,40 +141,105 @@ Alt MkAlt(Plan p, double cost, double rows, std::optional<double> cc = {}) {
 Alts One(Plan p, double cost, double rows, std::optional<double> cc = {}) {
   return {MkAlt(std::move(p), cost, rows, cc)};
 }
-bool PredEnforcedByEquiJoin(const Plan& plan, const Schema& root_sc, int o1,
-                            int o2, int depth = 0) {
-  if (!plan || depth > 8) {
+bool PredEnforcedByEquiJoin(const Plan& plan, int o1, int o2, int depth = 0) {
+  if (!plan || depth > 16 || o1 < 0 || o2 < 0 || o1 == o2) {
     return false;
   }
   const PlanBase* cur = plan.get();
   while (const auto* ren = dynamic_cast<const RelationRenamePlan*>(cur)) {
-    cur = ren->GetSource().get();
+    const Plan& src = ren->GetSource();
+    if (!src ||
+        src->GetSchema().ColumnCount() != ren->GetSchema().ColumnCount()) {
+      return false;
+    }
+    cur = src.get();
   }
   if (const auto* sel = dynamic_cast<const SelectionPlan*>(cur)) {
-    return PredEnforcedByEquiJoin(sel->Src(), root_sc, o1, o2, depth + 1);
+    return PredEnforcedByEquiJoin(sel->Src(), o1, o2, depth + 1);
+  }
+  if (const auto* proj = dynamic_cast<const ProjectionPlan*>(cur)) {
+    const Plan& src = proj->GetSource();
+    if (!src || ToSz(o1) >= proj->Columns().size() ||
+        ToSz(o2) >= proj->Columns().size() ||
+        proj->Columns().size() != proj->GetSchema().ColumnCount()) {
+      return false;
+    }
+    const Schema& src_sc = src->GetSchema();
+    const auto map_col = [&](int out_off) -> int {
+      const Expr& e = proj->Columns()[ToSz(out_off)].expression;
+      if (!e || e->Type() != TT::kColumnValue) {
+        return -1;
+      }
+      const CN& cn = e->AsColumnValue().GetColumnName();
+      int found = -1;
+      for (size_t i = 0; i < src_sc.ColumnCount(); ++i) {
+        const CN& sc_cn = src_sc.GetColumn(i).Name();
+        const bool match =
+            cn.schema.empty() ? (sc_cn.name == cn.name) : (sc_cn == cn);
+        if (match) {
+          if (found >= 0) {
+            return -1;
+          }
+          found = static_cast<int>(i);
+        }
+      }
+      return found;
+    };
+    const int so1 = map_col(o1);
+    const int so2 = map_col(o2);
+    return PredEnforcedByEquiJoin(src, so1, so2, depth + 1);
   }
   const auto* prod = dynamic_cast<const ProductPlan*>(cur);
-  if (prod == nullptr ||
+  if (prod == nullptr || prod->RightIndex() != nullptr || !prod->Left() ||
       (prod->Kind() != JK::kInner && prod->Kind() != JK::kSemi)) {
     return false;
   }
-  if (prod->RightIndex() == nullptr && !prod->LeftKeys().empty() &&
+  const Schema& lsc = prod->Left()->GetSchema();
+  const size_t ln = lsc.ColumnCount();
+  if (prod->Kind() == JK::kSemi) {
+    return prod->GetSchema().ColumnCount() == ln &&
+           PredEnforcedByEquiJoin(prod->Left(), o1, o2, depth + 1);
+  }
+  if (!prod->Right()) {
+    return false;
+  }
+  const Schema& rsc = prod->Right()->GetSchema();
+  const size_t total = ln + rsc.ColumnCount();
+  const size_t u1 = ToSz(o1);
+  const size_t u2 = ToSz(o2);
+  if (prod->GetSchema().ColumnCount() != total || u1 >= total || u2 >= total) {
+    return false;
+  }
+  if (u1 < ln && u2 < ln) {
+    return PredEnforcedByEquiJoin(prod->Left(), o1, o2, depth + 1);
+  }
+  if (u1 >= ln && u2 >= ln) {
+    return PredEnforcedByEquiJoin(prod->Right(), static_cast<int>(u1 - ln),
+                                  static_cast<int>(u2 - ln), depth + 1);
+  }
+  const int target_l = static_cast<int>(u1 < ln ? u1 : u2);
+  const int target_r = static_cast<int>((u1 < ln ? u2 : u1) - ln);
+  if (!prod->LeftKeys().empty() &&
       prod->LeftKeys().size() == prod->RightKeys().size()) {
     for (size_t i = 0; i < prod->LeftKeys().size(); ++i) {
       if (i < prod->KeyNullSafe().size() && prod->KeyNullSafe()[i]) {
         continue;
       }
-      const int lo = root_sc.Offset(prod->LeftKeys()[i]);
-      const int ro = root_sc.Offset(prod->RightKeys()[i]);
-      if (lo >= 0 && ro >= 0 &&
-          ((o1 == lo && o2 == ro) || (o1 == ro && o2 == lo))) {
-        return true;
+      const int lo = lsc.Offset(prod->LeftKeys()[i]);
+      const int ro = rsc.Offset(prod->RightKeys()[i]);
+      if (lo == target_l && ro == target_r) {
+        const Column& lc = lsc.GetColumn(ToSz(lo));
+        const Column& rc = rsc.GetColumn(ToSz(ro));
+        if (lc.Type() == rc.Type() && lc.IsUnsigned() == rc.IsUnsigned() &&
+            lc.IsVector() == rc.IsVector() &&
+            (lc.Type() != VT::kVarChar ||
+             lc.GetCollation() == rc.GetCollation())) {
+          return true;
+        }
       }
     }
   }
-  return PredEnforcedByEquiJoin(prod->Left(), root_sc, o1, o2, depth + 1) ||
-         (prod->Kind() == JK::kInner &&
-          PredEnforcedByEquiJoin(prod->Right(), root_sc, o1, o2, depth + 1));
+  return false;
 }
 bool IsRedundantEquiJoinConj(const Plan& plan, const Schema& psc,
                              const Expr& conj) {
@@ -202,7 +267,7 @@ bool IsRedundantEquiJoinConj(const Plan& plan, const Schema& psc,
        col1.Type() == VT::kTime || col1.Type() == VT::kInterval ||
        (col1.Type() == VT::kVarChar &&
         col1.GetCollation() == col2.GetCollation()));
-  return safe_type && PredEnforcedByEquiJoin(plan, psc, o1, o2);
+  return safe_type && PredEnforcedByEquiJoin(plan, o1, o2);
 }
 // Estimates per-row evaluation cost of `expr` in sequential-row-scan units
 // (scaled by `cost_model::kDefaultWeights.expr_eval_unit`).
@@ -3973,6 +4038,9 @@ EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
     if (!ns) {
       const int lo = lsc.Offset(lc);
       const int ro = rsc.Offset(rc);
+      const auto same_var_coll = [](const Column& a, const Column& b) {
+        return a.Type() != VT::kVarChar || a.GetCollation() == b.GetCollation();
+      };
       for (size_t j = 0; j < out.lcols.size(); ++j) {
         if (out.null_safe[j]) {
           continue;
@@ -3983,13 +4051,17 @@ EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
           dup = true;
           break;
         }
-        if (ro == jro && lo >= 0 && jlo >= 0 && lplan &&
-            PredEnforcedByEquiJoin(lplan, lsc, lo, jlo)) {
+        if (ro == jro && lo >= 0 && jlo >= 0 && ro >= 0 && lplan &&
+            same_var_coll(lsc.GetColumn(ToSz(lo)), lsc.GetColumn(ToSz(jlo))) &&
+            same_var_coll(lsc.GetColumn(ToSz(lo)), rsc.GetColumn(ToSz(ro))) &&
+            PredEnforcedByEquiJoin(lplan, lo, jlo)) {
           dup = true;
           break;
         }
-        if (lo == jlo && ro >= 0 && jro >= 0 && rplan &&
-            PredEnforcedByEquiJoin(rplan, rsc, ro, jro)) {
+        if (lo == jlo && ro >= 0 && jro >= 0 && lo >= 0 && rplan &&
+            same_var_coll(rsc.GetColumn(ToSz(ro)), rsc.GetColumn(ToSz(jro))) &&
+            same_var_coll(lsc.GetColumn(ToSz(lo)), rsc.GetColumn(ToSz(ro))) &&
+            PredEnforcedByEquiJoin(rplan, ro, jro)) {
           dup = true;
           break;
         }

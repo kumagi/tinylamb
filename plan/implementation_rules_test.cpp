@@ -1183,6 +1183,147 @@ TEST_F(ImplementationRulesTest, SpillingHashJoinPricesSymmetricallyWithMerge) {
   EXPECT_LT(hj_alts[0].local_cost, mj_alts[0].local_cost);
 }
 
+TEST_F(ImplementationRulesTest, HashJoinDeduplicatesKeysEnforcedBelowProj) {
+  auto make_leaf = [](const std::string& name, std::vector<Column> cols) {
+    return Plan(std::make_shared<ValuesPlan>(Schema(name, std::move(cols)),
+                                             std::vector<Row>{}));
+  };
+  auto and_all = [](std::vector<Expression> parts) {
+    Expression acc = std::move(parts.front());
+    for (size_t i = 1; i < parts.size(); ++i) {
+      acc = BinaryExpressionExp(std::move(acc), BinaryOperation::kAnd,
+                                std::move(parts[i]));
+    }
+    return acc;
+  };
+  auto hash_keys = [](const Plan& lp, const Plan& rp, Expression pred,
+                      const std::string& lr, const std::string& rr) {
+    Memo memo;
+    const GroupId root = memo.Build({lr, rr});
+    const GroupId gl = memo.EnsureGroup({lr});
+    const GroupId gr = memo.EnsureGroup({rr});
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.join_type = 0;
+    le.predicate = std::move(pred);
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = lp, .estimated_rows = 100.0, .group = gl},
+        BestPlan{.plan = rp, .estimated_rows = 100.0, .group = gr}};
+    const auto alts = FindRule("hash_join")
+                          .Apply(memo, root, le, ch, PhysicalProperties{},
+                                 RuleContext::Empty());
+    if (alts.empty()) {
+      return size_t{0};
+    }
+    const auto* prod = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
+    return prod == nullptr ? size_t{0} : prod->LeftKeys().size();
+  };
+
+  const Plan l = make_leaf(
+      "l", {Column("p", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  const Plan p = make_leaf("p", {Column("pk", ValueType::kInt64)});
+  const Plan ps = make_leaf(
+      "ps", {Column("pk", ValueType::kInt64), Column("sk", ValueType::kInt64),
+             Column("cost", ValueType::kInt64)});
+  const Plan s = make_leaf(
+      "s", {Column("sk", ValueType::kInt64), Column("nk", ValueType::kInt64)});
+  const Plan n = make_leaf("n", {Column("nk", ValueType::kInt64)});
+
+  const Plan ps_p = std::make_shared<ProductPlan>(
+      ps, std::vector<ColumnName>{ColumnName("ps", "pk")}, p,
+      std::vector<ColumnName>{ColumnName("p", "pk")});
+  const Plan proj_ps_p = std::make_shared<ProjectionPlan>(
+      ps_p, std::vector<ColumnName>{
+                ColumnName("p", "pk"), ColumnName("ps", "pk"),
+                ColumnName("ps", "sk"), ColumnName("ps", "cost")});
+  const Plan s_psp = std::make_shared<ProductPlan>(
+      s, std::vector<ColumnName>{ColumnName("s", "sk")}, proj_ps_p,
+      std::vector<ColumnName>{ColumnName("ps", "sk")});
+  const Plan proj_s_psp = std::make_shared<ProjectionPlan>(
+      s_psp,
+      std::vector<ColumnName>{ColumnName("p", "pk"), ColumnName("ps", "pk"),
+                              ColumnName("ps", "sk"), ColumnName("s", "nk"),
+                              ColumnName("s", "sk")});
+  const Plan n_spsp = std::make_shared<ProductPlan>(
+      n, std::vector<ColumnName>{ColumnName("n", "nk")}, proj_s_psp,
+      std::vector<ColumnName>{ColumnName("s", "nk")});
+  const Plan right_proj = std::make_shared<ProjectionPlan>(
+      n_spsp,
+      std::vector<ColumnName>{ColumnName("p", "pk"), ColumnName("ps", "pk"),
+                              ColumnName("ps", "sk"), ColumnName("s", "sk")});
+
+  const Plan computed = std::make_shared<ProjectionPlan>(
+      ps_p, std::vector<NamedExpression>{
+                NamedExpression("a", BinaryExpressionExp(
+                                         ColumnValueExp(ColumnName("p", "pk")),
+                                         BinaryOperation::kAdd,
+                                         ConstantValueExp(Value(int64_t{0})))),
+                NamedExpression("b", ColumnValueExp(ColumnName("ps", "pk")))});
+  const Plan dup_col = std::make_shared<ProjectionPlan>(
+      p, std::vector<NamedExpression>{
+             NamedExpression("a", ColumnValueExp(ColumnName("p", "pk"))),
+             NamedExpression("b", ColumnValueExp(ColumnName("p", "pk")))});
+  const Plan outer_inner = std::make_shared<ProductPlan>(
+      ps, std::vector<ColumnName>{ColumnName("ps", "pk")}, p,
+      std::vector<ColumnName>{ColumnName("p", "pk")}, HashJoinMode::kInMemory,
+      JoinKind::kLeftOuter);
+  const Plan outer_proj = std::make_shared<ProjectionPlan>(
+      outer_inner,
+      std::vector<ColumnName>{ColumnName("p", "pk"), ColumnName("ps", "pk")});
+
+  const Plan aliased = std::make_shared<ProjectionPlan>(
+      ps_p, std::vector<NamedExpression>{
+                NamedExpression("a", ColumnValueExp(ColumnName("p", "pk"))),
+                NamedExpression("b", ColumnValueExp(ColumnName("ps", "pk")))});
+  const Plan aliased_renamed =
+      std::make_shared<RelationRenamePlan>(aliased, "sub", "");
+
+  Column lb("k", ValueType::kVarChar);
+  Column aci("k", ValueType::kVarChar);
+  Column bci("k", ValueType::kVarChar);
+  aci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  bci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Plan l_str = make_leaf("ls", {lb});
+  const Plan a_str = make_leaf("as", {aci});
+  const Plan b_str = make_leaf("bs", {bci});
+  const Plan ci_join = std::make_shared<ProductPlan>(
+      a_str, std::vector<ColumnName>{ColumnName("as", "k")}, b_str,
+      std::vector<ColumnName>{ColumnName("bs", "k")});
+  const Plan ci_proj = std::make_shared<ProjectionPlan>(
+      ci_join,
+      std::vector<ColumnName>{ColumnName("as", "k"), ColumnName("bs", "k")});
+
+  const Expression q9_pred =
+      and_all({MakeEq("l", "p", "p", "pk"), MakeEq("l", "p", "ps", "pk"),
+               MakeEq("l", "s", "ps", "sk"), MakeEq("l", "s", "s", "sk")});
+  EXPECT_EQ(hash_keys(l, right_proj, q9_pred, "l", "r"), 2U);
+  EXPECT_EQ(hash_keys(l, aliased_renamed,
+                      and_all({MakeEq("l", "p", "sub", "a"),
+                               MakeEq("l", "p", "sub", "b")}),
+                      "l", "sub"),
+            1U);
+  EXPECT_EQ(
+      hash_keys(l, computed,
+                and_all({MakeEq("l", "p", "", "a"), MakeEq("l", "p", "", "b")}),
+                "l", "r"),
+      2U);
+  EXPECT_EQ(
+      hash_keys(l, dup_col,
+                and_all({MakeEq("l", "p", "", "a"), MakeEq("l", "p", "", "b")}),
+                "l", "r"),
+      2U);
+  EXPECT_EQ(hash_keys(l, outer_proj,
+                      and_all({MakeEq("l", "p", "p", "pk"),
+                               MakeEq("l", "p", "ps", "pk")}),
+                      "l", "r"),
+            2U);
+  EXPECT_EQ(hash_keys(l_str, ci_proj,
+                      and_all({MakeEq("ls", "k", "as", "k"),
+                               MakeEq("ls", "k", "bs", "k")}),
+                      "ls", "r"),
+            2U);
+}
+
 TEST_F(ImplementationRulesTest,
        SortCompareWeightAppliedToTopNWindowAndIncSort) {
   const Schema sc(
