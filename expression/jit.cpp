@@ -2956,8 +2956,21 @@ OptK JitInt64Kernels::Impl::Compile(
   key.append(reinterpret_cast<const char*>(&input_col_count),
              sizeof(input_col_count));
   for (auto col : input_columns) key.push_back(static_cast<char>(col));
+  auto has_unsupported_variadic = [](const LambScalar& p) noexcept {
+    for (const auto& inst : p.code) {
+      if (inst.kind != LambScalar::Kind::kCallBuiltin) continue;
+      if (inst.arity > 3) return true;
+      if (inst.arity == 3 && (inst.builtin == ScalarFunctionId::kConcat ||
+                              inst.builtin == ScalarFunctionId::kGreatest ||
+                              inst.builtin == ScalarFunctionId::kLeast)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (filter && has_unsupported_variadic(*filter)) return std::nullopt;
   for (const auto* program : programs) {
-    if (!program || !program->Valid() ||
+    if (!program || !program->Valid() || has_unsupported_variadic(*program) ||
         (!program->outputs.empty() && programs.size() != 1))
       return std::nullopt;
     needs_arena |= program->NeedsArena();

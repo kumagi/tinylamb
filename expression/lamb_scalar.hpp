@@ -496,6 +496,7 @@ struct LambScalar {
     switch (inst.builtin) {
       case kGreatest:
       case kLeast:
+        return inst.arity <= 2;
       case kSafeAdd:
       case kSafeSubtract:
       case kSafeMultiply:
@@ -670,9 +671,15 @@ struct LambScalar {
                                           uint32_t* tout) const noexcept {
     if (code.size() >= SIZE_MAX / (4 * sizeof(uint32_t)) - 1) return false;
     const size_t n = code.size() + 1;
-    std::unique_ptr<uint32_t[]> buf(new (std::nothrow) uint32_t[4 * n]);
-    if (!buf) return false;
-    uint32_t* first_child = buf.get();
+    constexpr size_t kInlineTourNodes = 129;  // Zero heap alloc for <= 128 ops.
+    std::array<uint32_t, 4 * kInlineTourNodes> small_buf;
+    std::unique_ptr<uint32_t[]> heap_buf;
+    uint32_t* first_child = small_buf.data();
+    if (n > kInlineTourNodes) {
+      heap_buf.reset(new (std::nothrow) uint32_t[4 * n]);
+      if (!heap_buf) return false;
+      first_child = heap_buf.get();
+    }
     uint32_t* next_sib = first_child + n;
     uint32_t* stk_node = next_sib + n;
     uint32_t* stk_cur = stk_node + n;
@@ -1283,6 +1290,56 @@ struct LambScalar {
         return {};
     }
   }
+  // Maps duplicate INT64 binary builtins to their canonical BinaryOperation
+  // (U4a: eliminates kInternalShift{Left,Right} and INT64 kMod duplication).
+  [[nodiscard]] static constexpr std::optional<BinaryOperation>
+  CanonicalBinaryForBuiltin(ScalarFunctionId builtin, ValueType lhs,
+                            ValueType rhs) noexcept {
+    if (lhs != ValueType::kInt64 || rhs != ValueType::kInt64) return {};
+    switch (builtin) {
+      case ScalarFunctionId::kInternalShiftLeft:
+        return BinaryOperation::kShiftLeft;
+      case ScalarFunctionId::kInternalShiftRight:
+        return BinaryOperation::kShiftRight;
+      case ScalarFunctionId::kMod:
+        return BinaryOperation::kModulo;
+      default:
+        return {};
+    }
+  }
+  // N-ary builtin result type (U4a: lifts the arity <= 3 cap for variadic
+  // kConcat and numeric kGreatest/kLeast up to UINT8_MAX operands).
+  [[nodiscard]] static std::optional<ValueType> BuiltinResultN(
+      ScalarFunctionId builtin, std::span<const ValueType> args) noexcept {
+    if (args.empty() || args.size() > UINT8_MAX) return {};
+    if (args.size() == 1) return BuiltinResult(builtin, args[0]);
+    if (args.size() == 2) return BuiltinResult(builtin, args[0], args[1]);
+    if (args.size() == 3) {
+      if (const auto r = BuiltinResult(builtin, args[0], args[1], args[2])) {
+        return r;
+      }
+    }
+    using enum ScalarFunctionId;
+    if (builtin == kConcat) {
+      if (!SliceInput(args[0])) return {};
+      for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] != args[0]) return {};
+      }
+      return args[0];
+    }
+    if (builtin == kGreatest || builtin == kLeast) {
+      bool any_double = false;
+      for (const ValueType t : args) {
+        if (t == ValueType::kDouble) {
+          any_double = true;
+        } else if (t != ValueType::kInt64) {
+          return {};
+        }
+      }
+      return any_double ? ValueType::kDouble : ValueType::kInt64;
+    }
+    return {};
+  }
   [[nodiscard]] static std::optional<ValueType> UnaryResult(
       UnaryOperation op, ValueType type) noexcept {
     using enum UnaryOperation;
@@ -1429,7 +1486,7 @@ struct LambScalar {
         if (inst.kind != kInput && inst.kind != kNull &&
             !(inst.kind == kImm && FixedWidth(inst.type))) {
           const auto arity = EagerArity(inst);
-          if (!arity || !ids[inst.lhs]) continue;
+          if (!arity || arity > 3 || !ids[inst.lhs]) continue;
           inst.lhs = ids[inst.lhs] - 1;
           if (arity >= 2) {
             const uint32_t a1 =
@@ -1496,7 +1553,10 @@ struct LambScalar {
       big[big_count++] = {slot, tag};
       return true;
     };
-    std::unique_ptr<std::pair<uint32_t, uint64_t>[]> derived_slots;
+    constexpr size_t kInlineDerived = 32;
+    std::array<std::pair<uint32_t, uint64_t>, kInlineDerived> small_derived;
+    std::unique_ptr<std::pair<uint32_t, uint64_t>[]> big_derived;
+    std::pair<uint32_t, uint64_t>* derived_slots = small_derived.data();
     size_t derived_count = 0;
     bool has_in_set = false;
     auto is_val = [&](uint32_t u) noexcept {
@@ -1525,10 +1585,13 @@ struct LambScalar {
             if (!record_slot(inst.rhs, tag, num_frame_slots, small_frame,
                              big_frame, big_frame_count))
               return false;
-            if (!derived_slots) {
-              derived_slots.reset(new (
-                  std::nothrow) std::pair<uint32_t, uint64_t>[code.size()]);
-              if (!derived_slots) return false;
+            if (derived_count == kInlineDerived && !big_derived) {
+              big_derived.reset(new (std::nothrow)
+                                    std::pair<uint32_t, uint64_t>[code.size()]);
+              if (!big_derived) return false;
+              std::copy_n(small_derived.data(), kInlineDerived,
+                          big_derived.get());
+              derived_slots = big_derived.get();
             }
             const uint64_t sig = (static_cast<uint64_t>(raw_dk) << 40U) |
                                  (static_cast<uint64_t>(inst.type) << 32U) |
@@ -1667,29 +1730,35 @@ struct LambScalar {
           break;
         }
         case Kind::kCallBuiltin: {
-          if (!inst.arity || inst.arity > 3 || (inst.arity == 1 && inst.rhs) ||
+          if (!inst.arity || (inst.arity == 1 && inst.rhs) ||
               !is_val(inst.lhs) || inst.op != BinaryOperation{} ||
               Predicate(code[inst.lhs]))
             return false;
-          std::optional<ValueType> second, third;
-          if (inst.arity == 2) {
+          if (inst.arity == 1) {
+            if (BuiltinResult(inst.builtin, code[inst.lhs].type) != inst.type)
+              return false;
+          } else if (inst.arity == 2) {
             if (!is_val(inst.rhs) || Predicate(code[inst.rhs])) return false;
-            second = code[inst.rhs].type;
-          } else if (inst.arity == 3) {
+            if (BuiltinResult(inst.builtin, code[inst.lhs].type,
+                              code[inst.rhs].type) != inst.type)
+              return false;
+          } else {
+            const size_t need = static_cast<size_t>(inst.arity) - 1U;
             if (inst.rhs > extra_operands.size() ||
-                extra_operands.size() - inst.rhs < 2)
+                extra_operands.size() - inst.rhs < need)
               return false;
-            const uint32_t a1 = extra_operands[inst.rhs];
-            const uint32_t a2 = extra_operands[inst.rhs + 1];
-            if (!is_val(a1) || !is_val(a2) || Predicate(code[a1]) ||
-                Predicate(code[a2]))
+            std::array<ValueType, UINT8_MAX> arg_types;
+            arg_types[0] = code[inst.lhs].type;
+            for (uint8_t k = 1; k < inst.arity; ++k) {
+              const uint32_t ak = extra_operands[inst.rhs + (k - 1U)];
+              if (!is_val(ak) || Predicate(code[ak])) return false;
+              arg_types[k] = code[ak].type;
+            }
+            if (BuiltinResultN(inst.builtin,
+                               std::span<const ValueType>(
+                                   arg_types.data(), inst.arity)) != inst.type)
               return false;
-            second = code[a1].type;
-            third = code[a2].type;
           }
-          if (BuiltinResult(inst.builtin, code[inst.lhs].type, second, third) !=
-              inst.type)
-            return false;
           break;
         }
         case Kind::kUnary:
@@ -1787,7 +1856,7 @@ struct LambScalar {
         !consistent(big_frame.get(), big_frame_count))
       return false;
     if (derived_count > 1) {
-      std::sort(derived_slots.get(), derived_slots.get() + derived_count);
+      std::sort(derived_slots, derived_slots + derived_count);
       for (size_t i = 1; i < derived_count; ++i)
         if (derived_slots[i].first == derived_slots[i - 1].first &&
             derived_slots[i].second != derived_slots[i - 1].second)
@@ -1795,9 +1864,14 @@ struct LambScalar {
     }
     if (has_in_set) {
       if (derived_count == 0) return false;
-      std::unique_ptr<uint32_t[]> in_descs(new (std::nothrow)
-                                               uint32_t[derived_count]);
-      if (!in_descs) return false;
+      std::array<uint32_t, kInlineDerived> small_in_descs;
+      std::unique_ptr<uint32_t[]> big_in_descs;
+      uint32_t* in_descs = small_in_descs.data();
+      if (derived_count > kInlineDerived) {
+        big_in_descs.reset(new (std::nothrow) uint32_t[derived_count]);
+        if (!big_in_descs) return false;
+        in_descs = big_in_descs.get();
+      }
       size_t in_count = 0;
       for (const auto& inst : code) {
         if (inst.kind == Kind::kDerivedFrame &&
@@ -1805,11 +1879,10 @@ struct LambScalar {
           in_descs[in_count++] = inst.rhs;
       }
       if (in_count == 0) return false;
-      std::sort(in_descs.get(), in_descs.get() + in_count);
+      std::sort(in_descs, in_descs + in_count);
       for (const auto& inst : code) {
         if (inst.kind == Kind::kInSet &&
-            !std::binary_search(in_descs.get(), in_descs.get() + in_count,
-                                inst.rhs))
+            !std::binary_search(in_descs, in_descs + in_count, inst.rhs))
           return false;
       }
     }
@@ -1817,9 +1890,17 @@ struct LambScalar {
     // mask of its edge (either the user's mask or its single-edge refinement).
     if (!masks.empty()) {
       const size_t mn = code.size() + 1;
-      std::unique_ptr<uint32_t[]> tour(new (std::nothrow) uint32_t[2 * mn]{});
-      if (!tour) return false;
-      uint32_t* tin = tour.get();
+      constexpr size_t kInlineTourNodes = 129;
+      std::array<uint32_t, 2 * kInlineTourNodes> small_tour;
+      std::unique_ptr<uint32_t[]> big_tour;
+      uint32_t* tin = small_tour.data();
+      if (mn > kInlineTourNodes) {
+        big_tour.reset(new (std::nothrow) uint32_t[2 * mn]{});
+        if (!big_tour) return false;
+        tin = big_tour.get();
+      } else {
+        std::fill_n(tin, 2 * mn, uint32_t{0});
+      }
       uint32_t* tout = tin + mn;
       if (!ComputeMaskEulerTour(tin, tout)) return false;
       auto dom = [&](uint32_t a, uint32_t b) noexcept {
@@ -1902,14 +1983,26 @@ struct LambScalar {
         }
       }
     }
-    // Root checks and liveness: multi-root DAGs require every instruction to
-    // be reachable; single-root DAGs forbid dead may_error / has_fatal ops
-    // (and require code.size() == 1 for a standalone leaf root).
-    std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
-    if (!live) return false;
+    // Root checks and O(N) single-pass liveness + slice-descriptor demand
+    // (avoids O(N^2) MaterializeLiteral scans and heap allocs for <= 256 ops).
+    // Explicit-output DAGs (including outputs.size() == 1, U4a) require every
+    // instruction to be reachable; implicit single-root DAGs forbid dead
+    // may_error / has_fatal ops (and require code.size() == 1 for a leaf root).
+    constexpr uint8_t kLiveBit = 1U;
+    constexpr uint8_t kNeedsSliceBit = 2U;
+    constexpr size_t kInlineState = 256;
+    std::array<uint8_t, kInlineState> small_state;
+    std::unique_ptr<uint8_t[]> big_state;
+    uint8_t* state = small_state.data();
+    if (code.size() > kInlineState) {
+      big_state.reset(new (std::nothrow) uint8_t[code.size()]{});
+      if (!big_state) return false;
+      state = big_state.get();
+    } else {
+      std::fill_n(state, code.size(), uint8_t{0});
+    }
     if (!outputs.empty()) {
-      if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
-          !IsValueKind(code.back().kind))
+      if (outputs.size() > UINT32_MAX || !IsValueKind(code.back().kind))
         return false;
       for (auto root : outputs) {
         // Passthrough slice columns are gathered directly from the input.
@@ -1917,7 +2010,7 @@ struct LambScalar {
             MaskOf(root) != kRootMask ||
             (code[root].kind == Kind::kInput && SliceInput(code[root].type)))
           return false;
-        live[root] = true;
+        state[root] |= kLiveBit;
       }
     } else {
       if (!IsValueKind(code.back().kind) ||
@@ -1925,36 +2018,71 @@ struct LambScalar {
         return false;
       if (code.back().kind == Kind::kInput || ConstantLeaf(code.back()))
         return code.size() == 1;
-      live[code.size() - 1] = true;
+      state[code.size() - 1] |= kLiveBit;
     }
+    auto mark_slice = [&](uint32_t u) noexcept {
+      if (IsLiteralLeaf(code[u].kind) && SliceInput(code[u].type))
+        state[u] |= kNeedsSliceBit;
+    };
     for (size_t i = code.size(); i-- > 0;) {
-      if (code[i].kind == Kind::kDerivedFrame) continue;
-      if (!live[i]) {
+      const auto& inst = code[i];
+      if (inst.kind == Kind::kDerivedFrame) continue;
+      // Propagate slice-descriptor demand from all consumers (including dead
+      // ones, matching MaterializeLiteral) before visiting earlier operands.
+      if (SliceInput(inst.type)) {
+        if (inst.kind == Kind::kNullIf || inst.kind == Kind::kNullIfError) {
+          mark_slice(inst.lhs);
+        } else if (inst.kind == Kind::kCoalesce ||
+                   inst.kind == Kind::kIfError) {
+          mark_slice(inst.lhs);
+          mark_slice(inst.rhs);
+        } else if (inst.kind == Kind::kSelect) {
+          mark_slice(SelectThen(i));
+          mark_slice(SelectElse(i));
+        }
+      }
+      if ((state[i] & kLiveBit) == 0) {
         if (!outputs.empty()) return false;
-        if (InstMayError(i) || InstHasFatal(i, MaterializeLiteral(i)))
+        if (InstMayError(i) ||
+            InstHasFatal(i, (state[i] & kNeedsSliceBit) != 0))
           return false;
         continue;
       }
-      if (const uint32_t m = MaskOf(i); m != kRootMask) live[m - 1] = true;
+      if (const uint32_t m = MaskOf(i); m != kRootMask)
+        state[m - 1] |= kLiveBit;
       ForEachOperand(static_cast<uint32_t>(i),
-                     [&](uint32_t child, Mask) { live[child] = true; });
+                     [&](uint32_t child, Mask) { state[child] |= kLiveBit; });
     }
     if (!outputs.empty() && derived_count > 0) {
-      // Every kDerivedFrame in a multi-root DAG must serve a live consumer.
-      std::unique_ptr<uint64_t[]> used(new (std::nothrow)
-                                           uint64_t[code.size() * 2]);
-      if (!used) return false;
+      // Every kDerivedFrame in an explicit-output DAG must serve a live
+      // consumer.
+      constexpr size_t kInlineUsed = 64;
+      std::array<uint64_t, kInlineUsed> small_used;
+      std::unique_ptr<uint64_t[]> big_used;
+      uint64_t* used = small_used.data();
       size_t used_count = 0;
+      bool used_oom = false;
       for (uint32_t i = 0; i < code.size(); ++i) {
-        if (!live[i]) continue;
+        if ((state[i] & kLiveBit) == 0) continue;
         ForEachDerivedUse(i, [&](DerivedKind dk, uint32_t src) {
+          if (used_oom) return;
+          if (used_count == kInlineUsed && !big_used) {
+            big_used.reset(new (std::nothrow) uint64_t[code.size() * 2]);
+            if (!big_used) {
+              used_oom = true;
+              return;
+            }
+            std::copy_n(small_used.data(), kInlineUsed, big_used.get());
+            used = big_used.get();
+          }
           used[used_count++] = DerivedUseKey(dk, src);
         });
+        if (used_oom) return false;
       }
-      std::sort(used.get(), used.get() + used_count);
+      std::sort(used, used + used_count);
       for (const auto& inst : code) {
         if (inst.kind == Kind::kDerivedFrame &&
-            !std::binary_search(used.get(), used.get() + used_count,
+            !std::binary_search(used, used + used_count,
                                 DerivedUseKey(inst.GetDerivedKind(), inst.rhs)))
           return false;
       }

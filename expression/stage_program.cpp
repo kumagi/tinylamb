@@ -2,6 +2,7 @@
 #include "expression/stage_program.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -250,12 +251,19 @@ bool StageProgram::Valid() const noexcept {
   if (!output_slots.empty() && output_slots.size() != total_roots) return false;
   if (!output_slots.empty() || !passthrough.empty()) {
     const size_t n = output_slots.size() + passthrough.size();
-    std::unique_ptr<size_t[]> slots(new (std::nothrow) size_t[n]);
-    if (!slots) return false;
+    constexpr size_t kInlineSlots = 64;
+    std::array<size_t, kInlineSlots> small_slots;
+    std::unique_ptr<size_t[]> big_slots;
+    size_t* slots = small_slots.data();
+    if (n > kInlineSlots) {
+      big_slots.reset(new (std::nothrow) size_t[n]);
+      if (!big_slots) return false;
+      slots = big_slots.get();
+    }
     size_t k = 0;
     for (const size_t s : output_slots) slots[k++] = s;
     for (const Passthrough& p : passthrough) slots[k++] = p.out_slot;
-    std::sort(slots.get(), slots.get() + n);
+    std::sort(slots, slots + n);
     for (size_t i = 1; i < n; ++i)
       if (slots[i] == slots[i - 1]) return false;
   }

@@ -195,6 +195,7 @@ struct GvnKey {
   uint32_t aux{};
   std::array<int64_t, 3> imm{};
   std::string_view slice_bytes{};
+  std::vector<uint32_t> extra_ops{};  // Populated only for arity >= 4.
 
   auto operator<=>(const GvnKey&) const = default;
 };
@@ -309,7 +310,12 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
       case Kind::kCallBuiltin:
         key.op0 = remap[inst.lhs];
         if (inst.arity >= 2) key.op1 = remap[program.CallArg(i, 1)];
-        if (inst.arity == 3) key.op2 = remap[program.CallArg(i, 2)];
+        if (inst.arity >= 3) key.op2 = remap[program.CallArg(i, 2)];
+        if (inst.arity >= 4) {
+          key.extra_ops.reserve(inst.arity - 3U);
+          for (uint8_t k = 3; k < inst.arity; ++k)
+            key.extra_ops.push_back(remap[program.CallArg(i, k)]);
+        }
         break;
       case Kind::kCast:
       case Kind::kSafeCast:
@@ -462,13 +468,13 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
         inst.lhs = compact[remap[inst.lhs]];
         if (inst.arity == 2) {
           inst.rhs = compact[remap[inst.rhs]];
-        } else if (inst.arity == 3) {
+        } else if (inst.arity >= 3) {
           const auto off =
               static_cast<uint32_t>(candidate.extra_operands.size());
-          candidate.extra_operands.push_back(
-              compact[remap[program.CallArg(i, 1)]]);
-          candidate.extra_operands.push_back(
-              compact[remap[program.CallArg(i, 2)]]);
+          for (uint8_t k = 1; k < inst.arity; ++k) {
+            candidate.extra_operands.push_back(
+                compact[remap[program.CallArg(i, k)]]);
+          }
           inst.rhs = off;
         }
         break;
