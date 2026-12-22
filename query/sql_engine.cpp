@@ -4260,12 +4260,14 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   DmlFreshnessTrackerExecutor(
       Executor inner, Database* db, TxnCtx* ctx, string table_name,
       std::shared_ptr<feedback::CeFeedbackCache> ce_feedback = nullptr,
-      bool has_returning = false)
+      bool has_returning = false,
+      std::weak_ptr<const Insert> returning_insert = {})
       : inner_(std::move(inner)),
         db_(db),
         ctx_(ctx),
         table_name_(std::move(table_name)),
         ce_feedback_(std::move(ce_feedback)),
+        returning_insert_(std::move(returning_insert)),
         has_returning_(has_returning) {}
 
   size_t NextBatch(DataChunk* dst,
@@ -4292,7 +4294,19 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
         }
       }
       if (!is_summary_row) {
-        mutated_rows_ += n;
+        if (const auto ins =
+                has_returning_ ? returning_insert_.lock() : nullptr;
+            ins != nullptr) {
+          // Insert eagerly executes and buffers all RETURNING rows on the first
+          // NextBatch call (and is wrapped by PipelineGraph::ExecuteCommand's
+          // StreamingExecutorSource); record the full count immediately so
+          // early-stop callers do not undercount and later batches do not
+          // double-count.
+          mutated_rows_ = std::max(
+              mutated_rows_, static_cast<uint64_t>(ins->ReturningRowCount()));
+        } else {
+          mutated_rows_ += n;
+        }
       }
       if (mutated_rows_ > 0 && ce_feedback_ != nullptr) {
         ce_feedback_->InvalidateTable(table_name_);
@@ -4354,6 +4368,7 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   TxnCtx* ctx_{nullptr};
   string table_name_;
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_;
+  std::weak_ptr<const Insert> returning_insert_;
   std::shared_ptr<std::atomic<uint64_t>> pending_commit_rows_;
   page_id_t first_pid_{0};
   bool resolved_first_pid_{false};
@@ -4365,6 +4380,8 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
 }  // namespace
 
 Executor SqlEngine::MaybeWrapDmlFreshnessTracker(TxnCtx& ctx, Executor exec) {
+  std::weak_ptr<const Insert> returning_insert =
+      std::exchange(last_dml_returning_insert_, {});
   if (exec && database_ != nullptr && !last_dml_table_.empty() &&
       last_statement_type_.has_value() &&
       (*last_statement_type_ == StatementType::kInsert ||
@@ -4373,7 +4390,7 @@ Executor SqlEngine::MaybeWrapDmlFreshnessTracker(TxnCtx& ctx, Executor exec) {
        *last_statement_type_ == StatementType::kMerge)) {
     return Executor(make_shared<DmlFreshnessTrackerExecutor>(
         std::move(exec), database_, &ctx, AsciiToLower(last_dml_table_),
-        ce_feedback_, last_dml_has_returning_));
+        ce_feedback_, last_dml_has_returning_, std::move(returning_insert)));
   }
   return exec;
 }
@@ -4394,6 +4411,7 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
   last_dml_has_returning_ = false;
+  last_dml_returning_insert_.reset();
 
   const auto wrap_res = [&](StatusOr<Executor> res) -> StatusOr<Executor> {
     if (res.HasValue()) {
@@ -4457,6 +4475,7 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
   last_dml_has_returning_ = false;
+  last_dml_returning_insert_.reset();
   fused_sibling_aggregates_ = 0;
   cte_restriction_pushdowns_ = 0;
   inner_prefix_pullups_ = 0;

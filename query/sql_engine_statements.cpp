@@ -3564,6 +3564,7 @@ ExecOr SqlEngine::ExecuteInsert(
                    GetTableOrErr(ctx, insert.TableName(), &last_error_));
   last_dml_table_ = insert.TableName();
   last_dml_has_returning_ = insert.HasReturning();
+  last_dml_returning_insert_.reset();
   const Schema& schema = table->GetSchema();
   ctx.NoteBulkInsertTable(schema.Name());
   const size_t width = schema.ColumnCount();
@@ -3902,11 +3903,14 @@ ExecOr SqlEngine::ExecuteInsert(
             make_shared<ValuesPlan>(schema, std::move(rows)), ctx, {}));
     input = std::move(values);
   }
-  return Executor(make_shared<Insert>(ctx.txn_, table.get(), std::move(input),
-                                      exec_mode, CompliancePrimaryKeyMode(),
-                                      offsets, insert.AssertRowsModified(),
-                                      std::move(fks), std::move(refs),
-                                      std::move(oc_cfg), std::move(returning)));
+  auto ins = make_shared<Insert>(
+      ctx.txn_, table.get(), std::move(input), exec_mode,
+      CompliancePrimaryKeyMode(), offsets, insert.AssertRowsModified(),
+      std::move(fks), std::move(refs), std::move(oc_cfg), std::move(returning));
+  if (last_dml_has_returning_) {
+    last_dml_returning_insert_ = ins;
+  }
+  return Executor(std::move(ins));
 }
 
 ExecOr SqlEngine::ExecuteUpdate(
@@ -4648,6 +4652,7 @@ ExecOr SqlEngine::ExecuteExplain(
   last_statement_type_ = ST::kSelect;
   last_dml_table_.clear();
   last_dml_has_returning_ = false;
+  last_dml_returning_insert_.reset();
   // Track non-outer, non-CTE base tables (by alias) for JoinElimination tag.
   vector<Str> base_tables;
   bool has_inner = false;
@@ -4679,6 +4684,7 @@ ExecOr SqlEngine::ExecuteExplain(
     last_statement_type_ = ST::kSelect;
     last_dml_table_.clear();
     last_dml_has_returning_ = false;
+    last_dml_returning_insert_.reset();
     result_column_names_ = {"QUERY PLAN"};
     result_column_types_ = {VT::kVarChar};
     result_columns_.clear();

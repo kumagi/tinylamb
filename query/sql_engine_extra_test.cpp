@@ -7120,4 +7120,80 @@ TEST_F(SqlEngineExtraTest, OrderByImmutableExprAliasKeepsTopNAndLimit) {
   ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, InsertReturningEarlyStopRecordsFullBufferedCount) {
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup, "CREATE TABLE ire_t (id INT64)");
+    RunSql(engine_.get(), &setup, "ANALYZE ire_t");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  {
+    TransactionContext tx = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, ins,
+        engine_->Prepare(
+            tx, "INSERT INTO ire_t VALUES (1),(2),(3),(4),(5) THEN RETURN id"));
+    DataChunk chunk;
+    EXPECT_EQ(ins->NextBatch(&chunk, 1), 1U);
+    ASSERT_EQ(ins->GetStatus(), Status::kSuccess);
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t after_five = database_->TablePendingMutations("ire_t");
+
+  {
+    TransactionContext an = database_->BeginContext();
+    RunSql(engine_.get(), &an, "ANALYZE ire_t");
+    ASSERT_EQ(an.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext tx = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, ins,
+        engine_->Prepare(tx,
+                         "INSERT INTO ire_t "
+                         "SELECT x FROM UNNEST(GENERATE_ARRAY(1, 1200)) AS x "
+                         "THEN RETURN id"));
+    DataChunk chunk;
+    EXPECT_EQ(ins->NextBatch(&chunk, kDefaultVectorSize), kDefaultVectorSize);
+    ASSERT_EQ(ins->GetStatus(), Status::kSuccess);
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t after_batch = database_->TablePendingMutations("ire_t");
+
+  {
+    TransactionContext tx = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, ins,
+        engine_->Prepare(
+            tx, "INSERT INTO ire_t VALUES (1),(2),(3),(4),(5) THEN RETURN id"));
+    DataChunk chunk;
+    size_t pulled = 0;
+    while (ins->NextBatch(&chunk, 1) > 0) {
+      pulled += chunk.Size();
+      chunk = DataChunk{};
+    }
+    ASSERT_EQ(ins->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(pulled, 5U);
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t after_drain = database_->TablePendingMutations("ire_t");
+
+  {
+    TransactionContext ab = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, ins,
+        engine_->Prepare(
+            ab, "INSERT INTO ire_t VALUES (1),(2),(3) THEN RETURN id"));
+    DataChunk chunk;
+    EXPECT_EQ(ins->NextBatch(&chunk, 1), 1U);
+    ASSERT_EQ(ab.Abort(), Status::kSuccess);
+  }
+
+  EXPECT_EQ(after_five, 5U);
+  EXPECT_EQ(after_batch, 1200U);
+  EXPECT_EQ(after_drain, 1205U);
+  EXPECT_EQ(database_->TablePendingMutations("ire_t"), 1205U);
+}
+
 }  // namespace tinylamb
