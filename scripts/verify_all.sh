@@ -28,4 +28,48 @@ cmake --build "$build_dir" -j"$jobs"
   python3 "$root/scripts/check_lean_refs.py" --root "$root"
   python3 "$root/scripts/check_tlaplus.py" --root "$root"
   python3 "$root/scripts/check_code_budget.py" --root "$root"
+  wiring_args=(--root "$root" --strict-stale)
+  if [[ -n "${WIRING_PHASE:-}" ]]; then
+    wiring_args+=(--phase "$WIRING_PHASE")
+  fi
+  if [[ "${FORBID_PIPELINE_DATACHUNK:-0}" == "1" ]]; then
+    wiring_args+=(--forbid-pipeline-datachunk)
+  fi
+  python3 "$root/scripts/check_wiring.py" "${wiring_args[@]}"
+
+  # Optional runtime/IR hard gates (enabled via env vars, matching JOBS/CTEST_JOBS).
+  if [[ "${RUN_RULE_REACHABILITY:-0}" == "1" ]]; then
+    rr_args=(--binary "$build_dir/tinylamb" --doc "$root/docs/ir/77-optimization-rules.md")
+    if [[ "${RULE_REACHABILITY_CHECK_DOC:-0}" == "1" ]]; then
+      rr_args+=(--check-doc)
+    fi
+    if [[ "${RULE_REACHABILITY_REPORT_ONLY:-0}" == "1" ]]; then
+      rr_args+=(--report-only)
+    fi
+    if [[ -n "${JIT_IR_DUMP_DIR:-}" && "${RUN_JIT_IR_GATE:-0}" == "1" ]]; then
+      rr_args+=(--jit-dump-dir "$JIT_IR_DUMP_DIR")
+    fi
+    if [[ -n "${RULE_REACHABILITY_JSON:-}" ]]; then
+      rr_args+=(--json "$RULE_REACHABILITY_JSON")
+    fi
+    python3 "$root/scripts/check_rule_reachability.py" "${rr_args[@]}"
+  fi
+
+  if [[ "${RUN_JIT_IR_GATE:-0}" == "1" ]]; then
+    if [[ -z "${JIT_IR_DUMP_DIR:-}" ]]; then
+      echo "verify_all.sh error: RUN_JIT_IR_GATE=1 requires JIT_IR_DUMP_DIR to be set" >&2
+      exit 2
+    fi
+    jit_args=(--root "$root" --dump-dir "$JIT_IR_DUMP_DIR")
+    if [[ -n "${JIT_IR_GATE:-}" ]]; then
+      jit_args+=(--gate "$JIT_IR_GATE")
+    fi
+    if [[ -n "${JIT_IR_BASELINE:-}" ]]; then
+      jit_args+=(--baseline "$JIT_IR_BASELINE")
+    fi
+    if [[ -n "${JIT_IR_JSON:-}" ]]; then
+      jit_args+=(--json "$JIT_IR_JSON")
+    fi
+    python3 "$root/scripts/check_jit_ir_gate.py" "${jit_args[@]}"
+  fi
 } 2>&1 | tee "$log_file"
