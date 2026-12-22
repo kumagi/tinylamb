@@ -5063,4 +5063,50 @@ TEST_F(OptimizerTest, RewriteTypedArithmeticAppliesToOrderByMatchingSelect) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest, DecorrelatedSingleTableScanLoadsFreshTlcsStats) {
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, outer,
+        rs_->CreateTable(
+            ctx, Schema("TlcsDecOuter", {Column("id", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, inner,
+        rs_->CreateTable(
+            ctx, Schema("TlcsDecInner", {Column("oid", ValueType::kInt64),
+                                         Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 40; ++i) {
+      ASSERT_SUCCESS(outer.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          inner.Insert(ctx.txn_, Row({Value(i % 40), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext stx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(stx, "TlcsDecOuter"));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CompactTableToTlcs(ctx, "TlcsDecInner"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::vector<Row> rows =
+      ExecSqlRows(*rs_,
+                  "EXPLAIN SELECT o.id FROM TlcsDecOuter o WHERE EXISTS "
+                  "(SELECT 1 FROM TlcsDecInner i WHERE i.oid = o.id)");
+  std::string explain;
+  for (const Row& r : rows) {
+    explain.append(r[0].value.varchar_value);
+    explain.push_back('\n');
+  }
+
+  EXPECT_NE(explain.find("TlcsDecInner"), std::string::npos) << explain;
+  EXPECT_NE(explain.find("rows_est=200 access_rows=200"), std::string::npos)
+      << explain;
+}
+
 }  // namespace tinylamb

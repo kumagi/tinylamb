@@ -4045,6 +4045,53 @@ void ApplyOptimizerOptionsToRuleContext(const OptimizerOptions& opts,
   rctx->cardinality_oracle = opts.cardinality_oracle;
   rctx->ce_feedback = opts.ce_feedback;
 }
+
+void MaybeLoadFreshTlcsStats(const Table& tbl,
+                             std::shared_ptr<TableStatistics>* st) {
+  const uint64_t gen = tbl.LayoutGeneration();
+  if ((*st)->IsMeasured() && (gen == 0 || (*st)->LayoutGeneration() == gen)) {
+    return;
+  }
+  const Schema& tsc = tbl.GetSchema();
+  const auto try_load_tlcs = [&](std::string_view encoded,
+                                 uint64_t total_rows) -> bool {
+    if (encoded.empty() || gen == 0 || tbl.RowsRewrittenInPlace()) {
+      return false;
+    }
+    auto decoded = DecodeTlcsStats(encoded, tsc.ColumnCount());
+    if (!decoded.has_value() || !decoded->is_measured ||
+        tbl.LayoutGeneration() != gen) {
+      return false;
+    }
+    for (size_t i = 0; i < tsc.ColumnCount(); ++i) {
+      if (tsc.GetColumn(i).IsVector() && total_rows > 0 &&
+          !decoded->columns[i].VectorStats().has_value()) {
+        return false;
+      }
+    }
+    auto live = std::make_shared<TableStatistics>(tsc);
+    live->Assign(static_cast<size_t>(total_rows), std::move(decoded->columns),
+                 gen, decoded->is_measured, std::move(decoded->row_sample),
+                 std::move(decoded->functional_deps));
+    *st = std::move(live);
+    return true;
+  };
+  bool loaded = false;
+  if (const auto lstable = tbl.GetLSTableStore();
+      lstable != nullptr && lstable->is_persistent_tlcs &&
+      lstable->layout_generation == gen &&
+      lstable->first_pid == tbl.FirstPageId()) {
+    loaded =
+        try_load_tlcs(lstable->serialized_column_stats, lstable->total_rows);
+  }
+  if (!loaded) {
+    if (const auto tlcs = tbl.GetBackingTlcsStore();
+        tlcs != nullptr && tlcs->LayoutGeneration() == gen &&
+        tlcs->FirstPageId() == tbl.FirstPageId()) {
+      (void)try_load_tlcs(tlcs->SerializedColumnStats(), tlcs->TotalRows());
+    }
+  }
+}
 }  // namespace
 
 StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
@@ -4275,49 +4322,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     const Str& phys = PhysName(input_query.aliases_, rel);
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl, ctx.GetTable(phys));
     ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, st, ctx.GetStats(phys));
-    const uint64_t gen = tbl->LayoutGeneration();
-    if (!st->IsMeasured() || (gen != 0 && st->LayoutGeneration() != gen)) {
-      const Schema& tsc = tbl->GetSchema();
-      const auto try_load_tlcs = [&](std::string_view encoded,
-                                     uint64_t total_rows) -> bool {
-        if (encoded.empty() || gen == 0 || tbl->RowsRewrittenInPlace()) {
-          return false;
-        }
-        auto decoded = DecodeTlcsStats(encoded, tsc.ColumnCount());
-        if (!decoded.has_value() || !decoded->is_measured ||
-            tbl->LayoutGeneration() != gen) {
-          return false;
-        }
-        for (size_t i = 0; i < tsc.ColumnCount(); ++i) {
-          if (tsc.GetColumn(i).IsVector() && total_rows > 0 &&
-              !decoded->columns[i].VectorStats().has_value()) {
-            return false;
-          }
-        }
-        auto live = std::make_shared<TableStatistics>(tsc);
-        live->Assign(static_cast<size_t>(total_rows),
-                     std::move(decoded->columns), gen, decoded->is_measured,
-                     std::move(decoded->row_sample),
-                     std::move(decoded->functional_deps));
-        st = std::move(live);
-        return true;
-      };
-      bool loaded = false;
-      if (const auto lstable = tbl->GetLSTableStore();
-          lstable != nullptr && lstable->is_persistent_tlcs &&
-          lstable->layout_generation == gen &&
-          lstable->first_pid == tbl->FirstPageId()) {
-        loaded = try_load_tlcs(lstable->serialized_column_stats,
-                               lstable->total_rows);
-      }
-      if (!loaded) {
-        if (const auto tlcs = tbl->GetBackingTlcsStore();
-            tlcs != nullptr && tlcs->LayoutGeneration() == gen &&
-            tlcs->FirstPageId() == tbl->FirstPageId()) {
-          (void)try_load_tlcs(tlcs->SerializedColumnStats(), tlcs->TotalRows());
-        }
-      }
-    }
+    MaybeLoadFreshTlcsStats(*tbl, &st);
     in_sc = in_sc + BuildRelSchema(tbl->GetSchema(), rel, true, &input_query);
     rctx.tables.emplace(rel, std::move(tbl));
     rctx.statistics.emplace(rel, std::move(st));
@@ -5157,6 +5162,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         if (tbl_or.HasValue() && st_or.HasValue()) {
           std::shared_ptr<Table> tbl = std::move(tbl_or).MoveValue();
           std::shared_ptr<TableStatistics> st = std::move(st_or).MoveValue();
+          MaybeLoadFreshTlcsStats(*tbl, &st);
           std::unordered_map<Str, Col> inner_col_map;
           std::unordered_map<Str, Col> inner_only_col_map;
           const Schema& tsc = tbl->GetSchema();
