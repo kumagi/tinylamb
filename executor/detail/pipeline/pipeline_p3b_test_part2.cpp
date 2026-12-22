@@ -16955,5 +16955,266 @@ TEST(PipelineP3bTest, TileViewDictBillingTrueUpAndGroupAggBoundsCheck) {
             StatusCode::kInvalidArgument);
 }
 
+TEST(PipelineP3bTest, CompactStatePartialCombineFinalExactAndSpill) {
+  auto make_agg = [](AggregationType at, const char* col, PartialAggMode mode) {
+    auto expr = std::make_shared<AggregateExpression>(at, ColumnValueExp(col),
+                                                      /*distinct=*/false);
+    expr->SetPartialMode(mode);
+    return Expression(std::move(expr));
+  };
+  auto run_stage = [&](const Schema& in_schema, const Schema& out_schema,
+                       const std::vector<Expression>& aggs,
+                       const std::vector<DataChunk>& chunks, size_t dop,
+                       bool force_spill) -> StatusOr<std::vector<Row>> {
+    TestKnobsGuard guard(size_t{4} << 20, force_spill);
+    ASSIGN_OR_RETURN(QueryMemoryGrant, grant,
+                     QueryMemoryCoordinator::Global().AcquireGrant(
+                         size_t{4} << 20, size_t{64} << 10));
+    PipelineContext ctx(nullptr, std::move(grant), dop);
+    OocGroupAggSink sink(in_schema, {ColumnValueExp("k")}, aggs, out_schema);
+    EXPECT_TRUE(sink.WillTryCompactMode());
+    RETURN_IF_FAIL(sink.Init(&ctx, dop));
+    for (size_t i = 0; i < chunks.size(); ++i) {
+      RETURN_IF_FAIL(TestConsumeChunk(sink, &ctx, i % dop, chunks[i]));
+    }
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
+    RETURN_IF_FAIL(src->Open(&ctx));
+    std::vector<Row> rows;
+    while (true) {
+      DataChunk out;
+      ASSIGN_OR_RETURN(bool, got, TestNextChunk(*src, &ctx, &out, 64));
+      if (!got) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        rows.push_back(out.RowAt(r));
+      }
+    }
+    return rows;
+  };
+  const Schema raw_schema(
+      "r", {Column("k", ValueType::kInt64), Column("xi", ValueType::kInt64),
+            Column("xd", ValueType::kDouble)});
+  const Schema partial_schema(
+      "p", {Column("k", ValueType::kInt64), Column("si", ValueType::kBytes),
+            Column("ai", ValueType::kBytes), Column("sd", ValueType::kBytes),
+            Column("ad", ValueType::kBytes)});
+  const Schema final_schema(
+      "f", {Column("k", ValueType::kInt64), Column("si", ValueType::kInt64),
+            Column("ai", ValueType::kDouble), Column("sd", ValueType::kDouble),
+            Column("ad", ValueType::kDouble)});
+  const std::vector<Expression> p_aggs = {
+      make_agg(AggregationType::kSum, "xi", PartialAggMode::kPartial),
+      make_agg(AggregationType::kAvg, "xi", PartialAggMode::kPartial),
+      make_agg(AggregationType::kSum, "xd", PartialAggMode::kPartial),
+      make_agg(AggregationType::kAvg, "xd", PartialAggMode::kPartial),
+  };
+  const std::vector<Expression> c_aggs = {
+      make_agg(AggregationType::kSum, "si", PartialAggMode::kCombine),
+      make_agg(AggregationType::kAvg, "ai", PartialAggMode::kCombine),
+      make_agg(AggregationType::kSum, "sd", PartialAggMode::kCombine),
+      make_agg(AggregationType::kAvg, "ad", PartialAggMode::kCombine),
+  };
+  const std::vector<Expression> f_aggs = {
+      make_agg(AggregationType::kSum, "si", PartialAggMode::kFinal),
+      make_agg(AggregationType::kAvg, "ai", PartialAggMode::kFinal),
+      make_agg(AggregationType::kSum, "sd", PartialAggMode::kFinal),
+      make_agg(AggregationType::kAvg, "ad", PartialAggMode::kFinal),
+  };
+
+  DataChunk c0(raw_schema);
+  c0.Append(Row({Value(int64_t{1}), Value(int64_t{10}), Value(1e16)}));
+  c0.Append(Row({Value(int64_t{1}), Value(int64_t{20}), Value(1.0)}));
+  c0.Append(Row({Value(int64_t{2}), Value(), Value()}));
+  c0.Append(Row({Value(int64_t{3}), Value(int64_t{0}), Value(-0.0)}));
+  DataChunk c1(raw_schema);
+  c1.Append(Row({Value(int64_t{1}), Value(), Value(-1e16)}));
+  c1.Append(Row({Value(int64_t{3}), Value(int64_t{4}), Value(-0.0)}));
+  c1.Append(Row({Value(int64_t{4}), Value(int64_t{5}),
+                 Value(std::numeric_limits<double>::infinity())}));
+
+  for (bool spill : {false, true}) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, p_rows,
+                          run_stage(raw_schema, partial_schema, p_aggs,
+                                    {c0, c1}, /*dop=*/2, spill));
+    DataChunk p_chunk(partial_schema);
+    for (const Row& r : p_rows) {
+      for (size_t ci = 0; ci < r.Count(); ++ci) {
+        ASSERT_TRUE(r[ci].IsNull() ||
+                    r[ci].type == partial_schema.GetColumn(ci).Type())
+            << "spill=" << spill << " col=" << ci
+            << " got=" << ValueTypeToString(r[ci].type) << " want="
+            << ValueTypeToString(partial_schema.GetColumn(ci).Type());
+      }
+      p_chunk.Append(r);
+    }
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, c_rows,
+                          run_stage(partial_schema, partial_schema, c_aggs,
+                                    {p_chunk}, /*dop=*/2, spill));
+    DataChunk c_chunk(partial_schema);
+    for (const Row& r : c_rows) c_chunk.Append(r);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, f_rows,
+                          run_stage(partial_schema, final_schema, f_aggs,
+                                    {c_chunk}, /*dop=*/1, spill));
+    std::unordered_map<int64_t, Row> by_k;
+    for (const Row& r : f_rows) by_k.emplace(r[0].AsInt64(), r);
+
+    ASSERT_EQ(by_k.size(), 4U);
+    EXPECT_EQ(by_k.at(1)[1].AsInt64(), 30);
+    EXPECT_DOUBLE_EQ(by_k.at(1)[2].AsDouble(), 15.0);
+    EXPECT_DOUBLE_EQ(by_k.at(1)[3].AsDouble(), 1.0);
+    EXPECT_DOUBLE_EQ(by_k.at(1)[4].AsDouble(), 1.0 / 3.0);
+    EXPECT_TRUE(by_k.at(2)[1].IsNull());
+    EXPECT_TRUE(by_k.at(2)[2].IsNull());
+    EXPECT_TRUE(by_k.at(2)[3].IsNull());
+    EXPECT_TRUE(by_k.at(2)[4].IsNull());
+    EXPECT_EQ(by_k.at(3)[1].AsInt64(), 4);
+    EXPECT_DOUBLE_EQ(by_k.at(3)[2].AsDouble(), 2.0);
+    EXPECT_DOUBLE_EQ(by_k.at(3)[3].AsDouble(), 0.0);
+    EXPECT_TRUE(std::signbit(by_k.at(3)[3].AsDouble()));
+    EXPECT_TRUE(std::isinf(by_k.at(4)[3].AsDouble()));
+  }
+
+  // INT64 SUM overflow must be deferred past kPartial and kCombine to kFinal.
+  const Schema ovf_in(
+      "o", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema ovf_p(
+      "op", {Column("k", ValueType::kInt64), Column("s", ValueType::kBytes)});
+  const Schema ovf_f(
+      "of", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  DataChunk ovf_chunk(ovf_in);
+  ovf_chunk.Append(Row({Value(int64_t{1}), Value(INT64_MAX)}));
+  ovf_chunk.Append(Row({Value(int64_t{1}), Value(int64_t{1})}));
+
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ovf_partial,
+                        run_stage(ovf_in, ovf_p,
+                                  {make_agg(AggregationType::kSum, "x",
+                                            PartialAggMode::kPartial)},
+                                  {ovf_chunk}, 1, false));
+  DataChunk ovf_p_chunk(ovf_p);
+  for (const Row& r : ovf_partial) ovf_p_chunk.Append(r);
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ovf_combined,
+                        run_stage(ovf_p, ovf_p,
+                                  {make_agg(AggregationType::kSum, "s",
+                                            PartialAggMode::kCombine)},
+                                  {ovf_p_chunk}, 1, false));
+  DataChunk ovf_c_chunk(ovf_p);
+  for (const Row& r : ovf_combined) ovf_c_chunk.Append(r);
+  auto ovf_final =
+      run_stage(ovf_p, ovf_f,
+                {make_agg(AggregationType::kSum, "s", PartialAggMode::kFinal)},
+                {ovf_c_chunk}, 1, false);
+
+  EXPECT_EQ(ovf_final.GetStatus().GetCode(), StatusCode::kIsInfinity);
+
+  // Truncated/corrupt partial blob must demote cleanly and return kCorrupt.
+  DataChunk bad_chunk(ovf_p);
+  bad_chunk.Append(Row({Value(int64_t{1}), Value::Bytes("short")}));
+  auto bad_final =
+      run_stage(ovf_p, ovf_f,
+                {make_agg(AggregationType::kSum, "s", PartialAggMode::kFinal)},
+                {bad_chunk}, 1, false);
+
+  EXPECT_EQ(bad_final.GetStatus().GetCode(), StatusCode::kCorrupt);
+}
+
+TEST(PipelineP3bTest, UniqueReduceOpStreamsRollupFinalAndPreservesSemantics) {
+  const std::string prefix = "p3b_uniq_red_" + RandomString();
+  auto db_or = Database::Create(prefix);
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+  ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) {
+      out.push_back(std::move(row));
+    }
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_TRUE(run_sql(tx,
+                        "CREATE TABLE ur_t(a STRING, b STRING, x INT64, "
+                        "y DOUBLE, z NUMERIC);")
+                    .HasValue());
+    ASSERT_TRUE(run_sql(tx,
+                        "INSERT INTO ur_t VALUES "
+                        "('p1','c1',10,1e16,NUMERIC '1.5'),"
+                        "('p1','c1',20,1.0,NUMERIC '2.5'),"
+                        "('p1','c1',NULL,-1e16,NULL),"
+                        "('p1','c2',5,-0.0,NUMERIC '3.0'),"
+                        "(NULL,'c1',7,2.0,NUMERIC '4.0');")
+                    .HasValue());
+    ASSERT_TRUE(
+        run_sql(tx, "CREATE TABLE ur_empty(a STRING, x INT64);").HasValue());
+    ASSERT_TRUE(
+        run_sql(tx, "CREATE TABLE ur_ovf(a INT64, x INT64);").HasValue());
+    ASSERT_TRUE(run_sql(tx,
+                        "INSERT INTO ur_ovf VALUES "
+                        "(1, 9223372036854775807), (1, 1);")
+                    .HasValue());
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, explain_rows,
+      run_sql(ro,
+              "EXPLAIN ANALYZE SELECT a, b, SUM(x), AVG(x), AVG(y), "
+              "SUM(z), COUNT(*) FROM ur_t GROUP BY ROLLUP(a, b) "
+              "ORDER BY a NULLS LAST, b NULLS LAST;"));
+  std::string explain;
+  for (const Row& r : explain_rows) {
+    explain += std::string(r[0].AsStringView()) + "\n";
+  }
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, got,
+      run_sql(ro,
+              "SELECT a, b, SUM(x), AVG(x), AVG(y), SUM(z), COUNT(*) "
+              "FROM ur_t GROUP BY ROLLUP(a, b) "
+              "ORDER BY a NULLS LAST, b NULLS LAST;"));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, empty_res,
+      run_sql(ro,
+              "SELECT a, SUM(x), COUNT(*) FROM ur_empty GROUP BY "
+              "ROLLUP(a);"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, red_explain_rows,
+                        run_sql(ro,
+                                "EXPLAIN SELECT a, SUM(s) FROM "
+                                "(SELECT a, SUM(x) AS s FROM ur_t GROUP BY a) "
+                                "GROUP BY a;"));
+  std::string red_explain;
+  for (const Row& r : red_explain_rows) {
+    red_explain += std::string(r[0].AsStringView()) + "\n";
+  }
+  auto ovf_res =
+      run_sql(ro, "SELECT a, SUM(x) FROM ur_ovf GROUP BY ROLLUP(a);");
+
+  EXPECT_NE(explain.find("legacy_source_ms=0"), std::string::npos) << explain;
+  EXPECT_NE(explain.find("strategy=unique_reduce"), std::string::npos)
+      << explain;
+  EXPECT_NE(red_explain.find("strategy=unique_reduce"), std::string::npos)
+      << red_explain;
+  ASSERT_EQ(got.size(), 6U) << "explain:\n" << explain;
+  EXPECT_EQ(got[0][0], Value("p1"));
+  EXPECT_EQ(got[0][1], Value("c1"));
+  EXPECT_EQ(got[0][2], Value(int64_t{30}));
+  EXPECT_DOUBLE_EQ(got[0][3].AsDouble(), 15.0);
+  EXPECT_DOUBLE_EQ(got[0][4].AsDouble(), 1.0 / 3.0);
+  EXPECT_EQ(got[0][6], Value(int64_t{3}));
+  ASSERT_EQ(empty_res.size(), 1U);
+  EXPECT_TRUE(empty_res[0][0].IsNull());
+  EXPECT_TRUE(empty_res[0][1].IsNull());
+  EXPECT_EQ(empty_res[0][2], Value(int64_t{0}));
+  EXPECT_FALSE(ovf_res.HasValue());
+  EXPECT_EQ(ovf_res.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb
