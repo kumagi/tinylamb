@@ -12,12 +12,14 @@
 #include <sstream>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
+#include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
@@ -2055,6 +2057,333 @@ void PipelineGraph::RequirePublication(size_t writer,
   }
 }
 
+namespace {
+
+[[nodiscard]] uint64_t HashPartitionKey(
+    const Row& row, std::span<const PartitionKeyColumn> spec) noexcept {
+  uint64_t h = 0x9e3779b97f4a7c15ULL;
+  for (const auto& key : spec) {
+    Value v = row[key.slot];
+    if (key.collation == Collation::kCaseInsensitive && !v.IsNull() &&
+        v.type == ValueType::kVarChar) {
+      v = ApplyCollation(v, Collation::kCaseInsensitive);
+    }
+    const uint64_t ch =
+        static_cast<uint64_t>(relational_detail::DistinctValueHash{}(v));
+    h = SplitMix64Finalizer(h ^
+                            (ch + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
+  }
+  return h;
+}
+
+[[nodiscard]] const PipelinePartitionChain* FindPartitionChain(
+    std::span<const std::shared_ptr<const PipelinePartitionChain>> chains,
+    size_t stage_begin) noexcept {
+  for (const auto& chain : chains) {
+    if (chain && chain->stage_begin == stage_begin) return chain.get();
+  }
+  return nullptr;
+}
+
+// L12 PartitionWiseStageChain runtime source. Seals the partitioned input
+// stream via RecursivePartitioner (with recursive skew splitting and fallback)
+// before running each non-empty partition through every chained stage in
+// sequence and releasing partition p via R10 before opening partition p + 1.
+class PartitionWiseChainSource final : public PipelineSource {
+ public:
+  PartitionWiseChainSource(std::shared_ptr<const PipelinePartitionChain> chain,
+                           std::shared_ptr<PipelineSource> input_source,
+                           std::vector<std::shared_ptr<PipelineOperator>> ops)
+      : chain_(std::move(chain)),
+        input_source_(std::move(input_source)),
+        input_ops_(std::move(ops)) {}
+
+  ~PartitionWiseChainSource() override { ReleaseAll(); }
+
+  Status Open(PipelineContext* ctx) override {
+    if (opened_) return Status::kSuccess;
+    if (!chain_ || !ctx || !input_source_) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid PartitionWiseChainSource state");
+    }
+    if (!chain_->inputs_sealed) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "L12 partition chain inputs are not sealed (kReady)");
+    }
+    if (chain_->requires_global_order) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "L12 partition chain cannot satisfy global order");
+    }
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    const size_t budget =
+        chain_->partition_budget_bytes > 0
+            ? chain_->partition_budget_bytes
+            : std::max<size_t>(size_t{64} << 10, ctx->OperatorBudgetBytes());
+    RecursivePartitioner::Options opts{
+        .spill_store = &ctx->spill_store,
+        .memory_budget_bytes = budget,
+        .grant = &ctx->grant,
+        .max_depth = chain_->max_depth,
+        .force_spill = chain_->force_spill,
+    };
+    const auto& key_spec = chain_->key_spec;
+    RecursivePartitioner partitioner(opts,
+                                     [&key_spec](const Row& row) noexcept {
+                                       return HashPartitionKey(row, key_spec);
+                                     });
+
+    RETURN_IF_FAIL(input_source_->Open(ctx));
+    for (const auto& op : input_ops_) {
+      RETURN_IF_FAIL(op->Open(ctx));
+    }
+    auto add_chunk = [&](const DataChunk& chunk) -> Status {
+      for (size_t r = 0; r < chunk.Size(); ++r) {
+        Row row = chunk.RowAt(r);
+        for (const auto& key : key_spec) {
+          if (key.slot >= row.Count()) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "L12 partition key slot out of range");
+          }
+        }
+        RETURN_IF_FAIL(partitioner.AddRow(std::move(row)));
+      }
+      return Status::kSuccess;
+    };
+    DataChunk batch;
+    DataChunk scratch;
+    bool exhausted = false;
+    while (!exhausted) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      ASSIGN_OR_RETURN(
+          bool, more,
+          input_source_->NextBatch(ctx, &batch, kDefaultVectorSize));
+      if (!more) break;
+      if (batch.Empty()) continue;
+      if (input_ops_.empty()) {
+        RETURN_IF_FAIL(add_chunk(batch));
+        continue;
+      }
+      const DataChunk* cur = &batch;
+      for (size_t i = 0; i < input_ops_.size(); ++i) {
+        DataChunk* dst = (cur == &batch) ? &scratch : &batch;
+        bool passed = false;
+        RETURN_IF_FAIL(input_ops_[i]->ProcessPassThrough(ctx, *cur, dst,
+                                                         &exhausted, &passed));
+        if (!passed) cur = dst;
+        if (exhausted || cur->Empty()) break;
+      }
+      if (!cur->Empty()) RETURN_IF_FAIL(add_chunk(*cur));
+    }
+    for (const auto& op : input_ops_) op->ReleaseScratch();
+    input_ops_.clear();
+    input_source_.reset();
+
+    leaves_ = PartitionLeafSet(&ctx->spill_store);
+    const Status fin_st = partitioner.Finalize(&leaves_);
+    if (!fin_st.ok()) {
+      leaves_.DropAll();
+      return fin_st;
+    }
+    if (chain_->telemetry) {
+      uint64_t splits = 0;
+      for (const auto& leaf : leaves_.leaves) {
+        if (leaf.depth > 0) ++splits;
+      }
+      chain_->telemetry->skew_splits.fetch_add(splits,
+                                               std::memory_order_relaxed);
+      chain_->telemetry->skew_fallbacks.fetch_add(
+          partitioner.SkewFallbackCount(), std::memory_order_relaxed);
+      UpdateMax(chain_->telemetry->max_depth_observed,
+                static_cast<uint64_t>(partitioner.MaxObservedDepth()));
+    }
+    opened_ = true;
+    return Status::kSuccess;
+  }
+
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
+                           size_t max_rows) override {
+    if (!opened_) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PartitionWiseChainSource used before Open");
+    }
+    out->Reset();
+    for (;;) {
+      if (!active_source_) {
+        const Status open_st = OpenNextPartition(ctx);
+        if (!open_st.ok()) {
+          ReleaseAll();
+          return open_st;
+        }
+        if (!active_source_) return false;
+      }
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      StatusOr<bool> more = active_source_->NextBatch(ctx, out, max_rows);
+      if (!more.HasValue()) {
+        ReleaseAll();
+        return more.GetStatus();
+      }
+      if (!more.Value()) {
+        ReleaseActivePartition();
+        continue;
+      }
+      if (!out->Empty()) return true;
+    }
+  }
+
+  [[nodiscard]] std::string Describe() const override {
+    if (!chain_) return "PartitionWiseChain";
+    std::ostringstream out;
+    out << "PartitionWiseChain(stages=[" << chain_->stage_begin << ","
+        << chain_->stage_end << "),keys=" << chain_->key_spec.size()
+        << ",max_depth=" << chain_->max_depth;
+    if (chain_->telemetry) {
+      out << ",executed="
+          << chain_->telemetry->partitions_executed.load(
+                 std::memory_order_relaxed)
+          << ",released="
+          << chain_->telemetry->partitions_released.load(
+                 std::memory_order_relaxed)
+          << ",skew_fallbacks="
+          << chain_->telemetry->skew_fallbacks.load(std::memory_order_relaxed);
+    }
+    out << ")";
+    return out.str();
+  }
+
+ private:
+  static void UpdateMax(std::atomic<uint64_t>& target,
+                        uint64_t value) noexcept {
+    uint64_t cur = target.load(std::memory_order_relaxed);
+    while (cur < value &&
+           !target.compare_exchange_weak(cur, value, std::memory_order_relaxed,
+                                         std::memory_order_relaxed)) {
+    }
+  }
+
+  void ReleaseActivePartition() noexcept {
+    if (!active_source_) return;
+    active_source_.reset();
+    if (live_partitions_ > 0) --live_partitions_;
+    if (chain_ && chain_->telemetry) {
+      chain_->telemetry->partitions_released.fetch_add(
+          1, std::memory_order_relaxed);
+    }
+  }
+
+  void ReleaseAll() noexcept {
+    ReleaseActivePartition();
+    leaves_.DropAll();
+    input_ops_.clear();
+    input_source_.reset();
+  }
+
+  Status OpenNextPartition(PipelineContext* ctx) {
+    while (next_leaf_ < leaves_.leaves.size()) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      const size_t leaf_idx = next_leaf_++;
+      const PartitionLeaf leaf = leaves_.leaves[leaf_idx];
+      if (leaf.row_count == 0) {
+        leaves_.DropLeaf(leaf_idx);
+        continue;
+      }
+      if (chain_->telemetry) {
+        chain_->telemetry->partitions_executed.fetch_add(
+            1, std::memory_order_relaxed);
+        ++live_partitions_;
+        UpdateMax(chain_->telemetry->peak_live_partitions, live_partitions_);
+        UpdateMax(chain_->telemetry->peak_partition_bytes,
+                  leaf.estimated_bytes);
+      }
+
+      const size_t num_stages = chain_->stage_sinks.size();
+      std::shared_ptr<PipelineSource> stage_src;
+      for (size_t s = 0; s < num_stages; ++s) {
+        ASSIGN_OR_RETURN(
+            std::shared_ptr<PipelineSink>, sink,
+            chain_->stage_sinks[s](ctx, leaf_idx, leaf.skew_fallback));
+        if (!sink) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "L12 stage sink factory returned null");
+        }
+        RETURN_IF_FAIL(sink->Init(ctx, 1));
+        if (leaf.skew_fallback) {
+          RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+        }
+        if (s == 0) {
+          DataChunk batch(chain_->input_schema);
+          const Status feed_st = RecursivePartitioner::ReadLeafRows(
+              &ctx->spill_store, leaf, [&](Row&& row) -> Status {
+                RETURN_IF_FAIL(ctx->CheckCancelled());
+                batch.Append(std::move(row));
+                if (batch.Size() >= kDefaultVectorSize) {
+                  RETURN_IF_FAIL(sink->Consume(ctx, 0, batch));
+                  batch.Reset(chain_->input_schema);
+                  if (ctx->grant.SpillRequested()) {
+                    RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+                  }
+                }
+                return Status::kSuccess;
+              });
+          if (!feed_st.ok()) {
+            leaves_.DropLeaf(leaf_idx);
+            return feed_st;
+          }
+          if (!batch.Empty()) {
+            RETURN_IF_FAIL(sink->Consume(ctx, 0, batch));
+            batch.Reset();
+          }
+          // R10: drop input leaf p immediately after stage 0 consumes it.
+          leaves_.DropLeaf(leaf_idx);
+        } else {
+          DataChunk batch;
+          for (;;) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+            ASSIGN_OR_RETURN(
+                bool, more,
+                stage_src->NextBatch(ctx, &batch, kDefaultVectorSize));
+            if (!more) break;
+            if (batch.Empty()) continue;
+            RETURN_IF_FAIL(sink->Consume(ctx, 0, batch));
+            if (ctx->grant.SpillRequested()) {
+              RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+            }
+          }
+          // R10: release stage s - 1's finalized source before combining s.
+          stage_src.reset();
+        }
+        RETURN_IF_FAIL(sink->Combine(ctx));
+        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, next_src,
+                         sink->Finalize(ctx));
+        // R10: destroy sink immediately once Finalize returns its source.
+        sink.reset();
+        if (!next_src) {
+          return StatusError(StatusCode::kRuntimeError,
+                             "L12 chained stage Finalize returned null source");
+        }
+        RETURN_IF_FAIL(next_src->Open(ctx));
+        if (s + 1 < num_stages) {
+          stage_src = std::move(next_src);
+        } else {
+          active_source_ = std::move(next_src);
+          return Status::kSuccess;
+        }
+      }
+    }
+    return Status::kSuccess;
+  }
+
+  std::shared_ptr<const PipelinePartitionChain> chain_;
+  std::shared_ptr<PipelineSource> input_source_;
+  std::vector<std::shared_ptr<PipelineOperator>> input_ops_;
+  PartitionLeafSet leaves_;
+  size_t next_leaf_{0};
+  bool opened_{false};
+  uint64_t live_partitions_{0};
+  std::shared_ptr<PipelineSource> active_source_;
+};
+
+}  // namespace
+
 Status PipelineGraph::Verify() const {
   if (state_plan) {
     if (state_plan->bindings.size() != stages.size())
@@ -2067,6 +2396,78 @@ Status PipelineGraph::Verify() const {
           std::ranges::any_of(b.operators, invalid))
         return StatusError(StatusCode::kInvalidArgument,
                            "invalid Pipeline IR stage slot");
+    }
+  }
+
+  if (!partition_chains.empty()) {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    ranges.reserve(partition_chains.size());
+    for (const auto& chain : partition_chains) {
+      if (!chain) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "null L12 partition chain entry");
+      }
+      if (chain->stage_begin >= chain->stage_end ||
+          chain->stage_end > stages.size() ||
+          chain->stage_end - chain->stage_begin < 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid L12 partition chain stage range");
+      }
+      if (chain->key_spec.empty()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "L12 partition chain requires non-empty key_spec");
+      }
+      if (chain->input_schema.ColumnCount() == 0) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "L12 partition chain requires input_schema");
+      }
+      for (const auto& key : chain->key_spec) {
+        if (key.slot >= chain->input_schema.ColumnCount()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "L12 partition chain key slot out of range");
+        }
+      }
+      if (chain->requires_global_order) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "L12 partition chain forbidden when global order is required");
+      }
+      if (!chain->inputs_sealed) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "L12 partition chain requires all inputs sealed (kReady)");
+      }
+      if (chain->stage_sinks.size() != chain->stage_end - chain->stage_begin) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "L12 partition chain sink factory count mismatch");
+      }
+      for (const auto& factory : chain->stage_sinks) {
+        if (!factory) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "L12 partition chain has null sink factory");
+        }
+      }
+      if (chain->stage_end < stages.size() &&
+          !stages[chain->stage_end - 1].output_binding) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "non-root L12 partition chain requires output_binding");
+      }
+      for (size_t k = chain->stage_begin; k < chain->stage_end; ++k) {
+        if (stages[k].ready_after &&
+            *stages[k].ready_after > chain->stage_begin)
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "L12 partition chain stage depends on unsealed stage");
+      }
+      ranges.emplace_back(chain->stage_begin, chain->stage_end);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+      if (ranges[i].first < ranges[i - 1].second) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "overlapping L12 partition chains");
+      }
     }
   }
 
@@ -2382,7 +2783,34 @@ Status PipelineExecutor::Initialize() {
     RETURN_IF_FAIL(ctx_->CheckCancelled());
     return ExecuteBlockingStages({&stage, 1});
   };
+  bool handled_root_by_chain = false;
   for (size_t i = 0; i + 1 < stages_.size();) {
+    if (const PipelinePartitionChain* chain =
+            FindPartitionChain(graph_.partition_chains, i);
+        chain != nullptr) {
+      const auto chain_it = std::ranges::find_if(
+          graph_.partition_chains,
+          [chain](const auto& p) { return p.get() == chain; });
+      std::shared_ptr<PipelineSource> chain_src =
+          std::make_shared<PartitionWiseChainSource>(
+              *chain_it, stages_[i].source, stages_[i].operators);
+      if (chain->stage_end < stages_.size()) {
+        auto& out_stage = stages_[chain->stage_end - 1];
+        if (!out_stage.output_binding) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "non-root L12 partition chain missing output_binding");
+        }
+        RETURN_IF_FAIL(out_stage.output_binding->Bind(
+            std::move(chain_src), out_stage.layout->completion));
+        i = chain->stage_end;
+        continue;
+      }
+      root_source_ = std::move(chain_src);
+      root_ops_.clear();
+      handled_root_by_chain = true;
+      break;
+    }
     const auto& binding = stages_[i].output_binding;
     if (stages_[i].inherited || (binding && binding->OnDemand())) {
       ++i;
@@ -2404,7 +2832,9 @@ Status PipelineExecutor::Initialize() {
   EnterStage(root_scope, stages_.size() - 1);
   PipelineStageState& root = stages_.back();
   ctx_->BeginWave(std::span(stages_).last(1));
-  if (root.sink != nullptr) {
+  if (handled_root_by_chain) {
+    // root_source_ already bound to PartitionWiseChainSource.
+  } else if (root.sink != nullptr) {
     auto binding = std::make_shared<DeferredPipelineSource>("RootSinkOutput");
     root.output_binding = binding;
     RETURN_IF_FAIL(ExecuteBlockingStages({&root, 1}));

@@ -84,6 +84,37 @@ enum class HighOp : uint8_t {
   kApply,
   kRecursiveCte
 };
+struct LambHashKey {
+  size_t slot{};
+  ValueType type{ValueType::kNull};
+  bool is_unsigned{};
+  Collation collation{Collation::kNone};
+  bool operator==(const LambHashKey&) const = default;
+};
+struct LambHashSpec {
+  std::vector<LambHashKey> keys{};
+  [[nodiscard]] bool CompatibleWith(const LambHashSpec& other) const noexcept {
+    if (keys.empty() || keys.size() != other.keys.size()) return false;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i].type != other.keys[i].type ||
+          keys[i].is_unsigned != other.keys[i].is_unsigned ||
+          keys[i].collation != other.keys[i].collation)
+        return false;
+    }
+    return true;
+  }
+  bool operator==(const LambHashSpec&) const = default;
+};
+// L12 PartitionWiseStageChain membership metadata attached to consecutive
+// single-use blocking stages sharing a compatible HashSpec with no global
+// output order requirement.
+struct LambPartitionChain {
+  uint32_t chain_id{};
+  uint32_t stage_index{};
+  uint32_t chain_length{};
+  LambHashSpec spec{};
+  bool operator==(const LambPartitionChain&) const = default;
+};
 struct LambOrderKey {
   size_t slot;
   bool ascending;
@@ -694,6 +725,7 @@ struct LambOp {
   size_t working_set_bytes{};
   std::vector<NamedExpression> columns;
   std::vector<LambOrderKey> provided_order;
+  std::optional<LambPartitionChain> partition_chain{};
   Expression predicate;
   bool predicate_enforced{};
   // R4 is local to this binding. Keep the logical operator for future edits.
@@ -945,13 +977,14 @@ class HighProgram {
     size_t revision{}, rewritten_filters{}, bounded_sorts{}, uses{},
         live_slots{}, reanalyzed{}, removed_identity_maps{}, folded_empty{},
         stage_opt_regions{}, stage_opt_fused_spans{}, stage_opt_unchecked{},
-        stage_opt_in_range{};
+        stage_opt_in_range{}, partition_chains{};
   } passes_;
   void BindInstructions();
   void AnalyzeLiveness();
   void BindScalarStages(const LambEditor* edit);
   void AnalyzeOrder();
   void BindBlockingStages();
+  void BindPartitionChains();
   void PlanConsumerHints(const LambEditor& edit);
   void Propagate(LambOp& node);
   Status BindOperands(LambOp& node);

@@ -34,6 +34,7 @@
 #include "executor/executor_base.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/jit_batch.hpp"
+#include "type/collation.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
@@ -796,6 +797,46 @@ class SharedSnapshotScanHub final
   std::vector<ReaderState> readers_;
 };
 
+// Canonical hash-key specification for L12 PartitionWiseStageChain.
+struct PartitionKeyColumn {
+  slot_t slot{};
+  ValueType type{ValueType::kNull};
+  bool is_unsigned{};
+  Collation collation{Collation::kNone};
+  bool operator==(const PartitionKeyColumn&) const = default;
+};
+
+// Describes a contiguous sequence of same-HashSpec blocking stages
+// [stage_begin, stage_end) executed partition-by-partition so each partition
+// stays L2/LLC-resident and releases its state via R10 before advancing to
+// the next partition.
+struct PipelinePartitionChain {
+  size_t stage_begin{0};
+  size_t stage_end{0};  // exclusive; stage_end - stage_begin >= 2
+  Schema input_schema;
+  std::vector<PartitionKeyColumn> key_spec;
+  bool requires_global_order{false};
+  bool inputs_sealed{true};
+  size_t partition_budget_bytes{0};
+  uint32_t max_depth{8};
+  bool force_spill{false};
+
+  using SinkFactory = std::function<StatusOr<std::shared_ptr<PipelineSink>>(
+      PipelineContext* ctx, size_t partition_id, bool skew_fallback)>;
+  std::vector<SinkFactory> stage_sinks;
+
+  struct Telemetry {
+    std::atomic<uint64_t> partitions_executed{0};
+    std::atomic<uint64_t> partitions_released{0};
+    std::atomic<uint64_t> skew_splits{0};
+    std::atomic<uint64_t> skew_fallbacks{0};
+    std::atomic<uint64_t> peak_live_partitions{0};
+    std::atomic<uint64_t> peak_partition_bytes{0};
+    std::atomic<uint64_t> max_depth_observed{0};
+  };
+  std::shared_ptr<Telemetry> telemetry;
+};
+
 struct PipelineGraph {
   [[nodiscard]] Status Verify() const;
   [[nodiscard]] size_t WaveEnd(size_t begin) const;
@@ -834,6 +875,8 @@ struct PipelineGraph {
   Status Activate(TransactionContext&,
                   const std::shared_ptr<const PipelineFrame>&,
                   std::vector<PipelineStageState>&, SharedCteStates&) const;
+  // Optional L12 partition-wise chains over consecutive same-HashSpec stages.
+  std::vector<std::shared_ptr<const PipelinePartitionChain>> partition_chains;
   // Moved to the statement context when execution begins.
   SharedCteStates shared_cte_states;
 };

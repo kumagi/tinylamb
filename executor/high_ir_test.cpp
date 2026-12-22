@@ -17544,5 +17544,415 @@ TEST(HighProgramTest, ResidualCallTileSpecsMatchAstAndRespectMaskErrorsAndE2E) {
     EXPECT_TRUE(out[0][1].IsUnsigned());
   }
 }
+
+TEST(HighProgramTest, L12PartitionChainBindsVerifiesAndExplains) {
+  const Schema base(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const auto values = std::make_shared<ValuesPlan>(base, std::vector<Row>{});
+
+  auto make_reduce = [&](const Schema& in_schema, bool ordered, bool stream_agg,
+                         bool case_insensitive) {
+    LambOp r;
+    r.op = HighOp::kReduce;
+    r.schema = Schema(
+        "r", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    auto spec = std::make_shared<LambReduceSpec>();
+    spec->groups.emplace_back("k", ColumnValueExp("k"));
+    spec->outputs.emplace_back("k", ColumnValueExp("k"));
+    spec->outputs.emplace_back(
+        "s",
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
+    spec->ordered = ordered;
+    spec->stream_aggregate = stream_agg;
+    spec->case_insensitive = case_insensitive;
+    r.attrs = std::move(spec);
+    (void)in_schema;
+    return r;
+  };
+  auto make_window = [&](const Schema& in_schema, bool partition_ordered) {
+    LambOp w;
+    w.op = HighOp::kWindow;
+    w.schema = in_schema + Schema("w", {Column("rn", ValueType::kInt64)});
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = "ROW_NUMBER";
+    call->partition_by.push_back(ColumnValueExp("k"));
+    auto spec = std::make_shared<LambWindow::Spec>();
+    spec->outputs.emplace_back("rn", call);
+    auto& lw = w.attrs.emplace<LambWindow>();
+    lw.spec = std::move(spec);
+    lw.partition_ordered = partition_ordered;
+    return w;
+  };
+  auto make_distinct = [&](const Schema& in_schema, bool ordered,
+                           slot_t slot = 0) {
+    LambOp d;
+    d.op = HighOp::kDistinct;
+    d.schema = in_schema;
+    auto& ld = d.attrs.emplace<LambDistinct>();
+    ld.keys = LambDistinct::Slots{slot};
+    ld.ordered = ordered;
+    return d;
+  };
+
+  auto r = make_reduce(base, false, false, false);
+  auto w = make_window(r.schema, false);
+  auto d = make_distinct(w.schema, false, 0);
+  auto high = ImportHigh(values, {r, w, d});
+
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto code = high.Instructions();
+  ASSERT_EQ(code.size(), 4U);
+  for (size_t idx = 1; idx <= 3; ++idx) {
+    ASSERT_TRUE(code[idx].partition_chain.has_value()) << "node " << idx;
+    EXPECT_EQ(code[idx].partition_chain->chain_id, 0U);
+    EXPECT_EQ(code[idx].partition_chain->stage_index,
+              static_cast<uint32_t>(idx - 1));
+    EXPECT_EQ(code[idx].partition_chain->chain_length, 3U);
+    EXPECT_EQ(code[idx].partition_chain->spec.keys.size(), 1U);
+    EXPECT_EQ(code[idx].partition_chain->spec.keys[0].type, ValueType::kInt64);
+  }
+  const std::string explain = high.Explain();
+  EXPECT_NE(explain.find("l12_chain=0[0/3](keys=1)"), std::string::npos);
+  EXPECT_NE(explain.find("l12_chain=0[1/3](keys=1)"), std::string::npos);
+  EXPECT_NE(explain.find("l12_chain=0[2/3](keys=1)"), std::string::npos);
+
+  // VerifyLamb rejects broken chain_id, wrong collation, and multi-user edge.
+  {
+    HighProgram::Tail bad_id(code.begin(), code.end());
+    bad_id[2].partition_chain->chain_id = 7U;
+    EXPECT_FALSE(VerifyLamb(bad_id, high.Output()).ok());
+  }
+  {
+    HighProgram::Tail bad_coll(code.begin(), code.end());
+    bad_coll[2].partition_chain->spec.keys[0].collation =
+        Collation::kCaseInsensitive;
+    EXPECT_FALSE(VerifyLamb(bad_coll, high.Output()).ok());
+  }
+  {
+    HighProgram::Tail bad_idx(code.begin(), code.end());
+    bad_idx[3].partition_chain->stage_index = 0U;
+    EXPECT_FALSE(VerifyLamb(bad_idx, high.Output()).ok());
+  }
+
+  // Negative eligibility: ordered reduce, stream_agg, ordered distinct,
+  // mismatched key slot, and mismatched collation must NOT chain.
+  EXPECT_FALSE(ImportHigh(values, {make_reduce(base, true, false, false), w})
+                   .Instructions()
+                   .back()
+                   .partition_chain.has_value());
+  EXPECT_FALSE(ImportHigh(values, {make_reduce(base, false, true, false), w})
+                   .Instructions()
+                   .back()
+                   .partition_chain.has_value());
+  {
+    LambOp sort;
+    sort.op = HighOp::kOrder;
+    sort.schema = r.schema;
+    sort.attrs.emplace<LambOrdering>().keys.push_back(
+        {ColumnValueExp("k"), true, std::nullopt, Collation::kNone, 0});
+    auto ord_dist =
+        ImportHigh(values, {r, sort, make_distinct(r.schema, true, 0)});
+    ASSERT_SUCCESS(ord_dist.GetStatus());
+    EXPECT_TRUE(ord_dist.Instructions().back().Distinct()->ordered);
+    EXPECT_FALSE(ord_dist.Instructions().back().partition_chain.has_value());
+  }
+  EXPECT_FALSE(ImportHigh(values, {r, make_distinct(r.schema, false, 1)})
+                   .Instructions()
+                   .back()
+                   .partition_chain.has_value());
+  EXPECT_FALSE(ImportHigh(values, {make_reduce(base, false, false, true), w})
+                   .Instructions()
+                   .back()
+                   .partition_chain.has_value());
+  // Shared CTE producer cannot enter an L12 chain.
+  {
+    auto shared_r = r;
+    shared_r.shared_cte = 1;
+    auto shared_high = ImportHigh(values, {shared_r, w});
+    ASSERT_SUCCESS(shared_high.GetStatus());
+    EXPECT_FALSE(shared_high.Instructions()[1].partition_chain.has_value());
+    EXPECT_FALSE(shared_high.Instructions()[2].partition_chain.has_value());
+  }
+}
+
+TEST(HighProgramTest,
+     L12PartitionWiseChainExecutesPerPartitionReleasesR10AndHandlesSpillSkew) {
+  const Schema in_schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema agg_schema(
+      "a", {Column("k", ValueType::kInt64), Column("sv", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("k", ValueType::kInt64), Column("sv2", ValueType::kInt64)});
+
+  // Wraps a PipelineSink to assert R10 releases partition p's sink before
+  // partition p + 1 is constructed, and records OnSpillRequested calls.
+  struct TrackingSink final : public PipelineSink {
+    std::shared_ptr<PipelineSink> inner;
+    std::shared_ptr<std::atomic<int64_t>> live;
+    std::shared_ptr<std::atomic<uint64_t>> spill_calls;
+    TrackingSink(std::shared_ptr<PipelineSink> in,
+                 std::shared_ptr<std::atomic<int64_t>> l,
+                 std::shared_ptr<std::atomic<uint64_t>> sp)
+        : inner(std::move(in)), live(std::move(l)), spill_calls(std::move(sp)) {
+      live->fetch_add(1, std::memory_order_relaxed);
+    }
+    ~TrackingSink() override { live->fetch_sub(1, std::memory_order_relaxed); }
+    Status Init(PipelineContext* ctx, size_t w) override {
+      return inner->Init(ctx, w);
+    }
+    Status Consume(PipelineContext* ctx, size_t w,
+                   const DataChunk& in) override {
+      return inner->Consume(ctx, w, in);
+    }
+    Status Combine(PipelineContext* ctx) override {
+      return inner->Combine(ctx);
+    }
+    Status OnSpillRequested(PipelineContext* ctx) override {
+      if (spill_calls) spill_calls->fetch_add(1, std::memory_order_relaxed);
+      return inner->OnSpillRequested(ctx);
+    }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext* ctx) override {
+      return inner->Finalize(ctx);
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return inner->Describe();
+    }
+  };
+
+  auto sorted_rows = [](std::vector<Row> rows) {
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    for (const Row& r : rows) {
+      std::ostringstream os;
+      os << r;
+      out.push_back(os.str());
+    }
+    std::ranges::sort(out);
+    return out;
+  };
+
+  auto run_chained = [&](const std::vector<Row>& rows, bool force_spill,
+                         size_t budget_bytes, uint32_t max_depth,
+                         std::shared_ptr<PipelinePartitionChain::Telemetry> tel,
+                         std::shared_ptr<std::atomic<uint64_t>> spill_calls,
+                         std::string* explain_out =
+                             nullptr) -> StatusOr<std::vector<Row>> {
+    ASSIGN_OR_RETURN(std::unique_ptr<Database>, db,
+                     Database::Create("high_l12_" + RandomString()));
+    auto ctx = db->BeginReadOnlyContext();
+    auto live0 = std::make_shared<std::atomic<int64_t>>(0);
+    auto live1 = std::make_shared<std::atomic<int64_t>>(0);
+    bool r10_violated = false;
+
+    auto chain = std::make_shared<PipelinePartitionChain>();
+    chain->stage_begin = 0;
+    chain->stage_end = 2;
+    chain->input_schema = in_schema;
+    chain->key_spec = {
+        PartitionKeyColumn{0, ValueType::kInt64, false, Collation::kNone}};
+    chain->partition_budget_bytes = budget_bytes;
+    chain->max_depth = max_depth;
+    chain->force_spill = force_spill;
+    chain->telemetry = tel;
+    chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          if (live0->load(std::memory_order_relaxed) != 0) r10_violated = true;
+          auto inner = std::make_shared<OocGroupAggSink>(
+              in_schema, std::vector<Expression>{ColumnValueExp("k")},
+              std::vector<Expression>{AggregateExpressionExp(
+                  AggregationType::kSum, ColumnValueExp("v"))},
+              agg_schema);
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<TrackingSink>(inner, live0, spill_calls));
+        });
+    chain->stage_sinks.push_back(
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          if (live1->load(std::memory_order_relaxed) != 0) r10_violated = true;
+          auto inner = std::make_shared<OocGroupAggSink>(
+              agg_schema, std::vector<Expression>{ColumnValueExp("k")},
+              std::vector<Expression>{AggregateExpressionExp(
+                  AggregationType::kSum, ColumnValueExp("sv"))},
+              out_schema);
+          return std::shared_ptr<PipelineSink>(
+              std::make_shared<TrackingSink>(inner, live1, spill_calls));
+        });
+
+    PipelineGraph graph;
+    graph.output_schema = out_schema;
+    graph.requested_dop = 1;
+    auto& s0 = graph.stages.emplace_back();
+    s0.id = 0;
+    s0.source = std::make_shared<RowVectorSource>(rows);
+    s0.output_binding = std::make_shared<DeferredPipelineSource>("s0");
+    auto& s1 = graph.stages.emplace_back();
+    s1.id = 1;
+    s1.source = s0.output_binding;
+    graph.partition_chains.push_back(chain);
+    RETURN_IF_FAIL(graph.Verify());
+
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    std::vector<Row> out;
+    while (exec.NextBatch(&batch)) {
+      for (size_t r = 0; r < batch.Size(); ++r) out.push_back(batch.RowAt(r));
+    }
+    RETURN_IF_FAIL(exec.GetStatus());
+    if (explain_out) {
+      std::ostringstream ex;
+      exec.Explain(ex, 0);
+      *explain_out = ex.str();
+    }
+    EXPECT_FALSE(r10_violated);
+    EXPECT_EQ(live0->load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(live1->load(std::memory_order_relaxed), 0);
+    return out;
+  };
+
+  // 1. Multi-partition normal run + NULL key + R10 verification.
+  std::vector<Row> multi_rows;
+  for (int64_t i = 0; i < 400; ++i) {
+    const Value k = (i % 50 == 0) ? Value() : Value(i % 64);
+    multi_rows.push_back(Row({k, Value(i)}));
+  }
+  std::vector<Row> ref_rows;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create("high_l12_ref_" + RandomString()));
+    auto ctx = db->BeginReadOnlyContext();
+    auto sink = std::make_shared<OocGroupAggSink>(
+        in_schema, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        out_schema);
+    PipelineGraph g;
+    g.output_schema = out_schema;
+    auto& st = g.stages.emplace_back();
+    st.id = 0;
+    st.source = std::make_shared<RowVectorSource>(multi_rows);
+    st.sink = sink;
+    PipelineExecutor exec(&ctx, std::move(g));
+    DataChunk batch;
+    while (exec.NextBatch(&batch)) {
+      for (size_t r = 0; r < batch.Size(); ++r)
+        ref_rows.push_back(batch.RowAt(r));
+    }
+    ASSERT_SUCCESS(exec.GetStatus());
+  }
+
+  {
+    auto tel = std::make_shared<PipelinePartitionChain::Telemetry>();
+    auto spills = std::make_shared<std::atomic<uint64_t>>(0);
+    std::string explain;
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got,
+                          run_chained(multi_rows, /*force_spill=*/false, 4096,
+                                      8, tel, spills, &explain));
+    EXPECT_EQ(sorted_rows(got), sorted_rows(ref_rows));
+    EXPECT_GE(tel->partitions_executed.load(), 2U);
+    EXPECT_EQ(tel->partitions_released.load(), tel->partitions_executed.load());
+    EXPECT_EQ(tel->peak_live_partitions.load(), 1U);
+    EXPECT_NE(explain.find("PartitionWiseChain(stages=[0,2),keys=1"),
+              std::string::npos);
+  }
+
+  // 2. Forced spill run preserves exact results and releases all leaves.
+  {
+    auto tel = std::make_shared<PipelinePartitionChain::Telemetry>();
+    auto spills = std::make_shared<std::atomic<uint64_t>>(0);
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, got,
+        run_chained(multi_rows, /*force_spill=*/true, 4096, 8, tel, spills));
+    EXPECT_EQ(sorted_rows(got), sorted_rows(ref_rows));
+    EXPECT_GE(tel->partitions_executed.load(), 2U);
+    EXPECT_EQ(tel->partitions_released.load(), tel->partitions_executed.load());
+    EXPECT_EQ(tel->peak_live_partitions.load(), 1U);
+  }
+
+  // 3. Skewed hot key triggers recursive split ceiling + skew fallback.
+  {
+    std::vector<Row> skew_rows;
+    int64_t total = 0;
+    for (int64_t i = 0; i < 600; ++i) {
+      skew_rows.push_back(Row({Value(int64_t{42}), Value(i)}));
+      total += i;
+    }
+    auto tel = std::make_shared<PipelinePartitionChain::Telemetry>();
+    auto spills = std::make_shared<std::atomic<uint64_t>>(0);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got,
+                          run_chained(skew_rows, /*force_spill=*/true, 1024,
+                                      /*max_depth=*/2, tel, spills));
+    ASSERT_EQ(got.size(), 1U);
+    EXPECT_EQ(got[0][0], Value(int64_t{42}));
+    EXPECT_EQ(got[0][1], Value(total));
+    EXPECT_GE(tel->skew_fallbacks.load(), 1U);
+    EXPECT_GE(spills->load(), 1U);
+    EXPECT_EQ(tel->partitions_released.load(), tel->partitions_executed.load());
+  }
+
+  // 4. PipelineGraph::Verify rejects invalid L12 chains fail-closed.
+  {
+    auto make_graph = [&]() {
+      PipelineGraph g;
+      g.output_schema = out_schema;
+      auto& s0 = g.stages.emplace_back();
+      s0.id = 0;
+      s0.source = std::make_shared<RowVectorSource>(std::vector<Row>{});
+      s0.output_binding = std::make_shared<DeferredPipelineSource>("s0");
+      auto& s1 = g.stages.emplace_back();
+      s1.id = 1;
+      s1.source = s0.output_binding;
+      auto c = std::make_shared<PipelinePartitionChain>();
+      c->stage_begin = 0;
+      c->stage_end = 2;
+      c->input_schema = in_schema;
+      c->key_spec = {
+          PartitionKeyColumn{0, ValueType::kInt64, false, Collation::kNone}};
+      auto dummy_factory = [](PipelineContext*, size_t,
+                              bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+        return std::shared_ptr<PipelineSink>{};
+      };
+      c->stage_sinks = {dummy_factory, dummy_factory};
+      g.partition_chains.push_back(c);
+      return g;
+    };
+    EXPECT_TRUE(make_graph().Verify().ok());
+
+    auto bad_chain = [&](auto&& mutate) {
+      auto g = make_graph();
+      auto copy =
+          std::make_shared<PipelinePartitionChain>(*g.partition_chains[0]);
+      mutate(*copy);
+      g.partition_chains[0] = std::move(copy);
+      return g;
+    };
+
+    EXPECT_FALSE(bad_chain([](PipelinePartitionChain& c) {
+                   c.requires_global_order = true;
+                 })
+                     .Verify()
+                     .ok());
+    EXPECT_FALSE(
+        bad_chain([](PipelinePartitionChain& c) { c.inputs_sealed = false; })
+            .Verify()
+            .ok());
+    EXPECT_FALSE(
+        bad_chain([](PipelinePartitionChain& c) { c.key_spec.clear(); })
+            .Verify()
+            .ok());
+    EXPECT_FALSE(
+        bad_chain([](PipelinePartitionChain& c) { c.key_spec[0].slot = 9; })
+            .Verify()
+            .ok());
+    EXPECT_FALSE(
+        bad_chain([](PipelinePartitionChain& c) { c.stage_sinks[1] = nullptr; })
+            .Verify()
+            .ok());
+    EXPECT_FALSE(bad_chain([](PipelinePartitionChain& c) { c.stage_end = 1; })
+                     .Verify()
+                     .ok());
+  }
+}
 }  // namespace
 }  // namespace tinylamb
