@@ -903,7 +903,7 @@ void Worker(int thread_id, uint64_t base_seed, bool trace_cases,
       }
 
       cascades::SearchEngine search(std::move(memo), rules);
-      search.Explore(root);
+      search.ExploreForTest(root);
 
       const std::string problem = CheckMemoInvariants(search.GetMemo(), false);
       if (!problem.empty()) {

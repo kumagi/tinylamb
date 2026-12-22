@@ -593,7 +593,7 @@ TEST_F(Phase0ContractTest, RuleRewritePreservesSchemaOrderSetAndEstimate) {
         return ps.name == "push_filter_to_scan" && ps.rewrites > 0;
       });
   cascades::SearchEngine search(std::move(memo), cascades::RuleSet::Default());
-  search.Explore(norm_root);
+  search.ExploreForTest(norm_root);
   const cascades::Memo& explored = search.GetMemo();
   const RuleSnapshot after = CaptureRuleSnapshot(
       explored, norm_root, schema, predicate, *statistics_, input);
@@ -694,7 +694,7 @@ TEST(CascadesNonConvergenceTest, FingerprintsRejectDuplicateRuleExpansion) {
       },
       LogicalOperator::kSelection));
   cascades::SearchEngine search(std::move(memo), rules);
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_EQ(search.GetMemo().ExpressionCount(root), 1U);
   EXPECT_FALSE(search.BudgetExhausted());
 }
@@ -740,7 +740,7 @@ TEST(CascadesNonConvergenceTest, SearchStepBudgetStopsUniqueExpansion) {
       LogicalOperator::kSelection));
   cascades::SearchEngine search(std::move(memo), rules);
   search.SetStepBudget(4);
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_TRUE(search.BudgetExhausted());
   EXPECT_LE(search.GetMemo().GroupCount(), 12U);
 }

@@ -1127,7 +1127,7 @@ class SearchEngine {
       : memo_(std::move(memo)), rules_(&rules) {}
   SearchEngine(Memo memo, const RuleSet&&) = delete;
 
-  void Explore(GroupId root);
+  void ExploreForTest(GroupId root);
   void SetStepBudget(size_t budget) { step_budget_ = budget; }
   [[nodiscard]] size_t EffectiveStepBudget() const {
     return effective_step_budget_ != 0 ? effective_step_budget_ : step_budget_;
@@ -1219,11 +1219,10 @@ class SearchEngine {
     std::optional<BestPlan> best;
   };
 
-  void ExploreGroup(GroupId group, const std::function<void(GroupId)>& enqueue,
-                    const std::unordered_set<GroupId>* dirty_children);
-  [[nodiscard]] std::optional<BestPlan> OptimizeGroup(
-      GroupId group, const PhysicalProperties& properties,
-      const Implement& implement, const RuleContext& context);
+  void ResetSearchState();
+  [[nodiscard]] std::optional<BestPlan> RunColumbiaEngine(
+      GroupId root, const PhysicalProperties* root_props, const Implement* impl,
+      const RuleContext* context);
   [[nodiscard]] std::optional<GroupCardinality> LookupCachedGroupCardinality(
       GroupId group) const;
   void StoreGroupCardinality(GroupId group, GroupCardinality card);
@@ -1249,6 +1248,9 @@ class SearchEngine {
   std::unordered_map<GroupId, size_t> next_expression_;
   std::unordered_map<GroupId, std::unordered_set<GroupId>> dirty_children_;
   FlatHashMap<GroupPropKey, MemoizedBest, GroupPropKeyHash> best_;
+  std::vector<double> group_min_lb_;
+  std::vector<double> group_min_startup_lb_;
+  std::vector<uint8_t> group_explored_;
   std::vector<std::optional<GroupCardinality>> group_card_;
   size_t group_card_revision_{0};
   OrderDfsa order_dfsa_;

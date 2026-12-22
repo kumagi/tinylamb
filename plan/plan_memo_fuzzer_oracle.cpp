@@ -108,7 +108,7 @@ ExploreStats RunExplore(Builder&& build, const cascades::RuleSet& rules,
   cascades::Memo memo = cap ? cascades::Memo(*cap) : cascades::Memo();
   const cascades::GroupId root = build(memo);
   cascades::SearchEngine search(std::move(memo), rules);
-  search.Explore(root);
+  search.ExploreForTest(root);
   const auto& m = search.GetMemo();
   return {.roots = m.ExpressionCount(root),
           .groups = m.GroupCount(),

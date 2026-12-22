@@ -349,7 +349,7 @@ TEST(CascadesTest, ReconsidersParentAfterChildAlternativeAppears) {
       },
       LogicalOperator::kProjection));
   SearchEngine search(std::move(memo), rules);
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_TRUE(search.AppliedRuleNames().contains("consume"));
   EXPECT_EQ(search.GetMemo().ExpressionCount(root), 2U);
 }
@@ -387,7 +387,7 @@ TEST(CascadesTest, DefaultRulesEnumerateEquivalentJoinTreesInMemo) {
   const GroupId root = memo.Build({"a", "b", "c"});
   SearchEngine search(std::move(memo), RuleSet::Default());
 
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   EXPECT_GE(search.GetMemo().ExpressionCount(root), 4);
   EXPECT_GE(search.GetMemo().GroupCount(), 6);
@@ -409,7 +409,7 @@ TEST(CascadesTest, JoinCommutativityPreservesInheritedPredicate) {
                                        .predicate = predicate});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(group);
+  search.ExploreForTest(group);
 
   bool found_commuted = false;
   for (const LogicalExpression& expression :
@@ -472,7 +472,7 @@ TEST(CascadesTest, NonCanonicalJoinPredicateDoesNotReassociate) {
                                             .predicate = ab_predicate});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(all);
+  search.ExploreForTest(all);
 
   const Memo& explored = search.GetMemo();
   for (const LogicalExpression& expression : explored.Get(all).expressions) {
@@ -510,7 +510,7 @@ TEST(CascadesTest, JoinEnumerationBoundsConnectedJoinClosure) {
   Memo memo;
   const GroupId root = memo.Build(relations, conjuncts);
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   EXPECT_TRUE(search.GetMemo().JoinEnumerationClaimed(root));
   EXPECT_LE(search.GetMemo().ExpressionCount(root), 32U);
@@ -526,7 +526,7 @@ TEST(CascadesTest, RuleCanBeRemovedWithoutOptimizerChanges) {
   EXPECT_TRUE(rules.Contains("join_commutativity"));
   SearchEngine search(std::move(memo), rules);
 
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   // Only the original join and its commuted shape remain (no
   // join_to_cross_if_no_predicate in RuleSet::Default()).
@@ -546,7 +546,7 @@ TEST(CascadesTest, CustomCppDslRuleCapturesChildGroups) {
       }));
   SearchEngine search(std::move(memo), rules);
 
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   EXPECT_TRUE(invoked);
 }
@@ -583,7 +583,7 @@ TEST(CascadesTest, OuterJoinIsAJoinNodeWithExplicitTypePayload) {
       },
       LogicalOperator::kOuterJoin));
   SearchEngine search(std::move(memo), rules);
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_TRUE(matched);
 }
 
@@ -663,7 +663,7 @@ TEST(CascadesTest, PatternChildMismatchFailsToMatch) {
   SearchEngine search(std::move(memo), rules);
 
   // Act: enumerate the join space with the probe rule active.
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   // Assert: enumeration still produces the full set of equivalent join trees.
   EXPECT_GE(search.GetMemo().ExpressionCount(root), 4U);
@@ -683,7 +683,7 @@ TEST(CascadesTest, PatternArityMismatchFailsToMatch) {
   SearchEngine search(std::move(memo), rules);
 
   // Act + Assert: the malformed pattern matches nothing.
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_FALSE(invoked);
 }
 
@@ -706,7 +706,7 @@ TEST(CascadesTest, RuleTargetListPrefiltersOtherOperators) {
   // holds only scan and join expressions), while MayApply stays true for
   // every declared root and false for everything else.
   SearchEngine search(std::move(memo), rules);
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_FALSE(invoked_on_join);
 }
 
@@ -930,7 +930,7 @@ TEST(CascadesTest, ExploreRequeuesGroupTouchedAfterItWasPopped) {
                  }));
 
   SearchEngine search(std::move(memo), rules);
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   EXPECT_TRUE(observed);
   EXPECT_GE(search.GetMemo().ExpressionCount(root), 2U);
@@ -947,7 +947,7 @@ TEST(CascadesTest, AssociativityRulesEnumerateJoinOrdersWithoutEnumeration) {
   SearchEngine search(std::move(memo), rules);
 
   // Act
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   // Assert: all six ordered splits ({a}|{b,c}, {b,c}|{a}, {a,b}|{c},
   // {c}|{a,b}, {a,c}|{b}, {b}|{a,c}) appear in the root group; the mirrored
@@ -1278,8 +1278,8 @@ TEST(CascadesTest, JoinEnumerationPrunesDisconnectedBipartitions) {
   SearchEngine exhaustive_search(std::move(exhaustive), rules);
 
   // Act
-  pruned_search.Explore(pruned_root);
-  exhaustive_search.Explore(exhaustive_root);
+  pruned_search.ExploreForTest(pruned_root);
+  exhaustive_search.ExploreForTest(exhaustive_root);
 
   auto has_disconnected_child = [](const Memo& memo, GroupId root) {
     for (const auto& expr : memo.Get(root).expressions) {
@@ -1319,7 +1319,7 @@ TEST(CascadesTest, JoinEnumerationKeepsChainSplitsConnected) {
   ASSERT_TRUE(rules.Remove("join_associativity_right"));
   SearchEngine search(std::move(memo), rules);
 
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   // 5 contiguous cuts, each in both orientations (10 raw joins), plus at most
   // one bloom-probe variant per oriented join (20 total).
@@ -1386,7 +1386,7 @@ TEST(CascadesTest, BushyBipartitionsAppearWithAndWithoutEnumeration) {
   Memo enumerated;
   const GroupId enumerated_root = enumerated.Build(relations, conjuncts);
   SearchEngine enumerated_search(std::move(enumerated), RuleSet::Default());
-  enumerated_search.Explore(enumerated_root);
+  enumerated_search.ExploreForTest(enumerated_root);
   EXPECT_TRUE(saw_bushy_split(enumerated_search.GetMemo(), enumerated_root));
 
   // Act + Assert: with enumeration removed, commutativity plus the two
@@ -1397,7 +1397,7 @@ TEST(CascadesTest, BushyBipartitionsAppearWithAndWithoutEnumeration) {
   RuleSet rules = RuleSet::Default();
   ASSERT_TRUE(rules.Remove("join_enumeration"));
   SearchEngine rotated_search(std::move(rotated), rules);
-  rotated_search.Explore(rotated_root);
+  rotated_search.ExploreForTest(rotated_root);
   EXPECT_TRUE(saw_bushy_split(rotated_search.GetMemo(), rotated_root));
 }
 
@@ -1414,7 +1414,7 @@ TEST(CascadesTest, ExploreConvergesOnWideJoinGraphsWithoutPassCap) {
   SearchEngine search(std::move(memo), RuleSet::Default());
 
   // Act + Assert: exploration terminates and populates the root group.
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_GT(search.GetMemo().ExpressionCount(root), 0U);
 }
 
@@ -1433,7 +1433,7 @@ TEST(CascadesTest, ExpressionCapDegradesGracefully) {
 
   // Act + Assert: exploration completes without throwing and reports the
   // degradation instead of growing without bound.
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_TRUE(search.GetMemo().Degraded());
 }
 
@@ -1448,7 +1448,7 @@ TEST(CascadesTest, ExpressionCapLogsWarningOnce) {
   SearchEngine search(std::move(memo), RuleSet::Default());
 
   testing::internal::CaptureStderr();
-  search.Explore(root);
+  search.ExploreForTest(root);
   const std::string stderr_output = testing::internal::GetCapturedStderr();
 
   EXPECT_TRUE(search.GetMemo().Degraded());
@@ -1579,7 +1579,7 @@ TEST(CascadesTest, UnionDistinctRewriteAddsUnionAllAndDistinctAlternative) {
   ASSERT_TRUE(memo.AddExpression(root, union_expression));
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   const Group& explored = search.GetMemo().Get(root);
   EXPECT_TRUE(std::ranges::any_of(
@@ -1832,7 +1832,7 @@ TEST(CascadesTest, ProjectionIsPushedThroughUnionBranches) {
   EXPECT_FALSE(RboPassFired(dnorm, "simplify_projections"));
   EXPECT_EQ(dnorm.total_rewrites, 0U);
   SearchEngine dsearch(std::move(distinct_memo), RuleSet::Default());
-  dsearch.Explore(dnorm.root);
+  dsearch.ExploreForTest(dnorm.root);
   EXPECT_FALSE(std::ranges::any_of(
       dsearch.GetMemo().Get(dnorm.root).expressions,
       [](const LogicalExpression& expression) {
@@ -1863,7 +1863,7 @@ TEST(CascadesTest, ProjectionIsPushedThroughInnerJoinWithRequiredColumns) {
                               .target_list = targets}));
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   bool found = false;
   for (const LogicalExpression& projection :
@@ -1919,7 +1919,7 @@ TEST(CascadesTest, ProjectionThroughOuterJoinIsConservativelySkipped) {
                                   "value", ColumnValueExp("a.value"))}}));
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_TRUE(std::ranges::none_of(
       search.GetMemo().Get(root).expressions,
       [&](const LogicalExpression& item) {

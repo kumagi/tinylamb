@@ -1810,7 +1810,7 @@ TEST_F(OptimizerTest, DynamicFilterMarkerEngagesOnAProbeHeavyShape) {
                                   .predicate = predicate});
 
   cascades::SearchEngine search(std::move(memo), cascades::RuleSet::Default());
-  search.Explore(join_group);
+  search.ExploreForTest(join_group);
   const cascades::ImplementationRule* hash_rule = nullptr;
   for (const auto& rule : DefaultImplementationRules().Rules()) {
     if (rule.Name() == "hash_join") {
@@ -1837,7 +1837,7 @@ TEST_F(OptimizerTest, DynamicFilterMarkerEngagesOnAProbeHeavyShape) {
                                  .predicate = predicate});
     cascades::SearchEngine engine(std::move(rebuilt),
                                   cascades::RuleSet::Default());
-    engine.Explore(j);
+    engine.ExploreForTest(j);
     const cascades::Memo& annotated_memo = engine.GetMemo();
     // Implement the (Sc1, Sc2) join orientation matching `left` / `right`.
     for (const auto& expression : annotated_memo.Get(j).expressions) {
@@ -2564,7 +2564,7 @@ TEST_F(OptimizerTest, DynamicFilterDeclinesFullDomainOverlapShape) {
                             .children = {l, r},
                             .predicate = predicate});
   cascades::SearchEngine engine(std::move(memo), cascades::RuleSet::Default());
-  engine.Explore(j);
+  engine.ExploreForTest(j);
 
   const cascades::ImplementationRule* hash_rule = nullptr;
   for (const auto& rule : DefaultImplementationRules().Rules()) {
@@ -2754,7 +2754,7 @@ TEST_F(OptimizerTest,
       normalize::NormalizeMemoRoot(memo, root, {},
                                    /*allow_strengthen_base_scans=*/true));
   cascades::SearchEngine engine(std::move(memo), cascades::RuleSet::Default());
-  engine.Explore(norm.root);
+  engine.ExploreForTest(norm.root);
 
   const cascades::Memo& out = engine.GetMemo();
   ASSERT_NE(out.Get(g1).filter, nullptr);
@@ -2805,7 +2805,7 @@ TEST_F(OptimizerTest, DynamicFilterHonorsActualBuildSideMemoryBudget) {
                             .children = {l, r},
                             .predicate = predicate});
   cascades::SearchEngine engine(std::move(memo), cascades::RuleSet::Default());
-  engine.Explore(j);
+  engine.ExploreForTest(j);
   const cascades::Memo& annotated_memo = engine.GetMemo();
   const cascades::LogicalExpression* join_expr = nullptr;
   for (const auto& expression : annotated_memo.Get(j).expressions) {

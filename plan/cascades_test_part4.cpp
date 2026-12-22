@@ -95,7 +95,7 @@ TEST(CascadesTest, InListToSemiJoin) {
                                        .predicate = or_pred});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
+  search.ExploreForTest(sel_group);
 
   const auto& exprs = search.GetMemo().Get(sel_group).expressions;
   bool found_semi = false;
@@ -143,7 +143,7 @@ TEST(CascadesTest, InListToSemiJoinSupportsLargeInExpAndScanFilter) {
                                       .children = {scan},
                                       .predicate = make_in(15, true)});
     SearchEngine se(std::move(m), RuleSet::Default());
-    se.Explore(sel);
+    se.ExploreForTest(sel);
     EXPECT_FALSE(has_semi(se.GetMemo(), sel));
   }
 
@@ -158,7 +158,7 @@ TEST(CascadesTest, InListToSemiJoinSupportsLargeInExpAndScanFilter) {
                             ConstantValueExp(Value(int64_t{0}))));
     const GroupId scan = m.Build({"t1"}, {{pred, {"t1"}}});
     SearchEngine se(std::move(m), RuleSet::Default());
-    se.Explore(scan);
+    se.ExploreForTest(scan);
     EXPECT_TRUE(se.AppliedRuleNames().contains("in_list_to_semi_join"));
     EXPECT_TRUE(has_semi(se.GetMemo(), scan));
     bool saw_16_rows = false;
@@ -245,7 +245,7 @@ TEST(CascadesTest, EagerDistinctBelowJoinHandlesArbitraryDepthAndFiveKeys) {
     }
   }
   SearchEngine se(std::move(m), only_eager);
-  se.Explore(dg);
+  se.ExploreForTest(dg);
 
   bool saw_five_key_fact = false;
   for (GroupId gid = 0; gid < se.GetMemo().GroupCount(); ++gid) {
@@ -359,7 +359,7 @@ TEST(CascadesTest, AggregateUnionTranspose) {
                              Column("cnt_total", ValueType::kInt64)})});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg_group);
+  search.ExploreForTest(agg_group);
 
   const auto& exprs = search.GetMemo().Get(agg_group).expressions;
   bool found_transposed = false;
@@ -1073,7 +1073,7 @@ TEST(CascadesTest, InnerJoinToSemiJoinForIdempotentAggsAndRefusesSum) {
                                                     distinct))},
                        .grouping_sets = {ColumnValueExp("l.dept")}});
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(agg_group);
+    search.ExploreForTest(agg_group);
     return std::ranges::any_of(
         search.GetMemo().Get(agg_group).expressions,
         [&](const LogicalExpression& expr) {
@@ -1255,7 +1255,7 @@ static bool OffersEagerAggregation(AggregationType aggregate,
           .grouping_sets = {ColumnValueExp(grouping_column)}});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg_group);
+  search.ExploreForTest(agg_group);
 
   const bool found_two_stage = std::ranges::any_of(
       search.GetMemo().Get(agg_group).expressions,
@@ -1331,7 +1331,7 @@ TEST(CascadesTest, OuterJoinRightSelfEqualityDoesNotCertifyLeftCandidateKey) {
   EXPECT_FALSE(RboPassFired(norm, "eliminate_redundant_distinct"));
   memo.EnsureLogicalProperties(oj_group);
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(norm.root);
+  search.ExploreForTest(norm.root);
 
   EXPECT_TRUE(
       search.GetMemo().Get(oj_group).logical_properties.candidate_keys.empty());
@@ -1460,7 +1460,7 @@ TEST(CascadesTest, DistinctOverGroupByRefusesWhenComputedGroupingKeyDropped) {
   const auto norm = RunRbo(memo, dist_group);
   EXPECT_FALSE(RboPassFired(norm, "eliminate_redundant_distinct"));
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(norm.root);
+  search.ExploreForTest(norm.root);
 
   for (const LogicalExpression& expr :
        search.GetMemo().Get(norm.root).expressions) {
@@ -1508,7 +1508,7 @@ TEST(CascadesTest,
                           .predicate = std::move(having),
                           .target_list = {NamedExpression("s", target_expr)}});
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(agg_group);
+    search.ExploreForTest(agg_group);
     return std::make_pair(std::move(search), agg_group);
   };
 
@@ -1588,7 +1588,7 @@ TEST(CascadesTest, IntersectAndExceptRefuseDoubleNaNAndComputedBranchAlias) {
             .children = {left, right},
             .output_schema = Schema("t1", {Column("d", ValueType::kDouble)})});
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(intersect_double);
+    search.ExploreForTest(intersect_double);
     for (const auto& expr :
          search.GetMemo().Get(intersect_double).expressions) {
       EXPECT_NE(expr.operation, LogicalOperator::kDistinct)
@@ -1621,7 +1621,7 @@ TEST(CascadesTest, IntersectAndExceptRefuseDoubleNaNAndComputedBranchAlias) {
             .children = {left_proj, s2},
             .output_schema = Schema("", {Column("a", ValueType::kInt64)})});
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(intersect_comp);
+    search.ExploreForTest(intersect_comp);
     for (const auto& expr : search.GetMemo().Get(intersect_comp).expressions) {
       EXPECT_NE(expr.operation, LogicalOperator::kDistinct)
           << "Computed branch projection was falsely equated on base column";
@@ -1791,8 +1791,8 @@ TEST(CascadesTest, InListToSemiJoinSeparatesSemicolonConstantFingerprints) {
                                        .predicate = make_or("a", "b;c", "d")});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel1);
-  search.Explore(sel2);
+  search.ExploreForTest(sel1);
+  search.ExploreForTest(sel2);
 
   GroupId values1 = kInvalidGroup;
   GroupId values2 = kInvalidGroup;
@@ -2114,7 +2114,7 @@ TEST(CascadesTest, TpcdsDisjointUnionGroupByBypassAndNullTagGuard) {
                               ColumnValueExp(ColumnName("", "k"))}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(agg);
+    search.ExploreForTest(agg);
 
     bool found_direct_union = false;
     for (const auto& e : search.GetMemo().Get(agg).expressions) {
@@ -2170,7 +2170,7 @@ TEST(CascadesTest, TpcdsDisjointUnionGroupByBypassAndNullTagGuard) {
             .grouping_sets = {ColumnValueExp(ColumnName("", "ch"))}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(agg);
+    search.ExploreForTest(agg);
     for (const auto& e : search.GetMemo().Get(agg).expressions) {
       EXPECT_NE(e.operation, LogicalOperator::kUnionAll)
           << "NULL tags collided in GROUP BY yet bypassed re-aggregation!";
@@ -2291,7 +2291,7 @@ TEST(CascadesTest,
                       "id", ColumnValueExp(ColumnName("sales_1", "id")))}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(proj);
+    search.ExploreForTest(proj);
     bool found_win_alt = false;
     for (const auto& pe : search.GetMemo().Get(proj).expressions) {
       if (pe.operation == LogicalOperator::kProjection &&
@@ -2367,7 +2367,7 @@ TEST(CascadesTest,
                       "id", ColumnValueExp(ColumnName("orders", "id")))}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(proj);  // must not abort and must not add the rewrite
+    search.ExploreForTest(proj);  // must not abort and must not add the rewrite
     for (const auto& pe : search.GetMemo().Get(proj).expressions) {
       if (pe.operation == LogicalOperator::kProjection &&
           pe.children.size() == 1) {
@@ -2427,7 +2427,7 @@ TEST(CascadesTest,
                                 .children = {proj}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(dist);
+    search.ExploreForTest(dist);
     bool found_eager_dist = false;
     for (size_t gid = 0; gid < search.GetMemo().GroupCount(); ++gid) {
       if (search.GetMemo()
@@ -2587,7 +2587,7 @@ TEST(CascadesTest, AggregateUnionTransposeRefusesInt64Sum) {
           .output_schema = Schema("out", {Column("s", ValueType::kInt64)})});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg_group);
+  search.ExploreForTest(agg_group);
 
   for (const LogicalExpression& expr :
        search.GetMemo().Get(agg_group).expressions) {
@@ -2628,7 +2628,7 @@ TEST(CascadesTest, DistinctEagerOverJoinAndFactJoinSkipCollatedColumn) {
                                   .children = {join_g}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(dist_g);
+    search.ExploreForTest(dist_g);
 
     for (size_t gid = 0; gid < search.GetMemo().GroupCount(); ++gid) {
       EXPECT_FALSE(search.GetMemo()
@@ -2682,7 +2682,7 @@ TEST(CascadesTest, DistinctEagerOverJoinAndFactJoinSkipCollatedColumn) {
                                 .children = {proj}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(dist);
+    search.ExploreForTest(dist);
 
     for (size_t gid = 0; gid < search.GetMemo().GroupCount(); ++gid) {
       EXPECT_FALSE(search.GetMemo()
@@ -2959,7 +2959,7 @@ TEST(CascadesTest,
     ASSERT_TRUE(rules.Remove("join_associativity_right"));
     SearchEngine search(std::move(memo), rules);
 
-    search.Explore(root);
+    search.ExploreForTest(root);
 
     const plan_ir::RelBitSet a_bits = search.GetMemo().RelBits({"a"});
     bool saw_a_on_left = false;
@@ -3171,7 +3171,7 @@ TEST(CascadesTest, DphypEnumeratesTwentyTableChainAndStarWithoutCrossProducts) {
       }
     }
     SearchEngine search(std::move(memo), rules);
-    search.Explore(root);
+    search.ExploreForTest(root);
 
     const Memo& explored = search.GetMemo();
     EXPECT_TRUE(explored.JoinEnumerationClaimed(root));
@@ -3781,9 +3781,9 @@ TEST(CascadesTest, FixedStepBudgetBoundaryAndRuleOrderReversalAndF2Oracle) {
       rev.Add(*it);
     }
     SearchEngine e1(m1, RuleSet::Default());
-    e1.Explore(r1);
+    e1.ExploreForTest(r1);
     SearchEngine e2(m2, rev);
-    e2.Explore(r2);
+    e2.ExploreForTest(r2);
     EXPECT_FALSE(e1.GetMemo().JoinEnumerationClaimed(r1));
     EXPECT_FALSE(e2.GetMemo().JoinEnumerationClaimed(r2));
   }
@@ -3799,7 +3799,7 @@ TEST(CascadesTest, FixedStepBudgetBoundaryAndRuleOrderReversalAndF2Oracle) {
     const GroupId root =
         memo.Build({"a", "b", "c"}, {ConjunctInfo{ternary, {"a", "b", "c"}}});
     SearchEngine eng(memo, RuleSet::Default());
-    eng.Explore(root);
+    eng.ExploreForTest(root);
     EXPECT_FALSE(eng.GetMemo().HasBinarySpanningGraph());
     // All 3 bipartitions {a}|{b,c}, {b}|{a,c}, {c}|{a,b} must be present.
     std::unordered_set<GroupId> left_children;
@@ -3891,7 +3891,7 @@ TEST(CascadesTest, EagerAggOverJoinRefusesRightAndFullOuterJoin) {
                                 ColumnValueExp(ColumnName("fact", "v")))}},
                   .grouping_sets = {ColumnValueExp(ColumnName("fact", "g"))}});
     SearchEngine eng(std::move(memo), RuleSet::Default());
-    eng.Explore(root);
+    eng.ExploreForTest(root);
     bool found_eager = false;
     for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
       if (e.operation == LogicalOperator::kAggregation &&
@@ -4471,7 +4471,7 @@ TEST(CascadesTest, MarkAndSingleJoinAreNotRewrittenAsInnerJoin) {
     }
     SearchEngine search(std::move(memo), RuleSet::Default());
     for (const GroupId gid : norm_roots) {
-      search.Explore(gid);
+      search.ExploreForTest(gid);
       for (const auto& e : search.GetMemo().Get(gid).expressions) {
         EXPECT_NE(e.operation, LogicalOperator::kCrossJoin);
         EXPECT_NE(e.operation, LogicalOperator::kEmpty);
@@ -4765,7 +4765,7 @@ TEST(CascadesTest, LogicalRulesGuardVolatilityAndErrorSafety) {
                                 ColumnValueExp("b.x")),
                             .join_type = 2});
     SearchEngine eng(std::move(m), RuleSet::Default());
-    eng.Explore(fo);
+    eng.ExploreForTest(fo);
     for (const auto& e : eng.GetMemo().Get(fo).expressions) {
       EXPECT_NE(e.operation, LogicalOperator::kUnionAll);
     }
@@ -5080,7 +5080,7 @@ TEST(CascadesTest,
                                                       ColumnValueExp("x")))},
              .grouping_sets = {ColumnValueExp("tag")}});
     SearchEngine eng(std::move(m), RuleSet::Default());
-    eng.Explore(ag);
+    eng.ExploreForTest(ag);
     bool saw_bypass = false;
     for (const auto& e : eng.GetMemo().Get(ag).expressions) {
       if (e.operation != LogicalOperator::kUnionAll) continue;
@@ -5310,7 +5310,7 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
              .target_list = {NamedExpression("ak", ColumnValueExp("a.k")),
                              NamedExpression("bk", ColumnValueExp("b.k"))}});
     SearchEngine peng(std::move(pm), RuleSet::Default());
-    peng.Explore(pg);
+    peng.ExploreForTest(pg);
     bool saw_proj_join = false;
     for (GroupId gid = 0; gid < peng.GetMemo().GroupCount(); ++gid) {
       const Group& grp = peng.GetMemo().Get(gid);
@@ -5344,7 +5344,7 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
              .target_list = {NamedExpression("ak", ColumnValueExp("a.k")),
                              NamedExpression("bk", ColumnValueExp("b.k"))}});
     SearchEngine leng(std::move(lm), RuleSet::Default());
-    leng.Explore(lp);
+    leng.ExploreForTest(lp);
     for (GroupId gid = 0; gid < leng.GetMemo().GroupCount(); ++gid) {
       const Group& grp = leng.GetMemo().Get(gid);
       if (grp.tag.starts_with("join-project-join:")) {
@@ -6831,7 +6831,7 @@ TEST(CascadesTest, NativeTemporalFingerprintsRulesAndProperties) {
                                      .children = {igt},
                                      .predicate = or3});
   SearchEngine ise(std::move(im), defaults);
-  ise.Explore(ig);
+  ise.ExploreForTest(ig);
   bool saw_iv_semi = false;
   for (const LogicalExpression& e : ise.GetMemo().Get(ig).expressions) {
     if (e.operation == LogicalOperator::kSemiJoin && e.children.size() == 2) {

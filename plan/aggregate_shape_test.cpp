@@ -354,7 +354,7 @@ TEST_F(AggregateShapeTest, ComputedGroupingDoesNotProveAtMostOneRow) {
                                 .children = {projection}}));
     cascades::SearchEngine search(std::move(memo),
                                   cascades::RuleSet::Default());
-    search.Explore(root);
+    search.ExploreForTest(root);
     const auto best = search.Optimize(root, PhysicalProperties{},
                                       DefaultImplementationRules());
     ASSERT_TRUE(best.has_value());
@@ -559,7 +559,7 @@ TEST_F(AggregateShapeTest, JoinFanoutDoesNotPreserveBasePrimaryKeyUniqueness) {
       root, LogicalExpression{.operation = LogicalOperator::kDistinct,
                               .children = {project}}));
   cascades::SearchEngine search(std::move(memo), cascades::RuleSet::Default());
-  search.Explore(root);
+  search.ExploreForTest(root);
   const auto best =
       search.Optimize(root, PhysicalProperties{}, DefaultImplementationRules());
   ASSERT_TRUE(best.has_value());

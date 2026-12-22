@@ -208,7 +208,7 @@ TEST(CascadesTest, IntersectToSemiJoinRewrite) {
                                    Column("name", ValueType::kVarChar)})});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(intersect_group);
+  search.ExploreForTest(intersect_group);
 
   // INTERSECT is DISTINCT: the semijoin must surface through a logical
   // Distinct wrapper so left-side multiplicity is collapsed.
@@ -250,7 +250,7 @@ TEST(CascadesTest, ExceptToAntiJoinRewrite) {
                                    Column("name", ValueType::kVarChar)})});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(except_group);
+  search.ExploreForTest(except_group);
 
   // EXCEPT is DISTINCT: the antijoin must surface through a logical
   // Distinct wrapper.
@@ -353,7 +353,7 @@ TEST(CascadesTest, DistinctAndGroupByInterchangeBothDirections) {
                                       .children = {proj_group}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(dist_group);
+    search.ExploreForTest(dist_group);
 
     const auto& exprs = search.GetMemo().Get(dist_group).expressions;
     bool found_agg = false;
@@ -380,7 +380,7 @@ TEST(CascadesTest, DistinctAndGroupByInterchangeBothDirections) {
                                      .grouping_sets = {ColumnValueExp("v")}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(agg_group);
+    search.ExploreForTest(agg_group);
 
     const auto& exprs = search.GetMemo().Get(agg_group).expressions;
     bool found_distinct = false;
@@ -545,7 +545,7 @@ TEST(CascadesTest, UniqueSemiToInnerRewrite) {
                               ColumnValueExp(ColumnName("t2", "id")))});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(semi_group);
+    search.ExploreForTest(semi_group);
 
     const Memo& out = search.GetMemo();
     bool found_raw_inner = false;
@@ -592,7 +592,7 @@ TEST(CascadesTest, UniqueSemiToInnerRewrite) {
                               ColumnValueExp(ColumnName("t2", "id")))});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(semi_group);
+    search.ExploreForTest(semi_group);
 
     for (const auto& expr : search.GetMemo().Get(semi_group).expressions) {
       EXPECT_NE(expr.operation, LogicalOperator::kJoin);
@@ -856,7 +856,7 @@ TEST(CascadesTest, RightToLeftOuterJoinRewrite) {
           .join_type = 1});  // 1 = RightOuter
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(right_outer_group);
+  search.ExploreForTest(right_outer_group);
 
   const auto& exprs = search.GetMemo().Get(right_outer_group).expressions;
   bool found_left_outer = false;
@@ -893,7 +893,7 @@ TEST(CascadesTest, FullOuterJoinDecomposition) {
           .join_type = 2});  // 2 = FullOuter
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(full_outer_group);
+  search.ExploreForTest(full_outer_group);
 
   const auto& exprs = search.GetMemo().Get(full_outer_group).expressions;
   bool found_union_all = false;
@@ -1500,7 +1500,7 @@ TEST(CascadesTest, PushProjectionBelowJoinWidthControl) {
               NamedExpression("c2", ColumnValueExp(ColumnName("t2", "id")))}});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(proj_group);
+  search.ExploreForTest(proj_group);
 
   const auto& exprs = search.GetMemo().Get(proj_group).expressions;
   bool found_width_control = false;
@@ -1784,8 +1784,8 @@ TEST(CascadesTest, IntersectExceptCostBasedLowering) {
                             "id", ColumnValueExp(ColumnName("t1", "id")))}});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(intersect_group);
-  search.Explore(except_group);
+  search.ExploreForTest(intersect_group);
+  search.ExploreForTest(except_group);
 
   // Both lowerings publish the join through a Distinct wrapper (the set
   // operations are DISTINCT; the raw joins keep left-side multiplicity).
@@ -1845,8 +1845,8 @@ TEST(CascadesTest, IntersectExceptLoweringUsesNullSafeRowEquality) {
                             "id", ColumnValueExp(ColumnName("t1", "id")))}});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(intersect_group);
-  search.Explore(except_group);
+  search.ExploreForTest(intersect_group);
+  search.ExploreForTest(except_group);
 
   auto join_predicate_uses_null_safe =
       [](const Memo& search_memo, const Group& group, LogicalOperator join_op) {
@@ -3298,7 +3298,7 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
     EXPECT_TRUE(m.JoinEnumerationClaimed(merged));
 
     SearchEngine se(std::move(m), RuleSet::Default());
-    se.Explore(g2);
+    se.ExploreForTest(g2);
     EXPECT_TRUE(se.GetMemo().JoinEnumerationClaimed(merged));
     EXPECT_EQ(se.GetMemo().FindGroup(g2), merged);
   }
@@ -4297,7 +4297,7 @@ TEST(CascadesTest, FullOuterJoinDecompositionClearsNullSupplyingConstraints) {
   }
   ASSERT_EQ(rules.Rules().size(), 1U);
   SearchEngine search(std::move(m), rules);
-  search.Explore(gf);
+  search.ExploreForTest(gf);
 
   bool saw_union = false;
   for (const auto& expr : search.GetMemo().Get(gf).expressions) {
@@ -4366,8 +4366,8 @@ TEST(CascadesTest, AggUnionTransposeTagIncludesGroupingSets) {
   }
   ASSERT_EQ(rules.Rules().size(), 1U);
   SearchEngine search(std::move(m), rules);
-  search.Explore(ga1);
-  search.Explore(ga2);
+  search.ExploreForTest(ga1);
+  search.ExploreForTest(ga2);
 
   const Memo& out = search.GetMemo();
   const auto pushed_branch0 = [&](GroupId ga) -> GroupId {
@@ -4423,7 +4423,7 @@ TEST(CascadesTest, OrToUnionJoinAssocAndUnionDistinctRespectGroupCap) {
 
     const RuleSet rs = only_rules({"or_to_union"});
     SearchEngine search(std::move(m), rs);
-    EXPECT_NO_THROW(search.Explore(gs));
+    EXPECT_NO_THROW(search.ExploreForTest(gs));
   }
 
   {
@@ -4443,7 +4443,7 @@ TEST(CascadesTest, OrToUnionJoinAssocAndUnionDistinctRespectGroupCap) {
     const RuleSet rs =
         only_rules({"join_associativity_left", "join_associativity_right"});
     SearchEngine search(std::move(m), rs);
-    EXPECT_NO_THROW(search.Explore(root));
+    EXPECT_NO_THROW(search.ExploreForTest(root));
   }
 
   {
@@ -4459,7 +4459,7 @@ TEST(CascadesTest, OrToUnionJoinAssocAndUnionDistinctRespectGroupCap) {
 
     const RuleSet rs = only_rules({"union_to_union_all_plus_distinct"});
     SearchEngine search(std::move(m), rs);
-    EXPECT_NO_THROW(search.Explore(gu));
+    EXPECT_NO_THROW(search.ExploreForTest(gu));
   }
 }
 
@@ -4811,7 +4811,7 @@ TEST(CascadesTest, ActiveCongruenceClosureMergesCrossTagAndRespectsGuards) {
       },
       LogicalOperator::kSelection));
   SearchEngine se(std::move(m_exp), rs);
-  EXPECT_NO_THROW(se.Explore(e_src));
+  EXPECT_NO_THROW(se.ExploreForTest(e_src));
   EXPECT_EQ(se.GetMemo().FindGroup(e_src), se.GetMemo().FindGroup(e_target));
   EXPECT_EQ(se.RuleFailureCount(), 0U);
 
@@ -4863,7 +4863,7 @@ TEST(CascadesTest, ActiveCongruenceClosureMergesCrossTagAndRespectsGuards) {
       },
       LogicalOperator::kJoin));
   SearchEngine se_b2(std::move(m_rsb2), rs_b2);
-  se_b2.Explore(r_abc);
+  se_b2.ExploreForTest(r_abc);
   EXPECT_TRUE(triggered_merge);
   EXPECT_EQ(se_b2.GetMemo().FindGroup(r_other), r_abc);
   EXPECT_GT(se_b2.GetMemo().Get(r_abc).merge_epoch, 0U);
@@ -5253,7 +5253,7 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
     ASSERT_TRUE(m.AddExpression(root, m.NewJoin(gabc, gd, non_nr)));
 
     SearchEngine se(std::move(m), RuleSet::Default());
-    se.Explore(root);
+    se.ExploreForTest(root);
 
     const Memo& em = se.GetMemo();
     EXPECT_TRUE(em.JoinEnumerationClaimed(root));
@@ -5316,7 +5316,7 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
         root, Memo::NewOuterJoin(cross_ab, gc, eq_cols("a.k", "c.k"), 0)));
 
     SearchEngine se(std::move(m), RuleSet::Default());
-    se.Explore(root);
+    se.ExploreForTest(root);
 
     const Memo& em = se.GetMemo();
     EXPECT_TRUE(em.JoinEnumerationClaimed(root));
@@ -5583,7 +5583,7 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
     Memo m_cyc;
     const GroupId cyc_root = m_cyc.Build(cyc_rels, cyc_conjs);
     SearchEngine se_cyc(std::move(m_cyc), RuleSet::Default());
-    se_cyc.Explore(cyc_root);
+    se_cyc.ExploreForTest(cyc_root);
     EXPECT_TRUE(se_cyc.GetMemo().JoinEnumerationClaimed(cyc_root));
     EXPECT_EQ(se_cyc.GetMemo().ExpressionCount(cyc_root), 42U);
 
@@ -5599,7 +5599,7 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
     Memo m_star;
     const GroupId star_root = m_star.Build(star_rels, star_conjs);
     SearchEngine se_star(std::move(m_star), RuleSet::Default());
-    se_star.Explore(star_root);
+    se_star.ExploreForTest(star_root);
     EXPECT_TRUE(se_star.GetMemo().JoinEnumerationClaimed(star_root));
     // Initial Build split (+ commute) + res.root + up to 4 alt root splits
     // (each x2 commuted) <= 12, strictly below full 8-spoke star's 16 splits.
@@ -5636,7 +5636,7 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
                                       ColumnValueExp(ColumnName("c", "k"))),
                                   .join_type = 0}));
     SearchEngine se_u(std::move(m_partial), RuleSet::Default());
-    se_u.Explore(root_u);
+    se_u.ExploreForTest(root_u);
     EXPECT_FALSE(se_u.GetMemo().JoinEnumerationClaimed(root_u));
 
     Memo m_pmark;
@@ -5666,7 +5666,7 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
                 BinaryOperation::kAnd, eq_cols("a.k", "c.k")),
             .join_type = 0}));
     SearchEngine se_pm(std::move(m_pmark), RuleSet::Default());
-    se_pm.Explore(root_pm);
+    se_pm.ExploreForTest(root_pm);
     EXPECT_FALSE(se_pm.GetMemo().JoinEnumerationClaimed(root_pm));
 
     Memo m_dupmk;
@@ -5692,7 +5692,7 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
                           .predicate = eq_cols("a.k", "c.k"),
                           .join_type = static_cast<uint8_t>(JoinKind::kMark)}));
     SearchEngine se_dmk(std::move(m_dupmk), RuleSet::Default());
-    se_dmk.Explore(root_dmk);
+    se_dmk.ExploreForTest(root_dmk);
     EXPECT_FALSE(se_dmk.GetMemo().JoinEnumerationClaimed(root_dmk));
     EXPECT_EQ(se_dmk.GetMemo().ExpressionCount(root_dmk), 1U);
   }

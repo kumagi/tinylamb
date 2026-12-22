@@ -195,7 +195,7 @@ TEST(CascadesTest, InListToSemiJoinRejectsMixedColumnOr) {
                              .children = {scan},
                              .predicate = predicate}));
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel);
+  search.ExploreForTest(sel);
 
   // The rule should NOT have created a SemiJoin.
   const bool has_semi_join = std::ranges::any_of(
@@ -272,7 +272,7 @@ TEST(CascadesTest, InListToSemiJoinRejectsUncollectableBranch) {
                              .children = {scan},
                              .predicate = predicate}));
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel);
+  search.ExploreForTest(sel);
   const bool has_semi_join = std::ranges::any_of(
       search.GetMemo().Get(sel).expressions, [](const LogicalExpression& expr) {
         return expr.operation == LogicalOperator::kSemiJoin;
@@ -308,8 +308,8 @@ TEST(CascadesTest, DerivedGroupFingerprintSeparatesDifferentInLists) {
                                .children = {scan},
                                .predicate = pred_b}));
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_a);
-  search.Explore(sel_b);
+  search.ExploreForTest(sel_a);
+  search.ExploreForTest(sel_b);
   const auto& memo_ref = search.GetMemo();
   GroupId const_a = 0;
   GroupId const_b = 0;
@@ -347,7 +347,7 @@ TEST(CascadesTest, UniqueSemiToInnerDoesNotFireWithoutKeyEquality) {
                                         BinaryOperation::kGreaterThan,
                                         ConstantValueExp(Value(0)))});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(semi_group);
+  search.ExploreForTest(semi_group);
   bool found_inner = false;
   for (const auto& expr : search.GetMemo().Get(semi_group).expressions) {
     if (expr.operation == LogicalOperator::kJoin) {
@@ -597,7 +597,7 @@ TEST(CascadesTest, IntersectWithoutEquatableColumnsDoesNotInventIdJoin) {
                      LogicalExpression{.operation = LogicalOperator::kIntersect,
                                        .children = {left, right}});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(setop);
+  search.ExploreForTest(setop);
   // The rule must simply not add a SemiJoin alternative here.
   bool found_semi = false;
   for (const auto& expr : search.GetMemo().Get(setop).expressions) {
@@ -937,7 +937,7 @@ TEST(CascadesTest, OuterJoinAssociativity) {
                              .join_type = 0});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(abc);
+  search.ExploreForTest(abc);
 
   bool found_associated = false;
   for (const auto& expr : search.GetMemo().Get(abc).expressions) {
@@ -981,7 +981,7 @@ TEST(CascadesTest, SemiJoinInnerJoinReorder) {
                                  ColumnValueExp(ColumnName("t", "id")))});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(rst);
+  search.ExploreForTest(rst);
 
   bool found_reordered = false;
   for (const auto& expr : search.GetMemo().Get(rst).expressions) {
@@ -1021,7 +1021,7 @@ TEST(CascadesTest, SemiJoinCommutativity) {
                                  ColumnValueExp(ColumnName("t", "id")))});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(rst);
+  search.ExploreForTest(rst);
 
   bool found_commuted = false;
   for (const auto& expr : search.GetMemo().Get(rst).expressions) {
@@ -1223,7 +1223,7 @@ TEST(CascadesTest, OuterJoinAssociativityRejectsInvalidPredicate) {
                              .join_type = 0});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(abc);
+  search.ExploreForTest(abc);
 
   bool found_associated = false;
   for (const auto& expr : search.GetMemo().Get(abc).expressions) {
@@ -1583,7 +1583,7 @@ TEST(CascadesTest, PushSemiJoinThroughInnerJoin) {
               ColumnValueExp(ColumnName("t3", "id")))});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(semi_group);
+  search.ExploreForTest(semi_group);
 
   bool found_pushed_semi = false;
   for (const auto& expr : search.GetMemo().Get(semi_group).expressions) {
@@ -2067,7 +2067,7 @@ TEST(CascadesTest, AppliedRuleNamesTrackFiredRules) {
   Memo memo;
   const GroupId root = memo.Build({"a", "b"});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_TRUE(search.AppliedRuleNames().contains("join_commutativity"));
 }
 
@@ -2076,14 +2076,14 @@ TEST(CascadesTest, SearchStepBudgetDegradesToBestSoFar) {
   const GroupId root = memo.Build({"a", "b", "c"});
   SearchEngine limited(std::move(memo), RuleSet::Default());
   limited.SetStepBudget(3);
-  limited.Explore(root);
+  limited.ExploreForTest(root);
   EXPECT_TRUE(limited.BudgetExhausted());
   EXPECT_FALSE(limited.ExploreLimitReached());
 
   Memo full_memo;
   const GroupId full_root = full_memo.Build({"a", "b", "c"});
   SearchEngine full(std::move(full_memo), RuleSet::Default());
-  full.Explore(full_root);
+  full.ExploreForTest(full_root);
   EXPECT_FALSE(full.BudgetExhausted());
   // The budgeted exploration still covers the initial join tree.
   EXPECT_GE(limited.GetMemo().ExpressionCount(root), 1U);
@@ -2107,7 +2107,7 @@ TEST(CascadesTest, TopNWithTiesCarriesPayload) {
   EXPECT_NE(with_ties.Fingerprint(), without_ties.Fingerprint());
   ASSERT_TRUE(memo.AddExpression(topn, std::move(with_ties)));
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(topn);
+  search.ExploreForTest(topn);
   const bool ties_kept = std::ranges::any_of(
       search.GetMemo().Get(topn).expressions,
       [](const LogicalExpression& expression) {
@@ -2121,10 +2121,10 @@ TEST(CascadesTest, ExploreTwiceReachesSameFixpoint) {
   Memo memo;
   const GroupId root = memo.Build({"a", "b", "c"});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  search.ExploreForTest(root);
   const size_t groups_once = search.GetMemo().GroupCount();
   const size_t root_exprs_once = search.GetMemo().ExpressionCount(root);
-  search.Explore(root);
+  search.ExploreForTest(root);
   EXPECT_EQ(search.GetMemo().GroupCount(), groups_once);
   EXPECT_EQ(search.GetMemo().ExpressionCount(root), root_exprs_once);
 }
@@ -2225,7 +2225,7 @@ TEST(CascadesTest, InListToSemiJoinRejectsCaseInsensitiveColumn) {
                                        .output_schema = schema});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel);
+  search.ExploreForTest(sel);
 
   EXPECT_FALSE(search.AppliedRuleNames().contains("in_list_to_semi_join"));
 }
@@ -2428,7 +2428,7 @@ TEST(CascadesTest, OrToUnionSplitsTwoBranchDisjunction) {
                                        .children = {base},
                                        .predicate = predicate});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel);
+  search.ExploreForTest(sel);
   EXPECT_TRUE(search.AppliedRuleNames().contains("or_to_union"));
   bool found_union = false;
   size_t branch_selections = 0;
@@ -2470,7 +2470,7 @@ TEST(CascadesTest, OrToUnionSkipsSameColumnEqualities) {
                                        .children = {base},
                                        .predicate = predicate});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel);
+  search.ExploreForTest(sel);
   EXPECT_FALSE(search.AppliedRuleNames().contains("or_to_union"));
 }
 
@@ -2491,7 +2491,7 @@ TEST(CascadesTest, OrToUnionSplitsThreeBranchDisjunction) {
                                        .children = {base},
                                        .predicate = predicate});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel);
+  search.ExploreForTest(sel);
   EXPECT_TRUE(search.AppliedRuleNames().contains("or_to_union"));
   bool found_union = false;
   size_t branch_selections = 0;
@@ -2537,7 +2537,7 @@ TEST(CascadesTest, OrToUnionSplitsMultiRelationDisjunction) {
                                    .predicate = predicate}));
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(selection);
+  search.ExploreForTest(selection);
   EXPECT_TRUE(search.AppliedRuleNames().contains("or_to_union"));
   EXPECT_TRUE(std::ranges::any_of(search.GetMemo().Get(selection).expressions,
                                   [](const LogicalExpression& expression) {
@@ -2572,7 +2572,7 @@ TEST(CascadesTest, DistinctEagerOverJoinPushesDistinctBelowJoin) {
                      LogicalExpression{.operation = LogicalOperator::kDistinct,
                                        .children = {join}});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(distinct);
+  search.ExploreForTest(distinct);
   EXPECT_TRUE(search.AppliedRuleNames().contains("eager_distinct_below_join"));
   bool found_narrow_join = false;
   for (size_t i = 0; i < search.GetMemo().GroupCount(); ++i) {
@@ -2619,7 +2619,7 @@ TEST(CascadesTest, DistinctEagerOverJoinSkipsNonUniqueSide) {
                      LogicalExpression{.operation = LogicalOperator::kDistinct,
                                        .children = {join}});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(distinct);
+  search.ExploreForTest(distinct);
   EXPECT_FALSE(search.AppliedRuleNames().contains("eager_distinct_below_join"));
 }
 
@@ -3419,7 +3419,7 @@ TEST(CascadesTest, UnionAggregateTransposeSkipsVolatileBranchProjection) {
                .grouping_sets = {ColumnValueExp("tag"), ColumnValueExp("v")}}));
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg);
+  search.ExploreForTest(agg);
 
   const bool pushed_union = std::ranges::any_of(
       search.GetMemo().Get(agg).expressions, [](const LogicalExpression& e) {
@@ -3489,7 +3489,7 @@ TEST(CascadesTest, UniqueSemiToInnerDeclinesMismatchedCollation) {
                                   ColumnValueExp(ColumnName("dim", "k")))}));
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(semi);
+  search.ExploreForTest(semi);
 
   EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
 }
@@ -3531,7 +3531,7 @@ TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {
                                 .target_list = std::move(targets),
                                 .grouping_sets = std::move(group_keys)});
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(root);
+    search.ExploreForTest(root);
     return std::pair{std::move(search), root};
   };
 
@@ -3776,7 +3776,7 @@ TEST(CascadesTest, EagerAggInnerAndLeftPreservedPushPartialSumAndAvg) {
                                                        "sales", col_name))))},
                   .grouping_sets = {ColumnValueExp("sales.region")}});
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(root);
+    search.ExploreForTest(root);
     const Memo& m = search.GetMemo();
     return std::ranges::any_of(
         m.Get(root).expressions, [&](const LogicalExpression& e) {
@@ -3836,7 +3836,7 @@ TEST(CascadesTest, EagerAggInnerJoinCrossTableGroupByWithNonUniquePartner) {
           .grouping_sets = {ColumnValueExp(ColumnName("l", "lg")),
                             ColumnValueExp(ColumnName("r", "rg"))}});
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(root);
+  search.ExploreForTest(root);
 
   const Memo& m = search.GetMemo();
   bool found_two_stage = false;
@@ -3966,7 +3966,7 @@ TEST(CascadesTest, SelfJoinAggToWindowSkipsPartialAggMode) {
                       "id", ColumnValueExp(ColumnName("sales_1", "id")))}});
 
     SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(proj);
+    search.ExploreForTest(proj);
 
     return std::ranges::any_of(
         search.GetMemo().Get(proj).expressions,
@@ -4027,7 +4027,7 @@ TEST(CascadesTest, SemiJoinInnerJoinReorderDoesNotPingPongOrTruncate) {
           .grouping_sets = {ColumnValueExp(ColumnName("s", "v"))}}));
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg);
+  search.ExploreForTest(agg);
 
   const Memo& out = search.GetMemo();
   EXPECT_FALSE(search.BudgetExhausted());
@@ -4070,7 +4070,7 @@ TEST(CascadesTest, PushProjectionThroughJoinDeduplicatesDerivedGroups) {
                               .target_list = std::move(targets)}));
 
   SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(proj);
+  search.ExploreForTest(proj);
 
   const Memo& out = search.GetMemo();
   size_t side_groups = 0;
@@ -4188,7 +4188,7 @@ TEST(CascadesTest, AggUnionTransposeUsesPartialAggModeForSumAndAvg) {
     }
 
     SearchEngine eng(std::move(m), rules);
-    eng.Explore(ag);
+    eng.ExploreForTest(ag);
     const Memo& out = eng.GetMemo();
 
     bool found = false;
@@ -4269,7 +4269,7 @@ TEST(CascadesTest, AggUnionTransposeSumAvgTypingGuards) {
       }
     }
     SearchEngine eng(std::move(m), rules);
-    eng.Explore(ag);
+    eng.ExploreForTest(ag);
     const Memo& out = eng.GetMemo();
     std::optional<std::string> elem;
     for (const LogicalExpression& e : out.Get(ag).expressions) {
@@ -4483,7 +4483,7 @@ TEST(CascadesTest,
     ASSERT_TRUE(root_or.HasValue());
 
     SearchEngine eng(std::move(m), RuleSet::Default());
-    eng.Explore(root_or.Value());
+    eng.ExploreForTest(root_or.Value());
     EXPECT_NE(eng.GetMemo().FindGroup(std::vector<std::string>{"d14", "fact"}),
               kInvalidGroup);
   }
@@ -4503,7 +4503,7 @@ TEST(CascadesTest,
     ASSERT_TRUE(root_or.HasValue());
 
     SearchEngine eng(std::move(m), RuleSet::Default());
-    eng.Explore(root_or.Value());
+    eng.ExploreForTest(root_or.Value());
     const Memo& out = eng.GetMemo();
     bool saw_clean = false;
     bool saw_split = false;
@@ -4612,7 +4612,7 @@ TEST(CascadesTest, HundredTableChainExploresWithout64TableCap) {
   ASSERT_TRUE(root_or.HasValue());
 
   SearchEngine eng(std::move(m), RuleSet::Default());
-  eng.Explore(root_or.Value());
+  eng.ExploreForTest(root_or.Value());
 
   const Group& root = eng.GetMemo().Get(root_or.Value());
   EXPECT_EQ(root.relations.size(), kN);
