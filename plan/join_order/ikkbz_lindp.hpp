@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <tuple>
@@ -24,6 +25,15 @@ namespace tinylamb::join_order {
 // connected split exists for a sub-interval (disconnected splits are also
 // strictly dominated by any connected split via `cross_count`).
 inline constexpr double kCrossJoinPenalty = 1e6;
+// Upper bound on component size for O(N^3) LinDP parenthesization; larger
+// components use IKKBZ/GOO linearization (up to kMaxDenseLargeJoinRelations)
+// or an O(N + E) BFS left-deep fallback.
+inline constexpr size_t kMaxLinDpRelations = 128;
+inline constexpr size_t kMaxDenseLargeJoinRelations = 512;
+inline constexpr size_t kMaxLinDpEcBytes = size_t{16} << 20;
+inline constexpr size_t kLargeJoinDeadlineInterval = 1024;
+
+using LargeJoinDeadlineFn = std::function<bool()>;
 
 struct LargeJoinEdge {
   size_t left{0};
@@ -120,15 +130,16 @@ namespace detail {
       return std::clamp(log_inner, 0.0, log_l);
     case JoinKind::kAnti:
     case JoinKind::kNullAwareAnti: {
+      // Under independent per-row matching, P(no match in R) = (1 - sel)^|R|
+      // ~= exp(-|R| * sel). Keep a 1% survival floor so duplicate-heavy RHS
+      // inputs with |R| * sel >= 1 do not collapse every anti-join to 1 row.
+      static const double kMinLogSurvive = std::log(0.01);
       const double log_match = log_r + log_sel;
-      if (log_match >= 0.0) {
-        return 0.0;
+      double log_survive = kMinLogSurvive;
+      if (log_match < 2.0) {
+        log_survive = std::max(kMinLogSurvive, -std::exp(log_match));
       }
-      const double match_prob = std::exp(log_match);
-      if (match_prob >= 1.0) {
-        return 0.0;
-      }
-      return std::max(0.0, log_l + std::log1p(-match_prob));
+      return std::max(0.0, log_l + log_survive);
     }
     case JoinKind::kMark:
     case JoinKind::kSingle:
@@ -593,9 +604,37 @@ struct IkkbzRank {
   return cur_log_cost;
 }
 
+struct DeadlinePoller {
+  const LargeJoinDeadlineFn* fn{nullptr};
+  bool* exceeded_out{nullptr};
+  size_t ticks{0};
+  bool expired{false};
+
+  [[nodiscard]] bool Tick() {
+    if (expired) return true;
+    if (fn == nullptr || !*fn) return false;
+    if (++ticks >= kLargeJoinDeadlineInterval) {
+      ticks = 0;
+      return CheckNow();
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool CheckNow() {
+    if (expired) return true;
+    if (fn != nullptr && *fn && (*fn)()) {
+      expired = true;
+      if (exceeded_out != nullptr) *exceeded_out = true;
+      return true;
+    }
+    return false;
+  }
+};
+
 [[nodiscard]] inline std::pair<std::vector<size_t>, double>
 GooLinearizeComponent(size_t m, const std::vector<double>& log_rows,
-                      const std::vector<BinaryEdge>& edges, const EcIndex& ec) {
+                      const std::vector<BinaryEdge>& edges, const EcIndex& ec,
+                      DeadlinePoller* poller = nullptr) {
   if (m == 0) return {{}, 0.0};
   if (m == 1) return {{0}, log_rows[0]};
 
@@ -639,6 +678,9 @@ GooLinearizeComponent(size_t m, const std::vector<double>& log_rows,
     for (size_t ai = 0; ai < active.size(); ++ai) {
       const size_t ci = active[ai];
       for (size_t aj = ai + 1; aj < active.size(); ++aj) {
+        if (poller != nullptr && poller->Tick()) {
+          return {{}, 0.0};
+        }
         const size_t cj = active[aj];
         const bool is_conn = connected[ci * m + cj] != 0;
         if (found_conn && !is_conn) {
@@ -704,27 +746,39 @@ GooLinearizeComponent(size_t m, const std::vector<double>& log_rows,
 
 [[nodiscard]] inline std::vector<size_t> IkkbzLinearizeComponent(
     size_t m, const std::vector<double>& log_rows,
-    const std::vector<BinaryEdge>& edges, const EcIndex& ec) {
+    const std::vector<BinaryEdge>& edges, const EcIndex& ec,
+    DeadlinePoller* poller = nullptr) {
   if (m == 0) return {};
   if (m == 1) return {0};
 
   // Build minimum-selectivity (sharpest) spanning tree via Prim's algorithm.
-  std::vector<double> best_edge_ls(m * m, 1.0);  // > 0 means no edge
+  // Combine parallel (composite-key) edges between the same (u, v) pair while
+  // deduplicating edges belonging to the same equivalence-class component.
+  std::vector<uint8_t> has_edge(m * m, 0);
   std::vector<double> pair_non_ec_ls(m * m, 0.0);
+  std::vector<std::tuple<size_t, size_t, int32_t>> pair_ecs;
   for (size_t ei = 0; ei < edges.size(); ++ei) {
     const size_t u = edges[ei].u;
     const size_t v = edges[ei].v;
-    const double ls =
-        ec.edge_ec_id[ei] >= 0
-            ? ec.ec_log_sel[static_cast<size_t>(ec.edge_ec_id[ei])]
-            : edges[ei].log_sel;
-    if (best_edge_ls[u * m + v] > 0.0 || ls < best_edge_ls[u * m + v]) {
-      best_edge_ls[u * m + v] = ls;
-      best_edge_ls[v * m + u] = ls;
-    }
-    if (ec.edge_ec_id[ei] < 0) {
+    has_edge[u * m + v] = 1;
+    has_edge[v * m + u] = 1;
+    const int32_t cid = ec.edge_ec_id[ei];
+    if (cid >= 0) {
+      pair_ecs.emplace_back(std::min(u, v), std::max(u, v), cid);
+    } else {
       pair_non_ec_ls[u * m + v] += edges[ei].log_sel;
       pair_non_ec_ls[v * m + u] += edges[ei].log_sel;
+    }
+  }
+  std::vector<double> best_edge_ls = pair_non_ec_ls;
+  if (!pair_ecs.empty()) {
+    std::sort(pair_ecs.begin(), pair_ecs.end());
+    pair_ecs.erase(std::unique(pair_ecs.begin(), pair_ecs.end()),
+                   pair_ecs.end());
+    for (const auto& [u, v, cid] : pair_ecs) {
+      const double ls = ec.ec_log_sel[static_cast<size_t>(cid)];
+      best_edge_ls[u * m + v] += ls;
+      best_edge_ls[v * m + u] += ls;
     }
   }
 
@@ -742,7 +796,7 @@ GooLinearizeComponent(size_t m, const std::vector<double>& log_rows,
     if (u == m) break;
     in_mst[u] = 1;
     for (size_t v = 0; v < m; ++v) {
-      if (!in_mst[v] && best_edge_ls[u * m + v] <= 0.0 &&
+      if (!in_mst[v] && has_edge[u * m + v] != 0 &&
           best_edge_ls[u * m + v] < key[v]) {
         key[v] = best_edge_ls[u * m + v];
         parent[v] = u;
@@ -798,6 +852,9 @@ GooLinearizeComponent(size_t m, const std::vector<double>& log_rows,
   std::vector<size_t> best_order;
   double best_cost = std::numeric_limits<double>::infinity();
   for (size_t r : roots) {
+    if (poller != nullptr && poller->CheckNow()) {
+      break;
+    }
     std::vector<size_t> cand = IkkbzOrderForRoot(m, r, log_rows, mst_adj);
     const double cost =
         EvalLeftDeepLogCost(m, cand, log_rows, pair_non_ec_ls, ec);
@@ -807,6 +864,90 @@ GooLinearizeComponent(size_t m, const std::vector<double>& log_rows,
     }
   }
   return best_order;
+}
+
+[[nodiscard]] inline std::vector<size_t> BfsConnectedOrder(
+    size_t n, const std::vector<BinaryEdge>& edges) {
+  std::vector<std::vector<size_t>> adj(n);
+  for (const BinaryEdge& e : edges) {
+    adj[e.u].push_back(e.v);
+    adj[e.v].push_back(e.u);
+  }
+  std::vector<uint8_t> seen(n, 0);
+  std::vector<size_t> order;
+  order.reserve(n);
+  for (size_t s = 0; s < n; ++s) {
+    if (seen[s] != 0) continue;
+    seen[s] = 1;
+    const size_t start = order.size();
+    order.push_back(s);
+    for (size_t qi = start; qi < order.size(); ++qi) {
+      for (size_t nb : adj[order[qi]]) {
+        if (seen[nb] == 0) {
+          seen[nb] = 1;
+          order.push_back(nb);
+        }
+      }
+    }
+  }
+  return order;
+}
+
+// O(N + E) left-deep tree builder used when N exceeds the LinDP/dense caps or
+// when a cooperative deadline has already expired.
+[[nodiscard]] inline std::shared_ptr<LinDpNode> BuildFastLeftDeepTree(
+    const LargeJoinGraph& graph, const std::vector<BinaryEdge>& edges,
+    const std::vector<size_t>& order) {
+  const size_t n = graph.num_relations;
+  if (n == 0 || order.size() != n) return nullptr;
+  std::vector<std::vector<size_t>> inc(n);
+  for (size_t ei = 0; ei < edges.size(); ++ei) {
+    inc[edges[ei].u].push_back(ei);
+    inc[edges[ei].v].push_back(ei);
+  }
+  std::vector<uint8_t> in_prefix(n, 0);
+  auto cur = MakeLeaf(order[0], graph.base_rows[order[0]]);
+  in_prefix[order[0]] = 1;
+  std::vector<std::pair<int32_t, double>> seen_ecs;
+  for (size_t step = 1; step < n; ++step) {
+    const size_t v = order[step];
+    auto rhs = MakeLeaf(v, graph.base_rows[v]);
+    bool connected = false;
+    double log_sel = 0.0;
+    seen_ecs.clear();
+    for (size_t ei : inc[v]) {
+      const BinaryEdge& e = edges[ei];
+      const size_t other = e.u == v ? e.v : e.u;
+      if (in_prefix[other] == 0) continue;
+      connected = true;
+      if (e.equiv_class >= 0) {
+        auto it = std::find_if(
+            seen_ecs.begin(), seen_ecs.end(),
+            [&](const auto& kv) { return kv.first == e.equiv_class; });
+        if (it == seen_ecs.end()) {
+          seen_ecs.emplace_back(e.equiv_class, e.log_sel);
+        } else {
+          it->second = std::min(it->second, e.log_sel);
+        }
+      } else {
+        log_sel += e.log_sel;
+      }
+    }
+    for (const auto& kv : seen_ecs) {
+      log_sel += kv.second;
+    }
+    const bool is_cross = !connected;
+    const double log_out =
+        std::max(0.0, cur->log_rows + rhs->log_rows + log_sel);
+    const double log_local =
+        EstimateJoinLocalLogCost(cur->log_rows, rhs->log_rows, log_out,
+                                 /*apply_cross_penalty=*/is_cross);
+    const size_t cc = cur->cross_count + (is_cross ? 1U : 0U);
+    cur = MakeJoinNode(std::move(cur), std::move(rhs), JoinKind::kInner,
+                       log_out, log_local, cc, is_cross);
+    in_prefix[v] = 1;
+  }
+  return cur;
 }
 
 inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
@@ -868,13 +1009,16 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
 
 // Neumann-Radke (SIGMOD 2018) LinDP: O(N^3) optimal bushy parenthesization
 // over a pure binary inner join graph and a valid permutation `order` of
-// `0..N-1`. Returns `nullptr` on invalid/out-of-range/duplicate `order` or
+// `0..N-1`. Returns `nullptr` on invalid/out-of-range/duplicate `order`,
+// `N > kMaxLinDpRelations`, EC-table memory cap, expired `deadline_fn`, or
 // graphs containing non-inner joins, hyperedges, or conflict rules.
 [[nodiscard]] inline std::shared_ptr<LinDpNode> SolveLinDp(
-    const LargeJoinGraph& graph, const std::vector<size_t>& order) {
+    const LargeJoinGraph& graph, const std::vector<size_t>& order,
+    const LargeJoinDeadlineFn& deadline_fn = {},
+    bool* deadline_exceeded = nullptr) {
   const size_t n = graph.num_relations;
-  if (n == 0 || graph.base_rows.size() != n || order.size() != n ||
-      detail::HasNonInnerOrHyperEdge(graph)) {
+  if (n == 0 || n > kMaxLinDpRelations || graph.base_rows.size() != n ||
+      order.size() != n || detail::HasNonInnerOrHyperEdge(graph)) {
     return nullptr;
   }
   std::vector<size_t> pos_of(n, n);
@@ -887,17 +1031,30 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
 
   const auto edges = detail::CollectBinaryEdges(graph);
   const auto ec = detail::BuildEcIndex(n, edges);
+  if (ec.num_words > 0 &&
+      n * n > kMaxLinDpEcBytes / (ec.num_words * sizeof(uint64_t))) {
+    return nullptr;
+  }
+  detail::DeadlinePoller poller{.fn = &deadline_fn,
+                                .exceeded_out = deadline_exceeded};
   const size_t stride = n + 1;
-  std::vector<double> log_pref(stride * stride, 0.0);
+  // Use extended precision plus an exact non-EC edge count so 2D prefix-sum
+  // subtraction never leaks phantom selectivity (> 1.0) on empty or wildly
+  // scaled rectangles (e.g. 1e-300 alongside 0.99).
+  std::vector<long double> log_pref(stride * stride, 0.0L);
   std::vector<uint32_t> edge_pref(stride * stride, 0U);
+  std::vector<uint32_t> non_ec_pref(stride * stride, 0U);
   for (size_t ei = 0; ei < edges.size(); ++ei) {
     const size_t pi = pos_of[edges[ei].u];
     const size_t pj = pos_of[edges[ei].v];
     edge_pref[(pi + 1) * stride + (pj + 1)] += 1U;
     edge_pref[(pj + 1) * stride + (pi + 1)] += 1U;
     if (ec.edge_ec_id[ei] < 0) {
-      log_pref[(pi + 1) * stride + (pj + 1)] += edges[ei].log_sel;
-      log_pref[(pj + 1) * stride + (pi + 1)] += edges[ei].log_sel;
+      const auto ls = static_cast<long double>(edges[ei].log_sel);
+      log_pref[(pi + 1) * stride + (pj + 1)] += ls;
+      log_pref[(pj + 1) * stride + (pi + 1)] += ls;
+      non_ec_pref[(pi + 1) * stride + (pj + 1)] += 1U;
+      non_ec_pref[(pj + 1) * stride + (pi + 1)] += 1U;
     }
   }
   for (size_t i = 1; i <= n; ++i) {
@@ -908,6 +1065,9 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
       edge_pref[i * stride + j] += edge_pref[(i - 1) * stride + j] +
                                    edge_pref[i * stride + (j - 1)] -
                                    edge_pref[(i - 1) * stride + (j - 1)];
+      non_ec_pref[i * stride + j] += non_ec_pref[(i - 1) * stride + j] +
+                                     non_ec_pref[i * stride + (j - 1)] -
+                                     non_ec_pref[(i - 1) * stride + (j - 1)];
     }
   }
 
@@ -944,6 +1104,9 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
       double best_log_local = 0.0;
       bool best_is_cross = false;
       for (size_t k = i; k < j; ++k) {
+        if (poller.Tick()) {
+          return nullptr;
+        }
         const auto& lhs = dp[i * n + k];
         const auto& rhs = dp[(k + 1) * n + j];
         const uint32_t ecnt = edge_pref[(k + 1) * stride + (j + 1)] -
@@ -958,10 +1121,18 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
         }
         double log_sel = 0.0;
         if (!is_cross) {
-          log_sel = log_pref[(k + 1) * stride + (j + 1)] -
-                    log_pref[i * stride + (j + 1)] -
-                    log_pref[(k + 1) * stride + (k + 1)] +
-                    log_pref[i * stride + (k + 1)];
+          const uint32_t non_ec_cnt = non_ec_pref[(k + 1) * stride + (j + 1)] -
+                                      non_ec_pref[i * stride + (j + 1)] -
+                                      non_ec_pref[(k + 1) * stride + (k + 1)] +
+                                      non_ec_pref[i * stride + (k + 1)];
+          if (non_ec_cnt > 0U) {
+            const long double rect = log_pref[(k + 1) * stride + (j + 1)] -
+                                     log_pref[i * stride + (j + 1)] -
+                                     log_pref[(k + 1) * stride + (k + 1)] +
+                                     log_pref[i * stride + (k + 1)];
+            const double drect = static_cast<double>(rect);
+            log_sel = std::isnan(drect) ? 0.0 : std::min(0.0, drect);
+          }
           if (ec.num_words > 0) {
             log_sel += detail::SumEcMaskIntersection(
                 ec, &interval_ec[(i * n + k) * ec.num_words],
@@ -995,11 +1166,14 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
 // hyperedges, or conflict rules. Returns `nullptr` if unapplied edges remain
 // that cannot be validly scheduled (fail-closed).
 [[nodiscard]] inline std::shared_ptr<LinDpNode> SolveCdcGoo(
-    const LargeJoinGraph& graph) {
+    const LargeJoinGraph& graph, const LargeJoinDeadlineFn& deadline_fn = {},
+    bool* deadline_exceeded = nullptr) {
   const size_t n = graph.num_relations;
   if (n == 0 || graph.base_rows.size() != n) {
     return nullptr;
   }
+  detail::DeadlinePoller poller{.fn = &deadline_fn,
+                                .exceeded_out = deadline_exceeded};
   struct HyperItem {
     plan_ir::RelBitSet left;
     plan_ir::RelBitSet right;
@@ -1067,6 +1241,9 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
     entries.clear();
     bool any_spanning_unapplied = false;
     for (size_t ei = 0; ei < edges.size(); ++ei) {
+      if (poller.Tick()) {
+        return nullptr;
+      }
       HyperItem& e = edges[ei];
       if (e.applied) continue;
       const size_t tl = single_owner(e.left);
@@ -1108,11 +1285,15 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
       const plan_ir::RelBitSet both = trees[ta].rels.Union(trees[tb].rels);
 
       bool valid = true;
+      bool has_inner = false;
       bool has_non_inner = false;
       JoinKind kind = JoinKind::kInner;
       double log_sel = 0.0;
       seen_ecs.clear();
       for (size_t r = p; r < q; ++r) {
+        if (poller.Tick()) {
+          return nullptr;
+        }
         const HyperItem& e = edges[entries[r].ei];
         const bool comm =
             e.kind == JoinKind::kInner || e.kind == JoinKind::kFullOuter;
@@ -1125,12 +1306,18 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
           break;
         }
         if (e.kind != JoinKind::kInner) {
-          if (has_non_inner) {
+          if (has_non_inner || has_inner) {
             valid = false;
             break;
           }
           has_non_inner = true;
           kind = e.kind;
+        } else {
+          if (has_non_inner) {
+            valid = false;
+            break;
+          }
+          has_inner = true;
         }
         if (e.equiv_class >= 0) {
           auto it = std::find_if(
@@ -1227,15 +1414,23 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
 //   with `SolveLinDp` over both `IKKBZ` and `GOO` orders (picking the cheaper),
 //   and combine disconnected components by ascending estimated rows.
 [[nodiscard]] inline std::shared_ptr<LinDpNode> SolveLargeJoinGraph(
-    const LargeJoinGraph& graph) {
+    const LargeJoinGraph& graph, const LargeJoinDeadlineFn& deadline_fn = {},
+    bool* deadline_exceeded = nullptr, bool fast_only = false) {
   const size_t n = graph.num_relations;
   if (n == 0 || graph.base_rows.size() != n) {
     return nullptr;
   }
   if (detail::HasNonInnerOrHyperEdge(graph)) {
-    return SolveCdcGoo(graph);
+    return fast_only ? nullptr
+                     : SolveCdcGoo(graph, deadline_fn, deadline_exceeded);
   }
   const auto edges = detail::CollectBinaryEdges(graph);
+  if (fast_only) {
+    return detail::BuildFastLeftDeepTree(graph, edges,
+                                         detail::BfsConnectedOrder(n, edges));
+  }
+  detail::DeadlinePoller poller{.fn = &deadline_fn,
+                                .exceeded_out = deadline_exceeded};
   detail::Dsu dsu(n);
   for (const auto& e : edges) {
     dsu.Unite(e.u, e.v);
@@ -1288,24 +1483,52 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
     sub.edges = std::move(comp_edges[ci]);
 
     const auto sub_bin = detail::CollectBinaryEdges(sub);
-    const auto ec = detail::BuildEcIndex(m, sub_bin);
-    std::vector<double> lr(m);
-    for (size_t i = 0; i < m; ++i) {
-      lr[i] = detail::SafeLog(detail::SanitizeRows(sub.base_rows[i]));
-    }
-    const std::vector<size_t> ikkbz_ord =
-        detail::IkkbzLinearizeComponent(m, lr, sub_bin, ec);
-    const std::vector<size_t> goo_ord =
-        detail::GooLinearizeComponent(m, lr, sub_bin, ec).first;
-
-    std::shared_ptr<LinDpNode> best = SolveLinDp(sub, ikkbz_ord);
-    if (goo_ord != ikkbz_ord) {
-      auto goo_plan = SolveLinDp(sub, goo_ord);
-      if (goo_plan && (!best || detail::PlanCostBetter(
-                                    goo_plan->cross_count, goo_plan->log_cost,
-                                    best->cross_count, best->log_cost))) {
-        best = std::move(goo_plan);
+    std::shared_ptr<LinDpNode> best;
+    if (m <= kMaxDenseLargeJoinRelations && !poller.expired) {
+      const auto ec = detail::BuildEcIndex(m, sub_bin);
+      std::vector<double> lr(m);
+      for (size_t i = 0; i < m; ++i) {
+        lr[i] = detail::SafeLog(detail::SanitizeRows(sub.base_rows[i]));
       }
+      const std::vector<size_t> ikkbz_ord =
+          detail::IkkbzLinearizeComponent(m, lr, sub_bin, ec, &poller);
+      const std::vector<size_t> goo_ord =
+          poller.expired
+              ? std::vector<size_t>{}
+              : detail::GooLinearizeComponent(m, lr, sub_bin, ec, &poller)
+                    .first;
+      auto consider = [&](std::shared_ptr<LinDpNode> cand) {
+        if (cand && (!best || detail::PlanCostBetter(
+                                  cand->cross_count, cand->log_cost,
+                                  best->cross_count, best->log_cost))) {
+          best = std::move(cand);
+        }
+      };
+      if (m <= kMaxLinDpRelations && !poller.expired) {
+        bool sub_expired = false;
+        if (!ikkbz_ord.empty()) {
+          consider(SolveLinDp(sub, ikkbz_ord, deadline_fn, &sub_expired));
+        }
+        if (!sub_expired && !goo_ord.empty() && goo_ord != ikkbz_ord) {
+          consider(SolveLinDp(sub, goo_ord, deadline_fn, &sub_expired));
+        }
+        if (sub_expired) {
+          poller.expired = true;
+          if (deadline_exceeded != nullptr) *deadline_exceeded = true;
+        }
+      }
+      if (!best) {
+        if (!ikkbz_ord.empty()) {
+          consider(detail::BuildFastLeftDeepTree(sub, sub_bin, ikkbz_ord));
+        }
+        if (!goo_ord.empty() && goo_ord != ikkbz_ord) {
+          consider(detail::BuildFastLeftDeepTree(sub, sub_bin, goo_ord));
+        }
+      }
+    }
+    if (!best) {
+      best = detail::BuildFastLeftDeepTree(
+          sub, sub_bin, detail::BfsConnectedOrder(m, sub_bin));
     }
     if (!best) return nullptr;
     detail::RemapLeaves(best, comps[ci]);

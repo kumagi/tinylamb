@@ -312,5 +312,123 @@ TEST(IkkbzLinDpTest, SolvesHundredRelationTopologies) {
   }
 }
 
+TEST(IkkbzLinDpTest,
+     PrefixSumCancellationCapDeadlineCompositeKeysAndAntiJoinCe) {
+  // 1. Extreme selectivity mix (1e-300 alongside 1.0) never yields sel > 1.0.
+  {
+    LargeJoinGraph g;
+    g.num_relations = 4;
+    g.base_rows = {100.0, 100.0, 100.0, 100.0};
+    g.edges = {
+        {.left = 0, .right = 1, .selectivity = 1e-300},
+        {.left = 1, .right = 2, .selectivity = 1.0},
+        {.left = 2, .right = 3, .selectivity = 1.0},
+    };
+    const auto root = SolveLinDp(g, {0, 1, 2, 3});
+    ASSERT_NE(root, nullptr);
+    EXPECT_LE(root->log_rows, std::log(1e4) + 1e-9);
+  }
+
+  // 2. SolveLinDp enforces kMaxLinDpRelations; SolveLargeJoinGraph still
+  // succeeds cleanly above kMaxLinDpRelations.
+  {
+    constexpr size_t kN = kMaxLinDpRelations + 10;
+    LargeJoinGraph g;
+    g.num_relations = kN;
+    g.base_rows.assign(kN, 50.0);
+    std::vector<size_t> ord(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      ord[i] = i;
+      if (i + 1 < kN) {
+        g.edges.push_back({.left = i, .right = i + 1, .selectivity = 0.02});
+      }
+    }
+    EXPECT_EQ(SolveLinDp(g, ord), nullptr);
+    const auto root = SolveLargeJoinGraph(g);
+    ASSERT_NE(root, nullptr);
+    size_t leaves = 0;
+    EXPECT_EQ(CollectLeaves(root, &leaves).PopCount(), kN);
+    EXPECT_EQ(root->cross_count, 0U);
+  }
+
+  // 3. Deadline stops SolveLinDp and falls back cleanly in SolveLargeJoinGraph.
+  {
+    constexpr size_t kN = 40;
+    LargeJoinGraph g;
+    g.num_relations = kN;
+    g.base_rows.assign(kN, 100.0);
+    std::vector<size_t> ord(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      ord[i] = i;
+      if (i + 1 < kN) {
+        g.edges.push_back({.left = i, .right = i + 1, .selectivity = 0.05});
+      }
+    }
+    bool expired = false;
+    EXPECT_EQ(SolveLinDp(g, ord, [] { return true; }, &expired), nullptr);
+    EXPECT_TRUE(expired);
+
+    bool lg_expired = false;
+    const auto fb = SolveLargeJoinGraph(g, [] { return true; }, &lg_expired);
+    ASSERT_NE(fb, nullptr);
+    EXPECT_TRUE(lg_expired);
+    size_t leaves = 0;
+    EXPECT_EQ(CollectLeaves(fb, &leaves).PopCount(), kN);
+    EXPECT_EQ(fb->cross_count, 0U);
+  }
+
+  // 4. Composite-key parallel edges combine in IKKBZ MST (0.1 * 0.1 = 0.01
+  // beats single edge 0.05), so with root 4 (cheapest anchor) node 1 joins
+  // before nodes 2 and 3.
+  {
+    LargeJoinGraph g;
+    g.num_relations = 5;
+    g.base_rows = {100.0, 100.0, 100.0, 100.0, 10.0};
+    g.edges = {
+        {.left = 0, .right = 1, .selectivity = 0.1, .equiv_class = 0},
+        {.left = 0, .right = 1, .selectivity = 0.1, .equiv_class = 1},
+        {.left = 0, .right = 2, .selectivity = 0.05, .equiv_class = 2},
+        {.left = 0, .right = 3, .selectivity = 0.05, .equiv_class = 3},
+        {.left = 0, .right = 4, .selectivity = 0.001, .equiv_class = 4},
+    };
+    const auto bin = detail::CollectBinaryEdges(g);
+    const auto ec = detail::BuildEcIndex(5, bin);
+    std::vector<double> lr(5);
+    for (size_t i = 0; i < 5; ++i) lr[i] = std::log(g.base_rows[i]);
+    const auto ord = detail::IkkbzLinearizeComponent(5, lr, bin, ec);
+    ASSERT_EQ(ord.size(), 5U);
+    EXPECT_EQ(ord[2], 1U);
+  }
+
+  // 5. Anti-join with |R| * sel >= 1 does not collapse to 1 row.
+  {
+    const double log_l = std::log(1e6);
+    const double log_r = std::log(1000.0);
+    const double log_sel = std::log(1e-3);  // |R| * sel == 1.0
+    const double out_eq1 =
+        detail::EstimateJoinLogRows(log_l, log_r, log_sel, JoinKind::kAnti);
+    EXPECT_NEAR(std::exp(out_eq1), 1e6 * std::exp(-1.0), 1.0);
+
+    const double out_heavy = detail::EstimateJoinLogRows(
+        log_l, std::log(1e5), log_sel, JoinKind::kAnti);
+    EXPECT_NEAR(std::exp(out_heavy), 1e6 * 0.01, 1.0);
+  }
+
+  // 6. SolveCdcGoo refuses to merge kInner and non-inner edges on one cut.
+  {
+    LargeJoinGraph g;
+    g.num_relations = 2;
+    g.base_rows = {100.0, 100.0};
+    g.edges = {
+        {.left = 0, .right = 1, .selectivity = 0.1, .kind = JoinKind::kInner},
+        {.left = 0,
+         .right = 1,
+         .selectivity = 0.1,
+         .kind = JoinKind::kLeftOuter},
+    };
+    EXPECT_EQ(SolveCdcGoo(g), nullptr);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb::join_order
