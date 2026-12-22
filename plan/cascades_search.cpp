@@ -2890,12 +2890,23 @@ double ComputeCombinedStartup(const LE& e, const PlanAlternative& alt,
   if (kids.size() == 1) {
     const double child_total = alt.child_cost_override.value_or(kids[0].cost);
     const double child_startup = std::min(kids[0].startup_cost, child_total);
-    if (OneOf(pk, PlanKind::kSort, PlanKind::kIncrementalSort, PlanKind::kTopN,
-              PlanKind::kWindow, PlanKind::kDistinct,
-              PlanKind::kSortDistinct) ||
-        (pk == PlanKind::kAggregation &&
-         static_cast<const AggregationPlan*>(unwrapped)->Strategy() !=
-             AggregationStrategy::kStream)) {
+    const bool is_blocking_agg =
+        pk == PlanKind::kAggregation &&
+        (static_cast<const AggregationPlan*>(unwrapped)->Strategy() !=
+             AggregationStrategy::kStream ||
+         static_cast<const AggregationPlan*>(unwrapped)->GroupKeys().empty());
+    const bool is_blocking_sample =
+        pk == PlanKind::kSample &&
+        static_cast<const SamplePlan*>(unwrapped)->Spec().method ==
+            TableSampleMethod::kReservoir;
+    const bool is_blocking_sort_distinct =
+        pk == PlanKind::kSortDistinct &&
+        static_cast<const SortDistinctPlan*>(unwrapped)->Child() != nullptr &&
+        static_cast<const SortDistinctPlan*>(unwrapped)->Child()->NodeKind() ==
+            PlanKind::kSort;
+    if (OneOf(pk, PlanKind::kSort, PlanKind::kTopN, PlanKind::kWindow,
+              PlanKind::kDistinct, PlanKind::kRecursiveCte) ||
+        is_blocking_agg || is_blocking_sample || is_blocking_sort_distinct) {
       return std::min(total_cost,
                       cost_model::CombineBlocking(
                           {.startup = child_startup, .total = child_total},
@@ -4594,10 +4605,14 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
             }
             // Narrowed to true cost-overriding ops only:
             // IndexJoin/LateMaterializationJoin (single-table indexed inner
-            // join right child) and Limit(Sort->TopN) (child 0).
+            // join right child) and Limit / non-ties TopN (child 0, which may
+            // replace Sort->TopN or discount streaming run cost via
+            // ScoreForLimit).
             const bool child_cost_may_be_overridden =
                 (right_child_may_override && f.child_idx == 1) ||
-                (f.child_idx == 0 && e.operation == LO::kLimit);
+                (f.child_idx == 0 &&
+                 (e.operation == LO::kLimit ||
+                  (e.operation == LO::kTopN && !e.with_ties)));
             if (!child_cost_may_be_overridden &&
                 task.child_props[f.child_idx].ordering.empty()) {
               cb = std::nextafter(cur - f.ccost, kInf);
@@ -4621,7 +4636,9 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
         const double min_cc =
             right_child_may_override && !f.kids.empty() ? f.kids[0].cost
             : (e.operation == LO::kLimit && f.kids.size() == 1)
-                ? f.kids[0].children_cost
+                ? std::min(f.kids[0].children_cost, f.kids[0].startup_cost)
+            : (e.operation == LO::kTopN && !e.with_ties && f.kids.size() == 1)
+                ? f.kids[0].startup_cost
                 : ccost;
         const double pre = std::min(f.ub, f.best_score);
         if (branch_and_bound_active_ && !is_empty && std::isfinite(pre) &&
@@ -4735,7 +4752,9 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                        cost_model::kDefaultWeights.sort_compare) +
                       EstimateMemorySpillCost(OperatorCostKind::kSort, rows,
                                               sb);
-                  score += sort_cost;
+                  // An unordered plan must be consumed in full before a
+                  // downstream sort can emit the first row.
+                  score = cost + sort_cost;
                 }
                 if (!std::isfinite(cost) || !std::isfinite(score)) {
                   continue;
@@ -4864,6 +4883,8 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
               BuildEnforcerKeys(f.req_ord, f.req_asc, f.props);
           Plan wrapped;
           double sort_cost = 0.0;
+          double enforcer_startup = 0.0;
+          bool is_inc_sort = false;
           const char* rule_name = "sort_enforcer";
           if (prefix_len > 0 && prefix_len < enforcer_keys.size()) {
             std::vector<SortKey> pfx_keys(
@@ -4875,8 +4896,14 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                 enforcer_keys.end());
             const double group_est = std::max(
                 1.0, rows / std::pow(10.0, static_cast<double>(prefix_len)));
+            const double groups = std::max(1.0, rows / group_est);
             sort_cost = rows * std::log2(std::max(2.0, group_est)) *
                         cost_model::kDefaultWeights.sort_compare;
+            const double base_run =
+                std::max(0.0, base_bp.cost - base_bp.startup_cost);
+            enforcer_startup = base_bp.startup_cost + (base_run / groups) +
+                               (sort_cost / groups);
+            is_inc_sort = true;
             wrapped = std::make_shared<IncrementalSortPlan>(
                 base_bp.plan, std::move(pfx_keys), std::move(sfx_keys));
             rule_name = "incremental_sort_enforcer";
@@ -4897,15 +4924,25 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
           if (!std::isfinite(total_cost)) {
             return;
           }
-          if (branch_and_bound_active_ && std::isfinite(f.ub) &&
-              total_cost >= f.ub) {
-            ++pruned_branches_;
-            f.any_pruned = true;
-            f.min_pruned_lb = std::min(f.min_pruned_lb, total_cost);
+          if (!is_inc_sort) {
+            enforcer_startup = total_cost;
+          } else {
+            enforcer_startup = std::clamp(enforcer_startup, 0.0, total_cost);
+          }
+          const double enforcer_score = ScoreForLimitProps(
+              total_cost, enforcer_startup, base_bp.estimated_rows, f.props);
+          if (!std::isfinite(enforcer_score)) {
             return;
           }
-          if (!f.best || total_cost < f.best_score) {
-            f.best_score = total_cost;
+          if (branch_and_bound_active_ && std::isfinite(f.ub) &&
+              enforcer_score >= f.ub) {
+            ++pruned_branches_;
+            f.any_pruned = true;
+            f.min_pruned_lb = std::min(f.min_pruned_lb, enforcer_score);
+            return;
+          }
+          if (!f.best || enforcer_score < f.best_score) {
+            f.best_score = enforcer_score;
             if (!f.is_root) {
               PlanExplainInfo einfo{
                   .rule_name = rule_name,
@@ -4924,13 +4961,15 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                               .children_cost = base_bp.cost,
                               .group = f.g,
                               .expression_index = base_bp.expression_index,
-                              .startup_cost = total_cost};
+                              .startup_cost = enforcer_startup};
             if (f.is_root) {
               f.best_alt =
                   PlanAlternative{.plan = std::move(wrapped),
                                   .local_cost = sort_cost,
                                   .estimated_rows = base_bp.estimated_rows,
-                                  .rule_name = rule_name};
+                                  .rule_name = rule_name,
+                                  .startup_cost = enforcer_startup,
+                                  .has_startup_cost = true};
             }
           }
         };

@@ -864,44 +864,6 @@ Plan BuildIndexScan(const Table& tbl, const Index& idx, const TS& st, Vals beg,
       req.require_row_position, req.wait_for_write_intent, limit_hint);
 }
 
-// Adjusts partial-scan local_cost only; never mutates the Group's logical
-// estimated_rows.
-void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,
-                    double* cost) {
-  if (req.limit_hint == kNoLimit || ctx.query == nullptr) {
-    return;
-  }
-  const QueryData& q = *ctx.query;
-  const double rows = ToD(req.limit_hint);
-  const double fsel = std::isfinite(sel) ? std::clamp(sel, 0.0, 1.0) : 0.01;
-  const double heap_mult =
-      (plan->NodeKind() == PlanKind::kIndexScan &&
-       plan->ScanSource() != nullptr)
-          ? CalibratedHeapFetchCost(ctx, plan->ScanSource()->GetSchema())
-          : 1.0;
-  if (req.ordering.empty() && q.order_expressions_.empty()) {
-    if (!req.require_row_position && CanShortCircuitUnorderedLimit(q, req)) {
-      *cost =
-          std::min(*cost, 16.0 + ((rows / std::max(fsel, 1e-6)) * heap_mult));
-    }
-    return;
-  }
-  const Exprs ord_exprs = !req.ordering.empty() ? ToColumnExprs(req.ordering)
-                                                : q.order_expressions_;
-  const Bools ord_asc =
-      (!req.ordering.empty() &&
-       req.sort_ascending.size() == req.ordering.size())
-          ? req.sort_ascending
-          : (!req.ordering.empty() ? Bools(req.ordering.size(), true)
-                                   : q.order_ascending_);
-  const auto& ord_nf =
-      !req.ordering.empty() ? req.sort_nulls_first : q.order_nulls_first_;
-  if (plan->IsOrderedBy(ord_exprs, ord_asc, ord_nf) &&
-      c::SatisfiesOrderingCollation(plan, req) && !plan->OrderIsMeasured()) {
-    *cost = std::min(*cost, (rows / std::max(fsel, 1e-6)) * heap_mult);
-  }
-}
-
 double RangeClusteringPenalty(const TS& st, slot_t s) {
   const double corr =
       s < st.Columns() ? st.Column(s).ClusteringStrength() : 1.0;
@@ -1169,12 +1131,17 @@ std::optional<Alt> BuildMultiIndexCovering(const Table& tbl, const TS& st,
   const double cost =
       std::max(1.0, (access * 0.25 + sort_merge + crows * 0.25) *
                         kCoveringIndexCostFactor);
-  return MkAlt(std::move(cov), cost, crows);
+  Alt alt = MkAlt(std::move(cov), cost, crows);
+  // Multi-index covering scan intersects/sorts all index ranges before
+  // emitting the first row.
+  alt.startup_cost = cost;
+  alt.has_startup_cost = true;
+  return alt;
 }
 
 Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
-                     const NEs& fb_sel, double fsel, const std::string& rel,
-                     const PP& req, const RC& ctx) {
+                     const NEs& fb_sel, const std::string& rel, const PP& req,
+                     const RC& ctx) {
   const Schema& sc = tbl.GetSchema();
   const size_t lim = (!filter && ctx.query != nullptr &&
                       CanShortCircuitUnorderedLimit(*ctx.query, req))
@@ -1274,13 +1241,18 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
   double cost = chosen.total;
   const double rows = ctx.cardinality_override.value_or(
       ctx.group_rows.value_or(ToD(fs->GetStats().Rows())));
-  ApplyLimitHint(fs, req, ctx, fsel, &cost);
   if (used_search_index && std::isfinite(cost)) {
     cost = std::max(cost, chosen.startup);
   }
+  // A measured clustered order still pays for the full chain (no LIMIT
+  // early-stop discount), and an already-capped unordered `lim` scan must not
+  // be discounted a second time by ScoreForLimitProps.
+  const bool no_limit_discount =
+      lim != kNoLimit || (!req.ordering.empty() && fs->OrderIsMeasured());
   c::PlanAlternative alt = MkAlt(std::move(fs), cost, rows);
   if (std::isfinite(cost) && cost >= 0.0) {
-    alt.startup_cost = std::clamp(chosen.startup, 0.0, cost);
+    alt.startup_cost =
+        no_limit_discount ? cost : std::clamp(chosen.startup, 0.0, cost);
     alt.has_startup_cost = true;
   }
   return alt;
@@ -1323,9 +1295,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                           ? std::clamp(*known_rows / ToD(st.Rows()), 0.0, 1.0)
                           : Selectivity(st, sc, filter);
   if (!inc_idx) {
-    return inc_fs ? Alts{BuildFullScanAlt(tbl, st, filter, fb_sel, fsel, rel,
-                                          req, ctx)}
-                  : Alts{};
+    return inc_fs
+               ? Alts{BuildFullScanAlt(tbl, st, filter, fb_sel, rel, req, ctx)}
+               : Alts{};
   }
   Alts out;
   const auto fin = [&](Plan p, bool proj) {
@@ -1335,7 +1307,6 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     return RenameToRelation(std::move(p), rel, phys);
   };
   const auto push = [&](Plan p, double cost, double rows) {
-    ApplyLimitHint(p, req, ctx, fsel, &cost);
     out.push_back(MkAlt(std::move(p), cost, rows));
   };
   const auto push_bm = [&](std::vector<BitmapIndexRange> br, BitmapCombine comb,
@@ -1352,7 +1323,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     // page locality rather than random per-tuple seeks).
     const double cost =
         std::max(1.0, (acc * 0.25) + sort_cost + (br_rows * 0.25));
-    out.push_back(MkAlt(fin(std::move(bm), true), cost, br_rows));
+    Alt alt = MkAlt(fin(std::move(bm), true), cost, br_rows);
+    // BitmapScan materializes and sorts all matching RowPositions before
+    // emitting rows.
+    alt.startup_cost = cost;
+    alt.has_startup_cost = true;
+    out.push_back(std::move(alt));
   };
   const bool wants_desc =
       !req.ordering.empty() &&
@@ -1662,8 +1638,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     }
   }
   if (inc_fs) {
-    out.push_back(
-        BuildFullScanAlt(tbl, st, filter, fb_sel, fsel, rel, req, ctx));
+    out.push_back(BuildFullScanAlt(tbl, st, filter, fb_sel, rel, req, ctx));
   }
   return out;
 }
@@ -4582,14 +4557,20 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           const double l_build_local =
               std::clamp((lr * 1.5) + lspill, 0.0, lcost);
           const double l_probe_local = std::max(0.0, lcost - l_build_local);
-          lb_alt.startup_cost = std::clamp(
-              cost_model::CombineBlocking(
-                  {.startup = left.startup_cost, .total = left.cost},
-                  {.startup = l_build_local, .total = l_build_local},
-                  {.startup = right.startup_cost, .total = right.cost},
-                  {.startup = 0.0, .total = l_probe_local})
-                  .startup,
-              0.0, ltotal);
+          // RightAnti (kAnti && build_left) must consume the entire probe side
+          // before emitting any unmatched build row.
+          lb_alt.startup_cost =
+              kind == JK::kAnti
+                  ? ltotal
+                  : std::clamp(
+                        cost_model::CombineBlocking(
+                            {.startup = left.startup_cost, .total = left.cost},
+                            {.startup = l_build_local, .total = l_build_local},
+                            {.startup = right.startup_cost,
+                             .total = right.cost},
+                            {.startup = 0.0, .total = l_probe_local})
+                            .startup,
+                        0.0, ltotal);
           lb_alt.has_startup_cost = true;
         }
       }
@@ -4759,7 +4740,6 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
             ? (lr * 0.5) + (cands * 0.5) + reread_cost
             : 12.0 + lr +
                   (cands * CalibratedHeapFetchCost(ctx, rtbl->GetSchema()));
-    ApplyLimitHint(late, req, ctx, 1.0, &cost);
     alts.push_back(MkAlt(std::move(late), cost, est, left.cost));
   }
   return alts;
@@ -5653,6 +5633,23 @@ Alts ImplAggregation(const RuleArgs& a) {
   }
   return alts;
 }
+// Discounts a streaming child's run cost via PlanCost::ScoreForLimit when a
+// LimitPlan stops pulling after `read_rows` of `ch.estimated_rows`. Blocking
+// children (startup == total) and already-capped scans stay undiscounted;
+// measured clustered orders are excluded so they never win an early-stop
+// discount over an index scan.
+std::optional<double> LimitChildCostOverride(const BP& ch, double read_rows) {
+  if (!std::isfinite(ch.cost) || !std::isfinite(ch.startup_cost) ||
+      !std::isfinite(ch.estimated_rows) || !std::isfinite(read_rows) ||
+      ch.estimated_rows <= 0.0 || read_rows >= ch.estimated_rows ||
+      (ch.plan && ch.plan->OrderIsMeasured())) {
+    return std::nullopt;
+  }
+  const double frac = std::clamp(read_rows / ch.estimated_rows, 0.0, 1.0);
+  return cost_model::PlanCost{.startup = ch.startup_cost, .total = ch.cost}
+      .ScoreForLimit(frac);
+}
+
 Alts ImplTopN(const RuleArgs& a) {
   const auto prep = (a.le.limit_count.has_value() && *a.le.limit_count != 0)
                         ? PrepareSortShape(a.le, a.req, a.ch)
@@ -5662,14 +5659,17 @@ Alts ImplTopN(const RuleArgs& a) {
   }
   const double out =
       LimitOutputRows(prep->rows, a.le.limit_count, a.le.limit_offset);
-  const auto mk_lim = [&](Plan p, double cost) {
+  const auto mk_lim = [&](Plan p, double cost,
+                          std::optional<double> cc = std::nullopt) {
     return One(
         make_shared<LimitPlan>(std::move(p), a.le.limit_count,
                                a.le.limit_offset, a.le.prior_limit_offset),
-        cost, out);
+        cost, out, cc);
   };
   if (!a.le.with_ties && prep->elided) {
-    return mk_lim(prep->child, 0.0);
+    const double read =
+        LimitReadRows(prep->rows, a.le.limit_count, a.le.limit_offset);
+    return mk_lim(prep->child, 0.0, LimitChildCostOverride(a.ch[0], read));
   }
   Plan sorted;
   double groups = 1.0;
@@ -5680,7 +5680,8 @@ Alts ImplTopN(const RuleArgs& a) {
         prep->rows, ToD(*a.le.limit_count) + ToD(a.le.limit_offset) + gr);
     return mk_lim(std::move(sorted),
                   read * std::log2(std::max(2.0, gr)) *
-                      cost_model::kDefaultWeights.sort_compare);
+                      cost_model::kDefaultWeights.sort_compare,
+                  LimitChildCostOverride(a.ch[0], read));
   }
   return MakeTopNAlt(prep->child, prep->keys, a.le, prep->rows, a.ctx);
 }
@@ -5769,6 +5770,8 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   std::vector<Plan> raw_plans;
   double in_rows = 0, min_rows = a.ch.front().estimated_rows;
   double merge_sort_cost = 0.0;
+  double merge_startup = 0.0;
+  double children_total = 0.0;
   bool any_child_sorted = false;
   for (const BP& ch : a.ch) {
     Plan p = ch.plan;
@@ -5824,14 +5827,19 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
                                          a.ctx.concurrent_blocking_ops),
                                      64);
         p = MakeSortPlan(std::move(p), std::move(ckeys), ch.estimated_rows);
-        merge_sort_cost +=
+        const double bsort =
             std::max(kSortStartupCost,
                      SortCmpCost(ch.estimated_rows) +
                          c::EstimateMemorySpillCost(c::OperatorCostKind::kSort,
                                                     ch.estimated_rows, smem));
+        merge_sort_cost += bsort;
+        merge_startup += ch.cost + bsort;
         any_child_sorted = true;
+      } else if (can_merge) {
+        merge_startup += ch.startup_cost;
       }
     }
+    children_total += ch.cost;
     plans.push_back(std::move(p));
     in_rows += ch.estimated_rows;
     min_rows = std::min(min_rows, ch.estimated_rows);
@@ -5851,22 +5859,35 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   }
   const double out_rows =
       is_u ? in_rows : (is_i ? min_rows : a.ch.front().estimated_rows);
+  const auto make_unsorted_alt = [&](std::vector<Plan> ps) {
+    Alt alt = MkAlt(make_shared<SetOperationPlan>(std::move(ps), op), op_cost,
+                    out_rows);
+    alt.startup_cost = op == SO::kUnionAll ? a.ch.front().startup_cost
+                                           : (children_total + op_cost);
+    alt.has_startup_cost = true;
+    return alt;
+  };
   Alts alts;
   if (!oexprs.empty() && !can_merge) {
-    alts.push_back(
-        MkAlt(make_shared<SetOperationPlan>(std::move(raw_plans), op), op_cost,
-              out_rows));
+    alts.push_back(make_unsorted_alt(std::move(raw_plans)));
     return alts;
   }
-  alts.push_back(MkAlt(
-      make_shared<SetOperationPlan>(std::move(plans), op, std::move(okeys)),
-      op_cost + merge_sort_cost, out_rows));
+  {
+    const bool is_merge_append = op == SO::kUnionAll && !okeys.empty();
+    Alt alt = MkAlt(
+        make_shared<SetOperationPlan>(std::move(plans), op, std::move(okeys)),
+        op_cost + merge_sort_cost, out_rows);
+    alt.startup_cost =
+        op != SO::kUnionAll
+            ? (children_total + op_cost)
+            : (is_merge_append ? merge_startup : a.ch.front().startup_cost);
+    alt.has_startup_cost = true;
+    alts.push_back(std::move(alt));
+  }
   if (any_child_sorted) {
     // Also offer unsorted UNION ALL so Cascades can compare MergeAppend vs
     // downstream Sort/TopN.
-    alts.push_back(
-        MkAlt(make_shared<SetOperationPlan>(std::move(raw_plans), op), op_cost,
-              out_rows));
+    alts.push_back(make_unsorted_alt(std::move(raw_plans)));
   }
   return alts;
 }
@@ -5891,11 +5912,13 @@ Alts ImplLimit(const RuleArgs& a) {
       return One(ch.plan, 0, ch.estimated_rows);
     }
   }
+  const double read =
+      LimitReadRows(ch.estimated_rows, le.limit_count, le.limit_offset);
   return One(
       make_shared<LimitPlan>(ch.plan, le.limit_count, le.limit_offset,
                              le.prior_limit_offset),
-      LimitReadRows(ch.estimated_rows, le.limit_count, le.limit_offset),
-      LimitOutputRows(ch.estimated_rows, le.limit_count, le.limit_offset));
+      read, LimitOutputRows(ch.estimated_rows, le.limit_count, le.limit_offset),
+      LimitChildCostOverride(ch, read));
 }
 
 Alts ImplValues(const RuleArgs& a) {
@@ -5952,8 +5975,15 @@ Alts ImplRecCte(const RuleArgs& a) {
                      a.ch.empty() ? nullptr : a.ch[0].plan, le.cte_name,
                      le.relational_statement, std::move(ds), le.output_schema);
   const double r = a.ch.empty() ? 10.0 : a.ch[0].estimated_rows * 10.0;
-  return One(std::move(p), a.ch.empty() ? 10.0 : a.ch[0].estimated_rows * 2.0,
-             r);
+  const double local = a.ch.empty() ? 10.0 : a.ch[0].estimated_rows * 2.0;
+  double ch_total = 0.0;
+  for (const BP& kp : a.ch) {
+    ch_total += kp.cost;
+  }
+  Alt alt = MkAlt(std::move(p), local, r);
+  alt.startup_cost = ch_total + local;
+  alt.has_startup_cost = true;
+  return {std::move(alt)};
 }
 Alts ImplWindow(const RuleArgs& a) {
   if (a.req.require_row_position || a.le.target_list.empty() ||
@@ -6036,14 +6066,24 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   Plan in = a.ch[0].plan;
   const double rows = a.ch[0].estimated_rows;
   double cost = rows * 0.8;
+  double sort_cost = 0.0;
+  bool inserted_sort = false;
   if (!SatisfiesSortKeysCollation(in, keys, keys.size()) ||
       !in->IsOrderedBy(ord, Bools(ord.size(), true))) {
     const auto m = MakeSortMem(sc, a.ctx);
-    cost += SortSpillCost(rows, m);
+    sort_cost = SortSpillCost(rows, m);
+    cost += sort_cost;
     in = MakeSortPlan(std::move(in), std::move(keys), rows, m);
+    inserted_sort = true;
   }
-  return One(make_shared<SortDistinctPlan>(std::move(in)), cost,
-             EstimateDistinctRows(a.ch[0].plan, ord));
+  Alt alt = MkAlt(make_shared<SortDistinctPlan>(std::move(in)), cost,
+                  EstimateDistinctRows(a.ch[0].plan, ord));
+  // Pre-sorted SortDistinct streams adjacent duplicates; inserting a SortPlan
+  // blocks until the sort completes.
+  alt.startup_cost =
+      inserted_sort ? (a.ch[0].cost + sort_cost) : a.ch[0].startup_cost;
+  alt.has_startup_cost = true;
+  return {std::move(alt)};
 }
 
 }  // namespace
@@ -6189,10 +6229,18 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           !TryBuildIncrementalSort(prep->child, prep->keys, &inc, &groups)) {
         return {};
       }
-      return One(std::move(inc),
-                 prep->rows * std::log2(std::max(2.0, prep->rows / groups)) *
-                     cost_model::kDefaultWeights.sort_compare,
-                 prep->rows);
+      const double g = std::max(1.0, groups);
+      const double local = prep->rows *
+                           std::log2(std::max(2.0, prep->rows / g)) *
+                           cost_model::kDefaultWeights.sort_compare;
+      Alt alt = MkAlt(std::move(inc), local, prep->rows);
+      // IncrementalSort emits after consuming and sorting the first prefix
+      // group rather than blocking on the entire input.
+      const double ch_startup = a.ch[0].startup_cost;
+      const double ch_run = std::max(0.0, a.ch[0].cost - ch_startup);
+      alt.startup_cost = ch_startup + (ch_run / g) + (local / g);
+      alt.has_startup_cost = true;
+      return {std::move(alt)};
     });
     add("sort", d::Sort(),
         [](const RA& a) { return ImplementSort(a.le, a.ch, a.req, a.ctx); });
