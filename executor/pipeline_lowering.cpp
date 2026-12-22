@@ -25,6 +25,7 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_state.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/search_predicate.hpp"

@@ -13,6 +13,7 @@
 #include "common/status_or.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/high_ir.hpp"
 #include "executor/high_lowering.hpp"

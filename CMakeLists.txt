@@ -682,6 +682,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/ooc/tile_builder.cpp
         executor/detail/ooc/tuple_row_layout.cpp
         executor/detail/pipeline/pipeline_ir.cpp
+        executor/detail/pipeline/tile_view_adapter.cpp
         executor/detail/pipeline/pipeline_ops.cpp
         executor/detail/pipeline/ooc_sort_distinct_sink.cpp
         executor/detail/pipeline/ooc_group_agg_sink.cpp

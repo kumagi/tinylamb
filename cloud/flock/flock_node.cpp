@@ -17,6 +17,7 @@
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"

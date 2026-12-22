@@ -8,6 +8,7 @@
 #include "common/memory_budget.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/window_function_expression.hpp"
 

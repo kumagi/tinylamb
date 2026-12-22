@@ -35,12 +35,15 @@
 #include "executor/executor_base.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/jit_batch.hpp"
+#include "expression/tile_view.hpp"
 #include "type/collation.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
 
 class EvaluationContext;
+struct ExecutorChunkScratch;
+class PipelineExecutor;
 class SpillableStore;
 class HighProgram;
 struct HighRegion;
@@ -941,37 +944,39 @@ inline size_t PipelineGrantRequestBytes(size_t estimated_bytes) noexcept {
   return std::clamp<size_t>(estimated_bytes, floor, std::max(floor, ceiling));
 }
 
-// Tier 0 pull-driven S2 scheduler wrapped as an `ExecutorBase` for clean
-// integration with `SqlEngine` and `PostgresServer`.
-class PipelineExecutor final : public ExecutorBase {
+// Tier 0 pull-driven S2 scheduler. `PipelineExecutor` (in
+// `tile_view_adapter.hpp`) wraps it as an `ExecutorBase` at the DataChunk
+// boundary for `SqlEngine` and `PostgresServer`.
+class PipelineRunner final {
  public:
-  PipelineExecutor(
+  PipelineRunner(
       TransactionContext* txn, PipelineGraph graph,
       std::optional<QueryMemoryGrant> pre_acquired_grant = std::nullopt);
-  PipelineExecutor(TransactionContext* txn,
-                   std::shared_ptr<const PipelineGraph> body,
-                   std::shared_ptr<const PipelineFrame> frame);
-  ~PipelineExecutor() override;
+  PipelineRunner(TransactionContext* txn,
+                 std::shared_ptr<const PipelineGraph> body,
+                 std::shared_ptr<const PipelineFrame> frame);
+  ~PipelineRunner();
   static void SetThreadRuntimeProfiling(bool enabled) noexcept;
   static bool ThreadRuntimeProfiling() noexcept;
 
-  PipelineExecutor(const PipelineExecutor&) = delete;
-  PipelineExecutor& operator=(const PipelineExecutor&) = delete;
-  PipelineExecutor(PipelineExecutor&&) = delete;
-  PipelineExecutor& operator=(PipelineExecutor&&) = delete;
+  PipelineRunner(const PipelineRunner&) = delete;
+  PipelineRunner& operator=(const PipelineRunner&) = delete;
+  PipelineRunner(PipelineRunner&&) = delete;
+  PipelineRunner& operator=(PipelineRunner&&) = delete;
 
   size_t NextBatch(DataChunk* destination,
-                   size_t max_rows = kDefaultVectorSize) override;
-  void Dump(std::ostream& output, int indent) const override;
-  void Explain(std::ostream& output, int indent) const override;
+                   size_t max_rows = kDefaultVectorSize);
+  void Dump(std::ostream& output, int indent) const;
+  void Explain(std::ostream& output, int indent) const;
   bool AttachRuntimeFilter(
       const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
-      ValueType type) override;
+      ValueType type);
   bool AttachCompositeRuntimeFilter(
       const std::shared_ptr<const RuntimeFilterGroup>& group,
       const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
-      const std::vector<bool>& case_insensitive) override;
+      const std::vector<bool>& case_insensitive);
 
+  [[nodiscard]] const Status& GetStatus() const noexcept { return status_; }
   [[nodiscard]] std::string ExplainPipeline() const;
   [[nodiscard]] std::string ExplainIr() const;
   [[nodiscard]] PipelineExecutionMetrics Metrics() const;
@@ -981,6 +986,10 @@ class PipelineExecutor final : public ExecutorBase {
 
  private:
   friend class DeferredPipelineSource;
+  friend class PipelineExecutor;
+  void FailWith(Status st) noexcept {
+    if (status_.ok()) status_ = std::move(st);
+  }
   [[nodiscard]] Status Initialize();
   [[nodiscard]] Status ExecuteBlockingStages(
       std::span<PipelineStageState> group);
@@ -1000,6 +1009,7 @@ class PipelineExecutor final : public ExecutorBase {
   std::unique_ptr<PipelineGraph> owned_graph_;
   std::shared_ptr<const PipelineGraph> target_;
   Status verification_{Status::kSuccess};
+  Status status_{Status::kSuccess};
   const PipelineGraph& graph_;
   std::shared_ptr<const PipelineFrame> frame_;
   std::vector<PipelineStageState> stages_;

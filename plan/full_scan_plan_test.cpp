@@ -24,6 +24,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/full_scan.hpp"
 #include "expression/binary_expression.hpp"

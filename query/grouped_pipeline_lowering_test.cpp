@@ -20,6 +20,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"

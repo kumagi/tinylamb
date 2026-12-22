@@ -25,6 +25,7 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_state.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -245,7 +246,7 @@ StatusOr<Executor> PipelineContext::SubqueryExecuteFn::StageInput(
   auto exec = std::make_shared<PipelineExecutor>(&ctx, entry->target,
                                                  std::move(activation));
   if (input_schema) *input_schema = exec->OutputSchema();
-  RETURN_IF_FAIL(exec->StageBatches(map));
+  RETURN_IF_FAIL(exec->runner_.StageBatches(map));
   return Executor(std::move(exec));
 }
 
@@ -260,7 +261,7 @@ static Status VisitCallBatches(
     Consumer&& consume, bool* stop = nullptr) {
   ASSIGN_OR_RETURN(std::shared_ptr<PipelineFrame>, activation,
                    BindActivation(entry, frame, outer, std::move(delta)));
-  PipelineExecutor exec(&ctx, entry.target, std::move(activation));
+  PipelineRunner exec(&ctx, entry.target, std::move(activation));
   DataChunk batch;
   while (exec.NextBatch(&batch)) {
     RETURN_IF_FAIL(consume(std::as_const(batch)));
@@ -429,7 +430,7 @@ using SrcPtr = std::shared_ptr<PipelineSource>;
 using OpPtr = std::shared_ptr<PipelineOperator>;
 using OpVec = std::vector<OpPtr>;
 
-thread_local const PipelineExecutor* tl_render_executor = nullptr;
+thread_local const PipelineRunner* tl_render_executor = nullptr;
 
 std::string PadIndent(int indent) {
   std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
@@ -516,7 +517,7 @@ std::string FormatStageDescription(const PipelineStageState& s) {
 
 class ScopedRenderExecutor {
  public:
-  explicit ScopedRenderExecutor(const PipelineExecutor* exec)
+  explicit ScopedRenderExecutor(const PipelineRunner* exec)
       : prev_(tl_render_executor) {
     tl_render_executor = exec;
   }
@@ -527,7 +528,7 @@ class ScopedRenderExecutor {
   ~ScopedRenderExecutor() { tl_render_executor = prev_; }
 
  private:
-  const PipelineExecutor* prev_{nullptr};
+  const PipelineRunner* prev_{nullptr};
 };
 
 }  // namespace
@@ -1059,7 +1060,7 @@ void LegacySource::Explain(std::ostream& out, int indent) const {
   RenderExecutorExplain(exec_, label_, out, indent, false);
 }
 
-PipelineExecutor::PipelineExecutor(
+PipelineRunner::PipelineRunner(
     TransactionContext* txn, PipelineGraph graph,
     std::optional<QueryMemoryGrant> pre_acquired_grant)
     : txn_(txn),
@@ -1078,9 +1079,9 @@ PipelineExecutor::PipelineExecutor(
                        std::move(stage.output_binding)});
 }
 
-PipelineExecutor::PipelineExecutor(TransactionContext* txn,
-                                   std::shared_ptr<const PipelineGraph> body,
-                                   std::shared_ptr<const PipelineFrame> frame)
+PipelineRunner::PipelineRunner(TransactionContext* txn,
+                               std::shared_ptr<const PipelineGraph> body,
+                               std::shared_ptr<const PipelineFrame> frame)
     : txn_(txn),
       target_(std::move(body)),
       graph_(*target_),
@@ -1092,7 +1093,7 @@ PipelineExecutor::PipelineExecutor(TransactionContext* txn,
                                  : Status::kInvalidArgument;
 }
 
-void PipelineExecutor::EnsureStageDescriptions() const {
+void PipelineRunner::EnsureStageDescriptions() const {
   if (stage_descriptions_built_) {
     return;
   }
@@ -1113,12 +1114,12 @@ void PipelineExecutor::EnsureStageDescriptions() const {
   stage_descriptions_built_ = true;
 }
 
-PipelineExecutor::~PipelineExecutor() {
+PipelineRunner::~PipelineRunner() {
   ReleaseExecutionState();
   ctx_.reset();
 }
 
-void PipelineExecutor::ReleaseExecutionState(bool release_grant) noexcept {
+void PipelineRunner::ReleaseExecutionState(bool release_grant) noexcept {
   root_eval_ctx_.reset();
   root_code_ = nullptr;
   local_root_code_.reset();
@@ -1820,20 +1821,20 @@ void PipelineGraph::CompileRegionControl() {
 namespace {
 thread_local bool runtime_profiling = false;
 }
-void PipelineExecutor::SetThreadRuntimeProfiling(bool enabled) noexcept {
+void PipelineRunner::SetThreadRuntimeProfiling(bool enabled) noexcept {
   runtime_profiling = enabled;
 }
-bool PipelineExecutor::ThreadRuntimeProfiling() noexcept {
+bool PipelineRunner::ThreadRuntimeProfiling() noexcept {
   return runtime_profiling;
 }
 
-void PipelineExecutor::EnterStage(std::optional<OocQueryScope>& scope,
-                                  size_t ordinal) const {
+void PipelineRunner::EnterStage(std::optional<OocQueryScope>& scope,
+                                size_t ordinal) const {
   if (stage_metrics_)
     scope.emplace(&stage_metrics_[ordinal].movement, &ctx_->grant);
 }
 
-Status PipelineExecutor::ExecuteBlockingStages(
+Status PipelineRunner::ExecuteBlockingStages(
     std::span<PipelineStageState> group) {
   const bool single = group.size() == 1;
   // Publication edges use graph ordinals. A directly constructed graph
@@ -2644,7 +2645,7 @@ size_t ExtendBuildGroup(std::span<const PipelineStageState> active,
 
 }  // namespace
 
-Status PipelineExecutor::Initialize() {
+Status PipelineRunner::Initialize() {
   if (initialized_) {
     return Status::kSuccess;
   }
@@ -2916,7 +2917,7 @@ Status PipelineExecutor::Initialize() {
 // Complete the SELECT before the command can mutate its target. Keep one
 // grant and spill store across the read and replay phases. Only sealed output
 // reaches the normal root output cursor, in logical input order.
-Status PipelineExecutor::StageBatches(
+Status PipelineRunner::StageBatches(
     const PipelineContext::SubqueryExecuteFn::BatchMap& map) {
   return RunExceptionSafe(
       [&]() -> Status {
@@ -2957,12 +2958,12 @@ Status PipelineExecutor::StageBatches(
       "pipeline command staging out of memory");
 }
 
-size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
+size_t PipelineRunner::NextBatch(DataChunk* destination, size_t max_rows) {
   return PullBatch(destination, max_rows, true);
 }
 
-size_t PipelineExecutor::PullBatch(DataChunk* destination, size_t max_rows,
-                                   bool release_grant) {
+size_t PipelineRunner::PullBatch(DataChunk* destination, size_t max_rows,
+                                 bool release_grant) {
   destination->Reset();
   if (max_rows == 0 || GetStatus() != Status::kSuccess) {
     return 0;
@@ -3145,7 +3146,7 @@ size_t PipelineExecutor::PullBatch(DataChunk* destination, size_t max_rows,
   return produced;
 }
 
-bool PipelineExecutor::AttachRuntimeFilter(
+bool PipelineRunner::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
   PipelineSource* target =
@@ -3153,7 +3154,7 @@ bool PipelineExecutor::AttachRuntimeFilter(
   return target != nullptr && target->AttachRuntimeFilter(group, column, type);
 }
 
-bool PipelineExecutor::AttachCompositeRuntimeFilter(
+bool PipelineRunner::AttachCompositeRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group,
     const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
     const std::vector<bool>& case_insensitive) {
@@ -3199,7 +3200,7 @@ static void ExplainCompaction(std::ostream& out,
   }
 }
 
-void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
+void PipelineRunner::ExplainStageMovement(std::ostream& out) const {
   if (!stage_metrics_) return;
   for (size_t i = 0; i < stages_.size(); ++i) {
     const auto& metrics = stage_metrics_[i];
@@ -3239,9 +3240,9 @@ void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
   }
 }
 
-std::string PipelineExecutor::ExplainIr() const { return graph_.column_flow; }
+std::string PipelineRunner::ExplainIr() const { return graph_.column_flow; }
 
-std::string PipelineExecutor::ExplainPipeline() const {
+std::string PipelineRunner::ExplainPipeline() const {
   EnsureStageDescriptions();
   const PipelineExecutionMetrics m = Metrics();
   std::ostringstream oss;
@@ -3275,15 +3276,15 @@ std::string PipelineExecutor::ExplainPipeline() const {
   return oss.str();
 }
 
-PipelineExecutionMetrics PipelineExecutor::Metrics() const {
+PipelineExecutionMetrics PipelineRunner::Metrics() const {
   if (ctx_ != nullptr && !grant_released_) {
     return ctx_->Snapshot();
   }
   return completed_metrics_;
 }
 
-void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,
-                                       int indent, bool is_dump) const {
+void PipelineRunner::RenderStageTree(size_t stage_idx, std::ostream& out,
+                                     int indent, bool is_dump) const {
   if (stage_idx >= stages_.size()) {
     return;
   }
@@ -3326,7 +3327,7 @@ void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,
   }
 }
 
-const std::string& PipelineExecutor::PlanExplainText() const {
+const std::string& PipelineRunner::PlanExplainText() const {
   if (!graph_.plan_explain_text.empty() || !graph_.plan_explain_producer) {
     return graph_.plan_explain_text;
   }
@@ -3336,7 +3337,7 @@ const std::string& PipelineExecutor::PlanExplainText() const {
   return lazy_plan_explain_text_;
 }
 
-void PipelineExecutor::Dump(std::ostream& output, int indent) const {
+void PipelineRunner::Dump(std::ostream& output, int indent) const {
   EnsureStageDescriptions();
   ScopedRenderExecutor render_guard(this);
   indent = std::max(0, indent);
@@ -3378,7 +3379,7 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
   }
 }
 
-void PipelineExecutor::Explain(std::ostream& output, int indent) const {
+void PipelineRunner::Explain(std::ostream& output, int indent) const {
   ScopedRenderExecutor render_guard(this);
   indent = std::max(0, indent);
   const std::string& plan_text = PlanExplainText();
