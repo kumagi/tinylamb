@@ -17,23 +17,6 @@ using Kind = LambScalar::Kind;
 using Inst = LambScalar::Inst;
 using DerivedKind = LambScalar::DerivedKind;
 
-uint64_t HashBytes64(std::string_view sv) noexcept {
-  uint64_t h = SplitMix64(static_cast<uint64_t>(sv.size()));
-  size_t i = 0;
-  while (i + sizeof(uint64_t) <= sv.size()) {
-    uint64_t w = 0;
-    std::memcpy(&w, sv.data() + i, sizeof(w));
-    h = HashCombine64(h, SplitMix64Finalizer(w));
-    i += sizeof(uint64_t);
-  }
-  if (i < sv.size()) {
-    uint64_t tail = 0;
-    std::memcpy(&tail, sv.data() + i, sv.size() - i);
-    h = HashCombine64(h, SplitMix64Finalizer(tail));
-  }
-  return h;
-}
-
 template <class Visit>
 void VisitRawOperands(const Inst& inst,
                       const std::vector<uint32_t>& extra_operands,

@@ -1,13 +1,23 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_EXPRESSION_STATE_IR_HPP
 #define TINYLAMB_EXPRESSION_STATE_IR_HPP
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <span>
+#include <type_traits>
 #include <vector>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include "common/hash.hpp"
 #include "common/platform/int128_conversion.hpp"
 
 namespace tinylamb {
@@ -333,6 +343,170 @@ struct LowProbe {
     uint64_t offset, length;
   };
 };
+
+// K12: 16-byte colocated open-addressing INT64 bucket slot (4 per 64B cache
+// line). Co-locates `key` and `head` so a probe incurs 1 cache miss instead of
+// 2 disjoint SoA accesses (`heads[]` + `keys[]`). `head == kEmpty` marks an
+// empty slot, so every `int64_t` value is valid without a key sentinel.
+struct alignas(16) FlatAoS16Slot {
+  static constexpr uint64_t kEmpty = UINT64_MAX;
+  int64_t key{0};
+  uint64_t head{kEmpty};
+};
+static_assert(sizeof(FlatAoS16Slot) == 16);
+static_assert(std::is_trivially_copyable_v<FlatAoS16Slot>);
+
+// K12: 16-byte colocated slot carrying a 32-bit entry/row head, 16-bit
+// `HashSpec::Salt16` fingerprint, and 16-bit flags (e.g. L15 1:N chain hint).
+struct alignas(16) FlatAoS16TaggedSlot {
+  static constexpr uint32_t kEmpty = UINT32_MAX;
+  static constexpr uint16_t kFlagHasNext = 1U;
+  int64_t key{0};
+  uint32_t head{kEmpty};
+  uint16_t salt{0};
+  uint16_t flags{0};
+};
+static_assert(sizeof(FlatAoS16TaggedSlot) == 16);
+static_assert(std::is_trivially_copyable_v<FlatAoS16TaggedSlot>);
+
+// K12: 16-slot SwissTable control-byte group (1B H2 tag in [0, 127] from
+// `HashSpec::Tag7`, 0x80 = empty, 0xFE = deleted). Bit `i` of the returned
+// `uint16_t` is set iff `ctrl[i]` matches.
+struct SwissGroup16 {
+  static constexpr size_t kWidth = 16;
+  static constexpr uint8_t kEmpty = 0x80U;
+  static constexpr uint8_t kDeleted = 0xFEU;
+
+  [[nodiscard]] static constexpr bool IsEmpty(uint8_t ctrl) noexcept {
+    return ctrl == kEmpty;
+  }
+  [[nodiscard]] static constexpr bool IsFull(uint8_t ctrl) noexcept {
+    return (ctrl & 0x80U) == 0U;
+  }
+  [[nodiscard]] static inline uint16_t MatchByte(const uint8_t* ctrl,
+                                                 uint8_t needle) noexcept {
+#if defined(__SSE2__)
+    const __m128i g = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctrl));
+    const __m128i eq =
+        _mm_cmpeq_epi8(g, _mm_set1_epi8(static_cast<char>(needle)));
+    return static_cast<uint16_t>(_mm_movemask_epi8(eq));
+#elif defined(__aarch64__)
+    static constexpr uint8_t kBitPos[16] = {1, 2, 4, 8, 16, 32, 64, 128,
+                                            1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t eq = vceqq_u8(vld1q_u8(ctrl), vdupq_n_u8(needle));
+    const uint8x16_t m = vandq_u8(eq, vld1q_u8(kBitPos));
+    const uint16_t lo = vaddv_u8(vget_low_u8(m));
+    const uint16_t hi = vaddv_u8(vget_high_u8(m));
+    return static_cast<uint16_t>(lo | (hi << 8U));
+#else
+    uint16_t mask = 0;
+    for (size_t i = 0; i < kWidth; ++i) {
+      if (ctrl[i] == needle) mask |= static_cast<uint16_t>(uint16_t{1} << i);
+    }
+    return mask;
+#endif
+  }
+  [[nodiscard]] static inline uint16_t MatchTag(const uint8_t* ctrl,
+                                                uint8_t tag7) noexcept {
+    return MatchByte(ctrl, static_cast<uint8_t>(tag7 & HashSpec::kTag7Mask));
+  }
+  [[nodiscard]] static inline uint16_t MatchEmpty(
+      const uint8_t* ctrl) noexcept {
+    return MatchByte(ctrl, kEmpty);
+  }
+};
+
+// K12/L7: single-key and batched (8-slot single-cache-line prefetch ring for
+// `mask >= 4095`, i.e. >= 64 KiB) open-addressed probe over `FlatAoS16Slot`.
+// Uses canonical K14 `HashInt64` unless `prehashed != nullptr` (K7 reuse).
+[[nodiscard]] inline size_t ProbeFlatAoS16One(const FlatAoS16Slot* slots,
+                                              size_t mask, uint64_t hash,
+                                              int64_t needle) noexcept {
+  const size_t start = HashSpec::Bucket(hash, mask);
+  size_t pos = start;
+  for (;;) {
+    const FlatAoS16Slot& s = slots[pos];
+    if (s.head == FlatAoS16Slot::kEmpty) return SIZE_MAX;
+    if (s.key == needle) [[likely]] {
+      return static_cast<size_t>(s.head);
+    }
+    pos = (pos + 1U) & mask;
+    if (pos == start) [[unlikely]] {
+      return SIZE_MAX;
+    }
+  }
+}
+
+namespace state_ir_detail {
+template <bool kHasSelection, bool kPrehashed>
+inline void ProbeFlatAoS16BatchImpl(const FlatAoS16Slot* slots, size_t mask,
+                                    const int64_t* column,
+                                    const uint32_t* selection, size_t base,
+                                    size_t begin, size_t count,
+                                    size_t* __restrict out,
+                                    const uint64_t* prehashed) noexcept {
+  constexpr size_t kPrefetchDist = 8;
+  constexpr size_t kPrefetchMinMask = 4095;  // 4096 * 16B = 64 KiB
+  auto load_key = [&](size_t k) noexcept -> int64_t {
+    const size_t ord = begin + k;
+    const size_t row =
+        kHasSelection ? static_cast<size_t>(selection[ord]) : ord;
+    return column[base + row];
+  };
+  auto load_hash = [&](size_t k, int64_t key) noexcept -> uint64_t {
+    if constexpr (kPrehashed) return prehashed[k];
+    return HashInt64(key);
+  };
+  if (mask < kPrefetchMinMask) {
+    for (size_t i = 0; i < count; ++i) {
+      const int64_t key = load_key(i);
+      out[i] = ProbeFlatAoS16One(slots, mask, load_hash(i, key), key);
+    }
+    return;
+  }
+  std::array<uint64_t, kPrefetchDist> ring_hash{};
+  std::array<int64_t, kPrefetchDist> ring_key{};
+  auto stage = [&](size_t k, size_t slot) noexcept {
+    const int64_t key = load_key(k);
+    const uint64_t h = load_hash(k, key);
+    ring_hash[slot] = h;
+    ring_key[slot] = key;
+    __builtin_prefetch(&slots[HashSpec::Bucket(h, mask)], 0, 1);
+  };
+  const size_t pre_end = std::min(count, kPrefetchDist);
+  for (size_t j = 0; j < pre_end; ++j) stage(j, j);
+  for (size_t i = 0; i < count; ++i) {
+    const size_t slot = i & (kPrefetchDist - 1U);
+    out[i] = ProbeFlatAoS16One(slots, mask, ring_hash[slot], ring_key[slot]);
+    if (kPrefetchDist < count - i) stage(i + kPrefetchDist, slot);
+  }
+}
+}  // namespace state_ir_detail
+
+inline void ProbeFlatAoS16Batch(const FlatAoS16Slot* slots, size_t mask,
+                                const int64_t* column,
+                                const uint32_t* selection, size_t base,
+                                size_t begin, size_t count, size_t* out,
+                                const uint64_t* prehashed = nullptr) noexcept {
+  if (count == 0) return;
+  if (selection == nullptr) {
+    if (prehashed == nullptr) {
+      state_ir_detail::ProbeFlatAoS16BatchImpl<false, false>(
+          slots, mask, column, nullptr, base, begin, count, out, nullptr);
+    } else {
+      state_ir_detail::ProbeFlatAoS16BatchImpl<false, true>(
+          slots, mask, column, nullptr, base, begin, count, out, prehashed);
+    }
+  } else {
+    if (prehashed == nullptr) {
+      state_ir_detail::ProbeFlatAoS16BatchImpl<true, false>(
+          slots, mask, column, selection, base, begin, count, out, nullptr);
+    } else {
+      state_ir_detail::ProbeFlatAoS16BatchImpl<true, true>(
+          slots, mask, column, selection, base, begin, count, out, prehashed);
+    }
+  }
+}
 
 }  // namespace tinylamb
 #endif

@@ -80,36 +80,9 @@ std::string FoldStringKey(std::string_view key, bool case_insensitive) {
   return case_insensitive ? AsciiToLower(key) : std::string(key);
 }
 
-// Single-pass 64-bit word hash for string Bloom filters (SWAR ASCII folding).
+// Canonical K14 64-bit hash for string Bloom filters (SWAR ASCII folding).
 uint64_t HashStringBase(std::string_view key, bool case_insensitive) noexcept {
-  constexpr uint64_t kMul = 0xc6a4a7935bd1e995ULL;
-  uint64_t h = 14695981039346656037ULL ^ (key.size() * kMul);
-  const char* p = key.data();
-  size_t n = key.size();
-  while (n >= 8) {
-    uint64_t w = 0;
-    std::memcpy(&w, p, sizeof(w));
-    if (case_insensitive) {
-      w = AsciiToLowerWord(w);
-    }
-    w *= kMul;
-    w = (w ^ (w >> 47)) * kMul;
-    h = (h ^ w) * kMul;
-    p += 8;
-    n -= 8;
-  }
-  if (n > 0) {
-    uint64_t tail = 0;
-    for (size_t i = 0; i < n; ++i) {
-      const auto uc = static_cast<unsigned char>(
-          case_insensitive ? AsciiToLower(p[i]) : p[i]);
-      tail |= static_cast<uint64_t>(uc) << (i * 8);
-    }
-    h = (h ^ tail) * kMul;
-  }
-  h ^= h >> 47;
-  h *= kMul;
-  return h ^ (h >> 47);
+  return case_insensitive ? HashBytes64AsciiCi(key) : HashBytes64(key);
 }
 
 template <typename BitFn>
@@ -291,13 +264,8 @@ size_t BloomRuntimeFilter::MemoryBytes() const {
   return sizeof(*this) + (words * sizeof(uint64_t));
 }
 
-namespace {
-constexpr std::array<uint32_t, BlockedBloomRuntimeFilter::kSplitBlockWords>
-    kSplitBlockSalts = {
-        0x47b6137bU, 0x44974d91U, 0x8824ad5bU, 0xa2b7289dU,
-        0x705495c7U, 0x2df1424bU, 0x9efc4947U, 0x5c6bfb31U,
-};
-}  // namespace
+static_assert(BlockedBloomRuntimeFilter::kSplitBlockWords ==
+              kSplitBlockBloomSalts.size());
 
 size_t BlockedBloomRuntimeFilter::WordsForKeys(size_t distinct_keys) {
   constexpr size_t kMaxWords =
@@ -362,11 +330,7 @@ void BlockedBloomRuntimeFilter::InsertHash(uint64_t hash) noexcept {
   const size_t block_idx = static_cast<size_t>((hash >> 32U) & block_mask_);
   if (split_block_) {
     uint64_t* block = blocks_.data() + (block_idx * kSplitBlockWords);
-    const auto lane = static_cast<uint32_t>(hash);
-    for (size_t j = 0; j < kSplitBlockWords; ++j) {
-      const unsigned bit = (lane * kSplitBlockSalts[j]) >> 26U;
-      block[j] |= (uint64_t{1} << bit);
-    }
+    SplitBlockBloomInsert(block, static_cast<uint32_t>(hash));
   } else {
     blocks_[block_idx] |= WordMask(hash);
   }
@@ -380,13 +344,7 @@ bool BlockedBloomRuntimeFilter::RejectHash(uint64_t hash) const noexcept {
   const size_t block_idx = static_cast<size_t>((hash >> 32U) & block_mask_);
   if (split_block_) {
     const uint64_t* block = blocks_.data() + (block_idx * kSplitBlockWords);
-    const auto lane = static_cast<uint32_t>(hash);
-    uint64_t miss = 0;
-    for (size_t j = 0; j < kSplitBlockWords; ++j) {
-      const unsigned bit = (lane * kSplitBlockSalts[j]) >> 26U;
-      miss |= ((block[j] >> bit) & uint64_t{1}) ^ uint64_t { 1 };
-    }
-    return miss != 0;
+    return SplitBlockBloomReject(block, static_cast<uint32_t>(hash));
   }
   const uint64_t m = WordMask(hash);
   return (blocks_[block_idx] & m) != m;
@@ -448,9 +406,7 @@ std::optional<uint64_t> BlockedBloomRuntimeFilter::HashDoubleKey(
   if (std::isnan(value)) {
     return std::nullopt;
   }
-  const uint64_t bits =
-      (value == 0.0) ? uint64_t{0} : std::bit_cast<uint64_t>(value);
-  return SplitMix64Finalizer(bits);
+  return HashDouble64(value);
 }
 
 uint64_t BlockedBloomRuntimeFilter::HashBytesKey(

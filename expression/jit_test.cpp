@@ -5694,11 +5694,7 @@ void ExpectNoOptionalTierDAnnotations(std::string_view ir,
   }
 }
 
-uint64_t MixProbeKey(int64_t key) noexcept {
-  uint64_t h = static_cast<uint64_t>(key) * kJoinHashMultiplier1;
-  h = (h ^ (h >> kJoinHashShift1)) * kJoinHashMultiplier2;
-  return h ^ (h >> kJoinHashShift2);
-}
+uint64_t MixProbeKey(int64_t key) noexcept { return HashInt64(key); }
 
 }  // namespace
 
@@ -13222,6 +13218,85 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
     EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
   }
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c1);
+}
+
+TEST(JitTest, K12FlatAoS16ProbeAndSwissGroup16) {
+  ProbeFlatAoS16Batch(nullptr, 0, nullptr, nullptr, 0, 0, 0, nullptr);
+
+  const int64_t inserted[] = {0,
+                              -1,
+                              std::numeric_limits<int64_t>::min(),
+                              std::numeric_limits<int64_t>::max(),
+                              42,
+                              -99999};
+  auto run_case = [&](size_t cap) {
+    const size_t mask = cap - 1U;
+    std::vector<FlatAoS16Slot> table(cap);
+    for (size_t i = 0; i < std::size(inserted); ++i) {
+      size_t pos = HashSpec::Bucket(HashInt64(inserted[i]), mask);
+      while (table[pos].head != FlatAoS16Slot::kEmpty) pos = (pos + 1U) & mask;
+      table[pos] = {.key = inserted[i], .head = i + 100U};
+    }
+    std::vector<int64_t> col = {
+        777,         inserted[0], inserted[1], inserted[2], inserted[3],
+        inserted[4], inserted[5], 123456,      -2,          99,
+        100,         101,         102,         inserted[2]};
+    std::vector<size_t> out(col.size() - 1U, 0);
+    std::vector<uint64_t> hashes(col.size() - 1U, 0);
+    HashInt64Batch(col.data() + 1, hashes.size(), hashes.data());
+    std::vector<size_t> out_pre(hashes.size(), 0);
+
+    ProbeFlatAoS16Batch(table.data(), mask, col.data(), nullptr, /*base=*/1,
+                        /*begin=*/0, out.size(), out.data());
+    ProbeFlatAoS16Batch(table.data(), mask, col.data(), nullptr, /*base=*/1,
+                        /*begin=*/0, out_pre.size(), out_pre.data(),
+                        hashes.data());
+
+    EXPECT_EQ(out, out_pre);
+    for (size_t i = 0; i < std::size(inserted); ++i) {
+      EXPECT_EQ(out[i], i + 100U);
+    }
+    for (size_t i = 6; i < 12; ++i) EXPECT_EQ(out[i], SIZE_MAX);
+    EXPECT_EQ(out[12], 102U);
+
+    const uint32_t sel[] = {99, 6, 2, 0, 12};
+    const uint64_t sel_h[] = {HashInt64(col[1 + 6]), HashInt64(col[1 + 2]),
+                              HashInt64(col[1 + 0]), HashInt64(col[1 + 12])};
+    size_t sout[4]{};
+    size_t sout_pre[4]{};
+    ProbeFlatAoS16Batch(table.data(), mask, col.data(), sel, /*base=*/1,
+                        /*begin=*/1, 4, sout);
+    ProbeFlatAoS16Batch(table.data(), mask, col.data(), sel, /*base=*/1,
+                        /*begin=*/1, 4, sout_pre, sel_h);
+    EXPECT_EQ(sout[0], SIZE_MAX);
+    EXPECT_EQ(sout[1], 102U);
+    EXPECT_EQ(sout[2], 100U);
+    EXPECT_EQ(sout[3], 102U);
+    for (size_t i = 0; i < 4; ++i) EXPECT_EQ(sout[i], sout_pre[i]);
+  };
+  run_case(8);     // direct path (mask < 4095)
+  run_case(4096);  // 8-slot prefetch ring (mask == 4095)
+
+  // Full table wrap-around terminates cleanly with SIZE_MAX.
+  const FlatAoS16Slot full[2] = {{.key = 1, .head = 0}, {.key = 2, .head = 1}};
+  EXPECT_EQ(ProbeFlatAoS16One(full, 1, HashInt64(3), 3), SIZE_MAX);
+  EXPECT_EQ(sizeof(FlatAoS16TaggedSlot), 16U);
+
+  std::array<uint8_t, SwissGroup16::kWidth> ctrl{};
+  ctrl.fill(SwissGroup16::kEmpty);
+  ctrl[0] = 0x2AU;
+  ctrl[3] = SwissGroup16::kDeleted;
+  ctrl[7] = 0x2AU;
+  ctrl[15] = 0x2AU;
+  EXPECT_EQ(SwissGroup16::MatchTag(ctrl.data(), 0x2AU),
+            static_cast<uint16_t>((1U << 0) | (1U << 7) | (1U << 15)));
+  EXPECT_EQ(SwissGroup16::MatchTag(ctrl.data(), 0x00U), 0U);
+  EXPECT_EQ(SwissGroup16::MatchEmpty(ctrl.data()),
+            static_cast<uint16_t>(
+                0xFFFFU & ~((1U << 0) | (1U << 3) | (1U << 7) | (1U << 15))));
+  EXPECT_TRUE(SwissGroup16::IsFull(ctrl[0]));
+  EXPECT_FALSE(SwissGroup16::IsFull(ctrl[3]));
+  EXPECT_TRUE(SwissGroup16::IsEmpty(ctrl[1]));
 }
 
 TEST(JitTest, ProbeInlineInt64BatchDirectAndPrefetchRingZeroLlvm) {

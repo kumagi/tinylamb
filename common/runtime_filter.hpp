@@ -189,9 +189,9 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
   // returns std::nullopt for NaN (which never matches under SQL `=`).
   [[nodiscard]] static std::optional<uint64_t> HashDoubleKey(
       double value) noexcept;
-  // Canonical 64-bit hash for BYTES / VARCHAR (with SWAR ASCII case folding
-  // matching `und:ci` `HashFoldedForCollation` when `case_insensitive` is
-  // true).
+  // Canonical K14 64-bit hash for BYTES / VARCHAR (`HashBytes64`, or
+  // `HashBytes64AsciiCi` with SWAR ASCII case folding matching
+  // `FoldCaseForCollation` when `case_insensitive` is true).
   [[nodiscard]] static uint64_t HashBytesKey(
       std::string_view bytes, bool case_insensitive = false) noexcept;
   static uint64_t WordMask(uint64_t z) noexcept {

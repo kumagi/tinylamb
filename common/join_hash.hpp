@@ -4,18 +4,14 @@
 
 #include <cstdint>
 
+#include "common/hash.hpp"
+
 namespace tinylamb {
 
-inline constexpr uint64_t kJoinHashMultiplier1 = 0x9E3779B97F4A7C15ULL;
-inline constexpr uint64_t kJoinHashMultiplier2 = 0xBF58476D1CE4E5B9ULL;
-inline constexpr unsigned kJoinHashShift1 = 32;
-inline constexpr unsigned kJoinHashShift2 = 29;
-
-[[nodiscard]] inline uint64_t MixJoinHash(uint64_t hash) noexcept {
-  hash *= kJoinHashMultiplier1;
-  hash ^= hash >> kJoinHashShift1;
-  hash *= kJoinHashMultiplier2;
-  return hash ^ (hash >> kJoinHashShift2);
+// K14: unified with `HashUint64` (`SplitMix64Finalizer`) so runtime filters,
+// join hash tables, and OOC radix partitioning share one 64-bit hash (K7).
+[[nodiscard]] constexpr uint64_t MixJoinHash(uint64_t hash) noexcept {
+  return HashUint64(hash);
 }
 
 }  // namespace tinylamb

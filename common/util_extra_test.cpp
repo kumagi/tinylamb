@@ -172,6 +172,132 @@ TEST(HashUtilTest, ProducesExpectedNonDegenerateHashes) {
   EXPECT_NE(HashCombine64(10, 20), HashCombine64(20, 10));
 }
 
+TEST(HashUtilTest, K14HashSpecDisjointSlicesAndCanonicalScalars) {
+  constexpr uint64_t kBucket = 0x00000000DEADBEEFULL;
+  constexpr uint64_t kSalt = 0x0000CAFE00000000ULL;
+  constexpr uint64_t kRadix = 0xA53C000000000000ULL;
+  constexpr uint64_t kWord = kBucket | kSalt | kRadix;
+
+  EXPECT_EQ(HashSpec::Bucket(kWord, 0xFFFFFFFFU), 0xDEADBEEFU);
+  EXPECT_EQ(HashSpec::Salt16(kWord), 0xCAFEU);
+  EXPECT_EQ(HashSpec::Tag7(kWord), 0x7EU);
+  EXPECT_EQ(HashSpec::Radix(kWord, 8, 0), 0xA5U);
+  EXPECT_EQ(HashSpec::Radix(kWord, 8, 8), 0x3CU);
+  EXPECT_EQ(HashSpec::Radix(kWord, 16, 0), 0xA53CU);
+  EXPECT_EQ(HashSpec::Radix(kWord, 0, 0), 0U);
+  EXPECT_EQ(HashSpec::Radix(kWord, 9, 8), 0U);
+  EXPECT_TRUE(HashSpec::DisjointFor(32, 16));
+  EXPECT_FALSE(HashSpec::DisjointFor(33, 16));
+  EXPECT_FALSE(HashSpec::DisjointFor(32, 17));
+  EXPECT_TRUE(HashSpec{}.CompatibleWith(HashSpec{}));
+  EXPECT_FALSE(HashSpec{}.CompatibleWith(HashSpec{.seed = 1}));
+
+  EXPECT_EQ(HashDouble64(-0.0), HashDouble64(0.0));
+  EXPECT_EQ(HashDouble64(std::bit_cast<double>(0x7FF8000000000001ULL)),
+            HashDouble64(std::bit_cast<double>(0xFFF8000000001234ULL)));
+  EXPECT_NE(HashDouble64(1.0), HashDouble64(-1.0));
+  EXPECT_NE(HashNull64(0), HashInt64(0, 0));
+}
+
+TEST(HashUtilTest, K14HashBytes64AllLengthBandsAndAsciiCiParity) {
+  std::string buf(200, '\0');
+  for (size_t i = 0; i < buf.size(); ++i) {
+    buf[i] = static_cast<char>((i * 37U + 13U) & 0xFFU);
+  }
+  EXPECT_EQ(HashBytes64(nullptr, 0), HashBytes64(""));
+  EXPECT_NE(HashBytes64("abc", 0), HashBytes64("abc", 1));
+  EXPECT_NE(HashBytes64(std::string_view("a\0b", 3)),
+            HashBytes64(std::string_view("a\0c", 3)));
+
+  for (size_t len = 0; len <= 128; ++len) {
+    // Exercise unaligned starting offsets alongside every wyhash branch
+    // (0, 1..3, 4..7, 8..15, 16, 17..48, 49..128).
+    const std::string_view sv(buf.data() + (len & 7U), len);
+    const std::string lower = AsciiToLower(sv);
+    EXPECT_EQ(HashBytes64AsciiCi(sv, 0x1234ULL), HashBytes64(lower, 0x1234ULL))
+        << "len=" << len;
+    if (len > 0) {
+      std::string flipped(sv);
+      flipped[len - 1] ^= 1;
+      EXPECT_NE(HashBytes64(sv), HashBytes64(flipped)) << "len=" << len;
+    }
+  }
+}
+
+TEST(HashUtilTest, K14HashInt64BatchAndSplitBlockBloomSimdBitIdentical) {
+  std::vector<int64_t> keys(37);
+  keys[0] = 0;
+  keys[1] = -1;
+  keys[2] = std::numeric_limits<int64_t>::min();
+  keys[3] = std::numeric_limits<int64_t>::max();
+  for (size_t i = 4; i < keys.size(); ++i) {
+    keys[i] = static_cast<int64_t>(SplitMix64(i * 9973ULL));
+  }
+  constexpr uint64_t kSeed = 0x0123456789ABCDEFULL;
+  std::vector<uint64_t> ref(keys.size()), got(keys.size());
+  hash_detail::HashInt64BatchScalar(keys.data(), keys.size(), ref.data(),
+                                    kSeed);
+  HashInt64Batch(nullptr, 0, nullptr, kSeed);
+  HashInt64Batch(keys.data(), keys.size(), got.data(), kSeed);
+  EXPECT_EQ(got, ref);
+#if defined(TINYLAMB_HASH_X86_SIMD)
+  if (hash_detail::HasAvx2()) {
+    std::vector<uint64_t> avx2(keys.size());
+    hash_detail::HashInt64BatchAvx2(keys.data(), keys.size(), avx2.data(),
+                                    kSeed);
+    EXPECT_EQ(avx2, ref);
+  }
+  if (hash_detail::HasAvx512FDq()) {
+    std::vector<uint64_t> avx512(keys.size());
+    hash_detail::HashInt64BatchAvx512(keys.data(), keys.size(), avx512.data(),
+                                      kSeed);
+    EXPECT_EQ(avx512, ref);
+  }
+#endif
+
+  std::array<uint64_t, 8> blk_ref{};
+  std::array<uint64_t, 8> blk_got{};
+#if defined(TINYLAMB_HASH_X86_SIMD)
+  std::array<uint64_t, 8> blk_avx2{};
+  std::array<uint64_t, 8> blk_avx512{};
+#endif
+  for (uint32_t i = 0; i < 24; ++i) {
+    const auto lane = static_cast<uint32_t>(HashUint64(i + 100U));
+    hash_detail::SplitBlockBloomInsertScalar(blk_ref.data(), lane);
+    SplitBlockBloomInsert(blk_got.data(), lane);
+#if defined(TINYLAMB_HASH_X86_SIMD)
+    if (hash_detail::HasAvx2()) {
+      hash_detail::SplitBlockBloomInsertAvx2(blk_avx2.data(), lane);
+    }
+    if (hash_detail::HasAvx512F()) {
+      hash_detail::SplitBlockBloomInsertAvx512(blk_avx512.data(), lane);
+    }
+#endif
+  }
+  EXPECT_EQ(blk_got, blk_ref);
+#if defined(TINYLAMB_HASH_X86_SIMD)
+  if (hash_detail::HasAvx2()) EXPECT_EQ(blk_avx2, blk_ref);
+  if (hash_detail::HasAvx512F()) EXPECT_EQ(blk_avx512, blk_ref);
+#endif
+  for (uint32_t i = 0; i < 200; ++i) {
+    const auto lane = static_cast<uint32_t>(HashUint64(i + 100U));
+    const bool r =
+        hash_detail::SplitBlockBloomRejectScalar(blk_ref.data(), lane);
+    if (i < 24) EXPECT_FALSE(r);
+    EXPECT_EQ(SplitBlockBloomReject(blk_got.data(), lane), r);
+#if defined(TINYLAMB_HASH_X86_SIMD)
+    if (hash_detail::HasAvx2()) {
+      EXPECT_EQ(hash_detail::SplitBlockBloomRejectAvx2(blk_ref.data(), lane),
+                r);
+    }
+    if (hash_detail::HasAvx512F()) {
+      EXPECT_EQ(hash_detail::SplitBlockBloomRejectAvx512(blk_ref.data(), lane),
+                r);
+    }
+#endif
+  }
+}
+
 TEST(FlatHashMapTest, BasicCrudAndOverwrite) {
   FlatHashMap<uint64_t, std::string> map;
   EXPECT_TRUE(map.empty());

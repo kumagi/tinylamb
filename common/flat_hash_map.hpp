@@ -30,7 +30,7 @@ struct DefaultFlatHash {
           static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(key)));
     } else if constexpr (std::is_same_v<K, std::string> ||
                          std::is_same_v<K, std::string_view>) {
-      return Fnv1a64(std::string_view(key));
+      return HashBytes64(std::string_view(key));
     } else {
       return static_cast<uint64_t>(std::hash<K>{}(key));
     }
