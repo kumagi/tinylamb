@@ -3057,16 +3057,19 @@ TEST(PipelineP3aTest,
         QueryMemoryGrant, grant,
         QueryMemoryCoordinator::Global().AcquireGrant(1024, 1024));
     PipelineContext ctx(nullptr, std::move(grant));
-    DataChunk input(schema);
-    input.Append(Row({Value("skip"), Value(0)}));
-    input.Append(Row({Value(), Value(1)}));
-    input.Append(Row({Value(std::string(8192, 'b')), Value(1)}));
+    DataChunk src_chunk(schema);
+    src_chunk.Append(Row({Value("skip"), Value(0)}));
+    src_chunk.Append(Row({Value(), Value(1)}));
+    src_chunk.Append(Row({Value(std::string(8192, 'b')), Value(1)}));
     const std::array<uint32_t, 4> original{0, 1, 2, 0};
-    input.SetSelection(original);
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView input;
+    ASSERT_SUCCESS(TileViewFromDataChunk(src_chunk, arena, &input));
+    input.SetSelection(original.data(), original.size());
     bool exhausted = false, handled = false;
 
-    const auto failure =
-        op.ProcessInPlaceSelection(&ctx, &input, &exhausted, &handled);
+    const auto failure = op.ProcessTileInPlaceSelection(&ctx, arena, &input,
+                                                        &exhausted, &handled);
 
     EXPECT_EQ(failure.GetCode(), StatusCode::kMemoryLimitExceeded);
     EXPECT_FALSE(handled);
@@ -3074,9 +3077,10 @@ TEST(PipelineP3aTest,
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
     EXPECT_EQ(op.DirectJitBatches(), 0U);
 
-    input.SetSelection(std::array<uint32_t, 3>{0, 1, 0});
-    ASSERT_SUCCESS(
-        op.ProcessInPlaceSelection(&ctx, &input, &exhausted, &handled));
+    const std::array<uint32_t, 3> retry_sel{0, 1, 0};
+    input.SetSelection(retry_sel.data(), retry_sel.size());
+    ASSERT_SUCCESS(op.ProcessTileInPlaceSelection(&ctx, arena, &input,
+                                                  &exhausted, &handled));
 
     EXPECT_TRUE(handled);
     ASSERT_EQ(input.Size(), 2U);
@@ -5222,10 +5226,21 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
       ProjectOp project(cols, schema, {}, pstage);
       PipelineContext ctx(nullptr, QueryMemoryGrant{});
       for (size_t b = 0; b < batches; ++b) {
-        DataChunk out;
-        auto ran = project.TryRunFusedStage(&ctx, input, filter, &out);
+        TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+        TileView in_tile;
+        const Status in_st = TileViewFromDataChunk(input, arena, &in_tile);
+        EXPECT_SUCCESS(in_st);
+        if (!in_st.ok()) continue;
+        TileView out_tile;
+        auto ran =
+            project.TryRunFusedStage(&ctx, in_tile, filter, arena, &out_tile);
         EXPECT_SUCCESS(ran.GetStatus());
         if (ran.HasValue() && ran.Value()) {
+          DataChunk out;
+          const Status out_st =
+              MaterializeTileToDataChunk(out_tile, &out, nullptr);
+          EXPECT_SUCCESS(out_st);
+          if (!out_st.ok()) continue;
           EXPECT_EQ(out.Size(), 2U);
           if (out.Size() == 2U) {
             EXPECT_EQ(out.RowAt(0), Row({Value(int64_t{13})}));
@@ -6536,24 +6551,27 @@ TEST(PipelineP3aTest, ProjectOpTryRunStageTransfersOwnedColumnsBeforeAdopt) {
   input.Append(Row({Value(int64_t{30}), Value()}));
   input.SetPositionAt(0, RowPosition(7, 1));
   input.SetPositionAt(2, RowPosition(9, 4));
-  const int64_t* const orig_a_ptr = input.ColumnAt(0).IntegerData().data();
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView in_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(input, arena, &in_tile));
+  const void* const orig_a_ptr = in_tile.Col(0).data;
   const std::array<uint8_t, 2> last_use{1, 1};
   ProjectOp project(cols, schema, last_use);
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
                         QueryMemoryCoordinator::Global().AcquireGrant(
                             size_t{1} << 20, size_t{1} << 20));
   PipelineContext ctx(nullptr, std::move(grant));
-  DataChunk out;
+  TileView out;
   bool exhausted = false;
   bool passed = true;
 
-  ASSERT_SUCCESS(static_cast<PipelineOperator&>(project).ProcessOwned(
-      &ctx, &input, &out, &exhausted, &passed));
+  ASSERT_SUCCESS(static_cast<PipelineOperator&>(project).ProcessTileOwned(
+      &ctx, &in_tile, arena, &out, &exhausted, &passed));
 
   EXPECT_FALSE(exhausted);
   EXPECT_FALSE(passed);
   ASSERT_EQ(out.Size(), 3U);
-  EXPECT_EQ(out.ColumnAt(0).IntegerData().data(), orig_a_ptr);
+  EXPECT_EQ(out.Col(0).data, orig_a_ptr);
   EXPECT_EQ(out.RowAt(0),
             Row({Value(int64_t{10}), Value(int64_t{7}), Value(int64_t{13})}));
   EXPECT_EQ(out.RowAt(1),

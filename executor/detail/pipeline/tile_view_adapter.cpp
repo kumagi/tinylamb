@@ -121,25 +121,26 @@ Status EvalProjectionOnTile(Projection& projection, const TileView& input,
   return Status::kSuccess;
 }
 
-StatusOr<bool> TryRunFusedStageOnTile(PipelineContext* ctx, ProjectOp& project,
-                                      FilterOp& filter, const TileView& input,
-                                      TileArena& arena, TileView* output) {
-  output->Reset();
-  DataChunk in_chunk;
-  RETURN_IF_FAIL(MaterializeTileToDataChunk(input, &in_chunk, nullptr,
-                                            TileHasAnyZoneMap(input)));
-  DataChunk out_chunk;
-  ASSIGN_OR_RETURN(bool, committed,
-                   project.TryRunFusedStage(ctx, in_chunk, filter, &out_chunk));
-  if (!committed) {
-    return false;
+StatusOr<TileColumnView> TileColumnFromColumnVector(
+    ColumnVector&& cv, TileArena& arena, std::vector<BufferPin>* pins) {
+  const size_t n = cv.Size();
+  std::vector<ColumnVector> cols;
+  cols.reserve(1);
+  cols.push_back(std::move(cv));
+  DataChunk tmp;
+  tmp.AdoptColumns(std::move(cols), n, nullptr, /*populate_zone_maps=*/false);
+  TileFromChunkOptions opts;
+  opts.preserve_positions = false;
+  opts.preserve_zone_maps = false;
+  opts.preserve_selection = false;
+  TileView tv;
+  RETURN_IF_FAIL(TileViewFromDataChunk(tmp, arena, &tv, opts));
+  if (pins != nullptr) {
+    for (const BufferPin& pin : tv.Pins()) {
+      pins->push_back(pin);
+    }
   }
-  const Status st = TileViewFromDataChunk(out_chunk, arena, output);
-  if (!st.ok()) {
-    output->Reset();
-    return st;
-  }
-  return true;
+  return tv.Col(0);
 }
 
 StatusOr<Executor> StageInputAsDataChunk(
@@ -600,6 +601,9 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   runner_.ReleaseGrantIfExhausted();
   if (!mat_st.ok()) {
     destination->Reset();
+    if (runner_.ctx_ && !runner_.grant_released_) {
+      runner_.completed_metrics_ = runner_.ctx_->Snapshot();
+    }
     runner_.ReleaseExecutionState(/*release_grant=*/true,
                                   /*release_root_arena=*/true);
     FailWith(mat_st);

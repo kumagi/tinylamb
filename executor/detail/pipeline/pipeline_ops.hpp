@@ -37,6 +37,7 @@
 
 namespace tinylamb {
 
+struct ExecutorChunkScratch;
 class SharedTopKFence;
 
 class EmptyPipelineSource final : public PipelineSource {
@@ -697,6 +698,9 @@ class FilterOp final : public PipelineOperator {
   FilterOp(Expression predicate, Schema input_schema,
            std::optional<LambFilterStage> stage = std::nullopt,
            std::optional<Estimate> estimate = std::nullopt);
+  ~FilterOp() override;
+  void ReleaseScratch() noexcept override;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] size_t DirectJitBatches() const {
     return compiled_->direct_batches.load(std::memory_order_relaxed);
   }
@@ -705,16 +709,18 @@ class FilterOp final : public PipelineOperator {
     return compiled_->fused_batches.load(std::memory_order_relaxed);
   }
 
-  Status Process(PipelineContext* ctx, const DataChunk& input,
-                 DataChunk* output, bool* exhausted) override;
-  Status ProcessPassThrough(PipelineContext* ctx, const DataChunk& input,
-                            DataChunk* output, bool* exhausted,
-                            bool* passed_through) override;
+  Status ProcessTile(PipelineContext* ctx, const TileView& input,
+                     TileArena& arena, TileView* output,
+                     bool* exhausted) override;
+  Status ProcessTilePassThrough(PipelineContext* ctx, const TileView& input,
+                                TileArena& arena, TileView* output,
+                                bool* exhausted, bool* passed_through) override;
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
-  Status ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
-                                 bool* exhausted, bool* handled) override;
+  Status ProcessTileInPlaceSelection(PipelineContext* ctx, TileArena& arena,
+                                     TileView* tile, bool* exhausted,
+                                     bool* handled) override;
   [[nodiscard]] std::string Describe() const override { return "Selection"; }
   [[nodiscard]] const Expression& Predicate() const noexcept {
     return predicate_;
@@ -764,9 +770,9 @@ class FilterOp final : public PipelineOperator {
            std::shared_ptr<const SharedCompiledFilter> compiled);
   void RecordBatch(size_t input, size_t output);
   StatusOr<std::span<const uint32_t>> SelectBatch(PipelineContext* ctx,
-                                                  const DataChunk& input,
+                                                  const TileView& input,
                                                   bool* all_pass);
-  Status EvaluateSelection(PipelineContext* ctx, const DataChunk& input);
+  Status EvaluateSelection(PipelineContext* ctx, const TileView& input);
   bool worker_{};
   std::optional<JitInt64Kernels> fused_;
   std::weak_ptr<const void> fused_project_;
@@ -778,6 +784,7 @@ class FilterOp final : public PipelineOperator {
   Schema input_schema_;
   std::shared_ptr<const SharedCompiledFilter> compiled_;
   std::unique_ptr<Selection> selection_;
+  std::unique_ptr<ExecutorChunkScratch> fallback_scratch_;
   std::vector<uint32_t> selection_vector_;
   size_t all_pass_batches_{0};
   size_t empty_batches_{0};
@@ -797,13 +804,16 @@ class ProjectOp final : public PipelineOperator {
     return compiled_->is_direct;
   }
 
-  Status Process(PipelineContext* ctx, const DataChunk& input,
-                 DataChunk* output, bool* exhausted) override;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  Status ProcessTile(PipelineContext* ctx, const TileView& input,
+                     TileArena& arena, TileView* output,
+                     bool* exhausted) override;
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return compiled_->is_direct || !compiled_->outputs.empty();
   }
-  Status ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
-                                 bool* exhausted, bool* handled) override;
+  Status ProcessTileInPlaceSelection(PipelineContext* ctx, TileArena& arena,
+                                     TileView* tile, bool* exhausted,
+                                     bool* handled) override;
   [[nodiscard]] std::string Describe() const override { return "Projection"; }
   [[nodiscard]] const std::vector<NamedExpression>& Expressions()
       const noexcept {
@@ -824,9 +834,10 @@ class ProjectOp final : public PipelineOperator {
   // Executes a fused FilterOp + ProjectOp StageProgram. Returns false without
   // mutating `output` or `filter`'s row observations so ordinary replay runs.
   [[nodiscard]] StatusOr<bool> TryRunFusedStage(PipelineContext* ctx,
-                                                const DataChunk& input,
+                                                const TileView& input,
                                                 FilterOp& filter,
-                                                DataChunk* output);
+                                                TileArena& out_arena,
+                                                TileView* output);
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
       const override;
 
@@ -879,29 +890,26 @@ class ProjectOp final : public PipelineOperator {
     mutable std::once_flag init_wide_decimal;
     mutable std::unique_ptr<LambDecimalKernelCache> wide_decimal_kernels;
     bool fused_stage{false};
-    std::vector<std::pair<size_t, size_t>> transfers;
     std::shared_ptr<const Projection> explain_projection;
   };
 
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
             std::shared_ptr<const SharedCompiledProject> compiled);
   Projection* EnsureProjection();
-  StatusOr<bool> TryRunStage(PipelineContext* ctx, const DataChunk& input,
-                             DataChunk* output, DataChunk* owned,
+  StatusOr<bool> TryRunStage(PipelineContext* ctx, const TileView& input,
+                             TileArena& out_arena, TileView* output,
                              FilterOp* filter, bool native = true,
                              bool* ran_native = nullptr);
-  Status EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
-                         DataChunk* output, DataChunk* owned);
-  Status ProcessOwned(PipelineContext* ctx, DataChunk* input, DataChunk* output,
-                      bool* exhausted, bool* passed) override;
+  Status EvaluateColumns(PipelineContext* ctx, const TileView& input,
+                         TileArena& out_arena, TileView* output);
 
   struct StageScratch;
 
   std::vector<NamedExpression> expressions_;
   Schema input_schema_;
   std::shared_ptr<const SharedCompiledProject> compiled_;
-  std::vector<uint32_t> direct_selection_;
   std::unique_ptr<Projection> projection_;
+  std::unique_ptr<ExecutorChunkScratch> fallback_scratch_;
   std::unique_ptr<StageScratch> stage_scratch_;
   bool opened_{false};
 };
@@ -911,15 +919,17 @@ class RenameOp final : public PipelineOperator {
   RenameOp(std::string physical, std::string relation)
       : physical_(std::move(physical)), relation_(std::move(relation)) {}
 
-  Status Process(PipelineContext* /*ctx*/, const DataChunk& input,
-                 DataChunk* output, bool* /*exhausted*/) override {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  Status ProcessTile(PipelineContext* /*ctx*/, const TileView& input,
+                     TileArena& /*arena*/, TileView* output,
+                     bool* /*exhausted*/) override {
     *output = input;
     return Status::kSuccess;
   }
-  Status ProcessPassThrough(PipelineContext* /*ctx*/,
-                            const DataChunk& /*input*/, DataChunk* /*output*/,
-                            bool* /*exhausted*/,
-                            bool* passed_through) override {
+  Status ProcessTilePassThrough(PipelineContext* /*ctx*/,
+                                const TileView& /*input*/, TileArena& /*arena*/,
+                                TileView* /*output*/, bool* /*exhausted*/,
+                                bool* passed_through) override {
     *passed_through = true;
     return Status::kSuccess;
   }
@@ -947,17 +957,20 @@ class LimitOp final : public PipelineOperator {
   LimitOp(size_t limit, size_t offset = 0, bool has_limit = true)
       : limit_(limit), offset_(offset), has_limit_(has_limit) {}
 
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
-  Status Process(PipelineContext* ctx, const DataChunk& input,
-                 DataChunk* output, bool* exhausted) override;
-  Status ProcessPassThrough(PipelineContext* ctx, const DataChunk& input,
-                            DataChunk* output, bool* exhausted,
-                            bool* passed_through) override;
+  Status ProcessTile(PipelineContext* ctx, const TileView& input,
+                     TileArena& arena, TileView* output,
+                     bool* exhausted) override;
+  Status ProcessTilePassThrough(PipelineContext* ctx, const TileView& input,
+                                TileArena& arena, TileView* output,
+                                bool* exhausted, bool* passed_through) override;
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
-  Status ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
-                                 bool* exhausted, bool* handled) override;
+  Status ProcessTileInPlaceSelection(PipelineContext* ctx, TileArena& arena,
+                                     TileView* tile, bool* exhausted,
+                                     bool* handled) override;
   [[nodiscard]] std::string Describe() const override;
   [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
     return true;
@@ -984,9 +997,11 @@ class AdjacentDistinctOp final : public PipelineOperator {
  public:
   AdjacentDistinctOp() = default;
   explicit AdjacentDistinctOp(const std::vector<slot_t>& keys) : keys_(keys) {}
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
-  Status Process(PipelineContext* ctx, const DataChunk& input,
-                 DataChunk* output, bool* exhausted) override;
+  Status ProcessTile(PipelineContext* ctx, const TileView& input,
+                     TileArena& arena, TileView* output,
+                     bool* exhausted) override;
   [[nodiscard]] std::string Describe() const override {
     return keys_.empty() ? "SortDistinct" : "SortDistinctOn";
   }

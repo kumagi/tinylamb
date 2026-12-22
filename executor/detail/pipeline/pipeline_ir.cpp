@@ -623,9 +623,9 @@ struct BatchFrame {
     auto* project = dynamic_cast<ProjectOp*>(ops[slot + 1].get());
     if (!filter || !project) return 0;
     scratch->Reset();
-    ASSIGN_OR_RETURN(bool, committed,
-                     TryRunFusedStageOnTile(ctx, *project, *filter, *batch,
-                                            *arena, scratch));
+    ASSIGN_OR_RETURN(
+        bool, committed,
+        project->TryRunFusedStage(ctx, *batch, *filter, *arena, scratch));
     if (!committed) return 0;
     std::swap(*batch, *scratch);
     scratch->Reset();
@@ -3643,7 +3643,7 @@ Status CloneTileToPinned(const TileView& src, TileView* out,
   if (allocated_bytes != nullptr) {
     *allocated_bytes = 0;
   }
-  const size_t est = src.EstimateBytes();
+  const size_t est = EstimateTileMemoryBytes(src);
   const size_t init_slab =
       std::clamp<size_t>(est, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
   TileArena owned(grant, billing, init_slab);
@@ -4220,6 +4220,7 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
     // Queue residency is charged once via `grant_cache_` below.
     TileArena pull_arena(nullptr, TileArenaBilling::kExternallyAccounted, 1024);
     TileView pulled;
+    size_t frozen_cap = 0;
     StatusOr<bool> got = false;
     if (up == nullptr) {
       got = false;
@@ -4230,6 +4231,7 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
       if (open_st.ok()) {
         got = up->NextTile(ctx, pull_arena, &pulled, kDefaultVectorSize);
         if (got.HasValue() && got.Value() && !pulled.Empty()) {
+          frozen_cap = pull_arena.CapacityBytes();
           StatusOr<BufferPin> pin_or = pull_arena.FreezeToPin();
           if (!pin_or.HasValue()) {
             pulled.Reset();
@@ -4266,7 +4268,7 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
       return false;
     }
     ++upstream_pulls_;
-    const size_t bytes = EstimateTileMemoryBytes(pulled);
+    const size_t bytes = std::max(EstimateTileMemoryBytes(pulled), frozen_cap);
     const uint64_t chunk_seq = next_seq_;
     while (OtherSharedCountLocked(reader_id) > 0) {
       const bool fits_cap =

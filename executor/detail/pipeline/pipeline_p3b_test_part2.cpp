@@ -9138,18 +9138,18 @@ TEST(PipelineP3bTest, NextBatchReusesScratchAndSupportsDeferredExplain) {
       schema));
   stage.operators.push_back(std::make_shared<LimitOp>(100, 0, true));
   graph.stages.push_back(std::move(stage));
-  PipelineExecutor exec(nullptr, std::move(graph));
+  PipelineRunner exec(nullptr, std::move(graph));
 
-  DataChunk out(schema, 32);
+  TileView out;
   size_t total = 0;
   size_t batches = 0;
-  const int64_t* first_ptr = nullptr;
-  const int64_t* second_ptr = nullptr;
+  const void* first_ptr = nullptr;
+  const void* second_ptr = nullptr;
   bool pointer_reused = false;
-  while (const size_t n = exec.NextBatch(&out, 32)) {
+  while (const size_t n = exec.NextTile(&out, 32)) {
     total += n;
     ++batches;
-    const int64_t* cur = out.ColumnAt(0).IntegerData().data();
+    const void* cur = out.Col(0).data;
     if (batches == 1) {
       first_ptr = cur;
     } else if (batches == 2) {
@@ -9694,22 +9694,27 @@ TEST(PipelineP3bTest, FilterFilterLimitLazySelectionChainingProducesExactRows) {
   ASSERT_EQ(f1->Open(&ctx), Status::kSuccess);
   ASSERT_EQ(f2->Open(&ctx), Status::kSuccess);
   ASSERT_EQ(lim->Open(&ctx), Status::kSuccess);
-  DataChunk chained = in;
+  TileArena chain_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView chained;
+  ASSERT_EQ(TileViewFromDataChunk(in, chain_arena, &chained), Status::kSuccess);
   bool exhausted = false;
   bool h1 = false;
   bool h2 = false;
   bool h3 = false;
-  ASSERT_EQ(f1->ProcessInPlaceSelection(&ctx, &chained, &exhausted, &h1),
+  ASSERT_EQ(f1->ProcessTileInPlaceSelection(&ctx, chain_arena, &chained,
+                                            &exhausted, &h1),
             Status::kSuccess);
   ASSERT_TRUE(h1);
   ASSERT_TRUE(chained.HasSelection());
   EXPECT_EQ(chained.Size(), 100U + 300U);
-  ASSERT_EQ(f2->ProcessInPlaceSelection(&ctx, &chained, &exhausted, &h2),
+  ASSERT_EQ(f2->ProcessTileInPlaceSelection(&ctx, chain_arena, &chained,
+                                            &exhausted, &h2),
             Status::kSuccess);
   ASSERT_TRUE(h2);
   ASSERT_TRUE(chained.HasSelection());
   EXPECT_EQ(chained.Size(), 100U);
-  ASSERT_EQ(lim->ProcessInPlaceSelection(&ctx, &chained, &exhausted, &h3),
+  ASSERT_EQ(lim->ProcessTileInPlaceSelection(&ctx, chain_arena, &chained,
+                                             &exhausted, &h3),
             Status::kSuccess);
   ASSERT_TRUE(h3);
   ASSERT_TRUE(chained.HasSelection());

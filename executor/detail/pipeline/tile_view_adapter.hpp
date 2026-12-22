@@ -66,11 +66,11 @@ struct ExecutorChunkScratch {
     TileArena& arena, TileView* output,
     ExecutorChunkScratch* scratch = nullptr);
 
-// Temporary fused FilterOp+ProjectOp bridge (removed in C5 when ProjectOp
-// exposes TileView-native TryRunFusedStageTile).
-[[nodiscard]] StatusOr<bool> TryRunFusedStageOnTile(
-    PipelineContext* ctx, ProjectOp& project, FilterOp& filter,
-    const TileView& input, TileArena& arena, TileView* output);
+// Temporary ColumnVector -> TileColumnView adapter for Bound::Evaluate and
+// Bytecode::Evaluate outputs (until Phase 3 3-J retires BytecodeProgram).
+// Appends any backing BufferPins (e.g. kDict8 string tables) to `pins`.
+[[nodiscard]] StatusOr<TileColumnView> TileColumnFromColumnVector(
+    ColumnVector&& cv, TileArena& arena, std::vector<BufferPin>* pins);
 
 // DML staging boundary adapter for callers that inspect or transform staged
 // batches as DataChunks (e.g. query/sql_engine_statements.cpp).
