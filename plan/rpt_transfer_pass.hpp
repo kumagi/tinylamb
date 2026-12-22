@@ -24,7 +24,8 @@ struct RptTransferEdge {
   uint64_t dst_leaf{};
   std::vector<slot_t> dst_key_slots;
   std::vector<ValueType> key_types;
-  // Nonzero when piggybacking on a hash join's build sink (Forward only).
+  // Nonzero when piggybacking on a hash join's build sink (forward or
+  // backward).
   uint64_t producer_join{};
   bool producer_builds_left{false};
   size_t src_est_rows{0};
