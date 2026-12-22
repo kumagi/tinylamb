@@ -80,42 +80,6 @@ struct RelHyperGraph {
     }
     return g;
   }
-
-  [[nodiscard]] bool EdgeApplicable(const RelHyperEdge& e,
-                                    const plan_ir::RelBitSet& s1,
-                                    const plan_ir::RelBitSet& s2) const {
-    if (e.left.Empty() || e.right.Empty()) {
-      return false;
-    }
-    const bool forward = e.left.IsSubsetOf(s1) && e.right.IsSubsetOf(s2) &&
-                         e.left.Disjoint(s2) && e.right.Disjoint(s1);
-    const bool backward = detail::IsCommutativeJoin(e.kind) &&
-                          e.left.IsSubsetOf(s2) && e.right.IsSubsetOf(s1) &&
-                          e.left.Disjoint(s1) && e.right.Disjoint(s2);
-    if (!forward && !backward) {
-      return false;
-    }
-    return ConflictRulesSatisfied(s1.Union(s2), e.rules);
-  }
-
-  // Computes the neighborhood N(S, X) of subset S excluding forbidden set X.
-  [[nodiscard]] plan_ir::RelBitSet Neighborhood(
-      const plan_ir::RelBitSet& s, const plan_ir::RelBitSet& x) const {
-    plan_ir::RelBitSet n;
-    const plan_ir::RelBitSet forbid = s.Union(x);
-    for (const RelHyperEdge& e : edges) {
-      if (e.left.Empty() || e.right.Empty()) {
-        continue;
-      }
-      if (e.left.IsSubsetOf(s) && e.right.Disjoint(forbid)) {
-        n.Set(*e.right.MinBit());
-      }
-      if (e.right.IsSubsetOf(s) && e.left.Disjoint(forbid)) {
-        n.Set(*e.left.MinBit());
-      }
-    }
-    return n;
-  }
 };
 
 struct RelDpJoinNode {

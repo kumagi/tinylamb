@@ -62,40 +62,34 @@ TEST(ColumnIdTest, RelBitSetInlineFastPathAndShrink) {
   EXPECT_EQ(u.PopCount(), 4U);
 }
 
-TEST(ColumnIdTest, RelBitSetClearBelowAndMultiWordIteration) {
+TEST(ColumnIdTest, RelBitSetMultiWordIterationAndDifference) {
   RelBitSet bs;
   for (size_t b : {0U, 1U, 63U, 64U, 65U, 127U, 192U}) {
     bs.Set(b);
   }
-
-  bs.ClearBelow(0);
   EXPECT_EQ(bs.PopCount(), 7U);
-
-  bs.ClearBelow(64);
-  EXPECT_FALSE(bs.Test(0));
-  EXPECT_FALSE(bs.Test(63));
-  EXPECT_EQ(bs.MinBit(), 64U);
+  EXPECT_EQ(bs.MinBit(), 0U);
   EXPECT_EQ(bs.MaxBit(), 192U);
 
+  RelBitSet low;
+  for (size_t b : {0U, 1U, 63U}) {
+    low.Set(b);
+  }
+  const RelBitSet hi = bs.Difference(low);
+  EXPECT_FALSE(hi.Test(0));
+  EXPECT_FALSE(hi.Test(63));
+  EXPECT_EQ(hi.MinBit(), 64U);
+  EXPECT_EQ(hi.MaxBit(), 192U);
+
   std::vector<size_t> seen;
-  bs.ForEachBit([&](size_t b) { seen.push_back(b); });
+  hi.ForEachBit([&](size_t b) { seen.push_back(b); });
   EXPECT_EQ(seen, (std::vector<size_t>{64, 65, 127, 192}));
 
-  bs.ClearBelow(66);
-  EXPECT_EQ(bs.MinBit(), 127U);
-
-  bs.ClearBelow(1000);
-  EXPECT_TRUE(bs.Empty());
-  EXPECT_TRUE(bs.IsInline());
-  EXPECT_EQ(bs.MinBit(), std::nullopt);
-  EXPECT_EQ(bs.MaxBit(), std::nullopt);
-
-  // Inline ClearBelow at boundary 64 avoids shift UB.
-  RelBitSet inl = RelBitSet::Single(63);
-  inl.ClearBelow(63);
-  EXPECT_EQ(inl.MinBit(), 63U);
-  inl.ClearBelow(64);
-  EXPECT_TRUE(inl.Empty());
+  const RelBitSet cleared = hi.Difference(hi);
+  EXPECT_TRUE(cleared.Empty());
+  EXPECT_TRUE(cleared.IsInline());
+  EXPECT_EQ(cleared.MinBit(), std::nullopt);
+  EXPECT_EQ(cleared.MaxBit(), std::nullopt);
 }
 
 TEST(ColumnIdTest, ColumnRegistryHandlesSelfJoinsDottedAliasesAndSynthetics) {

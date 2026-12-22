@@ -268,29 +268,6 @@ class RelBitSet {
     }
   }
 
-  // Clears all bits strictly below `bit`, leaving bits >= `bit` intact
-  // (used for DPhyp B_v exclusion masks without shifting by >= 64).
-  RelBitSet& ClearBelow(size_t bit) noexcept {
-    if (bit == 0) {
-      return *this;
-    }
-    if (extra_.empty()) {
-      inline_ = bit >= 64 ? 0 : (inline_ & (~uint64_t{0} << bit));
-      return *this;
-    }
-    const size_t full = bit / 64U;
-    const size_t rem = bit % 64U;
-    const size_t clear_words = std::min(full, extra_.size());
-    for (size_t i = 0; i < clear_words; ++i) {
-      extra_[i] = 0;
-    }
-    if (full < extra_.size() && rem != 0) {
-      extra_[full] &= (~uint64_t{0} << rem);
-    }
-    ShrinkIfInline();
-    return *this;
-  }
-
   // Releases heap storage when all set bits fit in the inline 64-bit word.
   void ShrinkIfInline() noexcept {
     if (extra_.empty()) {
