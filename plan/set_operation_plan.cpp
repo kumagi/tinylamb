@@ -90,6 +90,128 @@ size_t SaturatingSum(const std::vector<Plan>& children, Fn&& fn) {
   return rows;
 }
 
+size_t ClampToSize(double v) noexcept {
+  if (!(v > 0.0)) {
+    return 0;
+  }
+  if (!std::isfinite(v) || v >= 1e18) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return static_cast<size_t>(std::llround(v));
+}
+
+// Mirrors table_statistics.cpp's 3*SE HLL overlap guard: exact when both
+// sketches remain sparse after union; for dense sketches, returns nullopt when
+// non-containment is within 3*SE noise and floors near-zero intersections at
+// 0.5*SE so sampling noise cannot collapse an estimate to 0.
+std::optional<double> EstimateHllIntersection(const stats::HllSketch& a,
+                                              const stats::HllSketch& b) {
+  if (a.Empty() || b.Empty()) {
+    return 0.0;
+  }
+  const size_t a_sz = a.Estimate();
+  const size_t b_sz = b.Estimate();
+  const size_t u_sz = stats::HllSketch::EstimateUnion(a, b);
+  const bool sparse_exact = !a.IsDense() && !b.IsDense() &&
+                            (a_sz + b_sz <= stats::HllSketch::kSparseLimit);
+  const auto da = static_cast<double>(a_sz);
+  const auto db = static_cast<double>(b_sz);
+  const auto du = static_cast<double>(u_sz);
+  const double min_ab = std::min(da, db);
+  const double raw_inter = da + db - du;
+  if (sparse_exact) {
+    return std::clamp(raw_inter, 0.0, min_ab);
+  }
+  const double se = stats::HllSketch::kRelativeStandardError * du;
+  if (min_ab > 3.0 * se && (min_ab - raw_inter) > 3.0 * se) {
+    return raw_inter > 3.0 * se
+               ? std::clamp(raw_inter, 0.0, min_ab)
+               : std::clamp(std::max(raw_inter, 0.5 * se), 0.0, min_ab);
+  }
+  return std::nullopt;
+}
+
+// Estimates |A \ B| = |A u B| - |B| with the symmetric 3*SE guard: exact when
+// sparse, returns nullopt when overlap is within 3*SE noise (keeping |A|), and
+// floors near-zero dense differences at 0.5*SE.
+std::optional<double> EstimateHllDifference(const stats::HllSketch& a,
+                                            const stats::HllSketch& b) {
+  if (a.Empty()) {
+    return 0.0;
+  }
+  if (b.Empty()) {
+    return static_cast<double>(a.Estimate());
+  }
+  const size_t a_sz = a.Estimate();
+  const size_t b_sz = b.Estimate();
+  const size_t u_sz = stats::HllSketch::EstimateUnion(a, b);
+  const bool sparse_exact = !a.IsDense() && !b.IsDense() &&
+                            (a_sz + b_sz <= stats::HllSketch::kSparseLimit);
+  const auto da = static_cast<double>(a_sz);
+  const auto db = static_cast<double>(b_sz);
+  const auto du = static_cast<double>(u_sz);
+  const double raw_diff = du - db;
+  if (sparse_exact) {
+    return std::clamp(raw_diff, 0.0, da);
+  }
+  const double se = stats::HllSketch::kRelativeStandardError * du;
+  if (da > 3.0 * se && (da - raw_diff) > 3.0 * se) {
+    return raw_diff > 3.0 * se
+               ? std::clamp(raw_diff, 0.0, da)
+               : std::clamp(std::max(raw_diff, 0.5 * se), 0.0, da);
+  }
+  return std::nullopt;
+}
+
+bool ColumnHllCompatible(
+    std::span<const SetOperationPlan::BranchCardInput> branches, size_t col) {
+  bool have_ref = false;
+  ValueType ref_vt = ValueType::kNull;
+  uint8_t ref_coll = 0;
+  bool ref_unsigned = false;
+  for (const auto& b : branches) {
+    const Column& bc = b.schema->GetColumn(col);
+    const ColumnStats& cs = b.stats->Column(col);
+    if (!cs.IsMeasured()) {
+      return false;
+    }
+    if (cs.NonNullCount() == 0) {
+      continue;
+    }
+    if (cs.Type() == ValueType::kNull || cs.Type() == ValueType::kArray ||
+        cs.Type() == ValueType::kStruct || cs.Hll() == nullptr) {
+      return false;
+    }
+    const bool is_u = cs.Type() == ValueType::kInt64 && bc.IsUnsigned();
+    if (!have_ref) {
+      ref_vt = cs.Type();
+      ref_coll = cs.CollationId();
+      ref_unsigned = is_u;
+      have_ref = true;
+    } else if (cs.Type() != ref_vt || cs.CollationId() != ref_coll ||
+               is_u != ref_unsigned) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t BranchDistinctRows(const SetOperationPlan::BranchCardInput& b) {
+  if (b.rows == 0) {
+    return 0;
+  }
+  if (b.stats == nullptr || b.schema == nullptr || !b.stats->IsMeasured() ||
+      b.stats->Rows() == 0 || b.schema->ColumnCount() == 0) {
+    return b.rows;
+  }
+  std::vector<size_t> offs(b.schema->ColumnCount());
+  for (size_t i = 0; i < offs.size(); ++i) {
+    offs[i] = i;
+  }
+  return std::clamp<size_t>(ClampToSize(b.stats->EstimateDistinctRows(offs)), 1,
+                            b.rows);
+}
+
 }  // namespace
 
 Schema SetOperationPlan::GenerateSchema() const {
@@ -134,8 +256,204 @@ Schema SetOperationPlan::GenerateSchema() const {
   return {first.Name(), std::move(columns)};
 }
 
+size_t SetOperationPlan::EstimateOutputRows(
+    SetOperationKind operation, std::span<const BranchCardInput> branches) {
+  if (branches.empty()) {
+    return 0;
+  }
+  if (operation == SetOperationKind::kUnionAll) {
+    size_t total = 0;
+    for (const auto& b : branches) {
+      total = plan_detail::SatAdd(total, b.rows);
+    }
+    return total;
+  }
+  const size_t ncols = branches.front().schema != nullptr
+                           ? branches.front().schema->ColumnCount()
+                           : 0;
+  const bool all_have_stats =
+      ncols > 0 && std::ranges::all_of(branches, [&](const auto& b) {
+        return b.stats != nullptr && b.schema != nullptr &&
+               b.stats->IsMeasured() && b.schema->ColumnCount() == ncols &&
+               b.stats->Columns() >= ncols;
+      });
+
+  if (operation == SetOperationKind::kUnion) {
+    size_t sum_rows = 0;
+    size_t sum_distinct = 0;
+    for (const auto& b : branches) {
+      sum_rows = plan_detail::SatAdd(sum_rows, b.rows);
+      sum_distinct = plan_detail::SatAdd(sum_distinct, BranchDistinctRows(b));
+    }
+    if (all_have_stats && ncols == 1 && ColumnHllCompatible(branches, 0)) {
+      stats::HllSketch merged;
+      bool has_hll = false;
+      bool any_null = false;
+      size_t sum_ndv = 0;
+      size_t max_ndv = 0;
+      for (const auto& b : branches) {
+        const ColumnStats& cs = b.stats->Column(0);
+        any_null = any_null || cs.NullCount() > 0;
+        sum_ndv = plan_detail::SatAdd(sum_ndv, cs.Distinct());
+        max_ndv = std::max(max_ndv, cs.Distinct());
+        if (cs.NonNullCount() > 0 && cs.Hll() != nullptr) {
+          merged.Merge(*cs.Hll());
+          has_hll = true;
+        }
+      }
+      const size_t u_ndv =
+          has_hll ? std::min(sum_ndv, std::max(max_ndv, merged.Estimate())) : 0;
+      return std::min(sum_rows, plan_detail::SatAdd(u_ndv, any_null ? 1 : 0));
+    }
+    return std::min(sum_rows, sum_distinct);
+  }
+
+  if (operation == SetOperationKind::kIntersect ||
+      operation == SetOperationKind::kIntersectAll) {
+    const bool is_distinct = operation == SetOperationKind::kIntersect;
+    size_t min_rows = branches.front().rows;
+    size_t min_distinct = BranchDistinctRows(branches.front());
+    for (size_t i = 1; i < branches.size(); ++i) {
+      min_rows = std::min(min_rows, branches[i].rows);
+      min_distinct = std::min(min_distinct, BranchDistinctRows(branches[i]));
+    }
+    if (min_rows == 0) {
+      return 0;
+    }
+    const size_t base = is_distinct ? min_distinct : min_rows;
+    if (all_have_stats && branches.size() == 2) {
+      if (ncols == 1 && ColumnHllCompatible(branches, 0)) {
+        const ColumnStats& c0 = branches[0].stats->Column(0);
+        const ColumnStats& c1 = branches[1].stats->Column(0);
+        const size_t null_part =
+            is_distinct ? ((c0.NullCount() > 0 && c1.NullCount() > 0) ? 1 : 0)
+                        : std::min(c0.NullCount(), c1.NullCount());
+        if (c0.NonNullCount() == 0 || c1.NonNullCount() == 0) {
+          return std::min(base, null_part);
+        }
+        const auto min_ndv =
+            static_cast<double>(std::min(c0.Distinct(), c1.Distinct()));
+        const auto inter_opt = EstimateHllIntersection(*c0.Hll(), *c1.Hll());
+        const double inter_ndv =
+            inter_opt ? std::min(min_ndv, *inter_opt) : min_ndv;
+        if (is_distinct) {
+          return std::min(
+              base, plan_detail::SatAdd(ClampToSize(inter_ndv), null_part));
+        }
+        const double m0 =
+            static_cast<double>(c0.NonNullCount()) /
+            static_cast<double>(std::max<size_t>(1, c0.Distinct()));
+        const double m1 =
+            static_cast<double>(c1.NonNullCount()) /
+            static_cast<double>(std::max<size_t>(1, c1.Distinct()));
+        const size_t nn_part = ClampToSize(inter_ndv * std::min(m0, m1));
+        return std::min(min_rows, plan_detail::SatAdd(nn_part, null_part));
+      }
+      if (ncols >= 2) {
+        double min_frac = 1.0;
+        for (size_t i = 0; i < ncols; ++i) {
+          if (!ColumnHllCompatible(branches, i)) {
+            continue;
+          }
+          const ColumnStats& c0 = branches[0].stats->Column(i);
+          const ColumnStats& c1 = branches[1].stats->Column(i);
+          const double shared_null =
+              (c0.NullCount() > 0 && c1.NullCount() > 0) ? 1.0 : 0.0;
+          if (c0.NonNullCount() == 0 || c1.NonNullCount() == 0) {
+            if (shared_null == 0.0) {
+              return 0;
+            }
+            continue;
+          }
+          const auto inter_opt = EstimateHllIntersection(*c0.Hll(), *c1.Hll());
+          if (!inter_opt.has_value()) {
+            continue;
+          }
+          const auto min_ndv =
+              static_cast<double>(std::min(c0.Distinct(), c1.Distinct()));
+          const double inter_ndv = std::min(min_ndv, *inter_opt);
+          const double denom = std::max(1.0, min_ndv + shared_null);
+          min_frac = std::min(min_frac, (inter_ndv + shared_null) / denom);
+        }
+        return std::min(base,
+                        ClampToSize(static_cast<double>(base) * min_frac));
+      }
+    }
+    return base;
+  }
+
+  // EXCEPT / EXCEPT ALL
+  const size_t first_rows = branches.front().rows;
+  if (first_rows == 0) {
+    return 0;
+  }
+  const bool is_distinct = operation == SetOperationKind::kExcept;
+  const size_t base =
+      is_distinct ? BranchDistinctRows(branches.front()) : first_rows;
+  if (all_have_stats && branches.size() >= 2 && ncols == 1 &&
+      ColumnHllCompatible(branches, 0)) {
+    const ColumnStats& c0 = branches.front().stats->Column(0);
+    size_t rhs_null = 0;
+    size_t rhs_nn = 0;
+    stats::HllSketch rhs_hll;
+    bool has_rhs = false;
+    for (size_t bi = 1; bi < branches.size(); ++bi) {
+      const ColumnStats& cs = branches[bi].stats->Column(0);
+      rhs_null = plan_detail::SatAdd(rhs_null, cs.NullCount());
+      rhs_nn = plan_detail::SatAdd(rhs_nn, cs.NonNullCount());
+      if (cs.NonNullCount() > 0 && cs.Hll() != nullptr) {
+        rhs_hll.Merge(*cs.Hll());
+        has_rhs = true;
+      }
+    }
+    const size_t null_part =
+        is_distinct
+            ? ((c0.NullCount() > 0 && rhs_null == 0) ? 1 : 0)
+            : (c0.NullCount() > rhs_null ? c0.NullCount() - rhs_null : 0);
+    if (c0.NonNullCount() == 0) {
+      return std::min(base, null_part);
+    }
+    if (!has_rhs) {
+      return std::min(base, plan_detail::SatAdd(
+                                is_distinct ? c0.Distinct() : c0.NonNullCount(),
+                                null_part));
+    }
+    const auto diff_opt = EstimateHllDifference(*c0.Hll(), rhs_hll);
+    if (is_distinct) {
+      const auto d0 = static_cast<double>(c0.Distinct());
+      const double diff_ndv = diff_opt ? std::min(d0, *diff_opt) : d0;
+      return std::min(base,
+                      plan_detail::SatAdd(ClampToSize(diff_ndv), null_part));
+    }
+    if (diff_opt.has_value()) {
+      const double d0 = static_cast<double>(std::max<size_t>(1, c0.Distinct()));
+      const double rhs_d =
+          static_cast<double>(std::max<size_t>(1, rhs_hll.Estimate()));
+      const double removed_keys = std::max(0.0, d0 - std::min(d0, *diff_opt));
+      const double m0 = static_cast<double>(c0.NonNullCount()) / d0;
+      const double mr = static_cast<double>(rhs_nn) / rhs_d;
+      const double rem_nn =
+          std::max(0.0, static_cast<double>(c0.NonNullCount()) -
+                            (removed_keys * std::min(m0, mr)));
+      return std::min(base,
+                      plan_detail::SatAdd(ClampToSize(rem_nn), null_part));
+    }
+  }
+  return base;
+}
+
 TableStatistics SetOperationPlan::GenerateStats() const {
-  const size_t out_rows = EmitRowCount();
+  std::vector<BranchCardInput> inputs;
+  inputs.reserve(children_.size());
+  for (const Plan& c : children_) {
+    if (c != nullptr) {
+      inputs.push_back(
+          BranchCardInput{c->EmitRowCount(), &c->GetStats(), &c->GetSchema()});
+    } else {
+      inputs.push_back(BranchCardInput{0, nullptr, nullptr});
+    }
+  }
+  const size_t out_rows = EstimateOutputRows(operation_, inputs);
   const size_t ncols = schema_.ColumnCount();
   if (children_.empty() || ncols == 0) {
     return TableStatistics(schema_).ScaleCardinality(out_rows);
@@ -291,11 +609,11 @@ TableStatistics SetOperationPlan::GenerateStats() const {
         const stats::HllSketch* h0 = children_[0]->GetStats().Column(i).Hll();
         const stats::HllSketch* h1 = children_[1]->GetStats().Column(i).Hll();
         if (h0 != nullptr && h1 != nullptr) {
-          const size_t u = stats::HllSketch::EstimateUnion(*h0, *h1);
-          const size_t sum_ab =
-              plan_detail::SatAdd(h0->Estimate(), h1->Estimate());
-          const size_t inter = sum_ab > u ? sum_ab - u : 0;
-          ndv = std::min({nn_cnt, min_ndv, inter});
+          if (const auto inter = EstimateHllIntersection(*h0, *h1)) {
+            ndv = std::min({nn_cnt, min_ndv, ClampToSize(*inter)});
+          } else {
+            ndv = std::min(nn_cnt, min_ndv);
+          }
         } else {
           ndv = std::min(nn_cnt, min_ndv);
         }
@@ -327,10 +645,11 @@ TableStatistics SetOperationPlan::GenerateStats() const {
           }
         }
         if (has_rhs) {
-          const size_t u = stats::HllSketch::EstimateUnion(*h0, rhs_hll);
-          const size_t b = rhs_hll.Estimate();
-          const size_t diff = u > b ? u - b : 0;
-          ndv = std::min({nn_cnt, first_cs.Distinct(), diff});
+          if (const auto diff = EstimateHllDifference(*h0, rhs_hll)) {
+            ndv = std::min({nn_cnt, first_cs.Distinct(), ClampToSize(*diff)});
+          } else {
+            ndv = std::min(nn_cnt, first_cs.Distinct());
+          }
         } else {
           ndv = std::min(nn_cnt, first_cs.Distinct());
         }
@@ -353,12 +672,14 @@ TableStatistics SetOperationPlan::GenerateStats() const {
       lo_vec.push_back(ValueFrequency{.value = *union_lo, .count = 0});
       hi_vec.push_back(ValueFrequency{.value = *union_hi, .count = 0});
     }
-    const bool exact_unit = is_distinct && single_col && nn_cnt == ndv;
-    const double linf = exact_unit ? (nn_cnt > 0 ? 1.0 : 0.0) : 0.0;
-    const double l2 = exact_unit ? std::sqrt(static_cast<double>(nn_cnt)) : 0.0;
+    const bool unit_est = is_distinct && single_col && nn_cnt == ndv;
+    const double linf = unit_est ? (nn_cnt > 0 ? 1.0 : 0.0) : 0.0;
+    const double l2 = unit_est ? std::sqrt(static_cast<double>(nn_cnt)) : 0.0;
+    // nn_cnt is an estimated cardinality, so sqrt(nn_cnt) is an estimate rather
+    // than a proven exact L2 upper bound (Linf=1 is tracked separately in v9).
     cols.push_back(ColumnStats::FromRawParts(
         vt, nn_cnt, null_cnt, ndv, {}, std::move(lo_vec), std::move(hi_vec), {},
-        0.0, l2, linf, avg_width, ref_coll, /*norms_exact_upper=*/exact_unit,
+        0.0, l2, linf, avg_width, ref_coll, /*norms_exact_upper=*/false,
         /*is_measured=*/true, /*is_non_decreasing=*/false,
         /*base_domain_ndv=*/0, std::move(out_hll), any_trunc));
   }
@@ -375,24 +696,7 @@ size_t SetOperationPlan::AccessRowCount() const {
                        [](const PlanBase& c) { return c.AccessRowCount(); });
 }
 
-size_t SetOperationPlan::EmitRowCount() const {
-  if (children_.empty()) {
-    return 0;
-  }
-  if (operation_ == SetOperationKind::kUnionAll ||
-      operation_ == SetOperationKind::kUnion) {
-    return SaturatingSum(children_,
-                         [](const PlanBase& c) { return c.EmitRowCount(); });
-  }
-  size_t rows = children_.front()->EmitRowCount();
-  if (operation_ == SetOperationKind::kIntersect ||
-      operation_ == SetOperationKind::kIntersectAll) {
-    for (const Plan& child : children_) {
-      rows = std::min(rows, child->EmitRowCount());
-    }
-  }
-  return rows;
-}
+size_t SetOperationPlan::EmitRowCount() const { return stats_.Rows(); }
 
 bool SetOperationPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                                    const std::vector<bool>& ascending) const {

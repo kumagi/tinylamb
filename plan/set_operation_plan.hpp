@@ -3,6 +3,7 @@
 #define TINYLAMB_PLAN_SET_OPERATION_PLAN_HPP
 
 #include <algorithm>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,13 @@ class SetOperationPlan final : public PlanBase {
   [[nodiscard]] const Schema& GetSchema() const override { return schema_; }
   [[nodiscard]] size_t AccessRowCount() const override;
   [[nodiscard]] size_t EmitRowCount() const override;
+  struct BranchCardInput {
+    size_t rows{0};
+    const TableStatistics* stats{nullptr};
+    const Schema* schema{nullptr};
+  };
+  [[nodiscard]] static size_t EstimateOutputRows(
+      SetOperationKind operation, std::span<const BranchCardInput> branches);
   [[nodiscard]] Collation OrderCollation() const override;
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
     return key_index < order_keys_.size() ? order_keys_[key_index].collation

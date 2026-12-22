@@ -3056,4 +3056,72 @@ TEST(PlanExtraTest, WindowPlanDerivesStatsAndHonorsRankingLimit) {
   EXPECT_TRUE(win_misc.GetStats().Column(6).IsMeasured());
 }
 
+TEST(PlanExtraTest, SetOperationPlanUsesHllWithThreeSeGuardInEmitRowCount) {
+  const auto mix = [](uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+  };
+  const Schema sa("a", {Column("k", ValueType::kInt64)});
+  const Schema sb("b", {Column("k", ValueType::kInt64)});
+  Table ta(sa, 1), tb(sb, 2);
+  const auto mk_plan = [&](Table& t, const Schema& sc, size_t rows, size_t ndv,
+                           std::shared_ptr<const stats::HllSketch> hll) {
+    TableStatistics st(sc);
+    st.Assign(rows,
+              {ColumnStats::FromRawParts(
+                  ValueType::kInt64, rows, 0, ndv, {}, {}, {}, {}, 0.0, 0.0,
+                  0.0, 8.0, 0, false, true, false, ndv, std::move(hll))},
+              0, true);
+    return std::make_shared<FullScanPlan>(t, st);
+  };
+
+  // Sparse-exact disjoint (1..50 vs 51..100) and overlapping (1..100
+  // vs 51..150).
+  auto s1 = std::make_shared<stats::HllSketch>();
+  auto s2 = std::make_shared<stats::HllSketch>();
+  auto s3 = std::make_shared<stats::HllSketch>();
+  for (uint64_t i = 1; i <= 50; ++i) {
+    s1->AddHash(mix(i));
+    s2->AddHash(mix(50 + i));
+  }
+  for (uint64_t i = 26; i <= 75; ++i) {
+    s3->AddHash(mix(i));
+  }
+  const Plan ps1 = mk_plan(ta, sa, 50, 50, s1);
+  const Plan ps2 = mk_plan(tb, sb, 50, 50, s2);
+  const Plan ps3 = mk_plan(tb, sb, 50, 50, s3);
+
+  const SetOperationPlan u_ov({ps1, ps3}, SetOperationKind::kUnion);
+  const SetOperationPlan i_ov({ps1, ps3}, SetOperationKind::kIntersect);
+  const SetOperationPlan i_disj({ps1, ps2}, SetOperationKind::kIntersect);
+  const SetOperationPlan e_ov({ps1, ps3}, SetOperationKind::kExcept);
+  EXPECT_EQ(u_ov.EmitRowCount(), 75U);
+  EXPECT_FALSE(u_ov.GetStats().Column(0).NormsExactUpper());
+  EXPECT_EQ(i_ov.EmitRowCount(), 25U);
+  EXPECT_EQ(i_disj.EmitRowCount(), 0U);
+  EXPECT_EQ(e_ov.EmitRowCount(), 25U);
+
+  // Dense disjoint (10k vs 10k): INTERSECT floors at ~0.5*SE (never 0, well
+  // below 10k); EXCEPT stays near 10k (no spurious noise drop).
+  auto d1 = std::make_shared<stats::HllSketch>();
+  auto d2 = std::make_shared<stats::HllSketch>();
+  for (uint64_t i = 1; i <= 10000; ++i) {
+    d1->AddHash(mix(100000 + i));
+    d2->AddHash(mix(200000 + i));
+  }
+  const Plan pd1 = mk_plan(ta, sa, 10000, 10000, d1);
+  const Plan pd2 = mk_plan(tb, sb, 10000, 10000, d2);
+  const SetOperationPlan di_disj({pd1, pd2}, SetOperationKind::kIntersect);
+  const SetOperationPlan de_disj({pd1, pd2}, SetOperationKind::kExcept);
+  EXPECT_GT(di_disj.EmitRowCount(), 0U);
+  EXPECT_LT(di_disj.EmitRowCount(), 1000U);
+  EXPECT_EQ(de_disj.EmitRowCount(), 10000U);
+
+  // Small (50) vs huge dense (10k): min_ab <= 3*SE, so guard preserves 50.
+  const SetOperationPlan di_skew({ps1, pd1}, SetOperationKind::kIntersect);
+  EXPECT_EQ(di_skew.EmitRowCount(), 50U);
+}
+
 }  // namespace tinylamb
