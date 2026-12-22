@@ -1327,31 +1327,39 @@ TEST(DataChunkTest, CompiledChainMatchesSeparateOperatorsOnWideInput) {
     std::vector<std::shared_ptr<PipelineOperator>> chain{
         std::make_shared<FilterOp>(pred, wide_schema),
         std::make_shared<ProjectOp>(proj_exprs, wide_schema)};
-    DataChunk mid;
-    DataChunk unfused_out;
-    DataChunk fused_out;
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView in_tile;
+    ASSERT_EQ(TileViewFromDataChunk(input, arena, &in_tile), Status::kSuccess);
+    TileView mid;
+    TileView unfused_out;
+    TileView fused_out;
     bool exhausted = false;
 
     constexpr int kIters = 20;
     const auto t0 = std::chrono::steady_clock::now();
     for (int it = 0; it < kIters; ++it) {
-      ASSERT_EQ(filter_op.Process(nullptr, input, &mid, &exhausted),
+      arena.Reset();
+      ASSERT_EQ(TileViewFromDataChunk(input, arena, &in_tile),
                 Status::kSuccess);
-      ASSERT_EQ(project_op.Process(nullptr, mid, &unfused_out, &exhausted),
-                Status::kSuccess);
+      ASSERT_EQ(
+          filter_op.ProcessTile(nullptr, in_tile, arena, &mid, &exhausted),
+          Status::kSuccess);
+      ASSERT_EQ(
+          project_op.ProcessTile(nullptr, mid, arena, &unfused_out, &exhausted),
+          Status::kSuccess);
     }
     const auto t1 = std::chrono::steady_clock::now();
     for (int it = 0; it < kIters; ++it) {
-      fused_out = input;
-      ASSERT_EQ(
-          ApplyOperatorChain(nullptr, chain, &fused_out, &mid, &exhausted),
-          Status::kSuccess);
+      fused_out = in_tile;
+      ASSERT_EQ(ApplyOperatorChainTile(nullptr, chain, arena, &fused_out, &mid,
+                                       &exhausted),
+                Status::kSuccess);
     }
     const auto t2 = std::chrono::steady_clock::now();
 
     ASSERT_EQ(fused_out.Size(), unfused_out.Size()) << "sel_pct=" << sel_pct;
     if (!fused_out.Empty()) ASSERT_EQ(fused_out.ColumnCount(), 2U);
-    for (size_t r = 0; r < fused_out.Size(); ++r) {
+    for (uint32_t r = 0; r < fused_out.Size(); ++r) {
       EXPECT_EQ(fused_out.RowAt(r), unfused_out.RowAt(r));
     }
     const double unfused_us =
@@ -2448,8 +2456,11 @@ TEST(DataChunkTest, JsonValuePromotesToHeterogeneousAndRejectsBindStageInputs) {
     cols.push_back(std::move(col));
     DataChunk chunk;
     chunk.AdoptColumns(std::move(cols), rows);
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    ASSERT_EQ(TileViewFromDataChunk(chunk, arena, &tile), Status::kSuccess);
     std::vector<LambScalar::Input> views;
-    EXPECT_FALSE(BindStageInputs(chunk, *item, views));
+    EXPECT_FALSE(BindStageInputs(tile, *item, views));
   }
 
   ColumnVector ci_col(ValueType::kVarChar, 2);
@@ -2499,55 +2510,74 @@ TEST(DataChunkTest, BindStageInputsPackedDecimalDirectAndAllNull) {
   ASSERT_EQ(chunk.ColumnAt(3).GetDecimalLayout(), DecimalLayout::kNone);
   ASSERT_EQ(chunk.ColumnAt(3).NestedData().size(), 3U);
 
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSERT_EQ(TileViewFromDataChunk(chunk, arena, &tile), Status::kSuccess);
+
   // Without a DecimalInput sink, packed kDec64/kDec128 columns are rejected so
   // callers running a default all-kNone kernel cannot misread packed buffers.
   std::vector<LambScalar::Input> no_dec_views;
-  EXPECT_FALSE(BindStageInputs(chunk, *add_aa, no_dec_views));
+  EXPECT_FALSE(BindStageInputs(tile, *add_aa, no_dec_views));
   EXPECT_TRUE(no_dec_views.empty());
-  EXPECT_FALSE(BindStageInputs(chunk, *add_bc, no_dec_views));
+  EXPECT_FALSE(BindStageInputs(tile, *add_bc, no_dec_views));
   EXPECT_TRUE(no_dec_views.empty());
-  // Uncommitted all-NULL and boxed kNone columns stay valid without decimals.
-  ASSERT_TRUE(BindStageInputs(chunk, *add_cd, no_dec_views));
+  // All-NULL and boxed kNone columns stay valid without decimals.
+  ASSERT_TRUE(tile.Col(2).IsAllNull());
+  ASSERT_TRUE(BindStageInputs(tile, *add_cd, no_dec_views));
   ASSERT_EQ(no_dec_views.size(), 2U);
-  EXPECT_EQ(no_dec_views[0].values, nullptr);
+  EXPECT_EQ(no_dec_views[0].values, tile.Col(2).data);
   EXPECT_NE(no_dec_views[0].nulls, nullptr);
-  EXPECT_EQ(no_dec_views[1].values, chunk.ColumnAt(3).NestedData().data());
+  EXPECT_EQ(no_dec_views[1].values, tile.Col(3).data);
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnView, null_col,
+        TileColumnView::MakeConstNull(
+            ValueType::kNumeric, PhysType{.kind = PhysTypeKind::kBoxedValue}, 3,
+            arena));
+    TileView const_null_tile;
+    const_null_tile.SetColumns(
+        3, {tile.Col(0), tile.Col(1), null_col, tile.Col(3)});
+    std::vector<LambScalar::Input> cn_views;
+    ASSERT_TRUE(BindStageInputs(const_null_tile, *add_cd, cn_views));
+    EXPECT_EQ(cn_views[0].values, nullptr);
+    EXPECT_NE(cn_views[0].nulls, nullptr);
+  }
 
   // With a DecimalInput sink, packed columns bind directly without boxing.
   std::vector<LambScalar::Input> views;
   std::vector<LambScalar::DecimalInput> decimals;
-  ASSERT_TRUE(BindStageInputs(chunk, *add_aa, views, &decimals));
+  ASSERT_TRUE(BindStageInputs(tile, *add_aa, views, &decimals));
   const size_t first_views = views.size();
   ASSERT_GE(first_views, 1U);
   ASSERT_EQ(decimals.size(), first_views);
   for (size_t i = 0; i < first_views; ++i) {
-    EXPECT_EQ(views[i].values, chunk.ColumnAt(0).IntegerData().data());
+    EXPECT_EQ(views[i].values, tile.Col(0).data);
     EXPECT_EQ(decimals[i],
               (LambScalar::DecimalInput{DecimalLayout::kDec64, 2}));
   }
 
   const size_t bc_base = views.size();
-  ASSERT_TRUE(BindStageInputs(chunk, *add_bc, views, &decimals));
+  ASSERT_TRUE(BindStageInputs(tile, *add_bc, views, &decimals));
   ASSERT_EQ(views.size(), bc_base + 2U);
   ASSERT_EQ(decimals.size(), bc_base + 2U);
-  EXPECT_EQ(views[bc_base].values, chunk.ColumnAt(1).Decimal128Data().data());
+  EXPECT_EQ(views[bc_base].values, tile.Col(1).data);
   EXPECT_EQ(decimals[bc_base],
             (LambScalar::DecimalInput{DecimalLayout::kDec128, 4}));
-  EXPECT_EQ(views[bc_base + 1].values, nullptr);
+  EXPECT_EQ(views[bc_base + 1].values, tile.Col(2).data);
   EXPECT_NE(views[bc_base + 1].nulls, nullptr);
   EXPECT_EQ(decimals[bc_base + 1], LambScalar::DecimalInput{});
 
   const size_t cd_base = views.size();
-  ASSERT_TRUE(BindStageInputs(chunk, *add_cd, views, &decimals));
+  ASSERT_TRUE(BindStageInputs(tile, *add_cd, views, &decimals));
   ASSERT_EQ(views.size(), cd_base + 2U);
-  EXPECT_EQ(views[cd_base].values, nullptr);
-  EXPECT_EQ(views[cd_base + 1].values, chunk.ColumnAt(3).NestedData().data());
+  EXPECT_EQ(views[cd_base].values, tile.Col(2).data);
+  EXPECT_EQ(views[cd_base + 1].values, tile.Col(3).data);
   EXPECT_EQ(decimals[cd_base], LambScalar::DecimalInput{});
   EXPECT_EQ(decimals[cd_base + 1], LambScalar::DecimalInput{});
 
   // Rollback leaves prior entries intact when a later call fails.
   const size_t saved = views.size();
-  EXPECT_FALSE(BindStageInputs(chunk, *add_aa, views, nullptr));
+  EXPECT_FALSE(BindStageInputs(tile, *add_aa, views, nullptr));
   EXPECT_EQ(views.size(), saved);
 
   // Packed and uncommitted all-NULL columns never materialize NestedData().
@@ -2565,11 +2595,14 @@ TEST(DataChunkTest, BindStageInputsPackedDecimalDirectAndAllNull) {
   DataChunk empty_chunk(hinted_schema, 0);
   ASSERT_EQ(empty_chunk.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
   ASSERT_EQ(empty_chunk.ColumnAt(0).DecimalScale(), 3U);
+  TileView empty_tile;
+  ASSERT_EQ(TileViewFromDataChunk(empty_chunk, arena, &empty_tile),
+            Status::kSuccess);
   std::vector<LambScalar::Input> empty_views;
   std::vector<LambScalar::DecimalInput> empty_decimals;
-  EXPECT_FALSE(BindStageInputs(empty_chunk, *add_aa, empty_views));
+  EXPECT_FALSE(BindStageInputs(empty_tile, *add_aa, empty_views));
   ASSERT_TRUE(
-      BindStageInputs(empty_chunk, *add_aa, empty_views, &empty_decimals));
+      BindStageInputs(empty_tile, *add_aa, empty_views, &empty_decimals));
   ASSERT_EQ(empty_decimals.size(), first_views);
   EXPECT_EQ(empty_decimals[0],
             (LambScalar::DecimalInput{DecimalLayout::kDec64, 3}));
@@ -2584,9 +2617,12 @@ TEST(DataChunkTest, BindStageInputsPackedDecimalDirectAndAllNull) {
   ASSERT_TRUE(add_xx.has_value());
   DataChunk int_chunk(int_schema, 2);
   int_chunk.Append(Row({Value(int64_t{7})}));
+  TileView int_tile;
+  ASSERT_EQ(TileViewFromDataChunk(int_chunk, arena, &int_tile),
+            Status::kSuccess);
   std::vector<LambScalar::Input> int_views;
   std::vector<LambScalar::DecimalInput> int_decimals;
-  ASSERT_TRUE(BindStageInputs(int_chunk, *add_xx, int_views, &int_decimals));
+  ASSERT_TRUE(BindStageInputs(int_tile, *add_xx, int_views, &int_decimals));
   ASSERT_EQ(int_decimals.size(), int_views.size());
   EXPECT_FALSE(HasPackedDecimal(int_decimals));
   EXPECT_EQ(int_decimals[0], LambScalar::DecimalInput{});

@@ -767,7 +767,10 @@ std::vector<Row> RunStatAggregation(
     for (const Row& r : rows) {
       chunk.Append(r);
     }
-    EXPECT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    EXPECT_EQ(TileViewFromDataChunk(chunk, arena, &tile), Status::kSuccess);
+    EXPECT_EQ(sink.ConsumeTile(&pctx, 0, tile), Status::kSuccess);
   }
   EXPECT_EQ(sink.Combine(&pctx), Status::kSuccess);
   auto src_or = sink.Finalize(&pctx);
@@ -775,14 +778,18 @@ std::vector<Row> RunStatAggregation(
   std::vector<Row> results;
   if (src_or.HasValue()) {
     EXPECT_EQ(src_or.Value()->Open(&pctx), Status::kSuccess);
-    DataChunk out;
+    TileArena out_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView out;
     while (true) {
-      auto got = src_or.Value()->NextBatch(&pctx, &out, kDefaultVectorSize);
+      out.Reset();
+      out_arena.Reset();
+      auto got =
+          src_or.Value()->NextTile(&pctx, out_arena, &out, kDefaultVectorSize);
       EXPECT_EQ(got.GetStatus(), Status::kSuccess);
       if (!got.HasValue() || !got.Value() || out.Empty()) {
         break;
       }
-      for (size_t i = 0; i < out.Size(); ++i) {
+      for (uint32_t i = 0; i < out.Size(); ++i) {
         results.push_back(out.RowAt(i));
       }
     }

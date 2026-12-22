@@ -529,10 +529,12 @@ TEST_F(RelationalRegressionTest,
   std::vector<std::shared_ptr<PipelineOperator>> chain{
       std::make_shared<FilterOp>(pred, schema),
       std::make_shared<ProjectOp>(exprs, schema)};
-  DataChunk output = std::move(input), scratch;
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView output, scratch;
+  ASSERT_SUCCESS(TileViewFromDataChunk(input, arena, &output));
   bool exhausted = false;
-  ASSERT_SUCCESS(
-      ApplyOperatorChain(nullptr, chain, &output, &scratch, &exhausted));
+  ASSERT_SUCCESS(ApplyOperatorChainTile(nullptr, chain, arena, &output,
+                                        &scratch, &exhausted));
 
   ASSERT_EQ(output.Size(), 1U);
   EXPECT_EQ(output.RowAt(0), Row({Value(int64_t{2})}));

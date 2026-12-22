@@ -87,14 +87,17 @@ std::shared_ptr<PipelineSink> LowerGroupAggSink(TransactionContext* ctx,
 std::unordered_map<int64_t, int64_t> DrainGroupCounts(
     PipelineContext* pctx, const std::shared_ptr<PipelineSource>& source) {
   std::unordered_map<int64_t, int64_t> counts;
-  DataChunk out;
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView out;
   while (true) {
-    auto has_or = source->NextBatch(pctx, &out);
+    out.Reset();
+    arena.Reset();
+    auto has_or = source->NextTile(pctx, arena, &out);
     EXPECT_TRUE(has_or.HasValue()) << has_or.GetStatus();
     if (!has_or.HasValue() || !has_or.Value()) {
       break;
     }
-    for (size_t i = 0; i < out.Size(); ++i) {
+    for (uint32_t i = 0; i < out.Size(); ++i) {
       const Row row = out.RowAt(i);
       counts[row[0].AsInt64()] = row[1].AsInt64();
     }
@@ -123,11 +126,16 @@ TEST(GroupedPipelineLoweringTest, OnSpillRequestedForwardsWorkerIdOnly) {
     chunk1.Append(Row({Value(10 + i)}));
   }
 
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile0, tile1;
+  ASSERT_EQ(TileViewFromDataChunk(chunk0, arena, &tile0), Status::kSuccess);
+  ASSERT_EQ(TileViewFromDataChunk(chunk1, arena, &tile1), Status::kSuccess);
+
   ASSERT_EQ(sink->Init(&pctx, 2), Status::kSuccess);
-  ASSERT_EQ(sink->Consume(&pctx, 0, chunk0), Status::kSuccess);
+  ASSERT_EQ(sink->ConsumeTile(&pctx, 0, tile0), Status::kSuccess);
   const size_t used_w0 = pctx.grant.UsedBytes();
   ASSERT_GT(used_w0, 0U);
-  ASSERT_EQ(sink->Consume(&pctx, 1, chunk1), Status::kSuccess);
+  ASSERT_EQ(sink->ConsumeTile(&pctx, 1, tile1), Status::kSuccess);
   ASSERT_EQ(pctx.grant.UsedBytes(), 2U * used_w0);
   ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
   ASSERT_EQ(sink->OnSpillRequested(&pctx, 0), Status::kSuccess);
@@ -183,8 +191,15 @@ TEST(GroupedPipelineLoweringTest,
     for (int64_t k = 0; k < kKeys; ++k) {
       chunk.Append(Row({Value(k)}));
     }
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    const Status conv = TileViewFromDataChunk(chunk, arena, &tile);
+    if (!conv.ok()) {
+      statuses[worker_id] = conv;
+      return;
+    }
     for (int r = 0; r < kRounds; ++r) {
-      Status st = sink->Consume(&pctx, worker_id, chunk);
+      Status st = sink->ConsumeTile(&pctx, worker_id, tile);
       if (!st.ok()) {
         statuses[worker_id] = st;
         return;

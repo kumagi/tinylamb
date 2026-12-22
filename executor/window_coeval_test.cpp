@@ -894,26 +894,32 @@ StatusOr<std::vector<Row>> RunOocWindowSink(
                      /*spill_capable_plan=*/true, budget_bytes);
   RETURN_IF_FAIL(sink.Init(&ctx, 1));
   constexpr size_t kChunkSize = 512;
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
   for (size_t off = 0; off < rows.size(); off += kChunkSize) {
     const size_t cnt = std::min(kChunkSize, rows.size() - off);
     DataChunk chunk(input_schema, cnt);
     for (size_t i = 0; i < cnt; ++i) {
       chunk.Append(rows[off + i]);
     }
-    RETURN_IF_FAIL(sink.Consume(&ctx, 0, chunk));
+    arena.Reset();
+    TileView tile;
+    RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+    RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, tile));
   }
   RETURN_IF_FAIL(sink.Combine(&ctx));
   ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
   RETURN_IF_FAIL(src->Open(&ctx));
   std::vector<Row> out;
   out.reserve(rows.size());
-  DataChunk batch;
+  TileView batch;
   while (true) {
-    ASSIGN_OR_RETURN(bool, got, src->NextBatch(&ctx, &batch, 512));
+    batch.Reset();
+    arena.Reset();
+    ASSIGN_OR_RETURN(bool, got, src->NextTile(&ctx, arena, &batch, 512));
     if (!got) {
       break;
     }
-    for (size_t r = 0; r < batch.Size(); ++r) {
+    for (uint32_t r = 0; r < batch.Size(); ++r) {
       out.push_back(batch.RowAt(r));
     }
   }

@@ -25,6 +25,7 @@
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/lamb_scalar.hpp"
+#include "expression/tile_view.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -51,6 +52,10 @@ using tinylamb::LambProjectionStage;
 using tinylamb::LambScalar;
 using tinylamb::Row;
 using tinylamb::Schema;
+using tinylamb::TileArena;
+using tinylamb::TileArenaBilling;
+using tinylamb::TileView;
+using tinylamb::TileViewFromDataChunk;
 using tinylamb::Value;
 using tinylamb::ValueType;
 
@@ -148,6 +153,10 @@ int main(int argc, char** argv) try {
   chunk.ColumnAt(2).AppendIntBatch(ValueType::kInt64, false, c.data(), nullptr,
                                    rows);
   chunk.CommitBatchAppend(rows);
+  TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  if (!TileViewFromDataChunk(chunk, tile_arena, &tile).ok())
+    throw std::runtime_error("Failed to convert benchmark chunk to TileView");
 
   // Filter predicate: (a >= 250 AND b < 200) OR c = 42
   auto predicate = [](int64_t lower) -> Expression {
@@ -181,7 +190,7 @@ int main(int argc, char** argv) try {
         std::span<const LambScalar* const>{}, &item->program);
     if (!kernel) throw std::runtime_error("Failed to compile filter stage");
     std::vector<LambScalar::Input> inputs;
-    if (!BindStageInputs(chunk, *item, inputs))
+    if (!BindStageInputs(tile, *item, inputs))
       throw std::runtime_error("Failed to bind filter inputs");
     return std::pair{
         LambProjectionStage::Bound{std::move(*item), std::move(literals),
