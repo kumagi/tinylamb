@@ -5321,8 +5321,25 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(vol_rows.size(), 1U);
   EXPECT_EQ(vol_rows[0], Row({Value(int64_t{3})}));
 
-  // 4. 63-leaf guard forces materialization when inlining a 4-table CTE 16
-  // times (64 leaves > 63), even though every ref has a selective PK filter.
+  // 4. No hardcoded 63-leaf cap: a 16-table CTE referenced 4 times (64 leaves
+  // > 63) with selective PK filters (4 * 0.15 < 1.0) inlines by cost instead
+  // of being forced to materialize, and a 4-table CTE referenced 16 times
+  // still produces the exact result.
+  std::string wide_sql = "WITH c AS (SELECT t1.k AS k, t1.v AS v FROM cm_t t1";
+  for (int i = 2; i <= 16; ++i) {
+    wide_sql += " JOIN cm_t t" + std::to_string(i) + " ON t1.k = t" +
+                std::to_string(i) + ".k";
+  }
+  wide_sql +=
+      ") SELECT c1.k FROM c c1 JOIN c c2 ON c1.k = c2.k "
+      "JOIN c c3 ON c1.k = c3.k JOIN c c4 ON c1.k = c4.k "
+      "WHERE c1.k = 1 AND c2.k = 1 AND c3.k = 1 AND c4.k = 1";
+  const std::string wide_plan = explain_of(wide_sql);
+  const std::vector<Row> wide_rows = RunSql(engine_.get(), &ctx, wide_sql);
+  EXPECT_EQ(wide_plan.find("SharedCteScan"), std::string::npos) << wide_plan;
+  ASSERT_EQ(wide_rows.size(), 1U);
+  EXPECT_EQ(wide_rows[0], Row({Value(int64_t{1})}));
+
   std::string guard_sql =
       "WITH c AS ("
       "  SELECT a.k AS k, a.v AS v FROM cm_t a "
@@ -5338,9 +5355,7 @@ TEST_F(SqlEngineExtraTest,
   for (int i = 2; i <= 16; ++i) {
     guard_sql += " AND c" + std::to_string(i) + ".k = 1";
   }
-  const std::string guard_plan = explain_of(guard_sql);
   const std::vector<Row> guard_rows = RunSql(engine_.get(), &ctx, guard_sql);
-  EXPECT_NE(guard_plan.find("SharedCteScan"), std::string::npos) << guard_plan;
   ASSERT_EQ(guard_rows.size(), 1U);
   EXPECT_EQ(guard_rows[0], Row({Value(int64_t{1})}));
 

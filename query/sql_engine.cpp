@@ -8671,7 +8671,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }();
   // Cost-based per-CTE inlining vs shared materialization before set-operation
   // lowering using real table statistics, row widths, volatility/fallibility,
-  // per-reference filter selectivity, and the Wave E <= 63 leaf guard.
+  // and per-reference filter selectivity.
   if (!sel.WithQueries().empty() && sel.WithQueries().size() <= 8 &&
       !has_table_sample && !for_update && database_ != nullptr) {
     unordered_set<string> cte_names;
@@ -8871,43 +8871,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         });
       }
       return fallible;
-    };
-
-    auto count_stmt_leaves = [&](const auto& self,
-                                 const SelStmt& st) -> size_t {
-      size_t leaves = 0;
-      for (const SelSrc& s : st.Sources()) {
-        leaves += s.query ? self(self, *s.query) : 1;
-      }
-      for_each_stmt_expr(st, [&](const Expr& e) {
-        sr::VisitExpressionQueryNodes(e, [&](const SelStmt* q) {
-          if (q) {
-            leaves += self(self, *q);
-          }
-        });
-      });
-      if (const auto& tree = st.GetSetOperationTree(); tree && tree->grouped) {
-        if (tree->first) {
-          leaves += self(self, *tree->first);
-        }
-        for (const auto& br : tree->branches) {
-          if (br) {
-            leaves += self(self, *br);
-          }
-        }
-      } else {
-        for (const auto& br : st.UnionAll()) {
-          if (br) {
-            leaves += self(self, *br);
-          }
-        }
-      }
-      for (const auto& [_, wb] : st.WithQueries()) {
-        if (wb) {
-          leaves += self(self, *wb);
-        }
-      }
-      return leaves;
     };
 
     struct CteStatsEst {
@@ -9648,15 +9611,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     };
 
     // Decide per-CTE in reverse topological order (consumers before
-    // dependencies) so upstream CTEs see exact post-inline ref counts, leaf
-    // counts, and outer filter selectivities.
+    // dependencies) so upstream CTEs see exact post-inline ref counts and
+    // outer filter selectivities.
     SelStmt cand = sel;
     unordered_map<string, shared_ptr<SelStmt>> remaining_with;
     for (const string& name : cte_order) {
       remaining_with.emplace(name,
                              make_shared<SelStmt>(*sel.WithQueries().at(name)));
     }
-    constexpr int64_t kMaxInlinedMemoLeaves = 63;
     bool any_inlined = false;
     for (auto it = cte_order.rbegin(); it != cte_order.rend(); ++it) {
       const string& name = *it;
@@ -9725,49 +9687,20 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         continue;
       }
 
-      // Enforce the Wave E <= 63 Memo leaf guard before inlining (signed math
-      // avoids underflow when cte_leaves == 0).
-      const int64_t current_sel_leaves = static_cast<int64_t>(
-          count_stmt_leaves(count_stmt_leaves, cand_no_with));
-      const int64_t cte_leaves =
-          static_cast<int64_t>(count_stmt_leaves(count_stmt_leaves, *cte_ptr));
-      const int64_t sel_refs =
-          static_cast<int64_t>(rg::count_if(sites, [&](const RefSite& s) {
-            return rg::none_of(remaining_with, [&](const auto& kv) {
-              return kv.first != name && kv.second.get() == s.consumer;
-            });
-          }));
-      const int64_t projected_sel_leaves =
-          current_sel_leaves + sel_refs * (cte_leaves - 1);
-      if (projected_sel_leaves > kMaxInlinedMemoLeaves) {
-        continue;
-      }
-
       // Tentatively inline `name` into `cand` and remaining sibling CTEs, then
-      // verify exact leaf limits and zero remaining references.
+      // verify zero remaining references.
       SelStmt next_cand = cand_no_with;
       inline_one_cte(inline_one_cte, &next_cand, name, cte_ptr);
       unordered_map<string, shared_ptr<SelStmt>> next_remaining =
           remaining_with;
       next_remaining.erase(name);
-      bool leaf_ok =
-          static_cast<int64_t>(count_stmt_leaves(
-              count_stmt_leaves, next_cand)) <= kMaxInlinedMemoLeaves;
       for (auto& [rn, rbody] : next_remaining) {
-        if (!leaf_ok || !rbody) {
-          break;
+        if (!rbody) {
+          continue;
         }
         auto rcopy = make_shared<SelStmt>(*rbody);
         inline_one_cte(inline_one_cte, rcopy.get(), name, cte_ptr);
-        if (static_cast<int64_t>(count_stmt_leaves(count_stmt_leaves, *rcopy)) >
-            kMaxInlinedMemoLeaves) {
-          leaf_ok = false;
-          break;
-        }
         rbody = std::move(rcopy);
-      }
-      if (!leaf_ok) {
-        continue;
       }
       unordered_map<string, size_t> left_refs;
       sr::CountCteReferencesInStatement(next_cand, {name}, &left_refs);
