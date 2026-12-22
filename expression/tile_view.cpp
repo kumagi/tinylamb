@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cstddef>
@@ -610,13 +611,15 @@ StatusOr<TileColumnView> ConvertColumnFromChunk(
     out.encoding = TileEncoding::kDict;
     out.collation = coll;
     out.repr = ArenaRepr(opts.alias_set, true);
+    static std::atomic<uint64_t> next_tile_dict_id{1};
     out.meta.dict = TileDictMeta{
         .values = dict_slices,
         .dict_size = static_cast<uint32_t>(entries.size()),
         .code_bytes = 1,
         .ordered = false,
-        .dict_id =
-            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dict_pin.get())),
+        .dict_id = dict_pin != nullptr ? next_tile_dict_id.fetch_add(
+                                             1, std::memory_order_relaxed)
+                                       : 0,
         .gen = cv.Generation(),
     };
     return out;

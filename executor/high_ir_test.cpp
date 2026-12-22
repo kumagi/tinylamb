@@ -12143,8 +12143,11 @@ TEST(HighProgramTest, ProjectionKeepsRowsAndDictionaryUntilDenseConsumer) {
   EXPECT_EQ(batch.PhysicalSize(), 4U);
   EXPECT_EQ(batch.Size(), 2U);
   ASSERT_EQ(batch.Col(0).encoding, TileEncoding::kDict);
-  EXPECT_EQ(batch.Col(0).meta.dict.dict_id,
-            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dict.get())));
+  EXPECT_NE(batch.Col(0).meta.dict.dict_id, 0U);
+  TileView batch2;
+  ASSERT_SUCCESS(TileViewFromDataChunk(src_chunk, arena, &batch2));
+  EXPECT_NE(batch2.Col(1).meta.dict.dict_id, 0U);
+  EXPECT_NE(batch2.Col(1).meta.dict.dict_id, batch.Col(0).meta.dict.dict_id);
   EXPECT_EQ(batch.ValueAt(0, 0), Value("right"));
   EXPECT_EQ(batch.ValueAt(0, 1), Value("left"));
   ASSERT_SUCCESS(batch.CompactInto(arena, &scratch, /*copy_strings=*/false));
