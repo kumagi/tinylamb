@@ -261,7 +261,6 @@ std::string FormatProps(const PP& p) {
   }
   out += ", access_method=";
   AppendInteger(out, static_cast<int>(p.access_method));
-  out += p.distinct ? ", distinct=true" : ", distinct=false";
   if (!p.collation.empty()) {
     out.append(", collation=").append(p.collation);
   }
@@ -2698,7 +2697,6 @@ std::string PhysicalProperties::Key() const {
   AppendInteger(k, limit_hint);
   k += "|am:";
   AppendInteger(k, static_cast<int>(access_method));
-  k += distinct ? "|distinct:1" : "|distinct:0";
   if (bag != BagForm::kRows) {
     k += "|bag:";
     AppendInteger(k, static_cast<int>(bag));
@@ -3139,7 +3137,6 @@ void AttachPlanExplainInfo(PlanAlternative& alt, const PP& req,
   }
   alt.required_properties = req;
   PP prov = req;
-  prov.distinct = plan->EnforcesDistinct();
   const auto req_e = OrderingExprs(req.ordering);
   const std::vector<bool> asc = req.sort_ascending.empty()
                                     ? std::vector<bool>(req_e.size(), true)

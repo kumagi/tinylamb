@@ -812,7 +812,6 @@ struct RuleContext {
       scan_projections;
   const ImplementationRuleSet* implementation_rules{nullptr};
   size_t operator_memory_budget_bytes{0};
-  size_t query_memory_budget_bytes{0};
   size_t concurrent_blocking_ops{1};
   size_t effective_dop{0};  // 0 = auto via ParallelWorkerCount
   const DistributedStage* distribution{nullptr};
@@ -845,7 +844,6 @@ struct PhysicalProperties {
   bool ordering_required{false};
   size_t limit_hint{std::numeric_limits<size_t>::max()};
   AccessMethod access_method{AccessMethod::kAny};
-  bool distinct{false};
   Distribution distribution{Distribution::kAny};
   size_t distribution_key{};
   TransferMode transfer{TransferMode::kOff};

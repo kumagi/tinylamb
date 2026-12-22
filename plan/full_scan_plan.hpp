@@ -25,11 +25,6 @@ inline constexpr slot_t kNoClusteredColumn = std::numeric_limits<slot_t>::max();
 [[nodiscard]] slot_t ClusteredOrderColumn(const Table& table,
                                           const TableStatistics& stats);
 
-// True when any resolved table in `ctx` has a revocable clustered-order claim
-// (kept out of the compiled-plan cache).
-[[nodiscard]] bool AnyResolvedTableHasClusteredOrder(
-    const TransactionContext& ctx);
-
 class FullScanPlan : public PlanBase {
  public:
   struct SearchIndexChoice {

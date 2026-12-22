@@ -9,7 +9,6 @@
 #include <utility>
 
 #include "common/constants.hpp"
-#include "database/transaction_context.hpp"
 #include "expression/column_value.hpp"
 #include "index/index.hpp"
 #include "plan/output_statistics.hpp"
@@ -117,15 +116,6 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
                           base.stats_.IsMeasured(), /*row_sample=*/nullptr,
                           plan_detail::RemapFunctionalDeps(
                               base.stats_.FunctionalDeps(), out_to_src));
-}
-
-bool AnyResolvedTableHasClusteredOrder(const TransactionContext& ctx) {
-  return std::ranges::any_of(ctx.tables_, [&](const auto& e) {
-    const auto it = ctx.stats_.find(e.first);
-    return e.second != nullptr && it != ctx.stats_.end() &&
-           it->second != nullptr &&
-           ClusteredOrderColumn(*e.second, *it->second) != kNoClusteredColumn;
-  });
 }
 
 size_t FullScanPlan::AccessRowCount() const {

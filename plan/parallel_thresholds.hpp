@@ -7,10 +7,6 @@
 namespace tinylamb {
 
 inline constexpr size_t kParallelScanMinRows = 8192;
-inline constexpr size_t kParallelAggregationMinRows = 32768;
-inline constexpr size_t kParallelHashJoinMinRows = 8192;
-inline constexpr size_t kParallelMergeJoinMinRows = 8192;
-inline constexpr size_t kParallelIndexScanMinRows = 8192;
 
 }  // namespace tinylamb
 

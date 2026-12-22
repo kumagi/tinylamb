@@ -10,12 +10,13 @@ namespace tinylamb::cascades {
 namespace {
 
 TEST(OrderFsmTest, DirectionMatchesUsesDefaultNullsFirstAndNotNullRelaxation) {
-  const OrderKeySpec asc_nulls_last{
-      .column = "a", .ascending = true, .nulls_first = false};
-  const OrderKeySpec asc_default{.column = "a", .ascending = true};
-  const OrderKeySpec desc_nulls_first{
-      .column = "a", .ascending = false, .nulls_first = true};
-  const OrderKeySpec desc_default{.column = "a", .ascending = false};
+  constexpr plan_ir::ColumnId kA{1};
+  const ColumnOrderKeySpec asc_nulls_last{
+      .column = kA, .ascending = true, .nulls_first = false};
+  const ColumnOrderKeySpec asc_default{.column = kA, .ascending = true};
+  const ColumnOrderKeySpec desc_nulls_first{
+      .column = kA, .ascending = false, .nulls_first = true};
+  const ColumnOrderKeySpec desc_default{.column = kA, .ascending = false};
 
   EXPECT_FALSE(asc_nulls_last.DirectionMatches(asc_default));
   EXPECT_TRUE(asc_nulls_last.DirectionMatches(asc_default, /*not_null=*/true));
@@ -23,42 +24,45 @@ TEST(OrderFsmTest, DirectionMatchesUsesDefaultNullsFirstAndNotNullRelaxation) {
   EXPECT_TRUE(
       desc_nulls_first.DirectionMatches(desc_default, /*not_null=*/true));
 
-  const OrderKeySpec asc_nulls_first{
-      .column = "a", .ascending = true, .nulls_first = true};
+  const ColumnOrderKeySpec asc_nulls_first{
+      .column = kA, .ascending = true, .nulls_first = true};
   EXPECT_TRUE(asc_nulls_first.DirectionMatches(asc_default));
 
-  OrderingEquivalenceSet fsm;
+  ColumnOrderingEquivalenceSet fsm;
   EXPECT_FALSE(fsm.Satisfies({asc_nulls_last}, {asc_default}));
   EXPECT_TRUE(fsm.Satisfies({asc_nulls_last}, {asc_default},
-                            std::unordered_set<std::string>{"a"}));
+                            std::unordered_set<plan_ir::ColumnId>{kA}));
 
   // Binary order ("A" < "Z" < "a") must not satisfy und:ci order ("A" < "a" <
   // "Z").
-  const OrderKeySpec asc_ci{.column = "a",
-                            .ascending = true,
-                            .collation = Collation::kCaseInsensitive};
+  const ColumnOrderKeySpec asc_ci{.column = kA,
+                                  .ascending = true,
+                                  .collation = Collation::kCaseInsensitive};
   EXPECT_FALSE(asc_default.DirectionMatches(asc_ci));
   EXPECT_FALSE(asc_ci.DirectionMatches(asc_default));
 }
 
 TEST(OrderFsmTest, AddConstantCanonicalizesThroughFindBothOrders) {
-  OrderingEquivalenceSet fsm1;
-  fsm1.AddEquivalence("a", "b");
-  fsm1.AddConstant("b");
+  constexpr plan_ir::ColumnId kA{1};
+  constexpr plan_ir::ColumnId kB{2};
+  constexpr plan_ir::ColumnId kC{3};
+  ColumnOrderingEquivalenceSet fsm1;
+  fsm1.AddEquivalence(kA, kB);
+  fsm1.AddConstant(kB);
 
-  EXPECT_TRUE(fsm1.IsConstant("a"));
-  EXPECT_TRUE(fsm1.IsConstant("b"));
+  EXPECT_TRUE(fsm1.IsConstant(kA));
+  EXPECT_TRUE(fsm1.IsConstant(kB));
 
-  OrderingEquivalenceSet fsm2;
-  fsm2.AddConstant("b");
-  fsm2.AddEquivalence("a", "b");
+  ColumnOrderingEquivalenceSet fsm2;
+  fsm2.AddConstant(kB);
+  fsm2.AddEquivalence(kA, kB);
 
-  EXPECT_TRUE(fsm2.IsConstant("a"));
-  EXPECT_TRUE(fsm2.IsConstant("b"));
+  EXPECT_TRUE(fsm2.IsConstant(kA));
+  EXPECT_TRUE(fsm2.IsConstant(kB));
 
   // Transitive union after AddConstant on non-root.
-  fsm1.AddEquivalence("c", "b");
-  EXPECT_TRUE(fsm1.IsConstant("c"));
+  fsm1.AddEquivalence(kC, kB);
+  EXPECT_TRUE(fsm1.IsConstant(kC));
 }
 
 TEST(OrderFsmTest, CollationAwareDeterminationAndColumnIdKeying) {

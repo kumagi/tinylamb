@@ -22,32 +22,43 @@ Wave 10, resolving V4 layering debt).
   key + NOT NULL + measured `ColumnStats::IsNonDecreasing()` + an unchanged
   `Table::LayoutGeneration()` + no in-place rewrite in this process;
   `Correlation()` is I/O locality only), and
-  `AnyResolvedTableHasClusteredOrder(ctx)` lets the query engine keep such a
+  `PlanBase::DependsOnClusteredOrder()` lets the query engine keep such a
   statement out of the compiled-plan cache (the claim is revocable, so a plan
   that folded a LIMIT or an incremental sort on it must not outlive the
-  statement). `IsOrderedBy` answers ascending/first key/bare column only.
+  statement). `IsOrderedBy` answers ascending/first key/bare column only (and
+  requires any secondary clustered column to match `OrderCollation()`).
+  `FullScanPlan` also stores the optimizer's `SearchIndexChoice`
+  (`SetSearchIndexChoice` / `SearchIndex` / `SearchIndexDecided`, preserved by
+  the narrowing constructor) so lowering does not re-pick a different search
+  index.
   `PlanBase::OrderIsMeasured()` keeps that claim out of costing: an order
   measured from the layout still paid for a whole chain, so it neither wins
   the ordered-candidate preference nor the `ApplyLimitHint` early-stop
   discount (projection/selection/limit forward it).
 - `collation_property` contract: `SortKey`/`TopNKey` carry the collation
   their expression resolves to (`expression/collation.hpp`) and override
-  `PlanBase::OrderCollation()` (`MergeJoinPlan` propagates `OrderCollation()`
-  and `MergeJoinAlternative` assigns per-key `SortKey::collation`);
+  `PlanBase::OrderCollation()` / `OrderCollationAt()` (`FullScanPlan`,
+  `BandJoinPlan`, `MergeJoinPlan`, and `WindowPlan` override them;
+  `PlanBase::PinnedOrderSkip()` skips leading binary-equal pinned index keys so
+  `OrderCollationAt(i - skip)` aligns with `Index[Only]ScanPlan`'s unpinned
+  `provided_order_`, forwarded/translated through order-preserving wrappers;
+  `MergeJoinAlternative`, `ChildDeliversGroupKeyOrder`, `ImplSortDistinct`, and
+  `ImplLimit` compare per-key collations);
   `PhysicalProperties::collation` (empty = the engine default, i.e. binary)
   travels in `Key()` and EXPLAIN, and `SatisfiesOrderingCollation(plan,
   required)` decides whether a delivered order may serve a requirement — a
   case-insensitive order is *not* a binary order, so `ORDER BY x COLLATE
   'und:ci'` never folds into a scan/index order. The row-shaping wrappers
   (projection/selection/limit) forward the claim. Dead `PhysicalProperties`
-  fields (`distribution`, `partition_by`, `bloom_filter_keys`, `is_unique`,
+  fields (`distinct`, `partition_by`, `bloom_filter_keys`, `is_unique`,
   `join_multiplicity`) have been removed from both the struct and `Key()`.
   Test: `./build/collation_property_test`.
 - `sort_plan.{hpp,cpp}` — one logical ORDER BY, two memory shapes:
   `BufferedSortPlan` (in memory) and `ExternalMergeSortPlan` (sorted runs +
   merge), both deriving from `SortPlan`, which keeps the whole ordering
-  contract (`IsOrderedBy` / `OrderCollation` / `EnforcesLimit` / row counts /
-  parameter slots) and its historical "Sort" rendering, so existing
+  contract (`IsOrderedBy` / `OrderCollation` / row counts / parameter slots;
+  neither `SortPlan` nor `SortDistinctPlan` forwards `EnforcesLimit` from its
+  child) and its historical "Sort" rendering, so existing
   `dynamic_pointer_cast<SortPlan>` callers keep working. The only per-shape
   logical information is `SortMemoryPolicy{memory_budget_bytes,
   merge_window_rows}`; `SortRowCapacity(policy)` turns the budget into a row
@@ -123,9 +134,9 @@ Wave 10, resolving V4 layering debt).
 - `ir/column_id.hpp`, `normalize/pass_manager.hpp`, `join_order/{dphyp,ikkbz_lindp}.hpp`,
   `search/{order_fsm,cte_dag}.hpp` — modular optimizer building blocks:
   integer `ColumnId`/`TableOccId` and dynamic `RelBitSet`, deterministic
-  `PassManager<QueryData>`, bottom-up `DpHypSolver` + CD-C conflict rules +
+  `PassManager<QueryData>`, bottom-up `RelDpHypSolver` + CD-C conflict rules +
   Neumann–Radke `LinDP` (arbitrary $N > 63$), Neumann–Moerkotte
-  `OrderingEquivalenceSet`, and cost-based `DecideCteMaterialization`.
+  `ColumnOrderingEquivalenceSet`, and cost-based `DecideCteMaterialization`.
 - `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
   `PlanBase::NodeKind()` across all 33 `PlanKind`s, rejects `Interval` and
   case-insensitive keys, guards `Collation` compatibility, and uses

@@ -414,42 +414,6 @@ TEST_F(FullScanClusteredOrderTest, EmptyTableKeepsItsClaim) {
   ASSERT_SUCCESS(read.PreCommit());
 }
 
-TEST_F(FullScanClusteredOrderTest, ContextScopeReportsTheClaim) {
-  Analyze("Clustered");
-  {
-    // The optimizer resolves every relation through the context's table and
-    // statistics caches; the scope helper reads exactly those.
-    auto ctx = database_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          ctx.GetTable("Clustered"));
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
-                          ctx.GetStats("Clustered"));
-    EXPECT_TRUE(AnyResolvedTableHasClusteredOrder(ctx));
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, lowercase_stats,
-                          ctx.GetStats("clustered"));
-    EXPECT_EQ(stats, lowercase_stats);
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-  {
-    // A table resolved without statistics cannot have backed a claim.
-    auto ctx = database_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          ctx.GetTable("Clustered"));
-    EXPECT_FALSE(AnyResolvedTableHasClusteredOrder(ctx));
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-  Analyze("Shuffled");
-  {
-    auto ctx = database_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          ctx.GetTable("Shuffled"));
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
-                          ctx.GetStats("Shuffled"));
-    EXPECT_FALSE(AnyResolvedTableHasClusteredOrder(ctx));
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-}
-
 TEST_F(FullScanClusteredOrderTest,
        WideTableFilteredScanWithIntegerPeekStillNarrowsProjection) {
   std::vector<Column> cols;

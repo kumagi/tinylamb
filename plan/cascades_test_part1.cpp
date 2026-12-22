@@ -788,20 +788,17 @@ TEST(CascadesTest, AuditDefaultOrderDirectionIsAscendingInMemoKey) {
   EXPECT_NE(implicit.Key(), descending.Key());
 }
 
-TEST(CascadesTest, PhysicalPropertiesKeyIncludesDistinctAndNullPlacement) {
+TEST(CascadesTest, PhysicalPropertiesKeyIncludesNullPlacement) {
   PhysicalProperties base;
   base.ordering = {ColumnName("a", "k")};
   base.sort_ascending = {true};
   base.sort_nulls_first = {std::nullopt};
 
-  PhysicalProperties distinct = base;
-  distinct.distinct = true;
   PhysicalProperties explicit_last = base;
   explicit_last.sort_nulls_first = {std::optional<bool>(false)};
   PhysicalProperties missing = base;
   missing.sort_nulls_first.clear();
 
-  EXPECT_NE(base.Key(), distinct.Key());
   EXPECT_NE(base.Key(), explicit_last.Key());
   EXPECT_NE(base.Key(), missing.Key());
 }
@@ -2419,13 +2416,11 @@ TEST(CascadesTest, PhysicalPropertiesExtendedKeysIncludeCollationAndFlags) {
   props.ordering = {ColumnName("x")};
   props.sort_ascending = {true};
   props.collation = "en_US";
-  props.distinct = true;
   props.require_row_position = true;
   props.wait_for_write_intent = true;
 
   const std::string key = props.Key();
   EXPECT_NE(key.find("col:en_US"), std::string::npos);
-  EXPECT_NE(key.find("distinct:1"), std::string::npos);
   EXPECT_NE(key.find("rowpos:1"), std::string::npos);
   EXPECT_NE(key.find("wait:1"), std::string::npos);
 }

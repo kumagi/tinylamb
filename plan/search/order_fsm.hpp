@@ -250,10 +250,6 @@ class BasicOrderingEquivalenceSet {
   std::vector<Dep> fds_;
 };
 
-using OrderKeySpec = BasicOrderKeySpec<std::string>;
-using FunctionalDep = BasicFunctionalDep<std::string>;
-using OrderingEquivalenceSet = BasicOrderingEquivalenceSet<std::string>;
-
 using ColumnOrderKeySpec = BasicOrderKeySpec<plan_ir::ColumnId>;
 using ColumnFunctionalDep = BasicFunctionalDep<plan_ir::ColumnId>;
 using ColumnOrderingEquivalenceSet =

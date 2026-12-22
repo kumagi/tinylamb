@@ -1477,7 +1477,7 @@ TEST_F(PlanTest, ProductHybridHashJoinPreferredUnderTinyBudget) {
   const auto tbl2_or = (ctx.GetTable("Sc2"));
   ASSERT_EQ(tbl2_or.GetStatus(), Status::kSuccess);
   const std::shared_ptr<Table>& tbl2 = tbl2_or.Value();
-  // Non-zero row estimates so PreferHybridHashJoin sees a real build footprint.
+  // Non-zero row estimates so hash-join costing sees a real build footprint.
   TableStatistics left_ts((Schema()));
   TableStatistics right_ts((Schema()));
   left_ts = left_ts.ScaleToRows(10'000);

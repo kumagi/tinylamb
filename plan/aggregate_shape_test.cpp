@@ -52,7 +52,6 @@
 #include "plan/implementation_rules.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/normalize/rbo_passes.hpp"
-#include "plan/parallel_thresholds.hpp"
 #include "plan/plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
@@ -1261,7 +1260,8 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
 }
 
 TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnStrategySettings) {
-  constexpr size_t kManyRows = 4 * kParallelAggregationMinRows;
+  constexpr size_t kTestAggRows = 32768;
+  constexpr size_t kManyRows = 4 * kTestAggRows;
   class ManyRowLeafPlan final : public ValuesPlan {
    public:
     ManyRowLeafPlan()
@@ -1368,9 +1368,9 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
     ManyRowLeafPlan()
         : ValuesPlan(LeafSchema(), [] {
             std::vector<Row> rows;
-            rows.reserve(kParallelAggregationMinRows);
-            for (int64_t i = 0; std::cmp_less(i, kParallelAggregationMinRows);
-                 ++i) {
+            constexpr size_t kTestAggRows = 32768;
+            rows.reserve(kTestAggRows);
+            for (int64_t i = 0; std::cmp_less(i, kTestAggRows); ++i) {
               rows.emplace_back(Row({Value(i), Value("row"), Value(1.0)}));
             }
             return rows;
@@ -1382,12 +1382,8 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
     [[nodiscard]] const Schema& GetSchema() const override {
       return LeafSchema();
     }
-    [[nodiscard]] size_t AccessRowCount() const override {
-      return kParallelAggregationMinRows;
-    }
-    [[nodiscard]] size_t EmitRowCount() const override {
-      return kParallelAggregationMinRows;
-    }
+    [[nodiscard]] size_t AccessRowCount() const override { return 32768; }
+    [[nodiscard]] size_t EmitRowCount() const override { return 32768; }
     void Dump(std::ostream& out, int indent) const override {
       out << Indent(static_cast<size_t>(indent)) << "ManyRowLeaf\n";
     }
@@ -1405,10 +1401,8 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
     ASSERT_NE(executor, nullptr) << plan->ToString();
     Row row;
     ASSERT_TRUE(executor->Next(&row, nullptr)) << plan->ToString();
-    EXPECT_EQ(row[0], Value(static_cast<int64_t>(kParallelAggregationMinRows)))
-        << plan->ToString();
-    EXPECT_EQ(row[1], Value(static_cast<double>(kParallelAggregationMinRows)))
-        << plan->ToString();
+    EXPECT_EQ(row[0], Value(static_cast<int64_t>(32768))) << plan->ToString();
+    EXPECT_EQ(row[1], Value(static_cast<double>(32768))) << plan->ToString();
     EXPECT_FALSE(executor->Next(&row, nullptr)) << plan->ToString();
     EXPECT_EQ(executor->GetStatus(), Status::kSuccess) << plan->ToString();
   }

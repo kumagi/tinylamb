@@ -4223,7 +4223,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
              (!input_query.grouping_keys_.empty() ? 1U : 0U) +
              (!input_query.order_expressions_.empty() ? 1U : 0U) +
              (input_query.distinct_ ? 1U : 0U));
-  rctx.query_memory_budget_bytes = opts.query_memory_budget_bytes;
   rctx.concurrent_blocking_ops = blocking_ops;
   if (opts.operator_memory_budget_bytes > 0) {
     rctx.operator_memory_budget_bytes = opts.operator_memory_budget_bytes;

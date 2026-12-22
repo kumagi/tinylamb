@@ -3958,25 +3958,29 @@ TEST(CascadesTest, RelBitSetSupportsOver64RelationsAndSetOperations) {
 }
 
 TEST(CascadesTest, OrderingFsmProvesConstantsEquivalenceAndFunctionalDeps) {
-  OrderingEquivalenceSet fsm;
-  fsm.AddConstant("t.c");
-  fsm.AddEquivalence("a.id", "b.id");
-  fsm.AddFunctionalDep({.determinant = {"a.id"}, .dependent = {"a.name"}});
+  constexpr plan_ir::ColumnId kTc{1};
+  constexpr plan_ir::ColumnId kAId{2};
+  constexpr plan_ir::ColumnId kBId{3};
+  constexpr plan_ir::ColumnId kAName{4};
+  ColumnOrderingEquivalenceSet fsm;
+  fsm.AddConstant(kTc);
+  fsm.AddEquivalence(kAId, kBId);
+  fsm.AddFunctionalDep({.determinant = {kAId}, .dependent = {kAName}});
 
-  const std::vector<OrderKeySpec> prov = {
-      {.column = "b.id", .ascending = true, .nulls_first = true}};
-  const std::vector<OrderKeySpec> req = {
-      {.column = "t.c", .ascending = false},
-      {.column = "a.id", .ascending = true, .nulls_first = true},
-      {.column = "a.name", .ascending = false}};
+  const std::vector<ColumnOrderKeySpec> prov = {
+      {.column = kBId, .ascending = true, .nulls_first = true}};
+  const std::vector<ColumnOrderKeySpec> req = {
+      {.column = kTc, .ascending = false},
+      {.column = kAId, .ascending = true, .nulls_first = true},
+      {.column = kAName, .ascending = false}};
   EXPECT_TRUE(fsm.Satisfies(prov, req));
 
-  const std::vector<OrderKeySpec> bad_dir = {
-      {.column = "a.id", .ascending = false}};
+  const std::vector<ColumnOrderKeySpec> bad_dir = {
+      {.column = kAId, .ascending = false}};
   EXPECT_FALSE(fsm.Satisfies(prov, bad_dir));
 
-  const std::vector<OrderKeySpec> bad_coll = {
-      {.column = "a.id",
+  const std::vector<ColumnOrderKeySpec> bad_coll = {
+      {.column = kAId,
        .ascending = true,
        .collation = Collation::kCaseInsensitive}};
   EXPECT_FALSE(fsm.Satisfies(prov, bad_coll));
