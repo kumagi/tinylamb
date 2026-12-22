@@ -18685,5 +18685,108 @@ TEST(HighProgramTest, FilterPushdownKeepsOnlyResidualSuffixInFilterOp) {
   EXPECT_EQ(got, expected);
   ASSERT_SUCCESS(ro.Abort());
 }
+
+TEST(HighProgramTest, LoweringHonorsPlannerSearchIndexChoice) {
+  if (platform::EnvTruthy("TINYLAMB_DISABLE_SEARCH_INDEX") ||
+      platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
+    GTEST_SKIP();
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("si_choice_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc("si_t", {Column("id", ValueType::kInt64),
+                           Column("a", ValueType::kVarChar),
+                           Column("b", ValueType::kVarChar)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_,
+                     Row({Value(i), Value(std::string("alpha beta")),
+                          Value(std::string(i == 7 ? "quicksilver needle"
+                                                   : "ordinary filler"))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "si_t", IndexSchema("si_a", {1}, {}, IndexMode::kSearchBigram)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "si_t", IndexSchema("si_b", {2}, {}, IndexMode::kSearchBigram)));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "si_t"));
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("s.a"), BinaryOperation::kLike,
+                          ConstantValueExp(Value(std::string("%alpha%")))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          ColumnValueExp("s.b"), BinaryOperation::kLike,
+          ConstantValueExp(Value(std::string("%quicksilver%")))));
+
+  struct Result {
+    std::vector<int64_t> ids;
+    bool used_search_index{false};
+    size_t filter_in{0};
+  };
+  auto run = [&](bool decide,
+                 std::optional<FullScanPlan::SearchIndexChoice> choice) {
+    auto fs = std::make_shared<FullScanPlan>(tbl, TableStatistics(sc));
+    if (decide) fs->SetSearchIndexChoice(std::move(choice));
+    const Plan renamed = std::make_shared<RelationRenamePlan>(fs, "s", "si_t");
+    const Plan sel =
+        std::make_shared<SelectionPlan>(renamed, pred, renamed->GetStats());
+    PipelineLoweringOptions opts;
+    opts.requested_dop = 1;
+    auto g_or = PipelineLowering::Lower(sel, ro, opts);
+    EXPECT_SUCCESS(g_or.GetStatus());
+    PipelineGraph g = g_or.MoveValue();
+    std::shared_ptr<PipelineSource> src = g.stages[0].source;
+    std::shared_ptr<FilterOp> fop;
+    for (const auto& op : g.stages[0].operators) {
+      if (auto f = std::dynamic_pointer_cast<FilterOp>(op)) fop = std::move(f);
+    }
+    PipelineExecutor exec(&ro, std::move(g));
+    Result res;
+    DataChunk ch;
+    while (exec.NextBatch(&ch) > 0) {
+      for (size_t r = 0; r < ch.Size(); ++r) {
+        res.ids.push_back(ch.RowAt(r)[0].value.int_value);
+      }
+    }
+    EXPECT_SUCCESS(exec.GetStatus());
+    std::ostringstream se;
+    src->DumpExplain(se, 0);
+    res.used_search_index =
+        se.str().find("search_index_scans=1") != std::string::npos;
+    if (fop) {
+      if (const auto obs = fop->ObservedRows()) res.filter_in = obs->input;
+    }
+    return res;
+  };
+
+  const auto pick_b = run(
+      true, FullScanPlan::SearchIndexChoice{1, "si_b", "quicksilver", false});
+  const auto pick_none = run(true, std::nullopt);
+  const auto bad_name = run(
+      true, FullScanPlan::SearchIndexChoice{1, "wrong", "quicksilver", false});
+  const auto bad_pos =
+      run(true, FullScanPlan::SearchIndexChoice{99, "", "quicksilver", false});
+  const auto undecided = run(false, std::nullopt);
+
+  EXPECT_EQ(pick_b.ids, (std::vector<int64_t>{7}));
+  EXPECT_TRUE(pick_b.used_search_index);
+  EXPECT_EQ(pick_b.filter_in, 1U);
+  EXPECT_EQ(pick_none.ids, (std::vector<int64_t>{7}));
+  EXPECT_FALSE(pick_none.used_search_index);
+  EXPECT_EQ(bad_name.ids, (std::vector<int64_t>{7}));
+  EXPECT_FALSE(bad_name.used_search_index);
+  EXPECT_EQ(bad_pos.ids, (std::vector<int64_t>{7}));
+  EXPECT_FALSE(bad_pos.used_search_index);
+  EXPECT_EQ(undecided.ids, (std::vector<int64_t>{7}));
+  EXPECT_TRUE(undecided.used_search_index);
+  EXPECT_EQ(undecided.filter_in, 20U);
+  ASSERT_SUCCESS(ro.Abort());
+}
 }  // namespace
 }  // namespace tinylamb

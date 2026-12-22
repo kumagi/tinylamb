@@ -509,6 +509,13 @@ HighScan ImportScan(const PlanBase& p) {
       s.wait = scan.WaitForWriteIntent();
       s.clustered = scan.ClusteredColumn();
       s.reports_order = scan.ReportsClusteredOrder();
+      s.search_index_decided = scan.SearchIndexDecided();
+      if (const auto& si = scan.SearchIndex()) {
+        s.search_index = HighScan::SearchIndex{.index_pos = si->index_pos,
+                                               .index_name = si->index_name,
+                                               .query = si->query,
+                                               .exact = si->exact};
+      }
       capture_stats(scan.GetStats(), scan.GetSchema());
       s.parallel_size = s.stats_rows >= kParallelScanMinRows;
       break;

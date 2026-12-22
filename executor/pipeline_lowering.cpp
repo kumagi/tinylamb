@@ -2170,43 +2170,82 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             ptss->TablePtr()->SearchIndexCount() > 0 &&
             !platform::EnvTruthy("TINYLAMB_DISABLE_SEARCH_INDEX")) {
           const Table& tbl = *ptss->TablePtr();
-          const Schema& filter_sc = out->schema;
-          const auto& proj = ptss->ProjectionSlots();
-          for (const Expression& conj : SplitConjuncts(ins.predicate)) {
-            const auto matched =
-                relational_detail::MatchSearchIndexPredicate(conj);
-            if (!matched) {
-              continue;
+          const HighScan* leaf_scan = nullptr;
+          {
+            size_t cur = ins.inputs.front().producer;
+            while (cur < code.size() && (code[cur].op == HighOp::kAlias ||
+                                         code[cur].op == HighOp::kFilter)) {
+              if (code[cur].inputs.empty()) break;
+              cur = code[cur].inputs.front().producer;
             }
-            const int off = filter_sc.Offset(matched->column);
-            if (off < 0 || (proj.has_value() &&
-                            static_cast<size_t>(off) >= proj->size())) {
-              continue;
+            if (cur < code.size() && code[cur].op == HighOp::kScan) {
+              leaf_scan = code[cur].Scan().get();
             }
-            const slot_t tcol = proj.has_value()
-                                    ? (*proj)[static_cast<size_t>(off)]
-                                    : static_cast<slot_t>(off);
-            if (!matched->exact &&
-                tbl.GetSchema().GetColumn(tcol).GetCollation() != 0) {
-              continue;
-            }
-            bool bound = false;
-            for (size_t i = 0; i < tbl.SearchIndexCount(); ++i) {
-              if (tbl.GetSearchIndex(i).sc_.key_.front() == tcol) {
+          }
+          if (leaf_scan != nullptr && leaf_scan->search_index_decided) {
+            // Strictly honor the planner's costed search-index decision
+            // (including nullopt when a plain scan won); no first-match
+            // fallback.
+            if (const auto& si = leaf_scan->search_index;
+                si.has_value() && si->index_pos < tbl.SearchIndexCount()) {
+              const Index& sidx = tbl.GetSearchIndex(si->index_pos);
+              const bool name_ok =
+                  si->index_name.empty() || sidx.sc_.name_ == si->index_name;
+              const bool key_ok =
+                  !sidx.sc_.key_.empty() &&
+                  (si->exact || tbl.GetSchema()
+                                        .GetColumn(sidx.sc_.key_.front())
+                                        .GetCollation() == 0);
+              if (name_ok && key_ok) {
                 ConfigureState(
                     *graph,
                     std::static_pointer_cast<ParallelTableScanSource>(
                         out->source),
-                    [i, query = matched->query,
-                     exact = matched->exact](auto& scan) {
-                      scan.SetSearchIndexHint(i, query, exact);
+                    [pos = si->index_pos, query = si->query,
+                     exact = si->exact](auto& scan) {
+                      scan.SetSearchIndexHint(pos, query, exact);
                     });
-                bound = true;
-                break;
               }
             }
-            if (bound) {
-              break;
+          } else {
+            const Schema& filter_sc = out->schema;
+            const auto& proj = ptss->ProjectionSlots();
+            for (const Expression& conj : SplitConjuncts(ins.predicate)) {
+              const auto matched =
+                  relational_detail::MatchSearchIndexPredicate(conj);
+              if (!matched) {
+                continue;
+              }
+              const int off = filter_sc.Offset(matched->column);
+              if (off < 0 || (proj.has_value() &&
+                              static_cast<size_t>(off) >= proj->size())) {
+                continue;
+              }
+              const slot_t tcol = proj.has_value()
+                                      ? (*proj)[static_cast<size_t>(off)]
+                                      : static_cast<slot_t>(off);
+              if (!matched->exact &&
+                  tbl.GetSchema().GetColumn(tcol).GetCollation() != 0) {
+                continue;
+              }
+              bool bound = false;
+              for (size_t i = 0; i < tbl.SearchIndexCount(); ++i) {
+                if (tbl.GetSearchIndex(i).sc_.key_.front() == tcol) {
+                  ConfigureState(
+                      *graph,
+                      std::static_pointer_cast<ParallelTableScanSource>(
+                          out->source),
+                      [i, query = matched->query,
+                       exact = matched->exact](auto& scan) {
+                        scan.SetSearchIndexHint(i, query, exact);
+                      });
+                  bound = true;
+                  break;
+                }
+              }
+              if (bound) {
+                break;
+              }
             }
           }
         }

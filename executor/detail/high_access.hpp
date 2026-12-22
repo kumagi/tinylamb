@@ -29,13 +29,20 @@ struct HighScan {
     Value query;
     size_t top_k{}, ef_search{};
   };
+  struct SearchIndex {
+    size_t index_pos{};
+    std::string index_name;
+    std::string query;
+    bool exact{};
+  };
   std::optional<VectorSearch> vector_search;
+  std::optional<SearchIndex> search_index;
   const Table* table{};
   const Index* index{};
   size_t max_rows{SIZE_MAX}, estimated_rows{}, stats_rows{}, generation{};
   slot_t clustered{std::numeric_limits<slot_t>::max()};
   bool parallel_size{}, lock_rows{}, wait{true}, ascending{true},
-      reports_order{}, intersect{}, stats_measured{};
+      reports_order{}, intersect{}, stats_measured{}, search_index_decided{};
   // Per-output-slot distinct-value estimate (0 = unknown/unmeasured).
   std::vector<size_t> column_ndv;
   std::optional<std::vector<slot_t>> projection;
