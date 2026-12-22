@@ -293,6 +293,10 @@ class Memo {
   GroupId MergeGroups(GroupId keep, GroupId drop);
   [[nodiscard]] bool IsMergedAway(GroupId group) const noexcept;
   bool RegisterAuxRelation(const std::string& name);
+  // Ensures the untagged base join group for `left U right` directly from two
+  // already-existing disjoint base groups without recursively invoking
+  // `ChooseSplit` (keeps emitting large DPhyp/LinDP trees O(N) in group count).
+  GroupId EnsureJoinGroup(GroupId left, GroupId right);
   GroupId EnsureDerivedGroup(const std::vector<std::string>& relations,
                              std::string_view tag);
   [[nodiscard]] StatusOr<bool> TryAddExpression(GroupId group,
@@ -438,6 +442,15 @@ class Memo {
     const auto found = relation_rows_.find(relation);
     return found == relation_rows_.end() ? 1.0 : found->second;
   }
+  void SetUnfilteredRelationRows(std::unordered_map<std::string, double> rows) {
+    unfiltered_relation_rows_ = std::move(rows);
+  }
+  [[nodiscard]] double UnfilteredRelationRows(
+      const std::string& relation) const {
+    const auto found = unfiltered_relation_rows_.find(relation);
+    return found == unfiltered_relation_rows_.end() ? RelationRows(relation)
+                                                    : found->second;
+  }
   void SetJoinCardinalityCallback(join_order::JoinCardinalityFn fn) {
     join_cardinality_fn_ = std::move(fn);
   }
@@ -465,7 +478,8 @@ class Memo {
   [[nodiscard]] join_order::RelDpHypResult SolveJoinOrder(
       const std::vector<std::string>& rels,
       size_t max_pairs = join_order::DpHypOptions::kDefaultMaxPairs,
-      const std::vector<join_order::CdcEdge>* cdc_edges = nullptr) const;
+      const std::vector<join_order::CdcEdge>* cdc_edges = nullptr,
+      const join_order::RelHyperGraph* prebuilt_graph = nullptr) const;
 
   [[nodiscard]] std::vector<Expression> ConjunctsWithin(
       const plan_ir::RelBitSet& rel_bits) const {
@@ -545,6 +559,7 @@ class Memo {
   std::unordered_set<std::string> proven_one_to_one_;
   bool has_snapshot_proof_{false};
   std::unordered_map<std::string, double> relation_rows_;
+  std::unordered_map<std::string, double> unfiltered_relation_rows_;
   join_order::JoinCardinalityFn join_cardinality_fn_{};
   std::vector<uint8_t> join_enumerated_;
   const size_t expression_cap_;

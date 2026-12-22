@@ -4407,4 +4407,97 @@ TEST(CascadesTest, AggUnionTransposeSumAvgTypingGuards) {
   }
 }
 
+TEST(CascadesTest,
+     FkPkEdgeSelectivityFifteenTableStarAndDisconnectedComponentCuts) {
+  // 1. FK-PK edge selectivity divides by unfiltered PK side, not max(|F|, |D|).
+  {
+    Memo m;
+    m.SetTableSchemas({
+        {"fact", Schema("fact", {Column("d_id", ValueType::kInt64)})},
+        {"dim", Schema("dim", {Column("id", ValueType::kInt64,
+                                      Constraint(Constraint::kPrimaryKey))})},
+    });
+    m.SetRelationRows({{"fact", 1e6}, {"dim", 10.0}});
+    m.SetUnfilteredRelationRows({{"fact", 1e6}, {"dim", 100.0}});
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("fact", "d_id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("dim", "id")));
+    ASSERT_TRUE(
+        m.TryBuild({"fact", "dim"}, {{eq, {"fact", "dim"}}}).HasValue());
+
+    const auto hg = m.BuildRelHyperGraph({"dim", "fact"});
+    ASSERT_EQ(hg.edges.size(), 1U);
+    EXPECT_NEAR(hg.edges[0].selectivity, 0.01, 1e-12);
+  }
+
+  // 2. 15-table star routes to RelDpHypSolver (no 256-group TryEmitTreeCuts
+  // cliff) and joins the single selective filtered dimension (d14: 1/1000)
+  // directly with fact.
+  {
+    std::vector<std::string> rels{"fact"};
+    std::unordered_map<std::string, Schema> schemas;
+    std::unordered_map<std::string, double> filt_rows{{"fact", 1e6}};
+    std::unordered_map<std::string, double> base_rows{{"fact", 1e6}};
+    std::vector<Column> fcols;
+    std::vector<ConjunctInfo> conjs;
+    for (int i = 1; i <= 14; ++i) {
+      const std::string d = (i < 10 ? "d0" : "d") + std::to_string(i);
+      const std::string fk = "k" + std::to_string(i);
+      rels.push_back(d);
+      fcols.emplace_back(fk, ValueType::kInt64);
+      schemas.emplace(d,
+                      Schema(d, {Column("id", ValueType::kInt64,
+                                        Constraint(Constraint::kPrimaryKey))}));
+      filt_rows.emplace(d, i == 14 ? 1.0 : 1000.0);
+      base_rows.emplace(d, 1000.0);
+      conjs.push_back(
+          {BinaryExpressionExp(ColumnValueExp(ColumnName("fact", fk)),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(d, "id"))),
+           {"fact", d}});
+    }
+    schemas.emplace("fact", Schema("fact", std::move(fcols)));
+    Memo m;
+    m.SetTableSchemas(std::move(schemas));
+    m.SetRelationRows(std::move(filt_rows));
+    m.SetUnfilteredRelationRows(std::move(base_rows));
+    const auto root_or = m.TryBuild(rels, conjs);
+    ASSERT_TRUE(root_or.HasValue());
+
+    SearchEngine eng(std::move(m), RuleSet::Default());
+    eng.Explore(root_or.Value());
+    EXPECT_NE(eng.GetMemo().FindGroup(std::vector<std::string>{"d14", "fact"}),
+              kInvalidGroup);
+  }
+
+  // 3. Disconnected {a-b, c-d} emits the clean {a,b}|{c,d} cut and does not
+  // emit component-splitting {a,c}|{b,d}.
+  {
+    Memo m;
+    const auto eq_ab = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    const auto eq_cd = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("c", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("d", "k")));
+    const auto root_or = m.TryBuild({"a", "b", "c", "d"},
+                                    {{eq_ab, {"a", "b"}}, {eq_cd, {"c", "d"}}});
+    ASSERT_TRUE(root_or.HasValue());
+
+    SearchEngine eng(std::move(m), RuleSet::Default());
+    eng.Explore(root_or.Value());
+    const Memo& out = eng.GetMemo();
+    bool saw_clean = false;
+    bool saw_split = false;
+    for (const LogicalExpression& e : out.Get(root_or.Value()).expressions) {
+      if (e.children.size() != 2) continue;
+      const auto& lr = out.Get(e.children[0]).relations;
+      if (lr == std::vector<std::string>{"a", "b"}) saw_clean = true;
+      if (lr == std::vector<std::string>{"a", "c"}) saw_split = true;
+    }
+    EXPECT_TRUE(saw_clean);
+    EXPECT_FALSE(saw_split);
+  }
+}
+
 }  // namespace tinylamb::cascades

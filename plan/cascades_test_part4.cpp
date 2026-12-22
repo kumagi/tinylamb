@@ -3148,7 +3148,15 @@ TEST(CascadesTest, DphypEnumeratesTwentyTableChainAndStarWithoutCrossProducts) {
 
     const Memo& explored = search.GetMemo();
     EXPECT_TRUE(explored.JoinEnumerationClaimed(root));
-    EXPECT_EQ(explored.ExpressionCount(root), (kTables - 1) * 2U);
+    if (!is_star) {
+      EXPECT_EQ(explored.ExpressionCount(root), (kTables - 1) * 2U);
+    } else {
+      // A 20-table star has 2^19 + 19 connected subgraphs (> 256), so it
+      // bypasses TryEmitTreeCuts and routes straight to RelDpHypSolver instead
+      // of hitting the Memo group cap mid-BFS.
+      EXPECT_GE(explored.ExpressionCount(root), 2U);
+      EXPECT_LE(explored.ExpressionCount(root), (kTables - 1) * 2U);
+    }
     for (const LogicalExpression& expr : explored.Get(root).expressions) {
       ASSERT_EQ(expr.operation, LogicalOperator::kJoin);
       ASSERT_EQ(expr.children.size(), 2U);

@@ -2242,6 +2242,52 @@ GroupId Memo::EnsureGroup(StrVec relations) {
   }
   return res.Value();
 }
+GroupId Memo::EnsureJoinGroup(GroupId left, GroupId right) {
+  if (left >= groups_.size() || right >= groups_.size()) {
+    return kInvalidGroup;
+  }
+  left = FindGroupCompress(left);
+  right = FindGroupCompress(right);
+  if (left == right || !groups_[left].tag.empty() ||
+      !groups_[right].tag.empty() ||
+      !RelsDisjoint(groups_[left].relations, groups_[right].relations)) {
+    return kInvalidGroup;
+  }
+  StrVec rels = UnionRels(groups_[left].relations, groups_[right].relations);
+  const std::string key = GroupKey(rels);
+  if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
+    return FindGroupCompress(it->second);
+  }
+  if (!CheckMemoLimits(/*adding_group=*/true) ||
+      !CheckMemoLimits(/*adding_group=*/false)) {
+    return kInvalidGroup;
+  }
+  plan_ir::RelBitSet bits =
+      groups_[left].rel_bits.Union(groups_[right].rel_bits);
+  const GroupId id = groups_.size();
+  EnsureGroupSlot(id);
+  groups_by_key_.emplace(key, id);
+  groups_.push_back(Group{
+      .id = id, .relations = std::move(rels), .rel_bits = std::move(bits)});
+  const auto rollback = [&]() {
+    groups_by_key_.erase(key);
+    if (id + 1 == groups_.size()) {
+      groups_.pop_back();
+      if (group_parent_.size() == id + 1) {
+        group_parent_.pop_back();
+      }
+      if (use_list_.size() == id + 1) {
+        use_list_.pop_back();
+      }
+    }
+  };
+  StatusOr<bool> added = TryAddExpression(id, NewJoin(left, right));
+  if (!added.HasValue() || (!added.Value() && (limit_reached_ || degraded_))) {
+    rollback();
+    return kInvalidGroup;
+  }
+  return FindGroupCompress(id);
+}
 bool Memo::RegisterAuxRelation(const std::string& name) {
   if (relation_index_.contains(name)) {
     return true;
@@ -2570,13 +2616,31 @@ double EstimateEdgeSelectivity(const Memo& m, const Expr& pred, double lhs_rows,
     }
     if (const auto eq = MatchColEq(c)) {
       const auto& [c1, c2] = *eq;
+      const auto base_rows_of = [&](const Col& col, double fallback) {
+        if (col.schema.empty() || !m.ContainsRelation({col.schema})) {
+          return fallback;
+        }
+        const double r = m.UnfilteredRelationRows(col.schema);
+        return (std::isfinite(r) && r >= 1.0) ? r : 1.0;
+      };
+      const double b1 = base_rows_of(c1, lrows);
+      const double b2 = base_rows_of(c2, rrows);
       const bool u1 = ColumnIsSingleUnique(m, c1);
       const bool u2 = ColumnIsSingleUnique(m, c2);
-      if (u1 || u2 || m.IsProvenOneToOne(c1.schema, c2.schema) ||
-          m.IsProvenOneToOne(c2.schema, c1.schema)) {
-        sel *= 1.0 / std::max(lrows, rrows);
+      // FK-PK join: divide by the unfiltered unique (PK) side's domain size,
+      // not max(|fact|, |dim|), so fact(1M) x dim(10 of 100) estimates 100K
+      // rather than collapsing to 10 rows.
+      if (u1 && u2) {
+        sel *= 1.0 / std::max(b1, b2);
+      } else if (u1) {
+        sel *= 1.0 / b1;
+      } else if (u2) {
+        sel *= 1.0 / b2;
+      } else if (m.IsProvenOneToOne(c1.schema, c2.schema) ||
+                 m.IsProvenOneToOne(c2.schema, c1.schema)) {
+        sel *= 1.0 / std::max(b1, b2);
       } else {
-        sel *= std::clamp(1.0 / std::sqrt(std::min(lrows, rrows)), 1e-6, 0.25);
+        sel *= std::clamp(1.0 / std::sqrt(std::min(b1, b2)), 1e-6, 0.25);
       }
     } else if (c->Type() == TT::kBinaryExp &&
                c->AsBinaryExpression().Op() == BO::kEquals) {
@@ -2818,8 +2882,14 @@ join_order::RelHyperGraph Memo::BuildRelHyperGraph(
 
 join_order::RelDpHypResult Memo::SolveJoinOrder(
     const StrVec& rels, size_t max_pairs,
-    const std::vector<join_order::CdcEdge>* cdc_edges) const {
-  const join_order::RelHyperGraph hg = BuildRelHyperGraph(rels, cdc_edges);
+    const std::vector<join_order::CdcEdge>* cdc_edges,
+    const join_order::RelHyperGraph* prebuilt_graph) const {
+  std::optional<join_order::RelHyperGraph> owned_hg;
+  if (prebuilt_graph == nullptr) {
+    owned_hg = BuildRelHyperGraph(rels, cdc_edges);
+  }
+  const join_order::RelHyperGraph& hg =
+      prebuilt_graph != nullptr ? *prebuilt_graph : *owned_hg;
   join_order::DpHypOptions opts;
   opts.max_pairs = max_pairs;
   opts.max_visits = join_order::RelDpHypSolver::DefaultMaxVisits(max_pairs);
@@ -2935,7 +3005,8 @@ void EmitJoinTreeIterative(
     Memo& m, GroupId root_group, const StrVec& rels,
     const std::shared_ptr<join_order::RelDpJoinNode>& root_node,
     const std::vector<join_order::CdcEdge>* cdc_edges = nullptr,
-    const std::vector<Expr>* cdc_preds = nullptr) {
+    const std::vector<Expr>* cdc_preds = nullptr,
+    bool claim_large_subgroups = false) {
   if (!root_node || !root_node->left || !root_node->right) {
     return;
   }
@@ -2958,87 +3029,126 @@ void EmitJoinTreeIterative(
     return matched.empty() ? Expr{}
                            : CanonicalizeConjuncts(CombineConjuncts(matched));
   };
+  // Post-order emission creates each internal inner-join group directly from
+  // its already-created children via EnsureJoinGroup (O(N) groups instead of
+  // O(N^2) recursive ChooseSplit chains).
   struct Frame {
-    std::shared_ptr<join_order::RelDpJoinNode> node;
-    GroupId target{kInvalidGroup};
+    const join_order::RelDpJoinNode* node{nullptr};
+    bool expanded{false};
   };
+  std::unordered_map<const join_order::RelDpJoinNode*, GroupId> node_group;
   std::vector<Frame> stack;
-  stack.push_back(Frame{.node = root_node, .target = root_group});
+  stack.push_back(Frame{.node = root_node.get(), .expanded = false});
   while (!stack.empty()) {
-    Frame f = std::move(stack.back());
+    Frame& f = stack.back();
+    const join_order::RelDpJoinNode* cur = f.node;
+    if (cur == nullptr) {
+      stack.pop_back();
+      continue;
+    }
+    if (!cur->left || !cur->right) {
+      GroupId leaf_g = kInvalidGroup;
+      if (cur->rel_idx >= 0 &&
+          static_cast<size_t>(cur->rel_idx) < rels.size()) {
+        leaf_g = m.EnsureGroup({rels[static_cast<size_t>(cur->rel_idx)]});
+      } else if (!cur->rels.Empty()) {
+        StrVec lrels;
+        cur->rels.ForEachBit([&](size_t b) {
+          if (b < rels.size()) {
+            lrels.push_back(rels[b]);
+          }
+        });
+        if (!lrels.empty()) {
+          leaf_g = m.EnsureGroup(std::move(lrels));
+        }
+      }
+      node_group.emplace(cur, leaf_g);
+      stack.pop_back();
+      continue;
+    }
+    if (!f.expanded) {
+      f.expanded = true;
+      stack.push_back(Frame{.node = cur->right.get(), .expanded = false});
+      stack.push_back(Frame{.node = cur->left.get(), .expanded = false});
+      continue;
+    }
     stack.pop_back();
-    if (!f.node || !f.node->left || !f.node->right ||
-        f.target == kInvalidGroup) {
-      continue;
-    }
-    StrVec lrels, rrels;
-    f.node->left->rels.ForEachBit([&](size_t b) {
-      if (b < rels.size()) lrels.push_back(rels[b]);
-    });
-    f.node->right->rels.ForEachBit([&](size_t b) {
-      if (b < rels.size()) rrels.push_back(rels[b]);
-    });
-    if (lrels.empty() || rrels.empty()) {
-      continue;
-    }
-    const GroupId lg = m.EnsureGroup(std::move(lrels));
-    const GroupId rg_ = m.EnsureGroup(std::move(rrels));
+    const GroupId lg = node_group[cur->left.get()];
+    const GroupId rg_ = node_group[cur->right.get()];
     if (lg == kInvalidGroup || rg_ == kInvalidGroup) {
+      node_group.emplace(cur, kInvalidGroup);
       continue;
     }
-    if (f.node->kind == JoinKind::kInner) {
-      m.AddExpression(f.target, m.NewJoin(lg, rg_));
-      m.AddExpression(f.target, m.NewJoin(rg_, lg));
-    } else if (f.node->kind == JoinKind::kLeftOuter) {
-      const Expr on = resolve_non_inner_pred(f.node->left->rels,
-                                             f.node->right->rels, f.node->kind);
-      m.AddExpression(f.target, Memo::NewOuterJoin(lg, rg_, on, 0));
-    } else if (f.node->kind == JoinKind::kRightOuter) {
-      const Expr on = resolve_non_inner_pred(f.node->left->rels,
-                                             f.node->right->rels, f.node->kind);
-      m.AddExpression(f.target, Memo::NewOuterJoin(lg, rg_, on, 1));
-    } else if (f.node->kind == JoinKind::kFullOuter) {
-      const Expr on = resolve_non_inner_pred(f.node->left->rels,
-                                             f.node->right->rels, f.node->kind);
-      m.AddExpression(f.target, Memo::NewOuterJoin(lg, rg_, on, 2));
-      m.AddExpression(f.target, Memo::NewOuterJoin(rg_, lg, on, 2));
-    } else if (f.node->kind == JoinKind::kSemi) {
-      const Expr on = resolve_non_inner_pred(f.node->left->rels,
-                                             f.node->right->rels, f.node->kind);
-      m.AddExpression(f.target, MakeBin(LO::kSemiJoin, lg, rg_, on));
-    } else if (f.node->kind == JoinKind::kAnti ||
-               f.node->kind == JoinKind::kNullAwareAnti) {
-      const Expr on = resolve_non_inner_pred(f.node->left->rels,
-                                             f.node->right->rels, f.node->kind);
+    GroupId target = kInvalidGroup;
+    if (cur == root_node.get()) {
+      target = root_group;
+    } else if (cur->kind == JoinKind::kInner) {
+      target = m.EnsureJoinGroup(lg, rg_);
+    } else {
+      StrVec crels;
+      cur->rels.ForEachBit([&](size_t b) {
+        if (b < rels.size()) crels.push_back(rels[b]);
+      });
+      target = m.EnsureGroup(std::move(crels));
+    }
+    node_group.emplace(cur, target);
+    if (target == kInvalidGroup) {
+      continue;
+    }
+    if (cur->kind == JoinKind::kInner) {
+      m.AddExpression(target, m.NewJoin(lg, rg_));
+      m.AddExpression(target, m.NewJoin(rg_, lg));
+      if (claim_large_subgroups && cur != root_node.get() &&
+          cur->rels.PopCount() >= 7) {
+        (void)m.ClaimJoinEnumeration(target);
+      }
+    } else if (cur->kind == JoinKind::kLeftOuter) {
+      const Expr on =
+          resolve_non_inner_pred(cur->left->rels, cur->right->rels, cur->kind);
+      m.AddExpression(target, Memo::NewOuterJoin(lg, rg_, on, 0));
+    } else if (cur->kind == JoinKind::kRightOuter) {
+      const Expr on =
+          resolve_non_inner_pred(cur->left->rels, cur->right->rels, cur->kind);
+      m.AddExpression(target, Memo::NewOuterJoin(lg, rg_, on, 1));
+    } else if (cur->kind == JoinKind::kFullOuter) {
+      const Expr on =
+          resolve_non_inner_pred(cur->left->rels, cur->right->rels, cur->kind);
+      m.AddExpression(target, Memo::NewOuterJoin(lg, rg_, on, 2));
+      m.AddExpression(target, Memo::NewOuterJoin(rg_, lg, on, 2));
+    } else if (cur->kind == JoinKind::kSemi) {
+      const Expr on =
+          resolve_non_inner_pred(cur->left->rels, cur->right->rels, cur->kind);
+      m.AddExpression(target, MakeBin(LO::kSemiJoin, lg, rg_, on));
+    } else if (cur->kind == JoinKind::kAnti ||
+               cur->kind == JoinKind::kNullAwareAnti) {
+      const Expr on =
+          resolve_non_inner_pred(cur->left->rels, cur->right->rels, cur->kind);
       const uint8_t anti_jt =
-          f.node->kind == JoinKind::kAnti
+          cur->kind == JoinKind::kAnti
               ? uint8_t{0}
               : static_cast<uint8_t>(JoinKind::kNullAwareAnti);
-      m.AddExpression(f.target,
+      m.AddExpression(target,
                       MakeBin(LO::kAntiJoin, lg, rg_, on, {}, {}, anti_jt));
-    } else if (f.node->kind == JoinKind::kMark ||
-               f.node->kind == JoinKind::kSingle) {
-      const Expr on = resolve_non_inner_pred(f.node->left->rels,
-                                             f.node->right->rels, f.node->kind);
-      m.AddExpression(f.target, MakeBin(LO::kJoin, lg, rg_, on, {}, {},
-                                        static_cast<uint8_t>(f.node->kind)));
-    }
-    if (f.node->right->left && f.node->right->right) {
-      stack.push_back(Frame{.node = f.node->right, .target = rg_});
-    }
-    if (f.node->left->left && f.node->left->right) {
-      stack.push_back(Frame{.node = f.node->left, .target = lg});
+    } else if (cur->kind == JoinKind::kMark || cur->kind == JoinKind::kSingle) {
+      const Expr on =
+          resolve_non_inner_pred(cur->left->rels, cur->right->rels, cur->kind);
+      m.AddExpression(target, MakeBin(LO::kJoin, lg, rg_, on, {}, {},
+                                      static_cast<uint8_t>(cur->kind)));
     }
   }
 }
 
 bool TryEmitTreeCuts(Memo& m, GroupId g, const StrVec& rels,
-                     const join_order::RelHyperGraph& hg, size_t max_pairs) {
+                     const join_order::RelHyperGraph& hg, size_t max_pairs,
+                     size_t max_connected_subgraphs) {
   const size_t n = rels.size();
-  if (n < 2 || hg.edges.size() != n - 1) {
+  if (n < 2 || hg.edges.size() < n - 1) {
     return false;
   }
-  std::vector<std::vector<size_t>> adj(n);
+  // Deduplicate parallel binary edges so composite-key join trees are
+  // recognized as trees rather than rejected by `edges.size() != n - 1`.
+  std::vector<std::pair<size_t, size_t>> uniq_edges;
+  uniq_edges.reserve(hg.edges.size());
   for (const join_order::RelHyperEdge& he : hg.edges) {
     if (he.kind != JoinKind::kInner || he.left.PopCount() != 1 ||
         he.right.PopCount() != 1) {
@@ -3049,6 +3159,16 @@ bool TryEmitTreeCuts(Memo& m, GroupId g, const StrVec& rels,
     if (u >= n || v >= n || u == v) {
       return false;
     }
+    uniq_edges.emplace_back(std::min(u, v), std::max(u, v));
+  }
+  rg::sort(uniq_edges);
+  uniq_edges.erase(std::unique(uniq_edges.begin(), uniq_edges.end()),
+                   uniq_edges.end());
+  if (uniq_edges.size() != n - 1) {
+    return false;
+  }
+  std::vector<std::vector<size_t>> adj(n);
+  for (const auto& [u, v] : uniq_edges) {
     adj[u].push_back(v);
     adj[v].push_back(u);
   }
@@ -3071,6 +3191,27 @@ bool TryEmitTreeCuts(Memo& m, GroupId g, const StrVec& rels,
   }
   if (order.size() != n) {
     return false;
+  }
+  // Exact connected-subgraph count via bottom-up tree DP:
+  //   sub_cnt[u] = prod_{c in children(u)} (1 + sub_cnt[c])
+  //   total      = sum_u sub_cnt[u]
+  // Chains stay O(n^2) (e.g. n=22 -> 253), whereas 10..32-table stars grow as
+  // 2^(n-1) and would immediately hit the Memo GroupCount() >= 256 cap without
+  // ever invoking RelDpHypSolver; return false so they route to RelDpHypSolver.
+  const size_t sat = max_connected_subgraphs + 1;
+  std::vector<size_t> sub_cnt(n, 1);
+  size_t total_subgraphs = 0;
+  for (size_t i = n; i > 0; --i) {
+    const size_t v = order[i - 1];
+    total_subgraphs = std::min(sat, total_subgraphs + sub_cnt[v]);
+    if (total_subgraphs > max_connected_subgraphs) {
+      return false;
+    }
+    if (v != 0) {
+      const size_t p = parent[v];
+      const size_t factor = std::min(sat, sub_cnt[v] + 1);
+      sub_cnt[p] = sub_cnt[p] > sat / factor ? sat : sub_cnt[p] * factor;
+    }
   }
   std::vector<plan_ir::RelBitSet> subtree(n);
   plan_ir::RelBitSet full;
@@ -3178,22 +3319,67 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
       n <= 8 ? 2048
              : (n <= 16 ? 4096 : join_order::DpHypOptions::kDefaultMaxPairs);
 
-  // For connected binary inner-join trees up to n <= 32, emit the exact O(n)
-  // tree-edge cuts directly (all (n-1)*2 orientations without 2^deg(hub)
-  // blowup). For tiny graphs (n <= 6) with cycles/hyperedges or disconnected
-  // graphs (n <= 12), emit valid bipartitions directly via RelBitSet so
-  // Cascades retains all legal root splits for physical/order costing. For all
-  // larger, non-inner, or n > 32 graphs, run the single adaptive RelDpHypSolver
-  // (exact DPhyp -> IKKBZ+LinDP or CD-C GOO) wired to real Memo::RelationRows,
-  // EC dedup, cardinality callback, edge-local CD-C conflict rules, and
-  // cooperative deadline.
+  // For connected binary inner-join trees (including composite keys) whose
+  // total connected-subgraph count fits the Memo budget, emit all O(n)
+  // tree-edge cuts directly. High-degree stars (e.g. 10..32 tables, 2^(n-1)
+  // subgraphs) bypass TryEmitTreeCuts and route straight to RelDpHypSolver
+  // instead of hitting the 256-group cap mid-BFS. For small cyclic/hyperedge
+  // graphs (n <= 6), emit valid connected bipartitions. For disconnected graphs
+  // with
+  // <= 6 connected components (n <= 12), emit only whole-component cuts so
+  // connected components are never torn apart by cross joins. Everything else
+  // runs the single adaptive RelDpHypSolver reusing the already-built `hg`.
+  const size_t max_tree_subgraphs = cap ? 64U : 256U;
   if (!has_non_inner_or_rules && connected && n <= 32 &&
-      TryEmitTreeCuts(m, g, rels, hg, max_pairs)) {
+      TryEmitTreeCuts(m, g, rels, hg, max_pairs, max_tree_subgraphs)) {
     commute();
     return;
   }
-  if (!has_non_inner_or_rules &&
-      ((connected && n <= 6) || (!connected && n <= 12))) {
+  if (!has_non_inner_or_rules && !connected && n <= 12) {
+    join_order::detail::Dsu dsu(n);
+    for (const join_order::RelHyperEdge& he : hg.edges) {
+      if (he.left.Empty() || he.right.Empty()) continue;
+      const size_t anchor = *he.left.MinBit();
+      if (anchor >= n) continue;
+      he.left.ForEachBit([&](size_t b) {
+        if (b < n) dsu.Unite(anchor, b);
+      });
+      he.right.ForEachBit([&](size_t b) {
+        if (b < n) dsu.Unite(anchor, b);
+      });
+    }
+    std::unordered_map<size_t, plan_ir::RelBitSet> cmap;
+    for (size_t i = 0; i < n; ++i) {
+      cmap[dsu.Find(i)].Set(i);
+    }
+    if (cmap.size() >= 2 && cmap.size() <= 6) {
+      std::vector<plan_ir::RelBitSet> comps;
+      comps.reserve(cmap.size());
+      for (auto& [_, bs] : cmap) comps.push_back(std::move(bs));
+      rg::sort(comps, [](const auto& a, const auto& b) {
+        return *a.MinBit() < *b.MinBit();
+      });
+      const size_t total_cmasks = size_t{1} << comps.size();
+      size_t emitted = 0;
+      for (size_t cm = 1; cm + 1 < total_cmasks; cm += 2) {
+        if (emitted >= max_pairs || (cap && m.GroupCount() >= 256)) {
+          m.MarkJoinEnumerationDegraded();
+          break;
+        }
+        plan_ir::RelBitSet left_local;
+        for (size_t ci = 0; ci < comps.size(); ++ci) {
+          if (((cm >> ci) & 1U) != 0) {
+            left_local = left_local.Union(comps[ci]);
+          }
+        }
+        EmitBipartition(m, g, rels, left_local);
+        ++emitted;
+      }
+      commute();
+      return;
+    }
+  }
+  if (!has_non_inner_or_rules && n <= 6) {
     const size_t total_locs = size_t{1} << n;
     size_t emitted = 0;
     const bool prune_disc = !connected && m.HasBinarySpanningGraph();
@@ -3218,7 +3404,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
             !m.CutConnected(left_global, within)) {
           continue;
         }
-      } else if (prune_disc && !m.CutConnected(left_global, within)) {
+      } else if (prune_disc && m.CutConnected(left_global, within)) {
         continue;
       }
       EmitBipartition(m, g, rels, left_local);
@@ -3229,12 +3415,14 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   }
 
   const join_order::RelDpHypResult res =
-      m.SolveJoinOrder(rels, max_pairs, active_cdc);
+      m.SolveJoinOrder(rels, max_pairs, active_cdc, &hg);
   if (res.truncated || res.deadline_exceeded) {
     m.MarkJoinEnumerationDegraded();
   }
-  EmitJoinTreeIterative(m, g, rels, res.root, active_cdc,
-                        active_cdc != nullptr ? &cdc_preds : nullptr);
+  EmitJoinTreeIterative(
+      m, g, rels, res.root, active_cdc,
+      active_cdc != nullptr ? &cdc_preds : nullptr,
+      /*claim_large_subgroups=*/!has_non_inner_or_rules && n > 10);
   commute();
 }
 

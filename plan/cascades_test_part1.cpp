@@ -1403,12 +1403,13 @@ TEST(CascadesTest, ExploreConvergesOnWideJoinGraphsWithoutPassCap) {
 }
 
 TEST(CascadesTest, ExpressionCapDegradesGracefully) {
-  // Arrange: eight relations enumerate more root expressions than a small
-  // per-group cap allows.
-  Memo memo(64);
+  // Arrange: six relations enumerate more root expressions than a small
+  // per-group cap allows (6 disconnected components emit up to 2^6 - 2 = 62
+  // whole-component bipartitions in the root group, exceeding cap 32).
+  Memo memo(32);
   std::vector<std::string> relations;
-  relations.reserve(8);
-  for (char name = 'a'; name < 'i'; ++name) {
+  relations.reserve(6);
+  for (char name = 'a'; name < 'g'; ++name) {
     relations.emplace_back(1, name);
   }
   const GroupId root = memo.Build(relations);
@@ -1421,10 +1422,10 @@ TEST(CascadesTest, ExpressionCapDegradesGracefully) {
 }
 
 TEST(CascadesTest, ExpressionCapLogsWarningOnce) {
-  Memo memo(64);
+  Memo memo(32);
   std::vector<std::string> relations;
-  relations.reserve(8);
-  for (char name = 'a'; name < 'i'; ++name) {
+  relations.reserve(6);
+  for (char name = 'a'; name < 'g'; ++name) {
     relations.emplace_back(1, name);
   }
   const GroupId root = memo.Build(relations);
@@ -1435,9 +1436,9 @@ TEST(CascadesTest, ExpressionCapLogsWarningOnce) {
   const std::string stderr_output = testing::internal::GetCapturedStderr();
 
   EXPECT_TRUE(search.GetMemo().Degraded());
-  const size_t first = stderr_output.find("reached expression cap (64)");
+  const size_t first = stderr_output.find("reached expression cap (32)");
   ASSERT_NE(first, std::string::npos) << stderr_output;
-  EXPECT_EQ(stderr_output.find("reached expression cap (64)", first + 1),
+  EXPECT_EQ(stderr_output.find("reached expression cap (32)", first + 1),
             std::string::npos)
       << stderr_output;
 }
