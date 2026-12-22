@@ -7887,4 +7887,89 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       PspSkipsAutoSlottingDisjunctiveJoinAndGroupedPredicates) {
+  {
+    auto setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE psp_or_f (id INT64, d_id INT64, v DOUBLE)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE psp_or_d (id INT64, tag STRING, state STRING)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO psp_or_d SELECT x, "
+           "CASE MOD(x, 3) WHEN 0 THEN 'M' WHEN 1 THEN 'S' ELSE 'W' END, "
+           "CASE MOD(x, 2) WHEN 0 THEN 'TX' ELSE 'CA' END "
+           "FROM UNNEST(GENERATE_ARRAY(1, 60)) AS x");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO psp_or_f SELECT x, MOD(x, 60) + 1, "
+           "CAST(MOD(x, 200) AS DOUBLE) "
+           "FROM UNNEST(GENERATE_ARRAY(1, 300)) AS x");
+    RunSql(engine_.get(), &setup, "ANALYZE psp_or_f");
+    RunSql(engine_.get(), &setup, "ANALYZE psp_or_d");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+
+  auto ctx = database_->BeginReadOnlyContext();
+  const auto explain_text = [&](const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), &ctx, "EXPLAIN " + sql)) {
+      out += r[0].AsStringView();
+      out += '\n';
+    }
+    return out;
+  };
+  const std::string grouped_q1 =
+      "SELECT SUM(f.v) FROM psp_or_f f, psp_or_d d "
+      "WHERE ((f.d_id = d.id AND d.tag = 'M' AND d.state IN ('TX', 'OH') "
+      "AND f.v BETWEEN 100.0 AND 150.0) "
+      "OR (f.d_id = d.id AND d.tag = 'S' AND d.state IN ('CA', 'NY') "
+      "AND f.v BETWEEN 50.0 AND 100.0))";
+  const std::string grouped_q2 =
+      "SELECT SUM(f.v) FROM psp_or_f f, psp_or_d d "
+      "WHERE ((f.d_id = d.id AND d.tag = 'W' AND d.state IN ('TX', 'OH') "
+      "AND f.v BETWEEN 10.0 AND 40.0) "
+      "OR (f.d_id = d.id AND d.tag = 'M' AND d.state IN ('CA', 'NY') "
+      "AND f.v BETWEEN 160.0 AND 190.0))";
+  const std::string join_q1 =
+      "SELECT f.id FROM psp_or_f f, psp_or_d d "
+      "WHERE ((f.d_id = d.id AND d.tag = 'M' AND f.v BETWEEN 100.0 AND 150.0) "
+      "OR (f.d_id = d.id AND d.tag = 'S' AND f.v BETWEEN 50.0 AND 100.0))";
+  const std::string join_q2 =
+      "SELECT f.id FROM psp_or_f f, psp_or_d d "
+      "WHERE ((f.d_id = d.id AND d.tag = 'W' AND f.v BETWEEN 10.0 AND 40.0) "
+      "OR (f.d_id = d.id AND d.tag = 'M' AND f.v BETWEEN 160.0 AND 190.0))";
+
+  for (const std::string& sql : {grouped_q1, join_q1}) {
+    const std::string plan = explain_text(sql);
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Cross Join"), std::string::npos) << plan;
+  }
+
+  const uint64_t replays0 = PlanCacheStats().replays.load();
+  const auto g1 = RunSql(engine_.get(), &ctx, grouped_q1);
+  const auto g2 = RunSql(engine_.get(), &ctx, grouped_q2);
+  const auto j1 = RunSql(engine_.get(), &ctx, join_q1);
+  const auto j2 = RunSql(engine_.get(), &ctx, join_q2);
+  ASSERT_EQ(g1.size(), 1U);
+  ASSERT_EQ(g2.size(), 1U);
+  EXPECT_FALSE(j1.empty());
+  EXPECT_FALSE(j2.empty());
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays0);
+
+  // Also verify single-table grouped OR stays unslotted / exact-only.
+  const std::string sg1 =
+      "SELECT COUNT(*) FROM psp_or_d WHERE tag = 'M' OR tag = 'S'";
+  const std::string sg2 =
+      "SELECT COUNT(*) FROM psp_or_d WHERE tag = 'W' OR tag = 'Z'";
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, sg1),
+            (std::vector<Row>{Row({Value(int64_t{40})})}));
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, sg2),
+            (std::vector<Row>{Row({Value(int64_t{20})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays0);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

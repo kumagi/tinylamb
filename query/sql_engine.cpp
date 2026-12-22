@@ -6964,6 +6964,28 @@ Status ValidateGroupedSelectColumns(
   return Status::kSuccess;
 }
 
+bool ExprContainsOr(const Expr& e) {  // NOLINT(misc-no-recursion)
+  if (!e || e->Type() == TT::kQueryExp) {
+    return false;
+  }
+  if (e->Type() == TT::kBinaryExp && e->AsBinaryExpression().Op() == BO::kOr) {
+    return true;
+  }
+  return rg::any_of(ExpressionChildren(e), ExprContainsOr);
+}
+
+// Disjunctive factoring and envelope rules (factor_or_common_and,
+// or_varchar_in_envelope, SargSet, and Cascades OR envelopes) require concrete
+// literals and skip ParameterSlots (and repeated literals across OR branches
+// become distinct slots). Keep grouped and multi-table disjunctive predicates
+// unslotted so join keys and branch envelopes still factor out of OR.
+bool HasDisjunctivePredicate(const SelStmt& s) {
+  return ExprContainsOr(s.WhereClause()) || ExprContainsOr(s.Having()) ||
+         rg::any_of(s.Sources(), [](const SelSrc& src) {
+           return ExprContainsOr(src.join_condition);
+         });
+}
+
 }  // namespace
 
 OptimizerOptions SqlEngine::BuildOptimizerOptions() const {
@@ -7007,7 +7029,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       !raw_select.HasLimit() && raw_select.Offset() == 0 &&
       !raw_select.HasDistinctOn() && !raw_select.ForUpdate() &&
       raw_select.Qualify() == nullptr && !HasSetOps(raw_select) &&
-      !raw_select.Sources().empty() &&
+      !raw_select.Sources().empty() && !HasDisjunctivePredicate(raw_select) &&
       IsSimpleGroupedMemoShape(raw_select, raw_select.Sources().size()) &&
       rg::all_of(raw_select.Sources(),
                  [](const SelSrc& s) {
@@ -13346,11 +13368,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     return !s.table.empty() && !s.query && !s.unnest && !s.is_lateral &&
            !s.vector_search.has_value() && s.nested_sources.empty();
   });
+  const bool multi_rel_has_or = multi_relation && HasDisjunctivePredicate(sel);
   SqlLiteralSlots literal_slots;
   if (!plan_cache_fingerprint_.empty() && !plan_cache_exact_only_ &&
       !dml_fold_applied_ && !plan_cache_parameters_.empty() &&
       sel.WithQueries().empty() && !sel.HasDistinctOn() && !HasSetOps(sel) &&
-      (sel.Sources().size() <= 1 || all_plain_sources) &&
+      (sel.Sources().size() <= 1 || (all_plain_sources && !multi_rel_has_or)) &&
       derived_plans.empty()) {
     literal_slots.parameters = &plan_cache_parameters_;
   }
@@ -14056,7 +14079,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   const bool bounded = reuse == SearchReuse::kExact;
   const bool multi_rel_exact_only =
       multi_relation &&
-      (!all_plain_sources || dml_fold_applied_ ||
+      (!all_plain_sources || multi_rel_has_or || dml_fold_applied_ ||
        !allow_snapshot_proof_scans_ || !distinct_on_exprs.empty() ||
        wrap_as_struct || sel.ForUpdate());
   const bool exact_only_select_cache = bounded || plan_cache_exact_only_ ||
