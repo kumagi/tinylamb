@@ -1,0 +1,3483 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "expression/tier_c0.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "common/string_util.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/cast_expression.hpp"
+#include "expression/evaluation_context.hpp"
+#include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
+#include "expression/lamb_numeric.hpp"
+#include "expression/lamb_stage_arena.hpp"
+#include "expression/numeric_cast.hpp"
+#include "expression/phys_type.hpp"
+#include "expression/selection_vector.hpp"
+#include "type/collation.hpp"
+#include "type/date.hpp"
+#include "type/numeric.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb {
+namespace {
+
+constexpr uint32_t kWordLanes = 64;
+constexpr size_t kInlineScratchBytes = size_t{16} << 10;
+constexpr uint64_t kF64SignMask = 0x8000000000000000ULL;
+constexpr uint64_t kF64MagMask = 0x7fffffffffffffffULL;
+constexpr uint64_t kF64InfBits = 0x7ff0000000000000ULL;
+
+// CAST(INT64 AS DATE) validates via TryFormatDateDays, rejecting year <= 0
+// (days < 0001-01-01 == -719162), strictly tighter than kDateMinDays.
+constexpr int64_t kCastDateMinDays = -719162;
+static_assert(std::chrono::sys_days{std::chrono::year{1} /
+                                    std::chrono::January / 1}
+                  .time_since_epoch()
+                  .count() == kCastDateMinDays);
+
+[[nodiscard]] constexpr uint64_t LowBits(uint32_t n) noexcept {
+  return n >= kWordLanes ? ~uint64_t{0} : ((uint64_t{1} << n) - 1ULL);
+}
+
+[[nodiscard]] constexpr size_t AlignUp(size_t v, size_t align) noexcept {
+  return (v + (align - 1U)) & ~(align - 1U);
+}
+
+[[nodiscard]] constexpr bool IsFiniteF64Bits(uint64_t bits) noexcept {
+  return (bits & kF64InfBits) != kF64InfBits;
+}
+
+[[nodiscard]] constexpr bool IsInfF64Bits(uint64_t bits) noexcept {
+  return (bits & kF64MagMask) == kF64InfBits;
+}
+
+[[nodiscard]] constexpr bool IsNanF64Bits(uint64_t bits) noexcept {
+  return (bits & kF64MagMask) > kF64InfBits;
+}
+
+[[nodiscard]] inline bool IsFatalStatus(const Status& status) noexcept {
+  return MustAbortEvaluation(status) ||
+         status.GetCode() == StatusCode::kCorrupt;
+}
+
+[[nodiscard]] inline bool IsFatalCode(StatusCode code) noexcept {
+  return code == StatusCode::kQueryCanceled ||
+         code == StatusCode::kMemoryLimitExceeded ||
+         code == StatusCode::kTooBigData || code == StatusCode::kNoSpace ||
+         code == StatusCode::kCorrupt;
+}
+
+[[nodiscard]] inline bool BitmapBit(const uint64_t* bm, uint64_t idx) noexcept {
+  return bm != nullptr && ((bm[idx >> 6U] >> (idx & 63U)) & 1ULL) != 0ULL;
+}
+
+[[nodiscard]] inline uint64_t LoadBitmapSlice(const uint64_t* bm,
+                                              uint64_t start,
+                                              uint32_t len) noexcept {
+  if (bm == nullptr || len == 0U) return 0ULL;
+  const uint64_t wi = start >> 6U;
+  const auto bo = static_cast<uint32_t>(start & 63U);
+  uint64_t bits = bm[wi] >> bo;
+  if (bo != 0U && bo + len > kWordLanes) {
+    bits |= bm[wi + 1U] << (kWordLanes - bo);
+  }
+  return bits & LowBits(len);
+}
+
+// Appends `len` (1..64) null bits (already masked to LowBits(len)) at `pos`,
+// flushing completed 64-bit words directly to `dst` without reading it.
+inline void AppendNullBits(uint64_t* dst, uint64_t& pending, uint64_t pos,
+                           uint64_t null_bits, uint32_t len) noexcept {
+  if (len == 0U) return;
+  const auto bo = static_cast<uint32_t>(pos & 63U);
+  if (bo == 0U) {
+    if (len == kWordLanes) {
+      dst[pos >> 6U] = null_bits;
+      pending = 0ULL;
+    } else {
+      pending = null_bits;
+    }
+    return;
+  }
+  const uint64_t merged = pending | (null_bits << bo);
+  if (bo + len >= kWordLanes) {
+    dst[pos >> 6U] = merged;
+    pending = null_bits >> (kWordLanes - bo);
+  } else {
+    pending = merged;
+  }
+}
+
+inline void AppendNullBit(uint64_t* dst, uint64_t& pending, uint64_t pos,
+                          bool is_null) noexcept {
+  const auto bo = static_cast<uint32_t>(pos & 63U);
+  if (is_null) pending |= (uint64_t{1} << bo);
+  if (bo == 63U) {
+    dst[pos >> 6U] = pending;
+    pending = 0ULL;
+  }
+}
+
+template <class Fn>
+inline void ForEachBit(uint64_t mask,
+                       Fn&& fn) noexcept(noexcept(fn(uint32_t{0}))) {
+  while (mask != 0ULL) {
+    const auto lane = static_cast<uint32_t>(std::countr_zero(mask));
+    fn(lane);
+    mask &= mask - 1ULL;
+  }
+}
+
+struct SliceLane {
+  std::string_view view{};
+  // Non-null when `view` is backed by a live StringSlice descriptor in an
+  // input column or LambStageArena (lets RunStageTierC0 avoid extra Borrow()).
+  const StringSlice* desc{nullptr};
+};
+static_assert(std::is_trivially_copyable_v<SliceLane>);
+static_assert(std::is_trivially_copyable_v<Numeric128>);
+static_assert(alignof(SliceLane) <= kTileAlignBytes);
+static_assert(alignof(Numeric128) <= kTileAlignBytes);
+
+struct DerivedEntry {
+  uint64_t key{0};
+  uint32_t slot{0};
+};
+static_assert(std::is_trivially_copyable_v<DerivedEntry>);
+
+// 3-plane SSA slot for up to `lane_cap` (1 or 64) lanes.
+struct Slot {
+  uint64_t null_mask{0};
+  uint64_t err_mask{0};
+  uint64_t mask_bits{0};  // Used when inst.kind == kMask.
+  void* data{nullptr};
+
+  [[nodiscard]] int64_t* I64() const noexcept {
+    return static_cast<int64_t*>(data);
+  }
+  [[nodiscard]] SliceLane* Slice() const noexcept {
+    return static_cast<SliceLane*>(data);
+  }
+  [[nodiscard]] Numeric128* Num() const noexcept {
+    return static_cast<Numeric128*>(data);
+  }
+};
+static_assert(std::is_trivially_copyable_v<Slot>);
+
+// Precomputed layout & metadata for one LambScalar frame inside a shared,
+// grant-accounted scratch buffer (re-bound per frame, zero per-tile alloc).
+struct FrameLayout {
+  size_t total_bytes{0};
+  size_t derived_count{0};
+  bool has_sc{false};
+  bool has_explicit_roots{false};
+};
+
+[[nodiscard]] size_t PayloadElemBytes(const LambScalar::Inst& inst) noexcept {
+  if (!LambScalar::IsValueKind(inst.kind) ||
+      inst.kind == LambScalar::Kind::kNull) {
+    return 0;
+  }
+  if (LambScalar::FixedWidth(inst.type)) return sizeof(int64_t);
+  if (LambScalar::SliceInput(inst.type)) return sizeof(SliceLane);
+  if (inst.type == ValueType::kNumeric) return sizeof(Numeric128);
+  return 0;
+}
+
+constexpr size_t kScalarPayloadAlign =
+    std::max({alignof(int64_t), alignof(SliceLane), alignof(Numeric128)});
+static_assert(kScalarPayloadAlign <= kTileAlignBytes);
+
+[[nodiscard]] bool ComputeFrameLayout(const LambScalar& program,
+                                      uint32_t lane_cap,
+                                      FrameLayout* out) noexcept {
+  const size_t n = program.code.size();
+  const size_t payload_align =
+      lane_cap == kWordLanes ? kTileAlignBytes : kScalarPayloadAlign;
+  size_t off = 0;
+  auto add = [&](size_t bytes, size_t align) noexcept -> bool {
+    if (bytes == 0) return true;
+    if (off > SIZE_MAX - (align - 1U)) return false;
+    const size_t aligned = AlignUp(off, align);
+    if (bytes > SIZE_MAX - aligned) return false;
+    off = aligned + bytes;
+    return true;
+  };
+  if (n > SIZE_MAX / sizeof(Slot) || !add(n * sizeof(Slot), alignof(Slot))) {
+    return false;
+  }
+  const bool has_sc = program.HasShortCircuit();
+  const bool track_roots = has_sc && !program.outputs.empty();
+  if (track_roots && !add(n, 1U)) return false;
+  size_t derived_count = 0;
+  if (program.num_derived > 0) {
+    for (const auto& inst : program.code) {
+      if (inst.kind == LambScalar::Kind::kDerivedFrame) ++derived_count;
+    }
+    if (derived_count > SIZE_MAX / sizeof(DerivedEntry) ||
+        !add(derived_count * sizeof(DerivedEntry), alignof(DerivedEntry))) {
+      return false;
+    }
+  }
+  for (const auto& inst : program.code) {
+    const size_t elem = PayloadElemBytes(inst);
+    if (elem == 0) continue;
+    if (elem > SIZE_MAX / lane_cap || !add(elem * lane_cap, payload_align)) {
+      return false;
+    }
+  }
+  *out = FrameLayout{off, derived_count, has_sc, track_roots};
+  return true;
+}
+
+struct BoundScratch {
+  Slot* slots{nullptr};
+  const uint8_t* is_root{nullptr};
+  const DerivedEntry* derived{nullptr};
+  size_t derived_count{0};
+  bool has_sc{false};
+
+  [[nodiscard]] std::optional<uint32_t> FindDerived(
+      LambScalar::DerivedKind dk, uint32_t src_slot) const noexcept {
+    if (derived_count == 0) return std::nullopt;
+    const uint64_t key = LambScalar::DerivedUseKey(dk, src_slot);
+    for (size_t i = 0; i < derived_count; ++i) {
+      if (derived[i].key == key) return derived[i].slot;
+    }
+    return std::nullopt;
+  }
+};
+
+[[nodiscard]] BoundScratch BindFrameScratch(const LambScalar& program,
+                                            uint32_t lane_cap,
+                                            std::byte* base) noexcept {
+  const size_t n = program.code.size();
+  const size_t payload_align =
+      lane_cap == kWordLanes ? kTileAlignBytes : kScalarPayloadAlign;
+  size_t off = 0;
+  auto take = [&](size_t bytes, size_t align) noexcept -> void* {
+    if (bytes == 0) return nullptr;
+    off = AlignUp(off, align);
+    void* p = base + off;
+    off += bytes;
+    return p;
+  };
+  BoundScratch bs;
+  bs.slots = static_cast<Slot*>(take(n * sizeof(Slot), alignof(Slot)));
+  bs.has_sc = program.HasShortCircuit();
+  if (bs.has_sc && !program.outputs.empty()) {
+    auto* roots = static_cast<uint8_t*>(take(n, 1U));
+    std::memset(roots, 0, n);
+    for (const uint32_t r : program.outputs) roots[r] = 1U;
+    bs.is_root = roots;
+  }
+  if (program.num_derived > 0) {
+    size_t dc = 0;
+    for (const auto& inst : program.code) {
+      if (inst.kind == LambScalar::Kind::kDerivedFrame) ++dc;
+    }
+    if (dc > 0) {
+      auto* entries = static_cast<DerivedEntry*>(
+          take(dc * sizeof(DerivedEntry), alignof(DerivedEntry)));
+      size_t k = 0;
+      for (const auto& inst : program.code) {
+        if (inst.kind == LambScalar::Kind::kDerivedFrame) {
+          entries[k++] = DerivedEntry{
+              LambScalar::DerivedUseKey(inst.GetDerivedKind(), inst.rhs),
+              inst.lhs};
+        }
+      }
+      bs.derived = entries;
+      bs.derived_count = dc;
+    }
+  }
+  for (size_t i = 0; i < n; ++i) {
+    const size_t elem = PayloadElemBytes(program.code[i]);
+    bs.slots[i] =
+        Slot{0ULL, 0ULL, 0ULL,
+             elem == 0 ? nullptr : take(elem * lane_cap, payload_align)};
+  }
+  return bs;
+}
+
+// Small stack-first, TileArena-backed (QueryMemoryGrant-accounted) scratch.
+class ScratchBuffer {
+ public:
+  [[nodiscard]] StatusOr<std::byte*> Acquire(size_t bytes) noexcept {
+    if (bytes <= sizeof(inline_buf_)) return inline_buf_;
+    if (!arena_.has_value()) {
+      try {
+        arena_.emplace();
+      } catch (...) {
+        return Status(StatusCode::kMemoryLimitExceeded);
+      }
+    }
+    ASSIGN_OR_RETURN(void*, raw, arena_->AllocPadded(bytes, false));
+    return static_cast<std::byte*>(raw);
+  }
+
+ private:
+  alignas(kTileAlignBytes) std::byte inline_buf_[kInlineScratchBytes];
+  std::optional<TileArena> arena_;
+};
+
+class ArenaRollbackGuard {
+ public:
+  explicit ArenaRollbackGuard(TileArena& arena) noexcept
+      : arena_(&arena), mark_(arena.Mark()) {}
+  ArenaRollbackGuard(const ArenaRollbackGuard&) = delete;
+  ArenaRollbackGuard& operator=(const ArenaRollbackGuard&) = delete;
+  ~ArenaRollbackGuard() noexcept {
+    if (arena_ != nullptr) arena_->Rewind(mark_);
+  }
+  void Commit() noexcept { arena_ = nullptr; }
+
+ private:
+  TileArena* arena_;
+  TileArena::Watermark mark_;
+};
+
+struct FrameInputSource {
+  // Exactly one mode is active: `tile != nullptr` for ExecuteStageTierC0,
+  // otherwise `raw_inputs` for RunStageTierC0.
+  const TileView* tile{nullptr};
+  std::span<const size_t> tile_slots{};
+  const LambScalar::Input* raw_inputs{nullptr};
+  std::span<const LambScalar::DecimalInput> decimals{};
+  const int64_t* literals{nullptr};
+  const uint32_t* selection{nullptr};
+};
+
+struct EvalOutcome {
+  // Uncatchable abort (fatal error or deferred replay request).
+  bool abort{false};
+  bool is_fatal{false};  // True => `abort_code` is a fatal StatusCode.
+  StatusCode abort_code{StatusCode::kSuccess};
+  uint32_t abort_lane{kWordLanes};
+  // Side-effect-free replay lanes (e.g. kDivMagicI64 kDerivedErrReplay).
+  uint64_t replay_mask{0};
+  // Earliest catchable-turned-uncaught SQL error code observed in this frame.
+  StatusCode sql_err_code{StatusCode::kInvalidArgument};
+  bool arena_dirty{false};
+};
+
+inline void RecordFatal(EvalOutcome& out, LambStageArena* arena,
+                        StatusCode code, uint32_t lane) noexcept {
+  if (arena != nullptr && IsFatalCode(code)) {
+    arena->RecordFailure(code);
+  }
+  out.abort = true;
+  out.is_fatal = true;
+  out.abort_code = code;
+  out.abort_lane = lane;
+}
+
+inline void RecordReplay(EvalOutcome& out, uint32_t lane) noexcept {
+  out.abort = true;
+  out.is_fatal = false;
+  out.abort_code = StatusCode::kRuntimeError;
+  out.abort_lane = lane;
+}
+
+[[nodiscard]] int64_t ReadIntElement(const void* base, size_t idx,
+                                     PhysType pt) noexcept {
+  using enum PhysTypeKind;
+  switch (pt.kind) {
+    case kI1:
+      return static_cast<const uint8_t*>(base)[idx] != 0 ? 1 : 0;
+    case kI8:
+      return pt.is_unsigned
+                 ? static_cast<int64_t>(static_cast<const uint8_t*>(base)[idx])
+                 : static_cast<int64_t>(static_cast<const int8_t*>(base)[idx]);
+    case kI16:
+      return pt.is_unsigned
+                 ? static_cast<int64_t>(static_cast<const uint16_t*>(base)[idx])
+                 : static_cast<int64_t>(static_cast<const int16_t*>(base)[idx]);
+    case kI32:
+      return pt.is_unsigned
+                 ? static_cast<int64_t>(static_cast<const uint32_t*>(base)[idx])
+                 : static_cast<int64_t>(static_cast<const int32_t*>(base)[idx]);
+    case kI64:
+    case kDec64:
+      return static_cast<const int64_t*>(base)[idx];
+    default:
+      return 0;
+  }
+}
+
+[[nodiscard]] bool IsTileColumnCompatible(const TileColumnView& col,
+                                          ValueType expected) noexcept {
+  if (col.encoding == TileEncoding::kRowRef ||
+      col.phys_type.kind == PhysTypeKind::kRowRef ||
+      col.phys_type.kind == PhysTypeKind::kToken ||
+      col.phys_type.kind == PhysTypeKind::kDictCode) {
+    return false;
+  }
+  if (col.is_heterogeneous || col.has_mixed_collation || col.is_json) {
+    return false;
+  }
+  if (col.logical_type == ValueType::kVarChar &&
+      col.collation != Collation::kNone) {
+    return false;
+  }
+  const bool all_null_repr =
+      col.phys_type.kind == PhysTypeKind::kNull ||
+      (col.encoding == TileEncoding::kConst && col.const_is_null);
+  if (all_null_repr) {
+    return col.logical_type == ValueType::kNull || col.logical_type == expected;
+  }
+  if (col.logical_type != expected) return false;
+  using enum PhysTypeKind;
+  const PhysTypeKind pk = col.phys_type.kind;
+  if (pk == kBoxedValue) return true;
+  switch (expected) {
+    case ValueType::kInt64:
+      if (pk == kI64) return !col.phys_type.is_unsigned;
+      return pk == kI1 || pk == kI8 || pk == kI16 || pk == kI32;
+    case ValueType::kDate:
+    case ValueType::kTime:
+      if (pk == kI64) return !col.phys_type.is_unsigned;
+      return pk == kI8 || pk == kI16 || pk == kI32;
+    case ValueType::kDouble:
+      return pk == kF64;
+    case ValueType::kVarChar:
+    case ValueType::kBytes:
+      return pk == kSlice16;
+    case ValueType::kNumeric:
+      if (pk == kDec64 || pk == kDec128) {
+        return col.phys_type.scale <= Numeric128::kMaxNumericScale;
+      }
+      if (pk == kI128) {
+        return col.phys_type.scale == kUnspecifiedDecimalScale ||
+               col.phys_type.scale <= Numeric128::kMaxScale;
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] bool ReadBoxedCell(const Value& cell, ValueType expected,
+                                 Slot& dst, uint32_t lane,
+                                 uint64_t& null_mask) noexcept {
+  if (cell.IsNull()) {
+    null_mask |= (uint64_t{1} << lane);
+    return true;
+  }
+  if (cell.type != expected) return false;
+  switch (expected) {
+    case ValueType::kInt64:
+      if (cell.IsUnsigned()) return false;
+      dst.I64()[lane] = cell.value.int_value;
+      return true;
+    case ValueType::kDate:
+      dst.I64()[lane] = cell.DateDays();
+      return true;
+    case ValueType::kTime:
+      dst.I64()[lane] = cell.AsTimeNanos();
+      return true;
+    case ValueType::kDouble:
+      dst.I64()[lane] = std::bit_cast<int64_t>(cell.value.double_value);
+      return true;
+    case ValueType::kVarChar:
+      if (cell.IsJson() || CollationOf(cell) != Collation::kNone) return false;
+      dst.Slice()[lane] = SliceLane{cell.value.varchar_value, nullptr};
+      return true;
+    case ValueType::kBytes:
+      dst.Slice()[lane] = SliceLane{cell.value.varchar_value, nullptr};
+      return true;
+    case ValueType::kNumeric:
+      if (!cell.IsNumeric()) return false;
+      dst.Num()[lane] = cell.AsNumeric();
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] bool LoadTileInput(const TileColumnView& col, ValueType expected,
+                                 const uint32_t* sel, uint64_t mt_begin,
+                                 uint32_t mt_len, uint64_t active,
+                                 uint64_t uncaught_err, Slot& dst,
+                                 LambStageArena* arena,
+                                 EvalOutcome& outcome) noexcept {
+  dst.err_mask = 0ULL;
+  if (col.phys_type.kind == PhysTypeKind::kNull ||
+      (col.encoding == TileEncoding::kConst && col.const_is_null) ||
+      col.IsAllNull()) {
+    dst.null_mask = active;
+    return true;
+  }
+
+  // Dense flat 8-byte fast path (INT64/DATE/TIME/DOUBLE).
+  if (sel == nullptr && col.encoding == TileEncoding::kFlat &&
+      (col.phys_type.kind == PhysTypeKind::kI64 ||
+       col.phys_type.kind == PhysTypeKind::kF64)) {
+    const uint64_t nm = LoadBitmapSlice(col.null_bm, mt_begin, mt_len) & active;
+    dst.null_mask = nm;
+    const uint64_t nn = active & ~nm;
+    if (nn == 0ULL) return true;
+    const auto* src =
+        static_cast<const std::byte*>(col.data) + mt_begin * sizeof(int64_t);
+    int64_t* out = dst.I64();
+    if (nn == LowBits(mt_len)) {
+      std::memcpy(out, src, static_cast<size_t>(mt_len) * sizeof(int64_t));
+    } else {
+      ForEachBit(nn, [&](uint32_t l) noexcept {
+        std::memcpy(&out[l], src + static_cast<size_t>(l) * sizeof(int64_t),
+                    sizeof(int64_t));
+      });
+    }
+    return true;
+  }
+
+  // Guard boxed/numeric cells against uncaught prior SQL errors on the same
+  // lane so a corrupt cell cannot shadow an earlier SQL error.
+  const bool may_corrupt = col.phys_type.kind == PhysTypeKind::kBoxedValue;
+  const uint64_t read_mask = may_corrupt ? (active & ~uncaught_err) : active;
+  uint64_t nm = active & ~read_mask;
+
+  auto read_elem = [&](const void* base, size_t idx,
+                       uint32_t lane) noexcept -> bool {
+    const PhysTypeKind pk = col.phys_type.kind;
+    if (pk == PhysTypeKind::kBoxedValue) {
+      if (!ReadBoxedCell(static_cast<const Value*>(base)[idx], expected, dst,
+                         lane, nm)) {
+        RecordFatal(outcome, arena, StatusCode::kCorrupt, lane);
+        return false;
+      }
+      return true;
+    }
+    switch (expected) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kTime:
+        dst.I64()[lane] = ReadIntElement(base, idx, col.phys_type);
+        return true;
+      case ValueType::kDouble:
+        dst.I64()[lane] =
+            std::bit_cast<int64_t>(static_cast<const double*>(base)[idx]);
+        return true;
+      case ValueType::kVarChar:
+      case ValueType::kBytes: {
+        const StringSlice& s = static_cast<const StringSlice*>(base)[idx];
+        dst.Slice()[lane] = SliceLane{s.View(), &s};
+        return true;
+      }
+      case ValueType::kNumeric:
+        if (pk == PhysTypeKind::kDec64) {
+          dst.Num()[lane] = Decimal64ToNumeric(
+              static_cast<const int64_t*>(base)[idx], col.phys_type.scale);
+        } else if (pk == PhysTypeKind::kDec128) {
+          dst.Num()[lane] =
+              static_cast<const Decimal128Bits*>(base)[idx].ToNumeric(
+                  col.phys_type.scale);
+        } else {
+          const uint8_t sc = col.phys_type.scale == kUnspecifiedDecimalScale
+                                 ? uint8_t{0}
+                                 : col.phys_type.scale;
+          dst.Num()[lane] =
+              static_cast<const Decimal128Bits*>(base)[idx].ToNumeric(sc);
+        }
+        return true;
+      default:
+        RecordFatal(outcome, arena, StatusCode::kCorrupt, lane);
+        return false;
+    }
+  };
+
+  if (col.encoding == TileEncoding::kConst) {
+    uint64_t m = read_mask;
+    while (m != 0ULL) {
+      const auto l = static_cast<uint32_t>(std::countr_zero(m));
+      m &= m - 1ULL;
+      if (sel != nullptr && sel[mt_begin + l] == kNullRowIndex) {
+        nm |= (uint64_t{1} << l);
+        continue;
+      }
+      if (!read_elem(col.data, 0U, l)) return false;
+    }
+    dst.null_mask = nm;
+    return true;
+  }
+
+  uint32_t rle_cursor = UINT32_MAX;
+  uint64_t m = read_mask;
+  while (m != 0ULL) {
+    const auto l = static_cast<uint32_t>(std::countr_zero(m));
+    m &= m - 1ULL;
+    const uint32_t pr = sel != nullptr ? sel[mt_begin + l]
+                                       : static_cast<uint32_t>(mt_begin + l);
+    if (pr == kNullRowIndex || col.IsNullPhysical(pr)) {
+      nm |= (uint64_t{1} << l);
+      continue;
+    }
+    switch (col.encoding) {
+      case TileEncoding::kFlat:
+        if (!read_elem(col.data, pr, l)) return false;
+        break;
+      case TileEncoding::kDict:
+        if (!read_elem(col.meta.dict.values, col.DictCodeAt(pr), l)) {
+          return false;
+        }
+        break;
+      case TileEncoding::kRle: {
+        uint32_t run = 0;
+        if (sel == nullptr) {
+          if (rle_cursor == UINT32_MAX) {
+            rle_cursor = col.RleRunIndex(pr);
+          } else {
+            while (pr >= col.meta.rle.run_ends[rle_cursor]) ++rle_cursor;
+          }
+          run = rle_cursor;
+        } else {
+          run = col.RleRunIndex(pr);
+        }
+        if (!read_elem(col.data, run, l)) return false;
+        break;
+      }
+      case TileEncoding::kForBp: {
+        const int64_t v = col.ForBpValueAt(pr);
+        if (expected == ValueType::kNumeric) {
+          dst.Num()[l] = Decimal64ToNumeric(v, col.phys_type.scale);
+        } else {
+          dst.I64()[l] = v;
+        }
+        break;
+      }
+      case TileEncoding::kConst:
+      case TileEncoding::kRowRef:
+        RecordFatal(outcome, arena, StatusCode::kCorrupt, l);
+        return false;
+    }
+  }
+  dst.null_mask = nm;
+  return true;
+}
+
+[[nodiscard]] bool LoadRawInput(const LambScalar::Input& in,
+                                LambScalar::DecimalInput dec,
+                                ValueType expected, const uint32_t* sel,
+                                uint64_t mt_begin, uint32_t mt_len,
+                                uint64_t active, uint64_t uncaught_err,
+                                Slot& dst, LambStageArena* arena,
+                                EvalOutcome& outcome) noexcept {
+  dst.err_mask = 0ULL;
+  if (sel == nullptr && in.values != nullptr &&
+      LambScalar::FixedWidth(expected)) {
+    const uint64_t nm = LoadBitmapSlice(in.nulls, mt_begin, mt_len) & active;
+    dst.null_mask = nm;
+    const uint64_t nn = active & ~nm;
+    if (nn == 0ULL) return true;
+    const auto* src =
+        static_cast<const std::byte*>(in.values) + mt_begin * sizeof(int64_t);
+    int64_t* out = dst.I64();
+    if (nn == LowBits(mt_len)) {
+      std::memcpy(out, src, static_cast<size_t>(mt_len) * sizeof(int64_t));
+    } else {
+      ForEachBit(nn, [&](uint32_t l) noexcept {
+        std::memcpy(&out[l], src + static_cast<size_t>(l) * sizeof(int64_t),
+                    sizeof(int64_t));
+      });
+    }
+    return true;
+  }
+
+  const bool guard_uncaught =
+      expected == ValueType::kNumeric || in.values == nullptr;
+  const uint64_t read_mask = guard_uncaught ? (active & ~uncaught_err) : active;
+  uint64_t nm = active & ~read_mask;
+  uint64_t m = read_mask;
+  while (m != 0ULL) {
+    const auto l = static_cast<uint32_t>(std::countr_zero(m));
+    m &= m - 1ULL;
+    uint64_t pr = mt_begin + l;
+    if (sel != nullptr) {
+      const uint32_t mapped = sel[pr];
+      if (mapped == kNullRowIndex) {
+        nm |= (uint64_t{1} << l);
+        continue;
+      }
+      pr = mapped;
+    }
+    if (BitmapBit(in.nulls, pr)) {
+      nm |= (uint64_t{1} << l);
+      continue;
+    }
+    if (in.values == nullptr) {
+      RecordFatal(outcome, arena, StatusCode::kCorrupt, l);
+      return false;
+    }
+    if (LambScalar::FixedWidth(expected)) {
+      std::memcpy(
+          &dst.I64()[l],
+          static_cast<const std::byte*>(in.values) + pr * sizeof(int64_t),
+          sizeof(int64_t));
+    } else if (LambScalar::SliceInput(expected)) {
+      const StringSlice* s = &static_cast<const StringSlice*>(in.values)[pr];
+      dst.Slice()[l] = SliceLane{s->View(), s};
+    } else {
+      if (dec.layout == DecimalLayout::kDec64) {
+        dst.Num()[l] = Decimal64ToNumeric(
+            static_cast<const int64_t*>(in.values)[pr], dec.scale);
+      } else if (dec.layout == DecimalLayout::kDec128) {
+        dst.Num()[l] =
+            static_cast<const Decimal128Bits*>(in.values)[pr].ToNumeric(
+                dec.scale);
+      } else {
+        const Value& cell = static_cast<const Value*>(in.values)[pr];
+        if (!cell.IsNumeric()) {
+          RecordFatal(outcome, arena, StatusCode::kCorrupt, l);
+          return false;
+        }
+        dst.Num()[l] = cell.AsNumeric();
+      }
+    }
+  }
+  dst.null_mask = nm;
+  return true;
+}
+
+[[nodiscard]] inline double LaneAsDouble(const Slot& s, ValueType type,
+                                         uint32_t lane) noexcept {
+  const int64_t bits = s.I64()[lane];
+  return type == ValueType::kDouble ? std::bit_cast<double>(bits)
+                                    : static_cast<double>(bits);
+}
+
+inline void CopySlotLanes(Slot& dst, ValueType dst_type, const Slot& src,
+                          ValueType src_type, uint64_t mask) noexcept {
+  if (mask == 0ULL) return;
+  if (LambScalar::FixedWidth(dst_type)) {
+    int64_t* d = dst.I64();
+    const int64_t* s = src.I64();
+    if (dst_type == ValueType::kDouble && src_type != ValueType::kDouble) {
+      ForEachBit(mask, [&](uint32_t l) noexcept {
+        d[l] = std::bit_cast<int64_t>(static_cast<double>(s[l]));
+      });
+    } else {
+      ForEachBit(mask, [&](uint32_t l) noexcept { d[l] = s[l]; });
+    }
+  } else if (LambScalar::SliceInput(dst_type)) {
+    SliceLane* d = dst.Slice();
+    const SliceLane* s = src.Slice();
+    ForEachBit(mask, [&](uint32_t l) noexcept { d[l] = s[l]; });
+  } else {
+    Numeric128* d = dst.Num();
+    const Numeric128* s = src.Num();
+    ForEachBit(mask, [&](uint32_t l) noexcept { d[l] = s[l]; });
+  }
+}
+
+[[nodiscard]] inline int64_t ExtractDatePart(ScalarFunctionId part,
+                                             int64_t safe_days) noexcept {
+  using enum ScalarFunctionId;
+  if (part == kExtractHour || part == kExtractMinute ||
+      part == kExtractSecond || part == kExtractMillisecond ||
+      part == kExtractMicrosecond || part == kExtractNanosecond) {
+    return 0;
+  }
+  constexpr int64_t kWeekShift = ((-kDateMinDays + 6) / 7) * 7;
+  auto weekday = [safe_days](int64_t epoch) noexcept -> int64_t {
+    return static_cast<int64_t>(
+        static_cast<uint64_t>(safe_days + kWeekShift + epoch) % 7ULL);
+  };
+  if (part == kExtractDayofweek || part == kExtractWeekday) {
+    return weekday(part == kExtractDayofweek ? 4 : 3) + 1;
+  }
+  const bool iso = part == kExtractIsoyear || part == kExtractIsoweek;
+  const int64_t days = iso ? (safe_days + 3 - weekday(3)) : safe_days;
+  const int64_t z = days + 719468;
+  const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  const auto doe = static_cast<uint64_t>(z - era * 146097);
+  const uint64_t yoe =
+      (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
+  const int64_t y = static_cast<int64_t>(yoe) + era * 400;
+  const uint64_t doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
+  const uint64_t mp = (5ULL * doy + 2ULL) / 153ULL;
+  const uint64_t d = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
+  const uint64_t m = mp < 10ULL ? (mp + 3ULL) : (mp - 9ULL);
+  if (part == kExtractMonth) return static_cast<int64_t>(m);
+  if (part == kExtractDay) return static_cast<int64_t>(d);
+  if (part == kExtractQuarter) return static_cast<int64_t>((m + 2ULL) / 3ULL);
+  const bool jan_feb = m <= 2ULL;
+  const int64_t year = y + (jan_feb ? 1 : 0);
+  if (part == kExtractYear || part == kExtractIsoyear) return year;
+  const bool leap = (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0));
+  const uint64_t ordinal =
+      jan_feb ? (doy - 306ULL) : (doy + 59ULL + (leap ? 1ULL : 0ULL));
+  if (part == kExtractDayofyear) return static_cast<int64_t>(ordinal + 1ULL);
+  if (part == kExtractIsoweek) {
+    return static_cast<int64_t>(ordinal / 7ULL + 1ULL);
+  }
+  return static_cast<int64_t>(
+      (ordinal + 7ULL - static_cast<uint64_t>(weekday(4))) / 7ULL);
+}
+
+// Writes a StatusOr<Value> produced by a scalar helper into `dst[lane]`,
+// matching `FixedResult` in expression/jit.cpp. Returns false on abort.
+template <class Invoke>
+[[nodiscard]] bool StoreHelperValue(ValueType expected, bool safe_to_null,
+                                    uint32_t lane, Slot& dst,
+                                    uint64_t& null_mask, uint64_t& err_mask,
+                                    LambStageArena* arena, EvalOutcome& outcome,
+                                    Invoke&& invoke) noexcept {
+  const uint64_t bit = uint64_t{1} << lane;
+  try {
+    StatusOr<Value> res = invoke();
+    if (!res.HasValue()) {
+      const Status& st = res.GetStatus();
+      if (IsFatalStatus(st)) {
+        RecordFatal(outcome, arena, st.GetCode(), lane);
+        return false;
+      }
+      if (safe_to_null) {
+        null_mask |= bit;
+      } else {
+        err_mask |= bit;
+        outcome.sql_err_code = st.GetCode();
+      }
+      return true;
+    }
+    const Value& v = res.Value();
+    if (v.IsNull()) {
+      null_mask |= bit;
+      return true;
+    }
+    if (v.type != expected) {
+      RecordFatal(outcome, arena, StatusCode::kCorrupt, lane);
+      return false;
+    }
+    switch (expected) {
+      case ValueType::kNumeric:
+        dst.Num()[lane] = v.AsNumeric();
+        return true;
+      case ValueType::kDouble:
+        dst.I64()[lane] = std::bit_cast<int64_t>(v.value.double_value);
+        return true;
+      case ValueType::kDate:
+        dst.I64()[lane] = v.DateDays();
+        return true;
+      case ValueType::kTime:
+        dst.I64()[lane] = v.AsTimeNanos();
+        return true;
+      case ValueType::kInt64:
+        dst.I64()[lane] = v.value.int_value;
+        return true;
+      default:
+        RecordFatal(outcome, arena, StatusCode::kCorrupt, lane);
+        return false;
+    }
+  } catch (const std::bad_alloc&) {
+    RecordFatal(outcome, arena, StatusCode::kMemoryLimitExceeded, lane);
+    return false;
+  } catch (...) {
+    RecordReplay(outcome, lane);
+    return false;
+  }
+}
+
+[[nodiscard]] inline bool CompareSliceOrdered(BinaryOperation op,
+                                              std::string_view l,
+                                              std::string_view r) noexcept {
+  using enum BinaryOperation;
+  switch (op) {
+    case kEquals:
+      return l == r;
+    case kNotEquals:
+      return l != r;
+    case kLessThan:
+      return l < r;
+    case kLessThanEquals:
+      return l <= r;
+    case kGreaterThan:
+      return l > r;
+    case kGreaterThanEquals:
+      return l >= r;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] inline bool CompareI64Ordered(BinaryOperation op, int64_t l,
+                                            int64_t r) noexcept {
+  using enum BinaryOperation;
+  switch (op) {
+    case kEquals:
+      return l == r;
+    case kNotEquals:
+      return l != r;
+    case kLessThan:
+      return l < r;
+    case kLessThanEquals:
+      return l <= r;
+    case kGreaterThan:
+      return l > r;
+    case kGreaterThanEquals:
+      return l >= r;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] inline bool CompareF64Ordered(BinaryOperation op, double l,
+                                            double r) noexcept {
+  using enum BinaryOperation;
+  switch (op) {
+    case kEquals:
+      return l == r;
+    case kNotEquals:
+      return l != r;  // UNE: NaN != x is true.
+    case kLessThan:
+      return l < r;
+    case kLessThanEquals:
+      return l <= r;
+    case kGreaterThan:
+      return l > r;
+    case kGreaterThanEquals:
+      return l >= r;
+    default:
+      return false;
+  }
+}
+
+inline void EvalIntDivMod(bool is_mod, const Slot& lhs, const Slot& rhs,
+                          uint64_t nn, const LambScalar& program,
+                          uint32_t rhs_id, const BoundScratch& scratch,
+                          const int64_t* literals, int64_t* dst,
+                          uint64_t& err_mask, uint64_t& replay_mask) noexcept {
+  if (nn == 0ULL) return;
+  if (program.code[rhs_id].kind == LambScalar::Kind::kFrameSlot &&
+      literals != nullptr) {
+    if (const auto dslot = scratch.FindDerived(
+            LambScalar::DerivedKind::kDivMagicI64, program.code[rhs_id].lhs)) {
+      const size_t off = program.DerivedWordOffset(*dslot);
+      const uint64_t w1 = std::bit_cast<uint64_t>(literals[off + 1U]);
+      const auto tag = static_cast<int64_t>(
+          (w1 & LambScalar::kDivMagicErrMask) >> LambScalar::kDivMagicErrShift);
+      if (tag == LambScalar::kDerivedErrSql) {
+        err_mask |= nn;
+        return;
+      }
+      if (tag != LambScalar::kDerivedErrOk) {
+        replay_mask |= nn;
+        ForEachBit(nn, [&](uint32_t l) noexcept { dst[l] = 0; });
+        return;
+      }
+    }
+  }
+  const int64_t* lv = lhs.I64();
+  const int64_t* rv = rhs.I64();
+  ForEachBit(nn, [&](uint32_t l) noexcept {
+    const int64_t a = lv[l];
+    const int64_t b = rv[l];
+    if (b == 0 || (a == INT64_MIN && b == -1)) {
+      err_mask |= (uint64_t{1} << l);
+      return;
+    }
+    dst[l] = is_mod ? (a % b) : (a / b);
+  });
+}
+
+inline void EvalIntShift(bool left, const Slot& lhs, const Slot& rhs,
+                         uint64_t nn, int64_t* dst,
+                         uint64_t& err_mask) noexcept {
+  const int64_t* lv = lhs.I64();
+  const int64_t* rv = rhs.I64();
+  ForEachBit(nn, [&](uint32_t l) noexcept {
+    const int64_t sh = rv[l];
+    if (sh < 0) {
+      err_mask |= (uint64_t{1} << l);
+      return;
+    }
+    if (sh >= 64) {
+      dst[l] = 0;
+      return;
+    }
+    const uint64_t u = std::bit_cast<uint64_t>(lv[l]);
+    const auto amt = static_cast<uint32_t>(sh);
+    dst[l] = std::bit_cast<int64_t>(left ? (u << amt) : (u >> amt));
+  });
+}
+
+inline void EvalDoubleArith(BinaryOperation op, const Slot& lhs,
+                            ValueType lhs_type, const Slot& rhs,
+                            ValueType rhs_type, uint64_t nn, int64_t* dst,
+                            uint64_t& fail_mask) noexcept {
+  ForEachBit(nn, [&](uint32_t l) noexcept {
+    const double lf = LaneAsDouble(lhs, lhs_type, l);
+    const double rf = LaneAsDouble(rhs, rhs_type, l);
+    double d = 0.0;
+    switch (op) {
+      case BinaryOperation::kAdd:
+        d = lf + rf;
+        break;
+      case BinaryOperation::kSubtract:
+        d = lf - rf;
+        break;
+      case BinaryOperation::kMultiply:
+        d = lf * rf;
+        break;
+      case BinaryOperation::kDivide:
+        if (rf == 0.0) {
+          fail_mask |= (uint64_t{1} << l);
+          return;
+        }
+        d = lf / rf;
+        break;
+      default:
+        fail_mask |= (uint64_t{1} << l);
+        return;
+    }
+    const uint64_t lfb = std::bit_cast<uint64_t>(lf);
+    const uint64_t rfb = std::bit_cast<uint64_t>(rf);
+    const uint64_t db = std::bit_cast<uint64_t>(d);
+    if (IsFiniteF64Bits(lfb) && IsFiniteF64Bits(rfb) && IsInfF64Bits(db)) {
+      fail_mask |= (uint64_t{1} << l);
+      return;
+    }
+    dst[l] = std::bit_cast<int64_t>(db);
+  });
+}
+
+inline void EvalIntArith(BinaryOperation op, const Slot& lhs, const Slot& rhs,
+                         uint64_t nn, bool check_date, int64_t* dst,
+                         uint64_t& fail_mask) noexcept {
+  const int64_t* lv = lhs.I64();
+  const int64_t* rv = rhs.I64();
+  ForEachBit(nn, [&](uint32_t l) noexcept {
+    int64_t res = 0;
+    bool ovf = false;
+    if (op == BinaryOperation::kAdd) {
+      ovf = __builtin_add_overflow(lv[l], rv[l], &res);
+    } else if (op == BinaryOperation::kSubtract) {
+      ovf = __builtin_sub_overflow(lv[l], rv[l], &res);
+    } else {
+      ovf = __builtin_mul_overflow(lv[l], rv[l], &res);
+    }
+    if (ovf || (check_date && (res < kDateMinDays || res > kDateMaxDays))) {
+      fail_mask |= (uint64_t{1} << l);
+      return;
+    }
+    dst[l] = res;
+  });
+}
+
+[[nodiscard]] bool EvalConcatN(const LambScalar& program, size_t id,
+                               const Slot* slots, uint64_t call_act, Slot& dst,
+                               uint64_t& err_mask, LambStageArena* arena,
+                               EvalOutcome& outcome) noexcept {
+  const uint8_t arity = program.code[id].arity;
+  std::array<std::string_view, UINT8_MAX> parts;
+  uint64_t m = call_act;
+  while (m != 0ULL) {
+    const auto l = static_cast<uint32_t>(std::countr_zero(m));
+    m &= m - 1ULL;
+    size_t non_empty = 0;
+    const SliceLane* sole = nullptr;
+    const SliceLane* first_desc = nullptr;
+    for (uint8_t k = 0; k < arity; ++k) {
+      const SliceLane& sl = slots[program.CallArg(id, k)].Slice()[l];
+      parts[k] = sl.view;
+      if (first_desc == nullptr && sl.desc != nullptr) first_desc = &sl;
+      if (!sl.view.empty()) {
+        ++non_empty;
+        sole = &sl;
+      }
+    }
+    if (non_empty == 0U && first_desc != nullptr) {
+      dst.Slice()[l] = *first_desc;
+      continue;
+    }
+    if (non_empty == 1U && sole != nullptr && sole->desc != nullptr &&
+        sole->view.size() <= UINT32_MAX) {
+      dst.Slice()[l] = *sole;
+      continue;
+    }
+    if (arena == nullptr) {
+      RecordFatal(outcome, nullptr, StatusCode::kCorrupt, l);
+      return false;
+    }
+    outcome.arena_dirty = true;
+    const StringSlice* out = arena->ConcatMany({parts.data(), arity});
+    if (out == nullptr) {
+      const Status st = arena->GetStatus();
+      if (IsFatalStatus(st)) {
+        RecordFatal(outcome, arena, st.GetCode(), l);
+        return false;
+      }
+      err_mask |= (uint64_t{1} << l);
+      outcome.sql_err_code = st.GetCode();
+      continue;
+    }
+    dst.Slice()[l] = SliceLane{out->View(), out};
+  }
+  return true;
+}
+
+inline void EvalGreatestLeastN(const LambScalar& program, size_t id,
+                               const Slot* slots, uint64_t nn,
+                               Slot& dst) noexcept {
+  const auto& inst = program.code[id];
+  const bool find_max = inst.builtin == ScalarFunctionId::kGreatest;
+  const uint8_t arity = inst.arity;
+  int64_t* out = dst.I64();
+  if (inst.type == ValueType::kInt64) {
+    ForEachBit(nn, [&](uint32_t l) noexcept {
+      int64_t best = slots[inst.lhs].I64()[l];
+      for (uint8_t k = 1; k < arity; ++k) {
+        const int64_t v = slots[program.CallArg(id, k)].I64()[l];
+        if (find_max ? (v > best) : (v < best)) best = v;
+      }
+      out[l] = best;
+    });
+    return;
+  }
+  const int64_t qnan_bits =
+      std::bit_cast<int64_t>(std::numeric_limits<double>::quiet_NaN());
+  ForEachBit(nn, [&](uint32_t l) noexcept {
+    double best = LaneAsDouble(slots[inst.lhs], program.code[inst.lhs].type, l);
+    if (std::isnan(best)) {
+      out[l] = qnan_bits;
+      return;
+    }
+    for (uint8_t k = 1; k < arity; ++k) {
+      const uint32_t aid = program.CallArg(id, k);
+      const double v = LaneAsDouble(slots[aid], program.code[aid].type, l);
+      if (std::isnan(v)) {
+        out[l] = qnan_bits;
+        return;
+      }
+      if (find_max ? (v > best) : (v < best)) best = v;
+    }
+    out[l] = std::bit_cast<int64_t>(best);
+  });
+}
+
+[[nodiscard]] Value ReadNumericOrFixedValue(const Slot& s, ValueType type,
+                                            uint32_t lane, bool is_null) {
+  if (is_null || type == ValueType::kNull) return Value();
+  if (type == ValueType::kNumeric) return Value::Numeric(s.Num()[lane]);
+  return LambScalar::FixedValue(type, s.I64()[lane]);
+}
+
+[[nodiscard]] bool EvalFrame(const LambScalar& program,
+                             const FrameInputSource& src,
+                             const BoundScratch& scratch, uint64_t mt_begin,
+                             uint32_t mt_len, uint64_t root_active,
+                             LambStageArena* arena,
+                             EvalOutcome& outcome) noexcept {
+  using enum LambScalar::Kind;
+  Slot* const slots = scratch.slots;
+  const size_t n = program.code.size();
+  uint64_t uncaught_err = 0ULL;
+  auto note_uncaught = [&](size_t id, uint64_t err) noexcept {
+    if (!scratch.has_sc ||
+        (scratch.is_root != nullptr && scratch.is_root[id] != 0U)) {
+      uncaught_err |= err;
+    }
+  };
+  auto clamp_date = [](Slot& s, uint64_t active) noexcept {
+    const uint64_t live = active & ~s.null_mask & ~s.err_mask;
+    int64_t* d = s.I64();
+    ForEachBit(live, [&](uint32_t l) noexcept {
+      d[l] = std::clamp(d[l], kDateMinDays, kDateMaxDays);
+    });
+  };
+
+  for (size_t id = 0; id < n; ++id) {
+    const LambScalar::Inst& inst = program.code[id];
+    Slot& dst = slots[id];
+    if (inst.kind == kDerivedFrame) {
+      dst.null_mask = 0ULL;
+      dst.err_mask = 0ULL;
+      continue;
+    }
+    const uint32_t mid = program.MaskOf(id);
+    const uint64_t active =
+        mid == LambScalar::kRootMask ? root_active : slots[mid - 1U].mask_bits;
+    if (active == 0ULL) {
+      dst.null_mask = 0ULL;
+      dst.err_mask = 0ULL;
+      dst.mask_bits = 0ULL;
+      continue;
+    }
+
+    // Shared NUMERIC path (mirrors expression/jit.cpp EmitStage).
+    const bool two_args = inst.kind == kBinary || inst.kind == kNullIf ||
+                          (inst.kind == kCallBuiltin && inst.arity == 2);
+    if ((two_args || inst.kind == kUnary || LambScalar::IsCast(inst.kind) ||
+         inst.kind == kCallBuiltin) &&
+        !(inst.kind == kUnary && (inst.unary == UnaryOperation::kIsNull ||
+                                  inst.unary == UnaryOperation::kIsNotNull)) &&
+        program.code[inst.lhs].type != ValueType::kVarChar &&
+        (inst.type == ValueType::kNumeric ||
+         program.code[inst.lhs].type == ValueType::kNumeric ||
+         (two_args && program.code[inst.rhs].type == ValueType::kNumeric))) {
+      const Slot& lhs = slots[inst.lhs];
+      const ValueType lt = program.code[inst.lhs].type;
+      const uint64_t l_err = lhs.err_mask & active;
+      const uint64_t r_err =
+          two_args ? (slots[inst.rhs].err_mask & (active & ~l_err)) : 0ULL;
+      uint64_t err = l_err | r_err;
+      const uint64_t ok = active & ~err;
+      const uint64_t call_act = ok & ~uncaught_err;
+      const ValueType rt =
+          two_args ? program.code[inst.rhs].type : ValueType::kNull;
+      const Slot& rhs = two_args ? slots[inst.rhs] : lhs;
+      const bool is_nullif = inst.kind == kNullIf;
+      LambScalar::Inst eval_inst = inst;
+      if (is_nullif) {
+        eval_inst.kind = kBinary;
+        eval_inst.type = ValueType::kInt64;
+      }
+      if (is_nullif) {
+        uint64_t eq_true = 0ULL;
+        const uint64_t nn = call_act & ~lhs.null_mask & ~rhs.null_mask;
+        uint64_t m = nn;
+        while (m != 0ULL) {
+          const auto l = static_cast<uint32_t>(std::countr_zero(m));
+          m &= m - 1ULL;
+          int64_t eq_word = 0;
+          Slot tmp{0ULL, 0ULL, 0ULL, &eq_word};
+          uint64_t tmp_null = 0ULL;
+          uint64_t tmp_err = 0ULL;
+          if (!StoreHelperValue(
+                  ValueType::kInt64, false, 0U, tmp, tmp_null, tmp_err, arena,
+                  outcome, [&] {
+                    return EvaluateLambNumeric(
+                        eval_inst, ReadNumericOrFixedValue(lhs, lt, l, false),
+                        ReadNumericOrFixedValue(rhs, rt, l, false));
+                  })) {
+            outcome.abort_lane = l;
+            return false;
+          }
+          if (tmp_err != 0ULL) {
+            err |= (uint64_t{1} << l);
+          } else if (tmp_null == 0ULL && eq_word != 0) {
+            eq_true |= (uint64_t{1} << l);
+          }
+        }
+        const uint64_t live_ok = active & ~err;
+        dst.err_mask = err;
+        dst.null_mask =
+            ((lhs.null_mask & live_ok) | eq_true | (live_ok & uncaught_err)) &
+            ~err;
+        CopySlotLanes(dst, inst.type, lhs, lt, live_ok & ~dst.null_mask);
+      } else {
+        uint64_t nm = ok & uncaught_err;
+        uint64_t m = call_act;
+        while (m != 0ULL) {
+          const auto l = static_cast<uint32_t>(std::countr_zero(m));
+          m &= m - 1ULL;
+          const bool ln = ((lhs.null_mask >> l) & 1ULL) != 0ULL;
+          const bool rn = two_args && (((rhs.null_mask >> l) & 1ULL) != 0ULL);
+          if (!StoreHelperValue(
+                  inst.type, false, l, dst, nm, err, arena, outcome, [&] {
+                    return EvaluateLambNumeric(
+                        eval_inst, ReadNumericOrFixedValue(lhs, lt, l, ln),
+                        two_args ? ReadNumericOrFixedValue(rhs, rt, l, rn)
+                                 : Value());
+                  })) {
+            return false;
+          }
+        }
+        dst.err_mask = err;
+        dst.null_mask = nm & ~err;
+      }
+      if (inst.type == ValueType::kDate) clamp_date(dst, active);
+      note_uncaught(id, dst.err_mask);
+      continue;
+    }
+
+    switch (inst.kind) {
+      case kInput: {
+        if (src.tile != nullptr) {
+          const TileColumnView& col = src.tile->Col(src.tile_slots[inst.lhs]);
+          if (!LoadTileInput(col, inst.type, src.selection, mt_begin, mt_len,
+                             active, uncaught_err, dst, arena, outcome)) {
+            return false;
+          }
+        } else {
+          const LambScalar::DecimalInput dec = inst.lhs < src.decimals.size()
+                                                   ? src.decimals[inst.lhs]
+                                                   : LambScalar::DecimalInput{};
+          if (!LoadRawInput(src.raw_inputs[inst.lhs], dec, inst.type,
+                            src.selection, mt_begin, mt_len, active,
+                            uncaught_err, dst, arena, outcome)) {
+            return false;
+          }
+        }
+        break;
+      }
+      case kFrameSlot:
+      case kImm: {
+        const bool is_imm = inst.kind == kImm;
+        dst.err_mask = 0ULL;
+        if (LambScalar::FixedWidth(inst.type)) {
+          const int64_t bits =
+              is_imm ? program.imm_words[inst.lhs] : src.literals[inst.lhs];
+          int64_t* out = dst.I64();
+          ForEachBit(active, [&](uint32_t l) noexcept { out[l] = bits; });
+          dst.null_mask = 0ULL;
+        } else if (LambScalar::SliceInput(inst.type)) {
+          std::string_view sv;
+          if (is_imm) {
+            sv = program.ImmText(inst);
+          } else {
+            const int64_t off = src.literals[inst.lhs];
+            const int64_t* body = off >= 0 ? (src.literals + off) : nullptr;
+            if (body == nullptr || *body < 0) {
+              const uint64_t call_act = active & ~uncaught_err;
+              if (call_act != 0ULL) {
+                RecordFatal(outcome, arena, StatusCode::kCorrupt,
+                            static_cast<uint32_t>(std::countr_zero(call_act)));
+                return false;
+              }
+              dst.null_mask = active;
+              break;
+            }
+            sv = LambScalar::LiteralText(body);
+          }
+          SliceLane* out = dst.Slice();
+          const SliceLane sl{sv, nullptr};
+          ForEachBit(active, [&](uint32_t l) noexcept { out[l] = sl; });
+          dst.null_mask = 0ULL;
+        } else {
+          // kNumeric: {hi, lo, scale}.
+          if (is_imm) {
+            const int64_t* body = program.imm_words.data() + inst.lhs;
+            const Numeric128 val =
+                Numeric128::FromRaw(body[0], std::bit_cast<uint64_t>(body[1]),
+                                    static_cast<uint8_t>(body[2]));
+            Numeric128* out = dst.Num();
+            ForEachBit(active, [&](uint32_t l) noexcept { out[l] = val; });
+            dst.null_mask = 0ULL;
+          } else {
+            const uint64_t call_act = active & ~uncaught_err;
+            dst.null_mask = active & uncaught_err;
+            if (call_act != 0ULL) {
+              const int64_t off = src.literals[inst.lhs];
+              if (off < 0) {
+                RecordFatal(outcome, arena, StatusCode::kCorrupt,
+                            static_cast<uint32_t>(std::countr_zero(call_act)));
+                return false;
+              }
+              const int64_t* body = src.literals + off;
+              const uint64_t sc = std::bit_cast<uint64_t>(body[2]);
+              if (sc > Numeric128::kMaxScale) {
+                RecordFatal(outcome, arena, StatusCode::kCorrupt,
+                            static_cast<uint32_t>(std::countr_zero(call_act)));
+                return false;
+              }
+              const Numeric128 val =
+                  Numeric128::FromRaw(body[0], std::bit_cast<uint64_t>(body[1]),
+                                      static_cast<uint8_t>(sc));
+              Numeric128* out = dst.Num();
+              ForEachBit(call_act, [&](uint32_t l) noexcept { out[l] = val; });
+            }
+          }
+        }
+        break;
+      }
+      case kDerivedFrame:
+        break;
+      case kMask: {
+        using MO = LambScalar::MaskOp;
+        const Slot& s = slots[inst.lhs];
+        const uint64_t ok = active & ~s.err_mask;
+        const MO mop = inst.GetMaskOp();
+        uint64_t res = 0ULL;
+        if (mop == MO::kOnOk) {
+          res = ok;
+        } else if (mop == MO::kOnError) {
+          res = active & s.err_mask;
+        } else if (mop == MO::kIsNull) {
+          res = ok & s.null_mask;
+        } else {
+          const uint64_t sn = ok & s.null_mask;
+          const uint64_t snn = ok & ~sn;
+          uint64_t nz = 0ULL;
+          if (snn != 0ULL) {
+            const int64_t* v = s.I64();
+            ForEachBit(snn, [&](uint32_t l) noexcept {
+              if (v[l] != 0) nz |= (uint64_t{1} << l);
+            });
+          }
+          switch (mop) {
+            case MO::kIsTrue:
+              res = nz;
+              break;
+            case MO::kIsNotTrue:
+            case MO::kOrRight:
+              res = sn | (snn & ~nz);
+              break;
+            case MO::kAndRight:
+              res = sn | nz;
+              break;
+            default:
+              break;
+          }
+        }
+        dst.mask_bits = res;
+        dst.null_mask = 0ULL;
+        dst.err_mask = 0ULL;
+        continue;
+      }
+      case kNull:
+        dst.null_mask = active;
+        dst.err_mask = 0ULL;
+        continue;
+      case kCheckBool: {
+        const Slot& s = slots[inst.lhs];
+        uint64_t err = s.err_mask & active;
+        const uint64_t ok = active & ~err;
+        const uint64_t sn = s.null_mask & ok;
+        const uint64_t snn = ok & ~sn;
+        const int64_t* sv = s.I64();
+        int64_t* out = dst.I64();
+        ForEachBit(snn, [&](uint32_t l) noexcept {
+          const int64_t v = sv[l];
+          if (std::bit_cast<uint64_t>(v) > 1ULL) {
+            err |= (uint64_t{1} << l);
+          }
+          out[l] = v & 1;
+        });
+        dst.null_mask = sn;
+        dst.err_mask = err;
+        break;
+      }
+      case kEmptyIn: {
+        const uint64_t err = slots[inst.lhs].err_mask & active;
+        int64_t* out = dst.I64();
+        ForEachBit(active & ~err, [&](uint32_t l) noexcept { out[l] = 0; });
+        dst.null_mask = 0ULL;
+        dst.err_mask = err;
+        break;
+      }
+      case kInSet: {
+        const Slot& s = slots[inst.lhs];
+        const uint64_t err = s.err_mask & active;
+        const uint64_t ok = active & ~err;
+        const uint64_t sn = s.null_mask & ok;
+        const uint64_t call_act = ok & ~sn & ~uncaught_err;
+        uint64_t nm = sn | (ok & ~sn & uncaught_err);
+        if (call_act != 0ULL) {
+          const auto dslot = scratch.FindDerived(
+              LambScalar::DerivedKind::kInSetDesc, inst.rhs);
+          if (!dslot.has_value()) {
+            RecordReplay(outcome,
+                         static_cast<uint32_t>(std::countr_zero(call_act)));
+            return false;
+          }
+          const size_t off = program.DerivedWordOffset(*dslot);
+          const auto* set =
+              std::bit_cast<const CompiledInConstantSet*>(src.literals[off]);
+          const int64_t err_tag = src.literals[off + 1U];
+          // Matches jit.cpp: any non-zero err_tag or null set on kInSet
+          // requests uncatchable sequential replay (InstMayError == false).
+          if (err_tag != LambScalar::kDerivedErrOk || set == nullptr) {
+            RecordReplay(outcome,
+                         static_cast<uint32_t>(std::countr_zero(call_act)));
+            return false;
+          }
+          const bool is_str =
+              program.code[inst.lhs].type == ValueType::kVarChar;
+          int64_t* out = dst.I64();
+          ForEachBit(call_act, [&](uint32_t l) noexcept {
+            const int8_t hit = is_str ? set->ProbeString(s.Slice()[l].view)
+                                      : set->ProbeInt64(s.I64()[l]);
+            if (hit < 0) {
+              nm |= (uint64_t{1} << l);
+              out[l] = 0;
+            } else {
+              out[l] = hit == 1 ? 1 : 0;
+            }
+          });
+        }
+        dst.null_mask = nm;
+        dst.err_mask = err;
+        break;
+      }
+      case kIsError: {
+        const uint64_t se = slots[inst.lhs].err_mask & active;
+        int64_t* out = dst.I64();
+        ForEachBit(active, [&](uint32_t l) noexcept {
+          out[l] = ((se >> l) & 1ULL) != 0ULL ? 1 : 0;
+        });
+        dst.null_mask = 0ULL;
+        dst.err_mask = 0ULL;
+        break;
+      }
+      case kNullIfError: {
+        const Slot& s = slots[inst.lhs];
+        const uint64_t nm = (s.null_mask | s.err_mask) & active;
+        dst.null_mask = nm;
+        dst.err_mask = 0ULL;
+        CopySlotLanes(dst, inst.type, s, program.code[inst.lhs].type,
+                      active & ~nm);
+        break;
+      }
+      case kIfError:
+      case kSelect:
+      case kCoalesce: {
+        const Slot& lhs = slots[inst.lhs];
+        uint32_t yes_id = inst.lhs;
+        uint32_t no_id = inst.rhs;
+        uint64_t take_yes = 0ULL;
+        uint64_t take_no = 0ULL;
+        uint64_t err = 0ULL;
+        if (inst.kind == kIfError) {
+          take_yes = active & ~lhs.err_mask;
+          take_no = active & lhs.err_mask;
+          err = take_no & slots[no_id].err_mask;
+        } else if (inst.kind == kCoalesce) {
+          const uint64_t l_err = active & lhs.err_mask;
+          const uint64_t l_ok = active & ~l_err;
+          take_yes = l_ok & ~lhs.null_mask;
+          take_no = l_ok & lhs.null_mask;
+          err = l_err | (take_no & slots[no_id].err_mask);
+        } else {
+          yes_id = program.SelectThen(id);
+          no_id = program.SelectElse(id);
+          const uint64_t l_err = active & lhs.err_mask;
+          const uint64_t l_ok = active & ~l_err;
+          const uint64_t l_nn = l_ok & ~lhs.null_mask;
+          if (l_nn != 0ULL) {
+            const int64_t* cv = lhs.I64();
+            ForEachBit(l_nn, [&](uint32_t l) noexcept {
+              if (cv[l] != 0) take_yes |= (uint64_t{1} << l);
+            });
+          }
+          take_no = l_ok & ~take_yes;
+          err = l_err | (take_yes & slots[yes_id].err_mask) |
+                (take_no & slots[no_id].err_mask);
+        }
+        const Slot& yes = slots[yes_id];
+        const Slot& no = slots[no_id];
+        const uint64_t nm =
+            ((take_yes & yes.null_mask) | (take_no & no.null_mask)) & ~err;
+        dst.null_mask = nm;
+        dst.err_mask = err;
+        const uint64_t live = ~nm & ~err;
+        CopySlotLanes(dst, inst.type, yes, program.code[yes_id].type,
+                      take_yes & live);
+        CopySlotLanes(dst, inst.type, no, program.code[no_id].type,
+                      take_no & live);
+        break;
+      }
+      case kPromoteNumeric:
+      case kCast:
+      case kSafeCast: {
+        const Slot& s = slots[inst.lhs];
+        const LambScalar::Inst& src_inst = program.code[inst.lhs];
+        const bool safe = inst.kind == kSafeCast;
+        uint64_t err = s.err_mask & active;
+        const uint64_t ok = active & ~err;
+        uint64_t nm = s.null_mask & ok;
+        const uint64_t snn = ok & ~nm;
+        if (src_inst.type == ValueType::kVarChar) {
+          const uint64_t call_act = snn & ~uncaught_err;
+          nm |= snn & uncaught_err;
+          const NumericCastSpec spec = NumericCastSpec::Decode(inst.rhs);
+          uint64_t m = call_act;
+          while (m != 0ULL) {
+            const auto l = static_cast<uint32_t>(std::countr_zero(m));
+            m &= m - 1ULL;
+            const std::string_view text = s.Slice()[l].view;
+            if (!StoreHelperValue(
+                    inst.type, safe, l, dst, nm, err, arena, outcome, [&] {
+                      return TryCastScalarText(text, inst.type, spec,
+                                               inst.predicate_result);
+                    })) {
+              return false;
+            }
+          }
+        } else if (inst.predicate_result) {
+          int64_t* out = dst.I64();
+          const int64_t* sv = s.I64();
+          if (src_inst.type == ValueType::kDouble) {
+            ForEachBit(snn, [&](uint32_t l) noexcept {
+              const double d = std::bit_cast<double>(sv[l]);
+              // NaN is true; both +0.0 and -0.0 are false.
+              out[l] = (d != 0.0) ? 1 : 0;
+            });
+          } else {
+            ForEachBit(
+                snn, [&](uint32_t l) noexcept { out[l] = sv[l] != 0 ? 1 : 0; });
+          }
+        } else if (LambScalar::Predicate(src_inst) &&
+                   inst.type == ValueType::kInt64) {
+          CopySlotLanes(dst, inst.type, s, src_inst.type, snn);
+        } else if (src_inst.type == ValueType::kDate ||
+                   inst.type == ValueType::kDate) {
+          int64_t* out = dst.I64();
+          const int64_t* sv = s.I64();
+          if (inst.type == ValueType::kDate) {
+            ForEachBit(snn, [&](uint32_t l) noexcept {
+              const int64_t v = sv[l];
+              if (v < kCastDateMinDays || v > kDateMaxDays) {
+                if (safe)
+                  nm |= (uint64_t{1} << l);
+                else
+                  err |= (uint64_t{1} << l);
+              } else {
+                out[l] = v;
+              }
+            });
+          } else {
+            ForEachBit(snn, [&](uint32_t l) noexcept { out[l] = sv[l]; });
+          }
+        } else if (inst.type == ValueType::kDouble) {
+          int64_t* out = dst.I64();
+          const int64_t* sv = s.I64();
+          ForEachBit(snn, [&](uint32_t l) noexcept {
+            out[l] = std::bit_cast<int64_t>(static_cast<double>(sv[l]));
+          });
+        } else {
+          // DOUBLE -> INT64: round ties away from zero; reject NaN/+-Inf/OOR.
+          int64_t* out = dst.I64();
+          const int64_t* sv = s.I64();
+          ForEachBit(snn, [&](uint32_t l) noexcept {
+            const double r = std::round(std::bit_cast<double>(sv[l]));
+            if (r >= -0x1p63 && r < 0x1p63) {
+              out[l] = static_cast<int64_t>(r);
+            } else if (safe) {
+              nm |= (uint64_t{1} << l);
+            } else {
+              err |= (uint64_t{1} << l);
+            }
+          });
+        }
+        dst.null_mask = nm & ~err;
+        dst.err_mask = err;
+        break;
+      }
+      case kUnary: {
+        using enum UnaryOperation;
+        const Slot& s = slots[inst.lhs];
+        const ValueType st = program.code[inst.lhs].type;
+        uint64_t err = s.err_mask & active;
+        const uint64_t ok = active & ~err;
+        const uint64_t sn = s.null_mask & ok;
+        const uint64_t snn = ok & ~sn;
+        int64_t* out = dst.I64();
+        if (inst.unary == kIsNull || inst.unary == kIsNotNull) {
+          const uint64_t hit = inst.unary == kIsNull ? sn : snn;
+          ForEachBit(ok, [&](uint32_t l) noexcept {
+            out[l] = ((hit >> l) & 1ULL) != 0ULL ? 1 : 0;
+          });
+          dst.null_mask = 0ULL;
+          dst.err_mask = err;
+        } else if (st == ValueType::kDouble) {
+          const int64_t* sv = s.I64();
+          ForEachBit(snn, [&](uint32_t l) noexcept {
+            out[l] = std::bit_cast<int64_t>(std::bit_cast<uint64_t>(sv[l]) ^
+                                            kF64SignMask);
+          });
+          dst.null_mask = sn;
+          dst.err_mask = err;
+        } else if (inst.unary == kBitwiseNot) {
+          const int64_t* sv = s.I64();
+          ForEachBit(snn, [&](uint32_t l) noexcept { out[l] = ~sv[l]; });
+          dst.null_mask = sn;
+          dst.err_mask = err;
+        } else if (inst.unary == kMinus) {
+          const int64_t* sv = s.I64();
+          ForEachBit(snn, [&](uint32_t l) noexcept {
+            int64_t r = 0;
+            if (__builtin_sub_overflow(int64_t{0}, sv[l], &r)) {
+              err |= (uint64_t{1} << l);
+            } else {
+              out[l] = r;
+            }
+          });
+          dst.null_mask = sn;
+          dst.err_mask = err;
+        } else {
+          const int64_t* sv = s.I64();
+          ForEachBit(snn, [&](uint32_t l) noexcept {
+            if (std::bit_cast<uint64_t>(sv[l]) > 1ULL) {
+              err |= (uint64_t{1} << l);
+            }
+          });
+          if (inst.unary == kNot) {
+            ForEachBit(snn & ~err, [&](uint32_t l) noexcept {
+              out[l] = sv[l] == 0 ? 1 : 0;
+            });
+            dst.null_mask = sn;
+          } else {
+            const bool want_true =
+                inst.unary == kIsTrue || inst.unary == kIsNotTrue;
+            const bool negate =
+                inst.unary == kIsNotTrue || inst.unary == kIsNotFalse;
+            ForEachBit(ok & ~err, [&](uint32_t l) noexcept {
+              const bool is_null = ((sn >> l) & 1ULL) != 0ULL;
+              const bool bt = !is_null && (sv[l] == 1);
+              const bool hit = !is_null && (want_true ? bt : !bt);
+              out[l] = (negate ? !hit : hit) ? 1 : 0;
+            });
+            dst.null_mask = 0ULL;
+          }
+          dst.err_mask = err;
+        }
+        break;
+      }
+      case kNullIf:
+      case kBinary: {
+        const Slot& lhs = slots[inst.lhs];
+        const Slot& rhs = slots[inst.rhs];
+        const ValueType lt = program.code[inst.lhs].type;
+        const ValueType rt = program.code[inst.rhs].type;
+        const bool is_nullif = inst.kind == kNullIf;
+
+        if (!is_nullif && LambScalar::IsLogical(inst.op)) {
+          const bool is_and = inst.op == BinaryOperation::kAnd;
+          const uint64_t l_err = lhs.err_mask & active;
+          const uint64_t l_ok = active & ~l_err;
+          const uint64_t l_null = lhs.null_mask & l_ok;
+          const uint64_t l_nn = l_ok & ~l_null;
+          uint64_t l_nz = 0ULL;
+          uint64_t l_bad = 0ULL;
+          if (l_nn != 0ULL) {
+            const int64_t* lv = lhs.I64();
+            ForEachBit(l_nn, [&](uint32_t l) noexcept {
+              const uint64_t u = std::bit_cast<uint64_t>(lv[l]);
+              if (u != 0ULL) l_nz |= (uint64_t{1} << l);
+              if (u > 1ULL) l_bad |= (uint64_t{1} << l);
+            });
+          }
+          const uint64_t rhs_active =
+              l_ok & (l_null | (is_and ? l_nz : (l_nn & ~l_nz)));
+          const uint64_t r_err = rhs.err_mask & rhs_active;
+          const uint64_t r_ok = rhs_active & ~r_err;
+          const uint64_t r_null = rhs.null_mask & r_ok;
+          const uint64_t r_nn = r_ok & ~r_null;
+          uint64_t r_nz = 0ULL;
+          uint64_t r_bad = 0ULL;
+          if (r_nn != 0ULL) {
+            const int64_t* rv = rhs.I64();
+            ForEachBit(r_nn, [&](uint32_t l) noexcept {
+              const uint64_t u = std::bit_cast<uint64_t>(rv[l]);
+              if (u != 0ULL) r_nz |= (uint64_t{1} << l);
+              if (u > 1ULL) r_bad |= (uint64_t{1} << l);
+            });
+          }
+          const uint64_t err = l_err | l_bad | r_err | r_bad;
+          const uint64_t out_true = is_and ? (l_nz & r_nz) : (l_nz | r_nz);
+          const uint64_t nm =
+              (is_and ? ((l_null & (r_null | r_nz)) | (l_nz & r_null))
+                      : (~out_true & (l_null | r_null))) &
+              active & ~err;
+          int64_t* out = dst.I64();
+          ForEachBit(active & ~err & ~nm, [&](uint32_t l) noexcept {
+            out[l] = ((out_true >> l) & 1ULL) != 0ULL ? 1 : 0;
+          });
+          dst.null_mask = nm;
+          dst.err_mask = err;
+          break;
+        }
+
+        const uint64_t l_err = lhs.err_mask & active;
+        const uint64_t r_err = rhs.err_mask & (active & ~l_err);
+        uint64_t err = l_err | r_err;
+        const uint64_t ok = active & ~err;
+        const uint64_t l_null = lhs.null_mask & ok;
+        const uint64_t r_null = rhs.null_mask & ok;
+        const uint64_t en = l_null | r_null;
+        const uint64_t nn = ok & ~en;
+
+        if (LambScalar::SliceInput(lt)) {
+          if (LambScalar::IsLike(inst.op)) {
+            const uint64_t call_act = nn & ~uncaught_err;
+            uint64_t nm = en | (nn & uncaught_err);
+            if (call_act != 0ULL) {
+              int64_t like_tag = LambScalar::kDerivedErrOk;
+              if (program.code[inst.rhs].kind == kFrameSlot &&
+                  src.literals != nullptr) {
+                if (const auto dslot =
+                        scratch.FindDerived(LambScalar::DerivedKind::kLikeDesc,
+                                            program.code[inst.rhs].lhs)) {
+                  const size_t off = program.DerivedWordOffset(*dslot);
+                  const uint64_t w1 =
+                      std::bit_cast<uint64_t>(src.literals[off + 1U]);
+                  like_tag = static_cast<int64_t>(w1 & 3ULL);
+                }
+              }
+              if (like_tag == LambScalar::kDerivedErrSql) {
+                err |= call_act;
+              } else if (like_tag != LambScalar::kDerivedErrOk) {
+                RecordReplay(outcome,
+                             static_cast<uint32_t>(std::countr_zero(call_act)));
+                return false;
+              } else {
+                const SliceLane* ls = lhs.Slice();
+                const SliceLane* rs = rhs.Slice();
+                int64_t* out = dst.I64();
+                uint64_t m = call_act;
+                while (m != 0ULL) {
+                  const auto l = static_cast<uint32_t>(std::countr_zero(m));
+                  m &= m - 1ULL;
+                  try {
+                    StatusOr<Value> res = CompareUncollatedSlice(
+                        inst.op, false, ls[l].view, rs[l].view);
+                    if (!res.HasValue()) {
+                      const Status& st = res.GetStatus();
+                      if (IsFatalStatus(st)) {
+                        RecordFatal(outcome, arena, st.GetCode(), l);
+                        return false;
+                      }
+                      err |= (uint64_t{1} << l);
+                      outcome.sql_err_code = st.GetCode();
+                    } else if (res.Value().IsNull()) {
+                      RecordReplay(outcome, l);
+                      return false;
+                    } else {
+                      out[l] = res.Value().Truthy() ? 1 : 0;
+                    }
+                  } catch (const std::bad_alloc&) {
+                    RecordFatal(outcome, arena,
+                                StatusCode::kMemoryLimitExceeded, l);
+                    return false;
+                  } catch (...) {
+                    RecordReplay(outcome, l);
+                    return false;
+                  }
+                }
+              }
+            }
+            dst.null_mask = nm & ~err;
+            dst.err_mask = err;
+            break;
+          }
+          const bool distinct = LambScalar::IsDistinct(inst.op);
+          const BinaryOperation cmp_op =
+              distinct ? BinaryOperation::kEquals : inst.op;
+          const SliceLane* ls = lhs.Slice();
+          const SliceLane* rs = rhs.Slice();
+          if (is_nullif) {
+            uint64_t eq = 0ULL;
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              if (ls[l].view == rs[l].view) eq |= (uint64_t{1} << l);
+            });
+            dst.null_mask = l_null | eq;
+            dst.err_mask = err;
+            CopySlotLanes(dst, inst.type, lhs, lt, ok & ~dst.null_mask);
+          } else if (distinct) {
+            uint64_t same = l_null & r_null;
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              if (ls[l].view == rs[l].view) same |= (uint64_t{1} << l);
+            });
+            const bool want_same =
+                inst.op == BinaryOperation::kIsNotDistinctFrom;
+            int64_t* out = dst.I64();
+            ForEachBit(ok, [&](uint32_t l) noexcept {
+              const bool s = ((same >> l) & 1ULL) != 0ULL;
+              out[l] = (want_same ? s : !s) ? 1 : 0;
+            });
+            dst.null_mask = 0ULL;
+            dst.err_mask = err;
+          } else {
+            int64_t* out = dst.I64();
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              out[l] =
+                  CompareSliceOrdered(cmp_op, ls[l].view, rs[l].view) ? 1 : 0;
+            });
+            dst.null_mask = en;
+            dst.err_mask = err;
+          }
+          break;
+        }
+
+        const bool floating = inst.type == ValueType::kDouble ||
+                              lt == ValueType::kDouble ||
+                              rt == ValueType::kDouble;
+        if (floating) {
+          if (is_nullif) {
+            uint64_t eq = 0ULL;
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              if (LaneAsDouble(lhs, lt, l) == LaneAsDouble(rhs, rt, l)) {
+                eq |= (uint64_t{1} << l);
+              }
+            });
+            dst.null_mask = l_null | eq;
+            dst.err_mask = err;
+            CopySlotLanes(dst, inst.type, lhs, lt, ok & ~dst.null_mask);
+          } else if (LambScalar::IsDistinct(inst.op)) {
+            uint64_t same = l_null & r_null;
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              const double lf = LaneAsDouble(lhs, lt, l);
+              const double rf = LaneAsDouble(rhs, rt, l);
+              if (lf == rf || (std::isnan(lf) && std::isnan(rf))) {
+                same |= (uint64_t{1} << l);
+              }
+            });
+            const bool want_same =
+                inst.op == BinaryOperation::kIsNotDistinctFrom;
+            int64_t* out = dst.I64();
+            ForEachBit(ok, [&](uint32_t l) noexcept {
+              const bool s = ((same >> l) & 1ULL) != 0ULL;
+              out[l] = (want_same ? s : !s) ? 1 : 0;
+            });
+            dst.null_mask = 0ULL;
+            dst.err_mask = err;
+          } else if (IsComparison(inst.op)) {
+            int64_t* out = dst.I64();
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              out[l] = CompareF64Ordered(inst.op, LaneAsDouble(lhs, lt, l),
+                                         LaneAsDouble(rhs, rt, l))
+                           ? 1
+                           : 0;
+            });
+            dst.null_mask = en;
+            dst.err_mask = err;
+          } else {
+            EvalDoubleArith(inst.op, lhs, lt, rhs, rt, nn, dst.I64(), err);
+            dst.null_mask = en;
+            dst.err_mask = err;
+          }
+          break;
+        }
+
+        // Integer / DATE / TIME binary operations.
+        int64_t* out = dst.I64();
+        if (inst.op == BinaryOperation::kXor) {
+          const int64_t* lv = lhs.I64();
+          const int64_t* rv = rhs.I64();
+          ForEachBit(ok & ~l_null, [&](uint32_t l) noexcept {
+            if (std::bit_cast<uint64_t>(lv[l]) > 1ULL) {
+              err |= (uint64_t{1} << l);
+            }
+          });
+          ForEachBit(ok & ~r_null, [&](uint32_t l) noexcept {
+            if (std::bit_cast<uint64_t>(rv[l]) > 1ULL) {
+              err |= (uint64_t{1} << l);
+            }
+          });
+          ForEachBit(nn & ~err, [&](uint32_t l) noexcept {
+            out[l] = ((lv[l] != 0) != (rv[l] != 0)) ? 1 : 0;
+          });
+          dst.null_mask = en & ~err;
+          dst.err_mask = err;
+        } else if (is_nullif) {
+          const int64_t* lv = lhs.I64();
+          const int64_t* rv = rhs.I64();
+          uint64_t eq = 0ULL;
+          ForEachBit(nn, [&](uint32_t l) noexcept {
+            if (lv[l] == rv[l]) eq |= (uint64_t{1} << l);
+          });
+          dst.null_mask = l_null | eq;
+          dst.err_mask = err;
+          CopySlotLanes(dst, inst.type, lhs, lt, ok & ~dst.null_mask);
+        } else if (LambScalar::IsDistinct(inst.op)) {
+          const int64_t* lv = lhs.I64();
+          const int64_t* rv = rhs.I64();
+          uint64_t same = l_null & r_null;
+          ForEachBit(nn, [&](uint32_t l) noexcept {
+            if (lv[l] == rv[l]) same |= (uint64_t{1} << l);
+          });
+          const bool want_same = inst.op == BinaryOperation::kIsNotDistinctFrom;
+          ForEachBit(ok, [&](uint32_t l) noexcept {
+            const bool s = ((same >> l) & 1ULL) != 0ULL;
+            out[l] = (want_same ? s : !s) ? 1 : 0;
+          });
+          dst.null_mask = 0ULL;
+          dst.err_mask = err;
+        } else if (IsComparison(inst.op)) {
+          const int64_t* lv = lhs.I64();
+          const int64_t* rv = rhs.I64();
+          ForEachBit(nn, [&](uint32_t l) noexcept {
+            out[l] = CompareI64Ordered(inst.op, lv[l], rv[l]) ? 1 : 0;
+          });
+          dst.null_mask = en;
+          dst.err_mask = err;
+        } else if (inst.op == BinaryOperation::kAdd ||
+                   inst.op == BinaryOperation::kSubtract ||
+                   inst.op == BinaryOperation::kMultiply) {
+          EvalIntArith(inst.op, lhs, rhs, nn, inst.type == ValueType::kDate,
+                       out, err);
+          dst.null_mask = en;
+          dst.err_mask = err;
+        } else if (inst.op == BinaryOperation::kShiftLeft ||
+                   inst.op == BinaryOperation::kShiftRight) {
+          EvalIntShift(inst.op == BinaryOperation::kShiftLeft, lhs, rhs, nn,
+                       out, err);
+          dst.null_mask = en;
+          dst.err_mask = err;
+        } else if (inst.op == BinaryOperation::kModulo) {
+          EvalIntDivMod(/*is_mod=*/true, lhs, rhs, nn, program, inst.rhs,
+                        scratch, src.literals, out, err, outcome.replay_mask);
+          dst.null_mask = en;
+          dst.err_mask = err;
+        } else {
+          dst.null_mask = 0ULL;
+          dst.err_mask = active;
+        }
+        break;
+      }
+      case kCallBuiltin: {
+        using enum ScalarFunctionId;
+        uint64_t err = 0ULL;
+        uint64_t ok = active;
+        for (uint8_t k = 0; k < inst.arity; ++k) {
+          const Slot& ak = slots[program.CallArg(id, k)];
+          const uint64_t ke = ak.err_mask & ok;
+          err |= ke;
+          ok &= ~ke;
+        }
+        uint64_t missing = 0ULL;
+        for (uint8_t k = 0; k < inst.arity; ++k) {
+          if (k == 1 && inst.builtin == kDateTrunc) continue;
+          if (k == 2 && inst.builtin == kDateDiff) continue;
+          missing |= slots[program.CallArg(id, k)].null_mask & ok;
+        }
+        const uint64_t nn = ok & ~missing;
+        const Slot& a0 = slots[inst.lhs];
+        const ValueType t0 = program.code[inst.lhs].type;
+
+        if (IsIntegerDatePart(inst.builtin)) {
+          const int64_t* sv = a0.I64();
+          int64_t* out = dst.I64();
+          ForEachBit(nn, [&](uint32_t l) noexcept {
+            const int64_t days = sv[l];
+            if (days < kDateMinDays || days > kDateMaxDays) {
+              err |= (uint64_t{1} << l);
+              return;
+            }
+            out[l] = ExtractDatePart(inst.builtin, days);
+          });
+          dst.null_mask = missing;
+          dst.err_mask = err;
+          break;
+        }
+
+        if (inst.builtin == kConcat) {
+          const uint64_t call_act = nn & ~uncaught_err;
+          const uint64_t nm = missing | (nn & uncaught_err);
+          if (call_act != 0ULL && !EvalConcatN(program, id, slots, call_act,
+                                               dst, err, arena, outcome)) {
+            return false;
+          }
+          dst.null_mask = nm & ~err;
+          dst.err_mask = err;
+          break;
+        }
+
+        if (inst.builtin == kGreatest || inst.builtin == kLeast) {
+          if (nn != 0ULL) EvalGreatestLeastN(program, id, slots, nn, dst);
+          dst.null_mask = missing;
+          dst.err_mask = err;
+          break;
+        }
+
+        if (LambScalar::SliceInput(t0)) {
+          if (LambScalar::SliceInput(inst.type)) {
+            const uint64_t call_act = nn & ~uncaught_err;
+            uint64_t nm = missing | (nn & uncaught_err);
+            if (call_act != 0ULL) {
+              if (arena == nullptr) {
+                RecordFatal(outcome, nullptr, StatusCode::kCorrupt,
+                            static_cast<uint32_t>(std::countr_zero(call_act)));
+                return false;
+              }
+              const uint32_t a1_id =
+                  inst.arity >= 2 ? program.CallArg(id, 1) : 0U;
+              const uint32_t a2_id =
+                  inst.arity == 3 ? program.CallArg(id, 2) : 0U;
+              const bool text_rhs =
+                  inst.arity >= 2 &&
+                  LambScalar::SliceInput(program.code[a1_id].type);
+              const bool text_third =
+                  inst.arity == 3 &&
+                  LambScalar::SliceInput(program.code[a2_id].type);
+              const bool bytes = t0 == ValueType::kBytes;
+              uint64_t m = call_act;
+              while (m != 0ULL) {
+                const auto l = static_cast<uint32_t>(std::countr_zero(m));
+                m &= m - 1ULL;
+                const std::optional<std::string_view> second =
+                    text_rhs ? std::optional{slots[a1_id].Slice()[l].view}
+                             : std::nullopt;
+                const int64_t arg_i =
+                    (inst.arity >= 2 && !text_rhs) ? slots[a1_id].I64()[l] : 0;
+                const std::optional<int64_t> len_i =
+                    (inst.arity == 3 && !text_third)
+                        ? std::optional{slots[a2_id].I64()[l]}
+                        : std::nullopt;
+                const std::optional<std::string_view> repl =
+                    text_third ? std::optional{slots[a2_id].Slice()[l].view}
+                               : std::nullopt;
+                outcome.arena_dirty = true;
+                try {
+                  StatusOr<const StringSlice*> res =
+                      arena->TextResult(inst.builtin, bytes, a0.Slice()[l].view,
+                                        second, arg_i, len_i, repl);
+                  if (!res.HasValue()) {
+                    const Status& st = res.GetStatus();
+                    if (IsFatalStatus(st)) {
+                      RecordFatal(outcome, arena, st.GetCode(), l);
+                      return false;
+                    }
+                    err |= (uint64_t{1} << l);
+                    outcome.sql_err_code = st.GetCode();
+                  } else if (res.Value() == nullptr) {
+                    nm |= (uint64_t{1} << l);
+                  } else {
+                    dst.Slice()[l] =
+                        SliceLane{res.Value()->View(), res.Value()};
+                  }
+                } catch (const std::bad_alloc&) {
+                  RecordFatal(outcome, arena, StatusCode::kMemoryLimitExceeded,
+                              l);
+                  return false;
+                } catch (...) {
+                  RecordReplay(outcome, l);
+                  return false;
+                }
+              }
+            }
+            dst.null_mask = nm & ~err;
+            dst.err_mask = err;
+            break;
+          }
+
+          const bool byte_len = LambScalar::ByteLength(inst.builtin, t0);
+          const bool char_len = inst.builtin == kLength ||
+                                inst.builtin == kCharLength ||
+                                inst.builtin == kCharacterLength;
+          const bool affix =
+              inst.builtin == kStartsWith || inst.builtin == kEndsWith;
+          if (byte_len || char_len || affix || inst.builtin == kAscii) {
+            const SliceLane* s0 = a0.Slice();
+            int64_t* out = dst.I64();
+            if (byte_len) {
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                out[l] = static_cast<int64_t>(s0[l].view.size());
+              });
+            } else if (char_len) {
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                out[l] = Utf8CodePointCountSwar(s0[l].view);
+              });
+            } else if (affix) {
+              const SliceLane* s1 = slots[inst.rhs].Slice();
+              const bool ends = inst.builtin == kEndsWith;
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                out[l] = (ends ? s0[l].view.ends_with(s1[l].view)
+                               : s0[l].view.starts_with(s1[l].view))
+                             ? 1
+                             : 0;
+              });
+            } else {
+              const bool check_ascii = t0 != ValueType::kBytes;
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                const std::string_view sv = s0[l].view;
+                if (sv.empty()) {
+                  out[l] = 0;
+                  return;
+                }
+                const auto b = static_cast<uint8_t>(sv[0]);
+                if (check_ascii && b > 127U) {
+                  err |= (uint64_t{1} << l);
+                } else {
+                  out[l] = static_cast<int64_t>(b);
+                }
+              });
+            }
+            dst.null_mask = missing;
+            dst.err_mask = err;
+            break;
+          }
+
+          const uint64_t call_act = nn & ~uncaught_err;
+          uint64_t nm = missing | (nn & uncaught_err);
+          const uint32_t a1_id = inst.arity >= 2 ? program.CallArg(id, 1) : 0U;
+          const uint32_t a2_id = inst.arity == 3 ? program.CallArg(id, 2) : 0U;
+          const bool bytes = t0 == ValueType::kBytes;
+          uint64_t m = call_act;
+          while (m != 0ULL) {
+            const auto l = static_cast<uint32_t>(std::countr_zero(m));
+            m &= m - 1ULL;
+            const std::string_view sv1 = inst.arity >= 2
+                                             ? slots[a1_id].Slice()[l].view
+                                             : std::string_view{};
+            const int64_t pos = inst.arity == 3 ? slots[a2_id].I64()[l] : 1;
+            if (!StoreHelperValue(
+                    inst.type, false, l, dst, nm, err, arena, outcome, [&] {
+                      return ExecuteSliceBuiltin(inst.builtin, bytes,
+                                                 a0.Slice()[l].view, sv1, pos);
+                    })) {
+              return false;
+            }
+          }
+          dst.null_mask = nm & ~err;
+          dst.err_mask = err;
+          break;
+        }
+
+        // Inline fixed-width numeric builtins (matches EmitNumericBuiltin).
+        bool handled = true;
+        uint64_t nm = missing;
+        int64_t* out = dst.I64();
+        const bool floating = inst.type == ValueType::kDouble;
+        switch (inst.builtin) {
+          case kSafeAdd:
+          case kSafeSubtract:
+          case kSafeMultiply:
+          case kSafeDivide: {
+            const BinaryOperation bop =
+                inst.builtin == kSafeAdd        ? BinaryOperation::kAdd
+                : inst.builtin == kSafeSubtract ? BinaryOperation::kSubtract
+                : inst.builtin == kSafeMultiply ? BinaryOperation::kMultiply
+                                                : BinaryOperation::kDivide;
+            const Slot& a1 = slots[inst.rhs];
+            const ValueType t1 = program.code[inst.rhs].type;
+            uint64_t invalid = 0ULL;
+            if (floating) {
+              EvalDoubleArith(bop, a0, t0, a1, t1, nn, out, invalid);
+            } else {
+              EvalIntArith(bop, a0, a1, nn, false, out, invalid);
+            }
+            nm |= invalid;
+            break;
+          }
+          case kSafeNegate: {
+            const int64_t* sv = a0.I64();
+            if (t0 == ValueType::kDouble) {
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                out[l] = std::bit_cast<int64_t>(std::bit_cast<uint64_t>(sv[l]) ^
+                                                kF64SignMask);
+              });
+            } else {
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                int64_t r = 0;
+                if (__builtin_sub_overflow(int64_t{0}, sv[l], &r)) {
+                  nm |= (uint64_t{1} << l);
+                } else {
+                  out[l] = r;
+                }
+              });
+            }
+            break;
+          }
+          case kAbs: {
+            const int64_t* sv = a0.I64();
+            if (t0 == ValueType::kDouble) {
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                out[l] = std::bit_cast<int64_t>(std::bit_cast<uint64_t>(sv[l]) &
+                                                kF64MagMask);
+              });
+            } else {
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                const int64_t v = sv[l];
+                if (v == INT64_MIN) {
+                  err |= (uint64_t{1} << l);
+                } else {
+                  out[l] = v < 0 ? -v : v;
+                }
+              });
+            }
+            break;
+          }
+          case kSign: {
+            const int64_t* sv = a0.I64();
+            if (t0 == ValueType::kDouble) {
+              const int64_t pos1 = std::bit_cast<int64_t>(1.0);
+              const int64_t neg1 = std::bit_cast<int64_t>(-1.0);
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                const double x = std::bit_cast<double>(sv[l]);
+                if (std::isnan(x)) {
+                  out[l] = sv[l];
+                } else {
+                  out[l] = x > 0.0 ? pos1 : (x < 0.0 ? neg1 : 0);
+                }
+              });
+            } else {
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                const int64_t v = sv[l];
+                out[l] = (v > 0 ? 1 : 0) - (v < 0 ? 1 : 0);
+              });
+            }
+            break;
+          }
+          case kIsInf:
+          case kIsNan: {
+            if (t0 != ValueType::kDouble) {
+              ForEachBit(nn, [&](uint32_t l) noexcept { out[l] = 0; });
+            } else {
+              const int64_t* sv = a0.I64();
+              const bool want_inf = inst.builtin == kIsInf;
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                const uint64_t u = std::bit_cast<uint64_t>(sv[l]);
+                out[l] = (want_inf ? IsInfF64Bits(u) : IsNanF64Bits(u)) ? 1 : 0;
+              });
+            }
+            break;
+          }
+          case kRound:
+          case kTrunc:
+          case kTruncate:
+          case kCeil:
+          case kCeiling:
+          case kFloor: {
+            if (inst.arity >= 2) {
+              handled = false;
+              break;
+            }
+            const int64_t* sv = a0.I64();
+            if (t0 != ValueType::kDouble) {
+              ForEachBit(nn, [&](uint32_t l) noexcept { out[l] = sv[l]; });
+            } else {
+              ForEachBit(nn, [&](uint32_t l) noexcept {
+                const double x = std::bit_cast<double>(sv[l]);
+                if (inst.builtin == kFloor) {
+                  out[l] = std::bit_cast<int64_t>(std::floor(x));
+                } else if (inst.builtin == kCeil || inst.builtin == kCeiling) {
+                  out[l] = std::bit_cast<int64_t>(std::ceil(x));
+                } else if (std::isnan(x)) {
+                  out[l] = sv[l];
+                } else if (inst.builtin == kRound) {
+                  out[l] = std::bit_cast<int64_t>(std::round(x));
+                } else {
+                  out[l] = std::bit_cast<int64_t>(std::trunc(x));
+                }
+              });
+            }
+            break;
+          }
+          case kInternalBitAnd: {
+            const int64_t* lv = a0.I64();
+            const int64_t* rv = slots[inst.rhs].I64();
+            ForEachBit(nn,
+                       [&](uint32_t l) noexcept { out[l] = lv[l] & rv[l]; });
+            break;
+          }
+          case kInternalBitOr: {
+            const int64_t* lv = a0.I64();
+            const int64_t* rv = slots[inst.rhs].I64();
+            ForEachBit(nn,
+                       [&](uint32_t l) noexcept { out[l] = lv[l] | rv[l]; });
+            break;
+          }
+          case kInternalBitXor: {
+            const int64_t* lv = a0.I64();
+            const int64_t* rv = slots[inst.rhs].I64();
+            ForEachBit(nn,
+                       [&](uint32_t l) noexcept { out[l] = lv[l] ^ rv[l]; });
+            break;
+          }
+          case kInternalShiftLeft:
+          case kInternalShiftRight:
+            EvalIntShift(inst.builtin == kInternalShiftLeft, a0,
+                         slots[inst.rhs], nn, out, err);
+            break;
+          case kDiv:
+          case kMod:
+            EvalIntDivMod(inst.builtin == kMod, a0, slots[inst.rhs], nn,
+                          program, inst.rhs, scratch, src.literals, out, err,
+                          outcome.replay_mask);
+            break;
+          case kBitCount: {
+            const int64_t* sv = a0.I64();
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              out[l] = std::popcount(std::bit_cast<uint64_t>(sv[l]));
+            });
+            break;
+          }
+          case kSqrt: {
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              const double x = LaneAsDouble(a0, t0, l);
+              if (x < 0.0) {
+                err |= (uint64_t{1} << l);
+              } else {
+                out[l] = std::bit_cast<int64_t>(std::sqrt(x));
+              }
+            });
+            break;
+          }
+          case kIeeeDivide: {
+            const Slot& a1 = slots[inst.rhs];
+            const ValueType t1 = program.code[inst.rhs].type;
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              out[l] = std::bit_cast<int64_t>(LaneAsDouble(a0, t0, l) /
+                                              LaneAsDouble(a1, t1, l));
+            });
+            break;
+          }
+          default:
+            handled = false;
+            break;
+        }
+        if (!handled) {
+          const uint64_t call_act = nn & ~uncaught_err;
+          nm |= nn & uncaught_err;
+          uint64_t m = call_act;
+          while (m != 0ULL) {
+            const auto l = static_cast<uint32_t>(std::countr_zero(m));
+            m &= m - 1ULL;
+            if (!StoreHelperValue(
+                    inst.type, false, l, dst, nm, err, arena, outcome, [&] {
+                      std::array<Value, 3> args;
+                      for (uint8_t k = 0; k < inst.arity; ++k) {
+                        const uint32_t aid = program.CallArg(id, k);
+                        const Slot& ak = slots[aid];
+                        if (((ak.null_mask >> l) & 1ULL) != 0ULL) {
+                          args[k] = Value();
+                          continue;
+                        }
+                        const ValueType tk = program.code[aid].type;
+                        if (LambScalar::SliceInput(tk)) {
+                          const std::string_view sv = ak.Slice()[l].view;
+                          args[k] = tk == ValueType::kBytes
+                                        ? Value::Bytes(sv)
+                                        : Value(std::string(sv));
+                        } else {
+                          args[k] = LambScalar::FixedValue(tk, ak.I64()[l]);
+                        }
+                      }
+                      return ExecuteFixedBuiltin(
+                          inst.builtin,
+                          std::span<const Value>(args.data(), inst.arity));
+                    })) {
+              return false;
+            }
+          }
+        }
+        dst.null_mask = nm & ~err;
+        dst.err_mask = err;
+        break;
+      }
+    }
+
+    if (inst.type == ValueType::kDate) {
+      clamp_date(dst, active);
+    }
+    note_uncaught(id, dst.err_mask);
+    uncaught_err |= outcome.replay_mask;
+  }
+  return true;
+}
+
+[[nodiscard]] size_t RootCount(const LambScalar& p) noexcept {
+  return p.outputs.empty() ? 1U : p.outputs.size();
+}
+
+[[nodiscard]] uint32_t RootId(const LambScalar& p, size_t idx) noexcept {
+  return p.outputs.empty() ? static_cast<uint32_t>(p.code.size() - 1U)
+                           : p.outputs[idx];
+}
+
+[[nodiscard]] size_t TotalOutputCount(
+    std::span<const LambScalar* const> projections) noexcept {
+  if (projections.size() == 1U && !projections[0]->outputs.empty()) {
+    return projections[0]->outputs.size();
+  }
+  return projections.size();
+}
+
+[[nodiscard]] size_t EstimateStageBytesPerRow(
+    const LambScalar* filter,
+    std::span<const LambScalar* const> projections) noexcept {
+  size_t bpr = 0;
+  auto add_type = [&](ValueType t) noexcept {
+    if (LambScalar::FixedWidth(t)) {
+      bpr += sizeof(int64_t);
+    } else if (LambScalar::SliceInput(t)) {
+      bpr += sizeof(StringSlice);
+    } else if (t == ValueType::kNumeric) {
+      bpr += sizeof(Value);
+    }
+  };
+  auto add_frame = [&](const LambScalar& p, bool is_proj) noexcept {
+    for (const auto& inst : p.code) {
+      if (inst.kind == LambScalar::Kind::kInput) add_type(inst.type);
+    }
+    if (is_proj) {
+      const size_t rc = RootCount(p);
+      for (size_t r = 0; r < rc; ++r) add_type(p.code[RootId(p, r)].type);
+    }
+  };
+  if (filter != nullptr) {
+    add_frame(*filter, false);
+    bpr += sizeof(uint32_t);
+  }
+  for (const LambScalar* p : projections) add_frame(*p, true);
+  return std::max<size_t>(bpr, 16U);
+}
+
+// Validates `stage.regions` (rejecting CutReason::kExpand on scalar stages and
+// verifying contiguous op slices and domain progression) and resolves the
+// outer cache-aware tile row count.
+[[nodiscard]] Status ResolveStageRegions(
+    const StageProgram& stage, const TileSizingOptions& base_sizing,
+    StageProgram::KernelRegion* fallback_region,
+    std::span<const StageProgram::KernelRegion>* out_regions,
+    uint32_t* out_tile_rows) noexcept {
+  if (stage.regions.empty()) {
+    const uint32_t tile_rows = ComputeCacheAwareTileRows(base_sizing);
+    *fallback_region = StageProgram::KernelRegion{
+        .op_begin = 0U,
+        .op_end = static_cast<uint32_t>(stage.ops.size()),
+        .domain_in = stage.ops.front().domain_in,
+        .domain_out = stage.ops.back().domain_out,
+        .tile_rows = tile_rows,
+        .entry_cut = StageProgram::CutReason::kNone,
+        .uses_k5b_window = false,
+    };
+    *out_regions =
+        std::span<const StageProgram::KernelRegion>(fallback_region, 1U);
+    *out_tile_rows = tile_rows;
+    return Status::kSuccess;
+  }
+
+  uint32_t expected_op = 0U;
+  uint32_t expected_domain = 0U;
+  uint32_t outer_tile = UINT32_MAX;
+  for (const StageProgram::KernelRegion& region : stage.regions) {
+    if (region.op_begin != expected_op || region.op_end <= region.op_begin ||
+        region.op_end > stage.ops.size()) {
+      return Status(StatusCode::kInvalidArgument);
+    }
+    if (region.entry_cut == StageProgram::CutReason::kExpand) {
+      return Status(StatusCode::kInvalidArgument);
+    }
+    if (region.domain_in != expected_domain ||
+        region.domain_out < region.domain_in ||
+        region.domain_out >= stage.domains.size() ||
+        region.domain_in != stage.ops[region.op_begin].domain_in ||
+        region.domain_out != stage.ops[region.op_end - 1U].domain_out) {
+      return Status(StatusCode::kInvalidArgument);
+    }
+    uint32_t r_tile = region.tile_rows;
+    if (r_tile == 0U) {
+      TileSizingOptions t_opts = base_sizing;
+      t_opts.has_k5b_window = region.uses_k5b_window;
+      r_tile = ComputeCacheAwareTileRows(t_opts);
+    }
+    if (region.uses_k5b_window &&
+        r_tile > TileSizingOptions::kMaxNarrowTileRows) {
+      r_tile = TileSizingOptions::kMaxNarrowTileRows;
+    }
+    outer_tile = std::min(outer_tile, r_tile);
+    expected_op = region.op_end;
+    expected_domain = region.domain_out;
+  }
+  if (expected_op != stage.ops.size() || outer_tile == 0U) {
+    return Status(StatusCode::kInvalidArgument);
+  }
+  *out_regions = stage.regions;
+  *out_tile_rows = outer_tile;
+  return Status::kSuccess;
+}
+
+[[nodiscard]] bool ValidateDecimalFrame(
+    const LambScalar& program,
+    std::span<const LambScalar::DecimalInput> specs) noexcept {
+  if (specs.empty()) return true;
+  if (specs.size() != program.num_inputs) return false;
+  for (size_t s = 0; s < specs.size(); ++s) {
+    const auto& spec = specs[s];
+    if (spec.layout == DecimalLayout::kNone) {
+      if (spec.scale != kUnspecifiedDecimalScale) return false;
+    } else if (spec.layout == DecimalLayout::kDec64 ||
+               spec.layout == DecimalLayout::kDec128) {
+      if (spec.scale > Numeric128::kMaxNumericScale) return false;
+      bool is_numeric = false;
+      for (const auto& inst : program.code) {
+        if (inst.kind == LambScalar::Kind::kInput && inst.lhs == s &&
+            inst.type == ValueType::kNumeric) {
+          is_numeric = true;
+          break;
+        }
+      }
+      if (!is_numeric) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool ComputeMaxFrameScratch(
+    const LambScalar* filter, std::span<const LambScalar* const> projections,
+    uint32_t lane_cap, size_t* out_max) noexcept {
+  size_t max_bytes = 0;
+  FrameLayout layout;
+  if (filter != nullptr) {
+    if (!ComputeFrameLayout(*filter, lane_cap, &layout)) return false;
+    max_bytes = std::max(max_bytes, layout.total_bytes);
+  }
+  for (const LambScalar* p : projections) {
+    if (!ComputeFrameLayout(*p, lane_cap, &layout)) return false;
+    max_bytes = std::max(max_bytes, layout.total_bytes);
+  }
+  *out_max = max_bytes;
+  return true;
+}
+
+[[nodiscard]] uint64_t ComputeFrameRootErrors(const LambScalar& program,
+                                              const Slot* slots,
+                                              uint64_t active,
+                                              uint64_t replay_mask) noexcept {
+  uint64_t err = replay_mask & active;
+  if (program.outputs.empty()) {
+    err |= slots[program.code.size() - 1U].err_mask & active;
+  } else {
+    for (const uint32_t r : program.outputs) {
+      err |= slots[r].err_mask & active;
+    }
+  }
+  return err;
+}
+
+[[nodiscard]] uint64_t ComputeFilterPassMask(const Slot& root, uint64_t active,
+                                             uint64_t err) noexcept {
+  const uint64_t cand = active & ~err & ~root.null_mask;
+  if (cand == 0ULL) return 0ULL;
+  const int64_t* v = root.I64();
+  uint64_t pass = 0ULL;
+  ForEachBit(cand, [&](uint32_t l) noexcept {
+    if (v[l] != 0) pass |= (uint64_t{1} << l);
+  });
+  return pass;
+}
+
+// Writes one root Slot's active lanes into a TileColumnWriter (DPS).
+[[nodiscard]] Status StoreRootToTileWriter(
+    const Slot& root, ValueType type, uint64_t pass_mask, uint32_t mt_len,
+    uint32_t out_pos, TileColumnWriter& writer, uint64_t& pending_nw,
+    uint32_t& null_count, TileArena& out_arena, uint32_t* fail_lane) noexcept {
+  if (pass_mask == 0ULL) return Status::kSuccess;
+  uint64_t* null_bm = writer.NullBitmap();
+  if (pass_mask == LowBits(mt_len) && LambScalar::FixedWidth(type)) {
+    const uint64_t nm = root.null_mask & pass_mask;
+    auto* dst = static_cast<std::byte*>(writer.Data()) +
+                static_cast<size_t>(out_pos) * sizeof(int64_t);
+    if (nm == 0ULL) {
+      std::memcpy(dst, root.I64(),
+                  static_cast<size_t>(mt_len) * sizeof(int64_t));
+    } else if (nm == pass_mask) {
+      std::memset(dst, 0, static_cast<size_t>(mt_len) * sizeof(int64_t));
+    } else {
+      const int64_t* src = root.I64();
+      constexpr int64_t kZero = 0;
+      for (uint32_t l = 0; l < mt_len; ++l) {
+        const int64_t* p = ((nm >> l) & 1ULL) != 0ULL ? &kZero : &src[l];
+        std::memcpy(dst + static_cast<size_t>(l) * sizeof(int64_t), p,
+                    sizeof(int64_t));
+      }
+    }
+    AppendNullBits(null_bm, pending_nw, out_pos, nm, mt_len);
+    null_count += static_cast<uint32_t>(std::popcount(nm));
+    return Status::kSuccess;
+  }
+
+  uint32_t pos = out_pos;
+  uint64_t m = pass_mask;
+  while (m != 0ULL) {
+    const auto l = static_cast<uint32_t>(std::countr_zero(m));
+    m &= m - 1ULL;
+    const bool is_null = ((root.null_mask >> l) & 1ULL) != 0ULL;
+    if (is_null) {
+      if (LambScalar::FixedWidth(type)) {
+        std::memset(static_cast<std::byte*>(writer.Data()) +
+                        static_cast<size_t>(pos) * sizeof(int64_t),
+                    0, sizeof(int64_t));
+      } else if (LambScalar::SliceInput(type)) {
+        std::memset(&writer.DataAs<StringSlice>()[pos], 0, sizeof(StringSlice));
+      }
+      // kBoxedValue slots are already default-constructed to SQL NULL Value{}.
+      ++null_count;
+    } else if (LambScalar::FixedWidth(type)) {
+      std::memcpy(static_cast<std::byte*>(writer.Data()) +
+                      static_cast<size_t>(pos) * sizeof(int64_t),
+                  &root.I64()[l], sizeof(int64_t));
+    } else if (LambScalar::SliceInput(type)) {
+      StatusOr<StringSlice> stored = out_arena.StoreSlice(root.Slice()[l].view);
+      if (!stored.HasValue()) {
+        *fail_lane = l;
+        return stored.GetStatus();
+      }
+      writer.DataAs<StringSlice>()[pos] = stored.Value();
+    } else {
+      try {
+        writer.DataAs<Value>()[pos] = Value::Numeric(root.Num()[l]);
+      } catch (const std::bad_alloc&) {
+        *fail_lane = l;
+        return Status(StatusCode::kMemoryLimitExceeded);
+      }
+    }
+    AppendNullBit(null_bm, pending_nw, pos, is_null);
+    ++pos;
+  }
+  return Status::kSuccess;
+}
+
+// Writes one root Slot's active lanes into a LambScalar::Output (RunStage ABI).
+[[nodiscard]] bool StoreRootToRawOutput(
+    const Slot& root, ValueType type, uint64_t pass_mask, uint32_t mt_len,
+    uint64_t out_pos, const LambScalar::Output& dest, uint64_t& pending_nw,
+    LambStageArena* arena, uint32_t* fail_lane) noexcept {
+  if (pass_mask == 0ULL) return true;
+  if (pass_mask == LowBits(mt_len) && LambScalar::FixedWidth(type)) {
+    const uint64_t nm = root.null_mask & pass_mask;
+    int64_t* dst = dest.values + out_pos;
+    if (nm == 0ULL) {
+      std::memcpy(dst, root.I64(),
+                  static_cast<size_t>(mt_len) * sizeof(int64_t));
+    } else if (nm == pass_mask) {
+      std::memset(dst, 0, static_cast<size_t>(mt_len) * sizeof(int64_t));
+    } else {
+      const int64_t* src = root.I64();
+      for (uint32_t l = 0; l < mt_len; ++l) {
+        dst[l] = ((nm >> l) & 1ULL) != 0ULL ? 0 : src[l];
+      }
+    }
+    AppendNullBits(dest.nulls, pending_nw, out_pos, nm, mt_len);
+    return true;
+  }
+
+  uint64_t pos = out_pos;
+  uint64_t m = pass_mask;
+  while (m != 0ULL) {
+    const auto l = static_cast<uint32_t>(std::countr_zero(m));
+    m &= m - 1ULL;
+    const bool is_null = ((root.null_mask >> l) & 1ULL) != 0ULL;
+    if (is_null) {
+      dest.values[pos] = 0;
+    } else if (LambScalar::FixedWidth(type)) {
+      dest.values[pos] = root.I64()[l];
+    } else if (LambScalar::SliceInput(type)) {
+      const SliceLane& sl = root.Slice()[l];
+      const StringSlice* desc = sl.desc;
+      if (desc == nullptr) {
+        if (arena == nullptr) {
+          *fail_lane = l;
+          return false;
+        }
+        desc = arena->Borrow(sl.view);
+        if (desc == nullptr) {
+          *fail_lane = l;
+          return false;
+        }
+      }
+      dest.values[pos] = std::bit_cast<int64_t>(desc);
+    } else {
+      if (arena == nullptr) {
+        *fail_lane = l;
+        return false;
+      }
+      const Numeric128* stored = arena->StoreNumeric(root.Num()[l]);
+      if (stored == nullptr) {
+        *fail_lane = l;
+        return false;
+      }
+      dest.values[pos] = std::bit_cast<int64_t>(stored);
+    }
+    AppendNullBit(dest.nulls, pending_nw, pos, is_null);
+    ++pos;
+  }
+  return true;
+}
+
+}  // namespace
+
+Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
+                          std::span<const LambScalar* const> projections,
+                          const TileView& input,
+                          std::span<const TierC0FrameBinding> frames,
+                          TileArena& out_arena, TierC0Result* out,
+                          const TierC0Options& opts) {
+  if (out == nullptr) return Status(StatusCode::kInvalidArgument);
+  out->tile.Reset();
+  out->selected_rows = nullptr;
+  out->selected_count = 0;
+  out->error_row = UINT64_MAX;
+
+  if (!input.Valid() || !stage.ValidFor(filter, projections)) {
+    return Status(StatusCode::kInvalidArgument);
+  }
+  const size_t frame_base = filter != nullptr ? 1U : 0U;
+  const size_t expected_frames = frame_base + projections.size();
+  if (frames.size() != expected_frames) {
+    return Status(StatusCode::kInvalidArgument);
+  }
+
+  bool any_boxed_input = false;
+  auto validate_frame = [&](const LambScalar& program,
+                            const TierC0FrameBinding& binding) noexcept {
+    if (binding.input_slots.size() < program.num_inputs) return false;
+    const LambScalar::Bindings req = program.RequiredBindings();
+    if (req.query && binding.literals == nullptr) return false;
+    for (const size_t slot : binding.input_slots) {
+      if (slot >= input.ColumnCount()) return false;
+      const TileColumnView& col = input.Col(slot);
+      if (col.encoding == TileEncoding::kRowRef ||
+          col.phys_type.kind == PhysTypeKind::kRowRef) {
+        return false;
+      }
+    }
+    for (const auto& inst : program.code) {
+      if (inst.kind != LambScalar::Kind::kInput) continue;
+      const TileColumnView& col = input.Col(binding.input_slots[inst.lhs]);
+      if (!IsTileColumnCompatible(col, inst.type)) return false;
+      if (col.phys_type.kind == PhysTypeKind::kBoxedValue) {
+        any_boxed_input = true;
+      }
+    }
+    return true;
+  };
+  if (filter != nullptr && !validate_frame(*filter, frames[0])) {
+    return Status(StatusCode::kInvalidArgument);
+  }
+  for (size_t i = 0; i < projections.size(); ++i) {
+    if (!validate_frame(*projections[i], frames[frame_base + i])) {
+      return Status(StatusCode::kInvalidArgument);
+    }
+  }
+
+  const TileSizingOptions base_sizing{
+      .bytes_per_row = EstimateStageBytesPerRow(filter, projections),
+      .state_bytes = 0,
+      .l2_per_core_bytes = opts.l2_per_core_bytes,
+      .dop = opts.dop,
+      .grant_bytes = opts.grant_bytes,
+      .has_k5b_window = false,
+      .allow_wide_tiles = false,
+  };
+  StageProgram::KernelRegion fallback_region{};
+  std::span<const StageProgram::KernelRegion> regions;
+  uint32_t outer_tile_rows = 0;
+  RETURN_IF_FAIL(ResolveStageRegions(stage, base_sizing, &fallback_region,
+                                     &regions, &outer_tile_rows));
+
+  const uint32_t row_count = input.Size();
+  const size_t total_outputs = TotalOutputCount(projections);
+  ArenaRollbackGuard rollback(out_arena);
+
+  std::optional<ScopedThreadEvaluationContext> scoped_ctx;
+  if (opts.eval_ctx != nullptr) {
+    scoped_ctx.emplace(opts.eval_ctx);
+  }
+
+  uint32_t* sel_out = nullptr;
+  if (filter != nullptr && row_count > 0U) {
+    ASSIGN_OR_RETURN(uint32_t*, buf,
+                     out_arena.AllocTypedPadded<uint32_t>(row_count, false));
+    sel_out = buf;
+  }
+
+  std::vector<TileColumnWriter> writers;
+  std::vector<uint64_t> pending_nw;
+  std::vector<uint32_t> null_counts;
+  try {
+    writers.reserve(total_outputs);
+    pending_nw.assign(total_outputs, 0ULL);
+    null_counts.assign(total_outputs, 0U);
+  } catch (const std::bad_alloc&) {
+    return Status(StatusCode::kMemoryLimitExceeded);
+  }
+
+  bool any_slice_output = false;
+  for (const LambScalar* proj : projections) {
+    const size_t rc = RootCount(*proj);
+    for (size_t r = 0; r < rc; ++r) {
+      const LambScalar::Inst& root_inst = proj->code[RootId(*proj, r)];
+      any_slice_output |= LambScalar::SliceInput(root_inst.type);
+      // kNumeric uses lossless kBoxedValue (preserves mixed scales/BIGNUMERIC).
+      const PhysType pt = PhysType::FromLogical(root_inst.type);
+      TileColumnWriter::Options wopts;
+      wopts.is_bool = LambScalar::Predicate(root_inst);
+      wopts.zero_null_bitmap = false;
+      ASSIGN_OR_RETURN(
+          TileColumnWriter, w,
+          TileColumnWriter::BeginFlat(out_arena, root_inst.type, pt, row_count,
+                                      /*may_have_nulls=*/true, wopts));
+      writers.push_back(std::move(w));
+    }
+  }
+
+  uint32_t out_count = 0U;
+  if (row_count > 0U) {
+    // Avoid copying a later lane's slice into out_arena (which can OOM)
+    // before a subsequent projection frame checks an earlier lane for SQL
+    // errors.
+    const bool can_sink = stage.CanSinkErrors() && !any_boxed_input &&
+                          !(projections.size() > 1U && any_slice_output);
+    const uint32_t lane_cap = can_sink ? kWordLanes : 1U;
+    size_t max_scratch = 0;
+    if (!ComputeMaxFrameScratch(filter, projections, lane_cap, &max_scratch)) {
+      return Status(StatusCode::kTooBigData);
+    }
+    ScratchBuffer scratch_buf;
+    ASSIGN_OR_RETURN(std::byte*, scratch_mem, scratch_buf.Acquire(max_scratch));
+
+    const bool needs_arena =
+        (filter != nullptr && filter->NeedsArena()) ||
+        std::ranges::any_of(
+            projections, [](const LambScalar* p) { return p->NeedsArena(); });
+    // Outputs are copied into `out_arena`, so `temp_arena` never escapes a
+    // micro-tile/lane and can always be rewound via FinishLane().
+    std::optional<LambStageArena> temp_arena;
+    if (needs_arena) {
+      try {
+        temp_arena.emplace();
+      } catch (...) {
+        return Status(StatusCode::kMemoryLimitExceeded);
+      }
+    }
+    LambStageArena* arena_ptr = temp_arena.has_value() ? &*temp_arena : nullptr;
+    const uint32_t* in_sel = input.SelectionData();
+
+    for (uint32_t tile_begin = 0U; tile_begin < row_count;) {
+      const uint32_t tile_end =
+          tile_begin + std::min(outer_tile_rows, row_count - tile_begin);
+      for (uint32_t mt_begin = tile_begin; mt_begin < tile_end;) {
+        const uint32_t mt_len = std::min(lane_cap, tile_end - mt_begin);
+        uint64_t active_mask = LowBits(mt_len);
+        uint64_t pass_mask = active_mask;
+        uint32_t first_err_lane = kWordLanes;
+        StatusCode first_err_code = StatusCode::kSuccess;
+        bool lane_dirty = false;
+        uint32_t cur_domain = 0U;
+        size_t out_col_cursor = 0U;
+
+        for (const StageProgram::KernelRegion& region : regions) {
+          if (cur_domain != region.domain_in) {
+            return Status(StatusCode::kInvalidArgument);
+          }
+          for (uint32_t oi = region.op_begin; oi < region.op_end; ++oi) {
+            const StageProgram::Op& op = stage.ops[oi];
+            switch (op.kind) {
+              case StageProgram::OpKind::kScanCol:
+              case StageProgram::OpKind::kCallTile:
+                // kCallTile is a metadata marker paired with kFilter/kProject.
+                break;
+              case StageProgram::OpKind::kFilter: {
+                const BoundScratch bs =
+                    BindFrameScratch(*filter, lane_cap, scratch_mem);
+                const FrameInputSource fsrc{
+                    .tile = &input,
+                    .tile_slots = frames[0].input_slots,
+                    .literals = frames[0].literals,
+                    .selection = in_sel,
+                };
+                EvalOutcome outcome;
+                if (!EvalFrame(*filter, fsrc, bs, mt_begin, mt_len, active_mask,
+                               arena_ptr, outcome)) {
+                  out->error_row = mt_begin + outcome.abort_lane;
+                  return Status(outcome.abort_code);
+                }
+                lane_dirty |= outcome.arena_dirty;
+                const uint64_t f_err = ComputeFrameRootErrors(
+                    *filter, bs.slots, active_mask, outcome.replay_mask);
+                if (f_err != 0ULL) {
+                  const auto fl =
+                      static_cast<uint32_t>(std::countr_zero(f_err));
+                  if (fl < first_err_lane) {
+                    first_err_lane = fl;
+                    first_err_code =
+                        ((outcome.replay_mask >> fl) & 1ULL) != 0ULL
+                            ? StatusCode::kRuntimeError
+                            : outcome.sql_err_code;
+                  }
+                }
+                pass_mask = ComputeFilterPassMask(
+                    bs.slots[filter->code.size() - 1U], active_mask, f_err);
+                // Keep only passing lanes strictly before any observed error so
+                // an earlier row's projection error still wins error_row.
+                active_mask = pass_mask & LowBits(first_err_lane);
+                cur_domain = op.domain_out;
+                break;
+              }
+              case StageProgram::OpKind::kProject: {
+                const size_t proj_idx = op.scalar_id - frame_base;
+                const LambScalar& proj = *projections[proj_idx];
+                const size_t rc = RootCount(proj);
+                if (active_mask != 0ULL) {
+                  const BoundScratch bs =
+                      BindFrameScratch(proj, lane_cap, scratch_mem);
+                  const FrameInputSource psrc{
+                      .tile = &input,
+                      .tile_slots = frames[op.scalar_id].input_slots,
+                      .literals = frames[op.scalar_id].literals,
+                      .selection = in_sel,
+                  };
+                  EvalOutcome outcome;
+                  if (!EvalFrame(proj, psrc, bs, mt_begin, mt_len, active_mask,
+                                 arena_ptr, outcome)) {
+                    out->error_row = mt_begin + outcome.abort_lane;
+                    return Status(outcome.abort_code);
+                  }
+                  lane_dirty |= outcome.arena_dirty;
+                  const uint64_t p_err = ComputeFrameRootErrors(
+                      proj, bs.slots, active_mask, outcome.replay_mask);
+                  if (p_err != 0ULL) {
+                    const auto pl =
+                        static_cast<uint32_t>(std::countr_zero(p_err));
+                    if (pl < first_err_lane) {
+                      first_err_lane = pl;
+                      first_err_code =
+                          ((outcome.replay_mask >> pl) & 1ULL) != 0ULL
+                              ? StatusCode::kRuntimeError
+                              : outcome.sql_err_code;
+                    }
+                    active_mask &= LowBits(first_err_lane);
+                  }
+                  if (first_err_lane == kWordLanes) {
+                    for (size_t r = 0; r < rc; ++r) {
+                      const uint32_t rid = RootId(proj, r);
+                      const size_t col_idx = out_col_cursor + r;
+                      uint32_t fail_lane = 0U;
+                      const Status st = StoreRootToTileWriter(
+                          bs.slots[rid], proj.code[rid].type, pass_mask, mt_len,
+                          out_count, writers[col_idx], pending_nw[col_idx],
+                          null_counts[col_idx], out_arena, &fail_lane);
+                      if (!st.ok()) {
+                        out->error_row = mt_begin + fail_lane;
+                        return st;
+                      }
+                    }
+                  }
+                }
+                out_col_cursor += rc;
+                break;
+              }
+              case StageProgram::OpKind::kErrorBarrier:
+                if (first_err_lane < kWordLanes) {
+                  out->error_row = mt_begin + first_err_lane;
+                  return Status(first_err_code);
+                }
+                break;
+              default:
+                return Status(StatusCode::kInvalidArgument);
+            }
+          }
+          if (cur_domain != region.domain_out) {
+            return Status(StatusCode::kInvalidArgument);
+          }
+        }
+
+        if (filter != nullptr) {
+          uint32_t pos = out_count;
+          ForEachBit(pass_mask, [&](uint32_t l) noexcept {
+            sel_out[pos++] = mt_begin + l;
+          });
+          out_count = pos;
+        } else {
+          out_count += mt_len;
+        }
+        if (lane_dirty && arena_ptr != nullptr) {
+          arena_ptr->FinishLane();
+        }
+        mt_begin += mt_len;
+      }
+      tile_begin = tile_end;
+    }
+  }
+
+  if ((out_count & 63U) != 0U) {
+    const size_t wi = out_count >> 6U;
+    const uint64_t tail = LowBits(out_count & 63U);
+    for (size_t k = 0; k < total_outputs; ++k) {
+      writers[k].NullBitmap()[wi] = pending_nw[k] & tail;
+    }
+  }
+
+  std::vector<TileColumnView> cols;
+  try {
+    cols.reserve(total_outputs);
+    for (size_t k = 0; k < total_outputs; ++k) {
+      cols.push_back(writers[k].Commit(out_count, null_counts[k]));
+    }
+    out->tile.SetColumns(out_count, std::move(cols));
+  } catch (const std::bad_alloc&) {
+    out->tile.Reset();
+    return Status(StatusCode::kMemoryLimitExceeded);
+  }
+
+  if (sel_out != nullptr && out_count > 0U && out_count < row_count) {
+    const size_t gap =
+        static_cast<size_t>(row_count - out_count) * sizeof(uint32_t);
+    std::memset(sel_out + out_count, 0, std::min(kTileTailPadBytes, gap));
+  }
+  out->selected_rows =
+      (filter != nullptr && out_count > 0U) ? sel_out : nullptr;
+  out->selected_count = out_count;
+  out->error_row = UINT64_MAX;
+  rollback.Commit();
+  return Status::kSuccess;
+}
+
+uint64_t RunStageTierC0(std::span<const LambScalar* const> projections,
+                        const LambScalar* filter,
+                        std::span<const LambScalar::Output> outputs,
+                        const uint32_t* selection, uint64_t start_row,
+                        uint64_t count, const LambScalar::Input* filter_inputs,
+                        const int64_t* filter_literals, uint32_t* logical_rows,
+                        LambStageArena* arena,
+                        LambScalar::DecimalInputs decimal_inputs,
+                        const StageProgram* stage, uint64_t initial_out_count,
+                        uint64_t* out_error_row) noexcept {
+  if (out_error_row != nullptr) *out_error_row = UINT64_MAX;
+  if ((filter == nullptr && projections.empty()) || start_row > count ||
+      initial_out_count > start_row) {
+    return UINT64_MAX;
+  }
+
+  bool can_sink = true;
+  if (stage != nullptr) {
+    if (!stage->ValidFor(filter, projections)) return UINT64_MAX;
+    can_sink = stage->CanSinkErrors();
+  } else {
+    if (filter != nullptr) {
+      if (!filter->outputs.empty() || !filter->Valid() ||
+          !filter->IsPredicate()) {
+        return UINT64_MAX;
+      }
+      can_sink = can_sink && filter->CanSinkErrors();
+    }
+    for (const LambScalar* proj : projections) {
+      if (proj == nullptr || !proj->Valid() ||
+          (!proj->outputs.empty() && projections.size() != 1U)) {
+        return UINT64_MAX;
+      }
+      can_sink = can_sink && proj->CanSinkErrors();
+    }
+  }
+
+  const size_t total_outputs = TotalOutputCount(projections);
+  const bool needs_arena =
+      (filter != nullptr && filter->NeedsArena()) ||
+      std::ranges::any_of(projections,
+                          [](const LambScalar* p) { return p->NeedsArena(); });
+  if (outputs.size() != total_outputs || (needs_arena && arena == nullptr)) {
+    return UINT64_MAX;
+  }
+  if (filter != nullptr &&
+      (count > UINT32_MAX || (start_row < count && logical_rows == nullptr))) {
+    return UINT64_MAX;
+  }
+
+  const size_t frame_base = filter != nullptr ? 1U : 0U;
+  if (!decimal_inputs.empty()) {
+    if (decimal_inputs.size() != frame_base + projections.size()) {
+      return UINT64_MAX;
+    }
+    if (filter != nullptr &&
+        !ValidateDecimalFrame(*filter, decimal_inputs[0])) {
+      return UINT64_MAX;
+    }
+    for (size_t i = 0; i < projections.size(); ++i) {
+      if (!ValidateDecimalFrame(*projections[i],
+                                decimal_inputs[frame_base + i])) {
+        return UINT64_MAX;
+      }
+    }
+  }
+
+  const TileSizingOptions base_sizing{
+      .bytes_per_row = EstimateStageBytesPerRow(filter, projections),
+  };
+  StageProgram::KernelRegion fallback_region{};
+  std::span<const StageProgram::KernelRegion> regions;
+  uint32_t outer_tile_rows = 0;
+  if (stage != nullptr) {
+    if (!ResolveStageRegions(*stage, base_sizing, &fallback_region, &regions,
+                             &outer_tile_rows)
+             .ok()) {
+      return UINT64_MAX;
+    }
+  } else {
+    outer_tile_rows = ComputeCacheAwareTileRows(base_sizing);
+  }
+
+  if (start_row == count) {
+    if ((initial_out_count & 63U) != 0U) {
+      const uint64_t wi = initial_out_count >> 6U;
+      const uint64_t keep =
+          LowBits(static_cast<uint32_t>(initial_out_count & 63U));
+      for (size_t k = 0; k < total_outputs; ++k) {
+        if (outputs[k].nulls != nullptr) outputs[k].nulls[wi] &= keep;
+      }
+    }
+    return initial_out_count;
+  }
+
+  if (filter != nullptr &&
+      !filter->RequiredBindings().Accepts(filter_inputs, filter_literals)) {
+    return UINT64_MAX;
+  }
+  for (size_t k = 0; k < total_outputs; ++k) {
+    if (outputs[k].values == nullptr || outputs[k].nulls == nullptr) {
+      return UINT64_MAX;
+    }
+  }
+  for (size_t i = 0; i < projections.size(); ++i) {
+    // A single explicit-output (multi-root or outputs.size()==1) program reads
+    // its inputs and literals solely from outputs[0].
+    if (!projections[i]->RequiredBindings().Accepts(outputs[i].inputs,
+                                                    outputs[i].literals)) {
+      return UINT64_MAX;
+    }
+  }
+
+  // If any referenced input has values == nullptr (valid only when all-NULL),
+  // force per-lane evaluation so a corrupt non-NULL null-pointer cannot shadow
+  // an earlier lane's SQL error.
+  auto has_null_values_ptr = [](const LambScalar& p,
+                                const LambScalar::Input* ins) noexcept {
+    if (ins == nullptr) return false;
+    for (const auto& inst : p.code) {
+      if (inst.kind == LambScalar::Kind::kInput &&
+          ins[inst.lhs].values == nullptr) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (can_sink) {
+    if (filter != nullptr && has_null_values_ptr(*filter, filter_inputs)) {
+      can_sink = false;
+    }
+    for (size_t i = 0; i < projections.size() && can_sink; ++i) {
+      if (has_null_values_ptr(*projections[i], outputs[i].inputs)) {
+        can_sink = false;
+      }
+    }
+  }
+
+  const uint32_t lane_cap = can_sink ? kWordLanes : 1U;
+  size_t max_frame_scratch = 0;
+  if (!ComputeMaxFrameScratch(filter, projections, lane_cap,
+                              &max_frame_scratch)) {
+    if (arena != nullptr) arena->RecordFailure(StatusCode::kTooBigData);
+    return UINT64_MAX;
+  }
+  if (total_outputs > SIZE_MAX / sizeof(uint64_t)) {
+    if (arena != nullptr) arena->RecordFailure(StatusCode::kTooBigData);
+    return UINT64_MAX;
+  }
+  const size_t nw_bytes = total_outputs * sizeof(uint64_t);
+  if (max_frame_scratch > SIZE_MAX - (alignof(uint64_t) - 1U)) {
+    if (arena != nullptr) arena->RecordFailure(StatusCode::kTooBigData);
+    return UINT64_MAX;
+  }
+  const size_t nw_off = AlignUp(max_frame_scratch, alignof(uint64_t));
+  if (nw_bytes > SIZE_MAX - nw_off) {
+    if (arena != nullptr) arena->RecordFailure(StatusCode::kTooBigData);
+    return UINT64_MAX;
+  }
+
+  ScratchBuffer scratch_buf;
+  StatusOr<std::byte*> mem_or = scratch_buf.Acquire(nw_off + nw_bytes);
+  if (!mem_or.HasValue()) {
+    if (arena != nullptr && IsFatalStatus(mem_or.GetStatus())) {
+      arena->RecordFailure(mem_or.GetStatus().GetCode());
+    }
+    return UINT64_MAX;
+  }
+  std::byte* scratch_mem = mem_or.Value();
+  auto* pending_nw = total_outputs > 0
+                         ? reinterpret_cast<uint64_t*>(scratch_mem + nw_off)
+                         : nullptr;
+
+  const auto init_bo = static_cast<uint32_t>(initial_out_count & 63U);
+  if (init_bo != 0U) {
+    const uint64_t wi = initial_out_count >> 6U;
+    const uint64_t keep = LowBits(init_bo);
+    for (size_t k = 0; k < total_outputs; ++k) {
+      pending_nw[k] = outputs[k].nulls[wi] & keep;
+    }
+  } else {
+    for (size_t k = 0; k < total_outputs; ++k) pending_nw[k] = 0ULL;
+  }
+
+  // Matches jit.cpp: rewind arena per lane only when no projection output can
+  // borrow an arena-allocated descriptor or Numeric128.
+  const bool reuse_arena =
+      needs_arena && arena != nullptr &&
+      std::ranges::none_of(
+          projections, [](const LambScalar* p) { return p->BorrowsOutput(); });
+
+  auto frame_decimals =
+      [&](size_t f) noexcept -> std::span<const LambScalar::DecimalInput> {
+    return decimal_inputs.empty() ? std::span<const LambScalar::DecimalInput>{}
+                                  : decimal_inputs[f];
+  };
+  auto fail_at = [&](uint64_t row) noexcept -> uint64_t {
+    if (out_error_row != nullptr) *out_error_row = row;
+    return UINT64_MAX;
+  };
+
+  uint64_t out_count = initial_out_count;
+  for (uint64_t tile_begin = start_row; tile_begin < count;) {
+    const uint64_t tile_end =
+        tile_begin + std::min<uint64_t>(outer_tile_rows, count - tile_begin);
+    for (uint64_t mt_begin = tile_begin; mt_begin < tile_end;) {
+      const auto mt_len = static_cast<uint32_t>(
+          std::min<uint64_t>(lane_cap, tile_end - mt_begin));
+      uint64_t active_mask = LowBits(mt_len);
+      uint64_t pass_mask = active_mask;
+      uint32_t first_err_lane = kWordLanes;
+      bool lane_dirty = false;
+
+      auto run_filter = [&]() noexcept -> bool {
+        const BoundScratch bs =
+            BindFrameScratch(*filter, lane_cap, scratch_mem);
+        const FrameInputSource fsrc{
+            .raw_inputs = filter_inputs,
+            .decimals = frame_decimals(0),
+            .literals = filter_literals,
+            .selection = selection,
+        };
+        EvalOutcome outcome;
+        if (!EvalFrame(*filter, fsrc, bs, mt_begin, mt_len, active_mask, arena,
+                       outcome)) {
+          (void)fail_at(mt_begin + outcome.abort_lane);
+          return false;
+        }
+        lane_dirty |= outcome.arena_dirty;
+        const uint64_t f_err = ComputeFrameRootErrors(
+            *filter, bs.slots, active_mask, outcome.replay_mask);
+        if (f_err != 0ULL) {
+          first_err_lane = std::min(
+              first_err_lane, static_cast<uint32_t>(std::countr_zero(f_err)));
+        }
+        pass_mask = ComputeFilterPassMask(bs.slots[filter->code.size() - 1U],
+                                          active_mask, f_err);
+        active_mask = pass_mask & LowBits(first_err_lane);
+        return true;
+      };
+
+      auto run_project = [&](size_t proj_idx,
+                             size_t out_col_base) noexcept -> bool {
+        if (active_mask == 0ULL) return true;
+        const LambScalar& proj = *projections[proj_idx];
+        const BoundScratch bs = BindFrameScratch(proj, lane_cap, scratch_mem);
+        const FrameInputSource psrc{
+            .raw_inputs = outputs[proj_idx].inputs,
+            .decimals = frame_decimals(frame_base + proj_idx),
+            .literals = outputs[proj_idx].literals,
+            .selection = selection,
+        };
+        EvalOutcome outcome;
+        if (!EvalFrame(proj, psrc, bs, mt_begin, mt_len, active_mask, arena,
+                       outcome)) {
+          (void)fail_at(mt_begin + outcome.abort_lane);
+          return false;
+        }
+        lane_dirty |= outcome.arena_dirty;
+        const uint64_t p_err = ComputeFrameRootErrors(
+            proj, bs.slots, active_mask, outcome.replay_mask);
+        if (p_err != 0ULL) {
+          first_err_lane = std::min(
+              first_err_lane, static_cast<uint32_t>(std::countr_zero(p_err)));
+          active_mask &= LowBits(first_err_lane);
+        }
+        if (first_err_lane == kWordLanes) {
+          const size_t rc = RootCount(proj);
+          for (size_t r = 0; r < rc; ++r) {
+            const uint32_t rid = RootId(proj, r);
+            const size_t col_idx = out_col_base + r;
+            uint32_t fail_lane = 0U;
+            if (!StoreRootToRawOutput(bs.slots[rid], proj.code[rid].type,
+                                      pass_mask, mt_len, out_count,
+                                      outputs[col_idx], pending_nw[col_idx],
+                                      arena, &fail_lane)) {
+              (void)fail_at(mt_begin + fail_lane);
+              return false;
+            }
+          }
+        }
+        return true;
+      };
+
+      if (stage != nullptr) {
+        uint32_t cur_domain = 0U;
+        size_t out_col_cursor = 0U;
+        for (const StageProgram::KernelRegion& region : regions) {
+          if (cur_domain != region.domain_in) return UINT64_MAX;
+          for (uint32_t oi = region.op_begin; oi < region.op_end; ++oi) {
+            const StageProgram::Op& op = stage->ops[oi];
+            switch (op.kind) {
+              case StageProgram::OpKind::kScanCol:
+              case StageProgram::OpKind::kCallTile:
+                break;
+              case StageProgram::OpKind::kFilter:
+                if (!run_filter()) return UINT64_MAX;
+                cur_domain = op.domain_out;
+                break;
+              case StageProgram::OpKind::kProject: {
+                const size_t proj_idx = op.scalar_id - frame_base;
+                if (!run_project(proj_idx, out_col_cursor)) return UINT64_MAX;
+                out_col_cursor += RootCount(*projections[proj_idx]);
+                break;
+              }
+              case StageProgram::OpKind::kErrorBarrier:
+                if (first_err_lane < kWordLanes) {
+                  return fail_at(mt_begin + first_err_lane);
+                }
+                break;
+              default:
+                return UINT64_MAX;
+            }
+          }
+          if (cur_domain != region.domain_out) return UINT64_MAX;
+        }
+      } else {
+        if (filter != nullptr && !run_filter()) return UINT64_MAX;
+        size_t out_col_cursor = 0U;
+        for (size_t i = 0; i < projections.size(); ++i) {
+          if (!run_project(i, out_col_cursor)) return UINT64_MAX;
+          out_col_cursor += RootCount(*projections[i]);
+        }
+        if (first_err_lane < kWordLanes) {
+          return fail_at(mt_begin + first_err_lane);
+        }
+      }
+
+      if (filter != nullptr) {
+        uint64_t pos = out_count;
+        ForEachBit(pass_mask, [&](uint32_t l) noexcept {
+          logical_rows[pos++] = static_cast<uint32_t>(mt_begin + l);
+        });
+        out_count = pos;
+      } else {
+        out_count += mt_len;
+      }
+      if (reuse_arena && lane_dirty) {
+        arena->FinishLane();
+      }
+      mt_begin += mt_len;
+    }
+    tile_begin = tile_end;
+  }
+
+  if ((out_count & 63U) != 0U) {
+    const uint64_t wi = out_count >> 6U;
+    const uint64_t tail = LowBits(static_cast<uint32_t>(out_count & 63U));
+    for (size_t k = 0; k < total_outputs; ++k) {
+      outputs[k].nulls[wi] = pending_nw[k] & tail;
+    }
+  }
+  return out_count;
+}
+
+}  // namespace tinylamb

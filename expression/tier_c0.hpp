@@ -1,0 +1,76 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#ifndef TINYLAMB_EXPRESSION_TIER_C0_HPP
+#define TINYLAMB_EXPRESSION_TIER_C0_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+#include "common/constants.hpp"
+#include "expression/lamb_scalar.hpp"
+#include "expression/stage_opt.hpp"
+#include "expression/stage_program.hpp"
+#include "expression/tile_view.hpp"
+
+namespace tinylamb {
+
+class EvaluationContext;
+class LambStageArena;
+
+// Per-frame binding for ExecuteStageTierC0 (filter first when present, then
+// each projection program in order). `input_slots[kInput.lhs]` names a column
+// slot in the input TileView.
+struct TierC0FrameBinding {
+  std::span<const size_t> input_slots{};
+  const int64_t* literals{nullptr};
+};
+
+struct TierC0Options {
+  size_t l2_per_core_bytes{TileSizingOptions::kDefaultL2PerCoreBytes};
+  size_t dop{1};
+  size_t grant_bytes{0};
+  EvaluationContext* eval_ctx{nullptr};
+};
+
+struct TierC0Result {
+  TileView tile;
+  // Passing logical row indices in [0, input.Size()), allocated in `out_arena`
+  // when `filter != nullptr` and `selected_count > 0`; nullptr otherwise.
+  const uint32_t* selected_rows{nullptr};
+  uint32_t selected_count{0};
+  // First failing logical row index in [0, input.Size()) on row-level error,
+  // or UINT64_MAX on success / validation failure.
+  uint64_t error_row{UINT64_MAX};
+};
+
+// U4d: LLVM-free vectorized C++ StageProgram executor (Tier C0) over TileView.
+// Supports kFlat, kConst, kDict, kRle, and kForBp columns plus input
+// selections (including kNullRowIndex). Rejects unresolved kRowRef, invalid
+// stages/bindings, and CutReason::kExpand regions with kInvalidArgument.
+// Rewinds `out_arena` to its entry watermark on any error.
+[[nodiscard]] Status ExecuteStageTierC0(
+    const StageProgram& stage, const LambScalar* filter,
+    std::span<const LambScalar* const> projections, const TileView& input,
+    std::span<const TierC0FrameBinding> frames, TileArena& out_arena,
+    TierC0Result* out, const TierC0Options& opts = {});
+
+// Drop-in LambScalar::Input/Output shim matching JitInt64Kernels::RunStage ABI
+// (for <64-row tails, replay, slab-exhaustion fallback, and LLVM-OFF builds).
+// Processes logical rows [start_row, count) and writes outputs starting at
+// `initial_out_count`, preserving existing low bits `< (initial_out_count &
+// 63)` of `outputs[i].nulls[initial_out_count >> 6]` and clearing trailing bits
+// `>= final_out_count` in the final word. Returns total output rows (including
+// `initial_out_count`) on success, or UINT64_MAX on error (setting
+// `*out_error_row` when known and recording fatal StatusCodes on `arena`).
+[[nodiscard]] uint64_t RunStageTierC0(
+    std::span<const LambScalar* const> projections, const LambScalar* filter,
+    std::span<const LambScalar::Output> outputs, const uint32_t* selection,
+    uint64_t start_row, uint64_t count, const LambScalar::Input* filter_inputs,
+    const int64_t* filter_literals, uint32_t* logical_rows,
+    LambStageArena* arena, LambScalar::DecimalInputs decimal_inputs = {},
+    const StageProgram* stage = nullptr, uint64_t initial_out_count = 0,
+    uint64_t* out_error_row = nullptr) noexcept;
+
+}  // namespace tinylamb
+
+#endif  // TINYLAMB_EXPRESSION_TIER_C0_HPP
