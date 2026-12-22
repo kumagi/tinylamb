@@ -873,8 +873,12 @@ TEST(PlanExtraTest, MinMaxSampleApplyAndSortAccessorsCoverage) {
   EXPECT_TRUE(sdist.EnforcesDistinct());
   EXPECT_FALSE(sdist.EnforcesLimit(10, 0));
   SortDistinctPlan capped_sdist(capped_child);
-  EXPECT_TRUE(capped_sdist.EnforcesLimit(10, 0));
+  EXPECT_FALSE(capped_sdist.EnforcesLimit(10, 0));
   EXPECT_FALSE(capped_sdist.EnforcesLimit(10, 1));
+  SortPlan capped_sort(capped_child, {SortKey{.expression = ColumnValueExp("v"),
+                                              .ascending = true}});
+  EXPECT_FALSE(capped_sort.EnforcesLimit(10, 0));
+  EXPECT_FALSE(capped_sort.EnforcesLimit(10, 1));
   EXPECT_FALSE(sdist.ContainsParameterSlots());
   EXPECT_EQ(sdist.OrderCollation(), Collation::kNone);
   EXPECT_FALSE(sdist.OrderIsMeasured());

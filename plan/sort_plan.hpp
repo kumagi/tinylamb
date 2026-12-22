@@ -96,10 +96,6 @@ class SortPlan : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
-  [[nodiscard]] bool EnforcesLimit(size_t limit_count,
-                                   size_t limit_offset) const override {
-    return child_->EnforcesLimit(limit_count, limit_offset);
-  }
   [[nodiscard]] bool EnforcesDistinct() const override {
     return child_->EnforcesDistinct();
   }
