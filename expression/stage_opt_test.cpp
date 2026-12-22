@@ -2455,7 +2455,28 @@ TEST(StageOptTest, U4aSingleExplicitOutputAndNaryBuiltinsAndHeapFallback) {
 
 TEST(StageOptTest, U4aScalarEditorHashConsRauwCanonicalizeAndCycleReject) {
   const size_t phys_cols[] = {5, 5, 9};
-  ScalarEditor ed(ScalarEditor::Options{.input_columns = phys_cols});
+  const LambScalar init(
+      {LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kDivMagicI64, 0,
+                                     2, VT::kInt64),
+       {Kind::kInput, 0},
+       {Kind::kInput, 2},
+       {Kind::kFrameSlot, 2, 0, {}, VT::kInt64},
+       {Kind::kCallBuiltin,
+        1,
+        3,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kMod,
+        2},
+       {Kind::kBinary, 4, 2, Op::kAdd}});
+  auto ed_opt = ScalarEditor::FromProgram(
+      init, ScalarEditor::Options{.input_columns = phys_cols});
+  ASSERT_TRUE(ed_opt.has_value());
+  ScalarEditor& ed = *ed_opt;
+  constexpr uint32_t kModId = 4;
+  ASSERT_EQ(ed.InstAt(kModId).kind, Kind::kBinary);
+  ASSERT_EQ(ed.InstAt(kModId).op, Op::kModulo);
   const uint32_t x0 = ed.AddInput(0, VT::kInt64);
   const uint32_t x1 = ed.AddInput(1, VT::kInt64);
   const uint32_t y = ed.AddInput(2, VT::kInt64);
@@ -2463,21 +2484,10 @@ TEST(StageOptTest, U4aScalarEditorHashConsRauwCanonicalizeAndCycleReject) {
   const uint32_t nz = ed.AddImmFixed(VT::kDouble, std::bit_cast<int64_t>(-0.0));
   const uint32_t s_a = ed.AddFrameSlot(0, 0, VT::kInt64);
   const uint32_t s_b = ed.AddFrameSlot(1, 0, VT::kInt64);
-  (void)ed.AddDerived(LambScalar::DerivedKind::kDivMagicI64, 0, 2, VT::kInt64);
   const uint32_t s_pin = ed.AddFrameSlot(2, 0, VT::kInt64);
-  const uint32_t mod_args[] = {x0, s_pin};
-  const uint32_t mod_id =
-      ed.AddCall(ScalarFunctionId::kMod, mod_args, VT::kInt64);
-  const uint32_t add_id = ed.AddBinary(Op::kAdd, mod_id, y, VT::kInt64);
   const uint32_t repl_id = ed.AddBinary(Op::kSubtract, x0, s_a, VT::kInt64);
-  ed.SetSingleRoot(add_id);
-  ed.MarkClean(AnalysisMask::kAll);
-  ed.ClearDirtyNodes();
 
-  const bool replaced = ed.ReplaceAllUsesWith(mod_id, repl_id);
-  std::vector<uint32_t> repl_users;
-  ed.ForEachUser(repl_id, [&](uint32_t u) { repl_users.push_back(u); });
-  const AnalysisMask dirty_after_rauw = ed.DirtyAnalyses();
+  const bool replaced = ed.ReplaceAllUsesWith(kModId, repl_id);
   const auto committed = ed.Commit();
 
   EXPECT_EQ(x0, x1);
@@ -2487,23 +2497,21 @@ TEST(StageOptTest, U4aScalarEditorHashConsRauwCanonicalizeAndCycleReject) {
   EXPECT_NE(s_a, s_pin);
   EXPECT_EQ(ed.CanonicalizedCount(), 1U);
   EXPECT_TRUE(replaced);
-  EXPECT_EQ(ed.Resolve(mod_id), repl_id);
-  EXPECT_TRUE(ed.IsForwarded(mod_id));
-  EXPECT_EQ(repl_users.size(), 1U);
-  EXPECT_EQ(repl_users[0], add_id);
-  EXPECT_TRUE(HasAnalysis(dirty_after_rauw, AnalysisMask::kG2Data));
+  EXPECT_EQ(ed.Resolve(kModId), repl_id);
+  EXPECT_TRUE(ed.IsForwarded(kModId));
   EXPECT_FALSE(ed.ReplaceAllUsesWith(repl_id, pz));
   ASSERT_TRUE(committed.has_value());
   EXPECT_TRUE(committed->Valid());
   EXPECT_EQ(committed->code.back().op, Op::kAdd);
   EXPECT_GE(ed.LastDceEliminated(), 3U);
 
-  ScalarEditor cyc;
-  const uint32_t a = cyc.AddInput(0, VT::kInt64);
-  const uint32_t b = cyc.AddUnary(Unary::kBitwiseNot, a, VT::kInt64);
-  cyc.SetSingleRoot(b);
-  EXPECT_TRUE(cyc.ReplaceAllUsesWith(a, b));
-  EXPECT_FALSE(cyc.Commit().has_value());
+  const LambScalar cyc_prog(
+      {{Kind::kInput, 0},
+       {Kind::kUnary, 0, 0, {}, VT::kInt64, Unary::kBitwiseNot}});
+  auto cyc = ScalarEditor::FromProgram(cyc_prog);
+  ASSERT_TRUE(cyc.has_value());
+  EXPECT_TRUE(cyc->ReplaceAllUsesWith(0, 1));
+  EXPECT_FALSE(cyc->Commit().has_value());
 
   LambScalar with_mod({{Kind::kInput, 0},
                        {Kind::kInput, 1},
@@ -2521,11 +2529,9 @@ TEST(StageOptTest, U4aScalarEditorHashConsRauwCanonicalizeAndCycleReject) {
   ASSERT_TRUE(ed_canon.has_value());
   ASSERT_TRUE(ed_keep.has_value());
   EXPECT_EQ(ed_canon->CanonicalizedCount(), 1U);
-  EXPECT_EQ(ed_canon->DirtyAnalyses(), AnalysisMask::kAll);
   EXPECT_EQ(ed_canon->InstAt(2).kind, Kind::kBinary);
   EXPECT_EQ(ed_canon->InstAt(2).op, Op::kModulo);
   EXPECT_EQ(ed_keep->CanonicalizedCount(), 0U);
-  EXPECT_EQ(ed_keep->DirtyAnalyses(), AnalysisMask::kNone);
 }
 
 TEST(StageOptTest, U4aScalarEditorFromProgramCountsImportedDeadAndNaryGvn) {
@@ -2571,7 +2577,6 @@ TEST(StageOptTest, U4aScalarEditorFromProgramCountsImportedDeadAndNaryGvn) {
   ASSERT_TRUE(sibling_order.Valid());
   auto ed_sib = ScalarEditor::FromProgram(sibling_order);
   ASSERT_TRUE(ed_sib.has_value());
-  ASSERT_FALSE(ed_sib->NeedsRenumber());
   const auto committed_sib = ed_sib->Commit();
   ASSERT_TRUE(committed_sib.has_value());
   ASSERT_EQ(committed_sib->code.size(), 5U);
@@ -2594,7 +2599,7 @@ TEST(StageOptTest, U4aScalarEditorFromProgramCountsImportedDeadAndNaryGvn) {
   EXPECT_EQ(committed_rev->outputs, (std::vector<uint32_t>{3, 2}));
 }
 
-TEST(StageOptTest, U4bStageProgramEighteenFamiliesAndStageEditor) {
+TEST(StageOptTest, U4bStageProgramEighteenFamiliesAndStageRegions) {
   using OK = StageProgram::OpKind;
   using OF = StageProgram::OpFamily;
   std::array<bool, StageProgram::kOpFamilyCount> seen{};
@@ -2602,25 +2607,34 @@ TEST(StageOptTest, U4bStageProgramEighteenFamiliesAndStageEditor) {
     const auto fam = StageProgram::FamilyOf(static_cast<OK>(k));
     seen[static_cast<size_t>(fam)] = true;
   }
-  StageEditor se;
-  const uint32_t c0 = se.EnsureScanCol(3);
-  const uint32_t c0_dup = se.EnsureScanCol(3);
-  se.SetBarrierMode(StageProgram::BarrierMode::kPostLoop);
-  const uint32_t d_sub = se.AddDomain(0, DomainKind::kSubset);
-  se.AppendOpBeforeBarrier(StageProgram::Op{.kind = OK::kFilter,
-                                            .domain_in = 0,
-                                            .domain_out = d_sub,
-                                            .scalar_id = 0,
-                                            .aux = 2});
-  const uint32_t d_exp = se.AddDomain(d_sub, DomainKind::kExpand);
-  se.AppendOpBeforeBarrier(StageProgram::Op{
-      .kind = OK::kDomainExpand, .domain_in = d_sub, .domain_out = d_exp});
-  se.AppendOpBeforeBarrier(StageProgram::Op{.kind = OK::kProject,
-                                            .domain_in = d_exp,
-                                            .domain_out = d_exp,
-                                            .scalar_id = 1,
-                                            .aux = 1});
-  const auto built = se.Commit();
+  StageProgram built;
+  built.input_cols = {3};
+  built.domains = {{0, DomainKind::kBase, LambScalar::kRootMask},
+                   {0, DomainKind::kSubset, LambScalar::kRootMask},
+                   {1, DomainKind::kExpand, LambScalar::kRootMask}};
+  built.ops = {
+      {.kind = OK::kScanCol,
+       .domain_in = 0,
+       .domain_out = 0,
+       .scalar_id = 0,
+       .aux = StageProgram::kInputAliasSet},
+      {.kind = OK::kFilter,
+       .domain_in = 0,
+       .domain_out = 1,
+       .scalar_id = 0,
+       .aux = 2},
+      {.kind = OK::kDomainExpand, .domain_in = 1, .domain_out = 2},
+      {.kind = OK::kProject,
+       .domain_in = 2,
+       .domain_out = 2,
+       .scalar_id = 1,
+       .aux = 1},
+      {.kind = OK::kErrorBarrier,
+       .domain_in = 2,
+       .domain_out = 2,
+       .scalar_id = 0,
+       .aux = static_cast<uint32_t>(StageProgram::BarrierMode::kPostLoop)},
+  };
   const LambScalar filt(
       {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kEquals}},
       {}, {}, {}, {1});
@@ -2631,46 +2645,49 @@ TEST(StageOptTest, U4bStageProgramEighteenFamiliesAndStageEditor) {
   const LambScalar* frames[] = {&filt, &proj};
 
   for (size_t i = 0; i < seen.size(); ++i) EXPECT_TRUE(seen[i]) << i;
-  EXPECT_EQ(c0, 0U);
-  EXPECT_EQ(c0_dup, 0U);
   EXPECT_EQ(StageProgram::FamilyOf(OK::kDomainExpand), OF::kDomain);
   EXPECT_EQ(StageProgram::FamilyOf(OK::kGuardAssume), OF::kBarrier);
-  ASSERT_TRUE(built.has_value());
-  EXPECT_EQ(built->ops.back().kind, OK::kErrorBarrier);
-  EXPECT_EQ(built->ops.back().domain_in, d_exp);
-  EXPECT_EQ(built->ops.back().domain_out, d_exp);
-  EXPECT_FALSE(built->ValidFor(&filt, projs));
-  EXPECT_NE(built->Explain().find(",other=1"), std::string::npos);
+  EXPECT_TRUE(built.Valid());
+  EXPECT_FALSE(built.ValidFor(&filt, projs));
+  EXPECT_NE(built.Explain().find(",other=1"), std::string::npos);
 
-  StageProgram planned = *built;
+  StageProgram planned = built;
   PlanStageRegions(planned, frames);
   ASSERT_GE(planned.regions.size(), 2U);
   EXPECT_EQ(planned.regions[1].entry_cut, Cut::kExpand);
 
-  StageEditor bad = StageEditor(*built);
-  EXPECT_TRUE(
-      bad.InsertOp(bad.Draft().ops.size() - 1U,
-                   StageProgram::Op{.kind = OK::kScanCol,
-                                    .domain_in = 0,
-                                    .domain_out = 0,
-                                    .scalar_id = 0,
-                                    .aux = StageProgram::kInputAliasSet}));
-  EXPECT_FALSE(bad.Commit().has_value());
+  StageProgram bad = built;
+  bad.ops.insert(bad.ops.end() - 1,
+                 StageProgram::Op{.kind = OK::kScanCol,
+                                  .domain_in = 0,
+                                  .domain_out = 0,
+                                  .scalar_id = 0,
+                                  .aux = StageProgram::kInputAliasSet});
+  EXPECT_FALSE(bad.Valid());
 
-  StageEditor guarded;
-  guarded.EnsureScanCol(0);
-  guarded.SetBarrierMode(StageProgram::BarrierMode::kPostLoop);
-  guarded.AppendOpBeforeBarrier(StageProgram::Op{
-      .kind = OK::kGuardAssume, .domain_in = 0, .domain_out = 0});
-  guarded.AppendOpBeforeBarrier(StageProgram::Op{.kind = OK::kProject,
-                                                 .domain_in = 0,
-                                                 .domain_out = 0,
-                                                 .scalar_id = 0,
-                                                 .aux = 1});
-  const auto guarded_stage = guarded.Commit();
-  ASSERT_TRUE(guarded_stage.has_value());
-  EXPECT_TRUE(guarded_stage->Valid());
-  EXPECT_FALSE(guarded_stage->ValidFor(nullptr, projs));
+  StageProgram guarded;
+  guarded.input_cols = {0};
+  guarded.domains = {{0, DomainKind::kBase, LambScalar::kRootMask}};
+  guarded.ops = {
+      {.kind = OK::kScanCol,
+       .domain_in = 0,
+       .domain_out = 0,
+       .scalar_id = 0,
+       .aux = StageProgram::kInputAliasSet},
+      {.kind = OK::kGuardAssume, .domain_in = 0, .domain_out = 0},
+      {.kind = OK::kProject,
+       .domain_in = 0,
+       .domain_out = 0,
+       .scalar_id = 0,
+       .aux = 1},
+      {.kind = OK::kErrorBarrier,
+       .domain_in = 0,
+       .domain_out = 0,
+       .scalar_id = 0,
+       .aux = static_cast<uint32_t>(StageProgram::BarrierMode::kPostLoop)},
+  };
+  EXPECT_TRUE(guarded.Valid());
+  EXPECT_FALSE(guarded.ValidFor(nullptr, projs));
 }
 
 TEST(StageOptTest, U4cKnownBitsLogicalShiftAndBoolCanonicalNoLaundering) {

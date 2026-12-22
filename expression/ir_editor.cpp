@@ -84,24 +84,6 @@ void VisitRawOperands(const Inst& inst,
   }
 }
 
-AnalysisMask InvalidationForScalar(const Inst& inst) noexcept {
-  switch (inst.kind) {
-    case Kind::kMask:
-      return AnalysisMask::kG1Scope | AnalysisMask::kG2Data |
-             AnalysisMask::kG3Demand | AnalysisMask::kG4Error;
-    case Kind::kDerivedFrame:
-      return AnalysisMask::kG1Scope | AnalysisMask::kG4Error |
-             AnalysisMask::kG5Repr;
-    case Kind::kInput:
-      return AnalysisMask::kG1Scope | AnalysisMask::kG2Data |
-             AnalysisMask::kG3Demand | AnalysisMask::kG5Repr;
-    default:
-      return AnalysisMask::kG1Scope | AnalysisMask::kG2Data |
-             AnalysisMask::kG3Demand | AnalysisMask::kG4Error |
-             AnalysisMask::kG6Traits;
-  }
-}
-
 }  // namespace
 
 ScalarEditor::ScalarEditor(Options opts)
@@ -134,10 +116,6 @@ std::optional<ScalarEditor> ScalarEditor::FromProgram(
 
   ed.nodes_.reserve(n);
   ed.fwd_.reserve(n);
-  ed.use_head_.reserve(n);
-  ed.use_tail_.reserve(n);
-  ed.use_count_.reserve(n);
-  ed.dirty_seen_.reserve(n);
 
   std::vector<uint32_t> remap(n, kInvalidId);
   std::vector<uint32_t> extra_buf;
@@ -229,11 +207,6 @@ std::optional<ScalarEditor> ScalarEditor::FromProgram(
   }
   ed.imported_dead_ = imported_dead;
   ed.last_dce_eliminated_ = imported_dead;
-  ed.dirty_analyses_ = (ed.hash_cons_hits_ > 0 || ed.canonicalized_count_ > 0 ||
-                        imported_dead > 0)
-                           ? AnalysisMask::kAll
-                           : AnalysisMask::kNone;
-  ed.ClearDirtyNodes();
   ed.topo_dirty_ = false;
   return ed;
 }
@@ -251,26 +224,6 @@ uint32_t ScalarEditor::Resolve(uint32_t id) const noexcept {
 uint32_t ScalarEditor::ResolveMask(uint32_t mask_id) const noexcept {
   if (mask_id == LambScalar::kRootMask) return LambScalar::kRootMask;
   return Resolve(mask_id - 1U) + 1U;
-}
-
-void ScalarEditor::RecordDirtyNode(uint32_t id) {
-  if (id < dirty_seen_.size() && dirty_seen_[id] == 0) {
-    dirty_seen_[id] = 1;
-    dirty_nodes_.push_back(id);
-  }
-}
-
-void ScalarEditor::AddUse(uint32_t def, uint32_t user) {
-  const uint32_t r = Resolve(def);
-  const auto edge_id = static_cast<uint32_t>(use_edges_.size());
-  use_edges_.push_back(UseEdge{.user = user, .next = kInvalidId});
-  if (use_tail_[r] == kInvalidId) {
-    use_head_[r] = edge_id;
-  } else {
-    use_edges_[use_tail_[r]].next = edge_id;
-  }
-  use_tail_[r] = edge_id;
-  ++use_count_[r];
 }
 
 void ScalarEditor::PinFrameSlot(uint32_t slot) {
@@ -615,20 +568,9 @@ uint32_t ScalarEditor::Emit(Inst inst, std::span<const uint32_t> extra,
   const auto id = static_cast<uint32_t>(nodes_.size());
   nodes_.push_back(Node{inst, cur_m, needs_slice_desc});
   fwd_.push_back(id);
-  use_head_.push_back(kInvalidId);
-  use_tail_.push_back(kInvalidId);
-  use_count_.push_back(0);
-  dirty_seen_.push_back(0);
-
-  if (cur_m != LambScalar::kRootMask) {
-    AddUse(cur_m - 1U, id);
-  }
-  VisitRawOperands(inst, extra_operands_, [&](uint32_t op) { AddUse(op, id); });
   if (do_hc) {
     table_[h].push_back(id);
   }
-  dirty_analyses_ |= InvalidationForScalar(inst);
-  RecordDirtyNode(id);
   return id;
 }
 
@@ -660,44 +602,6 @@ uint32_t ScalarEditor::AddImmFixed(ValueType type, int64_t bits,
   return id;
 }
 
-uint32_t ScalarEditor::AddImmSlice(ValueType type, std::string_view bytes,
-                                   uint32_t mask_id, bool needs_slice_desc) {
-  assert(LambScalar::SliceInput(type) && bytes.size() <= UINT32_MAX);
-  const size_t saved = imm_words_.size();
-  const size_t prev_nodes = nodes_.size();
-  const auto len = static_cast<uint32_t>(bytes.size());
-  const size_t wc = LambScalar::ImmWordCount(type, len);
-  if (wc > 0) {
-    imm_words_.resize(saved + wc, 0);
-    std::memcpy(imm_words_.data() + saved, bytes.data(), bytes.size());
-  }
-  const uint32_t id =
-      Emit(Inst(Kind::kImm, static_cast<uint32_t>(saved), len, {}, type), {},
-           mask_id, needs_slice_desc);
-  if (nodes_.size() == prev_nodes) {
-    imm_words_.resize(saved);
-  }
-  return id;
-}
-
-uint32_t ScalarEditor::AddNull(ValueType type, bool predicate_result,
-                               uint32_t mask_id) {
-  Inst inst(Kind::kNull, 0, 0, {}, type);
-  inst.predicate_result = predicate_result;
-  return Emit(inst, {}, mask_id);
-}
-
-uint32_t ScalarEditor::AddDerived(DerivedKind dk, uint32_t derived_slot,
-                                  uint32_t src_frame_slot, ValueType domain) {
-  return Emit(Inst::MakeDerived(dk, derived_slot, src_frame_slot, domain), {},
-              LambScalar::kRootMask, false, /*allow_hash_cons=*/false);
-}
-
-uint32_t ScalarEditor::AddMask(LambScalar::MaskOp op, uint32_t operand,
-                               uint32_t parent_mask) {
-  return Emit(Inst::MakeMask(op, operand), {}, parent_mask) + 1U;
-}
-
 uint32_t ScalarEditor::AddUnary(UnaryOperation op, uint32_t operand,
                                 ValueType type, uint32_t mask_id) {
   return Emit(Inst(Kind::kUnary, operand, 0, {}, type, op), {}, mask_id);
@@ -706,15 +610,6 @@ uint32_t ScalarEditor::AddUnary(UnaryOperation op, uint32_t operand,
 uint32_t ScalarEditor::AddBinary(BinaryOperation op, uint32_t lhs, uint32_t rhs,
                                  ValueType type, uint32_t mask_id) {
   return Emit(Inst(Kind::kBinary, lhs, rhs, op, type), {}, mask_id);
-}
-
-uint32_t ScalarEditor::AddSelect(uint32_t cond, uint32_t then_id,
-                                 uint32_t else_id, ValueType type,
-                                 bool predicate_result, uint32_t mask_id) {
-  Inst inst(Kind::kSelect, cond, 0, {}, type);
-  inst.predicate_result = predicate_result;
-  const uint32_t arms[2] = {then_id, else_id};
-  return Emit(inst, arms, mask_id);
 }
 
 uint32_t ScalarEditor::AddInRange(uint32_t value_id, uint32_t lo_id,
@@ -776,52 +671,9 @@ bool ScalarEditor::ReplaceAllUsesWith(uint32_t old_id, uint32_t new_id) {
   if ((si.kind == Kind::kMask) != (di.kind == Kind::kMask)) return false;
   if (si.type != di.type) return false;
 
-  // O(1) forwarding + O(1) intrusive use-list splice.
   fwd_[src] = dst;
-  if (use_head_[src] != kInvalidId) {
-    if (use_tail_[dst] == kInvalidId) {
-      use_head_[dst] = use_head_[src];
-    } else {
-      use_edges_[use_tail_[dst]].next = use_head_[src];
-    }
-    use_tail_[dst] = use_tail_[src];
-    use_count_[dst] += use_count_[src];
-    use_head_[src] = kInvalidId;
-    use_tail_[src] = kInvalidId;
-    use_count_[src] = 0;
-  }
   topo_dirty_ = true;
-  dirty_analyses_ |= InvalidationForScalar(si) | InvalidationForScalar(di);
-  RecordDirtyNode(src);
-  RecordDirtyNode(dst);
   return true;
-}
-
-void ScalarEditor::SetOutputs(std::span<const uint32_t> roots,
-                              bool explicit_outputs) {
-  outputs_.assign(roots.begin(), roots.end());
-  explicit_outputs_ = explicit_outputs || opts_.preserve_explicit_outputs;
-  dirty_analyses_ |= AnalysisMask::kG3Demand;
-  topo_dirty_ = true;
-}
-
-void ScalarEditor::SetSingleRoot(uint32_t root) {
-  outputs_.assign(1, root);
-  explicit_outputs_ = opts_.preserve_explicit_outputs;
-  dirty_analyses_ |= AnalysisMask::kG3Demand;
-  topo_dirty_ = true;
-}
-
-void ScalarEditor::MarkClean(AnalysisMask mask) noexcept {
-  dirty_analyses_ = static_cast<AnalysisMask>(
-      static_cast<uint8_t>(dirty_analyses_) & ~static_cast<uint8_t>(mask));
-}
-
-void ScalarEditor::ClearDirtyNodes() noexcept {
-  for (const uint32_t id : dirty_nodes_) {
-    dirty_seen_[id] = 0;
-  }
-  dirty_nodes_.clear();
 }
 
 std::optional<LambScalar> ScalarEditor::Commit() {
@@ -1060,172 +912,6 @@ std::optional<LambScalar> ScalarEditor::Commit() {
                          (total_derived - kept_derived);
   topo_dirty_ = false;
   return out;
-}
-
-// ============================================================================
-// StageEditor
-// ============================================================================
-
-StageEditor::StageEditor(StageProgram stage) : stage_(std::move(stage)) {
-  if (stage_.domains.empty()) {
-    stage_.domains.push_back(
-        StageProgram::Domain{0, DomainKind::kBase, LambScalar::kRootMask});
-  }
-}
-
-AnalysisMask StageEditor::InvalidationFor(StageProgram::OpKind kind) noexcept {
-  using F = StageProgram::OpFamily;
-  switch (StageProgram::FamilyOf(kind)) {
-    case F::kScanCol:
-    case F::kDecode:
-    case F::kGather:
-      return AnalysisMask::kG1Scope | AnalysisMask::kG3Demand |
-             AnalysisMask::kG5Repr;
-    case F::kConst:
-      return AnalysisMask::kG1Scope | AnalysisMask::kG2Data;
-    case F::kMask:
-    case F::kDomain:
-    case F::kCompact:
-      return AnalysisMask::kG1Scope | AnalysisMask::kG2Data |
-             AnalysisMask::kG3Demand | AnalysisMask::kG4Error;
-    case F::kBarrier:
-      return AnalysisMask::kG2Data | AnalysisMask::kG4Error;
-    case F::kOutStore:
-    case F::kSwcScatter:
-      return AnalysisMask::kG3Demand | AnalysisMask::kG5Repr;
-    case F::kKey:
-    case F::kHash:
-      return AnalysisMask::kG1Scope | AnalysisMask::kG2Data |
-             AnalysisMask::kG3Demand | AnalysisMask::kG5Repr;
-    case F::kScalar:
-    case F::kRuntimeFilter:
-    case F::kHashTable:
-    case F::kAgg:
-    case F::kTopN:
-    case F::kCall:
-      return AnalysisMask::kAll;
-  }
-  return AnalysisMask::kAll;
-}
-
-void StageEditor::Invalidate(AnalysisMask mask) noexcept {
-  dirty_analyses_ |= mask;
-  stage_.regions.clear();
-  stage_.rof_planned = false;
-}
-
-uint32_t StageEditor::EnsureScanCol(size_t phys_col, AliasSetId alias_set,
-                                    ErrorRegime regime) {
-  for (size_t i = 0; i < stage_.input_cols.size(); ++i) {
-    if (stage_.input_cols[i] == phys_col) {
-      return static_cast<uint32_t>(i);
-    }
-  }
-  const auto slot = static_cast<uint32_t>(stage_.input_cols.size());
-  stage_.input_cols.push_back(phys_col);
-  size_t pos = 0;
-  while (pos < stage_.ops.size() &&
-         stage_.ops[pos].kind == StageProgram::OpKind::kScanCol) {
-    ++pos;
-  }
-  stage_.ops.insert(stage_.ops.begin() + static_cast<ptrdiff_t>(pos),
-                    StageProgram::Op{
-                        .kind = StageProgram::OpKind::kScanCol,
-                        .regime = regime,
-                        .domain_in = 0,
-                        .domain_out = 0,
-                        .scalar_id = slot,
-                        .aux = alias_set,
-                    });
-  Invalidate(InvalidationFor(StageProgram::OpKind::kScanCol));
-  return slot;
-}
-
-uint32_t StageEditor::AddDomain(uint32_t parent, DomainKind kind) {
-  const auto id = static_cast<uint32_t>(stage_.domains.size());
-  stage_.domains.push_back(
-      StageProgram::Domain{parent, kind, LambScalar::kRootMask});
-  Invalidate(AnalysisMask::kG1Scope | AnalysisMask::kG3Demand);
-  return id;
-}
-
-size_t StageEditor::AppendOpBeforeBarrier(StageProgram::Op op) {
-  size_t pos = stage_.ops.size();
-  const bool has_barrier =
-      pos > 0 && stage_.ops.back().kind == StageProgram::OpKind::kErrorBarrier;
-  if (has_barrier) {
-    --pos;
-  }
-  const AnalysisMask mask = InvalidationFor(op.kind);
-  const uint32_t new_dom = op.domain_out;
-  stage_.ops.insert(stage_.ops.begin() + static_cast<ptrdiff_t>(pos), op);
-  if (has_barrier) {
-    stage_.ops.back().domain_in = new_dom;
-    stage_.ops.back().domain_out = new_dom;
-  }
-  Invalidate(mask);
-  return pos;
-}
-
-bool StageEditor::InsertOp(size_t index, StageProgram::Op op) {
-  if (index > stage_.ops.size()) return false;
-  const AnalysisMask mask = InvalidationFor(op.kind);
-  stage_.ops.insert(stage_.ops.begin() + static_cast<ptrdiff_t>(index), op);
-  Invalidate(mask);
-  return true;
-}
-
-bool StageEditor::ReplaceOp(size_t index, StageProgram::Op op) {
-  if (index >= stage_.ops.size()) return false;
-  const AnalysisMask mask =
-      InvalidationFor(stage_.ops[index].kind) | InvalidationFor(op.kind);
-  stage_.ops[index] = op;
-  Invalidate(mask);
-  return true;
-}
-
-bool StageEditor::EraseOp(size_t index) {
-  if (index >= stage_.ops.size()) return false;
-  const AnalysisMask mask = InvalidationFor(stage_.ops[index].kind);
-  stage_.ops.erase(stage_.ops.begin() + static_cast<ptrdiff_t>(index));
-  Invalidate(mask);
-  return true;
-}
-
-void StageEditor::SetBarrierMode(StageProgram::BarrierMode mode,
-                                 ErrorRegime regime) {
-  const auto aux = static_cast<uint32_t>(mode);
-  if (!stage_.ops.empty() &&
-      stage_.ops.back().kind == StageProgram::OpKind::kErrorBarrier) {
-    const uint32_t dom = stage_.ops.size() > 1U
-                             ? stage_.ops[stage_.ops.size() - 2U].domain_out
-                             : 0U;
-    stage_.ops.back().domain_in = dom;
-    stage_.ops.back().domain_out = dom;
-    stage_.ops.back().aux = aux;
-    stage_.ops.back().regime = regime;
-  } else {
-    const uint32_t dom = stage_.ops.empty() ? 0U : stage_.ops.back().domain_out;
-    stage_.ops.push_back(StageProgram::Op{
-        .kind = StageProgram::OpKind::kErrorBarrier,
-        .regime = regime,
-        .domain_in = dom,
-        .domain_out = dom,
-        .scalar_id = 0,
-        .aux = aux,
-    });
-  }
-  Invalidate(InvalidationFor(StageProgram::OpKind::kErrorBarrier));
-}
-
-void StageEditor::MarkClean(AnalysisMask mask) noexcept {
-  dirty_analyses_ = static_cast<AnalysisMask>(
-      static_cast<uint8_t>(dirty_analyses_) & ~static_cast<uint8_t>(mask));
-}
-
-std::optional<StageProgram> StageEditor::Commit() const {
-  if (!stage_.Valid()) return std::nullopt;
-  return stage_;
 }
 
 }  // namespace tinylamb
