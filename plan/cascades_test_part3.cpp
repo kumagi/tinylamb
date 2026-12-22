@@ -4602,4 +4602,92 @@ TEST(CascadesTest, HundredTableChainExploresWithout64TableCap) {
   EXPECT_EQ(eng.GetMemo().RelationCount(), kN);
 }
 
+TEST(CascadesTest, CanonicalGroupCardinalityPinnedAndEnforcerClearsLimitHint) {
+  // 1. Canonical expression (kJoin with predicate, rank 4) is evaluated before
+  //    a kSelection sibling (promise 3 < 4, rank 5 > 4) when GroupCardinality
+  //    is not yet cached, and left-deep (2 x 1) precedes right-deep (1 x 2).
+  {
+    Memo m;
+    const auto eq_ab = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    const auto eq_bc = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("b", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("c", "k")));
+    const GroupId root =
+        m.Build({"a", "b", "c"}, {{eq_ab, {"a", "b"}}, {eq_bc, {"b", "c"}}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gbc = m.EnsureGroup({"b", "c"});
+    const GroupId g = m.EnsureDerivedGroup({"a", "b", "c"}, "mix");
+    ASSERT_TRUE(m.AddExpression(
+        g, LogicalExpression{.operation = LogicalOperator::kSelection,
+                             .children = {root},
+                             .predicate = ConstantValueExp(Value(true))}));
+    ASSERT_TRUE(m.AddExpression(g, m.NewJoin(ga, gbc)));
+    const GroupId gab = m.EnsureGroup({"a", "b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    ASSERT_TRUE(m.AddExpression(g, m.NewJoin(gab, gc)));
+    const Plan stub = std::make_shared<ValuesPlan>(
+        Schema("v", {Column("k", ValueType::kInt64)}), std::vector<Row>{});
+    RuleSet empty_rules;
+    SearchEngine eng(std::move(m), empty_rules);
+    (void)eng.Optimize(
+        g, PhysicalProperties{},
+        [&](GroupId gid, const Memo&, const LogicalExpression& e,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          double rows = 10.0;
+          if (gid == g) {
+            rows = e.operation == LogicalOperator::kSelection
+                       ? 999.0
+                       : (e.children[0] == gab ? 42.0 : 77.0);
+          }
+          return {PlanAlternative{
+              .plan = stub, .local_cost = 10.0, .estimated_rows = rows}};
+        },
+        RuleContext{});
+
+    const auto cached = eng.CachedGroupCardinalityForTest(g);
+    ASSERT_TRUE(cached.has_value());
+    EXPECT_DOUBLE_EQ(cached->rows, 42.0);
+  }
+
+  // 2. Sort enforcer requests the unordered fallback with unlimited limit_hint.
+  {
+    Memo m;
+    const GroupId scan = m.Build({"t"});
+    const Plan stub = std::make_shared<ValuesPlan>(
+        Schema("t", {Column("x", ValueType::kInt64)}), std::vector<Row>{});
+    PhysicalProperties req;
+    req.ordering = {ColumnName("t", "x")};
+    req.sort_ascending = {true};
+    req.ordering_required = true;
+    req.limit_hint = 5;
+    bool saw_unord_unlimited = false;
+    bool saw_unord_limited = false;
+    RuleSet empty_rules;
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(
+        scan, req,
+        [&](GroupId, const Memo&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties& p,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (p.ordering.empty()) {
+            if (p.limit_hint == std::numeric_limits<size_t>::max()) {
+              saw_unord_unlimited = true;
+            } else {
+              saw_unord_limited = true;
+            }
+          }
+          return {PlanAlternative{
+              .plan = stub, .local_cost = 10.0, .estimated_rows = 100.0}};
+        },
+        RuleContext{});
+
+    ASSERT_TRUE(best.has_value());
+    EXPECT_TRUE(saw_unord_unlimited);
+    EXPECT_FALSE(saw_unord_limited);
+  }
+}
+
 }  // namespace tinylamb::cascades
