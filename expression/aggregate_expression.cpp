@@ -23,22 +23,23 @@ Type AggregateResultType(AggregationType type, const Expression& child,
                          PartialAggMode partial_mode,
                          const std::string& elem_type,
                          const Schemas&... schemas) {
-  if (partial_mode == PartialAggMode::kPartial) {
+  if (partial_mode == PartialAggMode::kPartial ||
+      partial_mode == PartialAggMode::kCombine) {
     return {TypeTag::kBytes};
   }
   if (partial_mode == PartialAggMode::kFinal) {
+    const bool is_numeric = elem_type == "NUMERIC" || elem_type == "BIGNUMERIC";
     if (type == AggregationType::kSum) {
       if (elem_type == "FLOAT64" || elem_type == "DOUBLE") {
         return {TypeTag::kDouble};
       }
-      if (elem_type == "NUMERIC") {
+      if (is_numeric) {
         return {TypeTag::kNumeric};
       }
       return {TypeTag::kBigInt};
     }
     if (type == AggregationType::kAvg) {
-      return elem_type == "NUMERIC" ? Type{TypeTag::kNumeric}
-                                    : Type{TypeTag::kDouble};
+      return is_numeric ? Type{TypeTag::kNumeric} : Type{TypeTag::kDouble};
     }
   }
   if (type == AggregationType::kAvg && child &&
@@ -190,6 +191,8 @@ std::string AggregateExpression::ToString() const {
   }
   if (partial_mode_ == PartialAggMode::kPartial) {
     out += " PARTIAL";
+  } else if (partial_mode_ == PartialAggMode::kCombine) {
+    out += " COMBINE";
   } else if (partial_mode_ == PartialAggMode::kFinal) {
     out += " FINAL";
   }

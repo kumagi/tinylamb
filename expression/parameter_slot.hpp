@@ -367,6 +367,7 @@ inline bool SameQuerySubtrees(  // NOLINT(misc-no-recursion)
              la.GetNullHandling() == ra.GetNullHandling() &&
              la.Having() == ra.Having() && la.InnerLimit() == ra.InnerLimit() &&
              la.ArrayElementSqlType() == ra.ArrayElementSqlType() &&
+             la.GetPartialMode() == ra.GetPartialMode() &&
              SameQuerySubtrees(la.Child(), ra.Child()) &&
              SameQuerySubtrees(la.SecondaryArg(), ra.SecondaryArg()) &&
              SameQuerySubtrees(la.WhereFilter(), ra.WhereFilter()) &&
@@ -517,6 +518,7 @@ inline Expression RebuildAggregateAttributes(const Expression& expression,
     bound->SetInnerGroupBy(std::move(group_by));
   }
   bound->SetArrayElementSqlType(agg.ArrayElementSqlType());
+  bound->SetPartialMode(agg.GetPartialMode());
   return Expression{std::move(bound)};
 }
 

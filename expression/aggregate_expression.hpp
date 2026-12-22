@@ -24,12 +24,17 @@ enum class AggregateHavingModifier : uint8_t { kNone, kMax, kMin };
 // IGNORE NULLS).
 enum class NullHandling : uint8_t { kDefault, kRespect, kIgnore };
 
-// Two-stage eager-aggregation mode for exact SUM/AVG split across a Join:
-// kPartial emits serialized AggregateAccumulator bytes (ValueType::kBytes)
-// without narrowing INT64/UINT64 or rounding/checking DOUBLE; kFinal merges
-// those partial blobs (skipping NULLs from outer-join padding) and finalizes
-// once (single division for AVG, single range/Inf check for SUM).
-enum class PartialAggMode : uint8_t { kNone, kPartial, kFinal };
+// Multi-stage aggregation mode for exact SUM/AVG split across a Join,
+// UNION ALL, or ROLLUP/CUBE grouping-set lattice:
+//   kPartial: emits serialized AggregateAccumulator bytes (ValueType::kBytes)
+//             without narrowing INT64/UINT64 or rounding/checking
+//             DOUBLE/NUMERIC.
+//   kCombine: merges partial blobs (skipping NULLs) and re-emits serialized
+//             AggregateAccumulator bytes (ValueType::kBytes) for chained
+//             stages.
+//   kFinal:   merges partial blobs (skipping NULLs from outer-join padding) and
+//             finalizes once (single division for AVG, single range/Inf check).
+enum class PartialAggMode : uint8_t { kNone, kPartial, kCombine, kFinal };
 
 class AggregateExpression : public ExpressionBase {
  public:

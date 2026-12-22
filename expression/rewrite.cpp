@@ -5402,6 +5402,7 @@ E WithKidsSpan(const E& expr, std::span<E> children, VE* owned_vec) {
       }
       r->SetInnerLimit(a.InnerLimit());
       r->SetArrayElementSqlType(a.ArrayElementSqlType());
+      r->SetPartialMode(a.GetPartialMode());
       if (!a.InnerGroupBy().empty()) {
         VE group_by = a.InnerGroupBy();
         for (E& e : group_by) {
