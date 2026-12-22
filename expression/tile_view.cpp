@@ -2034,6 +2034,7 @@ Value TileView::ValueAt(size_t slot, uint32_t logical_row) const {
 
 Row TileView::RowAt(uint32_t logical_row) const {
   CHECK_MSG(logical_row < Size(), "TileView::RowAt out of range");
+  OocQueryScope::RecordRowConversion(1);
   std::vector<Value> vals;
   vals.reserve(cols_.size());
   for (size_t c = 0; c < cols_.size(); ++c) {
