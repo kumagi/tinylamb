@@ -1371,6 +1371,14 @@ TEST(PipelineP3bTest,
 }
 
 TEST(PipelineP3bTest, OocSetOpPrefixHashRespectsCollationAndDynamicWidening) {
+  const auto consume_chunk = [](OocSetOpCoordinator& coord,
+                                PipelineContext* ctx, size_t source_idx,
+                                const DataChunk& chunk) -> Status {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+    return coord.ConsumeFromSource(ctx, source_idx, tile);
+  };
   const auto drain_setop = [](OocSetOpCoordinator* coord,
                               PipelineContext* ctx) {
     auto src_or = coord->Finalize(ctx);
@@ -1411,8 +1419,8 @@ TEST(PipelineP3bTest, OocSetOpPrefixHashRespectsCollationAndDynamicWidening) {
     right.Append(Row({Value("alpha")}));
     right.Append(Row({Value("Beta")}));
 
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, right), Status::kSuccess);
+    ASSERT_EQ(consume_chunk(coord, &ctx, 0, left), Status::kSuccess);
+    ASSERT_EQ(consume_chunk(coord, &ctx, 1, right), Status::kSuccess);
     const std::vector<Row> out = drain_setop(&coord, &ctx);
 
     EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
@@ -1446,8 +1454,8 @@ TEST(PipelineP3bTest, OocSetOpPrefixHashRespectsCollationAndDynamicWidening) {
     DataChunk right;
     right.Append(Row({Value("alpha")}));
 
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, right), Status::kSuccess);
+    ASSERT_EQ(consume_chunk(coord, &ctx, 0, left), Status::kSuccess);
+    ASSERT_EQ(consume_chunk(coord, &ctx, 1, right), Status::kSuccess);
     const std::vector<Row> out = drain_setop(&coord, &ctx);
 
     EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
@@ -1473,8 +1481,8 @@ TEST(PipelineP3bTest, OocSetOpPrefixHashRespectsCollationAndDynamicWidening) {
     right.Append(Row({Value("alpha").WithCollation(
         static_cast<uint8_t>(Collation::kCaseInsensitive))}));
 
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, right), Status::kSuccess);
+    ASSERT_EQ(consume_chunk(coord, &ctx, 0, left), Status::kSuccess);
+    ASSERT_EQ(consume_chunk(coord, &ctx, 1, right), Status::kSuccess);
     const std::vector<Row> out = drain_setop(&coord, &ctx);
 
     EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);

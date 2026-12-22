@@ -1676,11 +1676,12 @@ class OocConcatSource final : public PipelineSource {
  public:
   OocConcatSource(std::vector<OocSetOpInputStream> inputs, Schema output_schema,
                   const std::vector<ValueType>& common_types = {});
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext*) override;
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] std::string Describe() const override { return "SetOperation"; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
@@ -1701,9 +1702,10 @@ class OocMergeAppendSource final : public PipelineSource {
                        std::vector<OocSortSink::KeySpec> order_keys,
                        Schema output_schema,
                        const std::vector<ValueType>& common_types = {});
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] std::string Describe() const override { return "MergeAppend"; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
@@ -1711,8 +1713,9 @@ class OocMergeAppendSource final : public PipelineSource {
  private:
   struct Cursor {
     OocSetOpInputStream stream;
-    DataChunk chunk;
-    size_t row_idx{0};
+    TileArena arena{nullptr, TileArenaBilling::kExternallyAccounted};
+    TileView tile;
+    uint32_t row_idx{0};
     bool eof{false};
     std::vector<Value> cached_keys;
   };
@@ -1743,7 +1746,7 @@ class OocSetOpCoordinator {
   void RegisterExplainSource(const std::shared_ptr<PipelineSource>& src,
                              std::string fallback_explain = "");
   Status ConsumeFromSource(PipelineContext* ctx, size_t source_idx,
-                           const DataChunk& input);
+                           const TileView& input);
   Status OnSpillRequested(PipelineContext* ctx);
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(PipelineContext* ctx);
   void DumpExplain(std::ostream& out, int indent) const;
@@ -1783,12 +1786,13 @@ class OocSetOpInputSink final : public PipelineSink {
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{128} << 10;
   }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
@@ -1810,9 +1814,10 @@ class IncrementalSortSource final : public PipelineSource {
                         Schema schema,
                         std::vector<OocSortSink::KeySpec> prefix_keys,
                         std::vector<OocSortSink::KeySpec> suffix_keys);
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }
@@ -1838,8 +1843,9 @@ class IncrementalSortSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> group_cache_;
   size_t budget_bytes_{0};
-  DataChunk in_chunk_;
-  size_t in_idx_{0};
+  TileArena in_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView in_tile_;
+  uint32_t in_idx_{0};
   bool upstream_eof_{false};
   bool has_lookahead_{false};
   Row lookahead_row_;
@@ -1857,9 +1863,10 @@ class MinMaxIndexSource final : public PipelineSource {
   MinMaxIndexSource(std::shared_ptr<PipelineSource> child_source,
                     std::vector<std::shared_ptr<PipelineOperator>> ops,
                     Schema out_schema, size_t value_slot);
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] std::string Describe() const override { return "MinMaxIndex"; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
@@ -1886,9 +1893,10 @@ class OocBitmapScanSource final : public PipelineSource {
   OocBitmapScanSource(const Table* table, std::vector<OocIndexRange> ranges,
                       bool is_and, Expression where, Schema schema,
                       OocScanFallbackFactory fallback_factory = {});
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }
@@ -1928,9 +1936,10 @@ class OocMultiIndexCoveringSource final : public PipelineSource {
                               std::vector<slot_t> covered_slots,
                               Schema output_schema, bool force_fallback = false,
                               OocScanFallbackFactory fallback_factory = {});
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }

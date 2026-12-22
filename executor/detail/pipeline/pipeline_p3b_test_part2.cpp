@@ -700,6 +700,18 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(Status::kSuccess, txn.txn_.Abort());
 }
 
+namespace {
+
+Status ConsumeSetOpChunk(OocSetOpCoordinator& coord, PipelineContext* ctx,
+                         size_t source_idx, const DataChunk& chunk) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+  return coord.ConsumeFromSource(ctx, source_idx, tile);
+}
+
+}  // namespace
+
 TEST(PipelineP3bTest, SetGroupsMatchPackedKeysAcrossRowAndBatchInputs) {
   const Schema schema(
       "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
@@ -717,8 +729,8 @@ TEST(PipelineP3bTest, SetGroupsMatchPackedKeysAcrossRowAndBatchInputs) {
   right.Append(Row({Value(0), Value()}));
   right.Append(Row({Value(1), Value(int64_t{1} << 31)}));
 
-  ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
-  ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, right), Status::kSuccess);
+  ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 0, left), Status::kSuccess);
+  ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 1, right), Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                         coord.Finalize(&ctx));
   ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
@@ -753,9 +765,9 @@ TEST(PipelineP3bTest, SetGroupsProbeSelectedAndConstantKeysBeforeCopying) {
 
   {
     OocQueryScope scope(&metrics);
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, input), Status::kSuccess);
+    ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 0, input), Status::kSuccess);
     input.ColumnAt(0).SetUnsigned(true);
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, input), Status::kSuccess);
+    ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 1, input), Status::kSuccess);
   }
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                         coord.Finalize(&ctx));
@@ -800,12 +812,13 @@ TEST(PipelineP3bTest, DistinctPresenceTagsSurviveManySourcesAndSpill) {
       PipelineContext ctx(nullptr, std::move(grant));
       OocSetOpCoordinator coord(op, schema,
                                 std::vector<Schema>(inputs, schema));
-      EXPECT_NE(coord.ConsumeFromSource(&ctx, inputs, right), Status::kSuccess);
-      ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
+      EXPECT_NE(ConsumeSetOpChunk(coord, &ctx, inputs, right),
+                Status::kSuccess);
+      ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 0, left), Status::kSuccess);
       for (size_t i = 1; i + 1 < inputs; ++i)
-        ASSERT_EQ(coord.ConsumeFromSource(&ctx, i, right), Status::kSuccess);
+        ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, i, right), Status::kSuccess);
       if (spill) ASSERT_EQ(coord.OnSpillRequested(&ctx), Status::kSuccess);
-      ASSERT_EQ(coord.ConsumeFromSource(&ctx, inputs - 1, last),
+      ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, inputs - 1, last),
                 Status::kSuccess);
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                             coord.Finalize(&ctx));
@@ -844,8 +857,8 @@ TEST(PipelineP3bTest, SetProbeResizesAndCoercesMixedNumericBatches) {
     right.Append(Row({Value(1023 - i), Value(1023 - i)}));
   }
 
-  ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
-  ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, right), Status::kSuccess);
+  ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 0, left), Status::kSuccess);
+  ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 1, right), Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                         coord.Finalize(&ctx));
   ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
@@ -873,9 +886,9 @@ TEST(PipelineP3bTest, SetCountsPreserveAllInputsThroughSpill) {
                               std::vector<Schema>(sources, schema));
 
     for (size_t i = 0; i < sources; ++i) {
-      ASSERT_EQ(coord.ConsumeFromSource(&ctx, i, input), Status::kSuccess);
+      ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, i, input), Status::kSuccess);
       if (i + 1 != sources)
-        ASSERT_EQ(coord.ConsumeFromSource(&ctx, i, input), Status::kSuccess);
+        ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, i, input), Status::kSuccess);
     }
     ASSERT_EQ(coord.OnSpillRequested(&ctx), Status::kSuccess);
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
@@ -911,13 +924,13 @@ TEST(PipelineP3bTest, SetGroupsRetainCountsAcrossSpillAndBatchBoundaries) {
                                 size_t{4} << 20, size_t{64} << 10));
       PipelineContext ctx(nullptr, std::move(grant));
       OocSetOpCoordinator coord(op, schema, {schema, schema});
-      ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, input), Status::kSuccess);
+      ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 0, input), Status::kSuccess);
       const size_t bytes = ctx.grant.UsedBytes();
 
-      ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, input), Status::kSuccess);
+      ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 0, input), Status::kSuccess);
       EXPECT_EQ(ctx.grant.UsedBytes(), bytes);
       if (spill) ASSERT_EQ(coord.OnSpillRequested(&ctx), Status::kSuccess);
-      ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, input), Status::kSuccess);
+      ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 1, input), Status::kSuccess);
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                             coord.Finalize(&ctx));
 
@@ -992,8 +1005,8 @@ TEST(PipelineP3bTest, SetOperationsAcceptEntirelyNullColumns) {
                               {schema, schema});
     DataChunk input;
     input.Append(Row({Value()}));
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, input), Status::kSuccess);
-    ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, input), Status::kSuccess);
+    ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 0, input), Status::kSuccess);
+    ASSERT_EQ(ConsumeSetOpChunk(coord, &ctx, 1, input), Status::kSuccess);
     auto source = coord.Finalize(&ctx);
     ASSERT_TRUE(source.HasValue()) << source.GetStatus();
     ASSERT_EQ(source.Value()->Open(&ctx), Status::kSuccess);
@@ -1175,11 +1188,11 @@ TEST(PipelineP3bTest,
 
     auto coord = std::make_shared<OocSetOpCoordinator>(
         SetOperationKind::kUnion, out_s, std::vector<Schema>{left_s, right_s});
-    ASSERT_EQ(coord->ConsumeFromSource(&ctx, 0, lc_small), Status::kSuccess);
+    ASSERT_EQ(ConsumeSetOpChunk(*coord, &ctx, 0, lc_small), Status::kSuccess);
     EXPECT_GT(ctx.grant.UsedBytes(), 0U);
     EXPECT_EQ(ctx.grant.ActiveConsumerCount(), 1U);
-    ASSERT_EQ(coord->ConsumeFromSource(&ctx, 0, lc_spill), Status::kSuccess);
-    ASSERT_EQ(coord->ConsumeFromSource(&ctx, 1, rc), Status::kSuccess);
+    ASSERT_EQ(ConsumeSetOpChunk(*coord, &ctx, 0, lc_spill), Status::kSuccess);
+    ASSERT_EQ(ConsumeSetOpChunk(*coord, &ctx, 1, rc), Status::kSuccess);
     auto ssrc_or = coord->Finalize(&ctx);
     ASSERT_TRUE(ssrc_or.HasValue()) << ssrc_or.GetStatus();
     auto ssrc = ssrc_or.MoveValue();
@@ -7170,8 +7183,8 @@ TEST(PipelineP3bTest, SetOpOutputSourceSkewBuildFailureRetriesLeaf) {
     left.Append(Row({Value(i), Value(std::string(256, 'p'))}));
     right.Append(Row({Value(i), Value(std::string(256, 'p'))}));
   }
-  ASSERT_EQ(coord->ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
-  ASSERT_EQ(coord->ConsumeFromSource(&ctx, 1, right), Status::kSuccess);
+  ASSERT_EQ(ConsumeSetOpChunk(*coord, &ctx, 0, left), Status::kSuccess);
+  ASSERT_EQ(ConsumeSetOpChunk(*coord, &ctx, 1, right), Status::kSuccess);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
                         coord->Finalize(&ctx));
   ASSERT_EQ(out_src->Open(&ctx), Status::kSuccess);

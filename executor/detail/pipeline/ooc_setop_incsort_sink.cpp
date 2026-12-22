@@ -10,6 +10,7 @@
 #include "common/scope_exit.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -206,33 +207,81 @@ Status ReadCoercedLeafInto(PipelineContext* ctx, SpillStore* store,
       });
 }
 
-Status CoerceChunkToSchema(DataChunk* chunk, const Schema& output_schema,
-                           const TypeVec& types) {
-  if (chunk->Empty()) {
+uint32_t ClampTileRows(size_t max_rows) noexcept {
+  return static_cast<uint32_t>(
+      std::min<size_t>(max_rows, TileBuilder::kMaxRows));
+}
+
+void ResetTileBuilderForRow(TileBuilder& builder, TileArena& arena,
+                            const Schema& schema, size_t row_cols,
+                            uint32_t max_rows, bool keep_positions = false,
+                            bool exact_capacity = false) {
+  if (schema.ColumnCount() == row_cols) {
+    builder.Reset(arena, schema, max_rows, keep_positions, exact_capacity);
+  } else {
+    builder.ResetUntyped(arena, row_cols, max_rows, keep_positions,
+                         exact_capacity);
+  }
+}
+
+Status CoerceTileToSchema(TileView* tile, TileArena& arena,
+                          const Schema& output_schema, const TypeVec& types) {
+  if (tile->Empty()) {
     return Status::kSuccess;
   }
-  if (chunk->ColumnCount() != types.size()) {
+  if (tile->ColumnCount() != types.size()) {
     return InvalidArg(kColCountErr);
   }
-  // An untyped NULL vector can adopt its resolved type without boxing
+  // An untyped NULL column can adopt its resolved type without boxing
   // the other columns or changing physical row indices and selections.
   bool needs_values = false;
   for (size_t c = 0; c < types.size(); ++c) {
-    auto& col = chunk->ColumnAt(c);
-    if (col.Type() == ValueType::kNull && !col.IsHeterogeneous() &&
+    const TileColumnView& col = tile->Col(c);
+    if (col.logical_type == ValueType::kNull && !col.is_heterogeneous &&
         types[c] != ValueType::kNull) {
-      ColumnVector typed(types[c], chunk->PhysicalSize());
+      bool is_unsigned = false;
+      bool is_bool = false;
+      bool is_vector = false;
+      uint8_t precision = 0;
+      uint8_t scale = kUnspecifiedDecimalScale;
+      DecimalLayout dl = DecimalLayout::kNone;
+      Collation coll = Collation::kNone;
       if (c < output_schema.ColumnCount()) {
-        typed.SetUnsigned(output_schema.GetColumn(c).IsUnsigned());
+        const Column& sc = output_schema.GetColumn(c);
+        is_unsigned = types[c] == ValueType::kInt64 && sc.IsUnsigned();
+        if (sc.Type() == types[c]) {
+          is_bool = sc.IsBool();
+          is_vector = sc.IsVector();
+          precision = sc.NumericPrecision();
+          dl = DeclaredDecimalLayout(sc, &scale);
+          if (types[c] == ValueType::kVarChar) {
+            coll = static_cast<Collation>(sc.GetCollation());
+          }
+        }
       }
-      typed.AppendNullBatch(chunk->PhysicalSize());
-      col = std::move(typed);
+      const PhysType pt =
+          is_vector ? PhysType{.kind = PhysTypeKind::kBoxedValue}
+                    : PhysType::FromLogical(types[c], is_unsigned, dl, scale);
+      ASSIGN_OR_RETURN(
+          TileColumnView, typed,
+          TileColumnView::MakeConstNull(types[c], pt, tile->PhysicalSize(),
+                                        arena, col.repr.alias_set));
+      typed.collation = coll;
+      typed.precision = precision;
+      typed.is_bool = is_bool;
+      typed.is_heterogeneous = is_vector;
+      tile->SetColumn(c, typed);
     }
-    if ((types[c] != ValueType::kNull && col.Type() != types[c]) ||
-        (col.Type() == ValueType::kVarChar && c < output_schema.ColumnCount() &&
+    const TileColumnView& cur = tile->Col(c);
+    if ((types[c] != ValueType::kNull &&
+         (cur.logical_type != types[c] ||
+          (cur.is_heterogeneous && !cur.is_json && !cur.IsAllNull()))) ||
+        (cur.logical_type == ValueType::kVarChar &&
+         c < output_schema.ColumnCount() &&
          output_schema.GetColumn(c).GetCollation() != 0 &&
-         static_cast<uint8_t>(col.ColumnCollation()) !=
-             output_schema.GetColumn(c).GetCollation())) {
+         (cur.has_mixed_collation ||
+          static_cast<uint8_t>(cur.collation) !=
+              output_schema.GetColumn(c).GetCollation()))) {
       needs_values = true;
       break;
     }
@@ -251,10 +300,13 @@ Status CoerceChunkToSchema(DataChunk* chunk, const Schema& output_schema,
     }
     coerced_schema = Schema(coerced_schema.Name(), std::move(cols));
   }
-  DataChunk coerced;
-  coerced.Reset(coerced_schema, chunk->Size());
-  for (size_t r = 0; r < chunk->Size(); ++r) {
-    Row row = chunk->RowAt(r);
+  TileBuilder builder;
+  ResetTileBuilderForRow(builder, arena, coerced_schema, types.size(),
+                         tile->Size(), /*keep_positions=*/tile->HasPositions(),
+                         /*exact_capacity=*/true);
+  ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+  for (uint32_t r = 0; r < tile->Size(); ++r) {
+    Row row = tile->RowAt(r);
     RETURN_IF_FAIL(CoerceValuesToTypes(row.values_, types));
     for (size_t col = 0;
          col < row.values_.size() && col < output_schema.ColumnCount(); ++col) {
@@ -264,9 +316,12 @@ Status CoerceChunkToSchema(DataChunk* chunk, const Schema& output_schema,
         row.values_[col].SetCollation(target_coll);
       }
     }
-    coerced.Append(std::move(row), chunk->PositionAt(r));
+    RETURN_IF_FAIL(builder.AppendRow(row, tile->PositionAt(r)));
   }
-  *chunk = std::move(coerced);
+  TileView coerced;
+  RETURN_IF_FAIL(builder.Finish(&coerced));
+  abort_builder.Release();
+  *tile = std::move(coerced);
   return Status::kSuccess;
 }
 
@@ -336,16 +391,22 @@ struct SetRowPrefixHash {
     return packed ? packed : ((*this)(row) & ~kExact);
   }
 
-  static uint64_t HashIntegers(std::span<const UnifiedVectorFormat> keys,
-                               size_t r) {
+  static uint64_t HashIntegers(std::span<const TileColumnView> keys,
+                               uint32_t phys_row) {
+    const auto is_null = [phys_row](const TileColumnView& k) noexcept {
+      return phys_row == kNullRowIndex || k.IsNullPhysical(phys_row);
+    };
     const auto packed = Pack(keys.size(), [&](size_t i) {
-      return keys[i].IsNull(r) ? int64_t{-1} : keys[i].IntAt(r);
+      return is_null(keys[i]) ? int64_t{-1}
+                              : tile_detail::ReadIntPhysical(keys[i], phys_row);
     });
     if (packed) return packed;
     uint64_t seed = keys.size();
     for (const auto& key : keys) {
-      seed = HashCombine64(seed, key.IsNull(r) ? std::hash<Value>{}(Value())
-                                               : Integer(key.IntAt(r)));
+      seed = HashCombine64(
+          seed, is_null(key)
+                    ? std::hash<Value>{}(Value())
+                    : Integer(tile_detail::ReadIntPhysical(key, phys_row)));
     }
     return seed & ~kExact;
   }
@@ -680,15 +741,30 @@ class OocSetOpOutputSource final : public PipelineSource {
         grant_cache_(std::move(grant_cache)),
         explain_srcs_(std::move(explain_srcs)) {}
 
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
-    out->Reset(output_schema_, max_rows);
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    out->Reset();
+    if (max_rows == 0) {
+      return false;
+    }
+    const uint32_t cap = ClampTileRows(max_rows);
+    TileBuilder builder;
+    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+    auto append_row = [&](const Row& r, RowPosition pos = {}) -> Status {
+      if (!builder.Active()) {
+        ResetTileBuilderForRow(builder, arena, output_schema_, r.Count(), cap);
+      }
+      return builder.AppendRow(r, pos);
+    };
     size_t iter = 0;
-    while (out->Size() < max_rows) {
+    while (builder.Size() < cap) {
       RETURN_IF_FAIL(PollCancel(ctx, iter));
       if (ready_cursor_ < ready_rows_.size()) {
-        while (out->Size() < max_rows && ready_cursor_ < ready_rows_.size()) {
-          out->Append(std::move(ready_rows_[ready_cursor_++]), RowPosition());
+        while (builder.Size() < cap && ready_cursor_ < ready_rows_.size()) {
+          RETURN_IF_FAIL(append_row(ready_rows_[ready_cursor_]));
+          ready_rows_[ready_cursor_++] = Row();
         }
         if (ready_cursor_ >= ready_rows_.size()) {
           FreeVec(ready_rows_);
@@ -698,28 +774,41 @@ class OocSetOpOutputSource final : public PipelineSource {
         continue;
       }
       if (ready_store_ != nullptr) {
-        while (out->Size() < max_rows) {
-          if (ready_store_row_idx_ >= ready_store_chunk_.Size()) {
-            ready_store_chunk_.Reset();
+        while (builder.Size() < cap) {
+          if (ready_store_row_idx_ >= ready_store_tile_.Size()) {
+            ready_store_tile_.Reset();
+            if (ctx != nullptr && ctx->grant.SpillRequested()) {
+              ready_store_arena_.ReleaseAll();
+            } else {
+              ready_store_arena_.Reset();
+            }
             ready_store_row_idx_ = 0;
-            ASSIGN_OR_RETURN(bool, got,
-                             ready_store_->NextChunk(&ready_store_chunk_));
-            if (!got || ready_store_chunk_.Empty()) {
+            StatusOr<bool> got_or =
+                ready_store_->NextTile(ready_store_arena_, &ready_store_tile_);
+            if (!got_or.HasValue()) {
+              ready_store_tile_.Reset();
+              ready_store_arena_.ReleaseAll();
+              return got_or.GetStatus();
+            }
+            if (!got_or.Value() || ready_store_tile_.Empty()) {
+              ready_store_tile_.Reset();
+              ready_store_arena_.ReleaseAll();
               ready_store_.reset();
               break;
             }
           }
-          out->Append(ready_store_chunk_.RowAt(ready_store_row_idx_),
-                      ready_store_chunk_.PositionAt(ready_store_row_idx_));
+          RETURN_IF_FAIL(
+              append_row(ready_store_tile_.RowAt(ready_store_row_idx_),
+                         ready_store_tile_.PositionAt(ready_store_row_idx_)));
           ++ready_store_row_idx_;
         }
-        if (ready_store_ != nullptr || !out->Empty()) {
+        if (ready_store_ != nullptr || !builder.Empty()) {
           continue;
         }
       }
       if (skew_pending_emits_ > 0) {
-        while (skew_pending_emits_ > 0 && out->Size() < max_rows) {
-          out->Append(skew_current_row_, RowPosition());
+        while (skew_pending_emits_ > 0 && builder.Size() < cap) {
+          RETURN_IF_FAIL(append_row(skew_current_row_));
           --skew_pending_emits_;
         }
         continue;
@@ -745,7 +834,12 @@ class OocSetOpOutputSource final : public PipelineSource {
         leaves_->DropLeaf(leaf_idx_++);
       }
     }
-    return !out->Empty();
+    if (builder.Empty()) {
+      return false;
+    }
+    RETURN_IF_FAIL(builder.Finish(out));
+    abort_builder.Release();
+    return true;
   }
 
   void DumpExplain(std::ostream& out, int indent) const override {
@@ -914,8 +1008,9 @@ class OocSetOpOutputSource final : public PipelineSource {
   std::vector<Row> ready_rows_;
   size_t ready_cursor_{0};
   StorePtr ready_store_;
-  DataChunk ready_store_chunk_;
-  size_t ready_store_row_idx_{0};
+  TileArena ready_store_arena_{MakePipelineWireArena()};
+  TileView ready_store_tile_;
+  uint32_t ready_store_row_idx_{0};
   size_t budget_bytes_{0};
   std::optional<ConsumerGuard> guard_;
   OptCache grant_cache_;
@@ -1000,40 +1095,48 @@ Status OocConcatSource::Open(PipelineContext* ctx) {
              : OpenStreamChain(ctx, inputs_[0].source, inputs_[0].operators);
 }
 
-StatusOr<bool> OocConcatSource::NextBatch(PipelineContext* ctx, DataChunk* out,
-                                          size_t max_rows) {
+StatusOr<bool> OocConcatSource::NextTile(PipelineContext* ctx, TileArena& arena,
+                                         TileView* out, size_t max_rows) {
+  out->Reset();
   if (!opened_) {
     RETURN_IF_FAIL(Open(ctx));
   }
   if (max_rows == 0) {
-    out->Reset(output_schema_, 0);
     return false;
   }
   while (active_idx_ < inputs_.size()) {
     OocSetOpInputStream& cur = inputs_[active_idx_];
     if (!cur_child_eof_) {
-      DataChunk batch;
-      ASSIGN_OR_RETURN(bool, got,
-                       PullStreamChunk(ctx, cur.source.get(), cur.operators,
-                                       &batch, max_rows, &cur_child_eof_));
+      const TileArena::Watermark mark = arena.Mark();
+      TileView batch;
+      ASSIGN_OR_RETURN(
+          bool, got,
+          PullStreamTile(ctx, cur.source.get(), cur.operators, arena, &batch,
+                         max_rows, &cur_child_eof_));
       if (got && !batch.Empty()) {
         if (common_types_.empty()) {
           common_types_.resize(batch.ColumnCount(), ValueType::kNull);
         }
         if (batch.ColumnCount() != common_types_.size()) {
+          arena.Rewind(mark);
           return InvalidArg(kColCountErr);
         }
         for (size_t c = 0; c < common_types_.size(); ++c) {
-          const ValueType bt = batch.ColumnAt(c).Type();
+          const ValueType bt = batch.Col(c).logical_type;
           if (bt != ValueType::kNull && common_types_[c] == ValueType::kNull) {
             common_types_[c] = bt;
           }
         }
-        RETURN_IF_FAIL(
-            CoerceChunkToSchema(&batch, output_schema_, common_types_));
+        if (const Status st = CoerceTileToSchema(&batch, arena, output_schema_,
+                                                 common_types_);
+            !st.ok()) {
+          arena.Rewind(mark);
+          return st;
+        }
         *out = std::move(batch);
         return true;
       }
+      arena.Rewind(mark);
     }
     // Keep child streams intact so later Open() replays all children (#39487).
     cur_child_eof_ = false;
@@ -1066,22 +1169,38 @@ StatusOr<bool> RefillMergeCursor(PipelineContext* ctx, Cursor& c,
                                  const Schema& schema, const TypeVec& types,
                                  const KeySpecs& keys,
                                  std::vector<SortKeyOrder>& orders) {
-  if (c.row_idx >= c.chunk.Size()) {
-    c.chunk.Reset();
+  if (c.row_idx >= c.tile.Size()) {
+    c.tile.Reset();
+    if (ctx != nullptr && ctx->grant.SpillRequested()) {
+      c.arena.ReleaseAll();
+    } else {
+      c.arena.Reset();
+    }
     c.row_idx = 0;
     c.cached_keys.clear();
     bool eof = false;
-    ASSIGN_OR_RETURN(
-        bool, got,
-        PullStreamChunk(ctx, c.stream.source.get(), c.stream.operators,
-                        &c.chunk, kDefaultVectorSize, &eof));
-    if (!got || c.chunk.Empty()) {
+    StatusOr<bool> got_or =
+        PullStreamTile(ctx, c.stream.source.get(), c.stream.operators, c.arena,
+                       &c.tile, kDefaultVectorSize, &eof);
+    if (!got_or.HasValue()) {
+      c.tile.Reset();
+      c.arena.ReleaseAll();
+      return got_or.GetStatus();
+    }
+    if (!got_or.Value() || c.tile.Empty()) {
+      c.tile.Reset();
+      c.arena.ReleaseAll();
       c.eof = true;
       return false;
     }
-    RETURN_IF_FAIL(CoerceChunkToSchema(&c.chunk, schema, types));
+    if (const Status st = CoerceTileToSchema(&c.tile, c.arena, schema, types);
+        !st.ok()) {
+      c.tile.Reset();
+      c.arena.ReleaseAll();
+      return st;
+    }
   }
-  RETURN_IF_FAIL(EvalAndObserveKeys(c.chunk.RowAt(c.row_idx), schema, keys,
+  RETURN_IF_FAIL(EvalAndObserveKeys(c.tile.RowAt(c.row_idx), schema, keys,
                                     orders, &c.cached_keys));
   return true;
 }
@@ -1113,7 +1232,8 @@ Status OocMergeAppendSource::Open(PipelineContext* ctx) {
   heap_.reserve(cursors_.size());
   for (size_t i = 0; i < cursors_.size(); ++i) {
     Cursor& c = cursors_[i];
-    c.chunk.Reset();
+    c.tile.Reset();
+    c.arena.ReleaseAll();
     c.row_idx = 0;
     c.eof = false;
     RETURN_IF_FAIL(OpenStreamChain(ctx, c.stream.source, c.stream.operators));
@@ -1146,22 +1266,37 @@ int OocMergeAppendSource::CompareHeads(size_t lhs_idx, size_t rhs_idx) const {
   return 0;
 }
 
-StatusOr<bool> OocMergeAppendSource::NextBatch(PipelineContext* ctx,
-                                               DataChunk* out,
-                                               size_t max_rows) {
-  out->Reset(output_schema_, max_rows);
+StatusOr<bool> OocMergeAppendSource::NextTile(PipelineContext* ctx,
+                                              TileArena& arena, TileView* out,
+                                              size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0 || heap_.empty()) {
+    return false;
+  }
+  const uint32_t cap = ClampTileRows(max_rows);
   const auto heap_worse = [this](size_t l, size_t r) {
     const int cmp = CompareHeads(l, r);
     return cmp != 0 ? cmp > 0 : l > r;
   };
+  TileBuilder builder;
+  ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
   size_t iter = 0;
-  while (out->Size() < max_rows && !heap_.empty()) {
+  while (builder.Size() < cap && !heap_.empty()) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
     std::pop_heap(heap_.begin(), heap_.end(), heap_worse);
     const size_t best = heap_.back();
     heap_.pop_back();
     Cursor& c = cursors_[best];
-    out->Append(c.chunk.RowAt(c.row_idx), c.chunk.PositionAt(c.row_idx));
+    Row row = c.tile.RowAt(c.row_idx);
+    if (!builder.Active()) {
+      ResetTileBuilderForRow(builder, arena, output_schema_, row.Count(), cap);
+    }
+    if (const Status st = builder.AppendRow(row, c.tile.PositionAt(c.row_idx));
+        !st.ok()) {
+      heap_.push_back(best);
+      std::push_heap(heap_.begin(), heap_.end(), heap_worse);
+      return st;
+    }
     ++c.row_idx;
     ASSIGN_OR_RETURN(bool, got,
                      RefillMergeCursor(ctx, c, output_schema_, common_types_,
@@ -1171,7 +1306,12 @@ StatusOr<bool> OocMergeAppendSource::NextBatch(PipelineContext* ctx,
       std::push_heap(heap_.begin(), heap_.end(), heap_worse);
     }
   }
-  return !out->Empty();
+  if (builder.Empty()) {
+    return false;
+  }
+  RETURN_IF_FAIL(builder.Finish(out));
+  abort_builder.Release();
+  return true;
 }
 
 void OocMergeAppendSource::Explain(std::ostream& out, int indent) const {
@@ -1191,20 +1331,21 @@ struct OocSetOpCoordinator::ResidentGroups : SetOpGroupTable {
   using SetOpGroupTable::SetOpGroupTable;
 
   bool AccumulateIntegers(Probe& probe, size_t src_idx,
-                          std::span<const UnifiedVectorFormat> keys, size_t r) {
+                          std::span<const TileColumnView> keys,
+                          uint32_t phys_row) {
     return Accumulate(probe, src_idx, [&](const Row& stored) {
       for (size_t c = 0; c < keys.size(); ++c) {
         const auto& key = keys[c];
         const auto& v = stored[c];
-        if (key.IsNull(r)) {
+        if (phys_row == kNullRowIndex || key.IsNullPhysical(phys_row)) {
           if (!v.IsNull()) return false;
           continue;
         }
-        if (v.type != key.type || v.value.int_value != key.IntAt(r))
-          return false;
+        const int64_t iv = tile_detail::ReadIntPhysical(key, phys_row);
+        if (v.type != key.logical_type || v.value.int_value != iv) return false;
         // Only negative bit patterns have distinct signed/unsigned values.
-        if (key.type == ValueType::kInt64 && v.value.int_value < 0 &&
-            v.IsUnsigned() != key.is_unsigned)
+        if (key.logical_type == ValueType::kInt64 && v.value.int_value < 0 &&
+            v.IsUnsigned() != key.IsUnsigned())
           return false;
       }
       return true;
@@ -1291,7 +1432,7 @@ Status OocSetOpCoordinator::TransitionToSpill(PipelineContext* ctx) {
 
 Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
                                               size_t source_idx,
-                                              const DataChunk& input) {
+                                              const TileView& input) {
   RETURN_IF_FAIL(common_type_status_);
   if (input.Empty()) {
     return Status::kSuccess;
@@ -1324,41 +1465,39 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
   const size_t slots = SetCountSlots(operation_, num_sources_);
   source_idx = std::min(source_idx, slots - 1);
   const bool force_spill = AlwaysSpill();
-  // Once the common type is known, probe directly from the batch. Only a
+  // Once the common type is known, probe directly from the tile. Only a
   // new group or a spill needs an owned row. Widening still goes through the
   // ordinary coercion and partition transition below.
-  QueryMemoryGrant::LocalBatchCache view_charge(&ctx->grant, 0);
-  std::vector<UnifiedVectorFormat> keys;
   // Homogeneous resolved numeric columns cannot widen or change collation
   // within the batch. Validate their layout once, including the miss path.
   bool resolved = common_types_.size() == cols;
   bool integers = true;
   for (size_t c = 0; resolved && c < cols; ++c) {
-    const auto& column = input.ColumnAt(c);
-    const auto type = column.Type();
-    const bool integral = type == ValueType::kInt64 ||
-                          type == ValueType::kDate || type == ValueType::kTime;
+    const TileColumnView& column = input.Col(c);
+    const ValueType type = column.logical_type;
+    const bool integral =
+        (type == ValueType::kInt64 || type == ValueType::kDate ||
+         type == ValueType::kTime) &&
+        column.encoding != TileEncoding::kRowRef &&
+        (tile_detail::IsIntLikePhysKind(column.phys_type.kind) ||
+         column.phys_type.kind == PhysTypeKind::kNull);
     const bool fixed_uncollated = integral || type == ValueType::kDouble ||
                                   type == ValueType::kTimestamp ||
                                   type == ValueType::kDatetime ||
                                   type == ValueType::kInterval;
-    resolved = !column.IsHeterogeneous() && type == common_types_[c] &&
+    resolved = !column.is_heterogeneous && type == common_types_[c] &&
                fixed_uncollated;
     integers &= integral;
   }
-  if (!spilled_ && !force_spill && cols && resolved && integers &&
-      view_charge.Reserve(cols * sizeof(UnifiedVectorFormat))) {
-    RETURN_IF_FAIL(RunAllocSafe([&] { keys.reserve(cols); }));
-    for (size_t c = 0; c < cols; ++c) {
-      const auto& col = input.ColumnAt(c);
-      keys.push_back(col.ToUnifiedFormat(&input));
-    }
-  }
-  for (size_t r = 0; r < input.Size(); ++r) {
+  const bool fast_int_probe =
+      !spilled_ && !force_spill && cols > 0 && resolved && integers;
+  const std::span<const TileColumnView> keys = input.Columns();
+  for (uint32_t r = 0; r < input.Size(); ++r) {
     std::optional<SetOpGroupTable::Probe> probed;
-    if (!spilled_ && groups_ && !keys.empty()) {
-      probed.emplace(SetRowPrefixHash::HashIntegers(keys, r));
-      if (groups_->AccumulateIntegers(*probed, source_idx, keys, r)) continue;
+    if (!spilled_ && groups_ && fast_int_probe) {
+      const uint32_t pr = input.MapRow(r);
+      probed.emplace(SetRowPrefixHash::HashIntegers(keys, pr));
+      if (groups_->AccumulateIntegers(*probed, source_idx, keys, pr)) continue;
     }
     Row row = input.RowAt(r);
     bool widened = false;
@@ -1477,8 +1616,9 @@ Status OocSetOpInputSink::Init(PipelineContext* /*ctx*/,
   return Status::kSuccess;
 }
 
-Status OocSetOpInputSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
-                                  const DataChunk& input) {
+Status OocSetOpInputSink::ConsumeTile(PipelineContext* ctx,
+                                      size_t /*worker_id*/,
+                                      const TileView& input) {
   return coord_->ConsumeFromSource(ctx, source_idx_, input);
 }
 
@@ -1537,8 +1677,10 @@ Status IncrementalSortSource::Open(PipelineContext* ctx) {
   group_cache_.emplace(&ctx->grant,
                        ComputeOocGrantRefillBytes(budget_bytes_, kMinBudget));
   txn_ = ctx->txn;
-  in_chunk_.Reset();
-  in_idx_ = in_mem_group_cursor_ = singleton_runs_ = 0;
+  in_tile_.Reset();
+  in_arena_.ReleaseAll();
+  in_idx_ = 0;
+  in_mem_group_cursor_ = singleton_runs_ = 0;
   upstream_eof_ = has_lookahead_ = false;
   lookahead_row_ = Row();
   lookahead_prefix_ = Row();
@@ -1612,22 +1754,34 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     has_lookahead_ = true;
   };
   auto next_row = [&](Row* r) -> StatusOr<bool> {
-    while (in_idx_ >= in_chunk_.Size()) {
-      in_chunk_.Reset();
+    while (in_idx_ >= in_tile_.Size()) {
+      in_tile_.Reset();
       in_idx_ = 0;
       if (upstream_eof_) {
+        in_arena_.ReleaseAll();
         return false;
       }
-      ASSIGN_OR_RETURN(
-          bool, got,
-          PullStreamChunk(ctx, upstream_source_.get(), upstream_ops_,
-                          &in_chunk_, kDefaultVectorSize, &upstream_eof_));
-      if (!got || in_chunk_.Empty()) {
+      if (ctx != nullptr && ctx->grant.SpillRequested()) {
+        in_arena_.ReleaseAll();
+      } else {
+        in_arena_.Reset();
+      }
+      StatusOr<bool> got_or =
+          PullStreamTile(ctx, upstream_source_.get(), upstream_ops_, in_arena_,
+                         &in_tile_, kDefaultVectorSize, &upstream_eof_);
+      if (!got_or.HasValue()) {
+        in_tile_.Reset();
+        in_arena_.ReleaseAll();
+        return got_or.GetStatus();
+      }
+      if (!got_or.Value() || in_tile_.Empty()) {
+        in_tile_.Reset();
+        in_arena_.ReleaseAll();
         upstream_eof_ = true;
         return false;
       }
     }
-    *r = in_chunk_.RowAt(in_idx_++);
+    *r = in_tile_.RowAt(in_idx_++);
     if (!computed.empty() && r->values_.size() != base_cols) {
       return InvalidArg("IncrementalSort upstream row width mismatch");
     }
@@ -1753,27 +1907,37 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-StatusOr<bool> IncrementalSortSource::NextBatch(PipelineContext* ctx,
-                                                DataChunk* out,
-                                                size_t max_rows) {
+StatusOr<bool> IncrementalSortSource::NextTile(PipelineContext* ctx,
+                                               TileArena& arena, TileView* out,
+                                               size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
   const size_t base_cols = schema_.ColumnCount();
-  out->Reset(schema_, max_rows);
-  auto emit = [&](Row&& r) {
+  const uint32_t cap = ClampTileRows(max_rows);
+  TileBuilder builder;
+  ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+  auto emit = [&](Row& r) -> Status {
     if (r.Count() > base_cols) {
       r.values_.resize(base_cols);
     }
-    out->Append(std::move(r), RowPosition());
+    if (!builder.Active()) {
+      ResetTileBuilderForRow(builder, arena, schema_, r.Count(), cap);
+    }
+    return builder.AppendRow(r);
   };
-  while (out->Size() < max_rows) {
+  while (builder.Size() < cap) {
     if (singleton_row_.has_value()) {
-      emit(std::move(*singleton_row_));
+      RETURN_IF_FAIL(emit(*singleton_row_));
       singleton_row_.reset();
       continue;
     }
     if (in_mem_group_cursor_ < in_mem_group_rows_.size()) {
-      while (out->Size() < max_rows &&
+      while (builder.Size() < cap &&
              in_mem_group_cursor_ < in_mem_group_rows_.size()) {
-        emit(std::move(in_mem_group_rows_[in_mem_group_cursor_++]));
+        RETURN_IF_FAIL(emit(in_mem_group_rows_[in_mem_group_cursor_]));
+        in_mem_group_rows_[in_mem_group_cursor_++] = Row();
       }
       if (in_mem_group_cursor_ >= in_mem_group_rows_.size()) {
         FreeVec(in_mem_group_rows_);
@@ -1786,7 +1950,7 @@ StatusOr<bool> IncrementalSortSource::NextBatch(PipelineContext* ctx,
       Row r;
       ASSIGN_OR_RETURN(bool, has, group_sorter_->NextRow(&r));
       if (has) {
-        emit(std::move(r));
+        RETURN_IF_FAIL(emit(r));
         continue;
       }
       group_sorter_.reset();
@@ -1794,11 +1958,18 @@ StatusOr<bool> IncrementalSortSource::NextBatch(PipelineContext* ctx,
     RETURN_IF_FAIL(FillNextGroup(ctx));
     if (!singleton_row_.has_value() && group_sorter_ == nullptr &&
         in_mem_group_cursor_ >= in_mem_group_rows_.size()) {
+      in_tile_.Reset();
+      in_arena_.ReleaseAll();
       consumer_guard_.reset();
       break;
     }
   }
-  return !out->Empty();
+  if (builder.Empty()) {
+    return false;
+  }
+  RETURN_IF_FAIL(builder.Finish(out));
+  abort_builder.Release();
+  return true;
 }
 
 void IncrementalSortSource::Explain(std::ostream& out, int indent) const {
@@ -1837,32 +2008,48 @@ Status MinMaxIndexSource::Open(PipelineContext* ctx) {
   return OpenStreamChain(ctx, child_source_, ops_);
 }
 
-StatusOr<bool> MinMaxIndexSource::NextBatch(PipelineContext* ctx,
-                                            DataChunk* out, size_t max_rows) {
+StatusOr<bool> MinMaxIndexSource::NextTile(PipelineContext* ctx,
+                                           TileArena& arena, TileView* out,
+                                           size_t max_rows) {
+  out->Reset();
   if (max_rows == 0 || emitted_) {
     return false;
   }
   emitted_ = true;
-  out->Reset(out_schema_, 1);
+  auto emit_single = [&](Value v) -> StatusOr<bool> {
+    TileBuilder builder;
+    ResetTileBuilderForRow(builder, arena, out_schema_, 1, 1,
+                           /*keep_positions=*/false, /*exact_capacity=*/true);
+    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+    RETURN_IF_FAIL(builder.AppendRow(Row({std::move(v)})));
+    RETURN_IF_FAIL(builder.Finish(out));
+    abort_builder.Release();
+    return true;
+  };
+  TileArena pull_arena = MakePipelineWireArena();
   bool eof = false;
   while (!eof) {
-    DataChunk batch;
-    ASSIGN_OR_RETURN(
-        bool, got,
-        PullStreamChunk(ctx, child_source_.get(), ops_, &batch, 1, &eof));
+    pull_arena.Reset();
+    TileView batch;
+    ASSIGN_OR_RETURN(bool, got,
+                     PullStreamTile(ctx, child_source_.get(), ops_, pull_arena,
+                                    &batch, 1, &eof));
     if (!got || batch.Empty()) {
       break;
     }
-    for (size_t i = 0; i < batch.Size(); ++i) {
-      const Row r = batch.RowAt(i);
-      if (value_slot_ < r.Count() && !r[value_slot_].IsNull()) {
-        out->Append(Row({r[value_slot_]}), RowPosition());
-        return true;
+    if (value_slot_ < batch.ColumnCount()) {
+      for (uint32_t i = 0; i < batch.Size(); ++i) {
+        if (!batch.IsNull(value_slot_, i)) {
+          Value found = batch.ValueAt(value_slot_, i);
+          batch.Reset();
+          pull_arena.ReleaseAll();
+          return emit_single(std::move(found));
+        }
       }
     }
   }
-  out->Append(Row({Value()}), RowPosition());
-  return true;
+  pull_arena.ReleaseAll();
+  return emit_single(Value());
 }
 
 void MinMaxIndexSource::Explain(std::ostream& out, int indent) const {
@@ -2165,15 +2352,23 @@ StatusOr<bool> OocBitmapScanSource::NextPosition(RowPosition* out) {
   return found;
 }
 
-StatusOr<bool> OocBitmapScanSource::NextBatch(PipelineContext* ctx,
-                                              DataChunk* out, size_t max_rows) {
+StatusOr<bool> OocBitmapScanSource::NextTile(PipelineContext* ctx,
+                                             TileArena& arena, TileView* out,
+                                             size_t max_rows) {
   if (fallback_full_scan_) {
-    return fallback_source_->NextBatch(ctx, out, max_rows);
+    return fallback_source_->NextTile(ctx, arena, out, max_rows);
   }
+  out->Reset();
   RETURN_IF_FAIL(CheckOocCancel(ctx));
-  out->Reset(schema_, max_rows);
+  if (max_rows == 0) {
+    return false;
+  }
+  const uint32_t cap = ClampTileRows(max_rows);
+  TileBuilder builder;
+  builder.Reset(arena, schema_, cap, /*keep_positions=*/true);
+  ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
   size_t iter = 0;
-  while (out->Size() < max_rows) {
+  while (builder.Size() < cap) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
     RowPosition pos;
     ASSIGN_OR_RETURN(bool, got, NextPosition(&pos));
@@ -2190,10 +2385,15 @@ StatusOr<bool> OocBitmapScanSource::NextBatch(PipelineContext* ctx,
         bool, pass,
         PassesWhere(where_, where_conjuncts_, row_or.Value(), schema_));
     if (pass) {
-      out->Append(std::move(row_or.Value()), pos);
+      RETURN_IF_FAIL(builder.AppendRow(row_or.Value(), pos));
     }
   }
-  return !out->Empty();
+  if (builder.Empty()) {
+    return false;
+  }
+  RETURN_IF_FAIL(builder.Finish(out));
+  abort_builder.Release();
+  return true;
 }
 
 void OocBitmapScanSource::DumpExplain(std::ostream& out, int indent) const {
@@ -2297,16 +2497,24 @@ Status OocMultiIndexCoveringSource::Open(PipelineContext* ctx) {
   });
 }
 
-StatusOr<bool> OocMultiIndexCoveringSource::NextBatch(PipelineContext* ctx,
-                                                      DataChunk* out,
-                                                      size_t max_rows) {
+StatusOr<bool> OocMultiIndexCoveringSource::NextTile(PipelineContext* ctx,
+                                                     TileArena& arena,
+                                                     TileView* out,
+                                                     size_t max_rows) {
   if (fallback_source_ != nullptr) {
-    return fallback_source_->NextBatch(ctx, out, max_rows);
+    return fallback_source_->NextTile(ctx, arena, out, max_rows);
   }
+  out->Reset();
   RETURN_IF_FAIL(CheckOocCancel(ctx));
-  out->Reset(output_schema_, max_rows);
+  if (max_rows == 0) {
+    return false;
+  }
+  const uint32_t cap = ClampTileRows(max_rows);
+  TileBuilder builder;
+  builder.Reset(arena, output_schema_, cap, /*keep_positions=*/true);
+  ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
   size_t iter = 0;
-  while (out->Size() < max_rows) {
+  while (builder.Size() < cap) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
     RowPosition max_pos;
     ASSIGN_OR_RETURN(
@@ -2358,10 +2566,15 @@ StatusOr<bool> OocMultiIndexCoveringSource::NextBatch(PipelineContext* ctx,
         bool, pass,
         PassesWhere(where_, where_conjuncts_, assembled, output_schema_));
     if (pass) {
-      out->Append(std::move(assembled), max_pos);
+      RETURN_IF_FAIL(builder.AppendRow(assembled, max_pos));
     }
   }
-  return !out->Empty();
+  if (builder.Empty()) {
+    return false;
+  }
+  RETURN_IF_FAIL(builder.Finish(out));
+  abort_builder.Release();
+  return true;
 }
 
 void OocMultiIndexCoveringSource::DumpExplain(std::ostream& out,
