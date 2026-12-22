@@ -4230,6 +4230,31 @@ Expr CloneColumnValuesForDisplay(const Expr& expr) {
 }  // namespace
 
 namespace {
+class DmlFreshnessCommitHook final : public TransactionFinishHook {
+ public:
+  DmlFreshnessCommitHook(Database* db, string table_name,
+                         std::shared_ptr<std::atomic<uint64_t>> pending_rows)
+      : db_(db),
+        table_name_(std::move(table_name)),
+        pending_rows_(std::move(pending_rows)) {}
+
+  void OnTransactionFinished(TransactionStatus status) noexcept override {
+    if (status != TransactionStatus::kCommitted || db_ == nullptr ||
+        pending_rows_ == nullptr) {
+      return;
+    }
+    const uint64_t rows = pending_rows_->load(std::memory_order_acquire);
+    if (rows > 0) {
+      db_->RecordTableDmlCommitted(table_name_, rows);
+    }
+  }
+
+ private:
+  Database* db_;
+  string table_name_;
+  std::shared_ptr<std::atomic<uint64_t>> pending_rows_;
+};
+
 class DmlFreshnessTrackerExecutor final : public ExecutorBase {
  public:
   DmlFreshnessTrackerExecutor(
@@ -4274,19 +4299,12 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
       }
       // Record each newly observed batch delta immediately so early-stop
       // RETURNING callers (including those committing before EOF or executor
-      // destruction) still persist committed_mutations without double-counting.
-      if (inner_->ok() && mutated_rows_ > recorded_rows_ && db_ != nullptr &&
-          ctx_ != nullptr && !table_name_.empty()) {
-        const uint64_t delta = mutated_rows_ - recorded_rows_;
-        recorded_rows_ = mutated_rows_;
-        db_->RecordTableDmlOnCommit(*ctx_, table_name_, delta);
-      }
+      // destruction) still persist committed_mutations without double-counting,
+      // coalesced into a single finish hook per statement execution.
+      RecordPendingDelta();
       ++batches_seen_;
-    } else if (max_rows > 0 && inner_->ok() && mutated_rows_ > recorded_rows_ &&
-               db_ != nullptr && ctx_ != nullptr && !table_name_.empty()) {
-      const uint64_t delta = mutated_rows_ - recorded_rows_;
-      recorded_rows_ = mutated_rows_;
-      db_->RecordTableDmlOnCommit(*ctx_, table_name_, delta);
+    } else if (max_rows > 0) {
+      RecordPendingDelta();
     }
     return n;
   }
@@ -4302,11 +4320,43 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   }
 
  private:
+  void RecordPendingDelta() {
+    if (!inner_->ok() || mutated_rows_ <= recorded_rows_ || db_ == nullptr ||
+        ctx_ == nullptr || table_name_.empty() || ctx_->txn_.IsFinished()) {
+      return;
+    }
+    const uint64_t delta = mutated_rows_ - recorded_rows_;
+    recorded_rows_ = mutated_rows_;
+    if (!resolved_first_pid_) {
+      resolved_first_pid_ = true;
+      if (auto tbl_or = ctx_->GetTable(table_name_);
+          tbl_or.HasValue() && tbl_or.Value() != nullptr) {
+        first_pid_ = tbl_or.Value()->FirstPageId();
+      }
+    }
+    if (first_pid_ != 0) {
+      ctx_->txn_.NoteTableMutationDelta(first_pid_, delta);
+    }
+    if (pending_commit_rows_ == nullptr) {
+      pending_commit_rows_ = make_shared<std::atomic<uint64_t>>(delta);
+      ctx_->txn_.AddFinishHook(make_shared<DmlFreshnessCommitHook>(
+          db_, AsciiToLower(table_name_), pending_commit_rows_));
+      return;
+    }
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    const uint64_t cur = pending_commit_rows_->load(std::memory_order_relaxed);
+    const uint64_t next = cur > kMax - delta ? kMax : cur + delta;
+    pending_commit_rows_->store(next, std::memory_order_release);
+  }
+
   Executor inner_;
   Database* db_{nullptr};
   TxnCtx* ctx_{nullptr};
   string table_name_;
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_;
+  std::shared_ptr<std::atomic<uint64_t>> pending_commit_rows_;
+  page_id_t first_pid_{0};
+  bool resolved_first_pid_{false};
   bool has_returning_{false};
   uint64_t mutated_rows_{0};
   uint64_t recorded_rows_{0};

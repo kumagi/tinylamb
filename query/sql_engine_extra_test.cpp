@@ -6766,4 +6766,57 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(CurrentPspTemplates().Find(meta_key), nullptr);
 }
 
+TEST_F(SqlEngineExtraTest,
+       DmlFreshnessCoalescesSingleRowReturningBatchesAndPreservesAnalyzeOrder) {
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup, "CREATE TABLE dfc_t (id INT64)");
+    RunSql(engine_.get(), &setup, "ANALYZE dfc_t");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  // Pull 1 row per NextBatch across 5 rows, then ANALYZE, then insert 2 more
+  // rows in the same transaction: per-statement coalescing must keep the
+  // post-ANALYZE count of 2 rather than folding it before ANALYZE's reset.
+  {
+    TransactionContext tx = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, ins1,
+        engine_->Prepare(
+            tx, "INSERT INTO dfc_t VALUES (1),(2),(3),(4),(5) THEN RETURN id"));
+    DataChunk chunk;
+    size_t pulled = 0;
+    while (ins1->NextBatch(&chunk, 1) > 0) {
+      pulled += chunk.Size();
+      chunk = DataChunk{};
+    }
+    ASSERT_EQ(ins1->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(pulled, 5U);
+    RunSql(engine_.get(), &tx, "ANALYZE dfc_t");
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, ins2,
+        engine_->Prepare(tx,
+                         "INSERT INTO dfc_t VALUES (6),(7) THEN RETURN id"));
+    while (ins2->NextBatch(&chunk, 1) > 0) {
+      chunk = DataChunk{};
+    }
+    ASSERT_EQ(ins2->GetStatus(), Status::kSuccess);
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(database_->TablePendingMutations("dfc_t"), 2U);
+
+  // Aborted multi-batch RETURNING must not increment committed_mutations.
+  {
+    TransactionContext ab = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, ins3,
+        engine_->Prepare(ab,
+                         "INSERT INTO dfc_t VALUES (8),(9) THEN RETURN id"));
+    DataChunk chunk;
+    EXPECT_EQ(ins3->NextBatch(&chunk, 1), 1U);
+    ASSERT_EQ(ab.Abort(), Status::kSuccess);
+  }
+  EXPECT_EQ(database_->TablePendingMutations("dfc_t"), 2U);
+}
+
 }  // namespace tinylamb
