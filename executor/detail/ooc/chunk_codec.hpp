@@ -9,6 +9,7 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/tile_view.hpp"
 
 namespace tinylamb {
 
@@ -54,6 +55,39 @@ struct ChunkDecodeOptions {
 [[nodiscard]] StatusOr<bool> ReadDataChunk(
     SpillSegmentReader* reader, DataChunk* chunk_out,
     std::string* scratch_buffer = nullptr);
+
+// Estimates the in-memory footprint (bytes) of `tile`, including column
+// descriptors, buffers, out-of-line (>12B) StringSlice payloads, boxed Value
+// heap payloads, selection vector, and RowPositions (saturating).
+[[nodiscard]] size_t EstimateTileMemoryBytes(const TileView& tile) noexcept;
+
+// TileView wrappers over the canonical chunk spill wire format (Phase 4 L23
+// replaces the 1B-NULL wire format). `EncodeTile` resolves any lazy selection
+// (including `kNullRowIndex`) and rejects unresolved `kRowRef` columns.
+[[nodiscard]] Status EncodeTile(const TileView& tile, std::string* dst);
+
+// Decodes one frame emitted by `EncodeTile`/`EncodeDataChunk` into `tile_out`
+// backed by `arena`. When `options.charge` is non-null, it bounds the decode;
+// if `arena.Billing() == TileArenaBilling::kGrantOrGlobal`, the temporary
+// decode charge is released once `arena` owns the tile (avoiding
+// double-charging), whereas `kExternallyAccounted` retains it for the caller.
+[[nodiscard]] Status DecodeTile(std::string_view* src, TileArena& arena,
+                                TileView* tile_out,
+                                ChunkDecodeOptions options = {});
+
+// Writes one or more framed chunks for `tile` into `writer`, slicing tiles
+// larger than `kDefaultVectorSize` before materializing so spill scratch stays
+// bounded to one vector batch.
+[[nodiscard]] Status WriteTile(SpillSegmentWriter* writer, const TileView& tile,
+                               std::string* scratch_buffer = nullptr,
+                               size_t max_frame_bytes = 0);
+
+// Reads the next framed chunk from `reader` into `tile_out` backed by `arena`.
+// Returns `false` cleanly (and resets `tile_out`) on EOF.
+[[nodiscard]] StatusOr<bool> ReadTile(SpillSegmentReader* reader,
+                                      TileArena& arena, TileView* tile_out,
+                                      std::string* scratch_buffer = nullptr,
+                                      ChunkDecodeOptions options = {});
 
 }  // namespace tinylamb
 

@@ -13,6 +13,7 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/tile_view.hpp"
 #include "page/row_position.hpp"
 #include "type/row.hpp"
 
@@ -42,6 +43,7 @@ class SpillableStore {
 
   [[nodiscard]] Status AppendChunk(const DataChunk& chunk);
   [[nodiscard]] Status AppendChunk(DataChunk&& chunk);
+  [[nodiscard]] Status AppendTile(const TileView& tile);
   [[nodiscard]] Status AppendRow(const Row& row,
                                  RowPosition pos = RowPosition());
 
@@ -51,9 +53,17 @@ class SpillableStore {
   [[nodiscard]] StatusOr<bool> NextChunk(DataChunk* chunk_out);
   [[nodiscard]] StatusOr<bool> NextChunkView(const DataChunk** chunk_out,
                                              DataChunk* spill_scratch);
+  // Reads the next batch into `tile_out` backed by caller-owned `arena`
+  // (in-memory batches borrow via `NextChunkView` without an intermediate
+  // DataChunk copy). Returns `false` and resets `tile_out` at EOF.
+  [[nodiscard]] StatusOr<bool> NextTile(TileArena& arena, TileView* tile_out);
   // Single-consumer cursor. Releases each batch as it is delivered and
   // resets the store after the last row. Cannot mix with rewindable reads.
   [[nodiscard]] Status DrainBatch(DataChunk* out, size_t max_rows);
+  // Drains up to `max_rows` into `out` backed by `arena`. Releases the store's
+  // in-memory reservation before populating `arena` to avoid double-charging.
+  [[nodiscard]] Status DrainTile(TileArena& arena, TileView* out,
+                                 size_t max_rows);
   void Reset() noexcept;
 
   [[nodiscard]] bool Spilled() const noexcept { return spilled_; }

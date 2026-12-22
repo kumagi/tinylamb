@@ -14,6 +14,7 @@
 #include "common/platform/process.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "transaction/transaction.hpp"
 #include "type/numeric.hpp"
@@ -1470,6 +1471,217 @@ StatusOr<bool> ReadDataChunk(SpillSegmentReader* reader, DataChunk* chunk_out,
   RETURN_IF_FAIL(DecodeDataChunk(&sv, chunk_out));
   if (!sv.empty()) {
     *chunk_out = DataChunk{};
+    return Corrupt("trailing unconsumed bytes in DataChunk spill frame");
+  }
+  return true;
+}
+
+namespace {
+
+[[nodiscard]] inline size_t SatAdd(size_t a, size_t b) noexcept {
+  return b > std::numeric_limits<size_t>::max() - a
+             ? std::numeric_limits<size_t>::max()
+             : a + b;
+}
+
+[[nodiscard]] size_t EstimateTileColumnExtraBytes(
+    const TileColumnView& col) noexcept {
+  const bool is_slice = col.phys_type.kind == PhysTypeKind::kSlice16;
+  const bool is_boxed = col.phys_type.kind == PhysTypeKind::kBoxedValue;
+  if (!is_slice && !is_boxed) {
+    return 0;
+  }
+  auto add_elem = [&](size_t acc, const void* base, size_t idx) -> size_t {
+    if (is_slice) {
+      const StringSlice& sl = static_cast<const StringSlice*>(base)[idx];
+      return sl.IsInlined() ? acc : SatAdd(acc, sl.length);
+    }
+    const size_t est =
+        EstimateValueMemoryBytes(static_cast<const Value*>(base)[idx]);
+    return est > sizeof(Value) ? SatAdd(acc, est - sizeof(Value)) : acc;
+  };
+
+  size_t extra = 0;
+  switch (col.encoding) {
+    case TileEncoding::kFlat:
+      if (col.data == nullptr) return 0;
+      for (uint32_t r = 0; r < col.phys_rows; ++r) {
+        if (!col.IsNullPhysical(r)) {
+          extra = add_elem(extra, col.data, r);
+        }
+      }
+      return extra;
+    case TileEncoding::kConst:
+      if (col.const_is_null || col.data == nullptr || col.phys_rows == 0) {
+        return 0;
+      }
+      return add_elem(0, col.data, 0);
+    case TileEncoding::kDict:
+      if (col.meta.dict.values == nullptr) return 0;
+      for (uint32_t i = 0; i < col.meta.dict.dict_size; ++i) {
+        extra = add_elem(extra, col.meta.dict.values, i);
+      }
+      return extra;
+    case TileEncoding::kRle:
+      if (col.data == nullptr) return 0;
+      for (uint32_t i = 0; i < col.meta.rle.run_count; ++i) {
+        if (!tile_detail::TestNullBit(col.meta.rle.run_null_bm, i)) {
+          extra = add_elem(extra, col.data, i);
+        }
+      }
+      return extra;
+    case TileEncoding::kForBp:
+    case TileEncoding::kRowRef:
+      return 0;
+  }
+  return 0;
+}
+
+}  // namespace
+
+size_t EstimateTileMemoryBytes(const TileView& tile) noexcept {
+  size_t total = SatAdd(sizeof(TileView), tile.EstimateBytes());
+  const size_t ncols = tile.ColumnCount();
+  const size_t desc_bytes =
+      ncols > std::numeric_limits<size_t>::max() / sizeof(TileColumnView)
+          ? std::numeric_limits<size_t>::max()
+          : ncols * sizeof(TileColumnView);
+  total = SatAdd(total, desc_bytes);
+  for (const TileColumnView& col : tile.Columns()) {
+    total = SatAdd(total, EstimateTileColumnExtraBytes(col));
+  }
+  return total;
+}
+
+Status EncodeTile(const TileView& tile, std::string* dst) {
+  if (dst == nullptr) {
+    return InvalidArg("null dst in EncodeTile");
+  }
+  if (tile.Size() > kMaxFrameRows ||
+      tile.ColumnCount() > std::numeric_limits<uint32_t>::max()) {
+    return TooBig("TileView dimensions exceed frame limit");
+  }
+  DataChunk chunk;
+  RETURN_IF_FAIL(MaterializeTileToDataChunk(tile, &chunk));
+  return EncodeDataChunk(chunk, dst);
+}
+
+Status DecodeTile(std::string_view* src, TileArena& arena, TileView* tile_out,
+                  ChunkDecodeOptions options) {
+  if (src == nullptr || tile_out == nullptr) {
+    return InvalidArg("null argument in DecodeTile");
+  }
+  QueryMemoryCharge* const charge = options.charge;
+  const size_t initial_charge = charge != nullptr ? charge->Bytes() : 0;
+  std::string_view remaining = *src;
+  DataChunk chunk;
+  Status st = DecodeDataChunk(&remaining, &chunk, options);
+  if (!st.ok()) {
+    tile_out->Reset();
+    return st;
+  }
+  TileFromChunkOptions tv_opts;
+  tv_opts.copy_indirect_payloads = true;
+  tv_opts.preserve_positions = true;
+  tv_opts.preserve_zone_maps = options.populate_zone_maps;
+  tv_opts.preserve_selection = false;
+  st = TileViewFromDataChunk(chunk, arena, tile_out, tv_opts);
+  if (!st.ok()) {
+    tile_out->Reset();
+    if (charge != nullptr && charge->Bytes() > initial_charge) {
+      charge->Release(charge->Bytes() - initial_charge);
+    }
+    return st;
+  }
+  if (charge != nullptr &&
+      arena.Billing() == TileArenaBilling::kGrantOrGlobal &&
+      charge->Bytes() > initial_charge) {
+    charge->Release(charge->Bytes() - initial_charge);
+  }
+  *src = remaining;
+  return Status::kSuccess;
+}
+
+Status WriteTile(SpillSegmentWriter* writer, const TileView& tile,
+                 std::string* scratch_buffer, size_t max_frame_bytes) {
+  if (writer == nullptr) {
+    return InvalidArg("null writer in WriteTile");
+  }
+  if (!tile.Valid()) {
+    return InvalidArg("invalid TileView in WriteTile");
+  }
+  const uint32_t total = tile.Size();
+  if (total <= kDefaultVectorSize) {
+    DataChunk chunk;
+    RETURN_IF_FAIL(MaterializeTileToDataChunk(tile, &chunk));
+    return WriteDataChunk(writer, chunk, scratch_buffer, max_frame_bytes);
+  }
+  return RunAllocSafe(
+      [&]() -> Status {
+        std::array<uint32_t, kDefaultVectorSize> dense_sel{};
+        DataChunk chunk;
+        TileView window = tile;
+        for (uint32_t begin = 0; begin < total;) {
+          const uint32_t take =
+              std::min<uint32_t>(total - begin, kDefaultVectorSize);
+          if (tile.HasSelection()) {
+            window.SetSelection(tile.SelectionData() + begin, take);
+          } else {
+            for (uint32_t i = 0; i < take; ++i) {
+              dense_sel[i] = begin + i;
+            }
+            window.SetSelection(dense_sel.data(), take);
+          }
+          RETURN_IF_FAIL(MaterializeTileToDataChunk(window, &chunk));
+          RETURN_IF_FAIL(
+              WriteDataChunk(writer, chunk, scratch_buffer, max_frame_bytes));
+          begin += take;
+        }
+        return Status::kSuccess;
+      },
+      "WriteTile out of memory", StatusCode::kTooBigData);
+}
+
+StatusOr<bool> ReadTile(SpillSegmentReader* reader, TileArena& arena,
+                        TileView* tile_out, std::string* scratch_buffer,
+                        ChunkDecodeOptions options) {
+  if (reader == nullptr || tile_out == nullptr) {
+    return InvalidArg("null argument in ReadTile");
+  }
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  RETURN_IF_FAIL(reader->Open());
+  if (reader->Eof()) {
+    tile_out->Reset();
+    return false;
+  }
+  uint32_t frame_bytes = 0;
+  RETURN_IF_FAIL(reader->ReadPod(&frame_bytes));
+  if (frame_bytes == 0) {
+    return Corrupt("invalid zero-length DataChunk spill frame");
+  }
+  if (frame_bytes > reader->Remaining()) {
+    return Corrupt("truncated DataChunk spill frame");
+  }
+  std::string local;
+  std::string* buf = (scratch_buffer != nullptr) ? scratch_buffer : &local;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() -> Status {
+        buf->resize(frame_bytes);
+        return Status::kSuccess;
+      },
+      "ReadTile out of memory", StatusCode::kTooBigData));
+  RETURN_IF_FAIL(reader->ReadExact(buf->data(), frame_bytes));
+  const TileArena::Watermark mark = arena.Mark();
+  QueryMemoryCharge* const charge = options.charge;
+  const size_t initial_charge = charge != nullptr ? charge->Bytes() : 0;
+  std::string_view sv(*buf);
+  RETURN_IF_FAIL(DecodeTile(&sv, arena, tile_out, options));
+  if (!sv.empty()) {
+    tile_out->Reset();
+    arena.Rewind(mark);
+    if (charge != nullptr && charge->Bytes() > initial_charge) {
+      charge->Release(charge->Bytes() - initial_charge);
+    }
     return Corrupt("trailing unconsumed bytes in DataChunk spill frame");
   }
   return true;

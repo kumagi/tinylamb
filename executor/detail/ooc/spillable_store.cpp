@@ -361,6 +361,22 @@ Status SpillableStore::AppendChunk(DataChunk&& chunk) {
   return AppendChunkImpl(std::move(chunk));
 }
 
+Status SpillableStore::AppendTile(const TileView& tile) {
+  if (failure_status_ != Status::kSuccess) {
+    return failure_status_;
+  }
+  if (sealed_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot append to sealed SpillableStore");
+  }
+  if (tile.Empty()) {
+    return Status::kSuccess;
+  }
+  DataChunk chunk;
+  RETURN_IF_FAIL(MaterializeTileToDataChunk(tile, &chunk));
+  return AppendChunk(std::move(chunk));
+}
+
 Status SpillableStore::AppendRow(const Row& row, RowPosition pos) {
   if (failure_status_ != Status::kSuccess) {
     return failure_status_;
@@ -553,6 +569,31 @@ StatusOr<bool> SpillableStore::NextChunkView(const DataChunk** chunk_out,
   return got;
 }
 
+StatusOr<bool> SpillableStore::NextTile(TileArena& arena, TileView* tile_out) {
+  if (tile_out == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "null tile_out in SpillableStore::NextTile");
+  }
+  const DataChunk* view = nullptr;
+  DataChunk spill_scratch;
+  ASSIGN_OR_RETURN(bool, got, NextChunkView(&view, &spill_scratch));
+  if (!got || view == nullptr) {
+    tile_out->Reset();
+    return false;
+  }
+  TileFromChunkOptions opts;
+  opts.copy_indirect_payloads = true;
+  opts.preserve_positions = true;
+  opts.preserve_zone_maps = true;
+  opts.preserve_selection = false;
+  const Status st = TileViewFromDataChunk(*view, arena, tile_out, opts);
+  if (!st.ok()) {
+    tile_out->Reset();
+    return st;
+  }
+  return true;
+}
+
 Status SpillableStore::DrainBatch(DataChunk* out, size_t max_rows) {
   if (!out || !max_rows)
     return StatusError(StatusCode::kInvalidArgument,
@@ -607,6 +648,33 @@ Status SpillableStore::DrainBatch(DataChunk* out, size_t max_rows) {
         return Status::kSuccess;
       },
       "SpillableStore drain out of memory");
+}
+
+Status SpillableStore::DrainTile(TileArena& arena, TileView* out,
+                                 size_t max_rows) {
+  if (out == nullptr || max_rows == 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid drain destination or capacity");
+  }
+  out->Reset();
+  DataChunk chunk;
+  RETURN_IF_FAIL(DrainBatch(&chunk, max_rows));
+  if (chunk.Empty()) {
+    return Status::kSuccess;
+  }
+  TileFromChunkOptions opts;
+  opts.copy_indirect_payloads = true;
+  opts.preserve_positions = true;
+  opts.preserve_zone_maps = true;
+  opts.preserve_selection = false;
+  const Status st = TileViewFromDataChunk(chunk, arena, out, opts);
+  if (!st.ok()) {
+    out->Reset();
+    // DrainBatch already consumed these rows; fail closed on subsequent reads.
+    failure_status_ = st;
+    return st;
+  }
+  return Status::kSuccess;
 }
 
 void SpillableStore::Reset() noexcept {

@@ -16,6 +16,7 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/tile_view.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
@@ -91,9 +92,13 @@ class ExternalSorter {
   [[nodiscard]] Status AddRow(const Row& row);
   [[nodiscard]] Status AddRow(Row&& row);
   [[nodiscard]] Status AddChunk(const DataChunk& chunk);
+  [[nodiscard]] Status AddTile(const TileView& tile);
   [[nodiscard]] bool ShouldSkipTopKChunkRow(
       const DataChunk& chunk, size_t row_idx,
       size_t sql_key_count) const noexcept;
+  [[nodiscard]] bool ShouldSkipTopKTileRow(const TileView& tile,
+                                           uint32_t row_idx,
+                                           size_t sql_key_count) const noexcept;
   void RecordSkippedRow() noexcept { ++total_rows_; }
   void SetSharedTopKFence(std::shared_ptr<SharedTopKFence> fence) noexcept;
   void RefreshSharedTopKFence() noexcept;

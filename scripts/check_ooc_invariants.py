@@ -90,7 +90,6 @@ DEFAULT_ALLOWLIST = {
     ("executor/detail/query_memory.cpp", "charge_add"): 1,
     ("query/sql_engine.hpp", "collect"): 1,  # declaration: std::vector<Row> Collect();
     ("query/sql_engine.cpp", "collect"): 1,  # definition: QueryResult::Collect()
-    ("executor/detail/ooc/chunk_codec.cpp", "grant_blind_rows"): 1,  # local DataChunk sub in codec splitter
 }
 
 

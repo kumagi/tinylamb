@@ -14,7 +14,9 @@
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/swc_buffer.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "page/row_position.hpp"
 #include "type/numeric.hpp"
 
@@ -129,6 +131,62 @@ bool TupleRowLayout::CanRepresent(const DataChunk& chunk) noexcept {
     if (cv.IsHeterogeneous() || !IsSupportedType(cv.Type()) ||
         cv.HasMixedCollation() || cv.ColumnCollation() != Collation::kNone) {
       return false;
+    }
+  }
+  return true;
+}
+
+bool TupleRowLayout::CanRepresent(const TileView& tile) noexcept {
+  for (const TileColumnView& col : tile.Columns()) {
+    if (col.is_heterogeneous || col.has_mixed_collation || col.is_json ||
+        col.collation != Collation::kNone ||
+        col.encoding == TileEncoding::kRowRef ||
+        !IsSupportedType(col.logical_type)) {
+      return false;
+    }
+    const PhysTypeKind pk = col.phys_type.kind;
+    if (pk == PhysTypeKind::kRowRef || pk == PhysTypeKind::kToken ||
+        pk == PhysTypeKind::kDictCode) {
+      return false;
+    }
+    if (col.logical_type == ValueType::kNull ||
+        (col.encoding == TileEncoding::kConst && col.const_is_null)) {
+      continue;
+    }
+    switch (col.logical_type) {
+      case ValueType::kInt64:
+        if (!tile_detail::IsIntLikePhysKind(pk)) return false;
+        break;
+      case ValueType::kDate:
+      case ValueType::kTime:
+        if (pk != PhysTypeKind::kI8 && pk != PhysTypeKind::kI16 &&
+            pk != PhysTypeKind::kI32 && pk != PhysTypeKind::kI64) {
+          return false;
+        }
+        break;
+      case ValueType::kDouble:
+        if (pk != PhysTypeKind::kF64) return false;
+        break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        if (pk != PhysTypeKind::kTs128) return false;
+        break;
+      case ValueType::kInterval:
+        if (pk != PhysTypeKind::kInterval24) return false;
+        break;
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+        if (pk != PhysTypeKind::kSlice16) return false;
+        break;
+      case ValueType::kNumeric:
+        if (pk == PhysTypeKind::kDec64 || pk == PhysTypeKind::kDec128) {
+          if (col.phys_type.scale > Numeric128::kMaxNumericScale) return false;
+        } else if (pk != PhysTypeKind::kBoxedValue) {
+          return false;
+        }
+        break;
+      default:
+        return false;
     }
   }
   return true;
@@ -557,6 +615,282 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
   return true;
 }
 
+size_t TupleDataCollection::AppendAllocationBytes(const TileView& tile) const {
+  size_t bytes = 0;
+  size_t free_rows =
+      blocks_.empty() ? 0 : rows_per_block_ - block_row_counts_.back();
+  auto cursor = arena_ ? arena_->Cursor() : StringArena::AppendCursor{};
+  const size_t total = tile.Size();
+  for (size_t done = 0; done < total;) {
+    const size_t take = std::min(total - done, rows_per_block_);
+    if (take > free_rows) {
+      bytes += rows_per_block_ * layout_.RowWidth();
+      free_rows = rows_per_block_;
+    }
+    free_rows -= take;
+    for (const TileColumnView& col : tile.Columns()) {
+      if (col.is_heterogeneous || col.is_json ||
+          col.encoding == TileEncoding::kRowRef ||
+          col.phys_type.kind != PhysTypeKind::kSlice16 ||
+          (col.logical_type != ValueType::kVarChar &&
+           col.logical_type != ValueType::kBytes)) {
+        continue;
+      }
+      if (col.encoding == TileEncoding::kConst && col.const_is_null) continue;
+      for (size_t i = done; i < done + take; ++i) {
+        const uint32_t pr = tile.MapRow(static_cast<uint32_t>(i));
+        if (pr == kNullRowIndex || col.IsNullPhysical(pr)) continue;
+        const size_t len = tile_detail::ReadSlicePhysical(col, pr).length;
+        if (len > StringSlice::kInlineLimit) bytes += cursor.Consume(len);
+      }
+    }
+    done += take;
+  }
+  return bytes;
+}
+
+bool TupleDataCollection::AppendTile(const TileView& tile) {
+  const size_t n = tile.Size();
+  if (n == 0) {
+    return true;
+  }
+  if (tile.ColumnCount() != layout_.ColumnCount() ||
+      !TupleRowLayout::CanRepresent(tile)) {
+    return false;
+  }
+  for (size_t c = 0; c < layout_.ColumnCount(); ++c) {
+    const TileColumnView& col = tile.Col(c);
+    const bool all_null_col =
+        col.logical_type == ValueType::kNull ||
+        col.phys_type.kind == PhysTypeKind::kNull ||
+        (col.encoding == TileEncoding::kConst && col.const_is_null);
+    if (col.logical_type != ValueType::kNull &&
+        (col.logical_type != layout_.TypeAt(c) ||
+         (col.logical_type == ValueType::kInt64 &&
+          col.IsUnsigned() != layout_.IsUnsignedAt(c)))) {
+      return false;
+    }
+    if (col.logical_type == ValueType::kNumeric && !all_null_col) {
+      const bool boxed = col.phys_type.kind == PhysTypeKind::kBoxedValue;
+      const DecimalLayout want = layout_.DecimalLayoutAt(c);
+      const uint8_t want_scale = layout_.DecimalScaleAt(c);
+      const DecimalLayout have = col.GetDecimalLayout();
+      const bool fast_ok =
+          !boxed && (want == DecimalLayout::kNone ||
+                     (col.Scale() == want_scale &&
+                      (have == want || (want == DecimalLayout::kDec128 &&
+                                        have == DecimalLayout::kDec64))));
+      if (!fast_ok) {
+        for (size_t i = 0; i < n; ++i) {
+          const uint32_t pr = tile.MapRow(static_cast<uint32_t>(i));
+          if (pr == kNullRowIndex || col.IsNullPhysical(pr)) continue;
+          if (boxed && tile_detail::ReadBoxedPhysical(col, pr).type !=
+                           ValueType::kNumeric) {
+            return false;
+          }
+          if (want != DecimalLayout::kNone) {
+            const Numeric128 v = tile_detail::ReadNumericPhysical(col, pr);
+            if (v.Scale() != want_scale ||
+                (want == DecimalLayout::kDec64 && !FitsDecimal64(v)) ||
+                (want == DecimalLayout::kDec128 &&
+                 !IsValidDecimal128Bits(Decimal128Bits::FromNumeric(v)))) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const size_t w = layout_.RowWidth();
+  const size_t ncols = layout_.ColumnCount();
+  size_t done = 0;
+  while (done < n) {
+    const size_t take = std::min(n - done, rows_per_block_);
+    size_t bi = 0, start = 0;
+    uint8_t* base = AllocateRows(take, &bi, &start);
+    if (layout_.KeepsPositions()) {
+      static_assert(std::is_trivially_copyable_v<RowPosition>);
+      for (size_t i = 0; i < take; ++i) {
+        const RowPosition& pos =
+            tile.PositionAt(static_cast<uint32_t>(done + i));
+        std::memcpy(base + (i + 1) * w - sizeof(pos), &pos, sizeof(pos));
+      }
+    }
+
+    for (size_t c = 0; c < ncols; ++c) {
+      const TileColumnView& col = tile.Col(c);
+      const ValueType expected = layout_.TypeAt(c);
+      const size_t off = layout_.OffsetAt(c);
+      if (col.logical_type == ValueType::kNull ||
+          expected == ValueType::kNull ||
+          col.phys_type.kind == PhysTypeKind::kNull ||
+          (col.encoding == TileEncoding::kConst && col.const_is_null)) {
+        for (size_t i = 0; i < take; ++i) {
+          TupleRowLayout::SetNullBit(base + i * w, c);
+        }
+        continue;
+      }
+      const bool has_nulls = col.HasNulls();
+      auto is_null_pr = [&](uint32_t pr) noexcept {
+        return pr == kNullRowIndex || (has_nulls && col.IsNullPhysical(pr));
+      };
+      switch (expected) {
+        case ValueType::kNumeric: {
+          const DecimalLayout want = layout_.DecimalLayoutAt(c);
+          const uint8_t want_scale = layout_.DecimalScaleAt(c);
+          const DecimalLayout have = col.GetDecimalLayout();
+          if (want == DecimalLayout::kDec64) {
+            const bool direct =
+                have == DecimalLayout::kDec64 && col.Scale() == want_scale;
+            for (size_t i = 0; i < take; ++i) {
+              const uint32_t pr = tile.MapRow(static_cast<uint32_t>(done + i));
+              uint8_t* row = base + i * w;
+              if (is_null_pr(pr)) {
+                TupleRowLayout::SetNullBit(row, c);
+              } else if (direct) {
+                const int64_t v = tile_detail::ReadIntPhysical(col, pr);
+                std::memcpy(row + off, &v, sizeof(v));
+              } else {
+                int64_t v = 0;
+                const bool ok = FitsDecimal64(
+                    tile_detail::ReadNumericPhysical(col, pr), &v);
+                assert(ok);
+                (void)ok;
+                std::memcpy(row + off, &v, sizeof(v));
+              }
+            }
+          } else if (want == DecimalLayout::kDec128) {
+            const bool direct128 =
+                have == DecimalLayout::kDec128 && col.Scale() == want_scale;
+            const bool direct64 =
+                have == DecimalLayout::kDec64 && col.Scale() == want_scale;
+            for (size_t i = 0; i < take; ++i) {
+              const uint32_t pr = tile.MapRow(static_cast<uint32_t>(done + i));
+              uint8_t* row = base + i * w;
+              if (is_null_pr(pr)) {
+                TupleRowLayout::SetNullBit(row, c);
+              } else if (direct128) {
+                const Decimal128Bits b =
+                    tile_detail::ReadDec128Physical(col, pr);
+                std::memcpy(row + off, &b, sizeof(b));
+              } else if (direct64) {
+                const Decimal128Bits b = Decimal128Bits::FromInt64(
+                    tile_detail::ReadIntPhysical(col, pr));
+                std::memcpy(row + off, &b, sizeof(b));
+              } else {
+                const Decimal128Bits b = Decimal128Bits::FromNumeric(
+                    tile_detail::ReadNumericPhysical(col, pr));
+                std::memcpy(row + off, &b, sizeof(b));
+              }
+            }
+          } else {
+            for (size_t i = 0; i < take; ++i) {
+              const uint32_t pr = tile.MapRow(static_cast<uint32_t>(done + i));
+              uint8_t* row = base + i * w;
+              if (is_null_pr(pr)) {
+                TupleRowLayout::SetNullBit(row, c);
+              } else {
+                const Numeric128 v = tile_detail::ReadNumericPhysical(col, pr);
+                std::memcpy(row + off, &v, sizeof(v));
+              }
+            }
+          }
+          break;
+        }
+        case ValueType::kInt64:
+        case ValueType::kDate:
+        case ValueType::kTime: {
+          for (size_t i = 0; i < take; ++i) {
+            const uint32_t pr = tile.MapRow(static_cast<uint32_t>(done + i));
+            uint8_t* row = base + i * w;
+            if (is_null_pr(pr)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              const int64_t v = tile_detail::ReadIntPhysical(col, pr);
+              std::memcpy(row + off, &v, sizeof(int64_t));
+            }
+          }
+          break;
+        }
+        case ValueType::kTimestamp:
+        case ValueType::kDatetime: {
+          for (size_t i = 0; i < take; ++i) {
+            const uint32_t pr = tile.MapRow(static_cast<uint32_t>(done + i));
+            uint8_t* row = base + i * w;
+            if (is_null_pr(pr)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              TimestampValue v = tile_detail::ReadTimestampPhysical(col, pr);
+              v.reserved = 0;
+              std::memcpy(row + off, &v, sizeof(TimestampValue));
+            }
+          }
+          break;
+        }
+        case ValueType::kInterval: {
+          for (size_t i = 0; i < take; ++i) {
+            const uint32_t pr = tile.MapRow(static_cast<uint32_t>(done + i));
+            uint8_t* row = base + i * w;
+            if (is_null_pr(pr)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              const IntervalValue iv =
+                  tile_detail::ReadIntervalPhysical(col, pr);
+              std::memcpy(row + off, &iv, sizeof(IntervalValue));
+            }
+          }
+          break;
+        }
+        case ValueType::kDouble: {
+          for (size_t i = 0; i < take; ++i) {
+            const uint32_t pr = tile.MapRow(static_cast<uint32_t>(done + i));
+            uint8_t* row = base + i * w;
+            if (is_null_pr(pr)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              const double v = tile_detail::ReadDoublePhysical(col, pr);
+              std::memcpy(row + off, &v, sizeof(double));
+            }
+          }
+          break;
+        }
+        case ValueType::kVarChar:
+        case ValueType::kBytes: {
+          for (size_t i = 0; i < take; ++i) {
+            const uint32_t pr = tile.MapRow(static_cast<uint32_t>(done + i));
+            uint8_t* row = base + i * w;
+            if (is_null_pr(pr)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              const std::string_view sv =
+                  tile_detail::ReadSlicePhysical(col, pr).View();
+              StringSlice sl;
+              if (sv.size() <= StringSlice::kInlineLimit) {
+                sl = StringSlice::MakeInline(sv);
+              } else {
+                if (!arena_) {
+                  arena_ = std::make_shared<StringArena>();
+                }
+                memory_bytes_ += arena_->Cursor().Consume(sv.size());
+                const char* ptr = arena_->Store(sv);
+                sl = StringSlice::MakePointer(ptr,
+                                              static_cast<uint32_t>(sv.size()));
+              }
+              std::memcpy(row + off, &sl, sizeof(StringSlice));
+            }
+          }
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+    done += take;
+  }
+  return true;
+}
+
 void TupleDataCollection::AdoptFrom(TupleDataCollection&& other) {
   if (other.Empty()) {
     return;
@@ -770,6 +1104,207 @@ void TupleDataCollection::GatherRowsToChunk(
   }
 }
 
+Status TupleDataCollection::ScatterBlockToTile(size_t block_idx,
+                                               TileArena& arena, TileView* out,
+                                               bool copy_strings) const {
+  if (out == nullptr || block_idx >= block_row_counts_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid argument in ScatterBlockToTile");
+  }
+  const size_t cnt = block_row_counts_[block_idx];
+  if (cnt == 0) {
+    out->Reset();
+    return Status::kSuccess;
+  }
+  return RunAllocSafe(
+      [&]() -> Status {
+        const size_t w = layout_.RowWidth();
+        const uint8_t* base = blocks_[block_idx].data();
+        std::vector<const uint8_t*> ptrs(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+          ptrs[i] = base + i * w;
+        }
+        return GatherRowsToTile(ptrs, arena, out, std::nullopt, copy_strings);
+      },
+      "ScatterBlockToTile out of memory", StatusCode::kTooBigData);
+}
+
+Status TupleDataCollection::GatherRowsToTile(
+    std::span<const uint8_t* const> row_ptrs, TileArena& arena, TileView* out,
+    std::optional<std::span<const size_t>> projection,
+    bool copy_strings) const {
+  if (out == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "null output in GatherRowsToTile");
+  }
+  if (row_ptrs.size() > TileBuilder::kMaxRows) {
+    return StatusError(StatusCode::kTooBigData,
+                       "GatherRowsToTile exceeds TileView row limit");
+  }
+  const size_t ncols = projection ? projection->size() : layout_.ColumnCount();
+  if (projection) {
+    for (const size_t c : *projection) {
+      if (c >= layout_.ColumnCount()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "GatherRowsToTile projection slot out of range");
+      }
+    }
+  }
+  const auto n = static_cast<uint32_t>(row_ptrs.size());
+  if (n == 0) {
+    out->Reset();
+    return Status::kSuccess;
+  }
+
+  const TileArena::Watermark mark = arena.Mark();
+  const Status st = RunAllocSafe(
+      [&]() -> Status {
+        std::vector<TileColumnView> cols;
+        cols.reserve(ncols);
+        bool need_arena_pins = false;
+        TileColumnWriter::Options wopts;
+        wopts.zero_null_bitmap = true;
+
+        for (size_t dst_idx = 0; dst_idx < ncols; ++dst_idx) {
+          const size_t c = projection ? (*projection)[dst_idx] : dst_idx;
+          const ValueType vt = layout_.TypeAt(c);
+          const size_t off = layout_.OffsetAt(c);
+          if (vt == ValueType::kNull) {
+            ASSIGN_OR_RETURN(
+                TileColumnView, null_col,
+                TileColumnView::MakeConstNull(
+                    ValueType::kNull, PhysType{.kind = PhysTypeKind::kNull}, n,
+                    arena));
+            cols.push_back(null_col);
+            continue;
+          }
+          const PhysType pt = PhysType::FromLogical(
+              vt, vt == ValueType::kInt64 && layout_.IsUnsignedAt(c),
+              layout_.DecimalLayoutAt(c), layout_.DecimalScaleAt(c));
+          ASSIGN_OR_RETURN(
+              TileColumnWriter, writer,
+              TileColumnWriter::BeginFlat(arena, vt, pt, n,
+                                          /*may_have_nulls=*/true, wopts));
+          uint64_t* null_bm = writer.NullBitmap();
+          uint32_t null_count = 0;
+          auto gather_pod = [&]<typename T>() {
+            T* dst = writer.DataAs<T>();
+            for (uint32_t i = 0; i < n; ++i) {
+              const uint8_t* row = row_ptrs[i];
+              if (row == nullptr || TupleRowLayout::IsNullBit(row, c)) {
+                tile_detail::SetNullBit(null_bm, i);
+                ++null_count;
+              } else {
+                std::memcpy(&dst[i], row + off, sizeof(T));
+              }
+            }
+          };
+
+          switch (pt.kind) {
+            case PhysTypeKind::kI64:
+            case PhysTypeKind::kDec64:
+              gather_pod.template operator()<int64_t>();
+              break;
+            case PhysTypeKind::kDec128:
+              gather_pod.template operator()<Decimal128Bits>();
+              break;
+            case PhysTypeKind::kF64:
+              gather_pod.template operator()<double>();
+              break;
+            case PhysTypeKind::kTs128: {
+              TimestampValue* dst = writer.DataAs<TimestampValue>();
+              for (uint32_t i = 0; i < n; ++i) {
+                const uint8_t* row = row_ptrs[i];
+                if (row == nullptr || TupleRowLayout::IsNullBit(row, c)) {
+                  tile_detail::SetNullBit(null_bm, i);
+                  ++null_count;
+                } else {
+                  dst[i] = ReadTimestamp(row + off);
+                }
+              }
+              break;
+            }
+            case PhysTypeKind::kInterval24:
+              gather_pod.template operator()<IntervalValue>();
+              break;
+            case PhysTypeKind::kBoxedValue: {
+              Value* dst = writer.DataAs<Value>();
+              for (uint32_t i = 0; i < n; ++i) {
+                const uint8_t* row = row_ptrs[i];
+                if (row == nullptr || TupleRowLayout::IsNullBit(row, c)) {
+                  tile_detail::SetNullBit(null_bm, i);
+                  ++null_count;
+                } else {
+                  dst[i] = Value::Numeric(ReadNumeric(row + off));
+                }
+              }
+              break;
+            }
+            case PhysTypeKind::kSlice16: {
+              StringSlice* dst = writer.DataAs<StringSlice>();
+              for (uint32_t i = 0; i < n; ++i) {
+                const uint8_t* row = row_ptrs[i];
+                if (row == nullptr || TupleRowLayout::IsNullBit(row, c)) {
+                  tile_detail::SetNullBit(null_bm, i);
+                  ++null_count;
+                  continue;
+                }
+                StringSlice sl;
+                std::memcpy(&sl, row + off, sizeof(StringSlice));
+                if (sl.IsInlined()) {
+                  dst[i] = sl;
+                } else if (copy_strings) {
+                  ASSIGN_OR_RETURN(StringSlice, copied,
+                                   arena.StoreSlice(sl.View()));
+                  dst[i] = copied;
+                } else {
+                  dst[i] = sl;
+                  need_arena_pins = true;
+                }
+              }
+              break;
+            }
+            default:
+              return StatusError(StatusCode::kInvalidArgument,
+                                 "unsupported TupleRowLayout column type");
+          }
+          cols.push_back(writer.Commit(n, null_count));
+        }
+
+        RowPosition* pos_out = nullptr;
+        if (layout_.KeepsPositions()) {
+          ASSIGN_OR_RETURN(RowPosition*, pos_buf,
+                           arena.AllocTypedPadded<RowPosition>(n, false));
+          const size_t pos_off = layout_.RowWidth() - sizeof(RowPosition);
+          for (uint32_t i = 0; i < n; ++i) {
+            RowPosition pos;
+            if (row_ptrs[i] != nullptr) {
+              std::memcpy(&pos, row_ptrs[i] + pos_off, sizeof(pos));
+            }
+            pos_buf[i] = pos;
+          }
+          pos_out = pos_buf;
+        }
+
+        TileView result;
+        result.SetColumns(n, std::move(cols));
+        result.SetPositions(pos_out);
+        if (need_arena_pins) {
+          if (arena_) result.AddPin(BufferPin::Wrap(arena_));
+          for (const auto& ra : retained_arenas_) {
+            if (ra) result.AddPin(BufferPin::Wrap(ra));
+          }
+        }
+        *out = std::move(result);
+        return Status::kSuccess;
+      },
+      "GatherRowsToTile out of memory", StatusCode::kTooBigData);
+  if (!st.ok()) {
+    arena.Rewind(mark);
+  }
+  return st;
+}
+
 void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
                    uint64_t* out_hashes, uint8_t* out_has_null) {
   const size_t n = chunk.Size();
@@ -818,6 +1353,73 @@ void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
       case ValueType::kVarChar:
       case ValueType::kBytes:
         hash_column([&](size_t i) { return Fnv1a64(view.StringViewAt(i)); });
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+void HashTupleKeys(const TileView& tile, std::span<const size_t> key_cols,
+                   uint64_t* out_hashes, uint8_t* out_has_null) {
+  const uint32_t n = tile.Size();
+  std::fill_n(out_hashes, n, uint64_t{0});
+  if (out_has_null) std::fill_n(out_has_null, n, uint8_t{0});
+  for (size_t ki = 0; ki < key_cols.size(); ++ki) {
+    const TileColumnView& col = tile.Col(key_cols[ki]);
+    const bool all_null =
+        col.logical_type == ValueType::kNull ||
+        col.phys_type.kind == PhysTypeKind::kNull ||
+        (col.encoding == TileEncoding::kConst && col.const_is_null);
+    const bool has_nulls = col.HasNulls();
+    auto hash_column = [&](auto hash) {
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t pr = tile.MapRow(i);
+        const bool missing = all_null || pr == kNullRowIndex ||
+                             (has_nulls && col.IsNullPhysical(pr));
+        if (missing && out_has_null) out_has_null[i] = 1;
+        const uint64_t h = missing ? 0x9e3779b97f4a7c15ULL : hash(pr);
+        out_hashes[i] = ki == 0 ? h : HashCombine64(out_hashes[i], h);
+      }
+    };
+    switch (col.logical_type) {
+      case ValueType::kNumeric:
+        // Numeric128::Hash() is scale-independent so cross-scale joins agree.
+        hash_column([&](uint32_t pr) {
+          return tile_detail::ReadNumericPhysical(col, pr).Hash();
+        });
+        break;
+      case ValueType::kNull:
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kTime:
+        hash_column([&](uint32_t pr) {
+          return SplitMix64(
+              static_cast<uint64_t>(tile_detail::ReadIntPhysical(col, pr)));
+        });
+        break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        hash_column([&](uint32_t pr) {
+          return HashTimestamp(tile_detail::ReadTimestampPhysical(col, pr));
+        });
+        break;
+      case ValueType::kInterval:
+        hash_column([&](uint32_t pr) {
+          return HashInterval(tile_detail::ReadIntervalPhysical(col, pr));
+        });
+        break;
+      case ValueType::kDouble:
+        hash_column([&](uint32_t pr) {
+          return SplitMix64(
+              CanonicalDoubleBits(tile_detail::ReadDoublePhysical(col, pr)));
+        });
+        break;
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+        hash_column([&](uint32_t pr) {
+          return Fnv1a64(tile_detail::ReadSlicePhysical(col, pr).View());
+        });
         break;
       default:
         break;
@@ -969,6 +1571,109 @@ bool TupleRowKeysEqual(const TupleRowLayout& build_layout,
           if (!bs.Equals(pcol.StringSlices()[pr])) {
             return false;
           }
+        }
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+bool TupleRowKeysEqual(const TupleRowLayout& build_layout,
+                       const uint8_t* build_row, const TileView& probe,
+                       uint32_t probe_logical_row,
+                       std::span<const size_t> build_key_cols,
+                       std::span<const size_t> probe_key_cols,
+                       bool null_safe) noexcept {
+  const uint32_t pr = probe.MapRow(probe_logical_row);
+  for (size_t k = 0; k < build_key_cols.size(); ++k) {
+    const size_t bc = build_key_cols[k];
+    const size_t pc = probe_key_cols[k];
+    const TileColumnView& pcol = probe.Col(pc);
+    if (pcol.encoding == TileEncoding::kRowRef) {
+      return false;
+    }
+    const bool b_null = TupleRowLayout::IsNullBit(build_row, bc);
+    const bool p_null =
+        pr == kNullRowIndex || pcol.logical_type == ValueType::kNull ||
+        pcol.phys_type.kind == PhysTypeKind::kNull || pcol.IsNullPhysical(pr);
+    if (b_null || p_null) {
+      if (!null_safe || b_null != p_null) {
+        return false;
+      }
+      continue;
+    }
+    const ValueType vt = build_layout.TypeAt(bc);
+    if (pcol.logical_type != vt) {
+      return false;
+    }
+    const size_t off = build_layout.OffsetAt(bc);
+    switch (vt) {
+      case ValueType::kNumeric: {
+        const DecimalLayout bdl = build_layout.DecimalLayoutAt(bc);
+        const uint8_t bs = build_layout.DecimalScaleAt(bc);
+        if (bdl != DecimalLayout::kNone && pcol.GetDecimalLayout() == bdl &&
+            pcol.Scale() == bs) {
+          if (bdl == DecimalLayout::kDec64) {
+            int64_t bv = 0;
+            std::memcpy(&bv, build_row + off, sizeof(bv));
+            if (bv != tile_detail::ReadIntPhysical(pcol, pr)) return false;
+          } else {
+            Decimal128Bits bv;
+            std::memcpy(&bv, build_row + off, sizeof(bv));
+            if (bv != tile_detail::ReadDec128Physical(pcol, pr)) return false;
+          }
+        } else if (ReadNumericSlot(build_row + off, bdl, bs) !=
+                   tile_detail::ReadNumericPhysical(pcol, pr)) {
+          return false;
+        }
+        break;
+      }
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kTime: {
+        int64_t bv = 0;
+        std::memcpy(&bv, build_row + off, sizeof(int64_t));
+        if (bv != tile_detail::ReadIntPhysical(pcol, pr)) return false;
+        break;
+      }
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        if (ReadTimestamp(build_row + off) !=
+            tile_detail::ReadTimestampPhysical(pcol, pr)) {
+          return false;
+        }
+        break;
+      case ValueType::kInterval:
+        if (ReadInterval(build_row + off) !=
+            tile_detail::ReadIntervalPhysical(pcol, pr)) {
+          return false;
+        }
+        break;
+      case ValueType::kDouble: {
+        double bv = 0.0;
+        std::memcpy(&bv, build_row + off, sizeof(double));
+        const double pv = tile_detail::ReadDoublePhysical(pcol, pr);
+        if (std::isnan(bv) || std::isnan(pv)) {
+          if (!null_safe || !std::isnan(bv) || !std::isnan(pv)) {
+            return false;
+          }
+        } else if (bv != pv) {
+          return false;
+        }
+        break;
+      }
+      case ValueType::kVarChar:
+      case ValueType::kBytes: {
+        StringSlice bs;
+        std::memcpy(&bs, build_row + off, sizeof(StringSlice));
+        const StringSlice& ps = tile_detail::ReadSlicePhysical(pcol, pr);
+        if (pcol.repr.slice_zero_padded) {
+          if (!bs.Equals(ps)) return false;
+        } else if (bs.View() != ps.View()) {
+          return false;
         }
         break;
       }

@@ -1174,6 +1174,95 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
   return false;
 }
 
+bool ExternalSorter::ShouldSkipTopKTileRow(
+    const TileView& tile, uint32_t row_idx,
+    size_t sql_key_count) const noexcept {
+  const bool have_heap = in_limit_heap_ && !spilled_ && !run_rows_.empty() &&
+                         !options_.force_spill &&
+                         !ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  const bool have_shared = local_fence_has_ && shared_fence_ != nullptr;
+  if ((!have_heap && !have_shared) || sql_key_count == 0 ||
+      sql_key_count > key_orders_.size() ||
+      sql_key_count > options_.keys.size() || row_idx >= tile.Size()) {
+    return false;
+  }
+  for (size_t i = 0; i < sql_key_count; ++i) {
+    const size_t col_idx = options_.keys[i].column_index;
+    if (col_idx >= tile.ColumnCount()) continue;
+    const TileColumnView& col = tile.Col(col_idx);
+    if (col.logical_type == ValueType::kVarChar || col.is_heterogeneous ||
+        col.encoding == TileEncoding::kRowRef ||
+        col.phys_type.kind == PhysTypeKind::kRowRef ||
+        col.phys_type.kind == PhysTypeKind::kBoxedValue ||
+        col.phys_type.kind == PhysTypeKind::kDictCode ||
+        col.phys_type.kind == PhysTypeKind::kToken) {
+      return false;
+    }
+  }
+  const uint32_t phys_idx = tile.MapRow(row_idx);
+  auto strictly_worse = [&](const auto& get_rhs, bool allow_eq_skip) -> bool {
+    for (size_t i = 0; i < sql_key_count; ++i) {
+      const size_t col_idx = options_.keys[i].column_index;
+      const SortKeyOrder& order = key_orders_[i];
+      const bool lhs_null = phys_idx == kNullRowIndex ||
+                            col_idx >= tile.ColumnCount() ||
+                            tile.Col(col_idx).IsNullPhysical(phys_idx);
+      const Value* rhs_ptr = get_rhs(i, col_idx);
+      const bool rhs_null = (rhs_ptr == nullptr || rhs_ptr->IsNull());
+      if (lhs_null || rhs_null) {
+        if (lhs_null == rhs_null) {
+          continue;
+        }
+        return (order.NullsFirst() ? (lhs_null ? -1 : 1)
+                                   : (lhs_null ? 1 : -1)) > 0;
+      }
+      const TileColumnView& col = tile.Col(col_idx);
+      const ValueType vt = col.logical_type;
+      if (vt != rhs_ptr->type ||
+          (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+           vt != ValueType::kTime && vt != ValueType::kTimestamp &&
+           vt != ValueType::kDatetime && vt != ValueType::kInterval &&
+           vt != ValueType::kDouble)) {
+        return false;
+      }
+      int cmp = 0;
+      if (vt == ValueType::kInterval) {
+        // Value::Interval allocates an IntervalPayload; fail open on OOM.
+        try {
+          cmp = order.Compare(col.ValueAtPhysical(phys_idx), *rhs_ptr);
+        } catch (...) {
+          return false;
+        }
+      } else {
+        cmp = order.Compare(col.ValueAtPhysical(phys_idx), *rhs_ptr);
+      }
+      if (cmp != 0) {
+        return cmp > 0;
+      }
+    }
+    return allow_eq_skip;
+  };
+  if (have_shared && strictly_worse(
+                         [&](size_t i, size_t) -> const Value* {
+                           return i < local_fence_values_.size()
+                                      ? &local_fence_values_[i]
+                                      : nullptr;
+                         },
+                         /*allow_eq_skip=*/false)) {
+    return true;
+  }
+  if (have_heap && sql_key_count < key_orders_.size() &&
+      key_orders_[sql_key_count].Ascending()) {
+    const Row& heap_root = run_rows_.front();
+    return strictly_worse(
+        [&](size_t, size_t col_idx) -> const Value* {
+          return col_idx < heap_root.Count() ? &heap_root[col_idx] : nullptr;
+        },
+        /*allow_eq_skip=*/true);
+  }
+  return false;
+}
+
 void ExternalSorter::ObservePeakMemory(size_t bytes) noexcept {
   if (bytes > peak_mem_bytes_) {
     peak_mem_bytes_ = bytes;
@@ -1502,6 +1591,28 @@ Status ExternalSorter::AddChunk(const DataChunk& chunk) {
         return Status::kSuccess;
       },
       "ExternalSorter AddChunk out of memory", StatusCode::kTooBigData);
+  PublishSharedTopKFence();
+  return st;
+}
+
+Status ExternalSorter::AddTile(const TileView& tile) {
+  for (const TileColumnView& col : tile.Columns()) {
+    if (col.encoding == TileEncoding::kRowRef ||
+        col.phys_type.kind == PhysTypeKind::kRowRef ||
+        col.phys_type.kind == PhysTypeKind::kToken) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "ExternalSorter::AddTile rejects unresolved kRowRef");
+    }
+  }
+  RefreshSharedTopKFence();
+  const Status st = RunAllocSafe(
+      [&]() -> Status {
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          RETURN_IF_FAIL(AddRow(tile.RowAt(r)));
+        }
+        return Status::kSuccess;
+      },
+      "ExternalSorter AddTile out of memory", StatusCode::kTooBigData);
   PublishSharedTopKFence();
   return st;
 }

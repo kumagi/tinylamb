@@ -9,8 +9,10 @@
 #include <span>
 #include <vector>
 
+#include "common/status_or.hpp"
 #include "common/value_type.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/tile_view.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb::ooc {
@@ -48,6 +50,7 @@ class TupleRowLayout {
 
   static bool CanRepresent(const Schema& schema) noexcept;
   static bool CanRepresent(const DataChunk& chunk) noexcept;
+  static bool CanRepresent(const TileView& tile) noexcept;
 
   bool Initialize(const Schema& schema);
   // Optional trailing position is part of RowWidth, outside the SQL columns.
@@ -142,6 +145,8 @@ class TupleDataCollection {
   // Returns false if `chunk` contains unsupported/heterogeneous columns.
   [[nodiscard]] size_t AppendAllocationBytes(const DataChunk& chunk) const;
   bool AppendChunk(const DataChunk& chunk);
+  [[nodiscard]] size_t AppendAllocationBytes(const TileView& tile) const;
+  bool AppendTile(const TileView& tile);
 
   // Zero-copy logical merge of another collection with identical layout.
   void AdoptFrom(TupleDataCollection&& other);
@@ -158,6 +163,18 @@ class TupleDataCollection {
   void GatherRowsToChunk(
       std::span<const uint8_t* const> row_ptrs, DataChunk* out,
       std::optional<std::span<const size_t>> projection = std::nullopt) const;
+
+  // Native TileView scatter/gather directly into `TileColumnWriter`s in
+  // `arena` (no intermediate DataChunk or per-column std::vector). When
+  // `copy_strings` is false, >12B `StringSlice`s reference this collection's
+  // `StringArena`s and retain them via `BufferPin` on `*out`.
+  [[nodiscard]] Status ScatterBlockToTile(size_t block_idx, TileArena& arena,
+                                          TileView* out,
+                                          bool copy_strings = false) const;
+  [[nodiscard]] Status GatherRowsToTile(
+      std::span<const uint8_t* const> row_ptrs, TileArena& arena, TileView* out,
+      std::optional<std::span<const size_t>> projection = std::nullopt,
+      bool copy_strings = false) const;
 
   // Appends a subset of columns from `row_ptrs` into `out` (or all columns).
   [[nodiscard]] const std::shared_ptr<StringArena>& Arena() const noexcept {
@@ -187,12 +204,20 @@ class TupleDataCollection {
 // StringSlice columns, zero Row/Value creation).
 void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
                    uint64_t* out_hashes, uint8_t* out_has_null = nullptr);
+void HashTupleKeys(const TileView& tile, std::span<const size_t> key_cols,
+                   uint64_t* out_hashes, uint8_t* out_has_null = nullptr);
 
 // Vectorized binary key equality between a packed TupleRowLayout row and a
 // logical row in `probe` (zero Row/Value creation, 4B prefix short-circuit).
 bool TupleRowKeysEqual(const TupleRowLayout& build_layout,
                        const uint8_t* build_row, const DataChunk& probe,
                        size_t probe_logical_row,
+                       std::span<const size_t> build_key_cols,
+                       std::span<const size_t> probe_key_cols,
+                       bool null_safe = false) noexcept;
+bool TupleRowKeysEqual(const TupleRowLayout& build_layout,
+                       const uint8_t* build_row, const TileView& probe,
+                       uint32_t probe_logical_row,
                        std::span<const size_t> build_key_cols,
                        std::span<const size_t> probe_key_cols,
                        bool null_safe = false) noexcept;
