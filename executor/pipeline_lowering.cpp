@@ -2212,6 +2212,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         }
       }
     }
+    Expression residual_pred = ins.predicate;
+    optional<LambFilterStage> residual_stage = ins.FilterStage();
     if (!enforced && out->operators.empty() && !late) {
       if (auto* ses = Dyn<StreamingExecutorSource>(out->source.get())) {
         if (const auto* idx = Dyn<const IndexScan>(ses->Underlying().get())) {
@@ -2282,9 +2284,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             return CanFuseStageEdge(prod_desc, cons_desc);
           }();
           if (consumer_fuses_filter && has_residual(filter)) {
-            // Keep simple conjuncts on the scan for ZoneMap/peek/block
-            // pruning while leaving the full filter for FilterOp+ProjectOp
-            // fusion via StageProgram (ProjectOp::TryRunFusedStage).
+            // Push simple leading conjuncts to the scan for ZoneMap/peek/block
+            // pruning and keep only the remaining suffix for FilterOp+ProjectOp
+            // fusion so the pushed prefix is not evaluated twice.
             if (conjuncts.size() > 1) {
               vector<Expression> simple_conjuncts;
               for (const auto& c : conjuncts) {
@@ -2293,13 +2295,25 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                 if (has_residual(cf)) break;
                 simple_conjuncts.push_back(c);
               }
-              if (!simple_conjuncts.empty()) {
+              if (!simple_conjuncts.empty() &&
+                  simple_conjuncts.size() < conjuncts.size()) {
                 auto simple_filter = relational_detail::CompileScanFilter(
                     simple_conjuncts, out->schema, nullptr,
                     /*compile_residual=*/false);
                 auto simple_programs = relational_detail::CompileWorkerFilter(
                     simple_filter, out->schema);
                 if (!has_residual(simple_filter) && simple_programs.complete) {
+                  const size_t pushed = simple_conjuncts.size();
+                  Expression rem = conjuncts[pushed];
+                  for (size_t ri = pushed + 1; ri < conjuncts.size(); ++ri) {
+                    rem = BinaryExpressionExp(
+                        std::move(rem), BinaryOperation::kAnd, conjuncts[ri]);
+                  }
+                  if (auto rem_stage =
+                          LambFilterStage::Match(rem, out->schema)) {
+                    residual_pred = std::move(rem);
+                    residual_stage = std::move(rem_stage);
+                  }
                   ConfigureState(
                       *graph,
                       std::static_pointer_cast<ParallelTableScanSource>(
@@ -2336,7 +2350,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     }
     if (!enforced) {
       out->operators.push_back(MakeState<FilterOp>(
-          graph, ins.predicate, out->schema, ins.FilterStage(),
+          graph, std::move(residual_pred), out->schema,
+          std::move(residual_stage),
           FilterOp::Estimate{ins.origin,
                              high.Cardinality(ins.inputs.front().producer).rows,
                              high.Cardinality(id).rows}));
