@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -374,20 +375,31 @@ class Database final : public CatalogReader {
   // row_sample_/HllSketch per thread). Strict leaf lock.
   static constexpr size_t kMaxSharedStatsCacheEntries = 256;
   static constexpr size_t kMaxSharedStatsCacheBytes = size_t{32} << 20;
+  static constexpr size_t kMaxSharedStatsTableVersions = 4096;
   struct SharedStatsCacheEntry {
     std::string key;
     TableStatistics stats;
     size_t bytes{0};
+    uint64_t commit_ts{0};
   };
+  struct SharedStatsTableVersion {
+    uint64_t version{0};
+    uint64_t commit_ts{0};
+  };
+  void InvalidateSharedStatsCache(uint64_t commit_ts,
+                                  std::span<const std::string> tables);
   mutable std::mutex shared_stats_cache_mu_;
   uint64_t shared_stats_cache_epoch_{0};
   uint64_t shared_stats_cache_commit_ts_{0};
-  uint64_t shared_stats_cache_stats_epoch_{0};
-  uint64_t shared_stats_cache_stats_commit_ts_{0};
+  uint64_t shared_stats_cache_gen_{0};
+  uint64_t shared_stats_cache_min_commit_ts_{0};
+  uint64_t shared_stats_cache_max_commit_ts_{0};
   size_t shared_stats_cache_bytes_{0};
   std::list<SharedStatsCacheEntry> shared_stats_cache_lru_;
   std::unordered_map<std::string, std::list<SharedStatsCacheEntry>::iterator>
       shared_stats_cache_index_;
+  std::unordered_map<std::string, SharedStatsTableVersion>
+      shared_stats_table_versions_;
 
   StatusOr<std::string> ReadTableCatalogEntry(TransactionContext& ctx,
                                               std::string_view name);

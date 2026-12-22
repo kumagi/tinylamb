@@ -1213,7 +1213,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
         NotifyCatalogCommitted(ts);
       }
       if (stats_dirty) {
-        NotifyStatsCommitted(ts);
+        NotifyStatsCommitted(ts, txn.StatsDirtyTables());
       }
     }
     txn.SetStatus(TS::kCommitted);
@@ -2313,10 +2313,9 @@ void TransactionManager::SetCatalogCommitCallback(CatalogCommitCallback cb) {
   catalog_commit_cb_.swap(holder);
 }
 
-void TransactionManager::SetStatsCommitCallback(CatalogCommitCallback cb) {
+void TransactionManager::SetStatsCommitCallback(StatsCommitCallback cb) {
   auto holder =
-      cb ? std::make_shared<const CatalogCommitCallback>(std::move(cb))
-         : nullptr;
+      cb ? std::make_shared<const StatsCommitCallback>(std::move(cb)) : nullptr;
   std::scoped_lock lk(catalog_commit_cb_mu_);
   stats_commit_cb_.swap(holder);
 }
@@ -2337,15 +2336,16 @@ void TransactionManager::NotifyCatalogCommitted(uint64_t ts) noexcept {
   }
 }
 
-void TransactionManager::NotifyStatsCommitted(uint64_t ts) noexcept {
-  std::shared_ptr<const CatalogCommitCallback> cb;
+void TransactionManager::NotifyStatsCommitted(
+    uint64_t ts, std::span<const std::string> tables) noexcept {
+  std::shared_ptr<const StatsCommitCallback> cb;
   {
     std::scoped_lock lk(catalog_commit_cb_mu_);
     cb = stats_commit_cb_;
   }
   if (cb && *cb) {
     try {
-      (*cb)(ts);
+      (*cb)(ts, tables);
     } catch (...) {
       LOG(WARN) << "stats commit callback threw (ts=" << ts
                 << "): " << StatusFromCurrentException("unknown");
@@ -2462,7 +2462,7 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
     NotifyCatalogCommitted(ts);
   }
   if (txn.IsStatsDirty()) {
-    NotifyStatsCommitted(ts);
+    NotifyStatsCommitted(ts, txn.StatsDirtyTables());
   }
   PublishCommit(ts);
   txn.write_set_.clear();

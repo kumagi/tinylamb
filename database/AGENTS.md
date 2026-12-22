@@ -17,8 +17,11 @@ Facade over everything below: DDL/catalog, statistics persistence, and the
   Catalog statistics use the split v8 layout (`TLSTMET8` at `<table>`, tagged
   subkeys `<table>\0C<u16_be>`, `<table>\0F`, `<table>\0S<u16_be>`; see
   `docs/page_format.md`), cached in a `Database`-scoped byte-bounded LRU
-  (256 entries / 32 MiB, leaf lock `shared_stats_cache_mu_`, keyed by
-  `(schema_epoch_, last_catalog_commit_ts_, stats_publish_epoch_, last_stats_commit_ts_)`) so immutable `shared_ptr`
+  (256 entries / 32 MiB, leaf lock `shared_stats_cache_mu_`, cleared on
+  `(schema_epoch_, last_catalog_commit_ts_)` DDL changes and invalidated
+  per-table via `InvalidateSharedStatsCache` on stats commits and
+  `FlushPendingStatsModificationCounts` with bounded per-table
+  `(version, commit_ts)` MVCC guards) so immutable `shared_ptr`
   payloads (`row_sample_`, `HllSketch`, distributions) are shared across
   threads. `stats_freshness_mu_` is a strict leaf lock guarding Auto-ANALYZE
   freshness (`pending_auto_analyze_hint_` and `dirty_tables_hint_`).

@@ -1006,10 +1006,12 @@ Database::Database(std::string_view /*dbname*/,
       RecordCatalogCommitTimestamp(commit_ts);
       BumpSchemaEpoch();
     });
-    storage_->tm_->SetStatsCommitCallback([this](uint64_t commit_ts) {
-      RecordStatsCommitTimestamp(commit_ts);
-      BumpStatsPublishEpoch();
-    });
+    storage_->tm_->SetStatsCommitCallback(
+        [this](uint64_t commit_ts, std::span<const std::string> tables) {
+          RecordStatsCommitTimestamp(commit_ts);
+          InvalidateSharedStatsCache(commit_ts, tables);
+          BumpStatsPublishEpoch();
+        });
   }
 }
 
@@ -3216,27 +3218,66 @@ std::vector<std::string> Database::ListTables(TransactionContext& ctx) {
   }
 }
 
+void Database::InvalidateSharedStatsCache(uint64_t commit_ts,
+                                          std::span<const std::string> tables) {
+  std::scoped_lock cache_lock(shared_stats_cache_mu_);
+  shared_stats_cache_max_commit_ts_ =
+      std::max(shared_stats_cache_max_commit_ts_, commit_ts);
+  if (tables.empty() || tables.size() > kMaxSharedStatsTableVersions ||
+      shared_stats_table_versions_.size() >
+          kMaxSharedStatsTableVersions - tables.size()) {
+    shared_stats_cache_lru_.clear();
+    shared_stats_cache_index_.clear();
+    shared_stats_cache_bytes_ = 0;
+    shared_stats_table_versions_.clear();
+    ++shared_stats_cache_gen_;
+    shared_stats_cache_min_commit_ts_ = std::max(
+        {shared_stats_cache_min_commit_ts_, shared_stats_cache_max_commit_ts_,
+         LastStatsCommitTimestamp()});
+    return;
+  }
+  for (const std::string& key : tables) {
+    if (auto it = shared_stats_cache_index_.find(key);
+        it != shared_stats_cache_index_.end()) {
+      shared_stats_cache_bytes_ -= it->second->bytes;
+      shared_stats_cache_lru_.erase(it->second);
+      shared_stats_cache_index_.erase(it);
+    }
+    auto& ver = shared_stats_table_versions_[key];
+    ++ver.version;
+    ver.commit_ts = std::max(ver.commit_ts, commit_ts);
+  }
+}
+
 StatusOr<TableStatistics> Database::GetStatistics(
     TransactionContext& ctx, std::string_view schema_name) {
   const bool catalog_dirty = ctx.txn_.IsCatalogDirty();
   const bool stats_dirty = ctx.txn_.IsStatsDirty();
   const uint64_t epoch = SchemaEpoch();
   const uint64_t catalog_commit_ts = LastCatalogCommitTimestamp();
-  const uint64_t stats_epoch = StatsPublishEpoch();
-  const uint64_t stats_commit_ts = LastStatsCommitTimestamp();
   const uint64_t snapshot = ctx.txn_.SnapshotTimestamp();
-  const bool cache_eligible = !catalog_dirty && !stats_dirty &&
-                              snapshot >= catalog_commit_ts &&
-                              snapshot >= stats_commit_ts;
+  const std::string lookup_key = AsciiToLower(schema_name);
+  bool cache_eligible =
+      !catalog_dirty && !stats_dirty && snapshot >= catalog_commit_ts;
+  uint64_t cache_gen = 0;
+  uint64_t tbl_ver = 0;
+  uint64_t tbl_commit_ts = 0;
   if (cache_eligible) {
-    const std::string cache_key = AsciiToLower(schema_name);
     std::scoped_lock cache_lock(shared_stats_cache_mu_);
-    if (shared_stats_cache_epoch_ == epoch &&
-        shared_stats_cache_commit_ts_ == catalog_commit_ts &&
-        shared_stats_cache_stats_epoch_ == stats_epoch &&
-        shared_stats_cache_stats_commit_ts_ == stats_commit_ts) {
-      if (auto it = shared_stats_cache_index_.find(cache_key);
-          it != shared_stats_cache_index_.end()) {
+    cache_gen = shared_stats_cache_gen_;
+    tbl_commit_ts = shared_stats_cache_min_commit_ts_;
+    if (const auto vit = shared_stats_table_versions_.find(lookup_key);
+        vit != shared_stats_table_versions_.end()) {
+      tbl_ver = vit->second.version;
+      tbl_commit_ts = std::max(tbl_commit_ts, vit->second.commit_ts);
+    }
+    if (snapshot < tbl_commit_ts) {
+      cache_eligible = false;
+    } else if (shared_stats_cache_epoch_ == epoch &&
+               shared_stats_cache_commit_ts_ == catalog_commit_ts) {
+      if (auto it = shared_stats_cache_index_.find(lookup_key);
+          it != shared_stats_cache_index_.end() &&
+          snapshot >= it->second->commit_ts) {
         shared_stats_cache_lru_.splice(shared_stats_cache_lru_.begin(),
                                        shared_stats_cache_lru_, it->second);
         return it->second->stats;
@@ -3362,49 +3403,65 @@ StatusOr<TableStatistics> Database::GetStatistics(
   ts.SetModificationCount(meta.modification_count);
 
   if (cache_eligible && SchemaEpoch() == epoch &&
-      LastCatalogCommitTimestamp() == catalog_commit_ts &&
-      StatsPublishEpoch() == stats_epoch &&
-      LastStatsCommitTimestamp() == stats_commit_ts) {
+      LastCatalogCommitTimestamp() == catalog_commit_ts) {
     const size_t entry_bytes = ts.EstimatedMemoryBytes();
-    if (entry_bytes <= kMaxSharedStatsCacheBytes) {
-      std::string cache_key = AsciiToLower(canonical);
+    std::string cache_key = AsciiToLower(canonical);
+    if (entry_bytes <= kMaxSharedStatsCacheBytes && cache_key == lookup_key) {
       std::scoped_lock cache_lock(shared_stats_cache_mu_);
+      uint64_t cur_ver = 0;
+      uint64_t cur_ts = shared_stats_cache_min_commit_ts_;
+      if (const auto vit = shared_stats_table_versions_.find(cache_key);
+          vit != shared_stats_table_versions_.end()) {
+        cur_ver = vit->second.version;
+        cur_ts = std::max(cur_ts, vit->second.commit_ts);
+      }
       if (SchemaEpoch() == epoch &&
           LastCatalogCommitTimestamp() == catalog_commit_ts &&
-          StatsPublishEpoch() == stats_epoch &&
-          LastStatsCommitTimestamp() == stats_commit_ts) {
+          shared_stats_cache_gen_ == cache_gen && cur_ver == tbl_ver &&
+          snapshot >= cur_ts) {
+        bool allow_insert = true;
         if (shared_stats_cache_epoch_ != epoch ||
-            shared_stats_cache_commit_ts_ != catalog_commit_ts ||
-            shared_stats_cache_stats_epoch_ != stats_epoch ||
-            shared_stats_cache_stats_commit_ts_ != stats_commit_ts) {
+            shared_stats_cache_commit_ts_ != catalog_commit_ts) {
+          const uint64_t latest_stats_ts = std::max(
+              {shared_stats_cache_min_commit_ts_,
+               shared_stats_cache_max_commit_ts_, LastStatsCommitTimestamp()});
           shared_stats_cache_lru_.clear();
           shared_stats_cache_index_.clear();
           shared_stats_cache_bytes_ = 0;
+          shared_stats_table_versions_.clear();
+          ++shared_stats_cache_gen_;
           shared_stats_cache_epoch_ = epoch;
           shared_stats_cache_commit_ts_ = catalog_commit_ts;
-          shared_stats_cache_stats_epoch_ = stats_epoch;
-          shared_stats_cache_stats_commit_ts_ = stats_commit_ts;
+          shared_stats_cache_min_commit_ts_ = latest_stats_ts;
+          cur_ts = std::max(cur_ts, latest_stats_ts);
+          allow_insert = snapshot >= latest_stats_ts;
         }
-        if (auto it = shared_stats_cache_index_.find(cache_key);
-            it != shared_stats_cache_index_.end()) {
-          shared_stats_cache_bytes_ -= it->second->bytes;
-          shared_stats_cache_lru_.erase(it->second);
-          shared_stats_cache_index_.erase(it);
+        if (allow_insert) {
+          if (auto it = shared_stats_cache_index_.find(cache_key);
+              it != shared_stats_cache_index_.end()) {
+            shared_stats_cache_bytes_ -= it->second->bytes;
+            shared_stats_cache_lru_.erase(it->second);
+            shared_stats_cache_index_.erase(it);
+          }
+          while (
+              !shared_stats_cache_lru_.empty() &&
+              (shared_stats_cache_lru_.size() >= kMaxSharedStatsCacheEntries ||
+               shared_stats_cache_bytes_ >
+                   kMaxSharedStatsCacheBytes - entry_bytes)) {
+            const auto& victim = shared_stats_cache_lru_.back();
+            shared_stats_cache_bytes_ -= victim.bytes;
+            shared_stats_cache_index_.erase(victim.key);
+            shared_stats_cache_lru_.pop_back();
+          }
+          shared_stats_cache_lru_.push_front(
+              SharedStatsCacheEntry{.key = cache_key,
+                                    .stats = ts,
+                                    .bytes = entry_bytes,
+                                    .commit_ts = cur_ts});
+          shared_stats_cache_index_.emplace(std::move(cache_key),
+                                            shared_stats_cache_lru_.begin());
+          shared_stats_cache_bytes_ += entry_bytes;
         }
-        while (!shared_stats_cache_lru_.empty() &&
-               (shared_stats_cache_lru_.size() >= kMaxSharedStatsCacheEntries ||
-                shared_stats_cache_bytes_ >
-                    kMaxSharedStatsCacheBytes - entry_bytes)) {
-          const auto& victim = shared_stats_cache_lru_.back();
-          shared_stats_cache_bytes_ -= victim.bytes;
-          shared_stats_cache_index_.erase(victim.key);
-          shared_stats_cache_lru_.pop_back();
-        }
-        shared_stats_cache_lru_.push_front(SharedStatsCacheEntry{
-            .key = cache_key, .stats = ts, .bytes = entry_bytes});
-        shared_stats_cache_index_.emplace(std::move(cache_key),
-                                          shared_stats_cache_lru_.begin());
-        shared_stats_cache_bytes_ += entry_bytes;
       }
     }
   }
@@ -3435,7 +3492,7 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
     // Statistics updates are not schema changes: mark the transaction stats-
     // dirty rather than calling MarkCatalogMutated so global SchemaEpoch stays
     // stable for unrelated tables while stats caches remain MVCC-isolated.
-    ctx.txn_.MarkStatsDirty();
+    ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
     ctx.txn_.NoteTableStatsReset(tbl.FirstPageId(), tbl.IncarnationState(),
                                  ts.LayoutGeneration(), ts.ModificationCount());
     ctx.EraseCachedRelation(canonical);
@@ -3454,7 +3511,7 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
         }));
   } else if (any_written) {
     ctx.txn_.MarkFailed();
-    ctx.txn_.MarkStatsDirty();
+    ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
     ctx.EraseCachedRelation(canonical);
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
@@ -3908,6 +3965,7 @@ void Database::FlushPendingStatsModificationCounts() {
   }
   bool any_written = false;
   bool ok = true;
+  std::vector<std::string> flushed_keys;
   {
     TransactionContext flush_ctx = BeginContext();
     {
@@ -3951,6 +4009,7 @@ void Database::FlushPendingStatsModificationCounts() {
             ok = false;
             break;
           }
+          flushed_keys.push_back(AsciiToLower(canonical));
           any_written = true;
         }
       }
@@ -3965,10 +4024,7 @@ void Database::FlushPendingStatsModificationCounts() {
       return;
     }
   }
-  std::scoped_lock cache_lock(shared_stats_cache_mu_);
-  shared_stats_cache_lru_.clear();
-  shared_stats_cache_index_.clear();
-  shared_stats_cache_bytes_ = 0;
+  InvalidateSharedStatsCache(0, flushed_keys);
 }
 
 size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {

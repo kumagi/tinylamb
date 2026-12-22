@@ -209,8 +209,11 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
     return stable_timestamp_.load(detail::kAcq);
   }
   using CatalogCommitCallback = std::function<void(uint64_t commit_ts)>;
+  // Empty `tables` indicates a full stats-cache invalidation.
+  using StatsCommitCallback = std::function<void(
+      uint64_t commit_ts, std::span<const std::string> tables)>;
   void SetCatalogCommitCallback(CatalogCommitCallback cb);
-  void SetStatsCommitCallback(CatalogCommitCallback cb);
+  void SetStatsCommitCallback(StatsCommitCallback cb);
   // Briefly quiesces in-flight PreCommit layout-meta WAL append/apply windows
   // (used by CheckpointManager before snapshotting PageManager layout meta).
   [[nodiscard]] std::unique_lock<std::shared_mutex>
@@ -493,7 +496,8 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void RemoveWaitForEdge(txn_id_t waiter);
   void RemoveWaitForEdgesOf(txn_id_t holder);
   void NotifyCatalogCommitted(uint64_t commit_ts) noexcept;
-  void NotifyStatsCommitted(uint64_t commit_ts) noexcept;
+  void NotifyStatsCommitted(uint64_t commit_ts,
+                            std::span<const std::string> tables) noexcept;
 
   alignas(64) std::atomic<bool> index_key_tracking_complete_{true};
   std::atomic<bool> synchronous_commit_{true};
@@ -615,7 +619,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::condition_variable deadlock_detector_cv_;
   mutable std::mutex catalog_commit_cb_mu_;
   std::shared_ptr<const CatalogCommitCallback> catalog_commit_cb_;
-  std::shared_ptr<const CatalogCommitCallback> stats_commit_cb_;
+  std::shared_ptr<const StatsCommitCallback> stats_commit_cb_;
 };
 
 }  // namespace tinylamb

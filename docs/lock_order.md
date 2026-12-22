@@ -22,9 +22,12 @@ waiting on an outer one.
     guard in `database/transaction_context.hpp`),
     `Database::shared_stats_cache_mu_` (in `database/database.hpp`, guarding the
     byte-bounded `shared_stats_cache_lru_` / `shared_stats_cache_index_` /
-    `shared_stats_cache_bytes_` LRU; strict leaf lock held only for in-memory
-    lookup/splice/insert/evict/clear, never across `statistics_` reads,
-    `stats_freshness_mu_`, or any catalog, page, index, or transaction lock),
+    `shared_stats_cache_bytes_` LRU and bounded `shared_stats_table_versions_`;
+    strict leaf lock held only for in-memory lookup/splice/insert/evict/clear,
+    never across `statistics_` reads, `stats_freshness_mu_`, or any catalog,
+    page, index, or transaction lock; may be acquired below
+    `TransactionManager::layout_commit_mu_` (2a) via `NotifyStatsCommitted` →
+    `InvalidateSharedStatsCache`),
     and `Database::stats_freshness_mu_` (with `stats_freshness_cv_`, in
     `database/database.hpp`, guarding `stats_freshness_` and
     `next_auto_analyze_token_`): leaf locks with respect to
@@ -70,8 +73,8 @@ waiting on an outer one.
    incarnations or record `mutation_delta`) and held across
    `RemoveWaitForEdgesOf` (7), `chain_mu_` (8), `Logger::AddLog` (5),
    `CommitVersions()` (3, 6, 6a, transaction table lock), layout-generation
-   bumps, and `PageManager::ApplyTableLayoutMeta` (`table_layout_meta_mu_`,
-   4b);
+   bumps, `PageManager::ApplyTableLayoutMeta` (`table_layout_meta_mu_`, 4b),
+   and `NotifyStatsCommitted` (`Database::shared_stats_cache_mu_`, 1c);
    released before `Abort()` and before `WaitForWalDurable()`.
    `CheckpointManager::WriteCheckpoint` also briefly acquires it exclusively
    via `AcquireLayoutCommitBarrier()` below `checkpoint_mu_` (8) to capture
@@ -79,7 +82,7 @@ waiting on an outer one.
    releasing it before `WaitForDurable` and `WriteFuzzyCheckpoint`. Never
    acquire `layout_commit_mu_` while holding any index gate, logger latch,
    version shard mutex, wait-for graph mutex, transaction table lock,
-   `chain_mu_`, or `table_layout_meta_mu_`.
+   `chain_mu_`, `table_layout_meta_mu_`, or `shared_stats_cache_mu_`.
 3. Index mutation gate(s) (`TransactionManager::AcquireIndexReadGuard` /
    `AcquireIndexWriteGuard`) → `PageManager` `trees_mu_` →
    `PageManager::lsm_append_mu_` (serializes SSTable append streams during

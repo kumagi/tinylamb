@@ -5952,4 +5952,118 @@ TEST(DatabaseLayoutEpochPersistenceTest,
   ASSERT_SUCCESS(old_ctx.Abort());
 }
 
+TEST_F(DatabaseExtraTest,
+       SharedStatsCacheInvalidatesOnlyUpdatedTableAndPreservesMvcc) {
+  {
+    TransactionContext setup = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ta,
+        db_->CreateTable(setup,
+                         Schema("cache_a", {Column("k", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tb,
+        db_->CreateTable(setup,
+                         Schema("cache_b", {Column("k", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 16; ++i) {
+      ASSERT_SUCCESS(ta.Insert(setup.txn_, Row({Value(i)})).GetStatus());
+      ASSERT_SUCCESS(tb.Insert(setup.txn_, Row({Value(i + 100)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(setup, "cache_a"));
+    ASSERT_SUCCESS(db_->RefreshStatistics(setup, "cache_b"));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  std::shared_ptr<const stats::HllSketch> a_hll_before;
+  std::shared_ptr<const stats::HllSketch> b_hll_before;
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sa,
+                          db_->GetStatistics(ro, "cache_a"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sb,
+                          db_->GetStatistics(ro, "cache_b"));
+    a_hll_before = sa.Column(0).HllPtr();
+    b_hll_before = sb.Column(0).HllPtr();
+    ASSERT_NE(a_hll_before, nullptr);
+    ASSERT_NE(b_hll_before, nullptr);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  TransactionContext old_ro = db_->BeginReadOnlyContext();
+  {
+    TransactionContext writer = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db_->GetTable(writer, "cache_a"));
+    for (int64_t i = 16; i < 32; ++i) {
+      ASSERT_SUCCESS(ta.Insert(writer.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(writer, "cache_a"));
+    // Uncommitted stats update is visible to writer without poisoning the
+    // shared cache seen by concurrent readers.
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sa_writer,
+                          db_->GetStatistics(writer, "cache_a"));
+    EXPECT_EQ(sa_writer.Rows(), 32U);
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sa_during,
+                          db_->GetStatistics(old_ro, "cache_a"));
+    EXPECT_EQ(sa_during.Rows(), 16U);
+    EXPECT_EQ(sa_during.Column(0).HllPtr().get(), a_hll_before.get());
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  // `statistics_` is an LsmIndex (read-committed, not snapshot-versioned), so
+  // an older snapshot must bypass the shared cache for `cache_a` (neither
+  // hitting nor populating it) while still hitting the untouched `cache_b`.
+  std::shared_ptr<const stats::HllSketch> a_hll_old;
+  {
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sa_old,
+                          db_->GetStatistics(old_ro, "cache_a"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sb_old,
+                          db_->GetStatistics(old_ro, "cache_b"));
+    a_hll_old = sa_old.Column(0).HllPtr();
+    EXPECT_EQ(sa_old.Rows(), 32U);
+    EXPECT_NE(a_hll_old.get(), a_hll_before.get());
+    EXPECT_EQ(sb_old.Column(0).HllPtr().get(), b_hll_before.get());
+  }
+  std::shared_ptr<const stats::HllSketch> a_hll_new;
+  {
+    TransactionContext fresh_ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sa_new,
+                          db_->GetStatistics(fresh_ro, "cache_a"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sb_new,
+                          db_->GetStatistics(fresh_ro, "cache_b"));
+    a_hll_new = sa_new.Column(0).HllPtr();
+    EXPECT_EQ(sa_new.Rows(), 32U);
+    EXPECT_NE(a_hll_new.get(), a_hll_before.get());
+    EXPECT_NE(a_hll_new.get(), a_hll_old.get());
+    EXPECT_EQ(sb_new.Column(0).HllPtr().get(), b_hll_before.get());
+    ASSERT_SUCCESS(fresh_ro.PreCommit());
+  }
+  {
+    TransactionContext fresh_ro2 = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sa_hit,
+                          db_->GetStatistics(fresh_ro2, "cache_a"));
+    EXPECT_EQ(sa_hit.Column(0).HllPtr().get(), a_hll_new.get());
+    ASSERT_SUCCESS(fresh_ro2.PreCommit());
+
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sa_old2,
+                          db_->GetStatistics(old_ro, "cache_a"));
+    EXPECT_NE(sa_old2.Column(0).HllPtr().get(), a_hll_new.get());
+    ASSERT_SUCCESS(old_ro.PreCommit());
+  }
+  // Meta-only flush (commit_ts=0) invalidates only `cache_a`, keeping `cache_b`
+  // cached, and does not drop the MVCC commit-ts watermark.
+  db_->RecordTableDmlCommitted("cache_a", 3);
+  ASSERT_SUCCESS(
+      db_->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  {
+    TransactionContext post_ckpt = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sa_post,
+                          db_->GetStatistics(post_ckpt, "cache_a"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sb_post,
+                          db_->GetStatistics(post_ckpt, "cache_b"));
+    EXPECT_EQ(sa_post.ModificationCount(), 3U);
+    EXPECT_NE(sa_post.Column(0).HllPtr().get(), a_hll_new.get());
+    EXPECT_EQ(sb_post.Column(0).HllPtr().get(), b_hll_before.get());
+    ASSERT_SUCCESS(post_ckpt.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

@@ -1017,6 +1017,8 @@ void Transaction::MoveStateFrom(Transaction&& o) noexcept {
   mutated_index_roots_ = std::move(o.mutated_index_roots_);
   mutated_incarnations_ = std::move(o.mutated_incarnations_);
   pending_table_layout_meta_ = std::move(o.pending_table_layout_meta_);
+  stats_dirty_tables_ = std::move(o.stats_dirty_tables_);
+  stats_dirty_all_ = std::exchange(o.stats_dirty_all_, false);
   layout_generation_checks_ = std::move(o.layout_generation_checks_);
   live_incarnation_checks_ = std::move(o.live_incarnation_checks_);
   staged_records_ = std::move(o.staged_records_);
@@ -1766,6 +1768,29 @@ bool Transaction::NeedsExclusiveLayoutCommit() const noexcept {
   return std::ranges::any_of(pending_table_layout_meta_, [](const auto& e) {
     return e.first_pid != 0 && (e.stats_reset || e.created || e.dropped);
   });
+}
+
+void Transaction::MarkStatsDirty(std::string_view canonical_lower) {
+  constexpr size_t kMaxTrackedStatsDirtyTables = 64;
+  stats_dirty_.store(true, kRel);
+  if (canonical_lower.empty()) {
+    stats_dirty_all_ = true;
+    stats_dirty_tables_.clear();
+    return;
+  }
+  if (stats_dirty_all_) {
+    return;
+  }
+  if (std::ranges::find(stats_dirty_tables_, canonical_lower) !=
+      stats_dirty_tables_.end()) {
+    return;
+  }
+  if (stats_dirty_tables_.size() >= kMaxTrackedStatsDirtyTables) {
+    stats_dirty_all_ = true;
+    stats_dirty_tables_.clear();
+    return;
+  }
+  stats_dirty_tables_.emplace_back(canonical_lower);
 }
 
 void Transaction::AdvanceOwnLayoutGenerationCheck(

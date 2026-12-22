@@ -336,9 +336,14 @@ class Transaction final {
   [[nodiscard]] bool IsCatalogDirty() const noexcept {
     return catalog_dirty_.load(detail::kAcq);
   }
-  void MarkStatsDirty() noexcept { stats_dirty_.store(true, detail::kRel); }
+  void MarkStatsDirty(std::string_view canonical_lower = {});
   [[nodiscard]] bool IsStatsDirty() const noexcept {
     return stats_dirty_.load(detail::kAcq);
+  }
+  // Empty span when IsStatsDirty() means all tables must be invalidated.
+  [[nodiscard]] std::span<const std::string> StatsDirtyTables() const noexcept {
+    return stats_dirty_all_ ? std::span<const std::string>{}
+                            : std::span<const std::string>(stats_dirty_tables_);
   }
   void DebugSetPhase(const char* phase) const noexcept {
     debug_phase_.store(phase, detail::kRlx);
@@ -647,6 +652,8 @@ class Transaction final {
   PendingTableLayoutMeta& GetOrAddPendingTableLayoutMeta(page_id_t first_pid);
   std::vector<std::weak_ptr<TableIncarnation>> mutated_incarnations_;
   std::vector<PendingTableLayoutMeta> pending_table_layout_meta_;
+  std::vector<std::string> stats_dirty_tables_;
+  bool stats_dirty_all_{false};
   std::vector<LayoutGenerationCheck> layout_generation_checks_;
   std::vector<std::shared_ptr<TableIncarnation>> live_incarnation_checks_;
   std::unordered_map<std::thread::id, std::unique_ptr<VersionCacheShard>>
