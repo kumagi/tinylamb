@@ -41,8 +41,11 @@ std::unique_ptr<SelectStatement> ParseSelect(const std::string& sql) {
   if (!ast.HasValue()) {
     return nullptr;
   }
-  std::unique_ptr<Statement> statement =
-      GoogleSqlAstVisitor::Visit(*ast.Value()).MoveValue();
+  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value());
+  if (!visited.HasValue()) {
+    return nullptr;
+  }
+  std::unique_ptr<Statement> statement = visited.MoveValue();
   if (statement == nullptr || statement->Type() != StatementType::kSelect) {
     return nullptr;
   }
@@ -558,6 +561,98 @@ TEST(JoinReductionTest, OuterJoinDemotionPreservesSqlResults) {
       }
     }
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  db->DeleteAll();
+}
+
+TEST(JoinReductionTest,
+     EliminateUnusedOuterJoinsPreservesAmbiguousColumnErrors) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL frontend unavailable";
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("jr_ambig_" + RandomString(12)));
+  SqlEngine engine(*db);
+  {
+    TransactionContext setup = db->BeginContext();
+    for (const char* ddl : {
+             "CREATE TABLE a (id INT64, k INT64)",
+             "CREATE TABLE b (id INT64, k INT64)",
+             "INSERT INTO a VALUES (1, 10)",
+             "INSERT INTO b VALUES (1, 20)",
+         }) {
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, r, engine.Execute(setup, ddl));
+      (void)r.Collect();
+      ASSERT_EQ(r.GetStatus(), Status::kSuccess) << ddl;
+    }
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  for (const char* sql : {
+           "SELECT DISTINCT k FROM a LEFT JOIN b ON a.id = b.id",
+           "SELECT DISTINCT a.id FROM a LEFT JOIN b ON a.id = b.id WHERE k = 1",
+           "SELECT DISTINCT a.id FROM a LEFT JOIN b ON a.id = b.id AND k = 1",
+           "SELECT MIN(k) FROM a LEFT JOIN b ON a.id = b.id",
+           "SELECT DISTINCT a.id AS x, a.k AS x FROM a LEFT JOIN b "
+           "ON a.id = b.id ORDER BY x",
+       }) {
+    SCOPED_TRACE(sql);
+    auto stmt = ParseSelect(sql);
+    if (stmt != nullptr) {
+      EXPECT_FALSE(
+          EliminateUnusedOuterJoinsForIdempotentResult(stmt.get(), ctx));
+      EXPECT_EQ(stmt->Sources().size(), 2U);
+    }
+    auto res = engine.Execute(ctx, sql);
+    if (res.HasValue()) {
+      (void)res.Value().Collect();
+      EXPECT_NE(res.Value().GetStatus(), Status::kSuccess);
+    }
+  }
+
+  // Duplicate SELECT-list alias must also block elimination when constructed
+  // directly (the AST visitor already rejects `ORDER BY x` above).
+  {
+    auto dup_alias = ParseSelect(
+        "SELECT DISTINCT a.id AS x, a.k AS x FROM a LEFT JOIN b "
+        "ON a.id = b.id");
+    ASSERT_NE(dup_alias, nullptr);
+    EXPECT_FALSE(
+        EliminateUnusedOuterJoinsForIdempotentResult(dup_alias.get(), ctx));
+    EXPECT_EQ(dup_alias->Sources().size(), 2U);
+  }
+
+  {
+    auto dup_stmt =
+        ParseSelect("SELECT DISTINCT a.id FROM a LEFT JOIN b ON a.id = b.id");
+    ASSERT_NE(dup_stmt, nullptr);
+    EXPECT_TRUE(
+        EliminateUnusedOuterJoinsForIdempotentResult(dup_stmt.get(), ctx));
+    EXPECT_EQ(dup_stmt->Sources().size(), 1U);
+  }
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  // Duplicate column name inside a single relation schema must also be treated
+  // as ambiguous (unique=true) rather than silently falling through.
+  {
+    TransactionContext w = db->BeginContext();
+    auto created =
+        db->CreateTable(w, Schema("dup_t", {Column("id", ValueType::kInt64),
+                                            Column("id", ValueType::kInt64)}));
+    ASSERT_TRUE(created.HasValue()) << created.GetStatus();
+    auto stmt = ParseSelect(
+        "SELECT DISTINCT a.k FROM a LEFT JOIN dup_t ON a.id = dup_t.id");
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_FALSE(EliminateUnusedOuterJoinsForIdempotentResult(stmt.get(), w));
+    EXPECT_EQ(stmt->Sources().size(), 2U);
+
+    auto unqual =
+        ParseSelect("SELECT DISTINCT id FROM a LEFT JOIN dup_t ON a.k = 1");
+    ASSERT_NE(unqual, nullptr);
+    EXPECT_FALSE(EliminateUnusedOuterJoinsForIdempotentResult(unqual.get(), w));
+    EXPECT_EQ(unqual->Sources().size(), 2U);
+    ASSERT_EQ(w.Abort(), Status::kSuccess);
   }
   db->DeleteAll();
 }

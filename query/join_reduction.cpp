@@ -294,7 +294,7 @@ optional<ColRef> ResolveCol(const CN& cn, RelSpan rels, bool unique = true) {
     if (off >= 0 && unique) {
       for (auto c = static_cast<slot_t>(off + 1); c < sc.ColumnCount(); ++c) {
         if (IdEq(sc.GetColumn(c).Name().name, cn.name)) {
-          off = -1;
+          return nullopt;
         }
       }
     }
@@ -1878,11 +1878,14 @@ bool EliminateUnusedOuterJoinsForIdempotentResult(Stmt* select, Txn& ctx) {
   vector<Rel> rels;
   if ((select == nullptr) || select->Sources().size() < 2 || IsSetOp(*select) ||
       select->Qualify() || select->ForUpdate() || select->HasDistinctOn() ||
+      !select->GroupingSets().empty() || !select->GroupingSetKeys().empty() ||
       !ResolveSources(*select, nullptr, ctx, &rels, {.no_rf = true})) {
     return false;
   }
   ExprMap aliases;
-  CollectAliases(*select, false, &aliases);
+  if (!CollectAliases(*select, true, &aliases)) {
+    return false;
+  }
   bool saw_agg = false;
   vector<bool> used(rels.size(), false);
   auto collect = [&](auto& self, const Expr& e) -> bool {
@@ -1899,7 +1902,7 @@ bool EliminateUnusedOuterJoinsForIdempotentResult(Stmt* select, Txn& ctx) {
           return ok && self(self, a.Child()) && self(self, a.WhereFilter());
         },
         [&](const CN& c) {
-          auto r = ResolveCol(c, rels, false);
+          auto r = ResolveCol(c, rels, true);
           if (r) {
             used[r->rel] = true;
           }
@@ -1919,7 +1922,7 @@ bool EliminateUnusedOuterJoinsForIdempotentResult(Stmt* select, Txn& ctx) {
     if (IsConst(e)) {
       return Val(e).type;
     }
-    auto r = IsCol(e) ? ResolveCol(Col(e), sc, false) : nullopt;
+    auto r = IsCol(e) ? ResolveCol(Col(e), sc, true) : nullopt;
     return r ? optional(sc[r->rel].GetCol(r->slot).Type()) : nullopt;
   };
   auto nothrow = [&](auto& self, const Expr& e, RelSpan sc) -> bool {
@@ -1973,11 +1976,11 @@ bool EliminateUnusedOuterJoinsForIdempotentResult(Stmt* select, Txn& ctx) {
       std::unordered_set<size_t> jr;
       // TouchedColumns() omits correlated refs inside subqueries (T4157).
       ref_later = ContainsQueryExpression(jc) ||
-                  !CollectExprRels(jc, rels, &jr, false) || jr.contains(idx);
+                  !CollectExprRels(jc, rels, &jr, true) || jr.contains(idx);
     }
     RelSpan prefix(rels.data(), idx + 1);  // <= idx remain kept (downward).
     if (!ref_later && nothrow(nothrow, cand.join_condition, prefix) &&
-        CollectExprRels(cand.join_condition, prefix, nullptr, false)) {
+        CollectExprRels(cand.join_condition, prefix, nullptr, true)) {
       keep[idx] = false;
       dropped = true;
     }
