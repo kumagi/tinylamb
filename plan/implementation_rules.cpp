@@ -411,19 +411,7 @@ Expr CombineOrNull(const Exprs& es) {
   return es.empty() ? nullptr : CombineConjuncts(es);
 }
 
-size_t EffectivePlannerDop(const RC& ctx, double rows, bool allow_parallel) {
-  if (!allow_parallel) {
-    return 1;
-  }
-  if (ctx.effective_dop > 0) {
-    return ctx.effective_dop;
-  }
-  const size_t work =
-      std::isfinite(rows) && rows > 0.0
-          ? std::max<size_t>(1, static_cast<size_t>((rows + 16383.0) / 16384.0))
-          : size_t{1};
-  return ParallelWorkerCount(work);
-}
+using c::EffectivePlannerDop;
 
 cost_model::PlanCost ComputeFullScanPlanCost(const Table& tbl, const TS& st,
                                              const FullScanPlan& base,
@@ -3532,8 +3520,11 @@ double SortCmpCost(double r) {
   return r * std::log2(std::max(2.0, r)) *
          cost_model::kDefaultWeights.sort_compare;
 }
-double SortSpillCost(double rows, const SortMemoryPolicy& m) {
-  return SortCmpCost(rows) + SpillCost(c::OperatorCostKind::kSort, rows, m);
+cost_model::PlanCost SortPlanCost(double rows, const Schema& sc, const RC& ctx,
+                                  const SortMemoryPolicy& m) {
+  return c::EstimateSortPlanCost(
+      rows, sc, ctx,
+      MakeMemBudget(m.memory_budget_bytes, m.estimated_row_bytes));
 }
 
 bool SatisfiesExprsCollation(const Plan& plan, const Exprs& exprs,
@@ -3575,21 +3566,18 @@ bool EnsureOrderedInput(Plan* plan, double rows, const Exprs& ord,
     keys.push_back({ord[i], true, std::nullopt,
                     colls != nullptr ? (*colls)[i] : Collation::kNone});
   }
+  const bool measured_zero = (*plan)->GetStats().IsMeasured() && rows == 0.0;
   const SortMemoryPolicy m = MakeSortMem((*plan)->GetSchema(), ctx);
-  const double wscale =
-      RowWidthScale(ctx, (*plan)->GetSchema(), kSortEstimatedRowBytes);
   *plan = MakeSortPlan(std::move(*plan), std::move(keys), rows, m);
-  const double raw_rows =
-      (unknown_rows_floor > 0.0 && (std::isnan(rows) || rows < 1.0))
-          ? unknown_rows_floor
-          : rows;
+  // Only apply unknown_rows_floor when stats are unmeasured/NaN so a measured
+  // empty (0-row) input is not charged for 1,000 rows.
+  const double raw_rows = (unknown_rows_floor > 0.0 && !measured_zero &&
+                           (std::isnan(rows) || rows < 1.0))
+                              ? unknown_rows_floor
+                              : rows;
   const double cost_rows =
       (std::isnan(raw_rows) || raw_rows < 0.0) ? 0.0 : raw_rows;
-  // Price the blocking sort buffer materialization plus width-scaled
-  // comparison work symmetrically with HashJoin's build/probe costs.
-  *cost += (cost_rows * cost_model::kDefaultWeights.seq_row_scan * wscale) +
-           (SortCmpCost(cost_rows) * wscale) +
-           SpillCost(c::OperatorCostKind::kSort, cost_rows, m);
+  *cost += SortPlanCost(cost_rows, (*plan)->GetSchema(), ctx, m).total;
   return false;
 }
 
@@ -5014,14 +5002,9 @@ Alts ImplementSort(const LE& le, const BPs& ch, const PP& req, const RC& ctx) {
     return One(prep->child, 0, prep->rows);
   }
   const SortMemoryPolicy m = MakeSortMem(prep->child->GetSchema(), ctx);
-  const bool buf =
-      SortStrategyForRows(prep->rows, m) == SortStrategy::kBuffered;
-  const size_t s_dop = EffectivePlannerDop(ctx, prep->rows, prep->rows >= 1024);
-  const double s_dfac =
-      s_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(s_dop, 0.75));
-  const double cost = std::max(
-      kSortStartupCost,
-      (buf ? SortCmpCost(prep->rows) : SortSpillCost(prep->rows, m)) * s_dfac);
+  const cost_model::PlanCost sc =
+      SortPlanCost(prep->rows, prep->child->GetSchema(), ctx, m);
+  const double cost = std::max(kSortStartupCost, sc.total);
   return One(MakeSortPlan(prep->child, prep->keys, prep->rows, m), cost,
              prep->rows);
 }
@@ -5042,7 +5025,7 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
                 cost_model::kDefaultWeights.sort_compare;
   if (le.with_ties) {
     const SortMemoryPolicy m = MakeSortMem(child->GetSchema(), ctx);
-    cost = SortSpillCost(in_rows, m);
+    cost = SortPlanCost(in_rows, child->GetSchema(), ctx, m).total;
   }
   return One(make_shared<TopNPlan>(std::move(child), std::move(keys),
                                    le.limit_count, le.limit_offset,
@@ -5821,17 +5804,11 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
            (has_qexprs && SatisfiesExprsCollation(p, qexprs, &ccolls) &&
             p->IsOrderedBy(qexprs, asc, a.req.sort_nulls_first)));
       if (can_merge && !child_ordered) {
-        const c::MemoryBudget smem =
-            c::EffectiveMemoryBudget(a.ctx, p->GetSchema(),
-                                     c::DefaultPlannerOperatorMemoryBudgetBytes(
-                                         a.ctx.concurrent_blocking_ops),
-                                     64);
-        p = MakeSortPlan(std::move(p), std::move(ckeys), ch.estimated_rows);
-        const double bsort =
-            std::max(kSortStartupCost,
-                     SortCmpCost(ch.estimated_rows) +
-                         c::EstimateMemorySpillCost(c::OperatorCostKind::kSort,
-                                                    ch.estimated_rows, smem));
+        const SortMemoryPolicy sm = MakeSortMem(p->GetSchema(), a.ctx);
+        const double bsort = std::max(
+            kSortStartupCost,
+            SortPlanCost(ch.estimated_rows, p->GetSchema(), a.ctx, sm).total);
+        p = MakeSortPlan(std::move(p), std::move(ckeys), ch.estimated_rows, sm);
         merge_sort_cost += bsort;
         merge_startup += ch.cost + bsort;
         any_child_sorted = true;
@@ -6071,7 +6048,7 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   if (!SatisfiesSortKeysCollation(in, keys, keys.size()) ||
       !in->IsOrderedBy(ord, Bools(ord.size(), true))) {
     const auto m = MakeSortMem(sc, a.ctx);
-    sort_cost = SortSpillCost(rows, m);
+    sort_cost = SortPlanCost(rows, sc, a.ctx, m).total;
     cost += sort_cost;
     in = MakeSortPlan(std::move(in), std::move(keys), rows, m);
     inserted_sort = true;

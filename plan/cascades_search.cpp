@@ -25,6 +25,7 @@
 #include "common/join_kind.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/statement_deadline.hpp"
@@ -3119,6 +3120,55 @@ size_t EffectiveEstimatedRowBytes(const RuleContext& context,
              : default_row_bytes;
 }
 
+size_t EffectivePlannerDop(const RuleContext& context, double rows,
+                           bool allow_parallel) {
+  if (!allow_parallel) {
+    return 1;
+  }
+  if (context.effective_dop > 0) {
+    return context.effective_dop;
+  }
+  const size_t work =
+      std::isfinite(rows) && rows > 0.0
+          ? (rows >= 1e15
+                 ? std::numeric_limits<size_t>::max()
+                 : std::max<size_t>(
+                       1, static_cast<size_t>((rows + 16383.0) / 16384.0)))
+          : size_t{1};
+  return ParallelWorkerCount(work);
+}
+
+cost_model::PlanCost EstimateSortPlanCost(double rows, const Schema& schema,
+                                          const RuleContext& context,
+                                          const MemoryBudget& budget) {
+  if (!std::isfinite(rows)) {
+    constexpr double kPen = 1e18;
+    return {.startup = kPen, .total = kPen, .spill_io = kPen};
+  }
+  if (rows <= 0.0) {
+    return {};
+  }
+  const double rb =
+      static_cast<double>(EffectiveEstimatedRowBytes(context, schema, 64));
+  const double wscale = std::sqrt(std::max(1.0, rb / 128.0));
+  const size_t dop = EffectivePlannerDop(context, rows, rows >= 1024.0);
+  const double dfac =
+      dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.75));
+  const double cpu = rows * std::log2(std::max(2.0, rows)) *
+                     cost_model::kDefaultWeights.sort_compare * wscale * dfac;
+  const double mem_bw =
+      rows * cost_model::kDefaultWeights.seq_row_scan * wscale * dfac;
+  // External spill I/O is disk-bound and intentionally NOT scaled by DOP.
+  const double spill_io =
+      EstimateMemorySpillCost(OperatorCostKind::kSort, rows, budget);
+  const double total = cpu + mem_bw + spill_io;
+  return cost_model::PlanCost{.startup = total,
+                              .total = total,
+                              .cpu = cpu,
+                              .mem_bw = mem_bw,
+                              .spill_io = spill_io};
+}
+
 size_t DefaultPlannerOperatorMemoryBudgetBytes(
     size_t concurrent_blocking_ops) noexcept {
   const size_t ops = std::max<size_t>(1, concurrent_blocking_ops);
@@ -4748,10 +4798,8 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                           ctx.concurrent_blocking_ops),
                       64);
                   const double sort_cost =
-                      (rows * std::log2(std::max(2.0, rows)) *
-                       cost_model::kDefaultWeights.sort_compare) +
-                      EstimateMemorySpillCost(OperatorCostKind::kSort, rows,
-                                              sb);
+                      EstimateSortPlanCost(rows, alt.plan->GetSchema(), ctx, sb)
+                          .total;
                   // An unordered plan must be consumed in full before a
                   // downstream sort can emit the first row.
                   score = cost + sort_cost;
@@ -4909,9 +4957,8 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
             rule_name = "incremental_sort_enforcer";
           } else {
             sort_cost =
-                (rows * std::log2(std::max(2.0, rows)) *
-                 cost_model::kDefaultWeights.sort_compare) +
-                EstimateMemorySpillCost(OperatorCostKind::kSort, rows, sb);
+                EstimateSortPlanCost(rows, base_bp.plan->GetSchema(), ctx, sb)
+                    .total;
             SortMemoryPolicy mp;
             mp.memory_budget_bytes =
                 EffectiveOperatorMemoryBudgetBytes(ctx, def_mem);

@@ -21,6 +21,7 @@
 #include "common/flat_hash_map.hpp"
 #include "common/memory_budget.hpp"
 #include "executor/detail/ce_feedback.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
@@ -972,6 +973,17 @@ struct MemoryBudget {
 
 [[nodiscard]] size_t DefaultPlannerOperatorMemoryBudgetBytes(
     size_t concurrent_blocking_ops = 1) noexcept;
+
+[[nodiscard]] size_t EffectivePlannerDop(const RuleContext& context,
+                                         double rows, bool allow_parallel);
+
+// Canonical full-sort cost shared by ImplementSort, EnsureOrderedInput,
+// ImplSetOp (MergeAppend), ImplSortDistinct, MakeTopNAlt (WITH TIES), and
+// SearchEngine sort enforcers. Scales CPU and memory-bandwidth work by DOP,
+// leaving spill_io unscaled by DOP.
+[[nodiscard]] cost_model::PlanCost EstimateSortPlanCost(
+    double rows, const Schema& schema, const RuleContext& context,
+    const MemoryBudget& budget);
 
 struct PlanAlternative {
   Plan plan;
