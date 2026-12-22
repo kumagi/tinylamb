@@ -18,6 +18,7 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/expression.hpp"
+#include "expression/rewrite.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
@@ -208,7 +209,7 @@ Status FilterRelation(TransactionContext& context, Relation* relation,
                       const std::vector<Expression>& predicates,
                       const Scope* outer, const CteMap& ctes);
 
-std::vector<Expression> SplitDisjuncts(const Expression& expression);
+using ::tinylamb::SplitDisjuncts;
 
 Expression CombineDisjuncts(const std::vector<Expression>& expressions);
 

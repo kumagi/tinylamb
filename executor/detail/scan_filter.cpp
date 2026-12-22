@@ -2057,30 +2057,6 @@ int MatchScanFilterWorker(const Row& row, const Schema& /*schema*/,
   return filter.residual.empty() ? 1 : eval_prog(programs.residual);
 }
 
-std::vector<Expression> SplitDisjuncts(const Expression& expression) {
-  std::vector<Expression> out;
-  if (!expression) {
-    return out;
-  }
-  std::vector<Expression> stack{expression};
-  while (!stack.empty()) {
-    Expression cur = std::move(stack.back());
-    stack.pop_back();
-    if (!cur) {
-      continue;
-    }
-    if (cur->Type() == TypeTag::kBinaryExp &&
-        cur->AsBinaryExpression().Op() == BinaryOperation::kOr) {
-      const auto& bin = cur->AsBinaryExpression();
-      stack.push_back(bin.Right());
-      stack.push_back(bin.Left());
-    } else {
-      out.push_back(std::move(cur));
-    }
-  }
-  return out;
-}
-
 Expression CombineDisjuncts(const std::vector<Expression>& expressions) {
   Expression result;
   for (const Expression& expr : expressions) {
