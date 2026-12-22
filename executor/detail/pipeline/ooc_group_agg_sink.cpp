@@ -7041,8 +7041,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   std::array<const uint8_t*, CompactState::kMaxCompactKeys> key_dict_codes{};
   std::array<const std::vector<std::string>*, CompactState::kMaxCompactKeys>
       key_dict_entries{};
+  // Populated lazily per dict-encoded VARCHAR key below to avoid a 32 KiB
+  // per-batch zero-initialization on non-dictionary GROUP BY batches.
   std::array<std::array<int64_t, 256>, CompactState::kMaxCompactKeys>
-      key_dict_packed{};
+      key_dict_packed;
   std::array<bool, CompactState::kMaxCompactKeys> key_dict_all_inline{};
   std::array<const ColumnVector*, CompactState::kMaxCompactKeys> key_cols{};
   std::array<bool, CompactState::kMaxCompactKeys> key_all_null{};
@@ -7112,6 +7114,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       key_dict_codes[k] = col.DictCodes();
       const auto& entries = col.DictEntries();
       key_dict_entries[k] = &entries;
+      key_dict_packed[k].fill(0);
       bool all_in = true;
       for (size_t c = 0; c < entries.size() && c < 256; ++c) {
         if (entries[c].size() > CompactState::kMaxArenaStrLen) return demote();
