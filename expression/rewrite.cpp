@@ -3935,6 +3935,14 @@ I64Range ProvenInt64Range(const E& a, const SB& sb, const Schema& schema,
   if (sb.is_boolean) {
     r = IntersectI64(r, {0, 1, false});
   }
+  if (g_active_trust_not_null && HasType(a, TT::kColumnValue)) {
+    if (const Column* col = FindUniqueCol(schema, AsCol(a).GetColumnName());
+        col != nullptr && col->Type() == VT::kInt64 && !col->IsUnsigned() &&
+        col->IntegerBits() > 0 && col->IntegerBits() < 64) {
+      const int64_t half = int64_t{1} << (col->IntegerBits() - 1);
+      r = IntersectI64(r, {-half, half - 1, false});
+    }
+  }
   if (HasType(a, TT::kFunctionCallExp)) {
     const auto& fn = AsFn(a);
     if (fn.Args().size() == 1 && fn.Args()[0]) {
@@ -3965,14 +3973,24 @@ I64Range ProvenInt64Range(const E& a, const SB& sb, const Schema& schema,
   return r;
 }
 
-E TryRewriteArithCmp(const E& cmp, const Schema& schema,
-                     std::span<const E> preceding, bool allow_null_collapse) {
+struct LinearI64Cmp {
+  E a;
+  SB sb;
+  I128 m{1};
+  I128 k{0};
+  BO op{BO::kEquals};
+  int64_t bv{0};
+  bool is_safe{false};
+};
+
+std::optional<LinearI64Cmp> MatchLinearI64Cmp(const E& cmp,
+                                              const Schema& schema) {
   const E* lhs = nullptr;
   const E* lit = nullptr;
   BO op = BO::kEquals;
   int64_t bv = 0;
   if (!MatchExprCmpConst(cmp, &lhs, &op, &lit) || !AsI64C(*lit, &bv)) {
-    return {};
+    return std::nullopt;
   }
   const E* a_ptr = nullptr;
   I128 m = 1;
@@ -4052,16 +4070,31 @@ E TryRewriteArithCmp(const E& cmp, const Schema& schema,
     }
   }
   if (a_ptr == nullptr || !*a_ptr || IsConst(*a_ptr) || !SafeDup(*a_ptr)) {
-    return {};
+    return std::nullopt;
   }
   if (!is_safe && m == 1 && k == 0) {
-    return {};
+    return std::nullopt;
   }
-  const E& a = *a_ptr;
-  const OSB sb = ResolveSBType(a, schema);
+  const OSB sb = ResolveSBType(*a_ptr, schema);
   if (!sb || sb->type != VT::kInt64 || sb->is_unsigned) {
+    return std::nullopt;
+  }
+  return LinearI64Cmp{*a_ptr, *sb, m, k, op, bv, is_safe};
+}
+
+E TryRewriteArithCmp(const E& cmp, const Schema& schema,
+                     std::span<const E> preceding, bool allow_null_collapse) {
+  const auto lc = MatchLinearI64Cmp(cmp, schema);
+  if (!lc) {
     return {};
   }
+  const E& a = lc->a;
+  const SB& sb = lc->sb;
+  const I128 m = lc->m;
+  const I128 k = lc->k;
+  const BO op = lc->op;
+  const int64_t bv = lc->bv;
+  const bool is_safe = lc->is_safe;
   I64Range dom;
   if (is_safe) {
     // SAFE_* yields NULL on overflow; collapsing that NULL to FALSE is only
@@ -4072,7 +4105,7 @@ E TryRewriteArithCmp(const E& cmp, const Schema& schema,
     dom = IntersectI64(SolveLinearI128(m, k, BO::kGreaterThanEquals, kI64Min),
                        SolveLinearI128(m, k, BO::kLessThanEquals, kI64Max));
   } else {
-    const I64Range pr = ProvenInt64Range(a, *sb, schema, preceding);
+    const I64Range pr = ProvenInt64Range(a, sb, schema, preceding);
     if (pr.empty) {
       return allow_null_collapse ? Lit(Value(false)) : E{};
     }
@@ -5608,6 +5641,148 @@ E R_SargSimplify(const E& expr) {
   return Same(expr, rebuilt) ? E{} : rebuilt;
 }
 
+SargSet I64RangeToSarg(I64Range r) {
+  const SargDomain dom{VT::kInt64, false, Collation::kNone};
+  if (r.empty) {
+    return SargSet::Empty(dom);
+  }
+  SargSet out = SargSet::All(dom);
+  if (r.lo > kI64Min) {
+    auto lo = SargSet::FromComparison(dom, BO::kGreaterThanEquals, Value(r.lo));
+    if (!lo) {
+      return SargSet::Empty(dom);
+    }
+    out = SargSet::Intersect(out, *lo);
+  }
+  if (r.hi < kI64Max) {
+    auto hi = SargSet::FromComparison(dom, BO::kLessThanEquals, Value(r.hi));
+    if (!hi) {
+      return SargSet::Empty(dom);
+    }
+    out = SargSet::Intersect(out, *hi);
+  }
+  return out;
+}
+
+bool PrecedingImpliesSarg(std::span<const E> preceding, const E& target,
+                          SargDomain dom, const SargSet& env,
+                          const Schema& schema) {
+  SargSet known = SargSet::All(dom);
+  bool any = false;
+  for (const E& c : preceding) {
+    if (auto s = TryParseSingleTargetSarg(c, target, dom, schema)) {
+      known = SargSet::Intersect(known, *s);
+      any = true;
+      if (known.Intervals().size() > kMaxSargAtomPoints) {
+        return false;
+      }
+    }
+  }
+  return any && SargSet::Intersect(known, env.Complement()).IsEmpty();
+}
+
+// Root-only predicate envelope for unbounded signed INT64 unit-slope linear
+// comparisons (`a + k <op> b`, `k - a <op> b`, `-a <op> b`) that may overflow:
+// prepends a compact SARG covering `solution ∪ overflow_region` ahead of the
+// original comparison so indexes can seek without masking overflow errors.
+E R_ArithOverflowEnvelope(const E& expr) {
+  const Schema* schema = NEmpS();
+  if (schema == nullptr) {
+    return {};
+  }
+  constexpr size_t kMaxEnvelopePoints = 16;
+  const SargDomain i64_dom{VT::kInt64, false, Collation::kNone};
+  const VE conjs = SplitConjuncts(expr);
+  VE result;
+  result.reserve(conjs.size());
+  bool changed = false;
+  for (size_t i = 0; i < conjs.size(); ++i) {
+    const E& c = conjs[i];
+    {
+      const auto lc = MatchLinearI64Cmp(c, *schema);
+      if (lc && !lc->is_safe && lc->op != BO::kNotEquals &&
+          (lc->m == 1 || lc->m == -1)) {
+        const std::span<const E> prec(result.data(), result.size());
+        const I64Range pr = ProvenInt64Range(lc->a, lc->sb, *schema, prec);
+        if (!pr.empty) {
+          const I128 f_lo = lc->m * static_cast<I128>(pr.lo) + lc->k;
+          const I128 f_hi = lc->m * static_cast<I128>(pr.hi) + lc->k;
+          if (f_lo < kI64Min || f_lo > kI64Max || f_hi < kI64Min ||
+              f_hi > kI64Max) {
+            const I64Range safe_dom = IntersectI64(
+                SolveLinearI128(lc->m, lc->k, BO::kGreaterThanEquals, kI64Min),
+                SolveLinearI128(lc->m, lc->k, BO::kLessThanEquals, kI64Max));
+            if (!safe_dom.empty) {
+              const I64Range sol =
+                  IntersectI64(IntersectI64(pr, safe_dom),
+                               SolveLinearI128(lc->m, lc->k, lc->op, lc->bv));
+              const I64Range ov_lo =
+                  safe_dom.lo > pr.lo
+                      ? I64Range{pr.lo, std::min(pr.hi, safe_dom.lo - 1), false}
+                      : I64Range{0, 0, true};
+              const I64Range ov_hi =
+                  safe_dom.hi < pr.hi
+                      ? I64Range{std::max(pr.lo, safe_dom.hi + 1), pr.hi, false}
+                      : I64Range{0, 0, true};
+              const SargSet env = SargSet::Union(
+                  SargSet::Union(I64RangeToSarg(ov_lo), I64RangeToSarg(sol)),
+                  I64RangeToSarg(ov_hi));
+              const SargSet pr_set = I64RangeToSarg(pr);
+              if (!env.IsEmpty() &&
+                  !SargSet::Intersect(pr_set, env.Complement()).IsEmpty() &&
+                  !PrecedingImpliesSarg(prec, lc->a, i64_dom, env, *schema)) {
+                E env_pred;
+                auto emit_env_iv = [&](const SargInterval& iv) -> E {
+                  const int64_t lo =
+                      !iv.lo ? kI64Min
+                             : (iv.lo->inclusive
+                                    ? iv.lo->value.value.int_value
+                                    : iv.lo->value.value.int_value + 1);
+                  const int64_t hi =
+                      !iv.hi ? kI64Max
+                             : (iv.hi->inclusive
+                                    ? iv.hi->value.value.int_value
+                                    : iv.hi->value.value.int_value - 1);
+                  return EmitI64RangePred(lc->a, {lo, hi, false}, true);
+                };
+                if (const auto pts = env.TryExtractPoints(kMaxEnvelopePoints);
+                    pts && !pts->empty() &&
+                    (lc->op == BO::kEquals || env.Intervals().size() == 1)) {
+                  if (pts->size() == 1) {
+                    env_pred = Bin(lc->a, BO::kEquals, Lit(pts->front()));
+                  } else {
+                    VE items;
+                    items.reserve(pts->size());
+                    for (const Value& v : *pts) {
+                      items.push_back(Lit(v));
+                    }
+                    env_pred = InExp(lc->a, std::move(items));
+                  }
+                } else if (env.Intervals().size() == 1) {
+                  env_pred = emit_env_iv(env.Intervals().front());
+                } else if (lc->op == BO::kEquals &&
+                           env.Intervals().size() == 2) {
+                  E l_iv = emit_env_iv(env.Intervals()[0]);
+                  E r_iv = emit_env_iv(env.Intervals()[1]);
+                  if (l_iv && r_iv) {
+                    env_pred = Bin(std::move(l_iv), BO::kOr, std::move(r_iv));
+                  }
+                }
+                if (env_pred) {
+                  result.push_back(std::move(env_pred));
+                  changed = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    result.push_back(c);
+  }
+  return changed ? CombineConjuncts(result) : E{};
+}
+
 }  // namespace
 
 const ExpressionRuleSet& ExpressionRuleSet::Default() {
@@ -5780,6 +5955,10 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
        bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
              BO::kGreaterThan, BO::kGreaterThanEquals, BO::kAnd}),
        R_ArithInverseSargable, false, true);
+    a1("arith_overflow_envelope",
+       bops({BO::kEquals, BO::kLessThan, BO::kLessThanEquals, BO::kGreaterThan,
+             BO::kGreaterThanEquals, BO::kAnd}),
+       R_ArithOverflowEnvelope, true, true);
     a1("cast_inverse_sargable",
        bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
              BO::kGreaterThan, BO::kGreaterThanEquals}),
