@@ -216,6 +216,17 @@ class OptimizerProbesTest(unittest.TestCase):
     self.assertIn("step_budget_exhausted", joined)
     self.assertIn("d14 (1/100) not joined first", joined)
     self.assertIn("S2_join_100way: missing Search:", joined)
+
+    none_scale = [
+        {**ok_scale[0], "deepest_join_keys": None},
+        {**ok_scale[1], "search_complexity": None},
+    ]
+    f_none, _ = op.evaluate_probes(
+        [], gate="G1", scale_results=none_scale, require_scale_joins=True
+    )
+    none_joined = "\n".join(f_none)
+    self.assertIn("deepest_join_keys=None", none_joined)
+    self.assertIn("search complexity=None", none_joined)
     self.assertIn("S2_join_100way: join_enumeration did not fire", joined)
     self.assertIn("BatchNestedLoopJoin", joined)
     self.assertIn("missing Planning Time", joined)

@@ -762,7 +762,7 @@ def evaluate_probes(
         failures.append(f"{sname}: fell back to BatchNestedLoopJoin at {gate}")
       if sname == "S1_star_15way":
         djk = r.get("deepest_join_keys")
-        if djk is not None and "d14.id" not in djk:
+        if djk is None or "d14.id" not in djk:
           failures.append(
               f"{sname}: selective dim d14 (1/100) not joined first "
               f"(deepest_join_keys={djk!r}) at {gate}"
@@ -771,7 +771,7 @@ def evaluate_probes(
         if r.get("plan_ms") is None:
           failures.append(f"{sname}: missing Planning Time telemetry at {gate}")
         sc = r.get("search_complexity")
-        if sc is not None and sc < 100:
+        if sc is None or sc < 100:
           failures.append(
               f"{sname}: search complexity={sc} < 100 (expected 100-table join) at {gate}"
           )
