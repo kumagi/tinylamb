@@ -3881,4 +3881,59 @@ TEST(CascadesTest, CloneAggregatePreservesPartialMode) {
   }
 }
 
+TEST(CascadesTest, SemiJoinInnerJoinReorderDoesNotPingPongOrTruncate) {
+  Memo memo;
+  const std::vector<std::string> rels{"f1", "f2", "f3", "d1", "d2", "d3", "s"};
+  std::unordered_map<std::string, Schema> schemas;
+  for (const std::string& r : rels) {
+    schemas.emplace(r, Schema(r, {Column("k", ValueType::kInt64),
+                                  Column("k2", ValueType::kInt64),
+                                  Column("v", ValueType::kInt64)}));
+  }
+  memo.SetTableSchemas(std::move(schemas));
+  const auto eq = [](const char* r1, const char* c1, const char* r2,
+                     const char* c2) {
+    return ConjunctInfo{
+        .conjunct = BinaryExpressionExp(ColumnValueExp(ColumnName(r1, c1)),
+                                        BinaryOperation::kEquals,
+                                        ColumnValueExp(ColumnName(r2, c2))),
+        .relations = {r1, r2}};
+  };
+  const GroupId join_root =
+      memo.Build(rels, {eq("f1", "k", "f2", "k"), eq("f2", "k2", "f3", "k"),
+                        eq("f1", "k2", "d1", "k"), eq("f2", "k", "d2", "k"),
+                        eq("f3", "k2", "d3", "k"), eq("f1", "k", "s", "k")});
+  const GroupId agg = memo.EnsureDerivedGroup(rels, "idem_agg");
+  ASSERT_TRUE(memo.AddExpression(
+      agg,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {join_root},
+          .target_list = {
+              NamedExpression("sv", ColumnValueExp(ColumnName("s", "v"))),
+              NamedExpression("m1", AggregateExpressionExp(
+                                        AggregationType::kMax,
+                                        ColumnValueExp(ColumnName("f1", "v")))),
+              NamedExpression("m2", AggregateExpressionExp(
+                                        AggregationType::kMax,
+                                        ColumnValueExp(ColumnName("f2", "v")))),
+              NamedExpression("m3",
+                              AggregateExpressionExp(
+                                  AggregationType::kMax,
+                                  ColumnValueExp(ColumnName("f3", "v"))))},
+          .grouping_sets = {ColumnValueExp(ColumnName("s", "v"))}}));
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(agg);
+
+  const Memo& out = search.GetMemo();
+  EXPECT_FALSE(search.BudgetExhausted());
+  EXPECT_FALSE(search.ExploreLimitReached());
+  EXPECT_EQ(out.PatternMatchTruncations(), 0U);
+  for (GroupId gid = 0; gid < out.GroupCount(); ++gid) {
+    EXPECT_FALSE(out.Get(gid).tag.starts_with("semi_inner_join:"))
+        << out.Get(gid).tag;
+  }
+}
+
 }  // namespace tinylamb::cascades

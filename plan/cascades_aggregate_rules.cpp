@@ -122,7 +122,10 @@ OptExpr TransformExpr(const Expr& e, const auto& map_col,
 void JoinToSemiIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   if (expr.target_list.empty() || in_id == g ||
+      Tagged(m, g, "eager_pre_agg:") ||
       Tagged(m, in_id, "idempotent_agg_semi:") ||
+      Tagged(m, in_id, "eager_agg_join:") ||
+      Tagged(m, in_id, "eager_agg_left_join:") ||
       rg::any_of(m.Get(in_id).expressions,
                  [](const LE& c) { return c.operation == Op::kSemiJoin; }) ||
       rg::any_of(expr.target_list, [](const NE& t) { return !t.expression; })) {
@@ -170,7 +173,8 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   if (expr.target_list.empty() || HasPred(expr) || oexprs.empty() ||
       in_id == g || Tagged(m, g, "eager_pre_agg:") ||
       Tagged(m, in_id, "eager_agg_join:") ||
-      Tagged(m, in_id, "eager_agg_left_join:")) {
+      Tagged(m, in_id, "eager_agg_left_join:") ||
+      Tagged(m, in_id, "idempotent_agg_semi:")) {
     return;
   }
   std::vector<Col> okeys;

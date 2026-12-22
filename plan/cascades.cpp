@@ -3930,6 +3930,11 @@ void RuleSemiJoinInnerJoinReorder(const Bindings& /*b*/, Memo& m, GroupId g,
       return;
     }
     const GroupId in_id = e.children[0], t_id = e.children[1];
+    // Do not pull back up a semi-join that was pushed down by this rule; that
+    // ping-pongs semi_inner_semi: <-> semi_inner_join: into fresh groups.
+    if (Tagged(m, in_id, "semi_inner_semi:")) {
+      return;
+    }
     std::vector<LE> semi_cands;
     for (const LE& semi : m.Get(in_id).expressions) {
       if (semi.operation == LO::kSemiJoin && semi.children.size() == 2 &&
@@ -3946,15 +3951,26 @@ void RuleSemiJoinInnerJoinReorder(const Bindings& /*b*/, Memo& m, GroupId g,
           !TouchesOnlyTwo(*e.predicate, rr, tr)) {
         continue;
       }
-      const GroupId rt =
-          bld.DeriveBin(UnionRels(rr, tr), "semi_inner_join:", LO::kJoin, r,
-                        t_id, e.predicate, {r, t_id});
+      const StrVec rt_rels = UnionRels(rr, tr);
+      GroupId rt = kInvalidGroup;
+      if (m.Get(r).tag.empty() && m.Get(t_id).tag.empty() &&
+          !m.Get(r).branch_local && !m.Get(t_id).branch_local &&
+          !m.Get(g).branch_local && HasCanonicalStoredJoinPred(m, r, t_id, e)) {
+        rt = m.FindGroup(rt_rels);
+      }
+      if (rt == kInvalidGroup) {
+        rt = bld.DeriveBin(rt_rels, "semi_inner_join:", LO::kJoin, r, t_id,
+                           e.predicate, {r, t_id});
+      } else if (OneOf(rt, g, r, t_id)) {
+        continue;
+      }
       bld.Emit(MakeBin(LO::kSemiJoin, rt, s, semi.predicate, e.target_list,
                        e.output_schema));
     }
     return;
   }
   if (e.operation != LO::kSemiJoin || !e.predicate || !*e.predicate ||
+      Tagged(m, e.children[0], "semi_inner_join:") ||
       !SafePlannerExpression(m, *e.predicate)) {
     return;
   }

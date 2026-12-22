@@ -3305,14 +3305,25 @@ void SearchEngine::ExploreGroup(GroupId g,
     }
   }
   const auto apply = [&](size_t ei, const LE& e, bool is_dirty_pass) -> bool {
-    const bool claimed =
-        e.operation == LO::kJoin && memo_.JoinEnumerationClaimed(g);
+    const bool is_join = e.operation == LO::kJoin;
     for (size_t ri : rules_->IndicesFor(e.operation)) {
       const Rule& rule = all[ri];
-      if (claimed && OneOf(std::string_view(rule.Name()), "join_enumeration",
-                           "join_commutativity", "join_associativity_left",
-                           "join_associativity_right")) {
-        continue;
+      const std::string_view rname = rule.Name();
+      if (is_join) {
+        if (memo_.JoinEnumerationClaimed(g) &&
+            OneOf(rname, "join_enumeration", "join_commutativity",
+                  "join_associativity_left", "join_associativity_right")) {
+          continue;
+        }
+        // EnumerateJoinGroup and AddJoinAssociativity reject
+        // tagged/branch-local groups immediately; skip before Rule::Apply
+        // consumes a step or runs nested Pattern::MatchAll (which can
+        // spuriously set pattern_match_truncated).
+        if (OneOf(rname, "join_enumeration", "join_associativity_left",
+                  "join_associativity_right") &&
+            (!memo_.Get(g).tag.empty() || memo_.Get(g).branch_local)) {
+          continue;
+        }
       }
       if (!is_dirty_pass && memo_.IsRuleApplied(g, ei, ri)) {
         continue;
