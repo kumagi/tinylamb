@@ -3063,6 +3063,50 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
     EXPECT_EQ(tecs[0].columns.size(), 4U);
   }
 
+  // 5b. push_typed_ec must not leave unrelated classes moved-from when a
+  // transitively overlapping class has a mismatched type.
+  {
+    Memo m;
+    const Schema sa(
+        "a",
+        {Column("u1", ValueType::kInt64), Column("u2", ValueType::kInt64),
+         Column("c0", ValueType::kInt64), Column("c1", ValueType::kInt64),
+         Column("c2", ValueType::kInt64), Column("c3", ValueType::kDouble)});
+    m.SetTableSchemas({{"a", sa}});
+    const GroupId ga = m.Build({"a"});
+    const GroupId sel = m.EnsureDerivedGroup({"a"}, "ec_uam");
+    const Expression p1 = CombineConjuncts(
+        {BinaryExpressionExp(ColumnValueExp("a.u1"), BinaryOperation::kEquals,
+                             ColumnValueExp("a.u2")),
+         BinaryExpressionExp(ColumnValueExp("a.c1"), BinaryOperation::kEquals,
+                             ColumnValueExp("a.c2"))});
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             sel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {ga},
+                                    .predicate = p1})
+            .HasValue());
+    ASSERT_EQ(m.Get(sel).logical_properties.typed_equivalence_classes.size(),
+              2U);
+    m.Get(sel).logical_properties.typed_equivalence_classes.push_back(
+        TypedEquivalenceClass{.columns = {"a.c2", "a.c3"},
+                              .type = ValueType::kDouble});
+    const Expression p2 =
+        BinaryExpressionExp(ColumnValueExp("a.c0"), BinaryOperation::kEquals,
+                            ColumnValueExp("a.c1"));
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             sel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {ga},
+                                    .predicate = p2})
+            .HasValue());
+    const auto& tecs = m.Get(sel).logical_properties.typed_equivalence_classes;
+    ASSERT_EQ(tecs.size(), 3U);
+    EXPECT_EQ(tecs[0].columns, (std::vector<std::string>{"a.u1", "a.u2"}));
+    EXPECT_EQ(tecs[1].columns, (std::vector<std::string>{"a.c1", "a.c2"}));
+    EXPECT_EQ(tecs[2].columns, (std::vector<std::string>{"a.c2", "a.c3"}));
+  }
+
   // 7 & 8. MergeGroups merges dg.filter into kg.filter and triggers congruence
   // closure when moving dg's expression collides with a 3rd group g3.
   {

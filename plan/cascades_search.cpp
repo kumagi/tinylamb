@@ -1691,33 +1691,52 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       props.typed_equivalence_classes.push_back(std::move(added));
       return;
     }
-    // Merge all compatible overlapping classes in one pass to preserve
-    // transitivity.
-    std::vector<TypedEquivalenceClass> kept;
-    kept.reserve(props.typed_equivalence_classes.size() - overlap_count + 1);
+    // Compute the full transitive overlap set and validate compatibility
+    // BEFORE moving any entry out of `props.typed_equivalence_classes`, so a
+    // mismatched overlap can never leave unrelated classes moved-from.
+    const size_t n = props.typed_equivalence_classes.size();
+    std::vector<uint8_t> to_merge(n, 0);
     TypedEquivalenceClass merged = incoming;
-    for (auto& ex : props.typed_equivalence_classes) {
-      const bool overlaps = rg::any_of(
-          merged.columns,
-          [&](const std::string& col) { return Has(ex.columns, col); });
-      if (!overlaps) {
-        kept.push_back(std::move(ex));
-        continue;
-      }
-      if (ex.type != merged.type || ex.is_unsigned != merged.is_unsigned ||
-          ex.collation != merged.collation ||
-          ex.numeric_scale != merged.numeric_scale) {
-        return;
-      }
-      for (const std::string& c : ex.columns) {
-        if (!Has(merged.columns, c)) {
-          merged.columns.push_back(c);
+    size_t merged_count = 0;
+    bool grew = true;
+    while (grew) {
+      grew = false;
+      for (size_t i = 0; i < n; ++i) {
+        if (to_merge[i] != 0) {
+          continue;
+        }
+        const auto& ex = props.typed_equivalence_classes[i];
+        const bool overlaps = rg::any_of(
+            merged.columns,
+            [&](const std::string& col) { return Has(ex.columns, col); });
+        if (!overlaps) {
+          continue;
+        }
+        if (ex.type != merged.type || ex.is_unsigned != merged.is_unsigned ||
+            ex.collation != merged.collation ||
+            ex.numeric_scale != merged.numeric_scale) {
+          return;
+        }
+        to_merge[i] = 1;
+        ++merged_count;
+        for (const std::string& c : ex.columns) {
+          if (!Has(merged.columns, c)) {
+            merged.columns.push_back(c);
+            grew = true;
+          }
+        }
+        for (plan_ir::ColumnId id : ex.column_ids) {
+          if (!Has(merged.column_ids, id)) {
+            merged.column_ids.push_back(id);
+          }
         }
       }
-      for (plan_ir::ColumnId id : ex.column_ids) {
-        if (!Has(merged.column_ids, id)) {
-          merged.column_ids.push_back(id);
-        }
+    }
+    std::vector<TypedEquivalenceClass> kept;
+    kept.reserve(n - merged_count + 1);
+    for (size_t i = 0; i < n; ++i) {
+      if (to_merge[i] == 0) {
+        kept.push_back(std::move(props.typed_equivalence_classes[i]));
       }
     }
     rg::sort(merged.columns);
