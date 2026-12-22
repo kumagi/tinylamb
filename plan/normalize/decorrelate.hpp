@@ -25,11 +25,13 @@ struct DecorrelateOptions {
   // simple correlated equi-aggregations when |D| << |inner|.
   bool enable_cost_based_magic_sets{true};
   // Estimated outer domain cardinality / inner cardinality / inner compute cost
-  // hints (optional; 0 disables cost-based injection unless demand_guard or
+  // hints (optional; 0 auto-estimates from Memo::TryRelationRows when
+  // available, or disables cost-based injection unless demand_guard or
   // HAVING-empty-group requires D).
   double domain_rows_hint{0.0};
   double inner_rows_hint{0.0};
   double inner_cost_hint{0.0};
+  double inner_ndv_hint{0.0};
   bool inner_volatile{false};
 };
 
@@ -37,19 +39,22 @@ struct DecorrelateOptions {
 // `D -> inner` beats evaluating the inner aggregation/scan directly.
 [[nodiscard]] bool ShouldUseMagicSetDomain(double domain_rows,
                                            double inner_rows, double inner_cost,
-                                           bool inner_volatile = false);
+                                           bool inner_volatile = false,
+                                           double inner_ndv = 0.0);
 
-// Decorrelates a single `kApply` node using Neumann-Kemper pushdown rules
-// (uncorrelated apply, Selection, Projection, global/grouped Aggregation with
-// COUNT-bug COALESCE(cnt, 0), HAVING empty-group Magic Set D, correlated
-// Limit/TopN via ROW_NUMBER + ranking_limit, and demand-guarded D for
-// CASE/OR error suppression). Returns true if `node` was rewritten.
+// Decorrelates a single `kApply` node using Neumann (2015/2024/2025)
+// D-Join unnesting (uncorrelated apply, D-free fast paths for Selection /
+// Projection / Aggregation with full empty-group wrapping / Limit+TopN with
+// WITH TIES and LIMIT 0, plus general recursive PushDependentJoin across
+// Join, OuterJoin, Semi/Anti, Aggregation, Distinct, Window, Sort, Limit/TopN,
+// SetOp, Unnest, and nested kApply with demand_guard and 3VL mark_null_aware).
+// Returns true if `node` was rewritten.
 [[nodiscard]] bool DecorrelateApplyNode(
     std::unique_ptr<LogicalNode>& node,
     const cascades::Memo* context_memo = nullptr,
     const DecorrelateOptions& options = {});
 
-// Recursively decorrelates all `kApply` nodes inside `root`.
+// Top-down 1-pass decorrelation of all `kApply` nodes inside `root`.
 // Returns the number of rewrites applied.
 [[nodiscard]] size_t DecorrelateTree(
     std::unique_ptr<LogicalNode>& root,
