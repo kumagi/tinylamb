@@ -3,6 +3,7 @@
 #define TINYLAMB_PLAN_APPLY_PLAN_HPP
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -48,6 +49,10 @@ class ApplyPlan final : public PlanBase {
     return child_ ? child_->AccessRowCount() : 1;
   }
   [[nodiscard]] size_t EmitRowCount() const override { return stats_.Rows(); }
+  [[nodiscard]] static size_t EstimateOutputRows(
+      size_t outer_rows, JoinKind kind, std::optional<size_t> inner_rows,
+      bool inner_measured, const SelectStatement* inner_query,
+      bool has_predicate);
   [[nodiscard]] static constexpr size_t RowsPerOuterRowEstimate(JoinKind kind) {
     return (kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
             kind == JoinKind::kNullAwareAnti || kind == JoinKind::kMark ||

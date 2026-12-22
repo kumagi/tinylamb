@@ -57,14 +57,10 @@ class RecursiveCtePlan final : public PlanBase {
   [[nodiscard]] size_t AccessRowCount() const override {
     return child_ ? child_->AccessRowCount() : 1;
   }
-  [[nodiscard]] size_t EmitRowCount() const override {
-    constexpr size_t kRecursionEstimate = 10;
-    constexpr size_t kMaxRows = std::numeric_limits<size_t>::max();
-    const size_t anchor_rows = child_ ? child_->EmitRowCount() : 1;
-    return anchor_rows > kMaxRows / kRecursionEstimate
-               ? kMaxRows
-               : anchor_rows * kRecursionEstimate;
-  }
+  [[nodiscard]] size_t EmitRowCount() const override { return stats_.Rows(); }
+  [[nodiscard]] static size_t EstimateOutputRows(
+      size_t anchor_rows, std::optional<size_t> measured_recursive_rows,
+      const std::optional<RecursiveDepthSpec>& depth_spec);
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] const Plan& RecursiveChild() const { return recursive_child_; }
   [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {

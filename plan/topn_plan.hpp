@@ -3,6 +3,7 @@
 #define TINYLAMB_PLAN_TOPN_PLAN_HPP
 
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -23,15 +24,7 @@ struct TopNKey {
 class TopNPlan final : public PlanBase {
  public:
   TopNPlan(Plan child, std::vector<TopNKey> keys, std::optional<size_t> limit,
-           size_t offset, bool with_ties = false, size_t prior_offset = 0)
-      : child_(std::move(child)),
-        keys_(std::move(keys)),
-        limit_(limit),
-        offset_(offset),
-        with_ties_(with_ties),
-        prior_offset_(prior_offset),
-        stats_(child_ ? child_->GetStats().ScaleToRows(EmitRowCount())
-                      : TableStatistics(Schema("", {}))) {}
+           size_t offset, bool with_ties = false, size_t prior_offset = 0);
   // On TopNPlan, size_t{0} represents explicit LIMIT 0 (not unlimited).
   TopNPlan(Plan child, std::vector<TopNKey> keys, size_t limit, size_t offset,
            bool with_ties = false, size_t prior_offset = 0)
@@ -59,6 +52,10 @@ class TopNPlan final : public PlanBase {
     return child_->AccessRowCount();
   }
   [[nodiscard]] size_t EmitRowCount() const override;
+  [[nodiscard]] static size_t EstimateOutputRows(
+      size_t in_rows, const TableStatistics* child_stats,
+      const Schema* child_schema, std::span<const Expression> key_exprs,
+      std::optional<size_t> limit, size_t offset, bool with_ties);
   [[nodiscard]] bool IsOrderedBy(
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending) const override;

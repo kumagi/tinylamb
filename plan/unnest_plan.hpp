@@ -52,12 +52,11 @@ class UnnestPlan final : public PlanBase {
   [[nodiscard]] size_t AccessRowCount() const override {
     return child_ ? child_->AccessRowCount() : 1;
   }
-  [[nodiscard]] size_t EmitRowCount() const override {
-    const size_t child_rows = child_ ? child_->EmitRowCount() : 1;
-    return child_rows > std::numeric_limits<size_t>::max() / 10
-               ? std::numeric_limits<size_t>::max()
-               : child_rows * 10;
-  }
+  [[nodiscard]] size_t EmitRowCount() const override { return stats_.Rows(); }
+  [[nodiscard]] static size_t EstimateOutputRows(
+      size_t child_rows, const TableStatistics* child_stats,
+      const Schema* child_schema, const Expression& unnest_expr,
+      bool left_outer);
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
     return child_ ? std::vector<const PlanBase*>{child_.get()}

@@ -9665,8 +9665,12 @@ TEST(HighProgramTest, DuplicateFiltersPreserveEstimateButKeepResidual) {
 TEST(HighProgramTest, ResidualUsesOnlyIndependentSelectivity) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
-  auto input = std::make_shared<ValuesPlan>(
-      schema, std::vector<Row>(10000, Row({Value(1), Value(2)})));
+  std::vector<Row> rows;
+  rows.reserve(10000);
+  for (int64_t i = 0; i < 10000; ++i) {
+    rows.emplace_back(Row({Value(1), Value((i % 2) + 2)}));
+  }
+  auto input = std::make_shared<ValuesPlan>(schema, std::move(rows));
   auto key =
       BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,
                           ConstantValueExp(Value(1)));

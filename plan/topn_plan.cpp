@@ -2,32 +2,233 @@
 #include "topn_plan.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
+#include <memory>
+#include <numeric>
 #include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/rewrite.hpp"
+#include "plan/output_statistics.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb {
+namespace {
+
+size_t ClampToSize(double v) noexcept {
+  if (!(v > 0.0)) {
+    return 0;
+  }
+  if (!std::isfinite(v) || v >= 1e18) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return static_cast<size_t>(std::llround(v));
+}
+
+std::shared_ptr<const RowSampleData> ClipRowSampleForTopN(
+    const RowSampleData& sample, const Schema& schema,
+    const std::vector<TopNKey>& keys, size_t in_rows,
+    std::optional<size_t> limit, size_t offset, bool with_ties) {
+  if (sample.Empty() || keys.empty() || in_rows == 0) {
+    return nullptr;
+  }
+  const size_t width = schema.ColumnCount();
+  for (const Row& r : sample.rows) {
+    if (r.Count() != width) {
+      return nullptr;
+    }
+  }
+  std::vector<SortKeyOrder> orders;
+  orders.reserve(keys.size());
+  for (const TopNKey& k : keys) {
+    if (!k.expression || ContainsParameterSlot(k.expression) ||
+        !k.expression->IsSafeForSampleEval(16)) {
+      return nullptr;
+    }
+    const EffectSummary eff = SummarizeEffects(k.expression, &schema);
+    if (!eff.is_deterministic || eff.has_param_slot) {
+      return nullptr;
+    }
+    for (const ColumnName& cn : k.expression->TouchedColumns()) {
+      const int off = schema.Offset(cn);
+      if (off < 0 || static_cast<size_t>(off) >= width ||
+          sample.IsColumnTruncated(static_cast<size_t>(off))) {
+        return nullptr;
+      }
+    }
+    orders.push_back(MakeSortKeyOrder(k));
+  }
+
+  const size_t m = sample.rows.size();
+  const size_t nk = keys.size();
+  std::vector<Value> eval_keys;
+  eval_keys.reserve(m * nk);
+  for (const Row& r : sample.rows) {
+    for (size_t ki = 0; ki < nk; ++ki) {
+      auto v_or = keys[ki].expression->TryEvaluate(r, schema);
+      if (!v_or.HasValue()) {
+        return nullptr;
+      }
+      if (!orders[ki].Observe(v_or.Value()).ok()) {
+        return nullptr;
+      }
+      eval_keys.push_back(v_or.MoveValue());
+    }
+  }
+
+  const auto cmp_idx = [&](size_t a, size_t b) -> int {
+    const size_t ba = a * nk;
+    const size_t bb = b * nk;
+    for (size_t ki = 0; ki < nk; ++ki) {
+      if (const int c =
+              orders[ki].Compare(eval_keys[ba + ki], eval_keys[bb + ki]);
+          c != 0) {
+        return c;
+      }
+    }
+    return 0;
+  };
+  std::vector<size_t> order(m);
+  std::iota(order.begin(), order.end(), 0);
+  std::ranges::stable_sort(
+      order, [&](size_t a, size_t b) { return cmp_idx(a, b) < 0; });
+
+  const auto in_d = static_cast<double>(in_rows);
+  const auto m_d = static_cast<double>(m);
+  const double off_frac =
+      std::clamp(static_cast<double>(offset) / in_d, 0.0, 1.0);
+  const size_t s_off =
+      std::min(m, static_cast<size_t>(std::floor(m_d * off_frac)));
+  size_t s_end = m;
+  if (limit.has_value()) {
+    const double end_rows = std::min(
+        in_d, static_cast<double>(offset) + static_cast<double>(*limit));
+    const double end_frac = std::clamp(end_rows / in_d, 0.0, 1.0);
+    s_end = std::min(m, static_cast<size_t>(std::ceil(m_d * end_frac)));
+  }
+  if (with_ties && s_end > s_off && s_end < m) {
+    while (s_end < m && cmp_idx(order[s_end - 1], order[s_end]) == 0) {
+      ++s_end;
+    }
+  }
+  if (s_end <= s_off) {
+    return nullptr;
+  }
+  RowSampleData out;
+  out.truncated_col_mask = sample.truncated_col_mask;
+  out.rows.reserve(s_end - s_off);
+  for (size_t i = s_off; i < s_end; ++i) {
+    out.rows.push_back(sample.rows[order[i]]);
+  }
+  out.NormalizeMask();
+  return std::make_shared<const RowSampleData>(std::move(out));
+}
+
+TableStatistics BuildTopNStats(const Plan& child,
+                               const std::vector<TopNKey>& keys,
+                               std::optional<size_t> limit, size_t offset,
+                               bool with_ties, size_t out_rows) {
+  if (!child) {
+    return TableStatistics(Schema("", {}));
+  }
+  const size_t in_rows = child->EmitRowCount();
+  TableStatistics scaled = child->GetStats().ScaleToRows(out_rows);
+  const auto& sample_ptr = scaled.RowSampleDataPtr();
+  if (sample_ptr == nullptr || out_rows == 0 ||
+      (offset == 0 && out_rows >= in_rows)) {
+    return scaled;
+  }
+  // Never keep an unclipped sample across a row-truncating TopN: either clip it
+  // in ORDER BY order or drop it to nullptr when keys cannot be evaluated.
+  auto clipped = ClipRowSampleForTopN(*sample_ptr, child->GetSchema(), keys,
+                                      in_rows, limit, offset, with_ties);
+  std::vector<ColumnStats> cols;
+  cols.reserve(scaled.Columns());
+  for (size_t i = 0; i < scaled.Columns(); ++i) {
+    cols.push_back(scaled.Column(i));
+  }
+  const bool measured = scaled.IsMeasured();
+  auto fds = scaled.FunctionalDepsPtr();
+  scaled.Assign(out_rows, std::move(cols), /*layout_generation=*/0, measured,
+                std::move(clipped), std::move(fds));
+  return scaled;
+}
+
+}  // namespace
+
+TopNPlan::TopNPlan(Plan child, std::vector<TopNKey> keys,
+                   std::optional<size_t> limit, size_t offset, bool with_ties,
+                   size_t prior_offset)
+    : child_(std::move(child)),
+      keys_(std::move(keys)),
+      limit_(limit),
+      offset_(offset),
+      with_ties_(with_ties),
+      prior_offset_(prior_offset),
+      stats_(BuildTopNStats(child_, keys_, limit_, offset_, with_ties_,
+                            EmitRowCount())) {}
+
+size_t TopNPlan::EstimateOutputRows(size_t in_rows,
+                                    const TableStatistics* child_stats,
+                                    const Schema* child_schema,
+                                    std::span<const Expression> key_exprs,
+                                    std::optional<size_t> limit, size_t offset,
+                                    bool with_ties) {
+  if (limit.has_value() && *limit == 0) {
+    return 0;
+  }
+  if (in_rows <= offset) {
+    return 0;
+  }
+  const size_t remaining = in_rows - offset;
+  if (!limit.has_value()) {
+    return remaining;
+  }
+  const size_t capped = std::min(remaining, *limit);
+  if (!with_ties) {
+    return capped;
+  }
+  if (key_exprs.empty() || child_stats == nullptr || child_schema == nullptr ||
+      !child_stats->IsMeasured() || child_stats->Rows() == 0) {
+    return remaining;
+  }
+  const auto in_d = static_cast<double>(in_rows);
+  const double ndv = std::clamp(plan_detail::EstimateDistinctExprs(
+                                    *child_stats, *child_schema, key_exprs),
+                                1.0, in_d);
+  const double g = std::max(1.0, in_d / ndv);
+  const double need = static_cast<double>(offset) + static_cast<double>(*limit);
+  const double est = (std::ceil(need / g) * g) - static_cast<double>(offset);
+  if (!std::isfinite(est) || est >= static_cast<double>(remaining)) {
+    return remaining;
+  }
+  return std::clamp<size_t>(ClampToSize(est), capped, remaining);
+}
 
 size_t TopNPlan::EmitRowCount() const {
-  if (limit_.has_value() && *limit_ == 0) {
+  if (!child_) {
     return 0;
   }
-  const size_t input = child_->EmitRowCount();
-  if (input <= offset_) {
-    return 0;
+  std::vector<Expression> key_exprs;
+  if (with_ties_ && limit_.has_value() && *limit_ > 0) {
+    key_exprs.reserve(keys_.size());
+    for (const TopNKey& k : keys_) {
+      key_exprs.push_back(k.expression);
+    }
   }
-  const size_t remaining = input - offset_;
-  return (!limit_.has_value() || with_ties_) ? remaining
-                                             : std::min(remaining, *limit_);
+  return EstimateOutputRows(child_->EmitRowCount(), &child_->GetStats(),
+                            &child_->GetSchema(), key_exprs, limit_, offset_,
+                            with_ties_);
 }
 
 bool TopNPlan::IsOrderedBy(const std::vector<Expression>& expressions,

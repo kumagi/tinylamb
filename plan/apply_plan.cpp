@@ -2,6 +2,7 @@
 #include "plan/apply_plan.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -15,6 +16,8 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "expression/expression.hpp"
+#include "expression/rewrite.hpp"
+#include "expression/statement.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "table/table_statistics.hpp"
@@ -23,9 +26,42 @@
 namespace tinylamb {
 namespace {
 
-size_t EstimatedRows(const Plan& child, JoinKind kind) {
-  return plan_detail::SatMul(child ? child->EmitRowCount() : 1,
-                             ApplyPlan::RowsPerOuterRowEstimate(kind));
+size_t ClampToSize(double v) noexcept {
+  if (!(v > 0.0)) {
+    return 0;
+  }
+  if (!std::isfinite(v) || v >= 1e18) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return static_cast<size_t>(std::llround(v));
+}
+
+bool IsScalarAggregateQuery(const SelectStatement& q) {
+  if (!q.GroupBy().empty() || q.IsGroupByAll()) {
+    return false;
+  }
+  if (q.Having() != nullptr) {
+    return true;
+  }
+  return std::ranges::any_of(q.SelectList(), [](const NamedExpression& item) {
+    return item.expression != nullptr &&
+           SummarizeEffects(item.expression).has_aggregate;
+  });
+}
+
+size_t EstimatedRows(const Plan& child, const Plan& inner_child,
+                     const SelectStatement* inner_query,
+                     const Expression& predicate, JoinKind kind) {
+  const size_t outer_rows = child ? child->EmitRowCount() : 1;
+  std::optional<size_t> inner_rows;
+  bool inner_measured = false;
+  if (inner_child != nullptr) {
+    inner_rows = inner_child->EmitRowCount();
+    inner_measured = inner_child->GetStats().IsMeasured();
+  }
+  return ApplyPlan::EstimateOutputRows(outer_rows, kind, inner_rows,
+                                       inner_measured, inner_query,
+                                       predicate != nullptr);
 }
 
 Schema BuildApplySchema(const Plan& child, const Plan& inner_child,
@@ -92,8 +128,11 @@ Schema BuildApplySchema(const Plan& child, const Plan& inner_child,
 }
 
 TableStatistics BuildApplyStats(const Plan& child, const Plan& inner_child,
+                                const SelectStatement* inner_query,
+                                const Expression& predicate,
                                 const Schema& schema, JoinKind kind) {
-  const size_t out_rows = EstimatedRows(child, kind);
+  const size_t out_rows =
+      EstimatedRows(child, inner_child, inner_query, predicate, kind);
   if (!child || child->GetStats().Columns() == 0) {
     return plan_detail::MakeSchemaStats(schema, out_rows);
   }
@@ -145,6 +184,63 @@ TableStatistics BuildApplyStats(const Plan& child, const Plan& inner_child,
 
 }  // namespace
 
+size_t ApplyPlan::EstimateOutputRows(size_t outer_rows, JoinKind kind,
+                                     std::optional<size_t> inner_rows,
+                                     bool inner_measured,
+                                     const SelectStatement* inner_query,
+                                     bool has_predicate) {
+  if (kind == JoinKind::kMark || kind == JoinKind::kSingle) {
+    return outer_rows;
+  }
+  const bool inner_known_empty =
+      (inner_measured && inner_rows.has_value() && *inner_rows == 0) ||
+      (inner_query != nullptr && inner_query->HasLimit() &&
+       inner_query->Limit() == 0);
+  if (kind == JoinKind::kSemi) {
+    if (outer_rows == 0 || inner_known_empty) {
+      return 0;
+    }
+    return std::clamp<size_t>(
+        ClampToSize(0.5 * static_cast<double>(outer_rows)), 1, outer_rows);
+  }
+  if (kind == JoinKind::kAnti || kind == JoinKind::kNullAwareAnti) {
+    if (outer_rows == 0) {
+      return 0;
+    }
+    if (inner_known_empty) {
+      return outer_rows;
+    }
+    return std::clamp<size_t>(
+        ClampToSize(0.5 * static_cast<double>(outer_rows)), 1, outer_rows);
+  }
+
+  double per_outer = 10.0;
+  if (inner_measured && inner_rows.has_value()) {
+    per_outer = static_cast<double>(*inner_rows) * (has_predicate ? 0.25 : 1.0);
+  } else if (inner_query != nullptr && IsScalarAggregateQuery(*inner_query)) {
+    per_outer = 1.0;
+  }
+  if (inner_query != nullptr && inner_query->HasLimit() &&
+      !inner_query->WithTies()) {
+    per_outer = std::min(per_outer, static_cast<double>(inner_query->Limit()));
+  }
+  const size_t inner_est =
+      (outer_rows == 0 || !(per_outer > 0.0))
+          ? 0
+          : ClampToSize(static_cast<double>(outer_rows) * per_outer);
+  const size_t rhs_rows = inner_rows.value_or(0);
+  switch (kind) {
+    case JoinKind::kLeftOuter:
+      return std::max(outer_rows, inner_est);
+    case JoinKind::kRightOuter:
+      return std::max(rhs_rows, inner_est);
+    case JoinKind::kFullOuter:
+      return std::max({outer_rows, rhs_rows, inner_est});
+    default:
+      return inner_est;
+  }
+}
+
 ApplyPlan::ApplyPlan(Plan child,
                      std::shared_ptr<const SelectStatement> inner_query,
                      std::string alias, Expression predicate, JoinKind kind,
@@ -156,7 +252,8 @@ ApplyPlan::ApplyPlan(Plan child,
       kind_(kind),
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
-      stats_(BuildApplyStats(child_, inner_child_, schema_, kind_)) {}
+      stats_(BuildApplyStats(child_, inner_child_, inner_query_.get(),
+                             predicate_, schema_, kind_)) {}
 
 ApplyPlan::ApplyPlan(Plan child, Plan inner_child, Expression predicate,
                      JoinKind kind, Schema schema)
@@ -166,7 +263,8 @@ ApplyPlan::ApplyPlan(Plan child, Plan inner_child, Expression predicate,
       kind_(kind),
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
-      stats_(BuildApplyStats(child_, inner_child_, schema_, kind_)) {}
+      stats_(BuildApplyStats(child_, inner_child_, inner_query_.get(),
+                             predicate_, schema_, kind_)) {}
 
 ApplyPlan::ApplyPlan(Plan child, Plan inner_child,
                      std::shared_ptr<const SelectStatement> inner_query,
@@ -180,7 +278,8 @@ ApplyPlan::ApplyPlan(Plan child, Plan inner_child,
       kind_(kind),
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
-      stats_(BuildApplyStats(child_, inner_child_, schema_, kind_)) {}
+      stats_(BuildApplyStats(child_, inner_child_, inner_query_.get(),
+                             predicate_, schema_, kind_)) {}
 
 void ApplyPlan::Dump(std::ostream& output, int indent) const {
   output << Indent(static_cast<size_t>(indent))

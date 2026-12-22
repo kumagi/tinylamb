@@ -22,6 +22,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
@@ -140,9 +141,12 @@ TEST(PlanAuditTest, SemiAndAntiApplyCannotExpandOuterCardinality) {
   const Plan inner = MakeValuesChild(2);
   for (JoinKind kind : {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kInner}) {
     const ApplyPlan plan(outer, inner, Expression{}, kind);
-    const size_t expected = kind == JoinKind::kInner ? 30 : 3;
+    const size_t expected = kind == JoinKind::kInner ? 6 : 2;
     EXPECT_EQ(plan.EmitRowCount(), expected);
     EXPECT_EQ(plan.GetStats().Rows(), expected);
+    if (kind != JoinKind::kInner) {
+      EXPECT_LE(plan.EmitRowCount(), outer->EmitRowCount());
+    }
   }
 }
 
@@ -2204,8 +2208,8 @@ TEST(PlanExtraTest, WindowUnnestApplyAndValuesPropagateStats) {
   EXPECT_EQ(small_vals->GetStats().Column(0).NullCount(), 1U);
   EXPECT_EQ(small_vals->GetStats().Column(0).Distinct(), 1U);
   EXPECT_EQ(small_vals->GetStats().Column(1).Distinct(), 3U);
-  EXPECT_FALSE(big_vals->GetStats().IsMeasured());
-  EXPECT_TRUE(big_vals->GetStats().Column(0).Unmeasured());
+  EXPECT_TRUE(big_vals->GetStats().IsMeasured());
+  EXPECT_TRUE(big_vals->GetStats().Column(0).IsMeasured());
 
   EXPECT_EQ(win.GetStats().Column(3).Type(), ValueType::kInt64);
   EXPECT_EQ(win.GetStats().Column(4).Type(), ValueType::kInt64);
@@ -2221,7 +2225,7 @@ TEST(PlanExtraTest, WindowUnnestApplyAndValuesPropagateStats) {
   EXPECT_FALSE(unnest.GetStats().Column(0).NormsExactUpper());
   EXPECT_TRUE(unnest.GetStats().Column(3).Unmeasured());
 
-  EXPECT_EQ(apply.GetStats().Rows(), 30U);
+  EXPECT_EQ(apply.GetStats().Rows(), 3U);
   EXPECT_TRUE(apply.GetStats().Column(0).IsMeasured());
   EXPECT_TRUE(apply.GetStats().Column(3).IsMeasured());
   EXPECT_FALSE(apply.GetStats().Column(0).NormsExactUpper());
@@ -3122,6 +3126,146 @@ TEST(PlanExtraTest, SetOperationPlanUsesHllWithThreeSeGuardInEmitRowCount) {
   // Small (50) vs huge dense (10k): min_ab <= 3*SE, so guard preserves 50.
   const SetOperationPlan di_skew({ps1, pd1}, SetOperationKind::kIntersect);
   EXPECT_EQ(di_skew.EmitRowCount(), 50U);
+}
+
+TEST(PlanExtraTest, TopNValuesUnnestRecursiveCteAndApplyDerivedStats) {
+  // TopN WITH TIES uses peer-group size and clips row_sample_ in sort order.
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  Table tbl(tsc, 1);
+  TableStatistics tst(tsc);
+  tst.Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 10, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 100, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 4.0, 0, false, true)},
+      0, true);
+  std::vector<Row> sample;
+  sample.reserve(100);
+  for (int64_t i = 99; i >= 0; --i) {
+    sample.emplace_back(Row({Value(i / 10), Value("x")}));
+  }
+  tst.SetRowSampleForTesting(std::move(sample), {uint8_t{1U << 1U}});
+  const Plan tsrc = std::make_shared<FullScanPlan>(tbl, tst);
+  const TopNKey tk_k{ColumnValueExp(ColumnName("t", "k")), true, std::nullopt,
+                     Collation::kNone};
+  const TopNPlan topn_ties(tsrc, {tk_k}, std::optional<size_t>{12}, 0,
+                           /*with_ties=*/true);
+  EXPECT_EQ(topn_ties.EmitRowCount(), 20U);
+  ASSERT_NE(topn_ties.GetStats().RowSample(), nullptr);
+  EXPECT_EQ(topn_ties.GetStats().RowSample()->size(), 20U);
+  for (const Row& r : *topn_ties.GetStats().RowSample()) {
+    EXPECT_LE(r[0].value.int_value, 1);
+  }
+  // Truncated sort key drops row_sample_ instead of leaking unclipped rows.
+  const TopNKey tk_s{ColumnValueExp(ColumnName("t", "s")), true, std::nullopt,
+                     Collation::kNone};
+  const TopNPlan topn_trunc(tsrc, {tk_s}, std::optional<size_t>{10}, 0);
+  EXPECT_EQ(topn_trunc.GetStats().RowSample(), nullptr);
+
+  // ValuesPlan > 4096 rows uses deterministic strided sampling + GEE NDV and
+  // per-column eligibility (array col stays unmeasured, int col is measured).
+  const Schema vsc(
+      "v", {Column("x", ValueType::kInt64), Column("arr", ValueType::kArray),
+            Column("n", ValueType::kInt64)});
+  std::vector<Row> vrows;
+  vrows.reserve(6000);
+  for (int64_t i = 0; i < 6000; ++i) {
+    vrows.emplace_back(
+        Row({Value(i), Value::Array({Value(i)}, "INT64"), Value()}));
+  }
+  const ValuesPlan huge_vals(vsc, std::move(vrows));
+  EXPECT_TRUE(huge_vals.GetStats().IsMeasured());
+  EXPECT_TRUE(huge_vals.GetStats().Column(0).IsMeasured());
+  EXPECT_EQ(huge_vals.GetStats().Column(0).NonNullCount(), 6000U);
+  EXPECT_GT(huge_vals.GetStats().Column(0).Distinct(), 2048U);
+  EXPECT_FALSE(huge_vals.GetStats().Column(0).NormsExactUpper());
+  EXPECT_EQ(huge_vals.GetStats().Column(0).Hll(), nullptr);
+  EXPECT_TRUE(huge_vals.GetStats().Column(1).Unmeasured());
+  EXPECT_TRUE(huge_vals.GetStats().Column(2).IsMeasured());
+  EXPECT_EQ(huge_vals.GetStats().Column(2).NullCount(), 6000U);
+
+  // UnnestPlan: array literal, generate_array, generate_date_array, LEFT OUTER
+  // NULL, and WITH OFFSET stats.
+  const Expression arr_lit = std::make_shared<ArrayExpression>(
+      std::vector<Expression>{ConstantValueExp(Value(int64_t{10})),
+                              ConstantValueExp(Value(int64_t{20})),
+                              ConstantValueExp(Value(int64_t{30}))},
+      "INT64");
+  const UnnestPlan u_lit(nullptr, arr_lit, "u", "off", Schema());
+  EXPECT_EQ(u_lit.EmitRowCount(), 3U);
+  EXPECT_TRUE(u_lit.GetStats().Column(0).IsMeasured());
+  EXPECT_EQ(u_lit.GetStats().Column(0).Distinct(), 3U);
+  EXPECT_TRUE(u_lit.GetStats().Column(1).IsMeasured());
+  EXPECT_EQ(u_lit.GetStats().Column(1).Distinct(), 3U);
+
+  const Expression gen_arr = std::make_shared<FunctionCallExpression>(
+      "generate_array",
+      std::vector<Expression>{ConstantValueExp(Value(int64_t{1})),
+                              ConstantValueExp(Value(int64_t{100})),
+                              ConstantValueExp(Value(int64_t{2}))});
+  const UnnestPlan u_gen(nullptr, gen_arr, "g", "", Schema());
+  EXPECT_EQ(u_gen.EmitRowCount(), 50U);
+
+  const Expression gen_dt = std::make_shared<FunctionCallExpression>(
+      "generate_date_array",
+      std::vector<Expression>{ConstantValueExp(Value::Date("2026-01-01")),
+                              ConstantValueExp(Value::Date("2026-01-10"))});
+  const UnnestPlan u_dt(nullptr, gen_dt, "d", "", Schema());
+  EXPECT_EQ(u_dt.EmitRowCount(), 10U);
+
+  const Plan outer = MakeValuesChild(4);
+  const UnnestPlan u_null_inner(outer, ConstantValueExp(Value()), "u", "off",
+                                Schema(), /*left_outer=*/false);
+  const UnnestPlan u_null_left(outer, ConstantValueExp(Value()), "u", "off",
+                               Schema(), /*left_outer=*/true);
+  EXPECT_EQ(u_null_inner.EmitRowCount(), 0U);
+  EXPECT_EQ(u_null_left.EmitRowCount(), 4U);
+  EXPECT_EQ(u_null_left.GetStats().Column(3).NullCount(), 4U);
+
+  // RecursiveCtePlan: depth_spec_ range, empty range, empty anchor, and
+  // measured recursive child geometric sum.
+  const Schema rsc("r", {Column("id", ValueType::kInt64),
+                         Column("depth", ValueType::kInt64)});
+  const Plan empty_anchor =
+      std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Plan anchor = std::make_shared<ValuesPlan>(
+      rsc, std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{0})})});
+  const Plan rec_step = std::make_shared<ValuesPlan>(
+      rsc, std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{1})}),
+                            Row({Value(int64_t{3}), Value(int64_t{1})})});
+  const RecursiveDepthSpec ds{.column = "depth", .lower = 0, .upper = 3};
+  const RecursiveDepthSpec ds_empty{.column = "depth", .lower = 5, .upper = 2};
+  EXPECT_EQ(
+      RecursiveCtePlan(empty_anchor, "r", nullptr, ds, rsc).EmitRowCount(), 0U);
+  EXPECT_EQ(
+      RecursiveCtePlan(anchor, "r", nullptr, ds_empty, rsc).EmitRowCount(), 0U);
+  const RecursiveCtePlan rc_lin(anchor, "r", nullptr, ds, rsc);
+  EXPECT_EQ(rc_lin.EmitRowCount(), 4U);
+  EXPECT_TRUE(rc_lin.GetStats().Column(1).IsMeasured());
+  EXPECT_EQ(rc_lin.GetStats().Column(1).Distinct(), 4U);
+  // 1 + 2 + 4 + 8 = 15.
+  EXPECT_EQ(
+      RecursiveCtePlan(anchor, rec_step, "r", nullptr, ds, rsc).EmitRowCount(),
+      15U);
+
+  // ApplyPlan: measured-empty inner for SEMI/ANTI/LEFT, and inner_query LIMIT.
+  const Plan empty_inner = MakeValuesChild(0);
+  EXPECT_EQ(
+      ApplyPlan(outer, empty_inner, nullptr, JoinKind::kSemi).EmitRowCount(),
+      0U);
+  EXPECT_EQ(
+      ApplyPlan(outer, empty_inner, nullptr, JoinKind::kAnti).EmitRowCount(),
+      4U);
+  EXPECT_EQ(ApplyPlan(outer, empty_inner, nullptr, JoinKind::kLeftOuter)
+                .EmitRowCount(),
+            4U);
+  auto q_lim = std::make_shared<SelectStatement>();
+  q_lim->SetLimit(2);
+  EXPECT_EQ(
+      ApplyPlan(outer, q_lim, "sq", nullptr, JoinKind::kInner).EmitRowCount(),
+      8U);
 }
 
 }  // namespace tinylamb
