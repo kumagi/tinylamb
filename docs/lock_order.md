@@ -160,6 +160,13 @@ waiting on an outer one.
      `std::try_to_lock` in `ReclaimTryLock`). `compile_fn()`, `InFlight::m`
      waits/publications (never nested with `mu_`), evicted `ValuePtr`
      destruction, and `MaybeEnforceGlobalBudget()` all run **outside** `mu_`.
+   - `JitInt64Kernels::Impl::variant_mu_` (`expression/jit.cpp`): acquired only
+     via non-blocking `std::try_to_lock` in `EnsureVariant` (concurrent threads
+     fall back to `RunStageTierC0` when busy). Ordered strictly above
+     `TryReserveWithReclaim` → `JitCacheRegistry::Reclaim` →
+     `SingleflightJitCache::mu_` / `StageVersionBudget::mu_` (all via
+     `try_to_lock`), and always released before calling
+     `Int64KernelsCache().AddEntryBytes`.
    - `SharedOrcJitEngine::link_mu_` (short critical section for
      `createResourceTracker`, `addObjectFile`, `lookup`, and `RemoveTracker`):
      LLVM O3 optimization, MC object emission, and
@@ -179,6 +186,14 @@ waiting on an outer one.
      versions/stage). Acquired strictly outside `SingleflightJitCache::mu_` and
      `link_mu_`; cleared via `std::try_to_lock` in `JitCacheRegistry::Reclaim`;
      never allocates or acquires any other lock.
+   - `JitInt64Kernels::Impl::variant_mu_` (`expression/jit.cpp`): per-kernel
+     mutex serializing lazy compilation and publication of `kHot`/`kWarm`/`kGen`
+     stage variant modules (L18). Acquired strictly outside
+     `SingleflightJitCache::mu_` and never by `JitCacheRegistry::Reclaim` hooks
+     (eviction drops `shared_ptr<Impl>` outside `SingleflightJitCache::mu_`);
+     ordered strictly above `SharedOrcJitEngine::CompilerPool::mu_` and
+     `SharedOrcJitEngine::link_mu_`; never held during JIT or `RunStageTierC0`
+     execution.
    - `RegistryMutex()` (`std::shared_mutex` in `expression/sql_udf.cpp`) is a
      leaf lock; it never calls into storage/page/transaction layers or
      `TryReserveWithReclaim` while held.

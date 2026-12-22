@@ -83,6 +83,10 @@ class JitInt64Kernels {
   // avoiding per-row Value boxing and arena leaf allocation. Layout and scale
   // are part of the cache key; all-kNone specs share the default empty key.
   // An all-NULL kNumeric column may pass values == nullptr with a set bitmap.
+  // `CompileSelection`/`CompileStage` validate and snapshot only a lazy
+  // `StageRecipe` (L18); each per-batch specialization (`kHot` dense non-null,
+  // `kWarm` dense nullable, `kGen` selected-row) compiles into its own module
+  // on the first matching JIT-eligible `RunSelection`/`RunStage` call.
   static std::optional<JitInt64Kernels> CompileSelection(
       const LambScalar& filter,
       std::span<const LambScalar::DecimalInput> decimal_inputs = {},
@@ -189,6 +193,11 @@ class JitInt64Kernels {
   // `Lookup*` or waiting on another thread's in-flight singleflight compile);
   // false only for the caller that actually compiled the underlying module.
   [[nodiscard]] bool WasCacheHit() const noexcept { return cache_hit_; }
+  // Compiles stage variant `variant` (0=hot, 1=warm, 2=gen) eagerly for
+  // compile-only IR-dump and tier-counter tests. Returns false when LLVM is
+  // disabled or compilation fails/is skipped.
+  [[nodiscard]] bool WarmStageVariantForTest(
+      uint8_t variant = 0) const noexcept;
 
  private:
   explicit JitInt64Kernels(std::shared_ptr<Impl> impl, bool cache_hit = false);
@@ -264,6 +273,11 @@ class JitGroupAggKernel {
   // `Lookup` or waiting on another thread's in-flight singleflight compile);
   // false only for the caller that actually compiled the underlying module.
   [[nodiscard]] bool WasCacheHit() const noexcept { return cache_hit_; }
+  // Compiles stage variant `variant` (0=hot, 1=warm, 2=gen) eagerly for
+  // compile-only IR-dump and tier-counter tests. Returns false when LLVM is
+  // disabled or compilation fails/is skipped.
+  [[nodiscard]] bool WarmStageVariantForTest(
+      uint8_t variant = 0) const noexcept;
 
  private:
   explicit JitGroupAggKernel(std::shared_ptr<Impl> impl,

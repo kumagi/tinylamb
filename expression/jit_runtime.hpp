@@ -177,6 +177,9 @@ class ScopedJitCompileTierForTest {
 [[nodiscard]] uint64_t TotalJitOverlapViolationsForTest() noexcept;
 [[nodiscard]] uint64_t TotalJitContextReusesForTest() noexcept;
 [[nodiscard]] size_t IdleJitContextsForTest() noexcept;
+// Returns the `TINYLAMB_JIT_PREFER_VECTOR_WIDTH` override (256 or 512), or 0
+// when unset/unrecognized. Temporary G1 Q14b tuning knob.
+[[nodiscard]] uint16_t PreferJitVectorWidth() noexcept;
 // Flushes accumulated per-kernel `jit_stats-<pid>.json` files for every
 // still-existing `TINYLAMB_JIT_DUMP_DIR` captured at compile time (also run
 // automatically at process exit). No-op when LLVM is disabled.
@@ -643,10 +646,11 @@ class SharedOrcJitEngine {
 };
 
 // Target-natural explicit SIMD lane width for 64-bit elements (M1): always a
-// power-of-2 divisor of 64 (AVX-512 -> 8, AVX2 -> 4, NEON/fallback -> 2).
+// power-of-2 divisor of 64 (AVX-512 -> 8, or 4 when `prefer_bits == 256`;
+// AVX2 -> 4; NEON/fallback -> 2).
 [[nodiscard]] inline unsigned SimdLaneWidth64(
-    llvm::StringRef features) noexcept {
-  if (features.contains("+avx512f")) return 8U;
+    llvm::StringRef features, uint16_t prefer_bits = 0) noexcept {
+  if (features.contains("+avx512f")) return prefer_bits == 256U ? 4U : 8U;
   if (features.contains("+avx2")) return 4U;
   return 2U;
 }

@@ -36,6 +36,7 @@
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
+#include "common/statement_deadline.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
@@ -57,6 +58,7 @@
 #include "expression/stage_opt.hpp"
 #include "expression/stage_program.hpp"
 #include "expression/text_encoding.hpp"
+#include "expression/tier_c0.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -663,6 +665,42 @@ struct CachedEnvTier {
 };
 CachedEnvTier g_jit_tier_env;
 
+uint8_t ParsePreferVectorWidthEnv(const char* raw) noexcept {
+  if (raw == nullptr || raw[0] == '\0') return 0;
+  const std::string_view sv(raw);
+  if (sv == "256") return 1;
+  if (sv == "512") return 2;
+  return 0;
+}
+
+struct CachedEnvPreferVectorWidth {
+  std::atomic<uint64_t> state{0};
+  [[nodiscard]] uint8_t Get() noexcept {
+    uint64_t gen = platform::EnvGeneration();
+    uint64_t snap = state.load(std::memory_order_acquire);
+    for (;;) {
+      const uint64_t tag = gen + 1ULL;
+      if ((snap >> 8) == tag) return static_cast<uint8_t>(snap & 0xFFULL);
+      const uint8_t parsed = ParsePreferVectorWidthEnv(
+          platform::GetEnv("TINYLAMB_JIT_PREFER_VECTOR_WIDTH"));
+      if (const uint64_t post = platform::EnvGeneration(); post != gen) {
+        gen = post;
+        continue;
+      }
+      const uint64_t desired = (tag << 8) | parsed;
+      while ((snap >> 8) < tag) {
+        if (state.compare_exchange_weak(snap, desired,
+                                        std::memory_order_release,
+                                        std::memory_order_acquire)) {
+          return parsed;
+        }
+      }
+      if ((snap >> 8) != tag) gen = platform::EnvGeneration();
+    }
+  }
+};
+CachedEnvPreferVectorWidth g_prefer_vector_width_env;
+
 #ifdef TINYLAMB_HAS_LLVM
 // Lean middle-end pipeline for Tier A (M5/M11): simplifies explicit-SIMD
 // kernels (whose `!alias.scope`/`!noalias` metadata is emitted directly on
@@ -784,6 +822,12 @@ void JitCacheRegistry::RegisterCache(ReclaimFn reclaim_fn) {
   next->push_back(std::move(reclaim_fn));
   reclaim_fns_ = std::move(next);
 }
+namespace {
+// Monotonic reclaim/slab-cap epoch (starts at 1 so 0 means "never failed").
+// Transient variant compile failures (slab/kColumnar shortfall) are suppressed
+// until this epoch advances rather than permanently latched.
+std::atomic<uint64_t> g_jit_reclaim_epoch{1};
+}  // namespace
 size_t JitCacheRegistry::Reclaim(size_t target_bytes, Mode mode) noexcept {
   decltype(reclaim_fns_) snapshot;
   {
@@ -795,6 +839,9 @@ size_t JitCacheRegistry::Reclaim(size_t target_bytes, Mode mode) noexcept {
   for (const auto& fn : *snapshot) {
     if (target_bytes && freed >= target_bytes) break;
     freed += fn(target_bytes ? target_bytes - freed : 0, mode);
+  }
+  if (freed > 0) {
+    g_jit_reclaim_epoch.fetch_add(1, std::memory_order_release);
   }
   return freed;
 }
@@ -2123,6 +2170,10 @@ size_t IdleJitContextsForTest() noexcept {
   return 0;
 #endif
 }
+uint16_t PreferJitVectorWidth() noexcept {
+  const uint8_t tag = g_prefer_vector_width_env.Get();
+  return tag == 1 ? uint16_t{256} : (tag == 2 ? uint16_t{512} : uint16_t{0});
+}
 void FlushJitStatsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
   JitStatsRegistry::Global().Flush();
@@ -2163,6 +2214,7 @@ ScopedJitSlabCapForTest::~ScopedJitSlabCapForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
   if (active_ && !IsJitProcessExiting()) {
     (void)SharedOrcJitEngine::Global().SetSlabCapForTest(prev_);
+    g_jit_reclaim_epoch.fetch_add(1, std::memory_order_release);
   }
 #else
   (void)prev_;
@@ -2568,8 +2620,90 @@ struct JitInt64Kernels::Impl {
   static OptK Wrap(shared_ptr<Impl> p, bool cache_hit) {
     return p ? OptK(JitInt64Kernels(std::move(p), cache_hit)) : std::nullopt;
   }
+  enum class Variant : uint8_t {
+    kHot = 0,   // Dense, no input null bitmaps
+    kWarm = 1,  // Dense, at least one input null bitmap
+    kGen = 2,   // Selected-row
+  };
+  static constexpr size_t kVariantCount = 3;
+  [[nodiscard]] static constexpr Variant SelectVariant(
+      const uint32_t* selection, bool any_input_null_bitmap) noexcept {
+    if (selection != nullptr) return Variant::kGen;
+    if (any_input_null_bitmap) return Variant::kWarm;
+    return Variant::kHot;
+  }
+  struct StageRecipe {
+    optional<LambScalar> filter;
+    vector<LambScalar> programs;
+    vector<const LambScalar*> program_ptrs;
+    LambScalar::Dominance links;
+    vector<vector<LambScalar::DecimalInput>> decimal_storage;
+    vector<span<const LambScalar::DecimalInput>> decimal_spans;
+    StageProgram stage_ir;
+    StageOptResult filter_opt;
+    vector<StageOptResult> proj_opts;
+    bool use_opt_facts{false};
+    bool wp_all_unchecked{false};
+    uint16_t prefer_vector_width{0};
+
+    [[nodiscard]] size_t EstimateBytes() const noexcept {
+      auto lamb_bytes = [](const LambScalar& p) noexcept -> size_t {
+        return p.code.capacity() * sizeof(LambScalar::Inst) +
+               p.outputs.capacity() * sizeof(uint32_t) +
+               p.masks.capacity() * sizeof(uint32_t) +
+               p.extra_operands.capacity() * sizeof(uint32_t) +
+               p.imm_words.capacity() * sizeof(int64_t);
+      };
+      size_t bytes = sizeof(StageRecipe);
+      if (filter) bytes += lamb_bytes(*filter);
+      bytes += programs.capacity() * sizeof(LambScalar);
+      for (const auto& p : programs) bytes += lamb_bytes(p);
+      bytes += program_ptrs.capacity() * sizeof(const LambScalar*);
+      bytes += links.sources.capacity() * sizeof(vector<uint32_t>);
+      for (const auto& s : links.sources) {
+        bytes += s.capacity() * sizeof(uint32_t);
+      }
+      bytes += links.aliases.capacity() * sizeof(LambScalar::Dominance::Alias);
+      bytes +=
+          decimal_storage.capacity() * sizeof(vector<LambScalar::DecimalInput>);
+      for (const auto& d : decimal_storage) {
+        bytes += d.capacity() * sizeof(LambScalar::DecimalInput);
+      }
+      bytes += decimal_spans.capacity() *
+               sizeof(span<const LambScalar::DecimalInput>);
+      bytes += stage_ir.domains.capacity() * sizeof(StageProgram::Domain);
+      bytes += stage_ir.ops.capacity() * sizeof(StageProgram::Op);
+      bytes += stage_ir.input_cols.capacity() * sizeof(size_t);
+      bytes += stage_ir.output_slots.capacity() * sizeof(size_t);
+      bytes +=
+          stage_ir.passthrough.capacity() * sizeof(StageProgram::Passthrough);
+      bytes +=
+          stage_ir.regions.capacity() * sizeof(StageProgram::KernelRegion);
+      bytes += filter_opt.facts.capacity() * sizeof(ScalarInstFacts);
+      bytes += proj_opts.capacity() * sizeof(StageOptResult);
+      for (const auto& o : proj_opts) {
+        bytes += o.facts.capacity() * sizeof(ScalarInstFacts);
+      }
+      return bytes;
+    }
+  };
+  struct StageInputSlot {
+    uint32_t frame{};  // 0 = filter, 1 + i = programs[i]
+    uint32_t slot{};
+    bool operator<(const StageInputSlot& o) const noexcept {
+      return frame != o.frame ? frame < o.frame : slot < o.slot;
+    }
+    bool operator==(const StageInputSlot&) const noexcept = default;
+  };
+  struct S8DerivedRef {
+    uint32_t frame{};  // 0 = filter, 1 + i = programs[i]
+    uint32_t word_off{};
+    LambScalar::DerivedKind kind{};
+  };
 #ifdef TINYLAMB_HAS_LLVM
   shared_ptr<const jit_detail::CompiledModuleHandle> jit;
+  array<shared_ptr<const jit_detail::CompiledModuleHandle>, kVariantCount>
+      variant_jits{};
 #endif
   using StageFn = uint64_t (*)(const LambScalar::Output*, const uint32_t*,
                                uint64_t, const LambScalar::Input*,
@@ -2591,18 +2725,35 @@ struct JitInt64Kernels::Impl {
       LambScalar::DecimalInputs decimal_inputs = {},
       bool compile_on_miss = true, const StageProgram* stage = nullptr,
       bool fused_sum_double = false, const StageInputGuards* guards = nullptr);
+#ifdef TINYLAMB_HAS_LLVM
+  StageFn CompileVariantUnlocked(
+      Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
+      bool* permanent_error) const;
+  StageFn EnsureVariant(Variant v) noexcept;
+#endif
   struct SameFrameAlias {
     uint32_t frame{};
     uint32_t slot{};
     uint32_t first_slot{};
   };
+  alignas(64) array<std::atomic<StageFn>, kVariantCount> variant_fns{};
+  // 0 = never failed; UINT64_MAX = permanent failure; otherwise the reclaim
+  // epoch observed when a transient slab/kColumnar compile shortfall occurred.
+  array<std::atomic<uint64_t>, kVariantCount> variant_failed_epoch{};
+  std::mutex variant_mu_;
+  string cache_key;
+  std::unique_ptr<StageRecipe> recipe;
+  vector<StageInputSlot> input_slots;
+  vector<S8DerivedRef> s8_derived_refs;
   vector<LambScalar::Dominance::Alias> aliases;
   vector<SameFrameAlias> same_frame_aliases;
-  StageFn stage{};
   PackedFn packed_selection{};
   FusedSumFn fused_sum{};
   array<JitPackedLayout, kMaxJitCols> layouts{};
   size_t column_count{};
+  size_t cache_charged_bytes{};
+  unsigned simd_width{};
+  bool is_stage{};
   LambScalar::Bindings filter_bindings{};
   bool needs_arena{};
   ProcessMemoryCharge output_charge{MemoryPoolKind::kColumnar};
@@ -2760,16 +2911,24 @@ class CodegenBuilder {
  public:
   enum class StageVariant : uint8_t {
     kEntry = 0,
-    kDenseWarm = 1,
-    kSelectedGen = 2,
-    kDenseTail = 3,
-    kFusedReplay = 4,
+    kFusedReplay = 1,
+    kSingleHot = 2,
+    kSingleWarm = 3,
+    kSingleGen = 4,
+  };
+  enum class GroupAggMode : uint8_t {
+    kEntry = 0,
+    kSingle = 1,
+    kGen = 2,
+    kWeighted = 3,
   };
 
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
   bool EmitGroupAgg(span<const JitGroupAggSpec> specs, string_view fn_name,
-                    unsigned simd_width = 0, bool weighted_only = false,
-                    LFn* precreated_outer = nullptr);
+                    unsigned simd_width = 0,
+                    GroupAggMode mode = GroupAggMode::kEntry,
+                    LFn* precreated_outer = nullptr,
+                    LFn* shared_gen_fn = nullptr);
   void EmitStage(span<const LambScalar* const> programs,
                  const LambScalar* filter, span<const JitPackedLayout> layouts,
                  span<const uint8_t> input_columns,
@@ -2780,8 +2939,9 @@ class CodegenBuilder {
                  const StageInputGuards* guards = nullptr,
                  LambScalar::Columns frame_columns = {},
                  StageVariant variant = StageVariant::kEntry,
-                 LFn* precreated_outer = nullptr, LFn* shared_tail_fn = nullptr,
-                 bool wp_all_unchecked = false);
+                 LFn* precreated_outer = nullptr, bool wp_all_unchecked = false,
+                 const StageOptResult* precomputed_filter_opt = nullptr,
+                 span<const StageOptResult> precomputed_proj_opts = {});
 
  private:
   struct AliasTag {
@@ -2875,6 +3035,27 @@ bool JitInt64Kernels::Available() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
   return true;
 #else
+  return false;
+#endif
+}
+bool JitInt64Kernels::WarmStageVariantForTest(uint8_t variant) const noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  if (!impl_) return false;
+  if (!impl_->is_stage) {
+    return impl_->packed_selection != nullptr || impl_->fused_sum != nullptr;
+  }
+  if (variant >= Impl::kVariantCount) return false;
+  auto v = static_cast<Impl::Variant>(variant);
+  if (impl_->input_slots.empty() && v == Impl::Variant::kWarm) {
+    v = Impl::Variant::kHot;
+  }
+  const auto vidx = static_cast<size_t>(v);
+  if (impl_->variant_fns[vidx].load(std::memory_order_acquire) != nullptr) {
+    return true;
+  }
+  return impl_->EnsureVariant(v) != nullptr;
+#else
+  (void)variant;
   return false;
 #endif
 }
@@ -3117,6 +3298,76 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const>,
   return std::nullopt;
 }
 #else
+namespace {
+void ApplyPreferVectorWidth(llvm::Module& mod, jit_detail::JitCompileTier tier,
+                            uint16_t prefer_bits) {
+  if (tier == jit_detail::JitCompileTier::kTierD || prefer_bits == 0U) return;
+  const char* val = prefer_bits == 256U ? "256" : "512";
+  for (auto& fn : mod) {
+    if (!fn.isDeclaration()) fn.addFnAttr("prefer-vector-width", val);
+  }
+}
+
+void AnalyzeStageFrames(const LambScalar* filter,
+                        span<const LambScalar* const> programs, bool packed,
+                        span<const uint8_t> input_columns,
+                        LambScalar::Columns frame_columns,
+                        const StageInputGuards* guards, bool wp_all_unchecked,
+                        StageOptResult* filter_opt,
+                        vector<StageOptResult>* proj_opts) {
+  const size_t filter_offset = filter ? 1U : 0U;
+  const bool single_frame = (filter != nullptr && programs.empty()) ||
+                            (filter == nullptr && programs.size() == 1);
+  const StageInputGuards empty_guards;
+  vector<size_t> packed_in_cols;
+  if (packed && !input_columns.empty()) {
+    packed_in_cols.assign(input_columns.begin(), input_columns.end());
+  }
+  if (filter) {
+    const span<const size_t> f_cols =
+        packed ? span<const size_t>{packed_in_cols}
+               : (!frame_columns.empty() ? frame_columns[0]
+                                         : span<const size_t>{});
+    *filter_opt = AnalyzeLambScalar(
+        *filter, {.root_true_only = true, .input_columns = f_cols},
+        (single_frame && guards) ? *guards : empty_guards);
+  }
+  proj_opts->resize(programs.size());
+  for (size_t i = 0; i < programs.size(); ++i) {
+    const span<const size_t> p_cols = (filter_offset + i < frame_columns.size())
+                                          ? frame_columns[filter_offset + i]
+                                          : span<const size_t>{};
+    (*proj_opts)[i] = AnalyzeLambScalar(
+        *programs[i], {.root_true_only = false, .input_columns = p_cols},
+        (single_frame && guards) ? *guards : empty_guards);
+  }
+  if (wp_all_unchecked && single_frame) {
+    // C14: caller proved `StageWpGuard::SatisfiedBy` with
+    // `covers_all_checks == true`, so promote every instruction's own check
+    // to `kGuarded` (never `kProven`) for the canonical unchecked kernel.
+    StageOptResult& opt = filter ? *filter_opt : (*proj_opts)[0];
+    const LambScalar& gp = filter ? *filter : *programs[0];
+    for (size_t i = 0; i < opt.facts.size(); ++i) {
+      if (opt.facts[i].unchecked == FactStrength::kNone) {
+        opt.facts[i].unchecked = FactStrength::kGuarded;
+      }
+      const auto& inst = gp.code[i];
+      if (inst.type == ValueType::kDate &&
+          inst.kind == LambScalar::Kind::kBinary &&
+          (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
+          opt.facts[i].date_range_check_free == FactStrength::kNone) {
+        opt.facts[i].date_range_check_free = FactStrength::kGuarded;
+      }
+    }
+    opt.all_unchecked = true;
+  }
+}
+
+uint8_t PreferWidthCacheTag(uint16_t prefer_bits) noexcept {
+  return prefer_bits == 256U ? 1U : (prefer_bits == 512U ? 2U : 0U);
+}
+}  // namespace
+
 OptK JitInt64Kernels::Impl::Compile(
     span<const LambScalar* const> programs, const LambScalar* filter,
     span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
@@ -3310,22 +3561,24 @@ OptK JitInt64Kernels::Impl::Compile(
   const auto tier = jit_detail::ResolveJitCompileTier(
       lean_stage ? jit_detail::JitCompileTier::kTierA
                  : jit_detail::JitCompileTier::kTierB);
+  const uint16_t prefer_w = jit_detail::PreferJitVectorWidth();
   unsigned simd_width = 0;
   if (want_simd && tier != jit_detail::JitCompileTier::kTierD) {
     if (compile_on_miss) InitializeLlvm();
     if (const auto feats = jit_detail::TryGetHostTargetFeaturesLE()) {
-      simd_width = jit_detail::SimdLaneWidth64(*feats);
+      simd_width = jit_detail::SimdLaneWidth64(*feats, prefer_w);
     } else if (!compile_on_miss) {
       return std::nullopt;
     }
   }
-  constexpr uint8_t kStageAbiVersion = 8;
+  constexpr uint8_t kStageAbiVersion = 9;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
   key.push_back(static_cast<char>(jit_detail::IsJitOptDisabled()));
   key.push_back(static_cast<char>(simd_width));
   key.push_back(static_cast<char>(fused_sum_double));
+  key.push_back(static_cast<char>(PreferWidthCacheTag(prefer_w)));
   bool needs_arena = filter && filter->NeedsArena();
   // A constant FOR input (width zero) still uses the compressed ABI.
   key.push_back(static_cast<char>(layouts.size()));
@@ -3640,33 +3893,13 @@ OptK JitInt64Kernels::Impl::Compile(
       [&]() -> KernelImplPtr {
         InitializeLlvm();
         const auto t0 = Clock::now();
-        const auto sym = fused_sum_double ? "tinylamb_fused_sum_double"
-                                          : "tinylamb_scalar_stage";
-        IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(
-            programs, filter, layouts, input_columns, links, decimal_inputs,
-            *stage_ir, simd_width, fused_sum_double, use_opt_facts,
-            effective_guards, columns, CodegenBuilder::StageVariant::kEntry,
-            nullptr, nullptr, emit_wp_unchecked);
-        auto jit = unit.Compile(sym, tier);
-        if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
-        if (fused_sum_double) {
-          impl->fused_sum = jit->Lookup<FusedSumFn>(sym);
-          if (!impl->fused_sum) return nullptr;
-        } else if (!layouts.empty()) {
-          impl->packed_selection = jit->Lookup<PackedFn>(sym);
-          if (!impl->packed_selection) return nullptr;
-          impl->column_count = layouts.size();
-          std::copy(layouts.begin(), layouts.end(), impl->layouts.begin());
-        } else {
-          impl->stage = jit->Lookup<StageFn>(sym);
-          if (!impl->stage) return nullptr;
-        }
-        impl->jit = std::move(jit);
         impl->needs_arena = needs_arena;
+        impl->filtered = filter != nullptr;
+        impl->tier = tier;
+        impl->simd_width = simd_width;
         if (filter) impl->filter_bindings = filter->RequiredBindings();
-        impl->aliases = std::move(links.aliases);
+        impl->aliases = links.aliases;
         if (!impl->aliases.empty() &&
             !impl->output_charge.TryAdd(impl->aliases.capacity() *
                                         sizeof(LambScalar::Dominance::Alias)))
@@ -3699,14 +3932,124 @@ OptK JitInt64Kernels::Impl::Compile(
           if (diag_bytes > 0 && !impl->output_charge.TryAdd(diag_bytes))
             return nullptr;
         }
-        impl->filtered = filter != nullptr;
-        impl->tier = tier;
+        const bool uses_lazy = layouts.empty() && !fused_sum_double;
+        size_t initial_jit_bytes = 0;
+        if (uses_lazy) {
+          // L18: snapshot lowered frames + StageOptResult values (never raw
+          // ZoneMap* or StageInputGuards*) so remaining variants compile lazily
+          // into separate single-function LLVM modules on demand, and
+          // RunStageTierC0 handles <64-row SIMD tails, S8 slow paths, and slab
+          // exhaustion fallback.
+          auto rec = std::make_unique<StageRecipe>();
+          if (filter) rec->filter = *filter;
+          rec->programs.reserve(programs.size());
+          rec->program_ptrs.reserve(programs.size());
+          for (const LambScalar* p : programs) {
+            rec->programs.push_back(*p);
+            rec->program_ptrs.push_back(&rec->programs.back());
+          }
+          rec->links = std::move(links);
+          if (has_packed_decimal) {
+            rec->decimal_storage.reserve(decimal_inputs.size());
+            rec->decimal_spans.reserve(decimal_inputs.size());
+            for (size_t fi = 0; fi < decimal_inputs.size(); ++fi) {
+              const auto& sp = decimal_inputs[fi];
+              auto& dst = rec->decimal_storage.emplace_back(sp.begin(),
+                                                            sp.end());
+              const LambScalar* fp =
+                  fi < filter_offset
+                      ? (rec->filter ? &*rec->filter : nullptr)
+                      : ((fi - filter_offset) < rec->programs.size()
+                             ? &rec->programs[fi - filter_offset]
+                             : nullptr);
+              if (fp != nullptr && !dst.empty()) {
+                vector<uint8_t> used(dst.size(), 0);
+                for (const auto& inst : fp->code) {
+                  if (inst.kind == LambScalar::Kind::kInput &&
+                      inst.lhs < used.size()) {
+                    used[inst.lhs] = 1;
+                  }
+                }
+                for (size_t s = 0; s < dst.size(); ++s) {
+                  if (used[s] == 0) dst[s] = LambScalar::DecimalInput{};
+                }
+              }
+              rec->decimal_spans.emplace_back(dst);
+            }
+          }
+          rec->stage_ir = *stage_ir;
+          rec->use_opt_facts = use_opt_facts;
+          rec->wp_all_unchecked = emit_wp_unchecked;
+          rec->prefer_vector_width = prefer_w;
+          if (use_opt_facts) {
+            AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, columns,
+                               effective_guards, emit_wp_unchecked,
+                               &rec->filter_opt, &rec->proj_opts);
+          }
+          auto collect_frame_meta = [&](uint32_t frame, const LambScalar& p) {
+            for (const auto& inst : p.code) {
+              if (inst.kind == LambScalar::Kind::kInput) {
+                impl->input_slots.push_back({frame, inst.lhs});
+              } else if (use_opt_facts &&
+                         inst.kind == LambScalar::Kind::kDerivedFrame) {
+                using DK = LambScalar::DerivedKind;
+                const DK dk = inst.GetDerivedKind();
+                if (dk == DK::kDivMagicI64 || dk == DK::kLikeDesc ||
+                    dk == DK::kInSetDesc) {
+                  impl->s8_derived_refs.push_back(
+                      {frame,
+                       static_cast<uint32_t>(p.DerivedWordOffset(inst.lhs)),
+                       dk});
+                }
+              }
+            }
+          };
+          if (rec->filter) collect_frame_meta(0U, *rec->filter);
+          for (size_t i = 0; i < rec->programs.size(); ++i) {
+            collect_frame_meta(static_cast<uint32_t>(i + 1U), rec->programs[i]);
+          }
+          std::sort(impl->input_slots.begin(), impl->input_slots.end());
+          impl->input_slots.erase(
+              std::unique(impl->input_slots.begin(), impl->input_slots.end()),
+              impl->input_slots.end());
+          impl->cache_key = key;
+          const size_t meta_bytes =
+              rec->EstimateBytes() + impl->cache_key.capacity() +
+              impl->input_slots.capacity() * sizeof(StageInputSlot) +
+              impl->s8_derived_refs.capacity() * sizeof(S8DerivedRef);
+          if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
+          impl->recipe = std::move(rec);
+          impl->is_stage = true;
+        } else {
+          const auto sym = fused_sum_double ? "tinylamb_fused_sum_double"
+                                            : "tinylamb_scalar_stage";
+          IrUnit unit(sym);
+          CodegenBuilder(unit).EmitStage(
+              programs, filter, layouts, input_columns, links, decimal_inputs,
+              *stage_ir, simd_width, fused_sum_double, use_opt_facts,
+              effective_guards, columns, CodegenBuilder::StageVariant::kEntry,
+              nullptr, emit_wp_unchecked);
+          ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
+          auto jit = unit.Compile(sym, tier);
+          if (!jit) return nullptr;
+          if (fused_sum_double) {
+            impl->fused_sum = jit->Lookup<FusedSumFn>(sym);
+            if (!impl->fused_sum) return nullptr;
+          } else {
+            impl->packed_selection = jit->Lookup<PackedFn>(sym);
+            if (!impl->packed_selection) return nullptr;
+            impl->column_count = layouts.size();
+            std::copy(layouts.begin(), layouts.end(), impl->layouts.begin());
+          }
+          initial_jit_bytes = jit->ChargedBytes();
+          impl->jit = std::move(jit);
+        }
+        impl->cache_charged_bytes =
+            initial_jit_bytes + impl->output_charge.Bytes();
         impl->compile_ms = ElapsedMs(t0);
         return impl;
       },
-      [](const KernelImplPtr& p) {
-        return p->jit->ChargedBytes() + p->output_charge.Bytes();
-      },
+      [](const KernelImplPtr& p) { return p->cache_charged_bytes; },
       &cache_hit);
   return Impl::Wrap(std::move(compiled), cache_hit);
 }
@@ -3758,7 +4101,7 @@ uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
                                        const uint32_t* selection,
                                        uint64_t count, uint32_t* logical_rows,
                                        LambStageArena* arena) const noexcept {
-  CHECK_MSG(impl_ && impl_->stage && impl_->output_bindings.empty(),
+  CHECK_MSG(impl_ && impl_->is_stage && impl_->output_bindings.empty(),
             "not a selection kernel");
   return RunStage(span<const LambScalar::Output>{}, selection, count, inputs,
                   literals, logical_rows, arena);
@@ -3785,7 +4128,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                                    const int64_t* filter_literals,
                                    uint32_t* logical_rows,
                                    LambStageArena* arena) const noexcept {
-  CHECK_MSG(impl_ && impl_->stage, "not a scalar stage kernel");
+  CHECK_MSG(impl_ && impl_->is_stage, "not a scalar stage kernel");
   if (outputs.size() != impl_->output_bindings.size() ||
       (impl_->needs_arena && !arena) ||
       (impl_->filtered && (count > UINT32_MAX || (count && !logical_rows))))
@@ -3821,10 +4164,79 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
     return UINT64_MAX;
   }
 #ifdef TINYLAMB_HAS_LLVM
-  if (impl_->jit) impl_->jit->RecordExecution(count);
+  const auto& rec = *impl_->recipe;
+  const LambScalar* flt = rec.filter ? &*rec.filter : nullptr;
+  auto run_c0 = [&](uint64_t start_row,
+                    uint64_t initial_out_count) noexcept -> uint64_t {
+    return RunStageTierC0(rec.program_ptrs, flt, outputs, selection, start_row,
+                          count, filter_inputs, filter_literals, logical_rows,
+                          arena, rec.decimal_spans, &rec.stage_ir,
+                          initial_out_count);
+  };
+  bool any_null = false;
+  if (selection == nullptr) {
+    for (const auto& s : impl_->input_slots) {
+      const auto* ins =
+          s.frame == 0 ? filter_inputs : outputs[s.frame - 1U].inputs;
+      if (ins[s.slot].nulls != nullptr) {
+        any_null = true;
+        break;
+      }
+    }
+  }
+  Impl::Variant v = Impl::SelectVariant(selection, any_null);
+  if (impl_->input_slots.empty() && v == Impl::Variant::kWarm) {
+    v = Impl::Variant::kHot;
+  }
+  if (v != Impl::Variant::kGen && !impl_->s8_derived_refs.empty()) {
+    constexpr uint64_t kDmSpecial = LambScalar::kDivMagicErrMask |
+                                    LambScalar::kDivMagicPosOne |
+                                    LambScalar::kDivMagicNegOne;
+    using DK = LambScalar::DerivedKind;
+    for (const auto& ref : impl_->s8_derived_refs) {
+      const int64_t* lits =
+          ref.frame == 0 ? filter_literals : outputs[ref.frame - 1U].literals;
+      if (lits == nullptr) continue;
+      bool bad = false;
+      if (ref.kind == DK::kDivMagicI64) {
+        bad = (static_cast<uint64_t>(lits[ref.word_off + 1U]) & kDmSpecial) !=
+              0ULL;
+      } else if (ref.kind == DK::kLikeDesc) {
+        bad = (static_cast<uint64_t>(lits[ref.word_off + 1U]) & 3ULL) != 0ULL;
+      } else if (ref.kind == DK::kInSetDesc) {
+        bad = lits[ref.word_off + 1U] != 0 || lits[ref.word_off] == 0;
+      }
+      if (bad) return run_c0(0ULL, 0ULL);
+    }
+  }
+  const bool simd_dense = impl_->simd_width >= 2U && v != Impl::Variant::kGen;
+  if (simd_dense && count < 64ULL) {
+    return run_c0(0ULL, 0ULL);
+  }
+  const auto vidx = static_cast<size_t>(v);
+  Impl::StageFn fn = impl_->variant_fns[vidx].load(std::memory_order_acquire);
+  if (fn == nullptr) {
+    fn = impl_->EnsureVariant(v);
+    if (fn == nullptr) return run_c0(0ULL, 0ULL);
+  }
+  const uint64_t exec_rows = simd_dense ? (count & ~uint64_t{63}) : count;
+  impl_->variant_jits[vidx]->RecordExecution(exec_rows);
+  const uint64_t ret = fn(outputs.data(), selection, count, filter_inputs,
+                          filter_literals, logical_rows, arena);
+  if (simd_dense && ret != UINT64_MAX && (count & 63ULL) != 0ULL) {
+    return run_c0(count & ~uint64_t{63}, ret);
+  }
+  return ret;
+#else
+  (void)outputs;
+  (void)selection;
+  (void)count;
+  (void)filter_inputs;
+  (void)filter_literals;
+  (void)logical_rows;
+  (void)arena;
+  return UINT64_MAX;
 #endif
-  return impl_->stage(outputs.data(), selection, count, filter_inputs,
-                      filter_literals, logical_rows, arena);
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -5278,9 +5690,13 @@ void CodegenBuilder::EmitStage(
     LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
     unsigned simd_width, bool fused_sum_double, bool use_opt_facts,
     const StageInputGuards* guards, LambScalar::Columns frame_columns,
-    StageVariant variant, LFn* precreated_outer, LFn* shared_tail_fn,
-    bool wp_all_unchecked) {
+    StageVariant variant, LFn* precreated_outer, bool wp_all_unchecked,
+    const StageOptResult* precomputed_filter_opt,
+    span<const StageOptResult> precomputed_proj_opts) {
   const bool packed = !layouts.empty();
+  const bool is_single_hot = variant == StageVariant::kSingleHot;
+  const bool is_single_warm = variant == StageVariant::kSingleWarm;
+  const bool is_single_gen = variant == StageVariant::kSingleGen;
   const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
       [&](size_t frame) -> span<const LambScalar::DecimalInput> {
@@ -5317,46 +5733,18 @@ void CodegenBuilder::EmitStage(
                          "tinylamb_scalar_stage", LFn::ExternalLinkage, {3},
                          {0, 1}, {3}, outer_nc);
     } else {
-      outer =
-          u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
-                     "tinylamb_scalar_stage", LFn::ExternalLinkage, {5, 6},
-                     {0, 1, 3, 4}, {5}, outer_nc);
+      const char* stage_sym = is_single_warm
+                                  ? "tinylamb_scalar_stage_warm"
+                                  : (is_single_gen ? "tinylamb_scalar_stage_gen"
+                                                   : "tinylamb_scalar_stage");
+      outer = u.CreateFn(
+          u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr}, stage_sym,
+          LFn::ExternalLinkage, {5, 6}, {0, 1, 3, 4}, {5}, outer_nc);
     }
     outer->addFnAttr(llvm::Attribute::NoUnwind);
     outer->addFnAttr(llvm::Attribute::WillReturn);
   }
   u.Entry(outer);
-  auto make_outlined_stage = [&](string_view name) -> LFn* {
-    LFn* helper = u.CreateFn(
-        u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr}, name,
-        LFn::InternalLinkage, {5, 6}, {0, 1, 3, 4}, {5}, outer_nc);
-    helper->addFnAttr(llvm::Attribute::NoInline);
-    helper->addFnAttr(llvm::Attribute::NoUnwind);
-    helper->addFnAttr(llvm::Attribute::WillReturn);
-    return helper;
-  };
-  auto emit_tail_forward = [&](LFn* target) {
-    llvm::SmallVector<Val*, 7> fwd;
-    for (auto& arg : outer->args()) fwd.push_back(&arg);
-    auto* call = u.b.CreateCall(target, fwd);
-    call->setTailCallKind(llvm::CallInst::TCK_Tail);
-    Ret(u, call);
-  };
-  // Early L18: outline the selected-row fallback (`selection != nullptr`) into
-  // a separate `internal noinline` function before loading any column
-  // descriptors so RegAllocGreedy isolates the dense hot loop.
-  LFn* gen_fn = nullptr;
-  LFn* warm_fn = nullptr;
-  if (!packed && !fused_sum_double && variant == StageVariant::kEntry) {
-    gen_fn = make_outlined_stage("tinylamb_scalar_stage_gen");
-    BB* sel_bb = u.BB(outer, "stage.sel");
-    BB* dense_bb = u.BB(outer, "stage.dense");
-    CBr(u, u.b.CreateIsNull(outer->getArg(1)), dense_bb, sel_bb,
-        u.LikelyWeights());
-    SetIP(u, sel_bb);
-    emit_tail_forward(gen_fn);
-    SetIP(u, dense_bb);
-  }
   auto has_call = [](const LambScalar* program) {
     if (!program) return false;
     for (size_t i = 0; i < program->code.size(); ++i) {
@@ -5446,21 +5834,20 @@ void CodegenBuilder::EmitStage(
       const auto base = uint64_t{inst.lhs} * 2;
       const auto dec = inst.lhs < dec_specs.size() ? dec_specs[inst.lhs]
                                                    : LambScalar::DecimalInput{};
-      cols[inst.lhs] = {u.LoadAt(u.ptr, inputs_ptr, u.I64(base)),
-                        u.LoadAt(u.ptr, inputs_ptr, u.I64(base + 1)),
+      Val* bm = is_single_hot ? nullptr
+                              : u.LoadAt(u.ptr, inputs_ptr, u.I64(base + 1));
+      cols[inst.lhs] = {u.LoadAt(u.ptr, inputs_ptr, u.I64(base)), bm,
                         LambScalar::SliceInput(inst.type), dec, nullptr};
     }
     return cols;
   };
   Val* count_arg = outer->getArg(2);
-  Val* start_arg = variant == StageVariant::kDenseTail     ? outer->getArg(1)
-                   : variant == StageVariant::kFusedReplay ? outer->getArg(7)
-                                                           : nullptr;
+  Val* start_arg =
+      variant == StageVariant::kFusedReplay ? outer->getArg(7) : nullptr;
   LFn* fused_replay_fn = nullptr;
-  Val* selection_arg =
-      (!packed && !fused_sum_double && variant == StageVariant::kSelectedGen)
-          ? outer->getArg(1)
-          : nullptr;
+  Val* selection_arg = (!packed && !fused_sum_double && is_single_gen)
+                           ? outer->getArg(1)
+                           : nullptr;
   Val* logical_rows_arg =
       (filter && !fused_sum_double) ? outer->getArg(packed ? 3 : 5) : nullptr;
   Val* arena_arg =
@@ -5551,84 +5938,11 @@ void CodegenBuilder::EmitStage(
   }
 
   const bool sink_errors = stage_ir.CanSinkErrors();
-  constexpr size_t kMaxVersionedStageInsts = 64;
-  size_t total_stage_insts = filter ? filter->code.size() : 0;
-  for (const auto* p : programs) total_stage_insts += p->code.size();
-  vector<Val*> outer_bitmaps;
-  auto collect_outer_bitmaps = [&](span<const InputBinding> cols) {
-    for (const auto& c : cols) {
-      if (c.bitmap &&
-          std::ranges::find(outer_bitmaps, c.bitmap) == outer_bitmaps.end())
-        outer_bitmaps.push_back(c.bitmap);
-    }
-  };
-  if (filter) collect_outer_bitmaps(filter_cols);
-  for (const auto& b : bindings) collect_outer_bitmaps(b.cols);
-  const bool enable_hot_version = !packed && sink_errors && !any_call &&
-                                  !outer_bitmaps.empty() &&
-                                  total_stage_insts <= kMaxVersionedStageInsts;
-  // Early L18: for dense projection-only SIMD and scalar 2+1 versioned stages,
-  // check O(1) `null_bm != nullptr` (C9) in `outer` and tail-call an outlined
-  // `internal noinline` `_warm` function when any input is nullable. The hot
-  // entry then drops all input bitmap pointers from its live set.
-  // Early L18: for dense projection-only SIMD, share one outlined `<64`-row
-  // scalar tail (`_tail_cold(outputs, start, count)`) across `kEntry` and
-  // `kDenseWarm`, and also route rare `kDivMagicI64` special divisors
-  // (`d in {0, 1, -1}` or deferred error tag) there from `start = 0` so the
-  // SIMD hot/warm loops stay free of scalar tail live ranges and special-case
-  // divisor flags/selects.
-  const bool outline_simd_tail =
-      !packed && !fused_sum_double && !filter && !any_call &&
-      simd_width >= 2U &&
-      (variant == StageVariant::kEntry || variant == StageVariant::kDenseWarm);
-  LFn* tail_fn = shared_tail_fn;
-  bool emit_tail_body = false;
-  if (variant == StageVariant::kEntry && outline_simd_tail) {
-    tail_fn = u.CreateFn(u.i64, {u.ptr, u.i64, u.i64},
-                         "tinylamb_scalar_stage_tail_cold",
-                         LFn::InternalLinkage, {}, {0}, {}, {0});
-    tail_fn->addFnAttr(llvm::Attribute::NoInline);
-    tail_fn->addFnAttr(llvm::Attribute::Cold);
-    tail_fn->addFnAttr(llvm::Attribute::NoUnwind);
-    tail_fn->addFnAttr(llvm::Attribute::WillReturn);
-    emit_tail_body = true;
-    Val* dm_flags = nullptr;
-    for (size_t i = 0; i < programs.size(); ++i) {
-      const LambScalar& prog = *programs[i];
-      Val* lits = bindings[i].literals;
-      if (prog.num_derived == 0 || lits == nullptr) continue;
-      for (const auto& inst : prog.code) {
-        if (inst.kind != LambScalar::Kind::kDerivedFrame ||
-            inst.GetDerivedKind() != LambScalar::DerivedKind::kDivMagicI64) {
-          continue;
-        }
-        const uint64_t off = prog.DerivedWordOffset(inst.lhs);
-        Val* w1 = u.LoadAt(u.i64, lits, u.I64(off + 1));
-        dm_flags = dm_flags ? u.Or(dm_flags, w1) : w1;
-      }
-    }
-    if (dm_flags != nullptr) {
-      constexpr uint64_t kSpecialMask = LambScalar::kDivMagicErrMask |
-                                        LambScalar::kDivMagicPosOne |
-                                        LambScalar::kDivMagicNegOne;
-      BB* sp_bb = u.BB(outer, "stage.dm.special");
-      BB* ok_bb = u.BB(outer, "stage.dm.ok");
-      CBr(u, u.Ne(u.And(dm_flags, u.I64(kSpecialMask)), u.I64(0)), sp_bb, ok_bb,
-          u.UnlikelyWeights());
-      SetIP(u, sp_bb);
-      auto* tc = u.b.CreateCall(tail_fn,
-                                {outer->getArg(0), u.I64(0), outer->getArg(2)});
-      tc->setTailCallKind(llvm::CallInst::TCK_Tail);
-      Ret(u, tc);
-      SetIP(u, ok_bb);
-    }
-  }
-  // S8: hoist query-scoped derived-descriptor `err_tag` (and `kDivMagicI64`
-  // special-divisor / null `kInSetDesc`) checks into `kEntry`'s prologue.
-  // Any non-zero `err_tag` tail-forwards to `gen_fn` (which checks `err_tag`
-  // strictly on active non-NULL lanes, so empty/all-NULL/short-circuited/
-  // unselected lanes never raise a spurious error), keeping dense `kEntry` and
-  // `kDenseWarm` loops completely free of `err_tag` branches.
+  // L18 + S8: RunStage checks query-scoped derived-descriptor `err_tag` (and
+  // `kDivMagicI64` special-divisor / null `kInSetDesc`) and routes to
+  // `RunStageTierC0` before entering dense `kSingleHot`/`kSingleWarm` modules,
+  // keeping their loops completely free of `err_tag` branches and special
+  // divisor guards. `kSingleGen` handles deferred `err_tag` per lane.
   auto prog_has_s8_derived = [](const LambScalar* prog) noexcept {
     if (!prog || prog->num_derived == 0) return false;
     using DK = LambScalar::DerivedKind;
@@ -5646,69 +5960,8 @@ void CodegenBuilder::EmitStage(
       std::any_of(programs.begin(), programs.end(), prog_has_s8_derived);
   const bool s8_hoist =
       !packed && !fused_sum_double && use_opt_facts && has_s8_derived;
-  if (variant == StageVariant::kEntry && s8_hoist && !outline_simd_tail) {
-    constexpr uint64_t kSpecialMask = LambScalar::kDivMagicErrMask |
-                                      LambScalar::kDivMagicPosOne |
-                                      LambScalar::kDivMagicNegOne;
-    using DK = LambScalar::DerivedKind;
-    Val* any_bad = nullptr;
-    auto check_frame = [&](const LambScalar& prog, Val* lits) {
-      if (prog.num_derived == 0 || lits == nullptr) return;
-      for (const auto& inst : prog.code) {
-        if (inst.kind != LambScalar::Kind::kDerivedFrame) continue;
-        const DK dk = inst.GetDerivedKind();
-        const uint64_t off = prog.DerivedWordOffset(inst.lhs);
-        Val* bad = nullptr;
-        if (dk == DK::kDivMagicI64) {
-          Val* w1 = u.LoadAt(u.i64, lits, u.I64(off + 1));
-          bad = u.Ne(u.And(w1, u.I64(kSpecialMask)), u.I64(0));
-        } else if (dk == DK::kLikeDesc) {
-          Val* w1 = u.LoadAt(u.i64, lits, u.I64(off + 1));
-          bad = u.Ne(u.And(w1, u.I64(3)), u.I64(0));
-        } else if (dk == DK::kInSetDesc) {
-          Val* w0 = u.LoadAt(u.ptr, lits, u.I64(off));
-          Val* w1 = u.LoadAt(u.i64, lits, u.I64(off + 1));
-          bad = u.Or(u.Ne(w1, u.I64(0)), u.b.CreateIsNull(w0));
-        }
-        if (bad != nullptr) any_bad = any_bad ? u.Or(any_bad, bad) : bad;
-      }
-    };
-    if (filter) check_frame(*filter, filter_literals);
-    for (size_t i = 0; i < programs.size(); ++i) {
-      check_frame(*programs[i], bindings[i].literals);
-    }
-    if (any_bad != nullptr) {
-      BB* slow_bb = u.BB(outer, "stage.s8.slow");
-      BB* ok_bb = u.BB(outer, "stage.s8.ok");
-      CBr(u, any_bad, slow_bb, ok_bb, u.UnlikelyWeights());
-      SetIP(u, slow_bb);
-      emit_tail_forward(gen_fn);
-      SetIP(u, ok_bb);
-    }
-  }
-  const bool derived_err_free =
-      s8_hoist &&
-      (variant == StageVariant::kEntry || variant == StageVariant::kDenseWarm);
-  const bool dm_normal_only = outline_simd_tail || derived_err_free;
-  const bool split_warm = !packed && !fused_sum_double &&
-                          !outer_bitmaps.empty() &&
-                          (simd_width >= 2U || enable_hot_version);
-  if (variant == StageVariant::kEntry && split_warm) {
-    Val* any_null = BFalse(u);
-    for (Val* bm : outer_bitmaps) {
-      any_null = u.Or(any_null, u.b.CreateIsNotNull(bm));
-    }
-    warm_fn = make_outlined_stage("tinylamb_scalar_stage_warm");
-    BB* warm_bb = u.BB(outer, "stage.warm.call");
-    BB* hot_bb = u.BB(outer, "stage.hot.go");
-    CBr(u, any_null, warm_bb, hot_bb, u.UnlikelyWeights());
-    SetIP(u, warm_bb);
-    emit_tail_forward(warm_fn);
-    SetIP(u, hot_bb);
-    for (auto& c : filter_cols) c.bitmap = nullptr;
-    for (auto& b : bindings)
-      for (auto& c : b.cols) c.bitmap = nullptr;
-  }
+  const bool derived_err_free = s8_hoist && (is_single_hot || is_single_warm);
+  const bool dm_normal_only = derived_err_free;
 
   // M11: attach proven nonnull/align/dereferenceable directly to `outer`'s
   // ExternalLinkage parameters (never to internal helpers where DAE/inlining
@@ -5751,6 +6004,10 @@ void CodegenBuilder::EmitStage(
       if (output_count > 0) {
         SetParamNonNullAlignDeref(outer, 0, alignof(Output),
                                   sizeof(Output) * output_count);
+      }
+      if (is_single_gen) {
+        SetParamNonNullAlignDeref(outer, 1, alignof(uint32_t),
+                                  sizeof(uint32_t));
       }
       if (filter_req.row) {
         SetParamNonNullAlignDeref(outer, 3, alignof(LambScalar::Input),
@@ -6075,52 +6332,16 @@ void CodegenBuilder::EmitStage(
     Val* num_ptr{};
   };
   StageOptResult filter_opt;
-  vector<StageOptResult> proj_opts(programs.size());
+  vector<StageOptResult> proj_opts;
   if (use_opt_facts) {
-    const bool single_frame = (filter != nullptr && programs.empty()) ||
-                              (filter == nullptr && programs.size() == 1);
-    const StageInputGuards empty_guards;
-    vector<size_t> packed_in_cols;
-    if (packed && !input_columns.empty()) {
-      packed_in_cols.assign(input_columns.begin(), input_columns.end());
-    }
-    if (filter) {
-      const span<const size_t> f_cols =
-          packed ? span<const size_t>{packed_in_cols}
-                 : (!frame_columns.empty() ? frame_columns[0]
-                                           : span<const size_t>{});
-      filter_opt = AnalyzeLambScalar(
-          *filter, {.root_true_only = true, .input_columns = f_cols},
-          (single_frame && guards) ? *guards : empty_guards);
-    }
-    for (size_t i = 0; i < programs.size(); ++i) {
-      const span<const size_t> p_cols =
-          (filter_offset + i < frame_columns.size())
-              ? frame_columns[filter_offset + i]
-              : span<const size_t>{};
-      proj_opts[i] = AnalyzeLambScalar(
-          *programs[i], {.root_true_only = false, .input_columns = p_cols},
-          (single_frame && guards) ? *guards : empty_guards);
-    }
-    if (wp_all_unchecked && single_frame) {
-      // C14: caller proved `StageWpGuard::SatisfiedBy` with
-      // `covers_all_checks == true`, so promote every instruction's own check
-      // to `kGuarded` (never `kProven`) for the canonical unchecked kernel.
-      StageOptResult& opt = filter ? filter_opt : proj_opts[0];
-      const LambScalar& gp = filter ? *filter : *programs[0];
-      for (size_t i = 0; i < opt.facts.size(); ++i) {
-        if (opt.facts[i].unchecked == FactStrength::kNone) {
-          opt.facts[i].unchecked = FactStrength::kGuarded;
-        }
-        const auto& inst = gp.code[i];
-        if (inst.type == ValueType::kDate &&
-            inst.kind == LambScalar::Kind::kBinary &&
-            (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
-            opt.facts[i].date_range_check_free == FactStrength::kNone) {
-          opt.facts[i].date_range_check_free = FactStrength::kGuarded;
-        }
-      }
-      opt.all_unchecked = true;
+    if ((!filter || precomputed_filter_opt != nullptr) &&
+        precomputed_proj_opts.size() == programs.size()) {
+      if (filter) filter_opt = *precomputed_filter_opt;
+      proj_opts.assign(precomputed_proj_opts.begin(),
+                       precomputed_proj_opts.end());
+    } else {
+      AnalyzeStageFrames(filter, programs, packed, input_columns, frame_columns,
+                         guards, wp_all_unchecked, &filter_opt, &proj_opts);
     }
   }
   auto const_shift_width = [](const LambScalar& program,
@@ -8164,18 +8385,8 @@ void CodegenBuilder::EmitStage(
         vector<Val*> cur_nw(nw_count);
         for (size_t k = 0; k < nw_count; ++k)
           cur_nw[k] = static_cast<Val*>(state[nw_base + k]);
-        Val* physical =
-            (optional_rows != nullptr && s8_hoist &&
-             variant == StageVariant::kSelectedGen)
-                ? u.IfElse(
-                      u.b.CreateIsNull(optional_rows), "s8.sel",
-                      [&] { return lane; },
-                      [&] {
-                        return PhysicalRow(optional_rows, lane, in_scope_md,
-                                           all_out_md, /*inbounds=*/true);
-                      })
-                : PhysicalRow(optional_rows, lane, in_scope_md, all_out_md,
-                              /*inbounds=*/true);
+        Val* physical = PhysicalRow(optional_rows, lane, in_scope_md,
+                                    all_out_md, /*inbounds=*/true);
         Val* lane_dirty = BFalse(u);
         auto finish_lane = [&](Val* dirty) {
           // Rewind only when an arena-allocating helper actually ran on this
@@ -10205,8 +10416,7 @@ void CodegenBuilder::EmitStage(
     // accumulators deferred to loop exit (and omitted entirely when every
     // frame is `all_unchecked`), `M9` masked compressstore, and `S7` 4-band
     // Word64 dispatch (`0` / `1..8` / `9..63` / `64`) for filter+project.
-    const bool simd_all_nn = variant != StageVariant::kDenseWarm &&
-                             (split_warm || unique_bitmaps.empty());
+    const bool simd_all_nn = is_single_hot || unique_bitmaps.empty();
     const bool elide_simd_nulls = simd_all_nn && can_elide_proj_nulls();
     const size_t simd_nw_cnt = elide_simd_nulls ? 0U : output_count;
     bool all_frames_unchecked = use_opt_facts;
@@ -10652,138 +10862,20 @@ void CodegenBuilder::EmitStage(
       for (size_t k = 0; k < simd_nw_cnt; ++k) body_nw[k] = end[3 + k];
     }
 
-    if (outline_simd_tail) {
-      if (!all_frames_unchecked || body_err != BFalse(u)) {
-        BB* ok = u.BB(fn, "stage.ok");
-        CBr(u, body_err, overflow, ok, u.UnlikelyWeights());
-        SetIP(u, ok);
-      }
-      if (elide_simd_nulls) emit_zero_null_words(count_arg);
-      BB* run_bb = u.BB(fn, "stage.tail.run");
-      BB* ret_bb = u.BB(fn, "stage.tail.ret");
-      CBr(u, u.Ult(full_end, count_arg), run_bb, ret_bb, u.UnlikelyWeights());
-      SetIP(u, run_bb);
-      auto* tc =
-          u.b.CreateCall(tail_fn, {outer->getArg(0), full_end, count_arg});
-      tc->setTailCallKind(llvm::CallInst::TCK_Tail);
-      Ret(u, tc);
-      SetIP(u, ret_bb);
-      Ret(u, count_arg);
-      return;
+    // L18: SIMD single-variant modules process only the full 64-row body
+    // `[0, full_end)`. RunStage delegates any `<64`-row remainder to
+    // `RunStageTierC0` starting at `out_count` (preserving any partial output
+    // null word flushed here).
+    if (!all_frames_unchecked || body_err != BFalse(u)) {
+      BB* ok = u.BB(fn, "stage.ok");
+      CBr(u, body_err, overflow, ok, u.UnlikelyWeights());
+      SetIP(u, ok);
     }
-
-    // Peeled <64-row remainder executed at most once per batch.
-    vector<Val*> end_state;
-    if (filter) end_state.push_back(body_cursor);
-    end_state.push_back(body_err);
-    if (filter) {
-      for (Val* w : body_nw) end_state.push_back(w);
-    }
-    BB* pre_tail = u.b.GetInsertBlock();
-    BB* tail_bb = u.BB(fn, "simd.rem");
-    BB* after_tail = u.BB(fn, "simd.rem.d");
-    CBr(u, u.Ult(full_end, count_arg), tail_bb, after_tail);
-    SetIP(u, tail_bb);
-    vector<Val*> tail_out;
-    if (filter) {
-      tail_out = u.ForLoop(
-          fn, full_end, count_arg, u.I64(1), end_state, nullptr, "simd.tail",
-          [&](Val* lane, const auto& ts) -> vector<Val*> {
-            Val* cur = ts[0];
-            Val* err = ts[1];
-            Val* fe = BFalse(u);
-            auto fv =
-                evaluate(*filter, filter_cols, filter_literals, filter_derived,
-                         filter_num_lit_slots, lane, filter_cache, {}, nullptr,
-                         nullptr, {}, {}, nullptr, &fe, true, simd_all_nn,
-                         use_opt_facts ? &filter_opt : nullptr);
-            const auto& t = fv.back().value;
-            Val* keep = u.And(u.Not(fe),
-                              u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0))));
-            if (programs.empty()) {
-              u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
-                        cur, 0, /*inbounds=*/true);
-              return {u.b.CreateAdd(cur, u.Z64(keep), "", true, false),
-                      u.Or(err, fe)};
-            }
-            vector<Val*> cur_nw(simd_nw_cnt);
-            for (size_t k = 0; k < simd_nw_cnt; ++k) cur_nw[k] = ts[2 + k];
-            BB* tk = u.BB(fn, "simd.tk");
-            BB* tsk = u.BB(fn, "simd.ts");
-            BB* tm = u.BB(fn, "simd.tm");
-            CBr(u, keep, tk, tsk);
-            SetIP(u, tk);
-            Val* bo = u.And(cur, u.I64(63));
-            vector<Val*> knw = cur_nw;
-            Val* pe = project_scalar_one(lane, cur, simd_all_nn, bo, knw);
-            if (!elide_simd_nulls) flush_pending_if_full(cur, bo, knw);
-            Val* kcur = u.b.CreateAdd(cur, u.I64(1), "", true, false);
-            BB* tk_end = u.b.GetInsertBlock();
-            Br(u, tm);
-            SetIP(u, tsk);
-            Br(u, tm);
-            SetIP(u, tm);
-            Val* ncur = u.Phi2(u.i64, kcur, tk_end, cur, tsk);
-            Val* tpe = pe == BFalse(u)
-                           ? BFalse(u)
-                           : u.Phi2(u.i1, pe, tk_end, BFalse(u), tsk);
-            vector<Val*> nnw(simd_nw_cnt);
-            for (size_t k = 0; k < simd_nw_cnt; ++k) {
-              nnw[k] = knw[k] == cur_nw[k]
-                           ? cur_nw[k]
-                           : u.Phi2(u.i64, knw[k], tk_end, cur_nw[k], tsk);
-            }
-            vector<Val*> ret;
-            ret.reserve(2 + simd_nw_cnt);
-            ret.push_back(ncur);
-            ret.push_back(u.Or(err, u.Or(fe, tpe)));
-            for (Val* w : nnw) ret.push_back(w);
-            return ret;
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-    } else {
-      vector<Val*> t_inits;
-      t_inits.reserve(1 + simd_nw_cnt);
-      t_inits.push_back(body_err);
-      for (size_t k = 0; k < simd_nw_cnt; ++k) t_inits.push_back(u.I64(0));
-      auto t_end = u.ForLoop(
-          fn, full_end, count_arg, u.I64(1), t_inits, nullptr, "simd.tail",
-          [&](Val* lane, const auto& ts) -> vector<Val*> {
-            Val* bo = u.Sub(lane, full_end);
-            vector<Val*> nw(simd_nw_cnt);
-            for (size_t k = 0; k < simd_nw_cnt; ++k) nw[k] = ts[1 + k];
-            Val* pe = project_scalar_one(lane, lane, simd_all_nn, bo, nw);
-            vector<Val*> ret;
-            ret.reserve(1 + simd_nw_cnt);
-            ret.push_back(u.Or(ts[0], pe));
-            for (Val* w : nw) ret.push_back(w);
-            return ret;
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      if (!elide_simd_nulls) {
-        Val* tail_wi = u.LShr(full_end, u.I64(6));
-        for (size_t k = 0; k < output_count; ++k)
-          store_null_word(t_end[1 + k], bindings[k], tail_wi);
-      }
-      tail_out = {t_end[0]};
-    }
-    BB* tail_end_bb = u.b.GetInsertBlock();
-    Br(u, after_tail);
-    SetIP(u, after_tail);
-    vector<Val*> final_state(end_state.size());
-    for (size_t k = 0; k < end_state.size(); ++k) {
-      final_state[k] = u.Phi2(end_state[k]->getType(), end_state[k], pre_tail,
-                              tail_out[k], tail_end_bb);
-    }
-    Val* out_count = filter ? final_state[0] : count_arg;
-    Val* end_err = final_state[filter ? 1 : 0];
-    BB* ok = u.BB(fn, "stage.ok");
-    CBr(u, end_err, overflow, ok, u.UnlikelyWeights());
-    SetIP(u, ok);
+    Val* out_count = filter ? body_cursor : full_end;
     if (elide_simd_nulls) {
       emit_zero_null_words(out_count);
     } else if (filter && output_count > 0) {
-      flush_pending_tail(out_count, span<Val* const>(final_state).subspan(2));
+      flush_pending_tail(out_count, body_nw);
     }
     Ret(u, out_count);
   };
@@ -10840,28 +10932,14 @@ void CodegenBuilder::EmitStage(
           return {u.Add(st[0], u.Z64(keep))};
         });
     Ret(u, res[0]);
-  } else if (variant == StageVariant::kDenseTail) {
-    emit_loop(nullptr, /*assume_nonnull=*/false, "simd.tail");
-  } else if (variant == StageVariant::kSelectedGen) {
-    const char* tag =
-        (simd_width >= 2U || enable_hot_version) ? "stage_gen" : "scalar_stage";
-    emit_loop(selection_arg, /*assume_nonnull=*/false, tag);
-  } else if (variant == StageVariant::kDenseWarm) {
-    if (simd_width >= 2U) {
-      emit_simd_dense();
-    } else {
-      emit_loop(nullptr, /*assume_nonnull=*/false, "stage_warm");
-    }
+  } else if (is_single_gen) {
+    emit_loop(selection_arg, /*assume_nonnull=*/false, "stage_gen");
   } else if (simd_width >= 2U) {
     emit_simd_dense();
-  } else if (enable_hot_version) {
-    // L4/L18: `outer` already verified `selection == nullptr` and all input
-    // null bitmaps are `nullptr`, routing nullable/selected batches to
-    // `_warm` / `_gen`.
-    const Guard<bool> all_nonnull_guard{true};
-    emit_loop(nullptr, all_nonnull_guard.value, "stage_hot");
+  } else if (is_single_hot) {
+    emit_loop(nullptr, /*assume_nonnull=*/true, "stage_hot");
   } else {
-    emit_loop(nullptr, /*assume_nonnull=*/false, "scalar_stage");
+    emit_loop(nullptr, /*assume_nonnull=*/false, "stage_warm");
   }
   SetIP(u, overflow);
   Ret(u, u.I64(UINT64_MAX));
@@ -10897,30 +10975,14 @@ void CodegenBuilder::EmitStage(
     if (fused_dst_arg) alias_bases.emplace(fused_dst_arg, fused_dst_alias);
     TagUntaggedMemOps(fn, alias_bases, fused_dst_alias);
   }
-  if (simd_width >= 2U && !packed) jit_detail::DisableFnLoopVectorization(*fn);
-  if (warm_fn != nullptr) {
-    EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
-              stage_ir, simd_width, fused_sum_double, use_opt_facts, guards,
-              frame_columns, StageVariant::kDenseWarm, warm_fn, tail_fn,
-              wp_all_unchecked);
-  }
-  if (emit_tail_body) {
-    EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
-              stage_ir, simd_width, fused_sum_double, use_opt_facts, guards,
-              frame_columns, StageVariant::kDenseTail, tail_fn, nullptr,
-              wp_all_unchecked);
-  }
-  if (gen_fn != nullptr) {
-    EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
-              stage_ir, simd_width, fused_sum_double, use_opt_facts, guards,
-              frame_columns, StageVariant::kSelectedGen, gen_fn, nullptr,
-              wp_all_unchecked);
+  if (simd_width >= 2U && !packed && !is_single_gen) {
+    jit_detail::DisableFnLoopVectorization(*fn);
   }
   if (fused_replay_fn != nullptr) {
     EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
               stage_ir, /*simd_width=*/0, /*fused_sum_double=*/true,
               use_opt_facts, guards, frame_columns, StageVariant::kFusedReplay,
-              fused_replay_fn, nullptr, wp_all_unchecked);
+              fused_replay_fn, wp_all_unchecked);
   }
 }
 
@@ -11297,11 +11359,27 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
 
 bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                                   string_view fn_name, unsigned simd_width,
-                                  bool weighted_only, LFn* precreated_outer) {
+                                  GroupAggMode mode, LFn* precreated_outer,
+                                  LFn* shared_gen_fn) {
   const AggStateLayout layout = AggStateLayout::Build(specs);
   if (layout.record_bytes == 0 || layout.fields.size() != specs.size()) {
     return false;
   }
+  const bool is_entry = mode == GroupAggMode::kEntry;
+  const bool is_single_mode = mode == GroupAggMode::kSingle;
+  const bool weighted_only = mode == GroupAggMode::kWeighted;
+  bool has_sum_double = false;
+  size_t non_cs_count = 0;
+  for (const auto& sp : specs) {
+    has_sum_double |= sp.kind == Agg::kSumDouble;
+    if (sp.kind != Agg::kCountStar) ++non_cs_count;
+  }
+  // Bound single-group SSA-PHI promotion to what fits in physical GPRs without
+  // spilling (each SUM(i64) holds tile+run+col state; multi-agg SUM(double)
+  // calls TinylambExactAddBits which clobbers caller-saved GPRs and duplicates
+  // EmitExactAdd). Wider specs update the L1-hot `rec0` directly in `_gen`.
+  const bool enable_single =
+      non_cs_count <= 3 && (!has_sum_double || specs.size() == 1);
   // state_buf is disjoint read-modify-write storage; input arrays may alias
   // each other (e.g. SUM(x) and MIN(x)), so inputs get readonly only.
   LFn* outer = precreated_outer;
@@ -11324,39 +11402,69 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       *state_buf = it++, *mapping = it++, *offset = it++, *weights = it++,
       *flags_arg = it++;
   u.Entry(outer);
-  // Early L18: outline the rare weighted-run loop (`weights != nullptr`) into a
-  // separate `internal noinline` function before loading column descriptors so
-  // `unit_weight` unswitching does not inflate RegAllocGreedy in the hot
-  // unweighted kernel.
-  LFn* weighted_fn = nullptr;
-  const string weighted_name =
-      weighted_only ? string{} : string(fn_name) + "_weighted_cold";
-  if (!weighted_only) {
-    weighted_fn = u.CreateFn(
+  // L18: split group-agg into dense unweighted multi-group entry (`kEntry`),
+  // single-group SSA-PHI / K5b (`_single`), general selected/nullable-gid
+  // (`_gen`), and weighted-run (`_weighted_cold`) before loading column
+  // descriptors so RegAllocGreedy isolates each loop's live set.
+  auto make_ga_helper = [&](const string& name, bool is_cold) -> LFn* {
+    LFn* h = u.CreateFn(
         u.i64, {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.i64},
-        weighted_name, LFn::InternalLinkage, {4}, {0, 2, 3, 5, 7}, {},
+        name, LFn::InternalLinkage, {4}, {0, 2, 3, 5, 7}, {},
         {0, 2, 3, 4, 5, 7});
-    weighted_fn->addFnAttr(llvm::Attribute::NoInline);
-    weighted_fn->addFnAttr(llvm::Attribute::Cold);
-    weighted_fn->addFnAttr(llvm::Attribute::NoUnwind);
-    weighted_fn->addFnAttr(llvm::Attribute::WillReturn);
+    h->addFnAttr(llvm::Attribute::NoInline);
+    if (is_cold) h->addFnAttr(llvm::Attribute::Cold);
+    h->addFnAttr(llvm::Attribute::NoUnwind);
+    h->addFnAttr(llvm::Attribute::WillReturn);
+    return h;
+  };
+  auto emit_ga_tail_fwd = [&](LFn* target) {
+    llvm::SmallVector<Val*, 9> fwd;
+    for (auto& arg : outer->args()) fwd.push_back(&arg);
+    auto* tc = u.b.CreateCall(target, fwd);
+    tc->setTailCallKind(llvm::CallInst::TCK_Tail);
+    Ret(u, tc);
+  };
+  LFn* weighted_fn = nullptr;
+  LFn* single_fn = nullptr;
+  LFn* gen_fn = shared_gen_fn;
+  const string weighted_name =
+      is_entry ? string(fn_name) + "_weighted_cold" : string{};
+  const string single_name =
+      (is_entry && enable_single) ? string(fn_name) + "_single" : string{};
+  const string gen_name = is_entry ? string(fn_name) + "_gen" : string{};
+  if (is_entry) {
+    weighted_fn = make_ga_helper(weighted_name, /*is_cold=*/true);
+    gen_fn = make_ga_helper(gen_name, /*is_cold=*/false);
     BB* unit_bb = u.BB(outer, "ga.unit");
     BB* weighted_bb = u.BB(outer, "ga.weighted");
     CBr(u, u.b.CreateIsNull(weights), unit_bb, weighted_bb, u.LikelyWeights());
     SetIP(u, weighted_bb);
-    llvm::SmallVector<Val*, 9> fwd;
-    for (auto& arg : outer->args()) fwd.push_back(&arg);
-    auto* tc = u.b.CreateCall(weighted_fn, fwd);
-    tc->setTailCallKind(llvm::CallInst::TCK_Tail);
-    Ret(u, tc);
+    emit_ga_tail_fwd(weighted_fn);
     SetIP(u, unit_bb);
-    weights = nullptr;
+    if (enable_single) {
+      single_fn = make_ga_helper(single_name, /*is_cold=*/false);
+      BB* single_bb = u.BB(outer, "ga.single.go");
+      BB* multi_bb = u.BB(outer, "ga.multi");
+      CBr(u, u.b.CreateIsNull(gids), single_bb, multi_bb);
+      SetIP(u, single_bb);
+      emit_ga_tail_fwd(single_fn);
+      SetIP(u, multi_bb);
+    }
+    Val* need_gen = enable_single ? u.b.CreateIsNotNull(mapping)
+                                  : u.Or(u.b.CreateIsNull(gids),
+                                         u.b.CreateIsNotNull(mapping));
+    BB* gen_bb = u.BB(outer, "ga.gen.go");
+    BB* dense_bb = u.BB(outer, "ga.dense");
+    CBr(u, need_gen, gen_bb, dense_bb, u.UnlikelyWeights());
+    SetIP(u, gen_bb);
+    emit_ga_tail_fwd(gen_fn);
+    SetIP(u, dense_bb);
   }
+  if (!weighted_only) weights = nullptr;
   // Hoist per-aggregate column descriptors once outside the row loop, loading
   // only slots actually referenced so callers may pass null for unused arrays.
   vector<Val*> col_vals(specs.size(), nullptr);
   vector<Val*> col_nulls(specs.size(), nullptr);
-  bool has_sum_double = false;
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
     if (spec.nullable && spec.kind != Agg::kCountStar)
@@ -11364,7 +11472,6 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr) {
       col_vals[a] = u.LoadAt(u.ptr, values, u.I64(a));
     }
-    has_sum_double |= spec.kind == Agg::kSumDouble;
   }
   LFn* fn = outer;
   if (!has_sum_double) {
@@ -11377,15 +11484,13 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addFnAttr(llvm::Attribute::NoFree);
   }
-  BB *gen_entry = u.BB(fn, "gen.entry"), *done = u.BB(fn, "done");
   auto* packed = u.And(flags_arg, u.I64(1));
   auto* enable_pf = u.Ne(u.And(flags_arg, u.I64(2)), u.I64(0));
-  auto* is_single = u.b.CreateIsNull(gids);
-  auto* dense = u.b.CreateIsNull(mapping);
-  constexpr uint64_t kGroupAggPrefetchDistance = 8;
-  auto* prefetch_fn = u.Intrinsic(Intr::prefetch, {u.ptr});
-  Val* can_pf = u.And(u.Not(is_single), enable_pf);
-  Val* pf_dist = u.I64(kGroupAggPrefetchDistance);
+  Val* is_single = is_entry ? static_cast<Val*>(BFalse(u))
+                            : (is_single_mode ? static_cast<Val*>(BTrue(u))
+                                              : u.b.CreateIsNull(gids));
+  Val* dense =
+      is_entry ? static_cast<Val*>(BTrue(u)) : u.b.CreateIsNull(mapping);
   auto* f64 = u.b.getDoubleTy();
   auto* wide = u.b.getInt128Ty();
   auto* null_ptr = llvm::ConstantPointerNull::get(u.b.getPtrTy());
@@ -11409,23 +11514,32 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     u.Store(u.Or(w, u.Sel(cond, u.I64(uint64_t{1} << (bit & 63U)), u.I64(0))),
             p);
   };
-  BB* dispatch_bb = u.b.GetInsertBlock();
+  auto apply_group_agg_alias = [&] {
+    llvm::MDBuilder mdb(*u.ctx);
+    auto* domain = mdb.createAliasScopeDomain("tinylamb.group_agg");
+    auto* in_md =
+        llvm::MDNode::get(*u.ctx, {mdb.createAliasScope("in", domain)});
+    auto* state_md =
+        llvm::MDNode::get(*u.ctx, {mdb.createAliasScope("state", domain)});
+    std::unordered_map<const Val*, AliasTag> alias_bases;
+    const AliasTag in_tag{in_md, state_md};
+    const AliasTag state_tag{state_md, in_md};
+    for (const Val* p : {gids, values, nulls, mapping, weights}) {
+      if (p) alias_bases.emplace(p, in_tag);
+    }
+    for (size_t a = 0; a < specs.size(); ++a) {
+      if (col_vals[a]) alias_bases.emplace(col_vals[a], in_tag);
+      if (col_nulls[a]) alias_bases.emplace(col_nulls[a], in_tag);
+    }
+    alias_bases.emplace(state_buf, state_tag);
+    TagUntaggedMemOps(fn, alias_bases, state_tag);
+  };
   bool emitted_k5b = false;
-  Val* gen_start = u.I64(0);
-  size_t non_cs_count = 0;
-  for (const auto& sp : specs) {
-    if (sp.kind != Agg::kCountStar) ++non_cs_count;
-  }
-  // Bound single-group SSA-PHI promotion to what fits in physical GPRs without
-  // spilling (each SUM(i64) holds tile+run+col state; multi-agg SUM(double)
-  // calls TinylambExactAddBits which clobbers caller-saved GPRs and duplicates
-  // EmitExactAdd). Wider specs update the L1-hot `rec0` directly in `loop`.
-  const bool enable_single = !weighted_only && non_cs_count <= 3 &&
-                             (!has_sum_double || specs.size() == 1);
-  if (enable_single) {
+  if (is_single_mode) {
     BB* single_check = u.BB(fn, "single.check");
     BB* single_entry = u.BB(fn, "single.entry");
-    CBr(u, is_single, single_check, gen_entry);
+    BB* single_fallback = u.BB(fn, "single.fallback");
+    Br(u, single_check);
 
     // L9/L6/K5a single-group (gids == nullptr, unit weight) fast path: skip
     // loading all-zero gids, promote accumulators to SSA PHIs (1 load at entry,
@@ -11498,7 +11612,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     // Never mutate an in-place ExactF64Sum* alongside a fallible aggregate in
     // the same uncheckpointed tile.
     can_single = u.And(can_single, u.Not(u.And(any_exact_ptr, any_can_reject)));
-    CBr(u, can_single, single_entry, gen_entry, u.LikelyWeights());
+    CBr(u, can_single, single_entry, single_fallback, u.LikelyWeights());
 
     SetIP(u, single_entry);
     // K5b fast path for single-group ExactF64Sum* (gids == nullptr, unit
@@ -12000,7 +12114,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     // Hand the failing tile to the row-wise general loop at tile_start so the
     // caller receives the exact failing row (no repeated 1024-row rescans) and
     // zero stores happen when tile_start == 0 and row 0 fails.
-    CBr(u, u.Eq(tile_start, u.I64(0)), gen_entry, single_partial);
+    CBr(u, u.Eq(tile_start, u.I64(0)), single_fallback, single_partial);
     SetIP(u, single_partial);
     Br(u, single_commit);
     SetIP(u, single_done);
@@ -12060,22 +12174,35 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
         set_bit_if(rec0, layout.non_empty_offset, f.non_empty_bit, any_new);
       }
     }
-    BB* commit_end = u.b.GetInsertBlock();
-    CBr(u, resume_gen, gen_entry, single_ret, u.UnlikelyWeights());
+    BB* single_resume = u.BB(fn, "single.resume");
+    CBr(u, resume_gen, single_resume, single_ret, u.UnlikelyWeights());
     SetIP(u, single_ret);
     Ret(u, count);
-
-    SetIP(u, gen_entry);
-    auto* gen_start_phi = u.b.CreatePHI(u.i64, 4, "gen_start");
-    gen_start_phi->addIncoming(u.I64(0), dispatch_bb);
-    gen_start_phi->addIncoming(u.I64(0), single_check);
-    gen_start_phi->addIncoming(u.I64(0), single_reject);
-    gen_start_phi->addIncoming(tile_start, commit_end);
-    gen_start = gen_start_phi;
-  } else {
-    Br(u, gen_entry);
-    SetIP(u, gen_entry);
+    SetIP(u, single_fallback);
+    auto* fb_call =
+        u.b.CreateCall(gen_fn, {null_ptr, count, values, nulls, state_buf,
+                                mapping, offset, null_ptr, flags_arg});
+    fb_call->setTailCallKind(llvm::CallInst::TCK_Tail);
+    Ret(u, fb_call);
+    SetIP(u, single_resume);
+    Val* rem_rows = u.Sub(count, tile_start);
+    Val* res = u.b.CreateCall(
+        gen_fn, {null_ptr, rem_rows, values, nulls, state_buf, mapping,
+                 u.Add(offset, tile_start), null_ptr, flags_arg});
+    Ret(u, u.Sel(u.Eq(res, u.I64(UINT64_MAX)), u.I64(UINT64_MAX),
+                 u.Add(tile_start, res)));
+    apply_group_agg_alias();
+    if (emitted_k5b) jit_detail::DisableFnLoopVectorization(*fn);
+    return true;
   }
+  BB *gen_entry = u.BB(fn, "gen.entry"), *done = u.BB(fn, "done");
+  Br(u, gen_entry);
+  SetIP(u, gen_entry);
+  constexpr uint64_t kGroupAggPrefetchDistance = 8;
+  Val* pf_dist = u.I64(kGroupAggPrefetchDistance);
+  Val* can_pf = u.And(u.Not(is_single), enable_pf);
+  auto* prefetch_fn =
+      weighted_only ? nullptr : u.Intrinsic(Intr::prefetch, {u.ptr});
   // `unit_weight` is unswitched at `outer` entry: `!weighted_only` emits only
   // the unweighted `loop` (no weight load, run-straddle check, i128 multiply
   // in kSumInt64, or weight == 1 guard in kSumDouble); `weighted_only` emits
@@ -12088,7 +12215,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     BB* error = u.BB(fn, is_unit_weight ? "reject" : "reject.w");
     SetIP(u, loop);
     auto* i = u.b.CreatePHI(u.i64, 2, "logical_row");
-    i->addIncoming(gen_start, gen_entry);
+    i->addIncoming(u.I64(0), gen_entry);
     CBr(u, u.Ult(i, count), body, done);
     SetIP(u, body);
     auto* logical = u.Add(i, offset);
@@ -12312,35 +12439,142 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   }
   SetIP(u, done);
   Ret(u, count);
-  {
-    llvm::MDBuilder mdb(*u.ctx);
-    auto* domain = mdb.createAliasScopeDomain("tinylamb.group_agg");
-    auto* in_md =
-        llvm::MDNode::get(*u.ctx, {mdb.createAliasScope("in", domain)});
-    auto* state_md =
-        llvm::MDNode::get(*u.ctx, {mdb.createAliasScope("state", domain)});
-    std::unordered_map<const Val*, AliasTag> alias_bases;
-    const AliasTag in_tag{in_md, state_md};
-    const AliasTag state_tag{state_md, in_md};
-    for (const Val* p : {gids, values, nulls, mapping, weights}) {
-      if (p) alias_bases.emplace(p, in_tag);
-    }
-    for (size_t a = 0; a < specs.size(); ++a) {
-      if (col_vals[a]) alias_bases.emplace(col_vals[a], in_tag);
-      if (col_nulls[a]) alias_bases.emplace(col_nulls[a], in_tag);
-    }
-    alias_bases.emplace(state_buf, state_tag);
-    TagUntaggedMemOps(fn, alias_bases, state_tag);
-  }
-  if (emitted_k5b) jit_detail::DisableFnLoopVectorization(*fn);
+  apply_group_agg_alias();
   if (weighted_fn != nullptr &&
       !EmitGroupAgg(specs, weighted_name, /*simd_width=*/0,
-                    /*weighted_only=*/true, weighted_fn)) {
+                    GroupAggMode::kWeighted, weighted_fn)) {
+    return false;
+  }
+  if (is_entry && gen_fn != nullptr &&
+      !EmitGroupAgg(specs, gen_name, /*simd_width=*/0, GroupAggMode::kGen,
+                    gen_fn)) {
+    return false;
+  }
+  if (single_fn != nullptr &&
+      !EmitGroupAgg(specs, single_name, simd_width, GroupAggMode::kSingle,
+                    single_fn, gen_fn)) {
     return false;
   }
   return true;
 }
 }  // namespace
+
+JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
+    Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
+    bool* permanent_error) const {
+  *permanent_error = false;
+  if (!recipe) {
+    *permanent_error = true;
+    return nullptr;
+  }
+  const StageRecipe& r = *recipe;
+  CodegenBuilder::StageVariant sv = CodegenBuilder::StageVariant::kSingleHot;
+  const char* sym = "tinylamb_scalar_stage";
+  if (v == Variant::kWarm) {
+    sv = CodegenBuilder::StageVariant::kSingleWarm;
+    sym = "tinylamb_scalar_stage_warm";
+  } else if (v == Variant::kGen) {
+    sv = CodegenBuilder::StageVariant::kSingleGen;
+    sym = "tinylamb_scalar_stage_gen";
+  }
+  const unsigned v_simd_w = v == Variant::kGen ? 0U : simd_width;
+  const LambScalar* flt = r.filter ? &*r.filter : nullptr;
+  const StageOptResult* flt_opt =
+      (r.use_opt_facts && r.filter) ? &r.filter_opt : nullptr;
+  const span<const StageOptResult> p_opts =
+      r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
+                      : span<const StageOptResult>{};
+  IrUnit unit(sym);
+  CodegenBuilder(unit).EmitStage(
+      r.program_ptrs, flt, {}, {}, r.links, r.decimal_spans, r.stage_ir,
+      v_simd_w, /*fused_sum_double=*/false, r.use_opt_facts, nullptr, {}, sv,
+      nullptr, r.wp_all_unchecked, flt_opt, p_opts);
+  ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
+  auto handle = unit.Compile(sym, tier);
+  if (!handle) return nullptr;
+  StageFn fn = handle->Lookup<StageFn>(sym);
+  if (!fn) {
+    *permanent_error = true;
+    return nullptr;
+  }
+  *out_jit = std::move(handle);
+  return fn;
+}
+
+JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::EnsureVariant(
+    Variant v) noexcept {
+  const auto vidx = static_cast<size_t>(v);
+  if (vidx >= kVariantCount) return nullptr;
+  const auto failed_is_suppressed = [&](uint64_t failed_ep) noexcept {
+    return failed_ep == UINT64_MAX ||
+           (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
+                                               std::memory_order_acquire));
+  };
+  if (failed_is_suppressed(
+          variant_failed_epoch[vidx].load(std::memory_order_acquire))) {
+    return nullptr;
+  }
+  const auto& mem_budget = ProcessMemoryBudget::Global();
+  const size_t col_limit = mem_budget.ColumnarPoolLimit();
+  if ((col_limit != 0 &&
+       col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+      (mem_budget.Limit() != 0 &&
+       mem_budget.Limit() <
+           jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+    return nullptr;
+  }
+  const auto* cancel_flag = ThreadStatementCancelFlag();
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+  const int64_t deadline_ns = ThreadStatementDeadlineNs();
+  if (deadline_ns != 0 &&
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+              .count() >= deadline_ns) {
+    return nullptr;
+  }
+  std::unique_lock lk(variant_mu_, std::try_to_lock);
+  if (!lk.owns_lock()) return nullptr;
+  if (StageFn existing = variant_fns[vidx].load(std::memory_order_relaxed)) {
+    return existing;
+  }
+  const uint64_t epoch_before =
+      jit_detail::g_jit_reclaim_epoch.load(std::memory_order_acquire);
+  if (failed_is_suppressed(
+          variant_failed_epoch[vidx].load(std::memory_order_relaxed))) {
+    return nullptr;
+  }
+  StageFn fn = nullptr;
+  size_t charged_bytes = 0;
+  try {
+    InitializeLlvm();
+    shared_ptr<const jit_detail::CompiledModuleHandle> handle;
+    bool permanent_error = false;
+    fn = CompileVariantUnlocked(v, &handle, &permanent_error);
+    if (!fn || !handle) {
+      variant_failed_epoch[vidx].store(
+          permanent_error ? UINT64_MAX : epoch_before,
+          std::memory_order_release);
+      return nullptr;
+    }
+    charged_bytes = handle->ChargedBytes();
+    variant_jits[vidx] = std::move(handle);
+    variant_fns[vidx].store(fn, std::memory_order_release);
+    variant_failed_epoch[vidx].store(0, std::memory_order_release);
+  } catch (...) {
+    variant_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
+    return nullptr;
+  }
+  lk.unlock();
+  if (charged_bytes > 0 && !cache_key.empty()) {
+    try {
+      (void)Int64KernelsCache().AddEntryBytes(cache_key, this, charged_bytes);
+    } catch (...) {
+    }
+  }
+  return fn;
+}
 
 namespace jit_detail {
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
@@ -12402,9 +12636,12 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Lookup(
 #else
 namespace {
 string BuildGroupAggCacheKey(span<const JitGroupAggSpec> specs,
-                             jit_detail::JitCompileTier tier) {
+                             jit_detail::JitCompileTier tier,
+                             uint16_t prefer_w) {
   string key = "GA;t=" + Str(tier) +
-               ";no=" + (jit_detail::IsJitOptDisabled() ? '1' : '0') + ";";
+               ";no=" + (jit_detail::IsJitOptDisabled() ? '1' : '0') +
+               ";pw=" + static_cast<char>('0' + PreferWidthCacheTag(prefer_w)) +
+               ";";
   key.reserve(specs.size() * 12 + 16);
   for (const auto& sp : specs) {
     key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
@@ -12423,7 +12660,9 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Lookup(
   }
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-  auto impl = group_agg_cache.Lookup(BuildGroupAggCacheKey(specs, tier));
+  const uint16_t prefer_w = jit_detail::PreferJitVectorWidth();
+  auto impl =
+      group_agg_cache.Lookup(BuildGroupAggCacheKey(specs, tier, prefer_w));
   return impl ? optional<JitGroupAggKernel>(
                     JitGroupAggKernel(std::move(impl), /*cache_hit=*/true))
               : std::nullopt;
@@ -12436,7 +12675,8 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
   }
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-  const string key = BuildGroupAggCacheKey(specs, tier);
+  const uint16_t prefer_w = jit_detail::PreferJitVectorWidth();
+  const string key = BuildGroupAggCacheKey(specs, tier, prefer_w);
   bool cache_hit = false;
   auto impl = group_agg_cache.GetOrCompile(
       key,
@@ -12448,12 +12688,13 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
         if (tier != jit_detail::JitCompileTier::kTierD && specs.size() == 1 &&
             specs[0].kind == Agg::kSumDouble) {
           if (const auto feats = jit_detail::TryGetHostTargetFeaturesLE())
-            ga_simd_w = jit_detail::SimdLaneWidth64(*feats);
+            ga_simd_w = jit_detail::SimdLaneWidth64(*feats, prefer_w);
         }
         if (!CodegenBuilder(u).EmitGroupAgg(specs, "tinylamb_group_agg_exec",
                                             ga_simd_w)) {
           return nullptr;
         }
+        ApplyPreferVectorWidth(*u.mod, tier, prefer_w);
         auto jit = u.Compile("tinylamb_group_agg", tier);
         auto fn = jit ? jit->Lookup<Impl::ExecFn>("tinylamb_group_agg_exec")
                       : nullptr;

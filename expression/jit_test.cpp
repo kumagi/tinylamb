@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cfenv>
 #include <chrono>
@@ -41,6 +42,7 @@
 #include "common/random_string.hpp"
 #include "common/regex_guard.hpp"
 #include "common/scope_exit.hpp"
+#include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -60,6 +62,11 @@
 #include "type/date.hpp"
 
 namespace tinylamb {
+
+static bool WarmStage(const std::optional<JitInt64Kernels>& k,
+                      uint8_t variant = 0) noexcept {
+  return k.has_value() && k->WarmStageVariantForTest(variant);
+}
 
 static LambScalar AffineStage() {
   using enum LambScalar::Kind;
@@ -89,7 +96,7 @@ TEST(JitTest, DumpPairsStageAndGroupIRBeforeAndAfterOptimization) {
   const JitGroupAggSpec specs[] = {
       {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
 
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(AffineStage()));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(AffineStage())));
   ASSERT_TRUE(JitGroupAggKernel::Compile(specs));
 
   bool stage = false, group = false;
@@ -3587,17 +3594,19 @@ TEST(JitTest, TightPoolReusesResidentCodeAndDefersColdCompilation) {
   cache.Reclaim(SIZE_MAX);
   const auto cached = PredicateStage(BinaryOperation::kLessThan);
   const auto fresh = PredicateStage(BinaryOperation::kGreaterThan);
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(cached).has_value());
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(cached)));
 
   budget.SetColumnarPoolLimitForTest(
       jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes - 1);
   auto hit = JitInt64Kernels::CompileStage(cached);
   auto miss = JitInt64Kernels::CompileStage(fresh);
+  const bool hit_warm = WarmStage(hit);
+  const bool miss_warm = WarmStage(miss);
   budget.SetColumnarPoolLimitForTest(saved);
 
-  EXPECT_TRUE(hit.has_value());
-  EXPECT_FALSE(miss.has_value());
-  EXPECT_TRUE(JitInt64Kernels::CompileStage(fresh).has_value());
+  EXPECT_TRUE(hit_warm);
+  EXPECT_FALSE(miss_warm);
+  EXPECT_TRUE(WarmStage(JitInt64Kernels::CompileStage(fresh)));
 }
 
 TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
@@ -3638,7 +3647,7 @@ TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
     }
     uniq.SyncSlotCounts();
     auto dk = JitInt64Kernels::CompileStage(uniq);
-    if (dk.has_value() &&
+    if (WarmStage(dk) &&
         dk->RunStage(&in, lits.data(), nullptr, 1, &v, &n) == 1U && n == 0U) {
       distinct_out[wid] = v;
       held_kernels[wid] = std::move(*dk);
@@ -4672,10 +4681,10 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
   const JitPackedLayout layout{.bits = 12};
   const uint8_t col_map[] = {0};
 
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(affine));
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(dbl_stage));
-  ASSERT_TRUE(JitInt64Kernels::CompileSelection(pred));
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(affine, &pred));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(affine)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(dbl_stage)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileSelection(pred)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(affine, &pred)));
   ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
       pred, std::span(&layout, 1), col_map));
 
@@ -4689,9 +4698,11 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
     const auto& opt = opt_files[i];
     ExpectCommonIrInvariants(pre, "stage.pre." + std::to_string(i));
     ExpectCommonIrInvariants(opt, "stage.ll." + std::to_string(i));
-    EXPECT_NE(pre.find("!prof"), std::string::npos) << "stage.pre." << i;
-    EXPECT_NE(pre.find("branch_weights"), std::string::npos)
-        << "stage.pre." << i;
+    if (i != 2) {
+      EXPECT_NE(pre.find("!prof"), std::string::npos) << "stage.pre." << i;
+      EXPECT_NE(pre.find("branch_weights"), std::string::npos)
+          << "stage.pre." << i;
+    }
     if (opt.find("!prof") != std::string::npos) ++prof_opt_count;
 
     // M11: no `*_inner` alwaysinline trampoline; `!alias.scope`/`!noalias` and
@@ -4774,7 +4785,7 @@ TEST(JitTest, Step0WideStageUsesAliasScopeMetadataAndMatchesResults) {
   std::vector<const LambScalar*> progs(kOutputs, &affine);
 
   auto kernel = JitInt64Kernels::CompileStage(progs);
-  ASSERT_TRUE(kernel.has_value());
+  ASSERT_TRUE(WarmStage(kernel));
 
   const auto pre_files = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
   const auto opt_files = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
@@ -4888,7 +4899,7 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
                         &len_upper, &concat3, &lit_coalesce, &num_add,
                         &num_cmp_and_add, &num_div, &ln_dbl}) {
     ASSERT_TRUE(p->Valid());
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(*p));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(*p)));
   }
 
   std::string all_pre;
@@ -5091,7 +5102,10 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
     } else {
       saw_int_ga = true;
       for (const auto& blk : ParseIrBlocks(outer)) {
-        if (blk.label == "entry" || blk.label == "ga.unit") continue;
+        if (blk.label == "entry" || blk.label == "ga.unit" ||
+            blk.label == "ga.multi" || blk.label == "ga.dense") {
+          continue;
+        }
         EXPECT_EQ(blk.body.find("load ptr"), std::string::npos) << blk.label;
       }
     }
@@ -5446,9 +5460,9 @@ TEST(JitTest, Step0LookupNeverCompilesAndCacheHoldsOver64Kernels) {
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), before);
   if (!JitInt64Kernels::Available()) return;
 
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(stage).has_value());
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(progs, &pred).has_value());
-  ASSERT_TRUE(JitInt64Kernels::CompileSelection(pred).has_value());
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(progs, &pred)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileSelection(pred)));
   ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
                   pred, std::span(&layout, 1), col_map)
                   .has_value());
@@ -5719,18 +5733,18 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
         jit_detail::TotalJitCompilesByTierForTest(Tier::kTierD)};
   };
   const auto stage = AffineStage();
-  const JitPackedLayout pk_layout{.bits = 12};
-  const uint8_t pk_map[] = {0};
-  const auto pk_pred = PredicateStage(BinaryOperation::kLessThan);
+  const LambScalar str_eq(
+      {{LambScalar::Kind::kInput, 0, 0, {}, ValueType::kVarChar},
+       {LambScalar::Kind::kInput, 1, 0, {}, ValueType::kVarChar},
+       {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kEquals}});
   const JitGroupAggSpec ga_specs[] = {
       {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
 
   // Pure fixed-width stages (explicit SIMD) and group-agg default to Tier A;
-  // non-SIMD stages (e.g. packed selection) default to Tier B (O2).
+  // non-SIMD stages (e.g. string equality) default to Tier B (O2).
   const auto c1 = counts();
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
-  ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
-      pk_pred, std::span(&pk_layout, 1), pk_map));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(str_eq)));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   const auto c2 = counts();
   EXPECT_EQ(c2[0] - c1[0], 2U);
@@ -5741,7 +5755,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   {
     const ScopedTier force_d(Tier::kTierD);
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
     EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   }
@@ -5757,18 +5771,17 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
 
   // TINYLAMB_JIT_TIER=b forces Tier B onto both stage and group-agg;
   // TINYLAMB_JIT_TIER=a hits the default Tier A stage and forces Tier A onto
-  // the packed (non-SIMD) stage.
+  // the string (non-SIMD) stage.
   {
     const ScopedEnvVar env_b("TINYLAMB_JIT_TIER", "b");
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   }
   {
     const ScopedEnvVar env_a("TINYLAMB_JIT_TIER", "a");
     EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
-    ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
-        pk_pred, std::span(&pk_layout, 1), pk_map));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(str_eq)));
   }
   const auto c4 = counts();
   EXPECT_EQ(c4[0] - c3[0], 1U);
@@ -5807,9 +5820,9 @@ TEST(JitTest, M5TierALeanPipelineSkipsLoopVectorize) {
       jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA);
   {
     const ScopedTier force_a(Tier::kTierA);
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(bitnot));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(affine));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(dbl_add));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(bitnot)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(affine)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(dbl_add)));
   }
 
   EXPECT_EQ(jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA) - a_before,
@@ -5874,11 +5887,11 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
   IrDumpCapture dump;
   {
     const ScopedTier force_d(Tier::kTierD);
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(affine));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(bitnot));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(text_cmp));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(num_cmp));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(wide_progs));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(affine)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(bitnot)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(text_cmp)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(num_cmp)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(wide_progs)));
     ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
         packed_pred, std::span(&packed_layout, 1), packed_map));
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
@@ -5934,7 +5947,7 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
   {
     const ScopedEnvVar no_opt("TINYLAMB_JIT_DISABLE_OPT", "1");
     const ScopedTier force_d(Tier::kTierD);
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(wide_progs));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(wide_progs)));
   }
   const auto noopt_pre =
       dump_noopt.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
@@ -6918,11 +6931,11 @@ TEST(JitTest, U3PackedDecimalDirectLoadIrAndZeroArenaLeafAlloc) {
   auto k_pair = JitInt64Kernels::CompileStage(cmp_pair, nullptr, f_pair);
   auto k_add64 = JitInt64Kernels::CompileStage(add_lit, nullptr, f_d64);
   auto k_pass128 = JitInt64Kernels::CompileStage(passthrough, nullptr, f_d128);
-  ASSERT_TRUE(k_cmp64);
-  ASSERT_TRUE(k_cmp128);
-  ASSERT_TRUE(k_pair);
-  ASSERT_TRUE(k_add64);
-  ASSERT_TRUE(k_pass128);
+  ASSERT_TRUE(WarmStage(k_cmp64));
+  ASSERT_TRUE(WarmStage(k_cmp128));
+  ASSERT_TRUE(WarmStage(k_pair));
+  ASSERT_TRUE(WarmStage(k_add64));
+  ASSERT_TRUE(WarmStage(k_pass128));
 
   const auto pre_files = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
   const auto opt_files = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
@@ -7423,8 +7436,8 @@ TEST(JitTest, U3VarCharDirectSliceCompareIrAvoidsCompareTextHelper) {
                          {kBinary, 0, 1, op, VT::kInt64}}};
     ASSERT_TRUE(cc.Valid());
     ASSERT_TRUE(cl.Valid());
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(cc));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(cl));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(cc)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(cl)));
   }
   const LambScalar nullif_cc{{{kInput, 0, 0, {}, VT::kVarChar},
                               {kInput, 1, 0, {}, VT::kVarChar},
@@ -7435,9 +7448,9 @@ TEST(JitTest, U3VarCharDirectSliceCompareIrAvoidsCompareTextHelper) {
   const LambScalar lit_lit{{{kFrameSlot, 0, 0, {}, VT::kVarChar},
                             {kFrameSlot, 1, 0, {}, VT::kVarChar},
                             {kBinary, 0, 1, Op::kLessThan, VT::kInt64}}};
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(nullif_cc));
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(nullif_cl));
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(lit_lit));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(nullif_cc)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(nullif_cl)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(lit_lit)));
 
   const auto pre_files = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
   const auto opt_files = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
@@ -7473,8 +7486,8 @@ TEST(JitTest, U3VarCharDirectSliceCompareIrAvoidsCompareTextHelper) {
   const LambScalar not_like_cl{{{kInput, 0, 0, {}, VT::kVarChar},
                                 {kFrameSlot, 0, 0, {}, VT::kVarChar},
                                 {kBinary, 0, 1, Op::kNotLike, VT::kInt64}}};
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(like_cc));
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(not_like_cl));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(like_cc)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(not_like_cl)));
   const auto like_pre =
       like_dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
   ASSERT_EQ(like_pre.size(), 2U);
@@ -8653,7 +8666,7 @@ TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
                               {kInput, 1},
                               {kBinary, 2, 3, Op::kMultiply}},
                              {2, 4}};
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(cse_sub));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(cse_sub)));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     ExpectCommonIrInvariants(pres[0], "cse_sub.pre");
@@ -8670,10 +8683,10 @@ TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
          ++pos) {
       ++count_scalar;
     }
-    // CSE deduplicates `frame[0] - x` across both roots: 1 vec in hot + 1 vec
-    // in warm, plus 1 scalar in tail_cold + 1 scalar in selected (no dupes).
-    EXPECT_EQ(count_vec, 2U);
-    EXPECT_EQ(count_scalar, 2U);
+    // CSE deduplicates `frame[0] - x` across both roots; L18 emits only the
+    // requested `kSingleHot` SIMD module (1 vec ssub, 0 scalar tail/gen).
+    EXPECT_EQ(count_vec, 1U);
+    EXPECT_EQ(count_scalar, 0U);
   }
 }
 
@@ -8845,8 +8858,8 @@ TEST(JitTest, B3DerivedFrameLikeInSetSliceHeaderAndDeferredErrors) {
   // EmitStringSliceComparison with 0 inttoptr and 0 BindLike/BindIn.
   {
     IrDumpCapture dump;
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(slice_eq));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(slice_lt));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(slice_eq)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(slice_lt)));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
     ASSERT_EQ(pres.size(), 2U);
@@ -8868,7 +8881,7 @@ TEST(JitTest, B3DerivedFrameLikeInSetSliceHeaderAndDeferredErrors) {
   // Cache-key isolation on num_derived.
   {
     (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(slice_eq));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(slice_eq)));
     auto wider = slice_eq;
     wider.num_derived = 2;
     EXPECT_FALSE(JitInt64Kernels::LookupStage(wider));
@@ -9181,7 +9194,7 @@ TEST(JitTest, B3StageProgramValidationExplainAndErrorBarrier) {
     IrDumpCapture dump;
     auto k_post =
         JitInt64Kernels::CompileStage(pure_proj, nullptr, {}, &sp_post);
-    ASSERT_TRUE(k_post);
+    ASSERT_TRUE(WarmStage(k_post));
     EXPECT_TRUE(JitInt64Kernels::LookupStage(pure_proj));
     EXPECT_FALSE(
         JitInt64Kernels::LookupStage(pure_proj, nullptr, {}, &sp_lane));
@@ -9193,7 +9206,7 @@ TEST(JitTest, B3StageProgramValidationExplainAndErrorBarrier) {
     IrDumpCapture dump;
     auto k_lane =
         JitInt64Kernels::CompileStage(pure_proj, nullptr, {}, &sp_lane);
-    ASSERT_TRUE(k_lane);
+    ASSERT_TRUE(WarmStage(k_lane));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     EXPECT_NE(pres[0].find("\nvalid:"), std::string::npos);
@@ -9401,7 +9414,7 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     ASSERT_TRUE(prog.Valid());
     IrDumpCapture dump;
     auto kernel = JitInt64Kernels::CompileStage(prog);
-    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(WarmStage(kernel));
     const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
     if (!opts.empty()) {
       ExpectCommonIrInvariants(opts[0], "divmagic.frame");
@@ -9458,7 +9471,7 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
       ASSERT_TRUE(prog.Valid());
       IrDumpCapture dump;
       auto kernel = JitInt64Kernels::CompileStage(prog);
-      ASSERT_TRUE(kernel);
+      ASSERT_TRUE(WarmStage(kernel));
       const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
       const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
       ASSERT_EQ(pres.size(), 1U);
@@ -9518,7 +9531,7 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     prog.num_derived = 1;
     ASSERT_TRUE(prog.Valid());
     auto kernel = JitInt64Kernels::CompileStage(prog);
-    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(WarmStage(kernel));
     const int64_t in_vals[] = {10, INT64_MIN, 5};
     const uint64_t nmask = uint64_t{1} << 2U;
     const LambScalar::Input in{in_vals, &nmask};
@@ -9558,11 +9571,13 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     ASSERT_TRUE(prog.Valid());
     IrDumpCapture dump;
     auto kernel = JitInt64Kernels::CompileStage(prog);
-    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(WarmStage(kernel));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
     if (!pres.empty()) {
-      EXPECT_NE(pres[0].find("icmp ule i64"), std::string::npos);
+      EXPECT_TRUE(pres[0].find("icmp ule i64") != std::string::npos ||
+                  pres[0].find("icmp ule <") != std::string::npos)
+          << pres[0];
     }
     if (!opts.empty() &&
         jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB) !=
@@ -9597,7 +9612,7 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     prog.SyncSlotCounts();
     ASSERT_TRUE(prog.Valid());
     auto kernel = JitInt64Kernels::CompileStage(prog);
-    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(WarmStage(kernel));
     const int64_t vals[] = {INT64_MIN, -1, 0, 5, INT64_MAX, 5};
     const uint64_t nmask = uint64_t{1} << 5U;
     const LambScalar::Input in{vals, &nmask};
@@ -9630,10 +9645,12 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     ASSERT_TRUE(prog.Valid());
     IrDumpCapture dump;
     auto kernel = JitInt64Kernels::CompileStage(prog);
-    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(WarmStage(kernel));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
-    EXPECT_NE(pres[0].find("icmp ule i64"), std::string::npos);
+    EXPECT_TRUE(pres[0].find("icmp ule i64") != std::string::npos ||
+                pres[0].find("icmp ule <") != std::string::npos)
+        << pres[0];
     const int64_t vals[] = {-11, -10, 0, 11'000'000, 12'000'000, 0};
     const uint64_t nmask = uint64_t{1} << 5U;
     const LambScalar::Input in{vals, &nmask};
@@ -9659,11 +9676,13 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     EXPECT_TRUE(sq.IsInlineBuiltin(1));
     IrDumpCapture dump;
     auto kernel = JitInt64Kernels::CompileStage(sq);
-    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(WarmStage(kernel));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     if (!pres.empty()) {
       ExpectCommonIrInvariants(pres[0], "sqrt.pre");
-      EXPECT_NE(pres[0].find("@llvm.sqrt.f64"), std::string::npos);
+      EXPECT_TRUE(pres[0].find("@llvm.sqrt.f64") != std::string::npos ||
+                  pres[0].find("@llvm.sqrt.v") != std::string::npos)
+          << pres[0];
       EXPECT_EQ(pres[0].find("TinylambFixedBuiltin"), std::string::npos);
     }
     const double qnan = std::numeric_limits<double>::quiet_NaN();
@@ -9729,11 +9748,13 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     EXPECT_FALSE(idiv.InstMayError(2));
     IrDumpCapture dump;
     auto kernel = JitInt64Kernels::CompileStage(idiv);
-    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(WarmStage(kernel));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     if (!pres.empty()) {
       ExpectCommonIrInvariants(pres[0], "ieeediv.pre");
-      EXPECT_NE(pres[0].find("fdiv double"), std::string::npos);
+      EXPECT_TRUE(pres[0].find("fdiv double") != std::string::npos ||
+                  pres[0].find("fdiv <") != std::string::npos)
+          << pres[0];
       EXPECT_EQ(pres[0].find("TinylambFixedBuiltin"), std::string::npos);
     }
     const double ls[] = {1.0, -1.0, 1.0, 0.0, 1e308, 6.0};
@@ -9772,7 +9793,7 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
   using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
   {
     IrDumpCapture dump;
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(date_diff));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(date_diff)));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
     ASSERT_EQ(pres.size(), 1U);
@@ -9781,8 +9802,9 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
     ExpectCommonIrInvariants(opts[0], "m3_date.ll");
     EXPECT_EQ(pres[0].find("!invariant.load"), std::string::npos);
     EXPECT_NE(pres[0].find("simd.hot.b:"), std::string::npos);
-    EXPECT_NE(pres[0].find("simd.warm.b:"), std::string::npos);
-    EXPECT_NE(pres[0].find("stage_gen.b:"), std::string::npos);
+    EXPECT_NE(pres[0].find("simd.hot.b:"), std::string::npos);
+    EXPECT_EQ(pres[0].find("simd.warm.b:"), std::string::npos);
+    EXPECT_EQ(pres[0].find("stage_gen.b:"), std::string::npos);
     for (const auto& blk : ParseIrBlocks(pres[0])) {
       if (blk.label == "simd.hot.b") {
         EXPECT_NE(blk.body.find("sub nsw <"), std::string::npos) << blk.body;
@@ -9855,15 +9877,18 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
     }
   }
 
-  // bit_count gets !range [0, 65) metadata (stripped in Tier D).
+  // Scalar bit_count gets !range [0, 65) metadata (stripped in Tier D).
   {
     const LambScalar bc({{kInput, 0},
                          Inst(kCallBuiltin, 0, 0, {}, ValueType::kInt64, {},
                               SF::kBitCount, 1)});
     ASSERT_TRUE(bc.Valid());
     IrDumpCapture dump;
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(bc));
-    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    auto k = JitInt64Kernels::CompileStage(bc);
+    ASSERT_TRUE(k);
+    ASSERT_TRUE(k->WarmStageVariantForTest(2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     EXPECT_NE(pres[0].find("!range"), std::string::npos);
   }
@@ -9875,8 +9900,8 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
                               SF::kBitCount, 1)});
     IrDumpCapture dump;
     const ScopedTier force_d(Tier::kTierD);
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(date_diff));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(bc));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(date_diff)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(bc)));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
     ASSERT_EQ(pres.size(), 2U);
@@ -9905,7 +9930,7 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
     ASSERT_TRUE(masked_add.Valid());
     IrDumpCapture dump;
     auto kernel = JitInt64Kernels::CompileStage(masked_add);
-    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(WarmStage(kernel));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     EXPECT_EQ(pres[0].find("add nsw"), std::string::npos);
@@ -9935,7 +9960,7 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
     masked_date.SyncSlotCounts();
     ASSERT_TRUE(masked_date.Valid());
     IrDumpCapture dump;
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(masked_date));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(masked_date)));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     EXPECT_EQ(pres[0].find("sub nsw"), std::string::npos);
@@ -10587,7 +10612,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     const uint64_t a_before =
         jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA);
     kernel = JitInt64Kernels::CompileStage(progs, &filter, {}, {}, &stage);
-    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(WarmStage(kernel));
     EXPECT_EQ(
         jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA) - a_before, 1U);
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
@@ -10854,7 +10879,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     PlanStageRegions(sp);
     ASSERT_TRUE(sp.rof_planned);
     auto kc = JitInt64Kernels::CompileStage(ps, &f_col, cols, {}, &sp);
-    ASSERT_TRUE(kc);
+    ASSERT_TRUE(WarmStage(kc));
     const auto fused_opts =
         fused_dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
     ASSERT_EQ(fused_opts.size(), 1U);
@@ -10900,6 +10925,7 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
     IrDumpCapture dump;
     guarded_k =
         JitInt64Kernels::CompileStage(add_stage, nullptr, {}, nullptr, &guards);
+    ASSERT_TRUE(WarmStage(guarded_k));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     EXPECT_EQ(pres[0].find("sadd.with.overflow"), std::string::npos);
@@ -10907,6 +10933,7 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
   {
     IrDumpCapture dump;
     unguarded_k = JitInt64Kernels::CompileStage(add_stage);
+    ASSERT_TRUE(WarmStage(unguarded_k));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     EXPECT_NE(pres[0].find("sadd.with.overflow"), std::string::npos);
@@ -10916,6 +10943,7 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
     const ScopedTier force_d(Tier::kTierD);
     d_guarded_k =
         JitInt64Kernels::CompileStage(add_stage, nullptr, {}, nullptr, &guards);
+    ASSERT_TRUE(WarmStage(d_guarded_k));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     EXPECT_NE(pres[0].find("sadd.with.overflow"), std::string::npos);
@@ -10960,16 +10988,16 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
 
     {
       IrDumpCapture dump;
-      ASSERT_TRUE(JitInt64Kernels::CompileStage(neg_stage, nullptr, {}, nullptr,
-                                                &n_guards));
+      ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(
+          neg_stage, nullptr, {}, nullptr, &n_guards)));
       const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
       ASSERT_EQ(pres.size(), 1U);
       EXPECT_EQ(pres[0].find("ssub.with.overflow"), std::string::npos);
     }
     {
       IrDumpCapture dump;
-      ASSERT_TRUE(JitInt64Kernels::CompileStage(date_add, nullptr, {}, nullptr,
-                                                &d_guards));
+      ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(date_add, nullptr, {},
+                                                          nullptr, &d_guards)));
       const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
       ASSERT_EQ(pres.size(), 1U);
       EXPECT_EQ(pres[0].find("sadd.with.overflow"), std::string::npos);
@@ -10996,6 +11024,7 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
     {
       IrDumpCapture dump;
       k_a = JitInt64Kernels::CompileStage(in_range, nullptr, {}, &sp);
+      ASSERT_TRUE(WarmStage(k_a));
       const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
       ASSERT_EQ(pres.size(), 1U);
       EXPECT_NE(pres[0].find("icmp ule <"), std::string::npos);
@@ -11004,6 +11033,7 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
       IrDumpCapture dump;
       const ScopedTier force_d(Tier::kTierD);
       k_d = JitInt64Kernels::CompileStage(in_range, nullptr, {}, &sp);
+      ASSERT_TRUE(WarmStage(k_d));
       const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
       ASSERT_EQ(pres.size(), 1U);
       EXPECT_NE(pres[0].find("icmp ule i64"), std::string::npos);
@@ -11836,13 +11866,17 @@ TEST(JitTest, GroupAggPrefetchMatchesScalarAcrossEdgeLengths) {
   const auto pre_files = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   ASSERT_EQ(pre_files.size(), 1U);
   ExpectCommonIrInvariants(pre_files[0], "group_agg_pf.pre");
+  const std::string hot_ga =
+      ExtractIrFunction(pre_files[0], "tinylamb_group_agg_exec");
+  ASSERT_FALSE(hot_ga.empty());
   size_t pf_calls = 0;
-  for (size_t pos = pre_files[0].find("call void @llvm.prefetch");
+  for (size_t pos = hot_ga.find("call void @llvm.prefetch");
        pos != std::string::npos;
-       pos = pre_files[0].find("call void @llvm.prefetch", pos + 1)) {
+       pos = hot_ga.find("call void @llvm.prefetch", pos + 1)) {
     ++pf_calls;
   }
-  // Record is 56B <= 64B (16B header + 40B payload), so 1 prefetch per group.
+  // Record is 56B <= 64B (16B header + 40B payload), so 1 prefetch per group
+  // in the hot dense multi-group entry function (and 1 in outlined `_gen`).
   EXPECT_EQ(pf_calls, 1U);
 
   constexpr size_t kGroups = 16;
@@ -12247,7 +12281,7 @@ TEST(JitTest, DisableOptEnvIsolatesJitCaches) {
        .nullable = false},
       {.kind = JitStageAggKind::kCountStar},
   };
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
   ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   const uint64_t before = jit_detail::TotalJitCompilesForTest();
 
@@ -12255,7 +12289,7 @@ TEST(JitTest, DisableOptEnvIsolatesJitCaches) {
     const ScopedEnvVar disable_opt("TINYLAMB_JIT_DISABLE_OPT", "1");
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
     EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
     ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
   }
   const uint64_t after_disabled = jit_detail::TotalJitCompilesForTest();
@@ -12278,17 +12312,31 @@ TEST(JitTest, JitStatsJsonRecordsSixStageCompileUsAndExecutions) {
   const LambScalar cold_stage(
       {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
       {}, {773312});
+  const LambScalar tiny_stage(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {773313});
   auto hot = JitInt64Kernels::CompileStage(hot_stage);
   auto cold = JitInt64Kernels::CompileStage(cold_stage);
+  auto tiny = JitInt64Kernels::CompileStage(tiny_stage);
   ASSERT_TRUE(hot);
   ASSERT_TRUE(cold);
+  ASSERT_TRUE(tiny);
 
-  std::vector<int64_t> xs(32, 5), out(32, 0);
-  uint64_t nf = ~0ULL;
+  std::vector<int64_t> xs(128, 5), out(128, 0);
+  std::array<uint64_t, 2> nf{~0ULL, ~0ULL};
   const LambScalar::Input in{xs.data(), nullptr};
-  ASSERT_EQ(hot->RunStage(&in, nullptr, nullptr, 16, out.data(), &nf), 16U);
-  ASSERT_EQ(hot->RunStage(&in, nullptr, nullptr, 32, out.data(), &nf), 32U);
-  ASSERT_EQ(hot->RunStage(&in, nullptr, nullptr, 0, out.data(), &nf), 0U);
+  // <64-row batches on SIMD-eligible stages execute on Tier C0 without
+  // compiling a dead kHot module.
+  ASSERT_EQ(tiny->RunStage(&in, nullptr, nullptr, 16, out.data(), nf.data()),
+            16U);
+  ASSERT_EQ(tiny->RunStage(&in, nullptr, nullptr, 32, out.data(), nf.data()),
+            32U);
+  ASSERT_EQ(hot->RunStage(&in, nullptr, nullptr, 64, out.data(), nf.data()),
+            64U);
+  ASSERT_EQ(hot->RunStage(&in, nullptr, nullptr, 128, out.data(), nf.data()),
+            128U);
+  ASSERT_EQ(hot->RunStage(&in, nullptr, nullptr, 0, out.data(), nf.data()), 0U);
+  ASSERT_TRUE(cold->WarmStageVariantForTest(0));
   jit_detail::FlushJitStatsForTest();
 
   const auto stats_path =
@@ -12301,7 +12349,7 @@ TEST(JitTest, JitStatsJsonRecordsSixStageCompileUsAndExecutions) {
   EXPECT_NE(body.find("\"tag\":\"tinylamb_scalar_stage\""), std::string::npos)
       << body;
   EXPECT_NE(body.find("\"tier\":\"A\""), std::string::npos) << body;
-  EXPECT_NE(body.find("\"compiled\":1,\"executed\":2,\"rows\":48"),
+  EXPECT_NE(body.find("\"compiled\":1,\"executed\":2,\"rows\":192"),
             std::string::npos)
       << body;
   EXPECT_NE(body.find("\"compiled\":1,\"executed\":0,\"rows\":0"),
@@ -12364,7 +12412,7 @@ TEST(JitTest, DivMagicFrameSlotSinksErrorsAndUsesPow2Simd) {
 
     IrDumpCapture dump_s;
     auto ks = JitInt64Kernels::CompileStage(prog);
-    ASSERT_TRUE(ks);
+    ASSERT_TRUE(WarmStage(ks));
     const auto pres_s =
         dump_s.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres_s.size(), 1U);
@@ -12374,7 +12422,7 @@ TEST(JitTest, DivMagicFrameSlotSinksErrorsAndUsesPow2Simd) {
 
     IrDumpCapture dump_v;
     auto kv = JitInt64Kernels::CompileStage(prog, nullptr, {}, &sp);
-    ASSERT_TRUE(kv);
+    ASSERT_TRUE(WarmStage(kv));
     const auto pres_v =
         dump_v.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     ASSERT_EQ(pres_v.size(), 1U);
@@ -12522,7 +12570,7 @@ TEST(JitTest, C9ZeroNullRmwAndBmScanAndL17SingleK5bReduce) {
   const auto pre_before_kp =
       dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
   auto kp = JitInt64Kernels::CompileStage(prj);
-  ASSERT_TRUE(kp);
+  ASSERT_TRUE(WarmStage(kp));
   const auto pre_after_kp =
       dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
   ASSERT_EQ(pre_after_kp.size(), pre_before_kp.size() + 1U);
@@ -12846,19 +12894,21 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
   size_t one_stage_bytes = 0;
   {
     auto ka = JitInt64Kernels::CompileStage(p_a);
-    ASSERT_TRUE(ka.has_value());
+    ASSERT_TRUE(WarmStage(ka));
     const auto sa = jit_detail::GetJitSlabStatsForTest();
     one_stage_bytes = sa.committed_bytes;
     ASSERT_GT(one_stage_bytes, 0U);
-    const size_t used_with_a = budget.ColumnarUsed();
     {
       const jit_detail::ScopedJitSlabCapForTest cap(one_stage_bytes);
-      EXPECT_FALSE(JitInt64Kernels::CompileStage(p_b).has_value());
+      auto kb_fail = JitInt64Kernels::CompileStage(p_b);
+      ASSERT_TRUE(kb_fail.has_value());
+      const size_t used_with_recipe = budget.ColumnarUsed();
+      EXPECT_FALSE(WarmStage(kb_fail));
       EXPECT_GT(jit_detail::GetJitSlabStatsForTest().exhaustion_count,
                 sa.exhaustion_count);
       EXPECT_EQ(jit_detail::GetJitSlabStatsForTest().committed_bytes,
                 one_stage_bytes);
-      EXPECT_EQ(budget.ColumnarUsed(), used_with_a);
+      EXPECT_EQ(budget.ColumnarUsed(), used_with_recipe);
       EXPECT_TRUE(JitInt64Kernels::LookupStage(p_a).has_value());
     }
     const int64_t x = 7;
@@ -12873,7 +12923,7 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
   {
     const jit_detail::ScopedJitSlabCapForTest cap(one_stage_bytes);
     auto kb = JitInt64Kernels::CompileStage(p_b);
-    ASSERT_TRUE(kb.has_value());
+    ASSERT_TRUE(WarmStage(kb));
     EXPECT_FALSE(JitInt64Kernels::LookupStage(p_a).has_value());
     const int64_t x = 7;
     int64_t y = 0;
@@ -12882,11 +12932,13 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
     ASSERT_EQ(kb->RunStage(&in, nullptr, nullptr, 1, &y, &nf), 1U);
     EXPECT_EQ(y, 22229);
   }
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   {
     const jit_detail::ScopedJitSlabCapForTest cap(0);
-    EXPECT_FALSE(JitInt64Kernels::CompileStage(p_a).has_value());
+    auto ka_fail = JitInt64Kernels::CompileStage(p_a);
+    EXPECT_FALSE(WarmStage(ka_fail));
   }
-  EXPECT_TRUE(JitInt64Kernels::CompileStage(p_a).has_value());
+  EXPECT_TRUE(WarmStage(JitInt64Kernels::CompileStage(p_a)));
 
   // 3. CodeModel::Small + Reloc::PIC_: no .ltext in emitted .o, and external
   // absoluteSymbols runtime helper (TinylambCompareText) links via GOT/PLT.
@@ -12897,7 +12949,7 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
          {kInput, 1, 0, {}, ValueType::kVarChar},
          {kBinary, 0, 1, BinaryOperation::kLike, ValueType::kInt64}}};
     auto kl = JitInt64Kernels::CompileStage(like_prog);
-    ASSERT_TRUE(kl.has_value());
+    ASSERT_TRUE(WarmStage(kl));
     const auto objs = dump.ReadMatching("tinylamb_scalar_stage-", ".o");
     ASSERT_EQ(objs.size(), 1U);
     EXPECT_NE(objs[0].find(".text"), std::string::npos);
@@ -12929,7 +12981,7 @@ TEST(JitTest, SimdMulOverflowOutlinedTailSpecialDivAndNonInterleavedSingleAgg) {
   using Agg = JitStageAggKind;
 
   // 1. SIMD INT64 kMultiply overflow via EmitSignedMulHi64Vec (plus NULL mask
-  // and overflow in the outlined <64-row tail_cold).
+  // and overflow in the RunStageTierC0 <64-row tail).
   const LambScalar mul_prog(
       {{kInput, 0}, {kInput, 1}, {kBinary, 0, 1, BinaryOperation::kMultiply}});
   const LambScalar* mps[] = {&mul_prog};
@@ -13006,9 +13058,9 @@ TEST(JitTest, SimdMulOverflowOutlinedTailSpecialDivAndNonInterleavedSingleAgg) {
               UINT64_MAX);
   }
 
-  // 2. kDivMagicI64 special divisors routed to shared _tail_cold from start=0:
+  // 2. kDivMagicI64 special divisors routed to RunStageTierC0 from start=0:
   // d=0 on all-NULL must NOT fail eagerly; d=-1 across 130 rows (>2 words)
-  // and nullable d=-7 across 130 rows (kDenseWarm + _tail_cold).
+  // and nullable d=-7 across 130 rows (kSingleWarm + RunStageTierC0 tail).
   LambScalar div_prog(
       {{kInput, 0},
        {kFrameSlot, 0},
@@ -13131,7 +13183,7 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
   auto s_cold = JitInt64Kernels::CompileStage(stage);
   auto f_cold = JitInt64Kernels::CompileFusedSumDouble(dbl_expr);
   auto g_cold = JitGroupAggKernel::Compile(ga_specs);
-  ASSERT_TRUE(s_cold.has_value());
+  ASSERT_TRUE(WarmStage(s_cold));
   ASSERT_TRUE(f_cold.has_value());
   ASSERT_TRUE(g_cold.has_value());
   EXPECT_FALSE(s_cold->WasCacheHit());
@@ -13293,11 +13345,11 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   const StageInputGuards sig_small{.zone_maps = g_small};
   const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
   auto kc_base = JitInt64Kernels::CompileStage(cmp_prog);
-  ASSERT_TRUE(kc_base);
+  ASSERT_TRUE(WarmStage(kc_base));
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0 + 1U);
   auto kc_guarded =
       JitInt64Kernels::CompileStage(cmp_prog, nullptr, {}, nullptr, &sig_small);
-  ASSERT_TRUE(kc_guarded);
+  ASSERT_TRUE(WarmStage(kc_guarded));
   EXPECT_TRUE(kc_guarded->WasCacheHit());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0 + 1U);
 
@@ -13331,14 +13383,14 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
 
   const uint64_t b0 = jit_detail::TotalJitCompilesForTest();
   auto k_ung = JitInt64Kernels::CompileStage(add4);
-  ASSERT_TRUE(k_ung);
+  ASSERT_TRUE(WarmStage(k_ung));
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 1U);
 
   // Empty guard (all nullptr) adds 0 bits -> dedups onto unguarded key.
   const auto g0 = make_guards(0U);
   const StageInputGuards s0{.zone_maps = g0};
   auto k_g0 = JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s0);
-  ASSERT_TRUE(k_g0);
+  ASSERT_TRUE(WarmStage(k_g0));
   EXPECT_TRUE(k_g0->WasCacheHit());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 1U);
 
@@ -13348,7 +13400,7 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
     const auto gm = make_guards(m);
     const StageInputGuards sm{.zone_maps = gm};
     auto km = JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &sm);
-    ASSERT_TRUE(km);
+    ASSERT_TRUE(WarmStage(km));
     if (m > 6) {
       EXPECT_TRUE(km->WasCacheHit()) << "m=" << m;
       // Fallback is the unguarded kernel, so overflow still returns UINT64_MAX.
@@ -13371,7 +13423,7 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   ASSERT_TRUE(wp.SatisfiedBy(s_all));
   auto k_all =
       JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s_all);
-  ASSERT_TRUE(k_all);
+  ASSERT_TRUE(WarmStage(k_all));
   EXPECT_FALSE(k_all->WasCacheHit());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 8U);
 
@@ -13386,7 +13438,7 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   ASSERT_TRUE(wp.SatisfiedBy(s_mid));
   auto k_mid =
       JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s_mid);
-  ASSERT_TRUE(k_mid);
+  ASSERT_TRUE(WarmStage(k_mid));
   EXPECT_TRUE(k_mid->WasCacheHit());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 8U);
 
@@ -13401,7 +13453,7 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   const auto g11 = make_guards(11U);
   const StageInputGuards s11{.zone_maps = g11};
   auto k11 = JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s11);
-  ASSERT_TRUE(k11);
+  ASSERT_TRUE(WarmStage(k11));
   EXPECT_TRUE(k11->WasCacheHit());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 8U);
 
@@ -13410,19 +13462,19 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   const uint64_t r0 = jit_detail::TotalJitCompilesForTest();
   auto k11_after =
       JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s11);
-  ASSERT_TRUE(k11_after);
+  ASSERT_TRUE(WarmStage(k11_after));
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - r0, 1U);
   auto k_ung_after = JitInt64Kernels::CompileStage(add4);
-  ASSERT_TRUE(k_ung_after);
+  ASSERT_TRUE(WarmStage(k_ung_after));
   EXPECT_FALSE(k_ung_after->WasCacheHit());
 
   // Verify the canonical WP-satisfied kernel truly eliminates overflow checks
   // in both .pre.ll and .ll (whereas the unguarded kernel keeps them).
   {
     IrDumpCapture wp_dump;
-    ASSERT_TRUE(
-        JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s_all));
-    ASSERT_TRUE(JitInt64Kernels::CompileStage(add4));
+    ASSERT_TRUE(WarmStage(
+        JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s_all)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(add4)));
     const auto wp_pre =
         wp_dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
     const auto wp_opt = wp_dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
@@ -14184,6 +14236,140 @@ TEST(JitTest, E20DoubleOptCoalescingAndEdgeCases) {
   EXPECT_TRUE(std::isnan(std::bit_cast<double>(out[0])));
 }
 
+TEST(JitTest, L18LazyVariantsTierC0TailAndSlabFallback) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const LambScalar prog(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {91919});
+  const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
+  auto k = JitInt64Kernels::CompileStage(prog);
+  ASSERT_TRUE(k);
+  // Recipe-only CompileStage performs zero LLVM compiles until the first
+  // JIT-eligible batch.
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0);
+
+  constexpr size_t kN = 100;
+  std::vector<int64_t> x(kN), out(kN, 0);
+  std::vector<uint32_t> sel(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    x[i] = static_cast<int64_t>(i * 3);
+    sel[i] = static_cast<uint32_t>(kN - 1 - i);
+  }
+  std::array<uint64_t, 3> nf{~0ULL, ~0ULL, ~0ULL};
+  const LambScalar::Input in_nn{x.data(), nullptr};
+  const bool is_tier_d =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB) ==
+      jit_detail::JitCompileTier::kTierD;
+  ASSERT_EQ(k->RunStage(&in_nn, nullptr, nullptr, 16, out.data(), nf.data()),
+            16U);
+  if (!is_tier_d) EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0);
+  ASSERT_EQ(k->RunStage(&in_nn, nullptr, nullptr, kN, out.data(), nf.data()),
+            kN);
+  const uint64_t c1 = jit_detail::TotalJitCompilesForTest();
+  EXPECT_EQ(c1 - c0, 1U);
+  EXPECT_EQ(nf[0], 0ULL);
+  EXPECT_EQ(nf[1], 0ULL);
+  EXPECT_EQ(nf[2], ~0ULL);
+  for (size_t i = 0; i < kN; ++i) ASSERT_EQ(out[i], x[i] + 91919);
+
+  const std::array<uint64_t, 2> bm{uint64_t{1} << 5U, uint64_t{1} << 35U};
+  const LambScalar::Input in_nb{x.data(), bm.data()};
+  ASSERT_EQ(k->RunStage(&in_nb, nullptr, nullptr, kN, out.data(), nf.data()),
+            kN);
+  const uint64_t c2 = jit_detail::TotalJitCompilesForTest();
+  EXPECT_EQ(c2 - c1, 1U);
+  EXPECT_EQ(nf[0], bm[0]);
+  EXPECT_EQ(nf[1], bm[1]);
+
+  {
+    const auto stats = jit_detail::GetJitSlabStatsForTest();
+    const jit_detail::ScopedJitSlabCapForTest cap(stats.committed_bytes);
+    ASSERT_EQ(
+        k->RunStage(&in_nn, nullptr, sel.data(), kN, out.data(), nf.data()),
+        kN);
+    EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c2);
+    for (size_t i = 0; i < kN; ++i) ASSERT_EQ(out[i], x[sel[i]] + 91919);
+  }
+  // Transient slab shortfall must not permanently latch failure once capacity
+  // is restored.
+  ASSERT_EQ(k->RunStage(&in_nn, nullptr, sel.data(), kN, out.data(), nf.data()),
+            kN);
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - c2, 1U);
+
+  const LambScalar warm_prog(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kSubtract}}, {},
+      {}, {}, {42424});
+  IrDumpCapture dump;
+  auto kw = JitInt64Kernels::CompileStage(warm_prog);
+  ASSERT_TRUE(kw);
+  EXPECT_TRUE(dump.ReadMatching("tinylamb_scalar_stage", ".pre.ll").empty());
+  ASSERT_TRUE(kw->WarmStageVariantForTest(1));
+  EXPECT_TRUE(dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll").empty());
+  EXPECT_EQ(dump.ReadMatching("tinylamb_scalar_stage_warm-", ".pre.ll").size(),
+            1U);
+}
+
+TEST(JitTest, L18ConcurrentFirstVariantAndCancelFallback) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  constexpr size_t kN = 100;
+  constexpr size_t kWorkers = 8;
+  const LambScalar race_prog(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {733107});
+  auto kr = JitInt64Kernels::CompileStage(race_prog);
+  ASSERT_TRUE(kr);
+  const uint64_t before = jit_detail::TotalJitCompilesForTest();
+  std::atomic<size_t> mismatches{0};
+
+  const Status st = RunParallelTasks(kWorkers, [&](size_t w) {
+    std::vector<int64_t> x(kN), out(kN, 0);
+    std::array<uint64_t, 2> nf{~0ULL, ~0ULL};
+    for (size_t i = 0; i < kN; ++i) x[i] = static_cast<int64_t>(w * 1000 + i);
+    const LambScalar::Input in{x.data(), nullptr};
+    if (kr->RunStage(&in, nullptr, nullptr, kN, out.data(), nf.data()) != kN) {
+      mismatches.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    for (size_t i = 0; i < kN; ++i) {
+      if (out[i] != x[i] + 733107) {
+        mismatches.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  ASSERT_EQ(st, Status::kSuccess);
+
+  EXPECT_EQ(mismatches.load(), 0U);
+  EXPECT_LE(jit_detail::TotalJitCompilesForTest() - before, 1U);
+
+  const LambScalar cancel_prog(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {733109});
+  auto kc = JitInt64Kernels::CompileStage(cancel_prog);
+  ASSERT_TRUE(kc);
+  const uint64_t c_before = jit_detail::TotalJitCompilesForTest();
+  std::vector<int64_t> x(kN), out(kN, 0);
+  std::array<uint64_t, 2> nf{0, 0};
+  for (size_t i = 0; i < kN; ++i) x[i] = static_cast<int64_t>(i);
+  const LambScalar::Input in{x.data(), nullptr};
+  {
+    std::atomic<bool> cancel{true};
+    ScopedStatementDeadline guard(0, &cancel);
+    ASSERT_EQ(kc->RunStage(&in, nullptr, nullptr, kN, out.data(), nf.data()),
+              kN);
+  }
+  {
+    ScopedStatementDeadline expired(1);
+    ASSERT_EQ(kc->RunStage(&in, nullptr, nullptr, kN, out.data(), nf.data()),
+              kN);
+  }
+
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c_before);
+  for (size_t i = 0; i < kN; ++i) ASSERT_EQ(out[i], x[i] + 733109);
+}
+
 TEST(JitTest, M12ContextPoolReuseAndReleaseCode) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
@@ -14199,13 +14385,68 @@ TEST(JitTest, M12ContextPoolReuseAndReleaseCode) {
   const LambScalar p2(
       {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
       {}, {100002});
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(p1));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(p1)));
   EXPECT_GE(jit_detail::IdleJitContextsForTest(), 1U);
-  ASSERT_TRUE(JitInt64Kernels::CompileStage(p2));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(p2)));
   EXPECT_GT(jit_detail::TotalJitContextReusesForTest(), r0);
 
   (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX,
                                                        Mode::kReleaseCode);
   EXPECT_EQ(jit_detail::IdleJitContextsForTest(), 0U);
 }
+
+TEST(JitTest, Q14bPreferVectorWidthCacheIsolation) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  IrDumpCapture dump;
+  const LambScalar stage(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {881122});
+  const JitGroupAggSpec ga[] = {
+      {.kind = JitStageAggKind::kSumDouble, .meta_kind_byte = 3}};
+  const bool is_tier_d =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB) ==
+      jit_detail::JitCompileTier::kTierD;
+
+  auto s_def = JitInt64Kernels::CompileStage(stage);
+  auto g_def = JitGroupAggKernel::Compile(ga);
+  ASSERT_TRUE(s_def && g_def && !s_def->WasCacheHit() && !g_def->WasCacheHit());
+
+  constexpr size_t kN = 130;
+  std::vector<int64_t> x(kN), out(kN, 0);
+  for (size_t i = 0; i < kN; ++i) x[i] = static_cast<int64_t>(i);
+  std::array<uint64_t, 3> nf{0, 0, 0};
+  const LambScalar::Input in{x.data(), nullptr};
+
+  for (const char* w : {"256", "512"}) {
+    const ScopedEnvVar pw("TINYLAMB_JIT_PREFER_VECTOR_WIDTH", w);
+    EXPECT_EQ(jit_detail::PreferJitVectorWidth(),
+              std::string_view(w) == "256" ? 256U : 512U);
+    auto s1 = JitInt64Kernels::CompileStage(stage);
+    auto s2 = JitInt64Kernels::CompileStage(stage);
+    auto g1 = JitGroupAggKernel::Compile(ga);
+    auto g2 = JitGroupAggKernel::Compile(ga);
+    ASSERT_TRUE(s1 && s2 && g1 && g2);
+    EXPECT_FALSE(s1->WasCacheHit()) << w;
+    EXPECT_TRUE(s2->WasCacheHit()) << w;
+    EXPECT_FALSE(g1->WasCacheHit()) << w;
+    EXPECT_TRUE(g2->WasCacheHit()) << w;
+    ASSERT_EQ(s1->RunStage(&in, nullptr, nullptr, kN, out.data(), nf.data()),
+              kN);
+    for (size_t i = 0; i < kN; ++i) ASSERT_EQ(out[i], x[i] + 881122);
+  }
+  if (!is_tier_d) {
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    const std::string joined = [&] {
+      std::string s;
+      for (const auto& p : pres) s += p;
+      return s;
+    }();
+    EXPECT_NE(joined.find("\"prefer-vector-width\"=\"256\""),
+              std::string::npos);
+    EXPECT_NE(joined.find("\"prefer-vector-width\"=\"512\""),
+              std::string::npos);
+  }
+}
+
 }  // namespace tinylamb
