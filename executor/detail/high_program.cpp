@@ -20,6 +20,7 @@
 #include "common/string_util.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "executor/detail/lowering_admission.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/window_eval.hpp"
@@ -6818,11 +6819,7 @@ std::optional<LambDistinct::Slots> AdjacentKeys(const LambOp& op,
   for (const auto& key : std::span(keys).first(width)) {
     if (key.slot >= remaining.size() || !remaining[key.slot]) return {};
     const auto& column = schema.GetColumn(key.slot);
-    if (key.collation == Collation::kCaseInsensitive ||
-        static_cast<Collation>(column.GetCollation()) ==
-            Collation::kCaseInsensitive ||
-        column.Type() == ValueType::kArray ||
-        column.Type() == ValueType::kStruct)
+    if (!lowering_admission::CanLowerSortDistinctColumn(column, key.collation))
       return {};
     remaining[key.slot] = false;
   }

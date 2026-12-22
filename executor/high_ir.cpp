@@ -10,6 +10,7 @@
 #include "common/platform/process.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "executor/detail/lowering_admission.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/collation.hpp"
@@ -166,7 +167,8 @@ std::vector<LambOrderKey> ImportOrder(const PlanBase& source) {
   vector<Expression> prefix;
   vector<bool> ascending;
   vector<bool> used(width);
-  while (result.size() < std::min<size_t>(width, 16)) {
+  while (result.size() <
+         std::min<size_t>(width, lowering_admission::kMaxImportedOrderKeys)) {
     const size_t before = result.size();
     for (size_t slot = 0; slot < width; ++slot) {
       if (used[slot]) continue;

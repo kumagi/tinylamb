@@ -20,6 +20,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "executor/detail/lowering_admission.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -393,27 +394,6 @@ void AttachJoinDynamicFilter(const LoweredStream& probe_stream,
     }
   }
   SetPrimaryRfBinding(spec, probe_cols.size());
-}
-
-bool CanStreamCombineAggregates(const vector<Expression>& agg_owners,
-                                const Schema& input_schema) {
-  for (const Expression& expr : agg_owners) {
-    if (!expr || expr->Type() != TT::kAggregateExp) {
-      return false;
-    }
-    const AggregateExpression& ae = expr->AsAggregateExpression();
-    if (ae.Distinct() || ae.NeedsGroupContext() || ae.HasInnerGroupBy() ||
-        !ae.InnerOrderBy().empty()) {
-      return false;
-    }
-    const auto shape = relational_detail::AggregateAccumulator::AnalyzeShape(
-        &ae, &input_schema);
-    if (!relational_detail::AggregateAccumulator(&ae, shape)
-             .CanSerializePartial()) {
-      return false;
-    }
-  }
-  return true;
 }
 
 // An empty map means identity. Otherwise each physical slot names its
@@ -2762,7 +2742,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       }
     }
     if (spec.stream_aggregate && !group_key_exprs.empty() &&
-        CanStreamCombineAggregates(agg_owners, out->schema)) {
+        lowering_admission::CanLowerStreamAgg(agg_owners, out->schema)) {
       RETURN_IF_FAIL(ReturnSource(
           out,
           MakeState<OocStreamGroupAggSource>(
@@ -3372,7 +3352,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         ins.schema);
   }
   if (kind == HighOp::kBitmapScan) {
-    if (ContainsParameterSlot(ins.Scan()->where)) {
+    if (!lowering_admission::CanLowerBitmapScan(
+            std::max<size_t>(1, ins.Scan()->ranges.size()),
+            ins.Scan()->where)) {
       if (graph->capture_explain) {
         graph->column_flow +=
             "Downgrade: downgrade=BitmapScan:parameter_slot\n";
