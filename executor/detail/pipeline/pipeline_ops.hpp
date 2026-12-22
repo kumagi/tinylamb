@@ -41,8 +41,9 @@ class SharedTopKFence;
 
 class EmptyPipelineSource final : public PipelineSource {
  public:
-  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
-                           size_t /*max_rows*/) override {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& /*arena*/,
+                          TileView* out, size_t /*max_rows*/) override {
     out->Reset();
     return false;
   }
@@ -164,14 +165,16 @@ class RowVectorSource final : public PipelineSource {
         guard_(std::move(guard)),
         grant_cache_(std::move(grant_cache)) {}
 
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
     return true;
   }
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
-  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
     return static_cast<uint64_t>(rows_.size());
@@ -233,14 +236,16 @@ class TupleCollectionSource final : public PipelineSource {
     return Status::kSuccess;
   }
   Status Reset(PipelineContext* ctx) override { return Open(ctx); }
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
     return true;
   }
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
-  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
     return collection_ != nullptr
@@ -264,7 +269,7 @@ class TupleCollectionSource final : public PipelineSource {
     size_t ordinal{0};
   };
   StatusOr<bool> Pull(PipelineContext* ctx, WorkerCursor& cursor,
-                      DataChunk* out, size_t max_rows) const;
+                      TileArena& arena, TileView* out, size_t max_rows) const;
 
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> charge_;
@@ -319,10 +324,11 @@ class ParallelTableScanSource final : public PipelineSource {
   ParallelTableScanSource(ParallelTableScanSource&&) = delete;
   ParallelTableScanSource& operator=(ParallelTableScanSource&&) = delete;
   ~ParallelTableScanSource() override = default;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   StatusOr<bool> PrepareMultiplicity(PipelineContext*) override;
-  StatusOr<bool> PullBatch(PipelineContext* ctx, std::optional<size_t> worker,
-                           DataChunk* out, size_t limit,
-                           PipelineWeights* weights) override;
+  StatusOr<bool> PullTile(PipelineContext* ctx, std::optional<size_t> worker,
+                          TileArena& arena, TileView* out, size_t limit,
+                          PipelineWeights* weights) override;
   [[nodiscard]] bool EmitsUncollatedVarchar(
       slot_t slot) const noexcept override {
     if (!table_ || slot >= EmitColumnCount()) return false;
@@ -345,10 +351,11 @@ class ParallelTableScanSource final : public PipelineSource {
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   [[nodiscard]] bool CanReset() const noexcept override { return true; }
   Status Reset(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
-  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
 
   [[nodiscard]] bool HasRuntimeFilterDependency() const noexcept override {
     return !runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
@@ -434,7 +441,9 @@ class ParallelTableScanSource final : public PipelineSource {
     bool lstable_mvcc_fallback{false};
     std::optional<Iterator> iter;
     TypedCellBatch typed_batch;
-    DataChunk typed_chunk;
+    // Single transient 1-batch pre-filter decode scratch (ADR-0004 §3/§5).
+    TileArena typed_arena{nullptr, TileArenaBilling::kExternallyAccounted};
+    TileView typed_tile;
     std::vector<uint32_t> filter_sel;
     std::optional<relational_detail::WorkerScanFilterPrograms::Cursor>
         filter_cursor;
@@ -472,22 +481,23 @@ class ParallelTableScanSource final : public PipelineSource {
   void PrepareLSTableStore(Transaction& txn);
   [[nodiscard]] bool CanUseLSTableFastPath(
       const Transaction& txn) const noexcept;
-  [[nodiscard]] Status FilterChunkRows(PipelineContext* ctx,
-                                       const DataChunk& chunk,
-                                       WorkerState* w) const;
+  struct ScanTileWriter;
+  [[nodiscard]] Status FilterTileRows(PipelineContext* ctx,
+                                      const TileView& tile,
+                                      WorkerState* w) const;
   [[nodiscard]] Status AppendLSTableBlockSlice(const LSTablePageBlock& block,
                                                uint32_t r0, size_t take,
-                                               DataChunk* dst,
+                                               ScanTileWriter* dst,
                                                bool emit_only = false) const;
   [[nodiscard]] Status AppendLSTableBlockGather(
       const LSTablePageBlock& block, uint32_t r0,
-      const std::vector<uint32_t>& rel_sel, DataChunk* dst,
+      const std::vector<uint32_t>& rel_sel, ScanTileWriter* dst,
       bool emit_only = false) const;
   template <bool IsGather>
   [[nodiscard]] Status AppendLSTableBlockRows(const LSTablePageBlock& block,
                                               uint32_t r0, size_t count,
                                               const uint32_t* rel_sel,
-                                              DataChunk* dst,
+                                              ScanTileWriter* dst,
                                               bool emit_only = false) const;
   [[nodiscard]] std::span<const slot_t> CompressedFilterColumns() const;
   [[nodiscard]] StatusOr<bool> TryFilterPackedColumns(
@@ -504,24 +514,19 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] bool ResolveFilterSlot(slot_t out_col,
                                        slot_t* tcol) const noexcept;
   void AttachFiltersToIterator(Iterator* iter) const;
-  [[nodiscard]] Status EmitFilteredTypedChunk(PipelineContext* ctx,
-                                              WorkerState* w, DataChunk* out,
-                                              bool* full_swap,
-                                              bool applied = false) const;
   [[nodiscard]] Status OpenNextMorselIter(Transaction& txn,
                                           QueryMemoryGrant* grant,
                                           WorkerState* w);
   [[nodiscard]] bool CanReadRuns() const noexcept;
-  [[nodiscard]] StatusOr<bool> NextBatchLSTableFast(PipelineContext* ctx,
-                                                    size_t worker_id,
-                                                    DataChunk* out,
-                                                    size_t max_rows,
-                                                    PipelineWeights* weights);
-  [[nodiscard]] StatusOr<bool> NextBatchWorker(
-      PipelineContext* ctx, size_t worker_id, DataChunk* out, size_t max_rows,
-      PipelineWeights* weights = nullptr);
-  [[nodiscard]] Status FillTypedBatch(Iterator* iter, TypedCellBatch* batch,
-                                      DataChunk* out, size_t max_rows) const;
+  [[nodiscard]] StatusOr<bool> NextTileLSTableFast(
+      PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
+      size_t max_rows, PipelineWeights* weights);
+  [[nodiscard]] StatusOr<bool> NextTileWorker(
+      PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
+      size_t max_rows, PipelineWeights* weights = nullptr);
+  [[nodiscard]] Status FillTypedTile(Iterator* iter, TypedCellBatch* batch,
+                                     TileArena& arena, TileView* out,
+                                     size_t max_rows) const;
 
   struct SearchHint {
     size_t index_pos{0};
@@ -622,16 +627,18 @@ class SpillableStoreSource final : public PipelineSource {
                                 std::string label = "SpillableStore")
       : store_(std::move(store)), label_(std::move(label)) {}
 
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
-  const DataChunk* active_view_{nullptr};
   std::unique_ptr<SpillableStore> store_;
-  DataChunk active_chunk_;
-  size_t active_row_{0};
+  // Self-contained (BufferPin-owned) leftover tile when a stored chunk exceeds
+  // a caller's `max_rows`.
+  TileView active_tile_;
+  uint32_t active_row_{0};
   bool eof_{false};
   std::string label_;
 };
