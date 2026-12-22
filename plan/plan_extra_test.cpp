@@ -23,6 +23,8 @@
 #include "database/transaction_context.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -1721,8 +1723,207 @@ TEST(PlanExtraTest, ProjectedStatsKeepsPriorOnlyForInjectiveNullPreservingOps) {
   }
   for (size_t i = 5; i < targets.size(); ++i) {
     SCOPED_TRACE(i);
+    if (i == 9) {
+      // COALESCE(x, 0) folds the 20 NULLs into the fallback constant 0.
+      EXPECT_TRUE(out.Column(i).IsMeasured());
+      EXPECT_EQ(out.Column(i).NonNullCount(), 100U);
+      EXPECT_EQ(out.Column(i).NullCount(), 0U);
+      EXPECT_EQ(out.Column(i).Distinct(), 51U);
+      ASSERT_EQ(out.Column(i).MostCommonValues().size(), 1U);
+      EXPECT_EQ(out.Column(i).MostCommonValues()[0].value, Value(int64_t{0}));
+      EXPECT_EQ(out.Column(i).MostCommonValues()[0].count, 20U);
+      EXPECT_TRUE(out.Column(i).LowestValues().empty());
+      continue;
+    }
     EXPECT_TRUE(out.Column(i).Unmeasured());
   }
+}
+
+TEST(PlanExtraTest, NarrowedScanAndProjectionPreserveRowSampleAndDeriveStats) {
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  Table tbl(sc, 1);
+  TableStatistics st(sc);
+  const ColumnStats a_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 80, 20, 10,
+      {HistogramBucket{Value(int64_t{1}), Value(int64_t{10}), 60, 9, 10}},
+      {ValueFrequency{Value(int64_t{1}), 5, false}},
+      {ValueFrequency{Value(int64_t{10}), 10, false}},
+      {ValueFrequency{Value(int64_t{5}), 20, false}}, 0.0, 0.0, 0.0, 8.0, 0,
+      false, true);
+  const ColumnStats b_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 10, {}, {}, {}, {},
+                                0.0, 0.0, 0.0, 8.0, 0, false, true);
+  const ColumnStats s_cs =
+      ColumnStats::FromRawParts(ValueType::kVarChar, 90, 10, 5, {},
+                                {ValueFrequency{Value("A"), 20, false}},
+                                {ValueFrequency{Value("z"), 10, false}},
+                                {ValueFrequency{Value("Foo"), 30, false},
+                                 ValueFrequency{Value("foo"), 20, false},
+                                 ValueFrequency{Value("Bar"), 10, false}},
+                                0.0, 0.0, 0.0, 3.0, 0, false, true);
+  st.Assign(100, {a_cs, b_cs, s_cs}, 0, true);
+  std::vector<Row> sample;
+  sample.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    // Perfectly correlated a == b so a = 1 AND b = 1 is ~1/2 instead of 1/100.
+    const int64_t v = (i % 2 == 0) ? 1 : 2;
+    sample.emplace_back(Row({Value(v), Value(v), Value("Foo")}));
+  }
+  st.SetRowSampleForTesting(std::move(sample), {uint8_t{1U << 2U}});
+
+  const auto full = std::make_shared<FullScanPlan>(tbl, st);
+  const FullScanPlan narrowed(*full, std::vector<slot_t>{1, 0});
+  const Expression a = ColumnValueExp(ColumnName("t", "a"));
+  const Expression b = ColumnValueExp(ColumnName("t", "b"));
+  const Expression s = ColumnValueExp(ColumnName("t", "s"));
+  const Expression corr_pred = BinaryExpressionExp(
+      BinaryExpressionExp(a, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(b, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))));
+
+  ASSERT_NE(narrowed.GetStats().RowSample(), nullptr);
+  EXPECT_EQ(narrowed.GetStats().RowSample()->size(), 64U);
+  EXPECT_EQ((*narrowed.GetStats().RowSample())[0].Count(), 2U);
+  EXPECT_DOUBLE_EQ(
+      narrowed.GetStats().EstimateSelectivity(narrowed.GetSchema(), corr_pred),
+      full->GetStats().EstimateSelectivity(full->GetSchema(), corr_pred));
+
+  const FullScanPlan only_trunc(*full, std::vector<slot_t>{2});
+  EXPECT_EQ(only_trunc.GetStats().RowSample(), nullptr);
+
+  const std::vector<NamedExpression> targets{
+      NamedExpression("c_null", ConstantValueExp(Value())),
+      NamedExpression("c_42", ConstantValueExp(Value(int64_t{42}))),
+      NamedExpression("a_dbl", std::make_shared<CastExpression>(a, "FLOAT64")),
+      NamedExpression("s_safe_int",
+                      std::make_shared<CastExpression>(s, "INT64", true)),
+      NamedExpression("s_int",
+                      std::make_shared<CastExpression>(s, "INT64", false)),
+      NamedExpression(
+          "coal_mcv",
+          std::make_shared<FunctionCallExpression>(
+              "coalesce",
+              std::vector<Expression>{a, ConstantValueExp(Value(int64_t{5}))})),
+      NamedExpression("coal_hist_hi",
+                      std::make_shared<FunctionCallExpression>(
+                          "ifnull",
+                          std::vector<Expression>{
+                              a, ConstantValueExp(Value(int64_t{10}))})),
+      NamedExpression("s_low", std::make_shared<FunctionCallExpression>(
+                                   "lower", std::vector<Expression>{s})),
+      NamedExpression("a_plus_1",
+                      BinaryExpressionExp(a, BinaryOperation::kAdd,
+                                          ConstantValueExp(Value(int64_t{1})))),
+      NamedExpression("bad_div",
+                      BinaryExpressionExp(a, BinaryOperation::kDivide,
+                                          ConstantValueExp(Value(int64_t{0})))),
+  };
+  const ProjectionPlan proj(full, targets);
+  const TableStatistics& ps = proj.GetStats();
+
+  EXPECT_TRUE(ps.Column(0).IsMeasured());
+  EXPECT_EQ(ps.Column(0).NonNullCount(), 0U);
+  EXPECT_EQ(ps.Column(0).NullCount(), 100U);
+  EXPECT_EQ(ps.Column(1).NonNullCount(), 100U);
+  EXPECT_EQ(ps.Column(1).Distinct(), 1U);
+  EXPECT_DOUBLE_EQ(ps.Column(1).EstimateEqual(Value(int64_t{42})), 100.0);
+
+  EXPECT_EQ(ps.Column(2).Type(), ValueType::kDouble);
+  EXPECT_EQ(ps.Column(2).NonNullCount(), 80U);
+  ASSERT_EQ(ps.Column(2).Histogram().size(), 1U);
+  EXPECT_EQ(ps.Column(2).Histogram()[0].lower, Value(1.0));
+  EXPECT_EQ(ps.Column(2).Histogram()[0].upper, Value(10.0));
+  EXPECT_TRUE(ps.Column(3).Unmeasured());
+  EXPECT_TRUE(ps.Column(4).IsMeasured());
+  EXPECT_EQ(ps.Column(4).NonNullCount(), 90U);
+
+  // COALESCE(a, 5) merges 20 NULLs into existing MCV 5 (20 -> 40), hist intact.
+  EXPECT_EQ(ps.Column(5).NonNullCount(), 100U);
+  EXPECT_EQ(ps.Column(5).Distinct(), 10U);
+  EXPECT_DOUBLE_EQ(ps.Column(5).EstimateEqual(Value(int64_t{5})), 40.0);
+  ASSERT_EQ(ps.Column(5).Histogram().size(), 1U);
+  EXPECT_EQ(ps.Column(5).Histogram()[0].count, 60U);
+
+  // IFNULL(a, 10) moves bucket upper repeat_count (10) + 20 NULLs into MCV 10,
+  // keeping sum(mcv) + sum(hist) == 100.
+  EXPECT_EQ(ps.Column(6).NonNullCount(), 100U);
+  EXPECT_EQ(ps.Column(6).Distinct(), 10U);
+  EXPECT_DOUBLE_EQ(ps.Column(6).EstimateEqual(Value(int64_t{10})), 30.0);
+  ASSERT_EQ(ps.Column(6).Histogram().size(), 1U);
+  EXPECT_EQ(ps.Column(6).Histogram()[0].count, 50U);
+  EXPECT_EQ(ps.Column(6).Histogram()[0].repeat_count, 0U);
+
+  // LOWER(s) merges "Foo" (30) + "foo" (20) -> "foo" (50), reduces NDV 5 -> 4,
+  // and drops order-dependent bounds.
+  EXPECT_EQ(ps.Column(7).NonNullCount(), 90U);
+  EXPECT_EQ(ps.Column(7).NullCount(), 10U);
+  EXPECT_EQ(ps.Column(7).Distinct(), 4U);
+  EXPECT_TRUE(ps.Column(7).LowestValues().empty());
+  EXPECT_TRUE(ps.Column(7).Histogram().empty());
+  ASSERT_EQ(ps.Column(7).MostCommonValues().size(), 2U);
+  EXPECT_EQ(ps.Column(7).MostCommonValues()[0].value, Value("foo"));
+  EXPECT_EQ(ps.Column(7).MostCommonValues()[0].count, 50U);
+
+  // Row sample evaluated a + 1 cleanly, while truncating s_low (source s
+  // truncated) and bad_div (division by zero).
+  ASSERT_NE(ps.RowSample(), nullptr);
+  EXPECT_EQ(ps.RowSample()->size(), 64U);
+  EXPECT_FALSE(ps.IsRowSampleColumnTruncated(8));
+  EXPECT_EQ((*ps.RowSample())[0][8], Value(int64_t{2}));
+  EXPECT_TRUE(ps.IsRowSampleColumnTruncated(7));
+  EXPECT_TRUE(ps.IsRowSampleColumnTruncated(9));
+}
+
+TEST(PlanExtraTest, EstimateDistinctExprsAppliesDomainCapsAndCoverageDedup) {
+  const Schema sc(
+      "t", {Column("x", ValueType::kInt64), Column("d", ValueType::kDate)});
+  TableStatistics st(sc);
+  st.Assign(
+      1000,
+      {ColumnStats::FromRawParts(
+           ValueType::kInt64, 1000, 0, 500, {},
+           {ValueFrequency{Value(int64_t{0}), 1, false}},
+           {ValueFrequency{Value(int64_t{999}), 1, false}}, {}, 0.0, 0.0, 0.0,
+           8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kDate, 900, 100, 365, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0, 0, false, true)},
+      0, true);
+  const Expression x = ColumnValueExp(ColumnName("t", "x"));
+  const Expression d = ColumnValueExp(ColumnName("t", "d"));
+  const Expression mod5 = BinaryExpressionExp(
+      x, BinaryOperation::kModulo, ConstantValueExp(Value(int64_t{5})));
+  const Expression month = std::make_shared<FunctionCallExpression>(
+      "extract_month", std::vector<Expression>{d});
+  const Expression is_null =
+      std::make_shared<UnaryExpression>(d, UnaryOperation::kIsNull);
+  const Expression case_e = std::make_shared<CaseExpression>(
+      std::vector<std::pair<Expression, Expression>>{
+          {BinaryExpressionExp(x, BinaryOperation::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{10}))),
+           ConstantValueExp(Value("hi"))},
+          {BinaryExpressionExp(x, BinaryOperation::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{5}))),
+           ConstantValueExp(Value("hi"))}},
+      ConstantValueExp(Value("lo")));
+
+  EXPECT_DOUBLE_EQ(plan_detail::EstimateDistinctExprs(st, sc, {}), 1.0);
+  const std::vector<Expression> c_only{ConstantValueExp(Value(int64_t{7}))};
+  EXPECT_DOUBLE_EQ(plan_detail::EstimateDistinctExprs(st, sc, c_only), 1.0);
+  const std::vector<Expression> mod_only{mod5};
+  EXPECT_DOUBLE_EQ(plan_detail::EstimateDistinctExprs(st, sc, mod_only), 5.0);
+  const std::vector<Expression> x_and_mod{x, mod5};
+  EXPECT_DOUBLE_EQ(plan_detail::EstimateDistinctExprs(st, sc, x_and_mod),
+                   500.0);
+  const std::vector<Expression> m_only{month};
+  EXPECT_DOUBLE_EQ(plan_detail::EstimateDistinctExprs(st, sc, m_only), 13.0);
+  const std::vector<Expression> n_only{is_null};
+  EXPECT_DOUBLE_EQ(plan_detail::EstimateDistinctExprs(st, sc, n_only), 2.0);
+  const std::vector<Expression> case_only{case_e};
+  EXPECT_DOUBLE_EQ(plan_detail::EstimateDistinctExprs(st, sc, case_only), 2.0);
 }
 
 TEST(PlanExtraTest, SetOperationPlanMergesHllSketchesAndGuardsDomainMismatch) {

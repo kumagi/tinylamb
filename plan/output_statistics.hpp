@@ -87,6 +87,24 @@ namespace tinylamb::plan_detail {
 std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
 RemapFunctionalDeps(const std::vector<stats::FunctionalDependencyStat>* src,
                     std::span<const int> out_to_src);
+// Remaps `src` row sample through a column projection where `out_to_src[i]` is
+// the passthrough source column index for output slot `i`, or -1 for an
+// unavailable/computed slot (stored as NULL and marked truncated). Preserves
+// per-column truncation bits and returns nullptr when empty, width-mismatched,
+// or when every output column is truncated.
+std::shared_ptr<const RowSampleData> RemapRowSample(
+    const RowSampleData* src, std::span<const int> out_to_src);
+// Estimates the number of distinct tuples produced by `exprs` over `stats` /
+// `schema` (NULL counts as one group). Delegates bare columns to
+// TableStatistics::EstimateDistinctRows (preserving FD elimination), skips
+// constants and deterministic expressions whose touched columns are already
+// covered by bare columns, applies domain caps (boolean/comparison, modulo,
+// EXTRACT, constant-result CASE), and combines remaining terms with
+// exponential backoff (weight *= 0.5). Returns 0.0 when stats.Rows() == 0 and
+// 1.0 when `exprs` is empty on a non-empty input.
+[[nodiscard]] double EstimateDistinctExprs(const TableStatistics& stats,
+                                           const Schema& schema,
+                                           std::span<const Expression> exprs);
 // Shared by physical plans and bound instructions exposed to a parent memo.
 TableStatistics ProjectedStats(const TableStatistics& input,
                                const Schema& source,

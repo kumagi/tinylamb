@@ -38,7 +38,7 @@ void ForEachSlot(const Index& idx, Fn&& fn) {
 }
 
 TableStatistics IndexOnlyStats(const TableStatistics& src, const Schema& sc,
-                               const Index& idx) {
+                               const Index& idx, bool preserve_row_sample) {
   const size_t cap = idx.sc_.key_.size() + idx.sc_.include_.size();
   std::vector<ColumnStats> cols;
   std::vector<int> out_to_src;
@@ -55,7 +55,9 @@ TableStatistics IndexOnlyStats(const TableStatistics& src, const Schema& sc,
   TableStatistics res(Schema("", {}));
   res.Assign(
       src.Rows(), std::move(cols), /*layout_generation=*/0, src.IsMeasured(),
-      /*row_sample=*/nullptr,
+      preserve_row_sample ? plan_detail::RemapRowSample(
+                                src.RowSampleDataPtr().get(), out_to_src)
+                          : nullptr,
       plan_detail::RemapFunctionalDeps(src.FunctionalDeps(), out_to_src));
   return res;
 }
@@ -77,7 +79,7 @@ IndexOnlyScanPlan::IndexOnlyScanPlan(const Table& table, const Index& index,
           begin_key.empty() && end_key.empty()
               ? ts
               : plan_detail::IndexRangeStats(ts, index, begin_key, end_key),
-          table.GetSchema(), index)),
+          table.GetSchema(), index, begin_key.empty() && end_key.empty())),
       begin_key_(std::move(begin_key)),
       end_key_(std::move(end_key)),
       ascending_(ascending),

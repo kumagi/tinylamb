@@ -113,7 +113,9 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
   projected_schema_ = Schema(src.Name(), std::move(cols));
   projected_stats_.Assign(base.stats_.Rows(), std::move(cstats),
                           base.stats_.LayoutGeneration(),
-                          base.stats_.IsMeasured(), /*row_sample=*/nullptr,
+                          base.stats_.IsMeasured(),
+                          plan_detail::RemapRowSample(
+                              base.stats_.RowSampleDataPtr().get(), out_to_src),
                           plan_detail::RemapFunctionalDeps(
                               base.stats_.FunctionalDeps(), out_to_src));
 }
