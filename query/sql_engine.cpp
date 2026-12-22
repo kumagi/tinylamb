@@ -4163,17 +4163,21 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
       if (mutated_rows_ > 0 && ce_feedback_ != nullptr) {
         ce_feedback_->InvalidateTable(table_name_);
       }
-      if (is_summary_row && !recorded_ && inner_->ok() && mutated_rows_ > 0 &&
-          db_ != nullptr && ctx_ != nullptr && !table_name_.empty()) {
-        recorded_ = true;
-        db_->RecordTableDmlOnCommit(*ctx_, table_name_, mutated_rows_);
+      // Record each newly observed batch delta immediately so early-stop
+      // RETURNING callers (including those committing before EOF or executor
+      // destruction) still persist committed_mutations without double-counting.
+      if (inner_->ok() && mutated_rows_ > recorded_rows_ && db_ != nullptr &&
+          ctx_ != nullptr && !table_name_.empty()) {
+        const uint64_t delta = mutated_rows_ - recorded_rows_;
+        recorded_rows_ = mutated_rows_;
+        db_->RecordTableDmlOnCommit(*ctx_, table_name_, delta);
       }
       ++batches_seen_;
-    } else if (max_rows > 0 && !recorded_ && inner_->ok() &&
-               mutated_rows_ > 0 && db_ != nullptr && ctx_ != nullptr &&
-               !table_name_.empty()) {
-      recorded_ = true;
-      db_->RecordTableDmlOnCommit(*ctx_, table_name_, mutated_rows_);
+    } else if (max_rows > 0 && inner_->ok() && mutated_rows_ > recorded_rows_ &&
+               db_ != nullptr && ctx_ != nullptr && !table_name_.empty()) {
+      const uint64_t delta = mutated_rows_ - recorded_rows_;
+      recorded_rows_ = mutated_rows_;
+      db_->RecordTableDmlOnCommit(*ctx_, table_name_, delta);
     }
     return n;
   }
@@ -4196,8 +4200,8 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_;
   bool has_returning_{false};
   uint64_t mutated_rows_{0};
+  uint64_t recorded_rows_{0};
   size_t batches_seen_{0};
-  bool recorded_{false};
 };
 }  // namespace
 

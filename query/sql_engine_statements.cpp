@@ -3461,6 +3461,8 @@ ExecOr SqlEngine::ExecuteCreateTable(
       if (!is_temp) {
         table.AddPendingColumnarRows(static_cast<uint64_t>(input.rows));
         ctx.NoteBulkInsertTable(target);
+        database_->RecordTableDmlOnCommit(ctx, target,
+                                          static_cast<uint64_t>(input.rows));
       }
     }
     if (columns.size() == 1 && create.AsQuery() != nullptr) {
@@ -4084,6 +4086,10 @@ ExecOr SqlEngine::ExecuteCreateMaterializedView(
   // Persist defining text last so a failed CREATE leaves the name free.
   RETURN_IF_FAIL(
       database_->PutMaterializedViewDefinition(ctx, name, create.QueryText()));
+  if (input.rows != 0) {
+    database_->RecordTableDmlOnCommit(ctx, name,
+                                      static_cast<uint64_t>(input.rows));
+  }
   return TagResult("CREATE MATERIALIZED VIEW", input.rows);
 }
 

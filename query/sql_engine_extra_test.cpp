@@ -5845,4 +5845,61 @@ TEST_F(SqlEngineExtraTest,
   reopened->DeleteAll();
 }
 
+TEST_F(SqlEngineExtraTest,
+       CtasMaterializedViewAndEarlyStopReturningPersistCommittedMutations) {
+  const std::string prefix = "dml_fresh_ctas_ret_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    SqlEngine eng(*db);
+    {
+      TransactionContext setup = db->BeginContext();
+      RunSql(&eng, &setup, "CREATE TABLE src (id INT64, v INT64)");
+      RunSql(&eng, &setup, "INSERT INTO src VALUES (1, 10), (2, 20), (3, 30)");
+      RunSql(&eng, &setup, "CREATE TABLE dst_ctas AS SELECT id, v FROM src");
+      RunSql(&eng, &setup,
+             "CREATE MATERIALIZED VIEW dst_mv AS SELECT id, v FROM src");
+      RunSql(&eng, &setup, "CREATE TABLE dst_ret (id INT64, v INT64)");
+      ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+    }
+    EXPECT_EQ(db->TablePendingMutations("dst_ctas"), 3U);
+    EXPECT_EQ(db->TablePendingMutations("dst_mv"), 3U);
+
+    // Stop after the first returned row (never pulling EOF) and commit while
+    // the QueryResult is still alive.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryResult, qr,
+          eng.Execute(ctx,
+                      "INSERT INTO dst_ret VALUES (1, 10), (2, 20), (3, 30) "
+                      "THEN RETURN id"));
+      Row first;
+      ASSERT_TRUE(qr.Next(&first));
+      EXPECT_EQ(first[0], Value(int64_t{1}));
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    EXPECT_EQ(db->TablePendingMutations("dst_ret"), 3U);
+
+    // Draining a second RETURNING insert to EOF must not double-count.
+    {
+      TransactionContext ctx = db->BeginContext();
+      const auto rows =
+          RunSql(&eng, &ctx,
+                 "INSERT INTO dst_ret VALUES (4, 40), (5, 50) THEN RETURN id");
+      ASSERT_EQ(rows.size(), 2U);
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    EXPECT_EQ(db->TablePendingMutations("dst_ret"), 5U);
+  }
+
+  // Reopen without checkpoint: WAL-persisted committed_mutations survive.
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(prefix));
+  EXPECT_EQ(reopened->TablePendingMutations("dst_ctas"), 3U);
+  EXPECT_EQ(reopened->TablePendingMutations("dst_mv"), 3U);
+  EXPECT_EQ(reopened->TablePendingMutations("dst_ret"), 5U);
+  reopened->DeleteAll();
+}
+
 }  // namespace tinylamb
