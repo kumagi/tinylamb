@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -46,7 +48,9 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/interval_expression.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
 #include "expression/table_sample_spec.hpp"
@@ -14992,6 +14996,537 @@ TEST(PipelineP3bTest,
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
     EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
   }
+}
+
+TEST(PipelineP3bTest, UngroupedAggFusedSumDoubleLazyCompileAndMixedSiblingJit) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ng0_agg_jit_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  {
+    TransactionContext w = db->BeginContext();
+    SqlEngine eng(*db);
+    ASSERT_TRUE(eng.Execute(w, "CREATE TABLE t (id INT64, i INT64, d FLOAT64);")
+                    .HasValue());
+    ASSERT_TRUE(eng.Execute(w, "CREATE TABLE empty_t (id INT64, d FLOAT64);")
+                    .HasValue());
+    ASSERT_TRUE(eng.Execute(w, "CREATE TABLE nulls_t (id INT64, d FLOAT64);")
+                    .HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(w, "t"));
+    for (int64_t r = 1; r <= 64; ++r) {
+      ASSERT_SUCCESS(tbl.Insert(w.txn_, Row({Value(r), Value(r * 2),
+                                             Value(static_cast<double>(r))}))
+                         .GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, ntbl, db->GetTable(w, "nulls_t"));
+    for (int64_t r = 0; r < 8; ++r) {
+      ASSERT_SUCCESS(ntbl.Insert(w.txn_, Row({Value(r), Value()})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  const bool jit_on = BytecodeEnabled() && JitInt64Kernels::Available() &&
+                      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  auto count_dumps = [](const std::filesystem::path& dir,
+                        std::string_view needle) {
+    size_t count = 0;
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) return count;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+      const std::string name = entry.path().filename().string();
+      if (name.ends_with(".ll") && !name.ends_with(".pre.ll") &&
+          name.find(needle) != std::string::npos) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  if (jit_on) {
+    const auto empty_dir = std::filesystem::temp_directory_path() /
+                           ("tl_jit_empty_" + RandomString());
+    const ScopeExit rm_empty([&] {
+      std::error_code ec;
+      std::filesystem::remove_all(empty_dir, ec);
+    });
+    {
+      const ScopedEnvVar dump("TINYLAMB_JIT_DUMP_DIR",
+                              empty_dir.string().c_str());
+      (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+      TransactionContext ro = db->BeginReadOnlyContext();
+      SqlEngine eng(*db);
+      ASSIGN_OR_ASSERT_FAIL(
+          Executor, exec, eng.Prepare(ro, "SELECT SUM(d * 0.5) FROM empty_t;"));
+      DataChunk out;
+      ASSERT_EQ(exec->NextBatch(&out), 1U);
+      EXPECT_TRUE(out.RowAt(0)[0].IsNull());
+      ASSERT_SUCCESS(exec->GetStatus());
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    EXPECT_EQ(count_dumps(empty_dir, "tinylamb_fused_sum_double"), 0U);
+    EXPECT_EQ(count_dumps(empty_dir, "tinylamb_scalar_stage"), 0U);
+
+    const auto fused_dir = std::filesystem::temp_directory_path() /
+                           ("tl_jit_fused_" + RandomString());
+    const ScopeExit rm_fused([&] {
+      std::error_code ec;
+      std::filesystem::remove_all(fused_dir, ec);
+    });
+    {
+      const ScopedEnvVar dump("TINYLAMB_JIT_DUMP_DIR",
+                              fused_dir.string().c_str());
+      (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+      TransactionContext ro = db->BeginReadOnlyContext();
+      SqlEngine eng(*db);
+      ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                            eng.Prepare(ro, "SELECT SUM(d * 0.5) FROM t;"));
+      DataChunk out;
+      ASSERT_EQ(exec->NextBatch(&out), 1U);
+      EXPECT_DOUBLE_EQ(out.RowAt(0)[0].AsDouble(), 1040.0);
+      ASSERT_SUCCESS(exec->GetStatus());
+      std::ostringstream ds;
+      exec->Dump(ds, 0);
+      EXPECT_NE(ds.str().find("lamb_agg_fused_batches="), std::string::npos)
+          << ds.str();
+      EXPECT_EQ(ds.str().find("lamb_agg_fused_batches=0 "), std::string::npos)
+          << ds.str();
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    EXPECT_GE(count_dumps(fused_dir, "tinylamb_fused_sum_double"), 1U);
+    EXPECT_EQ(count_dumps(fused_dir, "tinylamb_scalar_stage"), 0U);
+  }
+
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    SqlEngine eng(*db);
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, null_exec,
+        eng.Prepare(ro, "SELECT SUM(d), AVG(d) FROM nulls_t;"));
+    DataChunk out;
+    ASSERT_EQ(null_exec->NextBatch(&out), 1U);
+    EXPECT_TRUE(out.RowAt(0)[0].IsNull());
+    EXPECT_TRUE(out.RowAt(0)[1].IsNull());
+    ASSERT_SUCCESS(null_exec->GetStatus());
+
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, mixed_exec,
+        eng.Prepare(ro, "SELECT COUNT(*), SUM(i), SUM(d), MIN(d) FROM t;"));
+    out.Reset();
+    ASSERT_EQ(mixed_exec->NextBatch(&out), 1U);
+    EXPECT_EQ(out.RowAt(0)[0], Value(int64_t{64}));
+    EXPECT_EQ(out.RowAt(0)[1], Value(int64_t{4160}));
+    EXPECT_DOUBLE_EQ(out.RowAt(0)[2].AsDouble(), 2080.0);
+    EXPECT_DOUBLE_EQ(out.RowAt(0)[3].AsDouble(), 1.0);
+    ASSERT_SUCCESS(mixed_exec->GetStatus());
+    if (jit_on) {
+      std::ostringstream ds;
+      mixed_exec->Dump(ds, 0);
+      EXPECT_NE(ds.str().find("lamb_group_jit_batches="), std::string::npos)
+          << ds.str();
+      EXPECT_EQ(ds.str().find("lamb_group_jit_batches=0 "), std::string::npos)
+          << ds.str();
+    }
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // Edge cases on single-agg dense SUM/AVG(DOUBLE) and mixed ng==0 NaN bailout.
+  const Schema d_sc("d", {Column("d", ValueType::kDouble)});
+  const Schema s_sc("o", {Column("s", ValueType::kDouble)});
+  auto run_sum_d = [&](const std::vector<Value>& vals) -> StatusOr<Value> {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(
+        d_sc, {},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("d"))},
+        s_sc);
+    RETURN_IF_FAIL(sink.Init(&ctx, 1));
+    DataChunk ch(d_sc, vals.size());
+    for (const Value& v : vals) ch.Append(Row({v}));
+    RETURN_IF_FAIL(sink.Consume(&ctx, 0, ch));
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
+    RETURN_IF_FAIL(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_RETURN(bool, has, src->NextBatch(&ctx, &out, 4));
+    if (!has || out.Empty()) return Status::kRuntimeError;
+    return out.RowAt(0)[0];
+  };
+  ASSIGN_OR_ASSERT_FAIL(Value, nz, run_sum_d({Value(-0.0), Value(-0.0)}));
+  EXPECT_TRUE(std::signbit(nz.AsDouble()));
+  ASSIGN_OR_ASSERT_FAIL(
+      Value, nan_v,
+      run_sum_d({Value(1.0), Value(std::numeric_limits<double>::quiet_NaN())}));
+  EXPECT_TRUE(std::isnan(nan_v.AsDouble()));
+  ASSIGN_OR_ASSERT_FAIL(
+      Value, inf_v,
+      run_sum_d({Value(1.0), Value(std::numeric_limits<double>::infinity())}));
+  EXPECT_TRUE(std::isinf(inf_v.AsDouble()));
+  const auto ovf = run_sum_d({Value(std::numeric_limits<double>::max()),
+                              Value(std::numeric_limits<double>::max())});
+  EXPECT_FALSE(ovf.HasValue());
+  ASSIGN_OR_ASSERT_FAIL(Value, mixed_null,
+                        run_sum_d({Value(), Value(2.5), Value(), Value(1.5)}));
+  EXPECT_DOUBLE_EQ(mixed_null.AsDouble(), 4.0);
+  ASSIGN_OR_ASSERT_FAIL(Value, all_null_d, run_sum_d({Value(), Value()}));
+  EXPECT_TRUE(all_null_d.IsNull());
+
+  // Single-agg monomorphic AVG(DOUBLE) with both JIT and scalar fallback
+  // (FE_TOWARDZERO disables ExactF64Sum::CanUseTwoSum(), forcing
+  // AddDoubleExactLazy while staging into the stack-local ExactF64Sum).
+  auto run_avg_d =
+      [&](const std::vector<std::pair<std::vector<Value>, bool>>& batches)
+      -> StatusOr<Value> {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(
+        d_sc, {},
+        {AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("d"))},
+        s_sc);
+    RETURN_IF_FAIL(sink.Init(&ctx, 1));
+    for (const auto& [vals, toward_zero] : batches) {
+      DataChunk ch(d_sc, vals.size());
+      for (const Value& v : vals) ch.Append(Row({v}));
+      const int prev_round = std::fegetround();
+      const ScopeExit restore_round([prev_round, toward_zero]() noexcept {
+        if (toward_zero) (void)std::fesetround(prev_round);
+      });
+      if (toward_zero) {
+        if (std::fesetround(FE_TOWARDZERO) != 0) return Status::kRuntimeError;
+        EXPECT_FALSE(ExactF64Sum::CanUseTwoSum());
+      }
+      RETURN_IF_FAIL(sink.Consume(&ctx, 0, ch));
+    }
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
+    RETURN_IF_FAIL(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_RETURN(bool, has, src->NextBatch(&ctx, &out, 4));
+    if (!has || out.Empty()) return Status::kRuntimeError;
+    return out.RowAt(0)[0];
+  };
+  for (const bool toward_zero : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "toward_zero=" << toward_zero);
+    ASSIGN_OR_ASSERT_FAIL(
+        Value, avg_ok,
+        run_avg_d({{{Value(2.0), Value(4.0), Value(6.0)}, toward_zero}}));
+    EXPECT_DOUBLE_EQ(avg_ok.AsDouble(), 4.0);
+    ASSIGN_OR_ASSERT_FAIL(
+        Value, avg_mixed_null,
+        run_avg_d({{{Value(), Value(2.0), Value(), Value(6.0)}, toward_zero}}));
+    EXPECT_DOUBLE_EQ(avg_mixed_null.AsDouble(), 4.0);
+    ASSIGN_OR_ASSERT_FAIL(Value, avg_all_null,
+                          run_avg_d({{{Value(), Value()}, toward_zero}}));
+    EXPECT_TRUE(avg_all_null.IsNull());
+    ASSIGN_OR_ASSERT_FAIL(
+        Value, avg_nz, run_avg_d({{{Value(-0.0), Value(-0.0)}, toward_zero}}));
+    EXPECT_DOUBLE_EQ(avg_nz.AsDouble(), 0.0);
+    EXPECT_TRUE(std::signbit(avg_nz.AsDouble()));
+    ASSIGN_OR_ASSERT_FAIL(
+        Value, avg_nan,
+        run_avg_d(
+            {{{Value(1.0), Value(std::numeric_limits<double>::quiet_NaN())},
+              toward_zero}}));
+    EXPECT_TRUE(std::isnan(avg_nan.AsDouble()));
+    ASSIGN_OR_ASSERT_FAIL(
+        Value, avg_pinf,
+        run_avg_d(
+            {{{Value(1.0), Value(std::numeric_limits<double>::infinity())},
+              toward_zero}}));
+    EXPECT_TRUE(std::isinf(avg_pinf.AsDouble()));
+    EXPECT_FALSE(std::signbit(avg_pinf.AsDouble()));
+    ASSIGN_OR_ASSERT_FAIL(
+        Value, avg_ninf,
+        run_avg_d(
+            {{{Value(1.0), Value(-std::numeric_limits<double>::infinity())},
+              toward_zero}}));
+    EXPECT_TRUE(std::isinf(avg_ninf.AsDouble()));
+    EXPECT_TRUE(std::signbit(avg_ninf.AsDouble()));
+    ASSIGN_OR_ASSERT_FAIL(
+        Value, avg_inf_cancel,
+        run_avg_d({{{Value(std::numeric_limits<double>::infinity()),
+                     Value(-std::numeric_limits<double>::infinity())},
+                    toward_zero}}));
+    EXPECT_TRUE(std::isnan(avg_inf_cancel.AsDouble()));
+  }
+  ASSIGN_OR_ASSERT_FAIL(Value, avg_multi_fb,
+                        run_avg_d({{{Value(), Value()}, true},
+                                   {{Value(2.0), Value(4.0)}, true},
+                                   {{Value(6.0), Value(8.0)}, false},
+                                   {{Value()}, true}}));
+  EXPECT_DOUBLE_EQ(avg_multi_fb.AsDouble(), 5.0);
+
+  const Schema m_sc(
+      "m", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  const Schema mo_sc(
+      "mo",
+      {Column("c", ValueType::kInt64), Column("si", ValueType::kInt64),
+       Column("sd", ValueType::kDouble), Column("md", ValueType::kDouble)});
+  PipelineContext mctx(nullptr, QueryMemoryGrant{});
+  OocGroupAggSink msink(
+      m_sc, {},
+      {AggregateExpressionExp(AggregationType::kCount, nullptr),
+       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("i")),
+       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("d")),
+       AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("d"))},
+      mo_sc);
+  ASSERT_SUCCESS(msink.Init(&mctx, 1));
+  DataChunk mch(m_sc, 4);
+  mch.Append(Row({Value(int64_t{10}), Value(5.0)}));
+  mch.Append(Row(
+      {Value(int64_t{20}), Value(std::numeric_limits<double>::quiet_NaN())}));
+  mch.Append(Row({Value(int64_t{30}), Value(2.0)}));
+  ASSERT_SUCCESS(msink.Consume(&mctx, 0, mch));
+  ASSERT_SUCCESS(msink.Combine(&mctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, msrc,
+                        msink.Finalize(&mctx));
+  ASSERT_SUCCESS(msrc->Open(&mctx));
+  DataChunk mout;
+  ASSIGN_OR_ASSERT_FAIL(bool, mhas, msrc->NextBatch(&mctx, &mout, 4));
+  ASSERT_TRUE(mhas);
+  EXPECT_EQ(mout.RowAt(0)[0], Value(int64_t{3}));
+  EXPECT_EQ(mout.RowAt(0)[1], Value(int64_t{60}));
+  EXPECT_TRUE(std::isnan(mout.RowAt(0)[2].AsDouble()));
+  EXPECT_TRUE(std::isnan(mout.RowAt(0)[3].AsDouble()));
+  if (jit_on) {
+    EXPECT_GT(mctx.lamb_group_jit_batches.load(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest,
+     HashJoinNoBytesJitProbeBuildLeftDfDynamicBypassAndTupleResume) {
+  PipelineJoinHashIndex::Kernels kernels;
+  EXPECT_FALSE(
+      static_cast<bool>(kernels.Bind(PipelineJoinHashIndex::KeyMode::kBytes)));
+
+  const Schema k_sc(
+      "k", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto check_df = [&](JoinKind kind, bool build_left, bool expect_rf) {
+    SCOPED_TRACE(testing::Message() << "kind=" << static_cast<int>(kind)
+                                    << " build_left=" << build_left);
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.build_left = build_left;
+    spec.left_schema = k_sc;
+    spec.right_schema = k_sc;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.dynamic_filter = true;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build(jc, "DfBuild");
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk bc(k_sc, 4);
+    for (int64_t i = 0; i < 4; ++i) bc.Append(Row({Value(i), Value(i * 10)}));
+    ASSERT_SUCCESS(build.Consume(&ctx, 0, bc));
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+    EXPECT_EQ(jc->runtime_filter != nullptr, expect_rf)
+        << jc->dynamic_filter_description;
+    if (expect_rf && kind == JoinKind::kInner &&
+        !platform::EnvTruthy("TINYLAMB_DISABLE_RPT_DYNAMIC")) {
+      ASSERT_NE(jc->runtime_filter, nullptr);
+      for (int64_t i = 0; i < 4096; ++i) {
+        EXPECT_FALSE(jc->runtime_filter->Reject(i % 4));
+      }
+      EXPECT_TRUE(jc->runtime_filter->IsDynamicallyBypassed());
+    }
+  };
+  check_df(JoinKind::kInner, false, true);
+  check_df(JoinKind::kLeftOuter, true, true);
+  check_df(JoinKind::kLeftOuter, false, false);
+  check_df(JoinKind::kSemi, true, true);
+  check_df(JoinKind::kSemi, false, true);
+  check_df(JoinKind::kRightOuter, false, true);
+  check_df(JoinKind::kRightOuter, true, false);
+  check_df(JoinKind::kFullOuter, false, false);
+
+  const Schema c_sc(
+      "c", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  std::vector<DataChunk> probe_chunks;
+  for (int c = 0; c < 2; ++c) {
+    DataChunk pc(c_sc, 4);
+    if (c == 0) {
+      pc.Append(
+          Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{c})}));
+      pc.Append(Row({Value(), Value(int64_t{10}), Value(int64_t{c})}));
+      pc.Append(
+          Row({Value(int64_t{2}), Value(int64_t{20}), Value(int64_t{c})}));
+      pc.Append(
+          Row({Value(int64_t{9}), Value(int64_t{90}), Value(int64_t{c})}));
+    } else {
+      // Permute keys across chunks so stale cached hashes would mis-probe.
+      pc.Append(
+          Row({Value(int64_t{9}), Value(int64_t{90}), Value(int64_t{c})}));
+      pc.Append(
+          Row({Value(int64_t{2}), Value(int64_t{20}), Value(int64_t{c})}));
+      pc.Append(Row({Value(), Value(int64_t{10}), Value(int64_t{c})}));
+      pc.Append(
+          Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{c})}));
+    }
+    probe_chunks.push_back(std::move(pc));
+  }
+  for (bool parallel : {false, true}) {
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = c_sc;
+    spec.right_schema = c_sc;
+    spec.left_cols = {0, 1};
+    spec.right_cols = {0, 1};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build(jc, "TupleBuild");
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk bc(c_sc, 10);
+    for (int64_t j = 0; j < 5; ++j) {
+      bc.Append(Row({Value(int64_t{1}), Value(int64_t{10}), Value(100 + j)}));
+      bc.Append(Row({Value(int64_t{2}), Value(int64_t{20}), Value(200 + j)}));
+    }
+    ASSERT_SUCCESS(build.Consume(&ctx, 0, bc));
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+    ASSERT_TRUE(jc->tuple_index_ready);
+
+    OocAdaptiveHashProbeSource src(
+        jc, std::make_shared<ChunkVectorSource>(probe_chunks), {},
+        "TupleProbe");
+    std::vector<std::tuple<int64_t, int64_t, int64_t>> got;
+    if (parallel) {
+      ASSERT_SUCCESS(src.OpenParallel(&ctx, 2));
+      for (size_t w = 0; w < 2; ++w) {
+        DataChunk out;
+        for (;;) {
+          ASSIGN_OR_ASSERT_FAIL(bool, has,
+                                src.NextBatchParallel(&ctx, w, &out, 3));
+          if (!has) break;
+          for (size_t r = 0; r < out.Size(); ++r) {
+            const Row row = out.RowAt(r);
+            got.emplace_back(row[0].value.int_value, row[2].value.int_value,
+                             row[5].value.int_value);
+          }
+          out.Reset();
+        }
+      }
+    } else {
+      ASSERT_SUCCESS(src.Open(&ctx));
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, has, src.NextBatch(&ctx, &out, 3));
+        if (!has) break;
+        for (size_t r = 0; r < out.Size(); ++r) {
+          const Row row = out.RowAt(r);
+          got.emplace_back(row[0].value.int_value, row[2].value.int_value,
+                           row[5].value.int_value);
+        }
+        out.Reset();
+      }
+    }
+    std::ranges::sort(got);
+
+    std::vector<std::tuple<int64_t, int64_t, int64_t>> expected;
+    for (int64_t c = 0; c < 2; ++c) {
+      for (int64_t j = 0; j < 5; ++j) {
+        expected.emplace_back(1, c, 100 + j);
+        expected.emplace_back(2, c, 200 + j);
+      }
+    }
+    std::ranges::sort(expected);
+    EXPECT_EQ(got, expected) << "parallel=" << parallel;
+  }
+}
+
+TEST(PipelineP3bTest,
+     FullScanKeepsTypedIntRuntimeFiltersAndReattachesOnVarcharFilter) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("fs_rf_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
+    for (int64_t i = 0; i < 60; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_,
+                     Row({Value(i), Value(i % 10),
+                          Value(std::string(i % 2 == 0 ? "even" : "odd"))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  const auto rf_a =
+      RuntimeFilterBuilder::FromKeys({3, 12, 13, 14, 15, 22, 33, 42});
+  const auto rf_b = RuntimeFilterBuilder::FromKeys({2, 3});
+  StringRuntimeFilterBuilder sb;
+  sb.Observe("even");
+  const auto rf_s = sb.Build();
+  ASSERT_NE(rf_a, nullptr);
+  ASSERT_NE(rf_b, nullptr);
+  ASSERT_NE(rf_s, nullptr);
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  auto drain = [](FullScan& scan) {
+    std::vector<int64_t> ids;
+    DataChunk ch;
+    while (scan.NextBatch(&ch, 16) > 0) {
+      for (size_t r = 0; r < ch.Size(); ++r) {
+        ids.push_back(ch.RowAt(r)[0].value.int_value);
+      }
+    }
+    EXPECT_SUCCESS(scan.GetStatus());
+    std::ranges::sort(ids);
+    return ids;
+  };
+
+  FullScan int_only(ro.txn_, tbl);
+  ASSERT_TRUE(int_only.AttachRuntimeFilter(rf_a, 0, ValueType::kInt64));
+  ASSERT_TRUE(int_only.AttachRuntimeFilter(rf_b, 1, ValueType::kInt64));
+  EXPECT_EQ(drain(int_only), (std::vector<int64_t>{3, 12, 13, 22, 33, 42}));
+
+  const auto rf_b_only2 = RuntimeFilterBuilder::FromKeys({2});
+  FullScan int_then_str(ro.txn_, tbl);
+  ASSERT_TRUE(int_then_str.AttachRuntimeFilter(rf_a, 0, ValueType::kInt64));
+  ASSERT_TRUE(
+      int_then_str.AttachRuntimeFilter(rf_b_only2, 1, ValueType::kInt64));
+  ASSERT_TRUE(int_then_str.AttachRuntimeFilter(rf_s, 2, ValueType::kVarChar));
+  EXPECT_EQ(drain(int_then_str), (std::vector<int64_t>{12, 22, 42}));
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3bTest, TwoLevelCorrelatedSubqueryPreservesAncestorCaptures) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("subq_cap_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine eng(*db);
+  auto exec_ok = [&](const std::string& sql) {
+    auto res = eng.Execute(ctx, sql);
+    ASSERT_TRUE(res.HasValue()) << sql << " err=" << eng.LastError();
+    (void)res.Value().Collect();
+    ASSERT_SUCCESS(res.Value().GetStatus()) << sql;
+  };
+  exec_ok("CREATE TABLE g (id INT64);");
+  exec_ok("CREATE TABLE m (id INT64);");
+  exec_ok("CREATE TABLE c (gid INT64, mid INT64);");
+  exec_ok("INSERT INTO g VALUES (1), (2);");
+  exec_ok("INSERT INTO m VALUES (10), (20);");
+  exec_ok("INSERT INTO c VALUES (1, 10), (1, 10), (2, 20);");
+
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, exec,
+      eng.Prepare(ctx,
+                  "SELECT g.id, (SELECT SUM((SELECT COUNT(*) FROM c "
+                  "WHERE c.gid = g.id AND c.mid = m.id)) FROM m) "
+                  "FROM g ORDER BY g.id;"));
+  std::vector<Row> got;
+  DataChunk ch;
+  while (exec->NextBatch(&ch) > 0) {
+    for (size_t r = 0; r < ch.Size(); ++r) got.push_back(ch.RowAt(r));
+  }
+
+  ASSERT_SUCCESS(exec->GetStatus());
+  ASSERT_EQ(got.size(), 2U);
+  EXPECT_EQ(got[0], Row({Value(int64_t{1}), Value(int64_t{2})}));
+  EXPECT_EQ(got[1], Row({Value(int64_t{2}), Value(int64_t{1})}));
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 }  // namespace

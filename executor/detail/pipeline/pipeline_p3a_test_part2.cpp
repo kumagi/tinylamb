@@ -32,6 +32,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3a_test.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/values.hpp"
@@ -41,6 +42,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
@@ -3827,6 +3829,280 @@ TEST(PipelineP3aTest,
     EXPECT_EQ(out[0][1].value.double_value, 0.0);
     EXPECT_EQ(out[0][2], Value(int64_t{2}));
     EXPECT_EQ(out[0][3], Value(int64_t{20}));
+  }
+}
+
+TEST(PipelineP3aTest,
+     ParallelScanBindOutputColumnsSplitsReadAndEmitWithRowFilter) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scan_emit_split_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("f", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
+    for (int64_t i = 0; i < 120; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i), Value(i % 25), Value(1000 + i)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp("f"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10})));
+  const auto rf_v = RuntimeFilterBuilder::FromKeys({1015, 1020, 1040, 1005});
+  ASSERT_NE(rf_v, nullptr);
+
+  auto run = [&](bool with_rf, bool compacted) {
+    SCOPED_TRACE(testing::Message()
+                 << "with_rf=" << with_rf << " compacted=" << compacted);
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+    auto compiled =
+        relational_detail::CompileScanFilter({pred}, schema, nullptr,
+                                             /*compile_residual=*/false);
+    auto programs = relational_detail::CompileWorkerFilter(compiled, schema);
+    ParallelTableScanSource scan(&tbl, schema, std::nullopt, {});
+    scan.SetRowFilter({pred}, std::move(compiled), std::move(programs));
+
+    ASSERT_TRUE(scan.BindOutputColumns({0, 2}, 3));
+    if (with_rf) {
+      // Emit slot 1 maps to read slot 2 (`v`), not read slot 1 (`f`).
+      ASSERT_TRUE(scan.AttachRuntimeFilter(rf_v, 1, ValueType::kInt64));
+    }
+    std::ostringstream exp;
+    scan.DumpExplain(exp, 0);
+    EXPECT_NE(exp.str().find("emit_columns=2"), std::string::npos) << exp.str();
+
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::vector<std::pair<int64_t, int64_t>> got;
+    DataChunk batch;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 17));
+      if (!more) break;
+      ASSERT_EQ(batch.ColumnCount(), 2U);
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        const Row row = batch.RowAt(r);
+        got.emplace_back(row[0].value.int_value, row[1].value.int_value);
+      }
+    }
+    std::ranges::sort(got);
+
+    std::vector<std::pair<int64_t, int64_t>> expected;
+    for (int64_t i = 0; i < 120; ++i) {
+      if ((i % 25) <= 10) continue;
+      const int64_t v = 1000 + i;
+      if (with_rf && v != 1015 && v != 1020 && v != 1040) continue;
+      expected.emplace_back(i, v);
+    }
+    EXPECT_EQ(got, expected);
+    ASSERT_SUCCESS(ro.Abort());
+  };
+
+  run(false, false);
+  run(true, false);
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+    auto compiled =
+        relational_detail::CompileScanFilter({pred}, schema, nullptr, false);
+    ParallelTableScanSource guarded_hint(&tbl, schema, std::nullopt, {});
+    guarded_hint.SetRowFilter({pred}, compiled, {});
+    guarded_hint.SetSearchIndexHint(0, "q", true);
+    EXPECT_FALSE(guarded_hint.BindOutputColumns({0, 2}, 3));
+
+    ParallelTableScanSource guarded_fence(&tbl, schema, std::nullopt, {});
+    guarded_fence.SetRowFilter({pred}, std::move(compiled), {});
+    auto fence = std::make_shared<SharedTopKFence>(
+        std::vector<OocSortKey>{
+            {.column_index = 0, .ascending = true, .nulls_first = true}},
+        1, 5, false);
+    guarded_fence.SetTopKFence(fence, 0, true, true, ValueType::kInt64);
+    EXPECT_FALSE(guarded_fence.BindOutputColumns({0, 2}, 3));
+    ASSERT_SUCCESS(ro.Abort());
+  }
+  {
+    auto c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "t"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  run(false, true);
+  run(true, true);
+}
+
+TEST(PipelineP3aTest,
+     ParallelScanPackedJitFilterStaysActiveWithIntRuntimeFilter) {
+  if (!BytecodeEnabled() || !JitInt64Kernels::Available() ||
+      platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+    GTEST_SKIP();
+  }
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("packed_rf_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
+    for (int64_t i = 0; i < 512; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i), Value(i % 64)})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "t"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10})));
+  std::vector<int64_t> keys;
+  for (int64_t i = 0; i < 512; i += 7) keys.push_back(i);
+  const auto rf = RuntimeFilterBuilder::FromKeys(keys);
+  ASSERT_NE(rf, nullptr);
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  auto compiled = relational_detail::CompileScanFilter(
+      {pred}, schema, nullptr, /*compile_residual=*/false);
+  ParallelTableScanSource scan(&tbl, schema, std::nullopt, {});
+  scan.SetRowFilter({pred}, std::move(compiled), {});
+  ASSERT_TRUE(scan.AttachRuntimeFilter(rf, 0, ValueType::kInt64));
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  std::vector<int64_t> got;
+  DataChunk batch;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 128));
+    if (!more) break;
+    for (size_t r = 0; r < batch.Size(); ++r) {
+      got.push_back(batch.RowAt(r)[0].value.int_value);
+    }
+  }
+  std::ranges::sort(got);
+
+  std::vector<int64_t> expected;
+  for (int64_t i = 0; i < 512; i += 7) {
+    if ((i % 64) > 10) expected.push_back(i);
+  }
+  EXPECT_EQ(got, expected);
+  const uint64_t packed_batches = ctx.lamb_for_jit_batches.load() +
+                                  ctx.lamb_dict_jit_batches.load() +
+                                  ctx.lamb_rle_jit_batches.load();
+  EXPECT_GT(packed_batches, 0U);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest,
+     ProjectOpSingleOutputStageInputGuardsFallbackAndCachedOperatorChain) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema in_schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Expression sum = BinaryExpressionExp(
+      ColumnValueExp("t.a"), BinaryOperation::kAdd, ColumnValueExp("t.b"));
+  const bool jit_on = JitInt64Kernels::Available() &&
+                      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  const auto dump_dir = std::filesystem::temp_directory_path() /
+                        ("tl_jit_guard_" + RandomString());
+  const ScopeExit rm_dump([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dump_dir, ec);
+  });
+  auto count_stage_ll = [&]() {
+    size_t n = 0;
+    std::error_code ec;
+    if (!std::filesystem::exists(dump_dir, ec)) return n;
+    for (const auto& e : std::filesystem::directory_iterator(dump_dir, ec)) {
+      const std::string name = e.path().filename().string();
+      if (name.ends_with(".ll") && !name.ends_with(".pre.ll") &&
+          name.find("tinylamb_scalar_stage") != std::string::npos) {
+        ++n;
+      }
+    }
+    return n;
+  };
+  const ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR",
+                              jit_on ? dump_dir.string().c_str() : nullptr);
+  if (jit_on) {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  }
+  auto proj = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{{"s", sum}}, in_schema);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ASSERT_SUCCESS(proj->Open(&ctx));
+  if (jit_on) {
+    EXPECT_EQ(count_stage_ll(), 0U);
+  }
+
+  DataChunk bounded(in_schema, 16);
+  for (int64_t i = 0; i < 16; ++i) {
+    bounded.Append(Row({Value(i), Value(i * 2)}));
+  }
+  ASSERT_TRUE(bounded.ZoneMapAt(0).EnvelopeTrusted());
+  ASSERT_TRUE(bounded.ZoneMapAt(1).EnvelopeTrusted());
+  DataChunk out;
+  bool exhausted = false;
+  ASSERT_SUCCESS(proj->Process(&ctx, bounded, &out, &exhausted));
+  ASSERT_EQ(out.Size(), 16U);
+  for (int64_t i = 0; i < 16; ++i) {
+    EXPECT_EQ(out.RowAt(static_cast<size_t>(i))[0], Value(i * 3));
+  }
+  const size_t after_bounded = count_stage_ll();
+  if (jit_on) {
+    EXPECT_EQ(after_bounded, 1U);
+  }
+
+  DataChunk wider(in_schema, 4);
+  wider.Append(Row({Value(int64_t{1000}), Value(int64_t{2000})}));
+  wider.Append(Row({Value(int64_t{-500}), Value(int64_t{250})}));
+  out.Reset();
+  ASSERT_SUCCESS(proj->Process(&ctx, wider, &out, &exhausted));
+  ASSERT_EQ(out.Size(), 2U);
+  EXPECT_EQ(out.RowAt(0)[0], Value(int64_t{3000}));
+  EXPECT_EQ(out.RowAt(1)[0], Value(int64_t{-250}));
+  if (jit_on) {
+    // Out-of-envelope batch falls back from the E2b guarded kernel to a
+    // distinct unguarded kernel.
+    EXPECT_EQ(count_stage_ll(), 2U);
+  }
+
+  DataChunk overflow(in_schema, 2);
+  overflow.Append(Row({Value(INT64_MAX), Value(int64_t{1})}));
+  out.Reset();
+  EXPECT_FALSE(proj->Process(&ctx, overflow, &out, &exhausted).ok());
+
+  const Expression keep = BinaryExpressionExp(
+      ColumnValueExp("t.a"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{5})));
+  auto filter = std::make_shared<FilterOp>(keep, in_schema);
+  ASSERT_SUCCESS(filter->Open(&ctx));
+  const std::vector<std::shared_ptr<PipelineOperator>> ops{filter, proj};
+  std::optional<JitBatchKernel> cached_kernel;
+  DataChunk scratch;
+  for (int64_t base : {int64_t{0}, int64_t{10}, int64_t{20}}) {
+    DataChunk cur(in_schema, 8);
+    for (int64_t i = 0; i < 8; ++i) {
+      cur.Append(Row({Value(base + i), Value(int64_t{1})}));
+    }
+    exhausted = false;
+    ASSERT_SUCCESS(ApplyOperatorChain(&ctx, ops, &cur, &scratch, &exhausted,
+                                      true, &cached_kernel));
+    EXPECT_TRUE(cached_kernel.has_value());
+    size_t expected_rows = 0;
+    for (int64_t i = 0; i < 8; ++i) {
+      if (base + i >= 5) {
+        EXPECT_EQ(cur.RowAt(expected_rows)[0], Value(base + i + 1));
+        ++expected_rows;
+      }
+    }
+    EXPECT_EQ(cur.Size(), expected_rows);
   }
 }
 

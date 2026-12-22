@@ -20,6 +20,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "executor/detail/high_access.hpp"
+#include "executor/detail/high_utils.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -18068,6 +18069,621 @@ TEST(HighProgramTest,
       EXPECT_FALSE(bad_ext.Verify().ok());
     }
   }
+}
+
+TEST(HighProgramTest, LimitZeroAndOffsetOnlyPreserveSemantics) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("lim0_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema sc("t", {Column("x", ValueType::kInt64)});
+  const Plan src = std::make_shared<ValuesPlan>(
+      sc, std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                           Row({Value(int64_t{3})}), Row({Value(int64_t{4})})});
+  auto run = [&](std::optional<size_t> limit, size_t offset) {
+    auto plan = std::make_shared<LimitPlan>(src, limit, offset);
+    auto high = ImportHigh(plan);
+    EXPECT_SUCCESS(high.GetStatus());
+    HighQuery q{std::move(high), {}, {}};
+    PipelineGraph g;
+    EXPECT_SUCCESS(PipelineLowering::LowerHigh(q, ctx, &g));
+    PipelineExecutor exec(&ctx, std::move(g));
+    std::vector<int64_t> out;
+    DataChunk ch;
+    while (exec.NextBatch(&ch) > 0) {
+      for (size_t r = 0; r < ch.Size(); ++r) {
+        out.push_back(ch.RowAt(r)[0].value.int_value);
+      }
+    }
+    EXPECT_SUCCESS(exec.GetStatus());
+    return out;
+  };
+
+  const auto zero = run(size_t{0}, 0);
+  const auto zero_off = run(size_t{0}, 2);
+  const auto off_only = run(std::nullopt, 2);
+
+  EXPECT_TRUE(zero.empty());
+  EXPECT_TRUE(zero_off.empty());
+  EXPECT_EQ(off_only, (std::vector<int64_t>{3, 4}));
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(HighProgramTest, ImportScanCapturesColumnNdvAndStatsMeasured) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scan_ndv_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("c", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i), Value(i % 4), Value(int64_t{7})}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  TableStatistics measured(sc);
+  ASSERT_SUCCESS(measured.Update(ro.txn_, tbl));
+  ASSERT_TRUE(measured.IsMeasured());
+
+  auto full = std::make_shared<FullScanPlan>(tbl, measured);
+  auto proj = std::make_shared<FullScanPlan>(*full, std::vector<slot_t>{1, 2});
+  auto unmeasured = std::make_shared<FullScanPlan>(tbl, TableStatistics(sc));
+  const auto h_full = ImportHigh(full);
+  const auto h_proj = ImportHigh(proj);
+  const auto h_unm = ImportHigh(unmeasured);
+
+  ASSERT_SUCCESS(h_full.GetStatus());
+  ASSERT_SUCCESS(h_proj.GetStatus());
+  ASSERT_SUCCESS(h_unm.GetStatus());
+  const auto& sf = h_full.Instructions().front().Scan();
+  const auto& sp = h_proj.Instructions().front().Scan();
+  const auto& su = h_unm.Instructions().front().Scan();
+  ASSERT_TRUE(sf && sp && su);
+  EXPECT_TRUE(sf->stats_measured);
+  EXPECT_EQ(sf->column_ndv, (std::vector<size_t>{20, 4, 1}));
+  EXPECT_TRUE(sp->stats_measured);
+  EXPECT_EQ(sp->column_ndv, (std::vector<size_t>{4, 1}));
+  EXPECT_FALSE(su->stats_measured);
+  EXPECT_TRUE(su->column_ndv.empty());
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest, WorkingSetSizesBitmapWindowVarcharAndMeasuredScans) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ws_sizing_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  const Schema l_sc("l", {Column("k", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i), Value(std::string("g"))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto w = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "t", IndexSchema("idx_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  const Index& idx = tbl.GetIndex(0);
+  const uint64_t fresh_gen = tbl.LayoutGeneration();
+  ASSERT_NE(fresh_gen, 0U);
+
+  auto make_scan = [&](HighOp kind, size_t stats_rows, bool measured,
+                       uint64_t gen, size_t planned_rows, size_t access_rows,
+                       size_t ranges = 0) {
+    auto hs = std::make_shared<HighScan>();
+    hs->table = &tbl;
+    if (kind == HighOp::kIndexScan || kind == HighOp::kIndexOnlyScan) {
+      hs->index = &idx;
+    }
+    hs->schema = sc;
+    hs->stats_rows = stats_rows;
+    hs->stats_measured = measured;
+    hs->generation = gen;
+    hs->ranges.resize(ranges);
+    for (auto& r : hs->ranges) r.index = &idx;
+    LambOp op;
+    op.op = kind;
+    op.schema = sc;
+    op.planned_rows = planned_rows;
+    op.access_rows = access_rows;
+    op.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+    return op;
+  };
+
+  // BitmapScan sizes from access_rows (sum of index scans), not output rows,
+  // and scales with ranges.size().
+  const HighProgram bm1(
+      {make_scan(HighOp::kBitmapScan, 100000, true, fresh_gen, 10, 100000, 1)});
+  const HighProgram bm2(
+      {make_scan(HighOp::kBitmapScan, 100000, true, fresh_gen, 10, 100000, 3)});
+  ASSERT_SUCCESS(bm1.GetStatus());
+  ASSERT_SUCCESS(bm2.GetStatus());
+  const size_t bm_base = high_detail::EstimateRowSetMemoryBytes(100000, 3);
+  EXPECT_GE(bm1.Instructions().front().working_set_bytes, bm_base * 2);
+  EXPECT_GT(bm2.Instructions().front().working_set_bytes,
+            bm1.Instructions().front().working_set_bytes);
+
+  // Window reserves >= 4x row-set bytes to stay above OocWindowSink's B_op/2.
+  auto win_call = std::make_shared<WindowFunctionCallExpression>();
+  win_call->function = "ROW_NUMBER";
+  auto win_spec = std::make_shared<LambWindow::Spec>();
+  win_spec->outputs.emplace_back("rn", win_call);
+  LambOp win;
+  win.op = HighOp::kWindow;
+  win.schema = sc + Schema("w", {Column("rn", ValueType::kInt64)});
+  win.inputs = {{0, {}, {}}};
+  win.attrs = LambWindow{win_spec, std::nullopt, false, false};
+  const HighProgram wp(
+      {make_scan(HighOp::kScan, 50000, true, fresh_gen, 50000, 50000), win});
+  ASSERT_SUCCESS(wp.GetStatus());
+  EXPECT_GE(wp.Instructions().back().working_set_bytes,
+            high_detail::EstimateRowSetMemoryBytes(50000, 3, 64) * 4);
+
+  // Low-NDV VARCHAR GROUP BY with reliable stats does not reserve 256 MiB;
+  // unmeasured/stale stats retain the unknown-cardinality floor.
+  auto make_varchar_agg = [&](bool measured, uint64_t gen) {
+    auto rspec = std::make_shared<LambReduceSpec>();
+    rspec->groups.emplace_back("s", ColumnValueExp("t.s"));
+    rspec->group_domain = 8;
+    LambOp agg;
+    agg.op = HighOp::kReduce;
+    agg.schema = Schema("g", {Column("s", ValueType::kVarChar)});
+    agg.planned_rows = 8;
+    agg.inputs = {{0, {}, {}}};
+    agg.attrs = std::shared_ptr<const LambReduceSpec>(std::move(rspec));
+    return HighProgram(
+        {make_scan(HighOp::kScan, 20000, measured, gen, 20000, 20000), agg});
+  };
+  const HighProgram vc_ok = make_varchar_agg(true, fresh_gen);
+  const HighProgram vc_stale = make_varchar_agg(false, 0);
+  ASSERT_SUCCESS(vc_ok.GetStatus());
+  ASSERT_SUCCESS(vc_stale.GetStatus());
+  EXPECT_LT(vc_ok.Instructions().back().working_set_bytes, size_t{16} << 20);
+  EXPECT_GE(vc_stale.Instructions().back().working_set_bytes, size_t{64} << 20);
+
+  // Measured-empty kScan and bounded kIndexScan (gen == 0) are reliable;
+  // unmeasured or mismatched-generation kIndexScan are floored.
+  auto join_ws = [&](LambOp build_scan) {
+    LambOp probe;
+    probe.op = HighOp::kValues;
+    probe.schema = l_sc;
+    probe.attrs = std::make_shared<const std::vector<Row>>(
+        std::vector<Row>{Row({Value(int64_t{1})})});
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("l", "k")};
+    hj->right_keys = {ColumnName("t", "k")};
+    LambOp join;
+    join.op = HighOp::kJoin;
+    join.schema = l_sc + sc;
+    join.inputs = {{0, {}, {}}, {1, {}, {}}};
+    join.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+    HighProgram p({probe, std::move(build_scan), join});
+    EXPECT_SUCCESS(p.GetStatus());
+    return p.Instructions().back().working_set_bytes;
+  };
+  constexpr size_t kFloor = size_t{64} << 20;
+  EXPECT_LT(join_ws(make_scan(HighOp::kScan, 0, true, fresh_gen, 0, 0)),
+            kFloor);
+  EXPECT_LT(join_ws(make_scan(HighOp::kIndexScan, 5, true, 0, 5, 5)), kFloor);
+  EXPECT_GE(join_ws(make_scan(HighOp::kIndexScan, 5, false, 0, 5, 5)), kFloor);
+  EXPECT_GE(
+      join_ws(make_scan(HighOp::kIndexScan, 5, true, fresh_gen + 1, 5, 5)),
+      kFloor);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest, MatchDedupsInputsSharesLiteralEqGroupsAndEmitsDivMagic) {
+  using enum BinaryOperation;
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("d", ValueType::kDouble), Column("s", ValueType::kVarChar),
+            Column("n", ValueType::kNumeric)});
+  const auto a = ColumnValueExp("t.a");
+  const auto b = ColumnValueExp("t.b");
+
+  const auto dedup =
+      LambProjectionStage::Match(0, BinaryExpressionExp(a, kAdd, a), sc);
+  ASSERT_TRUE(dedup);
+  ASSERT_TRUE(dedup->program.Valid());
+  EXPECT_EQ(dedup->inputs.size(), 1U);
+  EXPECT_EQ(dedup->program.num_inputs, 1U);
+
+  // Same INT64 column used both as a boolean predicate arm and as a value.
+  const auto bool_mix = LambProjectionStage::Match(
+      0,
+      FunctionCallExp(
+          "if",
+          {a, BinaryExpressionExp(a, kAdd, ConstantValueExp(Value(1))), a}),
+      sc);
+  ASSERT_TRUE(bool_mix);
+  EXPECT_TRUE(bool_mix->program.Valid());
+
+  auto frame_eqs = [](const LambScalar& p) {
+    std::vector<uint32_t> eqs;
+    for (const auto& inst : p.code) {
+      if (inst.kind == LambScalar::Kind::kFrameSlot) eqs.push_back(inst.rhs);
+    }
+    return eqs;
+  };
+  const auto same_int = LambProjectionStage::Match(
+      0,
+      BinaryExpressionExp(
+          BinaryExpressionExp(a, kAdd, ConstantValueExp(Value(int64_t{7}))),
+          kAdd,
+          BinaryExpressionExp(b, kAdd, ConstantValueExp(Value(int64_t{7})))),
+      sc);
+  ASSERT_TRUE(same_int);
+  const auto si_eq = frame_eqs(same_int->program);
+  ASSERT_FALSE(si_eq.empty());
+  for (uint32_t g : si_eq) EXPECT_EQ(g, si_eq.front());
+
+  const auto signed_zero = LambProjectionStage::Match(
+      0,
+      BinaryExpressionExp(BinaryExpressionExp(ColumnValueExp("t.d"), kAdd,
+                                              ConstantValueExp(Value(-0.0))),
+                          kAdd,
+                          BinaryExpressionExp(ColumnValueExp("t.d"), kAdd,
+                                              ConstantValueExp(Value(0.0)))),
+      sc);
+  ASSERT_TRUE(signed_zero);
+  const auto sz_eq = frame_eqs(signed_zero->program);
+  ASSERT_EQ(sz_eq.size(), 2U);
+  EXPECT_NE(sz_eq[0], sz_eq[1]);
+
+  const auto same_str = LambProjectionStage::Match(
+      0,
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("t.s"), kEquals,
+                              ConstantValueExp(Value(std::string("hi")))),
+          kOr,
+          BinaryExpressionExp(ColumnValueExp("t.s"), kNotEquals,
+                              ConstantValueExp(Value(std::string("hi"))))),
+      sc);
+  ASSERT_TRUE(same_str);
+  const auto ss_eq = frame_eqs(same_str->program);
+  ASSERT_FALSE(ss_eq.empty());
+  for (uint32_t g : ss_eq) EXPECT_EQ(g, ss_eq.front());
+
+  const Value nv = Value::Numeric(Numeric128::FromInt64(42, 2));
+  const auto same_num = LambProjectionStage::Match(
+      0,
+      BinaryExpressionExp(BinaryExpressionExp(ColumnValueExp("t.n"), kAdd,
+                                              ConstantValueExp(nv)),
+                          kAdd, ConstantValueExp(nv)),
+      sc);
+  ASSERT_TRUE(same_num);
+  const auto sn_eq = frame_eqs(same_num->program);
+  ASSERT_FALSE(sn_eq.empty());
+  for (uint32_t g : sn_eq) EXPECT_EQ(g, sn_eq.front());
+
+  const Expression p0 = std::make_shared<ParameterSlot>(0, Value(int64_t{7}));
+  const Expression p1 = std::make_shared<ParameterSlot>(1, Value(int64_t{7}));
+  const auto params = LambProjectionStage::Match(
+      0,
+      BinaryExpressionExp(BinaryExpressionExp(a, kAdd, p0), kAdd,
+                          BinaryExpressionExp(b, kAdd, p1)),
+      sc);
+  ASSERT_TRUE(params);
+  const auto p_eq = frame_eqs(params->program);
+  ASSERT_EQ(p_eq.size(), 2U);
+  EXPECT_NE(p_eq[0], p_eq[1]);
+
+  auto has_div_magic = [&](const Expression& e) {
+    const auto m = LambProjectionStage::Match(0, e, sc);
+    EXPECT_TRUE(m.has_value());
+    if (!m) return false;
+    EXPECT_TRUE(m->program.Valid());
+    return std::ranges::any_of(m->program.code, [](const auto& inst) {
+      return inst.kind == LambScalar::Kind::kDerivedFrame &&
+             inst.GetDerivedKind() == LambScalar::DerivedKind::kDivMagicI64;
+    });
+  };
+  const auto c3 = ConstantValueExp(Value(int64_t{3}));
+  EXPECT_TRUE(has_div_magic(BinaryExpressionExp(a, kModulo, c3)));
+  EXPECT_TRUE(has_div_magic(FunctionCallExp("div", {a, c3})));
+  EXPECT_TRUE(has_div_magic(FunctionCallExp("mod", {a, c3})));
+  EXPECT_FALSE(has_div_magic(BinaryExpressionExp(a, kModulo, b)));
+}
+
+TEST(HighProgramTest, UngroupedReduceIsBlockingDomainBoundary) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("red_dom_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc("t", {Column("x", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, sc).HasValue());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  const Plan scan = std::make_shared<FullScanPlan>(tbl, TableStatistics(sc));
+  const Plan agg = std::make_shared<HashAggregatePlan>(
+      scan,
+      AggregatePayload{.aggregates = {{"s", AggregateExpressionExp(
+                                                AggregationType::kSum,
+                                                ColumnValueExp("t.x"))}}});
+
+  const HighProgram prog = ImportHigh(agg);
+
+  ASSERT_SUCCESS(prog.GetStatus());
+  const std::string exp = prog.Explain();
+  EXPECT_EQ(exp.find(",fused=1"), std::string::npos) << exp;
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest, DisjunctiveBranchMaskRewritesEquiJoins) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("r11_equi_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("a", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const std::vector<Row> lrows{
+      Row({Value(int64_t{1}), Value(int64_t{1})}),
+      Row({Value(int64_t{2}), Value(int64_t{1})}),
+      Row({Value(int64_t{3}), Value(int64_t{2})}),
+      Row({Value(int64_t{4}), Value(int64_t{9})}),
+  };
+  const std::vector<Row> rrows{
+      Row({Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(int64_t{2}), Value(int64_t{20})}),
+      Row({Value(int64_t{3}), Value(int64_t{20})}),
+      Row({Value(int64_t{99}), Value(int64_t{10})}),
+  };
+  auto eq = [](const char* col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(eq("l.a", 1), BinaryOperation::kAnd, eq("r.b", 10)),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(eq("l.a", 2), BinaryOperation::kAnd, eq("r.b", 20)));
+  auto run = [&](JoinKind kind) {
+    auto plan = std::make_shared<ProductPlan>(
+        std::make_shared<ValuesPlan>(lsc, lrows),
+        std::vector<ColumnName>{ColumnName("l", "k")},
+        std::make_shared<ValuesPlan>(rsc, rrows),
+        std::vector<ColumnName>{ColumnName("r", "k")}, kind);
+    plan->SetJoinNotes({false}, pred);
+    HighProgram prog = ImportHigh(plan, {}, {}, LambBinding::kStatement);
+    EXPECT_SUCCESS(prog.GetStatus());
+    auto has_label = [&](std::string_view label) {
+      return std::ranges::any_of(prog.Instructions(), [&](const LambOp& op) {
+        return op.label == label;
+      });
+    };
+    const std::string exp = prog.Explain();
+    EXPECT_TRUE(has_label("DisjunctiveMaskL")) << exp;
+    EXPECT_TRUE(has_label("DisjunctiveMaskR")) << exp;
+    EXPECT_NE(exp.find("lamb:R11=1"), std::string::npos) << exp;
+    HighQuery q{std::move(prog), {}, {}};
+    PipelineGraph g;
+    EXPECT_SUCCESS(PipelineLowering::LowerHigh(q, ctx, &g));
+    PipelineExecutor exec(&ctx, std::move(g));
+    std::vector<Row> out;
+    DataChunk ch;
+    while (exec.NextBatch(&ch) > 0) {
+      for (size_t r = 0; r < ch.Size(); ++r) out.push_back(ch.RowAt(r));
+    }
+    EXPECT_SUCCESS(exec.GetStatus());
+    std::ranges::sort(out, [](const Row& a, const Row& b) {
+      return a[0].value.int_value < b[0].value.int_value;
+    });
+    return out;
+  };
+
+  const auto inner = run(JoinKind::kInner);
+  const auto left = run(JoinKind::kLeftOuter);
+
+  ASSERT_EQ(inner.size(), 2U);
+  EXPECT_EQ(inner[0], Row({Value(int64_t{1}), Value(int64_t{1}),
+                           Value(int64_t{1}), Value(int64_t{10})}));
+  EXPECT_EQ(inner[1], Row({Value(int64_t{3}), Value(int64_t{2}),
+                           Value(int64_t{3}), Value(int64_t{20})}));
+  ASSERT_EQ(left.size(), 4U);
+  EXPECT_EQ(left[0], inner[0]);
+  EXPECT_EQ(left[1],
+            Row({Value(int64_t{2}), Value(int64_t{1}), Value(), Value()}));
+  EXPECT_EQ(left[2], inner[1]);
+  EXPECT_EQ(left[3],
+            Row({Value(int64_t{4}), Value(int64_t{9}), Value(), Value()}));
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(HighProgramTest, ExplainEmitsRuleCountsDowngradesAndExplainIr) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("exp_obs_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, sc).HasValue());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  const Plan vals = std::make_shared<ValuesPlan>(
+      sc, std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{1})})});
+
+  const auto stream_unord = ImportHigh(std::make_shared<StreamAggregatePlan>(
+      vals, AggregatePayload{.group_keys = {{"k", ColumnValueExp("t.k")}}}));
+  ASSERT_SUCCESS(stream_unord.GetStatus());
+  EXPECT_NE(stream_unord.Explain().find("downgrade=StreamAgg:order_unproven"),
+            std::string::npos)
+      << stream_unord.Explain();
+
+  const Plan ci_sorted = std::make_shared<SortPlan>(
+      vals, std::vector<SortKey>{{ColumnValueExp("t.k"), true, true,
+                                  Collation::kCaseInsensitive}});
+  const auto stream_ci = ImportHigh(std::make_shared<StreamAggregatePlan>(
+      ci_sorted,
+      AggregatePayload{.group_keys = {{"k", ColumnValueExp("t.k")}}}));
+  ASSERT_SUCCESS(stream_ci.GetStatus());
+  EXPECT_NE(stream_ci.Explain().find("downgrade=StreamAgg:collation_mismatch"),
+            std::string::npos)
+      << stream_ci.Explain();
+
+  const auto sd_unord = ImportHigh(std::make_shared<SortDistinctPlan>(vals));
+  ASSERT_SUCCESS(sd_unord.GetStatus());
+  EXPECT_NE(sd_unord.Explain().find("downgrade=SortDistinct:order_unproven"),
+            std::string::npos)
+      << sd_unord.Explain();
+
+  LambOp vop;
+  vop.op = HighOp::kValues;
+  vop.schema = sc;
+  vop.attrs = std::make_shared<const std::vector<Row>>(
+      std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{2})})});
+  LambOp inc;
+  inc.op = HighOp::kIncrementalSort;
+  inc.schema = sc;
+  inc.inputs = {{0, {}, {}}};
+  inc.attrs = LambIncrementalSort{
+      {{ColumnValueExp("t.k"), true, true, Collation::kNone}},
+      {{ColumnValueExp("t.v"), true, true, Collation::kNone}}};
+  const HighProgram inc_prog({vop, inc});
+  ASSERT_SUCCESS(inc_prog.GetStatus());
+  EXPECT_NE(inc_prog.Explain().find(
+                "downgrade=IncrementalSort:prefix_order_unproven"),
+            std::string::npos)
+      << inc_prog.Explain();
+
+  const Plan r3_plan = std::make_shared<SelectionPlan>(
+      vals,
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("t.k"),
+                              BinaryOperation::kGreaterThan,
+                              ConstantValueExp(Value(int64_t{10}))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kLessThan,
+                              ConstantValueExp(Value(int64_t{5})))),
+      vals->GetStats());
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, r3_graph,
+                        PipelineLowering::Lower(r3_plan, ro, opts));
+  const std::string expected_ir = r3_graph.column_flow;
+  PipelineExecutor r3_exec(&ro, std::move(r3_graph));
+  EXPECT_EQ(r3_exec.ExplainIr(), expected_ir);
+  EXPECT_NE(r3_exec.ExplainIr().find("Rules fired:"), std::string::npos)
+      << r3_exec.ExplainIr();
+  EXPECT_NE(r3_exec.ExplainIr().find("lamb:R3=1"), std::string::npos)
+      << r3_exec.ExplainIr();
+
+  auto hs = std::make_shared<HighScan>();
+  hs->table = &tbl;
+  hs->schema = sc;
+  hs->where = BinaryExpressionExp(
+      ColumnValueExp("t.k"), BinaryOperation::kEquals,
+      std::make_shared<ParameterSlot>(0, Value(int64_t{1})));
+  LambOp bm;
+  bm.op = HighOp::kBitmapScan;
+  bm.schema = sc;
+  bm.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+  HighQuery bmq{HighProgram({bm}), {}, {}};
+  ASSERT_SUCCESS(bmq.program.GetStatus());
+  PipelineGraph bmg;
+  bmg.capture_explain = true;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(bmq, ro, &bmg));
+  EXPECT_NE(bmg.column_flow.find("downgrade=BitmapScan:parameter_slot"),
+            std::string::npos)
+      << bmg.column_flow;
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest, FilterPushdownKeepsOnlyResidualSuffixInFilterOp) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("filt_suf_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i), Value(i % 7)})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  const Plan scan = std::make_shared<FullScanPlan>(
+      tbl, TableStatistics(sc).ScaleToRows(20000));
+  const Expression simple =
+      BinaryExpressionExp(ColumnValueExp("t.a"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{5})));
+  const Expression sum = BinaryExpressionExp(
+      ColumnValueExp("t.a"), BinaryOperation::kAdd, ColumnValueExp("t.b"));
+  const Expression residual = BinaryExpressionExp(
+      sum, BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{12})));
+  const Plan sel = std::make_shared<SelectionPlan>(
+      scan, BinaryExpressionExp(simple, BinaryOperation::kAnd, residual),
+      scan->GetStats());
+  const Plan proj = std::make_shared<ProjectionPlan>(
+      sel, std::vector<NamedExpression>{{"s", sum}});
+
+  PipelineLoweringOptions opts;
+  opts.requested_dop = 2;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(proj, ro, opts));
+  ASSERT_FALSE(graph.stages.empty());
+  std::ostringstream src_exp;
+  graph.stages[0].source->DumpExplain(src_exp, 0);
+  EXPECT_NE(src_exp.str().find("worker-filter"), std::string::npos)
+      << src_exp.str();
+  bool saw_filter = false;
+  for (const auto& op : graph.stages[0].operators) {
+    if (const auto* fop = dynamic_cast<const FilterOp*>(op.get())) {
+      saw_filter = true;
+      std::ostringstream f_exp;
+      fop->DumpExplain(f_exp, 0);
+      EXPECT_EQ(f_exp.str().find("> 5"), std::string::npos) << f_exp.str();
+      EXPECT_NE(f_exp.str().find("12"), std::string::npos) << f_exp.str();
+    }
+  }
+  EXPECT_TRUE(saw_filter);
+
+  PipelineExecutor exec(&ro, std::move(graph));
+  std::vector<int64_t> got;
+  DataChunk ch;
+  while (exec.NextBatch(&ch) > 0) {
+    for (size_t r = 0; r < ch.Size(); ++r) {
+      got.push_back(ch.RowAt(r)[0].value.int_value);
+    }
+  }
+  ASSERT_SUCCESS(exec.GetStatus());
+  std::ranges::sort(got);
+  std::vector<int64_t> expected;
+  for (int64_t i = 0; i < 20; ++i) {
+    if (i > 5 && i + (i % 7) > 12) expected.push_back(i + (i % 7));
+  }
+  std::ranges::sort(expected);
+  EXPECT_EQ(got, expected);
+  ASSERT_SUCCESS(ro.Abort());
 }
 }  // namespace
 }  // namespace tinylamb

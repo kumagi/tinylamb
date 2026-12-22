@@ -1537,5 +1537,94 @@ TEST(DetailDirectCoverageTest, PartialSumAvgAndMergeScaledExactness) {
   blocker.ReleaseAll();
 }
 
+TEST(DetailDirectCoverageTest,
+     SumAndElementwisePreserveNegativeZeroWithoutIntegerInput) {
+  using relational_detail::AggregateAccumulator;
+  auto sum_expr = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                        ColumnValueExp("x"));
+  auto ew_sum_expr = std::make_shared<AggregateExpression>(
+      AggregationType::kElementwiseSum, ColumnValueExp("a"));
+  auto ew_avg_expr = std::make_shared<AggregateExpression>(
+      AggregationType::kElementwiseAvg, ColumnValueExp("a"));
+
+  AggregateAccumulator neg_only(sum_expr.get());
+  ASSERT_SUCCESS(neg_only.Add(Value(-0.0)));
+  ASSERT_SUCCESS(neg_only.Add(Value(-0.0)));
+  ASSIGN_OR_ASSERT_FAIL(Value, neg_res, neg_only.TryFinish());
+
+  AggregateAccumulator neg_then_int0(sum_expr.get());
+  ASSERT_SUCCESS(neg_then_int0.Add(Value(-0.0)));
+  ASSERT_SUCCESS(neg_then_int0.Add(Value(int64_t{0})));
+  ASSIGN_OR_ASSERT_FAIL(Value, nti_res, neg_then_int0.TryFinish());
+
+  AggregateAccumulator int0_then_neg(sum_expr.get());
+  ASSERT_SUCCESS(int0_then_neg.Add(Value(int64_t{0})));
+  ASSERT_SUCCESS(int0_then_neg.Add(Value(-0.0)));
+  ASSIGN_OR_ASSERT_FAIL(Value, itn_res, int0_then_neg.TryFinish());
+
+  AggregateAccumulator cancel_then_neg(sum_expr.get());
+  ASSERT_SUCCESS(cancel_then_neg.Add(Value(int64_t{5})));
+  ASSERT_SUCCESS(cancel_then_neg.Add(Value(int64_t{-5})));
+  ASSERT_SUCCESS(cancel_then_neg.Add(Value(-0.0)));
+  ASSIGN_OR_ASSERT_FAIL(Value, ctn_res, cancel_then_neg.TryFinish());
+
+  AggregateAccumulator merge_neg_a(sum_expr.get());
+  AggregateAccumulator merge_neg_b(sum_expr.get());
+  AggregateAccumulator merge_int0(sum_expr.get());
+  ASSERT_SUCCESS(merge_neg_a.Add(Value(-0.0)));
+  ASSERT_SUCCESS(merge_neg_b.Add(Value(-0.0)));
+  ASSERT_SUCCESS(merge_int0.Add(Value(int64_t{0})));
+  ASSERT_SUCCESS(merge_neg_a.Merge(merge_neg_b));
+  ASSIGN_OR_ASSERT_FAIL(Value, mnn_res, merge_neg_a.TryFinish());
+  ASSERT_SUCCESS(merge_neg_a.Merge(merge_int0));
+  ASSIGN_OR_ASSERT_FAIL(Value, mni_res, merge_neg_a.TryFinish());
+
+  AggregateAccumulator ew_sum(ew_sum_expr.get());
+  AggregateAccumulator ew_avg(ew_avg_expr.get());
+  const Value neg_arr = Value::Array({Value(-0.0)}, "FLOAT64");
+  ASSERT_SUCCESS(ew_sum.Add(neg_arr));
+  ASSERT_SUCCESS(ew_avg.Add(neg_arr));
+  ASSIGN_OR_ASSERT_FAIL(Value, ews_res, ew_sum.TryFinish());
+  ASSIGN_OR_ASSERT_FAIL(Value, ewa_res, ew_avg.TryFinish());
+
+  EXPECT_EQ(neg_res.AsDouble(), 0.0);
+  EXPECT_TRUE(std::signbit(neg_res.AsDouble()));
+  EXPECT_FALSE(std::signbit(nti_res.AsDouble()));
+  EXPECT_FALSE(std::signbit(itn_res.AsDouble()));
+  EXPECT_FALSE(std::signbit(ctn_res.AsDouble()));
+  EXPECT_TRUE(std::signbit(mnn_res.AsDouble()));
+  EXPECT_FALSE(std::signbit(mni_res.AsDouble()));
+  ASSERT_EQ(ews_res.ArrayElements().size(), 1U);
+  ASSERT_EQ(ewa_res.ArrayElements().size(), 1U);
+  EXPECT_TRUE(std::signbit(ews_res.ArrayElements()[0].AsDouble()));
+  EXPECT_TRUE(std::signbit(ewa_res.ArrayElements()[0].AsDouble()));
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("negzero_win_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  ExecOk(engine, ctx, "CREATE TABLE nz (id INT64, d FLOAT64);");
+  ExecOk(engine, ctx, "INSERT INTO nz VALUES (1, -0.0), (2, -0.0);");
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, win_exec,
+      engine.Prepare(ctx,
+                     "SELECT SUM(d) OVER (), SUM(d) OVER (ORDER BY id) FROM nz "
+                     "ORDER BY id;"));
+  DataChunk batch;
+  size_t seen = 0;
+  while (win_exec->NextBatch(&batch) > 0) {
+    for (size_t r = 0; r < batch.Size(); ++r) {
+      const Row row = batch.RowAt(r);
+      EXPECT_TRUE(std::signbit(row[0].AsDouble()));
+      EXPECT_TRUE(std::signbit(row[1].AsDouble()));
+      ++seen;
+    }
+  }
+  ASSERT_SUCCESS(win_exec->GetStatus());
+  EXPECT_EQ(seen, 2U);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
