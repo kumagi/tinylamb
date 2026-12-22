@@ -1109,6 +1109,11 @@ add_executable(tinylamb_ooc_baseline_measure EXCLUDE_FROM_ALL
 tinylamb_apply_options(tinylamb_ooc_baseline_measure)
 target_link_libraries(tinylamb_ooc_baseline_measure PRIVATE tinylamb::sql)
 
+add_executable(tinylamb_cardinality_oracle_benchmark EXCLUDE_FROM_ALL
+        benchmark/cardinality_oracle_benchmark.cpp)
+tinylamb_apply_options(tinylamb_cardinality_oracle_benchmark)
+target_link_libraries(tinylamb_cardinality_oracle_benchmark PRIVATE tinylamb::sql)
+
 # One-session-per-process driver of the OOC session fuzzer (crash / hang
 # capture, trace minimization); scripts/ooc_fuzz.py runs campaigns of it.
 add_executable(sql_ooc_fuzz EXCLUDE_FROM_ALL query/sql_ooc_fuzzer_main.cpp)
