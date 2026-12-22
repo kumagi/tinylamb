@@ -5752,7 +5752,7 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   backup_action = BackupAction::kRemoveBackup;
 
   const bool has_inline_tlcs_stats =
-      opened != nullptr && !opened->SerializedColumnStats().empty();
+      opened != nullptr && opened->HasSerializedColumnStats();
   // Publishing in a separate transaction advances the catalog past the
   // caller's snapshot. ANALYZE and bulk compaction own their refresh.
   if (!ctx.txn_.IsReadOnly() &&

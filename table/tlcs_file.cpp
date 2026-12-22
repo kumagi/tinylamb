@@ -5211,8 +5211,10 @@ std::shared_ptr<const LSTableBlockLayout> TlcsFile::BuildBlockLayout(
   layout->backing_mmap = SnapshotResidentMmap();
   layout->has_unsigned_column =
       std::ranges::any_of(col_unsigned_, [](uint8_t u) { return u != 0; });
-  layout->owned_column_stats = serialized_column_stats_;
-  layout->serialized_column_stats = SerializedColumnStats();
+  if (auto loaded = LoadedColumnStats(); loaded != nullptr) {
+    layout->serialized_column_stats = *loaded;
+    layout->owned_column_stats = std::move(loaded);
+  }
   layout->memory_charge = std::move(charge);
   layout->block_row_counts.reserve(block_count_);
   for (const auto& g : groups) {
@@ -5688,8 +5690,13 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
   store->lstable_schema = schema;
   store->is_persistent_tlcs = true;
   store->backing_mmap = mmap;
-  store->owned_column_stats = serialized_column_stats_;
-  store->serialized_column_stats = SerializedColumnStats();
+  if (projection == nullptr || projection->empty()) {
+    std::ignore = SerializedColumnStats();
+  }
+  if (auto loaded = LoadedColumnStats(); loaded != nullptr) {
+    store->serialized_column_stats = *loaded;
+    store->owned_column_stats = std::move(loaded);
+  }
   store->has_unsigned_column =
       std::ranges::any_of(col_unsigned_, [](uint8_t u) { return u != 0; });
   store->dictionaries = dicts_;
@@ -5832,6 +5839,117 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenWithStoredSchema(
   return OpenInternal(path, nullptr, schema_out);
 }
 
+namespace {
+
+// Keep a single kColumnar reservation tied to the shared stats buffer so
+// LSTableBlockLayout / LSTableStore share it with zero copy and zero
+// double-charge, even when outliving the parent TlcsFile.
+std::shared_ptr<const std::string> MakeChargedStatsBlob(std::string&& bytes) {
+  struct ChargedStatsBlob {
+    std::string bytes;
+    size_t reserved{0};
+    bool emergency{false};
+    explicit ChargedStatsBlob(std::string&& b) : bytes(std::move(b)) {
+      const size_t len = bytes.size();
+      if (len == 0) {
+        return;
+      }
+      if (Budget::Global().TryReserve(MemoryPoolKind::kColumnar, len, true)) {
+        reserved = len;
+      } else if (Budget::Global().ReserveEmergency(MemoryPoolKind::kColumnar,
+                                                   len)) {
+        reserved = len;
+        emergency = true;
+      }
+    }
+    ChargedStatsBlob(const ChargedStatsBlob&) = delete;
+    ChargedStatsBlob& operator=(const ChargedStatsBlob&) = delete;
+    ChargedStatsBlob(ChargedStatsBlob&&) = delete;
+    ChargedStatsBlob& operator=(ChargedStatsBlob&&) = delete;
+    ~ChargedStatsBlob() {
+      if (reserved > 0) {
+        if (emergency) {
+          Budget::Global().ReleaseEmergency(MemoryPoolKind::kColumnar,
+                                            reserved);
+        } else {
+          Budget::Global().Release(MemoryPoolKind::kColumnar, reserved);
+        }
+      }
+    }
+  };
+  auto holder = std::make_shared<ChargedStatsBlob>(std::move(bytes));
+  return std::shared_ptr<const std::string>(holder, &holder->bytes);
+}
+
+}  // namespace
+
+std::string_view TlcsFile::SerializedColumnStats() const noexcept {
+  if (!has_serialized_column_stats_) {
+    return {};
+  }
+  if (column_stats_loaded_.load(std::memory_order_acquire)) {
+    return serialized_column_stats_ != nullptr
+               ? std::string_view(*serialized_column_stats_)
+               : std::string_view{};
+  }
+  std::scoped_lock lk(column_stats_mu_);
+  if (!column_stats_loaded_.load(std::memory_order_relaxed)) {
+    if (compressed_column_stats_ == nullptr) {
+      return {};
+    }
+    try {
+      std::vector<uint8_t> inflated;
+      uint8_t tag = 0, subtag = 0;
+      const std::span<const uint8_t> span(
+          reinterpret_cast<const uint8_t*>(compressed_column_stats_->data()),
+          compressed_column_stats_->size());
+      if (!tlcs_compression::DecompressZstdFrame(span, &tag, &subtag, &inflated,
+                                                 kMaxSerializedStatsBytes) ||
+          tag != kStatsZstdInnerTag || subtag != kStatsZstdInnerSubtag ||
+          inflated.size() < sizeof(uint64_t)) {
+        LOG(WARN) << "TlcsFile::SerializedColumnStats inflate failed for pid "
+                  << first_pid_ << "; retaining compressed frame for retry";
+        return {};
+      }
+      uint64_t magic = 0;
+      DeserializeU64(reinterpret_cast<const char*>(inflated.data()), &magic);
+      if (magic != kTlcsStatsMagicV9) {
+        LOG(WARN) << "TlcsFile::SerializedColumnStats unexpected magic for pid "
+                  << first_pid_ << "; retaining compressed frame for retry";
+        return {};
+      }
+      std::string raw(reinterpret_cast<const char*>(inflated.data()),
+                      inflated.size());
+      serialized_column_stats_ = MakeChargedStatsBlob(std::move(raw));
+      compressed_column_stats_.reset();
+      column_stats_loaded_.store(true, std::memory_order_release);
+    } catch (const std::exception& e) {
+      try {
+        LOG(WARN) << "TlcsFile::SerializedColumnStats failed for pid "
+                  << first_pid_ << ": " << e.what()
+                  << "; retaining compressed frame for retry";
+      } catch (...) {
+        std::fputs("TlcsFile::SerializedColumnStats failed (logging OOM)\n",
+                   stderr);
+      }
+      return {};
+    } catch (...) {
+      try {
+        LOG(WARN) << "TlcsFile::SerializedColumnStats failed with unknown "
+                     "exception for pid "
+                  << first_pid_ << "; retaining compressed frame for retry";
+      } catch (...) {
+        std::fputs("TlcsFile::SerializedColumnStats failed (logging OOM)\n",
+                   stderr);
+      }
+      return {};
+    }
+  }
+  return serialized_column_stats_ != nullptr
+             ? std::string_view(*serialized_column_stats_)
+             : std::string_view{};
+}
+
 StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
     const std::string& path, const Schema* expected_schema,
     Schema* schema_out) {
@@ -5899,11 +6017,29 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
   if (stats_codec == TlcsStatsCodec::kRaw) {
     RETURN_IF_FAIL(Require(stats_sz <= kMaxSerializedStatsBytes,
                            "tlcs raw stats exceed size cap"));
-    stats_bytes.assign(reinterpret_cast<const char*>(stats_span.data()),
-                       stats_span.size());
+    if (stats_sz > 0) {
+      // ADR-0011: both codec=0 (raw) and codec=1 (Zstd) must carry the TLCSST09
+      // big-endian magic; fail closed with kCorrupt without unlinking the file.
+      RETURN_IF_FAIL(
+          Require(stats_sz >= sizeof(uint64_t), "tlcs stats header truncated"));
+      uint64_t stats_magic = 0;
+      DeserializeU64(reinterpret_cast<const char*>(stats_span.data()),
+                     &stats_magic);
+      RETURN_IF_FAIL(Require(stats_magic == kTlcsStatsMagicV9,
+                             "tlcs unsupported or corrupt stats magic"));
+      stats_bytes.assign(reinterpret_cast<const char*>(stats_span.data()),
+                         stats_span.size());
+      f->serialized_column_stats_ =
+          MakeChargedStatsBlob(std::move(stats_bytes));
+      f->has_serialized_column_stats_ = true;
+      f->column_stats_loaded_.store(true, std::memory_order_release);
+    }
   } else if (stats_codec == TlcsStatsCodec::kZstd) {
     // DecompressZstdFrame rejects orig_len > kMaxSerializedStatsBytes before
     // allocating and verifies the exact content size and payload CRC32C.
+    // Validate eagerly so OpenInternal fails closed on corrupt/v8 stats, then
+    // retain only the compact compressed frame until SerializedColumnStats() is
+    // actually requested.
     std::vector<uint8_t> inflated;
     uint8_t tag = 0, subtag = 0;
     RETURN_IF_FAIL(Require(
@@ -5914,55 +6050,19 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
             tag == kStatsZstdInnerTag && subtag == kStatsZstdInnerSubtag &&
             !inflated.empty(),
         "tlcs corrupt zstd stats"));
-    stats_bytes.assign(reinterpret_cast<const char*>(inflated.data()),
-                       inflated.size());
-  } else {
-    return Corrupt("tlcs unknown stats codec");
-  }
-  if (!stats_bytes.empty()) {
-    // ADR-0011: both codec=0 (raw) and codec=1 (Zstd) must carry the TLCSST09
-    // big-endian magic; fail closed with kCorrupt without unlinking the file.
-    RETURN_IF_FAIL(Require(stats_bytes.size() >= sizeof(uint64_t),
+    RETURN_IF_FAIL(Require(inflated.size() >= sizeof(uint64_t),
                            "tlcs stats header truncated"));
     uint64_t stats_magic = 0;
-    DeserializeU64(stats_bytes.data(), &stats_magic);
+    DeserializeU64(reinterpret_cast<const char*>(inflated.data()),
+                   &stats_magic);
     RETURN_IF_FAIL(Require(stats_magic == kTlcsStatsMagicV9,
                            "tlcs unsupported or corrupt stats magic"));
-    // Keep the single kColumnar reservation tied to the shared stats buffer so
-    // LSTableBlockLayout / LSTableStore share it with zero copy and zero
-    // double-charge, even when outliving the parent TlcsFile.
-    struct ChargedStatsBlob {
-      std::string bytes;
-      size_t reserved{0};
-      bool emergency{false};
-      explicit ChargedStatsBlob(std::string&& b) : bytes(std::move(b)) {
-        const size_t len = bytes.size();
-        if (Budget::Global().TryReserve(MemoryPoolKind::kColumnar, len, true)) {
-          reserved = len;
-        } else if (Budget::Global().ReserveEmergency(MemoryPoolKind::kColumnar,
-                                                     len)) {
-          reserved = len;
-          emergency = true;
-        }
-      }
-      ChargedStatsBlob(const ChargedStatsBlob&) = delete;
-      ChargedStatsBlob& operator=(const ChargedStatsBlob&) = delete;
-      ChargedStatsBlob(ChargedStatsBlob&&) = delete;
-      ChargedStatsBlob& operator=(ChargedStatsBlob&&) = delete;
-      ~ChargedStatsBlob() {
-        if (reserved > 0) {
-          if (emergency) {
-            Budget::Global().ReleaseEmergency(MemoryPoolKind::kColumnar,
-                                              reserved);
-          } else {
-            Budget::Global().Release(MemoryPoolKind::kColumnar, reserved);
-          }
-        }
-      }
-    };
-    auto holder = std::make_shared<ChargedStatsBlob>(std::move(stats_bytes));
-    f->serialized_column_stats_ =
-        std::shared_ptr<const std::string>(holder, &holder->bytes);
+    stats_bytes.assign(reinterpret_cast<const char*>(stats_span.data()),
+                       stats_span.size());
+    f->compressed_column_stats_ = MakeChargedStatsBlob(std::move(stats_bytes));
+    f->has_serialized_column_stats_ = true;
+  } else {
+    return Corrupt("tlcs unknown stats codec");
   }
 
   f->col_synopses_.resize(f->column_count_);

@@ -366,11 +366,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     std::shared_lock lk(resident_mu_);
     return resident_store_;
   }
-  [[nodiscard]] std::string_view SerializedColumnStats() const noexcept {
-    return serialized_column_stats_ != nullptr
-               ? std::string_view(*serialized_column_stats_)
-               : std::string_view{};
+  [[nodiscard]] bool HasSerializedColumnStats() const noexcept {
+    return has_serialized_column_stats_;
   }
+  [[nodiscard]] std::string_view SerializedColumnStats() const noexcept;
   [[nodiscard]] bool HasColumnSynopses() const noexcept {
     return has_col_synopses_;
   }
@@ -710,7 +709,17 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // DecodeBlockColumnsWithOptions never calls GetEnv/PhysicalMemoryBytes.
   bool stream_cache_disabled_from_env_{false};
   std::optional<uint64_t> stream_cache_env_bytes_;
-  std::shared_ptr<const std::string> serialized_column_stats_;
+  [[nodiscard]] std::shared_ptr<const std::string> LoadedColumnStats()
+      const noexcept {
+    return column_stats_loaded_.load(std::memory_order_acquire)
+               ? serialized_column_stats_
+               : nullptr;
+  }
+  bool has_serialized_column_stats_{false};
+  mutable std::atomic<bool> column_stats_loaded_{false};
+  mutable std::mutex column_stats_mu_;
+  mutable std::shared_ptr<const std::string> compressed_column_stats_;
+  mutable std::shared_ptr<const std::string> serialized_column_stats_;
   std::vector<ColumnSynopsis> col_synopses_;
   bool has_col_synopses_{false};
 

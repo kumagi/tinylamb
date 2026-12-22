@@ -74,8 +74,10 @@ and removed).
   `kZstdNumeric`] and 8B/16B SoA `Decimal128` [`19 <= p <= 38` incl. bare
   `NUMERIC(38, 9)`, `kFor`/`kZstdNumeric`], while `BIGNUMERIC`/mixed-scale
   `NUMERIC` and `kInterval` stay on heap via `kNotImplemented`;
-  `serialized_column_stats_` is shared via `std::shared_ptr<const std::string>`
-  with a single `kColumnar` charge) with `DirGroupMeta` directory groups, mmap `MmapReadContext`
+  `serialized_column_stats_` is validated eagerly on open (Zstd frames are
+  retained compressed until `SerializedColumnStats()` is requested, avoiding
+  eager inflation on cold queries when catalog stats already exist) and shared
+  via `std::shared_ptr<const std::string>` with a single `kColumnar` charge) with `DirGroupMeta` directory groups, mmap `MmapReadContext`
   / paged `Pread` + bounded LRU cache, `DecodeBlockColumnsWithOptions`
   defaulting `allow_zero_copy_cache = true` — callers should read via
   `.Column(i)` rather than direct `.columns[i]`; `PaxChunk::Scheme` 11 core
