@@ -264,8 +264,8 @@ class ParallelTableScanSource final : public PipelineSource {
                            PipelineWeights* weights) override;
   [[nodiscard]] bool EmitsUncollatedVarchar(
       slot_t slot) const noexcept override {
-    if (!table_ || slot >= OutputColumnCount()) return false;
-    const auto physical = TableColumnSlot(slot);
+    if (!table_ || slot >= EmitColumnCount()) return false;
+    const auto physical = TableColumnSlot(EmitToReadSlot(slot));
     const auto& schema = table_->GetSchema();
     if (physical >= schema.ColumnCount()) return false;
     const auto& col = schema.GetColumn(physical);
@@ -329,14 +329,16 @@ class ParallelTableScanSource final : public PipelineSource {
   }
   void SetSearchIndexHint(size_t search_index_pos, std::string query,
                           bool exact) {
+    if (!emit_slots_.empty()) return;
     search_hint_ = SearchHint{.index_pos = search_index_pos,
                               .query = std::move(query),
                               .exact = exact};
   }
   void SetTopKFence(std::shared_ptr<SharedTopKFence> fence, slot_t output_col,
                     bool ascending, bool nulls_first, ValueType type) noexcept {
+    if (!table_ || output_col >= EmitColumnCount()) return;
     top_k_fence_ = std::move(fence);
-    top_k_fence_output_col_ = output_col;
+    top_k_fence_output_col_ = static_cast<slot_t>(EmitToReadSlot(output_col));
     top_k_fence_ascending_ = ascending;
     top_k_fence_nulls_first_ = nulls_first;
     top_k_fence_type_ = type;
@@ -390,6 +392,15 @@ class ParallelTableScanSource final : public PipelineSource {
     return projection_.has_value() ? (*projection_)[output_col]
                                    : static_cast<slot_t>(output_col);
   }
+  [[nodiscard]] size_t EmitColumnCount() const noexcept {
+    return emit_slots_.empty() ? OutputColumnCount() : emit_slots_.size();
+  }
+  [[nodiscard]] size_t EmitToReadSlot(size_t emit_col) const noexcept {
+    return emit_slots_.empty() ? emit_col : emit_slots_[emit_col];
+  }
+  [[nodiscard]] const Schema& EmitSchema() const noexcept {
+    return emit_slots_.empty() ? output_schema_ : emit_schema_;
+  }
   [[nodiscard]] bool HasRuntimeFilters() const noexcept {
     return !runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
            !composite_runtime_filters_.empty();
@@ -405,15 +416,18 @@ class ParallelTableScanSource final : public PipelineSource {
                                        WorkerState* w) const;
   [[nodiscard]] Status AppendLSTableBlockSlice(const LSTablePageBlock& block,
                                                uint32_t r0, size_t take,
-                                               DataChunk* dst) const;
+                                               DataChunk* dst,
+                                               bool emit_only = false) const;
   [[nodiscard]] Status AppendLSTableBlockGather(
       const LSTablePageBlock& block, uint32_t r0,
-      const std::vector<uint32_t>& rel_sel, DataChunk* dst) const;
+      const std::vector<uint32_t>& rel_sel, DataChunk* dst,
+      bool emit_only = false) const;
   template <bool IsGather>
   [[nodiscard]] Status AppendLSTableBlockRows(const LSTablePageBlock& block,
                                               uint32_t r0, size_t count,
                                               const uint32_t* rel_sel,
-                                              DataChunk* dst) const;
+                                              DataChunk* dst,
+                                              bool emit_only = false) const;
   [[nodiscard]] std::span<const slot_t> CompressedFilterColumns() const;
   [[nodiscard]] StatusOr<bool> TryFilterPackedColumns(
       PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
@@ -457,6 +471,11 @@ class ParallelTableScanSource final : public PipelineSource {
   const Table* table_{nullptr};
   Schema output_schema_;
   std::optional<std::vector<slot_t>> projection_;
+  // Optional read_set / emit_set split when BindOutputColumns narrows a scan
+  // that already has a bound row_filter_. Indices are strictly ascending
+  // ordinals into output_schema_ (the read/filter layout).
+  std::vector<size_t> emit_slots_;
+  Schema emit_schema_{Schema("", {})};
   std::vector<IntegerPeekCompare> peek_compares_;
   std::vector<VarcharPeekCompare> varchar_peek_compares_;
   size_t base_peek_compare_count_{0};

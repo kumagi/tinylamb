@@ -1794,12 +1794,35 @@ ParallelTableScanSource::ParallelTableScanSource(
 
 bool ParallelTableScanSource::BindOutputColumns(
     const std::vector<size_t>& slots, size_t input_width) {
-  // Filters installed on the existing output have already bound their slots.
-  if (opened_ || !table_ || HasRowFilter() || HasRuntimeFilters() ||
+  if (opened_ || !table_ || HasRuntimeFilters() || top_k_fence_ != nullptr ||
       slots.empty() || slots.size() >= input_width ||
-      input_width != output_schema_.ColumnCount() ||
-      input_width != OutputColumnCount())
+      output_schema_.ColumnCount() != OutputColumnCount()) {
     return false;
+  }
+  if (HasRowFilter() || !emit_slots_.empty()) {
+    // Keep output_schema_/projection_ as the read/filter layout so installed
+    // row filters keep their bound slot ordinals, and record emit_slots_ so
+    // filter-only columns are never gathered into emitted output chunks.
+    if (search_hint_ || input_width != EmitColumnCount()) return false;
+    std::vector<size_t> next_emit;
+    std::vector<Column> columns;
+    next_emit.reserve(slots.size());
+    columns.reserve(slots.size());
+    for (const auto i : slots) {
+      if (i >= input_width) return false;
+      const size_t read_slot = EmitToReadSlot(i);
+      const slot_t phys = TableColumnSlot(read_slot);
+      if (!next_emit.empty() && TableColumnSlot(next_emit.back()) >= phys) {
+        return false;
+      }
+      next_emit.push_back(read_slot);
+      columns.push_back(output_schema_.GetColumn(read_slot));
+    }
+    emit_slots_ = std::move(next_emit);
+    emit_schema_ = Schema(output_schema_.Name(), std::move(columns));
+    return true;
+  }
+  if (input_width != output_schema_.ColumnCount()) return false;
   std::vector<slot_t> physical;
   std::vector<Column> columns;
   for (const auto i : slots) {
@@ -1818,10 +1841,10 @@ bool ParallelTableScanSource::BindOutputColumns(
 
 bool ParallelTableScanSource::ResolveFilterSlot(slot_t out_col,
                                                 slot_t* tcol) const noexcept {
-  if (out_col >= OutputColumnCount()) {
+  if (out_col >= EmitColumnCount()) {
     return false;
   }
-  *tcol = TableColumnSlot(out_col);
+  *tcol = TableColumnSlot(EmitToReadSlot(out_col));
   return *tcol < table_->GetSchema().ColumnCount();
 }
 
@@ -1876,6 +1899,7 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
       !ResolveFilterSlot(column, &tcol)) {
     return false;
   }
+  const auto read_col = static_cast<slot_t>(EmitToReadSlot(column));
   const Schema& schema = table_->GetSchema();
   const ValueType declared = schema.GetColumn(tcol).Type();
   if (declared == ValueType::kVarChar) {
@@ -1885,7 +1909,7 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
       return false;
     }
     varchar_runtime_filters_.push_back(
-        {.group = group, .table_col = tcol, .output_col = column});
+        {.group = group, .table_col = tcol, .output_col = read_col});
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
                                 group);
     return true;
@@ -1898,7 +1922,7 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
       return false;
     }
     varchar_runtime_filters_.push_back(
-        {.group = group, .table_col = tcol, .output_col = column});
+        {.group = group, .table_col = tcol, .output_col = read_col});
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
                                 group);
     return true;
@@ -1915,7 +1939,7 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
     }
     runtime_filters_.push_back({.group = group,
                                 .table_col = tcol,
-                                .output_col = column,
+                                .output_col = read_col,
                                 .type = ValueType::kDouble});
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, false,
                                 false, group);
@@ -1927,8 +1951,10 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
       runtime_filters_.size() >= 8) {
     return false;
   }
-  runtime_filters_.push_back(
-      {.group = group, .table_col = tcol, .output_col = column, .type = type});
+  runtime_filters_.push_back({.group = group,
+                              .table_col = tcol,
+                              .output_col = read_col,
+                              .type = type});
   RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, false, false,
                               group);
   return true;
@@ -1948,7 +1974,9 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
   }
   const Schema& schema = table_->GetSchema();
   std::vector<slot_t> tcols;
+  std::vector<slot_t> read_cols;
   tcols.reserve(columns.size());
+  read_cols.reserve(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
     slot_t tcol = 0;
     if (!ResolveFilterSlot(columns[i], &tcol)) {
@@ -1963,11 +1991,12 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
       return false;
     }
     tcols.push_back(tcol);
+    read_cols.push_back(static_cast<slot_t>(EmitToReadSlot(columns[i])));
   }
   composite_runtime_filters_.push_back(CompositeRuntimeFilterEntry{
       .group = group,
       .table_cols = tcols,
-      .output_cols = columns,
+      .output_cols = std::move(read_cols),
       .types = types,
       .case_insensitive = case_insensitive,
   });
@@ -2163,7 +2192,7 @@ void ParallelTableScanSource::SetRowFilter(
     std::vector<Expression> conjuncts,
     relational_detail::CompiledScanFilter filter,
     relational_detail::WorkerScanFilterPrograms programs) {
-  if (opened_ || table_ == nullptr) {
+  if (opened_ || table_ == nullptr || !emit_slots_.empty()) {
     return;
   }
   ClearRowFilter();
@@ -2934,8 +2963,9 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
 
 bool ParallelTableScanSource::CanReadRuns() const noexcept {
   if (!opened_ || !lstable_fast_path_ || capture_positions_ || row_filter_ ||
-      !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
-      HasRuntimeFilters() || search_hint_ || !OutputColumnCount() ||
+      !emit_slots_.empty() || !peek_compares_.empty() ||
+      !varchar_peek_compares_.empty() || HasRuntimeFilters() || search_hint_ ||
+      !OutputColumnCount() ||
       output_schema_.ColumnCount() != OutputColumnCount())
     return false;
   for (size_t i = 0; i < OutputColumnCount(); ++i) {
@@ -3200,25 +3230,28 @@ Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
 template <bool IsGather>
 Status ParallelTableScanSource::AppendLSTableBlockRows(
     const LSTablePageBlock& block, uint32_t r0, size_t count,
-    const uint32_t* rel_sel, DataChunk* dst) const {
+    const uint32_t* rel_sel, DataChunk* dst, bool emit_only) const {
   if (count == 0) {
     return Status::kSuccess;
   }
   const RowMapping rows{r0, IsGather ? rel_sel : nullptr};
   const size_t base_pos = dst->Size();
-  const size_t col_count = output_schema_.ColumnCount();
+  const bool narrow = emit_only && !emit_slots_.empty();
+  const size_t col_count =
+      narrow ? emit_slots_.size() : output_schema_.ColumnCount();
   std::array<int64_t, kDefaultVectorSize> ints{};
   std::array<double, kDefaultVectorSize> doubles{};
   std::array<std::string_view, kDefaultVectorSize> strings;
   std::array<uint8_t, kDefaultVectorSize> gathered_nulls{};
-  for (size_t oc = 0; oc < col_count; ++oc) {
+  for (size_t dc = 0; dc < col_count; ++dc) {
+    const size_t oc = narrow ? emit_slots_[dc] : dc;
     const slot_t tc = TableColumnSlot(oc);
     const ValueType col_type = output_schema_.GetColumn(oc).Type();
     const LSTableColumnBlock& cb = block.columns[tc];
-    ColumnVector& values = dst->ColumnAt(oc);
+    ColumnVector& values = dst->ColumnAt(dc);
     ZoneMap* zone =
         (col_type == ValueType::kInt64 || col_type == ValueType::kDate)
-            ? dst->MutableZoneMapAt(oc)
+            ? dst->MutableZoneMapAt(dc)
             : nullptr;
     if (cb.type == ValueType::kNull) {
       values.AppendNullBatch(count, zone);
@@ -3384,16 +3417,18 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
 }
 
 Status ParallelTableScanSource::AppendLSTableBlockSlice(
-    const LSTablePageBlock& block, uint32_t r0, size_t take,
-    DataChunk* dst) const {
-  return AppendLSTableBlockRows<false>(block, r0, take, nullptr, dst);
+    const LSTablePageBlock& block, uint32_t r0, size_t take, DataChunk* dst,
+    bool emit_only) const {
+  return AppendLSTableBlockRows<false>(block, r0, take, nullptr, dst,
+                                       emit_only);
 }
 
 Status ParallelTableScanSource::AppendLSTableBlockGather(
     const LSTablePageBlock& block, uint32_t r0,
-    const std::vector<uint32_t>& rel_sel, DataChunk* dst) const {
+    const std::vector<uint32_t>& rel_sel, DataChunk* dst,
+    bool emit_only) const {
   return AppendLSTableBlockRows<true>(block, r0, rel_sel.size(), rel_sel.data(),
-                                      dst);
+                                      dst, emit_only);
 }
 
 std::span<const slot_t> ParallelTableScanSource::CompressedFilterColumns()
@@ -4865,6 +4900,23 @@ Status ParallelTableScanSource::EmitFilteredTypedChunk(PipelineContext* ctx,
   *full_swap = false;
   const size_t n = w->typed_chunk.Size();
   if (!applied) RETURN_IF_FAIL(FilterChunkRows(ctx, w->typed_chunk, w));
+  if (!emit_slots_.empty()) {
+    if (applied) {
+      w->filter_sel.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        w->filter_sel[i] = static_cast<uint32_t>(i);
+      }
+    }
+    if (!w->filter_sel.empty()) {
+      if (out->Empty()) {
+        out->Reset(emit_schema_, w->filter_sel.size());
+      }
+      out->AppendGatherProjected(w->typed_chunk, w->filter_sel.data(),
+                                 w->filter_sel.size(), emit_slots_);
+    }
+    w->typed_chunk.Reset();
+    return Status::kSuccess;
+  }
   if ((applied || w->filter_sel.size() == n) && out->Empty()) {
     std::swap(*out, w->typed_chunk);
     w->typed_chunk.Reset();
@@ -4957,8 +5009,9 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       continue;
     }
 
-    if (row_filter_ == nullptr && runtime_filters_.empty() &&
-        varchar_runtime_filters_.empty() && !has_uncovered_peeks) {
+    if (row_filter_ == nullptr && emit_slots_.empty() &&
+        runtime_filters_.empty() && varchar_runtime_filters_.empty() &&
+        !has_uncovered_peeks) {
       if (out->Empty()) {
         out->Reset(output_schema_, chunk_cap);
       }
@@ -5049,14 +5102,15 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       if (sel_n <= chunk_cap - out->Size()) {
         if (sel_n > 0) {
           if (out->Empty()) {
-            out->Reset(output_schema_, chunk_cap);
+            out->Reset(EmitSchema(), chunk_cap);
           }
           RETURN_IF_FAIL(sel_n == direct_take
                              ? AppendLSTableBlockSlice(
-                                   blk, w.lstable_row_cursor, direct_take, out)
-                             : AppendLSTableBlockGather(blk,
-                                                        w.lstable_row_cursor,
-                                                        w.filter_sel, out));
+                                   blk, w.lstable_row_cursor, direct_take, out,
+                                   /*emit_only=*/true)
+                             : AppendLSTableBlockGather(
+                                   blk, w.lstable_row_cursor, w.filter_sel, out,
+                                   /*emit_only=*/true));
         }
         w.lstable_row_cursor += static_cast<uint32_t>(direct_take);
         if (w.lstable_row_cursor >= w.lstable_row_end) {
@@ -5343,7 +5397,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
       }
     }
 
-    if (use_typed_fast_path && row_filter_ == nullptr && out->Empty()) {
+    if (use_typed_fast_path && row_filter_ == nullptr && emit_slots_.empty() &&
+        out->Empty()) {
       RETURN_IF_FAIL(FillTypedBatch(&*w.iter, &w.typed_batch, out, max_rows));
       if (!out->Empty()) {
         return true;
@@ -5398,7 +5453,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
 
     // Track init separately so 0-column projections don't wipe across morsels.
     if (!chunk_initialized && out->Empty()) {
-      out->Reset(output_schema_, std::min(max_rows, kDefaultVectorSize));
+      out->Reset(EmitSchema(), std::min(max_rows, kDefaultVectorSize));
       chunk_initialized = true;
     }
     const Schema& table_schema = table_->GetSchema();
@@ -5525,7 +5580,16 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
           }
         }
       }
-      out->Append(std::move(row), position);
+      if (!emit_slots_.empty()) {
+        std::vector<Value> emitted;
+        emitted.reserve(emit_slots_.size());
+        for (const size_t rs : emit_slots_) {
+          emitted.push_back(std::move(row[rs]));
+        }
+        out->Append(Row(std::move(emitted)), position);
+      } else {
+        out->Append(std::move(row), position);
+      }
     }
     w.iter->DropPageLatch();
     if (const Status st = w.iter->GetStatus(); !st.ok()) {
@@ -5559,6 +5623,9 @@ void ParallelTableScanSource::DumpExplain(std::ostream& out, int indent) const {
   if (projection_.has_value()) {
     out << " columns=" << projection_->size() << "/"
         << table_->GetSchema().ColumnCount();
+  }
+  if (!emit_slots_.empty()) {
+    out << " emit_columns=" << emit_slots_.size();
   }
   if (row_filter_ != nullptr) {
     out << " worker-filter";
