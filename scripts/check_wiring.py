@@ -201,6 +201,7 @@ GOVERNED_HEADERS: tuple[HeaderSpec, ...] = (
             "expression/stage_program.hpp",
             "expression/stage_program.cpp",
             "expression/stage_opt.cpp",
+            "expression/ir_editor.cpp",
         ),
         field_structs=frozenset({
             "StageProgram",
@@ -450,15 +451,14 @@ class Finding:
     return (self.header, self.symbol, self.category)
 
 
-# Grounded in live `opt/unified-v3` @ `d5f8c2e0` (174 entries across 17 governed
-# headers; 0 due G0, down from 191 at `7c4cde52`).
+# Grounded in live `opt/unified-v3` @ `1cd74a4d` (166 entries across 17 always-on
+# governed headers; 0 due G0, down from 174 at `g0-base` and 191 at `7c4cde52`).
 # Strictly monotonic-decreasing: never add entries or bump `due_phase`.
 # `due_phase` is the gate by which the item MUST be deleted or wired:
 #   0 = Phase 0 (G0), 1 = Phase 1 (G1), 2 = Phase 2 (G2),
 #   3 = Phase 3 (G3), 4 = Phase 4 (G4, target 0 remaining).
 DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     # --- Wave F targeted hooks ---
-    ("executor/detail/expression_eval.hpp", "AggregateAccumulator::MergeScaled", "zero_caller"): AllowEntry(1, "wire", "1-S/1-C PartialAggMode weighted merge (or delete)"),
     ("executor/detail/pipeline/pipeline_ir.hpp", "PipelineGraph::partition_chains", "never_written"): AllowEntry(4, "wire", "4-J L12 PartitionWiseStageChain producer in pipeline_lowering"),
     ("expression/exact_sum.hpp", "ExactF64Sum::AddScaled", "zero_caller"): AllowEntry(3, "delete", "3-J/1-S use TryAddScaled (non-throwing) or delete"),
     # --- executor/detail/cost_model.hpp ---
@@ -478,15 +478,7 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::root_node", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
     # --- expression/jit.hpp ---
     ("expression/jit.hpp", "JitGroupAggKernel::AggCount", "zero_caller"): AllowEntry(2, "delete", "2-J retires standalone JitGroupAggKernel"),
-    ("expression/jit.hpp", "JitGroupAggKernel::CompileMilliseconds", "zero_caller"): AllowEntry(2, "delete", "2-J retires standalone JitGroupAggKernel (use jit_stats)"),
     ("expression/jit.hpp", "JitGroupAggKernel::RecordBytes", "zero_caller"): AllowEntry(2, "wire", "0-J2/2-J state_bytes sizing or retire with JitGroupAggKernel"),
-    ("expression/jit.hpp", "JitInt64Kernels::CompileMilliseconds", "zero_caller"): AllowEntry(1, "wire", "1-J wire into EXPLAIN/telemetry (currently benchmark-only)"),
-    # --- expression/lamb_facts.hpp ---
-    ("expression/lamb_facts.hpp", "ReprFacts::alias_set", "unused_field"): AllowEntry(1, "wire", "1-J U4c G5 ReprAndAlias"),
-    ("expression/lamb_facts.hpp", "ReprFacts::alignment", "unused_field"): AllowEntry(1, "wire", "1-J U4c G5 64B alignment"),
-    ("expression/lamb_facts.hpp", "ReprFacts::slice_zero_padded", "unused_field"): AllowEntry(1, "wire", "1-J U4c G5 slice_zero_padded"),
-    ("expression/lamb_facts.hpp", "ReprFacts::tail_padding_bytes", "unused_field"): AllowEntry(1, "wire", "1-J U4c G5 64B tail padding"),
-    ("expression/lamb_facts.hpp", "IntRange::IsBoolCanonical", "zero_caller"): AllowEntry(1, "wire", "1-J U4c G2 DataFacts"),
     # --- expression/stage_opt.hpp ---
     ("expression/stage_opt.hpp", "FusionSpan::begin_node", "unused_field"): AllowEntry(2, "wire", "2-J L1/L2 maximal fusion"),
     ("expression/stage_opt.hpp", "FusionSpan::end_node", "unused_field"): AllowEntry(2, "wire", "2-J L1/L2 maximal fusion"),
