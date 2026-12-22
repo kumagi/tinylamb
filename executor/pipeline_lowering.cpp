@@ -2819,18 +2819,34 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
               };
           const bool consumer_fuses_filter = [&]() {
             if (!ins.FilterStage().has_value()) return false;
+            size_t cur_id = id;
             const LambOp* unique_user = nullptr;
-            size_t user_edges = 0;
-            for (size_t ui = id + 1; ui < code.size(); ++ui) {
-              for (const auto& edge : code[ui].inputs) {
-                if (edge.producer == id) {
-                  unique_user = &code[ui];
-                  ++user_edges;
+            for (;;) {
+              const LambOp* next_user = nullptr;
+              size_t next_id = 0;
+              size_t user_edges = 0;
+              for (size_t ui = cur_id + 1; ui < code.size(); ++ui) {
+                for (const auto& edge : code[ui].inputs) {
+                  if (edge.producer == cur_id) {
+                    next_user = &code[ui];
+                    next_id = ui;
+                    ++user_edges;
+                  }
                 }
               }
+              if (user_edges != 1 || !next_user) return false;
+              if (graph->state_plan == nullptr &&
+                  next_user->op == HighOp::kAlias &&
+                  next_user->inputs.size() == 1 && next_user->shared_cte == 0 &&
+                  next_user->regions.empty() &&
+                  next_user->schema.ColumnCount() == ins.schema.ColumnCount()) {
+                cur_id = next_id;
+                continue;
+              }
+              unique_user = next_user;
+              break;
             }
-            if (user_edges != 1 || !unique_user ||
-                unique_user->op != HighOp::kMap) {
+            if (unique_user->op != HighOp::kMap) {
               return false;
             }
             const auto proj_stage = unique_user->ProjectionStage();

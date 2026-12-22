@@ -7431,5 +7431,214 @@ TEST(PipelineP3aTest, R13R14R15EmptySingletonDedupAndMarkMask) {
                                                    {4, std::nullopt}}));
 }
 
+TEST(PipelineP3aTest, LowerBatchFusesFilterProjectAcrossPassThroughAndSpans) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using enum BinaryOperation;
+  ScopedEnvVar threshold_env("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  ScopedEnvVar stage_env("TINYLAMB_DISABLE_STAGE_JIT", "0");
+  const bool jit = JitInt64Kernels::Available();
+
+  const Schema sx("t", {Column("x", ValueType::kInt64)});
+  const Schema sx_alias("t_alias", {Column("x", ValueType::kInt64)});
+  const Schema sy("t", {Column("y", ValueType::kInt64)});
+  const auto x = ColumnValueExp("t.x");
+  const auto x_alias = ColumnValueExp("t_alias.x");
+  const auto y = ColumnValueExp("t.y");
+  const auto pred0 =
+      BinaryExpressionExp(x, kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+  const auto expr1 = BinaryExpressionExp(
+      BinaryExpressionExp(x_alias, kMultiply,
+                          ConstantValueExp(Value(int64_t{2}))),
+      kAdd, ConstantValueExp(Value(int64_t{1})));
+  const auto pred2 = BinaryExpressionExp(y, kGreaterThanEquals,
+                                         ConstantValueExp(Value(int64_t{9})));
+  const auto expr3 =
+      BinaryExpressionExp(y, kAdd, ConstantValueExp(Value(int64_t{10})));
+
+  const auto fstage0 = LambFilterStage::Match(pred0, sx);
+  const auto pitem1 = LambProjectionStage::Match(0, expr1, sx_alias);
+  const auto fstage2 = LambFilterStage::Match(pred2, sy);
+  const auto pitem3 = LambProjectionStage::Match(0, expr3, sy);
+  ASSERT_TRUE(fstage0 && fstage0->predicate && pitem1);
+  ASSERT_TRUE(fstage2 && fstage2->predicate && pitem3);
+
+  auto pstage1 = std::make_shared<LambProjectionStage>();
+  pstage1->items = {*pitem1};
+  pstage1->stage_program = pstage1->BuildStageProgram(&*fstage0->predicate);
+  auto pstage3 = std::make_shared<LambProjectionStage>();
+  pstage3->items = {*pitem3};
+  pstage3->stage_program = pstage3->BuildStageProgram(&*fstage2->predicate);
+
+  const std::vector<NamedExpression> cols1{{"y", expr1}};
+  const std::vector<NamedExpression> cols3{{"z", expr3}};
+  constexpr LambOrigin kOrigin0{11, 1};
+  constexpr LambOrigin kOrigin2{11, 2};
+
+  DataChunk input(sx, 6);
+  for (const Value& v :
+       {Value(int64_t{0}), Value(int64_t{1}), Value(), Value(int64_t{3}),
+        Value(int64_t{4}), Value(int64_t{5})}) {
+    input.Append(Row({v}));
+  }
+  DataChunk no_match(sx, 3);
+  for (const Value& v : {Value(int64_t{-2}), Value(int64_t{-1}), Value()}) {
+    no_match.Append(Row({v}));
+  }
+
+  auto run_chain =
+      [&](PipelineContext& ctx,
+          const std::vector<std::shared_ptr<PipelineOperator>>& chain,
+          const DataChunk& src, std::optional<JitBatchKernel>* cached) {
+        TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+        TileView tile;
+        TileView scratch;
+        EXPECT_SUCCESS(TileViewFromDataChunk(src, arena, &tile));
+        bool exhausted = false;
+        EXPECT_SUCCESS(ApplyOperatorChainTile(
+            &ctx, chain, arena, &tile, &scratch, &exhausted, true, cached));
+        std::vector<int64_t> vals;
+        if (!tile.Empty()) {
+          DataChunk out;
+          EXPECT_SUCCESS(MaterializeTileToDataChunk(tile, &out, nullptr));
+          for (size_t r = 0; r < out.Size(); ++r) {
+            vals.push_back(out.RowAt(r)[0].AsInt64());
+          }
+        }
+        return vals;
+      };
+
+  {
+    auto f0 = std::make_shared<FilterOp>(pred0, sx, fstage0,
+                                         FilterOp::Estimate{kOrigin0, 6, 3});
+    auto rename = std::make_shared<RenameOp>("t", "t_alias");
+    auto always_true = std::make_shared<FilterOp>(
+        ConstantValueExp(Value(int64_t{1})), sx_alias);
+    auto p1 = std::make_shared<ProjectOp>(cols1, sx_alias, pstage1);
+    auto f2 = std::make_shared<FilterOp>(pred2, sy, fstage2,
+                                         FilterOp::Estimate{kOrigin2, 3, 2});
+    auto p3 = std::make_shared<ProjectOp>(cols3, sy, pstage3);
+    ASSERT_TRUE(rename->IsPassThrough());
+    ASSERT_TRUE(always_true->IsPassThrough());
+    ASSERT_TRUE(p1->CanFuseFilter(*f0));
+    ASSERT_TRUE(p3->CanFuseFilter(*f2));
+    std::vector<std::shared_ptr<PipelineOperator>> chain{
+        f0, rename, always_true, p1, f2, p3};
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    for (const auto& op : chain) ASSERT_SUCCESS(op->Open(&ctx));
+    std::optional<JitBatchKernel> cached;
+
+    const auto got = run_chain(ctx, chain, input, &cached);
+    const auto got_empty = run_chain(ctx, chain, no_match, &cached);
+
+    EXPECT_TRUE(cached.has_value());
+    EXPECT_EQ(got, (std::vector<int64_t>{19, 21}));
+    EXPECT_TRUE(got_empty.empty());
+    EXPECT_EQ(f0->FusedJitBatches(), jit ? 2U : 0U);
+    EXPECT_EQ(f2->FusedJitBatches(), jit ? 1U : 0U);
+    EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), jit ? 3U : 0U);
+  }
+
+  {
+    auto f0 = std::make_shared<FilterOp>(pred0, sx, fstage0,
+                                         FilterOp::Estimate{kOrigin0, 6, 3});
+    auto limit = std::make_shared<LimitOp>(2);
+    auto p1 = std::make_shared<ProjectOp>(cols1, sx_alias, pstage1);
+    std::vector<std::shared_ptr<PipelineOperator>> chain{f0, limit, p1};
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    for (const auto& op : chain) ASSERT_SUCCESS(op->Open(&ctx));
+
+    const auto got = run_chain(ctx, chain, input, nullptr);
+
+    EXPECT_EQ(got, (std::vector<int64_t>{7, 9}));
+    EXPECT_EQ(f0->FusedJitBatches(), 0U);
+    EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), 0U);
+  }
+
+  {
+    auto f0 = std::make_shared<FilterOp>(pred0, sx, fstage0,
+                                         FilterOp::Estimate{kOrigin0, 6, 3});
+    auto p1_plain = std::make_shared<ProjectOp>(cols1, sx_alias);
+    auto f2 = std::make_shared<FilterOp>(pred2, sy, fstage2,
+                                         FilterOp::Estimate{kOrigin2, 3, 2});
+    auto p3 = std::make_shared<ProjectOp>(cols3, sy, pstage3);
+    ASSERT_FALSE(p1_plain->CanFuseFilter(*f0));
+    std::vector<std::shared_ptr<PipelineOperator>> chain{f0, p1_plain, f2, p3};
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    for (const auto& op : chain) ASSERT_SUCCESS(op->Open(&ctx));
+
+    const auto got = run_chain(ctx, chain, input, nullptr);
+
+    EXPECT_EQ(got, (std::vector<int64_t>{19, 21}));
+    EXPECT_EQ(f0->FusedJitBatches(), 0U);
+    EXPECT_EQ(f2->FusedJitBatches(), jit ? 1U : 0U);
+    EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), jit ? 1U : 0U);
+  }
+
+  {
+    Column ucol("x", ValueType::kInt64);
+    ucol.SetUnsigned(true);
+    const Schema sx_unsigned("t_alias", {ucol});
+    FilterOp f0(pred0, sx, fstage0, FilterOp::Estimate{kOrigin0, 6, 3});
+    ProjectOp p_unsigned(cols1, sx_unsigned, pstage1);
+    EXPECT_FALSE(p_unsigned.CanFuseFilter(f0));
+  }
+
+  {
+    const ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
+    const ScopedEnvVar worker("TINYLAMB_DISABLE_WORKER_SCAN_FILTER", nullptr);
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create("alias_fuse_" + RandomString()));
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    const Schema schema("t", {Column("k", ValueType::kInt64)});
+    auto writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+    for (const Value& v : {Value(0), Value(), Value(4), Value(9)}) {
+      ASSERT_SUCCESS(table.Insert(writer.txn_, Row({v})).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+    auto reader = db->BeginReadOnlyContext();
+    const auto stats =
+        TableStatistics(schema).ScaleToRows(kParallelScanMinRows);
+    const auto scan = std::make_shared<FullScanPlan>(table, stats);
+    const Expression residual =
+        BinaryExpressionExp(FunctionCallExp("sqrt", {ColumnValueExp("k")}),
+                            kGreaterThan, ConstantValueExp(Value(1)));
+    const auto sel = std::make_shared<SelectionPlan>(scan, residual, stats);
+    const auto ren = std::make_shared<RelationRenamePlan>(sel, "t_alias", "t");
+    const std::vector<NamedExpression> outs{
+        {"k1", BinaryExpressionExp(ColumnValueExp("t_alias.k"), kAdd,
+                                   ConstantValueExp(Value(int64_t{1})))}};
+    const auto plan = std::make_shared<ProjectionPlan>(ren, outs);
+
+    auto lowered = PipelineLowering::Lower(plan, reader);
+    ASSERT_SUCCESS(lowered.GetStatus());
+    PipelineGraph graph = lowered.MoveValue();
+    ASSERT_FALSE(graph.stages.empty());
+    const auto& stage = graph.stages.back();
+    ASSERT_EQ(stage.operators.size(), 3U);
+    const auto* fop = dynamic_cast<const FilterOp*>(stage.operators[0].get());
+    const auto* rop = dynamic_cast<const RenameOp*>(stage.operators[1].get());
+    const auto* pop = dynamic_cast<const ProjectOp*>(stage.operators[2].get());
+    ASSERT_NE(fop, nullptr);
+    ASSERT_NE(rop, nullptr);
+    ASSERT_NE(pop, nullptr);
+    EXPECT_TRUE(pop->CanFuseFilter(*fop));
+
+    PipelineExecutor exec(&reader, std::move(graph));
+    const auto rows = DrainExecutor(&exec);
+
+    ASSERT_SUCCESS(exec.GetStatus());
+    std::vector<int64_t> vals;
+    for (const Row& row : rows) vals.push_back(row[0].AsInt64());
+    std::ranges::sort(vals);
+    EXPECT_EQ(vals, (std::vector<int64_t>{5, 10}));
+    if (jit) {
+      EXPECT_GE(exec.Metrics().lamb_fused_jit_batches, 1U);
+    } else {
+      EXPECT_EQ(exec.Metrics().lamb_fused_jit_batches, 0U);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

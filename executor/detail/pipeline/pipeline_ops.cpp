@@ -8193,10 +8193,32 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   return col;
 }
 
+namespace {
+bool SchemasHaveCompatibleStageLayout(const Schema& a, const Schema& b) {
+  if (a.ColumnCount() != b.ColumnCount()) return false;
+  for (size_t i = 0; i < a.ColumnCount(); ++i) {
+    const Column& ca = a.GetColumn(i);
+    const Column& cb = b.GetColumn(i);
+    if (ca.Type() != cb.Type() || ca.IsUnsigned() != cb.IsUnsigned() ||
+        ca.IsBool() != cb.IsBool() || ca.IsVector() != cb.IsVector() ||
+        ca.IntegerBits() != cb.IntegerBits() ||
+        ca.GetCollation() != cb.GetCollation() ||
+        ca.GetDeclaredNumericKind() != cb.GetDeclaredNumericKind() ||
+        ca.NumericPrecision() != cb.NumericPrecision() ||
+        ca.NumericScale() != cb.NumericScale() ||
+        ca.HasNestedType() != cb.HasNestedType() ||
+        (ca.HasNestedType() && ca.NestedColumns() != cb.NestedColumns())) {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
 bool ProjectOp::CanFuseFilter(const FilterOp& filter) const {
   return filter.compiled_->stage && filter.compiled_->estimate &&
          compiled_->fused_stage && compiled_->bound_count != 0 &&
-         input_schema_ == filter.input_schema_;
+         SchemasHaveCompatibleStageLayout(input_schema_, filter.input_schema_);
 }
 
 StatusOr<bool> ProjectOp::TryRunFusedStage(PipelineContext* ctx,

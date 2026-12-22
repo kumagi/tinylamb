@@ -34,6 +34,7 @@
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/stage_opt.hpp"
 #include "expression/statement.hpp"
 
 namespace tinylamb {
@@ -638,8 +639,13 @@ struct BatchFrame {
     // A reusable frame can have different bindings from the prototype.
     if (weights || slot + 1 >= ops.size()) return 0;
     auto* filter = dynamic_cast<FilterOp*>(ops[slot].get());
-    auto* project = dynamic_cast<ProjectOp*>(ops[slot + 1].get());
-    if (!filter || !project) return 0;
+    if (!filter) return 0;
+    size_t next = slot + 1;
+    while (next < ops.size() && ops[next]->IsPassThrough()) ++next;
+    if (next >= ops.size() || next - slot >= static_cast<size_t>(INT32_MAX))
+      return 0;
+    auto* project = dynamic_cast<ProjectOp*>(ops[next].get());
+    if (!project) return 0;
     scratch->Reset();
     ASSIGN_OR_RETURN(
         bool, committed,
@@ -648,9 +654,8 @@ struct BatchFrame {
     std::swap(*batch, *scratch);
     scratch->Reset();
     const uint64_t n = static_cast<uint64_t>(batch->Size());
-    ops[slot]->RecordObservedRows(n);
-    ops[slot + 1]->RecordObservedRows(n);
-    return 2;
+    for (size_t k = slot; k <= next; ++k) ops[k]->RecordObservedRows(n);
+    return static_cast<int32_t>(next - slot + 1);
   }
   StatusOr<bool> Select(uint32_t slot) {
     bool handled = false;
@@ -792,13 +797,49 @@ JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
       inputs.push_back(op->SupportsSelectionInput() ? Input::kSelection
                                                     : Input::kDense);
   }
-  for (size_t i = 1; i < ops.size(); ++i) {
-    if (inputs[i - 1] != Input::kSelection || inputs[i] == Input::kPassThrough)
-      continue;
-    auto* filter = dynamic_cast<const FilterOp*>(ops[i - 1].get());
-    auto* project = dynamic_cast<const ProjectOp*>(ops[i].get());
-    if (filter && project && project->CanFuseFilter(*filter))
-      inputs[i - 1] = Input::kStage;
+  if (ops.size() >= 2) {
+    std::vector<FusionNodeDesc> descs(ops.size());
+    uint32_t prev = FusionNodeDesc::kNoProducer;
+    const FilterOp* prev_filter = nullptr;
+    for (size_t i = 0; i < ops.size(); ++i) {
+      if (inputs[i] == Input::kPassThrough) continue;
+      FusionNodeDesc& d = descs[i];
+      d.producer = prev;
+      d.user_count = 1U;
+      const FilterOp* cur_filter = nullptr;
+      if (inputs[i] == Input::kSelection) {
+        cur_filter = dynamic_cast<const FilterOp*>(ops[i].get());
+      }
+      if (cur_filter != nullptr) {
+        d.domain_kind = DomainKind::kSubset;
+        d.scalar_eligible = true;
+        d.covers_input = true;
+      } else if (const auto* project =
+                     dynamic_cast<const ProjectOp*>(ops[i].get())) {
+        d.domain_kind = DomainKind::kBase;
+        d.scalar_eligible = true;
+        d.covers_input =
+            prev_filter != nullptr && project->CanFuseFilter(*prev_filter);
+      }
+      prev = static_cast<uint32_t>(i);
+      prev_filter = cur_filter;
+    }
+    // Each FusionSpan currently dispatches individual FilterOp -> ProjectOp
+    // pairs (skipping intervening kPassThrough ops), not yet a single
+    // multi-Filter/Project StageProgram.
+    for (const FusionSpan& span : PlanMaximalFusion(descs)) {
+      if (span.node_count < 2U || span.end_node >= ops.size()) continue;
+      uint32_t last_active = FusionNodeDesc::kNoProducer;
+      for (size_t i = span.begin_node; i <= span.end_node; ++i) {
+        if (inputs[i] == Input::kPassThrough) continue;
+        if (last_active != FusionNodeDesc::kNoProducer &&
+            descs[last_active].domain_kind == DomainKind::kSubset &&
+            descs[i].domain_kind == DomainKind::kBase) {
+          inputs[last_active] = Input::kStage;
+        }
+        last_active = static_cast<uint32_t>(i);
+      }
+    }
   }
   return JitBatchKernel(inputs, pull, dense);
 }

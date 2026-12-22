@@ -1375,6 +1375,35 @@ LambProjectionStage MatchProjection(std::span<const NamedExpression> columns,
   return stage;
 }
 
+// Transparent pass-through nodes that LowerBatch/TryStage can step across when
+// fusing a FilterOp into a downstream ProjectOp: kAlias lowers to RenameOp and
+// enforced or constant-true kFilter lowers to nothing or an always_true
+// pass-through FilterOp.
+bool IsTransparentFusionNode(const LambOp& op, size_t width) {
+  if (op.inputs.size() != 1 || op.shared_cte != 0 || !op.regions.empty() ||
+      op.schema.ColumnCount() != width) {
+    return false;
+  }
+  if (op.op == HighOp::kAlias) return true;
+  if (op.op != HighOp::kFilter) return false;
+  if (op.predicate_enforced) return true;
+  if (!op.predicate || op.predicate->Type() != TypeTag::kConstantValue) {
+    return false;
+  }
+  const Value& v = op.predicate->AsConstantValue().GetValue();
+  return !v.IsNull() && v.Truthy();
+}
+
+size_t SkipTransparentFusionProducers(std::span<const LambOp> code, size_t src,
+                                      size_t width) {
+  while (src < code.size() && IsTransparentFusionNode(code[src], width)) {
+    const size_t next = code[src].inputs.front().producer;
+    if (next >= src || code[next].schema.ColumnCount() != width) break;
+    src = next;
+  }
+  return src;
+}
+
 // The kernel produces every computed value. Only direct references can
 // be gathered from its logical selection without evaluating more SQL.
 bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
@@ -2721,8 +2750,13 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
              map->masked_call != n.MatchMaskedCall(input)))
           return invalid("invalid masked call");
         const bool fused_filter = map->HasFusedFilter();
+        const size_t fused_src =
+            fused_filter
+                ? SkipTransparentFusionProducers(
+                      code, n.inputs.front().producer, input.ColumnCount())
+                : 0;
         if (fused_filter) {
-          const auto& src = code[n.inputs.front().producer];
+          const auto& src = code[fused_src];
           if (!src.FilterStage() || !CoversProjection(*map, n, input) ||
               n.shared_cte || src.shared_cte || !src.regions.empty() ||
               !n.regions.empty())
@@ -2737,10 +2771,9 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
           std::vector<const LambScalar*> projs;
           projs.reserve(map->items.size());
           for (const auto& item : map->items) projs.push_back(&item.program);
-          const LambScalar* fp = fused_filter ? &code[n.inputs.front().producer]
-                                                     .FilterStage()
-                                                     ->predicate->program
-                                              : nullptr;
+          const LambScalar* fp =
+              fused_filter ? &code[fused_src].FilterStage()->predicate->program
+                           : nullptr;
           if (!map->stage_program.ValidFor(fp, projs))
             return invalid("invalid projection stage program");
           if (!map->tile_calls.empty()) {
@@ -4888,12 +4921,27 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
       if (!projection.items.empty() || !projection.tile_calls.empty()) {
         auto stage =
             std::make_shared<LambProjectionStage>(std::move(projection));
-        const size_t src = node.inputs.front().producer;
+        size_t src = node.inputs.front().producer;
+        bool chain_single = true;
+        while (src < nodes_.size() &&
+               IsTransparentFusionNode(nodes_[src], schema.ColumnCount())) {
+          if (edit && edit->Users(src).size() != 1) {
+            chain_single = false;
+            break;
+          }
+          const size_t next_src = nodes_[src].inputs.front().producer;
+          if (next_src >= src ||
+              nodes_[next_src].schema.ColumnCount() != schema.ColumnCount()) {
+            break;
+          }
+          src = next_src;
+        }
         const auto& filter = nodes_[src];
         // Region binding preserves the data-flow edges. Only a previously
         // proved single-use selection can remain fused after rebinding.
-        const bool single = edit ? edit->Users(src).size() == 1
-                                 : prior && prior->HasFusedFilter();
+        const bool single = edit
+                                ? (chain_single && edit->Users(src).size() == 1)
+                                : (prior && prior->HasFusedFilter());
         const FusionNodeDesc prod_desc{
             .domain_kind = DomainKind::kSubset,
             .producer = FusionNodeDesc::kNoProducer,
@@ -7532,8 +7580,12 @@ std::string HighProgram::Explain() const {
     }
     if (auto map = n.ProjectionStage(); map && map->masked_call)
       out << " masked_call=%" << i << ".1";
-    if (auto map = n.ProjectionStage(); map && map->HasFusedFilter())
-      out << " select_project=%" << n.inputs.front().producer << ".1";
+    if (auto map = n.ProjectionStage(); map && map->HasFusedFilter()) {
+      const size_t raw_src = n.inputs.front().producer;
+      const size_t fused_src = SkipTransparentFusionProducers(
+          nodes_, raw_src, nodes_[raw_src].schema.ColumnCount());
+      out << " select_project=%" << fused_src << ".1";
+    }
     bool floating = false;
     auto describe_domain = [&](const LambScalar& program) {
       const auto meta = program.Analyze();
