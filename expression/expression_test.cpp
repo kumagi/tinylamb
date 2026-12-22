@@ -41,6 +41,7 @@
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
@@ -4389,6 +4390,47 @@ TEST(ExpressionTest, ZoneMapPrunesTimestampShapedVarcharByByteOrder) {
       zm.MayMatch(BinaryOperation::kEquals, Value("2024-01-01T00:00:00Z")));
   EXPECT_TRUE(
       zm.MayMatch(BinaryOperation::kEquals, Value("2024-01-01 06:00:00+00")));
+}
+
+TEST(ExpressionTest,
+     DataChunkAdoptColumnsPreservesFixedNamesAndResizesUnnamed) {
+  const Schema ab(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema xy(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  auto make_cols = [](size_t n) {
+    std::vector<ColumnVector> cols;
+    cols.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      ColumnVector c(ValueType::kInt64, 1);
+      c.Append(Value(static_cast<int64_t>(i)));
+      cols.push_back(std::move(c));
+    }
+    return cols;
+  };
+
+  DataChunk named;
+  named.Initialize(ab);
+  named.AdoptColumns(make_cols(2), 1, nullptr, false);
+  EXPECT_TRUE(named.HasNamedLayout(ab));
+  EXPECT_FALSE(named.HasNamedLayout(xy));
+
+  DataChunk fresh;
+  fresh.AdoptColumns(make_cols(2), 1, nullptr, false);
+  EXPECT_TRUE(fresh.HasNamedLayout(ab));
+  EXPECT_TRUE(fresh.HasNamedLayout(xy));
+
+  DataChunk reused;
+  reused.Initialize(ab);
+  reused.Reset();
+  reused.AdoptColumns(make_cols(2), 1, nullptr, false);
+  EXPECT_TRUE(reused.HasNamedLayout(xy));
+
+  DataChunk resized;
+  resized.Initialize(ab);
+  resized.AdoptColumns(make_cols(1), 1, nullptr, false);
+  const Schema single("t", {Column("z", ValueType::kInt64)});
+  EXPECT_TRUE(resized.HasNamedLayout(single));
 }
 
 }  // namespace tinylamb

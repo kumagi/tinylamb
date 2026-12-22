@@ -3068,8 +3068,15 @@ void DataChunk::AdoptColumns(std::vector<ColumnVector> cols, size_t row_count,
     CHECK_MSG(col.Size() == row_count,
               "DataChunk::AdoptColumns column size mismatch");
   }
+  const bool keep_names = schema_fixed_ && !rebind_on_first_row_ &&
+                          column_names_.size() == cols.size();
   columns_ = std::move(cols);
-  column_names_.clear();
+  if (!keep_names) {
+    column_names_.resize(columns_.size());
+    for (std::string& name : column_names_) {
+      name.clear();
+    }
+  }
   zone_maps_.assign(columns_.size(), ZoneMap());
   positions_.clear();
   selection_.clear();
