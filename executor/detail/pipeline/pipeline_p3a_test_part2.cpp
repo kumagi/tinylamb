@@ -4052,8 +4052,11 @@ TEST(PipelineP3aTest,
     EXPECT_EQ(count_stage_ll(), 0U);
   }
 
-  DataChunk bounded(in_schema, 16);
-  for (int64_t i = 0; i < 16; ++i) {
+  // B7 lazy compilation routes dense SIMD batches with count < 64 to Tier C0
+  // without compiling an LLVM module; use 64-row batches to trigger both
+  // EnsureVariant compilations (E2b guarded, then unguarded fallback).
+  DataChunk bounded(in_schema, 64);
+  for (int64_t i = 0; i < 64; ++i) {
     bounded.Append(Row({Value(i), Value(i * 2)}));
   }
   ASSERT_TRUE(bounded.ZoneMapAt(0).EnvelopeTrusted());
@@ -4061,8 +4064,8 @@ TEST(PipelineP3aTest,
   DataChunk out;
   bool exhausted = false;
   ASSERT_SUCCESS(TestProcessChunk(*proj, &ctx, bounded, &out, &exhausted));
-  ASSERT_EQ(out.Size(), 16U);
-  for (int64_t i = 0; i < 16; ++i) {
+  ASSERT_EQ(out.Size(), 64U);
+  for (int64_t i = 0; i < 64; ++i) {
     EXPECT_EQ(out.RowAt(static_cast<size_t>(i))[0], Value(i * 3));
   }
   const size_t after_bounded = count_stage_ll();
@@ -4070,14 +4073,20 @@ TEST(PipelineP3aTest,
     EXPECT_EQ(after_bounded, 1U);
   }
 
-  DataChunk wider(in_schema, 4);
+  DataChunk wider(in_schema, 64);
   wider.Append(Row({Value(int64_t{1000}), Value(int64_t{2000})}));
   wider.Append(Row({Value(int64_t{-500}), Value(int64_t{250})}));
+  for (int i = 2; i < 64; ++i) {
+    wider.Append(Row({Value(int64_t{1000}), Value(int64_t{2000})}));
+  }
   out.Reset();
   ASSERT_SUCCESS(TestProcessChunk(*proj, &ctx, wider, &out, &exhausted));
-  ASSERT_EQ(out.Size(), 2U);
+  ASSERT_EQ(out.Size(), 64U);
   EXPECT_EQ(out.RowAt(0)[0], Value(int64_t{3000}));
   EXPECT_EQ(out.RowAt(1)[0], Value(int64_t{-250}));
+  for (size_t i = 2; i < 64U; ++i) {
+    EXPECT_EQ(out.RowAt(i)[0], Value(int64_t{3000}));
+  }
   if (jit_on) {
     // Out-of-envelope batch falls back from the E2b guarded kernel to a
     // distinct unguarded kernel.
