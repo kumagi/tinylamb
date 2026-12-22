@@ -1964,7 +1964,7 @@ TEST_F(OptimizerTest, LimitOverSortAndProductBuildLeftContracts) {
     return;
   }
   EXPECT_DOUBLE_EQ(*child_cost, 42.0);
-  EXPECT_GT(alts[0].local_cost, 1024.0);
+  EXPECT_NEAR(alts[0].local_cost, 1024.0 * std::log2(10.0) * 0.25, 1e-6);
   EXPECT_EQ(alts[0].plan->NodeKind(), PlanKind::kTopN);
   EXPECT_EQ(small_scan->NodeKind(), PlanKind::kFullScan);
   EXPECT_EQ(sorted->NodeKind(), PlanKind::kSort);

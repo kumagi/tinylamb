@@ -797,6 +797,29 @@ BitmapIndexRange MakeBitmapRange(const Index& idx, const FilterRange& r) {
           .begin_key = r.min ? Vals{*r.min} : Vals{},
           .end_key = r.max ? Vals{*r.max} : Vals{}};
 }
+double EstimateBitmapRangeRows(const TS& st, const BitmapIndexRange& r) {
+  if (r.index == nullptr || r.index->sc_.key_.empty()) {
+    return 1.0;
+  }
+  const slot_t s = r.index->sc_.key_.front();
+  const Value lo = r.begin_key.empty() ? Value() : r.begin_key.front();
+  const Value hi = r.end_key.empty() ? Value() : r.end_key.front();
+  if (!lo.IsNull() && !hi.IsNull() && lo == hi) {
+    return std::max(1.0, EqualityPrefixRows(st, *r.index, {lo}));
+  }
+  const double total = std::max(1.0, ToD(st.Rows()));
+  if (st.Rows() == 0 || ToSz(s) >= st.Columns() || st.Column(s).Unmeasured()) {
+    return total;
+  }
+  double est = st.EstimateCount(static_cast<int>(s), lo, hi);
+  if (!std::isfinite(est)) {
+    return total;
+  }
+  if (lo.IsNull() && !hi.IsNull()) {
+    est += ToD(st.Column(s).NullCount());
+  }
+  return std::clamp(est, 1.0, total);
+}
 const FilterRange* LeadingKeyRange(const Index& idx,
                                    const FilterRangeMap& ranges) {
   const auto it =
@@ -1204,8 +1227,11 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         const double br =
             std::max(1.0, ToD(st.Rows()) *
                               Selectivity(st, sc, CombineConjuncts(ipreds)));
-        const double acc = std::max(1.0, br * ToD(ar.size()));
-        push_bm(std::move(ar), BitmapCombine::kAnd, br, acc);
+        double acc = 0.0;
+        for (const BitmapIndexRange& r : ar) {
+          acc += EstimateBitmapRangeRows(st, r);
+        }
+        push_bm(std::move(ar), BitmapCombine::kAnd, br, std::max(1.0, acc));
       }
     }
     if (!req.require_row_position && ks.size() == 1) {
@@ -1225,9 +1251,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           ors.push_back(MakeBitmapRange(idx, *r));
         }
         if (ors.size() == parts.size()) {
+          double acc = 0.0;
+          for (const BitmapIndexRange& r : ors) {
+            acc += EstimateBitmapRangeRows(st, r);
+          }
           push_bm(std::move(ors), BitmapCombine::kOr,
-                  std::max(1.0, fsel * ToD(st.Rows())),
-                  std::max(1.0, ToD(st.Rows())));
+                  std::max(1.0, fsel * ToD(st.Rows())), std::max(1.0, acc));
         }
       }
     }
@@ -4763,7 +4792,8 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
   // WITH TIES sorts the full input in ooc_sort_distinct_sink; price it
   // accordingly (including spill cost) instead of bounded heap capacity.
   const double sort_width = le.with_ties ? in_rows : cap;
-  double cost = in_rows * std::log2(std::max(2.0, sort_width));
+  double cost = in_rows * std::log2(std::max(2.0, sort_width)) *
+                cost_model::kDefaultWeights.sort_compare;
   if (le.with_ties) {
     const SortMemoryPolicy m = MakeSortMem(child->GetSchema(), ctx);
     cost = SortSpillCost(in_rows, m);
@@ -5366,7 +5396,9 @@ Alts ImplTopN(const RuleArgs& a) {
     const double gr = std::max(1.0, prep->rows / groups);
     const double read = std::min(
         prep->rows, ToD(*a.le.limit_count) + ToD(a.le.limit_offset) + gr);
-    return mk_lim(std::move(sorted), read * std::log2(std::max(2.0, gr)));
+    return mk_lim(std::move(sorted),
+                  read * std::log2(std::max(2.0, gr)) *
+                      cost_model::kDefaultWeights.sort_compare);
   }
   return MakeTopNAlt(prep->child, prep->keys, a.le, prep->rows, a.ctx);
 }
@@ -5677,7 +5709,8 @@ Alts ImplWindow(const RuleArgs& a) {
       const double per_part = std::max(1.0, rows / partitions);
       const double heap_cap =
           std::max(2.0, std::min(per_part, ToD(*a.le.ranking_limit)));
-      cmp_cost = rows * std::log2(heap_cap);
+      cmp_cost =
+          rows * std::log2(heap_cap) * cost_model::kDefaultWeights.sort_compare;
     }
   }
   return One(make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol,
@@ -5867,7 +5900,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         return {};
       }
       return One(std::move(inc),
-                 prep->rows * std::log2(std::max(2.0, prep->rows / groups)),
+                 prep->rows * std::log2(std::max(2.0, prep->rows / groups)) *
+                     cost_model::kDefaultWeights.sort_compare,
                  prep->rows);
     });
     add("sort", d::Sort(),

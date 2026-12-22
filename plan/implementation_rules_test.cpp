@@ -29,6 +29,7 @@
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
+#include "plan/bitmap_scan_plan.hpp"
 #include "plan/cascades.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -1170,6 +1171,174 @@ TEST_F(ImplementationRulesTest, SpillingHashJoinPricesSymmetricallyWithMerge) {
   ASSERT_NE(hj_prod, nullptr);
   EXPECT_EQ(hj_prod->GetHashJoinMode(), HashJoinMode::kHybrid);
   EXPECT_LT(hj_alts[0].local_cost, mj_alts[0].local_cost);
+}
+
+TEST_F(ImplementationRulesTest,
+       SortCompareWeightAppliedToTopNWindowAndIncSort) {
+  const Schema sc(
+      "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Plan leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  const Plan pre_sorted = std::make_shared<SortPlan>(
+      leaf, std::vector<SortKey>{
+                SortKey{.expression = ColumnValueExp(ColumnName("s", "a")),
+                        .ascending = true,
+                        .nulls_first = std::nullopt}});
+  Memo memo;
+  const GroupId g = memo.Build({"s"});
+  const std::vector<BestPlan> ch{
+      BestPlan{.plan = leaf, .estimated_rows = 1'000'000.0, .group = g}};
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{512} << 20;
+
+  LogicalExpression topn_plain{.operation = LogicalOperator::kTopN,
+                               .children = {g},
+                               .target_list = {NamedExpression(
+                                   "a", ColumnValueExp(ColumnName("s", "a")))},
+                               .sort_ascending = {true},
+                               .limit_count = size_t{100},
+                               .with_ties = false};
+  LogicalExpression topn_ties = topn_plain;
+  topn_ties.with_ties = true;
+  const auto plain_alts = FindRule("topn").Apply(memo, g, topn_plain, ch,
+                                                 PhysicalProperties{}, rctx);
+  const auto ties_alts = FindRule("topn").Apply(memo, g, topn_ties, ch,
+                                                PhysicalProperties{}, rctx);
+
+  auto win_fn = std::make_shared<WindowFunctionCallExpression>();
+  win_fn->function = "ROW_NUMBER";
+  win_fn->order_by = {WindowOrderTerm{
+      .expression = ColumnValueExp(ColumnName("s", "a")), .ascending = true}};
+  LogicalExpression win_unbounded{
+      .operation = LogicalOperator::kWindow,
+      .children = {g},
+      .target_list = {NamedExpression("rn", win_fn)}};
+  LogicalExpression win_bounded = win_unbounded;
+  win_bounded.ranking_limit = size_t{10};
+  const auto win_u = FindRule("window").Apply(memo, g, win_unbounded, ch,
+                                              PhysicalProperties{}, rctx);
+  const auto win_b = FindRule("window").Apply(memo, g, win_bounded, ch,
+                                              PhysicalProperties{}, rctx);
+
+  const std::vector<BestPlan> sorted_ch{
+      BestPlan{.plan = pre_sorted, .estimated_rows = 100'000.0, .group = g}};
+  LogicalExpression sort_le{
+      .operation = LogicalOperator::kSort,
+      .children = {g},
+      .target_list = {
+          NamedExpression("a", ColumnValueExp(ColumnName("s", "a"))),
+          NamedExpression("b", ColumnValueExp(ColumnName("s", "b")))},
+      .sort_ascending = {true, true}};
+  const auto full_sort = FindRule("sort").Apply(memo, g, sort_le, sorted_ch,
+                                                PhysicalProperties{}, rctx);
+  const auto inc_sort =
+      FindRule("sort_incremental")
+          .Apply(memo, g, sort_le, sorted_ch, PhysicalProperties{}, rctx);
+
+  ASSERT_EQ(plain_alts.size(), 1U);
+  ASSERT_EQ(ties_alts.size(), 1U);
+  EXPECT_LT(plain_alts[0].local_cost, ties_alts[0].local_cost);
+  ASSERT_EQ(win_u.size(), 1U);
+  ASSERT_EQ(win_b.size(), 1U);
+  EXPECT_LT(win_b[0].local_cost, win_u[0].local_cost);
+  ASSERT_EQ(full_sort.size(), 1U);
+  ASSERT_EQ(inc_sort.size(), 1U);
+  EXPECT_LE(inc_sort[0].local_cost, full_sort[0].local_cost);
+}
+
+TEST_F(ImplementationRulesTest, BitmapAndAndOrSumPerIndexRangeRows) {
+  const Schema sc(
+      "bm_t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+               Column("c", ValueType::kInt64)});
+  {
+    TransactionContext wtx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(wtx, sc));
+    for (int64_t i = 0; i < 1000; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(wtx.txn_, Row({Value(i % 5), Value(i % 100), Value(i)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db_->CreateIndex(
+        wtx, "bm_t", IndexSchema("bm_a", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        wtx, "bm_t", IndexSchema("bm_b", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  {
+    TransactionContext stx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(stx, "bm_t"));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  TransactionContext rtx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rtx.GetTable("bm_t"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                        rtx.GetStats("bm_t"));
+  const auto find_bm = [](const std::vector<cascades::PlanAlternative>& alts,
+                          BitmapCombine want) -> const BitmapScanPlan* {
+    for (const auto& alt : alts) {
+      const PlanBase* cur = alt.plan.get();
+      while (cur != nullptr) {
+        if (cur->NodeKind() == PlanKind::kBitmapScan) {
+          const auto* bm = static_cast<const BitmapScanPlan*>(cur);
+          if (bm->Combine() == want) {
+            return bm;
+          }
+          break;
+        }
+        if (cur->NodeKind() == PlanKind::kProjection) {
+          cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+        } else if (cur->NodeKind() == PlanKind::kSelection) {
+          cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+        } else if (cur->NodeKind() == PlanKind::kRelationRename) {
+          cur = static_cast<const RelationRenamePlan*>(cur)->GetSource().get();
+        } else {
+          break;
+        }
+      }
+    }
+    return nullptr;
+  };
+  RuleContext rctx;
+  rctx.transaction = &rtx;
+  rctx.tables["bm_t"] = tbl;
+  rctx.statistics["bm_t"] = st;
+
+  Memo and_memo;
+  const GroupId and_g = and_memo.Build({"bm_t"});
+  and_memo.Get(and_g).filter = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("bm_t", "a")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{0}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("bm_t", "b")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{0}))));
+  const auto and_alts =
+      FindRule("index_scan")
+          .Apply(and_memo, and_g, and_memo.Get(and_g).expressions.front(), {},
+                 PhysicalProperties{}, rctx);
+  const BitmapScanPlan* bm_and = find_bm(and_alts, BitmapCombine::kAnd);
+
+  Memo or_memo;
+  const GroupId or_g = or_memo.Build({"bm_t"});
+  or_memo.Get(or_g).filter = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("bm_t", "b")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("bm_t", "b")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{2}))));
+  const auto or_alts =
+      FindRule("index_scan")
+          .Apply(or_memo, or_g, or_memo.Get(or_g).expressions.front(), {},
+                 PhysicalProperties{}, rctx);
+  const BitmapScanPlan* bm_or = find_bm(or_alts, BitmapCombine::kOr);
+
+  ASSERT_NE(bm_and, nullptr);
+  EXPECT_GE(bm_and->AccessRowCount(), 150U);
+  ASSERT_NE(bm_or, nullptr);
+  EXPECT_LT(bm_or->AccessRowCount(), 200U);
 }
 
 }  // namespace

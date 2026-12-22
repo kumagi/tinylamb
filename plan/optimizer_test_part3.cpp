@@ -417,23 +417,48 @@ TEST_F(OptimizerTest, DisjointRangesUseBitmapOrWithResidualRecheck) {
 }
 
 TEST_F(OptimizerTest, IndependentIndexPredicatesUseBitmapAnd) {
+  // Dedicated table with two non-covering selective indexes so BitmapAnd
+  // genuinely beats both a single IndexScan (100 heap fetches) and FullScan
+  // (2000 rows), unlike Sc2 whose NameIdx covers (d1, d3) via INCLUDE.
+  const std::string kTable = "BitmapAndChoice";
+  {
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(writer,
+                         Schema(kTable, {Column("a", ValueType::kInt64),
+                                         Column("b", ValueType::kInt64),
+                                         Column("pad", ValueType::kVarChar)})));
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(writer.txn_,
+                     Row({Value(i % 20), Value((i / 20) % 20),
+                          Value(std::string("p-") + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        writer, kTable, IndexSchema("bm_a", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        writer, kTable, IndexSchema("bm_b", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    TransactionContext stx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(stx, kTable));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+
   QueryData query{
-      {"Sc2"},
+      {kTable},
       BinaryExpressionExp(
-          BinaryExpressionExp(
-              BinaryExpressionExp(ColumnValueExp("d3"),
-                                  BinaryOperation::kGreaterThanEquals,
-                                  ConstantValueExp(Value("d3-2"))),
-              BinaryOperation::kAnd,
-              BinaryExpressionExp(ColumnValueExp("d3"),
-                                  BinaryOperation::kLessThanEquals,
-                                  ConstantValueExp(Value("d3-7")))),
+          BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{0}))),
           BinaryOperation::kAnd,
-          BinaryExpressionExp(ColumnValueExp("d1"),
-                              BinaryOperation::kGreaterThanEquals,
-                              ConstantValueExp(Value(100)))),
-      {NamedExpression("key", ColumnValueExp("d1")),
-       NamedExpression("name", ColumnValueExp("d3"))}};
+          BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{0})))),
+      {NamedExpression("a", ColumnValueExp("a")),
+       NamedExpression("b", ColumnValueExp("b")),
+       NamedExpression("pad", ColumnValueExp("pad"))}};
   TransactionContext context = rs_->BeginContext();
   ASSERT_SUCCESS(query.Rewrite(context));
 
@@ -448,12 +473,11 @@ TEST_F(OptimizerTest, IndependentIndexPredicatesUseBitmapAnd) {
   Row row;
   size_t rows = 0;
   while (executor->Next(&row, nullptr)) {
-    EXPECT_GE(row[0].value.int_value, 100);
-    EXPECT_GE(row[1].value.varchar_value, "d3-2");
-    EXPECT_LE(row[1].value.varchar_value, "d3-7");
+    EXPECT_EQ(row[0].value.int_value, 0);
+    EXPECT_EQ(row[1].value.int_value, 0);
     ++rows;
   }
-  EXPECT_EQ(rows, 60U);
+  EXPECT_EQ(rows, 5U);
   ASSERT_SUCCESS(context.PreCommit());
 }
 
