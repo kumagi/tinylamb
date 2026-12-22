@@ -534,12 +534,27 @@ bool CanCheckRf(const JoinCtx& jc, const Slots& pcols) noexcept {
   return jc.runtime_filter != nullptr && !jc.dynamic_filter_published &&
          pcols.size() == 1;
 }
-bool IsEmptyInnerBuild(const JoinCtx& jc) noexcept {
-  return jc.spec.kind == JoinKind::kInner && jc.finalized &&
-         jc.build_total_rows == 0;
+bool KeepProbeUnmatched(const Spec& s) noexcept;
+bool KeepBuildUnmatched(const Spec& s) noexcept;
+// R13: an empty build produces zero rows whenever unmatched probe rows are
+// discarded (kInner, kSemi, build-left kAnti/kNullAwareAnti/kLeftOuter, and
+// build-right kRightOuter).
+bool IsEmptyBuildShortCircuit(const JoinCtx& jc) noexcept {
+  return jc.finalized && jc.build_total_rows == 0 &&
+         !KeepProbeUnmatched(jc.spec);
 }
 bool IsNullAntiEmpty(const JoinCtx& jc) noexcept {
-  return jc.spec.kind == JoinKind::kNullAwareAnti && jc.build_has_null_key;
+  return jc.spec.kind == JoinKind::kNullAwareAnti && !jc.spec.build_left &&
+         !jc.any_null_safe && !jc.spec.residual_predicate &&
+         jc.build_has_null_key;
+}
+// R14: residual-free existence and mark joins building the right side only
+// inspect key membership (plus build_has_null_key), so duplicate build keys
+// may be dropped immediately while keeping unique_keys == true.
+bool IsExistenceDedupEligible(const Spec& s) noexcept {
+  return !s.build_left && !s.residual_predicate && !KeepBuildUnmatched(s) &&
+         (s.kind == JoinKind::kSemi || s.kind == JoinKind::kAnti ||
+          s.kind == JoinKind::kNullAwareAnti || s.kind == JoinKind::kMark);
 }
 std::string IndentPad(int n) {
   std::string s(static_cast<size_t>(std::max(0, n)), ' ');
@@ -1117,15 +1132,19 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
       }
     }
   }
-  auto bucket_chain_has_dup = [&](uint32_t rid, uint32_t head) -> bool {
+  const bool dedup_existence = check_unique && IsExistenceDedupEligible(spec);
+  enum class ChainDup : uint8_t { kNone, kExact, kTooDeep };
+  auto bucket_chain_dup = [&](uint32_t rid, uint32_t head) -> ChainDup {
     size_t depth = 0;
+    const uint16_t rsalt = salt[rid];
     for (uint32_t cur = head; cur != kTupleNil; cur = next[cur]) {
-      if (++depth > 16) return true;
-      if (collection.Layout().IdenticalKeys(ptrs[rid], ptrs[cur], bkey_cols)) {
-        return true;
+      if (++depth > 16) return ChainDup::kTooDeep;
+      if (salt[cur] == rsalt &&
+          collection.Layout().IdenticalKeys(ptrs[rid], ptrs[cur], bkey_cols)) {
+        return ChainDup::kExact;
       }
     }
-    return false;
+    return ChainDup::kNone;
   };
   const size_t nblocks = collection.BlockCount();
   const size_t workers = (bn >= 32768 && parallel_dop > 1 && nblocks > 1)
@@ -1204,10 +1223,16 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
       const Status link_st = RunParallelTasks(nparts, [&](size_t p) {
         for (size_t tid = 0; tid < workers; ++tid) {
           for (const BucketEntry& e : staged[tid][p]) {
-            if (unique_flag.load(std::memory_order_relaxed) &&
-                heads[e.bucket] != kTupleNil &&
-                bucket_chain_has_dup(e.rid, heads[e.bucket])) {
-              unique_flag.store(false, std::memory_order_relaxed);
+            if ((dedup_existence ||
+                 unique_flag.load(std::memory_order_relaxed)) &&
+                heads[e.bucket] != kTupleNil) {
+              const ChainDup dup = bucket_chain_dup(e.rid, heads[e.bucket]);
+              if (dup == ChainDup::kExact && dedup_existence) {
+                continue;
+              }
+              if (dup != ChainDup::kNone) {
+                unique_flag.store(false, std::memory_order_relaxed);
+              }
             }
             next[e.rid] = heads[e.bucket];
             heads[e.bucket] = e.rid;
@@ -1261,9 +1286,14 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
       const uint64_t h = hashes[i];
       salt[rid] = static_cast<uint16_t>(h >> 48);
       const size_t bucket = static_cast<size_t>(h) & mask;
-      if (check_unique && heads[bucket] != kTupleNil &&
-          bucket_chain_has_dup(rid, heads[bucket])) {
-        check_unique = false;
+      if ((dedup_existence || check_unique) && heads[bucket] != kTupleNil) {
+        const ChainDup dup = bucket_chain_dup(rid, heads[bucket]);
+        if (dup == ChainDup::kExact && dedup_existence) {
+          continue;
+        }
+        if (dup != ChainDup::kNone) {
+          check_unique = false;
+        }
       }
       next[rid] = heads[bucket];
       heads[bucket] = rid;
@@ -1849,9 +1879,10 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const TileView& probe_tile,
       !jc.spec.build_left &&
       (kind == JoinKind::kAnti ||
        (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
+  const bool is_mark = !jc.spec.build_left && kind == JoinKind::kMark;
   if (jc.key_mode != KeyMode::kInt64 || jc.any_null_safe ||
       jc.spec.residual_predicate != nullptr ||
-      (!build_only_outer && !is_anti &&
+      (!build_only_outer && !is_anti && !is_mark &&
        ((kind != JoinKind::kInner && kind != JoinKind::kSemi) ||
         KeepBuildUnmatched(jc.spec) || KeepProbeUnmatched(jc.spec))) ||
       probe_cols.size() != 1 || probe_cols[0] >= probe_tile.ColumnCount()) {
@@ -1881,7 +1912,9 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const TileView& probe_tile,
   const size_t expected =
       (kind == JoinKind::kSemi || is_anti)
           ? probe_tile.ColumnCount()
-          : (jc.build_tile->ColumnCount() + probe_tile.ColumnCount());
+          : (is_mark
+                 ? (probe_tile.ColumnCount() + 1)
+                 : (jc.build_tile->ColumnCount() + probe_tile.ColumnCount()));
   return out.ColumnCount() == expected;
 }
 
@@ -1960,7 +1993,8 @@ void ProbeInt64Amac(const PipelineJoinHashIndex::Int64Slots& slots,
 LowProbe::InsertResult LinkInt64Inline(size_t* heads, size_t mask,
                                        int64_t* keys, LowProbe::Entry* entries,
                                        size_t entry, size_t row, uint64_t hash,
-                                       int64_t key, size_t limit = 0) noexcept {
+                                       int64_t key, size_t limit = 0,
+                                       bool dedup = false) noexcept {
   const size_t start = hash & mask;
   size_t pos = start;
   while (heads[pos] != kNil && keys[pos] != key) {
@@ -1969,11 +2003,99 @@ LowProbe::InsertResult LinkInt64Inline(size_t* heads, size_t mask,
     if (pos == start) return LowProbe::InsertResult::kOverflow;
   }
   const size_t head = heads[pos];
+  if (dedup && head != kNil) {
+    return LowProbe::InsertResult::kExisting;
+  }
   keys[pos] = key;
   entries[entry] = {row, head};
   heads[pos] = entry;
   return head == kNil ? LowProbe::InsertResult::kNew
                       : LowProbe::InsertResult::kExisting;
+}
+
+// R13: columnar passthrough when the build side is empty and unmatched probe
+// rows are preserved (kAnti/kNullAwareAnti pass probe rows through including
+// NULL keys; kMark appends constant 0 since `NULL IN ()` is FALSE; outer and
+// kSingle joins pad the empty build side with constant NULL columns).
+StatusOr<bool> TryEmitEmptyBuildProbeBatch(
+    const JoinCtx& jc, const TileView& probe_tile, size_t max_rows,
+    size_t* rcur, std::vector<uint32_t>* psel, JoinOutTile* out,
+    OocHashProbeStats& stats, const BuildIdEmitter& id_emitter) {
+  const Spec& spec = jc.spec;
+  if (jc.build_total_rows != 0 || jc.spilled || !KeepProbeUnmatched(spec) ||
+      id_emitter.Active() || *rcur >= probe_tile.Size() ||
+      out->Size() >= max_rows || probe_tile.ColumnCount() == 0) {
+    return false;
+  }
+  for (size_t c = 0; c < probe_tile.ColumnCount(); ++c) {
+    const TileColumnView& col = probe_tile.Col(c);
+    if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef) {
+      return false;
+    }
+  }
+  const bool is_anti =
+      !spec.build_left &&
+      (spec.kind == JoinKind::kAnti || spec.kind == JoinKind::kNullAwareAnti);
+  const bool is_mark = !spec.build_left && spec.kind == JoinKind::kMark;
+  const Schema& bschema = BuildSchema(spec);
+  const size_t expected_cols =
+      is_anti ? probe_tile.ColumnCount()
+              : (is_mark ? (probe_tile.ColumnCount() + 1)
+                         : (probe_tile.ColumnCount() + bschema.ColumnCount()));
+  if (!out->Empty() && out->ColumnCount() != expected_cols) {
+    return false;
+  }
+  const uint32_t take = static_cast<uint32_t>(
+      std::min<size_t>(max_rows - out->Size(), probe_tile.Size() - *rcur));
+  psel->resize(take);
+  for (uint32_t i = 0; i < take; ++i) {
+    (*psel)[i] = static_cast<uint32_t>(*rcur) + i;
+  }
+  if (is_anti) {
+    RETURN_IF_FAIL(out->AppendGather(probe_tile, *psel, std::nullopt,
+                                     /*copy_strings=*/true));
+  } else {
+    TileView gathered;
+    RETURN_IF_FAIL(TileView::GatherInto(probe_tile, *psel, out->arena,
+                                        &gathered, {},
+                                        /*copy_strings=*/true));
+    const RowPosition* pos = spec.build_left ? nullptr : gathered.Positions();
+    std::vector<TileColumnView> cols;
+    cols.reserve(expected_cols);
+    if (is_mark) {
+      const auto pcols = gathered.Columns();
+      cols.insert(cols.end(), pcols.begin(), pcols.end());
+      ASSIGN_OR_RETURN(
+          TileColumnView, mark_col,
+          TileColumnView::MakeConstValue(Value(int64_t{0}), take, out->arena));
+      cols.push_back(mark_col);
+    } else {
+      auto append_null_build = [&]() -> Status {
+        for (size_t c = 0; c < bschema.ColumnCount(); ++c) {
+          ASSIGN_OR_RETURN(
+              TileColumnView, nc,
+              MakeSchemaConstNull(bschema.GetColumn(c), take, out->arena));
+          cols.push_back(nc);
+        }
+        return Status::kSuccess;
+      };
+      const auto pcols = gathered.Columns();
+      if (spec.build_left) {
+        RETURN_IF_FAIL(append_null_build());
+        cols.insert(cols.end(), pcols.begin(), pcols.end());
+      } else {
+        cols.insert(cols.end(), pcols.begin(), pcols.end());
+        RETURN_IF_FAIL(append_null_build());
+      }
+    }
+    gathered.SetColumns(take, std::move(cols));
+    if (pos != nullptr) gathered.SetPositions(pos);
+    RETURN_IF_FAIL(out->AppendTile(std::move(gathered)));
+  }
+  *rcur += take;
+  stats.actual_probe_rows += take;
+  stats.join_matches += take;
+  return true;
 }
 
 StatusOr<bool> TryProbeInt64Batch(
@@ -2004,8 +2126,10 @@ StatusOr<bool> TryProbeInt64Batch(
 
   const PipelineJoinHashIndex::Int64Slots slots = index.ViewInt64Slots();
   const PipelineJoinHashIndex::DirectInt64View direct = index.ViewDirectInt64();
+  const auto singleton = index.ViewSingletonInt64();
+  const bool use_singleton = singleton.has_value();
   const bool use_direct =
-      direct.mode != PipelineJoinHashIndex::DirectMode::kNone;
+      use_singleton || direct.mode != PipelineJoinHashIndex::DirectMode::kNone;
   const TileColumnView& key_col = probe_chunk.Col(kcol);
   const uint32_t* probe_sel = probe_chunk.SelectionData();
   const bool all_null_col = IsTileColAllNull(key_col);
@@ -2030,6 +2154,7 @@ StatusOr<bool> TryProbeInt64Batch(
   const bool is_anti = (jc.spec.kind == JoinKind::kAnti ||
                         jc.spec.kind == JoinKind::kNullAwareAnti);
   const bool is_null_aware_anti = (jc.spec.kind == JoinKind::kNullAwareAnti);
+  const bool is_mark = (jc.spec.kind == JoinKind::kMark);
   const bool unique_keys = index.HasUniqueKeys();
   const bool prefetch = (slots.mask >= 4095U);
   uint64_t actual_probe = 0, df_probe = 0, df_null_rej = 0, df_rej = 0;
@@ -2043,7 +2168,7 @@ StatusOr<bool> TryProbeInt64Batch(
   std::array<int64_t, kProbeBatchSize> live_keys;
   std::array<uint32_t, kProbeBatchSize> live_rows;
   size_t begin = 0, end = 0, live_count = 0, live_cursor = 0;
-  const bool filter_rf = !is_anti && check_rf;
+  const bool filter_rf = !is_anti && !is_mark && check_rf;
   const bool may_skip = all_null_col || col_has_nulls || probe_sel != nullptr ||
                         filter_rf || !flat_i64;
   const bool can_batch = !use_direct && !all_null_col &&
@@ -2101,6 +2226,9 @@ StatusOr<bool> TryProbeInt64Batch(
     if (batched) {
       return may_skip ? matches[live_cursor++] : matches[r - begin];
     }
+    if (use_singleton) {
+      return key_int_at(r) == singleton->key ? singleton->entry : kNil;
+    }
     if (direct.mode == PipelineJoinHashIndex::DirectMode::kBitset) {
       return direct.ContainsBit(key_int_at(r)) ? 0 : kNil;
     }
@@ -2112,6 +2240,59 @@ StatusOr<bool> TryProbeInt64Batch(
     const auto k = key_int_at(r);
     return index.Find(HashInt64Key(k), k, {});
   };
+
+  // R15: vectorized 2VL/3VL mark-join probe (1 = match, 0 = false, NULL =
+  // unknown when mark_null_aware and build is non-empty with probe/build NULL).
+  if (is_mark) {
+    const uint32_t take = static_cast<uint32_t>(std::min(cap, n - *rcur));
+    const bool null_aware = jc.spec.mark_null_aware && jc.build_total_rows > 0;
+    const bool build_has_null = jc.build_has_null_key;
+    TileColumnWriter::Options wopts;
+    wopts.zero_null_bitmap = true;
+    ASSIGN_OR_RETURN(TileColumnWriter, mark_writer,
+                     TileColumnWriter::BeginFlat(
+                         out->arena, ValueType::kInt64,
+                         PhysType::FromLogical(ValueType::kInt64), take,
+                         /*may_have_nulls=*/null_aware, wopts));
+    int64_t* mark_vals = mark_writer.DataAs<int64_t>();
+    uint64_t* mark_nulls = mark_writer.NullBitmap();
+    uint32_t null_count = 0;
+    psel->resize(take);
+    for (uint32_t i = 0; i < take; ++i) {
+      const size_t r = *rcur + i;
+      (*psel)[i] = static_cast<uint32_t>(r);
+      if (key_is_null(r)) {
+        mark_vals[i] = 0;
+        if (null_aware) {
+          mark_nulls[i >> 6] |= (uint64_t{1} << (i & 63U));
+          ++null_count;
+        }
+      } else if (find(r) != kNil) {
+        mark_vals[i] = 1;
+      } else {
+        mark_vals[i] = 0;
+        if (null_aware && build_has_null) {
+          mark_nulls[i >> 6] |= (uint64_t{1} << (i & 63U));
+          ++null_count;
+        }
+      }
+    }
+    const TileColumnView mark_col = mark_writer.Commit(take, null_count);
+    TileView marked;
+    RETURN_IF_FAIL(TileView::GatherInto(probe_chunk, *psel, out->arena, &marked,
+                                        {}, /*copy_strings=*/true));
+    const RowPosition* pos = marked.Positions();
+    std::vector<TileColumnView> cols(marked.Columns().begin(),
+                                     marked.Columns().end());
+    cols.push_back(mark_col);
+    marked.SetColumns(take, std::move(cols));
+    if (pos != nullptr) marked.SetPositions(pos);
+    RETURN_IF_FAIL(out->AppendTile(std::move(marked)));
+    *rcur += take;
+    stats.actual_probe_rows += take;
+    stats.join_matches += take;
+    return true;
+  }
 
   while (*rcur < n && psel->size() < cap) {
     const size_t r = *rcur;
@@ -3321,11 +3502,14 @@ bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept {
   }
   const bool build_only_outer =
       KeepBuildUnmatched(spec) && !KeepProbeUnmatched(spec);
-  // An ordinary anti join can use the same integer membership test. NULL
-  // aware anti joins must also preserve a NULL on the build side.
+  // Residual-free right-built anti, null-aware anti, and mark joins share the
+  // columnar integer membership path; build_has_null_key is tracked on ingest
+  // (for spill safety) and during BuildInt64Parallel.
   return spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi ||
-         (!spec.build_left && spec.kind == JoinKind::kAnti &&
-          !spec.residual_predicate) ||
+         (!spec.build_left && !spec.residual_predicate &&
+          (spec.kind == JoinKind::kAnti ||
+           spec.kind == JoinKind::kNullAwareAnti ||
+           spec.kind == JoinKind::kMark)) ||
          build_only_outer;
 }
 
@@ -4074,6 +4258,8 @@ void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
   direct_min_ = 0;
   direct_span_minus_1_ = 0;
   first_valid_row_ = 0;
+  singleton_key_ = 0;
+  singleton_entry_ = kNil;
   FreeContainer(direct_heads_);
   FreeContainer(direct_bits_);
   // A new build can carry a smaller grant than the previous one.
@@ -4129,6 +4315,10 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
                         entries_.data(), entry, row_index, hash, int_key);
     if (result == LowProbe::InsertResult::kNew) {
       ++occupied_slots_;
+      if (occupied_slots_ == 1) {
+        singleton_key_ = int_key;
+        singleton_entry_ = entry;
+      }
     } else {
       unique_keys_ = false;
     }
@@ -4150,7 +4340,7 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
 
 Status PipelineJoinHashIndex::BuildInt64Parallel(
     const std::vector<Row>& rows, slot_t key_col, size_t dop,
-    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx, bool allow_bitset,
+    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx, bool existence_only,
     bool* has_null_out, size_t* distinct_out, bool reverse_insert) {
   return BuildIntegers(
       rows.size(), dop, rf_builder, ctx,
@@ -4160,11 +4350,11 @@ Status PipelineJoinHashIndex::BuildInt64Parallel(
           return std::nullopt;
         return row[key_col].value.int_value;
       },
-      allow_bitset, has_null_out, distinct_out, reverse_insert);
+      existence_only, has_null_out, distinct_out, reverse_insert);
 }
 Status PipelineJoinHashIndex::BuildInt64Parallel(
     const TileView& tile, slot_t key_col, size_t dop,
-    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx, bool allow_bitset,
+    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx, bool existence_only,
     bool* has_null_out, size_t* distinct_out, bool reverse_insert) {
   if (tile.Empty()) {
     Init(KeyMode::kInt64, 0);
@@ -4190,13 +4380,13 @@ Status PipelineJoinHashIndex::BuildInt64Parallel(
         return flat_ints != nullptr ? flat_ints[pr]
                                     : tile_detail::ReadIntPhysical(col, pr);
       },
-      allow_bitset, has_null_out, distinct_out, reverse_insert);
+      existence_only, has_null_out, distinct_out, reverse_insert);
 }
 
 template <class KeyAt>
 Status PipelineJoinHashIndex::BuildIntegers(
     size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
-    PipelineContext* ctx, KeyAt key_at, bool allow_bitset, bool* has_null_out,
+    PipelineContext* ctx, KeyAt key_at, bool existence_only, bool* has_null_out,
     size_t* distinct_out, bool reverse_insert) {
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (distinct_out != nullptr) *distinct_out = 0;
@@ -4239,15 +4429,18 @@ Status PipelineJoinHashIndex::BuildIntegers(
     const uint64_t span_minus_1 =
         static_cast<uint64_t>(max_k) - static_cast<uint64_t>(min_k);
     const bool can_bitset =
-        allow_bitset && span_minus_1 < kMaxDirectBitsetSpan &&
+        existence_only && span_minus_1 < kMaxDirectBitsetSpan &&
         non_null_count <= UINT64_MAX / 16 &&
         (span_minus_1 + 1) <= std::max<uint64_t>(non_null_count * 16, 1024);
+    const size_t ht_slots = JoinSlotCount(n);
+    const size_t ht_slot_bytes =
+        ht_slots == SIZE_MAX ? SIZE_MAX
+                             : ht_slots * (sizeof(size_t) + sizeof(int64_t));
     const bool can_array =
         !can_bitset && span_minus_1 < kMaxDirectArraySpan &&
         non_null_count <= UINT64_MAX / 4 &&
         (span_minus_1 + 1) <= std::max<uint64_t>(non_null_count * 4, 256) &&
-        (span_minus_1 + 1) * sizeof(uint32_t) <=
-            EstimateFixedBytes(n, KeyMode::kInt64);
+        (span_minus_1 + 1) * sizeof(uint32_t) <= ht_slot_bytes;
     if (can_bitset || can_array) {
       mode_ = KeyMode::kInt64;
       mask_ = 0;
@@ -4256,6 +4449,8 @@ Status PipelineJoinHashIndex::BuildIntegers(
       direct_min_ = min_k;
       direct_span_minus_1_ = span_minus_1;
       first_valid_row_ = first_row;
+      singleton_key_ = 0;
+      singleton_entry_ = kNil;
       FreeContainer(arena_);
       FreeContainer(entries_);
       FreeContainer(slots_);
@@ -4314,6 +4509,8 @@ Status PipelineJoinHashIndex::BuildIntegers(
             if (!unique_keys_) {
               entries_[r] = Entry{.row = r, .next = kNil};
             }
+          } else if (existence_only) {
+            continue;
           } else {
             if (unique_keys_) {
               unique_keys_ = false;
@@ -4337,6 +4534,10 @@ Status PipelineJoinHashIndex::BuildIntegers(
             }
           }
         }
+      }
+      if (occupied_slots_ == 1 && unique_keys_) {
+        singleton_key_ = min_k;
+        singleton_entry_ = static_cast<size_t>(first_row);
       }
       if (saw_null && has_null_out != nullptr) *has_null_out = true;
       if (distinct_out != nullptr) *distinct_out = occupied_slots_;
@@ -4369,7 +4570,11 @@ Status PipelineJoinHashIndex::BuildIntegers(
         continue;
       }
       const int64_t k = *key;
-      Insert(HashInt64(k), k, {}, r);
+      const uint64_t h = HashInt64(k);
+      if (existence_only && Find(h, k, {}) != kNil) {
+        continue;
+      }
+      Insert(h, k, {}, r);
       if (rf_builder != nullptr) {
         rf_builder->Observe(k);
       }
@@ -4455,7 +4660,8 @@ Status PipelineJoinHashIndex::BuildIntegers(
     if (((hash & mask_) >> shift) != p)
       return LowProbe::InsertResult::kOverflow;
     return LinkInt64Inline(slots_.data(), mask_, slot_int_keys_.data(),
-                           entries_.data(), i, row, hash, *key, limit);
+                           entries_.data(), i, row, hash, *key, limit,
+                           existence_only);
   };
   std::atomic<size_t> next_p{0};
   RETURN_IF_FAIL(phase([&](size_t) -> Status {
@@ -4470,7 +4676,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
         if (result == LowProbe::InsertResult::kNew) {
           ++owner.occupied;
         } else if (result == LowProbe::InsertResult::kExisting) {
-          owner.duplicate = true;
+          if (!existence_only) owner.duplicate = true;
         } else if (result == LowProbe::InsertResult::kOverflow) {
           *tail = i;
           tail = &entries_[i].next;
@@ -4491,10 +4697,19 @@ Status PipelineJoinHashIndex::BuildIntegers(
         return StatusCode::kCorrupt;
       if (result == LowProbe::InsertResult::kNew) {
         ++occupied_slots_;
-      } else {
+      } else if (!existence_only) {
         unique_keys_ = false;
       }
       i = next;
+    }
+  }
+  if (occupied_slots_ == 1 && unique_keys_) {
+    for (size_t s = 0; s < cap; ++s) {
+      if (slots_[s] != kNil) {
+        singleton_key_ = slot_int_keys_[s];
+        singleton_entry_ = slots_[s];
+        break;
+      }
     }
   }
   if (base.back() != n && has_null_out != nullptr) *has_null_out = true;
@@ -4553,9 +4768,17 @@ PipelineJoinHashIndex::DirectInt64View PipelineJoinHashIndex::ViewDirectInt64()
   return {.mode = direct_mode_,
           .min_key = direct_min_,
           .span_minus_1 = direct_span_minus_1_,
-          .unique = unique_keys_,
           .heads = direct_heads_.data(),
           .bits = direct_bits_.data()};
+}
+
+std::optional<PipelineJoinHashIndex::SingletonInt64>
+PipelineJoinHashIndex::ViewSingletonInt64() const noexcept {
+  if (mode_ == KeyMode::kInt64 && occupied_slots_ == 1 && unique_keys_ &&
+      singleton_entry_ != kNil) {
+    return SingletonInt64{.key = singleton_key_, .entry = singleton_entry_};
+  }
+  return std::nullopt;
 }
 
 void PipelineJoinHashIndex::PrefetchInt64(uint64_t hash) const {
@@ -5720,6 +5943,26 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
               est_bytes = actual_bytes;
             }
             if (cloned_ok) {
+              if (!w->build_has_null_key &&
+                  (null_aware_anti || (jc.spec.kind == JoinKind::kMark &&
+                                       jc.spec.mark_null_aware))) {
+                const TileColumnView& kc = pinned.Col(bcols[0]);
+                if (IsTileColAllNull(kc)) {
+                  w->build_has_null_key = pinned.Size() > 0;
+                } else if (!pinned.HasSelection()) {
+                  w->build_has_null_key = kc.HasNulls();
+                } else {
+                  const bool col_nulls = kc.HasNulls();
+                  for (uint32_t r = 0; r < pinned.Size(); ++r) {
+                    const uint32_t pr = pinned.MapRow(r);
+                    if (pr == kNullRowIndex ||
+                        (col_nulls && kc.IsNullPhysical(pr))) {
+                      w->build_has_null_key = true;
+                      break;
+                    }
+                  }
+                }
+              }
               RETURN_IF_FAIL(RunAllocSafe(
                   [&]() { w->build_tiles.push_back(std::move(pinned)); },
                   "hash build tile list alloc failed"));
@@ -6613,19 +6856,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     const bool small_rf = spec.kind == JoinKind::kInner && !jc.any_null_safe &&
                           bn <= kSmallBuildThreshold && bcols.size() == 1;
     size_t small_distinct = 0;
-    const bool allow_bitset =
-        !jc.any_null_safe && !spec.build_left && !spec.residual_predicate &&
-        !KeepBuildUnmatched(spec) && bcols.size() == 1 &&
-        ProbeCols(spec).size() == 1 &&
-        (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti ||
-         spec.kind == JoinKind::kNullAwareAnti);
+    const bool existence_only = !jc.any_null_safe && bcols.size() == 1 &&
+                                ProbeCols(spec).size() == 1 &&
+                                IsExistenceDedupEligible(spec);
     const size_t parallel_dop = (ctx != nullptr && ctx->permitted_dop > 1)
                                     ? ParallelWorkerCount(ctx->permitted_dop)
                                     : 1;
     const bool parallel_build = !small_rf && bn >= 65536 && parallel_dop > 1;
     RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
         btile, bcols[0], parallel_build ? parallel_dop : 1,
-        collect_rf ? &rf_builder : nullptr, ctx, allow_bitset,
+        collect_rf ? &rf_builder : nullptr, ctx, existence_only,
         &jc.build_has_null_key, small_rf ? &small_distinct : nullptr,
         /*reverse_insert=*/!parallel_build));
     jc.finalized = true;
@@ -6657,16 +6897,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   const size_t parallel_dop = (ctx != nullptr && ctx->permitted_dop > 1)
                                   ? ParallelWorkerCount(ctx->permitted_dop)
                                   : 1;
+  const bool dedup_existence = IsExistenceDedupEligible(spec);
   if (jc.key_mode == KeyMode::kInt64 && !small_rf && !jc.any_null_safe &&
       bcols.size() == 1 && jc.build_rows.size() >= 65536 && parallel_dop > 1) {
-    const bool allow_bitset =
-        !spec.build_left && !spec.residual_predicate &&
-        !KeepBuildUnmatched(spec) && ProbeCols(spec).size() == 1 &&
-        (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti ||
-         spec.kind == JoinKind::kNullAwareAnti);
+    const bool existence_only = dedup_existence && ProbeCols(spec).size() == 1;
     RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
         jc.build_rows, bcols[0], parallel_dop,
-        collect_rf ? &rf_builder : nullptr, ctx, allow_bitset,
+        collect_rf ? &rf_builder : nullptr, ctx, existence_only,
         &jc.build_has_null_key));
   } else {
     if (collect_rf) {
@@ -6677,6 +6914,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         [&](size_t idx, const Row& row, const ExtractedJoinKey& k,
             std::string_view bk) {
           if (k.valid) {
+            if (dedup_existence &&
+                jc.hash_index.Find(k.hash, k.int_key, bk) != kNil) {
+              return;
+            }
             if (small_rf && jc.hash_index.Find(k.hash, k.int_key, bk) == kNil) {
               ++small_distinct;
             }
@@ -8594,7 +8835,10 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   }
   probe_eof_ = false;
   AdoptConsumerGuard(ctx, jc.resident_guard, consumer_guard_);
-  if (IsEmptyInnerBuild(jc)) {
+  if (IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) {
+    if (jc.spilled) {
+      DropBuckets(&ctx->spill_store, jc.build_buckets);
+    }
     jc.probe_opened = false;
     probe_eof_ = true;
     jc.ReleaseResidentMemory();
@@ -8636,10 +8880,6 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   if (jc.spilled) {
     RETURN_IF_FAIL(jc.hybrid_p0_resident ? OpenHybridGraceProbe(ctx)
                                          : PrepareGracePartitions(ctx));
-  } else if (IsNullAntiEmpty(jc)) {
-    probe_eof_ = true;
-    jc.ReleaseResidentMemory();
-    consumer_guard_.reset();
   }
   opened_ = true;
   return Status::kSuccess;
@@ -8751,11 +8991,8 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
   if (parallel_drain_unmatched_) {
     jc.build_matched.assign(jc.BuildRowCount(), 0);
   }
-  const bool empty_inner = IsEmptyInnerBuild(jc);
-  if (empty_inner || IsNullAntiEmpty(jc)) {
-    if (empty_inner) {
-      jc.probe_opened = false;
-    }
+  if (IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc)) {
+    jc.probe_opened = false;
     for (auto& pw : parallel_workers_) {
       pw->probe_eof = true;
     }
@@ -9041,6 +9278,17 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
         ResetWireTile(ctx, pw.active_probe_arena, pw.active_probe_tile,
                       /*release=*/true);
         break;
+      }
+      ASSIGN_OR_RETURN(
+          bool, emitted_empty,
+          TryEmitEmptyBuildProbeBatch(
+              jc, pw.active_probe_tile, row_cap, &pw.active_probe_row,
+              &pw.probe_match_indices, &out_b, pw.stats, id_emitter));
+      if (emitted_empty) {
+        if (out_b.Size() >= row_cap) {
+          break;
+        }
+        continue;
       }
       ASSIGN_OR_RETURN(
           bool, probed_i64,
@@ -9384,6 +9632,17 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
         break;
       }
       capture_snap();
+      ASSIGN_OR_RETURN(
+          bool, emitted_empty,
+          TryEmitEmptyBuildProbeBatch(jc, active_probe_tile_, row_cap,
+                                      &active_probe_row_, &probe_match_indices_,
+                                      &out_b, jc.probe_stats, id_emitter));
+      if (emitted_empty) {
+        if (out_b.Size() >= row_cap) {
+          break;
+        }
+        continue;
+      }
       ASSIGN_OR_RETURN(
           bool, probed_i64,
           TryProbeInt64Batch(

@@ -7086,10 +7086,10 @@ TEST(PipelineP3aTest, DirectArrayAndBitsetJoinModesPreserveSemantics) {
                                   Index::DirectMode::kBitset, true, true);
   const auto naa_null_build =
       run_join(JoinKind::kNullAwareAnti, uniq_build, probe_rows,
-               Index::DirectMode::kNone, true, true);
+               Index::DirectMode::kBitset, true, true);
   const auto naa_no_null =
       run_join(JoinKind::kNullAwareAnti, dup_build, probe_rows,
-               Index::DirectMode::kNone, false, false);
+               Index::DirectMode::kBitset, true, false);
   std::vector<Row> extreme_build;
   for (int64_t i = 0; i < 64; ++i) {
     extreme_build.push_back(Row({Value(i), Value(i)}));
@@ -7170,6 +7170,265 @@ TEST(PipelineP3aTest, SelectStageRowsUsesTierC0AndPropagatesRowErrors) {
   EXPECT_TRUE(rows.empty());
   EXPECT_FALSE(err.HasValue());
   EXPECT_NE(err.GetStatus().GetCode(), StatusCode::kSuccess);
+}
+
+TEST(PipelineP3aTest, R13R14R15EmptySingletonDedupAndMarkMask) {
+  using Index = PipelineJoinHashIndex;
+  const Schema i_sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema s_sc(
+      "s", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  struct RunResult {
+    std::vector<Row> rows;
+    bool probe_opened{false};
+    bool unique_keys{false};
+    bool has_null_key{false};
+    bool has_singleton{false};
+    bool spilled{false};
+    Index::DirectMode direct_mode{Index::DirectMode::kNone};
+    uint64_t row_conversions{0};
+    size_t jit_probe_batches{0};
+  };
+  auto run = [&](const Schema& sc, JoinKind kind, bool build_left,
+                 bool mark_null_aware, const std::vector<Row>& build_rows,
+                 const std::vector<Row>& probe_rows, size_t max_rows = 16,
+                 bool force_spill = false, bool parallel_probe = false) {
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.build_left = build_left;
+    spec.mark_null_aware = mark_null_aware;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto grant_or =
+        QueryMemoryCoordinator::Global().AcquireGrant(512U << 10, 512U << 10);
+    EXPECT_SUCCESS(grant_or.GetStatus());
+    PipelineContext ctx(nullptr, std::move(grant_or.Value()), 2);
+    OocHashBuildSink sink(jc, "R13Build");
+    EXPECT_SUCCESS(sink.Init(&ctx, 1));
+    if (!build_rows.empty()) {
+      DataChunk bc(sc, build_rows.size());
+      for (const Row& r : build_rows) bc.Append(r);
+      EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, bc));
+    }
+    EXPECT_SUCCESS(sink.Combine(&ctx));
+    if (force_spill) {
+      EXPECT_SUCCESS(sink.OnSpillRequested(&ctx));
+    }
+    auto fin = sink.Finalize(&ctx);
+    EXPECT_SUCCESS(fin.GetStatus());
+
+    RunResult res;
+    res.spilled = jc->spilled;
+    res.unique_keys = jc->HasUniqueBuildKeys();
+    res.has_null_key = jc->build_has_null_key;
+    res.has_singleton = jc->hash_index.ViewSingletonInt64().has_value();
+    res.direct_mode = jc->hash_index.ViewDirectInt64().mode;
+
+    DataChunk pc(sc, probe_rows.size());
+    for (const Row& r : probe_rows) pc.Append(r);
+    OocAdaptiveHashProbeSource probe(jc, MakeTestTileSource({pc}), {},
+                                     "R13Probe");
+    OocQueryMetrics metrics;
+    TileArena wire = MakePipelineWireArena();
+    std::vector<DataChunk> captured;
+    if (parallel_probe && probe.SupportsParallelPull()) {
+      {
+        OocQueryScope scope(&metrics);
+        EXPECT_SUCCESS(probe.OpenParallel(&ctx, 2));
+      }
+      for (size_t w = 0; w < 2; ++w) {
+        for (;;) {
+          wire.Reset();
+          TileView tile;
+          StatusOr<bool> more(false);
+          {
+            OocQueryScope scope(&metrics);
+            more = probe.NextTileParallel(&ctx, w, wire, &tile, max_rows);
+          }
+          EXPECT_SUCCESS(more.GetStatus());
+          if (!more.HasValue() || !more.Value()) break;
+          DataChunk dc;
+          EXPECT_SUCCESS(MaterializeTileToDataChunk(tile, &dc));
+          captured.push_back(std::move(dc));
+        }
+      }
+    } else {
+      {
+        OocQueryScope scope(&metrics);
+        EXPECT_SUCCESS(probe.Open(&ctx));
+      }
+      for (;;) {
+        wire.Reset();
+        TileView tile;
+        StatusOr<bool> more(false);
+        {
+          OocQueryScope scope(&metrics);
+          more = probe.NextTile(&ctx, wire, &tile, max_rows);
+        }
+        EXPECT_SUCCESS(more.GetStatus());
+        if (!more.HasValue() || !more.Value()) break;
+        DataChunk dc;
+        EXPECT_SUCCESS(MaterializeTileToDataChunk(tile, &dc));
+        captured.push_back(std::move(dc));
+      }
+    }
+    for (const DataChunk& dc : captured) {
+      for (size_t r = 0; r < dc.Size(); ++r) res.rows.push_back(dc.RowAt(r));
+    }
+    res.probe_opened = jc->probe_opened;
+    res.row_conversions = metrics.row_conversions.load();
+    res.jit_probe_batches = jc->probe_stats.jit_probe_batches;
+    return res;
+  };
+
+  const std::vector<Row> probe_i{
+      Row({Value(int64_t{42}), Value(int64_t{1})}),
+      Row({Value(int64_t{99}), Value(int64_t{2})}),
+      Row({Value(), Value(int64_t{3})}),
+      Row({Value(int64_t{7}), Value(int64_t{4})}),
+  };
+
+  for (const auto& [kind, bl] :
+       std::vector<std::pair<JoinKind, bool>>{{JoinKind::kInner, false},
+                                              {JoinKind::kSemi, false},
+                                              {JoinKind::kSemi, true},
+                                              {JoinKind::kAnti, true},
+                                              {JoinKind::kLeftOuter, true},
+                                              {JoinKind::kRightOuter, false}}) {
+    const auto r = run(i_sc, kind, bl, false, {}, probe_i);
+    EXPECT_TRUE(r.rows.empty());
+    EXPECT_FALSE(r.probe_opened);
+  }
+
+  for (bool spill : {false, true}) {
+    const auto naa_null = run(i_sc, JoinKind::kNullAwareAnti, false, false,
+                              {Row({Value(int64_t{42}), Value(int64_t{10})}),
+                               Row({Value(), Value(int64_t{20})})},
+                              probe_i, 16, spill, /*parallel_probe=*/spill);
+    EXPECT_EQ(naa_null.spilled, spill);
+    EXPECT_TRUE(naa_null.has_null_key);
+    EXPECT_TRUE(naa_null.rows.empty());
+    EXPECT_FALSE(naa_null.probe_opened);
+  }
+
+  const auto empty_anti =
+      run(i_sc, JoinKind::kAnti, false, false, {}, probe_i, 3);
+  const auto empty_naa =
+      run(i_sc, JoinKind::kNullAwareAnti, false, false, {}, probe_i, 3);
+  const auto empty_mark3 =
+      run(i_sc, JoinKind::kMark, false, true, {}, probe_i, 3);
+  const auto empty_left =
+      run(i_sc, JoinKind::kLeftOuter, false, false, {}, probe_i, 3);
+  const auto empty_right_bl =
+      run(i_sc, JoinKind::kRightOuter, true, false, {}, probe_i, 3);
+  EXPECT_EQ(empty_anti.rows.size(), 4U);
+  EXPECT_EQ(empty_naa.rows.size(), 4U);
+  ASSERT_EQ(empty_mark3.rows.size(), 4U);
+  for (const Row& r : empty_mark3.rows) {
+    ASSERT_EQ(r.Count(), 3U);
+    EXPECT_FALSE(r[2].IsNull());
+    EXPECT_EQ(r[2].AsInt64(), 0);
+  }
+  ASSERT_EQ(empty_left.rows.size(), 4U);
+  EXPECT_TRUE(empty_left.rows[0][2].IsNull());
+  EXPECT_TRUE(empty_left.rows[0][3].IsNull());
+  ASSERT_EQ(empty_right_bl.rows.size(), 4U);
+  EXPECT_TRUE(empty_right_bl.rows[0][0].IsNull());
+  EXPECT_EQ(empty_right_bl.rows[0][2].AsInt64(), 42);
+  EXPECT_EQ(empty_anti.row_conversions, 0U);
+  EXPECT_EQ(empty_mark3.row_conversions, 0U);
+  EXPECT_EQ(empty_left.row_conversions, 0U);
+
+  const std::vector<Row> single_build{
+      Row({Value(int64_t{42}), Value(int64_t{100})}),
+      Row({Value(), Value(int64_t{200})}),
+  };
+  const auto single_inner =
+      run(i_sc, JoinKind::kInner, false, false, single_build, probe_i);
+  const auto single_semi =
+      run(i_sc, JoinKind::kSemi, false, false, single_build, probe_i);
+  const auto single_anti =
+      run(i_sc, JoinKind::kAnti, false, false, single_build, probe_i);
+  EXPECT_TRUE(single_inner.has_singleton);
+  EXPECT_EQ(single_inner.jit_probe_batches, 0U);
+  ASSERT_EQ(single_inner.rows.size(), 1U);
+  EXPECT_EQ(single_inner.rows[0][3].AsInt64(), 100);
+  EXPECT_EQ(single_semi.rows.size(), 1U);
+  EXPECT_EQ(single_anti.rows.size(), 3U);
+
+  std::vector<Row> sparse_dup_build;
+  for (int64_t i = 0; i < 80; ++i) {
+    const int64_t k = (i % 4) * (int64_t{1} << 30);
+    sparse_dup_build.push_back(Row({Value(k), Value(i)}));
+  }
+  const auto sparse_semi =
+      run(i_sc, JoinKind::kSemi, false, false, sparse_dup_build,
+          {Row({Value(int64_t{0}), Value(int64_t{1})}),
+           Row({Value(int64_t{1} << 30), Value(int64_t{2})}),
+           Row({Value(int64_t{5}), Value(int64_t{3})})});
+  EXPECT_EQ(sparse_semi.direct_mode, Index::DirectMode::kNone);
+  EXPECT_TRUE(sparse_semi.unique_keys);
+  EXPECT_EQ(sparse_semi.rows.size(), 2U);
+
+  std::vector<Row> str_dup_build;
+  for (int64_t i = 0; i < 32; ++i) {
+    str_dup_build.push_back(
+        Row({Value(i % 2 == 0 ? "alpha" : "beta"), Value(i)}));
+  }
+  const auto str_semi = run(s_sc, JoinKind::kSemi, false, false, str_dup_build,
+                            {Row({Value("alpha"), Value(int64_t{1})}),
+                             Row({Value("gamma"), Value(int64_t{2})}),
+                             Row({Value(), Value(int64_t{3})})});
+  EXPECT_TRUE(str_semi.unique_keys);
+  ASSERT_EQ(str_semi.rows.size(), 1U);
+  EXPECT_EQ(str_semi.rows[0][0].AsStringView(), "alpha");
+
+  std::vector<Row> dense_mark_build;
+  for (int64_t i = 0; i < 100; ++i) {
+    dense_mark_build.push_back(Row({Value(i == 50 ? 42 : 1000 + i), Value(i)}));
+  }
+  dense_mark_build.push_back(Row({Value(int64_t{42}), Value(int64_t{999})}));
+  auto dense_mark_with_null = dense_mark_build;
+  dense_mark_with_null.push_back(Row({Value(), Value(int64_t{1000})}));
+  const auto m2 = run(i_sc, JoinKind::kMark, false, false, dense_mark_with_null,
+                      probe_i, 2);
+  const auto m3_no_null =
+      run(i_sc, JoinKind::kMark, false, true, dense_mark_build, probe_i, 2);
+  const auto m3_null =
+      run(i_sc, JoinKind::kMark, false, true, dense_mark_with_null, probe_i, 2);
+  const auto m3_null_spill =
+      run(i_sc, JoinKind::kMark, false, true, dense_mark_with_null, probe_i, 2,
+          /*force_spill=*/true);
+  const auto m3_all_null = run(i_sc, JoinKind::kMark, false, true,
+                               {Row({Value(), Value(int64_t{1})})}, probe_i, 2);
+  EXPECT_EQ(m3_null.direct_mode, Index::DirectMode::kBitset);
+  EXPECT_TRUE(m3_null.unique_keys);
+  EXPECT_TRUE(m3_null.has_null_key);
+  EXPECT_EQ(m3_null.row_conversions, 0U);
+  EXPECT_EQ(m3_no_null.row_conversions, 0U);
+  EXPECT_EQ(m2.row_conversions, 0U);
+  auto marks_by_v = [](const std::vector<Row>& rows) {
+    std::map<int64_t, std::optional<int64_t>> out;
+    for (const Row& r : rows) {
+      out[r[1].AsInt64()] =
+          r[2].IsNull() ? std::nullopt : std::optional<int64_t>(r[2].AsInt64());
+    }
+    return out;
+  };
+  using MarkMap = std::map<int64_t, std::optional<int64_t>>;
+  EXPECT_EQ(marks_by_v(m2.rows), (MarkMap{{1, 1}, {2, 0}, {3, 0}, {4, 0}}));
+  EXPECT_EQ(marks_by_v(m3_no_null.rows),
+            (MarkMap{{1, 1}, {2, 0}, {3, std::nullopt}, {4, 0}}));
+  const MarkMap expect_null{
+      {1, 1}, {2, std::nullopt}, {3, std::nullopt}, {4, std::nullopt}};
+  EXPECT_EQ(marks_by_v(m3_null.rows), expect_null);
+  EXPECT_TRUE(m3_null_spill.spilled);
+  EXPECT_EQ(marks_by_v(m3_null_spill.rows), expect_null);
+  EXPECT_EQ(marks_by_v(m3_all_null.rows), (MarkMap{{1, std::nullopt},
+                                                   {2, std::nullopt},
+                                                   {3, std::nullopt},
+                                                   {4, std::nullopt}}));
 }
 
 }  // namespace

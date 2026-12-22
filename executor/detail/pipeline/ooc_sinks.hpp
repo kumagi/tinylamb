@@ -804,7 +804,6 @@ class PipelineJoinHashIndex {
     DirectMode mode{DirectMode::kNone};
     int64_t min_key{0};
     uint64_t span_minus_1{0};
-    bool unique{true};
     const uint32_t* heads{nullptr};
     const uint64_t* bits{nullptr};
     [[nodiscard]] bool ContainsBit(int64_t k) const noexcept {
@@ -819,20 +818,24 @@ class PipelineJoinHashIndex {
       return off <= span_minus_1 ? heads[off] : kDirectNil;
     }
   };
+  struct SingletonInt64 {
+    int64_t key{0};
+    size_t entry{kNil};
+  };
   void Init(KeyMode mode, size_t expected_entries);
   void Insert(uint64_t hash, int64_t int_key, std::string_view byte_key,
               size_t row_index);
   Status BuildInt64Parallel(const std::vector<Row>& rows, slot_t key_col,
                             size_t dop, RuntimeFilterBuilder* rf_builder,
                             PipelineContext* ctx = nullptr,
-                            bool allow_bitset = false,
+                            bool existence_only = false,
                             bool* has_null_out = nullptr,
                             size_t* distinct_out = nullptr,
                             bool reverse_insert = false);
   Status BuildInt64Parallel(const TileView& tile, slot_t key_col, size_t dop,
                             RuntimeFilterBuilder* rf_builder,
                             PipelineContext* ctx = nullptr,
-                            bool allow_bitset = false,
+                            bool existence_only = false,
                             bool* has_null_out = nullptr,
                             size_t* distinct_out = nullptr,
                             bool reverse_insert = false);
@@ -843,6 +846,8 @@ class PipelineJoinHashIndex {
   [[nodiscard]] bool HasUniqueKeys() const noexcept { return unique_keys_; }
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
   [[nodiscard]] DirectInt64View ViewDirectInt64() const noexcept;
+  [[nodiscard]] std::optional<SingletonInt64> ViewSingletonInt64()
+      const noexcept;
   void PrefetchInt64(uint64_t hash) const;
   // Until the input has been inspected, keys may require the wider slice
   // layout. Variable key bytes in the arena are additional.
@@ -856,7 +861,7 @@ class PipelineJoinHashIndex {
   using Entry = LowProbe::Entry;
   template <class KeyAt>
   Status BuildIntegers(size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
-                       PipelineContext* ctx, KeyAt key_at, bool allow_bitset,
+                       PipelineContext* ctx, KeyAt key_at, bool existence_only,
                        bool* has_null_out, size_t* distinct_out,
                        bool reverse_insert);
   [[nodiscard]] bool SlotKeyEquals(size_t slot, int64_t int_key,
@@ -868,6 +873,8 @@ class PipelineJoinHashIndex {
   int64_t direct_min_{0};
   uint64_t direct_span_minus_1_{0};
   uint32_t first_valid_row_{0};
+  int64_t singleton_key_{0};
+  size_t singleton_entry_{kNil};
   std::vector<uint32_t> direct_heads_;
   std::vector<uint64_t> direct_bits_;
   std::vector<size_t> slots_;
