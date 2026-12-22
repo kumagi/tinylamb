@@ -12,8 +12,10 @@
 
 #include "common/string_util.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/parameter_slot.hpp"
 #include "plan/output_statistics.hpp"
 
@@ -315,6 +317,32 @@ Schema AggregationPlan::GenerateSchema() const {
       t = ExprValueType(a.expression, in, ValueType::kInt64);
     } else if (a.expression) {
       const auto& e = a.expression->AsAggregateExpression();
+      if (e.GetPartialMode() == PartialAggMode::kPartial) {
+        cols.emplace_back(a.name, ValueType::kBytes);
+        continue;
+      }
+      if (e.GetPartialMode() == PartialAggMode::kFinal) {
+        const std::string& elem = e.ArrayElementSqlType();
+        if (e.GetType() == AggregationType::kSum) {
+          if (elem == "FLOAT64" || elem == "DOUBLE") {
+            cols.emplace_back(a.name, ValueType::kDouble);
+          } else if (elem == "NUMERIC") {
+            cols.emplace_back(a.name, ValueType::kNumeric);
+          } else {
+            Column col(a.name, ValueType::kInt64);
+            if (elem == "UINT64") {
+              col.SetUnsigned(true);
+            }
+            cols.push_back(std::move(col));
+          }
+          continue;
+        }
+        if (e.GetType() == AggregationType::kAvg) {
+          cols.emplace_back(a.name, elem == "NUMERIC" ? ValueType::kNumeric
+                                                      : ValueType::kDouble);
+          continue;
+        }
+      }
       if (e.GetType() == AggregationType::kAnyValue && e.Child() &&
           e.Child()->Type() == TypeTag::kColumnValue) {
         const int src_off =
@@ -338,6 +366,29 @@ Schema AggregationPlan::GenerateSchema() const {
         t = *k;
       } else if (e.Child()) {
         t = ExprValueType(e.Child(), in, ValueType::kInt64);
+        if (e.GetType() == AggregationType::kSum && t == ValueType::kInt64) {
+          bool is_unsigned = (e.ArrayElementSqlType() == "UINT64");
+          if (!is_unsigned && e.Child()->Type() == TypeTag::kColumnValue) {
+            const int src_off =
+                in.Offset(e.Child()->AsColumnValue().GetColumnName());
+            is_unsigned =
+                src_off >= 0 && std::cmp_less(src_off, in.ColumnCount()) &&
+                in.GetColumn(static_cast<size_t>(src_off)).IsUnsigned();
+          } else if (!is_unsigned && e.Child()->Type() == TypeTag::kCastExp) {
+            is_unsigned =
+                AsciiToUpper(e.Child()->AsCastExpression().TargetTypeName()) ==
+                "UINT64";
+          } else if (!is_unsigned &&
+                     e.Child()->Type() == TypeTag::kConstantValue) {
+            is_unsigned = e.Child()->AsConstantValue().GetValue().IsUnsigned();
+          }
+          if (is_unsigned) {
+            Column col(a.name, t);
+            col.SetUnsigned(true);
+            cols.push_back(std::move(col));
+            continue;
+          }
+        }
       }
     }
     cols.emplace_back(a.name, t);

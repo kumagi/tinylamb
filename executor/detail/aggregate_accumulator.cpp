@@ -277,7 +277,8 @@ bool InsertInlineOrSet(std::unique_ptr<Set>& set, std::array<T, kCap>& arr,
 Status AddCheckedSum(Acc& a, bool rhs_uns, Int128 rhs) {
   const Int128 next = a.int_total + rhs;
   if (a.sum_is_uint64 || rhs_uns) {
-    if (next < 0 || next > Int128{UINT64_MAX})
+    if (a.PartialMode() != PartialAggMode::kPartial &&
+        (next < 0 || next > Int128{UINT64_MAX}))
       return OverflowErr("uint64 overflow in SUM");
     a.sum_is_uint64 = true;
   }
@@ -821,13 +822,17 @@ Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
       agg->Distinct() && (agg->NeedsGroupContext() || !IsIdempotentDistinct(t));
   shape.resolved_element_type = agg->ArrayElementSqlType();
   if (shape.resolved_element_type.empty() && agg->Child() != nullptr &&
-      OneOf(t, kApproxQuantiles, kArrayAgg)) {
+      OneOf(t, kApproxQuantiles, kArrayAgg, kSum)) {
     static const Schema kEmpty;
     const auto& schema = input_schema != nullptr ? *input_schema : kEmpty;
     const Column col = ProjectionExpressionColumn("", agg->Child(), schema);
     if (t == kArrayAgg) {
       shape.resolved_element_type =
           ArrayAggElementSqlType(agg->Child(), col, {});
+    } else if (t == kSum) {
+      if (col.Type() == kInt64 && col.IsUnsigned()) {
+        shape.resolved_element_type = "UINT64";
+      }
     } else {
       shape.resolved_element_type =
           OneOf(col.Type(), kTimestamp, kDatetime, kTime, kInterval)
@@ -959,6 +964,18 @@ Status Acc::TryApplyCore(const Value& value, const VV& trailing_values,
   }
   if (value.IsNull() && !OneOf(t, kPercentileCont, kPercentileDisc) &&
       (t != kApproxQuantiles || !expression->RespectNulls())) {
+    return Ok();
+  }
+  if (PartialMode() == PartialAggMode::kFinal) {
+    if (value.type != kBytes) {
+      return InvalidArg("partial aggregate state must be BYTES");
+    }
+    SV src = value.value.varchar_value;
+    RETURN_IF_FAIL(MergeSerializedPartialState(&src));
+    if (!src.empty()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "trailing bytes in partial aggregate state");
+    }
     return Ok();
   }
   if (distinct_mode_ &&
@@ -1620,6 +1637,54 @@ Status Acc::Merge(const Acc& other) {
                                              other.saw_nan_, other.extreme);
 }
 
+Status Acc::MergeScaled(const Acc& other, uint64_t weight) {
+  if (weight == 0) {
+    return Ok();
+  }
+  if (weight == 1) {
+    return Merge(other);
+  }
+  if (distinct_mode_ || other.distinct_mode_ || !CanMerge() ||
+      !other.CanMerge()) {
+    return InvalidArg("aggregate does not support scaled merge");
+  }
+  const AT t = expression->GetType();
+  if (other.count < 0 ||
+      (other.count > 0 && weight > static_cast<uint64_t>(INT64_MAX - count) /
+                                       static_cast<uint64_t>(other.count))) {
+    return OverflowErr("aggregate count overflow");
+  }
+  const int64_t add_count =
+      static_cast<int64_t>(static_cast<uint64_t>(other.count) * weight);
+  if (t == kCount) {
+    count += add_count;
+    return Ok();
+  }
+  if (t == kAnyValue || OneOf(t, kMin, kMax)) {
+    return Merge(other);
+  }
+  if (OneOf(t, kSum, kAvg)) {
+    const bool is_avg = (t == kAvg);
+    if (total_is_numeric || other.total_is_numeric) {
+      for (uint64_t i = 0; i < weight; ++i) {
+        RETURN_IF_FAIL(MergeSumAvg(*this, other, is_avg));
+      }
+      return Ok();
+    }
+    const Int128 scaled_int = other.int_total * static_cast<Int128>(weight);
+    RETURN_IF_FAIL(AddCheckedSum(*this, other.sum_is_uint64, scaled_int));
+    if (other.total && !Floating().TryAddScaled(*other.total, weight)) {
+      return Status::kMemoryLimitExceeded;
+    }
+    total_is_double = total_is_double || other.total_is_double;
+    sum_saw_infinite_input_ =
+        sum_saw_infinite_input_ || (!is_avg && other.sum_saw_infinite_input_);
+    count += add_count;
+    return Ok();
+  }
+  return InvalidArg("aggregate does not support scaled merge");
+}
+
 bool Acc::CanSerializePartial() const noexcept {
   if ((cold_ && cold_->buffer_) || expression == nullptr ||
       expression->NeedsGroupContext()) {
@@ -1729,11 +1794,15 @@ Status Acc::MergeSerializedPartialState(SV* src, const Shape& shape) {
       return Status::kCorrupt;
     tmp.sum_is_uint64 = (flags & 1U) != 0U;
     // Bound untrusted partials before the next 128-bit addition.
+    // Partial/final two-stage UINT64 SUM defers the UINT64_MAX check to kFinal,
+    // and UINT64_MAX * INT64_MAX < INT128_MAX so signed Int128 never overflows.
+    const Int128 max_u = PartialMode() != PartialAggMode::kNone
+                             ? Int128{UINT64_MAX} * tmp.count
+                             : Int128{UINT64_MAX};
     if (tmp.count < 0 ||
-        (tmp.sum_is_uint64
-             ? tmp.int_total < 0 || tmp.int_total > Int128{UINT64_MAX}
-             : tmp.int_total < Int128{INT64_MIN} * tmp.count ||
-                   tmp.int_total > Int128{INT64_MAX} * tmp.count))
+        (tmp.sum_is_uint64 ? tmp.int_total < 0 || tmp.int_total > max_u
+                           : tmp.int_total < Int128{INT64_MIN} * tmp.count ||
+                                 tmp.int_total > Int128{INT64_MAX} * tmp.count))
       return Status::kCorrupt;
     tmp.total_is_double = (flags & 2U) != 0U;
     tmp.sum_saw_infinite_input_ = (flags & 4U) != 0U;
@@ -1791,8 +1860,8 @@ Status Acc::Add(const Value& value) {
     return Ok();
   }
   if (OneOf(core_type_, kSum, kAvg) && !distinct_mode_ && !sum_is_uint64 &&
-      !total_is_numeric && value.type == kInt64 && !value.IsNull() &&
-      !value.IsUnsigned()) {
+      !total_is_numeric && PartialMode() != PartialAggMode::kFinal &&
+      value.type == kInt64 && !value.IsNull() && !value.IsUnsigned()) {
     return AddSignedSum(value.value.int_value);
   }
   return TryApplyCore(value);
@@ -1823,8 +1892,11 @@ StatusOr<Value> Acc::TryFinishTotal(AT t) const {
     return Value::Numeric(numeric_total);
   }
   if (!total_is_double && (sum_is_uint64 || !total)) {
-    if (sum_is_uint64)
+    if (sum_is_uint64) {
+      if (int_total < 0 || int_total > Int128{UINT64_MAX})
+        return OverflowErr("uint64 overflow in SUM");
       return Value(static_cast<int64_t>(int_total)).WithUnsigned();
+    }
     return FinalizeInt64Sum(int_total);
   }
   const double res = SumAsDouble(*this);
@@ -1878,6 +1950,14 @@ StatusOr<Value> Acc::TryFinish() {
   }
 
   const AT t = expression->GetType();
+  if (PartialMode() == PartialAggMode::kPartial) {
+    if (count == 0) {
+      return Value();
+    }
+    std::string bytes;
+    RETURN_IF_FAIL(SerializePartialState(&bytes));
+    return Value::Bytes(std::move(bytes));
+  }
   if (OneOf(t, kAvg, kSum)) return TryFinishTotal(t);
   return OneOf(t, kCount, kCountIf, kRegrCount) ? Value(count)
          : OneOf(t, kMin, kMax) ? (saw_nan_ ? Value(kNaN) : extreme)

@@ -1282,5 +1282,137 @@ TEST(DetailDirectCoverageTest, NativeTemporalSortPrefixAndWindowEval) {
   }
 }
 
+TEST(DetailDirectCoverageTest, PartialSumAvgAndMergeScaledExactness) {
+  using relational_detail::AggregateAccumulator;
+  auto make_agg = [](AggregationType at, Expression child, PartialAggMode mode,
+                     const std::string& elem = "") {
+    auto a = std::make_shared<AggregateExpression>(at, std::move(child), false);
+    a->SetPartialMode(mode);
+    a->SetArrayElementSqlType(elem);
+    return a;
+  };
+  auto run_partial = [&](const AggregateExpression& pre_expr,
+                         std::span<const Value> vals) {
+    AggregateAccumulator acc(&pre_expr);
+    for (const Value& v : vals) {
+      EXPECT_EQ(acc.Add(v), Status::kSuccess);
+    }
+    return acc.TryFinish();
+  };
+
+  // INT64 SUM: unmatched [INT64_MAX, 1] emits kBytes without overflowing;
+  // cancelling with [-1] yields exact INT64_MAX in kFinal.
+  const auto pre_si = make_agg(AggregationType::kSum, ColumnValueExp("v"),
+                               PartialAggMode::kPartial, "INT64");
+  const auto fin_si = make_agg(AggregationType::kSum, ColumnValueExp("p"),
+                               PartialAggMode::kFinal, "INT64");
+  const std::vector<Value> ovf_rows{Value(INT64_MAX), Value(int64_t{1})};
+  const std::vector<Value> cancel_rows{Value(int64_t{-1})};
+  ASSIGN_OR_ASSERT_FAIL(Value, p_ovf, run_partial(*pre_si, ovf_rows));
+  ASSERT_EQ(p_ovf.type, ValueType::kBytes);
+  ASSIGN_OR_ASSERT_FAIL(Value, p_cancel, run_partial(*pre_si, cancel_rows));
+  AggregateAccumulator f_si(fin_si.get());
+  ASSERT_SUCCESS(f_si.Add(Value()));  // LEFT OUTER NULL skipped
+  ASSERT_SUCCESS(f_si.Add(p_ovf));
+  ASSERT_SUCCESS(f_si.Add(p_cancel));
+  ASSIGN_OR_ASSERT_FAIL(Value, si_res, f_si.TryFinish());
+  EXPECT_EQ(si_res, Value(INT64_MAX));
+
+  // Empty/unmatched LEFT OUTER group yields NULL.
+  AggregateAccumulator empty_fin(fin_si.get());
+  ASSERT_SUCCESS(empty_fin.Add(Value()));
+  ASSIGN_OR_ASSERT_FAIL(Value, empty_res, empty_fin.TryFinish());
+  EXPECT_TRUE(empty_res.IsNull());
+
+  // UINT64 SUM: pre_agg defers overflow; surviving overflow fails in kFinal;
+  // valid UINT64 SUM preserves IsUnsigned().
+  const auto pre_su = make_agg(AggregationType::kSum, ColumnValueExp("u"),
+                               PartialAggMode::kPartial, "UINT64");
+  const auto fin_su = make_agg(AggregationType::kSum, ColumnValueExp("p"),
+                               PartialAggMode::kFinal, "UINT64");
+  const Value umax = Value(static_cast<int64_t>(UINT64_MAX)).WithUnsigned();
+  const std::vector<Value> u_ovf_rows{umax, Value(int64_t{1}).WithUnsigned()};
+  ASSIGN_OR_ASSERT_FAIL(Value, pu_ovf, run_partial(*pre_su, u_ovf_rows));
+  AggregateAccumulator f_su_bad(fin_su.get());
+  EXPECT_NE(f_su_bad.Add(pu_ovf), Status::kSuccess);
+  const std::vector<Value> u_ok_rows{umax};
+  ASSIGN_OR_ASSERT_FAIL(Value, pu_ok, run_partial(*pre_su, u_ok_rows));
+  AggregateAccumulator f_su_ok(fin_su.get());
+  ASSERT_SUCCESS(f_su_ok.Add(pu_ok));
+  ASSIGN_OR_ASSERT_FAIL(Value, su_res, f_su_ok.TryFinish());
+  EXPECT_TRUE(su_res.IsUnsigned());
+  EXPECT_EQ(su_res, umax);
+
+  // DOUBLE SUM: exact cancellation across partials and DBL_MAX without Inf err.
+  const auto pre_sd = make_agg(AggregationType::kSum, ColumnValueExp("d"),
+                               PartialAggMode::kPartial, "FLOAT64");
+  const auto fin_sd = make_agg(AggregationType::kSum, ColumnValueExp("p"),
+                               PartialAggMode::kFinal, "FLOAT64");
+  const double dmax = std::numeric_limits<double>::max();
+  ASSIGN_OR_ASSERT_FAIL(
+      Value, pd1,
+      run_partial(*pre_sd, std::vector<Value>{Value(1e20), Value(1.0)}));
+  ASSIGN_OR_ASSERT_FAIL(Value, pd2,
+                        run_partial(*pre_sd, std::vector<Value>{Value(-1e20)}));
+  AggregateAccumulator f_sd(fin_sd.get());
+  ASSERT_SUCCESS(f_sd.Add(pd1));
+  ASSERT_SUCCESS(f_sd.Add(pd2));
+  ASSIGN_OR_ASSERT_FAIL(Value, sd_res, f_sd.TryFinish());
+  EXPECT_EQ(sd_res.value.double_value, 1.0);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      Value, pm1,
+      run_partial(*pre_sd, std::vector<Value>{Value(dmax), Value(dmax)}));
+  ASSIGN_OR_ASSERT_FAIL(Value, pm2,
+                        run_partial(*pre_sd, std::vector<Value>{Value(-dmax)}));
+  AggregateAccumulator f_sm(fin_sd.get());
+  ASSERT_SUCCESS(f_sm.Add(pm1));
+  ASSERT_SUCCESS(f_sm.Add(pm2));
+  ASSIGN_OR_ASSERT_FAIL(Value, sm_res, f_sm.TryFinish());
+  EXPECT_EQ(sm_res.value.double_value, dmax);
+
+  // AVG(INT64) single-division exactness across partials.
+  const auto pre_ai = make_agg(AggregationType::kAvg, ColumnValueExp("v"),
+                               PartialAggMode::kPartial, "INT64");
+  const auto fin_ai = make_agg(AggregationType::kAvg, ColumnValueExp("p"),
+                               PartialAggMode::kFinal, "INT64");
+  ASSIGN_OR_ASSERT_FAIL(
+      Value, pa1,
+      run_partial(*pre_ai,
+                  std::vector<Value>{Value(int64_t{9007199254740993LL}),
+                                     Value(int64_t{1})}));
+  ASSIGN_OR_ASSERT_FAIL(
+      Value, pa2,
+      run_partial(*pre_ai,
+                  std::vector<Value>{Value(int64_t{-9007199254740992LL})}));
+  AggregateAccumulator f_ai(fin_ai.get());
+  ASSERT_SUCCESS(f_ai.Add(pa1));
+  ASSERT_SUCCESS(f_ai.Add(pa2));
+  ASSIGN_OR_ASSERT_FAIL(Value, ai_res, f_ai.TryFinish());
+  EXPECT_DOUBLE_EQ(ai_res.value.double_value, 2.0 / 3.0);
+
+  // Reject non-BYTES and trailing bytes in kFinal.
+  AggregateAccumulator bad_type(fin_si.get());
+  EXPECT_NE(bad_type.Add(Value(int64_t{1})), Status::kSuccess);
+  std::string with_tail(p_cancel.value.varchar_value);
+  with_tail.push_back('x');
+  EXPECT_NE(bad_type.Add(Value::Bytes(with_tail)), Status::kSuccess);
+
+  // MergeScaled exercises ExactF64Sum::TryAddScaled + Int128 + count overflow.
+  const auto sd_plain = make_agg(AggregationType::kSum, ColumnValueExp("d"),
+                                 PartialAggMode::kNone);
+  AggregateAccumulator s_pair(sd_plain.get()), s_cancel(sd_plain.get()),
+      s_out(sd_plain.get());
+  ASSERT_SUCCESS(s_pair.Add(Value(1e20)));
+  ASSERT_SUCCESS(s_pair.Add(Value(1.0)));
+  ASSERT_SUCCESS(s_cancel.Add(Value(-1e20)));
+  ASSERT_SUCCESS(s_out.MergeScaled(s_pair, 0));
+  ASSERT_SUCCESS(s_out.MergeScaled(s_pair, 5));
+  ASSERT_SUCCESS(s_out.MergeScaled(s_cancel, 5));
+  ASSIGN_OR_ASSERT_FAIL(Value, ms_res, s_out.TryFinish());
+  EXPECT_EQ(ms_res.value.double_value, 5.0);
+  EXPECT_EQ(s_out.count, 15);
+}
+
 }  // namespace
 }  // namespace tinylamb

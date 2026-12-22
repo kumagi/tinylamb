@@ -182,11 +182,17 @@ struct AggregateAccumulator {
   AggregateAccumulator(AggregateAccumulator&&) noexcept;
   AggregateAccumulator& operator=(AggregateAccumulator&&) noexcept;
   [[nodiscard]] bool DistinctMode() const { return distinct_mode_; }
+  [[nodiscard]] PartialAggMode PartialMode() const noexcept {
+    return expression != nullptr ? expression->GetPartialMode()
+                                 : PartialAggMode::kNone;
+  }
   DistinctValueSet& EnsureDistinctSet();
 
   Status Add(const Value& value);
   [[nodiscard]] bool CanMerge() const;
   Status Merge(const AggregateAccumulator& other);
+  [[nodiscard]] Status MergeScaled(const AggregateAccumulator& other,
+                                   uint64_t weight);
   [[nodiscard]] bool CanSerializePartial() const noexcept;
   [[nodiscard]] Status SerializePartialState(std::string* dst) const;
   [[nodiscard]] Status MergeSerializedPartialState(std::string_view* src);

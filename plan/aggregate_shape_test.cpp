@@ -39,6 +39,7 @@
 #include "executor/executor_base.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -1571,6 +1572,72 @@ TEST_F(AggregateShapeTest, PlanDumpTruncatesDeepChildren) {
   shallow << top;
   EXPECT_EQ(shallow.str().find("truncated"), std::string::npos);
   EXPECT_NE(shallow.str().find("Leaf"), std::string::npos);
+}
+
+TEST_F(AggregateShapeTest, SumPreservesUnsignedAndPartialAggSchemaTypes) {
+  Column ucol("u", ValueType::kInt64);
+  ucol.SetUnsigned(true);
+  const Schema sc(
+      "t", {Column("i", ValueType::kInt64), ucol,
+            Column("d", ValueType::kDouble), Column("n", ValueType::kNumeric)});
+  const auto leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+
+  auto make_agg = [](AggregationType at, Expression child, PartialAggMode mode,
+                     const std::string& elem = "") {
+    auto a = std::make_shared<AggregateExpression>(at, std::move(child), false);
+    a->SetPartialMode(mode);
+    a->SetArrayElementSqlType(elem);
+    return a;
+  };
+  const std::vector<NamedExpression> aggs{
+      {"su_col", make_agg(AggregationType::kSum, ColumnValueExp("u"),
+                          PartialAggMode::kNone)},
+      {"su_cast",
+       make_agg(AggregationType::kSum,
+                std::make_shared<CastExpression>(ColumnValueExp("i"), "UINT64"),
+                PartialAggMode::kNone)},
+      {"su_elem", make_agg(AggregationType::kSum, ColumnValueExp("i"),
+                           PartialAggMode::kNone, "UINT64")},
+      {"si_plain", make_agg(AggregationType::kSum, ColumnValueExp("i"),
+                            PartialAggMode::kNone)},
+      {"pi", make_agg(AggregationType::kSum, ColumnValueExp("i"),
+                      PartialAggMode::kPartial, "INT64")},
+      {"pu", make_agg(AggregationType::kSum, ColumnValueExp("u"),
+                      PartialAggMode::kPartial, "UINT64")},
+      {"pd", make_agg(AggregationType::kSum, ColumnValueExp("d"),
+                      PartialAggMode::kPartial, "FLOAT64")},
+      {"fi", make_agg(AggregationType::kSum, ColumnValueExp("pi"),
+                      PartialAggMode::kFinal, "INT64")},
+      {"fu", make_agg(AggregationType::kSum, ColumnValueExp("pu"),
+                      PartialAggMode::kFinal, "UINT64")},
+      {"fd", make_agg(AggregationType::kSum, ColumnValueExp("pd"),
+                      PartialAggMode::kFinal, "FLOAT64")},
+      {"fa", make_agg(AggregationType::kAvg, ColumnValueExp("pi"),
+                      PartialAggMode::kFinal, "INT64")},
+      {"fn", make_agg(AggregationType::kAvg, ColumnValueExp("n"),
+                      PartialAggMode::kFinal, "NUMERIC")},
+  };
+  const HashAggregatePlan plan(leaf, aggs);
+  const Schema& out = plan.GetSchema();
+
+  EXPECT_EQ(out.GetColumn(0).Type(), ValueType::kInt64);
+  EXPECT_TRUE(out.GetColumn(0).IsUnsigned());
+  EXPECT_EQ(out.GetColumn(1).Type(), ValueType::kInt64);
+  EXPECT_TRUE(out.GetColumn(1).IsUnsigned());
+  EXPECT_EQ(out.GetColumn(2).Type(), ValueType::kInt64);
+  EXPECT_TRUE(out.GetColumn(2).IsUnsigned());
+  EXPECT_EQ(out.GetColumn(3).Type(), ValueType::kInt64);
+  EXPECT_FALSE(out.GetColumn(3).IsUnsigned());
+  EXPECT_EQ(out.GetColumn(4).Type(), ValueType::kBytes);
+  EXPECT_EQ(out.GetColumn(5).Type(), ValueType::kBytes);
+  EXPECT_EQ(out.GetColumn(6).Type(), ValueType::kBytes);
+  EXPECT_EQ(out.GetColumn(7).Type(), ValueType::kInt64);
+  EXPECT_FALSE(out.GetColumn(7).IsUnsigned());
+  EXPECT_EQ(out.GetColumn(8).Type(), ValueType::kInt64);
+  EXPECT_TRUE(out.GetColumn(8).IsUnsigned());
+  EXPECT_EQ(out.GetColumn(9).Type(), ValueType::kDouble);
+  EXPECT_EQ(out.GetColumn(10).Type(), ValueType::kDouble);
+  EXPECT_EQ(out.GetColumn(11).Type(), ValueType::kNumeric);
 }
 
 }  // namespace tinylamb
