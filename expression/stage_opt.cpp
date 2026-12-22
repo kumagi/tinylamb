@@ -1603,6 +1603,542 @@ StageOptStats RewriteLambScalar(LambScalar& program,
   return stats;
 }
 
+namespace {
+
+[[nodiscard]] IntRange ClampInt128Range(platform::Int128 lo,
+                                        platform::Int128 hi) noexcept {
+  const platform::Int128 kMin = IntRange::kMin;
+  const platform::Int128 kMax = IntRange::kMax;
+  if (lo > hi || lo > kMax || hi < kMin) return IntRange::Empty();
+  const auto clo = static_cast<int64_t>(lo < kMin ? kMin : lo);
+  const auto chi = static_cast<int64_t>(hi > kMax ? kMax : hi);
+  return IntRange::Bounded(clo, chi);
+}
+
+// Exact floor/ceil division of Int128 `num` by strictly positive Int128 `den`.
+[[nodiscard]] platform::Int128 FloorDivPos(platform::Int128 num,
+                                           platform::Int128 den) noexcept {
+  platform::Int128 q = num / den;
+  const platform::Int128 r = num % den;
+  if (r < 0) --q;
+  return q;
+}
+
+[[nodiscard]] platform::Int128 CeilDivPos(platform::Int128 num,
+                                          platform::Int128 den) noexcept {
+  platform::Int128 q = num / den;
+  const platform::Int128 r = num % den;
+  if (r > 0) ++q;
+  return q;
+}
+
+}  // namespace
+
+bool StageWpGuard::SatisfiedBy(const StageInputGuards& guards) const noexcept {
+  for (const WpSlotGuard& req : slots) {
+    const bool need_int = !req.int_bounds.IsFull();
+    const bool need_dbl =
+        req.require_finite_no_nan || req.double_bounds.IsFiniteNoNan();
+    const bool need_bool = req.require_bool_canonical;
+    if (!need_int && !need_dbl && !need_bool) continue;
+    if (need_int && req.int_bounds.is_empty) return false;
+    if (need_dbl && req.double_bounds.is_empty) return false;
+
+    const bool proven_bool = req.type == ValueType::kInt64 &&
+                             req.slot < guards.bool_canonical.size() &&
+                             guards.bool_canonical[req.slot].value;
+    bool int_ok = !need_int || (proven_bool && req.int_bounds.lo <= 0 &&
+                                req.int_bounds.hi >= 1);
+    bool bool_ok = !need_bool || proven_bool;
+    bool dbl_ok = !need_dbl;
+    if (int_ok && bool_ok && dbl_ok) continue;
+
+    const ZoneMap* zm = req.slot < guards.zone_maps.size()
+                            ? guards.zone_maps[req.slot].value
+                            : nullptr;
+    if (zm == nullptr || !zm->EnvelopeTrusted()) return false;
+    if (zm->ValueCount() == 0) {
+      // All active values in this slot are SQL NULL (empty non-NULL domain).
+      continue;
+    }
+    if (!int_ok || !bool_ok) {
+      if (!IsIntegerLike(req.type) || !zm->Minimum() || !zm->Maximum() ||
+          zm->Minimum()->type != req.type || zm->Maximum()->type != req.type ||
+          zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned()) {
+        return false;
+      }
+      const int64_t lo = zm->Minimum()->value.int_value;
+      const int64_t hi = zm->Maximum()->value.int_value;
+      if (lo > hi) return false;
+      if (!int_ok && !(lo >= req.int_bounds.lo && hi <= req.int_bounds.hi)) {
+        return false;
+      }
+      if (!bool_ok && !IntRange::Bounded(lo, hi).IsBoolCanonical()) {
+        return false;
+      }
+    }
+    if (!dbl_ok) {
+      if (req.type != ValueType::kDouble || zm->HasNan() || !zm->Minimum() ||
+          !zm->Maximum() || zm->Minimum()->type != ValueType::kDouble ||
+          zm->Maximum()->type != ValueType::kDouble) {
+        return false;
+      }
+      const double lo = zm->Minimum()->value.double_value;
+      const double hi = zm->Maximum()->value.double_value;
+      if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) return false;
+      if (req.double_bounds.IsFiniteNoNan() &&
+          !(lo >= req.double_bounds.lo && hi <= req.double_bounds.hi)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
+  StageWpGuard out;
+  if (!program.Valid()) return out;
+  const size_t n = program.code.size();
+  const auto meta = program.Analyze();
+  using I128 = platform::Int128;
+  constexpr int64_t kDateCastMinDays =
+      std::chrono::sys_days{std::chrono::year{1} / std::chrono::January / 1}
+          .time_since_epoch()
+          .count();
+  constexpr double kDblMax = std::numeric_limits<double>::max();
+  constexpr double kDblToI64Bound = 9223372036854774784.0;  // < 2^63, exact.
+
+  struct Req {
+    IntRange ir{IntRange::Full()};
+    DoubleRange dr{DoubleRange::Full()};
+    bool need_finite{false};
+    bool need_bool{false};
+  };
+  bool covered = true;
+  std::vector<Req> reqs(n);
+  auto tighten_int = [&](uint32_t id, IntRange r) {
+    reqs[id].ir = IntRange::Intersect(reqs[id].ir, r);
+  };
+  auto tighten_dbl_range = [&](uint32_t id, const DoubleRange& r, bool fin) {
+    if (!fin && !r.IsFiniteNoNan()) return;
+    const ValueType t = program.code[id].type;
+    if (t == ValueType::kNull) return;
+    if (t != ValueType::kDouble) {
+      if (t != ValueType::kInt64 ||
+          (r.IsFiniteNoNan() &&
+           (r.is_empty || r.lo > -0x1p63 || r.hi < 0x1p63))) {
+        covered = false;
+      }
+      return;
+    }
+    reqs[id].need_finite = true;
+    if (!r.IsFiniteNoNan()) return;
+    if (r.is_empty) {
+      reqs[id].dr = DoubleRange::Empty();
+      return;
+    }
+    if (!reqs[id].dr.IsFiniteNoNan()) {
+      reqs[id].dr = r;
+    } else if (!reqs[id].dr.is_empty) {
+      const double lo = std::max(reqs[id].dr.lo, r.lo);
+      const double hi = std::min(reqs[id].dr.hi, r.hi);
+      reqs[id].dr =
+          lo > hi ? DoubleRange::Empty() : DoubleRange::Finite(lo, hi);
+    }
+  };
+  auto tighten_dbl = [&](uint32_t id, double bound) {
+    tighten_dbl_range(id, DoubleRange::Finite(-bound, bound), true);
+  };
+
+  std::vector<WpSlotGuard> by_slot(program.num_inputs);
+  std::vector<uint8_t> slot_used(program.num_inputs, 0);
+
+  for (size_t i = n; i-- > 0;) {
+    if (!meta[i].IsLive()) continue;
+    const Inst& inst = program.code[i];
+    if (inst.kind == Kind::kDerivedFrame || inst.kind == Kind::kMask) continue;
+    if (meta[i].HasFatal()) {
+      covered = false;
+      continue;
+    }
+    const Req& cur = reqs[i];
+    const bool has_int_req = !cur.ir.IsFull() || cur.need_bool;
+    const bool has_dbl_req = cur.need_finite || cur.dr.IsFiniteNoNan();
+    const IntRange eff_ir =
+        cur.need_bool ? IntRange::Intersect(cur.ir, IntRange::Bounded(0, 1))
+                      : cur.ir;
+    if ((has_int_req && eff_ir.is_empty) || (has_dbl_req && cur.dr.is_empty)) {
+      covered = false;
+      continue;
+    }
+
+    switch (inst.kind) {
+      case Kind::kInput: {
+        if (has_int_req || has_dbl_req) {
+          WpSlotGuard& sg = by_slot[inst.lhs];
+          sg.slot = inst.lhs;
+          sg.type = inst.type;
+          if (has_int_req) {
+            sg.int_bounds = IntRange::Intersect(sg.int_bounds, eff_ir);
+            sg.require_bool_canonical =
+                sg.require_bool_canonical || cur.need_bool;
+          }
+          if (has_dbl_req) {
+            sg.require_finite_no_nan = true;
+            if (cur.dr.IsFiniteNoNan()) {
+              if (!sg.double_bounds.IsFiniteNoNan()) {
+                sg.double_bounds = cur.dr;
+              } else if (!sg.double_bounds.is_empty) {
+                const double lo = std::max(sg.double_bounds.lo, cur.dr.lo);
+                const double hi = std::min(sg.double_bounds.hi, cur.dr.hi);
+                sg.double_bounds = lo > hi ? DoubleRange::Empty()
+                                           : DoubleRange::Finite(lo, hi);
+              }
+            }
+          }
+          slot_used[inst.lhs] = 1;
+        }
+        break;
+      }
+      case Kind::kImm: {
+        if (has_int_req && IsIntegerLike(inst.type)) {
+          if (!eff_ir.Contains(program.imm_words[inst.lhs])) covered = false;
+        } else if (has_dbl_req && inst.type == ValueType::kDouble) {
+          const double d = std::bit_cast<double>(program.imm_words[inst.lhs]);
+          if (!std::isfinite(d) ||
+              (cur.dr.IsFiniteNoNan() && (d < cur.dr.lo || d > cur.dr.hi))) {
+            covered = false;
+          }
+        } else if (has_int_req || has_dbl_req) {
+          covered = false;
+        }
+        break;
+      }
+      case Kind::kNull:
+        break;
+      case Kind::kFrameSlot:
+        // Query-bound slot values are unknown at compile time without a frame.
+        if (has_int_req || has_dbl_req) covered = false;
+        break;
+      case Kind::kCheckBool:
+        reqs[inst.lhs].need_bool = true;
+        tighten_int(inst.lhs,
+                    IntRange::Intersect(eff_ir, IntRange::Bounded(0, 1)));
+        break;
+      case Kind::kUnary: {
+        using enum UnaryOperation;
+        if (inst.unary == kIsNull || inst.unary == kIsNotNull) {
+          if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1))
+            covered = false;
+        } else if (inst.unary == kIsTrue || inst.unary == kIsNotTrue ||
+                   inst.unary == kIsFalse || inst.unary == kIsNotFalse ||
+                   inst.unary == kNot) {
+          if (!LambScalar::Predicate(program.code[inst.lhs])) {
+            reqs[inst.lhs].need_bool = true;
+            tighten_int(inst.lhs, IntRange::Bounded(0, 1));
+          }
+          if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1))
+            covered = false;
+        } else if (inst.unary == kMinus && inst.type == ValueType::kInt64) {
+          const IntRange safe =
+              IntRange::Bounded(IntRange::kMin + 1, IntRange::kMax);
+          const IntRange inv =
+              ClampInt128Range(-I128{eff_ir.hi}, -I128{eff_ir.lo});
+          tighten_int(inst.lhs, IntRange::Intersect(safe, inv));
+        } else if (inst.unary == kMinus && inst.type == ValueType::kDouble) {
+          if (has_dbl_req) {
+            tighten_dbl_range(
+                inst.lhs,
+                cur.dr.IsFiniteNoNan() ? DoubleRange::Neg(cur.dr) : cur.dr,
+                true);
+          }
+        } else if (inst.unary == kBitwiseNot) {
+          if (has_int_req) {
+            tighten_int(inst.lhs, IntRange::Bounded(~eff_ir.hi, ~eff_ir.lo));
+          }
+        } else if (meta[i].MayError() || has_int_req || has_dbl_req) {
+          covered = false;
+        }
+        break;
+      }
+      case Kind::kCast: {
+        const Inst& src = program.code[inst.lhs];
+        if (src.type == ValueType::kInt64 && inst.type == ValueType::kDate) {
+          const IntRange want = IntRange::Intersect(
+              eff_ir, IntRange::Bounded(kDateCastMinDays, kDateMaxDays));
+          tighten_int(inst.lhs, want);
+        } else if (src.type == ValueType::kDate &&
+                   inst.type == ValueType::kInt64) {
+          if (has_int_req) tighten_int(inst.lhs, eff_ir);
+        } else if (src.type == ValueType::kDouble &&
+                   inst.type == ValueType::kInt64 && !inst.predicate_result) {
+          if (has_int_req) {
+            covered = false;
+          } else {
+            tighten_dbl(inst.lhs, kDblToI64Bound);
+          }
+        } else if (src.type == ValueType::kInt64 &&
+                   inst.type == ValueType::kDouble) {
+          if (has_dbl_req && cur.dr.IsFiniteNoNan()) {
+            // Exact INT64 fits in [-2^63, 2^63]; only accept if dr covers it.
+            if (cur.dr.lo > -0x1p63 || cur.dr.hi < 0x1p63) covered = false;
+          }
+        } else if (inst.predicate_result || (LambScalar::Predicate(src) &&
+                                             inst.type == ValueType::kInt64)) {
+          if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1))
+            covered = false;
+        } else if (meta[i].MayError() || has_int_req || has_dbl_req) {
+          covered = false;
+        }
+        break;
+      }
+      case Kind::kSafeCast:
+        if (has_int_req || has_dbl_req) covered = false;
+        break;
+      case Kind::kBinary: {
+        const Inst& li = program.code[inst.lhs];
+        const Inst& ri = program.code[inst.rhs];
+        using enum BinaryOperation;
+        if (LambScalar::IsComparisonPredicate(inst.op) ||
+            LambScalar::IsLogical(inst.op)) {
+          if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1))
+            covered = false;
+          break;
+        }
+        if (inst.op == kXor) {
+          if (!LambScalar::Predicate(li)) {
+            reqs[inst.lhs].need_bool = true;
+            tighten_int(inst.lhs, IntRange::Bounded(0, 1));
+          }
+          if (!LambScalar::Predicate(ri)) {
+            reqs[inst.rhs].need_bool = true;
+            tighten_int(inst.rhs, IntRange::Bounded(0, 1));
+          }
+          if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1))
+            covered = false;
+          break;
+        }
+        if ((inst.type == ValueType::kInt64 || inst.type == ValueType::kDate) &&
+            IsIntegerLike(li.type) && IsIntegerLike(ri.type)) {
+          const IntRange target =
+              inst.type == ValueType::kDate
+                  ? IntRange::Intersect(
+                        eff_ir, IntRange::Bounded(kDateMinDays, kDateMaxDays))
+                  : eff_ir;
+          if (target.is_empty) {
+            covered = false;
+            break;
+          }
+          const auto lc = Int64ImmValue(program, inst.lhs);
+          const auto rc = Int64ImmValue(program, inst.rhs);
+          if (inst.op == kAdd) {
+            if (rc) {
+              tighten_int(inst.lhs, ClampInt128Range(I128{target.lo} - *rc,
+                                                     I128{target.hi} - *rc));
+            } else if (lc) {
+              tighten_int(inst.rhs, ClampInt128Range(I128{target.lo} - *lc,
+                                                     I128{target.hi} - *lc));
+            } else {
+              const I128 lh = CeilDivPos(I128{target.lo}, 2);
+              const I128 hh = FloorDivPos(I128{target.hi}, 2);
+              const IntRange half = ClampInt128Range(lh, hh);
+              tighten_int(inst.lhs, half);
+              tighten_int(inst.rhs, half);
+            }
+            break;
+          }
+          if (inst.op == kSubtract) {
+            if (rc) {
+              tighten_int(inst.lhs, ClampInt128Range(I128{target.lo} + *rc,
+                                                     I128{target.hi} + *rc));
+            } else if (lc) {
+              tighten_int(inst.rhs, ClampInt128Range(I128{*lc} - target.hi,
+                                                     I128{*lc} - target.lo));
+            } else if (target.lo <= 0 && target.hi >= 0) {
+              const I128 m =
+                  std::min(-I128{target.lo}, I128{target.hi}) / I128{2};
+              const IntRange half = ClampInt128Range(-m, m);
+              tighten_int(inst.lhs, half);
+              tighten_int(inst.rhs, half);
+            } else {
+              covered = false;
+            }
+            break;
+          }
+          if (inst.op == kMultiply && inst.type == ValueType::kInt64) {
+            auto mul_const = [&](uint32_t var_id, int64_t c) {
+              if (c == 0) {
+                if (!target.Contains(0)) covered = false;
+              } else if (c > 0) {
+                tighten_int(var_id,
+                            ClampInt128Range(CeilDivPos(I128{target.lo}, c),
+                                             FloorDivPos(I128{target.hi}, c)));
+              } else {
+                const I128 ac = -I128{c};
+                tighten_int(var_id, ClampInt128Range(
+                                        CeilDivPos(-I128{target.hi}, ac),
+                                        FloorDivPos(-I128{target.lo}, ac)));
+              }
+            };
+            if (rc) {
+              mul_const(inst.lhs, *rc);
+            } else if (lc) {
+              mul_const(inst.rhs, *lc);
+            } else if (target.IsFull()) {
+              const IntRange i32 =
+                  IntRange::Bounded(std::numeric_limits<int32_t>::min(),
+                                    std::numeric_limits<int32_t>::max());
+              tighten_int(inst.lhs, i32);
+              tighten_int(inst.rhs, i32);
+            } else {
+              covered = false;
+            }
+            break;
+          }
+          if (inst.op == kModulo && inst.type == ValueType::kInt64 && rc &&
+              *rc != 0 && target.IsFull()) {
+            if (*rc == -1) {
+              tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
+                                                      IntRange::kMax));
+            }
+            break;
+          }
+          if ((inst.op == kShiftLeft || inst.op == kShiftRight) &&
+              inst.type == ValueType::kInt64 && !has_int_req) {
+            tighten_int(inst.rhs, IntRange::Bounded(0, 63));
+            break;
+          }
+        }
+        if (inst.type == ValueType::kDouble &&
+            (inst.op == kAdd || inst.op == kSubtract || inst.op == kMultiply ||
+             inst.op == kDivide)) {
+          double sym = kDblMax;
+          if (cur.dr.IsFiniteNoNan()) {
+            if (cur.dr.lo > 0.0 || cur.dr.hi < 0.0) {
+              covered = false;
+              break;
+            }
+            sym = std::min(-cur.dr.lo, cur.dr.hi);
+          }
+          auto push_dbl_op = [&](uint32_t op_id, double b) {
+            if (program.code[op_id].type == ValueType::kDouble) {
+              tighten_dbl(op_id, b);
+            } else if (b < 0x1p63) {
+              covered = false;
+            }
+          };
+          if (inst.op == kAdd || inst.op == kSubtract) {
+            push_dbl_op(inst.lhs, sym * 0.5);
+            push_dbl_op(inst.rhs, sym * 0.5);
+            break;
+          }
+          if (inst.op == kMultiply) {
+            const double b = std::sqrt(sym) * 0.5;
+            push_dbl_op(inst.lhs, b);
+            push_dbl_op(inst.rhs, b);
+            break;
+          }
+          if (inst.op == kDivide && ri.kind == Kind::kImm) {
+            const double c =
+                ri.type == ValueType::kDouble
+                    ? std::bit_cast<double>(program.imm_words[ri.lhs])
+                    : static_cast<double>(program.imm_words[ri.lhs]);
+            const double ac = std::fabs(c);
+            if (std::isfinite(ac) && ac > 0.0) {
+              const double b = ac >= 1.0 ? sym : (sym * ac * 0.5);
+              push_dbl_op(inst.lhs, b);
+              break;
+            }
+          }
+        }
+        if (meta[i].MayError() || has_int_req || has_dbl_req) covered = false;
+        break;
+      }
+      case Kind::kCallBuiltin: {
+        using enum ScalarFunctionId;
+        if (inst.builtin == kAbs && inst.arity == 1 &&
+            inst.type == ValueType::kInt64) {
+          if (eff_ir.hi < 0) {
+            covered = false;
+          } else if (eff_ir.lo <= 0) {
+            const int64_t b = eff_ir.hi;
+            tighten_int(inst.lhs, IntRange::Bounded(-b, b));
+          } else {
+            covered = false;
+          }
+        } else if ((inst.builtin == kDiv || inst.builtin == kMod) &&
+                   inst.arity == 2 && inst.type == ValueType::kInt64 &&
+                   !has_int_req) {
+          const auto rc = Int64ImmValue(program, inst.rhs);
+          if (rc && *rc != 0) {
+            if (*rc == -1) {
+              tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
+                                                      IntRange::kMax));
+            }
+          } else {
+            covered = false;
+          }
+        } else if ((inst.builtin == kInternalShiftLeft ||
+                    inst.builtin == kInternalShiftRight) &&
+                   inst.arity == 2 && inst.type == ValueType::kInt64 &&
+                   !has_int_req) {
+          tighten_int(inst.rhs, IntRange::Bounded(0, 63));
+        } else if (meta[i].MayError() || has_int_req || has_dbl_req) {
+          covered = false;
+        }
+        break;
+      }
+      case Kind::kSelect: {
+        const uint32_t ti = program.SelectThen(i);
+        const uint32_t ei = program.SelectElse(i);
+        if (has_int_req) {
+          tighten_int(ti, eff_ir);
+          tighten_int(ei, eff_ir);
+        }
+        if (has_dbl_req) {
+          tighten_dbl_range(ti, cur.dr, true);
+          tighten_dbl_range(ei, cur.dr, true);
+        }
+        break;
+      }
+      case Kind::kCoalesce:
+      case Kind::kIfError:
+        if (has_int_req) {
+          tighten_int(inst.lhs, eff_ir);
+          tighten_int(inst.rhs, eff_ir);
+        }
+        if (has_dbl_req) {
+          tighten_dbl_range(inst.lhs, cur.dr, true);
+          tighten_dbl_range(inst.rhs, cur.dr, true);
+        }
+        break;
+      case Kind::kNullIf:
+      case Kind::kNullIfError:
+        if (has_int_req) tighten_int(inst.lhs, eff_ir);
+        if (has_dbl_req) tighten_dbl_range(inst.lhs, cur.dr, true);
+        break;
+      case Kind::kEmptyIn:
+        if (has_int_req && !eff_ir.Contains(0)) covered = false;
+        break;
+      case Kind::kIsError:
+        if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1)) covered = false;
+        break;
+      case Kind::kInSet:
+      case Kind::kPromoteNumeric:
+      case Kind::kDerivedFrame:
+      case Kind::kMask:
+        covered = false;
+        break;
+    }
+  }
+
+  for (size_t s = 0; s < by_slot.size(); ++s) {
+    if (slot_used[s] != 0) out.slots.push_back(by_slot[s]);
+  }
+  out.covers_all_checks = covered;
+  return out;
+}
+
 std::optional<AffineAggFactor> TryFactorAffineSum(
     const LambScalar& program, const StageInputGuards& guards) {
   if (!program.Valid() || !program.outputs.empty()) return std::nullopt;

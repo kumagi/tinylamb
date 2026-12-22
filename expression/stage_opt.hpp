@@ -209,6 +209,37 @@ struct StageOptResult {
 [[nodiscard]] StageOptStats RewriteLambScalar(
     LambScalar& program, const StageOptOptions& options = {});
 
+// C14: per-input-slot sufficient weakest-precondition bound derived backward
+// from every live checked instruction in a `LambScalar` DAG. Checked in O(1)
+// per slot strictly against `Proven`/`Guard` summaries (never `Estimate`).
+struct WpSlotGuard {
+  uint32_t slot{};
+  ValueType type{ValueType::kNull};
+  IntRange int_bounds{IntRange::Full()};
+  DoubleRange double_bounds{DoubleRange::Full()};
+  bool require_finite_no_nan{false};
+  bool require_bool_canonical{false};
+  bool operator==(const WpSlotGuard&) const = default;
+};
+
+// C14: aggregated stage-entry weakest-precondition guard. When
+// `covers_all_checks && SatisfiedBy(guards)` holds, every live checked
+// instruction in the stage is guaranteed free of SQL/overflow/domain errors
+// (and no live instruction has fatal risk).
+struct StageWpGuard {
+  std::vector<WpSlotGuard> slots;
+  bool covers_all_checks{false};
+
+  [[nodiscard]] bool SatisfiedBy(const StageInputGuards& guards) const noexcept;
+  bool operator==(const StageWpGuard&) const = default;
+};
+
+// C14: derives a sound sufficient `StageWpGuard` by backward propagation from
+// all live fallible instructions in `program`. Fails closed
+// (`covers_all_checks = false`) on invalid programs, fatal/arena ops, or
+// non-invertible checked expressions.
+[[nodiscard]] StageWpGuard ComputeStageWpGuard(const LambScalar& program);
+
 // E7b: matches pure INT64 `a*x+c` (never DOUBLE) when every arithmetic step is
 // proven/ZoneMap-guarded overflow-free.
 [[nodiscard]] std::optional<AffineAggFactor> TryFactorAffineSum(

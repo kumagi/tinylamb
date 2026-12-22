@@ -174,6 +174,11 @@ waiting on an outer one.
      `LLJIT`, or any other lock while held (`allocate()` under `link_mu_` uses
      only non-reclaiming `TryReserve(kColumnar, ...)` outside `mu_`; budget
      reclaim and 1-shot retry run strictly outside `link_mu_`).
+   - `StageVersionBudget::mu_` (`expression/jit.cpp`): leaf lock guarding the
+     fixed-size 512-bucket per-stage specialization cap (C14/M8, `<= 8`
+     versions/stage). Acquired strictly outside `SingleflightJitCache::mu_` and
+     `link_mu_`; cleared via `std::try_to_lock` in `JitCacheRegistry::Reclaim`;
+     never allocates or acquires any other lock.
    - `RegistryMutex()` (`std::shared_mutex` in `expression/sql_udf.cpp`) is a
      leaf lock; it never calls into storage/page/transaction layers or
      `TryReserveWithReclaim` while held.

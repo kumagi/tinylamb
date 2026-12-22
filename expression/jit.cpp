@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/join_hash.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
@@ -2520,6 +2521,72 @@ Int64KernelCache& Int64KernelsCache() {
   static auto* const cache = new Int64KernelCache(512, size_t{32} << 20);
   return *cache;
 }
+
+// C14/M8: fixed-size, zero-allocation per-stage specialization cap (at most 8
+// versions per base stage: 1 unguarded general + up to 7 guarded/shaped
+// versions; slot 0 is reserved for the C14 all-unchecked WP-satisfied version
+// when present). Cleared via `try_to_lock` on `JitCacheRegistry::Reclaim`.
+class StageVersionBudget {
+ public:
+  static constexpr size_t kMaxVersionsPerStage = 8;
+  static constexpr size_t kMaxSpecialized = kMaxVersionsPerStage - 1;
+  static constexpr size_t kBuckets = 512;
+
+  static StageVersionBudget& Global() {
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+    static auto* const inst = new StageVersionBudget();
+    return *inst;
+  }
+
+  [[nodiscard]] bool TryAdmit(uint64_t base_hash, uint64_t spec_hash,
+                              bool is_all_unchecked) noexcept {
+    std::scoped_lock lk(mu_);
+    Slot& s = slots_[base_hash & (kBuckets - 1U)];
+    if (s.base_hash != base_hash || s.count == 0) {
+      s.base_hash = base_hash;
+      s.count = 1;
+      s.has_all_unchecked = is_all_unchecked;
+      s.versions[0] = spec_hash;
+      return true;
+    }
+    for (uint8_t i = 0; i < s.count; ++i) {
+      if (s.versions[i] == spec_hash) return true;
+    }
+    // Keep 1 of the 7 specialized slots reserved for the all-unchecked version
+    // until it arrives so partial-guard churn cannot starve it.
+    const size_t limit = (!is_all_unchecked && !s.has_all_unchecked)
+                             ? (kMaxSpecialized - 1U)
+                             : kMaxSpecialized;
+    if (s.count >= limit) return false;
+    s.versions[s.count++] = spec_hash;
+    if (is_all_unchecked) s.has_all_unchecked = true;
+    return true;
+  }
+
+ private:
+  struct Slot {
+    uint64_t base_hash{0};
+    std::array<uint64_t, kMaxSpecialized> versions{};
+    uint8_t count{0};
+    bool has_all_unchecked{false};
+  };
+
+  StageVersionBudget() {
+    jit_detail::JitCacheRegistry::Global().RegisterCache(
+        [this](size_t, jit_detail::JitCacheRegistry::Mode) -> size_t {
+          std::unique_lock lk(mu_, std::try_to_lock);
+          if (!lk.owns_lock()) return 0;
+          for (Slot& s : slots_) {
+            s.count = 0;
+            s.has_all_unchecked = false;
+          }
+          return 0;
+        });
+  }
+
+  std::mutex mu_;
+  std::array<Slot, kBuckets> slots_{};
+};
 void InitializeLlvm() { (void)jit_detail::SharedOrcJitEngine::Global(); }
 optional<llvm::CmpInst::Predicate> CmpPred(BO op) noexcept {
   using P = llvm::CmpInst;
@@ -2888,7 +2955,7 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     }
   }
-  constexpr uint8_t kStageAbiVersion = 7;
+  constexpr uint8_t kStageAbiVersion = 8;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -2983,21 +3050,6 @@ OptK JitInt64Kernels::Impl::Compile(
   // (filter and each projection have independent slot spaces; a single
   // multi-root DAG already satisfies single_frame).
   if (guards != nullptr && !single_frame) return std::nullopt;
-  key.push_back(static_cast<char>(use_opt_facts && guards != nullptr));
-  if (use_opt_facts && guards != nullptr) {
-    // Key strictly on the derived fact bits (never raw ZoneMap* pointers) so
-    // guarded kernels never alias unguarded or differently-guarded entries.
-    const LambScalar& gp = filter ? *filter : *programs[0];
-    const auto opt =
-        AnalyzeLambScalar(gp, {.root_true_only = filter != nullptr}, *guards);
-    for (const auto& f : opt.facts) {
-      const uint8_t bits =
-          (f.unchecked != FactStrength::kNone ? 1U : 0U) |
-          (f.date_range_check_free != FactStrength::kNone ? 2U : 0U) |
-          (f.date_clamp_redundant != FactStrength::kNone ? 4U : 0U);
-      key.push_back(static_cast<char>(bits));
-    }
-  }
   key.push_back(static_cast<char>(stage_ir->CanSinkErrors()));
   const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
@@ -3121,6 +3173,61 @@ OptK JitInt64Kernels::Impl::Compile(
   }
   // Packed predicates do not receive the stage arena.
   if (needs_arena && !layouts.empty()) return std::nullopt;
+  // C14/M8: append derived guard fact bits at the end of the key (never raw
+  // ZoneMap* pointers or exact [min, max]). Canonicalize guards that add zero
+  // new codegen-observable bits over the unguarded stage onto the single
+  // unguarded key (avoiding duplicate compiles), and cap each stage at
+  // kMaxVersionsPerStage (8: 1 general + 7 specialized), falling back to the
+  // unguarded version when the budget is full.
+  const StageInputGuards* effective_guards = nullptr;
+  string guard_bits;
+  bool wp_all_unchecked = false;
+  if (use_opt_facts && guards != nullptr) {
+    const LambScalar& gp = filter ? *filter : *programs[0];
+    const StageWpGuard wp = ComputeStageWpGuard(gp);
+    wp_all_unchecked = wp.covers_all_checks && wp.SatisfiedBy(*guards);
+    const bool has_date = std::any_of(
+        gp.code.begin(), gp.code.end(),
+        [](const auto& inst) { return inst.type == ValueType::kDate; });
+    if (!(wp_all_unchecked && wp.slots.empty() && !has_date)) {
+      auto pack_bits = [](const StageOptResult& r) {
+        string out;
+        out.reserve(r.facts.size());
+        for (const auto& f : r.facts) {
+          const uint8_t bits =
+              (f.unchecked != FactStrength::kNone ? 1U : 0U) |
+              (f.date_range_check_free != FactStrength::kNone ? 2U : 0U) |
+              (f.date_clamp_redundant != FactStrength::kNone ? 4U : 0U);
+          out.push_back(static_cast<char>(bits));
+        }
+        return out;
+      };
+      const StageOptOptions g_opts{.root_true_only = filter != nullptr};
+      const string base_bits = pack_bits(AnalyzeLambScalar(gp, g_opts));
+      string cand_bits = pack_bits(AnalyzeLambScalar(gp, g_opts, *guards));
+      if (cand_bits != base_bits) {
+        guard_bits = std::move(cand_bits);
+        effective_guards = guards;
+      }
+    }
+  }
+  if (effective_guards != nullptr) {
+    const uint64_t base_hash = SplitMix64Finalizer(std::hash<string>{}(key));
+    const uint64_t spec_hash =
+        SplitMix64Finalizer(std::hash<string>{}(guard_bits));
+    const size_t base_len = key.size();
+    key.push_back(1);
+    key.append(guard_bits);
+    if (compile_on_miss && !Int64KernelsCache().Lookup(key) &&
+        !StageVersionBudget::Global().TryAdmit(base_hash, spec_hash,
+                                               wp_all_unchecked)) {
+      key.resize(base_len);
+      key.push_back(0);
+      effective_guards = nullptr;
+    }
+  } else {
+    key.push_back(0);
+  }
   if (!compile_on_miss) {
     return Impl::Wrap(Int64KernelsCache().Lookup(key), /*cache_hit=*/true);
   }
@@ -3133,10 +3240,10 @@ OptK JitInt64Kernels::Impl::Compile(
         const auto sym = fused_sum_double ? "tinylamb_fused_sum_double"
                                           : "tinylamb_scalar_stage";
         IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(programs, filter, layouts, input_columns,
-                                       links, decimal_inputs, *stage_ir,
-                                       simd_width, fused_sum_double,
-                                       use_opt_facts, guards, columns);
+        CodegenBuilder(unit).EmitStage(
+            programs, filter, layouts, input_columns, links, decimal_inputs,
+            *stage_ir, simd_width, fused_sum_double, use_opt_facts,
+            effective_guards, columns);
         auto jit = unit.Compile(sym, tier);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
