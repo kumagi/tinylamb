@@ -351,7 +351,8 @@ struct SearchIndexEstimate {
 
 SearchIndexEstimate EstimateSearchIndexSelectivity(const TS& st,
                                                    slot_t col_slot,
-                                                   std::string_view query) {
+                                                   std::string_view query,
+                                                   double nominal_rows = 0.0) {
   std::set<std::string> bigrams;
   for (const std::string& term : fulltext::SplitTerms(query)) {
     for (std::string& g : fulltext::TermBigrams(fulltext::FoldAscii(term))) {
@@ -375,25 +376,44 @@ SearchIndexEstimate EstimateSearchIndexSelectivity(const TS& st,
   // Adjacent bigrams are correlated, so attenuate additional grams with 0.5
   // weight capped to avoid collapsing selectivity on long literals.
   const double w_eff = 1.0 + (0.5 * std::min(6.0, ToD(bigrams.size() - 1)));
-  const double rows = std::max(1.0, ToD(st.Rows()));
+  const double rows =
+      std::max(1.0, nominal_rows > 0.0 ? nominal_rows : ToD(st.Rows()));
   const double min_sel = std::max(1.0 / rows, 0.0005);
   return SearchIndexEstimate{
       .distinct_bigrams = bigrams.size(),
       .selectivity = std::clamp(std::pow(p_gram, w_eff), min_sel, 1.0)};
 }
 
-std::optional<cost_model::PlanCost> ComputeSearchIndexPlanCost(
+struct SearchIndexCandidate {
+  FullScanPlan::SearchIndexChoice choice;
+  cost_model::PlanCost cost{};
+  double selectivity{1.0};
+  bool has_cost{false};
+};
+
+std::optional<SearchIndexCandidate> ChooseSearchIndexCandidate(
     const Table& tbl, const TS& st, const Expr& filter, const PP& req,
     const RC& ctx) {
+  const bool measured = st.IsMeasured();
   if (tbl.SearchIndexCount() == 0 || !filter || req.require_row_position ||
-      st.Rows() == 0 || platform::EnvTruthy("TINYLAMB_DISABLE_SEARCH_INDEX")) {
+      (measured && st.Rows() == 0) ||
+      platform::EnvTruthy("TINYLAMB_DISABLE_SEARCH_INDEX")) {
     return std::nullopt;
   }
+  // Un-analyzed tables have Rows() == 0; rank matching search indexes using a
+  // nominal row floor without altering FullScan's cost estimate.
+  constexpr double kUnmeasuredNominalRows = 10000.0;
+  const double est_rows = measured ? ToD(st.Rows()) : kUnmeasuredNominalRows;
   const Schema& sc = tbl.GetSchema();
-  std::optional<cost_model::PlanCost> best;
+  std::optional<SearchIndexCandidate> best;
   for (const Expr& conj : SplitConjuncts(filter)) {
     const auto matched = relational_detail::MatchSearchIndexPredicate(conj);
     if (!matched) {
+      // Mirror BuildFullScanAlt's IntegerPeekCompare barrier: never hoist a
+      // search index ahead of a preceding throwing or volatile conjunct.
+      if (!SafeToReduceEvaluationCountWithSchema(conj, sc)) {
+        break;
+      }
       continue;
     }
     const int off = sc.Offset(matched->column);
@@ -404,19 +424,19 @@ std::optional<cost_model::PlanCost> ComputeSearchIndexPlanCost(
     if (!matched->exact && sc.GetColumn(tcol).GetCollation() != 0) {
       continue;
     }
-    bool has_idx = false;
+    std::optional<size_t> idx_pos;
     for (size_t i = 0; i < tbl.SearchIndexCount(); ++i) {
       const auto& keys = tbl.GetSearchIndex(i).sc_.key_;
       if (!keys.empty() && keys.front() == tcol) {
-        has_idx = true;
+        idx_pos = i;
         break;
       }
     }
-    if (!has_idx) {
+    if (!idx_pos.has_value()) {
       continue;
     }
-    const SearchIndexEstimate est =
-        EstimateSearchIndexSelectivity(st, tcol, matched->query);
+    const SearchIndexEstimate est = EstimateSearchIndexSelectivity(
+        st, tcol, matched->query, measured ? 0.0 : kUnmeasuredNominalRows);
     if (est.distinct_bigrams == 0 || est.selectivity >= 1.0) {
       continue;
     }
@@ -426,7 +446,20 @@ std::optional<cost_model::PlanCost> ComputeSearchIndexPlanCost(
     if (!matched->exact && est.selectivity > 0.25) {
       continue;
     }
-    const double cand_rows = std::max(1.0, ToD(st.Rows()) * est.selectivity);
+    FullScanPlan::SearchIndexChoice choice{
+        .index_pos = *idx_pos,
+        .index_name = tbl.GetSearchIndex(*idx_pos).sc_.name_,
+        .query = matched->query,
+        .exact = matched->exact};
+    if (!measured) {
+      if (!best.has_value() || est.selectivity < best->selectivity) {
+        best = SearchIndexCandidate{.choice = std::move(choice),
+                                    .selectivity = est.selectivity,
+                                    .has_cost = false};
+      }
+      continue;
+    }
+    const double cand_rows = std::max(1.0, est_rows * est.selectivity);
     const double startup = 16.0 + (ToD(est.distinct_bigrams) * 4.0) +
                            (cand_rows * ToD(est.distinct_bigrams) * 0.15);
     const bool can_parallel =
@@ -440,8 +473,11 @@ std::optional<cost_model::PlanCost> ComputeSearchIndexPlanCost(
     const cost_model::PlanCost cand{.startup = startup,
                                     .total = startup + fetch_cost,
                                     .rand_io = fetch_cost};
-    if (!best.has_value() || cand.total < best->total) {
-      best = cand;
+    if (!best.has_value() || cand.total < best->cost.total) {
+      best = SearchIndexCandidate{.choice = std::move(choice),
+                                  .cost = cand,
+                                  .selectivity = est.selectivity,
+                                  .has_cost = true};
     }
   }
   return best;
@@ -1048,11 +1084,20 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
                          : 1.0;
   bool used_search_index = false;
   cost_model::PlanCost chosen = scan_cost;
-  if (const auto search_cost =
-          ComputeSearchIndexPlanCost(tbl, st, filter, req, ctx);
-      search_cost.has_value() && search_cost->total < scan_cost.total) {
-    chosen = *search_cost;
-    used_search_index = true;
+  if (tbl.SearchIndexCount() > 0 && filter && !base->ReportsClusteredOrder() &&
+      !ContainsParameterSlot(filter)) {
+    const auto search_cand =
+        ChooseSearchIndexCandidate(tbl, st, filter, req, ctx);
+    if (search_cand.has_value() &&
+        (!search_cand->has_cost || search_cand->cost.total < scan_cost.total)) {
+      base->SetSearchIndexChoice(search_cand->choice);
+      if (search_cand->has_cost) {
+        chosen = search_cand->cost;
+        used_search_index = true;
+      }
+    } else {
+      base->SetSearchIndexChoice(std::nullopt);
+    }
   }
   double cost = chosen.total;
   const double rows = ctx.cardinality_override.value_or(

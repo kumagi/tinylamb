@@ -4,6 +4,9 @@
 #define TINYLAMB_FULL_SCAN_PLAN_HPP
 
 #include <limits>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "plan/parallel_thresholds.hpp"
@@ -29,6 +32,15 @@ inline constexpr slot_t kNoClusteredColumn = std::numeric_limits<slot_t>::max();
 
 class FullScanPlan : public PlanBase {
  public:
+  struct SearchIndexChoice {
+    size_t index_pos{0};
+    std::string index_name;
+    std::string query;
+    bool exact{false};
+
+    bool operator==(const SearchIndexChoice&) const = default;
+  };
+
   explicit FullScanPlan(const Table& table, TableStatistics ts,
                         size_t max_rows = std::numeric_limits<size_t>::max(),
                         bool lock_rows = false,
@@ -71,6 +83,17 @@ class FullScanPlan : public PlanBase {
   [[nodiscard]] const std::vector<IntegerPeekCompare>& PeekCompares() const {
     return peek_compares_;
   }
+  void SetSearchIndexChoice(std::optional<SearchIndexChoice> choice) {
+    search_index_choice_ = std::move(choice);
+    search_index_decided_ = true;
+  }
+  [[nodiscard]] const std::optional<SearchIndexChoice>& SearchIndex()
+      const noexcept {
+    return search_index_choice_;
+  }
+  [[nodiscard]] bool SearchIndexDecided() const noexcept {
+    return search_index_decided_;
+  }
   void DisableClusteredOrder() noexcept { suppress_clustered_order_ = true; }
   [[nodiscard]] bool ReportsClusteredOrder() const {
     return !suppress_clustered_order_ &&
@@ -106,10 +129,12 @@ class FullScanPlan : public PlanBase {
   bool lock_rows_{false};
   bool wait_for_write_intent_{true};
   bool suppress_clustered_order_{false};
+  bool search_index_decided_{false};
   const Table& table_;
   TableStatistics stats_;
   size_t max_rows_;
   std::vector<IntegerPeekCompare> peek_compares_;
+  std::optional<SearchIndexChoice> search_index_choice_;
   std::optional<std::vector<slot_t>> projection_;
   Schema projected_schema_{Schema("", {})};
   TableStatistics projected_stats_{Schema("", {})};

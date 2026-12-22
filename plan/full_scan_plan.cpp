@@ -89,10 +89,12 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
     : lock_rows_(base.lock_rows_),
       wait_for_write_intent_(base.wait_for_write_intent_),
       suppress_clustered_order_(base.suppress_clustered_order_),
+      search_index_decided_(base.search_index_decided_),
       table_(base.table_),
       stats_(base.stats_),
       max_rows_(base.max_rows_),
       peek_compares_(base.peek_compares_),
+      search_index_choice_(base.search_index_choice_),
       projection_(std::move(projection)) {
   std::vector<Column> cols;
   std::vector<ColumnStats> cstats;
@@ -200,6 +202,9 @@ void FullScanPlan::Dump(std::ostream& o, int indent) const {
   if (ReportsClusteredOrder()) {
     const slot_t c = ClusteredColumn();
     o << ", clustered order: " << sc.GetColumn(c).Name().name << " ASC";
+  }
+  if (search_index_choice_.has_value()) {
+    o << ", search index: " << search_index_choice_->index_name;
   }
   o << ")";
 }

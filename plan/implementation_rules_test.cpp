@@ -25,7 +25,9 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
@@ -1473,6 +1475,187 @@ TEST_F(ImplementationRulesTest,
         dynamic_cast<const SortDistinctPlan*>(ok_alts[0].plan.get());
     ASSERT_NE(ok_sd, nullptr);
     EXPECT_EQ(ok_sd->Child().get(), l_matching.get());
+  }
+}
+
+TEST_F(ImplementationRulesTest,
+       FullScanPersistsSearchIndexChoiceAndPreservesOnNarrowing) {
+  {
+    TransactionContext wtx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db_->CreateTable(wtx,
+                         Schema("si_t", {Column("id", ValueType::kInt64),
+                                         Column("a", ValueType::kVarChar),
+                                         Column("b", ValueType::kVarChar)})));
+    for (int64_t i = 0; i < 4; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(wtx.txn_, Row({Value(i), Value("alpha beta gamma"),
+                                    Value("quicksilver needle haystack")}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db_->CreateIndex(
+        wtx, "si_t", IndexSchema("si_a", {1}, {}, IndexMode::kSearchBigram)));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        wtx, "si_t", IndexSchema("si_b", {2}, {}, IndexMode::kSearchBigram)));
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+
+  const auto find_fs =
+      [](const std::vector<PlanAlternative>& alts) -> const FullScanPlan* {
+    for (const auto& alt : alts) {
+      const PlanBase* cur = alt.plan.get();
+      while (cur != nullptr) {
+        if (cur->NodeKind() == PlanKind::kFullScan) {
+          return static_cast<const FullScanPlan*>(cur);
+        }
+        if (cur->NodeKind() == PlanKind::kProjection) {
+          cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+        } else if (cur->NodeKind() == PlanKind::kSelection) {
+          cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+        } else if (cur->NodeKind() == PlanKind::kRelationRename) {
+          cur = static_cast<const RelationRenamePlan*>(cur)->GetSource().get();
+        } else {
+          break;
+        }
+      }
+    }
+    return nullptr;
+  };
+  const auto search_call = [](const char* col, Expression q) {
+    return std::make_shared<FunctionCallExpression>(
+        "SEARCH_SUBSTRING",
+        std::vector<Expression>{ColumnValueExp(ColumnName("si_t", col)),
+                                std::move(q)});
+  };
+  // `a` has 1 bigram ("al"), `b` has many bigrams ("quicksilver") so `si_b` is
+  // strictly more selective than the first-registered `si_a`.
+  const Expression both_filter = BinaryExpressionExp(
+      search_call("a", ConstantValueExp(Value("al"))), BinaryOperation::kAnd,
+      search_call("b", ConstantValueExp(Value("quicksilver"))));
+
+  // Unmeasured table: picks the more selective index (not the first) and marks
+  // the decision; narrowing preserves both choice and decided flag.
+  {
+    TransactionContext rtx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rtx.GetTable("si_t"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                          rtx.GetStats("si_t"));
+    ASSERT_FALSE(st->IsMeasured());
+    RuleContext rctx;
+    rctx.transaction = &rtx;
+    rctx.tables = {{"si_t", tbl}};
+    rctx.statistics = {{"si_t", st}};
+    Memo m;
+    const GroupId g = m.Build({"si_t"});
+    m.Get(g).filter = both_filter;
+
+    const auto alts = FindRule("full_scan")
+                          .Apply(m, g, m.Get(g).expressions.front(), {},
+                                 PhysicalProperties{}, rctx);
+    const FullScanPlan* fs = find_fs(alts);
+
+    ASSERT_NE(fs, nullptr);
+    EXPECT_TRUE(fs->SearchIndexDecided());
+    ASSERT_TRUE(fs->SearchIndex().has_value());
+    EXPECT_EQ(fs->SearchIndex()->index_name, "si_b");
+    EXPECT_EQ(fs->SearchIndex()->index_pos, 1U);
+    EXPECT_EQ(fs->SearchIndex()->query, "quicksilver");
+    EXPECT_TRUE(fs->SearchIndex()->exact);
+    EXPECT_NE(fs->ToString().find("search index: si_b"), std::string::npos);
+
+    const FullScanPlan narrowed(*fs, {0, 2});
+    EXPECT_TRUE(narrowed.SearchIndexDecided());
+    EXPECT_EQ(narrowed.SearchIndex(), fs->SearchIndex());
+
+    // Parameterized filter must not bake a stale query string or mark decided.
+    Memo pm;
+    const GroupId pg = pm.Build({"si_t"});
+    pm.Get(pg).filter = search_call(
+        "b", std::make_shared<ParameterSlot>(0, Value("quicksilver")));
+    const auto palts = FindRule("full_scan")
+                           .Apply(pm, pg, pm.Get(pg).expressions.front(), {},
+                                  PhysicalProperties{}, rctx);
+    const FullScanPlan* pfs = find_fs(palts);
+    ASSERT_NE(pfs, nullptr);
+    EXPECT_FALSE(pfs->SearchIndexDecided());
+    EXPECT_FALSE(pfs->SearchIndex().has_value());
+
+    // Preceding throwing conjunct blocks hoisting a later search index.
+    Memo tm;
+    const GroupId tg = tm.Build({"si_t"});
+    const Expression div_gt = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                            BinaryOperation::kDivide,
+                            ColumnValueExp(ColumnName("si_t", "id"))),
+        BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+    tm.Get(tg).filter = BinaryExpressionExp(
+        div_gt, BinaryOperation::kAnd,
+        search_call("b", ConstantValueExp(Value("quicksilver"))));
+    const auto talts = FindRule("full_scan")
+                           .Apply(tm, tg, tm.Get(tg).expressions.front(), {},
+                                  PhysicalProperties{}, rctx);
+    const FullScanPlan* tfs = find_fs(talts);
+    ASSERT_NE(tfs, nullptr);
+    EXPECT_TRUE(tfs->SearchIndexDecided());
+    EXPECT_FALSE(tfs->SearchIndex().has_value());
+  }
+
+  // Measured tiny table (4 rows): full scan beats search index startup cost, so
+  // decided=true with nullopt choice.
+  {
+    TransactionContext stx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(stx, "si_t"));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  {
+    TransactionContext rtx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rtx.GetTable("si_t"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                          rtx.GetStats("si_t"));
+    ASSERT_TRUE(st->IsMeasured());
+    RuleContext rctx;
+    rctx.transaction = &rtx;
+    rctx.tables = {{"si_t", tbl}};
+    rctx.statistics = {{"si_t", st}};
+    Memo m;
+    const GroupId g = m.Build({"si_t"});
+    m.Get(g).filter = search_call("b", ConstantValueExp(Value("quicksilver")));
+
+    const auto alts = FindRule("full_scan")
+                          .Apply(m, g, m.Get(g).expressions.front(), {},
+                                 PhysicalProperties{}, rctx);
+    const FullScanPlan* fs = find_fs(alts);
+
+    ASSERT_NE(fs, nullptr);
+    EXPECT_TRUE(fs->SearchIndexDecided());
+    EXPECT_FALSE(fs->SearchIndex().has_value());
+
+    // Measured empty table (0 rows): decided=true with nullopt choice.
+    auto empty_st = std::make_shared<TableStatistics>(st->ScaleToRows(0));
+    ASSERT_TRUE(empty_st->IsMeasured());
+    rctx.statistics = {{"si_t", empty_st}};
+    m.Get(g).filter = both_filter;
+    const auto ealts = FindRule("full_scan")
+                           .Apply(m, g, m.Get(g).expressions.front(), {},
+                                  PhysicalProperties{}, rctx);
+    const FullScanPlan* efs = find_fs(ealts);
+    ASSERT_NE(efs, nullptr);
+    EXPECT_TRUE(efs->SearchIndexDecided());
+    EXPECT_FALSE(efs->SearchIndex().has_value());
+
+    // Measured large table: picks the cheaper (more selective) search index.
+    auto large_st = std::make_shared<TableStatistics>(st->ScaleToRows(100000));
+    ASSERT_TRUE(large_st->IsMeasured());
+    rctx.statistics = {{"si_t", large_st}};
+    const auto lalts = FindRule("full_scan")
+                           .Apply(m, g, m.Get(g).expressions.front(), {},
+                                  PhysicalProperties{}, rctx);
+    const FullScanPlan* lfs = find_fs(lalts);
+    ASSERT_NE(lfs, nullptr);
+    EXPECT_TRUE(lfs->SearchIndexDecided());
+    ASSERT_TRUE(lfs->SearchIndex().has_value());
+    EXPECT_EQ(lfs->SearchIndex()->index_name, "si_b");
   }
 }
 
