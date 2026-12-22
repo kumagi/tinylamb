@@ -6881,4 +6881,142 @@ TEST_F(SqlEngineExtraTest, UnnestAndDmlSyncCeFeedbackStatsEpoch) {
   EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
 }
 
+TEST_F(SqlEngineExtraTest,
+       InlinedMultiRefCteReflattensAndPushesOuterWhereSoundly) {
+  auto ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE ip_a (k INT64 PRIMARY KEY, g INT64, v INT64)");
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE ip_b (k INT64 PRIMARY KEY, w INT64)");
+  std::string ins_a = "INSERT INTO ip_a VALUES ";
+  std::string ins_b = "INSERT INTO ip_b VALUES ";
+  for (int i = 1; i <= 100; ++i) {
+    if (i > 1) {
+      ins_a += ", ";
+      ins_b += ", ";
+    }
+    ins_a += "(" + std::to_string(i) + ", " + std::to_string(i % 5) + ", " +
+             std::to_string(i * 10) + ")";
+    ins_b += "(" + std::to_string(i) + ", " + std::to_string(i * 100) + ")";
+  }
+  RunSql(engine_.get(), &ctx, ins_a);
+  RunSql(engine_.get(), &ctx, ins_b);
+  RunSql(engine_.get(), &ctx, "ANALYZE ip_a");
+  RunSql(engine_.get(), &ctx, "ANALYZE ip_b");
+
+  auto explain_of = [&](const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), &ctx, "EXPLAIN " + sql)) {
+      out.append(r[0].type == ValueType::kVarChar ? r[0].AsStringView()
+                                                  : r[0].AsString());
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  // 1. Multi-table 2-ref CTE inlines and pushes c1.k = 1 / c2.k = 6 into each
+  //    derived branch (point IndexScan on ip_a, no SharedCteScan, no outer
+  //    Selection(c1.k = 1)).
+  const std::string join_cte_sql =
+      "WITH c AS ("
+      "  SELECT a.k AS k, a.g AS g, b.w AS w "
+      "  FROM ip_a a JOIN ip_b b ON a.k = b.k"
+      ") "
+      "SELECT c1.k, c2.w FROM c c1 JOIN c c2 ON c1.g = c2.g "
+      "WHERE c1.k = 1 AND c2.k = 6";
+  const std::string join_plan = explain_of(join_cte_sql);
+  EXPECT_EQ(join_plan.find("SharedCteScan"), std::string::npos) << join_plan;
+  EXPECT_NE(join_plan.find("a.k = 1"), std::string::npos) << join_plan;
+  EXPECT_NE(join_plan.find("a.k = 6"), std::string::npos) << join_plan;
+  EXPECT_EQ(join_plan.find("c1.k = 1"), std::string::npos) << join_plan;
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, join_cte_sql),
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{600})})}));
+
+  // 2. Mixed WITH (volatile CTE stays materialized so FlattenDerivedSources
+  //    cannot run): outer WHERE is still pushed into inlined single-table s.
+  const std::string mixed_sql =
+      "WITH m AS (SELECT k, RAND() AS r FROM ip_a WHERE k <= 2), "
+      "     s AS (SELECT k, v FROM ip_a) "
+      "SELECT s1.k, s2.v FROM m m1 JOIN m m2 ON m1.k = m2.k "
+      "JOIN s s1 ON s1.k = m1.k JOIN s s2 ON s2.k = m1.k "
+      "WHERE m1.r = m2.r AND s1.k = 1 AND s2.k = 1";
+  const std::string mixed_plan = explain_of(mixed_sql);
+  EXPECT_NE(mixed_plan.find("ip_a.k = 1"), std::string::npos) << mixed_plan;
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, mixed_sql),
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})}));
+
+  // 3. Single-ref CTE with LIMIT must NOT receive pushed outer WHERE.
+  const std::string limit_sql =
+      "WITH c AS (SELECT k, v FROM ip_a ORDER BY k LIMIT 1) "
+      "SELECT c.k FROM c WHERE c.k = 50";
+  EXPECT_TRUE(RunSql(engine_.get(), &ctx, limit_sql).empty());
+
+  // 4. Nullable side of LEFT JOIN must NOT receive IS NULL predicate pushdown:
+  //    l(1) matches c1(1), so pushing `c1.k IS NULL` into c1 would empty c1
+  //    and falsely emit the null-padded row (1).
+  const std::string lj_sql =
+      "WITH c AS ("
+      "  SELECT a.k AS k, b.w AS w FROM ip_a a JOIN ip_b b ON a.k = b.k"
+      ") "
+      "SELECT l.k FROM ip_a l LEFT JOIN c c1 ON l.k = c1.k "
+      "WHERE l.k = 1 AND c1.k IS NULL";
+  EXPECT_TRUE(RunSql(engine_.get(), &ctx, lj_sql).empty());
+
+  // 5. Keyless global aggregate CTE must NOT push predicate below COUNT(*).
+  const std::string glob_sql =
+      "WITH c AS (SELECT COUNT(*) AS cnt FROM ip_a) "
+      "SELECT c.cnt FROM c WHERE c.cnt = 0";
+  EXPECT_TRUE(RunSql(engine_.get(), &ctx, glob_sql).empty());
+
+  // 6. Multi-table CTE with 1-ref global agg + outer filter, and throwing
+  //    predicate on a 0-row join must not be pushed ahead of the join.
+  const std::string throw_sql =
+      "WITH c AS ("
+      "  SELECT a.k AS k, a.g AS g, b.w AS w "
+      "  FROM ip_a a JOIN ip_b b ON a.k = b.k"
+      ") "
+      "SELECT c1.k FROM c c1 JOIN c c2 ON c1.k = c2.k + 1000 "
+      "WHERE c1.k = 1 AND c2.k = 5 AND DIV(10, c2.g) > 0";
+  EXPECT_TRUE(RunSql(engine_.get(), &ctx, throw_sql).empty());
+
+  // 7. A remaining CTE shadowing a base table with a different collation/type
+  //    must NOT let build_stmt_schema consult the base table's schema when
+  //    deciding whether to push outer WHERE below a grouped derived source.
+  RunSql(engine_.get(), &ctx, "CREATE TABLE ip_sh (k STRING)");
+  RunSql(engine_.get(), &ctx, "INSERT INTO ip_sh VALUES ('only_base')");
+  RunSql(engine_.get(), &ctx, "CREATE TABLE ip_ci (s STRING COLLATE 'und:ci')");
+  RunSql(engine_.get(), &ctx, "INSERT INTO ip_ci VALUES ('a'), ('A'), ('b')");
+  RunSql(engine_.get(), &ctx, "ANALYZE ip_sh");
+  RunSql(engine_.get(), &ctx, "ANALYZE ip_ci");
+  const auto make_shadow_sql = [](const std::string& pred) {
+    return "WITH ip_sh AS (SELECT s AS k FROM ip_ci WHERE RAND() >= 0.0), "
+           "     inl AS (SELECT k FROM ip_a) "
+           "SELECT d.cnt FROM "
+           "  (SELECT k, COUNT(*) AS cnt FROM ip_sh GROUP BY k) d "
+           "CROSS JOIN inl i1 CROSS JOIN inl i2 "
+           "WHERE i1.k = 1 AND i2.k = 1 AND " +
+           pred;
+  };
+  const std::string sh_eq_sql = make_shadow_sql("d.k = 'a'");
+  const std::string sh_plan = explain_of(sh_eq_sql);
+  EXPECT_NE(sh_plan.find("ip_a.k = 1"), std::string::npos) << sh_plan;
+  const size_t agg_pos = sh_plan.find("HashAggregate:");
+  ASSERT_NE(agg_pos, std::string::npos) << sh_plan;
+  EXPECT_EQ(sh_plan.find("\"a\"", agg_pos), std::string::npos) << sh_plan;
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, sh_eq_sql),
+            (std::vector<Row>{Row({Value(int64_t{2})})}));
+  const auto sh_lo =
+      RunSql(engine_.get(), &ctx, make_shadow_sql("CAST(d.k AS BYTES) = b'a'"));
+  const auto sh_hi =
+      RunSql(engine_.get(), &ctx, make_shadow_sql("CAST(d.k AS BYTES) = b'A'"));
+  for (const Row& r : sh_lo) {
+    EXPECT_EQ(r[0], Value(int64_t{2}));
+  }
+  for (const Row& r : sh_hi) {
+    EXPECT_EQ(r[0], Value(int64_t{2}));
+  }
+  EXPECT_GE(sh_lo.size() + sh_hi.size(), 1U);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

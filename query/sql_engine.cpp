@@ -8748,13 +8748,64 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return found;
     };
 
+    unordered_map<string, size_t> enclosing_with_names;
+    struct WithShadowScope {
+      unordered_map<string, size_t>* map;
+      vector<string> keys;
+      WithShadowScope(unordered_map<string, size_t>* m, const SelStmt& st)
+          : map(m) {
+        if (st.WithQueries().empty()) {
+          return;
+        }
+        keys.reserve(st.WithQueries().size());
+        for (const auto& [wn, _] : st.WithQueries()) {
+          string lw = AsciiToLower(wn);
+          ++(*map)[lw];
+          keys.push_back(std::move(lw));
+        }
+      }
+      WithShadowScope(const WithShadowScope&) = delete;
+      WithShadowScope& operator=(const WithShadowScope&) = delete;
+      ~WithShadowScope() {
+        for (const string& k : keys) {
+          if (const auto it = map->find(k);
+              it != map->end() && --it->second == 0) {
+            map->erase(it);
+          }
+        }
+      }
+    };
+
     auto build_stmt_schema = [&](const SelStmt& st) -> optional<Schema> {
       if (st.Sources().empty()) {
         return Schema{};
       }
+      const auto is_shadowed_cte = [&](const string& tname) {
+        if (enclosing_with_names.contains(AsciiToLower(tname))) {
+          return true;
+        }
+        if (rg::any_of(cte_names,
+                       [&](const string& n) { return EqCi(n, tname); })) {
+          return true;
+        }
+        if (rg::any_of(sel.WithQueries(),
+                       [&](const auto& kv) { return EqCi(kv.first, tname); })) {
+          return true;
+        }
+        if (rg::any_of(st.WithQueries(),
+                       [&](const auto& kv) { return EqCi(kv.first, tname); })) {
+          return true;
+        }
+        return rg::any_of(inherited_shared_ctes_, [&](const auto& kv) {
+          return EqCi(kv.first, tname);
+        });
+      };
       if (st.Sources().size() == 1 && !st.Sources()[0].query &&
           !st.Sources()[0].table.empty()) {
         const SelSrc& s0 = st.Sources()[0];
+        if (is_shadowed_cte(s0.table)) {
+          return nullopt;
+        }
         if (auto tbl_or = ctx.GetTable(s0.table);
             tbl_or.HasValue() && tbl_or.Value()) {
           const Schema& sc = tbl_or.Value()->GetSchema();
@@ -8773,7 +8824,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       vector<Column> cols;
       for (const SelSrc& s : st.Sources()) {
-        if (s.query || s.table.empty()) {
+        if (s.query || s.table.empty() || is_shadowed_cte(s.table)) {
           return nullopt;
         }
         auto tbl_or = ctx.GetTable(s.table);
@@ -8792,6 +8843,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
 
     auto stmt_has_fallible_expr = [&](const auto& self,
                                       const SelStmt& st) -> bool {
+      WithShadowScope with_scope(&enclosing_with_names, st);
       const optional<Schema> sc = build_stmt_schema(st);
       bool fallible = false;
       for_each_stmt_expr(st, [&](const Expr& e) {
@@ -9748,6 +9800,362 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     if (any_inlined) {
       sel = std::move(cand);
+      // Re-evaluate CTE coverage and re-flatten newly inlined derived sources,
+      // then push pure non-throwing outer WHERE conjuncts into any remaining
+      // non-flattenable derived sources (e.g. multi-table joins, grouped CTEs,
+      // DISTINCT, or mixed-WITH queries) so execution matches the pushdown
+      // selectivity assumed by DecideCteMaterialization.
+      LiftRecursiveCtes(ctx, &sel, &lifted);
+      (void)FlattenDerivedSources(&sel, ctx, &lifted);
+      auto push_outer_where_into_derived = [&](const auto& self,
+                                               SelStmt* target) -> bool {
+        if (target == nullptr) {
+          return false;
+        }
+        WithShadowScope with_scope(&enclosing_with_names, *target);
+        bool changed = false;
+        if (!target->Sources().empty()) {
+          vector<SelSrc> srcs = target->Sources();
+          bool srcs_changed = false;
+          const bool any_nested = rg::any_of(srcs, [](const SelSrc& s) {
+            return s.from_nested_join || !s.nested_sources.empty();
+          });
+          if (target->WhereClause() && !any_nested) {
+            vector<Expr> conjs = SplitConjuncts(target->WhereClause());
+            vector<bool> pushed(conjs.size(), false);
+            const bool single_src = srcs.size() == 1;
+            unordered_map<string, size_t> alias_counts;
+            for (const SelSrc& s : srcs) {
+              const string eff = AsciiToLower(SourceEffectiveName(s));
+              if (!eff.empty()) {
+                ++alias_counts[eff];
+              }
+            }
+            for (size_t si = 0; si < srcs.size(); ++si) {
+              SelSrc& s = srcs[si];
+              if (!s.query || s.alias.empty() || !s.table.empty() || s.unnest ||
+                  s.is_lateral || s.sample.has_value() ||
+                  s.vector_search.has_value() || s.from_nested_join ||
+                  !s.nested_sources.empty() || !s.using_columns.empty() ||
+                  alias_counts[AsciiToLower(s.alias)] != 1) {
+                continue;
+              }
+              if (si > 0 && s.join_type != JT::kCross &&
+                  s.join_type != JT::kInner) {
+                continue;
+              }
+              bool null_padded_later = false;
+              for (size_t sj = si + 1; sj < srcs.size(); ++sj) {
+                if (srcs[sj].join_type == JT::kRight ||
+                    srcs[sj].join_type == JT::kFull) {
+                  null_padded_later = true;
+                  break;
+                }
+              }
+              if (null_padded_later) {
+                continue;
+              }
+              const SelStmt& dq = *s.query;
+              if (dq.Sources().empty() || HasSetOps(dq) || dq.HasDistinctOn() ||
+                  dq.AsStruct() || dq.ForUpdate() || dq.HasLimit() ||
+                  dq.Offset() != 0 || dq.WithTies() || dq.Qualify() ||
+                  !dq.GroupingSets().empty() || !dq.GroupingSetKeys().empty() ||
+                  dq.IsGroupAll() || dq.IsGroupByAll() ||
+                  rd::HasWindowFunctions(dq) ||
+                  rd::StatementContainsVolatileFunction(dq) ||
+                  stmt_has_table_sample(stmt_has_table_sample, dq) ||
+                  sr::SelectListHasStarOrModifiers(dq) ||
+                  (dq.GroupBy().empty() &&
+                   (HasAnySelectAggregate(dq) || dq.Having())) ||
+                  rg::any_of(dq.Sources(), [](const SelSrc& ds) {
+                    return ds.vector_search.has_value();
+                  })) {
+                continue;
+              }
+              const bool is_dedup = !dq.GroupBy().empty() || dq.Distinct();
+              const optional<Schema> inner_sc = build_stmt_schema(dq);
+              if (is_dedup && !inner_sc.has_value()) {
+                continue;
+              }
+              const auto resolve_unique_inner =
+                  [&](const CN& cn) -> const Column* {
+                if (!inner_sc.has_value()) {
+                  return nullptr;
+                }
+                const Column* hit = nullptr;
+                for (slot_t ci = 0; ci < inner_sc->ColumnCount(); ++ci) {
+                  const Column& col = inner_sc->GetColumn(ci);
+                  if (!EqCi(col.Name().name, cn.name)) {
+                    continue;
+                  }
+                  if (!cn.schema.empty() &&
+                      !EqCi(col.Name().schema, cn.schema) &&
+                      !(dq.Sources().size() == 1 &&
+                        EqCi(inner_sc->Name(), cn.schema))) {
+                    continue;
+                  }
+                  if (hit != nullptr) {
+                    return nullptr;
+                  }
+                  hit = &col;
+                }
+                return hit;
+              };
+              const auto is_group_key_col = [&](const CN& cn) -> bool {
+                return rg::any_of(dq.GroupBy(), [&](const Expr& gk) {
+                  if (!gk || gk->Type() != TT::kColumnValue) {
+                    return false;
+                  }
+                  const CN& gcn = AsCol(gk);
+                  if (!EqCi(gcn.name, cn.name)) {
+                    return false;
+                  }
+                  if (gcn.schema.empty() &&
+                      rg::any_of(dq.SelectList(), [&](const NamedExpr& ne) {
+                        if (ne.name.empty() || !EqCi(ne.name, gcn.name)) {
+                          return false;
+                        }
+                        if (!ne.expression ||
+                            ne.expression->Type() != TT::kColumnValue) {
+                          return true;
+                        }
+                        const CN& ncn = AsCol(ne.expression);
+                        if (!EqCi(ncn.name, cn.name)) {
+                          return true;
+                        }
+                        return !ncn.schema.empty() && !cn.schema.empty() &&
+                               !EqCi(ncn.schema, cn.schema);
+                      })) {
+                    return false;
+                  }
+                  if (gcn.schema.empty() || cn.schema.empty()) {
+                    return dq.Sources().size() == 1 ||
+                           (gcn.schema.empty() && cn.schema.empty());
+                  }
+                  return EqCi(gcn.schema, cn.schema);
+                });
+              };
+              const auto is_repr_exact_dedup_col = [](const Column& col) {
+                if (col.GetCollation() != 0 || col.IsVector()) {
+                  return false;
+                }
+                const VT t = col.Type();
+                return t == VT::kInt64 || t == VT::kDate || t == VT::kTime ||
+                       t == VT::kTimestamp || t == VT::kDatetime ||
+                       t == VT::kVarChar || t == VT::kBytes;
+              };
+              unordered_map<string, CN> out_map;
+              unordered_set<string> out_seen;
+              for (const NamedExpr& ne : dq.SelectList()) {
+                const string oname = sr::ExplicitOrColumnOutputName(ne);
+                if (oname.empty()) {
+                  continue;
+                }
+                const string okey = AsciiToLower(oname);
+                if (!out_seen.insert(okey).second) {
+                  out_map.erase(okey);
+                  continue;
+                }
+                if (!ne.expression ||
+                    ne.expression->Type() != TT::kColumnValue) {
+                  continue;
+                }
+                const CN& cn = AsCol(ne.expression);
+                if (cn.name.empty() || cn.name == "*") {
+                  continue;
+                }
+                if (!dq.GroupBy().empty() && !is_group_key_col(cn)) {
+                  continue;
+                }
+                if (inner_sc.has_value()) {
+                  const Column* col = resolve_unique_inner(cn);
+                  if (col == nullptr ||
+                      (is_dedup && !is_repr_exact_dedup_col(*col))) {
+                    continue;
+                  }
+                }
+                out_map.emplace(okey, cn);
+              }
+              if (out_map.empty()) {
+                continue;
+              }
+              vector<Expr> to_push;
+              for (size_t ci = 0; ci < conjs.size(); ++ci) {
+                if (pushed[ci] || !conjs[ci]) {
+                  continue;
+                }
+                const Expr& conj = conjs[ci];
+                if (ContainsParameterSlot(conj) || ContainsVolatileCall(conj) ||
+                    sr::ContainsQueryExpression(conj)) {
+                  continue;
+                }
+                const auto touched = conj->TouchedColumns();
+                if (touched.empty()) {
+                  continue;
+                }
+                bool all_mapped = true;
+                for (const CN& cn : touched) {
+                  if (!((single_src && cn.schema.empty()) ||
+                        EqCi(cn.schema, s.alias)) ||
+                      !out_map.contains(AsciiToLower(cn.name))) {
+                    all_mapped = false;
+                    break;
+                  }
+                }
+                if (!all_mapped) {
+                  continue;
+                }
+                Expr rewritten = MapExpression(
+                    conj,
+                    [](const Expr& n) {
+                      return n && n->Type() != TT::kQueryExp &&
+                             n->Type() != TT::kLambdaExp;
+                    },
+                    [&](const Expr& n) -> Expr {
+                      if (!n || n->Type() != TT::kColumnValue) {
+                        return n;
+                      }
+                      const CN& cn = AsCol(n);
+                      const auto it = out_map.find(AsciiToLower(cn.name));
+                      if (it == out_map.end() ||
+                          !((single_src && cn.schema.empty()) ||
+                            EqCi(cn.schema, s.alias))) {
+                        return n;
+                      }
+                      return ColumnValueExp(it->second);
+                    });
+                const bool safe = inner_sc.has_value()
+                                      ? SafeToReduceEvaluationCountWithSchema(
+                                            rewritten, *inner_sc)
+                                      : SafeToReduceEvaluationCount(rewritten);
+                if (!safe) {
+                  continue;
+                }
+                to_push.push_back(std::move(rewritten));
+                pushed[ci] = true;
+              }
+              if (!to_push.empty()) {
+                auto qcopy = make_shared<SelStmt>(dq);
+                vector<Expr> inner_conjs =
+                    qcopy->WhereClause() ? SplitConjuncts(qcopy->WhereClause())
+                                         : vector<Expr>{};
+                for (Expr& p : to_push) {
+                  inner_conjs.push_back(std::move(p));
+                }
+                qcopy->SetWhereClause(CombineConjuncts(inner_conjs));
+                s.query = std::move(qcopy);
+                srcs_changed = true;
+              }
+            }
+            if (rg::any_of(pushed, [](bool b) { return b; })) {
+              vector<Expr> remaining;
+              remaining.reserve(conjs.size());
+              for (size_t ci = 0; ci < conjs.size(); ++ci) {
+                if (!pushed[ci]) {
+                  remaining.push_back(std::move(conjs[ci]));
+                }
+              }
+              target->SetWhereClause(
+                  remaining.empty() ? Expr{} : CombineConjuncts(remaining));
+              changed = true;
+            }
+          }
+          for (SelSrc& s : srcs) {
+            if (s.query &&
+                (HasSetOps(*s.query) || !s.query->WithQueries().empty() ||
+                 rg::any_of(s.query->Sources(), [](const SelSrc& ds) {
+                   return ds.query != nullptr;
+                 }))) {
+              auto qcopy = make_shared<SelStmt>(*s.query);
+              if (self(self, qcopy.get())) {
+                s.query = std::move(qcopy);
+                srcs_changed = true;
+              }
+            }
+          }
+          if (srcs_changed) {
+            target->SetSources(std::move(srcs));
+            changed = true;
+          }
+        }
+        for (const string& wn : target->WithQueryOrder()) {
+          const auto wit = target->WithQueries().find(wn);
+          if (wit != target->WithQueries().end() && wit->second) {
+            auto wcopy = make_shared<SelStmt>(*wit->second);
+            if (self(self, wcopy.get())) {
+              target->ReplaceWithQuery(wn, std::move(wcopy));
+              changed = true;
+            }
+          }
+        }
+        auto orig_tree = target->GetSetOperationTree();
+        bool union_changed = false;
+        if (!target->UnionAll().empty()) {
+          vector<shared_ptr<SelStmt>> new_brs;
+          new_brs.reserve(target->UnionAll().size());
+          for (const auto& br : target->UnionAll()) {
+            if (br) {
+              auto bcopy = make_shared<SelStmt>(*br);
+              if (self(self, bcopy.get())) {
+                new_brs.push_back(std::move(bcopy));
+                union_changed = true;
+              } else {
+                new_brs.push_back(br);
+              }
+            } else {
+              new_brs.push_back(nullptr);
+            }
+          }
+          if (union_changed) {
+            const auto kinds = target->SetOperationKinds();
+            const bool udist = target->UnionDistinct();
+            const bool ubyname = target->UnionByName();
+            vector<SetOperationMatch> matches;
+            matches.reserve(new_brs.size());
+            for (size_t i = 0; i < new_brs.size(); ++i) {
+              matches.push_back(target->MatchFor(i));
+            }
+            target->ClearUnionAll();
+            for (size_t i = 0; i < new_brs.size(); ++i) {
+              target->AddSetOperation(
+                  i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
+                  std::move(new_brs[i]), matches[i]);
+            }
+            if (udist) {
+              target->MarkUnionDistinct(ubyname);
+            }
+            changed = true;
+          }
+        }
+        if (orig_tree) {
+          auto tcopy = make_shared<SetOperationTree>(*orig_tree);
+          bool tree_changed = false;
+          if (tcopy->first) {
+            auto fcopy = make_shared<SelStmt>(*tcopy->first);
+            if (self(self, fcopy.get())) {
+              tcopy->first = std::move(fcopy);
+              tree_changed = true;
+            }
+          }
+          for (auto& br : tcopy->branches) {
+            if (br) {
+              auto bcopy = make_shared<SelStmt>(*br);
+              if (self(self, bcopy.get())) {
+                br = std::move(bcopy);
+                tree_changed = true;
+              }
+            }
+          }
+          if (tree_changed || union_changed) {
+            target->SetSetOperationTree(std::move(tcopy));
+            changed = true;
+          }
+        }
+        return changed;
+      };
+      (void)push_outer_where_into_derived(push_outer_where_into_derived, &sel);
+      unnest_join_needs_relational =
+          compute_unnest_join_needs_relational(has_unnest, sel.Sources());
       if (sel.WhereClause() && rd::ContainsQuery(sel.WhereClause())) {
         (void)DecorrelateGroupedSubqueries(&sel, ctx);
       }

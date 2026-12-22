@@ -191,11 +191,13 @@ ARRAY<STRUCT<sale_id INT64, tier STRING, category STRING>>[
 ]
 ==
 
-# Single-use CTE gold is inlined instead of materialized as SharedCteScan.
+# Single-use CTE gold is inlined and flattened instead of materialized as
+# SharedCteScan or kept behind a Rename barrier.
 [mode=explain]
 [plan_not_contains=SharedCteScan]
-[plan_contains=Rename: gold]
+[plan_not_contains=Rename: gold]
 [plan_contains=PartitionedHashJoin]
+[plan_contains=opt_dim_customer.tier = "gold"]
 [name=self_contained_star_branches_share_dimension_scan]
 WITH gold AS (
   SELECT f.sale_id, f.revenue

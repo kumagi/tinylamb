@@ -269,12 +269,16 @@ SELECT n, kind FROM numbers_view WHERE n = 3
 ARRAY<STRUCT<n INT64, kind STRING>>[{3, "odd"}]
 ==
 
-# Single-use CTE joined_cte is inlined; consumer applies the outer predicate.
+# Single-use CTE joined_cte is inlined and flattened; the outer predicate
+# pushes into both base-table index scans.
 [mode=explain]
 [plan_not_contains=SharedCteScan]
-[plan_contains=LookupJoin]
+[plan_not_contains=Rename: joined_cte]
 [plan_not_contains=ValuesExecutor]
-[plan_contains=(joined_cte.n = 2)]
+[plan_contains=IndexScan: opt_numbers]
+[plan_contains=(opt_numbers.n = 2)]
+[plan_contains=IndexOnlyScan: opt_small]
+[plan_contains=(opt_small.n = 2)]
 [plan_not_contains=CteOrMissingScan]
 [name=single_use_cte_join_filters_above_shared_input]
 WITH joined_cte AS (
