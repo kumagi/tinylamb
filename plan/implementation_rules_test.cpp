@@ -1763,14 +1763,19 @@ TEST_F(ImplementationRulesTest,
   const auto partial = FindRule("aggregation")
                            .Apply(m, ga, make_le(gl, PartialAggMode::kPartial),
                                   {ch}, PhysicalProperties{}, rctx);
+  const auto combine = FindRule("aggregation")
+                           .Apply(m, ga, make_le(gl, PartialAggMode::kCombine),
+                                  {ch}, PhysicalProperties{}, rctx);
   const auto fin = FindRule("aggregation")
                        .Apply(m, ga, make_le(gl, PartialAggMode::kFinal), {ch},
                               PhysicalProperties{}, rctx);
 
   ASSERT_FALSE(plain.empty());
   ASSERT_FALSE(partial.empty());
+  ASSERT_FALSE(combine.empty());
   ASSERT_FALSE(fin.empty());
   EXPECT_GE(partial[0].local_cost, plain[0].local_cost * 3.0);
+  EXPECT_DOUBLE_EQ(combine[0].local_cost, partial[0].local_cost);
   EXPECT_GE(fin[0].local_cost, plain[0].local_cost * 3.0);
 }
 

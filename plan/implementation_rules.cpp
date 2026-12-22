@@ -5748,7 +5748,8 @@ Alts ImplAggregation(const RuleArgs& a) {
                   : 0.0;
       if (ag.GetPartialMode() != PartialAggMode::kNone) {
         has_partial_mode = true;
-        if (ag.GetPartialMode() == PartialAggMode::kPartial) {
+        if (ag.GetPartialMode() == PartialAggMode::kPartial ||
+            ag.GetPartialMode() == PartialAggMode::kCombine) {
           ++partial_state_aggs;
         }
       }

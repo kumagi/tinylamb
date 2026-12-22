@@ -3871,8 +3871,9 @@ TEST(CascadesTest, EagerAggInnerJoinCrossTableGroupByWithNonUniquePartner) {
 }
 
 TEST(CascadesTest, CloneAggregatePreservesPartialMode) {
-  for (PartialAggMode mode : {PartialAggMode::kNone, PartialAggMode::kPartial,
-                              PartialAggMode::kFinal}) {
+  for (PartialAggMode mode :
+       {PartialAggMode::kNone, PartialAggMode::kPartial,
+        PartialAggMode::kCombine, PartialAggMode::kFinal}) {
     AggregateExpression src(AggregationType::kSum, ColumnValueExp("v"), false);
     src.SetPartialMode(mode);
     src.SetArrayElementSqlType("UINT64");
@@ -3892,6 +3893,9 @@ TEST(CascadesTest, CloneAggregatePreservesPartialMode) {
     return rule_detail::ExpressionIdentity(a);
   };
   EXPECT_NE(make_id(PartialAggMode::kNone), make_id(PartialAggMode::kPartial));
+  EXPECT_NE(make_id(PartialAggMode::kPartial),
+            make_id(PartialAggMode::kCombine));
+  EXPECT_NE(make_id(PartialAggMode::kCombine), make_id(PartialAggMode::kFinal));
   EXPECT_NE(make_id(PartialAggMode::kPartial), make_id(PartialAggMode::kFinal));
   EXPECT_NE(make_id(PartialAggMode::kNone), make_id(PartialAggMode::kFinal));
 }

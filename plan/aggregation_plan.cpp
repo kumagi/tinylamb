@@ -319,16 +319,18 @@ Schema AggregationPlan::GenerateSchema() const {
       t = ExprValueType(a.expression, in, ValueType::kInt64);
     } else if (a.expression) {
       const auto& e = a.expression->AsAggregateExpression();
-      if (e.GetPartialMode() == PartialAggMode::kPartial) {
+      if (e.GetPartialMode() == PartialAggMode::kPartial ||
+          e.GetPartialMode() == PartialAggMode::kCombine) {
         cols.emplace_back(a.name, ValueType::kBytes);
         continue;
       }
       if (e.GetPartialMode() == PartialAggMode::kFinal) {
         const std::string& elem = e.ArrayElementSqlType();
+        const bool is_numeric = elem == "NUMERIC" || elem == "BIGNUMERIC";
         if (e.GetType() == AggregationType::kSum) {
           if (elem == "FLOAT64" || elem == "DOUBLE") {
             cols.emplace_back(a.name, ValueType::kDouble);
-          } else if (elem == "NUMERIC") {
+          } else if (is_numeric) {
             cols.emplace_back(a.name, ValueType::kNumeric);
           } else {
             Column col(a.name, ValueType::kInt64);
@@ -340,8 +342,8 @@ Schema AggregationPlan::GenerateSchema() const {
           continue;
         }
         if (e.GetType() == AggregationType::kAvg) {
-          cols.emplace_back(a.name, elem == "NUMERIC" ? ValueType::kNumeric
-                                                      : ValueType::kDouble);
+          cols.emplace_back(
+              a.name, is_numeric ? ValueType::kNumeric : ValueType::kDouble);
           continue;
         }
       }

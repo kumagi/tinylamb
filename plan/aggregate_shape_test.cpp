@@ -1610,6 +1610,14 @@ TEST_F(AggregateShapeTest, SumPreservesUnsignedAndPartialAggSchemaTypes) {
                       PartialAggMode::kFinal, "INT64")},
       {"fn", make_agg(AggregationType::kAvg, ColumnValueExp("n"),
                       PartialAggMode::kFinal, "NUMERIC")},
+      {"ci", make_agg(AggregationType::kSum, ColumnValueExp("pi"),
+                      PartialAggMode::kCombine, "INT64")},
+      {"cn", make_agg(AggregationType::kAvg, ColumnValueExp("n"),
+                      PartialAggMode::kCombine, "NUMERIC")},
+      {"fbn_sum", make_agg(AggregationType::kSum, ColumnValueExp("n"),
+                           PartialAggMode::kFinal, "BIGNUMERIC")},
+      {"fbn_avg", make_agg(AggregationType::kAvg, ColumnValueExp("n"),
+                           PartialAggMode::kFinal, "BIGNUMERIC")},
   };
   const HashAggregatePlan plan(leaf, aggs);
   const Schema& out = plan.GetSchema();
@@ -1632,6 +1640,10 @@ TEST_F(AggregateShapeTest, SumPreservesUnsignedAndPartialAggSchemaTypes) {
   EXPECT_EQ(out.GetColumn(9).Type(), ValueType::kDouble);
   EXPECT_EQ(out.GetColumn(10).Type(), ValueType::kDouble);
   EXPECT_EQ(out.GetColumn(11).Type(), ValueType::kNumeric);
+  EXPECT_EQ(out.GetColumn(12).Type(), ValueType::kBytes);
+  EXPECT_EQ(out.GetColumn(13).Type(), ValueType::kBytes);
+  EXPECT_EQ(out.GetColumn(14).Type(), ValueType::kNumeric);
+  EXPECT_EQ(out.GetColumn(15).Type(), ValueType::kNumeric);
 }
 
 }  // namespace tinylamb
