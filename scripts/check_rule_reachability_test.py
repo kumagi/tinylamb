@@ -185,6 +185,140 @@ class CheckRuleReachabilityTest(unittest.TestCase):
     self.assertEqual(list(out2.keys()), ["q1"])
     self.assertEqual([e["query"] for e in err2], ["q2"])
 
+  def test_expected_shadowed_rules_strict_stale_and_expiry(self):
+    shadowed = {
+        "cbo:old_assoc": rr.ShadowedRule(
+            due_phase=3,
+            source_file="plan/rules.cpp",
+            reason="shadowed by join_enumeration; remove in 3-C",
+        ),
+    }
+    base = {"counts": {"cbo": {"old_assoc": 1, "join_enumeration": 2}}}
+    blocks_ok = {"q1": "Applied rules: join_enumeration\n"}
+    blocks_refired = {"q1": "Applied rules: join_enumeration,old_assoc\n"}
+    base_unlisted = {"counts": {"cbo": {"old_assoc": 1, "other_rule": 1}}}
+
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      src = root / "plan" / "rules.cpp"
+      src.parent.mkdir(parents=True)
+      src.write_text('void Reg() { add("old_assoc", fn); }\n', encoding="utf-8")
+
+      rep_ok = rr.evaluate_reachability(
+          blocks_ok,
+          baseline=base,
+          expected_shadowed=shadowed,
+          strict_stale=True,
+          phase=0,
+          root=root,
+      )
+      rep_unlisted = rr.evaluate_reachability(
+          blocks_ok,
+          baseline=base_unlisted,
+          expected_shadowed=shadowed,
+          strict_stale=True,
+          phase=0,
+          root=root,
+      )
+      rep_refired_note = rr.evaluate_reachability(
+          blocks_refired,
+          baseline=base,
+          expected_shadowed=shadowed,
+          strict_stale=False,
+          root=root,
+      )
+      rep_refired_strict = rr.evaluate_reachability(
+          blocks_refired,
+          baseline=base,
+          expected_shadowed=shadowed,
+          strict_stale=True,
+          root=root,
+      )
+      rep_expired = rr.evaluate_reachability(
+          blocks_ok,
+          baseline=base,
+          expected_shadowed=shadowed,
+          strict_stale=True,
+          phase=3,
+          root=root,
+      )
+
+      src.write_text(
+          '// removed add("old_assoc", fn);\n/* "old_assoc" */\n',
+          encoding="utf-8",
+      )
+      rep_deleted_strict = rr.evaluate_reachability(
+          blocks_ok,
+          baseline=base,
+          expected_shadowed=shadowed,
+          strict_stale=True,
+          phase=0,
+          root=root,
+      )
+      src.unlink()
+      rep_missing_file = rr.evaluate_reachability(
+          blocks_ok,
+          expected_shadowed=shadowed,
+          strict_stale=True,
+          root=root,
+      )
+
+    self.assertTrue(rep_ok["ok"], rep_ok["failures"])
+    self.assertEqual([s["rule"] for s in rep_ok["shadowed_suppressed"]], ["cbo:old_assoc"])
+    self.assertEqual(rep_ok["stale_shadowed"], [])
+    self.assertTrue(any("expected shadowed rule: cbo:old_assoc" in n for n in rep_ok["notes"]))
+
+    self.assertFalse(rep_unlisted["ok"])
+    self.assertEqual(
+        rep_unlisted["failures"],
+        ["rule reachability regressed: cbo:other_rule (1 -> 0)"],
+    )
+
+    self.assertTrue(rep_refired_note["ok"])
+    self.assertEqual(rep_refired_note["stale_shadowed"], ["cbo:old_assoc"])
+    self.assertFalse(rep_refired_strict["ok"])
+    self.assertTrue(any("re-fired 1x" in f for f in rep_refired_strict["failures"]))
+
+    self.assertFalse(rep_expired["ok"])
+    self.assertEqual(rep_expired["expired_shadowed"], ["cbo:old_assoc"])
+    self.assertEqual(rep_expired["shadowed_suppressed"], [])
+    self.assertTrue(any("expired EXPECTED_SHADOWED_RULES" in f for f in rep_expired["failures"]))
+    self.assertTrue(any("regressed: cbo:old_assoc" in f for f in rep_expired["failures"]))
+
+    self.assertFalse(rep_deleted_strict["ok"])
+    self.assertEqual(rep_deleted_strict["stale_shadowed"], ["cbo:old_assoc"])
+    self.assertTrue(any("deleted" in f for f in rep_deleted_strict["failures"]))
+
+    self.assertFalse(rep_missing_file["ok"])
+    self.assertEqual(rep_missing_file["stale_shadowed"], ["cbo:old_assoc"])
+
+  def test_live_expected_shadowed_rules_are_annotated_and_present(self):
+    blocks = {"q1": "Applied rules: join_enumeration\n"}
+    base_counts: dict[str, dict[str, int]] = {}
+    for key in rr.EXPECTED_SHADOWED_RULES:
+      cat, rname = key.split(":", 1)
+      base_counts.setdefault(cat, {})[rname] = 1
+
+    rep = rr.evaluate_reachability(
+        blocks,
+        baseline={"counts": base_counts},
+        strict_stale=True,
+        phase=0,
+        root=rr.ROOT,
+    )
+
+    self.assertTrue(rep["ok"], rep["failures"])
+    self.assertEqual(rep["stale_shadowed"], [])
+    self.assertEqual(
+        len(rep["shadowed_suppressed"]), len(rr.EXPECTED_SHADOWED_RULES)
+    )
+    for key, entry in rr.EXPECTED_SHADOWED_RULES.items():
+      cat, rname = key.split(":", 1)
+      self.assertIn(cat, rr.CATEGORIES)
+      self.assertTrue(rname)
+      self.assertTrue(entry.reason.strip())
+      self.assertTrue(0 <= entry.due_phase <= 5)
+
 
 if __name__ == "__main__":
   unittest.main()

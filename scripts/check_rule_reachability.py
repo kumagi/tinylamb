@@ -39,7 +39,10 @@ synthetic Memo) through a built `tinylamb` CLI binary, OR parses pre-captured
   3. With `--check-doc`, cross-checks `lamb` firing counts against the status
      column (`実態` / `状態` / `Status`) of `docs/ir/77-optimization-rules.md`
      (`実SQL発火済` / `部分` / `未接続` / `未着手`).
-  4. With `--baseline <json>`, fails if any previously firing rule drops to 0.
+  4. With `--baseline <json>`, fails if any previously firing rule drops to 0,
+     except explicit, reason+phase-annotated `EXPECTED_SHADOWED_RULES` entries
+     (checked for re-firing or source deletion under `--strict-stale`, and for
+     expiry under `--phase N`).
   5. With `--report-only`, always exits 0 (while still recording discrepancies).
 """
 
@@ -68,6 +71,61 @@ RESERVED_PARENT_IDS = frozenset({
     "R4", "R6", "R7", "R8", "E2", "E7", "K1", "K5", "L5", "L8",
 })
 ALLOWED_DOWNGRADES: frozenset[str] = frozenset()
+
+
+@dataclasses.dataclass(frozen=True)
+class ShadowedRule:
+  """Explicitly shadowed rule permitted to drop from >0 to 0 vs `--baseline`."""
+
+  due_phase: int
+  source_file: str
+  reason: str
+
+
+# Explicit, phase-expiring allowlist for rules intentionally shadowed in the
+# default optimizer stack (mirrors `kShadowedByJoinEnumeration` in
+# `query/sql_rule_reachability_test.cpp`). No blanket waivers: `--strict-stale`
+# fails if an entry re-fires in the suite or is deleted from `source_file`, and
+# `--phase N` fails once `N >= due_phase`.
+EXPECTED_SHADOWED_RULES: dict[str, ShadowedRule] = {
+    "cbo:join_associativity_left": ShadowedRule(
+        due_phase=3,
+        source_file="plan/cascades.cpp",
+        reason=(
+            "Shadowed by join_enumeration after b3e8614a (in_list_to_semi_join "
+            "no longer poisons base kScan groups); matches "
+            "kShadowedByJoinEnumeration in query/sql_rule_reachability_test.cpp; "
+            "scheduled for removal in Phase 3 (3-C)."
+        ),
+    ),
+    "cbo:join_associativity_right": ShadowedRule(
+        due_phase=3,
+        source_file="plan/cascades.cpp",
+        reason=(
+            "Shadowed by join_enumeration after b3e8614a (in_list_to_semi_join "
+            "no longer poisons base kScan groups); matches "
+            "kShadowedByJoinEnumeration in query/sql_rule_reachability_test.cpp; "
+            "scheduled for removal in Phase 3 (3-C)."
+        ),
+    ),
+}
+
+_CPP_COMMENT_OR_STR_RE = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|(?<![0-9A-Za-z_])'(?:\\.|[^'\\\n])'""",
+    re.S,
+)
+
+
+def _rule_defined_in_source(root: Path, rel_path: str, rule_name: str) -> bool:
+  """Return True if `rule_name` appears as a non-comment string literal."""
+  src = root / rel_path
+  if not src.is_file():
+    return False
+  text = src.read_text(encoding="utf-8", errors="replace")
+  target = f'"{rule_name}"'
+  if target not in text:
+    return False
+  return any(m.group(0) == target for m in _CPP_COMMENT_OR_STR_RE.finditer(text))
 
 _STATUS_MAP = {
     "実SQL発火済": "fired",
@@ -576,6 +634,10 @@ def evaluate_reachability(
     allowed_downgrades: set[str] | None = None,
     required_rules: Iterable[str] = (),
     baseline: dict[str, Any] | None = None,
+    expected_shadowed: dict[str, ShadowedRule] | None = None,
+    strict_stale: bool = False,
+    phase: int | None = None,
+    root: Path | None = ROOT,
 ) -> dict[str, Any]:
   """Aggregate per-query EXPLAIN blocks and evaluate gate checks."""
   totals: dict[str, Counter[str]] = {c: Counter() for c in CATEGORIES}
@@ -700,15 +762,77 @@ def evaluate_reachability(
   elif check_doc:
     failures.append(f"rules doc not found: {doc_path}")
 
-  # Monotonic check against baseline.
+  shadowed_map = (
+      EXPECTED_SHADOWED_RULES if expected_shadowed is None else expected_shadowed
+  )
+
+  # Monotonic check against baseline (only explicit, unexpired
+  # EXPECTED_SHADOWED_RULES entries may drop from >0 to 0).
+  shadowed_suppressed: list[dict[str, Any]] = []
   if baseline is not None:
     base_counts = baseline.get("counts", {})
     for cat in CATEGORIES:
       for rname, bcnt in sorted(base_counts.get(cat, {}).items()):
         if bcnt > 0 and totals[cat].get(rname, 0) == 0:
-          failures.append(
-              f"rule reachability regressed: {cat}:{rname} ({bcnt} -> 0)"
-          )
+          key = f"{cat}:{rname}"
+          entry = shadowed_map.get(key)
+          if entry is not None and (phase is None or phase < entry.due_phase):
+            shadowed_suppressed.append({
+                "rule": key,
+                "baseline_count": bcnt,
+                "due_phase": entry.due_phase,
+                "source_file": entry.source_file,
+                "reason": entry.reason,
+            })
+            notes.append(
+                f"expected shadowed rule: {key} ({bcnt} -> 0, "
+                f"due G{entry.due_phase}): {entry.reason}"
+            )
+          else:
+            failures.append(
+                f"rule reachability regressed: {key} ({bcnt} -> 0)"
+            )
+
+  # Staleness and phase-expiry checks for EXPECTED_SHADOWED_RULES.
+  stale_shadowed: list[str] = []
+  expired_shadowed: list[str] = []
+  for key, entry in sorted(shadowed_map.items()):
+    if ":" not in key:
+      failures.append(f"invalid EXPECTED_SHADOWED_RULES key: {key!r}")
+      continue
+    cat, rname = key.split(":", 1)
+    if cat not in totals or not rname:
+      failures.append(f"invalid EXPECTED_SHADOWED_RULES key: {key!r}")
+      continue
+    if phase is not None and phase >= entry.due_phase:
+      expired_shadowed.append(key)
+      failures.append(
+          f"expired EXPECTED_SHADOWED_RULES entry: {key} "
+          f"(due G{entry.due_phase}, current phase G{phase})"
+      )
+    cur_cnt = totals[cat].get(rname, 0)
+    if cur_cnt > 0:
+      stale_shadowed.append(key)
+      msg = (
+          f"stale EXPECTED_SHADOWED_RULES entry: {key} re-fired {cur_cnt}x "
+          "(remove from EXPECTED_SHADOWED_RULES)"
+      )
+      if strict_stale:
+        failures.append(msg)
+      else:
+        notes.append(msg)
+    elif root is not None and not _rule_defined_in_source(
+        root, entry.source_file, rname
+    ):
+      stale_shadowed.append(key)
+      msg = (
+          f"stale EXPECTED_SHADOWED_RULES entry: {key} not found in "
+          f"{entry.source_file} (deleted; remove from EXPECTED_SHADOWED_RULES)"
+      )
+      if strict_stale:
+        failures.append(msg)
+      else:
+        notes.append(msg)
 
   return {
       "schema": 1,
@@ -720,6 +844,9 @@ def evaluate_reachability(
       "counts": {c: dict(sorted(totals[c].items())) for c in CATEGORIES},
       "downgrades": dict(sorted(downgrades.items())),
       "unexpected_downgrades": unexpected_dg,
+      "shadowed_suppressed": shadowed_suppressed,
+      "stale_shadowed": stale_shadowed,
+      "expired_shadowed": expired_shadowed,
       "legacy_markers": dict(sorted(legacy_markers.items())),
       "doc_check": doc_summary,
       "notes": notes,
@@ -830,6 +957,26 @@ def main(argv: list[str] | None = None) -> int:
       help="Prior JSON report for monotonic reachability checks.",
   )
   parser.add_argument(
+      "--root",
+      type=Path,
+      default=ROOT,
+      help="Repository root for verifying EXPECTED_SHADOWED_RULES source files.",
+  )
+  parser.add_argument(
+      "--strict-stale",
+      action="store_true",
+      help="Fail if any EXPECTED_SHADOWED_RULES entry re-fires or is deleted "
+      "from its defining source file.",
+  )
+  parser.add_argument(
+      "--phase",
+      type=int,
+      choices=(0, 1, 2, 3, 4, 5),
+      default=None,
+      help="Fail if any EXPECTED_SHADOWED_RULES entry has expired "
+      "(phase >= due_phase).",
+  )
+  parser.add_argument(
       "--report-only",
       action="store_true",
       help="Always exit 0 while printing/recording all discrepancies.",
@@ -892,6 +1039,9 @@ def main(argv: list[str] | None = None) -> int:
       allowed_downgrades=set(args.allow_downgrade),
       required_rules=args.require_rule,
       baseline=baseline,
+      strict_stale=args.strict_stale,
+      phase=args.phase,
+      root=args.root,
   )
   report["explain_mode"] = used_mode
 

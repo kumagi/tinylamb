@@ -60,7 +60,11 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   tabulate `cbo`/`rbo`/`phys`/`expr`/`lamb` rule firings and unexpected
   `downgrade=<op>:<reason>` tokens, and cross-checks
   `docs/ir/77-optimization-rules.md` status column (`--check-doc`,
-  `--report-only`, `--only-tag`, `--jit-dump-dir`, `--baseline`, `--json`).
+  `--report-only`, `--only-tag`, `--jit-dump-dir`, `--baseline`,
+  `--strict-stale`, `--phase N`, `--root`, `--json`). Uses an explicit,
+  reason+phase-annotated `EXPECTED_SHADOWED_RULES` map (no blanket waivers) for
+  rules intentionally shadowed in the default stack; `--strict-stale` fails if
+  an entry re-fires or is deleted from its defining source file.
 - `optimizer_probes.py` — 49+4 (`Q01`–`Q49` + `P50`–`P53`) separate-process
   reopen `EXPLAIN ANALYZE` regression suite checking errors, exact results,
   q-error, spill, granted memory, stage count, and `Plan nodes:` observability

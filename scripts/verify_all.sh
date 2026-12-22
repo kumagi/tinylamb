@@ -39,7 +39,7 @@ cmake --build "$build_dir" -j"$jobs"
 
   # Optional runtime/IR hard gates (enabled via env vars, matching JOBS/CTEST_JOBS).
   if [[ "${RUN_RULE_REACHABILITY:-0}" == "1" ]]; then
-    rr_args=(--binary "$build_dir/tinylamb" --doc "$root/docs/ir/77-optimization-rules.md")
+    rr_args=(--binary "$build_dir/tinylamb" --root "$root" --doc "$root/docs/ir/77-optimization-rules.md" --strict-stale)
     if [[ "${RULE_REACHABILITY_CHECK_DOC:-0}" == "1" ]]; then
       rr_args+=(--check-doc)
     fi
