@@ -1131,7 +1131,9 @@ class OocTransferFilterBuildSink final : public PipelineSink {
  public:
   OocTransferFilterBuildSink(std::vector<slot_t> src_key_slots,
                              std::vector<ValueType> key_types,
-                             std::string label = "RptTransferBuild");
+                             std::string label = "RptTransferBuild",
+                             std::vector<size_t> key_est_ndv = {},
+                             size_t src_est_rows = 0);
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
@@ -1172,12 +1174,21 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   [[nodiscard]] const std::string& FilterDescription() const noexcept {
     return filter_description_;
   }
+  [[nodiscard]] size_t BloomMaxBytes(size_t col) const noexcept {
+    return col < column_metas_.size() ? column_metas_[col].bloom_max_bytes : 0;
+  }
+  [[nodiscard]] size_t TupleBloomMaxBytes() const noexcept {
+    return tuple_bloom_max_bytes_;
+  }
 
  private:
   struct ColumnMeta {
     slot_t src_slot{0};
     ValueType type{ValueType::kNull};
     bool initial_compatible{true};
+    size_t est_ndv{0};
+    size_t bloom_expected_keys{0};
+    size_t bloom_max_bytes{0};
   };
   struct WorkerColumnState {
     bool compatible{true};
@@ -1212,9 +1223,9 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
   void ReleaseWorkerExactMem(WorkerState* w, size_t bytes) noexcept;
   void DemoteColumnIntToBloom(PipelineContext* ctx, WorkerState* w,
-                              WorkerColumnState* col) noexcept;
+                              size_t col_idx, WorkerColumnState* col) noexcept;
   void DemoteColumnStrToBloom(PipelineContext* ctx, WorkerState* w,
-                              WorkerColumnState* col) noexcept;
+                              size_t col_idx, WorkerColumnState* col) noexcept;
   void DemoteTupleToBloom(PipelineContext* ctx, WorkerState* w) noexcept;
   void SpillWorkerExactSets(PipelineContext* ctx, WorkerState* w) noexcept;
   static void ClearWorkerState(WorkerState* w) noexcept;
@@ -1223,6 +1234,8 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   std::vector<slot_t> src_key_slots_;
   std::vector<ValueType> key_types_;
   std::string label_;
+  std::vector<size_t> key_est_ndv_;
+  size_t src_est_rows_{0};
   struct Target {
     std::shared_ptr<PipelineSource> source;
     std::vector<slot_t> slots;
@@ -1234,7 +1247,8 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   bool combined_{false};
   size_t worker_count_{1};
   size_t budget_bytes_{0};
-  size_t bloom_max_bytes_{0};
+  size_t tuple_expected_keys_{0};
+  size_t tuple_bloom_max_bytes_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   uint64_t rows_consumed_{0};
   size_t keys_published_{0};

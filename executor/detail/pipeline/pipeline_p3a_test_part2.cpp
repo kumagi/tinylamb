@@ -2276,5 +2276,121 @@ TEST(PipelineP3aTest, ParallelTableScanAppliesUncoveredPeeksOnLSTableFastPath) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3aTest,
+     OocTransferFilterBuildSinkSizesBloomFromEstNdvAndHandlesStaleStats) {
+  struct CaptureFilterSource final : PipelineSource {
+    Status Open(PipelineContext* /*ctx*/) override { return Status::kSuccess; }
+    StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* /*out*/,
+                             size_t /*max_rows*/) override {
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+        ValueType /*type*/) override {
+      single_[column] = group;
+      return true;
+    }
+    bool AttachCompositeRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group,
+        const std::vector<slot_t>& /*columns*/,
+        const std::vector<ValueType>& /*types*/,
+        const std::vector<bool>& /*ci*/) override {
+      composite_ = group;
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override { return "Capture"; }
+    std::map<slot_t, std::shared_ptr<const RuntimeFilterGroup>> single_;
+    std::shared_ptr<const RuntimeFilterGroup> composite_;
+  };
+
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{4} << 20, size_t{64} << 10));
+  PipelineContext ctx(nullptr, std::move(grant), 2);
+
+  // Unknown NDV keeps full per-column cap (256 KiB).
+  {
+    OocTransferFilterBuildSink unknown_sink(
+        {0, 1}, {ValueType::kInt64, ValueType::kVarChar});
+    ASSERT_SUCCESS(unknown_sink.Init(&ctx, 2));
+    EXPECT_EQ(unknown_sink.BloomMaxBytes(0), size_t{256} << 10);
+    EXPECT_EQ(unknown_sink.BloomMaxBytes(1), size_t{256} << 10);
+    EXPECT_EQ(unknown_sink.TupleBloomMaxBytes(), size_t{256} << 10);
+  }
+
+  // Low est_ndv sizes blooms far below the 256 KiB cap while preserving zero
+  // false negatives across multi-worker demotion + MergeOr.
+  auto low_target = std::make_shared<CaptureFilterSource>();
+  {
+    OocTransferFilterBuildSink low_sink(
+        {0, 1}, {ValueType::kInt64, ValueType::kVarChar}, "RptLowNdv",
+        {100, 100}, 200);
+    low_sink.AddTarget(low_target, {0, 1});
+    ASSERT_SUCCESS(low_sink.Init(&ctx, 2));
+    EXPECT_EQ(low_sink.BloomMaxBytes(0), size_t{256});
+    EXPECT_EQ(low_sink.BloomMaxBytes(1), size_t{256});
+    EXPECT_EQ(low_sink.TupleBloomMaxBytes(), size_t{512});
+
+    DataChunk w0(schema, 128);
+    for (int64_t i = 0; i < 60; ++i) {
+      w0.Append(Row({Value(i), Value("k_" + std::to_string(i))}));
+    }
+    ASSERT_SUCCESS(low_sink.Consume(&ctx, 0, w0));
+    ASSERT_SUCCESS(low_sink.OnSpillRequested(&ctx, 0));
+
+    DataChunk w1(schema, 128);
+    for (int64_t i = 60; i < 100; ++i) {
+      w1.Append(Row({Value(i), Value("K_" + std::to_string(i))}));
+    }
+    ASSERT_SUCCESS(low_sink.Consume(&ctx, 1, w1));
+    ASSERT_SUCCESS(low_sink.Combine(&ctx));
+    ASSERT_TRUE(low_sink.Finalize(&ctx).HasValue());
+  }
+  ASSERT_TRUE(low_target->single_.contains(0));
+  ASSERT_TRUE(low_target->single_.contains(1));
+  for (int64_t i = 0; i < 100; ++i) {
+    EXPECT_FALSE(low_target->single_[0]->Reject(i));
+    EXPECT_FALSE(
+        low_target->single_[1]->RejectString("k_" + std::to_string(i)));
+  }
+
+  // Stale-low est_ndv (16) with 2,000 distinct rows saturates & disables the
+  // bloom safely (zero false negatives; INT64 falls back to MinMax).
+  auto stale_target = std::make_shared<CaptureFilterSource>();
+  {
+    OocTransferFilterBuildSink stale_sink(
+        {0, 1}, {ValueType::kInt64, ValueType::kVarChar}, "RptStaleNdv",
+        {16, 16}, 16);
+    stale_sink.AddTarget(stale_target, {0, 1});
+    ASSERT_SUCCESS(stale_sink.Init(&ctx, 1));
+    EXPECT_EQ(stale_sink.BloomMaxBytes(0), size_t{64});
+    EXPECT_EQ(stale_sink.BloomMaxBytes(1), size_t{64});
+
+    DataChunk chunk(schema, 1024);
+    for (int64_t i = 0; i < 2000; ++i) {
+      chunk.Append(Row({Value(i), Value("s_" + std::to_string(i))}));
+      if (chunk.Size() == 1000) {
+        ASSERT_SUCCESS(stale_sink.Consume(&ctx, 0, chunk));
+        if (i == 999) {
+          ASSERT_SUCCESS(stale_sink.OnSpillRequested(&ctx, 0));
+        }
+        chunk.Reset();
+      }
+    }
+    ASSERT_SUCCESS(stale_sink.Combine(&ctx));
+    ASSERT_TRUE(stale_sink.Finalize(&ctx).HasValue());
+  }
+  if (auto it = stale_target->single_.find(0);
+      it != stale_target->single_.end()) {
+    EXPECT_FALSE(it->second->IsInlineBlockedBloom());
+    for (int64_t i = 0; i < 2000; ++i) {
+      EXPECT_FALSE(it->second->Reject(i));
+    }
+  }
+  EXPECT_FALSE(stale_target->single_.contains(1));
+}
+
 }  // namespace
 }  // namespace tinylamb

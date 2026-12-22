@@ -53,6 +53,7 @@
 #include "expression/scan_access.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/unary_expression.hpp"
+#include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -3485,9 +3486,67 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
         }
       }
     }
+    vector<size_t> key_est_ndv(edge.src_key_slots.size(), 0);
+    const size_t src_est_rows = high.Cardinality(*edge.input).rows.value_or(0);
+    for (size_t ki = 0; ki < edge.src_key_slots.size(); ++ki) {
+      size_t cur = *edge.input;
+      optional<size_t> cur_slot = edge.src_key_slots[ki];
+      const auto code = high.Instructions();
+      while (cur_slot.has_value() && cur < code.size()) {
+        const LambOp& node = code[cur];
+        if (node.op == HighOp::kScan || node.op == HighOp::kIndexScan ||
+            node.op == HighOp::kIndexOnlyScan) {
+          if (node.Scan() && node.Scan()->table != nullptr &&
+              *cur_slot < node.schema.ColumnCount()) {
+            const Table* tbl = node.Scan()->table;
+            auto st = ctx.GetStats(std::string(tbl->GetSchema().Name()));
+            if (st.HasValue() && st.Value() != nullptr) {
+              const Column& col = node.schema.GetColumn(*cur_slot);
+              const int off =
+                  tbl->GetSchema().Offset(ColumnName(col.Name().name));
+              if (off >= 0 &&
+                  static_cast<size_t>(off) < st.Value()->Columns()) {
+                const auto& cs = st.Value()->Column(static_cast<size_t>(off));
+                size_t ndv =
+                    cs.Distinct() > 0 ? cs.Distinct() : cs.BaseDomainNdv();
+                if (src_est_rows > 0 && ndv > src_est_rows) {
+                  ndv = src_est_rows;
+                }
+                key_est_ndv[ki] = ndv;
+              }
+            }
+          }
+          break;
+        }
+        if (node.inputs.size() != 1) break;
+        const size_t child = node.inputs.front().producer;
+        if (node.op == HighOp::kFilter || node.op == HighOp::kAlias ||
+            node.op == HighOp::kDistinct ||
+            node.op == HighOp::kUniqueAdjacent) {
+          cur = child;
+          continue;
+        }
+        if (node.op == HighOp::kMap && *cur_slot < node.columns.size()) {
+          cur_slot = ResolveColumnExprOffset(
+              code[child].schema, node.columns[*cur_slot].expression);
+          cur = child;
+          continue;
+        }
+        if (node.op == HighOp::kReduce && node.ReduceSpec() &&
+            *cur_slot < node.ReduceSpec()->groups.size()) {
+          cur_slot = ResolveColumnExprOffset(
+              code[child].schema,
+              node.ReduceSpec()->groups[*cur_slot].expression);
+          cur = child;
+          continue;
+        }
+        break;
+      }
+    }
     auto sink = make_shared<OocTransferFilterBuildSink>(
         std::move(src_key_slots), edge.key_types,
-        edge.backward ? "RptTransferBuildBwd" : "RptTransferBuild");
+        edge.backward ? "RptTransferBuildBwd" : "RptTransferBuild",
+        std::move(key_est_ndv), src_est_rows);
     PushStage(graph, "", std::move(xfer.source), std::move(xfer.operators),
               sink);
     standalone_sinks.emplace_back(std::move(sink), &edge);
