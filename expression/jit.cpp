@@ -56,7 +56,6 @@
 #include "expression/stage_opt.hpp"
 #include "expression/stage_program.hpp"
 #include "expression/text_encoding.hpp"
-#include "expression/tile_builtin.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -1479,10 +1478,6 @@ struct JitInt64Kernels::Impl {
   using FusedSumFn = uint64_t (*)(const LambScalar::Input*, const int64_t*,
                                   uint64_t, const LambScalar::Input*,
                                   const int64_t*, ExactF64Sum*, int32_t);
-  using CallTileFn = uint32_t (*)(const TileColView*, uint32_t, const uint64_t*,
-                                  uint32_t, TileColOut*, uint64_t*,
-                                  LambStageArena*, EvaluationContext*,
-                                  const TileBuiltinSpec*, Status*);
   static OptK Compile(
       span<const LambScalar* const> programs, const LambScalar* filter,
       span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
@@ -1494,9 +1489,6 @@ struct JitInt64Kernels::Impl {
   StageFn stage{};
   PackedFn packed_selection{};
   FusedSumFn fused_sum{};
-  CallTileFn call_tile{};
-  uint32_t call_tile_arity{};
-  bool call_tile_with_spec{};
   array<JitPackedLayout, kMaxJitCols> layouts{};
   size_t column_count{};
   LambScalar::Bindings filter_bindings{};
@@ -1588,7 +1580,6 @@ class CodegenBuilder {
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
   bool EmitGroupAgg(span<const JitGroupAggSpec> specs, string_view fn_name,
                     unsigned simd_width = 0);
-  void EmitCallTile(ScalarFunctionId id, uint32_t arity, bool with_spec);
   void EmitProbe(LowProbe probe);
   void EmitStage(span<const LambScalar* const> programs,
                  const LambScalar* filter, span<const JitPackedLayout> layouts,
@@ -2278,68 +2269,6 @@ uint64_t JitInt64Kernels::RunFusedSumDouble(
     return UINT64_MAX;
   }
   return matched;
-}
-
-#ifndef TINYLAMB_HAS_LLVM
-OptK JitInt64Kernels::CompileCallTile(ScalarFunctionId, uint32_t, bool) {
-  return std::nullopt;
-}
-#else
-OptK JitInt64Kernels::CompileCallTile(ScalarFunctionId id, uint32_t arity,
-                                      bool with_spec) {
-  if (!SupportsTileBuiltin(id) || arity > UINT8_MAX ||
-      (!with_spec && TileBuiltinRequiresSpec(id))) {
-    return std::nullopt;
-  }
-  const auto tier =
-      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-  const string key =
-      "\xFF"
-      "CT;" +
-      Str(tier) + ";" + Str(static_cast<uint16_t>(id)) + ";" + Str(arity) +
-      ";" + (with_spec ? '1' : '0');
-  return Impl::Wrap(Int64KernelsCache().GetOrCompile(
-      key,
-      [&]() -> KernelImplPtr {
-        InitializeLlvm();
-        const auto t0 = Clock::now();
-        IrUnit unit("tinylamb_call_tile");
-        CodegenBuilder(unit).EmitCallTile(id, arity, with_spec);
-        auto jit = unit.Compile("tinylamb_call_tile", tier);
-        if (!jit) return nullptr;
-        auto fn = jit->Lookup<Impl::CallTileFn>("tinylamb_call_tile");
-        if (!fn) return nullptr;
-        auto impl = std::make_shared<Impl>();
-        impl->jit = std::move(jit);
-        impl->call_tile = fn;
-        impl->call_tile_arity = arity;
-        impl->call_tile_with_spec = with_spec;
-        impl->tier = tier;
-        impl->compile_ms = ElapsedMs(t0);
-        return impl;
-      },
-      [](const KernelImplPtr& p) {
-        return p && p->jit ? p->jit->ChargedBytes() : 0;
-      }));
-}
-#endif
-
-TINYLAMB_JIT_CALL_BOUNDARY
-uint32_t JitInt64Kernels::RunCallTile(const TileColView* args, uint32_t arity,
-                                      const uint64_t* active_mask,
-                                      uint32_t count, TileColOut* out,
-                                      uint64_t* err_mask, LambStageArena* arena,
-                                      EvaluationContext* eval_ctx,
-                                      const TileBuiltinSpec* spec,
-                                      Status* first_error) const noexcept {
-  if (!impl_ || !impl_->call_tile || arity != impl_->call_tile_arity) {
-    return StatusCodeToTileResult(StatusCode::kInvalidArgument);
-  }
-  if (count == 0) {
-    return kTileBuiltinOk;
-  }
-  return impl_->call_tile(args, arity, active_mask, count, out, err_mask, arena,
-                          eval_ctx, spec, first_error);
 }
 
 double JitInt64Kernels::CompileMilliseconds() const {
@@ -9202,51 +9131,6 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
 }
 }  // namespace
 
-void CodegenBuilder::EmitCallTile(ScalarFunctionId id, uint32_t arity,
-                                  bool with_spec) {
-  auto* i16_ty = u.b.getInt16Ty();
-  auto* fn = u.CreateFn(
-      u.i32,
-      {u.ptr, u.i32, u.ptr, u.i32, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr},
-      "tinylamb_call_tile", LFn::ExternalLinkage, {}, {0, 2, 8}, {},
-      {0, 2, 4, 5, 6, 7, 8, 9});
-  fn->addFnAttr(llvm::Attribute::NoUnwind);
-  fn->addFnAttr(llvm::Attribute::WillReturn);
-  u.Entry(fn);
-  Val* count = fn->getArg(3);
-  auto* empty_bb = u.BB(fn, "tile.empty");
-  auto* run_bb = u.BB(fn, "tile.run");
-  CBr(u, u.Eq(count, u.I32(0)), empty_bb, run_bb, u.UnlikelyWeights());
-  SetIP(u, empty_bb);
-  Ret(u, u.I32(kTileBuiltinOk));
-  SetIP(u, run_bb);
-  Val* id_val = llvm::ConstantInt::get(i16_ty, static_cast<uint16_t>(id));
-  Val* arity_val = u.I32(arity);
-  Val* rc = nullptr;
-  if (with_spec) {
-    auto* callee = u.DeclareHelper("TinylambCallBuiltinTileWithSpec", u.i32,
-                                   {i16_ty, u.ptr, u.ptr, u.i32, u.ptr, u.i32,
-                                    u.ptr, u.ptr, u.ptr, u.ptr, u.ptr},
-                                   llvm::MemoryEffects::unknown(), {1, 2, 4},
-                                   {1, 2, 4, 6, 7, 8, 9, 10});
-    callee->addParamAttr(0, llvm::Attribute::ZExt);
-    rc = u.b.CreateCall(
-        callee, {id_val, fn->getArg(8), fn->getArg(0), arity_val, fn->getArg(2),
-                 count, fn->getArg(4), fn->getArg(5), fn->getArg(6),
-                 fn->getArg(7), fn->getArg(9)});
-  } else {
-    auto* callee = u.DeclareHelper(
-        "TinylambCallBuiltinTile", u.i32,
-        {i16_ty, u.ptr, u.i32, u.ptr, u.i32, u.ptr, u.ptr, u.ptr, u.ptr},
-        llvm::MemoryEffects::unknown(), {1, 3}, {1, 3, 5, 6, 7, 8});
-    callee->addParamAttr(0, llvm::Attribute::ZExt);
-    rc = u.b.CreateCall(
-        callee, {id_val, fn->getArg(0), arity_val, fn->getArg(2), count,
-                 fn->getArg(4), fn->getArg(5), fn->getArg(6), fn->getArg(7)});
-  }
-  Ret(u, rc);
-}
-
 namespace jit_detail {
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   llvm::orc::SymbolMap symbols;
@@ -9276,8 +9160,6 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambNumericOp", &TinylambNumericOp);
   add("TinylambNumericOpPtr", &TinylambNumericOpPtr);
   add("TinylambFixedBuiltin", &TinylambFixedBuiltin);
-  add("TinylambCallBuiltinTile", &TinylambCallBuiltinTile);
-  add("TinylambCallBuiltinTileWithSpec", &TinylambCallBuiltinTileWithSpec);
   add("TinylambExactAddBits", &TinylambExactAddBits);
   add("TinylambExactAddWindow3", &TinylambExactAddWindow3);
   if (auto err = jit.getMainJITDylib().define(

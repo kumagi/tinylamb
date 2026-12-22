@@ -25,6 +25,26 @@ using Unary = UnaryOperation;
 using VT = ValueType;
 using Cut = StageProgram::CutReason;
 
+StageOptResult OptimizeLambScalar(LambScalar& program,
+                                  const StageOptOptions& options = {},
+                                  const StageInputGuards& guards = {}) {
+  if (!program.Valid()) return {};
+  const StageOptStats stats = RewriteLambScalar(program, options);
+  StageOptResult res = AnalyzeLambScalar(program, options, guards);
+  res.stats.commuted = stats.commuted;
+  res.stats.gvn_eliminated = stats.gvn_eliminated;
+  res.stats.dce_eliminated = stats.dce_eliminated;
+  return res;
+}
+
+bool ProveOverflowFree(const LambScalar& program,
+                       const StageInputGuards& guards = {},
+                       ErrorRegime regime = ErrorRegime::kStrict) {
+  StageOptOptions opts;
+  opts.regime = regime;
+  return AnalyzeLambScalar(program, opts, guards).all_unchecked;
+}
+
 TEST(StageOptTest, ZoneMapHasNanAndEnvelopeTrusted) {
   ZoneMap empty;
   EXPECT_FALSE(empty.HasNan());
@@ -143,7 +163,6 @@ TEST(StageOptTest, E1TrueOnlyAndBoolCanonicalPropagation) {
   ASSERT_TRUE(pure_and.Valid());
   StageOptOptions filter_opts;
   filter_opts.root_true_only = true;
-  filter_opts.enable_rewrite = false;
 
   const auto f_res = AnalyzeLambScalar(pure_and, filter_opts);
   const auto v_res = AnalyzeLambScalar(pure_and);

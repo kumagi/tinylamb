@@ -1749,6 +1749,13 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
   return result;
 }
 
+bool ProveOverflowFree(const LambScalar& program,
+                       const StageInputGuards& guards, ErrorRegime regime) {
+  StageOptOptions opts;
+  opts.regime = regime;
+  return AnalyzeImpl(program, opts, guards, StageOptStats{}).all_unchecked;
+}
+
 }  // namespace
 
 StageOptResult AnalyzeLambScalar(const LambScalar& program,
@@ -1764,24 +1771,6 @@ StageOptStats RewriteLambScalar(LambScalar& program,
   stats.commuted = CanonicalizeCommutative(program);
   RunMaskedGvnAndDce(program, options, stats);
   return stats;
-}
-
-StageOptResult OptimizeLambScalar(LambScalar& program,
-                                  const StageOptOptions& options,
-                                  const StageInputGuards& guards) {
-  if (!program.Valid()) return {};
-  const StageOptStats stats = options.enable_rewrite
-                                  ? RewriteLambScalar(program, options)
-                                  : StageOptStats{};
-  return AnalyzeImpl(program, options, guards, stats);
-}
-
-bool ProveOverflowFree(const LambScalar& program,
-                       const StageInputGuards& guards, ErrorRegime regime) {
-  StageOptOptions opts;
-  opts.regime = regime;
-  opts.enable_rewrite = false;
-  return AnalyzeLambScalar(program, opts, guards).all_unchecked;
 }
 
 std::optional<AffineAggFactor> TryFactorAffineSum(

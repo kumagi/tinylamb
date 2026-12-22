@@ -34,8 +34,6 @@ struct StageOptOptions {
   // ordinal, allowing E4 `InRange` to recognize `a >= lo && a <= hi` when a
   // single-root `Match` emitted separate input slots for the same column.
   std::span<const size_t> input_columns{};
-  // When false, runs analysis only and leaves `LambScalar` untouched.
-  bool enable_rewrite{true};
   // E5 / M8 cap on selective constant specialization hints per stage.
   size_t max_const_specialize_hints{8};
 };
@@ -209,21 +207,6 @@ struct StageOptResult {
 // to avoid redundant analysis passes). Fails closed if `program` is invalid.
 [[nodiscard]] StageOptStats RewriteLambScalar(
     LambScalar& program, const StageOptOptions& options = {});
-
-// Runs E1 commutative canonicalization, E6 stage-wide masked GVN + effect-aware
-// DCE (when `options.enable_rewrite` is true), and E1/E2a-b/E3/E4 fact
-// propagation. Fails closed (leaves `program` unchanged) if `program` is
-// invalid. Preserves `num_inputs`, `num_frame_slots`, `num_derived`, and
-// `imm_words` layout so external `LambLiteralFrame` bindings stay intact.
-[[nodiscard]] StageOptResult OptimizeLambScalar(
-    LambScalar& program, const StageOptOptions& options = {},
-    const StageInputGuards& guards = {});
-
-// E2b guard helper: returns true iff every live instruction in `program` is
-// proven (or ZoneMap-guarded) free of SQL and fatal errors.
-[[nodiscard]] bool ProveOverflowFree(const LambScalar& program,
-                                     const StageInputGuards& guards = {},
-                                     ErrorRegime regime = ErrorRegime::kStrict);
 
 // E7b: matches pure INT64 `a*x+c` (never DOUBLE) when every arithmetic step is
 // proven/ZoneMap-guarded overflow-free.

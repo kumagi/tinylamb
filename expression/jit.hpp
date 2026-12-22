@@ -21,14 +21,10 @@
 namespace tinylamb {
 
 class ColumnVector;
-class EvaluationContext;
 class LambStageArena;
 class ExactF64Sum;
 struct StageInputGuards;
 struct StageProgram;
-struct TileBuiltinSpec;
-struct TileColOut;
-struct TileColView;
 
 [[nodiscard]] size_t JitDefaultThresholdRows() noexcept;
 [[nodiscard]] size_t JitEarlyPromotionRows() noexcept;
@@ -178,20 +174,6 @@ class JitInt64Kernels {
       ExactF64Sum* dst, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
       int32_t window_base = 31) const noexcept;
-
-  // Compiles a cached ORC JIT stub for StageProgram::OpKind::kCallTile
-  // invoking TinylambCallBuiltinTile[WithSpec] (all 279 supported
-  // ScalarFunctionIds, zero inttoptr). Active-lane masking, SQL error capture
-  // into `err_mask`, and immediate non-zero fatal StatusCode return (never
-  // caught by SAFE_*/IFERROR) are preserved verbatim.
-  [[nodiscard]] static std::optional<JitInt64Kernels> CompileCallTile(
-      ScalarFunctionId id, uint32_t arity, bool with_spec = false);
-  [[nodiscard]] uint32_t RunCallTile(
-      const TileColView* args, uint32_t arity, const uint64_t* active_mask,
-      uint32_t count, TileColOut* out, uint64_t* err_mask,
-      LambStageArena* arena = nullptr, EvaluationContext* eval_ctx = nullptr,
-      const TileBuiltinSpec* spec = nullptr,
-      Status* first_error = nullptr) const noexcept;
 
   JitInt64Kernels(JitInt64Kernels&&) noexcept;
   JitInt64Kernels& operator=(JitInt64Kernels&&) noexcept;
