@@ -6,6 +6,135 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-22 — Phase 0 (G0) final gate (`539194fc0` / `7c4cde52` → `ea462b5f`, offline `koguma`)
+
+Quiet 3-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, 117.91 GiB RAM) comparing `539194fc0` (baseline) and `7c4cde52` (`wave-f-base`,
+code SHA `59ca58dc`) against `ea462b5f` (Phase 0: `0-G` automated hard gates & enhanced offline
+lanes, `0-C1`/`0-C2` Cascades/storage/stats/query soundness & ADR-0011 persistent `layout_epoch`
+[WAL v10→v11, `TLSMCKP1` v6→v7], `0-J1`/`0-J2` Lamb-IR soundness, JIT self-sabotage removal,
+LLVM floor 21, `C9`/`L17`/early `L18` outlining, plus G0 repair cycle 1; **109 clean linear
+commits** over `wave-f-base`, **571** over `539194fc0`, on `opt/unified-v3`). All three binary
+sets used identical toolchain and flags: `RelWithDebInfo` (`-O2 -g -DNDEBUG`), Ninja, Debian
+`clang-23` / `clang++-23` 23.1.6 (`--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15`),
+`LLVM 23.1.6` (`TINYLAMB_HAS_LLVM=1`, `libLLVM.so.23.1`), `ld.bfd` (empty linker flags, no `lld`),
+`TINYLAMB_ALLOCATOR=system`, `TINYLAMB_ARCH=""`, `TINYLAMB_ENABLE_GOOGLESQL=ON` (`execute_query`
+at `/google/bin/releases/googlesql-devtools/execute_query/execute_query`). Candidate `build/`
+enabled `ccache` (object code unchanged). Fresh DB files were created per binary (ADR-0011).
+Zero competing compiles, tests, or benchmarks ran during the quiet A/B window (`loadavg`
+`2.53 → 2.38`).
+
+- **Production C/C++ LOC** (non-test/bench/doc/script/spec): strict (excl. `tools/`, `cloud/`,
+  `fuzz`) `495 files, 371,861 physical / 355,464 non-blank` at `ea462b5f` vs `495 files, 367,707 /
+  351,370` at `wave-f-base` (`+0 files, +4,154 / +4,094`) and `484 files, 309,932 / 295,256` at
+  `539194fc0`; broad (incl. `tools/`, `cloud/`, `fuzz`) `596 files, 419,399 / 400,718` vs `596
+  files, 415,245 / 396,624` (`+4,154 / +4,094`). `git diff --shortstat wave-f-base..ea462b5f`:
+  `169 files changed, 26,996 insertions(+), 4,652 deletions(-)` (mostly tests, `scripts/`, and
+  `benchmark/`).
+- Native TPC-H (`dbgen` blocked on `github.com:443`), `dsdgen` TPC-DS, JOB/STATS-CEB, DuckDB,
+  Lean 4, TLC, RE2, `cloud/flock` gRPC runtime (`gRPC_DIR=NOTFOUND`), LLVM 21 actual build, and
+  AArch64/NEON remain deferred to Thunder.
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `539194fc0` | `7c4cde52` (`wave-f-base`) | `ea462b5f` (G0) |
+|---|---|---|---|
+| `tinylamb` | `e314cd0b3ce1` | `cfac9a831976` | `dbf68ee15dca` |
+| `tinylamb_server` | `ad5f6a7791f0` | `721fb3047858` | `502d9b90e50a` |
+| `tinylamb_tpcds_compare` | `beb6ac8fd15f` | `52f3f5d2f3b1` | `97cc4db7fd71` |
+| `tinylamb_tpcds_benchmark` | `564618b60cba` | `bf0c63d72460` | `f5bd92f2fa65` |
+| `tinylamb_tpcc_benchmark` | `f29ad8bab3e2` | `f08a5fd38e74` | `b8657a4eb3ee` |
+| `tinylamb_ooc_baseline_measure` | `8c78f427222a` | `3b973a3174a4` | `3f17444895c5` |
+| `tinylamb_expression_jit_benchmark` | `195339481dce` | `877b65871a0a` | `c3f8d729c370` |
+| `jit_test` | `203c53d3d3a1` | `5f52f72ac7aa` | `6be2deb88f4c` |
+
+### Paired `roadmap_bench.py` A/B (`< 1.000x` is faster)
+
+Protocol: `--lanes sql_session,sql_micro,ooc_sql,ooc_spill,ooc_measure,tpcds --threads 1,8 --ooc-budgets 512M,1G --ooc-spill-budgets 32M/8M,64M/8M --ooc-spill-rows 500000 --ooc-spill-threads 8 --sql-rows 100000 --session-rows 500000 --session-backend tpcds_compare --tpcds-scale 1 --tpcds-runs 4 --require-spill --require-all --timeout 600` (plus a separate paired `sql_session --session-compact --warmup 1 --repeats 5` run for `wave-f-base` vs `G0`). All lanes completed with **0 row-count or digest diffs**.
+
+| Lane | `G0` sum ms | vs `base` (`539194fc0`) | vs `wave-f-base` (`7c4cde52`) | Peak RSS MiB (`b / F → G0`) |
+|---|---:|---|---|---:|
+| `sql_session@1T` (500k) | **174.64** | `0.9611x` (geo `1.0058x`, 3/6) | **`0.8694x`** (geo **`0.7924x`**, **6/6**) | 173.3 / 175.7 → 176.3 |
+| `sql_session@8T` (500k) | **34.56** | **`0.9078x`** (geo `0.9322x`, 4/6) | **`0.8922x`** (geo `0.9177x`, 3/6) | 207.6 / 206.1 → **197.1** |
+| `sql_session@1T` (500k, compacted) | **170.43** | — | **`0.9055x`** (geo `0.9104x`, **6/6**, p90 `0.98x`) | 176.6 → 177.0 (`F→G0`) |
+| `sql_session@8T` (500k, compacted) | **33.98** | — | **`0.8160x`** (geo **`0.8846x`**, 4/6, p90 `1.05x`) | 206.3 → **197.5** (`F→G0`) |
+| `sql_micro@1T` (100k) | 1133.94 | `1.0492x` (geo `1.0524x`) | `1.0204x` (geo `1.0257x`) | — |
+| `sql_micro@8T` (100k) | 1061.28 | `1.0252x` (geo `1.0259x`) | `1.0051x` (geo `1.0058x`) | — |
+| `ooc_sql@1G` (100k, 8T) | 551.36 | `1.0100x` (geo `1.0120x`) | `1.0244x` (geo `1.0260x`) | 129.9 / 128.5 → 128.1 |
+| `ooc_sql@512M` (100k, 8T) | 556.84 | `1.0171x` (geo `1.0181x`) | `1.0247x` (geo `1.0267x`) | 128.2 / 127.7 → 128.1 |
+| `ooc_spill@32M/8M` (500k) | 4304.80 | `1.0387x` (geo `1.0330x`) | `1.0183x` (geo `1.0167x`) | 201.4 / 206.2 → 211.9 |
+| `ooc_spill@64M/8M` (500k) | **4268.06** | `1.0356x` (geo `1.0348x`) | **`0.9900x`** (geo `0.9848x`) | 201.6 / 204.7 → 209.7 |
+| `tpcds@1T` total (best/4) | **1692.20** | **`0.5478x`** (geo `0.7352x`, 59/94) | **`0.8575x`** (geo `0.8536x`, 63/94) | 396.6 / 429.2 → **298.1** |
+| `tpcds@1T` exec (best/4) | **779.90** | **`0.7604x`** (geo **`0.7765x`**, 61/94) | **`0.8307x`** (geo **`0.8229x`**, 60/94) | — |
+| `tpcds@1T` warm-med exec | **800.37** | **`0.7565x`** (geo `0.7815x`, 71/94) | **`0.8267x`** (geo `0.8247x`, 66/94) | — |
+| `tpcds@1T` plan (best/4) | **913.50** | **`0.4427x`** (geo `0.9445x`) | **`0.8831x`** (geo `0.9047x`, 52/94) | — |
+| `tpcds@8T` total (best/4) | **1713.80** | **`0.5910x`** (geo `0.7725x`, 52/94) | **`0.8585x`** (geo `0.8486x`, 64/94) | 457.3 / 494.9 → **354.9** |
+| `tpcds@8T` exec (best/4) | **750.30** | **`0.9096x`** (geo **`0.8015x`**, 66/94) | **`0.8613x`** (geo **`0.8097x`**, 69/94) | — |
+| `tpcds@8T` warm-med exec | **783.52** | **`0.9178x`** (geo `0.8131x`, 65/94) | **`0.8639x`** (geo `0.8151x`, 70/94) | — |
+| `tpcds@8T` plan (best/4) | **963.50** | **`0.4641x`** (geo `0.9289x`) | **`0.8565x`** (geo `0.8902x`, 47/94) | — |
+
+- **`scripts/bench_gate.py --threshold-pct 10` — 2/2 PASS (12/12 aggregate metrics each)**:
+  - `vs_wavef`: **PASS** (`geomean_ratio=0.9220x`, `median_ratio=0.9512x`); `bench_gate_all` (228 metrics): `geomean_ratio=0.8401x`, `median_ratio=0.9214x` (24/228 >10%, mostly sub-2 ms rounding; largest `tpcds` exec delta `q77@1T` `3.9 → 5.9 ms`).
+  - `vs_base`: **PASS** (`geomean_ratio=0.9407x`, `median_ratio=1.0089x`); `bench_gate_all` (228 metrics): `geomean_ratio=0.8242x`, `median_ratio=0.9249x` (24/228 >10%).
+- **Compacted `sql_session` per-query (`F → G0`, `1T / 8T` ms)**: `join_star_4way` `64.21→53.19 (0.828x) / 13.65→8.18 (0.599x)` (11 → 6 stages, `0` `RptTransferBuild`, `fact` scanned 1×); `scan_filter_agg` `8.41→7.18 (0.854x) / 1.29→1.36 (1.049x)`; `groupby_low_card` `10.59→10.08 (0.952x) / 1.73→1.61 (0.933x)`; `groupby_high_card_topk` `46.85→43.55 (0.929x) / 10.43→10.52 (1.009x)`; `groupby_high_card_full` `48.69→47.63 (0.978x) / 12.89→10.70 (0.830x)`; `sort_window_topk` `9.48→8.81 (0.930x) / 1.66→1.61 (0.975x)`.
+- **TPC-DS highlights (`F → G0`)**: Peak RSS **`-131.1 MiB` (1T, `-30.6%`)** and **`-140.0 MiB` (8T, `-28.3%`)** (both ~100 MiB below `539194fc0`); `q18` plan `334.8→171.6` (1T) / `375.0→194.7` (8T); `q25` plan `0.6→0.4`, exec `9.3→2.9` (1T) / `5.1→2.0` (8T); `q29` exec `13.7→3.1` (1T) / `10.4→2.2` (8T); `q72` `5.8→1.9` (1T); `q76` `14.4→8.1` (1T) / `6.1→4.2` (8T); `q86` `6.6→4.4` (1T) / `4.5→2.7` (8T); `q31` plan `68.8→123.9` (1T, down from `299.4` in G0 cycle 1; exec `6.2→5.0` / `5.2→3.3`).
+- **TPC-DS `--scale 1 --runs 1 --audit --reopen`**: 94/94 OK, `missing_pipeline=0`, `total_stages=1,111`, `max_stages=61` (`q18`, was 76), **`max_granted_bytes=186,256,256` (177.6 MiB, `q94`)**, `total_spill_bytes=0` (`q31` `44.0 MiB`, `q18` `136.0 MiB`, `q4` `130.2 MiB`, `q11`/`q74` `87.2 MiB`, `q78` `52.2 MiB`, `q85` `32.0 MiB`, `q13` `20.0 MiB`, `q44` `18.3 MiB`). Opt-in `--numeric --audit`: 93/94 OK (sole failure `q5` `set operation value cannot be coerced`, tracked for Phase 1 `1-C`), `total_stages=1,082`, `total_spill_bytes=2,542,151`.
+- **Spill bytes (`ooc_spill`)**: `32M/8M` `368,409,069 (b) / 368,198,128 (F) → 367,856,859 B`; `64M/8M` `368,224,143 (b) / 368,180,386 (F) → 368,184,548 B`.
+- **`ooc_measure` (`after_query`)**: `1G` `rss 148.73 → 148.07`, `peak 44.36`, `unaccounted 136.69 → 136.03 MiB`; `512M` `rss 148.78 → 148.39`, `peak 44.36`, `unaccounted 136.74 → 136.35 MiB`.
+
+### Expression JIT microbenchmark, Q6-shape SQL, OR-join probe & cardinality oracle
+
+`tinylamb_expression_jit_benchmark` (CPU 0, 3 interleaved runs, median):
+
+| Rows | `warm_filter_ms` (`b / F → G0`) | `G0/F` (`G0/b`) | `compile_ms` (`b / F → G0`) |
+|---:|---|---:|---|
+| 100,000 | 0.2726 / 0.1334 → **0.0861** | **0.645x** (0.316x) | 25.17 / 12.67 → 14.76 |
+| 1,000,000 | 3.0045 / 1.5025 → **1.0014** | **0.666x** (0.333x) | 23.97 / 13.50 → 15.44 |
+
+Q6-shape real SQL (100k rows, w=1 r=5, exact `[6049793.399999999, 6291783.208]`): `1T` warm median `1.206 / 1.214 →` **`1.135 ms`** (`0.935x/F`); `8T` `0.362 / 0.390 →` **`0.389 ms`** (`0.999x/F`). (Cold run 0 `plan+exec` `151.0 → 158.0 ms` 1T / `156.1 → 158.3 ms` 8T; lazy `stage-0` compile moved from `Planning Time` to run-0 `Execution Time`.)
+
+Offline OR-join probe (`--scale 10`, compacted, w=2 r=5, 7/7 `shas=1`, **0 digest diffs**):
+
+| Query | 1T exec ms (`b / F → G0`) | 8T exec ms (`b / F → G0`) |
+|---|---|---|
+| `q7_tpch` | 11.44 / 4.55 → **3.65** (`0.80x/F`) | 5.77 / 2.43 → **2.11** (`0.87x/F`) |
+| `q19_tpch` | 17.45 / 2.37 → **1.98** (`0.84x/F`) | 6.07 / 1.20 → 1.31 |
+| `q19_std_no_outer_eq` | 17.39 / 2.31 → **2.00** (`0.87x/F`) | 6.12 / 1.12 → 1.25 |
+| `or_join_mixed_ranges` | 38.22 / 6.46 → **3.99** (`0.62x/F`) | 11.18 / 1.72 → 1.94 |
+
+`tinylamb_cardinality_oracle_benchmark` (`--scale 1 --runs 3 --warmup 1`, 1T): 6/6 OK, `row_diffs=0`, `oracle_hits=50`, `oracle_misses=0`, `gm_ce=2.069`, `gm_search=1.000`, `gm_cost=1.777`, `gm_total=3.676`, `gm_qerr=9.31`.
+
+### JIT IR gate (`check_jit_ir_gate.py --gate G0`) & 6-stage `compile_ms`
+
+`PASS` vs `wave-f-base` (`MemoryEffects::unknown`: `17 → 8`; `fmf=0`, `inttoptr=0/0`, `bm_scan=0`, `null_rmw=0` across all 4 corpora):
+
+| Corpus | Mods | `ss_vec` (`F → G0`) | `ga_simd` | `dead` | `inttoptr` (`F → G0`) | `bm_scan` / `null_rmw` (`F → G0`) | `(%rsp)` (`F → G0`) | `idiv` (`F → G0`) | `compile_ms` p50/p90 (`verify%`) |
+|---|---:|---|---|---|---|---|---|---|---|
+| `jit_test` | 1,205 | 1.7% → **33.1%** (382/1,153) | 3/32 | 438* | 0/6 → **0/0** | 1,719/4,554 → **0/0** | 15.5% → **14.6%** | 26 → 35† | 14.36 / 30.02 (1%) |
+| `sql` | 20 | 40.0% → **77.8%** (7/9) | 0/9 | **0/20** | 0/0 → **0/0** | 6/116 → **0/0** | 19.0% → **14.9%** | 114 → **0** | 14.38 / 54.87 (1%) |
+| `const_div` | 3 | 66.7% → 66.7% (2/3) | 0/0 | **0/3** | 0/0 → **0/0** | 0/74 → **0/0** | 19.6% → **11.7%** | 114 → **0** | 50.68 / 63.76 (1%) |
+| `tpcds` | 70 | 41.2% → **67.4%** (29/43) | **3/26** | **0/70** | 0/14 → **0/0** | 69/436 → **0/0** | 17.7% → **15.3%** | 0 → **0** | 19.93 / 43.83 (1%) |
+
+*\*Compile-only unit tests in `jit_test`. †Variable-divisor tests only (0 `DivMagic` `idiv`). `verifyModule` is 1% (0.15–0.45 ms); `middle_end` 33–45%, `backend` 53–64%, `tm` 0.00 ms, `jitlink` 0.12–0.14 ms. Q12b `CodeModel::Small` + `Reloc::PIC_` trial succeeded with 0 link errors (`ltext 1202→0`, `movabs_reloc 5268→0`) and is deferred to Phase 1 `M10` with the 2 GiB slab `JITLinkMemoryManager`.*
+
+### Verification snapshot (`ea462b5f`)
+
+- **Static lints & new gates (10/10 PASS)**: `layering` 13/13, `ooc_invariants --strict-stale` 10/6, `perf_antipatterns --strict-stale` 20/11, `code_budget --strict-stale` 1/17, `docs_links` 322/0, `lean_refs` 68/0, `tlaplus` 16/92, `check_wiring --strict-stale --phase 0` **174** (down from 191, **0 due G0**; `G1=45, G2=40, G3=84, G4=5`), `check_rule_reachability --strict-stale --phase 0` PASS (46/46, `mode=analyze_ir`, `errors=0`, `downgrades=0`, `cbo=6 rbo=11 phys=5 expr=0 lamb=7` [`R1=8, R2=8, R3=6, R4a=1, R5=1, R7a=4, R11=1`]; 2 expected shadowed `cbo:join_associativity_{left,right}` due G3), `check_jit_ir_gate --gate G0` PASS.
+- **Python unittests**: `scripts/*_test.py` **166/166 OK**; `benchmark/comparison/*_test.py` **189 OK (28 skipped)**.
+- **CTest (`-LE scale -j32`, 362.60 s, 9 `TINYLAMB_*_REGRESSION_DIR` unset)**: **7,591 passed, 1 skipped (`RepeatSeedForNondeterministicBugs`), 0 failed, 0 timeouts / 7,592**.
+- **Tier A / Tier D**: Tier A `145+8+33` (186) passed; Tier D `145+8+33+320` (506) passed.
+- **LLVM-OFF (`build-nollvm/`, `NOLLVM_HAS_LLVM_COUNT=0`, `LIBLLVM_LDD_COUNT=0`, removed)**: `tinylamb` + **10/10 test binaries rc=0 — 923 passed, 99 skipped, 0 failed / 1,022** (`jit_test` 51/94, `stage_opt` 25, `tile_builtin` 6, `exact_sum` 8, `differential` 31/2, `bytecode` 69, `high_ir` 319/1, `pipeline_p3a` 117/2, `pipeline_p3b` 214, `data_chunk` 83).
+- **`optimizer_probes.py --gate G0` (reopen, 49+4)**: **53/53 PASS** — `errors=0` (was 1), `wrong=0` (was 1), `spilled=0` (was 2), `q_geo=1.9051` (was 3.2134), `max_granted=39,040,000 B` (37.2 MiB, was 1,028 MiB), `stages=90`, `obs=41.76% (109/261)`. Key probes: `Q01` 4 MiB, `Q07` `q=1.0` / 8 MiB, `Q16` 37.2 MiB / 0 spill, `Q26` 8 MiB, `Q31` 0 spill, `Q35` `q=1.25` / 256 KiB, `Q37` `BufferedSort=false` / 0 B, `Q42` `q=1.0`, `Q47` `q=2.08`, `Q48` `q=1.96`, `P50`–`P52` `q=1.0`.
+- **`ce_bench.py run-lanes` (5 lanes vs `wave-f-base`)**: `rc=0`, all 5 `1.000x` (`4k` 1.33, `40k` 1.52, `200k` 1.71, `reopen` 1.33 [`drifted_count=0, max_est_ratio=1.0`], `oor_append` 89.79; opt-in `block_sample` not run).
+- **Stage 3 fuzzers (`scratch/p0/g0-ea462b5f/fuzz_bin/`, `SHA256SUMS` archived) — 5/5 CLEAN, ZERO FINDINGS**:
+  - `rule_fuzzer` (120 s, 4T, seed `20261222`): `rc=0`, `132` iters / `144 s`, **0 failures**.
+  - `sql_oracle_fuzzer_libfuzzer` (180 s, seed `20261222`, `TINYLAMB_GOOGLESQL_BIN` set): `rc=0`, `11` runs / `184 s`, `cov=81,266`, `ft=163,053`, RSS `205 MiB`, **0 findings** (2 libFuzzer slow-unit notices: 19 s, 33 s).
+  - `expr_oracle_fuzzer_libfuzzer` (180 s, seed `20261222`, `TINYLAMB_GOOGLESQL_BIN` set): `rc=0`, `287` runs / `182 s`, `cov=43,492`, `ft=102,516`, RSS `238 MiB`, **0 findings**.
+  - `griffin_fuzzer_libfuzzer` (180 s, seed `20261222`, `TINYLAMB_GOOGLESQL_BIN` set): `rc=0`, `257` runs / `181 s`, `cov=73,356`, `ft=225,325`, RSS `255 MiB`, **0 findings**.
+  - `ooc_fuzz.py run` (6 jobs, `TINYLAMB_MAX_THREADS=2`, 30 m, `--minimize`): **`rc=0`, `443` sessions / `1,813.3 s`, `no findings`** (`statements=164,941`, `checks=85,584`, `diff_queries=12,589`, `diff_variants=20,377`, `diff_tolerated=3,341`, `partial_cursors=2,890`, `explain_checks=2,017`, `pure_pipeline_queries=2,017/2,017`, `spilled_queries=1,548`, `spill_bytes=10,658,923,013` [~9.93 GiB], `max_partition_depth=8`, `skew_fallbacks=2,679`, `sweeps=616`, `sweep_points=40,155`, `sweep_fired=39,786`, `injections=40,957`, `tolerated_failures=2,944`, `ignored_findings=0`, `crashes=928`, `reopens=670`, `evicted_pages=49,955`, `uncommitted_spill_evictions=2,188,609`).
+- **Docs (`0-D`, `b44f48fb..f92c2711`)**: `check_rule_reachability.py --doc docs/ir/77-optimization-rules.md --check-doc --strict-stale --phase 0` PASS (127 rules, `fired=7, partial=70, unwired=15, not_started=35`, `mismatches=0`).
+- **Hygiene**: `clean_root_artifacts.py --dry-run` exit 0, 0 orphan fuzzer processes, clean `git status -sb`.
+
 ## 2026-12-22 — Wave F/F.2 final gate (`539194fc0` / `5666c2d3` / `d0c9c332` → `59ca58dc`, offline `koguma`)
 
 Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
