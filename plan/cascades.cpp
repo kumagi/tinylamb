@@ -859,7 +859,8 @@ IdBuf& IdBuf::E(const Expr& e) {
       const auto& a = e->AsAggregateExpression();
       *this << static_cast<int>(a.GetType()) << ':' << a.Distinct() << ':'
             << static_cast<int>(a.GetNullHandling()) << ':'
-            << static_cast<int>(a.Having()) << ':';
+            << static_cast<int>(a.Having()) << ':'
+            << static_cast<int>(a.GetPartialMode()) << ':';
       (((((E(a.Child()) << ':').E(a.HavingCondition()) << ':')
              .E(a.SecondaryArg())
          << ':')

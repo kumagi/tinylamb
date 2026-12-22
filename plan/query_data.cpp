@@ -172,6 +172,7 @@ Expr RebuildAggregate(const AggregateExpression& agg, MapFn&& map_sub,
   if (!group_by.empty()) {
     fresh->SetInnerGroupBy(std::move(group_by));
   }
+  fresh->SetPartialMode(agg.GetPartialMode());
   return fresh;
 }
 

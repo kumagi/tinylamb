@@ -4955,4 +4955,39 @@ TEST_F(OptimizerTest, OpaqueDerivedJoinDoesNotDuplicateJoinPredicateAtRoot) {
   }
 }
 
+TEST_F(OptimizerTest, QueryDataRewritePreservesPartialAggMode) {
+  const Schema sc("PaT", {Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, sc).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  auto p_agg = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp(ColumnName("", "v")), false);
+  p_agg->SetPartialMode(PartialAggMode::kPartial);
+  p_agg->SetArrayElementSqlType("INT64");
+  auto f_agg = std::make_shared<AggregateExpression>(
+      AggregationType::kAvg, ColumnValueExp(ColumnName("", "v")), false);
+  f_agg->SetPartialMode(PartialAggMode::kFinal);
+  f_agg->SetArrayElementSqlType("FLOAT64");
+  QueryData q{{"PaT"},
+              nullptr,
+              {NamedExpression("ps", p_agg), NamedExpression("fa", f_agg)}};
+  TransactionContext ctx = rs_->BeginContext();
+
+  ASSERT_SUCCESS(q.Rewrite(ctx));
+
+  ASSERT_EQ(q.select_.size(), 2U);
+  ASSERT_EQ(q.select_[0].expression->Type(), TypeTag::kAggregateExp);
+  ASSERT_EQ(q.select_[1].expression->Type(), TypeTag::kAggregateExp);
+  const auto& rp = q.select_[0].expression->AsAggregateExpression();
+  const auto& rf = q.select_[1].expression->AsAggregateExpression();
+  EXPECT_EQ(rp.GetPartialMode(), PartialAggMode::kPartial);
+  EXPECT_EQ(rp.ArrayElementSqlType(), "INT64");
+  EXPECT_EQ(rp.Child()->AsColumnValue().GetColumnName().schema, "PaT");
+  EXPECT_EQ(rf.GetPartialMode(), PartialAggMode::kFinal);
+  EXPECT_EQ(rf.ArrayElementSqlType(), "FLOAT64");
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

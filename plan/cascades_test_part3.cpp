@@ -3879,6 +3879,94 @@ TEST(CascadesTest, CloneAggregatePreservesPartialMode) {
     EXPECT_EQ(cloned->GetPartialMode(), mode);
     EXPECT_EQ(cloned->ArrayElementSqlType(), "UINT64");
   }
+
+  auto make_id = [](PartialAggMode mode) {
+    auto a = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                   ColumnValueExp("v"), false);
+    a->SetPartialMode(mode);
+    a->SetArrayElementSqlType("INT64");
+    return rule_detail::ExpressionIdentity(a);
+  };
+  EXPECT_NE(make_id(PartialAggMode::kNone), make_id(PartialAggMode::kPartial));
+  EXPECT_NE(make_id(PartialAggMode::kPartial), make_id(PartialAggMode::kFinal));
+  EXPECT_NE(make_id(PartialAggMode::kNone), make_id(PartialAggMode::kFinal));
+}
+
+TEST(CascadesTest, SelfJoinAggToWindowSkipsPartialAggMode) {
+  auto run = [](PartialAggMode mode) {
+    Memo memo;
+    (void)memo.Build({"sales_1", "sales_2"});
+    const Schema sales_schema("sales", {Column("g", ValueType::kInt64),
+                                        Column("v", ValueType::kInt64),
+                                        Column("id", ValueType::kInt64)});
+    memo.SetTableSchemas(
+        {{"sales_1", sales_schema}, {"sales_2", sales_schema}});
+    const GroupId gs = memo.EnsureGroup({"sales_1"});
+    const GroupId gb_scan = memo.EnsureGroup({"sales_2"});
+    auto avg = std::make_shared<AggregateExpression>(
+        AggregationType::kAvg, ColumnValueExp(ColumnName("sales_2", "v")),
+        false);
+    avg->SetPartialMode(mode);
+    if (mode != PartialAggMode::kNone) {
+      avg->SetArrayElementSqlType("INT64");
+      EXPECT_FALSE(rule_detail::SimpleAgg(*avg));
+    } else {
+      EXPECT_TRUE(rule_detail::SimpleAgg(*avg));
+    }
+    const GroupId gb_agg = memo.EnsureDerivedGroup({"sales_2"}, "b_agg");
+    memo.AddExpression(
+        gb_agg,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gb_scan},
+            .target_list = {NamedExpression("g", ColumnValueExp(ColumnName(
+                                                     "sales_2", "g"))),
+                            NamedExpression("avg_v", std::move(avg))},
+            .grouping_sets = {ColumnValueExp(ColumnName("sales_2", "g"))}});
+    const GroupId j =
+        memo.EnsureDerivedGroup({"sales_1", "sales_2"}, "sb_join");
+    memo.AddExpression(
+        j, LogicalExpression{.operation = LogicalOperator::kJoin,
+                             .children = {gs, gb_agg},
+                             .predicate = BinaryExpressionExp(
+                                 ColumnValueExp(ColumnName("sales_1", "g")),
+                                 BinaryOperation::kEquals,
+                                 ColumnValueExp(ColumnName("sales_2", "g")))});
+    const GroupId sel =
+        memo.EnsureDerivedGroup({"sales_1", "sales_2"}, "sb_sel");
+    memo.AddExpression(
+        sel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                               .children = {j},
+                               .predicate = BinaryExpressionExp(
+                                   ColumnValueExp(ColumnName("sales_1", "v")),
+                                   BinaryOperation::kGreaterThan,
+                                   ColumnValueExp(ColumnName("", "avg_v")))});
+    const GroupId proj =
+        memo.EnsureDerivedGroup({"sales_1", "sales_2"}, "sb_proj");
+    memo.AddExpression(
+        proj, LogicalExpression{
+                  .operation = LogicalOperator::kProjection,
+                  .children = {sel},
+                  .target_list = {NamedExpression(
+                      "id", ColumnValueExp(ColumnName("sales_1", "id")))}});
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(proj);
+
+    return std::ranges::any_of(
+        search.GetMemo().Get(proj).expressions,
+        [&](const LogicalExpression& e) {
+          return e.operation == LogicalOperator::kProjection &&
+                 e.children.size() == 1 &&
+                 search.GetMemo()
+                     .Get(e.children[0])
+                     .tag.starts_with("self_join_win_sel:");
+        });
+  };
+
+  EXPECT_TRUE(run(PartialAggMode::kNone));
+  EXPECT_FALSE(run(PartialAggMode::kPartial));
+  EXPECT_FALSE(run(PartialAggMode::kFinal));
 }
 
 TEST(CascadesTest, SemiJoinInnerJoinReorderDoesNotPingPongOrTruncate) {

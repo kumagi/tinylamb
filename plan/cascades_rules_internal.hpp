@@ -82,7 +82,8 @@ inline std::optional<std::pair<ColumnName, ColumnName>> MatchColEq(
              : std::nullopt;
 }
 inline bool SimpleAgg(const AggregateExpression& a) {
-  return !a.NeedsGroupContext() && !a.HasWhereFilter() && !a.HasInnerGroupBy();
+  return !a.NeedsGroupContext() && !a.HasWhereFilter() &&
+         !a.HasInnerGroupBy() && a.GetPartialMode() == PartialAggMode::kNone;
 }
 inline std::unordered_set<std::string> RelSet(
     const std::vector<std::string>& v) {

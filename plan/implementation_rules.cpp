@@ -5129,6 +5129,7 @@ Expr FoldAntiColsToNull(const Expr& e, const Schema& csc,
                                                agg.Distinct());
     cp->SetNullHandling(agg.GetNullHandling());
     cp->SetArrayElementSqlType(agg.ArrayElementSqlType());
+    cp->SetPartialMode(agg.GetPartialMode());
     return cp;
   }
   if (e->Type() == TT::kWindowFunctionExp || e->Type() == TT::kQueryExp) {
