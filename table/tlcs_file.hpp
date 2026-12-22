@@ -394,8 +394,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] StatusOr<uint32_t> BlockRowCount(
       uint32_t idx, MmapReadContext* read_ctx = nullptr) const;
   [[nodiscard]] bool BlockAllRowsMatchPeek(
-      uint32_t block_idx,
-      const std::vector<IntegerPeekCompare>& peek_compares) const;
+      uint32_t block_idx, const std::vector<IntegerPeekCompare>& peek_compares,
+      MmapReadContext* read_ctx = nullptr) const;
   [[nodiscard]] const LSTableColumnDictionary& Dictionary(
       slot_t col) const noexcept {
     static const LSTableColumnDictionary empty;
@@ -442,8 +442,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       uint32_t block_idx, slot_t col, const Schema& schema,
       MmapReadContext* read_ctx = nullptr) const;
 
-  // C5: AllVisible block column summary (never substitutes int sum for DOUBLE /
-  // XOR / ALP). Returns std::nullopt when !all_visible || !pred_holds_all.
+  // C5: AllVisible block column summary (authorizes integer-sum substitution
+  // only for constant non-null signed INT64 blocks; never for DOUBLE / XOR /
+  // ALP or unsigned blocks). Returns std::nullopt when !all_visible ||
+  // !pred_holds_all.
   struct BlockColumnSummary {
     uint64_t row_count{0};
     TlcsColumnEncoding encoding{TlcsColumnEncoding::kConstNull};
@@ -461,14 +463,15 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   };
 
   [[nodiscard]] std::optional<BlockColumnSummary> SummarizeBlockAllVisible(
-      uint32_t block_idx, slot_t col, bool all_visible,
-      bool pred_holds_all) const;
+      uint32_t block_idx, slot_t col, bool all_visible, bool pred_holds_all,
+      MmapReadContext* read_ctx = nullptr) const;
 
   // Reads the integer/date zone-map [min_out, max_out] for `(block_idx, col)`.
   // Returns false if the block is empty, out of range, non-integer, or lacks
   // min/max statistics (or if the directory group failed to load).
   [[nodiscard]] bool BlockIntBounds(uint32_t block_idx, slot_t col,
-                                    int64_t* min_out, int64_t* max_out) const;
+                                    int64_t* min_out, int64_t* max_out,
+                                    MmapReadContext* read_ctx = nullptr) const;
 
   // Streaming decode of only `column_ids` for `block_idx` into caller-owned
   // reusable buffers (`out`, optional `io_scratch`). Safe to call concurrently
@@ -792,7 +795,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       MmapReadContext* read_ctx,
       std::shared_ptr<const platform::MemoryMap>* owned_pin) const noexcept;
   [[nodiscard]] size_t EffectiveStreamBlockCacheLimitBytes() const noexcept;
-  void SubStreamCacheBytes(size_t delta) const noexcept;
   [[nodiscard]] static size_t EstimateDecodedChunkBytes(
       const DecodedColumnChunk& chunk) noexcept;
   struct Helper;

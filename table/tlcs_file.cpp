@@ -3046,6 +3046,23 @@ struct TlcsFile::Helper {
     FillPidLookup(*pids, flat, map);
   }
 
+  struct ChargedDecodedChunk {
+    Chunk chunk;
+    size_t charged_bytes{0};
+
+    explicit ChargedDecodedChunk(Chunk&& c) noexcept : chunk(std::move(c)) {}
+    explicit ChargedDecodedChunk(const Chunk& c) : chunk(c) {}
+    ChargedDecodedChunk(const ChargedDecodedChunk&) = delete;
+    ChargedDecodedChunk& operator=(const ChargedDecodedChunk&) = delete;
+    ChargedDecodedChunk(ChargedDecodedChunk&&) = delete;
+    ChargedDecodedChunk& operator=(ChargedDecodedChunk&&) = delete;
+    ~ChargedDecodedChunk() {
+      if (charged_bytes > 0) {
+        Budget::Global().Release(MemoryPoolKind::kColumnar, charged_bytes);
+      }
+    }
+  };
+
   static std::shared_ptr<const Chunk> LookupStreamCache(const TlcsFile* f,
                                                         uint64_t k) {
     auto& sh = f->stream_cache_shards_[HashU64(k) & (kStreamCacheShards - 1)];
@@ -3083,8 +3100,13 @@ struct TlcsFile::Helper {
     if (!admit) {
       return nullptr;
     }
-    auto copy = std::make_shared<Chunk>(src);
-    const size_t cb = EstimateDecodedChunkBytes(*copy);
+    std::shared_ptr<ChargedDecodedChunk> owner;
+    try {
+      owner = std::make_shared<ChargedDecodedChunk>(src);
+    } catch (const std::bad_alloc&) {
+      return nullptr;
+    }
+    const size_t cb = EstimateDecodedChunkBytes(owner->chunk);
     if (cb == 0 || cb > cache_cap) {
       return nullptr;
     }
@@ -3120,18 +3142,18 @@ struct TlcsFile::Helper {
             f->stream_cache_shards_[(sidx + probe) & (kStreamCacheShards - 1)],
             true);
       }
+      // Dropping evicted entries releases kColumnar only for chunks not still
+      // held by an active BufferPin.
       evicted.clear();
-      if (evicted_b > 0) {
-        Budget::Global().Release(MemoryPoolKind::kColumnar, evicted_b);
-      }
     }
     if (f->stream_cache_bytes_.load(std::memory_order_relaxed) + cb >
             cache_cap ||
         !Budget::Global().TryReserve(MemoryPoolKind::kColumnar, cb, false)) {
       return nullptr;
     }
+    owner->charged_bytes = cb;
+    std::shared_ptr<const Chunk> chunk_ptr(owner, &owner->chunk);
     std::shared_ptr<const Chunk> out;
-    bool inserted = false;
     {
       std::scoped_lock lk(sh.mu);
       if (!sh.map.contains(k) &&
@@ -3140,15 +3162,11 @@ struct TlcsFile::Helper {
         sh.lru.push_front(k);
         sh.map.emplace(
             k, StreamCacheEntry{
-                   .chunk = copy, .bytes = cb, .lru_it = sh.lru.begin()});
+                   .chunk = chunk_ptr, .bytes = cb, .lru_it = sh.lru.begin()});
         sh.bytes += cb;
         f->stream_cache_bytes_.fetch_add(cb, std::memory_order_relaxed);
-        out = std::move(copy);
-        inserted = true;
+        out = std::move(chunk_ptr);
       }
-    }
-    if (!inserted) {
-      Budget::Global().Release(MemoryPoolKind::kColumnar, cb);
     }
     return out;
   }
@@ -3307,10 +3325,15 @@ TlcsFile::~TlcsFile() {
       Budget::Global().Release(MemoryPoolKind::kColumnar, meta_reserved_bytes_);
     }
   }
+  for (auto& sh : stream_cache_shards_) {
+    sh.map.clear();
+    sh.lru.clear();
+    sh.bytes = 0;
+  }
+  stream_cache_bytes_.store(0, std::memory_order_relaxed);
   const size_t rel_b = eager_dir_reserved_bytes_ + cache_bytes_ +
                        encoded_cache_bytes_ + dir_cache_bytes_ +
-                       varchar_bounds_bytes_ +
-                       stream_cache_bytes_.load(std::memory_order_relaxed);
+                       varchar_bounds_bytes_;
   if (rel_b > 0) {
     Budget::Global().Release(MemoryPoolKind::kColumnar, rel_b);
   }
@@ -3376,14 +3399,6 @@ size_t TlcsFile::StreamBlockCacheLimitBytesForTest() noexcept {
 size_t TlcsFile::EffectiveStreamBlockCacheLimitBytes() const noexcept {
   return ComputeStreamCacheLimit(stream_cache_disabled_from_env_,
                                  stream_cache_env_bytes_);
-}
-
-void TlcsFile::SubStreamCacheBytes(size_t delta) const noexcept {
-  if (delta == 0) {
-    return;
-  }
-  stream_cache_bytes_.fetch_sub(delta, std::memory_order_relaxed);
-  Budget::Global().Release(MemoryPoolKind::kColumnar, delta);
 }
 
 size_t TlcsFile::EstimateDecodedChunkBytes(
@@ -3503,34 +3518,40 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
   }
   if (freed < target_bytes &&
       stream_cache_bytes_.load(std::memory_order_relaxed) > 0) {
-    size_t sf = 0;
-    for (size_t s = 0; s < kStreamCacheShards && freed + sf < target_bytes;
-         ++s) {
+    size_t actual_sf = 0;
+    for (size_t s = 0;
+         s < kStreamCacheShards && freed + actual_sf < target_bytes; ++s) {
       auto& sh = stream_cache_shards_[s];
-      std::vector<std::shared_ptr<const Chunk>> dropped;
-      {
-        std::unique_lock lk(sh.mu, std::try_to_lock);
-        if (!lk.owns_lock() || sh.bytes == 0) {
-          continue;
+      while (freed + actual_sf < target_bytes) {
+        const size_t rel_before = Budget::ThreadColumnarReleasedBytes();
+        std::vector<std::shared_ptr<const Chunk>> dropped;
+        size_t drained = 0;
+        {
+          std::unique_lock lk(sh.mu, std::try_to_lock);
+          if (!lk.owns_lock() || sh.bytes == 0) {
+            break;
+          }
+          DrainLru(
+              sh.lru, sh.map, sh.bytes, drained,
+              [&] { return freed + actual_sf + drained >= target_bytes; },
+              [&](StreamCacheEntry& e) {
+                stream_cache_bytes_.fetch_sub(e.bytes,
+                                              std::memory_order_relaxed);
+                try {
+                  dropped.push_back(std::move(e.chunk));
+                } catch (const std::bad_alloc&) {
+                  e.chunk.reset();
+                }
+              });
         }
-        DrainLru(
-            sh.lru, sh.map, sh.bytes, sf,
-            [&] { return freed + sf >= target_bytes; },
-            [&](StreamCacheEntry& e) {
-              stream_cache_bytes_.fetch_sub(e.bytes, std::memory_order_relaxed);
-              try {
-                dropped.push_back(std::move(e.chunk));
-              } catch (const std::bad_alloc&) {
-                e.chunk.reset();
-              }
-            });
+        dropped.clear();
+        actual_sf += Budget::ThreadColumnarReleasedBytes() - rel_before;
+        if (drained == 0) {
+          break;
+        }
       }
-      dropped.clear();
     }
-    if (sf > 0) {
-      Budget::Global().Release(MemoryPoolKind::kColumnar, sf);
-      freed += sf;
-    }
+    freed += actual_sf;
   }
   if (freed < target_bytes) {
     std::shared_ptr<const LSTableStore> old_res;
@@ -3854,8 +3875,23 @@ StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
   if (!blk.cached_columns.empty() && blk.cached_columns[0] != nullptr) {
     pin.chunk_ = std::move(blk.cached_columns[0]);
   } else if (!blk.columns.empty()) {
+    std::shared_ptr<Helper::ChargedDecodedChunk> owner;
+    try {
+      owner = std::make_shared<Helper::ChargedDecodedChunk>(
+          std::move(blk.columns[0]));
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "out of memory pinning tlcs block column");
+    }
+    const size_t cb = EstimateDecodedChunkBytes(owner->chunk);
+    Status reserve_st;
+    if (cb > 0 && !Budget::Global().TryReserveWithReclaim(
+                      MemoryPoolKind::kColumnar, cb, &reserve_st)) {
+      return reserve_st;
+    }
+    owner->charged_bytes = cb;
     pin.chunk_ =
-        std::make_shared<DecodedColumnChunk>(std::move(blk.columns[0]));
+        std::shared_ptr<const DecodedColumnChunk>(owner, &owner->chunk);
   } else {
     return StatusError(StatusCode::kCorrupt, "tlcs pin decoded empty block");
   }
@@ -3863,13 +3899,13 @@ StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
 }
 
 std::optional<TlcsFile::BlockColumnSummary> TlcsFile::SummarizeBlockAllVisible(
-    uint32_t block_idx, slot_t col, bool all_visible,
-    bool pred_holds_all) const {
+    uint32_t block_idx, slot_t col, bool all_visible, bool pred_holds_all,
+    MmapReadContext* read_ctx) const {
   if (!all_visible || !pred_holds_all || col >= column_count_) {
     return std::nullopt;
   }
   const BlkDir* blk = nullptr;
-  auto dg = Helper::ResolveBlock(this, block_idx, nullptr, &blk);
+  auto dg = Helper::ResolveBlock(this, block_idx, read_ctx, &blk);
   if (!dg.HasValue() || blk->row_count == 0 || col >= blk->columns.size()) {
     return std::nullopt;
   }
@@ -3881,13 +3917,16 @@ std::optional<TlcsFile::BlockColumnSummary> TlcsFile::SummarizeBlockAllVisible(
   out.has_null = m.has_null;
   out.all_null = (m.encoding == Enc::kConstNull);
   out.has_nan = m.has_nan;
-  // Never authorize integer-sum substitution for DOUBLE/XOR/ALP encodings.
+  // Never authorize integer-sum substitution for DOUBLE/XOR/ALP or unsigned
+  // blocks; allow only for constant non-null signed INT64 blocks.
   out.allow_int_sum = false;
   if (!out.all_null && !m.has_null) {
     if (IsIntLikeType(m.type) && m.has_min_max) {
       out.has_int_min_max = true;
       out.int_min = m.min_int;
       out.int_max = m.max_int;
+      out.allow_int_sum = (m.type == ValueType::kInt64 && !m.is_unsigned &&
+                           m.min_int == m.max_int);
     } else if (m.type == ValueType::kDouble && m.has_double_min_max &&
                !m.has_nan) {
       out.has_dbl_min_max = true;
@@ -3899,9 +3938,10 @@ std::optional<TlcsFile::BlockColumnSummary> TlcsFile::SummarizeBlockAllVisible(
 }
 
 bool TlcsFile::BlockIntBounds(uint32_t block_idx, slot_t col, int64_t* min_out,
-                              int64_t* max_out) const {
+                              int64_t* max_out,
+                              MmapReadContext* read_ctx) const {
   const BlkDir* blk = nullptr;
-  auto dg = Helper::ResolveBlock(this, block_idx, nullptr, &blk);
+  auto dg = Helper::ResolveBlock(this, block_idx, read_ctx, &blk);
   if (col >= column_count_ || !dg.HasValue()) {
     return false;
   }
@@ -3919,10 +3959,10 @@ bool TlcsFile::BlockIntBounds(uint32_t block_idx, slot_t col, int64_t* min_out,
 }
 
 bool TlcsFile::BlockAllRowsMatchPeek(
-    uint32_t block_idx,
-    const std::vector<IntegerPeekCompare>& peek_compares) const {
+    uint32_t block_idx, const std::vector<IntegerPeekCompare>& peek_compares,
+    MmapReadContext* read_ctx) const {
   const BlkDir* blk = nullptr;
-  auto dg = Helper::ResolveBlock(this, block_idx, nullptr, &blk);
+  auto dg = Helper::ResolveBlock(this, block_idx, read_ctx, &blk);
   if (peek_compares.empty() || !dg.HasValue()) {
     return false;
   }

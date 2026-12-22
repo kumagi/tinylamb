@@ -7473,5 +7473,163 @@ TEST(TlcsFileTest, C6BufferPinSurvivesCacheEvictionAndC5SummaryGuards) {
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, C5AllowIntSumReadCtxAndC6BufferPinColumnarCharge) {
+  TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{256} << 20, size_t{64} << 20, size_t{64} << 20,
+                      size_t{64} << 20);
+  Column u_col("u_const", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema schema(
+      "pin_charge_t",
+      {Column("s_const", ValueType::kInt64), Column("s_var", ValueType::kInt64),
+       u_col, Column("s_null", ValueType::kInt64),
+       Column("d_const", ValueType::kDouble),
+       Column("payload", ValueType::kVarChar),
+       Column("s_pad6", ValueType::kInt64), Column("s_pad7", ValueType::kInt64),
+       Column("s_shard_peer", ValueType::kInt64)});
+  const std::string prefix = "tlcs_pin_charge_" + RandomString();
+  page_id_t first_pid = 0;
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+      first_pid = tbl.FirstPageId();
+      const std::string pad(96, 'x');
+      for (int64_t i = 0; i < 64; ++i) {
+        ASSERT_TRUE(
+            tbl.Insert(ctx.txn_,
+                       Row({Value(int64_t{42}), Value(i),
+                            Value(int64_t{7}).WithUnsigned(),
+                            i == 0 ? Value() : Value(int64_t{9}), Value(3.5),
+                            Value("row_" + std::to_string(i) + "_" + pad),
+                            Value(int64_t{42}), Value(int64_t{42}),
+                            Value(int64_t{42})}))
+                .HasValue());
+      }
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext comp = db->BeginContext();
+      ASSERT_EQ(db->CompactTableToTlcs(comp, "pin_charge_t"), Status::kSuccess);
+      ASSERT_EQ(comp.PreCommit(), Status::kSuccess);
+    }
+    ASSERT_TRUE(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue());
+  }
+  const std::string path = prefix + ".db.tlcs." + std::to_string(first_pid);
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, schema));
+    TlcsFile::MmapReadContext read_ctx;
+    const auto s_const =
+        tlcs->SummarizeBlockAllVisible(0, 0, true, true, &read_ctx);
+    const auto s_var =
+        tlcs->SummarizeBlockAllVisible(0, 1, true, true, &read_ctx);
+    const auto u_const =
+        tlcs->SummarizeBlockAllVisible(0, 2, true, true, &read_ctx);
+    const auto s_null =
+        tlcs->SummarizeBlockAllVisible(0, 3, true, true, &read_ctx);
+    const auto d_const =
+        tlcs->SummarizeBlockAllVisible(0, 4, true, true, &read_ctx);
+
+    ASSERT_TRUE(s_const.has_value());
+    EXPECT_TRUE(s_const->has_int_min_max);
+    EXPECT_EQ(s_const->int_min, 42);
+    EXPECT_EQ(s_const->int_max, 42);
+    EXPECT_TRUE(s_const->allow_int_sum);
+    ASSERT_TRUE(s_var.has_value());
+    EXPECT_FALSE(s_var->allow_int_sum);
+    ASSERT_TRUE(u_const.has_value());
+    EXPECT_FALSE(u_const->allow_int_sum);
+    ASSERT_TRUE(s_null.has_value());
+    EXPECT_TRUE(s_null->has_null);
+    EXPECT_FALSE(s_null->allow_int_sum);
+    ASSERT_TRUE(d_const.has_value());
+    EXPECT_TRUE(d_const->has_dbl_min_max);
+    EXPECT_FALSE(d_const->allow_int_sum);
+
+    int64_t lo = 0;
+    int64_t hi = 0;
+    EXPECT_TRUE(tlcs->BlockIntBounds(0, 0, &lo, &hi, &read_ctx));
+    EXPECT_EQ(lo, 42);
+    EXPECT_EQ(hi, 42);
+    EXPECT_TRUE(tlcs->BlockAllRowsMatchPeek(
+        0, {{0, BinaryOperation::kEquals, 42}}, &read_ctx));
+    EXPECT_NE(read_ctx.cached_dg, nullptr);
+
+    // First read misses the 2-hit stream cache: pin charges kColumnar and
+    // releases on drop.
+    const size_t before_miss = budget.ColumnarUsed();
+    size_t miss_delta = 0;
+    {
+      ASSIGN_OR_ASSERT_FAIL(TlcsFile::BufferPin, miss_pin,
+                            tlcs->PinBlockColumn(0, 5, schema, &read_ctx));
+      ASSERT_TRUE(miss_pin.IsPinned());
+      EXPECT_EQ(tlcs->StreamCacheBytesForTest(), 0U);
+      ASSERT_GT(budget.ColumnarUsed(), before_miss);
+      miss_delta = budget.ColumnarUsed() - before_miss;
+      EXPECT_GE(miss_delta, sizeof(TlcsFile::DecodedColumnChunk) + 64U);
+    }
+    EXPECT_LE(budget.ColumnarUsed(), before_miss);
+
+    // Second read admits into the stream cache: clear non-stream caches first
+    // (read_ctx keeps dir_group pinned), then verify reclaiming the single
+    // pinned stream-cache entry returns 0 freed bytes while keeping kColumnar
+    // charged until the pin itself is released.
+    (void)tlcs->EvictDecodedCacheForTest(SIZE_MAX);
+    size_t after_evict_with_pin = 0;
+    {
+      ASSIGN_OR_ASSERT_FAIL(TlcsFile::BufferPin, hit_pin,
+                            tlcs->PinBlockColumn(0, 5, schema, &read_ctx));
+      ASSERT_TRUE(hit_pin.IsPinned());
+      EXPECT_GT(tlcs->StreamCacheBytesForTest(), 0U);
+      EXPECT_EQ(tlcs->EvictDecodedCacheForTest(SIZE_MAX), 0U);
+      EXPECT_EQ(tlcs->StreamCacheBytesForTest(), 0U);
+      after_evict_with_pin = budget.ColumnarUsed();
+    }
+    EXPECT_EQ(after_evict_with_pin - budget.ColumnarUsed(), miss_delta);
+
+    // Same-shard pinned LRU entry followed by an unpinned MRU entry (columns 0
+    // and 8 both hash to shard 49 of kStreamCacheShards=64): reclaiming
+    // one_entry_bytes must skip past the pinned tail, evict the unpinned entry,
+    // and return its exact freed byte count.
+    size_t one_entry_bytes = 0;
+    size_t with_pin0 = 0;
+    {
+      ASSERT_TRUE(tlcs->PinBlockColumn(0, 0, schema, &read_ctx).HasValue());
+      ASSIGN_OR_ASSERT_FAIL(TlcsFile::BufferPin, pin0,
+                            tlcs->PinBlockColumn(0, 0, schema, &read_ctx));
+      one_entry_bytes = tlcs->StreamCacheBytesForTest();
+      ASSERT_GT(one_entry_bytes, 0U);
+      ASSERT_TRUE(tlcs->PinBlockColumn(0, 8, schema, &read_ctx).HasValue());
+      ASSERT_TRUE(tlcs->PinBlockColumn(0, 8, schema, &read_ctx).HasValue());
+      ASSERT_EQ(tlcs->StreamCacheBytesForTest(), one_entry_bytes * 2U);
+
+      EXPECT_EQ(tlcs->EvictDecodedCacheForTest(one_entry_bytes),
+                one_entry_bytes);
+      EXPECT_EQ(tlcs->StreamCacheBytesForTest(), 0U);
+      with_pin0 = budget.ColumnarUsed();
+    }
+    EXPECT_EQ(with_pin0 - budget.ColumnarUsed(), one_entry_bytes);
+
+    // Tight columnar pool cap fails closed with kMemoryLimitExceeded on a
+    // cache-miss pin without leaking budget.
+    const size_t prev_cap = budget.ColumnarPoolLimit();
+    const size_t before_oom = budget.ColumnarUsed();
+    budget.SetColumnarPoolLimitForTest(before_oom + 64U);
+    const auto oom_pin = tlcs->PinBlockColumn(0, 1, schema, &read_ctx);
+    budget.SetColumnarPoolLimitForTest(prev_cap);
+    ASSERT_FALSE(oom_pin.HasValue());
+    EXPECT_EQ(oom_pin.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_LE(budget.ColumnarUsed(), before_oom);
+  }
+
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb
