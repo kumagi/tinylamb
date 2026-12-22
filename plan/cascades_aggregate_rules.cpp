@@ -652,7 +652,15 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     }
     two_phase_ok = two_phase_ok && has_agg;
   }
-  const Str tfp = two_phase_ok ? TargetListFingerprint(expr.target_list) : "";
+  Str tfp;
+  if (two_phase_ok) {
+    tfp = TargetListFingerprint(expr.target_list);
+    tfp += "|gs=" + std::to_string(expr.grouping_sets.size()) + ":";
+    for (const Expr& gs : expr.grouping_sets) {
+      const Str id = gs ? ExpressionIdentity(gs) : Str{};
+      tfp += std::to_string(id.size()) + "#" + id + ";";
+    }
+  }
   ForEachOp(m, in_id, Op::kUnionAll, 0, [&](const LE& u) {
     if (u.children.empty()) {
       return;

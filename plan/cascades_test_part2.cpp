@@ -3221,6 +3221,10 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
     EXPECT_FALSE(res.HasValue());
     EXPECT_EQ(res.GetStatus(), StatusCode::kMemoryLimitExceeded);
     EXPECT_TRUE(m.LimitReached());
+    EXPECT_EQ(m.FindGroup({"a", "b"}), kInvalidGroup);
+    for (GroupId gid = 0; gid < m.GroupCount(); ++gid) {
+      EXPECT_FALSE(m.Get(gid).expressions.empty()) << "empty group " << gid;
+    }
   }
 
   // 12. JoinKind::kNullAwareAnti code is 3 (distinct from kAnti / 1).
@@ -4305,6 +4309,142 @@ TEST(CascadesTest, FullOuterJoinDecompositionClearsNullSupplyingConstraints) {
               Constraint::kPrimaryKey);
   }
   EXPECT_TRUE(saw_union);
+}
+
+TEST(CascadesTest, AggUnionTransposeTagIncludesGroupingSets) {
+  Memo m;
+  const Schema s1(
+      "t1", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+             Column("v", ValueType::kInt64)});
+  const Schema s2(
+      "t2", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+             Column("v", ValueType::kInt64)});
+  m.SetTableSchemas({{"t1", s1}, {"t2", s2}});
+  (void)m.Build({"t1", "t2"});
+  const GroupId g1 = m.EnsureGroup({"t1"});
+  const GroupId g2 = m.EnsureGroup({"t2"});
+  const GroupId gu = m.EnsureDerivedGroup({"t1", "t2"}, "u");
+  ASSERT_TRUE(m.AddExpression(
+      gu, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                            .children = {g1, g2}}));
+  const std::vector<NamedExpression> tl{NamedExpression(
+      "m", AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("v")))};
+  const GroupId ga1 = m.EnsureDerivedGroup({"t1", "t2"}, "agg_k1");
+  const GroupId ga2 = m.EnsureDerivedGroup({"t1", "t2"}, "agg_k2");
+  ASSERT_TRUE(m.AddExpression(
+      ga1, LogicalExpression{.operation = LogicalOperator::kAggregation,
+                             .children = {gu},
+                             .target_list = tl,
+                             .grouping_sets = {ColumnValueExp("k1")}}));
+  ASSERT_TRUE(m.AddExpression(
+      ga2, LogicalExpression{.operation = LogicalOperator::kAggregation,
+                             .children = {gu},
+                             .target_list = tl,
+                             .grouping_sets = {ColumnValueExp("k2")}}));
+
+  RuleSet rules;
+  for (const auto& r : RuleSet::Default().Rules()) {
+    if (r.Name() == "aggregate_union_transpose") {
+      rules.Add(r);
+    }
+  }
+  ASSERT_EQ(rules.Rules().size(), 1U);
+  SearchEngine search(std::move(m), rules);
+  search.Explore(ga1);
+  search.Explore(ga2);
+
+  const Memo& out = search.GetMemo();
+  const auto pushed_branch0 = [&](GroupId ga) -> GroupId {
+    for (const auto& e : out.Get(ga).expressions) {
+      if (e.operation == LogicalOperator::kAggregation &&
+          e.children.size() == 1 && e.children[0] != gu) {
+        const auto& ue = out.Get(e.children[0]).expressions;
+        if (!ue.empty() && ue.front().operation == LogicalOperator::kUnionAll &&
+            !ue.front().children.empty()) {
+          return ue.front().children[0];
+        }
+      }
+    }
+    return kInvalidGroup;
+  };
+  const GroupId b1 = pushed_branch0(ga1);
+  const GroupId b2 = pushed_branch0(ga2);
+
+  ASSERT_NE(b1, kInvalidGroup);
+  ASSERT_NE(b2, kInvalidGroup);
+  EXPECT_NE(b1, b2);
+  EXPECT_EQ(out.Get(b1).expressions.size(), 1U);
+  EXPECT_EQ(out.Get(b2).expressions.size(), 1U);
+}
+
+TEST(CascadesTest, OrToUnionJoinAssocAndUnionDistinctRespectGroupCap) {
+  const auto only_rules = [](std::initializer_list<std::string_view> names) {
+    RuleSet rs;
+    for (const auto& r : RuleSet::Default().Rules()) {
+      for (std::string_view n : names) {
+        if (r.Name() == n) {
+          rs.Add(r);
+        }
+      }
+    }
+    return rs;
+  };
+
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", Schema("t", {Column("a", ValueType::kInt64),
+                                          Column("b", ValueType::kInt64)})}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId gs = m.EnsureDerivedGroup({"t"}, "or_sel");
+    const Expression pred = BinaryExpressionExp(
+        EqExp("t.a", Value(int64_t{1})), BinaryOperation::kOr,
+        EqExp("t.b", Value(int64_t{2})));
+    ASSERT_TRUE(m.AddExpression(
+        gs, LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {gt},
+                              .predicate = pred}));
+    m.SetGroupCap(m.GroupCount());
+
+    const RuleSet rs = only_rules({"or_to_union"});
+    SearchEngine search(std::move(m), rs);
+    EXPECT_NO_THROW(search.Explore(gs));
+  }
+
+  {
+    Memo m;
+    const GroupId root =
+        m.Build({"a", "b", "c"},
+                {ConjunctInfo{BinaryExpressionExp(ColumnValueExp("a.k"),
+                                                  BinaryOperation::kEquals,
+                                                  ColumnValueExp("b.k")),
+                              {"a", "b"}},
+                 ConjunctInfo{BinaryExpressionExp(ColumnValueExp("b.k"),
+                                                  BinaryOperation::kEquals,
+                                                  ColumnValueExp("c.k")),
+                              {"b", "c"}}});
+    m.SetGroupCap(m.GroupCount());
+
+    const RuleSet rs =
+        only_rules({"join_associativity_left", "join_associativity_right"});
+    SearchEngine search(std::move(m), rs);
+    EXPECT_NO_THROW(search.Explore(root));
+  }
+
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    const GroupId g1 = m.EnsureGroup({"a"});
+    const GroupId g2 = m.EnsureGroup({"b"});
+    const GroupId gu = m.EnsureDerivedGroup({"a", "b"}, "u_dist");
+    ASSERT_TRUE(m.AddExpression(
+        gu, LogicalExpression{.operation = LogicalOperator::kUnion,
+                              .children = {g1, g2}}));
+    m.SetGroupCap(m.GroupCount());
+
+    const RuleSet rs = only_rules({"union_to_union_all_plus_distinct"});
+    SearchEngine search(std::move(m), rs);
+    EXPECT_NO_THROW(search.Explore(gu));
+  }
 }
 
 }  // namespace tinylamb::cascades

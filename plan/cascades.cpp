@@ -2194,28 +2194,57 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
                        "memo limit or deadline exceeded");
   }
   ASSIGN_OR_RETURN(plan_ir::RelBitSet, bits, TryRelBits(rels));
+  GroupId lg = kInvalidGroup;
+  GroupId rg_ = kInvalidGroup;
+  if (rels.size() > 1) {
+    // Ensure child groups before inserting `id` so a child failure never
+    // leaves an empty parent group, and `id` stays at `groups_.back()` for
+    // rollback if inserting the initial join expression fails.
+    auto [l, r] =
+        ChooseSplit(*this, rels, rels.size() > kMaxJoinEnumerationRelations);
+    ASSIGN_OR_RETURN(GroupId, left_g, TryEnsureGroup(std::move(l)));
+    ASSIGN_OR_RETURN(GroupId, right_g, TryEnsureGroup(std::move(r)));
+    lg = left_g;
+    rg_ = right_g;
+    if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
+      return FindGroupCompress(it->second);
+    }
+    if (!CheckMemoLimits(/*adding_group=*/true) ||
+        !CheckMemoLimits(/*adding_group=*/false)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "memo limit or deadline exceeded");
+    }
+  }
   const GroupId id = groups_.size();
   EnsureGroupSlot(id);
   groups_by_key_.emplace(key, id);
   groups_.push_back(
       Group{.id = id, .relations = rels, .rel_bits = std::move(bits)});
+  const auto rollback = [&]() {
+    groups_by_key_.erase(key);
+    if (id + 1 == groups_.size()) {
+      groups_.pop_back();
+      if (group_parent_.size() == id + 1) {
+        group_parent_.pop_back();
+      }
+      if (use_list_.size() == id + 1) {
+        use_list_.pop_back();
+      }
+    }
+  };
   if (rels.size() == 1) {
     groups_.back().filter = ScanFilterFor(groups_.back());
-    ASSIGN_OR_RETURN(bool, added,
-                     TryAddExpression(id, LE{.operation = LO::kScan,
-                                             .table = rels.front()}));
-    if (!added && (limit_reached_ || degraded_)) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "memo expression limit or deadline exceeded");
-    }
-    return FindGroupCompress(id);
   }
-  auto [l, r] =
-      ChooseSplit(*this, rels, rels.size() > kMaxJoinEnumerationRelations);
-  ASSIGN_OR_RETURN(GroupId, lg, TryEnsureGroup(std::move(l)));
-  ASSIGN_OR_RETURN(GroupId, rg_, TryEnsureGroup(std::move(r)));
-  ASSIGN_OR_RETURN(bool, added, TryAddExpression(id, NewJoin(lg, rg_)));
-  if (!added && (limit_reached_ || degraded_)) {
+  LE init_expr = rels.size() == 1
+                     ? LE{.operation = LO::kScan, .table = rels.front()}
+                     : NewJoin(lg, rg_);
+  StatusOr<bool> added = TryAddExpression(id, std::move(init_expr));
+  if (!added.HasValue()) {
+    rollback();
+    return added.GetStatus();
+  }
+  if (!added.Value() && (limit_reached_ || degraded_)) {
+    rollback();
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "memo expression limit or deadline exceeded");
   }
@@ -3611,6 +3640,9 @@ void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
     }
   }
   const GroupId inner = m.EnsureGroup(UnionRels(a.relations, c.relations));
+  if (inner == kInvalidGroup) {
+    return;
+  }
   m.AddExpression(g, left_outer ? m.NewJoin(ob, inner) : m.NewJoin(inner, ob));
 }
 
@@ -4026,6 +4058,9 @@ const RuleSet& RuleSet::Default() {
           const GroupId ua = m.EnsureDerivedGroup(
               m.Get(g).relations,
               "union-all-for-distinct:" + GroupIdsTag(e.children));
+          if (ua == kInvalidGroup || ua == g) {
+            return;
+          }
           m.AddExpression(
               ua, LE{.operation = LO::kUnionAll, .children = e.children});
           m.AddExpression(g, MakeUnary(LO::kDistinct, ua));

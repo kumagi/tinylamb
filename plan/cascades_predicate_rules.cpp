@@ -598,7 +598,7 @@ void OrToUnion(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
   const auto disj = relational_detail::SplitDisjuncts(*expr.predicate);
   const GId in_id = bd.at("input");
-  const StrVec& in_rels = m.Get(in_id).relations;
+  const StrVec in_rels = m.Get(in_id).relations;
   if (disj.size() < 2 || disj.size() > 8 || in_rels.empty() ||
       GroupSubtreeHasVolatileOrSample(m, in_id)) {
     return;
@@ -660,7 +660,7 @@ void OrToUnion(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     const GId bg = m.EnsureDerivedGroup(
         in_rels, "or_union_branch:" + IntegerToString(in_id) + ':' +
                      IntegerToString(i) + ':' + bp->ToString());
-    if (OneOf(bg, in_id, g)) {
+    if (bg == kInvalidGroup || OneOf(bg, in_id, g)) {
       return;
     }
     m.Get(bg).branch_local = true;
