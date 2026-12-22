@@ -167,7 +167,7 @@ HnswSingleflightShard& SingleflightShardFor(const TableIncarnation* inc,
                                             std::string_view lower_name) {
   return ShardFor<std::string, std::shared_ptr<HnswSingleflightEntry>>(
       HashCombine64(SplitMix64(reinterpret_cast<uintptr_t>(inc)),
-                    Fnv1a64(lower_name)));
+                    HashBytes64(lower_name)));
 }
 
 std::string HexEncodeLowerName(std::string_view name) {

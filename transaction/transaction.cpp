@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #include "common/exception_status.hpp"
+#include "common/hash.hpp"
 #include "common/platform/process.hpp"
 #include "common/serdes.hpp"
 #include "common/unwind_guard.hpp"
@@ -196,11 +197,26 @@ void AppendPendingWalRecord(PwsT* pws, const LogRecord& r, lsn_t lsn,
     pws->lsm_inline.push_back({hash_fn(r.pid, r.key), lsn});
   } else if (r.type == LogType::kLsmPutBatch) {
     const size_t prev = pws->lsm_inline.size();
+    std::array<char, 256> stack_buf;
+    std::string heap_buf;
     if (!ForEachLsmBatchPrefix(r.redo_data, [&](uint32_t, std::string_view p) {
-          const uint64_t h =
-              SplitMix64(HashCombine64(SplitMix64(static_cast<uint64_t>(r.pid)),
-                                       Fnv1a64(r.key, Fnv1a64(p))));
-          pws->lsm_inline.push_back({h, lsn});
+          std::string_view full_key;
+          const size_t total = p.size() + r.key.size();
+          if (total <= stack_buf.size()) {
+            if (!p.empty()) {
+              std::memcpy(stack_buf.data(), p.data(), p.size());
+            }
+            if (!r.key.empty()) {
+              std::memcpy(stack_buf.data() + p.size(), r.key.data(),
+                          r.key.size());
+            }
+            full_key = std::string_view(stack_buf.data(), total);
+          } else {
+            heap_buf.assign(p);
+            heap_buf.append(r.key);
+            full_key = heap_buf;
+          }
+          pws->lsm_inline.push_back({hash_fn(r.pid, full_key), lsn});
           return true;
         })) {
       pws->lsm_inline.resize(prev);
@@ -649,7 +665,7 @@ void Transaction::ForcePendingWalDegradedForTest() noexcept {
 uint64_t Transaction::HashPendingLsmKey(page_id_t root,
                                         std::string_view key) noexcept {
   return SplitMix64(
-      HashCombine64(SplitMix64(static_cast<uint64_t>(root)), Fnv1a64(key)));
+      HashCombine64(SplitMix64(static_cast<uint64_t>(root)), HashBytes64(key)));
 }
 
 Transaction::PendingLsmKeyMatcher::PendingLsmKeyMatcher(

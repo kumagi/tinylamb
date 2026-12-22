@@ -298,8 +298,8 @@ uint64_t HashExpr(const Expr& expr) {  // NOLINT(misc-no-recursion)
     }
     case TT::kColumnValue: {
       const CN& c = AsCol(expr);
-      mix(Fnv1a64(c.schema));
-      mix(Fnv1a64(c.name));
+      mix(HashBytes64(c.schema));
+      mix(HashBytes64(c.name));
       return h;
     }
     case TT::kBinaryExp: {
@@ -317,7 +317,7 @@ uint64_t HashExpr(const Expr& expr) {  // NOLINT(misc-no-recursion)
     }
     case TT::kCastExp: {
       const auto& c = expr->AsCastExpression();
-      mix(Fnv1a64(c.TargetTypeName()));
+      mix(HashBytes64(c.TargetTypeName()));
       mix(c.ReturnNullOnError() ? 1ULL : 0ULL);
       mix_e(c.Child());
       return h;
@@ -340,13 +340,13 @@ uint64_t HashExpr(const Expr& expr) {  // NOLINT(misc-no-recursion)
     }
     case TT::kFunctionCallExp: {
       const auto& fn = AsFn(expr);
-      mix(Fnv1a64(fn.FuncName()));
+      mix(HashBytes64(fn.FuncName()));
       mix_vec(fn.Args());
       return h;
     }
     case TT::kArrayExp: {
       const auto& arr = expr->AsArrayExpression();
-      mix(Fnv1a64(arr.ElementSqlType()));
+      mix(HashBytes64(arr.ElementSqlType()));
       mix_vec(arr.Elements());
       return h;
     }
@@ -360,7 +360,7 @@ uint64_t HashExpr(const Expr& expr) {  // NOLINT(misc-no-recursion)
       mix_e(ae.Child());
       mix_e(ae.SecondaryArg());
       mix_e(ae.WhereFilter());
-      mix(Fnv1a64(ae.ArrayElementSqlType()));
+      mix(HashBytes64(ae.ArrayElementSqlType()));
       mix(static_cast<uint64_t>(ae.GetPartialMode()));
       const auto inner_lim = ae.InnerLimit();
       mix(inner_lim.has_value() ? (*inner_lim + 1ULL) : 0ULL);

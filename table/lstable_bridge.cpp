@@ -1075,7 +1075,7 @@ struct StreamVarCharDict {
         codes[r] = prev_code;
         continue;
       }
-      const uint64_t raw_h = Fnv1a64(sv);
+      const uint64_t raw_h = HashBytes64(sv);
       const uint64_t h = raw_h == 0 ? 1ULL : raw_h;
       size_t slot = static_cast<size_t>(h) & kStreamDictSlotMask;
       while (slots[slot].hash != 0 &&

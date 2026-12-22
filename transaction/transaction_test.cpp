@@ -1507,9 +1507,11 @@ TEST_F(
   }
   ASSERT_SUCCESS(pm_->LsmUpdate(txn, kTree, make_key("k", 10), "updated_10"));
   ASSERT_SUCCESS(pm_->LsmDelete(txn, kTree, make_key("k", 20)));
+  const std::string long_batch_pfx(300, 'p');
   ASSERT_SUCCESS(pm_->LsmInsertBatch(
       txn, kBatchTree, "_bs",
-      {"bp_0", "bp_1", "bp_2", "bp_3", "bp_4", "bp_5", "bp_6", "bp_7"}));
+      {"bp_0", "bp_1", "bp_2", "bp_3", "bp_4", "bp_5", "bp_6", "bp_7",
+       long_batch_pfx + "0", long_batch_pfx + "1"}));
 
   EXPECT_TRUE(txn.IsWalRereadMode());
   EXPECT_TRUE(txn.HasPendingWalStateForTest());
@@ -1545,6 +1547,12 @@ TEST_F(
       txn.FindPendingLsmWrite(kBatchTree, "bp_3_bs", &out_val, &out_del));
   EXPECT_FALSE(out_del);
   EXPECT_TRUE(out_val.empty());
+  EXPECT_TRUE(txn.FindPendingLsmWrite(kBatchTree, long_batch_pfx + "1_bs",
+                                      &out_val, &out_del));
+  EXPECT_FALSE(out_del);
+  EXPECT_TRUE(out_val.empty());
+  EXPECT_FALSE(txn.FindPendingLsmWrite(kBatchTree, long_batch_pfx + "2_bs",
+                                       &out_val, &out_del));
 
   Transaction moved_ctor(std::move(txn));
   Transaction moved_assign;
