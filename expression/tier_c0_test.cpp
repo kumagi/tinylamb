@@ -949,6 +949,9 @@ TEST(TierC0Test, StringsBytesLikeInSetAndEmptyInParity) {
   const FrameRaw ipf[] = {{&iin, in_frame.data()}};
   const LambScalar* ips[] = {&in_prog};
   const auto ir = RunAndCompareJit(ips, nullptr, ipf, {}, nullptr, 4);
+  if (!InExpression::FastInDisabled()) {
+    ASSERT_EQ(in_frame[2], LambScalar::kDerivedErrOk);
+  }
   if (in_frame[2] == LambScalar::kDerivedErrOk) {
     ASSERT_EQ(ir.count, 4U);
     EXPECT_EQ(ir.values[0][0], 1);
@@ -973,6 +976,9 @@ TEST(TierC0Test, StringsBytesLikeInSetAndEmptyInParity) {
   const FrameRaw ispf[] = {{&sin, ins_frame.data()}};
   const LambScalar* isps[] = {&in_sprog};
   const auto isr = RunAndCompareJit(isps, nullptr, ispf, {}, nullptr, 4);
+  if (!InExpression::FastInDisabled()) {
+    ASSERT_EQ(ins_frame[2], LambScalar::kDerivedErrOk);
+  }
   if (ins_frame[2] == LambScalar::kDerivedErrOk) {
     ASSERT_EQ(isr.count, 4U);
     EXPECT_EQ(isr.values[0][0], 1);
@@ -2129,6 +2135,71 @@ TEST(TierC0Test, ExecuteStageEmptyInputAndZeroMatches) {
             StatusCode::kMemoryLimitExceeded);
   EXPECT_EQ(tight_arena.Mark(), twm);
   EXPECT_EQ(tight_arena.ChargedBytes(), 0U);
+}
+
+TEST(TierC0Test, LoweredInRangeAllFourBoundsAndCaseLutParity) {
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  const std::array<int64_t, 8> probes = {kMin, kMin + 1, -1,       0,
+                                         1,    2,        kMax - 1, kMax};
+  constexpr size_t kRows = 70;
+  std::vector<int64_t> xs(kRows);
+  std::vector<uint64_t> nulls((kRows + 63) / 64, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    xs[i] = probes[i % probes.size()];
+    if (i % 9 == 4) nulls[i >> 6] |= (uint64_t{1} << (i & 63U));
+  }
+  const LambScalar::Input in{xs.data(), nulls.data()};
+
+  const std::array<std::pair<BinaryOperation, BinaryOperation>, 4> ops = {{
+      {BinaryOperation::kGreaterThanEquals, BinaryOperation::kLessThanEquals},
+      {BinaryOperation::kGreaterThanEquals, BinaryOperation::kLessThan},
+      {BinaryOperation::kGreaterThan, BinaryOperation::kLessThanEquals},
+      {BinaryOperation::kGreaterThan, BinaryOperation::kLessThan},
+  }};
+  for (const auto& [lo_op, hi_op] : ops) {
+    LambScalar p{{{Kind::kInput, 0},
+                  {Kind::kFrameSlot, 0, 0},
+                  {Kind::kFrameSlot, 1, 1},
+                  {Kind::kBinary, 0, 1, lo_op},
+                  {Kind::kBinary, 0, 2, hi_op},
+                  {Kind::kBinary, 3, 4, BinaryOperation::kAnd}}};
+    (void)LowerLambScalarForExec(p);
+    ASSERT_EQ(p.code.back().kind, Kind::kInRange);
+    for (const auto& [lo, hi] : std::array<std::pair<int64_t, int64_t>, 3>{
+             {{kMin, kMax}, {-1, 2}, {2, -1}}}) {
+      const int64_t lits[2] = {lo, hi};
+      const FrameRaw pf[] = {{&in, lits}};
+      const LambScalar* ps[] = {&p};
+      const auto r = RunAndCompareJit(ps, nullptr, pf, {}, nullptr, kRows);
+      ASSERT_EQ(r.count, kRows);
+    }
+  }
+
+  LambScalar case_p{{{Kind::kInput, 0},
+                     {Kind::kImm, 0},
+                     {Kind::kImm, 1},
+                     {Kind::kImm, 2},
+                     {Kind::kNull, 0},
+                     {Kind::kImm, 3},
+                     {Kind::kBinary, 0, 1, BinaryOperation::kEquals},
+                     {Kind::kBinary, 0, 2, BinaryOperation::kEquals},
+                     {Kind::kSelect, 7, 0},
+                     {Kind::kSelect, 6, 2}},
+                    {},
+                    {},
+                    {4, 5, 3, 8},
+                    {-1, 2, 123456789, -55}};
+  (void)LowerLambScalarForExec(case_p);
+  ASSERT_EQ(case_p.code.back().kind, Kind::kCaseLut);
+  const FrameRaw cpf[] = {{&in, nullptr}};
+  const LambScalar* cps[] = {&case_p};
+  const auto cr = RunAndCompareJit(cps, nullptr, cpf, {}, nullptr, kRows);
+  ASSERT_EQ(cr.count, kRows);
+  EXPECT_EQ(cr.values[0][2], 123456789);
+  EXPECT_TRUE(GetBit(cr.nulls[0].data(), 5));
+  EXPECT_FALSE(GetBit(cr.nulls[0].data(), 4));
+  EXPECT_EQ(cr.values[0][4], -55);
 }
 
 }  // namespace

@@ -2750,5 +2750,381 @@ TEST(StageOptTest, U4cKnownBitsLogicalShiftAndBoolCanonicalNoLaundering) {
   EXPECT_EQ(r_ff.facts[2].narrow_signed_bits, 16U);
 }
 
+TEST(StageOptTest, C14BackwardWpGuardSoundnessAndEdgeCases) {
+  const LambScalar add_prog{
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kAdd}},
+      {},
+      {},
+      {},
+      {10},
+  };
+  const LambScalar neg_prog{
+      {{Kind::kInput, 0},
+       {Kind::kUnary, 0, 0, {}, VT::kInt64, UnaryOperation::kMinus}},
+  };
+  const LambScalar date_cast{
+      {{Kind::kInput, 0}, {Kind::kCast, 0, 0, {}, VT::kDate}},
+  };
+  const LambScalar dbl_add{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kInput, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble}},
+  };
+  const LambScalar cmp_only{
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kEquals}},
+      {},
+      {},
+      {},
+      {7},
+  };
+  ZoneMap zm_ok;
+  zm_ok.Add(Value(int64_t{0}));
+  zm_ok.Add(Value(int64_t{100}));
+  ZoneMap zm_max;
+  zm_max.Add(Value(std::numeric_limits<int64_t>::max()));
+  ZoneMap zm_min;
+  zm_min.Add(Value(std::numeric_limits<int64_t>::min()));
+  ZoneMap zm_unsigned;
+  zm_unsigned.Add(Value(int64_t{1}).WithUnsigned());
+  zm_unsigned.Add(Value(int64_t{5}).WithUnsigned());
+  ZoneMap zm_null;
+  zm_null.AddNull();
+  ZoneMap zm_date_ok;
+  zm_date_ok.Add(Value(int64_t{-719162}));
+  zm_date_ok.Add(Value(int64_t{0}));
+  ZoneMap zm_date_lo;
+  zm_date_lo.Add(Value(int64_t{-719163}));
+  ZoneMap zm_dbl_ok;
+  zm_dbl_ok.AddDouble(-10.0);
+  zm_dbl_ok.AddDouble(10.0);
+  ZoneMap zm_dbl_nan;
+  zm_dbl_nan.AddDouble(1.0);
+  zm_dbl_nan.AddDouble(std::numeric_limits<double>::quiet_NaN());
+
+  const auto wp_add = ComputeStageWpGuard(add_prog);
+  const auto wp_neg = ComputeStageWpGuard(neg_prog);
+  const auto wp_date = ComputeStageWpGuard(date_cast);
+  const auto wp_dbl = ComputeStageWpGuard(dbl_add);
+  const auto wp_cmp = ComputeStageWpGuard(cmp_only);
+  const Guard<const ZoneMap*> g_ok[] = {Guard<const ZoneMap*>{&zm_ok}};
+  const Guard<const ZoneMap*> g_max[] = {Guard<const ZoneMap*>{&zm_max}};
+  const Guard<const ZoneMap*> g_min[] = {Guard<const ZoneMap*>{&zm_min}};
+  const Guard<const ZoneMap*> g_u[] = {Guard<const ZoneMap*>{&zm_unsigned}};
+  const Guard<const ZoneMap*> g_null[] = {Guard<const ZoneMap*>{&zm_null}};
+  const Guard<const ZoneMap*> g_dok[] = {Guard<const ZoneMap*>{&zm_date_ok}};
+  const Guard<const ZoneMap*> g_dlo[] = {Guard<const ZoneMap*>{&zm_date_lo}};
+  const Guard<const ZoneMap*> g_fok[] = {Guard<const ZoneMap*>{&zm_dbl_ok},
+                                         Guard<const ZoneMap*>{&zm_dbl_ok}};
+  const Guard<const ZoneMap*> g_fnan[] = {Guard<const ZoneMap*>{&zm_dbl_ok},
+                                          Guard<const ZoneMap*>{&zm_dbl_nan}};
+
+  EXPECT_TRUE(wp_add.covers_all_checks);
+  EXPECT_TRUE(wp_add.SatisfiedBy({.zone_maps = g_ok}));
+  EXPECT_FALSE(wp_add.SatisfiedBy({.zone_maps = g_max}));
+  EXPECT_FALSE(wp_add.SatisfiedBy({.zone_maps = g_u}));
+  EXPECT_TRUE(wp_add.SatisfiedBy({.zone_maps = g_null}));
+  EXPECT_TRUE(wp_neg.covers_all_checks);
+  EXPECT_TRUE(wp_neg.SatisfiedBy({.zone_maps = g_ok}));
+  EXPECT_FALSE(wp_neg.SatisfiedBy({.zone_maps = g_min}));
+  EXPECT_TRUE(wp_date.covers_all_checks);
+  EXPECT_TRUE(wp_date.SatisfiedBy({.zone_maps = g_dok}));
+  EXPECT_FALSE(wp_date.SatisfiedBy({.zone_maps = g_dlo}));
+  EXPECT_TRUE(wp_dbl.covers_all_checks);
+  EXPECT_TRUE(wp_dbl.SatisfiedBy({.zone_maps = g_fok}));
+  EXPECT_FALSE(wp_dbl.SatisfiedBy({.zone_maps = g_fnan}));
+  EXPECT_TRUE(wp_cmp.covers_all_checks);
+  EXPECT_TRUE(wp_cmp.slots.empty());
+  EXPECT_TRUE(wp_cmp.SatisfiedBy({}));
+}
+
+TEST(StageOptTest, E14PathSensitiveMaskRefinementAndNoLaundering) {
+  using MO = LambScalar::MaskOp;
+  // IF(x > 0, DIV(a, x), 0): under kIsTrue(x > 0), x is [1, INT64_MAX] and
+  // kNotNull, so DIV(a, x) is kProven unchecked; outer x stays Full/MayNull.
+  const LambScalar if_pos_div{
+      {{Kind::kInput, 0},  // 0: a
+       {Kind::kInput, 1},  // 1: x
+       {Kind::kImm, 0},    // 2: 0
+       {Kind::kBinary, 1, 2, Op::kGreaterThan},
+       Inst::MakeMask(MO::kIsTrue, 3),  // 4 -> mask 5
+       {Kind::kCallBuiltin,
+        0,
+        1,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kDiv,
+        2},
+       {Kind::kSelect, 3, 0}},
+      {},
+      {0, 0, 0, 0, 0, 5, 0},
+      {5, 2},
+      {0},
+  };
+  ASSERT_TRUE(if_pos_div.Valid());
+
+  // IF(x != 0, DIV(a, x), 0): without a > INT64_MIN, INT64_MIN / -1 can still
+  // overflow; with ZoneMap a in [0, 100], DIV is kGuarded (never kProven!).
+  const LambScalar if_ne_div{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 1, 2, Op::kNotEquals},
+       Inst::MakeMask(MO::kIsTrue, 3),
+       {Kind::kCallBuiltin,
+        0,
+        1,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kDiv,
+        2},
+       {Kind::kSelect, 3, 0}},
+      {},
+      {0, 0, 0, 0, 0, 5, 0},
+      {5, 2},
+      {0},
+  };
+  ASSERT_TRUE(if_ne_div.Valid());
+
+  // x > 0 AND (DIV(10, x) = 2): kAndRight allows NULL x, so x's non-NULL range
+  // is [1, INT64_MAX] (DIV unchecked) while DIV's null_state stays kMayNull!
+  const LambScalar and_right_div{
+      {{Kind::kInput, 0},  // 0: x
+       {Kind::kImm, 0},    // 1: 0
+       {Kind::kImm, 1},    // 2: 10
+       {Kind::kImm, 2},    // 3: 2
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},
+       Inst::MakeMask(MO::kAndRight, 4),  // 5 -> mask 6
+       {Kind::kCallBuiltin,
+        2,
+        0,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kDiv,
+        2},
+       {Kind::kBinary, 6, 3, Op::kEquals},
+       {Kind::kBinary, 4, 7, Op::kAnd}},
+      {},
+      {0, 0, 0, 0, 0, 0, 6, 6, 0},
+      {},
+      {0, 10, 2},
+  };
+  ASSERT_TRUE(and_right_div.Valid());
+
+  // x > y AND (DIV(10, x) = 2) with nullable y in [1, 5]: kAndRight MUST NOT
+  // refine x because y = NULL makes (x > y) NULL even when x == 0.
+  const LambScalar and_right_nullable_y{
+      {{Kind::kInput, 0},  // 0: x
+       {Kind::kInput, 1},  // 1: y (nullable)
+       {Kind::kImm, 0},    // 2: 10
+       {Kind::kImm, 1},    // 3: 2
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},
+       Inst::MakeMask(MO::kAndRight, 4),
+       {Kind::kCallBuiltin,
+        2,
+        0,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kDiv,
+        2},
+       {Kind::kBinary, 6, 3, Op::kEquals},
+       {Kind::kBinary, 4, 7, Op::kAnd}},
+      {},
+      {0, 0, 0, 0, 0, 0, 6, 6, 0},
+      {},
+      {10, 2},
+  };
+  ASSERT_TRUE(and_right_nullable_y.Valid());
+
+  ZoneMap zm_a;
+  zm_a.Add(Value(int64_t{0}));
+  zm_a.Add(Value(int64_t{100}));
+  ZoneMap zm_y;
+  zm_y.Add(Value(int64_t{1}));
+  zm_y.Add(Value(int64_t{5}));
+  zm_y.AddNull();
+  const Guard<const ZoneMap*> g_a[] = {Guard<const ZoneMap*>{&zm_a},
+                                       Guard<const ZoneMap*>{nullptr}};
+  const Guard<const ZoneMap*> g_y[] = {Guard<const ZoneMap*>{nullptr},
+                                       Guard<const ZoneMap*>{&zm_y}};
+
+  const auto r_pos = AnalyzeLambScalar(if_pos_div);
+  const auto r_ne_u = AnalyzeLambScalar(if_ne_div);
+  const auto r_ne_g = AnalyzeLambScalar(if_ne_div, {}, {.zone_maps = g_a});
+  const auto r_and = AnalyzeLambScalar(and_right_div);
+  const auto r_ny =
+      AnalyzeLambScalar(and_right_nullable_y, {}, {.zone_maps = g_y});
+
+  EXPECT_EQ(r_pos.facts[5].unchecked, FactStrength::kProven);
+  EXPECT_TRUE(r_pos.facts[1].int_range.IsFull());
+  EXPECT_EQ(r_pos.facts[1].null_state, NullState::kMayNull);
+  EXPECT_EQ(r_ne_u.facts[5].unchecked, FactStrength::kNone);
+  EXPECT_EQ(r_ne_g.facts[5].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(r_and.facts[6].unchecked, FactStrength::kProven);
+  EXPECT_EQ(r_and.facts[6].null_state, NullState::kMayNull);
+  EXPECT_EQ(r_ny.facts[6].unchecked, FactStrength::kNone);
+}
+
+TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
+  using MO = LambScalar::MaskOp;
+  // (x + 3) + 4 -> x + 7 (same sign preserves overflow); (x + 1) + (-1) MUST
+  // stay unmerged (INT64_MAX + 1 overflows).
+  LambScalar same_sign{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kAdd},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 2, 3, Op::kAdd}},
+      {},
+      {},
+      {},
+      {3, 4},
+  };
+  LambScalar opp_sign{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kAdd},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 2, 3, Op::kAdd}},
+      {},
+      {},
+      {},
+      {1, -1},
+  };
+  // Nullable x * 0 stays; non-null (x IS NULL) cast/frame-slot * 0 folds to 0.
+  LambScalar nullable_mul0{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kMultiply}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  LambScalar nonnull_mul0{
+      {{Kind::kFrameSlot, 0, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kMultiply}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  // ~~x -> x; (x + 0) * 1 -> x; DOUBLE (d + 1.0) + 2.0 untouched.
+  LambScalar id_chain{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 0, 1, Op::kAdd},
+       {Kind::kBinary, 3, 2, Op::kMultiply},
+       {Kind::kUnary, 4, 0, {}, VT::kInt64, UnaryOperation::kBitwiseNot},
+       {Kind::kUnary, 5, 0, {}, VT::kInt64, UnaryOperation::kBitwiseNot}},
+      {},
+      {},
+      {},
+      {0, 1},
+  };
+  LambScalar dbl_chain{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble},
+       {Kind::kImm, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 2, 3, Op::kAdd, VT::kDouble}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(1.0), std::bit_cast<int64_t>(2.0)},
+  };
+  // E16: hoist pure `~x` across sibling kIsTrue/kIsNotTrue masks, but do NOT
+  // hoist fallible `x + 1`.
+  LambScalar hoist_pure{
+      {{Kind::kInput, 0},  // 0: x
+       {Kind::kImm, 0},    // 1: 0
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},
+       Inst::MakeMask(MO::kIsTrue, 2),     // 3 -> mask 4
+       Inst::MakeMask(MO::kIsNotTrue, 2),  // 4 -> mask 5
+       {Kind::kUnary, 0, 0, {}, VT::kInt64, UnaryOperation::kBitwiseNot},
+       {Kind::kUnary, 0, 0, {}, VT::kInt64, UnaryOperation::kBitwiseNot},
+       {Kind::kSelect, 2, 0}},
+      {},
+      {0, 0, 0, 0, 0, 4, 5, 0},
+      {5, 6},
+      {0},
+  };
+  LambScalar no_hoist_add{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},
+       Inst::MakeMask(MO::kIsTrue, 3),     // 4 -> mask 5
+       Inst::MakeMask(MO::kIsNotTrue, 3),  // 5 -> mask 6
+       {Kind::kBinary, 0, 2, Op::kAdd},
+       {Kind::kBinary, 0, 2, Op::kAdd},
+       {Kind::kSelect, 3, 0}},
+      {},
+      {0, 0, 0, 0, 0, 0, 5, 6, 0},
+      {6, 7},
+      {0, 1},
+  };
+
+  (void)LowerLambScalarForExec(same_sign);
+  (void)LowerLambScalarForExec(opp_sign);
+  (void)LowerLambScalarForExec(nullable_mul0);
+  (void)LowerLambScalarForExec(nonnull_mul0);
+  (void)LowerLambScalarForExec(id_chain);
+  (void)LowerLambScalarForExec(dbl_chain);
+  (void)LowerLambScalarForExec(hoist_pure);
+  (void)LowerLambScalarForExec(no_hoist_add);
+
+  ASSERT_TRUE(same_sign.Valid());
+  ASSERT_EQ(same_sign.code.size(), 3U);
+  EXPECT_EQ(same_sign.imm_words[same_sign.code[1].lhs], 7);
+  EXPECT_EQ(opp_sign.code.size(), 5U);
+  EXPECT_EQ(nullable_mul0.code.back().kind, Kind::kBinary);
+  ASSERT_EQ(nonnull_mul0.code.size(), 1U);
+  EXPECT_EQ(nonnull_mul0.code[0].kind, Kind::kImm);
+  ASSERT_EQ(id_chain.code.size(), 1U);
+  EXPECT_EQ(id_chain.code[0].kind, Kind::kInput);
+  EXPECT_EQ(dbl_chain.code.size(), 5U);
+
+  ASSERT_TRUE(hoist_pure.Valid());
+  size_t bnot_count = 0;
+  for (size_t i = 0; i < hoist_pure.code.size(); ++i) {
+    if (hoist_pure.code[i].kind == Kind::kUnary &&
+        hoist_pure.code[i].unary == UnaryOperation::kBitwiseNot) {
+      ++bnot_count;
+      EXPECT_EQ(hoist_pure.MaskOf(i), LambScalar::kRootMask);
+    }
+  }
+  EXPECT_EQ(bnot_count, 1U);
+  ASSERT_TRUE(no_hoist_add.Valid());
+  size_t add_count = 0;
+  for (const auto& inst : no_hoist_add.code) {
+    if (inst.kind == Kind::kBinary && inst.op == Op::kAdd) ++add_count;
+  }
+  EXPECT_EQ(add_count, 2U);
+
+  EXPECT_EQ(ClassifyDivMagic(uint64_t{LambScalar::kDerivedErrSql}
+                             << LambScalar::kDivMagicErrShift),
+            DivClass::kZero);
+  EXPECT_EQ(ClassifyDivMagic(uint64_t{LambScalar::kDerivedErrReplay}
+                             << LambScalar::kDivMagicErrShift),
+            DivClass::kReplay);
+  EXPECT_EQ(ClassifyDivMagic(LambScalar::kDivMagicPosOne), DivClass::kPosOne);
+  EXPECT_EQ(ClassifyDivMagic(LambScalar::kDivMagicNegOne), DivClass::kNegOne);
+  EXPECT_EQ(ClassifyDivMagic(LambScalar::kDivMagicPow2), DivClass::kPow2Pos);
+  EXPECT_EQ(ClassifyDivMagic(LambScalar::kDivMagicNegPow2), DivClass::kPow2Neg);
+  EXPECT_EQ(ClassifyDivMagic(LambScalar::kDivMagicHasI32), DivClass::kI32Magic);
+  EXPECT_EQ(ClassifyDivMagic(0), DivClass::kI64Magic);
+  EXPECT_EQ(ClassifySliceLen(0), SliceLenClass::kEmpty);
+  EXPECT_EQ(ClassifySliceLen(4), SliceLenClass::kTiny1To4);
+  EXPECT_EQ(ClassifySliceLen(12), SliceLenClass::kInline5To12);
+  EXPECT_EQ(ClassifySliceLen(16), SliceLenClass::kShort13To16);
+  EXPECT_EQ(ClassifySliceLen(17), SliceLenClass::kLong);
+}
+
 }  // namespace
 }  // namespace tinylamb

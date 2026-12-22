@@ -13166,4 +13166,425 @@ TEST(JitTest, ProbeInlineInt64BatchDirectAndPrefetchRingZeroLlvm) {
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before);
 }
 
+TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  jit_detail::ScopedJitCompileTierForTest tier_guard(
+      jit_detail::JitCompileTier::kTierB);
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  // Check-free comparison stage: bounded ZoneMap must reuse unguarded key.
+  const LambScalar cmp_prog(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BO::kEquals}}, {}, {}, {},
+      {91827361});
+  ZoneMap zm_small;
+  zm_small.Add(Value(int64_t{0}));
+  zm_small.Add(Value(int64_t{10}));
+  const Guard<const ZoneMap*> g_small[] = {Guard<const ZoneMap*>{&zm_small}};
+  const StageInputGuards sig_small{.zone_maps = g_small};
+  const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
+  auto kc_base = JitInt64Kernels::CompileStage(cmp_prog);
+  ASSERT_TRUE(kc_base);
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0 + 1U);
+  auto kc_guarded =
+      JitInt64Kernels::CompileStage(cmp_prog, nullptr, {}, nullptr, &sig_small);
+  ASSERT_TRUE(kc_guarded);
+  EXPECT_TRUE(kc_guarded->WasCacheHit());
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0 + 1U);
+
+  // 4 independent additions give 16 distinct guard-bit combinations.
+  // ((x0 + c) + (x1 + c)) + ((x2 + c) + (x3 + c))
+  const LambScalar add4({{kInput, 0},
+                         {kInput, 1},
+                         {kInput, 2},
+                         {kInput, 3},
+                         {kImm, 0},
+                         {kBinary, 0, 4, BO::kAdd},
+                         {kBinary, 1, 4, BO::kAdd},
+                         {kBinary, 2, 4, BO::kAdd},
+                         {kBinary, 3, 4, BO::kAdd},
+                         {kBinary, 5, 6, BO::kAdd},
+                         {kBinary, 7, 8, BO::kAdd},
+                         {kBinary, 9, 10, BO::kAdd}},
+                        {}, {}, {}, {918273});
+  ASSERT_TRUE(add4.Valid());
+  const auto wp = ComputeStageWpGuard(add4);
+  ASSERT_TRUE(wp.covers_all_checks);
+
+  auto make_guards = [&](unsigned mask) {
+    return std::array<Guard<const ZoneMap*>, 4>{
+        Guard<const ZoneMap*>{(mask & 1U) ? &zm_small : nullptr},
+        Guard<const ZoneMap*>{(mask & 2U) ? &zm_small : nullptr},
+        Guard<const ZoneMap*>{(mask & 4U) ? &zm_small : nullptr},
+        Guard<const ZoneMap*>{(mask & 8U) ? &zm_small : nullptr},
+    };
+  };
+
+  const uint64_t b0 = jit_detail::TotalJitCompilesForTest();
+  auto k_ung = JitInt64Kernels::CompileStage(add4);
+  ASSERT_TRUE(k_ung);
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 1U);
+
+  // Empty guard (all nullptr) adds 0 bits -> dedups onto unguarded key.
+  const auto g0 = make_guards(0U);
+  const StageInputGuards s0{.zone_maps = g0};
+  auto k_g0 = JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s0);
+  ASSERT_TRUE(k_g0);
+  EXPECT_TRUE(k_g0->WasCacheHit());
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 1U);
+
+  // 10 distinct partial guards: only 6 of the 7 specialized slots are taken;
+  // 1 slot stays reserved for the all-unchecked WP-satisfied version.
+  for (unsigned m = 1; m <= 10; ++m) {
+    const auto gm = make_guards(m);
+    const StageInputGuards sm{.zone_maps = gm};
+    auto km = JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &sm);
+    ASSERT_TRUE(km);
+    if (m > 6) {
+      EXPECT_TRUE(km->WasCacheHit()) << "m=" << m;
+      // Fallback is the unguarded kernel, so overflow still returns UINT64_MAX.
+      const int64_t big = std::numeric_limits<int64_t>::max();
+      const int64_t zero = 0;
+      const LambScalar::Input ins[4] = {{&big, nullptr},
+                                        {&zero, nullptr},
+                                        {&zero, nullptr},
+                                        {&zero, nullptr}};
+      int64_t out = 0;
+      uint64_t nf = 0;
+      EXPECT_EQ(km->RunStage(ins, nullptr, nullptr, 1, &out, &nf), UINT64_MAX);
+    }
+  }
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 7U);
+
+  // All-unchecked (mask=15) still gets the reserved 8th version slot.
+  const auto g_all = make_guards(15U);
+  const StageInputGuards s_all{.zone_maps = g_all};
+  ASSERT_TRUE(wp.SatisfiedBy(s_all));
+  auto k_all =
+      JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s_all);
+  ASSERT_TRUE(k_all);
+  EXPECT_FALSE(k_all->WasCacheHit());
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 8U);
+
+  // 11th partial guard is rejected (total stays capped at 8).
+  const auto g11 = make_guards(11U);
+  const StageInputGuards s11{.zone_maps = g11};
+  auto k11 = JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s11);
+  ASSERT_TRUE(k11);
+  EXPECT_TRUE(k11->WasCacheHit());
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 8U);
+
+  // Reclaim clears StageVersionBudget so mask=11 can be admitted again.
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const uint64_t r0 = jit_detail::TotalJitCompilesForTest();
+  auto k11_after =
+      JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s11);
+  ASSERT_TRUE(k11_after);
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - r0, 1U);
+  auto k_ung_after = JitInt64Kernels::CompileStage(add4);
+  ASSERT_TRUE(k_ung_after);
+  EXPECT_FALSE(k_ung_after->WasCacheHit());
+}
+
+TEST(JitTest, E15InRangeAllFourBoundsAndCaseLutSimdParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  const std::array<int64_t, 12> probes = {
+      kMin, kMin + 1, -10, -2, -1, 0, 1, 2, 5, 6, kMax - 1, kMax};
+  const std::array<std::pair<int64_t, int64_t>, 8> bounds = {{
+      {kMin, kMax},
+      {kMin, kMin},
+      {kMax, kMax},
+      {kMin, kMin + 1},
+      {kMax - 1, kMax},
+      {-1, 1},
+      {5, 6},
+      {6, 5},  // inverted
+  }};
+  // 130 rows = 2 full 64-row SIMD blocks + 2-row tail; mark every 7th row NULL.
+  constexpr size_t kRows = 130;
+  std::vector<int64_t> xs(kRows);
+  std::vector<uint64_t> in_nulls((kRows + 63) / 64, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    xs[i] = probes[i % probes.size()];
+    if (i % 7 == 3) in_nulls[i >> 6] |= (uint64_t{1} << (i & 63U));
+  }
+  const struct {
+    BO lo_op;
+    BO hi_op;
+    bool lo_inc;
+    bool hi_inc;
+  } ops[] = {
+      {BO::kGreaterThanEquals, BO::kLessThanEquals, true, true},
+      {BO::kGreaterThanEquals, BO::kLessThan, true, false},
+      {BO::kGreaterThan, BO::kLessThanEquals, false, true},
+      {BO::kGreaterThan, BO::kLessThan, false, false},
+  };
+  for (const auto& op : ops) {
+    const LambScalar prog({{kInput, 0},
+                           {kFrameSlot, 0, 0},
+                           {kFrameSlot, 1, 1},
+                           {kBinary, 0, 1, op.lo_op},
+                           {kBinary, 0, 2, op.hi_op},
+                           {kBinary, 3, 4, BO::kAnd}});
+    ASSERT_TRUE(prog.Valid());
+    for (bool rof : {false, true}) {
+      const LambScalar* pp[] = {&prog};
+      StageProgram sp = StageProgram::Build(nullptr, pp);
+      if (rof) PlanStageRegions(sp);
+      auto k = JitInt64Kernels::CompileStage(prog, nullptr, {}, &sp);
+      ASSERT_TRUE(k);
+      for (const auto& [lo, hi] : bounds) {
+        for (bool with_nulls : {false, true}) {
+          const int64_t lits[2] = {lo, hi};
+          const LambScalar::Input in{xs.data(),
+                                     with_nulls ? in_nulls.data() : nullptr};
+          std::vector<int64_t> out(kRows, -1);
+          std::vector<uint64_t> out_n((kRows + 63) / 64, ~uint64_t{0});
+          ASSERT_EQ(
+              k->RunStage(&in, lits, nullptr, kRows, out.data(), out_n.data()),
+              kRows);
+          for (size_t i = 0; i < kRows; ++i) {
+            const bool exp_null = with_nulls && (i % 7 == 3);
+            const bool got_null = ((out_n[i >> 6] >> (i & 63U)) & 1U) != 0;
+            ASSERT_EQ(got_null, exp_null) << "i=" << i;
+            if (!exp_null) {
+              const bool ok_lo = op.lo_inc ? (xs[i] >= lo) : (xs[i] > lo);
+              const bool ok_hi = op.hi_inc ? (xs[i] <= hi) : (xs[i] < hi);
+              ASSERT_EQ(out[i], (ok_lo && ok_hi) ? 1 : 0)
+                  << "rof=" << rof << " lo=" << lo << " hi=" << hi
+                  << " x=" << xs[i] << " flags=" << op.lo_inc << op.hi_inc;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // E7a kCaseLut in SIMD dense (130 rows, incl. NULL key -> ELSE, NULL slot,
+  // and wide 64-bit values).
+  const LambScalar case_prog({{kInput, 0},
+                              {kImm, 0},
+                              {kImm, 1},
+                              {kImm, 2},
+                              {kNull, 0},
+                              {kImm, 3},
+                              {kBinary, 0, 1, BO::kEquals},
+                              {kBinary, 0, 2, BO::kEquals},
+                              {kSelect, 7, 0},
+                              {kSelect, 6, 2}},
+                             {}, {}, {4, 5, 3, 8},
+                             {-1, 2, int64_t{1} << 40, -777});
+  ASSERT_TRUE(case_prog.Valid());
+  const LambScalar* cp[] = {&case_prog};
+  StageProgram csp = StageProgram::Build(nullptr, cp);
+  PlanStageRegions(csp);
+  auto ck = JitInt64Kernels::CompileStage(case_prog, nullptr, {}, &csp);
+  ASSERT_TRUE(ck);
+  const LambScalar::Input cin{xs.data(), in_nulls.data()};
+  std::vector<int64_t> cout(kRows, 0);
+  std::vector<uint64_t> cn((kRows + 63) / 64, 0);
+  ASSERT_EQ(ck->RunStage(&cin, nullptr, nullptr, kRows, cout.data(), cn.data()),
+            kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    const bool in_null = (i % 7 == 3);
+    const bool exp_null = !in_null && xs[i] == 2;
+    const bool got_null = ((cn[i >> 6] >> (i & 63U)) & 1U) != 0;
+    EXPECT_EQ(got_null, exp_null) << "i=" << i;
+    if (!exp_null) {
+      const int64_t exp = (!in_null && xs[i] == -1) ? (int64_t{1} << 40) : -777;
+      EXPECT_EQ(cout[i], exp) << "i=" << i;
+    }
+  }
+}
+
+TEST(JitTest, C8DivMagicI32NegPow2AndS8PrologueErrTagHoist) {
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using DK = LambScalar::DerivedKind;
+  using Inst = LambScalar::Inst;
+  constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+  constexpr int32_t kI32Min = std::numeric_limits<int32_t>::min();
+  constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
+
+  // 1. Verify packed 32-bit GM magic in PopulateLambDerivedFrame w1[15..63].
+  const LambScalar dm_prog(
+      {{kInput, 0},
+       {kFrameSlot, 0, 0},
+       Inst::MakeDerived(DK::kDivMagicI64, 0, 0, ValueType::kInt64),
+       {kBinary, 0, 1, BO::kModulo}});
+  const std::array<int32_t, 16> d32s = {
+      kI32Min, kI32Min + 1, -65536, -100, -7,  -3,    -2,          2,
+      3,       5,           7,      10,   100, 65536, kI32Max - 1, kI32Max};
+  const std::array<int32_t, 10> x32s = {
+      kI32Min, kI32Min + 1, -1000003, -7, -1, 0, 1, 7, 999999, kI32Max};
+  for (const int32_t d : d32s) {
+    std::array<int64_t, 3> frame{d, 0, 0};
+    ASSERT_TRUE(PopulateLambDerivedFrame(dm_prog, frame));
+    const uint64_t w1 = std::bit_cast<uint64_t>(frame[2]);
+    ASSERT_NE(w1 & LambScalar::kDivMagicHasI32, 0ULL) << "d=" << d;
+    const auto s32 =
+        static_cast<uint32_t>((w1 & LambScalar::kDivMagicI32ShiftMask) >>
+                              LambScalar::kDivMagicI32ShiftOff);
+    const int32_t mul32 = std::bit_cast<int32_t>(
+        static_cast<uint32_t>(w1 >> LambScalar::kDivMagicI32MulOff));
+    for (const int32_t x : x32s) {
+      const int64_t prod = static_cast<int64_t>(x) * mul32;
+      uint32_t q = static_cast<uint32_t>(std::bit_cast<uint64_t>(prod) >> 32U);
+      if (w1 & LambScalar::kDivMagicI32Add) q += std::bit_cast<uint32_t>(x);
+      if (w1 & LambScalar::kDivMagicI32Sub) q -= std::bit_cast<uint32_t>(x);
+      int32_t qs = std::bit_cast<int32_t>(q);
+      if (s32 > 0) qs >>= s32;
+      qs += static_cast<int32_t>(std::bit_cast<uint32_t>(qs) >> 31U);
+      EXPECT_EQ(qs, x / d) << "x=" << x << " d=" << d;
+    }
+  }
+  {
+    std::array<int64_t, 3> wide{static_cast<int64_t>(kI32Max) + 1, 0, 0};
+    ASSERT_TRUE(PopulateLambDerivedFrame(dm_prog, wide));
+    EXPECT_EQ(std::bit_cast<uint64_t>(wide[2]) & LambScalar::kDivMagicHasI32,
+              0ULL);
+    std::array<int64_t, 3> min64{kI64Min, 0, 0};
+    ASSERT_TRUE(PopulateLambDerivedFrame(dm_prog, min64));
+    const uint64_t w1 = std::bit_cast<uint64_t>(min64[2]);
+    EXPECT_EQ(w1 & LambScalar::kDivMagicHasI32, 0ULL);
+    EXPECT_NE(w1 & LambScalar::kDivMagicNegPow2, 0ULL);
+  }
+
+  // 2. JIT kDivMagicI32 (proven i32 dividend `(x & 0x7FFFFFFF) - 1000000`) and
+  //    kDivMagicNegPow2 (full i64 dividend) in scalar and SIMD dense (130
+  //    rows).
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  constexpr size_t kRows = 130;
+  const std::array<int64_t, 8> seeds = {kI64Min, kI64Min + 1, -123456789, -1, 0,
+                                        1,       123456789,   kI64Max};
+  std::vector<int64_t> xs(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    xs[i] =
+        i < seeds.size() ? seeds[i] : static_cast<int64_t>(i * 7919) - 50000;
+  }
+  const LambScalar::Input in{xs.data(), nullptr};
+  for (const int64_t d : {int64_t{3}, int64_t{-3}, int64_t{7}, int64_t{-7},
+                          int64_t{100}, int64_t{kI32Max}}) {
+    for (bool is_mod : {false, true}) {
+      const LambScalar p(
+          {{kInput, 0},
+           {kImm, 0},
+           {kCallBuiltin,
+            0,
+            1,
+            {},
+            ValueType::kInt64,
+            {},
+            ScalarFunctionId::kInternalBitAnd,
+            2},
+           {kImm, 1},
+           {kBinary, 2, 3, BO::kSubtract},
+           {kImm, 2},
+           {kCallBuiltin,
+            4,
+            5,
+            {},
+            ValueType::kInt64,
+            {},
+            is_mod ? ScalarFunctionId::kMod : ScalarFunctionId::kDiv,
+            2}},
+          {}, {}, {}, {0x7FFFFFFF, 1000000, d});
+      ASSERT_TRUE(p.Valid());
+      for (bool rof : {false, true}) {
+        const LambScalar* pp[] = {&p};
+        StageProgram sp = StageProgram::Build(nullptr, pp);
+        if (rof) PlanStageRegions(sp);
+        auto k = JitInt64Kernels::CompileStage(p, nullptr, {}, &sp);
+        ASSERT_TRUE(k);
+        std::vector<int64_t> out(kRows, 0);
+        std::vector<uint64_t> nf((kRows + 63) / 64, 0);
+        ASSERT_EQ(
+            k->RunStage(&in, nullptr, nullptr, kRows, out.data(), nf.data()),
+            kRows);
+        for (size_t i = 0; i < kRows; ++i) {
+          const int64_t num = (xs[i] & 0x7FFFFFFF) - 1000000;
+          ASSERT_EQ(out[i], is_mod ? (num % d) : (num / d))
+              << "d=" << d << " mod=" << is_mod << " rof=" << rof << " i=" << i;
+        }
+      }
+    }
+  }
+  for (const int64_t d :
+       {int64_t{-2}, int64_t{-8}, -(int64_t{1} << 62), kI64Min}) {
+    for (bool is_mod : {false, true}) {
+      const LambScalar p(
+          {{kInput, 0},
+           {kImm, 0},
+           {kCallBuiltin,
+            0,
+            1,
+            {},
+            ValueType::kInt64,
+            {},
+            is_mod ? ScalarFunctionId::kMod : ScalarFunctionId::kDiv,
+            2}},
+          {}, {}, {}, {d});
+      for (bool rof : {false, true}) {
+        const LambScalar* pp[] = {&p};
+        StageProgram sp = StageProgram::Build(nullptr, pp);
+        if (rof) PlanStageRegions(sp);
+        auto k = JitInt64Kernels::CompileStage(p, nullptr, {}, &sp);
+        ASSERT_TRUE(k);
+        std::vector<int64_t> out(kRows, 0);
+        std::vector<uint64_t> nf((kRows + 63) / 64, 0);
+        ASSERT_EQ(
+            k->RunStage(&in, nullptr, nullptr, kRows, out.data(), nf.data()),
+            kRows);
+        for (size_t i = 0; i < kRows; ++i) {
+          ASSERT_EQ(out[i], is_mod ? (xs[i] % d) : (xs[i] / d))
+              << "d=" << d << " mod=" << is_mod << " rof=" << rof << " i=" << i;
+        }
+      }
+    }
+  }
+
+  // 3. S8: hoisted err_tag checks MUST NOT fire on empty, all-NULL, or
+  //    short-circuited dense batches, and MUST fire on an active non-NULL lane.
+  const LambScalar guarded_in(
+      {{kInput, 0},
+       {kUnary, 0, 0, {}, ValueType::kInt64, UnaryOperation::kIsTrue},
+       {kInput, 1},
+       Inst::MakeDerived(DK::kInSetDesc, 0, 0, ValueType::kInt64),
+       Inst::MakeMask(LambScalar::MaskOp::kAndRight, 1),
+       {kInSet, 2, 0},
+       {kBinary, 1, 5, BO::kAnd}},
+      {}, {0, 0, 0, 0, 0, 5, 0});
+  ASSERT_TRUE(guarded_in.Valid());
+  auto ki = JitInt64Kernels::CompileStage(guarded_in);
+  ASSERT_TRUE(ki);
+  std::vector<int64_t> cond(64, 0);
+  std::vector<int64_t> vals(64, 42);
+  uint64_t all_null = ~uint64_t{0};
+  int64_t bad_in_lits[3] = {0, 0, LambScalar::kDerivedErrReplay};
+  std::vector<int64_t> out64(64, -1);
+  uint64_t nf64 = 0;
+  const LambScalar::Input in_skip[2] = {{cond.data(), nullptr},
+                                        {vals.data(), nullptr}};
+  EXPECT_EQ(ki->RunStage(in_skip, bad_in_lits, nullptr, 0, out64.data(), &nf64),
+            0U);
+  EXPECT_EQ(
+      ki->RunStage(in_skip, bad_in_lits, nullptr, 64, out64.data(), &nf64),
+      64U);
+  cond[5] = 1;
+  const LambScalar::Input in_null[2] = {{cond.data(), nullptr},
+                                        {vals.data(), &all_null}};
+  EXPECT_EQ(
+      ki->RunStage(in_null, bad_in_lits, nullptr, 64, out64.data(), &nf64),
+      64U);
+  EXPECT_EQ(
+      ki->RunStage(in_skip, bad_in_lits, nullptr, 64, out64.data(), &nf64),
+      UINT64_MAX);
+}
+
 }  // namespace tinylamb
