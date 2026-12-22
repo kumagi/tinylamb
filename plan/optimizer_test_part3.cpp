@@ -5759,4 +5759,124 @@ TEST_F(OptimizerTest, MixedJoinCdcReorderingSqlEndToEnd) {
   EXPECT_EQ(q6_guarded_div[0][2], Value(int64_t{1}));
 }
 
+TEST_F(OptimizerTest, OrderDfsaAndColumbiaSearchSqlEndToEnd) {
+  ExecSqlRows(*rs_,
+              "CREATE TABLE od_t (id INT PRIMARY KEY, a INT NOT NULL, "
+              "b INT NOT NULL, v INT, s VARCHAR);");
+  ExecSqlRows(*rs_, "CREATE INDEX idx_od_t_ab ON od_t (a, b);");
+  ExecSqlRows(*rs_, "CREATE TABLE od_u (k INT NOT NULL, v INT);");
+  ExecSqlRows(*rs_, "CREATE INDEX idx_od_u_k ON od_u (k);");
+  ExecSqlRows(*rs_,
+              "INSERT INTO od_t VALUES "
+              "(1, 1, 30, 100, 'b'), (2, 1, 10, 200, 'A'), "
+              "(3, 1, 20, 50, 'a'), (4, 1, 20, 10, 'B'), "
+              "(5, 2, 15, 300, 'c'), (6, 2, 5, 400, 'C');");
+  ExecSqlRows(*rs_, "INSERT INTO od_u VALUES (1, 11), (2, 22), (3, 33);");
+  ExecSqlRows(*rs_, "ANALYZE TABLE od_t;");
+  ExecSqlRows(*rs_, "ANALYZE TABLE od_u;");
+
+  const std::string exp_pin_asc = ExecSqlExplain(
+      *rs_, "EXPLAIN SELECT id, b FROM od_t WHERE a = 1 ORDER BY b;");
+  const auto q_pin_asc =
+      ExecSqlRows(*rs_, "SELECT id, b FROM od_t WHERE a = 1 ORDER BY b;");
+  const auto q_pin_desc =
+      ExecSqlRows(*rs_, "SELECT id, b FROM od_t WHERE a = 1 ORDER BY b DESC;");
+  const std::string exp_const_ab = ExecSqlExplain(
+      *rs_, "EXPLAIN SELECT id, a, b FROM od_t WHERE a = 1 ORDER BY a, b;");
+  const auto q_const_ab =
+      ExecSqlRows(*rs_, "SELECT id, a, b FROM od_t WHERE a = 1 ORDER BY a, b;");
+  const std::string exp_pk_fd =
+      ExecSqlExplain(*rs_, "EXPLAIN SELECT id, v FROM od_t ORDER BY id, v;");
+  const auto q_pk_fd =
+      ExecSqlRows(*rs_, "SELECT id, v FROM od_t ORDER BY id, v;");
+  const auto q_join_ec =
+      ExecSqlRows(*rs_,
+                  "SELECT t.id, u.k, u.v FROM od_t t JOIN od_u u ON t.id = u.k "
+                  "ORDER BY u.k;");
+  const auto q_coll_bin = ExecSqlRows(*rs_, "SELECT s FROM od_t ORDER BY s;");
+  const auto q_coll_ci =
+      ExecSqlRows(*rs_, "SELECT s FROM od_t ORDER BY s COLLATE 'und:ci', id;");
+  const auto q_inc_lim = ExecSqlRows(
+      *rs_, "SELECT id, b, v FROM od_t WHERE a = 1 ORDER BY b, v LIMIT 3;");
+  const auto q_dist_ord =
+      ExecSqlRows(*rs_, "SELECT DISTINCT a FROM od_t ORDER BY a DESC;");
+  const auto q_win_ord = ExecSqlRows(
+      *rs_,
+      "SELECT id, a, b, ROW_NUMBER() OVER (PARTITION BY a ORDER BY b, id) "
+      "AS rn FROM od_t ORDER BY a, b, id;");
+  const auto q_union_ord =
+      ExecSqlRows(*rs_,
+                  "SELECT a, b FROM od_t WHERE a = 1 UNION ALL "
+                  "SELECT a, b FROM od_t WHERE a = 2 ORDER BY a, b;");
+
+  EXPECT_EQ(exp_pin_asc.find("Sort"), std::string::npos) << exp_pin_asc;
+  EXPECT_EQ(exp_const_ab.find("Sort"), std::string::npos) << exp_const_ab;
+  EXPECT_EQ(exp_pk_fd.find("Sort"), std::string::npos) << exp_pk_fd;
+
+  ASSERT_EQ(q_pin_asc.size(), 4U);
+  EXPECT_EQ(q_pin_asc[0][1], Value(int64_t{10}));
+  EXPECT_EQ(q_pin_asc[1][1], Value(int64_t{20}));
+  EXPECT_EQ(q_pin_asc[2][1], Value(int64_t{20}));
+  EXPECT_EQ(q_pin_asc[3][1], Value(int64_t{30}));
+
+  ASSERT_EQ(q_pin_desc.size(), 4U);
+  EXPECT_EQ(q_pin_desc[0][1], Value(int64_t{30}));
+  EXPECT_EQ(q_pin_desc[3][1], Value(int64_t{10}));
+
+  ASSERT_EQ(q_const_ab.size(), 4U);
+  EXPECT_EQ(q_const_ab[0][2], Value(int64_t{10}));
+  EXPECT_EQ(q_const_ab[3][2], Value(int64_t{30}));
+
+  ASSERT_EQ(q_pk_fd.size(), 6U);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(q_pk_fd[i][0], Value(static_cast<int64_t>(i + 1)));
+  }
+
+  ASSERT_EQ(q_join_ec.size(), 3U);
+  EXPECT_EQ(q_join_ec[0][1], Value(int64_t{1}));
+  EXPECT_EQ(q_join_ec[1][1], Value(int64_t{2}));
+  EXPECT_EQ(q_join_ec[2][1], Value(int64_t{3}));
+
+  ASSERT_EQ(q_coll_bin.size(), 6U);
+  EXPECT_EQ(q_coll_bin[0][0], Value("A"));
+  EXPECT_EQ(q_coll_bin[1][0], Value("B"));
+  EXPECT_EQ(q_coll_bin[2][0], Value("C"));
+  EXPECT_EQ(q_coll_bin[3][0], Value("a"));
+  EXPECT_EQ(q_coll_bin[4][0], Value("b"));
+  EXPECT_EQ(q_coll_bin[5][0], Value("c"));
+
+  ASSERT_EQ(q_coll_ci.size(), 6U);
+  EXPECT_EQ(q_coll_ci[0][0], Value("A"));
+  EXPECT_EQ(q_coll_ci[1][0], Value("a"));
+  EXPECT_EQ(q_coll_ci[2][0], Value("b"));
+  EXPECT_EQ(q_coll_ci[3][0], Value("B"));
+  EXPECT_EQ(q_coll_ci[4][0], Value("c"));
+  EXPECT_EQ(q_coll_ci[5][0], Value("C"));
+
+  ASSERT_EQ(q_inc_lim.size(), 3U);
+  EXPECT_EQ(q_inc_lim[0][0], Value(int64_t{2}));
+  EXPECT_EQ(q_inc_lim[1][0], Value(int64_t{4}));
+  EXPECT_EQ(q_inc_lim[2][0], Value(int64_t{3}));
+
+  ASSERT_EQ(q_dist_ord.size(), 2U);
+  EXPECT_EQ(q_dist_ord[0][0], Value(int64_t{2}));
+  EXPECT_EQ(q_dist_ord[1][0], Value(int64_t{1}));
+
+  ASSERT_EQ(q_win_ord.size(), 6U);
+  EXPECT_EQ(q_win_ord[0][3], Value(int64_t{1}));
+  EXPECT_EQ(q_win_ord[3][3], Value(int64_t{4}));
+  EXPECT_EQ(q_win_ord[4][0], Value(int64_t{6}));
+  EXPECT_EQ(q_win_ord[4][3], Value(int64_t{1}));
+  EXPECT_EQ(q_win_ord[5][0], Value(int64_t{5}));
+  EXPECT_EQ(q_win_ord[5][3], Value(int64_t{2}));
+
+  ASSERT_EQ(q_union_ord.size(), 6U);
+  EXPECT_EQ(q_union_ord[0][0], Value(int64_t{1}));
+  EXPECT_EQ(q_union_ord[0][1], Value(int64_t{10}));
+  EXPECT_EQ(q_union_ord[4][0], Value(int64_t{2}));
+  EXPECT_EQ(q_union_ord[4][1], Value(int64_t{5}));
+  EXPECT_EQ(q_union_ord[5][0], Value(int64_t{2}));
+  EXPECT_EQ(q_union_ord[5][1], Value(int64_t{15}));
+}
+
 }  // namespace tinylamb

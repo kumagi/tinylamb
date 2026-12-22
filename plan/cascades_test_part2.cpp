@@ -5698,4 +5698,240 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
   }
 }
 
+TEST(CascadesTest,
+     SingleStackColumbiaBnBMatchesExhaustiveAndPrunesWithLowerBounds) {
+  const std::string db_name = "columbia_bnb_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  std::vector<std::string> rels = {"j0", "j1", "j2", "j3"};
+  std::vector<ConjunctInfo> conjs;
+  const std::array<size_t, 4> row_counts = {2000, 4000, 6000, 3000};
+  TransactionContext setup = db->BeginContext();
+  for (size_t i = 0; i < rels.size(); ++i) {
+    Schema sc(rels[i],
+              {Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+               Column("a", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+               Column("b", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+               Column("v", ValueType::kInt64)});
+    ASSERT_SUCCESS(db->CreateTable(setup, sc).GetStatus());
+    if (i == 0) {
+      ASSERT_SUCCESS(
+          db->CreateIndex(setup, rels[i], IndexSchema("idx_k", {0})));
+      ASSERT_SUCCESS(
+          db->CreateIndex(setup, rels[i], IndexSchema("idx_ab", {1, 2})));
+    } else if (i == 1) {
+      ASSERT_SUCCESS(
+          db->CreateIndex(setup, rels[i], IndexSchema("idx_k", {0})));
+    }
+    if (i > 0) {
+      conjs.push_back(ConjunctInfo{
+          .conjunct =
+              BinaryExpressionExp(ColumnValueExp(ColumnName(rels[i - 1], "k")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName(rels[i], "k"))),
+          .relations = {rels[i - 1], rels[i]},
+      });
+    }
+  }
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  TransactionContext tx = db->BeginContext();
+  RuleContext rc;
+  rc.transaction = &tx;
+  for (size_t i = 0; i < rels.size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable(rels[i]));
+    auto st = std::make_shared<TableStatistics>(tbl->GetSchema());
+    const size_t n = row_counts[i];
+    st->Assign(n, {ColumnStats::FromRawParts(ValueType::kInt64, n, 0, n / 4, {},
+                                             {}, {}, {}, 0.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, n, 0, 10, {},
+                                             {}, {}, {}, 0.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, n, 0, n / 2, {},
+                                             {}, {}, {}, 0.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, n, 0, n, {}, {},
+                                             {}, {}, 0.0)});
+    rc.tables.emplace(rels[i], std::move(tbl));
+    rc.statistics.emplace(rels[i], std::move(st));
+  }
+
+  auto run_opt = [&](const PhysicalProperties& props, bool enable_bnb,
+                     size_t* pruned_out, size_t* steps_out) -> double {
+    Memo memo;
+    std::unordered_map<std::string, Schema> schemas;
+    for (const auto& [name, tbl] : rc.tables) {
+      schemas.emplace(name, tbl->GetSchema());
+    }
+    memo.SetTableSchemas(schemas);
+    const GroupId root = memo.Build(rels, conjs);
+    SearchEngine engine(std::move(memo), RuleSet::Default());
+    engine.SetBranchAndBoundForTest(enable_bnb);
+    const auto best = engine.Optimize(
+        root, props, tinylamb::DefaultImplementationRules(), rc);
+    EXPECT_TRUE(best.has_value());
+    *pruned_out = engine.PrunedBranchesForTest();
+    *steps_out = engine.OptimizeStepsForTest();
+    return best ? best->cost : -1.0;
+  };
+
+  PhysicalProperties p_unord;
+  PhysicalProperties p_ord;
+  p_ord.ordering = {ColumnName("j0", "k")};
+  p_ord.sort_ascending = {true};
+  p_ord.ordering_required = true;
+  PhysicalProperties p_lim;
+  p_lim.limit_hint = 10;
+  PhysicalProperties p_ord_lim = p_ord;
+  p_ord_lim.limit_hint = 10;
+
+  for (const PhysicalProperties* pp : {&p_unord, &p_ord, &p_lim, &p_ord_lim}) {
+    size_t bnb_pruned = 0;
+    size_t bnb_steps = 0;
+    size_t full_pruned = 0;
+    size_t full_steps = 0;
+    const double bnb_cost = run_opt(*pp, true, &bnb_pruned, &bnb_steps);
+    const double full_cost = run_opt(*pp, false, &full_pruned, &full_steps);
+
+    EXPECT_DOUBLE_EQ(bnb_cost, full_cost);
+    EXPECT_EQ(full_pruned, 0U);
+    EXPECT_LE(bnb_steps, full_steps);
+    if (pp == &p_unord || pp == &p_ord) {
+      EXPECT_GT(bnb_pruned, 0U);
+    }
+  }
+
+  {
+    Memo cold_memo;
+    cold_memo.SetTableSchemas({{"j0", rc.tables["j0"]->GetSchema()}});
+    const GroupId root = cold_memo.Build({"j0"});
+    RuleContext single_rc;
+    single_rc.transaction = &tx;
+    single_rc.tables.emplace("j0", rc.tables["j0"]);
+    single_rc.statistics.emplace("j0", rc.statistics["j0"]);
+    PhysicalProperties inc_req;
+    inc_req.ordering = {ColumnName("j0", "k"), ColumnName("j0", "v")};
+    inc_req.sort_ascending = {true, true};
+    inc_req.ordering_required = true;
+    inc_req.limit_hint = 10;
+    SearchEngine cold_engine(std::move(cold_memo), RuleSet::Default());
+    const auto best_inc = cold_engine.Optimize(
+        root, inc_req, tinylamb::DefaultImplementationRules(), single_rc);
+
+    ASSERT_TRUE(best_inc.has_value());
+    EXPECT_EQ(best_inc->plan->NodeKind(), PlanKind::kIncrementalSort);
+  }
+
+  {
+    Memo pin_memo;
+    pin_memo.SetTableSchemas({{"j0", rc.tables["j0"]->GetSchema()}});
+    const Expression pin_pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("j0", "a")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    const GroupId root = pin_memo.Build(
+        {"j0"}, {ConjunctInfo{.conjunct = pin_pred, .relations = {"j0"}}});
+    RuleContext single_rc;
+    single_rc.transaction = &tx;
+    single_rc.tables.emplace("j0", rc.tables["j0"]);
+    single_rc.statistics.emplace("j0", rc.statistics["j0"]);
+
+    auto check_elides_sort = [&](const PhysicalProperties& req) {
+      SearchEngine eng(pin_memo, RuleSet::Default());
+      const auto best = eng.Optimize(
+          root, req, tinylamb::DefaultImplementationRules(), single_rc);
+      ASSERT_TRUE(best.has_value());
+      EXPECT_NE(best->plan->NodeKind(), PlanKind::kSort)
+          << best->plan->ToString();
+      EXPECT_NE(best->plan->NodeKind(), PlanKind::kIncrementalSort)
+          << best->plan->ToString();
+    };
+
+    PhysicalProperties req_b;
+    req_b.ordering = {ColumnName("j0", "b")};
+    req_b.sort_ascending = {true};
+    req_b.ordering_required = true;
+    check_elides_sort(req_b);
+
+    PhysicalProperties req_ab;
+    req_ab.ordering = {ColumnName("j0", "a"), ColumnName("j0", "b")};
+    req_ab.sort_ascending = {true, true};
+    req_ab.ordering_required = true;
+    check_elides_sort(req_ab);
+
+    PhysicalProperties req_a_asc_b_desc;
+    req_a_asc_b_desc.ordering = {ColumnName("j0", "a"), ColumnName("j0", "b")};
+    req_a_asc_b_desc.sort_ascending = {true, false};
+    req_a_asc_b_desc.ordering_required = true;
+    check_elides_sort(req_a_asc_b_desc);
+  }
+
+  {
+    PhysicalProperties req;
+    req.wait_for_write_intent = false;
+    req.access_method = AccessMethod::kPreferIndex;
+    req.require_row_position = true;
+    req.ordering = {ColumnName("j0", "k")};
+    req.sort_ascending = {true};
+    req.ordering_required = true;
+    req.limit_hint = 5;
+
+    for (LogicalOperator op :
+         {LogicalOperator::kJoin, LogicalOperator::kOuterJoin,
+          LogicalOperator::kCrossJoin, LogicalOperator::kUnionAll}) {
+      LogicalExpression e{.operation = op, .children = {0, 1}};
+      const auto kids = SearchEngine::RequiredChildProperties(e, req);
+      ASSERT_EQ(kids.size(), 2U);
+      for (const PhysicalProperties& cp : kids) {
+        EXPECT_FALSE(cp.wait_for_write_intent);
+        EXPECT_EQ(cp.access_method, AccessMethod::kPreferIndex);
+        EXPECT_FALSE(cp.require_row_position);
+        EXPECT_TRUE(cp.ordering.empty());
+        EXPECT_FALSE(cp.ordering_required);
+      }
+    }
+
+    for (LogicalOperator op :
+         {LogicalOperator::kSemiJoin, LogicalOperator::kAntiJoin,
+          LogicalOperator::kApply}) {
+      LogicalExpression e{.operation = op, .children = {0, 1}};
+      const auto kids = SearchEngine::RequiredChildProperties(e, req);
+      ASSERT_EQ(kids.size(), 2U);
+      EXPECT_TRUE(kids[0].require_row_position);
+      EXPECT_FALSE(kids[1].require_row_position);
+      for (const PhysicalProperties& cp : kids) {
+        EXPECT_FALSE(cp.wait_for_write_intent);
+        EXPECT_EQ(cp.access_method, AccessMethod::kPreferIndex);
+        EXPECT_TRUE(cp.ordering.empty());
+        EXPECT_FALSE(cp.ordering_required);
+      }
+    }
+
+    for (LogicalOperator op :
+         {LogicalOperator::kAggregation, LogicalOperator::kDistinct,
+          LogicalOperator::kWindow, LogicalOperator::kUnnest,
+          LogicalOperator::kSample}) {
+      LogicalExpression e{.operation = op, .children = {0}};
+      const auto kids = SearchEngine::RequiredChildProperties(e, req);
+      ASSERT_EQ(kids.size(), 1U);
+      EXPECT_FALSE(kids[0].wait_for_write_intent);
+      EXPECT_EQ(kids[0].access_method, AccessMethod::kPreferIndex);
+      EXPECT_FALSE(kids[0].require_row_position);
+      EXPECT_TRUE(kids[0].ordering.empty());
+      EXPECT_FALSE(kids[0].ordering_required);
+      EXPECT_EQ(kids[0].limit_hint, std::numeric_limits<size_t>::max());
+    }
+
+    LogicalExpression sel{.operation = LogicalOperator::kSelection,
+                          .children = {0}};
+    const auto sel_kids = SearchEngine::RequiredChildProperties(sel, req);
+    ASSERT_EQ(sel_kids.size(), 1U);
+    EXPECT_FALSE(sel_kids[0].wait_for_write_intent);
+    EXPECT_EQ(sel_kids[0].access_method, AccessMethod::kPreferIndex);
+    EXPECT_TRUE(sel_kids[0].require_row_position);
+    EXPECT_EQ(sel_kids[0].ordering.size(), 1U);
+    EXPECT_TRUE(sel_kids[0].ordering_required);
+    EXPECT_EQ(sel_kids[0].limit_hint, std::numeric_limits<size_t>::max());
+  }
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
 }  // namespace tinylamb::cascades
