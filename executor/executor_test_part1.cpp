@@ -704,11 +704,12 @@ TEST_F(ExecutorTest, SelectionUsesJitForLargeIntegerBatches) {
     rows.emplace_back(std::vector<Value>{Value(value)});
   }
   const Schema schema("jit", {Column("value", ValueType::kInt64)});
-  Selection selection(
-      BinaryExpressionExp(ColumnValueExp("value"),
-                          BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(1000))),
-      schema, std::make_shared<ConstantExecutor>(std::move(rows)), 1024);
+  Selection selection(BinaryExpressionExp(ColumnValueExp("value"),
+                                          BinaryOperation::kGreaterThan,
+                                          ConstantValueExp(Value(1000))),
+                      schema,
+                      std::make_shared<ConstantExecutor>(std::move(rows)),
+                      /*jit_threshold_rows=*/0);
   DataChunk output;
   size_t selected = 0;
   while (selection.NextBatch(&output) != 0) {
