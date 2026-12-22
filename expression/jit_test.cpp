@@ -98,7 +98,7 @@ TEST(JitTest, DumpPairsStageAndGroupIRBeforeAndAfterOptimization) {
       {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
 
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(AffineStage())));
-  ASSERT_TRUE(JitGroupAggKernel::Compile(specs));
+  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(specs));
 
   bool stage = false, group = false;
   for (const auto& file : fs::directory_iterator(dir)) {
@@ -3324,6 +3324,30 @@ struct AggStateBuf {
   }
 };
 
+size_t RunGroupAgg(const std::optional<JitInt64Kernels>& kernel,
+                   const uint32_t* gids, size_t count,
+                   const int64_t* const* col_vals,
+                   const uint64_t* const* col_nulls, uint8_t* state_buf,
+                   const uint32_t* mapping = nullptr, size_t offset = 0,
+                   const uint32_t* multiplicities = nullptr,
+                   JitInt64Kernels::GroupedAggEncoding encoding =
+                       JitInt64Kernels::GroupedAggEncoding::kExpanded,
+                   size_t state_bytes = 0) noexcept {
+  return kernel ? kernel->RunGroupedAggStage({
+                      .gids = gids,
+                      .col_vals = col_vals,
+                      .col_nulls = col_nulls,
+                      .state_buf = state_buf,
+                      .mapping = mapping,
+                      .offset = offset,
+                      .multiplicities = multiplicities,
+                      .encoding = encoding,
+                      .state_bytes = state_bytes,
+                      .count = count,
+                  })
+                : 0;
+}
+
 }  // namespace
 
 TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
@@ -3362,11 +3386,12 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
                                     .nullable = true,
                                     .logical = true,
                                     .needs_count = true}};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
-  AggStateBuf state(kernel->Layout(), 1);
+  AggStateBuf state(kernel->AggLayout(), 1);
 
-  EXPECT_EQ(kernel->Execute(nullptr, 0, nullptr, nullptr, state.data()), 0U);
+  EXPECT_EQ(RunGroupAgg(kernel, nullptr, 0, nullptr, nullptr, state.data()),
+            0U);
   for (size_t i = 0; i < 5; ++i) {
     EXPECT_EQ(state.Count(0, i), 0);
     if (state.layout.fields[i].has_value) EXPECT_EQ(state.Value(0, i), 0);
@@ -3395,9 +3420,9 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
     const uint64_t* nulls[] = {nullptr, bits(payload), bits(sums), bits(mins),
                                bits(maxs)};
 
-    EXPECT_EQ(
-        kernel->Execute(groups, selected, values, nulls, state.data(), rows),
-        committed);
+    EXPECT_EQ(RunGroupAgg(kernel, groups, selected, values, nulls, state.data(),
+                          rows),
+              committed);
   };
   DataChunk first(schema), second(schema), overflow(schema);
   first.Append(Row({Value(2), Value(1)}));
@@ -3432,17 +3457,18 @@ TEST(JitTest, CounterFailurePreservesTheCommittedPrefixAcrossSlots) {
       {.kind = Kind::kCountStar},
       {.kind = Kind::kMinInt64, .meta_kind_byte = 1, .needs_count = true},
       {.kind = Kind::kCountExpr, .nullable = true}};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   const uint32_t groups[] = {0, 0};
   const int64_t data[] = {5, 1};
   const int64_t* values[] = {nullptr, data, nullptr};
   const uint64_t missing = 1;
   const uint64_t* nulls[] = {nullptr, nullptr, &missing};
-  AggStateBuf state(kernel->Layout(), 1);
+  AggStateBuf state(kernel->AggLayout(), 1);
   state.SetCount(0, 2, INT64_MAX);
 
-  const size_t done = kernel->Execute(groups, 2, values, nulls, state.data());
+  const size_t done =
+      RunGroupAgg(kernel, groups, 2, values, nulls, state.data());
 
   EXPECT_EQ(done, 1U);
   EXPECT_EQ(state.Count(0, 0), 1);
@@ -3457,7 +3483,7 @@ TEST(JitTest, GroupSumCancelsIntermediateOverflowAcrossBatches) {
   const JitGroupAggSpec specs[] = {{.kind = JitStageAggKind::kSumInt64,
                                     .meta_kind_byte = 1,
                                     .needs_count = true}};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   const uint32_t groups[] = {0, 0};
 
@@ -3466,13 +3492,13 @@ TEST(JitTest, GroupSumCancelsIntermediateOverflowAcrossBatches) {
     const int64_t cancel[] = {step, -step};
     const int64_t* first[] = {&bound};
     const int64_t* next[] = {cancel};
-    AggStateBuf state(kernel->Layout(), 1);
+    AggStateBuf state(kernel->AggLayout(), 1);
 
-    ASSERT_EQ(kernel->Execute(groups, 1, first, nullptr, state.data()), 1U);
-    ASSERT_EQ(kernel->Execute(groups, 1, next, nullptr, state.data()), 1U);
+    ASSERT_EQ(RunGroupAgg(kernel, groups, 1, first, nullptr, state.data()), 1U);
+    ASSERT_EQ(RunGroupAgg(kernel, groups, 1, next, nullptr, state.data()), 1U);
     EXPECT_EQ(state.IntTotal(0, 0), platform::Int128{bound} + step);
     ASSERT_EQ(
-        kernel->Execute(groups, 1, next, nullptr, state.data(), nullptr, 1),
+        RunGroupAgg(kernel, groups, 1, next, nullptr, state.data(), nullptr, 1),
         1U);
 
     EXPECT_EQ(state.IntTotal(0, 0), bound);
@@ -3488,7 +3514,7 @@ TEST(JitTest, GroupSumPreservesHighWordsAndRollsBackRejectedRows) {
                                     .nullable = true,
                                     .needs_count = true},
                                    {.kind = JitStageAggKind::kCountStar}};
-  auto kernel = JitGroupAggKernel::Compile(specs);
+  auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   const uint32_t group = 0;
   const uint32_t weight = UINT32_MAX;
@@ -3496,11 +3522,11 @@ TEST(JitTest, GroupSumPreservesHighWordsAndRollsBackRejectedRows) {
   const int64_t* values[] = {&value, nullptr};
   uint64_t missing = 0;
   const uint64_t* nulls[] = {&missing, nullptr};
-  AggStateBuf state(kernel->Layout(), 1);
+  AggStateBuf state(kernel->AggLayout(), 1);
   auto run = [&] {
-    return kernel->Execute(&group, 1, values, nulls, state.data(), nullptr, 0,
-                           &weight,
-                           JitGroupAggKernel::Encoding::kRepresentatives);
+    return RunGroupAgg(kernel, &group, 1, values, nulls, state.data(), nullptr,
+                       0, &weight,
+                       JitInt64Kernels::GroupedAggEncoding::kRepresentatives);
   };
 
   ASSERT_EQ(run(), 1U);
@@ -3729,7 +3755,7 @@ TEST(JitTest, WeightedRowsComposeSelectionAndCommitWholeRuns) {
                                     .meta_kind_byte = 1,
                                     .nullable = true,
                                     .needs_count = true}};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   const uint32_t groups[] = {0, 0, 1, 1, 0};
   const uint32_t weights[] = {2, 0, 2, 0, 1};
@@ -3738,13 +3764,13 @@ TEST(JitTest, WeightedRowsComposeSelectionAndCommitWholeRuns) {
   const uint64_t nulls[] = {1};
   const int64_t* cols[] = {nullptr, data};
   const uint64_t* bits[] = {nullptr, nulls};
-  AggStateBuf state(kernel->Layout(), 2);
+  AggStateBuf state(kernel->AggLayout(), 2);
   state.SetCount(0, 0, 1);
   state.SetCount(0, 1, 1);
   state.SetIntTotal(0, 1, -INT64_MAX);
 
-  const auto done =
-      kernel->Execute(groups, 5, cols, bits, state.data(), rows, 1, weights);
+  const auto done = RunGroupAgg(kernel, groups, 5, cols, bits, state.data(),
+                                rows, 1, weights);
 
   EXPECT_EQ(done, 5U);
   EXPECT_EQ(state.Count(0, 0), 4);
@@ -3753,9 +3779,9 @@ TEST(JitTest, WeightedRowsComposeSelectionAndCommitWholeRuns) {
   EXPECT_EQ(state.Count(1, 0), 2);
   EXPECT_EQ(state.Count(1, 1), 0);
   EXPECT_EQ(state.Tag(1, 1), 0);
-  EXPECT_EQ(
-      kernel->Execute(groups, 1, cols, bits, state.data(), rows, 1, weights),
-      0U);
+  EXPECT_EQ(RunGroupAgg(kernel, groups, 1, cols, bits, state.data(), rows, 1,
+                        weights),
+            0U);
   EXPECT_EQ(state.Count(0, 0), 4);
 }
 
@@ -3765,17 +3791,17 @@ TEST(JitTest, RepresentativeRowsAdvanceOnePositionAndCommitAtomically) {
                                    {.kind = JitStageAggKind::kSumInt64,
                                     .meta_kind_byte = 1,
                                     .needs_count = true}};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   const uint32_t groups[] = {0, 0, 0}, weights[] = {4097, 3, 2},
                  mapping[] = {1, 0, 2};
   const int64_t data[] = {-1, 5, INT64_MAX};
   const int64_t* cols[] = {nullptr, data};
-  AggStateBuf state(kernel->Layout(), 1);
+  AggStateBuf state(kernel->AggLayout(), 1);
 
-  auto done =
-      kernel->Execute(groups, 3, cols, nullptr, state.data(), mapping, 0,
-                      weights, JitGroupAggKernel::Encoding::kRepresentatives);
+  auto done = RunGroupAgg(
+      kernel, groups, 3, cols, nullptr, state.data(), mapping, 0, weights,
+      JitInt64Kernels::GroupedAggEncoding::kRepresentatives);
 
   EXPECT_EQ(done, 3U);
   EXPECT_EQ(state.Count(0, 0), 4102);
@@ -3788,14 +3814,14 @@ TEST(JitTest, CounterOverflowLeavesAllStateUntouched) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const JitGroupAggSpec specs[] = {{.kind = JitStageAggKind::kCountStar},
                                    {.kind = JitStageAggKind::kCountStar}};
-  auto kernel = JitGroupAggKernel::Compile(specs);
+  auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   const uint32_t group = 0;
-  AggStateBuf state(kernel->Layout(), 1);
+  AggStateBuf state(kernel->AggLayout(), 1);
   state.SetCount(0, 0, 15);
   state.SetCount(0, 1, INT64_MAX);
 
-  auto done = kernel->Execute(&group, 1, nullptr, nullptr, state.data());
+  auto done = RunGroupAgg(kernel, &group, 1, nullptr, nullptr, state.data());
 
   EXPECT_EQ(done, 0U);
   EXPECT_EQ(state.Count(0, 0), 15);
@@ -3809,7 +3835,7 @@ TEST(JitTest, GroupStateGathersWithOffsetAndCommitsOnlySuccessfulRows) {
                                     .meta_kind_byte = 1,
                                     .nullable = true,
                                     .needs_count = true}};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   int64_t data[66] = {};
   data[63] = data[65] = std::numeric_limits<int64_t>::max();
@@ -3818,9 +3844,10 @@ TEST(JitTest, GroupStateGathersWithOffsetAndCommitsOnlySuccessfulRows) {
   const uint32_t mapping[] = {65, 63, 64, 64, 65}, gids[] = {0, 0, 0, 0};
   const int64_t* values[] = {nullptr, data};
   const uint64_t* nulls[] = {nullptr, bits};
-  AggStateBuf state(kernel->Layout(), 1);
+  AggStateBuf state(kernel->AggLayout(), 1);
 
-  auto done = kernel->Execute(gids, 4, values, nulls, state.data(), mapping, 1);
+  auto done =
+      RunGroupAgg(kernel, gids, 4, values, nulls, state.data(), mapping, 1);
 
   EXPECT_EQ(done, 4U);
   EXPECT_EQ(state.Count(0, 0), 4);
@@ -3838,7 +3865,7 @@ TEST(JitTest, GroupCommitChecksLaterSlotsBeforeUpdatingExactSum) {
                                    {.kind = JitStageAggKind::kSumInt64,
                                     .meta_kind_byte = 1,
                                     .needs_count = true}};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   const uint32_t groups[] = {0, 0, 0}, mapping[] = {0, 2, 0, 1};
   const double logical[] = {99, 5, 7, 11};
@@ -3848,13 +3875,13 @@ TEST(JitTest, GroupCommitChecksLaterSlotsBeforeUpdatingExactSum) {
   const uint64_t missing = 1U << 3;
   const uint64_t* nulls[] = {&missing, nullptr};
   ExactF64Sum exact;
-  AggStateBuf state(kernel->Layout(), 1);
+  AggStateBuf state(kernel->AggLayout(), 1);
   state.SetExact(0, 0, &exact);
   // The second row overflows the later slot's count, not its wide sum.
   state.SetCount(0, 1, INT64_MAX - 1);
 
   const auto done =
-      kernel->Execute(groups, 3, values, nulls, state.data(), mapping, 1);
+      RunGroupAgg(kernel, groups, 3, values, nulls, state.data(), mapping, 1);
 
   ASSERT_EQ(done, 1U);
   EXPECT_EQ(state.Count(0, 0), 1);
@@ -3864,8 +3891,8 @@ TEST(JitTest, GroupCommitChecksLaterSlotsBeforeUpdatingExactSum) {
   EXPECT_EQ(state.Tag(0, 1), 1);
 
   state.SetCount(0, 1, 1);
-  ASSERT_EQ(kernel->Execute(groups + done, 3 - done, values, nulls,
-                            state.data(), mapping, 1 + done),
+  ASSERT_EQ(RunGroupAgg(kernel, groups + done, 3 - done, values, nulls,
+                        state.data(), mapping, 1 + done),
             2U);
   EXPECT_EQ(state.Count(0, 0), 2);
   EXPECT_DOUBLE_EQ(exact.Round(), 12.0);
@@ -3878,7 +3905,8 @@ TEST(JitTest, ExactStateMatchesSerializedScalarDigitsAcrossWindows) {
   const JitGroupAggSpec spec{.kind = JitStageAggKind::kSumDouble,
                              .meta_kind_byte = 5,
                              .nullable = true};
-  const auto kernel = JitGroupAggKernel::Compile(std::span(&spec, 1));
+  const auto kernel =
+      JitInt64Kernels::CompileGroupedAggStage(std::span(&spec, 1));
   ASSERT_TRUE(kernel);
   constexpr size_t size = 8192;
   std::array<int64_t, size> data;
@@ -3897,7 +3925,7 @@ TEST(JitTest, ExactStateMatchesSerializedScalarDigitsAcrossWindows) {
   data[6] = std::bit_cast<int64_t>(std::numeric_limits<double>::denorm_min());
   data[9] = std::bit_cast<int64_t>(std::numeric_limits<double>::infinity());
   std::array<ExactF64Sum, 3> reference, actual;
-  AggStateBuf state(kernel->Layout(), 3);
+  AggStateBuf state(kernel->AggLayout(), 3);
   for (size_t i = 0; i < 3; ++i) state.SetExact(i, 0, &actual[i]);
   for (size_t i = 0; i < size; ++i) {
     const size_t r = mapping[i];
@@ -3907,8 +3935,8 @@ TEST(JitTest, ExactStateMatchesSerializedScalarDigitsAcrossWindows) {
   const int64_t* values[] = {data.data()};
   const uint64_t* validity[] = {nulls.data()};
 
-  ASSERT_EQ(kernel->Execute(groups.data(), size, values, validity, state.data(),
-                            mapping.data()),
+  ASSERT_EQ(RunGroupAgg(kernel, groups.data(), size, values, validity,
+                        state.data(), mapping.data()),
             size);
 
   for (size_t i = 0; i < 3; ++i) {
@@ -4124,7 +4152,7 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
        .meta_kind_byte = 1,
        .nullable = false},
   }};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel.has_value());
 
   const std::array<uint32_t, 4> gids = {0, 1, 0, 1};
@@ -4136,10 +4164,10 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
       reinterpret_cast<const int64_t*>(dbl_col.data()), i64_col.data()};
   const std::array<const uint64_t*, 5> col_nulls = {nullptr, i64_nulls.data(),
                                                     nullptr, nullptr, nullptr};
-  AggStateBuf state(kernel->Layout(), 2);
+  AggStateBuf state(kernel->AggLayout(), 2);
 
-  const size_t done = kernel->Execute(gids.data(), 4, col_vals.data(),
-                                      col_nulls.data(), state.data());
+  const size_t done = RunGroupAgg(kernel, gids.data(), 4, col_vals.data(),
+                                  col_nulls.data(), state.data());
   EXPECT_EQ(done, 4U);
   // Group 0: rows 0, 2
   EXPECT_EQ(state.Count(0, 0), 2);
@@ -4170,9 +4198,10 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
       reinterpret_cast<const int64_t*>(ok_dbl.data()), ovf_col.data()};
   const std::array<const uint64_t*, 5> ovf_nulls = {nullptr, no_nulls.data(),
                                                     nullptr, nullptr, nullptr};
-  AggStateBuf ovf_state(kernel->Layout(), 1);
-  const size_t ovf_done = kernel->Execute(ovf_gids.data(), 2, ovf_vals.data(),
-                                          ovf_nulls.data(), ovf_state.data());
+  AggStateBuf ovf_state(kernel->AggLayout(), 1);
+  const size_t ovf_done =
+      RunGroupAgg(kernel, ovf_gids.data(), 2, ovf_vals.data(), ovf_nulls.data(),
+                  ovf_state.data());
   EXPECT_EQ(ovf_done, 2U);
   EXPECT_EQ(ovf_state.Count(0, 2), 2);
   EXPECT_EQ(ovf_state.IntTotal(0, 2), platform::Int128{INT64_MAX} + 1);
@@ -4188,7 +4217,7 @@ TEST(JitTest, IntegerAvgPreservesNumeratorAcrossBatchesUnlikeCastInput) {
                                    {.kind = JitStageAggKind::kSumDouble,
                                     .meta_kind_byte = 5,
                                     .needs_count = true}};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   const uint32_t gids[] = {0, 0};
   const int64_t integers[] = {9007199254740993LL, -9007199254740992LL};
@@ -4197,13 +4226,13 @@ TEST(JitTest, IntegerAvgPreservesNumeratorAcrossBatchesUnlikeCastInput) {
   const int64_t* columns[] = {integers, reinterpret_cast<const int64_t*>(cast)};
   const uint64_t* nulls[] = {nullptr, nullptr};
   ExactF64Sum exact;
-  AggStateBuf state(kernel->Layout(), 1);
+  AggStateBuf state(kernel->AggLayout(), 1);
   state.SetExact(0, 1, &exact);
 
   for (size_t offset = 0; offset < 2; ++offset)
-    ASSERT_EQ(
-        kernel->Execute(gids, 1, columns, nulls, state.data(), nullptr, offset),
-        1U);
+    ASSERT_EQ(RunGroupAgg(kernel, gids, 1, columns, nulls, state.data(),
+                          nullptr, offset),
+              1U);
 
   EXPECT_EQ(state.Count(0, 0), 2);
   EXPECT_EQ(state.IntTotal(0, 0), 1);
@@ -4259,15 +4288,15 @@ TEST(JitTest, LazySumChecksWorkerEnvironmentBeforeCommit) {
   const JitGroupAggSpec specs[] = {
       {.kind = JitStageAggKind::kCountStar},
       {.kind = JitStageAggKind::kSumDouble, .lazy_exact_f64 = true}};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
   const uint32_t ids[] = {0};
   const int64_t tiny = 1;  // Least positive binary64 subnormal, as bits.
   const int64_t* values[] = {nullptr, &tiny};
   const uint64_t* nulls[] = {nullptr, nullptr};
-  AggStateBuf state(kernel->Layout(), 1);
+  AggStateBuf state(kernel->AggLayout(), 1);
   auto run = [&] {
-    return kernel->Execute(ids, 1, values, nulls, state.data());
+    return RunGroupAgg(kernel, ids, 1, values, nulls, state.data());
   };
   std::fenv_t saved;
   ASSERT_EQ(std::fegetenv(&saved), 0);
@@ -4304,7 +4333,7 @@ TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
        .lazy_exact_f64 = true,
        .needs_count = true},
   }};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel.has_value());
 
   const std::array<double, 4> vals = {10.0, 20.0, 0.1, 0.2};
@@ -4312,11 +4341,11 @@ TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
   const std::array<const int64_t*, 2> col_vals = {
       nullptr, reinterpret_cast<const int64_t*>(vals.data())};
   const std::array<const uint64_t*, 2> col_nulls = {nullptr, nullptr};
-  AggStateBuf state(kernel->Layout(), 2);
+  AggStateBuf state(kernel->AggLayout(), 2);
 
   const uint32_t repeated[] = {2, 0};
-  EXPECT_EQ(kernel->Execute(gids.data(), 2, col_vals.data(), col_nulls.data(),
-                            state.data(), nullptr, 0, repeated),
+  EXPECT_EQ(RunGroupAgg(kernel, gids.data(), 2, col_vals.data(),
+                        col_nulls.data(), state.data(), nullptr, 0, repeated),
             0U);
   EXPECT_EQ(state.Count(0, 0), 0);
   EXPECT_EQ(state.Count(0, 1), 0);
@@ -4325,8 +4354,8 @@ TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
   // Rows 0,1 (10.0 + 20.0) and row 2 (0.1 into empty) succeed inline; row 3
   // (0.1 + 0.2 has non-zero TwoSum rounding error) bails out atomically before
   // mutating group 1's count or sum.
-  const size_t done = kernel->Execute(gids.data(), 4, col_vals.data(),
-                                      col_nulls.data(), state.data());
+  const size_t done = RunGroupAgg(kernel, gids.data(), 4, col_vals.data(),
+                                  col_nulls.data(), state.data());
   EXPECT_EQ(done, 3U);
   EXPECT_EQ(state.Count(0, 0), 2);
   EXPECT_EQ(state.Tag(0, 1), 3U);
@@ -4339,9 +4368,8 @@ TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
   ExactF64Sum exact;
   exact.Add(state.F64(1, 1));
   state.SetExact(1, 1, &exact);
-  const size_t done2 =
-      kernel->Execute(gids.data() + 3, 1, col_vals.data(), col_nulls.data(),
-                      state.data(), nullptr, 3);
+  const size_t done2 = RunGroupAgg(kernel, gids.data() + 3, 1, col_vals.data(),
+                                   col_nulls.data(), state.data(), nullptr, 3);
   EXPECT_EQ(done2, 1U);
   EXPECT_EQ(state.Count(1, 0), 2);
   EXPECT_EQ(state.Tag(1, 1), 5U);
@@ -5060,8 +5088,8 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
       {.kind = JitStageAggKind::kMinDouble, .meta_kind_byte = 3},
   };
 
-  ASSERT_TRUE(JitGroupAggKernel::Compile(int_specs));
-  ASSERT_TRUE(JitGroupAggKernel::Compile(f64_specs));
+  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(int_specs));
+  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(f64_specs));
 
   const auto ga_pre = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   const auto ga_opt = dump.ReadMatching("tinylamb_group_agg-", ".ll");
@@ -5752,7 +5780,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   const auto c1 = counts();
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(str_eq)));
-  ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
   const auto c2 = counts();
   EXPECT_EQ(c2[0] - c1[0], 2U);
   EXPECT_EQ(c2[1] - c1[1], 1U);
@@ -5764,7 +5792,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
     EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
-    ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
   }
   const auto c3 = counts();
   EXPECT_EQ(c3[0] - c2[0], 0U);
@@ -5773,7 +5801,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
 
   // Re-requesting default-tier kernels hits their existing A/B cache entries.
   EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
-  ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
   EXPECT_EQ(counts(), c3);
 
   // TINYLAMB_JIT_TIER=b forces Tier B onto both stage and group-agg;
@@ -5783,7 +5811,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
     const ScopedEnvVar env_b("TINYLAMB_JIT_TIER", "b");
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
-    ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
   }
   {
     const ScopedEnvVar env_a("TINYLAMB_JIT_TIER", "a");
@@ -5901,7 +5929,7 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
     ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(wide_progs)));
     ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
         packed_pred, std::span(&packed_layout, 1), packed_map));
-    ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
   }
   EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".pre.ll").empty());
 
@@ -6034,7 +6062,7 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
   struct Bundle {
     std::optional<JitInt64Kernels> k_i, k_fused, k_div, k_dist, k_safe, k_iferr,
         k_packed;
-    std::optional<JitGroupAggKernel> ga;
+    std::optional<JitInt64Kernels> ga;
   };
   std::array<Bundle, 3> bundles;
   for (size_t t = 0; t < kTiers.size(); ++t) {
@@ -6048,7 +6076,7 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
     b.k_iferr = JitInt64Kernels::CompileStage(iferr_div_prog);
     b.k_packed = JitInt64Kernels::CompilePackedSelection(
         i_pred, std::span(&packed_layout, 1), packed_map);
-    b.ga = JitGroupAggKernel::Compile(ga_specs);
+    b.ga = JitInt64Kernels::CompileGroupedAggStage(ga_specs);
     ASSERT_TRUE(b.k_i && b.k_fused && b.k_div && b.k_dist && b.k_safe &&
                 b.k_iferr && b.k_packed && b.ga)
         << "tier=" << t;
@@ -6287,14 +6315,14 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
       const uint64_t dnulls = 0;
       const int64_t* cvals[] = {nullptr, ivals, dvals};
       const uint64_t* cnulls[] = {nullptr, &inulls, &dnulls};
-      AggStateBuf state(bundles[t].ga->Layout(), 1);
-      ASSERT_EQ(bundles[t].ga->Execute(gids, 3, cvals, cnulls, state.data()),
-                1U);
+      AggStateBuf state(bundles[t].ga->AggLayout(), 1);
+      ASSERT_EQ(
+          RunGroupAgg(bundles[t].ga, gids, 3, cvals, cnulls, state.data()), 1U);
       ExactF64Sum exact;
       exact.Add(0.1);
       state.SetExact(0, 2, &exact);
-      ASSERT_EQ(bundles[t].ga->Execute(gids + 1, 2, cvals, cnulls, state.data(),
-                                       nullptr, 1),
+      ASSERT_EQ(RunGroupAgg(bundles[t].ga, gids + 1, 2, cvals, cnulls,
+                            state.data(), nullptr, 1),
                 2U);
       EXPECT_EQ(state.Count(0, 0), 3);
       EXPECT_EQ(state.Count(0, 1), 2);
@@ -6333,8 +6361,8 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   auto k_fused = JitInt64Kernels::CompileStage(affine, &pred);
   auto k_packed = JitInt64Kernels::CompilePackedSelection(
       pred, std::span(&dict_layout, 1), col_map);
-  auto ga = JitGroupAggKernel::Compile(ga_specs);
-  auto ga_cnt = JitGroupAggKernel::Compile(count_specs);
+  auto ga = JitInt64Kernels::CompileGroupedAggStage(ga_specs);
+  auto ga_cnt = JitInt64Kernels::CompileGroupedAggStage(count_specs);
   ASSERT_TRUE(k_stage && k_two && k_fused && k_packed && ga && ga_cnt);
 
   uint64_t expected_violations = jit_detail::TotalJitOverlapViolationsForTest();
@@ -6491,9 +6519,9 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
             expected_violations);
 
-  // JitGroupAggKernel::Execute.
-  AggStateBuf ga_buf(ga->Layout(), 1);
-  ASSERT_GE(ga->RecordBytes(), 24U);
+  // JitInt64Kernels::RunGroupedAggStage.
+  AggStateBuf ga_buf(ga->AggLayout(), 1);
+  ASSERT_GE(ga->AggLayout().record_bytes, 24U);
   std::array<uint32_t, 2> gids{0, 0};
   std::array<int64_t, 2> vals{11, 22};
   uint64_t vnull = 0;
@@ -6501,10 +6529,10 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   const uint64_t* cnulls[] = {&vnull};
   alignas(8) std::array<uint32_t, 12> raw_zero{};
   alignas(8) std::array<uint32_t, 12> raw_ones{1, 1};
-  ASSERT_GE(sizeof(raw_zero), ga->RecordBytes());
+  ASSERT_GE(sizeof(raw_zero), ga->AggLayout().record_bytes);
   expect_violation(
       [&] {
-        EXPECT_EQ(ga->Execute(raw_zero.data(), 2, cvals, cnulls,
+        EXPECT_EQ(RunGroupAgg(ga, raw_zero.data(), 2, cvals, cnulls,
                               reinterpret_cast<uint8_t*>(raw_zero.data())),
                   0U);
       },
@@ -6514,21 +6542,23 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
       reinterpret_cast<const int64_t*>(ga_buf.data())};
   expect_violation(
       [&] {
-        EXPECT_EQ(ga->Execute(gids.data(), 2, bad_cvals, cnulls, ga_buf.data()),
-                  0U);
+        EXPECT_EQ(
+            RunGroupAgg(ga, gids.data(), 2, bad_cvals, cnulls, ga_buf.data()),
+            0U);
       },
       "ga state==col_vals[0]");
   const uint64_t* bad_cnulls[] = {
       reinterpret_cast<const uint64_t*>(ga_buf.data())};
   expect_violation(
       [&] {
-        EXPECT_EQ(ga->Execute(gids.data(), 2, cvals, bad_cnulls, ga_buf.data()),
-                  0U);
+        EXPECT_EQ(
+            RunGroupAgg(ga, gids.data(), 2, cvals, bad_cnulls, ga_buf.data()),
+            0U);
       },
       "ga state==col_nulls[0]");
   expect_violation(
       [&] {
-        EXPECT_EQ(ga->Execute(gids.data(), 2, cvals, cnulls,
+        EXPECT_EQ(RunGroupAgg(ga, gids.data(), 2, cvals, cnulls,
                               reinterpret_cast<uint8_t*>(raw_zero.data()),
                               raw_zero.data()),
                   0U);
@@ -6537,7 +6567,7 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   EXPECT_EQ(raw_zero[0], 0U);
   expect_violation(
       [&] {
-        EXPECT_EQ(ga->Execute(gids.data(), 2, cvals, cnulls,
+        EXPECT_EQ(RunGroupAgg(ga, gids.data(), 2, cvals, cnulls,
                               reinterpret_cast<uint8_t*>(raw_ones.data()),
                               nullptr, 0, raw_ones.data()),
                   0U);
@@ -6545,11 +6575,12 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
       "ga state==multiplicities");
   EXPECT_EQ(raw_ones[0], 1U);
   EXPECT_EQ(ga_buf.NonEmpty(0, 0), false);
-  EXPECT_EQ(ga->Execute(gids.data(), 2, cvals, cnulls, ga_buf.data()), 2U);
+  EXPECT_EQ(RunGroupAgg(ga, gids.data(), 2, cvals, cnulls, ga_buf.data()), 2U);
   EXPECT_EQ(ga_buf.IntTotal(0, 0), 33);
-  AggStateBuf cnt_buf(ga_cnt->Layout(), 1);
-  EXPECT_EQ(ga_cnt->Execute(gids.data(), 2, nullptr, nullptr, cnt_buf.data()),
-            2U);
+  AggStateBuf cnt_buf(ga_cnt->AggLayout(), 1);
+  EXPECT_EQ(
+      RunGroupAgg(ga_cnt, gids.data(), 2, nullptr, nullptr, cnt_buf.data()),
+      2U);
   EXPECT_EQ(cnt_buf.Count(0, 0), 2);
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
             expected_violations);
@@ -9991,7 +10022,7 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
   };
   {
     IrDumpCapture dump;
-    ASSERT_TRUE(JitGroupAggKernel::Compile(k2_specs));
+    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(k2_specs));
     const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     ExpectCommonIrInvariants(pres[0], "ga_single.pre");
@@ -10016,7 +10047,7 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     // Wide (>3 non-COUNT(*)) specs skip SSA-PHI single-group promotion so
     // accumulators stay in L1-hot `rec0` instead of spilling 20+ PHIs to stack.
     IrDumpCapture dump;
-    ASSERT_TRUE(JitGroupAggKernel::Compile(int_specs));
+    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(int_specs));
     const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     ExpectCommonIrInvariants(pres[0], "ga_wide.pre");
@@ -10024,7 +10055,7 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
   }
   // Compile outside IrDumpCapture so parity exercises the active tier (incl.
   // Tier D CheckGroupAggDisjoint with gids == nullptr).
-  auto kernel = JitGroupAggKernel::Compile(int_specs);
+  auto kernel = JitInt64Kernels::CompileGroupedAggStage(int_specs);
   ASSERT_TRUE(kernel);
 
   // Parity vs gids={0,...} across lengths, dense & mapped, and prior state.
@@ -10048,7 +10079,7 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
                                 nulls.data(), nulls.data()};
     for (const uint32_t* mp : {static_cast<const uint32_t*>(nullptr),
                                static_cast<const uint32_t*>(map.data())}) {
-      AggStateBuf ref(kernel->Layout(), 1), got(kernel->Layout(), 1);
+      AggStateBuf ref(kernel->AggLayout(), 1), got(kernel->AggLayout(), 1);
       ref.SetNonEmpty(0, 2);
       ref.SetIntTotal(0, 2, 0);
       ref.SetNonEmpty(0, 3);
@@ -10056,9 +10087,10 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
       ref.SetNonEmpty(0, 4);
       ref.SetValue(0, 4, -42);
       got.words = ref.words;
-      ASSERT_EQ(kernel->Execute(gids.data(), n, col_v, col_n, ref.data(), mp),
+      ASSERT_EQ(
+          RunGroupAgg(kernel, gids.data(), n, col_v, col_n, ref.data(), mp), n);
+      ASSERT_EQ(RunGroupAgg(kernel, nullptr, n, col_v, col_n, got.data(), mp),
                 n);
-      ASSERT_EQ(kernel->Execute(nullptr, n, col_v, col_n, got.data(), mp), n);
       EXPECT_EQ(got.words, ref.words) << "n=" << n;
     }
   }
@@ -10069,15 +10101,15 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
                                                   .meta_kind_byte = 1,
                                                   .nullable = true,
                                                   .needs_count = true}};
-  auto sk = JitGroupAggKernel::Compile(sum_only);
+  auto sk = JitInt64Kernels::CompileGroupedAggStage(sum_only);
   ASSERT_TRUE(sk);
   {
     const int64_t data[] = {INT64_MAX, 0, 1, 0, -1};
     const uint64_t no_null = 0;
     const int64_t* cv[] = {data};
     const uint64_t* cn[] = {&no_null};
-    AggStateBuf state(sk->Layout(), 1);
-    ASSERT_EQ(sk->Execute(nullptr, 5, cv, cn, state.data()), 5U);
+    AggStateBuf state(sk->AggLayout(), 1);
+    ASSERT_EQ(RunGroupAgg(sk, nullptr, 5, cv, cn, state.data()), 5U);
     EXPECT_EQ(state.Count(0, 0), 5);
     EXPECT_EQ(state.Value(0, 0), INT64_MAX);
     EXPECT_EQ(state.High(0, 0), 0);
@@ -10088,8 +10120,8 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     const uint64_t no_null = 0;
     const int64_t* cv[] = {data};
     const uint64_t* cn[] = {&no_null};
-    AggStateBuf state(sk->Layout(), 1);
-    ASSERT_EQ(sk->Execute(nullptr, 5, cv, cn, state.data()), 5U);
+    AggStateBuf state(sk->AggLayout(), 1);
+    ASSERT_EQ(RunGroupAgg(sk, nullptr, 5, cv, cn, state.data()), 5U);
     EXPECT_EQ(state.Count(0, 0), 5);
     EXPECT_EQ(state.Value(0, 0), INT64_MIN);
     EXPECT_EQ(state.High(0, 0), -1);
@@ -10099,10 +10131,10 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     const uint64_t all_null = 3ULL;
     const int64_t* cv[] = {data};
     const uint64_t* cn[] = {&all_null};
-    AggStateBuf state(sk->Layout(), 1);
+    AggStateBuf state(sk->AggLayout(), 1);
     state.SetValue(0, 0, 0x1234);
     state.SetHigh(0, 0, 0x5678);
-    ASSERT_EQ(sk->Execute(nullptr, 2, cv, cn, state.data()), 2U);
+    ASSERT_EQ(RunGroupAgg(sk, nullptr, 2, cv, cn, state.data()), 2U);
     EXPECT_EQ(state.Count(0, 0), 0);
     EXPECT_EQ(state.Value(0, 0), 0x1234);
     EXPECT_EQ(state.High(0, 0), 0x5678);
@@ -10115,10 +10147,10 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     const uint64_t no_null = 0;
     const int64_t* cv[] = {data};
     const uint64_t* cn[] = {&no_null};
-    AggStateBuf state(sk->Layout(), 1);
+    AggStateBuf state(sk->AggLayout(), 1);
     state.SetCount(0, 0, INT64_MAX - 2);
     state.SetValue(0, 0, 10);
-    EXPECT_EQ(sk->Execute(nullptr, 5, cv, cn, state.data()), 2U);
+    EXPECT_EQ(RunGroupAgg(sk, nullptr, 5, cv, cn, state.data()), 2U);
     EXPECT_EQ(state.Count(0, 0), INT64_MAX);
     EXPECT_EQ(state.Value(0, 0), 13);
   }
@@ -10130,10 +10162,11 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     const uint32_t weights[] = {3, 2};
     const int64_t* cv[] = {data};
     const uint64_t* cn[] = {&no_null};
-    AggStateBuf state(sk->Layout(), 1);
-    ASSERT_EQ(sk->Execute(nullptr, 2, cv, cn, state.data(), nullptr, 0, weights,
-                          JitGroupAggKernel::Encoding::kRepresentatives),
-              2U);
+    AggStateBuf state(sk->AggLayout(), 1);
+    ASSERT_EQ(
+        RunGroupAgg(sk, nullptr, 2, cv, cn, state.data(), nullptr, 0, weights,
+                    JitInt64Kernels::GroupedAggEncoding::kRepresentatives),
+        2U);
     EXPECT_EQ(state.Count(0, 0), 5);
     EXPECT_EQ(state.Value(0, 0), 70);
   }
@@ -10142,22 +10175,24 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
   // applies the exact clean prefix and returns the exact failing row.
   const std::vector<JitGroupAggSpec> min_d = {
       {.kind = Agg::kMinDouble, .meta_kind_byte = 3, .needs_count = true}};
-  auto mk = JitGroupAggKernel::Compile(min_d);
+  auto mk = JitInt64Kernels::CompileGroupedAggStage(min_d);
   ASSERT_TRUE(mk);
   {
     std::vector<double> ds(1200, 5.0);
     ds[0] = std::numeric_limits<double>::quiet_NaN();
     const int64_t* cv[] = {reinterpret_cast<const int64_t*>(ds.data())};
-    AggStateBuf state(mk->Layout(), 1);
+    AggStateBuf state(mk->AggLayout(), 1);
     state.SetValue(0, 0, 0x999);
-    EXPECT_EQ(mk->Execute(nullptr, ds.size(), cv, nullptr, state.data()), 0U);
+    EXPECT_EQ(RunGroupAgg(mk, nullptr, ds.size(), cv, nullptr, state.data()),
+              0U);
     EXPECT_EQ(state.Count(0, 0), 0);
     EXPECT_EQ(state.Value(0, 0), 0x999);
     EXPECT_EQ(state.Tag(0, 0), 0U);
 
     ds[0] = 5.0;
     ds[10] = std::numeric_limits<double>::quiet_NaN();
-    EXPECT_EQ(mk->Execute(nullptr, ds.size(), cv, nullptr, state.data()), 10U);
+    EXPECT_EQ(RunGroupAgg(mk, nullptr, ds.size(), cv, nullptr, state.data()),
+              10U);
     EXPECT_EQ(state.Count(0, 0), 10);
     EXPECT_EQ(state.F64(0, 0), 5.0);
     EXPECT_EQ(state.Tag(0, 0), 3U);
@@ -10166,7 +10201,7 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     state.SetValue(0, 0, 0x999);
     ds[10] = 2.0;
     ds[1100] = std::numeric_limits<double>::quiet_NaN();
-    EXPECT_EQ(mk->Execute(nullptr, ds.size(), cv, nullptr, state.data()),
+    EXPECT_EQ(RunGroupAgg(mk, nullptr, ds.size(), cv, nullptr, state.data()),
               1100U);
     EXPECT_EQ(state.Count(0, 0), 1100);
     EXPECT_EQ(state.F64(0, 0), 2.0);
@@ -10177,21 +10212,21 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
   {
     const std::vector<JitGroupAggSpec> lazy_s = {
         {.kind = Agg::kSumDouble, .lazy_exact_f64 = true, .needs_count = true}};
-    auto lk = JitGroupAggKernel::Compile(lazy_s);
+    auto lk = JitInt64Kernels::CompileGroupedAggStage(lazy_s);
     ASSERT_TRUE(lk);
     const double exact_vals[] = {1.0, 2.0, 3.0, 4.0};
     const int64_t* cv[] = {reinterpret_cast<const int64_t*>(exact_vals)};
-    AggStateBuf state(lk->Layout(), 1);
-    ASSERT_EQ(lk->Execute(nullptr, 4, cv, nullptr, state.data()), 4U);
+    AggStateBuf state(lk->AggLayout(), 1);
+    ASSERT_EQ(RunGroupAgg(lk, nullptr, 4, cv, nullptr, state.data()), 4U);
     EXPECT_EQ(state.Count(0, 0), 4);
     EXPECT_EQ(state.F64(0, 0), 10.0);
     EXPECT_EQ(state.Tag(0, 0), 3U);
 
     const double inexact[] = {1e16, 1.0};
     const int64_t* icv[] = {reinterpret_cast<const int64_t*>(inexact)};
-    AggStateBuf istate(lk->Layout(), 1);
+    AggStateBuf istate(lk->AggLayout(), 1);
     istate.SetValue(0, 0, 0xabc);
-    EXPECT_EQ(lk->Execute(nullptr, 2, icv, nullptr, istate.data()), 1U);
+    EXPECT_EQ(RunGroupAgg(lk, nullptr, 2, icv, nullptr, istate.data()), 1U);
     EXPECT_EQ(istate.Count(0, 0), 1);
     EXPECT_EQ(istate.F64(0, 0), 1e16);
     EXPECT_EQ(istate.Tag(0, 0), 3U);
@@ -10200,16 +10235,16 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     const std::vector<JitGroupAggSpec> exact_and_min = {
         {.kind = Agg::kSumDouble, .lazy_exact_f64 = false, .needs_count = true},
         {.kind = Agg::kMinDouble, .meta_kind_byte = 3, .needs_count = true}};
-    auto ek = JitGroupAggKernel::Compile(exact_and_min);
+    auto ek = JitInt64Kernels::CompileGroupedAggStage(exact_and_min);
     ASSERT_TRUE(ek);
     ExactF64Sum acc;
     const double ds[] = {1e16, 1.0, std::numeric_limits<double>::quiet_NaN(),
                          -1e16};
     const int64_t* cv[] = {reinterpret_cast<const int64_t*>(ds),
                            reinterpret_cast<const int64_t*>(ds)};
-    AggStateBuf state(ek->Layout(), 1);
+    AggStateBuf state(ek->AggLayout(), 1);
     state.SetExact(0, 0, &acc);
-    EXPECT_EQ(ek->Execute(nullptr, 4, cv, nullptr, state.data()), 2U);
+    EXPECT_EQ(RunGroupAgg(ek, nullptr, 4, cv, nullptr, state.data()), 2U);
     EXPECT_EQ(state.Count(0, 0), 2);
     EXPECT_EQ(state.Count(0, 1), 2);
     EXPECT_EQ(state.F64(0, 1), 1.0);
@@ -10227,7 +10262,7 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
       specs.push_back({.kind = (a % 2 == 0) ? Agg::kMinDouble : Agg::kMaxDouble,
                        .meta_kind_byte = 3});
     }
-    auto dk = JitGroupAggKernel::Compile(specs);
+    auto dk = JitInt64Kernels::CompileGroupedAggStage(specs);
     ASSERT_TRUE(dk) << "width=" << width;
     for (const std::vector<double>& seq : {
              std::vector<double>{1.0, -0.0, +0.0},
@@ -10238,12 +10273,12 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
       std::vector<const int64_t*> cv(
           width, reinterpret_cast<const int64_t*>(seq.data()));
       std::vector<uint32_t> gids(seq.size(), 0);
-      AggStateBuf ref(dk->Layout(), 1), got(dk->Layout(), 1);
+      AggStateBuf ref(dk->AggLayout(), 1), got(dk->AggLayout(), 1);
+      ASSERT_EQ(RunGroupAgg(dk, gids.data(), seq.size(), cv.data(), nullptr,
+                            ref.data()),
+                seq.size());
       ASSERT_EQ(
-          dk->Execute(gids.data(), seq.size(), cv.data(), nullptr, ref.data()),
-          seq.size());
-      ASSERT_EQ(
-          dk->Execute(nullptr, seq.size(), cv.data(), nullptr, got.data()),
+          RunGroupAgg(dk, nullptr, seq.size(), cv.data(), nullptr, got.data()),
           seq.size());
       EXPECT_EQ(got.words, ref.words) << "width=" << width;
     }
@@ -10251,7 +10286,8 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
 
   // Out-of-range JitStageAggKind must fail closed instead of indexing cur[-1].
   const JitGroupAggSpec bad_spec{.kind = static_cast<Agg>(99)};
-  EXPECT_FALSE(JitGroupAggKernel::Compile(std::span(&bad_spec, 1)).has_value());
+  EXPECT_FALSE(JitInt64Kernels::CompileGroupedAggStage(std::span(&bad_spec, 1))
+                   .has_value());
 }
 
 TEST(JitTest, GroupAggK5bUnalignedBitmapStraddle) {
@@ -10260,7 +10296,7 @@ TEST(JitTest, GroupAggK5bUnalignedBitmapStraddle) {
   auto bits = [](double v) { return std::bit_cast<uint64_t>(v); };
   const std::vector<JitGroupAggSpec> sum_d_spec = {
       {.kind = Agg::kSumDouble, .nullable = true, .lazy_exact_f64 = false}};
-  auto ga_sum_d = JitGroupAggKernel::Compile(sum_d_spec);
+  auto ga_sum_d = JitInt64Kernels::CompileGroupedAggStage(sum_d_spec);
   ASSERT_TRUE(ga_sum_d);
 
   std::vector<double> vals(130);
@@ -10281,16 +10317,17 @@ TEST(JitTest, GroupAggK5bUnalignedBitmapStraddle) {
   std::vector<uint32_t> gids(cnt, 0);
   const int64_t* cv[] = {reinterpret_cast<const int64_t*>(vals.data())};
   const uint64_t* cn[] = {nulls.data()};
-  AggStateBuf s_buf(ga_sum_d->Layout(), 1);
-  AggStateBuf g_buf(ga_sum_d->Layout(), 1);
+  AggStateBuf s_buf(ga_sum_d->AggLayout(), 1);
+  AggStateBuf g_buf(ga_sum_d->AggLayout(), 1);
   s_buf.SetExact(0, 0, &got_s);
   g_buf.SetExact(0, 0, &got_g);
 
-  ASSERT_EQ(ga_sum_d->Execute(nullptr, cnt, cv, cn, s_buf.data(), nullptr, off),
-            cnt);
   ASSERT_EQ(
-      ga_sum_d->Execute(gids.data(), cnt, cv, cn, g_buf.data(), nullptr, off),
+      RunGroupAgg(ga_sum_d, nullptr, cnt, cv, cn, s_buf.data(), nullptr, off),
       cnt);
+  ASSERT_EQ(RunGroupAgg(ga_sum_d, gids.data(), cnt, cv, cn, g_buf.data(),
+                        nullptr, off),
+            cnt);
 
   EXPECT_EQ(s_buf.Count(0, 0), g_buf.Count(0, 0));
   EXPECT_EQ(bits(got_s.Round()), bits(ref.Round()));
@@ -11572,7 +11609,7 @@ TEST(JitTest, GroupAggPrefetchMatchesScalarAcrossEdgeLengths) {
        .meta_kind_byte = 3,
        .nullable = true},
   }};
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel.has_value());
 
   const auto pre_files = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
@@ -11609,7 +11646,7 @@ TEST(JitTest, GroupAggPrefetchMatchesScalarAcrossEdgeLengths) {
                                   nulls.data()};
 
   for (const size_t n : {0U, 1U, 7U, 8U, 9U, 15U, 16U, 63U, 64U, 65U, 1024U}) {
-    AggStateBuf state(kernel->Layout(), kGroups);
+    AggStateBuf state(kernel->AggLayout(), kGroups);
     std::vector<int64_t> ref_cnt(kGroups * specs.size(), 0);
     std::vector<int64_t> ref_sum(kGroups, 0);
     std::vector<int64_t> ref_max(kGroups, 0);
@@ -11628,7 +11665,8 @@ TEST(JitTest, GroupAggPrefetchMatchesScalarAcrossEdgeLengths) {
       ++ref_cnt[g * specs.size() + 3];
     }
     ASSERT_EQ(
-        kernel->Execute(gids.data(), n, col_vals, col_nulls, state.data()), n)
+        RunGroupAgg(kernel, gids.data(), n, col_vals, col_nulls, state.data()),
+        n)
         << "n=" << n;
     for (size_t g = 0; g < kGroups; ++g) {
       EXPECT_EQ(state.Count(g, 0), ref_cnt[g * specs.size() + 0]);
@@ -11656,18 +11694,19 @@ TEST(JitTest, GroupAggPrefetchMatchesScalarAcrossEdgeLengths) {
   weights[0] = 10;
   w_gids[10] = 1;
   weights[10] = 10;
-  AggStateBuf w_state(kernel->Layout(), kGroups);
-  ASSERT_EQ(kernel->Execute(w_gids.data(), w_gids.size(), col_vals, col_nulls,
-                            w_state.data(), nullptr, 0, weights.data(),
-                            JitGroupAggKernel::Encoding::kExpanded),
+  AggStateBuf w_state(kernel->AggLayout(), kGroups);
+  ASSERT_EQ(RunGroupAgg(kernel, w_gids.data(), w_gids.size(), col_vals,
+                        col_nulls, w_state.data(), nullptr, 0, weights.data(),
+                        JitInt64Kernels::GroupedAggEncoding::kExpanded),
             w_gids.size());
   EXPECT_EQ(w_state.Count(0, 0), 10);
   EXPECT_EQ(w_state.Count(1, 0), 10);
 
   // Single-group (gids == nullptr) skips prefetching cleanly.
-  AggStateBuf s_state(kernel->Layout(), 1);
-  ASSERT_EQ(kernel->Execute(nullptr, 64, col_vals, col_nulls, s_state.data()),
-            64U);
+  AggStateBuf s_state(kernel->AggLayout(), 1);
+  ASSERT_EQ(
+      RunGroupAgg(kernel, nullptr, 64, col_vals, col_nulls, s_state.data()),
+      64U);
   EXPECT_EQ(s_state.Count(0, 0), 64);
 }
 
@@ -11776,16 +11815,16 @@ TEST(JitTest, AggStateLayoutPackedSizesAndMinCountBounds) {
   // multi-group MIN(DOUBLE) paths.
   const JitGroupAggSpec min_d[] = {
       {.kind = Agg::kMinDouble, .meta_kind_byte = 3}};
-  auto kernel = JitGroupAggKernel::Compile(min_d);
+  auto kernel = JitInt64Kernels::CompileGroupedAggStage(min_d);
   ASSERT_TRUE(kernel);
   const double finite = -100.0;
   const int64_t* cv[] = {reinterpret_cast<const int64_t*>(&finite)};
   const uint32_t gid = 0;
   for (const uint32_t* gptr : {static_cast<const uint32_t*>(nullptr), &gid}) {
-    AggStateBuf state(kernel->Layout(), 1);
+    AggStateBuf state(kernel->AggLayout(), 1);
     state.SetNonEmpty(0, 0);
     state.SetNan(0, 0);
-    EXPECT_EQ(kernel->Execute(gptr, 1, cv, nullptr, state.data()), 0U);
+    EXPECT_EQ(RunGroupAgg(kernel, gptr, 1, cv, nullptr, state.data()), 0U);
     EXPECT_EQ(state.Tag(0, 0), 4U);
   }
 }
@@ -12587,23 +12626,23 @@ TEST(JitTest, DisableOptEnvIsolatesJitCaches) {
       {.kind = JitStageAggKind::kCountStar},
   };
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
-  ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
   const uint64_t before = jit_detail::TotalJitCompilesForTest();
 
   {
     const ScopedEnvVar disable_opt("TINYLAMB_JIT_DISABLE_OPT", "1");
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
-    EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
+    EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage(ga_specs).has_value());
     ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
-    ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
   }
   const uint64_t after_disabled = jit_detail::TotalJitCompilesForTest();
   // Both stage and group-agg caches recompile.
   EXPECT_EQ(after_disabled - before, 2U);
 
   EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
-  EXPECT_TRUE(JitGroupAggKernel::Lookup(ga_specs).has_value());
-  ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  EXPECT_TRUE(JitInt64Kernels::LookupGroupedAggStage(ga_specs).has_value());
+  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), after_disabled);
 }
 
@@ -13241,7 +13280,7 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   // 1. EmitExactAdd handles ±0.0 inline in exact.zero without calling runtime.
   const JitGroupAggSpec exact_spec[] = {
       {.kind = Agg::kSumDouble, .lazy_exact_f64 = false, .needs_count = true}};
-  auto ke = JitGroupAggKernel::Compile(exact_spec);
+  auto ke = JitInt64Kernels::CompileGroupedAggStage(exact_spec);
   ASSERT_TRUE(ke);
   const auto ga_pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   ASSERT_EQ(ga_pres.size(), 1U);
@@ -13255,12 +13294,12 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   EXPECT_TRUE(saw_exact_zero);
 
   ExactF64Sum sums[3];
-  AggStateBuf es(ke->Layout(), 3);
+  AggStateBuf es(ke->AggLayout(), 3);
   for (size_t g = 0; g < 3; ++g) es.SetExact(g, 0, &sums[g]);
   const uint32_t zgids[] = {0, 0, 1, 1, 2, 2};
   const double zvals[] = {-0.0, -0.0, -0.0, 0.0, 0.0, -0.0};
   const int64_t* zcv[] = {reinterpret_cast<const int64_t*>(zvals)};
-  ASSERT_EQ(ke->Execute(zgids, 6, zcv, nullptr, es.data()), 6U);
+  ASSERT_EQ(RunGroupAgg(ke, zgids, 6, zcv, nullptr, es.data()), 6U);
   EXPECT_TRUE(std::signbit(sums[0].Round()));
   EXPECT_FALSE(std::signbit(sums[1].Round()));
   EXPECT_FALSE(std::signbit(sums[2].Round()));
@@ -13272,7 +13311,7 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
                                         .nullable = true,
                                         .lazy_exact_f64 = true,
                                         .needs_count = true}};
-  auto kl = JitGroupAggKernel::Compile(lazy_spec);
+  auto kl = JitInt64Kernels::CompileGroupedAggStage(lazy_spec);
   ASSERT_TRUE(kl);
   const auto lpres = lazy_dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   ASSERT_EQ(lpres.size(), 1U);
@@ -13294,29 +13333,29 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
     lref.Add(lv[i]);
     ++lcnt;
   }
-  AggStateBuf ls_prom(kl->Layout(), 1);
+  AggStateBuf ls_prom(kl->AggLayout(), 1);
   ls_prom.SetExact(0, 0, &lgot);
   const int64_t* lcv[] = {reinterpret_cast<const int64_t*>(lv.data())};
   const uint64_t* lcn[] = {ln.data()};
-  ASSERT_EQ(kl->Execute(nullptr, kM, lcv, lcn, ls_prom.data()), kM);
+  ASSERT_EQ(RunGroupAgg(kl, nullptr, kM, lcv, lcn, ls_prom.data()), kM);
   EXPECT_EQ(ls_prom.Tag(0, 0), 5U);
   EXPECT_EQ(ls_prom.Count(0, 0), lcnt);
   EXPECT_EQ(std::bit_cast<uint64_t>(lgot.Round()),
             std::bit_cast<uint64_t>(lref.Round()));
 
-  AggStateBuf ls_inl(kl->Layout(), 1);
+  AggStateBuf ls_inl(kl->AggLayout(), 1);
   const double exact_inl[] = {1.0, 2.0, 4.0, 8.0};
   const int64_t* icv[] = {reinterpret_cast<const int64_t*>(exact_inl)};
   const uint64_t zero_null = 0;
   const uint64_t* icn[] = {&zero_null};
-  ASSERT_EQ(kl->Execute(nullptr, 4, icv, icn, ls_inl.data()), 4U);
+  ASSERT_EQ(RunGroupAgg(kl, nullptr, 4, icv, icn, ls_inl.data()), 4U);
   EXPECT_DOUBLE_EQ(ls_inl.F64(0, 0), 15.0);
   EXPECT_EQ(ls_inl.Count(0, 0), 4);
 
-  AggStateBuf ls_rej(kl->Layout(), 1);
+  AggStateBuf ls_rej(kl->AggLayout(), 1);
   const double inexact_inl[] = {0.1, 0.2};
   const int64_t* rcv[] = {reinterpret_cast<const int64_t*>(inexact_inl)};
-  EXPECT_EQ(kl->Execute(nullptr, 2, rcv, icn, ls_rej.data()), 1U);
+  EXPECT_EQ(RunGroupAgg(kl, nullptr, 2, rcv, icn, ls_rej.data()), 1U);
 
   // 3. unit_weight unswitching (loop.w) and state_bytes <= L2 vs > L2.
   IrDumpCapture w_dump;
@@ -13324,7 +13363,7 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
       {.kind = Agg::kSumInt64, .needs_count = true},
       {.kind = Agg::kCountStar},
   };
-  auto kw = JitGroupAggKernel::Compile(w_specs);
+  auto kw = JitInt64Kernels::CompileGroupedAggStage(w_specs);
   ASSERT_TRUE(kw);
   const auto wpres = w_dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   ASSERT_EQ(wpres.size(), 1U);
@@ -13340,9 +13379,10 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   const int64_t* wcv[] = {wvals.data(), nullptr};
   for (const size_t sb : {size_t{0}, TileSizingOptions::kDefaultL2PerCoreBytes,
                           TileSizingOptions::kDefaultL2PerCoreBytes * 2}) {
-    AggStateBuf ws(kw->Layout(), 4);
-    ASSERT_EQ(kw->Execute(wgids.data(), kW, wcv, nullptr, ws.data(), nullptr, 0,
-                          nullptr, JitGroupAggKernel::Encoding::kExpanded, sb),
+    AggStateBuf ws(kw->AggLayout(), 4);
+    ASSERT_EQ(RunGroupAgg(kw, wgids.data(), kW, wcv, nullptr, ws.data(),
+                          nullptr, 0, nullptr,
+                          JitInt64Kernels::GroupedAggEncoding::kExpanded, sb),
               kW);
     for (size_t g = 0; g < 4; ++g) {
       int64_t exp = 0;
@@ -13355,10 +13395,11 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   const int64_t rvals[] = {7, -3};
   const uint32_t rmult[] = {5, 4};
   const int64_t* rcv2[] = {rvals, nullptr};
-  AggStateBuf rs(kw->Layout(), 2);
-  ASSERT_EQ(kw->Execute(rgids, 2, rcv2, nullptr, rs.data(), nullptr, 0, rmult,
-                        JitGroupAggKernel::Encoding::kRepresentatives),
-            2U);
+  AggStateBuf rs(kw->AggLayout(), 2);
+  ASSERT_EQ(
+      RunGroupAgg(kw, rgids, 2, rcv2, nullptr, rs.data(), nullptr, 0, rmult,
+                  JitInt64Kernels::GroupedAggEncoding::kRepresentatives),
+      2U);
   EXPECT_EQ(rs.IntTotal(0, 0), 35);
   EXPECT_EQ(rs.IntTotal(1, 0), -12);
   EXPECT_EQ(rs.Count(0, 1), 5);
@@ -13383,7 +13424,7 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
   const JitGroupAggSpec ga3[] = {{.kind = JitStageAggKind::kCountStar},
                                  {.kind = JitStageAggKind::kCountStar},
                                  {.kind = JitStageAggKind::kCountStar}};
-  ASSERT_TRUE(JitGroupAggKernel::Compile(ga1).has_value());
+  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga1).has_value());
   (void)cache.Reclaim(SIZE_MAX);
 
   const auto s0 = jit_detail::GetJitSlabStatsForTest();
@@ -13428,9 +13469,9 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
 
   // 1. Exact page-level kColumnar billing, strict W^X, and hole coalescing.
   {
-    auto k1 = JitGroupAggKernel::Compile(ga1);
-    auto k2 = JitGroupAggKernel::Compile(ga2);
-    auto k3 = JitGroupAggKernel::Compile(ga3);
+    auto k1 = JitInt64Kernels::CompileGroupedAggStage(ga1);
+    auto k2 = JitInt64Kernels::CompileGroupedAggStage(ga2);
+    auto k3 = JitInt64Kernels::CompileGroupedAggStage(ga3);
     ASSERT_TRUE(k1 && k2 && k3);
     const auto s3 = jit_detail::GetJitSlabStatsForTest();
     EXPECT_GT(s3.committed_bytes, 0U);
@@ -13711,23 +13752,24 @@ TEST(JitTest, SimdMulOverflowOutlinedTailSpecialDivAndNonInterleavedSingleAgg) {
     }
   }
 
-  // 3. EmitGroupAgg single-group path with non_cs_count == 3 (enable_single &&
-  // !interleave: exercises ti.s1 == -1 and ti.h1 == -1, incl. K5a overflow).
+  // 3. EmitGroupedAggStage single-group path with non_cs_count == 3
+  // (enable_single && !interleave: exercises ti.s1 == -1 and ti.h1 == -1, incl.
+  // K5a overflow).
   const std::vector<JitGroupAggSpec> s3 = {
       {.kind = Agg::kSumInt64, .meta_kind_byte = 1, .nullable = true},
       {.kind = Agg::kMinInt64, .meta_kind_byte = 1, .nullable = true},
       {.kind = Agg::kMaxInt64, .meta_kind_byte = 1, .nullable = true},
   };
-  auto k3 = JitGroupAggKernel::Compile(s3);
+  auto k3 = JitInt64Kernels::CompileGroupedAggStage(s3);
   ASSERT_TRUE(k3);
   const std::array<int64_t, 5> gv{INT64_MAX, 10, -5, 1, -20};
   const uint64_t gn = 0b00100ULL;
   const std::array<uint32_t, 5> gg{0, 0, 0, 0, 0};
   const int64_t* gcv[3] = {gv.data(), gv.data(), gv.data()};
   const uint64_t* gcn[3] = {&gn, &gn, &gn};
-  AggStateBuf ref(k3->Layout(), 1), got(k3->Layout(), 1);
-  ASSERT_EQ(k3->Execute(gg.data(), 5, gcv, gcn, ref.data()), 5U);
-  ASSERT_EQ(k3->Execute(nullptr, 5, gcv, gcn, got.data()), 5U);
+  AggStateBuf ref(k3->AggLayout(), 1), got(k3->AggLayout(), 1);
+  ASSERT_EQ(RunGroupAgg(k3, gg.data(), 5, gcv, gcn, ref.data()), 5U);
+  ASSERT_EQ(RunGroupAgg(k3, nullptr, 5, gcv, gcn, got.data()), 5U);
   EXPECT_EQ(got.words, ref.words);
 }
 
@@ -13750,10 +13792,10 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
   const std::vector<JitGroupAggSpec> too_many(
       33, JitGroupAggSpec{.kind = JitStageAggKind::kCountStar});
 
-  EXPECT_FALSE(JitGroupAggKernel::Lookup({}).has_value());
-  EXPECT_FALSE(JitGroupAggKernel::Lookup(too_many).has_value());
+  EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage({}).has_value());
+  EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage(too_many).has_value());
   if (!JitInt64Kernels::Available()) {
-    EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
+    EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage(ga_specs).has_value());
     return;
   }
 
@@ -13761,11 +13803,11 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
   const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
 
   EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
-  EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
+  EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage(ga_specs).has_value());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c0);
 
   auto s_cold = JitInt64Kernels::CompileStage(stage);
-  auto g_cold = JitGroupAggKernel::Compile(ga_specs);
+  auto g_cold = JitInt64Kernels::CompileGroupedAggStage(ga_specs);
   ASSERT_TRUE(WarmStage(s_cold));
   ASSERT_TRUE(g_cold.has_value());
   EXPECT_FALSE(s_cold->WasCacheHit());
@@ -13775,8 +13817,8 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
 
   auto s_look = JitInt64Kernels::LookupStage(stage);
   auto s_warm = JitInt64Kernels::CompileStage(stage);
-  auto g_look = JitGroupAggKernel::Lookup(ga_specs);
-  auto g_warm = JitGroupAggKernel::Compile(ga_specs);
+  auto g_look = JitInt64Kernels::LookupGroupedAggStage(ga_specs);
+  auto g_warm = JitInt64Kernels::CompileGroupedAggStage(ga_specs);
   ASSERT_TRUE(s_look && s_warm && g_look && g_warm);
   EXPECT_TRUE(s_look->WasCacheHit());
   EXPECT_TRUE(s_warm->WasCacheHit());
@@ -13784,14 +13826,15 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
   EXPECT_TRUE(g_warm->WasCacheHit());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c1);
 
-  // Move/copy preserves per-handle WasCacheHit without mutating the cold one.
+  // Move preserves per-handle WasCacheHit without mutating the cold one.
+  const double g_cold_ms = g_cold->CompileMilliseconds();
   JitInt64Kernels s_moved = std::move(*s_look);
-  JitGroupAggKernel g_copy = *g_cold;
+  JitInt64Kernels g_moved = std::move(*g_cold);
   EXPECT_TRUE(s_moved.WasCacheHit());
-  EXPECT_FALSE(g_copy.WasCacheHit());
+  EXPECT_FALSE(g_moved.WasCacheHit());
   EXPECT_FALSE(s_cold->WasCacheHit());
   EXPECT_EQ(s_warm->CompileMilliseconds(), s_cold->CompileMilliseconds());
-  EXPECT_EQ(g_warm->CompileMilliseconds(), g_cold->CompileMilliseconds());
+  EXPECT_EQ(g_warm->CompileMilliseconds(), g_cold_ms);
 
   // Tier isolation: Lookup does not hit a different tier or trigger compile.
   const Tier alt =
@@ -13800,7 +13843,7 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
           : Tier::kTierD;
   {
     const ScopedTier scoped(alt);
-    EXPECT_FALSE(JitGroupAggKernel::Lookup(ga_specs).has_value());
+    EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage(ga_specs).has_value());
   }
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c1);
 }
@@ -15050,7 +15093,7 @@ TEST(JitTest, Q14bPreferVectorWidthCacheIsolation) {
       jit_detail::JitCompileTier::kTierD;
 
   auto s_def = JitInt64Kernels::CompileStage(stage);
-  auto g_def = JitGroupAggKernel::Compile(ga);
+  auto g_def = JitInt64Kernels::CompileGroupedAggStage(ga);
   ASSERT_TRUE(s_def && g_def && !s_def->WasCacheHit() && !g_def->WasCacheHit());
 
   constexpr size_t kN = 130;
@@ -15065,8 +15108,8 @@ TEST(JitTest, Q14bPreferVectorWidthCacheIsolation) {
               std::string_view(w) == "256" ? 256U : 512U);
     auto s1 = JitInt64Kernels::CompileStage(stage);
     auto s2 = JitInt64Kernels::CompileStage(stage);
-    auto g1 = JitGroupAggKernel::Compile(ga);
-    auto g2 = JitGroupAggKernel::Compile(ga);
+    auto g1 = JitInt64Kernels::CompileGroupedAggStage(ga);
+    auto g2 = JitInt64Kernels::CompileGroupedAggStage(ga);
     ASSERT_TRUE(s1 && s2 && g1 && g2);
     EXPECT_FALSE(s1->WasCacheHit()) << w;
     EXPECT_TRUE(s2->WasCacheHit()) << w;
@@ -15108,13 +15151,13 @@ TEST(JitTest, TwoPhaseGroupAggRejectionIsAtomic) {
        .nullable = true,
        .lazy_exact_f64 = true},
   };
-  const auto kernel = JitGroupAggKernel::Compile(specs);
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel);
 
   // Case 1: COUNT(*) overflow on row 1 leaves group 0's row-1 updates untouched
   // (row 0 succeeds on group 1).
   {
-    AggStateBuf st(kernel->Layout(), 2);
+    AggStateBuf st(kernel->AggLayout(), 2);
     st.SetCount(0, 0, std::numeric_limits<int64_t>::max());
     const uint32_t gids[] = {1, 0, 1};
     const int64_t sums[] = {10, 20, 30};
@@ -15124,7 +15167,7 @@ TEST(JitTest, TwoPhaseGroupAggRejectionIsAtomic) {
     const uint64_t zero_bm = 0;
     const uint64_t* nulls[] = {nullptr, &zero_bm, &zero_bm, &zero_bm};
 
-    EXPECT_EQ(kernel->Execute(gids, 3, vals, nulls, st.data()), 1U);
+    EXPECT_EQ(RunGroupAgg(kernel, gids, 3, vals, nulls, st.data()), 1U);
 
     EXPECT_EQ(st.Count(1, 0), 1);
     EXPECT_EQ(st.Value(1, 1), 10);
@@ -15136,7 +15179,7 @@ TEST(JitTest, TwoPhaseGroupAggRejectionIsAtomic) {
 
   // Case 2: NaN MIN(double) on row 1 rejects atomically with no partial update.
   {
-    AggStateBuf st(kernel->Layout(), 2);
+    AggStateBuf st(kernel->AggLayout(), 2);
     const uint32_t gids[] = {0, 0};
     const int64_t sums[] = {7, 99};
     const int64_t mins[] = {bits(4.0), bits(nan)};
@@ -15145,7 +15188,7 @@ TEST(JitTest, TwoPhaseGroupAggRejectionIsAtomic) {
     const uint64_t zero_bm = 0;
     const uint64_t* nulls[] = {nullptr, &zero_bm, &zero_bm, &zero_bm};
 
-    EXPECT_EQ(kernel->Execute(gids, 2, vals, nulls, st.data()), 1U);
+    EXPECT_EQ(RunGroupAgg(kernel, gids, 2, vals, nulls, st.data()), 1U);
 
     EXPECT_EQ(st.Count(0, 0), 1);
     EXPECT_EQ(st.Value(0, 1), 7);
@@ -15155,7 +15198,7 @@ TEST(JitTest, TwoPhaseGroupAggRejectionIsAtomic) {
 
   // Case 3: inexact lazy SUM(double) on row 1 (0.1 + 0.2) rejects atomically.
   {
-    AggStateBuf st(kernel->Layout(), 2);
+    AggStateBuf st(kernel->AggLayout(), 2);
     const uint32_t gids[] = {0, 0};
     const int64_t sums[] = {3, 50};
     const int64_t mins[] = {bits(9.0), bits(1.0)};
@@ -15164,7 +15207,7 @@ TEST(JitTest, TwoPhaseGroupAggRejectionIsAtomic) {
     const uint64_t zero_bm = 0;
     const uint64_t* nulls[] = {nullptr, &zero_bm, &zero_bm, &zero_bm};
 
-    EXPECT_EQ(kernel->Execute(gids, 2, vals, nulls, st.data()), 1U);
+    EXPECT_EQ(RunGroupAgg(kernel, gids, 2, vals, nulls, st.data()), 1U);
 
     EXPECT_EQ(st.Count(0, 0), 1);
     EXPECT_EQ(st.Value(0, 1), 3);

@@ -264,7 +264,7 @@ class JitInt64Kernels {
 
   // Compiles / looks up a unified grouped (`ng > 0`) `StageProgram` kernel
   // (`kHtUpsertHit` + `kAggUpdate`, `1 <= specs.size() <= 32`) over packed
-  // `AggStateLayout` records (replaces standalone `JitGroupAggKernel`).
+  // `AggStateLayout` records.
   [[nodiscard]] static std::optional<JitInt64Kernels> CompileGroupedAggStage(
       std::span<const JitGroupAggSpec> specs);
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupGroupedAggStage(
@@ -290,70 +290,6 @@ class JitInt64Kernels {
 
  private:
   explicit JitInt64Kernels(std::shared_ptr<Impl> impl, bool cache_hit = false);
-  std::shared_ptr<Impl> impl_;
-  bool cache_hit_{false};
-};
-
-// Whole-Stage LLVM ORC JIT kernel that fuses all `specs.size()` grouped
-// aggregate updates into a single pass over `gids[0..count)` over packed
-// `AggStateLayout` per-group records in `state_buf` (8-byte aligned, stride
-// `Layout().record_bytes`).
-class JitGroupAggKernel {
- public:
-  struct Impl;
-  JitGroupAggKernel(const JitGroupAggKernel&) = default;
-  JitGroupAggKernel& operator=(const JitGroupAggKernel&) = default;
-  JitGroupAggKernel(JitGroupAggKernel&&) noexcept;
-  JitGroupAggKernel& operator=(JitGroupAggKernel&&) noexcept;
-  ~JitGroupAggKernel();
-
-  [[nodiscard]] static std::optional<JitGroupAggKernel> Compile(
-      std::span<const JitGroupAggSpec> specs);
-  // Non-compiling, non-blocking cache-hit lookup (R4b). Refreshes LRU on hit;
-  // never starts or waits on LLVM compilation.
-  [[nodiscard]] static std::optional<JitGroupAggKernel> Lookup(
-      std::span<const JitGroupAggSpec> specs);
-
-  // Processes rows `[0, count)`. When `gids == nullptr`, all rows belong to
-  // group 0 (single-group / ng == 0): `gids` is never dereferenced, and when
-  // `multiplicities == nullptr` accumulators are promoted to SSA registers
-  // with tile-level K5a INT64 accumulation and K = 2 interleaving (L9/L6).
-  // Returns the number of rows cleanly applied;
-  // `< count` means row `ret` requires scalar fallback (e.g. count overflow
-  // or exact floating-point promotion) and was NOT applied. Integer SUM
-  // accumulates in Int128 and only checks the INT64 range at finalization.
-  // SIZE_MAX indicates allocation failure during commit. Abort the query.
-  // multiplicities gives a positive run length at each run head relative
-  // to gids (null means all ones). No run may straddle count. A rejected
-  // run leaves every field untouched. With kRepresentatives, one input
-  // position carries the entire weight. Return offsets always index input
-  // positions, independently of how many logical rows they represent.
-  enum class Encoding : uint8_t { kExpanded, kRepresentatives };
-  // `state_bytes` (when > 0) gives the live `state_buf` footprint; software
-  // prefetching is emitted only when `state_bytes` exceeds the default L2
-  // per-core budget (256 KiB).
-  [[nodiscard]] size_t Execute(const uint32_t* gids, size_t count,
-                               const int64_t* const* col_vals,
-                               const uint64_t* const* col_nulls,
-                               uint8_t* state_buf,
-                               const uint32_t* mapping = nullptr,
-                               size_t offset = 0,
-                               const uint32_t* multiplicities = nullptr,
-                               Encoding encoding = Encoding::kExpanded,
-                               size_t state_bytes = 0) const noexcept;
-
-  [[nodiscard]] const AggStateLayout& Layout() const noexcept;
-  [[nodiscard]] size_t RecordBytes() const noexcept;
-  [[nodiscard]] size_t AggCount() const noexcept;
-  [[nodiscard]] double CompileMilliseconds() const noexcept;
-  // True when this handle was satisfied from the JIT cache (including via
-  // `Lookup` or waiting on another thread's in-flight singleflight compile);
-  // false only for the caller that actually compiled the underlying module.
-  [[nodiscard]] bool WasCacheHit() const noexcept { return cache_hit_; }
-
- private:
-  explicit JitGroupAggKernel(std::shared_ptr<Impl> impl,
-                             bool cache_hit = false);
   std::shared_ptr<Impl> impl_;
   bool cache_hit_{false};
 };

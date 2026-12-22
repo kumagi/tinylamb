@@ -34,8 +34,8 @@ enum class JitStageAggKind : uint8_t {
   kMaxDouble = 7,
 };
 
-// Compile-time specification of one aggregate in a fused `JitGroupAggKernel`
-// and its packed `AggStateLayout`.
+// Compile-time specification of one aggregate in a unified grouped-agg stage
+// (`JitInt64Kernels::CompileGroupedAggStage`) and its packed `AggStateLayout`.
 struct JitGroupAggSpec {
   JitStageAggKind kind{JitStageAggKind::kCountStar};
   // Static runtime kind byte matching CompactState::kKind* (1=Int64, 2=Date,
@@ -102,7 +102,8 @@ struct K5bWindowHint {
   uint8_t limbs{0};
 };
 
-// Packed per-group aggregate record layout shared by `JitGroupAggKernel` and
+// Packed per-group aggregate record layout shared by
+// `JitInt64Kernels::{Compile,Run}GroupedAggStage` and
 // `OocGroupAggSink::CompactState` (replaces the fixed 24B `JitGroupAggSlot`
 // plus separate 1B/slot `metas` array):
 //   * Header (8B aligned): optional `non_empty`, `exact_promoted`, `saw_nan`

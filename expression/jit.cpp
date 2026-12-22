@@ -2868,6 +2868,23 @@ bool CheckGroupAggDenseDisjoint(
                  !check_in(sp))) {
     return FailOverlap();
   }
+  // Prologue loads col_vals[a]/col_nulls[a] pointers when `!defer_col_loads`
+  // even on all-miss batches, so check pointer-array spans before `saw_hit`.
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr &&
+        args.col_vals != nullptr &&
+        (!MakeByteSpan(args.col_vals, a, 1, sizeof(const int64_t*), &sp) ||
+         !check_in(sp))) {
+      return FailOverlap();
+    }
+    if (spec.nullable && spec.kind != Agg::kCountStar &&
+        args.col_nulls != nullptr &&
+        (!MakeByteSpan(args.col_nulls, a, 1, sizeof(const uint64_t*), &sp) ||
+         !check_in(sp))) {
+      return FailOverlap();
+    }
+  }
   if (!saw_hit) return true;
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
@@ -2876,9 +2893,7 @@ bool CheckGroupAggDenseDisjoint(
     const uint64_t r_span = (r_max - r_min) + 1;
     if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr &&
         args.col_vals != nullptr) {
-      if (!MakeByteSpan(args.col_vals, a, 1, sizeof(const int64_t*), &sp) ||
-          !check_in(sp) ||
-          !MakeByteSpan(args.col_vals[a], r_min, r_span, sizeof(int64_t),
+      if (!MakeByteSpan(args.col_vals[a], r_min, r_span, sizeof(int64_t),
                         &sp) ||
           !check_in(sp)) {
         return FailOverlap();
@@ -2888,9 +2903,7 @@ bool CheckGroupAggDenseDisjoint(
         args.col_nulls != nullptr) {
       const uint64_t w_min = r_min >> 6;
       const uint64_t w_span = (r_max >> 6) - w_min + 1;
-      if (!MakeByteSpan(args.col_nulls, a, 1, sizeof(const uint64_t*), &sp) ||
-          !check_in(sp) ||
-          !MakeByteSpan(args.col_nulls[a], w_min, w_span, sizeof(uint64_t),
+      if (!MakeByteSpan(args.col_nulls[a], w_min, w_span, sizeof(uint64_t),
                         &sp) ||
           !check_in(sp)) {
         return FailOverlap();
@@ -14002,11 +14015,6 @@ size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
 }
 }  // namespace
 
-// Transitional thin wrapper forwarding to JitInt64Kernels (deleted in 2-J B3).
-struct JitGroupAggKernel::Impl {
-  explicit Impl(JitInt64Kernels kernel) : k(std::move(kernel)) {}
-  JitInt64Kernels k;
-};
 #ifdef TINYLAMB_HAS_LLVM
 namespace {
 using GroupAggCache = jit_detail::SingleflightJitCache<string, KernelImplPtr>;
@@ -15953,70 +15961,6 @@ size_t JitInt64Kernels::RunGroupedAggStage(
 const AggStateLayout& JitInt64Kernels::AggLayout() const noexcept {
   static const AggStateLayout kEmpty{};
   return impl_ ? impl_->group_agg_layout : kEmpty;
-}
-
-JitGroupAggKernel::JitGroupAggKernel(shared_ptr<Impl> impl, bool cache_hit)
-    : impl_(std::move(impl)), cache_hit_(cache_hit) {}
-JitGroupAggKernel::JitGroupAggKernel(JitGroupAggKernel&&) noexcept = default;
-JitGroupAggKernel& JitGroupAggKernel::operator=(JitGroupAggKernel&&) noexcept =
-    default;
-JitGroupAggKernel::~JitGroupAggKernel() = default;
-
-optional<JitGroupAggKernel> JitGroupAggKernel::Lookup(
-    span<const JitGroupAggSpec> specs) {
-  auto k = JitInt64Kernels::LookupGroupedAggStage(specs);
-  if (!k) return std::nullopt;
-  const bool hit = k->WasCacheHit();
-  return JitGroupAggKernel(std::make_shared<Impl>(std::move(*k)), hit);
-}
-
-optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
-    span<const JitGroupAggSpec> specs) {
-  auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
-  if (!k) return std::nullopt;
-  const bool hit = k->WasCacheHit();
-  return JitGroupAggKernel(std::make_shared<Impl>(std::move(*k)), hit);
-}
-
-size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
-                                  const int64_t* const* col_vals,
-                                  const uint64_t* const* col_nulls,
-                                  uint8_t* state_buf, const uint32_t* mapping,
-                                  size_t offset, const uint32_t* multiplicities,
-                                  Encoding encoding,
-                                  size_t state_bytes) const noexcept {
-  if (!impl_) return 0;
-  return impl_->k.RunGroupedAggStage({
-      .gids = gids,
-      .col_vals = col_vals,
-      .col_nulls = col_nulls,
-      .state_buf = state_buf,
-      .mapping = mapping,
-      .offset = offset,
-      .multiplicities = multiplicities,
-      .encoding = encoding == Encoding::kExpanded
-                      ? JitInt64Kernels::GroupedAggEncoding::kExpanded
-                      : JitInt64Kernels::GroupedAggEncoding::kRepresentatives,
-      .state_bytes = state_bytes,
-      .count = count,
-  });
-}
-
-const AggStateLayout& JitGroupAggKernel::Layout() const noexcept {
-  static const AggStateLayout kEmpty{};
-  return impl_ ? impl_->k.AggLayout() : kEmpty;
-}
-
-size_t JitGroupAggKernel::RecordBytes() const noexcept {
-  return impl_ ? impl_->k.AggLayout().record_bytes : 0;
-}
-
-size_t JitGroupAggKernel::AggCount() const noexcept {
-  return impl_ ? impl_->k.AggLayout().fields.size() : 0;
-}
-
-double JitGroupAggKernel::CompileMilliseconds() const noexcept {
-  return impl_ ? impl_->k.CompileMilliseconds() : 0.0;
 }
 
 size_t JitDefaultThresholdRows() noexcept {

@@ -590,7 +590,7 @@ PAX の INT64 と DATE は `FindPaxPackedView` で現在行を含む区間の基
 
 単独の射影でも、全出力が直接参照か SSA に束縛でき、計算列が二つ以上あれば、ワーカー間で一つの LLVM カーネルを共有する。出力は全列が成功してから公開し、最終参照の入力列もそれまで移動しない。作業領域の予約失敗や演算エラー時は通常評価を出力列順に行い、先に報告すべきエラーを確定する。
 
-旧 `JitStageProgram` は本番の呼び出し元がなく、廃止した。選択単独、単一射影、複数射影の LLVM 生成器と ABI は共通である。融合時は全計算列を同じループで生成し、直接参照列は通過した物理行の順で読み出す。複数出力の作業領域が grant に収まらない場合、または一つでも式が失敗した場合は、入力を維持し、一時出力を破棄して通常評価に戻す。後続の集約では [OocGroupAggSink](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) がグループと引数列を準備し、対応する状態更新だけを `JitGroupAggKernel` に渡す。フィルタからスカラー集約までを一括生成する経路はない。
+旧 `JitStageProgram` は本番の呼び出し元がなく、廃止した。選択単独、単一射影、複数射影の LLVM 生成器と ABI は共通である。融合時は全計算列を同じループで生成し、直接参照列は通過した物理行の順で読み出す。複数出力の作業領域が grant に収まらない場合、または一つでも式が失敗した場合は、入力を維持し、一時出力を破棄して通常評価に戻す。後続の集約では [OocGroupAggSink](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) が単一群（`ng == 0`）を `JitInt64Kernels::CompileReduceStage` / `RunReduceStage` でフィルタ＋式＋複数集約まで一括実行し、複数群（`ng > 0`）は `JitInt64Kernels::CompileGroupedAggStage` / `RunGroupedAggStage`（1 パス `K2` `DenseArray` 探索＋`L11` `miss_rows` を含む；旧単独 `JitGroupAggKernel` は Phase 2 Slice B で廃止）へ渡す。
 
 EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立に集計する。
 

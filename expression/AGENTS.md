@@ -61,13 +61,13 @@ after clearing null-supplying columns via `Column::Projected`.
   `ProbeInlineInt64Batch` (`de2b050f`), which also works under LLVM-OFF;
   `JitProbe(kBytes)` and `CompileCallTile`/`RunCallTile` were deleted in
   Phase 0). `CompileFusedSumDouble` is **deleted** (replaced by unified
-  `CompileReduceStage` / `RunReduceStage` in Phase 2-J Slice A). The
-  remaining transitional standalone LLVM entry point is **scheduled for
-  retirement, not expansion**: standalone `JitGroupAggKernel` / `EmitGroupAgg`
-  (absorbed into `StageProgram` + `EmitRegion<W>` in Phase 2, alongside Wave
-  F's `K8`/`K11` side paths). Legacy `JitBranchlessProgram` / `BranchlessCache` /
-  `TINYLAMB_DISABLE_FAST_COMPOSE` are already retired, and `JitBatchKernel` in
-  `jit_batch.hpp` is a thin C++ control loop with no LLVM codegen.
+  `CompileReduceStage` / `RunReduceStage` in Phase 2-J Slice A) and standalone
+  `JitGroupAggKernel` / `EmitGroupAgg` is **deleted** (absorbed into unified
+  `JitInt64Kernels::{Compile,Lookup,Run}GroupedAggStage` on `StageProgram`
+  `kHtUpsertHit` + `kAggUpdate` in Phase 2-J Slice B). Legacy
+  `JitBranchlessProgram` / `BranchlessCache` / `TINYLAMB_DISABLE_FAST_COMPOSE`
+  are already retired, and `JitBatchKernel` in `jit_batch.hpp` is a thin C++
+  control loop with no LLVM codegen.
   - **Tiered `M5` pipeline & compiler pool**: `TINYLAMB_JIT_TIER=a|b|d`
     overrides (`tier` is part of all JIT cache keys; pre/post `verifyModule`
     stays enabled unless Q13b's post-`L18` threshold of `>20%` and `>0.3 ms` on
@@ -78,8 +78,7 @@ after clearing null-supplying columns via `Column::Projected`.
     `LLVMContext`s (each retired after 64 compiles, M12; uncharged). **Tier A**
     (lean `PassBuilder` pipeline without `always-inline`, `LoopVectorize`, or
     `SLPVectorize`) is used
-    only for explicit-SIMD (`want_simd`) stages (and transitional single-row /
-    `JitGroupAggKernel` kernels); **Tier B** (target-aware `O2`,
+    only for explicit-SIMD (`want_simd`) and grouped-aggregate stages; **Tier B** (target-aware `O2`,
     `CodeGenOptLevel::Default`) handles scalar/auto-vectorized stages;
     **Tier D** (diagnostic) strips optional attrs/metadata/poison flags,
     disables loop vectorization, runs `mem2reg` + `CodeGenOptLevel::None`, and

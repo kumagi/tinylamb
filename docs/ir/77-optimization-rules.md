@@ -223,9 +223,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `E13` | 新規 | `MultiExtractFuse` | P2 | 部分（P3完遂） | 同一 `DATE` からの複数 `EXTRACT` を 1 回の `civil_from_days` に統合し、同一 `JSON` からの複数抽出を単一パースに統合する。 | `DATE` の範囲検査は 1 回行う。`JSON` は各パスのエラー・NULL と `active_mask` を保存する。 |
 | `K1a` | 分割 | `FunctionalDepKeyDrop` | P3 | 部分（P2完遂） | 証明済み関数従属性（PK→他列、`x → f(x)`、定数等値）で `GROUP BY`/`ORDER BY`/`DISTINCT` の冗長キーを比較・ハッシュ対象から除外し、`ANY_VALUE` として保持する。 | 照合、`±0.0`、`NaN`、NULL の一意性（`UNIQUE` の複数 NULL）を確認する。 |
 | `K1b` | 分割 | `KeyBitPackAndOrderNorm` | P3 | 部分（P2完遂） | 等値キーを `u64`/`u128` へビットパックし、順序キーを `ASC/DESC`・`NULLS FIRST/LAST`・符号・IEEE-754 全順序・接頭辞込みの `memcmp` 可能な正規化列へ詰める。 | NULL・`NaN`・`±0.0`・照合を正規化する。切り詰めた文字列接頭辞には完全比較を残し、元値復元が必要な列を失わない。 |
-| `K2` | 維持 | `LookupStructSpecialize` | P3 | 部分（P2完遂） | `Single(ng=0)` / `Bitset` / `DenseArray` / `DirectArrayJoin` / `UniqueRef` / `SaltedOpenAddr` / `TwoStageRadix` から探索・集約構造を選ぶ。 | 値域・一意性は `Proven` または公開時 `Guard`。全配置を `QueryMemoryGrant` に計上し、容量超過時は未処理分を失わず拡張・退避する。 |
+| `K2` | 維持 | `LookupStructSpecialize` | P3 | 部分（P2接続済） | `Single(ng=0)` / `Bitset` / `DenseArray` / `DirectArrayJoin` / `UniqueRef` / `SaltedOpenAddr` / `TwoStageRadix` から探索・集約構造を選ぶ。 | 値域・一意性は `Proven` または公開時 `Guard`。全配置を `QueryMemoryGrant` に計上し、容量超過時は未処理分を失わず拡張・退避する。 |
 | `K3` | 維持 | `AggStateAlgebra` | P3 | 部分（INT64・P2完遂） | G6 と `E6` 後の SSA ID（計算式含む）から Reduce 内で `SUM`/`AVG`/`COUNT`・モーメントの `StateBindings` を共有し、`COUNT(non_null)` を `COUNT(*)` へ簡約する。 | 引数、`FILTER`、`DISTINCT`、順序、NULL、精度、重みを一致させる。`SUM` の `INT64` 範囲検査と `AVG` の 1 回丸めは最終化で独立に行う。 |
-| `K4` | 維持 | `StateLayoutAndSentinel` | P3 | 部分（P2完遂） | 一律 24 B `JitGroupAggSlot` を廃止し、集約種別ごとの可変狭幅パック配置（`AggStateLayout`、`ef62c5bc` で完了）・単位元初期化・静的型での `tags` 毎行書込除去を行う。 | 空群判定、浮動小数の初値、`±0.0`、`NaN`、更新・結合・退避・復元のレイアウト互換（既存の `tag 5` と `pending` の意味を含む）を保存する。 |
+| `K4` | 維持 | `StateLayoutAndSentinel` | P3 | 部分（P2接続済） | 一律 24 B `JitGroupAggSlot` を廃止し、集約種別ごとの可変狭幅パック配置（`AggStateLayout`、`ef62c5bc` で導入＋Phase 2 Slice B で 64 bit 以下のヘッダを 1 語 8 B へ統合）・単位元初期化・静的型での `tags` 毎行書込除去を行う。 | 空群判定、浮動小数の初値、`±0.0`、`NaN`、更新・結合・退避・復元のレイアウト互換（既存の `tag 5` と `pending` の意味を含む）を保存する。 |
 | `K5a` | 分割 | `HierarchicalIntAccum` | P3 | 部分（P2完遂） | `SUM(INT64)` のタイル内部分和を G2 値域または `sadd` ガード付き `i64`/`i32` で累積し、タイル末に `Int128` 状態へ 1 回加算する。 | 重み積と全接頭和の非溢れを証明するか、溢れ検出時に未公開タイルを `Int128` で再実行する。末尾だけの拡幅は不可。 |
 | `K5b` | 分割 | `ExactF64RegWindow` | P3 | 部分（P0接続・P2完遂） | `SUM`/`AVG(DOUBLE)` で固定指数窓 `[w0, w0+1]`（64-bit 指数幅）の 3-limb `<W x i64>` レジスタ累積器を置き、窓内正規数と `±0.0` を分岐なし累積してタイル末に `ExactF64Sum` へ 1 回反映する。窓外レーンのみ `TryAddBits` へ送る。 | タイル長 `≤ 1,024`（`1024 × 2^52 = 2^62 < INT64_MAX` で溢れ不能）。`kSeen` と `kNonNegativeZero` を別ビットで保持し、`-0.0`・`NaN`・`±Inf`・非正規数をビット厳密に保存する。`fast`/`reassoc`/`contract` 禁止。 |
 | `K6` | 維持 | `WindowKernelSelect` | P3 | 部分（P4完遂） | 累積・逆更新スライディング・Two-Stack（DABA）・Segment Tree・SIMD 境界マスク・再集約、および単一巨大区画の並列レンジ評価を選ぶ。 | `ROWS`/`RANGE`/`GROUPS`、同順位、`EXCLUDE` を保存する。特殊値の有無だけを記録する `ExactF64Sum` は個数管理なしに逆更新しない。 |
@@ -241,9 +241,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `E18` | 新規 | `StringSliceSimdLower` | P2 | 未着手（P3） | 来歴分離 `slice16` 上で、`len ≤ 12` は 2×`u64` SIMD、`len > 12` は先頭 8 B SIMD＋疎 `bcmp`、`ascii_only` 下の `und:ci` を SIMD 化する。 | `slice_zero_padded` 保証が前提。非 ASCII 検出時は `Deopt` で厳密 UTF-8/照合経路へ戻す。`ptrtoint` 禁止。 |
 | `E19` | 新規 | `WideIntSimdLower` | P3 | 部分（P0一部・P1完遂） | `smul.with.overflow.vWi64`（`i32×i32→i64` または上位 33 bit OR ガード）と、`sdiv`/`srem` の `Pow2` / `kDivMagicI32` / `vpmuludq` 64-bit `mulhi` へ降格する（Phase 0 `2784c91c`/`1bf50049` で `<W x i64>` 符号付き `mulhi64`［`EmitSignedMulHi64Vec`］と検査付きベクトル乗算の溢れ降格を先行導入。`kDivMagicI32`・上位 33 bit ガード等は Phase 1 で完遂）。 | ゼロ除算・`INT64_MIN / -1`・無効レーン上の溢れ・負数丸めを保存し、AVX2/NEON で同値を保つ。 |
 | `E20` | 新規 | `FpDomainStayAndCheckCoalesce` | P3 | 未着手（P1） | `double`/`<W x double>` を `i64` 往復せず保持し、`fdiv` 前の不要 `select` を除去、連続 `fadd`/`fsub`/`fmul` の非有限検査を根の `is_nonfinite`（`vfpclasspd` 等）へ集約して失敗時のみ再生する。 | **`fdiv` 境界では必須検査**（`0/0`・`x/0`・`inf/inf` 隠蔽防止）。`fast`/`reassoc`/`contract`/`nsz` 厳禁。 |
-| `K12` | 新規 | `ColocatedBucketLayout` | P3 | 未着手（P2） | 16/32/64 B AoS スロット（`FlatAoS16` / 16-bit salt / SwissTable）で `head + key (+ 小 state)` を共配置し、探索を 1 キャッシュミス化する。 | 整列・`QueryMemoryGrant` 課金・可変長キーの溢れ/退避・`K1b` 同値性を保存する。 |
-| `K13` | 新規 | `MultiAggAndTieredExactF64` | P3 | 未着手（P2） | 任意 `N` 混在 SIMD 集約（`ctpop` `COUNT`）、`±0.0` インライン、適応 `w0`（2/3-limb）、窓外レーンのみ `miss_buf`、低 NDV インライン 3-limb、高 NDV `TwoSum`+`miss_buf` を構成する。 | `ExactF64Sum` ビット厳密（`±0.0`・`NaN`・`±Inf`・非正規数・相殺）と `Int128` 整数和を維持する。fast-math 厳禁。 |
-| `K14` | 新規 | `UnifiedSimdHashSpec` | P3 | 未着手（P2） | 単一 `HashSpec`（互いに素な bucket/radix/salt ビット）、SIMD `<W x i64>`、`wyhash`/`rapidhash`（1 B `Fnv1a64` 廃止）、SIMD Split-Block Bloom、OOC ハッシュ保持へ統一する。 | AVX2/AVX-512/NEON/スカラーで**同一ハッシュ値**を返す。`±0.0`・`NaN`・NULL・照合正規化を統一する。 |
+| `K12` | 新規 | `ColocatedBucketLayout` | P3 | 部分（P2接続済） | 16/32/64 B AoS スロット（`FlatAoS16` / 16-bit salt / SwissTable）で `head + key (+ 小 state)` を共配置し、探索を 1 キャッシュミス化する。 | 整列・`QueryMemoryGrant` 課金・可変長キーの溢れ/退避・`K1b` 同値性を保存する。 |
+| `K13` | 新規 | `MultiAggAndTieredExactF64` | P3 | 部分（P2接続済） | 任意 `N` 混在 SIMD 集約（`ctpop` `COUNT`）、`±0.0` インライン、適応 `w0`（2/3-limb）、窓外レーンのみ `miss_buf`、低 NDV インライン 3-limb、高 NDV `TwoSum`+`miss_buf` を構成する。 | `ExactF64Sum` ビット厳密（`±0.0`・`NaN`・`±Inf`・非正規数・相殺）と `Int128` 整数和を維持する。fast-math 厳禁。 |
+| `K14` | 新規 | `UnifiedSimdHashSpec` | P3 | 部分（P2接続済） | 単一 `HashSpec`（互いに素な bucket/radix/salt ビット）、SIMD `<W x i64>`、`wyhash`/`rapidhash`（1 B `Fnv1a64` 廃止）、SIMD Split-Block Bloom、OOC ハッシュ保持へ統一する。 | AVX2/AVX-512/NEON/スカラーで**同一ハッシュ値**を返す。`±0.0`・`NaN`・NULL・照合正規化を統一する。 |
 | `K15` | 新規 | `CompiledSortAndTopNKernel` | P3 | 未着手（P4） | JIT `key.norm`＋タイブレーク比較器、インライン `topn.fence`、定数バイトスキップ RadixSort、列 `(norm_key, row_ref)` TopN を生成する。 | `ASC`/`DESC`・`NULLS FIRST/LAST`・照合・`WITH TIES`・切詰め接頭辞の完全比較・OOC 外部マージ互換を保存する。 |
 
 ### 4.4 軸 4 — Control, Mask & Speculation（順序・分岐/マスク・エラー確定・11 規則）
@@ -251,11 +251,11 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
 | `E3` | 維持 | `DataflowErrorAlgebra` | P3 | 部分（P1完遂） | `(val, null, err)` をデータフロー伝播し、`SAFE_*`/`IFERROR`/`ISERROR`/`NULLIFERROR` をマスク演算化する。`PermissiveConj` では他項が正常に `FALSE`/`NULL` のレーンの `err` を消去する。 | `fatal` チャネル（OOM・過大・破損・取消）を捕捉しない。`Strict` では元の行・式順の最初のエラーを保存し、状態更新より先に確定する。 |
-| `S1` | 維持 | `ColumnAwarePredOrder` | P3 | 未接続（P2） | `C3`・`E11` 後の `(評価費 + 未復号列の追加復号費)` を、AND は `P(停止=FALSE)`、OR は `P(停止=TRUE)` で割った昇順に並べる。 | G4 で相互交換可能な区間のみ。NULL と相関を考慮し、停止確率ゼロは末尾に置く。 |
-| `S2` | 維持 | `PredicateClustering` | P3 | 未接続（P2） | 安価な純粋述語を SIMD クラスタにまとめ、太い列の読出し・`decode`・`ht.probe`・`call_builtin` の直前に空マスク検査（`Word64`/`Tile`）を置く。 | G4 の投機可能性と G5 の読出し安全範囲を確認する。 |
-| `S3` | 維持 | `SelectionReprSelect` | P3 | 未接続（P2） | 各境界で `Empty` / `All` / `Range` / `Bitmask(u64[])` / `RowList(u16/u32[])` / `RunWeighted` を選択率と後段特性から選ぶ。 | タイル内 `u16` 添字は `tile ≤ 65536` のみ。行順・重複度・末尾ビットを保存し、NULL と行選択を混同しない。 |
-| `S4` | 維持 | `HybridIfConversion` | P3 | 未接続（P2） | 軽い純粋腕は `select`、重い腕はマスク検査分岐、疎なら `RowList` 抽出、相関副問合せ・揮発呼出しは `active_mask` 領域呼出しに分割する。 | `select` の両腕は罠無害化済み（`sdiv`/`srem` 除数、シフト幅、`fptosi` 範囲）かつ無副作用であること。相関・揮発呼出しの回数と順序を保存する。 |
-| `S5` | 維持 | `SpeculativeLoadSelect` | P3 | 未接続（P2） | 密度とキャッシュライン当たり要素数から「一括連続ロード＋マスク」と「`gather`/選択ロード」を選ぶ。 | 非選択位置も初期化済み・範囲内の `Flat` に限る。末尾の越境を後続 `select` で隠さない。 |
+| `S1` | 維持 | `ColumnAwarePredOrder` | P3 | 部分（Tier C0接続済） | `C3`・`E11` 後の `(評価費 + 未復号列の追加復号費)` を、AND は `P(停止=FALSE)`、OR は `P(停止=TRUE)` で割った昇順に並べる。 | G4 で相互交換可能な区間のみ。NULL と相関を考慮し、停止確率ゼロは末尾に置く。 |
+| `S2` | 維持 | `PredicateClustering` | P3 | 部分（Tier C0接続済） | 安価な純粋述語を SIMD クラスタにまとめ、太い列の読出し・`decode`・`ht.probe`・`call_builtin` の直前に空マスク検査（`Word64`/`Tile`）を置く。 | G4 の投機可能性と G5 の読出し安全範囲を確認する。 |
+| `S3` | 維持 | `SelectionReprSelect` | P3 | 部分（Tier C0接続済） | 各境界で `Empty` / `All` / `Range` / `Bitmask(u64[])` / `RowList(u16/u32[])` / `RunWeighted` を選択率と後段特性から選ぶ。 | タイル内 `u16` 添字は `tile ≤ 65536` のみ。行順・重複度・末尾ビットを保存し、NULL と行選択を混同しない。 |
+| `S4` | 維持 | `HybridIfConversion` | P3 | 部分（Tier C0接続済） | 軽い純粋腕は `select`、重い腕はマスク検査分岐、疎なら `RowList` 抽出、相関副問合せ・揮発呼出しは `active_mask` 領域呼出しに分割する。 | `select` の両腕は罠無害化済み（`sdiv`/`srem` 除数、シフト幅、`fptosi` 範囲）かつ無副作用であること。相関・揮発呼出しの回数と順序を保存する。 |
+| `S5` | 維持 | `SpeculativeLoadSelect` | P3 | 部分（Tier C0接続済） | 密度とキャッシュライン当たり要素数から「一括連続ロード＋マスク」と「`gather`/選択ロード」を選ぶ。 | 非選択位置も初期化済み・範囲内の `Flat` に限る。末尾の越境を後続 `select` で隠さない。 |
 | `S6` | 新規 | `ErrorBarrierSink` | P3 | 部分（P0修正・カウンタ未配線） | 毎行の `CBr(failed)` を廃止し、純粋・再実行可能な区間で `active & lane_err` を `err_acc` へ OR 集約して `ErrorBarrier` をループ外（タイル末／不可逆更新直前）へ移し、単一出口ループにする。 | 失敗時は未公開出力を破棄し、当該タイルを厳密順で再生して最初のエラーを確定する。不可逆更新・外部副作用・`fatal` エラーを越えない。 |
 | `S7` | 新規 | `FourBandWord64Dispatch` | P3 | 未着手（P1） | `Word64` の `popcnt` で 4 帯域（`0` スキップ / `1..τ` `cttz` / `τ+1..63` マスク付き SIMD+`M9` / `64` 無マスク SIMD）へ振り分ける。 | 末尾語の無効ビットを先にマスクする。全帯域で同一の値・NULL・出力順・最初のエラーを返す。 |
 | `S8` | 新規 | `PrologueErrorAndGuardHoist` | P3 | 未着手（P1） | `Query` スコープの `err_tag` と `Tile` ガードをループ入口（プロローグ）へ外出しする（`S6` より前に実行）。 | 空入力・全行短絡・未選択腕での先行エラー発火を禁止し、実際に要求する有効行が 1 行以上ある場合のみ観測する。 |
@@ -269,7 +269,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `R5` | 維持 | `PhysicalPropsExploit` | P1 | 実SQL発火済 | 順序・一意性・区画を伝播し、隣接 `DISTINCT`・増分ソート・`StreamAgg`・再区画省略を選ぶ。 | キー接頭辞、方向、NULL 順、照合、同順位、単射性、区画数・`HashSpec`・所有範囲を照合する。局所順序を全体順序へ昇格しない。 |
 | `L1` | 維持 | `VerticalFusion` | P4 | 部分（P2完遂） | `DomainKind` に従い、同一パイプライン内の `Source → RF → Filter → Map → Probe(Subset) → Sink.Consume` を極大融合する。 | 状態公開・待機・ドメイン変更・再開位置・`ErrorBarrier` を消さない。 |
 | `L2` | 維持 | `HorizontalFanoutFusion` | P4 | 部分（P2完遂） | 同一ドメインの複数出力・複数集約引数・複数消費者を `L1` と共通の融合 DAG に統合する。 | 読者ごとのマスク、順序、背圧、効果の独立性を確認する。 |
-| `L3` | 維持 | `RofFissionAndTwoPhase` | P4 | 未接続（P1/P2） | 極大融合 DAG を下記の 6 定量カット条件で **1-shot** に `KernelRegion` へ分割し、失敗し得る前段と不可逆更新を `ErrorBarrier` で 2 相分離する。 | 融合と分割を往復させない。更新自身が失敗し得る場合は未公開状態または順次処理を使う。 |
+| `L3` | 維持 | `RofFissionAndTwoPhase` | P4 | 部分（P2接続済） | 極大融合 DAG を下記の 6 定量カット条件で **1-shot** に `KernelRegion` へ分割し、失敗し得る前段と不可逆更新を `ErrorBarrier` で 2 相分離する。 | 融合と分割を往復させない。更新自身が失敗し得る場合は未公開状態または順次処理を使う。 |
 | `L4` | 維持 | `BudgetedLoopVersioning` | P4 | 部分（P1分離） | `dense_sel`/`all_nonnull`/`unit_weight`/`unchecked`/`aligned` をループ外へ unswitch し、直積 `2^k` を避けた「2+1 版」（最頻ホット／準ホット／一般版）に抑える。 | 全ガードをループ外で実測検査する。版数・生成時間・コード容量に予算を設け、ガード失敗側の一般版を必ず保持する。 |
 | `L5a` | 分割 | `CacheAwareTileSizing` | P4 | 未接続（P1） | 同時生存列・マスク・状態・スクラッチとコア当たり L1/L2・共有 LLC・並列度・grant から `Tile` 長を解析式で決定する。 | 64 の倍数（`Word64` 整列）。`K5b` の上限（1,024 行）等の累積器制約を含める。 |
 | `L5b` | 分割 | `BoundaryPeelAndStripMine` | P4 | 部分（P1/P3完遂） | `BitUnpack`・非整列配列・SIMD 端数を先頭・整列安全本体・末尾に 3 分割し、`BitUnpack` をワード単位で展開する。 | 本体で範囲内ロードを保証し、語境界をまたぐ場合も末尾の実バイト長を厳守する。 |
@@ -277,7 +277,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `L7` | 維持 | `GroupPrefetchAndAmac` | P4 | 部分（GP・P2完遂） | 状態サイズに応じ、`≤ L2` は先読みなし、`L2..LLC` は Group Prefetch、`> LLC` かつ多段追跡・高衝突は AMAC（リング状態機械）を選ぶ。 | NULL と `rf.apply` 棄却後の生存行のみ対象にする。有効参照・寿命・出現順・重複・未完スロットの継続保存を保証する。 |
 | `L9` | 新規 | `RegisterStatePromote` | P4 | 部分（P2完遂） | `K2(Single, ng=0)`・`StreamAgg` の現在群・極小定数群の状態をループ内 SSA `phi` レジスタへ昇格する（入口 1 ロード・出口 1 ストア）。 | エラー・中断時は出口ストアを抑止し、未公開のまま安全に再生可能とする。 |
 | `L10` | 新規 | `Word64MaskSkip` | P4 | 部分（P1完遂） | 64 行単位で `active_word = vis & sel & ~null` を `u64` で保持し、全 0 スキップ／全 1 密パス／疎 `cttz`+`blsr` 列挙を切り替える。 | 末尾語は `(1ULL << rem) - 1` でマスクする。`cttz` の 0 入力をガードする。 |
-| `L11` | 新規 | `HitMissSplit` | P4 | 部分（P2完遂） | `agg.upsert`・`ht.insert`・`ExactF64Sum` 昇格で既存キーヒット（＋窓内更新）のみ融合ループ内で完結させ、新規・満杯・昇格・長大衝突は `miss_buf` へ退避し C++ Proxy で一括処理する。 | グループ初出順・エラー順が観測される場合は `miss` 位置までの確定接頭辞を管理し、二重更新しない。 |
+| `L11` | 新規 | `HitMissSplit` | P4 | 部分（P2接続済） | `agg.upsert`・`ht.insert`・`ExactF64Sum` 昇格で既存キーヒット（＋窓内更新）のみ融合ループ内で完結させ、新規・満杯・昇格・長大衝突は `miss_buf` へ退避し C++ Proxy で一括処理する。 | グループ初出順・エラー順が観測される場合は `miss` 位置までの確定接頭辞を管理し、二重更新しない。 |
 | `L12` | 新規 | `PartitionWiseStageChain` | P1 | 未接続（lowering未完・P4） | 同一 `HashSpec` で区画化された連続ブロッキング段を区画 `p` ごとに L2/LLC 常駐のまま連続実行し、`p` を解放してから `p+1` へ進む（Wave F `15a41ba5`, `f3e5b528`: IR・実行器・`R10` 解放・偏りフォールバックを実装済み。`PipelinePartitionChain` の lowering 接続フックは未完）。 | 全入力の区画封印（`kReady`）、偏り区画の分割・退避、全体出力順の非要求を確認する。 |
 | `L15` | 新規 | `FirstHitExpandSplit` | P4 | 未着手（P2） | 非一意 `1:N` 結合の 1 件目ヒットを `Subset` として同一ループに融合し、2 件目以降を `overflow_buf` へ退避して継続処理する。 | `OrderDemand == None` かつ観測可能なエラー順を保存できる場合のみ。`overflow_buf` は `QueryMemoryGrant` 課金し、二重出力・欠落を起こさない。 |
 | `L16` | 新規 | `FinalizeToConsumerFusion` | P4 | 未着手（P2） | `GroupAgg`/`Sort`/`Window` 出口の `state_finalize → HAVING → Project → TopN/Output` を 1 ループへ融合する。 | 最終化の溢れ検査・`AVG` の 1 回丸め・空群・`HAVING` と後続射影のエラー順を保存する。 |
@@ -308,7 +308,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `L8a` | 分割 | `WorkerScratchColoring` | P4 | 部分（P2完遂） | ROF 分割境界のスクラッチ・記述子・アリーナをワーカー常駐（ステージ寿命）で確保し、生存区間彩色で再利用する。 | 単独所有の最終利用時のみ in-place 上書きし、その際は G5 の `AliasSetId` を必ず統合する。常駐分を `QueryMemoryGrant` に課金する。 |
 | `L8b` | 分割 | `SwcAndStorePolicy` | P4 | 部分（P4完遂） | 基数区画へのランダム書込に宛先別 64 B Software Write Combining を挿入し、直後に再読しない巨大出力のみ NT-store を評価する。 | 宛先別局所バッファを課金し、`Yield`・退避・エラー・公開前に必ず排出する。NT-store は対象 CPU の完了順序（`sfence` 等）を保証して公開する。 |
 | `L13` | 新規 | `DestPassingStyle` | P4 | 部分（P1完遂） | カーネルから最終 `ColumnVector`（または `StringArena`）と `uint64_t` NULL ビットマップへ直接書き込み、中間コピーと `uint8_t` NULL 再パックを廃止する。パススルー列は `SelectionVector` ビュー参照を使う。 | 未公開バッファのみ直書きし、失敗時は論理長・アリーナ水位を公開せず巻き戻す。 |
-| `L14` | 新規 | `RematVsMaterialize` | P4 | 未接続（P2） | `L3` の分割境界でスクラッチ書込・読出費と再計算費を比較し、安価な純粋式は再計算する。 | G4 `can_duplicate` かつ無例外（または前段で成功証明済み）のみ。 |
+| `L14` | 新規 | `RematVsMaterialize` | P4 | 部分（P2接続済） | `L3` の分割境界でスクラッチ書込・読出費と再計算費を比較し、安価な純粋式は再計算する。 | G4 `can_duplicate` かつ無例外（または前段で成功証明済み）のみ。 |
 | `R12` | 新規 | `AdaptivePreAggBypass` | P1 | 部分（P4完遂） | 2 段 Radix `GroupAgg` で局所前段 HT のヒット率が低い（高 NDV）とき、局所 HT 挿入を迂回して直接 `swc.scatter` へ流す（L0 適応）。 | 既に局所 HT に入った部分状態を欠落なく同一区画へ排出する。偏り（ホットキー）発生時は局所小キャッシュを再有効化できること。 |
 | `L22` | 新規 | `AlignedPaddedUninitDps` | P4 | 未着手（P1） | `TileView` バッファを 64 B 整列＋64 B 初期化済み末尾パディング＋非ゼロクリア DPS とし、タイル内動的確保・巨大 `memset` を廃止して `StringArena` へ直書きする。 | 有効レーンを全上書きし、ストアは常にマスクする。MSan ビルド時は初期化を維持し、失敗時は論理長・アリーナ水位のみ巻き戻す。全領域を `QueryMemoryGrant` へ課金する。 |
 | `L23` | 新規 | `ColumnarOocSpill` | P4 | 未着手（P4） | `RecursivePartitioner`/`ExternalSorter` の `AddTile` で `TileView`/`TupleData` を `L8b` `swc.scatter` 経由で列指向直退避し、`RowAt`・1 B NULL を廃止する。 | `SpillStore` 経由・`QueryMemoryGrant` 課金・`kNoSpace`（`53100`）/`kMemoryLimitExceeded`（`53200`）契約と、借用スライスの退避前所有化を厳守する。 |
@@ -337,7 +337,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | Tier | 対象 | パス構成 |
 |:---:|---|---|
 | **C0** | ベクトル化 C++ 実行器（LLVM-OFF / 短命 OLTP / `replay` / 非同期 Tier-up 待機の 4 役、および薄い制御ラッパ） | JIT せず同一 `StageProgram` を C++ で直接実行する（Phase 3 で `BytecodeProgram` を置換・撤去） |
-| **A** | `M1` で明示 SIMD 化した融合ステージ（`want_simd == true` のみ；移行期の `JitGroupAggKernel` 等は Phase 2 で吸収） | 軽量パス列（`AlwaysInline → SROA → EarlyCSE → InstCombine → SimplifyCFG → LICM → GVN → DSE → ADCE → InstCombine → SimplifyCFG`、`LoopVectorize`/`SLPVectorize` を除外。実パス列を記録する） |
+| **A** | `M1` で明示 SIMD 化した融合ステージ（`want_simd == true`）および `GroupedAggStage`（旧単独 `JitGroupAggKernel` は Phase 2 Slice B で吸収・廃止） | 軽量パス列（`AlwaysInline → SROA → EarlyCSE → InstCombine → SimplifyCFG → LICM → GVN → DSE → ADCE → InstCombine → SimplifyCFG`、`LoopVectorize`/`SLPVectorize` を除外。実パス列を記録する） |
 | **B** | スカラー中心・自動ベクトル化委譲 | `OptimizationLevel::O2`（`ModuleInlinerWrapperPass` は単回使用のため `MPM` はコンパイル毎に構築） |
 | **D** | 診断・差分試験 | `M2`/`M3`/`M7`/`M11` の任意属性・メタデータを全除去し、同じ領域から単一レーン（`O0`）で生成＋入口で入出力ポインタ非重複を実測検査する |
 
