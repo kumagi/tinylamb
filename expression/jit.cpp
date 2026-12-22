@@ -228,6 +228,49 @@ struct SignedDivMagicI64 {
   if (d > 0 && mul < 0) flags |= LambScalar::kDivMagicAdd;
   if (d < 0 && mul > 0) flags |= LambScalar::kDivMagicSub;
   if (d > 1 && (ud & (ud - 1U)) == 0) flags |= LambScalar::kDivMagicPow2;
+  if (d < -1 && (ad & (ad - 1U)) == 0) flags |= LambScalar::kDivMagicNegPow2;
+  // C8: pack 32-bit signed GM magic (Hacker's Delight 2nd ed., Fig. 10-1) into
+  // bits [15..63] when d fits in signed 32-bit.
+  if (d >= std::numeric_limits<int32_t>::min() &&
+      d <= std::numeric_limits<int32_t>::max()) {
+    constexpr uint32_t kTwo31 = uint32_t{1} << 31U;
+    const auto d32 = static_cast<int32_t>(d);
+    const uint32_t ud32 = std::bit_cast<uint32_t>(d32);
+    const uint32_t ad32 = d32 < 0 ? (uint32_t{0} - ud32) : ud32;
+    const uint32_t t32 = kTwo31 + (ud32 >> 31U);
+    const uint32_t anc32 = t32 - 1U - (t32 % ad32);
+    uint32_t p32 = 31U;
+    uint32_t q1_32 = kTwo31 / anc32;
+    uint32_t r1_32 = kTwo31 - q1_32 * anc32;
+    uint32_t q2_32 = kTwo31 / ad32;
+    uint32_t r2_32 = kTwo31 - q2_32 * ad32;
+    uint32_t delta32 = 0;
+    do {
+      ++p32;
+      q1_32 *= 2U;
+      r1_32 *= 2U;
+      if (r1_32 >= anc32) {
+        ++q1_32;
+        r1_32 -= anc32;
+      }
+      q2_32 *= 2U;
+      r2_32 *= 2U;
+      if (r2_32 >= ad32) {
+        ++q2_32;
+        r2_32 -= ad32;
+      }
+      delta32 = ad32 - r2_32;
+    } while (q1_32 < delta32 || (q1_32 == delta32 && r1_32 == 0));
+    const uint32_t mag32 = q2_32 + 1U;
+    const uint32_t mul32_u = d32 < 0 ? (uint32_t{0} - mag32) : mag32;
+    const int32_t mul32 = std::bit_cast<int32_t>(mul32_u);
+    flags |= LambScalar::kDivMagicHasI32;
+    flags |= (static_cast<uint64_t>(p32 - 32U) & 0x1FULL)
+             << LambScalar::kDivMagicI32ShiftOff;
+    if (d32 > 0 && mul32 < 0) flags |= LambScalar::kDivMagicI32Add;
+    if (d32 < 0 && mul32 > 0) flags |= LambScalar::kDivMagicI32Sub;
+    flags |= static_cast<uint64_t>(mul32_u) << LambScalar::kDivMagicI32MulOff;
+  }
   return {mul, flags};
 }
 }  // namespace
@@ -5186,7 +5229,73 @@ void CodegenBuilder::EmitStage(
       SetIP(u, ok_bb);
     }
   }
-  const bool dm_normal_only = outline_simd_tail;
+  // S8: hoist query-scoped derived-descriptor `err_tag` (and `kDivMagicI64`
+  // special-divisor / null `kInSetDesc`) checks into `kEntry`'s prologue.
+  // Any non-zero `err_tag` tail-forwards to `gen_fn` (which checks `err_tag`
+  // strictly on active non-NULL lanes, so empty/all-NULL/short-circuited/
+  // unselected lanes never raise a spurious error), keeping dense `kEntry` and
+  // `kDenseWarm` loops completely free of `err_tag` branches.
+  auto prog_has_s8_derived = [](const LambScalar* prog) noexcept {
+    if (!prog || prog->num_derived == 0) return false;
+    using DK = LambScalar::DerivedKind;
+    return std::any_of(prog->code.begin(), prog->code.end(),
+                       [](const auto& inst) {
+                         if (inst.kind != LambScalar::Kind::kDerivedFrame)
+                           return false;
+                         const DK dk = inst.GetDerivedKind();
+                         return dk == DK::kDivMagicI64 || dk == DK::kLikeDesc ||
+                                dk == DK::kInSetDesc;
+                       });
+  };
+  const bool has_s8_derived =
+      prog_has_s8_derived(filter) ||
+      std::any_of(programs.begin(), programs.end(), prog_has_s8_derived);
+  const bool s8_hoist =
+      !packed && !fused_sum_double && use_opt_facts && has_s8_derived;
+  if (variant == StageVariant::kEntry && s8_hoist && !outline_simd_tail) {
+    constexpr uint64_t kSpecialMask = LambScalar::kDivMagicErrMask |
+                                      LambScalar::kDivMagicPosOne |
+                                      LambScalar::kDivMagicNegOne;
+    using DK = LambScalar::DerivedKind;
+    Val* any_bad = nullptr;
+    auto check_frame = [&](const LambScalar& prog, Val* lits) {
+      if (prog.num_derived == 0 || lits == nullptr) return;
+      for (const auto& inst : prog.code) {
+        if (inst.kind != LambScalar::Kind::kDerivedFrame) continue;
+        const DK dk = inst.GetDerivedKind();
+        const uint64_t off = prog.DerivedWordOffset(inst.lhs);
+        Val* bad = nullptr;
+        if (dk == DK::kDivMagicI64) {
+          Val* w1 = u.LoadAt(u.i64, lits, u.I64(off + 1));
+          bad = u.Ne(u.And(w1, u.I64(kSpecialMask)), u.I64(0));
+        } else if (dk == DK::kLikeDesc) {
+          Val* w1 = u.LoadAt(u.i64, lits, u.I64(off + 1));
+          bad = u.Ne(u.And(w1, u.I64(3)), u.I64(0));
+        } else if (dk == DK::kInSetDesc) {
+          Val* w0 = u.LoadAt(u.ptr, lits, u.I64(off));
+          Val* w1 = u.LoadAt(u.i64, lits, u.I64(off + 1));
+          bad = u.Or(u.Ne(w1, u.I64(0)), u.b.CreateIsNull(w0));
+        }
+        if (bad != nullptr) any_bad = any_bad ? u.Or(any_bad, bad) : bad;
+      }
+    };
+    if (filter) check_frame(*filter, filter_literals);
+    for (size_t i = 0; i < programs.size(); ++i) {
+      check_frame(*programs[i], bindings[i].literals);
+    }
+    if (any_bad != nullptr) {
+      BB* slow_bb = u.BB(outer, "stage.s8.slow");
+      BB* ok_bb = u.BB(outer, "stage.s8.ok");
+      CBr(u, any_bad, slow_bb, ok_bb, u.UnlikelyWeights());
+      SetIP(u, slow_bb);
+      emit_tail_forward(gen_fn);
+      SetIP(u, ok_bb);
+    }
+  }
+  const bool derived_err_free =
+      s8_hoist &&
+      (variant == StageVariant::kEntry || variant == StageVariant::kDenseWarm);
+  const bool dm_normal_only = outline_simd_tail || derived_err_free;
   const bool split_warm = !packed && !fused_sum_double &&
                           !outer_bitmaps.empty() &&
                           ((simd_width >= 2U && !filter) ||
@@ -5476,20 +5585,24 @@ void CodegenBuilder::EmitStage(
               llvm::ArrayType::get(u.i8, sizeof(CompiledInPhysicalView));
           auto* slot = eb.CreateAlloca(view_ty);
           slot->setAlignment(llvm::Align(alignof(CompiledInPhysicalView)));
-          auto* valid = u.And(u.Eq(w1, u.I64(0)), u.b.CreateIsNotNull(w0));
-          auto* fill_bb = u.BB(fn, "inview.fill");
-          auto* cont_bb = u.BB(fn, "inview.cont");
-          CBr(u, valid, fill_bb, cont_bb);
-          SetIP(u, fill_bb);
           auto* view_fn = u.DeclareHelper(
               "TinylambInSetView", u.void_ty, {u.ptr, u.ptr},
               jit_detail::HelperMemoryEffects(llvm::ModRefInfo::ModRef,
                                               llvm::ModRefInfo::Ref),
               {0}, {0, 1}, /*no_sync_no_free=*/true);
           view_fn->addParamAttr(1, llvm::Attribute::WriteOnly);
-          u.b.CreateCall(view_fn, {w0, slot});
-          Br(u, cont_bb);
-          SetIP(u, cont_bb);
+          if (derived_err_free) {
+            u.b.CreateCall(view_fn, {w0, slot});
+          } else {
+            auto* valid = u.And(u.Eq(w1, u.I64(0)), u.b.CreateIsNotNull(w0));
+            auto* fill_bb = u.BB(fn, "inview.fill");
+            auto* cont_bb = u.BB(fn, "inview.cont");
+            CBr(u, valid, fill_bb, cont_bb);
+            SetIP(u, fill_bb);
+            u.b.CreateCall(view_fn, {w0, slot});
+            Br(u, cont_bb);
+            SetIP(u, cont_bb);
+          }
           db.in_view = slot;
         }
         out.emplace(key, db);
@@ -5581,39 +5694,81 @@ void CodegenBuilder::EmitStage(
       Val* nn = u.Not(en);
       if (ri.kind == kImm) {
         const int64_t d = program.imm_words[ri.lhs];
-        if (d == 0) {
+        const SignedDivMagicI64 magic = ComputeSignedDivMagicI64(d);
+        const DivClass dc = ClassifyDivMagic(magic.shift_and_flags);
+        if (dc == DivClass::kZero) {
           *err_out = nn;
           return SsaLane{u.I64(0), en};
         }
-        if (d == 1) {
+        if (dc == DivClass::kPosOne) {
           *err_out = BFalse(u);
           return SsaLane{is_mod ? u.I64(0) : lv.bits, en};
         }
-        if (d == -1) {
+        if (dc == DivClass::kNegOne) {
           *err_out = u.And(nn, u.Eq(lv.bits, u.I64(U64(kI64Min))));
           return SsaLane{is_mod ? u.I64(0) : u.b.CreateNeg(lv.bits), en};
         }
-        const SignedDivMagicI64 magic = ComputeSignedDivMagicI64(d);
         const uint64_t s =
             magic.shift_and_flags & LambScalar::kDivMagicShiftMask;
         *err_out = BFalse(u);
-        if (magic.shift_and_flags & LambScalar::kDivMagicPow2) {
+        if (dc == DivClass::kPow2Pos) {
           Val* sign = u.b.CreateAShr(lv.bits, u.I64(s));
           Val* adj = u.LShr(sign, u.I64(63U - s));
           Val* q = u.b.CreateAShr(u.Add(lv.bits, adj), u.I64(s + 1U));
           return SsaLane{is_mod ? u.Sub(lv.bits, u.Shl(q, u.I64(s + 1U))) : q,
                          en};
         }
-        Val* prod =
-            u.b.CreateMul(u.b.CreateSExt(lv.bits, u.i128),
-                          llvm::ConstantInt::getSigned(u.i128, magic.mul));
-        Val* q = u.b.CreateTrunc(u.b.CreateLShr(prod, 64), u.i64);
-        if (magic.shift_and_flags & LambScalar::kDivMagicAdd)
-          q = u.Add(q, lv.bits);
-        if (magic.shift_and_flags & LambScalar::kDivMagicSub)
-          q = u.Sub(q, lv.bits);
-        if (s > 0) q = u.b.CreateAShr(q, u.I64(s));
-        q = u.Add(q, u.LShr(q, u.I64(63)));
+        if (dc == DivClass::kPow2Neg) {
+          const uint64_t ad = uint64_t{0} - U64(d);
+          const auto k = static_cast<unsigned>(std::countr_zero(ad));
+          if (k == 63U) {
+            Val* is_min = u.Eq(lv.bits, u.I64(U64(kI64Min)));
+            return SsaLane{
+                is_mod ? u.Sel(is_min, u.I64(0), lv.bits) : u.Z64(is_min), en};
+          }
+          const unsigned sp = k - 1U;
+          Val* sign = u.b.CreateAShr(lv.bits, u.I64(sp));
+          Val* adj = u.LShr(sign, u.I64(63U - sp));
+          Val* q_pos = u.b.CreateAShr(u.Add(lv.bits, adj), u.I64(k));
+          return SsaLane{is_mod ? u.Sub(lv.bits, u.Shl(q_pos, u.I64(k)))
+                                : u.b.CreateNeg(q_pos),
+                         en};
+        }
+        const bool lhs_i32 =
+            opt != nullptr && lhs_id < opt->facts.size() &&
+            opt->facts[lhs_id].narrow_signed_bits > 0 &&
+            opt->facts[lhs_id].narrow_signed_bits <= 32 &&
+            opt->facts[lhs_id].range_strength == FactStrength::kProven;
+        Val* q = nullptr;
+        if (dc == DivClass::kI32Magic && lhs_i32) {
+          const auto s32 = static_cast<uint32_t>(
+              (magic.shift_and_flags & LambScalar::kDivMagicI32ShiftMask) >>
+              LambScalar::kDivMagicI32ShiftOff);
+          const int32_t mul32 = std::bit_cast<int32_t>(static_cast<uint32_t>(
+              magic.shift_and_flags >> LambScalar::kDivMagicI32MulOff));
+          Val* x32 = u.b.CreateTrunc(lv.bits, u.i32);
+          Val* prod = u.b.CreateMul(u.b.CreateSExt(x32, u.i64),
+                                    u.I64(U64(static_cast<int64_t>(mul32))));
+          Val* q32 = u.b.CreateTrunc(u.LShr(prod, u.I64(32)), u.i32);
+          if (magic.shift_and_flags & LambScalar::kDivMagicI32Add)
+            q32 = u.b.CreateAdd(q32, x32);
+          if (magic.shift_and_flags & LambScalar::kDivMagicI32Sub)
+            q32 = u.b.CreateSub(q32, x32);
+          if (s32 > 0) q32 = u.b.CreateAShr(q32, u.b.getInt32(s32));
+          q32 = u.b.CreateAdd(q32, u.b.CreateLShr(q32, u.b.getInt32(31)));
+          q = u.b.CreateSExt(q32, u.i64);
+        } else {
+          Val* prod =
+              u.b.CreateMul(u.b.CreateSExt(lv.bits, u.i128),
+                            llvm::ConstantInt::getSigned(u.i128, magic.mul));
+          q = u.b.CreateTrunc(u.b.CreateLShr(prod, 64), u.i64);
+          if (magic.shift_and_flags & LambScalar::kDivMagicAdd)
+            q = u.Add(q, lv.bits);
+          if (magic.shift_and_flags & LambScalar::kDivMagicSub)
+            q = u.Sub(q, lv.bits);
+          if (s > 0) q = u.b.CreateAShr(q, u.I64(s));
+          q = u.Add(q, u.LShr(q, u.I64(63)));
+        }
         return SsaLane{is_mod ? u.Sub(lv.bits, u.Mul(q, u.I64(U64(d)))) : q,
                        en};
       }
@@ -6739,15 +6894,19 @@ void CodegenBuilder::EmitStage(
           auto* hit = u.IfElse(
               call_active(child.value.is_null, child.failed), "probe_in",
               [&]() -> Val* {
-                auto* bad =
-                    u.Or(u.Ne(err_tag, u.I64(0)), u.b.CreateIsNull(set));
-                auto* bad_bb = u.BB(fn, "probe_in.replay");
-                auto* ok_bb = u.BB(fn, "probe_in.ok");
-                auto* join_bb = u.BB(fn, "probe_in.m");
-                CBr(u, bad, bad_bb, ok_bb, u.UnlikelyWeights());
-                SetIP(u, bad_bb);
-                Br(u, join_bb);
-                SetIP(u, ok_bb);
+                BB* bad_bb = nullptr;
+                BB* join_bb = nullptr;
+                if (!derived_err_free) {
+                  auto* bad =
+                      u.Or(u.Ne(err_tag, u.I64(0)), u.b.CreateIsNull(set));
+                  bad_bb = u.BB(fn, "probe_in.replay");
+                  auto* ok_bb = u.BB(fn, "probe_in.ok");
+                  join_bb = u.BB(fn, "probe_in.m");
+                  CBr(u, bad, bad_bb, ok_bb, u.UnlikelyWeights());
+                  SetIP(u, bad_bb);
+                  Br(u, join_bb);
+                  SetIP(u, ok_bb);
+                }
                 Val* kind =
                     u.LoadAt(u.i64, view,
                              u.I64(offsetof(CompiledInPhysicalView, kind) / 8));
@@ -6810,6 +6969,7 @@ void CodegenBuilder::EmitStage(
                   Br(u, sd_bb);
                   SetIP(u, sd_bb);
                   res_val = u.Phi2(u.i64, sm_res, small_bb, fb_res, fb_bb);
+                  if (derived_err_free) return res_val;
                   Br(u, join_bb);
                   SetIP(u, join_bb);
                   return u.Phi2(u.i64, u.I64(2), bad_bb, res_val, sd_bb);
@@ -6934,12 +7094,15 @@ void CodegenBuilder::EmitStage(
                 res_phi->addIncoming(fb_i, fb_bb);
 
                 SetIP(u, id_bb);
+                if (derived_err_free) return res_phi;
                 Br(u, join_bb);
                 SetIP(u, join_bb);
                 return u.Phi2(u.i64, u.I64(2), bad_bb, res_phi, id_bb);
               },
               [&] { return u.I64(UINT64_MAX); });
-          runtime_failure = u.Or(runtime_failure, u.Eq(hit, u.I64(2)));
+          if (!derived_err_free) {
+            runtime_failure = u.Or(runtime_failure, u.Eq(hit, u.I64(2)));
+          }
           value = {u.Z64(u.Eq(hit, u.I64(1))), u.Eq(hit, u.I64(UINT64_MAX))};
           failed = child.failed;
           break;
@@ -7058,7 +7221,8 @@ void CodegenBuilder::EmitStage(
                     const auto& ri = program.code[inst.rhs];
                     if (opt != nullptr && inst.kind == kBinary &&
                         (compare == BO::kEquals || compare == BO::kNotEquals) &&
-                        ri.kind == kImm && ri.rhs <= 16 &&
+                        ri.kind == kImm &&
+                        ClassifySliceLen(ri.rhs) != SliceLenClass::kLong &&
                         LambScalar::SliceInput(ri.type)) {
                       return EmitFixedLenBytesEq(
                           u, EmitSliceView(u, lhs.bits, mask & 1),
@@ -7093,20 +7257,25 @@ void CodegenBuilder::EmitStage(
                         EmitSliceView(u, rhs.bits, mask & 2));
                   }
                   if (!like_length) return runtime_compare();
-                  Val* like_err_tag = u.And(like_err, u.I64(3));
                   Val* like_kind = u.And(
                       u.LShr(like_err, u.I64(kLikeDescKindShift)), u.I64(3));
-                  auto* err_bb = u.BB(fn, "like.err");
-                  auto* ok_bb = u.BB(fn, "like.ok");
-                  auto* join_bb = u.BB(fn, "like.m");
-                  CBr(u, u.Ne(like_err_tag, u.I64(0)), err_bb, ok_bb,
-                      u.UnlikelyWeights());
-                  SetIP(u, err_bb);
-                  Val* err_code = u.Sel(
-                      u.Eq(like_err_tag, u.I64(LambScalar::kDerivedErrSql)),
-                      u.I64(3), u.I64(2));
-                  Br(u, join_bb);
-                  SetIP(u, ok_bb);
+                  BB* err_bb = nullptr;
+                  BB* join_bb = nullptr;
+                  Val* err_code = nullptr;
+                  if (!derived_err_free) {
+                    Val* like_err_tag = u.And(like_err, u.I64(3));
+                    err_bb = u.BB(fn, "like.err");
+                    auto* ok_bb = u.BB(fn, "like.ok");
+                    join_bb = u.BB(fn, "like.m");
+                    CBr(u, u.Ne(like_err_tag, u.I64(0)), err_bb, ok_bb,
+                        u.UnlikelyWeights());
+                    SetIP(u, err_bb);
+                    err_code = u.Sel(
+                        u.Eq(like_err_tag, u.I64(LambScalar::kDerivedErrSql)),
+                        u.I64(3), u.I64(2));
+                    Br(u, join_bb);
+                    SetIP(u, ok_bb);
+                  }
                   Val* ok_val = u.IfElse(
                       u.Eq(like_length, u.I64(UINT64_MAX)), "like.runtime",
                       runtime_compare, [&]() -> Val* {
@@ -7193,6 +7362,7 @@ void CodegenBuilder::EmitStage(
                                            u.Xor(kphi, u.I64(1)), kphi)
                                    : static_cast<Val*>(kphi);
                       });
+                  if (derived_err_free) return ok_val;
                   BB* ok_end = u.b.GetInsertBlock();
                   Br(u, join_bb);
                   SetIP(u, join_bb);
@@ -7509,8 +7679,18 @@ void CodegenBuilder::EmitStage(
         vector<Val*> cur_nw(nw_count);
         for (size_t k = 0; k < nw_count; ++k)
           cur_nw[k] = static_cast<Val*>(state[nw_base + k]);
-        Val* physical = PhysicalRow(optional_rows, lane, in_scope_md,
-                                    all_out_md, /*inbounds=*/true);
+        Val* physical =
+            (optional_rows != nullptr && s8_hoist &&
+             variant == StageVariant::kSelectedGen)
+                ? u.IfElse(
+                      u.b.CreateIsNull(optional_rows), "s8.sel",
+                      [&] { return lane; },
+                      [&] {
+                        return PhysicalRow(optional_rows, lane, in_scope_md,
+                                           all_out_md, /*inbounds=*/true);
+                      })
+                : PhysicalRow(optional_rows, lane, in_scope_md, all_out_md,
+                              /*inbounds=*/true);
         Val* lane_dirty = BFalse(u);
         auto finish_lane = [&](Val* dirty) {
           // Rewind only when an arena-allocating helper actually ran on this
@@ -7934,33 +8114,34 @@ void CodegenBuilder::EmitStage(
         return m == LambScalar::kRootMask ? vi1(true) : masks[m - 1];
       };
       Val* replay_v = vi1(false);
-      auto try_div_mod_v = [&](bool is_mod, uint32_t rhs_id, const VecLane& lv,
-                               const VecLane& rv,
+      auto try_div_mod_v = [&](bool is_mod, uint32_t lhs_id, uint32_t rhs_id,
+                               const VecLane& lv, const VecLane& rv,
                                Val** e_out) -> optional<VecLane> {
         const auto& ri = program.code[rhs_id];
         Val* en = u.b.CreateOr(lv.is_null, rv.is_null);
         Val* nn = u.b.CreateNot(en);
         if (ri.kind == kImm) {
           const int64_t d = program.imm_words[ri.lhs];
-          if (d == 0) {
+          const SignedDivMagicI64 magic = ComputeSignedDivMagicI64(d);
+          const DivClass dc = ClassifyDivMagic(magic.shift_and_flags);
+          if (dc == DivClass::kZero) {
             *e_out = nn;
             return VecLane{vi64(0), en, false};
           }
-          if (d == 1) {
+          if (dc == DivClass::kPosOne) {
             *e_out = vi1(false);
             return VecLane{is_mod ? vi64(0) : lv.bits, en, false};
           }
-          if (d == -1) {
+          if (dc == DivClass::kNegOne) {
             *e_out = u.b.CreateAnd(
                 nn, u.b.CreateICmpEQ(lv.bits, vi64(U64(kI64Min))));
             return VecLane{is_mod ? vi64(0) : u.b.CreateNeg(lv.bits), en,
                            false};
           }
-          const SignedDivMagicI64 magic = ComputeSignedDivMagicI64(d);
           const uint64_t s =
               magic.shift_and_flags & LambScalar::kDivMagicShiftMask;
           *e_out = vi1(false);
-          if (magic.shift_and_flags & LambScalar::kDivMagicPow2) {
+          if (dc == DivClass::kPow2Pos) {
             Val* sign = u.b.CreateAShr(lv.bits, vi64(s));
             Val* adj = u.b.CreateLShr(sign, vi64(63U - s));
             Val* q = u.b.CreateAShr(u.b.CreateAdd(lv.bits, adj), vi64(s + 1U));
@@ -7969,13 +8150,60 @@ void CodegenBuilder::EmitStage(
                        : q,
                 en, false};
           }
-          Val* q = EmitSignedMulHi64Vec(u, lv.bits, vi64(U64(magic.mul)), W);
-          if (magic.shift_and_flags & LambScalar::kDivMagicAdd)
-            q = u.b.CreateAdd(q, lv.bits);
-          if (magic.shift_and_flags & LambScalar::kDivMagicSub)
-            q = u.b.CreateSub(q, lv.bits);
-          if (s > 0) q = u.b.CreateAShr(q, vi64(s));
-          q = u.b.CreateAdd(q, u.b.CreateLShr(q, vi64(63)));
+          if (dc == DivClass::kPow2Neg) {
+            const uint64_t ad = uint64_t{0} - U64(d);
+            const auto k = static_cast<unsigned>(std::countr_zero(ad));
+            if (k == 63U) {
+              Val* is_min = u.b.CreateICmpEQ(lv.bits, vi64(U64(kI64Min)));
+              return VecLane{is_mod ? u.b.CreateSelect(is_min, vi64(0), lv.bits)
+                                    : u.b.CreateZExt(is_min, v64),
+                             en, false};
+            }
+            const unsigned sp = k - 1U;
+            Val* sign = u.b.CreateAShr(lv.bits, vi64(sp));
+            Val* adj = u.b.CreateLShr(sign, vi64(63U - sp));
+            Val* q_pos = u.b.CreateAShr(u.b.CreateAdd(lv.bits, adj), vi64(k));
+            return VecLane{
+                is_mod ? u.b.CreateSub(lv.bits, u.b.CreateShl(q_pos, vi64(k)))
+                       : u.b.CreateNeg(q_pos),
+                en, false};
+          }
+          const bool lhs_i32 =
+              opt != nullptr && lhs_id < opt->facts.size() &&
+              opt->facts[lhs_id].narrow_signed_bits > 0 &&
+              opt->facts[lhs_id].narrow_signed_bits <= 32 &&
+              opt->facts[lhs_id].range_strength == FactStrength::kProven;
+          Val* q = nullptr;
+          if (dc == DivClass::kI32Magic && lhs_i32) {
+            const auto s32 = static_cast<uint32_t>(
+                (magic.shift_and_flags & LambScalar::kDivMagicI32ShiftMask) >>
+                LambScalar::kDivMagicI32ShiftOff);
+            const int32_t mul32 = std::bit_cast<int32_t>(static_cast<uint32_t>(
+                magic.shift_and_flags >> LambScalar::kDivMagicI32MulOff));
+            auto* v32 = llvm::FixedVectorType::get(u.i32, W);
+            auto vi32 = [&](uint32_t c) {
+              return u.b.CreateVectorSplat(W, u.b.getInt32(c));
+            };
+            Val* x32 = u.b.CreateTrunc(lv.bits, v32);
+            Val* prod = u.b.CreateMul(u.b.CreateSExt(x32, v64),
+                                      vi64(U64(static_cast<int64_t>(mul32))));
+            Val* q32 = u.b.CreateTrunc(u.b.CreateLShr(prod, vi64(32)), v32);
+            if (magic.shift_and_flags & LambScalar::kDivMagicI32Add)
+              q32 = u.b.CreateAdd(q32, x32);
+            if (magic.shift_and_flags & LambScalar::kDivMagicI32Sub)
+              q32 = u.b.CreateSub(q32, x32);
+            if (s32 > 0) q32 = u.b.CreateAShr(q32, vi32(s32));
+            q32 = u.b.CreateAdd(q32, u.b.CreateLShr(q32, vi32(31)));
+            q = u.b.CreateSExt(q32, v64);
+          } else {
+            q = EmitSignedMulHi64Vec(u, lv.bits, vi64(U64(magic.mul)), W);
+            if (magic.shift_and_flags & LambScalar::kDivMagicAdd)
+              q = u.b.CreateAdd(q, lv.bits);
+            if (magic.shift_and_flags & LambScalar::kDivMagicSub)
+              q = u.b.CreateSub(q, lv.bits);
+            if (s > 0) q = u.b.CreateAShr(q, vi64(s));
+            q = u.b.CreateAdd(q, u.b.CreateLShr(q, vi64(63)));
+          }
           return VecLane{
               is_mod ? u.b.CreateSub(lv.bits, u.b.CreateMul(q, vi64(U64(d))))
                      : q,
@@ -8366,8 +8594,8 @@ void CodegenBuilder::EmitStage(
             } else {
               const bool is_mod = inst.builtin == SF::kMod;
               const uint32_t rhs_id = program.CallArg(id, 1);
-              if (auto mr =
-                      try_div_mod_v(is_mod, rhs_id, a.value, b->value, &e)) {
+              if (auto mr = try_div_mod_v(is_mod, inst.lhs, rhs_id, a.value,
+                                          b->value, &e)) {
                 value = *mr;
               } else {
                 Val* en = u.b.CreateOr(a.value.is_null, b->value.is_null);
@@ -8397,7 +8625,7 @@ void CodegenBuilder::EmitStage(
             const bool flt =
                 inst.type == ValueType::kDouble || l.is_double || r.is_double;
             if (inst.op == BO::kModulo && !flt) {
-              if (auto mr = try_div_mod_v(true, inst.rhs, l, r, &e)) {
+              if (auto mr = try_div_mod_v(true, inst.lhs, inst.rhs, l, r, &e)) {
                 value = *mr;
                 failed = u.b.CreateOr(e, u.b.CreateOr(vals[inst.lhs].failed,
                                                       vals[inst.rhs].failed));

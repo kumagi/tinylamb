@@ -187,6 +187,25 @@ struct LambScalar {
   static constexpr uint64_t kDivMagicPosOne = 1ULL << 12U;
   static constexpr uint64_t kDivMagicNegOne = 1ULL << 13U;
   static constexpr uint64_t kDivMagicPow2 = 1ULL << 14U;
+  // C8 extension: signed 32-bit Granlund-Montgomery magic (and negative
+  // power-of-two flag) packed into previously unused bits [15..63] of
+  // kDivMagicI64 word 1 (0 extra frame words). Populated whenever
+  // d ∈ [INT32_MIN, INT32_MAX] \ {-1, 0, 1} (kDivMagicNegPow2 for any
+  // d == -2^k, 1 <= k <= 63).
+  //   bit  15:      kDivMagicHasI32    (32-bit GM fields below are valid)
+  //   bits [16..20]: shift32           (0..30)
+  //   bit  21:      kDivMagicI32Add    (d > 0 && mul32 < 0)
+  //   bit  22:      kDivMagicI32Sub    (d < 0 && mul32 > 0)
+  //   bit  23:      kDivMagicNegPow2   (d == -2^k, 1 <= k <= 63)
+  //   bits [32..63]: mul32             (signed 32-bit GM multiplier)
+  static constexpr uint64_t kDivMagicHasI32 = 1ULL << 15U;
+  static constexpr unsigned kDivMagicI32ShiftOff = 16U;
+  static constexpr uint64_t kDivMagicI32ShiftMask = 0x1FULL
+                                                    << kDivMagicI32ShiftOff;
+  static constexpr uint64_t kDivMagicI32Add = 1ULL << 21U;
+  static constexpr uint64_t kDivMagicI32Sub = 1ULL << 22U;
+  static constexpr uint64_t kDivMagicNegPow2 = 1ULL << 23U;
+  static constexpr unsigned kDivMagicI32MulOff = 32U;
   // G1 for direct sources only. A binding describes the lifetime of the
   // external operand, not permission to move or omit the instruction.
   // In particular IN reads a query-bound set even for a row-varying probe.

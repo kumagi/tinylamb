@@ -46,6 +46,58 @@ struct StageInputGuards {
   std::span<const Proven<bool>> bool_canonical{};
 };
 
+// C13 finite ShapeClass tags for divisor magic words and slice byte lengths
+// (never encodes exact values or [min, max]).
+enum class DivClass : uint8_t {
+  kZero = 0,
+  kReplay = 1,
+  kPosOne = 2,
+  kNegOne = 3,
+  kPow2Pos = 4,
+  kPow2Neg = 5,
+  kI32Magic = 6,
+  kI64Magic = 7,
+};
+
+[[nodiscard]] constexpr DivClass ClassifyDivMagic(
+    uint64_t shift_and_flags) noexcept {
+  const uint64_t err = (shift_and_flags & LambScalar::kDivMagicErrMask) >>
+                       LambScalar::kDivMagicErrShift;
+  if (err != 0) {
+    return err == static_cast<uint64_t>(LambScalar::kDerivedErrSql)
+               ? DivClass::kZero
+               : DivClass::kReplay;
+  }
+  if ((shift_and_flags & LambScalar::kDivMagicPosOne) != 0)
+    return DivClass::kPosOne;
+  if ((shift_and_flags & LambScalar::kDivMagicNegOne) != 0)
+    return DivClass::kNegOne;
+  if ((shift_and_flags & LambScalar::kDivMagicPow2) != 0)
+    return DivClass::kPow2Pos;
+  if ((shift_and_flags & LambScalar::kDivMagicNegPow2) != 0)
+    return DivClass::kPow2Neg;
+  if ((shift_and_flags & LambScalar::kDivMagicHasI32) != 0)
+    return DivClass::kI32Magic;
+  return DivClass::kI64Magic;
+}
+
+enum class SliceLenClass : uint8_t {
+  kEmpty = 0,
+  kTiny1To4 = 1,
+  kInline5To12 = 2,
+  kShort13To16 = 3,
+  kLong = 4,
+};
+
+[[nodiscard]] constexpr SliceLenClass ClassifySliceLen(
+    uint64_t byte_len) noexcept {
+  if (byte_len == 0) return SliceLenClass::kEmpty;
+  if (byte_len <= 4) return SliceLenClass::kTiny1To4;
+  if (byte_len <= 12) return SliceLenClass::kInline5To12;
+  if (byte_len <= 16) return SliceLenClass::kShort13To16;
+  return SliceLenClass::kLong;
+}
+
 // E7b proven-non-overflowing affine integer aggregate factor:
 // SUM(scale_a * x + offset_c) -> scale_a * SUM(x) + offset_c * COUNT(x).
 struct AffineAggFactor {
