@@ -97,10 +97,6 @@ struct HashSpec {
       unsigned bucket_bits, unsigned radix_bits) noexcept {
     return bucket_bits <= kBucketBits && radix_bits <= kRadixBits;
   }
-  [[nodiscard]] constexpr bool CompatibleWith(
-      const HashSpec& other) const noexcept {
-    return *this == other;
-  }
   bool operator==(const HashSpec&) const = default;
 };
 

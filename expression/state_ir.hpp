@@ -332,7 +332,7 @@ struct AggStateLayout {
 };
 
 // Shared open-addressed join hash-table storage records used by
-// `PipelineJoinHashIndex` alongside Tier C0 `ProbeInlineInt64Batch`.
+// `PipelineJoinHashIndex` alongside Tier C0 `ProbeFlatAoS16Batch`.
 // Arena allocation, resize, and spill stay with the owner.
 struct LowProbe {
   struct Entry {
@@ -356,33 +356,13 @@ struct alignas(16) FlatAoS16Slot {
 static_assert(sizeof(FlatAoS16Slot) == 16);
 static_assert(std::is_trivially_copyable_v<FlatAoS16Slot>);
 
-// K12: 16-byte colocated slot carrying a 32-bit entry/row head, 16-bit
-// `HashSpec::Salt16` fingerprint, and 16-bit flags (e.g. L15 1:N chain hint).
-struct alignas(16) FlatAoS16TaggedSlot {
-  static constexpr uint32_t kEmpty = UINT32_MAX;
-  static constexpr uint16_t kFlagHasNext = 1U;
-  int64_t key{0};
-  uint32_t head{kEmpty};
-  uint16_t salt{0};
-  uint16_t flags{0};
-};
-static_assert(sizeof(FlatAoS16TaggedSlot) == 16);
-static_assert(std::is_trivially_copyable_v<FlatAoS16TaggedSlot>);
-
 // K12: 16-slot SwissTable control-byte group (1B H2 tag in [0, 127] from
-// `HashSpec::Tag7`, 0x80 = empty, 0xFE = deleted). Bit `i` of the returned
-// `uint16_t` is set iff `ctrl[i]` matches.
+// `HashSpec::Tag7`, 0x80 = empty). Bit `i` of the returned `uint16_t` is set
+// iff `ctrl[i]` matches.
 struct SwissGroup16 {
   static constexpr size_t kWidth = 16;
   static constexpr uint8_t kEmpty = 0x80U;
-  static constexpr uint8_t kDeleted = 0xFEU;
 
-  [[nodiscard]] static constexpr bool IsEmpty(uint8_t ctrl) noexcept {
-    return ctrl == kEmpty;
-  }
-  [[nodiscard]] static constexpr bool IsFull(uint8_t ctrl) noexcept {
-    return (ctrl & 0x80U) == 0U;
-  }
   [[nodiscard]] static inline uint16_t MatchByte(const uint8_t* ctrl,
                                                  uint8_t needle) noexcept {
 #if defined(__SSE2__)

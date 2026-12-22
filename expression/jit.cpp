@@ -30,7 +30,6 @@
 
 #include "common/constants.hpp"
 #include "common/hash.hpp"
-#include "common/join_hash.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
@@ -13803,97 +13802,6 @@ size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
              : static_cast<size_t>(v);
 }
 }  // namespace
-namespace {
-// Match the scalar probe threshold (4096 buckets * 16B = 64 KiB, above L1)
-// and keep a power-of-two ring of 8 in-flight (heads, keys) prefetches so
-// each key is loaded and hashed once with no inter-group bubble (L7).
-constexpr size_t kProbePrefetchDistance = 8;
-constexpr size_t kProbePrefetchMinMask = 4095;
-static_assert((kProbePrefetchDistance & (kProbePrefetchDistance - 1U)) == 0);
-
-inline size_t ProbeInlineInt64One(const size_t* heads, size_t mask,
-                                  const int64_t* keys, uint64_t hash,
-                                  int64_t needle) noexcept {
-  const size_t start = static_cast<size_t>(hash) & mask;
-  size_t pos = start;
-  for (;;) {
-    const size_t head = heads[pos];
-    if (head == SIZE_MAX) {
-      return SIZE_MAX;
-    }
-    if (keys[pos] == needle) [[likely]] {
-      return head;
-    }
-    pos = (pos + 1U) & mask;
-    if (pos == start) [[unlikely]] {
-      return SIZE_MAX;
-    }
-  }
-}
-
-template <bool kHasSelection>
-void ProbeInlineInt64BatchImpl(const size_t* heads, size_t mask,
-                               const int64_t* keys, const int64_t* column,
-                               const uint32_t* selection, size_t base,
-                               size_t begin, size_t count,
-                               size_t* __restrict out) noexcept {
-  auto load_key = [&](size_t k) noexcept -> int64_t {
-    const size_t ordinal = begin + k;
-    const size_t row =
-        kHasSelection ? static_cast<size_t>(selection[ordinal]) : ordinal;
-    return column[base + row];
-  };
-  if (mask < kProbePrefetchMinMask) {
-    for (size_t i = 0; i < count; ++i) {
-      const int64_t key = load_key(i);
-      const uint64_t h = MixJoinHash(static_cast<uint64_t>(key));
-      out[i] = ProbeInlineInt64One(heads, mask, keys, h, key);
-    }
-    return;
-  }
-  array<uint64_t, kProbePrefetchDistance> ring_hash{};
-  array<int64_t, kProbePrefetchDistance> ring_key{};
-  auto stage_prefetch = [&](size_t k, size_t slot) noexcept {
-    const int64_t key = load_key(k);
-    const uint64_t h = MixJoinHash(static_cast<uint64_t>(key));
-    ring_hash[slot] = h;
-    ring_key[slot] = key;
-    const size_t bucket = static_cast<size_t>(h) & mask;
-    __builtin_prefetch(&heads[bucket], 0, 1);
-    __builtin_prefetch(&keys[bucket], 0, 1);
-  };
-  const size_t pre_end = std::min(count, kProbePrefetchDistance);
-  for (size_t j = 0; j < pre_end; ++j) {
-    stage_prefetch(j, j);
-  }
-  for (size_t i = 0; i < count; ++i) {
-    const size_t slot = i & (kProbePrefetchDistance - 1U);
-    out[i] =
-        ProbeInlineInt64One(heads, mask, keys, ring_hash[slot], ring_key[slot]);
-    // Overflow-safe `i + kProbePrefetchDistance < count` (i < count holds).
-    if (kProbePrefetchDistance < count - i) {
-      stage_prefetch(i + kProbePrefetchDistance, slot);
-    }
-  }
-}
-}  // namespace
-
-void ProbeInlineInt64Batch(const size_t* heads, size_t mask,
-                           const int64_t* keys, const int64_t* column,
-                           const uint32_t* selection, size_t base, size_t begin,
-                           size_t count, size_t* out) noexcept {
-  if (count == 0) {
-    return;
-  }
-  if (selection == nullptr) {
-    ProbeInlineInt64BatchImpl<false>(heads, mask, keys, column, nullptr, base,
-                                     begin, count, out);
-  } else {
-    ProbeInlineInt64BatchImpl<true>(heads, mask, keys, column, selection, base,
-                                    begin, count, out);
-  }
-}
-
 struct JitGroupAggKernel::Impl {
   // Packs the secondary input pointers, offset, and flags so ExecFn takes only
   // 4 register arguments (gids, count, desc, state_buf; zero stack arguments).

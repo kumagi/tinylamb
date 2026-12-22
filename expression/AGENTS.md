@@ -57,7 +57,8 @@ after clearing null-supplying columns via `Column::Projected`.
   remains active until `Tier C0` completes and is retired in Phase 3).
   Standalone `JitProbe` / `EmitProbe` / `EmitProbeBatch` LLVM codegen is
   **deleted** (replaced in Phase 1 by zero-LLVM `Tier C0` AOT C++
-  `ProbeInlineInt64Batch`, `de2b050f`, which also works under LLVM-OFF;
+  `ProbeFlatAoS16Batch` over `FlatAoS16Slot` in `state_ir.hpp`, replacing
+  `ProbeInlineInt64Batch` (`de2b050f`), which also works under LLVM-OFF;
   `JitProbe(kBytes)` and `CompileCallTile`/`RunCallTile` were deleted in
   Phase 0). `CompileFusedSumDouble` is **deleted** (replaced by unified
   `CompileReduceStage` / `RunReduceStage` in Phase 2-J Slice A). The

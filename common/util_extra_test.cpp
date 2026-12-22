@@ -189,8 +189,8 @@ TEST(HashUtilTest, K14HashSpecDisjointSlicesAndCanonicalScalars) {
   EXPECT_TRUE(HashSpec::DisjointFor(32, 16));
   EXPECT_FALSE(HashSpec::DisjointFor(33, 16));
   EXPECT_FALSE(HashSpec::DisjointFor(32, 17));
-  EXPECT_TRUE(HashSpec{}.CompatibleWith(HashSpec{}));
-  EXPECT_FALSE(HashSpec{}.CompatibleWith(HashSpec{.seed = 1}));
+  EXPECT_EQ(HashSpec{}, HashSpec{});
+  EXPECT_NE(HashSpec{}, (HashSpec{.seed = 1}));
 
   EXPECT_EQ(HashDouble64(-0.0), HashDouble64(0.0));
   EXPECT_EQ(HashDouble64(std::bit_cast<double>(0x7FF8000000000001ULL)),

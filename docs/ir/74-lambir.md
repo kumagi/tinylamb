@@ -1075,7 +1075,7 @@ builder.BranchIfAny(tile.failed(), checked_exit, commit);
 3. ORC でコンパイルした関数は ABI と計画世代の互換性を確認してから対応するステージに接続する。生成時間、LLVM の最適化時間、機械語生成時間、保持量を区別して測る。再計画時は変更されたステージだけを再生成し、互換性のあるコードを再利用する。
 4. LLVM 無効ビルド、移行途中の未対応命令、予算不足、生成の見送りでは、同じステージを通常実行する（6.5 の完了後はスカラー式の未対応によるステージ全体の退避をなくす）。実行開始後に戻れるのは 4.13 の処理済み位置と未読出力を保存できる場合だけである。実行時の SQL エラーをコンパイル失敗として再試行しない。
 
-**P5b の接続範囲。** 単純集約の数値引数は LambReduction に保持し、実行時に列対応を確認してから SSA を評価する。`lamb_agg_batches` は引数ごとの評価回数、`lamb_agg_jit_attempts` は LLVM を試した回数で、状態更新の呼び出しとは区別する。複数の数値引数は同一ループで評価し、同じ列・ガード・リテラルを使う同じ式の結果をバッチ内で共有する。引数の融合成功は `lamb_agg_fused_batches`、グループ状態更新の成功は `lamb_group_jit_batches` で測る。符号付き SUM は退避・併合を含めて Int128 で保持し、グループまたはフレーム確定時に範囲を検査する。コンパクト集約は選択後の計算列と元の物理列を同じ更新で扱い、列ごとの行対応を `JitGroupAggSpec::logical` に渡す。 [CodegenBuilder](../../expression/jit.cpp) はコンパクト集約の更新を LLVM IR に直接生成する（Phase 2 で `StageProgram` へ吸収予定）。単独の整数キーハッシュ探索（旧 `JitProbe`/`EmitProbe`/`EmitProbeBatch`）は Phase 1（`de2b050f`）で LLVM 非依存の Tier C0 AOT C++ `ProbeInlineInt64Batch` へ置換・廃止し、探索の命令列を作る `LowProbe::Lower` と集約の中間表現 `LowState` も廃止済みである。既存の呼び出し側は[探索結果・確定・再開の契約](73-execution-contract.md#バッチ制御と式のコード生成)を維持する。現在の生成単位は個別のカーネルで、前後の処理を含めたステージへの展開と中断・再開の統合が残る。
+**P5b の接続範囲。** 単純集約の数値引数は LambReduction に保持し、実行時に列対応を確認してから SSA を評価する。`lamb_agg_batches` は引数ごとの評価回数、`lamb_agg_jit_attempts` は LLVM を試した回数で、状態更新の呼び出しとは区別する。複数の数値引数は同一ループで評価し、同じ列・ガード・リテラルを使う同じ式の結果をバッチ内で共有する。引数の融合成功は `lamb_agg_fused_batches`、グループ状態更新の成功は `lamb_group_jit_batches` で測る。符号付き SUM は退避・併合を含めて Int128 で保持し、グループまたはフレーム確定時に範囲を検査する。コンパクト集約は選択後の計算列と元の物理列を同じ更新で扱い、列ごとの行対応を `JitGroupAggSpec::logical` に渡す。 [CodegenBuilder](../../expression/jit.cpp) はコンパクト集約の更新を LLVM IR に直接生成する（Phase 2 で `StageProgram` へ吸収予定）。単独の整数キーハッシュ探索（旧 `JitProbe`/`EmitProbe`/`EmitProbeBatch`）は Phase 1（`de2b050f`）で LLVM 非依存の Tier C0 AOT C++ `ProbeFlatAoS16Batch` へ置換・廃止し、探索の命令列を作る `LowProbe::Lower` と集約の中間表現 `LowState` も廃止済みである。既存の呼び出し側は[探索結果・確定・再開の契約](73-execution-contract.md#バッチ制御と式のコード生成)を維持する。現在の生成単位は個別のカーネルで、前後の処理を含めたステージへの展開と中断・再開の統合が残る。
 
 ### 6.3 既存 JIT の移行とコードの再利用
 
@@ -1083,7 +1083,7 @@ builder.BranchIfAny(tile.failed(), checked_exit, commit);
 |---|---|
 | `LowControl` | 廃止済み。ステージ内のバッチ制御は演算子の入力条件から `CodegenBuilder::EmitBatch` が直接生成する。各演算子の処理はまだ関数表経由で呼び出す。初期化・配布・確定・公開は Executor の `StageFrame::Run`、文の効果は `ExecuteCommand` が担当する |
 | `JitStageProgram` | P5c で廃止。削除時点で本番の利用者はなかった。P5a の選択と射影の融合を複数出力に拡張した。P5b は集約引数を SSA に束縛し、コンパクト集約の状態更新を別に生成する |
-| [LowProbe と JitGroupAggSpec](../../expression/state_ir.hpp) | 単独 `JitProbe`/`EmitProbe` は Phase 1（`de2b050f`）で廃止し Tier C0 AOT C++ `ProbeInlineInt64Batch` へ移行済み（`LowProbe` は `Entry`/`InsertResult`/`Slice` のみ保持）。`EmitGroupAgg` はスロットごとの集約仕様を受け取り（Phase 2 で `StageProgram` へ吸収予定）、入力と状態のアドレスは実行時に渡す。確保・再配置・退避は所有者が行う |
+| [LowProbe と JitGroupAggSpec](../../expression/state_ir.hpp) | 単独 `JitProbe`/`EmitProbe` は Phase 1（`de2b050f`）で廃止し Tier C0 AOT C++ `ProbeFlatAoS16Batch` へ移行済み（`LowProbe` は `Entry`/`InsertResult`/`Slice` のみ保持）。`EmitGroupAgg` はスロットごとの集約仕様を受け取り（Phase 2 で `StageProgram` へ吸収予定）、入力と状態のアドレスは実行時に渡す。確保・再配置・退避は所有者が行う |
 | 式の `BytecodeProgram` | `AST` を意味の基準として維持しつつ、スカラー式をステージの SSA 命令に一本化する（6.5）。全式の対応と短命クエリでの通常実行速度を確認した段階で、`BytecodeProgram` を吸収して削除する |
 
 **複数列の射影。** 単独の射影と選択に続く射影で同じ生成器を使い、計算列を一つの LLVM ループで評価する。出力を公開する前に失敗した場合は、通常評価で列順と行順を保って再生する。

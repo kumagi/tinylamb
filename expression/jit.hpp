@@ -236,18 +236,6 @@ class JitInt64Kernels {
   bool cache_hit_{false};
 };
 
-// Tier C0 AOT C++ batch probe for single-column inline INT64 open-addressed
-// linear-probing join hash tables (`heads[0..mask]`, `keys[0..mask]`, empty
-// sentinel `SIZE_MAX`, `mask + 1` a power of two). Uses an 8-slot prefetch
-// ring when `mask >= 4095` (64 KiB, above L1) and runs identically with or
-// without LLVM JIT (zero JIT compilation). Inputs may alias each other;
-// `out[0..count)` must be disjoint from all inputs. Output for NULL rows is
-// ignored by the consumer, which applies its own NULL policy.
-void ProbeInlineInt64Batch(const size_t* heads, size_t mask,
-                           const int64_t* keys, const int64_t* column,
-                           const uint32_t* selection, size_t base, size_t begin,
-                           size_t count, size_t* out) noexcept;
-
 // Whole-Stage LLVM ORC JIT kernel that fuses all `specs.size()` grouped
 // aggregate updates into a single pass over `gids[0..count)` over packed
 // `AggStateLayout` per-group records in `state_buf` (8-byte aligned, stride

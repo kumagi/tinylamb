@@ -413,7 +413,7 @@ PartitionState は常駐、分割済み、再読み込み中の三状態を持�
 
 | 演算・状態 | キー形式・ハッシュ | 所有・課金 | Combine / Finalize と公開 | 破棄 |
 |---|---|---|---|---|
-| `OocHashBuildSink`（整数単一キー） | `KeyMode::kInt64` + `LowProbe`（`Entry`/`InsertResult`/`Slice`）/ `ProbeInlineInt64Batch`（Tier C0 AOT C++）/ `BuildInt64Parallel` | ワーカー別 `DataChunk` / `PartitionAccount` + `QueryMemoryGrant` | バケット範囲分割の無ロック並列構築、動的フィルタ公開後に `finalized=true` | `OocHashJoinContext` 終了時または spill 移行時 |
+| `OocHashBuildSink`（整数単一キー） | `KeyMode::kInt64` + `LowProbe`（`Entry`/`InsertResult`/`Slice`）/ `ProbeFlatAoS16Batch`（Tier C0 AOT C++、`FlatAoS16Slot`）/ `BuildInt64Parallel` | ワーカー別 `DataChunk` / `PartitionAccount` + `QueryMemoryGrant` | バケット範囲分割の無ロック並列構築、動的フィルタ公開後に `finalized=true` | `OocHashJoinContext` 終了時または spill 移行時 |
 | `OocHashBuildSink`（複合・文字列キー） | `TupleDataCollection` + `ooc::HashTupleKeys`（16-bit salt） | ワーカー別 `TupleDataCollection` + `PartitionAccount` | `BuildTupleJoinIndexFromCollection` でキー列のみ並列ハッシュ・分割バケット鎖構築（全列復元なし） | `build_tuples` / `build_tuple_ptrs` 解放時 |
 | `OocGroupAggSink` | 固定幅の集約状態（≤16列）/ `TupleRowLayout` / 汎用 `Row` | ワーカー別ハッシュ表 + `PartitionAccount` + `QueryMemoryGrant` | グループ ID 解決と状態更新を分離、並列 `Combine` 後に `Finalize` で公開 | `workers_` クリア・spill 退避時 |
 | `OocDistinctSink` | `DistinctFlatIndex` + 予算上限付き int64 前段フィルタ / `RecursivePartitioner` | ワーカー別 `LocalBatchCache` | ワーカー別一意行統合またはパーティション葉セット公開 | `Finalize` の `workers_.clear()` 時 |
@@ -600,12 +600,12 @@ EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立�
 | `lamb_project_jit_batches` | 単独の射影カーネルの呼び出し回数。副問い合わせを短絡する左辺の評価を含む。桁あふれで破棄した分も含む |
 | `lamb_fused_jit_batches` | 融合結果を採用したバッチ数。全行を除外した場合も含む。個別の 2 カウンタには重複計上しない |
 | `lamb_agg_batches` / `lamb_agg_jit_attempts` | 集約引数を SSA で評価した延べバッチ数と、うち LLVM を試した回数。Combine で各ワーカーの数を一度だけ実行サマリに加える |
-| `jit_probe_batches` | 整数キーのハッシュ結合でバッチ探索（Tier C0 AOT C++ `ProbeInlineInt64Batch`；旧 LLVM `JitProbe`/`EmitProbe`/`EmitProbeBatch` は Phase 1 `de2b050f` で廃止、カウンタ名は互換維持）が実行した探索窓の数。1 回の上限は 64 行。重複チェーンの続きを返すだけの呼び出しや個別のバケット探索は含めない |
+| `jit_probe_batches` | 整数キーのハッシュ結合でバッチ探索（Tier C0 AOT C++ `ProbeFlatAoS16Batch`；旧 LLVM `JitProbe`/`EmitProbe`/`EmitProbeBatch` は Phase 1 `de2b050f` で廃止、カウンタ名は互換維持）が実行した探索窓の数。1 回の上限は 64 行。重複チェーンの続きを返すだけの呼び出しや個別のバケット探索は含めない |
 | `jit_group_agg` | コンパクト集約の更新カーネルの呼び出し回数。通常処理に戻すために完了件数 0 を返した場合も含む。メモリ確保失敗は計上せずエラーを伝える |
 
-[LowProbe と JitGroupAggSpec](../../expression/state_ir.hpp) は、ハッシュ表の共有レイアウト型（`LowProbe::{Entry, InsertResult, Slice}`）と、集約スロットごとの演算・入力の扱いを指定する。整数単一キーのバッチ探索は LLVM 非依存の Tier C0 AOT C++ 関数 `ProbeInlineInt64Batch`（[jit.hpp](../../expression/jit.hpp)）が担い、[CodegenBuilder](../../expression/jit.cpp) は `JitGroupAggSpec` から LLVM IR を直接生成する（Phase 2 で `StageProgram` へ吸収予定）。配列やアリーナの所有、表の拡張、退避は呼び出し側が担う。
+[LowProbe と JitGroupAggSpec](../../expression/state_ir.hpp) は、ハッシュ表の共有レイアウト型（`LowProbe::{Entry, InsertResult, Slice}`）と、集約スロットごとの演算・入力の扱いを指定する。整数単一キーのバッチ探索は LLVM 非依存の Tier C0 AOT C++ 関数 `ProbeFlatAoS16Batch`（[state_ir.hpp](../../expression/state_ir.hpp)）が担い、[CodegenBuilder](../../expression/jit.cpp) は `JitGroupAggSpec` から LLVM IR を直接生成する（Phase 2 で `StageProgram` へ吸収予定）。配列やアリーナの所有、表の拡張、退避は呼び出し側が担う。
 
-- `ProbeInlineInt64Batch`（旧 `JitProbe`/`EmitProbe`/`EmitProbeBatch` を Phase 1 `de2b050f` で置換、LLVM-OFF でも動作）は、列の基点と選択ベクトル（有無で unswitch）から物理行を求め、`MixJoinHash`・8 スロット先読みリング（`mask >= 4095`）・線形走査でバケット先頭とキー一致を照合する（`count == 0` は no-op、非一致または満杯一周時は `SIZE_MAX` を返し添字・チェーン更新に使わない）。整数キーの挿入（`LinkInt64Inline`）はキー、行番号、以前のチェーン先頭を格納してから新しい先頭を公開し、並列構築では担当区間を越える前に `LowProbe::InsertResult::kOverflow` で戻り、区間外はワーカー完了後に処理する。可変長キーの探索・挿入は C++ 経路で長さとバイト列を比較する（`JitProbe(kBytes)` は Phase 0 で廃止済み）。再配置のたびに変わるアドレスは引数で渡し、探索のための LLVM コンパイルは行わない。
+- `ProbeFlatAoS16Batch`（旧 `JitProbe`/`EmitProbe`/`EmitProbeBatch` を Phase 1 `de2b050f` で置換した `ProbeInlineInt64Batch` を Phase 2 `K12` で `FlatAoS16Slot` へ移行、LLVM-OFF でも動作）は、列の基点と選択ベクトル（有無で unswitch）から物理行を求め、`HashInt64`（または事前計算ハッシュ）・8 スロット先読みリング（`mask >= 4095`）・線形走査でバケット先頭とキー一致を照合する（`count == 0` は no-op、非一致または満杯一周時は `SIZE_MAX` を返し添字・チェーン更新に使わない）。整数キーの挿入（`LinkInt64Inline`）はキー、行番号、以前のチェーン先頭を格納してから新しい先頭を公開し、並列構築では担当区間を越える前に `LowProbe::InsertResult::kOverflow` で戻り、区間外はワーカー完了後に処理する。可変長キーの探索・挿入は C++ 経路で長さとバイト列を比較する（`JitProbe(kBytes)` は Phase 0 で廃止済み）。再配置のたびに変わるアドレスは引数で渡し、探索のための LLVM コンパイルは行わない。
 - `EmitGroupAgg` が生成するループは、計算済みの密な列を論理行で、元の列を物理行で参照する。NULL ビットは対応する列と同じ添字で読む。COUNT、SUM、AVG の和と件数、MIN、MAX の候補を計算し、全検査の成功後にだけ値、件数、型タグを書き込む。件数のオーバーフロー時はその行の手前までの完了件数を返す。再開時に先行する集約を二重に更新しない。同じ入力の繰り返しをまとめて処理するときは、論理行順、同じ行では集約スロット順で最初のエラーを選び、失敗した繰り返し全体を未反映に保つ。件数が INT64 の上限を超えた場合も、確定済みの区間を維持し、未反映の区間から通常処理でエラーを確定する。
 - [JIT キャッシュ](../../expression/jit_runtime.hpp) は容量制限による追い出しと、`kColumnar` の `ScopedReclaimHook` による回収を区別する。メモリ圧迫時はキャッシュだけが所有する生成済みコードを対象とし、ロックを解いてから ORC の資源を破棄する。検索対象から外れても実行側の参照があれば課金を継続する。
 - ORC は生成済みの LLVM IR をコンパイルする。結合の重複チェーン展開、ハッシュ表の拡張と所有権、メモリ許可、退避、MVCC、集約の結合と確定は C++ が担当する。固定幅のグループキーは 16 列まで、コンパクト集約は対応する数値型などの 32 状態までを対象とする。文字列のグループ化など対象外の型や LLVM が利用できない場合は同じ演算子の汎用実装を使う。

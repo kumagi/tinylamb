@@ -34,7 +34,6 @@
 #endif
 
 #include "common/constants.hpp"
-#include "common/join_hash.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
@@ -2738,12 +2737,13 @@ TEST(JitTest, JitKernelRejectsWrongAccessorAndOutputArity) {
 }
 
 TEST(JitTest, BatchProbeUsesPhysicalRowMappingAndBase) {
-  const size_t heads[] = {11, SIZE_MAX, SIZE_MAX, SIZE_MAX};
-  const int64_t keys[] = {0, 0, 0, 0}, input[] = {1, 0, -9};
+  FlatAoS16Slot slots[4]{};
+  slots[HashSpec::Bucket(HashInt64(0), 3)] = {.key = 0, .head = 11};
+  const int64_t input[] = {1, 0, -9};
   const uint32_t sel[] = {1, 0, 1, 0};
   size_t out[3]{};
 
-  ProbeInlineInt64Batch(heads, 3, keys, input, sel, 1, 1, 3, out);
+  ProbeFlatAoS16Batch(slots, 3, input, sel, 1, 1, 3, out);
 
   EXPECT_EQ(out[0], 11U);
   EXPECT_EQ(out[1], SIZE_MAX);
@@ -3711,16 +3711,15 @@ TEST(JitTest, DisableEnvFlagsTreatFalsyZeroAsEnabled) {
 }
 
 TEST(JitTest, FullProbeStopsAfterOneCycleWithoutWriting) {
-  size_t heads[] = {0, 1};
-  int64_t keys[] = {11, 22};
+  FlatAoS16Slot slots[] = {{.key = 11, .head = 0}, {.key = 22, .head = 1}};
   const int64_t miss = 33;
   size_t out = 0;
 
-  ProbeInlineInt64Batch(heads, 1, keys, &miss, nullptr, 0, 0, 1, &out);
+  ProbeFlatAoS16Batch(slots, 1, &miss, nullptr, 0, 0, 1, &out);
 
   EXPECT_EQ(out, SIZE_MAX);
-  EXPECT_EQ(heads[0], 0U);
-  EXPECT_EQ(heads[1], 1U);
+  EXPECT_EQ(slots[0].head, 0U);
+  EXPECT_EQ(slots[1].head, 1U);
 }
 
 TEST(JitTest, WeightedRowsComposeSelectionAndCommitWholeRuns) {
@@ -5129,7 +5128,7 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
   EXPECT_TRUE(saw_int_ga);
   EXPECT_TRUE(saw_exact_ga);
 
-  // Inline INT64 probing is Tier C0 AOT C++ ProbeInlineInt64Batch and emits
+  // Inline INT64 probing is Tier C0 AOT C++ ProbeFlatAoS16Batch and emits
   // zero LLVM modules.
   EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".pre.ll").empty());
   EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".ll").empty());
@@ -5376,40 +5375,38 @@ TEST(JitTest, Step0ArenaStageStopsBeforeLaterOomAndRewindsDirtyLanes) {
 }
 
 TEST(JitTest, Step0ProbeBatchPrefetchBoundaries) {
-  auto link_key = [](std::vector<size_t>& heads, size_t mask,
-                     std::vector<int64_t>& keys,
+  auto link_key = [](std::vector<FlatAoS16Slot>& slots, size_t mask,
                      std::vector<LowProbe::Entry>& entries, size_t entry,
                      size_t row, uint64_t hash, int64_t key) {
-    const size_t start = hash & mask;
+    const size_t start = HashSpec::Bucket(hash, mask);
     size_t pos = start;
-    while (heads[pos] != SIZE_MAX && keys[pos] != key) {
+    while (slots[pos].head != FlatAoS16Slot::kEmpty && slots[pos].key != key) {
       pos = (pos + 1) & mask;
       ASSERT_NE(pos, start);
     }
-    const size_t head = heads[pos];
-    keys[pos] = key;
+    const size_t head = static_cast<size_t>(slots[pos].head);
+    slots[pos] = {.key = key, .head = entry};
     entries[entry] = {row, head};
-    heads[pos] = entry;
   };
 
   for (size_t mask : {size_t{15}, size_t{4095}}) {
     const size_t cap = mask + 1;
-    std::vector<size_t> heads(cap, SIZE_MAX);
-    std::vector<int64_t> keys(cap, 0);
+    std::vector<FlatAoS16Slot> slots(cap);
     std::vector<LowProbe::Entry> entries(cap / 2);
     for (size_t e = 0; e < entries.size(); ++e) {
       const int64_t k = static_cast<int64_t>(e * 7 - 100);
-      link_key(heads, mask, keys, entries, e, e,
-               MixJoinHash(static_cast<uint64_t>(k)), k);
+      link_key(slots, mask, entries, e, e, HashInt64(k), k);
     }
     auto expected_head = [&](int64_t k) -> size_t {
-      const size_t start = MixJoinHash(static_cast<uint64_t>(k)) & mask;
+      const size_t start = HashSpec::Bucket(HashInt64(k), mask);
       size_t pos = start;
-      while (heads[pos] != SIZE_MAX && keys[pos] != k) {
+      while (slots[pos].head != FlatAoS16Slot::kEmpty && slots[pos].key != k) {
         pos = (pos + 1) & mask;
         if (pos == start) return SIZE_MAX;
       }
-      return heads[pos];
+      return slots[pos].head == FlatAoS16Slot::kEmpty
+                 ? SIZE_MAX
+                 : static_cast<size_t>(slots[pos].head);
     };
     for (size_t count : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{9},
                          size_t{15}, size_t{16}, size_t{17}, size_t{63},
@@ -5427,10 +5424,10 @@ TEST(JitTest, Step0ProbeBatchPrefetchBoundaries) {
       std::vector<size_t> out_dense(std::max<size_t>(count, 1), 12345);
       std::vector<size_t> out_sel(std::max<size_t>(count, 1), 12345);
 
-      ProbeInlineInt64Batch(heads.data(), mask, keys.data(), col.data(),
-                            nullptr, kBase, kBegin, count, out_dense.data());
-      ProbeInlineInt64Batch(heads.data(), mask, keys.data(), col.data(),
-                            sel.data(), kBase, kBegin, count, out_sel.data());
+      ProbeFlatAoS16Batch(slots.data(), mask, col.data(), nullptr, kBase,
+                          kBegin, count, out_dense.data());
+      ProbeFlatAoS16Batch(slots.data(), mask, col.data(), sel.data(), kBase,
+                          kBegin, count, out_sel.data());
       for (size_t i = 0; i < count; ++i) {
         EXPECT_EQ(out_dense[i], expected_head(col[kBase + kBegin + i]))
             << "mask=" << mask << " count=" << count << " i=" << i;
@@ -5443,16 +5440,14 @@ TEST(JitTest, Step0ProbeBatchPrefetchBoundaries) {
   // Full 4096-slot table on the prefetch path still returns SIZE_MAX on miss.
   {
     constexpr size_t kMask = 4095;
-    std::vector<size_t> heads(kMask + 1);
-    std::vector<int64_t> keys(kMask + 1);
+    std::vector<FlatAoS16Slot> slots(kMask + 1);
     for (size_t i = 0; i <= kMask; ++i) {
-      heads[i] = i;
-      keys[i] = static_cast<int64_t>(i);
+      slots[i] = {.key = static_cast<int64_t>(i), .head = i};
     }
     std::vector<int64_t> misses(17, -999999);
     std::vector<size_t> out(17, 0);
-    ProbeInlineInt64Batch(heads.data(), kMask, keys.data(), misses.data(),
-                          nullptr, 0, 0, 17, out.data());
+    ProbeFlatAoS16Batch(slots.data(), kMask, misses.data(), nullptr, 0, 0, 17,
+                        out.data());
     for (size_t v : out) EXPECT_EQ(v, SIZE_MAX);
   }
 }
@@ -6267,23 +6262,20 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
   }
   std::array<std::vector<size_t>, 3> found;
   for (size_t t = 0; t < kTiers.size(); ++t) {
-    std::vector<size_t> heads(kBucketMask + 1, SIZE_MAX);
-    std::vector<int64_t> keys(kBucketMask + 1, 0);
+    std::vector<FlatAoS16Slot> slots(kBucketMask + 1);
     std::vector<LowProbe::Entry> entries(32);
     for (size_t i = 0; i < 32; ++i) {
       const int64_t k = probe_col[i * 2];
-      size_t pos = MixProbeKey(k) & kBucketMask;
-      while (heads[pos] != SIZE_MAX && keys[pos] != k) {
+      size_t pos = HashSpec::Bucket(MixProbeKey(k), kBucketMask);
+      while (slots[pos].head != FlatAoS16Slot::kEmpty && slots[pos].key != k) {
         pos = (pos + 1) & kBucketMask;
       }
-      keys[pos] = k;
-      entries[i] = {i + 10, heads[pos]};
-      heads[pos] = i;
+      entries[i] = {i + 10, static_cast<size_t>(slots[pos].head)};
+      slots[pos] = {.key = k, .head = i};
     }
     found[t].assign(probe_col.size(), 0);
-    ProbeInlineInt64Batch(heads.data(), kBucketMask, keys.data(),
-                          probe_col.data(), nullptr, 0, 0, probe_col.size(),
-                          found[t].data());
+    ProbeFlatAoS16Batch(slots.data(), kBucketMask, probe_col.data(), nullptr, 0,
+                        0, probe_col.size(), found[t].data());
 
     if (ExactF64Sum::CanUseTwoSum()) {
       const uint32_t gids[] = {0, 0, 0};
@@ -13280,12 +13272,11 @@ TEST(JitTest, K12FlatAoS16ProbeAndSwissGroup16) {
   // Full table wrap-around terminates cleanly with SIZE_MAX.
   const FlatAoS16Slot full[2] = {{.key = 1, .head = 0}, {.key = 2, .head = 1}};
   EXPECT_EQ(ProbeFlatAoS16One(full, 1, HashInt64(3), 3), SIZE_MAX);
-  EXPECT_EQ(sizeof(FlatAoS16TaggedSlot), 16U);
 
   std::array<uint8_t, SwissGroup16::kWidth> ctrl{};
   ctrl.fill(SwissGroup16::kEmpty);
   ctrl[0] = 0x2AU;
-  ctrl[3] = SwissGroup16::kDeleted;
+  ctrl[3] = 0x55U;
   ctrl[7] = 0x2AU;
   ctrl[15] = 0x2AU;
   EXPECT_EQ(SwissGroup16::MatchTag(ctrl.data(), 0x2AU),
@@ -13294,25 +13285,20 @@ TEST(JitTest, K12FlatAoS16ProbeAndSwissGroup16) {
   EXPECT_EQ(SwissGroup16::MatchEmpty(ctrl.data()),
             static_cast<uint16_t>(
                 0xFFFFU & ~((1U << 0) | (1U << 3) | (1U << 7) | (1U << 15))));
-  EXPECT_TRUE(SwissGroup16::IsFull(ctrl[0]));
-  EXPECT_FALSE(SwissGroup16::IsFull(ctrl[3]));
-  EXPECT_TRUE(SwissGroup16::IsEmpty(ctrl[1]));
 }
 
-TEST(JitTest, ProbeInlineInt64BatchDirectAndPrefetchRingZeroLlvm) {
+TEST(JitTest, ProbeFlatAoS16BatchDirectAndPrefetchRingZeroLlvm) {
   const uint64_t compiles_before = jit_detail::TotalJitCompilesForTest();
   // count == 0 must never dereference any pointer.
-  ProbeInlineInt64Batch(nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0,
-                        nullptr);
+  ProbeFlatAoS16Batch(nullptr, 0, nullptr, nullptr, 0, 0, 0, nullptr);
 
-  auto ref_probe = [](const std::vector<size_t>& heads, size_t mask,
-                      const std::vector<int64_t>& keys, int64_t needle) {
-    const size_t start =
-        static_cast<size_t>(MixJoinHash(static_cast<uint64_t>(needle))) & mask;
+  auto ref_probe = [](const std::vector<FlatAoS16Slot>& slots, size_t mask,
+                      int64_t needle) -> size_t {
+    const size_t start = HashSpec::Bucket(HashInt64(needle), mask);
     size_t pos = start;
     do {
-      if (heads[pos] == SIZE_MAX) return SIZE_MAX;
-      if (keys[pos] == needle) return heads[pos];
+      if (slots[pos].head == FlatAoS16Slot::kEmpty) return SIZE_MAX;
+      if (slots[pos].key == needle) return static_cast<size_t>(slots[pos].head);
       pos = (pos + 1U) & mask;
     } while (pos != start);
     return SIZE_MAX;
@@ -13320,14 +13306,13 @@ TEST(JitTest, ProbeInlineInt64BatchDirectAndPrefetchRingZeroLlvm) {
 
   for (const size_t cap : {size_t{4}, size_t{4096}}) {
     const size_t mask = cap - 1U;
-    std::vector<size_t> heads(cap, SIZE_MAX);
-    std::vector<int64_t> keys(cap, 0);
+    std::vector<FlatAoS16Slot> slots(cap);
     auto insert = [&](int64_t k, size_t head) {
-      size_t pos =
-          static_cast<size_t>(MixJoinHash(static_cast<uint64_t>(k))) & mask;
-      while (heads[pos] != SIZE_MAX) pos = (pos + 1U) & mask;
-      heads[pos] = head;
-      keys[pos] = k;
+      size_t pos = HashSpec::Bucket(HashInt64(k), mask);
+      while (slots[pos].head != FlatAoS16Slot::kEmpty) {
+        pos = (pos + 1U) & mask;
+      }
+      slots[pos] = {.key = k, .head = head};
     };
     insert(INT64_MIN, 101);
     insert(INT64_MAX, 202);
@@ -13360,29 +13345,30 @@ TEST(JitTest, ProbeInlineInt64BatchDirectAndPrefetchRingZeroLlvm) {
       std::vector<size_t> out_dense(n, 0xDEAD);
       std::vector<size_t> out_sel(n, 0xDEAD);
 
-      ProbeInlineInt64Batch(heads.data(), mask, keys.data(), col.data(),
-                            nullptr, kBase, kBegin, n, out_dense.data());
-      ProbeInlineInt64Batch(heads.data(), mask, keys.data(), col.data(),
-                            sel.data(), kBase, kBegin, n, out_sel.data());
+      ProbeFlatAoS16Batch(slots.data(), mask, col.data(), nullptr, kBase,
+                          kBegin, n, out_dense.data());
+      ProbeFlatAoS16Batch(slots.data(), mask, col.data(), sel.data(), kBase,
+                          kBegin, n, out_sel.data());
 
       for (size_t i = 0; i < n; ++i) {
-        EXPECT_EQ(out_dense[i],
-                  ref_probe(heads, mask, keys, col[kBase + kBegin + i]))
+        EXPECT_EQ(out_dense[i], ref_probe(slots, mask, col[kBase + kBegin + i]))
             << "cap=" << cap << " n=" << n << " i=" << i;
         EXPECT_EQ(out_sel[i],
-                  ref_probe(heads, mask, keys, col[kBase + sel[kBegin + i]]))
+                  ref_probe(slots, mask, col[kBase + sel[kBegin + i]]))
             << "cap=" << cap << " n=" << n << " i=" << i;
       }
     }
   }
 
   // Full table terminates after one cycle with SIZE_MAX for a missing key.
-  const std::array<size_t, 4> full_heads{10, 20, 30, 40};
-  const std::array<int64_t, 4> full_keys{1, 2, 3, 4};
+  const std::array<FlatAoS16Slot, 4> full_slots{{{.key = 1, .head = 10},
+                                                 {.key = 2, .head = 20},
+                                                 {.key = 3, .head = 30},
+                                                 {.key = 4, .head = 40}}};
   const std::array<int64_t, 2> probe_keys{3, 99};
   std::array<size_t, 2> full_out{0, 0};
-  ProbeInlineInt64Batch(full_heads.data(), 3, full_keys.data(),
-                        probe_keys.data(), nullptr, 0, 0, 2, full_out.data());
+  ProbeFlatAoS16Batch(full_slots.data(), 3, probe_keys.data(), nullptr, 0, 0, 2,
+                      full_out.data());
   EXPECT_EQ(full_out[0], 30U);
   EXPECT_EQ(full_out[1], SIZE_MAX);
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before);
