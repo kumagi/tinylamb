@@ -77,7 +77,17 @@ class ExactF64Sum {
   // Integer lanes are held separately until finalization. Include their
   // contribution before rounding without modifying a reusable window state.
   [[nodiscard]] double RoundWith(double extra) const {
-    if (extra == 0.0) return Round();
+    if (extra == 0.0) {
+      constexpr uint8_t kSpecial =
+          kNan | kPosInf | kNegInf | kFinitePosOverflow | kFiniteNegOverflow;
+      if (base_ == kEmpty && (flags_ & kSpecial) == 0) {
+        const bool extra_neg = (std::bit_cast<uint64_t>(extra) >> 63) != 0;
+        const uint8_t merged_flags = static_cast<uint8_t>(
+            flags_ | (extra_neg ? kSeen : (kSeen | kNonNegativeZero)));
+        return merged_flags == kSeen ? -0.0 : 0.0;
+      }
+      return Round();
+    }
     auto merged = *this;
     merged.Add(extra);
     return merged.Round();

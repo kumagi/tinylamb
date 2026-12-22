@@ -2137,5 +2137,52 @@ TEST(StageOptTest, StageProgramRejectsDuplicateErrorBarrier) {
   EXPECT_FALSE(sp.ValidFor(nullptr, projs));
 }
 
+TEST(StageOptTest, ExactF64SumRoundWithSignedZeroMatchesAddThenRound) {
+  auto bits = [](double d) { return std::bit_cast<uint64_t>(d); };
+  auto check = [&](const ExactF64Sum& s, const char* label) {
+    for (const double extra : {0.0, -0.0}) {
+      ExactF64Sum copy = s;
+      copy.Add(extra);
+      const double expected = copy.Round();
+      const double actual = s.RoundWith(extra);
+      if (std::isnan(expected)) {
+        EXPECT_TRUE(std::isnan(actual)) << label;
+      } else {
+        EXPECT_EQ(bits(actual), bits(expected))
+            << label << " extra_neg=" << std::signbit(extra);
+      }
+    }
+  };
+
+  ExactF64Sum empty;
+  ExactF64Sum neg_zero;
+  neg_zero.Add(-0.0);
+  ExactF64Sum pos_zero;
+  pos_zero.Add(0.0);
+  ExactF64Sum cancelled;
+  cancelled.Add(1.0);
+  cancelled.Add(-1.0);
+  ExactF64Sum nan_sum;
+  nan_sum.Add(std::numeric_limits<double>::quiet_NaN());
+  ExactF64Sum pinf;
+  pinf.Add(std::numeric_limits<double>::infinity());
+  ExactF64Sum ninf;
+  ninf.Add(-std::numeric_limits<double>::infinity());
+
+  check(empty, "empty");
+  check(neg_zero, "neg_zero");
+  check(pos_zero, "pos_zero");
+  check(cancelled, "cancelled");
+  check(nan_sum, "nan");
+  check(pinf, "pinf");
+  check(ninf, "ninf");
+  EXPECT_TRUE(std::signbit(empty.RoundWith(-0.0)));
+  EXPECT_FALSE(std::signbit(empty.RoundWith(0.0)));
+  EXPECT_TRUE(std::signbit(neg_zero.RoundWith(-0.0)));
+  EXPECT_FALSE(std::signbit(neg_zero.RoundWith(0.0)));
+  EXPECT_FALSE(std::signbit(pos_zero.RoundWith(-0.0)));
+  EXPECT_FALSE(std::signbit(cancelled.RoundWith(-0.0)));
+}
+
 }  // namespace
 }  // namespace tinylamb
