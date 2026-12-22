@@ -9421,13 +9421,20 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
       IrDumpCapture dump;
       auto kernel = JitInt64Kernels::CompileStage(prog);
       ASSERT_TRUE(kernel);
+      const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
       const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+      ASSERT_EQ(pres.size(), 1U);
       ASSERT_EQ(opts.size(), 1U);
       ExpectCommonIrInvariants(opts[0], "divmagic.imm");
       EXPECT_EQ(opts[0].find(" sdiv "), std::string::npos);
       EXPECT_EQ(opts[0].find(" srem "), std::string::npos);
       if (d == 2 || d == 8 || d == (int64_t{1} << 62)) {
-        EXPECT_EQ(opts[0].find(" mul "), std::string::npos) << opts[0];
+        // Tier B IndVarSimplify may rewrite the outer 64-row strip-mine IV
+        // `count - blk` as `count + mul(indvar, -64)`; verify zero `mul` in
+        // .pre.ll and zero i128/vector multiplies in .ll.
+        EXPECT_EQ(pres[0].find(" mul "), std::string::npos) << pres[0];
+        EXPECT_EQ(opts[0].find(" mul i128"), std::string::npos) << opts[0];
+        EXPECT_EQ(opts[0].find(" mul <"), std::string::npos) << opts[0];
       }
       const int64_t bad_x = (d == -1) ? INT64_MIN : 7;
       const uint64_t null_mask = 1ULL;
@@ -12157,6 +12164,503 @@ TEST(JitTest, CastInt64ToDateGuardedLowerBoundRejectsBeforeYearOne) {
   EXPECT_EQ(out_v[0], -719161);
   EXPECT_EQ(kv->RunStage(&bad_vin, nullptr, nullptr, kN, out_v.data(), &nf_v),
             UINT64_MAX);
+}
+
+TEST(JitTest, DisableOptEnvIsolatesAllThreeJitCaches) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Layout = LowProbe::Layout;
+  const ScopedEnvVar clear_opt("TINYLAMB_JIT_DISABLE_OPT", "0");
+  const ScopedEnvVar clear_tier("TINYLAMB_JIT_TIER", nullptr);
+  const LambScalar stage(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {918273645});
+  const JitGroupAggSpec ga_specs[] = {
+      {.kind = JitStageAggKind::kMaxInt64,
+       .meta_kind_byte = 1,
+       .nullable = true},
+      {.kind = JitStageAggKind::kMinInt64,
+       .meta_kind_byte = 1,
+       .nullable = false},
+      {.kind = JitStageAggKind::kCountStar},
+  };
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+  ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
+  ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  const uint64_t before = jit_detail::TotalJitCompilesForTest();
+
+  {
+    const ScopedEnvVar disable_opt("TINYLAMB_JIT_DISABLE_OPT", "1");
+    EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+    ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
+    ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  }
+  const uint64_t after_disabled = jit_detail::TotalJitCompilesForTest();
+  EXPECT_EQ(after_disabled - before, 3U);
+
+  EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
+  ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
+  ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), after_disabled);
+}
+
+TEST(JitTest, JitStatsJsonRecordsSixStageCompileUsAndExecutions) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  IrDumpCapture dump;
+  const LambScalar hot_stage(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {773311});
+  const LambScalar cold_stage(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {773312});
+  auto hot = JitInt64Kernels::CompileStage(hot_stage);
+  auto cold = JitInt64Kernels::CompileStage(cold_stage);
+  ASSERT_TRUE(hot);
+  ASSERT_TRUE(cold);
+
+  std::vector<int64_t> xs(32, 5), out(32, 0);
+  uint64_t nf = ~0ULL;
+  const LambScalar::Input in{xs.data(), nullptr};
+  ASSERT_EQ(hot->RunStage(&in, nullptr, nullptr, 16, out.data(), &nf), 16U);
+  ASSERT_EQ(hot->RunStage(&in, nullptr, nullptr, 32, out.data(), &nf), 32U);
+  ASSERT_EQ(hot->RunStage(&in, nullptr, nullptr, 0, out.data(), &nf), 0U);
+  jit_detail::FlushJitStatsForTest();
+
+  const auto stats_path =
+      dump.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  ASSERT_TRUE(std::filesystem::exists(stats_path));
+  std::ifstream ifs(stats_path);
+  const std::string body((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+  EXPECT_NE(body.find("\"schema\":1"), std::string::npos) << body;
+  EXPECT_NE(body.find("\"tag\":\"tinylamb_scalar_stage\""), std::string::npos)
+      << body;
+  EXPECT_NE(body.find("\"tier\":\"B\""), std::string::npos) << body;
+  EXPECT_NE(body.find("\"compiled\":1,\"executed\":2,\"rows\":48"),
+            std::string::npos)
+      << body;
+  EXPECT_NE(body.find("\"compiled\":1,\"executed\":0,\"rows\":0"),
+            std::string::npos)
+      << body;
+  for (const char* key :
+       {"\"tm\":", "\"ir_build\":", "\"verify\":", "\"middle_end\":",
+        "\"backend\":", "\"jitlink\":", "\"total\":"}) {
+    EXPECT_NE(body.find(key), std::string::npos) << key << " in " << body;
+  }
+}
+
+TEST(JitTest, DivMagicFrameSlotSinksErrorsAndUsesPow2Simd) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  auto make_prog = [](bool is_mod) {
+    LambScalar p;
+    p.code = {
+        {kInput, 0, 0, {}, ValueType::kInt64},
+        {kFrameSlot, 0, 0, {}, ValueType::kInt64},
+        LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kDivMagicI64, 0,
+                                      0, ValueType::kInt64),
+        is_mod ? LambScalar::Inst{kBinary, 0, 1, BinaryOperation::kModulo,
+                                  ValueType::kInt64}
+               : LambScalar::Inst{kCallBuiltin,
+                                  0,
+                                  1,
+                                  {},
+                                  ValueType::kInt64,
+                                  {},
+                                  ScalarFunctionId::kDiv,
+                                  2},
+    };
+    p.SyncSlotCounts();
+    return p;
+  };
+  constexpr size_t kN = 141;
+  std::vector<int64_t> xs(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    xs[i] = static_cast<int64_t>(i) * 13 - 700;
+  }
+  xs[0] = INT64_MIN;
+  xs[1] = INT64_MAX;
+  xs[2] = -1;
+  xs[3] = 0;
+  xs[4] = 1;
+  xs[5] = -(int64_t{1} << 62);
+  xs[6] = (int64_t{1} << 62) - 1;
+  const LambScalar::Input in{xs.data(), nullptr};
+  std::vector<int64_t> out_s(kN), out_v(kN);
+  std::vector<uint64_t> nf_s((kN + 63) / 64), nf_v((kN + 63) / 64);
+
+  for (const bool is_mod : {false, true}) {
+    const LambScalar prog = make_prog(is_mod);
+    ASSERT_TRUE(prog.Valid());
+    const LambScalar* ps[] = {&prog};
+    StageProgram sp = StageProgram::Build(nullptr, ps);
+    PlanStageRegions(sp);
+    ASSERT_TRUE(sp.rof_planned);
+
+    IrDumpCapture dump_s;
+    auto ks = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(ks);
+    const auto pres_s =
+        dump_s.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pres_s.size(), 1U);
+    const auto inner_s =
+        ExtractIrFunction(pres_s[0], "tinylamb_scalar_stage_inner");
+    ASSERT_FALSE(inner_s.empty());
+    EXPECT_EQ(AnalyzeNaturalLoops(inner_s).max_exits, 1U) << inner_s;
+
+    IrDumpCapture dump_v;
+    auto kv = JitInt64Kernels::CompileStage(prog, nullptr, {}, &sp);
+    ASSERT_TRUE(kv);
+    const auto pres_v =
+        dump_v.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pres_v.size(), 1U);
+    EXPECT_NE(pres_v[0].find("dm.pow2.t:"), std::string::npos);
+
+    for (const int64_t d :
+         {int64_t{2}, int64_t{4}, int64_t{8}, int64_t{1} << 62, int64_t{3},
+          int64_t{-4}, int64_t{1}, INT64_MIN}) {
+      std::array<int64_t, 3> frame{d, 0, 0};
+      ASSERT_TRUE(PopulateLambDerivedFrame(prog, frame));
+      std::fill(nf_s.begin(), nf_s.end(), ~0ULL);
+      std::fill(nf_v.begin(), nf_v.end(), ~0ULL);
+      ASSERT_EQ(ks->RunStage(&in, frame.data(), nullptr, kN, out_s.data(),
+                             nf_s.data()),
+                kN)
+          << "d=" << d << " mod=" << is_mod;
+      ASSERT_EQ(kv->RunStage(&in, frame.data(), nullptr, kN, out_v.data(),
+                             nf_v.data()),
+                kN)
+          << "d=" << d << " mod=" << is_mod;
+      for (size_t i = 0; i < kN; ++i) {
+        const int64_t exp = is_mod ? (xs[i] % d) : (xs[i] / d);
+        EXPECT_EQ(out_s[i], exp) << "scalar d=" << d << " i=" << i;
+        EXPECT_EQ(out_v[i], exp) << "simd d=" << d << " i=" << i;
+      }
+      for (const uint64_t w : nf_s) EXPECT_EQ(w, 0ULL);
+      for (const uint64_t w : nf_v) EXPECT_EQ(w, 0ULL);
+    }
+
+    // Division by 0 and INT64_MIN / -1 (or % -1) must report SQL error
+    // (UINT64_MAX); d = -1 without INT64_MIN must succeed.
+    for (const int64_t d : {int64_t{0}, int64_t{-1}}) {
+      std::array<int64_t, 3> frame{d, 0, 0};
+      ASSERT_TRUE(PopulateLambDerivedFrame(prog, frame));
+      EXPECT_EQ(ks->RunStage(&in, frame.data(), nullptr, kN, out_s.data(),
+                             nf_s.data()),
+                UINT64_MAX)
+          << "d=" << d << " mod=" << is_mod;
+      EXPECT_EQ(kv->RunStage(&in, frame.data(), nullptr, kN, out_v.data(),
+                             nf_v.data()),
+                UINT64_MAX)
+          << "d=" << d << " mod=" << is_mod;
+    }
+    {
+      const LambScalar::Input in_no_min{xs.data() + 1, nullptr};
+      std::array<int64_t, 3> frame{-1, 0, 0};
+      ASSERT_TRUE(PopulateLambDerivedFrame(prog, frame));
+      ASSERT_EQ(ks->RunStage(&in_no_min, frame.data(), nullptr, kN - 1,
+                             out_s.data(), nf_s.data()),
+                kN - 1);
+      ASSERT_EQ(kv->RunStage(&in_no_min, frame.data(), nullptr, kN - 1,
+                             out_v.data(), nf_v.data()),
+                kN - 1);
+      for (size_t i = 0; i < kN - 1; ++i) {
+        const int64_t exp = is_mod ? 0 : -xs[i + 1];
+        EXPECT_EQ(out_s[i], exp) << "scalar d=-1 i=" << i;
+        EXPECT_EQ(out_v[i], exp) << "simd d=-1 i=" << i;
+      }
+    }
+  }
+}
+
+TEST(JitTest, C9ZeroNullRmwAndBmScanAndL17SingleK5bReduce) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  IrDumpCapture dump;
+  const LambScalar flt(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kGreaterThan}},
+      {}, {}, {}, {0});
+  const LambScalar prj(
+      {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
+      {}, {551});
+  const LambScalar* ps[] = {&prj};
+  StageProgram sp_f = StageProgram::Build(&flt, ps);
+  PlanStageRegions(sp_f);
+  auto kf_s = JitInt64Kernels::CompileStage(prj, &flt);
+  auto kf_v = JitInt64Kernels::CompileStage(prj, &flt, {}, &sp_f);
+  ASSERT_TRUE(kf_s);
+  ASSERT_TRUE(kf_v);
+
+  for (const char* ext : {".pre.ll", ".ll"}) {
+    for (const auto& ir : dump.ReadMatching("tinylamb_scalar_stage-", ext)) {
+      EXPECT_EQ(ir.find("bm.scan"), std::string::npos);
+      EXPECT_EQ(ir.find("nb.z"), std::string::npos);
+      EXPECT_EQ(ir.find("vn.z"), std::string::npos);
+      EXPECT_EQ(ir.find("vn.hi"), std::string::npos);
+    }
+  }
+
+  // Block 0: 19 passing (l10.mix, leaves cursor=19 unaligned);
+  // Block 1: 64 passing (l10.all straddling word 0 -> word 1, cursor=83);
+  // Block 2: 0 passing (l10.skip, cursor=83);
+  // Tail [192..205): 13 rows, 7 passing (cursor=90, partial word 1).
+  constexpr size_t kN = 205;
+  std::vector<int64_t> fv(kN, 0), pv(kN, 0);
+  std::vector<uint64_t> pnull((kN + 63) / 64, 0);
+  for (size_t i = 0; i < kN; ++i) {
+    pv[i] = static_cast<int64_t>(i) * 3;
+    if (i % 5 == 0 || i == 64 || i == 127 || i == 204)
+      pnull[i >> 6] |= uint64_t{1} << (i & 63U);
+  }
+  for (size_t i = 0; i < 19; ++i) fv[i * 3] = 1;
+  for (size_t i = 64; i < 128; ++i) fv[i] = 1;
+  for (size_t i = 192; i < kN; i += 2) fv[i] = 1;
+  const LambScalar::Input fin{fv.data(), nullptr};
+  const LambScalar::Input pin{pv.data(), pnull.data()};
+  std::vector<uint32_t> id_sel(kN);
+  std::iota(id_sel.begin(), id_sel.end(), 0U);
+  std::vector<int64_t> out_s(kN, -1), out_v(kN, -1);
+  std::vector<uint32_t> rows_s(kN, 0), rows_v(kN, 0);
+  std::vector<uint64_t> nf_s(4, ~0ULL), nf_v(4, ~0ULL);
+
+  // Pass an identity selection vector to `kf_s` so the scalar `stage_gen`
+  // filtered `pending_null` path is exercised alongside dense SIMD `kf_v`.
+  const uint64_t ms =
+      kf_s->RunStage(&pin, nullptr, id_sel.data(), kN, out_s.data(),
+                     nf_s.data(), &fin, nullptr, rows_s.data());
+  const uint64_t mv = kf_v->RunStage(&pin, nullptr, nullptr, kN, out_v.data(),
+                                     nf_v.data(), &fin, nullptr, rows_v.data());
+  ASSERT_EQ(ms, 90U);
+  ASSERT_EQ(mv, 90U);
+  uint64_t exp_nf[2] = {0, 0};
+  size_t k = 0;
+  for (size_t i = 0; i < kN; ++i) {
+    if (fv[i] <= 0) continue;
+    EXPECT_EQ(rows_s[k], i);
+    EXPECT_EQ(rows_v[k], i);
+    const bool is_null = ((pnull[i >> 6] >> (i & 63U)) & 1U) != 0;
+    if (is_null) {
+      exp_nf[k >> 6] |= uint64_t{1} << (k & 63U);
+    } else {
+      EXPECT_EQ(out_s[k], pv[i] + 551);
+      EXPECT_EQ(out_v[k], pv[i] + 551);
+    }
+    ++k;
+  }
+  EXPECT_EQ(nf_s[0], exp_nf[0]);
+  EXPECT_EQ(nf_s[1], exp_nf[1]);
+  EXPECT_EQ(nf_v[0], exp_nf[0]);
+  EXPECT_EQ(nf_v[1], exp_nf[1]);
+
+  // Unfiltered projection: `stage_hot` elides per-row null PHIs and zeroes
+  // ceil(kN / 64) = 4 words without touching the trailing sentinel; `stage_gen`
+  // flushes flat write-only null words across 64-row boundaries + tail.
+  const auto pre_before_kp =
+      dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  auto kp = JitInt64Kernels::CompileStage(prj);
+  ASSERT_TRUE(kp);
+  const auto pre_after_kp =
+      dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  ASSERT_EQ(pre_after_kp.size(), pre_before_kp.size() + 1U);
+  auto has_hot_memset = [](const std::string& ir) {
+    return ir.find("stage_hot.b:") != std::string::npos &&
+           ir.find("@llvm.memset") != std::string::npos;
+  };
+  EXPECT_EQ(std::ranges::count_if(pre_before_kp, has_hot_memset), 0);
+  EXPECT_EQ(std::ranges::count_if(pre_after_kp, has_hot_memset), 1);
+  const LambScalar::Input pin_nn{pv.data(), nullptr};
+  std::vector<int64_t> out_hot(kN, -1), out_warm(kN, -1), out_sel(kN, -1);
+  std::vector<uint64_t> nf_hot(5, ~0ULL), nf_warm(5, ~0ULL), nf_sel(5, ~0ULL);
+  ASSERT_EQ(kp->RunStage(&pin_nn, nullptr, nullptr, kN, out_hot.data(),
+                         nf_hot.data()),
+            kN);
+  ASSERT_EQ(
+      kp->RunStage(&pin, nullptr, nullptr, kN, out_warm.data(), nf_warm.data()),
+      kN);
+  ASSERT_EQ(kp->RunStage(&pin, nullptr, id_sel.data(), kN, out_sel.data(),
+                         nf_sel.data()),
+            kN);
+  for (size_t w = 0; w < 4; ++w) {
+    EXPECT_EQ(nf_hot[w], 0ULL);
+    EXPECT_EQ(nf_warm[w], pnull[w]);
+    EXPECT_EQ(nf_sel[w], pnull[w]);
+  }
+  EXPECT_EQ(nf_hot[4], ~0ULL);
+  EXPECT_EQ(nf_warm[4], ~0ULL);
+  EXPECT_EQ(nf_sel[4], ~0ULL);
+  for (size_t i = 0; i < kN; ++i) {
+    EXPECT_EQ(out_hot[i], pv[i] + 551);
+    if (((pnull[i >> 6] >> (i & 63U)) & 1U) == 0) {
+      EXPECT_EQ(out_warm[i], pv[i] + 551);
+      EXPECT_EQ(out_sel[i], pv[i] + 551);
+    }
+  }
+
+  // L17: unfiltered fused_sum_double reduces the 3 K5b limbs once per tile.
+  const LambScalar dbl_expr(
+      {{kInput, 0, 0, {}, ValueType::kDouble},
+       {kImm, 0, 0, {}, ValueType::kDouble},
+       {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kDouble}},
+      {}, {}, {}, {std::bit_cast<int64_t>(0.25)});
+  auto fs = JitInt64Kernels::CompileFusedSumDouble(dbl_expr);
+  ASSERT_TRUE(fs);
+  const auto fs_pre =
+      dump.ReadMatching("tinylamb_fused_sum_double-", ".pre.ll");
+  ASSERT_EQ(fs_pre.size(), 1U);
+  size_t add_reduces = 0;
+  for (size_t pos = fs_pre[0].find("call i64 @llvm.vector.reduce.add.");
+       pos != std::string::npos;
+       pos = fs_pre[0].find("call i64 @llvm.vector.reduce.add.", pos + 1)) {
+    ++add_reduces;
+  }
+  EXPECT_EQ(add_reduces, 3U);
+
+  constexpr size_t kF = 1093;
+  std::vector<double> dv(kF);
+  ExactF64Sum ref, got;
+  for (size_t i = 0; i < kF; ++i) {
+    dv[i] = (i % 7 == 0) ? -0.25 : (static_cast<double>(i % 97) * 0.1);
+    ref.Add(dv[i] + 0.25);
+  }
+  const LambScalar::Input din{reinterpret_cast<const int64_t*>(dv.data()),
+                              nullptr};
+  ASSERT_EQ(fs->RunFusedSumDouble(&din, nullptr, kF, &got), kF);
+  EXPECT_EQ(std::bit_cast<uint64_t>(got.Round()),
+            std::bit_cast<uint64_t>(ref.Round()));
+}
+
+TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  IrDumpCapture dump;
+
+  // 1. EmitExactAdd handles ±0.0 inline in exact.zero without calling runtime.
+  const JitGroupAggSpec exact_spec[] = {
+      {.kind = Agg::kSumDouble, .lazy_exact_f64 = false, .needs_count = true}};
+  auto ke = JitGroupAggKernel::Compile(exact_spec);
+  ASSERT_TRUE(ke);
+  const auto ga_pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+  ASSERT_EQ(ga_pres.size(), 1U);
+  bool saw_exact_zero = false;
+  for (const auto& blk : ParseIrBlocks(ga_pres[0])) {
+    if (blk.label.starts_with("exact.zero")) {
+      saw_exact_zero = true;
+      EXPECT_EQ(blk.body.find("@TinylambExactAddBits("), std::string::npos);
+    }
+  }
+  EXPECT_TRUE(saw_exact_zero);
+
+  ExactF64Sum sums[3];
+  AggStateBuf es(ke->Layout(), 3);
+  for (size_t g = 0; g < 3; ++g) es.SetExact(g, 0, &sums[g]);
+  const uint32_t zgids[] = {0, 0, 1, 1, 2, 2};
+  const double zvals[] = {-0.0, -0.0, -0.0, 0.0, 0.0, -0.0};
+  const int64_t* zcv[] = {reinterpret_cast<const int64_t*>(zvals)};
+  ASSERT_EQ(ke->Execute(zgids, 6, zcv, nullptr, es.data()), 6U);
+  EXPECT_TRUE(std::signbit(sums[0].Round()));
+  EXPECT_FALSE(std::signbit(sums[1].Round()));
+  EXPECT_FALSE(std::signbit(sums[2].Round()));
+
+  // 2. Single-group K5b SIMD runs for lazy_exact_f64=true when pre-promoted,
+  //    and falls back to inline TwoSum when unpromoted.
+  IrDumpCapture lazy_dump;
+  const JitGroupAggSpec lazy_spec[] = {{.kind = Agg::kSumDouble,
+                                        .nullable = true,
+                                        .lazy_exact_f64 = true,
+                                        .needs_count = true}};
+  auto kl = JitGroupAggKernel::Compile(lazy_spec);
+  ASSERT_TRUE(kl);
+  const auto lpres = lazy_dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+  ASSERT_EQ(lpres.size(), 1U);
+  EXPECT_NE(lpres[0].find("ga.k5b.go:"), std::string::npos);
+  EXPECT_NE(lpres[0].find("@TinylambExactAddWindow3("), std::string::npos);
+
+  constexpr size_t kM = 1300;
+  std::vector<double> lv(kM);
+  std::vector<uint64_t> ln((kM + 63) / 64, 0);
+  ExactF64Sum lref, lgot;
+  int64_t lcnt = 0;
+  for (size_t i = 0; i < kM; ++i) {
+    if (i % 11 == 0) {
+      ln[i >> 6] |= uint64_t{1} << (i & 63U);
+      lv[i] = 0.0;
+      continue;
+    }
+    lv[i] = (i == 1050) ? 1e16 : (i == 1051 ? -1e16 : (i % 2 ? 0.1 : 0.2));
+    lref.Add(lv[i]);
+    ++lcnt;
+  }
+  AggStateBuf ls_prom(kl->Layout(), 1);
+  ls_prom.SetExact(0, 0, &lgot);
+  const int64_t* lcv[] = {reinterpret_cast<const int64_t*>(lv.data())};
+  const uint64_t* lcn[] = {ln.data()};
+  ASSERT_EQ(kl->Execute(nullptr, kM, lcv, lcn, ls_prom.data()), kM);
+  EXPECT_EQ(ls_prom.Tag(0, 0), 5U);
+  EXPECT_EQ(ls_prom.Count(0, 0), lcnt);
+  EXPECT_EQ(std::bit_cast<uint64_t>(lgot.Round()),
+            std::bit_cast<uint64_t>(lref.Round()));
+
+  AggStateBuf ls_inl(kl->Layout(), 1);
+  const double exact_inl[] = {1.0, 2.0, 4.0, 8.0};
+  const int64_t* icv[] = {reinterpret_cast<const int64_t*>(exact_inl)};
+  const uint64_t zero_null = 0;
+  const uint64_t* icn[] = {&zero_null};
+  ASSERT_EQ(kl->Execute(nullptr, 4, icv, icn, ls_inl.data()), 4U);
+  EXPECT_DOUBLE_EQ(ls_inl.F64(0, 0), 15.0);
+  EXPECT_EQ(ls_inl.Count(0, 0), 4);
+
+  AggStateBuf ls_rej(kl->Layout(), 1);
+  const double inexact_inl[] = {0.1, 0.2};
+  const int64_t* rcv[] = {reinterpret_cast<const int64_t*>(inexact_inl)};
+  EXPECT_EQ(kl->Execute(nullptr, 2, rcv, icn, ls_rej.data()), 1U);
+
+  // 3. unit_weight unswitching (loop.w) and state_bytes <= L2 vs > L2.
+  IrDumpCapture w_dump;
+  const JitGroupAggSpec w_specs[] = {
+      {.kind = Agg::kSumInt64, .needs_count = true},
+      {.kind = Agg::kCountStar},
+  };
+  auto kw = JitGroupAggKernel::Compile(w_specs);
+  ASSERT_TRUE(kw);
+  const auto wpres = w_dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+  ASSERT_EQ(wpres.size(), 1U);
+  EXPECT_NE(wpres[0].find("loop.w:"), std::string::npos);
+
+  constexpr size_t kW = 32;
+  std::vector<uint32_t> wgids(kW);
+  std::vector<int64_t> wvals(kW);
+  for (size_t i = 0; i < kW; ++i) {
+    wgids[i] = static_cast<uint32_t>(i & 3U);
+    wvals[i] = static_cast<int64_t>(i) - 10;
+  }
+  const int64_t* wcv[] = {wvals.data(), nullptr};
+  for (const size_t sb : {size_t{0}, TileSizingOptions::kDefaultL2PerCoreBytes,
+                          TileSizingOptions::kDefaultL2PerCoreBytes * 2}) {
+    AggStateBuf ws(kw->Layout(), 4);
+    ASSERT_EQ(kw->Execute(wgids.data(), kW, wcv, nullptr, ws.data(), nullptr, 0,
+                          nullptr, JitGroupAggKernel::Encoding::kExpanded, sb),
+              kW);
+    for (size_t g = 0; g < 4; ++g) {
+      int64_t exp = 0;
+      for (size_t i = g; i < kW; i += 4) exp += wvals[i];
+      EXPECT_EQ(ws.IntTotal(g, 0), exp);
+      EXPECT_EQ(ws.Count(g, 1), 8);
+    }
+  }
+  const uint32_t rgids[] = {0, 1};
+  const int64_t rvals[] = {7, -3};
+  const uint32_t rmult[] = {5, 4};
+  const int64_t* rcv2[] = {rvals, nullptr};
+  AggStateBuf rs(kw->Layout(), 2);
+  ASSERT_EQ(kw->Execute(rgids, 2, rcv2, nullptr, rs.data(), nullptr, 0, rmult,
+                        JitGroupAggKernel::Encoding::kRepresentatives),
+            2U);
+  EXPECT_EQ(rs.IntTotal(0, 0), 35);
+  EXPECT_EQ(rs.IntTotal(1, 0), -12);
+  EXPECT_EQ(rs.Count(0, 1), 5);
+  EXPECT_EQ(rs.Count(1, 1), 4);
 }
 
 }  // namespace tinylamb
