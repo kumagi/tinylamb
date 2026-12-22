@@ -7919,10 +7919,29 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
       }
       return false;
     }
-    if (c0_result.error_row != UINT64_MAX ||
-        (c0_st.GetCode() != StatusCode::kInvalidArgument &&
-         c0_st.GetCode() != StatusCode::kNotImplemented &&
-         c0_st.GetCode() != StatusCode::kMemoryLimitExceeded)) {
+    if (c0_st.GetCode() == StatusCode::kQueryCanceled) {
+      rows.clear();
+      return c0_st;
+    }
+    if (c0_result.error_row < n) {
+      // Tier C0 reports row-level failures with a generic StatusCode and empty
+      // message; replay the first failing logical row through the interpreter
+      // to preserve the exact StatusCode and diagnostic message.
+      const uint32_t err_phys =
+          input.MapRow(static_cast<uint32_t>(c0_result.error_row));
+      TileView err_tile = input;
+      err_tile.SetSelection(&err_phys, 1);
+      const Status replay_st = InterpretStageRows(
+          filter, err_tile, arena ? &*arena : nullptr,
+          [](size_t, std::span<const Value>) { return Status::kSuccess; });
+      if (!replay_st.ok()) {
+        rows.clear();
+        return replay_st;
+      }
+      if (arena) arena->Reset();
+    } else if (c0_st.GetCode() != StatusCode::kInvalidArgument &&
+               c0_st.GetCode() != StatusCode::kNotImplemented &&
+               c0_st.GetCode() != StatusCode::kMemoryLimitExceeded) {
       rows.clear();
       return c0_st;
     }
