@@ -2808,6 +2808,77 @@ TEST_F(PlanTest, WaveE1SearchEffectiveDopAndRowBytesAndBudgetSplit) {
   EXPECT_EQ(budget_4, budget_1 / 4);
 }
 
+TEST_F(PlanTest, EffectiveEstimatedRowBytesResolvesAliases) {
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(
+            ctx, Schema("AliasFact", {Column("id", ValueType::kInt64),
+                                      Column("payload", ValueType::kVarChar,
+                                             Constraint(), 2000)})));
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value("short_val")}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(ctx, "AliasFact"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("AliasFact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("AliasFact"));
+  // Measured width: 16 (header) + (8 + 8) (id) + (9 + 8) (payload) == 49,
+  // raised to floor 64 — whereas unmeasured VARCHAR(2000) estimates 1024B+.
+  constexpr size_t kFloor = 32;
+  constexpr size_t kExpectedMeasured = 16 + (8 + 8) + (9 + 8);
+
+  QueryData q;
+  q.aliases_["a"] = "AliasFact";
+  q.aliases_["b"] = "AliasFact";
+
+  // Forward alias: schema carries alias "a", maps keyed by physical name.
+  cascades::RuleContext phys_ctx;
+  phys_ctx.query = &q;
+  phys_ctx.tables["AliasFact"] = tbl;
+  phys_ctx.statistics["AliasFact"] = stats;
+  const Schema aliased_sc(
+      "", {Column(ColumnName("a", "id"), ValueType::kInt64),
+           Column(ColumnName("a", "payload"), ValueType::kVarChar, Constraint(),
+                  2000)});
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(phys_ctx, aliased_sc, kFloor),
+            kExpectedMeasured);
+
+  // Reverse alias: schema carries physical FullScanPlan name, maps keyed by
+  // query aliases "a"/"b" (matches OptimizeQuery's rctx layout).
+  cascades::RuleContext alias_ctx;
+  alias_ctx.query = &q;
+  alias_ctx.tables["a"] = tbl;
+  alias_ctx.tables["b"] = tbl;
+  alias_ctx.statistics["a"] = stats;
+  alias_ctx.statistics["b"] = stats;
+  EXPECT_EQ(
+      cascades::EffectiveEstimatedRowBytes(alias_ctx, tbl->GetSchema(), kFloor),
+      kExpectedMeasured);
+
+  // Fallback without QueryData: match aliased entry by Table::GetSchema().Name.
+  alias_ctx.query = nullptr;
+  EXPECT_EQ(
+      cascades::EffectiveEstimatedRowBytes(alias_ctx, tbl->GetSchema(), kFloor),
+      kExpectedMeasured);
+
+  // Unrelated empty qualifier must not guess across tables.
+  const Schema unqual_sc(
+      "", {Column("payload", ValueType::kVarChar, Constraint(), 2000)});
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(alias_ctx, unqual_sc, kFloor),
+            kFloor);
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 TEST_F(PlanTest, WaveE1SearchReviewRuleAndIndexFixes) {
   // 2 & 4 & 7. Pinned-key und:ci IndexScan, SkipScanDistinct DESC/und:ci, and
   // clustered und:ci FullScan must not falsely satisfy binary ordering.

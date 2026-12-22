@@ -56,6 +56,7 @@
 #include "plan/merge_join_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/sample_plan.hpp"
 #include "plan/search/order_fsm.hpp"
@@ -2700,6 +2701,83 @@ double ComputeCombinedStartup(const LE& e, const PlanAlternative& alt,
   return std::min(total_cost, sum_startup);
 }
 
+std::pair<const TableStatistics*, const Table*> ResolveStatsAndTable(
+    const RuleContext& context, const std::string& rel) {
+  if (rel.empty()) {
+    return {nullptr, nullptr};
+  }
+  const auto lookup_pair = [&](const std::string& key)
+      -> std::pair<const TableStatistics*, const Table*> {
+    const TableStatistics* st = nullptr;
+    const Table* tbl = nullptr;
+    if (const auto sit = context.statistics.find(key);
+        sit != context.statistics.end() && sit->second != nullptr) {
+      st = sit->second.get();
+    }
+    if (const auto tit = context.tables.find(key);
+        tit != context.tables.end() && tit->second != nullptr) {
+      tbl = tit->second.get();
+    }
+    return {st, tbl};
+  };
+  auto [st, tbl] = lookup_pair(rel);
+  if (st != nullptr && tbl != nullptr) {
+    return {st, tbl};
+  }
+  // Forward alias lookup: schema carries query alias (e.g. "a"), while
+  // statistics/tables may be keyed by physical table name (e.g. "fact").
+  if (context.query != nullptr) {
+    if (const auto ait = context.query->aliases_.find(rel);
+        ait != context.query->aliases_.end() && ait->second != rel) {
+      const auto [ast, atbl] = lookup_pair(ait->second);
+      if (st == nullptr) {
+        st = ast;
+      }
+      if (tbl == nullptr) {
+        tbl = atbl;
+      }
+      if (st != nullptr && tbl != nullptr) {
+        return {st, tbl};
+      }
+    }
+    // Reverse alias lookup: schema carries physical table name (e.g. from
+    // FullScanPlan), while statistics/tables are keyed by query alias.
+    // Pick the lexicographically smallest matching alias for determinism.
+    std::string best_key;
+    for (const auto& [alias, phys] : context.query->aliases_) {
+      if (!IdentifierEquals(phys, rel) ||
+          (!best_key.empty() && alias >= best_key)) {
+        continue;
+      }
+      const auto [ast, atbl] = lookup_pair(alias);
+      if (ast != nullptr && atbl != nullptr) {
+        best_key = alias;
+        st = ast;
+        tbl = atbl;
+      }
+    }
+    if (!best_key.empty()) {
+      return {st, tbl};
+    }
+  }
+  // Fallback when query context is absent (e.g. direct unit-test RuleContext):
+  // match an aliased entry in context.tables by physical table schema name.
+  std::string best_key;
+  for (const auto& [key, tptr] : context.tables) {
+    if (tptr == nullptr || !IdentifierEquals(tptr->GetSchema().Name(), rel) ||
+        (!best_key.empty() && key >= best_key)) {
+      continue;
+    }
+    const auto sit = context.statistics.find(key);
+    if (sit != context.statistics.end() && sit->second != nullptr) {
+      best_key = key;
+      st = sit->second.get();
+      tbl = tptr.get();
+    }
+  }
+  return {st, tbl};
+}
+
 }  // namespace
 
 size_t EstimateSchemaRowBytes(const Schema& schema, size_t floor_bytes) {
@@ -2726,25 +2804,29 @@ size_t EffectiveEstimatedRowBytes(const RuleContext& context,
   if (!context.statistics.empty()) {
     size_t measured_total = 16;
     bool any_measured = false;
+    std::string cached_rel;
+    const TableStatistics* cached_st = nullptr;
+    const Table* cached_tbl = nullptr;
     for (size_t i = 0; i < schema.ColumnCount(); ++i) {
       const Column& c = schema.GetColumn(i);
-      const std::string rel(!c.Name().schema.empty()
-                                ? std::string_view(c.Name().schema)
-                                : schema.Name());
+      const std::string_view rel(!c.Name().schema.empty()
+                                     ? std::string_view(c.Name().schema)
+                                     : schema.Name());
+      if (rel != cached_rel) {
+        cached_rel.assign(rel);
+        std::tie(cached_st, cached_tbl) =
+            ResolveStatsAndTable(context, cached_rel);
+      }
       size_t w = 0;
-      if (const auto sit = context.statistics.find(rel);
-          sit != context.statistics.end() && sit->second != nullptr) {
-        if (const auto tit = context.tables.find(rel);
-            tit != context.tables.end() && tit->second != nullptr) {
-          const int off =
-              tit->second->GetSchema().Offset(ColumnName(c.Name().name));
-          if (off >= 0 && static_cast<size_t>(off) < sit->second->Columns()) {
-            const double avg_w =
-                sit->second->Column(static_cast<size_t>(off)).AvgWidthBytes();
-            if (avg_w > 0.0 && std::isfinite(avg_w)) {
-              w = static_cast<size_t>(std::ceil(avg_w)) + 8;
-              any_measured = true;
-            }
+      if (cached_st != nullptr && cached_tbl != nullptr) {
+        const int off =
+            cached_tbl->GetSchema().Offset(ColumnName(c.Name().name));
+        if (off >= 0 && static_cast<size_t>(off) < cached_st->Columns()) {
+          const double avg_w =
+              cached_st->Column(static_cast<size_t>(off)).AvgWidthBytes();
+          if (avg_w > 0.0 && std::isfinite(avg_w)) {
+            w = static_cast<size_t>(std::ceil(avg_w)) + 8;
+            any_measured = true;
           }
         }
       }
