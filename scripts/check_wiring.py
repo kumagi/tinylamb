@@ -450,7 +450,8 @@ class Finding:
     return (self.header, self.symbol, self.category)
 
 
-# Grounded in live `7c4cde52` / `ac3bddba` (180 entries across 17 governed headers).
+# Grounded in live `opt/unified-v3` @ `d5f8c2e0` (174 entries across 17 governed
+# headers; 0 due G0, down from 191 at `7c4cde52`).
 # Strictly monotonic-decreasing: never add entries or bump `due_phase`.
 # `due_phase` is the gate by which the item MUST be deleted or wired:
 #   0 = Phase 0 (G0), 1 = Phase 1 (G1), 2 = Phase 2 (G2),
@@ -473,25 +474,19 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("executor/detail/cost_model.hpp", "PlanCost::IsFinite", "zero_caller"): AllowEntry(1, "wire", "1-S shared PlanCost validation"),
     ("executor/detail/cost_model.hpp", "PredicateRank", "zero_caller"): AllowEntry(1, "wire", "1-C Hellerstein-Stonebraker predicate ordering"),
     # --- executor/detail/rpt_transfer_graph.hpp ---
-    ("executor/detail/rpt_transfer_graph.hpp", "RptGraphEdge::u_est_ndv", "never_written"): AllowEntry(0, "wire", "0-C2/0-J2 populate from HighScan::column_ndv"),
-    ("executor/detail/rpt_transfer_graph.hpp", "RptGraphEdge::v_est_ndv", "never_written"): AllowEntry(0, "wire", "0-C2/0-J2 populate from HighScan::column_ndv"),
-    ("executor/detail/rpt_transfer_graph.hpp", "RptGraphNode::est_ndv", "never_written"): AllowEntry(0, "wire", "0-C2/0-J2 populate in rpt_transfer_pass.cpp"),
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::components_solved", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::root_node", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
     # --- expression/jit.hpp ---
     ("expression/jit.hpp", "JitGroupAggKernel::AggCount", "zero_caller"): AllowEntry(2, "delete", "2-J retires standalone JitGroupAggKernel"),
     ("expression/jit.hpp", "JitGroupAggKernel::CompileMilliseconds", "zero_caller"): AllowEntry(2, "delete", "2-J retires standalone JitGroupAggKernel (use jit_stats)"),
     ("expression/jit.hpp", "JitGroupAggKernel::RecordBytes", "zero_caller"): AllowEntry(2, "wire", "0-J2/2-J state_bytes sizing or retire with JitGroupAggKernel"),
-    ("expression/jit.hpp", "JitInt64Kernels::CompileCallTile", "zero_caller"): AllowEntry(0, "delete", "0-J2 delete unused kCallTile JIT stub"),
     ("expression/jit.hpp", "JitInt64Kernels::CompileMilliseconds", "zero_caller"): AllowEntry(1, "wire", "1-J wire into EXPLAIN/telemetry (currently benchmark-only)"),
-    ("expression/jit.hpp", "JitInt64Kernels::RunCallTile", "zero_caller"): AllowEntry(0, "delete", "0-J2 delete unused kCallTile JIT stub"),
     # --- expression/lamb_facts.hpp ---
     ("expression/lamb_facts.hpp", "ReprFacts::alias_set", "unused_field"): AllowEntry(1, "wire", "1-J U4c G5 ReprAndAlias"),
     ("expression/lamb_facts.hpp", "ReprFacts::alignment", "unused_field"): AllowEntry(1, "wire", "1-J U4c G5 64B alignment"),
     ("expression/lamb_facts.hpp", "ReprFacts::slice_zero_padded", "unused_field"): AllowEntry(1, "wire", "1-J U4c G5 slice_zero_padded"),
     ("expression/lamb_facts.hpp", "ReprFacts::tail_padding_bytes", "unused_field"): AllowEntry(1, "wire", "1-J U4c G5 64B tail padding"),
     ("expression/lamb_facts.hpp", "IntRange::IsBoolCanonical", "zero_caller"): AllowEntry(1, "wire", "1-J U4c G2 DataFacts"),
-    ("expression/lamb_facts.hpp", "IntRange::IsFull", "zero_caller"): AllowEntry(1, "wire", "1-J U4c G2 DataFacts"),
     # --- expression/stage_opt.hpp ---
     ("expression/stage_opt.hpp", "FusionSpan::begin_node", "unused_field"): AllowEntry(2, "wire", "2-J L1/L2 maximal fusion"),
     ("expression/stage_opt.hpp", "FusionSpan::end_node", "unused_field"): AllowEntry(2, "wire", "2-J L1/L2 maximal fusion"),
@@ -506,6 +501,7 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/stage_opt.hpp", "CodecAggPlan::weighted_const_or_rle", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
     ("expression/stage_opt.hpp", "CodecPredPlan::empty_only", "write_only"): AllowEntry(3, "wire", "3-J C3 codec predicate pushdown"),
     ("expression/stage_opt.hpp", "CodecPredPlan::requires_exception_patches", "write_only"): AllowEntry(3, "wire", "3-J C3 codec predicate pushdown"),
+    ("expression/stage_opt.hpp", "CodecStagePlan::boundary_ok", "write_only"): AllowEntry(3, "wire", "3-J C1-C7 StageProgram integration (dummy caller removed in 0-J2)"),
     ("expression/stage_opt.hpp", "CodecStagePlan::dict_functors", "write_only"): AllowEntry(3, "wire", "3-J C1-C7 StageProgram integration"),
     ("expression/stage_opt.hpp", "CodecStagePlan::hoist", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
     ("expression/stage_opt.hpp", "CodecStagePlan::pin_plan", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
@@ -516,7 +512,9 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/stage_opt.hpp", "ConditionalAggMask::is_count_one", "write_only"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
     ("expression/stage_opt.hpp", "ConditionalAggMask::pred_id", "write_only"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
     ("expression/stage_opt.hpp", "ConditionalAggMask::zero_on_false", "write_only"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
-    ("expression/stage_opt.hpp", "DictFunctorPlan::invalidates_order_and_uniqueness", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
+    ("expression/stage_opt.hpp", "DictFunctorPlan::invalidates_order", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
+    ("expression/stage_opt.hpp", "DictFunctorPlan::invalidates_uniqueness", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
+    ("expression/stage_opt.hpp", "DictFunctorPlan::monotonicity", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
     ("expression/stage_opt.hpp", "DictFunctorPlan::observe_err_on_referenced_only", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
     ("expression/stage_opt.hpp", "DictFunctorPlan::simd_shuffle_16", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
     ("expression/stage_opt.hpp", "DictFunctorPlan::u64_bitset_pred", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
@@ -529,13 +527,14 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/stage_opt.hpp", "ScalarInstFacts::bool_canonical", "write_only"): AllowEntry(1, "wire", "1-J EmitRegion<W> G2 consumer"),
     ("expression/stage_opt.hpp", "ScalarInstFacts::double_range", "write_only"): AllowEntry(1, "wire", "1-J EmitRegion<W> G2 consumer"),
     ("expression/stage_opt.hpp", "ScalarInstFacts::error_state", "write_only"): AllowEntry(1, "wire", "1-J EmitRegion<W> G4 consumer"),
+    ("expression/stage_opt.hpp", "ScalarInstFacts::error_strength", "write_only"): AllowEntry(1, "wire", "1-J EmitRegion<W> G4 consumer"),
     ("expression/stage_opt.hpp", "ScalarInstFacts::error_suppressed", "write_only"): AllowEntry(1, "wire", "1-J EmitRegion<W> E3 consumer"),
     ("expression/stage_opt.hpp", "ScalarInstFacts::in_range_match", "write_only"): AllowEntry(1, "wire", "1-J E15 direct kInRange rewrite"),
     ("expression/stage_opt.hpp", "ScalarInstFacts::int_range", "write_only"): AllowEntry(1, "wire", "1-J EmitRegion<W> G2 consumer"),
     ("expression/stage_opt.hpp", "ScalarInstFacts::narrow_signed_bits", "write_only"): AllowEntry(1, "wire", "1-J/3-J E4/L21 narrow SIMD"),
-    ("expression/stage_opt.hpp", "ScalarInstFacts::null_state", "write_only"): AllowEntry(1, "wire", "1-J C9/EmitRegion<W> null elision"),
     ("expression/stage_opt.hpp", "ScalarInstFacts::permissive_conj_maskable", "write_only"): AllowEntry(1, "wire", "1-J E3/G4 permissive conjunct"),
     ("expression/stage_opt.hpp", "ScalarInstFacts::pow2_shift", "write_only"): AllowEntry(1, "wire", "1-J E19 pow2 shift lowering"),
+    ("expression/stage_opt.hpp", "ScalarInstFacts::range_strength", "write_only"): AllowEntry(1, "wire", "1-J EmitRegion<W> G2 consumer"),
     ("expression/stage_opt.hpp", "ScalarInstFacts::true_only", "write_only"): AllowEntry(1, "wire", "1-J E1 true-only lowering"),
     ("expression/stage_opt.hpp", "ScopeHoistPlan::observe_err_on_active_only", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
     ("expression/stage_opt.hpp", "ScopeHoistPlan::scopes", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
@@ -563,14 +562,13 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/stage_opt.hpp", "CombineConditionalAggResult", "zero_caller"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
     ("expression/stage_opt.hpp", "ComputeCacheAwareTileRows", "zero_caller"): AllowEntry(1, "wire", "1-J L5a tile sizing (or internalize)"),
     ("expression/stage_opt.hpp", "FinalizeAffineSum", "zero_caller"): AllowEntry(2, "wire", "2-J E7b affine SUM factoring"),
-    ("expression/stage_opt.hpp", "OptimizeLambScalar", "zero_caller"): AllowEntry(0, "delete", "0-J2 delete unused wrapper"),
+    ("expression/stage_opt.hpp", "PlanCodecStage", "zero_caller"): AllowEntry(3, "wire", "3-J C1-C7 StageProgram integration (dummy caller removed in 0-J2)"),
     ("expression/stage_opt.hpp", "PlanConjunctOrder", "zero_caller"): AllowEntry(2, "wire", "2-J S1 conjunct ordering"),
     ("expression/stage_opt.hpp", "PlanDictCodeJoin", "zero_caller"): AllowEntry(3, "wire", "3-J C7 dict-code join"),
     ("expression/stage_opt.hpp", "PlanDictFunctorLut", "zero_caller"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
     ("expression/stage_opt.hpp", "PlanPredicateClusters", "zero_caller"): AllowEntry(2, "wire", "2-J S2 predicate clustering"),
     ("expression/stage_opt.hpp", "PlanScopeHoist", "zero_caller"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
     ("expression/stage_opt.hpp", "PlanSinkGcmLateAndPin", "zero_caller"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
-    ("expression/stage_opt.hpp", "ProveOverflowFree", "zero_caller"): AllowEntry(0, "delete", "0-J2 internalize into stage_opt.cpp"),
     ("expression/stage_opt.hpp", "ShouldRematAcrossCut", "zero_caller"): AllowEntry(2, "wire", "2-J L14 rematerialization across ROF cut"),
     ("expression/stage_opt.hpp", "TryExtractConditionalAggMask", "zero_caller"): AllowEntry(2, "wire", "2-J K9 conditional agg mask"),
     ("expression/stage_opt.hpp", "TryFactorAffineSum", "zero_caller"): AllowEntry(2, "wire", "2-J E7b affine SUM factoring"),
@@ -605,23 +603,11 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("plan/join_order/dphyp.hpp", "DpHypOptions::cost_fn", "never_written"): AllowEntry(1, "wire", "1-C wire cost_fn into RelDpHypSolver"),
     ("plan/join_order/dphyp.hpp", "RelDpHypResult::pairs_evaluated", "write_only"): AllowEntry(1, "wire", "1-C DPhyp EXPLAIN/telemetry or drop"),
     ("plan/join_order/dphyp.hpp", "RelDpHypResult::visits", "write_only"): AllowEntry(1, "wire", "1-C DPhyp EXPLAIN/telemetry or drop"),
-    ("plan/join_order/dphyp.hpp", "ConflictRule", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete legacy DpHypSolver adapter"),
-    ("plan/join_order/dphyp.hpp", "DpHypResult", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete legacy DpHypSolver adapter"),
-    ("plan/join_order/dphyp.hpp", "DpHypSolver", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete legacy DpHypSolver adapter"),
-    ("plan/join_order/dphyp.hpp", "DpHypSolver::SolveGooGreedy", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete legacy DpHypSolver adapter"),
-    ("plan/join_order/dphyp.hpp", "DpJoinNode", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete legacy DpHypSolver adapter"),
-    ("plan/join_order/dphyp.hpp", "HyperEdge", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete legacy DpHypSolver adapter"),
-    ("plan/join_order/dphyp.hpp", "HyperGraph", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete legacy DpHypSolver adapter"),
-    ("plan/join_order/dphyp.hpp", "HyperGraph::EdgeApplicable", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete legacy DpHypSolver adapter"),
-    ("plan/join_order/dphyp.hpp", "HyperGraph::Neighborhood", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete legacy DpHypSolver adapter"),
     ("plan/join_order/dphyp.hpp", "RelHyperGraph::EdgeApplicable", "zero_caller"): AllowEntry(1, "wire", "1-C DPhyp >64-table/non-inner or delete"),
     ("plan/join_order/dphyp.hpp", "RelHyperGraph::Neighborhood", "zero_caller"): AllowEntry(1, "wire", "1-C DPhyp >64-table/non-inner or delete"),
     # --- plan/search/order_fsm.hpp ---
     ("plan/search/order_fsm.hpp", "BasicOrderingEquivalenceSet::Equivalent", "zero_caller"): AllowEntry(3, "wire", "3-C order DFSA or delete"),
     ("plan/search/order_fsm.hpp", "BasicOrderingEquivalenceSet::Find", "zero_caller"): AllowEntry(3, "wire", "3-C order DFSA or delete"),
-    ("plan/search/order_fsm.hpp", "FunctionalDep", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete unused string order_fsm alias"),
-    ("plan/search/order_fsm.hpp", "OrderKeySpec", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete unused string order_fsm alias"),
-    ("plan/search/order_fsm.hpp", "OrderingEquivalenceSet", "zero_caller"): AllowEntry(0, "delete", "0-C2 delete unused string order_fsm alias"),
     # --- table/pax_chunk/pax_chunk.hpp ---
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::dbl_max", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::dbl_min", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
@@ -631,9 +617,6 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("table/pax_chunk/pax_chunk.hpp", "DeserializePaxNativeBlock", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
     ("table/pax_chunk/pax_chunk.hpp", "GetPaxNativeSchemeHistogram", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
     ("table/pax_chunk/pax_chunk.hpp", "ResetPaxNativeSchemeHistogram", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
-    # --- table/stats/extended_stats.hpp ---
-    ("table/stats/extended_stats.hpp", "ExtendedStats::dependencies", "unused_field"): AllowEntry(0, "delete", "0-C2 remove unused field until Phase 2 Stats v9"),
-    ("table/stats/extended_stats.hpp", "ExtendedStats::joint_ndv", "unused_field"): AllowEntry(0, "delete", "0-C2 remove unused field until Phase 2 Stats v9"),
     # --- table/tlcs_file.hpp ---
     ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::allow_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
     ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::dbl_max", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
