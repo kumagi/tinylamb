@@ -16,10 +16,11 @@
 
 #include "common/platform/random.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
-#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/plan_cache.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 
@@ -276,6 +277,97 @@ std::vector<std::vector<std::vector<Value>>> ExecuteAll(
   return per_query;
 }
 
+std::string RunExtendedPspDifferential(Gen& g, Database& db, int* compared) {
+  const auto clear_caches = [] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  };
+  const ScopeExit cleanup(clear_caches);
+
+  {
+    TransactionContext ctx = db.BeginContext();
+    if (!RunSql(db, ctx, "CREATE TABLE d (id INT64, k INT64, tag INT64);")) {
+      return "";
+    }
+    std::string ins = "INSERT INTO d VALUES ";
+    for (int i = 0; i < 40; ++i) {
+      if (i > 0) ins += ", ";
+      const int k = (i < 34) ? 0 : (1 + (i % 3));
+      const int tag = g.Pick(0, 3);
+      ins += "(" + std::to_string(i) + ", " + std::to_string(k) + ", " +
+             std::to_string(tag) + ")";
+    }
+    ins += ";";
+    if (!RunSql(db, ctx, ins) || !RunSql(db, ctx, "ANALYZE t;") ||
+        !RunSql(db, ctx, "ANALYZE d;") ||
+        ctx.txn_.PreCommit() != Status::kSuccess) {
+      return "";
+    }
+  }
+
+  const int lo = g.Pick(0, 12);
+  const int hi = g.Pick(0, 12);
+  const int k1 = g.Pick(1, 3);
+  const int k2 = g.Pick(1, 3);
+  const int tag1 = g.Pick(0, 3);
+  const int tag2 = g.Pick(0, 3);
+  const int hav1 = g.Pick(1, 4);
+  const int hav2 = g.Pick(1, 6);
+  const std::vector<std::string> queries = {
+      "SELECT u FROM t WHERE u BETWEEN " + std::to_string(lo) + " AND " +
+          std::to_string(hi) + ";",
+      "SELECT u FROM t WHERE u BETWEEN " + std::to_string(hi) + " AND " +
+          std::to_string(lo) + ";",
+      "SELECT u FROM t WHERE u BETWEEN " + std::to_string(lo) + " AND NULL;",
+      "SELECT t.u, d.id FROM t JOIN d ON t.k = d.k WHERE d.k = 0;",
+      "SELECT t.u, d.id FROM t JOIN d ON t.k = d.k WHERE d.k = " +
+          std::to_string(k1) + ";",
+      "SELECT t.u, d.id FROM t JOIN d ON t.k = d.k WHERE d.k = " +
+          std::to_string(k2) + ";",
+      "SELECT t.u, d.tag FROM t LEFT JOIN d ON t.k = d.k AND d.tag = " +
+          std::to_string(tag1) + " WHERE t.u >= " + std::to_string(lo) + ";",
+      "SELECT t.u, d.tag FROM t LEFT JOIN d ON t.k = d.k AND d.tag = " +
+          std::to_string(tag2) + " WHERE t.u >= " + std::to_string(hi) + ";",
+      "SELECT d1.id FROM d d1 JOIN d d2 ON d1.id = d2.id WHERE d1.k = " +
+          std::to_string(k1) + " AND d2.k = 0;",
+      "SELECT d1.id FROM d d1 JOIN d d2 ON d1.id = d2.id WHERE d1.k = " +
+          std::to_string(k1) + " AND d2.k = " + std::to_string(k2) + ";",
+      "SELECT d.tag, COUNT(*) AS c FROM d WHERE d.k = 0 GROUP BY d.tag "
+      "HAVING COUNT(*) >= " +
+          std::to_string(hav1) + ";",
+      "SELECT d.tag, COUNT(*) AS c FROM d WHERE d.k = " + std::to_string(k1) +
+          " GROUP BY d.tag HAVING COUNT(*) >= " + std::to_string(hav1) + ";",
+      "SELECT d.tag, COUNT(*) AS c FROM d WHERE d.k = " + std::to_string(k2) +
+          " GROUP BY d.tag HAVING COUNT(*) >= " + std::to_string(hav2) + ";",
+  };
+
+  clear_caches();
+  bool warm_ok = false;
+  const auto warm = ExecuteAll(db, queries, &warm_ok);
+  if (!warm_ok || warm.size() != queries.size()) {
+    return "[PLANCACHE PSP FUZZ] warm execution failed\n";
+  }
+  for (size_t i = 0; i < queries.size(); ++i) {
+    clear_caches();
+    TransactionContext ctx = db.BeginReadOnlyContext();
+    std::string err;
+    const auto cold = RunQuery(db, ctx, queries[i], &err);
+    if (!cold.has_value()) {
+      return "[PLANCACHE PSP FUZZ] cold execution failed: " + queries[i] +
+             " (" + err + ")\n";
+    }
+    if (FormatQueryRows(warm[i]) != FormatQueryRows(*cold)) {
+      return "[PLANCACHE PSP FUZZ MISMATCH] warm vs cold diverged: " +
+             queries[i] + "\n";
+    }
+  }
+  if (compared != nullptr) {
+    *compared += static_cast<int>(queries.size());
+  }
+  return "";
+}
+
 }  // namespace
 
 std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
@@ -530,6 +622,17 @@ std::string RunPlanCacheIteration(std::mt19937& rng, bool verbose,
     }
     t.expected = expected;
     return report;
+  }
+  if (trace == nullptr) {
+    int psp_compared = 0;
+    std::string psp_report =
+        RunExtendedPspDifferential(g, *db_a, &psp_compared);
+    if (stats != nullptr) {
+      stats->queries_compared += psp_compared;
+    }
+    if (!psp_report.empty()) {
+      return psp_report;
+    }
   }
   t.expected = expected;
   return "";

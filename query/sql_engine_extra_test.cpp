@@ -4846,7 +4846,7 @@ TEST_F(SqlEngineExtraTest,
   RunSql(engine_.get(), &ctx_dml,
          "INSERT INTO corr_a VALUES (999999, 7, 7, 1.0)");
   ASSERT_EQ(ctx_dml.PreCommit(), Status::kSuccess);
-  EXPECT_EQ(engine_->CeFeedback().Size(), 3U);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 4U);
 
   auto ctx_post = database_->BeginReadOnlyContext();
   const uint64_t hits_post_before = engine_->CeFeedback().HitCount();
@@ -4856,15 +4856,13 @@ TEST_F(SqlEngineExtraTest,
   (void)explain_json(&ctx_post, "SELECT id FROM corr_stale");
   const uint64_t hits_after_stale = engine_->CeFeedback().HitCount();
   EXPECT_GT(hits_after_stale, hits_post_before);
-  // Verify the two surviving corr_b build-side entries (from whichever two of
-  // the three joins above chose corr_b as build side) are genuine 100-row scan
-  // observations; IS NOT NULL is present because corr_b.id is nullable.
+  // Verify all three surviving corr_b build-side entries are genuine 100-row
+  // scan observations (multi-table parameterized RunSql does not synthesize
+  // IS NOT NULL on the corr_b subtree, so the observed Selection excludes it).
   const std::vector<std::string> corr_b_probes = {
-      "SELECT y.id FROM corr_b y "
-      "WHERE y.a = 7 AND y.b = 7 AND y.id IS NOT NULL",
-      "SELECT corr_b.id FROM corr_b "
-      "WHERE corr_b.a = 9 AND corr_b.b = 9 AND corr_b.id IS NOT NULL",
-      "SELECT y.id FROM corr_b y WHERE y.b = 8 AND y.id IS NOT NULL",
+      "SELECT y.id FROM corr_b y WHERE y.a = 7 AND y.b = 7",
+      "SELECT corr_b.id FROM corr_b WHERE corr_b.a = 9 AND corr_b.b = 9",
+      "SELECT y.id FROM corr_b y WHERE y.b = 8",
   };
   size_t corr_b_hits = 0;
   for (const std::string& b_sql : corr_b_probes) {
@@ -4875,7 +4873,7 @@ TEST_F(SqlEngineExtraTest,
       EXPECT_EQ(b_post.est_rows, 100U) << b_sql;
     }
   }
-  EXPECT_EQ(corr_b_hits, 2U);
+  EXPECT_EQ(corr_b_hits, 3U);
   // Drop corr_b's surviving build-side entries before checking join_alias_sql
   // so a hit on corr_b's child group is not confused with the invalidated join.
   EXPECT_TRUE(engine_->CeFeedback().InvalidateTable("corr_b"));
@@ -7610,6 +7608,241 @@ TEST_F(SqlEngineExtraTest, AnalyzeColumnListAndSampleOptions) {
     EXPECT_FALSE(st.Column(1).IsNonDecreasing());
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
+}
+
+TEST_F(SqlEngineExtraTest, PspBetweenMergesIntervalAndHandlesInvertedAndNull) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE psp_rng (id INT64 PRIMARY KEY, k INT64)");
+    std::string ins = "INSERT INTO psp_rng VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) ins += ", ";
+      ins += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    RunSql(engine_.get(), &setup, ins);
+    RunSql(engine_.get(), &setup, "ANALYZE psp_rng");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  const std::string q_narrow =
+      "SELECT id FROM psp_rng WHERE k BETWEEN 100 AND 100";
+  const std::string q_wide =
+      "SELECT id FROM psp_rng WHERE k BETWEEN 50 AND 150";
+  const std::string q_inverted =
+      "SELECT id FROM psp_rng WHERE k BETWEEN 150 AND 50";
+  const uint64_t fills0 = PlanCacheStats().fills.load();
+
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_narrow).size(), 1U);
+  const SqlTemplate tpl = ExtractSqlTemplate(q_narrow);
+  const std::string meta_key =
+      PlanCacheKeyWithSettings(tpl.fingerprint, CurrentPlanOptToggleBits(),
+                               PlanMemorySettings::Current());
+  PspTemplateMeta* meta = CurrentPspTemplates().Find(meta_key);
+  ASSERT_NE(meta, nullptr);
+  ASSERT_EQ(meta->predicates.size(), 1U);
+  EXPECT_EQ(meta->predicates[0].op, PspPredicateInfo::Op::kRange);
+
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_wide).size(), 101U);
+  EXPECT_TRUE(RunSql(engine_.get(), &ctx, q_inverted).empty());
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 3);
+  EXPECT_EQ(meta->variant_buckets.size(), 3U);
+
+  const uint64_t replays0 = PlanCacheStats().replays.load();
+  EXPECT_EQ(RunSql(engine_.get(), &ctx,
+                   "SELECT id FROM psp_rng WHERE k BETWEEN 120 AND 120")
+                .size(),
+            1U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays0 + 1);
+
+  const uint64_t replays_before_null = PlanCacheStats().replays.load();
+  auto null_exec = engine_->PrepareParameterized(
+      ctx, "SELECT id FROM psp_rng WHERE k BETWEEN $1 AND $2",
+      {Value(int64_t{100}), Value()});
+  ASSERT_TRUE(null_exec.HasValue()) << engine_->LastError();
+  Row r;
+  EXPECT_FALSE(null_exec.Value()->Next(&r, nullptr));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before_null);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest, PspMultiTableSelfJoinLeftJoinAndContradiction) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE psp_d (id INT64 PRIMARY KEY, grp INT64)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE psp_f (id INT64 PRIMARY KEY, d_id INT64)");
+    std::string ins_d = "INSERT INTO psp_d VALUES ";
+    std::string ins_f = "INSERT INTO psp_f VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) {
+        ins_d += ", ";
+        ins_f += ", ";
+      }
+      const int grp = (i < 190) ? 1 : (i - 188);
+      ins_d += "(" + std::to_string(i) + ", " + std::to_string(grp) + ")";
+      ins_f += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    RunSql(engine_.get(), &setup, ins_d);
+    RunSql(engine_.get(), &setup, ins_f);
+    RunSql(engine_.get(), &setup, "ANALYZE psp_d");
+    RunSql(engine_.get(), &setup, "ANALYZE psp_f");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  const std::string q_common =
+      "SELECT f.id FROM psp_f f JOIN psp_d d ON f.d_id = d.id WHERE d.grp = 1";
+  const std::string q_rare1 =
+      "SELECT f.id FROM psp_f f JOIN psp_d d ON f.d_id = d.id WHERE d.grp = 2";
+  const std::string q_rare2 =
+      "SELECT f.id FROM psp_f f JOIN psp_d d ON f.d_id = d.id WHERE d.grp = 3";
+  const uint64_t fills0 = PlanCacheStats().fills.load();
+
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_common).size(), 190U);
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_rare1).size(), 1U);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 2);
+
+  const uint64_t replays0 = PlanCacheStats().replays.load();
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_rare2),
+            std::vector<Row>({Row({Value(int64_t{191})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays0 + 1);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 2);
+
+  // Self-join distinguishes d1 vs d2 aliases.
+  const std::string q_sj1 =
+      "SELECT d1.id FROM psp_d d1 JOIN psp_d d2 ON d1.id = d2.id "
+      "WHERE d1.grp = 2 AND d2.grp = 2";
+  const std::string q_sj2 =
+      "SELECT d1.id FROM psp_d d1 JOIN psp_d d2 ON d1.id = d2.id "
+      "WHERE d1.grp = 2 AND d2.grp = 1";
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_sj1),
+            std::vector<Row>({Row({Value(int64_t{190})})}));
+  EXPECT_TRUE(RunSql(engine_.get(), &ctx, q_sj2).empty());
+  const SqlTemplate sj_tpl = ExtractSqlTemplate(q_sj1);
+  PspTemplateMeta* sj_meta = CurrentPspTemplates().Find(
+      PlanCacheKeyWithSettings(sj_tpl.fingerprint, CurrentPlanOptToggleBits(),
+                               PlanMemorySettings::Current()));
+  if (sj_meta != nullptr && sj_meta->predicates.size() == 2U) {
+    EXPECT_NE(sj_meta->predicates[0].relation_alias,
+              sj_meta->predicates[1].relation_alias);
+  }
+
+  // LEFT JOIN preserves unmatched left rows across distinct ON/WHERE bindings.
+  const std::string q_lj1 =
+      "SELECT f.id, d.grp FROM psp_f f LEFT JOIN psp_d d "
+      "ON f.d_id = d.id AND d.grp = 2 WHERE f.id = 0";
+  const std::string q_lj2 =
+      "SELECT f.id, d.grp FROM psp_f f LEFT JOIN psp_d d "
+      "ON f.d_id = d.id AND d.grp = 2 WHERE f.id = 190";
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_lj1),
+            std::vector<Row>({Row({Value(int64_t{0}), Value()})}));
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_lj2),
+            std::vector<Row>({Row({Value(int64_t{190}), Value(int64_t{2})})}));
+
+  // Folded contradiction on first call does not leak into second binding.
+  const std::string q_c1 =
+      "SELECT f.id FROM psp_f f JOIN psp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 2 AND d.grp = 3";
+  const std::string q_c2 =
+      "SELECT f.id FROM psp_f f JOIN psp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 2 AND d.grp = 2";
+  EXPECT_TRUE(RunSql(engine_.get(), &ctx, q_c1).empty());
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_c2),
+            std::vector<Row>({Row({Value(int64_t{190})})}));
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest,
+       PspGroupByAndHavingParameterizedAndOrdinalExactOnly) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE psp_g (id INT64 PRIMARY KEY, grp INT64, tag INT64)");
+    std::string ins = "INSERT INTO psp_g VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) ins += ", ";
+      const int tag = (i < 180) ? 1 : (i < 190 ? 2 : 3);
+      const int grp = (tag == 1) ? 10 : (tag == 2 ? 20 : 30);
+      ins += "(" + std::to_string(i) + ", " + std::to_string(grp) + ", " +
+             std::to_string(tag) + ")";
+    }
+    RunSql(engine_.get(), &setup, ins);
+    RunSql(engine_.get(), &setup, "ANALYZE psp_g");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  const std::string q1 =
+      "SELECT grp, COUNT(*) AS cnt FROM psp_g WHERE tag = 1 "
+      "GROUP BY grp HAVING COUNT(*) > 5";
+  const std::string q2 =
+      "SELECT grp, COUNT(*) AS cnt FROM psp_g WHERE tag = 2 "
+      "GROUP BY grp HAVING COUNT(*) > 5";
+  const std::string q3 =
+      "SELECT grp, COUNT(*) AS cnt FROM psp_g WHERE tag = 3 "
+      "GROUP BY grp HAVING COUNT(*) > 5";
+  const std::string q3_hi =
+      "SELECT grp, COUNT(*) AS cnt FROM psp_g WHERE tag = 3 "
+      "GROUP BY grp HAVING COUNT(*) > 50";
+  const uint64_t fills0 = PlanCacheStats().fills.load();
+
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q1),
+            std::vector<Row>({Row({Value(int64_t{10}), Value(int64_t{180})})}));
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q2),
+            std::vector<Row>({Row({Value(int64_t{20}), Value(int64_t{10})})}));
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 2);
+
+  const uint64_t replays0 = PlanCacheStats().replays.load();
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q3),
+            std::vector<Row>({Row({Value(int64_t{30}), Value(int64_t{10})})}));
+  EXPECT_TRUE(RunSql(engine_.get(), &ctx, q3_hi).empty());
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays0 + 2);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 2);
+
+  // GROUP BY 1 ordinal stays exact-only across differing literals.
+  const std::string qo1 =
+      "SELECT grp, COUNT(*) AS cnt FROM psp_g WHERE tag = 2 GROUP BY 1";
+  const std::string qo2 =
+      "SELECT grp, COUNT(*) AS cnt FROM psp_g WHERE tag = 3 GROUP BY 1";
+  const uint64_t fills_ord = PlanCacheStats().fills.load();
+  const uint64_t replays_ord = PlanCacheStats().replays.load();
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, qo1),
+            std::vector<Row>({Row({Value(int64_t{20}), Value(int64_t{10})})}));
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, qo2),
+            std::vector<Row>({Row({Value(int64_t{30}), Value(int64_t{10})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_ord);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_ord + 2);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

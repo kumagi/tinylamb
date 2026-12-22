@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -533,9 +534,12 @@ namespace plan_cache_detail {
   if (slot->Index() < plan.parameters.size()) {
     const Value& fill = plan.parameters[slot->Index()];
     const Value& in = params[slot->Index()];
-    if (in.IsUnsigned() != fill.IsUnsigned() ||
-        in.IsInterval() != fill.IsInterval() ||
-        in.Collation() != fill.Collation()) {
+    if (in.IsNull() != fill.IsNull() || in.IsUnsigned() != fill.IsUnsigned() ||
+        in.IsInterval() != fill.IsInterval() || in.IsJson() != fill.IsJson() ||
+        in.IsVector() != fill.IsVector() ||
+        in.Collation() != fill.Collation() ||
+        (in.type == ValueType::kNumeric &&
+         in.value.numeric_value.Scale() != fill.value.numeric_value.Scale())) {
       Bump(PlanCacheStats().parameter_mismatches);
       return false;
     }
@@ -893,15 +897,23 @@ inline thread_local plan_cache_detail::SessionPlanLruState
 inline thread_local plan_cache_detail::VolatileFingerprintLru
     thread_volatile_specialized_plans;
 
-inline constexpr size_t kMaxPspPredicates = 3;
+inline constexpr size_t kMaxPspPredicates = 6;
+inline constexpr size_t kMaxPspInListParams = 16;
 inline constexpr size_t kMaxPspVariantsPerTemplate = 8;
 inline constexpr double kPspHysteresisFactor = 4.0;
 
 struct PspPredicateInfo {
-  enum class Op : uint8_t { kEq, kLt, kLe, kGt, kGe };
-  std::string table;      // lowercase canonical physical table name
-  std::string column;     // column name in table schema
-  size_t param_index{0};  // index into bound parameters
+  enum class Op : uint8_t { kEq, kLt, kLe, kGt, kGe, kRange, kInList };
+  std::string table;                 // lowercase canonical physical table name
+  std::string relation_alias;        // disambiguates self-joins (d1 vs d2)
+  std::string column;                // column name in table schema
+  size_t param_index{0};             // single-bound or lower-bound param index
+  size_t upper_param_index{0};       // for kRange: upper-bound param index
+  bool lower_inclusive{true};        // for kRange
+  bool upper_inclusive{true};        // for kRange
+  std::optional<Value> fixed_bound;  // when one side of kRange is a literal
+  bool fixed_is_upper{false};
+  std::vector<size_t> extra_params;  // additional param indices for kInList
   Op op{Op::kEq};
 };
 
@@ -912,9 +924,11 @@ struct PspTemplateMeta {
   std::vector<std::pair<std::string, uint64_t>> table_stats_epochs;
   std::vector<PspPredicateInfo> predicates;
   // MRU-ordered active PSP buckets capped at kMaxPspVariantsPerTemplate.
-  std::vector<uint8_t> variant_buckets;
+  std::vector<uint16_t> variant_buckets;
   // Last observed row count per bucket for 4x hysteresis.
-  std::unordered_map<uint8_t, double> bucket_last_rows;
+  std::unordered_map<uint16_t, double> bucket_last_rows;
+  // Caps hysteresis-triggered replans at once per (bucket, stats_epoch).
+  std::unordered_set<uint16_t> replanned_buckets;
 };
 
 [[nodiscard]] inline bool ShouldSwitchPspPlan(double baseline_rows,
@@ -982,8 +996,8 @@ class PspTemplateRegistry {
     index_.erase(it);
     lru_.erase(node);
   }
-  static std::optional<uint8_t> TouchVariantAndEvictOverflow(
-      PspTemplateMeta* meta, uint8_t bucket,
+  static std::optional<uint16_t> TouchVariantAndEvictOverflow(
+      PspTemplateMeta* meta, uint16_t bucket,
       size_t max_variants = kMaxPspVariantsPerTemplate) noexcept {
     if (meta == nullptr || max_variants == 0) {
       return std::nullopt;
@@ -996,7 +1010,7 @@ class PspTemplateRegistry {
     }
     v.insert(v.begin(), bucket);
     if (v.size() > max_variants) {
-      const uint8_t victim = v.back();
+      const uint16_t victim = v.back();
       v.pop_back();
       meta->bucket_last_rows.erase(victim);
       return victim;
@@ -1232,7 +1246,7 @@ struct CachedPlanOptToggleBits {
 }
 
 [[nodiscard]] inline std::string PlanCacheKeyWithPspBucket(
-    const std::string& fingerprint, uint8_t psp_bucket) {
+    const std::string& fingerprint, uint16_t psp_bucket) {
   return fingerprint + "\x1fpsp:" + std::to_string(psp_bucket);
 }
 

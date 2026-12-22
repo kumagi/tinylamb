@@ -971,8 +971,8 @@ TEST(PlanCachePspTest, BucketLruCapAndHysteresis) {
   PspTemplateMeta meta;
   meta.bucket_last_rows[0] = 10.0;
   PspTemplateMeta& stored = reg.Put("fp", std::move(meta));
-  std::optional<uint8_t> evicted;
-  for (uint8_t b = 0; b < 8; ++b) {
+  std::optional<uint16_t> evicted;
+  for (uint16_t b = 0; b < 8; ++b) {
     evicted = PspTemplateRegistry::TouchVariantAndEvictOverflow(&stored, b);
     EXPECT_FALSE(evicted.has_value());
   }
@@ -983,6 +983,49 @@ TEST(PlanCachePspTest, BucketLruCapAndHysteresis) {
   ASSERT_TRUE(evicted.has_value());
   EXPECT_EQ(*evicted, 1U);
   EXPECT_EQ(stored.variant_buckets.size(), 8U);
+
+  // 6 predicates pack into 12 bits of uint16_t (> uint8_t max).
+  EXPECT_EQ(kMaxPspPredicates, 6U);
+  const uint16_t wide_bucket =
+      static_cast<uint16_t>((3U << 10U) | (2U << 8U) | (1U << 4U) | 3U);
+  EXPECT_GT(wide_bucket, 255U);
+  EXPECT_EQ(PlanCacheKeyWithPspBucket("fp", wide_bucket),
+            "fp\x1fpsp:" + std::to_string(wide_bucket));
+  stored.replanned_buckets.insert(wide_bucket);
+  EXPECT_TRUE(stored.replanned_buckets.contains(wide_bucket));
+}
+
+TEST(PlanCacheParameterSlotTest,
+     ValidateSlotBindingChecksNullUnsignedJsonVectorCollationAndNumericScale) {
+  const auto check = [](const Value& fill, const Value& in) {
+    CompiledPlan plan;
+    plan.parameters = {fill};
+    plan.parameter_slots = {std::make_shared<ParameterSlot>(0, fill)};
+    const auto* slot =
+        dynamic_cast<const ParameterSlot*>(plan.parameter_slots[0].get());
+    return plan_cache_detail::ValidateSlotBinding(slot, plan, {in}, false);
+  };
+
+  const Value i1(int64_t{1});
+  const Value u1 = Value(int64_t{1}).WithUnsigned();
+  const Value s_bin(std::string("abc"));
+  const Value s_ci =
+      Value(std::string("abc"))
+          .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Value s_json = Value(std::string("{\"a\":1}")).WithJson();
+  const Value v_vec = Value::VectorFromPayload(std::string(4, '\0'));
+  const Value n1 = Value::Numeric(Numeric128::FromInt64(1, 1));
+  const Value n2 = Value::Numeric(Numeric128::FromInt64(1, 2));
+
+  EXPECT_TRUE(check(i1, Value(int64_t{2})));
+  EXPECT_FALSE(check(i1, u1));
+  EXPECT_FALSE(check(i1, Value()));
+  EXPECT_FALSE(check(s_bin, s_ci));
+  EXPECT_FALSE(check(s_bin, s_json));
+  EXPECT_TRUE(check(s_json, Value(std::string("{\"b\":2}")).WithJson()));
+  EXPECT_FALSE(check(Value::Bytes(std::string(4, '\0')), v_vec));
+  EXPECT_FALSE(check(n1, n2));
+  EXPECT_TRUE(check(n1, Value::Numeric(Numeric128::FromInt64(5, 1))));
 }
 
 }  // namespace tinylamb
