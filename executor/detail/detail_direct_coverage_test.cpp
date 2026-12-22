@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1690,6 +1691,121 @@ TEST(DetailDirectCoverageTest, PartialSumAvgExactness) {
   std::string with_tail(p_cancel.value.varchar_value);
   with_tail.push_back('x');
   EXPECT_NE(bad_type.Add(Value::Bytes(with_tail)), Status::kSuccess);
+}
+
+TEST(DetailDirectCoverageTest, PartialNumericSumAvgDeferredOverflowAndCorrupt) {
+  using relational_detail::AggregateAccumulator;
+  auto make_agg = [](AggregationType at, PartialAggMode mode) {
+    auto a =
+        std::make_shared<AggregateExpression>(at, ColumnValueExp("n"), false);
+    a->SetPartialMode(mode);
+    a->SetArrayElementSqlType("NUMERIC");
+    return a;
+  };
+  const auto pre_sum =
+      make_agg(AggregationType::kSum, PartialAggMode::kPartial);
+  const auto fin_sum = make_agg(AggregationType::kSum, PartialAggMode::kFinal);
+  const auto pre_avg =
+      make_agg(AggregationType::kAvg, PartialAggMode::kPartial);
+  const auto fin_avg = make_agg(AggregationType::kAvg, PartialAggMode::kFinal);
+  const auto plain_sum = make_agg(AggregationType::kSum, PartialAggMode::kNone);
+  ASSIGN_OR_ASSERT_FAIL(
+      Numeric128, huge,
+      Numeric128::Parse("90000000000000000000000000000000000000", 38, 0));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, neg_huge, huge.Negate());
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, frac, Numeric128::Parse("1.25", 38, 2));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, tiny,
+                        Numeric128::Parse("0.000000001", 38, 9));
+
+  // kPartial defers overflow above 10^38 (so a dropped join group never throws)
+  // and cancels accurately across partitions in either merge order, including
+  // mixed scales.
+  AggregateAccumulator p_pos(pre_sum.get());
+  ASSERT_SUCCESS(p_pos.Add(Value::Numeric(huge)));
+  ASSERT_SUCCESS(p_pos.Add(Value::Numeric(huge)));
+  ASSERT_SUCCESS(p_pos.Add(Value::Numeric(frac)));
+  ASSIGN_OR_ASSERT_FAIL(Value, b_pos, p_pos.TryFinish());
+  ASSERT_EQ(b_pos.type, ValueType::kBytes);
+
+  AggregateAccumulator p_neg(pre_sum.get());
+  ASSERT_SUCCESS(p_neg.Add(Value::Numeric(neg_huge)));
+  ASSERT_SUCCESS(p_neg.Add(Value::Numeric(neg_huge)));
+  ASSERT_SUCCESS(p_neg.Add(Value::Numeric(tiny)));
+  ASSIGN_OR_ASSERT_FAIL(Value, b_neg, p_neg.TryFinish());
+
+  AggregateAccumulator f_cancel(fin_sum.get());
+  ASSERT_SUCCESS(f_cancel.Add(b_pos));
+  ASSERT_SUCCESS(f_cancel.Add(b_neg));
+  ASSIGN_OR_ASSERT_FAIL(Value, cancel_v, f_cancel.TryFinish());
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, want_cancel,
+                        Numeric128::Parse("1.250000001", 38, 9));
+  EXPECT_EQ(cancel_v.AsNumeric(), want_cancel);
+
+  // Uncancelled overflow surfaces once at kFinal::TryFinish().
+  AggregateAccumulator f_ovf(fin_sum.get());
+  ASSERT_SUCCESS(f_ovf.Add(b_pos));
+  EXPECT_FALSE(f_ovf.TryFinish().HasValue());
+
+  // Single-stage kNone keeps immediate overflow checking.
+  AggregateAccumulator s_plain(plain_sum.get());
+  ASSERT_SUCCESS(s_plain.Add(Value::Numeric(huge)));
+  EXPECT_FALSE(s_plain.Add(Value::Numeric(huge)).ok());
+
+  // Exact single-division AVG(NUMERIC) across kPartial -> kFinal, plus
+  // all-NULL -> NULL and intermediate cancellation.
+  AggregateAccumulator pa1(pre_avg.get()), pa2(pre_avg.get());
+  ASSERT_SUCCESS(pa1.Add(Value::Numeric(Numeric128::FromInt64(1, 0))));
+  ASSERT_SUCCESS(pa1.Add(Value::Numeric(Numeric128::FromInt64(1, 0))));
+  ASSERT_SUCCESS(pa2.Add(Value::Numeric(Numeric128::FromInt64(0, 0))));
+  ASSIGN_OR_ASSERT_FAIL(Value, ba1, pa1.TryFinish());
+  ASSIGN_OR_ASSERT_FAIL(Value, ba2, pa2.TryFinish());
+  AggregateAccumulator fa(fin_avg.get());
+  ASSERT_SUCCESS(fa.Add(ba1));
+  ASSERT_SUCCESS(fa.Add(ba2));
+  ASSIGN_OR_ASSERT_FAIL(Value, avg_v, fa.TryFinish());
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, want_avg,
+                        Numeric128::Divide(Numeric128::FromInt64(2, 0),
+                                           Numeric128::FromInt64(3, 0)));
+  EXPECT_EQ(avg_v.AsNumeric(), want_avg);
+
+  AggregateAccumulator pa_empty(pre_avg.get());
+  ASSERT_SUCCESS(pa_empty.Add(Value()));
+  ASSIGN_OR_ASSERT_FAIL(Value, ba_empty, pa_empty.TryFinish());
+  EXPECT_TRUE(ba_empty.IsNull());
+
+  // Corrupt serialized blobs: wide flag without numeric flag, invalid scale,
+  // invalid neg byte, and out-of-range narrow scale/magnitude.
+  const size_t flags_off = sizeof(int64_t) + sizeof(platform::Int128);
+  std::string bad_wide_flag(b_pos.value.varchar_value);
+  ASSERT_GT(bad_wide_flag.size(), flags_off);
+  bad_wide_flag[flags_off] = static_cast<char>(32U);  // missing bit 8
+  AggregateAccumulator fc1(fin_sum.get());
+  EXPECT_EQ(fc1.Add(Value::Bytes(bad_wide_flag)), Status::kCorrupt);
+
+  std::string bad_wide_neg(b_pos.value.varchar_value);
+  bad_wide_neg.back() = static_cast<char>(2U);
+  AggregateAccumulator fc2(fin_sum.get());
+  EXPECT_EQ(fc2.Add(Value::Bytes(bad_wide_neg)), Status::kCorrupt);
+
+  std::string bad_wide_scale(b_pos.value.varchar_value);
+  bad_wide_scale[bad_wide_scale.size() - 2] =
+      static_cast<char>(Numeric128::kMaxScale + 1);
+  AggregateAccumulator fc3(fin_sum.get());
+  EXPECT_EQ(fc3.Add(Value::Bytes(bad_wide_scale)), Status::kCorrupt);
+
+  AggregateAccumulator p_small(pre_sum.get());
+  ASSERT_SUCCESS(p_small.Add(Value::Numeric(frac)));
+  ASSIGN_OR_ASSERT_FAIL(Value, b_small, p_small.TryFinish());
+  std::string bad_narrow_scale(b_small.value.varchar_value);
+  bad_narrow_scale.back() = static_cast<char>(Numeric128::kMaxScale + 1);
+  AggregateAccumulator fc4(fin_sum.get());
+  EXPECT_EQ(fc4.Add(Value::Bytes(bad_narrow_scale)), Status::kCorrupt);
+
+  std::string bad_narrow_mag(b_small.value.varchar_value);
+  const int64_t over_hi = INT64_MAX;
+  std::memcpy(bad_narrow_mag.data() + flags_off + 1, &over_hi, sizeof(over_hi));
+  AggregateAccumulator fc5(fin_sum.get());
+  EXPECT_EQ(fc5.Add(Value::Bytes(bad_narrow_mag)), Status::kCorrupt);
 }
 
 TEST(DetailDirectCoverageTest,

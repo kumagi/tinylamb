@@ -265,6 +265,11 @@ struct AggregateAccumulator {
 
  private:
   ColdState& EnsureCold();
+  Status AddNumericValue(const Numeric128& nv);
+  void FlushNumericToDouble();
+  [[nodiscard]] StatusOr<Numeric128> FinishNumericTotal() const;
+  Status ApplySumAvg(bool is_avg, const Value& value);
+  Status MergeSumAvg(const AggregateAccumulator& other, bool is_avg);
   Status TryApplyCore(const Value& value,
                       const std::vector<Value>& trailing_values = {},
                       const std::vector<Value>& order_keys = {});
