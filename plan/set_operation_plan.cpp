@@ -60,8 +60,12 @@ ValueType CommonSetValueType(ValueType left, ValueType right) {
   const auto is_pair = [&](ValueType a, ValueType b) {
     return (left == a && right == b) || (left == b && right == a);
   };
-  if (is_pair(ValueType::kInt64, ValueType::kDouble)) {
+  if (is_pair(ValueType::kInt64, ValueType::kDouble) ||
+      is_pair(ValueType::kNumeric, ValueType::kDouble)) {
     return ValueType::kDouble;
+  }
+  if (is_pair(ValueType::kInt64, ValueType::kNumeric)) {
+    return ValueType::kNumeric;
   }
   // Incompatible domains are rejected by SetOperationExecutor at runtime.
   for (const ValueType tv :
@@ -70,6 +74,9 @@ ValueType CommonSetValueType(ValueType left, ValueType right) {
     if (is_pair(tv, ValueType::kVarChar)) {
       return tv;
     }
+  }
+  if (is_pair(ValueType::kStruct, ValueType::kVarChar)) {
+    return ValueType::kStruct;
   }
   return left;
 }

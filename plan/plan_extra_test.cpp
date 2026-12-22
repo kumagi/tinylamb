@@ -2509,4 +2509,28 @@ TEST(PlanExtraTest, ExtractFilterBoundsRejectsNonConstInAndIntersectsInLists) {
   }
 }
 
+TEST(SetOperationPlanExtraTest, CommonSetValueTypePromotesNumericAndStruct) {
+  const Schema left_sc(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kNumeric),
+            Column("c", ValueType::kNumeric), Column("d", ValueType::kDouble),
+            Column("e", ValueType::kVarChar), Column("f", ValueType::kStruct)});
+  const Schema right_sc(
+      "r", {Column("a", ValueType::kNumeric), Column("b", ValueType::kInt64),
+            Column("c", ValueType::kDouble), Column("d", ValueType::kNumeric),
+            Column("e", ValueType::kStruct), Column("f", ValueType::kVarChar)});
+  const Plan left = std::make_shared<ValuesPlan>(left_sc, std::vector<Row>{});
+  const Plan right = std::make_shared<ValuesPlan>(right_sc, std::vector<Row>{});
+
+  const SetOperationPlan u({left, right}, SetOperationKind::kUnionAll);
+  const Schema& out = u.GetSchema();
+
+  ASSERT_EQ(out.ColumnCount(), 6U);
+  EXPECT_EQ(out.GetColumn(0).Type(), ValueType::kNumeric);
+  EXPECT_EQ(out.GetColumn(1).Type(), ValueType::kNumeric);
+  EXPECT_EQ(out.GetColumn(2).Type(), ValueType::kDouble);
+  EXPECT_EQ(out.GetColumn(3).Type(), ValueType::kDouble);
+  EXPECT_EQ(out.GetColumn(4).Type(), ValueType::kStruct);
+  EXPECT_EQ(out.GetColumn(5).Type(), ValueType::kStruct);
+}
+
 }  // namespace tinylamb
