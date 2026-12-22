@@ -95,7 +95,6 @@
 #include "plan/search/cte_dag.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
-#include "plan/skip_scan_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
 #include "plan/unnest_plan.hpp"
@@ -12413,42 +12412,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       sel.Distinct() &&
       !ProjectionContainsUniqueKey(plan, query.select_, visible_columns) &&
       !plan->EnforcesDistinct();
-  Plan exec_plan = plan;
-  if (needs_distinct) {
-    Plan scan_plan = plan;
-    vector<NamedExpr> distinct_items;
-    while (const auto* proj =
-               dynamic_cast<const ProjectionPlan*>(scan_plan.get())) {
-      distinct_items = proj->Columns();
-      scan_plan = proj->GetSource();
-    }
-    if (distinct_items.empty()) {
-      distinct_items = sel.SelectList();
-    }
-    const auto* index_only =
-        dynamic_cast<const IndexOnlyScanPlan*>(scan_plan.get());
-    const Table* scan_table =
-        (index_only != nullptr) ? index_only->ScanSource() : nullptr;
-    if ((index_only != nullptr) && (scan_table != nullptr) &&
-        plan->GetSchema().ColumnCount() == 1 &&
-        !index_only->GetIndex().RetainsDeletedEntries() &&
-        !ctx.txn_.IndexKeysMayBeStale(index_only->GetIndex().Root()) &&
-        index_only->GetIndex().sc_.key_.size() == 1 &&
-        index_only->BeginKey().empty() && index_only->EndKey().empty() &&
-        distinct_items.size() == 1 && distinct_items[0].expression &&
-        distinct_items[0].expression->Type() == TT::kColumnValue) {
-      const CN dcol = AsCol(distinct_items[0].expression);
-      const int offset = scan_table->GetSchema().Offset(dcol);
-      if (offset >= 0 && index_only->GetIndex().sc_.key_.front() ==
-                             static_cast<slot_t>(offset)) {
-        vector<NamedExpr> items;
-        items.emplace_back(dcol.name, ColumnValueExp(dcol));
-        exec_plan = make_shared<SkipScanDistinctPlan>(
-            *scan_table, index_only->GetIndex(), index_only->GetStats(),
-            index_only->IsAscending(), std::move(items), plan->GetSchema());
-      }
-    }
-  }
   const vector<Expr>& ordering_keys = order_needs_projection_binding
                                           ? sort_expressions
                                           : query.order_expressions_;
@@ -12472,16 +12435,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       query.lifted_ctes_.recursive.empty() &&
       (!exact_only_select_cache ||
        (!dml_fold_applied_ && allow_snapshot_proof_scans_ &&
-        distinct_on_exprs.empty() && !wrap_as_struct && exec_plan == plan &&
+        distinct_on_exprs.empty() && !wrap_as_struct &&
         !plan->ContainsParameterSlots() && !sel.ForUpdate()));
   optional<HighQuery> prepared_select;
   ASSIGN_OR_RETURN(
       Executor, executor,
       LowerSelectPlanExecutor(
-          exec_plan, ctx, needs_distinct && exec_plan == plan, ordering_keys,
-          query.order_ascending_, query.order_nulls_first_, post_sort_keys,
-          sel.HasLimit(), sel.Limit(), sel.Offset(), sel.WithTies(),
-          visible_columns, query.select_.size(),
+          plan, ctx, needs_distinct, ordering_keys, query.order_ascending_,
+          query.order_nulls_first_, post_sort_keys, sel.HasLimit(), sel.Limit(),
+          sel.Offset(), sel.WithTies(), visible_columns, query.select_.size(),
           /*keep_plan_explain_text=*/false, capture_pipeline_explain_,
           MakeSubqueryExecutor(), distinct_on_exprs, wrap_as_struct,
           result_column_names_, derived_plan_out,
@@ -12534,24 +12496,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         ctx.txn_.CancelSignal(), std::move(pending_ce_feedback->tables));
   }
   const bool explain_root_rows_exact =
-      !(needs_distinct && exec_plan == plan &&
-        !exec_plan->EnforcesDistinct()) &&
+      !(needs_distinct && !plan->EnforcesDistinct()) &&
       distinct_on_exprs.empty() && !(sel.HasLimit() && sel.Limit() == 0) &&
       !((sel.HasLimit() || sel.Offset() != 0) &&
-        !exec_plan->EnforcesLimit(sel.Limit(), sel.Offset()));
+        !plan->EnforcesLimit(sel.Limit(), sel.Offset()));
   auto wrap_select_explain = [&](Executor ex) {
-    if (exec_plan != plan) {
-      PlanExplainInfo info = plan->ExplainInfo();
-      // exec_plan (e.g. SkipScanDistinctPlan) changes cardinality relative to
-      // the underlying scan plan; keep exec_plan->EmitRowCount() in EXPLAIN.
-      info.estimated_rows.reset();
-      exec_plan->SetExplainInfo(std::move(info));
-      if (plan->SearchIncomplete()) {
-        exec_plan->MarkSearchIncomplete();
-      }
-    }
-    return WithPlanExplain(std::move(ex), std::move(exec_plan), nullptr,
-                           nullptr, explain_root_rows_exact);
+    return WithPlanExplain(std::move(ex), plan, nullptr, nullptr,
+                           explain_root_rows_exact);
   };
   if (prepared_select) {
     auto shape = make_shared<CompiledPlan::SelectShape>();

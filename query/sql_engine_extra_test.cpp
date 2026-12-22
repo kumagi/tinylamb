@@ -6197,4 +6197,52 @@ TEST_F(SqlEngineExtraTest, MinDistinctAndHavingExtremumUseOptimizeGrouping) {
   ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       SelectDistinctWithResidualPredicateKeepsFilterAndSkipsSkipScan) {
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  TransactionContext setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup, "CREATE TABLE ssd_t (id INT64, k INT64)");
+  RunSql(engine_.get(), &setup, "CREATE INDEX idx_ssd_k ON ssd_t (k)");
+  std::string ins = "INSERT INTO ssd_t VALUES ";
+  for (int i = 0; i < 200; ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i % 5) + ")";
+  }
+  RunSql(engine_.get(), &setup, ins);
+  RunSql(engine_.get(), &setup, "ANALYZE ssd_t");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  auto explain_str = [&](TransactionContext& c, const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), &c, "EXPLAIN " + sql)) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const std::string q_mod =
+      "SELECT DISTINCT k FROM ssd_t WHERE MOD(k, 2) = 0 ORDER BY k";
+  EXPECT_EQ(explain_str(ro, q_mod).find("SkipScanDistinct"), std::string::npos);
+  EXPECT_EQ(
+      RunSql(engine_.get(), &ro, q_mod),
+      (std::vector<Row>{Row({Value(int64_t{0})}), Row({Value(int64_t{2})}),
+                        Row({Value(int64_t{4})})}));
+
+  const std::string q_ne =
+      "SELECT DISTINCT k FROM ssd_t WHERE k != 2 ORDER BY k";
+  EXPECT_EQ(explain_str(ro, q_ne).find("SkipScanDistinct"), std::string::npos);
+  EXPECT_EQ(
+      RunSql(engine_.get(), &ro, q_ne),
+      (std::vector<Row>{Row({Value(int64_t{0})}), Row({Value(int64_t{1})}),
+                        Row({Value(int64_t{3})}), Row({Value(int64_t{4})})}));
+
+  // Unfiltered DISTINCT still uses Cascades' ImplSkipScanDistinct.
+  const std::string q_all = "SELECT DISTINCT k FROM ssd_t ORDER BY k";
+  EXPECT_NE(explain_str(ro, q_all).find("SkipScanDistinct"), std::string::npos);
+  EXPECT_EQ(RunSql(engine_.get(), &ro, q_all).size(), 5U);
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
