@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <optional>
 #include <string_view>
 #include <tuple>
@@ -23,6 +22,7 @@
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/ir_editor.hpp"
 #include "type/date.hpp"
 
 namespace tinylamb {
@@ -178,347 +178,36 @@ size_t CanonicalizeCommutative(LambScalar& program) {
   return commuted;
 }
 
-struct GvnKey {
-  uint32_t domain_id{};
-  ErrorRegime regime{ErrorRegime::kStrict};
-  Collation collation{Collation::kNone};
-  Kind kind{Kind::kInput};
-  BinaryOperation op{};
-  ValueType type{ValueType::kInt64};
-  UnaryOperation unary{};
-  ScalarFunctionId builtin{};
-  uint8_t arity{};
-  bool predicate_result{};
-  uint32_t op0{};
-  uint32_t op1{};
-  uint32_t op2{};
-  uint32_t aux{};
-  std::array<int64_t, 3> imm{};
-  std::string_view slice_bytes{};
-  std::vector<uint32_t> extra_ops{};  // Populated only for arity >= 4.
-
-  auto operator<=>(const GvnKey&) const = default;
-};
-
-[[nodiscard]] bool IsPinnedSlot(const std::vector<uint32_t>& pinned_sorted,
-                                uint32_t slot) noexcept {
-  return std::binary_search(pinned_sorted.begin(), pinned_sorted.end(), slot);
-}
-
-// E6: stage-wide masked GVN + effect-aware DCE. Reuses an earlier live
-// definition only when its enclosing mask strictly dominates the current
-// instruction's mask (`MaskDominates`), never hoisting or widening a throwing
-// instruction's domain. Preserves live `kDerivedFrame` nodes (all in
-// single-root, referenced-only in multi-root, emitted first so `code.back()`
-// stays a value instruction) and binding-frame sizes (`num_inputs`,
-// `num_frame_slots`, `num_derived`, `imm_words`).
+// E6: stage-wide masked GVN + effect-aware DCE via `ScalarEditor`. Reuses an
+// earlier live definition only when its enclosing mask dominates the current
+// instruction's mask, never hoisting or widening a throwing instruction's
+// domain. Preserves live `kDerivedFrame` nodes (all in single-root,
+// referenced-only in multi-root, emitted first so `code.back()` stays a value
+// instruction) and binding-frame sizes (`num_inputs`, `num_frame_slots`,
+// `num_derived`, `imm_words`).
 void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
                         StageOptStats& stats) {
-  const size_t n = program.code.size();
-  const auto meta = program.Analyze();
-
-  // Keep distinct `kFrameSlot` ordinals separate whenever a `kDerivedFrame`
-  // references that source slot so multi-root `Valid()`'s derived-use liveness
-  // check stays satisfied and single-root accelerators (e.g. kDivMagicI64) are
-  // never detached onto an un-derived sibling slot.
-  std::vector<uint32_t> pinned_slots;
-  if (program.num_derived > 0) {
-    for (const Inst& inst : program.code) {
-      if (inst.kind == Kind::kDerivedFrame) pinned_slots.push_back(inst.rhs);
-    }
-    std::sort(pinned_slots.begin(), pinned_slots.end());
-    pinned_slots.erase(std::unique(pinned_slots.begin(), pinned_slots.end()),
-                       pinned_slots.end());
-  }
-
-  std::vector<uint32_t> remap(n, 0);
-  std::vector<uint32_t> eff_mask(n, LambScalar::kRootMask);
-  std::vector<uint8_t> replaced(n, 0);
-  std::map<GvnKey, std::vector<uint32_t>> table;
-  size_t gvn_hits = 0;
-
-  for (size_t i = 0; i < n; ++i) {
-    remap[i] = static_cast<uint32_t>(i);
-    const uint32_t raw_m = program.MaskOf(i);
-    const uint32_t cur_m = raw_m == LambScalar::kRootMask
-                               ? LambScalar::kRootMask
-                               : remap[raw_m - 1] + 1U;
-    eff_mask[i] = cur_m;
-    const Inst& inst = program.code[i];
-    if (!meta[i].IsLive() || inst.kind == Kind::kDerivedFrame) continue;
-    // In single-root mode `code.back()` is the implicit root; never eliminate
-    // it in place via GVN.
-    if (program.outputs.empty() && i + 1 == n) continue;
-
-    GvnKey key;
-    key.domain_id = options.domain_id;
-    key.regime = options.regime;
-    key.collation = options.collation;
-    key.kind = inst.kind;
-    key.op = inst.op;
-    key.type = inst.type;
-    key.unary = inst.unary;
-    key.builtin = inst.builtin;
-    key.arity = inst.arity;
-    key.predicate_result = inst.predicate_result;
-
-    switch (inst.kind) {
-      case Kind::kInput:
-        if (inst.lhs < options.input_columns.size()) {
-          key.aux = 1;
-          key.imm[0] = std::bit_cast<int64_t>(
-              static_cast<uint64_t>(options.input_columns[inst.lhs]));
-        } else {
-          key.op0 = inst.lhs;
-        }
-        break;
-      case Kind::kFrameSlot:
-        // Key by canonical equivalence group (`rhs`), pinning `lhs` only when
-        // referenced by a live multi-root `kDerivedFrame`.
-        key.op0 = inst.rhs;
-        if (IsPinnedSlot(pinned_slots, inst.lhs)) key.aux = inst.lhs + 1U;
-        break;
-      case Kind::kImm: {
-        if (LambScalar::SliceInput(inst.type)) {
-          key.slice_bytes = program.ImmText(inst);
-          key.aux = inst.rhs;
-        } else {
-          const size_t wc = LambScalar::ImmWordCount(inst.type, inst.rhs);
-          for (size_t w = 0; w < wc; ++w)
-            key.imm[w] = program.imm_words[inst.lhs + w];
-        }
-        break;
-      }
-      case Kind::kNull:
-      case Kind::kDerivedFrame:
-        break;
-      case Kind::kMask:
-        // A mask node refines its own parent mask; only merge sibling masks
-        // sharing the exact same canonical parent mask.
-        key.op0 = remap[inst.lhs];
-        key.aux = cur_m;
-        break;
-      case Kind::kInSet:
-        key.op0 = remap[inst.lhs];
-        key.aux = inst.rhs;
-        break;
-      case Kind::kSelect:
-        key.op0 = remap[inst.lhs];
-        key.op1 = remap[program.SelectThen(i)];
-        key.op2 = remap[program.SelectElse(i)];
-        break;
-      case Kind::kCallBuiltin:
-        key.op0 = remap[inst.lhs];
-        if (inst.arity >= 2) key.op1 = remap[program.CallArg(i, 1)];
-        if (inst.arity >= 3) key.op2 = remap[program.CallArg(i, 2)];
-        if (inst.arity >= 4) {
-          key.extra_ops.reserve(inst.arity - 3U);
-          for (uint8_t k = 3; k < inst.arity; ++k)
-            key.extra_ops.push_back(remap[program.CallArg(i, k)]);
-        }
-        break;
-      case Kind::kCast:
-      case Kind::kSafeCast:
-      case Kind::kPromoteNumeric:
-        key.op0 = remap[inst.lhs];
-        key.aux = inst.rhs;  // NumericCastSpec immediate when target is NUMERIC
-        break;
-      case Kind::kBinary:
-      case Kind::kNullIf:
-      case Kind::kCoalesce:
-      case Kind::kIfError:
-        key.op0 = remap[inst.lhs];
-        key.op1 = remap[inst.rhs];
-        break;
-      case Kind::kUnary:
-      case Kind::kIsError:
-      case Kind::kNullIfError:
-      case Kind::kEmptyIn:
-      case Kind::kCheckBool:
-        key.op0 = remap[inst.lhs];
-        break;
-    }
-
-    auto eff_dominates = [&](uint32_t ancestor, uint32_t node) noexcept {
-      if (SafeMaskDominates(program, meta, ancestor, node)) return true;
-      while (node != ancestor && node != LambScalar::kRootMask)
-        node = eff_mask[node - 1];
-      return node == ancestor;
-    };
-    auto& bucket = table[key];
-    bool matched = false;
-    for (const uint32_t prev : bucket) {
-      const uint32_t prev_m = eff_mask[prev];
-      if (!eff_dominates(prev_m, cur_m)) continue;
-      // Avoid forcing eager LambStageArena materialization on an earlier slice
-      // literal in a wider mask that did not already materialize it.
-      if (LambScalar::IsLiteralLeaf(inst.kind) &&
-          LambScalar::SliceInput(inst.type) && prev_m != cur_m &&
-          !meta[prev].NeedsSliceDesc() && meta[i].NeedsSliceDesc())
-        continue;
-      remap[i] = prev;
-      replaced[i] = 1;
-      ++gvn_hits;
-      matched = true;
-      break;
-    }
-    if (!matched) bucket.push_back(static_cast<uint32_t>(i));
-  }
-
-  // Recompute reachability after GVN substitution. Because `program.Valid()`
-  // already forbids dead may-error/has-fatal instructions and every GVN hit
-  // transfers execution to a dominating live duplicate, unreachable non-derived
-  // instructions are safe to drop.
-  std::vector<uint8_t> live(n, 0);
-  if (program.outputs.empty()) {
-    live[n - 1] = 1;
-  } else {
-    for (const uint32_t root : program.outputs) live[remap[root]] = 1;
-  }
-  for (size_t i = n; i-- > 0;) {
-    if (program.code[i].kind == Kind::kDerivedFrame) {
-      if (program.outputs.empty()) live[i] = 1;
-      continue;
-    }
-    if (live[i] == 0) continue;
-    if (eff_mask[i] != LambScalar::kRootMask) live[eff_mask[i] - 1] = 1;
-    program.ForEachOperand(
-        static_cast<uint32_t>(i),
-        [&](uint32_t child, LambScalar::Mask) { live[remap[child]] = 1; });
-  }
-  if (!program.outputs.empty() && program.num_derived > 0) {
-    std::vector<uint64_t> used_derived;
-    for (uint32_t i = 0; i < n; ++i) {
-      if (live[i] == 0 || program.code[i].kind == Kind::kDerivedFrame) continue;
-      program.ForEachDerivedUse(
-          i, [&](LambScalar::DerivedKind dk, uint32_t src) {
-            used_derived.push_back(LambScalar::DerivedUseKey(dk, src));
-          });
-    }
-    std::sort(used_derived.begin(), used_derived.end());
-    for (size_t i = 0; i < n; ++i) {
-      if (program.code[i].kind == Kind::kDerivedFrame &&
-          std::binary_search(
-              used_derived.begin(), used_derived.end(),
-              LambScalar::DerivedUseKey(program.code[i].GetDerivedKind(),
-                                        program.code[i].rhs))) {
-        live[i] = 1;
-      }
-    }
-  }
-
-  size_t live_count = 0;
-  size_t non_gvn_dead = 0;
-  for (size_t i = 0; i < n; ++i) {
-    if (live[i] != 0) {
-      ++live_count;
-    } else if (replaced[i] == 0) {
-      ++non_gvn_dead;
-    }
-  }
-  if (gvn_hits == 0 && live_count == n) return;
-
-  LambScalar candidate;
-  candidate.imm_words = program.imm_words;
-  candidate.num_inputs = program.num_inputs;
-  candidate.num_frame_slots = program.num_frame_slots;
-  candidate.num_derived = program.num_derived;
-  candidate.code.reserve(live_count);
-  candidate.extra_operands.reserve(program.extra_operands.size());
-  const bool had_masks = !program.masks.empty();
-  if (had_masks) candidate.masks.reserve(live_count);
-
-  std::vector<uint32_t> compact(n, UINT32_MAX);
-  bool any_masked = false;
-  // Emit live kDerivedFrame descriptors first (they carry no SSA operands,
-  // live at kRootMask, and are never referenced by SSA ID) so eliminating a
-  // trailing multi-root duplicate can never leave kDerivedFrame at code.back()
-  // and trip Valid()'s IsValueKind(code.back().kind) check.
-  if (program.num_derived > 0) {
-    for (size_t i = 0; i < n; ++i) {
-      if (live[i] == 0 || program.code[i].kind != Kind::kDerivedFrame) continue;
-      compact[i] = static_cast<uint32_t>(candidate.code.size());
-      candidate.code.push_back(program.code[i]);
-      if (had_masks) candidate.masks.push_back(LambScalar::kRootMask);
-    }
-  }
-  for (size_t i = 0; i < n; ++i) {
-    if (live[i] == 0 || program.code[i].kind == Kind::kDerivedFrame) continue;
-    const auto new_id = static_cast<uint32_t>(candidate.code.size());
-    compact[i] = new_id;
-    Inst inst = program.code[i];
-    switch (inst.kind) {
-      case Kind::kInput:
-      case Kind::kFrameSlot:
-      case Kind::kImm:
-      case Kind::kNull:
-      case Kind::kDerivedFrame:
-        break;
-      case Kind::kSelect: {
-        inst.lhs = compact[remap[inst.lhs]];
-        const auto off = static_cast<uint32_t>(candidate.extra_operands.size());
-        candidate.extra_operands.push_back(
-            compact[remap[program.SelectThen(i)]]);
-        candidate.extra_operands.push_back(
-            compact[remap[program.SelectElse(i)]]);
-        inst.rhs = off;
-        break;
-      }
-      case Kind::kCallBuiltin:
-        inst.lhs = compact[remap[inst.lhs]];
-        if (inst.arity == 2) {
-          inst.rhs = compact[remap[inst.rhs]];
-        } else if (inst.arity >= 3) {
-          const auto off =
-              static_cast<uint32_t>(candidate.extra_operands.size());
-          for (uint8_t k = 1; k < inst.arity; ++k) {
-            candidate.extra_operands.push_back(
-                compact[remap[program.CallArg(i, k)]]);
-          }
-          inst.rhs = off;
-        }
-        break;
-      case Kind::kBinary:
-      case Kind::kNullIf:
-      case Kind::kCoalesce:
-      case Kind::kIfError:
-        inst.lhs = compact[remap[inst.lhs]];
-        inst.rhs = compact[remap[inst.rhs]];
-        break;
-      case Kind::kMask:
-      case Kind::kUnary:
-      case Kind::kIsError:
-      case Kind::kNullIfError:
-      case Kind::kCast:
-      case Kind::kSafeCast:
-      case Kind::kPromoteNumeric:
-      case Kind::kInSet:
-      case Kind::kEmptyIn:
-      case Kind::kCheckBool:
-        inst.lhs = compact[remap[inst.lhs]];
-        break;
-    }
-    candidate.code.push_back(inst);
-    if (had_masks) {
-      const uint32_t nm = eff_mask[i] == LambScalar::kRootMask
-                              ? LambScalar::kRootMask
-                              : compact[eff_mask[i] - 1] + 1U;
-      any_masked = any_masked || nm != LambScalar::kRootMask;
-      candidate.masks.push_back(nm);
-    }
-  }
-  if (!any_masked) candidate.masks.clear();
-  if (!program.outputs.empty()) {
-    candidate.outputs.reserve(program.outputs.size());
-    for (const uint32_t root : program.outputs)
-      candidate.outputs.push_back(compact[remap[root]]);
-  }
-
-  // Fail closed if any subtle invariant was not preserved.
-  if (!candidate.Valid()) return;
-  program = std::move(candidate);
-  stats.gvn_eliminated += gvn_hits;
-  stats.dce_eliminated += non_gvn_dead;
+  auto ed = ScalarEditor::FromProgram(
+      program,
+      ScalarEditor::Options{
+          .input_columns = options.input_columns,
+          .domain_id = options.domain_id,
+          .regime = options.regime,
+          .collation = options.collation,
+          .hash_cons = true,
+          // Keep kMod / kInternalShift{Left,Right} as kCallBuiltin until
+          // executor/high_ir_test.cpp's CheckBuiltinStage expectation moves.
+          .canonicalize_builtin_binary = false,
+          .preserve_explicit_outputs = false,
+      },
+      /*preserve_implicit_root_inst=*/true);
+  if (!ed) return;
+  if (ed->HashConsHits() == 0 && ed->LastDceEliminated() == 0) return;
+  auto candidate = ed->Commit();
+  if (!candidate) return;
+  program = std::move(*candidate);
+  stats.gvn_eliminated += ed->HashConsHits();
+  stats.dce_eliminated += ed->LastDceEliminated();
 }
 
 [[nodiscard]] bool IsQueryInvariantScalar(const LambScalar& program,

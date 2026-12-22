@@ -445,30 +445,40 @@ struct LambScalar {
   // Visits (DerivedKind, source_frame_slot) pairs that instruction `id` may
   // consume from a kDerivedFrame descriptor (kInSetDesc is mandatory;
   // kLikeDesc, kSliceHeader8, and kDivMagicI64 are optional accelerators).
-  template <class Visit>
-  void ForEachDerivedUse(uint32_t id, Visit&& visit) const {
-    const auto& op = code[id];
+  template <class Lookup, class Visit>
+  static void ForEachDerivedUseOf(const Inst& op, Lookup&& lookup,
+                                  Visit&& visit) {
     if (op.kind == Kind::kInSet) {
       visit(DerivedKind::kInSetDesc, op.rhs);
-    } else if (op.kind == Kind::kBinary && IsLike(op.op) &&
-               code[op.rhs].kind == Kind::kFrameSlot) {
-      visit(DerivedKind::kLikeDesc, code[op.rhs].lhs);
+    } else if (op.kind == Kind::kBinary && IsLike(op.op)) {
+      const Inst& ri = lookup(op.rhs);
+      if (ri.kind == Kind::kFrameSlot) visit(DerivedKind::kLikeDesc, ri.lhs);
     } else if ((op.kind == Kind::kBinary || op.kind == Kind::kNullIf) &&
-               SliceInput(code[op.lhs].type) && !IsLike(op.op)) {
-      if (code[op.lhs].kind == Kind::kFrameSlot)
-        visit(DerivedKind::kSliceHeader8, code[op.lhs].lhs);
-      if (code[op.rhs].kind == Kind::kFrameSlot)
-        visit(DerivedKind::kSliceHeader8, code[op.rhs].lhs);
-    } else if (((op.kind == Kind::kBinary &&
-                 op.op == BinaryOperation::kModulo) ||
-                (op.kind == Kind::kCallBuiltin && op.arity == 2 &&
-                 (op.builtin == ScalarFunctionId::kDiv ||
-                  op.builtin == ScalarFunctionId::kMod))) &&
-               code[op.lhs].type == ValueType::kInt64 &&
-               code[op.rhs].type == ValueType::kInt64 &&
-               code[op.rhs].kind == Kind::kFrameSlot) {
-      visit(DerivedKind::kDivMagicI64, code[op.rhs].lhs);
+               !IsLike(op.op) && SliceInput(lookup(op.lhs).type)) {
+      const Inst& li = lookup(op.lhs);
+      const Inst& ri = lookup(op.rhs);
+      if (li.kind == Kind::kFrameSlot)
+        visit(DerivedKind::kSliceHeader8, li.lhs);
+      if (ri.kind == Kind::kFrameSlot)
+        visit(DerivedKind::kSliceHeader8, ri.lhs);
+    } else if ((op.kind == Kind::kBinary &&
+                op.op == BinaryOperation::kModulo) ||
+               (op.kind == Kind::kCallBuiltin && op.arity == 2 &&
+                (op.builtin == ScalarFunctionId::kDiv ||
+                 op.builtin == ScalarFunctionId::kMod))) {
+      const Inst& li = lookup(op.lhs);
+      const Inst& ri = lookup(op.rhs);
+      if (li.type == ValueType::kInt64 && ri.type == ValueType::kInt64 &&
+          ri.kind == Kind::kFrameSlot) {
+        visit(DerivedKind::kDivMagicI64, ri.lhs);
+      }
     }
+  }
+  template <class Visit>
+  void ForEachDerivedUse(uint32_t id, Visit&& visit) const {
+    ForEachDerivedUseOf(
+        code[id], [this](uint32_t i) -> const Inst& { return code[i]; },
+        std::forward<Visit>(visit));
   }
   [[nodiscard]] static constexpr uint64_t DerivedUseKey(
       DerivedKind dk, uint32_t source_frame_slot) noexcept {

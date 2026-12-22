@@ -615,6 +615,7 @@ tinylamb_add_layer(tinylamb_expression
 
         expression/bytecode.cpp
         expression/exact_sum.cpp
+        expression/ir_editor.cpp
         expression/jit.cpp
         expression/stage_opt.cpp
         expression/stage_program.cpp
