@@ -15961,5 +15961,998 @@ TEST(PipelineP3bTest, R4bGateZeroAndOneRowNoCompileSharedWorkersAndTelemetry) {
       << dumped.str();
 }
 
+TEST(PipelineP3bTest, TileViewAllFiveEncodingsAndRowRefRejection) {
+  constexpr uint32_t kRows = 6;
+  const Schema schema(
+      "t", {Column("c0", ValueType::kInt64), Column("c1", ValueType::kInt64),
+            Column("c2", ValueType::kVarChar), Column("c3", ValueType::kInt64),
+            Column("c4", ValueType::kInt64)});
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+
+  ASSIGN_OR_ASSERT_FAIL(int64_t*, flat_data,
+                        arena.AllocTypedPadded<int64_t>(kRows, false));
+  const std::array<int64_t, kRows> flat_vals{1, 2, 0, 4, 2, 5};
+  std::memcpy(flat_data, flat_vals.data(), sizeof(flat_vals));
+  ASSIGN_OR_ASSERT_FAIL(
+      uint64_t*, flat_nbm,
+      arena.AllocTypedPadded<uint64_t>(TileNullWords(kRows), true));
+  flat_nbm[0] = uint64_t{1} << 2;
+  TileColumnView c0;
+  c0.data = flat_data;
+  c0.null_bm = flat_nbm;
+  c0.phys_rows = kRows;
+  c0.null_count = 1;
+  c0.logical_type = ValueType::kInt64;
+  c0.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c0.encoding = TileEncoding::kFlat;
+  c0.repr = {.alignment = kTileAlignBytes,
+             .tail_padding_bytes = kTileTailPadBytes};
+
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnView, c1,
+      TileColumnView::MakeConstValue(Value(int64_t{10}), kRows, arena));
+
+  ASSIGN_OR_ASSERT_FAIL(StringSlice*, dict_vals,
+                        arena.AllocTypedPadded<StringSlice>(2, false));
+  dict_vals[0] = StringSlice::MakeInline("alpha");
+  ASSIGN_OR_ASSERT_FAIL(
+      StringSlice, long_entry,
+      arena.StoreSlice("beta_payload_exceeding_inline_twelve_bytes"));
+  dict_vals[1] = long_entry;
+  ASSIGN_OR_ASSERT_FAIL(uint8_t*, dict_codes,
+                        arena.AllocTypedPadded<uint8_t>(kRows, false));
+  const std::array<uint8_t, kRows> codes{0, 1, 0, 1, 0, 1};
+  std::memcpy(dict_codes, codes.data(), sizeof(codes));
+  TileColumnView c2;
+  c2.data = dict_codes;
+  c2.phys_rows = kRows;
+  c2.logical_type = ValueType::kVarChar;
+  c2.phys_type = PhysType::FromLogical(ValueType::kVarChar);
+  c2.encoding = TileEncoding::kDict;
+  c2.repr = {.alignment = kTileAlignBytes,
+             .tail_padding_bytes = kTileTailPadBytes,
+             .slice_zero_padded = true};
+  c2.meta.dict = {.values = dict_vals,
+                  .dict_size = 2,
+                  .code_bytes = 1,
+                  .ordered = false,
+                  .dict_id = 42,
+                  .gen = 1};
+
+  ASSIGN_OR_ASSERT_FAIL(int64_t*, rle_vals,
+                        arena.AllocTypedPadded<int64_t>(2, false));
+  rle_vals[0] = 100;
+  rle_vals[1] = 200;
+  ASSIGN_OR_ASSERT_FAIL(uint32_t*, rle_ends,
+                        arena.AllocTypedPadded<uint32_t>(2, false));
+  rle_ends[0] = 3;
+  rle_ends[1] = 6;
+  TileColumnView c3;
+  c3.data = rle_vals;
+  c3.phys_rows = kRows;
+  c3.logical_type = ValueType::kInt64;
+  c3.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c3.encoding = TileEncoding::kRle;
+  c3.repr = {.alignment = kTileAlignBytes,
+             .tail_padding_bytes = kTileTailPadBytes};
+  c3.meta.rle = {.run_ends = rle_ends,
+                 .run_null_bm = nullptr,
+                 .run_count = 2,
+                 .run_id = 7};
+
+  ASSIGN_OR_ASSERT_FAIL(uint8_t*, for_bytes,
+                        arena.AllocTypedPadded<uint8_t>(kRows, false));
+  const std::array<uint8_t, kRows> deltas{1, 2, 3, 4, 5, 6};
+  std::memcpy(for_bytes, deltas.data(), sizeof(deltas));
+  TileColumnView c4;
+  c4.data = for_bytes;
+  c4.phys_rows = kRows;
+  c4.logical_type = ValueType::kInt64;
+  c4.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c4.encoding = TileEncoding::kForBp;
+  c4.repr = {.alignment = kTileAlignBytes,
+             .tail_padding_bytes = kTileTailPadBytes};
+  c4.meta.for_bp = {.base = 50,
+                    .first_row = 0,
+                    .packed_bytes = kRows,
+                    .bit_width = 8,
+                    .msb_first = false};
+
+  TileView tile;
+  tile.SetColumns(kRows, {c0, c1, c2, c3, c4});
+  ASSERT_TRUE(tile.Valid());
+  for (const TileColumnView& col : tile.Columns()) {
+    EXPECT_EQ((col.null_bm == nullptr), (col.null_count == 0));
+    EXPECT_TRUE(col.IsAlignedAndPadded());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(col.data) % kTileAlignBytes, 0U);
+  }
+  const auto* flat_tail = reinterpret_cast<const uint8_t*>(flat_data + kRows);
+  for (size_t i = 0; i < kTileTailPadBytes; ++i) {
+    EXPECT_EQ(flat_tail[i], 0U);
+  }
+
+  DataChunk materialized;
+  ASSERT_SUCCESS(MaterializeTileToDataChunk(tile, &materialized, &schema));
+  ASSERT_EQ(materialized.Size(), kRows);
+  EXPECT_TRUE(materialized.RowAt(2)[0].IsNull());
+  EXPECT_EQ(materialized.RowAt(3)[0], Value(int64_t{4}));
+  EXPECT_EQ(materialized.RowAt(3)[1], Value(int64_t{10}));
+  EXPECT_EQ(materialized.RowAt(3)[2],
+            Value(std::string("beta_payload_exceeding_inline_twelve_bytes")));
+  EXPECT_EQ(materialized.RowAt(3)[3], Value(int64_t{200}));
+  EXPECT_EQ(materialized.RowAt(3)[4], Value(int64_t{54}));
+
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  FilterOp filter(
+      BinaryExpressionExp(ColumnValueExp("c0"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{1}))),
+      schema);
+  ASSERT_SUCCESS(filter.Open(&ctx));
+  TileView filtered;
+  bool exhausted = false;
+  ASSERT_SUCCESS(filter.ProcessTile(&ctx, tile, arena, &filtered, &exhausted));
+  ASSERT_TRUE(filtered.Valid());
+  ASSERT_EQ(filtered.Size(), 4U);
+
+  const std::vector<NamedExpression> proj_exprs{
+      {"sum01", BinaryExpressionExp(ColumnValueExp("c0"), BinaryOperation::kAdd,
+                                    ColumnValueExp("c1"))},
+      {"c2", ColumnName("c2")},
+      {"c3", ColumnName("c3")},
+      {"c4", ColumnName("c4")}};
+  const Schema proj_schema(
+      "p",
+      {Column("sum01", ValueType::kInt64), Column("c2", ValueType::kVarChar),
+       Column("c3", ValueType::kInt64), Column("c4", ValueType::kInt64)});
+  ProjectOp project(proj_exprs, schema);
+  ASSERT_SUCCESS(project.Open(&ctx));
+  TileView projected;
+  ASSERT_SUCCESS(
+      project.ProcessTile(&ctx, filtered, arena, &projected, &exhausted));
+  ASSERT_TRUE(projected.Valid());
+  ASSERT_EQ(projected.Size(), 4U);
+  EXPECT_EQ(projected.RowAt(0)[0], Value(int64_t{12}));
+  EXPECT_EQ(projected.RowAt(1)[0], Value(int64_t{14}));
+  EXPECT_EQ(projected.RowAt(2)[0], Value(int64_t{12}));
+  EXPECT_EQ(projected.RowAt(3)[0], Value(int64_t{15}));
+
+  AdjacentDistinctOp distinct;
+  ASSERT_SUCCESS(distinct.Open(&ctx));
+  TileView deduped;
+  ASSERT_SUCCESS(
+      distinct.ProcessTile(&ctx, projected, arena, &deduped, &exhausted));
+  ASSERT_TRUE(deduped.Valid());
+  EXPECT_EQ(deduped.Size(), 4U);
+
+  OocSortSink sort_sink(
+      {OocSortSink::KeySpec{.expression = ColumnValueExp("sum01"),
+                            .ascending = false,
+                            .column_slot = 0}},
+      proj_schema);
+  ASSERT_SUCCESS(sort_sink.Init(&ctx, 1));
+  ASSERT_SUCCESS(sort_sink.ConsumeTile(&ctx, 0, projected));
+  ASSERT_SUCCESS(sort_sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, sorted_src,
+                        sort_sink.Finalize(&ctx));
+  ASSERT_SUCCESS(sorted_src->Open(&ctx));
+  TileArena out_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView sorted_tile;
+  ASSERT_SUCCESS_AND_EQ(sorted_src->NextTile(&ctx, out_arena, &sorted_tile, 16),
+                        true);
+  ASSERT_EQ(sorted_tile.Size(), 4U);
+  EXPECT_EQ(sorted_tile.RowAt(0)[0], Value(int64_t{15}));
+  EXPECT_EQ(sorted_tile.RowAt(3)[0], Value(int64_t{12}));
+
+  OocGroupAggSink agg_sink(
+      schema, {ColumnValueExp("c2")},
+      {AggregateExpressionExp(
+          AggregationType::kSum,
+          BinaryExpressionExp(ColumnValueExp("c0"), BinaryOperation::kAdd,
+                              ColumnValueExp("c4")))},
+      Schema("g", {Column("c2", ValueType::kVarChar),
+                   Column("s", ValueType::kInt64)}));
+  ASSERT_SUCCESS(agg_sink.Init(&ctx, 1));
+  ASSERT_SUCCESS(agg_sink.ConsumeTile(&ctx, 0, tile));
+  ASSERT_SUCCESS(agg_sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, agg_src,
+                        agg_sink.Finalize(&ctx));
+  ASSERT_SUCCESS(agg_src->Open(&ctx));
+  out_arena.Reset();
+  TileView agg_tile;
+  ASSERT_SUCCESS_AND_EQ(agg_src->NextTile(&ctx, out_arena, &agg_tile, 16),
+                        true);
+  ASSERT_EQ(agg_tile.Size(), 2U);
+  std::vector<Row> agg_rows{agg_tile.RowAt(0), agg_tile.RowAt(1)};
+  std::sort(agg_rows.begin(), agg_rows.end(), [](const Row& a, const Row& b) {
+    return a[0].AsString() < b[0].AsString();
+  });
+  EXPECT_EQ(agg_rows[0], Row({Value("alpha"), Value(int64_t{109})}));
+  EXPECT_EQ(agg_rows[1],
+            Row({Value("beta_payload_exceeding_inline_twelve_bytes"),
+                 Value(int64_t{173})}));
+
+  ASSIGN_OR_ASSERT_FAIL(uint32_t*, refs,
+                        arena.AllocTypedPadded<uint32_t>(2, false));
+  refs[0] = 0;
+  refs[1] = 1;
+  TileColumnView rr_col;
+  rr_col.data = refs;
+  rr_col.phys_rows = 2;
+  rr_col.logical_type = ValueType::kInt64;
+  rr_col.phys_type = {.kind = PhysTypeKind::kRowRef};
+  rr_col.encoding = TileEncoding::kRowRef;
+  rr_col.repr = {.alignment = kTileAlignBytes,
+                 .tail_padding_bytes = kTileTailPadBytes};
+  rr_col.meta.row_ref = {.owner_id = 1, .ref_bytes = 4};
+  TileView rr_tile;
+  rr_tile.SetColumns(2, {rr_col});
+  EXPECT_EQ(
+      TileView::FlattenColumn(rr_col, nullptr, 2, arena).GetStatus().GetCode(),
+      StatusCode::kInvalidArgument);
+  DataChunk rr_out;
+  EXPECT_EQ(MaterializeTileToDataChunk(rr_tile, &rr_out).GetCode(),
+            StatusCode::kInvalidArgument);
+  TileView rr_dedup;
+  EXPECT_EQ(distinct.ProcessTile(&ctx, rr_tile, arena, &rr_dedup, &exhausted)
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+  const Schema single_schema("r", {Column("x", ValueType::kInt64)});
+  OocGroupAggSink rr_agg(
+      single_schema, {},
+      {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
+      single_schema);
+  ASSERT_SUCCESS(rr_agg.Init(&ctx, 1));
+  EXPECT_EQ(rr_agg.ConsumeTile(&ctx, 0, rr_tile).GetCode(),
+            StatusCode::kInvalidArgument);
+}
+
+TEST(PipelineP3bTest, TileViewSharedCtePinSurvivesReleaseZeroColAndTypedRows) {
+  const Schema schema("s", {Column("v", ValueType::kVarChar)});
+  const std::string long_a = "shared_cte_long_string_alpha_0123456789";
+  const std::string long_b = "shared_cte_long_string_beta_0123456789";
+  auto state = std::make_shared<OocSharedCteState>(schema);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{1} << 20, size_t{64} << 10));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  state->owner = &ctx;
+  OocSharedCteSink cte_sink(state);
+  ASSERT_SUCCESS(cte_sink.Init(&ctx, 1));
+  {
+    TileArena tmp(nullptr, TileArenaBilling::kExternallyAccounted);
+    DataChunk dc(schema, 2);
+    dc.Append(Row({Value(std::string(long_a))}));
+    dc.Append(Row({Value(std::string(long_b))}));
+    TileView t;
+    ASSERT_SUCCESS(TileViewFromDataChunk(dc, tmp, &t));
+    ASSERT_SUCCESS(cte_sink.ConsumeTile(&ctx, 0, t));
+  }
+  ASSERT_SUCCESS(cte_sink.Combine(&ctx));
+  ASSERT_TRUE(cte_sink.Finalize(&ctx).HasValue());
+  auto cte_src = std::make_shared<OocSharedCteSource>(state);
+  ASSERT_SUCCESS(cte_src->Open(&ctx));
+  TileArena reader_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView held;
+  ASSERT_SUCCESS_AND_EQ(cte_src->NextTile(&ctx, reader_arena, &held, 2), true);
+
+  state->ReleasePayload();
+  cte_src.reset();
+
+  ASSERT_EQ(held.Size(), 2U);
+  EXPECT_EQ(held.RowAt(0)[0], Value(std::string(long_a)));
+  EXPECT_EQ(held.RowAt(1)[0], Value(std::string(long_b)));
+  held.Reset();
+
+  TileView zero_col;
+  zero_col.SetColumns(5, {});
+  auto zero_src =
+      std::make_shared<TileVectorSource>(std::vector<TileView>{zero_col});
+  LimitOp limit(3, 0);
+  ASSERT_SUCCESS(zero_src->Open(&ctx));
+  ASSERT_SUCCESS(limit.Open(&ctx));
+  TileView pulled, limited;
+  bool exhausted = false;
+  ASSERT_SUCCESS_AND_EQ(zero_src->NextTile(&ctx, reader_arena, &pulled, 16),
+                        true);
+  ASSERT_SUCCESS(
+      limit.ProcessTile(&ctx, pulled, reader_arena, &limited, &exhausted));
+  EXPECT_EQ(limited.ColumnCount(), 0U);
+  EXPECT_EQ(limited.Size(), 3U);
+  EXPECT_TRUE(exhausted);
+
+  OocGroupAggSink count_star(
+      Schema("empty", {}), {},
+      {AggregateExpressionExp(AggregationType::kCount, nullptr)},
+      Schema("cnt", {Column("c", ValueType::kInt64)}));
+  ASSERT_SUCCESS(count_star.Init(&ctx, 1));
+  ASSERT_SUCCESS(count_star.ConsumeTile(&ctx, 0, limited));
+  ASSERT_SUCCESS(count_star.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, cnt_src,
+                        count_star.Finalize(&ctx));
+  ASSERT_SUCCESS(cnt_src->Open(&ctx));
+  TileView cnt_tile;
+  ASSERT_SUCCESS_AND_EQ(cnt_src->NextTile(&ctx, reader_arena, &cnt_tile, 4),
+                        true);
+  ASSERT_EQ(cnt_tile.Size(), 1U);
+  EXPECT_EQ(cnt_tile.RowAt(0)[0], Value(int64_t{3}));
+
+  RowVectorSource row_src({Row({Value(int64_t{7})}), Row({Value(int64_t{9})})});
+  ASSERT_SUCCESS(row_src.Open(&ctx));
+  reader_arena.Reset();
+  TileView typed;
+  ASSERT_SUCCESS_AND_EQ(row_src.NextTile(&ctx, reader_arena, &typed, 8), true);
+  ASSERT_EQ(typed.ColumnCount(), 1U);
+  EXPECT_EQ(typed.Col(0).encoding, TileEncoding::kFlat);
+  EXPECT_EQ(typed.Col(0).phys_type.kind, PhysTypeKind::kI64);
+  const Schema ischema("i", {Column("k", ValueType::kInt64)});
+  LambLiteralFrame lit;
+  auto item = LambProjectionStage::Match(
+      0,
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{1}))),
+      ischema, &lit);
+  ASSERT_TRUE(item.has_value());
+  std::vector<LambScalar::Input> views;
+  EXPECT_TRUE(BindStageInputs(typed, *item, views));
+}
+
+TEST(PipelineP3bTest, TileViewRowPositionsComplexTypesAndTightGrantRetry) {
+  const std::string prefix = "p3b_tv_pos_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const Schema schema("pos_t", {Column("id", ValueType::kInt64),
+                                Column("v", ValueType::kInt64)});
+  {
+    TransactionContext w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
+    for (int64_t i = 0; i < 6; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "pos_t"));
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+  std::map<int64_t, RowPosition> expected_pos;
+  {
+    FullScan scan(ro.txn_, tbl);
+    Row r;
+    RowPosition p;
+    while (scan.Next(&r, &p)) {
+      expected_pos[r[0].AsInt64()] = p;
+    }
+  }
+  ParallelTableScanSource pscan(&tbl, schema);
+  FilterOp filter(BinaryExpressionExp(ColumnValueExp("id"),
+                                      BinaryOperation::kGreaterThanEquals,
+                                      ConstantValueExp(Value(int64_t{3}))),
+                  schema);
+  ProjectOp project(
+      {{"id", ColumnName("id")},
+       {"v2", BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(int64_t{1})))}},
+      schema);
+  ASSERT_SUCCESS(pscan.Open(&ctx));
+  ASSERT_SUCCESS(filter.Open(&ctx));
+  ASSERT_SUCCESS(project.Open(&ctx));
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  std::map<int64_t, RowPosition> actual_pos;
+  TileView scanned;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, got, pscan.NextTile(&ctx, arena, &scanned, 16));
+    if (!got) break;
+    TileView filtered, projected;
+    bool exhausted = false;
+    ASSERT_SUCCESS(
+        filter.ProcessTile(&ctx, scanned, arena, &filtered, &exhausted));
+    if (filtered.Empty()) continue;
+    ASSERT_SUCCESS(
+        project.ProcessTile(&ctx, filtered, arena, &projected, &exhausted));
+    ASSERT_TRUE(projected.HasPositions());
+    for (uint32_t i = 0; i < projected.Size(); ++i) {
+      actual_pos[projected.RowAt(i)[0].AsInt64()] = projected.PositionAt(i);
+    }
+  }
+
+  ASSERT_EQ(actual_pos.size(), 3U);
+  for (int64_t id : {3, 4, 5}) {
+    EXPECT_EQ(actual_pos[id], expected_pos[id]);
+  }
+  ASSERT_SUCCESS(ro.Abort());
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, tight_grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(128, 128));
+  tight_grant.ReleaseConsumed(0);
+  ASSERT_TRUE(tight_grant.TryConsume(tight_grant.GrantedBytes()));
+  TileArena tight_arena(&tight_grant, TileArenaBilling::kGrantOrGlobal, 64);
+  EXPECT_EQ(tight_arena.AllocPadded(4096, false).GetStatus().GetCode(),
+            StatusCode::kMemoryLimitExceeded);
+  RowVectorSource retry_src(
+      {Row({Value(int64_t{1})}), Row({Value(int64_t{2})})});
+  ASSERT_SUCCESS(retry_src.Open(&ctx));
+  TileView failed_tile;
+  EXPECT_EQ(retry_src.NextTile(&ctx, tight_arena, &failed_tile, 8)
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kMemoryLimitExceeded);
+  tight_grant.ReleaseConsumed(tight_grant.UsedBytes());
+  TileView retried;
+  arena.Reset();
+  ASSERT_SUCCESS_AND_EQ(retry_src.NextTile(&ctx, arena, &retried, 8), true);
+  ASSERT_EQ(retried.Size(), 2U);
+  EXPECT_EQ(retried.RowAt(0)[0], Value(int64_t{1}));
+  EXPECT_EQ(retried.RowAt(1)[0], Value(int64_t{2}));
+
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema complex_schema("cx",
+                              {ci_col, u_col, Column("n", ValueType::kNumeric),
+                               Column("a", ValueType::kArray)});
+  DataChunk complex_dc(complex_schema, 2);
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, n1, Numeric128::Parse("12.34"));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, n2,
+                        Numeric128::Parse("12345678901234567890.123456"));
+  complex_dc.Append(
+      Row({Value(std::string("Hi")).WithCollation(2),
+           Value(int64_t{-1}).WithUnsigned(), Value::Numeric(n1),
+           Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64")}));
+  complex_dc.Append(Row({Value(std::string("bye")).WithCollation(2),
+                         Value(int64_t{7}).WithUnsigned(), Value::Numeric(n2),
+                         Value::Array({Value()}, "INT64")}));
+  arena.Reset();
+  TileView complex_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(complex_dc, arena, &complex_tile));
+  OocSortSink cx_sort({OocSortSink::KeySpec{.expression = ColumnValueExp("u"),
+                                            .ascending = true,
+                                            .column_slot = 1}},
+                      complex_schema);
+  ASSERT_SUCCESS(cx_sort.Init(&ctx, 1));
+  ASSERT_SUCCESS(cx_sort.ConsumeTile(&ctx, 0, complex_tile));
+  ASSERT_SUCCESS(cx_sort.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, cx_src,
+                        cx_sort.Finalize(&ctx));
+  ASSERT_SUCCESS(cx_src->Open(&ctx));
+  TileView cx_out_tile;
+  arena.Reset();
+  ASSERT_SUCCESS_AND_EQ(cx_src->NextTile(&ctx, arena, &cx_out_tile, 8), true);
+  DataChunk cx_round;
+  ASSERT_SUCCESS(
+      MaterializeTileToDataChunk(cx_out_tile, &cx_round, &complex_schema));
+  ASSERT_EQ(cx_round.Size(), 2U);
+  EXPECT_EQ(cx_round.RowAt(0)[1], Value(int64_t{7}).WithUnsigned());
+  EXPECT_EQ(cx_round.RowAt(0)[2], Value::Numeric(n2));
+  EXPECT_EQ(cx_round.RowAt(1)[1], Value(int64_t{-1}).WithUnsigned());
+  EXPECT_EQ(cx_round.RowAt(1)[0].Collation(), 2U);
+}
+
+TEST(PipelineP3bTest, TileViewSqlInsertSelectAndCtasEndToEnd) {
+  const std::string prefix = "p3b_tv_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  auto exec_dml = [&](TransactionContext& w, const std::string& sql) {
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, r, SqlEngine(*db).Execute(w, sql));
+    (void)r.Collect();
+    ASSERT_SUCCESS(r.GetStatus()) << sql;
+  };
+  {
+    TransactionContext w = db->BeginContext();
+    exec_dml(w, "CREATE TABLE src (g STRING(32), v INT64);");
+    exec_dml(w, "CREATE TABLE dst (g STRING(32), total INT64);");
+    exec_dml(w,
+             "INSERT INTO src VALUES ('a', 10), ('b', 5), ('a', 20), "
+             "('c', 1), ('b', 15), ('c', 2);");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  {
+    TransactionContext w = db->BeginContext();
+    exec_dml(w,
+             "INSERT INTO dst SELECT g, SUM(v) AS total FROM src "
+             "WHERE v >= 2 GROUP BY g ORDER BY total DESC LIMIT 2;");
+    exec_dml(w,
+             "CREATE TABLE ctas AS SELECT g, total FROM dst "
+             "UNION ALL SELECT 'z', 99;");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  SqlEngine eng(*db);
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, res,
+      eng.Execute(ro, "SELECT g, total FROM ctas ORDER BY total DESC;"));
+  const std::vector<Row> rows = res.Collect();
+  ASSERT_SUCCESS(res.GetStatus());
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(std::string("z")), Value(int64_t{99})}));
+  EXPECT_EQ(rows[1], Row({Value(std::string("a")), Value(int64_t{30})}));
+  EXPECT_EQ(rows[2], Row({Value(std::string("b")), Value(int64_t{20})}));
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3bTest, TileViewFailedPullRetryPreservesAllSourceFamilies) {
+  auto drain_with_retries = [](PipelineSource& src, PipelineContext& ctx,
+                               QueryMemoryGrant& tight_grant, size_t max_rows,
+                               const char* label, bool sort_result,
+                               std::vector<Row>* out_rows,
+                               size_t* failures_out) {
+    out_rows->clear();
+    *failures_out = 0;
+    ASSERT_SUCCESS(src.Open(&ctx)) << label;
+    TileArena good_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    for (size_t iter = 0; iter < 512; ++iter) {
+      TileArena tight_arena(&tight_grant, TileArenaBilling::kGrantOrGlobal, 64);
+      TileView failed;
+      StatusOr<bool> r1 = src.NextTile(&ctx, tight_arena, &failed, max_rows);
+      if (!r1.HasValue()) {
+        ASSERT_EQ(r1.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded)
+            << label << ": " << r1.GetStatus().GetMessage();
+        ++(*failures_out);
+        good_arena.Reset();
+        TileView ok_tile;
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got, src.NextTile(&ctx, good_arena, &ok_tile, max_rows));
+        if (!got) break;
+        for (uint32_t i = 0; i < ok_tile.Size(); ++i) {
+          out_rows->push_back(ok_tile.RowAt(i));
+        }
+        continue;
+      }
+      if (!r1.Value()) break;
+      for (uint32_t i = 0; i < failed.Size(); ++i) {
+        out_rows->push_back(failed.RowAt(i));
+      }
+    }
+    if (sort_result) {
+      std::sort(out_rows->begin(), out_rows->end(),
+                [](const Row& a, const Row& b) {
+                  const size_t n = std::min(a.Count(), b.Count());
+                  for (size_t i = 0; i < n; ++i) {
+                    if (a[i].IsNull() != b[i].IsNull()) return a[i].IsNull();
+                    if (!a[i].IsNull() && !(a[i] == b[i])) return a[i] < b[i];
+                  }
+                  return a.Count() < b.Count();
+                });
+    }
+  };
+  auto run_sink_source = [](PipelineSink& sink, PipelineContext& ctx,
+                            const Schema& schema, const std::vector<Row>& rows)
+      -> StatusOr<std::shared_ptr<PipelineSource>> {
+    DataChunk dc(schema, rows.size());
+    for (const Row& r : rows) dc.Append(r);
+    TileArena a(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tv;
+    RETURN_IF_FAIL(TileViewFromDataChunk(dc, a, &tv));
+    RETURN_IF_FAIL(sink.Init(&ctx, 1));
+    RETURN_IF_FAIL(sink.ConsumeTile(&ctx, 0, tv));
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    return sink.Finalize(&ctx);
+  };
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, tight_grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(128, 128));
+  ASSERT_TRUE(tight_grant.TryConsume(tight_grant.GrantedBytes()));
+  const ScopeExit release_tight(
+      [&]() noexcept { tight_grant.ReleaseConsumed(tight_grant.UsedBytes()); });
+
+  const std::string prefix = "p3b_tv_retry_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const Schema scan_schema("sc", {Column("id", ValueType::kInt64),
+                                  Column("s", ValueType::kVarChar)});
+  const Schema arr_schema(
+      "sca", {Column("id", ValueType::kInt64), Column("a", ValueType::kArray)});
+  std::vector<Row> expected_scan;
+  std::vector<Row> expected_arr;
+  {
+    TransactionContext w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, scan_schema));
+    ASSIGN_OR_ASSERT_FAIL(Table, atbl, db->CreateTable(w, arr_schema));
+    for (int64_t i = 0; i < 12; ++i) {
+      Row r({Value(i), Value("val_" + std::to_string(i))});
+      ASSERT_SUCCESS(tbl.Insert(w.txn_, r).GetStatus());
+      expected_scan.push_back(std::move(r));
+      Row ar({Value(i), Value::Array({Value(i)}, "INT64")});
+      ASSERT_SUCCESS(atbl.Insert(w.txn_, ar).GetStatus());
+      expected_arr.push_back(std::move(ar));
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  ASSERT_SUCCESS(db->WriteCheckpoint().GetStatus());
+
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "sc"));
+    ASSIGN_OR_ASSERT_FAIL(Table, atbl, db->GetTable(ro, "sca"));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ParallelTableScanSource lstable_scan(&tbl, scan_schema);
+    std::vector<Row> got_ls;
+    size_t ls_fails = 0;
+    drain_with_retries(lstable_scan, ctx, tight_grant, 3, "scan_lstable", true,
+                       &got_ls, &ls_fails);
+    EXPECT_GT(ls_fails, 0U);
+    EXPECT_EQ(got_ls, expected_scan);
+
+    ParallelTableScanSource row_scan(&atbl, arr_schema);
+    std::vector<Row> got_row;
+    size_t row_fails = 0;
+    drain_with_retries(row_scan, ctx, tight_grant, 3, "scan_row", true,
+                       &got_row, &row_fails);
+    EXPECT_GT(row_fails, 0U);
+    EXPECT_EQ(got_row, expected_arr);
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  const Schema kv_schema(
+      "kv", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> kv_rows;
+  for (int64_t i = 0; i < 10; ++i) {
+    kv_rows.push_back(Row({Value(i % 4), Value((9 - i) * 10)}));
+  }
+
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    TestKnobsGuard spill_guard(size_t{64} << 10, /*always_spill=*/true);
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+
+    OocSortSink sort_sink(
+        {OocSortSink::KeySpec{.expression = ColumnValueExp("v"),
+                              .ascending = true,
+                              .column_slot = 1}},
+        kv_schema);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, sort_src,
+                          run_sink_source(sort_sink, ctx, kv_schema, kv_rows));
+    std::vector<Row> got_sort;
+    size_t sort_fails = 0;
+    drain_with_retries(*sort_src, ctx, tight_grant, 3, "sort_spilled", false,
+                       &got_sort, &sort_fails);
+    EXPECT_GT(sort_fails, 0U);
+    ASSERT_EQ(got_sort.size(), 10U);
+    for (int64_t i = 0; i < 10; ++i) {
+      EXPECT_EQ(got_sort[static_cast<size_t>(i)][1], Value(i * 10));
+    }
+
+    const Schema k_schema("k", {Column("k", ValueType::kInt64)});
+    std::vector<Row> dup_rows{
+        Row({Value(int64_t{3})}), Row({Value(int64_t{1})}),
+        Row({Value(int64_t{3})}), Row({Value(int64_t{2})}),
+        Row({Value(int64_t{1})}), Row({Value(int64_t{4})}),
+        Row({Value(int64_t{5})}), Row({Value(int64_t{2})}),
+    };
+    OocDistinctSink dist_ord(k_schema, {}, "DistOrd", {},
+                             /*preserve_input_order=*/true);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, do_src,
+                          run_sink_source(dist_ord, ctx, k_schema, dup_rows));
+    std::vector<Row> got_do;
+    size_t do_fails = 0;
+    drain_with_retries(*do_src, ctx, tight_grant, 2, "distinct_ordered", false,
+                       &got_do, &do_fails);
+    EXPECT_GT(do_fails, 0U);
+    EXPECT_EQ(got_do, (std::vector<Row>{
+                          Row({Value(int64_t{3})}), Row({Value(int64_t{1})}),
+                          Row({Value(int64_t{2})}), Row({Value(int64_t{4})}),
+                          Row({Value(int64_t{5})})}));
+
+    OocDistinctSink dist_unord(k_schema);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, du_src,
+                          run_sink_source(dist_unord, ctx, k_schema, dup_rows));
+    std::vector<Row> got_du;
+    size_t du_fails = 0;
+    drain_with_retries(*du_src, ctx, tight_grant, 2, "distinct_unordered", true,
+                       &got_du, &du_fails);
+    EXPECT_GT(du_fails, 0U);
+    EXPECT_EQ(got_du, (std::vector<Row>{
+                          Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                          Row({Value(int64_t{3})}), Row({Value(int64_t{4})}),
+                          Row({Value(int64_t{5})})}));
+
+    const Schema win_out_schema(
+        "wo", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+               Column("rn", ValueType::kInt64)});
+    const std::vector<NamedExpression> win_outs{
+        {"rn",
+         MakeWindowCall("ROW_NUMBER", {},
+                        {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                         .ascending = true}})}};
+    for (bool preserve : {false, true}) {
+      OocWindowSink wsink(kv_schema, win_out_schema, win_outs, preserve,
+                          /*spill_capable_plan=*/true);
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, wsrc,
+                            run_sink_source(wsink, ctx, kv_schema, kv_rows));
+      std::vector<Row> got_w;
+      size_t w_fails = 0;
+      drain_with_retries(*wsrc, ctx, tight_grant, 3,
+                         preserve ? "window_restored" : "window_stream", true,
+                         &got_w, &w_fails);
+      EXPECT_GT(w_fails, 0U);
+      EXPECT_EQ(got_w.size(), 10U);
+    }
+
+    auto coord = std::make_shared<OocSetOpCoordinator>(
+        SetOperationKind::kUnion, k_schema,
+        std::vector<Schema>{k_schema, k_schema});
+    OocSetOpInputSink s0(coord, 0, false, nullptr);
+    OocSetOpInputSink s1(coord, 1, true, nullptr);
+    std::vector<Row> left_k{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                            Row({Value(int64_t{3})})};
+    std::vector<Row> right_k{Row({Value(int64_t{3})}), Row({Value(int64_t{4})}),
+                             Row({Value(int64_t{5})})};
+    ASSERT_SUCCESS(run_sink_source(s0, ctx, k_schema, left_k).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, set_src,
+                          run_sink_source(s1, ctx, k_schema, right_k));
+    std::vector<Row> got_set;
+    size_t set_fails = 0;
+    drain_with_retries(*set_src, ctx, tight_grant, 2, "setop_union", true,
+                       &got_set, &set_fails);
+    EXPECT_GT(set_fails, 0U);
+    EXPECT_EQ(got_set, (std::vector<Row>{
+                           Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                           Row({Value(int64_t{3})}), Row({Value(int64_t{4})}),
+                           Row({Value(int64_t{5})})}));
+
+    const Schema agg_out("ag", {Column("k", ValueType::kInt64),
+                                Column("cnt", ValueType::kInt64)});
+    OocGroupAggSink agg_sink(
+        kv_schema, {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"))},
+        agg_out);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, agg_src,
+                          run_sink_source(agg_sink, ctx, kv_schema, kv_rows));
+    std::vector<Row> got_agg;
+    size_t agg_fails = 0;
+    drain_with_retries(*agg_src, ctx, tight_grant, 2, "group_agg_leaf", true,
+                       &got_agg, &agg_fails);
+    EXPECT_GT(agg_fails, 0U);
+    EXPECT_EQ(got_agg,
+              (std::vector<Row>{Row({Value(int64_t{0}), Value(int64_t{3})}),
+                                Row({Value(int64_t{1}), Value(int64_t{3})}),
+                                Row({Value(int64_t{2}), Value(int64_t{2})}),
+                                Row({Value(int64_t{3}), Value(int64_t{2})})}));
+
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    const Schema k_schema("k", {Column("k", ValueType::kInt64)});
+    OocMergeAppendSource merge_src(
+        std::vector<OocSetOpInputStream>{
+            {std::make_shared<RowVectorSource>(std::vector<Row>{
+                 Row({Value(int64_t{1})}), Row({Value(int64_t{4})})}),
+             {},
+             k_schema},
+            {std::make_shared<RowVectorSource>(std::vector<Row>{
+                 Row({Value(int64_t{2})}), Row({Value(int64_t{3})})}),
+             {},
+             k_schema}},
+        {OocSortSink::KeySpec{.expression = ColumnValueExp("k"),
+                              .ascending = true,
+                              .column_slot = 0}},
+        k_schema);
+    std::vector<Row> got_merge;
+    size_t merge_fails = 0;
+    drain_with_retries(merge_src, ctx, tight_grant, 2, "merge_append", false,
+                       &got_merge, &merge_fails);
+    EXPECT_GT(merge_fails, 0U);
+    EXPECT_EQ(
+        got_merge,
+        (std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                          Row({Value(int64_t{3})}), Row({Value(int64_t{4})})}));
+
+    std::vector<Row> inc_rows{
+        Row({Value(int64_t{1}), Value(int64_t{30})}),
+        Row({Value(int64_t{1}), Value(int64_t{10})}),
+        Row({Value(int64_t{2}), Value(int64_t{40})}),
+        Row({Value(int64_t{2}), Value(int64_t{20})}),
+    };
+    IncrementalSortSource inc_src(
+        std::make_shared<RowVectorSource>(inc_rows), {}, kv_schema,
+        {OocSortSink::KeySpec{.expression = ColumnValueExp("k"),
+                              .ascending = true,
+                              .column_slot = 0}},
+        {OocSortSink::KeySpec{.expression = ColumnValueExp("v"),
+                              .ascending = true,
+                              .column_slot = 1}});
+    std::vector<Row> got_inc;
+    size_t inc_fails = 0;
+    drain_with_retries(inc_src, ctx, tight_grant, 2, "incremental_sort", false,
+                       &got_inc, &inc_fails);
+    EXPECT_GT(inc_fails, 0U);
+    EXPECT_EQ(got_inc,
+              (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                                Row({Value(int64_t{1}), Value(int64_t{30})}),
+                                Row({Value(int64_t{2}), Value(int64_t{20})}),
+                                Row({Value(int64_t{2}), Value(int64_t{40})})}));
+
+    std::vector<Row> ordered_agg{
+        Row({Value(int64_t{1}), Value(int64_t{10})}),
+        Row({Value(int64_t{1}), Value(int64_t{20})}),
+        Row({Value(int64_t{2}), Value(int64_t{5})}),
+        Row({Value(int64_t{3}), Value(int64_t{7})}),
+        Row({Value(int64_t{4}), Value(int64_t{9})}),
+    };
+    const Schema sagg_out("sag", {Column("k", ValueType::kInt64),
+                                  Column("s", ValueType::kInt64)});
+    OocStreamGroupAggSource stream_agg(
+        std::make_shared<RowVectorSource>(ordered_agg), {}, kv_schema,
+        {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        nullptr, sagg_out);
+    std::vector<Row> got_sagg;
+    size_t sagg_fails = 0;
+    drain_with_retries(stream_agg, ctx, tight_grant, 2, "group_agg_stream",
+                       false, &got_sagg, &sagg_fails);
+    EXPECT_GT(sagg_fails, 0U);
+    EXPECT_EQ(stream_agg.OutputGroups(), 4U);
+    EXPECT_EQ(got_sagg,
+              (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{30})}),
+                                Row({Value(int64_t{2}), Value(int64_t{5})}),
+                                Row({Value(int64_t{3}), Value(int64_t{7})}),
+                                Row({Value(int64_t{4}), Value(int64_t{9})})}));
+
+    const Schema ls("l", {Column("lk", ValueType::kInt64)});
+    const Schema rs("r", {Column("rk", ValueType::kInt64)});
+    std::vector<Row> build_rows{
+        Row({Value(int64_t{1})}), Row({Value(int64_t{1})}),
+        Row({Value(int64_t{3})}), Row({Value(int64_t{4})})};
+    std::vector<Row> probe_rows{Row({Value(int64_t{1})}),
+                                Row({Value(int64_t{2})}),
+                                Row({Value(int64_t{1})})};
+    for (int mode = 0; mode < 3; ++mode) {
+      std::optional<TestKnobsGuard> grace_spill;
+      if (mode == 2) {
+        grace_spill.emplace(size_t{64} << 10, /*always_spill=*/true);
+      }
+      OocHashJoinSpec spec;
+      spec.left_cols = {0};
+      spec.right_cols = {0};
+      spec.left_schema = ls;
+      spec.right_schema = rs;
+      spec.build_left = false;
+      if (mode == 0 || mode == 2) {
+        spec.kind = JoinKind::kFullOuter;
+      } else {
+        spec.kind = JoinKind::kLeftOuter;
+        spec.residual_schema = ls + rs;
+        spec.residual_predicate = BinaryExpressionExp(
+            ColumnValueExp("lk"), BinaryOperation::kGreaterThan,
+            ConstantValueExp(Value(int64_t{0})));
+      }
+      auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+      OocHashBuildSink bsink(jc);
+      ASSERT_SUCCESS(run_sink_source(bsink, ctx, rs, build_rows).GetStatus());
+      OocAdaptiveHashProbeSource psrc(
+          jc, std::make_shared<RowVectorSource>(probe_rows), {});
+      std::vector<Row> got_hj;
+      size_t hj_fails = 0;
+      const char* hj_label = mode == 0 ? "hash_join_full"
+                                       : (mode == 1 ? "hash_join_residual"
+                                                    : "hash_join_grace_full");
+      drain_with_retries(psrc, ctx, tight_grant, 2, hj_label, true, &got_hj,
+                         &hj_fails);
+      EXPECT_GT(hj_fails, 0U) << hj_label;
+      std::vector<Row> expected_hj{
+          Row({Value(int64_t{1}), Value(int64_t{1})}),
+          Row({Value(int64_t{1}), Value(int64_t{1})}),
+          Row({Value(int64_t{1}), Value(int64_t{1})}),
+          Row({Value(int64_t{1}), Value(int64_t{1})}),
+          Row({Value(int64_t{2}), Value()}),
+      };
+      if (mode != 1) {
+        expected_hj.insert(expected_hj.begin(),
+                           {Row({Value(), Value(int64_t{3})}),
+                            Row({Value(), Value(int64_t{4})})});
+      }
+      EXPECT_EQ(got_hj, expected_hj) << hj_label;
+    }
+    ASSERT_SUCCESS(ro.Abort());
+  }
+}
+
+TEST(PipelineP3bTest, TileViewDictBillingTrueUpAndGroupAggBoundsCheck) {
+  constexpr uint32_t kRows = 64;
+  const std::string big_str(100, 'x');
+  TileArena src_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  ASSIGN_OR_ASSERT_FAIL(int64_t*, keys,
+                        src_arena.AllocTypedPadded<int64_t>(kRows, false));
+  for (uint32_t i = 0; i < kRows; ++i) keys[i] = static_cast<int64_t>(i);
+  TileColumnView kcol;
+  kcol.data = keys;
+  kcol.phys_rows = kRows;
+  kcol.logical_type = ValueType::kInt64;
+  kcol.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  kcol.encoding = TileEncoding::kFlat;
+  kcol.repr = {.alignment = kTileAlignBytes,
+               .tail_padding_bytes = kTileTailPadBytes};
+  ASSIGN_OR_ASSERT_FAIL(StringSlice*, dict_vals,
+                        src_arena.AllocTypedPadded<StringSlice>(1, false));
+  ASSIGN_OR_ASSERT_FAIL(StringSlice, stored, src_arena.StoreSlice(big_str));
+  dict_vals[0] = stored;
+  ASSIGN_OR_ASSERT_FAIL(uint8_t*, codes,
+                        src_arena.AllocTypedPadded<uint8_t>(kRows, true));
+  TileColumnView scol;
+  scol.data = codes;
+  scol.phys_rows = kRows;
+  scol.logical_type = ValueType::kVarChar;
+  scol.phys_type = PhysType::FromLogical(ValueType::kVarChar);
+  scol.encoding = TileEncoding::kDict;
+  scol.repr = {.alignment = kTileAlignBytes,
+               .tail_padding_bytes = kTileTailPadBytes,
+               .slice_zero_padded = true};
+  scol.meta.dict = {.values = dict_vals,
+                    .dict_size = 1,
+                    .code_bytes = 1,
+                    .ordered = false,
+                    .dict_id = 7,
+                    .gen = 1};
+  TileView dict_tile;
+  dict_tile.SetColumns(kRows, {kcol, scol});
+  const Schema schema(
+      "dt", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{256} << 10, size_t{256} << 10));
+  PipelineContext ctx(nullptr, std::move(grant));
+  OocHashJoinSpec spec;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.left_schema = Schema("l", {Column("k", ValueType::kInt64)});
+  spec.right_schema = schema;
+  spec.kind = JoinKind::kInner;
+  spec.build_left = false;
+  auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+  OocHashBuildSink bsink(jc);
+  ASSERT_SUCCESS(bsink.Init(&ctx, 1));
+  ASSERT_SUCCESS(bsink.ConsumeTile(&ctx, 0, dict_tile));
+  const size_t charged_after_dict = ctx.grant.UsedBytes();
+  ASSERT_SUCCESS(bsink.Combine(&ctx));
+  ASSERT_SUCCESS(bsink.Finalize(&ctx).GetStatus());
+
+  EXPECT_GE(charged_after_dict, static_cast<size_t>(kRows) * big_str.size());
+
+  auto cte_state = std::make_shared<OocSharedCteState>(schema);
+  OocSharedCteSink cte_sink(cte_state);
+  ASSERT_SUCCESS(cte_sink.Init(&ctx, 1));
+  ASSERT_SUCCESS(cte_sink.ConsumeTile(&ctx, 0, dict_tile));
+  ASSERT_SUCCESS(cte_sink.Combine(&ctx));
+  ASSERT_SUCCESS(cte_sink.Finalize(&ctx).GetStatus());
+  OocSharedCteSource cte_src(cte_state);
+  ASSERT_SUCCESS(cte_src.Open(&ctx));
+  TileArena out_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  size_t total_cte = 0;
+  while (true) {
+    out_arena.Reset();
+    TileView chunk;
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          cte_src.NextTile(&ctx, out_arena, &chunk, 8));
+    if (!got) break;
+    for (uint32_t i = 0; i < chunk.Size(); ++i) {
+      EXPECT_EQ(chunk.RowAt(i)[1], Value(std::string(big_str)));
+      ++total_cte;
+    }
+  }
+  EXPECT_EQ(total_cte, static_cast<size_t>(kRows));
+
+  TileView bad_sel = dict_tile;
+  const uint32_t oob = 999U;
+  bad_sel.SetSelection(&oob, 1);
+  OocGroupAggSink agg_sink(
+      schema, {ColumnValueExp("k")},
+      {AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"))},
+      Schema("g",
+             {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64)}));
+  ASSERT_SUCCESS(agg_sink.Init(&ctx, 1));
+  EXPECT_EQ(agg_sink.ConsumeTile(&ctx, 0, bad_sel).GetCode(),
+            StatusCode::kInvalidArgument);
+}
+
 }  // namespace
 }  // namespace tinylamb
