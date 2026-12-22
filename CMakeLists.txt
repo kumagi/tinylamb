@@ -606,6 +606,7 @@ tinylamb_add_layer(tinylamb_expression
         expression/rewrite.cpp
         expression/sql_udf.cpp
         expression/tile_builtin.cpp
+        expression/tile_view.cpp
         expression/proto_schema.cpp
         expression/collation.cpp
         expression/data_chunk.cpp
