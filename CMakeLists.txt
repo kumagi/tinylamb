@@ -315,19 +315,23 @@ endif()
 
 find_package(Threads REQUIRED)
 if(TINYLAMB_ENABLE_LLVM_JIT)
+    # Note: LLVMConfigVersion.cmake checks major.minor VERSION_EQUAL, so passing
+    # `21` directly to find_package(LLVM 21 CONFIG) would silently reject
+    # LLVM 22/23+. Locate LLVM without a version arg and enforce >= 21 below.
     find_package(LLVM CONFIG QUIET
                  HINTS /opt/homebrew/opt/llvm/lib/cmake/llvm
                        /usr/local/opt/llvm/lib/cmake/llvm
                        /usr/lib/llvm-23/lib/cmake/llvm
                        /usr/lib/llvm-22/lib/cmake/llvm
-                       /usr/lib/llvm-21/lib/cmake/llvm
-                       /usr/lib/llvm-20/lib/cmake/llvm
-                       /usr/lib/llvm-19/lib/cmake/llvm
-                       /usr/lib/llvm-18/lib/cmake/llvm)
+                       /usr/lib/llvm-21/lib/cmake/llvm)
+    if(LLVM_FOUND AND LLVM_VERSION_MAJOR LESS 21)
+        message(WARNING "LLVM ORC JIT: ignoring LLVM ${LLVM_PACKAGE_VERSION} (${LLVM_DIR}); LLVM >= 21 is required")
+        set(LLVM_FOUND FALSE)
+    endif()
     if(LLVM_FOUND)
         message(STATUS "LLVM ORC JIT: enabled (LLVM ${LLVM_PACKAGE_VERSION}, ${LLVM_DIR})")
     else()
-        message(STATUS "LLVM ORC JIT: disabled (LLVM CONFIG package not found)")
+        message(STATUS "LLVM ORC JIT: disabled (LLVM >= 21 CONFIG package not found)")
     endif()
 endif()
 

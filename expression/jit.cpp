@@ -787,7 +787,6 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
     return;
   }
   data_layout_ = (*tm)->createDataLayout();
-  target_triple_ = target->getTargetTriple().str();
   cpu_ = target->getCPU();
   features_ = target->getFeatures().getString();
   auto jit =
@@ -833,11 +832,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     return nullptr;
   }
   module->setDataLayout(data_layout_);
-#if LLVM_VERSION_MAJOR >= 21
   module->setTargetTriple(jtmb_->getTargetTriple());
-#else
-  module->setTargetTriple(target_triple_);
-#endif
   for (auto& fn : *module) {
     if (!fn.isDeclaration()) {
       fn.addFnAttr("target-cpu", cpu_);

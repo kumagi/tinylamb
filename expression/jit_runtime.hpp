@@ -24,6 +24,9 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcpp"
 #include <llvm/Config/llvm-config.h>
+#if LLVM_VERSION_MAJOR < 21
+#error "tinylamb LLVM JIT requires LLVM >= 21"
+#endif
 #if __has_include(<llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>)
 #include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
 #endif
@@ -477,7 +480,7 @@ class SharedOrcJitEngine {
   std::unique_ptr<llvm::orc::LLJIT> jit_;
   std::unique_ptr<llvm::orc::JITTargetMachineBuilder> jtmb_;
   llvm::DataLayout data_layout_{""};
-  std::string target_triple_, cpu_, features_;
+  std::string cpu_, features_;
   alignas(64) std::mutex link_mu_;
   alignas(64) std::atomic<uint64_t> module_seq_{0};
   alignas(64) std::atomic<uint64_t> total_compiles_{0};
@@ -498,42 +501,25 @@ class SharedOrcJitEngine {
 inline llvm::Function* IntrinsicDecl(llvm::Module* module,
                                      llvm::Intrinsic::ID id,
                                      llvm::ArrayRef<llvm::Type*> tys) {
-#if LLVM_VERSION_MAJOR >= 20
   return llvm::Intrinsic::getOrInsertDeclaration(module, id, tys);
-#else
-  return llvm::Intrinsic::getDeclaration(module, id, tys);
-#endif
 }
 
 inline void SetCodeGenOptLevel(llvm::orc::JITTargetMachineBuilder& jtmb,
                                JitCompileTier tier) {
   const bool diag = tier == JitCompileTier::kTierD;
-#if LLVM_VERSION_MAJOR >= 18
   jtmb.setCodeGenOptLevel(diag ? llvm::CodeGenOptLevel::None
                                : llvm::CodeGenOptLevel::Default);
-#else
-  jtmb.setCodeGenOptLevel(diag ? llvm::CodeGenOpt::None
-                               : llvm::CodeGenOpt::Default);
-#endif
 }
 
-// LLVM 21 replaced Attribute::NoCapture with captures(none).
+// LLVM 21+ uses captures(none) instead of Attribute::NoCapture.
 inline void AddNoCaptureParamAttr(llvm::Function* fn, unsigned idx) {
-#if LLVM_VERSION_MAJOR >= 21
   fn->addParamAttr(idx, llvm::Attribute::getWithCaptureInfo(
                             fn->getContext(), llvm::CaptureInfo::none()));
-#else
-  fn->addParamAttr(idx, llvm::Attribute::NoCapture);
-#endif
 }
 
 template <typename AttrOwner>
 inline void RemoveNoCaptureParamAttr(AttrOwner* owner, unsigned idx) {
-#if LLVM_VERSION_MAJOR >= 21
   owner->removeParamAttr(idx, llvm::Attribute::Captures);
-#else
-  owner->removeParamAttr(idx, llvm::Attribute::NoCapture);
-#endif
 }
 
 // Removes optional M2/M3 parameter attributes (leaving ABI attributes such as
@@ -547,11 +533,8 @@ inline void RemoveOptionalParamAttrs(AttrOwner* owner, unsigned idx,
       A::WriteOnly,       A::ReadNone,
       A::NonNull,         A::NoUndef,
       A::Dereferenceable, A::DereferenceableOrNull,
-      A::NoFree,
-#if LLVM_VERSION_MAJOR >= 19
-      A::Range,           A::Writable,
-      A::DeadOnUnwind,
-#endif
+      A::NoFree,          A::Range,
+      A::Writable,        A::DeadOnUnwind,
 #if LLVM_VERSION_MAJOR >= 23
       A::DeadOnReturn,
 #endif
@@ -575,9 +558,7 @@ inline void RemoveOptionalRetAttrs(AttrOwner* owner) {
       A::Dereferenceable,
       A::DereferenceableOrNull,
       A::Alignment,
-#if LLVM_VERSION_MAJOR >= 19
       A::Range,
-#endif
   };
   for (A::AttrKind kind : kKinds) {
     owner->removeRetAttr(kind);
@@ -603,12 +584,7 @@ inline void RemoveOptionalFnAttrs(AttrOwner* owner) {
 // alignment (e.g. `align 1` for unaligned accesses) and MD_loop (handled
 // separately per loop header).
 inline void DropOptionalInstructionAnnotations(llvm::Instruction& inst) {
-#if LLVM_VERSION_MAJOR >= 18
   inst.dropPoisonGeneratingAnnotations();
-#else
-  inst.dropPoisonGeneratingFlags();
-  inst.dropPoisonGeneratingMetadata();
-#endif
   static constexpr unsigned kOptionalMd[] = {
       llvm::LLVMContext::MD_tbaa,
       llvm::LLVMContext::MD_tbaa_struct,
@@ -622,9 +598,7 @@ inline void DropOptionalInstructionAnnotations(llvm::Instruction& inst) {
       llvm::LLVMContext::MD_dereferenceable_or_null,
       llvm::LLVMContext::MD_align,
       llvm::LLVMContext::MD_noundef,
-#if LLVM_VERSION_MAJOR >= 20
       llvm::LLVMContext::MD_noalias_addrspace,
-#endif
   };
   for (unsigned kind : kOptionalMd) {
     if (inst.getMetadata(kind) != nullptr) {
