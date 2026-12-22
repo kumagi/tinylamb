@@ -6041,7 +6041,10 @@ StatusOr<size_t> LambEditor::ElideConstantColumns() {
           }
           if (map_changed) {
             ClearStage(n);
-            changed[i] |= Impact::kForward;
+            // Replacing a column with its proven-equal constant is
+            // value-preserving on every row, so row counts, distributions,
+            // downstream filter_inputs_, and provided_order stay valid.
+            changed[i] |= Impact::kEffects | Impact::kDemand;
             ++rewritten;
           }
         }

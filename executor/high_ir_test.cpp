@@ -18788,5 +18788,155 @@ TEST(HighProgramTest, LoweringHonorsPlannerSearchIndexChoice) {
   EXPECT_EQ(undecided.filter_in, 20U);
   ASSERT_SUCCESS(ro.Abort());
 }
+
+TEST(HighProgramTest,
+     R2PreservesDownstreamCardinalityFilterInputsAndJoinWorkingSet) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("r2_card_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema t_sc(
+      "t", {Column("i", ValueType::kInt64), Column("k", ValueType::kInt64)});
+  const Schema m_sc(
+      "m", {Column("i", ValueType::kInt64), Column("k", ValueType::kInt64)});
+  const Schema a_sc("a", {Column("k", ValueType::kInt64)});
+  const Schema b_sc("b", {Column("k", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, t_sc));
+    (void)tbl;
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  const uint64_t fresh_gen = tbl.LayoutGeneration();
+  ASSERT_NE(fresh_gen, 0U);
+  auto make_scan = [&](const Schema& sc, size_t rows) {
+    auto hs = std::make_shared<HighScan>();
+    hs->table = &tbl;
+    hs->schema = sc;
+    hs->stats_rows = rows;
+    hs->stats_measured = true;
+    hs->generation = fresh_gen;
+    LambOp op;
+    op.op = HighOp::kScan;
+    op.schema = sc;
+    op.planned_rows = rows;
+    op.access_rows = rows;
+    op.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+    return op;
+  };
+  auto eq = [](const char* col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  const Expression residual = eq("m.k", 3);
+  const TableStatistics m_stats = TableStatistics(m_sc).ScaleToRows(100);
+  const size_t expected_partial = m_stats.Filter(m_sc, residual).Rows();
+  ASSERT_GT(expected_partial, 0U);
+
+  HighProgram::Tail code;
+  code.push_back(make_scan(t_sc, 10000));
+  LambOp f1;
+  f1.op = HighOp::kFilter;
+  f1.schema = t_sc;
+  f1.predicate = eq("t.i", 7);
+  f1.planned_rows = 100;
+  f1.access_rows = 10000;
+  f1.inputs = {{0, {}, {}}};
+  code.push_back(std::move(f1));
+  LambOp map;
+  map.op = HighOp::kMap;
+  map.schema = m_sc;
+  map.columns = {{"i", ColumnValueExp("t.i")}, {"k", ColumnValueExp("t.k")}};
+  map.planned_rows = 100;
+  map.access_rows = 10000;
+  map.inputs = {{1, {}, {}}};
+  code.push_back(std::move(map));
+  LambOp f2;
+  f2.op = HighOp::kFilter;
+  f2.label = "partial_after_r2";
+  f2.schema = m_sc;
+  f2.predicate =
+      BinaryExpressionExp(eq("m.i", 7), BinaryOperation::kAnd, residual);
+  f2.planned_rows = 10;
+  f2.access_rows = 10000;
+  f2.inputs = {{2, {}, {}}};
+  code.push_back(std::move(f2));
+  code.push_back(make_scan(a_sc, 500));
+  auto hj1 = std::make_shared<HighJoin>();
+  hj1->kind = JoinKind::kInner;
+  hj1->left_keys = {ColumnName("a", "k")};
+  hj1->right_keys = {ColumnName("m", "k")};
+  LambOp j1;
+  j1.op = HighOp::kJoin;
+  j1.label = "inner_join";
+  j1.schema = a_sc + m_sc;
+  j1.planned_rows = 50;
+  j1.access_rows = 10500;
+  j1.inputs = {{4, {}, {}}, {3, {}, {}}};
+  j1.attrs = std::shared_ptr<const HighJoin>(std::move(hj1));
+  code.push_back(std::move(j1));
+  code.push_back(make_scan(b_sc, 500));
+  auto hj2 = std::make_shared<HighJoin>();
+  hj2->kind = JoinKind::kInner;
+  hj2->left_keys = {ColumnName("b", "k")};
+  hj2->right_keys = {ColumnName("m", "k")};
+  LambOp j2;
+  j2.op = HighOp::kJoin;
+  j2.label = "outer_join";
+  j2.schema = b_sc + a_sc + m_sc;
+  j2.planned_rows = 25;
+  j2.access_rows = 11000;
+  j2.inputs = {{6, {}, {}}, {5, {}, {}}};
+  j2.attrs = std::shared_ptr<const HighJoin>(std::move(hj2));
+  code.push_back(std::move(j2));
+  auto rspec = std::make_shared<LambReduceSpec>();
+  rspec->groups.emplace_back("k", ColumnValueExp("m.k"));
+  rspec->group_domain = 8;
+  LambOp agg;
+  agg.op = HighOp::kReduce;
+  agg.label = "agg_after_r2";
+  agg.schema = Schema("g", {Column("k", ValueType::kInt64)});
+  agg.planned_rows = 40;
+  agg.access_rows = 11000;
+  agg.inputs = {{7, {}, {}}};
+  agg.attrs = std::shared_ptr<const LambReduceSpec>(std::move(rspec));
+  code.push_back(std::move(agg));
+
+  const HighProgram prog =
+      LambEditor(std::move(code), {{3, m_stats}}, LambBinding::kStatement)
+          .Finish();
+
+  ASSERT_SUCCESS(prog.GetStatus());
+  const std::string exp = prog.Explain();
+  EXPECT_NE(exp.find("lamb:R2=1"), std::string::npos) << exp;
+  EXPECT_NE(exp.find("lamb:R3=1"), std::string::npos) << exp;
+  auto find_id = [&](std::string_view label) -> size_t {
+    const auto ins = prog.Instructions();
+    for (size_t i = 0; i < ins.size(); ++i) {
+      if (ins[i].label == label) return i;
+    }
+    return ins.size();
+  };
+  const size_t f2_id = find_id("partial_after_r2");
+  const size_t j1_id = find_id("inner_join");
+  const size_t j2_id = find_id("outer_join");
+  const size_t agg_id = find_id("agg_after_r2");
+  ASSERT_LT(f2_id, prog.Instructions().size());
+  ASSERT_LT(j1_id, prog.Instructions().size());
+  ASSERT_LT(j2_id, prog.Instructions().size());
+  ASSERT_LT(agg_id, prog.Instructions().size());
+  EXPECT_EQ(prog.Cardinality(f2_id).rows, expected_partial);
+  EXPECT_EQ(prog.Cardinality(j1_id).rows, 50U);
+  EXPECT_EQ(prog.Cardinality(j1_id).access_rows, 10500U);
+  EXPECT_LT(prog.Instructions()[j1_id].working_set_bytes, size_t{16} << 20);
+  EXPECT_EQ(prog.Cardinality(j2_id).rows, 25U);
+  EXPECT_EQ(prog.Cardinality(j2_id).access_rows, 11000U);
+  EXPECT_LT(prog.Instructions()[j2_id].working_set_bytes, size_t{16} << 20);
+  EXPECT_EQ(prog.Cardinality(agg_id).rows, 40U);
+  EXPECT_EQ(prog.Cardinality(agg_id).access_rows, 11000U);
+  EXPECT_EQ(prog.Instructions()[agg_id].ReduceSpec()->group_domain, 8U);
+  ASSERT_SUCCESS(ro.Abort());
+}
 }  // namespace
 }  // namespace tinylamb
