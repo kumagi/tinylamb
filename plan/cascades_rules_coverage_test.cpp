@@ -1660,4 +1660,156 @@ TEST_F(CascadesRulesCoverageTest,
   }
 }
 
+TEST_F(CascadesRulesCoverageTest,
+       TwoLevelCorrelatedExistsPreservesGrandparentScope) {
+  (void)Run("CREATE TABLE q47_d2 (id INT64, region INT64, gp_tag INT64)");
+  (void)Run("CREATE TABLE q47_d (id INT64, cat INT64)");
+  (void)Run("CREATE TABLE q47_f (d_id INT64, d2_id INT64, v INT64)");
+  (void)Run("INSERT INTO q47_d2 VALUES (1, 10, 1), (2, 10, 2), (3, 20, 3)");
+  (void)Run("INSERT INTO q47_d VALUES (100, 10), (200, 20)");
+  (void)Run(
+      "INSERT INTO q47_f VALUES (100, 1, 999), (100, 2, 500), (200, 3, 980)");
+
+  const std::vector<Row> rows =
+      Run("SELECT d2.id FROM q47_d2 d2 WHERE EXISTS ("
+          "SELECT 1 FROM q47_d d WHERE d.cat = d2.region AND EXISTS ("
+          "SELECT 1 FROM q47_f f WHERE f.d_id = d.id AND f.d2_id = d2.id "
+          "AND f.v > 950)) ORDER BY d2.id");
+  const std::vector<Row> negated =
+      Run("SELECT d2.id FROM q47_d2 d2 WHERE EXISTS ("
+          "SELECT 1 FROM q47_d d WHERE d.cat = d2.region AND NOT EXISTS ("
+          "SELECT 1 FROM q47_f f WHERE f.d_id = d.id AND f.d2_id = d2.id "
+          "AND f.v > 950)) ORDER BY d2.id");
+  const std::vector<Row> unqualified_gp =
+      Run("SELECT d2.id FROM q47_d2 d2 WHERE EXISTS ("
+          "SELECT 1 FROM q47_d d WHERE d.cat = d2.region AND EXISTS ("
+          "SELECT 1 FROM q47_f f WHERE f.d_id = d.id AND f.d2_id = gp_tag "
+          "AND f.v > 950)) ORDER BY d2.id");
+  const std::vector<Row> chained_one_level =
+      Run("SELECT d2.id FROM q47_d2 d2 WHERE EXISTS ("
+          "SELECT 1 FROM q47_d d WHERE d.cat = d2.region AND EXISTS ("
+          "SELECT 1 FROM q47_f f WHERE f.d_id = d.id AND f.v > 990)) "
+          "ORDER BY d2.id");
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{3}));
+  ASSERT_EQ(negated.size(), 1U);
+  EXPECT_EQ(negated[0][0], Value(int64_t{2}));
+  ASSERT_EQ(unqualified_gp.size(), 2U);
+  EXPECT_EQ(unqualified_gp[0][0], Value(int64_t{1}));
+  EXPECT_EQ(unqualified_gp[1][0], Value(int64_t{3}));
+  ASSERT_EQ(chained_one_level.size(), 2U);
+  EXPECT_EQ(chained_one_level[0][0], Value(int64_t{1}));
+  EXPECT_EQ(chained_one_level[1][0], Value(int64_t{2}));
+}
+
+TEST_F(CascadesRulesCoverageTest,
+       TryDecorrelateRejectsVectorSearchSampleAndGroupingSets) {
+  (void)Run("CREATE TABLE dec_o (id INT64, region INT64)");
+  (void)Run("CREATE TABLE dec_m (id INT64, cat INT64)");
+  (void)Run("CREATE TABLE dec_i (m_id INT64, v INT64)");
+  const auto one = [] {
+    return std::vector<NamedExpression>{
+        NamedExpression("1", ConstantValueExp(Value(int64_t{1})))};
+  };
+  const auto optimize_dump = [&](Expression where_expr) {
+    QueryData q;
+    q.from_ = {"dec_o"};
+    q.select_ = {NamedExpression(ColumnName("dec_o", "id"))};
+    q.where_ = std::move(where_expr);
+    EXPECT_EQ(q.Rewrite(*context_), Status::kSuccess);
+    StatusOr<Plan> p =
+        Optimizer::Optimize(q, *context_, OptimizerOptions::Default());
+    EXPECT_TRUE(p.HasValue());
+    if (!p.HasValue()) {
+      return std::string{};
+    }
+    std::ostringstream oss;
+    p.Value()->Dump(oss, 0);
+    return oss.str();
+  };
+  const auto make_mid = [&](Expression extra_pred) {
+    Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("dec_m", "cat")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("dec_o", "region")));
+    if (extra_pred) {
+      pred = BinaryExpressionExp(std::move(pred), BinaryOperation::kAnd,
+                                 std::move(extra_pred));
+    }
+    return std::make_shared<SelectStatement>(
+        one(), std::vector<std::string>{"dec_m"}, std::move(pred));
+  };
+  const auto make_inner = [&]() {
+    Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("dec_i", "m_id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("dec_m", "id")));
+    return std::make_shared<SelectStatement>(
+        one(), std::vector<std::string>{"dec_i"}, std::move(pred));
+  };
+  const auto wrap_exists = [](std::shared_ptr<SelectStatement> s) {
+    return QueryExpressionExp(std::move(s), nullptr, true, false);
+  };
+  const auto make_vs = [](const std::string& tbl) {
+    SelectSource src(tbl, "");
+    src.vector_search =
+        VectorSearchSpec{.table = tbl,
+                         .column = "id",
+                         .query = ColumnValueExp(ColumnName("dec_o", "id")),
+                         .top_k = ConstantValueExp(Value(int64_t{1})),
+                         .ef_search = nullptr,
+                         .index_name = ""};
+    return src;
+  };
+
+  // Baseline: 1-level-chained nested EXISTS without grandparent refs
+  // decorrelates into a Semi Join.
+  const std::string baseline_dump =
+      optimize_dump(wrap_exists(make_mid(wrap_exists(make_inner()))));
+  EXPECT_NE(baseline_dump.find("Semi Join"), std::string::npos)
+      << baseline_dump;
+
+  // Direct EXISTS with vector_search or GroupingSetKeys must not decorrelate.
+  {
+    auto mid = make_mid(nullptr);
+    mid->SetSources({make_vs("dec_m")});
+    const std::string dump = optimize_dump(wrap_exists(std::move(mid)));
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+  {
+    auto mid = make_mid(nullptr);
+    mid->SetGroupingSets({ColumnValueExp(ColumnName("dec_o", "id"))}, {{0}});
+    const std::string dump = optimize_dump(wrap_exists(std::move(mid)));
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+
+  // Nested EXISTS with vector_search, sample, or GroupingSetKeys must not be
+  // detached onto a Semi Join RHS.
+  {
+    auto inner = make_inner();
+    inner->SetSources({make_vs("dec_i")});
+    const std::string dump =
+        optimize_dump(wrap_exists(make_mid(wrap_exists(std::move(inner)))));
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+  {
+    auto inner = make_inner();
+    SelectSource src("dec_i", "");
+    TableSampleSpec smp;
+    smp.size = ColumnValueExp(ColumnName("dec_o", "id"));
+    src.sample = std::move(smp);
+    inner->SetSources({std::move(src)});
+    const std::string dump =
+        optimize_dump(wrap_exists(make_mid(wrap_exists(std::move(inner)))));
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+  {
+    auto inner = make_inner();
+    inner->SetGroupingSets({ColumnValueExp(ColumnName("dec_o", "id"))}, {{0}});
+    const std::string dump =
+        optimize_dump(wrap_exists(make_mid(wrap_exists(std::move(inner)))));
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+}
+
 }  // namespace tinylamb

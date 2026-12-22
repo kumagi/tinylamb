@@ -2987,10 +2987,127 @@ bool SamePhysicalJoinColType(const ScopeMaps& osc, const Col& oc,
          ocol->GetCollation() == icol->GetCollation();
 }
 
+bool ScopeHasRelCi(const ScopeMaps& sc, std::string_view rel) {
+  return rg::any_of(sc.rels,
+                    [&](const Str& r) { return IdentifierEquals(r, rel); });
+}
+
+bool ScopeHasColCi(const ScopeMaps& sc, std::string_view name) {
+  if (rg::any_of(sc.ambig,
+                 [&](const Str& a) { return IdentifierEquals(a, name); })) {
+    return false;
+  }
+  return rg::any_of(sc.by_name, [&](const auto& kv) {
+    return IdentifierEquals(kv.first, name);
+  });
+}
+
+bool StmtMayReferenceOutside(  // NOLINT(misc-no-recursion)
+    const SelectStatement& stmt, std::vector<ScopeMaps>* allowed_scopes,
+    TransactionContext& ctx, size_t depth);
+
+bool ExprSubqueriesMayReferenceOutside(  // NOLINT(misc-no-recursion)
+    const Expr& e, std::vector<ScopeMaps>* allowed_scopes,
+    TransactionContext& ctx, size_t depth) {
+  if (!e) {
+    return false;
+  }
+  if (e->Type() == TT::kQueryExp) {
+    const auto& qe = e->AsQueryExpression();
+    if (qe.Test() && ExprSubqueriesMayReferenceOutside(
+                         qe.Test(), allowed_scopes, ctx, depth)) {
+      return true;
+    }
+    return qe.Query() != nullptr &&
+           StmtMayReferenceOutside(*qe.Query(), allowed_scopes, ctx, depth + 1);
+  }
+  return rg::any_of(ExpressionChildren(e), [&](const Expr& ch) {
+    return ExprSubqueriesMayReferenceOutside(ch, allowed_scopes, ctx, depth);
+  });
+}
+
+bool StmtMayReferenceOutside(  // NOLINT(misc-no-recursion)
+    const SelectStatement& stmt, std::vector<ScopeMaps>* allowed_scopes,
+    TransactionContext& ctx, size_t depth) {
+  if (depth > kMaxDecorrelationDepth || !stmt.WithQueries().empty() ||
+      !stmt.UnionAll().empty() || stmt.GetSetOperationTree() != nullptr ||
+      stmt.IsGroupAll() || stmt.IsGroupByAll() ||
+      !stmt.GroupingSets().empty() || !stmt.GroupingSetKeys().empty()) {
+    return true;
+  }
+  ScopeMaps local;
+  for (const SelectSource& src : stmt.Sources()) {
+    if (src.query != nullptr || src.unnest != nullptr ||
+        src.sample.has_value() || src.vector_search.has_value() ||
+        src.is_lateral || src.from_nested_join || !src.nested_sources.empty() ||
+        !src.using_columns.empty() || src.table.empty()) {
+      return true;
+    }
+    const auto tbl = ctx.GetTable(src.table);
+    if (!tbl.HasValue() || !tbl.Value()) {
+      return true;
+    }
+    local.Add(src.alias.empty() ? src.table : src.alias,
+              tbl.Value()->GetSchema());
+  }
+  allowed_scopes->push_back(std::move(local));
+  const auto pop_scope = [](std::vector<ScopeMaps>* s) { s->pop_back(); };
+  const std::unique_ptr<std::vector<ScopeMaps>, decltype(pop_scope)> guard(
+      allowed_scopes, pop_scope);
+
+  const auto col_allowed = [&](const Col& c) {
+    if (!c.schema.empty()) {
+      return rg::any_of(*allowed_scopes, [&](const ScopeMaps& sc) {
+        return ScopeHasRelCi(sc, c.schema);
+      });
+    }
+    if (c.name == "*") {
+      return !stmt.Sources().empty();
+    }
+    const size_t dot = c.name.find('.');
+    const std::string_view root = dot == Str::npos
+                                      ? std::string_view(c.name)
+                                      : std::string_view(c.name).substr(0, dot);
+    for (size_t si = allowed_scopes->size(); si > 0; --si) {
+      const ScopeMaps& sc = (*allowed_scopes)[si - 1];
+      if (rg::any_of(sc.ambig,
+                     [&](const Str& a) { return IdentifierEquals(a, root); })) {
+        return false;
+      }
+      if (ScopeHasColCi(sc, root)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto expr_escapes = [&](const Expr& e) {
+    if (!e) {
+      return false;
+    }
+    return !rg::all_of(e->TouchedColumns(), col_allowed) ||
+           ExprSubqueriesMayReferenceOutside(e, allowed_scopes, ctx, depth);
+  };
+  if (expr_escapes(stmt.WhereClause()) || expr_escapes(stmt.Having()) ||
+      expr_escapes(stmt.Qualify()) ||
+      rg::any_of(stmt.SelectList(),
+                 [&](const Named& n) { return expr_escapes(n.expression); }) ||
+      rg::any_of(stmt.GroupBy(), expr_escapes) ||
+      rg::any_of(stmt.DistinctOn(), expr_escapes) ||
+      rg::any_of(stmt.OrderBy(),
+                 [&](const auto& t) { return expr_escapes(t.expression); }) ||
+      rg::any_of(stmt.Sources(), [&](const SelectSource& s) {
+        return expr_escapes(s.join_condition);
+      })) {
+    return true;
+  }
+  return false;
+}
+
 enum class ConjClass : uint8_t { kInner, kCross, kReject };
 
 ConjClass ClassifySubConj(const Expr& c, const ScopeMaps& in,
-                          const ScopeMaps& out, Expr* ok, Expr* ik) {
+                          const ScopeMaps& out, TransactionContext& ctx,
+                          Expr* ok, Expr* ik) {
   const auto res_op = [&](const Expr& op) {
     return (IsCol(op) && op->TouchedColumns().size() == 1)
                ? ResolveScoped(ColOf(op), in, out)
@@ -3007,6 +3124,15 @@ ConjClass ClassifySubConj(const Expr& c, const ScopeMaps& in,
       *ok = ColumnValueExp(lo ? lr->second : rr->second);
       *ik = ColumnValueExp(lo ? rr->second : lr->second);
       return ConjClass::kCross;
+    }
+  }
+  // QueryExpression::TouchedColumns() omits columns inside the subquery body,
+  // so verify nested subqueries cannot reference `out` (or any enclosing scope)
+  // before treating `c` as purely inner and detaching it onto a join RHS.
+  if (HasQuery(c)) {
+    std::vector<ScopeMaps> allowed{in};
+    if (ExprSubqueriesMayReferenceOutside(c, &allowed, ctx, 0)) {
+      return ConjClass::kReject;
     }
   }
   return rg::all_of(c->TouchedColumns(),
@@ -3047,12 +3173,14 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       sub.GetSetOperationTree() != nullptr || sub.Qualify() != nullptr ||
       rg::any_of(sub.SelectList(),
                  [](const Named& i) {
-                   return rd::TreeContainsWindowCall(i.expression);
+                   return rd::TreeContainsWindowCall(i.expression) ||
+                          HasQuery(i.expression);
                  }) ||
-      sub.IsGroupAll() || sub.IsGroupByAll() || sub.HasDistinctOn() ||
-      sub.WithTies() || (!exists && !sub.GroupBy().empty()) || !having_ok ||
-      !limit_ok || sub.Offset() != 0 || sub.Sources().empty() ||
-      (exists && qe.Test()) ||
+      rg::any_of(sub.GroupBy(), HasQuery) || sub.IsGroupAll() ||
+      sub.IsGroupByAll() || !sub.GroupingSets().empty() ||
+      !sub.GroupingSetKeys().empty() || sub.HasDistinctOn() || sub.WithTies() ||
+      (!exists && !sub.GroupBy().empty()) || !having_ok || !limit_ok ||
+      sub.Offset() != 0 || sub.Sources().empty() || (exists && qe.Test()) ||
       (!exists && (sub.SelectList().size() != 1 ||
                    !IsCol(sub.SelectList().front().expression))) ||
       !select_agg_ok) {
@@ -3065,10 +3193,10 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   Exprs jconds;
   for (const SelectSource& src : sub.Sources()) {
     if (src.query != nullptr || src.sample.has_value() ||
-        src.unnest != nullptr || src.is_lateral || src.from_nested_join ||
-        !src.nested_sources.empty() || !src.using_columns.empty() ||
-        src.join_type == JoinType::kLeft || src.join_type == JoinType::kRight ||
-        src.join_type == JoinType::kFull) {
+        src.vector_search.has_value() || src.unnest != nullptr ||
+        src.is_lateral || src.from_nested_join || !src.nested_sources.empty() ||
+        !src.using_columns.empty() || src.join_type == JoinType::kLeft ||
+        src.join_type == JoinType::kRight || src.join_type == JoinType::kFull) {
       return nullopt;
     }
     const Str rel = src.alias.empty() ? src.table : src.alias;
@@ -3094,7 +3222,8 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   const auto absorb = [&](const Exprs& list) {
     for (const Expr& e : list) {
       Expr ok, ik;
-      const ConjClass cc = ClassifySubConj(e, inner_sc, outer_sc, &ok, &ik);
+      const ConjClass cc =
+          ClassifySubConj(e, inner_sc, outer_sc, ctx, &ok, &ik);
       if (cc == ConjClass::kReject) {
         if (!exists || HasQuery(e)) {
           return false;
