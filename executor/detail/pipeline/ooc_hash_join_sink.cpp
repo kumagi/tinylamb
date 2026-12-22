@@ -2997,22 +2997,33 @@ bool AttachPrimaryAndBindings(const OocHashJoinSpec& spec, const RfGroupPtr& rf,
   return pushed;
 }
 
+[[nodiscard]] bool AllowsProbeDynamicFilter(
+    const OocHashJoinSpec& spec) noexcept {
+  // Filtering the probe side is sound whenever unmatched probe rows cannot
+  // produce output (or suppress a build-side output row): INNER, SEMI on
+  // either build side, and single-sided OUTER when the preserved side is the
+  // build side (unmatched build rows are still drained after probing).
+  return spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi ||
+         (spec.kind == JoinKind::kRightOuter && !spec.build_left) ||
+         (spec.kind == JoinKind::kLeftOuter && spec.build_left);
+}
+
 Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
                              bool collect_rf, ValueType first_t,
                              RuntimeFilterBuilder& rf_builder) {
   const OocHashJoinSpec& spec = jc.spec;
   const auto& build_cols = BuildCols(spec);
-  const bool rf_kind_ok = spec.kind == JoinKind::kInner ||
-                          (spec.kind == JoinKind::kSemi && !spec.build_left);
-  const bool outer_rf_kind_ok =
-      spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi ||
-      (spec.kind == JoinKind::kRightOuter && !spec.build_left) ||
-      (spec.kind == JoinKind::kLeftOuter && spec.build_left);
+  const bool rf_kind_ok = AllowsProbeDynamicFilter(spec);
+  const bool enable_dynamic_bypass =
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_RPT_DYNAMIC");
   auto publish_single = [&](RfGroupPtr rf, Vt type, bool ok_type,
                             bool allow_mismatch, bool keep_local) {
     if (rf == nullptr || rf->empty() || !ok_type) {
       jc.dynamic_filter_description = "skipped=unusable_domain";
       return;
+    }
+    if (IsIntOrDate(type) && !rf->RejectsAll() && enable_dynamic_bypass) {
+      rf->EnableDynamicBypass();
     }
     const bool pushed =
         AttachPrimaryAndBindings(spec, rf, type, allow_mismatch);
@@ -3037,7 +3048,7 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
   if (!spec.dynamic_filter) {
     return Status::kSuccess;
   }
-  if (!jc.any_null_safe && outer_rf_kind_ok && build_cols.size() == 1 &&
+  if (!jc.any_null_safe && rf_kind_ok && build_cols.size() == 1 &&
       spec.runtime_filter_probe_target &&
       spec.runtime_filter_probe_col.has_value() &&
       spec.runtime_filter_probe_type == Vt::kVarChar) {
@@ -3102,9 +3113,13 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
       RfGroupPtr rf = (ok && (ct == ValueType::kNull || eff == b.probe_type))
                           ? cb.Build(/*allow_reject_all=*/true)
                           : nullptr;
-      if (rf && !rf->empty() && (rf->RejectsAll() || IsIntOrDate(eff)) &&
-          target->AttachRuntimeFilter(rf, b.probe_leaf_col, eff)) {
-        record(rf, rf->Describe());
+      if (rf && !rf->empty() && (rf->RejectsAll() || IsIntOrDate(eff))) {
+        if (IsIntOrDate(eff) && !rf->RejectsAll() && enable_dynamic_bypass) {
+          rf->EnableDynamicBypass();
+        }
+        if (target->AttachRuntimeFilter(rf, b.probe_leaf_col, eff)) {
+          record(rf, rf->Describe());
+        }
       }
     }
     // Tuple-level composite filter when all bindings share one leaf scan.
@@ -3208,7 +3223,7 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
                                   : (!spec.runtime_filter_probe_target &&
                                      spec.runtime_filter_bindings.empty())
                                       ? "skipped=no_probe_target"
-                                  : !outer_rf_kind_ok
+                                  : !rf_kind_ok
                                       ? "skipped=unsupported_join_kind"
                                       : "skipped=unsupported_key_type";
   return Status::kSuccess;
@@ -5647,8 +5662,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     jc.key_mode = KeyMode::kInt64;
     jc.int_key_type = kt;
     RuntimeFilterBuilder rf_builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
-    const bool rf_kind_ok = spec.kind == JoinKind::kInner ||
-                            (spec.kind == JoinKind::kSemi && !spec.build_left);
+    const bool rf_kind_ok = AllowsProbeDynamicFilter(spec);
     const bool collect_rf = spec.dynamic_filter && !jc.any_null_safe &&
                             rf_kind_ok && bcols.size() == 1 &&
                             ProbeCols(spec).size() == 1;
@@ -5712,8 +5726,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       DetectInt64KeyMode(ctx, jc.build_rows, bcols, jc.any_null_safe,
                          &jc.key_mode, &jc.int_key_type, &first_t));
   RuntimeFilterBuilder rf_builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
-  const bool rf_kind_ok = spec.kind == JoinKind::kInner ||
-                          (spec.kind == JoinKind::kSemi && !spec.build_left);
+  const bool rf_kind_ok = AllowsProbeDynamicFilter(spec);
   const bool collect_rf = spec.dynamic_filter && !jc.any_null_safe &&
                           rf_kind_ok && bcols.size() == 1 &&
                           ProbeCols(spec).size() == 1 && all_same_int;
