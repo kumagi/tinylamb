@@ -14634,10 +14634,12 @@ TEST(HighProgramTest, LambEditorNarrowSchemaRemapsSlotsAndRollsBackAtomically) {
   {
     const Table table(schema, 1);
     auto make_scan_op = [&](HighOp op, const Schema& scan_schema,
-                            bool with_select = false) {
+                            bool with_select = false,
+                            std::vector<size_t> column_ndv = {}) {
       auto hs = std::make_shared<HighScan>();
       hs->table = &table;
       hs->schema = scan_schema;
+      hs->column_ndv = std::move(column_ndv);
       if (with_select) {
         hs->select.emplace_back("k", ColumnValueExp("t.k"));
       }
@@ -14648,18 +14650,32 @@ TEST(HighProgramTest, LambEditorNarrowSchemaRemapsSlotsAndRollsBackAtomically) {
       return n;
     };
     const std::array<size_t, 2> reordered{2, 0};
-    LambEditor s_edit({make_scan_op(HighOp::kScan, schema)});
+    LambEditor s_edit(
+        {make_scan_op(HighOp::kScan, schema, false, {100, 20, 5})});
     ASSERT_SUCCESS(s_edit.GetStatus());
     EXPECT_FALSE(s_edit.NarrowSchema(0, reordered).ok());
     EXPECT_FALSE(s_edit.NarrowSchema(0, std::span<const size_t>{}).ok());
     EXPECT_EQ(s_edit.Revision(), 0U);
     EXPECT_FALSE(s_edit.Node(0).Scan()->projection.has_value());
+    EXPECT_EQ(s_edit.Node(0).Scan()->column_ndv,
+              (std::vector<size_t>{100, 20, 5}));
     ASSERT_SUCCESS(s_edit.NarrowSchema(0, keep_kx));
     ASSERT_TRUE(s_edit.Node(0).Scan()->projection.has_value());
     EXPECT_EQ(*s_edit.Node(0).Scan()->projection, (std::vector<slot_t>{0, 2}));
+    EXPECT_EQ(s_edit.Node(0).Scan()->column_ndv, (std::vector<size_t>{100, 5}));
     const std::array<size_t, 1> keep_second{1};
     ASSERT_SUCCESS(s_edit.NarrowSchema(0, keep_second));
     EXPECT_EQ(*s_edit.Node(0).Scan()->projection, (std::vector<slot_t>{2}));
+    EXPECT_EQ(s_edit.Node(0).Scan()->column_ndv, (std::vector<size_t>{5}));
+
+    LambEditor ndv_mismatch_edit(
+        {make_scan_op(HighOp::kScan, schema, false, {100, 20})});
+    EXPECT_EQ(ndv_mismatch_edit.NarrowSchema(0, keep_kx),
+              Status::kInvalidArgument);
+    EXPECT_EQ(ndv_mismatch_edit.Revision(), 0U);
+    EXPECT_FALSE(ndv_mismatch_edit.Node(0).Scan()->projection.has_value());
+    EXPECT_EQ(ndv_mismatch_edit.Node(0).Scan()->column_ndv,
+              (std::vector<size_t>{100, 20}));
 
     LambEditor mismatch_edit({make_scan_op(
         HighOp::kScan, Schema("t", {Column("k", ValueType::kInt64)}))});

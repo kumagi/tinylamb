@@ -1711,6 +1711,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(n.Scan()->schema.ColumnCount(), sizeof(Column));
       if (n.Scan()->projection)
         add(n.Scan()->projection->capacity(), sizeof(slot_t));
+      add(n.Scan()->column_ndv.capacity(), sizeof(size_t));
       auto values = [&](const auto& keys) {
         for (const auto& value : keys) add(EstimateValueMemoryBytes(value));
       };
@@ -3399,8 +3400,15 @@ Status LambEditor::NarrowSchema(NodeId id, std::span<const size_t> kept_slots,
       }
       for (size_t i = 1; i < proj.size(); ++i)
         if (proj[i] <= proj[i - 1]) return finish(Status::kInvalidArgument);
+      std::vector<size_t> ndv;
+      if (!scan->column_ndv.empty()) {
+        if (scan->column_ndv.size() != old_width)
+          return finish(Status::kInvalidArgument);
+        ndv = GatherSlots<size_t>(scan->column_ndv, kept_slots);
+      }
       auto local = std::make_shared<HighScan>(*scan);
       local->projection = std::move(proj);
+      if (!scan->column_ndv.empty()) local->column_ndv = std::move(ndv);
       n.attrs = std::move(local);
     }
     if (const auto& vals = n.Values()) {

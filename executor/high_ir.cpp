@@ -479,6 +479,20 @@ HighScan ImportScan(const PlanBase& p) {
       s.ranges.push_back({r.index, r.begin_key, r.end_key});
     s.where = scan.Where();
   };
+  auto capture_stats = [&](const TableStatistics& stats,
+                           const Schema& out_schema) {
+    s.stats_rows = stats.Rows();
+    s.stats_measured = stats.IsMeasured();
+    s.generation = stats.LayoutGeneration();
+    if (!stats.IsMeasured()) return;
+    const size_t ncols = out_schema.ColumnCount();
+    if (stats.Columns() != ncols) return;
+    s.column_ndv.assign(ncols, 0);
+    for (size_t c = 0; c < ncols; ++c) {
+      const auto& cs = stats.Column(c);
+      if (!cs.Unmeasured()) s.column_ndv[c] = cs.Distinct();
+    }
+  };
   switch (p.NodeKind()) {
     case Kind::kFullScan: {
       const auto& scan = static_cast<const FullScanPlan&>(p);
@@ -489,9 +503,8 @@ HighScan ImportScan(const PlanBase& p) {
       s.wait = scan.WaitForWriteIntent();
       s.clustered = scan.ClusteredColumn();
       s.reports_order = scan.ReportsClusteredOrder();
-      s.stats_rows = scan.GetStats().Rows();
+      capture_stats(scan.GetStats(), scan.GetSchema());
       s.parallel_size = s.stats_rows >= kParallelScanMinRows;
-      s.generation = scan.GetStats().LayoutGeneration();
       break;
     }
     case Kind::kIndexScan: {
@@ -502,11 +515,15 @@ HighScan ImportScan(const PlanBase& p) {
       s.points = scan.PointRanges();
       s.estimated_rows = scan.EmitRowCount();
       s.max_rows = scan.LimitHint();
+      capture_stats(scan.GetStats(), scan.GetSchema());
       break;
     }
-    case Kind::kIndexOnlyScan:
-      seek(static_cast<const IndexOnlyScanPlan&>(p));
+    case Kind::kIndexOnlyScan: {
+      const auto& scan = static_cast<const IndexOnlyScanPlan&>(p);
+      seek(scan);
+      capture_stats(scan.GetStats(), scan.GetSchema());
       break;
+    }
     case Kind::kSkipScanDistinct: {
       const auto& scan = static_cast<const SkipScanDistinctPlan&>(p);
       indexed(scan);
