@@ -11012,6 +11012,14 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       }
     }
   }
+  for (const TableForeignKey& fk : target.AllForeignKeysForEstimation()) {
+    for (const std::string& cn : fk.child_columns) {
+      const int off = schema.Offset(ColumnName("", cn));
+      if (off >= 0 && static_cast<size_t>(off) < col_count) {
+        fd_priority[static_cast<size_t>(off)] = 1;
+      }
+    }
+  }
   const bool fd_exact = !block_sampled && row_sample_ != nullptr &&
                         row_sample_->rows.size() == row_count_;
   if (is_subset && prev_ext != nullptr && !prev_ext->empty()) {

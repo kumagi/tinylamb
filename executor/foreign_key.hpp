@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -36,6 +37,9 @@ struct ForeignKeyCheck {
   size_t child_offset{0};   // Offset of the FK column in the target row.
   Table* parent{nullptr};   // Resolved parent table (owned by the txn ctx).
   size_t parent_offset{0};  // Offset of the referenced column in parent rows.
+  // Non-empty for composite FKs (overrides child_offset / parent_offset).
+  std::vector<size_t> child_offsets;
+  std::vector<size_t> parent_offsets;
 };
 
 // Reverse edge for NO ACTION checks on the referenced side: deleting (or
@@ -44,6 +48,9 @@ struct ReferencedByCheck {
   Table* child{nullptr};    // Resolved child table (owned by the txn ctx).
   size_t child_offset{0};   // Offset of the FK column in child rows.
   size_t parent_offset{0};  // Offset of the referenced key in target rows.
+  // Non-empty for composite FKs (overrides child_offset / parent_offset).
+  std::vector<size_t> child_offsets;
+  std::vector<size_t> parent_offsets;
 };
 
 // Bounded-memory multiset of non-null parent keys encoded as a type tag plus
@@ -81,11 +88,10 @@ class ForeignKeyCounts {
   }
 
  private:
-  friend StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
-                                                          Transaction& txn,
-                                                          size_t parent_offset);
+  friend StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(
+      Table& parent, Transaction& txn, std::span<const size_t> parent_offsets);
   friend StatusOr<ForeignKeyCounts> BuildForeignKeyLookup(
-      Table& parent, Transaction& txn, size_t parent_offset,
+      Table& parent, Transaction& txn, std::span<const size_t> parent_offsets,
       bool allow_index_lookup);
   struct LeafMeta {
     std::string first_key;
@@ -238,19 +244,70 @@ class SpillablePendingUpdateList {
 // under SQL semantics and must not be encoded.
 std::string ForeignKeyString(const Value& value);
 
+inline std::vector<size_t> EffectiveFkOffsets(
+    size_t single, const std::vector<size_t>& multi) {
+  return multi.empty() ? std::vector<size_t>{single} : multi;
+}
+
+inline bool FkOffsetsInRange(std::span<const size_t> offsets,
+                             size_t width) noexcept {
+  for (const size_t off : offsets) {
+    if (off >= width) {
+      return false;
+    }
+  }
+  return !offsets.empty();
+}
+
+// Encodes a 1- or multi-column FK key under MATCH SIMPLE: returns NULL (empty
+// Value) if any component is NULL; for single-column returns the component
+// value verbatim; for composite returns an injective length-prefixed kBytes.
+Value EncodeForeignKeyTuple(std::span<const Value> values);
+
+template <typename RowLike>
+Value ForeignKeyTupleValue(const RowLike& row,
+                           std::span<const size_t> offsets) {
+  if (offsets.size() == 1) {
+    return row[offsets[0]];
+  }
+  std::vector<Value> parts;
+  parts.reserve(offsets.size());
+  for (const size_t off : offsets) {
+    parts.push_back(row[off]);
+  }
+  return EncodeForeignKeyTuple(parts);
+}
+
+// True when `parent_offsets` is guaranteed unique on `target` (either a unique
+// single-column constraint or a unique index matching the exact column set).
+bool ParentKeyIsUnique(const Table& target,
+                       std::span<const size_t> parent_offsets);
+
 // Seeds the parent-key multiset from a statement-snapshot scan of the
-// parent table (projection-only read of the referenced column).
-StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
-                                                 Transaction& txn,
-                                                 size_t parent_offset);
+// parent table (projection-only read of the referenced columns).
+StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(
+    Table& parent, Transaction& txn, std::span<const size_t> parent_offsets);
+inline StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
+                                                        Transaction& txn,
+                                                        size_t parent_offset) {
+  return BuildForeignKeyCounts(parent, txn,
+                               std::span<const size_t>(&parent_offset, 1));
+}
 
 // Creates a parent-key lookup structure for child-side FK checks. When
 // `allow_index_lookup` is true and the parent table exposes a clean single-
-// column index on `parent_offset`, probes execute via O(log N) index point
+// column index on `parent_offsets[0]`, probes execute via O(log N) index point
 // lookups with a bounded memo cache instead of scanning the full parent table.
 StatusOr<ForeignKeyCounts> BuildForeignKeyLookup(
-    Table& parent, Transaction& txn, size_t parent_offset,
+    Table& parent, Transaction& txn, std::span<const size_t> parent_offsets,
     bool allow_index_lookup = true);
+inline StatusOr<ForeignKeyCounts> BuildForeignKeyLookup(
+    Table& parent, Transaction& txn, size_t parent_offset,
+    bool allow_index_lookup = true) {
+  return BuildForeignKeyLookup(parent, txn,
+                               std::span<const size_t>(&parent_offset, 1),
+                               allow_index_lookup);
+}
 
 // True when a non-null child key has no match in the parent multiset.
 StatusOr<bool> IsForeignKeyViolation(const ForeignKeyCounts& counts,
@@ -261,19 +318,37 @@ StatusOr<bool> IsForeignKeyViolation(const ForeignKeyCounts& counts,
 // RowPositions, returning the ForeignKeyString/display value of the first
 // referenced parent key or std::nullopt if none are referenced.
 StatusOr<std::optional<std::string>> FindReferencedParentKey(
-    Table& child, Transaction& txn, size_t child_offset,
+    Table& child, Transaction& txn, std::span<const size_t> child_offsets,
     const std::function<
         Status(const std::function<Status(const Value& parent_key)>& emit)>&
         for_each_candidate_key,
     const std::function<
         Status(const std::function<Status(const RowPosition& pos)>& emit)>&
         for_each_ignore_pos);
+inline StatusOr<std::optional<std::string>> FindReferencedParentKey(
+    Table& child, Transaction& txn, size_t child_offset,
+    const std::function<
+        Status(const std::function<Status(const Value& parent_key)>& emit)>&
+        for_each_candidate_key,
+    const std::function<
+        Status(const std::function<Status(const RowPosition& pos)>& emit)>&
+        for_each_ignore_pos) {
+  return FindReferencedParentKey(child, txn,
+                                 std::span<const size_t>(&child_offset, 1),
+                                 for_each_candidate_key, for_each_ignore_pos);
+}
 
 // Removes keys from `vacated_counts` that still exist in surviving rows of
 // `target` beyond the count being vacated (for non-unique referenced columns).
 Status CancelVacatedKeysByTableScan(
-    Table& target, Transaction& txn, size_t parent_offset,
+    Table& target, Transaction& txn, std::span<const size_t> parent_offsets,
     std::unordered_map<std::string, int64_t>* vacated_counts);
+inline Status CancelVacatedKeysByTableScan(
+    Table& target, Transaction& txn, size_t parent_offset,
+    std::unordered_map<std::string, int64_t>* vacated_counts) {
+  return CancelVacatedKeysByTableScan(
+      target, txn, std::span<const size_t>(&parent_offset, 1), vacated_counts);
+}
 
 }  // namespace tinylamb
 

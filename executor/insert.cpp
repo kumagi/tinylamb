@@ -512,16 +512,21 @@ Status CheckChildRowFk(const Table* target, const std::string& target_name,
                        const auto& row) {
   for (size_t c = 0; c < checks.size(); ++c) {
     const ForeignKeyCheck& chk = checks[c];
-    if (chk.child_offset >= row.Count()) {
+    const auto coffs = EffectiveFkOffsets(chk.child_offset, chk.child_offsets);
+    const auto poffs =
+        EffectiveFkOffsets(chk.parent_offset, chk.parent_offsets);
+    if (!FkOffsetsInRange(coffs, row.Count())) {
       return StatusError(StatusCode::kInvalidArgument,
                          "foreign key child column outside input row");
     }
-    const Value& child_key = row[chk.child_offset];
+    const Value child_key = ForeignKeyTupleValue(row, coffs);
     if (IsSelfRef(target, target_name, chk.parent) && !child_key.IsNull() &&
-        chk.parent_offset < row.Count() && !row[chk.parent_offset].IsNull() &&
-        ForeignKeyString(row[chk.parent_offset]) ==
-            ForeignKeyString(child_key)) {
-      continue;
+        FkOffsetsInRange(poffs, row.Count())) {
+      const Value parent_key = ForeignKeyTupleValue(row, poffs);
+      if (!parent_key.IsNull() &&
+          ForeignKeyString(parent_key) == ForeignKeyString(child_key)) {
+        continue;
+      }
     }
     ASSIGN_OR_RETURN(bool, viol, IsForeignKeyViolation(counts[c], child_key));
     if (viol) {
@@ -540,13 +545,19 @@ Status UpdateSelfFkCounts(const Table* target, const std::string& target_name,
     if (!IsSelfRef(target, target_name, chk.parent)) {
       continue;
     }
-    if (old_row != nullptr && chk.parent_offset < old_row->values_.size() &&
-        !(*old_row)[chk.parent_offset].IsNull()) {
-      RETURN_IF_FAIL(counts[c].DecrementKey((*old_row)[chk.parent_offset]));
+    const auto poffs =
+        EffectiveFkOffsets(chk.parent_offset, chk.parent_offsets);
+    if (old_row != nullptr && FkOffsetsInRange(poffs, old_row->Count())) {
+      const Value ok = ForeignKeyTupleValue(*old_row, poffs);
+      if (!ok.IsNull()) {
+        RETURN_IF_FAIL(counts[c].DecrementKey(ok));
+      }
     }
-    if (chk.parent_offset < new_row.values_.size() &&
-        !new_row[chk.parent_offset].IsNull()) {
-      RETURN_IF_FAIL(counts[c].IncrementKey(new_row[chk.parent_offset]));
+    if (FkOffsetsInRange(poffs, new_row.Count())) {
+      const Value nk = ForeignKeyTupleValue(new_row, poffs);
+      if (!nk.IsNull()) {
+        RETURN_IF_FAIL(counts[c].IncrementKey(nk));
+      }
     }
   }
   return Status::kSuccess;
@@ -697,22 +708,28 @@ class InsertRunner {
       return Status::kSuccess;
     }
     for (const ReferencedByCheck& check : ref_checks) {
+      const auto poffs =
+          EffectiveFkOffsets(check.parent_offset, check.parent_offsets);
+      const auto coffs =
+          EffectiveFkOffsets(check.child_offset, check.child_offsets);
       std::unordered_set<std::string> supplied;
       for (const Row* r : post_rows) {
-        if (check.parent_offset < r->values_.size() &&
-            !(*r)[check.parent_offset].IsNull()) {
-          supplied.insert(ForeignKeyString((*r)[check.parent_offset]));
+        if (FkOffsetsInRange(poffs, r->Count())) {
+          const Value sk = ForeignKeyTupleValue(*r, poffs);
+          if (!sk.IsNull()) {
+            supplied.insert(ForeignKeyString(sk));
+          }
         }
       }
       std::unordered_map<std::string, Value> vac_vals;
       std::unordered_map<std::string, int64_t> vac_counts;
       for (const ReverseFkUpdate& u : updates) {
-        if (check.parent_offset >= u.old_row->values_.size() ||
-            check.parent_offset >= u.final_row->values_.size()) {
+        if (!FkOffsetsInRange(poffs, u.old_row->Count()) ||
+            !FkOffsetsInRange(poffs, u.final_row->Count())) {
           continue;
         }
-        const Value& ok = (*u.old_row)[check.parent_offset];
-        if (ok.IsNull() || ok == (*u.final_row)[check.parent_offset]) {
+        const Value ok = ForeignKeyTupleValue(*u.old_row, poffs);
+        if (ok.IsNull() || ok == ForeignKeyTupleValue(*u.final_row, poffs)) {
           continue;
         }
         const std::string ks = ForeignKeyString(ok);
@@ -724,16 +741,13 @@ class InsertRunner {
       if (vac_counts.empty()) {
         continue;
       }
-      if (check.parent_offset >= target->GetSchema().ColumnCount()) {
+      if (!FkOffsetsInRange(poffs, target->GetSchema().ColumnCount())) {
         return Err(SC::kCorrupt,
                    "referenced key offset exceeds target schema width");
       }
-      if (!target->GetSchema()
-               .GetColumn(check.parent_offset)
-               .GetConstraint()
-               .IsUnique()) {
-        RETURN_IF_FAIL(CancelVacatedKeysByTableScan(
-            *target, *txn, check.parent_offset, &vac_counts));
+      if (!ParentKeyIsUnique(*target, poffs)) {
+        RETURN_IF_FAIL(
+            CancelVacatedKeysByTableScan(*target, *txn, poffs, &vac_counts));
       }
       if (vac_counts.empty()) {
         continue;
@@ -756,19 +770,20 @@ class InsertRunner {
         }
         return Status::kSuccess;
       };
-      ASSIGN_OR_RETURN(
-          std::optional<std::string>, ref,
-          FindReferencedParentKey(*check.child, *txn, check.child_offset,
-                                  emit_vac, emit_pos));
+      ASSIGN_OR_RETURN(std::optional<std::string>, ref,
+                       FindReferencedParentKey(*check.child, *txn, coffs,
+                                               emit_vac, emit_pos));
       if (ref.has_value()) {
         return FkViolationError(target_name, "referenced by", check.child);
       }
       if (self_ref) {
         for (const Row* r : post_rows) {
-          if (check.child_offset < r->values_.size() &&
-              !(*r)[check.child_offset].IsNull() &&
-              vac_counts.contains(ForeignKeyString((*r)[check.child_offset]))) {
-            return FkViolationError(target_name, "referenced by", check.child);
+          if (FkOffsetsInRange(coffs, r->Count())) {
+            const Value ck = ForeignKeyTupleValue(*r, coffs);
+            if (!ck.IsNull() && vac_counts.contains(ForeignKeyString(ck))) {
+              return FkViolationError(target_name, "referenced by",
+                                      check.child);
+            }
           }
         }
       }
@@ -1315,11 +1330,12 @@ class InsertRunner {
     target_name = std::string(target->GetSchema().Name());
     fk_counts.reserve(fk_checks.size());
     for (const ForeignKeyCheck& c : fk_checks) {
+      const auto poffs = EffectiveFkOffsets(c.parent_offset, c.parent_offsets);
       ASSIGN_OR_RETURN(
           ForeignKeyCounts, fc,
           IsSelf(c.parent)
-              ? BuildForeignKeyCounts(*c.parent, *txn, c.parent_offset)
-              : BuildForeignKeyLookup(*c.parent, *txn, c.parent_offset, true));
+              ? BuildForeignKeyCounts(*c.parent, *txn, poffs)
+              : BuildForeignKeyLookup(*c.parent, *txn, poffs, true));
       fk_counts.push_back(std::move(fc));
     }
     has_self_ref_fk = std::ranges::any_of(

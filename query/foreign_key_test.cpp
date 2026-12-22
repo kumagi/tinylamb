@@ -118,14 +118,12 @@ TEST_F(ForeignKeyTest, TableLevelDefinitionStoredCanonically) {
   ASSERT_NO_THROW(MakeParentChild());
   StatusOr<std::shared_ptr<Table>> child = context_->GetTable("fk_child");
   ASSERT_TRUE(child.HasValue());
-  const Column& pid = child.Value()->GetSchema().GetColumn(1);
-  EXPECT_EQ(pid.GetConstraint().ctype, Constraint::kForeign);
-  std::string table;
-  std::vector<std::string> columns;
-  ASSERT_TRUE(ParseForeignKeyReference(pid.GetConstraint(), &table, &columns));
-  EXPECT_EQ(table, "fk_parent");
-  ASSERT_EQ(columns.size(), 1U);
-  EXPECT_EQ(columns[0], "id");
+  const auto& fks = child.Value()->EnforcedForeignKeys();
+  ASSERT_EQ(fks.size(), 1U);
+  EXPECT_EQ(fks[0].child_columns, (std::vector<std::string>{"pid"}));
+  EXPECT_EQ(fks[0].parent_table, "fk_parent");
+  EXPECT_EQ(fks[0].parent_columns, (std::vector<std::string>{"id"}));
+  EXPECT_TRUE(fks[0].enforced);
 }
 
 TEST_F(ForeignKeyTest, ColumnLevelReferencesAccepted) {
@@ -326,11 +324,13 @@ TEST_F(ForeignKeyTest, UnsupportedActionsRejected) {
             std::string::npos);
   ExpectOk(engine_.get(), context_.get(),
            "CREATE TABLE fk_p6 (x INT64, y INT64)");
-  EXPECT_NE(ExpectThrow(engine_.get(), context_.get(),
-                        "CREATE TABLE fk_c6 (a INT64, b INT64, FOREIGN KEY "
-                        "(a, b) REFERENCES fk_p6(x, y))")
-                .find("multi-column"),
-            std::string::npos);
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE fk_c6 (a INT64, b INT64, FOREIGN KEY "
+           "(a, b) REFERENCES fk_p6(x, y))");
+  EXPECT_FALSE(ExpectThrow(engine_.get(), context_.get(),
+                           "CREATE TABLE fk_c6_bad (a INT64, b INT64, "
+                           "FOREIGN KEY (a, b) REFERENCES fk_p6(x))")
+                   .empty());
 }
 
 TEST_F(ForeignKeyTest, SelfReferenceEnforced) {
@@ -381,13 +381,103 @@ TEST_F(ForeignKeyTest,
   ExpectViolation(engine_.get(), context_.get(),
                   "INSERT INTO fk_def VALUES (11, 999)");
 
-  // Combining PRIMARY KEY with FOREIGN KEY on the same column must still be
-  // rejected because both occupy Column::constraint_.
-  const std::string err_pk =
+  // Table-level TLFKDEF1 storage lets PRIMARY KEY and FOREIGN KEY coexist on
+  // the same column and enforces both constraints.
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE fk_pk_and_fk ("
+           "pid BIGINT PRIMARY KEY REFERENCES fk_base(id))");
+  ExpectViolation(engine_.get(), context_.get(),
+                  "INSERT INTO fk_pk_and_fk VALUES (999)");
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO fk_pk_and_fk VALUES (1)");
+  EXPECT_FALSE(ExpectThrow(engine_.get(), context_.get(),
+                           "INSERT INTO fk_pk_and_fk VALUES (1)")
+                   .empty());
+}
+
+TEST_F(ForeignKeyTest, CompositeForeignKeyMatchSimpleAndNotEnforcedOrphan) {
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE cfk_p (a INT64, b INT64, PRIMARY KEY (a, b))");
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE cfk_c (id INT64, ca INT64, cb INT64, "
+           "FOREIGN KEY (ca, cb) REFERENCES cfk_p (a, b))");
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO cfk_p VALUES (1, 10), (1, 20), (2, 10)");
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO cfk_c VALUES (1, 1, 10), (2, 1, NULL), (3, NULL, 99)");
+  ExpectViolation(engine_.get(), context_.get(),
+                  "INSERT INTO cfk_c VALUES (4, 2, 20)");
+  ExpectViolation(engine_.get(), context_.get(),
+                  "UPDATE cfk_c SET cb = 30 WHERE id = 1");
+  ExpectViolation(engine_.get(), context_.get(),
+                  "DELETE FROM cfk_p WHERE a = 1 AND b = 10");
+  ExpectOk(engine_.get(), context_.get(),
+           "DELETE FROM cfk_p WHERE a = 1 AND b = 20");
+  ExpectViolation(engine_.get(), context_.get(),
+                  "UPDATE cfk_p SET b = 99 WHERE a = 1 AND b = 10");
+
+  // NOT ENFORCED FK allows orphan rows and MUST NOT trigger join elimination.
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE ne_dim (id INT64 PRIMARY KEY)");
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE ne_fact (id INT64, d_id INT64 NOT NULL, "
+           "CONSTRAINT fk_ne FOREIGN KEY (d_id) REFERENCES ne_dim (id) "
+           "NOT ENFORCED)");
+  ExpectOk(engine_.get(), context_.get(), "INSERT INTO ne_dim VALUES (1)");
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO ne_fact VALUES (10, 1), (20, 999999)");
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl,
+                        context_->GetTable("ne_fact"));
+  EXPECT_TRUE(fact_tbl->EnforcedForeignKeys().empty());
+  ASSERT_EQ(fact_tbl->AllForeignKeysForEstimation().size(), 1U);
+  EXPECT_FALSE(fact_tbl->AllForeignKeysForEstimation()[0].enforced);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, qr,
+      engine_->Execute(*context_,
+                       "SELECT f.id FROM ne_fact f JOIN ne_dim d "
+                       "ON f.d_id = d.id ORDER BY f.id"));
+  const std::vector<Row> rows = qr.Collect();
+  ASSERT_EQ(qr.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(int64_t{10})})}));
+
+  // DROP TABLE on parent referenced only by NOT ENFORCED FK succeeds and drops
+  // the dangling edge.
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  engine_.reset();
+  context_.reset();
+  database_.reset();
+  database_ = Database::Create(db_name_).MoveValue();
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  engine_ = std::make_unique<SqlEngine>(*database_);
+
+  ExpectViolation(engine_.get(), context_.get(),
+                  "INSERT INTO cfk_c VALUES (5, 2, 20)");
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_reopened,
+                        context_->GetTable("ne_fact"));
+  EXPECT_TRUE(fact_reopened->EnforcedForeignKeys().empty());
+  ASSERT_EQ(fact_reopened->AllForeignKeysForEstimation().size(), 1U);
+  EXPECT_FALSE(fact_reopened->AllForeignKeysForEstimation()[0].enforced);
+
+  ExpectOk(engine_.get(), context_.get(), "DROP TABLE ne_dim");
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_after,
+                        context_->GetTable("ne_fact"));
+  EXPECT_TRUE(fact_after->AllForeignKeysForEstimation().empty());
+
+  // Child/parent FK columns must agree on signedness and collation.
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE fk_meta_p (u UINT64, s STRING COLLATE 'und:ci')");
+  const std::string sign_err =
       ExpectThrow(engine_.get(), context_.get(),
-                  "CREATE TABLE fk_bad_pk ("
-                  "pid BIGINT PRIMARY KEY REFERENCES fk_base(id))");
-  EXPECT_FALSE(err_pk.empty());
+                  "CREATE TABLE fk_meta_bad_sign (u INT64, "
+                  "FOREIGN KEY (u) REFERENCES fk_meta_p (u))");
+  EXPECT_NE(sign_err.find("signedness"), std::string::npos) << sign_err;
+  const std::string coll_err =
+      ExpectThrow(engine_.get(), context_.get(),
+                  "CREATE TABLE fk_meta_bad_coll (s STRING, "
+                  "FOREIGN KEY (s) REFERENCES fk_meta_p (s))");
+  EXPECT_NE(coll_err.find("collation"), std::string::npos) << coll_err;
 }
 
 TEST_F(ForeignKeyTest, CombinesForeignKeyWithNotNullOnSameColumn) {

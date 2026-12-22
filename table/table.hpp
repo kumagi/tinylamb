@@ -59,6 +59,19 @@ struct TablePageDirectory {
   std::vector<page_id_t> page_ids;
 };
 
+inline constexpr uint64_t kForeignKeyDefMagicV1 = 0x544C464B44454631ULL;
+inline constexpr size_t kMaxForeignKeysPerTable = 64;
+
+struct TableForeignKey {
+  std::string name;
+  std::vector<std::string> child_columns;
+  std::string parent_table;
+  std::vector<std::string> parent_columns;
+  bool enforced{true};
+
+  bool operator==(const TableForeignKey&) const = default;
+};
+
 struct VectorIndexEntry {
   IndexSchema sc;
   uint16_t dim{0};
@@ -346,6 +359,26 @@ class Table {
   [[nodiscard]] const Index& GetIndex(size_t offset) const {
     return indexes_.at(offset);
   }
+  // Enforced foreign keys only (Proven-safe: enforcement, join elimination).
+  [[nodiscard]] const std::vector<TableForeignKey>& EnforcedForeignKeys()
+      const noexcept {
+    return enforced_foreign_keys_;
+  }
+  // All foreign keys including NOT ENFORCED (strictly Estimate-only; never use
+  // for equivalence-preserving rewrites or join elimination).
+  [[nodiscard]] const std::vector<TableForeignKey>&
+  AllForeignKeysForEstimation() const noexcept {
+    return all_foreign_keys_;
+  }
+  void SetForeignKeys(std::vector<TableForeignKey> fks) {
+    all_foreign_keys_ = std::move(fks);
+    enforced_foreign_keys_.clear();
+    for (const TableForeignKey& fk : all_foreign_keys_) {
+      if (fk.enforced) {
+        enforced_foreign_keys_.push_back(fk);
+      }
+    }
+  }
   [[nodiscard]] Status ReadEncodedFromStub(RowPosition pos,
                                            std::string* out) const;
 
@@ -472,6 +505,8 @@ class Table {
   std::vector<Index> indexes_{};
   std::vector<Index> search_indexes_{};
   std::vector<VectorIndexEntry> vector_indexes_{};
+  std::vector<TableForeignKey> all_foreign_keys_{};
+  std::vector<TableForeignKey> enforced_foreign_keys_{};
   std::shared_ptr<TableIncarnation> incarnation_state_;
 };
 

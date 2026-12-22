@@ -770,11 +770,13 @@ StatusOr<ForeignKeyDef> VisitForeignKeyReference(const Node& ref,
                    ParseForeignKeyAction(ref, "ON DELETE"));
   ASSIGN_OR_RETURN(ForeignKeyDef::Action, on_upd,
                    ParseForeignKeyAction(ref, "ON UPDATE"));
-  return ForeignKeyDef{.child_columns = std::move(child_cols),
+  return ForeignKeyDef{.name = {},
+                       .child_columns = std::move(child_cols),
                        .parent_table = std::move(parent),
                        .parent_columns = std::move(parent_cols),
                        .on_delete = on_del,
-                       .on_update = on_upd};
+                       .on_update = on_upd,
+                       .enforced = true};
 }
 
 StatusOr<string> ValidateCreateTableOptions(const Node& root) {
@@ -2612,11 +2614,15 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
         ASSIGN_OR_RETURN(
             const Node*, ref,
             ReqChildAst(*attr, "ForeignKeyReference", "bad FOREIGN KEY"));
-        if (!HasDetail(*attr, "NOT ENFORCED") &&
-            !HasDetail(*ref, "NOT ENFORCED")) {
-          RETURN_IF_FAIL(PushFrom(
-              VisitForeignKeyReference(*ref, {cols.back().Name().name}), &fks));
+        ASSIGN_OR_RETURN(
+            ForeignKeyDef, parsed_fk,
+            VisitForeignKeyReference(*ref, {cols.back().Name().name}));
+        parsed_fk.enforced = !HasDetail(*attr, "NOT ENFORCED") &&
+                             !HasDetail(*ref, "NOT ENFORCED");
+        if (const Node* cname = attr->Child("Identifier"); cname != nullptr) {
+          parsed_fk.name = cname->detail;
         }
+        fks.push_back(std::move(parsed_fk));
       }
     }
     if (def_val.has_value()) {
@@ -2677,42 +2683,35 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
   }
 
   for (const Node* fk : elems->Children("ForeignKey")) {
-    if (HasDetail(*fk, "NOT ENFORCED")) {
-      continue;
-    }
     ASSIGN_OR_RETURN(const Node*, cl,
                      ReqChildAst(*fk, "ColumnList", "bad FOREIGN KEY"));
     ASSIGN_OR_RETURN(
         const Node*, ref,
         ReqChildAst(*fk, "ForeignKeyReference", "bad FOREIGN KEY"));
-    if (HasDetail(*ref, "NOT ENFORCED")) {
-      continue;
-    }
     ASSIGN_OR_RETURN(StrVec, ccols, CollectIdentifiers(*cl));
-    RETURN_IF_FAIL(
-        PushFrom(VisitForeignKeyReference(*ref, std::move(ccols)), &fks));
+    ASSIGN_OR_RETURN(ForeignKeyDef, parsed_fk,
+                     VisitForeignKeyReference(*ref, std::move(ccols)));
+    parsed_fk.enforced =
+        !HasDetail(*fk, "NOT ENFORCED") && !HasDetail(*ref, "NOT ENFORCED");
+    if (const Node* cname = fk->Child("Identifier"); cname != nullptr) {
+      parsed_fk.name = cname->detail;
+    }
+    fks.push_back(std::move(parsed_fk));
   }
   for (const ForeignKeyDef& fk : fks) {
-    if (fk.child_columns.size() != 1) {
-      return AstErr("multi-column FOREIGN KEY is not supported");
+    if (fk.child_columns.empty() || fk.child_columns.size() > 16) {
+      return AstErr("FOREIGN KEY must reference between 1 and 16 columns");
     }
-    auto target = std::ranges::find_if(cols, [&](const Column& c) {
-      return c.Name().name == fk.child_columns[0];
-    });
-    if (target == cols.end()) {
-      return AstErr("FOREIGN KEY on unknown column " + fk.child_columns[0]);
+    StrSet fk_seen;
+    for (const string& cc : fk.child_columns) {
+      auto target = find_col(cc);
+      if (target == cols.end()) {
+        return AstErr("FOREIGN KEY on unknown column " + cc);
+      }
+      if (!fk_seen.insert(Lower(cc)).second) {
+        return AstErr("duplicate column in FOREIGN KEY: " + cc);
+      }
     }
-    if (target->GetConstraint().ctype == Constraint::kForeign) {
-      return AstErr("column has two FOREIGN KEY constraints");
-    }
-    if (target->GetConstraint().ctype != Constraint::kNothing) {
-      return AstStatus("column " + target->Name().name +
-                       " cannot combine FOREIGN KEY with its existing "
-                       "constraint");
-    }
-    *target = target->WithConstraint(Constraint(
-        Constraint::kForeign,
-        Value(FormatForeignKeyReference(fk.parent_table, fk.parent_columns))));
   }
 
   StrSet seen;

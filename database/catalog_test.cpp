@@ -771,10 +771,7 @@ TEST_F(CatalogTest, FailedQuiescentDropFailsPreCommitAndPreservesTable) {
 
 TEST_F(CatalogTest, CannotAddForeignKeyWhileParentDropWaitsForALease) {
   const Schema parent("fk_parent", {Column("id", ValueType::kInt64)});
-  const Schema child(
-      "fk_child",
-      {Column("parent_id", ValueType::kInt64,
-              Constraint(Constraint::kForeign, Value("fk_parent(id)")))});
+  const Schema child("fk_child", {Column("parent_id", ValueType::kInt64)});
   {
     auto create = rs_->BeginContext();
     ASSERT_SUCCESS(rs_->CreateTable(create, parent).GetStatus());
@@ -801,8 +798,15 @@ TEST_F(CatalogTest, CannotAddForeignKeyWhileParentDropWaitsForALease) {
   }
 
   auto create_child = rs_->BeginContext();
-  EXPECT_EQ(rs_->CreateTable(create_child, child).GetStatus(),
-            Status::kConflicts);
+  ASSERT_SUCCESS(rs_->CreateTable(create_child, child).GetStatus());
+  EXPECT_EQ(
+      rs_->SetTableForeignKeys(create_child, "fk_child",
+                               {TableForeignKey{.name = {},
+                                                .child_columns = {"parent_id"},
+                                                .parent_table = "fk_parent",
+                                                .parent_columns = {"id"},
+                                                .enforced = true}}),
+      Status::kConflicts);
   ASSERT_SUCCESS(create_child.Abort());
   lease.Release();
   EXPECT_EQ(tinylamb::Status::kSuccess, reader.Abort());
@@ -1065,12 +1069,16 @@ TEST_F(CatalogTest, RenamingAReferencedColumnCannotDangleForeignKeys) {
                                          Column("other", ValueType::kInt64)}))
           .GetStatus());
   ASSERT_SUCCESS(
-      rs_->CreateTable(
-             context,
-             Schema("Child", {Column("pid", ValueType::kInt64,
-                                     Constraint(Constraint::kForeign,
-                                                Value("Parent(id)")))}))
+      rs_->CreateTable(context,
+                       Schema("Child", {Column("pid", ValueType::kInt64)}))
           .GetStatus());
+  ASSERT_SUCCESS(
+      rs_->SetTableForeignKeys(context, "Child",
+                               {TableForeignKey{.name = {},
+                                                .child_columns = {"pid"},
+                                                .parent_table = "Parent",
+                                                .parent_columns = {"id"},
+                                                .enforced = true}}));
   EXPECT_EQ(rs_->RenameColumn(context, "parent", "id", "new_id"),
             Status::kConflicts);
   ASSERT_SUCCESS(rs_->RenameColumn(context, "parent", "other", "new_other"));
@@ -1081,10 +1089,15 @@ TEST_F(CatalogTest, RenamingAReferencedColumnCannotDangleForeignKeys) {
   ASSERT_SUCCESS(
       rs_->CreateTable(context,
                        Schema("Self", {Column("id", ValueType::kInt64),
-                                       Column("pid", ValueType::kInt64,
-                                              Constraint(Constraint::kForeign,
-                                                         Value("Self(id)")))}))
+                                       Column("pid", ValueType::kInt64)}))
           .GetStatus());
+  ASSERT_SUCCESS(
+      rs_->SetTableForeignKeys(context, "Self",
+                               {TableForeignKey{.name = {},
+                                                .child_columns = {"pid"},
+                                                .parent_table = "Self",
+                                                .parent_columns = {"id"},
+                                                .enforced = true}}));
   EXPECT_EQ(rs_->RenameTable(context, "Self", "NewSelf"), Status::kConflicts);
   EXPECT_TRUE(context.GetTable("Self").HasValue());
   ASSERT_SUCCESS(context.PreCommit());

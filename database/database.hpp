@@ -146,6 +146,10 @@ class Database final : public CatalogReader {
   Status RenameColumn(TransactionContext& ctx, std::string_view table_name,
                       std::string_view old_column, std::string_view new_column);
 
+  Status SetTableForeignKeys(TransactionContext& ctx,
+                             std::string_view table_name,
+                             std::vector<TableForeignKey> fks);
+
   StatusOr<Function> GetOrAddFunction(TransactionContext& ctx,
                                       std::string_view function_name,
                                       int argument_count) override;
@@ -480,9 +484,24 @@ class Database final : public CatalogReader {
                                               std::string_view old_column,
                                               std::string_view new_column);
 
+  Status LoadTableForeignKeys(Transaction& txn, Table* table) const;
+  Status DeleteForeignKeysForDroppedTableLocked(TransactionContext& ctx,
+                                                std::string_view canonical,
+                                                bool* any_mutated = nullptr);
+  Status RenameForeignKeysTableLocked(TransactionContext& ctx,
+                                      std::string_view old_canonical,
+                                      std::string_view new_canonical);
+  Status RenameForeignKeysColumnLocked(TransactionContext& ctx,
+                                       std::string_view canonical,
+                                       std::string_view old_column,
+                                       std::string_view new_column);
+
   mutable std::mutex temp_meta_mu_;
   // Keyed by "<scope>:<lower_stat_name>" for TEMP tables (never persisted).
   std::unordered_map<std::string, ExtendedStatDefinition> temp_ext_stats_;
+  // Keyed by lower physical TEMP table name (never persisted).
+  std::unordered_map<std::string, std::vector<TableForeignKey>>
+      temp_foreign_keys_;
 
   mutable std::mutex stats_freshness_mu_;
   std::condition_variable stats_freshness_cv_;

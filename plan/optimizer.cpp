@@ -481,19 +481,26 @@ bool ProvenBySnapshot(const Table& outer, int o_off, std::string_view o_phys,
 }
 
 bool ProvenByFk(const Column& oc, const Str& o_rel, const Str& o_name,
-                const Str& /*i_rel*/, std::string_view i_phys,
-                const Table& i_tbl, const Str& i_name, const Exprs& conjs) {
-  Str ref_tbl;
-  Strs ref_cols;
-  if (!ParseForeignKeyReference(oc.GetConstraint(), &ref_tbl, &ref_cols) ||
-      ref_cols.size() != 1 || ref_cols.front() != i_name) {
-    return false;
-  }
+                const Table& o_tbl, const Str& /*i_rel*/,
+                std::string_view i_phys, const Table& i_tbl, const Str& i_name,
+                const Exprs& conjs) {
   const std::string_view catalog_name = i_tbl.GetSchema().Name();
-  const bool matches_catalog = !catalog_name.empty()
-                                   ? (ref_tbl == catalog_name)
-                                   : (!i_phys.empty() && ref_tbl == i_phys);
-  if (!matches_catalog) {
+  auto target_matches = [&](std::string_view ref_tbl) {
+    return !catalog_name.empty()
+               ? IdentifierEquals(ref_tbl, catalog_name)
+               : (!i_phys.empty() && IdentifierEquals(ref_tbl, i_phys));
+  };
+  bool matched = false;
+  for (const TableForeignKey& fk : o_tbl.EnforcedForeignKeys()) {
+    if (fk.child_columns.size() == 1 && fk.parent_columns.size() == 1 &&
+        IdentifierEquals(fk.child_columns[0], o_name) &&
+        target_matches(fk.parent_table) &&
+        IdentifierEquals(fk.parent_columns[0], i_name)) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) {
     return false;
   }
   return oc.IsNotNull() || rg::any_of(conjs, [&](const Expr& c) {
@@ -537,7 +544,7 @@ ProofKind ProvenFkOrSnap(const Column& oc, const Str& o_rel, const Str& o_name,
                          const Table& it, std::string_view i_phys,
                          const Exprs& conjs, TransactionContext& ctx,
                          bool allow_snap, const char* tag) {
-  if (ProvenByFk(oc, o_rel, o_name, i_rel, i_phys, it, i_name, conjs)) {
+  if (ProvenByFk(oc, o_rel, o_name, ot, i_rel, i_phys, it, i_name, conjs)) {
     return ProofKind::kFk;
   }
   return (allow_snap &&

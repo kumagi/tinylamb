@@ -93,7 +93,8 @@ using RefFK = ReferencedByCheck;
 using ST = StatementType;
 using std::pair;
 using FkEdgeMap =
-    std::unordered_map<Str, vector<std::tuple<Str, slot_t, size_t>>>;
+    std::unordered_map<Str,
+                       vector<std::tuple<Str, vector<size_t>, vector<size_t>>>>;
 constexpr size_t kNpos = SV::npos;
 constexpr auto kOk = Status::kSuccess;
 constexpr auto& IdEq = IdentifierEquals;
@@ -197,12 +198,6 @@ StatusOr<Table> GetDbTableOrErr(Database& db, Txn& ctx, SV phys,
 int FindCol(const Schema& schema, SV name) {
   return schema.Offset(CN("", name));
 }
-const Value* NonNullAt(const Row& row, size_t off) {
-  return off < row.values_.size() && !row.values_[off].IsNull()
-             ? &row.values_[off]
-             : nullptr;
-}
-const Value* NonNullAt(Row&&, size_t) = delete;
 bool IsColDefault(const Expr& e) {
   return e && e->Type() == TT::kFunctionCallExp &&
          e->AsFunctionCallExpression().FuncName() == "__column_default";
@@ -490,39 +485,41 @@ CachedRefBy& RefByCache() {
   static CachedRefBy cache;
   return cache;
 }
-bool ParseSingleFk(const Constraint& c, Str* parent_tbl, Str* parent_col) {
-  if (c.ctype != Constraint::kForeign) {
-    return false;
-  }
-  vector<Str> cols;
-  if (!ParseForeignKeyReference(c, parent_tbl, &cols) || cols.size() != 1) {
-    return false;
-  }
-  *parent_col = std::move(cols[0]);
-  return true;
-}
-template <typename Fn>
-Status ForEachSingleFk(const Schema& schema, const Fn& fn) {
-  for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
-    Str pt, pc;
-    if (ParseSingleFk(schema.GetColumn(i).GetConstraint(), &pt, &pc)) {
-      RETURN_IF_FAIL(fn(i, pt, pc));
+Status AppendChildFkEdges(Table* child, const Schema& target,
+                          vector<RefFK>* checks) {
+  const Schema& csc = child->GetSchema();
+  for (const TableForeignKey& fk : child->EnforcedForeignKeys()) {
+    if (!IdEq(fk.parent_table, target.Name())) {
+      continue;
+    }
+    vector<size_t> coffs, poffs;
+    coffs.reserve(fk.child_columns.size());
+    poffs.reserve(fk.parent_columns.size());
+    bool ok = fk.child_columns.size() == fk.parent_columns.size() &&
+              !fk.child_columns.empty();
+    for (size_t i = 0; ok && i < fk.child_columns.size(); ++i) {
+      const int co = csc.Offset(CN("", fk.child_columns[i]));
+      const int po = target.Offset(CN("", fk.parent_columns[i]));
+      if (co < 0 || po < 0) {
+        ok = false;
+      } else {
+        coffs.push_back(static_cast<size_t>(co));
+        poffs.push_back(static_cast<size_t>(po));
+      }
+    }
+    if (ok) {
+      RefFK edge;
+      edge.child = child;
+      edge.child_offset = coffs[0];
+      edge.parent_offset = poffs[0];
+      if (coffs.size() > 1) {
+        edge.child_offsets = std::move(coffs);
+        edge.parent_offsets = std::move(poffs);
+      }
+      checks->push_back(std::move(edge));
     }
   }
   return kOk;
-}
-Status AppendChildFkEdges(Table* child, const Schema& target,
-                          vector<RefFK>* checks) {
-  return ForEachSingleFk(child->GetSchema(), [&](slot_t i, const Str& pt,
-                                                 const Str& pc) {
-    const int poff = IdEq(pt, target.Name()) ? target.Offset(CN("", pc)) : -1;
-    if (poff >= 0) {
-      checks->push_back({.child = child,
-                         .child_offset = i,
-                         .parent_offset = static_cast<size_t>(poff)});
-    }
-    return kOk;
-  });
 }
 Status AppendCachedFkEdges(Txn& ctx, const FkEdgeMap& edges,
                            const Str& target_lower, vector<RefFK>* checks) {
@@ -530,10 +527,17 @@ Status AppendCachedFkEdges(Txn& ctx, const FkEdgeMap& edges,
   if (it == edges.end()) {
     return kOk;
   }
-  for (const auto& [name, coff, poff] : it->second) {
+  for (const auto& [name, coffs, poffs] : it->second) {
     ASSIGN_OR_RETURN(TablePtr, ch, ctx.GetTable(name));
-    checks->push_back(
-        {.child = ch.get(), .child_offset = coff, .parent_offset = poff});
+    RefFK edge;
+    edge.child = ch.get();
+    edge.child_offset = coffs[0];
+    edge.parent_offset = poffs[0];
+    if (coffs.size() > 1) {
+      edge.child_offsets = coffs;
+      edge.parent_offsets = poffs;
+    }
+    checks->push_back(std::move(edge));
   }
   return kOk;
 }
@@ -2315,24 +2319,41 @@ Expr BindDmlAliasExpr(const Schema& schema, const Str& tname, const Str& alias,
 StatusOr<vector<FK>> ResolveForeignKeyChecks(Txn& ctx, const Table& target) {
   vector<FK> checks;
   const Schema& schema = target.GetSchema();
-  checks.reserve(schema.ColumnCount());
-  RETURN_IF_FAIL(ForEachSingleFk(
-      schema, [&](slot_t i, const Str& pt, const Str& pc) -> Status {
-        auto* parent = const_cast<Table*>(&target);
-        if (!IdEq(pt, schema.Name())) {
-          ASSIGN_OR_RETURN(TablePtr, hp, ctx.GetTable(pt));
-          parent = hp.get();
-          // Keep canonical-name cache entry alive for the statement lifetime.
-          (void)ctx.GetTable(parent->GetSchema().Name());
-        }
-        if (const int poff = parent->GetSchema().Offset(CN("", pc));
-            poff >= 0) {
-          checks.push_back({.child_offset = i,
-                            .parent = parent,
-                            .parent_offset = static_cast<size_t>(poff)});
-        }
-        return kOk;
-      }));
+  const auto& fks = target.EnforcedForeignKeys();
+  checks.reserve(fks.size());
+  for (const TableForeignKey& fk : fks) {
+    auto* parent = const_cast<Table*>(&target);
+    if (!IdEq(fk.parent_table, schema.Name())) {
+      ASSIGN_OR_RETURN(TablePtr, hp, ctx.GetTable(fk.parent_table));
+      parent = hp.get();
+      // Keep canonical-name cache entry alive for the statement lifetime.
+      (void)ctx.GetTable(parent->GetSchema().Name());
+    }
+    vector<size_t> coffs, poffs;
+    bool ok = fk.child_columns.size() == fk.parent_columns.size() &&
+              !fk.child_columns.empty();
+    for (size_t i = 0; ok && i < fk.child_columns.size(); ++i) {
+      const int co = schema.Offset(CN("", fk.child_columns[i]));
+      const int po = parent->GetSchema().Offset(CN("", fk.parent_columns[i]));
+      if (co < 0 || po < 0) {
+        ok = false;
+      } else {
+        coffs.push_back(static_cast<size_t>(co));
+        poffs.push_back(static_cast<size_t>(po));
+      }
+    }
+    if (ok) {
+      FK chk;
+      chk.child_offset = coffs[0];
+      chk.parent = parent;
+      chk.parent_offset = poffs[0];
+      if (coffs.size() > 1) {
+        chk.child_offsets = std::move(coffs);
+        chk.parent_offsets = std::move(poffs);
+      }
+      checks.push_back(std::move(chk));
+    }
+  }
   return checks;
 }
 StatusOr<vector<RefFK>> ResolveReferencedByChecks(Database* database, Txn& ctx,
@@ -2364,16 +2385,26 @@ StatusOr<vector<RefFK>> ResolveReferencedByChecks(Database* database, Txn& ctx,
       for (const Str& name : names) {
         ASSIGN_OR_RETURN(TablePtr, hc, ctx.GetTable(name));
         const Schema& sc = hc->GetSchema();
-        RETURN_IF_FAIL(ForEachSingleFk(
-            sc, [&](slot_t i, const Str& pt, const Str& pc) -> Status {
-              ASSIGN_OR_RETURN(TablePtr, hp, ctx.GetTable(pt));
-              if (const int poff = hp->GetSchema().Offset(CN("", pc));
-                  poff >= 0) {
-                built[Low(pt)].emplace_back(Str(sc.Name()), i,
-                                            static_cast<size_t>(poff));
-              }
-              return kOk;
-            }));
+        for (const TableForeignKey& fk : hc->EnforcedForeignKeys()) {
+          ASSIGN_OR_RETURN(TablePtr, hp, ctx.GetTable(fk.parent_table));
+          vector<size_t> coffs, poffs;
+          bool ok = fk.child_columns.size() == fk.parent_columns.size() &&
+                    !fk.child_columns.empty();
+          for (size_t i = 0; ok && i < fk.child_columns.size(); ++i) {
+            const int co = sc.Offset(CN("", fk.child_columns[i]));
+            const int po = hp->GetSchema().Offset(CN("", fk.parent_columns[i]));
+            if (co < 0 || po < 0) {
+              ok = false;
+            } else {
+              coffs.push_back(static_cast<size_t>(co));
+              poffs.push_back(static_cast<size_t>(po));
+            }
+          }
+          if (ok) {
+            built[Low(fk.parent_table)].emplace_back(
+                Str(sc.Name()), std::move(coffs), std::move(poffs));
+          }
+        }
       }
       RETURN_IF_FAIL(AppendCachedFkEdges(ctx, built, target_lower, &checks));
       if (database->SchemaEpoch() == epoch) {
@@ -3580,9 +3611,12 @@ ExecOr SqlEngine::ExecuteMerge(
   auto check_rev_fk = [&](SV op, bool is_del,
                           const vector<Row>& pre) -> Status {
     for (const RefFK& chk : ref_checks) {
-      const size_t poff = chk.parent_offset;
+      const auto poffs =
+          EffectiveFkOffsets(chk.parent_offset, chk.parent_offsets);
+      const auto coffs =
+          EffectiveFkOffsets(chk.child_offset, chk.child_offsets);
       std::unordered_set<Str> supplied;
-      std::unordered_map<Str, size_t> vacated;
+      std::unordered_map<Str, int64_t> vacated;
       auto record_keys = [&](const auto& rows, bool supply) {
         for (const auto& item : rows) {
           const Row& r = [&]() -> const Row& {
@@ -3592,11 +3626,14 @@ ExecOr SqlEngine::ExecuteMerge(
               return item.second;
             }
           }();
-          if (const Value* k = NonNullAt(r, poff)) {
-            if (supply) {
-              supplied.insert(ForeignKeyString(*k));
-            } else {
-              ++vacated[ForeignKeyString(*k)];
+          if (FkOffsetsInRange(poffs, r.Count())) {
+            const Value k = ForeignKeyTupleValue(r, poffs);
+            if (!k.IsNull()) {
+              if (supply) {
+                supplied.insert(ForeignKeyString(k));
+              } else {
+                ++vacated[ForeignKeyString(k)];
+              }
             }
           }
         }
@@ -3608,10 +3645,11 @@ ExecOr SqlEngine::ExecuteMerge(
       if (!is_del) {
         for (size_t i = 0; i < pending_upd.size(); ++i) {
           const Row& upd = pending_upd[i].second;
-          if (poff < upd.values_.size()) {
-            if (const Value* ok = NonNullAt(pre[i], poff);
-                ok != nullptr && !(upd.values_[poff] == *ok)) {
-              ++vacated[ForeignKeyString(*ok)];
+          if (FkOffsetsInRange(poffs, upd.Count()) &&
+              FkOffsetsInRange(poffs, pre[i].Count())) {
+            const Value ok = ForeignKeyTupleValue(pre[i], poffs);
+            if (!ok.IsNull() && !(ForeignKeyTupleValue(upd, poffs) == ok)) {
+              ++vacated[ForeignKeyString(ok)];
             }
           }
         }
@@ -3622,48 +3660,26 @@ ExecOr SqlEngine::ExecuteMerge(
       if (vacated.empty()) {
         continue;
       }
-      if (poff >= schema.ColumnCount()) {
+      if (!FkOffsetsInRange(poffs, schema.ColumnCount())) {
         return StatusError(SC::kCorrupt,
                            "referenced key offset exceeds target schema width");
       }
-      if (!schema.GetColumn(poff).GetConstraint().IsUnique()) {
+      if (!ParentKeyIsUnique(*table, poffs)) {
         if (is_del) {
           for (const Row& r : upd_pre) {
-            if (const Value* k = NonNullAt(r, poff)) {
-              if (auto it = vacated.find(ForeignKeyString(*k));
-                  it != vacated.end()) {
-                ++it->second;
+            if (FkOffsetsInRange(poffs, r.Count())) {
+              const Value k = ForeignKeyTupleValue(r, poffs);
+              if (!k.IsNull()) {
+                if (auto it = vacated.find(ForeignKeyString(k));
+                    it != vacated.end()) {
+                  ++it->second;
+                }
               }
             }
           }
         }
-        ASSIGN_OR_RETURN(
-            Executor, scan,
-            ScanDmlTarget(ctx, *table, false, true, static_cast<slot_t>(poff)));
-        DataChunk keys;
-        while (!vacated.empty() && scan->NextBatch(&keys)) {
-          RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-          for (size_t i = 0; i < keys.Size(); ++i) {
-            const Row key = keys.RowAt(i);
-            const Value* pk = NonNullAt(key, 0);
-            if (pk == nullptr) {
-              continue;
-            }
-            auto it = vacated.find(ForeignKeyString(*pk));
-            if (it == vacated.end()) {
-              continue;
-            }
-            if (it->second > 0) {
-              --it->second;
-              continue;
-            }
-            vacated.erase(it);
-            if (vacated.empty()) {
-              break;
-            }
-          }
-        }
-        RETURN_IF_FAIL(scan->GetStatus());
+        RETURN_IF_FAIL(
+            CancelVacatedKeysByTableScan(*table, ctx.txn_, poffs, &vacated));
         if (vacated.empty()) {
           continue;
         }
@@ -3672,15 +3688,18 @@ ExecOr SqlEngine::ExecuteMerge(
       ASSIGN_OR_RETURN(
           optional<Str>, ref,
           FindReferencedParentKey(
-              *chk.child, ctx.txn_, chk.child_offset,
+              *chk.child, ctx.txn_, coffs,
               [&](const auto& emit) -> Status {
                 for (size_t i = 0; i < pre.size(); ++i) {
-                  if (!is_del && poff >= pending_upd[i].second.values_.size()) {
+                  if (!is_del &&
+                      !FkOffsetsInRange(poffs, pending_upd[i].second.Count())) {
                     continue;
                   }
-                  if (const Value* k = NonNullAt(pre[i], poff);
-                      k != nullptr && vacated.contains(ForeignKeyString(*k))) {
-                    RETURN_IF_FAIL(emit(*k));
+                  if (FkOffsetsInRange(poffs, pre[i].Count())) {
+                    const Value k = ForeignKeyTupleValue(pre[i], poffs);
+                    if (!k.IsNull() && vacated.contains(ForeignKeyString(k))) {
+                      RETURN_IF_FAIL(emit(k));
+                    }
                   }
                 }
                 return kOk;
@@ -3699,8 +3718,11 @@ ExecOr SqlEngine::ExecuteMerge(
                 return kOk;
               }));
       auto hits = [&](const Row& r) {
-        const Value* ck = NonNullAt(r, chk.child_offset);
-        return ck != nullptr && vacated.contains(ForeignKeyString(*ck));
+        if (!FkOffsetsInRange(coffs, r.Count())) {
+          return false;
+        }
+        const Value ck = ForeignKeyTupleValue(r, coffs);
+        return !ck.IsNull() && vacated.contains(ForeignKeyString(ck));
       };
       if (ref || (self_ref &&
                   (rg::any_of(pending_upd,
@@ -3738,31 +3760,42 @@ ExecOr SqlEngine::ExecuteMerge(
       if (self_only && !is_self(chk.parent)) {
         continue;
       }
-      ASSIGN_OR_RETURN(
-          ForeignKeyCounts, cnt,
-          BuildForeignKeyCounts(*chk.parent, ctx.txn_, chk.parent_offset));
+      const auto poffs =
+          EffectiveFkOffsets(chk.parent_offset, chk.parent_offsets);
+      ASSIGN_OR_RETURN(ForeignKeyCounts, cnt,
+                       BuildForeignKeyCounts(*chk.parent, ctx.txn_, poffs));
       fk_counts[c] = std::move(cnt);
     }
     return kOk;
   };
   RETURN_IF_FAIL(seed_fks(false));
   auto adjust_fk = [&](size_t c, const Row& r, bool inc) -> Status {
-    const Value* k = NonNullAt(r, fk_checks[c].parent_offset);
-    return k == nullptr ? kOk
-                        : (inc ? fk_counts[c].IncrementKey(*k)
-                               : fk_counts[c].DecrementKey(*k));
+    const auto poffs = EffectiveFkOffsets(fk_checks[c].parent_offset,
+                                          fk_checks[c].parent_offsets);
+    if (!FkOffsetsInRange(poffs, r.Count())) {
+      return kOk;
+    }
+    const Value k = ForeignKeyTupleValue(r, poffs);
+    return k.IsNull() ? kOk
+                      : (inc ? fk_counts[c].IncrementKey(k)
+                             : fk_counts[c].DecrementKey(k));
   };
   auto check_child_fks = [&](SV op, const Row& r,
                              bool allow_self_key) -> Status {
     for (size_t c = 0; c < fk_checks.size(); ++c) {
       const auto& chk = fk_checks[c];
-      if (chk.child_offset >= r.values_.size()) {
+      const auto coffs =
+          EffectiveFkOffsets(chk.child_offset, chk.child_offsets);
+      const auto poffs =
+          EffectiveFkOffsets(chk.parent_offset, chk.parent_offsets);
+      if (!FkOffsetsInRange(coffs, r.Count())) {
         continue;
       }
-      const Value& key = r.values_[chk.child_offset];
-      if (allow_self_key && is_self(chk.parent) && !key.IsNull()) {
-        if (const Value* pk = NonNullAt(r, chk.parent_offset);
-            pk != nullptr && ForeignKeyString(*pk) == ForeignKeyString(key)) {
+      const Value key = ForeignKeyTupleValue(r, coffs);
+      if (allow_self_key && is_self(chk.parent) && !key.IsNull() &&
+          FkOffsetsInRange(poffs, r.Count())) {
+        const Value pk = ForeignKeyTupleValue(r, poffs);
+        if (!pk.IsNull() && ForeignKeyString(pk) == ForeignKeyString(key)) {
           continue;
         }
       }
@@ -3903,11 +3936,10 @@ ExecOr SqlEngine::ExecuteCreateTable(
       columns = std::move(inferred);
     }
   }
-  for (Column& col : columns) {
-    Str pt, pc;
-    if (!ParseSingleFk(col.GetConstraint(), &pt, &pc)) {
-      continue;
-    }
+  vector<TableForeignKey> resolved_fks;
+  resolved_fks.reserve(create.ForeignKeys().size());
+  for (const ForeignKeyDef& fk : create.ForeignKeys()) {
+    Str pt = fk.parent_table;
     if (!is_temp) {
       if (ResolveSessionTempTable(db_id, pt)) {
         return FailInv(&last_error_,
@@ -3915,15 +3947,79 @@ ExecOr SqlEngine::ExecuteCreateTable(
                        "temporary table " +
                            pt);
       }
-      continue;
+    } else {
+      if (Low(pt) == lowered) {
+        pt = target;
+      } else if (const auto tp = ResolveSessionTempTable(db_id, pt)) {
+        pt = *tp;
+      }
     }
-    Str resolved = Low(pt) == lowered
-                       ? target
-                       : ResolveSessionTempTable(db_id, pt).value_or(Str());
-    if (!resolved.empty()) {
-      col = col.WithConstraint(
-          Constraint(Constraint::kForeign,
-                     Value(FormatForeignKeyReference(resolved, {pc}))));
+    resolved_fks.push_back(TableForeignKey{
+        .name = fk.name,
+        .child_columns = fk.child_columns,
+        .parent_table = std::move(pt),
+        .parent_columns = fk.parent_columns,
+        .enforced = fk.enforced,
+    });
+  }
+  if (!resolved_fks.empty()) {
+    const Schema preview_schema(target, columns);
+    for (const TableForeignKey& fk : resolved_fks) {
+      const Schema* parent_sc = &preview_schema;
+      TablePtr parent_holder;
+      if (!IdEq(fk.parent_table, target)) {
+        auto p_or = ctx.GetTable(fk.parent_table);
+        if (!p_or.HasValue()) {
+          if (p_or.GetStatus() == Status::kNotExists) {
+            return FailInvCode(
+                &last_error_,
+                "FOREIGN KEY references missing table " + fk.parent_table);
+          }
+          last_error_ = Str(p_or.GetStatus().GetMessage());
+          return p_or.GetStatus();
+        }
+        if (!p_or.Value()) {
+          return FailInvCode(
+              &last_error_,
+              "FOREIGN KEY references missing table " + fk.parent_table);
+        }
+        parent_holder = p_or.MoveValue();
+        parent_sc = &parent_holder->GetSchema();
+      }
+      if (fk.child_columns.size() != fk.parent_columns.size()) {
+        return FailInvCode(&last_error_,
+                           "FOREIGN KEY column count mismatch on " + target);
+      }
+      for (size_t i = 0; i < fk.child_columns.size(); ++i) {
+        const int coff = preview_schema.Offset(CN(fk.child_columns[i]));
+        const int poff = parent_sc->Offset(CN(fk.parent_columns[i]));
+        if (coff < 0) {
+          return FailInvCode(&last_error_, "FOREIGN KEY on unknown column " +
+                                               fk.child_columns[i]);
+        }
+        if (poff < 0) {
+          return FailInvCode(&last_error_,
+                             "FOREIGN KEY references missing column " +
+                                 fk.parent_table + "." + fk.parent_columns[i]);
+        }
+        const Column& cc = preview_schema.GetColumn(static_cast<slot_t>(coff));
+        const Column& pc = parent_sc->GetColumn(static_cast<slot_t>(poff));
+        if (pc.Type() != cc.Type()) {
+          return FailInvCode(&last_error_,
+                             "FOREIGN KEY has a type mismatch with " +
+                                 fk.parent_table + "." + fk.parent_columns[i]);
+        }
+        if (pc.IsUnsigned() != cc.IsUnsigned()) {
+          return FailInvCode(&last_error_,
+                             "FOREIGN KEY has a signedness mismatch with " +
+                                 fk.parent_table + "." + fk.parent_columns[i]);
+        }
+        if (pc.GetCollation() != cc.GetCollation()) {
+          return FailInvCode(&last_error_,
+                             "FOREIGN KEY has a collation mismatch with " +
+                                 fk.parent_table + "." + fk.parent_columns[i]);
+        }
+      }
     }
   }
   if (drop_existing) {
@@ -3945,6 +4041,15 @@ ExecOr SqlEngine::ExecuteCreateTable(
         ctx, target,
         IndexSchema("__pk_" + target, std::move(pk_slots), {},
                     IndexMode::kUnique)));
+  }
+  if (!resolved_fks.empty()) {
+    if (const Status st = database_->SetTableForeignKeys(
+            ctx, target, std::move(resolved_fks));
+        !st.ok()) {
+      (void)database_->DropTable(ctx, target);
+      last_error_ = Str(st.GetMessage());
+      return st;
+    }
   }
   if (create.IsAsSelect()) {
     RETURN_IF_FAIL(input.InsertInto(table, ctx.txn_, true, &last_error_));

@@ -5484,13 +5484,14 @@ TEST(CascadesTest, JoinCeUnmeasuredEquiKeysUseBoundedSelectivity) {
 TEST(CascadesTest, JoinCePkFkUsesBaseDomainNdvAndCompositeDropsFakeFloor) {
   const Schema dim_sc("dim", {Column("id", ValueType::kInt64,
                                      Constraint(Constraint::kPrimaryKey))});
-  const Schema fact_sc(
-      "fact",
-      {Column("dim_id", ValueType::kInt64,
-              Constraint(Constraint::kForeign,
-                         Value(FormatForeignKeyReference("dim", {"id"}))))});
+  const Schema fact_sc("fact", {Column("dim_id", ValueType::kInt64)});
   auto dim_tbl = std::make_shared<Table>(dim_sc, 1);
   auto fact_tbl = std::make_shared<Table>(fact_sc, 2);
+  fact_tbl->SetForeignKeys({TableForeignKey{.name = {},
+                                            .child_columns = {"dim_id"},
+                                            .parent_table = "dim",
+                                            .parent_columns = {"id"},
+                                            .enforced = true}});
   auto dim_st = std::make_shared<TableStatistics>(dim_sc);
   dim_st->Assign(
       10,

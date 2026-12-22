@@ -1247,6 +1247,12 @@ bool Deserialize(std::string_view from, Table* dst) {
   if (!RunDecoder(from, [&](Decoder& ext) { ext >> decoded; })) {
     return false;
   }
+  const Schema& sc = decoded.GetSchema();
+  for (slot_t i = 0; i < sc.ColumnCount(); ++i) {
+    if (sc.GetColumn(i).GetConstraint().ctype == Constraint::kForeign) {
+      return false;
+    }
+  }
   *dst = std::move(decoded);
   return true;
 }
@@ -1601,6 +1607,9 @@ std::string ViewKey(std::string_view name) {
 std::string ExtStatKey(std::string_view name) {
   return PrefixedLowerKey(Database::kExtStatKeyPrefix, name);
 }
+std::string ForeignKeyCatalogKey(std::string_view table_name) {
+  return PrefixedLowerKey(Database::kForeignKeyPrefix, table_name);
+}
 std::string TempExtStatMapKey(uint64_t scope, std::string_view name) {
   return std::to_string(scope) + ":" + AsciiToLower(name);
 }
@@ -1677,6 +1686,118 @@ StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV1(
     return def;
   } catch (...) {
     return StatusFromCurrentException("DecodeExtendedStatDefV1 failed");
+  }
+}
+
+StatusOr<std::string> EncodeForeignKeysV1(
+    const std::vector<TableForeignKey>& fks) {
+  if (fks.empty() || fks.size() > kMaxForeignKeysPerTable) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid table foreign key count");
+  }
+  std::string out;
+  Encoder enc(out);
+  enc << kForeignKeyDefMagicV1 << static_cast<slot_t>(fks.size());
+  for (const TableForeignKey& fk : fks) {
+    if (fk.child_columns.empty() || fk.child_columns.size() > 16 ||
+        fk.parent_columns.size() != fk.child_columns.size() ||
+        fk.parent_table.empty()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid TLFKDEF1 foreign key entry");
+    }
+    enc << std::string_view(fk.name)
+        << static_cast<slot_t>(fk.child_columns.size());
+    for (const std::string& c : fk.child_columns) {
+      if (c.empty()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "empty child column in FOREIGN KEY");
+      }
+      enc << std::string_view(c);
+    }
+    enc << std::string_view(fk.parent_table);
+    for (const std::string& c : fk.parent_columns) {
+      if (c.empty()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "empty parent column in FOREIGN KEY");
+      }
+      enc << std::string_view(c);
+    }
+    const uint8_t enforced_b = fk.enforced ? uint8_t{1} : uint8_t{0};
+    const uint8_t reserved_zero = 0;
+    enc << enforced_b << reserved_zero << reserved_zero;
+  }
+  RETURN_IF_FAIL(enc.GetStatus());
+  return out;
+}
+
+StatusOr<std::vector<TableForeignKey>> DecodeForeignKeysV1(
+    std::string_view encoded) {
+  try {
+    detail::StringViewBuffer buf(encoded);
+    std::istream ss(&buf);
+    Decoder dec(ss);
+    uint64_t magic = 0;
+    slot_t count = 0;
+    dec >> magic >> count;
+    if (ss.fail() || dec.Failed() || magic != kForeignKeyDefMagicV1 ||
+        count == 0 || count > kMaxForeignKeysPerTable) {
+      return StatusError(StatusCode::kCorrupt,
+                         "corrupt TLFKDEF1 foreign key header");
+    }
+    std::vector<TableForeignKey> out;
+    out.reserve(count);
+    for (slot_t i = 0; i < count; ++i) {
+      TableForeignKey fk;
+      slot_t ncols = 0;
+      dec >> fk.name >> ncols;
+      if (ss.fail() || dec.Failed() || ncols == 0 || ncols > 16) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt TLFKDEF1 foreign key column count");
+      }
+      fk.child_columns.reserve(ncols);
+      for (slot_t j = 0; j < ncols; ++j) {
+        std::string c;
+        dec >> c;
+        if (ss.fail() || dec.Failed() || c.empty()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt TLFKDEF1 child column");
+        }
+        fk.child_columns.push_back(std::move(c));
+      }
+      dec >> fk.parent_table;
+      if (ss.fail() || dec.Failed() || fk.parent_table.empty()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt TLFKDEF1 parent table");
+      }
+      fk.parent_columns.reserve(ncols);
+      for (slot_t j = 0; j < ncols; ++j) {
+        std::string c;
+        dec >> c;
+        if (ss.fail() || dec.Failed() || c.empty()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt TLFKDEF1 parent column");
+        }
+        fk.parent_columns.push_back(std::move(c));
+      }
+      uint8_t enforced_b = 0;
+      uint8_t on_delete = 0;
+      uint8_t on_update = 0;
+      dec >> enforced_b >> on_delete >> on_update;
+      if (ss.fail() || dec.Failed() || enforced_b > 1 || on_delete != 0 ||
+          on_update != 0) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt TLFKDEF1 flags or reserved action byte");
+      }
+      fk.enforced = (enforced_b == 1);
+      out.push_back(std::move(fk));
+    }
+    if (ss.fail() || dec.Failed() || !dec.AtEnd()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "TLFKDEF1 trailing or truncated bytes");
+    }
+    return out;
+  } catch (...) {
+    return StatusFromCurrentException("DecodeForeignKeysV1 failed");
   }
 }
 
@@ -1793,72 +1914,87 @@ Status Database::CheckNoForeignKeyReferencesImpl(
     Transaction& scan_txn, std::string_view action, std::string_view canonical,
     std::optional<std::string_view> column_filter,
     std::optional<txn_id_t> skip_dropped_by_txn) {
-  BPlusTreeIterator iter = catalog_.Begin(scan_txn);
-  for (; iter.IsValid(); ++iter) {
+  auto check_enforced_list =
+      [&](std::string_view child_name,
+          const std::vector<TableForeignKey>& fks) -> Status {
     if (!column_filter.has_value() && action == "drop table" &&
-        IdentifierEquals(iter.Key(), canonical)) {
-      continue;
+        IdentifierEquals(child_name, canonical)) {
+      return Status::kSuccess;
     }
-    std::string payload;
-    if (skip_dropped_by_txn.has_value()) {
-      StatusOr<std::string> visible =
-          catalog_.ReadVisible(scan_txn, iter.Key());
-      if (!visible.HasValue()) {
-        if (visible.GetStatus() == Status::kNotExists) {
-          continue;
-        }
-        return visible.GetStatus();
-      }
-      payload = visible.MoveValue();
-    } else {
-      payload = iter.Value();
-    }
-    Table other;
-    if (!Deserialize(payload, &other)) {
-      return Status::kCorrupt;
-    }
-    const Schema& other_schema = other.GetSchema();
-    for (slot_t i = 0; i < other_schema.ColumnCount(); ++i) {
-      std::string parent_table;
-      std::vector<std::string> parent_columns;
-      if (!ParseForeignKeyReference(other_schema.GetColumn(i).GetConstraint(),
-                                    &parent_table, &parent_columns) ||
-          !IdentifierEquals(parent_table, canonical)) {
+    for (const TableForeignKey& fk : fks) {
+      if (!fk.enforced || !IdentifierEquals(fk.parent_table, canonical)) {
         continue;
       }
       if (skip_dropped_by_txn.has_value()) {
         std::shared_ptr<TableIncarnation> other_incarnation;
         {
           std::shared_lock incarnation_lock(table_incarnations_mu_);
-          if (auto inc_it = table_incarnations_.find(other_schema.Name());
-              inc_it != table_incarnations_.end()) {
-            other_incarnation = inc_it->second;
+          for (const auto& [nm, inc] : table_incarnations_) {
+            if (IdentifierEquals(nm, child_name)) {
+              other_incarnation = inc;
+              break;
+            }
           }
         }
         if (other_incarnation != nullptr && !other_incarnation->IsLive() &&
             other_incarnation->IsLiveOrDroppedBy(*skip_dropped_by_txn)) {
-          break;
+          return Status::kSuccess;
         }
       }
       if (!column_filter.has_value()) {
         return Err(StatusCode::kConflicts,
                    "cannot " + std::string(action) + " " +
                        std::string(canonical) + " because table " +
-                       std::string(other_schema.Name()) +
+                       std::string(child_name) +
                        " has a FOREIGN KEY referencing it");
       }
-      if (parent_columns.empty() ||
-          std::ranges::any_of(parent_columns, [&](const std::string& col) {
+      if (std::ranges::any_of(fk.parent_columns, [&](const std::string& col) {
             return IdentifierEquals(col, *column_filter);
           })) {
         return Err(StatusCode::kConflicts,
-                   "cannot " + std::string(action) + " " +
-                       std::string(*column_filter) +
+                   "cannot " + std::string(*column_filter) +
                        " because a FOREIGN KEY references it");
       }
     }
+    return Status::kSuccess;
+  };
+  BPlusTreeIterator fn_iter = functions_.Begin(scan_txn);
+  for (; fn_iter.IsValid(); ++fn_iter) {
+    const std::string& k = fn_iter.Key();
+    if (!k.starts_with(kForeignKeyPrefix)) {
+      continue;
+    }
+    std::string payload;
+    if (skip_dropped_by_txn.has_value()) {
+      StatusOr<std::string> vis = functions_.ReadVisible(scan_txn, k);
+      if (vis.GetStatus() == Status::kNotExists) {
+        continue;
+      }
+      if (!vis.HasValue()) {
+        return vis.GetStatus();
+      }
+      payload = vis.MoveValue();
+    } else {
+      payload = fn_iter.Value();
+    }
+    ASSIGN_OR_RETURN(std::vector<TableForeignKey>, fks,
+                     DecodeForeignKeysV1(payload));
+    RETURN_IF_FAIL(
+        check_enforced_list(k.substr(kForeignKeyPrefix.size()), fks));
   }
-  return iter.GetStatus();
+  RETURN_IF_FAIL(fn_iter.GetStatus());
+  std::vector<std::pair<std::string, std::vector<TableForeignKey>>> temp_copy;
+  {
+    std::scoped_lock tlock(temp_meta_mu_);
+    temp_copy.reserve(temp_foreign_keys_.size());
+    for (const auto& [nm, fks] : temp_foreign_keys_) {
+      temp_copy.emplace_back(nm, fks);
+    }
+  }
+  for (const auto& [nm, fks] : temp_copy) {
+    RETURN_IF_FAIL(check_enforced_list(nm, fks));
+  }
+  return Status::kSuccess;
 }
 
 Status Database::CheckNoForeignKeyReferences(
@@ -2079,62 +2215,11 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
   }
   RETURN_IF_FAIL(
       CheckRelationAbsent(ctx, schema.Name(), false, false, true, true));
-  std::vector<TableLease> parent_leases;
   for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
-    const Column& child = schema.GetColumn(i);
-    const Constraint& constraint = child.GetConstraint();
-    if (constraint.ctype != Constraint::kForeign) {
-      continue;
-    }
-    auto fk_err = [&](std::string msg,
-                      StatusCode code = StatusCode::kInvalidArgument) {
-      return Err(code, "FOREIGN KEY on column " + child.Name().name + " " +
-                           std::move(msg));
-    };
-    std::string parent_table;
-    std::vector<std::string> parent_columns;
-    if (!ParseForeignKeyReference(constraint, &parent_table, &parent_columns) ||
-        parent_columns.size() != 1) {
-      return fk_err(
-          "names an unknown or multi-column reference; only single-column "
-          "references of the form parent(col) are supported");
-    }
-    const Schema* parent_schema = &schema;
-    Table parent_table_obj;
-    if (!IdentifierEquals(parent_table, schema.Name())) {
-      StatusOr<Table> parent_result = GetTable(ctx, parent_table);
-      if (!parent_result.HasValue()) {
-        return parent_result.GetStatus() == Status::kNotExists
-                   ? fk_err("references missing table " + parent_table)
-                   : parent_result.GetStatus();
-      }
-      parent_table_obj = parent_result.MoveValue();
-      if (!IsTempTablePhysicalName(AsciiToLower(schema.Name())) &&
-          IsTempTablePhysicalName(
-              AsciiToLower(parent_table_obj.GetSchema().Name()))) {
-        return fk_err("of persistent table cannot reference temporary table " +
-                      parent_table);
-      }
-      StatusOr<TableLease> lease = parent_table_obj.AcquireLease(ctx.txn_.ID());
-      if (!lease.HasValue()) {
-        return Err(
-            StatusCode::kConflicts,
-            "FOREIGN KEY references a table being dropped: " + parent_table);
-      }
-      parent_leases.push_back(std::move(lease).MoveValue());
-      ctx.txn_.AddLiveIncarnationCheck(parent_table_obj.incarnation_state_);
-      parent_schema = &parent_table_obj.GetSchema();
-    }
-    const int parent_offset =
-        parent_schema->Offset(ColumnName("", parent_columns[0]));
-    if (parent_offset < 0) {
-      return fk_err("references missing column " + parent_table + "." +
-                    parent_columns[0]);
-    }
-    if (parent_schema->GetColumn(static_cast<size_t>(parent_offset)).Type() !=
-        child.Type()) {
-      return fk_err("has a type mismatch with " + parent_table + "." +
-                    parent_columns[0]);
+    if (schema.GetColumn(i).GetConstraint().ctype == Constraint::kForeign) {
+      return Err(StatusCode::kInvalidArgument,
+                 "column-level Constraint::kForeign is retired; use "
+                 "SetTableForeignKeys (TLFKDEF1)");
     }
   }
   ASSIGN_OR_RETURN(
@@ -2209,6 +2294,7 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
   ctx.txn_.NoteTableCreated(new_table.FirstPageId(),
                             new_table.incarnation_state_, /*unshared=*/true);
   BindPendingIncarnation(ctx.txn_, schema.Name(), new_table.incarnation_state_);
+  new_table.SetForeignKeys({});
   MarkCatalogMutated(ctx);
   return new_table;
 }
@@ -2356,6 +2442,11 @@ Status Database::DropTable(TransactionContext& ctx,
       return fail_drop(st);
     }
     if (const Status st = DeleteExtendedStatisticsForTableLocked(
+            ctx, canonical, &any_destructive_mutation);
+        !st.ok()) {
+      return fail_drop(st);
+    }
+    if (const Status st = DeleteForeignKeysForDroppedTableLocked(
             ctx, canonical, &any_destructive_mutation);
         !st.ok()) {
       return fail_drop(st);
@@ -2707,6 +2798,11 @@ Status Database::RenameTable(TransactionContext& ctx,
     ctx.txn_.MarkFailed();
     return unwind_rename(st);
   }
+  if (const Status st = RenameForeignKeysTableLocked(ctx, canonical, target);
+      !st.ok()) {
+    ctx.txn_.MarkFailed();
+    return unwind_rename(st);
+  }
   std::shared_ptr<TableIncarnation> renamed_incarnation;
   {
     std::shared_lock incarnation_lock(table_incarnations_mu_);
@@ -2820,6 +2916,12 @@ Status Database::RenameColumn(TransactionContext& ctx,
   if (!IdentifierEquals(old_column, new_column)) {
     if (const Status st = RenameExtendedStatisticsColumnLocked(
             ctx, canonical, old_column, new_column);
+        !st.ok()) {
+      ctx.txn_.MarkFailed();
+      return st;
+    }
+    if (const Status st = RenameForeignKeysColumnLocked(ctx, canonical,
+                                                        old_column, new_column);
         !st.ok()) {
       ctx.txn_.MarkFailed();
       return st;
@@ -3329,6 +3431,7 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
     return Status::kCorrupt;
   }
   RETURN_IF_FAIL(BindTableIncarnation(table));
+  RETURN_IF_FAIL(LoadTableForeignKeys(ctx.txn_, &table));
   if (cache_eligible &&
       (table.IncarnationState() == nullptr ||
        table.IncarnationState()->IsLive()) &&
@@ -4274,6 +4377,438 @@ Status Database::RenameExtendedStatisticsColumnLocked(
   for (const auto& [k, def] : to_update) {
     ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV1(def));
     RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
+  }
+  return Status::kSuccess;
+}
+
+Status Database::LoadTableForeignKeys(Transaction& txn, Table* table) const {
+  if (table == nullptr) {
+    return Status::kSuccess;
+  }
+  const std::string canonical(table->GetSchema().Name());
+  if (IsTempTablePhysicalName(canonical)) {
+    const std::string lkey = AsciiToLower(canonical);
+    std::vector<TableForeignKey> loaded;
+    {
+      std::scoped_lock tlock(temp_meta_mu_);
+      if (auto it = temp_foreign_keys_.find(lkey);
+          it != temp_foreign_keys_.end()) {
+        loaded = it->second;
+      }
+    }
+    table->SetForeignKeys(std::move(loaded));
+    return Status::kSuccess;
+  }
+  const auto vis = const_cast<BPlusTree&>(functions_)
+                       .ReadVisible(txn, ForeignKeyCatalogKey(canonical));
+  if (vis.GetStatus() == Status::kNotExists) {
+    table->SetForeignKeys({});
+    return Status::kSuccess;
+  }
+  if (!vis.HasValue()) {
+    return vis.GetStatus();
+  }
+  ASSIGN_OR_RETURN(std::vector<TableForeignKey>, fks,
+                   DecodeForeignKeysV1(vis.Value()));
+  table->SetForeignKeys(std::move(fks));
+  return Status::kSuccess;
+}
+
+Status Database::SetTableForeignKeys(TransactionContext& ctx,
+                                     std::string_view table_name,
+                                     std::vector<TableForeignKey> fks) {
+  std::scoped_lock lock(catalog_mu_);
+  ASSIGN_OR_RETURN(Table, tbl, GetTableWithNotFoundMsg(*this, ctx, table_name));
+  const Schema& schema = tbl.GetSchema();
+  const std::string canonical(schema.Name());
+  if (fks.size() > kMaxForeignKeysPerTable) {
+    return Err(StatusCode::kInvalidArgument,
+               "too many FOREIGN KEY constraints on table " + canonical);
+  }
+  const bool child_is_temp = IsTempTablePhysicalName(canonical);
+  std::vector<TableLease> parent_leases;
+  std::vector<TableForeignKey> normalized;
+  normalized.reserve(fks.size());
+  for (const TableForeignKey& raw : fks) {
+    if (raw.child_columns.empty() || raw.child_columns.size() > 16 ||
+        raw.parent_columns.size() != raw.child_columns.size() ||
+        raw.parent_table.empty()) {
+      return Err(StatusCode::kInvalidArgument,
+                 "invalid FOREIGN KEY definition on " + canonical);
+    }
+    TableForeignKey fk;
+    fk.name = raw.name;
+    fk.enforced = raw.enforced;
+    std::vector<ValueType> child_types;
+    std::vector<bool> child_unsigned;
+    std::vector<decltype(std::declval<const Column&>().GetCollation())>
+        child_collations;
+    for (const std::string& cn : raw.child_columns) {
+      const int off = schema.Offset(ColumnName("", cn));
+      if (off < 0) {
+        return Err(StatusCode::kInvalidArgument,
+                   "FOREIGN KEY on unknown column " + cn);
+      }
+      const Column& col = schema.GetColumn(static_cast<size_t>(off));
+      if (std::ranges::any_of(fk.child_columns, [&](const std::string& p) {
+            return IdentifierEquals(p, col.Name().name);
+          })) {
+        return Err(StatusCode::kInvalidArgument,
+                   "duplicate child column " + cn + " in FOREIGN KEY");
+      }
+      fk.child_columns.push_back(col.Name().name);
+      child_types.push_back(col.Type());
+      child_unsigned.push_back(col.IsUnsigned());
+      child_collations.push_back(col.GetCollation());
+    }
+    const Schema* parent_schema = &schema;
+    Table parent_obj;
+    if (IdentifierEquals(raw.parent_table, canonical)) {
+      fk.parent_table = AsciiToLower(canonical);
+    } else {
+      auto p_or = GetTable(ctx, raw.parent_table);
+      if (!p_or.HasValue()) {
+        return p_or.GetStatus() == Status::kNotExists
+                   ? Err(StatusCode::kInvalidArgument,
+                         "FOREIGN KEY references missing table " +
+                             raw.parent_table)
+                   : p_or.GetStatus();
+      }
+      parent_obj = p_or.MoveValue();
+      const std::string pcanon(parent_obj.GetSchema().Name());
+      if (!child_is_temp && IsTempTablePhysicalName(pcanon)) {
+        return Err(StatusCode::kInvalidArgument,
+                   "FOREIGN KEY of persistent table cannot reference "
+                   "temporary table " +
+                       raw.parent_table);
+      }
+      if (fk.enforced) {
+        auto lease = parent_obj.AcquireLease(ctx.txn_.ID());
+        if (!lease.HasValue()) {
+          return Err(StatusCode::kConflicts,
+                     "FOREIGN KEY references a table being dropped: " +
+                         raw.parent_table);
+        }
+        parent_leases.push_back(std::move(lease).MoveValue());
+        ctx.txn_.AddLiveIncarnationCheck(parent_obj.incarnation_state_);
+      }
+      fk.parent_table = AsciiToLower(pcanon);
+      parent_schema = &parent_obj.GetSchema();
+    }
+    for (size_t i = 0; i < raw.parent_columns.size(); ++i) {
+      const int poff =
+          parent_schema->Offset(ColumnName("", raw.parent_columns[i]));
+      if (poff < 0) {
+        return Err(StatusCode::kInvalidArgument,
+                   "FOREIGN KEY references missing column " + raw.parent_table +
+                       "." + raw.parent_columns[i]);
+      }
+      const Column& pcol = parent_schema->GetColumn(static_cast<size_t>(poff));
+      if (std::ranges::any_of(fk.parent_columns, [&](const std::string& p) {
+            return IdentifierEquals(p, pcol.Name().name);
+          })) {
+        return Err(StatusCode::kInvalidArgument, "duplicate parent column " +
+                                                     raw.parent_columns[i] +
+                                                     " in FOREIGN KEY");
+      }
+      if (pcol.Type() != child_types[i]) {
+        return Err(StatusCode::kInvalidArgument,
+                   "FOREIGN KEY has a type mismatch with " + raw.parent_table +
+                       "." + raw.parent_columns[i]);
+      }
+      if (pcol.IsUnsigned() != child_unsigned[i]) {
+        return Err(StatusCode::kInvalidArgument,
+                   "FOREIGN KEY has a signedness mismatch with " +
+                       raw.parent_table + "." + raw.parent_columns[i]);
+      }
+      if (pcol.GetCollation() != child_collations[i]) {
+        return Err(StatusCode::kInvalidArgument,
+                   "FOREIGN KEY has a collation mismatch with " +
+                       raw.parent_table + "." + raw.parent_columns[i]);
+      }
+      fk.parent_columns.push_back(pcol.Name().name);
+    }
+    normalized.push_back(std::move(fk));
+  }
+  if (child_is_temp) {
+    const std::string lkey = AsciiToLower(canonical);
+    std::optional<std::vector<TableForeignKey>> prev;
+    {
+      std::scoped_lock tlock(temp_meta_mu_);
+      if (auto it = temp_foreign_keys_.find(lkey);
+          it != temp_foreign_keys_.end()) {
+        prev = std::move(it->second);
+      }
+      if (normalized.empty()) {
+        temp_foreign_keys_.erase(lkey);
+      } else {
+        temp_foreign_keys_.insert_or_assign(lkey, normalized);
+      }
+    }
+    ctx.txn_.AddFinishHook(MakeFinishHook(
+        [this, lkey, prev = std::move(prev)](TransactionStatus status) {
+          if (status != TransactionStatus::kCommitted) {
+            std::scoped_lock tl(temp_meta_mu_);
+            if (prev.has_value()) {
+              temp_foreign_keys_.insert_or_assign(lkey, *prev);
+            } else {
+              temp_foreign_keys_.erase(lkey);
+            }
+          }
+        }));
+  } else {
+    const std::string key = ForeignKeyCatalogKey(canonical);
+    if (normalized.empty()) {
+      RETURN_IF_FAIL(DeleteTreeKeyIfPresent(functions_, ctx.txn_, key));
+    } else {
+      ASSIGN_OR_RETURN(std::string, enc, EncodeForeignKeysV1(normalized));
+      RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, key, enc));
+    }
+  }
+  ctx.EraseCachedRelation(canonical);
+  MarkCatalogMutated(ctx);
+  return Status::kSuccess;
+}
+
+Status Database::DeleteForeignKeysForDroppedTableLocked(
+    TransactionContext& ctx, std::string_view canonical, bool* any_mutated) {
+  const std::string lcanon = AsciiToLower(canonical);
+  if (!IsTempTablePhysicalName(canonical)) {
+    const Status st =
+        functions_.Delete(ctx.txn_, ForeignKeyCatalogKey(canonical));
+    if (st == Status::kSuccess) {
+      if (any_mutated != nullptr) *any_mutated = true;
+    } else if (st != Status::kNotExists) {
+      return st;
+    }
+  }
+  // Remove NOT ENFORCED FK edges on other tables pointing at the dropped
+  // parent.
+  std::vector<std::pair<std::string, std::vector<TableForeignKey>>> persist_upd;
+  BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+  for (; iter.IsValid(); ++iter) {
+    const std::string& k = iter.Key();
+    if (!k.starts_with(kForeignKeyPrefix)) continue;
+    ASSIGN_OR_RETURN(std::vector<TableForeignKey>, fks,
+                     DecodeForeignKeysV1(iter.Value()));
+    const size_t before = fks.size();
+    std::erase_if(fks, [&](const TableForeignKey& fk) {
+      return !fk.enforced && IdentifierEquals(fk.parent_table, canonical);
+    });
+    if (fks.size() != before) {
+      persist_upd.emplace_back(k, std::move(fks));
+    }
+  }
+  RETURN_IF_FAIL(iter.GetStatus());
+  for (const auto& [k, fks] : persist_upd) {
+    if (fks.empty()) {
+      RETURN_IF_FAIL(DeleteTreeKeyIfPresent(functions_, ctx.txn_, k));
+    } else {
+      ASSIGN_OR_RETURN(std::string, enc, EncodeForeignKeysV1(fks));
+      RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
+    }
+    ctx.EraseCachedRelation(k.substr(kForeignKeyPrefix.size()));
+    if (any_mutated != nullptr) *any_mutated = true;
+  }
+  std::vector<std::pair<std::string, std::vector<TableForeignKey>>> temp_prev;
+  {
+    std::scoped_lock tlock(temp_meta_mu_);
+    for (auto it = temp_foreign_keys_.begin();
+         it != temp_foreign_keys_.end();) {
+      if (it->first == lcanon) {
+        temp_prev.emplace_back(it->first, std::move(it->second));
+        it = temp_foreign_keys_.erase(it);
+        continue;
+      }
+      auto copy = it->second;
+      const size_t before = it->second.size();
+      std::erase_if(it->second, [&](const TableForeignKey& fk) {
+        return !fk.enforced && IdentifierEquals(fk.parent_table, canonical);
+      });
+      if (it->second.size() != before) {
+        temp_prev.emplace_back(it->first, std::move(copy));
+        if (it->second.empty()) {
+          it = temp_foreign_keys_.erase(it);
+          continue;
+        }
+      }
+      ++it;
+    }
+  }
+  if (!temp_prev.empty()) {
+    ctx.txn_.AddFinishHook(MakeFinishHook(
+        [this, temp_prev = std::move(temp_prev)](TransactionStatus status) {
+          if (status != TransactionStatus::kCommitted) {
+            std::scoped_lock tl(temp_meta_mu_);
+            for (const auto& [k, v] : temp_prev) {
+              temp_foreign_keys_.insert_or_assign(k, v);
+            }
+          }
+        }));
+  }
+  return Status::kSuccess;
+}
+
+Status Database::RenameForeignKeysTableLocked(TransactionContext& ctx,
+                                              std::string_view old_canonical,
+                                              std::string_view new_canonical) {
+  const std::string lold = AsciiToLower(old_canonical);
+  const std::string lnew = AsciiToLower(new_canonical);
+  auto rewrite_parents = [&](std::vector<TableForeignKey>& fks,
+                             bool include_self) -> bool {
+    bool changed = false;
+    for (TableForeignKey& fk : fks) {
+      if ((include_self || !fk.enforced) &&
+          IdentifierEquals(fk.parent_table, old_canonical)) {
+        fk.parent_table = lnew;
+        changed = true;
+      }
+    }
+    return changed;
+  };
+  const bool is_temp = IsTempTablePhysicalName(old_canonical);
+  if (!is_temp) {
+    const std::string old_k = ForeignKeyCatalogKey(old_canonical);
+    const std::string new_k = ForeignKeyCatalogKey(new_canonical);
+    auto cur = functions_.ReadVisible(ctx.txn_, old_k);
+    if (cur.HasValue()) {
+      ASSIGN_OR_RETURN(std::vector<TableForeignKey>, fks,
+                       DecodeForeignKeysV1(cur.Value()));
+      rewrite_parents(fks, /*include_self=*/true);
+      ASSIGN_OR_RETURN(std::string, enc, EncodeForeignKeysV1(fks));
+      RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, new_k, enc));
+      if (old_k != new_k) {
+        RETURN_IF_FAIL(DeleteTreeKeyIfPresent(functions_, ctx.txn_, old_k));
+      }
+    } else if (cur.GetStatus() != Status::kNotExists) {
+      return cur.GetStatus();
+    }
+    std::vector<std::pair<std::string, std::vector<TableForeignKey>>> upd;
+    BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+    for (; iter.IsValid(); ++iter) {
+      const std::string& k = iter.Key();
+      if (!k.starts_with(kForeignKeyPrefix) || k == new_k) continue;
+      ASSIGN_OR_RETURN(std::vector<TableForeignKey>, fks,
+                       DecodeForeignKeysV1(iter.Value()));
+      if (rewrite_parents(fks, /*include_self=*/false)) {
+        upd.emplace_back(k, std::move(fks));
+      }
+    }
+    RETURN_IF_FAIL(iter.GetStatus());
+    for (const auto& [k, fks] : upd) {
+      ASSIGN_OR_RETURN(std::string, enc, EncodeForeignKeysV1(fks));
+      RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
+      ctx.EraseCachedRelation(k.substr(kForeignKeyPrefix.size()));
+    }
+  }
+  std::optional<std::vector<TableForeignKey>> moved_prev;
+  std::vector<std::pair<std::string, std::vector<TableForeignKey>>> other_prev;
+  {
+    std::scoped_lock tlock(temp_meta_mu_);
+    if (is_temp) {
+      if (auto it = temp_foreign_keys_.find(lold);
+          it != temp_foreign_keys_.end()) {
+        moved_prev = it->second;
+        auto moved = std::move(it->second);
+        temp_foreign_keys_.erase(it);
+        rewrite_parents(moved, /*include_self=*/true);
+        temp_foreign_keys_.insert_or_assign(lnew, std::move(moved));
+      }
+    }
+    for (auto& [k, fks] : temp_foreign_keys_) {
+      if (is_temp && k == lnew) continue;
+      auto copy = fks;
+      if (rewrite_parents(fks, /*include_self=*/false)) {
+        other_prev.emplace_back(k, std::move(copy));
+      }
+    }
+  }
+  if (moved_prev.has_value() || !other_prev.empty()) {
+    ctx.txn_.AddFinishHook(MakeFinishHook(
+        [this, lold, lnew, moved_prev = std::move(moved_prev),
+         other_prev = std::move(other_prev)](TransactionStatus status) {
+          if (status != TransactionStatus::kCommitted) {
+            std::scoped_lock tl(temp_meta_mu_);
+            if (moved_prev.has_value()) {
+              temp_foreign_keys_.erase(lnew);
+              temp_foreign_keys_.insert_or_assign(lold, *moved_prev);
+            }
+            for (const auto& [k, v] : other_prev) {
+              temp_foreign_keys_.insert_or_assign(k, v);
+            }
+          }
+        }));
+  }
+  return Status::kSuccess;
+}
+
+Status Database::RenameForeignKeysColumnLocked(TransactionContext& ctx,
+                                               std::string_view canonical,
+                                               std::string_view old_column,
+                                               std::string_view new_column) {
+  auto rewrite = [&](std::vector<TableForeignKey>& fks,
+                     bool is_child_table) -> bool {
+    bool changed = false;
+    for (TableForeignKey& fk : fks) {
+      if (is_child_table) {
+        for (std::string& cn : fk.child_columns) {
+          if (IdentifierEquals(cn, old_column)) {
+            cn = std::string(new_column);
+            changed = true;
+          }
+        }
+      }
+      if ((is_child_table || !fk.enforced) &&
+          IdentifierEquals(fk.parent_table, canonical)) {
+        for (std::string& pn : fk.parent_columns) {
+          if (IdentifierEquals(pn, old_column)) {
+            pn = std::string(new_column);
+            changed = true;
+          }
+        }
+      }
+    }
+    return changed;
+  };
+  const std::string lcanon = AsciiToLower(canonical);
+  std::vector<std::pair<std::string, std::vector<TableForeignKey>>> upd;
+  BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+  for (; iter.IsValid(); ++iter) {
+    const std::string& k = iter.Key();
+    if (!k.starts_with(kForeignKeyPrefix)) continue;
+    const bool is_child = k.substr(kForeignKeyPrefix.size()) == lcanon;
+    ASSIGN_OR_RETURN(std::vector<TableForeignKey>, fks,
+                     DecodeForeignKeysV1(iter.Value()));
+    if (rewrite(fks, is_child)) {
+      upd.emplace_back(k, std::move(fks));
+    }
+  }
+  RETURN_IF_FAIL(iter.GetStatus());
+  for (const auto& [k, fks] : upd) {
+    ASSIGN_OR_RETURN(std::string, enc, EncodeForeignKeysV1(fks));
+    RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
+    ctx.EraseCachedRelation(k.substr(kForeignKeyPrefix.size()));
+  }
+  std::vector<std::pair<std::string, std::vector<TableForeignKey>>> temp_prev;
+  {
+    std::scoped_lock tlock(temp_meta_mu_);
+    for (auto& [k, fks] : temp_foreign_keys_) {
+      auto copy = fks;
+      if (rewrite(fks, k == lcanon)) {
+        temp_prev.emplace_back(k, std::move(copy));
+      }
+    }
+  }
+  if (!temp_prev.empty()) {
+    ctx.txn_.AddFinishHook(MakeFinishHook(
+        [this, temp_prev = std::move(temp_prev)](TransactionStatus status) {
+          if (status != TransactionStatus::kCommitted) {
+            std::scoped_lock tl(temp_meta_mu_);
+            for (const auto& [k, v] : temp_prev) {
+              temp_foreign_keys_.insert_or_assign(k, v);
+            }
+          }
+        }));
   }
   return Status::kSuccess;
 }

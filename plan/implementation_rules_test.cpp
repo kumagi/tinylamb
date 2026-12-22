@@ -2934,10 +2934,13 @@ TEST_F(ImplementationRulesTest, BandJoinAndNullAwareAntiAndUnmeasuredCe) {
 TEST_F(ImplementationRulesTest, FkJoinSharedRangeInAndHotMcvNotCrushed) {
   const Schema dsc("dim", {Column("id", ValueType::kInt64,
                                   Constraint(Constraint::kPrimaryKey))});
-  const Schema fsc("fact", {Column("dim_id", ValueType::kInt64,
-                                   Constraint(Constraint::kForeign,
-                                              Value(std::string("dim(id)"))))});
+  const Schema fsc("fact", {Column("dim_id", ValueType::kInt64)});
   Table dt(dsc, 1), ft(fsc, 2);
+  ft.SetForeignKeys({TableForeignKey{.name = {},
+                                     .child_columns = {"dim_id"},
+                                     .parent_table = "dim",
+                                     .parent_columns = {"id"},
+                                     .enforced = true}});
   TableStatistics dst(dsc), fst(fsc);
   dst.Assign(1000,
              {ColumnStats::FromRawParts(

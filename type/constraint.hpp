@@ -44,9 +44,8 @@ struct Constraint {
   Value value{};
 };
 
-// Canonical kForeign value format: "table(col1,col2)" (or bare "table").
-std::string FormatForeignKeyReference(std::string_view table,
-                                      const std::vector<std::string>& columns);
+// Legacy kForeign value parser; retained solely for
+// plan/normalize/rbo_passes.cpp until Memo carries EnforcedForeignKeys().
 bool ParseForeignKeyReference(const Constraint& constraint, std::string* table,
                               std::vector<std::string>* columns);
 

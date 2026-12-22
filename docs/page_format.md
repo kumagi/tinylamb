@@ -397,3 +397,17 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   `statistics_` so `ANALYZE` preserves definitions; guarded by
   `IsReservedFunctionsCatalogKey`. Session `TEMP` table definitions stay
   strictly in memory and are never persisted.
+- **Table-level foreign keys (`functions_` key
+  `__tinylamb_fk__:<lower_child_table>`, `TLFKDEF1`, `0x544C464B44454631`)**:
+  `magic` (`u64`), `count` (`u16`, `1..64`), per entry: `name` (`string`),
+  `col_count` (`u16`, `1..16`), `child_columns` (`string[col_count]`),
+  `parent_table` (`string`, canonical lowercase), `parent_columns`
+  (`string[col_count]`), `enforced` (`u8`: `0`=`NOT ENFORCED`, `1`=`ENFORCED`),
+  `on_delete` (`u8`, reserved `0`; non-zero rejected with `kCorrupt`),
+  `on_update` (`u8`, reserved `0`; non-zero rejected with `kCorrupt`). Guarded
+  by `IsReservedFunctionsCatalogKey`; `TEMP` table FKs stay strictly in memory.
+  `Table` exposes only `EnforcedForeignKeys()` (`Proven`-safe) and
+  `AllForeignKeysForEstimation()` (`Estimate`-only, including `NOT ENFORCED`).
+  Legacy column-level `Constraint::kForeign` is retired (ADR-0011):
+  `CreateTable` rejects it with `kInvalidArgument`, and catalog `Table`
+  deserialization fails closed with `kCorrupt` if any column carries it.

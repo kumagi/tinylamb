@@ -19,21 +19,6 @@ constexpr bool HasValue(Constraint::ConstraintType t) noexcept {
          t == Constraint::kCheck;
 }
 
-constexpr bool IsBlank(char ch) noexcept { return ch == ' ' || ch == '\t'; }
-
-void AppendFkIdent(std::string* out, std::string_view ident) {
-  if (ident.empty() || (!IsBlank(ident.front()) && !IsBlank(ident.back()) &&
-                        ident.find_first_of("(),\"") == kNpos)) {
-    out->append(ident);
-    return;
-  }
-  out->push_back('"');
-  for (const char ch : ident) {
-    out->append(ch == '"' ? 2U : 1U, ch);
-  }
-  out->push_back('"');
-}
-
 bool ParseFkIdent(std::string_view ref, size_t* pos, std::string_view delims,
                   bool trim_ws, std::string* out) {
   auto skip_ws = [&]() {
@@ -96,20 +81,6 @@ std::ostream& operator<<(std::ostream& o, const Constraint& c) {
     }
   }
   return o;
-}
-
-std::string FormatForeignKeyReference(std::string_view table,
-                                      const std::vector<std::string>& columns) {
-  std::string out;
-  AppendFkIdent(&out, table);
-  for (size_t i = 0; i < columns.size(); ++i) {
-    out.push_back(i == 0 ? '(' : ',');
-    AppendFkIdent(&out, columns[i]);
-  }
-  if (!columns.empty()) {
-    out.push_back(')');
-  }
-  return out;
 }
 
 bool ParseForeignKeyReference(const Constraint& constraint, std::string* table,

@@ -1239,13 +1239,19 @@ TEST_F(OptimizerTest, SnapshotProofMarksPlanUncacheableWhileSchemaFkDoesNot) {
             Schema("FkDim", {Column("id", ValueType::kInt64,
                                     Constraint(Constraint::kPrimaryKey)),
                              Column("label", ValueType::kInt64)})));
-    Constraint fk(Constraint::kForeign, Value(std::string("FkDim(id)")));
     ASSIGN_OR_ASSERT_FAIL(
         Table, fact,
         rs_->CreateTable(
             writer, Schema("FkFact", {Column("id", ValueType::kInt64),
-                                      Column("dim_id", ValueType::kInt64, fk),
+                                      Column("dim_id", ValueType::kInt64),
                                       Column("payload", ValueType::kInt64)})));
+    ASSERT_SUCCESS(
+        rs_->SetTableForeignKeys(writer, "FkFact",
+                                 {TableForeignKey{.name = {},
+                                                  .child_columns = {"dim_id"},
+                                                  .parent_table = "FkDim",
+                                                  .parent_columns = {"id"},
+                                                  .enforced = true}}));
     ASSERT_SUCCESS(
         dim.Insert(writer.txn_, Row({Value(1), Value(10)})).GetStatus());
     ASSERT_SUCCESS(
@@ -2430,14 +2436,20 @@ TEST_F(OptimizerTest, SnapshotProofScansRespectExplainFlagAndFkFastPath) {
             writer,
             Schema("Opt17FactNoFk", {Column("id", ValueType::kInt64),
                                      Column("dim_id", ValueType::kInt64)})));
-    Constraint fk(Constraint::kForeign, Value(std::string("Opt17Dim(id)")));
-    Column fk_col("dim_id", ValueType::kInt64, fk);
+    Column fk_col("dim_id", ValueType::kInt64);
     fk_col.SetNotNull(true);
     ASSIGN_OR_ASSERT_FAIL(
         Table, fact_fk,
         rs_->CreateTable(
             writer,
             Schema("Opt17FactFk", {Column("id", ValueType::kInt64), fk_col})));
+    ASSERT_SUCCESS(
+        rs_->SetTableForeignKeys(writer, "Opt17FactFk",
+                                 {TableForeignKey{.name = {},
+                                                  .child_columns = {"dim_id"},
+                                                  .parent_table = "Opt17Dim",
+                                                  .parent_columns = {"id"},
+                                                  .enforced = true}}));
     for (int64_t i = 0; i < 20; ++i) {
       ASSERT_SUCCESS(
           dim.Insert(writer.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
@@ -2612,11 +2624,17 @@ TEST_F(OptimizerTest, ForeignKeyJoinEliminationChecksCatalogTableNotAlias) {
             Schema("R7Other", {Column("id", ValueType::kInt64,
                                       Constraint(Constraint::kPrimaryKey))})));
     (void)other_tbl;
-    Column fk_col("id", ValueType::kInt64,
-                  Constraint(Constraint::kForeign, Value("R7Dim(id)")));
+    Column fk_col("id", ValueType::kInt64);
     fk_col.SetNotNull(true);
     ASSIGN_OR_ASSERT_FAIL(Table, fact_tbl,
                           rs_->CreateTable(writer, Schema("R7Fact", {fk_col})));
+    ASSERT_SUCCESS(
+        rs_->SetTableForeignKeys(writer, "R7Fact",
+                                 {TableForeignKey{.name = {},
+                                                  .child_columns = {"id"},
+                                                  .parent_table = "R7Dim",
+                                                  .parent_columns = {"id"},
+                                                  .enforced = true}}));
     ASSERT_TRUE(
         dim_tbl.Insert(writer.txn_, Row({Value(int64_t{1})})).HasValue());
     ASSERT_TRUE(

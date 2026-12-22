@@ -49,14 +49,18 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
     uint64_t check_steps = 0;
     if (!ref_checks_.empty() && !pending.Empty()) {
       for (const ReferencedByCheck& check : ref_checks_) {
+        const auto poffs =
+            EffectiveFkOffsets(check.parent_offset, check.parent_offsets);
+        const auto coffs =
+            EffectiveFkOffsets(check.child_offset, check.child_offsets);
         auto emit_keys =
             [&](const std::function<Status(const Value&)>& emit,
                 const std::unordered_map<std::string, int64_t>* vac) -> Status {
           return pending.ForEach([&](const RowPosition& pos) -> Status {
             RETURN_IF_FAIL(CheckTimeoutStep(*txn_, &check_steps));
             ASSIGN_OR_RETURN(Row, old_row, target_->Read(*txn_, pos));
-            if (check.parent_offset < old_row.values_.size()) {
-              const Value& pk = old_row[check.parent_offset];
+            if (FkOffsetsInRange(poffs, old_row.Count())) {
+              const Value pk = ForeignKeyTupleValue(old_row, poffs);
               if (!pk.IsNull() &&
                   (vac == nullptr || vac->contains(ForeignKeyString(pk)))) {
                 return emit(pk);
@@ -79,7 +83,7 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
         };
         auto probe = [&](const std::unordered_map<std::string, int64_t>* vac) {
           return FindReferencedParentKey(
-              *check.child, *txn_, check.child_offset,
+              *check.child, *txn_, coffs,
               [&](const std::function<Status(const Value&)>& emit) {
                 return emit_keys(emit, vac);
               },
@@ -98,13 +102,13 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
           continue;
         }
         const Schema& ts = target_->GetSchema();
-        if (check.parent_offset >= ts.ColumnCount()) {
+        if (!FkOffsetsInRange(poffs, ts.ColumnCount())) {
           return StatusError(StatusCode::kCorrupt,
                              "foreign key parent_offset out of range for "
                              "table " +
                                  target_name);
         }
-        if (ts.GetColumn(check.parent_offset).GetConstraint().IsUnique()) {
+        if (ParentKeyIsUnique(*target_, poffs)) {
           return fk_err();
         }
         std::unordered_map<std::string, int64_t> vacated;
@@ -112,22 +116,23 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
         RETURN_IF_FAIL(pending.ForEach([&](const RowPosition& pos) -> Status {
           RETURN_IF_FAIL(CheckTimeoutStep(*txn_, &check_steps));
           ASSIGN_OR_RETURN(Row, old_row, target_->Read(*txn_, pos));
-          if (check.parent_offset < old_row.values_.size() &&
-              !old_row[check.parent_offset].IsNull()) {
-            auto [it, ins] = vacated.try_emplace(
-                ForeignKeyString(old_row[check.parent_offset]), 0);
-            if (ins && !vac_charge.TryAdd(it->first.size() + 48)) {
-              vacated.erase(it);
-              return StatusError(StatusCode::kMemoryLimitExceeded,
-                                 "query memory limit exceeded in DELETE FK "
-                                 "check");
+          if (FkOffsetsInRange(poffs, old_row.Count())) {
+            const Value ok = ForeignKeyTupleValue(old_row, poffs);
+            if (!ok.IsNull()) {
+              auto [it, ins] = vacated.try_emplace(ForeignKeyString(ok), 0);
+              if (ins && !vac_charge.TryAdd(it->first.size() + 48)) {
+                vacated.erase(it);
+                return StatusError(StatusCode::kMemoryLimitExceeded,
+                                   "query memory limit exceeded in DELETE FK "
+                                   "check");
+              }
+              ++it->second;
             }
-            ++it->second;
           }
           return Status::kSuccess;
         }));
-        RETURN_IF_FAIL(CancelVacatedKeysByTableScan(
-            *target_, *txn_, check.parent_offset, &vacated));
+        RETURN_IF_FAIL(
+            CancelVacatedKeysByTableScan(*target_, *txn_, poffs, &vacated));
         if (vacated.empty()) {
           continue;
         }

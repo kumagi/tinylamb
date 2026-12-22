@@ -224,24 +224,26 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
             return Status::kSuccess;
           }
           const ForeignKeyCheck& chk = fk_checks_[c];
+          const auto poffs =
+              EffectiveFkOffsets(chk.parent_offset, chk.parent_offsets);
           const bool self_ref = is_self_ref(chk.parent);
           ASSIGN_OR_RETURN(
               ForeignKeyCounts, counts,
               self_ref
-                  ? BuildForeignKeyCounts(*chk.parent, *txn_, chk.parent_offset)
-                  : BuildForeignKeyLookup(*chk.parent, *txn_, chk.parent_offset,
-                                          true));
+                  ? BuildForeignKeyCounts(*chk.parent, *txn_, poffs)
+                  : BuildForeignKeyLookup(*chk.parent, *txn_, poffs, true));
           fk_counts[c] = std::move(counts);
           if (self_ref) {
             RETURN_IF_FAIL(for_each_old([&](const Row& upd, const RowPosition&,
                                             const Row* old) -> Status {
-              if (chk.parent_offset >= old->Count() ||
-                  chk.parent_offset >= upd.Count()) {
+              if (!FkOffsetsInRange(poffs, old->Count()) ||
+                  !FkOffsetsInRange(poffs, upd.Count())) {
                 return Status::kSuccess;
               }
-              RETURN_IF_FAIL(
-                  fk_counts[c]->DecrementKey((*old)[chk.parent_offset]));
-              return fk_counts[c]->IncrementKey(upd[chk.parent_offset]);
+              RETURN_IF_FAIL(fk_counts[c]->DecrementKey(
+                  ForeignKeyTupleValue(*old, poffs)));
+              return fk_counts[c]->IncrementKey(
+                  ForeignKeyTupleValue(upd, poffs));
             }));
           }
           return Status::kSuccess;
@@ -250,12 +252,14 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
             [&](const Row& upd, const RowPosition&, const Row* old) -> Status {
               for (size_t c = 0; c < fk_checks_.size(); ++c) {
                 const ForeignKeyCheck& chk = fk_checks_[c];
-                if (chk.child_offset >= upd.values_.size() ||
-                    chk.child_offset >= old->values_.size()) {
+                const auto coffs =
+                    EffectiveFkOffsets(chk.child_offset, chk.child_offsets);
+                if (!FkOffsetsInRange(coffs, upd.Count()) ||
+                    !FkOffsetsInRange(coffs, old->Count())) {
                   continue;
                 }
-                const Value& nk = upd[chk.child_offset];
-                if (nk == (*old)[chk.child_offset] || nk.IsNull()) {
+                const Value nk = ForeignKeyTupleValue(upd, coffs);
+                if (nk == ForeignKeyTupleValue(*old, coffs) || nk.IsNull()) {
                   continue;
                 }
                 RETURN_IF_FAIL(ensure_fc(c));
@@ -269,27 +273,33 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
             }));
       }
       for (const ReferencedByCheck& chk : ref_checks_) {
+        const auto poffs =
+            EffectiveFkOffsets(chk.parent_offset, chk.parent_offsets);
+        const auto coffs =
+            EffectiveFkOffsets(chk.child_offset, chk.child_offsets);
         std::unordered_set<std::string> supplied;
         std::unordered_map<std::string, int64_t> vacated;
         ProcessMemoryCharge fk_charge(MemoryPoolKind::kQuery);
         RETURN_IF_FAIL(for_each_old(
             [&](const Row& upd, const RowPosition&, const Row* old) -> Status {
-              if (chk.parent_offset < upd.values_.size() &&
-                  !upd[chk.parent_offset].IsNull()) {
-                std::string sk = ForeignKeyString(upd[chk.parent_offset]);
-                if (!supplied.contains(sk)) {
-                  if (!fk_charge.TryAdd(sk.size() + 40)) {
-                    return MemLimitErr("FK check");
+              if (FkOffsetsInRange(poffs, upd.Count())) {
+                const Value uk = ForeignKeyTupleValue(upd, poffs);
+                if (!uk.IsNull()) {
+                  std::string sk = ForeignKeyString(uk);
+                  if (!supplied.contains(sk)) {
+                    if (!fk_charge.TryAdd(sk.size() + 40)) {
+                      return MemLimitErr("FK check");
+                    }
+                    supplied.insert(std::move(sk));
                   }
-                  supplied.insert(std::move(sk));
                 }
               }
-              if (chk.parent_offset >= upd.values_.size() ||
-                  chk.parent_offset >= old->values_.size()) {
+              if (!FkOffsetsInRange(poffs, upd.Count()) ||
+                  !FkOffsetsInRange(poffs, old->Count())) {
                 return Status::kSuccess;
               }
-              const Value& ok = (*old)[chk.parent_offset];
-              if (upd[chk.parent_offset] == ok || ok.IsNull()) {
+              const Value ok = ForeignKeyTupleValue(*old, poffs);
+              if (ForeignKeyTupleValue(upd, poffs) == ok || ok.IsNull()) {
                 return Status::kSuccess;
               }
               auto [vit, ins] = vacated.try_emplace(ForeignKeyString(ok), 0);
@@ -304,16 +314,14 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
           return supplied.contains(kv.first);
         });
         if (!vacated.empty() &&
-            chk.parent_offset >= target_schema.ColumnCount()) {
+            !FkOffsetsInRange(poffs, target_schema.ColumnCount())) {
           return StatusError(
               StatusCode::kCorrupt,
               "referenced key offset exceeds target schema width");
         }
-        if (!vacated.empty() && !target_schema.GetColumn(chk.parent_offset)
-                                     .GetConstraint()
-                                     .IsUnique()) {
-          RETURN_IF_FAIL(CancelVacatedKeysByTableScan(
-              *target_, *txn_, chk.parent_offset, &vacated));
+        if (!vacated.empty() && !ParentKeyIsUnique(*target_, poffs)) {
+          RETURN_IF_FAIL(
+              CancelVacatedKeysByTableScan(*target_, *txn_, poffs, &vacated));
         }
         if (vacated.empty()) {
           continue;
@@ -322,7 +330,7 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
         ASSIGN_OR_RETURN(
             std::optional<std::string>, referenced,
             FindReferencedParentKey(
-                *chk.child, *txn_, chk.child_offset,
+                *chk.child, *txn_, coffs,
                 [&](const std::function<Status(const Value&)>& emit) -> Status {
                   return pending.ForEach(
                       [&](const Row& upd, const RowPosition& pos) -> Status {
@@ -330,11 +338,11 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
                         ASSIGN_OR_RETURN(
                             const Row*, old,
                             preimages.Get(*target_, *txn_, pos, &scratch));
-                        if (chk.parent_offset >= upd.values_.size() ||
-                            chk.parent_offset >= old->values_.size()) {
+                        if (!FkOffsetsInRange(poffs, upd.Count()) ||
+                            !FkOffsetsInRange(poffs, old->Count())) {
                           return Status::kSuccess;
                         }
-                        const Value& ok = (*old)[chk.parent_offset];
+                        const Value ok = ForeignKeyTupleValue(*old, poffs);
                         if (ok.IsNull() ||
                             !vacated.contains(ForeignKeyString(ok))) {
                           return Status::kSuccess;
@@ -359,8 +367,8 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
           RETURN_IF_FAIL(pending.ForEach(
               [&](const Row& upd, const RowPosition&) -> Status {
                 RETURN_IF_FAIL(CheckTimeoutStep(*txn_, &post_steps));
-                if (chk.child_offset < upd.values_.size()) {
-                  const Value& ck = upd[chk.child_offset];
+                if (FkOffsetsInRange(coffs, upd.Count())) {
+                  const Value ck = ForeignKeyTupleValue(upd, coffs);
                   if (!ck.IsNull() && vacated.contains(ForeignKeyString(ck))) {
                     return FkErr(target_name, "referenced by", chk.child);
                   }

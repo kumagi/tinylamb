@@ -1724,13 +1724,25 @@ TEST_F(DatabaseExtraTest, PersistentForeignKeyCannotReferenceTempTable) {
                                            {Column("id", ValueType::kInt64)}))
                   .HasValue());
 
-  const Schema persistent_child(
-      "persistent_fk_child",
+  const Schema persistent_child("persistent_fk_child",
+                                {Column("pid", ValueType::kInt64)});
+  ASSERT_TRUE(db_->CreateTable(ctx, persistent_child).HasValue());
+  const Status child_res =
+      db_->SetTableForeignKeys(ctx, "persistent_fk_child",
+                               {TableForeignKey{.name = {},
+                                                .child_columns = {"pid"},
+                                                .parent_table = temp_parent,
+                                                .parent_columns = {"id"},
+                                                .enforced = true}});
+
+  EXPECT_EQ(child_res.GetCode(), StatusCode::kInvalidArgument);
+  // Legacy column-level Constraint::kForeign is retired on CreateTable.
+  const Schema legacy_child(
+      "legacy_fk_child",
       {Column("pid", ValueType::kInt64,
               Constraint(Constraint::kForeign, Value(temp_parent + "(id)")))});
-  const auto child_res = db_->CreateTable(ctx, persistent_child);
-
-  EXPECT_EQ(child_res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(db_->CreateTable(ctx, legacy_child).GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
   ASSERT_SUCCESS(ctx.txn_.Abort());
 }
 
@@ -1832,11 +1844,16 @@ TEST_F(DatabaseExtraTest,
   TransactionContext drop_ctx = db_->BeginContext();
   {
     TransactionContext child_ctx = db_->BeginContext();
-    const Schema child_schema(
-        "fk_snap_child", {Column("pid", ValueType::kInt64,
-                                 Constraint(Constraint::kForeign,
-                                            Value("fk_snap_parent(id)")))});
+    const Schema child_schema("fk_snap_child",
+                              {Column("pid", ValueType::kInt64)});
     ASSERT_TRUE(db_->CreateTable(child_ctx, child_schema).HasValue());
+    ASSERT_SUCCESS(db_->SetTableForeignKeys(
+        child_ctx, "fk_snap_child",
+        {TableForeignKey{.name = {},
+                         .child_columns = {"pid"},
+                         .parent_table = "fk_snap_parent",
+                         .parent_columns = {"id"},
+                         .enforced = true}}));
     ASSERT_SUCCESS(child_ctx.PreCommit());
   }
 
@@ -1844,6 +1861,37 @@ TEST_F(DatabaseExtraTest,
 
   EXPECT_EQ(drop_status.GetCode(), StatusCode::kConflicts);
   ASSERT_SUCCESS(drop_ctx.txn_.Abort());
+}
+
+TEST_F(DatabaseExtraTest, LegacyColumnForeignKeyFailsClosedOnOpenAndRead) {
+  const std::string path = "legacy_col_fk_" + RandomString();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    TransactionContext ctx = db->BeginContext();
+    Schema sc("old_fk",
+              {Column("pid", ValueType::kInt64,
+                      Constraint(Constraint::kForeign, Value("parent(id)")))});
+    Table legacy_tbl(sc, /*first_pid=*/999, /*incarnation=*/1);
+    std::string encoded;
+    Encoder enc(encoded);
+    enc << legacy_tbl;
+    ASSERT_SUCCESS(enc.GetStatus());
+    constexpr page_id_t kTestTableCatalogRoot = 1;
+    BPlusTree cat_tree(kTestTableCatalogRoot);
+    ASSERT_SUCCESS(cat_tree.Insert(ctx.txn_, "old_fk", encoded));
+    ASSERT_SUCCESS(ctx.PreCommit());
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    EXPECT_EQ(db->GetTable(ro, "old_fk").GetStatus().GetCode(),
+              StatusCode::kCorrupt);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  const auto reopened = Database::Create(path);
+
+  EXPECT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus().GetCode(), StatusCode::kCorrupt);
 }
 
 TEST_F(DatabaseExtraTest,

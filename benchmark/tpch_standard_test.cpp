@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -14,6 +15,7 @@
 #include "benchmark/tpch_standard_queries.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "query/googlesql_frontend.hpp"
@@ -299,19 +301,30 @@ TEST_F(TpchStandardTest, StandardDdlDeclaresAndEnforcesConstraints) {
           expected)
           << table_name << "." << col_name;
     };
+    auto expect_fk = [&](std::string_view table_name,
+                         std::string_view col_name) {
+      StatusOr<Table> tbl_or = db_->GetTable(ctx, table_name);
+      ASSERT_SUCCESS(tbl_or.GetStatus()) << table_name;
+      const bool found = std::ranges::any_of(
+          tbl_or.Value().EnforcedForeignKeys(), [&](const TableForeignKey& fk) {
+            return fk.child_columns.size() == 1 &&
+                   IdentifierEquals(fk.child_columns[0], col_name);
+          });
+      EXPECT_TRUE(found) << table_name << "." << col_name;
+    };
     expect_constraint("region", "r_regionkey", Constraint::kPrimaryKey);
     expect_constraint("nation", "n_nationkey", Constraint::kPrimaryKey);
-    expect_constraint("nation", "n_regionkey", Constraint::kForeign);
+    expect_fk("nation", "n_regionkey");
     expect_constraint("supplier", "s_suppkey", Constraint::kPrimaryKey);
-    expect_constraint("supplier", "s_nationkey", Constraint::kForeign);
+    expect_fk("supplier", "s_nationkey");
     expect_constraint("customer", "c_custkey", Constraint::kPrimaryKey);
-    expect_constraint("customer", "c_nationkey", Constraint::kForeign);
+    expect_fk("customer", "c_nationkey");
     expect_constraint("part", "p_partkey", Constraint::kPrimaryKey);
-    expect_constraint("partsupp", "ps_partkey", Constraint::kForeign);
-    expect_constraint("partsupp", "ps_suppkey", Constraint::kForeign);
+    expect_fk("partsupp", "ps_partkey");
+    expect_fk("partsupp", "ps_suppkey");
     expect_constraint("orders", "o_orderkey", Constraint::kPrimaryKey);
-    expect_constraint("orders", "o_custkey", Constraint::kForeign);
-    expect_constraint("lineitem", "l_orderkey", Constraint::kForeign);
+    expect_fk("orders", "o_custkey");
+    expect_fk("lineitem", "l_orderkey");
     ASSERT_SUCCESS(ctx.PreCommit());
   }
 
@@ -332,12 +345,12 @@ TEST_F(TpchStandardTest, StandardDdlDeclaresAndEnforcesConstraints) {
                    .empty());
 }
 
-TEST_F(TpchStandardTest, CompositeLineitemForeignKeyGapIsReported) {
+TEST_F(TpchStandardTest, CompositeLineitemForeignKeyIsEnforced) {
   for (size_t i = 0; i < 7; ++i) {
     ASSERT_NO_FATAL_FAILURE(ExecOk(kTpchStandardDdl[i]));
   }
 
-  const std::string err = ExecExpectError(
+  ASSERT_NO_FATAL_FAILURE(ExecOk(
       R"sql(CREATE TABLE lineitem (
         l_orderkey INT64 NOT NULL,
         l_partkey INT64 NOT NULL,
@@ -346,11 +359,14 @@ TEST_F(TpchStandardTest, CompositeLineitemForeignKeyGapIsReported) {
         PRIMARY KEY (l_orderkey, l_linenumber),
         FOREIGN KEY (l_orderkey) REFERENCES orders(o_orderkey),
         FOREIGN KEY (l_partkey, l_suppkey)
-          REFERENCES partsupp(ps_partkey, ps_suppkey));)sql");
+          REFERENCES partsupp(ps_partkey, ps_suppkey));)sql"));
 
-  EXPECT_NE(err.find("multi-column FOREIGN KEY is not supported"),
-            std::string::npos)
-      << "actual error: " << err;
+  {
+    TransactionContext ctx = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, li, db_->GetTable(ctx, "lineitem"));
+    EXPECT_EQ(li.EnforcedForeignKeys().size(), 2U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
 }
 
 TEST_F(TpchStandardTest, All22StandardQueriesExecuteAndMatchOnQ19Q20Q21) {

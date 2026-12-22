@@ -2044,48 +2044,31 @@ bool IsJoinSideUniqueOnEquiKeys(const BP& side, const BP& peer,
 
 bool IsForeignKeyTo(const BP& fk_side, const CN& fk_col, const BP& pk_side,
                     const CN& pk_col, const Memo* memo) {
-  if (!fk_side.plan || !pk_side.plan) {
+  if (!fk_side.plan || !pk_side.plan ||
+      !IsSideUniqueOnKeys(pk_side, {pk_col}, nullptr, memo)) {
     return false;
   }
-  const Column* fc = FindCol(fk_side.plan->GetSchema(), fk_col);
-  Constraint fcon = fc != nullptr ? fc->GetConstraint() : Constraint{};
-  if (fcon.ctype != Constraint::kForeign) {
-    const Table* fk_tbl = nullptr;
-    const int fk_slot = TraceColumnToBaseSlot(fk_side.plan, fk_col, &fk_tbl);
-    if (fk_slot >= 0 && fk_tbl != nullptr) {
-      fcon = fk_tbl->GetSchema().GetColumn(ToSz(fk_slot)).GetConstraint();
-    }
-  }
-  if (fcon.ctype != Constraint::kForeign) {
-    return false;
-  }
-  std::string ref_tbl;
-  std::vector<std::string> ref_cols;
-  if (!ParseForeignKeyReference(fcon, &ref_tbl, &ref_cols) || ref_tbl.empty()) {
-    return false;
-  }
-  if (!IsSideUniqueOnKeys(pk_side, {pk_col}, nullptr, memo)) {
-    return false;
-  }
+  const Table* fk_tbl = nullptr;
+  const int fk_slot = TraceColumnToBaseSlot(fk_side.plan, fk_col, &fk_tbl);
   const Table* pk_tbl = nullptr;
   const int pk_slot = TraceColumnToBaseSlot(pk_side.plan, pk_col, &pk_tbl);
-  if (pk_tbl != nullptr && pk_slot >= 0) {
-    if (!IdentifierEquals(pk_tbl->GetSchema().Name(), ref_tbl)) {
-      return false;
-    }
-    if (!ref_cols.empty()) {
-      return ref_cols.size() == 1 &&
-             IdentifierEquals(
-                 pk_tbl->GetSchema().GetColumn(ToSz(pk_slot)).Name().name,
-                 ref_cols.front());
-    }
-    return true;
-  }
-  if (!IdentifierEquals(pk_col.schema, ref_tbl)) {
+  if (fk_tbl == nullptr || fk_slot < 0 || pk_tbl == nullptr || pk_slot < 0) {
     return false;
   }
-  return ref_cols.empty() ||
-         (ref_cols.size() == 1 && IdentifierEquals(pk_col.name, ref_cols[0]));
+  const std::string& child_col =
+      fk_tbl->GetSchema().GetColumn(ToSz(fk_slot)).Name().name;
+  const std::string_view parent_tbl = pk_tbl->GetSchema().Name();
+  const std::string& parent_col =
+      pk_tbl->GetSchema().GetColumn(ToSz(pk_slot)).Name().name;
+  for (const TableForeignKey& fk : fk_tbl->EnforcedForeignKeys()) {
+    if (fk.child_columns.size() == 1 && fk.parent_columns.size() == 1 &&
+        IdentifierEquals(fk.child_columns[0], child_col) &&
+        IdentifierEquals(fk.parent_table, parent_tbl) &&
+        IdentifierEquals(fk.parent_columns[0], parent_col)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 double FindCompositeUniqueBaseRows(const BP& side, const ColPairs& eqs,

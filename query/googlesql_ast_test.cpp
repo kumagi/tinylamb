@@ -2343,14 +2343,16 @@ TEST(GoogleSqlAstTest, NotEnforcedPrimaryKeyAndForeignKeyAreDeclarative) {
   ASSERT_TRUE(col_fk.HasValue()) << col_fk.GetStatus().GetMessage();
   const auto& cfk_stmt =
       dynamic_cast<const CreateTableStatement&>(*col_fk.Value());
-  EXPECT_TRUE(cfk_stmt.ForeignKeys().empty());
+  ASSERT_EQ(cfk_stmt.ForeignKeys().size(), 1U);
+  EXPECT_FALSE(cfk_stmt.ForeignKeys()[0].enforced);
   ASSERT_EQ(cfk_stmt.Columns().size(), 1U);
   EXPECT_EQ(cfk_stmt.Columns()[0].GetConstraint().ctype, Constraint::kNothing);
 
   ASSERT_TRUE(tbl_fk.HasValue()) << tbl_fk.GetStatus().GetMessage();
   const auto& tfk_stmt =
       dynamic_cast<const CreateTableStatement&>(*tbl_fk.Value());
-  EXPECT_TRUE(tfk_stmt.ForeignKeys().empty());
+  ASSERT_EQ(tfk_stmt.ForeignKeys().size(), 1U);
+  EXPECT_FALSE(tfk_stmt.ForeignKeys()[0].enforced);
 }
 
 TEST(GoogleSqlAstTest, DollarInIdentifierBoundaryConsistentInFetchAndTemplate) {

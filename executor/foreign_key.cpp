@@ -255,6 +255,63 @@ std::string ForeignKeyString(const Value& value) {
          canonical.AsString();
 }
 
+Value EncodeForeignKeyTuple(std::span<const Value> values) {
+  if (values.empty()) {
+    return Value();
+  }
+  if (values.size() == 1) {
+    return values[0];
+  }
+  for (const Value& v : values) {
+    if (v.IsNull()) {
+      return Value();
+    }
+  }
+  std::string buf;
+  for (const Value& v : values) {
+    const std::string part = ForeignKeyString(v);
+    const auto len = static_cast<uint32_t>(part.size());
+    buf.push_back(static_cast<char>(len & 0xFFU));
+    buf.push_back(static_cast<char>((len >> 8U) & 0xFFU));
+    buf.push_back(static_cast<char>((len >> 16U) & 0xFFU));
+    buf.push_back(static_cast<char>((len >> 24U) & 0xFFU));
+    buf.append(part);
+  }
+  return Value::Bytes(std::move(buf));
+}
+
+bool ParentKeyIsUnique(const Table& target,
+                       std::span<const size_t> parent_offsets) {
+  if (parent_offsets.empty()) {
+    return false;
+  }
+  const Schema& sc = target.GetSchema();
+  if (parent_offsets.size() == 1) {
+    if (parent_offsets[0] < sc.ColumnCount() &&
+        sc.GetColumn(parent_offsets[0]).GetConstraint().IsUnique()) {
+      return true;
+    }
+  }
+  for (size_t i = 0; i < target.IndexCount(); ++i) {
+    const Index& idx = target.GetIndex(i);
+    if (!idx.IsUnique() || idx.sc_.key_.size() != parent_offsets.size()) {
+      continue;
+    }
+    bool all_match = true;
+    for (const slot_t k : idx.sc_.key_) {
+      if (std::ranges::find(parent_offsets, static_cast<size_t>(k)) ==
+          parent_offsets.end()) {
+        all_match = false;
+        break;
+      }
+    }
+    if (all_match) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void ForeignKeyCounts::SetBudgetBytesForTest(size_t bytes) noexcept {
   BudgetOverrideForTest().store(bytes, std::memory_order_release);
 }
@@ -784,14 +841,20 @@ StatusOr<bool> ForeignKeyCounts::Contains(const Value& key) const {
   return (base + delta) > 0;
 }
 
-StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
-                                                 Transaction& txn,
-                                                 size_t parent_offset) {
+StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(
+    Table& parent, Transaction& txn, std::span<const size_t> parent_offsets) {
   ForeignKeyCounts counts;
   const size_t budget = counts.budget_bytes_;
   bool use_sorter = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
 
-  std::vector<slot_t> projection = {static_cast<slot_t>(parent_offset)};
+  std::vector<slot_t> projection;
+  projection.reserve(parent_offsets.size());
+  std::vector<size_t> proj_indices;
+  proj_indices.reserve(parent_offsets.size());
+  for (size_t i = 0; i < parent_offsets.size(); ++i) {
+    projection.push_back(static_cast<slot_t>(parent_offsets[i]));
+    proj_indices.push_back(i);
+  }
   auto it = parent.BeginFullScan(txn, projection);
 
   if (!use_sorter) {
@@ -799,10 +862,14 @@ StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
     for (; it.IsValid(); ++it) {
       RETURN_IF_FAIL(CheckScanTimeoutStep(&scan_steps, txn));
       const Row& row = *it;
-      if (row.values_.empty() || row[0].IsNull()) {
+      if (row.values_.size() < projection.size()) {
         continue;
       }
-      std::string encoded = ForeignKeyString(row[0]);
+      const Value kv = ForeignKeyTupleValue(row, proj_indices);
+      if (kv.IsNull()) {
+        continue;
+      }
+      std::string encoded = ForeignKeyString(kv);
       if (auto found = counts.counts_.find(encoded);
           found != counts.counts_.end()) {
         ++found->second;
@@ -835,8 +902,11 @@ StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
         uint64_t steps = 0;
         for (; it.IsValid(); ++it) {
           RETURN_IF_FAIL(CheckScanTimeoutStep(&steps, txn));
-          if (const Row& row = *it; !row.values_.empty() && !row[0].IsNull()) {
-            RETURN_IF_FAIL(emit(ForeignKeyString(row[0]), 1));
+          if (const Row& row = *it; row.values_.size() >= projection.size()) {
+            const Value kv = ForeignKeyTupleValue(row, proj_indices);
+            if (!kv.IsNull()) {
+              RETURN_IF_FAIL(emit(ForeignKeyString(kv), 1));
+            }
           }
         }
         return it.GetStatus();
@@ -844,24 +914,24 @@ StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(Table& parent,
   return counts;
 }
 
-StatusOr<ForeignKeyCounts> BuildForeignKeyLookup(Table& parent,
-                                                 Transaction& txn,
-                                                 size_t parent_offset,
-                                                 bool allow_index_lookup) {
-  if (allow_index_lookup &&
+StatusOr<ForeignKeyCounts> BuildForeignKeyLookup(
+    Table& parent, Transaction& txn, std::span<const size_t> parent_offsets,
+    bool allow_index_lookup) {
+  if (allow_index_lookup && parent_offsets.size() == 1 &&
       !ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
-    if (const Index* idx = FindParentLookupIndex(parent, txn, parent_offset);
+    if (const Index* idx =
+            FindParentLookupIndex(parent, txn, parent_offsets[0]);
         idx != nullptr) {
       ForeignKeyCounts lookup;
       lookup.parent_table_ = &parent;
       lookup.parent_txn_ = &txn;
       lookup.parent_index_ = idx;
-      lookup.parent_offset_ = parent_offset;
+      lookup.parent_offset_ = parent_offsets[0];
       lookup.index_backed_ = true;
       return lookup;
     }
   }
-  return BuildForeignKeyCounts(parent, txn, parent_offset);
+  return BuildForeignKeyCounts(parent, txn, parent_offsets);
 }
 
 StatusOr<bool> IsForeignKeyViolation(const ForeignKeyCounts& counts,
@@ -1083,7 +1153,7 @@ Status SpillablePendingUpdateList::ForEach(
 // ---- Batch / ExternalSorter-backed parent-reference check ----
 
 StatusOr<std::optional<std::string>> FindReferencedParentKey(
-    Table& child, Transaction& txn, size_t child_offset,
+    Table& child, Transaction& txn, std::span<const size_t> child_offsets,
     const std::function<
         Status(const std::function<Status(const Value& parent_key)>& emit)>&
         for_each_candidate_key,
@@ -1147,7 +1217,14 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
       RETURN_IF_FAIL(collect_ignore(spill_mode));
     }
   }
-  const std::vector<slot_t> projection = {static_cast<slot_t>(child_offset)};
+  std::vector<slot_t> projection;
+  projection.reserve(child_offsets.size());
+  std::vector<size_t> proj_indices;
+  proj_indices.reserve(child_offsets.size());
+  for (size_t i = 0; i < child_offsets.size(); ++i) {
+    projection.push_back(static_cast<slot_t>(child_offsets[i]));
+    proj_indices.push_back(i);
+  }
   auto scan_child = [&](bool filter_ignore, auto&& on_row) -> Status {
     auto it = child.BeginFullScan(txn, projection);
     uint64_t steps = 0;
@@ -1158,8 +1235,11 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
           ignore_packed.contains(PackRowPosition(rp))) {
         continue;
       }
-      if (const Row& row = *it; !row.values_.empty() && !row[0].IsNull()) {
-        RETURN_IF_FAIL(on_row(row[0], rp));
+      if (const Row& row = *it; row.values_.size() >= projection.size()) {
+        const Value kv = ForeignKeyTupleValue(row, proj_indices);
+        if (!kv.IsNull()) {
+          RETURN_IF_FAIL(on_row(kv, rp));
+        }
       }
     }
     return it.GetStatus();
@@ -1275,21 +1355,32 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
 }
 
 Status CancelVacatedKeysByTableScan(
-    Table& target, Transaction& txn, size_t parent_offset,
+    Table& target, Transaction& txn, std::span<const size_t> parent_offsets,
     std::unordered_map<std::string, int64_t>* vacated_counts) {
   if (vacated_counts->empty()) {
     return Status::kSuccess;
   }
-  const std::vector<slot_t> projection{static_cast<slot_t>(parent_offset)};
+  std::vector<slot_t> projection;
+  projection.reserve(parent_offsets.size());
+  std::vector<size_t> proj_indices;
+  proj_indices.reserve(parent_offsets.size());
+  for (size_t i = 0; i < parent_offsets.size(); ++i) {
+    projection.push_back(static_cast<slot_t>(parent_offsets[i]));
+    proj_indices.push_back(i);
+  }
   auto current = target.BeginFullScan(txn, projection);
   size_t steps = 0;
   for (; current.IsValid(); ++current) {
     RETURN_IF_FAIL(CheckScanTimeoutStep(&steps, txn));
     const Row& parent = *current;
-    if (parent.values_.empty() || parent[0].IsNull()) {
+    if (parent.values_.size() < projection.size()) {
       continue;
     }
-    auto found = vacated_counts->find(ForeignKeyString(parent[0]));
+    const Value kv = ForeignKeyTupleValue(parent, proj_indices);
+    if (kv.IsNull()) {
+      continue;
+    }
+    auto found = vacated_counts->find(ForeignKeyString(kv));
     if (found == vacated_counts->end()) {
       continue;
     }

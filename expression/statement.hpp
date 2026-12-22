@@ -210,11 +210,13 @@ class Statement {
 
 struct ForeignKeyDef {
   enum class Action : uint8_t { kNoAction = 0 };
+  std::string name;
   std::vector<std::string> child_columns;
   std::string parent_table;
   std::vector<std::string> parent_columns;
   Action on_delete{Action::kNoAction};
   Action on_update{Action::kNoAction};
+  bool enforced{true};
 };
 
 class AlterTableStatement : public Statement {
@@ -376,11 +378,17 @@ class CreateTableStatement : public Statement {
       o << ']';
     }
     for (const ForeignKeyDef& fk : foreign_keys_) {
+      if (!fk.name.empty()) {
+        o << " CONSTRAINT " << fk.name;
+      }
       o << " FOREIGN KEY (";
       stmt_detail::DumpJoin(o, fk.child_columns);
       o << ") REFERENCES " << fk.parent_table << '(';
       stmt_detail::DumpJoin(o, fk.parent_columns);
       o << ')';
+      if (!fk.enforced) {
+        o << " NOT ENFORCED";
+      }
     }
     o << (as_query_ ? " AS SELECT" : "");
   }

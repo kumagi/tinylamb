@@ -199,26 +199,30 @@ TEST(ConstraintTest, Equality_IsConsistentWithHash_ForValueBearingKinds) {
   EXPECT_EQ(hasher(foreign_a), hasher(foreign_a2));
 }
 
-TEST(ConstraintTest, ForeignKeyReference_RoundTripsDelimiterIdentifiers) {
+TEST(ConstraintTest, ForeignKeyReference_ParsesDelimiterIdentifiers) {
   struct Case {
+    std::string encoded;
     std::string table;
     std::vector<std::string> columns;
   };
   const std::vector<Case> cases = {
-      {"parent", {"id"}},       {"parent", {"a", "b"}},
-      {"p", {"a,b"}},           {"p(x", {"a"}},
-      {"p)y", {"c(1)", "d)2"}}, {"t\"q", {"c\"1", " a,b) "}},
-      {"bare_table", {}},       {"bare(table)", {}},
+      {"parent(id)", "parent", {"id"}},
+      {"parent(a,b)", "parent", {"a", "b"}},
+      {"p(\"a,b\")", "p", {"a,b"}},
+      {"\"p(x\"(a)", "p(x", {"a"}},
+      {"\"p)y\"(\"c(1)\",\"d)2\")", "p)y", {"c(1)", "d)2"}},
+      {"\"t\"\"q\"(\"c\"\"1\",\" a,b) \")", "t\"q", {"c\"1", " a,b) "}},
+      {"bare_table", "bare_table", {}},
+      {"\"bare(table)\"", "bare(table)", {}},
   };
 
   for (const Case& tc : cases) {
-    const std::string encoded = FormatForeignKeyReference(tc.table, tc.columns);
     std::string parsed_table;
     std::vector<std::string> parsed_cols;
     ASSERT_TRUE(ParseForeignKeyReference(
-        Constraint(Constraint::kForeign, Value(std::string(encoded))),
+        Constraint(Constraint::kForeign, Value(std::string(tc.encoded))),
         &parsed_table, &parsed_cols))
-        << "encoded=" << encoded;
+        << "encoded=" << tc.encoded;
     EXPECT_EQ(parsed_table, tc.table);
     EXPECT_EQ(parsed_cols, tc.columns);
   }
