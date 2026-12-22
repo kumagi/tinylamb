@@ -33,6 +33,7 @@
 #define TINYLAMB_FASTLANES_AVX2 0
 #endif
 
+#include "common/platform/endian.hpp"
 #include "common/platform/process.hpp"
 
 namespace tinylamb::fastlanes {
@@ -42,11 +43,22 @@ template <typename WordT>
 inline WordT LoadLe(const uint8_t* p) noexcept {
   WordT v = 0;
   std::memcpy(&v, p, sizeof(v));
-  return v;
+  if constexpr (sizeof(WordT) == 4U) {
+    return le32toh(v);
+  } else {
+    static_assert(sizeof(WordT) == 8U);
+    return le64toh(v);
+  }
 }
 
 template <typename WordT>
 inline void StoreLe(uint8_t* p, WordT v) noexcept {
+  if constexpr (sizeof(WordT) == 4U) {
+    v = htole32(v);
+  } else {
+    static_assert(sizeof(WordT) == 8U);
+    v = htole64(v);
+  }
   std::memcpy(p, &v, sizeof(v));
 }
 
@@ -359,11 +371,12 @@ void UnpackTile1024U64Simd(const uint8_t* __restrict src, unsigned bw,
     const unsigned off = bit_pos & 63U;
     const uint8_t* w0 = src + (static_cast<size_t>(bit_pos >> 6U) * 128U);
     int64_t* out_row = dst + (static_cast<size_t>(step) * 16U);
+    const bool split = (off + bw > 64U);
     for (uint32_t g = 0; g < 16U; g += SimdBackend::kLanes64) {
       const size_t boff = size_t{g} * 8U;
-      SimdBackend::Emit64(
-          SimdBackend::Extract64(w0 + boff, w0 + 128U + boff, off, bw, vmask),
-          vbase, base_u, stride, unit, out_row + g);
+      const uint8_t* w1 = split ? (w0 + 128U + boff) : nullptr;
+      SimdBackend::Emit64(SimdBackend::Extract64(w0 + boff, w1, off, bw, vmask),
+                          vbase, base_u, stride, unit, out_row + g);
     }
   }
 }
@@ -376,7 +389,17 @@ bool IsFastLanesEnabled() {
 }
 
 void PackTile1024U64(const uint64_t* src, unsigned bw, uint8_t* dst) noexcept {
-  if (bw == 0 || bw >= 64U) {
+  if (bw == 0U || bw > 64U) {
+    return;
+  }
+  if (bw == 64U) {
+    if constexpr (std::endian::native == std::endian::little) {
+      std::memcpy(dst, src, kTileSize * sizeof(uint64_t));
+    } else {
+      for (uint32_t i = 0; i < kTileSize; ++i) {
+        StoreLe<uint64_t>(dst + (static_cast<size_t>(i) * 8U), src[i]);
+      }
+    }
     return;
   }
   if (bw <= 32U) {
@@ -389,7 +412,7 @@ void PackTile1024U64(const uint64_t* src, unsigned bw, uint8_t* dst) noexcept {
 void UnpackTile1024ForI64Scalar(const uint8_t* src, unsigned bw,
                                 uint64_t base_u, uint64_t stride,
                                 int64_t* dst) noexcept {
-  if (bw == 0 || bw >= 64U) {
+  if (bw == 0U || bw > 64U) {
     return;
   }
   if (bw <= 32U) {
@@ -401,34 +424,119 @@ void UnpackTile1024ForI64Scalar(const uint8_t* src, unsigned bw,
 
 void UnpackTile1024ForI64(const uint8_t* src, unsigned bw, uint64_t base_u,
                           uint64_t stride, int64_t* dst) noexcept {
-  if (bw == 0 || bw >= 64U) {
+  if (bw == 0U || bw > 64U) {
     return;
   }
 #if TINYLAMB_FASTLANES_NEON || TINYLAMB_FASTLANES_AVX512 || \
     TINYLAMB_FASTLANES_AVX2
-  if (bw <= 32U) {
-    if (stride == 1ULL) {
-      DispatchUnpackU32Table<true>(src, bw, base_u, 1ULL, dst,
-                                   std::make_index_sequence<32>{});
-    } else {
-      DispatchUnpackU32Table<false>(src, bw, base_u, stride, dst,
-                                    std::make_index_sequence<32>{});
+  if constexpr (std::endian::native == std::endian::little) {
+    if (bw <= 32U) {
+      if (stride == 1ULL) {
+        DispatchUnpackU32Table<true>(src, bw, base_u, 1ULL, dst,
+                                     std::make_index_sequence<32>{});
+      } else {
+        DispatchUnpackU32Table<false>(src, bw, base_u, stride, dst,
+                                      std::make_index_sequence<32>{});
+      }
+      return;
     }
+    UnpackTile1024U64Simd(src, bw, base_u, stride, dst);
     return;
   }
-  UnpackTile1024U64Simd(src, bw, base_u, stride, dst);
-#else
-  UnpackTile1024ForI64Scalar(src, bw, base_u, stride, dst);
 #endif
+  UnpackTile1024ForI64Scalar(src, bw, base_u, stride, dst);
 }
 
 uint64_t UnpackOneFromTile1024(const uint8_t* tile_src, unsigned bw,
                                uint32_t local_idx) noexcept {
-  if (bw == 0 || bw >= 64 || local_idx >= kTileSize) {
+  if (tile_src == nullptr || bw == 0U || bw > 64U || local_idx >= kTileSize) {
     return 0;
   }
   return bw <= 32U ? UnpackOneImpl<uint32_t, 32U>(tile_src, bw, local_idx)
                    : UnpackOneImpl<uint64_t, 16U>(tile_src, bw, local_idx);
+}
+
+void PackLeBitsU64(const uint64_t* src, size_t count, unsigned bw,
+                   uint8_t* dst) noexcept {
+  if (count == 0U || bw == 0U || bw > 64U) {
+    return;
+  }
+  if (bw == 64U) {
+    if constexpr (std::endian::native == std::endian::little) {
+      std::memcpy(dst, src, count * sizeof(uint64_t));
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        StoreLe<uint64_t>(dst + (i * 8U), src[i]);
+      }
+    }
+    return;
+  }
+  const uint64_t mask = BitMask<uint64_t>(bw);
+  uint64_t acc = 0;
+  unsigned fill = 0;
+  uint8_t* wp = dst;
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t v = src[i] & mask;
+    acc |= (v << fill);
+    if (fill + bw >= 64U) {
+      StoreLe<uint64_t>(wp, acc);
+      wp += sizeof(uint64_t);
+      const unsigned used = 64U - fill;
+      acc = (used == 64U) ? 0ULL : (v >> used);
+      fill = bw - used;
+    } else {
+      fill += bw;
+    }
+  }
+  while (fill > 0U) {
+    *wp++ = static_cast<uint8_t>(acc & 0xFFU);
+    acc >>= 8U;
+    fill = (fill > 8U) ? (fill - 8U) : 0U;
+  }
+}
+
+void UnpackLeBitsForI64(const uint8_t* src, uint32_t count, unsigned bw,
+                        uint64_t base_u, uint64_t stride,
+                        int64_t* dst) noexcept {
+  if (count == 0U || bw == 0U || bw > 64U) {
+    return;
+  }
+  const bool unit = (stride == 1ULL);
+  if (bw == 64U) {
+    if constexpr (std::endian::native == std::endian::little) {
+      if (base_u == 0ULL && unit) {
+        std::memcpy(dst, src, static_cast<size_t>(count) * sizeof(uint64_t));
+        return;
+      }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint64_t q = LoadLe<uint64_t>(src + (static_cast<size_t>(i) * 8U));
+      dst[i] = static_cast<int64_t>(base_u + (unit ? q : (q * stride)));
+    }
+    return;
+  }
+  const size_t total_bytes = PackedByteSize(count, bw);
+  const uint64_t mask = BitMask<uint64_t>(bw);
+  uint32_t i = 0;
+  if (bw <= 57U && total_bytes >= sizeof(uint64_t)) {
+    const uint64_t max_safe_byte = total_bytes - sizeof(uint64_t);
+    for (; i < count; ++i) {
+      const uint64_t bit_pos = static_cast<uint64_t>(i) * bw;
+      const uint64_t byte_off = bit_pos >> 3U;
+      if (byte_off > max_safe_byte) {
+        break;
+      }
+      const uint64_t q =
+          (LoadLe<uint64_t>(src + static_cast<size_t>(byte_off)) >>
+           (bit_pos & 7U)) &
+          mask;
+      dst[i] = static_cast<int64_t>(base_u + (unit ? q : (q * stride)));
+    }
+  }
+  for (; i < count; ++i) {
+    const uint64_t q = UnpackOneLeBits(src, total_bytes, bw, i);
+    dst[i] = static_cast<int64_t>(base_u + (unit ? q : (q * stride)));
+  }
 }
 
 }  // namespace tinylamb::fastlanes

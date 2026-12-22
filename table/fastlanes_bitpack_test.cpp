@@ -24,41 +24,121 @@ namespace {
 TEST(FastLanesBitpackTest, InvalidGatherDoesNotReadTile) {
   EXPECT_EQ(fastlanes::UnpackOneFromTile1024(nullptr, 0, 0), 0U);
   EXPECT_EQ(fastlanes::UnpackOneFromTile1024(nullptr, 64, 0), 0U);
+  EXPECT_EQ(fastlanes::UnpackOneFromTile1024(nullptr, 65, 0), 0U);
   EXPECT_EQ(fastlanes::UnpackOneFromTile1024(nullptr, 1, fastlanes::kTileSize),
             0U);
+  const std::array<uint8_t, 2> tiny = {0xFFU, 0xFFU};
+  EXPECT_EQ(fastlanes::UnpackOneFromTile1024(tiny.data(), 65, 0), 0U);
+  EXPECT_EQ(fastlanes::UnpackOneLeBits(nullptr, 8, 5, 0), 0U);
+  EXPECT_EQ(fastlanes::UnpackOneLeBits(tiny.data(), tiny.size(), 0, 0), 0U);
+  EXPECT_EQ(fastlanes::UnpackOneLeBits(tiny.data(), tiny.size(), 65, 0), 0U);
+  EXPECT_EQ(fastlanes::UnpackOneLeBits(tiny.data(), tiny.size(), 9, 1), 0U);
 }
 
-TEST(FastLanesBitpackTest, AllBitWidths1To63NeonMatchesScalarAndGather) {
+TEST(FastLanesBitpackTest, AllBitWidths1To64SimdMatchesScalarAndGather) {
   auto rng = SeededTestRng<std::mt19937_64>(0xFA571A4E5ULL);
   std::array<uint64_t, fastlanes::kTileSize> deltas{};
-  std::array<int64_t, fastlanes::kTileSize> neon_out{};
+  std::array<int64_t, fastlanes::kTileSize> simd_out{};
   std::array<int64_t, fastlanes::kTileSize> scalar_out{};
 
-  for (unsigned bw = 1U; bw <= 63U; ++bw) {
-    const uint64_t mask = (uint64_t{1} << bw) - 1ULL;
+  for (unsigned bw = 1U; bw <= 64U; ++bw) {
+    const uint64_t mask =
+        (bw == 64U) ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1ULL);
     for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
       deltas[i] = (i == 0) ? 0ULL : ((i == 1) ? mask : (rng() & mask));
     }
-    std::vector<uint8_t> packed(fastlanes::TileByteSize(bw), 0);
+    std::vector<uint8_t> packed(fastlanes::TileByteSize(bw), 0xA5U);
     fastlanes::PackTile1024U64(deltas.data(), bw, packed.data());
 
-    // Test both unit stride and non-unit stride with negative signed base.
-    for (const uint64_t stride : {uint64_t{1}, uint64_t{7}}) {
-      const auto base_u = static_cast<uint64_t>(int64_t{-1000000});
-      fastlanes::UnpackTile1024ForI64(packed.data(), bw, base_u, stride,
-                                      neon_out.data());
-      fastlanes::UnpackTile1024ForI64Scalar(packed.data(), bw, base_u, stride,
-                                            scalar_out.data());
+    if (bw == 32U || bw == 64U) {
+      const size_t elem_bytes = bw / 8U;
       for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
-        const auto expected =
-            static_cast<int64_t>(base_u + (deltas[i] * stride));
-        ASSERT_EQ(neon_out[i], expected)
-            << "bw=" << bw << " stride=" << stride << " i=" << i;
-        ASSERT_EQ(scalar_out[i], expected)
-            << "bw=" << bw << " stride=" << stride << " i=" << i;
-        ASSERT_EQ(fastlanes::UnpackOneFromTile1024(packed.data(), bw, i),
-                  deltas[i])
-            << "gather bw=" << bw << " i=" << i;
+        uint64_t le = 0;
+        for (size_t b = 0; b < elem_bytes; ++b) {
+          le |= static_cast<uint64_t>(packed[(i * elem_bytes) + b]) << (b * 8U);
+        }
+        ASSERT_EQ(le, deltas[i]) << "bw=" << bw << " i=" << i;
+      }
+    }
+
+    for (const uint64_t base_u :
+         {static_cast<uint64_t>(int64_t{-1000000}),
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::min()),
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())}) {
+      for (const uint64_t stride : {uint64_t{1}, uint64_t{7}}) {
+        fastlanes::UnpackTile1024ForI64(packed.data(), bw, base_u, stride,
+                                        simd_out.data());
+        fastlanes::UnpackTile1024ForI64Scalar(packed.data(), bw, base_u, stride,
+                                              scalar_out.data());
+        for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
+          const auto expected =
+              static_cast<int64_t>(base_u + (deltas[i] * stride));
+          ASSERT_EQ(simd_out[i], expected)
+              << "bw=" << bw << " base=" << base_u << " stride=" << stride
+              << " i=" << i;
+          ASSERT_EQ(scalar_out[i], expected)
+              << "bw=" << bw << " base=" << base_u << " stride=" << stride
+              << " i=" << i;
+        }
+      }
+    }
+    for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
+      ASSERT_EQ(fastlanes::UnpackOneFromTile1024(packed.data(), bw, i),
+                deltas[i])
+          << "gather bw=" << bw << " i=" << i;
+    }
+  }
+}
+
+TEST(FastLanesBitpackTest, SequentialLeBitsAllWidthsAndLengthsRoundTrip) {
+  auto rng = SeededTestRng<std::mt19937_64>(0x1EB175ULL);
+  constexpr std::array<uint32_t, 9> kCounts = {1U,  2U,    7U,    31U,  32U,
+                                               33U, 1023U, 1024U, 1025U};
+  std::vector<uint64_t> src;
+  std::vector<uint8_t> packed;
+  std::vector<int64_t> out;
+
+  for (unsigned bw = 1U; bw <= 64U; ++bw) {
+    const uint64_t mask =
+        (bw == 64U) ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1ULL);
+    for (const uint32_t n : kCounts) {
+      src.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        src[i] = (i == 0) ? 0ULL : ((i + 1U == n) ? mask : (rng() & mask));
+      }
+      const size_t nbytes = fastlanes::PackedByteSize(n, bw);
+      packed.assign(nbytes + 1U, 0xCCU);
+      fastlanes::PackLeBitsU64(src.data(), n, bw, packed.data());
+      ASSERT_EQ(packed[nbytes], 0xCCU) << "bw=" << bw << " n=" << n;
+
+      const unsigned used_tail_bits =
+          static_cast<unsigned>((static_cast<size_t>(n) * bw) & 7U);
+      if (used_tail_bits != 0U) {
+        const auto tail_mask = static_cast<uint8_t>(0xFFU << used_tail_bits);
+        EXPECT_EQ(packed[nbytes - 1U] & tail_mask, 0U)
+            << "bw=" << bw << " n=" << n;
+      }
+
+      std::vector<uint8_t> exact(
+          packed.begin(), packed.begin() + static_cast<ptrdiff_t>(nbytes));
+      out.resize(n);
+      const uint64_t base_u =
+          (bw == 64U)
+              ? static_cast<uint64_t>(std::numeric_limits<int64_t>::min())
+              : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      for (const uint64_t stride : {uint64_t{1}, uint64_t{5}}) {
+        fastlanes::UnpackLeBitsForI64(exact.data(), n, bw, base_u, stride,
+                                      out.data());
+        for (uint32_t i = 0; i < n; ++i) {
+          ASSERT_EQ(out[i], static_cast<int64_t>(base_u + (src[i] * stride)))
+              << "bw=" << bw << " n=" << n << " stride=" << stride
+              << " i=" << i;
+        }
+      }
+      for (uint32_t i = 0; i < n; ++i) {
+        ASSERT_EQ(fastlanes::UnpackOneLeBits(exact.data(), nbytes, bw, i),
+                  src[i])
+            << "bw=" << bw << " n=" << n << " i=" << i;
       }
     }
   }
