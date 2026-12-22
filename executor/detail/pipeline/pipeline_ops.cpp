@@ -1825,6 +1825,48 @@ bool ParallelTableScanSource::ResolveFilterSlot(slot_t out_col,
   return *tcol < table_->GetSchema().ColumnCount();
 }
 
+bool IsMemcomparableByteRfType(ValueType t) noexcept {
+  return t == ValueType::kTimestamp || t == ValueType::kDatetime ||
+         t == ValueType::kInterval;
+}
+
+[[nodiscard]] std::optional<int64_t> CanonicalDoubleFilterKey(
+    double value) noexcept {
+  if (std::isnan(value)) {
+    return std::nullopt;
+  }
+  const uint64_t bits =
+      (value == 0.0) ? uint64_t{0} : std::bit_cast<uint64_t>(value);
+  return static_cast<int64_t>(bits);
+}
+
+[[nodiscard]] bool RejectByteOrTemporalRuntimeFilter(
+    const RuntimeFilterGroup& grp, ValueType col_type,
+    const Value& v) noexcept {
+  if (grp.RejectsAll()) {
+    return true;
+  }
+  if (v.IsNull()) {
+    return true;
+  }
+  if (col_type == ValueType::kVarChar || col_type == ValueType::kBytes) {
+    return v.type == col_type && grp.RejectString(v.value.varchar_value);
+  }
+  if (IsMemcomparableByteRfType(col_type) && v.type == col_type) {
+    if ((col_type == ValueType::kTimestamp ||
+         col_type == ValueType::kDatetime) &&
+        !v.value.timestamp_value.IsValid()) {
+      return false;
+    }
+    std::array<char,
+               1 + std::max(kTimestampSerializedSize, kIntervalSerializedSize)>
+        buf{};
+    const size_t n = v.EncodeMemcomparableFormatTo(buf.data());
+    return grp.RejectString(std::string_view(buf.data(), n));
+  }
+  return false;
+}
+
 bool ParallelTableScanSource::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
@@ -1846,6 +1888,37 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
         {.group = group, .table_col = tcol, .output_col = column});
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
                                 group);
+    return true;
+  }
+  if (declared == ValueType::kBytes || IsMemcomparableByteRfType(declared)) {
+    if ((!group->HasStringFilter() && !group->RejectsAll()) ||
+        (group->HasStringFilter() && group->StringCaseInsensitive()) ||
+        (type != ValueType::kNull && type != declared) ||
+        varchar_runtime_filters_.size() >= 7) {
+      return false;
+    }
+    varchar_runtime_filters_.push_back(
+        {.group = group, .table_col = tcol, .output_col = column});
+    RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
+                                group);
+    return true;
+  }
+  if (declared == ValueType::kDouble) {
+    // Reject MinMax/bounded int filters on IEEE-754 bits (negative doubles
+    // invert signed int64 order) and string filters (no shared encoding).
+    if ((!group->RejectsAll() &&
+         (group->HasStringFilter() || group->has_bounds() ||
+          group->Has(RuntimeFilterKind::kMinMax))) ||
+        (type != ValueType::kNull && type != ValueType::kDouble) ||
+        runtime_filters_.size() >= 8) {
+      return false;
+    }
+    runtime_filters_.push_back({.group = group,
+                                .table_col = tcol,
+                                .output_col = column,
+                                .type = ValueType::kDouble});
+    RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, false,
+                                false, group);
     return true;
   }
   if ((declared != ValueType::kInt64 && declared != ValueType::kDate &&
@@ -2579,16 +2652,24 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
 }
 
 void ParallelTableScanSource::AttachFiltersToIterator(Iterator* iter) const {
-  for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
-    const auto& rf = runtime_filters_[ri];
-    if (ri == 0) {
+  size_t int_ri = 0;
+  for (const auto& rf : runtime_filters_) {
+    if (rf.type == ValueType::kDouble) {
+      continue;
+    }
+    if (int_ri == 0) {
       iter->SetRuntimeFilter(rf.group.get(), rf.table_col, rf.type);
     } else {
       iter->AddExtraRuntimeFilter(rf.group.get(), rf.table_col, rf.type);
     }
+    ++int_ri;
   }
+  const Schema& schema = table_->GetSchema();
   for (const auto& vf : varchar_runtime_filters_) {
-    iter->AddVarcharRuntimeFilter(vf.group.get(), vf.table_col);
+    if (vf.table_col < schema.ColumnCount() &&
+        schema.GetColumn(vf.table_col).Type() == ValueType::kVarChar) {
+      iter->AddVarcharRuntimeFilter(vf.group.get(), vf.table_col);
+    }
   }
   for (const auto& cf : composite_runtime_filters_) {
     std::vector<uint8_t> ci_bytes(cf.case_insensitive.begin(),
@@ -2895,6 +2976,34 @@ Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
         w->filter_sel.clear();
         return;
       }
+      if (col.Type() == ValueType::kDouble) {
+        if (col.IsHeterogeneous() || col.DoubleData().size() < n) {
+          continue;
+        }
+        const double* vals = col.DoubleData().data();
+        const bool has_nulls = HasAnyNullWord(col.NullBitmap());
+        const RuntimeFilterGroup& grp = *rf.group;
+        const size_t before = w->filter_sel.size();
+        size_t out_idx = 0;
+        for (size_t i = 0; i < before; ++i) {
+          const uint32_t r = w->filter_sel[i];
+          if (has_nulls && col.IsNull(r)) {
+            continue;
+          }
+          const std::optional<int64_t> key = CanonicalDoubleFilterKey(vals[r]);
+          if (!key.has_value() || !grp.Reject(*key)) {
+            w->filter_sel[out_idx++] = r;
+          }
+        }
+        if (before > out_idx) {
+          grp.RecordRejected(before - out_idx);
+        }
+        w->filter_sel.resize(out_idx);
+        if (out_idx == 0) {
+          return;
+        }
+        continue;
+      }
       if (col.IsHeterogeneous() || col.IntegerData().size() < n) {
         continue;
       }
@@ -2935,18 +3044,32 @@ Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
         w->filter_sel.clear();
         return;
       }
-      if (col.IsHeterogeneous() || col.Type() != ValueType::kVarChar) {
+      if (col.IsHeterogeneous() || (col.Type() != ValueType::kVarChar &&
+                                    col.Type() != ValueType::kBytes &&
+                                    !IsMemcomparableByteRfType(col.Type()))) {
         continue;
       }
       const bool has_nulls = HasAnyNullWord(col.NullBitmap());
       const RuntimeFilterGroup& grp = *vf.group;
       const size_t before = w->filter_sel.size();
       size_t out_idx = 0;
-      for (size_t i = 0; i < before; ++i) {
-        const uint32_t r = w->filter_sel[i];
-        if ((!has_nulls || !col.IsNull(r)) &&
-            !grp.RejectString(col.StringViewAt(r))) {
-          w->filter_sel[out_idx++] = r;
+      if (col.Type() == ValueType::kVarChar ||
+          col.Type() == ValueType::kBytes) {
+        for (size_t i = 0; i < before; ++i) {
+          const uint32_t r = w->filter_sel[i];
+          if ((!has_nulls || !col.IsNull(r)) &&
+              !grp.RejectString(col.StringViewAt(r))) {
+            w->filter_sel[out_idx++] = r;
+          }
+        }
+      } else {
+        for (size_t i = 0; i < before; ++i) {
+          const uint32_t r = w->filter_sel[i];
+          if ((!has_nulls || !col.IsNull(r)) &&
+              !RejectByteOrTemporalRuntimeFilter(grp, col.Type(),
+                                                 col.ValueAt(r))) {
+            w->filter_sel[out_idx++] = r;
+          }
         }
       }
       if (before > out_idx) {
@@ -4269,7 +4392,6 @@ bool EvalLSTableBlockFilter(
         }
         const bool has_dict_str = cb.dict != nullptr && cb.dict->active &&
                                   cb.dict_codes.size() >= r0 + take;
-        const bool has_flat_str = cb.VarcharEnds().size() >= r0 + take;
         if (has_dict_str) {
           const size_t entry_count = cb.dict->StringEntryCount();
           std::array<uint8_t, 256> code_ok{};
@@ -4395,7 +4517,7 @@ bool EvalLSTableBlockFilter(
   }
   if (apply_runtime_filters) {
     for (const auto& rf : runtime_filters) {
-      if (rf.group == nullptr) {
+      if (rf.group == nullptr || rf.type == ValueType::kDouble) {
         continue;
       }
       const size_t before = first ? take : out_sel->size();
@@ -4599,11 +4721,6 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
             lo = sum->int_min;
             hi = sum->int_max;
             have = true;
-          } else if (cb.is_unsigned) {
-            if (static_cast<uint64_t>(sum->int_min) < static_cast<uint64_t>(lo))
-              lo = sum->int_min;
-            if (static_cast<uint64_t>(sum->int_max) > static_cast<uint64_t>(hi))
-              hi = sum->int_max;
           } else {
             lo = std::min(lo, sum->int_min);
             hi = std::max(hi, sum->int_max);
@@ -4619,7 +4736,7 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
   auto block_rejected_by_rf = [&](const LSTablePageBlock& blk,
                                   uint32_t slice_rows) -> bool {
     for (const auto& rf : runtime_filters_) {
-      if (rf.group == nullptr) {
+      if (rf.group == nullptr || rf.type == ValueType::kDouble) {
         continue;
       }
       if (rf.group->RejectsAll()) {
@@ -5106,18 +5223,24 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
     return NextBatchLSTableFast(ctx, worker_id, out, max_rows, weights);
   }
   Transaction& txn = ctx->txn->txn_;
-  const bool use_typed_fast_path = typed_decode_ok_ &&
-                                   varchar_runtime_filters_.empty() &&
-                                   composite_runtime_filters_.empty();
+  const bool has_double_rf = std::ranges::any_of(
+      runtime_filters_,
+      [](const auto& rf) { return rf.type == ValueType::kDouble; });
+  const bool use_typed_fast_path =
+      typed_decode_ok_ && varchar_runtime_filters_.empty() &&
+      composite_runtime_filters_.empty() && !has_double_rf;
 
   ScanBatchedRejectCounts varchar_rejected;
   ScanBatchedRejectCounts composite_rejected;
+  std::array<uint64_t, 8> double_rejected{};
   struct RejectFlushGuard {
     RejectFlushGuard(ScanBatchedRejectCounts& vc_in,
                      ScanBatchedRejectCounts& cc_in,
+                     std::array<uint64_t, 8>& dc_in,
                      const std::vector<VarcharRuntimeFilterEntry>& vf_in,
-                     const std::vector<CompositeRuntimeFilterEntry>& cf_in)
-        : vc(vc_in), cc(cc_in), vf(vf_in), cf(cf_in) {}
+                     const std::vector<CompositeRuntimeFilterEntry>& cf_in,
+                     const std::vector<IntRuntimeFilterEntry>& rf_in)
+        : vc(vc_in), cc(cc_in), dc(dc_in), vf(vf_in), cf(cf_in), rf(rf_in) {}
     RejectFlushGuard(const RejectFlushGuard&) = delete;
     RejectFlushGuard& operator=(const RejectFlushGuard&) = delete;
     RejectFlushGuard(RejectFlushGuard&&) = delete;
@@ -5129,13 +5252,21 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
       if (!cf.empty()) {
         cc.Flush(cf);
       }
+      for (size_t i = 0; i < rf.size() && i < dc.size(); ++i) {
+        if (dc[i] > 0 && rf[i].group != nullptr) {
+          rf[i].group->RecordRejected(dc[i]);
+        }
+      }
     }
     ScanBatchedRejectCounts& vc;
     ScanBatchedRejectCounts& cc;
+    std::array<uint64_t, 8>& dc;
     const std::vector<VarcharRuntimeFilterEntry>& vf;
     const std::vector<CompositeRuntimeFilterEntry>& cf;
-  } reject_flush_guard(varchar_rejected, composite_rejected,
-                       varchar_runtime_filters_, composite_runtime_filters_);
+    const std::vector<IntRuntimeFilterEntry>& rf;
+  } reject_flush_guard(varchar_rejected, composite_rejected, double_rejected,
+                       varchar_runtime_filters_, composite_runtime_filters_,
+                       runtime_filters_);
 
   auto retire_invalid_iter = [&]() -> Status {
     const Status st = w.iter->GetStatus();
@@ -5220,8 +5351,16 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
       out->Reset(output_schema_, std::min(max_rows, kDefaultVectorSize));
       chunk_initialized = true;
     }
+    const Schema& table_schema = table_->GetSchema();
+    const bool has_non_varchar_vf = std::ranges::any_of(
+        varchar_runtime_filters_, [&](const VarcharRuntimeFilterEntry& vf) {
+          return vf.table_col < table_schema.ColumnCount() &&
+                 table_schema.GetColumn(vf.table_col).Type() !=
+                     ValueType::kVarChar;
+        });
+    const bool iter_enforces_varchar = w.iter->EnforcesVarcharRuntimeFilters();
     const bool check_vf = !varchar_runtime_filters_.empty() &&
-                          !w.iter->EnforcesVarcharRuntimeFilters();
+                          (has_non_varchar_vf || !iter_enforces_varchar);
     const bool check_cf = !composite_runtime_filters_.empty() &&
                           !w.iter->EnforcesCompositeRuntimeFilters();
     while (w.iter->IsValid() && out->Size() < max_rows) {
@@ -5234,13 +5373,46 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
       }
       ++(*w.iter);
       bool rejected = false;
-      if (check_vf) {
+      if (has_double_rf) {
+        for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
+          const IntRuntimeFilterEntry& rf = runtime_filters_[ri];
+          if (rf.type != ValueType::kDouble || rf.group == nullptr) {
+            continue;
+          }
+          if (rf.group->RejectsAll()) {
+            ++double_rejected[ri];
+            rejected = true;
+            break;
+          }
+          if (rf.output_col >= row.Count() || row[rf.output_col].IsNull()) {
+            ++double_rejected[ri];
+            rejected = true;
+            break;
+          }
+          if (row[rf.output_col].type == ValueType::kDouble) {
+            const std::optional<int64_t> key =
+                CanonicalDoubleFilterKey(row[rf.output_col].value.double_value);
+            if (key.has_value() && rf.group->Reject(*key)) {
+              ++double_rejected[ri];
+              rejected = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!rejected && check_vf) {
         for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
           const VarcharRuntimeFilterEntry& vf = varchar_runtime_filters_[vi];
-          if (vf.output_col >= row.Count() || row[vf.output_col].IsNull() ||
-              (row[vf.output_col].type == ValueType::kVarChar &&
-               vf.group->RejectString(
-                   row[vf.output_col].value.varchar_value))) {
+          const ValueType vtype =
+              vf.table_col < table_schema.ColumnCount()
+                  ? table_schema.GetColumn(vf.table_col).Type()
+                  : ValueType::kVarChar;
+          if (vtype == ValueType::kVarChar && iter_enforces_varchar) {
+            continue;
+          }
+          if (vf.output_col >= row.Count() ||
+              RejectByteOrTemporalRuntimeFilter(*vf.group, vtype,
+                                                row[vf.output_col])) {
             varchar_rejected.Add(vi);
             rejected = true;
             break;

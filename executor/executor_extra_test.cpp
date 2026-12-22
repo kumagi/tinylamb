@@ -2938,4 +2938,209 @@ TEST(PaxCodecExecWireTest, C5AllVisibleSummaryPrunesNonNullBlockOnly) {
   }
 }
 
+TEST(ExtendedRuntimeFilterTest, DoubleCanonicalNegZeroNaNAndRejectsMinMax) {
+  const std::string name = "ext_rf_dbl_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("d", ValueType::kDouble)});
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double pos_inf = std::numeric_limits<double>::infinity();
+  const double neg_inf = -pos_inf;
+  const std::vector<Value> vals{Value(0.0),  Value(-0.0),    Value(1.5),
+                                Value(-2.5), Value(pos_inf), Value(neg_inf),
+                                Value(nan),  Value(),        Value(3.25)};
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(w, schema));
+    for (size_t i = 0; i < vals.size(); ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(w.txn_, Row({Value(static_cast<int64_t>(i)), vals[i]}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto r = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(r, "t"));
+
+  // MinMax / string filters must be rejected on kDouble.
+  {
+    std::vector<std::unique_ptr<RuntimeFilter>> mm_parts;
+    mm_parts.push_back(std::make_unique<MinMaxRuntimeFilter>(0, 100, 2));
+    auto mm = std::make_shared<RuntimeFilterGroup>(std::move(mm_parts));
+    ParallelTableScanSource scan(&table, schema);
+    EXPECT_FALSE(scan.AttachRuntimeFilter(mm, 1, ValueType::kDouble));
+
+    StringRuntimeFilterBuilder sb(/*case_insensitive=*/false);
+    sb.Observe("0");
+    auto sf = sb.Build();
+    ASSERT_NE(sf, nullptr);
+    EXPECT_FALSE(scan.AttachRuntimeFilter(sf, 1, ValueType::kDouble));
+  }
+
+  // BlockedBloom built with HashDoubleKey(+0.0, -2.5, +Inf) must keep -0.0
+  // (canonical +0.0 == -0.0), NaN (zero false negatives), and drop NULL/misses.
+  auto bb = BlockedBloomRuntimeFilter::CreateBudgeted(4096, 4096, nullptr,
+                                                      /*split_block=*/true);
+  ASSERT_NE(bb, nullptr);
+  for (const double k : {0.0, -2.5, pos_inf}) {
+    const auto h = BlockedBloomRuntimeFilter::HashDoubleKey(k);
+    ASSERT_TRUE(h.has_value());
+    bb->InsertHash(*h);
+  }
+  ASSERT_TRUE(
+      bb->FinalizeOrDisable(BlockedBloomRuntimeFilter::kDefaultMaxPublishFpr));
+  std::vector<std::unique_ptr<RuntimeFilter>> parts;
+  parts.push_back(std::move(bb));
+  auto rf = std::make_shared<RuntimeFilterGroup>(std::move(parts));
+
+  PipelineContext ctx(&r, QueryMemoryGrant{});
+  ParallelTableScanSource scan(&table, schema);
+  ASSERT_TRUE(scan.AttachRuntimeFilter(rf, 1, ValueType::kDouble));
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  std::vector<int64_t> actual;
+  DataChunk batch;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 1024));
+    if (!more) break;
+    for (size_t i = 0; i < batch.Size(); ++i) {
+      actual.push_back(batch.RowAt(i)[0].value.int_value);
+    }
+  }
+  EXPECT_EQ(actual, (std::vector<int64_t>{0, 1, 3, 4, 6}));
+  EXPECT_EQ(rf->RejectedRows(), 4U);
+
+  // RejectsAll must emit 0 rows on kDouble.
+  std::vector<std::unique_ptr<RuntimeFilter>> empty_parts;
+  empty_parts.push_back(std::make_unique<RejectAllRuntimeFilter>());
+  auto empty_rf = std::make_shared<RuntimeFilterGroup>(std::move(empty_parts));
+  ParallelTableScanSource empty_scan(&table, schema);
+  ASSERT_TRUE(empty_scan.AttachRuntimeFilter(empty_rf, 1, ValueType::kDouble));
+  ASSERT_SUCCESS(empty_scan.Open(&ctx));
+  size_t empty_rows = 0;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more, empty_scan.NextBatch(&ctx, &batch, 1024));
+    if (!more) break;
+    empty_rows += batch.Size();
+  }
+  EXPECT_EQ(empty_rows, 0U);
+  ASSERT_SUCCESS(r.Abort());
+}
+
+TEST(ExtendedRuntimeFilterTest,
+     BytesAndTemporalTypesPreserveExactMatchAndNulls) {
+  const std::string name = "ext_rf_bt_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t",
+      {Column("id", ValueType::kInt64), Column("b", ValueType::kBytes),
+       Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval)});
+
+  const std::string b0("a\0b", 3);
+  const std::string b1("a\0c", 3);
+  const std::string b2("AbC", 3);
+  const std::string b3("abc", 3);
+  const Value ts0 = Value::Timestamp({100, 5, 0});
+  const Value ts1 = Value::Timestamp({200, 9, 0});
+  const Value dt0 = Value::Datetime({300, 1, 0});
+  const Value dt1 = Value::Datetime({400, 2, 0});
+  const Value tm0 = Value::TimeFromNanos(1'000'000);
+  const Value tm1 = Value::TimeFromNanos(9'000'000);
+  const Value iv0 = Value::Interval({1, 2, 3});
+  const Value iv1 = Value::Interval({4, 5, 6});
+
+  const std::vector<Row> rows{
+      Row({Value(int64_t{0}), Value::Bytes(b0), ts0, dt0, tm0, iv0}),
+      Row({Value(int64_t{1}), Value::Bytes(b1), ts1, dt1, tm1, iv1}),
+      Row({Value(int64_t{2}), Value::Bytes(b2), ts0, dt1, tm0, iv1}),
+      Row({Value(int64_t{3}), Value::Bytes(b3), ts1, dt0, tm1, iv0}),
+      Row({Value(int64_t{4}), Value(), Value(), Value(), Value(), Value()})};
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(w, schema));
+    for (const Row& row : rows) {
+      ASSERT_SUCCESS(table.Insert(w.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto r = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(r, "t"));
+
+  // Case-insensitive string filters must be rejected on BYTES & temporal types.
+  {
+    StringRuntimeFilterBuilder ci_sb(/*case_insensitive=*/true);
+    ci_sb.Observe(b2);
+    auto ci_rf = ci_sb.Build();
+    ASSERT_NE(ci_rf, nullptr);
+    ParallelTableScanSource scan(&table, schema);
+    EXPECT_FALSE(scan.AttachRuntimeFilter(ci_rf, 1, ValueType::kBytes));
+    EXPECT_FALSE(scan.AttachRuntimeFilter(ci_rf, 2, ValueType::kTimestamp));
+    EXPECT_FALSE(scan.AttachRuntimeFilter(ci_rf, 3, ValueType::kDatetime));
+    EXPECT_FALSE(scan.AttachRuntimeFilter(ci_rf, 5, ValueType::kInterval));
+  }
+
+  auto run_col_rf = [&](slot_t col, ValueType vt,
+                        const std::shared_ptr<const RuntimeFilterGroup>& rf)
+      -> std::vector<int64_t> {
+    PipelineContext ctx(&r, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&table, schema);
+    EXPECT_TRUE(scan.AttachRuntimeFilter(rf, col, vt))
+        << "col=" << col << " vt=" << static_cast<int>(vt);
+    EXPECT_EQ(scan.Open(&ctx), Status::kSuccess);
+    std::vector<int64_t> ids;
+    DataChunk batch;
+    for (;;) {
+      auto more = scan.NextBatch(&ctx, &batch, 1024);
+      EXPECT_EQ(more.GetStatus(), Status::kSuccess) << more.GetStatus();
+      if (more.GetStatus() != Status::kSuccess || !more.Value()) break;
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        ids.push_back(batch.RowAt(i)[0].value.int_value);
+      }
+    }
+    return ids;
+  };
+
+  StringRuntimeFilterBuilder b_sb(/*case_insensitive=*/false);
+  b_sb.Observe(b0);
+  b_sb.Observe(b2);
+  EXPECT_EQ(run_col_rf(1, ValueType::kBytes, b_sb.Build()),
+            (std::vector<int64_t>{0, 2}));
+
+  StringRuntimeFilterBuilder ts_sb(/*case_insensitive=*/false);
+  ts_sb.Observe(ts0.EncodeMemcomparableFormat());
+  EXPECT_EQ(run_col_rf(2, ValueType::kTimestamp, ts_sb.Build()),
+            (std::vector<int64_t>{0, 2}));
+
+  StringRuntimeFilterBuilder dt_sb(/*case_insensitive=*/false);
+  dt_sb.Observe(dt0.EncodeMemcomparableFormat());
+  EXPECT_EQ(run_col_rf(3, ValueType::kDatetime, dt_sb.Build()),
+            (std::vector<int64_t>{0, 3}));
+
+  RuntimeFilterBuilder tm_b;
+  tm_b.Observe(tm0.value.int_value);
+  EXPECT_EQ(run_col_rf(4, ValueType::kTime, tm_b.Build()),
+            (std::vector<int64_t>{0, 2}));
+
+  StringRuntimeFilterBuilder iv_sb(/*case_insensitive=*/false);
+  iv_sb.Observe(iv0.EncodeMemcomparableFormat());
+  EXPECT_EQ(run_col_rf(5, ValueType::kInterval, iv_sb.Build()),
+            (std::vector<int64_t>{0, 3}));
+
+  // RejectsAll must emit 0 rows on BYTES and TIMESTAMP.
+  std::vector<std::unique_ptr<RuntimeFilter>> empty_parts;
+  empty_parts.push_back(std::make_unique<RejectAllRuntimeFilter>());
+  auto empty_rf = std::make_shared<RuntimeFilterGroup>(std::move(empty_parts));
+  EXPECT_EQ(run_col_rf(1, ValueType::kBytes, empty_rf),
+            (std::vector<int64_t>{}));
+  EXPECT_EQ(run_col_rf(2, ValueType::kTimestamp, empty_rf),
+            (std::vector<int64_t>{}));
+
+  ASSERT_SUCCESS(r.Abort());
+}
+
 }  // namespace tinylamb
