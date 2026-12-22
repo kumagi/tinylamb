@@ -957,10 +957,12 @@ void InitCommittedRowPageLinks(RowPage& rp, page_id_t prev_pid,
 
 LsmSortedRun MakeSortedRun(uint64_t gen, uint64_t run_id, uint64_t cnt,
                            bool tombs, Vec<LsmRunBlockMeta> blocks,
-                           SP<const ManagedLsmFile> file = {}) {
+                           SP<const ManagedLsmFile> file = {},
+                           uint64_t tomb_count = 0) {
   return {.generation = gen,
           .run_id = run_id,
           .entry_count = cnt,
+          .tombstone_count = std::min(tomb_count, cnt),
           .has_tombstones = tombs,
           .blocks = std::move(blocks),
           .file = std::move(file)};
@@ -994,9 +996,15 @@ void LsmTreeState::SetCommittedEntryLocked(std::string key,
       committed_mem.try_emplace(std::move(key), std::move(entry));
   if (!inserted) {
     committed_mem_bytes -= CommittedEntryBytes(it->first, it->second);
+    if (it->second.deleted) {
+      --committed_mem_tombstones;
+    }
     it->second = std::move(entry);
   }
   committed_mem_bytes += CommittedEntryBytes(it->first, it->second);
+  if (it->second.deleted) {
+    ++committed_mem_tombstones;
+  }
 }
 
 void LsmTreeState::MoveCommittedToImmutableLocked() noexcept {
@@ -1004,6 +1012,7 @@ void LsmTreeState::MoveCommittedToImmutableLocked() noexcept {
   immutable_mem = std::move(committed_mem);
   committed_mem.clear();
   immutable_mem_bytes = std::exchange(committed_mem_bytes, 0);
+  immutable_mem_tombstones = std::exchange(committed_mem_tombstones, 0);
   immutable_mutations_since_flush =
       std::exchange(committed_mutations_since_flush, 0);
 }
@@ -1012,6 +1021,7 @@ void LsmTreeState::ClearImmutableLocked() noexcept {
   ++next_generation;
   immutable_mem.clear();
   immutable_mem_bytes = 0;
+  immutable_mem_tombstones = 0;
   immutable_mutations_since_flush = 0;
 }
 
@@ -1022,6 +1032,9 @@ void LsmTreeState::RestoreImmutableToCommittedLocked() {
     auto [it, inserted] = committed_mem.try_emplace(k, std::move(c));
     if (inserted) {
       committed_mem_bytes += CommittedEntryBytes(it->first, it->second);
+      if (it->second.deleted) {
+        ++committed_mem_tombstones;
+      }
     }
   }
   committed_mutations_since_flush += immutable_mutations_since_flush;
@@ -1030,10 +1043,14 @@ void LsmTreeState::RestoreImmutableToCommittedLocked() {
 
 void LsmTreeState::AppendRunLocked(LsmSortedRun run) {
   const size_t bytes = RunBytes(run);
+  const uint64_t disk_bytes = run.DiskBytes();
   const uint64_t entries = run.entry_count;
+  const uint64_t tombs = run.tombstone_count;
   runs.push_back(std::move(run));
   runs_bytes += bytes;
+  runs_disk_bytes += disk_bytes;
   runs_entry_count += entries;
+  runs_tombstone_count += tombs;
   dirty_since_checkpoint = true;
 }
 
@@ -1044,17 +1061,23 @@ void LsmTreeState::ReplaceRunRangeLocked(
   }
   for (size_t i = start_idx; i < start_idx + count; ++i) {
     runs_bytes -= RunBytes(runs[i]);
+    runs_disk_bytes -= runs[i].DiskBytes();
     runs_entry_count -= runs[i].entry_count;
+    runs_tombstone_count -= runs[i].tombstone_count;
   }
   const auto erase_begin = runs.begin() + static_cast<ptrdiff_t>(start_idx);
   runs.erase(erase_begin, erase_begin + static_cast<ptrdiff_t>(count));
   if (replacement.has_value() && !replacement->blocks.empty()) {
     const size_t bytes = RunBytes(*replacement);
+    const uint64_t disk_bytes = replacement->DiskBytes();
     const uint64_t entries = replacement->entry_count;
+    const uint64_t tombs = replacement->tombstone_count;
     runs.insert(runs.begin() + static_cast<ptrdiff_t>(start_idx),
                 std::move(*replacement));
     runs_bytes += bytes;
+    runs_disk_bytes += disk_bytes;
     runs_entry_count += entries;
+    runs_tombstone_count += tombs;
   }
   dirty_since_checkpoint = true;
 }
@@ -1062,13 +1085,17 @@ void LsmTreeState::ReplaceRunRangeLocked(
 void LsmTreeState::ClearAllEntriesLocked() noexcept {
   memtable.clear();
   memtable_bytes = 0;
+  memtable_tombstones = 0;
   committed_mem.clear();
   committed_mem_bytes = 0;
+  committed_mem_tombstones = 0;
   committed_mutations_since_flush = 0;
   ClearImmutableLocked();
   runs.clear();
   runs_bytes = 0;
+  runs_disk_bytes = 0;
   runs_entry_count = 0;
+  runs_tombstone_count = 0;
   dirty_since_checkpoint = true;
 }
 
@@ -1469,7 +1496,7 @@ Status PageManager::FlushTreeCommittedMemToDisk(page_id_t /*tree_id*/,
     return open_st;
   }
   Vec<LsmRunBlockMeta> out_blocks;
-  uint64_t entry_count = 0, append_start = 0;
+  uint64_t entry_count = 0, tombstone_count = 0, append_start = 0;
   bool has_tombstones = false;
   Status write_st = kOk;
   std::unique_lock append_lk(lsm_append_mu_);
@@ -1492,7 +1519,7 @@ Status PageManager::FlushTreeCommittedMemToDisk(page_id_t /*tree_id*/,
           ++it;
           return true;
         },
-        &out_blocks, &entry_count, &has_tombstones);
+        &out_blocks, &entry_count, &has_tombstones, &tombstone_count);
   }
   if (write_st != kOk) {
     TruncateLsmTailSafe(append_start, nullptr);
@@ -1500,9 +1527,9 @@ Status PageManager::FlushTreeCommittedMemToDisk(page_id_t /*tree_id*/,
     rollback_immutable();
     return write_st;
   }
-  LsmSortedRun flushed =
-      MakeSortedRun(run_gen, next_lsm_run_id_.fetch_add(1, kRel), entry_count,
-                    has_tombstones, std::move(out_blocks), run_file);
+  LsmSortedRun flushed = MakeSortedRun(
+      run_gen, next_lsm_run_id_.fetch_add(1, kRel), entry_count, has_tombstones,
+      std::move(out_blocks), run_file, tombstone_count);
   size_t num_runs = 0;
   bool published = false;
   {
@@ -1570,16 +1597,16 @@ Status PageManager::CompactTreeRunsToDisk(page_id_t /*tree_id*/,
   }
   const Vec<LsmRunSpec> specs = BuildRunSpecs(runs_snap);
   Vec<LsmRunBlockMeta> out_blocks;
-  uint64_t entry_count = 0, append_start = 0;
+  uint64_t entry_count = 0, tombstone_count = 0, append_start = 0;
   bool has_tombstones = false;
   SP<const ManagedLsmFile> run_file;
   std::unique_lock append_lk(lsm_append_mu_);
   AcquireLsmAppendWindow(&append_start, &run_file);
   const int compact_fd = run_file ? run_file->fd : -1;
-  Status merge_st =
-      MergeLsmSourcesToFd(compact_fd, lsm_file_mu_, compact_fd, lsm_file_mu_,
-                          &lsm_append_offset_, lsm_cache_, specs, nullptr,
-                          eff_drop, &out_blocks, &entry_count, &has_tombstones);
+  Status merge_st = MergeLsmSourcesToFd(
+      compact_fd, lsm_file_mu_, compact_fd, lsm_file_mu_, &lsm_append_offset_,
+      lsm_cache_, specs, nullptr, eff_drop, &out_blocks, &entry_count,
+      &has_tombstones, &tombstone_count);
   if (merge_st != kOk) {
     TruncateLsmTailSafe(append_start, run_file);
     append_lk.unlock();
@@ -1589,7 +1616,7 @@ Status PageManager::CompactTreeRunsToDisk(page_id_t /*tree_id*/,
   }
   LsmSortedRun compacted = MakeSortedRun(
       compact_gen, next_lsm_run_id_.fetch_add(1, kRel), entry_count,
-      has_tombstones, std::move(out_blocks), run_file);
+      has_tombstones, std::move(out_blocks), run_file, tombstone_count);
   bool published = false;
   {
     std::unique_lock tree_lk(tree->mutex);
@@ -3743,7 +3770,22 @@ PageManager::LsmTreeApproxStats PageManager::LsmApproxStats(
       static_cast<uint64_t>(tree->committed_mem.size()) +
       static_cast<uint64_t>(tree->immutable_mem.size()) +
       static_cast<uint64_t>(tree->memtable.size());
-  return {mem_entries + tree->runs_entry_count, tree->runs.size()};
+  const uint64_t total_entries = mem_entries + tree->runs_entry_count;
+  const uint64_t total_tombs =
+      std::min(total_entries,
+               tree->committed_mem_tombstones + tree->immutable_mem_tombstones +
+                   tree->memtable_tombstones + tree->runs_tombstone_count);
+  const uint64_t size_bytes = tree->runs_disk_bytes +
+                              static_cast<uint64_t>(tree->committed_mem_bytes) +
+                              static_cast<uint64_t>(tree->immutable_mem_bytes) +
+                              static_cast<uint64_t>(tree->memtable_bytes);
+  return {
+      .approximate_entries = total_entries,
+      .run_count = tree->runs.size(),
+      .tombstone_count = total_tombs,
+      .level_count = static_cast<uint16_t>(tree->runs.empty() ? 0 : 1),
+      .size_bytes = size_bytes,
+  };
 }
 
 size_t PageManager::LsmEstimateRangeCount(page_id_t tree_id,
@@ -5067,10 +5109,12 @@ Status PageManager::PrepareCheckpointLsmTrees(CheckpointContext* ctx) {
                            .committed_lsn = src.second.committed_lsn};
         return true;
       };
+      uint64_t out_tomb_count = 0;
       merge_st = MergeLsmSourcesToFd(
           lsm_fd_, lsm_file_mu_, ctx->compacted_lsm_fd, ctx->compacted_lsm_mu,
           &ctx->compacted_lsm_offset, lsm_cache_, specs, mem_producer,
-          /*drop_tombstones=*/true, &out_blocks, &out_entries, &out_tombs);
+          /*drop_tombstones=*/true, &out_blocks, &out_entries, &out_tombs,
+          &out_tomb_count);
     }
     if (merge_st != kOk) {
       ctx->tree_ckpts.push_back(std::move(tc));

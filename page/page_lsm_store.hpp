@@ -322,7 +322,8 @@ class LsmRunCursor {
 Status WriteLsmRunStream(int fd, std::mutex& file_mu, uint64_t* append_offset,
                          const std::function<bool(LsmRunEntry*)>& next_entry,
                          std::vector<LsmRunBlockMeta>* blocks_out,
-                         uint64_t* entry_count_out, bool* has_tombstones_out);
+                         uint64_t* entry_count_out, bool* has_tombstones_out,
+                         uint64_t* tombstone_count_out = nullptr);
 
 // Streaming K-way heap merge across `runs` (ordered oldest -> newest) plus an
 // optional newest sorted memory overlay producer (`next_mem_entry`), writing
@@ -333,7 +334,8 @@ Status MergeLsmSourcesToFd(
     std::span<const LsmRunSpec> runs,
     const std::function<bool(LsmRunEntry*)>& next_mem_entry,
     bool drop_tombstones, std::vector<LsmRunBlockMeta>* blocks_out,
-    uint64_t* entry_count_out, bool* has_tombstones_out);
+    uint64_t* entry_count_out, bool* has_tombstones_out,
+    uint64_t* tombstone_count_out = nullptr);
 
 // Lazy ascending/descending view over an LSM tree's visible entries in
 // [begin, end] (empty end = unbounded above).

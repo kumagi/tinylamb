@@ -69,6 +69,9 @@ struct LsmSortedRun {
   uint64_t generation{0};
   uint64_t run_id{0};
   uint64_t entry_count{0};
+  // In-memory tombstone count (subset of entry_count; not persisted in v7
+  // checkpoints because checkpoint merges run with drop_tombstones=true).
+  uint64_t tombstone_count{0};
   bool has_tombstones{false};  // Recorded by stream writer; unused by readers.
   std::vector<LsmRunBlockMeta> blocks{};
   std::shared_ptr<const ManagedLsmFile> file{};
@@ -116,7 +119,12 @@ struct LsmTreeState {
   size_t immutable_mem_bytes{0};
   size_t immutable_mutations_since_flush{0};
   size_t runs_bytes{0};
+  uint64_t runs_disk_bytes{0};
   uint64_t runs_entry_count{0};
+  uint64_t runs_tombstone_count{0};
+  uint64_t committed_mem_tombstones{0};
+  uint64_t immutable_mem_tombstones{0};
+  uint64_t memtable_tombstones{0};
 
   // Live MemTable (only active uncommitted mutations).
   std::map<std::string, MemEntry, std::less<>> memtable;
@@ -150,9 +158,15 @@ struct LsmTreeState {
       it = memtable.emplace(std::string(key), MemEntry{}).first;
     } else {
       memtable_bytes -= MemEntryBytes(it->first, it->second);
+      if (it->second.deleted) {
+        --memtable_tombstones;
+      }
     }
     std::forward<Fn>(fn)(it->second);
     memtable_bytes += MemEntryBytes(it->first, it->second);
+    if (it->second.deleted) {
+      ++memtable_tombstones;
+    }
   }
 
   template <typename Fn>
@@ -163,8 +177,14 @@ struct LsmTreeState {
     }
     ++next_generation;  // erase/owner change is lookup-visible (P3834/386)
     memtable_bytes -= MemEntryBytes(it->first, it->second);
+    if (it->second.deleted) {
+      --memtable_tombstones;
+    }
     if (fn(it->second)) {
       memtable_bytes += MemEntryBytes(it->first, it->second);
+      if (it->second.deleted) {
+        ++memtable_tombstones;
+      }
     } else {
       memtable.erase(it);
     }
@@ -335,6 +355,9 @@ class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   struct LsmTreeApproxStats {
     uint64_t approximate_entries{0};
     size_t run_count{0};
+    uint64_t tombstone_count{0};  // Subset of approximate_entries.
+    uint16_t level_count{0};      // 0 when no disk runs, 1 for size-tiered.
+    uint64_t size_bytes{0};       // On-disk SSTable bytes + memtable estimate.
   };
   // O(1) snapshot of memtable sizes + maintained runs_entry_count and run count
   // (no iteration or I/O). Same lock order as LsmEstimateRangeCount.

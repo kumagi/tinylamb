@@ -167,15 +167,19 @@ auto FindCovering(auto& m, page_id_t pid) noexcept {
 }
 Status WriteRunLoop(int fd, std::mutex& file_mu, uint64_t* append_offset,
                     MetaVec* blocks_out, uint64_t* count_out, bool* tomb_out,
-                    auto&& pull) {
+                    uint64_t* tomb_count_out, auto&& pull) {
   blocks_out->clear();
   *count_out = 0;
   *tomb_out = false;
+  if (tomb_count_out != nullptr) {
+    *tomb_count_out = 0;
+  }
   std::vector<string> fkeys;
   MetaVec pending;
   string buf, io_buf, last_key;
   lsn_t last_lsn = 0;
   uint64_t total = 0;
+  uint64_t tomb_total = 0;
   uint32_t cnt = 0;
   const bool v2 = !platform::EnvTruthy("TINYLAMB_LSM_RUN_FORMAT_V1");
   bool bv2 = v2, has_prev = false, has_tomb = false;
@@ -252,7 +256,10 @@ Status WriteRunLoop(int fd, std::mutex& file_mu, uint64_t* append_offset,
       RETURN_IF_FAIL(flush(false));
       reset(false);
     }
-    has_tomb = has_tomb || e.deleted;
+    if (e.deleted) {
+      has_tomb = true;
+      ++tomb_total;
+    }
     // Include tombstones so range filters never mask deletes of older runs.
     if (fkeys.size() == cnt && kl <= 128) {
       fkeys.push_back(e.key);
@@ -277,6 +284,9 @@ Status WriteRunLoop(int fd, std::mutex& file_mu, uint64_t* append_offset,
     }
   }
   RETURN_IF_FAIL(flush(true));
+  if (tomb_count_out != nullptr) {
+    *tomb_count_out = tomb_total;
+  }
   return *count_out = total, *tomb_out = has_tomb, kOk;
 }
 StatusOr<BlockPtr> LoadAndDecodeLsmBlock(int fd, std::mutex& file_mu,
@@ -671,9 +681,11 @@ Status LsmRunCursor::Prev() {
 Status WriteLsmRunStream(int fd, std::mutex& file_mu, uint64_t* append_offset,
                          const std::function<bool(LsmRunEntry*)>& next_entry,
                          MetaVec* blocks_out, uint64_t* count_out,
-                         bool* has_tombstones_out) {
+                         bool* has_tombstones_out,
+                         uint64_t* tombstone_count_out) {
   return WriteRunLoop(
       fd, file_mu, append_offset, blocks_out, count_out, has_tombstones_out,
+      tombstone_count_out,
       [&](LsmRunEntry* e, bool* more) { return *more = next_entry(e), kOk; });
 }
 Status MergeLsmSourcesToFd(
@@ -682,7 +694,7 @@ Status MergeLsmSourcesToFd(
     std::span<const LsmRunSpec> runs,
     const std::function<bool(LsmRunEntry*)>& next_mem_entry,
     bool drop_tombstones, MetaVec* blocks_out, uint64_t* count_out,
-    bool* has_tombstones_out) {
+    bool* has_tombstones_out, uint64_t* tombstone_count_out) {
   using Item = std::pair<string_view, size_t>;
   auto cmp = [](const Item& a, const Item& b) {
     return a.first != b.first ? a.first > b.first : a.second < b.second;
@@ -733,7 +745,7 @@ Status MergeLsmSourcesToFd(
     return *more = false, kOk;
   };
   return WriteRunLoop(out_fd, out_file_mu, out_append_offset, blocks_out,
-                      count_out, has_tombstones_out, pull);
+                      count_out, has_tombstones_out, tombstone_count_out, pull);
 }
 
 }  // namespace tinylamb

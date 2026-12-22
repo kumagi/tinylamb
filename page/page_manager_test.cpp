@@ -4442,5 +4442,94 @@ TEST_F(PageManagerTest,
   ASSERT_SUCCESS(writer.Abort());
 }
 
+TEST_F(PageManagerTest, LsmApproxStatsTracksTombstonesLevelsAndSizeBytes) {
+  pm_->SetBufferPoolLimitBytesForTest(size_t{2} << 20);
+  constexpr page_id_t kTree = 994412;
+  constexpr int kBatch = 1200;
+  constexpr int kDeletes = 1000;
+  const auto make_key = [](int id) {
+    std::array<char, 16> buf{};
+    std::snprintf(buf.data(), buf.size(), "key_%06d", id);
+    return std::string(buf.data());
+  };
+  const auto empty = pm_->LsmApproxStats(kTree);
+  EXPECT_EQ(empty.approximate_entries, 0U);
+  EXPECT_EQ(empty.tombstone_count, 0U);
+  EXPECT_EQ(empty.run_count, 0U);
+  EXPECT_EQ(empty.level_count, 0U);
+  EXPECT_EQ(empty.size_bytes, 0U);
+
+  {
+    Transaction seed = tm_->Begin();
+    for (int i = 0; i < kBatch; ++i) {
+      ASSERT_SUCCESS(pm_->LsmInsert(seed, kTree, make_key(i), "value_payload"));
+    }
+    const auto uncommitted = pm_->LsmApproxStats(kTree);
+    EXPECT_EQ(uncommitted.approximate_entries, static_cast<uint64_t>(kBatch));
+    EXPECT_EQ(uncommitted.tombstone_count, 0U);
+    EXPECT_GT(uncommitted.size_bytes, 0U);
+    ASSERT_SUCCESS(seed.PreCommit());
+  }
+  pm_->FlushLsmBuffersForTest(kTree);
+
+  const auto after_flush1 = pm_->LsmApproxStats(kTree);
+  EXPECT_EQ(after_flush1.approximate_entries, static_cast<uint64_t>(kBatch));
+  EXPECT_EQ(after_flush1.tombstone_count, 0U);
+  ASSERT_EQ(after_flush1.run_count, 1U);
+  EXPECT_EQ(after_flush1.level_count, 1U);
+  EXPECT_GT(after_flush1.size_bytes, 0U);
+
+  {
+    Transaction aborted = tm_->Begin();
+    ASSERT_SUCCESS(pm_->LsmDelete(aborted, kTree, make_key(0)));
+    ASSERT_SUCCESS(pm_->LsmDelete(aborted, kTree, make_key(1)));
+    const auto during_del = pm_->LsmApproxStats(kTree);
+    EXPECT_EQ(during_del.tombstone_count, 2U);
+    EXPECT_LE(during_del.tombstone_count, during_del.approximate_entries);
+    ASSERT_SUCCESS(aborted.Abort());
+  }
+  EXPECT_EQ(pm_->LsmApproxStats(kTree).tombstone_count, 0U);
+
+  {
+    Transaction del = tm_->Begin();
+    for (int i = 0; i < kDeletes; ++i) {
+      ASSERT_SUCCESS(pm_->LsmDelete(del, kTree, make_key(i)));
+    }
+    ASSERT_SUCCESS(del.PreCommit());
+  }
+  EXPECT_EQ(pm_->LsmApproxStats(kTree).tombstone_count,
+            static_cast<uint64_t>(kDeletes));
+  pm_->FlushLsmBuffersForTest(kTree);
+
+  const auto after_flush2 = pm_->LsmApproxStats(kTree);
+  ASSERT_EQ(after_flush2.run_count, 2U);
+  EXPECT_EQ(after_flush2.approximate_entries,
+            static_cast<uint64_t>(kBatch + kDeletes));
+  EXPECT_EQ(after_flush2.tombstone_count, static_cast<uint64_t>(kDeletes));
+  EXPECT_EQ(after_flush2.level_count, 1U);
+  EXPECT_GT(after_flush2.size_bytes, after_flush1.size_bytes);
+
+  // Two more comparable-size flushes reach kCompactionThreshold (4) and merge
+  // from start_idx == 0, dropping tombstones.
+  for (int batch = 0; batch < 2; ++batch) {
+    Transaction ins = tm_->Begin();
+    for (int i = 0; i < kBatch; ++i) {
+      const int id = 10000 + (batch * kBatch) + i;
+      ASSERT_SUCCESS(pm_->LsmInsert(ins, kTree, make_key(id), "value_payload"));
+    }
+    ASSERT_SUCCESS(ins.PreCommit());
+    pm_->FlushLsmBuffersForTest(kTree);
+  }
+
+  const auto after_compact = pm_->LsmApproxStats(kTree);
+  EXPECT_GE(after_compact.run_count, 1U);
+  EXPECT_LT(after_compact.run_count, LsmTreeState::kCompactionThreshold);
+  EXPECT_EQ(after_compact.approximate_entries,
+            static_cast<uint64_t>((3 * kBatch) - kDeletes));
+  EXPECT_EQ(after_compact.tombstone_count, 0U);
+  EXPECT_EQ(after_compact.level_count, 1U);
+  EXPECT_GT(after_compact.size_bytes, 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb
