@@ -660,14 +660,17 @@ inline void SetCallMemoryEffects(llvm::CallInst* call,
   call->setMemoryEffects(effects);
 }
 
-// Restricts IR-visible memory (ArgMem and Other) while keeping InaccessibleMem
-// and any LLVM 20/21+ auxiliary locations (such as ErrnoMem) as ModRef without
-// naming version-specific IRMemLocation enumerators.
-inline llvm::MemoryEffects HelperMemoryEffects(llvm::ModRefInfo arg_mem,
-                                               llvm::ModRefInfo other_mem) {
-  return llvm::MemoryEffects::unknown()
+// Builds explicit per-location MemoryEffects starting from none() so helpers
+// do not implicitly claim ModRef on InaccessibleMem, ErrnoMem, or TargetMem.
+inline llvm::MemoryEffects HelperMemoryEffects(
+    llvm::ModRefInfo arg_mem, llvm::ModRefInfo other_mem,
+    llvm::ModRefInfo inaccessible_mem = llvm::ModRefInfo::NoModRef,
+    llvm::ModRefInfo errno_mem = llvm::ModRefInfo::NoModRef) {
+  return llvm::MemoryEffects::none()
       .getWithModRef(llvm::IRMemLocation::ArgMem, arg_mem)
-      .getWithModRef(llvm::IRMemLocation::Other, other_mem);
+      .getWithModRef(llvm::IRMemLocation::Other, other_mem)
+      .getWithModRef(llvm::IRMemLocation::InaccessibleMem, inaccessible_mem)
+      .getWithModRef(llvm::IRMemLocation::ErrnoMem, errno_mem);
 }
 
 struct IrUnit {
@@ -717,7 +720,8 @@ struct IrUnit {
   [[nodiscard]] llvm::Function* DeclareHelper(
       llvm::StringRef name, llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args,
       llvm::MemoryEffects effects, llvm::ArrayRef<unsigned> readonly_args = {},
-      llvm::ArrayRef<unsigned> nocapture_args = {}) const {
+      llvm::ArrayRef<unsigned> nocapture_args = {},
+      bool no_sync_no_free = false) const {
     if (auto* existing = mod->getFunction(name)) {
       return existing;
     }
@@ -725,6 +729,10 @@ struct IrUnit {
                         readonly_args, {}, nocapture_args);
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::WillReturn);
+    if (no_sync_no_free) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->addFnAttr(llvm::Attribute::NoFree);
+    }
     SetFunctionMemoryEffects(fn, effects);
     return fn;
   }

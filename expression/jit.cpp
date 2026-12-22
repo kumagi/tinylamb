@@ -2759,7 +2759,8 @@ Val* EmitMemcmp(IrUnit& u, Val* lhs, Val* rhs, Val* len) {
   auto* size_type = u.b.getIntNTy(8 * sizeof(size_t));
   auto* callee = u.DeclareHelper(
       "memcmp", u.i32, {u.ptr, u.ptr, size_type},
-      llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref), {0, 1}, {0, 1});
+      llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref), {0, 1}, {0, 1},
+      /*no_sync_no_free=*/true);
   return u.b.CreateCall(callee,
                         {lhs, rhs, u.b.CreateZExtOrTrunc(len, size_type)});
 }
@@ -3124,6 +3125,14 @@ extern "C" JitWordResult TinylambNumericOpPtr(
     uint32_t tags, uint32_t signature, const Numeric128* lhs,
     const Numeric128* rhs, uint64_t lhs_null, uint64_t rhs_null,
     LambStageArena* arena, Numeric128* out_slot) noexcept {
+  // Numeric results must write into the caller-supplied `out_slot` rather than
+  // allocating into arena slabs so the declaration's `Other = Ref` memory
+  // effect holds unconditionally.
+  const auto result = static_cast<ValueType>((signature >> 16) & 255);
+  if (result == ValueType::kNumeric && out_slot == nullptr) {
+    if (arena) arena->RecordFailure(StatusCode::kCorrupt);
+    return {0, 2};
+  }
   return TinylambNumericOpImpl(tags, signature, std::bit_cast<uint64_t>(lhs),
                                std::bit_cast<uint64_t>(rhs), lhs_null, rhs_null,
                                arena, out_slot);
@@ -3476,6 +3485,7 @@ K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
 template <typename ReplayFn>
 void EmitK5bWindow3Commit(IrUnit& u, LFn* fn, Val* dst, Val* w0_i64,
                           const K5bWindowState& s, BB* oom_bb,
+                          llvm::MemoryEffects exact_mem,
                           ReplayFn&& emit_replay) {
   Val* flags =
       u.Or(u.Sel(s.seen, u.I32(ExactF64Sum::kFlagSeen), u.I32(0)),
@@ -3493,7 +3503,7 @@ void EmitK5bWindow3Commit(IrUnit& u, LFn* fn, Val* dst, Val* w0_i64,
   SetIP(u, win_bb);
   auto* callee = u.DeclareHelper("TinylambExactAddWindow3", u.i64,
                                  {u.ptr, u.i32, u.i64, u.i64, u.i64, u.i32},
-                                 llvm::MemoryEffects::unknown(), {}, {0});
+                                 exact_mem, {}, {0});
   Val* ok = u.b.CreateCall(
       callee, {dst, u.b.CreateTrunc(w0_i64, u.i32), s.l0, s.l1, s.l2, flags});
   CBr(u, u.Eq(ok, u.I64(0)), oom_bb, done_bb, u.UnlikelyWeights());
@@ -3573,7 +3583,11 @@ void CodegenBuilder::EmitStage(
   const auto read_all_mem = jit_detail::HelperMemoryEffects(
       llvm::ModRefInfo::Ref, llvm::ModRefInfo::Ref);
   const auto write_arg_read_other_mem = jit_detail::HelperMemoryEffects(
-      llvm::ModRefInfo::ModRef, llvm::ModRefInfo::Ref);
+      llvm::ModRefInfo::ModRef, llvm::ModRefInfo::Ref, llvm::ModRefInfo::ModRef,
+      llvm::ModRefInfo::ModRef);
+  const auto numeric_ptr_mem = jit_detail::HelperMemoryEffects(
+      llvm::ModRefInfo::ModRef, llvm::ModRefInfo::Ref,
+      llvm::ModRefInfo::ModRef);
   auto literal_like = [](const LambScalar& program,
                          const LambScalar::Inst& inst) {
     return inst.kind == LambScalar::Kind::kBinary &&
@@ -3970,7 +3984,7 @@ void CodegenBuilder::EmitStage(
               "TinylambInSetView", u.void_ty, {u.ptr, u.ptr},
               jit_detail::HelperMemoryEffects(llvm::ModRefInfo::ModRef,
                                               llvm::ModRefInfo::Ref),
-              {0}, {0, 1});
+              {0}, {0, 1}, /*no_sync_no_free=*/true);
           view_fn->addParamAttr(1, llvm::Attribute::WriteOnly);
           u.b.CreateCall(view_fn, {w0, slot});
           Br(u, cont_bb);
@@ -4455,13 +4469,11 @@ void CodegenBuilder::EmitStage(
           auto* callee = u.DeclareHelper(
               "TinylambNumericOpPtr", word_res_ty,
               {u.i32, u.i32, u.ptr, u.ptr, u.i64, u.i64, u.ptr, u.ptr},
-              llvm::MemoryEffects::unknown(), {2, 3}, {2, 3, 6, 7});
+              numeric_ptr_mem, {2, 3}, {2, 3, 6, 7});
           auto* call = u.b.CreateCall(
               callee, {u.I32(tags), u.I32(signature), left.num_ptr,
                        right.num_ptr, u.Z64(left.value.is_null),
                        u.Z64(right.value.is_null), arena_val, out_slot_arg});
-          if (!is_num_arith)
-            jit_detail::SetCallMemoryEffects(call, write_arg_read_other_mem);
           Val* fb_bits = u.b.CreateExtractValue(call, 0);
           Val* fb_code = u.b.CreateExtractValue(call, 1);
           if (is_num_arith) {
@@ -5270,8 +5282,8 @@ void CodegenBuilder::EmitStage(
                   Br(u, sd_bb);
                   SetIP(u, fb_bb);
                   auto* callee = u.DeclareHelper(
-                      "TinylambProbeIn", u.i64, {u.ptr, u.i64},
-                      llvm::MemoryEffects::readOnly(), {0}, {0});
+                      "TinylambProbeIn", u.i64, {u.ptr, u.i64}, read_all_mem,
+                      {0}, {0}, /*no_sync_no_free=*/true);
                   Val* fb_res = u.b.CreateCall(
                       callee,
                       {set, u.b.CreatePtrToInt(child.value.bits, u.i64)});
@@ -5394,9 +5406,9 @@ void CodegenBuilder::EmitStage(
                 res_phi->addIncoming(miss_val, ht_miss);
 
                 SetIP(u, fb_bb);
-                auto* callee =
-                    u.DeclareHelper("TinylambProbeIn", u.i64, {u.ptr, u.i64},
-                                    llvm::MemoryEffects::readOnly(), {0}, {0});
+                auto* callee = u.DeclareHelper(
+                    "TinylambProbeIn", u.i64, {u.ptr, u.i64}, read_all_mem, {0},
+                    {0}, /*no_sync_no_free=*/true);
                 Val* fb_i = u.b.CreateCall(callee, {set, x});
                 Br(u, id_bb);
                 res_phi->addIncoming(fb_i, fb_bb);
@@ -5474,9 +5486,15 @@ void CodegenBuilder::EmitStage(
             const bool distinct = LambScalar::IsDistinct(inst.op);
             const auto compare = distinct ? BO::kEquals : inst.op;
             auto runtime_compare_op = [&](BO cmp_op) -> Val* {
+              // LIKE/NOT LIKE reaches EscapedLikeMatch, which reads an atomic
+              // flag, mutates a thread_local pattern cache, and may allocate
+              // (potentially setting errno on OOM before catching).
+              const auto cmp_mem = jit_detail::HelperMemoryEffects(
+                  llvm::ModRefInfo::Ref, llvm::ModRefInfo::Ref,
+                  llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef);
               auto* callee = u.DeclareHelper("TinylambCompareText", u.i64,
                                              {u.i32, u.i32, u.ptr, u.ptr},
-                                             read_all_mem, {2, 3}, {2, 3});
+                                             cmp_mem, {2, 3}, {2, 3});
               return u.b.CreateCall(
                   callee, {u.I32(static_cast<uint32_t>(cmp_op)), u.I32(mask),
                            lhs.bits, rhs.bits});
@@ -6986,9 +7004,14 @@ void CodegenBuilder::EmitStage(
     // blocks so K5b 3-limb register windows flush once per tile via
     // ExactF64Sum::TryAddWindow3 (zero TinylambExactAddBits in the hot loop).
     if (fused_sum_double) {
+      // EmitStage never accesses dst->wide_ in IR, so ExactF64Sum helpers only
+      // touch ArgMem (dst) and InaccessibleMem (Wide buffer + budget atomics).
+      const auto fused_exact_mem =
+          llvm::MemoryEffects::inaccessibleOrArgMemOnly(
+              llvm::ModRefInfo::ModRef);
       auto* exact_add_bits =
           u.DeclareHelper("TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
-                          llvm::MemoryEffects::unknown(), {}, {0});
+                          fused_exact_mem, {}, {0});
       auto z_k5b = MakeZeroK5bState(u, W);
       auto reduce_k5b = [&](const std::vector<Val*>& s, size_t off) {
         return K5bWindowState{
@@ -7283,7 +7306,8 @@ void CodegenBuilder::EmitStage(
             SetIP(u, commit_bb);
             auto red = reduce_k5b(blk_res, 2);
             EmitK5bWindow3Commit(
-                u, fn, fused_dst_arg, fused_w0_arg, red, overflow, [&] {
+                u, fn, fused_dst_arg, fused_w0_arg, red, overflow,
+                fused_exact_mem, [&] {
                   u.ForLoop(
                       fn, tile_start, tile_end, u.I64(1), {}, nullptr,
                       "k5b.replay",
@@ -7534,9 +7558,10 @@ void CodegenBuilder::EmitStage(
     emit_simd_dense();
   } else if (fused_sum_double) {
     // Tier D scalar diagnostic path: no explicit SIMD, direct TryAddBits.
-    auto* exact_add_bits =
-        u.DeclareHelper("TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
-                        llvm::MemoryEffects::unknown(), {}, {0});
+    auto* exact_add_bits = u.DeclareHelper(
+        "TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
+        llvm::MemoryEffects::inaccessibleOrArgMemOnly(llvm::ModRefInfo::ModRef),
+        {}, {0});
     auto res = u.ForLoop(
         fn, u.I64(0), count_arg, u.I64(1), {u.I64(0)}, nullptr, "fused_d",
         [&](Val* lane, const auto& st) -> vector<Val*> {
@@ -8194,9 +8219,14 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
   u.Store(u.Or(u.Load(u.i8, flags), I8(u, L::finite)), flags);
   Br(u, next);
   SetIP(u, runtime);
-  auto* callee =
-      u.DeclareHelper("TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
-                      llvm::MemoryEffects::unknown(), {}, {0});
+  // EmitExactAdd reads/writes dst->wide_->digits in IR, so Other stays ModRef
+  // (and Wide touches ProcessMemoryBudget atomics / may free on bad_alloc);
+  // ErrnoMem and TargetMem are never touched.
+  const auto ga_exact_mem = jit_detail::HelperMemoryEffects(
+      llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef,
+      llvm::ModRefInfo::ModRef);
+  auto* callee = u.DeclareHelper("TinylambExactAddBits", u.i64,
+                                 {u.ptr, u.i64, u.i64}, ga_exact_mem, {}, {0});
   auto* ok = u.b.CreateCall(callee, {state, bits, u.I64(1)});
   CBr(u, u.Eq(ok, u.I64(0)), fail, next, u.UnlikelyWeights());
   SetIP(u, fail);
@@ -8391,9 +8421,12 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     Ty* mask_int_ty = u.b.getIntNTy(W);
     Ty* v1 = llvm::FixedVectorType::get(u.i1, W);
     auto z_k5b = MakeZeroK5bState(u, W);
+    const auto ga_exact_mem = jit_detail::HelperMemoryEffects(
+        llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef,
+        llvm::ModRefInfo::ModRef);
     auto* exact_add_bits =
         u.DeclareHelper("TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
-                        llvm::MemoryEffects::unknown(), {}, {0});
+                        ga_exact_mem, {}, {0});
     BB* k5b_oom = u.BB(fn, "ga.k5b.oom");
     auto tot_res = u.ForLoop(
         fn, u.I64(0), count, u.I64(ExactF64Sum::kWindowMaxRows), {init_cnt[0]},
@@ -8485,7 +8518,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
               /*nuw_step=*/true);
           EmitK5bWindow3Commit(
               u, fn, dst, w0, {pt[1], pt[2], pt[3], pt[4], pt[5], pt[6]},
-              k5b_oom, [&] {
+              k5b_oom, ga_exact_mem, [&] {
                 u.ForLoop(
                     fn, tile_start, tile_end, u.I64(1), {}, nullptr,
                     "ga.k5b.rep",

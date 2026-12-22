@@ -4865,7 +4865,8 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   }
 
   auto check_decl = [&](std::string_view sym, std::string_view ret_substr,
-                        bool expect_memory_attr) {
+                        bool expect_memory_attr,
+                        std::string_view extra_attr = {}) {
     for (const auto& pre :
          dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
       const auto decl = ExtractIrDeclare(pre, sym);
@@ -4880,6 +4881,10 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
         EXPECT_NE(attrs.find("memory("), std::string::npos)
             << sym << ": " << attrs;
       }
+      if (!extra_attr.empty()) {
+        EXPECT_NE(attrs.find(extra_attr), std::string::npos)
+            << sym << ": " << attrs;
+      }
       return decl;
     }
     ADD_FAILURE() << "missing declaration for @" << sym;
@@ -4890,13 +4895,14 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   EXPECT_EQ(all_pre.find("@TinylambBindLike"), std::string::npos);
   EXPECT_EQ(all_pre.find("@TinylambBindIn"), std::string::npos);
   check_decl("TinylambProbeIn", "i64 @TinylambProbeIn(", true);
-  check_decl("TinylambCompareText", "i64 @TinylambCompareText(", true);
+  check_decl("TinylambCompareText", "i64 @TinylambCompareText(", true,
+             "inaccessiblemem: readwrite");
   check_decl("TinylambCastScalarText", "{ i64, i64 } @TinylambCastScalarText(",
              false);
   check_decl("TinylambNumericLeaf", "ptr @TinylambNumericLeaf(", false);
   check_decl("TinylambStoreNumeric", "ptr @TinylambStoreNumeric(", false);
   check_decl("TinylambNumericOpPtr", "{ i64, i64 } @TinylambNumericOpPtr(",
-             false);
+             true);
   check_decl("TinylambFixedBuiltin", "{ i64, i64 } @TinylambFixedBuiltin(",
              true);
   check_decl("TinylambFinishLane", "void @TinylambFinishLane(", false);
