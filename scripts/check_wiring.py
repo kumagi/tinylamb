@@ -152,6 +152,13 @@ class HeaderSpec:
   # Skip checking `zero_caller` for methods of these types (e.g. when only
   # checking specific fields or when a type is an adapter checked as a whole).
   skip_method_types: frozenset[str] = frozenset()
+  # If True, only count field reads/writes in candidate files whose stripped
+  # source also names the field's enclosing type (avoids collisions with
+  # identically named fields on unrelated structs, e.g. `passes_.partition_chains`).
+  require_owner_type_in_file: bool = False
+  # If non-empty, restrict emitted symbols to these exact `qual_name`s (used to
+  # track specific hooks in large headers without pulling in unrelated APIs).
+  only_symbols: frozenset[str] = frozenset()
   # Skip checking individual symbols in this header (e.g. standard container
   # glue or intentionally internal-to-header helpers).
   skip_symbols: frozenset[str] = frozenset()
@@ -161,30 +168,8 @@ GOVERNED_HEADERS: tuple[HeaderSpec, ...] = (
     HeaderSpec(
         path="expression/stage_opt.hpp",
         owner_files=("expression/stage_opt.hpp", "expression/stage_opt.cpp"),
-        field_structs=frozenset({
-            "ScalarInstFacts",
-            "StageOptResult",
-            "StageOptOptions",
-            "StageInputGuards",
-            "InRangeHint",
-            "ConstSpecializeHint",
-            "CaseLutHint",
-            "AffineAggFactor",
-            "ConditionalAggMask",
-            "StageOpPlanHint",
-            "StagePlanOptions",
-            "FusionNodeDesc",
-            "FusionSpan",
-            "PredicateClusterPlan",
-            "CodecDesc",
-            "ScopeHoistPlan",
-            "CodecPredPlan",
-            "DictFunctorPlan",
-            "CodecAggPlan",
-            "SinkPinPlan",
-            "DictJoinPlan",
-            "CodecStagePlan",
-        }),
+        # Scan all public struct/class fields (including future *Hint structs).
+        field_structs=None,
         external_read_structs=frozenset({
             "ScalarInstFacts",
             "StageOptResult",
@@ -396,6 +381,40 @@ GOVERNED_HEADERS: tuple[HeaderSpec, ...] = (
             "RptGraphEdge::v_est_ndv",
         }),
     ),
+    # Targeted Wave F unwired-hook tracking (re: wave_f_audit.md).
+    HeaderSpec(
+        path="executor/detail/pipeline/pipeline_ir.hpp",
+        owner_files=(
+            "executor/detail/pipeline/pipeline_ir.hpp",
+            "executor/detail/pipeline/pipeline_ir.cpp",
+        ),
+        only_types=frozenset({"PipelineGraph"}),
+        check_free_funcs=False,
+        check_methods=False,
+        field_structs=frozenset({"PipelineGraph"}),
+        only_symbols=frozenset({"PipelineGraph::partition_chains"}),
+        require_write_fields=frozenset({"PipelineGraph::partition_chains"}),
+        require_owner_type_in_file=True,
+    ),
+    HeaderSpec(
+        path="executor/detail/expression_eval.hpp",
+        owner_files=(
+            "executor/detail/expression_eval.hpp",
+            "executor/detail/aggregate_accumulator.cpp",
+        ),
+        only_types=frozenset({"AggregateAccumulator"}),
+        check_free_funcs=False,
+        field_structs=frozenset(),
+        only_symbols=frozenset({"AggregateAccumulator::MergeScaled"}),
+    ),
+    HeaderSpec(
+        path="expression/exact_sum.hpp",
+        owner_files=("expression/exact_sum.hpp", "expression/exact_sum.cpp"),
+        only_types=frozenset({"ExactF64Sum"}),
+        check_free_funcs=False,
+        field_structs=frozenset(),
+        only_symbols=frozenset({"ExactF64Sum::AddScaled"}),
+    ),
 )
 
 
@@ -431,12 +450,16 @@ class Finding:
     return (self.header, self.symbol, self.category)
 
 
-# Grounded in live `ac3bddba` (175 entries across 14 governed headers).
+# Grounded in live `7c4cde52` / `ac3bddba` (180 entries across 17 governed headers).
 # Strictly monotonic-decreasing: never add entries or bump `due_phase`.
 # `due_phase` is the gate by which the item MUST be deleted or wired:
 #   0 = Phase 0 (G0), 1 = Phase 1 (G1), 2 = Phase 2 (G2),
 #   3 = Phase 3 (G3), 4 = Phase 4 (G4, target 0 remaining).
 DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
+    # --- Wave F targeted hooks ---
+    ("executor/detail/expression_eval.hpp", "AggregateAccumulator::MergeScaled", "zero_caller"): AllowEntry(1, "wire", "1-S/1-C PartialAggMode weighted merge (or delete)"),
+    ("executor/detail/pipeline/pipeline_ir.hpp", "PipelineGraph::partition_chains", "never_written"): AllowEntry(4, "wire", "4-J L12 PartitionWiseStageChain producer in pipeline_lowering"),
+    ("expression/exact_sum.hpp", "ExactF64Sum::AddScaled", "zero_caller"): AllowEntry(3, "delete", "3-J/1-S use TryAddScaled (non-throwing) or delete"),
     # --- executor/detail/cost_model.hpp ---
     ("executor/detail/cost_model.hpp", "PlanCost::cpu", "unused_field"): AllowEntry(1, "wire", "1-S shared PlanCost components"),
     ("executor/detail/cost_model.hpp", "PlanCost::mem_bw", "unused_field"): AllowEntry(1, "wire", "1-S shared PlanCost components"),
@@ -457,8 +480,10 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::root_node", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
     # --- expression/jit.hpp ---
     ("expression/jit.hpp", "JitGroupAggKernel::AggCount", "zero_caller"): AllowEntry(2, "delete", "2-J retires standalone JitGroupAggKernel"),
+    ("expression/jit.hpp", "JitGroupAggKernel::CompileMilliseconds", "zero_caller"): AllowEntry(2, "delete", "2-J retires standalone JitGroupAggKernel (use jit_stats)"),
     ("expression/jit.hpp", "JitGroupAggKernel::RecordBytes", "zero_caller"): AllowEntry(2, "wire", "0-J2/2-J state_bytes sizing or retire with JitGroupAggKernel"),
     ("expression/jit.hpp", "JitInt64Kernels::CompileCallTile", "zero_caller"): AllowEntry(0, "delete", "0-J2 delete unused kCallTile JIT stub"),
+    ("expression/jit.hpp", "JitInt64Kernels::CompileMilliseconds", "zero_caller"): AllowEntry(1, "wire", "1-J wire into EXPLAIN/telemetry (currently benchmark-only)"),
     ("expression/jit.hpp", "JitInt64Kernels::RunCallTile", "zero_caller"): AllowEntry(0, "delete", "0-J2 delete unused kCallTile JIT stub"),
     # --- expression/lamb_facts.hpp ---
     ("expression/lamb_facts.hpp", "ReprFacts::alias_set", "unused_field"): AllowEntry(1, "wire", "1-J U4c G5 ReprAndAlias"),
@@ -519,6 +544,17 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/stage_opt.hpp", "SinkPinPlan::owns_copy_before_spill", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "SinkPinPlan::requires_buffer_pin", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "StageOptResult::all_unchecked", "write_only"): AllowEntry(1, "wire", "1-J C14/EmitRegion<W> unchecked version"),
+    ("expression/stage_opt.hpp", "StageOptStats::bool_canonical_marked", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::case_luts_detected", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::commuted", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::date_clamps_redundant", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::dce_eliminated", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::errors_suppressed", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::gvn_eliminated", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::narrowed_ints", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::pow2_hints", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::true_only_marked", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
+    ("expression/stage_opt.hpp", "StageOptStats::unchecked_guarded", "write_only"): AllowEntry(2, "wire", "2-J EXPLAIN (IR) stage_opt stats (or delete)"),
     ("expression/stage_opt.hpp", "BindTlcsCodecDesc", "zero_caller"): AllowEntry(3, "wire", "3-J C1 TLCS codec binding"),
     ("expression/stage_opt.hpp", "CanPushCodecAggregate", "zero_caller"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
     ("expression/stage_opt.hpp", "ChooseBranchStrategy", "zero_caller"): AllowEntry(2, "wire", "2-J S4 branch strategy"),
@@ -872,6 +908,8 @@ def parse_header_symbols(
     return text.count("\n", 0, idx) + 1
 
   def add_sym(sym: DeclaredSymbol) -> None:
+    if spec.only_symbols and sym.qual_name not in spec.only_symbols:
+      return
     if sym.qual_name in spec.skip_symbols or sym.short_name in spec.skip_symbols:
       return
     k = (sym.kind, sym.qual_name)
@@ -992,7 +1030,10 @@ def parse_header_symbols(
 
         # Struct/class definition (not a variable with brace-init like `struct Foo x{}`).
         tm = _TYPE_DEF_RE.match(head_no_tpl + "{")
-        if tm and "(" not in _strip_angle_groups(head_no_tpl.split(":", 1)[0].replace("alignas", "")):
+        head_before_base = re.sub(
+            r"\balignas\s*\([^)]*\)", "", head_no_tpl.split(":", 1)[0]
+        )
+        if tm and "(" not in _strip_angle_groups(head_before_base):
           kind_kw, tname = tm.group(1), tm.group(2)
           # Ignore template specializations like `struct hash<Foo>`.
           if "<" not in head_no_tpl.split("{")[0].split(":", 1)[0]:
@@ -1251,8 +1292,9 @@ def _is_function_definition(text: str, match_start: int, name_end: int,
   # Check preceding context on the same/previous line.
   before = text[max(0, match_start - 80):match_start]
   if owner_short:
-    # Out-of-line method definition: `Owner::Name(...) {`
-    if re.search(rf"\b{re.escape(owner_short)}\s*(?:<[^>]*>)?\s*::\s*$", before):
+    # Out-of-line method definition: `Owner::Name(...) {` (or a file-local
+    # `using Alias = Owner;` typedef such as `Acc::MergeScaled(...) {`).
+    if re.search(r"\b[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*::\s*$", before):
       return True
     return False
   # Free function definition: not preceded by `.`, `->`, `return`, `=`, `(`, `,`, `if`, etc.
@@ -1532,13 +1574,25 @@ def scan_repo(
         ext_writes = 0
         need_ext_read = sym.owner_type in spec.external_read_structs
         need_ext_write = sym.qual_name in spec.require_write_fields
+        owner_short = sym.owner_type.split("::")[-1] if sym.owner_type else ""
+        owner_type_re = (
+            re.compile(rf"\b{re.escape(owner_short)}\b")
+            if spec.require_owner_type_in_file and owner_short
+            else None
+        )
         for rel in candidates:
           if sym.short_name not in raw_by_file[rel]:
             continue
+          if owner_type_re is not None and rel not in owners:
+            if owner_short not in raw_by_file[rel]:
+              continue
           if rel == spec.path:
             txt = hdr_no_decls_no_ops
           else:
             txt = get_stripped(rel)
+          if owner_type_re is not None and rel not in owners:
+            if not owner_type_re.search(txt):
+              continue
           r, w = _count_field_rw(txt, sym.short_name, access_re)
           total_reads += r
           total_writes += w
@@ -1652,13 +1706,19 @@ def check_repo(
   if baseline_path is not None:
     errors.extend(check_monotonic_against_baseline(allowlist, baseline_path))
 
+  spec_list = tuple(specs)
   eff_forbid_dc = forbid_pipeline_datachunk or (phase is not None and phase >= 1)
   findings, dc_violations, stats = scan_repo(
       root,
-      specs=specs,
+      specs=spec_list,
       forbid_pipeline_datachunk=eff_forbid_dc,
       datachunk_adapters=datachunk_adapters,
   )
+  if spec_list and stats.get("headers_scanned", 0) == 0:
+    errors.append(
+        f"0 of {len(spec_list)} governed header(s) found under root {root} "
+        "(check --root)"
+    )
   errors.extend(dc_violations)
 
   found_keys = {f.key for f in findings}

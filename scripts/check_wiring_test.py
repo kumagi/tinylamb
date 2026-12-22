@@ -380,6 +380,99 @@ class CheckWiringTest(unittest.TestCase):
           [("DeadAlias", "zero_caller")],
       )
 
+  def test_only_symbols_and_require_owner_type_in_file(self):
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      _write(
+          root,
+          "exec/pipe.hpp",
+          """
+          namespace tinylamb {
+          struct Graph {
+            int chains{0};
+            int ignored_unused{0};
+          };
+          class Acc {
+           public:
+            void MergeScaled(int w);
+          };
+          }
+          """,
+      )
+      _write(
+          root,
+          "exec/pipe.cpp",
+          '#include "exec/pipe.hpp"\n'
+          "namespace tinylamb {\n"
+          "using A = Acc;\n"
+          "void A::MergeScaled(int) {}\n"
+          "int Read(const Graph& g) { return g.chains; }\n"
+          "}\n",
+      )
+      _write(
+          root,
+          "exec/other.cpp",
+          '#include "exec/pipe.hpp"\n'
+          "struct Stats { int chains; };\n"
+          "void Bump(Stats& s) { s.chains = 1; }\n",
+      )
+      spec = cw.HeaderSpec(
+          path="exec/pipe.hpp",
+          owner_files=("exec/pipe.hpp", "exec/pipe.cpp"),
+          only_types=frozenset({"Graph", "Acc"}),
+          field_structs=frozenset({"Graph"}),
+          only_symbols=frozenset({"Graph::chains", "Acc::MergeScaled"}),
+          require_write_fields=frozenset({"Graph::chains"}),
+          require_owner_type_in_file=True,
+      )
+
+      findings, _, _ = cw.scan_repo(root, specs=(spec,))
+
+      self.assertEqual(
+          {(f.symbol, f.category) for f in findings},
+          {("Graph::chains", "never_written"), ("Acc::MergeScaled", "zero_caller")},
+      )
+
+  def test_alignas_struct_and_missing_root_fail_closed(self):
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      _write(
+          root,
+          "mod/tile.hpp",
+          """
+          namespace tinylamb {
+          struct alignas(64) TileView {
+            int live{0};
+            int dead{0};
+            void Unused();
+          };
+          }
+          """,
+      )
+      _write(
+          root,
+          "mod/use.cpp",
+          '#include "mod/tile.hpp"\n'
+          "int Read(const tinylamb::TileView& t) { return t.live; }\n",
+      )
+      spec = cw.HeaderSpec(
+          path="mod/tile.hpp",
+          owner_files=("mod/tile.hpp",),
+          field_structs=None,
+      )
+
+      findings, _, _ = cw.scan_repo(root, specs=(spec,))
+      bad_errs, _, _, bad_stats = cw.check_repo(
+          root / "does_not_exist", {}, specs=(spec,)
+      )
+
+      self.assertEqual(
+          {(f.symbol, f.category) for f in findings},
+          {("TileView::dead", "unused_field"), ("TileView::Unused", "zero_caller")},
+      )
+      self.assertEqual(bad_stats.get("headers_scanned", 0), 0)
+      self.assertTrue(any("0 of 1 governed header" in e for e in bad_errs))
+
 
 if __name__ == "__main__":
   unittest.main()
