@@ -14,6 +14,7 @@
 #include "common/value_type.hpp"
 #include "expression/expression.hpp"
 #include "plan/plan.hpp"
+#include "plan/product_plan.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
@@ -25,12 +26,15 @@ namespace {
 std::pair<Schema, Schema> BuildUnnestSchema(const Plan& child,
                                             const std::string& alias,
                                             const std::string& offset_alias,
-                                            const Schema& schema) {
+                                            const Schema& schema,
+                                            bool left_outer) {
   if (schema.ColumnCount() > 0) {
+    Schema section =
+        left_outer ? plan_detail::MakeNullableSchema(schema) : schema;
     if (child && child->GetSchema().ColumnCount() > 0) {
-      return {child->GetSchema() + schema, schema};
+      return {child->GetSchema() + section, std::move(section)};
     }
-    return {schema, schema};
+    return {section, section};
   }
   std::vector<Column> cols;
   cols.reserve(offset_alias.empty() ? 1U : 2U);
@@ -63,7 +67,8 @@ UnnestPlan::UnnestPlan(
       left_outer_(left_outer) {
   // `schema` is a sink consumed by schema construction; the declaration in
   // unnest_plan.hpp takes it by value, so keep by-value here.
-  auto built = BuildUnnestSchema(child_, alias_, offset_alias_, schema);
+  auto built =
+      BuildUnnestSchema(child_, alias_, offset_alias_, schema, left_outer_);
   unnest_section_ = std::move(built.second);
   schema_ = std::move(built.first);
   const size_t out_rows =

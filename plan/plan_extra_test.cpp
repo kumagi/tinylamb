@@ -2533,4 +2533,60 @@ TEST(SetOperationPlanExtraTest, CommonSetValueTypePromotesNumericAndStruct) {
   EXPECT_EQ(out.GetColumn(5).Type(), ValueType::kStruct);
 }
 
+TEST(PlanExtraTest, ApplyAndLeftOuterUnnestClearNullSupplyingConstraints) {
+  const Column l_pk("lid", ValueType::kInt64,
+                    Constraint(Constraint::kPrimaryKey));
+  const Column r_pk("rid", ValueType::kInt64,
+                    Constraint(Constraint::kPrimaryKey));
+  const Column r_nn("rv", ValueType::kInt64, Constraint(Constraint::kNotNull));
+  const Schema l_sc("l", {l_pk});
+  const Schema r_sc("r", {r_pk, r_nn});
+  const Plan left = std::make_shared<ValuesPlan>(l_sc, std::vector<Row>{});
+  const Plan right = std::make_shared<ValuesPlan>(r_sc, std::vector<Row>{});
+
+  const ApplyPlan left_apply(left, right, nullptr, JoinKind::kLeftOuter,
+                             Schema{});
+  const ApplyPlan single_apply(left, right, nullptr, JoinKind::kSingle, r_sc);
+  const ApplyPlan right_apply(left, right, nullptr, JoinKind::kRightOuter,
+                              Schema{});
+  const ApplyPlan full_apply(left, right, nullptr, JoinKind::kFullOuter,
+                             l_sc + r_sc);
+  const ApplyPlan inner_apply(left, right, nullptr, JoinKind::kInner, Schema{});
+  const ApplyPlan naa_apply(left, right, nullptr, JoinKind::kNullAwareAnti,
+                            Schema{});
+  const UnnestPlan left_unnest(left, nullptr, "u", "", r_sc,
+                               /*left_outer=*/true);
+  const UnnestPlan inner_unnest(left, nullptr, "u", "", r_sc,
+                                /*left_outer=*/false);
+
+  EXPECT_TRUE(left_apply.GetSchema().GetColumn(0).IsNotNull());
+  EXPECT_FALSE(left_apply.GetSchema().GetColumn(1).IsNotNull());
+  EXPECT_EQ(left_apply.GetSchema().GetColumn(1).GetConstraint().ctype,
+            Constraint::kNothing);
+  EXPECT_FALSE(left_apply.GetSchema().GetColumn(2).IsNotNull());
+
+  EXPECT_TRUE(single_apply.GetSchema().GetColumn(0).IsNotNull());
+  EXPECT_FALSE(single_apply.GetSchema().GetColumn(1).IsNotNull());
+  EXPECT_FALSE(single_apply.GetSchema().GetColumn(2).IsNotNull());
+
+  EXPECT_FALSE(right_apply.GetSchema().GetColumn(0).IsNotNull());
+  EXPECT_EQ(right_apply.GetSchema().GetColumn(0).GetConstraint().ctype,
+            Constraint::kNothing);
+  EXPECT_TRUE(right_apply.GetSchema().GetColumn(1).IsNotNull());
+
+  EXPECT_FALSE(full_apply.GetSchema().GetColumn(0).IsNotNull());
+  EXPECT_FALSE(full_apply.GetSchema().GetColumn(1).IsNotNull());
+  EXPECT_FALSE(full_apply.GetSchema().GetColumn(2).IsNotNull());
+
+  EXPECT_TRUE(inner_apply.GetSchema().GetColumn(0).IsNotNull());
+  EXPECT_TRUE(inner_apply.GetSchema().GetColumn(1).IsNotNull());
+  EXPECT_EQ(naa_apply.GetSchema().ColumnCount(), 1U);
+  EXPECT_TRUE(naa_apply.GetSchema().GetColumn(0).IsNotNull());
+
+  EXPECT_TRUE(left_unnest.GetSchema().GetColumn(0).IsNotNull());
+  EXPECT_FALSE(left_unnest.GetSchema().GetColumn(1).IsNotNull());
+  EXPECT_FALSE(left_unnest.GetSchema().GetColumn(2).IsNotNull());
+  EXPECT_TRUE(inner_unnest.GetSchema().GetColumn(1).IsNotNull());
+}
+
 }  // namespace tinylamb

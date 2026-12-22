@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "plan/apply_plan.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -15,6 +16,7 @@
 #include "common/join_kind.hpp"
 #include "expression/expression.hpp"
 #include "plan/plan.hpp"
+#include "plan/product_plan.hpp"
 #include "table/table_statistics.hpp"
 #include "type/schema.hpp"
 
@@ -29,6 +31,16 @@ size_t EstimatedRows(const Plan& child, JoinKind kind) {
 Schema BuildApplySchema(const Plan& child, const Plan& inner_child,
                         const std::string& alias, JoinKind kind,
                         Schema declared_schema) {
+  const bool left_nullable =
+      kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter;
+  const bool right_nullable = kind == JoinKind::kLeftOuter ||
+                              kind == JoinKind::kFullOuter ||
+                              kind == JoinKind::kSingle;
+  const bool left_only = kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
+                         kind == JoinKind::kNullAwareAnti;
+  const auto maybe_null = [](const Schema& sc, bool nullable) {
+    return nullable ? plan_detail::MakeNullableSchema(sc) : sc;
+  };
   // The relation alias is part of the output schema's qualified name; do
   // not silently discard it.
   Schema output = declared_schema;
@@ -38,27 +50,45 @@ Schema BuildApplySchema(const Plan& child, const Plan& inner_child,
   if (output.ColumnCount() > 0) {
     if (child && child->GetSchema().ColumnCount() > 0 &&
         declared_schema.Offset(child->GetSchema().GetColumn(0).Name()) == -1) {
-      if (kind == JoinKind::kSemi || kind == JoinKind::kAnti) {
+      if (left_only) {
         return child->GetSchema();
       }
-      return child->GetSchema() + output;
+      return maybe_null(child->GetSchema(), left_nullable) +
+             maybe_null(output, right_nullable);
     }
     // Keep the alias applied in this branch (the semi/anti branch above
     // deliberately returns the child schema unchanged). Returning the
     // original declared_schema here made the qualified name depend on
     // whether a child column happened to appear in the declaration.
+    if (!left_only && (left_nullable || right_nullable)) {
+      const size_t child_cols =
+          child
+              ? std::min(child->GetSchema().ColumnCount(), output.ColumnCount())
+              : 0;
+      const Schema nulled = plan_detail::MakeNullableSchema(output);
+      std::vector<Column> cols;
+      cols.reserve(output.ColumnCount());
+      for (size_t i = 0; i < output.ColumnCount(); ++i) {
+        const bool is_left = i < child_cols;
+        cols.push_back((is_left ? left_nullable : right_nullable)
+                           ? nulled.GetColumn(i)
+                           : output.GetColumn(i));
+      }
+      return Schema(output.Name(), std::move(cols));
+    }
     return output;
   }
   if (!child) {
     return declared_schema;
   }
-  if (kind == JoinKind::kSemi || kind == JoinKind::kAnti) {
+  if (left_only) {
     return child->GetSchema();
   }
   if (inner_child && inner_child->GetSchema().ColumnCount() > 0) {
-    return child->GetSchema() + inner_child->GetSchema();
+    return maybe_null(child->GetSchema(), left_nullable) +
+           maybe_null(inner_child->GetSchema(), right_nullable);
   }
-  return child->GetSchema();
+  return maybe_null(child->GetSchema(), left_nullable);
 }
 
 TableStatistics BuildApplyStats(const Plan& child, const Plan& inner_child,
