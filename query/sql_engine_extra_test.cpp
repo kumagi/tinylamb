@@ -23,12 +23,16 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
+#include "query/sql_engine_internal.hpp"
 #include "query/sql_template.hpp"
 #include "table/table.hpp"
 #include "type/row.hpp"
@@ -5900,6 +5904,89 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(reopened->TablePendingMutations("dst_mv"), 3U);
   EXPECT_EQ(reopened->TablePendingMutations("dst_ret"), 5U);
   reopened->DeleteAll();
+}
+
+TEST_F(SqlEngineExtraTest,
+       OuterScopeBindingAndCanDecorrelateHandleNestedSubqueries) {
+  TransactionContext setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup, "CREATE TABLE os_gp (id INT64, x INT64)");
+  RunSql(engine_.get(), &setup, "CREATE TABLE os_p (id INT64, gp_id INT64)");
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE os_c (p_id INT64, gp_ref INT64, x INT64)");
+  RunSql(engine_.get(), &setup, "INSERT INTO os_gp VALUES (1, 100), (2, 200)");
+  RunSql(engine_.get(), &setup, "INSERT INTO os_p VALUES (10, 1), (20, 2)");
+  RunSql(engine_.get(), &setup,
+         "INSERT INTO os_c VALUES (10, 1, 999), (20, 99, 200)");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  // Non-decorrelated 2-level correlated EXISTS (inside OR) propagates
+  // grandparent `os_gp` into the innermost subquery.
+  EXPECT_EQ(
+      RunSql(engine_.get(), &ro,
+             "SELECT g.id FROM os_gp g WHERE g.id = 999 OR EXISTS ("
+             "  SELECT 1 FROM os_p p WHERE p.gp_id = g.id AND EXISTS ("
+             "    SELECT 1 FROM os_c c WHERE c.p_id = p.id AND c.gp_ref = g.id"
+             "  )) ORDER BY g.id"),
+      std::vector<Row>({Row({Value(int64_t{1})})}));
+
+  // Unaliased column `x` projected by a derived table inside a correlated
+  // subquery must shadow outer `os_gp.x` (999 != 100, 999 == 999).
+  EXPECT_EQ(RunSql(engine_.get(), &ro,
+                   "SELECT g.id FROM os_gp g WHERE EXISTS ("
+                   "  SELECT 1 FROM (SELECT x, gp_ref FROM os_c) d "
+                   "  WHERE d.gp_ref = g.id AND x = 999) ORDER BY g.id"),
+            std::vector<Row>({Row({Value(int64_t{1})})}));
+
+  // Non-lateral derived table aliased with the same name as the outer table
+  // must still capture the outer `g.id` inside its body.
+  EXPECT_EQ(
+      RunSql(engine_.get(), &ro,
+             "SELECT g.id FROM os_gp g WHERE g.id = 999 OR EXISTS ("
+             "  SELECT 1 FROM (SELECT gp_ref FROM os_c WHERE gp_ref = g.id) g"
+             ") ORDER BY g.id"),
+      std::vector<Row>({Row({Value(int64_t{1})})}));
+
+  // CanDecorrelateWhereClause: accepts simple self-aliased EXISTS, rejects
+  // nested subquery in SELECT/GROUP BY, vector_search, and GroupingSetKeys.
+  auto make_exists = [](std::shared_ptr<SelectStatement> sub) -> Expression {
+    return std::make_shared<QueryExpression>(std::move(sub), nullptr,
+                                             /*exists=*/true,
+                                             /*negated=*/false);
+  };
+  auto make_base_sub = []() {
+    auto sub = std::make_shared<SelectStatement>();
+    SelectSource src;
+    src.table = "os_gp";
+    src.alias = "g2";
+    sub->SetSources({src});
+    sub->SetSelectList(
+        {NamedExpression("", ConstantValueExp(Value(int64_t{1})))});
+    sub->SetWhereClause(BinaryExpressionExp(
+        ColumnValueExp(ColumnName("g2", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("os_gp", "id"))));
+    return sub;
+  };
+  EXPECT_TRUE(
+      CanDecorrelateWhereClause(make_exists(make_base_sub()), {"os_gp"}, &ro));
+  {
+    auto sub = make_base_sub();
+    sub->SetSelectList({NamedExpression("", make_exists(make_base_sub()))});
+    EXPECT_FALSE(CanDecorrelateWhereClause(make_exists(sub), {"os_gp"}, &ro));
+  }
+  {
+    auto sub = make_base_sub();
+    sub->SetGroupingSets({ColumnValueExp(ColumnName("g2", "id"))}, {{0}});
+    EXPECT_FALSE(CanDecorrelateWhereClause(make_exists(sub), {"os_gp"}, &ro));
+  }
+  {
+    auto sub = make_base_sub();
+    auto srcs = sub->Sources();
+    srcs[0].vector_search = VectorSearchSpec{};
+    sub->SetSources(std::move(srcs));
+    EXPECT_FALSE(CanDecorrelateWhereClause(make_exists(sub), {"os_gp"}, &ro));
+  }
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

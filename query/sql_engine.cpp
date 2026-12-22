@@ -1355,47 +1355,58 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       for (const NamedExpr& ne : cte_body->SelectList()) {
         if (!ne.name.empty()) {
           inner_cols.insert(AsciiToLower(ne.name));
+        } else if (ne.expression && ne.expression->Type() == TT::kColumnValue &&
+                   AsCol(ne.expression).name != "*") {
+          inner_cols.insert(AsciiToLower(AsCol(ne.expression).name));
         }
       }
     }
   }
-  for (const SelSrc& s : stmt->Sources()) {
+  const auto add_source_shadow = [&](const SelSrc& s,
+                                     unordered_set<string>* rels,
+                                     unordered_set<string>* cols) {
     if (!s.alias.empty()) {
-      inner_rels.insert(AsciiToLower(s.alias));
+      rels->insert(AsciiToLower(s.alias));
     } else if (!s.table.empty()) {
-      inner_rels.insert(AsciiToLower(s.table));
+      rels->insert(AsciiToLower(s.table));
     }
     if (!s.table.empty()) {
       if (auto tbl = ctx.GetTable(s.table); tbl.HasValue() && tbl.Value()) {
         const Schema& sc = tbl.Value()->GetSchema();
         for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
-          inner_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
+          cols->insert(AsciiToLower(sc.GetColumn(c).Name().name));
         }
       } else if (inherited_ctes != nullptr) {
         if (auto cit = inherited_ctes->find(s.table);
             cit != inherited_ctes->end() && cit->second) {
           const Schema& sc = cit->second->GetSchema();
           for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
-            inner_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
+            cols->insert(AsciiToLower(sc.GetColumn(c).Name().name));
           }
         }
       }
     }
     if (s.unnest || (!s.table.empty() && s.table.find('.') != string::npos)) {
       if (!s.alias.empty()) {
-        inner_cols.insert(AsciiToLower(s.alias));
+        cols->insert(AsciiToLower(s.alias));
       }
       if (!s.offset_alias.empty()) {
-        inner_cols.insert(AsciiToLower(s.offset_alias));
+        cols->insert(AsciiToLower(s.offset_alias));
       }
     }
     if (s.query) {
       for (const NamedExpr& ne : s.query->SelectList()) {
         if (!ne.name.empty()) {
-          inner_cols.insert(AsciiToLower(ne.name));
+          cols->insert(AsciiToLower(ne.name));
+        } else if (ne.expression && ne.expression->Type() == TT::kColumnValue &&
+                   AsCol(ne.expression).name != "*") {
+          cols->insert(AsciiToLower(AsCol(ne.expression).name));
         }
       }
     }
+  };
+  for (const SelSrc& s : stmt->Sources()) {
+    add_source_shadow(s, &inner_rels, &inner_cols);
   }
   auto bind_expr = [&](auto&& self, const Expr& e) -> Expr {
     if (!e) {
@@ -1513,6 +1524,14 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
     }
     stmt->SetGroupBy(std::move(gb));
   }
+  if (!stmt->GroupingSetKeys().empty()) {
+    vector<Expr> gsk = stmt->GroupingSetKeys();
+    for (Expr& g : gsk) {
+      g = bind_expr(bind_expr, g);
+    }
+    auto sets = stmt->GroupingSets();
+    stmt->SetGroupingSets(std::move(gsk), std::move(sets));
+  }
   if (!stmt->OrderBy().empty()) {
     vector<SelStmt::OrderByTerm> ob = stmt->OrderBy();
     for (auto& t : ob) {
@@ -1526,6 +1545,11 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
   }
   if (!stmt->Sources().empty()) {
     vector<SelSrc> srcs = stmt->Sources();
+    unordered_set<string> prior_rels = shadow_rels;
+    unordered_set<string> prior_cols = shadow_cols;
+    for (const auto& [cte_name, _] : stmt->WithQueries()) {
+      prior_rels.insert(AsciiToLower(cte_name));
+    }
     for (SelSrc& s : srcs) {
       if (!s.unnest && !s.query && !s.table.empty()) {
         if (const size_t dot = s.table.find('.'); dot != string::npos) {
@@ -1583,13 +1607,21 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       }
       if (s.query) {
         auto qcopy = make_shared<SelStmt>(*s.query);
-        BindOuterScopeInStatement(ctx, qcopy.get(), outer, inner_rels,
-                                  inner_cols, inherited_ctes);
+        // Derived tables never see their own alias or following FROM items;
+        // LATERAL (including AST-inferred outer-referencing subqueries) sees
+        // only preceding FROM items, and non-lateral sees only enclosing
+        // scopes.
+        BindOuterScopeInStatement(
+            ctx, qcopy.get(), outer, s.is_lateral ? prior_rels : shadow_rels,
+            s.is_lateral ? prior_cols : shadow_cols, inherited_ctes);
         s.query = std::move(qcopy);
       }
+      add_source_shadow(s, &prior_rels, &prior_cols);
     }
     stmt->SetSources(std::move(srcs));
   }
+  const shared_ptr<SetOperationTree> orig_setop_tree =
+      stmt->GetSetOperationTree();
   if (!stmt->UnionAll().empty()) {
     vector<shared_ptr<SelStmt>> new_branches;
     new_branches.reserve(stmt->UnionAll().size());
@@ -1612,6 +1644,24 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
           std::move(new_branches[i]),
           i < matches.size() ? matches[i] : SetOperationMatch{});
     }
+  }
+  if (orig_setop_tree != nullptr && orig_setop_tree->grouped) {
+    auto tcopy = make_shared<SetOperationTree>(*orig_setop_tree);
+    if (tcopy->first) {
+      auto fcopy = make_shared<SelStmt>(*tcopy->first);
+      BindOuterScopeInStatement(ctx, fcopy.get(), outer, shadow_rels,
+                                shadow_cols, inherited_ctes);
+      tcopy->first = std::move(fcopy);
+    }
+    for (auto& br : tcopy->branches) {
+      if (br) {
+        auto bcopy = make_shared<SelStmt>(*br);
+        BindOuterScopeInStatement(ctx, bcopy.get(), outer, shadow_rels,
+                                  shadow_cols, inherited_ctes);
+        br = std::move(bcopy);
+      }
+    }
+    stmt->SetSetOperationTree(std::move(tcopy));
   }
   if (!stmt->WithQueries().empty()) {
     vector<pair<string, shared_ptr<SelStmt>>> copied_ctes;
@@ -3416,9 +3466,19 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
         (!sub->HasLimit() ||
          (query.Exists() && sub->Offset() == 0 && sub->Limit() > 0));
     if ((sub == nullptr) || (!query.Exists() && !query.Test()) ||
-        sub->Sources().empty() || sub->Having() || sub->Qualify() ||
+        sub->Sources().empty() || !sub->WithQueries().empty() ||
+        HasSetOps(*sub) || sub->Having() || sub->Qualify() ||
+        !sub->GroupingSets().empty() || !sub->GroupingSetKeys().empty() ||
         !limit_ok || sub->Offset() != 0 ||
-        ContainsQueryExpression(sub->WhereClause())) {
+        ContainsQueryExpression(sub->WhereClause()) ||
+        rg::any_of(sub->SelectList(),
+                   [](const NamedExpr& ne) {
+                     return ContainsQueryExpression(ne.expression);
+                   }) ||
+        rg::any_of(sub->GroupBy(), ContainsQueryExpression) ||
+        rg::any_of(sub->OrderBy(), [](const SelStmt::OrderByTerm& t) {
+          return ContainsQueryExpression(t.expression);
+        })) {
       return false;
     }
     unordered_set<string> inner_names;
@@ -3426,16 +3486,14 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
     vector<Expr> sub_conjs = SplitConjuncts(sub->WhereClause());
     for (const SelSrc& isrc : sub->Sources()) {
       if (isrc.table.empty() || isrc.query || isrc.unnest || isrc.sample ||
+          isrc.vector_search.has_value() || isrc.is_lateral ||
           (isrc.join_type != JT::kCross && isrc.join_type != JT::kInner) ||
           (isrc.join_condition &&
            ContainsQueryExpression(isrc.join_condition))) {
         return false;
       }
-      inner_names.insert(isrc.table);
       inner_table_names.push_back(isrc.table);
-      if (!isrc.alias.empty()) {
-        inner_names.insert(isrc.alias);
-      }
+      inner_names.insert(isrc.alias.empty() ? isrc.table : isrc.alias);
       if (isrc.join_condition) {
         for (Expr& jc : SplitConjuncts(isrc.join_condition)) {
           sub_conjs.push_back(std::move(jc));
@@ -3503,6 +3561,17 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
       }
       return VT::kNull;
     };
+    if (rg::any_of(sub->GroupBy(),
+                   [&](const Expr& g) {
+                     return g && rg::any_of(g->TouchedColumns(), is_outer_col);
+                   }) ||
+        (!query.Exists() &&
+         rg::any_of(sub->SelectList(), [&](const NamedExpr& ne) {
+           return ne.expression &&
+                  rg::any_of(ne.expression->TouchedColumns(), is_outer_col);
+         }))) {
+      return false;
+    }
     bool correlated = false;
     bool has_correlated_equi = false;
     for (const Expr& ic : sub_conjs) {
