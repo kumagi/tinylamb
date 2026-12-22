@@ -84,8 +84,10 @@ enum class PlanKind : uint8_t {
 class PlanBase {
  public:
   PlanBase() = default;
-  // Stable across distinct imports of a shared CTE or transfer edge. No
-  // pointer into the optimizer arena escapes through execution identities.
+  // Stable across distinct imports of a shared CTE or transfer edge, and reused
+  // as the canonical Plan node ID for EXPLAIN ANALYZE / RuntimeFacts
+  // correlation (copied into LambOp::resource_id). No pointer into the
+  // optimizer arena escapes through execution identities.
   [[nodiscard]] uint64_t ResourceId() const noexcept {
     auto id = resource_id_.load(std::memory_order_relaxed);
     if (!id) {

@@ -37,9 +37,7 @@
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/implementation_rules.hpp"
-#include "plan/incremental_sort_plan.hpp"
 #include "plan/limit_plan.hpp"
-#include "plan/merge_join_plan.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
@@ -49,7 +47,6 @@
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
-#include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "table/lstable_bridge.hpp"
@@ -4499,19 +4496,13 @@ bool CollectOuterNullableRelations(const QueryData& q, StrSet* out) {
 // Returns true when a derived Plan subtree may expose unvalidated NOT NULL bits
 // (e.g. a ValuesPlan or RecursiveCtePlan, including when wrapped in
 // RelationRename/Selection/Projection/Sort/Limit/TopN/Window/Distinct/Agg/Join,
-// or an opaque DerivedInputPlan/Apply/Unnest/MinMaxIndex). Unwraps explicitly
-// by PlanKind because not all PlanBase subclasses override PlanChildren() yet.
+// or an opaque DerivedInputPlan/Apply/Unnest/MinMaxIndex).
 bool DerivedPlanMayCarryUnvalidatedNotNull(const PlanBase* root) {
   if (root == nullptr) {
     return false;
   }
   std::vector<const PlanBase*> stack{root};
   std::unordered_set<const PlanBase*> seen;
-  const auto push = [&](const PlanBase* c) {
-    if (c != nullptr) {
-      stack.push_back(c);
-    }
-  };
   while (!stack.empty()) {
     const PlanBase* cur = stack.back();
     stack.pop_back();
@@ -4537,39 +4528,15 @@ bool DerivedPlanMayCarryUnvalidatedNotNull(const PlanBase* root) {
       case PlanKind::kEmpty:
       case PlanKind::kSetOperation:
         break;
-      case PlanKind::kProduct: {
-        const auto& n = static_cast<const ProductPlan&>(*cur);
-        push(n.Left().get());
-        push(n.Right().get());
-        break;
-      }
-      case PlanKind::kMergeJoin: {
-        const auto& n = static_cast<const MergeJoinPlan&>(*cur);
-        push(n.Left().get());
-        push(n.Right().get());
-        break;
-      }
+      case PlanKind::kProduct:
+      case PlanKind::kMergeJoin:
       case PlanKind::kSelection:
-        push(static_cast<const SelectionPlan&>(*cur).Src().get());
-        break;
       case PlanKind::kProjection:
-        push(static_cast<const ProjectionPlan&>(*cur).GetSource().get());
-        break;
       case PlanKind::kRelationRename:
-        push(static_cast<const RelationRenamePlan&>(*cur).GetSource().get());
-        break;
       case PlanKind::kLimit:
-        push(static_cast<const LimitPlan&>(*cur).Src().get());
-        break;
       case PlanKind::kSort:
-        push(static_cast<const SortPlan&>(*cur).Child().get());
-        break;
       case PlanKind::kIncrementalSort:
-        push(static_cast<const IncrementalSortPlan&>(*cur).Child().get());
-        break;
       case PlanKind::kTopN:
-        push(static_cast<const TopNPlan&>(*cur).Child().get());
-        break;
       case PlanKind::kDistinct:
       case PlanKind::kSortDistinct:
       case PlanKind::kAggregation:
@@ -4579,7 +4546,9 @@ bool DerivedPlanMayCarryUnvalidatedNotNull(const PlanBase* root) {
       case PlanKind::kSample:
       case PlanKind::kGroupBy:
         for (const PlanBase* c : cur->PlanChildren()) {
-          push(c);
+          if (c != nullptr) {
+            stack.push_back(c);
+          }
         }
         break;
     }

@@ -59,6 +59,16 @@ class SetOperationPlan final : public PlanBase {
              return c != nullptr && c->OrderIsMeasured();
            });
   }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    std::vector<const PlanBase*> out;
+    out.reserve(children_.size());
+    for (const Plan& c : children_) {
+      if (c != nullptr) {
+        out.push_back(c.get());
+      }
+    }
+    return out;
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     if (DependsOnSnapshotProof()) {
       return true;

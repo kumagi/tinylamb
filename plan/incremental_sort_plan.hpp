@@ -52,6 +52,10 @@ class IncrementalSortPlan final : public PlanBase {
   [[nodiscard]] bool EnforcesDistinct() const override {
     return child_->EnforcesDistinct();
   }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ != nullptr ? std::vector<const PlanBase*>{child_.get()}
+                             : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     return DependsOnSnapshotProof() ||
            (child_ != nullptr &&

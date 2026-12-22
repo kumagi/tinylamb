@@ -60,6 +60,16 @@ class MergeJoinPlan final : public PlanBase {
                ? 0
                : left_->PinnedOrderSkip(expressions);
   }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    std::vector<const PlanBase*> out;
+    if (left_ != nullptr) {
+      out.push_back(left_.get());
+    }
+    if (right_ != nullptr) {
+      out.push_back(right_.get());
+    }
+    return out;
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     return DependsOnSnapshotProof() ||
            (left_ != nullptr &&

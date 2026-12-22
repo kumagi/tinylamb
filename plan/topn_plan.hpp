@@ -79,6 +79,10 @@ class TopNPlan final : public PlanBase {
            child_->EnforcesDistinct();
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ != nullptr ? std::vector<const PlanBase*>{child_.get()}
+                             : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     return DependsOnSnapshotProof() ||
            (child_ != nullptr && child_->DependsOnClusteredOrder());

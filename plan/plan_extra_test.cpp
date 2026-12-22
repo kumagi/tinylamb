@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -2587,6 +2588,57 @@ TEST(PlanExtraTest, ApplyAndLeftOuterUnnestClearNullSupplyingConstraints) {
   EXPECT_FALSE(left_unnest.GetSchema().GetColumn(1).IsNotNull());
   EXPECT_FALSE(left_unnest.GetSchema().GetColumn(2).IsNotNull());
   EXPECT_TRUE(inner_unnest.GetSchema().GetColumn(1).IsNotNull());
+}
+
+TEST(PlanExtraTest, PlanChildrenAndResourceIdsCoverAllWrappers) {
+  const Plan left = MakeValuesChild(2);
+  const Schema r_sc(
+      "r", {Column("a", ValueType::kInt64), Column("b", ValueType::kVarChar)});
+  const Plan right = std::make_shared<ValuesPlan>(
+      r_sc, std::vector<Row>{Row({Value(int64_t{0}), Value("x")})});
+  const Expression col_a = ColumnValueExp(ColumnName("t", "a"));
+  const Expression col_b = ColumnValueExp(ColumnName("t", "b"));
+  const Expression pred = BinaryExpressionExp(
+      col_a, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0})));
+  const SortKey sk_a{col_a, true, std::nullopt, Collation::kNone};
+  const SortKey sk_b{col_b, false, std::nullopt, Collation::kNone};
+  const TopNKey tk_a{col_a, true, std::nullopt, Collation::kNone};
+
+  const ProductPlan prod(left, right);
+  const MergeJoinPlan mj(left, {ColumnName("t", "a")}, right,
+                         {ColumnName("r", "a")});
+  const SelectionPlan sel(left, pred, left->GetStats());
+  const ProjectionPlan proj(left, {NamedExpression("a", col_a)});
+  const RelationRenamePlan ren(left, "t2", "t");
+  const LimitPlan lim(left, std::optional<size_t>{1}, 0);
+  const BufferedSortPlan sort(left, {sk_a});
+  const IncrementalSortPlan inc_sort(left, {sk_a}, {sk_b});
+  const TopNPlan topn(left, {tk_a}, std::optional<size_t>{1}, 0);
+  const SetOperationPlan setop({left, right}, SetOperationKind::kUnionAll);
+
+  const std::vector<const PlanBase*> one{left.get()};
+  const std::vector<const PlanBase*> two{left.get(), right.get()};
+  EXPECT_EQ(prod.PlanChildren(), two);
+  EXPECT_EQ(mj.PlanChildren(), two);
+  EXPECT_EQ(setop.PlanChildren(), two);
+  EXPECT_EQ(sel.PlanChildren(), one);
+  EXPECT_EQ(proj.PlanChildren(), one);
+  EXPECT_EQ(ren.PlanChildren(), one);
+  EXPECT_EQ(lim.PlanChildren(), one);
+  EXPECT_EQ(sort.PlanChildren(), one);
+  EXPECT_EQ(inc_sort.PlanChildren(), one);
+  EXPECT_EQ(topn.PlanChildren(), one);
+
+  const std::vector<const PlanBase*> all{
+      left.get(), right.get(), &prod, &mj,       &sel,  &proj,
+      &ren,       &lim,        &sort, &inc_sort, &topn, &setop};
+  std::unordered_set<uint64_t> ids;
+  for (const PlanBase* node : all) {
+    const uint64_t id = node->ResourceId();
+    EXPECT_NE(id, 0U);
+    EXPECT_EQ(node->ResourceId(), id);
+    EXPECT_TRUE(ids.insert(id).second);
+  }
 }
 
 }  // namespace tinylamb

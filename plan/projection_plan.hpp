@@ -59,6 +59,10 @@ class ProjectionPlan : public PlanBase {
   [[nodiscard]] bool OrderIsMeasured() const override {
     return src_->OrderIsMeasured();
   }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return src_ != nullptr ? std::vector<const PlanBase*>{src_.get()}
+                           : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     return DependsOnSnapshotProof() ||
            (src_ != nullptr && src_->DependsOnClusteredOrder());

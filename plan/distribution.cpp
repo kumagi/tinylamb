@@ -38,6 +38,15 @@ class DistributedPlan final : public PlanBase {
   const TableStatistics& GetStats() const override { return stats_; }
   size_t AccessRowCount() const override { return stats_.Rows(); }
   size_t EmitRowCount() const override { return stats_.Rows(); }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    std::vector<const PlanBase*> out;
+    for (const Plan& c : children) {
+      if (c != nullptr) {
+        out.push_back(c.get());
+      }
+    }
+    return out;
+  }
   std::string ToString() const override { return choice.rule; }
   void Dump(std::ostream& out, int indent) const override {
     out << std::string(indent, ' ') << ToString();

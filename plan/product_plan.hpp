@@ -94,6 +94,16 @@ class ProductPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    std::vector<const PlanBase*> out;
+    if (left_src_ != nullptr) {
+      out.push_back(left_src_.get());
+    }
+    if (right_src_ != nullptr) {
+      out.push_back(right_src_.get());
+    }
+    return out;
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     return DependsOnSnapshotProof() ||
            (left_src_ != nullptr && left_src_->DependsOnClusteredOrder()) ||
