@@ -11790,6 +11790,561 @@ TEST(JitTest, AggStateLayoutPackedSizesAndMinCountBounds) {
   }
 }
 
+TEST(JitTest, UnifiedGroupedAggStageDenseKeyAndL11MissRows) {
+  // StageProgram::ValidFor(..., grouped=true) requires exactly one
+  // kHtUpsertHit preceding agg_count sequential kAggUpdate ops.
+  auto make_grouped_sp = [](size_t agg_count, bool with_upsert,
+                            bool dup_upsert = false, bool after_agg = false,
+                            uint32_t upsert_sid = 0) {
+    StageProgram sp = StageProgram::Build(nullptr, {});
+    const auto barrier = sp.ops.back();
+    sp.ops.pop_back();
+    auto push_upsert = [&] {
+      sp.ops.push_back(StageProgram::Op{
+          .kind = StageProgram::OpKind::kHtUpsertHit,
+          .regime = ErrorRegime::kStrict,
+          .domain_in = 0,
+          .domain_out = 0,
+          .scalar_id = upsert_sid,
+          .aux = 0,
+      });
+    };
+    if (with_upsert && !after_agg) push_upsert();
+    if (dup_upsert) push_upsert();
+    for (size_t a = 0; a < agg_count; ++a) {
+      sp.ops.push_back(StageProgram::Op{
+          .kind = StageProgram::OpKind::kAggUpdate,
+          .regime = ErrorRegime::kStrict,
+          .domain_in = 0,
+          .domain_out = 0,
+          .scalar_id = static_cast<uint32_t>(a),
+          .aux = StageAggBinding::kDirectInput,
+      });
+    }
+    if (with_upsert && after_agg) push_upsert();
+    sp.ops.push_back(barrier);
+    return sp;
+  };
+  EXPECT_TRUE(make_grouped_sp(3, true).ValidFor(nullptr, {}, 3, true));
+  EXPECT_FALSE(make_grouped_sp(3, true).ValidFor(nullptr, {}, 3, false));
+  EXPECT_FALSE(make_grouped_sp(3, false).ValidFor(nullptr, {}, 3, true));
+  EXPECT_FALSE(make_grouped_sp(3, true, true).ValidFor(nullptr, {}, 3, true));
+  EXPECT_FALSE(
+      make_grouped_sp(3, true, false, true).ValidFor(nullptr, {}, 3, true));
+  EXPECT_FALSE(
+      make_grouped_sp(3, true, false, false, 1).ValidFor(nullptr, {}, 3, true));
+  EXPECT_FALSE(make_grouped_sp(0, true).ValidFor(nullptr, {}, 0, true));
+
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+
+  // groupby_low_card shape: COUNT(*), SUM(val1), AVG(val2) (lazy ExactF64Sum).
+  // K4 packs header into 8B -> 48B record; 2 column pointers -> LICM enabled
+  // on tinylamb_group_agg_exec, and tinylamb_group_agg_dense keeps miss_* in
+  // the cold dk.miss* blocks.
+  const JitGroupAggSpec low_card[] = {
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+  };
+  {
+    IrDumpCapture dump;
+    EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage(low_card).has_value());
+    auto k = JitInt64Kernels::CompileGroupedAggStage(low_card);
+    ASSERT_TRUE(k);
+    EXPECT_FALSE(k->WasCacheHit());
+    EXPECT_EQ(k->AggLayout(), AggStateLayout::Build(low_card));
+    EXPECT_EQ(k->AggLayout().record_bytes, 48U);
+    auto k_hit = JitInt64Kernels::LookupGroupedAggStage(low_card);
+    ASSERT_TRUE(k_hit);
+    EXPECT_TRUE(k_hit->WasCacheHit());
+
+    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    ExpectCommonIrInvariants(pres[0], "ga_low_card.pre");
+    const std::string exec_fn =
+        ExtractIrFunction(pres[0], "tinylamb_group_agg_exec");
+    const std::string dense_fn =
+        ExtractIrFunction(pres[0], "tinylamb_group_agg_dense");
+    ASSERT_FALSE(exec_fn.empty());
+    ASSERT_FALSE(dense_fn.empty());
+    EXPECT_EQ(exec_fn.find("llvm.licm.disable"), std::string::npos);
+    EXPECT_NE(dense_fn.find("dk.miss:"), std::string::npos);
+    EXPECT_NE(dense_fn.find("dk.mst:"), std::string::npos);
+    // Execute once inside dump capture so jit_test IR gate sees executed > 0.
+    AggStateBuf sb(k->AggLayout(), 1);
+    const uint32_t g0 = 0;
+    const int64_t v1 = 5;
+    const double v2 = 1.25;
+    const int64_t* cv[] = {nullptr, &v1, reinterpret_cast<const int64_t*>(&v2)};
+    EXPECT_EQ(
+        k->RunGroupedAggStage(
+            {.gids = &g0, .col_vals = cv, .state_buf = sb.data(), .count = 1}),
+        1U);
+  }
+
+  auto k = JitInt64Kernels::CompileGroupedAggStage(low_card);
+  ASSERT_TRUE(k);
+
+  // 1-pass K2 DenseArray parity vs gids across dense + mapped + offset + NULL
+  // keys (both hit and miss) + out-of-range + UINT32_MAX slot misses.
+  constexpr size_t kPhys = 40;
+  std::vector<int64_t> keys(kPhys), v1(kPhys);
+  std::vector<double> v2(kPhys);
+  std::vector<uint64_t> key_nulls(1, 0);
+  for (size_t i = 0; i < kPhys; ++i) {
+    keys[i] = 100 + static_cast<int64_t>(i % 8);
+    v1[i] = static_cast<int64_t>(i) * 3 - 20;
+    v2[i] = static_cast<double>(static_cast<int64_t>(i % 16) - 4) * 0.25;
+  }
+  keys[5] = 99;    // below dense_base (100)
+  keys[11] = 108;  // >= dense_base + dense_span (108)
+  keys[17] = 103;  // maps to UINT32_MAX in dense_gids
+  key_nulls[0] |= (uint64_t{1} << 2) | (uint64_t{1} << 19);
+  std::vector<uint32_t> dense_gids = {0, 1, 2, UINT32_MAX, 3, 4, 5, 6};
+  const int64_t* cv[] = {nullptr, v1.data(),
+                         reinterpret_cast<const int64_t*>(v2.data())};
+
+  // Selected rows with non-zero offset + NULL key hitting dense_null_gid=7.
+  std::vector<uint32_t> mapping = {0,  1,  2,  3,  4,  5,  6,  7,  11, 12,
+                                   17, 18, 19, 20, 21, 22, 23, 24, 25, 26};
+  constexpr size_t kOff = 2;
+  constexpr size_t kCnt = 16;  // physical rows mapping[2..17]
+  std::vector<uint16_t> miss_rows(16, 0xFFFFU);
+  uint32_t miss_cnt = 99;
+  AggStateBuf st_dense(k->AggLayout(), 8);
+  const size_t done = k->RunGroupedAggStage({
+      .dense_keys = keys.data(),
+      .dense_key_nulls = key_nulls.data(),
+      .dense_gids = dense_gids.data(),
+      .dense_base = 100,
+      .dense_span = dense_gids.size(),
+      .dense_null_gid = 7,
+      .miss_rows = miss_rows.data(),
+      .miss_cap = static_cast<uint32_t>(miss_rows.size()),
+      .miss_count = &miss_cnt,
+      .col_vals = cv,
+      .state_buf = st_dense.data(),
+      .mapping = mapping.data(),
+      .offset = kOff,
+      .count = kCnt,
+  });
+  ASSERT_EQ(done, kCnt);
+  // Expect misses at i=3 (phys 5, key 99), i=6 (phys 11, key 108),
+  // i=8 (phys 17, key 103), i=11 (phys 20 -> 104? no, phys 19 is NULL -> hit 7,
+  // phys 19 is i=10). Check exact expected misses dynamically against
+  // reference.
+  std::vector<uint16_t> exp_misses;
+  AggStateBuf st_ref(k->AggLayout(), 8);
+  for (size_t i = 0; i < kCnt; ++i) {
+    const uint32_t pr = mapping[kOff + i];
+    const bool is_n = ((key_nulls[pr >> 6] >> (pr & 63U)) & 1ULL) != 0ULL;
+    uint32_t gid = UINT32_MAX;
+    if (is_n) {
+      gid = 7;
+    } else if (keys[pr] >= 100 && keys[pr] < 108) {
+      gid = dense_gids[static_cast<size_t>(keys[pr] - 100)];
+    }
+    if (gid == UINT32_MAX) {
+      exp_misses.push_back(static_cast<uint16_t>(i));
+    } else {
+      const uint32_t g1 = gid;
+      const uint32_t m1 = pr;
+      ASSERT_EQ(k->RunGroupedAggStage({.gids = &g1,
+                                       .col_vals = cv,
+                                       .state_buf = st_ref.data(),
+                                       .mapping = &m1,
+                                       .count = 1}),
+                1U);
+    }
+  }
+  ASSERT_EQ(miss_cnt, exp_misses.size());
+  for (size_t m = 0; m < exp_misses.size(); ++m) {
+    EXPECT_EQ(miss_rows[m], exp_misses[m]) << "m=" << m;
+  }
+  EXPECT_EQ(st_dense.words, st_ref.words);
+
+  // NULL key miss (dense_null_gid == UINT32_MAX) + dense_span == 0 with
+  // dense_gids == nullptr.
+  {
+    AggStateBuf st0(k->AggLayout(), 2);
+    miss_cnt = 77;
+    const size_t r0 = k->RunGroupedAggStage({
+        .dense_keys = keys.data(),
+        .dense_key_nulls = key_nulls.data(),
+        .dense_gids = nullptr,
+        .dense_base = 0,
+        .dense_span = 0,
+        .dense_null_gid = 1,
+        .miss_rows = miss_rows.data(),
+        .miss_cap = 16,
+        .miss_count = &miss_cnt,
+        .col_vals = cv,
+        .state_buf = st0.data(),
+        .count = 4,  // row 2 is NULL -> hit group 1; rows 0,1,3 miss
+    });
+    EXPECT_EQ(r0, 4U);
+    EXPECT_EQ(miss_cnt, 3U);
+    EXPECT_EQ(miss_rows[0], 0U);
+    EXPECT_EQ(miss_rows[1], 1U);
+    EXPECT_EQ(miss_rows[2], 3U);
+    EXPECT_EQ(st0.Count(1, 0), 1);
+    EXPECT_EQ(st0.IntTotal(1, 1), v1[2]);
+    EXPECT_EQ(st0.F64(1, 2), v2[2]);
+
+    // miss_cap exhaustion stops at ret = i without recording i, leaving [ret,
+    // count) untouched; miss_cap == 0 stops at the first miss.
+    AggStateBuf st_cap(k->AggLayout(), 8);
+    miss_cnt = 55;
+    std::fill(miss_rows.begin(), miss_rows.end(), uint16_t{0xFFFFU});
+    const size_t r_cap = k->RunGroupedAggStage({
+        .dense_keys = keys.data(),
+        .dense_key_nulls = key_nulls.data(),
+        .dense_gids = dense_gids.data(),
+        .dense_base = 100,
+        .dense_span = dense_gids.size(),
+        .dense_null_gid = UINT32_MAX,  // NULL at mapping[2]=2 (i=0) misses!
+        .miss_rows = miss_rows.data(),
+        .miss_cap = 2,
+        .miss_count = &miss_cnt,
+        .col_vals = cv,
+        .state_buf = st_cap.data(),
+        .mapping = mapping.data(),
+        .offset = kOff,
+        .count = kCnt,
+    });
+    // Misses in mapping[2..17] with null_gid=UINT32_MAX: i=0 (phys 2, NULL),
+    // i=1 (phys 3, key 103 -> UINT32_MAX), i=2 (phys 4, key 104 -> hit gid 3),
+    // i=3 (phys 5, key 99 -> OOR). Cap=2 records i=0,1, applies i=2, and stops
+    // at ret=3 without recording i=3.
+    EXPECT_EQ(r_cap, 3U);
+    EXPECT_EQ(miss_cnt, 2U);
+    EXPECT_EQ(miss_rows[0], 0U);
+    EXPECT_EQ(miss_rows[1], 1U);
+    EXPECT_EQ(miss_rows[2], 0xFFFFU);
+    EXPECT_EQ(st_cap.Count(3, 0), 1);
+    EXPECT_EQ(st_cap.IntTotal(3, 1), v1[4]);
+    EXPECT_EQ(st_cap.Count(0, 0), 0);
+
+    // Zero-cap stops at first miss (i=0).
+    miss_cnt = 12;
+    EXPECT_EQ(k->RunGroupedAggStage({
+                  .dense_keys = keys.data(),
+                  .dense_key_nulls = key_nulls.data(),
+                  .dense_gids = dense_gids.data(),
+                  .dense_base = 100,
+                  .dense_span = dense_gids.size(),
+                  .dense_null_gid = UINT32_MAX,
+                  .miss_rows = miss_rows.data(),
+                  .miss_cap = 0,
+                  .miss_count = &miss_cnt,
+                  .col_vals = cv,
+                  .state_buf = st_cap.data(),
+                  .mapping = mapping.data(),
+                  .offset = kOff,
+                  .count = kCnt,
+              }),
+              0U);
+    EXPECT_EQ(miss_cnt, 0U);
+  }
+
+  // Signed wraparound guard (#511): dense_base = INT64_MAX - 3, span = 16 with
+  // poisoned dense_gids[4..15] = 0 MUST treat INT64_MIN / INT64_MIN+1 as miss.
+  {
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    const int64_t wrap_keys[] = {kMax - 3, kMax, kMin, kMin + 1, kMax - 4};
+    const int64_t wv1[] = {10, 20, 30, 40, 50};
+    const double wv2[] = {1.0, 2.0, 3.0, 4.0, 5.0};
+    const int64_t* wcv[] = {nullptr, wv1,
+                            reinterpret_cast<const int64_t*>(wv2)};
+    std::vector<uint32_t> dg(16, 0);
+    dg[0] = 0;
+    dg[3] = 1;
+    AggStateBuf sw(k->AggLayout(), 2);
+    uint16_t wm[8]{};
+    uint32_t wmc = 9;
+    EXPECT_EQ(k->RunGroupedAggStage({
+                  .dense_keys = wrap_keys,
+                  .dense_gids = dg.data(),
+                  .dense_base = kMax - 3,
+                  .dense_span = dg.size(),
+                  .miss_rows = wm,
+                  .miss_cap = 8,
+                  .miss_count = &wmc,
+                  .col_vals = wcv,
+                  .state_buf = sw.data(),
+                  .count = 5,
+              }),
+              5U);
+    EXPECT_EQ(wmc, 3U);
+    EXPECT_EQ(wm[0], 2U);
+    EXPECT_EQ(wm[1], 3U);
+    EXPECT_EQ(wm[2], 4U);
+    EXPECT_EQ(sw.Count(0, 0), 1);
+    EXPECT_EQ(sw.IntTotal(0, 1), 10);
+    EXPECT_EQ(sw.Count(1, 0), 1);
+    EXPECT_EQ(sw.IntTotal(1, 1), 20);
+
+    // Negative dense_base = -10, span = 20 and dense_base = INT64_MIN, span = 4
+    const int64_t neg_keys[] = {-10, 0, 9, -11, 10, kMin, kMax};
+    const int64_t nv1[] = {1, 2, 3, 4, 5, 6, 7};
+    const double nv2[] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    const int64_t* ncv[] = {nullptr, nv1,
+                            reinterpret_cast<const int64_t*>(nv2)};
+    std::vector<uint32_t> ndg(20, 0);
+    AggStateBuf sn(k->AggLayout(), 1);
+    EXPECT_EQ(k->RunGroupedAggStage({
+                  .dense_keys = neg_keys,
+                  .dense_gids = ndg.data(),
+                  .dense_base = -10,
+                  .dense_span = ndg.size(),
+                  .miss_rows = wm,
+                  .miss_cap = 8,
+                  .miss_count = &wmc,
+                  .col_vals = ncv,
+                  .state_buf = sn.data(),
+                  .count = 7,
+              }),
+              7U);
+    EXPECT_EQ(wmc, 4U);
+    EXPECT_EQ(wm[0], 3U);
+    EXPECT_EQ(wm[1], 4U);
+    EXPECT_EQ(wm[2], 5U);
+    EXPECT_EQ(wm[3], 6U);
+    EXPECT_EQ(sn.Count(0, 0), 3);
+    EXPECT_EQ(sn.IntTotal(0, 1), 6);
+
+    const int64_t min_keys[] = {kMin, kMin + 3, kMin + 4, kMax};
+    std::vector<uint32_t> mdg = {0, 0, 0, 0};
+    AggStateBuf sm(k->AggLayout(), 1);
+    EXPECT_EQ(k->RunGroupedAggStage({
+                  .dense_keys = min_keys,
+                  .dense_gids = mdg.data(),
+                  .dense_base = kMin,
+                  .dense_span = mdg.size(),
+                  .miss_rows = wm,
+                  .miss_cap = 8,
+                  .miss_count = &wmc,
+                  .col_vals = ncv,
+                  .state_buf = sm.data(),
+                  .count = 4,
+              }),
+              4U);
+    EXPECT_EQ(wmc, 2U);
+    EXPECT_EQ(wm[0], 2U);
+    EXPECT_EQ(wm[1], 3U);
+    EXPECT_EQ(sm.Count(0, 0), 2);
+  }
+
+  // i > UINT16_MAX boundary: miss at 65535 is recorded, miss at 65536 stops at
+  // ret = 65536 without recording 65536.
+  {
+    constexpr size_t kBig = 65537;
+    std::vector<int64_t> bk(kBig, 0), bv1(kBig, 1);
+    std::vector<double> bv2(kBig, 0.5);
+    bk[65535] = 99;
+    bk[65536] = 99;
+    const uint32_t bdg[] = {0};
+    const int64_t* bcv[] = {nullptr, bv1.data(),
+                            reinterpret_cast<const int64_t*>(bv2.data())};
+    AggStateBuf sb(k->AggLayout(), 1);
+    uint16_t bm[4]{0xFFFFU, 0xFFFFU, 0xFFFFU, 0xFFFFU};
+    uint32_t bmc = 0;
+    EXPECT_EQ(k->RunGroupedAggStage({
+                  .dense_keys = bk.data(),
+                  .dense_gids = bdg,
+                  .dense_base = 0,
+                  .dense_span = 1,
+                  .miss_rows = bm,
+                  .miss_cap = 4,
+                  .miss_count = &bmc,
+                  .col_vals = bcv,
+                  .state_buf = sb.data(),
+                  .count = kBig,
+              }),
+              65536U);
+    EXPECT_EQ(bmc, 1U);
+    EXPECT_EQ(bm[0], 65535U);
+    EXPECT_EQ(bm[1], 0xFFFFU);
+    EXPECT_EQ(sb.Count(0, 0), 65535);
+    EXPECT_EQ(sb.IntTotal(0, 1), 65535);
+  }
+
+  // TwoSum promotion stops atomically at ret = i after recording earlier
+  // misses, leaving row i (including sibling COUNT(*) and SUM(INT64)) intact.
+  {
+    const int64_t tk[] = {0, 99, 0, 0};
+    const int64_t tv1[] = {10, 20, 30, 40};
+    const double tv2[] = {1.0, 2.0, 1e-100, 3.0};
+    const int64_t* tcv[] = {nullptr, tv1,
+                            reinterpret_cast<const int64_t*>(tv2)};
+    const uint32_t tdg[] = {0};
+    AggStateBuf st(k->AggLayout(), 1);
+    uint16_t tm[4]{};
+    uint32_t tmc = 0;
+    EXPECT_EQ(k->RunGroupedAggStage({
+                  .dense_keys = tk,
+                  .dense_gids = tdg,
+                  .dense_base = 0,
+                  .dense_span = 1,
+                  .miss_rows = tm,
+                  .miss_cap = 4,
+                  .miss_count = &tmc,
+                  .col_vals = tcv,
+                  .state_buf = st.data(),
+                  .count = 4,
+              }),
+              2U);
+    EXPECT_EQ(tmc, 1U);
+    EXPECT_EQ(tm[0], 1U);
+    EXPECT_EQ(st.Count(0, 0), 1);
+    EXPECT_EQ(st.IntTotal(0, 1), 10);
+    EXPECT_EQ(st.F64(0, 2), 1.0);
+  }
+
+  // Invalid-argument rejections and K4 packed 1-word header with already-exact
+  // SUM(DOUBLE) + MIN(DOUBLE) + MAX(DOUBLE) (nullable, defer_col_loads=true).
+  {
+    AggStateBuf sb(k->AggLayout(), 1);
+    uint32_t g0 = 0, mc = 9;
+    uint16_t mr[2]{};
+    EXPECT_EQ(k->RunGroupedAggStage({.gids = &g0,
+                                     .dense_keys = keys.data(),
+                                     .dense_gids = dense_gids.data(),
+                                     .dense_span = 1,
+                                     .miss_rows = mr,
+                                     .miss_cap = 2,
+                                     .miss_count = &mc,
+                                     .col_vals = cv,
+                                     .state_buf = sb.data(),
+                                     .count = 1}),
+              0U);
+    EXPECT_EQ(mc, 0U);
+    mc = 9;
+    EXPECT_EQ(k->RunGroupedAggStage({.dense_keys = keys.data(),
+                                     .dense_gids = nullptr,
+                                     .dense_span = 1,
+                                     .miss_rows = mr,
+                                     .miss_cap = 2,
+                                     .miss_count = &mc,
+                                     .col_vals = cv,
+                                     .state_buf = sb.data(),
+                                     .count = 1}),
+              0U);
+    EXPECT_EQ(mc, 0U);
+
+    const JitGroupAggSpec k4_specs[] = {
+        {.kind = Agg::kSumDouble, .nullable = true, .lazy_exact_f64 = true},
+        {.kind = Agg::kMinDouble, .nullable = true},
+        {.kind = Agg::kMaxDouble, .nullable = true},
+    };
+    auto kk4 = JitInt64Kernels::CompileGroupedAggStage(k4_specs);
+    ASSERT_TRUE(kk4);
+    EXPECT_EQ(kk4->AggLayout().record_bytes, 32U);
+    AggStateBuf sk4(kk4->AggLayout(), 2);
+    ExactF64Sum exact0;
+    exact0.Add(1.0);
+    exact0.Add(1e-100);
+    sk4.SetExact(0, 0, &exact0);
+    sk4.SetNonEmpty(0, 0);
+    const int64_t pk[] = {0, 1, 0, 1};
+    const double pd[] = {2.0, -3.5, 0.5,
+                         std::numeric_limits<double>::quiet_NaN()};
+    const uint64_t pnulls = uint64_t{1} << 2;  // row 2 NULL
+    const int64_t* pcv[] = {reinterpret_cast<const int64_t*>(pd),
+                            reinterpret_cast<const int64_t*>(pd),
+                            reinterpret_cast<const int64_t*>(pd)};
+    const uint64_t* pcn[] = {&pnulls, &pnulls, &pnulls};
+    const uint32_t pdg[] = {0, 1};
+    // Row 3 has NaN -> stops atomically at ret = 3.
+    EXPECT_EQ(kk4->RunGroupedAggStage({
+                  .dense_keys = pk,
+                  .dense_gids = pdg,
+                  .dense_base = 0,
+                  .dense_span = 2,
+                  .col_vals = pcv,
+                  .col_nulls = pcn,
+                  .state_buf = sk4.data(),
+                  .count = 4,
+              }),
+              3U);
+    EXPECT_EQ(exact0.Round(), 3.0);
+    EXPECT_EQ(sk4.F64(0, 1), 2.0);
+    EXPECT_EQ(sk4.F64(0, 2), 2.0);
+    EXPECT_EQ(sk4.F64(1, 0), -3.5);
+    EXPECT_EQ(sk4.F64(1, 1), -3.5);
+    EXPECT_EQ(sk4.F64(1, 2), -3.5);
+  }
+
+  // Explicit Tier D check: dense parity + CheckGroupAggDenseDisjoint rejects
+  // overlapping state_buf / miss_rows / miss_count / dense_keys.
+  {
+    const jit_detail::ScopedJitCompileTierForTest tier_d(
+        jit_detail::JitCompileTier::kTierD);
+    auto kd = JitInt64Kernels::CompileGroupedAggStage(low_card);
+    ASSERT_TRUE(kd);
+    AggStateBuf sd(kd->AggLayout(), 8);
+    std::vector<uint16_t> dm(16, 0xFFFFU);
+    uint32_t dmc = 0;
+    ASSERT_EQ(kd->RunGroupedAggStage({
+                  .dense_keys = keys.data(),
+                  .dense_key_nulls = key_nulls.data(),
+                  .dense_gids = dense_gids.data(),
+                  .dense_base = 100,
+                  .dense_span = dense_gids.size(),
+                  .dense_null_gid = 7,
+                  .miss_rows = dm.data(),
+                  .miss_cap = static_cast<uint32_t>(dm.size()),
+                  .miss_count = &dmc,
+                  .col_vals = cv,
+                  .state_buf = sd.data(),
+                  .mapping = mapping.data(),
+                  .offset = kOff,
+                  .count = kCnt,
+              }),
+              kCnt);
+    EXPECT_EQ(dmc, exp_misses.size());
+    EXPECT_EQ(sd.words, st_ref.words);
+
+    // Overlap: miss_rows aliases state_buf -> rejected (returns 0).
+    auto* alias_mr = reinterpret_cast<uint16_t*>(sd.data());
+    uint32_t amc = 0;
+    EXPECT_EQ(kd->RunGroupedAggStage({
+                  .dense_keys = keys.data(),
+                  .dense_gids = dense_gids.data(),
+                  .dense_base = 100,
+                  .dense_span = dense_gids.size(),
+                  .miss_rows = alias_mr,
+                  .miss_cap = 4,
+                  .miss_count = &amc,
+                  .col_vals = cv,
+                  .state_buf = sd.data(),
+                  .count = 4,
+              }),
+              0U);
+    // Overlap: miss_count aliases dense_keys -> rejected before clobbering.
+    auto* alias_mc = reinterpret_cast<uint32_t*>(keys.data());
+    EXPECT_EQ(kd->RunGroupedAggStage({
+                  .dense_keys = keys.data(),
+                  .dense_gids = dense_gids.data(),
+                  .dense_base = 100,
+                  .dense_span = dense_gids.size(),
+                  .miss_rows = dm.data(),
+                  .miss_cap = 4,
+                  .miss_count = alias_mc,
+                  .col_vals = cv,
+                  .state_buf = sd.data(),
+                  .count = 4,
+              }),
+              0U);
+    EXPECT_EQ(keys[0], 100);
+  }
+}
+
 TEST(JitTest, LogicalAndOrShortCircuitsNonBoolRhsInScalarAndSimd) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

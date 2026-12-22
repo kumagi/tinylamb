@@ -2677,14 +2677,12 @@ bool CheckPackedSelectionDisjoint(span<const JitPackedInput> columns,
   }
   return true;
 }
-bool CheckGroupAggDisjoint(const AggStateLayout& layout,
-                           span<const JitGroupAggSpec> specs,
-                           const uint32_t* gids, size_t count,
-                           const int64_t* const* col_vals,
-                           const uint64_t* const* col_nulls,
-                           const uint8_t* state_buf, const uint32_t* mapping,
-                           size_t offset, const uint32_t* multiplicities,
-                           JitGroupAggKernel::Encoding encoding) noexcept {
+bool CheckGroupAggDisjoint(
+    const AggStateLayout& layout, span<const JitGroupAggSpec> specs,
+    const uint32_t* gids, size_t count, const int64_t* const* col_vals,
+    const uint64_t* const* col_nulls, const uint8_t* state_buf,
+    const uint32_t* mapping, size_t offset, const uint32_t* multiplicities,
+    JitInt64Kernels::GroupedAggEncoding encoding) noexcept {
   if (state_buf == nullptr || layout.record_bytes == 0) return false;
   if (offset > std::numeric_limits<size_t>::max() - count) {
     return FailOverlap();
@@ -2706,7 +2704,7 @@ bool CheckGroupAggDisjoint(const AggStateLayout& layout,
     if (multiplicities != nullptr) {
       const uint32_t w = multiplicities[i];
       if (w == 0) break;
-      if (encoding == JitGroupAggKernel::Encoding::kExpanded) {
+      if (encoding == JitInt64Kernels::GroupedAggEncoding::kExpanded) {
         step = w;
         if (step > count - i) break;
       }
@@ -2754,6 +2752,146 @@ bool CheckGroupAggDisjoint(const AggStateLayout& layout,
       if (!MakeByteSpan(col_nulls, a, 1, sizeof(const uint64_t*), &sp) ||
           !check_in(sp) ||
           !MakeByteSpan(col_nulls[a], w_min, w_span, sizeof(uint64_t), &sp) ||
+          !check_in(sp)) {
+        return FailOverlap();
+      }
+    }
+  }
+  return true;
+}
+bool CheckGroupAggDenseDisjoint(
+    const AggStateLayout& layout, span<const JitGroupAggSpec> specs,
+    const JitInt64Kernels::GroupedAggStageArgs& args, uint64_t eff_span,
+    uint32_t eff_miss_cap) noexcept {
+  if (args.state_buf == nullptr || layout.record_bytes == 0 ||
+      args.dense_keys == nullptr) {
+    return false;
+  }
+  if (args.offset > std::numeric_limits<size_t>::max() - args.count) {
+    return FailOverlap();
+  }
+  uint64_t min_key_phys = std::numeric_limits<uint64_t>::max();
+  uint64_t max_key_phys = 0;
+  uint64_t min_dg = std::numeric_limits<uint64_t>::max(), max_dg = 0;
+  bool saw_dg = false;
+  uint32_t min_gid = UINT32_MAX, max_gid = 0;
+  uint64_t min_hit_phys = std::numeric_limits<uint64_t>::max();
+  uint64_t max_hit_phys = 0;
+  uint64_t min_hit_log = std::numeric_limits<uint64_t>::max();
+  uint64_t max_hit_log = 0;
+  bool saw_hit = false;
+  uint32_t misses = 0;
+  size_t last_i = 0;
+  for (size_t i = 0; i < args.count; ++i) {
+    last_i = i;
+    const size_t logical = args.offset + i;
+    const uint64_t phys = args.mapping != nullptr
+                              ? uint64_t{args.mapping[logical]}
+                              : uint64_t{logical};
+    min_key_phys = std::min(min_key_phys, phys);
+    max_key_phys = std::max(max_key_phys, phys);
+    const bool is_null =
+        args.dense_key_nulls != nullptr &&
+        (((args.dense_key_nulls[phys >> 6] >> (phys & 63U)) & 1ULL) != 0ULL);
+    uint32_t gid = UINT32_MAX;
+    if (is_null) {
+      gid = args.dense_null_gid;
+    } else {
+      const uint64_t off = static_cast<uint64_t>(args.dense_keys[phys]) -
+                           static_cast<uint64_t>(args.dense_base);
+      if (off < eff_span) {
+        saw_dg = true;
+        min_dg = std::min(min_dg, off);
+        max_dg = std::max(max_dg, off);
+        gid = args.dense_gids[static_cast<size_t>(off)];
+      }
+    }
+    if (gid == UINT32_MAX) {
+      if (i > UINT16_MAX || misses >= eff_miss_cap) break;
+      ++misses;
+    } else {
+      saw_hit = true;
+      min_gid = std::min(min_gid, gid);
+      max_gid = std::max(max_gid, gid);
+      min_hit_phys = std::min(min_hit_phys, phys);
+      max_hit_phys = std::max(max_hit_phys, phys);
+      min_hit_log = std::min(min_hit_log, uint64_t{logical});
+      max_hit_log = std::max(max_hit_log, uint64_t{logical});
+    }
+  }
+  ByteSpan state_sp{}, miss_rows_sp{}, miss_cnt_sp{};
+  if (saw_hit) {
+    const uint64_t gid_span = (uint64_t{max_gid} - min_gid) + 1;
+    size_t state_start = 0, state_len = 0;
+    if (!CheckedMulBytes(min_gid, layout.record_bytes, &state_start) ||
+        !CheckedMulBytes(gid_span, layout.record_bytes, &state_len) ||
+        !MakeByteSpan(args.state_buf, state_start, state_len, 1, &state_sp)) {
+      return FailOverlap();
+    }
+  }
+  if (eff_miss_cap > 0 && !MakeByteSpan(args.miss_rows, 0, eff_miss_cap,
+                                        sizeof(uint16_t), &miss_rows_sp)) {
+    return FailOverlap();
+  }
+  if (args.miss_count != nullptr &&
+      !MakeByteSpan(args.miss_count, 0, 1, sizeof(uint32_t), &miss_cnt_sp)) {
+    return FailOverlap();
+  }
+  if (ByteSpansOverlap(state_sp, miss_rows_sp) ||
+      ByteSpansOverlap(state_sp, miss_cnt_sp) ||
+      ByteSpansOverlap(miss_rows_sp, miss_cnt_sp)) {
+    return FailOverlap();
+  }
+  auto check_in = [&](ByteSpan in) noexcept -> bool {
+    return !ByteSpansOverlap(state_sp, in) &&
+           !ByteSpansOverlap(miss_rows_sp, in) &&
+           !ByteSpansOverlap(miss_cnt_sp, in);
+  };
+  const uint64_t visited = uint64_t{last_i} + 1;
+  const uint64_t key_span = (max_key_phys - min_key_phys) + 1;
+  const uint64_t kw_min = min_key_phys >> 6;
+  const uint64_t kw_span = (max_key_phys >> 6) - kw_min + 1;
+  ByteSpan sp{};
+  if (!MakeByteSpan(args.mapping, args.offset, visited, sizeof(uint32_t),
+                    &sp) ||
+      !check_in(sp) ||
+      !MakeByteSpan(args.dense_keys, min_key_phys, key_span, sizeof(int64_t),
+                    &sp) ||
+      !check_in(sp) ||
+      !MakeByteSpan(args.dense_key_nulls, kw_min, kw_span, sizeof(uint64_t),
+                    &sp) ||
+      !check_in(sp)) {
+    return FailOverlap();
+  }
+  if (saw_dg && (!MakeByteSpan(args.dense_gids, min_dg, (max_dg - min_dg) + 1,
+                               sizeof(uint32_t), &sp) ||
+                 !check_in(sp))) {
+    return FailOverlap();
+  }
+  if (!saw_hit) return true;
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    const uint64_t r_min = spec.logical ? min_hit_log : min_hit_phys;
+    const uint64_t r_max = spec.logical ? max_hit_log : max_hit_phys;
+    const uint64_t r_span = (r_max - r_min) + 1;
+    if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr &&
+        args.col_vals != nullptr) {
+      if (!MakeByteSpan(args.col_vals, a, 1, sizeof(const int64_t*), &sp) ||
+          !check_in(sp) ||
+          !MakeByteSpan(args.col_vals[a], r_min, r_span, sizeof(int64_t),
+                        &sp) ||
+          !check_in(sp)) {
+        return FailOverlap();
+      }
+    }
+    if (spec.nullable && spec.kind != Agg::kCountStar &&
+        args.col_nulls != nullptr) {
+      const uint64_t w_min = r_min >> 6;
+      const uint64_t w_span = (r_max >> 6) - w_min + 1;
+      if (!MakeByteSpan(args.col_nulls, a, 1, sizeof(const uint64_t*), &sp) ||
+          !check_in(sp) ||
+          !MakeByteSpan(args.col_nulls[a], w_min, w_span, sizeof(uint64_t),
+                        &sp) ||
           !check_in(sp)) {
         return FailOverlap();
       }
@@ -2942,6 +3080,66 @@ struct JitInt64Kernels::Impl {
   vector<LambScalar::Bindings> output_bindings;
   StageDiagFrame diag_filter;
   vector<StageDiagFrame> diag_frames;
+  // Packs secondary input pointers, offset, and flags so grouped-agg entry
+  // points take only 4 register arguments (zero stack arguments).
+  struct GroupAggDesc {
+    const int64_t* const* values{nullptr};
+    const uint64_t* const* nulls{nullptr};
+    const uint32_t* mapping{nullptr};
+    const uint32_t* weights{nullptr};
+    uint64_t offset{0};
+    uint64_t flags{0};
+  };
+  static_assert(sizeof(GroupAggDesc) == 48 &&
+                offsetof(GroupAggDesc, values) == 0 &&
+                offsetof(GroupAggDesc, nulls) == 8 &&
+                offsetof(GroupAggDesc, mapping) == 16 &&
+                offsetof(GroupAggDesc, weights) == 24 &&
+                offsetof(GroupAggDesc, offset) == 32 &&
+                offsetof(GroupAggDesc, flags) == 40);
+  // Extends `GroupAggDesc` (identical `[0, 48)` prefix) with 1-pass K2
+  // `DenseArray` lookup fields and cold-BB-only L11 `miss_rows` fields.
+  struct GroupAggDenseDesc {
+    const int64_t* const* values{nullptr};
+    const uint64_t* const* nulls{nullptr};
+    const uint32_t* mapping{nullptr};
+    const uint32_t* weights{nullptr};
+    uint64_t offset{0};
+    uint64_t flags{0};
+    const int64_t* dense_keys{nullptr};
+    const uint64_t* dense_key_nulls{nullptr};
+    int64_t dense_base{0};
+    uint64_t dense_span{0};
+    uint64_t dense_null_gid{UINT32_MAX};
+    uint16_t* miss_rows{nullptr};
+    uint32_t* miss_count{nullptr};
+    uint64_t miss_cap{0};
+  };
+  static_assert(sizeof(GroupAggDenseDesc) == 112 &&
+                offsetof(GroupAggDenseDesc, values) == 0 &&
+                offsetof(GroupAggDenseDesc, nulls) == 8 &&
+                offsetof(GroupAggDenseDesc, mapping) == 16 &&
+                offsetof(GroupAggDenseDesc, weights) == 24 &&
+                offsetof(GroupAggDenseDesc, offset) == 32 &&
+                offsetof(GroupAggDenseDesc, flags) == 40 &&
+                offsetof(GroupAggDenseDesc, dense_keys) == 48 &&
+                offsetof(GroupAggDenseDesc, dense_key_nulls) == 56 &&
+                offsetof(GroupAggDenseDesc, dense_base) == 64 &&
+                offsetof(GroupAggDenseDesc, dense_span) == 72 &&
+                offsetof(GroupAggDenseDesc, dense_null_gid) == 80 &&
+                offsetof(GroupAggDenseDesc, miss_rows) == 88 &&
+                offsetof(GroupAggDenseDesc, miss_count) == 96 &&
+                offsetof(GroupAggDenseDesc, miss_cap) == 104);
+  using GroupAggFn = uint64_t (*)(const uint32_t*, uint64_t,
+                                  const GroupAggDesc*, uint8_t*);
+  using GroupAggDenseFn = uint64_t (*)(const uint32_t*, uint64_t,
+                                       const GroupAggDenseDesc*, uint8_t*);
+  GroupAggFn group_agg_fn{nullptr};
+  GroupAggDenseFn group_agg_dense_fn{nullptr};
+  AggStateLayout group_agg_layout{};
+  size_t group_agg_count{0};
+  bool group_agg_uses_two_sum{false};
+  array<JitGroupAggSpec, 32> group_agg_specs{};
   bool filtered{};
   jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
   double compile_ms{0};
@@ -3104,14 +3302,15 @@ class CodegenBuilder {
     kSingle = 1,
     kGen = 2,
     kWeighted = 3,
+    kDenseKey = 4,
   };
 
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
-  bool EmitGroupAgg(span<const JitGroupAggSpec> specs, string_view fn_name,
-                    unsigned simd_width = 0,
-                    GroupAggMode mode = GroupAggMode::kEntry,
-                    LFn* precreated_outer = nullptr,
-                    LFn* shared_gen_fn = nullptr);
+  bool EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
+                           string_view fn_name, unsigned simd_width = 0,
+                           GroupAggMode mode = GroupAggMode::kEntry,
+                           LFn* precreated_outer = nullptr,
+                           LFn* shared_gen_fn = nullptr);
   void EmitStage(span<const LambScalar* const> programs,
                  const LambScalar* filter, span<const JitPackedLayout> layouts,
                  span<const uint8_t> input_columns,
@@ -13802,37 +14001,15 @@ size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
              : static_cast<size_t>(v);
 }
 }  // namespace
+
+// Transitional thin wrapper forwarding to JitInt64Kernels (deleted in 2-J B3).
 struct JitGroupAggKernel::Impl {
-  // Packs the secondary input pointers, offset, and flags so ExecFn takes only
-  // 4 register arguments (gids, count, desc, state_buf; zero stack arguments).
-  struct Desc {
-    const int64_t* const* values{nullptr};
-    const uint64_t* const* nulls{nullptr};
-    const uint32_t* mapping{nullptr};
-    const uint32_t* weights{nullptr};
-    uint64_t offset{0};
-    uint64_t flags{0};
-  };
-  static_assert(sizeof(Desc) == 48 && offsetof(Desc, values) == 0 &&
-                offsetof(Desc, nulls) == 8 && offsetof(Desc, mapping) == 16 &&
-                offsetof(Desc, weights) == 24 && offsetof(Desc, offset) == 32 &&
-                offsetof(Desc, flags) == 40);
-  using ExecFn = uint64_t (*)(const uint32_t*, uint64_t, const Desc*, uint8_t*);
-#ifdef TINYLAMB_HAS_LLVM
-  shared_ptr<const jit_detail::CompiledModuleHandle> jit;
-#endif
-  ExecFn fn{nullptr};
-  AggStateLayout layout{};
-  size_t agg_count{0};
-  bool uses_two_sum{};
-  array<JitGroupAggSpec, 32> specs{};
-  jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
-  double compile_ms{0.0};
+  explicit Impl(JitInt64Kernels kernel) : k(std::move(kernel)) {}
+  JitInt64Kernels k;
 };
 #ifdef TINYLAMB_HAS_LLVM
 namespace {
-using GroupAggImplPtr = shared_ptr<JitGroupAggKernel::Impl>;
-using GroupAggCache = jit_detail::SingleflightJitCache<string, GroupAggImplPtr>;
+using GroupAggCache = jit_detail::SingleflightJitCache<string, KernelImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 GroupAggCache& group_agg_cache = *new GroupAggCache(128, size_t{8} << 20);
 
@@ -13914,10 +14091,11 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
   SetIP(u, next);
 }
 
-bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
-                                  string_view fn_name, unsigned simd_width,
-                                  GroupAggMode mode, LFn* precreated_outer,
-                                  LFn* shared_gen_fn) {
+bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
+                                         string_view fn_name,
+                                         unsigned simd_width, GroupAggMode mode,
+                                         LFn* precreated_outer,
+                                         LFn* shared_gen_fn) {
   const AggStateLayout layout = AggStateLayout::Build(specs);
   if (layout.record_bytes == 0 || layout.fields.size() != specs.size()) {
     return false;
@@ -13925,7 +14103,8 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   const bool is_entry = mode == GroupAggMode::kEntry;
   const bool is_single_mode = mode == GroupAggMode::kSingle;
   const bool weighted_only = mode == GroupAggMode::kWeighted;
-  const bool is_gen_mode = !is_entry && !is_single_mode && !weighted_only;
+  const bool is_dense_mode = mode == GroupAggMode::kDenseKey;
+  const bool is_gen_mode = mode == GroupAggMode::kGen;
   bool has_sum_double = false;
   size_t non_cs_count = 0;
   for (const auto& sp : specs) {
@@ -13948,8 +14127,9 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     outer->addFnAttr(llvm::Attribute::NoUnwind);
     outer->addFnAttr(llvm::Attribute::WillReturn);
     outer->addParamAttr(1, llvm::Attribute::NoUndef);
-    jit_detail::SetParamNonNullAlignDeref(outer, 2, alignof(void*),
-                                          6 * sizeof(uint64_t));
+    jit_detail::SetParamNonNullAlignDeref(
+        outer, 2, alignof(void*),
+        (is_dense_mode ? 14U : 6U) * sizeof(uint64_t));
     // Callers may pass a std::array<uint8_t, N> in tests, so keep align = 1.
     jit_detail::SetParamNonNullAlignDeref(outer, 3, /*align_bytes=*/1,
                                           layout.record_bytes);
@@ -14041,13 +14221,23 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       ++total_col_ptrs;
     }
   }
+  // Key on live column-pointer count rather than `specs.size()` so `COUNT(*)`
+  // (0 column pointers, e.g. `COUNT(*) + SUM(i64) + AVG(f64)`) keeps its 2
+  // column pointers hoisted with LICM enabled. `kDenseKey` also holds
+  // `dense_keys`, so its threshold is 3.
   const bool defer_col_loads =
-      !is_single_mode && (total_col_ptrs >= 4U || specs.size() >= 3U);
+      !is_single_mode &&
+      (is_dense_mode ? total_col_ptrs >= 3U : total_col_ptrs >= 4U);
   Val* values = nullptr;
   Val* nulls = nullptr;
+  Val* dense_keys = nullptr;
   vector<Val*> col_vals(specs.size(), nullptr);
   vector<Val*> col_nulls(specs.size(), nullptr);
   vector<Val*> lazy_in_ptrs;
+  vector<Val*> miss_ptrs;
+  if (is_dense_mode && !defer_col_loads) {
+    dense_keys = u.LoadAt(u.ptr, desc, u.I64(6));
+  }
   if (!defer_col_loads) {
     for (size_t a = 0; a < specs.size(); ++a) {
       const auto& spec = specs[a];
@@ -14063,30 +14253,42 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   }
   LFn* fn = outer;
   if (!has_sum_double) {
-    // Reads column arrays via `values`/`nulls` (Other=Ref), updates `state_buf`
-    // (ArgMem=ModRef), and may issue llvm.prefetch (InaccessibleMem=ModRef).
+    // Reads column arrays via `values`/`nulls` (Other=Ref; `kDenseKey` also
+    // writes `miss_rows`/`miss_count` via `desc`, so Other=ModRef), updates
+    // `state_buf` (ArgMem=ModRef), and non-dense modes may issue llvm.prefetch
+    // (InaccessibleMem=ModRef).
     jit_detail::SetFunctionMemoryEffects(
-        fn, jit_detail::HelperMemoryEffects(llvm::ModRefInfo::ModRef,
-                                            llvm::ModRefInfo::Ref,
-                                            llvm::ModRefInfo::ModRef));
+        fn,
+        jit_detail::HelperMemoryEffects(
+            llvm::ModRefInfo::ModRef,
+            is_dense_mode ? llvm::ModRefInfo::ModRef : llvm::ModRefInfo::Ref,
+            is_dense_mode ? llvm::ModRefInfo::NoModRef
+                          : llvm::ModRefInfo::ModRef));
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addFnAttr(llvm::Attribute::NoFree);
   }
-  Val* offset =
-      is_gen_mode
-          ? gen_offset
-          : (defer_col_loads ? nullptr : u.LoadAt(u.i64, desc, u.I64(4)));
-  Val* flags_arg = defer_col_loads ? nullptr : u.LoadAt(u.i64, desc, u.I64(5));
+  // In `kDenseKey`, leave `offset` (plus `dense_key_nulls`/`dense_base`/
+  // `dense_span`/`dense_null_gid`/`miss_*`) in L1-hot `desc` to fold into
+  // memory operands and keep scratch GPRs free without spilling to `(%rsp)`.
+  Val* offset = is_gen_mode ? gen_offset
+                            : ((defer_col_loads || is_dense_mode)
+                                   ? nullptr
+                                   : u.LoadAt(u.i64, desc, u.I64(4)));
+  Val* flags_arg = (defer_col_loads || is_dense_mode)
+                       ? nullptr
+                       : u.LoadAt(u.i64, desc, u.I64(5));
   Val* packed =
       weighted_only
           ? u.And(flags_arg ? flags_arg : u.LoadAt(u.i64, desc, u.I64(5)),
                   u.I64(1))
           : static_cast<Val*>(u.I64(0));
-  Val* enable_pf =
-      defer_col_loads ? nullptr : u.Ne(u.And(flags_arg, u.I64(2)), u.I64(0));
-  Val* is_single = is_entry ? static_cast<Val*>(BFalse(u))
-                            : (is_single_mode ? static_cast<Val*>(BTrue(u))
-                                              : u.b.CreateIsNull(gids));
+  Val* enable_pf = (defer_col_loads || is_dense_mode)
+                       ? nullptr
+                       : u.Ne(u.And(flags_arg, u.I64(2)), u.I64(0));
+  Val* is_single = (is_entry || is_dense_mode)
+                       ? static_cast<Val*>(BFalse(u))
+                       : (is_single_mode ? static_cast<Val*>(BTrue(u))
+                                         : u.b.CreateIsNull(gids));
   Val* dense = (is_entry || is_single_mode) ? static_cast<Val*>(BTrue(u))
                                             : u.b.CreateIsNull(mapping);
   auto* f64 = u.b.getDoubleTy();
@@ -14114,15 +14316,23 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   };
   auto apply_group_agg_alias = [&] {
     llvm::MDBuilder mdb(*u.ctx);
-    auto* domain = mdb.createAliasScopeDomain("tinylamb.group_agg");
-    auto* in_md =
-        llvm::MDNode::get(*u.ctx, {mdb.createAliasScope("in", domain)});
-    auto* state_md =
-        llvm::MDNode::get(*u.ctx, {mdb.createAliasScope("state", domain)});
+    auto* domain = mdb.createAliasScopeDomain(
+        is_dense_mode ? "tinylamb.group_agg_dense" : "tinylamb.group_agg");
+    auto* in_s = mdb.createAliasScope("in", domain);
+    auto* state_s = mdb.createAliasScope("state", domain);
+    auto* miss_s =
+        is_dense_mode ? mdb.createAliasScope("miss", domain) : nullptr;
+    auto* in_md = llvm::MDNode::get(*u.ctx, {in_s});
+    auto* state_md = llvm::MDNode::get(*u.ctx, {state_s});
+    auto* in_no =
+        is_dense_mode ? llvm::MDNode::get(*u.ctx, {state_s, miss_s}) : state_md;
+    auto* state_no =
+        is_dense_mode ? llvm::MDNode::get(*u.ctx, {in_s, miss_s}) : in_md;
     std::unordered_map<const Val*, AliasTag> alias_bases;
-    const AliasTag in_tag{in_md, state_md};
-    const AliasTag state_tag{state_md, in_md};
-    for (const Val* p : {gids, desc, values, nulls, mapping, weights}) {
+    const AliasTag in_tag{in_md, in_no};
+    const AliasTag state_tag{state_md, state_no};
+    for (const Val* p :
+         {gids, desc, values, nulls, mapping, weights, dense_keys}) {
       if (p) alias_bases.emplace(p, in_tag);
     }
     for (size_t a = 0; a < specs.size(); ++a) {
@@ -14130,6 +14340,11 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       if (col_nulls[a]) alias_bases.emplace(col_nulls[a], in_tag);
     }
     for (const Val* p : lazy_in_ptrs) alias_bases.emplace(p, in_tag);
+    if (is_dense_mode) {
+      const AliasTag miss_tag{llvm::MDNode::get(*u.ctx, {miss_s}),
+                              llvm::MDNode::get(*u.ctx, {in_s, state_s})};
+      for (const Val* p : miss_ptrs) alias_bases.emplace(p, miss_tag);
+    }
     alias_bases.emplace(state_buf, state_tag);
     TagUntaggedMemOps(fn, alias_bases, state_tag);
   };
@@ -14525,7 +14740,8 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
               u.b.CreateAdd(st[ci], vz, "", /*HasNUW=*/true, /*HasNSW=*/false);
           Val* better = spec.kind == Agg::kMinInt64 ? u.Slt(raw, st[vi])
                                                     : u.Sgt(raw, st[vi]);
-          Val* take = u.And(valid, u.Or(u.Not(st[hi]), better));
+          Val* take = u.b.CreateLogicalAnd(
+              valid, u.b.CreateLogicalOr(u.Not(st[hi]), better));
           st[vi] = u.Sel(take, raw, st[vi]);
           st[hi] = u.Or(st[hi], valid);
         } else if (spec.kind == Agg::kMinDouble ||
@@ -14536,11 +14752,13 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
           Val* vf = u.b.CreateBitCast(raw, f64);
           Val* pf = u.b.CreateBitCast(st[ti.v0], f64);
           st[err_idx] =
-              u.Or(st[err_idx], u.And(valid, u.b.CreateFCmpUNO(vf, vf)));
+              u.Or(st[err_idx],
+                   u.b.CreateLogicalAnd(valid, u.b.CreateFCmpUNO(vf, vf)));
           Val* better = spec.kind == Agg::kMinDouble
                             ? u.b.CreateFCmpOLT(vf, pf)
                             : u.b.CreateFCmpOGT(vf, pf);
-          Val* take = u.And(valid, u.Or(u.Not(st[ti.h0]), better));
+          Val* take = u.b.CreateLogicalAnd(
+              valid, u.b.CreateLogicalOr(u.Not(st[ti.h0]), better));
           st[ti.v0] = u.Sel(take, raw, st[ti.v0]);
           st[ti.h0] = u.Or(st[ti.h0], valid);
         } else if (spec.kind == Agg::kSumDouble && !spec.lazy_exact_f64) {
@@ -14570,11 +14788,13 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                              u.b.CreateFSub(x_f, bb_f));
           Val* sum_bits = u.b.CreateBitCast(sum_f, u.i64);
           Val* cand_bits = u.Sel(st[ti.emp], raw, sum_bits);
-          Val* inline_ok = u.And(
+          Val* inline_ok = u.b.CreateLogicalAnd(
               EmitIsFiniteBits(u, cand_bits),
-              u.Or(st[ti.emp],
-                   u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0))));
-          Val* in_err = u.Or(st[err_idx], u.And(valid, u.Not(inline_ok)));
+              u.b.CreateLogicalOr(
+                  st[ti.emp],
+                  u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0))));
+          Val* in_err =
+              u.Or(st[err_idx], u.b.CreateLogicalAnd(valid, u.Not(inline_ok)));
           Val* in_v = u.Sel(valid, cand_bits, st[ti.v0]);
           Val* in_emp = u.Sel(valid, BFalse(u), st[ti.emp]);
           Br(u, mg_bb);
@@ -14680,7 +14900,8 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
           Val* better = spec.kind == Agg::kMinInt64
                             ? u.Slt(cur[ti.v1], cur[ti.v0])
                             : u.Sgt(cur[ti.v1], cur[ti.v0]);
-          Val* take1 = u.And(cur[ti.h1], u.Or(u.Not(cur[ti.h0]), better));
+          Val* take1 = u.b.CreateLogicalAnd(
+              cur[ti.h1], u.b.CreateLogicalOr(u.Not(cur[ti.h0]), better));
           next_run[ri.val] = u.Sel(take1, cur[ti.v1], cur[ti.v0]);
         } else {
           next_run[ri.val] = cur[ti.v0];
@@ -14787,8 +15008,9 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   constexpr uint64_t kGroupAggPrefetchDistance = 8;
   Val* pf_dist = u.I64(kGroupAggPrefetchDistance);
   Val* can_pf = enable_pf ? u.And(u.Not(is_single), enable_pf) : nullptr;
-  auto* prefetch_fn =
-      weighted_only ? nullptr : u.Intrinsic(Intr::prefetch, {u.ptr});
+  auto* prefetch_fn = (weighted_only || is_dense_mode)
+                          ? nullptr
+                          : u.Intrinsic(Intr::prefetch, {u.ptr});
   // `unit_weight` is unswitched at `outer` entry: `!weighted_only` emits only
   // the unweighted `loop` (no weight load, run-straddle check, i128 multiply
   // in kSumInt64, or weight == 1 guard in kSumDouble); `weighted_only` emits
@@ -14817,11 +15039,71 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     Val* failed = is_unit_weight ? static_cast<Val*>(BFalse(u))
                                  : u.Or(u.Eq(weight, u.I64(0)),
                                         u.Ult(u.Sub(count, i), step));
-    auto* gid = u.IfElse(
-        is_single, "gid", [&]() -> Val* { return u.I64(0); },
-        [&] { return u.Z64(u.LoadAt(u.i32, gids, i)); });
+    BB* latch = is_dense_mode ? u.BB(fn, "dk.latch") : nullptr;
+    Val* gid = nullptr;
+    if (is_dense_mode) {
+      // 1-pass K2 DenseArray lookup (`gids` arg 0 holds `dense_gids`;
+      // `dense_span` is already clamped at `INT64_MAX` in RunGroupedAggStage
+      // so a single unsigned `sub + ult` is exact for all `int64_t` keys).
+      // L11 `miss_*` fields are loaded strictly inside the cold `dk.miss*` BBs.
+      BB* dk_chkn = u.BB(fn, "dk.chkn");
+      BB* dk_null = u.BB(fn, "dk.null");
+      BB* dk_val = u.BB(fn, "dk.val");
+      BB* dk_in = u.BB(fn, "dk.in");
+      BB* dk_merge = u.BB(fn, "dk.merge");
+      BB* dk_miss = u.BB(fn, "dk.miss");
+      BB* dk_mchk = u.BB(fn, "dk.mchk");
+      BB* dk_mst = u.BB(fn, "dk.mst");
+      BB* dk_hit = u.BB(fn, "dk.hit");
+      Val* dkn = u.LoadAt(u.ptr, desc, u.I64(7));
+      lazy_in_ptrs.push_back(dkn);
+      CBr(u, u.b.CreateIsNull(dkn), dk_val, dk_chkn, u.LikelyWeights());
+      SetIP(u, dk_chkn);
+      CBr(u, IsNull(dkn, physical), dk_null, dk_val, u.UnlikelyWeights());
+      SetIP(u, dk_null);
+      Val* null_gid = u.LoadAt(u.i64, desc, u.I64(10));
+      Br(u, dk_merge);
+      SetIP(u, dk_val);
+      Val* dk = dense_keys;
+      if (dk == nullptr) {
+        dk = u.LoadAt(u.ptr, desc, u.I64(6));
+        lazy_in_ptrs.push_back(dk);
+      }
+      Val* key = u.LoadAt(u.i64, dk, physical);
+      Val* dbase = u.LoadAt(u.i64, desc, u.I64(8));
+      Val* dspan = u.LoadAt(u.i64, desc, u.I64(9));
+      Val* key_off = u.Sub(key, dbase);
+      CBr(u, u.Ult(key_off, dspan), dk_in, dk_miss, u.LikelyWeights());
+      SetIP(u, dk_in);
+      Val* slot_gid = u.Z64(u.LoadAt(u.i32, gids, key_off));
+      Br(u, dk_merge);
+      SetIP(u, dk_merge);
+      gid = u.Phi2(u.i64, null_gid, dk_null, slot_gid, dk_in);
+      CBr(u, u.Eq(gid, u.I64(UINT32_MAX)), dk_miss, dk_hit,
+          u.UnlikelyWeights());
+      SetIP(u, dk_miss);
+      Val* mcap = u.LoadAt(u.i64, desc, u.I64(13));
+      CBr(u, u.And(u.Ule(i, u.I64(UINT16_MAX)), u.Ne(mcap, u.I64(0))), dk_mchk,
+          error, u.LikelyWeights());
+      SetIP(u, dk_mchk);
+      Val* mc_ptr = u.LoadAt(u.ptr, desc, u.I64(12));
+      miss_ptrs.push_back(mc_ptr);
+      Val* mc = u.Z64(u.Load(u.i32, mc_ptr));
+      CBr(u, u.Ult(mc, mcap), dk_mst, error, u.LikelyWeights());
+      SetIP(u, dk_mst);
+      Val* mr_ptr = u.LoadAt(u.ptr, desc, u.I64(11));
+      miss_ptrs.push_back(mr_ptr);
+      u.Store(u.b.CreateTrunc(i, u.i16), Gep(u, u.i16, mr_ptr, mc));
+      u.Store(u.b.CreateTrunc(u.Add(mc, u.I64(1)), u.i32), mc_ptr);
+      Br(u, latch);
+      SetIP(u, dk_hit);
+    } else {
+      gid = u.IfElse(
+          is_single, "gid", [&]() -> Val* { return u.I64(0); },
+          [&] { return u.Z64(u.LoadAt(u.i32, gids, i)); });
+    }
     Val* rec = rec_ptr(gid);
-    if (is_unit_weight) {
+    if (is_unit_weight && !is_dense_mode) {
       // Software-prefetch the upcoming group's packed record ahead of `gids`
       // only when `state_bytes > L2` (`enable_pf`), `gids != nullptr`, and
       // `i + dist < count` (never on weighted runs or L2-resident tables).
@@ -14905,9 +15187,10 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                                       I8(u, 7)),
                                 I8(u, 4))
                          : static_cast<Val*>(BFalse(u)));
-          failed =
-              u.Or(failed,
-                   u.And(valid, u.Or(u.b.CreateFCmpUNO(val, val), prior_nan)));
+          failed = u.Or(
+              failed, u.b.CreateLogicalAnd(
+                          valid, u.b.CreateLogicalOr(
+                                     prior_nan, u.b.CreateFCmpUNO(val, val))));
         } else if (check_lazy_f64) {
           Val* tag_val =
               f.has_tag ? u.Load(u.i8, byte_at(rec, f.tag_offset)) : nullptr;
@@ -14936,10 +15219,11 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                              u.b.CreateFSub(x_f, bb_f));
           auto* cand_bits =
               u.Sel(is_empty, raw, u.b.CreateBitCast(sum_f, u.i64));
-          auto* inline_ok = u.And(
+          auto* inline_ok = u.b.CreateLogicalAnd(
               EmitIsFiniteBits(u, cand_bits),
-              u.Or(is_empty,
-                   u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0))));
+              u.b.CreateLogicalOr(
+                  is_empty,
+                  u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0))));
           auto* next_failed = u.Or(failed, u.Not(inline_ok));
           Br(u, merge_bb);
           SetIP(u, merge_bb);
@@ -15003,7 +15287,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                              : u.Not(test_bit(rec, layout.non_empty_offset,
                                               f.non_empty_bit)));
       auto reject = [&](Val* bad) {
-        if (!two_phase) failed = u.Or(failed, u.And(valid, bad));
+        if (!two_phase) failed = u.Or(failed, u.b.CreateLogicalAnd(valid, bad));
       };
       Val* candidate = nullptr;
       switch (spec.kind) {
@@ -15042,12 +15326,14 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                     ? test_bit(rec, layout.nan_offset, f.nan_bit)
                     : (f.has_tag ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 4))
                                  : static_cast<Val*>(BFalse(u)));
-            reject(u.Or(u.b.CreateFCmpUNO(val, val), prior_nan));
+            reject(u.b.CreateLogicalOr(prior_nan, u.b.CreateFCmpUNO(val, val)));
             better = spec.kind == Agg::kMinDouble
                          ? u.b.CreateFCmpOLT(val, prev)
                          : u.b.CreateFCmpOGT(val, prev);
           }
-          candidate = u.Sel(u.And(valid, u.Or(first, better)), raw, old);
+          candidate = u.Sel(
+              u.b.CreateLogicalAnd(valid, u.b.CreateLogicalOr(first, better)),
+              raw, old);
           break;
         }
         case Agg::kSumDouble: {
@@ -15112,8 +15398,9 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
           auto* cand_finite = EmitIsFiniteBits(u, cand_bits);
           auto* zero_err =
               u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0));
-          auto* inline_ok = u.And(cand_finite, u.Or(is_empty, zero_err));
-          auto* need_promote = u.And(valid, u.Not(inline_ok));
+          auto* inline_ok = u.b.CreateLogicalAnd(
+              cand_finite, u.b.CreateLogicalOr(is_empty, zero_err));
+          auto* need_promote = u.b.CreateLogicalAnd(valid, u.Not(inline_ok));
           auto* next_failed = u.Or(failed, need_promote);
           Br(u, merge_bb);
           SetIP(u, merge_bb);
@@ -15166,6 +15453,10 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       CBr(u, failed, error, store, u.UnlikelyWeights());
       SetIP(u, tail);
     }
+    if (latch != nullptr) {
+      Br(u, latch);
+      SetIP(u, latch);
+    }
     i->addIncoming(u.Add(i, step), u.b.GetInsertBlock());
     Br(u, loop);
     SetIP(u, error);
@@ -15178,22 +15469,22 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   SetIP(u, done);
   Ret(u, count);
   apply_group_agg_alias();
-  if (defer_col_loads) {
+  if (defer_col_loads || is_dense_mode) {
     jit_detail::DisableFnLoopLicm(*fn);
   }
   if (weighted_fn != nullptr &&
-      !EmitGroupAgg(specs, weighted_name, /*simd_width=*/0,
-                    GroupAggMode::kWeighted, weighted_fn)) {
+      !EmitGroupedAggStage(specs, weighted_name, /*simd_width=*/0,
+                           GroupAggMode::kWeighted, weighted_fn)) {
     return false;
   }
   if (is_entry && gen_fn != nullptr &&
-      !EmitGroupAgg(specs, gen_name, /*simd_width=*/0, GroupAggMode::kGen,
-                    gen_fn)) {
+      !EmitGroupedAggStage(specs, gen_name, /*simd_width=*/0,
+                           GroupAggMode::kGen, gen_fn)) {
     return false;
   }
   if (single_fn != nullptr &&
-      !EmitGroupAgg(specs, single_name, simd_width, GroupAggMode::kSingle,
-                    single_fn, gen_fn)) {
+      !EmitGroupedAggStage(specs, single_name, simd_width,
+                           GroupAggMode::kSingle, single_fn, gen_fn)) {
     return false;
   }
   return true;
@@ -15430,19 +15721,12 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
 }  // namespace jit_detail
 #endif  // TINYLAMB_HAS_LLVM
 
-JitGroupAggKernel::JitGroupAggKernel(shared_ptr<Impl> impl, bool cache_hit)
-    : impl_(std::move(impl)), cache_hit_(cache_hit) {}
-JitGroupAggKernel::JitGroupAggKernel(JitGroupAggKernel&&) noexcept = default;
-JitGroupAggKernel& JitGroupAggKernel::operator=(JitGroupAggKernel&&) noexcept =
-    default;
-JitGroupAggKernel::~JitGroupAggKernel() = default;
-
 #ifndef TINYLAMB_HAS_LLVM
-optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
+optional<JitInt64Kernels> JitInt64Kernels::CompileGroupedAggStage(
     span<const JitGroupAggSpec>) {
   return std::nullopt;
 }
-optional<JitGroupAggKernel> JitGroupAggKernel::Lookup(
+optional<JitInt64Kernels> JitInt64Kernels::LookupGroupedAggStage(
     span<const JitGroupAggSpec>) {
   return std::nullopt;
 }
@@ -15466,7 +15750,7 @@ string BuildGroupAggCacheKey(span<const JitGroupAggSpec> specs,
 }
 }  // namespace
 
-optional<JitGroupAggKernel> JitGroupAggKernel::Lookup(
+optional<JitInt64Kernels> JitInt64Kernels::LookupGroupedAggStage(
     span<const JitGroupAggSpec> specs) {
   if (specs.empty() || specs.size() > 32) {
     return std::nullopt;
@@ -15476,12 +15760,10 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Lookup(
   const uint16_t prefer_w = jit_detail::PreferJitVectorWidth();
   auto impl =
       group_agg_cache.Lookup(BuildGroupAggCacheKey(specs, tier, prefer_w));
-  return impl ? optional<JitGroupAggKernel>(
-                    JitGroupAggKernel(std::move(impl), /*cache_hit=*/true))
-              : std::nullopt;
+  return Impl::Wrap(std::move(impl), /*cache_hit=*/true);
 }
 
-optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
+optional<JitInt64Kernels> JitInt64Kernels::CompileGroupedAggStage(
     span<const JitGroupAggSpec> specs) {
   if (specs.empty() || specs.size() > 32) {
     return std::nullopt;
@@ -15493,7 +15775,37 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
   bool cache_hit = false;
   auto impl = group_agg_cache.GetOrCompile(
       key,
-      [&]() -> GroupAggImplPtr {
+      [&]() -> KernelImplPtr {
+        StageProgram stage = StageProgram::Build(nullptr, {});
+        if (stage.domains.empty() || stage.ops.empty()) return nullptr;
+        const uint32_t cur_dom =
+            static_cast<uint32_t>(stage.domains.size() - 1U);
+        auto barrier = stage.ops.back();
+        stage.ops.pop_back();
+        barrier.aux =
+            static_cast<uint32_t>(StageProgram::BarrierMode::kPerLane);
+        stage.ops.push_back(StageProgram::Op{
+            .kind = StageProgram::OpKind::kHtUpsertHit,
+            .regime = ErrorRegime::kStrict,
+            .domain_in = cur_dom,
+            .domain_out = cur_dom,
+            .scalar_id = 0,
+            .aux = 0,
+        });
+        for (size_t a = 0; a < specs.size(); ++a) {
+          stage.ops.push_back(StageProgram::Op{
+              .kind = StageProgram::OpKind::kAggUpdate,
+              .regime = ErrorRegime::kStrict,
+              .domain_in = cur_dom,
+              .domain_out = cur_dom,
+              .scalar_id = static_cast<uint32_t>(a),
+              .aux = StageAggBinding::kDirectInput,
+          });
+        }
+        stage.ops.push_back(barrier);
+        if (!stage.ValidFor(nullptr, {}, specs.size(), /*grouped=*/true)) {
+          return nullptr;
+        }
         InitializeLlvm();
         const auto t0 = Clock::now();
         IrUnit u("tinylamb_group_agg");
@@ -15503,38 +15815,168 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
           if (const auto feats = jit_detail::TryGetHostTargetFeaturesLE())
             ga_simd_w = jit_detail::SimdLaneWidth64(*feats, prefer_w);
         }
-        if (!CodegenBuilder(u).EmitGroupAgg(specs, "tinylamb_group_agg_exec",
-                                            ga_simd_w)) {
+        CodegenBuilder cb(u);
+        if (!cb.EmitGroupedAggStage(specs, "tinylamb_group_agg_exec",
+                                    ga_simd_w) ||
+            !cb.EmitGroupedAggStage(specs, "tinylamb_group_agg_dense",
+                                    /*simd_width=*/0,
+                                    CodegenBuilder::GroupAggMode::kDenseKey)) {
           return nullptr;
         }
         ApplyPreferVectorWidth(*u.mod, tier, prefer_w);
         auto jit = u.Compile("tinylamb_group_agg", tier);
-        auto fn = jit ? jit->Lookup<Impl::ExecFn>("tinylamb_group_agg_exec")
+        auto fn = jit ? jit->Lookup<Impl::GroupAggFn>("tinylamb_group_agg_exec")
                       : nullptr;
-        if (fn == nullptr) {
+        auto dense_fn =
+            jit ? jit->Lookup<Impl::GroupAggDenseFn>("tinylamb_group_agg_dense")
+                : nullptr;
+        if (fn == nullptr || dense_fn == nullptr) {
           return nullptr;
         }
         auto out = std::make_shared<Impl>();
         out->jit = std::move(jit);
-        out->fn = fn;
-        out->layout = AggStateLayout::Build(specs);
-        out->agg_count = specs.size();
-        out->uses_two_sum =
+        out->group_agg_fn = fn;
+        out->group_agg_dense_fn = dense_fn;
+        out->group_agg_layout = AggStateLayout::Build(specs);
+        out->group_agg_count = specs.size();
+        out->group_agg_uses_two_sum =
             std::ranges::any_of(specs, &JitGroupAggSpec::lazy_exact_f64);
-        std::copy(specs.begin(), specs.end(), out->specs.begin());
+        std::copy(specs.begin(), specs.end(), out->group_agg_specs.begin());
         out->tier = tier;
         out->compile_ms = ElapsedMs(t0);
         return out;
       },
-      [](const GroupAggImplPtr& p) {
+      [](const KernelImplPtr& p) {
         return p && p->jit ? p->jit->ChargedBytes() : 0;
       },
       &cache_hit);
-  return impl ? optional<JitGroupAggKernel>(
-                    JitGroupAggKernel(std::move(impl), cache_hit))
-              : std::nullopt;
+  return Impl::Wrap(std::move(impl), cache_hit);
 }
 #endif
+
+size_t JitInt64Kernels::RunGroupedAggStage(
+    const GroupedAggStageArgs& args) const noexcept {
+  const auto reset_miss = [&]() noexcept {
+    if (args.dense_keys != nullptr && args.miss_count != nullptr) {
+      *args.miss_count = 0;
+    }
+  };
+  if (args.count == 0) {
+    reset_miss();
+    return 0;
+  }
+  if (!impl_ || impl_->group_agg_fn == nullptr || args.state_buf == nullptr ||
+      (args.state_bytes > 0 &&
+       args.state_bytes < impl_->group_agg_layout.record_bytes)) {
+    reset_miss();
+    return 0;
+  }
+  // A cached kernel can run on a different worker than the compiler.
+  // Reject before the first commit so scalar replay starts at row zero.
+  if (impl_->group_agg_uses_two_sum && !ExactF64Sum::CanUseTwoSum()) {
+    reset_miss();
+    return 0;
+  }
+  const auto specs =
+      span(impl_->group_agg_specs.data(), impl_->group_agg_count);
+  if (args.dense_keys != nullptr) {
+    if (args.gids != nullptr || args.multiplicities != nullptr ||
+        impl_->group_agg_dense_fn == nullptr ||
+        (args.dense_span > 0 && args.dense_gids == nullptr)) {
+      reset_miss();
+      return 0;
+    }
+    // Clamp `dense_span` at `INT64_MAX` so `uint64_t(key) - uint64_t(base)`
+    // cannot wrap `INT64_MIN` into `[0, dense_span)` when `dense_base` sits
+    // near `INT64_MAX`.
+    const uint64_t max_nonwrap =
+        (args.dense_base == std::numeric_limits<int64_t>::min())
+            ? UINT64_MAX
+            : (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+               static_cast<uint64_t>(args.dense_base)) +
+                  1ULL;
+    const uint64_t eff_span = std::min<uint64_t>(args.dense_span, max_nonwrap);
+    const uint32_t eff_miss_cap =
+        (args.miss_rows != nullptr && args.miss_count != nullptr)
+            ? args.miss_cap
+            : 0U;
+    if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
+        !CheckGroupAggDenseDisjoint(impl_->group_agg_layout, specs, args,
+                                    eff_span, eff_miss_cap)) {
+      return 0;
+    }
+    reset_miss();
+#ifdef TINYLAMB_HAS_LLVM
+    if (impl_->jit) impl_->jit->RecordExecution(args.count);
+#endif
+    const Impl::GroupAggDenseDesc desc{
+        .values = args.col_vals,
+        .nulls = args.col_nulls,
+        .mapping = args.mapping,
+        .weights = nullptr,
+        .offset = U64(args.offset),
+        .flags = 0,
+        .dense_keys = args.dense_keys,
+        .dense_key_nulls = args.dense_key_nulls,
+        .dense_base = args.dense_base,
+        .dense_span = eff_span,
+        .dense_null_gid = uint64_t{args.dense_null_gid},
+        .miss_rows = eff_miss_cap > 0 ? args.miss_rows : nullptr,
+        .miss_count = eff_miss_cap > 0 ? args.miss_count : nullptr,
+        .miss_cap = uint64_t{eff_miss_cap},
+    };
+    return static_cast<size_t>(CallJit(impl_->group_agg_dense_fn,
+                                       args.dense_gids, U64(args.count), &desc,
+                                       args.state_buf));
+  }
+  if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
+      !CheckGroupAggDisjoint(impl_->group_agg_layout, specs, args.gids,
+                             args.count, args.col_vals, args.col_nulls,
+                             args.state_buf, args.mapping, args.offset,
+                             args.multiplicities, args.encoding)) {
+    return 0;
+  }
+  const uint64_t pf_flag =
+      args.state_bytes > TileSizingOptions::kDefaultL2PerCoreBytes ? 2ULL
+                                                                   : 0ULL;
+  const uint64_t flags = static_cast<uint64_t>(args.encoding) | pf_flag;
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_->jit) impl_->jit->RecordExecution(args.count);
+#endif
+  const Impl::GroupAggDesc desc{args.col_vals,    args.col_nulls,
+                                args.mapping,     args.multiplicities,
+                                U64(args.offset), flags};
+  return static_cast<size_t>(CallJit(impl_->group_agg_fn, args.gids,
+                                     U64(args.count), &desc, args.state_buf));
+}
+
+const AggStateLayout& JitInt64Kernels::AggLayout() const noexcept {
+  static const AggStateLayout kEmpty{};
+  return impl_ ? impl_->group_agg_layout : kEmpty;
+}
+
+JitGroupAggKernel::JitGroupAggKernel(shared_ptr<Impl> impl, bool cache_hit)
+    : impl_(std::move(impl)), cache_hit_(cache_hit) {}
+JitGroupAggKernel::JitGroupAggKernel(JitGroupAggKernel&&) noexcept = default;
+JitGroupAggKernel& JitGroupAggKernel::operator=(JitGroupAggKernel&&) noexcept =
+    default;
+JitGroupAggKernel::~JitGroupAggKernel() = default;
+
+optional<JitGroupAggKernel> JitGroupAggKernel::Lookup(
+    span<const JitGroupAggSpec> specs) {
+  auto k = JitInt64Kernels::LookupGroupedAggStage(specs);
+  if (!k) return std::nullopt;
+  const bool hit = k->WasCacheHit();
+  return JitGroupAggKernel(std::make_shared<Impl>(std::move(*k)), hit);
+}
+
+optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
+    span<const JitGroupAggSpec> specs) {
+  auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+  if (!k) return std::nullopt;
+  const bool hit = k->WasCacheHit();
+  return JitGroupAggKernel(std::make_shared<Impl>(std::move(*k)), hit);
+}
 
 size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
                                   const int64_t* const* col_vals,
@@ -15543,47 +15985,38 @@ size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
                                   size_t offset, const uint32_t* multiplicities,
                                   Encoding encoding,
                                   size_t state_bytes) const noexcept {
-  if (!impl_ || impl_->fn == nullptr || count == 0) {
-    return count;
-  }
-  if (state_buf == nullptr) return 0;
-  // A cached kernel can run on a different worker than the compiler.
-  // Reject before the first commit so scalar replay starts at row zero.
-  if (impl_->uses_two_sum && !ExactF64Sum::CanUseTwoSum()) return 0;
-  if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
-      !CheckGroupAggDisjoint(impl_->layout,
-                             span(impl_->specs.data(), impl_->agg_count), gids,
-                             count, col_vals, col_nulls, state_buf, mapping,
-                             offset, multiplicities, encoding)) {
-    return 0;
-  }
-  const uint64_t pf_flag =
-      state_bytes > TileSizingOptions::kDefaultL2PerCoreBytes ? 2ULL : 0ULL;
-  const uint64_t flags = static_cast<uint64_t>(encoding) | pf_flag;
-#ifdef TINYLAMB_HAS_LLVM
-  if (impl_->jit) impl_->jit->RecordExecution(count);
-#endif
-  const Impl::Desc desc{col_vals,       col_nulls,   mapping,
-                        multiplicities, U64(offset), flags};
-  return static_cast<size_t>(
-      CallJit(impl_->fn, gids, U64(count), &desc, state_buf));
+  if (!impl_) return 0;
+  return impl_->k.RunGroupedAggStage({
+      .gids = gids,
+      .col_vals = col_vals,
+      .col_nulls = col_nulls,
+      .state_buf = state_buf,
+      .mapping = mapping,
+      .offset = offset,
+      .multiplicities = multiplicities,
+      .encoding = encoding == Encoding::kExpanded
+                      ? JitInt64Kernels::GroupedAggEncoding::kExpanded
+                      : JitInt64Kernels::GroupedAggEncoding::kRepresentatives,
+      .state_bytes = state_bytes,
+      .count = count,
+  });
 }
 
 const AggStateLayout& JitGroupAggKernel::Layout() const noexcept {
   static const AggStateLayout kEmpty{};
-  return impl_ ? impl_->layout : kEmpty;
+  return impl_ ? impl_->k.AggLayout() : kEmpty;
 }
 
 size_t JitGroupAggKernel::RecordBytes() const noexcept {
-  return impl_ ? impl_->layout.record_bytes : 0;
+  return impl_ ? impl_->k.AggLayout().record_bytes : 0;
 }
 
 size_t JitGroupAggKernel::AggCount() const noexcept {
-  return impl_ ? impl_->agg_count : 0;
+  return impl_ ? impl_->k.AggLayout().fields.size() : 0;
 }
 
 double JitGroupAggKernel::CompileMilliseconds() const noexcept {
-  return impl_ ? impl_->compile_ms : 0.0;
+  return impl_ ? impl_->k.CompileMilliseconds() : 0.0;
 }
 
 size_t JitDefaultThresholdRows() noexcept {

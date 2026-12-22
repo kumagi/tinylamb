@@ -361,8 +361,9 @@ bool StageProgram::Valid() const noexcept {
 
 bool StageProgram::ValidFor(const LambScalar* filter,
                             std::span<const LambScalar* const> projections,
-                            size_t agg_count) const noexcept {
+                            size_t agg_count, bool grouped) const noexcept {
   if (!Valid()) return false;
+  if (grouped && agg_count == 0) return false;
   if (filter != nullptr &&
       (!filter->Valid() || !filter->IsPredicate() || !filter->outputs.empty()))
     return false;
@@ -374,6 +375,7 @@ bool StageProgram::ValidFor(const LambScalar* filter,
 
   const uint32_t frame_base = filter != nullptr ? 1U : 0U;
   bool saw_filter = false;
+  bool saw_upsert = false;
   bool any_post_loop = false;
   size_t proj_idx = 0;
   size_t agg_ops = 0;
@@ -400,8 +402,15 @@ bool StageProgram::ValidFor(const LambScalar* filter,
           any_post_loop = true;
         }
         break;
+      case OpKind::kHtUpsertHit:
+        if (!grouped || saw_upsert || agg_ops != 0 || op.scalar_id != 0)
+          return false;
+        saw_upsert = true;
+        break;
       case OpKind::kAggUpdate:
-        if (agg_count == 0 || op.scalar_id != agg_ops) return false;
+        if (agg_count == 0 || (grouped && !saw_upsert) ||
+            op.scalar_id != agg_ops)
+          return false;
         ++agg_ops;
         break;
       case OpKind::kGuardAssume:
@@ -418,7 +427,6 @@ bool StageProgram::ValidFor(const LambScalar* filter,
       case OpKind::kRfApply:
       case OpKind::kRfInsert:
       case OpKind::kHtProbe:
-      case OpKind::kHtUpsertHit:
       case OpKind::kHtInsertBuild:
       case OpKind::kAggFinalize:
       case OpKind::kTopnFence:
@@ -431,7 +439,7 @@ bool StageProgram::ValidFor(const LambScalar* filter,
     }
   }
   if (saw_filter != (filter != nullptr) || proj_idx != projections.size() ||
-      agg_ops != agg_count)
+      agg_ops != agg_count || saw_upsert != grouped)
     return false;
 
   if (any_post_loop || CanSinkErrors()) {

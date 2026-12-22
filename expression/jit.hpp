@@ -215,6 +215,64 @@ class JitInt64Kernels {
   [[nodiscard]] uint64_t RunReduceStage(
       const ReduceStageArgs& args) const noexcept;
 
+  enum class GroupedAggEncoding : uint8_t { kExpanded, kRepresentatives };
+
+  // Descriptor passed to `RunGroupedAggStage` over packed `AggStateLayout`
+  // records in `state_buf` (stride `AggLayout().record_bytes`; when
+  // `count > 0`, `state_buf` must be non-null and hold at least one record).
+  // Two mutually exclusive routing modes:
+  //   1. Pre-resolved `gids` (`dense_keys == nullptr`): `gids[0..count)`
+  //      selects the group (`gids == nullptr` => group 0, with SSA-PHI / K5a /
+  //      K5b promotion when `multiplicities == nullptr`). Optional
+  //      `multiplicities` + `encoding` give positive run lengths.
+  //   2. 1-pass K2 `DenseArray` (`dense_keys != nullptr`, `gids == nullptr`,
+  //      `multiplicities == nullptr`): reads `dense_keys` (and optional
+  //      `dense_key_nulls`; `nullptr` = all non-null) at physical row
+  //      `mapping ? mapping[offset + i] : offset + i`, probing
+  //      `[dense_base, dense_base + dense_span)` in `dense_gids` (clamped at
+  //      `INT64_MAX` so `INT64_MIN` never wraps; `UINT32_MAX` = miss) and
+  //      `dense_null_gid` for NULL keys. On a miss (L11), records 0-based `i`
+  //      into `miss_rows[(*miss_count)++]` and continues applying hits in the
+  //      same pass; stops at `ret = i` (without recording `i`) when
+  //      `miss_rows == nullptr`, `miss_count == nullptr`,
+  //      `*miss_count == miss_cap`, or `i > UINT16_MAX`.
+  // In both modes, returns `ret` in `[0, count]` (`< count` means row `ret`
+  // needs scalar fallback — e.g. count overflow, `TwoSum` promotion, `NaN`, or
+  // full `miss_rows` — with hits in `[0, ret)` applied and `[ret, count)`
+  // untouched), or `SIZE_MAX` on `ExactF64Sum` allocation failure.
+  struct GroupedAggStageArgs {
+    const uint32_t* gids{nullptr};
+    const int64_t* dense_keys{nullptr};
+    const uint64_t* dense_key_nulls{nullptr};
+    const uint32_t* dense_gids{nullptr};
+    int64_t dense_base{0};
+    uint64_t dense_span{0};
+    uint32_t dense_null_gid{UINT32_MAX};
+    uint16_t* miss_rows{nullptr};
+    uint32_t miss_cap{0};
+    uint32_t* miss_count{nullptr};
+    const int64_t* const* col_vals{nullptr};
+    const uint64_t* const* col_nulls{nullptr};
+    uint8_t* state_buf{nullptr};
+    const uint32_t* mapping{nullptr};
+    size_t offset{0};
+    const uint32_t* multiplicities{nullptr};
+    GroupedAggEncoding encoding{GroupedAggEncoding::kExpanded};
+    size_t state_bytes{0};
+    size_t count{0};
+  };
+
+  // Compiles / looks up a unified grouped (`ng > 0`) `StageProgram` kernel
+  // (`kHtUpsertHit` + `kAggUpdate`, `1 <= specs.size() <= 32`) over packed
+  // `AggStateLayout` records (replaces standalone `JitGroupAggKernel`).
+  [[nodiscard]] static std::optional<JitInt64Kernels> CompileGroupedAggStage(
+      std::span<const JitGroupAggSpec> specs);
+  [[nodiscard]] static std::optional<JitInt64Kernels> LookupGroupedAggStage(
+      std::span<const JitGroupAggSpec> specs);
+  [[nodiscard]] size_t RunGroupedAggStage(
+      const GroupedAggStageArgs& args) const noexcept;
+  [[nodiscard]] const AggStateLayout& AggLayout() const noexcept;
+
   JitInt64Kernels(JitInt64Kernels&&) noexcept;
   JitInt64Kernels& operator=(JitInt64Kernels&&) noexcept;
   ~JitInt64Kernels();
@@ -292,11 +350,6 @@ class JitGroupAggKernel {
   // `Lookup` or waiting on another thread's in-flight singleflight compile);
   // false only for the caller that actually compiled the underlying module.
   [[nodiscard]] bool WasCacheHit() const noexcept { return cache_hit_; }
-  // Compiles stage variant `variant` (0=hot, 1=warm, 2=gen) eagerly for
-  // compile-only IR-dump and tier-counter tests. Returns false when LLVM is
-  // disabled or compilation fails/is skipped.
-  [[nodiscard]] bool WarmStageVariantForTest(
-      uint8_t variant = 0) const noexcept;
 
  private:
   explicit JitGroupAggKernel(std::shared_ptr<Impl> impl,
