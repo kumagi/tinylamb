@@ -3555,14 +3555,87 @@ OptK JitInt64Kernels::LookupPackedSelection(const LambScalar& predicate,
                        /*compile_on_miss=*/false);
 }
 namespace {
-bool CanEmitSimdProgram(const LambScalar& program) noexcept {
+bool CanEmitSimdProgram(
+    const LambScalar& program,
+    span<const LambScalar::DecimalInput> decimal_specs = {}) noexcept {
   using enum LambScalar::Kind;
   using SF = ScalarFunctionId;
   using VT = ValueType;
-  if (program.BorrowsOutput() || program.NeedsArena()) return false;
-  auto ok_ty = [](VT t) {
+  if (program.BorrowsOutput()) return false;
+  auto ok_fixed = [](VT t) {
     return t == VT::kInt64 || t == VT::kDate || t == VT::kTime ||
            t == VT::kDouble;
+  };
+  bool has_numeric = false;
+  for (const auto& inst : program.code) {
+    if (inst.type == VT::kNumeric) {
+      has_numeric = true;
+      break;
+    }
+  }
+  if (!has_numeric && program.NeedsArena()) return false;
+  if (has_numeric) {
+    // Escaping kNumeric outputs allocate Numeric128 pointers in LambStageArena
+    // and use the scalar E10 register path rather than packed Dec64 SIMD.
+    if (program.outputs.empty()) {
+      if (!program.code.empty() && program.code.back().type == VT::kNumeric) {
+        return false;
+      }
+    } else {
+      for (const uint32_t out_id : program.outputs) {
+        if (out_id < program.code.size() &&
+            program.code[out_id].type == VT::kNumeric) {
+          return false;
+        }
+      }
+    }
+  }
+  // E10: packed Dec64 SIMD classification per instruction.
+  //   0 = non-numeric
+  //   1 = Dec64 i64 vector value (kInput kDec64, kNull, kPromoteNumeric,
+  //       fitting kImm, or derived arithmetic/control-flow value)
+  //   2 = root-mask kFrameSlot literal (exact prologue cmp, or i64-checked
+  //       arith via deopt)
+  //   3 = wide kImm literal (> i64 or scale > 18; exact prologue cmp only)
+  vector<uint8_t> dec_kind;
+  vector<optional<uint8_t>> dec_scale;
+  if (has_numeric) {
+    dec_kind.assign(program.code.size(), 0U);
+    dec_scale.assign(program.code.size(), std::nullopt);
+  }
+  auto is_dec_i64_or_int = [&](size_t idx) noexcept {
+    const auto& c = program.code[idx];
+    if (c.type == VT::kNumeric) return dec_kind[idx] == 1U;
+    return c.type == VT::kInt64 && !LambScalar::Predicate(c);
+  };
+  auto is_dec_any_or_int = [&](size_t idx) noexcept {
+    const auto& c = program.code[idx];
+    if (c.type == VT::kNumeric) return dec_kind[idx] != 0U;
+    return c.type == VT::kInt64 && !LambScalar::Predicate(c);
+  };
+  auto scale_of = [&](size_t idx) noexcept -> optional<uint8_t> {
+    return program.code[idx].type == VT::kNumeric ? dec_scale[idx]
+                                                  : optional<uint8_t>{0U};
+  };
+  auto check_align = [&](size_t l_id, size_t r_id,
+                         optional<uint8_t>& out_sc) noexcept -> bool {
+    if (program.code[l_id].kind == kNull) {
+      out_sc = scale_of(r_id);
+      return true;
+    }
+    if (program.code[r_id].kind == kNull) {
+      out_sc = scale_of(l_id);
+      return true;
+    }
+    const auto ls = scale_of(l_id);
+    const auto rs = scale_of(r_id);
+    if (ls.has_value() && rs.has_value()) {
+      const uint8_t d = *ls > *rs ? static_cast<uint8_t>(*ls - *rs)
+                                  : static_cast<uint8_t>(*rs - *ls);
+      if (d > 18U) return false;
+      out_sc = std::max(*ls, *rs);
+    }
+    return true;
   };
   for (size_t i = 0; i < program.code.size(); ++i) {
     const auto& inst = program.code[i];
@@ -3572,7 +3645,160 @@ bool CanEmitSimdProgram(const LambScalar& program) noexcept {
         return false;
       continue;
     }
-    if (!ok_ty(inst.type)) return false;
+    if (LambScalar::SliceInput(inst.type)) return false;
+    if (!ok_fixed(inst.type) && !(has_numeric && inst.type == VT::kNumeric)) {
+      return false;
+    }
+    const bool touches_num =
+        has_numeric &&
+        (inst.type == VT::kNumeric ||
+         (inst.kind != kInput && inst.kind != kFrameSlot && inst.kind != kImm &&
+          inst.kind != kNull && inst.kind != kEmptyIn && inst.lhs < i &&
+          program.code[inst.lhs].type == VT::kNumeric) ||
+         ((inst.kind == kBinary || inst.kind == kNullIf) && inst.rhs < i &&
+          program.code[inst.rhs].type == VT::kNumeric));
+    if (touches_num) {
+      switch (inst.kind) {
+        case kInput:
+          if (inst.lhs >= decimal_specs.size() ||
+              decimal_specs[inst.lhs].layout != DecimalLayout::kDec64 ||
+              decimal_specs[inst.lhs].scale > Numeric128::kMaxNumericScale) {
+            return false;
+          }
+          dec_kind[i] = 1U;
+          dec_scale[i] = decimal_specs[inst.lhs].scale;
+          break;
+        case kImm: {
+          const int64_t hi = program.imm_words[inst.lhs];
+          const int64_t lo = program.imm_words[inst.lhs + 1];
+          const auto sc =
+              static_cast<uint64_t>(program.imm_words[inst.lhs + 2]);
+          if (sc > Numeric128::kMaxScale) return false;
+          const bool fits64 =
+              (hi == (lo < 0 ? int64_t{-1} : int64_t{0})) && sc <= 18U;
+          dec_kind[i] = fits64 ? 1U : 3U;
+          dec_scale[i] = static_cast<uint8_t>(sc);
+          break;
+        }
+        case kFrameSlot:
+          if (program.MaskOf(i) != LambScalar::kRootMask) return false;
+          dec_kind[i] = 2U;
+          break;
+        case kNull:
+          dec_kind[i] = 1U;
+          dec_scale[i] = uint8_t{0};
+          break;
+        case kPromoteNumeric:
+          if (program.code[inst.lhs].type != VT::kInt64) return false;
+          dec_kind[i] = 1U;
+          dec_scale[i] = uint8_t{0};
+          break;
+        case kNullIfError:
+          if (dec_kind[inst.lhs] == 0U || dec_kind[inst.lhs] == 3U)
+            return false;
+          dec_kind[i] = 1U;
+          dec_scale[i] = dec_scale[inst.lhs];
+          break;
+        case kIfError:
+        case kSelect:
+        case kCoalesce: {
+          const uint32_t y_id =
+              inst.kind == kSelect ? program.SelectThen(i) : inst.lhs;
+          const uint32_t n_id =
+              inst.kind == kSelect ? program.SelectElse(i) : inst.rhs;
+          if (dec_kind[y_id] == 0U || dec_kind[y_id] == 3U ||
+              dec_kind[n_id] == 0U || dec_kind[n_id] == 3U) {
+            return false;
+          }
+          if (!check_align(y_id, n_id, dec_scale[i])) return false;
+          dec_kind[i] = 1U;
+          break;
+        }
+        case kCast:
+        case kSafeCast:
+          if (!inst.predicate_result || dec_kind[inst.lhs] == 0U ||
+              dec_kind[inst.lhs] == 3U) {
+            return false;
+          }
+          break;
+        case kUnary:
+          if (inst.unary == UO::kIsNull || inst.unary == UO::kIsNotNull) {
+            if (dec_kind[inst.lhs] == 0U) return false;
+          } else if (inst.unary == UO::kMinus) {
+            if (dec_kind[inst.lhs] == 0U || dec_kind[inst.lhs] == 3U)
+              return false;
+            dec_kind[i] = 1U;
+            dec_scale[i] = dec_scale[inst.lhs];
+          } else {
+            return false;
+          }
+          break;
+        case kCallBuiltin:
+          if (inst.builtin == SF::kAbs && inst.arity == 1 &&
+              dec_kind[inst.lhs] != 0U && dec_kind[inst.lhs] != 3U) {
+            dec_kind[i] = 1U;
+            dec_scale[i] = dec_scale[inst.lhs];
+            break;
+          }
+          return false;
+        case kNullIf:
+        case kBinary: {
+          if (!is_dec_any_or_int(inst.lhs) || !is_dec_any_or_int(inst.rhs))
+            return false;
+          if (LambScalar::IsComparisonPredicate(inst.op)) {
+            const auto& li = program.code[inst.lhs];
+            const auto& ri = program.code[inst.rhs];
+            const bool l_lit = li.type == VT::kNumeric &&
+                               (li.kind == kFrameSlot || li.kind == kImm);
+            const bool r_lit = ri.type == VT::kNumeric &&
+                               (ri.kind == kFrameSlot || ri.kind == kImm);
+            if (l_lit && r_lit) return false;
+            if (!l_lit && !r_lit) {
+              optional<uint8_t> aligned;
+              if (!check_align(inst.lhs, inst.rhs, aligned)) return false;
+            }
+            if (inst.kind == kNullIf) {
+              if (li.type == VT::kNumeric) {
+                if (dec_kind[inst.lhs] == 3U) return false;
+                dec_kind[i] = 1U;
+                dec_scale[i] = dec_scale[inst.lhs];
+              }
+            }
+            break;
+          }
+          if (inst.kind == kBinary && inst.type == VT::kNumeric &&
+              (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+               inst.op == BO::kMultiply)) {
+            if ((program.code[inst.lhs].type == VT::kNumeric &&
+                 dec_kind[inst.lhs] == 3U) ||
+                (program.code[inst.rhs].type == VT::kNumeric &&
+                 dec_kind[inst.rhs] == 3U)) {
+              return false;
+            }
+            if (!is_dec_i64_or_int(inst.lhs) && !is_dec_i64_or_int(inst.rhs)) {
+              return false;
+            }
+            if (inst.op == BO::kMultiply) {
+              const auto ls = scale_of(inst.lhs);
+              const auto rs = scale_of(inst.rhs);
+              if (ls.has_value() && rs.has_value()) {
+                const unsigned sum_sc = static_cast<unsigned>(*ls) + *rs;
+                if (sum_sc > Numeric128::kMaxScale) return false;
+                dec_scale[i] = static_cast<uint8_t>(sum_sc);
+              }
+            } else {
+              if (!check_align(inst.lhs, inst.rhs, dec_scale[i])) return false;
+            }
+            dec_kind[i] = 1U;
+            break;
+          }
+          return false;
+        }
+        default:
+          return false;
+      }
+      continue;
+    }
     switch (inst.kind) {
       case kInput:
       case kFrameSlot:
@@ -3591,7 +3817,7 @@ bool CanEmitSimdProgram(const LambScalar& program) noexcept {
       case kCast:
       case kSafeCast: {
         const VT st = program.code[inst.lhs].type;
-        if (!ok_ty(st)) return false;
+        if (!ok_fixed(st)) return false;
         if ((st == VT::kTime || inst.type == VT::kTime) && st != inst.type &&
             !inst.predicate_result) {
           return false;
@@ -3647,11 +3873,19 @@ bool CanEmitSimdProgram(const LambScalar& program) noexcept {
   return true;
 }
 
-[[maybe_unused]] bool CanEmitSimdStage(span<const LambScalar* const> programs,
-                                       const LambScalar* filter) noexcept {
-  if (filter && !CanEmitSimdProgram(*filter)) return false;
-  for (const auto* p : programs) {
-    if (!p || !CanEmitSimdProgram(*p)) return false;
+[[maybe_unused]] bool CanEmitSimdStage(
+    span<const LambScalar* const> programs, const LambScalar* filter,
+    LambScalar::DecimalInputs decimal_inputs = {}) noexcept {
+  const size_t filter_off = filter ? 1U : 0U;
+  auto fdec = [&](size_t frame) -> span<const LambScalar::DecimalInput> {
+    return frame < decimal_inputs.size()
+               ? decimal_inputs[frame]
+               : span<const LambScalar::DecimalInput>{};
+  };
+  if (filter && !CanEmitSimdProgram(*filter, fdec(0))) return false;
+  for (size_t i = 0; i < programs.size(); ++i) {
+    if (!programs[i] || !CanEmitSimdProgram(*programs[i], fdec(filter_off + i)))
+      return false;
   }
   return filter != nullptr || !programs.empty();
 }
@@ -4319,13 +4553,15 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     stage_ir = &owned_stage;
   }
-  // U4d: every pure, error-sinkable fixed-width stage (and compact <=4-column
-  // packed selection) emits explicit `<W x T>` SIMD directly and routes through
-  // the lean Tier A pipeline.
-  const bool want_simd = (layouts.empty() || layouts.size() <= 4U) &&
-                         stage_ir->CanSinkErrors() &&
-                         ((is_reduce && !filter && programs.empty()) ||
-                          CanEmitSimdStage(programs, filter));
+  // U4d + E10: every pure, error-sinkable fixed-width stage, packed Dec64
+  // fixed-output stage (arena-free in SIMD with Tier C0 deopt), and compact
+  // <=4-column packed selection emits explicit `<W x T>` SIMD at Tier A.
+  const bool simd_stage_ok = CanEmitSimdStage(programs, filter, decimal_inputs);
+  const bool want_simd =
+      (layouts.empty() || layouts.size() <= 4U) &&
+      ((stage_ir->CanSinkErrors() &&
+        ((is_reduce && !filter && programs.empty()) || simd_stage_ok)) ||
+       (has_packed_decimal && !is_reduce && simd_stage_ok));
   // Only explicit <W x T> SIMD stages use the lean Tier A pipeline; non-SIMD
   // scalar loops need Tier B (O2) so LoopVectorize/SLPVectorize can run.
   const bool lean_stage = want_simd;
@@ -4342,7 +4578,7 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     }
   }
-  constexpr uint8_t kStageAbiVersion = 12;
+  constexpr uint8_t kStageAbiVersion = 13;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -4984,7 +5220,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                                    LambStageArena* arena) const noexcept {
   CHECK_MSG(impl_ && impl_->is_stage, "not a scalar stage kernel");
   if (outputs.size() != impl_->output_bindings.size() ||
-      (impl_->needs_arena && !arena) ||
+      (impl_->needs_arena && !arena) || count >= UINT64_MAX - 1ULL ||
       (impl_->filtered && (count > UINT32_MAX || (count && !logical_rows))))
     return UINT64_MAX;
   if (!count) return 0;
@@ -5028,14 +5264,13 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                           initial_out_count);
   };
   bool any_null = false;
+  bool any_null_ptr = false;
   if (selection == nullptr) {
     for (const auto& s : impl_->input_slots) {
       const auto* ins =
           s.frame == 0 ? filter_inputs : outputs[s.frame - 1U].inputs;
-      if (ins[s.slot].nulls != nullptr) {
-        any_null = true;
-        break;
-      }
+      if (ins[s.slot].values == nullptr) any_null_ptr = true;
+      if (ins[s.slot].nulls != nullptr) any_null = true;
     }
   }
   Impl::Variant v = Impl::SelectVariant(selection, any_null);
@@ -5064,7 +5299,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
     }
   }
   const bool simd_dense = impl_->simd_width >= 2U && v != Impl::Variant::kGen;
-  if (simd_dense && count < 64ULL) {
+  if (simd_dense && (count < 64ULL || any_null_ptr)) {
     return run_c0(0ULL, 0ULL);
   }
   const auto vidx = static_cast<size_t>(v);
@@ -5077,6 +5312,9 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   impl_->variant_jits[vidx]->RecordExecution(exec_rows);
   const uint64_t ret = fn(outputs.data(), selection, count, filter_inputs,
                           filter_literals, logical_rows, arena);
+  if (simd_dense && ret == UINT64_MAX - 1ULL) {
+    return run_c0(0ULL, 0ULL);
+  }
   if (simd_dense && ret != UINT64_MAX && (count & 63ULL) != 0ULL) {
     return run_c0(count & ~uint64_t{63}, ret);
   }
@@ -6623,6 +6861,133 @@ extern "C" TINYLAMB_JIT_HELPER_CC const Numeric128* TinylambStoreNumericParts(
   }
   return arena->StoreNumeric(
       Numeric128::FromRaw(hi, lo, static_cast<uint8_t>(scale)));
+}
+
+// E10: exact prologue reduction of `Dec64(col_scale) <op> Numeric128(lit)` to
+// a single signed int64_t threshold or constant boolean for <W x i64> SIMD.
+constexpr uint64_t kDec64CmpAlwaysFalse = 0;
+constexpr uint64_t kDec64CmpAlwaysTrue = 1;
+constexpr uint64_t kDec64CmpEq = 2;
+constexpr uint64_t kDec64CmpNe = 3;
+constexpr uint64_t kDec64CmpLe = 4;
+constexpr uint64_t kDec64CmpGt = 5;
+constexpr uint64_t kDec64CmpInvalid = 6;
+
+[[nodiscard]] JitWordResult PrepareDec64CmpExact(int64_t hi, uint64_t lo,
+                                                 uint64_t lit_scale,
+                                                 uint64_t col_scale,
+                                                 BO op) noexcept {
+  if (lit_scale > Numeric128::kMaxScale || col_scale > Numeric128::kMaxScale) {
+    return {0, kDec64CmpInvalid};
+  }
+  const __int128 l_int =
+      (static_cast<__int128>(hi) << 64) | static_cast<__uint128_t>(lo);
+  constexpr __int128 kI64Min128 = std::numeric_limits<int64_t>::min();
+  constexpr __int128 kI64Max128 = std::numeric_limits<int64_t>::max();
+  auto pow10_u128 = [](uint64_t exp) noexcept {
+    __uint128_t v = 1;
+    for (uint64_t k = 0; k < exp; ++k) v *= 10;
+    return v;
+  };
+  bool exact = true;
+  int dir = 0;
+  int64_t q = 0;
+  if (lit_scale <= col_scale) {
+    const uint64_t diff = col_scale - lit_scale;
+    if (l_int == 0) {
+      q = 0;
+    } else if (diff > 18) {
+      dir = l_int > 0 ? 1 : -1;
+    } else if (l_int > kI64Max128) {
+      dir = 1;
+    } else if (l_int < kI64Min128) {
+      dir = -1;
+    } else {
+      const __int128 t = l_int * static_cast<__int128>(pow10_u128(diff));
+      if (t > kI64Max128) {
+        dir = 1;
+      } else if (t < kI64Min128) {
+        dir = -1;
+      } else {
+        q = static_cast<int64_t>(t);
+      }
+    }
+  } else {
+    const uint64_t diff = lit_scale - col_scale;
+    const auto p = static_cast<__int128>(pow10_u128(diff));
+    __int128 q128 = l_int / p;
+    __int128 r128 = l_int % p;
+    if (r128 < 0) {
+      q128 -= 1;
+      r128 += p;
+    }
+    exact = (r128 == 0);
+    if (q128 > kI64Max128) {
+      dir = 1;
+    } else if (q128 < kI64Min128) {
+      dir = -1;
+    } else {
+      q = static_cast<int64_t>(q128);
+    }
+  }
+  const BO cmp_op = LambScalar::IsDistinct(op) ? BO::kEquals : op;
+  if (cmp_op == BO::kEquals) {
+    return (dir == 0 && exact) ? JitWordResult{U64(q), kDec64CmpEq}
+                               : JitWordResult{0, kDec64CmpAlwaysFalse};
+  }
+  if (cmp_op == BO::kNotEquals) {
+    return (dir == 0 && exact) ? JitWordResult{U64(q), kDec64CmpNe}
+                               : JitWordResult{0, kDec64CmpAlwaysTrue};
+  }
+  const bool want_gt =
+      cmp_op == BO::kGreaterThan || cmp_op == BO::kGreaterThanEquals;
+  const bool strict_le =
+      cmp_op == BO::kLessThan || cmp_op == BO::kGreaterThanEquals;
+  uint64_t mode = kDec64CmpAlwaysFalse;
+  int64_t bound = 0;
+  if (dir > 0) {
+    mode = kDec64CmpAlwaysTrue;
+  } else if (dir < 0) {
+    mode = kDec64CmpAlwaysFalse;
+  } else if (!exact) {
+    mode = kDec64CmpLe;
+    bound = q;
+  } else if (!strict_le) {
+    mode = kDec64CmpLe;
+    bound = q;
+  } else if (q == std::numeric_limits<int64_t>::min()) {
+    mode = kDec64CmpAlwaysFalse;
+  } else {
+    mode = kDec64CmpLe;
+    bound = q - 1;
+  }
+  if (want_gt) {
+    if (mode == kDec64CmpAlwaysTrue) {
+      mode = kDec64CmpAlwaysFalse;
+    } else if (mode == kDec64CmpAlwaysFalse) {
+      mode = kDec64CmpAlwaysTrue;
+    } else {
+      mode = kDec64CmpGt;
+    }
+  }
+  return {U64(bound), mode};
+}
+
+extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult
+TinylambPrepareDec64Cmp(const int64_t* literals, uint64_t slot,
+                        uint64_t col_scale, uint32_t op) noexcept {
+  const int64_t off = literals[slot];
+  const int64_t* body = literals + off;
+  return PrepareDec64CmpExact(body[0], std::bit_cast<uint64_t>(body[1]),
+                              std::bit_cast<uint64_t>(body[2]), col_scale,
+                              static_cast<BO>(op));
+}
+
+extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult
+TinylambPrepareDec64CmpParts(int64_t hi, uint64_t lo, uint64_t lit_scale,
+                             uint64_t col_scale, uint32_t op) noexcept {
+  return PrepareDec64CmpExact(hi, lo, lit_scale, col_scale,
+                              static_cast<BO>(op));
 }
 
 JitWordResult TinylambNumericOpImpl(uint32_t tags, uint32_t signature,
@@ -10916,6 +11281,373 @@ void CodegenBuilder::EmitStage(
       }
     };
 
+    // E10: lazy deopt exit for speculative <W x i64> Dec64 SIMD (i64 overflow
+    // or bad kFrameSlot scale -> RunStage delegates transparently to Tier C0).
+    BB* deopt_bb = nullptr;
+    auto get_deopt_bb = [&]() -> BB* {
+      if (!deopt_bb) {
+        auto saved = u.b.saveIP();
+        deopt_bb = u.BB(fn, "simd.deopt");
+        SetIP(u, deopt_bb);
+        Ret(u, u.I64(UINT64_MAX - 1ULL));
+        u.b.restoreIP(saved);
+      }
+      return deopt_bb;
+    };
+    auto get_simd_pow10_i64 = [&](Val* exp_i64) -> Val* {
+      static constexpr array<uint64_t, 19> kPow10 = [] {
+        array<uint64_t, 19> t{};
+        uint64_t v = 1;
+        for (uint64_t& slot : t) {
+          slot = v;
+          v *= 10;
+        }
+        return t;
+      }();
+      auto* gv = fn->getParent()->getGlobalVariable("lamb.pow10.i64", true);
+      if (!gv) {
+        auto* init = llvm::ConstantDataArray::get(*u.ctx, kPow10);
+        gv = new llvm::GlobalVariable(
+            *fn->getParent(), init->getType(), /*isConstant=*/true,
+            llvm::GlobalValue::PrivateLinkage, init, "lamb.pow10.i64");
+        gv->setAlignment(llvm::Align(alignof(uint64_t)));
+        gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      }
+      return u.LoadAt(u.i64, gv, exp_i64);
+    };
+    auto const_pow10_u64 = [](uint8_t exp) noexcept -> uint64_t {
+      uint64_t v = 1;
+      for (uint8_t k = 0; k < exp; ++k) v *= 10;
+      return v;
+    };
+    struct SimdDecCmp {
+      Val* bound_vec{};
+      Val* is_const{};
+      Val* const_val{};
+      llvm::CmpInst::Predicate pred{llvm::CmpInst::ICMP_EQ};
+      bool lit_on_rhs{};
+      bool prepared{};
+    };
+    struct SimdDecOp {
+      Val* scale_i64{};
+      optional<uint8_t> static_scale{};
+      Val* lit_vec{};
+      SimdDecCmp cmp{};
+      Val* l_mul_vec{};
+      Val* r_mul_vec{};
+      bool needs_l_mul{};
+      bool needs_r_mul{};
+      bool is_dec_op{};
+    };
+    struct SimdDecFrame {
+      vector<SimdDecOp> ops;
+      bool has_numeric{false};
+      bool may_deopt_in_loop{false};
+    };
+    const auto prep_cmp_mem = jit_detail::HelperMemoryEffects(
+        llvm::ModRefInfo::Ref, llvm::ModRefInfo::NoModRef);
+    const auto prep_parts_mem = jit_detail::HelperMemoryEffects(
+        llvm::ModRefInfo::NoModRef, llvm::ModRefInfo::NoModRef);
+    auto cmp_pred_for_dec = [](BO eff_op) noexcept -> llvm::CmpInst::Predicate {
+      switch (eff_op) {
+        case BO::kEquals:
+          return llvm::CmpInst::ICMP_EQ;
+        case BO::kNotEquals:
+          return llvm::CmpInst::ICMP_NE;
+        case BO::kLessThan:
+        case BO::kLessThanEquals:
+          return llvm::CmpInst::ICMP_SLE;
+        case BO::kGreaterThan:
+        case BO::kGreaterThanEquals:
+          return llvm::CmpInst::ICMP_SGT;
+        default:
+          return llvm::CmpInst::ICMP_EQ;
+      }
+    };
+    auto emit_deopt_if = [&](Val* cond, const char* tag) {
+      if (cond == BFalse(u)) return;
+      BB* ok = u.BB(fn, tag);
+      CBr(u, cond, get_deopt_bb(), ok, u.UnlikelyWeights());
+      SetIP(u, ok);
+    };
+    auto build_simd_dec_frame =
+        [&](const LambScalar& program, span<const InputBinding> cols,
+            Val* literals,
+            span<const HoistedNumLit> hoisted_lits) -> SimdDecFrame {
+      SimdDecFrame fr;
+      const size_t n = program.code.size();
+      for (const auto& inst : program.code) {
+        if (inst.type == ValueType::kNumeric) {
+          fr.has_numeric = true;
+          break;
+        }
+      }
+      if (!fr.has_numeric) return fr;
+      fr.ops.resize(n);
+      // Determine which kFrameSlot/kImm kNumeric leaves are used strictly in
+      // comparisons (so they use exact TinylambPrepareDec64Cmp without needing
+      // to fit in i64) vs also in arithmetic/control-flow.
+      vector<uint8_t> non_cmp_user(n, 0);
+      for (size_t i = 0; i < n; ++i) {
+        const auto& inst = program.code[i];
+        if (inst.kind == kMask || inst.kind == kDerivedFrame) continue;
+        const bool is_cmp_bin =
+            (inst.kind == kBinary || inst.kind == kNullIf) &&
+            LambScalar::IsComparisonPredicate(inst.op);
+        if (is_cmp_bin) {
+          if (inst.kind == kNullIf) non_cmp_user[inst.lhs] = 1;
+          continue;
+        }
+        program.ForEachOperand(
+            static_cast<uint32_t>(i),
+            [&](uint32_t c, LambScalar::Mask) { non_cmp_user[c] = 1; });
+      }
+      auto scale_of = [&](size_t idx) -> std::pair<Val*, optional<uint8_t>> {
+        const auto& c = program.code[idx];
+        if (c.type == ValueType::kNumeric) {
+          return {fr.ops[idx].scale_i64, fr.ops[idx].static_scale};
+        }
+        return {u.I64(0), uint8_t{0}};
+      };
+      auto prepare_align = [&](size_t l_id, size_t r_id, SimdDecOp& dst) {
+        const auto [lsc, lstat] = scale_of(l_id);
+        const auto [rsc, rstat] = scale_of(r_id);
+        if (program.code[l_id].kind == kNull) {
+          dst.scale_i64 = rsc;
+          dst.static_scale = rstat;
+          return;
+        }
+        if (program.code[r_id].kind == kNull) {
+          dst.scale_i64 = lsc;
+          dst.static_scale = lstat;
+          return;
+        }
+        if (lstat.has_value() && rstat.has_value()) {
+          const uint8_t ls = *lstat;
+          const uint8_t rs = *rstat;
+          const uint8_t cs = std::max(ls, rs);
+          dst.scale_i64 = u.I64(cs);
+          dst.static_scale = cs;
+          if (ls < rs) {
+            const auto d = static_cast<uint8_t>(rs - ls);
+            if (d > 18U) {
+              emit_deopt_if(BTrue(u), "dec.align.ok");
+              return;
+            }
+            dst.l_mul_vec = vi64(const_pow10_u64(d));
+            dst.needs_l_mul = true;
+            fr.may_deopt_in_loop = true;
+          } else if (rs < ls) {
+            const auto d = static_cast<uint8_t>(ls - rs);
+            if (d > 18U) {
+              emit_deopt_if(BTrue(u), "dec.align.ok");
+              return;
+            }
+            dst.r_mul_vec = vi64(const_pow10_u64(d));
+            dst.needs_r_mul = true;
+            fr.may_deopt_in_loop = true;
+          }
+          return;
+        }
+        Val* l_ge_r = u.b.CreateICmpUGE(lsc, rsc);
+        Val* common = u.Sel(l_ge_r, lsc, rsc);
+        Val* diff = u.Sel(l_ge_r, u.Sub(lsc, rsc), u.Sub(rsc, lsc));
+        emit_deopt_if(u.Ult(u.I64(18), diff), "dec.align.ok");
+        Val* fac = get_simd_pow10_i64(diff);
+        Val* lm = u.Sel(l_ge_r, u.I64(1), fac);
+        Val* rm = u.Sel(l_ge_r, fac, u.I64(1));
+        dst.scale_i64 = common;
+        dst.l_mul_vec = splat64(lm);
+        dst.r_mul_vec = splat64(rm);
+        dst.needs_l_mul = true;
+        dst.needs_r_mul = true;
+        fr.may_deopt_in_loop = true;
+      };
+      for (size_t i = 0; i < n; ++i) {
+        const auto& inst = program.code[i];
+        auto& op = fr.ops[i];
+        if (inst.kind == kMask || inst.kind == kDerivedFrame) continue;
+        const bool touches_num =
+            inst.type == ValueType::kNumeric ||
+            (inst.kind != kInput && inst.kind != kFrameSlot &&
+             inst.kind != kImm && inst.kind != kNull && inst.kind != kEmptyIn &&
+             inst.lhs < i &&
+             program.code[inst.lhs].type == ValueType::kNumeric) ||
+            ((inst.kind == kBinary || inst.kind == kNullIf) && inst.rhs < i &&
+             program.code[inst.rhs].type == ValueType::kNumeric);
+        if (!touches_num) continue;
+        op.is_dec_op = true;
+        switch (inst.kind) {
+          case kInput: {
+            const uint8_t sc = cols[inst.lhs].decimal.scale;
+            op.scale_i64 = u.I64(sc);
+            op.static_scale = sc;
+            break;
+          }
+          case kNull:
+          case kPromoteNumeric:
+            op.scale_i64 = u.I64(0);
+            op.static_scale = uint8_t{0};
+            break;
+          case kImm: {
+            const int64_t hi = program.imm_words[inst.lhs];
+            const int64_t lo = program.imm_words[inst.lhs + 1];
+            const auto sc =
+                static_cast<uint8_t>(program.imm_words[inst.lhs + 2]);
+            op.scale_i64 = u.I64(sc);
+            op.static_scale = sc;
+            if (hi == (lo < 0 ? int64_t{-1} : int64_t{0}) && sc <= 18U) {
+              op.lit_vec = vi64(U64(lo));
+            }
+            break;
+          }
+          case kFrameSlot: {
+            if (non_cmp_user[i]) {
+              Val* v128 = hoisted_lits[i].i128_val;
+              Val* sc = hoisted_lits[i].scale_i64;
+              Val* lo = u.b.CreateTrunc(v128, u.i64);
+              Val* hi = u.b.CreateTrunc(u.b.CreateLShr(v128, 64), u.i64);
+              Val* sign = u.b.CreateAShr(lo, u.I64(63));
+              Val* bad = u.Or(u.Ne(hi, sign), u.Ult(u.I64(18), sc));
+              emit_deopt_if(bad, "dec.lit.ok");
+              op.scale_i64 = sc;
+              op.lit_vec = splat64(lo);
+            }
+            break;
+          }
+          case kNullIfError:
+          case kUnary:
+          case kCallBuiltin:
+            if (inst.type == ValueType::kNumeric) {
+              op.scale_i64 = fr.ops[inst.lhs].scale_i64;
+              op.static_scale = fr.ops[inst.lhs].static_scale;
+              if ((inst.kind == kUnary && inst.unary == UO::kMinus) ||
+                  (inst.kind == kCallBuiltin && inst.builtin == SF::kAbs)) {
+                fr.may_deopt_in_loop = true;
+              }
+            }
+            break;
+          case kIfError:
+          case kSelect:
+          case kCoalesce: {
+            const uint32_t y_id =
+                inst.kind == kSelect ? program.SelectThen(i) : inst.lhs;
+            const uint32_t n_id =
+                inst.kind == kSelect ? program.SelectElse(i) : inst.rhs;
+            prepare_align(y_id, n_id, op);
+            break;
+          }
+          case kNullIf:
+          case kBinary: {
+            if (LambScalar::IsComparisonPredicate(inst.op)) {
+              const auto& li = program.code[inst.lhs];
+              const auto& ri = program.code[inst.rhs];
+              const bool l_lit = li.type == ValueType::kNumeric &&
+                                 (li.kind == kFrameSlot || li.kind == kImm);
+              const bool r_lit = ri.type == ValueType::kNumeric &&
+                                 (ri.kind == kFrameSlot || ri.kind == kImm);
+              if (l_lit || r_lit) {
+                const bool lit_rhs = r_lit;
+                const uint32_t lit_id = lit_rhs ? inst.rhs : inst.lhs;
+                const uint32_t col_id = lit_rhs ? inst.lhs : inst.rhs;
+                const auto& lit_inst = program.code[lit_id];
+                const BO eff_op =
+                    LambScalar::IsDistinct(inst.op)
+                        ? BO::kEquals
+                        : (lit_rhs ? inst.op : FlipComparison(inst.op));
+                const auto [col_sc, col_stat] = scale_of(col_id);
+                Val* bound_val = nullptr;
+                Val* mode_val = nullptr;
+                if (lit_inst.kind == kImm && col_stat.has_value()) {
+                  const auto r = PrepareDec64CmpExact(
+                      program.imm_words[lit_inst.lhs],
+                      std::bit_cast<uint64_t>(
+                          program.imm_words[lit_inst.lhs + 1]),
+                      static_cast<uint64_t>(
+                          program.imm_words[lit_inst.lhs + 2]),
+                      *col_stat, eff_op);
+                  bound_val = u.I64(r.bits);
+                  mode_val = u.I64(r.tag);
+                } else if (lit_inst.kind == kImm) {
+                  auto* callee = u.DeclareHelper(
+                      "TinylambPrepareDec64CmpParts", word_res_ty,
+                      {u.i64, u.i64, u.i64, u.i64, u.i32}, prep_parts_mem, {},
+                      {}, /*no_sync_no_free=*/true, /*preserve_most=*/true);
+                  auto* call = u.b.CreateCall(
+                      callee, {u.I64(U64(program.imm_words[lit_inst.lhs])),
+                               u.I64(U64(program.imm_words[lit_inst.lhs + 1])),
+                               u.I64(U64(program.imm_words[lit_inst.lhs + 2])),
+                               col_sc, u.I32(static_cast<uint32_t>(eff_op))});
+                  bound_val = u.b.CreateExtractValue(call, 0);
+                  mode_val = u.b.CreateExtractValue(call, 1);
+                } else {
+                  auto* callee = u.DeclareHelper(
+                      "TinylambPrepareDec64Cmp", word_res_ty,
+                      {u.ptr, u.i64, u.i64, u.i32}, prep_cmp_mem, {0}, {0},
+                      /*no_sync_no_free=*/true, /*preserve_most=*/true);
+                  auto* call = u.b.CreateCall(
+                      callee, {literals, u.I64(lit_inst.lhs), col_sc,
+                               u.I32(static_cast<uint32_t>(eff_op))});
+                  bound_val = u.b.CreateExtractValue(call, 0);
+                  mode_val = u.b.CreateExtractValue(call, 1);
+                }
+                emit_deopt_if(u.Eq(mode_val, u.I64(kDec64CmpInvalid)),
+                              "dec.cmp.ok");
+                op.cmp.bound_vec = splat64(bound_val);
+                op.cmp.is_const =
+                    splat1(u.Ule(mode_val, u.I64(kDec64CmpAlwaysTrue)));
+                op.cmp.const_val =
+                    splat1(u.Eq(mode_val, u.I64(kDec64CmpAlwaysTrue)));
+                op.cmp.pred = cmp_pred_for_dec(eff_op);
+                op.cmp.lit_on_rhs = lit_rhs;
+                op.cmp.prepared = true;
+              } else {
+                prepare_align(inst.lhs, inst.rhs, op);
+              }
+              if (inst.kind == kNullIf && inst.type == ValueType::kNumeric) {
+                op.scale_i64 = fr.ops[inst.lhs].scale_i64;
+                op.static_scale = fr.ops[inst.lhs].static_scale;
+              }
+            } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract) {
+              prepare_align(inst.lhs, inst.rhs, op);
+              fr.may_deopt_in_loop = true;
+            } else if (inst.op == BO::kMultiply) {
+              const auto [lsc, lstat] = scale_of(inst.lhs);
+              const auto [rsc, rstat] = scale_of(inst.rhs);
+              if (lstat.has_value() && rstat.has_value()) {
+                const auto sum_sc = static_cast<unsigned>(*lstat) + *rstat;
+                if (sum_sc > Numeric128::kMaxScale) {
+                  emit_deopt_if(BTrue(u), "dec.mulsc.ok");
+                }
+                op.scale_i64 = u.I64(sum_sc);
+                op.static_scale = static_cast<uint8_t>(sum_sc);
+              } else {
+                Val* sum_sc = u.Add(lsc, rsc);
+                emit_deopt_if(u.Ult(u.I64(Numeric128::kMaxScale), sum_sc),
+                              "dec.mulsc.ok");
+                op.scale_i64 = sum_sc;
+              }
+              fr.may_deopt_in_loop = true;
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      }
+      return fr;
+    };
+    const SimdDecFrame filter_dec_frame =
+        filter ? build_simd_dec_frame(*filter, filter_cols, filter_literals,
+                                      filter_hoisted_num_lits)
+               : SimdDecFrame{};
+    vector<SimdDecFrame> proj_dec_frames(programs.size());
+    for (size_t i = 0; i < programs.size(); ++i) {
+      proj_dec_frames[i] = build_simd_dec_frame(*programs[i], bindings[i].cols,
+                                                bindings[i].literals,
+                                                bindings[i].hoisted_num_lits);
+    }
+
     auto eval_vec =
         [&](const LambScalar& program, span<const InputBinding> cols,
             Val* literals, const DerivedMap& derived,
@@ -10924,7 +11656,8 @@ void CodegenBuilder::EmitStage(
             const StageOptResult* opt = nullptr,
             span<const VecLane> packed_decoded = {},
             span<const uint8_t> needed = {},
-            span<const size_t> active_roots = {}) -> vector<VecChecked> {
+            span<const size_t> active_roots = {},
+            const SimdDecFrame* dec_frame = nullptr) -> vector<VecChecked> {
       const size_t n = program.code.size();
       const auto fact_at = [&](size_t id) noexcept -> const ScalarInstFacts* {
         return (opt != nullptr && id < opt->facts.size()) ? &opt->facts[id]
@@ -11404,17 +12137,37 @@ void CodegenBuilder::EmitStage(
             break;
           }
           case kFrameSlot: {
+            if (inst.type == ValueType::kNumeric) {
+              Val* lv = (dec_frame != nullptr && id < dec_frame->ops.size() &&
+                         dec_frame->ops[id].lit_vec != nullptr)
+                            ? dec_frame->ops[id].lit_vec
+                            : vi64(0);
+              value = {lv, vi1(false), false};
+              break;
+            }
             Val* s = load_in(flt_ty ? u.b.getDoubleTy() : u.i64, literals,
                              u.I64(inst.lhs));
             value = {flt_ty ? splatf(s) : splat64(s), vi1(false), flt_ty};
             break;
           }
           case kImm: {
+            if (inst.type == ValueType::kNumeric) {
+              Val* lv = (dec_frame != nullptr && id < dec_frame->ops.size() &&
+                         dec_frame->ops[id].lit_vec != nullptr)
+                            ? dec_frame->ops[id].lit_vec
+                            : vi64(0);
+              value = {lv, vi1(false), false};
+              break;
+            }
             const uint64_t raw = U64(program.imm_words[inst.lhs]);
             value = {flt_ty ? vf(std::bit_cast<double>(raw)) : vi64(raw),
                      vi1(false), flt_ty};
             break;
           }
+          case kPromoteNumeric:
+            value = vals[inst.lhs].value;
+            failed = vals[inst.lhs].failed;
+            break;
           case kNull:
             value = {flt_ty ? vf(0.0) : vi64(0), vi1(true), flt_ty};
             break;
@@ -11495,7 +12248,8 @@ void CodegenBuilder::EmitStage(
             const auto& lhs = vals[inst.lhs];
             const bool is_sel = inst.kind == kSelect;
             const bool is_rec = inst.kind == kIfError;
-            if (is_rec && is_err_never(inst.lhs)) {
+            if (is_rec && is_err_never(inst.lhs) &&
+                inst.type != ValueType::kNumeric) {
               Val* v = flt_ty ? to_vf64(lhs.value) : lhs.value.v;
               value = {v, lhs.value.is_null, flt_ty};
               failed = vi1(false);
@@ -11511,8 +12265,35 @@ void CodegenBuilder::EmitStage(
             auto lane_of = [&](const VecLane& arm) -> Val* {
               return flt_ty ? to_vf64(arm) : arm.v;
             };
+            Val* yv = lane_of(yes.value);
+            Val* nv = lane_of(no.value);
+            if (inst.type == ValueType::kNumeric && dec_frame != nullptr &&
+                id < dec_frame->ops.size()) {
+              const auto& dop = dec_frame->ops[id];
+              if (dop.needs_l_mul) {
+                Val* lo = u.b.CreateMul(yv, dop.l_mul_vec);
+                Val* hi = EmitSignedMulHi64Vec(u, yv, dop.l_mul_vec, W);
+                Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
+                Val* act = u.b.CreateAnd(
+                    mask_of(id),
+                    u.b.CreateAnd(take, u.b.CreateNot(yes.value.is_null)));
+                replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act, ovf));
+                yv = lo;
+              }
+              if (dop.needs_r_mul) {
+                Val* lo = u.b.CreateMul(nv, dop.r_mul_vec);
+                Val* hi = EmitSignedMulHi64Vec(u, nv, dop.r_mul_vec, W);
+                Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
+                Val* act = u.b.CreateAnd(
+                    mask_of(id),
+                    u.b.CreateAnd(u.b.CreateNot(take),
+                                  u.b.CreateNot(no.value.is_null)));
+                replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act, ovf));
+                nv = lo;
+              }
+            }
             value = {
-                u.b.CreateSelect(take, lane_of(yes.value), lane_of(no.value)),
+                u.b.CreateSelect(take, yv, nv),
                 u.b.CreateSelect(take, yes.value.is_null, no.value.is_null),
                 flt_ty};
             failed = is_rec ? u.b.CreateAnd(lhs.failed, no.failed)
@@ -11594,6 +12375,15 @@ void CodegenBuilder::EmitStage(
               value = {u.b.CreateFNeg(c.v), c.is_null, true};
             } else if (inst.unary == UO::kBitwiseNot) {
               value = {u.b.CreateNot(c.v), c.is_null, false};
+            } else if (inst.unary == UO::kMinus &&
+                       inst.type == ValueType::kNumeric) {
+              auto* fn_ovf = u.Intrinsic(Intr::ssub_with_overflow, {v64});
+              auto* call = u.b.CreateCall(fn_ovf, {vi64(0), c.v});
+              Val* ovf = u.b.CreateAnd(
+                  mask_of(id),
+                  u.b.CreateAnd(nn, u.b.CreateExtractValue(call, 1)));
+              replay_v = u.b.CreateOr(replay_v, ovf);
+              value = {u.b.CreateExtractValue(call, 0), c.is_null, false};
             } else if (inst.unary == UO::kMinus) {
               if (sf && sf->unchecked != FactStrength::kNone) {
                 const bool has_nsw =
@@ -11660,7 +12450,17 @@ void CodegenBuilder::EmitStage(
                   u.b.CreateCall(u.Intrinsic(Intr::ctpop, {v64}), {a.value.v}),
                   a.value.is_null, false};
             } else if (inst.builtin == SF::kAbs) {
-              if (a.value.is_double) {
+              if (inst.type == ValueType::kNumeric) {
+                Val* ovf = u.b.CreateAnd(
+                    mask_of(id),
+                    u.b.CreateAnd(
+                        u.b.CreateNot(a.value.is_null),
+                        u.b.CreateICmpEQ(a.value.v, vi64(U64(kI64Min)))));
+                replay_v = u.b.CreateOr(replay_v, ovf);
+                value = {u.b.CreateSelect(u.b.CreateICmpSLT(a.value.v, vi64(0)),
+                                          u.b.CreateNeg(a.value.v), a.value.v),
+                         a.value.is_null, false};
+              } else if (a.value.is_double) {
                 value = {fabs_v(a.value.v), a.value.is_null, true};
               } else if (is_nonneg(inst.lhs)) {
                 value = {a.value.v, a.value.is_null, false};
@@ -11827,6 +12627,78 @@ void CodegenBuilder::EmitStage(
             Val* en = u.b.CreateOr(l.is_null, r.is_null);
             Val* nn = u.b.CreateNot(en);
             Val* e = vi1(false);
+            if (dec_frame != nullptr && id < dec_frame->ops.size() &&
+                dec_frame->ops[id].is_dec_op) {
+              const auto& dop = dec_frame->ops[id];
+              Val* act_nn = u.b.CreateAnd(mask_of(id), nn);
+              if (dop.cmp.prepared) {
+                Val* xv = dop.cmp.lit_on_rhs ? l.v : r.v;
+                Val* raw_c =
+                    u.b.CreateICmp(dop.cmp.pred, xv, dop.cmp.bound_vec);
+                Val* res_c = u.b.CreateSelect(dop.cmp.is_const,
+                                              dop.cmp.const_val, raw_c);
+                if (LambScalar::IsDistinct(inst.op)) {
+                  Val* same = u.b.CreateSelect(
+                      en, u.b.CreateAnd(l.is_null, r.is_null), res_c);
+                  value = {u.b.CreateZExt(inst.op == BO::kIsNotDistinctFrom
+                                              ? same
+                                              : u.b.CreateNot(same),
+                                          v64),
+                           vi1(false), false};
+                } else {
+                  value = {u.b.CreateZExt(res_c, v64), en, false};
+                }
+              } else if (inst.op == BO::kMultiply) {
+                Val* lo = u.b.CreateMul(l.v, r.v);
+                Val* hi = EmitSignedMulHi64Vec(u, l.v, r.v, W);
+                Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
+                replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act_nn, ovf));
+                value = {lo, en, false};
+              } else {
+                Val* al = l.v;
+                Val* ar = r.v;
+                if (dop.needs_l_mul) {
+                  Val* lo = u.b.CreateMul(al, dop.l_mul_vec);
+                  Val* hi = EmitSignedMulHi64Vec(u, al, dop.l_mul_vec, W);
+                  Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
+                  replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act_nn, ovf));
+                  al = lo;
+                }
+                if (dop.needs_r_mul) {
+                  Val* lo = u.b.CreateMul(ar, dop.r_mul_vec);
+                  Val* hi = EmitSignedMulHi64Vec(u, ar, dop.r_mul_vec, W);
+                  Val* ovf = u.b.CreateICmpNE(hi, u.b.CreateAShr(lo, vi64(63)));
+                  replay_v = u.b.CreateOr(replay_v, u.b.CreateAnd(act_nn, ovf));
+                  ar = lo;
+                }
+                if (const auto pred = CmpPred(inst.op)) {
+                  value = {u.b.CreateZExt(u.b.CreateICmp(*pred, al, ar), v64),
+                           en, false};
+                } else if (LambScalar::IsDistinct(inst.op)) {
+                  Val* same =
+                      u.b.CreateSelect(en, u.b.CreateAnd(l.is_null, r.is_null),
+                                       u.b.CreateICmpEQ(al, ar));
+                  value = {u.b.CreateZExt(inst.op == BO::kIsNotDistinctFrom
+                                              ? same
+                                              : u.b.CreateNot(same),
+                                          v64),
+                           vi1(false), false};
+                } else {
+                  const Intr::ID oid = inst.op == BO::kAdd
+                                           ? Intr::sadd_with_overflow
+                                           : Intr::ssub_with_overflow;
+                  auto* call =
+                      u.b.CreateCall(u.Intrinsic(oid, {v64}), {al, ar});
+                  replay_v = u.b.CreateOr(
+                      replay_v,
+                      u.b.CreateAnd(act_nn, u.b.CreateExtractValue(call, 1)));
+                  value = {u.b.CreateExtractValue(call, 0), en, false};
+                }
+              }
+              failed =
+                  u.b.CreateOr(vals[inst.lhs].failed, vals[inst.rhs].failed);
+              break;
+            }
             const bool flt =
                 inst.type == ValueType::kDouble || l.is_double || r.is_double;
             if (inst.op == BO::kModulo && !flt) {
@@ -12979,7 +13851,11 @@ void CodegenBuilder::EmitStage(
     const bool simd_all_nn = is_single_hot || unique_bitmaps.empty();
     const bool elide_simd_nulls = simd_all_nn && can_elide_proj_nulls();
     const size_t simd_nw_cnt = elide_simd_nulls ? 0U : output_count;
-    bool all_frames_unchecked = use_opt_facts;
+    bool any_dec_deopt = filter_dec_frame.may_deopt_in_loop;
+    for (const auto& df : proj_dec_frames) {
+      any_dec_deopt |= df.may_deopt_in_loop;
+    }
+    bool all_frames_unchecked = use_opt_facts && !any_dec_deopt;
     if (filter) {
       all_frames_unchecked &= filter_opt.all_unchecked && !has_s8_derived &&
                               filter->num_derived == 0;
@@ -12991,8 +13867,14 @@ void CodegenBuilder::EmitStage(
     Val* full_end = u.And(count_arg, u.I64(~uint64_t{63}));
     Val* body_cursor = filter ? static_cast<Val*>(u.I64(0)) : full_end;
     Val* body_err = BFalse(u);
+    Val* body_deopt = BFalse(u);
     vector<Val*> body_nw(simd_nw_cnt, u.I64(0));
     const std::unordered_map<Val*, Val*> empty_bm_words;
+    const SimdDecFrame* flt_dec_ptr =
+        filter_dec_frame.has_numeric ? &filter_dec_frame : nullptr;
+    auto proj_dec_ptr = [&](size_t i) -> const SimdDecFrame* {
+      return proj_dec_frames[i].has_numeric ? &proj_dec_frames[i] : nullptr;
+    };
 
     if (filter && programs.empty()) {
       // Filter-only SIMD: stream-compact matching 32-bit row ordinals with M9
@@ -13002,10 +13884,10 @@ void CodegenBuilder::EmitStage(
                           const std::unordered_map<Val*, Val*>& bmw, Val* cur,
                           Val* verr,
                           Val* vrep) -> std::tuple<Val*, Val*, Val*> {
-        auto vals =
-            eval_vec(*filter, filter_cols, filter_literals, filter_derived, bmw,
-                     lane_base, off, simd_all_nn, &verr, &vrep,
-                     use_opt_facts ? &filter_opt : nullptr);
+        auto vals = eval_vec(
+            *filter, filter_cols, filter_literals, filter_derived, bmw,
+            lane_base, off, simd_all_nn, &verr, &vrep,
+            use_opt_facts ? &filter_opt : nullptr, {}, {}, {}, flt_dec_ptr);
         const auto& t = vals.back().value;
         Val* keep = u.b.CreateAnd(u.b.CreateNot(t.is_null),
                                   u.b.CreateICmpNE(as_i64(t), vi64(0)));
@@ -13040,8 +13922,8 @@ void CodegenBuilder::EmitStage(
               },
               /*nuw_step=*/true);
           body_cursor = res[0];
-          body_err =
-              u.Or(u.b.CreateOrReduce(res[1]), u.b.CreateOrReduce(res[2]));
+          body_err = u.b.CreateOrReduce(res[1]);
+          body_deopt = u.b.CreateOrReduce(res[2]);
         }
       } else {
         auto res = u.ForLoop(
@@ -13066,7 +13948,8 @@ void CodegenBuilder::EmitStage(
             },
             /*nuw_step=*/true);
         body_cursor = res[0];
-        body_err = u.Or(u.b.CreateOrReduce(res[1]), u.b.CreateOrReduce(res[2]));
+        body_err = u.b.CreateOrReduce(res[1]);
+        body_deopt = u.b.CreateOrReduce(res[2]);
       }
     } else if (!filter) {
       // Projection-only SIMD. L3/L14: for wide merged multi-root DAGs
@@ -13082,24 +13965,27 @@ void CodegenBuilder::EmitStage(
                                          /*carry_out_nulls=*/!elide_simd_nulls)
               : vector<MultiRootProjGroup>{};
       auto merge_err = [&](Val* ve, Val* vr) {
-        Val* ge = u.Or(u.b.CreateOrReduce(ve), u.b.CreateOrReduce(vr));
+        Val* ge = u.b.CreateOrReduce(ve);
+        Val* gd = u.b.CreateOrReduce(vr);
         body_err = (body_err == BFalse(u)) ? ge : u.Or(body_err, ge);
+        body_deopt = (body_deopt == BFalse(u)) ? gd : u.Or(body_deopt, gd);
       };
       if (!mr_groups.empty()) {
         const auto& out = bindings[0];
         const auto& prog = *programs[0];
         for (const auto& grp : mr_groups) {
           if (elide_simd_nulls) {
-            if (grp.unchecked) {
+            if (grp.unchecked && !any_dec_deopt) {
               (void)u.ForLoop(
                   fn, u.I64(0), full_end, u.I64(W), {}, nullptr, "simd.hot",
                   [&](Val* lane_base, const auto&) -> vector<Val*> {
                     Val* ve = vi1(false);
                     Val* vr = vi1(false);
-                    auto vals = eval_vec(
-                        prog, out.cols, out.literals, out.derived,
-                        empty_bm_words, lane_base, u.I64(0), /*all_nn=*/true,
-                        &ve, &vr, &proj_opts[0], {}, grp.needed, grp.roots);
+                    auto vals =
+                        eval_vec(prog, out.cols, out.literals, out.derived,
+                                 empty_bm_words, lane_base, u.I64(0),
+                                 /*all_nn=*/true, &ve, &vr, &proj_opts[0], {},
+                                 grp.needed, grp.roots, proj_dec_ptr(0));
                     for (const size_t ri : grp.roots) {
                       store_vec_lane(vals[prog.outputs[ri]].value,
                                      bindings[ri].values, lane_base);
@@ -13114,10 +14000,11 @@ void CodegenBuilder::EmitStage(
                   [&](Val* lane_base, const auto& st) -> vector<Val*> {
                     Val* verr = st[0];
                     Val* vrep = st[1];
-                    auto vals = eval_vec(
-                        prog, out.cols, out.literals, out.derived,
-                        empty_bm_words, lane_base, u.I64(0), /*all_nn=*/true,
-                        &verr, &vrep, &proj_opts[0], {}, grp.needed, grp.roots);
+                    auto vals =
+                        eval_vec(prog, out.cols, out.literals, out.derived,
+                                 empty_bm_words, lane_base, u.I64(0),
+                                 /*all_nn=*/true, &verr, &vrep, &proj_opts[0],
+                                 {}, grp.needed, grp.roots, proj_dec_ptr(0));
                     for (const size_t ri : grp.roots) {
                       store_vec_lane(vals[prog.outputs[ri]].value,
                                      bindings[ri].values, lane_base);
@@ -13163,10 +14050,11 @@ void CodegenBuilder::EmitStage(
                         Val* vrep = ps[1];
                         Val* lane_base =
                             u.b.CreateAdd(blk, off, "", true, false);
-                        auto vals = eval_vec(
-                            prog, out.cols, out.literals, out.derived, bmw,
-                            lane_base, off, simd_all_nn, &verr, &vrep,
-                            &proj_opts[0], {}, grp.needed, grp.roots);
+                        auto vals =
+                            eval_vec(prog, out.cols, out.literals, out.derived,
+                                     bmw, lane_base, off, simd_all_nn, &verr,
+                                     &vrep, &proj_opts[0], {}, grp.needed,
+                                     grp.roots, proj_dec_ptr(0));
                         vector<Val*> ret;
                         ret.reserve(2 + grp_nw_cnt);
                         ret.push_back(verr);
@@ -13204,7 +14092,8 @@ void CodegenBuilder::EmitStage(
                   auto vals = eval_vec(prog, out.cols, out.literals,
                                        out.derived, empty_bm_words, lane_base,
                                        u.I64(0), /*all_nn=*/true, &ve, &vr,
-                                       use_opt_facts ? &proj_opts[i] : nullptr);
+                                       use_opt_facts ? &proj_opts[i] : nullptr,
+                                       {}, {}, {}, proj_dec_ptr(i));
                   auto sv = [&](size_t id, size_t out_idx) {
                     store_vec_lane(vals[id].value, bindings[out_idx].values,
                                    lane_base);
@@ -13231,7 +14120,8 @@ void CodegenBuilder::EmitStage(
                   auto vals = eval_vec(prog, out.cols, out.literals,
                                        out.derived, empty_bm_words, lane_base,
                                        u.I64(0), /*all_nn=*/true, &verr, &vrep,
-                                       use_opt_facts ? &proj_opts[i] : nullptr);
+                                       use_opt_facts ? &proj_opts[i] : nullptr,
+                                       {}, {}, {}, proj_dec_ptr(i));
                   auto sv = [&](size_t id, size_t out_idx) {
                     store_vec_lane(vals[id].value, bindings[out_idx].values,
                                    lane_base);
@@ -13245,8 +14135,8 @@ void CodegenBuilder::EmitStage(
                 return {verr, vrep};
               },
               /*nuw_step=*/true);
-          body_err =
-              u.Or(u.b.CreateOrReduce(res[0]), u.b.CreateOrReduce(res[1]));
+          body_err = u.b.CreateOrReduce(res[0]);
+          body_deopt = u.b.CreateOrReduce(res[1]);
         }
       } else {
         auto res = u.ForLoop(
@@ -13280,7 +14170,8 @@ void CodegenBuilder::EmitStage(
                       auto vals = eval_vec(
                           prog, out.cols, out.literals, out.derived, bmw,
                           lane_base, off, simd_all_nn, &verr, &vrep,
-                          use_opt_facts ? &proj_opts[i] : nullptr);
+                          use_opt_facts ? &proj_opts[i] : nullptr, {}, {}, {},
+                          proj_dec_ptr(i));
                       auto sv = [&](size_t id, size_t out_idx) {
                         store_vec_lane(vals[id].value, bindings[out_idx].values,
                                        lane_base);
@@ -13306,7 +14197,8 @@ void CodegenBuilder::EmitStage(
               return {pv[0], pv[1]};
             },
             /*nuw_step=*/true);
-        body_err = u.Or(u.b.CreateOrReduce(res[0]), u.b.CreateOrReduce(res[1]));
+        body_err = u.b.CreateOrReduce(res[0]);
+        body_deopt = u.b.CreateOrReduce(res[1]);
       }
     } else {
       // S7 4-band Word64 for filter + project:
@@ -13340,7 +14232,8 @@ void CodegenBuilder::EmitStage(
                                        filter_derived, bmw,
                                        u.b.CreateAdd(blk, off, "", true, false),
                                        off, simd_all_nn, &verr, &vrep,
-                                       use_opt_facts ? &filter_opt : nullptr);
+                                       use_opt_facts ? &filter_opt : nullptr,
+                                       {}, {}, {}, flt_dec_ptr);
                   const auto& t = vals.back().value;
                   Val* keep =
                       u.b.CreateAnd(u.b.CreateNot(t.is_null),
@@ -13397,7 +14290,8 @@ void CodegenBuilder::EmitStage(
                     auto vals =
                         eval_vec(prog, out.cols, out.literals, out.derived, bmw,
                                  lane_base, off, simd_all_nn, &verr, &vrep,
-                                 use_opt_facts ? &proj_opts[i] : nullptr);
+                                 use_opt_facts ? &proj_opts[i] : nullptr, {},
+                                 {}, {}, proj_dec_ptr(i));
                     auto sv = [&](size_t id, size_t out_idx) {
                       store_vec_lane(vals[id].value, bindings[out_idx].values,
                                      cur_base);
@@ -13446,6 +14340,9 @@ void CodegenBuilder::EmitStage(
 
             // Band 1: sparse scalar cttz loop.
             SetIP(u, sparse_bb);
+            if (filter_dec_frame.may_deopt_in_loop) {
+              emit_deopt_if(u.b.CreateOrReduce(f_vrep), "s7.sp.ok");
+            }
             auto [sp_cur, sp_err, sp_nw] =
                 emit_cttz_loop(pass_word, blk, cursor, /*emit_proj=*/true,
                                pending, simd_all_nn);
@@ -13481,7 +14378,8 @@ void CodegenBuilder::EmitStage(
                     auto vals =
                         eval_vec(prog, out.cols, out.literals, out.derived, bmw,
                                  lane_base, off, simd_all_nn, &pe, &pr,
-                                 use_opt_facts ? &proj_opts[i] : nullptr);
+                                 use_opt_facts ? &proj_opts[i] : nullptr, {},
+                                 {}, {}, proj_dec_ptr(i));
                     // Projection errors are observable only on passing lanes;
                     // use select (not and) so poison on filtered lanes never
                     // propagates into the OR-reduce branch.
@@ -13539,14 +14437,18 @@ void CodegenBuilder::EmitStage(
           },
           /*nuw_step=*/true);
       body_cursor = end[0];
-      body_err = u.Or(u.b.CreateOrReduce(end[1]), u.b.CreateOrReduce(end[2]));
+      body_err = u.b.CreateOrReduce(end[1]);
+      body_deopt = u.b.CreateOrReduce(end[2]);
       for (size_t k = 0; k < simd_nw_cnt; ++k) body_nw[k] = end[3 + k];
     }
 
-    // L18: SIMD single-variant modules process only the full 64-row body
-    // `[0, full_end)`. RunStage delegates any `<64`-row remainder to
-    // `RunStageTierC0` starting at `out_count` (preserving any partial output
-    // null word flushed here).
+    // L18 + E10: check deopt before error barrier (RunStage transparently
+    // replays on Tier C0 when speculative Dec64 i64 SIMD overflows).
+    if (body_deopt != BFalse(u)) {
+      BB* no_deopt = u.BB(fn, "stage.nodeopt");
+      CBr(u, body_deopt, get_deopt_bb(), no_deopt, u.UnlikelyWeights());
+      SetIP(u, no_deopt);
+    }
     if (!all_frames_unchecked || body_err != BFalse(u)) {
       BB* ok = u.BB(fn, "stage.ok");
       CBr(u, body_err, overflow, ok, u.UnlikelyWeights());
@@ -16051,6 +16953,8 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambCastScalarText", &TinylambCastScalarText);
   add("TinylambReadNumericLeaf", &TinylambReadNumericLeaf);
   add("TinylambStoreNumericParts", &TinylambStoreNumericParts);
+  add("TinylambPrepareDec64Cmp", &TinylambPrepareDec64Cmp);
+  add("TinylambPrepareDec64CmpParts", &TinylambPrepareDec64CmpParts);
   add("TinylambNumericOp", &TinylambNumericOp);
   add("TinylambNumericOpPtr", &TinylambNumericOpPtr);
   add("TinylambFixedBuiltin", &TinylambFixedBuiltin);

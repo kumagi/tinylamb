@@ -7014,11 +7014,21 @@ TEST(JitTest, U3PackedDecimalDirectLoadIrAndZeroArenaLeafAlloc) {
     EXPECT_EQ(opt_files[i].find("TinylambFinishLane"), std::string::npos) << i;
     EXPECT_EQ(pre_files[i].find("alloca i64"), std::string::npos) << i;
   }
-  // E10: static-scale kDec64/kDec128 pair comparison & passthrough emit zero
-  // stack allocas and zero TinylambNumericOpPtr fallback calls.
+  // E10: k_cmp64 compiles to Tier A <W x i64> SIMD via TinylambPrepareDec64Cmp
+  // with zero allocas and zero TinylambNumericOpPtr calls; static-scale pair
+  // comparison, addition, and passthrough emit zero allocas and zero fallback
+  // calls on static paths.
+  EXPECT_NE(pre_files[0].find("@TinylambPrepareDec64Cmp("), std::string::npos);
+  EXPECT_NE(pre_files[0].find("icmp sgt <"), std::string::npos);
+  EXPECT_EQ(pre_files[0].find("alloca "), std::string::npos);
+  EXPECT_EQ(pre_files[0].find("TinylambNumericOpPtr"), std::string::npos);
   EXPECT_EQ(pre_files[2].find("alloca "), std::string::npos);
   EXPECT_EQ(pre_files[2].find("TinylambNumericOpPtr"), std::string::npos);
   EXPECT_EQ(pre_files[4].find("alloca "), std::string::npos);
+  EXPECT_NE(pre_files[3].find("@TinylambStoreNumericParts("),
+            std::string::npos);
+  EXPECT_NE(pre_files[4].find("@TinylambStoreNumericParts("),
+            std::string::npos);
 
   // Non-allocating packed comparison succeeds under a 1-byte arena grant with
   // zero bytes allocated, including an all-NULL values == nullptr column.
@@ -16183,6 +16193,581 @@ TEST(JitTest, ReduceStageErrorsEdgeValuesWideOomAndIrInvariants) {
                   {.expr_inputs = leins, .exact_sums = les, .count = 64}),
               64U);
     EXPECT_EQ(bits(ls.Round()), bits(64.0 * 1.375));
+  }
+}
+
+TEST(JitTest, E10StaticScaleRegisterOpsAndDec64SimdParityAcrossTiers) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using DI = LambScalar::DecimalInput;
+  using Op = BinaryOperation;
+  using UO = UnaryOperation;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  const auto make_lit_frame = [](std::span<const Numeric128> lits) {
+    std::vector<int64_t> f(lits.size() * 4U, 0);
+    for (size_t i = 0; i < lits.size(); ++i) {
+      const size_t off = lits.size() + i * 3U;
+      f[i] = static_cast<int64_t>(off);
+      f[off + 0] = lits[i].RawHi();
+      f[off + 1] = std::bit_cast<int64_t>(lits[i].RawLo());
+      f[off + 2] = lits[i].Scale();
+    }
+    return f;
+  };
+  const auto parse_num = [](std::string_view s, uint8_t p, uint8_t sc) {
+    return Numeric128::Parse(s, p, sc).Value();
+  };
+
+  // (a) Packed Dec64 range filter: `a >= 50.00 AND a <= 100.00` compiles to
+  // Tier A <W x i64> SIMD with TinylambPrepareDec64Cmp, zero allocas, zero
+  // TinylambNumericOpPtr, and exact hot/warm parity over 200 rows (3*64 + 8).
+  {
+    const LambScalar range_flt{
+        {{kInput, 0, 0, {}, VT::kNumeric},
+         {kFrameSlot, 0, 0, {}, VT::kNumeric},
+         {kBinary, 0, 1, Op::kGreaterThanEquals, VT::kInt64},
+         {kFrameSlot, 1, 0, {}, VT::kNumeric},
+         {kBinary, 0, 3, Op::kLessThanEquals, VT::kInt64},
+         {kBinary, 2, 4, Op::kAnd, VT::kInt64}}};
+    const DI d64_s2[] = {{DecimalLayout::kDec64, 2}};
+    const std::span<const DI> f_d64[] = {d64_s2};
+
+    IrDumpCapture dump;
+    auto k_range = JitInt64Kernels::CompileSelection(range_flt, d64_s2);
+    ASSERT_TRUE(WarmStage(k_range));
+    const auto pre = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    const auto opt = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+    ASSERT_EQ(pre.size(), 1U);
+    ASSERT_EQ(opt.size(), 1U);
+    ExpectCommonIrInvariants(pre[0], "e10.range.pre");
+    ExpectCommonIrInvariants(opt[0], "e10.range.opt");
+    EXPECT_NE(pre[0].find("@TinylambPrepareDec64Cmp("), std::string::npos);
+    EXPECT_NE(pre[0].find("icmp sgt <"), std::string::npos);
+    EXPECT_NE(pre[0].find("icmp sle <"), std::string::npos);
+    EXPECT_EQ(pre[0].find("alloca "), std::string::npos);
+    EXPECT_EQ(pre[0].find("TinylambNumericOpPtr"), std::string::npos);
+
+    constexpr size_t kN = 200;
+    std::vector<int64_t> vals(kN);
+    std::array<uint64_t, 4> bm{};
+    for (size_t i = 0; i < kN; ++i) {
+      vals[i] = static_cast<int64_t>(i) * 100 - 2000;  // -20.00 .. +179.00
+      if ((i % 7U) == 0U) bm[i >> 6] |= uint64_t{1} << (i & 63U);
+    }
+    const auto lits = make_lit_frame(std::array<Numeric128, 2>{
+        parse_num("50.00", 10, 2), parse_num("100.00", 10, 2)});
+
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny, coord.AcquireGrant(1));
+    LambStageArena arena(&tiny);
+    for (const bool nullable : {false, true}) {
+      const LambScalar::Input in{vals.data(), nullable ? bm.data() : nullptr};
+      std::vector<uint32_t> got(kN), ref(kN);
+      const uint64_t gn = k_range->RunSelection(&in, lits.data(), nullptr, kN,
+                                                got.data(), &arena);
+      const uint64_t rn =
+          RunStageTierC0({}, &range_flt, {}, nullptr, 0, kN, &in, lits.data(),
+                         ref.data(), &arena, f_d64);
+      ASSERT_EQ(gn, rn) << "nullable=" << nullable;
+      got.resize(gn);
+      ref.resize(rn);
+      EXPECT_EQ(got, ref) << "nullable=" << nullable;
+      EXPECT_EQ(tiny.UsedBytes(), 0U);
+      ASSERT_SUCCESS(arena.GetStatus());
+    }
+
+    // All-NULL values == nullptr with count >= 64 routes cleanly to Tier C0.
+    std::array<uint64_t, 2> all_null{~uint64_t{0}, ~uint64_t{0}};
+    const LambScalar::Input null_in{nullptr, all_null.data()};
+    std::vector<uint32_t> kept(128);
+    EXPECT_EQ(k_range->RunSelection(&null_in, lits.data(), nullptr, 128,
+                                    kept.data(), &arena),
+              0U);
+    EXPECT_EQ(tiny.UsedBytes(), 0U);
+  }
+
+  // (b) PrepareDec64CmpExact boundary matrix across all 8 comparison ops and
+  // both operand orientations (`col <op> lit` and `lit <op> col`), including
+  // scale mismatches, negative fractions, scale=38, >INT64_MAX, <INT64_MIN,
+  // INT64_MIN boundary, and wide kImm (>INT64_MAX).
+  {
+    constexpr size_t kN = 72;
+    std::vector<int64_t> vals(kN);
+    std::array<uint64_t, 2> bm{};
+    const std::array<int64_t, 12> seeds{std::numeric_limits<int64_t>::min(),
+                                        std::numeric_limits<int64_t>::min() + 1,
+                                        -5001,
+                                        -5000,
+                                        -4999,
+                                        -1,
+                                        0,
+                                        1,
+                                        4999,
+                                        5000,
+                                        5001,
+                                        std::numeric_limits<int64_t>::max()};
+    for (size_t i = 0; i < kN; ++i) {
+      vals[i] = seeds[i % seeds.size()];
+      if ((i % 11U) == 0U) bm[i >> 6] |= uint64_t{1} << (i & 63U);
+    }
+    const DI d64_s2[] = {{DecimalLayout::kDec64, 2}};
+    const std::span<const DI> f_d64[] = {d64_s2};
+    const std::array<Numeric128, 10> boundary_lits{
+        parse_num("50", 10, 0),
+        parse_num("50.00", 10, 2),
+        parse_num("50.000", 10, 3),
+        parse_num("50.005", 10, 3),
+        parse_num("-50.005", 10, 3),
+        parse_num("0.00000000000000000000000000000000000001", 38, 38),
+        parse_num("1000000000000000000000000000000", 38, 0),
+        parse_num("-1000000000000000000000000000000", 38, 0),
+        Numeric128::FromInt64(std::numeric_limits<int64_t>::min(), 2),
+        parse_num("-92233720368547758.085", 38, 3),
+    };
+    const std::array<Op, 8> ops{Op::kEquals,         Op::kNotEquals,
+                                Op::kLessThan,       Op::kLessThanEquals,
+                                Op::kGreaterThan,    Op::kGreaterThanEquals,
+                                Op::kIsDistinctFrom, Op::kIsNotDistinctFrom};
+
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(65536));
+    LambStageArena arena(&grant);
+    const LambScalar::Input in{vals.data(), bm.data()};
+    for (const Op op : ops) {
+      for (const bool lit_lhs : {false, true}) {
+        const LambScalar pred{
+            {{kInput, 0, 0, {}, VT::kNumeric},
+             {kFrameSlot, 0, 0, {}, VT::kNumeric},
+             {kBinary, lit_lhs ? 1U : 0U, lit_lhs ? 0U : 1U, op, VT::kInt64}}};
+        auto k = JitInt64Kernels::CompileSelection(pred, d64_s2);
+        ASSERT_TRUE(k);
+        for (size_t li = 0; li < boundary_lits.size(); ++li) {
+          const auto lf = make_lit_frame(std::span(&boundary_lits[li], 1));
+          std::vector<uint32_t> got(kN), ref(kN);
+          const uint64_t gn =
+              k->RunSelection(&in, lf.data(), nullptr, kN, got.data(), &arena);
+          const uint64_t rn =
+              RunStageTierC0({}, &pred, {}, nullptr, 0, kN, &in, lf.data(),
+                             ref.data(), &arena, f_d64);
+          ASSERT_EQ(gn, rn) << "op=" << static_cast<int>(op)
+                            << " lit_lhs=" << lit_lhs << " li=" << li;
+          got.resize(gn);
+          ref.resize(rn);
+          EXPECT_EQ(got, ref) << "op=" << static_cast<int>(op)
+                              << " lit_lhs=" << lit_lhs << " li=" << li;
+        }
+      }
+    }
+
+    // Wide kImm (> INT64_MAX) exact comparison compiles to Tier A SIMD.
+    const Numeric128 huge = parse_num("1000000000000000000000000000000", 38, 0);
+    const LambScalar wide_imm(
+        {{kInput, 0, 0, {}, VT::kNumeric},
+         {kImm, 0, 0, {}, VT::kNumeric},
+         {kBinary, 0, 1, Op::kLessThan, VT::kInt64}},
+        {}, {}, {},
+        {huge.RawHi(), std::bit_cast<int64_t>(huge.RawLo()), huge.Scale()});
+    auto k_wide = JitInt64Kernels::CompileSelection(wide_imm, d64_s2);
+    ASSERT_TRUE(k_wide);
+    std::vector<uint32_t> got(kN), ref(kN);
+    const uint64_t gn =
+        k_wide->RunSelection(&in, nullptr, nullptr, kN, got.data(), &arena);
+    const uint64_t rn = RunStageTierC0({}, &wide_imm, {}, nullptr, 0, kN, &in,
+                                       nullptr, ref.data(), &arena, f_d64);
+    ASSERT_EQ(gn, rn);
+    got.resize(gn);
+    ref.resize(rn);
+    EXPECT_EQ(got, ref);
+  }
+
+  // (c) Complex packed Dec64 SIMD arithmetic, control flow, mixed int64, and
+  // fused filter+project across all S7 bands (0, sparse, mid, all) vs Tier C0
+  // and Tier D.
+  {
+    constexpr size_t kN = 260;  // 4*64 + 4 tail -> covers all S7 bands.
+    std::vector<int64_t> a(kN), b(kN), c(kN), iv(kN), cond(kN);
+    std::array<uint64_t, 5> bma{}, bmb{};
+    for (size_t i = 0; i < kN; ++i) {
+      const size_t blk = i / 64U;
+      // Block 0: 0 pass; Block 1: 4 pass (sparse); Block 2: 32 pass (mid);
+      // Block 3: 64 pass (all); Tail: mixed.
+      const bool want_pass = (blk == 1 && (i % 16U) == 0U) ||
+                             (blk == 2 && (i % 2U) == 0U) || (blk == 3) ||
+                             (blk == 4 && (i % 2U) == 0U);
+      a[i] = want_pass ? 2500 + static_cast<int64_t>(i % 17U) * 10 : -500;
+      b[i] = 10000 + static_cast<int64_t>(i % 7U) * 100;  // scale 4 (1.0000..)
+      c[i] = want_pass ? 200 : 10;                        // scale 2
+      iv[i] = static_cast<int64_t>(i % 5U) - 2;
+      cond[i] = (i & 1U) != 0U ? 1 : 0;
+      if (blk != 3 && (i % 19U) == 0U) bma[i >> 6] |= uint64_t{1} << (i & 63U);
+      if (blk != 3 && (i % 23U) == 0U) bmb[i >> 6] |= uint64_t{1} << (i & 63U);
+    }
+    // Filter: `((a - b) * c > 10.00) AND (ABS(-a) >= 1.00) AND
+    //          (COALESCE(a, b) + iv > 0) AND (CAST(a AS BOOL)) AND
+    //          (NULLIF(a, lit2) IS NOT NULL)`
+    // Plus IFERROR(a_s2, b_s4) > 0 and SELECT(cond, a_s2, b_s4) > 0.
+    LambScalar flt(
+        {{kInput, 0, 0, {}, VT::kNumeric},                         // 0: a (s2)
+         {kInput, 1, 0, {}, VT::kNumeric},                         // 1: b (s4)
+         {kInput, 2, 0, {}, VT::kNumeric},                         // 2: c (s2)
+         {kInput, 3, 0, {}, VT::kInt64},                           // 3: iv
+         {kInput, 4, 0, {}, VT::kInt64},                           // 4: cond
+         {kBinary, 0, 1, Op::kSubtract, VT::kNumeric},             // 5: a - b
+         {kBinary, 5, 2, Op::kMultiply, VT::kNumeric},             // 6: (a-b)*c
+         {kFrameSlot, 0, 0, {}, VT::kNumeric},                     // 7: 10.00
+         {kBinary, 6, 7, Op::kGreaterThan, VT::kInt64},            // 8: > 10.00
+         {kUnary, 0, 0, {}, VT::kNumeric, UO::kMinus},             // 9: -a
+         {kCallBuiltin, 9, 0, {}, VT::kNumeric, {}, SF::kAbs, 1},  // 10
+         {kFrameSlot, 1, 0, {}, VT::kNumeric},                     // 11: 1.00
+         {kBinary, 10, 11, Op::kGreaterThanEquals, VT::kInt64},    // 12
+         {kBinary, 8, 12, Op::kAnd, VT::kInt64},                   // 13
+         {kCoalesce, 0, 1, {}, VT::kNumeric},                      // 14: s4
+         {kPromoteNumeric, 3, 0, {}, VT::kNumeric},                // 15: s0
+         {kBinary, 14, 15, Op::kAdd, VT::kNumeric},                // 16: s4
+         {kFrameSlot, 2, 0, {}, VT::kNumeric},                     // 17: 0.00
+         {kBinary, 16, 17, Op::kGreaterThan, VT::kInt64},          // 18
+         {kBinary, 13, 18, Op::kAnd, VT::kInt64},                  // 19
+         {kCast, 0, 0, {}, VT::kInt64},                            // 20: BOOL
+         {kBinary, 19, 20, Op::kAnd, VT::kInt64},                  // 21
+         {kNullIf, 0, 11, Op::kEquals, VT::kNumeric},              // 22
+         {kUnary, 22, 0, {}, VT::kInt64, UO::kIsNotNull},          // 23
+         {kBinary, 21, 23, Op::kAnd, VT::kInt64},                  // 24
+         {kIfError, 0, 1, {}, VT::kNumeric},                       // 25: s4
+         {kBinary, 25, 17, Op::kGreaterThan, VT::kInt64},          // 26
+         {kBinary, 24, 26, Op::kAnd, VT::kInt64},                  // 27
+         {kSelect, 4, 0, {}, VT::kNumeric},                        // 28
+         {kBinary, 28, 17, Op::kGreaterThan, VT::kInt64},          // 29
+         {kBinary, 27, 29, Op::kAnd, VT::kInt64}},                 // 30
+        {}, {}, {0, 1});
+    flt.code[4].predicate_result = true;
+    flt.code[20].predicate_result = true;
+    // Projection: `(a * lit1 > b)` (BOOL output) + `NULLIF(lit1, a) > 0`
+    const LambScalar prj{{{kInput, 0, 0, {}, VT::kNumeric},
+                          {kInput, 1, 0, {}, VT::kNumeric},
+                          {kFrameSlot, 0, 0, {}, VT::kNumeric},
+                          {kBinary, 0, 2, Op::kMultiply, VT::kNumeric},
+                          {kBinary, 3, 1, Op::kGreaterThan, VT::kInt64},
+                          {kNullIf, 2, 0, Op::kEquals, VT::kNumeric},
+                          {kFrameSlot, 1, 0, {}, VT::kNumeric},
+                          {kBinary, 5, 6, Op::kGreaterThan, VT::kInt64},
+                          {kBinary, 4, 7, Op::kAnd, VT::kInt64}}};
+    const DI flt_d[] = {{DecimalLayout::kDec64, 2},
+                        {DecimalLayout::kDec64, 4},
+                        {DecimalLayout::kDec64, 2},
+                        {},
+                        {}};
+    const DI prj_d[] = {{DecimalLayout::kDec64, 2}, {DecimalLayout::kDec64, 4}};
+    const std::span<const DI> dec_ins[] = {flt_d, prj_d};
+    const LambScalar* projs[] = {&prj};
+
+    const auto flt_lits = make_lit_frame(std::array<Numeric128, 3>{
+        parse_num("10.00", 10, 2), parse_num("1.00", 10, 2),
+        parse_num("0.00", 10, 2)});
+    const auto prj_lits = make_lit_frame(std::array<Numeric128, 2>{
+        parse_num("2.50", 10, 2), parse_num("0.00", 10, 2)});
+    const std::array<LambScalar::Input, 5> fin{{{a.data(), bma.data()},
+                                                {b.data(), bmb.data()},
+                                                {c.data(), nullptr},
+                                                {iv.data(), nullptr},
+                                                {cond.data(), nullptr}}};
+    const std::array<LambScalar::Input, 2> pin{
+        {{a.data(), bma.data()}, {b.data(), bmb.data()}}};
+
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(65536));
+    LambStageArena arena(&grant);
+
+    std::vector<int64_t> ref_v(kN, 0);
+    std::array<uint64_t, 5> ref_n{};
+    std::vector<uint32_t> ref_r(kN, 0);
+    const LambScalar::Output ref_out{pin.data(), prj_lits.data(), ref_v.data(),
+                                     ref_n.data()};
+    const uint64_t rn = RunStageTierC0(
+        projs, &flt, std::span(&ref_out, 1), nullptr, 0, kN, fin.data(),
+        flt_lits.data(), ref_r.data(), &arena, dec_ins);
+    ASSERT_GT(rn, 64U);
+    ASSERT_LT(rn, kN);
+
+    for (const Tier tier : {Tier::kTierA, Tier::kTierD}) {
+      const ScopedTier scoped(tier);
+      auto k = JitInt64Kernels::CompileStage(projs, &flt, {}, dec_ins);
+      ASSERT_TRUE(k);
+      std::vector<int64_t> got_v(kN, 0);
+      std::array<uint64_t, 5> got_n{};
+      std::vector<uint32_t> got_r(kN, 0);
+      const LambScalar::Output got_out{pin.data(), prj_lits.data(),
+                                       got_v.data(), got_n.data()};
+      const uint64_t gn =
+          k->RunStage(std::span(&got_out, 1), nullptr, kN, fin.data(),
+                      flt_lits.data(), got_r.data(), &arena);
+      ASSERT_EQ(gn, rn) << "tier=" << static_cast<int>(tier);
+      for (size_t i = 0; i < rn; ++i) {
+        EXPECT_EQ(got_r[i], ref_r[i]) << i;
+        const uint64_t gn_bit = (got_n[i >> 6] >> (i & 63U)) & 1ULL;
+        const uint64_t rn_bit = (ref_n[i >> 6] >> (i & 63U)) & 1ULL;
+        EXPECT_EQ(gn_bit, rn_bit) << i;
+        if (!rn_bit) EXPECT_EQ(got_v[i], ref_v[i]) << i;
+      }
+    }
+  }
+
+  // (d) Transparent UINT64_MAX - 1 SIMD deopt -> Tier C0 parity on i64
+  // overflows that remain valid Numeric128 values, plus corrupt kFrameSlot
+  // scale = 39 on active rows.
+  {
+    constexpr size_t kN = 128;
+    const DI d64_s2[] = {{DecimalLayout::kDec64, 2}};
+    const std::span<const DI> f_d64[] = {d64_s2};
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(65536));
+    LambStageArena arena(&grant);
+
+    // Multiply overflow (5e17 * 5e17 = 2.5e35, valid Numeric128!), add
+    // overflow (5e18 + 5e18 = 1e19), and INT64_MIN negation/ABS.
+    const LambScalar mul_ovf{{{kInput, 0, 0, {}, VT::kNumeric},
+                              {kBinary, 0, 0, Op::kMultiply, VT::kNumeric},
+                              {kFrameSlot, 0, 0, {}, VT::kNumeric},
+                              {kBinary, 1, 2, Op::kGreaterThan, VT::kInt64}}};
+    const LambScalar add_ovf{{{kInput, 0, 0, {}, VT::kNumeric},
+                              {kBinary, 0, 0, Op::kAdd, VT::kNumeric},
+                              {kFrameSlot, 0, 0, {}, VT::kNumeric},
+                              {kBinary, 1, 2, Op::kGreaterThan, VT::kInt64}}};
+    const LambScalar neg_ovf{
+        {{kInput, 0, 0, {}, VT::kNumeric},
+         {kUnary, 0, 0, {}, VT::kNumeric, UO::kMinus},
+         {kCallBuiltin, 0, 0, {}, VT::kNumeric, {}, SF::kAbs, 1},
+         {kBinary, 1, 2, Op::kEquals, VT::kInt64}}};
+    const auto zero_lit =
+        make_lit_frame(std::array<Numeric128, 1>{parse_num("0.00", 10, 2)});
+
+    std::vector<int64_t> big(kN, 500000000000000000LL);
+    big[70] = -500000000000000000LL;
+    std::vector<int64_t> add_in(kN, 5000000000000000000LL);
+    add_in[3] = -5000000000000000000LL;
+    std::vector<int64_t> min_in(kN, -42);
+    min_in[100] = std::numeric_limits<int64_t>::min();
+    min_in[101] = 42;
+
+    auto check_deopt = [&](const LambScalar& pred,
+                           const std::vector<int64_t>& col, const char* label) {
+      auto k = JitInt64Kernels::CompileSelection(pred, d64_s2);
+      ASSERT_TRUE(k) << label;
+      const LambScalar::Input in{col.data(), nullptr};
+      std::vector<uint32_t> got(kN), ref(kN);
+      const uint64_t gn = k->RunSelection(&in, zero_lit.data(), nullptr, kN,
+                                          got.data(), &arena);
+      const uint64_t rn =
+          RunStageTierC0({}, &pred, {}, nullptr, 0, kN, &in, zero_lit.data(),
+                         ref.data(), &arena, f_d64);
+      ASSERT_EQ(gn, rn) << label;
+      got.resize(gn);
+      ref.resize(rn);
+      EXPECT_EQ(got, ref) << label;
+      ASSERT_SUCCESS(arena.GetStatus()) << label;
+    };
+    check_deopt(mul_ovf, big, "mul_ovf");
+    check_deopt(add_ovf, add_in, "add_ovf");
+    check_deopt(neg_ovf, min_in, "neg_ovf");
+
+    // Corrupt kFrameSlot scale = 39 deopts to Tier C0 and reports kCorrupt.
+    auto k_mul = JitInt64Kernels::CompileSelection(mul_ovf, d64_s2);
+    ASSERT_TRUE(k_mul);
+    const std::array<int64_t, 4> bad_frame{1, 0, 1, 39};
+    const LambScalar::Input in{big.data(), nullptr};
+    std::vector<uint32_t> kept(kN);
+    EXPECT_EQ(k_mul->RunSelection(&in, bad_frame.data(), nullptr, kN,
+                                  kept.data(), &arena),
+              UINT64_MAX);
+    EXPECT_EQ(arena.GetStatus().GetCode(), StatusCode::kCorrupt);
+    arena.Reset();
+
+    // Scale gap > 18 (`(d7 * d7) * d7` -> s21 compared vs `INT64` s0) falls
+    // back cleanly to scalar E10 128-bit registers without emitting a doomed
+    // SIMD kernel.
+    const DI d64_s7[] = {{DecimalLayout::kDec64, 7}, {}};
+    const std::span<const DI> f_s7[] = {d64_s7};
+    const LambScalar gap21{{{kInput, 0, 0, {}, VT::kNumeric},
+                            {kInput, 1, 0, {}, VT::kInt64},
+                            {kBinary, 0, 0, Op::kMultiply, VT::kNumeric},
+                            {kBinary, 2, 0, Op::kMultiply, VT::kNumeric},
+                            {kBinary, 3, 1, Op::kGreaterThan, VT::kInt64}}};
+    auto k_gap = JitInt64Kernels::CompileSelection(gap21, d64_s7);
+    ASSERT_TRUE(k_gap);
+    std::vector<int64_t> s7_vals(kN, 20000000LL);  // 2.0 at scale 7 -> 2^3 = 8
+    std::vector<int64_t> rhs_i(kN, 7);
+    rhs_i[17] = 9;
+    const std::array<LambScalar::Input, 2> gap_in{
+        {{s7_vals.data(), nullptr}, {rhs_i.data(), nullptr}}};
+    std::vector<uint32_t> gg(kN), rg(kN);
+    const uint64_t ggn = k_gap->RunSelection(gap_in.data(), nullptr, nullptr,
+                                             kN, gg.data(), &arena);
+    const uint64_t rgn =
+        RunStageTierC0({}, &gap21, {}, nullptr, 0, kN, gap_in.data(), nullptr,
+                       rg.data(), &arena, f_s7);
+    ASSERT_EQ(ggn, rgn);
+    gg.resize(ggn);
+    rg.resize(rgn);
+    EXPECT_EQ(gg, rg);
+  }
+
+  // (e) Scalar E10 escaping kNumeric outputs (kDec64 and kDec128, count=128),
+  // CAST/SAFE_CAST INT64->NUMERIC(p,s) and same-scale NUMERIC->NUMERIC(p,s),
+  // boxed Value[] leaf read (0 arena bytes), and mixed arena+register CASE
+  // (0 inttoptr) across Tier A/B, Tier D, and Tier C0.
+  {
+    constexpr size_t kN = 128;
+    const DI pair64[] = {{DecimalLayout::kDec64, 2},
+                         {DecimalLayout::kDec64, 2}};
+    const std::span<const DI> f_p64[] = {pair64};
+    const LambScalar dec64_mul{{{kInput, 0, 0, {}, VT::kNumeric},
+                                {kInput, 1, 0, {}, VT::kNumeric},
+                                {kBinary, 0, 1, Op::kMultiply, VT::kNumeric}}};
+    const LambScalar* mul_projs[] = {&dec64_mul};
+
+    IrDumpCapture dump;
+    auto k_mul64 = JitInt64Kernels::CompileStage(mul_projs, nullptr, {}, f_p64);
+    ASSERT_TRUE(WarmStage(k_mul64));
+    const auto pre = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pre.size(), 1U);
+    ExpectCommonIrInvariants(pre[0], "e10.esc_mul64.pre");
+    EXPECT_EQ(pre[0].find("alloca "), std::string::npos);
+    EXPECT_EQ(pre[0].find("TinylambNumericOpPtr"), std::string::npos);
+    EXPECT_NE(pre[0].find("@TinylambStoreNumericParts("), std::string::npos);
+
+    std::vector<int64_t> a(kN), b(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      a[i] = static_cast<int64_t>(i) * 123 - 5000;
+      b[i] = static_cast<int64_t>(i) * 7 - 200;
+    }
+    const std::array<LambScalar::Input, 2> pin{
+        {{a.data(), nullptr}, {b.data(), nullptr}}};
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(1 << 20));
+    LambStageArena got_arena(&grant);
+    LambStageArena ref_arena(&grant);
+    std::vector<int64_t> gv(kN), rv(kN);
+    std::array<uint64_t, 2> gn{}, rn{};
+    const LambScalar::Output go{pin.data(), nullptr, gv.data(), gn.data()};
+    const LambScalar::Output ro{pin.data(), nullptr, rv.data(), rn.data()};
+    ASSERT_EQ(k_mul64->RunStage(std::span(&go, 1), nullptr, kN, nullptr,
+                                nullptr, nullptr, &got_arena),
+              kN);
+    ASSERT_EQ(RunStageTierC0(mul_projs, nullptr, std::span(&ro, 1), nullptr, 0,
+                             kN, nullptr, nullptr, nullptr, &ref_arena, f_p64),
+              kN);
+    for (size_t i = 0; i < kN; ++i) {
+      const auto* gp = std::bit_cast<const Numeric128*>(gv[i]);
+      const auto* rp = std::bit_cast<const Numeric128*>(rv[i]);
+      ASSERT_NE(gp, nullptr);
+      ASSERT_NE(rp, nullptr);
+      EXPECT_EQ(*gp, *rp) << i;
+    }
+
+    // CAST / SAFE_CAST INT64 -> NUMERIC(5, 2) with overflow + INT64_MIN.
+    const uint32_t ps_5_2 = NumericCastSpec{5, 2}.Encode();
+    const LambScalar safe_cast_num{{{kInput, 0, 0, {}, VT::kInt64},
+                                    {kSafeCast, 0, ps_5_2, {}, VT::kNumeric}}};
+    const LambScalar* sc_projs[] = {&safe_cast_num};
+    auto k_sc = JitInt64Kernels::CompileStage(sc_projs);
+    ASSERT_TRUE(k_sc);
+    const std::array<int64_t, 6> ivals{
+        0, 999, -999, 1000, -1000, std::numeric_limits<int64_t>::min()};
+    const LambScalar::Input iin{ivals.data(), nullptr};
+    std::array<int64_t, 6> gcv{}, rcv{};
+    uint64_t gcn = 0, rcn = 0;
+    const LambScalar::Output gco{&iin, nullptr, gcv.data(), &gcn};
+    const LambScalar::Output rco{&iin, nullptr, rcv.data(), &rcn};
+    ASSERT_EQ(k_sc->RunStage(std::span(&gco, 1), nullptr, ivals.size(), nullptr,
+                             nullptr, nullptr, &got_arena),
+              ivals.size());
+    ASSERT_EQ(
+        RunStageTierC0(sc_projs, nullptr, std::span(&rco, 1), nullptr, 0,
+                       ivals.size(), nullptr, nullptr, nullptr, &ref_arena),
+        ivals.size());
+    EXPECT_EQ(gcn, rcn);
+    EXPECT_EQ(gcn, (1ULL << 3) | (1ULL << 4) | (1ULL << 5));
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(*std::bit_cast<const Numeric128*>(gcv[i]),
+                *std::bit_cast<const Numeric128*>(rcv[i]))
+          << i;
+    }
+
+    // Boxed Value[] kNumeric input comparison uses 0 arena bytes via
+    // TinylambReadNumericLeaf.
+    const LambScalar boxed_cmp{{{kInput, 0, 0, {}, VT::kNumeric},
+                                {kInput, 1, 0, {}, VT::kNumeric},
+                                {kBinary, 0, 1, Op::kLessThan, VT::kInt64}}};
+    auto k_box = JitInt64Kernels::CompileSelection(boxed_cmp);
+    ASSERT_TRUE(k_box);
+    const std::array<Value, 4> bv0{Value::Numeric(parse_num("1.25", 10, 2)),
+                                   Value::Numeric(parse_num("9.99", 10, 2)),
+                                   Value::Numeric(parse_num("-5.50", 10, 2)),
+                                   Value::Numeric(parse_num("0.00", 10, 2))};
+    const std::array<Value, 4> bv1{Value::Numeric(parse_num("2.00", 10, 2)),
+                                   Value::Numeric(parse_num("1.00", 10, 2)),
+                                   Value::Numeric(parse_num("-5.49", 10, 2)),
+                                   Value::Numeric(parse_num("0.00", 10, 2))};
+    const std::array<LambScalar::Input, 2> bin{
+        {{bv0.data(), nullptr}, {bv1.data(), nullptr}}};
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny, coord.AcquireGrant(1));
+    LambStageArena tiny_arena(&tiny);
+    std::array<uint32_t, 4> bk{};
+    ASSERT_EQ(k_box->RunSelection(bin.data(), nullptr, nullptr, 4, bk.data(),
+                                  &tiny_arena),
+              2U);
+    EXPECT_EQ(bk[0], 0U);
+    EXPECT_EQ(bk[1], 2U);
+    EXPECT_EQ(tiny.UsedBytes(), 0U);
+
+    // Mixed arena-backed (a / b) + register-backed (dec64) CASE emits zero
+    // inttoptr and matches Tier C0.
+    LambScalar mixed_case(
+        {{kInput, 0, 0, {}, VT::kInt64},              // 0: cond
+         {kInput, 1, 0, {}, VT::kNumeric},            // 1: a (s2)
+         {kInput, 2, 0, {}, VT::kNumeric},            // 2: b (s2)
+         {kBinary, 1, 2, Op::kDivide, VT::kNumeric},  // 3: a / b (arena)
+         {kSelect, 0, 0, {}, VT::kNumeric}},          // 4: cond ? a/b : a
+        {}, {}, {3, 1});
+    mixed_case.code[0].predicate_result = true;
+    const DI mc_d[] = {
+        {}, {DecimalLayout::kDec64, 2}, {DecimalLayout::kDec64, 2}};
+    const std::span<const DI> f_mc[] = {mc_d};
+    const LambScalar* mc_projs[] = {&mixed_case};
+    IrDumpCapture mc_dump;
+    auto k_mc = JitInt64Kernels::CompileStage(mc_projs, nullptr, {}, f_mc);
+    ASSERT_TRUE(WarmStage(k_mc));
+    const auto mc_pre =
+        mc_dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(mc_pre.size(), 1U);
+    ExpectCommonIrInvariants(mc_pre[0], "e10.mixed_case.pre");
+    EXPECT_EQ(mc_pre[0].find("inttoptr"), std::string::npos);
+
+    const std::array<int64_t, 4> mc_cond{1, 0, 1, 0};
+    const std::array<int64_t, 4> mc_a{1000, 250, -600, 75};
+    const std::array<int64_t, 4> mc_b{400, 100, 200, 100};
+    const std::array<LambScalar::Input, 3> mcin{{{mc_cond.data(), nullptr},
+                                                 {mc_a.data(), nullptr},
+                                                 {mc_b.data(), nullptr}}};
+    std::array<int64_t, 4> gmv{}, rmv{};
+    uint64_t gmn = 0, rmn = 0;
+    const LambScalar::Output gmo{mcin.data(), nullptr, gmv.data(), &gmn};
+    const LambScalar::Output rmo{mcin.data(), nullptr, rmv.data(), &rmn};
+    ASSERT_EQ(k_mc->RunStage(std::span(&gmo, 1), nullptr, 4, nullptr, nullptr,
+                             nullptr, &got_arena),
+              4U);
+    ASSERT_EQ(RunStageTierC0(mc_projs, nullptr, std::span(&rmo, 1), nullptr, 0,
+                             4, nullptr, nullptr, nullptr, &ref_arena, f_mc),
+              4U);
+    EXPECT_EQ(gmn, rmn);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(*std::bit_cast<const Numeric128*>(gmv[i]),
+                *std::bit_cast<const Numeric128*>(rmv[i]))
+          << i;
+    }
   }
 }
 
