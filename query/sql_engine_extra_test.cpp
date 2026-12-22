@@ -6574,4 +6574,55 @@ TEST_F(SqlEngineExtraTest,
       << after_insert_plan;
 }
 
+TEST(SqlEngineSearchReuseTest,
+     BoundedExplorationTruncationAllowsPatternMatchCapOnlyWithValidBudget) {
+  auto make_info = [](std::string reason, std::optional<size_t> budget,
+                      std::optional<size_t> consumed,
+                      std::optional<double> cost = 42.0) {
+    PlanExplainInfo info;
+    info.truncation_reason = std::move(reason);
+    info.step_budget = budget;
+    info.consumed_steps = consumed;
+    info.cumulative_cost = cost;
+    return info;
+  };
+
+  EXPECT_TRUE(IsBoundedExplorationTruncation(
+      make_info("step_budget_exhausted", 50000, 50000)));
+  EXPECT_TRUE(IsBoundedExplorationTruncation(
+      make_info("pattern_match_truncated", 50000, 1234)));
+  EXPECT_TRUE(IsBoundedExplorationTruncation(
+      make_info("pattern_match_truncated", std::nullopt, std::nullopt)));
+  EXPECT_TRUE(IsBoundedExplorationTruncation(make_info(
+      "step_budget_exhausted,pattern_match_truncated", 50000, 50000)));
+  EXPECT_TRUE(IsBoundedExplorationTruncation(make_info(
+      "pattern_match_truncated,step_budget_exhausted", 50000, 50000)));
+
+  EXPECT_FALSE(IsBoundedExplorationTruncation(make_info("", 50000, 50000)));
+  EXPECT_FALSE(IsBoundedExplorationTruncation(
+      make_info("step_budget_exhausted", 50000, 49999)));
+  EXPECT_FALSE(
+      IsBoundedExplorationTruncation(make_info("step_budget_exhausted", 0, 0)));
+  EXPECT_FALSE(IsBoundedExplorationTruncation(
+      make_info("step_budget_exhausted", std::nullopt, 50000)));
+  EXPECT_FALSE(IsBoundedExplorationTruncation(
+      make_info("step_budget_exhausted,pattern_match_truncated", 50000, 100)));
+  EXPECT_FALSE(IsBoundedExplorationTruncation(
+      make_info("pattern_match_truncated", 50000, 100, std::nullopt)));
+  EXPECT_FALSE(IsBoundedExplorationTruncation(
+      make_info("step_budget_exhausted,", 50000, 50000)));
+  EXPECT_FALSE(IsBoundedExplorationTruncation(
+      make_info(",pattern_match_truncated", 50000, 100)));
+  EXPECT_FALSE(IsBoundedExplorationTruncation(make_info(
+      "step_budget_exhausted,,pattern_match_truncated", 50000, 50000)));
+  for (const char* bad :
+       {"explore_limit_reached", "optimize_limit_reached", "memo_degraded",
+        "memo_limit_reached", "join_enum_degraded",
+        "step_budget_exhausted,join_enum_degraded",
+        "pattern_match_truncated,memo_limit_reached", "unknown_cutoff"}) {
+    SCOPED_TRACE(bad);
+    EXPECT_FALSE(IsBoundedExplorationTruncation(make_info(bad, 50000, 50000)));
+  }
+}
+
 }  // namespace tinylamb

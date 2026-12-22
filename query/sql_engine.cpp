@@ -5402,24 +5402,53 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
                          nullptr, root_rows_exact);
 }
 
+bool IsBoundedExplorationTruncation(const PlanExplainInfo& search) noexcept {
+  if (search.truncation_reason.empty() || !search.cumulative_cost.has_value()) {
+    return false;
+  }
+  string_view rem = search.truncation_reason;
+  bool saw_any = false;
+  while (!rem.empty()) {
+    const size_t comma = rem.find(',');
+    const string_view tag =
+        comma == string_view::npos ? rem : rem.substr(0, comma);
+    if (tag == "step_budget_exhausted") {
+      if (search.step_budget.value_or(0) == 0 ||
+          search.consumed_steps != search.step_budget) {
+        return false;
+      }
+    } else if (tag != "pattern_match_truncated") {
+      return false;
+    }
+    saw_any = true;
+    if (comma == string_view::npos) {
+      break;
+    }
+    rem.remove_prefix(comma + 1);
+    if (rem.empty()) {
+      return false;
+    }
+  }
+  return saw_any;
+}
+
 namespace {
 
 enum class SearchReuse { kComplete, kExact, kNever };
 
 SearchReuse SearchReuseFor(const Plan& plan, string_view source_sql) {
   if (!plan) return SearchReuse::kNever;
-  // The rule-step cap limits exploration, not the legality of the selected
-  // physical implementation. Preserve its status through wrappers that
-  // copy ExplainInfo. Unknown or physical search cutoffs remain ineligible.
+  // Deterministic logical-exploration caps (rule-step budget and the per-rule
+  // nested pattern-match binding cap) limit exploration, not the legality of
+  // the selected physical implementation. Preserve their status through
+  // wrappers that copy ExplainInfo. Unknown or physical search cutoffs remain
+  // ineligible.
   const auto& search = plan->ExplainInfo();
   const bool incomplete =
       plan->SearchIncomplete() || !search.truncation_reason.empty();
-  const bool bounded = incomplete && !source_sql.empty() &&
-                       search.truncation_reason == "step_budget_exhausted" &&
-                       search.step_budget.value_or(0) != 0 &&
-                       search.consumed_steps == search.step_budget &&
-                       search.cumulative_cost.has_value();
   if (!incomplete) return SearchReuse::kComplete;
+  const bool bounded =
+      !source_sql.empty() && IsBoundedExplorationTruncation(search);
   return bounded && !plan->DependsOnSnapshotProof() ? SearchReuse::kExact
                                                     : SearchReuse::kNever;
 }

@@ -93,6 +93,13 @@ Executor WithPlanExplain(Executor executor, Plan plan,
 // CeFeedbackObserverExecutor, or nullptr otherwise.
 const ExecutorBase* UnwrapCeFeedbackObserver(const ExecutorBase* exec) noexcept;
 
+// True iff `search.truncation_reason` contains only deterministic
+// logical-exploration caps (step_budget_exhausted with matching consumed_steps,
+// and/or pattern_match_truncated) and carries a cumulative cost, making the
+// chosen plan eligible for session-only exact-SQL replay.
+[[nodiscard]] bool IsBoundedExplorationTruncation(
+    const PlanExplainInfo& search) noexcept;
+
 struct AnalyzeRequest {
   std::vector<std::string> tables;
 };
