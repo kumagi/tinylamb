@@ -162,6 +162,15 @@ class HeaderSpec:
   # Skip checking individual symbols in this header (e.g. standard container
   # glue or intentionally internal-to-header helpers).
   skip_symbols: frozenset[str] = frozenset()
+  # Additional internal-only namespace segment names to skip beyond
+  # `detail`/`std`/`internal` (e.g. `op_traits_detail`; kept explicit so
+  # public `relational_detail` is never hidden).
+  skip_namespaces: frozenset[str] = frozenset()
+  # Earliest `--phase N` at which this header is enforced (0 = always active,
+  # including when `--phase` is omitted). Used for newly introduced Phase-N
+  # headers whose in-flight consumers are still landing, avoiding temporary
+  # allowlist bloat; flip back to 0 in the pre-gate wiring sync once landed.
+  min_phase: int = 0
 
 
 GOVERNED_HEADERS: tuple[HeaderSpec, ...] = (
@@ -415,6 +424,46 @@ GOVERNED_HEADERS: tuple[HeaderSpec, ...] = (
         check_free_funcs=False,
         field_structs=frozenset(),
         only_symbols=frozenset({"ExactF64Sum::AddScaled"}),
+    ),
+    # --- Phase 1 new headers (enforced at --phase >= 1; flip min_phase to 0
+    # in p1/gates-wiring-sync once all 1-C/1-J consumers land) ---
+    HeaderSpec(
+        path="expression/op_traits.hpp",
+        owner_files=("expression/op_traits.hpp",),
+        field_structs=frozenset({"OpTraits", "AggregateTraits"}),
+        external_read_structs=frozenset({"OpTraits", "AggregateTraits"}),
+        skip_namespaces=frozenset({"op_traits_detail"}),
+        min_phase=1,
+    ),
+    HeaderSpec(
+        path="expression/phys_type.hpp",
+        owner_files=("expression/phys_type.hpp",),
+        only_types=frozenset({
+            "PhysType",
+            "Decimal128Bits",
+            "StringSlice",
+            "StringArena",
+        }),
+        field_structs=frozenset({"PhysType", "Decimal128Bits"}),
+        min_phase=1,
+    ),
+    HeaderSpec(
+        path="expression/tile_view.hpp",
+        owner_files=("expression/tile_view.hpp", "expression/tile_view.cpp"),
+        field_structs=None,
+        min_phase=1,
+    ),
+    HeaderSpec(
+        path="expression/ir_editor.hpp",
+        owner_files=("expression/ir_editor.hpp", "expression/ir_editor.cpp"),
+        field_structs=None,
+        min_phase=1,
+    ),
+    HeaderSpec(
+        path="executor/detail/lowering_admission.hpp",
+        owner_files=("executor/detail/lowering_admission.hpp",),
+        field_structs=None,
+        min_phase=1,
     ),
 )
 
@@ -749,6 +798,7 @@ _ACCESS_RE = re.compile(r"(public|private|protected)\s*:\s*")
 _NS_RE = re.compile(r"^\s*(?:inline\s+)?namespace\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\{")
 _ANON_NS_RE = re.compile(r"^\s*namespace\s*\{")
 _ENUM_RE = re.compile(r"^\s*enum\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)?\s*(?::\s*[^{;]+)?\{")
+_UNION_RE = re.compile(r"^\s*union(?:\s+[A-Za-z_]\w*)?\s*\{")
 _TYPE_DEF_RE = re.compile(
     r"^\s*(?:template\s*<[^>]*>\s*)*"
     r"(struct|class)\s+(?:alignas\s*\([^)]*\)\s+)?"
@@ -982,8 +1032,11 @@ def parse_header_symbols(
           nm = _NS_RE.match(head_no_tpl + "{")
           if nm:
             parts = nm.group(1).split("::")
-            # Skip `detail`, `std`, and `dsl` (or anonymous) namespaces.
-            if any(p in ("detail", "std", "internal") for p in parts):
+            # Skip `detail`, `std`, `internal`, and explicit `skip_namespaces`.
+            if any(
+                p in ("detail", "std", "internal") or p in spec.skip_namespaces
+                for p in parts
+            ):
               i = b_close + 1
               continue
             # Also skip `dsl` in cascades.hpp when only_types is set (DSL
@@ -1001,6 +1054,31 @@ def parse_header_symbols(
         # Enum definition: skip body.
         if _ENUM_RE.match(head_no_tpl + "{"):
           i = b_close + 1
+          continue
+
+        # Union definition (e.g. `union Meta { ... } meta{};`): skip body and
+        # register only an optional trailing member declarator, not the tag.
+        if _UNION_RE.match(head_no_tpl + "{"):
+          k = b_close + 1
+          while k < end and text[k] != ";":
+            k += 1
+          tail = text[b_close + 1:k].strip()
+          if tail and cur_access == "public" and type_stack:
+            qual_t = "::".join(type_stack)
+            if fields_selected(qual_t):
+              fm = _FIELD_TAIL_RE.match(tail)
+              if fm and fm.group(1) not in _CPP_KEYWORDS:
+                fname = fm.group(1)
+                add_sym(DeclaredSymbol(
+                    header=header_rel,
+                    kind="field",
+                    qual_name=f"{qual_t}::{fname}",
+                    short_name=fname,
+                    owner_type=qual_t,
+                    line=line_of(b_close + 1),
+                ))
+                decl_spans.append((b_close + 1, k))
+          i = k + 1
           continue
 
         # Struct/class definition (not a variable with brace-init like `struct Foo x{}`).
@@ -1682,18 +1760,31 @@ def check_repo(
     errors.extend(check_monotonic_against_baseline(allowlist, baseline_path))
 
   spec_list = tuple(specs)
+  active_specs = tuple(
+      s for s in spec_list
+      if s.min_phase <= 0 or (phase is not None and phase >= s.min_phase)
+  )
+  deferred_paths = {s.path for s in spec_list} - {s.path for s in active_specs}
   eff_forbid_dc = forbid_pipeline_datachunk or (phase is not None and phase >= 1)
   findings, dc_violations, stats = scan_repo(
       root,
-      specs=spec_list,
+      specs=active_specs,
       forbid_pipeline_datachunk=eff_forbid_dc,
       datachunk_adapters=datachunk_adapters,
   )
-  if spec_list and stats.get("headers_scanned", 0) == 0:
+  stats["headers_deferred"] = len(spec_list) - len(active_specs)
+  if active_specs and stats.get("headers_scanned", 0) == 0:
     errors.append(
-        f"0 of {len(spec_list)} governed header(s) found under root {root} "
+        f"0 of {len(active_specs)} governed header(s) found under root {root} "
         "(check --root)"
     )
+  else:
+    for s in active_specs:
+      if s.min_phase > 0 and not (root / s.path).is_file():
+        errors.append(
+            f"{s.path}: governed header (min_phase=G{s.min_phase}) missing "
+            f"under root {root} at gate G{phase}"
+        )
   errors.extend(dc_violations)
 
   found_keys = {f.key for f in findings}
@@ -1710,6 +1801,8 @@ def check_repo(
       )
 
   for key, entry in sorted(allowlist.items()):
+    if key[0] in deferred_paths:
+      continue
     if key not in found_keys:
       hdr, sym, cat = key
       stale.append(
@@ -1805,7 +1898,11 @@ def main(argv: list[str] | None = None) -> int:
   )
 
   if args.print_allowlist:
-    findings, _, stats = scan_repo(args.root)
+    active_specs = tuple(
+        s for s in GOVERNED_HEADERS
+        if s.min_phase <= 0 or (args.phase is not None and args.phase >= s.min_phase)
+    )
+    findings, _, stats = scan_repo(args.root, specs=active_specs)
     for f in findings:
       prev = DEFAULT_ALLOWLIST.get(f.key)
       if prev is not None:

@@ -473,6 +473,73 @@ class CheckWiringTest(unittest.TestCase):
       self.assertEqual(bad_stats.get("headers_scanned", 0), 0)
       self.assertTrue(any("0 of 1 governed header" in e for e in bad_errs))
 
+  def test_skip_namespaces_nested_union_and_min_phase(self):
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      _write(
+          root,
+          "mod/p0.hpp",
+          "namespace tinylamb { int Live(); }\n",
+      )
+      _write(
+          root,
+          "mod/p1.hpp",
+          """
+          namespace tinylamb {
+          namespace my_detail { constexpr int Helper() { return 1; } }
+          namespace relational_detail { int DeadPublic(); }
+          struct Col {
+            union Meta {
+              int a;
+              double b;
+            } meta{};
+            union UnusedTag {
+              int x;
+            } dead_u{};
+          };
+          }
+          """,
+      )
+      _write(
+          root,
+          "mod/use.cpp",
+          '#include "mod/p0.hpp"\n'
+          '#include "mod/p1.hpp"\n'
+          "int Use(tinylamb::Col& c) { c.meta.a = 1; return tinylamb::Live() + c.meta.a; }\n",
+      )
+      specs = (
+          cw.HeaderSpec(path="mod/p0.hpp", owner_files=("mod/p0.hpp",)),
+          cw.HeaderSpec(
+              path="mod/p1.hpp",
+              owner_files=("mod/p1.hpp",),
+              field_structs=None,
+              skip_namespaces=frozenset({"my_detail"}),
+              min_phase=1,
+          ),
+          cw.HeaderSpec(
+              path="mod/missing_p1.hpp",
+              owner_files=("mod/missing_p1.hpp",),
+              min_phase=1,
+          ),
+      )
+
+      errs_none, _, _, stats_none = cw.check_repo(root, {}, specs=specs)
+      errs_p0, _, _, stats_p0 = cw.check_repo(root, {}, specs=specs, phase=0)
+      errs_p1, _, findings_p1, stats_p1 = cw.check_repo(
+          root, {}, specs=specs, phase=1
+      )
+
+      self.assertEqual(errs_none, [])
+      self.assertEqual(stats_none["headers_deferred"], 2)
+      self.assertEqual(errs_p0, [])
+      self.assertEqual(stats_p0["headers_scanned"], 1)
+      self.assertEqual(stats_p1["headers_scanned"], 2)
+      self.assertEqual(
+          {(f.symbol, f.category) for f in findings_p1},
+          {("DeadPublic", "zero_caller"), ("Col::dead_u", "unused_field")},
+      )
+      self.assertTrue(any("mod/missing_p1.hpp" in e and "missing" in e for e in errs_p1))
+
 
 if __name__ == "__main__":
   unittest.main()
