@@ -424,6 +424,10 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
             }
           }
         }
+      } else if (ctx.implementation_rules == nullptr) {
+        // Custom implementation callbacks without catalog table metadata may
+        // emit ordered plans directly.
+        return cols.size();
       }
     }
     if (best < cols.size()) {
