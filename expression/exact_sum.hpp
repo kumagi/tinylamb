@@ -92,6 +92,7 @@ class ExactF64Sum {
     merged.Add(extra);
     return merged.Round();
   }
+  [[nodiscard]] bool Seen() const noexcept { return (flags_ & kSeen) != 0; }
   [[nodiscard]] bool InfiniteInput() const {
     return flags_ & (kPosInf | kNegInf);
   }

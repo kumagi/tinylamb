@@ -230,10 +230,12 @@ struct StageProgram {
   [[nodiscard]] bool Valid() const noexcept;
 
   // Full validation against the backing filter and projection LambScalar
-  // frames, including soundness of any kPostLoop kErrorBarrier.
-  [[nodiscard]] bool ValidFor(
-      const LambScalar* filter,
-      std::span<const LambScalar* const> projections) const noexcept;
+  // frames, including soundness of any kPostLoop kErrorBarrier. When
+  // `agg_count > 0`, also permits exactly `agg_count` `kAggUpdate` ops with
+  // sequential `scalar_id` values `0..agg_count - 1`.
+  [[nodiscard]] bool ValidFor(const LambScalar* filter,
+                              std::span<const LambScalar* const> projections,
+                              size_t agg_count = 0) const noexcept;
 
   // Single source of truth for EmitStage error sinking: true iff at least one
   // kErrorBarrier is present and every kErrorBarrier uses kPostLoop.

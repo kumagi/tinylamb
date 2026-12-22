@@ -604,5 +604,18 @@ TEST(ExactF64SumWindowTest, RandomPermutationsAndMultiShardMergeBitExact) {
   }
 }
 
+TEST(ExactF64SumTest, SeenTracksEmptyNegativeZeroAndMerge) {
+  ExactF64Sum empty;
+  EXPECT_FALSE(empty.Seen());
+
+  ExactF64Sum neg_zero;
+  neg_zero.Add(-0.0);
+  EXPECT_TRUE(neg_zero.Seen());
+
+  empty.Merge(neg_zero);
+  EXPECT_TRUE(empty.Seen());
+  EXPECT_EQ(Bits(empty.Round()), Bits(-0.0));
+}
+
 }  // namespace
 }  // namespace tinylamb

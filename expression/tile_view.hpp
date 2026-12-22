@@ -576,6 +576,10 @@ struct TileFromChunkOptions {
     const TileView& tile, DataChunk* out, const Schema* schema = nullptr,
     bool populate_zone_maps = false);
 
+// Returns a monotonically increasing non-zero process-wide dictionary ID for
+// transiently materialized `TileEncoding::kDict` columns.
+[[nodiscard]] uint64_t NextTileDictId() noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_TILE_VIEW_HPP

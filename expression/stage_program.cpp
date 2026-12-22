@@ -359,9 +359,9 @@ bool StageProgram::Valid() const noexcept {
   return true;
 }
 
-bool StageProgram::ValidFor(
-    const LambScalar* filter,
-    std::span<const LambScalar* const> projections) const noexcept {
+bool StageProgram::ValidFor(const LambScalar* filter,
+                            std::span<const LambScalar* const> projections,
+                            size_t agg_count) const noexcept {
   if (!Valid()) return false;
   if (filter != nullptr &&
       (!filter->Valid() || !filter->IsPredicate() || !filter->outputs.empty()))
@@ -376,6 +376,7 @@ bool StageProgram::ValidFor(
   bool saw_filter = false;
   bool any_post_loop = false;
   size_t proj_idx = 0;
+  size_t agg_ops = 0;
   for (const Op& op : ops) {
     if (op.regime != ErrorRegime::kStrict) return false;
     switch (op.kind) {
@@ -399,6 +400,10 @@ bool StageProgram::ValidFor(
           any_post_loop = true;
         }
         break;
+      case OpKind::kAggUpdate:
+        if (agg_count == 0 || op.scalar_id != agg_ops) return false;
+        ++agg_ops;
+        break;
       case OpKind::kGuardAssume:
       case OpKind::kDecode:
       case OpKind::kGather:
@@ -415,7 +420,6 @@ bool StageProgram::ValidFor(
       case OpKind::kHtProbe:
       case OpKind::kHtUpsertHit:
       case OpKind::kHtInsertBuild:
-      case OpKind::kAggUpdate:
       case OpKind::kAggFinalize:
       case OpKind::kTopnFence:
       case OpKind::kTopnOffer:
@@ -426,7 +430,8 @@ bool StageProgram::ValidFor(
         return false;
     }
   }
-  if (saw_filter != (filter != nullptr) || proj_idx != projections.size())
+  if (saw_filter != (filter != nullptr) || proj_idx != projections.size() ||
+      agg_ops != agg_count)
     return false;
 
   if (any_post_loop || CanSinkErrors()) {

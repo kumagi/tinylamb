@@ -585,15 +585,12 @@ StatusOr<TileColumnView> ConvertColumnFromChunk(
     out.encoding = TileEncoding::kDict;
     out.collation = coll;
     out.repr = ArenaRepr(opts.alias_set, true);
-    static std::atomic<uint64_t> next_tile_dict_id{1};
     out.meta.dict = TileDictMeta{
         .values = dict_slices,
         .dict_size = static_cast<uint32_t>(entries.size()),
         .code_bytes = 1,
         .ordered = false,
-        .dict_id = dict_pin != nullptr ? next_tile_dict_id.fetch_add(
-                                             1, std::memory_order_relaxed)
-                                       : 0,
+        .dict_id = dict_pin != nullptr ? NextTileDictId() : 0,
         .gen = cv.Generation(),
     };
     return out;
@@ -2454,6 +2451,11 @@ Status MaterializeTileToDataChunk(const TileView& tile, DataChunk* out,
   } catch (const std::bad_alloc&) {
     return Status(StatusCode::kMemoryLimitExceeded);
   }
+}
+
+uint64_t NextTileDictId() noexcept {
+  static std::atomic<uint64_t> next_tile_dict_id{1};
+  return next_tile_dict_id.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace tinylamb

@@ -50,6 +50,49 @@ struct JitGroupAggSpec {
   bool operator==(const JitGroupAggSpec&) const = default;
 };
 
+// Maximum aggregates accepted by a single unified ungrouped reduce stage
+// (`JitInt64Kernels::CompileReduceStage`).
+inline constexpr size_t kMaxReduceStageAggs = 16;
+
+// Binding of one aggregate in a unified `StageProgram` reduce stage (Slice A).
+struct StageAggBinding {
+  static constexpr uint32_t kDirectInput = UINT32_MAX;
+
+  JitGroupAggSpec spec{};
+  // Index into `exprs` passed to CompileReduceStage, or `kDirectInput` to read
+  // directly from `direct_vals[agg_index]` / `direct_nulls[agg_index]` without
+  // a LambScalar frame.
+  uint32_t expr_index{kDirectInput};
+  // Root index inside `exprs[expr_index]` (supports multi-root shared DAGs
+  // such as `ChildStages::dag`). Must be 0 when `expr_index == kDirectInput`
+  // or when `exprs[expr_index]` is single-root.
+  uint32_t root_index{0};
+  bool operator==(const StageAggBinding&) const = default;
+};
+
+// Caller/stack-owned out-of-window and special-lane (`NaN`/`±Inf`/subnormal)
+// spill buffer for K5b (K13/L11). Never flushed until after the tile's SQL
+// error barrier passes, keeping state intact on error/replay.
+struct ExactF64MissBuf {
+  uint64_t* bits{nullptr};       // raw IEEE-754 bit patterns
+  uint16_t* agg_idx{nullptr};    // owning aggregate ordinal in [0, na)
+  uint32_t* group_idx{nullptr};  // nullptr when ng == 0
+  uint32_t capacity{0};
+  uint32_t count{0};
+};
+
+// Per-`kSumDouble` adaptive K5b window state (caller-owned, one per spec).
+struct K5bWindowHint {
+  // Starting limb `w0` in [1, 61], or -1 to auto-select from the first normal
+  // finite non-zero lane observed (persisted back in-place).
+  int8_t w0{-1};
+  // 0 = auto (3 for <= 2 SUM(DOUBLE), 2 for >= 3 SUM(DOUBLE), written back on
+  // first run); 2 (32-bit exponent span, [w0*32+1, w0*32+32]); or 3 (64-bit
+  // exponent span, [w0*32+1, w0*32+64]). Auto-promoted 2 -> 3 when tile OOW
+  // rate exceeds 2%.
+  uint8_t limbs{0};
+};
+
 // Packed per-group aggregate record layout shared by `JitGroupAggKernel` and
 // `OocGroupAggSink::CompactState` (replaces the fixed 24B `JitGroupAggSlot`
 // plus separate 1B/slot `metas` array):
