@@ -2,6 +2,7 @@
 #include "plan/rpt_transfer_pass.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <unordered_map>
@@ -10,6 +11,9 @@
 #include "common/join_kind.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/table.hpp"
 #include "type/collation.hpp"
@@ -30,7 +34,161 @@ struct ColumnOrigin {
 struct TransferLeaf {
   uint64_t leaf;
   size_t subtree;
+  size_t col_count{0};
+  std::vector<size_t> col_ndv;
 };
+
+size_t ScaleNdvForFilter(size_t base_ndv, size_t prev_rows,
+                         size_t next_rows) noexcept {
+  if (base_ndv == 0 || next_rows == 0) {
+    return 0;
+  }
+  if (prev_rows == 0 || next_rows >= prev_rows) {
+    return std::min(base_ndv, next_rows);
+  }
+  if (base_ndv == 1) {
+    return 1;
+  }
+  if (base_ndv >= prev_rows) {
+    return next_rows;
+  }
+  const double p =
+      static_cast<double>(next_rows) / static_cast<double>(prev_rows);
+  if (p >= 1.0) {
+    return std::min(base_ndv, next_rows);
+  }
+  // Yao/Cardenas approximation: d * (1 - (1 - r / N)^(N / d)).
+  const double mult =
+      static_cast<double>(prev_rows) / static_cast<double>(base_ndv);
+  const double expected =
+      static_cast<double>(base_ndv) * (-std::expm1(mult * std::log1p(-p)));
+  if (!std::isfinite(expected) || expected <= 1.0) {
+    return 1;
+  }
+  const size_t hi = std::min(base_ndv, next_rows);
+  const double rounded = std::round(expected);
+  if (rounded >= static_cast<double>(hi)) {
+    return hi;
+  }
+  return std::max<size_t>(1, static_cast<size_t>(rounded));
+}
+
+void TightenNdvFromPredicate(const Expression& pred, const Schema& input_schema,
+                             const std::vector<ColumnOrigin>& origins,
+                             size_t leaf_idx, TransferLeaf* leaf) {
+  if (!pred || leaf == nullptr) {
+    return;
+  }
+  const auto tighten = [&](const Expression& col_expr, size_t cap,
+                           ValueType const_type, bool any_ci_const) {
+    if (cap == 0) {
+      return;
+    }
+    const auto slot =
+        high_detail::ResolveColumnExprOffset(input_schema, col_expr);
+    if (!slot || *slot >= origins.size()) {
+      return;
+    }
+    const ColumnOrigin& orig = origins[*slot];
+    if (!orig.valid || orig.leaf_idx != leaf_idx || orig.type != const_type) {
+      return;
+    }
+    // A case-insensitive literal on a binary column can match multiple
+    // distinct byte strings.
+    if (any_ci_const &&
+        CollationOf(orig.collation) != Collation::kCaseInsensitive) {
+      return;
+    }
+    if (orig.leaf_slot >= leaf->col_ndv.size()) {
+      if (orig.leaf_slot >= leaf->col_count) {
+        return;
+      }
+      leaf->col_ndv.resize(leaf->col_count, 0);
+    }
+    size_t& cur = leaf->col_ndv[orig.leaf_slot];
+    cur = cur == 0 ? cap : std::min(cur, cap);
+  };
+  std::vector<const Expression*> stack{&pred};
+  while (!stack.empty()) {
+    const Expression* cur = stack.back();
+    stack.pop_back();
+    if (cur == nullptr || !*cur) {
+      continue;
+    }
+    const TypeTag tag = (*cur)->Type();
+    if (tag == TypeTag::kBinaryExp) {
+      const auto& bin = (*cur)->AsBinaryExpression();
+      if (bin.Op() == BinaryOperation::kAnd) {
+        stack.push_back(&bin.Right());
+        stack.push_back(&bin.Left());
+      } else if (bin.Op() == BinaryOperation::kEquals && bin.Left() &&
+                 bin.Right()) {
+        if (bin.Right()->Type() == TypeTag::kConstantValue) {
+          const Value& v = bin.Right()->AsConstantValue().GetValue();
+          if (!v.IsNull()) {
+            tighten(bin.Left(), 1, v.type, v.IsCaseInsensitive());
+          }
+        } else if (bin.Left()->Type() == TypeTag::kConstantValue) {
+          const Value& v = bin.Left()->AsConstantValue().GetValue();
+          if (!v.IsNull()) {
+            tighten(bin.Right(), 1, v.type, v.IsCaseInsensitive());
+          }
+        }
+      }
+    } else if (tag == TypeTag::kInExp) {
+      const auto& in = (*cur)->AsInExpression();
+      if (in.list_.empty()) {
+        continue;
+      }
+      size_t non_null = 0;
+      bool ok = true;
+      bool any_ci = false;
+      ValueType list_type = ValueType::kNull;
+      for (const Expression& item : in.list_) {
+        if (!item || item->Type() != TypeTag::kConstantValue) {
+          ok = false;
+          break;
+        }
+        const Value& v = item->AsConstantValue().GetValue();
+        if (v.IsNull()) {
+          continue;
+        }
+        if (non_null == 0) {
+          list_type = v.type;
+        } else if (v.type != list_type) {
+          ok = false;
+          break;
+        }
+        any_ci = any_ci || v.IsCaseInsensitive();
+        ++non_null;
+      }
+      if (ok && non_null > 0) {
+        tighten(in.child_, non_null, list_type, any_ci);
+      }
+    }
+  }
+}
+
+size_t EstimateKeyNdv(const TransferLeaf& leaf, size_t est_rows,
+                      const std::vector<slot_t>& slots) noexcept {
+  if (slots.empty()) {
+    return 0;
+  }
+  size_t prod = 1;
+  for (const slot_t s : slots) {
+    // Fail closed to 0 (unknown) when any composite-key slot is unmeasured so
+    // a single known slot cannot make a composite transfer look falsely
+    // selective.
+    if (s >= leaf.col_ndv.size() || leaf.col_ndv[s] == 0) {
+      return 0;
+    }
+    const size_t d = leaf.col_ndv[s];
+    prod = d > std::numeric_limits<size_t>::max() / prod
+               ? std::numeric_limits<size_t>::max()
+               : prod * d;
+  }
+  return est_rows > 0 ? std::min(prod, est_rows) : prod;
+}
 
 struct JoinComponent {
   std::vector<TransferLeaf> leaves;
@@ -124,8 +282,17 @@ struct TransferAnalysis {
         if (est_rows == 0) {
           est_rows = card.access_rows.value_or(0);
         }
+        std::vector<size_t> col_ndv = node.Scan()->column_ndv;
+        if (est_rows > 0) {
+          for (size_t& d : col_ndv) {
+            if (d > est_rows) {
+              d = est_rows;
+            }
+          }
+        }
         const size_t idx = comp->leaves.size();
-        comp->leaves.push_back({node.resource_id, id});
+        comp->leaves.push_back(
+            {node.resource_id, id, schema.ColumnCount(), std::move(col_ndv)});
         comp->nodes.push_back({est_rows, filtered, true, true});
         for (size_t c = 0; c < schema.ColumnCount(); ++c) {
           const Column& col = schema.GetColumn(c);
@@ -166,12 +333,32 @@ struct TransferAnalysis {
           const bool reduced =
               card.rows && before && rows * 10.0L < *before * 9.0L;
           const bool candidate = !bare && (!card.rows || rows <= 16384);
-          if (node.op == HighOp::kFilter && pred && !node.predicate_enforced &&
-              (reduced || candidate)) {
+          if (node.op == HighOp::kFilter && pred && !node.predicate_enforced) {
+            TransferLeaf& tl = comp->leaves[*leaf];
+            const size_t prev_rows =
+                before.value_or(comp->nodes[*leaf].est_rows);
             if (card.rows) {
-              comp->nodes[*leaf].est_rows = rows;
+              for (size_t& d : tl.col_ndv) {
+                d = ScaleNdvForFilter(d, prev_rows, rows);
+              }
             }
-            comp->nodes[*leaf].has_selective_pred = true;
+            if (!card.rows || rows > 0) {
+              TightenNdvFromPredicate(pred, code[child()].schema, origins,
+                                      *leaf, &tl);
+            }
+            if (card.rows && rows > 0) {
+              for (size_t& d : tl.col_ndv) {
+                if (d > rows) {
+                  d = rows;
+                }
+              }
+            }
+            if (reduced || candidate) {
+              if (card.rows) {
+                comp->nodes[*leaf].est_rows = rows;
+              }
+              comp->nodes[*leaf].has_selective_pred = true;
+            }
           }
           if (single_leaf_out) *single_leaf_out = leaf;
         }
@@ -298,11 +485,39 @@ struct TransferAnalysis {
     }
   }
 };
-void EmitTransferEdges(const JoinComponent& comp, const RptTransferOptions& opt,
+void PopulateComponentNdv(JoinComponent* comp) {
+  const size_t n = comp->nodes.size();
+  std::vector<size_t> max_ndv(n, 0);
+  std::vector<bool> has_unknown(n, false);
+  const auto record = [&](size_t node_idx, size_t ndv) {
+    if (ndv == 0) {
+      has_unknown[node_idx] = true;
+    } else if (ndv > max_ndv[node_idx]) {
+      max_ndv[node_idx] = ndv;
+    }
+  };
+  for (RptGraphEdge& e : comp->edges) {
+    e.u_est_ndv =
+        EstimateKeyNdv(comp->leaves[e.u], comp->nodes[e.u].est_rows, e.u_slots);
+    e.v_est_ndv =
+        EstimateKeyNdv(comp->leaves[e.v], comp->nodes[e.v].est_rows, e.v_slots);
+    record(e.u, e.u_est_ndv);
+    record(e.v, e.v_est_ndv);
+  }
+  for (size_t i = 0; i < n; ++i) {
+    // Keep node.est_ndv == 0 when any incident edge has unknown NDV so
+    // ResolveEdgeNdv never substitutes an unrelated key's NDV for it.
+    comp->nodes[i].est_ndv = has_unknown[i] ? 0 : max_ndv[i];
+  }
+}
+
+void EmitTransferEdges(JoinComponent* comp_ptr, const RptTransferOptions& opt,
                        RptTransferPlan* out) {
+  JoinComponent& comp = *comp_ptr;
   if (comp.leaves.size() < 2 || comp.edges.empty()) {
     return;
   }
+  PopulateComponentNdv(&comp);
   ++out->components_analyzed;
   if (comp.leaves.size() == 2 && comp.edges.size() == 1) {
     const auto* join = comp.edge_joins.front();
@@ -401,7 +616,7 @@ RptTransferPlan ExtractRptForwardPlan(const HighProgram& high,
     analysis.nested.pop_back();
     JoinComponent comp;
     analysis.TraceOrigins(id, &comp, nullptr);
-    EmitTransferEdges(comp, options, &result);
+    EmitTransferEdges(&comp, options, &result);
   }
   return result;
 }

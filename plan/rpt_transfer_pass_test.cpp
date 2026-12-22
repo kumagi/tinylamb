@@ -33,6 +33,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/in_expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
@@ -151,6 +152,25 @@ TableStatistics MakeStats(const Schema& schema, size_t rows) {
     cols.emplace_back(schema.GetColumn(i).Type());
   }
   ts.Assign(rows, std::move(cols));
+  return ts;
+}
+
+TableStatistics MakeMeasuredStats(const Schema& schema, size_t rows,
+                                  const std::vector<size_t>& ndvs) {
+  TableStatistics ts(schema);
+  std::vector<ColumnStats> cols;
+  cols.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    const ValueType vt = schema.GetColumn(i).Type();
+    if (i < ndvs.size() && ndvs[i] > 0) {
+      cols.push_back(
+          ColumnStats::FromRawParts(vt, rows, 0, ndvs[i], {}, {}, {}, {}, 0.0));
+    } else {
+      cols.emplace_back(vt);
+    }
+  }
+  ts.Assign(rows, std::move(cols), /*layout_generation=*/1,
+            /*is_measured=*/true);
   return ts;
 }
 
@@ -1369,6 +1389,168 @@ TEST_F(RptTransferPassTest, UnmeasuredFilterPreservesFallbackEstRows) {
   ASSERT_EQ(high.Instructions()[edge.src_subtree].op, HighOp::kFilter);
   EXPECT_FALSE(high.Cardinality(edge.src_subtree).rows.has_value());
   EXPECT_EQ(edge.src_est_rows, 50U);
+}
+
+TEST_F(RptTransferPassTest, NdvGateSuppressesUnselectiveAndAllowsSelective) {
+  const auto make_standalone_join = [](Plan left, Plan right) {
+    // kSemi + PreferBuildLeft() forces build on `fact` so any d1 -> fact
+    // transfer is standalone (producer_join == 0) and must pass the NDV/ROI
+    // gate rather than piggybacking for free.
+    auto join = std::make_shared<ProductPlan>(
+        std::move(left), std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+        std::move(right), std::vector<ColumnName>{ColumnName("d1", "k")},
+        HashJoinMode::kInMemory, JoinKind::kSemi);
+    join->PreferBuildLeft();
+    EXPECT_TRUE(join->BuildLeft());
+    return Plan(std::move(join));
+  };
+
+  // Control: unmeasured stats (10k vs 1k, ratio 10 >= 2) emit a transfer.
+  {
+    Plan f = std::make_shared<FullScanPlan>(
+        *fact_, MakeStats(fact_->GetSchema(), 10'000));
+    Plan d = std::make_shared<FullScanPlan>(*d1_,
+                                            MakeStats(d1_->GetSchema(), 1'000));
+
+    const auto rpt =
+        ExtractRptForwardPlan(ImportHigh(make_standalone_join(f, d)));
+
+    ASSERT_EQ(rpt.forward_edges, 1U);
+    EXPECT_EQ(rpt.edges.front().producer_join, 0U);
+  }
+
+  // Unselective: src_ndv (100) >= dst_ndv (100) suppresses the transfer.
+  {
+    Plan f = std::make_shared<FullScanPlan>(
+        *fact_, MakeMeasuredStats(fact_->GetSchema(), 10'000, {100, 100, 100}));
+    Plan d = std::make_shared<FullScanPlan>(
+        *d1_, MakeMeasuredStats(d1_->GetSchema(), 1'000, {100, 100}));
+
+    const auto rpt =
+        ExtractRptForwardPlan(ImportHigh(make_standalone_join(f, d)));
+
+    EXPECT_EQ(rpt.forward_edges, 0U);
+    EXPECT_GE(rpt.edges_pruned_unselective, 1U);
+  }
+
+  // Selective: src_ndv (10) << dst_ndv (10k) allows the transfer, even when
+  // dst/src row ratio (10k / 6k) is below min_reduction_ratio (2).
+  {
+    Plan f = std::make_shared<FullScanPlan>(
+        *fact_,
+        MakeMeasuredStats(fact_->GetSchema(), 10'000, {10'000, 100, 100}));
+    Plan d = std::make_shared<FullScanPlan>(
+        *d1_, MakeMeasuredStats(d1_->GetSchema(), 6'000, {10, 100}));
+
+    const auto rpt =
+        ExtractRptForwardPlan(ImportHigh(make_standalone_join(f, d)));
+
+    ASSERT_EQ(rpt.forward_edges, 1U);
+    EXPECT_EQ(rpt.edges.front().producer_join, 0U);
+  }
+}
+
+TEST_F(RptTransferPassTest, NdvScalesThroughFilterAndTightensEqualityAndIn) {
+  const auto make_standalone_join = [](Plan left, Plan right) {
+    auto join = std::make_shared<ProductPlan>(
+        std::move(left), std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+        std::move(right), std::vector<ColumnName>{ColumnName("d1", "k")},
+        HashJoinMode::kInMemory, JoinKind::kSemi);
+    join->PreferBuildLeft();
+    EXPECT_TRUE(join->BuildLeft());
+    return Plan(std::move(join));
+  };
+
+  // Unique key filtered 1000 -> 50 rows scales NDV 1000 -> 50 << 1000.
+  {
+    Plan f = std::make_shared<FullScanPlan>(
+        *fact_,
+        MakeMeasuredStats(fact_->GetSchema(), 10'000, {1'000, 100, 100}));
+    Plan d = std::make_shared<FullScanPlan>(
+        *d1_, MakeMeasuredStats(d1_->GetSchema(), 1'000, {1'000, 100}));
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("d1", "d2_k")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{7})));
+    Plan d_sel = std::make_shared<SelectionPlan>(
+        d, pred, MakeMeasuredStats(d1_->GetSchema(), 50, {50, 1}));
+
+    const auto rpt =
+        ExtractRptForwardPlan(ImportHigh(make_standalone_join(f, d_sel)));
+
+    ASSERT_EQ(rpt.forward_edges, 1U);
+    EXPECT_EQ(rpt.edges.front().producer_join, 0U);
+  }
+
+  // Low-NDV key (100 over 10k rows) filtered 10k -> 5k on another column keeps
+  // NDV ~ 100 (== fact NDV 100), so standalone transfer is pruned; tightening
+  // via `k = 42` or `k IN (1, 2, 3)` lowers NDV to 1 / 3 and enables it.
+  {
+    Plan f = std::make_shared<FullScanPlan>(
+        *fact_, MakeMeasuredStats(fact_->GetSchema(), 20'000, {100, 100, 100}));
+    Plan d = std::make_shared<FullScanPlan>(
+        *d1_, MakeMeasuredStats(d1_->GetSchema(), 10'000, {100, 100}));
+    const TableStatistics half_st =
+        MakeMeasuredStats(d1_->GetSchema(), 5'000, {100, 50});
+
+    const Expression other_pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("d1", "d2_k")), BinaryOperation::kGreaterThan,
+        ConstantValueExp(Value(int64_t{0})));
+    const Expression eq_pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("d1", "k")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{42})));
+    const Expression in_pred =
+        InExpressionExp(ColumnValueExp(ColumnName("d1", "k")),
+                        {ConstantValueExp(Value(int64_t{1})),
+                         ConstantValueExp(Value(int64_t{2})),
+                         ConstantValueExp(Value(int64_t{3}))});
+
+    const auto rpt_other =
+        ExtractRptForwardPlan(ImportHigh(make_standalone_join(
+            f, std::make_shared<SelectionPlan>(d, other_pred, half_st))));
+    const auto rpt_eq = ExtractRptForwardPlan(ImportHigh(make_standalone_join(
+        f, std::make_shared<SelectionPlan>(d, eq_pred, half_st))));
+    const auto rpt_in = ExtractRptForwardPlan(ImportHigh(make_standalone_join(
+        f, std::make_shared<SelectionPlan>(d, in_pred, half_st))));
+
+    EXPECT_EQ(rpt_other.forward_edges, 0U);
+    EXPECT_GE(rpt_other.edges_pruned_unselective, 1U);
+    ASSERT_EQ(rpt_eq.forward_edges, 1U);
+    EXPECT_EQ(rpt_eq.edges.front().producer_join, 0U);
+    ASSERT_EQ(rpt_in.forward_edges, 1U);
+    EXPECT_EQ(rpt_in.edges.front().producer_join, 0U);
+  }
+}
+
+TEST_F(RptTransferPassTest,
+       CompositeKeyWithUnknownSlotDoesNotFabricateSelectiveNdv) {
+  Plan f = std::make_shared<FullScanPlan>(
+      *fact_, MakeMeasuredStats(fact_->GetSchema(), 10'000, {100, 100, 100}));
+  // d1.k has NDV=1, but d1.d2_k is unmeasured (0); row ratio 10k/6k < 2.
+  Plan d = std::make_shared<FullScanPlan>(
+      *d1_, MakeMeasuredStats(d1_->GetSchema(), 6'000, {1, 0}));
+  const auto make_comp_join = [&](Plan d_plan) {
+    auto join = std::make_shared<ProductPlan>(
+        f,
+        std::vector<ColumnName>{ColumnName("fact", "d1_k"),
+                                ColumnName("fact", "d2_k")},
+        std::move(d_plan),
+        std::vector<ColumnName>{ColumnName("d1", "k"),
+                                ColumnName("d1", "d2_k")},
+        HashJoinMode::kInMemory, JoinKind::kSemi);
+    join->PreferBuildLeft();
+    EXPECT_TRUE(join->BuildLeft());
+    return Plan(std::move(join));
+  };
+  Plan d_known = std::make_shared<FullScanPlan>(
+      *d1_, MakeMeasuredStats(d1_->GetSchema(), 6'000, {1, 2}));
+
+  const auto rpt_unknown = ExtractRptForwardPlan(ImportHigh(make_comp_join(d)));
+  const auto rpt_known =
+      ExtractRptForwardPlan(ImportHigh(make_comp_join(d_known)));
+
+  EXPECT_EQ(rpt_unknown.forward_edges, 0U);
+  ASSERT_EQ(rpt_known.forward_edges, 1U);
+  EXPECT_EQ(rpt_known.edges.front().producer_join, 0U);
 }
 
 }  // namespace
