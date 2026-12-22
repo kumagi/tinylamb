@@ -149,7 +149,8 @@ bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& expressions,
 }
 
 Collation IndexOnlyScanPlan::OrderCollation() const {
-  return plan_detail::IndexOrderCollation(table_.GetSchema(), provided_order_);
+  return plan_detail::IndexOrderCollation(table_.GetSchema(), index_,
+                                          provided_order_);
 }
 
 Collation IndexOnlyScanPlan::OrderCollationAt(size_t key_index) const {
@@ -157,8 +158,14 @@ Collation IndexOnlyScanPlan::OrderCollationAt(size_t key_index) const {
     return Collation::kNone;
   }
   return plan_detail::IndexOrderCollation(
-      table_.GetSchema(),
+      table_.GetSchema(), index_,
       std::span<const ColumnName>(&provided_order_[key_index], 1));
+}
+
+size_t IndexOnlyScanPlan::PinnedOrderSkip(
+    const std::vector<Expression>& expressions) const {
+  return plan_detail::IndexPinnedSkip(table_.GetSchema(), index_, begin_key_,
+                                      end_key_, expressions);
 }
 
 void IndexOnlyScanPlan::Dump(std::ostream& o, int /*indent*/) const {

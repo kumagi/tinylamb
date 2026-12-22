@@ -81,6 +81,10 @@ class LimitPlan final : public PlanBase {
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
     return src_->OrderCollationAt(key_index);
   }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override {
+    return src_->PinnedOrderSkip(expressions);
+  }
   [[nodiscard]] bool EnforcesLimit(std::optional<size_t> limit_count,
                                    size_t limit_offset) const {
     return limit_count == limit_count_ && limit_offset >= prior_offset_ &&

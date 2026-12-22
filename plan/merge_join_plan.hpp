@@ -54,6 +54,12 @@ class MergeJoinPlan final : public PlanBase {
                ? Collation::kNone
                : left_->OrderCollationAt(key_index);
   }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override {
+    return IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)
+               ? 0
+               : left_->PinnedOrderSkip(expressions);
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     return DependsOnSnapshotProof() ||
            (left_ != nullptr &&

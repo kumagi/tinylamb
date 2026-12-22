@@ -72,6 +72,14 @@ class SamplePlan final : public PlanBase {
     }
     return child_->OrderCollationAt(key_index);
   }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override {
+    if (spec_.method == TableSampleMethod::kReservoir ||
+        spec_.method == TableSampleMethod::kSystem) {
+      return 0;
+    }
+    return child_->PinnedOrderSkip(expressions);
+  }
   [[nodiscard]] bool EnforcesDistinct() const override {
     return child_->EnforcesDistinct();
   }

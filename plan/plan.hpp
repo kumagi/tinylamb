@@ -165,6 +165,13 @@ class PlanBase {
   [[nodiscard]] virtual Collation OrderCollationAt(size_t /*key_index*/) const {
     return OrderCollation();
   }
+  // Number of leading keys in `expressions` that are pinned to a single
+  // binary-equal non-CI constant (so they are ordered under any collation and
+  // omitted from the prefix indexed by OrderCollationAt()).
+  [[nodiscard]] virtual size_t PinnedOrderSkip(
+      const std::vector<Expression>& /*expressions*/) const {
+    return 0;
+  }
   // True when ordering was measured from stored layout (clustered full scan),
   // so costing does not treat it as a free early stop.
   [[nodiscard]] virtual bool OrderIsMeasured() const { return false; }

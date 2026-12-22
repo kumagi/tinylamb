@@ -41,6 +41,31 @@ class BandJoinPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] Collation OrderCollation() const override {
+    if (left_ == nullptr || IsLeftOuterJoinKind(kind_) ||
+        IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_) ||
+        kind_ == JoinKind::kSingle) {
+      return Collation::kNone;
+    }
+    return left_->OrderCollation();
+  }
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    if (left_ == nullptr || IsLeftOuterJoinKind(kind_) ||
+        IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_) ||
+        kind_ == JoinKind::kSingle) {
+      return Collation::kNone;
+    }
+    return left_->OrderCollationAt(key_index);
+  }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override {
+    if (left_ == nullptr || IsLeftOuterJoinKind(kind_) ||
+        IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_) ||
+        kind_ == JoinKind::kSingle) {
+      return 0;
+    }
+    return left_->PinnedOrderSkip(expressions);
+  }
   [[nodiscard]] bool OrderIsMeasured() const override {
     return (left_ != nullptr && left_->OrderIsMeasured()) ||
            (right_ != nullptr && right_->OrderIsMeasured());

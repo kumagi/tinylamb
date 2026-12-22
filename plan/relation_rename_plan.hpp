@@ -66,6 +66,8 @@ class RelationRenamePlan final : public PlanBase {
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
     return src_->OrderCollationAt(key_index);
   }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override;
   [[nodiscard]] bool OrderIsMeasured() const override {
     return src_->OrderIsMeasured();
   }

@@ -13,6 +13,7 @@
 #include "expression/column_value.hpp"
 #include "index/index.hpp"
 #include "plan/output_statistics.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
 
@@ -45,6 +46,12 @@ bool ColumnIsClustered(const Table& table, const TableStatistics& stats,
     }
   }
   return false;
+}
+
+Collation ColumnOrderCollation(const Column& col) {
+  return CollationOf(col.GetCollation()) == Collation::kCaseInsensitive
+             ? Collation::kCaseInsensitive
+             : Collation::kNone;
 }
 
 }  // namespace
@@ -140,13 +147,33 @@ bool FullScanPlan::IsOrderedBy(const Exprs& expressions,
   }
   const int off = table_.GetSchema().Offset(
       expressions.front()->AsColumnValue().GetColumnName());
-  return off >= 0 &&
-         ColumnIsClustered(table_, stats_, static_cast<slot_t>(off));
+  if (off < 0 || !ColumnIsClustered(table_, stats_, static_cast<slot_t>(off))) {
+    return false;
+  }
+  // Ensure a secondary clustered column cannot report a different collation
+  // from OrderCollation() (which reflects ClusteredColumn()).
+  return ColumnOrderCollation(table_.GetSchema().GetColumn(
+             static_cast<slot_t>(off))) == OrderCollation();
 }
 
 bool FullScanPlan::IsOrderedBy(const Exprs& expressions, const Bools& ascending,
                                const OptBools& /*nulls_first*/) const {
   return IsOrderedBy(expressions, ascending);
+}
+
+Collation FullScanPlan::OrderCollation() const {
+  if (!ReportsClusteredOrder()) {
+    return Collation::kNone;
+  }
+  const slot_t c = ClusteredColumn();
+  if (c == kNoClusteredColumn || c >= table_.GetSchema().ColumnCount()) {
+    return Collation::kNone;
+  }
+  return ColumnOrderCollation(table_.GetSchema().GetColumn(c));
+}
+
+Collation FullScanPlan::OrderCollationAt(size_t key_index) const {
+  return key_index == 0 ? OrderCollation() : Collation::kNone;
 }
 
 void FullScanPlan::Dump(std::ostream& o, int indent) const {

@@ -86,6 +86,17 @@ bool RelationRenamePlan::IsOrderedBy(
   return src_->IsOrderedBy(translated, ascending, nulls_first);
 }
 
+size_t RelationRenamePlan::PinnedOrderSkip(
+    const std::vector<Expression>& expressions) const {
+  std::vector<Expression> translated;
+  translated.reserve(expressions.size());
+  for (const Expression& expression : expressions) {
+    translated.push_back(
+        TranslateQualifier(expression, relation_, physical_, renamed_schema_));
+  }
+  return src_->PinnedOrderSkip(translated);
+}
+
 void RelationRenamePlan::Dump(std::ostream& o, int indent) const {
   o << Indent(indent > 0 ? static_cast<size_t>(indent) : size_t{0})
     << "Rename: " << physical_ << " AS " << relation_ << "\n";

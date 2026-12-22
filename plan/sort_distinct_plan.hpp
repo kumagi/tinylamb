@@ -51,6 +51,10 @@ class SortDistinctPlan final : public PlanBase {
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
     return child_->OrderCollationAt(key_index);
   }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override {
+    return child_->PinnedOrderSkip(expressions);
+  }
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
     return child_ ? std::vector<const PlanBase*>{child_.get()}

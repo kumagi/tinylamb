@@ -65,6 +65,10 @@ class LateMaterializationJoinPlan final : public PlanBase {
     return left_ != nullptr ? left_->OrderCollationAt(key_index)
                             : Collation::kNone;
   }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override {
+    return left_ != nullptr ? left_->PinnedOrderSkip(expressions) : 0;
+  }
   [[nodiscard]] Collation OrderCollation() const override {
     return left_->OrderCollation();
   }

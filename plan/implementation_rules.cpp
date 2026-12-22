@@ -3344,11 +3344,36 @@ double SortSpillCost(double rows, const SortMemoryPolicy& m) {
   return SortCmpCost(rows) + SpillCost(c::OperatorCostKind::kSort, rows, m);
 }
 
+bool SatisfiesExprsCollation(const Plan& plan, const Exprs& exprs,
+                             const std::vector<Collation>* colls) {
+  if (plan == nullptr) {
+    return false;
+  }
+  const size_t skip = std::min(exprs.size(), plan->PinnedOrderSkip(exprs));
+  for (size_t i = skip; i < exprs.size(); ++i) {
+    const bool want_ci = colls != nullptr && i < colls->size() &&
+                         (*colls)[i] == Collation::kCaseInsensitive;
+    if ((plan->OrderCollationAt(i - skip) == Collation::kCaseInsensitive) !=
+        want_ci) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<Collation> CollationsOfExprs(const Exprs& exprs, const Schema& sc) {
+  std::vector<Collation> out;
+  out.reserve(exprs.size());
+  for (const Expr& e : exprs) {
+    out.push_back(CollationOfExpression(e, sc));
+  }
+  return out;
+}
+
 bool EnsureOrderedInput(Plan* plan, double rows, const Exprs& ord,
-                        const std::vector<Collation>* colls, const PP& exp,
-                        const RC& ctx, double* cost,
-                        double unknown_rows_floor = 0.0) {
-  if (c::SatisfiesOrderingCollation(*plan, exp) &&
+                        const std::vector<Collation>* colls, const RC& ctx,
+                        double* cost, double unknown_rows_floor = 0.0) {
+  if (SatisfiesExprsCollation(*plan, ord, colls) &&
       (*plan)->IsOrderedBy(ord, Bools(ord.size(), true))) {
     return true;
   }
@@ -4547,13 +4572,10 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   }
   Plan lp = left.plan, rp = right.plan;
   double cost = left.estimated_rows + right.estimated_rows;
-  const PP bin_ord{};
-  const bool lo =
-      EnsureOrderedInput(&lp, left.estimated_rows, {ColumnValueExp(lc)},
-                         nullptr, bin_ord, ctx, &cost);
-  const bool ro =
-      EnsureOrderedInput(&rp, right.estimated_rows, {ColumnValueExp(rc)},
-                         nullptr, bin_ord, ctx, &cost);
+  const bool lo = EnsureOrderedInput(&lp, left.estimated_rows,
+                                     {ColumnValueExp(lc)}, nullptr, ctx, &cost);
+  const bool ro = EnsureOrderedInput(&rp, right.estimated_rows,
+                                     {ColumnValueExp(rc)}, nullptr, ctx, &cost);
   const size_t out = ctx.cardinality_override.has_value()
                          ? RowEstimate(*ctx.cardinality_override)
                          : (ctx.group_rows.has_value()
@@ -4591,16 +4613,12 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   }
   const Exprs ord_l = ToColumnExprs(eq.lcols), ord_r = ToColumnExprs(eq.rcols);
   std::vector<Collation> colls;
-  Collation ocoll = Collation::kNone;
+  colls.reserve(eq.lcols.size());
   for (size_t i = 0; i < eq.lcols.size(); ++i) {
-    const Collation kc = ResolveCollation(
+    colls.push_back(ResolveCollation(
         CollationOfExpression(ord_l[i], left.plan->GetSchema()),
-        CollationOfExpression(ord_r[i], right.plan->GetSchema()));
-    colls.push_back(kc);
-    ocoll = ResolveCollation(ocoll, kc);
+        CollationOfExpression(ord_r[i], right.plan->GetSchema())));
   }
-  PP exp;
-  exp.collation = std::string(CollationName(ocoll));
   Plan lp = left.plan, rp = right.plan;
   constexpr double kUnknownSortRowsFloor = 1000.0;
   const double l_cost_rows =
@@ -4617,9 +4635,9 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
       RowWidthScale(ctx, right.plan->GetSchema(), kSortEstimatedRowBytes);
   double cost = (l_cost_rows * l_wscale) + (r_cost_rows * r_wscale);
   const bool lo = EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls,
-                                     exp, ctx, &cost, kUnknownSortRowsFloor);
+                                     ctx, &cost, kUnknownSortRowsFloor);
   const bool ro = EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls,
-                                     exp, ctx, &cost, kUnknownSortRowsFloor);
+                                     ctx, &cost, kUnknownSortRowsFloor);
   if (lo && ro &&
       std::max(left.estimated_rows, right.estimated_rows) >= 1024.0) {
     cost *= 0.8;
@@ -4704,12 +4722,16 @@ struct SortShapeInput {
 bool SatisfiesSortKeysCollation(const Plan& child,
                                 const std::vector<SortKey>& keys,
                                 size_t count) {
-  PP key_req;
-  key_req.sort_collations.reserve(count);
-  for (size_t i = 0; i < count && i < keys.size(); ++i) {
-    key_req.sort_collations.emplace_back(CollationName(keys[i].collation));
+  const size_t n = std::min(count, keys.size());
+  Exprs exprs;
+  std::vector<Collation> colls;
+  exprs.reserve(n);
+  colls.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    exprs.push_back(keys[i].expression);
+    colls.push_back(keys[i].collation);
   }
-  return c::SatisfiesOrderingCollation(child, key_req);
+  return SatisfiesExprsCollation(child, exprs, &colls);
 }
 
 std::optional<SortShapeInput> PrepareSortShape(const LE& le, const PP& /*req*/,
@@ -4814,9 +4836,12 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
 }
 
 bool ChildDeliversGroupKeyOrder(const BP& child, const Exprs& keys) {
-  return child.plan && !keys.empty() &&
-         child.plan->OrderCollation() ==
-             CollationOfOrdering(keys, child.plan->GetSchema()) &&
+  if (!child.plan || keys.empty()) {
+    return false;
+  }
+  const std::vector<Collation> colls =
+      CollationsOfExprs(keys, child.plan->GetSchema());
+  return SatisfiesExprsCollation(child.plan, keys, &colls) &&
          child.plan->IsOrderedBy(keys, Bools(keys.size(), true),
                                  OptBools(keys.size(), true));
 }
@@ -5530,10 +5555,19 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
       // Match either the requested (possibly unqualified) key or the branch
       // schema's exact slot column name (e.g. TopN pushed by
       // topn_push_through_union_all carries qualified branch column names).
+      std::vector<Collation> ccolls;
+      if (can_merge && has_qexprs) {
+        ccolls.reserve(ckeys.size());
+        for (const SortKey& k : ckeys) {
+          ccolls.push_back(k.collation);
+        }
+      }
       const bool child_ordered =
-          can_merge && c::SatisfiesOrderingCollation(p, a.req) &&
-          (p->IsOrderedBy(cexprs, asc, a.req.sort_nulls_first) ||
-           (has_qexprs && p->IsOrderedBy(qexprs, asc, a.req.sort_nulls_first)));
+          can_merge &&
+          ((SatisfiesSortKeysCollation(p, ckeys, ckeys.size()) &&
+            p->IsOrderedBy(cexprs, asc, a.req.sort_nulls_first)) ||
+           (has_qexprs && SatisfiesExprsCollation(p, qexprs, &ccolls) &&
+            p->IsOrderedBy(qexprs, asc, a.req.sort_nulls_first)));
       if (can_merge && !child_ordered) {
         const c::MemoryBudget smem =
             c::EffectiveMemoryBudget(a.ctx, p->GetSchema(),
@@ -5600,10 +5634,9 @@ Alts ImplLimit(const RuleArgs& a) {
   }
   if (const auto* q = a.ctx.query;
       q != nullptr && !q->order_expressions_.empty() && !sort) {
-    PP exp;
-    exp.collation = std::string(CollationName(
-        CollationOfOrdering(q->order_expressions_, ch.plan->GetSchema())));
-    if (!c::SatisfiesOrderingCollation(ch.plan, exp) ||
+    const std::vector<Collation> colls =
+        CollationsOfExprs(q->order_expressions_, ch.plan->GetSchema());
+    if (!SatisfiesExprsCollation(ch.plan, q->order_expressions_, &colls) ||
         !ch.plan->IsOrderedBy(q->order_expressions_, q->order_ascending_,
                               q->order_nulls_first_)) {
       return One(ch.plan, 0, ch.estimated_rows);
@@ -5754,7 +5787,7 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   Plan in = a.ch[0].plan;
   const double rows = a.ch[0].estimated_rows;
   double cost = rows * 0.8;
-  if (in->OrderCollation() != CollationOfOrdering(ord, sc) ||
+  if (!SatisfiesSortKeysCollation(in, keys, keys.size()) ||
       !in->IsOrderedBy(ord, Bools(ord.size(), true))) {
     const auto m = MakeSortMem(sc, a.ctx);
     cost += SortSpillCost(rows, m);

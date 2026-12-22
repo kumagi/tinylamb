@@ -87,6 +87,8 @@ class IndexScanPlan final : public PlanBase {
       const std::vector<std::optional<bool>>& nulls_first) const override;
   [[nodiscard]] Collation OrderCollation() const override;
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override;
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override;
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
@@ -153,7 +155,7 @@ FilterRangeMap ExtractFilterBounds(
                                      const std::vector<Value>& lo,
                                      const std::vector<Value>& hi,
                                      const std::vector<Expression>& exprs);
-[[nodiscard]] Collation IndexOrderCollation(const Schema& sc,
+[[nodiscard]] Collation IndexOrderCollation(const Schema& sc, const Index& idx,
                                             std::span<const ColumnName> ord);
 [[nodiscard]] std::vector<std::pair<std::vector<Value>, std::vector<Value>>>
 BuildIndexPointRanges(

@@ -94,8 +94,17 @@ class WindowPlan final : public PlanBase {
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
-    return child_ != nullptr ? child_->OrderCollationAt(key_index)
-                             : Collation::kNone;
+    if (SpillCapable() || child_ == nullptr) {
+      return Collation::kNone;
+    }
+    return child_->OrderCollationAt(key_index);
+  }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override {
+    if (SpillCapable() || child_ == nullptr) {
+      return 0;
+    }
+    return child_->PinnedOrderSkip(expressions);
   }
   [[nodiscard]] const Plan& GetSource() const { return child_; }
   [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {

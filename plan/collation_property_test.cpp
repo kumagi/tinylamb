@@ -14,20 +14,39 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/join_kind.hpp"
+#include "common/random_string.hpp"
+#include "common/status_or.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/named_expression.hpp"
+#include "expression/window_function_expression.hpp"
+#include "index/index_schema.hpp"
+#include "plan/band_join_plan.hpp"
 #include "plan/cascades.hpp"
+#include "plan/distinct_plan.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/index_only_scan_plan.hpp"
+#include "plan/index_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
+#include "plan/window_plan.hpp"
+#include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
+#include "type/constraint.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -278,6 +297,212 @@ TEST(CollationPropertyTest, PerKeyCollationDistinguishesMixedOrderings) {
   EXPECT_TRUE(SatisfiesOrderingCollation(mixed, req_match));
   EXPECT_FALSE(SatisfiesOrderingCollation(mixed, req_swapped));
   EXPECT_FALSE(SatisfiesOrderingCollation(mixed, req_all_bin));
+}
+
+TEST(CollationPropertyTest,
+     SingleKeyRequirementUsesOrderCollationAtNotSummary) {
+  Plan mixed = std::make_shared<SortPlan>(
+      Leaf(), std::vector<SortKey>{BinarySortKey(), CiSortKey()});
+  ASSERT_EQ(mixed->OrderCollation(), Collation::kCaseInsensitive);
+  ASSERT_EQ(mixed->OrderCollationAt(0), Collation::kNone);
+
+  PhysicalProperties req_ci;
+  req_ci.ordering = {ColumnName("name")};
+  req_ci.sort_ascending = {true};
+  req_ci.collation = "und:ci";
+
+  PhysicalProperties req_bin = req_ci;
+  req_bin.collation = "";
+
+  EXPECT_FALSE(SatisfiesOrderingCollation(mixed, req_ci));
+  EXPECT_TRUE(SatisfiesOrderingCollation(mixed, req_bin));
+}
+
+TEST(CollationPropertyTest, BandJoinAndWindowCollationOverrides) {
+  Plan ci_left =
+      std::make_shared<SortPlan>(Leaf(), std::vector<SortKey>{CiSortKey()});
+  const std::vector<ColumnName> keys{ColumnName("k")};
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp("k"), BinaryOperation::kLessThan, ColumnValueExp("k"));
+
+  const BandJoinPlan inner(ci_left, keys, Leaf(), keys, JoinKind::kInner,
+                           BinaryOperation::kLessThan, pred);
+  EXPECT_EQ(inner.OrderCollation(), Collation::kCaseInsensitive);
+  EXPECT_EQ(inner.OrderCollationAt(0), Collation::kCaseInsensitive);
+  for (const JoinKind kind : {JoinKind::kLeftOuter, JoinKind::kRightOuter,
+                              JoinKind::kFullOuter, JoinKind::kSingle}) {
+    const BandJoinPlan outer(ci_left, keys, Leaf(), keys, kind,
+                             BinaryOperation::kLessThan, pred);
+    EXPECT_EQ(outer.OrderCollation(), Collation::kNone);
+    EXPECT_EQ(outer.OrderCollationAt(0), Collation::kNone);
+  }
+
+  auto win_fn = std::make_shared<WindowFunctionCallExpression>();
+  win_fn->function = "ROW_NUMBER";
+  win_fn->partition_by = {ColumnValueExp("name")};
+  const WindowPlan mem_win(ci_left, {NamedExpression("$w", win_fn)});
+  const WindowPlan spill_win(ci_left, {NamedExpression("$w", win_fn)},
+                             WindowMemoryPolicy{.memory_budget_bytes = 64,
+                                                .spill_partition_count = 4});
+
+  EXPECT_FALSE(mem_win.SpillCapable());
+  EXPECT_EQ(mem_win.OrderCollation(), Collation::kCaseInsensitive);
+  EXPECT_EQ(mem_win.OrderCollationAt(0), Collation::kCaseInsensitive);
+  EXPECT_TRUE(spill_win.SpillCapable());
+  EXPECT_EQ(spill_win.OrderCollation(), Collation::kNone);
+  EXPECT_EQ(spill_win.OrderCollationAt(0), Collation::kNone);
+}
+
+TEST(CollationPropertyTest, FullScanAndPinnedIndexScanOrderCollation) {
+  constexpr auto kCiTag = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  auto db = Database::Create("coll_prop-" + RandomString()).MoveValue();
+  {
+    TransactionContext wtx = db->BeginContext();
+    Column ci_pk("code", ValueType::kVarChar,
+                 Constraint(Constraint::kPrimaryKey));
+    ci_pk.SetCollation(kCiTag);
+    ASSIGN_OR_ASSERT_FAIL(Table, ci_tbl,
+                          db->CreateTable(wtx, Schema("ci_fs", {ci_pk})));
+    for (const char* s : {"a", "B", "c"}) {
+      ASSERT_SUCCESS(ci_tbl.Insert(wtx.txn_, Row({Value(s)})).GetStatus());
+    }
+
+    Column id_pk("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    Column ci_uq("code", ValueType::kVarChar, Constraint(Constraint::kUnique));
+    ci_uq.SetNotNull(true);
+    ci_uq.SetCollation(kCiTag);
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, two_tbl, db->CreateTable(wtx, Schema("two_cl", {id_pk, ci_uq})));
+    ASSERT_SUCCESS(
+        two_tbl.Insert(wtx.txn_, Row({Value(int64_t{1}), Value("a")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        two_tbl.Insert(wtx.txn_, Row({Value(int64_t{2}), Value("B")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        two_tbl.Insert(wtx.txn_, Row({Value(int64_t{3}), Value("c")}))
+            .GetStatus());
+
+    Column col_a("a", ValueType::kInt64);
+    Column col_b("b", ValueType::kVarChar);
+    col_b.SetCollation(kCiTag);
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, pin_tbl, db->CreateTable(wtx, Schema("pin_t", {col_a, col_b})));
+    ASSERT_SUCCESS(
+        pin_tbl.Insert(wtx.txn_, Row({Value(int64_t{1}), Value("a")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateIndex(wtx, "pin_t", IndexSchema("pin_ab", {0, 1})));
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  {
+    TransactionContext stx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(stx, "ci_fs"));
+    ASSERT_SUCCESS(db->RefreshStatistics(stx, "two_cl"));
+    ASSERT_SUCCESS(db->RefreshStatistics(stx, "pin_t"));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+
+  TransactionContext rtx = db->BeginContext();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rtx.GetTable("ci_fs"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                          rtx.GetStats("ci_fs"));
+    FullScanPlan fs(*tbl, *st);
+    ASSERT_TRUE(fs.ReportsClusteredOrder());
+    EXPECT_EQ(fs.OrderCollation(), Collation::kCaseInsensitive);
+    EXPECT_EQ(fs.OrderCollationAt(0), Collation::kCaseInsensitive);
+    EXPECT_EQ(fs.OrderCollationAt(1), Collation::kNone);
+    fs.DisableClusteredOrder();
+    EXPECT_EQ(fs.OrderCollation(), Collation::kNone);
+    EXPECT_EQ(fs.OrderCollationAt(0), Collation::kNone);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rtx.GetTable("two_cl"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                          rtx.GetStats("two_cl"));
+    const FullScanPlan fs(*tbl, *st);
+    EXPECT_EQ(fs.ClusteredColumn(), 0);
+    EXPECT_EQ(fs.OrderCollation(), Collation::kNone);
+    EXPECT_TRUE(
+        fs.IsOrderedBy({ColumnValueExp(ColumnName("two_cl", "id"))}, {true}));
+    EXPECT_FALSE(
+        fs.IsOrderedBy({ColumnValueExp(ColumnName("two_cl", "code"))}, {true}));
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rtx.GetTable("pin_t"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                          rtx.GetStats("pin_t"));
+    const Index& idx = tbl->GetIndex(0);
+    const std::vector<Value> pin{Value(int64_t{1})};
+    const std::vector<ColumnName> prov{ColumnName("pin_t", "b")};
+    const Plan is_plan = std::make_shared<IndexScanPlan>(
+        *tbl, idx, *st, pin, pin, true, nullptr, prov);
+    const Plan ios_plan = std::make_shared<IndexOnlyScanPlan>(
+        *tbl, idx, *st, pin, pin, true, nullptr, prov);
+
+    const auto make_req = [](std::vector<ColumnName> ord,
+                             std::vector<std::string> colls) {
+      PhysicalProperties pp;
+      pp.sort_ascending.assign(ord.size(), true);
+      pp.ordering = std::move(ord);
+      pp.sort_collations = std::move(colls);
+      return pp;
+    };
+
+    for (const Plan& scan : {is_plan, ios_plan}) {
+      EXPECT_TRUE(SatisfiesOrderingCollation(
+          scan, make_req({ColumnName("pin_t", "b")}, {"und:ci"})));
+      EXPECT_FALSE(SatisfiesOrderingCollation(
+          scan, make_req({ColumnName("pin_t", "b")}, {""})));
+      EXPECT_TRUE(SatisfiesOrderingCollation(
+          scan, make_req({ColumnName("pin_t", "a"), ColumnName("pin_t", "b")},
+                         {"", "und:ci"})));
+      EXPECT_FALSE(SatisfiesOrderingCollation(
+          scan, make_req({ColumnName("pin_t", "a"), ColumnName("pin_t", "b")},
+                         {"", ""})));
+      EXPECT_TRUE(SatisfiesOrderingCollation(
+          scan, make_req({ColumnName("pin_t", "a"), ColumnName("pin_t", "b")},
+                         {"und:ci", "und:ci"})));
+
+      const Plan distinct = std::make_shared<DistinctPlan>(scan);
+      EXPECT_TRUE(SatisfiesOrderingCollation(
+          distinct,
+          make_req({ColumnName("pin_t", "a"), ColumnName("pin_t", "b")},
+                   {"", "und:ci"})));
+      EXPECT_FALSE(SatisfiesOrderingCollation(
+          distinct,
+          make_req({ColumnName("pin_t", "a"), ColumnName("pin_t", "b")},
+                   {"und:ci", ""})));
+      EXPECT_FALSE(SatisfiesOrderingCollation(
+          distinct,
+          make_req({ColumnName("pin_t", "a"), ColumnName("pin_t", "b")},
+                   {"", ""})));
+
+      const Plan renamed =
+          std::make_shared<RelationRenamePlan>(scan, "al", "pin_t");
+      EXPECT_TRUE(SatisfiesOrderingCollation(
+          renamed, make_req({ColumnName("al", "a"), ColumnName("al", "b")},
+                            {"", "und:ci"})));
+      EXPECT_FALSE(SatisfiesOrderingCollation(
+          renamed,
+          make_req({ColumnName("al", "a"), ColumnName("al", "b")}, {"", ""})));
+
+      const Plan projected = std::make_shared<ProjectionPlan>(
+          renamed,
+          std::vector<NamedExpression>{
+              NamedExpression("pa", ColumnValueExp(ColumnName("al", "a"))),
+              NamedExpression("pb", ColumnValueExp(ColumnName("al", "b")))});
+      EXPECT_TRUE(SatisfiesOrderingCollation(
+          projected, make_req({ColumnName("", "pa"), ColumnName("", "pb")},
+                              {"", "und:ci"})));
+      EXPECT_FALSE(SatisfiesOrderingCollation(
+          projected,
+          make_req({ColumnName("", "pa"), ColumnName("", "pb")}, {"", ""})));
+    }
+  }
+  ASSERT_SUCCESS(rtx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

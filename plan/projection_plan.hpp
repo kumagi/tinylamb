@@ -69,6 +69,8 @@ class ProjectionPlan : public PlanBase {
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
     return src_->OrderCollationAt(key_index);
   }
+  [[nodiscard]] size_t PinnedOrderSkip(
+      const std::vector<Expression>& expressions) const override;
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 

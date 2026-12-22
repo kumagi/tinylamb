@@ -3100,23 +3100,28 @@ bool SatisfiesOrderingCollation(const Plan& plan, const PP& req) {
   }
   const bool fallback_ci =
       CollationFromName(req.collation) == Collation::kCaseInsensitive;
+  const size_t skip =
+      req.ordering.empty()
+          ? 0
+          : std::min(req.ordering.size(),
+                     plan->PinnedOrderSkip(OrderingExprs(req.ordering)));
   if (!req.sort_collations.empty()) {
     const size_t n = std::max(req.ordering.size(), req.sort_collations.size());
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = skip; i < n; ++i) {
       const bool want_ci = i < req.sort_collations.size()
                                ? (CollationFromName(req.sort_collations[i]) ==
                                   Collation::kCaseInsensitive)
                                : fallback_ci;
-      if ((plan->OrderCollationAt(i) == Collation::kCaseInsensitive) !=
+      if ((plan->OrderCollationAt(i - skip) == Collation::kCaseInsensitive) !=
           want_ci) {
         return false;
       }
     }
     return true;
   }
-  if (req.ordering.size() > 1) {
-    for (size_t i = 0; i < req.ordering.size(); ++i) {
-      if ((plan->OrderCollationAt(i) == Collation::kCaseInsensitive) !=
+  if (!req.ordering.empty()) {
+    for (size_t i = skip; i < req.ordering.size(); ++i) {
+      if ((plan->OrderCollationAt(i - skip) == Collation::kCaseInsensitive) !=
           fallback_ci) {
         return false;
       }

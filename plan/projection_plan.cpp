@@ -271,14 +271,13 @@ bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
                                  const Bools& ascending) const {
   return IsOrderedBy(expressions, ascending, {});
 }
-bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
-                                 const Bools& ascending,
-                                 const OptBools& nulls_first) const {
-  if (expressions.size() != ascending.size() ||
-      (!nulls_first.empty() && nulls_first.size() != expressions.size())) {
-    return false;
-  }
-  const std::string_view src_rel = src_->GetSchema().Name();
+namespace {
+
+bool TranslateOrderExprs(const Exprs& expressions,
+                         const std::vector<NamedExpression>& columns,
+                         const Schema& output_schema, const Schema& src_schema,
+                         Exprs* child_exprs) {
+  const std::string_view src_rel = src_schema.Name();
   const auto eq = [&](const ColumnName& req, const ColumnName& cand, bool fb) {
     return cand.name == req.name &&
            (req.schema.empty() ||
@@ -286,8 +285,8 @@ bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
                  ? cand.schema == req.schema
                  : (fb && !src_rel.empty() && src_rel == req.schema)));
   };
-  Exprs child_exprs;
-  child_exprs.reserve(expressions.size());
+  child_exprs->clear();
+  child_exprs->reserve(expressions.size());
   for (const Expression& expr : expressions) {
     if (!expr) {
       return false;
@@ -299,12 +298,12 @@ bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
       const auto touched = expr->TouchedColumns();
       const bool shadowed_expr =
           std::ranges::any_of(touched, [&](const ColumnName& tc) {
-            for (size_t i = 0; i < columns_.size(); ++i) {
-              const ColumnName& out_n = output_schema_.GetColumn(i).Name();
-              if (!eq(tc, out_n, columns_[i].name.empty())) {
+            for (size_t i = 0; i < columns.size(); ++i) {
+              const ColumnName& out_n = output_schema.GetColumn(i).Name();
+              if (!eq(tc, out_n, columns[i].name.empty())) {
                 continue;
               }
-              const Expression& ce = columns_[i].expression;
+              const Expression& ce = columns[i].expression;
               if (!ce || ce->Type() != TypeTag::kColumnValue ||
                   !eq(tc, ce->AsColumnValue().GetColumnName(), true)) {
                 return true;
@@ -315,7 +314,7 @@ bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
       if (shadowed_expr) {
         return false;
       }
-      child_exprs.push_back(expr);
+      child_exprs->push_back(expr);
       continue;
     }
     const ColumnName& req = expr->AsColumnValue().GetColumnName();
@@ -331,28 +330,54 @@ bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
       }
       return true;
     };
-    for (size_t i = 0; i < columns_.size(); ++i) {
-      const ColumnName& out_n = output_schema_.GetColumn(i).Name();
+    for (size_t i = 0; i < columns.size(); ++i) {
+      const ColumnName& out_n = output_schema.GetColumn(i).Name();
       shadowed = shadowed || out_n.name == req.name;
-      if (!rec(out_n, columns_[i].name.empty(), columns_[i].expression)) {
+      if (!rec(out_n, columns[i].name.empty(), columns[i].expression)) {
         return false;
       }
     }
-    if (!matched && !std::ranges::all_of(columns_, [&](const auto& c) {
+    if (!matched && !std::ranges::all_of(columns, [&](const auto& c) {
           const auto& e = c.expression;
           return !e || e->Type() != TypeTag::kColumnValue ||
                  rec(e->AsColumnValue().GetColumnName(), true, e);
         })) {
       return false;
     }
-    if (!matched && (shadowed || src_->GetSchema().Offset(req) < 0)) {
+    if (!matched && (shadowed || src_schema.Offset(req) < 0)) {
       return false;
     }
-    child_exprs.push_back(std::move(translated));
+    child_exprs->push_back(std::move(translated));
+  }
+  return true;
+}
+
+}  // namespace
+
+bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
+                                 const Bools& ascending,
+                                 const OptBools& nulls_first) const {
+  if (expressions.size() != ascending.size() ||
+      (!nulls_first.empty() && nulls_first.size() != expressions.size())) {
+    return false;
+  }
+  Exprs child_exprs;
+  if (!TranslateOrderExprs(expressions, columns_, output_schema_,
+                           src_->GetSchema(), &child_exprs)) {
+    return false;
   }
   return nulls_first.empty()
              ? src_->IsOrderedBy(child_exprs, ascending)
              : src_->IsOrderedBy(child_exprs, ascending, nulls_first);
+}
+
+size_t ProjectionPlan::PinnedOrderSkip(const Exprs& expressions) const {
+  Exprs child_exprs;
+  if (!TranslateOrderExprs(expressions, columns_, output_schema_,
+                           src_->GetSchema(), &child_exprs)) {
+    return 0;
+  }
+  return src_->PinnedOrderSkip(child_exprs);
 }
 
 void ProjectionPlan::Dump(std::ostream& o, int indent) const {

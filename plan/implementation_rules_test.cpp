@@ -29,6 +29,7 @@
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/bitmap_scan_plan.hpp"
 #include "plan/cascades.hpp"
 #include "plan/empty_plan.hpp"
@@ -42,6 +43,7 @@
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
+#include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
@@ -1339,6 +1341,139 @@ TEST_F(ImplementationRulesTest, BitmapAndAndOrSumPerIndexRangeRows) {
   EXPECT_GE(bm_and->AccessRowCount(), 150U);
   ASSERT_NE(bm_or, nullptr);
   EXPECT_LT(bm_or->AccessRowCount(), 200U);
+}
+
+TEST_F(ImplementationRulesTest,
+       MergeJoinAggregationAndSortDistinctCheckPerKeyCollation) {
+  constexpr auto kCiTag = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const auto make_schema = [&](const std::string& rel) {
+    Column a("a", ValueType::kVarChar);
+    Column b("b", ValueType::kVarChar);
+    b.SetCollation(kCiTag);
+    return Schema(rel, {a, b});
+  };
+  const Schema lsc = make_schema("l");
+  const Schema rsc = make_schema("r");
+  const Plan lleaf = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan rleaf = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Expression la = ColumnValueExp(ColumnName("l", "a"));
+  const Expression lb = ColumnValueExp(ColumnName("l", "b"));
+  const Expression ra = ColumnValueExp(ColumnName("r", "a"));
+  const Expression rb = ColumnValueExp(ColumnName("r", "b"));
+
+  const Plan l_swapped = std::make_shared<SortPlan>(
+      lleaf, std::vector<SortKey>{{la, true, true, Collation::kCaseInsensitive},
+                                  {lb, true, true, Collation::kNone}});
+  const Plan l_matching = std::make_shared<SortPlan>(
+      lleaf,
+      std::vector<SortKey>{{la, true, true, Collation::kNone},
+                           {lb, true, true, Collation::kCaseInsensitive}});
+  const Plan r_matching = std::make_shared<SortPlan>(
+      rleaf,
+      std::vector<SortKey>{{ra, true, true, Collation::kNone},
+                           {rb, true, true, Collation::kCaseInsensitive}});
+  const auto bp = [](Plan p) {
+    BestPlan b;
+    b.plan = std::move(p);
+    b.cost = 10.0;
+    b.estimated_rows = 100.0;
+    return b;
+  };
+  const RuleContext rctx;
+
+  {
+    Memo m;
+    const GroupId g = m.Build({"l", "r"});
+    const Expression pred =
+        BinaryExpressionExp(MakeEq("l", "a", "r", "a"), BinaryOperation::kAnd,
+                            MakeEq("l", "b", "r", "b"));
+    const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                               .children = {0, 1},
+                               .predicate = pred};
+
+    const auto bad_alts = FindRule("merge_join")
+                              .Apply(m, g, le, {bp(l_swapped), bp(r_matching)},
+                                     PhysicalProperties{}, rctx);
+    const auto ok_alts = FindRule("merge_join")
+                             .Apply(m, g, le, {bp(l_matching), bp(r_matching)},
+                                    PhysicalProperties{}, rctx);
+
+    ASSERT_EQ(bad_alts.size(), 1U);
+    const auto* bad_mj =
+        dynamic_cast<const MergeJoinPlan*>(bad_alts[0].plan.get());
+    ASSERT_NE(bad_mj, nullptr);
+    EXPECT_NE(bad_mj->Left().get(), l_swapped.get());
+    EXPECT_EQ(bad_mj->Left()->OrderCollationAt(0), Collation::kNone);
+    EXPECT_EQ(bad_mj->Left()->OrderCollationAt(1), Collation::kCaseInsensitive);
+    EXPECT_EQ(bad_mj->Right().get(), r_matching.get());
+
+    ASSERT_EQ(ok_alts.size(), 1U);
+    const auto* ok_mj =
+        dynamic_cast<const MergeJoinPlan*>(ok_alts[0].plan.get());
+    ASSERT_NE(ok_mj, nullptr);
+    EXPECT_EQ(ok_mj->Left().get(), l_matching.get());
+  }
+
+  {
+    Memo m;
+    const GroupId gl = m.Build({"l"});
+    const GroupId ga = m.EnsureDerivedGroup({"l"}, "agg");
+    const LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gl},
+        .target_list = {
+            NamedExpression("a", la), NamedExpression("b", lb),
+            NamedExpression("cnt", AggregateExpressionExp(
+                                       AggregationType::kCount,
+                                       ConstantValueExp(Value(int64_t{1}))))},
+        .grouping_sets = {la, lb}};
+    const auto has_stream = [](const std::vector<PlanAlternative>& alts) {
+      return std::ranges::any_of(alts, [](const PlanAlternative& a) {
+        return dynamic_cast<const StreamAggregatePlan*>(a.plan.get()) !=
+               nullptr;
+      });
+    };
+
+    const auto bad_alts =
+        FindRule("aggregation")
+            .Apply(m, ga, le, {bp(l_swapped)}, PhysicalProperties{}, rctx);
+    const auto ok_alts =
+        FindRule("aggregation")
+            .Apply(m, ga, le, {bp(l_matching)}, PhysicalProperties{}, rctx);
+
+    EXPECT_FALSE(has_stream(bad_alts));
+    EXPECT_TRUE(has_stream(ok_alts));
+  }
+
+  {
+    Memo m;
+    const GroupId gl = m.Build({"l"});
+    const GroupId gd = m.EnsureDerivedGroup({"l"}, "dist");
+    const LogicalExpression le{.operation = LogicalOperator::kDistinct,
+                               .children = {gl}};
+
+    const auto bad_alts =
+        FindRule("sort_distinct")
+            .Apply(m, gd, le, {bp(l_swapped)}, PhysicalProperties{}, rctx);
+    const auto ok_alts =
+        FindRule("sort_distinct")
+            .Apply(m, gd, le, {bp(l_matching)}, PhysicalProperties{}, rctx);
+
+    ASSERT_EQ(bad_alts.size(), 1U);
+    const auto* bad_sd =
+        dynamic_cast<const SortDistinctPlan*>(bad_alts[0].plan.get());
+    ASSERT_NE(bad_sd, nullptr);
+    EXPECT_NE(bad_sd->Child().get(), l_swapped.get());
+    EXPECT_EQ(bad_sd->Child()->OrderCollationAt(0), Collation::kNone);
+    EXPECT_EQ(bad_sd->Child()->OrderCollationAt(1),
+              Collation::kCaseInsensitive);
+
+    ASSERT_EQ(ok_alts.size(), 1U);
+    const auto* ok_sd =
+        dynamic_cast<const SortDistinctPlan*>(ok_alts[0].plan.get());
+    ASSERT_NE(ok_sd, nullptr);
+    EXPECT_EQ(ok_sd->Child().get(), l_matching.get());
+  }
 }
 
 }  // namespace

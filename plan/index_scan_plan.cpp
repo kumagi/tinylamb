@@ -569,12 +569,19 @@ size_t IndexPinnedSkip(const Schema& sc, const Index& idx, const Vals& lo,
   return skip;
 }
 
-Collation IndexOrderCollation(const Schema& sc, std::span<const CN> ord) {
-  return rg::any_of(ord,
-                    [&](const CN& c) {
-                      const int o = sc.Offset(c);
-                      return o >= 0 && IsCi(sc.GetColumn(ToSz(o)));
-                    })
+Collation IndexOrderCollation(const Schema& sc, const Index& idx,
+                              std::span<const CN> ord) {
+  return rg::any_of(
+             ord,
+             [&](const CN& c) {
+               const size_t kp = FindIndexKeyPos(sc, idx, c);
+               if (kp < idx.sc_.key_.size() &&
+                   idx.sc_.KeyCollation(kp) == Collation::kCaseInsensitive) {
+                 return true;
+               }
+               const int o = sc.Offset(c);
+               return o >= 0 && IsCi(sc.GetColumn(ToSz(o)));
+             })
              ? Collation::kCaseInsensitive
              : Collation::kNone;
 }
@@ -774,7 +781,8 @@ bool IndexScanPlan::IsOrderedBy(const Exprs& expressions,
 }
 
 Collation IndexScanPlan::OrderCollation() const {
-  return plan_detail::IndexOrderCollation(table_.GetSchema(), provided_order_);
+  return plan_detail::IndexOrderCollation(table_.GetSchema(), index_,
+                                          provided_order_);
 }
 
 Collation IndexScanPlan::OrderCollationAt(size_t key_index) const {
@@ -782,8 +790,15 @@ Collation IndexScanPlan::OrderCollationAt(size_t key_index) const {
     return Collation::kNone;
   }
   return plan_detail::IndexOrderCollation(
-      table_.GetSchema(),
+      table_.GetSchema(), index_,
       std::span<const ColumnName>(&provided_order_[key_index], 1));
+}
+
+size_t IndexScanPlan::PinnedOrderSkip(const Exprs& expressions) const {
+  return point_ranges_.empty()
+             ? plan_detail::IndexPinnedSkip(table_.GetSchema(), index_,
+                                            begin_key_, end_key_, expressions)
+             : 0;
 }
 
 void IndexScanPlan::Dump(std::ostream& o, int /*indent*/) const {
