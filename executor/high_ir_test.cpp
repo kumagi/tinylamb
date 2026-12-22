@@ -14097,45 +14097,65 @@ TEST(HighProgramTest, LambFactsEpistemicWrappersAndLattices) {
   static_assert(!std::is_constructible_v<Proven<size_t>, Estimate<size_t>>);
   static_assert(!std::is_constructible_v<Proven<size_t>, Guard<size_t>>);
 
-  using T = FreqScopeTag;
-  const std::array<FreqScope, 12> scopes{
-      FreqScope{T::kStatic},
-      FreqScope{T::kQuery},
-      FreqScope{T::kBlock},
-      FreqScope{T::kSubRegion},
-      FreqScope::Dict(1, 10),
-      FreqScope::Dict(1, 11),
-      FreqScope::Dict(2, 10),
-      FreqScope::Dict(uint64_t{1} << 40, uint64_t{1} << 41),
-      FreqScope{T::kRun},
-      FreqScope{T::kTile},
-      FreqScope{T::kWord64},
-      FreqScope{T::kRow},
+  using T = TemporalRank;
+  const std::array<FreqScope, 15> scopes{
+      FreqScope::Uniform(T::kStatic),
+      FreqScope::Uniform(T::kQuery),
+      FreqScope::Uniform(T::kBlock),
+      FreqScope::Uniform(T::kSubRegion),
+      FreqScope::Dict(0, 1, 10),
+      FreqScope::Dict(1, 1, 10),
+      FreqScope::Dict(0, 1, 11),
+      FreqScope::Dict(0, 2, 10),
+      FreqScope::Dict(0, uint64_t{1} << 40, uint64_t{1} << 41),
+      FreqScope::Run(0, 0),
+      FreqScope::Run(1, 0),
+      FreqScope::Uniform(T::kTile),
+      FreqScope::Uniform(T::kWord64),
+      FreqScope::Uniform(T::kRow),
+      FreqScope::Row(),
   };
 
   EXPECT_EQ(Proven<size_t>(0).value, 0U);
   EXPECT_EQ(Guard<int>(7), Guard<int>(7));
   EXPECT_NE(Estimate<size_t>(3), Estimate<size_t>(4));
-  EXPECT_EQ(FreqScope::Join(FreqScope::Dict(1, 10), FreqScope::Dict(1, 10)),
-            FreqScope::Dict(1, 10));
-  EXPECT_EQ(FreqScope::Join(FreqScope::Dict(1, 10), FreqScope::Dict(1, 11)),
-            FreqScope{T::kTile});
-  EXPECT_EQ(FreqScope::Join(FreqScope::Dict(1, 10), FreqScope::Dict(2, 10)),
-            FreqScope{T::kTile});
-  EXPECT_EQ(FreqScope::Join(FreqScope::Dict(1, 10), FreqScope{T::kRun}),
-            FreqScope{T::kTile});
-  EXPECT_EQ(FreqScope::Dict(1, 10) <=> FreqScope{T::kRun},
+  EXPECT_EQ(
+      FreqScope::Join(FreqScope::Dict(0, 1, 10), FreqScope::Dict(0, 1, 10)),
+      FreqScope::Dict(0, 1, 10));
+  EXPECT_EQ(
+      FreqScope::Join(FreqScope::Dict(0, 1, 10), FreqScope::Dict(1, 1, 10)),
+      (FreqScope{T::kSubRegion, IndexFiber::Row()}));
+  EXPECT_EQ(
+      FreqScope::Join(FreqScope::Dict(0, 1, 10), FreqScope::Dict(0, 1, 11)),
+      (FreqScope{T::kSubRegion, IndexFiber::Row()}));
+  EXPECT_EQ(
+      FreqScope::Join(FreqScope::Dict(0, 1, 10), FreqScope::Dict(0, 2, 10)),
+      (FreqScope{T::kSubRegion, IndexFiber::Row()}));
+  EXPECT_EQ(FreqScope::Join(FreqScope::Dict(0, 1, 10), FreqScope::Run(0, 0)),
+            (FreqScope{T::kSubRegion, IndexFiber::Row()}));
+  EXPECT_EQ(FreqScope::Join(FreqScope::Run(0, 0), FreqScope::Run(1, 0)),
+            (FreqScope{T::kSubRegion, IndexFiber::Row()}));
+  EXPECT_EQ(
+      FreqScope::Join(FreqScope::Dict(0, 1, 10), FreqScope::Uniform(T::kTile)),
+      FreqScope::Dict(0, 1, 10, T::kTile));
+  EXPECT_EQ(FreqScope::Dict(0, 1, 10) <=> FreqScope::Run(0, 0),
             std::partial_ordering::unordered);
-  EXPECT_EQ(FreqScope::Dict(1, 10) <=> FreqScope::Dict(1, 11),
+  EXPECT_EQ(FreqScope::Dict(0, 1, 10) <=> FreqScope::Dict(0, 1, 11),
             std::partial_ordering::unordered);
-  EXPECT_LT(FreqScope{T::kSubRegion}, FreqScope::Dict(1, 10));
-  EXPECT_LT(FreqScope{T::kSubRegion}, FreqScope{T::kRun});
-  EXPECT_LT(FreqScope::Dict(1, 10), FreqScope{T::kTile});
-  EXPECT_LT(FreqScope{T::kTile}, FreqScope{T::kWord64});
-  EXPECT_LT(FreqScope{T::kWord64}, FreqScope{T::kRow});
-  const FreqScope noisy_query{T::kQuery, 99, 123};
-  EXPECT_EQ(noisy_query, FreqScope{T::kQuery});
-  EXPECT_EQ(FreqScope::Join(noisy_query, FreqScope{T::kStatic}).dict_id, 0U);
+  EXPECT_EQ(FreqScope::Dict(0, 1, 10) <=> FreqScope::Uniform(T::kTile),
+            std::partial_ordering::unordered);
+  EXPECT_LT(FreqScope::Uniform(T::kSubRegion), FreqScope::Dict(0, 1, 10));
+  EXPECT_LT(FreqScope::Uniform(T::kSubRegion), FreqScope::Run(0, 0));
+  EXPECT_LT(FreqScope::Dict(0, 1, 10), FreqScope::Row());
+  EXPECT_LT(FreqScope::Uniform(T::kTile), FreqScope::Uniform(T::kWord64));
+  EXPECT_LT(FreqScope::Uniform(T::kWord64), FreqScope::Uniform(T::kRow));
+  EXPECT_LT(FreqScope::Uniform(T::kRow), FreqScope::Row());
+  const FreqScope noisy_query{T::kQuery,
+                              IndexFiber{IndexFiberKind::kUniform, 7, 99, 123}};
+  EXPECT_EQ(noisy_query, FreqScope::Uniform(T::kQuery));
+  EXPECT_EQ(
+      FreqScope::Join(noisy_query, FreqScope::Uniform(T::kStatic)).fiber.id,
+      0U);
   for (const auto& a : scopes) {
     EXPECT_EQ(FreqScope::Join(a, a), a);
     for (const auto& b : scopes) {

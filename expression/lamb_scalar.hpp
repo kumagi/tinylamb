@@ -799,7 +799,7 @@ struct LambScalar {
     }
     // Single forward pass: G1 value_scope vs safe_scope and error/fatal flags.
     auto join_tag = [](FreqScopeTag a, FreqScopeTag b) noexcept {
-      return FreqScope::Join(FreqScope{a}, FreqScope{b}).tag;
+      return FreqScope::JoinRank(a, b);
     };
     auto binding_tag = [](BindingScope s) noexcept {
       switch (s) {

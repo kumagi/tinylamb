@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -1575,7 +1576,8 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
   EXPECT_FALSE(PlanDictFunctorLut(partial, true, false).eligible);
   EXPECT_TRUE(PlanDictFunctorLut(partial, true, true).eligible);
 
-  // C2: incomparable kDict(id,gen) vs kRun joins to kTile.
+  // C2: incomparable Dict(col=0, id, gen) vs Run(col=1, 0) joins to a
+  // row-varying fiber (never kTile), so it is not hoisted above row level.
   const LambScalar two_in{
       {{Kind::kInput, 0}, {Kind::kInput, 1}, {Kind::kBinary, 0, 1, Op::kAdd}},
   };
@@ -1588,8 +1590,10 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
   };
   const auto hoist = PlanScopeHoist(two_in, c2_in);
   ASSERT_EQ(hoist.scopes.size(), 3U);
-  EXPECT_EQ(hoist.scopes[2].tag, FreqScopeTag::kTile);
-  EXPECT_EQ(hoist.observe_err_on_active_only[2], 1U);
+  EXPECT_EQ(hoist.scopes[2].rank, TemporalRank::kSubRegion);
+  EXPECT_EQ(hoist.scopes[2].fiber, IndexFiber::Row());
+  EXPECT_TRUE(hoist.scopes[2].IsRowVarying());
+  EXPECT_EQ(hoist.observe_err_on_active_only[2], 0U);
 
   // C3: kFsst empty-only, kAlp requires exception patch path, dict checks
   // collation.
@@ -1704,15 +1708,133 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
       false, false, 64, 0, 0, 0, 8);
   EXPECT_NE(PlanDictCodeJoin(dict_zero_id, dict_zero_id, 1000).strategy,
             DictJoinStrategy::kDirectCodeCompare);
-  EXPECT_EQ(PlanScopeHoist(two_in, std::array{dict_zero_id, dict_zero_id})
-                .scopes[0]
-                .tag,
-            FreqScopeTag::kRow);
+  EXPECT_EQ(
+      PlanScopeHoist(two_in, std::array{dict_zero_id, dict_zero_id}).scopes[0],
+      FreqScope::Row());
 
   // L14: refuses non-duplicable or unguarded error-bearing expressions.
   EXPECT_FALSE(ShouldRematAcrossCut(false, true, true, 1.0, 4.0, 4.0));
   EXPECT_FALSE(ShouldRematAcrossCut(true, false, false, 1.0, 4.0, 4.0));
   EXPECT_TRUE(ShouldRematAcrossCut(true, false, true, 1.0, 2.0, 2.0, 1.0));
+}
+
+TEST(StageOptTest, FreqScopeProductLatticeAndPlanScopeHoist) {
+  const CodecDesc shared_dict = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kInt64, BlockVisibility::kAllVisible,
+      false, false, 64, 0, 42, 3, 8);
+  const CodecDesc rle_col = BindPaxCodecDesc(
+      PaxChunk::Scheme::kRle, ValueType::kInt64, BlockVisibility::kAllVisible);
+  const CodecDesc flat_col =
+      BindPaxCodecDesc(PaxChunk::Scheme::kPlain, ValueType::kInt64,
+                       BlockVisibility::kAllVisible);
+  const CodecDesc const_str =
+      BindPaxCodecDesc(PaxChunk::Scheme::kConst, ValueType::kVarChar,
+                       BlockVisibility::kAllVisible);
+  const LambScalar two_in{
+      {{Kind::kInput, 0}, {Kind::kInput, 1}, {Kind::kBinary, 0, 1, Op::kAdd}},
+  };
+  const LambScalar same_dict_add{
+      {{Kind::kInput, 0},
+       {Kind::kFrameSlot, 0, 0},
+       {Kind::kBinary, 0, 1, Op::kAdd}},
+  };
+  LambScalar masked_const;
+  masked_const.code = {
+      {Kind::kInput, 0},
+      {Kind::kImm, 0},
+      {Kind::kBinary, 0, 1, Op::kGreaterThan},
+      LambScalar::Inst::MakeMask(LambScalar::MaskOp::kIsTrue, 2),
+      {Kind::kFrameSlot, 0, 0},
+      {Kind::kBinary, 4, 1, Op::kAdd},
+      {Kind::kSelect, 2, 0},
+  };
+  masked_const.masks = {0, 0, 0, 0, 0, 4, 0};
+  masked_const.extra_operands = {5, 1};
+  masked_const.imm_words = {1};
+  masked_const.SyncSlotCounts();
+  ASSERT_TRUE(masked_const.Valid());
+  const LambScalar fatal_const{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kVarChar,
+        {},
+        ScalarFunctionId::kUpper,
+        1}},
+  };
+  ASSERT_TRUE(fatal_const.Valid());
+  LambScalar in_set_prog;
+  in_set_prog.code = {
+      LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0, 0,
+                                    VT::kInt64),
+      {Kind::kInput, 0},
+      {Kind::kInSet, 1, 0, {}, VT::kInt64},
+  };
+  in_set_prog.SyncSlotCounts();
+  ASSERT_TRUE(in_set_prog.Valid());
+
+  const auto two_dict =
+      PlanScopeHoist(two_in, std::array{shared_dict, shared_dict});
+  const auto two_rle = PlanScopeHoist(two_in, std::array{rle_col, rle_col});
+  const auto one_dict = PlanScopeHoist(same_dict_add, std::array{shared_dict});
+  const auto masked = PlanScopeHoist(masked_const, std::array{flat_col});
+  const auto masked_dict =
+      PlanScopeHoist(masked_const, std::array{shared_dict});
+  const auto fatal = PlanScopeHoist(fatal_const, std::array{const_str});
+  const auto in_set = PlanScopeHoist(in_set_prog, std::array{shared_dict});
+
+  EXPECT_EQ(two_dict.scopes[2].fiber, IndexFiber::Row());
+  EXPECT_TRUE(two_dict.scopes[2].IsRowVarying());
+  EXPECT_EQ(two_rle.scopes[2].fiber, IndexFiber::Row());
+  EXPECT_TRUE(two_rle.scopes[2].IsRowVarying());
+  EXPECT_EQ(one_dict.scopes[2], FreqScope::Dict(0, 42, 3));
+  EXPECT_FALSE(one_dict.scopes[2].IsRowVarying());
+  EXPECT_EQ(one_dict.observe_err_on_active_only[2], 1U);
+  EXPECT_EQ(masked.scopes[3], FreqScope::Row());
+  EXPECT_EQ(masked.scopes[5], FreqScope::Row());
+  EXPECT_EQ(masked.observe_err_on_active_only[5], 0U);
+  EXPECT_EQ(masked_dict.scopes[3], FreqScope::Dict(0, 42, 3));
+  EXPECT_EQ(masked_dict.scopes[5], FreqScope::Dict(0, 42, 3));
+  EXPECT_EQ(masked_dict.observe_err_on_active_only[5], 1U);
+  EXPECT_EQ(fatal.scopes[1], FreqScope::Row());
+  EXPECT_EQ(fatal.observe_err_on_active_only[1], 0U);
+  EXPECT_EQ(in_set.scopes[2], FreqScope::Row());
+  EXPECT_EQ(in_set.observe_err_on_active_only[2], 0U);
+}
+
+TEST(StageOptTest, DoubleRangeSignedZeroAndNanSemantics) {
+  const DoubleRange pos_z = DoubleRange::Singleton(0.0);
+  const DoubleRange neg_z = DoubleRange::Singleton(-0.0);
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const DoubleRange nan_a{qnan, qnan, true, false};
+  const DoubleRange nan_b{qnan, qnan, true, false};
+
+  const DoubleRange u_pn = DoubleRange::Union(pos_z, neg_z);
+  const DoubleRange u_np = DoubleRange::Union(neg_z, pos_z);
+  const DoubleRange abs_neg_z = DoubleRange::Abs(neg_z);
+  const DoubleRange abs_neg_span =
+      DoubleRange::Abs(DoubleRange::Finite(-5.0, -0.0));
+  const DoubleRange mul_a = DoubleRange::FromChecked(
+      DoubleRange::Mul(DoubleRange::Finite(-1.0, 1.0), pos_z));
+  const DoubleRange mul_b = DoubleRange::FromChecked(
+      DoubleRange::Mul(pos_z, DoubleRange::Finite(-1.0, 1.0)));
+
+  EXPECT_NE(pos_z, neg_z);
+  EXPECT_EQ(u_pn, u_np);
+  EXPECT_TRUE(std::signbit(u_pn.lo));
+  EXPECT_FALSE(std::signbit(u_pn.hi));
+  EXPECT_EQ(abs_neg_z, pos_z);
+  EXPECT_FALSE(std::signbit(abs_neg_z.lo));
+  EXPECT_FALSE(std::signbit(abs_neg_z.hi));
+  EXPECT_FALSE(std::signbit(abs_neg_span.lo));
+  EXPECT_EQ(abs_neg_span.hi, 5.0);
+  EXPECT_EQ(mul_a, mul_b);
+  EXPECT_TRUE(std::signbit(mul_a.lo));
+  EXPECT_FALSE(std::signbit(mul_a.hi));
+  EXPECT_EQ(nan_a, nan_b);
+  EXPECT_EQ(DoubleRange::Empty(), (DoubleRange{9.0, 2.0, true, true}));
 }
 
 }  // namespace

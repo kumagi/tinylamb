@@ -3,6 +3,7 @@
 #define TINYLAMB_EXPRESSION_LAMB_FACTS_HPP
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <compare>
 #include <cstdint>
@@ -36,81 +37,157 @@ struct Estimate {
   constexpr bool operator==(const Estimate&) const = default;
 };
 
-// G1: evaluation-frequency partial-order lattice (8 ranks, 9 tags):
-//   kStatic < kQuery < kBlock < kSubRegion < {kDict(id, gen), kRun}
-//           < kTile < kWord64 < kRow.
-// kDict and kRun (and kDict values with different (dict_id, gen)) are
-// incomparable; their least upper bound is kTile.
-enum class FreqScopeTag : uint8_t {
+// G1: evaluation-frequency product lattice `TemporalRank x IndexFiber` (U4c).
+//   TemporalRank (total order):
+//     kStatic < kQuery < kBlock < kSubRegion < kTile < kWord64 < kRow
+//   IndexFiber (flat lattice):
+//     kUniform < { kDict(col_id, dict_id, gen), kRun(col_id, run_id) } < kRow
+// Distinct columns' dictionaries (even sharing one global (dict_id, gen)),
+// distinct columns' RLE runs, and dict + run all join to IndexFiber::Row(),
+// while a dict/run column joined with a tile-uniform value stays
+// (kTile, Dict/Run(...)) so per-tile LUT/run reuse remains exact.
+enum class TemporalRank : uint8_t {
   kStatic = 0,
   kQuery = 1,
   kBlock = 2,
   kSubRegion = 3,
-  kDict = 4,
-  kRun = 5,
-  kTile = 6,
-  kWord64 = 7,
-  kRow = 8,
+  kTile = 4,
+  kWord64 = 5,
+  kRow = 6,
+};
+
+// Kept as an alias for compact 1-byte temporal rank fields (e.g. InstMeta).
+using FreqScopeTag = TemporalRank;
+
+enum class IndexFiberKind : uint8_t {
+  kUniform = 0,
+  kDict = 1,
+  kRun = 2,
+  kRow = 3,
+};
+
+struct IndexFiber {
+  IndexFiberKind kind{IndexFiberKind::kUniform};
+  uint32_t col_id{};
+  uint64_t id{};   // dict_id for kDict, run_id for kRun.
+  uint64_t gen{};  // dict generation for kDict; 0 otherwise.
+
+  [[nodiscard]] static constexpr IndexFiber Uniform() noexcept {
+    return {IndexFiberKind::kUniform, 0, 0, 0};
+  }
+  [[nodiscard]] static constexpr IndexFiber Dict(uint32_t col, uint64_t dict_id,
+                                                 uint64_t generation) noexcept {
+    return {IndexFiberKind::kDict, col, dict_id, generation};
+  }
+  [[nodiscard]] static constexpr IndexFiber Run(uint32_t col,
+                                                uint64_t run_id) noexcept {
+    return {IndexFiberKind::kRun, col, run_id, 0};
+  }
+  [[nodiscard]] static constexpr IndexFiber Row() noexcept {
+    return {IndexFiberKind::kRow, 0, 0, 0};
+  }
+
+  [[nodiscard]] constexpr IndexFiber Canonical() const noexcept {
+    switch (kind) {
+      case IndexFiberKind::kUniform:
+        return Uniform();
+      case IndexFiberKind::kDict:
+        return Dict(col_id, id, gen);
+      case IndexFiberKind::kRun:
+        return Run(col_id, id);
+      case IndexFiberKind::kRow:
+        return Row();
+    }
+    return Row();
+  }
+
+  [[nodiscard]] constexpr bool operator==(
+      const IndexFiber& other) const noexcept {
+    if (kind != other.kind) return false;
+    if (kind == IndexFiberKind::kDict)
+      return col_id == other.col_id && id == other.id && gen == other.gen;
+    if (kind == IndexFiberKind::kRun)
+      return col_id == other.col_id && id == other.id;
+    return true;
+  }
+
+  [[nodiscard]] constexpr std::partial_ordering operator<=>(
+      const IndexFiber& other) const noexcept {
+    if (*this == other) return std::partial_ordering::equivalent;
+    if (kind == IndexFiberKind::kUniform || other.kind == IndexFiberKind::kRow)
+      return std::partial_ordering::less;
+    if (kind == IndexFiberKind::kRow || other.kind == IndexFiberKind::kUniform)
+      return std::partial_ordering::greater;
+    return std::partial_ordering::unordered;
+  }
+
+  [[nodiscard]] static constexpr IndexFiber Join(IndexFiber a,
+                                                 IndexFiber b) noexcept {
+    if (a == b) return a.Canonical();
+    if (a.kind == IndexFiberKind::kUniform) return b.Canonical();
+    if (b.kind == IndexFiberKind::kUniform) return a.Canonical();
+    return Row();
+  }
 };
 
 struct FreqScope {
-  FreqScopeTag tag{FreqScopeTag::kRow};
-  uint64_t dict_id{};
-  uint64_t gen{};
+  TemporalRank rank{TemporalRank::kRow};
+  IndexFiber fiber{IndexFiber::Row()};
 
-  [[nodiscard]] static constexpr FreqScope Dict(uint64_t id,
-                                                uint64_t generation) noexcept {
-    return {FreqScopeTag::kDict, id, generation};
+  constexpr FreqScope() noexcept = default;
+  constexpr explicit FreqScope(TemporalRank r,
+                               IndexFiber f = IndexFiber::Uniform()) noexcept
+      : rank(r), fiber(f) {}
+
+  [[nodiscard]] static constexpr FreqScope Uniform(TemporalRank r) noexcept {
+    return FreqScope{r, IndexFiber::Uniform()};
+  }
+  [[nodiscard]] static constexpr FreqScope Row() noexcept {
+    return FreqScope{TemporalRank::kRow, IndexFiber::Row()};
+  }
+  [[nodiscard]] static constexpr FreqScope Dict(
+      uint32_t col_id, uint64_t dict_id, uint64_t generation,
+      TemporalRank r = TemporalRank::kSubRegion) noexcept {
+    return FreqScope{r, IndexFiber::Dict(col_id, dict_id, generation)};
+  }
+  [[nodiscard]] static constexpr FreqScope Run(
+      uint32_t col_id, uint64_t run_id,
+      TemporalRank r = TemporalRank::kSubRegion) noexcept {
+    return FreqScope{r, IndexFiber::Run(col_id, run_id)};
   }
 
-  [[nodiscard]] static constexpr uint8_t Rank(FreqScopeTag t) noexcept {
-    switch (t) {
-      case FreqScopeTag::kStatic:
-        return 0;
-      case FreqScopeTag::kQuery:
-        return 1;
-      case FreqScopeTag::kBlock:
-        return 2;
-      case FreqScopeTag::kSubRegion:
-        return 3;
-      case FreqScopeTag::kDict:
-      case FreqScopeTag::kRun:
-        return 4;
-      case FreqScopeTag::kTile:
-        return 5;
-      case FreqScopeTag::kWord64:
-        return 6;
-      case FreqScopeTag::kRow:
-        return 7;
-    }
-    return 7;
+  [[nodiscard]] static constexpr uint8_t Rank(TemporalRank t) noexcept {
+    return static_cast<uint8_t>(t);
+  }
+  [[nodiscard]] static constexpr TemporalRank JoinRank(
+      TemporalRank a, TemporalRank b) noexcept {
+    return Rank(a) >= Rank(b) ? a : b;
+  }
+
+  // True iff the value can vary per row (cannot be hoisted above row level).
+  [[nodiscard]] constexpr bool IsRowVarying() const noexcept {
+    return rank == TemporalRank::kRow || fiber.kind == IndexFiberKind::kRow;
   }
 
   [[nodiscard]] constexpr bool operator==(
       const FreqScope& other) const noexcept {
-    if (tag != other.tag) return false;
-    if (tag != FreqScopeTag::kDict) return true;
-    return dict_id == other.dict_id && gen == other.gen;
+    return rank == other.rank && fiber == other.fiber;
   }
 
   [[nodiscard]] constexpr std::partial_ordering operator<=>(
       const FreqScope& other) const noexcept {
-    if (*this == other) return std::partial_ordering::equivalent;
-    const uint8_t a = Rank(tag);
-    const uint8_t b = Rank(other.tag);
-    if (a < b) return std::partial_ordering::less;
-    if (a > b) return std::partial_ordering::greater;
+    const auto rc = Rank(rank) <=> Rank(other.rank);
+    const auto fc = fiber <=> other.fiber;
+    if (rc == 0 && fc == 0) return std::partial_ordering::equivalent;
+    if (rc <= 0 && fc <= 0) return std::partial_ordering::less;
+    if (rc >= 0 && fc >= 0) return std::partial_ordering::greater;
     return std::partial_ordering::unordered;
   }
 
   [[nodiscard]] static constexpr FreqScope Join(FreqScope a,
                                                 FreqScope b) noexcept {
-    if (a == b) return a.tag == FreqScopeTag::kDict ? a : FreqScope{a.tag};
-    const uint8_t ra = Rank(a.tag);
-    const uint8_t rb = Rank(b.tag);
-    if (ra < rb) return b.tag == FreqScopeTag::kDict ? b : FreqScope{b.tag};
-    if (rb < ra) return a.tag == FreqScopeTag::kDict ? a : FreqScope{a.tag};
-    return FreqScope{FreqScopeTag::kTile};
+    return FreqScope{JoinRank(a.rank, b.rank),
+                     IndexFiber::Join(a.fiber, b.fiber)};
   }
 };
 
@@ -295,6 +372,12 @@ struct IntRange {
     return {std::min(a.lo, b.lo), std::max(a.hi, b.hi), false};
   }
 
+  [[nodiscard]] static constexpr IntRange Intersect(IntRange a,
+                                                    IntRange b) noexcept {
+    if (a.is_empty || b.is_empty) return Empty();
+    return Bounded(std::max(a.lo, b.lo), std::min(a.hi, b.hi));
+  }
+
   [[nodiscard]] static constexpr CheckedIntRange FromWide(
       __int128 low, __int128 high) noexcept {
     if (low > high) return {1, 0, true, true};
@@ -396,10 +479,31 @@ struct DoubleRange {
     if (std::isnan(v)) return Full();
     return {v, v, false, false};
   }
+  // Signed-zero-aware total-order bounds on non-NaN doubles (-0.0 < +0.0) so
+  // Union/Mul/Div stay strictly commutative on {+0.0, -0.0}. NaN widens
+  // conservatively to +/-Inf.
+  [[nodiscard]] static inline double MinBound(double x, double y) noexcept {
+    if (std::isnan(x) || std::isnan(y)) return -kInf;
+    if (x == 0.0 && y == 0.0) {
+      return (std::signbit(x) || std::signbit(y)) ? -0.0 : 0.0;
+    }
+    return x < y ? x : y;
+  }
+  [[nodiscard]] static inline double MaxBound(double x, double y) noexcept {
+    if (std::isnan(x) || std::isnan(y)) return kInf;
+    if (x == 0.0 && y == 0.0) {
+      return (!std::signbit(x) || !std::signbit(y)) ? 0.0 : -0.0;
+    }
+    return x > y ? x : y;
+  }
+
   [[nodiscard]] static inline DoubleRange Finite(double low,
                                                  double high) noexcept {
     if (!std::isfinite(low) || !std::isfinite(high)) return Full();
     if (low > high) return Empty();
+    if (low == 0.0 && high == 0.0) {
+      return {MinBound(low, high), MaxBound(low, high), false, false};
+    }
     return {low, high, false, false};
   }
   [[nodiscard]] static inline DoubleRange FromIntRange(IntRange r) noexcept {
@@ -419,10 +523,9 @@ struct DoubleRange {
                                                 DoubleRange b) noexcept {
     if (a.is_empty) return b;
     if (b.is_empty) return a;
-    if (a.may_be_nan || b.may_be_nan) {
-      return {std::min(a.lo, b.lo), std::max(a.hi, b.hi), true, false};
-    }
-    return {std::min(a.lo, b.lo), std::max(a.hi, b.hi), false, false};
+    const bool nan = a.may_be_nan || b.may_be_nan || std::isnan(a.lo) ||
+                     std::isnan(a.hi) || std::isnan(b.lo) || std::isnan(b.hi);
+    return {MinBound(a.lo, b.lo), MaxBound(a.hi, b.hi), nan, false};
   }
 
   [[nodiscard]] static inline CheckedDoubleRange FromFinite(
@@ -458,8 +561,8 @@ struct DoubleRange {
     if (!std::isfinite(p0) || !std::isfinite(p1) || !std::isfinite(p2) ||
         !std::isfinite(p3))
       return {-kInf, kInf, true, false, false};
-    return FromFinite(std::min(std::min(p0, p1), std::min(p2, p3)),
-                      std::max(std::max(p0, p1), std::max(p2, p3)));
+    return FromFinite(MinBound(MinBound(p0, p1), MinBound(p2, p3)),
+                      MaxBound(MaxBound(p0, p1), MaxBound(p2, p3)));
   }
   [[nodiscard]] static inline CheckedDoubleRange Div(DoubleRange a,
                                                      DoubleRange b) noexcept {
@@ -474,8 +577,8 @@ struct DoubleRange {
     if (!std::isfinite(q0) || !std::isfinite(q1) || !std::isfinite(q2) ||
         !std::isfinite(q3))
       return {-kInf, kInf, true, false, false};
-    return FromFinite(std::min(std::min(q0, q1), std::min(q2, q3)),
-                      std::max(std::max(q0, q1), std::max(q2, q3)));
+    return FromFinite(MinBound(MinBound(q0, q1), MinBound(q2, q3)),
+                      MaxBound(MaxBound(q0, q1), MaxBound(q2, q3)));
   }
   [[nodiscard]] static inline DoubleRange Neg(DoubleRange a) noexcept {
     if (a.is_empty) return Empty();
@@ -483,12 +586,23 @@ struct DoubleRange {
   }
   [[nodiscard]] static inline DoubleRange Abs(DoubleRange a) noexcept {
     if (a.is_empty) return Empty();
-    if (a.lo >= 0.0) return a;
-    if (a.hi <= 0.0) return {-a.hi, -a.lo, a.may_be_nan, false};
-    return {0.0, std::max(-a.lo, a.hi), a.may_be_nan, false};
+    if (std::isnan(a.lo) || std::isnan(a.hi)) return {0.0, kInf, true, false};
+    if (a.lo >= 0.0)
+      return {std::fabs(a.lo), std::fabs(a.hi), a.may_be_nan, false};
+    if (a.hi <= 0.0)
+      return {std::fabs(a.hi), std::fabs(a.lo), a.may_be_nan, false};
+    return {0.0, MaxBound(std::fabs(a.lo), std::fabs(a.hi)), a.may_be_nan,
+            false};
   }
 
-  constexpr bool operator==(const DoubleRange&) const noexcept = default;
+  [[nodiscard]] constexpr bool operator==(
+      const DoubleRange& other) const noexcept {
+    if (is_empty != other.is_empty) return false;
+    if (is_empty) return true;
+    return may_be_nan == other.may_be_nan &&
+           std::bit_cast<uint64_t>(lo) == std::bit_cast<uint64_t>(other.lo) &&
+           std::bit_cast<uint64_t>(hi) == std::bit_cast<uint64_t>(other.hi);
+  }
 };
 
 }  // namespace tinylamb

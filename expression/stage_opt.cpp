@@ -2444,46 +2444,51 @@ ScopeHoistPlan PlanScopeHoist(const LambScalar& program,
   if (!program.Valid()) return plan;
   const size_t n = program.code.size();
   const auto meta = program.Analyze();
-  plan.scopes.assign(n, FreqScope{FreqScopeTag::kRow});
+  plan.scopes.assign(n, FreqScope::Row());
   plan.observe_err_on_active_only.assign(n, 0);
 
   auto input_scope = [&](uint32_t slot) -> FreqScope {
-    if (slot >= input_codecs.size()) return FreqScope{FreqScopeTag::kRow};
+    if (slot >= input_codecs.size()) return FreqScope::Row();
     const CodecDesc& cd = input_codecs[slot];
     switch (cd.canonical_repr) {
       case CanonicalRepr::kConst:
-        return FreqScope{FreqScopeTag::kSubRegion};
+        return FreqScope::Uniform(TemporalRank::kSubRegion);
       case CanonicalRepr::kRle:
-        return FreqScope{FreqScopeTag::kRun};
+        return FreqScope::Run(slot, /*run_id=*/0, TemporalRank::kSubRegion);
       case CanonicalRepr::kDictCodes:
         return (cd.dict_id != 0 && cd.dict_gen != 0)
-                   ? FreqScope::Dict(cd.dict_id, cd.dict_gen)
-                   : FreqScope{FreqScopeTag::kRow};
+                   ? FreqScope::Dict(slot, cd.dict_id, cd.dict_gen,
+                                     TemporalRank::kSubRegion)
+                   : FreqScope::Row();
       case CanonicalRepr::kForBitPack:
       case CanonicalRepr::kFlat:
       case CanonicalRepr::kRowRef:
-        return FreqScope{FreqScopeTag::kRow};
+        return FreqScope::Row();
     }
-    return FreqScope{FreqScopeTag::kRow};
+    return FreqScope::Row();
   };
 
   for (size_t i = 0; i < n; ++i) {
     const Inst& inst = program.code[i];
-    FreqScope sc{FreqScopeTag::kStatic};
+    FreqScope sc = FreqScope::Uniform(TemporalRank::kStatic);
     switch (inst.kind) {
       case Kind::kImm:
       case Kind::kNull:
-        sc = FreqScope{FreqScopeTag::kStatic};
+        sc = FreqScope::Uniform(TemporalRank::kStatic);
         break;
       case Kind::kFrameSlot:
       case Kind::kDerivedFrame:
-        sc = FreqScope{FreqScopeTag::kQuery};
+        sc = FreqScope::Uniform(TemporalRank::kQuery);
         break;
       case Kind::kInput:
         sc = input_scope(inst.lhs);
         break;
       case Kind::kMask:
-        sc = FreqScope{FreqScopeTag::kTile};
+        sc = plan.scopes[inst.lhs];
+        break;
+      case Kind::kInSet:
+        sc = FreqScope::Join(FreqScope::Uniform(TemporalRank::kQuery),
+                             plan.scopes[inst.lhs]);
         break;
       default:
         program.ForEachOperand(static_cast<uint32_t>(i),
@@ -2492,7 +2497,14 @@ ScopeHoistPlan PlanScopeHoist(const LambScalar& program,
                                });
         break;
     }
-    if (meta[i].MayError() && sc < FreqScope{FreqScopeTag::kRow}) {
+    if (const uint32_t m = program.MaskOf(i); m != LambScalar::kRootMask) {
+      sc = FreqScope::Join(sc, plan.scopes[m - 1]);
+    }
+    if (meta[i].HasFatal()) {
+      // Fatal/arena operations must never be hoisted above row execution or
+      // speculated onto inactive/empty lanes.
+      sc = FreqScope::Row();
+    } else if (meta[i].MayError() && !sc.IsRowVarying()) {
       // C2: hoisted fallible ops precompute (val, err) and observe err only on
       // active lanes so empty inputs never introduce spurious errors.
       plan.observe_err_on_active_only[i] = 1;
