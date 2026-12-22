@@ -197,9 +197,9 @@ class CeFeedbackCache {
         ++it;
       }
     }
-    if (removed) {
-      ++generation_;
-    }
+    // Always advance generation_ (even when no stored entry matched) so
+    // in-flight observations begun before this invalidation are discarded.
+    ++generation_;
     return removed;
   }
 
@@ -209,8 +209,16 @@ class CeFeedbackCache {
     std::scoped_lock lock(mu_);
     auto it = table_stats_epochs_.find(std::string(canonical));
     if (it == table_stats_epochs_.end()) {
+      bool evicted = false;
+      if (table_stats_epochs_.size() >= kMaxTrackedTableEpochs) {
+        evicted = !lru_.empty();
+        lru_.clear();
+        index_.clear();
+        table_stats_epochs_.clear();
+        ++generation_;
+      }
       table_stats_epochs_.emplace(std::string(canonical), epoch);
-      return false;
+      return evicted;
     }
     if (it->second == epoch) {
       return false;
@@ -228,9 +236,7 @@ class CeFeedbackCache {
         ++lit;
       }
     }
-    if (removed) {
-      ++generation_;
-    }
+    ++generation_;
     return removed;
   }
 
@@ -238,6 +244,7 @@ class CeFeedbackCache {
     std::scoped_lock lock(mu_);
     lru_.clear();
     index_.clear();
+    table_stats_epochs_.clear();
     ++generation_;
   }
 
@@ -307,6 +314,7 @@ class CeFeedbackCache {
     CardinalityObservation obs{};
     std::vector<std::string> tables;
   };
+  static constexpr size_t kMaxTrackedTableEpochs = 4096;
   size_t max_entries_;
   mutable std::mutex mu_;
   mutable std::list<Entry> lru_;

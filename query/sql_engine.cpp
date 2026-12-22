@@ -1059,10 +1059,53 @@ class CeFeedbackAbortClearHook final : public TransactionFinishHook {
   vector<string> tables_only_;
 };
 
+void InvalidateCeFeedbackForTable(feedback::CeFeedbackCache* cache,
+                                  const Database* db, string_view table) {
+  if (cache == nullptr) {
+    return;
+  }
+  if (table.empty()) {
+    cache->Clear();
+    return;
+  }
+  const string lower = AsciiToLower(table);
+  (void)cache->InvalidateTable(lower);
+  if (db != nullptr) {
+    if (const auto phys =
+            ResolveSessionTempTable(db->CatalogInstanceId(), table);
+        phys.has_value()) {
+      const string phys_lower = AsciiToLower(*phys);
+      if (phys_lower != lower) {
+        (void)cache->InvalidateTable(phys_lower);
+      }
+    }
+  }
+}
+
+// Returns the sole mutated target table for single-table DML (foreign keys in
+// tinylamb are NO ACTION only, so DML never cascades into other tables).
+string_view SingleTableDmlTarget(const Statement& stmt) {
+  switch (stmt.Type()) {
+    case ST::kInsert:
+      return dynamic_cast<const InsertStatement&>(stmt).TableName();
+    case ST::kUpdate: {
+      const auto& upd = dynamic_cast<const UpdateStatement&>(stmt);
+      return upd.HasNestedDml() ? string_view{} : string_view(upd.TableName());
+    }
+    case ST::kDelete:
+      return dynamic_cast<const DeleteStatement&>(stmt).TableName();
+    case ST::kMerge:
+      return dynamic_cast<const MergeStatement&>(stmt).TargetTable();
+    default:
+      return {};
+  }
+}
+
 optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
     const QueryData& query, TxnCtx& ctx, const OptimizerOptions& opt_options,
     const unordered_map<string, Plan>& inherited_shared_ctes,
-    optional<CompiledPlan::SelectShape::CeFeedbackSpec>* spec_out = nullptr) {
+    optional<CompiledPlan::SelectShape::CeFeedbackSpec>* spec_out = nullptr,
+    vector<string>* phys_tables_out = nullptr) {
   if (query.from_.empty()) {
     return nullopt;
   }
@@ -1205,6 +1248,9 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
   const feedback::FeedbackKey key{
       feedback::MakePlanFeedbackSignature(root_op, canon_rels, pred_text),
       layout_hash};
+  if (phys_tables_out != nullptr) {
+    *phys_tables_out = phys_tables;
+  }
   if (spec_out != nullptr && slots_preserved) {
     *spec_out = CompiledPlan::SelectShape::CeFeedbackSpec{
         .root_op = root_op,
@@ -4384,17 +4430,30 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   const bool stats_was_dirty = ctx.txn_.IsStatsDirty();
   bool analyze_invalidation_handled = false;
   const auto finish = [&](StatusOr<Executor> result) {
+    const bool catalog_dirtied =
+        ctx.txn_.IsCatalogDirty() && !catalog_was_dirty;
+    const bool stats_dirtied = ctx.txn_.IsStatsDirty() && !stats_was_dirty;
     const bool wrote_during_prepare =
         ctx.txn_.WriteEpoch() != write_epoch ||
-        ctx.txn_.PrevRecordEndLSN() != log_end ||
-        (ctx.txn_.IsCatalogDirty() && !catalog_was_dirty) ||
-        (ctx.txn_.IsStatsDirty() && !stats_was_dirty &&
-         !analyze_invalidation_handled);
+        ctx.txn_.PrevRecordEndLSN() != log_end || catalog_dirtied ||
+        (stats_dirtied && !analyze_invalidation_handled);
     if (wrote_during_prepare && !analyze_invalidation_handled &&
         ce_feedback_ != nullptr) {
-      ce_feedback_->Clear();
-      if (database_ != nullptr) {
-        (void)ce_feedback_->SyncSchemaEpoch(database_->SchemaEpoch());
+      const bool scoped_single_table_dml =
+          !catalog_dirtied && !stats_dirtied && !last_dml_table_.empty() &&
+          last_statement_type_.has_value() &&
+          (*last_statement_type_ == ST::kInsert ||
+           *last_statement_type_ == ST::kUpdate ||
+           *last_statement_type_ == ST::kDelete ||
+           *last_statement_type_ == ST::kMerge);
+      if (scoped_single_table_dml) {
+        InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
+                                     last_dml_table_);
+      } else {
+        ce_feedback_->Clear();
+        if (database_ != nullptr) {
+          (void)ce_feedback_->SyncSchemaEpoch(database_->SchemaEpoch());
+        }
       }
     }
     return FinishPrepareWithTimeout(ctx.txn_, std::move(result),
@@ -6067,6 +6126,12 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
   core_opt_options.ce_feedback = ce_feedback_.get();
+  if (ce_feedback_ != nullptr && database_ != nullptr &&
+      !ctx.HasUncommittedStatsUpdate()) {
+    for (const auto& [tbl, ep] : core_fill_stats_epochs) {
+      (void)ce_feedback_->SyncTableStatsEpoch(tbl, ep);
+    }
+  }
   optional<StatusOr<Plan>> cached_core_plan;
   const auto optimize_core_once = [&]() -> const StatusOr<Plan>& {
     if (!cached_core_plan.has_value()) {
@@ -7265,7 +7330,8 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
 
   const HighCommand command{statement->Type()};
   if (command.opcode != ST::kSelect && ce_feedback_ != nullptr) {
-    ce_feedback_->Clear();
+    InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
+                                 SingleTableDmlTarget(*statement));
   }
   auto inputs =
       command.opcode == ST::kSelect ? SubqFn{} : MakeSubqueryExecutor();
@@ -12383,23 +12449,23 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       });
   if (ce_feedback_eligible) {
     optional<CompiledPlan::SelectShape::CeFeedbackSpec> local_spec;
+    vector<string> fb_phys_tables;
     if (auto key = TryBuildCeFeedbackKey(query, ctx, opt_options,
-                                         inherited_shared_ctes_, &local_spec)) {
+                                         inherited_shared_ctes_, &local_spec,
+                                         &fb_phys_tables)) {
       const auto& info_est = plan->ExplainInfo().estimated_rows;
       const double est_rows =
           (info_est.has_value() && std::isfinite(*info_est) && *info_est >= 0.0)
               ? *info_est
               : static_cast<double>(plan->EmitRowCount());
       vector<string> lower_tbls;
-      if (local_spec.has_value()) {
-        lower_tbls.reserve(local_spec->phys_tables.size());
-        for (const string& t : local_spec->phys_tables) {
-          lower_tbls.push_back(AsciiToLower(t));
-        }
-        if (!plan_cache_fingerprint_.empty()) {
-          local_spec->estimated_rows = est_rows;
-          pending_ce_feedback_spec = std::move(local_spec);
-        }
+      lower_tbls.reserve(fb_phys_tables.size());
+      for (const string& t : fb_phys_tables) {
+        lower_tbls.push_back(AsciiToLower(t));
+      }
+      if (local_spec.has_value() && !plan_cache_fingerprint_.empty()) {
+        local_spec->estimated_rows = est_rows;
+        pending_ce_feedback_spec = std::move(local_spec);
       }
       pending_ce_feedback = LocalPendingCeFeedback{
           .key = *key,
@@ -12965,18 +13031,16 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           if (compiled->insert_shape) {
             last_dml_table_ = compiled->insert_shape->schema.Name();
           }
-          if (ce_feedback_ != nullptr) {
-            ce_feedback_->Clear();
-          }
+          InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
+                                       last_dml_table_);
           return finish_replay(std::move(*served));
         });
       case CompiledPlan::Kind::kUpdate:
         return replay(ST::kUpdate, [&]() -> optional<Executor> {
           last_statement_type_ = ST::kUpdate;
           last_dml_table_ = compiled->table->GetSchema().Name();
-          if (ce_feedback_ != nullptr) {
-            ce_feedback_->Clear();
-          }
+          InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
+                                       last_dml_table_);
           auto fk = ResolveForeignKeyChecks(ctx, *compiled->table);
           auto ref =
               ResolveReferencedByChecks(database_, ctx, *compiled->table);
@@ -12994,9 +13058,8 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
         return replay(ST::kDelete, [&]() -> optional<Executor> {
           last_statement_type_ = ST::kDelete;
           last_dml_table_ = compiled->table->GetSchema().Name();
-          if (ce_feedback_ != nullptr) {
-            ce_feedback_->Clear();
-          }
+          InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
+                                       last_dml_table_);
           auto ref =
               ResolveReferencedByChecks(database_, ctx, *compiled->table);
           if (!ref.HasValue()) {

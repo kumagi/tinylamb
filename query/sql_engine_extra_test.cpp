@@ -4839,12 +4839,13 @@ TEST_F(SqlEngineExtraTest,
       0U, false);
   ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 
-  // 5. Post-DML INSERT invalidates session CE feedback and restores estimates.
+  // 5. Post-DML INSERT invalidates corr_a (and joins referencing corr_a)
+  // while preserving unrelated corr_stale's cached feedback entry.
   auto ctx_dml = database_->BeginContext();
   RunSql(engine_.get(), &ctx_dml,
          "INSERT INTO corr_a VALUES (999999, 7, 7, 1.0)");
   ASSERT_EQ(ctx_dml.PreCommit(), Status::kSuccess);
-  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+  EXPECT_EQ(engine_->CeFeedback().Size(), 1U);
 
   auto ctx_post = database_->BeginReadOnlyContext();
   const uint64_t hits_post_before = engine_->CeFeedback().HitCount();
@@ -6390,6 +6391,106 @@ TEST_F(SqlEngineExtraTest, DmlPlanCacheInvalidatedByAnalyzeOnTargetTableOnly) {
     EXPECT_GE(PlanCacheStats().epoch_invalidations.load(), inv0 + 2);
     ASSERT_EQ(c.PreCommit(), Status::kSuccess);
   }
+}
+
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackInvalidationGenerationClearFoldedSlotAndGroupedSync) {
+  // 1. InvalidateTable and SyncTableStatsEpoch bump generation even when no
+  // stored entry is removed, rejecting in-flight observations; Clear() also
+  // drops tracked table_stats_epochs_.
+  {
+    feedback::CeFeedbackCache cache(16);
+    const feedback::FeedbackKey k1{11, 1};
+    const std::vector<std::string> tbls{"t1"};
+    const uint64_t g0 = cache.Generation();
+    EXPECT_FALSE(cache.InvalidateTable("t1"));
+    EXPECT_GT(cache.Generation(), g0);
+    cache.RecordIfGeneration(k1, 10.0, 50.0, g0,
+                             feedback::ObservationKind::kComplete, tbls);
+    EXPECT_EQ(cache.Size(), 0U);
+
+    EXPECT_FALSE(cache.SyncTableStatsEpoch("t1", 1));
+    const uint64_t g1 = cache.Generation();
+    EXPECT_FALSE(cache.SyncTableStatsEpoch("t1", 2));
+    EXPECT_GT(cache.Generation(), g1);
+    cache.RecordIfGeneration(k1, 10.0, 50.0, g1,
+                             feedback::ObservationKind::kComplete, tbls);
+    EXPECT_EQ(cache.Size(), 0U);
+
+    cache.Clear();
+    const uint64_t g2 = cache.Generation();
+    // After Clear(), syncing "t1" at a new epoch seeds it fresh without
+    // treating 2 -> 9 as a post-clear epoch change.
+    EXPECT_FALSE(cache.SyncTableStatsEpoch("t1", 9));
+    EXPECT_EQ(cache.Generation(), g2);
+  }
+
+  // 2. Folded-away ParameterSlot (!slots_preserved) still records `tables` for
+  // per-table invalidation, unrelated DML preserves other tables' entries, and
+  // ExecuteGroupedSelect syncs TableStatsEpoch.
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup, "CREATE TABLE cf_a (id INT64, k INT64)");
+    RunSql(engine_.get(), &setup, "CREATE TABLE cf_b (id INT64, k INT64)");
+    RunSql(engine_.get(), &setup, "INSERT INTO cf_a VALUES (1, 1), (2, 2)");
+    RunSql(engine_.get(), &setup, "INSERT INTO cf_b VALUES (1, 1), (2, 2)");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext an0 = database_->BeginContext();
+    RunSql(engine_.get(), &an0, "ANALYZE cf_a");
+    RunSql(engine_.get(), &an0, "ANALYZE cf_b");
+    ASSERT_EQ(an0.PreCommit(), Status::kSuccess);
+  }
+  engine_->CeFeedback().Clear();
+
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    // `1 = 1` / `k = 1 AND (k = 1 OR k = 2)` may fold away a ParameterSlot;
+    // cf_a's entry must still carry table "cf_a".
+    EXPECT_EQ(RunSql(engine_.get(), &ro,
+                     "SELECT id FROM cf_a WHERE k = 1 AND (k = 1 OR k = 2)")
+                  .size(),
+              1U);
+    EXPECT_EQ(
+        RunSql(engine_.get(), &ro, "SELECT id FROM cf_a WHERE k = 1 AND 1 = 1")
+            .size(),
+        1U);
+    EXPECT_EQ(
+        RunSql(engine_.get(), &ro, "SELECT id FROM cf_b WHERE k = 1").size(),
+        1U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_GE(engine_->CeFeedback().Size(), 2U);
+
+  // DML on cf_a (fresh + cached replay) removes cf_a entries and keeps cf_b.
+  {
+    TransactionContext dml = database_->BeginContext();
+    (void)RunSql(engine_.get(), &dml, "INSERT INTO cf_a VALUES (3, 3)");
+    (void)RunSql(engine_.get(), &dml, "INSERT INTO cf_a VALUES (4, 4)");
+    (void)RunSql(engine_.get(), &dml, "UPDATE cf_a SET k = 5 WHERE id = 4");
+    (void)RunSql(engine_.get(), &dml, "DELETE FROM cf_a WHERE id = 999");
+    ASSERT_EQ(dml.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(engine_->CeFeedback().Size(), 1U);
+
+  // Another session commits ANALYZE cf_b; ExecuteGroupedSelect on engine_ must
+  // call SyncTableStatsEpoch and evict cf_b's stale entry.
+  {
+    SqlEngine other(*database_);
+    TransactionContext an_b = database_->BeginContext();
+    RunSql(&other, &an_b, "ANALYZE cf_b");
+    ASSERT_EQ(an_b.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    EXPECT_EQ(RunSql(engine_.get(), &ro,
+                     "SELECT k, COUNT(*) FROM cf_b GROUP BY k ORDER BY k")
+                  .size(),
+              2U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
 }
 
 }  // namespace tinylamb
