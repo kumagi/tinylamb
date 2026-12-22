@@ -3242,6 +3242,38 @@ SsaLane EmitCaseLut(IrUnit& u, const CaseLutHint& h, const SsaLane& key) {
   return {final_bits, final_null, false};
 }
 
+// Exact signed high 64 bits of `a * b` on `<W x i64>` via four unsigned
+// 32x32->64 products plus Hacker's Delight §8-2 signed correction. Avoids
+// `<W x i128>` multiplies, which LLVM scalarizes on x86-64 into per-lane
+// `vpextrq`/`mulxq`/`imulq`/`vmovq` sequences with heavy GPR spilling and
+// backend compile bloat (lowers to `vpmuludq` on AVX2/AVX-512, `umull` on
+// NEON).
+Val* EmitSignedMulHi64Vec(IrUnit& u, Val* a, Val* b, unsigned width) {
+  auto splat = [&](uint64_t c) {
+    return u.b.CreateVectorSplat(width, u.I64(c));
+  };
+  Val* lo_mask = splat(0xFFFFFFFFULL);
+  Val* s32 = splat(32);
+  Val* s63 = splat(63);
+  Val* a_lo = u.b.CreateAnd(a, lo_mask);
+  Val* a_hi = u.b.CreateLShr(a, s32);
+  Val* b_lo = u.b.CreateAnd(b, lo_mask);
+  Val* b_hi = u.b.CreateLShr(b, s32);
+  Val* p00 = u.b.CreateMul(a_lo, b_lo);
+  Val* p01 = u.b.CreateMul(a_lo, b_hi);
+  Val* p10 = u.b.CreateMul(a_hi, b_lo);
+  Val* p11 = u.b.CreateMul(a_hi, b_hi);
+  Val* mid = u.b.CreateAdd(
+      u.b.CreateAdd(u.b.CreateLShr(p00, s32), u.b.CreateAnd(p01, lo_mask)),
+      u.b.CreateAnd(p10, lo_mask));
+  Val* uhi = u.b.CreateAdd(
+      u.b.CreateAdd(p11, u.b.CreateLShr(p01, s32)),
+      u.b.CreateAdd(u.b.CreateLShr(p10, s32), u.b.CreateLShr(mid, s32)));
+  Val* a_neg = u.b.CreateAnd(u.b.CreateAShr(a, s63), b);
+  Val* b_neg = u.b.CreateAnd(u.b.CreateAShr(b, s63), a);
+  return u.b.CreateSub(u.b.CreateSub(uhi, a_neg), b_neg);
+}
+
 // Direct unsigned lexicographic comparison of two 16B zero-padded StringSlice
 // descriptors (8B-aligned, active non-NULL lanes only). When `*_ext_base` is
 // non-null (a `kSliceHeader8` frame-resident descriptor), offset 8 holds an
@@ -3981,7 +4013,7 @@ void CodegenBuilder::EmitStage(
     Val* w1{};  // kLikeDesc / kInSetDesc: deferred err_tag; kDivMagicI64: flags
     Val* in_view{};  // kInSetDesc: prologue-populated CompiledInPhysicalView
     // Unpacked prologue invariants for kDivMagicI64 (E4).
-    Val *mul128{}, *shift{}, *is_zero{}, *is_err_replay{}, *is_add{}, *is_sub{},
+    Val *shift{}, *is_zero{}, *is_err_replay{}, *is_add{}, *is_sub{},
         *is_pos1{}, *is_neg1{}, *is_pow2{};
   };
   using DerivedMap = std::unordered_map<uint64_t, DerivedBinding>;
@@ -4328,7 +4360,6 @@ void CodegenBuilder::EmitStage(
         DerivedBinding db;
         db.w0 = w0;
         db.w1 = w1;
-        db.mul128 = u.b.CreateSExt(w0, u.i128);
         db.shift = u.And(w1, u.I64(LambScalar::kDivMagicShiftMask));
         Val* err_tag = u.And(w1, u.I64(LambScalar::kDivMagicErrMask));
         db.is_zero = u.Eq(err_tag, u.I64(uint64_t{LambScalar::kDerivedErrSql}
@@ -4517,7 +4548,8 @@ void CodegenBuilder::EmitStage(
             derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
         if (it == derived.end()) return std::nullopt;
         const auto& dm = it->second;
-        Val* prod = u.b.CreateMul(u.b.CreateSExt(lv.bits, u.i128), dm.mul128);
+        Val* prod = u.b.CreateMul(u.b.CreateSExt(lv.bits, u.i128),
+                                  u.b.CreateSExt(dm.w0, u.i128));
         Val* q = u.b.CreateTrunc(u.b.CreateLShr(prod, 64), u.i64);
         q = u.Sel(dm.is_add, u.Add(q, lv.bits), q);
         q = u.Sel(dm.is_sub, u.Sub(q, lv.bits), q);
@@ -6760,7 +6792,6 @@ void CodegenBuilder::EmitStage(
     Ty* v64 = llvm::FixedVectorType::get(u.i64, W);
     Ty* vf64 = llvm::FixedVectorType::get(u.b.getDoubleTy(), W);
     Ty* v1 = llvm::FixedVectorType::get(u.i1, W);
-    Ty* v128 = llvm::FixedVectorType::get(u.i128, W);
     Ty* mask_int_ty = u.b.getIntNTy(W);
     auto splat64 = [&](Val* s) { return u.b.CreateVectorSplat(W, s); };
     auto splat1 = [&](Val* s) { return u.b.CreateVectorSplat(W, s); };
@@ -6884,14 +6915,7 @@ void CodegenBuilder::EmitStage(
                        : q,
                 en, false};
           }
-          Val* prod = u.b.CreateMul(
-              u.b.CreateSExt(lv.bits, v128),
-              u.b.CreateVectorSplat(
-                  W, llvm::ConstantInt::getSigned(u.i128, magic.mul)));
-          Val* q = u.b.CreateTrunc(
-              u.b.CreateLShr(prod, u.b.CreateVectorSplat(
-                                       W, llvm::ConstantInt::get(u.i128, 64))),
-              v64);
+          Val* q = EmitSignedMulHi64Vec(u, lv.bits, vi64(U64(magic.mul)), W);
           if (magic.shift_and_flags & LambScalar::kDivMagicAdd)
             q = u.b.CreateAdd(q, lv.bits);
           if (magic.shift_and_flags & LambScalar::kDivMagicSub)
@@ -6921,35 +6945,29 @@ void CodegenBuilder::EmitStage(
                               : q;
               },
               [&]() -> Val* {
-                Val* prod = u.b.CreateMul(u.b.CreateSExt(lv.bits, v128),
-                                          u.b.CreateVectorSplat(W, dm.mul128));
-                Val* q = u.b.CreateTrunc(
-                    u.b.CreateLShr(prod,
-                                   u.b.CreateVectorSplat(
-                                       W, llvm::ConstantInt::get(u.i128, 64))),
-                    v64);
-                q = u.b.CreateSelect(splat1(dm.is_add),
-                                     u.b.CreateAdd(q, lv.bits), q);
-                q = u.b.CreateSelect(splat1(dm.is_sub),
-                                     u.b.CreateSub(q, lv.bits), q);
+                Val* q = EmitSignedMulHi64Vec(u, lv.bits, splat64(dm.w0), W);
+                // Use scalar i1 selects (not splatted <W x i1>) so loop-
+                // invariant descriptor flags do not exhaust AVX-512 k-regs.
+                q = u.b.CreateSelect(dm.is_add, u.b.CreateAdd(q, lv.bits), q);
+                q = u.b.CreateSelect(dm.is_sub, u.b.CreateSub(q, lv.bits), q);
                 q = u.b.CreateAShr(q, splat64(dm.shift));
                 q = u.b.CreateAdd(q, u.b.CreateLShr(q, vi64(63)));
-                q = u.b.CreateSelect(splat1(dm.is_pos1), lv.bits, q);
-                q = u.b.CreateSelect(splat1(dm.is_neg1), u.b.CreateNeg(lv.bits),
-                                     q);
+                q = u.b.CreateSelect(dm.is_pos1, lv.bits, q);
+                q = u.b.CreateSelect(dm.is_neg1, u.b.CreateNeg(lv.bits), q);
                 return is_mod
                            ? u.b.CreateSub(lv.bits, u.b.CreateMul(q, rv.bits))
                            : q;
               });
-          Val* neg1_ovf =
-              u.b.CreateAnd(splat1(dm.is_neg1),
-                            u.b.CreateICmpEQ(lv.bits, vi64(U64(kI64Min))));
-          *e_out =
-              u.b.CreateAnd(nn, u.b.CreateOr(splat1(dm.is_zero), neg1_ovf));
+          Val* neg1_ovf = u.b.CreateSelect(
+              dm.is_neg1, u.b.CreateICmpEQ(lv.bits, vi64(U64(kI64Min))),
+              vi1(false));
+          *e_out = u.b.CreateAnd(
+              nn, u.b.CreateSelect(dm.is_zero, vi1(true), neg1_ovf));
           replay_v = u.b.CreateOr(
               replay_v,
-              u.b.CreateAnd(mask_of(vals.size()),
-                            u.b.CreateAnd(nn, splat1(dm.is_err_replay))));
+              u.b.CreateSelect(dm.is_err_replay,
+                               u.b.CreateAnd(mask_of(vals.size()), nn),
+                               vi1(false)));
           return VecLane{out_bits, en, false};
         }
         return std::nullopt;
