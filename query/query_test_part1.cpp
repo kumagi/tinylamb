@@ -18,6 +18,8 @@
 
 #include "common/test_util.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
+#include "expression/data_chunk.hpp"
+#include "expression/tile_view.hpp"
 #include "query/query_test.hpp"
 #include "query/sql_template.hpp"
 
@@ -35,7 +37,16 @@ TEST_F(QueryTest, PublishedInputShadowsCachedTableOnlyWithinItsEngine) {
   const auto original = RunSql(ctx, *db_, sql);
   auto state = std::make_shared<OocSharedCteState>(
       Schema("published_rows", {Column("k", ValueType::kInt64)}));
-  state->chunks.emplace_back().Append(Row({Value(42)}));
+  {
+    DataChunk batch;
+    batch.Append(Row({Value(42)}));
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(batch, arena, &tile));
+    ASSIGN_OR_ASSERT_FAIL(BufferPin, pin, arena.FreezeToPin());
+    if (pin) tile.AddPin(std::move(pin));
+    state->tiles.push_back(std::move(tile));
+  }
   state->total_rows = 1;
   SqlEngine engine(*db_);
 

@@ -1988,8 +1988,9 @@ class OocMergeJoinSource final : public PipelineSource {
   OocMergeJoinSource& operator=(OocMergeJoinSource&&) = delete;
   ~OocMergeJoinSource() override;
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }
@@ -1999,7 +2000,8 @@ class OocMergeJoinSource final : public PipelineSource {
  private:
   struct RowCursor {
     OocSetOpInputStream stream;
-    DataChunk chunk;
+    TileArena arena{nullptr, TileArenaBilling::kExternallyAccounted};
+    TileView tile;
     size_t idx{0};
     bool eof{false};
     bool has_cur{false};
@@ -2034,13 +2036,18 @@ class OocMergeJoinSource final : public PipelineSource {
   RowPosition active_left_pos_;
   bool active_left_matched_{false};
   bool scan_right_active_{false};
-  DataChunk active_right_chunk_;
+  TileArena active_right_arena_{nullptr,
+                                TileArenaBilling::kExternallyAccounted};
+  TileView active_right_tile_;
   size_t active_right_idx_{0};
   uint64_t active_right_global_idx_{0};
   bool draining_unmatched_right_{false};
-  DataChunk unmatched_right_chunk_;
+  TileArena unmatched_right_arena_{nullptr,
+                                   TileArenaBilling::kExternallyAccounted};
+  TileView unmatched_right_tile_;
   size_t unmatched_right_idx_{0};
   uint64_t unmatched_right_global_idx_{0};
+  StagedRowTileBuffer pending_out_;
 };
 
 struct OocAppendableChunkStore;
@@ -2058,8 +2065,9 @@ class OocBandJoinSource final : public PipelineSource {
   OocBandJoinSource(OocBandJoinSource&&) = delete;
   OocBandJoinSource& operator=(OocBandJoinSource&&) = delete;
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }
@@ -2077,7 +2085,6 @@ class OocBandJoinSource final : public PipelineSource {
   [[nodiscard]] StatusOr<bool> PairPasses(const Row& l, const Row& r) const;
   [[nodiscard]] Status EnsureRightOpened(PipelineContext* ctx);
   [[nodiscard]] Status PullNextLeftRow(PipelineContext* ctx);
-  void EmitUnmatchedLeftRow(DataChunk* out) const;
   OocSetOpInputStream left_;
   OocSetOpInputStream right_;
   slot_t left_col_{0};
@@ -2103,7 +2110,8 @@ class OocBandJoinSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
   size_t right_bits_charged_bytes_{0};
   bool left_eof_{false};
-  DataChunk in_left_chunk_;
+  TileArena in_left_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView in_left_tile_;
   size_t in_left_idx_{0};
   bool has_cur_left_{false};
   Row cur_left_row_;
@@ -2113,11 +2121,14 @@ class OocBandJoinSource final : public PipelineSource {
   uint64_t cur_left_matches_{0};
   bool right_opened_{false};
   bool right_stream_eof_{false};
-  DataChunk right_lookahead_chunk_;
+  TileArena right_lookahead_arena_{nullptr,
+                                   TileArenaBilling::kExternallyAccounted};
+  TileView right_lookahead_tile_;
   size_t right_lookahead_idx_{0};
   size_t right_lookahead_validated_idx_{0};
   RightScanPhase right_phase_{RightScanPhase::kIdle};
-  DataChunk cur_right_chunk_;
+  TileArena cur_right_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView cur_right_tile_;
   size_t cur_right_idx_{0};
   uint64_t cur_right_chunk_start_gidx_{0};
   uint64_t cur_right_global_idx_{0};
@@ -2125,6 +2136,7 @@ class OocBandJoinSource final : public PipelineSource {
   bool flushing_right_outer_{false};
   bool right_outer_done_{false};
   uint64_t right_outer_global_idx_{0};
+  StagedRowTileBuffer pending_out_;
 };
 
 struct OocCrossJoinContext {
@@ -2183,9 +2195,10 @@ class OocCrossJoinBuildSink final : public PipelineSink {
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{128} << 10;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Init(PipelineContext* pctx, size_t worker_count) override;
-  Status Consume(PipelineContext* pctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* pctx, size_t worker_id,
+                     const TileView& input) override;
   Status Combine(PipelineContext* pctx) override;
   Status OnSpillRequested(PipelineContext* pctx) override;
   Status OnSpillRequested(PipelineContext* pctx, size_t worker_id) override;
@@ -2214,11 +2227,13 @@ class
   [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
     return SupportsParallelPull();
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
-  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }
@@ -2241,7 +2256,8 @@ class
   std::shared_ptr<OocCrossJoinContext> cross_ctx_;
   OocSetOpInputStream left_;
   bool left_eof_{false};
-  DataChunk in_left_chunk_;
+  TileArena in_left_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView in_left_tile_;
   size_t in_left_idx_{0};
   std::vector<LeftEntry> left_block_;
   std::vector<uint64_t> right_matched_bits_;
@@ -2249,12 +2265,13 @@ class
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
   size_t left_block_charged_bytes_{0};
   size_t right_bits_charged_bytes_{0};
-  std::vector<DataChunk> right_cache_;
+  std::vector<TileView> right_cache_;
   size_t right_cache_bytes_{0};
   bool right_cached_{false};
   size_t right_cache_chunk_idx_{0};
   bool scanning_right_{false};
-  DataChunk cur_right_chunk_;
+  TileArena cur_right_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView cur_right_tile_;
   size_t cur_right_row_idx_{0};
   uint64_t cur_right_global_idx_{0};
   size_t left_scan_idx_{0};
@@ -2266,7 +2283,8 @@ class
   bool right_outer_done_{false};
   uint64_t right_flush_global_idx_{0};
   struct ParallelWorkerState {
-    DataChunk left_chunk;
+    TileArena left_arena{nullptr, TileArenaBilling::kExternallyAccounted};
+    TileView left_tile;
     size_t left_idx{0};
     bool eof{false};
     bool has_cur_left{false};
@@ -2277,10 +2295,12 @@ class
     size_t right_chunk_idx{0};
     size_t right_row_idx{0};
     std::vector<std::shared_ptr<PipelineOperator>> ops;
+    StagedRowTileBuffer pending_out;
   };
   std::vector<std::unique_ptr<ParallelWorkerState>> parallel_workers_;
   std::mutex parallel_fallback_mu_;
   bool parallel_serial_fallback_{false};
+  StagedRowTileBuffer pending_out_;
 };
 
 class OocLazyCrossJoinSource final : public PipelineSource {
@@ -2293,13 +2313,15 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   OocLazyCrossJoinSource& operator=(const OocLazyCrossJoinSource&) = delete;
   OocLazyCrossJoinSource(OocLazyCrossJoinSource&&) = delete;
   OocLazyCrossJoinSource& operator=(OocLazyCrossJoinSource&&) = delete;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override;
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
-  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }
@@ -2314,14 +2336,14 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   };
   [[nodiscard]] Status EnsureRightOpened(PipelineContext* ctx);
   [[nodiscard]] Status PullNextLeftRow(PipelineContext* ctx);
-  void EmitUnmatchedLeftRow(DataChunk* out) const;
   std::shared_ptr<OocCrossJoinContext> cross_ctx_;
   OocSetOpInputStream left_;
   OocSetOpInputStream right_;
   size_t budget_bytes_{0};
   std::unique_ptr<OocAppendableChunkStore> right_cache_;
   bool left_eof_{false};
-  DataChunk in_left_chunk_;
+  TileArena in_left_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView in_left_tile_;
   size_t in_left_idx_{0};
   bool has_cur_left_{false};
   Row cur_left_row_;
@@ -2336,25 +2358,27 @@ class OocLazyCrossJoinSource final : public PipelineSource {
     std::vector<std::shared_ptr<PipelineOperator>> ops;
     std::optional<BatchExpression> residual;
     size_t next_pair{0};
-    DataChunk right_chunk;
-    DataChunk scratch;
+    TileArena right_arena{nullptr, TileArenaBilling::kExternallyAccounted};
+    TileView right_tile;
     std::vector<uint32_t> left_sel;
     std::vector<uint32_t> right_sel;
     bool eof{false};
   };
   bool parallel_serial_fallback_{false};
   std::mutex parallel_fallback_mu_;
-  DataChunk parallel_left_chunk_;
+  TileView parallel_left_tile_;
   size_t residual_threshold_{SIZE_MAX};
   size_t residual_early_threshold_{SIZE_MAX};
   std::atomic<size_t> residual_jit_batches_{};
-  std::vector<DataChunk> left_prefetch_;
+  std::vector<TileView> left_prefetch_;
   size_t left_prefetch_idx_{0};
   std::vector<std::unique_ptr<ParallelRightWorker>> parallel_workers_;
-  DataChunk cur_right_chunk_;
+  TileArena cur_right_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView cur_right_tile_;
   size_t cur_right_idx_{0};
   uint64_t cur_right_gidx_{0};
   bool right_cursor_needs_reseek_{false};
+  StagedRowTileBuffer pending_out_;
 };
 
 struct RecursiveTerms {
@@ -2394,8 +2418,9 @@ class OocRecursiveCteSource final : public PipelineSource {
   OocRecursiveCteSource& operator=(OocRecursiveCteSource&&) = delete;
   ~OocRecursiveCteSource() override;
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }
@@ -2410,7 +2435,7 @@ class OocRecursiveCteSource final : public PipelineSource {
   std::optional<RecursiveDepthSpec> depth_spec_;
   Schema output_schema_;
   std::unique_ptr<SpillableStore> result_store_;
-  DataChunk pending_chunk_;
+  TileView pending_tile_;
   size_t pending_offset_{0};
   bool initialized_{false};
 };
@@ -2429,8 +2454,9 @@ class OocApplySource final : public PipelineSource {
   OocApplySource& operator=(OocApplySource&&) = delete;
   ~OocApplySource() override;
   Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }
@@ -2466,7 +2492,8 @@ class OocApplySource final : public PipelineSource {
   size_t active_inner_res_bytes_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> grant_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
-  DataChunk outer_chunk_;
+  TileArena outer_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView outer_tile_;
   size_t outer_idx_{0};
   bool outer_eof_{false};
   bool has_outer_row_{false};
@@ -2477,9 +2504,12 @@ class OocApplySource final : public PipelineSource {
   std::shared_ptr<const std::vector<Row>> active_inner_view_;
   std::unique_ptr<SpillableStore> active_inner_spill_;
   bool reading_inner_spill_{false};
-  DataChunk active_inner_chunk_;
+  TileArena active_inner_arena_{nullptr,
+                                TileArenaBilling::kExternallyAccounted};
+  TileView active_inner_tile_;
   size_t active_inner_chunk_idx_{0};
   size_t active_inner_idx_{0};
+  StagedRowTileBuffer pending_out_;
 };
 
 // Shared immutable buffer populated once by OocSharedCteSink and read
@@ -2521,7 +2551,7 @@ struct OocSharedCteState {
   PipelineContext* owner{nullptr};
   std::atomic_flag claimed{};
   Schema schema;
-  std::vector<DataChunk> chunks;
+  std::vector<TileView> tiles;
   std::vector<SpillSegmentId> spill_segments;
   SpillStore* spill_store{nullptr};
   uint64_t total_rows{0};
@@ -2542,9 +2572,10 @@ class OocSharedCteSink final : public PipelineSink {
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
   Status Combine(PipelineContext* ctx) override;
@@ -2557,7 +2588,7 @@ class OocSharedCteSink final : public PipelineSink {
 
  private:
   struct WorkerBuf {
-    std::vector<DataChunk> chunks;
+    std::vector<TileView> tiles;
     std::unique_ptr<SpillSegmentWriter> active_writer;
     std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
     uint64_t rows{0};
@@ -2592,11 +2623,13 @@ class OocSharedCteSource final : public PipelineSource {
   [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
     return SupportsParallelPull();
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
-  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
     if (!state_ || !state_->published.load(std::memory_order_acquire))
@@ -2614,16 +2647,16 @@ class OocSharedCteSource final : public PipelineSource {
     size_t row_in_chunk{0};
     std::unique_ptr<SpillSegmentReader> reader;
     ProcessMemoryCharge charge{};
-    DataChunk leftover;
+    TileView leftover;
   };
 
   std::shared_ptr<const OocSharedCteState> state_;
   bool reader_released_{false};
   std::string label_;
   StatusOr<bool> Read(PipelineContext* ctx, ChunkWorkerCursor& cursor,
-                      DataChunk* out, size_t max_rows) const;
-  bool ReadResident(ChunkWorkerCursor& cursor, DataChunk* out,
-                    size_t max_rows) const;
+                      TileArena& arena, TileView* out, size_t max_rows) const;
+  StatusOr<bool> ReadResident(ChunkWorkerCursor& cursor, TileArena& arena,
+                              TileView* out, size_t max_rows) const;
   ChunkWorkerCursor serial_;
   std::vector<ChunkWorkerCursor> chunk_cursors_;
 };

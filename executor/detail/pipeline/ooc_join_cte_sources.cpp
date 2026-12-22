@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 #include "common/platform/process.hpp"
@@ -10,6 +11,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -109,21 +111,53 @@ Status EnsureStreamOpened(PipelineContext* ctx, const OocSetOpInputStream& s,
   return Status::kSuccess;
 }
 
-StatusOr<bool> EnsureChunkRow(PipelineContext* ctx, PipelineSource* src,
-                              const OpVec& ops, DataChunk* chunk, size_t* idx,
-                              bool* eof, size_t max_rows = kDefaultVectorSize,
-                              std::optional<size_t> worker_id = std::nullopt) {
-  while (*idx >= chunk->Size()) {
-    chunk->Reset();
+Status PackUntypedRowsToTile(std::span<const Row> rows,
+                             std::span<const RowPosition> positions,
+                             TileArena& arena, TileView* out) {
+  if (rows.empty()) {
+    out->Reset();
+    return Status::kSuccess;
+  }
+  if (rows.size() > TileBuilder::kMaxRows) {
+    return StatusError(StatusCode::kTooBigData,
+                       "row span exceeds TileView row limit");
+  }
+  TileBuilder builder;
+  ScopeExit abort_b([&]() { builder.Abort(); });
+  const size_t ncols = rows.front().Count();
+  const bool keep_pos = std::ranges::any_of(
+      positions, [](const RowPosition& p) { return p.IsValid(); });
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() {
+        builder.ResetUntyped(arena, ncols, static_cast<uint32_t>(rows.size()),
+                             keep_pos, /*exact_capacity=*/true);
+      },
+      "tile staging builder init failed"));
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const RowPosition pos = positions.empty() ? RowPosition{} : positions[i];
+    RETURN_IF_FAIL(builder.AppendRow(rows[i], pos));
+  }
+  return builder.Finish(out);
+}
+
+StatusOr<bool> EnsureTileRow(PipelineContext* ctx, PipelineSource* src,
+                             const OpVec& ops, TileArena* arena, TileView* tile,
+                             size_t* idx, bool* eof,
+                             size_t max_rows = kDefaultVectorSize,
+                             std::optional<size_t> worker_id = std::nullopt) {
+  while (*idx >= tile->Size()) {
     *idx = 0;
     if (*eof) {
+      ResetWireTile(ctx, *arena, *tile, /*release=*/true);
       return false;
     }
+    ResetWireTile(ctx, *arena, *tile);
     ASSIGN_OR_RETURN(
         bool, got,
-        PullStreamChunk(ctx, src, ops, chunk, max_rows, eof, worker_id));
-    if (!got || chunk->Empty()) {
+        PullStreamTile(ctx, src, ops, *arena, tile, max_rows, eof, worker_id));
+    if (!got || tile->Empty()) {
       *eof = true;
+      ResetWireTile(ctx, *arena, *tile, /*release=*/true);
       return false;
     }
   }
@@ -511,8 +545,6 @@ StatusOr<bool> EvalJoinPair(JoinKind kind, const Expression& pred,
   return !res.IsNull() && res.Truthy();
 }
 
-Row NullRow(size_t cols) { return Row(std::vector<Value>(cols)); }
-
 enum class PairTruth : uint8_t { kFalse, kTrue, kUnknown };
 
 // Three-valued pair verdict on the AST, the semantic reference.
@@ -531,23 +563,28 @@ StatusOr<PairTruth> EvalJoinPairTruth(const Expression& pred,
 
 // `unknown`: some pair compared UNKNOWN and none TRUE. NOT IN then rejects
 // the row and a three-valued mark is NULL.
-void EmitUnmatchedLeft(JoinKind kind, DataChunk* out, const Row& row,
-                       const RowPosition& pos, size_t right_width,
-                       const RowPosition& outer_pos, bool unknown = false) {
+Status EmitUnmatchedLeft(JoinKind kind, OutTileBuilder* out, const Row& row,
+                         const RowPosition& pos, size_t right_width,
+                         const RowPosition& outer_pos, bool unknown = false) {
   if (kind == JoinKind::kAnti ||
       (kind == JoinKind::kNullAwareAnti && !unknown)) {
-    out->Append(row, pos);
-  } else if (kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter ||
-             kind == JoinKind::kSingle) {
-    out->Append(row + NullRow(right_width), outer_pos);
-  } else if (kind == JoinKind::kMark) {
-    out->Append(row + Row({unknown ? Value() : Value(int64_t{0})}), outer_pos);
+    return out->Append(row, pos);
   }
+  if (kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter ||
+      kind == JoinKind::kSingle) {
+    return out->AppendNullPadded(row, right_width, /*null_on_left=*/false,
+                                 outer_pos);
+  }
+  if (kind == JoinKind::kMark) {
+    return out->AppendCombined(
+        row, Row({unknown ? Value() : Value(int64_t{0})}), outer_pos);
+  }
+  return Status::kSuccess;
 }
 
-StatusOr<bool> EmitMatchedPair(JoinKind kind, DataChunk* out, const Row& left,
-                               const RowPosition& pos, const Row& right,
-                               bool* matched, size_t* matches,
+StatusOr<bool> EmitMatchedPair(JoinKind kind, OutTileBuilder* out,
+                               const Row& left, const RowPosition& pos,
+                               const Row& right, bool* matched, size_t* matches,
                                const char* single_err) {
   if (kind == JoinKind::kSingle && *matches >= 1) {
     return InvalidArg(single_err);
@@ -555,53 +592,56 @@ StatusOr<bool> EmitMatchedPair(JoinKind kind, DataChunk* out, const Row& left,
   *matched = true;
   ++(*matches);
   if (kind == JoinKind::kSemi) {
-    out->Append(left, pos);
+    RETURN_IF_FAIL(out->Append(left, pos));
     return true;
   }
   if (kind == JoinKind::kAnti || kind == JoinKind::kNullAwareAnti) {
     return true;
   }
   if (kind == JoinKind::kMark) {
-    out->Append(left + Row({Value(int64_t{1})}), pos);
+    RETURN_IF_FAIL(out->AppendCombined(left, Row({Value(int64_t{1})}), pos));
     return true;
   }
-  out->Append(left + right, pos);
+  RETURN_IF_FAIL(out->AppendCombined(left, right, pos));
   return false;
 }
 
 template <typename Store, typename GetPos>
 StatusOr<bool> DrainUnmatchedRightStore(
-    PipelineContext* ctx, Store& store, DataChunk* chunk, size_t* idx,
-    uint64_t* gidx, const std::vector<uint64_t>& matched_bits,
-    size_t left_width, DataChunk* out, size_t max_rows, bool* done,
-    GetPos&& get_pos, bool reset_on_err = false) {
+    PipelineContext* ctx, Store& store, TileArena* tile_arena, TileView* tile,
+    size_t* idx, uint64_t* gidx, const std::vector<uint64_t>& matched_bits,
+    size_t left_width, OutTileBuilder* out, bool* done, GetPos&& get_pos,
+    bool reset_on_err = false) {
   size_t iter = 0;
-  while (out->Size() < max_rows) {
+  while (out->Size() < out->Cap()) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
-    if (*idx >= chunk->Size()) {
-      chunk->Reset();
+    if (*idx >= tile->Size()) {
+      ResetWireTile(ctx, *tile_arena, *tile);
       *idx = 0;
-      StatusOr<bool> got = store.NextChunk(chunk);
+      StatusOr<bool> got = store.NextTile(*tile_arena, tile);
       if (!got.HasValue()) {
         if (reset_on_err) {
           const Status st = store.ResetCursor();
           (void)st;
-          chunk->Reset();
+          ResetWireTile(ctx, *tile_arena, *tile, /*release=*/true);
           *idx = 0;
           *gidx = 0;
         }
         return got.GetStatus();
       }
-      if (!got.Value() || chunk->Empty()) {
+      if (!got.Value() || tile->Empty()) {
+        ResetWireTile(ctx, *tile_arena, *tile, /*release=*/true);
         *done = true;
         return false;
       }
     }
-    const Row rr = chunk->RowAt(*idx);
-    const RowPosition pos = get_pos(*chunk, *idx);
+    const auto r = static_cast<uint32_t>(*idx);
+    const Row rr = tile->RowAt(r);
+    const RowPosition pos = get_pos(*tile, r);
     ++(*idx);
     if (!GetBit(matched_bits, (*gidx)++)) {
-      out->Append(NullRow(left_width) + rr, pos);
+      RETURN_IF_FAIL(
+          out->AppendNullPadded(rr, left_width, /*null_on_left=*/true, pos));
     }
   }
   return true;
@@ -688,12 +728,13 @@ OocMergeJoinSource::~OocMergeJoinSource() {
 Status OocMergeJoinSource::AdvanceCursor(PipelineContext* ctx, RowCursor* c) {
   ASSIGN_OR_RETURN(
       bool, ok,
-      EnsureChunkRow(ctx, c->stream.source.get(), c->stream.operators,
-                     &c->chunk, &c->idx, &c->eof));
+      EnsureTileRow(ctx, c->stream.source.get(), c->stream.operators, &c->arena,
+                    &c->tile, &c->idx, &c->eof));
   c->has_cur = ok;
   if (ok) {
-    c->cur = c->chunk.RowAt(c->idx);
-    c->cur_pos = c->chunk.PositionAt(c->idx);
+    const auto r = static_cast<uint32_t>(c->idx);
+    c->cur = c->tile.RowAt(r);
+    c->cur_pos = c->tile.PositionAt(r);
     ++c->idx;
   }
   return Status::kSuccess;
@@ -725,7 +766,7 @@ StatusOr<bool> OocMergeJoinSource::PairPasses(const Row& l,
 Status OocMergeJoinSource::Open(PipelineContext* ctx) {
   budget_bytes_ = JoinBudget(ctx);
   for (RowCursor* c : {&left_, &right_}) {
-    c->chunk.Reset();
+    ResetWireTile(ctx, c->arena, c->tile, /*release=*/true);
     c->idx = 0;
     c->eof = c->has_cur = false;
     c->cur = Row();
@@ -740,8 +781,10 @@ Status OocMergeJoinSource::Open(PipelineContext* ctx) {
                   ComputeOocGrantRefillBytes(budget_bytes_));
   active_left_row_ = Row();
   active_left_pos_ = RowPosition();
-  active_right_chunk_.Reset();
-  unmatched_right_chunk_.Reset();
+  ResetWireTile(ctx, active_right_arena_, active_right_tile_, /*release=*/true);
+  ResetWireTile(ctx, unmatched_right_arena_, unmatched_right_tile_,
+                /*release=*/true);
+  pending_out_.Release();
   active_right_idx_ = unmatched_right_idx_ = 0;
   active_right_global_idx_ = unmatched_right_global_idx_ = 0;
   RETURN_IF_FAIL(OpenStream(ctx, left_.stream));
@@ -750,63 +793,82 @@ Status OocMergeJoinSource::Open(PipelineContext* ctx) {
   return AdvanceCursor(ctx, &right_);
 }
 
-StatusOr<bool> OocMergeJoinSource::NextBatch(PipelineContext* ctx,
-                                             DataChunk* out, size_t max_rows) {
+StatusOr<bool> OocMergeJoinSource::NextTile(PipelineContext* ctx,
+                                            TileArena& arena, TileView* out,
+                                            size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  OutTileBuilder out_b(pending_out_, arena, output_schema_, max_rows);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  RETURN_IF_FAIL(out_b.Reserve());
   const bool semi = kind_ == JoinKind::kSemi;
   const bool anti = kind_ == JoinKind::kAnti;
   const bool right_outer = IsRightOuter(kind_);
-  auto emit_left = [&](const Row& r, const RowPosition& p) {
-    EmitUnmatchedLeft(kind_, out, r, p, right_width_, RowPosition());
+  auto emit_left = [&](const Row& r, const RowPosition& p) -> Status {
+    return EmitUnmatchedLeft(kind_, &out_b, r, p, right_width_, RowPosition());
   };
-  auto rewind_run = [&](DataChunk* chunk, size_t* idx,
+  auto rewind_run = [&](TileArena* tile_arena, TileView* tile, size_t* idx,
                         uint64_t* gidx) -> Status {
     RETURN_IF_FAIL(right_run_store_->ResetCursor());
-    chunk->Reset();
+    ResetWireTile(ctx, *tile_arena, *tile);
     *idx = 0;
     *gidx = 0;
     return Status::kSuccess;
   };
-  auto next_run_row = [&](DataChunk* chunk, size_t* idx, uint64_t* gidx,
-                          Row* row_out, uint64_t* ridx_out) -> StatusOr<bool> {
-    if (*idx >= chunk->Size()) {
-      chunk->Reset();
+  auto next_run_row = [&](TileArena* tile_arena, TileView* tile, size_t* idx,
+                          uint64_t* gidx, Row* row_out,
+                          uint64_t* ridx_out) -> StatusOr<bool> {
+    if (*idx >= tile->Size()) {
+      ResetWireTile(ctx, *tile_arena, *tile);
       *idx = 0;
-      ASSIGN_OR_RETURN(bool, got, right_run_store_->NextChunk(chunk));
+      ASSIGN_OR_RETURN(bool, got,
+                       right_run_store_->NextTile(*tile_arena, tile));
       if (!got) {
+        ResetWireTile(ctx, *tile_arena, *tile, /*release=*/true);
         return false;
       }
     }
-    *row_out = chunk->RowAt((*idx)++);
+    *row_out = tile->RowAt(static_cast<uint32_t>((*idx)++));
     *ridx_out = (*gidx)++;
     return true;
   };
   auto end_run = [&]() {
+    ResetWireTile(ctx, active_right_arena_, active_right_tile_,
+                  /*release=*/true);
+    ResetWireTile(ctx, unmatched_right_arena_, unmatched_right_tile_,
+                  /*release=*/true);
     right_run_store_.reset();
     ReleaseBitsetBudget(&right_matched_bits_, &right_bits_charged_bytes_,
                         &grant_cache_);
     in_run_ = false;
   };
   auto step_left_unmatched = [&]() -> Status {
-    emit_left(left_.cur, left_.cur_pos);
+    RETURN_IF_FAIL(emit_left(left_.cur, left_.cur_pos));
     return AdvanceCursor(ctx, &left_);
   };
   auto step_right_unmatched = [&]() -> Status {
     if (right_outer) {
-      out->Append(NullRow(left_width_) + right_.cur, RowPosition());
+      RETURN_IF_FAIL(out_b.AppendNullPadded(right_.cur, left_width_,
+                                            /*null_on_left=*/true,
+                                            RowPosition()));
     }
     return AdvanceCursor(ctx, &right_);
   };
-  out->Reset(output_schema_, max_rows);
-  while (out->Size() < max_rows) {
+  while (out_b.Size() < out_b.Cap()) {
     if (draining_unmatched_right_) {
       bool done = false;
       ASSIGN_OR_RETURN(
           bool, yielded,
           DrainUnmatchedRightStore(
-              ctx, *right_run_store_, &unmatched_right_chunk_,
-              &unmatched_right_idx_, &unmatched_right_global_idx_,
-              right_matched_bits_, left_width_, out, max_rows, &done,
-              [](const DataChunk&, size_t) { return RowPosition(); }));
+              ctx, *right_run_store_, &unmatched_right_arena_,
+              &unmatched_right_tile_, &unmatched_right_idx_,
+              &unmatched_right_global_idx_, right_matched_bits_, left_width_,
+              &out_b, &done,
+              [](const TileView&, uint32_t) { return RowPosition(); }));
       if (!yielded && done) {
         draining_unmatched_right_ = false;
         end_run();
@@ -818,10 +880,11 @@ StatusOr<bool> OocMergeJoinSource::NextBatch(PipelineContext* ctx,
       size_t iter = 0;
       Row r;
       uint64_t ridx = 0;
-      while (out->Size() < max_rows) {
+      while (out_b.Size() < out_b.Cap()) {
         RETURN_IF_FAIL(PollCancel(ctx, iter));
         ASSIGN_OR_RETURN(bool, got,
-                         next_run_row(&active_right_chunk_, &active_right_idx_,
+                         next_run_row(&active_right_arena_, &active_right_tile_,
+                                      &active_right_idx_,
                                       &active_right_global_idx_, &r, &ridx));
         if (!got) {
           done_left = true;
@@ -837,19 +900,20 @@ StatusOr<bool> OocMergeJoinSource::NextBatch(PipelineContext* ctx,
         }
         if (semi || anti) {
           if (semi) {
-            out->Append(active_left_row_, active_left_pos_);
+            RETURN_IF_FAIL(out_b.Append(active_left_row_, active_left_pos_));
           }
           done_left = true;
           break;
         }
-        out->Append(active_left_row_ + r, RowPosition());
+        RETURN_IF_FAIL(
+            out_b.AppendCombined(active_left_row_, r, RowPosition()));
       }
       if (done_left) {
         scan_right_active_ = false;
-        active_right_chunk_.Reset();
+        ResetWireTile(ctx, active_right_arena_, active_right_tile_);
         active_right_idx_ = 0;
         if (!active_left_matched_) {
-          emit_left(active_left_row_, active_left_pos_);
+          RETURN_IF_FAIL(emit_left(active_left_row_, active_left_pos_));
         }
       }
       continue;
@@ -862,19 +926,20 @@ StatusOr<bool> OocMergeJoinSource::NextBatch(PipelineContext* ctx,
         RETURN_IF_FAIL(AdvanceCursor(ctx, &left_));
         if ((semi || anti) && !residual_) {
           if (semi) {
-            out->Append(active_left_row_, active_left_pos_);
+            RETURN_IF_FAIL(out_b.Append(active_left_row_, active_left_pos_));
           }
           continue;
         }
         active_left_matched_ = false;
-        RETURN_IF_FAIL(rewind_run(&active_right_chunk_, &active_right_idx_,
+        RETURN_IF_FAIL(rewind_run(&active_right_arena_, &active_right_tile_,
+                                  &active_right_idx_,
                                   &active_right_global_idx_));
         scan_right_active_ = true;
         continue;
       }
       if (right_outer && right_run_store_ != nullptr) {
-        RETURN_IF_FAIL(rewind_run(&unmatched_right_chunk_,
-                                  &unmatched_right_idx_,
+        RETURN_IF_FAIL(rewind_run(&unmatched_right_arena_,
+                                  &unmatched_right_tile_, &unmatched_right_idx_,
                                   &unmatched_right_global_idx_));
         draining_unmatched_right_ = true;
       } else {
@@ -912,7 +977,7 @@ StatusOr<bool> OocMergeJoinSource::NextBatch(PipelineContext* ctx,
       }
       in_run_ = true;
       if (semi) {
-        out->Append(active_left_row_, active_left_pos_);
+        RETURN_IF_FAIL(out_b.Append(active_left_row_, active_left_pos_));
       }
       continue;
     }
@@ -935,11 +1000,11 @@ StatusOr<bool> OocMergeJoinSource::NextBatch(PipelineContext* ctx,
     }
     in_run_ = true;
     active_left_matched_ = false;
-    RETURN_IF_FAIL(rewind_run(&active_right_chunk_, &active_right_idx_,
-                              &active_right_global_idx_));
+    RETURN_IF_FAIL(rewind_run(&active_right_arena_, &active_right_tile_,
+                              &active_right_idx_, &active_right_global_idx_));
     scan_right_active_ = true;
   }
-  return !out->Empty();
+  return out_b.Finish(out);
 }
 
 void OocMergeJoinSource::DumpExplain(std::ostream& out, int indent) const {
@@ -1018,10 +1083,10 @@ struct OocAppendableChunkStore {
             options_.spill_store != nullptr);
   }
   [[nodiscard]] bool Empty() const noexcept {
-    return total_rows_ == 0 && staging_chunk_.Empty();
+    return total_rows_ == 0 && staging_rows_.empty();
   }
   [[nodiscard]] uint64_t RowCount() const noexcept {
-    return total_rows_ + staging_chunk_.Size();
+    return total_rows_ + staging_rows_.size();
   }
 
   static BandDecision EvaluateBand(const KeyRange& r, BinaryOperation op,
@@ -1068,9 +1133,8 @@ struct OocAppendableChunkStore {
     return w;
   }
 
-  Status WriteEncoded(SpillSegmentWriter* w, const DataChunk& chunk) {
-    const Status st =
-        WriteDataChunk(w, chunk, &scratch_codec_, StagingFlushBytes());
+  Status WriteEncoded(SpillSegmentWriter* w, const TileView& tile) {
+    const Status st = WriteTile(w, tile, &scratch_codec_, StagingFlushBytes());
     TrimCodecScratch();
     return st;
   }
@@ -1089,8 +1153,8 @@ struct OocAppendableChunkStore {
         mem_meta_.empty() ? total_rows_ : mem_meta_.front().start_row;
     uint64_t w_rows = 0;
     KeyRange w_range;
-    for (size_t i = 0; i < mem_chunks_.size(); ++i) {
-      RETURN_IF_FAIL(WriteEncoded(w.get(), mem_chunks_[i]));
+    for (size_t i = 0; i < mem_tiles_.size(); ++i) {
+      RETURN_IF_FAIL(WriteEncoded(w.get(), mem_tiles_[i]));
       w_rows += mem_meta_[i].row_count;
       w_range.Merge(mem_meta_[i].range);
     }
@@ -1100,7 +1164,7 @@ struct OocAppendableChunkStore {
     writer_start_row_ = w_start;
     writer_row_count_ = w_rows;
     writer_range_ = w_range;
-    FreeVec(mem_chunks_);
+    FreeVec(mem_tiles_);
     FreeVec(mem_meta_);
     if (grant_cache_.has_value()) {
       if (staging_reserved_bytes_ == 0) {
@@ -1114,8 +1178,8 @@ struct OocAppendableChunkStore {
     return Status::kSuccess;
   }
 
-  [[nodiscard]] Status WriteChunkToWriter(const DataChunk& chunk,
-                                          const KeyRange& range) {
+  [[nodiscard]] Status WriteTileToWriter(const TileView& tile,
+                                         const KeyRange& range) {
     if (options_.spill_store == nullptr) {
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "OocAppendableChunkStore missing SpillStore");
@@ -1128,7 +1192,7 @@ struct OocAppendableChunkStore {
       writer_row_count_ = 0;
       writer_range_ = {};
     }
-    if (const Status st = WriteEncoded(writer_.get(), chunk);
+    if (const Status st = WriteEncoded(writer_.get(), tile);
         st != Status::kSuccess) {
       AbortWriter(writer_);
       if (created && segments_.empty()) {
@@ -1136,7 +1200,7 @@ struct OocAppendableChunkStore {
       }
       return st;
     }
-    writer_row_count_ += chunk.Size();
+    writer_row_count_ += tile.Size();
     writer_range_.Merge(range);
     return Status::kSuccess;
   }
@@ -1146,35 +1210,71 @@ struct OocAppendableChunkStore {
     staging_range_ = {};
   }
   [[nodiscard]] Status FlushStaging() {
-    if (staging_chunk_.Empty()) {
+    if (staging_rows_.empty()) {
       ReleaseCacheBytes(grant_cache_, staging_reserved_bytes_);
       return Status::kSuccess;
     }
-    RETURN_IF_FAIL(AppendReadyChunk(std::move(staging_chunk_),
-                                    staging_reserved_bytes_, staging_range_));
-    staging_chunk_.Reset();
+    const size_t init_slab = std::clamp<size_t>(staging_bytes_, kTileAlignBytes,
+                                                TileArena::kMaxGrowthSlabBytes);
+    TileArena owned(nullptr, TileArenaBilling::kExternallyAccounted, init_slab);
+    TileView packed;
+    RETURN_IF_FAIL(PackUntypedRowsToTile(staging_rows_, staging_positions_,
+                                         owned, &packed));
+    bool pinned = false;
+    size_t alloc_bytes = 0;
+    if (!spilled_) {
+      alloc_bytes = owned.CapacityBytes();
+      ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
+      if (pin) {
+        packed.AddPin(std::move(pin));
+      }
+      pinned = true;
+    }
+    RETURN_IF_FAIL(AppendReadyTile(packed, pinned, staging_reserved_bytes_,
+                                   staging_range_, alloc_bytes));
+    staging_rows_.clear();
+    staging_positions_.clear();
     ClearStagingMeta();
     return Status::kSuccess;
   }
 
-  template <typename ChunkRef>
-  [[nodiscard]] Status AppendReadyChunk(ChunkRef&& chunk, size_t reserved,
-                                        const KeyRange& range) {
-    const size_t chunk_rows = chunk.Size();
+  [[nodiscard]] Status AppendReadyTile(const TileView& tile,
+                                       bool already_pinned, size_t reserved,
+                                       const KeyRange& range,
+                                       size_t pinned_alloc_bytes = 0) {
+    const size_t tile_rows = tile.Size();
     if (spilled_) {
-      RETURN_IF_FAIL(WriteChunkToWriter(chunk, range));
+      RETURN_IF_FAIL(WriteTileToWriter(tile, range));
       ReleaseCacheBytes(grant_cache_, reserved);
-      total_rows_ += chunk_rows;
+      total_rows_ += tile_rows;
       return Status::kSuccess;
     }
-    const size_t chunk_bytes = EstimateChunkMemoryBytes(chunk);
+    size_t tile_bytes = already_pinned ? std::max(EstimateTileMemoryBytes(tile),
+                                                  pinned_alloc_bytes)
+                                       : EstimateTileMemoryBytes(tile);
     const size_t budget = EffectiveBudgetBytes();
     const bool arb_spill = options_.grant != nullptr &&
                            options_.grant->SpillRequested() &&
                            options_.spill_store != nullptr;
     bool need_spill = options_.force_spill || AlwaysSpill() || arb_spill ||
-                      WillAddExceed(mem_bytes_, chunk_bytes, budget);
-    const size_t extra = chunk_bytes - std::min(reserved, chunk_bytes);
+                      WillAddExceed(mem_bytes_, tile_bytes, budget);
+    TileView pinned;
+    if (!need_spill && !already_pinned) {
+      size_t alloc_bytes = 0;
+      const Status st = CloneTileToPinned(
+          tile, &pinned, nullptr, TileArenaBilling::kExternallyAccounted,
+          &alloc_bytes);
+      if (!st.ok()) {
+        if (st.GetCode() != StatusCode::kMemoryLimitExceeded) {
+          return st;
+        }
+        need_spill = true;
+      } else {
+        tile_bytes = std::max(EstimateTileMemoryBytes(pinned), alloc_bytes);
+        need_spill = WillAddExceed(mem_bytes_, tile_bytes, budget);
+      }
+    }
+    const size_t extra = tile_bytes - std::min(reserved, tile_bytes);
     size_t extra_res = 0;
     if (!need_spill && grant_cache_.has_value()) {
       if (!grant_cache_->Reserve(extra)) {
@@ -1184,9 +1284,10 @@ struct OocAppendableChunkStore {
       }
     }
     if (need_spill) {
+      pinned.Reset();
       ScopeExit undo([&]() { ReleaseCacheBytes(grant_cache_, extra_res); });
       RETURN_IF_FAIL(TransitionToSpill());
-      RETURN_IF_FAIL(WriteChunkToWriter(chunk, range));
+      RETURN_IF_FAIL(WriteTileToWriter(tile, range));
       undo.Release();
       if (grant_cache_.has_value()) {
         grant_cache_->Release(reserved + extra_res);
@@ -1195,39 +1296,41 @@ struct OocAppendableChunkStore {
       if (arb_spill) {
         (void)options_.grant->ReleaseUnusedGrantForReclaim();
       }
-      total_rows_ += chunk_rows;
+      total_rows_ += tile_rows;
       return Status::kSuccess;
+    }
+    if (already_pinned) {
+      pinned = tile;
     }
     RETURN_IF_FAIL(RunAllocSafeWithRollback(
         [&]() {
           mem_meta_.push_back({.start_row = total_rows_,
-                               .row_count = chunk_rows,
+                               .row_count = tile_rows,
                                .range = range});
-          mem_chunks_.push_back(std::forward<ChunkRef>(chunk));
+          mem_tiles_.push_back(std::move(pinned));
           return Status::kSuccess;
         },
         [&]() {
-          if (mem_meta_.size() > mem_chunks_.size()) {
+          if (mem_meta_.size() > mem_tiles_.size()) {
             mem_meta_.pop_back();
           }
           ReleaseCacheBytes(grant_cache_, extra_res);
         },
         "appendable chunk store alloc failed"));
-    if (grant_cache_.has_value() && reserved > chunk_bytes) {
-      grant_cache_->Release(reserved - chunk_bytes);
+    if (grant_cache_.has_value() && reserved > tile_bytes) {
+      grant_cache_->Release(reserved - tile_bytes);
     }
-    mem_bytes_ += chunk_bytes;
-    total_rows_ += chunk_rows;
+    mem_bytes_ += tile_bytes;
+    total_rows_ += tile_rows;
     return Status::kSuccess;
   }
 
-  template <typename ChunkRef>
-  [[nodiscard]] Status AppendChunk(ChunkRef&& chunk, KeyRange range = {}) {
-    if (chunk.Empty()) {
+  [[nodiscard]] Status AppendTile(const TileView& tile, KeyRange range = {}) {
+    if (tile.Empty()) {
       return Status::kSuccess;
     }
     RETURN_IF_FAIL(FlushStaging());
-    return AppendReadyChunk(std::forward<ChunkRef>(chunk), 0, range);
+    return AppendReadyTile(tile, /*already_pinned=*/false, 0, range);
   }
 
   [[nodiscard]] Status AppendRow(const Row& row, RowPosition pos,
@@ -1238,28 +1341,45 @@ struct OocAppendableChunkStore {
           size_t res = 0;
           if (grant_cache_.has_value()) {
             if (!grant_cache_->Reserve(rb)) {
-              if (!staging_chunk_.Empty()) {
+              if (!staging_rows_.empty()) {
                 RETURN_IF_FAIL(FlushStaging());
               }
               if (!grant_cache_.has_value() || !grant_cache_->Reserve(rb)) {
                 RETURN_IF_FAIL(TransitionToSpill());
-                DataChunk single;
-                single.Append(row, pos);
+                TileArena single_arena(
+                    nullptr, TileArenaBilling::kExternallyAccounted,
+                    std::clamp<size_t>(rb, kTileAlignBytes,
+                                       TileArena::kMaxGrowthSlabBytes));
+                TileView single;
+                RETURN_IF_FAIL(
+                    PackUntypedRowsToTile(std::span<const Row>(&row, 1),
+                                          std::span<const RowPosition>(&pos, 1),
+                                          single_arena, &single));
                 KeyRange kr;
                 kr.AddOpt(key);
-                RETURN_IF_FAIL(WriteChunkToWriter(single, kr));
+                RETURN_IF_FAIL(WriteTileToWriter(single, kr));
                 ++total_rows_;
                 return Status::kSuccess;
               }
             }
             res = rb;
           }
-          staging_chunk_.Append(row, pos);
+          {
+            ScopeExit undo([&]() {
+              if (staging_rows_.size() > staging_positions_.size()) {
+                staging_rows_.pop_back();
+              }
+              ReleaseCacheBytes(grant_cache_, res);
+            });
+            staging_rows_.push_back(row);
+            staging_positions_.push_back(pos);
+            undo.Release();
+          }
           staging_reserved_bytes_ += res;
           staging_bytes_ += rb;
           staging_range_.AddOpt(key);
           const size_t budget = EffectiveBudgetBytes();
-          if (staging_chunk_.Size() >= kDefaultVectorSize ||
+          if (staging_rows_.size() >= kDefaultVectorSize ||
               staging_bytes_ >= StagingFlushBytes() ||
               (!spilled_ && budget > 0 &&
                staging_bytes_ >= budget - std::min(mem_bytes_, budget))) {
@@ -1307,12 +1427,12 @@ struct OocAppendableChunkStore {
     return Status::kSuccess;
   }
 
-  [[nodiscard]] StatusOr<bool> NextChunk(
-      DataChunk* out, uint64_t* start_out = nullptr,
+  [[nodiscard]] StatusOr<bool> NextTile(
+      TileArena& arena, TileView* out, uint64_t* start_out = nullptr,
       std::optional<BandFilter> filter = std::nullopt, bool* stopped = nullptr,
-      const DataChunk** view = nullptr) {
+      const TileView** view = nullptr) {
     // A resident view lives only until the next store mutation. Disk reads
-    // always target the caller's owned chunk.
+    // always target the caller's arena and tile.
     if (view) *view = out;
     return RunAllocSafe(
         [&]() -> StatusOr<bool> {
@@ -1327,7 +1447,7 @@ struct OocAppendableChunkStore {
                          : BandDecision::kMatch;
               if (dec == BandDecision::kStopAll) {
                 read_seg_idx_ = segments_.size();
-                read_mem_idx_ = mem_chunks_.size();
+                read_mem_idx_ = mem_tiles_.size();
                 if (stopped != nullptr) {
                   *stopped = true;
                 }
@@ -1352,7 +1472,7 @@ struct OocAppendableChunkStore {
               read_gidx_ = seg.start_row;
             }
             StatusOr<bool> got =
-                ReadDataChunk(reader_.get(), out, &scratch_codec_);
+                ReadTile(reader_.get(), arena, out, &scratch_codec_);
             TrimCodecScratch();
             if (!got.HasValue()) {
               reader_.reset();
@@ -1368,14 +1488,14 @@ struct OocAppendableChunkStore {
             reader_.reset();
             ++read_seg_idx_;
           }
-          while (read_mem_idx_ < mem_chunks_.size()) {
+          while (read_mem_idx_ < mem_tiles_.size()) {
             const SpanMeta& m = mem_meta_[read_mem_idx_];
             const BandDecision dec =
                 filter ? EvaluateBand(m.range, filter->op, filter->left_key)
                        : BandDecision::kMatch;
             if (dec == BandDecision::kStopAll) {
               read_seg_idx_ = segments_.size();
-              read_mem_idx_ = mem_chunks_.size();
+              read_mem_idx_ = mem_tiles_.size();
               if (stopped != nullptr) {
                 *stopped = true;
               }
@@ -1386,15 +1506,15 @@ struct OocAppendableChunkStore {
               ++read_mem_idx_;
               continue;
             }
-            const auto& chunk = mem_chunks_[read_mem_idx_++];
+            const auto& tile = mem_tiles_[read_mem_idx_++];
             if (view)
-              *view = &chunk;
+              *view = &tile;
             else
-              *out = chunk;
+              *out = tile;
             if (start_out != nullptr) {
               *start_out = m.start_row;
             }
-            read_gidx_ = m.start_row + chunk.Size();
+            read_gidx_ = m.start_row + tile.Size();
             return true;
           }
           out->Reset();
@@ -1405,8 +1525,9 @@ struct OocAppendableChunkStore {
         StatusCode::kTooBigData);
   }
 
-  [[nodiscard]] Status SeekToRow(uint64_t target, DataChunk* chunk_out,
-                                 size_t* row_out, uint64_t* start_out) {
+  [[nodiscard]] Status SeekToRow(uint64_t target, TileArena& arena,
+                                 TileView* tile_out, size_t* row_out,
+                                 uint64_t* start_out) {
     RETURN_IF_FAIL(ResetCursor());
     auto skip = [target](const std::vector<SpanMeta>& v, size_t& i) {
       while (i < v.size() && v[i].start_row + v[i].row_count <= target) {
@@ -1418,9 +1539,14 @@ struct OocAppendableChunkStore {
       skip(mem_meta_, read_mem_idx_);
     }
     while (true) {
+      tile_out->Reset();
+      arena.Reset();
       uint64_t start = 0;
-      ASSIGN_OR_RETURN(bool, got, NextChunk(chunk_out, &start));
-      if (!got || start + chunk_out->Size() > target) {
+      ASSIGN_OR_RETURN(bool, got, NextTile(arena, tile_out, &start));
+      if (!got || start + tile_out->Size() > target) {
+        if (!got) {
+          arena.ReleaseAll();
+        }
         *row_out = got ? static_cast<size_t>(target - start) : 0;
         if (start_out != nullptr) {
           *start_out = got ? start : target;
@@ -1438,9 +1564,10 @@ struct OocAppendableChunkStore {
                                      seg.segment_id);
     }
     segments_.clear();
-    FreeVec(mem_chunks_);
+    FreeVec(mem_tiles_);
     FreeVec(mem_meta_);
-    staging_chunk_.Reset();
+    FreeVec(staging_rows_);
+    FreeVec(staging_positions_);
     ClearStagingMeta();
     mem_bytes_ = read_seg_idx_ = read_mem_idx_ = 0;
     total_rows_ = writer_start_row_ = writer_row_count_ = read_gidx_ = 0;
@@ -1454,9 +1581,10 @@ struct OocAppendableChunkStore {
   SpillStore::LifetimeTokenHandle spill_store_alive_;
   std::optional<ConsumerGuard> consumer_guard_;
   OptCache grant_cache_;
-  std::vector<DataChunk> mem_chunks_;
+  std::vector<TileView> mem_tiles_;
   std::vector<SpanMeta> mem_meta_;
-  DataChunk staging_chunk_;
+  std::vector<Row> staging_rows_;
+  std::vector<RowPosition> staging_positions_;
   size_t staging_bytes_{0};
   size_t staging_reserved_bytes_{0};
   KeyRange staging_range_;
@@ -1493,35 +1621,42 @@ enum class CacheStep : uint8_t { kReady, kYield, kEof };
 
 StatusOr<bool> ReseekCacheIfNeeded(OocAppendableChunkStore& cache,
                                    bool out_nonempty, uint64_t target,
-                                   DataChunk* chunk, size_t* idx,
-                                   uint64_t* start_out, bool* needs_reseek) {
+                                   TileArena& arena, TileView* tile,
+                                   size_t* idx, uint64_t* start_out,
+                                   bool* needs_reseek) {
   if (!*needs_reseek) {
     return false;
   }
   if (out_nonempty) {
     return true;
   }
-  RETURN_IF_FAIL(cache.SeekToRow(target, chunk, idx, start_out));
+  RETURN_IF_FAIL(cache.SeekToRow(target, arena, tile, idx, start_out));
   *needs_reseek = false;
   return false;
 }
 
-StatusOr<CacheStep> RefillCacheChunk(
-    OocAppendableChunkStore& cache, bool out_nonempty, DataChunk* chunk,
-    size_t* idx, uint64_t* start_out, bool* needs_reseek,
+StatusOr<CacheStep> RefillCacheTile(
+    const PipelineContext* ctx, OocAppendableChunkStore& cache,
+    bool out_nonempty, TileArena& arena, TileView* tile, size_t* idx,
+    uint64_t* start_out, bool* needs_reseek,
     std::optional<OocAppendableChunkStore::BandFilter> filter = std::nullopt,
-    bool* stopped = nullptr, const DataChunk** view = nullptr) {
+    bool* stopped = nullptr, const TileView** view = nullptr) {
   if (out_nonempty && cache.Spilled()) {
     return CacheStep::kYield;
   }
-  chunk->Reset();
+  ResetWireTile(ctx, arena, *tile);
   *idx = 0;
-  StatusOr<bool> got = cache.NextChunk(chunk, start_out, filter, stopped, view);
+  StatusOr<bool> got =
+      cache.NextTile(arena, tile, start_out, filter, stopped, view);
   if (!got.HasValue()) {
     *needs_reseek = true;
     return got.GetStatus();
   }
-  return got.Value() ? CacheStep::kReady : CacheStep::kEof;
+  if (!got.Value()) {
+    ResetWireTile(ctx, arena, *tile, /*release=*/true);
+    return CacheStep::kEof;
+  }
+  return CacheStep::kReady;
 }
 
 Status CheckOrderedBandKey(ValueType cell_type, int64_t k,
@@ -1538,15 +1673,17 @@ Status CheckOrderedBandKey(ValueType cell_type, int64_t k,
   return Status::kSuccess;
 }
 
-StatusOr<bool> RewindAppendCacheIfReady(OocAppendableChunkStore& cache,
-                                        DataChunk* out, DataChunk* chunk,
-                                        size_t* idx, uint64_t* start_gidx,
-                                        uint64_t* gidx, bool* needs_reseek) {
-  if (!out->Empty() && cache.WillSpillOnAppend()) {
+StatusOr<bool> RewindAppendCacheIfReady(const PipelineContext* ctx,
+                                        OocAppendableChunkStore& cache,
+                                        bool out_nonempty, TileArena& arena,
+                                        TileView* tile, size_t* idx,
+                                        uint64_t* start_gidx, uint64_t* gidx,
+                                        bool* needs_reseek) {
+  if (out_nonempty && cache.WillSpillOnAppend()) {
     return true;
   }
   RETURN_IF_FAIL(cache.ResetCursor());
-  chunk->Reset();
+  ResetWireTile(ctx, arena, *tile);
   *idx = 0;
   if (start_gidx != nullptr) {
     *start_gidx = 0;
@@ -1631,9 +1768,11 @@ Status OocBandJoinSource::Open(PipelineContext* ctx) {
       right_lookahead_validated_idx_ = cur_right_idx_ = 0;
   cur_right_chunk_start_gidx_ = cur_right_global_idx_ =
       right_outer_global_idx_ = 0;
-  in_left_chunk_.Reset();
-  right_lookahead_chunk_.Reset();
-  cur_right_chunk_.Reset();
+  ResetWireTile(ctx, in_left_arena_, in_left_tile_, /*release=*/true);
+  ResetWireTile(ctx, right_lookahead_arena_, right_lookahead_tile_,
+                /*release=*/true);
+  ResetWireTile(ctx, cur_right_arena_, cur_right_tile_, /*release=*/true);
+  pending_out_.Release();
   cur_left_row_ = Row();
   cur_left_pos_ = RowPosition();
   cur_left_key_.reset();
@@ -1641,18 +1780,20 @@ Status OocBandJoinSource::Open(PipelineContext* ctx) {
   key_type_.reset();
   if (!lazy_right_) {
     RETURN_IF_FAIL(EnsureRightOpened(ctx));
+    TileArena pull_arena = MakePipelineWireArena();
+    TileView tile;
     while (!right_stream_eof_) {
-      DataChunk chunk;
+      ResetWireTile(ctx, pull_arena, tile);
       ASSIGN_OR_RETURN(
           bool, got,
-          PullStreamChunk(ctx, right_.source.get(), right_.operators, &chunk,
-                          kDefaultVectorSize, &right_stream_eof_));
-      if (!got || chunk.Empty()) {
+          PullStreamTile(ctx, right_.source.get(), right_.operators, pull_arena,
+                         &tile, kDefaultVectorSize, &right_stream_eof_));
+      if (!got || tile.Empty()) {
         break;
       }
       KeyRange range;
-      for (size_t i = 0; i < chunk.Size(); ++i) {
-        const Row r = chunk.RowAt(i);
+      for (uint32_t i = 0; i < tile.Size(); ++i) {
+        const Row r = tile.RowAt(i);
         ASSIGN_OR_RETURN(std::optional<int64_t>, k, ReadKey(r, right_col_));
         if (k.has_value()) {
           RETURN_IF_FAIL(CheckOrderedBandKey(
@@ -1661,8 +1802,9 @@ Status OocBandJoinSource::Open(PipelineContext* ctx) {
           range.Add(*k);
         }
       }
-      RETURN_IF_FAIL(right_cache_->AppendChunk(std::move(chunk), range));
+      RETURN_IF_FAIL(right_cache_->AppendTile(tile, range));
     }
+    ResetWireTile(ctx, pull_arena, tile, /*release=*/true);
     RETURN_IF_FAIL(right_cache_->SealActiveWriter());
     if (IsRightOuter(kind_)) {
       RETURN_IF_FAIL(
@@ -1675,15 +1817,17 @@ Status OocBandJoinSource::Open(PipelineContext* ctx) {
 }
 
 Status OocBandJoinSource::PullNextLeftRow(PipelineContext* ctx) {
-  ASSIGN_OR_RETURN(bool, ok,
-                   EnsureChunkRow(ctx, left_.source.get(), left_.operators,
-                                  &in_left_chunk_, &in_left_idx_, &left_eof_));
+  ASSIGN_OR_RETURN(
+      bool, ok,
+      EnsureTileRow(ctx, left_.source.get(), left_.operators, &in_left_arena_,
+                    &in_left_tile_, &in_left_idx_, &left_eof_));
   if (!ok) {
     has_cur_left_ = false;
     return Status::kSuccess;
   }
-  Row r = in_left_chunk_.RowAt(in_left_idx_);
-  const RowPosition pos = in_left_chunk_.PositionAt(in_left_idx_);
+  const auto li = static_cast<uint32_t>(in_left_idx_);
+  Row r = in_left_tile_.RowAt(li);
+  const RowPosition pos = in_left_tile_.PositionAt(li);
   ASSIGN_OR_RETURN(std::optional<int64_t>, k, ReadKey(r, left_col_));
   if (k.has_value()) {
     RETURN_IF_FAIL(CheckOrderedBandKey(r[left_col_].type, *k, &key_type_,
@@ -1700,28 +1844,34 @@ Status OocBandJoinSource::PullNextLeftRow(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-void OocBandJoinSource::EmitUnmatchedLeftRow(DataChunk* out) const {
-  if (!cur_left_matched_) {
-    EmitUnmatchedLeft(kind_, out, cur_left_row_, cur_left_pos_, right_width_,
-                      cur_left_pos_);
+StatusOr<bool> OocBandJoinSource::NextTile(PipelineContext* ctx,
+                                           TileArena& arena, TileView* out,
+                                           size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
   }
-}
-
-StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
-                                            DataChunk* out, size_t max_rows) {
+  OutTileBuilder out_b(pending_out_, arena, output_schema_, max_rows);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  RETURN_IF_FAIL(out_b.Reserve());
   const bool right_outer = IsRightOuter(kind_);
-  auto rewind_cache = [&](uint64_t* gidx) -> Status {
+  auto rewind_cache = [&](uint64_t* gidx) -> StatusOr<bool> {
     return RewindAppendCacheIfReady(
-               *right_cache_, out, &cur_right_chunk_, &cur_right_idx_,
-               &cur_right_chunk_start_gidx_, gidx, &right_cursor_needs_reseek_)
-        .GetStatus();
+        ctx, *right_cache_, !out_b.Empty(), cur_right_arena_, &cur_right_tile_,
+        &cur_right_idx_, &cur_right_chunk_start_gidx_, gidx,
+        &right_cursor_needs_reseek_);
   };
-  auto finish_left = [&](bool emit_unmatched) {
-    if (emit_unmatched) {
-      EmitUnmatchedLeftRow(out);
+  auto finish_left = [&](bool emit_unmatched) -> Status {
+    if (emit_unmatched && !cur_left_matched_) {
+      RETURN_IF_FAIL(EmitUnmatchedLeft(kind_, &out_b, cur_left_row_,
+                                       cur_left_pos_, right_width_,
+                                       cur_left_pos_));
     }
     has_cur_left_ = false;
     right_phase_ = RightScanPhase::kIdle;
+    return Status::kSuccess;
   };
   auto eval_and_emit = [&](const Row& rr,
                            std::optional<uint64_t> ridx) -> StatusOr<bool> {
@@ -1732,31 +1882,31 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
     if (right_outer && ridx.has_value()) {
       SetBit(&right_matched_bits_, *ridx);
     }
-    return EmitMatchedPair(kind_, out, cur_left_row_, cur_left_pos_, rr,
+    return EmitMatchedPair(kind_, &out_b, cur_left_row_, cur_left_pos_, rr,
                            &cur_left_matched_, &cur_left_matches_,
                            "BandJoin single join matched more than once");
   };
-  out->Reset(output_schema_, max_rows);
-  while (out->Size() < max_rows) {
+  while (out_b.Size() < out_b.Cap()) {
     if (flushing_right_outer_) {
       ASSIGN_OR_RETURN(
           bool, yield,
-          ReseekCacheIfNeeded(*right_cache_, !out->Empty(),
-                              right_outer_global_idx_, &cur_right_chunk_,
-                              &cur_right_idx_, &cur_right_chunk_start_gidx_,
-                              &right_cursor_needs_reseek_));
+          ReseekCacheIfNeeded(
+              *right_cache_, !out_b.Empty(), right_outer_global_idx_,
+              cur_right_arena_, &cur_right_tile_, &cur_right_idx_,
+              &cur_right_chunk_start_gidx_, &right_cursor_needs_reseek_));
       if (yield) {
-        return true;
+        return out_b.Finish(out);
       }
-      while (out->Size() < max_rows) {
-        if (cur_right_idx_ >= cur_right_chunk_.Size()) {
+      while (out_b.Size() < out_b.Cap()) {
+        if (cur_right_idx_ >= cur_right_tile_.Size()) {
           ASSIGN_OR_RETURN(
               CacheStep, cs,
-              RefillCacheChunk(*right_cache_, !out->Empty(), &cur_right_chunk_,
-                               &cur_right_idx_, &cur_right_chunk_start_gidx_,
-                               &right_cursor_needs_reseek_));
+              RefillCacheTile(ctx, *right_cache_, !out_b.Empty(),
+                              cur_right_arena_, &cur_right_tile_,
+                              &cur_right_idx_, &cur_right_chunk_start_gidx_,
+                              &right_cursor_needs_reseek_));
           if (cs == CacheStep::kYield) {
-            return true;
+            return out_b.Finish(out);
           }
           if (cs == CacheStep::kEof) {
             flushing_right_outer_ = false;
@@ -1764,10 +1914,12 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
             break;
           }
         }
-        const Row rr = cur_right_chunk_.RowAt(cur_right_idx_);
-        const RowPosition rpos = cur_right_chunk_.PositionAt(cur_right_idx_++);
+        const auto ri = static_cast<uint32_t>(cur_right_idx_++);
+        const Row rr = cur_right_tile_.RowAt(ri);
+        const RowPosition rpos = cur_right_tile_.PositionAt(ri);
         if (!GetBit(right_matched_bits_, right_outer_global_idx_++)) {
-          out->Append(NullRow(left_width_) + rr, rpos);
+          RETURN_IF_FAIL(out_b.AppendNullPadded(rr, left_width_,
+                                                /*null_on_left=*/true, rpos));
         }
       }
       if (!flushing_right_outer_) {
@@ -1779,31 +1931,34 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
       RETURN_IF_FAIL(PullNextLeftRow(ctx));
       if (!has_cur_left_) {
         if (right_outer && !right_outer_done_ && !right_cache_->Empty()) {
-          if (!out->Empty() && right_cache_->Spilled()) {
-            return true;
+          if (!out_b.Empty() && right_cache_->Spilled()) {
+            return out_b.Finish(out);
           }
-          RETURN_IF_FAIL(rewind_cache(&right_outer_global_idx_));
+          ASSIGN_OR_RETURN(bool, yield, rewind_cache(&right_outer_global_idx_));
+          if (yield) {
+            return out_b.Finish(out);
+          }
           flushing_right_outer_ = true;
           continue;
         }
         break;
       }
       if (!cur_left_key_.has_value()) {
-        finish_left(true);
+        RETURN_IF_FAIL(finish_left(true));
         continue;
       }
     }
     if (right_phase_ == RightScanPhase::kIdle) {
       if (!right_cache_->Empty()) {
-        if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
-          return true;
+        ASSIGN_OR_RETURN(bool, yield, rewind_cache(&cur_right_global_idx_));
+        if (yield) {
+          return out_b.Finish(out);
         }
-        RETURN_IF_FAIL(rewind_cache(&cur_right_global_idx_));
         right_phase_ = RightScanPhase::kReplayCache;
       } else if (lazy_right_ && !right_stream_eof_) {
         right_phase_ = RightScanPhase::kPullLazyRight;
       } else {
-        finish_left(true);
+        RETURN_IF_FAIL(finish_left(true));
         continue;
       }
     }
@@ -1811,32 +1966,33 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
     if (right_phase_ == RightScanPhase::kReplayCache) {
       ASSIGN_OR_RETURN(
           bool, yield,
-          ReseekCacheIfNeeded(*right_cache_, !out->Empty(),
-                              cur_right_global_idx_, &cur_right_chunk_,
-                              &cur_right_idx_, &cur_right_chunk_start_gidx_,
-                              &right_cursor_needs_reseek_));
+          ReseekCacheIfNeeded(
+              *right_cache_, !out_b.Empty(), cur_right_global_idx_,
+              cur_right_arena_, &cur_right_tile_, &cur_right_idx_,
+              &cur_right_chunk_start_gidx_, &right_cursor_needs_reseek_));
       if (yield) {
-        return true;
+        return out_b.Finish(out);
       }
       using BD = OocAppendableChunkStore::BandDecision;
       bool stop = false;
       bool short_circuited = false;
       bool exhausted = false;
       size_t evals = 1;
-      while (out->Size() < max_rows) {
+      while (out_b.Size() < out_b.Cap()) {
         RETURN_IF_FAIL(PollCancel(ctx, evals, 1023U));
-        if (cur_right_idx_ >= cur_right_chunk_.Size()) {
+        if (cur_right_idx_ >= cur_right_tile_.Size()) {
           bool stopped_by_bound = false;
           ASSIGN_OR_RETURN(
               CacheStep, cs,
-              RefillCacheChunk(*right_cache_, !out->Empty(), &cur_right_chunk_,
-                               &cur_right_idx_, &cur_right_chunk_start_gidx_,
-                               &right_cursor_needs_reseek_,
-                               OocAppendableChunkStore::BandFilter{
-                                   .op = comparison_, .left_key = lv},
-                               &stopped_by_bound));
+              RefillCacheTile(ctx, *right_cache_, !out_b.Empty(),
+                              cur_right_arena_, &cur_right_tile_,
+                              &cur_right_idx_, &cur_right_chunk_start_gidx_,
+                              &right_cursor_needs_reseek_,
+                              OocAppendableChunkStore::BandFilter{
+                                  .op = comparison_, .left_key = lv},
+                              &stopped_by_bound));
           if (cs == CacheStep::kYield) {
-            return true;
+            return out_b.Finish(out);
           }
           if (cs == CacheStep::kEof) {
             (stopped_by_bound ? stop : exhausted) = true;
@@ -1844,7 +2000,8 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
           }
           cur_right_global_idx_ = cur_right_chunk_start_gidx_;
         }
-        const Row rr = cur_right_chunk_.RowAt(cur_right_idx_);
+        const Row rr =
+            cur_right_tile_.RowAt(static_cast<uint32_t>(cur_right_idx_));
         const uint64_t ridx = cur_right_chunk_start_gidx_ + cur_right_idx_++;
         cur_right_global_idx_ = ridx + 1;
         ASSIGN_OR_RETURN(std::optional<int64_t>, rk, ReadKey(rr, right_col_));
@@ -1867,9 +2024,9 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
         }
       }
       if (short_circuited) {
-        finish_left(false);
+        RETURN_IF_FAIL(finish_left(false));
       } else if (stop || (exhausted && (!lazy_right_ || right_stream_eof_))) {
-        finish_left(true);
+        RETURN_IF_FAIL(finish_left(true));
       } else if (exhausted) {
         right_phase_ = RightScanPhase::kPullLazyRight;
       }
@@ -1878,24 +2035,24 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
     if (right_phase_ == RightScanPhase::kPullLazyRight) {
       RETURN_IF_FAIL(EnsureRightOpened(ctx));
       bool done = false;
-      while (out->Size() < max_rows) {
-        if (right_lookahead_idx_ >= right_lookahead_chunk_.Size()) {
+      while (out_b.Size() < out_b.Cap()) {
+        if (right_lookahead_idx_ >= right_lookahead_tile_.Size()) {
           right_lookahead_validated_idx_ = 0;
           const size_t cap = std::max<size_t>(
-              1, std::min<size_t>(kDefaultVectorSize, max_rows));
+              1, std::min<size_t>(kDefaultVectorSize, out_b.Cap()));
           ASSIGN_OR_RETURN(
               bool, ok,
-              EnsureChunkRow(ctx, right_.source.get(), right_.operators,
-                             &right_lookahead_chunk_, &right_lookahead_idx_,
-                             &right_stream_eof_, cap));
+              EnsureTileRow(ctx, right_.source.get(), right_.operators,
+                            &right_lookahead_arena_, &right_lookahead_tile_,
+                            &right_lookahead_idx_, &right_stream_eof_, cap));
           if (!ok) {
             done = true;
             break;
           }
         }
-        const Row rr = right_lookahead_chunk_.RowAt(right_lookahead_idx_);
-        const RowPosition rpos =
-            right_lookahead_chunk_.PositionAt(right_lookahead_idx_);
+        const auto ri = static_cast<uint32_t>(right_lookahead_idx_);
+        const Row rr = right_lookahead_tile_.RowAt(ri);
+        const RowPosition rpos = right_lookahead_tile_.PositionAt(ri);
         ASSIGN_OR_RETURN(std::optional<int64_t>, rk, ReadKey(rr, right_col_));
         if (right_lookahead_idx_ >= right_lookahead_validated_idx_) {
           if (rk.has_value()) {
@@ -1916,8 +2073,8 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
           done = true;
           break;
         }
-        if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
-          return true;
+        if (!out_b.Empty() && right_cache_->WillSpillOnAppend()) {
+          return out_b.Finish(out);
         }
         RETURN_IF_FAIL(right_cache_->AppendRow(rr, rpos, rk));
         ++right_lookahead_idx_;
@@ -1928,11 +2085,11 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
         }
       }
       if (done) {
-        finish_left(true);
+        RETURN_IF_FAIL(finish_left(true));
       }
     }
   }
-  return !out->Empty();
+  return out_b.Finish(out);
 }
 
 void OocBandJoinSource::DumpExplain(std::ostream& out, int indent) const {
@@ -2023,16 +2180,16 @@ Status OocCrossJoinBuildSink::Init(PipelineContext* pctx, size_t worker_count) {
   return Status::kSuccess;
 }
 
-Status OocCrossJoinBuildSink::Consume(PipelineContext* /*pctx*/,
-                                      size_t worker_id,
-                                      const DataChunk& input) {
+Status OocCrossJoinBuildSink::ConsumeTile(PipelineContext* /*pctx*/,
+                                          size_t worker_id,
+                                          const TileView& input) {
   if (input.Empty()) {
     return Status::kSuccess;
   }
   if (worker_id >= worker_stores_.size()) {
     return InvalidArg("cross join build worker_id out of range");
   }
-  return worker_stores_[worker_id]->AppendChunk(input);
+  return worker_stores_[worker_id]->AppendTile(input);
 }
 
 Status OocCrossJoinBuildSink::OnSpillRequested(PipelineContext* /*pctx*/,
@@ -2082,17 +2239,20 @@ Status OocCrossJoinBuildSink::Combine(PipelineContext* pctx) {
     }
     RETURN_IF_FAIL(src->Seal());
     RETURN_IF_FAIL(src->ResetCursor());
+    TileArena wire = MakePipelineWireArena();
+    TileView tile;
     while (true) {
       RETURN_IF_FAIL(CheckOocCancel(pctx));
-      DataChunk chunk;
-      ASSIGN_OR_RETURN(bool, got, src->NextChunk(&chunk));
+      ResetWireTile(pctx, wire, tile);
+      ASSIGN_OR_RETURN(bool, got, src->NextTile(wire, &tile));
       if (!got) {
         break;
       }
-      if (!chunk.Empty()) {
-        RETURN_IF_FAIL(merged->AppendChunk(std::move(chunk)));
+      if (!tile.Empty()) {
+        RETURN_IF_FAIL(merged->AppendTile(tile));
       }
     }
+    ResetWireTile(pctx, wire, tile, /*release=*/true);
     src.reset();
     return Status::kSuccess;
   };
@@ -2131,8 +2291,9 @@ void OocCrossJoinProbeSource::ResetProbeState(PipelineContext* ctx) {
   parallel_serial_fallback_ = left_eof_ = right_cached_ = scanning_right_ =
       right_pass_at_start_ = flushing_left_unmatched_ =
           flushing_right_unmatched_ = right_outer_done_ = false;
-  in_left_chunk_.Reset();
-  cur_right_chunk_.Reset();
+  ResetWireTile(ctx, in_left_arena_, in_left_tile_, /*release=*/true);
+  ResetWireTile(ctx, cur_right_arena_, cur_right_tile_, /*release=*/true);
+  pending_out_.Release();
   in_left_idx_ = right_cache_chunk_idx_ = left_block_charged_bytes_ =
       cur_right_row_idx_ = left_scan_idx_ = left_flush_idx_ =
           spilled_right_resets_ = 0;
@@ -2179,14 +2340,30 @@ Status OocCrossJoinProbeSource::InitRightState(PipelineContext* ctx) {
       ReleaseCacheBytes(grant_cache_, right_cache_bytes_);
     };
     bool fit = true;
+    TileArena pull_arena = MakePipelineWireArena();
+    TileView tile;
     while (true) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
-      DataChunk chunk;
-      ASSIGN_OR_RETURN(bool, got, cross_ctx_->right_store->NextChunk(&chunk));
-      if (!got || chunk.Empty()) {
+      ResetWireTile(ctx, pull_arena, tile);
+      ASSIGN_OR_RETURN(bool, got,
+                       cross_ctx_->right_store->NextTile(pull_arena, &tile));
+      if (!got || tile.Empty()) {
         break;
       }
-      const size_t cb = EstimateChunkMemoryBytes(chunk);
+      TileView pinned;
+      size_t alloc_bytes = 0;
+      const Status clone_st = CloneTileToPinned(
+          tile, &pinned, nullptr, TileArenaBilling::kExternallyAccounted,
+          &alloc_bytes);
+      if (!clone_st.ok()) {
+        drop_cache();
+        if (clone_st.GetCode() == StatusCode::kMemoryLimitExceeded) {
+          fit = false;
+          break;
+        }
+        return clone_st;
+      }
+      const size_t cb = std::max(EstimateTileMemoryBytes(pinned), alloc_bytes);
       if (WillAddExceedRaw(right_cache_bytes_, cb, cap) ||
           (grant_cache_.has_value() && !grant_cache_->Reserve(cb))) {
         fit = false;
@@ -2195,11 +2372,12 @@ Status OocCrossJoinProbeSource::InitRightState(PipelineContext* ctx) {
       right_cache_bytes_ += cb;
       RETURN_IF_FAIL(RunAllocSafeWithRollback(
           [&]() {
-            right_cache_.push_back(std::move(chunk));
+            right_cache_.push_back(std::move(pinned));
             return Status::kSuccess;
           },
           drop_cache, "cross join right cache allocation failed"));
     }
+    ResetWireTile(ctx, pull_arena, tile, /*release=*/true);
     if (fit) {
       right_cached_ = true;
     } else {
@@ -2279,15 +2457,16 @@ Status OocCrossJoinProbeSource::OpenParallel(PipelineContext* ctx,
       "cross join probe source open parallel failed unexpectedly");
 }
 
-StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
-                                                          size_t worker_id,
-                                                          DataChunk* out,
-                                                          size_t max_rows) {
+StatusOr<bool> OocCrossJoinProbeSource::NextTileParallel(PipelineContext* ctx,
+                                                         size_t worker_id,
+                                                         TileArena& arena,
+                                                         TileView* out,
+                                                         size_t max_rows) {
   if (parallel_serial_fallback_) {
     std::scoped_lock lk(parallel_fallback_mu_);
-    return NextBatch(ctx, out, max_rows);
+    return NextTile(ctx, arena, out, max_rows);
   }
-  out->Reset(cross_ctx_->output_schema, max_rows);
+  out->Reset();
   if (max_rows == 0) {
     return false;
   }
@@ -2301,22 +2480,31 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
   if (cross_ctx_->right_store->Empty() && kind != JoinKind::kLeftOuter &&
       !anti) {
     pw.eof = true;
+    ResetWireTile(ctx, pw.left_arena, pw.left_tile, /*release=*/true);
     return false;
   }
+  OutTileBuilder out_b(pw.pending_out, arena, cross_ctx_->output_schema,
+                       max_rows);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  RETURN_IF_FAIL(out_b.Reserve());
   BatchExpression::RowEvaluator evaluator(cross_ctx_->pair_predicate.get());
   size_t evals = 1;
-  while (out->Size() < max_rows) {
+  while (out_b.Size() < out_b.Cap()) {
     if (!pw.has_cur_left) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       ASSIGN_OR_RETURN(
           bool, ok,
-          EnsureChunkRow(ctx, left_.source.get(), pw.ops, &pw.left_chunk,
-                         &pw.left_idx, &pw.eof, kDefaultVectorSize, worker_id));
+          EnsureTileRow(ctx, left_.source.get(), pw.ops, &pw.left_arena,
+                        &pw.left_tile, &pw.left_idx, &pw.eof,
+                        kDefaultVectorSize, worker_id));
       if (!ok) {
         break;
       }
-      pw.cur_left_row = pw.left_chunk.RowAt(pw.left_idx);
-      pw.cur_left_pos = pw.left_chunk.PositionAt(pw.left_idx++);
+      const auto li = static_cast<uint32_t>(pw.left_idx++);
+      pw.cur_left_row = pw.left_tile.RowAt(li);
+      pw.cur_left_pos = pw.left_tile.PositionAt(li);
       pw.has_cur_left = true;
       pw.cur_left_matched = false;
       pw.right_chunk_idx = pw.right_row_idx = 0;
@@ -2328,14 +2516,16 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
     }
     if (pw.right_chunk_idx >= right_cache_.size()) {
       if (!pw.cur_left_matched) {
-        EmitUnmatchedLeft(kind, out, pw.cur_left_row, pw.cur_left_pos,
-                          cross_ctx_->right_width, pw.cur_left_pos);
+        RETURN_IF_FAIL(
+            EmitUnmatchedLeft(kind, &out_b, pw.cur_left_row, pw.cur_left_pos,
+                              cross_ctx_->right_width, pw.cur_left_pos));
       }
       pw.has_cur_left = false;
       continue;
     }
     RETURN_IF_FAIL(PollCancel(ctx, evals, 1023U));
-    const Row rr = right_cache_[pw.right_chunk_idx].RowAt(pw.right_row_idx++);
+    const Row rr = right_cache_[pw.right_chunk_idx].RowAt(
+        static_cast<uint32_t>(pw.right_row_idx++));
     ASSIGN_OR_RETURN(bool, ok,
                      cross_ctx_->PairPasses(pw.cur_left_row, rr, evaluator));
     if (!ok) {
@@ -2344,14 +2534,14 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
     pw.cur_left_matched = true;
     if (semi || anti) {
       if (semi) {
-        out->Append(pw.cur_left_row, pw.cur_left_pos);
+        RETURN_IF_FAIL(out_b.Append(pw.cur_left_row, pw.cur_left_pos));
       }
       pw.has_cur_left = false;
       continue;
     }
-    out->Append(pw.cur_left_row + rr, pw.cur_left_pos);
+    RETURN_IF_FAIL(out_b.AppendCombined(pw.cur_left_row, rr, pw.cur_left_pos));
   }
-  return !out->Empty();
+  return out_b.Finish(out);
 }
 
 Status OocCrossJoinProbeSource::FillNextLeftBlock(PipelineContext* ctx) {
@@ -2368,17 +2558,19 @@ Status OocCrossJoinProbeSource::FillNextLeftBlock(PipelineContext* ctx) {
         while (cur_bytes < max_bytes) {
           ASSIGN_OR_RETURN(
               bool, ok,
-              EnsureChunkRow(ctx, left_.source.get(), left_.operators,
-                             &in_left_chunk_, &in_left_idx_, &left_eof_));
+              EnsureTileRow(ctx, left_.source.get(), left_.operators,
+                            &in_left_arena_, &in_left_tile_, &in_left_idx_,
+                            &left_eof_));
           if (!ok) {
             break;
           }
           if (left_block_.capacity() == 0) {
-            left_block_.reserve(std::min(in_left_chunk_.Size() - in_left_idx_,
+            left_block_.reserve(std::min(in_left_tile_.Size() - in_left_idx_,
                                          max_bytes / sizeof(LeftEntry)));
           }
-          Row r = in_left_chunk_.RowAt(in_left_idx_);
-          const RowPosition pos = in_left_chunk_.PositionAt(in_left_idx_);
+          const auto li = static_cast<uint32_t>(in_left_idx_);
+          Row r = in_left_tile_.RowAt(li);
+          const RowPosition pos = in_left_tile_.PositionAt(li);
           const size_t add = EstimateRowMemoryBytes(r) + sizeof(LeftEntry);
           if (grant_cache_.has_value() && !grant_cache_->Reserve(add)) {
             if (!left_block_.empty()) {
@@ -2398,9 +2590,20 @@ Status OocCrossJoinProbeSource::FillNextLeftBlock(PipelineContext* ctx) {
       StatusCode::kMemoryLimitExceeded, "cross join left block is too large");
 }
 
-StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
-                                                  DataChunk* out,
-                                                  size_t max_rows) {
+StatusOr<bool> OocCrossJoinProbeSource::NextTile(PipelineContext* ctx,
+                                                 TileArena& arena,
+                                                 TileView* out,
+                                                 size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  OutTileBuilder out_b(pending_out_, arena, cross_ctx_->output_schema,
+                       max_rows);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  RETURN_IF_FAIL(out_b.Reserve());
   const JoinKind kind = cross_ctx_->kind;
   const bool left_outer = kind == JoinKind::kLeftOuter ||
                           kind == JoinKind::kFullOuter ||
@@ -2414,6 +2617,7 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
   };
   auto finish_block = [&]() {
     scanning_right_ = right_pass_at_start_ = false;
+    ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
     if (left_outer || semi || anti) {
       flushing_left_unmatched_ = true;
       left_flush_idx_ = 0;
@@ -2436,22 +2640,21 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
       SetBit(&right_matched_bits_, gidx);
     }
     if (!semi && !anti) {
-      out->Append(le.row + rr, le.pos);
+      RETURN_IF_FAIL(out_b.AppendCombined(le.row, rr, le.pos));
     }
     return Status::kSuccess;
   };
-  out->Reset(cross_ctx_->output_schema, max_rows);
-  while (out->Size() < max_rows) {
+  while (out_b.Size() < out_b.Cap()) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     if (flushing_right_unmatched_) {
       bool done = false;
       ASSIGN_OR_RETURN(
           bool, yielded,
           DrainUnmatchedRightStore(
-              ctx, *cross_ctx_->right_store, &cur_right_chunk_,
-              &cur_right_row_idx_, &right_flush_global_idx_,
-              right_matched_bits_, cross_ctx_->left_width, out, max_rows, &done,
-              [](const DataChunk& ch, size_t r) { return ch.PositionAt(r); },
+              ctx, *cross_ctx_->right_store, &cur_right_arena_,
+              &cur_right_tile_, &cur_right_row_idx_, &right_flush_global_idx_,
+              right_matched_bits_, cross_ctx_->left_width, &out_b, &done,
+              [](const TileView& t, uint32_t r) { return t.PositionAt(r); },
               true));
       if (!yielded && done) {
         flushing_right_unmatched_ = false;
@@ -2461,13 +2664,14 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
       continue;
     }
     if (flushing_left_unmatched_) {
-      while (out->Size() < max_rows && left_flush_idx_ < left_block_.size()) {
+      while (out_b.Size() < out_b.Cap() &&
+             left_flush_idx_ < left_block_.size()) {
         const LeftEntry& le = left_block_[left_flush_idx_++];
         if (!le.matched) {
-          EmitUnmatchedLeft(kind, out, le.row, le.pos, cross_ctx_->right_width,
-                            le.pos);
+          RETURN_IF_FAIL(EmitUnmatchedLeft(kind, &out_b, le.row, le.pos,
+                                           cross_ctx_->right_width, le.pos));
         } else if (semi) {
-          out->Append(le.row, le.pos);
+          RETURN_IF_FAIL(out_b.Append(le.row, le.pos));
         }
       }
       if (left_flush_idx_ >= left_block_.size()) {
@@ -2478,7 +2682,7 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
     }
     if (scanning_right_) {
       size_t evals = 1;
-      while (out->Size() < max_rows) {
+      while (out_b.Size() < out_b.Cap()) {
         RETURN_IF_FAIL(PollCancel(ctx, evals, 1023U));
         if (right_cached_) {
           if (left_scan_idx_ >= left_block_.size()) {
@@ -2502,22 +2706,22 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
             right_pass_at_start_ = false;
             continue;
           }
-          const Row rr =
-              right_cache_[right_cache_chunk_idx_].RowAt(cur_right_row_idx_++);
+          const Row rr = right_cache_[right_cache_chunk_idx_].RowAt(
+              static_cast<uint32_t>(cur_right_row_idx_++));
           RETURN_IF_FAIL(handle_pair(left_block_[left_scan_idx_], rr,
                                      cur_right_global_idx_++));
         } else {
           // Block Nested Loop (`OOC-14`): scan spilled right once per block.
           if (!right_pass_at_start_ || left_scan_idx_ >= left_block_.size()) {
             if (right_pass_at_start_) {
-              cur_right_global_idx_ += cur_right_chunk_.Size();
+              cur_right_global_idx_ += cur_right_tile_.Size();
             }
-            cur_right_chunk_.Reset();
+            ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
             cur_right_row_idx_ = left_scan_idx_ = 0;
-            ASSIGN_OR_RETURN(
-                bool, got,
-                cross_ctx_->right_store->NextChunk(&cur_right_chunk_));
-            if (!got || cur_right_chunk_.Empty()) {
+            ASSIGN_OR_RETURN(bool, got,
+                             cross_ctx_->right_store->NextTile(
+                                 cur_right_arena_, &cur_right_tile_));
+            if (!got || cur_right_tile_.Empty()) {
               finish_block();
               break;
             }
@@ -2525,14 +2729,17 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
           }
           LeftEntry& le = left_block_[left_scan_idx_];
           if (((semi || anti) && le.matched) ||
-              cur_right_row_idx_ >= cur_right_chunk_.Size()) {
+              cur_right_row_idx_ >= cur_right_tile_.Size()) {
             ++left_scan_idx_;
             cur_right_row_idx_ = 0;
             continue;
           }
           const uint64_t gidx = cur_right_global_idx_ + cur_right_row_idx_;
-          RETURN_IF_FAIL(handle_pair(
-              le, cur_right_chunk_.RowAt(cur_right_row_idx_++), gidx));
+          RETURN_IF_FAIL(
+              handle_pair(le,
+                          cur_right_tile_.RowAt(
+                              static_cast<uint32_t>(cur_right_row_idx_++)),
+                          gidx));
         }
       }
       continue;
@@ -2542,12 +2749,13 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
       if (right_outer && !right_outer_done_ &&
           !cross_ctx_->right_store->Empty()) {
         RETURN_IF_FAIL(cross_ctx_->right_store->ResetCursor());
-        cur_right_chunk_.Reset();
+        ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
         cur_right_row_idx_ = 0;
         right_flush_global_idx_ = 0;
         flushing_right_unmatched_ = true;
         continue;
       }
+      ResetWireTile(ctx, cur_right_arena_, cur_right_tile_, /*release=*/true);
       break;
     }
     if (cross_ctx_->right_store->Empty()) {
@@ -2557,19 +2765,20 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
         continue;
       }
       release_left();
+      ResetWireTile(ctx, cur_right_arena_, cur_right_tile_, /*release=*/true);
       break;
     }
     if (!right_cached_) {
       RETURN_IF_FAIL(cross_ctx_->right_store->ResetCursor());
       ++spilled_right_resets_;
     }
-    cur_right_chunk_.Reset();
+    ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
     cur_right_row_idx_ = left_scan_idx_ = 0;
     cur_right_global_idx_ = 0;
     right_pass_at_start_ = false;
     scanning_right_ = true;
   }
-  return !out->Empty();
+  return out_b.Finish(out);
 }
 
 std::string OocCrossJoinProbeSource::Describe() const {
@@ -2601,14 +2810,15 @@ Status OocLazyCrossJoinSource::Open(PipelineContext* ctx) {
       right_opened_ = right_stream_eof_ = right_cursor_needs_reseek_ = false;
   in_left_idx_ = cur_left_matches_ = cur_right_idx_ = 0;
   cur_right_gidx_ = 0;
-  in_left_chunk_.Reset();
-  cur_right_chunk_.Reset();
+  ResetWireTile(ctx, in_left_arena_, in_left_tile_, /*release=*/true);
+  ResetWireTile(ctx, cur_right_arena_, cur_right_tile_, /*release=*/true);
+  pending_out_.Release();
   cur_left_row_ = Row();
   cur_left_pos_ = RowPosition();
   right_phase_ = RightScanPhase::kIdle;
   left_prefetch_.clear();
   left_prefetch_idx_ = 0;
-  parallel_left_chunk_.Reset();
+  parallel_left_tile_.Reset();
   residual_jit_batches_.store(0, std::memory_order_relaxed);
   parallel_workers_.clear();
   parallel_serial_fallback_ = false;
@@ -2642,50 +2852,63 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
         constexpr size_t kMaxBroadcastLeftRows = 16;
         size_t total_left_rows = 0;
         bool left_done = false;
+        TileArena pull_arena = MakePipelineWireArena();
+        TileView tile;
         while (!left_done && total_left_rows <= kMaxBroadcastLeftRows) {
-          DataChunk chunk;
-          ASSIGN_OR_RETURN(
-              bool, got,
-              PullStreamChunk(ctx, left_.source.get(), left_.operators, &chunk,
-                              kDefaultVectorSize, &left_done));
-          if (!got || chunk.Empty()) {
+          ResetWireTile(ctx, pull_arena, tile);
+          ASSIGN_OR_RETURN(bool, got,
+                           PullStreamTile(ctx, left_.source.get(),
+                                          left_.operators, pull_arena, &tile,
+                                          kDefaultVectorSize, &left_done));
+          if (!got || tile.Empty()) {
             break;
           }
-          total_left_rows += chunk.Size();
-          left_prefetch_.push_back(std::move(chunk));
+          TileView pinned;
+          RETURN_IF_FAIL(CloneTileToPinned(tile, &pinned));
+          total_left_rows += pinned.Size();
+          left_prefetch_.push_back(std::move(pinned));
         }
+        ResetWireTile(ctx, pull_arena, tile, /*release=*/true);
         if (!left_done || total_left_rows > kMaxBroadcastLeftRows) {
           // Left side is larger than broadcast threshold: fall back to serial
-          // lazy cross-join replaying the already-prefetched left chunks.
+          // lazy cross-join replaying the already-prefetched left tiles.
           left_eof_ = left_done;
           parallel_serial_fallback_ = true;
           return Status::kSuccess;
         }
-        parallel_left_chunk_.Reset();
+        parallel_left_tile_.Reset();
         const auto& residual = cross_ctx_->pair_predicate;
         if (cross_ctx_->residual && !residual) {
           left_eof_ = left_done;
           parallel_serial_fallback_ = true;
           return Status::kSuccess;
         }
-        if (total_left_rows > 0) {
-          DataChunk scratch;
-          for (DataChunk& dc : left_prefetch_) {
-            if (dc.HasSelection()) {
-              dc.MaterializeSelection(&scratch);
+        if (left_prefetch_.size() == 1) {
+          parallel_left_tile_ = std::move(left_prefetch_[0]);
+        } else if (total_left_rows > 0) {
+          TileArena owned(nullptr, TileArenaBilling::kExternallyAccounted);
+          TileBuilder builder;
+          ScopeExit abort_b([&]() { builder.Abort(); });
+          const bool keep_pos = std::ranges::any_of(
+              left_prefetch_,
+              [](const TileView& t) { return t.HasPositions(); });
+          builder.ResetFromColumns(owned, left_prefetch_.front().Columns(),
+                                   static_cast<uint32_t>(total_left_rows),
+                                   keep_pos, /*exact_capacity=*/true);
+          for (const TileView& lt : left_prefetch_) {
+            for (uint32_t r = 0; r < lt.Size(); ++r) {
+              RETURN_IF_FAIL(builder.AppendRow(lt.RowAt(r), lt.PositionAt(r)));
             }
-            if (parallel_left_chunk_.Empty()) {
-              parallel_left_chunk_ = std::move(dc);
-            } else {
-              for (size_t r = 0; r < dc.Size(); ++r) {
-                parallel_left_chunk_.Append(dc.RowAt(r), dc.PositionAt(r));
-              }
-            }
+          }
+          RETURN_IF_FAIL(builder.Finish(&parallel_left_tile_));
+          ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
+          if (pin) {
+            parallel_left_tile_.AddPin(std::move(pin));
           }
         }
         left_prefetch_.clear();
         left_prefetch_idx_ = 0;
-        if (parallel_left_chunk_.Empty()) {
+        if (parallel_left_tile_.Empty()) {
           return Status::kSuccess;
         }
         const size_t nworkers = std::max<size_t>(1, worker_count);
@@ -2721,43 +2944,48 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
       "lazy cross join source open parallel failed unexpectedly");
 }
 
-StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
-                                                         size_t worker_id,
-                                                         DataChunk* out,
-                                                         size_t max_rows) {
+StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
+                                                        size_t worker_id,
+                                                        TileArena& arena,
+                                                        TileView* out,
+                                                        size_t max_rows) {
   if (parallel_serial_fallback_) {
     std::scoped_lock lk(parallel_fallback_mu_);
-    return NextBatch(ctx, out, max_rows);
+    return NextTile(ctx, arena, out, max_rows);
   }
-  out->Reset(cross_ctx_->output_schema, max_rows);
-  if (max_rows == 0 || parallel_left_chunk_.Empty()) {
+  out->Reset();
+  if (max_rows == 0 || parallel_left_tile_.Empty()) {
     return false;
   }
   if (worker_id >= parallel_workers_.size()) {
     return InvalidArg("lazy cross join worker_id out of range");
   }
   ParallelRightWorker& pw = *parallel_workers_[worker_id];
-  const size_t lcount = parallel_left_chunk_.Size();
+  const size_t lcount = parallel_left_tile_.Size();
   const size_t cap = std::min(max_rows, kDefaultVectorSize);
   const size_t right_cap = std::max<size_t>(1, cap / lcount);
+  const TileArena::Watermark mark = arena.Mark();
   while (true) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     if (pw.next_pair == 0) {
-      if (pw.eof) return false;
-      ASSIGN_OR_RETURN(
-          bool, got,
-          PullStreamChunk(ctx, right_.source.get(), pw.ops, &pw.right_chunk,
-                          right_cap, &pw.eof, worker_id));
-      if (!got || pw.right_chunk.Empty()) {
-        pw.eof = true;
+      if (pw.eof) {
+        ResetWireTile(ctx, pw.right_arena, pw.right_tile, /*release=*/true);
         return false;
       }
-      if (pw.right_chunk.HasSelection())
-        pw.right_chunk.MaterializeSelection(&pw.scratch);
+      ResetWireTile(ctx, pw.right_arena, pw.right_tile);
+      ASSIGN_OR_RETURN(
+          bool, got,
+          PullStreamTile(ctx, right_.source.get(), pw.ops, pw.right_arena,
+                         &pw.right_tile, right_cap, &pw.eof, worker_id));
+      if (!got || pw.right_tile.Empty()) {
+        pw.eof = true;
+        ResetWireTile(ctx, pw.right_arena, pw.right_tile, /*release=*/true);
+        return false;
+      }
     }
     // Keep the rest of a broadcast fan-out for the next pull. In particular
     // a one-row LIMIT must not evaluate a later, failing pair.
-    const size_t rcount = pw.right_chunk.Size();
+    const size_t rcount = pw.right_tile.Size();
     const size_t total = std::min(cap, lcount * rcount - pw.next_pair);
     pw.left_sel.resize(total);
     pw.right_sel.resize(total);
@@ -2773,11 +3001,35 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
     }
     pw.next_pair += total;
     if (pw.next_pair == lcount * rcount) pw.next_pair = 0;
-    out->Reset(cross_ctx_->output_schema, total);
-    out->AppendJoinedGather(parallel_left_chunk_, pw.right_chunk,
-                            JoinMatches{pw.left_sel, pw.right_sel},
-                            /*position_from_left=*/true);
+    {
+      TileBuilder builder;
+      ScopeExit abort_b([&]() { builder.Abort(); });
+      const size_t width =
+          parallel_left_tile_.ColumnCount() + pw.right_tile.ColumnCount();
+      if (cross_ctx_->output_schema.ColumnCount() == width) {
+        builder.Reset(arena, cross_ctx_->output_schema,
+                      static_cast<uint32_t>(total),
+                      parallel_left_tile_.HasPositions(),
+                      /*exact_capacity=*/true);
+      } else {
+        builder.ResetUntyped(arena, width, static_cast<uint32_t>(total),
+                             parallel_left_tile_.HasPositions(),
+                             /*exact_capacity=*/true);
+      }
+      // Copy strings into caller's `arena` because `pw.right_tile` borrows
+      // unpinned `pw.right_arena`, which may be reset or destroyed on return.
+      RETURN_IF_FAIL(builder.AppendJoinedGather(
+          parallel_left_tile_, pw.left_sel, pw.right_tile, pw.right_sel,
+          std::nullopt, std::nullopt, /*copy_strings=*/true,
+          TileJoinPositionSide::kLeft));
+      RETURN_IF_FAIL(builder.Finish(out));
+    }
     if (!pw.residual) return !out->Empty();
+    auto fail = [&](Status status) -> StatusOr<bool> {
+      out->Reset();
+      arena.Rewind(mark);
+      return status;
+    };
     size_t jit_batches = 0;
     auto result = pw.residual->Evaluate(
         *out, cross_ctx_->combined_schema, residual_threshold_,
@@ -2788,10 +3040,6 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
     const size_t n = out->Size();
     pw.left_sel.clear();
     if (!result.HasValue()) {
-      auto fail = [&](Status status) -> StatusOr<bool> {
-        out->Reset();
-        return status;
-      };
       const auto& conjuncts = cross_ctx_->residual_conjuncts;
       if (conjuncts.size() < 2 || !IsJoinPredicateError(result.GetStatus()))
         return fail(result.GetStatus());
@@ -2800,8 +3048,9 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
       for (size_t i = 0; i < n; ++i) {
         if (auto status = CheckOocCancel(ctx); !status.ok())
           return fail(status);
-        auto keep = EvalInnerJoinConjuncts(
-            conjuncts, cross_ctx_->combined_schema, out->RowAt(i));
+        auto keep =
+            EvalInnerJoinConjuncts(conjuncts, cross_ctx_->combined_schema,
+                                   out->RowAt(static_cast<uint32_t>(i)));
         if (!keep.HasValue()) return fail(keep.GetStatus());
         if (keep.Value()) pw.left_sel.push_back(static_cast<uint32_t>(i));
       }
@@ -2821,11 +3070,17 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
       }
     }
     if (pw.left_sel.empty()) {
-      out->Reset(cross_ctx_->output_schema, max_rows);
+      out->Reset();
+      arena.Rewind(mark);
       continue;
     }
     if (pw.left_sel.size() < n) {
-      out->SetSelection(pw.left_sel);
+      auto sel_or = arena.AllocTypedPadded<uint32_t>(pw.left_sel.size(), false);
+      if (!sel_or.HasValue()) return fail(sel_or.GetStatus());
+      std::memcpy(sel_or.Value(), pw.left_sel.data(),
+                  pw.left_sel.size() * sizeof(uint32_t));
+      out->SetSelection(sel_or.Value(),
+                        static_cast<uint32_t>(pw.left_sel.size()));
     }
     return true;
   }
@@ -2836,20 +3091,21 @@ Status OocLazyCrossJoinSource::EnsureRightOpened(PipelineContext* ctx) {
 }
 
 Status OocLazyCrossJoinSource::PullNextLeftRow(PipelineContext* ctx) {
-  while (in_left_idx_ >= in_left_chunk_.Size() &&
+  while (in_left_idx_ >= in_left_tile_.Size() &&
          left_prefetch_idx_ < left_prefetch_.size()) {
-    in_left_chunk_ = std::move(left_prefetch_[left_prefetch_idx_++]);
+    ResetWireTile(ctx, in_left_arena_, in_left_tile_, /*release=*/true);
+    in_left_tile_ = std::move(left_prefetch_[left_prefetch_idx_++]);
     in_left_idx_ = 0;
     if (left_prefetch_idx_ >= left_prefetch_.size()) {
       left_prefetch_.clear();
       left_prefetch_idx_ = 0;
     }
   }
-  if (in_left_idx_ >= in_left_chunk_.Size()) {
+  if (in_left_idx_ >= in_left_tile_.Size()) {
     ASSIGN_OR_RETURN(
         bool, ok,
-        EnsureChunkRow(ctx, left_.source.get(), left_.operators,
-                       &in_left_chunk_, &in_left_idx_, &left_eof_));
+        EnsureTileRow(ctx, left_.source.get(), left_.operators, &in_left_arena_,
+                      &in_left_tile_, &in_left_idx_, &left_eof_));
     if (!ok) {
       has_cur_left_ = false;
       return Status::kSuccess;
@@ -2860,8 +3116,9 @@ Status OocLazyCrossJoinSource::PullNextLeftRow(PipelineContext* ctx) {
   const bool defer =
       cross_ctx_->pair_predicate && (cross_ctx_->kind == JoinKind::kInner ||
                                      cross_ctx_->kind == JoinKind::kSemi);
-  cur_left_row_ = defer ? Row() : in_left_chunk_.RowAt(in_left_idx_);
-  cur_left_pos_ = in_left_chunk_.PositionAt(in_left_idx_++);
+  const auto li = static_cast<uint32_t>(in_left_idx_++);
+  cur_left_row_ = defer ? Row() : in_left_tile_.RowAt(li);
+  cur_left_pos_ = in_left_tile_.PositionAt(li);
   cur_left_matched_ = false;
   cur_left_unknown_ = false;
   cur_left_matches_ = 0;
@@ -2869,42 +3126,54 @@ Status OocLazyCrossJoinSource::PullNextLeftRow(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-void OocLazyCrossJoinSource::EmitUnmatchedLeftRow(DataChunk* out) const {
-  if (!cur_left_matched_) {
-    EmitUnmatchedLeft(cross_ctx_->kind, out, cur_left_row_, cur_left_pos_,
-                      cross_ctx_->right_width, cur_left_pos_,
-                      cur_left_unknown_);
+StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
+                                                TileArena& arena, TileView* out,
+                                                size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
   }
-}
-
-StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
-                                                 DataChunk* out,
-                                                 size_t max_rows) {
+  OutTileBuilder out_b(pending_out_, arena, cross_ctx_->output_schema,
+                       max_rows);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  RETURN_IF_FAIL(out_b.Reserve());
   // A single decoded frame may cover the entire sealed right input. It
   // already occupies the grant-backed read slot. Reuse it within this pull
   // only, without retaining borrowed views or adding a second buffer.
   bool complete_frame = false;
-  auto finish_left = [&](bool emit_unmatched) {
+  auto emit_unmatched_left = [&]() -> Status {
+    if (!cur_left_matched_) {
+      return EmitUnmatchedLeft(cross_ctx_->kind, &out_b, cur_left_row_,
+                               cur_left_pos_, cross_ctx_->right_width,
+                               cur_left_pos_, cur_left_unknown_);
+    }
+    return Status::kSuccess;
+  };
+  auto finish_left = [&](bool emit_unmatched) -> Status {
     if (emit_unmatched) {
-      EmitUnmatchedLeftRow(out);
+      RETURN_IF_FAIL(emit_unmatched_left());
     }
     has_cur_left_ = false;
     right_phase_ = RightScanPhase::kIdle;
+    return Status::kSuccess;
   };
   BatchExpression::RowEvaluator evaluator(cross_ctx_->pair_predicate.get());
-  auto eval_and_emit = [&](const DataChunk& right,
+  auto eval_and_emit = [&](const TileView& right,
                            size_t row) -> StatusOr<bool> {
+    const auto ri = static_cast<uint32_t>(row);
     if (cross_ctx_->ThreeValued()) {
       // An UNKNOWN pair keeps scanning: a later TRUE still decides the row,
       // and a later pair's error still surfaces.
-      const auto rr = right.RowAt(row);
+      const auto rr = right.RowAt(ri);
       ASSIGN_OR_RETURN(
           PairTruth, truth,
           EvalJoinPairTruth(cross_ctx_->residual, cross_ctx_->combined_schema,
                             cur_left_row_, rr));
       if (truth == PairTruth::kUnknown) cur_left_unknown_ = true;
       if (truth != PairTruth::kTrue) return false;
-      return EmitMatchedPair(cross_ctx_->kind, out, cur_left_row_,
+      return EmitMatchedPair(cross_ctx_->kind, &out_b, cur_left_row_,
                              cur_left_pos_, rr, &cur_left_matched_,
                              &cur_left_matches_,
                              "single join matched more than once");
@@ -2912,10 +3181,10 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
     std::optional<bool> match;
     bool replay = false;
     if (cross_ctx_->pair_predicate &&
-        in_left_chunk_.ColumnCount() == cross_ctx_->left_width &&
+        in_left_tile_.ColumnCount() == cross_ctx_->left_width &&
         right.ColumnCount() == cross_ctx_->right_width) {
-      auto verdict =
-          evaluator.Match(in_left_chunk_, in_left_idx_ - 1, right, row);
+      auto verdict = evaluator.Match(
+          in_left_tile_, static_cast<uint32_t>(in_left_idx_ - 1), right, ri);
       if (!verdict.HasValue()) {
         if (!IsJoinPredicateError(verdict.GetStatus()))
           return verdict.GetStatus();
@@ -2925,9 +3194,10 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
       }
       if (match && !*match) return false;
     }
-    if (cur_left_row_.Count() != in_left_chunk_.ColumnCount())
-      cur_left_row_ = in_left_chunk_.RowAt(in_left_idx_ - 1);
-    const auto rr = right.RowAt(row);
+    if (cur_left_row_.Count() != in_left_tile_.ColumnCount())
+      cur_left_row_ =
+          in_left_tile_.RowAt(static_cast<uint32_t>(in_left_idx_ - 1));
+    const auto rr = right.RowAt(ri);
     if (!match) {
       ASSIGN_OR_RETURN(
           bool, ok,
@@ -2937,16 +3207,17 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
                  : cross_ctx_->PairPasses(cur_left_row_, rr, evaluator));
       if (!ok) return false;
     }
-    return EmitMatchedPair(cross_ctx_->kind, out, cur_left_row_, cur_left_pos_,
-                           rr, &cur_left_matched_, &cur_left_matches_,
+    return EmitMatchedPair(cross_ctx_->kind, &out_b, cur_left_row_,
+                           cur_left_pos_, rr, &cur_left_matched_,
+                           &cur_left_matches_,
                            "single join matched more than once");
   };
-  out->Reset(cross_ctx_->output_schema, max_rows);
-  while (out->Size() < max_rows) {
+  while (out_b.Size() < out_b.Cap()) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     if (!has_cur_left_) {
       RETURN_IF_FAIL(PullNextLeftRow(ctx));
       if (!has_cur_left_) {
+        ResetWireTile(ctx, cur_right_arena_, cur_right_tile_, /*release=*/true);
         break;
       }
     }
@@ -2957,57 +3228,58 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
       } else if (!right_cache_->Empty()) {
         ASSIGN_OR_RETURN(
             bool, yield,
-            RewindAppendCacheIfReady(*right_cache_, out, &cur_right_chunk_,
+            RewindAppendCacheIfReady(ctx, *right_cache_, !out_b.Empty(),
+                                     cur_right_arena_, &cur_right_tile_,
                                      &cur_right_idx_, nullptr, &cur_right_gidx_,
                                      &right_cursor_needs_reseek_));
         if (yield) {
-          return true;
+          return out_b.Finish(out);
         }
         right_phase_ = RightScanPhase::kReplayCache;
       } else if (!right_stream_eof_) {
-        cur_right_chunk_.Reset();
+        ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
         cur_right_idx_ = 0;
         right_phase_ = RightScanPhase::kStreamRight;
       } else {
-        EmitUnmatchedLeftRow(out);
+        RETURN_IF_FAIL(emit_unmatched_left());
         has_cur_left_ = false;
         continue;
       }
     }
     if (right_phase_ == RightScanPhase::kReplayCache) {
-      ASSIGN_OR_RETURN(
-          bool, yield,
-          ReseekCacheIfNeeded(*right_cache_, !out->Empty(), cur_right_gidx_,
-                              &cur_right_chunk_, &cur_right_idx_, nullptr,
-                              &right_cursor_needs_reseek_));
+      ASSIGN_OR_RETURN(bool, yield,
+                       ReseekCacheIfNeeded(
+                           *right_cache_, !out_b.Empty(), cur_right_gidx_,
+                           cur_right_arena_, &cur_right_tile_, &cur_right_idx_,
+                           nullptr, &right_cursor_needs_reseek_));
       if (yield) {
-        return true;
+        return out_b.Finish(out);
       }
       bool sc = false;
       bool exhausted = false;
-      const DataChunk* view = &cur_right_chunk_;
+      const TileView* view = &cur_right_tile_;
       size_t evals = 1;
-      while (out->Size() < max_rows) {
+      while (out_b.Size() < out_b.Cap()) {
         RETURN_IF_FAIL(PollCancel(ctx, evals, 1023U));
         if (cur_right_idx_ >= view->Size()) {
           if (complete_frame) {
             exhausted = true;
             break;
           }
-          ASSIGN_OR_RETURN(
-              CacheStep, cs,
-              RefillCacheChunk(*right_cache_, !out->Empty(), &cur_right_chunk_,
-                               &cur_right_idx_, nullptr,
-                               &right_cursor_needs_reseek_, std::nullopt,
-                               nullptr, &view));
+          ASSIGN_OR_RETURN(CacheStep, cs,
+                           RefillCacheTile(ctx, *right_cache_, !out_b.Empty(),
+                                           cur_right_arena_, &cur_right_tile_,
+                                           &cur_right_idx_, nullptr,
+                                           &right_cursor_needs_reseek_,
+                                           std::nullopt, nullptr, &view));
           if (cs == CacheStep::kYield) {
-            return true;
+            return out_b.Finish(out);
           }
           if (cs == CacheStep::kEof) {
             exhausted = true;
             break;
           }
-          complete_frame = view == &cur_right_chunk_ && right_stream_eof_ &&
+          complete_frame = view == &cur_right_tile_ && right_stream_eof_ &&
                            cur_right_gidx_ == 0 &&
                            view->Size() == right_cache_->RowCount();
         }
@@ -3020,14 +3292,14 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
       }
       // Only a cursor crosses a yield. A partial resident batch is sought
       // by logical row on resume, even if the store has spilled meanwhile.
-      if (!sc && !exhausted && view != &cur_right_chunk_) {
+      if (!sc && !exhausted && view != &cur_right_tile_) {
         right_cursor_needs_reseek_ = cur_right_idx_ < view->Size();
         cur_right_idx_ = 0;
       }
       if (sc || (exhausted && right_stream_eof_)) {
-        finish_left(!sc);
+        RETURN_IF_FAIL(finish_left(!sc));
       } else if (exhausted) {
-        cur_right_chunk_.Reset();
+        ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
         cur_right_idx_ = 0;
         right_phase_ = RightScanPhase::kStreamRight;
       }
@@ -3037,46 +3309,49 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
       RETURN_IF_FAIL(EnsureRightOpened(ctx));
       bool done = false;
       size_t evals = 1;
-      while (out->Size() < max_rows) {
+      while (out_b.Size() < out_b.Cap()) {
         RETURN_IF_FAIL(PollCancel(ctx, evals, 1023U));
-        if (cur_right_idx_ >= cur_right_chunk_.Size()) {
-          if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
-            return true;
+        if (cur_right_idx_ >= cur_right_tile_.Size()) {
+          if (!out_b.Empty() && right_cache_->WillSpillOnAppend()) {
+            return out_b.Finish(out);
           }
-          cur_right_chunk_.Reset();
+          ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
           cur_right_idx_ = 0;
           const size_t cap =
               !cross_ctx_->residual
-                  ? std::max<size_t>(1,
-                                     std::min<size_t>(kDefaultVectorSize,
-                                                      max_rows - out->Size()))
+                  ? std::max<size_t>(
+                        1, std::min<size_t>(kDefaultVectorSize,
+                                            out_b.Cap() - out_b.Size()))
                   : kDefaultVectorSize;
           ASSIGN_OR_RETURN(
               bool, got,
-              PullStreamChunk(ctx, right_.source.get(), right_.operators,
-                              &cur_right_chunk_, cap, &right_stream_eof_));
-          if (!got || cur_right_chunk_.Empty()) {
+              PullStreamTile(ctx, right_.source.get(), right_.operators,
+                             cur_right_arena_, &cur_right_tile_, cap,
+                             &right_stream_eof_));
+          if (!got || cur_right_tile_.Empty()) {
             right_stream_eof_ = true;
+            ResetWireTile(ctx, cur_right_arena_, cur_right_tile_,
+                          /*release=*/true);
             done = true;
             break;
           }
-          if (!left_eof_ || in_left_idx_ < in_left_chunk_.Size()) {
-            RETURN_IF_FAIL(right_cache_->AppendChunk(cur_right_chunk_));
+          if (!left_eof_ || in_left_idx_ < in_left_tile_.Size()) {
+            RETURN_IF_FAIL(right_cache_->AppendTile(cur_right_tile_));
           }
         }
         ASSIGN_OR_RETURN(bool, sc,
-                         eval_and_emit(cur_right_chunk_, cur_right_idx_++));
+                         eval_and_emit(cur_right_tile_, cur_right_idx_++));
         if (sc) {
           done = true;
           break;
         }
       }
       if (done) {
-        finish_left(true);
+        RETURN_IF_FAIL(finish_left(true));
       }
     }
   }
-  return !out->Empty();
+  return out_b.Finish(out);
 }
 
 std::string OocLazyCrossJoinSource::Describe() const {
@@ -3103,7 +3378,7 @@ OocRecursiveCteSource::OocRecursiveCteSource(
       output_schema_(std::move(output_schema)) {}
 
 OocRecursiveCteSource::~OocRecursiveCteSource() {
-  pending_chunk_.Reset();
+  pending_tile_.Reset();
   result_store_.reset();
 }
 
@@ -3352,7 +3627,7 @@ StatusOr<std::shared_ptr<const RecursiveTerms>> RecursiveTerms::Bind(
 }
 
 Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
-  pending_chunk_.Reset();
+  pending_tile_.Reset();
   pending_offset_ = 0;
   if (initialized_ && result_store_ != nullptr) {
     return result_store_->ResetCursor();
@@ -3797,38 +4072,51 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   return finish_store();
 }
 
-StatusOr<bool> OocRecursiveCteSource::NextBatch(PipelineContext* ctx,
-                                                DataChunk* out,
-                                                size_t max_rows) {
+StatusOr<bool> OocRecursiveCteSource::NextTile(PipelineContext* ctx,
+                                               TileArena& arena, TileView* out,
+                                               size_t max_rows) {
+  out->Reset();
   if (!result_store_ || max_rows == 0) {
     return false;
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
-  if (pending_offset_ >= pending_chunk_.Size()) {
-    pending_chunk_.Reset();
+  if (pending_offset_ >= pending_tile_.Size()) {
+    pending_tile_.Reset();
     pending_offset_ = 0;
-    ASSIGN_OR_RETURN(bool, got, result_store_->NextChunk(&pending_chunk_));
-    if (!got || pending_chunk_.Empty()) {
+    const TileArena::Watermark mark = arena.Mark();
+    TileView frame;
+    StatusOr<bool> got_or = result_store_->NextTile(arena, &frame);
+    if (!got_or.HasValue()) {
+      frame.Reset();
+      arena.Rewind(mark);
+      return got_or.GetStatus();
+    }
+    if (!got_or.Value() || frame.Empty()) {
+      frame.Reset();
+      arena.Rewind(mark);
       result_store_.reset();
       return false;
     }
+    if (frame.Size() <= max_rows) {
+      *out = std::move(frame);
+      return true;
+    }
+    const Status clone_st = CloneTileToPinned(frame, &pending_tile_);
+    frame.Reset();
+    arena.Rewind(mark);
+    RETURN_IF_FAIL(clone_st);
   }
-  if (pending_offset_ == 0 && pending_chunk_.Size() <= max_rows) {
-    *out = std::move(pending_chunk_);
-    pending_chunk_.Reset();
-    return true;
-  }
-  const size_t take =
-      std::min(pending_chunk_.Size() - pending_offset_, max_rows);
-  out->Reset(output_schema_, take);
-  for (size_t i = 0; i < take; ++i) {
-    out->AppendFrom(pending_chunk_, pending_offset_ + i);
-  }
+  const auto take = static_cast<uint32_t>(
+      std::min<size_t>(pending_tile_.Size() - pending_offset_, max_rows));
+  TileView slice = pending_tile_;
+  RETURN_IF_FAIL(
+      slice.SliceInPlace(static_cast<uint32_t>(pending_offset_), take, arena));
   pending_offset_ += take;
-  if (pending_offset_ >= pending_chunk_.Size()) {
-    pending_chunk_.Reset();
+  if (pending_offset_ >= pending_tile_.Size()) {
+    pending_tile_.Reset();
     pending_offset_ = 0;
   }
+  *out = std::move(slice);
   return true;
 }
 
@@ -3877,8 +4165,9 @@ Status OocApplySource::Open(PipelineContext* ctx) {
   lru_bytes_ = active_inner_res_bytes_ = outer_idx_ = active_inner_chunk_idx_ =
       active_inner_idx_ = 0;
   outer_eof_ = has_outer_row_ = matched_any_ = reading_inner_spill_ = false;
-  outer_chunk_.Reset();
-  active_inner_chunk_.Reset();
+  ResetWireTile(ctx, outer_arena_, outer_tile_, /*release=*/true);
+  ResetWireTile(ctx, active_inner_arena_, active_inner_tile_, /*release=*/true);
+  pending_out_.Release();
   cur_outer_row_ = Row{};
   cur_outer_pos_ = RowPosition{};
   active_inner_rows_.clear();
@@ -3895,18 +4184,21 @@ Status OocApplySource::Open(PipelineContext* ctx) {
         MakeSpillStore(ctx, cache_budget_bytes_, AlwaysSpill());
     RETURN_IF_FAIL(OpenStream(ctx, *inner_plan_stream_));
     bool ieof = false;
+    TileArena pull_arena = MakePipelineWireArena();
+    TileView itile;
     while (!ieof) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
-      DataChunk ichunk;
+      ResetWireTile(ctx, pull_arena, itile);
       ASSIGN_OR_RETURN(bool, got,
-                       PullStreamChunk(ctx, inner_plan_stream_->source.get(),
-                                       inner_plan_stream_->operators, &ichunk,
-                                       kDefaultVectorSize, &ieof));
-      if (!got || ichunk.Empty()) {
+                       PullStreamTile(ctx, inner_plan_stream_->source.get(),
+                                      inner_plan_stream_->operators, pull_arena,
+                                      &itile, kDefaultVectorSize, &ieof));
+      if (!got || itile.Empty()) {
         break;
       }
-      RETURN_IF_FAIL(static_inner_store_->AppendChunk(ichunk));
+      RETURN_IF_FAIL(static_inner_store_->AppendTile(itile));
     }
+    ResetWireTile(ctx, pull_arena, itile, /*release=*/true);
     RETURN_IF_FAIL(static_inner_store_->Seal());
     inner_schema_ = inner_alias_.empty()
                         ? inner_plan_stream_->schema
@@ -3918,9 +4210,17 @@ Status OocApplySource::Open(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
-                                         size_t max_rows) {
-  out->Reset(output_schema_, max_rows);
+StatusOr<bool> OocApplySource::NextTile(PipelineContext* ctx, TileArena& arena,
+                                        TileView* out, size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  OutTileBuilder out_b(pending_out_, arena, output_schema_, max_rows);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  RETURN_IF_FAIL(out_b.Reserve());
   auto spill_active = [&](const std::vector<Row>& rows, bool force) -> Status {
     active_inner_spill_ = MakeSpillStore(ctx, cache_budget_bytes_, force);
     for (const Row& prev : rows) {
@@ -3935,24 +4235,27 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
     reading_inner_spill_ = true;
     return Status::kSuccess;
   };
-  while (out->Size() < max_rows) {
+  while (out_b.Size() < out_b.Cap()) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     if (!has_outer_row_) {
       ASSIGN_OR_RETURN(
           bool, ok,
-          EnsureChunkRow(ctx, outer_.source.get(), outer_.operators,
-                         &outer_chunk_, &outer_idx_, &outer_eof_));
+          EnsureTileRow(ctx, outer_.source.get(), outer_.operators,
+                        &outer_arena_, &outer_tile_, &outer_idx_, &outer_eof_));
       if (!ok) {
+        ResetWireTile(ctx, active_inner_arena_, active_inner_tile_,
+                      /*release=*/true);
         break;
       }
-      cur_outer_row_ = outer_chunk_.RowAt(outer_idx_);
-      cur_outer_pos_ = outer_chunk_.PositionAt(outer_idx_);
+      const auto oi = static_cast<uint32_t>(outer_idx_);
+      cur_outer_row_ = outer_tile_.RowAt(oi);
+      cur_outer_pos_ = outer_tile_.PositionAt(oi);
       matched_any_ = reading_inner_spill_ = false;
       ReleaseCacheBytes(grant_cache_, active_inner_res_bytes_);
       active_inner_rows_.clear();
       active_inner_view_.reset();
       active_inner_spill_.reset();
-      active_inner_chunk_.Reset();
+      ResetWireTile(ctx, active_inner_arena_, active_inner_tile_);
       active_inner_idx_ = active_inner_chunk_idx_ = 0;
       if (inner_query_ != nullptr) {
         bool hit = false;
@@ -4102,21 +4405,26 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                                 ? active_inner_spill_.get()
                                 : static_inner_store_.get();
     size_t iter = 0;
-    while (out->Size() < max_rows) {
+    while (out_b.Size() < out_b.Cap()) {
       RETURN_IF_FAIL(PollCancel(ctx, iter));
       Row ir_copy;
       const Row* ir = nullptr;
       if (reading_inner_spill_) {
-        if (active_inner_chunk_idx_ >= active_inner_chunk_.Size()) {
-          active_inner_chunk_.Reset();
+        if (active_inner_chunk_idx_ >= active_inner_tile_.Size()) {
+          ResetWireTile(ctx, active_inner_arena_, active_inner_tile_);
           active_inner_chunk_idx_ = 0;
-          ASSIGN_OR_RETURN(bool, got, store->NextChunk(&active_inner_chunk_));
+          ASSIGN_OR_RETURN(
+              bool, got,
+              store->NextTile(active_inner_arena_, &active_inner_tile_));
           if (!got) {
+            ResetWireTile(ctx, active_inner_arena_, active_inner_tile_,
+                          /*release=*/true);
             reading_inner_spill_ = false;
             break;
           }
         }
-        ir_copy = active_inner_chunk_.RowAt(active_inner_chunk_idx_++);
+        ir_copy = active_inner_tile_.RowAt(
+            static_cast<uint32_t>(active_inner_chunk_idx_++));
         ir = &ir_copy;
       } else {
         if (active_inner_view_ == nullptr ||
@@ -4131,7 +4439,9 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                          predicate_->TryEvaluate(combined, combined_schema_));
         if (v.IsNull() || !v.Truthy()) {
           if (kind_ == JoinKind::kRightOuter || kind_ == JoinKind::kFullOuter) {
-            out->Append(NullRow(cur_outer_row_.Count()) + *ir, cur_outer_pos_);
+            RETURN_IF_FAIL(out_b.AppendNullPadded(*ir, cur_outer_row_.Count(),
+                                                  /*null_on_left=*/true,
+                                                  cur_outer_pos_));
           }
           continue;
         }
@@ -4139,32 +4449,40 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
       matched_any_ = true;
       if (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti) {
         if (kind_ == JoinKind::kSemi) {
-          out->Append(cur_outer_row_, cur_outer_pos_);
+          RETURN_IF_FAIL(out_b.Append(cur_outer_row_, cur_outer_pos_));
         }
         has_outer_row_ = false;
         break;
       }
-      out->Append(std::move(combined), cur_outer_pos_);
+      RETURN_IF_FAIL(out_b.Append(combined, cur_outer_pos_));
     }
     if (has_outer_row_ && !reading_inner_spill_ &&
         (active_inner_view_ == nullptr ||
          active_inner_idx_ >= active_inner_view_->size())) {
-      has_outer_row_ = false;
-      if (!matched_any_) {
+      const bool emit_unmatched =
+          !matched_any_ &&
+          (kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kFullOuter ||
+           kind_ == JoinKind::kAnti);
+      if (!emit_unmatched) {
+        has_outer_row_ = false;
+      } else if (out_b.Size() < out_b.Cap()) {
+        has_outer_row_ = false;
         if (kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kFullOuter) {
           size_t ic = inner_schema_.ColumnCount();
           if (ic == 0 &&
               output_schema_.ColumnCount() > cur_outer_row_.Count()) {
             ic = output_schema_.ColumnCount() - cur_outer_row_.Count();
           }
-          out->Append(cur_outer_row_ + NullRow(ic), cur_outer_pos_);
-        } else if (kind_ == JoinKind::kAnti) {
-          out->Append(cur_outer_row_, cur_outer_pos_);
+          RETURN_IF_FAIL(out_b.AppendNullPadded(cur_outer_row_, ic,
+                                                /*null_on_left=*/false,
+                                                cur_outer_pos_));
+        } else {
+          RETURN_IF_FAIL(out_b.Append(cur_outer_row_, cur_outer_pos_));
         }
       }
     }
   }
-  return !out->Empty();
+  return out_b.Finish(out);
 }
 
 void OocApplySource::DumpExplain(std::ostream& out, int indent) const {
@@ -4181,7 +4499,7 @@ void OocSharedCteState::ReleasePayload() noexcept {
   }
   published.store(false, std::memory_order_release);
   DropSpillSegments(spill_store, &spill_segments);
-  std::vector<DataChunk>().swap(chunks);
+  std::vector<TileView>().swap(tiles);
   charges.clear();
   guard.reset();
 }
@@ -4235,13 +4553,13 @@ Status OocSharedCteSink::SpillWorker(PipelineContext* ctx, WorkerBuf* w) {
     RETURN_IF_FAIL(w->active_writer->EnsureOpen());
   }
   std::string codec_buf;
-  for (DataChunk& ch : w->chunks) {
+  for (TileView& tile : w->tiles) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
-    if (!ch.Empty()) {
-      RETURN_IF_FAIL(WriteDataChunk(w->active_writer.get(), ch, &codec_buf));
+    if (!tile.Empty()) {
+      RETURN_IF_FAIL(WriteTile(w->active_writer.get(), tile, &codec_buf));
     }
   }
-  w->chunks.clear();
+  w->tiles.clear();
   if (w->grant_cache.has_value()) {
     w->grant_cache->ReleaseAll();
   }
@@ -4249,8 +4567,8 @@ Status OocSharedCteSink::SpillWorker(PipelineContext* ctx, WorkerBuf* w) {
   return Status::kSuccess;
 }
 
-Status OocSharedCteSink::Consume(PipelineContext* ctx, size_t worker_id,
-                                 const DataChunk& input) {
+Status OocSharedCteSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                                     const TileView& input) {
   if (input.Empty()) {
     return Status::kSuccess;
   }
@@ -4261,26 +4579,27 @@ Status OocSharedCteSink::Consume(PipelineContext* ctx, size_t worker_id,
   w.rows += input.Size();
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (!w.spilled && !AlwaysSpill()) {
-    // Keep the same column vectors that downstream scans consume. A selection
-    // may repeat rows, so charge the actual retained batch before publishing.
-    DataChunk copy;
-    copy.AppendChunk(input);
-    // Resolve lazy vectors before concurrent readers can request slices.
-    for (size_t i = 0; i < copy.ColumnCount(); ++i) {
-      const auto& col = copy.ColumnAt(i);
-      if (col.IsConstant()) col.MaterializeConstant();
-      if (col.HasDictCodes()) (void)col.StringSlices();
-    }
-    const size_t bytes =
-        EstimateChunkMemoryBytes(copy) + copy.ColumnCount() * sizeof(ZoneMap);
-    if (w.grant_cache->Reserve(bytes)) {
-      w.chunks.push_back(std::move(copy));
-      return Status::kSuccess;
+    // Compact any selection and flatten encodings into an immutable,
+    // BufferPin-owned tile so concurrent readers can slice with zero copy.
+    // Billing stays solely on `w.grant_cache` (no double-charging).
+    TileView copy;
+    size_t alloc_bytes = 0;
+    const Status clone_st =
+        CloneTileToPinned(input, &copy, nullptr,
+                          TileArenaBilling::kExternallyAccounted, &alloc_bytes);
+    if (clone_st.ok()) {
+      const size_t bytes = std::max(EstimateTileMemoryBytes(copy), alloc_bytes);
+      if (w.grant_cache->Reserve(bytes)) {
+        w.tiles.push_back(std::move(copy));
+        return Status::kSuccess;
+      }
+    } else if (clone_st.GetCode() != StatusCode::kMemoryLimitExceeded) {
+      return clone_st;
     }
   }
   if (!w.spilled) RETURN_IF_FAIL(SpillWorker(ctx, &w));
   std::string codec_buf;
-  RETURN_IF_FAIL(WriteDataChunk(w.active_writer.get(), input, &codec_buf));
+  RETURN_IF_FAIL(WriteTile(w.active_writer.get(), input, &codec_buf));
   return Status::kSuccess;
 }
 
@@ -4316,7 +4635,7 @@ Status OocSharedCteSink::Combine(PipelineContext* ctx) {
     auto* owner = state_->owner ? state_->owner : ctx;
     state_->spill_store = &owner->spill_store;
     for (WorkerBuf& w : workers_) {
-      if (!w.spilled && !w.chunks.empty()) {
+      if (!w.spilled && !w.tiles.empty()) {
         RETURN_IF_FAIL(SpillWorker(ctx, &w));
       }
       if (w.active_writer != nullptr) {
@@ -4338,12 +4657,12 @@ Status OocSharedCteSink::Combine(PipelineContext* ctx) {
   state_->guard = std::move(guard_);
   state_->charges.reserve(workers_.size());
   size_t count = 0;
-  for (const auto& w : workers_) count += w.chunks.size();
-  state_->chunks.reserve(count);
+  for (const auto& w : workers_) count += w.tiles.size();
+  state_->tiles.reserve(count);
   for (auto& w : workers_) {
     w.grant_cache->FlushUnusedCache();
     state_->charges.push_back(std::move(*w.grant_cache));
-    for (auto& chunk : w.chunks) state_->chunks.push_back(std::move(chunk));
+    for (auto& tile : w.tiles) state_->tiles.push_back(std::move(tile));
   }
   workers_.clear();
   guard_.reset();
@@ -4386,14 +4705,14 @@ Status OocSharedCteSource::Open(PipelineContext* /*ctx*/) {
   chunk_cursors_.clear();
   serial_ = ChunkWorkerCursor{};
   if (state_)
-    serial_.chunk_end = state_->chunks.empty() ? state_->spill_segments.size()
-                                               : state_->chunks.size();
+    serial_.chunk_end = state_->tiles.empty() ? state_->spill_segments.size()
+                                              : state_->tiles.size();
   return Status::kSuccess;
 }
 
 bool OocSharedCteSource::SupportsParallelPull() const noexcept {
   return state_ &&
-         (!state_->chunks.empty() || state_->spill_segments.size() > 1);
+         (!state_->tiles.empty() || state_->spill_segments.size() > 1);
 }
 
 Status OocSharedCteSource::OpenParallel(PipelineContext* ctx,
@@ -4417,26 +4736,27 @@ std::optional<size_t> OocSharedCteSource::MaxParallelWorkers(
   if (state_ == nullptr) {
     return size_t{1};
   }
-  if (!state_->chunks.empty()) {
-    return std::max<size_t>(1, state_->chunks.size());
+  if (!state_->tiles.empty()) {
+    return std::max<size_t>(1, state_->tiles.size());
   }
   return std::max<size_t>(1, state_->spill_segments.size());
 }
 
-StatusOr<bool> OocSharedCteSource::NextBatch(PipelineContext* ctx,
-                                             DataChunk* out, size_t max_rows) {
-  return Read(ctx, serial_, out, max_rows);
+StatusOr<bool> OocSharedCteSource::NextTile(PipelineContext* ctx,
+                                            TileArena& arena, TileView* out,
+                                            size_t max_rows) {
+  return Read(ctx, serial_, arena, out, max_rows);
 }
 
 StatusOr<bool> OocSharedCteSource::Read(PipelineContext* ctx,
-                                        ChunkWorkerCursor& wc, DataChunk* out,
-                                        size_t max_rows) const {
+                                        ChunkWorkerCursor& wc, TileArena& arena,
+                                        TileView* out, size_t max_rows) const {
   out->Reset();
   if (max_rows == 0 || state_ == nullptr) {
     return false;
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
-  if (!state_->chunks.empty()) return ReadResident(wc, out, max_rows);
+  if (!state_->tiles.empty()) return ReadResident(wc, arena, out, max_rows);
   std::string codec_buf;
   while (wc.row_in_chunk == wc.leftover.Size()) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -4447,59 +4767,93 @@ StatusOr<bool> OocSharedCteSource::Read(PipelineContext* ctx,
           state_->spill_store, state_->spill_segments[wc.chunk_idx++]);
       RETURN_IF_FAIL(wc.reader->Open());
     }
-    wc.leftover = DataChunk{};
+    wc.leftover.Reset();
     wc.charge.ReleaseAll();
     wc.row_in_chunk = 0;
-    ASSIGN_OR_RETURN(bool, got,
-                     ReadDataChunk(wc.reader.get(), &wc.leftover, &codec_buf));
-    if (!got) {
+    const TileArena::Watermark mark = arena.Mark();
+    TileView frame;
+    StatusOr<bool> got_or =
+        ReadTile(wc.reader.get(), arena, &frame, &codec_buf);
+    if (!got_or.HasValue()) {
+      frame.Reset();
+      arena.Rewind(mark);
+      return got_or.GetStatus();
+    }
+    if (!got_or.Value()) {
+      frame.Reset();
+      arena.Rewind(mark);
       wc.reader.reset();
       continue;
     }
-    if (!wc.leftover.Empty() && wc.leftover.Size() <= max_rows) {
-      std::swap(*out, wc.leftover);
+    if (frame.Empty()) {
+      frame.Reset();
+      arena.Rewind(mark);
+      continue;
+    }
+    if (frame.Size() <= max_rows) {
+      *out = std::move(frame);
       return true;
     }
-    if (!wc.leftover.Empty() &&
-        !wc.charge.TryAddWithReclaim(EstimateChunkMemoryBytes(wc.leftover))) {
-      wc.leftover = DataChunk{};
+    TileView pinned_leftover;
+    size_t alloc_bytes = 0;
+    const Status clone_st =
+        CloneTileToPinned(frame, &pinned_leftover, nullptr,
+                          TileArenaBilling::kExternallyAccounted, &alloc_bytes);
+    frame.Reset();
+    arena.Rewind(mark);
+    if (!clone_st.ok()) {
+      return clone_st;
+    }
+    const size_t leftover_bytes =
+        std::max(EstimateTileMemoryBytes(pinned_leftover), alloc_bytes);
+    if (!wc.charge.TryAddWithReclaim(leftover_bytes)) {
       return Status::kMemoryLimitExceeded;
     }
+    wc.leftover = std::move(pinned_leftover);
   }
-  const size_t n = std::min(max_rows, wc.leftover.Size() - wc.row_in_chunk);
-  out->AppendSlice(wc.leftover, wc.row_in_chunk, n);
+  const auto n = static_cast<uint32_t>(
+      std::min<size_t>(max_rows, wc.leftover.Size() - wc.row_in_chunk));
+  TileView slice = wc.leftover;
+  RETURN_IF_FAIL(
+      slice.SliceInPlace(static_cast<uint32_t>(wc.row_in_chunk), n, arena));
   wc.row_in_chunk += n;
   if (wc.row_in_chunk == wc.leftover.Size()) {
-    wc.leftover = DataChunk{};
+    wc.leftover.Reset();
     wc.row_in_chunk = 0;
     wc.charge.ReleaseAll();
   }
+  *out = std::move(slice);
   return true;
 }
 
-StatusOr<bool> OocSharedCteSource::NextBatchParallel(PipelineContext* ctx,
-                                                     size_t worker_id,
-                                                     DataChunk* out,
-                                                     size_t max_rows) {
+StatusOr<bool> OocSharedCteSource::NextTileParallel(PipelineContext* ctx,
+                                                    size_t worker_id,
+                                                    TileArena& arena,
+                                                    TileView* out,
+                                                    size_t max_rows) {
   if (worker_id >= chunk_cursors_.size()) {
     return InvalidArg("OocSharedCteSource worker_id out of range");
   }
-  return Read(ctx, chunk_cursors_[worker_id], out, max_rows);
+  return Read(ctx, chunk_cursors_[worker_id], arena, out, max_rows);
 }
 
-bool OocSharedCteSource::ReadResident(ChunkWorkerCursor& wc, DataChunk* out,
-                                      size_t max_rows) const {
-  while (wc.chunk_idx < wc.chunk_end && wc.chunk_idx < state_->chunks.size()) {
-    const DataChunk& cur = state_->chunks[wc.chunk_idx];
+StatusOr<bool> OocSharedCteSource::ReadResident(ChunkWorkerCursor& wc,
+                                                TileArena& arena, TileView* out,
+                                                size_t max_rows) const {
+  while (wc.chunk_idx < wc.chunk_end && wc.chunk_idx < state_->tiles.size()) {
+    const TileView& cur = state_->tiles[wc.chunk_idx];
     if (wc.row_in_chunk < cur.Size()) {
-      const size_t end =
-          wc.row_in_chunk + std::min(cur.Size() - wc.row_in_chunk, max_rows);
-      out->AppendSlice(cur, wc.row_in_chunk, end - wc.row_in_chunk);
-      wc.row_in_chunk = end;
+      const auto take = static_cast<uint32_t>(
+          std::min<size_t>(cur.Size() - wc.row_in_chunk, max_rows));
+      TileView slice = cur;
+      RETURN_IF_FAIL(slice.SliceInPlace(static_cast<uint32_t>(wc.row_in_chunk),
+                                        take, arena));
+      wc.row_in_chunk += take;
       if (wc.row_in_chunk >= cur.Size()) {
         ++wc.chunk_idx;
         wc.row_in_chunk = 0;
       }
+      *out = std::move(slice);
       return true;
     }
     ++wc.chunk_idx;

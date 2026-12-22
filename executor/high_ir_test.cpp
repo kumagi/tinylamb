@@ -7729,9 +7729,18 @@ TEST(HighProgramTest, PublishedCteRechecksOnlyAutomaticDop) {
   auto state = std::make_shared<OocSharedCteState>(
       Schema("t", {Column("k", ValueType::kInt64)}));
   constexpr size_t rows = 8192;
-  for (size_t i = 0; i < rows; ++i) {
-    if (i % kDefaultVectorSize == 0) state->chunks.emplace_back();
-    state->chunks.back().Append(Row({Value(static_cast<int64_t>(i))}));
+  for (size_t base = 0; base < rows; base += kDefaultVectorSize) {
+    DataChunk batch;
+    const size_t end = std::min(rows, base + kDefaultVectorSize);
+    for (size_t i = base; i < end; ++i) {
+      batch.Append(Row({Value(static_cast<int64_t>(i))}));
+    }
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(batch, arena, &tile));
+    ASSIGN_OR_ASSERT_FAIL(BufferPin, pin, arena.FreezeToPin());
+    if (pin) tile.AddPin(std::move(pin));
+    state->tiles.push_back(std::move(tile));
   }
   state->total_rows = rows;
   OocSharedCteSource reader(state);
@@ -7781,7 +7790,14 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
       Schema("t", {Column("k", ValueType::kInt64)}));
   DataChunk batch;
   batch.Append(Row({Value(42)}));
-  state->chunks.push_back(std::move(batch));
+  {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(batch, arena, &tile));
+    ASSIGN_OR_ASSERT_FAIL(BufferPin, pin, arena.FreezeToPin());
+    if (pin) tile.AddPin(std::move(pin));
+    state->tiles.push_back(std::move(tile));
+  }
   state->total_rows = 1;
   LambOp leaf;
   leaf.op = HighOp::kPublishedInput;
