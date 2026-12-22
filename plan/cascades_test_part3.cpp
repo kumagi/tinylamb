@@ -3989,4 +3989,67 @@ TEST(CascadesTest, PushProjectionThroughJoinDeduplicatesDerivedGroups) {
   EXPECT_EQ(out.PatternMatchTruncations(), 0U);
 }
 
+TEST(CascadesTest, TopNClearsLimitHintForUnorderedExpressionKeyAndCandidate) {
+  LogicalExpression expr_topn{
+      .operation = LogicalOperator::kTopN,
+      .children = {0},
+      .target_list = {NamedExpression(
+          "", BinaryExpressionExp(ColumnValueExp(ColumnName("t", "x")),
+                                  BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(int64_t{1}))))},
+      .sort_ascending = {true},
+      .limit_count = 10,
+      .limit_offset = 0};
+  LogicalExpression col_topn{.operation = LogicalOperator::kTopN,
+                             .children = {0},
+                             .target_list = {NamedExpression(
+                                 "", ColumnValueExp(ColumnName("t", "x")))},
+                             .sort_ascending = {true},
+                             .limit_count = 10,
+                             .limit_offset = 0};
+
+  const auto expr_props =
+      SearchEngine::RequiredChildProperties(expr_topn, PhysicalProperties{});
+  const auto col_props =
+      SearchEngine::RequiredChildProperties(col_topn, PhysicalProperties{});
+
+  ASSERT_EQ(expr_props.size(), 1U);
+  EXPECT_TRUE(expr_props[0].ordering.empty());
+  EXPECT_EQ(expr_props[0].limit_hint, std::numeric_limits<size_t>::max());
+  ASSERT_EQ(col_props.size(), 1U);
+  EXPECT_EQ(col_props[0].ordering.size(), 1U);
+  EXPECT_EQ(col_props[0].limit_hint, 10U);
+
+  Memo memo;
+  const GroupId scan = memo.Build({"t"});
+  const GroupId topn = memo.EnsureDerivedGroup({"t"}, "topn");
+  col_topn.children = {scan};
+  ASSERT_TRUE(memo.AddExpression(topn, col_topn));
+  const Plan leaf = std::make_shared<ValuesPlan>(
+      Schema("t", {Column("x", ValueType::kInt64)}), std::vector<Row>{});
+  bool saw_unordered_unlimited = false;
+  bool saw_unordered_limited = false;
+  RuleSet empty_rules;
+  SearchEngine search(std::move(memo), empty_rules);
+  (void)search.Optimize(
+      topn, PhysicalProperties{},
+      [&](GroupId, const Memo&, const LogicalExpression& e,
+          const std::vector<BestPlan>&, const PhysicalProperties& req,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        if (e.operation == LogicalOperator::kScan && req.ordering.empty()) {
+          if (req.limit_hint == std::numeric_limits<size_t>::max()) {
+            saw_unordered_unlimited = true;
+          } else {
+            saw_unordered_limited = true;
+          }
+        }
+        return {PlanAlternative{
+            .plan = leaf, .local_cost = 10.0, .estimated_rows = 1000.0}};
+      },
+      RuleContext{});
+
+  EXPECT_TRUE(saw_unordered_unlimited);
+  EXPECT_FALSE(saw_unordered_limited);
+}
+
 }  // namespace tinylamb::cascades

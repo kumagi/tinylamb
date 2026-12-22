@@ -4617,10 +4617,14 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   }
   Plan lp = left.plan, rp = right.plan;
   double cost = left.estimated_rows + right.estimated_rows;
+  const double before_l = cost;
   const bool lo = EnsureOrderedInput(&lp, left.estimated_rows,
                                      {ColumnValueExp(lc)}, nullptr, ctx, &cost);
+  const double l_sort_cost = cost - before_l;
+  const double before_r = cost;
   const bool ro = EnsureOrderedInput(&rp, right.estimated_rows,
                                      {ColumnValueExp(rc)}, nullptr, ctx, &cost);
+  const double r_sort_cost = cost - before_r;
   const size_t out = ctx.cardinality_override.has_value()
                          ? RowEstimate(*ctx.cardinality_override)
                          : (ctx.group_rows.has_value()
@@ -4629,9 +4633,14 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
                                                      *cond, nullptr, &ctx, memo)
                                       .out_rows);
   cost = (cost + ToD(out)) * ((lo && ro) ? 0.8 : 1.0);
-  return One(make_shared<BandJoinPlan>(std::move(lp), Cols{lc}, std::move(rp),
-                                       Cols{rc}, kind, cmp, *cond, out),
-             cost, ToD(out));
+  Alt alt =
+      MkAlt(make_shared<BandJoinPlan>(std::move(lp), Cols{lc}, std::move(rp),
+                                      Cols{rc}, kind, cmp, *cond, out),
+            cost, ToD(out));
+  alt.startup_cost = (lo ? left.startup_cost : (left.cost + l_sort_cost)) +
+                     (ro ? right.startup_cost : (right.cost + r_sort_cost));
+  alt.has_startup_cost = true;
+  return {std::move(alt)};
 }
 
 Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
@@ -4679,10 +4688,14 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   const double r_wscale =
       RowWidthScale(ctx, right.plan->GetSchema(), kSortEstimatedRowBytes);
   double cost = (l_cost_rows * l_wscale) + (r_cost_rows * r_wscale);
+  const double before_l = cost;
   const bool lo = EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls,
                                      ctx, &cost, kUnknownSortRowsFloor);
+  const double l_sort_cost = cost - before_l;
+  const double before_r = cost;
   const bool ro = EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls,
                                      ctx, &cost, kUnknownSortRowsFloor);
+  const double r_sort_cost = cost - before_r;
   if (lo && ro &&
       std::max(left.estimated_rows, right.estimated_rows) >= 1024.0) {
     cost *= 0.8;
@@ -4708,7 +4721,13 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
     cost += (out - (l_cost_rows + r_cost_rows)) *
             cost_model::kDefaultWeights.seq_row_scan;
   }
-  return One(std::move(m), cost, out);
+  Alt alt = MkAlt(std::move(m), cost, out);
+  // Any inline Sort inserted by EnsureOrderedInput blocks until its entire
+  // input is consumed and sorted before the first merged row can be emitted.
+  alt.startup_cost = (lo ? left.startup_cost : (left.cost + l_sort_cost)) +
+                     (ro ? right.startup_cost : (right.cost + r_sort_cost));
+  alt.has_startup_cost = true;
+  return {std::move(alt)};
 }
 
 Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,

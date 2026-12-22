@@ -520,6 +520,8 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
     // keys so IncrementalSort can reuse a single-direction index scan).
     PP unord = base[0];
     ClearOrdering(unord);
+    // An unordered child of a keyed TopN must be consumed in full.
+    unord.limit_hint = kMaxSize;
     add_cand({std::move(unord)});
     const size_t max_pfx =
         group_max_order_prefix(e.children[0], base[0].ordering);
@@ -3731,12 +3733,18 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
         ClearOrdering(c);
       }
     }
-    c.limit_hint =
-        !e.limit_count.has_value()
-            ? kMaxSize
-            : (*e.limit_count == 0 ? size_t{0}
-                                   : CappedLimit(e.limit_offset, *e.limit_count,
-                                                 req.limit_hint));
+    if (!e.limit_count.has_value()) {
+      c.limit_hint = kMaxSize;
+    } else if (*e.limit_count == 0) {
+      c.limit_hint = 0;
+    } else if (c.ordering.empty() && !e.target_list.empty()) {
+      // Non-column ORDER BY keys cannot be satisfied by child ordering, so
+      // TopN must read the entire child before selecting the top-K rows.
+      c.limit_hint = kMaxSize;
+    } else {
+      c.limit_hint =
+          CappedLimit(e.limit_offset, *e.limit_count, req.limit_hint);
+    }
     return {std::move(c)};
   }
   return {};

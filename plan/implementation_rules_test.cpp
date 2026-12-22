@@ -1659,5 +1659,70 @@ TEST_F(ImplementationRulesTest,
   }
 }
 
+TEST_F(ImplementationRulesTest,
+       MergeAndBandJoinStartupCostIncludesInlineSorts) {
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc("r", {Column("k", ValueType::kInt64)});
+  const Plan l_raw = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan r_raw = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Expression lk = ColumnValueExp(ColumnName("l", "k"));
+  const Expression rk = ColumnValueExp(ColumnName("r", "k"));
+  const Plan l_ord = std::make_shared<SortPlan>(
+      l_raw, std::vector<SortKey>{{lk, true, std::nullopt, Collation::kNone}});
+  const Plan r_ord = std::make_shared<SortPlan>(
+      r_raw, std::vector<SortKey>{{rk, true, std::nullopt, Collation::kNone}});
+  const BestPlan l_unord_bp{.plan = l_raw,
+                            .cost = 2000.0,
+                            .estimated_rows = 2000.0,
+                            .startup_cost = 16.0};
+  const BestPlan r_unord_bp{.plan = r_raw,
+                            .cost = 500.0,
+                            .estimated_rows = 500.0,
+                            .startup_cost = 16.0};
+  const BestPlan l_ord_bp{.plan = l_ord,
+                          .cost = 2000.0,
+                          .estimated_rows = 2000.0,
+                          .startup_cost = 16.0};
+  const BestPlan r_ord_bp{.plan = r_ord,
+                          .cost = 500.0,
+                          .estimated_rows = 500.0,
+                          .startup_cost = 16.0};
+  RuleContext rctx;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  Memo m;
+  const GroupId g = m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const LogicalExpression eq_le{
+      .operation = LogicalOperator::kJoin,
+      .children = {gl, gr},
+      .predicate = BinaryExpressionExp(lk, BinaryOperation::kEquals, rk)};
+  const LogicalExpression lt_le{
+      .operation = LogicalOperator::kJoin,
+      .children = {gl, gr},
+      .predicate = BinaryExpressionExp(lk, BinaryOperation::kLessThan, rk)};
+
+  const auto mj_unord = FindRule("merge_join")
+                            .Apply(m, g, eq_le, {l_unord_bp, r_unord_bp},
+                                   PhysicalProperties{}, rctx);
+  const auto mj_ord =
+      FindRule("merge_join")
+          .Apply(m, g, eq_le, {l_ord_bp, r_ord_bp}, PhysicalProperties{}, rctx);
+  const auto bj_unord = FindRule("band_join")
+                            .Apply(m, g, lt_le, {l_unord_bp, r_unord_bp},
+                                   PhysicalProperties{}, rctx);
+
+  ASSERT_EQ(mj_unord.size(), 1U);
+  EXPECT_TRUE(mj_unord[0].has_startup_cost);
+  EXPECT_GT(mj_unord[0].startup_cost, l_unord_bp.cost + r_unord_bp.cost);
+  ASSERT_EQ(mj_ord.size(), 1U);
+  EXPECT_TRUE(mj_ord[0].has_startup_cost);
+  EXPECT_DOUBLE_EQ(mj_ord[0].startup_cost,
+                   l_ord_bp.startup_cost + r_ord_bp.startup_cost);
+  ASSERT_EQ(bj_unord.size(), 1U);
+  EXPECT_TRUE(bj_unord[0].has_startup_cost);
+  EXPECT_GT(bj_unord[0].startup_cost, l_unord_bp.cost + r_unord_bp.cost);
+}
+
 }  // namespace
 }  // namespace tinylamb
