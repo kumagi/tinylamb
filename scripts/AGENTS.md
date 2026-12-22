@@ -51,7 +51,11 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   (`due_phase` in `0..4`, target 0 at G4); supports `--strict-stale`,
   `--phase N`, `--baseline JSON`, `--print-allowlist`, `--json`, and
   `--forbid-pipeline-datachunk` (auto-enabled at `--phase >= 1`, restricting
-  `DataChunk` in `executor/detail/pipeline/` to the 2 boundary adapters).
+  `DataChunk` in `executor/detail/pipeline/` to the 2 boundary adapters), plus
+  `DEFAULT_BASELINE_EXEMPTIONS` for explicit, audited `unmasked_preexisting` /
+  `new_header` keys against `--baseline` (dangling/baseline-present keys fail
+  closed, and total allowlist size must stay strictly below baseline when any
+  exemption is exercised).
 - `check_jit_ir_gate.py` — LLVM IR (`.pre.ll`/`.ll`), native object (`.o` via
   `llvm-objdump-23`, optional `--mca` via `llvm-mca-23`), `jit_stats*.json[l]`
   (`compiled`/`executed` + 6-stage `compile_us`), and `MemoryEffects::unknown`
