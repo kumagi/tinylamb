@@ -6816,7 +6816,7 @@ Status OocGroupAggSink::FlushCompactInto(RecursivePartitioner* target) {
 
 Status OocGroupAggSink::FlushPartialTableInto(RecursivePartitioner* target) {
   if (compact_active_ && compact_ != nullptr) {
-    return FlushCompactInto(target);
+    RETURN_IF_FAIL(FlushCompactInto(target));
   }
   if (agg_table_ == nullptr || agg_table_->empty()) {
     flushed_groups_ = 0;
@@ -8409,8 +8409,34 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       return Status::kSuccess;
     }
   }
-  if (compact_active_ && (!surrogate_join_ctx_ || !surrogate_probe_src_ ||
-                          (surrogate_checked_ && !surrogate_active_))) {
+  if (all_combinable_ && !surrogate_checked_ &&
+      surrogate_join_ctx_ != nullptr && surrogate_probe_src_ != nullptr) {
+    surrogate_checked_ = true;
+    const auto& sdim = surrogate_join_ctx_->surrogate_dim;
+    const bool safe_side_channel =
+        surrogate_probe_src_->HasParallelWorkers() || worker_count_ == 1;
+    if (!partition_.Partitioned() && !always_spill && agg_table_->empty() &&
+        (!compact_ || compact_->Empty()) && safe_side_channel &&
+        !surrogate_join_ctx_->spilled && sdim != nullptr &&
+        sdim->DomainSize() > 0 &&
+        (sdim->dict.empty() || sdim->dict[0].Count() == group_keys_.size())) {
+      const size_t dom = sdim->DomainSize();
+      const size_t slot_bytes = dom * sizeof(uint32_t);
+      if (!WillAddExceed(mem_bytes_, slot_bytes, budget_bytes_) &&
+          (!grant_cache_.has_value() || grant_cache_->Reserve(slot_bytes))) {
+        surrogate_slot_to_gid_.assign(dom,
+                                      std::numeric_limits<uint32_t>::max());
+        surrogate_slot_bytes_ = slot_bytes;
+        ChargeMemBytes(slot_bytes);
+        surrogate_dim_holder_ = sdim;
+        surrogate_active_ = true;
+        compact_active_ = false;
+        compact_.reset();
+        int64_key_index_active_ = false;
+      }
+    }
+  }
+  if (compact_active_ && !surrogate_active_) {
     bool handled = false;
     RETURN_IF_FAIL(TryConsumeCompactChunk(ctx, input, active_rows,
                                           use_selection, always_spill, &handled,
@@ -8569,31 +8595,6 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       return FlushPartialTableToPartitioner();
     };
 
-    if (!surrogate_checked_ && surrogate_join_ctx_ != nullptr &&
-        surrogate_probe_src_ != nullptr && !partition_.Partitioned() &&
-        !always_spill && agg_table_->empty()) {
-      surrogate_checked_ = true;
-      const auto& sdim = surrogate_join_ctx_->surrogate_dim;
-      const bool safe_side_channel =
-          surrogate_probe_src_->HasParallelWorkers() || worker_count_ == 1;
-      if (safe_side_channel && !surrogate_join_ctx_->spilled &&
-          sdim != nullptr && sdim->DomainSize() > 0 &&
-          (sdim->dict.empty() || sdim->dict[0].Count() == group_keys_.size())) {
-        const size_t dom = sdim->DomainSize();
-        const size_t slot_bytes = dom * sizeof(uint32_t);
-        if (!WillAddExceed(mem_bytes_, slot_bytes, budget_bytes_) &&
-            (!grant_cache_.has_value() || grant_cache_->Reserve(slot_bytes))) {
-          surrogate_slot_to_gid_.assign(dom,
-                                        std::numeric_limits<uint32_t>::max());
-          surrogate_slot_bytes_ = slot_bytes;
-          ChargeMemBytes(slot_bytes);
-          surrogate_dim_holder_ = sdim;
-          surrogate_active_ = true;
-          compact_active_ = false;
-          int64_key_index_active_ = false;
-        }
-      }
-    }
     size_t surrogate_fallback_idx = 0;
     if (surrogate_active_) {
       const auto* sdim =
