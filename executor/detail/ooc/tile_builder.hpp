@@ -333,6 +333,60 @@ class TileBuilder {
     const Schema& output_schema, std::span<const Row> slice, TileArena& arena,
     TileView* out, std::span<const RowPosition> positions = {});
 
+// Reusable row staging buffer for row-to-tile `PipelineSource`s.
+//
+// Sources pull `Row`s (and optional `RowPosition`s) into this buffer before
+// invoking `Flush()`. If `TileBuilder::AppendRow` or `Finish` fails (e.g.,
+// `kMemoryLimitExceeded` followed by a `kFailedPull` retry), `Flush()` rewinds
+// `arena` and leaves staged rows intact so the retry drains them without
+// re-reading or dropping rows from a non-rewindable upstream cursor. Callers
+// should advance output counters only by the row count returned by `Flush()`.
+class StagedRowTileBuffer {
+ public:
+  StagedRowTileBuffer() = default;
+  StagedRowTileBuffer(const StagedRowTileBuffer&) = delete;
+  StagedRowTileBuffer& operator=(const StagedRowTileBuffer&) = delete;
+  StagedRowTileBuffer(StagedRowTileBuffer&&) noexcept = default;
+  StagedRowTileBuffer& operator=(StagedRowTileBuffer&&) noexcept = default;
+  ~StagedRowTileBuffer() = default;
+
+  [[nodiscard]] bool Empty() const noexcept { return cursor_ >= rows_.size(); }
+  [[nodiscard]] size_t Size() const noexcept { return rows_.size() - cursor_; }
+
+  // Pre-reserves space for at least `cap` staged rows before pulling from a
+  // non-rewindable cursor so subsequent `Push*` calls stay allocation-free.
+  [[nodiscard]] Status Reserve(size_t cap, bool keep_positions = false);
+  [[nodiscard]] Status Push(Row row, RowPosition pos = {});
+  [[nodiscard]] Status PushCombined(const Row& left, const Row& right,
+                                    RowPosition pos = {});
+  [[nodiscard]] Status PushNullPadded(const Row& present, size_t null_width,
+                                      bool null_on_left, RowPosition pos = {});
+
+  // Packs up to `min(Size(), max_rows, TileBuilder::kMaxRows)` staged rows
+  // into `*out` using `arena`. Uses `TileBuilder::Reset(arena, *schema, ...)`
+  // when `schema != nullptr` matches the first row's width, else
+  // `ResetUntyped`. Returns the number of committed rows (0 if empty or
+  // `max_rows == 0`). On error, leaves staged rows and cursor untouched. When
+  // drained under spill pressure (`grant->SpillRequested()`), releases vector
+  // capacity immediately.
+  [[nodiscard]] StatusOr<size_t> Flush(TileArena& arena, TileView* out,
+                                       size_t max_rows,
+                                       const Schema* schema = nullptr,
+                                       bool keep_positions = false,
+                                       const QueryMemoryGrant* grant = nullptr);
+
+  void Release() noexcept;
+
+ private:
+  void CompactIfNeeded() noexcept;
+  [[nodiscard]] Status AppendRowWithPos(Row row, RowPosition pos);
+
+  std::vector<Row> rows_;
+  std::vector<RowPosition> positions_;
+  size_t cursor_{0};
+  bool keep_positions_{false};
+};
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXECUTOR_DETAIL_OOC_TILE_BUILDER_HPP

@@ -1160,4 +1160,185 @@ Status PackRowSpanToTile(const Schema& output_schema,
   return builder.Finish(out);
 }
 
+void StagedRowTileBuffer::CompactIfNeeded() noexcept {
+  if (cursor_ == 0) {
+    return;
+  }
+  const size_t rem = rows_.size() - cursor_;
+  for (size_t i = 0; i < rem; ++i) {
+    rows_[i] = std::move(rows_[cursor_ + i]);
+  }
+  rows_.resize(rem);
+  if (!positions_.empty()) {
+    for (size_t i = 0; i < rem; ++i) {
+      positions_[i] = positions_[cursor_ + i];
+    }
+    positions_.resize(rem);
+  }
+  cursor_ = 0;
+}
+
+Status StagedRowTileBuffer::Reserve(size_t cap, bool keep_positions) {
+  CompactIfNeeded();
+  const size_t clamped =
+      std::min<size_t>(cap, static_cast<size_t>(TileBuilder::kMaxRows));
+  const size_t target = std::max(clamped, rows_.size());
+  return RunAllocSafe(
+      [&]() -> Status {
+        if (target > rows_.capacity()) {
+          rows_.reserve(target);
+        }
+        if (keep_positions || keep_positions_) {
+          if (target > positions_.capacity()) {
+            positions_.reserve(target);
+          }
+          if (positions_.size() < rows_.size()) {
+            positions_.resize(rows_.size());
+          }
+          keep_positions_ = true;
+        }
+        return Status::kSuccess;
+      },
+      "StagedRowTileBuffer reserve failed");
+}
+
+Status StagedRowTileBuffer::AppendRowWithPos(Row row, RowPosition pos) {
+  const bool need_pos = keep_positions_ || pos.IsValid();
+  return RunAllocSafe(
+      [&]() -> Status {
+        if (need_pos && !keep_positions_) {
+          positions_.assign(rows_.size(), RowPosition{});
+          keep_positions_ = true;
+        }
+        if (rows_.size() < rows_.capacity() &&
+            (!keep_positions_ || positions_.size() < positions_.capacity())) {
+          rows_.push_back(std::move(row));
+          if (keep_positions_) {
+            positions_.push_back(pos);
+          }
+          return Status::kSuccess;
+        }
+        rows_.push_back(std::move(row));
+        if (keep_positions_) {
+          try {
+            positions_.push_back(pos);
+          } catch (...) {
+            rows_.pop_back();
+            throw;
+          }
+        }
+        return Status::kSuccess;
+      },
+      "StagedRowTileBuffer push failed");
+}
+
+Status StagedRowTileBuffer::Push(Row row, RowPosition pos) {
+  return AppendRowWithPos(std::move(row), pos);
+}
+
+Status StagedRowTileBuffer::PushCombined(const Row& left, const Row& right,
+                                         RowPosition pos) {
+  return RunAllocSafe(
+      [&]() -> Status {
+        std::vector<Value> vals;
+        vals.reserve(left.Count() + right.Count());
+        vals.insert(vals.end(), left.values_.begin(), left.values_.end());
+        vals.insert(vals.end(), right.values_.begin(), right.values_.end());
+        return AppendRowWithPos(Row(std::move(vals)), pos);
+      },
+      "StagedRowTileBuffer combined push failed");
+}
+
+Status StagedRowTileBuffer::PushNullPadded(const Row& present,
+                                           size_t null_width, bool null_on_left,
+                                           RowPosition pos) {
+  return RunAllocSafe(
+      [&]() -> Status {
+        std::vector<Value> vals;
+        vals.reserve(present.Count() + null_width);
+        if (null_on_left) {
+          vals.resize(null_width);
+        }
+        vals.insert(vals.end(), present.values_.begin(), present.values_.end());
+        if (!null_on_left) {
+          vals.resize(present.Count() + null_width);
+        }
+        return AppendRowWithPos(Row(std::move(vals)), pos);
+      },
+      "StagedRowTileBuffer null-padded push failed");
+}
+
+StatusOr<size_t> StagedRowTileBuffer::Flush(TileArena& arena, TileView* out,
+                                            size_t max_rows,
+                                            const Schema* schema,
+                                            bool keep_positions,
+                                            const QueryMemoryGrant* grant) {
+  if (out == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "null output in StagedRowTileBuffer::Flush");
+  }
+  out->Reset();
+  if (Empty() || max_rows == 0) {
+    return size_t{0};
+  }
+  const size_t avail = rows_.size() - cursor_;
+  const auto take = static_cast<uint32_t>(
+      std::min<size_t>({avail, max_rows, TileBuilder::kMaxRows}));
+  const size_t width = rows_[cursor_].Count();
+  const bool track_pos = keep_positions || keep_positions_;
+  TileBuilder builder;
+  const Status init_st = RunAllocSafe(
+      [&]() -> Status {
+        if (schema != nullptr && schema->ColumnCount() == width) {
+          builder.Reset(arena, *schema, take, track_pos,
+                        /*exact_capacity=*/true);
+        } else {
+          builder.ResetUntyped(arena, width, take, track_pos,
+                               /*exact_capacity=*/true);
+        }
+        return Status::kSuccess;
+      },
+      "StagedRowTileBuffer flush init failed");
+  RETURN_IF_FAIL(init_st);
+  for (uint32_t i = 0; i < take; ++i) {
+    const size_t idx = cursor_ + i;
+    const RowPosition pos = keep_positions_ ? positions_[idx] : RowPosition{};
+    const Status st = builder.AppendRow(rows_[idx], pos);
+    if (!st.ok()) {
+      builder.Abort();
+      out->Reset();
+      return st;
+    }
+  }
+  const Status fin_st = builder.Finish(out);
+  if (!fin_st.ok()) {
+    builder.Abort();
+    out->Reset();
+    return fin_st;
+  }
+  for (uint32_t i = 0; i < take; ++i) {
+    rows_[cursor_ + i] = Row{};
+  }
+  cursor_ += take;
+  if (cursor_ >= rows_.size()) {
+    if (rows_.capacity() > kDefaultVectorSize ||
+        (grant != nullptr && grant->SpillRequested())) {
+      Release();
+    } else {
+      rows_.clear();
+      positions_.clear();
+      cursor_ = 0;
+      keep_positions_ = false;
+    }
+  }
+  return static_cast<size_t>(take);
+}
+
+void StagedRowTileBuffer::Release() noexcept {
+  std::vector<Row>().swap(rows_);
+  std::vector<RowPosition>().swap(positions_);
+  cursor_ = 0;
+  keep_positions_ = false;
+}
+
 }  // namespace tinylamb

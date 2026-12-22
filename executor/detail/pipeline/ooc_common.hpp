@@ -21,6 +21,7 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "page/row_position.hpp"
 #include "transaction/transaction.hpp"
@@ -151,6 +152,60 @@ Status OpenStreamChain(
 [[nodiscard]] inline TileArena MakePipelineWireArena() noexcept {
   return TileArena(nullptr, TileArenaBilling::kExternallyAccounted);
 }
+
+inline void ResetWireTile(const PipelineContext* ctx, TileArena& arena,
+                          TileView& tile, bool release = false) noexcept {
+  tile.Reset();
+  if (release || (ctx != nullptr && ctx->grant.SpillRequested())) {
+    arena.ReleaseAll();
+  } else {
+    arena.Reset();
+  }
+}
+
+// Call-scoped adapter binding a member `StagedRowTileBuffer` to a `NextTile`
+// output arena and cap. Rows staged via `Append*` survive a failed `Finish`
+// so a subsequent `kFailedPull` retry emits them without re-reading upstream.
+struct OutTileBuilder {
+  StagedRowTileBuffer& staged;
+  TileArena& arena;
+  const Schema* schema;
+  size_t cap;
+  bool keep_positions;
+
+  OutTileBuilder(StagedRowTileBuffer& s, TileArena& a, const Schema& sc,
+                 size_t max_rows, bool keep_pos = false) noexcept
+      : staged(s),
+        arena(a),
+        schema(&sc),
+        cap(std::min<size_t>(max_rows, TileBuilder::kMaxRows)),
+        keep_positions(keep_pos) {}
+  OutTileBuilder(const OutTileBuilder&) = delete;
+  OutTileBuilder& operator=(const OutTileBuilder&) = delete;
+
+  [[nodiscard]] bool Empty() const noexcept { return staged.Empty(); }
+  [[nodiscard]] size_t Size() const noexcept { return staged.Size(); }
+  [[nodiscard]] size_t Cap() const noexcept { return cap; }
+  [[nodiscard]] Status Reserve() { return staged.Reserve(cap, keep_positions); }
+
+  [[nodiscard]] Status Append(Row row, RowPosition pos = {}) {
+    return staged.Push(std::move(row), pos);
+  }
+  [[nodiscard]] Status AppendCombined(const Row& left, const Row& right,
+                                      RowPosition pos = {}) {
+    return staged.PushCombined(left, right, pos);
+  }
+  [[nodiscard]] Status AppendNullPadded(const Row& present, size_t null_width,
+                                        bool null_on_left,
+                                        RowPosition pos = {}) {
+    return staged.PushNullPadded(present, null_width, null_on_left, pos);
+  }
+  [[nodiscard]] StatusOr<bool> Finish(TileView* out) {
+    ASSIGN_OR_RETURN(size_t, n,
+                     staged.Flush(arena, out, cap, schema, keep_positions));
+    return n > 0;
+  }
+};
 
 // Pulls the next non-empty tile from `src` through `ops` into `out` backed by
 // `arena`. Rewinds `arena` to its entry watermark whenever a filtered-out
