@@ -2786,51 +2786,7 @@ optional<AnalyzeRequest> ParseAnalyze(SV sql) {
   if (!ConsumeKeyword(&rem, "ANALYZE")) {
     return nullopt;
   }
-  // Scan forward to strip trailing comments/semicolons without cutting quotes.
-  for (;;) {
-    rem = TrimSql(rem);
-    char quote = '\0';
-    size_t line_comment = kNpos;
-    for (size_t i = 0; i < rem.size(); ++i) {
-      const char c = rem[i], next = i + 1 < rem.size() ? rem[i + 1] : '\0';
-      if (quote != '\0') {
-        if (c == '\\') {
-          ++i;
-        } else if (c == quote) {
-          quote = '\0';
-        }
-      } else if (In(c, '\'', '"', '`')) {
-        quote = c;
-      } else if (c == '/' && next == '*') {
-        const size_t end = rem.find("*/", i + 2);
-        if (end == kNpos) {
-          break;
-        }
-        i = end + 1;
-      } else if ((c == '-' && next == '-') || c == '#') {
-        const size_t nl = rem.find_first_of("\r\n", i + 1);
-        if (nl == kNpos) {
-          line_comment = i;
-          break;
-        }
-        i = nl - 1;
-      }
-    }
-    if (line_comment != kNpos) {
-      rem.remove_suffix(rem.size() - line_comment);
-    } else if (rem.ends_with("*/")) {
-      const size_t open = rem.rfind("/*", rem.size() - 2);
-      if (open == kNpos) {
-        break;
-      }
-      rem.remove_suffix(rem.size() - open);
-    } else if (rem.ends_with(';')) {
-      rem.remove_suffix(1);
-    } else {
-      break;
-    }
-  }
-  rem = TrimSql(rem);
+  rem = StripTrailingCommentsAndSemicolons(rem);
   // A bare TABLE may itself be the requested relation.
   if (SV after = rem; ConsumeKeyword(&after, "TABLE")) {
     if (const SV t = TrimSql(after); !t.empty() && !t.starts_with(',')) {
@@ -2838,32 +2794,47 @@ optional<AnalyzeRequest> ParseAnalyze(SV sql) {
     }
   }
   AnalyzeRequest req;
-  while (!rem.empty()) {
-    if (rem.front() == '`') {
-      size_t pos = 1;
-      Str unquoted;
-      bool closed = false;
-      while (pos < rem.size()) {
-        const char ch = rem[pos++];
-        if (ch == '`') {
-          closed = true;
+  auto fail = [&](Str msg) {
+    req.error = std::move(msg);
+    return req;
+  };
+  auto is_opt_start = [](SV s) {
+    SV probe = s;
+    return ConsumeKeyword(&probe, "WITH") ||
+           ConsumeKeyword(&probe, "TABLESAMPLE");
+  };
+  while (!rem.empty() && !is_opt_start(rem)) {
+    auto tbl = ReadSqlIdentToken(&rem);
+    if (!tbl.has_value()) {
+      return nullopt;
+    }
+    AnalyzeTarget target;
+    target.table = *tbl;
+    rem = TrimSql(rem);
+    if (!rem.empty() && rem.front() == '(') {
+      rem.remove_prefix(1);
+      for (;;) {
+        auto col = ReadSqlIdentToken(&rem);
+        if (!col.has_value()) {
+          return fail("expected column name in ANALYZE column list");
+        }
+        target.columns.push_back(std::move(*col));
+        rem = TrimSql(rem);
+        if (!rem.empty() && rem.front() == ',') {
+          rem.remove_prefix(1);
+          continue;
+        }
+        if (!rem.empty() && rem.front() == ')') {
+          rem.remove_prefix(1);
           break;
         }
-        unquoted.push_back(ch == '\\' && pos < rem.size() ? rem[pos++] : ch);
+        return fail("expected ',' or ')' in ANALYZE column list");
       }
-      if (!closed || unquoted.empty()) {
-        return nullopt;
-      }
-      req.tables.push_back(std::move(unquoted));
-      rem.remove_prefix(pos);
-    } else {
-      if (std::isalpha(U8(rem.front())) == 0 && rem.front() != '_') {
-        return nullopt;
-      }
-      req.tables.emplace_back(ReadWord(&rem));
+      rem = TrimSql(rem);
     }
-    rem = TrimSql(rem);
-    if (rem.empty()) {
+    req.tables.push_back(std::move(*tbl));
+    req.targets.push_back(std::move(target));
+    if (rem.empty() || is_opt_start(rem)) {
       break;
     }
     if (rem.front() != ',') {
@@ -2874,21 +2845,141 @@ optional<AnalyzeRequest> ParseAnalyze(SV sql) {
       return nullopt;
     }
   }
+  auto read_val_token = [](SV* s) -> SV {
+    *s = TrimSql(*s);
+    size_t i = 0;
+    while (i < s->size() && std::isspace(U8((*s)[i])) == 0 &&
+           !In((*s)[i], ',', ')', '(')) {
+      ++i;
+    }
+    SV tok = s->substr(0, i);
+    s->remove_prefix(i);
+    return tok;
+  };
+  while (!rem.empty()) {
+    if (ConsumeKeyword(&rem, "WITH")) {
+      rem = TrimSql(rem);
+      if (rem.empty() || rem.front() != '(') {
+        return fail("expected '(' after ANALYZE WITH");
+      }
+      rem.remove_prefix(1);
+      for (;;) {
+        auto key = ReadSqlIdentToken(&rem);
+        if (!key.has_value()) {
+          return fail("expected option name in ANALYZE WITH");
+        }
+        rem = TrimSql(rem);
+        if (rem.empty() || rem.front() != '=') {
+          return fail("expected '=' after ANALYZE WITH option " + *key);
+        }
+        rem.remove_prefix(1);
+        const Str val_str(read_val_token(&rem));
+        if (val_str.empty()) {
+          return fail("expected value for ANALYZE WITH option " + *key);
+        }
+        const Str lk = Low(*key);
+        if (lk == "sample_rate") {
+          char* end = nullptr;
+          const double r = std::strtod(val_str.c_str(), &end);
+          if (end != val_str.c_str() + val_str.size() || !std::isfinite(r) ||
+              r <= 0.0 || r > 1.0) {
+            return fail("ANALYZE SAMPLE_RATE must be in (0.0, 1.0]");
+          }
+          req.sample_rate = r;
+          if (r == 1.0) req.full_scan = true;
+        } else if (lk == "sample_rows") {
+          char* end = nullptr;
+          const unsigned long long n = std::strtoull(val_str.c_str(), &end, 10);
+          if (val_str[0] == '-' || end != val_str.c_str() + val_str.size() ||
+              n < 32 || n > kMaxRowSampleRows) {
+            return fail("ANALYZE SAMPLE_ROWS must be in [32, 4096]");
+          }
+          req.sample_rows = static_cast<size_t>(n);
+        } else if (lk == "full_scan") {
+          const Str lv = Low(val_str);
+          if (lv == "true" || lv == "1") {
+            req.full_scan = true;
+          } else if (lv == "false" || lv == "0") {
+            req.full_scan = false;
+          } else {
+            return fail("ANALYZE FULL_SCAN must be true or false");
+          }
+        } else {
+          return fail("unknown ANALYZE WITH option: " + *key);
+        }
+        rem = TrimSql(rem);
+        if (!rem.empty() && rem.front() == ',') {
+          rem.remove_prefix(1);
+          continue;
+        }
+        if (!rem.empty() && rem.front() == ')') {
+          rem.remove_prefix(1);
+          break;
+        }
+        return fail("expected ',' or ')' in ANALYZE WITH");
+      }
+      rem = TrimSql(rem);
+    } else if (ConsumeKeyword(&rem, "TABLESAMPLE") ||
+               (Low(TrimSql(rem).substr(0, 11)) == "tablesample" &&
+                TrimSql(rem).size() > 11 && TrimSql(rem)[11] == '(')) {
+      if (!ConsumeKeyword(&rem, "TABLESAMPLE") && TrimSql(rem).size() > 11 &&
+          TrimSql(rem)[11] == '(') {
+        rem = TrimSql(rem).substr(11);
+      }
+      rem = TrimSql(rem);
+      if (rem.empty() || rem.front() != '(') {
+        return fail("expected '(' after TABLESAMPLE");
+      }
+      rem.remove_prefix(1);
+      const Str pct_str(read_val_token(&rem));
+      const auto pct_kw = ReadSqlIdentToken(&rem);
+      if (pct_str.empty() || !pct_kw.has_value() ||
+          !IdentifierEquals(*pct_kw, "PERCENT")) {
+        return fail("expected '<pct> PERCENT' in ANALYZE TABLESAMPLE");
+      }
+      char* end = nullptr;
+      const double pct = std::strtod(pct_str.c_str(), &end);
+      if (end != pct_str.c_str() + pct_str.size() || !std::isfinite(pct) ||
+          pct <= 0.0 || pct > 100.0) {
+        return fail("ANALYZE TABLESAMPLE percentage must be in (0, 100]");
+      }
+      rem = TrimSql(rem);
+      if (rem.empty() || rem.front() != ')') {
+        return fail("expected ')' in ANALYZE TABLESAMPLE");
+      }
+      rem.remove_prefix(1);
+      rem = TrimSql(rem);
+      req.sample_rate = pct / 100.0;
+      if (pct == 100.0) req.full_scan = true;
+    } else {
+      return nullopt;
+    }
+  }
   return req;
 }
 
 ExecOr ExecuteAnalyze(Database& database, Txn& ctx,
                       const AnalyzeRequest& request) {
-  vector<Str> tables = request.tables;
-  if (tables.empty()) {
-    ASSIGN_OR_RETURN(vector<Str>, all, database.TryListTables(ctx));
-    tables = std::move(all);
+  if (!request.error.empty()) {
+    return StatusError(SC::kInvalidArgument, request.error);
   }
-  if (tables.empty()) {
+  vector<AnalyzeTarget> targets = request.targets;
+  if (targets.empty() && !request.tables.empty()) {
+    for (const Str& t : request.tables) {
+      targets.push_back(AnalyzeTarget{.table = t, .columns = {}});
+    }
+  }
+  if (targets.empty()) {
+    ASSIGN_OR_RETURN(vector<Str>, all, database.TryListTables(ctx));
+    for (Str& t : all) {
+      targets.push_back(AnalyzeTarget{.table = std::move(t), .columns = {}});
+    }
+  }
+  if (targets.empty()) {
     return Executor(make_shared<ConstantExecutor>(vector<Row>{}));
   }
   vector<Row> rows;
-  rows.reserve(tables.size());
+  rows.reserve(targets.size());
   {
     optional<QueryMemoryGrant> owned_grant;
     OocQueryMetrics ooc_metrics;
@@ -2924,17 +3015,30 @@ ExecOr ExecuteAnalyze(Database& database, Txn& ctx,
       owned_grant.emplace(acquired.MoveValue());
       ooc_scope.emplace(&ooc_metrics, &*owned_grant);
     }
-    for (const Str& table : tables) {
+    for (const AnalyzeTarget& target : targets) {
+      const Str& table = target.table;
       RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
       const auto tp =
           ResolveSessionTempTable(database.CatalogInstanceId(), table);
       const Str& phys = tp ? *tp : table;
+      const bool skip_compact =
+          !target.columns.empty() ||
+          (request.sample_rate.has_value() && *request.sample_rate < 1.0 &&
+           !request.full_scan);
       // AutoCompactTableForAnalyze already checkpoints via
       // CompactTableImpl(..., write_checkpoint=true) before dropping backups.
-      if (!tp) {
+      if (!tp && !skip_compact) {
         (void)database.AutoCompactTableForAnalyze(ctx, phys);
       }
-      if (const Status st = database.RefreshStatistics(ctx, phys); st != kOk) {
+      AnalyzeOptions opts{
+          .ext_stats_defs = {},
+          .columns = target.columns,
+          .sample_rate = request.sample_rate,
+          .sample_rows = request.sample_rows,
+          .full_scan = request.full_scan,
+      };
+      if (const Status st = database.RefreshStatistics(ctx, phys, opts);
+          st != kOk) {
         return (st == SC::kNotExists && st.GetMessage().empty())
                    ? StatusError(SC::kNotExists,
                                  "table " + table + " not found")

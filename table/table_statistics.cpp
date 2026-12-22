@@ -10262,6 +10262,44 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
                                const AnalyzeOptions& options) {
   QueryMemoryGrant* effective_grant = ResolveStatsGrant(grant);
   const Schema& schema = target.GetSchema();
+  const size_t schema_cols = schema.ColumnCount();
+  if (options.sample_rate.has_value()) {
+    const double r = *options.sample_rate;
+    if (!std::isfinite(r) || r <= 0.0 || r > 1.0) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "ANALYZE SAMPLE_RATE must be in (0.0, 1.0]");
+    }
+  }
+  if (options.sample_rows.has_value()) {
+    const size_t n = *options.sample_rows;
+    if (n < 32 || n > kMaxRowSampleRows) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "ANALYZE SAMPLE_ROWS must be in [32, 4096]");
+    }
+  }
+  std::vector<uint8_t> collect_col(schema_cols, 1);
+  bool is_subset = false;
+  if (!options.columns.empty()) {
+    collect_col.assign(schema_cols, 0);
+    for (const std::string& cn : options.columns) {
+      const int off = schema.Offset(ColumnName("", cn));
+      if (off < 0 || static_cast<size_t>(off) >= schema_cols) {
+        return StatusError(StatusCode::kNotExists,
+                           "ANALYZE column not found: " + cn);
+      }
+      collect_col[static_cast<size_t>(off)] = 1;
+    }
+    is_subset =
+        std::ranges::any_of(collect_col, [](uint8_t v) { return v == 0; });
+  }
+  const bool explicit_sampled = !options.full_scan &&
+                                options.sample_rate.has_value() &&
+                                *options.sample_rate < 1.0;
+  const bool allow_tlcs_shortcut =
+      !is_subset && !explicit_sampled && !options.sample_rows.has_value();
+  const auto prev_stats = stats_;
+  const uint64_t prev_layout_gen = layout_generation_;
+  const auto prev_ext = extended_stats_;
   const uint64_t generation = target.LayoutGeneration();
   auto try_load_tlcs_stats = [&](std::string_view encoded, uint64_t total_rows,
                                  Status* err_out) -> bool {
@@ -10325,24 +10363,26 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     return true;
   };
   Status tlcs_err = Status::kSuccess;
-  if (auto tlcs = target.GetLSTableStore();
-      tlcs && tlcs->is_persistent_tlcs &&
-      tlcs->layout_generation == generation &&
-      tlcs->first_pid == target.FirstPageId()) {
-    if (try_load_tlcs_stats(tlcs->serialized_column_stats, tlcs->total_rows,
-                            &tlcs_err)) {
-      return Status::kSuccess;
+  if (allow_tlcs_shortcut) {
+    if (auto tlcs = target.GetLSTableStore();
+        tlcs && tlcs->is_persistent_tlcs &&
+        tlcs->layout_generation == generation &&
+        tlcs->first_pid == target.FirstPageId()) {
+      if (try_load_tlcs_stats(tlcs->serialized_column_stats, tlcs->total_rows,
+                              &tlcs_err)) {
+        return Status::kSuccess;
+      }
+      RETURN_IF_FAIL(tlcs_err);
     }
-    RETURN_IF_FAIL(tlcs_err);
-  }
-  if (auto tlcs_file = target.GetBackingTlcsStore();
-      tlcs_file && tlcs_file->LayoutGeneration() == generation &&
-      tlcs_file->FirstPageId() == target.FirstPageId()) {
-    if (try_load_tlcs_stats(tlcs_file->SerializedColumnStats(),
-                            tlcs_file->TotalRows(), &tlcs_err)) {
-      return Status::kSuccess;
+    if (auto tlcs_file = target.GetBackingTlcsStore();
+        tlcs_file && tlcs_file->LayoutGeneration() == generation &&
+        tlcs_file->FirstPageId() == target.FirstPageId()) {
+      if (try_load_tlcs_stats(tlcs_file->SerializedColumnStats(),
+                              tlcs_file->TotalRows(), &tlcs_err)) {
+        return Status::kSuccess;
+      }
+      RETURN_IF_FAIL(tlcs_err);
     }
-    RETURN_IF_FAIL(tlcs_err);
   }
 
   g_stats_full_scan_count.fetch_add(1, std::memory_order_relaxed);
@@ -10459,11 +10499,13 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           : kMaxVectorSampleRows;
   // Cap per-worker in-memory row reservoir on very wide schemas so 4000-column
   // tables cannot allocate hundreds of MiB before FinalizeRowSample trims them.
+  const size_t target_sample_rows =
+      options.sample_rows.value_or(kDefaultRowSampleRows);
   const size_t row_sample_cap =
       col_count == 0
           ? 0
           : std::min(
-                kDefaultRowSampleRows,
+                target_sample_rows,
                 std::max<size_t>(
                     1, (size_t{4} << 20) /
                            std::max<size_t>(1, col_count * sizeof(Value))));
@@ -10482,28 +10524,44 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   bool block_sampled = false;
   double block_scale = 1.0;
   std::vector<Table::ScanMorsel> sampled_morsels;
-  if (total_vec_bytes == 0 &&
-      all_morsels.size() > kBlockSampleMorselThreshold) {
+  const bool auto_sample =
+      !options.full_scan && !options.sample_rate.has_value() &&
+      total_vec_bytes == 0 && all_morsels.size() > kBlockSampleMorselThreshold;
+  if (explicit_sampled || auto_sample) {
     block_sampled = true;
-    std::vector<size_t> indices(all_morsels.size());
-    for (size_t i = 0; i < indices.size(); ++i) {
-      indices[i] = i;
-    }
-    std::mt19937_64 mrng(kStatsRngSeed ^ 0xD1B54A32D192ED03ULL);
-    for (size_t i = 0; i < kBlockSampleMorselTarget; ++i) {
-      const auto j = static_cast<size_t>(
-          platform::UniformInt<uint64_t>(mrng, i, indices.size() - 1));
-      if (j != i) {
-        std::swap(indices[i], indices[j]);
+    const size_t target_morsels =
+        explicit_sampled
+            ? (all_morsels.empty()
+                   ? 0
+                   : std::clamp<size_t>(
+                         static_cast<size_t>(std::ceil(Dbl(all_morsels.size()) *
+                                                       *options.sample_rate)),
+                         1, all_morsels.size()))
+            : kBlockSampleMorselTarget;
+    if (target_morsels > 0 && target_morsels < all_morsels.size()) {
+      std::vector<size_t> indices(all_morsels.size());
+      for (size_t i = 0; i < indices.size(); ++i) {
+        indices[i] = i;
       }
+      std::mt19937_64 mrng(kStatsRngSeed ^ 0xD1B54A32D192ED03ULL);
+      for (size_t i = 0; i < target_morsels; ++i) {
+        const auto j = static_cast<size_t>(
+            platform::UniformInt<uint64_t>(mrng, i, indices.size() - 1));
+        if (j != i) {
+          std::swap(indices[i], indices[j]);
+        }
+      }
+      indices.resize(target_morsels);
+      std::ranges::sort(indices);
+      sampled_morsels.reserve(indices.size());
+      for (const size_t idx : indices) {
+        sampled_morsels.push_back(all_morsels[idx]);
+      }
+      block_scale = Dbl(all_morsels.size()) / Dbl(sampled_morsels.size());
+    } else {
+      sampled_morsels = all_morsels;
+      block_scale = 1.0;
     }
-    indices.resize(kBlockSampleMorselTarget);
-    std::ranges::sort(indices);
-    sampled_morsels.reserve(indices.size());
-    for (const size_t idx : indices) {
-      sampled_morsels.push_back(all_morsels[idx]);
-    }
-    block_scale = Dbl(all_morsels.size()) / Dbl(sampled_morsels.size());
   }
   const std::vector<Table::ScanMorsel>& morsels =
       block_sampled ? sampled_morsels : all_morsels;
@@ -10646,6 +10704,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           }
         }
         for (size_t i = 0; i < col_count; ++i) {
+          if (collect_col[i] == 0) {
+            continue;
+          }
           ws.collectors[i].Add(row[i]);
           if (!is_vector_col[i]) {
             continue;
@@ -10693,6 +10754,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       workers[0].prefix_hlls[h].Merge(workers[w].prefix_hlls[h]);
     }
     for (size_t i = 0; i < col_count; ++i) {
+      if (collect_col[i] == 0) {
+        continue;
+      }
       workers[0].collectors[i].MergeOrdered(
           std::move(workers[w].collectors[i]));
       if (!is_vector_col[i]) {
@@ -10736,6 +10800,20 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   std::vector<size_t> streaming_cols;
   std::vector<std::optional<VectorColumnStatistics>> streaming_stats(col_count);
   for (size_t i = 0; i < col_count; ++i) {
+    if (collect_col[i] == 0) {
+      if (prev_stats != nullptr && i < prev_stats->size() &&
+          (*prev_stats)[i].Type() == schema.GetColumn(i).Type()) {
+        ColumnStats kept = (*prev_stats)[i];
+        if (prev_layout_gen == 0 || prev_layout_gen != generation ||
+            block_sampled) {
+          kept.ClearLayoutProofs();
+        }
+        rebuilt.push_back(std::move(kept));
+      } else {
+        rebuilt.emplace_back(schema.GetColumn(i).Type());
+      }
+      continue;
+    }
     CollectedColumn c =
         workers[0].collectors[i].Finish(block_sampled, block_scale);
     ColumnStats stats =
@@ -10890,7 +10968,10 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   const size_t new_row_count =
       block_sampled ? ScaleCount(workers[0].scanned_rows, block_scale)
                     : workers[0].scanned_rows;
-  const uint64_t new_layout_gen = stable ? generation : 0;
+  const bool all_same_gen =
+      !is_subset || (prev_stats != nullptr && prev_layout_gen != 0 &&
+                     prev_layout_gen == generation);
+  const uint64_t new_layout_gen = (stable && all_same_gen) ? generation : 0;
   auto new_row_sample =
       FinalizeRowSample(std::move(workers[0].row_sample), is_vector_col,
                         col_count, &workers[0].row_rng);
@@ -10900,6 +10981,11 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       txn, target, &all_morsels, &prefix_specs, &workers[0].prefix_hlls,
       block_sampled, block_scale, U64(new_row_count), new_layout_gen,
       new_row_sample.get(), &rebuilt, &phys, &idx_stats));
+  if (new_layout_gen == 0) {
+    for (ColumnStats& cs : rebuilt) {
+      cs.synopsis_flags_ = 0;
+    }
+  }
   row_count_ = new_row_count;
   is_measured_ = true;
   is_sampled_ = block_sampled;
@@ -10928,23 +11014,64 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   }
   const bool fd_exact = !block_sampled && row_sample_ != nullptr &&
                         row_sample_->rows.size() == row_count_;
-  extended_stats_ =
-      BuildMultiColStatsEntries(schema, *stats_, row_sample_.get(), row_count_,
-                                block_sampled, options.ext_stats_defs);
+  if (is_subset && prev_ext != nullptr && !prev_ext->empty()) {
+    std::vector<ExtendedStatEntry> merged_ext;
+    std::vector<ExtendedStatDefinition> rebuild_defs;
+    auto touches_collected = [&](const std::vector<std::string>& cns) {
+      return std::ranges::any_of(cns, [&](const std::string& cn) {
+        const int off = schema.Offset(ColumnName("", cn));
+        return off >= 0 && static_cast<size_t>(off) < col_count &&
+               collect_col[static_cast<size_t>(off)] != 0;
+      });
+    };
+    for (const ExtendedStatDefinition& def : options.ext_stats_defs) {
+      const std::string lname = AsciiToLower(def.stat_name);
+      const auto pit = std::ranges::find_if(*prev_ext, [&](const auto& e) {
+        return e.user_declared && IdentifierEquals(e.stat_name, lname);
+      });
+      if (!touches_collected(def.col_names) && pit != prev_ext->end()) {
+        ExtendedStatEntry kept = *pit;
+        if (auto* mc = std::get_if<MultiColStats>(&kept.payload)) {
+          for (MultiColNdvSubset& sub : mc->ndv_subsets) {
+            sub.ndv = std::min(sub.ndv, U64(row_count_));
+            sub.all_nn_ndv = std::min(sub.all_nn_ndv, sub.ndv);
+          }
+        }
+        merged_ext.push_back(std::move(kept));
+      } else {
+        rebuild_defs.push_back(def);
+      }
+    }
+    if (auto built = BuildMultiColStatsEntries(schema, *stats_,
+                                               row_sample_.get(), row_count_,
+                                               block_sampled, rebuild_defs)) {
+      for (const ExtendedStatEntry& e : *built) {
+        merged_ext.push_back(e);
+      }
+    }
+    extended_stats_ = merged_ext.empty()
+                          ? nullptr
+                          : std::make_shared<std::vector<ExtendedStatEntry>>(
+                                std::move(merged_ext));
+  } else {
+    extended_stats_ = BuildMultiColStatsEntries(
+        schema, *stats_, row_sample_.get(), row_count_, block_sampled,
+        options.ext_stats_defs);
+  }
   functional_deps_ = DetectFunctionalDependencies(
       schema, *stats_, row_sample_.get(), fd_exact, row_count_, &fd_priority,
       extended_stats_.get());
   SetPhysicalStats(std::move(phys));
   SetIndexStats(std::move(idx_stats));
   layout_generation_ = new_layout_gen;
-  if (!block_sampled && generation != 0 && !stable) {
+  if (new_layout_gen == 0 && (block_sampled || is_subset || generation != 0)) {
     ClearLayoutProofs();
   }
   modification_count_ = 0;
   analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();
-  if (stable && !target.RowsRewrittenInPlace()) {
+  if (stable && !is_subset && !target.RowsRewrittenInPlace()) {
     const auto existing = target.GetLSTableStore();
     if (!existing || !existing->is_persistent_tlcs ||
         existing->layout_generation != generation) {

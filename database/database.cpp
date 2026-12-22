@@ -3814,7 +3814,8 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
                    GetTableWithNotFoundMsg(*this, ctx, schema_name));
   const std::string canonical(tbl.GetSchema().Name());
   const std::string key = AsciiToLower(canonical);
-  if (ctx.txn_.WriteSetEmpty() && options.ext_stats_defs.empty()) {
+  if (ctx.txn_.WriteSetEmpty() && options.ext_stats_defs.empty() &&
+      !options.HasCustomScan()) {
     bool coalesced = false;
     {
       std::unique_lock lock(stats_freshness_mu_);
@@ -3849,6 +3850,13 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
     effective.ext_stats_defs = std::move(defs);
   }
   TableStatistics stats(tbl.GetSchema());
+  if (!effective.columns.empty()) {
+    if (auto existing = GetStatistics(ctx, canonical);
+        existing.HasValue() && existing.Value().IsMeasured() &&
+        existing.Value().Columns() == tbl.GetSchema().ColumnCount()) {
+      stats = existing.MoveValue();
+    }
+  }
   RETURN_IF_FAIL(stats.Update(ctx.txn_, tbl, nullptr, effective));
   return UpdateStatistics(ctx, schema_name, stats);
 }

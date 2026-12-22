@@ -783,6 +783,15 @@ struct ExtendedStatDefinition {
 
 struct AnalyzeOptions {
   std::vector<ExtendedStatDefinition> ext_stats_defs;
+  std::vector<std::string> columns;   // Empty => all columns.
+  std::optional<double> sample_rate;  // (0.0, 1.0]; nullopt => auto.
+  std::optional<size_t> sample_rows;  // [32, 4096]; nullopt => default.
+  bool full_scan{false};  // Disables kBlockSampleMorselThreshold cutoff.
+
+  [[nodiscard]] bool HasCustomScan() const noexcept {
+    return !columns.empty() || sample_rate.has_value() ||
+           sample_rows.has_value() || full_scan;
+  }
 };
 
 class TableStatistics {

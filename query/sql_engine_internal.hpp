@@ -100,8 +100,18 @@ const ExecutorBase* UnwrapCeFeedbackObserver(const ExecutorBase* exec) noexcept;
 [[nodiscard]] bool IsBoundedExplorationTruncation(
     const PlanExplainInfo& search) noexcept;
 
+struct AnalyzeTarget {
+  std::string table;
+  std::vector<std::string> columns;
+};
+
 struct AnalyzeRequest {
   std::vector<std::string> tables;
+  std::vector<AnalyzeTarget> targets;
+  std::optional<double> sample_rate;
+  std::optional<size_t> sample_rows;
+  bool full_scan{false};
+  std::string error;
 };
 
 std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql);

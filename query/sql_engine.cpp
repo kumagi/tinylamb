@@ -5153,6 +5153,9 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
     }
     if (const auto analyze = ParseAnalyze(sql)) {
       if (select_only_) return reject_command();
+      if (!analyze->error.empty()) {
+        return finish(Fail(&last_error_, SC::kInvalidArgument, analyze->error));
+      }
       last_statement_type_ = ST::kAnalyze;
       result_column_names_ = {"command", "table", "rows"};
       result_column_types_ = {VT::kVarChar, VT::kVarChar, VT::kInt64};

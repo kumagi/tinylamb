@@ -7343,4 +7343,73 @@ TEST_F(SqlEngineExtraTest,
   }
 }
 
+TEST_F(SqlEngineExtraTest, AnalyzeColumnListAndSampleOptions) {
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx,
+           "CREATE TABLE ao_t (a INT64, b INT64, c INT64)");
+    for (int64_t i = 1; i <= 100; ++i) {
+      RunSql(engine_.get(), &ctx,
+             "INSERT INTO ao_t VALUES (" + std::to_string(i) + ", " +
+                 std::to_string(i % 10) + ", " + std::to_string(i % 5) + ")");
+    }
+    RunSql(engine_.get(), &ctx, "ANALYZE ao_t;");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx,
+           "ANALYZE ao_t (a) WITH (SAMPLE_RATE = 0.5, SAMPLE_ROWS = 40);");
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ctx, "ao_t"));
+    EXPECT_TRUE(st.IsSampled());
+    EXPECT_EQ(st.LayoutGeneration(), 0U);
+    ASSERT_NE(st.RowSample(), nullptr);
+    EXPECT_LE(st.RowSample()->size(), 40U);
+    EXPECT_FALSE(st.Column(0).NormsExactUpper());
+    EXPECT_TRUE(st.Column(1).IsMeasured());
+    EXPECT_EQ(st.Column(1).Distinct(), 10U);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "ANALYZE ao_t TABLESAMPLE (25 PERCENT);");
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ctx, "ao_t"));
+    EXPECT_TRUE(st.IsSampled());
+    EXPECT_EQ(st.LayoutGeneration(), 0U);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "ANALYZE ao_t WITH (FULL_SCAN = true);");
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ctx, "ao_t"));
+    EXPECT_FALSE(st.IsSampled());
+    EXPECT_NE(st.LayoutGeneration(), 0U);
+    EXPECT_TRUE(st.Column(0).IsNonDecreasing());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  // Subset ANALYZE after an insert updates `a`, preserves `b`, clears stale
+  // proofs.
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "INSERT INTO ao_t VALUES (101, 99, 99)");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "ANALYZE ao_t (a);");
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ctx, "ao_t"));
+    EXPECT_FALSE(st.IsSampled());
+    EXPECT_EQ(st.Rows(), 101U);
+    EXPECT_EQ(st.LayoutGeneration(), 0U);
+    EXPECT_EQ(st.Column(0).NonNullCount(), 101U);
+    EXPECT_EQ(st.Column(1).NonNullCount(), 100U);
+    EXPECT_FALSE(st.Column(1).IsNonDecreasing());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+}
+
 }  // namespace tinylamb
