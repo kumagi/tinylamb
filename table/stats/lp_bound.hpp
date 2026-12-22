@@ -8,7 +8,6 @@
 #include <limits>
 #include <optional>
 #include <span>
-#include <vector>
 
 namespace tinylamb::stats {
 
@@ -71,24 +70,6 @@ struct JoinKeyNorms {
     }
   }
   return std::isfinite(best) ? std::optional<double>(best) : std::nullopt;
-}
-
-// Deterministic FactorJoin (Phase 6C): factorized single-table distribution
-// multiplied by join-key degree bins (no ML/SPN, 100% deterministic).
-struct FactorJoinBin {
-  double key_ndv{1.0};
-  double left_mass{0.0};
-  double right_mass{0.0};
-};
-
-[[nodiscard]] inline double EstimateFactorJoin(
-    std::span<const FactorJoinBin> bins) noexcept {
-  double total = 0.0;
-  for (const auto& b : bins) {
-    if (b.left_mass <= 0.0 || b.right_mass <= 0.0) continue;
-    total += (b.left_mass * b.right_mass) / std::max(1.0, b.key_ndv);
-  }
-  return total;
 }
 
 }  // namespace tinylamb::stats

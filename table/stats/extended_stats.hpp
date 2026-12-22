@@ -3,10 +3,7 @@
 #define TINYLAMB_TABLE_STATS_EXTENDED_STATS_HPP
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
-#include <cstdint>
-#include <string>
 #include <vector>
 
 namespace tinylamb::stats {
@@ -23,11 +20,6 @@ struct FunctionalDependencyStat {
 };
 
 struct ExtendedStats {
-  std::string name;
-  std::vector<size_t> columns;
-  uint64_t joint_ndv{0};
-  std::vector<FunctionalDependencyStat> dependencies;
-
   // Combines individual column selectivities s_a, s_b under functional
   // dependency degree d in [0, 1]:
   //   P(A ∧ B) = s_a * (d + (1 - d) * s_b)

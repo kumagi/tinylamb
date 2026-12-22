@@ -121,7 +121,7 @@ cases are the `*LayoutGeneration*` / `DerivedStatisticsDropTheLayoutGeneration`
 ones), `tlcs_file_test`, `pax_storage_fuzzer_test`.
 
 Optimizer statistics: `ColumnStats::EstimateJoinMatches` consumes MCV, NULL mass,
-NDV, LCP-stripped histogram domains, and FactorJoin bucket estimation;
+NDV, LCP-stripped histogram domains, and 1D bucket-overlap estimation;
 `TableStatistics::EstimateDistinctRows` is the shared GROUP BY / DISTINCT /
 incremental-sort NDV backoff. `table/stats/extended_stats.hpp` provides
 auto-detected functional dependencies for `EstimateAndPredicate`,

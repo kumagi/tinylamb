@@ -46,7 +46,6 @@
 #include "expression/unary_expression.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
-#include "table/stats/lp_bound.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
@@ -4427,9 +4426,7 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
     if (l_hist_total > 0.0 && r_hist_total > 0.0) {
       const double l_scale = l_mass / l_hist_total;
       const double r_scale = r_mass / r_hist_total;
-      std::vector<stats::FactorJoinBin> factor_bins;
-      factor_bins.reserve((l_hist.size() - l_start) +
-                          (r_hist.size() - r_start));
+      double bucket_pairs = 0.0;
       struct BucketPosCache {
         bool open_ready{false};
         bool open{false};
@@ -4516,11 +4513,9 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
         const double r_cnt = Dbl(rb.count) * other.dist_scale_ * r_scale * fr;
         const double l_d = std::max(1.0, Dbl(lb.distinct) * fl);
         const double r_d = std::max(1.0, Dbl(rb.distinct) * fr);
-        factor_bins.push_back(stats::FactorJoinBin{
-            .key_ndv = std::max(l_d, r_d),
-            .left_mass = l_cnt,
-            .right_mass = r_cnt,
-        });
+        if (l_cnt > 0.0 && r_cnt > 0.0) {
+          bucket_pairs += (l_cnt * r_cnt) / std::max({1.0, l_d, r_d});
+        }
         if (ucmp < 0) {
           ++li;
           lcache.Reset();
@@ -4534,7 +4529,6 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
           rcache.Reset();
         }
       }
-      const double bucket_pairs = stats::EstimateFactorJoin(factor_bins);
       if (bucket_pairs > 0.0 || !saw_trunc_skip) {
         residual_pairs = bucket_pairs;
       }
