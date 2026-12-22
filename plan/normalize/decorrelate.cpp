@@ -768,27 +768,24 @@ NodePtr CloneRenamedNode(const LogicalNode& src,  // NOLINT(misc-no-recursion)
   for (Expr& p : out->expr.partition_by) {
     p = RewriteExprRels(p, rel_map);
   }
-  if (out->expr.operation == LO::kScan) {
-    if (const auto it = rel_map.find(out->expr.table); it != rel_map.end()) {
-      out->expr.table = it->second;
-    }
-    if (out->expr.output_schema.ColumnCount() > 0) {
-      std::vector<Column> cols;
-      cols.reserve(out->expr.output_schema.ColumnCount());
-      for (size_t i = 0; i < out->expr.output_schema.ColumnCount(); ++i) {
-        Column c = out->expr.output_schema.GetColumn(i);
-        if (const auto it = rel_map.find(c.Name().schema);
-            it != rel_map.end()) {
-          c.Name().schema = it->second;
-        }
-        cols.push_back(std::move(c));
+  // Keep `out->expr.table` pointing at the original physical/context table key
+  // so `ScanAlternatives` resolves `ctx.tables[logical.table]` and renames the
+  // output schema to the fresh disjoint alias in `out->relations`.
+  if (out->expr.output_schema.ColumnCount() > 0) {
+    std::vector<Column> cols;
+    cols.reserve(out->expr.output_schema.ColumnCount());
+    for (size_t i = 0; i < out->expr.output_schema.ColumnCount(); ++i) {
+      Column c = out->expr.output_schema.GetColumn(i);
+      if (const auto it = rel_map.find(c.Name().schema); it != rel_map.end()) {
+        c.Name().schema = it->second;
       }
-      Str sname(out->expr.output_schema.Name());
-      if (const auto it = rel_map.find(sname); it != rel_map.end()) {
-        sname = it->second;
-      }
-      out->expr.output_schema = Schema(std::move(sname), std::move(cols));
+      cols.push_back(std::move(c));
     }
+    Str sname(out->expr.output_schema.Name());
+    if (const auto it = rel_map.find(sname); it != rel_map.end()) {
+      sname = it->second;
+    }
+    out->expr.output_schema = Schema(std::move(sname), std::move(cols));
   }
   if (src.scan_filter) {
     out->scan_filter = RewriteExprRels(src.scan_filter, rel_map);
@@ -1018,13 +1015,18 @@ std::vector<Col> CollectNodeOutputCols(
   }
   if (op == LO::kScan && ctx_memo != nullptr) {
     const auto& schemas = ctx_memo->GetTableSchemas();
-    if (const auto it = schemas.find(e.table); it != schemas.end()) {
+    const Str& alias = node.relations.size() == 1 ? node.relations[0] : e.table;
+    auto it = schemas.find(alias);
+    if (it == schemas.end()) {
+      it = schemas.find(e.table);
+    }
+    if (it != schemas.end()) {
       std::vector<Col> out;
       out.reserve(it->second.ColumnCount());
       for (size_t i = 0; i < it->second.ColumnCount(); ++i) {
         Col c = it->second.GetColumn(i).Name();
-        if (c.schema.empty() && !e.table.empty()) {
-          c.schema = e.table;
+        if (!alias.empty()) {
+          c.schema = alias;
         }
         out.push_back(std::move(c));
       }

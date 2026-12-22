@@ -1411,15 +1411,23 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
   if (inc_idx && !inc_fs && tbl.IndexCount() == 0) {
     return {};
   }
+  const std::string& out_rel =
+      (grp.relations.size() == 1 && !grp.relations[0].empty() &&
+       !ctx.tables.contains(grp.relations[0]))
+          ? grp.relations[0]
+          : rel;
   const TS& st = *ctx.statistics.at(rel);
   const Schema& sc = tbl.GetSchema();
   const std::string_view phys = sc.Name();
-  Expr raw_f = RewriteQualifiers(grp.filter, rel, phys);
+  Expr raw_f = RewriteQualifiers(grp.filter, out_rel, phys);
+  if (out_rel != rel) {
+    raw_f = RewriteQualifiers(raw_f, rel, phys);
+  }
   const Expr filter = IsConstTrue(raw_f) ? nullptr : std::move(raw_f);
   const Expr scan_pred = filter ? filter : ConstantValueExp(Value(true));
   NEs fb_sel;
   if (const auto it = ctx.scan_projections.find(rel);
-      it != ctx.scan_projections.end() &&
+      out_rel == rel && it != ctx.scan_projections.end() &&
       !grp.tag.starts_with("self_join_win_base:")) {
     fb_sel = it->second;
   } else {
@@ -1436,16 +1444,16 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                           ? std::clamp(*known_rows / ToD(st.Rows()), 0.0, 1.0)
                           : Selectivity(st, sc, filter);
   if (!inc_idx) {
-    return inc_fs
-               ? Alts{BuildFullScanAlt(tbl, st, filter, fb_sel, rel, req, ctx)}
-               : Alts{};
+    return inc_fs ? Alts{BuildFullScanAlt(tbl, st, filter, fb_sel, out_rel, req,
+                                          ctx)}
+                  : Alts{};
   }
   Alts out;
   const auto fin = [&](Plan p, bool proj) {
     if (proj && fb_sel.size() != p->GetSchema().ColumnCount()) {
       p = make_shared<ProjectionPlan>(std::move(p), fb_sel);
     }
-    return RenameToRelation(std::move(p), rel, phys);
+    return RenameToRelation(std::move(p), out_rel, phys);
   };
   const auto push = [&](Plan p, double cost, double rows) {
     out.push_back(MkAlt(std::move(p), cost, rows));
@@ -1789,12 +1797,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
   }
   if (!req.require_row_position && one_disj) {
     if (auto alt = BuildMultiIndexCovering(tbl, st, ranges, filter, scan_pred,
-                                           fb_sel, fsel, rel)) {
+                                           fb_sel, fsel, out_rel)) {
       out.push_back(std::move(*alt));
     }
   }
   if (inc_fs) {
-    out.push_back(BuildFullScanAlt(tbl, st, filter, fb_sel, rel, req, ctx));
+    out.push_back(BuildFullScanAlt(tbl, st, filter, fb_sel, out_rel, req, ctx));
   }
   return out;
 }
@@ -5550,8 +5558,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     eq = std::move(filtered);
   }
   const bool any_ns = rg::any_of(eq.null_safe, [](bool b) { return b; });
-  const bool all_ns =
-      !eq.null_safe.empty() && rg::all_of(eq.null_safe, [](bool b) { return b; });
+  const bool all_ns = !eq.null_safe.empty() &&
+                      rg::all_of(eq.null_safe, [](bool b) { return b; });
   if (!cross && (eq.equi.empty() || (!hash && any_ns))) {
     return {};
   }
@@ -5676,12 +5684,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   const std::optional<size_t> equi_rows = RowEstimate(equi_est);
 
   Alts out;
-  const bool mark_hash_valid =
-      kind != JK::kMark || !mark_null_aware || all_ns ||
-      (eq.lcols.size() == 1 && residual == nullptr);
-  if (cross && !(hash && mark_hash_valid &&
-                 (kind == JK::kMark || kind == JK::kSingle) &&
-                 !eq.equi.empty())) {
+  const bool mark_hash_valid = kind != JK::kMark || !mark_null_aware ||
+                               all_ns ||
+                               (eq.lcols.size() == 1 && residual == nullptr);
+  if (cross &&
+      !(hash && mark_hash_valid && (kind == JK::kMark || kind == JK::kSingle) &&
+        !eq.equi.empty())) {
     out.push_back(make_cross_alt());
   }
   if (eq.equi.empty() || !mark_hash_valid) {
