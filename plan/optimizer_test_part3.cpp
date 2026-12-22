@@ -5558,4 +5558,80 @@ TEST_F(OptimizerTest, CorruptTlcsStatsBlobFailsClosed) {
   (void)ctx.Abort();
 }
 
+TEST_F(OptimizerTest, LogicalPropertiesSection32SqlEndToEnd) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE lp_pk (id INT64 PRIMARY KEY, v INT64, "
+                    "tag STRING COLLATE 'und:ci');");
+  (void)ExecSqlRows(*rs_,
+                    "INSERT INTO lp_pk VALUES (10, 300, 'b'), (42, 100, 'A'), "
+                    "(5, 200, 'a');");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE lp_cu (id INT64 PRIMARY KEY, a INT64, "
+                    "b INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE UNIQUE INDEX lp_cu_ab ON lp_cu (a, b);");
+  (void)ExecSqlRows(*rs_,
+                    "INSERT INTO lp_cu VALUES (1, 1, 10), (2, 1, 20), "
+                    "(3, 1, NULL), (4, 1, NULL), (5, 2, 10);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE lp_nu (id INT64 PRIMARY KEY, u INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE UNIQUE INDEX lp_nu_u ON lp_nu (u);");
+  (void)ExecSqlRows(*rs_,
+                    "INSERT INTO lp_nu VALUES (1, 100), (2, NULL), (3, NULL);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE lp_empty (k INT64);");
+
+  const auto pk_rows = ExecSqlRows(
+      *rs_, "SELECT DISTINCT v FROM lp_pk WHERE id = 42 ORDER BY v;");
+  const auto fd_rows =
+      ExecSqlRows(*rs_, "SELECT id, v FROM lp_pk ORDER BY id, v;");
+  const auto cu_all = ExecSqlRows(
+      *rs_, "SELECT DISTINCT b FROM lp_cu WHERE a = 1 ORDER BY b NULLS LAST;");
+  const auto cu_nn = ExecSqlRows(
+      *rs_,
+      "SELECT DISTINCT b FROM lp_cu WHERE a = 1 AND b IS NOT NULL ORDER BY b;");
+  const auto nu_all =
+      ExecSqlRows(*rs_, "SELECT DISTINCT u FROM lp_nu ORDER BY u NULLS LAST;");
+  const auto nu_join = ExecSqlRows(
+      *rs_,
+      "SELECT DISTINCT p.id FROM lp_pk p LEFT JOIN lp_nu n ON p.v = n.u "
+      "ORDER BY p.id;");
+  const auto nu_inner =
+      ExecSqlRows(*rs_,
+                  "SELECT DISTINCT p.id FROM lp_pk p JOIN lp_nu n ON p.v = n.u "
+                  "WHERE p.id = 42;");
+  const auto semi_rows =
+      ExecSqlRows(*rs_,
+                  "SELECT id FROM lp_nu l WHERE EXISTS "
+                  "(SELECT 1 FROM lp_pk p WHERE p.v = l.u) ORDER BY id;");
+  const auto semi_empty =
+      ExecSqlRows(*rs_,
+                  "SELECT id FROM lp_nu l WHERE EXISTS "
+                  "(SELECT 1 FROM lp_empty e WHERE e.k = l.u);");
+
+  ASSERT_EQ(pk_rows.size(), 1U);
+  EXPECT_EQ(pk_rows[0][0], Value(int64_t{100}));
+  ASSERT_EQ(fd_rows.size(), 3U);
+  EXPECT_EQ(fd_rows[0][0], Value(int64_t{5}));
+  EXPECT_EQ(fd_rows[1][0], Value(int64_t{10}));
+  EXPECT_EQ(fd_rows[2][0], Value(int64_t{42}));
+  ASSERT_EQ(cu_all.size(), 3U);
+  EXPECT_EQ(cu_all[0][0], Value(int64_t{10}));
+  EXPECT_EQ(cu_all[1][0], Value(int64_t{20}));
+  EXPECT_TRUE(cu_all[2][0].IsNull());
+  ASSERT_EQ(cu_nn.size(), 2U);
+  EXPECT_EQ(cu_nn[0][0], Value(int64_t{10}));
+  EXPECT_EQ(cu_nn[1][0], Value(int64_t{20}));
+  ASSERT_EQ(nu_all.size(), 2U);
+  EXPECT_EQ(nu_all[0][0], Value(int64_t{100}));
+  EXPECT_TRUE(nu_all[1][0].IsNull());
+  ASSERT_EQ(nu_join.size(), 3U);
+  EXPECT_EQ(nu_join[0][0], Value(int64_t{5}));
+  EXPECT_EQ(nu_join[1][0], Value(int64_t{10}));
+  EXPECT_EQ(nu_join[2][0], Value(int64_t{42}));
+  ASSERT_EQ(nu_inner.size(), 1U);
+  EXPECT_EQ(nu_inner[0][0], Value(int64_t{42}));
+  ASSERT_EQ(semi_rows.size(), 1U);
+  EXPECT_EQ(semi_rows[0][0], Value(int64_t{1}));
+  EXPECT_TRUE(semi_empty.empty());
+}
+
 }  // namespace tinylamb

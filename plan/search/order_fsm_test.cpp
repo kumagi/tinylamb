@@ -131,5 +131,27 @@ TEST(OrderFsmTest, CollationAwareDeterminationAndColumnIdKeying) {
                          {kC, true, true, Collation::kNone}}));
 }
 
+TEST(OrderFsmTest, SatisfiesAcceptsIdBitSetNotNullIncludingHighIds) {
+  const plan_ir::ColumnId kHi{130};
+  const plan_ir::ColumnId kInv = plan_ir::ColumnId::Invalid();
+  ColumnOrderingEquivalenceSet oeq;
+  plan_ir::IdBitSet nn;
+  nn.Set(kHi.value);
+
+  const bool relaxed =
+      oeq.Satisfies({{kHi, true, true, Collation::kBinary}},
+                    {{kHi, true, false, Collation::kBinary}}, nn);
+  const bool strict_missing = oeq.Satisfies(
+      {{kHi, true, true, Collation::kBinary}},
+      {{kHi, true, false, Collation::kBinary}}, plan_ir::IdBitSet{});
+  const bool invalid_safe =
+      oeq.Satisfies({{kInv, true, true, Collation::kBinary}},
+                    {{kInv, true, false, Collation::kBinary}}, nn);
+
+  EXPECT_TRUE(relaxed);
+  EXPECT_FALSE(strict_missing);
+  EXPECT_FALSE(invalid_safe);
+}
+
 }  // namespace
 }  // namespace tinylamb::cascades
