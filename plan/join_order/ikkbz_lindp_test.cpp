@@ -136,7 +136,7 @@ TEST(IkkbzLinDpTest, LogSpaceAvoidsOverflowAndClampBiasAndDedupsEc) {
     tiny_sel.edges.push_back({.left = i, .right = i + 1, .selectivity = 1e-4});
   }
 
-  const auto tiny_root = SolveLinDp(tiny_sel, LinearizeGoo(tiny_sel));
+  const auto tiny_root = SolveLargeJoinGraph(tiny_sel);
 
   ASSERT_NE(tiny_root, nullptr);
   EXPECT_NEAR(tiny_root->log_rows, 44.0 * std::log(10.0), 1e-4);
@@ -153,10 +153,12 @@ TEST(IkkbzLinDpTest, IkkbzPrefersSelectiveChainBeforeExpandingBranch) {
       {.left = 0, .right = 2, .selectivity = 0.5},
   };
 
-  const auto ord = LinearizeIkkbz(g);
+  const auto root = SolveLargeJoinGraph(g);
 
-  ASSERT_EQ(ord.size(), 3U);
-  EXPECT_EQ(ord[2], 2U);
+  ASSERT_NE(root, nullptr);
+  ASSERT_NE(root->left, nullptr);
+  ASSERT_NE(root->right, nullptr);
+  EXPECT_TRUE(root->left->rel_idx == 2 || root->right->rel_idx == 2);
 }
 
 TEST(IkkbzLinDpTest, RoutesNonInnerAndHyperEdgesToCdcGoo) {

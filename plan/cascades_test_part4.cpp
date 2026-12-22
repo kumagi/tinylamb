@@ -4003,57 +4003,85 @@ TEST(CascadesTest, NormalizationPassManagerConvergesAndVerifies) {
   EXPECT_EQ(st.Value()[0].rewrites, 4U);
 }
 
+namespace {
+
+plan_ir::RelBitSet Mask64ToRelBitSet(uint64_t mask) {
+  plan_ir::RelBitSet bs;
+  while (mask != 0) {
+    const size_t b = static_cast<size_t>(std::countr_zero(mask));
+    mask &= (mask - 1U);
+    bs.Set(b);
+  }
+  return bs;
+}
+
+}  // namespace
+
 TEST(CascadesTest, DpHypFindsOptimalJoinOrderAndRespectsConflictRules) {
+  using join_order::detail::RelBitSetToMask64;
   // 4-table chain: R0(100000) -- R1(1000) -- R2(10) -- R3(10000)
   // Optimal order must join small R2(10) with R1(1000) before huge R0/R3.
-  join_order::HyperGraph g;
+  join_order::RelHyperGraph g;
   g.num_relations = 4;
   g.base_rows = {100000.0, 1000.0, 10.0, 10000.0};
   g.edges = {
-      {.left = 1ULL << 0, .right = 1ULL << 1, .selectivity = 0.001},
-      {.left = 1ULL << 1, .right = 1ULL << 2, .selectivity = 0.01},
-      {.left = 1ULL << 2, .right = 1ULL << 3, .selectivity = 0.001},
+      {.left = Mask64ToRelBitSet(1ULL << 0),
+       .right = Mask64ToRelBitSet(1ULL << 1),
+       .selectivity = 0.001},
+      {.left = Mask64ToRelBitSet(1ULL << 1),
+       .right = Mask64ToRelBitSet(1ULL << 2),
+       .selectivity = 0.01},
+      {.left = Mask64ToRelBitSet(1ULL << 2),
+       .right = Mask64ToRelBitSet(1ULL << 3),
+       .selectivity = 0.001},
   };
-  join_order::DpHypSolver solver(g);
+  join_order::RelDpHypSolver solver(g);
   const auto res = solver.Solve();
   ASSERT_NE(res.root, nullptr);
-  EXPECT_EQ(res.root->rels, (1ULL << 4) - 1);
+  EXPECT_EQ(RelBitSetToMask64(res.root->rels), (1ULL << 4) - 1);
   EXPECT_FALSE(res.truncated);
   EXPECT_GT(res.pairs_evaluated, 0U);
 
   // CD-C conflict rule: R0 LEFT JOIN (R1 INNER JOIN R2) — edge (R0, R1)
   // requires R2 to already be joined with R1 before R0 joins.
-  join_order::HyperGraph outer_g;
+  join_order::RelHyperGraph outer_g;
   outer_g.num_relations = 3;
   outer_g.base_rows = {100.0, 100.0, 100.0};
   outer_g.edges = {
-      {.left = 1ULL << 1, .right = 1ULL << 2, .selectivity = 0.1},
-      {.left = 1ULL << 0,
-       .right = 1ULL << 1,
+      {.left = Mask64ToRelBitSet(1ULL << 1),
+       .right = Mask64ToRelBitSet(1ULL << 2),
+       .selectivity = 0.1},
+      {.left = Mask64ToRelBitSet(1ULL << 0),
+       .right = Mask64ToRelBitSet(1ULL << 1),
        .kind = JoinKind::kLeftOuter,
-       .rules = {{.trigger = 1ULL << 1, .required = (1ULL << 1) | (1ULL << 2)}},
+       .rules = {{.trigger = Mask64ToRelBitSet(1ULL << 1),
+                  .required = Mask64ToRelBitSet((1ULL << 1) | (1ULL << 2))}},
        .selectivity = 0.1},
   };
-  join_order::DpHypSolver outer_solver(outer_g);
+  join_order::RelDpHypSolver outer_solver(outer_g);
   const auto outer_res = outer_solver.Solve();
   ASSERT_NE(outer_res.root, nullptr);
-  EXPECT_EQ(outer_res.root->rels, 0b111ULL);
+  EXPECT_EQ(RelBitSetToMask64(outer_res.root->rels), 0b111ULL);
   EXPECT_EQ(outer_res.root->kind, JoinKind::kLeftOuter);
   ASSERT_NE(outer_res.root->right, nullptr);
-  EXPECT_EQ(outer_res.root->right->rels, 0b110ULL);
+  EXPECT_EQ(RelBitSetToMask64(outer_res.root->right->rels), 0b110ULL);
 
-  // Large 18-table chain triggers GOO fallback cleanly.
-  join_order::HyperGraph big;
+  // 18-table chain solved via RelDpHypSolver fallback when pair budget is tiny.
+  join_order::RelHyperGraph big;
   big.num_relations = 18;
   big.base_rows.assign(18, 100.0);
   for (size_t i = 0; i + 1 < 18; ++i) {
-    big.edges.push_back(
-        {.left = 1ULL << i, .right = 1ULL << (i + 1), .selectivity = 0.1});
+    big.edges.push_back({.left = Mask64ToRelBitSet(1ULL << i),
+                         .right = Mask64ToRelBitSet(1ULL << (i + 1)),
+                         .selectivity = 0.1});
   }
-  join_order::DpHypSolver big_solver(big);
+  join_order::DpHypOptions tight;
+  tight.max_pairs = 4;
+  tight.max_visits = join_order::RelDpHypSolver::DefaultMaxVisits(4);
+  join_order::RelDpHypSolver big_solver(big, tight);
   const auto big_res = big_solver.Solve();
   ASSERT_NE(big_res.root, nullptr);
-  EXPECT_EQ(big_res.root->rels, (1ULL << 18) - 1);
+  EXPECT_EQ(RelBitSetToMask64(big_res.root->rels), (1ULL << 18) - 1);
   EXPECT_TRUE(big_res.truncated);
 
   // Phase 5A: 100-table synthetic join graph solved by LinDP without 63-table
@@ -4157,64 +4185,74 @@ TEST(CascadesTest, CeFeedbackCacheScopesByLayoutGenerationAndBoundsLru) {
 }
 
 TEST(CascadesTest, DpHypSolverStarChainRehashAndDisconnectedGoo) {
-  join_order::HyperGraph star;
+  using join_order::detail::RelBitSetToMask64;
+  join_order::RelHyperGraph star;
   star.num_relations = 4;
   star.base_rows = {1000.0, 10.0, 20.0, 30.0};
   star.edges = {
-      {.left = 1ULL, .right = 2ULL, .selectivity = 0.01},
-      {.left = 1ULL, .right = 4ULL, .selectivity = 0.01},
-      {.left = 1ULL, .right = 8ULL, .selectivity = 0.01},
+      {.left = Mask64ToRelBitSet(1ULL),
+       .right = Mask64ToRelBitSet(2ULL),
+       .selectivity = 0.01},
+      {.left = Mask64ToRelBitSet(1ULL),
+       .right = Mask64ToRelBitSet(4ULL),
+       .selectivity = 0.01},
+      {.left = Mask64ToRelBitSet(1ULL),
+       .right = Mask64ToRelBitSet(8ULL),
+       .selectivity = 0.01},
   };
-  const auto star_res = join_order::DpHypSolver(star).Solve();
+  const auto star_res = join_order::RelDpHypSolver(star).Solve();
   ASSERT_NE(star_res.root, nullptr);
   EXPECT_FALSE(star_res.truncated);
-  EXPECT_EQ(star_res.root->rels, 0xFULL);
+  EXPECT_EQ(RelBitSetToMask64(star_res.root->rels), 0xFULL);
 
   // Chain 0 - 2 - 1 with very cheap (1, 2) join must discover ({0}, {1, 2}).
-  join_order::HyperGraph chain;
+  join_order::RelHyperGraph chain;
   chain.num_relations = 3;
   chain.base_rows = {10000.0, 10.0, 10.0};
   chain.edges = {
-      {.left = 1ULL, .right = 4ULL, .selectivity = 0.5},
-      {.left = 4ULL, .right = 2ULL, .selectivity = 0.001},
+      {.left = Mask64ToRelBitSet(1ULL),
+       .right = Mask64ToRelBitSet(4ULL),
+       .selectivity = 0.5},
+      {.left = Mask64ToRelBitSet(4ULL),
+       .right = Mask64ToRelBitSet(2ULL),
+       .selectivity = 0.001},
   };
-  const auto chain_res = join_order::DpHypSolver(chain).Solve();
+  const auto chain_res = join_order::RelDpHypSolver(chain).Solve();
   ASSERT_NE(chain_res.root, nullptr);
   ASSERT_NE(chain_res.root->left, nullptr);
   ASSERT_NE(chain_res.root->right, nullptr);
   EXPECT_FALSE(chain_res.truncated);
-  EXPECT_TRUE((chain_res.root->left->rels == 1ULL &&
-               chain_res.root->right->rels == 6ULL) ||
-              (chain_res.root->left->rels == 6ULL &&
-               chain_res.root->right->rels == 1ULL));
+  const uint64_t cl = RelBitSetToMask64(chain_res.root->left->rels);
+  const uint64_t cr = RelBitSetToMask64(chain_res.root->right->rels);
+  EXPECT_TRUE((cl == 1ULL && cr == 6ULL) || (cl == 6ULL && cr == 1ULL));
 
   // 8-table clique forces many dp_ rehashes inside EmitCsgCmp without UB.
-  join_order::HyperGraph clique;
+  join_order::RelHyperGraph clique;
   clique.num_relations = 8;
   clique.base_rows.assign(8, 50.0);
   for (unsigned i = 0; i < 8; ++i) {
     for (unsigned j = i + 1; j < 8; ++j) {
-      clique.edges.push_back(
-          {.left = 1ULL << i, .right = 1ULL << j, .selectivity = 0.05});
+      clique.edges.push_back({.left = Mask64ToRelBitSet(1ULL << i),
+                              .right = Mask64ToRelBitSet(1ULL << j),
+                              .selectivity = 0.05});
     }
   }
-  const auto clique_res = join_order::DpHypSolver(clique).Solve();
+  const auto clique_res = join_order::RelDpHypSolver(clique).Solve();
   ASSERT_NE(clique_res.root, nullptr);
   EXPECT_FALSE(clique_res.truncated);
-  EXPECT_EQ(clique_res.root->rels, 0xFFULL);
+  EXPECT_EQ(RelBitSetToMask64(clique_res.root->rels), 0xFFULL);
 
   // Disconnected GOO fallback joins the smallest rows * rows pair first.
-  join_order::HyperGraph disc;
+  join_order::RelHyperGraph disc;
   disc.num_relations = 3;
   disc.base_rows = {1000.0, 2.0, 3.0};
-  const auto disc_res = join_order::DpHypSolver(disc).Solve();
+  const auto disc_res = join_order::RelDpHypSolver(disc).Solve();
   ASSERT_NE(disc_res.root, nullptr);
   ASSERT_NE(disc_res.root->left, nullptr);
   ASSERT_NE(disc_res.root->right, nullptr);
-  EXPECT_TRUE((disc_res.root->left->rels == 1ULL &&
-               disc_res.root->right->rels == 6ULL) ||
-              (disc_res.root->left->rels == 6ULL &&
-               disc_res.root->right->rels == 1ULL));
+  const uint64_t dl = RelBitSetToMask64(disc_res.root->left->rels);
+  const uint64_t dr = RelBitSetToMask64(disc_res.root->right->rels);
+  EXPECT_TRUE((dl == 1ULL && dr == 6ULL) || (dl == 6ULL && dr == 1ULL));
 }
 
 TEST(CascadesTest, EquijoinSelectivityNaNAndAuxRelAndTryAddGuards) {
