@@ -503,6 +503,57 @@ TEST(PlanCacheToggleInvalidationTest, OptBitsIsolateCachedPlansPerToggle) {
                            "SELECT * FROM t WHERE (a, b) IN ((1, 2))");
   CheckPlanToggleIsolation("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN",
                            "SELECT * FROM t WHERE COSINE_DISTANCE(a,b) < 0.1");
+  CheckPlanToggleIsolation("TINYLAMB_DISABLE_SEARCH_INDEX",
+                           "SELECT * FROM t WHERE s LIKE '%abc%'");
+}
+
+TEST(PlanCacheToggleInvalidationTest, EnvTruthyTogglesMatchConsumers) {
+  struct ScopedEnv {
+    std::string name;
+    std::optional<std::string> prev;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+      if (const char* cur = ::tinylamb::platform::GetEnv(n); cur != nullptr) {
+        prev = cur;
+      }
+      if (v != nullptr) {
+        ::tinylamb::platform::SetEnv(n, v, 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv(n);
+      }
+    }
+    ~ScopedEnv() {
+      if (prev.has_value()) {
+        ::tinylamb::platform::SetEnv(name.c_str(), prev->c_str(), 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv(name.c_str());
+      }
+    }
+  };
+  for (const char* name : {
+           "TINYLAMB_DISABLE_DISTINCT_ON_TOP1",
+           "TINYLAMB_DISABLE_OUTER_FETCH_TIES",
+           "TINYLAMB_DISABLE_PACKED_ORDER_KEY",
+           "TINYLAMB_DISABLE_WINDOW_HALO",
+           "TINYLAMB_DISABLE_SEARCH_INDEX",
+       }) {
+    SCOPED_TRACE(name);
+    const ScopedEnv clear(name, nullptr);
+    const uint64_t base = CurrentPlanOptToggleBits();
+    for (const char* falsy : {"", "0", "false", "FALSE", "off", "no"}) {
+      const ScopedEnv e(name, falsy);
+      EXPECT_EQ(CurrentPlanOptToggleBits(), base) << falsy;
+    }
+    uint64_t on_bits = 0;
+    {
+      const ScopedEnv e(name, "1");
+      on_bits = CurrentPlanOptToggleBits();
+      EXPECT_NE(on_bits, base);
+    }
+    for (const char* truthy : {"true", "yes", "on"}) {
+      const ScopedEnv e(name, truthy);
+      EXPECT_EQ(CurrentPlanOptToggleBits(), on_bits) << truthy;
+    }
+  }
 }
 
 TEST(PlanCacheToggleInvalidationTest,

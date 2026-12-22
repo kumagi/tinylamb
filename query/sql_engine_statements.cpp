@@ -470,6 +470,7 @@ std::shared_ptr<CompiledPlan> MakeCompiledPlan(CompiledPlan::Kind kind,
   auto c = make_shared<CompiledPlan>();
   c->kind = kind;
   c->database = db;
+  c->catalog_instance_id = db != nullptr ? db->CatalogInstanceId() : 0;
   c->epoch = epoch;
   c->opt_bits = CurrentPlanOptToggleBits();
   c->parameters = std::move(params);
@@ -1658,6 +1659,29 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
   if (select.empty()) {
     select = AllColSelect(tname, table->GetSchema());
   }
+  // Snapshot per-table TableStatsEpoch before planning so ANALYZE on the
+  // target (or a decorrelated subquery table) invalidates cached DML plans.
+  vector<pair<Str, uint64_t>> fill_stats_epochs;
+  auto record_stats_epoch = [&](SV name) {
+    if (db == nullptr || name.empty()) {
+      return;
+    }
+    Str lower = AsciiToLower(name);
+    if (rg::none_of(fill_stats_epochs,
+                    [&](const auto& kv) { return kv.first == lower; })) {
+      fill_stats_epochs.emplace_back(lower, db->TableStatsEpoch(lower));
+    }
+  };
+  const bool where_has_subq = ContainsQuery(where);
+  if (cache_ok && db != nullptr) {
+    record_stats_epoch(table ? SV(table->GetSchema().Name()) : SV(tname));
+    record_stats_epoch(tname);
+    if (where_has_subq) {
+      for (const auto& [k, v] : ctx.tables_) {
+        record_stats_epoch(v ? SV(v->GetSchema().Name()) : SV(k));
+      }
+    }
+  }
   ASSIGN_OR_RETURN(Plan, plan,
                    OptimizeDmlSource(ctx, tname, std::move(where),
                                      std::move(select), wait, err));
@@ -1665,8 +1689,16 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
       !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof()) {
     auto slots = fp.empty() ? vector<Expr>{} : InstallPlanSlots(plan, params);
     if (db->SchemaEpoch() == epoch) {
+      if (where_has_subq) {
+        for (const auto& [k, v] : ctx.tables_) {
+          record_stats_epoch(v ? SV(v->GetSchema().Name()) : SV(k));
+        }
+      }
+      rg::sort(fill_stats_epochs,
+               [](const auto& a, const auto& b) { return a.first < b.first; });
       *cached = RememberSpecializedPlan(fp, epoch, params, kind, plan, table,
-                                        db, ctx, std::move(slots));
+                                        db, ctx, std::move(slots),
+                                        std::move(fill_stats_epochs));
     }
   }
   return PipelineLowering::LowerToExecutor(plan, ctx, {});
@@ -2626,12 +2658,11 @@ vector<Expr> InstallPlanSlots(const Plan& plan,
   return rg::find(seen, 0) != seen.end() ? vector<Expr>{} : slots;
 }
 
-CompiledPlanPtr RememberSpecializedPlan(const Str& fingerprint, uint64_t epoch,
-                                        vector<Value> parameters,
-                                        CompiledPlan::Kind kind, Plan plan,
-                                        TablePtr table,
-                                        const Database* database,
-                                        const Txn& ctx, vector<Expr> slots) {
+CompiledPlanPtr RememberSpecializedPlan(
+    const Str& fingerprint, uint64_t epoch, vector<Value> parameters,
+    CompiledPlan::Kind kind, Plan plan, TablePtr table,
+    const Database* database, const Txn& ctx, vector<Expr> slots,
+    vector<pair<Str, uint64_t>> table_stats_epochs) {
   if (fingerprint.empty()) {
     return nullptr;
   }
@@ -2639,6 +2670,7 @@ CompiledPlanPtr RememberSpecializedPlan(const Str& fingerprint, uint64_t epoch,
     slots.clear();
   }
   auto c = MakeCompiledPlan(kind, database, epoch, std::move(parameters));
+  c->table_stats_epochs = std::move(table_stats_epochs);
   c->parameter_slots = std::move(slots);
   c->plan = std::move(plan);
   c->table = std::move(table);

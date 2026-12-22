@@ -6245,4 +6245,151 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, PspMultiPredicateUsesStoredPredicateOrder) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE psp2 (id INT64 PRIMARY KEY, a INT64, b INT64)");
+    std::string ins = "INSERT INTO psp2 VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) ins += ", ";
+      // a=1: 1 row (0.5%, bucket 1), a=2: 199 rows (99.5%, bucket 3).
+      // b=1: 1 row (0.5%, bucket 1), b=2: 199 rows (99.5%, bucket 3).
+      const int a = (i == 0) ? 1 : 2;
+      const int b = (i == 1) ? 1 : 2;
+      ins += "(" + std::to_string(i) + ", " + std::to_string(a) + ", " +
+             std::to_string(b) + ")";
+    }
+    RunSql(engine_.get(), &setup, ins);
+    RunSql(engine_.get(), &setup, "ANALYZE psp2");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  const std::string q_ab = "SELECT id FROM psp2 WHERE a = 1 AND b = 2";
+  const std::string q_ba = "SELECT id FROM psp2 WHERE a = 2 AND b = 1";
+  const uint64_t fills0 = PlanCacheStats().fills.load();
+  // First fill anchors meta->predicates = [a, b], bucket = 1 | (3 << 2) = 13.
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_ab),
+            std::vector<Row>({Row({Value(int64_t{0})})}));
+  // Second fill flips selectivity order; must store under 3 | (1 << 2) = 7
+  // rather than overwriting bucket 13.
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_ba),
+            std::vector<Row>({Row({Value(int64_t{1})})}));
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 2);
+
+  const uint64_t replays0 = PlanCacheStats().replays.load();
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_ab),
+            std::vector<Row>({Row({Value(int64_t{0})})}));
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_ba),
+            std::vector<Row>({Row({Value(int64_t{1})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays0 + 2);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 2);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest, NonTemplatableQueryWithLiteralsDoesNotFillCache) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+  });
+
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup, "CREATE TABLE nt_t (id INT64, v INT64)");
+    RunSql(engine_.get(), &setup, "INSERT INTO nt_t VALUES (1, 10), (2, 20)");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  const std::string sql = "SELECT v FROM nt_t WHERE id = 1 AND TRUE";
+  const SqlTemplate tpl = ExtractSqlTemplate(sql);
+  ASSERT_FALSE(tpl.templatable);
+  ASSERT_FALSE(tpl.parameters.empty());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const uint64_t fills_before = PlanCacheStats().fills.load();
+  EXPECT_EQ(RunSql(engine_.get(), &ro, sql),
+            std::vector<Row>({Row({Value(int64_t{10})})}));
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_before);
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest, DmlPlanCacheInvalidatedByAnalyzeOnTargetTableOnly) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+  });
+
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup, "CREATE TABLE dml_a (k INT64, v INT64)");
+    RunSql(engine_.get(), &setup, "CREATE TABLE dml_b (k INT64, v INT64)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO dml_a VALUES (1, 10), (2, 20), (3, 30)");
+    RunSql(engine_.get(), &setup, "INSERT INTO dml_b VALUES (1, 100)");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext an0 = database_->BeginContext();
+    RunSql(engine_.get(), &an0, "ANALYZE dml_a");
+    RunSql(engine_.get(), &an0, "ANALYZE dml_b");
+    ASSERT_EQ(an0.PreCommit(), Status::kSuccess);
+  }
+
+  const std::string upd = "UPDATE dml_a SET v = 99 WHERE k = 1";
+  const std::string del = "DELETE FROM dml_a WHERE k = 999";
+  {
+    TransactionContext c = database_->BeginContext();
+    (void)RunSql(engine_.get(), &c, upd);
+    (void)RunSql(engine_.get(), &c, del);
+    ASSERT_EQ(c.PreCommit(), Status::kSuccess);
+  }
+
+  const uint64_t schema_before = database_->SchemaEpoch();
+  {
+    TransactionContext an_b = database_->BeginContext();
+    RunSql(engine_.get(), &an_b, "ANALYZE dml_b");
+    ASSERT_EQ(an_b.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_EQ(database_->SchemaEpoch(), schema_before);
+
+  {
+    TransactionContext c = database_->BeginContext();
+    const uint64_t hits0 = PlanCacheStats().hits.load();
+    const uint64_t inv0 = PlanCacheStats().epoch_invalidations.load();
+    (void)RunSql(engine_.get(), &c, upd);
+    (void)RunSql(engine_.get(), &c, del);
+    EXPECT_EQ(PlanCacheStats().hits.load(), hits0 + 2);
+    EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv0);
+    ASSERT_EQ(c.PreCommit(), Status::kSuccess);
+  }
+
+  {
+    TransactionContext an_a = database_->BeginContext();
+    RunSql(engine_.get(), &an_a, "ANALYZE dml_a");
+    ASSERT_EQ(an_a.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext c = database_->BeginContext();
+    const uint64_t inv0 = PlanCacheStats().epoch_invalidations.load();
+    (void)RunSql(engine_.get(), &c, upd);
+    (void)RunSql(engine_.get(), &c, del);
+    EXPECT_GE(PlanCacheStats().epoch_invalidations.load(), inv0 + 2);
+    ASSERT_EQ(c.PreCommit(), Status::kSuccess);
+  }
+}
+
 }  // namespace tinylamb

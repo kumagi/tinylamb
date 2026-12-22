@@ -68,7 +68,8 @@ CompiledPlanPtr RememberSpecializedPlan(
     const std::string& fingerprint, uint64_t epoch,
     std::vector<Value> parameters, CompiledPlan::Kind kind, Plan plan,
     std::shared_ptr<Table> table, const Database* database,
-    const TransactionContext& ctx, std::vector<Expression> slots);
+    const TransactionContext& ctx, std::vector<Expression> slots,
+    std::vector<std::pair<std::string, uint64_t>> table_stats_epochs = {});
 Executor RetainCompiledPlan(Executor executor, const CompiledPlanPtr& plan);
 
 struct ExplainRequest {

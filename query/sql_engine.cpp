@@ -4634,7 +4634,8 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   }
   dml_fold_applied_ = false;
   ScopedFoldFingerprint fold_guard(templated.fingerprint, dml_fold_applied_);
-  if (use_compiled_cache) {
+  if (use_compiled_cache &&
+      (templated.templatable || templated.parameters.empty())) {
     set_plan_cache_candidate(templated.fingerprint, templated.parameters,
                              source_sql);
   }
@@ -12623,23 +12624,44 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       executor = RetainCompiledPlan(std::move(executor), compiled);
     }
     string store_fp = plan_cache_fingerprint_;
+    bool store_thread_plan = true;
     if (!dml_fold_applied_ && !exact_only_select_cache && !bounded &&
         !compiled->parameter_slots.empty() &&
         !plan_cache_fingerprint_.empty()) {
-      vector<PspPredicateInfo> psp_preds =
-          ExtractPspPredicates(query, ctx, plan_cache_parameters_);
-      if (const optional<uint8_t> psp_bucket =
-              ComputePspBucketKey(ctx, psp_preds, plan_cache_parameters_)) {
-        const PlanMemorySettings mem = PlanMemorySettings::Current();
-        const string meta_key = PlanCacheKeyWithSettings(
-            plan_cache_fingerprint_, compiled->opt_bits, mem);
-        auto& psp_reg = CurrentPspTemplates();
-        psp_reg.SyncIfPlansCleared(CurrentCompiledPlans());
-        PspTemplateMeta* meta = psp_reg.Find(meta_key);
-        if (meta == nullptr || meta->database != database_ ||
-            meta->catalog_instance_id != fill_catalog_id ||
-            meta->schema_epoch != fill_epoch ||
-            meta->table_stats_epochs != fill_stats_epochs) {
+      const PlanMemorySettings mem = PlanMemorySettings::Current();
+      const string meta_key = PlanCacheKeyWithSettings(plan_cache_fingerprint_,
+                                                       compiled->opt_bits, mem);
+      auto& psp_reg = CurrentPspTemplates();
+      psp_reg.SyncIfPlansCleared(CurrentCompiledPlans());
+      PspTemplateMeta* meta = psp_reg.Find(meta_key);
+      const bool meta_valid = meta != nullptr && meta->database == database_ &&
+                              meta->catalog_instance_id == fill_catalog_id &&
+                              meta->schema_epoch == fill_epoch &&
+                              meta->table_stats_epochs == fill_stats_epochs;
+      optional<uint8_t> psp_bucket;
+      if (meta_valid) {
+        // Reuse the stored predicate order so fills and lookups agree on bit
+        // positions even when this binding's selectivities flip order.
+        psp_bucket =
+            ComputePspBucketKey(ctx, meta->predicates, plan_cache_parameters_);
+        if (!psp_bucket.has_value()) {
+          // ServeFromPlanCache rejects unbucketable bindings (e.g. NULL/NaN)
+          // while a valid PspTemplateMeta exists; avoid a dead bare-key fill.
+          store_thread_plan = false;
+        }
+      } else {
+        vector<PspPredicateInfo> psp_preds =
+            ExtractPspPredicates(query, ctx, plan_cache_parameters_);
+        psp_bucket =
+            ComputePspBucketKey(ctx, psp_preds, plan_cache_parameters_);
+        if (psp_bucket.has_value()) {
+          if (meta != nullptr) {
+            for (uint8_t b : meta->variant_buckets) {
+              ForgetThreadCompiledPlan(
+                  PlanCacheKeyWithPspBucket(plan_cache_fingerprint_, b),
+                  compiled->opt_bits, mem);
+            }
+          }
           PspTemplateMeta fresh;
           fresh.database = database_;
           fresh.catalog_instance_id = fill_catalog_id;
@@ -12648,6 +12670,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           fresh.predicates = std::move(psp_preds);
           meta = &psp_reg.Put(meta_key, std::move(fresh));
         }
+      }
+      if (psp_bucket.has_value()) {
         if (const optional<uint8_t> evicted =
                 PspTemplateRegistry::TouchVariantAndEvictOverflow(
                     meta, *psp_bucket)) {
@@ -12659,7 +12683,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             PlanCacheKeyWithPspBucket(plan_cache_fingerprint_, *psp_bucket);
       }
     }
-    StoreThreadCompiledPlan(store_fp, std::move(compiled));
+    if (store_thread_plan) {
+      StoreThreadCompiledPlan(store_fp, std::move(compiled));
+    }
   }
   return wrap_select_explain(std::move(executor));
 }

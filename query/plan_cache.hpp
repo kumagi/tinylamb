@@ -1135,19 +1135,19 @@ namespace plan_cache_detail {
   if (!bytecode_enabled) {
     bits |= uint64_t{1} << 8U;
   }
-  enum class M : uint8_t { kOn, kStarts1, kEq0, kTruthy, kEq1 };
+  enum class M : uint8_t { kOn, kEq0, kTruthy };
   struct Entry {
     constexpr Entry(const char* n, uint8_t b, M m) : name(n), bit(b), mode(m) {}
     const char* name;
     uint8_t bit;
     M mode;
   };
-  static constexpr std::array<Entry, 14> kToggles = {{
+  static constexpr std::array<Entry, 15> kToggles = {{
       {"TINYLAMB_DISABLE_QUALIFY_PUSHDOWN", 9, M::kOn},
-      {"TINYLAMB_DISABLE_DISTINCT_ON_TOP1", 10, M::kStarts1},
-      {"TINYLAMB_DISABLE_OUTER_FETCH_TIES", 12, M::kOn},
-      {"TINYLAMB_DISABLE_PACKED_ORDER_KEY", 21, M::kOn},
-      {"TINYLAMB_DISABLE_WINDOW_HALO", 22, M::kOn},
+      {"TINYLAMB_DISABLE_DISTINCT_ON_TOP1", 10, M::kTruthy},
+      {"TINYLAMB_DISABLE_OUTER_FETCH_TIES", 12, M::kTruthy},
+      {"TINYLAMB_DISABLE_PACKED_ORDER_KEY", 21, M::kTruthy},
+      {"TINYLAMB_DISABLE_WINDOW_HALO", 22, M::kTruthy},
       {"TINYLAMB_FUSE_SIBLING_AGG", 26, M::kEq0},
       {"TINYLAMB_DISABLE_LPBOUND", 30, M::kTruthy},
       {"TINYLAMB_DISABLE_GROUPED_PIPELINE", 34, M::kTruthy},
@@ -1157,6 +1157,7 @@ namespace plan_cache_detail {
       {"TINYLAMB_DISABLE_RPT_DYNAMIC", 41, M::kTruthy},
       {"TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN", 42, M::kTruthy},
       {"TINYLAMB_DISABLE_WORKER_SCAN_FILTER", 43, M::kTruthy},
+      {"TINYLAMB_DISABLE_SEARCH_INDEX", 44, M::kTruthy},
   }};
   for (const Entry& e : kToggles) {
     bool hit = false;
@@ -1165,9 +1166,7 @@ namespace plan_cache_detail {
     } else if (const char* v = ::tinylamb::platform::GetEnv(e.name);
                v != nullptr) {
       hit = (e.mode == M::kOn && v[0] != '\0' && v[0] != '0') ||
-            (e.mode == M::kStarts1 && v[0] == '1') ||
-            (e.mode == M::kEq0 && std::string_view(v) == "0") ||
-            (e.mode == M::kEq1 && std::string_view(v) == "1");
+            (e.mode == M::kEq0 && std::string_view(v) == "0");
     }
     if (hit) {
       bits |= uint64_t{1} << e.bit;
