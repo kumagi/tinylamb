@@ -116,9 +116,9 @@ struct LogicalExpression {
   size_t depth_limit{0};
   std::optional<RecursiveDepthSpec> depth_spec{};
   std::vector<ColumnName> correlated_columns{};
-  // Optional demand guard on kApply (e.g. `p` in `CASE WHEN p THEN (SELECT ...)`
-  // or `p IS NOT TRUE` in `p OR (SELECT ...)`) so unnesting filters D before
-  // evaluating the inner subtree.
+  // Optional demand guard on kApply (e.g. `p` in `CASE WHEN p THEN (SELECT
+  // ...)` or `p IS NOT TRUE` in `p OR (SELECT ...)`) so unnesting filters D
+  // before evaluating the inner subtree.
   std::optional<Expression> demand_guard{std::nullopt};
   // Explicit output column name and 3VL null-awareness for kMark applies/joins.
   ColumnName mark_column{};
@@ -306,6 +306,12 @@ class Memo {
   GroupId MergeGroups(GroupId keep, GroupId drop);
   [[nodiscard]] bool IsMergedAway(GroupId group) const noexcept;
   bool RegisterAuxRelation(const std::string& name);
+  // Registers an auxiliary relation alias (e.g. a D-Join cloned scan
+  // `$djoin_*`) backed by `source_rel`, cloning schema/unique-key/row metadata
+  // so `TryAddExpression`, LogicalProperties, and ScanAlternatives recognize
+  // it.
+  bool RegisterAuxTableAlias(const std::string& alias,
+                             const std::string& source_rel);
   // Ensures the untagged base join group for `left U right` directly from two
   // already-existing disjoint base groups without recursively invoking
   // `ChooseSplit` (keeps emitting large DPhyp/LinDP trees O(N) in group count).
@@ -624,6 +630,7 @@ class Memo {
   std::vector<GroupId> touched_groups_;
   std::vector<GroupId> invalidated_groups_;
   std::unordered_map<std::string, Schema> table_schemas_;
+  std::unordered_map<std::string, std::string> aux_table_aliases_;
   std::unordered_map<std::string, std::vector<std::vector<std::string>>>
       table_unique_keys_;
   std::unordered_map<std::string, std::vector<TableForeignKey>>

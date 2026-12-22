@@ -264,6 +264,13 @@ StatusOr<GId> ImportNode(
     kid_ids.push_back(kg);
     all_kids_base = all_kids_base && kb;
   }
+  if (node.expr.operation == LO::kScan && node.relations.size() == 1 &&
+      !node.expr.table.empty() && node.relations[0] != node.expr.table) {
+    if (!memo.RegisterAuxTableAlias(node.relations[0], node.expr.table)) {
+      return StatusError(StatusCode::kNotImplemented,
+                         "ImportLogicalTreeIntoMemo: relation cap exceeded");
+    }
+  }
   for (const std::string& r : node.relations) {
     if (!memo.ContainsRelation({r}) && !memo.RegisterAuxRelation(r)) {
       return StatusError(StatusCode::kNotImplemented,

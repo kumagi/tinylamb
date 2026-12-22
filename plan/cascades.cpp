@@ -3249,6 +3249,51 @@ bool Memo::RegisterAuxRelation(const std::string& name) {
   EnsureTableOccurrence(name);
   return true;
 }
+bool Memo::RegisterAuxTableAlias(const std::string& alias,
+                                 const std::string& source_rel) {
+  if (alias.empty()) {
+    return false;
+  }
+  aux_table_aliases_.try_emplace(alias, source_rel);
+  if (!table_schemas_.contains(alias)) {
+    auto sit = table_schemas_.find(source_rel);
+    if (sit == table_schemas_.end()) {
+      for (auto it = table_schemas_.begin(); it != table_schemas_.end(); ++it) {
+        if (it->second.Name() == source_rel) {
+          sit = it;
+          break;
+        }
+      }
+    }
+    if (sit != table_schemas_.end()) {
+      table_schemas_.emplace(alias, sit->second);
+    }
+  }
+  if (!table_unique_keys_.contains(alias)) {
+    if (const auto uit = table_unique_keys_.find(source_rel);
+        uit != table_unique_keys_.end()) {
+      table_unique_keys_.emplace(alias, uit->second);
+    }
+  }
+  if (!relation_rows_.contains(alias)) {
+    if (const auto rit = relation_rows_.find(source_rel);
+        rit != relation_rows_.end()) {
+      relation_rows_.emplace(alias, rit->second);
+    }
+  }
+  if (!RegisterAuxRelation(alias)) {
+    return false;
+  }
+  if (const auto si = table_schemas_.find(alias); si != table_schemas_.end()) {
+    const plan_ir::TableOccId occ = EnsureTableOccurrence(alias);
+    for (size_t i = 0; i < si->second.ColumnCount(); ++i) {
+      const Column& col = si->second.GetColumn(i);
+      column_registry_.RegisterColumn(occ, col.Name().name, alias,
+                                      plan_ir::ColumnMeta::FromColumn(col));
+    }
+  }
+  return true;
+}
 GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
                                  std::string_view tag) {
   const StrVec norm = NormalizeRels(relations);
@@ -3320,6 +3365,10 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
   if (op == LO::kScan) {
     auto scans = [&](const std::string& r) {
       if (r == expr.table) {
+        return true;
+      }
+      if (const auto ait = aux_table_aliases_.find(r);
+          ait != aux_table_aliases_.end() && ait->second == expr.table) {
         return true;
       }
       const auto it = table_schemas_.find(r);
@@ -4849,8 +4898,7 @@ void SolveAndEmitDphypCuts(
     Memo& m, GroupId root_group, size_t k, const StrVec& rels,
     const join_order::RelHyperGraph& hg, size_t max_pairs,
     const std::vector<join_order::CdcEdge>* cdc_edges,
-    const std::vector<Expr>* cdc_preds,
-    const std::vector<GroupId>* leaf_groups,
+    const std::vector<Expr>* cdc_preds, const std::vector<GroupId>* leaf_groups,
     const std::vector<StrVec>* leaf_rels,
     const std::vector<uint8_t>* leaf_in_root_rels,
     const std::vector<double>* leaf_payload_bytes,
