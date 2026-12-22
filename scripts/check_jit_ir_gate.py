@@ -1,0 +1,1338 @@
+#!/usr/bin/env python3
+#
+# Copyright 2026 KUMAZAKI Hiroki
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+"""jit-ir-gate: LLVM IR, native object, and JIT telemetry hard gate (plan §7.2).
+
+Inspects one or more `TINYLAMB_JIT_DUMP_DIR` directories containing:
+  - `<tag>-<seq>.pre.ll`  (verified pre-optimization LLVM IR)
+  - `<tag>-<seq>.ll`      (post-optimization LLVM IR)
+  - `<tag>-<seq>.o`       (emitted ELF/native object, via `llvm-objdump-23`)
+  - `jit_stats*.json[l]`  (per-kernel `compiled`/`executed` + 6-stage
+                           `compile_us`: tm, ir_build, verify, middle_end,
+                           backend, jitlink, total)
+
+Also scans production C++ under `expression/` and `executor/` for
+`MemoryEffects::unknown`, and optionally records auxiliary `llvm-mca-23`
+throughput summaries (`--mca`).
+
+Pass labeled dump dirs to evaluate all corpora in one run:
+  --dump-dir jit_test=/path/to/jt --dump-dir sql=/path/to/sql \\
+  --dump-dir tpcds=/path/to/tpcds --dump-dir const_div=/path/to/q3
+Or pass a single unlabeled `--dump-dir /path` (label `default`) with optional
+`--scope {all,jit_test,sql,tpcds,const_div}`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import dataclasses
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any, Iterable
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+  sys.path.insert(0, str(SCRIPT_DIR))
+import check_wiring as cw  # noqa: E402
+
+ROOT = SCRIPT_DIR.parent
+GATES = ("G0", "G1", "G2", "G3", "G4", "G5")
+SCOPES = ("all", "jit_test", "sql", "tpcds", "const_div")
+COMPILE_STAGES = ("tm", "ir_build", "verify", "middle_end", "backend", "jitlink", "total")
+
+# Explicit allowlist for genuinely opaque external helpers retaining
+# `MemoryEffects::unknown()` at G1+ (entries are `rel_path:line_hint` or
+# `rel_path` counts; must stay empty unless reviewed and justified).
+JUSTIFIED_MEMORY_EFFECTS_UNKNOWN: dict[str, int] = {}
+
+# ---------------------------------------------------------------------------
+# LLVM IR regexes
+# ---------------------------------------------------------------------------
+
+_TAG_SEQ_RE = re.compile(r"^(.+)-(\d+)\.ll$")
+_VEC_TYPE_RE = re.compile(r"<(?:vscale x )?(\d+) x (?:i\d+|double|float|half|ptr)>")
+_INTTOPTR_RE = re.compile(r"\binttoptr\b")
+_PTRTOINT_RE = re.compile(r"\bptrtoint\b")
+_ALLOCA_RE = re.compile(r"\balloca\b")
+_WITH_OVF_RE = re.compile(r"\bllvm\.[su](?:add|sub|mul)\.with\.overflow\b")
+_MASKED_IO_RE = re.compile(r"\bllvm\.masked\.(?:load|store|gather|scatter)\b")
+_COMPRESSSTORE_RE = re.compile(r"\bllvm\.masked\.compressstore\b")
+_BM_SCAN_LABEL_RE = re.compile(r"^bm\.scan[^\s:]*:", re.M)
+_BM_SCAN_B_RE = re.compile(r"bm\.scan\.b")
+_NULL_RMW_LABEL_RE = re.compile(r"^(?:nb\.z|vn\.z|vn\.hi)(?:[.\d][^\s:]*)?:", re.M)
+_DEREF_PARAM_RE = re.compile(r"\bdereferenceable(?:_or_null)?\s*\(\s*\d+\s*\)")
+_DEREF_ASSUME_RE = re.compile(r'"dereferenceable(?:_or_null)?"\s*\(')
+_DEREF_MD_RE = re.compile(r"!dereferenceable(?:_or_null)?\b")
+_TARGET_FEATURES_RE = re.compile(r'"target-features"="([^"]*)"')
+_TARGET_CPU_RE = re.compile(r'"target-cpu"="([^"]*)"')
+
+# Strictly forbidden fast-math flags (plan §1: NO fast/reassoc/contract/nsz).
+_FORBIDDEN_FMF = frozenset({"fast", "reassoc", "contract", "nsz"})
+_FMF_INST_RE = re.compile(
+    r"\b(?:fadd|fsub|fmul|fdiv|frem|fneg|fcmp|select|phi|call)\s+"
+    r"((?:(?:nnan|ninf|nsz|arcp|contract|afn|reassoc|fast)\s+)+)"
+)
+_FMF_ATTR_RE = re.compile(
+    r'"(?:unsafe-fp-math|no-signed-zeros-fp-math|allow-reassoc)"="true"'
+    r'|"fp-contract"="fast"'
+)
+
+# Constant-RHS integer division/remainder in LLVM IR (for spotting const-div
+# modules even without a dedicated --dump-dir const_div=...).
+_CONST_DIV_IR_RE = re.compile(
+    r"\b(?:sdiv|srem|udiv|urem)\s+(?:exact\s+)?"
+    r"(?:i\d+|<\d+ x i\d+>)\s+[^,\n]+,\s*"
+    r"(?:-?\d+\b|splat\s*\(\s*i\d+\s+-?\d+\s*\)|<[^>]*\bi\d+\s+-?\d+[^>]*>)"
+)
+
+_DEFINE_FN_RE = re.compile(
+    r"^define\s+[^\n]*?@(?:\"([^\"]+)\"|([A-Za-z0-9_.$]+))\s*\([^\n]*\{\s*(?:;[^\n]*)?$",
+    re.M,
+)
+_LSHR6_RE = re.compile(r"(%[A-Za-z0-9_.$]+)\s*=\s*lshr\s+(?:exact\s+)?i64\s+[^,\n]+,\s*6\b")
+_GEP_I64_RE = re.compile(
+    r"(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*"
+    r"(?:i64|\[\s*8\s+x\s+i8\s*\]),\s*ptr\s+(%[A-Za-z0-9_.$]+),\s*i64\s+(%[A-Za-z0-9_.$]+)"
+)
+_LOAD_I64_RE = re.compile(r"=\s*load\s+(?:atomic\s+)?i64,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
+_STORE_I64_RE = re.compile(r"\bstore\s+(?:atomic\s+)?i64\s+[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
+
+_COLD_FN_SUFFIX_RE = re.compile(r"(?:_cold|_warm|_gen|_replay|_fallback|_slow)$")
+_MANGLE_SUFFIX_RE = re.compile(r"\$tl\d+$")
+
+# ---------------------------------------------------------------------------
+# llvm-objdump regexes
+# ---------------------------------------------------------------------------
+
+_SECTION_HDR_RE = re.compile(r"^Disassembly of section\s+(\S+):")
+_OBJ_FN_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
+_OBJ_INSN_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+)+\s*([A-Za-z][A-Za-z0-9.]*)(?:\s+(.*))?$"
+)
+_OBJ_RELOC_RE = re.compile(r"^\s+[0-9a-fA-F]+:\s+(R_[A-Z0-9_]+)\s+(\S+)")
+_RSP_MEM_RE = re.compile(r"\(%rsp(?:,|\))")
+_ZMM_RE = re.compile(r"%zmm\d+\b")
+_YMM_RE = re.compile(r"%ymm\d+\b")
+_IDIV_RE = re.compile(r"^idiv[bwlq]?$")
+_UDIV_RE = re.compile(r"^div[bwlq]?$")
+_MOVABS_RE = re.compile(r"^movabs[bwlq]?$")
+_VPCOMPRESS_RE = re.compile(r"^vpcompress[bwdq]$")
+_NEON_VEC_RE = re.compile(r"\bv\d+\.(?:16b|8b|8h|4h|4s|2s|2d)\b")
+_MEM_EFFECTS_UNKNOWN_RE = re.compile(r"\bMemoryEffects::unknown\s*\(")
+
+
+def is_hot_function(name: str) -> bool:
+  """Return True if a JIT function name represents a hot (non-cold/warm/gen) fn."""
+  base = _MANGLE_SUFFIX_RE.sub("", name)
+  if _COLD_FN_SUFFIX_RE.search(base):
+    return False
+  return True
+
+
+def _iter_ir_functions(ir: str) -> Iterable[tuple[str, str]]:
+  """Yield `(fn_name, body_text)` for each `define` in an LLVM IR module."""
+  for m in _DEFINE_FN_RE.finditer(ir):
+    name = m.group(1) or m.group(2)
+    start = m.end()
+    end = ir.find("\n}", start)
+    body = ir[start:end if end >= 0 else len(ir)]
+    yield name, body
+
+
+def _count_forbidden_fmf(ir: str) -> int:
+  count = len(_FMF_ATTR_RE.findall(ir))
+  for m in _FMF_INST_RE.finditer(ir):
+    flags = m.group(1).split()
+    if any(f in _FORBIDDEN_FMF for f in flags):
+      count += 1
+  return count
+
+
+def _count_null_rmw_in_fn(body: str) -> int:
+  """Count output null-bitmap RMW sites inside a non-group_agg hot function.
+
+  Detects both the legacy `nb.z` / `vn.z` / `vn.hi` basic-block labels and
+  structural `load i64` + `store i64` to the same `lshr ..., 6`-indexed
+  `getelementptr i64` pointer (so renaming labels cannot bypass the gate).
+  """
+  label_hits = len(_NULL_RMW_LABEL_RE.findall(body))
+  lshr6_vars = set(_LSHR6_RE.findall(body))
+  if not lshr6_vars:
+    return label_hits
+  word_ptrs: set[str] = set()
+  for dst, _base, idx in _GEP_I64_RE.findall(body):
+    if idx in lshr6_vars:
+      word_ptrs.add(dst)
+  if not word_ptrs:
+    return label_hits
+  loaded = set(_LOAD_I64_RE.findall(body))
+  stored = set(_STORE_I64_RE.findall(body))
+  struct_hits = len(word_ptrs & loaded & stored)
+  return max(label_hits, struct_hits)
+
+
+def _count_deref(ir: str) -> tuple[int, int, int]:
+  """Return `(param_attrs, assume_bundles, load_md)` dereferenceable counts."""
+  return (
+      len(_DEREF_PARAM_RE.findall(ir)),
+      len(_DEREF_ASSUME_RE.findall(ir)),
+      len(_DEREF_MD_RE.findall(ir)),
+  )
+
+
+def _has_vector_type(ir: str) -> bool:
+  for m in _VEC_TYPE_RE.finditer(ir):
+    if int(m.group(1)) >= 2:
+      return True
+  return False
+
+
+def parse_ir_module(
+    tag: str,
+    post_ir: str,
+    pre_ir: str | None = None,
+) -> dict[str, Any]:
+  """Parse a single `.ll` (and optional `.pre.ll`) module into metric counts."""
+  is_group_agg = "group_agg" in tag
+  post_vec = _has_vector_type(post_ir)
+  pre_vec = _has_vector_type(pre_ir) if pre_ir is not None else False
+
+  fmf_post = _count_forbidden_fmf(post_ir)
+  fmf_pre = _count_forbidden_fmf(pre_ir) if pre_ir is not None else 0
+
+  inttoptr_post = len(_INTTOPTR_RE.findall(post_ir))
+  inttoptr_pre = len(_INTTOPTR_RE.findall(pre_ir)) if pre_ir is not None else 0
+
+  bm_scan_labels = len(_BM_SCAN_LABEL_RE.findall(post_ir))
+  bm_scan_b = len(_BM_SCAN_B_RE.findall(post_ir))
+  bm_scan_pre = len(_BM_SCAN_LABEL_RE.findall(pre_ir)) if pre_ir is not None else 0
+
+  # Per jit-core contract (#18.2), group_agg `state_buf` `non_empty_bit`
+  # updates are aggregate-state RMW, not output null-bitmap RMW.
+  null_rmw_hot = 0
+  if not is_group_agg:
+    for fn_name, body in _iter_ir_functions(post_ir):
+      if is_hot_function(fn_name):
+        null_rmw_hot += _count_null_rmw_in_fn(body)
+
+  post_dp, post_da, post_dm = _count_deref(post_ir)
+  post_deref_total = post_dp + post_da + post_dm
+  if pre_ir is not None:
+    pre_dp, pre_da, pre_dm = _count_deref(pre_ir)
+    # Avoid double-counting when a module carries both inner-fn param attrs and
+    # mirrored `llvm.assume` / `!dereferenceable` metadata before inlining.
+    pre_deref_eff = max(pre_dp, pre_da + pre_dm)
+    deref_drop = max(0, pre_deref_eff - post_deref_total)
+    deref_dropped_module = int(pre_deref_eff > 0 and post_deref_total == 0)
+  else:
+    pre_deref_eff = 0
+    deref_drop = 0
+    deref_dropped_module = 0
+
+  has_avx512f = False
+  for fm in _TARGET_FEATURES_RE.finditer(post_ir):
+    feats = {f.strip() for f in fm.group(1).split(",")}
+    if "+avx512f" in feats:
+      has_avx512f = True
+      break
+  cpu_m = _TARGET_CPU_RE.search(post_ir)
+  target_cpu = cpu_m.group(1) if cpu_m else ""
+
+  return {
+      "tag": tag,
+      "has_pre": pre_ir is not None,
+      "pre_vec": pre_vec,
+      "post_vec": post_vec,
+      "fmf_pre": fmf_pre,
+      "fmf_post": fmf_post,
+      "inttoptr_pre": inttoptr_pre,
+      "inttoptr_post": inttoptr_post,
+      "ptrtoint_pre": len(_PTRTOINT_RE.findall(pre_ir)) if pre_ir is not None else 0,
+      "ptrtoint_post": len(_PTRTOINT_RE.findall(post_ir)),
+      "alloca_post": len(_ALLOCA_RE.findall(post_ir)),
+      "with_overflow_post": len(_WITH_OVF_RE.findall(post_ir)),
+      "masked_io_post": len(_MASKED_IO_RE.findall(post_ir)),
+      "compressstore_post": len(_COMPRESSSTORE_RE.findall(post_ir)),
+      "bm_scan_pre": bm_scan_pre,
+      "bm_scan_labels": bm_scan_labels,
+      "bm_scan_b": bm_scan_b,
+      "null_rmw_hot": null_rmw_hot,
+      "deref_pre": pre_deref_eff,
+      "deref_post": post_deref_total,
+      "deref_drop": deref_drop,
+      "deref_dropped_module": deref_dropped_module,
+      "has_const_div_ir": bool(
+          _CONST_DIV_IR_RE.search(post_ir)
+          or (pre_ir is not None and _CONST_DIV_IR_RE.search(pre_ir))
+      ),
+      "has_avx512f": has_avx512f,
+      "target_cpu": target_cpu,
+  }
+
+
+def parse_objdump_text(disasm: str) -> dict[str, Any]:
+  """Parse `llvm-objdump -d -r` output for a single `.o` file."""
+  cur_section = ""
+  cur_fn: str | None = None
+  ltext_sections: set[str] = set()
+  fn_stats: dict[str, dict[str, Any]] = {}
+  prev_was_movabs = False
+  movabs_total = 0
+  movabs_relocs = 0
+  abs64_relocs = 0
+  idiv_total = 0
+  udiv_total = 0
+  vpcompress_total = 0
+  zmm_insns = 0
+  ymm_insns = 0
+  neon_insns = 0
+  fn_asm: dict[str, list[str]] = defaultdict(list)
+
+  for line in disasm.splitlines():
+    sm = _SECTION_HDR_RE.match(line)
+    if sm:
+      cur_section = sm.group(1)
+      cur_fn = None
+      prev_was_movabs = False
+      if cur_section == ".ltext" or cur_section.startswith(".ltext."):
+        ltext_sections.add(cur_section)
+      continue
+
+    fm = _OBJ_FN_RE.match(line)
+    if fm:
+      cur_fn = fm.group(1)
+      prev_was_movabs = False
+      fn_stats.setdefault(cur_fn, {
+          "name": cur_fn,
+          "section": cur_section,
+          "hot": is_hot_function(cur_fn),
+          "insns": 0,
+          "rsp_refs": 0,
+          "idiv": 0,
+          "vpcompress": 0,
+          "zmm": 0,
+          "ymm": 0,
+      })
+      continue
+
+    rm = _OBJ_RELOC_RE.match(line)
+    if rm:
+      rtype = rm.group(1)
+      if rtype in ("R_X86_64_64", "R_AARCH64_ABS64"):
+        abs64_relocs += 1
+        if prev_was_movabs:
+          movabs_relocs += 1
+      elif prev_was_movabs:
+        movabs_relocs += 1
+      continue
+
+    im = _OBJ_INSN_RE.match(line)
+    if im and cur_fn is not None:
+      mnem = im.group(1).lower()
+      ops = im.group(2) or ""
+      # Strip trailing objdump `# ...` comment when scanning operands.
+      ops_clean = ops.split("#", 1)[0].strip()
+      st = fn_stats[cur_fn]
+      st["insns"] += 1
+      if _RSP_MEM_RE.search(ops_clean):
+        st["rsp_refs"] += 1
+      if _IDIV_RE.match(mnem):
+        st["idiv"] += 1
+        idiv_total += 1
+      elif _UDIV_RE.match(mnem):
+        udiv_total += 1
+      if _VPCOMPRESS_RE.match(mnem):
+        st["vpcompress"] += 1
+        vpcompress_total += 1
+      if _ZMM_RE.search(ops_clean):
+        st["zmm"] += 1
+        zmm_insns += 1
+      elif _YMM_RE.search(ops_clean):
+        st["ymm"] += 1
+        ymm_insns += 1
+      elif _NEON_VEC_RE.search(ops_clean):
+        neon_insns += 1
+      if _MOVABS_RE.match(mnem):
+        movabs_total += 1
+        prev_was_movabs = True
+      else:
+        prev_was_movabs = False
+      # Keep clean AT&T instruction text for optional llvm-mca (skip calls/rets/labels).
+      if mnem not in ("callq", "call", "retq", "ret", "endbr64", "ud2"):
+        fn_asm[cur_fn].append(f"{mnem} {ops_clean}".strip())
+    elif line.strip():
+      prev_was_movabs = False
+
+  hot_insns = sum(s["insns"] for s in fn_stats.values() if s["hot"])
+  hot_rsp = sum(s["rsp_refs"] for s in fn_stats.values() if s["hot"])
+  total_insns = sum(s["insns"] for s in fn_stats.values())
+  has_simd = (zmm_insns + ymm_insns + neon_insns) > 0
+
+  return {
+      "has_ltext": bool(ltext_sections),
+      "ltext_sections": sorted(ltext_sections),
+      "total_insns": total_insns,
+      "hot_insns": hot_insns,
+      "hot_rsp_refs": hot_rsp,
+      "movabs_total": movabs_total,
+      "movabs_relocs": movabs_relocs,
+      "abs64_relocs": abs64_relocs,
+      "idiv": idiv_total,
+      "udiv": udiv_total,
+      "vpcompress": vpcompress_total,
+      "zmm_insns": zmm_insns,
+      "ymm_insns": ymm_insns,
+      "neon_insns": neon_insns,
+      "has_simd": has_simd,
+      "functions": list(fn_stats.values()),
+      "_fn_asm": dict(fn_asm),
+  }
+
+
+def _run_objdump(objdump_bin: str, obj_path: Path) -> str:
+  proc = subprocess.run(
+      [objdump_bin, "-d", "-r", str(obj_path)],
+      capture_output=True,
+      text=True,
+      check=True,
+      timeout=30,
+  )
+  return proc.stdout
+
+
+def _run_mca_summary(
+    mca_bin: str, asm_lines: list[str], mcpu: str
+) -> dict[str, Any] | None:
+  """Run `llvm-mca` on a function's straight-line/filtered asm (best-effort)."""
+  # Strip RIP-relative/symbolic branch targets that llvm-mca can't assemble.
+  filtered = [
+      ln for ln in asm_lines
+      if not re.match(r"^(?:j[a-z]+|loop\w*)\b", ln) and "<" not in ln
+  ]
+  if not filtered:
+    return None
+  cmd = [mca_bin, "--all-views=false", "--summary-view"]
+  if mcpu:
+    cmd.append(f"-mcpu={mcpu}")
+  try:
+    proc = subprocess.run(
+        cmd,
+        input="\n".join(filtered[:500]) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return None
+  if proc.returncode != 0:
+    return None
+  out: dict[str, Any] = {}
+  for key, pat in (
+      ("instructions", r"Instructions:\s+(\d+)"),
+      ("total_cycles", r"Total Cycles:\s+(\d+)"),
+      ("total_uops", r"Total uOps:\s+(\d+)"),
+      ("ipc", r"IPC:\s+([0-9.]+)"),
+      ("block_rthroughput", r"Block RThroughput:\s+([0-9.]+)"),
+  ):
+    m = re.search(pat, proc.stdout)
+    if m:
+      val = m.group(1)
+      out[key] = float(val) if "." in val else int(val)
+  return out or None
+
+
+# ---------------------------------------------------------------------------
+# JIT stats JSON / JSONL parsing
+# ---------------------------------------------------------------------------
+
+
+def _percentile(vals: list[float], pct: float) -> float:
+  if not vals:
+    return 0.0
+  s = sorted(vals)
+  if len(s) == 1:
+    return s[0]
+  idx = (pct / 100.0) * (len(s) - 1)
+  lo = int(math.floor(idx))
+  hi = int(math.ceil(idx))
+  frac = idx - lo
+  return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def _summarize_compile_ms(records: list[dict[str, Any]]) -> dict[str, Any]:
+  by_stage: dict[str, list[float]] = {k: [] for k in COMPILE_STAGES}
+  for rec in records:
+    cu = rec.get("compile_us")
+    if not isinstance(cu, dict):
+      continue
+    stage_sum = 0.0
+    for k in COMPILE_STAGES[:-1]:
+      v = float(cu.get(k, 0.0)) / 1000.0
+      by_stage[k].append(v)
+      stage_sum += v
+    tot = float(cu["total"]) / 1000.0 if "total" in cu else stage_sum
+    by_stage["total"].append(tot)
+  total_sum = sum(by_stage["total"])
+  out: dict[str, Any] = {"count": len(by_stage["total"]), "stages_ms": {}}
+  for k in COMPILE_STAGES:
+    vs = by_stage[k]
+    s = sum(vs)
+    out["stages_ms"][k] = {
+        "sum": round(s, 4),
+        "mean": round(s / len(vs), 4) if vs else 0.0,
+        "p50": round(_percentile(vs, 50.0), 4),
+        "p90": round(_percentile(vs, 90.0), 4),
+        "max": round(max(vs), 4) if vs else 0.0,
+        "pct_of_total": round(100.0 * s / total_sum, 2) if total_sum > 0 else 0.0,
+    }
+  return out
+
+
+def load_jit_stats(paths: Iterable[Path]) -> dict[str, Any]:
+  """Load `jit_stats*.json` / `*.jsonl` files and aggregate per-kernel stats."""
+  files_read = 0
+  # Merge duplicate kernel entries (same (file_or_pid, name)) by summing.
+  merged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+  kernels: list[dict[str, Any]] = []
+
+  def _add_kernel(rec: Any, source_id: str, outer_pid: Any = None) -> None:
+    if not isinstance(rec, dict):
+      return
+    name = str(rec.get("name", ""))
+    if not name:
+      kernels.append(dict(rec))
+      return
+    pid = rec.get("pid") if rec.get("pid") is not None else outer_pid
+    key = (f"pid:{pid}" if pid is not None else f"file:{source_id}", name)
+    prev = merged_by_key.get(key)
+    if prev is None:
+      copy = dict(rec)
+      if isinstance(rec.get("compile_us"), dict):
+        copy["compile_us"] = dict(rec["compile_us"])
+      merged_by_key[key] = copy
+      kernels.append(copy)
+      return
+    prev["compiled"] = int(prev.get("compiled", 0)) + int(rec.get("compiled", 0))
+    prev["executed"] = int(prev.get("executed", 0)) + int(rec.get("executed", 0))
+    if "rows" in rec or "rows" in prev:
+      prev["rows"] = int(prev.get("rows", 0)) + int(rec.get("rows", 0))
+    if not prev.get("tag") and rec.get("tag"):
+      prev["tag"] = rec["tag"]
+    if not prev.get("tier") and rec.get("tier"):
+      prev["tier"] = rec["tier"]
+    cu = rec.get("compile_us")
+    if isinstance(cu, dict):
+      pcu = prev.get("compile_us")
+      if not isinstance(pcu, dict):
+        prev["compile_us"] = dict(cu)
+      else:
+        for sk, sv in cu.items():
+          pcu[sk] = float(pcu.get(sk, 0.0)) + float(sv)
+
+  for p in sorted(set(paths)):
+    if not p.is_file():
+      continue
+    text = p.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+      continue
+    files_read += 1
+    src_id = str(p)
+    if p.suffix == ".jsonl":
+      for line in text.splitlines():
+        line = line.strip()
+        if line:
+          obj = json.loads(line)
+          if isinstance(obj, dict):
+            if "kernels" in obj and isinstance(obj["kernels"], list):
+              for rec in obj["kernels"]:
+                _add_kernel(rec, src_id, obj.get("pid"))
+            else:
+              _add_kernel(obj, src_id)
+    else:
+      obj = json.loads(text)
+      if isinstance(obj, dict) and isinstance(obj.get("kernels"), list):
+        for rec in obj["kernels"]:
+          _add_kernel(rec, src_id, obj.get("pid"))
+      elif isinstance(obj, list):
+        for rec in obj:
+          _add_kernel(rec, src_id)
+      elif isinstance(obj, dict) and "compiled" in obj:
+        _add_kernel(obj, src_id)
+
+  dead_kernels: list[dict[str, Any]] = []
+  total_compiled = 0
+  total_executed = 0
+  by_tier: dict[str, list[dict[str, Any]]] = defaultdict(list)
+  for k in kernels:
+    comp = int(k.get("compiled", 0))
+    exe = int(k.get("executed", 0))
+    total_compiled += comp
+    total_executed += exe
+    if comp > 0 and exe == 0:
+      dead_kernels.append({
+          "name": str(k.get("name", "")),
+          "tag": str(k.get("tag", "")),
+          "tier": str(k.get("tier", "")),
+          "compiled": comp,
+          "executed": exe,
+      })
+    tier = str(k.get("tier", "unknown")).upper()
+    by_tier[tier].append(k)
+
+  compile_overall = _summarize_compile_ms(kernels)
+  compile_by_tier = {t: _summarize_compile_ms(rs) for t, rs in sorted(by_tier.items())}
+
+  # Q13b indicator: Tier A verifyModule > 20% of total AND > 0.3 ms (mean or p50).
+  tier_a = compile_by_tier.get("A")
+  q13b_relax_candidate = False
+  if tier_a and tier_a["count"] > 0:
+    vs = tier_a["stages_ms"]["verify"]
+    q13b_relax_candidate = vs["pct_of_total"] > 20.0 and vs["mean"] > 0.3
+
+  return {
+      "files_read": files_read,
+      "kernel_records": len(kernels),
+      "total_compiled": total_compiled,
+      "total_executed": total_executed,
+      "dead_compile_count": len(dead_kernels),
+      "dead_compiles": dead_kernels,
+      "compile_ms": compile_overall,
+      "compile_ms_by_tier": compile_by_tier,
+      "q13b_verify_relax_candidate": q13b_relax_candidate,
+  }
+
+
+# ---------------------------------------------------------------------------
+# Source scan: MemoryEffects::unknown
+# ---------------------------------------------------------------------------
+
+
+def scan_memory_effects_unknown(root: Path) -> dict[str, Any]:
+  """Count `MemoryEffects::unknown(` in production C++ under expression/ & executor/."""
+  by_file: dict[str, int] = {}
+  prod_files, _ = cw.discover_cpp_files(root)
+  for rel in prod_files:
+    if not (rel.startswith("expression/") or rel.startswith("executor/")):
+      continue
+    raw = (root / rel).read_text(encoding="utf-8", errors="replace")
+    if "MemoryEffects::unknown" not in raw:
+      continue
+    stripped = cw.strip_comments_and_strings(raw)
+    n = len(_MEM_EFFECTS_UNKNOWN_RE.findall(stripped))
+    if n:
+      by_file[rel] = n
+  total = sum(by_file.values())
+  unjustified = sum(
+      max(0, n - JUSTIFIED_MEMORY_EFFECTS_UNKNOWN.get(rel, 0))
+      for rel, n in by_file.items()
+  )
+  return {
+      "total": total,
+      "unjustified": unjustified,
+      "by_file": dict(sorted(by_file.items())),
+  }
+
+
+# ---------------------------------------------------------------------------
+# Corpus analysis
+# ---------------------------------------------------------------------------
+
+
+def analyze_dump_dir(
+    label: str,
+    dump_dir: Path,
+    *,
+    objdump_bin: str | None = None,
+    mca_bin: str | None = None,
+    mca_limit: int = 5,
+    extra_stats_paths: Iterable[Path] = (),
+) -> dict[str, Any]:
+  """Analyze one `TINYLAMB_JIT_DUMP_DIR` directory."""
+  ll_files = sorted(
+      p for p in dump_dir.glob("*.ll")
+      if p.is_file() and not p.name.endswith(".pre.ll")
+  )
+  by_tag: dict[str, Counter[str]] = defaultdict(Counter)
+  totals: Counter[str] = Counter()
+  has_avx512f = False
+  target_cpu = ""
+  hot_fns: list[dict[str, Any]] = []
+  mca_candidates: list[tuple[int, str, list[str], str]] = []
+  obj_files_seen = 0
+  obj_files_parsed = 0
+  const_div_ir_idiv = 0
+
+  for ll_path in ll_files:
+    m = _TAG_SEQ_RE.match(ll_path.name)
+    tag = m.group(1) if m else ll_path.stem
+    stem = ll_path.name[:-3]
+    pre_path = dump_dir / f"{stem}.pre.ll"
+    obj_path = dump_dir / f"{stem}.o"
+
+    post_ir = ll_path.read_text(encoding="utf-8", errors="replace")
+    pre_ir = (
+        pre_path.read_text(encoding="utf-8", errors="replace")
+        if pre_path.is_file()
+        else None
+    )
+    ir_m = parse_ir_module(tag, post_ir, pre_ir)
+    has_avx512f = has_avx512f or ir_m["has_avx512f"]
+    if not target_cpu and ir_m["target_cpu"]:
+      target_cpu = ir_m["target_cpu"]
+
+    tc = by_tag[tag]
+    tc["files"] += 1
+    tc["pre_files"] += int(ir_m["has_pre"])
+    tc["pre_vec_files"] += int(ir_m["pre_vec"])
+    tc["vec_files"] += int(ir_m["post_vec"])
+
+    totals["modules"] += 1
+    totals["pre_modules"] += int(ir_m["has_pre"])
+    totals["vec_files"] += int(ir_m["post_vec"])
+    totals["fmf_violations"] += ir_m["fmf_pre"] + ir_m["fmf_post"]
+    totals["inttoptr_pre"] += ir_m["inttoptr_pre"]
+    totals["inttoptr_post"] += ir_m["inttoptr_post"]
+    totals["ptrtoint_pre"] += ir_m["ptrtoint_pre"]
+    totals["ptrtoint_post"] += ir_m["ptrtoint_post"]
+    totals["alloca_post"] += ir_m["alloca_post"]
+    totals["with_overflow_post"] += ir_m["with_overflow_post"]
+    totals["masked_io_post"] += ir_m["masked_io_post"]
+    totals["compressstore_post"] += ir_m["compressstore_post"]
+    totals["bm_scan_pre"] += ir_m["bm_scan_pre"]
+    totals["bm_scan_labels"] += ir_m["bm_scan_labels"]
+    totals["bm_scan_b"] += ir_m["bm_scan_b"]
+    totals["null_rmw_hot"] += ir_m["null_rmw_hot"]
+    totals["deref_pre"] += ir_m["deref_pre"]
+    totals["deref_post"] += ir_m["deref_post"]
+    totals["deref_drop"] += ir_m["deref_drop"]
+    totals["deref_dropped_modules"] += ir_m["deref_dropped_module"]
+
+    if obj_path.is_file():
+      obj_files_seen += 1
+      if objdump_bin:
+        disasm = _run_objdump(objdump_bin, obj_path)
+        om = parse_objdump_text(disasm)
+        obj_files_parsed += 1
+        tc["obj_files"] += 1
+        tc["obj_simd_files"] += int(om["has_simd"])
+        totals["ltext_files"] += int(om["has_ltext"])
+        totals["total_insns"] += om["total_insns"]
+        totals["hot_insns"] += om["hot_insns"]
+        totals["hot_rsp_refs"] += om["hot_rsp_refs"]
+        totals["movabs_total"] += om["movabs_total"]
+        totals["movabs_relocs"] += om["movabs_relocs"]
+        totals["abs64_relocs"] += om["abs64_relocs"]
+        totals["idiv"] += om["idiv"]
+        totals["udiv"] += om["udiv"]
+        totals["vpcompress"] += om["vpcompress"]
+        totals["zmm_insns"] += om["zmm_insns"]
+        totals["ymm_insns"] += om["ymm_insns"]
+        totals["neon_insns"] += om["neon_insns"]
+        if ir_m["has_const_div_ir"]:
+          const_div_ir_idiv += om["idiv"]
+        for fn in om["functions"]:
+          if fn["hot"] and fn["insns"] > 0:
+            ratio = fn["rsp_refs"] / fn["insns"]
+            hot_fns.append({
+                "module": stem,
+                "name": fn["name"],
+                "insns": fn["insns"],
+                "rsp_refs": fn["rsp_refs"],
+                "rsp_ratio": round(ratio, 4),
+            })
+            if mca_bin:
+              mca_candidates.append((
+                  fn["insns"],
+                  f"{stem}:{fn['name']}",
+                  om["_fn_asm"].get(fn["name"], []),
+                  ir_m["target_cpu"] or target_cpu,
+              ))
+
+  # Compute scalar_stage vec_files% and group_agg SIMD counts.
+  ss = by_tag.get("tinylamb_scalar_stage", Counter())
+  ss_files = ss["files"]
+  ss_vec = ss["vec_files"]
+  ss_vec_pct = (100.0 * ss_vec / ss_files) if ss_files > 0 else None
+
+  ga = by_tag.get("tinylamb_group_agg", Counter())
+  ga_files = ga["files"]
+  ga_simd = ga["obj_simd_files"] if ga["obj_files"] > 0 else ga["vec_files"]
+
+  hot_insns = totals["hot_insns"]
+  hot_rsp_ratio = (totals["hot_rsp_refs"] / hot_insns) if hot_insns > 0 else None
+  hot_fns.sort(key=lambda x: (x["rsp_ratio"], x["insns"]), reverse=True)
+  eligible_hot_fns = [f for f in hot_fns if f["insns"] >= 20]
+  hot_rsp_max = eligible_hot_fns[0]["rsp_ratio"] if eligible_hot_fns else None
+
+  # Optional llvm-mca auxiliary summary on largest hot functions.
+  mca_summary: list[dict[str, Any]] = []
+  if mca_bin and mca_candidates:
+    mca_candidates.sort(key=lambda x: x[0], reverse=True)
+    for _insns, fn_id, asm_lines, cpu in mca_candidates[:max(0, mca_limit)]:
+      res = _run_mca_summary(mca_bin, asm_lines, cpu)
+      if res is not None:
+        mca_summary.append({"function": fn_id, **res})
+
+  # Collect jit_stats*.json[l] from dump_dir + explicit extras.
+  stat_paths = list(dump_dir.glob("jit_stats*.json")) + list(
+      dump_dir.glob("jit_stats*.jsonl")
+  )
+  stat_paths.extend(extra_stats_paths)
+  jit_stats = load_jit_stats(stat_paths)
+
+  tag_summary = {}
+  for tag, c in sorted(by_tag.items()):
+    f = c["files"]
+    tag_summary[tag] = {
+        **dict(c),
+        "vec_pct": round(100.0 * c["vec_files"] / f, 2) if f else 0.0,
+    }
+
+  deref_pre = totals["deref_pre"]
+  deref_drop_pct = (
+      round(100.0 * totals["deref_drop"] / deref_pre, 2) if deref_pre > 0 else 0.0
+  )
+
+  return {
+      "label": label,
+      "dump_dir": str(dump_dir),
+      "target_cpu": target_cpu,
+      "has_avx512f": has_avx512f,
+      "obj_files_seen": obj_files_seen,
+      "obj_files_parsed": obj_files_parsed,
+      "scalar_stage_files": ss_files,
+      "scalar_stage_vec_files": ss_vec,
+      "scalar_stage_vec_pct": round(ss_vec_pct, 2) if ss_vec_pct is not None else None,
+      "group_agg_files": ga_files,
+      "group_agg_simd_files": ga_simd,
+      "hot_rsp_ratio": round(hot_rsp_ratio, 4) if hot_rsp_ratio is not None else None,
+      "hot_rsp_max_ratio": round(hot_rsp_max, 4) if hot_rsp_max is not None else None,
+      "worst_hot_fns": (eligible_hot_fns or hot_fns)[:5],
+      "const_div_ir_idiv": const_div_ir_idiv,
+      "deref_drop_pct": deref_drop_pct,
+      "totals": {
+          k: totals[k]
+          for k in (
+              "modules", "pre_modules", "vec_files", "fmf_violations",
+              "inttoptr_pre", "inttoptr_post", "ptrtoint_pre", "ptrtoint_post",
+              "alloca_post", "with_overflow_post", "masked_io_post",
+              "compressstore_post", "bm_scan_pre", "bm_scan_labels",
+              "bm_scan_b", "null_rmw_hot", "deref_pre", "deref_post",
+              "deref_drop", "deref_dropped_modules", "ltext_files",
+              "total_insns", "hot_insns", "hot_rsp_refs", "movabs_total",
+              "movabs_relocs", "abs64_relocs", "idiv", "udiv", "vpcompress",
+              "zmm_insns", "ymm_insns", "neon_insns",
+          )
+      },
+      "by_tag": tag_summary,
+      "jit_stats": jit_stats,
+      "mca": mca_summary,
+  }
+
+
+# ---------------------------------------------------------------------------
+# Gate threshold evaluation (plan §7.2)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_gate(
+    gate: str,
+    corpora: dict[str, dict[str, Any]],
+    mem_effects: dict[str, Any] | None,
+    *,
+    scope: str = "all",
+    baseline: dict[str, Any] | None = None,
+    allow_missing_stats: bool = False,
+    check_dead_in_jit_test: bool = False,
+    require_vpcompress: bool = False,
+    strict_per_fn_rsp: bool = False,
+) -> tuple[list[str], list[str]]:
+  """Evaluate plan §7.2 thresholds for `gate` (`G0`..`G5`).
+
+  Returns `(failures, notes)`.
+  """
+  if gate not in GATES:
+    raise ValueError(f"unknown gate: {gate!r} (expected one of {GATES})")
+  g = int(gate[1:])
+  failures: list[str] = []
+  notes: list[str] = []
+  base_corpora = (baseline or {}).get("corpora", {})
+
+  if not corpora:
+    failures.append("no dump directories supplied")
+    return failures, notes
+
+  any_avx512_filter = False
+  total_vpcompress = 0
+
+  for label, c in sorted(corpora.items()):
+    t = c["totals"]
+    bc = base_corpora.get(label)
+    bt = bc.get("totals", {}) if isinstance(bc, dict) else {}
+    eff_scope = label if label in ("jit_test", "sql", "tpcds", "const_div") else scope
+
+    if t["modules"] == 0:
+      failures.append(f"[{label}] 0 .ll modules found in {c['dump_dir']}")
+      continue
+
+    if g >= 1 and c["obj_files_seen"] == 0:
+      failures.append(
+          f"[{label}] 0 .o object files found in {c['dump_dir']} "
+          f"(required at {gate} for .ltext/movabs/rsp/idiv/vpcompress checks)"
+      )
+    elif c["obj_files_seen"] > 0 and c["obj_files_parsed"] == 0:
+      failures.append(
+          f"[{label}] {c['obj_files_seen']} .o file(s) present but llvm-objdump unavailable"
+      )
+
+    # 1. Fast-math flags: strictly 0 at every gate.
+    if t["fmf_violations"] > 0:
+      failures.append(
+          f"[{label}] forbidden fast-math flag(s) (fast/reassoc/contract/nsz): "
+          f"{t['fmf_violations']} != 0"
+      )
+
+    # 2. Dead compiles: compiled > 0 && executed == 0 == 0.
+    js = c["jit_stats"]
+    enforce_dead = (eff_scope != "jit_test") or check_dead_in_jit_test
+    if js["files_read"] == 0:
+      if enforce_dead and not allow_missing_stats:
+        failures.append(
+            f"[{label}] missing jit_stats*.json[l] (cannot verify "
+            "compiled>0 && executed==0; pass --allow-missing-stats only for "
+            "pre-instrumentation dumps)"
+        )
+      else:
+        notes.append(f"[{label}] jit_stats missing (dead-compile check skipped)")
+    elif js["dead_compile_count"] > 0:
+      names = ", ".join(d["name"] for d in js["dead_compiles"][:5])
+      msg = (
+          f"[{label}] compiled>0 && executed==0: {js['dead_compile_count']} "
+          f"kernel(s) ({names})"
+      )
+      if enforce_dead:
+        failures.append(msg)
+      else:
+        notes.append(f"{msg} (jit_test compile-only unit tests noted)")
+
+    # 3. inttoptr: pre == 0 always; post monotonic at G0, 0 at G1+.
+    if t["inttoptr_pre"] > 0:
+      failures.append(f"[{label}] .pre.ll inttoptr={t['inttoptr_pre']} (must be 0)")
+    if g >= 1:
+      if t["inttoptr_post"] > 0:
+        failures.append(f"[{label}] .ll inttoptr={t['inttoptr_post']} (must be 0 at {gate})")
+    elif "inttoptr_post" in bt and t["inttoptr_post"] > bt["inttoptr_post"]:
+      failures.append(
+          f"[{label}] .ll inttoptr regressed: {bt['inttoptr_post']} -> {t['inttoptr_post']}"
+      )
+
+    # 4. bm.scan and null_rmw in hot fns: 0 at G0+.
+    if t["bm_scan_labels"] > 0 or t["bm_scan_b"] > 0 or t.get("bm_scan_pre", 0) > 0:
+      failures.append(
+          f"[{label}] bm.scan present in IR: pre={t.get('bm_scan_pre', 0)} "
+          f"labels={t['bm_scan_labels']} refs={t['bm_scan_b']} "
+          f"(must be 0 at {gate})"
+      )
+    if t["null_rmw_hot"] > 0:
+      failures.append(
+          f"[{label}] null_rmw in hot non-group_agg fns={t['null_rmw_hot']} "
+          f"(must be 0 at {gate})"
+      )
+
+    # 5. dereferenceable drop after inline: record at G0, 0 at G1+.
+    if g >= 1 and (t["deref_drop"] > 0 or t["deref_dropped_modules"] > 0):
+      failures.append(
+          f"[{label}] dereferenceable dropped after inline: "
+          f"pre={t['deref_pre']} post={t['deref_post']} drop={t['deref_drop']} "
+          f"({t['deref_dropped_modules']} module(s) dropped to 0; must be 0 at {gate})"
+      )
+
+    # 6. .ltext and movabs relocations: record at G0, 0 at G1+.
+    if g >= 1 and c["obj_files_parsed"] > 0:
+      if t["ltext_files"] > 0:
+        failures.append(f"[{label}] .ltext object files={t['ltext_files']} (must be 0 at {gate})")
+      if t["movabs_relocs"] > 0:
+        failures.append(f"[{label}] movabs relocations={t['movabs_relocs']} (must be 0 at {gate})")
+
+    # 7. Hot-fn (%rsp) ratio: monotonic non-increasing at G0, < 5% at G1+.
+    rsp = c["hot_rsp_ratio"]
+    if rsp is not None:
+      if g >= 1:
+        if rsp >= 0.05:
+          failures.append(
+              f"[{label}] hot-fn (%rsp) ratio={rsp * 100:.2f}% (must be < 5.00% at {gate})"
+          )
+        if strict_per_fn_rsp and c["hot_rsp_max_ratio"] is not None and c["hot_rsp_max_ratio"] >= 0.05:
+          worst = next(
+              (fn for fn in c["worst_hot_fns"] if fn.get("insns", 0) >= 20),
+              {},
+          )
+          failures.append(
+              f"[{label}] worst hot-fn (%rsp) ratio={c['hot_rsp_max_ratio'] * 100:.2f}% "
+              f"({worst.get('name', '?')}; must be < 5.00% at {gate})"
+          )
+      elif isinstance(bc, dict) and bc.get("hot_rsp_ratio") is not None:
+        if rsp > bc["hot_rsp_ratio"] + 1e-9:
+          failures.append(
+              f"[{label}] hot-fn (%rsp) ratio regressed: "
+              f"{bc['hot_rsp_ratio'] * 100:.2f}% -> {rsp * 100:.2f}%"
+          )
+
+    # 8. scalar_stage vec_files% (jit_test / default-all).
+    if eff_scope in ("jit_test", "all") and c["scalar_stage_files"] > 0:
+      vp = c["scalar_stage_vec_pct"]
+      assert vp is not None
+      if g == 0 and vp < 30.0:
+        failures.append(
+            f"[{label}] scalar_stage vec_files={vp:.2f}% "
+            f"({c['scalar_stage_vec_files']}/{c['scalar_stage_files']}; must be >= 30.0% at G0)"
+        )
+      elif g >= 1 and vp < 50.0:
+        failures.append(
+            f"[{label}] scalar_stage vec_files={vp:.2f}% "
+            f"({c['scalar_stage_vec_files']}/{c['scalar_stage_files']}; must be >= 50.0% at {gate})"
+        )
+      if g >= 2 and isinstance(bc, dict) and bc.get("scalar_stage_vec_pct") is not None:
+        if vp + 1e-9 < bc["scalar_stage_vec_pct"]:
+          failures.append(
+              f"[{label}] scalar_stage vec_files regressed: "
+              f"{bc['scalar_stage_vec_pct']:.2f}% -> {vp:.2f}%"
+          )
+
+    # 9. idiv on const-div / pow2-mod: monotonic at G0, 0 at G1+.
+    if c["obj_files_parsed"] > 0:
+      if eff_scope == "const_div":
+        if g >= 1 and t["idiv"] > 0:
+          failures.append(f"[{label}] const-div/pow2-mod idiv={t['idiv']} (must be 0 at {gate})")
+        elif g == 0 and "idiv" in bt and t["idiv"] > bt["idiv"]:
+          failures.append(f"[{label}] const-div idiv regressed: {bt['idiv']} -> {t['idiv']}")
+      else:
+        cidiv = c["const_div_ir_idiv"]
+        if g >= 1 and cidiv > 0:
+          failures.append(
+              f"[{label}] idiv in modules with constant-RHS div/rem IR={cidiv} "
+              f"(must be 0 at {gate})"
+          )
+        elif g == 0 and isinstance(bc, dict) and "const_div_ir_idiv" in bc:
+          if cidiv > bc["const_div_ir_idiv"]:
+            failures.append(
+                f"[{label}] const_div_ir_idiv regressed: "
+                f"{bc['const_div_ir_idiv']} -> {cidiv}"
+            )
+
+    # 10. tpcds group_agg SIMD: record at G0-G1, > 0 at G2+, monotonic at G3+.
+    if eff_scope in ("tpcds", "all") and c["group_agg_files"] > 0:
+      if g >= 2 and c["group_agg_simd_files"] == 0:
+        failures.append(
+            f"[{label}] group_agg SIMD files=0/{c['group_agg_files']} (must be > 0 at {gate})"
+        )
+      if g >= 3 and isinstance(bc, dict) and bc.get("group_agg_simd_files") is not None:
+        if c["group_agg_simd_files"] < bc["group_agg_simd_files"]:
+          failures.append(
+              f"[{label}] group_agg SIMD files regressed: "
+              f"{bc['group_agg_simd_files']} -> {c['group_agg_simd_files']}"
+          )
+
+    # Track AVX-512 vpcompress across filter-bearing corpora.
+    if eff_scope in ("sql", "jit_test", "all") and c["scalar_stage_files"] > 0 and c["obj_files_parsed"] > 0:
+      if c["has_avx512f"] or require_vpcompress:
+        any_avx512_filter = True
+      total_vpcompress += t["vpcompress"]
+
+  # 11. vpcompress on AVX-512 filter: required at G1+.
+  if g >= 1 and (any_avx512_filter or require_vpcompress) and total_vpcompress == 0:
+    failures.append(
+        f"vpcompress instructions=0 across AVX-512 scalar_stage objects (must be > 0 at {gate})"
+    )
+
+  if "const_div" not in corpora and scope != "const_div" and g >= 1:
+    notes.append(
+        "no dedicated const_div= dump dir supplied; only literal-RHS IR "
+        "const-div idiv was checked (pass --dump-dir const_div=<q3_dir> for "
+        "kFrameSlot const-div/pow2-mod)"
+    )
+
+  # 12. MemoryEffects::unknown (source scan): monotonic at G0, 0 at G1+.
+  if mem_effects is not None:
+    cur_me = int(mem_effects["total"])
+    cur_unj = int(mem_effects["unjustified"])
+    base_me = (baseline or {}).get("memory_effects_unknown", {})
+    if g >= 1:
+      if cur_unj > 0:
+        failures.append(
+            f"MemoryEffects::unknown unjustified={cur_unj} (total={cur_me}; "
+            f"must be 0 at {gate})"
+        )
+    elif isinstance(base_me, dict) and "total" in base_me:
+      if cur_me > int(base_me["total"]):
+        failures.append(
+            f"MemoryEffects::unknown regressed: {base_me['total']} -> {cur_me}"
+        )
+
+  return failures, notes
+
+
+def _parse_dump_dir_arg(raw: str) -> tuple[str, Path]:
+  if "=" in raw:
+    label, path_s = raw.split("=", 1)
+    if label and not Path(raw).exists():
+      return label.strip(), Path(path_s)
+  return "default", Path(raw)
+
+
+def _find_tool(explicit: str | None, candidates: tuple[str, ...]) -> str | None:
+  if explicit:
+    return explicit if (Path(explicit).is_file() or shutil.which(explicit)) else None
+  for cand in candidates:
+    found = shutil.which(cand)
+    if found:
+      return found
+  return None
+
+
+def format_summary(report: dict[str, Any]) -> str:
+  lines: list[str] = []
+  gate = report.get("gate") or "report-only"
+  status = "PASS" if report["ok"] else "FAIL"
+  me = report.get("memory_effects_unknown")
+  me_s = f" | MemoryEffects::unknown={me['total']}" if me is not None else ""
+  lines.append(f"jit-ir-gate [{gate}] {status}{me_s}")
+  for label, c in sorted(report["corpora"].items()):
+    t = c["totals"]
+    js = c["jit_stats"]
+    vp = f"{c['scalar_stage_vec_pct']:.1f}%" if c["scalar_stage_vec_pct"] is not None else "n/a"
+    rsp = f"{c['hot_rsp_ratio'] * 100:.1f}%" if c["hot_rsp_ratio"] is not None else "n/a"
+    dead = (
+        f"{js['dead_compile_count']}/{js['kernel_records']}"
+        if js["files_read"] > 0
+        else "no-stats"
+    )
+    lines.append(
+        f"  [{label}] mods={t['modules']} obj={c['obj_files_parsed']} "
+        f"ss_vec={vp} ({c['scalar_stage_vec_files']}/{c['scalar_stage_files']}) "
+        f"ga_simd={c['group_agg_simd_files']}/{c['group_agg_files']} "
+        f"dead={dead} fmf={t['fmf_violations']} "
+        f"inttoptr={t['inttoptr_pre']}/{t['inttoptr_post']} "
+        f"bm_scan={t['bm_scan_labels']}(b={t['bm_scan_b']}) "
+        f"null_rmw={t['null_rmw_hot']} "
+        f"deref={t['deref_pre']}->{t['deref_post']}(drop={t['deref_drop']}) "
+        f"ltext={t['ltext_files']} movabs_reloc={t['movabs_relocs']} "
+        f"rsp={rsp} idiv={t['idiv']} vpcompress={t['vpcompress']}"
+    )
+    cm = js.get("compile_ms", {})
+    if cm.get("count", 0) > 0:
+      st = cm["stages_ms"]
+      parts = " ".join(
+          f"{k}={st[k]['p50']:.2f}ms({st[k]['pct_of_total']:.0f}%)"
+          for k in COMPILE_STAGES[:-1]
+      )
+      lines.append(
+          f"    compile_ms (n={cm['count']}, total p50={st['total']['p50']:.2f}ms "
+          f"p90={st['total']['p90']:.2f}ms): {parts}"
+      )
+  for note in report.get("notes", []):
+    lines.append(f"  note: {note}")
+  for err in report.get("failures", []):
+    lines.append(f"  FAIL: {err}")
+  return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+  parser = argparse.ArgumentParser(
+      description="LLVM IR, object disassembly, and JIT stats gate (plan §7.2)."
+  )
+  parser.add_argument(
+      "--dump-dir",
+      action="append",
+      required=True,
+      help="TINYLAMB_JIT_DUMP_DIR path or `<label>=<path>` (repeatable; labels: "
+      "jit_test, sql, tpcds, const_div, default).",
+  )
+  parser.add_argument(
+      "--stats",
+      action="append",
+      type=Path,
+      default=[],
+      help="Extra jit_stats JSON/JSONL file or directory (requires a single "
+      "--dump-dir; for multiple corpora, place jit_stats*.json[l] inside each "
+      "dump directory).",
+  )
+  parser.add_argument(
+      "--gate",
+      choices=GATES,
+      default=None,
+      help="Enforce plan §7.2 thresholds for this gate (omit for report-only).",
+  )
+  parser.add_argument(
+      "--scope",
+      choices=SCOPES,
+      default="all",
+      help="Metric scope for unlabeled `default` dump dir (default: all).",
+  )
+  parser.add_argument(
+      "--baseline",
+      type=Path,
+      default=None,
+      help="Prior JSON report for monotonic regression checks.",
+  )
+  parser.add_argument("--root", type=Path, default=ROOT, help="Repository root.")
+  parser.add_argument(
+      "--skip-source-scan",
+      action="store_true",
+      help="Skip scanning production C++ for MemoryEffects::unknown.",
+  )
+  parser.add_argument(
+      "--skip-objdump",
+      action="store_true",
+      help="Skip disassembling .o files (IR-only inspection).",
+  )
+  parser.add_argument(
+      "--llvm-objdump",
+      default=None,
+      help="Path to llvm-objdump (default: llvm-objdump-23 / llvm-objdump).",
+  )
+  parser.add_argument(
+      "--mca",
+      action="store_true",
+      help="Record optional llvm-mca-23 summary for largest hot functions.",
+  )
+  parser.add_argument("--llvm-mca", default=None, help="Path to llvm-mca.")
+  parser.add_argument(
+      "--mca-limit",
+      type=int,
+      default=5,
+      help="Max hot functions per corpus to pass to llvm-mca (default: 5).",
+  )
+  parser.add_argument(
+      "--allow-missing-stats",
+      action="store_true",
+      help="Do not fail when jit_stats*.json[l] is absent (pre-P0 dumps only).",
+  )
+  parser.add_argument(
+      "--check-dead-in-jit-test",
+      action="store_true",
+      help="Also fail on compiled>0 && executed==0 inside jit_test-labeled dir.",
+  )
+  parser.add_argument(
+      "--require-vpcompress",
+      action="store_true",
+      help="Require vpcompress > 0 at G1+ even if +avx512f is absent in .ll.",
+  )
+  parser.add_argument(
+      "--strict-per-fn-rsp",
+      action="store_true",
+      help="At G1+, also require every hot fn (>=20 insns) to have (%rsp) < 5%%.",
+  )
+  parser.add_argument(
+      "--json",
+      type=Path,
+      default=None,
+      help="Write machine-readable JSON report to this path.",
+  )
+  args = parser.parse_args(argv)
+
+  objdump_bin = None
+  if not args.skip_objdump:
+    objdump_bin = _find_tool(
+        args.llvm_objdump, ("llvm-objdump-23", "llvm-objdump-21", "llvm-objdump")
+    )
+  mca_bin = None
+  if args.mca:
+    mca_bin = _find_tool(args.llvm_mca, ("llvm-mca-23", "llvm-mca-21", "llvm-mca"))
+
+  if args.stats and len(args.dump_dir) > 1:
+    print(
+        "jit-ir-gate error: --stats cannot be combined with multiple "
+        "--dump-dir arguments; place jit_stats*.json[l] inside each dump dir",
+        file=sys.stderr,
+    )
+    return 2
+
+  extra_stats: list[Path] = []
+  for sp in args.stats:
+    if sp.is_dir():
+      extra_stats.extend(sorted(sp.glob("jit_stats*.json")))
+      extra_stats.extend(sorted(sp.glob("jit_stats*.jsonl")))
+    else:
+      extra_stats.append(sp)
+
+  corpora: dict[str, dict[str, Any]] = {}
+  for raw in args.dump_dir:
+    label, dpath = _parse_dump_dir_arg(raw)
+    if not dpath.is_dir():
+      print(f"jit-ir-gate error: dump dir not found: {dpath}", file=sys.stderr)
+      return 2
+    if label in corpora:
+      print(f"jit-ir-gate error: duplicate dump-dir label {label!r}", file=sys.stderr)
+      return 2
+    corpora[label] = analyze_dump_dir(
+        label,
+        dpath,
+        objdump_bin=objdump_bin,
+        mca_bin=mca_bin,
+        mca_limit=args.mca_limit,
+        extra_stats_paths=extra_stats if len(args.dump_dir) == 1 else (),
+    )
+
+  mem_effects = None if args.skip_source_scan else scan_memory_effects_unknown(args.root)
+  baseline = (
+      json.loads(args.baseline.read_text(encoding="utf-8"))
+      if args.baseline is not None
+      else None
+  )
+
+  failures: list[str] = []
+  notes: list[str] = []
+  if args.gate is not None:
+    failures, notes = evaluate_gate(
+        args.gate,
+        corpora,
+        mem_effects,
+        scope=args.scope,
+        baseline=baseline,
+        allow_missing_stats=args.allow_missing_stats,
+        check_dead_in_jit_test=args.check_dead_in_jit_test,
+        require_vpcompress=args.require_vpcompress,
+        strict_per_fn_rsp=args.strict_per_fn_rsp,
+    )
+
+  report = {
+      "schema": 1,
+      "ok": not failures,
+      "gate": args.gate,
+      "scope": args.scope,
+      "memory_effects_unknown": mem_effects,
+      "corpora": corpora,
+      "notes": notes,
+      "failures": failures,
+  }
+
+  if args.json is not None:
+    args.json.parent.mkdir(parents=True, exist_ok=True)
+    args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+  print(format_summary(report))
+  return 0 if not failures else 1
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())

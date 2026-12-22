@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+#
+# Copyright 2026 KUMAZAKI Hiroki
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+"""Unit tests for scripts/check_jit_ir_gate.py."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+  sys.path.insert(0, str(SCRIPT_DIR))
+
+import check_jit_ir_gate as jg  # noqa: E402
+
+
+def _make_corpus(
+    label: str = "default",
+    *,
+    ss_files: int = 10,
+    ss_vec: int = 6,
+    ga_files: int = 4,
+    ga_simd: int = 2,
+    hot_rsp_ratio: float = 0.02,
+    has_avx512f: bool = True,
+    dead: int = 0,
+    stats_files: int = 1,
+    **total_overrides,
+) -> dict:
+  totals = {
+      "modules": ss_files + ga_files,
+      "pre_modules": ss_files + ga_files,
+      "vec_files": ss_vec + ga_simd,
+      "fmf_violations": 0,
+      "inttoptr_pre": 0,
+      "inttoptr_post": 0,
+      "ptrtoint_pre": 0,
+      "ptrtoint_post": 0,
+      "alloca_post": 0,
+      "with_overflow_post": 0,
+      "masked_io_post": 0,
+      "compressstore_post": 1,
+      "bm_scan_pre": 0,
+      "bm_scan_labels": 0,
+      "bm_scan_b": 0,
+      "null_rmw_hot": 0,
+      "deref_pre": 4,
+      "deref_post": 4,
+      "deref_drop": 0,
+      "deref_dropped_modules": 0,
+      "ltext_files": 0,
+      "total_insns": 200,
+      "hot_insns": 200,
+      "hot_rsp_refs": int(round(200 * hot_rsp_ratio)),
+      "movabs_total": 2,
+      "movabs_relocs": 0,
+      "abs64_relocs": 0,
+      "idiv": 0,
+      "udiv": 0,
+      "vpcompress": 2,
+      "zmm_insns": 10,
+      "ymm_insns": 0,
+      "neon_insns": 0,
+  }
+  totals.update(total_overrides)
+  return {
+      "label": label,
+      "dump_dir": "/tmp/fake",
+      "target_cpu": "icelake-server",
+      "has_avx512f": has_avx512f,
+      "obj_files_seen": 1,
+      "obj_files_parsed": 1,
+      "scalar_stage_files": ss_files,
+      "scalar_stage_vec_files": ss_vec,
+      "scalar_stage_vec_pct": (100.0 * ss_vec / ss_files) if ss_files else None,
+      "group_agg_files": ga_files,
+      "group_agg_simd_files": ga_simd,
+      "hot_rsp_ratio": hot_rsp_ratio,
+      "hot_rsp_max_ratio": hot_rsp_ratio,
+      "worst_hot_fns": [],
+      "const_div_ir_idiv": 0,
+      "deref_drop_pct": 0.0,
+      "totals": totals,
+      "by_tag": {},
+      "jit_stats": {
+          "files_read": stats_files,
+          "kernel_records": 2,
+          "dead_compile_count": dead,
+          "dead_compiles": [
+              {"name": f"k-{i}", "tag": "t", "tier": "A", "compiled": 1, "executed": 0}
+              for i in range(dead)
+          ],
+          "compile_ms": {"count": 0, "stages_ms": {}},
+      },
+      "mca": [],
+  }
+
+
+class CheckJitIrGateTest(unittest.TestCase):
+
+  def test_parse_ir_fmf_null_rmw_bm_scan_and_deref(self):
+    pre_ir = """
+define internal i64 @tinylamb_scalar_stage_inner(ptr dereferenceable(8) %a, ptr dereferenceable(8) %b) {
+entry:
+  ret i64 0
+}
+"""
+    post_ir = """
+define i64 @tinylamb_scalar_stage(ptr %out_nulls, i64 %i, double %x, double %y) #0 {
+entry:
+  %s = fadd nnan reassoc double %x, %y
+  %ok = fadd nnan double %x, %y
+  %v = add <8 x i64> zeroinitializer, zeroinitializer
+  %p = inttoptr i64 %i to ptr
+  %wi = lshr i64 %i, 6
+  %wp = getelementptr inbounds nuw [8 x i8], ptr %out_nulls, i64 %wi
+  %cur = load i64, ptr %wp, align 8
+  %nxt = or i64 %cur, 1
+  store i64 %nxt, ptr %wp, align 8
+  %q = srem i64 %i, 4
+  br label %bm.scan.b
+bm.scan.b:
+  ret i64 %q
+}
+attributes #0 = { "target-cpu"="icelake-server" "target-features"="+avx512f,+avx512vl" }
+"""
+
+    m_stage = jg.parse_ir_module("tinylamb_scalar_stage", post_ir, pre_ir)
+    m_ga = jg.parse_ir_module("tinylamb_group_agg", post_ir, pre_ir)
+
+    self.assertTrue(m_stage["post_vec"])
+    self.assertEqual(m_stage["fmf_post"], 1)
+    self.assertEqual(m_stage["inttoptr_pre"], 0)
+    self.assertEqual(m_stage["inttoptr_post"], 1)
+    self.assertEqual(m_stage["bm_scan_labels"], 1)
+    self.assertEqual(m_stage["null_rmw_hot"], 1)
+    self.assertEqual(m_ga["null_rmw_hot"], 0)
+    self.assertEqual(m_stage["deref_pre"], 2)
+    self.assertEqual(m_stage["deref_post"], 0)
+    self.assertEqual(m_stage["deref_drop"], 2)
+    self.assertEqual(m_stage["deref_dropped_module"], 1)
+    self.assertTrue(m_stage["has_const_div_ir"])
+    self.assertTrue(m_stage["has_avx512f"])
+
+  def test_null_rmw_matches_inlined_llvm23_labels_and_skips_cold_fn(self):
+    post_ir = """
+define i64 @tinylamb_scalar_stage() {
+entry:
+  br label %vn.z.f5.i
+vn.z.f5.i:
+  br label %nb.z.m39.i
+nb.z.m39.i:
+  ret i64 0
+}
+define i64 @tinylamb_scalar_stage_warm() {
+nb.z.f.i:
+  ret i64 0
+}
+"""
+
+    m = jg.parse_ir_module("tinylamb_scalar_stage", post_ir)
+
+    self.assertEqual(m["null_rmw_hot"], 2)
+
+  def test_deref_preserved_via_assume_bundle_no_double_count(self):
+    pre_ir = """
+define internal void @inner(ptr dereferenceable(64) %p) {
+  call void @llvm.assume(i1 true) [ "dereferenceable"(ptr %p, i64 64) ]
+  ret void
+}
+"""
+    post_ir = """
+define void @outer(ptr %p) {
+  call void @llvm.assume(i1 true) [ "dereferenceable"(ptr %p, i64 64) ]
+  ret void
+}
+"""
+
+    m = jg.parse_ir_module("tinylamb_scalar_stage", post_ir, pre_ir)
+
+    self.assertEqual(m["deref_pre"], 1)
+    self.assertEqual(m["deref_post"], 1)
+    self.assertEqual(m["deref_drop"], 0)
+    self.assertEqual(m["deref_dropped_module"], 0)
+
+  def test_parse_objdump_distinguishes_movabs_imm_from_reloc_and_cold_fn(self):
+    disasm = """
+foo.o:	file format elf64-x86-64
+
+Disassembly of section .ltext:
+
+0000000000000000 <tinylamb_scalar_stage_hot$tl0>:
+       0: 48 b9 ab aa aa aa aa aa aa aa\tmovabsq\t$-0x5555555555555555, %rcx # imm
+       a: 48 b8 00 00 00 00 00 00 00 00\tmovabsq\t$0x0, %rax
+\t\t000000000000000c:  R_X86_64_64\tTinylambExactAddBits
+      14: 48 8b 44 24 08               \tmovq\t0x8(%rsp), %rax
+      19: 62 f2 7d 49 8b 07            \tvpcompressd\t%zmm0, (%rdi) {%k1}
+      1f: 48 f7 f9                     \tidivq\t%rcx
+
+0000000000000030 <tinylamb_scalar_stage_cold$tl0>:
+      30: 48 8b 44 24 10               \tmovq\t0x10(%rsp), %rax
+      35: 48 8b 44 24 18               \tmovq\t0x18(%rsp), %rax
+"""
+
+    om = jg.parse_objdump_text(disasm)
+
+    self.assertTrue(om["has_ltext"])
+    self.assertEqual(om["movabs_total"], 2)
+    self.assertEqual(om["movabs_relocs"], 1)
+    self.assertEqual(om["hot_insns"], 5)
+    self.assertEqual(om["hot_rsp_refs"], 1)
+    self.assertEqual(om["total_insns"], 7)
+    self.assertEqual(om["vpcompress"], 1)
+    self.assertEqual(om["idiv"], 1)
+    self.assertEqual(om["zmm_insns"], 1)
+    self.assertTrue(om["has_simd"])
+
+  def test_load_jit_stats_json_and_jsonl_and_q13b(self):
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [
+                  {
+                      "name": "tinylamb_scalar_stage-0",
+                      "tag": "tinylamb_scalar_stage",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 5,
+                      "compile_us": {
+                          "tm": 50,
+                          "ir_build": 100,
+                          "verify": 500,
+                          "middle_end": 200,
+                          "backend": 100,
+                          "jitlink": 50,
+                          "total": 1000,
+                      },
+                  }
+              ],
+          }),
+          encoding="utf-8",
+      )
+      (d / "jit_stats-2.jsonl").write_text(
+          json.dumps({
+              "name": "tinylamb_fused_sum_double-1",
+              "tag": "tinylamb_fused_sum_double",
+              "tier": "B",
+              "compiled": 1,
+              "executed": 0,
+              "compile_us": {"total": 2000},
+          })
+          + "\n",
+          encoding="utf-8",
+      )
+
+      st = jg.load_jit_stats([d / "jit_stats-1.json", d / "jit_stats-2.jsonl"])
+
+      self.assertEqual(st["files_read"], 2)
+      self.assertEqual(st["kernel_records"], 2)
+      self.assertEqual(st["dead_compile_count"], 1)
+      self.assertEqual(st["dead_compiles"][0]["name"], "tinylamb_fused_sum_double-1")
+      self.assertTrue(st["q13b_verify_relax_candidate"])
+      self.assertAlmostEqual(
+          st["compile_ms_by_tier"]["A"]["stages_ms"]["verify"]["pct_of_total"],
+          50.0,
+      )
+
+  def test_evaluate_gate_g0_vs_g1_vs_g2_and_baseline(self):
+    g0_ok = _make_corpus(
+        ss_files=10,
+        ss_vec=3,
+        ga_files=4,
+        ga_simd=0,
+        hot_rsp_ratio=0.20,
+        inttoptr_post=4,
+        deref_drop=2,
+        deref_dropped_modules=1,
+        ltext_files=1,
+        movabs_relocs=3,
+        vpcompress=0,
+    )
+    base = {
+        "corpora": {
+            "default": _make_corpus(hot_rsp_ratio=0.25, inttoptr_post=6),
+        },
+        "memory_effects_unknown": {"total": 17},
+    }
+    me_g0 = {"total": 5, "unjustified": 5}
+
+    f_g0, _ = jg.evaluate_gate("G0", {"default": g0_ok}, me_g0, baseline=base)
+    f_g1, _ = jg.evaluate_gate("G1", {"default": g0_ok}, me_g0)
+    f_g2_clean, _ = jg.evaluate_gate(
+        "G2",
+        {"default": _make_corpus(ga_simd=0)},
+        {"total": 0, "unjustified": 0},
+    )
+    f_missing_stats, _ = jg.evaluate_gate(
+        "G0",
+        {"default": _make_corpus(stats_files=0)},
+        {"total": 0, "unjustified": 0},
+    )
+    f_dead, _ = jg.evaluate_gate(
+        "G0",
+        {"sql": _make_corpus(label="sql", dead=1)},
+        {"total": 0, "unjustified": 0},
+    )
+
+    self.assertEqual(f_g0, [])
+    self.assertTrue(any("inttoptr" in e for e in f_g1))
+    self.assertTrue(any("dereferenceable" in e for e in f_g1))
+    self.assertTrue(any(".ltext" in e for e in f_g1))
+    self.assertTrue(any("movabs" in e for e in f_g1))
+    self.assertTrue(any("(%rsp)" in e for e in f_g1))
+    self.assertTrue(any("vec_files" in e for e in f_g1))
+    self.assertTrue(any("vpcompress" in e for e in f_g1))
+    self.assertTrue(any("MemoryEffects::unknown" in e for e in f_g1))
+    self.assertEqual(len(f_g2_clean), 1)
+    self.assertIn("group_agg SIMD", f_g2_clean[0])
+    self.assertTrue(any("missing jit_stats" in e for e in f_missing_stats))
+    self.assertTrue(any("compiled>0 && executed==0" in e for e in f_dead))
+
+  def test_scan_memory_effects_unknown_ignores_comments_and_tests(self):
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      (root / "expression").mkdir()
+      (root / "expression" / "jit.cpp").write_text(
+          "// MemoryEffects::unknown()\n"
+          "auto x = llvm::MemoryEffects::unknown();\n",
+          encoding="utf-8",
+      )
+      (root / "expression" / "jit_test.cpp").write_text(
+          "auto y = llvm::MemoryEffects::unknown();\n",
+          encoding="utf-8",
+      )
+
+      res = jg.scan_memory_effects_unknown(root)
+
+      self.assertEqual(res["total"], 1)
+      self.assertEqual(res["by_file"], {"expression/jit.cpp": 1})
+
+  def test_struct_define_null_rmw_and_jsonl_merge_and_fail_closed(self):
+    ir = (
+        "define { i64, i1 } @hot_ts128({ ptr, i64 } %s, ptr %bm, i64 %i) {\n"
+        "entry:\n"
+        "  %w = lshr i64 %i, 6\n"
+        "  %p = getelementptr inbounds i64, ptr %bm, i64 %w\n"
+        "  %old = load i64, ptr %p\n"
+        "  %new = or i64 %old, 1\n"
+        "  store i64 %new, ptr %p\n"
+        "  ret { i64, i1 } zeroinitializer\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      jl = root / "jit_stats-1.jsonl"
+      jl.write_text(
+          '{"name":"k-1","tier":"A","compiled":1,"executed":0,"compile_us":{"verify":100,"total":500}}\n'
+          '{"name":"k-1","tier":"A","compiled":0,"executed":3}\n'
+          '{"name":"k-2","tier":"A","compiled":1,"executed":0}\n',
+          encoding="utf-8",
+      )
+      d1 = root / "d1"
+      d2 = root / "d2"
+      d1.mkdir()
+      d2.mkdir()
+
+      ir_m = jg.parse_ir_module("tinylamb_scalar_stage", ir)
+      stats = jg.load_jit_stats([jl])
+      no_obj = _make_corpus()
+      no_obj["obj_files_seen"] = 0
+      no_obj["obj_files_parsed"] = 0
+      f_no_obj, _ = jg.evaluate_gate("G1", {"default": no_obj}, {"total": 0, "unjustified": 0})
+      f_bm_pre, _ = jg.evaluate_gate(
+          "G0", {"default": _make_corpus(bm_scan_pre=1)}, {"total": 0, "unjustified": 0}
+      )
+      rsp_c = _make_corpus(hot_rsp_ratio=0.02)
+      rsp_c["hot_rsp_max_ratio"] = 0.12
+      rsp_c["worst_hot_fns"] = [
+          {"name": "tiny_fn", "insns": 4, "rsp_ratio": 0.50},
+          {"name": "real_hot", "insns": 40, "rsp_ratio": 0.12},
+      ]
+      f_rsp, _ = jg.evaluate_gate(
+          "G1",
+          {"default": rsp_c},
+          {"total": 0, "unjustified": 0},
+          strict_per_fn_rsp=True,
+      )
+      rc_multi = jg.main([
+          "--dump-dir", f"a={d1}",
+          "--dump-dir", f"b={d2}",
+          "--stats", str(jl),
+          "--skip-source-scan",
+      ])
+
+    self.assertGreaterEqual(ir_m["null_rmw_hot"], 1)
+    self.assertEqual(stats["dead_compile_count"], 1)
+    self.assertEqual(stats["dead_compiles"][0]["name"], "k-2")
+    self.assertTrue(any("0 .o object files" in e for e in f_no_obj))
+    self.assertTrue(any("bm.scan" in e for e in f_bm_pre))
+    self.assertTrue(any("real_hot" in e for e in f_rsp))
+    self.assertFalse(any("tiny_fn" in e for e in f_rsp))
+    self.assertEqual(rc_multi, 2)
+
+
+if __name__ == "__main__":
+  unittest.main()
