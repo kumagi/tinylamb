@@ -17673,6 +17673,44 @@ TEST(HighProgramTest, L12PartitionChainBindsVerifiesAndExplains) {
     EXPECT_FALSE(shared_high.Instructions()[1].partition_chain.has_value());
     EXPECT_FALSE(shared_high.Instructions()[2].partition_chain.has_value());
   }
+  // Reordered kReduce outputs [s, k] resolve k at actual slot 1 (never slot 0);
+  // omitted group key k does NOT chain.
+  {
+    LambOp reordered;
+    reordered.op = HighOp::kReduce;
+    reordered.schema = Schema(
+        "rr", {Column("s", ValueType::kInt64), Column("k", ValueType::kInt64)});
+    auto rspec = std::make_shared<LambReduceSpec>();
+    rspec->groups.emplace_back("k", ColumnValueExp("k"));
+    rspec->outputs.emplace_back(
+        "s",
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
+    rspec->outputs.emplace_back("k", ColumnValueExp("k"));
+    reordered.attrs = std::move(rspec);
+    auto wrong_slot = ImportHigh(
+        values, {reordered, make_distinct(reordered.schema, false, 0)});
+    ASSERT_SUCCESS(wrong_slot.GetStatus());
+    EXPECT_FALSE(wrong_slot.Instructions()[1].partition_chain.has_value());
+    auto right_slot = ImportHigh(
+        values, {reordered, make_distinct(reordered.schema, false, 1)});
+    ASSERT_SUCCESS(right_slot.GetStatus());
+    ASSERT_TRUE(right_slot.Instructions()[1].partition_chain.has_value());
+    EXPECT_TRUE(right_slot.Instructions()[2].partition_chain.has_value());
+
+    LambOp omitted;
+    omitted.op = HighOp::kReduce;
+    omitted.schema = Schema("ro", {Column("s", ValueType::kInt64)});
+    auto ospec = std::make_shared<LambReduceSpec>();
+    ospec->groups.emplace_back("k", ColumnValueExp("k"));
+    ospec->outputs.emplace_back(
+        "s",
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
+    omitted.attrs = std::move(ospec);
+    auto omitted_high =
+        ImportHigh(values, {omitted, make_distinct(omitted.schema, false, 0)});
+    ASSERT_SUCCESS(omitted_high.GetStatus());
+    EXPECT_FALSE(omitted_high.Instructions()[1].partition_chain.has_value());
+  }
 }
 
 TEST(HighProgramTest,
@@ -17952,6 +17990,21 @@ TEST(HighProgramTest,
     EXPECT_FALSE(bad_chain([](PipelinePartitionChain& c) { c.stage_end = 1; })
                      .Verify()
                      .ok());
+    {
+      auto bad_ops = make_graph();
+      bad_ops.stages[1].operators.push_back(
+          std::shared_ptr<PipelineOperator>{});
+      EXPECT_FALSE(bad_ops.Verify().ok());
+    }
+    {
+      auto bad_ext = make_graph();
+      bad_ext.stages[1].output_binding =
+          std::make_shared<DeferredPipelineSource>("s1");
+      auto& s2 = bad_ext.stages.emplace_back();
+      s2.id = 2;
+      s2.source = bad_ext.stages[0].output_binding;
+      EXPECT_FALSE(bad_ext.Verify().ok());
+    }
   }
 }
 }  // namespace

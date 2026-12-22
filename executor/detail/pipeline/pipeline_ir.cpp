@@ -2060,7 +2060,7 @@ void PipelineGraph::RequirePublication(size_t writer,
 namespace {
 
 [[nodiscard]] uint64_t HashPartitionKey(
-    const Row& row, std::span<const PartitionKeyColumn> spec) noexcept {
+    const Row& row, std::span<const PartitionKeyColumn> spec) {
   uint64_t h = 0x9e3779b97f4a7c15ULL;
   for (const auto& key : spec) {
     Value v = row[key.slot];
@@ -2127,10 +2127,9 @@ class PartitionWiseChainSource final : public PipelineSource {
         .force_spill = chain_->force_spill,
     };
     const auto& key_spec = chain_->key_spec;
-    RecursivePartitioner partitioner(opts,
-                                     [&key_spec](const Row& row) noexcept {
-                                       return HashPartitionKey(row, key_spec);
-                                     });
+    RecursivePartitioner partitioner(opts, [&key_spec](const Row& row) {
+      return HashPartitionKey(row, key_spec);
+    });
 
     RETURN_IF_FAIL(input_source_->Open(ctx));
     for (const auto& op : input_ops_) {
@@ -2331,6 +2330,9 @@ class PartitionWiseChainSource final : public PipelineSource {
           if (!batch.Empty()) {
             RETURN_IF_FAIL(sink->Consume(ctx, 0, batch));
             batch.Reset();
+            if (ctx->grant.SpillRequested()) {
+              RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+            }
           }
           // R10: drop input leaf p immediately after stage 0 consumes it.
           leaves_.DropLeaf(leaf_idx);
@@ -2454,11 +2456,28 @@ Status PipelineGraph::Verify() const {
             "non-root L12 partition chain requires output_binding");
       }
       for (size_t k = chain->stage_begin; k < chain->stage_end; ++k) {
+        if (k > chain->stage_begin && !stages[k].operators.empty()) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "L12 partition chain intermediate/final stages must not carry "
+              "operators");
+        }
         if (stages[k].ready_after &&
             *stages[k].ready_after > chain->stage_begin)
           return StatusError(
               StatusCode::kInvalidArgument,
               "L12 partition chain stage depends on unsealed stage");
+        if (k + 1 < chain->stage_end && stages[k].output_binding) {
+          for (size_t j = 0; j < stages.size(); ++j) {
+            if (j >= chain->stage_begin && j < chain->stage_end) continue;
+            if (stages[j].source == stages[k].output_binding) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "L12 partition chain internal output_binding referenced "
+                  "externally");
+            }
+          }
+        }
       }
       ranges.emplace_back(chain->stage_begin, chain->stage_end);
     }
@@ -2796,10 +2815,10 @@ Status PipelineExecutor::Initialize() {
               *chain_it, stages_[i].source, stages_[i].operators);
       if (chain->stage_end < stages_.size()) {
         auto& out_stage = stages_[chain->stage_end - 1];
-        if (!out_stage.output_binding) {
+        if (!out_stage.output_binding || !out_stage.layout) {
           return StatusError(
               StatusCode::kInvalidArgument,
-              "non-root L12 partition chain missing output_binding");
+              "non-root L12 partition chain missing output_binding or layout");
         }
         RETURN_IF_FAIL(out_stage.output_binding->Bind(
             std::move(chain_src), out_stage.layout->completion));

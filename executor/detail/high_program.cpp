@@ -2460,7 +2460,8 @@ struct PartitionKeyInfo {
   PartitionKeyInfo info;
   if (n.op == HighOp::kReduce) {
     const auto r = n.Reduction();
-    if (!r || !r->spec || r->spec->groups.empty()) return std::nullopt;
+    if (!r || !r->spec || r->spec->groups.empty() || r->spec->outputs.empty())
+      return std::nullopt;
     for (size_t k = 0; k < r->spec->groups.size(); ++k) {
       const auto& expr = r->spec->groups[k].expression;
       if (!expr || expr->Type() != TypeTag::kColumnValue ||
@@ -2469,10 +2470,25 @@ struct PartitionKeyInfo {
       const auto in_slot =
           high_detail::ResolveColumnExprOffset(in_schema, expr);
       if (!in_slot) return std::nullopt;
+      std::optional<size_t> out_slot;
+      size_t matches = 0;
+      for (size_t out_i = 0; out_i < r->spec->outputs.size(); ++out_i) {
+        const auto& out_expr = r->spec->outputs[out_i].expression;
+        if (!out_expr || out_expr->Type() != TypeTag::kColumnValue ||
+            ContainsParameterSlot(out_expr))
+          continue;
+        const auto resolved =
+            high_detail::ResolveColumnExprOffset(in_schema, out_expr);
+        if (resolved && *resolved == *in_slot) {
+          out_slot = out_i;
+          ++matches;
+        }
+      }
+      if (matches != 1U || !out_slot) return std::nullopt;
       const bool ci =
           r->spec->case_insensitive ||
           CollationOfExpression(expr) == Collation::kCaseInsensitive;
-      if (!push_key(info, *in_slot, k, ci)) return std::nullopt;
+      if (!push_key(info, *in_slot, *out_slot, ci)) return std::nullopt;
     }
     return info;
   }
@@ -2512,30 +2528,9 @@ struct PartitionKeyInfo {
     }
     return info;
   }
-  if (n.op == HighOp::kJoin) {
-    const auto j = n.Join();
-    if (!j || !n.HasHashBuild() || j->nested_loop || n.inputs.size() != 2 ||
-        !j->projection.empty() || j->left_keys.empty() ||
-        j->left_keys.size() != j->right_keys.size())
-      return std::nullopt;
-    switch (j->kind) {
-      case JoinKind::kInner:
-      case JoinKind::kLeftOuter:
-      case JoinKind::kSemi:
-      case JoinKind::kAnti:
-      case JoinKind::kNullAwareAnti:
-      case JoinKind::kMark:
-      case JoinKind::kSingle:
-        break;
-      default:
-        return std::nullopt;
-    }
-    if (n.inputs[0].keys.size() != j->left_keys.size()) return std::nullopt;
-    for (const slot_t s : n.inputs[0].keys) {
-      if (!push_key(info, s, s, false)) return std::nullopt;
-    }
-    return info;
-  }
+  // Fail closed on kJoin until PipelinePartitionChain models build-side
+  // inputs (inputs[1]), left/right key collations, and outer/mark/single
+  // left-key output slot identity.
   return std::nullopt;
 }
 }  // namespace
