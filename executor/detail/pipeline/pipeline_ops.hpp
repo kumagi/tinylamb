@@ -352,6 +352,7 @@ class ParallelTableScanSource final : public PipelineSource {
     top_k_fence_ascending_ = ascending;
     top_k_fence_nulls_first_ = nulls_first;
     top_k_fence_type_ = type;
+    if (top_k_fence_ != nullptr) NoteRuntimeFilterAttached();
   }
   [[nodiscard]] const Table* TablePtr() const noexcept { return table_; }
   [[nodiscard]] const std::optional<std::vector<slot_t>>& ProjectionSlots()

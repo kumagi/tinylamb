@@ -30,6 +30,7 @@
 #include "common/runtime_filter.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
+#include "executor/detail/ce_feedback.hpp"
 #include "executor/detail/lamb_value.hpp"
 #include "executor/detail/r4b_gate.hpp"
 #include "executor/executor_base.hpp"
@@ -81,6 +82,143 @@ struct PipelineExecutionMetrics {
       lamb_agg_jit_attempts{}, lamb_agg_fused_batches{},
       lamb_group_jit_batches{};
   OocTelemetrySnapshot ooc;
+};
+
+struct RuntimeFacts {
+  uint64_t plan_resource_id{0};
+  feedback::ObservationKind kind{feedback::ObservationKind::kPartial};
+  uint64_t output_rows{0};
+  bool pruned_by_external_runtime_filter{false};
+};
+
+// Thread-safe per-operator/source counter scoped to a single PipelineRunner
+// execution (docs/ir/74-lambir.md §4.12). `resource_ids` is populated during
+// lowering before execution starts.
+struct RuntimeFactCounter {
+  std::atomic<uint64_t> output_rows{0};
+  std::atomic<bool> started{false};
+  std::atomic<bool> complete{false};
+  std::atomic<bool> reset_invalidated{false};
+  std::atomic<bool> allow_rescan_after_complete{false};
+  std::atomic<uint32_t> rf_attach_count{0};
+  std::atomic<uint32_t> rf_attributed_count{0};
+  std::vector<uint64_t> resource_ids;
+  mutable std::mutex rf_mu;
+  std::vector<uint64_t> rf_writers;
+
+  void MarkStarted() noexcept {
+    started.store(true, std::memory_order_release);
+  }
+  void AddRows(uint64_t n) noexcept {
+    if (n == 0 || complete.load(std::memory_order_relaxed)) return;
+    started.store(true, std::memory_order_relaxed);
+    output_rows.fetch_add(n, std::memory_order_relaxed);
+  }
+  void RecordExact(uint64_t n) noexcept {
+    output_rows.store(n, std::memory_order_relaxed);
+    MarkComplete();
+  }
+  void MarkComplete() noexcept {
+    started.store(true, std::memory_order_release);
+    if (!reset_invalidated.load(std::memory_order_acquire)) {
+      complete.store(true, std::memory_order_release);
+    }
+  }
+  void AllowRescanAfterComplete() noexcept {
+    allow_rescan_after_complete.store(true, std::memory_order_release);
+  }
+  void OnReset() noexcept {
+    if (complete.load(std::memory_order_acquire) &&
+        allow_rescan_after_complete.load(std::memory_order_acquire)) {
+      return;
+    }
+    reset_invalidated.store(true, std::memory_order_release);
+    complete.store(false, std::memory_order_release);
+  }
+  void NoteRuntimeFilterAttached() noexcept {
+    rf_attach_count.fetch_add(1, std::memory_order_release);
+  }
+  void AttributeRuntimeFilterWriter(uint64_t writer_resource_id) {
+    if (writer_resource_id == 0) return;
+    {
+      std::lock_guard<std::mutex> lock(rf_mu);
+      if (std::ranges::find(rf_writers, writer_resource_id) ==
+          rf_writers.end()) {
+        rf_writers.push_back(writer_resource_id);
+      }
+    }
+    rf_attributed_count.fetch_add(1, std::memory_order_release);
+  }
+};
+
+class PipelineSource;
+
+// Execution-local registry collecting per-plan-node `RuntimeFacts` and
+// resolving whether attached runtime filters originated outside a node's
+// subtree. Allocated only when `capture_explain || collect_runtime_facts`.
+class RuntimeFactRegistry {
+ public:
+  std::shared_ptr<RuntimeFactCounter> Ensure(
+      std::shared_ptr<RuntimeFactCounter>* slot) {
+    if (*slot == nullptr) {
+      *slot = std::make_shared<RuntimeFactCounter>();
+      counters_.push_back(*slot);
+    }
+    return *slot;
+  }
+  std::shared_ptr<RuntimeFactCounter> Attach(
+      std::shared_ptr<RuntimeFactCounter>* slot, uint64_t resource_id) {
+    auto counter = Ensure(slot);
+    if (resource_id != 0 &&
+        std::ranges::find(counter->resource_ids, resource_id) ==
+            counter->resource_ids.end()) {
+      counter->resource_ids.push_back(resource_id);
+    }
+    return counter;
+  }
+  void DetachResourceIds(std::shared_ptr<RuntimeFactCounter>* slot) noexcept {
+    if (*slot != nullptr) {
+      (*slot)->resource_ids.clear();
+    }
+  }
+  void BindRfSource(uint64_t resource_id,
+                    const std::shared_ptr<RuntimeFactCounter>& counter) {
+    if (resource_id == 0 || counter == nullptr) return;
+    auto& list = rf_sources_[resource_id];
+    if (std::ranges::find(list, counter) == list.end()) {
+      list.push_back(counter);
+    }
+  }
+  void AddChildEdge(uint64_t parent_rid, uint64_t child_rid) {
+    if (parent_rid == 0 || child_rid == 0 || parent_rid == child_rid) return;
+    auto& list = children_[parent_rid];
+    if (std::ranges::find(list, child_rid) == list.end()) {
+      list.push_back(child_rid);
+    }
+  }
+  void MarkPeekFiltered(const PipelineSource* src) {
+    if (src != nullptr &&
+        std::ranges::find(peek_filtered_, src) == peek_filtered_.end()) {
+      peek_filtered_.push_back(src);
+    }
+  }
+  [[nodiscard]] bool IsPeekFiltered(const PipelineSource* src) const noexcept {
+    return src != nullptr &&
+           std::ranges::find(peek_filtered_, src) != peek_filtered_.end();
+  }
+  void ClearPeekFiltered(const PipelineSource* src) noexcept {
+    std::erase(peek_filtered_, src);
+  }
+  void FinishLowering() noexcept { peek_filtered_.clear(); }
+
+  [[nodiscard]] std::vector<RuntimeFacts> Snapshot() const;
+
+ private:
+  std::vector<std::shared_ptr<RuntimeFactCounter>> counters_;
+  std::unordered_map<uint64_t, std::vector<std::shared_ptr<RuntimeFactCounter>>>
+      rf_sources_;
+  std::unordered_map<uint64_t, std::vector<uint64_t>> children_;
+  std::vector<const PipelineSource*> peek_filtered_;
 };
 
 // Shared execution state for one compiled PipelineGraph execution.
@@ -326,6 +464,56 @@ class PipelineSource {
   virtual void Explain(std::ostream& out, int indent) const {
     DumpExplain(out, indent);
   }
+
+  void SetRuntimeFactCounter(
+      std::shared_ptr<RuntimeFactCounter> counter) noexcept {
+    runtime_fact_counter_ = std::move(counter);
+  }
+  [[nodiscard]] const std::shared_ptr<RuntimeFactCounter>&
+  RuntimeFactCounterPtr() const noexcept {
+    return runtime_fact_counter_;
+  }
+  [[nodiscard]] std::shared_ptr<RuntimeFactCounter>*
+  MutableRuntimeFactCounter() noexcept {
+    return &runtime_fact_counter_;
+  }
+  void MarkObservedStarted() const noexcept {
+    if (runtime_fact_counter_ != nullptr) runtime_fact_counter_->MarkStarted();
+  }
+  void RecordObservedRows(uint64_t n) const noexcept {
+    if (runtime_fact_counter_ != nullptr) runtime_fact_counter_->AddRows(n);
+  }
+  void RecordObservedExact(uint64_t n) const noexcept {
+    if (runtime_fact_counter_ != nullptr) {
+      runtime_fact_counter_->RecordExact(n);
+    }
+  }
+  void MarkObservedComplete() const noexcept {
+    if (runtime_fact_counter_ != nullptr) {
+      runtime_fact_counter_->MarkComplete();
+    }
+  }
+  void AllowObservedRescan() const noexcept {
+    if (runtime_fact_counter_ != nullptr) {
+      runtime_fact_counter_->AllowRescanAfterComplete();
+    }
+  }
+  void NoteObservedReset() const noexcept {
+    if (runtime_fact_counter_ != nullptr) runtime_fact_counter_->OnReset();
+  }
+  void NoteRuntimeFilterAttached() const noexcept {
+    if (runtime_fact_counter_ != nullptr) {
+      runtime_fact_counter_->NoteRuntimeFilterAttached();
+    }
+  }
+  void AttributeRuntimeFilterWriter(uint64_t writer_resource_id) const {
+    if (runtime_fact_counter_ != nullptr) {
+      runtime_fact_counter_->AttributeRuntimeFilterWriter(writer_resource_id);
+    }
+  }
+
+ private:
+  std::shared_ptr<RuntimeFactCounter> runtime_fact_counter_;
 };
 
 // Stateless / pass-through chunk transform operator inside a pipeline.
@@ -401,6 +589,33 @@ class PipelineOperator {
   virtual void Explain(std::ostream& out, int indent) const {
     DumpExplain(out, indent);
   }
+
+  void SetRuntimeFactCounter(
+      std::shared_ptr<RuntimeFactCounter> counter) noexcept {
+    runtime_fact_counter_ = std::move(counter);
+  }
+  [[nodiscard]] const std::shared_ptr<RuntimeFactCounter>&
+  RuntimeFactCounterPtr() const noexcept {
+    return runtime_fact_counter_;
+  }
+  [[nodiscard]] std::shared_ptr<RuntimeFactCounter>*
+  MutableRuntimeFactCounter() noexcept {
+    return &runtime_fact_counter_;
+  }
+  void MarkObservedStarted() const noexcept {
+    if (runtime_fact_counter_ != nullptr) runtime_fact_counter_->MarkStarted();
+  }
+  void RecordObservedRows(uint64_t n) const noexcept {
+    if (runtime_fact_counter_ != nullptr) runtime_fact_counter_->AddRows(n);
+  }
+  void MarkObservedComplete() const noexcept {
+    if (runtime_fact_counter_ != nullptr) {
+      runtime_fact_counter_->MarkComplete();
+    }
+  }
+
+ private:
+  std::shared_ptr<RuntimeFactCounter> runtime_fact_counter_;
 };
 
 // Pipeline-breaking sink: Init -> Consume* -> Combine -> Finalize -> source.
@@ -889,6 +1104,8 @@ struct PipelineGraph {
   std::optional<size_t> auto_dop_minimum{};
   void SetAutoDop(const HighMemory& memory);
   bool capture_explain{true};
+  bool collect_runtime_facts{false};
+  std::shared_ptr<RuntimeFactRegistry> runtime_facts;
   PipelineContext::SubqueryExecuteFn subquery_executor{};
   // Only repeatable bodies have a state plan. Their stages are immutable
   // templates and never own an open cursor or a caller's data.
@@ -994,6 +1211,10 @@ class PipelineRunner final {
   [[nodiscard]] std::string ExplainPipeline() const;
   [[nodiscard]] std::string ExplainIr() const;
   [[nodiscard]] PipelineExecutionMetrics Metrics() const;
+  [[nodiscard]] std::vector<RuntimeFacts> CollectRuntimeFacts() const;
+  [[nodiscard]] bool RootExternallyRuntimeFilterPruned() const noexcept {
+    return root_externally_rf_pruned_;
+  }
   [[nodiscard]] const Schema& OutputSchema() const noexcept {
     return graph_.output_schema;
   }
@@ -1065,6 +1286,8 @@ class PipelineRunner final {
   mutable std::string pipeline_summary_cache_;
   mutable bool stage_descriptions_built_{false};
   mutable PipelineExecutionMetrics completed_metrics_;
+  std::shared_ptr<RuntimeFactRegistry> runtime_facts_;
+  bool root_externally_rf_pruned_{false};
 };
 
 }  // namespace tinylamb

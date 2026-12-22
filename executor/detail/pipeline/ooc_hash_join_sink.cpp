@@ -3392,6 +3392,7 @@ Status OpenClonedOps(PipelineContext* ctx, const OpVec& ops, size_t nworkers,
     bool opened_shared = false;
     for (size_t w = 0; w < nworkers; ++w) {
       if (auto cloned = op->CloneForWorker(); cloned != nullptr) {
+        cloned->SetRuntimeFactCounter(op->RuntimeFactCounterPtr());
         std::shared_ptr<PipelineOperator> sc(std::move(cloned));
         RETURN_IF_FAIL(sc->Open(ctx));
         get_dst(w).push_back(std::move(sc));
@@ -3548,6 +3549,10 @@ bool AttachPrimaryAndBindings(const OocHashJoinSpec& spec, const RfGroupPtr& rf,
       spec.runtime_filter_probe_col.has_value()) {
     pushed = spec.runtime_filter_probe_target->AttachRuntimeFilter(
         rf, *spec.runtime_filter_probe_col, type);
+    if (pushed) {
+      spec.runtime_filter_probe_target->AttributeRuntimeFilterWriter(
+          spec.join_resource_id);
+    }
   }
   for (const auto& b : spec.runtime_filter_bindings) {
     if (b.key_index != 0 || !b.probe_target ||
@@ -3559,6 +3564,7 @@ bool AttachPrimaryAndBindings(const OocHashJoinSpec& spec, const RfGroupPtr& rf,
     if (((allow_reject_all_mismatch && rf->RejectsAll()) ||
          b.probe_type == type) &&
         b.probe_target->AttachRuntimeFilter(rf, b.probe_leaf_col, type)) {
+      b.probe_target->AttributeRuntimeFilterWriter(spec.join_resource_id);
       pushed = true;
     }
   }
@@ -3658,6 +3664,7 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
         if (rf_opt && *rf_opt && !(*rf_opt)->empty() &&
             target->AttachRuntimeFilter(*rf_opt, b.probe_leaf_col,
                                         ValueType::kVarChar)) {
+          target->AttributeRuntimeFilterWriter(spec.join_resource_id);
           record(*rf_opt, (*rf_opt)->Describe());
         }
         continue;
@@ -3689,6 +3696,7 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
           rf->EnableDynamicBypass();
         }
         if (target->AttachRuntimeFilter(rf, b.probe_leaf_col, eff)) {
+          target->AttributeRuntimeFilterWriter(spec.join_resource_id);
           record(rf, rf->Describe());
         }
       }
@@ -3779,6 +3787,7 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
         }
         if (trf && !trf->empty() &&
             primary->AttachCompositeRuntimeFilter(trf, t_cols, t_types, t_ci)) {
+          primary->AttributeRuntimeFilterWriter(spec.join_resource_id);
           record(trf, "tuple(" + trf->Describe() + ")");
         }
       }
@@ -5025,8 +5034,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
         if (jc.spec.kind != JoinKind::kNullAwareAnti &&
             jc.spec.semi_build_rf_target != nullptr &&
             jc.spec.semi_build_rf_type == semi_rf_type_) {
-          jc.spec.semi_build_rf_target->AttachRuntimeFilter(
-              rf, jc.spec.semi_build_rf_col, semi_rf_type_);
+          if (jc.spec.semi_build_rf_target->AttachRuntimeFilter(
+                  rf, jc.spec.semi_build_rf_col, semi_rf_type_)) {
+            jc.spec.semi_build_rf_target->AttributeRuntimeFilterWriter(
+                jc.spec.join_resource_id);
+          }
         }
       }
     }
@@ -8042,8 +8054,17 @@ Status OocAdaptiveHashProbeSource::PullNextProbeTile(PipelineContext* ctx,
                          : probe_source_->NextTile(ctx, arena, &cur));
     if (!has) {
       probe_eof_ = true;
+      if (!use_reduced) {
+        if (probe_source_) probe_source_->MarkObservedComplete();
+        for (const auto& op : probe_ops_) {
+          if (op) op->MarkObservedComplete();
+        }
+      }
       ResetWireTile(ctx, arena, cur, /*release=*/true);
       break;
+    }
+    if (!use_reduced && probe_source_) {
+      probe_source_->RecordObservedRows(cur.Size());
     }
     if (!use_reduced && !cur.Empty()) {
       TileView next;
@@ -8428,14 +8449,19 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
                 ? "cannot retry hash probe open: probe source is not resettable"
                 : "semi-reduction rescan probe source is not resettable");
       }
+      if (jc.semi_intake_completed && jc.semi_probe_rescan) {
+        probe_source_->AllowObservedRescan();
+      }
       RETURN_IF_FAIL(probe_source_->Reset(ctx));
     }
     if (probe_source_) {
       probe_stream_opened_ = true;
       RETURN_IF_FAIL(probe_source_->Open(ctx));
+      probe_source_->MarkObservedStarted();
     }
     for (const auto& op : probe_ops_) {
       RETURN_IF_FAIL(op->Open(ctx));
+      op->MarkObservedStarted();
     }
   }
   if (jc.spilled) {
@@ -8551,6 +8577,7 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
   parallel_drain_unmatched_ =
       KeepBuildUnmatched(jc.spec) && jc.BuildRowCount() > 0;
   parallel_remaining_probe_workers_.store(nworkers, std::memory_order_relaxed);
+  parallel_probe_early_stop_.store(false, std::memory_order_relaxed);
   unmatched_build_idx_ = 0;
   if (parallel_drain_unmatched_) {
     jc.build_matched.assign(jc.BuildRowCount(), 0);
@@ -8570,9 +8597,13 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
   }
   jc.probe_opened = true;
   RETURN_IF_FAIL(probe_source_->OpenParallel(ctx, nworkers));
+  probe_source_->MarkObservedStarted();
   RETURN_IF_FAIL(OpenClonedOps(
       ctx, probe_ops_, nworkers,
       [&](size_t w) -> auto& { return parallel_workers_[w]->probe_ops; }));
+  for (const auto& op : probe_ops_) {
+    if (op) op->MarkObservedStarted();
+  }
   opened_ = true;
   return Status::kSuccess;
 }
@@ -8811,10 +8842,14 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
                         /*release=*/true);
           break;
         }
+        probe_source_->RecordObservedRows(pw.active_probe_tile.Size());
         RETURN_IF_FAIL(ApplyOperatorChainTile(
             ctx, pw.probe_ops, pw.active_probe_arena, &pw.active_probe_tile,
             &pw.scratch_tile, &pw.probe_eof, /*materialize_selection=*/true,
             &pw.probe_ops_kernel));
+        if (pw.probe_eof) {
+          parallel_probe_early_stop_.store(true, std::memory_order_release);
+        }
         pw.active_probe_row = 0;
         pw.batch_chain_cursor = kNil;
         pw.tuple_probe_hashes_valid = false;
@@ -8878,9 +8913,17 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
         ResetWireTile(ctx, pw.active_probe_arena, pw.active_probe_tile,
                       /*release=*/true);
         pw.probe_finished_signaled = true;
-        if (parallel_drain_unmatched_ &&
+        const bool last_probe_worker =
             parallel_remaining_probe_workers_.fetch_sub(
-                1, std::memory_order_acq_rel) == 1) {
+                1, std::memory_order_acq_rel) == 1;
+        if (last_probe_worker &&
+            !parallel_probe_early_stop_.load(std::memory_order_acquire)) {
+          if (probe_source_) probe_source_->MarkObservedComplete();
+          for (const auto& op : probe_ops_) {
+            if (op) op->MarkObservedComplete();
+          }
+        }
+        if (parallel_drain_unmatched_ && last_probe_worker) {
           pw.draining_unmatched = true;
           if (!out_b.Empty() && !join_ctx_->output_layout.slots.empty()) {
             break;

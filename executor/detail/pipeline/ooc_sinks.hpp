@@ -884,6 +884,7 @@ struct OocHashJoinSpec {
   };
   std::optional<SurrogateDimSpec> surrogate_dim_spec;
   std::optional<HighRepeat> repeat{};
+  uint64_t join_resource_id{0};
 };
 
 struct OocBuildSpillBucket {
@@ -1493,6 +1494,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   bool emit_surrogate_ids_{false};
   bool emit_build_row_ids_{false};
   std::atomic<size_t> parallel_remaining_probe_workers_{0};
+  std::atomic<bool> parallel_probe_early_stop_{false};
   size_t unmatched_build_idx_{0};
   TileArena active_probe_arena_{nullptr,
                                 TileArenaBilling::kExternallyAccounted};

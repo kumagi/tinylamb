@@ -132,6 +132,12 @@ class PipelineExecutor final : public ExecutorBase {
   [[nodiscard]] PipelineExecutionMetrics Metrics() const {
     return runner_.Metrics();
   }
+  [[nodiscard]] std::vector<RuntimeFacts> CollectRuntimeFacts() const {
+    return runner_.CollectRuntimeFacts();
+  }
+  [[nodiscard]] bool RootExternallyRuntimeFilterPruned() const noexcept {
+    return runner_.RootExternallyRuntimeFilterPruned();
+  }
   [[nodiscard]] const Schema& OutputSchema() const noexcept {
     return runner_.OutputSchema();
   }

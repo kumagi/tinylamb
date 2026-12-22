@@ -2062,6 +2062,7 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
     }
     varchar_runtime_filters_.push_back(
         {.group = group, .table_col = tcol, .output_col = read_col});
+    NoteRuntimeFilterAttached();
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
                                 group);
     return true;
@@ -2075,6 +2076,7 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
     }
     varchar_runtime_filters_.push_back(
         {.group = group, .table_col = tcol, .output_col = read_col});
+    NoteRuntimeFilterAttached();
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
                                 group);
     return true;
@@ -2093,6 +2095,7 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
                                 .table_col = tcol,
                                 .output_col = read_col,
                                 .type = ValueType::kDouble});
+    NoteRuntimeFilterAttached();
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, false,
                                 false, group);
     return true;
@@ -2107,6 +2110,7 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
                               .table_col = tcol,
                               .output_col = read_col,
                               .type = type});
+  NoteRuntimeFilterAttached();
   RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, false, false,
                               group);
   return true;
@@ -2152,6 +2156,7 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
       .types = types,
       .case_insensitive = case_insensitive,
   });
+  NoteRuntimeFilterAttached();
   RecordRuntimeFilterPushdown(std::string(schema.Name()), std::move(tcols),
                               true, true, group);
   return true;
@@ -2997,6 +3002,7 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   morsel_status_ = Status::kSuccess;
   opened_ = false;
   active_workers_ = 1;
+  NoteObservedReset();
   return Status::kSuccess;
 }
 
@@ -6677,6 +6683,7 @@ std::unique_ptr<PipelineOperator> FilterOp::CloneForWorker() const {
       new FilterOp(predicate_, input_schema_, compiled_));
   if (selection_)
     worker->selection_ = std::make_unique<Selection>(*selection_, nullptr);
+  worker->SetRuntimeFactCounter(RuntimeFactCounterPtr());
   return worker;
 }
 
@@ -9141,8 +9148,10 @@ void ProjectOp::ReleaseScratch() noexcept {
 }
 
 std::unique_ptr<PipelineOperator> ProjectOp::CloneForWorker() const {
-  return std::unique_ptr<ProjectOp>(
+  auto worker = std::unique_ptr<ProjectOp>(
       new ProjectOp(expressions_, input_schema_, compiled_));
+  worker->SetRuntimeFactCounter(RuntimeFactCounterPtr());
+  return worker;
 }
 
 Projection* ProjectOp::EnsureProjection() {

@@ -388,6 +388,7 @@ Status StreamingExecutorSource::Reset(PipelineContext* ctx) {
   }
   if (scratch_) scratch_->Reset();
   exec_ = std::move(rebuilt);
+  NoteObservedReset();
   return Status::kSuccess;
 }
 
@@ -397,9 +398,12 @@ bool StreamingExecutorSource::AttachRuntimeFilter(
   std::lock_guard<std::mutex> lock(runtime_filter_mu_);
   const bool attached =
       exec_ && exec_->AttachRuntimeFilter(group, column, type);
-  if (attached && reset_factory_) {
-    attached_runtime_filters_.push_back(
-        AttachedRuntimeFilter{.group = group, .column = column, .type = type});
+  if (attached) {
+    NoteRuntimeFilterAttached();
+    if (reset_factory_) {
+      attached_runtime_filters_.push_back(AttachedRuntimeFilter{
+          .group = group, .column = column, .type = type});
+    }
   }
   return attached;
 }
@@ -411,12 +415,15 @@ bool StreamingExecutorSource::AttachCompositeRuntimeFilter(
   std::lock_guard<std::mutex> lock(runtime_filter_mu_);
   const bool attached = exec_ && exec_->AttachCompositeRuntimeFilter(
                                      group, columns, types, case_insensitive);
-  if (attached && reset_factory_) {
-    attached_composite_filters_.push_back(
-        AttachedCompositeRuntimeFilter{.group = group,
-                                       .columns = columns,
-                                       .types = types,
-                                       .case_insensitive = case_insensitive});
+  if (attached) {
+    NoteRuntimeFilterAttached();
+    if (reset_factory_) {
+      attached_composite_filters_.push_back(
+          AttachedCompositeRuntimeFilter{.group = group,
+                                         .columns = columns,
+                                         .types = types,
+                                         .case_insensitive = case_insensitive});
+    }
   }
   return attached;
 }
@@ -614,7 +621,18 @@ struct BatchFrame {
     if (retry_pull) *retry_pull = false;
     pulled = next.Value();
     source_eof = !pulled && !skipped;
+    if (pulled) {
+      source->RecordObservedRows(ObservedRows());
+    }
     return pulled;
+  }
+  [[nodiscard]] uint64_t ObservedRows() const noexcept {
+    if (weights != nullptr && weights->size > 0) {
+      uint64_t total = 0;
+      for (size_t i = 0; i < weights->size; ++i) total += weights->values[i];
+      return total;
+    }
+    return static_cast<uint64_t>(batch->Size());
   }
   StatusOr<int32_t> TryStage(uint32_t slot) {
     // A reusable frame can have different bindings from the prototype.
@@ -629,12 +647,16 @@ struct BatchFrame {
     if (!committed) return 0;
     std::swap(*batch, *scratch);
     scratch->Reset();
+    const uint64_t n = static_cast<uint64_t>(batch->Size());
+    ops[slot]->RecordObservedRows(n);
+    ops[slot + 1]->RecordObservedRows(n);
     return 2;
   }
   StatusOr<bool> Select(uint32_t slot) {
     bool handled = false;
     RETURN_IF_FAIL(ops[slot]->ProcessTileInPlaceSelection(ctx, *arena, batch,
                                                           exhausted, &handled));
+    if (handled) ops[slot]->RecordObservedRows(ObservedRows());
     return !handled;
   }
   StatusOr<bool> Transform(uint32_t slot) {
@@ -649,6 +671,7 @@ struct BatchFrame {
       std::swap(*batch, *scratch);
       scratch->Reset();
     }
+    ops[slot]->RecordObservedRows(ObservedRows());
     return true;
   }
   Status PublishWeighted() {
@@ -900,6 +923,7 @@ StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
     for (size_t w = 0; w < dop; ++w) {
       if (std::unique_ptr<PipelineOperator> cloned = op->CloneForWorker();
           cloned != nullptr) {
+        cloned->SetRuntimeFactCounter(op->RuntimeFactCounterPtr());
         OpPtr shared_clone(std::move(cloned));
         RETURN_IF_FAIL(shared_clone->Open(ctx));
         worker_ops[w].push_back(std::move(shared_clone));
@@ -1008,7 +1032,9 @@ Status DeferredPipelineSource::Open(PipelineContext* ctx) {
 
 Status DeferredPipelineSource::Reset(PipelineContext* ctx) {
   RETURN_IF_FAIL(RequireBound("reset"));
-  return bound_->Reset(ctx);
+  RETURN_IF_FAIL(bound_->Reset(ctx));
+  NoteObservedReset();
+  return Status::kSuccess;
 }
 
 StatusOr<bool> DeferredPipelineSource::NextTile(PipelineContext* ctx,
@@ -1124,6 +1150,7 @@ PipelineRunner::PipelineRunner(
   // taking its bindings, retaining the stage layout for the scheduler.
   verification_ = graph_.Verify();
   auto& root = owned_graph_;
+  runtime_facts_ = std::move(root->runtime_facts);
   shared_cte_states_ = std::move(root->shared_cte_states);
   stages_.reserve(root->stages.size());
   for (auto& stage : root->stages)
@@ -1731,7 +1758,11 @@ struct StageFrame {
       if (auto rows = stage->source->TryExactUnfilteredRowCount(ctx)) {
         ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, exact,
                          stage->sink->TryConsumeExactRowCount(ctx, *rows));
-        if (exact) return Publish(std::move(exact), stage->layout->completion);
+        if (exact) {
+          RETURN_IF_FAIL(Publish(std::move(exact), stage->layout->completion));
+          stage->source->RecordObservedExact(*rows);
+          return Status::kSuccess;
+        }
       }
     }
     dop = ComputeStageDop(ctx, *stage);
@@ -1739,6 +1770,7 @@ struct StageFrame {
     parallel_pull = dop > 1 && stage->source->SupportsParallelPull();
     RETURN_IF_FAIL(parallel_pull ? stage->source->OpenParallel(ctx, dop)
                                  : stage->source->Open(ctx));
+    stage->source->MarkObservedStarted();
     if (dop == 1) {
       for (const auto& op : stage->operators) {
         RETURN_IF_FAIL(op->Open(ctx));
@@ -1747,6 +1779,9 @@ struct StageFrame {
       ASSIGN_OR_RETURN(std::vector<OpVec>, opened,
                        BuildWorkerOpChains(ctx, stage->operators, dop));
       chains = std::move(opened);
+    }
+    for (const auto& op : stage->operators) {
+      op->MarkObservedStarted();
     }
     const bool requested =
         stage->sink && stage->sink->SupportsSelectionInput() &&
@@ -1951,7 +1986,11 @@ Status PipelineRunner::ExecuteBlockingStages(
       ++(frame.code->Native() ? ctx_->native_stages : ctx_->interpreted_stages);
     }
     if (frame.drained) {
-      for (const auto& op : stage->operators) op->OnInputDrained();
+      if (stage->source) stage->source->MarkObservedComplete();
+      for (const auto& op : stage->operators) {
+        op->MarkObservedComplete();
+        op->OnInputDrained();
+      }
     }
     if (graph_.capture_explain) {
       std::scoped_lock lock(stage_meta_mu_);
@@ -2246,6 +2285,8 @@ class PartitionWiseChainSource final : public PipelineSource {
     TileView batch;
     TileView scratch;
     bool exhausted = false;
+    input_source_->MarkObservedStarted();
+    for (const auto& op : input_ops_) op->MarkObservedStarted();
     while (!exhausted) {
       RETURN_IF_FAIL(ctx->CheckCancelled());
       batch.Reset();
@@ -2255,6 +2296,7 @@ class PartitionWiseChainSource final : public PipelineSource {
           bool, more,
           input_source_->NextTile(ctx, pull_arena, &batch, kDefaultVectorSize));
       if (!more) break;
+      input_source_->RecordObservedRows(batch.Size());
       if (batch.Empty()) continue;
       if (input_ops_.empty()) {
         RETURN_IF_FAIL(add_tile(batch));
@@ -2267,9 +2309,14 @@ class PartitionWiseChainSource final : public PipelineSource {
         RETURN_IF_FAIL(input_ops_[i]->ProcessTilePassThrough(
             ctx, *cur, pull_arena, dst, &exhausted, &passed));
         if (!passed) cur = dst;
+        input_ops_[i]->RecordObservedRows(cur->Size());
         if (exhausted || cur->Empty()) break;
       }
       if (!cur->Empty()) RETURN_IF_FAIL(add_tile(*cur));
+    }
+    if (!exhausted) {
+      input_source_->MarkObservedComplete();
+      for (const auto& op : input_ops_) op->MarkObservedComplete();
     }
     batch.Reset();
     scratch.Reset();
@@ -2952,6 +2999,12 @@ Status PipelineRunner::Initialize() {
         i = chain->stage_end;
         continue;
       }
+      if (chain->stage_end > 0 &&
+          stages_[chain->stage_end - 1].output_binding != nullptr) {
+        chain_src->SetRuntimeFactCounter(
+            stages_[chain->stage_end - 1]
+                .output_binding->RuntimeFactCounterPtr());
+      }
       root_source_ = std::move(chain_src);
       root_ops_.clear();
       handled_root_by_chain = true;
@@ -3009,6 +3062,10 @@ Status PipelineRunner::Initialize() {
     for (const auto& op : root_ops_) {
       RETURN_IF_FAIL(op->Open(ctx_.get()));
     }
+  }
+  root_source_->MarkObservedStarted();
+  for (const auto& op : root_ops_) {
+    op->MarkObservedStarted();
   }
   root_code_ = frame_ ? &graph_.batches.back()
                       : &local_root_code_.emplace(
@@ -3188,7 +3245,11 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
                 root_workers_.end()) {
               if (std::ranges::find(root_workers_, PullState::kStopped) ==
                   root_workers_.end()) {
-                for (const auto& op : root_ops_) op->OnInputDrained();
+                if (root_source_) root_source_->MarkObservedComplete();
+                for (const auto& op : root_ops_) {
+                  op->MarkObservedComplete();
+                  op->OnInputDrained();
+                }
               }
               root_exhausted_ = true;
             }
@@ -3217,7 +3278,11 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
             RETURN_IF_FAIL(frame.status);
             if (!frame.pulled || exhausted) {
               if (frame.source_eof && !exhausted) {
-                for (const auto& op : root_ops_) op->OnInputDrained();
+                if (root_source_) root_source_->MarkObservedComplete();
+                for (const auto& op : root_ops_) {
+                  op->MarkObservedComplete();
+                  op->OnInputDrained();
+                }
               }
               for (const auto& op : root_ops_) op->ReleaseScratch();
               root_exhausted_ = true;
@@ -3278,7 +3343,11 @@ bool PipelineRunner::AttachRuntimeFilter(
     ValueType type) {
   PipelineSource* target =
       RuntimeFilterTarget(stages_, root_source_, root_ops_);
-  return target != nullptr && target->AttachRuntimeFilter(group, column, type);
+  if (target != nullptr && target->AttachRuntimeFilter(group, column, type)) {
+    root_externally_rf_pruned_ = true;
+    return true;
+  }
+  return false;
 }
 
 bool PipelineRunner::AttachCompositeRuntimeFilter(
@@ -3287,8 +3356,96 @@ bool PipelineRunner::AttachCompositeRuntimeFilter(
     const std::vector<bool>& case_insensitive) {
   PipelineSource* target =
       RuntimeFilterTarget(stages_, root_source_, root_ops_);
-  return target != nullptr && target->AttachCompositeRuntimeFilter(
-                                  group, columns, types, case_insensitive);
+  if (target != nullptr && target->AttachCompositeRuntimeFilter(
+                               group, columns, types, case_insensitive)) {
+    root_externally_rf_pruned_ = true;
+    return true;
+  }
+  return false;
+}
+
+std::vector<RuntimeFacts> RuntimeFactRegistry::Snapshot() const {
+  bool any_rf = false;
+  for (const auto& c : counters_) {
+    if (c && c->rf_attach_count.load(std::memory_order_acquire) > 0) {
+      any_rf = true;
+      break;
+    }
+  }
+  auto is_externally_pruned = [&](uint64_t root_rid) -> bool {
+    if (!any_rf || root_rid == 0) return false;
+    std::unordered_set<uint64_t> subtree;
+    std::vector<uint64_t> stack{root_rid};
+    subtree.insert(root_rid);
+    while (!stack.empty()) {
+      const uint64_t cur = stack.back();
+      stack.pop_back();
+      if (const auto it = children_.find(cur); it != children_.end()) {
+        for (uint64_t ch : it->second) {
+          if (subtree.insert(ch).second) stack.push_back(ch);
+        }
+      }
+    }
+    for (uint64_t rid : subtree) {
+      const auto it = rf_sources_.find(rid);
+      if (it == rf_sources_.end()) continue;
+      for (const auto& c : it->second) {
+        if (!c) continue;
+        const uint32_t attached =
+            c->rf_attach_count.load(std::memory_order_acquire);
+        if (attached == 0) continue;
+        const uint32_t attributed =
+            c->rf_attributed_count.load(std::memory_order_acquire);
+        if (attached > attributed) return true;
+        std::lock_guard<std::mutex> lock(c->rf_mu);
+        for (uint64_t writer : c->rf_writers) {
+          if (!subtree.contains(writer)) return true;
+        }
+      }
+    }
+    return false;
+  };
+  std::unordered_map<uint64_t, RuntimeFacts> by_rid;
+  for (const auto& c : counters_) {
+    if (!c || !c->started.load(std::memory_order_acquire) ||
+        c->resource_ids.empty()) {
+      continue;
+    }
+    const bool done = c->complete.load(std::memory_order_acquire) &&
+                      !c->reset_invalidated.load(std::memory_order_acquire);
+    const feedback::ObservationKind kind =
+        done ? feedback::ObservationKind::kComplete
+             : feedback::ObservationKind::kPartial;
+    const uint64_t rows = c->output_rows.load(std::memory_order_relaxed);
+    for (uint64_t rid : c->resource_ids) {
+      auto [it, inserted] = by_rid.try_emplace(
+          rid, RuntimeFacts{
+                   .plan_resource_id = rid,
+                   .kind = kind,
+                   .output_rows = rows,
+                   .pruned_by_external_runtime_filter = false,
+               });
+      if (!inserted &&
+          it->second.kind != feedback::ObservationKind::kComplete &&
+          kind == feedback::ObservationKind::kComplete) {
+        it->second.kind = kind;
+        it->second.output_rows = rows;
+      }
+    }
+  }
+  std::vector<RuntimeFacts> out;
+  out.reserve(by_rid.size());
+  for (auto& [rid, fact] : by_rid) {
+    fact.pruned_by_external_runtime_filter = is_externally_pruned(rid);
+    out.push_back(fact);
+  }
+  std::ranges::sort(out, {}, &RuntimeFacts::plan_resource_id);
+  return out;
+}
+
+std::vector<RuntimeFacts> PipelineRunner::CollectRuntimeFacts() const {
+  if (!runtime_facts_) return {};
+  return runtime_facts_->Snapshot();
 }
 
 static void ExplainCompaction(std::ostream& out,
@@ -3558,9 +3715,11 @@ Status OpenStreamChain(
     const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
   if (src != nullptr) {
     RETURN_IF_FAIL(src->Open(ctx));
+    src->MarkObservedStarted();
   }
   for (const auto& op : ops) {
     RETURN_IF_FAIL(op->Open(ctx));
+    op->MarkObservedStarted();
   }
   return Status::kSuccess;
 }
@@ -3602,9 +3761,14 @@ StatusOr<bool> PullStreamTile(
       cur.Reset();
       arena.Rewind(mark);
       *stream_eof = true;
+      if (!parallel_worker_id.has_value()) {
+        src->MarkObservedComplete();
+        for (const auto& op : ops) op->MarkObservedComplete();
+      }
       for (const auto& op : ops) op->ReleaseScratch();
       return false;
     }
+    src->RecordObservedRows(cur.Size());
     bool op_exhausted = false;
     const Status chain_st =
         ApplyOperatorChainTile(ctx, ops, arena, &cur, &scratch, &op_exhausted,
@@ -4065,10 +4229,12 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
     } else {
       if (need_open) {
         open_st = up->Open(ctx);
+        if (open_st.ok()) up->MarkObservedStarted();
       }
       if (open_st.ok()) {
         got = up->NextTile(ctx, pull_arena, &pulled, kDefaultVectorSize);
         if (got.HasValue() && got.Value() && !pulled.Empty()) {
+          up->RecordObservedRows(pulled.Size());
           frozen_cap = pull_arena.CapacityBytes();
           StatusOr<BufferPin> pin_or = pull_arena.FreezeToPin();
           if (!pin_or.HasValue()) {
@@ -4077,6 +4243,8 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
           } else if (pin_or.Value()) {
             pulled.AddPin(pin_or.MoveValue());
           }
+        } else if (got.HasValue() && !got.Value()) {
+          up->MarkObservedComplete();
         }
       }
     }
