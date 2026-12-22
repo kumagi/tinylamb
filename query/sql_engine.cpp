@@ -8162,6 +8162,31 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   auto select = shared_ptr<SelStmt>(std::move(select_statement));
   SelStmt& sel = *select;
+  if (derived_plan_out == nullptr && !select_only_ &&
+      !suppress_ce_feedback_record_ && database_ != nullptr &&
+      database_->IsAutoAnalyzeEnabled() && database_->HasPendingAutoAnalyze() &&
+      ctx.txn_.WriteSetEmpty() && !ctx.txn_.IsCatalogDirty() &&
+      !ctx.txn_.IsStatsDirty() && !ctx.txn_.IsFinished()) {
+    unordered_set<string> cte_names;
+    for (const auto& [cte_name, cte_body] : sel.WithQueries()) {
+      (void)cte_body;
+      cte_names.insert(AsciiToLower(cte_name));
+    }
+    vector<string> aa_tables;
+    for (const auto& src : sel.Sources()) {
+      if (src.query || src.unnest || src.vector_search.has_value() ||
+          src.table.empty()) {
+        continue;
+      }
+      if (cte_names.contains(AsciiToLower(src.table))) {
+        continue;
+      }
+      aa_tables.push_back(src.table);
+    }
+    if (!aa_tables.empty()) {
+      (void)database_->MaybeTriggerAutoAnalyzeForTables(ctx, aa_tables, 2);
+    }
+  }
   auto has_subquery = [](const Expr& e) {
     bool found = false;
     sr::VisitExpressionQueryNodes(e, [&](const SelStmt*) { found = true; });
@@ -13926,6 +13951,21 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
       compiled->catalog_instance_id == 0 ||
       (database_ != nullptr &&
        compiled->catalog_instance_id == database_->CatalogInstanceId());
+  if ((compiled->kind == CompiledPlan::Kind::kSelect ||
+       compiled->kind == CompiledPlan::Kind::kGroupedSelect) &&
+      !select_only_ && !suppress_ce_feedback_record_ && database_ != nullptr &&
+      database_->IsAutoAnalyzeEnabled() && database_->HasPendingAutoAnalyze()) {
+    vector<string> aa_tables;
+    aa_tables.reserve(compiled->retained_tables.size());
+    for (const auto& t : compiled->retained_tables) {
+      if (t != nullptr) {
+        aa_tables.emplace_back(t->GetSchema().Name());
+      }
+    }
+    if (!aa_tables.empty()) {
+      (void)database_->MaybeTriggerAutoAnalyzeForTables(ctx, aa_tables, 2);
+    }
+  }
   const bool stats_epochs_ok =
       database_ != nullptr &&
       rg::all_of(compiled->table_stats_epochs, [&](const auto& kv) {

@@ -191,9 +191,31 @@ class Database final : public CatalogReader {
   [[nodiscard]] uint64_t TableStatsEpoch(std::string_view canonical) const;
   [[nodiscard]] std::string TableLastAutoAnalyzeError(
       std::string_view table_name) const;
+  struct AutoAnalyzePolicy {
+    size_t max_tables{1};
+    int64_t max_defer_ms{3000};
+    int64_t busy_timeout_ms{5000};
+    int64_t idle_timeout_ms{30000};
+    bool allow_while_busy{true};
+  };
+
+  void SetAutoAnalyzeEnabled(bool enabled) noexcept {
+    auto_analyze_enabled_.store(enabled, std::memory_order_release);
+  }
+  [[nodiscard]] bool IsAutoAnalyzeEnabled() const noexcept {
+    return auto_analyze_enabled_.load(std::memory_order_acquire);
+  }
   Status RunAutoAnalyzeTable(std::string_view table_name);
   size_t RunPendingAutoAnalyze(size_t max_tables = 4);
+  size_t MaybeTriggerAutoAnalyze(const AutoAnalyzePolicy& policy);
   size_t MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables = 1);
+  // Synchronous SELECT-boundary hook for severely stale referenced tables on a
+  // strictly clean transaction context; preserves snapshot isolation by caching
+  // freshly published stats only into `ctx` (clearing layout proofs on gen
+  // mismatch).
+  size_t MaybeTriggerAutoAnalyzeForTables(TransactionContext& ctx,
+                                          std::span<const std::string> tables,
+                                          size_t max_tables = 2);
   [[nodiscard]] bool HasPendingAutoAnalyze() const noexcept {
     return pending_auto_analyze_hint_.load(std::memory_order_relaxed) > 0;
   }
@@ -461,9 +483,14 @@ class Database final : public CatalogReader {
     // Monotonic (steady_clock) timestamp in ms; may be negative after reopen
     // when persisted wall-clock age exceeds current host uptime.
     int64_t last_analyzed_steady_ms{0};
+    int64_t pending_since_steady_ms{0};
     int64_t next_retry_ms{0};
+    uint64_t last_attempt_seq{0};
     uint64_t in_flight_token{0};
+    uint64_t pending_publish_run_token{0};
+    uint64_t pending_publish_captured_mods{0};
     uint32_t consecutive_failures{0};
+    uint32_t consecutive_timeouts{0};
     std::string last_failure_reason;
     bool has_last_analyzed{false};
     bool needs_auto_analyze{false};
@@ -471,7 +498,18 @@ class Database final : public CatalogReader {
   };
   void MarkTableStatsPublished(std::string_view canonical_name,
                                page_id_t first_pid, uint64_t layout_generation,
-                               uint64_t rows);
+                               uint64_t rows,
+                               uint64_t auto_analyze_run_token = 0);
+  Status UpdateStatisticsInternal(TransactionContext& ctx,
+                                  std::string_view schema_name,
+                                  const TableStatistics& ts,
+                                  uint64_t auto_analyze_run_token);
+  Status RunAutoAnalyzeTableWithPolicy(
+      std::string_view table_name, const AutoAnalyzePolicy& policy,
+      bool is_busy, std::optional<TableStatistics>* published_out = nullptr,
+      page_id_t* published_pid_out = nullptr);
+  std::vector<std::string> SelectAutoAnalyzeCandidates(
+      const AutoAnalyzePolicy& policy, bool is_busy, int64_t now_ms);
   void MarkTableStatsMetaChanged(std::string_view canonical_name,
                                  bool mark_needs_auto_analyze);
   void FlushPendingStatsModificationCounts();
@@ -520,10 +558,13 @@ class Database final : public CatalogReader {
   std::condition_variable stats_freshness_cv_;
   std::unordered_map<std::string, TableStatsFreshness> stats_freshness_;
   uint64_t next_auto_analyze_token_{0};
+  uint64_t next_auto_analyze_attempt_seq_{0};
   std::atomic<uint64_t> pending_auto_analyze_hint_{0};
   std::atomic<uint64_t> dirty_tables_hint_{0};
   std::atomic<int64_t> last_idle_check_steady_ms_{0};
   std::atomic<bool> auto_analyze_running_{false};
+  std::atomic<bool> auto_analyze_enabled_{true};
+  std::atomic<bool> shutting_down_{false};
 
   std::unique_ptr<PageStorage> storage_;
 

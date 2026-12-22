@@ -177,6 +177,8 @@ class TransactionContext {
   StatusOr<std::shared_ptr<Table>> GetTable(std::string_view table_name);
   StatusOr<std::shared_ptr<TableStatistics>> GetStats(
       std::string_view table_name);
+  void CacheStats(std::string_view table_name,
+                  std::shared_ptr<TableStatistics> stats);
 
   Status PreCommit() {
     return FinishWithInvalidation([&] { return txn_.PreCommit(); },

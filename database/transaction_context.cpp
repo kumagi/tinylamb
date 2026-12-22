@@ -459,6 +459,18 @@ StatusOr<std::shared_ptr<Table>> TransactionContext::GetTable(
   return tables_.emplace(cache_key, std::move(shared)).first->second;
 }
 
+void TransactionContext::CacheStats(std::string_view table_name,
+                                    std::shared_ptr<TableStatistics> stats) {
+  if (!stats) {
+    return;
+  }
+  std::optional<std::string> buf;
+  const std::string_view physical = ResolvePhysicalName(table_name, &buf);
+  const std::string cache_key = AsciiToLower(physical);
+  std::scoped_lock lock(cache_mutex_);
+  stats_.insert_or_assign(cache_key, std::move(stats));
+}
+
 StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     std::string_view table_name) {
   std::optional<std::string> buf;

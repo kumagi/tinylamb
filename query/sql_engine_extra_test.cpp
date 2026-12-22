@@ -5127,6 +5127,102 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_FALSE(database_->TableNeedsAutoAnalyze("df_spoof"));
 }
 
+TEST_F(SqlEngineExtraTest,
+       SyncAutoAnalyzeRefreshesSeverelyStaleTableAndRespectsDisable) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "CREATE TABLE saa_t (k INT64, v INT64)");
+    RunSql(engine_.get(), &ctx,
+           "INSERT INTO saa_t SELECT x, MOD(x, 10) FROM "
+           "UNNEST(GENERATE_ARRAY(1, 300)) AS x");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_TRUE(database_->TableNeedsAutoAnalyze("saa_t"));
+
+  database_->SetAutoAnalyzeEnabled(false);
+  {
+    auto ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx, "SELECT COUNT(*) FROM saa_t");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_TRUE(database_->TableNeedsAutoAnalyze("saa_t"));
+
+  database_->SetAutoAnalyzeEnabled(true);
+  {
+    auto ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx, "EXPLAIN SELECT COUNT(*) FROM saa_t");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_TRUE(database_->TableNeedsAutoAnalyze("saa_t"));
+
+  {
+    auto ctx = database_->BeginContext();
+    const auto rows = RunSql(engine_.get(), &ctx, "SELECT COUNT(*) FROM saa_t");
+    ASSERT_EQ(rows, (std::vector<Row>{Row({Value(int64_t{300})})}));
+    auto st = ctx.GetStats("saa_t");
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus();
+    EXPECT_EQ(st.Value()->Rows(), 300U);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_FALSE(database_->TableNeedsAutoAnalyze("saa_t"));
+}
+
+TEST_F(SqlEngineExtraTest, SyncAutoAnalyzeClearsLayoutProofsForOlderSnapshot) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx,
+           "CREATE TABLE saa_ord (k INT64 NOT NULL PRIMARY KEY, v INT64)");
+    RunSql(engine_.get(), &ctx, "INSERT INTO saa_ord VALUES (500, 0)");
+    RunSql(engine_.get(), &ctx,
+           "INSERT INTO saa_ord SELECT x, x FROM "
+           "UNNEST(GENERATE_ARRAY(1, 299)) AS x");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  auto ro = database_->BeginReadOnlyContext();
+
+  {
+    auto del = database_->BeginContext();
+    RunSql(engine_.get(), &del, "DELETE FROM saa_ord WHERE k = 500");
+    ASSERT_EQ(del.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_TRUE(database_->TableNeedsAutoAnalyze("saa_ord"));
+
+  const auto rows =
+      RunSql(engine_.get(), &ro, "SELECT k, v FROM saa_ord ORDER BY k");
+  ASSERT_EQ(rows.size(), 300U);
+  for (int64_t i = 0; i < 299; ++i) {
+    EXPECT_EQ(rows[static_cast<size_t>(i)][0], Value(i + 1));
+  }
+  EXPECT_EQ(rows[299][0], Value(int64_t{500}));
+  EXPECT_FALSE(database_->TableNeedsAutoAnalyze("saa_ord"));
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ro_stats,
+                        ro.GetStats("saa_ord"));
+  EXPECT_EQ(ro_stats->Rows(), 299U);
+  EXPECT_EQ(ro_stats->LayoutGeneration(), 0U);
+  EXPECT_FALSE(ro_stats->Column(0).IsNonDecreasing());
+  EXPECT_FALSE(ro_stats->Column(0).NormsExactUpper());
+  EXPECT_EQ(ro_stats->Column(0).SynopsisFlags(), 0U);
+
+  const auto explain_rows =
+      RunSql(engine_.get(), &ro, "EXPLAIN SELECT k, v FROM saa_ord ORDER BY k");
+  std::string explain;
+  for (const Row& r : explain_rows) {
+    explain += r[0].AsStringView();
+    explain += '\n';
+  }
+  EXPECT_NE(explain.find("Sort"), std::string::npos) << explain;
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+
+  auto fresh = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fresh_stats,
+                        fresh.GetStats("saa_ord"));
+  EXPECT_NE(fresh_stats->LayoutGeneration(), 0U);
+  EXPECT_TRUE(fresh_stats->Column(0).IsNonDecreasing());
+  ASSERT_EQ(fresh.PreCommit(), Status::kSuccess);
+}
+
 TEST_F(SqlEngineExtraTest, BypassPlanCachePreventsProbeCachePollution) {
   auto ctx0 = database_->BeginContext();
   RunSql(engine_.get(), &ctx0, "CREATE TABLE bpc_t (id INT64, v INT64)");

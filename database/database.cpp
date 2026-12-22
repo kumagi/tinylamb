@@ -42,8 +42,11 @@
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/parallel_work.hpp"
+#include "common/query_grant.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/serdes.hpp"
 #include "common/spill/spill_store.hpp"
+#include "common/statement_deadline.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/database_files.hpp"
@@ -1008,6 +1011,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       if (s.analyzed_at_ms <= 0 || s.mods >= threshold || age_stale) {
         if (!entry.needs_auto_analyze) {
           entry.needs_auto_analyze = true;
+          entry.pending_since_steady_ms = steady_now_ms;
           database->pending_auto_analyze_hint_.fetch_add(
               1, std::memory_order_relaxed);
         }
@@ -3937,6 +3941,14 @@ Status Database::RewriteSameTxnStatsLayoutGen(TransactionContext& ctx,
 Status Database::UpdateStatistics(TransactionContext& ctx,
                                   std::string_view schema_name,
                                   const TableStatistics& ts) {
+  return UpdateStatisticsInternal(ctx, schema_name, ts,
+                                  /*auto_analyze_run_token=*/0);
+}
+
+Status Database::UpdateStatisticsInternal(TransactionContext& ctx,
+                                          std::string_view schema_name,
+                                          const TableStatistics& ts,
+                                          uint64_t auto_analyze_run_token) {
   std::scoped_lock lock(catalog_mu_);
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   const Schema& schema = tbl.GetSchema();
@@ -3975,12 +3987,13 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
       ctx.NotePendingStatsGenRewrite(canonical, tbl.FirstPageId(),
                                      ts.LayoutGeneration(), published_gen);
     }
-    ctx.txn_.AddFinishHook(
-        MakeFinishHook([this, canonical, pid = tbl.FirstPageId(),
-                        published_gen = std::move(published_gen),
-                        rows = ts.Rows()](TransactionStatus status) {
+    ctx.txn_.AddFinishHook(MakeFinishHook(
+        [this, canonical, pid = tbl.FirstPageId(),
+         published_gen = std::move(published_gen), rows = ts.Rows(),
+         auto_analyze_run_token](TransactionStatus status) {
           if (status == TransactionStatus::kCommitted) {
-            MarkTableStatsPublished(canonical, pid, *published_gen, rows);
+            MarkTableStatsPublished(canonical, pid, *published_gen, rows,
+                                    auto_analyze_run_token);
           }
         }));
   } else if (any_written) {
@@ -4056,6 +4069,7 @@ void Database::MarkTableStatsMetaChanged(std::string_view canonical_name,
   ++entry.analyze_generation;
   if (mark_needs_auto_analyze && !entry.needs_auto_analyze) {
     entry.needs_auto_analyze = true;
+    entry.pending_since_steady_ms = SteadyNowMs();
     pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
   }
 }
@@ -5073,29 +5087,57 @@ Status Database::RenameCheckConstraintsTableLocked(
 void Database::MarkTableStatsPublished(std::string_view canonical_name,
                                        page_id_t first_pid,
                                        uint64_t layout_generation,
-                                       uint64_t rows) {
+                                       uint64_t rows,
+                                       uint64_t auto_analyze_run_token) {
   const int64_t now_ms = SteadyNowMs();
   const std::string key = AsciiToLower(canonical_name);
   std::scoped_lock lock(stats_freshness_mu_);
   auto& entry = stats_freshness_[key];
   const bool was_dirty = entry.committed_mutations > 0;
+  const bool was_pending = entry.needs_auto_analyze;
+  const bool retain_delta =
+      auto_analyze_run_token != 0 && entry.in_flight &&
+      entry.in_flight_token == auto_analyze_run_token &&
+      entry.pending_publish_run_token == auto_analyze_run_token;
   entry.first_pid = first_pid;
   entry.analyzed_rows = rows;
-  entry.committed_mutations = 0;
-  if (was_dirty) {
+  if (retain_delta) {
+    const uint64_t captured = entry.pending_publish_captured_mods;
+    entry.committed_mutations = entry.committed_mutations >= captured
+                                    ? (entry.committed_mutations - captured)
+                                    : 0;
+  } else {
+    entry.committed_mutations = 0;
+  }
+  entry.pending_publish_run_token = 0;
+  entry.pending_publish_captured_mods = 0;
+  const bool is_dirty = entry.committed_mutations > 0;
+  if (was_dirty && !is_dirty) {
     DecrementPendingHint(dirty_tables_hint_);
+  } else if (!was_dirty && is_dirty) {
+    dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
   }
   entry.layout_generation = layout_generation;
   entry.last_analyzed_steady_ms = now_ms;
   entry.has_last_analyzed = true;
   entry.next_retry_ms = 0;
   entry.consecutive_failures = 0;
+  entry.consecutive_timeouts = 0;
   entry.last_failure_reason.clear();
-  const bool was_pending = entry.needs_auto_analyze;
-  entry.needs_auto_analyze = false;
+  const uint64_t threshold = std::max<uint64_t>(256, rows / 5);
+  const bool now_pending =
+      retain_delta && entry.committed_mutations >= threshold;
+  entry.needs_auto_analyze = now_pending;
+  entry.pending_since_steady_ms =
+      now_pending
+          ? (entry.pending_since_steady_ms > 0 ? entry.pending_since_steady_ms
+                                               : now_ms)
+          : 0;
   ++entry.analyze_generation;
-  if (was_pending) {
+  if (was_pending && !now_pending) {
     DecrementPendingHint(pending_auto_analyze_hint_);
+  } else if (!was_pending && now_pending) {
+    pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -5104,6 +5146,7 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
   if (mutated_rows == 0 || table_name.empty()) {
     return;
   }
+  const int64_t now_ms = SteadyNowMs();
   const std::string key = AsciiToLower(table_name);
   std::scoped_lock lock(stats_freshness_mu_);
   auto& entry = stats_freshness_[key];
@@ -5120,6 +5163,7 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
   if (entry.committed_mutations >= threshold) {
     if (!entry.needs_auto_analyze) {
       entry.needs_auto_analyze = true;
+      entry.pending_since_steady_ms = now_ms;
       pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
     }
   }
@@ -5186,14 +5230,29 @@ std::string Database::TableLastAutoAnalyzeError(
 }
 
 Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
+  return RunAutoAnalyzeTableWithPolicy(
+      table_name, AutoAnalyzePolicy{},
+      TransactionStats().active_transactions > 0);
+}
+
+Status Database::RunAutoAnalyzeTableWithPolicy(
+    std::string_view table_name, const AutoAnalyzePolicy& policy, bool is_busy,
+    std::optional<TableStatistics>* published_out,
+    page_id_t* published_pid_out) {
   if (storage_ == nullptr || storage_->pm_ == nullptr || table_name.empty()) {
     return Status::kInvalidArgument;
+  }
+  if (!IsAutoAnalyzeEnabled() ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return StatusError(StatusCode::kQueryCanceled,
+                       "auto-analyze disabled or shutting down");
   }
   const int64_t now_ms = SteadyNowMs();
   const std::string key = AsciiToLower(table_name);
   uint64_t expected_gen = 0;
   uint64_t snapshot_mutations = 0;
   uint64_t run_token = 0;
+  uint32_t prior_timeouts = 0;
   {
     std::scoped_lock lock(stats_freshness_mu_);
     auto it = stats_freshness_.find(key);
@@ -5214,8 +5273,10 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
     }
     it->second.in_flight = true;
     it->second.in_flight_token = run_token;
+    it->second.last_attempt_seq = ++next_auto_analyze_attempt_seq_;
     expected_gen = it->second.analyze_generation;
     snapshot_mutations = it->second.committed_mutations;
+    prior_timeouts = it->second.consecutive_timeouts;
   }
   ScopeExit clear_inflight([&] {
     {
@@ -5225,17 +5286,22 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
           it->second.in_flight_token == run_token) {
         it->second.in_flight = false;
         it->second.in_flight_token = 0;
+        it->second.pending_publish_run_token = 0;
+        it->second.pending_publish_captured_mods = 0;
       }
     }
     stats_freshness_cv_.notify_all();
   });
 
-  const auto record_failure = [&](std::string reason) {
+  const auto record_failure = [&](std::string reason, bool is_timeout = false) {
     std::scoped_lock lock(stats_freshness_mu_);
     if (auto it = stats_freshness_.find(key);
         it != stats_freshness_.end() &&
         it->second.in_flight_token == run_token) {
       ++it->second.consecutive_failures;
+      if (is_timeout) {
+        ++it->second.consecutive_timeouts;
+      }
       it->second.last_failure_reason = std::move(reason);
       const int64_t backoff =
           std::min<int64_t>(60000, int64_t{250} << std::min<uint32_t>(
@@ -5243,14 +5309,51 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
       it->second.next_retry_ms = now_ms + backoff;
     }
   };
+
+  // Acquire a bounded non-blocking (when busy) query grant so background
+  // auto-analyze never queues behind or starves foreground queries.
+  const auto& budget = ProcessMemoryBudget::Global();
+  const size_t q_max =
+      budget.Unlimited() ? (size_t{32} << 20)
+                         : budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  const size_t preferred =
+      budget.Unlimited()
+          ? (size_t{32} << 20)
+          : std::min<size_t>(
+                q_max, std::min<size_t>(
+                           size_t{32} << 20,
+                           std::max<size_t>(size_t{1} << 20, q_max / 10)));
+  const size_t min_bytes = std::min<size_t>(size_t{1} << 20, q_max);
+  auto grant_or = QueryMemoryCoordinator::Global().AcquireGrant(
+      preferred, min_bytes, /*wait_timeout_ms=*/is_busy ? 0 : 100);
+  if (!grant_or.HasValue()) {
+    record_failure("grant_denied");
+    return grant_or.GetStatus();
+  }
+  QueryMemoryGrant grant = grant_or.MoveValue();
+
   // Collect outside AutoCompactTableForAnalyze (never recurse into compaction)
   // and close the read-only snapshot before opening pub_ctx.
   page_id_t captured_pid = 0;
   uint64_t captured_layout = 0;
+  uint64_t captured_incarnation = 0;
   Schema captured_schema("", {});
   std::optional<TableStatistics> collected_stats;
   {
     TransactionContext scan_ctx = BeginReadOnlyContext();
+    const int64_t timeout_ms =
+        is_busy ? policy.busy_timeout_ms : policy.idle_timeout_ms;
+    if (timeout_ms > 0) {
+      scan_ctx.txn_.SetStatementTimeout(std::chrono::milliseconds(timeout_ms));
+      scan_ctx.txn_.BeginStatementTimer();
+    }
+    ScopedStatementDeadline deadline_scope(scan_ctx.txn_.StatementDeadlineNs(),
+                                           &shutting_down_);
+    static const std::atomic<size_t> kSingleWorker{1};
+    std::optional<ScopedQueryParallelismBudget> busy_worker_guard;
+    if (is_busy) {
+      busy_worker_guard.emplace(&kSingleWorker, 1);
+    }
     auto tbl_or = GetTable(scan_ctx, table_name);
     if (!tbl_or.HasValue()) {
       (void)scan_ctx.PreCommit();
@@ -5272,18 +5375,39 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
       return Status::kSuccess;
     }
     const Table& tbl = tbl_or.Value();
+    if (tbl.IncarnationState() != nullptr &&
+        !tbl.IncarnationState()->IsLive()) {
+      (void)scan_ctx.PreCommit();
+      return Status::kSuccess;
+    }
     captured_pid = tbl.FirstPageId();
     captured_layout = tbl.LayoutGeneration();
+    captured_incarnation = tbl.Incarnation();
     captured_schema = tbl.GetSchema();
+    AnalyzeOptions opts;
+    if (prior_timeouts >= 2) {
+      opts.sample_rate = 0.1;
+    }
+    if (auto ext_or =
+            ListExtendedStatisticsForTable(scan_ctx, captured_schema.Name());
+        ext_or.HasValue()) {
+      opts.ext_stats_defs = ext_or.MoveValue();
+    }
     collected_stats.emplace(captured_schema);
-    const Status collect_st = collected_stats->Update(scan_ctx.txn_, tbl);
+    const Status collect_st =
+        collected_stats->Update(scan_ctx.txn_, tbl, &grant, opts);
     (void)scan_ctx.PreCommit();
     if (!collect_st.ok()) {
-      record_failure("collect:" +
-                     std::to_string(static_cast<int>(collect_st.GetCode())));
+      const bool canceled =
+          collect_st.GetCode() == StatusCode::kQueryCanceled &&
+          !shutting_down_.load(std::memory_order_acquire);
+      record_failure(
+          "collect:" + std::to_string(static_cast<int>(collect_st.GetCode())),
+          canceled);
       return collect_st;
     }
   }
+  grant.ReleaseGrant();
   TableStatistics& stats = *collected_stats;
 
   std::function<void()> before_publish_hook;
@@ -5294,9 +5418,14 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
   if (before_publish_hook) {
     before_publish_hook();
   }
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    return StatusError(StatusCode::kQueryCanceled,
+                       "auto-analyze shutting down");
+  }
 
   // Re-verify in-flight ownership, table identity, full schema (names, types,
-  // collations), layout generation, and analyze_generation before publishing.
+  // collations), incarnation, layout generation, and analyze_generation before
+  // publishing.
   {
     std::scoped_lock lock(stats_freshness_mu_);
     auto it = stats_freshness_.find(key);
@@ -5324,6 +5453,7 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
   };
   if (!latest_or.HasValue() ||
       latest_or.Value().FirstPageId() != captured_pid ||
+      latest_or.Value().Incarnation() != captured_incarnation ||
       !schemas_match(latest_or.Value().GetSchema(), captured_schema)) {
     (void)pub_ctx.txn_.Abort();
     record_failure("publish:schema_or_identity_changed");
@@ -5335,8 +5465,9 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
     // the fresh distribution instead of starving under continuous writes.
     stats.ClearLayoutProofs();
   }
-  // Capture mutations that committed while scanning BEFORE PreCommit runs
-  // MarkTableStatsPublished (which resets committed_mutations to 0).
+  // Arm atomic delta subtraction (consumed by MarkTableStatsPublished under
+  // stats_freshness_mu_) so mutations committing between snapshot capture and
+  // pub_ctx commit are never dropped.
   uint64_t during_scan = 0;
   bool ownership_lost = false;
   {
@@ -5350,6 +5481,8 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
       during_scan = it->second.committed_mutations > snapshot_mutations
                         ? it->second.committed_mutations - snapshot_mutations
                         : 0;
+      it->second.pending_publish_run_token = run_token;
+      it->second.pending_publish_captured_mods = snapshot_mutations;
     }
   }
   if (ownership_lost) {
@@ -5357,7 +5490,8 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
     return Status::kSuccess;
   }
   stats.SetModificationCount(during_scan);
-  const Status upd_st = UpdateStatistics(pub_ctx, table_name, stats);
+  const Status upd_st =
+      UpdateStatisticsInternal(pub_ctx, table_name, stats, run_token);
   if (!upd_st.ok()) {
     (void)pub_ctx.txn_.Abort();
     record_failure("publish_update:" +
@@ -5370,40 +5504,23 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
                    std::to_string(static_cast<int>(commit_st.GetCode())));
     return commit_st;
   }
-  // Retain mutations committed while collection was in flight and re-check
-  // freshness.
-  {
-    std::scoped_lock lock(stats_freshness_mu_);
-    if (auto it = stats_freshness_.find(key);
-        it != stats_freshness_.end() &&
-        it->second.in_flight_token == run_token) {
-      const bool was_dirty = it->second.committed_mutations > 0;
-      it->second.committed_mutations =
-          it->second.committed_mutations >
-                  std::numeric_limits<uint64_t>::max() - during_scan
-              ? std::numeric_limits<uint64_t>::max()
-              : it->second.committed_mutations + during_scan;
-      if (!was_dirty && it->second.committed_mutations > 0) {
-        dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
-      }
-      const uint64_t threshold =
-          std::max<uint64_t>(256, it->second.analyzed_rows / 5);
-      const bool was_pending = it->second.needs_auto_analyze;
-      const bool now_pending = (it->second.committed_mutations >= threshold);
-      it->second.needs_auto_analyze = now_pending;
-      if (!was_pending && now_pending) {
-        pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
-      } else if (was_pending && !now_pending) {
-        DecrementPendingHint(pending_auto_analyze_hint_);
-      }
-    }
+  if (published_out != nullptr) {
+    *published_out = std::move(stats);
+  }
+  if (published_pid_out != nullptr) {
+    *published_pid_out = captured_pid;
   }
   return Status::kSuccess;
 }
 
-size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
-  const int64_t now_ms = SteadyNowMs();
-  std::vector<std::string> pending;
+std::vector<std::string> Database::SelectAutoAnalyzeCandidates(
+    const AutoAnalyzePolicy& policy, bool is_busy, int64_t now_ms) {
+  struct Cand {
+    std::string name;
+    uint64_t last_attempt_seq{0};
+    double priority{0.0};
+  };
+  std::vector<Cand> cands;
   {
     std::scoped_lock lock(stats_freshness_mu_);
     for (auto& [name, st] : stats_freshness_) {
@@ -5412,24 +5529,73 @@ size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
           (now_ms - st.last_analyzed_steady_ms) >= kAutoAnalyzeStaleAgeMs;
       if (age_stale && !st.needs_auto_analyze) {
         st.needs_auto_analyze = true;
+        st.pending_since_steady_ms = now_ms;
         pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
       }
-      if (st.needs_auto_analyze && !st.in_flight &&
-          (st.next_retry_ms <= 0 || now_ms >= st.next_retry_ms)) {
-        pending.push_back(name);
-        if (pending.size() >= max_tables) {
-          break;
-        }
+      if (!st.needs_auto_analyze || st.in_flight ||
+          (st.next_retry_ms > 0 && now_ms < st.next_retry_ms)) {
+        continue;
       }
+      const uint64_t threshold = std::max<uint64_t>(256, st.analyzed_rows / 5);
+      const uint64_t double_thresh =
+          threshold <= std::numeric_limits<uint64_t>::max() / 2
+              ? threshold * 2
+              : std::numeric_limits<uint64_t>::max();
+      const int64_t waited_ms =
+          st.pending_since_steady_ms > 0
+              ? std::max<int64_t>(0, now_ms - st.pending_since_steady_ms)
+              : policy.max_defer_ms;
+      if (is_busy && waited_ms < policy.max_defer_ms &&
+          st.committed_mutations < double_thresh) {
+        continue;
+      }
+      const double staleness = static_cast<double>(st.committed_mutations) /
+                               static_cast<double>(threshold);
+      const double age_boost = static_cast<double>(waited_ms) / 1000.0;
+      cands.push_back(Cand{
+          .name = name,
+          .last_attempt_seq = st.last_attempt_seq,
+          .priority = staleness + age_boost,
+      });
     }
   }
+  // Round-robin by last_attempt_seq (never starves cooler stale tables under a
+  // continuously mutated hot table), breaking ties by staleness + age boost.
+  std::ranges::stable_sort(cands, [](const Cand& a, const Cand& b) {
+    if (a.last_attempt_seq != b.last_attempt_seq) {
+      return a.last_attempt_seq < b.last_attempt_seq;
+    }
+    if (a.priority != b.priority) {
+      return a.priority > b.priority;
+    }
+    return a.name < b.name;
+  });
+  const size_t limit = std::min(cands.size(), policy.max_tables);
+  std::vector<std::string> out;
+  out.reserve(limit);
+  for (size_t i = 0; i < limit; ++i) {
+    out.push_back(std::move(cands[i].name));
+  }
+  return out;
+}
+
+size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
+  if (max_tables == 0 || !IsAutoAnalyzeEnabled() ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return 0;
+  }
+  const int64_t now_ms = SteadyNowMs();
+  const bool is_busy = TransactionStats().active_transactions > 0;
+  const AutoAnalyzePolicy policy{.max_tables = max_tables, .max_defer_ms = 0};
+  const std::vector<std::string> pending =
+      SelectAutoAnalyzeCandidates(policy, is_busy, now_ms);
   if (pending.empty()) {
     return 0;
   }
-  if (pending.size() == 1 || TransactionStats().active_transactions > 0) {
+  if (pending.size() == 1 || is_busy) {
     size_t ran = 0;
     for (const std::string& name : pending) {
-      if (RunAutoAnalyzeTable(name).ok()) {
+      if (RunAutoAnalyzeTableWithPolicy(name, policy, is_busy).ok()) {
         ++ran;
       }
     }
@@ -5437,7 +5603,8 @@ size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
   }
   std::atomic<size_t> ran{0};
   (void)RunParallelTasks(pending.size(), [&](size_t idx) {
-    if (RunAutoAnalyzeTable(pending[idx]).ok()) {
+    if (RunAutoAnalyzeTableWithPolicy(pending[idx], policy, /*is_busy=*/false)
+            .ok()) {
       ran.fetch_add(1, std::memory_order_relaxed);
     }
   });
@@ -5537,25 +5704,27 @@ void Database::FlushPendingStatsModificationCounts() {
   InvalidateSharedStatsCache(0, flushed_keys);
 }
 
-size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
-  if (storage_ == nullptr || storage_->pm_ == nullptr || max_tables == 0) {
+size_t Database::MaybeTriggerAutoAnalyze(const AutoAnalyzePolicy& policy) {
+  if (storage_ == nullptr || storage_->pm_ == nullptr ||
+      policy.max_tables == 0 || !IsAutoAnalyzeEnabled() ||
+      shutting_down_.load(std::memory_order_acquire)) {
     return 0;
   }
+  const int64_t now_ms = SteadyNowMs();
   const bool has_pending =
       pending_auto_analyze_hint_.load(std::memory_order_relaxed) > 0;
   if (!has_pending) {
     if (dirty_tables_hint_.load(std::memory_order_relaxed) == 0) {
       return 0;
     }
-    const int64_t now_ms = SteadyNowMs();
     const int64_t last_ms =
         last_idle_check_steady_ms_.load(std::memory_order_relaxed);
     if (last_ms != 0 && (now_ms - last_ms) < kAutoAnalyzeIdleScanIntervalMs) {
       return 0;
     }
   }
-  // Throttle whenever any foreground transaction is active or memory is tight.
-  if (TransactionStats().active_transactions > 0) {
+  const bool is_busy = TransactionStats().active_transactions > 0;
+  if (is_busy && !policy.allow_while_busy) {
     return 0;
   }
   if (IsAutoAnalyzeMemoryTight()) {
@@ -5570,12 +5739,131 @@ size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
     auto_analyze_running_.store(false, std::memory_order_release);
   });
   if (!has_pending) {
-    last_idle_check_steady_ms_.store(SteadyNowMs(), std::memory_order_relaxed);
+    last_idle_check_steady_ms_.store(now_ms, std::memory_order_relaxed);
   }
-  return RunPendingAutoAnalyze(max_tables);
+  AutoAnalyzePolicy effective = policy;
+  if (is_busy) {
+    effective.max_tables = 1;
+  }
+  const std::vector<std::string> pending =
+      SelectAutoAnalyzeCandidates(effective, is_busy, now_ms);
+  if (pending.empty()) {
+    return 0;
+  }
+  if (pending.size() == 1 || is_busy) {
+    size_t ran = 0;
+    for (const std::string& name : pending) {
+      if (RunAutoAnalyzeTableWithPolicy(name, effective, is_busy).ok()) {
+        ++ran;
+      }
+    }
+    return ran;
+  }
+  std::atomic<size_t> ran{0};
+  (void)RunParallelTasks(pending.size(), [&](size_t idx) {
+    if (RunAutoAnalyzeTableWithPolicy(pending[idx], effective,
+                                      /*is_busy=*/false)
+            .ok()) {
+      ran.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  return ran.load(std::memory_order_relaxed);
+}
+
+size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
+  return MaybeTriggerAutoAnalyze(AutoAnalyzePolicy{.max_tables = max_tables});
+}
+
+size_t Database::MaybeTriggerAutoAnalyzeForTables(
+    TransactionContext& ctx, std::span<const std::string> tables,
+    size_t max_tables) {
+  if (storage_ == nullptr || storage_->pm_ == nullptr || max_tables == 0 ||
+      tables.empty() || !IsAutoAnalyzeEnabled() ||
+      shutting_down_.load(std::memory_order_acquire) ||
+      !HasPendingAutoAnalyze() || !ctx.txn_.WriteSetEmpty() ||
+      ctx.txn_.IsCatalogDirty() || ctx.txn_.IsStatsDirty() ||
+      ctx.txn_.IsFinished() || IsAutoAnalyzeMemoryTight()) {
+    return 0;
+  }
+  const int64_t now_ms = SteadyNowMs();
+  std::vector<std::string> picked;
+  std::unordered_set<std::string> seen;
+  {
+    std::scoped_lock lock(stats_freshness_mu_);
+    for (const std::string& raw : tables) {
+      const std::string key = AsciiToLower(raw);
+      if (key.empty() || !seen.insert(key).second) {
+        continue;
+      }
+      const auto it = stats_freshness_.find(key);
+      if (it == stats_freshness_.end() || it->second.in_flight ||
+          (it->second.next_retry_ms > 0 && now_ms < it->second.next_retry_ms)) {
+        continue;
+      }
+      const bool severely_stale =
+          (!it->second.has_last_analyzed &&
+           it->second.committed_mutations >= 256) ||
+          it->second.committed_mutations >=
+              std::max<uint64_t>(1024, it->second.analyzed_rows);
+      if (!severely_stale) {
+        continue;
+      }
+      picked.push_back(raw);
+      if (picked.size() >= max_tables) {
+        break;
+      }
+    }
+  }
+  if (picked.empty()) {
+    return 0;
+  }
+  bool expected = false;
+  if (!auto_analyze_running_.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel)) {
+    return 0;
+  }
+  ScopeExit release([this] {
+    auto_analyze_running_.store(false, std::memory_order_release);
+  });
+  AutoAnalyzePolicy policy;
+  policy.max_tables = picked.size();
+  policy.max_defer_ms = 0;
+  const auto cancel_sig = ctx.txn_.CancelSignal();
+  ScopedStatementDeadline caller_deadline(ctx.txn_.StatementDeadlineNs(),
+                                          cancel_sig.get());
+  size_t ran = 0;
+  for (const std::string& raw : picked) {
+    auto tbl_or = ctx.GetTable(raw);
+    if (!tbl_or.HasValue() || !tbl_or.Value()) {
+      continue;
+    }
+    const std::string_view canonical = tbl_or.Value()->GetSchema().Name();
+    if (IsTempTablePhysicalName(canonical)) {
+      continue;
+    }
+    std::optional<TableStatistics> published;
+    page_id_t published_pid = 0;
+    if (RunAutoAnalyzeTableWithPolicy(canonical, policy, /*is_busy=*/true,
+                                      &published, &published_pid)
+            .ok() &&
+        published.has_value()) {
+      if (tbl_or.Value()->FirstPageId() == published_pid &&
+          tbl_or.Value()->GetSchema().ColumnCount() == published->Columns()) {
+        // pub_ctx always commits after ctx's snapshot began, so layout/norm
+        // proofs certified on pub_ctx's newer view cannot be trusted for ctx's
+        // older MVCC snapshot (e.g. a concurrent DELETE that restored order).
+        published->ClearLayoutProofs();
+        ctx.CacheStats(
+            raw, std::make_shared<TableStatistics>(std::move(*published)));
+      }
+      ++ran;
+    }
+  }
+  return ran;
 }
 
 Database::~Database() {
+  shutting_down_.store(true, std::memory_order_release);
   if (storage_ != nullptr && storage_->tm_ != nullptr) {
     storage_->tm_->SetCatalogCommitCallback({});
     storage_->tm_->SetStatsCommitCallback({});
@@ -5596,6 +5884,7 @@ Database::~Database() {
 }
 
 void Database::EmulateCrash() {
+  shutting_down_.store(true, std::memory_order_release);
   if (storage_ != nullptr) {
     storage_->DiscardAllUpdates();
   }

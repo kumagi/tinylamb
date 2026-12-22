@@ -5188,6 +5188,59 @@ TEST_F(DatabaseExtraTest,
   EXPECT_EQ(reopened->TablePendingMutations("aged"), 0U);
 }
 
+TEST_F(DatabaseExtraTest, AutoAnalyzeBusyFairAgingAndDisable) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(ctx,
+                         Schema("aa_hot", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db_->CreateTable(ctx,
+                         Schema("aa_cold", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const uint64_t hot_e0 = db_->TableStatsEpoch("aa_hot");
+  const uint64_t cold_e0 = db_->TableStatsEpoch("aa_cold");
+  db_->RecordTableDmlCommitted("aa_hot", 5000);
+  db_->RecordTableDmlCommitted("aa_cold", 300);
+
+  // Hold an active transaction throughout to exercise the busy path.
+  TransactionContext holder = db_->BeginReadOnlyContext();
+  Database::AutoAnalyzePolicy busy_policy;
+  busy_policy.max_tables = 1;
+  busy_policy.max_defer_ms = 0;
+
+  busy_policy.allow_while_busy = false;
+  EXPECT_EQ(db_->MaybeTriggerAutoAnalyze(busy_policy), 0U);
+  busy_policy.allow_while_busy = true;
+
+  db_->SetAutoAnalyzeEnabled(false);
+  EXPECT_EQ(db_->MaybeTriggerAutoAnalyze(busy_policy), 0U);
+  db_->SetAutoAnalyzeEnabled(true);
+
+  // First call analyzes the hotter table; immediately re-dirty aa_hot with an
+  // even larger delta so round-robin last_attempt_seq must still pick aa_cold.
+  EXPECT_EQ(db_->MaybeTriggerAutoAnalyze(busy_policy), 1U);
+  EXPECT_GT(db_->TableStatsEpoch("aa_hot"), hot_e0);
+  db_->RecordTableDmlCommitted("aa_hot", 10000);
+
+  EXPECT_EQ(db_->MaybeTriggerAutoAnalyze(busy_policy), 1U);
+  EXPECT_GT(db_->TableStatsEpoch("aa_cold"), cold_e0);
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("aa_cold"));
+
+  // Mid-scan commit delta must be retained without being dropped on publish.
+  const UnwindGuard clear_hook(
+      [&] { db_->SetBeforeAutoAnalyzePublishHookForTest({}); });
+  db_->SetBeforeAutoAnalyzePublishHookForTest(
+      [&] { db_->RecordTableDmlCommitted("aa_hot", 42); });
+  EXPECT_EQ(db_->MaybeTriggerAutoAnalyze(busy_policy), 1U);
+  EXPECT_EQ(db_->TablePendingMutations("aa_hot"), 42U);
+
+  ASSERT_SUCCESS(holder.Abort());
+}
+
 TEST_F(DatabaseExtraTest,
        WriteCheckpointFlushesPendingStatsModificationCountWithoutEpochBump) {
   ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
