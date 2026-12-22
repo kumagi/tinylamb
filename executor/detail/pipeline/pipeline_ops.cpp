@@ -7052,7 +7052,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   // The fixed single-result scratch fits on the stack. For wider maps (or
   // interpreted fused pairs) reserve the full working set under the grant
   // before allocating or invoking LLVM, reusing it across batches while open.
-  const bool needs_charge = !native || projection.outputs.size() > 1;
+  const bool needs_charge = !native || maps > 1;
   bool use_resident = false;
   auto ensure_resident = [&](size_t min_bytes) -> bool {
     if (!stage_scratch_) {
@@ -7214,8 +7214,10 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       }
       kernel = filter->fused_ ? &*filter->fused_ : nullptr;
     } else if (flat_decimals.empty()) {
-      const LambProjectionStage::Bound* single = (!projection.dag && maps == 1)
-          ? [&]() -> const LambProjectionStage::Bound* {
+      const LambProjectionStage::Bound* single =
+          projection.dag ? &*projection.dag
+                         : (maps == 1)
+              ? [&]() -> const LambProjectionStage::Bound* {
         for (const auto& b : projection.outputs)
           if (auto* it = std::get_if<LambProjectionStage::Bound>(&b)) return it;
         return nullptr;
@@ -7290,7 +7292,14 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
           StageInputGuards guards{.zone_maps = g_zms};
           const auto analysis =
               AnalyzeLambScalar(single->stage.program, {}, guards);
-          if (analysis.used_zone_map_guard) {
+          const bool guard_unlocks_fact =
+              analysis.used_zone_map_guard &&
+              std::ranges::any_of(analysis.facts, [](const auto& f) {
+                return f.unchecked == FactStrength::kGuarded ||
+                       f.date_range_check_free == FactStrength::kGuarded ||
+                       f.date_clamp_redundant == FactStrength::kGuarded;
+              });
+          if (guard_unlocks_fact) {
             const StageProgram* sp = projection.stage_program.ops.empty()
                                          ? nullptr
                                          : &projection.stage_program;
@@ -7678,34 +7687,38 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         }
         outputs.emplace_back(std::move(*bc));
       }
-      // A complete multi-output map has a single kernel. Its checked
-      // failure replays in output order using the ordinary SSA evaluator.
-      compiled->wide = compiled->bound_count > 1 &&
+      // Route complete single- and multi-output scalar maps through
+      // TryRunStage so single-frame projections also reach E2b
+      // StageInputGuards and avoid eager compilation on empty/fused inputs.
+      // Checked failures replay in output order using the SSA evaluator.
+      compiled->wide = compiled->bound_count >= 1 &&
                        compiled->bound_count + direct == outputs.size();
       if (compiled->wide) {
-        std::vector<const LambProjectionStage::Bound*> maps;
-        maps.reserve(compiled->bound_count);
-        for (const auto& output : outputs)
-          if (const auto* map =
-                  std::get_if<LambProjectionStage::Bound>(&output))
-            maps.push_back(map);
-        compiled->dag = LambProjectionStage::Merge(maps);
-        // E8 rebind guard: if a rebound frame's literal eq_group partition
-        // differs from the retained template stage, fall back to the single
-        // unshared DAG (eq_group = slot) so each stage compiles at most two
-        // versions (shared vs unshared).
-        if (matches && !stage->result_slots.empty() &&
-            stage->items.size() == 1 && compiled->dag &&
-            compiled->dag->stage != stage->items.front()) {
-          compiled->dag =
-              LambProjectionStage::Merge(maps, /*share_equal_literals=*/false);
-        }
-        if (compiled->dag) {
-          const auto& roots = compiled->dag->stage.program.outputs;
-          size_t next = 0;
-          for (auto& output : outputs)
-            if (std::holds_alternative<LambProjectionStage::Bound>(output))
-              output = SharedCompiledProject::Root{roots[next++]};
+        if (compiled->bound_count > 1) {
+          std::vector<const LambProjectionStage::Bound*> maps;
+          maps.reserve(compiled->bound_count);
+          for (const auto& output : outputs)
+            if (const auto* map =
+                    std::get_if<LambProjectionStage::Bound>(&output))
+              maps.push_back(map);
+          compiled->dag = LambProjectionStage::Merge(maps);
+          // E8 rebind guard: if a rebound frame's literal eq_group partition
+          // differs from the retained template stage, fall back to the single
+          // unshared DAG (eq_group = slot) so each stage compiles at most two
+          // versions (shared vs unshared).
+          if (matches && !stage->result_slots.empty() &&
+              stage->items.size() == 1 && compiled->dag &&
+              compiled->dag->stage != stage->items.front()) {
+            compiled->dag = LambProjectionStage::Merge(
+                maps, /*share_equal_literals=*/false);
+          }
+          if (compiled->dag) {
+            const auto& roots = compiled->dag->stage.program.outputs;
+            size_t next = 0;
+            for (auto& output : outputs)
+              if (std::holds_alternative<LambProjectionStage::Bound>(output))
+                output = SharedCompiledProject::Root{roots[next++]};
+          }
         }
         std::vector<const LambScalar*> projs;
         std::vector<size_t> in_cols;
