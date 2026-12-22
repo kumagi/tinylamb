@@ -1645,15 +1645,18 @@ inline void EvalGreatestLeastN(const LambScalar& program, size_t id,
         const uint64_t no_live = take_no & live;
         const uint64_t live_any = yes_live | no_live;
         const uint64_t full = LowBits(mt_len);
-        const bool same_fixed8 =
-            LambScalar::FixedWidth(inst.type) &&
-            LambScalar::FixedWidth(program.code[yes_id].type) &&
-            LambScalar::FixedWidth(program.code[no_id].type);
+        // Require identical ValueType (not merely FixedWidth): BranchResult
+        // allows mixed INT64/DOUBLE arms without an explicit kCast, which
+        // CopySlotLanes converts via static_cast<double>.
+        const bool same_fixed8 = LambScalar::FixedWidth(inst.type) &&
+                                 program.code[yes_id].type == inst.type &&
+                                 program.code[no_id].type == inst.type;
         // S4: branchless select is MSan-safe iff both arms were evaluated on
         // the full micro-tile without null/error lanes (every slot written).
         const bool arms_dense_init =
-            same_fixed8 && active == full && live_any == full &&
-            program.MaskOf(yes_id) == mid && program.MaskOf(no_id) == mid &&
+            same_fixed8 && uncaught_err == 0ULL && active == full &&
+            live_any == full && program.MaskOf(yes_id) == mid &&
+            program.MaskOf(no_id) == mid &&
             ((yes.null_mask | no.null_mask | yes.err_mask | no.err_mask) &
              full) == 0ULL;
         const double density = static_cast<double>(std::popcount(live_any)) /
@@ -2878,11 +2881,14 @@ struct FilterClusterSchedule {
   for (size_t i = 0; i < sched.cheap_count && cur != 0ULL; ++i) {
     if (!run_step(sched.steps[i])) return false;
   }
-  if (!(sched.emit_empty_mask_check && cur == 0ULL)) {
-    for (size_t i = sched.cheap_count; i < sched.steps.size() && cur != 0ULL;
-         ++i) {
-      if (!run_step(sched.steps[i])) return false;
-    }
+  if (sched.emit_empty_mask_check && cur == 0ULL) {
+    *out_err = err;
+    *out_pass = 0ULL;
+    return true;
+  }
+  for (size_t i = sched.cheap_count; i < sched.steps.size() && cur != 0ULL;
+       ++i) {
+    if (!run_step(sched.steps[i])) return false;
   }
   *out_err = err;
   *out_pass = cur;
@@ -3214,8 +3220,11 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
     }
     LambStageArena* arena_ptr = temp_arena.has_value() ? &*temp_arena : nullptr;
     const uint32_t* in_sel = input.SelectionData();
+    // Gate on >= kWordLanes (64) so tiny OLTP/subquery tiles skip the
+    // per-call AnalyzeLambScalar / PlanPredicateClusters overhead.
     const FilterClusterSchedule filter_sched =
-        (filter != nullptr && lane_cap > 1U && !any_boxed_input)
+        (filter != nullptr && lane_cap > 1U && !any_boxed_input &&
+         row_count >= kWordLanes)
             ? BuildFilterClusterSchedule(*filter)
             : FilterClusterSchedule{};
 
@@ -3595,8 +3604,9 @@ uint64_t RunStageTierC0(std::span<const LambScalar* const> projections,
     return UINT64_MAX;
   };
 
+  // Gate on >= kWordLanes (64) so <64-row SIMD RunStage tails skip planning.
   const FilterClusterSchedule filter_sched =
-      (filter != nullptr && lane_cap > 1U && (count - start_row) >= 8U)
+      (filter != nullptr && lane_cap > 1U && (count - start_row) >= kWordLanes)
           ? BuildFilterClusterSchedule(*filter)
           : FilterClusterSchedule{};
   uint64_t out_count = initial_out_count;

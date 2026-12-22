@@ -2394,7 +2394,42 @@ TEST(TierC0Test, ClusteredFilterMaskReprBranchAndLoadStrategies) {
   const auto nr = RunAndCompareJit(sps, nullptr, null_pf, {}, nullptr, 128);
   ASSERT_EQ(nr.count, 128U);
 
-  // Throwing RHS `(100 % d) > 0 AND x > 10` must NOT be flattened/reordered.
+  // S4: unmasked dense non-null mixed INT64/DOUBLE kSelect and kCoalesce must
+  // convert INT64 -> DOUBLE via CopySlotLanes (never raw bit-copy).
+  std::vector<double> dv(128);
+  for (size_t i = 0; i < 128U; ++i) dv[i] = static_cast<double>(i) * 0.5 + 0.25;
+  const LambScalar mix_sel{{{Kind::kInput, 0, 0, {}, VT::kInt64},
+                            {Kind::kImm, 0, 0, {}, VT::kInt64},
+                            {Kind::kBinary, 0, 1, BO::kGreaterThan, VT::kInt64},
+                            {Kind::kInput, 1, 0, {}, VT::kInt64},
+                            {Kind::kInput, 2, 0, {}, VT::kDouble},
+                            {Kind::kSelect, 2, 0, {}, VT::kDouble}},
+                           {},
+                           {},
+                           {3, 4},
+                           {10}};
+  const LambScalar mix_coal{{{Kind::kInput, 0, 0, {}, VT::kInt64},
+                             {Kind::kInput, 1, 0, {}, VT::kDouble},
+                             {Kind::kCoalesce, 0, 1, {}, VT::kDouble}}};
+  ASSERT_TRUE(mix_sel.Valid());
+  ASSERT_TRUE(mix_coal.Valid());
+  const LambScalar* msps[] = {&mix_sel, &mix_coal};
+  const LambScalar::Input ms_ins[] = {
+      {xv, nullptr}, {yv, nullptr}, {dv.data(), nullptr}};
+  const LambScalar::Input mc_ins[] = {{yv, nullptr}, {dv.data(), nullptr}};
+  const FrameRaw mpf[] = {{ms_ins, nullptr}, {mc_ins, nullptr}};
+  const auto mr = RunAndCompareJit(msps, nullptr, mpf, {}, nullptr, 128);
+  ASSERT_EQ(mr.count, 128U);
+  for (size_t i = 0; i < 128U; ++i) {
+    const double exp_sel = xv[i] > 10 ? static_cast<double>(yv[i]) : dv[i];
+    EXPECT_EQ(mr.values[0][i], std::bit_cast<int64_t>(exp_sel)) << "i=" << i;
+    EXPECT_EQ(mr.values[1][i],
+              std::bit_cast<int64_t>(static_cast<double>(yv[i])))
+        << "i=" << i;
+  }
+
+  // Throwing LHS `(100 % d) > 0 AND x > 10` must NOT be flattened/reordered
+  // even at >= kWordLanes (64 rows).
   const LambScalar err_flt{{{Kind::kInput, 0},
                             {Kind::kInput, 1},
                             {Kind::kImm, 0},
@@ -2413,13 +2448,13 @@ TEST(TierC0Test, ClusteredFilterMaskReprBranchAndLoadStrategies) {
       PlanConjunctOrder(err_flt, static_cast<uint32_t>(err_flt.code.size() - 1))
           .size(),
       1U);
-  std::vector<int64_t> ex(16, 0), ed(16, 3);
+  std::vector<int64_t> ex(64, 0), ed(64, 3);
   ed[5] = 0;
   const LambScalar::Input efins[] = {{ex.data(), nullptr},
                                      {ed.data(), nullptr}};
-  std::vector<uint32_t> esel(16);
+  std::vector<uint32_t> esel(64);
   uint64_t err_row = UINT64_MAX;
-  EXPECT_EQ(RunStageTierC0({}, &err_flt, {}, nullptr, 0, 16, efins, nullptr,
+  EXPECT_EQ(RunStageTierC0({}, &err_flt, {}, nullptr, 0, 64, efins, nullptr,
                            esel.data(), nullptr, {}, nullptr, 0, &err_row),
             UINT64_MAX);
   EXPECT_EQ(err_row, 5U);
