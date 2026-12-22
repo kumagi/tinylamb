@@ -45,6 +45,15 @@ DEFAULT_SEED = 20261221
 DEFAULT_ROWS = 4000
 DEFAULT_BATCH_ROWS = 250
 DEFAULT_TIMEOUT_S = 120.0
+# Stay safely below main.cpp's kMaxSqlInputBytes (16 MiB) for 200k+ loads.
+MAX_STDIN_CHUNK_BYTES = 12 * 1024 * 1024
+# RowPage::kBlockBudgetBytes is ~32.7 KiB (kPageSize = 32 KiB) and
+# kOutOfLineInlineMaxBytes is 65,535, so a 17,000-byte inline pad forces
+# 1 row/page without spilling to OutOfLineStore. 33,000 pages = 4,125 morsels
+# (8 pages/morsel), exceeding kBlockSampleMorselThreshold (4,096 = 32,768 pages).
+DEFAULT_BLOCK_SAMPLE_ROWS = 33000
+DEFAULT_BLOCK_SAMPLE_PAD_BYTES = 17000
+DEFAULT_OOR_MIN_ROWS = 500
 
 EXCLUDED_QUERY_FILENAMES = frozenset(
     {"schema.sql", "load.sql", "indexes.sql", "fkindexes.sql"}
@@ -1348,6 +1357,188 @@ SYNTHETIC_QUERIES: tuple[QuerySpec, ...] = (
 )
 
 
+@dataclasses.dataclass(frozen=True)
+class LaneSpec:
+    name: str
+    description: str
+    rows: int
+    analyze_mode: str = "default"
+    session_mode: str = "isolated"
+    reopen_check: bool = False
+    oor_append: bool = False
+    block_sample: bool = False
+    opt_in: bool = False
+    timeout_s: float = DEFAULT_TIMEOUT_S
+
+
+SYNTHETIC_LANES: dict[str, LaneSpec] = {
+    "4k": LaneSpec(
+        name="4k",
+        description="Default 4,000-row synthetic CE suite (TLCS auto-ANALYZE).",
+        rows=4000,
+    ),
+    "40k": LaneSpec(
+        name="40k",
+        description="40,000-row synthetic CE suite (exceeds 16K reservoir cap).",
+        rows=40000,
+        timeout_s=180.0,
+    ),
+    "200k": LaneSpec(
+        name="200k",
+        description="200,000-row synthetic CE suite (chunked <16 MiB stdin load).",
+        rows=200000,
+        timeout_s=300.0,
+    ),
+    "reopen": LaneSpec(
+        name="reopen",
+        description="Compare same-session post-ANALYZE CE vs fresh-process reopen.",
+        rows=4000,
+        reopen_check=True,
+    ),
+    "oor_append": LaneSpec(
+        name="oor_append",
+        description="Append ascending out-of-range rows after ANALYZE without re-ANALYZE.",
+        rows=4000,
+        oor_append=True,
+    ),
+    "block_sample": LaneSpec(
+        name="block_sample",
+        description="Opt-in >32,768-page heap table (>4,096 morsels) exercising block-sampled GEE NDV.",
+        rows=DEFAULT_BLOCK_SAMPLE_ROWS,
+        analyze_mode="heap",
+        session_mode="shared",
+        block_sample=True,
+        opt_in=True,
+        timeout_s=600.0,
+    ),
+}
+
+DEFAULT_ENHANCED_LANES: tuple[str, ...] = ("4k", "40k", "200k", "reopen", "oor_append")
+
+BLOCK_SAMPLE_TABLES = ("bs_fact",)
+
+BLOCK_SAMPLE_QUERIES: tuple[QuerySpec, ...] = (
+    QuerySpec("bs_uniq_eq", "block_sample_ndv", "SELECT id FROM bs_fact WHERE k_uniq = 12345"),
+    QuerySpec("bs_high_eq", "block_sample_ndv", "SELECT id FROM bs_fact WHERE k_high = 42"),
+    QuerySpec("bs_skew_hot", "block_sample_ndv", "SELECT id FROM bs_fact WHERE k_skew = 0"),
+    QuerySpec("bs_skew_tail", "block_sample_ndv", "SELECT id FROM bs_fact WHERE k_skew = 10001"),
+    QuerySpec("bs_low_eq", "block_sample_ndv", "SELECT id FROM bs_fact WHERE k_low = 3"),
+    QuerySpec("bs_range_10pct", "block_sample_range", "SELECT id FROM bs_fact WHERE k_high < 500"),
+    QuerySpec("bs_gb_high", "block_sample_ndv", "SELECT k_high, COUNT(*) FROM bs_fact GROUP BY k_high"),
+    QuerySpec("bs_gb_low", "block_sample_ndv", "SELECT k_low, COUNT(*) FROM bs_fact GROUP BY k_low"),
+)
+
+
+def iter_block_sample_load_sql(
+    rows: int = DEFAULT_BLOCK_SAMPLE_ROWS,
+    *,
+    pad_bytes: int = DEFAULT_BLOCK_SAMPLE_PAD_BYTES,
+    batch_rows: int = 1000,
+) -> Iterable[str]:
+    """Yield compact SQL generating a `>32,768`-page inline-padded heap table."""
+    if rows < 1:
+        raise ValueError("block-sample rows must be >= 1")
+    if pad_bytes < 1 or pad_bytes > 30000:
+        raise ValueError("block-sample pad_bytes must be in [1, 30000]")
+    if batch_rows < 1:
+        raise ValueError("batch_rows must be >= 1")
+    yield (
+        "CREATE TABLE bs_fact ("
+        "id INT64 PRIMARY KEY, "
+        "k_uniq INT64 NOT NULL, "
+        "k_high INT64 NOT NULL, "
+        "k_skew INT64 NOT NULL, "
+        "k_low INT64 NOT NULL, "
+        "pad STRING NOT NULL"
+        ");\n"
+    )
+    for start in range(0, rows, batch_rows):
+        count = min(batch_rows, rows - start)
+        yield (
+            "INSERT INTO bs_fact "
+            f"SELECT {start} + x, {start} + x, MOD({start} + x, 5000), "
+            f"CASE WHEN MOD({start} + x, 2) = 0 THEN 0 ELSE {start} + x END, "
+            f"MOD({start} + x, 10), REPEAT('x', {pad_bytes}) "
+            f"FROM UNNEST(GENERATE_ARRAY(0, {count - 1})) AS x;\n"
+        )
+
+
+def iter_oor_append_sql(
+    base_rows: int,
+    oor_rows: int,
+    *,
+    batch_rows: int = DEFAULT_BATCH_ROWS,
+) -> Iterable[str]:
+    """Yield deterministic ascending out-of-range INSERTs into `fact`."""
+    if oor_rows < 1:
+        raise ValueError("oor_rows must be >= 1")
+    base_date = dt.date(2025, 1, 1)
+
+    def gen() -> Iterable[str]:
+        for idx in range(oor_rows):
+            fid = base_rows + idx
+            uv = 1000 + (idx % 200)
+            day = base_date + dt.timedelta(days=idx % 365)
+            yield (
+                f"({fid}, 0, 0, 0, 0, 0, 0, 0, {uv}, 1200.500, 'oor', "
+                f"DATE '{day.isoformat()}', 0, 0)"
+            )
+
+    yield "BEGIN;\n"
+    yield from _emit_batches("fact", gen(), batch_rows)
+    yield "COMMIT;\n"
+
+
+def build_oor_queries(base_rows: int, oor_rows: int) -> list[QuerySpec]:
+    """Build out-of-range queries targeting rows appended at `id >= base_rows`."""
+    mid = base_rows + max(1, oor_rows // 2)
+    straddle_lo = max(0, base_rows - max(1, min(base_rows, oor_rows // 2)))
+    return [
+        QuerySpec(
+            "oor_id_ge_max",
+            "oor_append",
+            f"SELECT id FROM fact WHERE id >= {base_rows}",
+            expected_count=oor_rows,
+        ),
+        QuerySpec(
+            "oor_id_gt_mid",
+            "oor_append",
+            f"SELECT id FROM fact WHERE id >= {mid}",
+            expected_count=base_rows + oor_rows - mid,
+        ),
+        QuerySpec(
+            "oor_id_straddle",
+            "oor_append",
+            f"SELECT id FROM fact WHERE id >= {straddle_lo}",
+            expected_count=base_rows + oor_rows - straddle_lo,
+        ),
+        QuerySpec(
+            "oor_id_eq_new",
+            "oor_append",
+            f"SELECT id FROM fact WHERE id = {base_rows}",
+            expected_count=1,
+        ),
+        QuerySpec(
+            "oor_dt_ge_2025",
+            "oor_append",
+            "SELECT id FROM fact WHERE dt >= DATE '2025-01-01'",
+            expected_count=oor_rows,
+        ),
+        QuerySpec(
+            "oor_unif_ge_1000",
+            "oor_append",
+            "SELECT id FROM fact WHERE unif_v >= 1000",
+            expected_count=oor_rows,
+        ),
+        QuerySpec(
+            "oor_dbl_gt_1000",
+            "oor_append",
+            "SELECT id FROM fact WHERE dbl_v > 1000.0",
+            expected_count=oor_rows,
+        ),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Subprocess execution & report building
 # ---------------------------------------------------------------------------
@@ -1410,6 +1601,109 @@ def _run_tinylamb(
         timeout=timeout_s,
         check=False,
     )
+
+
+def _run_tinylamb_chunked(
+    binary: Path,
+    db_prefix: Path,
+    sql_chunks: Iterable[str],
+    *,
+    env: dict[str, str],
+    timeout_s: float,
+    cwd: Path,
+    max_bytes: int = MAX_STDIN_CHUNK_BYTES,
+) -> subprocess.CompletedProcess[str]:
+    """Stream SQL to `tinylamb`, splitting into <= `max_bytes` transactions.
+
+    Keeps small loads (4k/40k) in a single subprocess while preventing 200k+
+    loads from hitting `main.cpp`'s 16 MiB `kMaxSqlInputBytes` stdin limit.
+    """
+    buf: list[str] = []
+    buf_bytes = 0
+    in_txn = False
+    last_proc: subprocess.CompletedProcess[str] | None = None
+
+    def flush(*, reopen_txn: bool) -> subprocess.CompletedProcess[str] | None:
+        nonlocal buf, buf_bytes
+        if not buf:
+            return None
+        payload = list(buf)
+        if reopen_txn:
+            payload.append("COMMIT;\n")
+        proc = _run_tinylamb(
+            binary,
+            db_prefix,
+            payload,
+            env=env,
+            timeout_s=timeout_s,
+            cwd=cwd,
+            stream=True,
+        )
+        buf = ["BEGIN;\n"] if reopen_txn else []
+        buf_bytes = len(b"BEGIN;\n") if reopen_txn else 0
+        return proc
+
+    for chunk in sql_chunks:
+        cbytes = len(chunk.encode("utf-8"))
+        stripped = chunk.strip().upper()
+        if buf and buf_bytes + cbytes > max_bytes and stripped != "COMMIT;":
+            proc = flush(reopen_txn=in_txn)
+            if proc is not None:
+                last_proc = proc
+                if proc.returncode != 0:
+                    return proc
+        buf.append(chunk)
+        buf_bytes += cbytes
+        if stripped.startswith("BEGIN"):
+            in_txn = True
+        elif stripped.startswith("COMMIT") or stripped.startswith("ROLLBACK"):
+            in_txn = False
+
+    proc = flush(reopen_txn=False)
+    if proc is not None:
+        last_proc = proc
+    return last_proc or subprocess.CompletedProcess([str(binary)], 0, "", "")
+
+
+def _compare_reopen_records(
+    same_records: Sequence[dict[str, Any]],
+    reopen_records: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare same-session post-ANALYZE records against reopened-process records."""
+    by_same = {r["name"]: r for r in same_records}
+    drifted: list[dict[str, Any]] = []
+    max_est_ratio = 1.0
+    compared = 0
+    for rec in reopen_records:
+        sr = by_same.get(rec["name"])
+        if sr is None or sr.get("status") != "ok" or rec.get("status") != "ok":
+            continue
+        compared += 1
+        se = sr.get("estimated_rows")
+        re_ = rec.get("estimated_rows")
+        sp = sr.get("physical_operator")
+        rp = rec.get("physical_operator")
+        ratio = 1.0
+        if se is not None and re_ is not None:
+            ratio = compute_q_error(float(se), float(re_))
+            max_est_ratio = max(max_est_ratio, ratio)
+        if se != re_ or sp != rp:
+            drifted.append(
+                {
+                    "name": rec["name"],
+                    "same_est_rows": se,
+                    "reopen_est_rows": re_,
+                    "est_ratio": round(ratio, 4),
+                    "same_op": sp,
+                    "reopen_op": rp,
+                }
+            )
+    return {
+        "compared_queries": compared,
+        "drifted_count": len(drifted),
+        "max_est_ratio": round(max_est_ratio, 4),
+        "drifted": drifted,
+    }
 
 
 def _run_tinylamb_file(
@@ -1977,6 +2271,37 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print("error: --skip-load requires --db", file=sys.stderr)
         return 2
 
+    lane_spec: LaneSpec | None = None
+    lane_name = getattr(args, "lane", None)
+    if lane_name is not None:
+        if args.data_dir is not None:
+            print("error: --lane cannot be combined with --data-dir", file=sys.stderr)
+            return 2
+        lane_spec = SYNTHETIC_LANES[lane_name]
+
+    eff_rows = args.rows
+    eff_analyze_mode = args.analyze_mode
+    eff_session_mode = args.session_mode
+    eff_timeout = args.timeout
+    is_block_sample = bool(lane_spec and lane_spec.block_sample)
+    reopen_check = bool(getattr(args, "reopen_check", False) or (lane_spec and lane_spec.reopen_check))
+    oor_rows = int(getattr(args, "oor_append_rows", 0) or 0)
+    if oor_rows < 0:
+        print("error: --oor-append-rows must be >= 0", file=sys.stderr)
+        return 2
+    if lane_spec is not None:
+        if args.rows == DEFAULT_ROWS:
+            eff_rows = lane_spec.rows
+        if args.analyze_mode == "default":
+            eff_analyze_mode = lane_spec.analyze_mode
+        if args.session_mode == "isolated":
+            eff_session_mode = lane_spec.session_mode
+        if args.timeout == DEFAULT_TIMEOUT_S:
+            eff_timeout = lane_spec.timeout_s
+        if lane_spec.oor_append and oor_rows == 0:
+            oor_rows = max(DEFAULT_OOR_MIN_ROWS, eff_rows // 8)
+    pad_bytes = int(getattr(args, "block_sample_pad_bytes", DEFAULT_BLOCK_SAMPLE_PAD_BYTES))
+
     suite = "external" if args.data_dir is not None else "synthetic"
     try:
         if suite == "external":
@@ -1988,8 +2313,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 queries_file=args.queries_file,
                 category=args.suite_name or args.data_dir.name or "external",
             )
+        elif is_block_sample:
+            specs = list(BLOCK_SAMPLE_QUERIES)
+        elif lane_spec is not None and lane_spec.oor_append:
+            specs = build_oor_queries(eff_rows, oor_rows)
         else:
             specs = list(SYNTHETIC_QUERIES)
+            if oor_rows > 0:
+                specs.extend(build_oor_queries(eff_rows, oor_rows))
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -2021,15 +2352,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         work_dir = db_prefix.parent
 
     t0 = time.monotonic()
+    same_session_records: list[dict[str, Any]] | None = None
     try:
-        load_env = _make_env(threads=args.threads, analyze_mode=args.analyze_mode)
-        analyze_env = _make_env(threads=args.threads, analyze_mode=args.analyze_mode)
+        load_env = _make_env(threads=args.threads, analyze_mode=eff_analyze_mode)
+        analyze_env = _make_env(threads=args.threads, analyze_mode=eff_analyze_mode)
         query_env = _make_env(threads=args.threads)
 
         table_names: list[str]
         if args.skip_load:
             if suite == "synthetic":
-                table_names = list(SYNTHETIC_TABLES)
+                table_names = list(BLOCK_SAMPLE_TABLES if is_block_sample else SYNTHETIC_TABLES)
             else:
                 schema_path = args.schema_sql or (args.data_dir / "schema.sql")
                 table_names = (
@@ -2037,17 +2369,30 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     if schema_path.is_file()
                     else []
                 )
+        elif suite == "synthetic" and is_block_sample:
+            proc = _run_tinylamb_chunked(
+                binary,
+                db_prefix,
+                iter_block_sample_load_sql(eff_rows, pad_bytes=pad_bytes),
+                env=load_env,
+                timeout_s=eff_timeout,
+                cwd=work_dir,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"block_sample load failed: {(proc.stderr or proc.stdout).strip()}"
+                )
+            table_names = list(BLOCK_SAMPLE_TABLES)
         elif suite == "synthetic":
-            proc = _run_tinylamb(
+            proc = _run_tinylamb_chunked(
                 binary,
                 db_prefix,
                 iter_synthetic_load_sql(
-                    args.rows, seed=args.seed, batch_rows=args.batch_rows
+                    eff_rows, seed=args.seed, batch_rows=args.batch_rows
                 ),
                 env=load_env,
-                timeout_s=args.timeout,
+                timeout_s=eff_timeout,
                 cwd=work_dir,
-                stream=True,
             )
             if proc.returncode != 0:
                 raise RuntimeError(
@@ -2056,21 +2401,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
             table_names = list(SYNTHETIC_TABLES)
         else:
             table_names = _load_external_db(args, binary, db_prefix, work_dir, load_env)
-
-        if args.analyze_mode != "none" and table_names:
-            analyze_sql = [f"ANALYZE {t};\n" for t in table_names]
-            proc = _run_tinylamb(
-                binary,
-                db_prefix,
-                analyze_sql,
-                env=analyze_env,
-                timeout_s=args.timeout,
-                cwd=work_dir,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"ANALYZE failed: {(proc.stderr or proc.stdout).strip()}"
-                )
 
         prefix = _explain_prefix(args.explain_format)
         prepared: list[tuple[QuerySpec, str, bool]] = []
@@ -2081,8 +2411,58 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 exec_sql, rew = spec.sql.strip().rstrip(";").strip(), False
             prepared.append((spec, exec_sql, rew))
 
+        if eff_analyze_mode != "none" and table_names:
+            analyze_sql = [f"ANALYZE {t};\n" for t in table_names]
+            if reopen_check and oor_rows == 0:
+                analyze_sql.append("BEGIN READ ONLY;\n")
+                for idx, (_, exec_sql, _) in enumerate(prepared):
+                    analyze_sql.append(f"SELECT '__CE_BEGIN__{idx}__';\n")
+                    analyze_sql.append(f"{prefix} {exec_sql};\n")
+                    analyze_sql.append(f"SELECT '__CE_END__{idx}__';\n")
+                analyze_sql.append("COMMIT;\n")
+            proc = _run_tinylamb(
+                binary,
+                db_prefix,
+                analyze_sql,
+                env=analyze_env,
+                timeout_s=eff_timeout,
+                cwd=work_dir,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"ANALYZE failed: {(proc.stderr or proc.stdout).strip()}"
+                )
+            if reopen_check and oor_rows == 0:
+                sections = _split_shared_session_output(proc.stdout)
+                same_session_records = []
+                for idx, (spec, exec_sql, rew) in enumerate(prepared):
+                    sec = sections.get(idx)
+                    same_session_records.append(
+                        _finalize_query_record(
+                            spec,
+                            exec_sql,
+                            rew,
+                            parse_explain_analyze(sec) if sec is not None else None,
+                            None if sec is not None else "missing EXPLAIN output section",
+                        )
+                    )
+
+        if suite == "synthetic" and not is_block_sample and oor_rows > 0:
+            proc = _run_tinylamb_chunked(
+                binary,
+                db_prefix,
+                iter_oor_append_sql(eff_rows, oor_rows, batch_rows=args.batch_rows),
+                env=load_env,
+                timeout_s=eff_timeout,
+                cwd=work_dir,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"OOR append failed: {(proc.stderr or proc.stdout).strip()}"
+                )
+
         records: list[dict[str, Any]] = []
-        if args.session_mode == "isolated":
+        if eff_session_mode == "isolated":
             for spec, exec_sql, rew in prepared:
                 script = f"BEGIN READ ONLY;\n{prefix} {exec_sql};\nCOMMIT;\n"
                 try:
@@ -2091,13 +2471,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
                         db_prefix,
                         [script],
                         env=query_env,
-                        timeout_s=args.timeout,
+                        timeout_s=eff_timeout,
                         cwd=work_dir,
                     )
                 except subprocess.TimeoutExpired:
                     records.append(
                         _finalize_query_record(
-                            spec, exec_sql, rew, None, f"timeout after {args.timeout}s"
+                            spec, exec_sql, rew, None, f"timeout after {eff_timeout}s"
                         )
                     )
                     continue
@@ -2120,7 +2500,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 db_prefix,
                 chunks,
                 env=query_env,
-                timeout_s=args.timeout,
+                timeout_s=eff_timeout,
                 cwd=work_dir,
             )
             if proc.returncode != 0:
@@ -2155,21 +2535,27 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     elapsed_s = round(time.monotonic() - t0, 3)
     metadata = {
-        "suite": args.suite_name or (args.data_dir.name if args.data_dir else "synthetic"),
+        "suite": args.suite_name or (args.data_dir.name if args.data_dir else (f"synthetic:{lane_name}" if lane_name else "synthetic")),
         "mode": suite,
+        "lane": lane_name,
         "binary": str(binary),
         "binary_sha256": _sha256_prefix(binary),
-        "rows": args.rows if suite == "synthetic" else None,
+        "rows": eff_rows if suite == "synthetic" else None,
+        "oor_append_rows": oor_rows if (suite == "synthetic" and oor_rows > 0) else 0,
         "seed": args.seed if suite == "synthetic" else None,
         "data_dir": str(args.data_dir.resolve()) if args.data_dir else None,
-        "analyze_mode": args.analyze_mode,
+        "analyze_mode": eff_analyze_mode,
         "explain_format": args.explain_format,
-        "session_mode": args.session_mode,
+        "session_mode": eff_session_mode,
         "unwrap_count_star": bool(args.unwrap_count_star),
         "threads": args.threads,
         "elapsed_s": elapsed_s,
     }
     report = build_report(metadata, records)
+    if same_session_records is not None:
+        report["reopen_comparison"] = _compare_reopen_records(
+            same_session_records, records
+        )
     md = render_run_markdown(report, top_worst=args.top_worst)
 
     if args.out_json is not None:
@@ -2245,6 +2631,48 @@ def _cmd_list_queries(_: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_list_lanes(_: argparse.Namespace) -> int:
+    for lane in SYNTHETIC_LANES.values():
+        tag = "opt-in" if lane.opt_in else "default"
+        print(f"{lane.name}\t{tag}\trows={lane.rows}\t{lane.description}")
+    return 0
+
+
+def _cmd_run_lanes(args: argparse.Namespace) -> int:
+    if args.lanes:
+        names = [x.strip() for x in args.lanes.split(",") if x.strip()]
+    else:
+        names = list(DEFAULT_ENHANCED_LANES)
+        if args.include_block_sample:
+            names.append("block_sample")
+    for n in names:
+        if n not in SYNTHETIC_LANES:
+            print(f"error: unknown lane {n!r}", file=sys.stderr)
+            return 2
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    parser = build_parser()
+    rc = 0
+    for n in names:
+        argv = [
+            "run",
+            "--binary", str(args.binary),
+            "--lane", n,
+            "--explain-format", args.explain_format,
+            "--out-json", str(args.out_dir / f"ce_{n}.json"),
+            "--out-md", str(args.out_dir / f"ce_{n}.md"),
+        ]
+        if args.threads is not None:
+            argv.extend(["--threads", str(args.threads)])
+        if args.require_all:
+            argv.append("--require-all")
+        if args.quiet:
+            argv.append("--quiet")
+        sub_rc = _cmd_run(parser.parse_args(argv))
+        if sub_rc != 0:
+            rc = sub_rc
+    return rc
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -2269,6 +2697,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-load",
         action="store_true",
         help="reuse an already-loaded --db without creating/inserting rows",
+    )
+    p_run.add_argument(
+        "--lane",
+        choices=tuple(SYNTHETIC_LANES.keys()),
+        default=None,
+        help="named synthetic lane preset (4k, 40k, 200k, reopen, oor_append, "
+        "block_sample [opt-in >32,768 pages])",
+    )
+    p_run.add_argument(
+        "--reopen-check",
+        action="store_true",
+        help="also capture same-session post-ANALYZE estimates and report drift vs reopen",
+    )
+    p_run.add_argument(
+        "--oor-append-rows",
+        type=int,
+        default=0,
+        help="append N ascending out-of-range rows to fact after ANALYZE without re-ANALYZE",
+    )
+    p_run.add_argument(
+        "--block-sample-pad-bytes",
+        type=int,
+        default=DEFAULT_BLOCK_SAMPLE_PAD_BYTES,
+        help=f"inline pad bytes/row for block_sample lane (default: {DEFAULT_BLOCK_SAMPLE_PAD_BYTES})",
     )
     p_run.add_argument(
         "--rows",
@@ -2372,6 +2824,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list-queries", help="list built-in synthetic queries")
     p_list.set_defaults(func=_cmd_list_queries)
+
+    p_lanes = sub.add_parser("list-lanes", help="list built-in synthetic CE lanes")
+    p_lanes.set_defaults(func=_cmd_list_lanes)
+
+    p_rl = sub.add_parser("run-lanes", help="run enhanced synthetic CE lane matrix")
+    p_rl.add_argument("--binary", type=Path, default=Path("build/tinylamb"))
+    p_rl.add_argument("--out-dir", type=Path, required=True)
+    p_rl.add_argument(
+        "--lanes",
+        type=str,
+        default=None,
+        help="comma-separated lane names (default: 4k,40k,200k,reopen,oor_append)",
+    )
+    p_rl.add_argument(
+        "--include-block-sample",
+        action="store_true",
+        help="opt in to the >32,768-page (~1 GiB) block_sample lane",
+    )
+    p_rl.add_argument("--explain-format", choices=("json", "text"), default="json")
+    p_rl.add_argument("--threads", type=int, default=None)
+    p_rl.add_argument("--require-all", action="store_true")
+    p_rl.add_argument("--quiet", action="store_true")
+    p_rl.set_defaults(func=_cmd_run_lanes)
     return parser
 
 

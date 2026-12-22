@@ -525,6 +525,98 @@ class CompareAndCliTest(unittest.TestCase):
             self.assertTrue(calls[1]["stdin_is_file"])
             self.assertEqual(calls[1]["body"], "INSERT INTO u VALUES (7);\n")
 
+    def test_enhanced_lanes_defaults_and_opt_in_block_sample(self):
+        parser = ce_bench.build_parser()
+
+        default_args = parser.parse_args(["run"])
+        rl_args = parser.parse_args(["run-lanes", "--out-dir", "/tmp/ce_out"])
+
+        self.assertEqual(default_args.rows, ce_bench.DEFAULT_ROWS)
+        self.assertIsNone(default_args.lane)
+        self.assertEqual(default_args.oor_append_rows, 0)
+        self.assertFalse(default_args.reopen_check)
+        self.assertFalse(rl_args.include_block_sample)
+        self.assertNotIn("block_sample", ce_bench.DEFAULT_ENHANCED_LANES)
+        self.assertTrue(ce_bench.SYNTHETIC_LANES["block_sample"].opt_in)
+        self.assertGreater(ce_bench.SYNTHETIC_LANES["block_sample"].rows, 32768)
+        self.assertEqual(ce_bench.SYNTHETIC_LANES["40k"].rows, 40000)
+        self.assertEqual(ce_bench.SYNTHETIC_LANES["200k"].rows, 200000)
+
+    def test_chunked_runner_splits_large_txn_below_max_bytes(self):
+        import subprocess
+        from unittest import mock
+
+        chunks = [
+            "BEGIN;\n",
+            "INSERT INTO t VALUES (1, 'aaaaaaaaaa');\n",
+            "INSERT INTO t VALUES (2, 'bbbbbbbbbb');\n",
+            "INSERT INTO t VALUES (3, 'cccccccccc');\n",
+            "COMMIT;\n",
+        ]
+        sent: list[str] = []
+
+        def fake_run(binary, db, payload, **kwargs):
+            sent.append("".join(payload))
+            return subprocess.CompletedProcess([str(binary)], 0, "", "")
+
+        with mock.patch.object(ce_bench, "_run_tinylamb", side_effect=fake_run):
+            proc = ce_bench._run_tinylamb_chunked(
+                Path("/bin/true"),
+                Path("/tmp/db"),
+                chunks,
+                env={},
+                timeout_s=10.0,
+                cwd=Path("/tmp"),
+                max_bytes=60,
+            )
+
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(len(sent), 3)
+        for body in sent:
+            self.assertTrue(body.startswith("BEGIN;\n"))
+            self.assertTrue(body.endswith("COMMIT;\n"))
+
+    def test_oor_append_block_sample_sql_and_reopen_compare(self):
+        oor_sql = "".join(ce_bench.iter_oor_append_sql(4000, 5, batch_rows=2))
+        oor_qs = ce_bench.build_oor_queries(4000, 500)
+        bs_sql = list(ce_bench.iter_block_sample_load_sql(2500, pad_bytes=17000, batch_rows=1000))
+        q1 = ce_bench.QuerySpec(name="q1", category="eq", sql="SELECT * FROM t")
+        q2 = ce_bench.QuerySpec(name="q2", category="eq", sql="SELECT * FROM t")
+        same_recs = [
+            ce_bench._finalize_query_record(
+                q1, q1.sql, False,
+                {"estimated_rows": 100.0, "actual_rows": 100, "root_rows_exact": True, "physical_operator": "FullScan"},
+                None,
+            ),
+            ce_bench._finalize_query_record(
+                q2, q2.sql, False,
+                {"estimated_rows": 10.0, "actual_rows": 10, "root_rows_exact": True, "physical_operator": "IndexScan"},
+                None,
+            ),
+        ]
+        reopen_recs = [
+            ce_bench._finalize_query_record(
+                q1, q1.sql, False,
+                {"estimated_rows": 100.0, "actual_rows": 100, "root_rows_exact": True, "physical_operator": "FullScan"},
+                None,
+            ),
+            ce_bench._finalize_query_record(
+                q2, q2.sql, False,
+                {"estimated_rows": 50.0, "actual_rows": 10, "root_rows_exact": True, "physical_operator": "BufferedSort"},
+                None,
+            ),
+        ]
+        cmp_res = ce_bench._compare_reopen_records(same_recs, reopen_recs)
+
+        self.assertIn("(4000, 0, 0", oor_sql)
+        self.assertIn("(4004, 0, 0", oor_sql)
+        self.assertEqual(oor_qs[0].expected_count, 500)
+        self.assertEqual(len(bs_sql), 4)
+        self.assertIn("REPEAT('x', 17000)", bs_sql[1])
+        self.assertEqual(cmp_res["compared_queries"], 2)
+        self.assertEqual(cmp_res["drifted_count"], 1)
+        self.assertEqual(cmp_res["max_est_ratio"], 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
