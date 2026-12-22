@@ -98,18 +98,19 @@ graph TD
 
 ### 2. コストと推定行数
 ```cpp
-    auto local_cost = 16.0 + static_cast<double>(full_scan->AccessRowCount());
-    if (required.access_method == cascades::AccessMethod::kPreferIndex &&
-        table.IndexCount() > 0) {
-      local_cost *= 2.0;
-    }
-    auto estimated_rows = static_cast<double>(full_scan->EmitRowCount());
-    ApplyLimitHint(full_scan, required, context, filter_selectivity,
-                   &local_cost, &estimated_rows);
+  cost_model::PlanCost scan_cost = ComputeFullScanPlanCost(
+      tbl, st, *base, fs_access_rows, narrow, req, lim, ctx);
+  scan_cost.total = req.require_row_position
+                        ? 2.0 * std::max(1.0, scan_cost.total)
+                        : scan_cost.total;
+  scan_cost.total *= (req.access_method == c::AccessMethod::kPreferIndex &&
+                      tbl.IndexCount() > 0)
+                         ? 2.0
+                         : 1.0;
 ```
 
-- **ローカルコスト**: テーブル全ページを走査するアクセス行数（`AccessRowCount()`）。索引優先ヒント（`kPreferIndex`）が指定されている場合はペナルティ係数 $2.0$ を乗算します。
-- **Top-K ヒントの適用**: 要求順序をスキャンが偶然満たしているか無順序でよい場合、`ApplyLimitHint` によりコストと行数が `limit_hint` を上限として圧縮されます。
+- **ローカルコスト**: `ComputeFullScanPlanCost` が `PlanCost(startup, total)` を算出します。`require_row_position` 指定時および索引優先ヒント（`kPreferIndex`）指定時はペナルティ係数 $2.0$ を乗算します。
+- **LIMIT 早期打ち切り評価**: 従来の `ApplyLimitHint` は廃止され（Phase 1 `1-C`）、`BuildFullScanAlt` が `(startup_cost, total_cost)` を設定したうえで `plan/cascades_search.cpp` の `ScoreForLimitProps` が `limit_hint` に応じた早期打ち切りスコアを一元的に計算します（すでに無順序 `lim` で上限化したスキャンは `startup_cost = cost` として二重割引を防ぎます）。
 
 ### 3. 保存順（clustered index order）の報告
 本 Rule が作る `FullScanPlan` は、**ヒープの保存順が「SQL の昇順キー」であることを証明できる場合だけ**その順序を報告します。報告が成り立つにはカタログ・測定・鮮度の3条件がすべて揃う必要があり、どれか1つでも欠ければ無順序へ fallback します（`plan/full_scan_plan.hpp` の `ClusteredOrderColumn()`）。
@@ -120,7 +121,7 @@ graph TD
 
 `IsOrderedBy` の応答は保守的です: 昇順・先頭キー1個・素の列参照にだけ一致します（降順には逆順チェーン走査がありません。2個目以降は prefix 扱いなので `IncrementalSort` 側の判定に委ねます）。一致したときだけ `ORDER BY` 用の `SortPlan` が生成されず、`EXPLAIN` には `FullScan: t (clustered order: id ASC)` が出ます。`FullScanPlan::EmitExecutor` は報告するプランでは `ParallelScan` を使わず、チェーン順を保つ single-threaded `FullScan` に固定します（モーセル並列は worker 完了順にチャンクを出すので保存順ではありません）。
 
-順序は**測定**であって保証ではないため、コスト計算とは切り離します。`PlanBase::OrderIsMeasured()` がその区別を表し、構造的な順序（索引・スート）と違い、全チェーンを読んだ代償が残ります。したがって direct path の「順序付き候補を優先」段も `ApplyLimitHint` の LIMIT 早期打ち切り割引も、測定された順序には適用しません。適用せずにいると `ORDER BY pk LIMIT 1` が全表読みを「1行読み」として評価し、索引アクセスを追い越してしまいます。
+順序は**測定**であって保証ではないため、コスト計算とは切り離します。`PlanBase::OrderIsMeasured()` がその区別を表し、構造的な順序（索引・ソート）と違い、全チェーンを読んだ代償が残ります。したがって direct path の「順序付き候補を優先」段も `ScoreForLimitProps` の LIMIT 早期打ち切り割引も、測定された順序には適用しません（`BuildFullScanAlt` が `startup_cost = cost` を設定します）。適用してしまうと `ORDER BY pk LIMIT 1` が全表読みを「1行読み」として評価し、索引アクセスを追い越してしまいます。
 
 さらに、この順序は次の行変異で失効しうるため、`sql_engine.cpp` はこの文脈で解決済みテーブルに順序主張がある間、その文の plan をコンパイル済み plan キャッシュへ入れません。キャッシュされた plan には「ソート補助 = 上限の折畳み / クラスタ prefix の IncrementalSort」のように順序依存の構造が焼き込まれており、別の snapshot で再生すると壊れるためです。
 

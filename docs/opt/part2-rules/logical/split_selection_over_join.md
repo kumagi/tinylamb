@@ -60,12 +60,13 @@ graph TD
 
 ## 実装の詳細
 
-`plan/cascades.cpp` の変換処理は、`PushSingleRelationConjuncts` を介して行います。
+> 注記: 本章のコード引用は `6e58f454` 時点の `PushSingleRelationConjuncts` に基づきます。現在、単一表述語の押し込みは Stage 1b RBO（`plan/normalize/`）へ移管されており、旧 `SafeExtendedScanConjunct` は Phase 1 `1-S`（`3344c7a4`）で廃止され `SafePlannerExpression`（`expression/op_traits.hpp` / `SummarizeEffects` ベース）へ統合されています。
+
+`plan/cascades.cpp`（当時）の変換処理は、`PushSingleRelationConjuncts` を介して行われていました（安全性判定は現行では `SafePlannerExpression` に一本化）。
 
 ```cpp
     if (touched.size() == 1 && memo.ContainsRelation({*touched.begin()}) &&
-        ((!has_unqualified && SafePlannerExpression(memo, candidate)) ||
-         SafeExtendedScanConjunct(memo, candidate))) {
+        !has_unqualified && SafePlannerExpression(memo, candidate)) {
       memo.MergeScanFilter(memo.EnsureGroup({*touched.begin()}), candidate);
       continue;
     }
