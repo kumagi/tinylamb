@@ -133,6 +133,9 @@ ValueType InferExprValueType(  // NOLINT(misc-no-recursion)
     }
     case TT::kAggregateExp: {
       const auto& a = AsAgg(expr);
+      if (a.GetPartialMode() != PartialAggMode::kNone) {
+        break;
+      }
       const AggregationType t = a.GetType();
       const bool preserve =
           t == AT::kMin || t == AT::kMax || t == AT::kAnyValue;
@@ -186,6 +189,26 @@ ValueType InferExprValueType(  // NOLINT(misc-no-recursion)
 
 ValueType InferAggValueType(const AggregateExpression& agg,
                             const Schema& schema) {
+  if (agg.GetPartialMode() == PartialAggMode::kPartial ||
+      agg.GetPartialMode() == PartialAggMode::kCombine) {
+    return VT::kBytes;
+  }
+  if (agg.GetPartialMode() == PartialAggMode::kFinal) {
+    const string& elem = agg.ArrayElementSqlType();
+    if (agg.GetType() == AT::kSum) {
+      if (elem == "FLOAT64" || elem == "DOUBLE") {
+        return VT::kDouble;
+      }
+      if (elem == "NUMERIC" || elem == "BIGNUMERIC") {
+        return VT::kNumeric;
+      }
+      return VT::kInt64;
+    }
+    if (agg.GetType() == AT::kAvg) {
+      return (elem == "NUMERIC" || elem == "BIGNUMERIC") ? VT::kNumeric
+                                                         : VT::kDouble;
+    }
+  }
   if (agg.GetType() == AT::kAvg && agg.Child() != nullptr &&
       InferExprValueType(agg.Child(), schema) == VT::kNumeric) {
     return VT::kNumeric;
@@ -338,6 +361,7 @@ uint64_t HashExpr(const Expr& expr) {  // NOLINT(misc-no-recursion)
       mix_e(ae.SecondaryArg());
       mix_e(ae.WhereFilter());
       mix(Fnv1a64(ae.ArrayElementSqlType()));
+      mix(static_cast<uint64_t>(ae.GetPartialMode()));
       const auto inner_lim = ae.InnerLimit();
       mix(inner_lim.has_value() ? (*inner_lim + 1ULL) : 0ULL);
       mix_vec(ae.TrailingArgs());
@@ -438,6 +462,7 @@ bool EqualExpr(const Expr& a,  // NOLINT(misc-no-recursion)
              x.GetNullHandling() == y.GetNullHandling() &&
              x.Having() == y.Having() && x.InnerLimit() == y.InnerLimit() &&
              x.ArrayElementSqlType() == y.ArrayElementSqlType() &&
+             x.GetPartialMode() == y.GetPartialMode() &&
              EqualExpr(x.Child(), y.Child()) &&
              EqualExpr(x.HavingCondition(), y.HavingCondition()) &&
              EqualExpr(x.SecondaryArg(), y.SecondaryArg()) &&
@@ -1174,7 +1199,12 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
         continue;
       }
     }
-    agg_cols.emplace_back(aname, InferAggValueType(ae, core_schema));
+    Column acol(aname, InferAggValueType(ae, core_schema));
+    if (ae.GetPartialMode() == PartialAggMode::kFinal &&
+        ae.GetType() == AT::kSum && ae.ArrayElementSqlType() == "UINT64") {
+      acol.SetUnsigned(true);
+    }
+    agg_cols.push_back(std::move(acol));
   }
   Schema agg_schema("group_agg", std::move(agg_cols));
   for (size_t i = 0; i < order_keys.size() && i < order_rw.size(); ++i) {

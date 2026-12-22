@@ -22,6 +22,7 @@
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
+#include "plan/plan.hpp"
 #include "plan/query_data.hpp"
 #include "query/join_reduction.hpp"
 #include "type/schema.hpp"
@@ -79,7 +80,9 @@ bool CanonicalizeSelectAliasGroupBy(SelectStatement* select,
 bool RecursiveCteLiftable(const SelectStatement& outer,
                           const std::string& name);
 bool HoistDuplicateDerivedTablesToCte(SelectStatement* select);
-Status ExpandStoredGroupingSets(SelectStatement* root);
+Status ExpandStoredGroupingSets(
+    SelectStatement* root, TransactionContext* ctx = nullptr,
+    const std::unordered_map<std::string, Plan>* inherited_ctes = nullptr);
 
 namespace select_rewrite_detail {
 

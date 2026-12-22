@@ -13,6 +13,7 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -20,9 +21,11 @@
 #include "expression/named_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
+#include "plan/plan.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_ast_visitor_internal.hpp"
 #include "query/sql_normalizer.hpp"
+#include "table/table.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -1303,9 +1306,221 @@ bool HasRepeatedConstKey(const std::vector<ExprVec>& sets) {
   return false;
 }
 
-bool IsLatticeDecomposableAgg(const AggregateExpression& agg) {
+struct LatticeTypeEnv {
+  TransactionContext* ctx{nullptr};
+  const std::unordered_map<string, Plan>* inherited_ctes{nullptr};
+  const std::unordered_map<string, size_t>* shadowed_ctes{nullptr};
+};
+
+struct ResolvedLatticeSource {
+  string eff_lower;
+  std::optional<Schema> schema;
+};
+
+std::vector<ResolvedLatticeSource> BuildResolvedLatticeSources(
+    const SelectStatement& stmt, const LatticeTypeEnv& env) {
+  std::vector<ResolvedLatticeSource> out;
+  out.reserve(stmt.Sources().size());
+  for (const SelectSource& src : stmt.Sources()) {
+    ResolvedLatticeSource rs;
+    rs.eff_lower = Lower(src.alias.empty() ? src.table : src.alias);
+    if (src.query != nullptr || src.table.empty()) {
+      out.push_back(std::move(rs));
+      continue;
+    }
+    const string tlow = Lower(src.table);
+    if (env.shadowed_ctes != nullptr && env.shadowed_ctes->contains(tlow)) {
+      out.push_back(std::move(rs));
+      continue;
+    }
+    if (env.inherited_ctes != nullptr) {
+      if (const auto it = env.inherited_ctes->find(src.table);
+          it != env.inherited_ctes->end() && it->second != nullptr) {
+        rs.schema = it->second->GetSchema();
+      } else {
+        for (const auto& [k, p] : *env.inherited_ctes) {
+          if (p != nullptr && Lower(k) == tlow) {
+            rs.schema = p->GetSchema();
+            break;
+          }
+        }
+      }
+    }
+    if (!rs.schema.has_value() && env.ctx != nullptr) {
+      if (auto tbl = env.ctx->GetTable(src.table);
+          tbl.HasValue() && tbl.Value() != nullptr) {
+        rs.schema = tbl.Value()->GetSchema();
+      }
+    }
+    out.push_back(std::move(rs));
+  }
+  return out;
+}
+
+string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
+    const Expression& e, const std::vector<ResolvedLatticeSource>& sources,
+    int depth = 0) {
+  if (!e || depth > 32) {
+    return {};
+  }
+  switch (e->Type()) {
+    case TypeTag::kColumnValue: {
+      const ColumnName& cn = e->AsColumnValue().GetColumnName();
+      if (cn.name.empty() || cn.name == "*") {
+        return {};
+      }
+      const string qlow = Lower(cn.schema);
+      const string nlow = Lower(cn.name);
+      const Column* match = nullptr;
+      for (const ResolvedLatticeSource& rs : sources) {
+        if (!qlow.empty() && rs.eff_lower != qlow) {
+          continue;
+        }
+        if (!rs.schema.has_value()) {
+          // An unresolved derived/CTE source may define or shadow this column.
+          return {};
+        }
+        for (size_t c = 0; c < rs.schema->ColumnCount(); ++c) {
+          const Column& col = rs.schema->GetColumn(c);
+          if (Lower(col.Name().name) != nlow) {
+            continue;
+          }
+          if (match != nullptr) {
+            return {};
+          }
+          match = &col;
+        }
+      }
+      if (match == nullptr) {
+        return {};
+      }
+      if (match->Type() == ValueType::kInt64) {
+        if (match->IsBool()) {
+          return {};
+        }
+        if (match->IsUnsigned()) {
+          // Inherited CTEs projecting CAST(x AS UINT8/16/32) record
+          // IsUnsigned() with IntegerBits() < 64 while emitting signed Values.
+          return match->IntegerBits() == 64 ? "UINT64" : string{};
+        }
+        return "INT64";
+      }
+      if (match->Type() == ValueType::kDouble) {
+        return "FLOAT64";
+      }
+      return {};
+    }
+    case TypeTag::kCastExp: {
+      string u = UpperCopy(e->AsCastExpression().TargetTypeName());
+      if (const size_t lp = u.find('('); lp != string::npos) {
+        u.resize(lp);
+      }
+      const size_t first = u.find_first_not_of(" \t\r\n");
+      if (first == string::npos) {
+        return {};
+      }
+      const size_t last = u.find_last_not_of(" \t\r\n");
+      const SV base(u.data() + first, last - first + 1);
+      if (In(base, {"INT64", "INT32", "INT16", "INT8", "INT", "INTEGER",
+                    "BIGINT", "SMALLINT", "TINYINT"})) {
+        return "INT64";
+      }
+      // CAST(x AS UINT8/UINT16/UINT32) emits a signed Value at runtime
+      // (cast_expression.cpp sets unsigned only for UINT64), so fail closed on
+      // narrow unsigned casts to preserve signedness and underflow parity.
+      if (base == "UINT64") {
+        return "UINT64";
+      }
+      if (In(base, {"FLOAT64", "DOUBLE", "FLOAT", "FLOAT32", "REAL"})) {
+        return "FLOAT64";
+      }
+      return {};
+    }
+    case TypeTag::kConstantValue: {
+      const Value& v = e->AsConstantValue().GetValue();
+      if (v.IsNull()) {
+        return {};
+      }
+      if (v.type == ValueType::kInt64) {
+        return v.IsUnsigned() ? "UINT64" : "INT64";
+      }
+      if (v.type == ValueType::kDouble) {
+        return "FLOAT64";
+      }
+      return {};
+    }
+    case TypeTag::kUnaryExp: {
+      const auto& ue = e->AsUnaryExpression();
+      if (ue.Op() != UnaryOperation::kMinus) {
+        return {};
+      }
+      const string ct =
+          ResolveLatticeSumAvgElemType(ue.Child(), sources, depth + 1);
+      return (ct == "INT64" || ct == "FLOAT64") ? ct : string{};
+    }
+    case TypeTag::kBinaryExp: {
+      const auto& be = e->AsBinaryExpression();
+      const BinaryOperation op = be.Op();
+      if (op != BinaryOperation::kAdd && op != BinaryOperation::kSubtract &&
+          op != BinaryOperation::kMultiply && op != BinaryOperation::kDivide) {
+        return {};
+      }
+      const string lt =
+          ResolveLatticeSumAvgElemType(be.Left(), sources, depth + 1);
+      const string rt =
+          ResolveLatticeSumAvgElemType(be.Right(), sources, depth + 1);
+      if (lt.empty() || rt.empty()) {
+        return {};
+      }
+      if (lt == "FLOAT64" || rt == "FLOAT64") {
+        return "FLOAT64";
+      }
+      if (lt == rt && (lt == "INT64" || lt == "UINT64")) {
+        return op == BinaryOperation::kDivide ? "FLOAT64" : lt;
+      }
+      return {};
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& fn = e->AsFunctionCallExpression();
+      const string fname = UpperCopy(fn.FuncName());
+      if (fname != "COALESCE" && fname != "IFNULL") {
+        return {};
+      }
+      // Require an identical resolved type across all non-NULL arguments so a
+      // group whose earlier arguments are all NULL still emits the declared
+      // runtime ValueType (e.g. avoid INT64 fallback under a FLOAT64 schema).
+      string common;
+      for (const Expression& arg : fn.Args()) {
+        if (!arg) {
+          return {};
+        }
+        if (arg->Type() == TypeTag::kConstantValue &&
+            arg->AsConstantValue().GetValue().IsNull()) {
+          continue;
+        }
+        const string at = ResolveLatticeSumAvgElemType(arg, sources, depth + 1);
+        if (at.empty()) {
+          return {};
+        }
+        if (common.empty()) {
+          common = at;
+        } else if (common != at) {
+          return {};
+        }
+      }
+      return common;
+    }
+    default:
+      return {};
+  }
+}
+
+bool IsLatticeDecomposableAgg(const AggregateExpression& agg,
+                              bool* is_sum_avg) {
+  *is_sum_avg = false;
   if (agg.Distinct() || !agg.InnerOrderBy().empty() ||
-      !agg.InnerGroupBy().empty() || agg.NeedsGroupContext()) {
+      !agg.InnerGroupBy().empty() || agg.NeedsGroupContext() ||
+      agg.GetPartialMode() != PartialAggMode::kNone) {
     return false;
   }
   switch (agg.GetType()) {
@@ -1319,13 +1534,34 @@ bool IsLatticeDecomposableAgg(const AggregateExpression& agg) {
     case AggregationType::kLogicalAnd:
     case AggregationType::kLogicalOr:
       return true;
+    case AggregationType::kSum:
+    case AggregationType::kAvg:
+      if (agg.Child() == nullptr) {
+        return false;
+      }
+      *is_sum_avg = true;
+      return true;
     default:
       return false;
   }
 }
 
+Expression MakeLatticePartialExpr(const AggregateExpression& orig,
+                                  const string& elem_type) {
+  auto partial = std::make_shared<AggregateExpression>(
+      orig.GetType(), orig.Child(), /*distinct=*/false);
+  partial->SetNullHandling(orig.GetNullHandling());
+  if (orig.HasWhereFilter()) {
+    partial->SetWhereFilter(orig.WhereFilter());
+  }
+  partial->SetArrayElementSqlType(elem_type);
+  partial->SetPartialMode(PartialAggMode::kPartial);
+  return partial;
+}
+
 Expression MakeLatticeReaggExpr(const AggregateExpression& orig,
-                                const string& col_name, bool empty_set) {
+                                const string& col_name, bool empty_set,
+                                const string& elem_type, bool for_final) {
   const Expression col = ColumnValueExp(ColumnName("", col_name));
   switch (orig.GetType()) {
     case AggregationType::kCount:
@@ -1336,6 +1572,15 @@ Expression MakeLatticeReaggExpr(const AggregateExpression& orig,
             "coalesce", {std::move(s), ConstantValueExp(Value(int64_t{0}))});
       }
       return s;
+    }
+    case AggregationType::kSum:
+    case AggregationType::kAvg: {
+      auto reagg = std::make_shared<AggregateExpression>(orig.GetType(), col,
+                                                         /*distinct=*/false);
+      reagg->SetArrayElementSqlType(elem_type);
+      reagg->SetPartialMode(for_final ? PartialAggMode::kFinal
+                                      : PartialAggMode::kCombine);
+      return reagg;
     }
     case AggregationType::kMin:
     case AggregationType::kMax:
@@ -1352,7 +1597,8 @@ Expression MakeLatticeReaggExpr(const AggregateExpression& orig,
 
 bool TryBuildGroupingSetLattice(
     SelectStatement& stmt, const ExprVec& keys,
-    const std::vector<std::vector<size_t>>& index_sets) {
+    const std::vector<std::vector<size_t>>& index_sets,
+    const LatticeTypeEnv& type_env) {
   if (index_sets.size() < 2 || keys.empty() || keys.size() > 63 ||
       stmt.Distinct() || stmt.HasDistinctOn() || stmt.Qualify() ||
       stmt.WithTies() || relational_detail::HasWindowFunctions(stmt) ||
@@ -1447,9 +1693,13 @@ bool TryBuildGroupingSetLattice(
   struct AggEntry {
     Expression expr;
     string col_name;
+    string elem_type;
+    bool is_partial{false};
   };
   std::vector<AggEntry> aggs;
   std::unordered_map<string, size_t> agg_to_idx;
+  std::optional<std::vector<ResolvedLatticeSource>> resolved_sources;
+  bool has_partial_agg = false;
   auto collect_ok = [&](auto&& self, const Expression& e,
                         bool in_having) -> bool {
     if (!e) {
@@ -1470,7 +1720,8 @@ bool TryBuildGroupingSetLattice(
     }
     if (e->Type() == TypeTag::kAggregateExp) {
       const auto& agg = e->AsAggregateExpression();
-      if (!IsLatticeDecomposableAgg(agg)) {
+      bool is_sum_avg = false;
+      if (!IsLatticeDecomposableAgg(agg, &is_sum_avg)) {
         return false;
       }
       for (const Expression& c : ExpressionChildren(e)) {
@@ -1478,12 +1729,26 @@ bool TryBuildGroupingSetLattice(
           return false;
         }
       }
+      string elem_type;
+      if (is_sum_avg) {
+        if (!resolved_sources.has_value()) {
+          resolved_sources = BuildResolvedLatticeSources(stmt, type_env);
+        }
+        elem_type =
+            ResolveLatticeSumAvgElemType(agg.Child(), *resolved_sources);
+        if (elem_type.empty()) {
+          return false;
+        }
+      }
       const string txt = e->ToString();
       if (!agg_to_idx.contains(txt)) {
         const size_t id = aggs.size();
         agg_to_idx.emplace(txt, id);
-        aggs.push_back(
-            AggEntry{.expr = e, .col_name = "__gagg_" + std::to_string(id)});
+        has_partial_agg = has_partial_agg || is_sum_avg;
+        aggs.push_back(AggEntry{.expr = e,
+                                .col_name = "__gagg_" + std::to_string(id),
+                                .elem_type = std::move(elem_type),
+                                .is_partial = is_sum_avg});
       }
       return true;
     }
@@ -1581,6 +1846,10 @@ bool TryBuildGroupingSetLattice(
     string candidate = "__tinylamb_gset_lat_" + std::to_string(id);
     size_t bump = 1;
     while (stmt.WithQueries().contains(candidate) ||
+           (type_env.shadowed_ctes != nullptr &&
+            type_env.shadowed_ctes->contains(candidate)) ||
+           (type_env.inherited_ctes != nullptr &&
+            type_env.inherited_ctes->contains(candidate)) ||
            std::ranges::any_of(stmt.Sources(), [&](const auto& s) {
              return Lower(s.table) == candidate || Lower(s.alias) == candidate;
            })) {
@@ -1630,11 +1899,16 @@ bool TryBuildGroupingSetLattice(
       }
     }
     for (const AggEntry& ae : aggs) {
-      cte_sel.emplace_back(
-          ae.col_name,
-          d == 0 ? ae.expr
-                 : MakeLatticeReaggExpr(ae.expr->AsAggregateExpression(),
-                                        ae.col_name, /*empty_set=*/false));
+      const auto& orig = ae.expr->AsAggregateExpression();
+      Expression cte_agg;
+      if (d == 0) {
+        cte_agg = ae.is_partial ? MakeLatticePartialExpr(orig, ae.elem_type)
+                                : ae.expr;
+      } else {
+        cte_agg = MakeLatticeReaggExpr(orig, ae.col_name, /*empty_set=*/false,
+                                       ae.elem_type, /*for_final=*/false);
+      }
+      cte_sel.emplace_back(ae.col_name, std::move(cte_agg));
     }
     if (d == 0) {
       cte->SetSources(base_sources);
@@ -1655,7 +1929,8 @@ bool TryBuildGroupingSetLattice(
   }
 
   auto rewrite_branch_expr = [&](auto&& self, const Expression& e,
-                                 uint64_t mask, bool from_self) -> Expression {
+                                 uint64_t mask,
+                                 bool direct_scan) -> Expression {
     if (!e) {
       return e;
     }
@@ -1678,9 +1953,11 @@ bool TryBuildGroupingSetLattice(
     const string txt = e->ToString();
     if (const auto ait = agg_to_idx.find(txt); ait != agg_to_idx.end()) {
       const AggEntry& ae = aggs[ait->second];
-      return from_self ? ColumnValueExp(ColumnName("", ae.col_name))
-                       : MakeLatticeReaggExpr(ae.expr->AsAggregateExpression(),
-                                              ae.col_name, mask == 0);
+      return direct_scan
+                 ? ColumnValueExp(ColumnName("", ae.col_name))
+                 : MakeLatticeReaggExpr(ae.expr->AsAggregateExpression(),
+                                        ae.col_name, mask == 0, ae.elem_type,
+                                        /*for_final=*/true);
     }
     if (const auto kit = key_to_idx.find(txt); kit != key_to_idx.end()) {
       if ((mask & (uint64_t{1} << kit->second)) != 0) {
@@ -1691,7 +1968,7 @@ bool TryBuildGroupingSetLattice(
     ExprVec children = ExpressionChildren(e);
     bool changed = false;
     for (Expression& c : children) {
-      Expression nc = self(self, c, mask, from_self);
+      Expression nc = self(self, c, mask, direct_scan);
       if (nc.get() != c.get()) {
         c = std::move(nc);
         changed = true;
@@ -1702,6 +1979,10 @@ bool TryBuildGroupingSetLattice(
 
   auto populate_branch = [&](SelectStatement& br, uint64_t mask, size_t d_idx) {
     const bool from_self = materialize[d_idx];
+    // Materialized lattice CTEs store SUM/AVG as kBytes partial-state blobs,
+    // so even a branch reading its own level must run a kFinal aggregation
+    // (with identity re-aggregation for any sibling non-partial aggregates).
+    const bool direct_scan = from_self && !has_partial_agg;
     const string& src_name =
         from_self ? cte_names[d_idx] : cte_names[parent[d_idx]];
     SelectSource src;
@@ -1721,13 +2002,14 @@ bool TryBuildGroupingSetLattice(
       br_sel.emplace_back(
           std::move(out_name),
           rewrite_branch_expr(rewrite_branch_expr, item.expression, mask,
-                              from_self));
+                              direct_scan));
     }
     br.SetSelectList(std::move(br_sel));
-    br.SetHaving(orig_having ? rewrite_branch_expr(rewrite_branch_expr,
-                                                   orig_having, mask, from_self)
-                             : Expression{});
-    if (from_self) {
+    br.SetHaving(orig_having
+                     ? rewrite_branch_expr(rewrite_branch_expr, orig_having,
+                                           mask, direct_scan)
+                     : Expression{});
+    if (direct_scan) {
       br.SetGroupBy({});
       br.SetGroupAll(false);
     } else if (mask == 0) {
@@ -1759,8 +2041,8 @@ bool TryBuildGroupingSetLattice(
   return true;
 }
 
-Status ExpandStoredGroupingSetsOne(
-    SelectStatement* stmt) {  // NOLINT(misc-no-recursion)
+Status ExpandStoredGroupingSetsOne(  // NOLINT(misc-no-recursion)
+    SelectStatement* stmt, const LatticeTypeEnv& type_env) {
   if (stmt == nullptr || stmt->GroupingSets().empty()) {
     return Status::kSuccess;
   }
@@ -1783,7 +2065,7 @@ Status ExpandStoredGroupingSetsOne(
     head->SetLimit(std::nullopt);
     head->SetOffset(0);
     head->SetWithTies(false);
-    RETURN_IF_FAIL(ExpandStoredGroupingSetsOne(head.get()));
+    RETURN_IF_FAIL(ExpandStoredGroupingSetsOne(head.get(), type_env));
 
     // Build a fresh wrapper so no stale head fields (qualify_, distinct_,
     // distinct_on_, group_by_ordinals_, from_clause_, aliases_, as_struct_)
@@ -1836,7 +2118,7 @@ Status ExpandStoredGroupingSetsOne(
   const ExprVec keys = stmt->GroupingSetKeys();
   const auto index_sets = stmt->GroupingSets();
   stmt->ClearGroupingSets();
-  if (TryBuildGroupingSetLattice(*stmt, keys, index_sets)) {
+  if (TryBuildGroupingSetLattice(*stmt, keys, index_sets, type_env)) {
     return Status::kSuccess;
   }
   std::vector<ExprVec> sets;
@@ -2779,11 +3061,31 @@ StatusOr<StmtPtr> VisitMerge(const Node& root) {
 
 namespace tinylamb {
 
-Status ExpandStoredGroupingSets(SelectStatement* root) {
+Status ExpandStoredGroupingSets(
+    SelectStatement* root, TransactionContext* ctx,
+    const std::unordered_map<std::string, Plan>* inherited_ctes) {
   if (root == nullptr) {
     return Status::kSuccess;
   }
   std::unordered_set<const SelectStatement*> visited;
+  std::unordered_map<std::string, size_t> shadowed_ctes;
+  const ast_visitor_detail::LatticeTypeEnv type_env{
+      .ctx = ctx,
+      .inherited_ctes = inherited_ctes,
+      .shadowed_ctes = &shadowed_ctes,
+  };
+  struct ShadowScope {
+    std::unordered_map<std::string, size_t>* map;
+    std::vector<std::string> keys;
+    ~ShadowScope() {
+      for (const std::string& k : keys) {
+        if (const auto it = map->find(k);
+            it != map->end() && --it->second == 0) {
+          map->erase(it);
+        }
+      }
+    }
+  };
   auto visit_expr = [&](auto&& self, auto&& visit_stmt,
                         const Expression& e) -> Status {
     if (!e) {
@@ -2806,6 +3108,15 @@ Status ExpandStoredGroupingSets(SelectStatement* root) {
   auto visit_stmt = [&](auto&& self, SelectStatement* stmt) -> Status {
     if (stmt == nullptr || !visited.insert(stmt).second) {
       return Status::kSuccess;
+    }
+    ShadowScope scope{.map = &shadowed_ctes, .keys = {}};
+    if (!stmt->WithQueries().empty()) {
+      scope.keys.reserve(stmt->WithQueries().size());
+      for (const auto& [wn, _] : stmt->WithQueries()) {
+        std::string lw = AsciiToLower(wn);
+        ++shadowed_ctes[lw];
+        scope.keys.push_back(std::move(lw));
+      }
     }
     for (const auto& [_, cte] : stmt->WithQueries()) {
       RETURN_IF_FAIL(self(self, cte.get()));
@@ -2833,7 +3144,7 @@ Status ExpandStoredGroupingSets(SelectStatement* root) {
         RETURN_IF_FAIL(self(self, br.get()));
       }
     }
-    return ast_visitor_detail::ExpandStoredGroupingSetsOne(stmt);
+    return ast_visitor_detail::ExpandStoredGroupingSetsOne(stmt, type_env);
   };
   return visit_stmt(visit_stmt, root);
 }

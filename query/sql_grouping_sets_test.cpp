@@ -8,11 +8,13 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/random_string.hpp"
@@ -20,8 +22,13 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/aggregate_expression.hpp"
+#include "expression/statement.hpp"
+#include "query/googlesql_ast.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "query/sql_normalizer.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -708,6 +715,376 @@ TEST_F(SqlGroupingSetsTest, GroupingSetsWithSetOperationsPreservePrecedence) {
   EXPECT_EQ(uni[1][0], Value(int64_t{2}));
   EXPECT_EQ(uni[2][0], Value(int64_t{3}));
   EXPECT_TRUE(uni[3][0].IsNull());
+}
+
+TEST_F(SqlGroupingSetsTest,
+       RollupSumAvgLatticeSharesMultiTableJoinAndChainsCombine) {
+  Run("CREATE TABLE lat_dim (dk INT64, w INT64)");
+  Run("INSERT INTO lat_dim VALUES (1, 2), (2, 3)");
+  Run("CREATE TABLE lat_fact (a INT64, b INT64, c INT64, dk INT64, v INT64)");
+  Run("INSERT INTO lat_fact VALUES "
+      "(1, 10, 100, 1, 10), (1, 10, 100, 2, 20), "
+      "(1, 10, 200, 1, 5), (1, 20, 300, 1, 15), "
+      "(2, 10, 100, 2, 30)");
+  const auto count_substr = [](std::string_view hay, std::string_view needle) {
+    size_t n = 0;
+    for (size_t pos = hay.find(needle); pos != std::string_view::npos;
+         pos = hay.find(needle, pos + needle.size())) {
+      ++n;
+    }
+    return n;
+  };
+  const std::string sql =
+      "SELECT a, b, c, GROUPING(a, b, c) AS gid, "
+      "SUM(f.v * d.w) AS ws, AVG(f.v) AS av, COUNT(*) AS cnt, MIN(f.v) AS mn "
+      "FROM lat_fact f JOIN lat_dim d ON f.dk = d.dk "
+      "GROUP BY ROLLUP(a, b, c) "
+      "ORDER BY gid, a NULLS LAST, b NULLS LAST, c NULLS LAST";
+
+  std::string explain;
+  for (const auto& row : Run("EXPLAIN " + sql)) {
+    explain += row[0].AsString();
+    explain.push_back('\n');
+  }
+  std::string analyze;
+  for (const auto& row : Run("EXPLAIN ANALYZE " + sql)) {
+    analyze += row[0].AsString();
+    analyze.push_back('\n');
+  }
+  const auto rows = Run(sql);
+  const auto hav_rows =
+      Run("SELECT a, b, c, GROUPING(a, b, c) AS gid, SUM(f.v) AS sv "
+          "FROM lat_fact f JOIN lat_dim d ON f.dk = d.dk "
+          "GROUP BY ROLLUP(a, b, c) HAVING SUM(f.v) >= 20 "
+          "ORDER BY gid, a NULLS LAST, b NULLS LAST, c NULLS LAST");
+
+  const auto parsed = GoogleSqlFrontend::Parse(sql);
+  ASSERT_TRUE(parsed.ok);
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue());
+  auto stmt_or = GoogleSqlAstVisitor::Visit(*ast.Value());
+  ASSERT_TRUE(stmt_or.HasValue()) << stmt_or.GetStatus().GetMessage();
+  auto stmt = stmt_or.MoveValue();
+  auto* sel = dynamic_cast<SelectStatement*>(stmt.get());
+  ASSERT_NE(sel, nullptr);
+  ASSERT_EQ(ExpandStoredGroupingSets(sel, context_.get()), Status::kSuccess);
+  const auto cte_agg_mode = [&](const std::string& name) {
+    const auto it = sel->WithQueries().find(name);
+    if (it == sel->WithQueries().end() || !it->second) {
+      ADD_FAILURE() << "missing lattice CTE " << name;
+      return PartialAggMode::kNone;
+    }
+    for (const auto& item : it->second->SelectList()) {
+      if (item.name == "__gagg_0" && item.expression &&
+          item.expression->Type() == TypeTag::kAggregateExp) {
+        return item.expression->AsAggregateExpression().GetPartialMode();
+      }
+    }
+    return PartialAggMode::kNone;
+  };
+
+  EXPECT_EQ(cte_agg_mode("__tinylamb_gset_lat_0"), PartialAggMode::kPartial);
+  EXPECT_EQ(cte_agg_mode("__tinylamb_gset_lat_1"), PartialAggMode::kCombine);
+  EXPECT_EQ(cte_agg_mode("__tinylamb_gset_lat_2"), PartialAggMode::kCombine);
+  EXPECT_NE(explain.find("SharedCteScan"), std::string::npos) << explain;
+  EXPECT_NE(explain.find("__tinylamb_gset_lat_0"), std::string::npos)
+      << explain;
+  EXPECT_NE(explain.find("__tinylamb_gset_lat_1"), std::string::npos)
+      << explain;
+  EXPECT_NE(explain.find("__tinylamb_gset_lat_2"), std::string::npos)
+      << explain;
+  EXPECT_NE(explain.find("FINAL"), std::string::npos) << explain;
+  EXPECT_EQ(count_substr(explain, "op=scan "), 2U) << explain;
+  EXPECT_EQ(count_substr(explain, "op=join "), 1U) << explain;
+  EXPECT_EQ(count_substr(explain, "op=reduce "), 7U) << explain;
+  EXPECT_EQ(count_substr(analyze, "(SharedCteMaterialize)"), 3U) << analyze;
+  // 4 (a,b,c) + 3 (a,b) + 2 (a) + 1 () = 10 rows.
+  ASSERT_EQ(rows.size(), 10U);
+  EXPECT_EQ(rows[0][4], Value(int64_t{80}));
+  EXPECT_DOUBLE_EQ(rows[0][5].value.double_value, 15.0);
+  EXPECT_EQ(rows[0][6], Value(int64_t{2}));
+  EXPECT_EQ(rows[0][7], Value(int64_t{10}));
+  // (1, 10, NULL): (10*2 + 20*3 + 5*2) = 90, avg(10, 20, 5) = 35/3.
+  EXPECT_EQ(rows[4][3], Value(int64_t{1}));
+  EXPECT_EQ(rows[4][4], Value(int64_t{90}));
+  EXPECT_DOUBLE_EQ(rows[4][5].value.double_value, 35.0 / 3.0);
+  EXPECT_EQ(rows[4][6], Value(int64_t{3}));
+  EXPECT_EQ(rows[4][7], Value(int64_t{5}));
+  // (1, NULL, NULL): 90 + 15*2 = 120, avg(10, 20, 5, 15) = 12.5.
+  EXPECT_EQ(rows[7][3], Value(int64_t{3}));
+  EXPECT_EQ(rows[7][4], Value(int64_t{120}));
+  EXPECT_DOUBLE_EQ(rows[7][5].value.double_value, 12.5);
+  EXPECT_EQ(rows[7][6], Value(int64_t{4}));
+  // Grand total (): 120 + 30*3 = 210, avg(10, 20, 5, 15, 30) = 16.0.
+  EXPECT_EQ(rows[9][3], Value(int64_t{7}));
+  EXPECT_EQ(rows[9][4], Value(int64_t{210}));
+  EXPECT_DOUBLE_EQ(rows[9][5].value.double_value, 16.0);
+  EXPECT_EQ(rows[9][6], Value(int64_t{5}));
+  EXPECT_EQ(rows[9][7], Value(int64_t{5}));
+  // HAVING filters out (1,10,200)=5, (1,20,300)=15, and (1,20)=15, while they
+  // still contribute to (1,10)=35, (1)=50, and ()=80.
+  ASSERT_EQ(hav_rows.size(), 7U);
+  EXPECT_EQ(hav_rows[2][3], Value(int64_t{1}));
+  EXPECT_EQ(hav_rows[2][4], Value(int64_t{35}));
+  EXPECT_EQ(hav_rows[4][3], Value(int64_t{3}));
+  EXPECT_EQ(hav_rows[4][4], Value(int64_t{50}));
+  EXPECT_EQ(hav_rows[6][3], Value(int64_t{7}));
+  EXPECT_EQ(hav_rows[6][4], Value(int64_t{80}));
+}
+
+TEST_F(SqlGroupingSetsTest, RollupSumAvgLatticeOneKeyCubeAndDuplicateSets) {
+  const std::string one_key_sql =
+      "SELECT a, GROUPING(a) AS ga, SUM(x) AS s, AVG(x) AS av "
+      "FROM g GROUP BY ROLLUP(a) ORDER BY ga, a NULLS LAST";
+  const std::string coal_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, SUM(COALESCE(x * 2, 0)) AS s "
+      "FROM g GROUP BY ROLLUP(a, b) ORDER BY gid, a NULLS LAST, b NULLS LAST";
+
+  std::string one_explain;
+  for (const auto& row : Run("EXPLAIN " + one_key_sql)) {
+    one_explain += row[0].AsString();
+    one_explain.push_back('\n');
+  }
+  std::string coal_analyze;
+  for (const auto& row : Run("EXPLAIN ANALYZE " + coal_sql)) {
+    coal_analyze += row[0].AsString();
+    coal_analyze.push_back('\n');
+  }
+  const auto one_rows = Run(one_key_sql);
+  const auto coal_rows = Run(coal_sql);
+  const auto cube_rows = Run(
+      "SELECT a, b, GROUPING(a, b) AS gid, SUM(x) AS s, AVG(x) AS av "
+      "FROM g GROUP BY CUBE(a, b) ORDER BY gid, a NULLS LAST, b NULLS LAST");
+  const auto dup_rows =
+      Run("SELECT a, b, GROUPING(a, b) AS gid, SUM(x) AS s, AVG(x) AS av "
+          "FROM g GROUP BY GROUPING SETS ((a, b), (a), (a), (), ()) "
+          "ORDER BY gid, a NULLS LAST, b NULLS LAST");
+
+  EXPECT_NE(one_explain.find("SharedCteScan"), std::string::npos)
+      << one_explain;
+  ASSERT_EQ(one_rows.size(), 4U);
+  EXPECT_EQ(one_rows[0][2], Value(int64_t{30}));
+  EXPECT_DOUBLE_EQ(one_rows[0][3].value.double_value, 15.0);
+  EXPECT_EQ(one_rows[3][2], Value(int64_t{100}));
+  EXPECT_DOUBLE_EQ(one_rows[3][3].value.double_value, 25.0);
+  EXPECT_NE(coal_analyze.find("(SharedCteMaterialize)"), std::string::npos)
+      << coal_analyze;
+  ASSERT_EQ(coal_rows.size(), 8U);
+  EXPECT_EQ(coal_rows[7][3], Value(int64_t{200}));
+  ASSERT_EQ(cube_rows.size(), 12U);
+  EXPECT_EQ(cube_rows[11][2], Value(int64_t{3}));
+  EXPECT_EQ(cube_rows[11][3], Value(int64_t{100}));
+  EXPECT_DOUBLE_EQ(cube_rows[11][4].value.double_value, 25.0);
+  ASSERT_EQ(dup_rows.size(), 12U);
+  EXPECT_EQ(dup_rows[10][3], Value(int64_t{100}));
+  EXPECT_EQ(dup_rows[11][3], Value(int64_t{100}));
+  EXPECT_DOUBLE_EQ(dup_rows[10][4].value.double_value, 25.0);
+  EXPECT_DOUBLE_EQ(dup_rows[11][4].value.double_value, 25.0);
+}
+
+TEST_F(SqlGroupingSetsTest, RollupSumAvgLatticeInt64Uint64Float64EdgeCases) {
+  Run("CREATE TABLE i_ovf (a INT64, b INT64, v INT64)");
+  Run("INSERT INTO i_ovf VALUES (1, 1, 9223372036854775807), (2, 1, 1)");
+  Run("CREATE TABLE i_cancel (a INT64, b INT64, v INT64)");
+  Run("INSERT INTO i_cancel VALUES "
+      "(1, 1, 9223372036854775807), (2, 1, -9223372036854775807)");
+  Run("CREATE TABLE u_t (a INT64, b INT64, v UINT64)");
+  Run("INSERT INTO u_t VALUES "
+      "(1, 1, CAST(9223372036854775808 AS UINT64)), "
+      "(2, 1, CAST(5 AS UINT64))");
+  Run("CREATE TABLE u_ovf (a INT64, b INT64, v UINT64)");
+  Run("INSERT INTO u_ovf VALUES "
+      "(1, 1, CAST(18446744073709551615 AS UINT64)), "
+      "(2, 1, CAST(1 AS UINT64))");
+  Run("CREATE TABLE f_exact (a INT64, b INT64, v FLOAT64)");
+  Run("INSERT INTO f_exact VALUES (1, 1, 1e16), (1, 2, 1.0), (2, 1, -1e16)");
+  Run("CREATE TABLE f_nz (a INT64, b INT64, v FLOAT64)");
+  Run("INSERT INTO f_nz VALUES (1, 1, -0.0), (2, 1, -0.0)");
+  Run("CREATE TABLE f_nan (a INT64, b INT64, v FLOAT64)");
+  Run("INSERT INTO f_nan VALUES (1, 1, 1.0), (2, 1, CAST('NaN' AS FLOAT64))");
+  Run("CREATE TABLE f_inf (a INT64, b INT64, v FLOAT64)");
+  Run("INSERT INTO f_inf VALUES "
+      "(1, 1, CAST('inf' AS FLOAT64)), (2, 1, CAST('-inf' AS FLOAT64))");
+
+  const auto i_avg =
+      Run("SELECT GROUPING(a, b) AS gid, AVG(v) AS av FROM i_ovf "
+          "GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto i_can = Run(
+      "SELECT GROUPING(a, b) AS gid, SUM(v) AS s, AVG(v) AS av FROM i_cancel "
+      "GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto u_rows =
+      Run("SELECT GROUPING(a, b) AS gid, SUM(v) AS s FROM u_t "
+          "GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto f_ex =
+      Run("SELECT GROUPING(a, b) AS gid, SUM(v) AS s FROM f_exact "
+          "GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto f_nz_plain = Run("SELECT SUM(v) FROM f_nz");
+  const auto f_nz_roll =
+      Run("SELECT GROUPING(a, b) AS gid, SUM(v) AS s FROM f_nz "
+          "GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto f_nan_roll =
+      Run("SELECT GROUPING(a, b) AS gid, SUM(v) AS s, AVG(v) AS av FROM f_nan "
+          "GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto f_inf_roll =
+      Run("SELECT a, GROUPING(a, b) AS gid, SUM(v) AS s FROM f_inf "
+          "GROUP BY ROLLUP(a, b) ORDER BY gid, a NULLS LAST");
+
+  EXPECT_THROW(Run("SELECT a, b, SUM(v) FROM i_ovf GROUP BY ROLLUP(a, b)"),
+               std::runtime_error);
+  EXPECT_THROW(Run("SELECT a, b, SUM(v) FROM u_ovf GROUP BY ROLLUP(a, b)"),
+               std::runtime_error);
+  ASSERT_EQ(i_avg.size(), 5U);
+  EXPECT_DOUBLE_EQ(i_avg.back()[1].value.double_value, std::ldexp(1.0, 62));
+  ASSERT_EQ(i_can.size(), 5U);
+  EXPECT_EQ(i_can.back()[1], Value(int64_t{0}));
+  EXPECT_DOUBLE_EQ(i_can.back()[2].value.double_value, 0.0);
+  ASSERT_EQ(u_rows.size(), 5U);
+  EXPECT_TRUE(u_rows.back()[1].IsUnsigned());
+  EXPECT_EQ(static_cast<uint64_t>(u_rows.back()[1].value.int_value),
+            UINT64_C(9223372036854775813));
+  ASSERT_EQ(f_ex.size(), 6U);
+  EXPECT_DOUBLE_EQ(f_ex.back()[1].value.double_value, 1.0);
+  ASSERT_EQ(f_nz_plain.size(), 1U);
+  ASSERT_EQ(f_nz_roll.size(), 5U);
+  EXPECT_EQ(f_nz_roll.back()[1].value.double_value, 0.0);
+  EXPECT_EQ(std::signbit(f_nz_roll.back()[1].value.double_value),
+            std::signbit(f_nz_plain[0][0].value.double_value));
+  ASSERT_EQ(f_nan_roll.size(), 5U);
+  EXPECT_TRUE(std::isnan(f_nan_roll.back()[1].value.double_value));
+  EXPECT_TRUE(std::isnan(f_nan_roll.back()[2].value.double_value));
+  ASSERT_EQ(f_inf_roll.size(), 5U);
+  EXPECT_TRUE(std::isinf(f_inf_roll[2][2].value.double_value) &&
+              f_inf_roll[2][2].value.double_value > 0.0);
+  EXPECT_TRUE(std::isinf(f_inf_roll[3][2].value.double_value) &&
+              f_inf_roll[3][2].value.double_value < 0.0);
+  EXPECT_TRUE(std::isnan(f_inf_roll.back()[2].value.double_value));
+}
+
+TEST_F(SqlGroupingSetsTest,
+       RollupSumAvgLatticeFilterEmptyNullShadowAndIntervalFallback) {
+  Run("CREATE TABLE flt_t (a INT64, b INT64, v INT64)");
+  Run("INSERT INTO flt_t VALUES (1, 1, 5), (1, 2, 20), (2, 1, 30)");
+  Run("CREATE TABLE emp_t (a INT64, b INT64, v INT64)");
+  Run("CREATE TABLE nul_t (a INT64, b INT64, v FLOAT64)");
+  Run("INSERT INTO nul_t VALUES (1, 1, NULL), (2, 1, NULL)");
+  Run("CREATE TABLE sh_t (a INT64, v INT64)");
+  Run("INSERT INTO sh_t VALUES (1, 100)");
+  Run("CREATE TABLE iv_t (a INT64, iv INTERVAL)");
+  Run("INSERT INTO iv_t VALUES (1, INTERVAL 1 DAY), (2, INTERVAL 2 DAY)");
+
+  const auto flt_rows =
+      Run("SELECT a, b, GROUPING(a, b) AS gid, "
+          "SUM(v WHERE v > 10) AS s, AVG(v WHERE v > 10) AS av "
+          "FROM flt_t GROUP BY ROLLUP(a, b) "
+          "ORDER BY gid, a NULLS LAST, b NULLS LAST");
+  const auto emp_rows =
+      Run("SELECT a, b, SUM(v) AS s, AVG(v) AS av, COUNT(*) AS c "
+          "FROM emp_t GROUP BY ROLLUP(a, b)");
+  const auto nul_rows =
+      Run("SELECT GROUPING(a, b) AS gid, SUM(v) AS s, AVG(v) AS av, "
+          "COUNT(v) AS cv, COUNT(*) AS cs "
+          "FROM nul_t GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto sh_rows =
+      Run("WITH sh_t AS (SELECT 1 AS a, 1.5 AS v UNION ALL SELECT 2 AS a, 2.5 "
+          "AS v) "
+          "SELECT a, SUM(v) AS s FROM sh_t GROUP BY ROLLUP(a) "
+          "ORDER BY a NULLS LAST");
+  const auto mix_coal_plain =
+      Run("SELECT SUM(COALESCE(CAST(v AS FLOAT64), 0)) FROM nul_t");
+  const auto mix_coal =
+      Run("SELECT GROUPING(a, b) AS gid, "
+          "SUM(COALESCE(CAST(v AS FLOAT64), 0)) AS s "
+          "FROM nul_t GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto u32_sub_plain =
+      Run("SELECT SUM(CAST(1 AS UINT32) - CAST(2 AS UINT32)) FROM flt_t");
+  const auto u32_sub_roll =
+      Run("SELECT GROUPING(a, b) AS gid, "
+          "SUM(CAST(1 AS UINT32) - CAST(2 AS UINT32)) AS s "
+          "FROM flt_t GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto u32_add_plain =
+      Run("SELECT SUM(CAST(1 AS UINT32) + CAST(2 AS UINT32)) FROM flt_t");
+  const auto u32_add_roll =
+      Run("SELECT GROUPING(a, b) AS gid, "
+          "SUM(CAST(1 AS UINT32) + CAST(2 AS UINT32)) AS s "
+          "FROM flt_t GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto u32_coal_plain =
+      Run("SELECT SUM(COALESCE(CAST(v AS UINT32), CAST(0 AS UINT32))) "
+          "FROM flt_t");
+  const auto u32_coal_roll =
+      Run("SELECT GROUPING(a, b) AS gid, "
+          "SUM(COALESCE(CAST(v AS UINT32), CAST(0 AS UINT32))) AS s "
+          "FROM flt_t GROUP BY ROLLUP(a, b) ORDER BY gid");
+  Run("CREATE TABLE u32_t (a INT64, b INT64, v UINT32)");
+  Run("INSERT INTO u32_t VALUES (1, 1, 1), (2, 1, 2)");
+  const auto u32_col_plain = Run("SELECT SUM(v) FROM u32_t");
+  const auto u32_col_roll =
+      Run("SELECT GROUPING(a, b) AS gid, SUM(v) AS s "
+          "FROM u32_t GROUP BY ROLLUP(a, b) ORDER BY gid");
+  const auto dist_rows =
+      Run("SELECT GROUPING(a, b) AS gid, SUM(DISTINCT v) AS s "
+          "FROM flt_t GROUP BY ROLLUP(a, b) ORDER BY gid");
+
+  ASSERT_EQ(flt_rows.size(), 6U);
+  EXPECT_TRUE(flt_rows[0][3].IsNull());
+  EXPECT_TRUE(flt_rows[0][4].IsNull());
+  EXPECT_EQ(flt_rows[3][3], Value(int64_t{20}));
+  EXPECT_DOUBLE_EQ(flt_rows[3][4].value.double_value, 20.0);
+  EXPECT_EQ(flt_rows[5][3], Value(int64_t{50}));
+  EXPECT_DOUBLE_EQ(flt_rows[5][4].value.double_value, 25.0);
+  ASSERT_EQ(emp_rows.size(), 1U);
+  EXPECT_TRUE(emp_rows[0][2].IsNull());
+  EXPECT_TRUE(emp_rows[0][3].IsNull());
+  EXPECT_EQ(emp_rows[0][4], Value(int64_t{0}));
+  ASSERT_EQ(nul_rows.size(), 5U);
+  for (const Row& r : nul_rows) {
+    EXPECT_TRUE(r[1].IsNull());
+    EXPECT_TRUE(r[2].IsNull());
+    EXPECT_EQ(r[3], Value(int64_t{0}));
+  }
+  EXPECT_EQ(nul_rows.back()[4], Value(int64_t{2}));
+  ASSERT_EQ(sh_rows.size(), 3U);
+  EXPECT_EQ(sh_rows[2][1].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(sh_rows[0][1].value.double_value, 1.5);
+  EXPECT_DOUBLE_EQ(sh_rows[1][1].value.double_value, 2.5);
+  EXPECT_DOUBLE_EQ(sh_rows[2][1].value.double_value, 4.0);
+  ASSERT_EQ(mix_coal_plain.size(), 1U);
+  ASSERT_EQ(mix_coal.size(), 5U);
+  EXPECT_EQ(mix_coal.back()[1].type, ValueType::kDouble);
+  EXPECT_EQ(mix_coal.back()[1].type, mix_coal_plain[0][0].type);
+  EXPECT_DOUBLE_EQ(mix_coal.back()[1].value.double_value, 0.0);
+  ASSERT_EQ(u32_sub_plain.size(), 1U);
+  ASSERT_EQ(u32_sub_roll.size(), 6U);
+  EXPECT_EQ(u32_sub_roll.back()[1].type, u32_sub_plain[0][0].type);
+  EXPECT_EQ(u32_sub_roll.back()[1].IsUnsigned(),
+            u32_sub_plain[0][0].IsUnsigned());
+  EXPECT_EQ(u32_sub_roll.back()[1], u32_sub_plain[0][0]);
+  EXPECT_EQ(u32_sub_roll.back()[1], Value(int64_t{-3}));
+  ASSERT_EQ(u32_add_plain.size(), 1U);
+  ASSERT_EQ(u32_add_roll.size(), 6U);
+  EXPECT_EQ(u32_add_roll.back()[1].type, u32_add_plain[0][0].type);
+  EXPECT_EQ(u32_add_roll.back()[1].IsUnsigned(),
+            u32_add_plain[0][0].IsUnsigned());
+  EXPECT_EQ(u32_add_roll.back()[1], u32_add_plain[0][0]);
+  EXPECT_EQ(u32_add_roll.back()[1], Value(int64_t{9}));
+  ASSERT_EQ(u32_coal_plain.size(), 1U);
+  ASSERT_EQ(u32_coal_roll.size(), 6U);
+  EXPECT_EQ(u32_coal_roll.back()[1].type, u32_coal_plain[0][0].type);
+  EXPECT_EQ(u32_coal_roll.back()[1].IsUnsigned(),
+            u32_coal_plain[0][0].IsUnsigned());
+  EXPECT_EQ(u32_coal_roll.back()[1], u32_coal_plain[0][0]);
+  ASSERT_EQ(u32_col_plain.size(), 1U);
+  ASSERT_EQ(u32_col_roll.size(), 5U);
+  EXPECT_EQ(u32_col_roll.back()[1].type, u32_col_plain[0][0].type);
+  EXPECT_EQ(u32_col_roll.back()[1].IsUnsigned(),
+            u32_col_plain[0][0].IsUnsigned());
+  EXPECT_EQ(u32_col_roll.back()[1], u32_col_plain[0][0]);
+  ASSERT_EQ(dist_rows.size(), 6U);
+  EXPECT_EQ(dist_rows.back()[1], Value(int64_t{55}));
+  // INTERVAL is unsupported by SUM; ROLLUP must fail closed identically to
+  // plain SUM rather than mis-typing it as a partial numeric aggregate.
+  EXPECT_THROW(Run("SELECT SUM(iv) FROM iv_t"), std::runtime_error);
+  EXPECT_THROW(Run("SELECT a, SUM(iv) AS s FROM iv_t GROUP BY ROLLUP(a)"),
+               std::runtime_error);
 }
 
 }  // namespace tinylamb

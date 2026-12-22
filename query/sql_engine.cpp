@@ -4844,7 +4844,8 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
     if (expr->Type() == TT::kAggregateExp) {
       const auto& agg = AsAgg(expr);
-      if (agg.GetPartialMode() == PartialAggMode::kPartial) {
+      if (agg.GetPartialMode() == PartialAggMode::kPartial ||
+          agg.GetPartialMode() == PartialAggMode::kCombine) {
         return VT::kBytes;
       }
       if (agg.GetPartialMode() == PartialAggMode::kFinal) {
@@ -7546,7 +7547,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   {
-    const Status gset = ExpandStoredGroupingSets(select_statement.get());
+    const Status gset = ExpandStoredGroupingSets(select_statement.get(), &ctx,
+                                                 &inherited_shared_ctes_);
     if (gset != Status::kSuccess) {
       last_error_ = gset.GetMessage();
       return gset.GetCode();
