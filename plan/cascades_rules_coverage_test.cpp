@@ -1865,4 +1865,41 @@ TEST_F(CascadesRulesCoverageTest,
   EXPECT_EQ(plan->GetStats().Rows(), 200U);
 }
 
+TEST_F(CascadesRulesCoverageTest,
+       InListToSemiJoinDoesNotBlockJoinEnumerationOnThreeTableJoin) {
+  (void)Run("CREATE TABLE in_j1 (id INT64, v INT64)");
+  (void)Run("CREATE TABLE in_j2 (id INT64, j1_id INT64)");
+  (void)Run("CREATE TABLE in_j3 (id INT64, j2_id INT64)");
+  std::string v1, v2;
+  for (int i = 1; i <= 30; ++i) {
+    if (i > 1) {
+      v1 += ", ";
+      v2 += ", ";
+    }
+    v1 += "(" + std::to_string(i) + ", " + std::to_string(i * 10) + ")";
+    v2 += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+  }
+  (void)Run("INSERT INTO in_j1 VALUES " + v1);
+  (void)Run("INSERT INTO in_j2 VALUES " + v2);
+  (void)Run("INSERT INTO in_j3 VALUES " + v2);
+  (void)Run("ANALYZE in_j1");
+  (void)Run("ANALYZE in_j2");
+  (void)Run("ANALYZE in_j3");
+
+  const std::string sql =
+      "SELECT s1.id FROM in_j1 s1 "
+      "JOIN in_j2 s2 ON s1.id = s2.j1_id "
+      "JOIN in_j3 s3 ON s2.id = s3.j2_id "
+      "WHERE s1.id IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20) "
+      "ORDER BY s1.id";
+  const std::string plan = Explain(sql);
+  const std::vector<Row> rows = Run(sql);
+
+  EXPECT_NE(plan.find("in_list_to_semi_join"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("join_enumeration"), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 20U);
+  EXPECT_EQ(rows.front()[0], Value(int64_t{1}));
+  EXPECT_EQ(rows.back()[0], Value(int64_t{20}));
+}
+
 }  // namespace tinylamb

@@ -297,15 +297,25 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   const std::set<std::string> kPendingWaveDUnionAgg = {
       "aggregate_union_transpose",
   };
+  // join_enumeration claims every untagged n >= 3 base inner-join group in the
+  // default stack (now that in_list_to_semi_join no longer poisons base kScan
+  // groups); join_associativity_{left,right} only fire when join_enumeration
+  // is removed and are slated for removal in Phase 3 (3-C).
+  const std::set<std::string> kShadowedByJoinEnumeration = {
+      "join_associativity_left",
+      "join_associativity_right",
+  };
   ASSERT_EQ(kPendingWaveDSingleMemo.size(), 3U);
   ASSERT_EQ(kPendingWaveDUnionAgg.size(), 1U);
+  ASSERT_EQ(kShadowedByJoinEnumeration.size(), 2U);
 
   const auto cbo_names = cascades::RuleSet::Default().Names();
   ASSERT_EQ(cbo_names.size(), 21U);
   std::vector<std::string> missing_cbo;
   for (const std::string& name : cbo_names) {
     if (kPendingWaveDSingleMemo.contains(name) ||
-        kPendingWaveDUnionAgg.contains(name)) {
+        kPendingWaveDUnionAgg.contains(name) ||
+        kShadowedByJoinEnumeration.contains(name)) {
       continue;
     }
     if (!capture.applied_rules.contains(name)) {

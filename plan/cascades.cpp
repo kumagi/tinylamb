@@ -2905,6 +2905,15 @@ bool IsBaseInnerJoinGroup(const Memo& m, GroupId g) {
     if (expr.operation == LO::kSelection) {
       continue;
     }
+    // `in_list_to_semi_join` adds a kSemiJoin(in_list_base, in_list_table)
+    // alternative directly into a base kScan group; do not let it disqualify
+    // the group from join enumeration.
+    if (expr.operation == LO::kSemiJoin && expr.children.size() == 2 &&
+        expr.children[1] < m.GroupCount() &&
+        m.Get(expr.children[1]).relations.empty() &&
+        m.Get(expr.children[1]).tag.starts_with("in_list_table:")) {
+      continue;
+    }
     return false;
   }
   return has_base_op;
