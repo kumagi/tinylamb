@@ -38,6 +38,7 @@
 #include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/stage_opt.hpp"
+#include "expression/tier_c0.hpp"
 #include "expression/tile_builtin.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/tlcs_file.hpp"
@@ -7888,6 +7889,42 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
       RETURN_IF_FAIL(status);
       RETURN_IF_FAIL(checked);
       if (arena) arena->Reset();
+    }
+  }
+  if (!filter.stage.program.NeedsArena() && !has_numeric && n > 0) {
+    StageProgram fallback_stage;
+    const StageProgram& sp =
+        stage_program != nullptr
+            ? *stage_program
+            : (fallback_stage = StageProgram::Build(&filter.stage.program, {}));
+    const TierC0FrameBinding frame{
+        .input_slots = filter.stage.inputs,
+        .literals = filter.literals.data(),
+    };
+    const TierC0Options opts{
+        .dop = ctx ? ctx->permitted_dop : 1U,
+        .grant_bytes = ctx ? ctx->OperatorBudgetBytes() : 0U,
+    };
+    TileArena c0_arena(ctx ? &ctx->grant : nullptr,
+                       TileArenaBilling::kGrantOrGlobal);
+    TierC0Result c0_result;
+    const Status c0_st =
+        ExecuteStageTierC0(sp, &filter.stage.program, {}, input,
+                           std::span<const TierC0FrameBinding>(&frame, 1),
+                           c0_arena, &c0_result, opts);
+    if (c0_st.ok()) {
+      if (c0_result.selected_count > 0 && c0_result.selected_rows != nullptr) {
+        rows.assign(c0_result.selected_rows,
+                    c0_result.selected_rows + c0_result.selected_count);
+      }
+      return false;
+    }
+    if (c0_result.error_row != UINT64_MAX ||
+        (c0_st.GetCode() != StatusCode::kInvalidArgument &&
+         c0_st.GetCode() != StatusCode::kNotImplemented &&
+         c0_st.GetCode() != StatusCode::kMemoryLimitExceeded)) {
+      rows.clear();
+      return c0_st;
     }
   }
   rows.reserve(n);

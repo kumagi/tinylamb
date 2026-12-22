@@ -7133,5 +7133,44 @@ TEST(PipelineP3aTest, DirectArrayAndBitsetJoinModesPreserveSemantics) {
   EXPECT_EQ(dup_idx.ChainNext(e), Index::kNil);
 }
 
+TEST(PipelineP3aTest, SelectStageRowsUsesTierC0AndPropagatesRowErrors) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const auto x = ColumnValueExp("x");
+  const auto pred = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                          BinaryOperation::kDivide, x),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+  LambLiteralFrame literals;
+  const auto fstage = LambFilterStage::Match(pred, schema, &literals);
+  ASSERT_TRUE(fstage && fstage->predicate);
+  LambProjectionStage::Bound bound{*fstage->predicate, std::move(literals), {}};
+  LambSelectionKernel binding;
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+
+  DataChunk ok_chunk(schema, 5);
+  ok_chunk.Append(Row({Value(int64_t{2})}));
+  ok_chunk.Append(Row({Value(int64_t{10})}));
+  ok_chunk.Append(Row({Value()}));
+  ok_chunk.Append(Row({Value(int64_t{5})}));
+  ok_chunk.Append(Row({Value(int64_t{1})}));
+  DataChunk err_chunk(schema, 2);
+  err_chunk.Append(Row({Value(int64_t{2})}));
+  err_chunk.Append(Row({Value(int64_t{0})}));
+  std::vector<uint32_t> rows;
+
+  ASSIGN_OR_ASSERT_FAIL(bool, used_jit,
+                        TestSelectStageRows(&ctx, ok_chunk, schema, bound,
+                                            binding, SIZE_MAX, rows));
+  const std::vector<uint32_t> ok_rows = rows;
+  const auto err = TestSelectStageRows(&ctx, err_chunk, schema, bound, binding,
+                                       SIZE_MAX, rows);
+
+  EXPECT_FALSE(used_jit);
+  EXPECT_EQ(ok_rows, (std::vector<uint32_t>{0, 3, 4}));
+  EXPECT_TRUE(rows.empty());
+  EXPECT_FALSE(err.HasValue());
+  EXPECT_NE(err.GetStatus().GetCode(), StatusCode::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb
