@@ -1067,6 +1067,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
       lsn_t lsn{0};
     };
     std::vector<LoggedLayoutMeta> logged_layout_meta;
+    std::vector<std::shared_ptr<TableIncarnation>> skip_commit_bump;
     lsn_t commit_start = 0;
     bool conflict = false;
     Status append_st = Status::kSuccess;
@@ -1096,20 +1097,33 @@ Status TransactionManager::PreCommit(Transaction& txn,
               if (entry.stats_reset) {
                 flags |= LogRecord::kLayoutMetaResetMutations;
               }
-              if (entry.mutated) {
+              std::shared_ptr<TableIncarnation> inc = entry.incarnation.lock();
+              const uint64_t cur_gen =
+                  inc != nullptr ? inc->LayoutGeneration() : 1;
+              // A table newly created in this transaction under a fresh name is
+              // invisible to concurrent transactions until commit, so when a
+              // same-txn ANALYZE already matches cur_gen (with no later
+              // mutation or in-place rewrite), skip the redundant commit-time
+              // bump so its analyzed LayoutGeneration (e.g. clustered-order
+              // proof) survives commit and reopen.
+              const bool keep_analyzed_gen =
+                  entry.created && entry.created_unshared && entry.mutated &&
+                  entry.stats_reset && entry.stats_gen != 0 &&
+                  entry.mutation_delta == 0 && inc != nullptr &&
+                  !inc->RowsRewrittenInPlace() && cur_gen == entry.stats_gen;
+              if (entry.mutated && !keep_analyzed_gen) {
                 flags |= LogRecord::kLayoutMetaMutate;
               }
-              uint64_t cur_gen = 1;
-              if (auto inc = entry.incarnation.lock()) {
-                cur_gen = inc->LayoutGeneration();
-              }
               const uint64_t post_gen =
-                  (entry.mutated &&
+                  (entry.mutated && !keep_analyzed_gen &&
                    cur_gen < std::numeric_limits<uint64_t>::max())
                       ? cur_gen + 1
                       : cur_gen;
               epoch = std::max({uint64_t{1}, post_gen, entry.stats_gen});
               delta = entry.mutation_delta;
+              if (keep_analyzed_gen) {
+                skip_commit_bump.push_back(std::move(inc));
+              }
             }
             lsn_t meta_lsn = 0;
             append_st = AppendTerminatorLogLocked(
@@ -1183,6 +1197,14 @@ Status TransactionManager::PreCommit(Transaction& txn,
                                  "precommit-publish-failure", true, false,
                                  true);
         return pub;
+      }
+      if (!skip_commit_bump.empty()) {
+        std::erase_if(txn.mutated_incarnations_, [&](const auto& w) {
+          const auto locked = w.lock();
+          return locked != nullptr &&
+                 std::ranges::find(skip_commit_bump, locked) !=
+                     skip_commit_bump.end();
+        });
       }
       txn.BumpMutatedTableLayoutGenerations();
       if (page_manager_ != nullptr) {

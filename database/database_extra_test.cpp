@@ -6066,4 +6066,216 @@ TEST_F(DatabaseExtraTest,
   }
 }
 
+TEST(DatabaseLayoutEpochPersistenceTest,
+     SameTxnCreateInsertAnalyzePreservesLayoutEpochAcrossCommitAndReopen) {
+  const std::string prefix = "layout_epoch_same_txn_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  const auto pk_schema = [](std::string_view name) {
+    return Schema(
+        std::string(name),
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("v", ValueType::kInt64)});
+  };
+  uint64_t fresh_gen = 0;
+  uint64_t post_ins_gen = 0;
+  uint64_t upd_gen = 0;
+  uint64_t replaced_gen = 0;
+  uint64_t existing_gen = 0;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    // 1. Fresh CREATE + INSERT + ANALYZE in one transaction keeps its analyzed
+    //    LayoutGeneration across commit, crash recovery, and checkpoint reopen.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                            db->CreateTable(ctx, pk_schema("fresh")));
+      for (int64_t i = 1; i <= 200; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+      }
+      db->RecordTableDmlOnCommit(ctx, "fresh", 200);
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "fresh"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "fresh"));
+      fresh_gen = st.LayoutGeneration();
+      ASSERT_NE(fresh_gen, 0U);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "fresh"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "fresh"));
+      EXPECT_EQ(tbl.LayoutGeneration(), fresh_gen);
+      EXPECT_EQ(st.LayoutGeneration(), fresh_gen);
+      EXPECT_TRUE(st.Column(0).IsNonDecreasing());
+      EXPECT_EQ(db->TablePendingMutations("fresh"), 0U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    // 2. Post-ANALYZE INSERT in the same transaction must still invalidate.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                            db->CreateTable(ctx, pk_schema("post_ins")));
+      for (int64_t i = 1; i <= 10; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+      }
+      db->RecordTableDmlOnCommit(ctx, "post_ins", 10);
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "post_ins"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "post_ins"));
+      post_ins_gen = st.LayoutGeneration();
+      ASSERT_NE(post_ins_gen, 0U);
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(int64_t{0}), Value(int64_t{0})}))
+              .GetStatus());
+      db->RecordTableDmlOnCommit(ctx, "post_ins", 1);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // 3. In-place rewrite (DELETE) before ANALYZE in the same transaction stays
+    //    conservative and keeps the commit-time bump.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, pk_schema("upd")));
+      RowPosition first_pos;
+      for (int64_t i = 1; i <= 10; ++i) {
+        ASSIGN_OR_ASSERT_FAIL(RowPosition, pos,
+                              tbl.Insert(ctx.txn_, Row({Value(i), Value(i)})));
+        if (i == 1) {
+          first_pos = pos;
+        }
+      }
+      ASSERT_SUCCESS(tbl.Delete(ctx.txn_, first_pos));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "upd"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "upd"));
+      upd_gen = st.LayoutGeneration();
+      ASSERT_NE(upd_gen, 0U);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // 4. DROP + CREATE under the same name in one transaction replaces an
+    //    existing incarnation entry, so keep the commit-time bump.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CreateTable(ctx, pk_schema("replaced")).GetStatus());
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->DropTable(ctx, "replaced"));
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                            db->CreateTable(ctx, pk_schema("replaced")));
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+              .GetStatus());
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "replaced"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "replaced"));
+      replaced_gen = st.LayoutGeneration();
+      ASSERT_NE(replaced_gen, 0U);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // 5. Existing table INSERT + ANALYZE in one transaction still bumps at
+    //    commit so concurrent readers that observed the pre-commit generation
+    //    are invalidated.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CreateTable(ctx, pk_schema("existing")).GetStatus());
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "existing"));
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+              .GetStatus());
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "existing"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "existing"));
+      existing_gen = st.LayoutGeneration();
+      ASSERT_NE(existing_gen, 0U);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    db->EmulateCrash();
+  }
+
+  // Verify WAL-only crash recovery (no checkpoint).
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, fresh, db->GetTable(ro, "fresh"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, fresh_st,
+                            db->GetStatistics(ro, "fresh"));
+      EXPECT_EQ(fresh.LayoutGeneration(), fresh_gen);
+      EXPECT_EQ(fresh_st.LayoutGeneration(), fresh_gen);
+      EXPECT_TRUE(fresh_st.Column(0).IsNonDecreasing());
+      EXPECT_EQ(db->TablePendingMutations("fresh"), 0U);
+
+      for (const auto& [name, st_gen] :
+           std::vector<std::pair<const char*, uint64_t>>{
+               {"post_ins", post_ins_gen},
+               {"upd", upd_gen},
+               {"replaced", replaced_gen},
+               {"existing", existing_gen},
+           }) {
+        SCOPED_TRACE(name);
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, name));
+        ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, name));
+        EXPECT_EQ(st.LayoutGeneration(), st_gen);
+        EXPECT_GT(tbl.LayoutGeneration(), st_gen);
+      }
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Verify checkpoint reopen, then verify a subsequent INSERT revokes it.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, fresh, db->GetTable(ro, "fresh"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, fresh_st,
+                            db->GetStatistics(ro, "fresh"));
+      EXPECT_EQ(fresh.LayoutGeneration(), fresh_gen);
+      EXPECT_EQ(fresh_st.LayoutGeneration(), fresh_gen);
+      EXPECT_TRUE(fresh_st.Column(0).IsNonDecreasing());
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, fresh, db->GetTable(ctx, "fresh"));
+      ASSERT_SUCCESS(
+          fresh.Insert(ctx.txn_, Row({Value(int64_t{0}), Value(int64_t{0})}))
+              .GetStatus());
+      db->RecordTableDmlOnCommit(ctx, "fresh", 1);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    db->EmulateCrash();
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, fresh, db->GetTable(ro, "fresh"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, fresh_st,
+                          db->GetStatistics(ro, "fresh"));
+    EXPECT_EQ(fresh_st.LayoutGeneration(), fresh_gen);
+    EXPECT_GT(fresh.LayoutGeneration(), fresh_gen);
+    EXPECT_EQ(db->TablePendingMutations("fresh"), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

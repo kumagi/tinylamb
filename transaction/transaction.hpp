@@ -286,7 +286,10 @@ class Transaction final {
                            const std::shared_ptr<TableIncarnation>& inc,
                            uint64_t stats_gen, uint64_t initial_mutations);
   void NoteTableCreated(page_id_t first_pid,
-                        const std::shared_ptr<TableIncarnation>& inc);
+                        const std::shared_ptr<TableIncarnation>& inc,
+                        bool unshared = false);
+  void ClearCreatedTableUnshared(
+      const std::shared_ptr<TableIncarnation>& inc) noexcept;
   void NoteTableDropped(page_id_t first_pid);
   [[nodiscard]] bool HasDurableTableLayoutMeta() const noexcept;
   [[nodiscard]] bool NeedsExclusiveLayoutCommit() const noexcept;
@@ -647,6 +650,7 @@ class Transaction final {
     bool mutated{false};
     bool stats_reset{false};
     bool created{false};
+    bool created_unshared{false};
     bool dropped{false};
   };
   PendingTableLayoutMeta& GetOrAddPendingTableLayoutMeta(page_id_t first_pid);

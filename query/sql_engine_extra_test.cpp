@@ -6493,4 +6493,85 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
 }
 
+TEST_F(SqlEngineExtraTest,
+       SameTxnCreateInsertAnalyzeKeepsClusteredOrderAfterCommitAndReopen) {
+  const std::string db_path = "q37_reopen_" + RandomString();
+  const auto explain_order = [](SqlEngine* eng, TransactionContext* ctx) {
+    std::string out;
+    for (const Row& r : RunSql(
+             eng, ctx, "EXPLAIN SELECT id, name FROM dim ORDER BY id, name")) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+  std::string insert_sql = "INSERT INTO dim VALUES ";
+  for (int i = 1; i <= 200; ++i) {
+    if (i > 1) {
+      insert_sql.push_back(',');
+    }
+    insert_sql += "(" + std::to_string(i) + ", " + std::to_string(i % 10) +
+                  ", 'name_" + std::to_string(i) + "', " +
+                  std::to_string(i * 10) + ", " + std::to_string(i * 3) + ")";
+  }
+
+  std::string post_commit_plan;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_path));
+    SqlEngine eng(*db);
+    {
+      TransactionContext setup = db->BeginContext();
+      RunSql(&eng, &setup,
+             "CREATE TABLE dim (id INT64 PRIMARY KEY, cat INT64 NOT NULL, "
+             "name STRING NOT NULL, ts INT64 NOT NULL, v INT64)");
+      RunSql(&eng, &setup, insert_sql);
+      RunSql(&eng, &setup, "ANALYZE TABLE dim");
+      ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+    }
+    TransactionContext ro = db->BeginReadOnlyContext();
+    post_commit_plan = explain_order(&eng, &ro);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+
+  std::string reopened_plan;
+  std::string after_insert_plan;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_path));
+    SqlEngine eng(*db);
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      reopened_plan = explain_order(&eng, &ro);
+      const std::vector<Row> rows =
+          RunSql(&eng, &ro, "SELECT id, name FROM dim ORDER BY id, name");
+      ASSERT_EQ(rows.size(), 200U);
+      EXPECT_EQ(rows.front()[0], Value(int64_t{1}));
+      EXPECT_EQ(rows.back()[0], Value(int64_t{200}));
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext dml = db->BeginContext();
+      RunSql(&eng, &dml, "INSERT INTO dim VALUES (0, 0, 'name_0', 0, 0)");
+      ASSERT_EQ(dml.PreCommit(), Status::kSuccess);
+    }
+    TransactionContext ro2 = db->BeginReadOnlyContext();
+    after_insert_plan = explain_order(&eng, &ro2);
+    ASSERT_EQ(ro2.PreCommit(), Status::kSuccess);
+    db->DeleteAll();
+  }
+
+  EXPECT_NE(post_commit_plan.find("clustered order: id ASC"), std::string::npos)
+      << post_commit_plan;
+  EXPECT_EQ(post_commit_plan.find("BufferedSort"), std::string::npos)
+      << post_commit_plan;
+  EXPECT_NE(reopened_plan.find("clustered order: id ASC"), std::string::npos)
+      << reopened_plan;
+  EXPECT_EQ(reopened_plan.find("BufferedSort"), std::string::npos)
+      << reopened_plan;
+  EXPECT_EQ(after_insert_plan.find("clustered order: id ASC"),
+            std::string::npos)
+      << after_insert_plan;
+}
+
 }  // namespace tinylamb

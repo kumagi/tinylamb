@@ -1862,8 +1862,11 @@ void Database::BindPendingIncarnation(
     std::shared_ptr<TableIncarnation> incarnation) {
   const txn_id_t txn_id = txn.ID();
   bool register_hook = false;
+  bool had_existing = false;
+  std::shared_ptr<TableIncarnation> bound_inc = incarnation;
   {
     std::scoped_lock incarnation_lock(table_incarnations_mu_);
+    had_existing = table_incarnations_.contains(name);
     auto [txn_it, inserted_txn] =
         pending_incarnation_restores_.try_emplace(txn_id);
     register_hook = inserted_txn;
@@ -1883,6 +1886,12 @@ void Database::BindPendingIncarnation(
       restore_it->second.latest = incarnation;
     }
     table_incarnations_[name_str] = std::move(incarnation);
+  }
+  if (had_existing) {
+    // Replacing an existing name in table_incarnations_ (e.g. DROP+CREATE or
+    // RENAME over a prior table) can expose this incarnation to concurrent
+    // readers of the old catalog entry, so keep the commit-time layout bump.
+    txn.ClearCreatedTableUnshared(bound_inc);
   }
   if (register_hook) {
     txn.AddFinishHook(MakeFinishHook([this, txn_id](TransactionStatus status) {
@@ -2056,7 +2065,7 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
         std::numeric_limits<uint64_t>::max());
   }
   ctx.txn_.NoteTableCreated(new_table.FirstPageId(),
-                            new_table.incarnation_state_);
+                            new_table.incarnation_state_, /*unshared=*/true);
   BindPendingIncarnation(ctx.txn_, schema.Name(), new_table.incarnation_state_);
   MarkCatalogMutated(ctx);
   return new_table;

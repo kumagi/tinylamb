@@ -1732,8 +1732,9 @@ void Transaction::NoteTableStatsReset(
   }
 }
 
-void Transaction::NoteTableCreated(
-    page_id_t first_pid, const std::shared_ptr<TableIncarnation>& inc) {
+void Transaction::NoteTableCreated(page_id_t first_pid,
+                                   const std::shared_ptr<TableIncarnation>& inc,
+                                   bool unshared) {
   if (first_pid == 0 || first_pid == std::numeric_limits<page_id_t>::max()) {
     return;
   }
@@ -1742,7 +1743,20 @@ void Transaction::NoteTableCreated(
       .first_pid = first_pid,
       .incarnation = inc,
       .created = true,
+      .created_unshared = unshared,
   };
+}
+
+void Transaction::ClearCreatedTableUnshared(
+    const std::shared_ptr<TableIncarnation>& inc) noexcept {
+  if (inc == nullptr) {
+    return;
+  }
+  for (auto& entry : pending_table_layout_meta_) {
+    if (entry.created_unshared && entry.incarnation.lock().get() == inc.get()) {
+      entry.created_unshared = false;
+    }
+  }
 }
 
 void Transaction::NoteTableDropped(page_id_t first_pid) {
